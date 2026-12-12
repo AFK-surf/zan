@@ -4,6 +4,10 @@ on:
   push:
     branches: [main]
   pull_request:
+  # Required on main, so the merge queue must get it too. The reusable workflow reads no event payload: it checks
+  # out github.sha (the queued group's head) and lints its .github/workflows.
+  merge_group:
+    types: [checks_requested]
 
 concurrency:
   group: ci-policy-${{ github.ref }}

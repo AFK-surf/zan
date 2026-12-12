@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Run frozen or current M160 sidebar checks without writing to the source checkout."""
-import argparse, base64, collections, csv, json, shutil, subprocess, sys
+import argparse, base64, collections, csv, json, re, shutil, subprocess, sys, time
 import urllib.request
 from pathlib import Path
 # Isolated Python omits the script directory from the import path.
@@ -19,18 +19,28 @@ def export(repo,ref,dst):
         if p.wait():raise ValueError('git archive failed')
     return sha
 
-def cold(root,out,source,cache):
-    import re
+def cold_inputs(root):
+    """Every pinned Chromium file the tree's patch applier reads, from the one list cold_inputs.mjs derives."""
+    listed=subprocess.check_output(['node',str(HERE/'cold_inputs.mjs'),str(root)])
+    files=json.loads(listed)
+    if not files or not all(isinstance(f,str) and f for f in files):raise ValueError('empty Chromium input list')
+    return files
+
+def fetch(url,attempts=4):
+    for attempt in range(attempts):
+        try:
+            with urllib.request.urlopen(url,timeout=45) as response:
+                return base64.b64decode(response.read(),validate=True)
+        except (OSError,ValueError):
+            if attempt==attempts-1:raise
+            time.sleep(2**attempt)
+
+def cold(root,out,source,cache,fixture=True):
     manifest=json.loads((root/'engine-manifest.json').read_text())
     commit=manifest['chromiumCommit'];tag=manifest['chromiumVersion']
-    if tag!='160.0.8195.19':raise ValueError(f'M160 fixture expects 160.0.8195.19, received {tag}')
+    if fixture and tag!='160.0.8195.19':raise ValueError(f'M160 fixture expects 160.0.8195.19, received {tag}')
     script=root/'engine/scripts/apply-patches.mjs'
-    files=set(re.findall(r'patchFile\(\s*"([^"]+)"',script.read_text()))|{str(AREA),'chrome/VERSION'}
-    # Later versions also read sources they do not patch before applying anything.
-    probe=root/'engine/scripts/verify-child-probe-binding.mjs'
-    if probe.exists():
-        files|=set(json.loads(subprocess.check_output(['node','--input-type=module','-e',
-            'import(process.argv[1]).then(m=>console.log(JSON.stringify(m.childProbeSources)))',probe.as_uri()])))
+    files=set(cold_inputs(root))|{str(AREA),'chrome/VERSION'}
     patched=out/'chromium'; patched.mkdir()
     for rel in sorted(files):
         f=patched/rel; f.parent.mkdir(exist_ok=True,parents=True)
@@ -41,17 +51,34 @@ def cold(root,out,source,cache):
             key=cache/commit/rel
             if not key.exists():
                 key.parent.mkdir(parents=True,exist_ok=True)
-                url=f'https://chromium.googlesource.com/chromium/src/+/{commit}/{rel}?format=TEXT'
-                with urllib.request.urlopen(url,timeout=45) as response:
-                    key.write_bytes(base64.b64decode(response.read(),validate=True))
+                key.write_bytes(fetch(f'https://chromium.googlesource.com/chromium/src/+/{commit}/{rel}?format=TEXT'))
             data=key.read_bytes()
         f.write_bytes(data)
     version=dict(l.split('=',1) for l in (patched/'chrome/VERSION').read_text().splitlines() if '=' in l)
     if '.'.join(version[k] for k in ('MAJOR','MINOR','BUILD','PATCH')) != tag:
         raise ValueError('Chromium source version differs from the manifest')
-    with (out/'cold-patch.log').open('w') as log:
-        subprocess.run(['node',str(script),str(patched)],stdout=log,stderr=subprocess.STDOUT,check=True)
+    log_path=out/'cold-patch.log'
+    with log_path.open('w') as log:
+        applied=subprocess.run(['node',str(script),str(patched)],stdout=log,stderr=subprocess.STDOUT)
+    if applied.returncode:
+        log=log_path.read_text(errors='replace')
+        missing=sorted({Path(m).resolve().relative_to(patched.resolve()).as_posix()
+                        for m in re.findall(r"ENOENT: no such file or directory, \w+ '([^']+)'",log)
+                        if Path(m).resolve().is_relative_to(patched.resolve())})
+        if missing:raise ValueError('cold patch read Chromium files missing from the input list: '+', '.join(missing))
+        raise ValueError(f'cold patch failed (exit {applied.returncode}); see {log_path}')
     return patched
+
+def check_cold_inputs(repo,ref,out,source):
+    """Cold-apply <ref>'s patches to exactly the pinned files the input list names; 0 when the applier finds them all."""
+    root=out/'zan'
+    sha=export(repo,ref,root)
+    files=cold_inputs(root)
+    cold(root,out,source,out/'upstream',fixture=False)
+    summary=dict(mode='cold-inputs',revision=sha,chromium_inputs=len(files))
+    (out/'summary.json').write_text(json.dumps(summary,indent=2)+'\n')
+    print(json.dumps(summary));print('PASS',out)
+    return 0
 
 def compare(out,mode,cfg):
     base=out/'base';head=out/'head';fail=[]
@@ -153,16 +180,20 @@ def compare(out,mode,cfg):
 
 def main():
     p=argparse.ArgumentParser(description=__doc__)
-    p.add_argument('--mode',choices=['legacy','presentation','geometry','drag'],required=True)
+    p.add_argument('--mode',choices=['legacy','presentation','geometry','drag','cold-inputs'],required=True,
+                   help='cold-inputs: only cold-apply --head to the pinned files its input list names')
     p.add_argument('--repo',type=Path,default=Path.cwd())
-    p.add_argument('--base',required=True);p.add_argument('--head',required=True)
+    p.add_argument('--base');p.add_argument('--head',required=True)
     p.add_argument('--invar',type=Path,help='pinned Invar checkout; defaults to <repo>/ui/deps/invar')
     p.add_argument('--chromium-src',type=Path,help='M160 git checkout or trusted clean source snapshot; default fetch pinned files')
     p.add_argument('--out',type=Path,required=True,help='new directory; all generated sources and results stay here')
     p.add_argument('--sweep', action='store_true', help='also check both directions across gesture boundaries at asymmetric interruption times')
     p.add_argument('--cases',type=Path,default=HERE/'cases.json')
     args=p.parse_args();out=args.out.resolve();out.mkdir(parents=True,exist_ok=False)
-    repo=args.repo.resolve();inv=(args.invar or repo/'ui/deps/invar').resolve()
+    repo=args.repo.resolve()
+    if args.mode=='cold-inputs':return check_cold_inputs(repo,args.head,out,args.chromium_src)
+    if not args.base:p.error('--base is required for --mode '+args.mode)
+    inv=(args.invar or repo/'ui/deps/invar').resolve()
     cfg=json.loads(args.cases.read_text())
     if args.sweep:
         for profile in (300,400):

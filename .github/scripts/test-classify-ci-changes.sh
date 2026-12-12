@@ -6,6 +6,7 @@ HERE="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
 ROOT="$(CDPATH= cd -- "${HERE}/../.." && pwd)"
 SCRIPT="${HERE}/classify-ci-changes.sh"
 CI_YML="${ROOT}/.github/workflows/ci.yml"
+JUDGE="${HERE}/integration-required.py"
 
 WORK="$(mktemp -d "${TMPDIR:-/tmp}/test-classify-ci-changes.XXXXXX")"
 trap 'rm -rf "${WORK}"' EXIT
@@ -42,6 +43,25 @@ commit_paths() {
   git -C "${REPO}" rev-parse HEAD
 }
 
+# For a merge_group event the third column (pr_base) is merge_group.base_sha. assert_case compares the outputs but
+# sidebar_cold, which assert_cold checks on its own (section 16).
+run_classifier() { # <event> <pr_base> <push_before> <head_sha> <out_file>
+  local event="$1" pr_base="$2" push_before="$3" head_sha="$4" out_file="$5" mg_base=""
+  if [[ "${event}" == "merge_group" ]]; then
+    mg_base="${pr_base}"
+    pr_base=""
+  fi
+  : > "${out_file}"
+  EVENT_NAME="${event}" \
+  PR_BASE_SHA="${pr_base}" \
+  PUSH_BEFORE_SHA="${push_before}" \
+  MERGE_GROUP_BASE_SHA="${mg_base}" \
+  HEAD_SHA="${head_sha}" \
+  REPO_DIR="${REPO}" \
+  GITHUB_OUTPUT="${out_file}" \
+    bash "${SCRIPT}" 2>/dev/null
+}
+
 assert_case() {
   local name="$1"
   local event="$2"
@@ -61,17 +81,14 @@ assert_case() {
   fi
 
   local out_file="${WORK}/out.txt"
-  : > "${out_file}"
-  EVENT_NAME="${event}" \
-  PR_BASE_SHA="${pr_base}" \
-  PUSH_BEFORE_SHA="${push_before}" \
-  HEAD_SHA="${head_sha}" \
-  REPO_DIR="${REPO}" \
-  GITHUB_OUTPUT="${out_file}" \
-    bash "${SCRIPT}" 2>/dev/null
+  run_classifier "${event}" "${pr_base}" "${push_before}" "${head_sha}" "${out_file}"
 
   local got want
-  got="$(cat "${out_file}")"
+  if [[ "$(grep -cE '^sidebar_cold=(true|false)$' "${out_file}")" != 1 ]]; then
+    fail "${name}: sidebar_cold missing or malformed:
+$(cat "${out_file}")"
+  fi
+  got="$(grep -v '^sidebar_cold=' "${out_file}")"
   want="$(printf 'updater=%s\nupdater_win=%s\ninstaller=%s\nui=%s\nbrowser=%s\nleak_long=%s' \
     "${want_updater}" "${want_updater_win}" "${want_installer}" "${want_ui}" "${want_browser}" "${want_leak_long}")"
   if [[ "${got}" != "${want}" ]]; then
@@ -437,6 +454,8 @@ cases = [
     ("ready PR with ui=false skips macOS", False, "pull_request", False, False),
     ("push main with ui=true runs macOS", True, "push", None, True),
     ("push main with ui=false skips macOS", False, "push", None, False),
+    ("merge group with ui=true runs macOS", True, "merge_group", None, True),
+    ("merge group with ui=false skips macOS", False, "merge_group", None, False),
 ]
 for label, ui, ev, draft, want in cases:
     got = eval_gh_if(expr, ui, ev, draft)
@@ -851,5 +870,269 @@ python3 "${WORK}/held_scan.py" "${SCAN}" > "${WORK}/rescanned.txt"
 if ! cmp -s "${WORK}/scanned.txt" "${WORK}/rescanned.txt"; then
   fail "the scan's fixture did not come back to what it was after the cases that stop it"
 fi
+
+# 15. merge_group: the queued group is classified by merge_group.base_sha..head_sha like a pull request (never a
+#     full-matrix fallback when the base is there), several PRs in one group add up, and a missing or unreachable
+#     base fails closed
+HEAD="$(commit_paths docs/queued.md)"
+assert_case "merge-group-docs-only" merge_group "${BASE_SHA}" "" "${HEAD}" false false false false
+HEAD="$(commit_paths ui/packages/zan_shell/src/sidebar.pion)"
+assert_case "merge-group-ui" merge_group "${BASE_SHA}" "" "${HEAD}" false false true true
+HEAD="$(commit_paths updater/cmd/zan-updater/main.go)"
+mkdir -p "${REPO}/ui/packages/zan_shell/src"
+printf 'second queued pr\n' >> "${REPO}/ui/packages/zan_shell/src/sidebar.pion"
+git -C "${REPO}" add -- ui/packages/zan_shell/src/sidebar.pion
+git -C "${REPO}" commit -q -m "second queued pr"
+assert_case "merge-group-two-prs-add-up" merge_group "${BASE_SHA}" "" "$(git -C "${REPO}" rev-parse HEAD)" true true true true
+assert_case "merge-group-empty-base" merge_group "" "" "${HEAD}" true true true true true
+assert_case "merge-group-unreachable-base" merge_group "deadbeefdeadbeefdeadbeefdeadbeefdeadbeef" "" "${HEAD}" true true true true true
+# a merge_group run takes neither the pull request's base nor the push's before SHA
+HEAD="$(commit_paths docs/queued.md)"
+OUT_FILE="${WORK}/out.txt"
+: > "${OUT_FILE}"
+EVENT_NAME=merge_group PR_BASE_SHA="${BASE_SHA}" PUSH_BEFORE_SHA="${BASE_SHA}" MERGE_GROUP_BASE_SHA="" HEAD_SHA="${HEAD}" \
+  REPO_DIR="${REPO}" GITHUB_OUTPUT="${OUT_FILE}" bash "${SCRIPT}" 2>/dev/null
+grep -qx 'ui=true' "${OUT_FILE}" || fail "merge_group read a base other than MERGE_GROUP_BASE_SHA: $(cat "${OUT_FILE}")"
+PASS_COUNT=$((PASS_COUNT + 1))
+
+# 16. sidebar_cold: what review.py --mode cold-inputs reads switches it on; the rest of the repository does not, and
+#     every fallback keeps it on
+assert_cold() { # <name> <event> <base> <head> <want>
+  local out_file="${WORK}/out.txt" push_before=""
+  local base="$3"
+  if [[ "$2" == "push" ]]; then
+    push_before="$3"
+    base=""
+  fi
+  run_classifier "$2" "${base}" "${push_before}" "$4" "${out_file}"
+  grep -qx "sidebar_cold=$5" "${out_file}" || fail "$1: want sidebar_cold=$5, got:
+$(cat "${out_file}")"
+  PASS_COUNT=$((PASS_COUNT + 1))
+}
+for ON in engine/scripts/apply-patches.mjs engine/scripts/verify-child-probe-binding.mjs engine/scripts/new-check.mjs \
+  engine-manifest.json ui/packages/shell_ui/shell_style.pion ui/scripts/tests/sidebar-review/review.py \
+  ui/scripts/tests/sidebar-review/cold_inputs.mjs ui/scripts/tests/sidebar-review/cold_inputs_test.py \
+  unknown-root-config.toml .github/workflows/ci.yml .github/actions/new-browser-action/action.yml; do
+  HEAD="$(commit_paths "${ON}")"
+  assert_cold "sidebar-cold-on-${ON}" pull_request "${BASE_SHA}" "${HEAD}" true
+done
+HEAD="$(commit_paths engine/scripts/apply-patches.mjs)"
+assert_cold "sidebar-cold-merge-group" merge_group "${BASE_SHA}" "${HEAD}" true
+assert_cold "sidebar-cold-push" push "${BASE_SHA}" "${HEAD}" true
+for OFF in docs/architecture.md ui/packages/zan_shell/src/sidebar.pion engine/overlay/chrome/browser/ui/zan/zan_heartbeat.cc \
+  engine/VERSION updater/cmd/zan-updater/main.go ui/scripts/tests/legacy-045/generate.py ui/scripts/probe_test.py \
+  ui/deps.env .github/scripts/integration-required.py; do
+  HEAD="$(commit_paths "${OFF}")"
+  assert_cold "sidebar-cold-off-${OFF}" pull_request "${BASE_SHA}" "${HEAD}" false
+done
+HEAD="$(commit_paths docs/only.md)"
+assert_cold "sidebar-cold-push-no-before" push "" "${HEAD}" true
+assert_cold "sidebar-cold-other-event" workflow_dispatch "" "${HEAD}" true
+assert_cold "sidebar-cold-merge-group-no-base" merge_group "" "${HEAD}" true
+
+# the arm held to the repository as it is: the patch applier, every module it imports and file it reads from the Zan
+# tree, the manifest, and the kit, each changed alone, switch sidebar_cold on
+python3 - "${ROOT}" > "${WORK}/cold-held.txt" <<'PY'
+import os, re, subprocess, sys
+root = sys.argv[1]
+applier = "engine/scripts/apply-patches.mjs"
+text = open(os.path.join(root, applier), encoding="utf-8").read()
+held = {applier, "engine-manifest.json"}
+for rel in re.findall(r'''from\s+["'](\.\.?/[^"']+)["']''', text):
+    held.add(os.path.normpath(os.path.join("engine/scripts", rel)).replace(os.sep, "/"))
+for rel in re.findall(r'path\.join\(shellUiDir,\s*"([^"]+)"\)', text):
+    held.add("ui/packages/shell_ui/" + rel)
+if not re.search(r'shellUiDir = path\.join\(engineDir, "\.\./ui/packages/shell_ui"\)', text):
+    sys.exit("apply-patches.mjs reads the shell spacing from somewhere else: hold the sidebar_cold arm to it")
+if not any(p.startswith("ui/packages/shell_ui/") for p in held) or "engine/scripts/verify-child-probe-binding.mjs" not in held:
+    sys.exit("the scan of what apply-patches.mjs reads no longer finds the shell spacing or the child probe check")
+kit = subprocess.check_output(["git", "-C", root, "ls-files", "ui/scripts/tests/sidebar-review"], text=True).split()
+if "ui/scripts/tests/sidebar-review/review.py" not in kit:
+    sys.exit("ui/scripts/tests/sidebar-review/review.py is gone")
+held.update(p for p in kit if not p.endswith(".md"))
+for p in sorted(held):
+    if not os.path.isfile(os.path.join(root, p)):
+        sys.exit(f"{p} (read by the cold patch) does not exist")
+    print(p)
+PY
+while IFS= read -r HELD_PATH; do
+  HEAD="$(commit_paths "${HELD_PATH}")"
+  assert_cold "sidebar-cold-held-${HELD_PATH}" pull_request "${BASE_SHA}" "${HEAD}" true
+done < "${WORK}/cold-held.txt"
+
+# 17. The workflows wired for the merge queue and Integration Required: merge_group on the three required workflows,
+#     the merge_group SHAs reaching the classifier, the cold input job, and Integration Required needing every other
+#     job of ci.yml under the very if: the judge assumes
+python3 - "${ROOT}" "${JUDGE}" <<'PY'
+import json, re, subprocess, sys
+root, judge = sys.argv[1], sys.argv[2]
+def read(rel):
+    return open(f"{root}/{rel}", encoding="utf-8").read()
+for wf in ("ci.yml", "pr-redlines.yml", "ci-policy.yml"):
+    text = read(f".github/workflows/{wf}")
+    m_on = re.search(r"(?ms)^on:\n(?P<body>.*?)(?=^\S)", text)
+    if not m_on or not re.search(r"(?m)^  merge_group:\n    types: \[checks_requested\]\n", m_on.group("body")):
+        sys.exit(f"{wf} must run on merge_group: types: [checks_requested]")
+    if not re.search(r"(?m)^  pull_request:", m_on.group("body")) or not re.search(r"(?m)^  push:\n    branches: \[main\]", m_on.group("body")):
+        sys.exit(f"{wf} must keep pull_request and push to main")
+
+text = read(".github/workflows/ci.yml")
+jobs = {}
+for m in re.finditer(r"(?m)^  ([a-zA-Z0-9_-]+):\n(?P<body>(?:(?:    .*|)\n)+?)(?=^  [a-zA-Z0-9_-]+:|\Z)", text.split("\njobs:\n", 1)[1]):
+    jobs[m.group(1)] = m.group("body")
+for need in ("changes", "sidebar-cold-inputs", "integration-required"):
+    if need not in jobs:
+        sys.exit(f"ci.yml missing job {need}")
+changes = jobs["changes"]
+for line in ("      sidebar_cold: ${{ steps.filter.outputs.sidebar_cold }}\n",
+             "          MERGE_GROUP_BASE_SHA: ${{ github.event.merge_group.base_sha }}\n",
+             "          HEAD_SHA: ${{ github.event.merge_group.head_sha || github.sha }}\n"):
+    if line not in changes:
+        sys.exit(f"ci.yml changes job must carry {line.strip()!r}")
+cold = jobs["sidebar-cold-inputs"]
+for line in ("    if: needs.changes.outputs.sidebar_cold == 'true'\n",
+             "        run: python3 -I -B ui/scripts/tests/sidebar-review/cold_inputs_test.py\n"):
+    if line not in cold:
+        sys.exit(f"ci.yml sidebar-cold-inputs must carry {line.strip()!r}")
+if "review.py --mode cold-inputs --repo . --head HEAD" not in cold or "continue-on-error" in cold:
+    sys.exit("ci.yml sidebar-cold-inputs must run review.py --mode cold-inputs on HEAD and stop on a failure")
+
+ir = jobs["integration-required"]
+if "    name: Integration Required\n" not in ir or "    if: always()\n" not in ir:
+    sys.exit("ci.yml integration-required must be named Integration Required and run if: always()")
+if "continue-on-error" in ir or "python3 -I -B .github/scripts/integration-required.py" not in ir:
+    sys.exit("ci.yml integration-required must run integration-required.py and stop on its failure")
+for line in ("          NEEDS_JSON: ${{ toJSON(needs) }}\n", "          EVENT_NAME: ${{ github.event_name }}\n",
+             "          PR_DRAFT: ${{ github.event.pull_request.draft }}\n"):
+    if line not in ir:
+        sys.exit(f"ci.yml integration-required must pass {line.strip()!r}")
+m_needs = re.search(r"(?m)^    needs: \[([^\]]*)\]$", ir)
+needs = {n.strip() for n in m_needs.group(1).split(",")} if m_needs else set()
+others = set(jobs) - {"integration-required"}
+if needs != others:
+    sys.exit(f"ci.yml integration-required needs {sorted(needs)} but the other jobs are {sorted(others)}")
+spec = json.loads(subprocess.check_output([sys.executable, judge, "--spec"], text=True))
+if set(spec) != others - {"changes"}:
+    sys.exit(f"integration-required.py judges {sorted(spec)} but ci.yml runs {sorted(others - {'changes'})}")
+for job, expr in spec.items():
+    m_if = re.search(r"(?m)^    if: (.+)$", jobs[job])
+    if not m_if or m_if.group(1).strip() != expr:
+        sys.exit(f"ci.yml {job} if: {m_if and m_if.group(1)!r} differs from what integration-required.py assumes: {expr!r}")
+    if not re.search(r"(?m)^    needs: changes$", jobs[job]):
+        sys.exit(f"ci.yml {job} must need changes alone (its if: reads the classification)")
+outputs = set(re.findall(r"(?m)^      ([a-z_]+): \$\{\{ steps\.filter\.outputs\.\1 \}\}$", changes))
+judged = set(json.loads(subprocess.check_output([sys.executable, "-c",
+    "import importlib.util,json,sys;s=importlib.util.spec_from_file_location('j',sys.argv[1]);m=importlib.util.module_from_spec(s);"
+    "s.loader.exec_module(m);print(json.dumps(m.OUTPUTS))", judge], text=True)))
+if outputs != judged:
+    sys.exit(f"changes outputs {sorted(outputs)} differ from the outputs integration-required.py checks {sorted(judged)}")
+PY
+PASS_COUNT=$((PASS_COUNT + 1))
+
+# pr-redlines.yml's base selection, run as it is written against a stub check-pr-budget.sh: the merge group's own
+# base (with --merge-group), never HEAD~1, and a stop when the base is missing, HEAD is not the group's head, or the
+# event is one it does not know
+python3 - "${ROOT}/.github/workflows/pr-redlines.yml" > "${WORK}/redlines-run.sh" <<'PY'
+import re, sys
+text = open(sys.argv[1], encoding="utf-8").read()
+m = re.search(r"(?m)^      - name: Enforce [^\n]*\n(?:        (?!run:).*\n)*        run: \|\n(?P<body>(?:          .*\n|\n)+)", text)
+if not m:
+    sys.exit("pr-redlines.yml: red-line step run block not found")
+print("".join(line[10:] if line.strip() else "\n" for line in m.group("body").splitlines(True)), end="")
+PY
+RL="${WORK}/redlines"
+rm -rf "${RL}"
+mkdir -p "${RL}/ui/scripts"
+git -C "${RL}" init -q
+printf '#!/usr/bin/env bash\nprintf "%%s\\n" "$*"\n' > "${RL}/ui/scripts/check-pr-budget.sh"
+git -C "${RL}" add -A
+git -C "${RL}" -c user.name=t -c user.email=t@example.com commit -q -m base
+RL_BASE="$(git -C "${RL}" rev-parse HEAD)"
+git -C "${RL}" -c user.name=t -c user.email=t@example.com commit -q --allow-empty -m group
+RL_HEAD="$(git -C "${RL}" rev-parse HEAD)"
+redlines() { # <want exit> <want args> <env...>
+  local want_rc="$1" want_args="$2" got rc=0
+  shift 2
+  got="$(cd "${RL}" && env -i PATH="${PATH}" HOME="${HOME}" "$@" bash -e "${WORK}/redlines-run.sh" 2>/dev/null)" || rc=$?
+  if [[ "${rc}" -ne "${want_rc}" ]] || { [[ "${want_rc}" -eq 0 ]] && [[ "${got}" != "${want_args}" ]]; }; then
+    fail "pr-redlines.yml base for $*: exit ${rc} args '${got}', want exit ${want_rc} args '${want_args}'"
+  fi
+  PASS_COUNT=$((PASS_COUNT + 1))
+}
+redlines 0 "--require-base --merge-group ${RL_BASE}" EVENT_NAME=merge_group MERGE_GROUP_BASE_SHA="${RL_BASE}" \
+  MERGE_GROUP_HEAD_SHA="${RL_HEAD}" PR_BASE_SHA= PUSH_BEFORE_SHA="${RL_HEAD}"
+redlines 1 "" EVENT_NAME=merge_group MERGE_GROUP_BASE_SHA= MERGE_GROUP_HEAD_SHA="${RL_HEAD}" PUSH_BEFORE_SHA="${RL_BASE}"
+redlines 1 "" EVENT_NAME=merge_group MERGE_GROUP_BASE_SHA="${RL_BASE}" MERGE_GROUP_HEAD_SHA="${RL_BASE}"
+redlines 0 "--require-base ${RL_BASE}" EVENT_NAME=pull_request PR_BASE_SHA="${RL_BASE}" PUSH_BEFORE_SHA=
+redlines 0 "--require-base ${RL_BASE}" EVENT_NAME=push PUSH_BEFORE_SHA="${RL_BASE}"
+redlines 0 "--require-base HEAD~1" EVENT_NAME=push PUSH_BEFORE_SHA=0000000000000000000000000000000000000000
+redlines 1 "" EVENT_NAME=workflow_dispatch PR_BASE_SHA="${RL_BASE}"
+
+# 18. integration-required.py judged on toJSON(needs) as Actions hands it over: a due job must succeed, a job not due
+#     must be skipped, and a failed or malformed classification, a cancellation, a due job skipped, a job that ran
+#     although not due, or a needs set out of step with the table each fail it
+python3 - "${JUDGE}" <<'PY'
+import json, os, subprocess, sys
+judge = sys.argv[1]
+JOBS = ("updater", "updater-win", "win-installer-smoke", "native-ui", "native-ui-win", "sidebar-cold-inputs")
+FALSE = dict(updater="false", updater_win="false", installer="false", ui="false", browser="false", leak_long="false",
+             sidebar_cold="false")
+DUE = {"updater": "updater", "updater-win": "updater_win", "win-installer-smoke": "installer", "native-ui": "ui",
+       "native-ui-win": "ui", "sidebar-cold-inputs": "sidebar_cold"}
+
+def needs(outputs=None, changes="success", **results):
+    outputs = {**FALSE, **(outputs or {})}
+    n = {"changes": {"result": changes, "outputs": outputs if changes == "success" else {}}}
+    for job in JOBS:
+        due = changes == "success" and outputs.get(DUE[job]) == "true"
+        n[job] = {"result": results.get(job.replace("-", "_"), "success" if due else "skipped"), "outputs": {}}
+    return n
+
+def run(n, event="pull_request", draft="false", raw=None):
+    env = {k: v for k, v in os.environ.items() if k != "GITHUB_STEP_SUMMARY"}
+    env.update(NEEDS_JSON=raw if raw is not None else json.dumps(n), EVENT_NAME=event, PR_DRAFT=draft)
+    p = subprocess.run([sys.executable, "-I", "-B", judge], env=env, capture_output=True, text=True)
+    return p.returncode, p.stdout
+
+ALL = {k: "true" for k in FALSE}
+cases = [
+    ("everything due and green", needs(ALL), {}, 0),
+    ("docs only: every job skipped as planned", needs(), {}, 0),
+    ("ui only: the two native UI jobs green, the rest skipped", needs({"ui": "true", "browser": "true"}), {}, 0),
+    ("merge group: everything due and green", needs(ALL), {"event": "merge_group", "draft": ""}, 0),
+    ("push: everything due and green", needs(ALL), {"event": "push", "draft": ""}, 0),
+    ("draft pull request: native-ui skipped as planned", needs({"ui": "true"}, native_ui="skipped"), {"draft": "true"}, 0),
+    ("classification failed", needs(changes="failure"), {}, 1),
+    ("classification cancelled", needs(changes="cancelled"), {}, 1),
+    ("classification skipped", needs(changes="skipped"), {}, 1),
+    ("classification cancelled after writing its outputs", {**needs(), "changes": {"result": "cancelled", "outputs": FALSE}}, {}, 1),
+    ("classification output missing", {**needs(), "changes": {"result": "success", "outputs": {k: v for k, v in FALSE.items() if k != "sidebar_cold"}}}, {}, 1),
+    ("classification output malformed", needs({"ui": ""}), {}, 1),
+    ("due job failed", needs(ALL, updater="failure"), {}, 1),
+    ("due job cancelled", needs(ALL, native_ui_win="cancelled"), {}, 1),
+    ("due job skipped", needs({"sidebar_cold": "true"}, sidebar_cold_inputs="skipped"), {}, 1),
+    ("ready pull request: native-ui skipped although due", needs({"ui": "true"}, native_ui="skipped"), {}, 1),
+    ("merge group: native-ui skipped although due", needs({"ui": "true"}, native_ui="skipped"), {"event": "merge_group", "draft": ""}, 1),
+    ("job not due ran anyway", needs(win_installer_smoke="success"), {}, 1),
+    ("job not due failed", needs(updater_win="failure"), {}, 1),
+    ("two jobs green, their combination red", needs(ALL, native_ui="failure", native_ui_win="failure"), {}, 1),
+    ("needs missing a job", {k: v for k, v in needs(ALL).items() if k != "sidebar-cold-inputs"}, {}, 1),
+    ("needs with a job the table does not know", {**needs(ALL), "new-job": {"result": "success", "outputs": {}}}, {}, 1),
+]
+for label, n, kw, want in cases:
+    rc, out = run(n, **kw)
+    if rc != want:
+        sys.exit(f"integration-required.py ({label}): exit {rc}, want {want}\n{out}")
+for label, raw in (("NEEDS_JSON empty", ""), ("NEEDS_JSON not JSON", "{"), ("NEEDS_JSON a list", "[]")):
+    rc, out = run(None, raw=raw)
+    if rc != 1:
+        sys.exit(f"integration-required.py ({label}): exit {rc}, want 1\n{out}")
+rc, out = run(needs(ALL, updater="failure", native_ui="cancelled"))
+for want in ("FAIL  updater: due, result 'failure'", "FAIL  native-ui: due, result 'cancelled'", "ok    sidebar-cold-inputs: success"):
+    if want not in out:
+        sys.exit(f"integration-required.py report misses {want!r}:\n{out}")
+print(len(cases) + 4)
+PY
+PASS_COUNT=$((PASS_COUNT + 1))
 
 echo "test-classify-ci-changes: PASS (${PASS_COUNT} checks, bulk_bytes=${BULK_BYTES})"

@@ -1,0 +1,120 @@
+#!/usr/bin/env python3
+"""Offline checks of review.py's cold patch inputs: a fake Zan tree and Chromium snapshot, no network."""
+import json
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+
+HERE = Path(__file__).resolve().parent
+ROOT = HERE.parents[3]
+sys.path.insert(0, str(HERE))
+import review  # noqa: E402
+
+PROBE = '''import fs from "node:fs";
+import path from "node:path";
+export const childProbeSources = ["content/read_only.cc"];
+export function verifyChildProbeBinding(src) {
+  fs.readFileSync(path.join(src, "content/read_only.cc"), "utf8");
+}
+'''
+
+APPLIER = '''#!/usr/bin/env node
+import { verifyChildProbeBinding } from "./verify-child-probe-binding.mjs";
+import fs from "node:fs";
+import path from "node:path";
+const src = process.argv[2];
+const pending = [];
+function patchFile(rel) { pending.push(rel); }
+patchFile("base/patched.cc");
+verifyChildProbeBinding(src);
+EXTRA_READ
+for (const rel of pending) {
+  const full = path.join(src, rel);
+  fs.writeFileSync(full, fs.readFileSync(full, "utf8") + "// ZAN_PATCHED\\n");
+}
+'''
+
+SOURCES = {
+    'chrome/VERSION': 'MAJOR=1\nMINOR=2\nBUILD=3\nPATCH=4\n',
+    str(review.AREA): '// resize area\n',
+    'base/patched.cc': '// patched\n',
+    'content/read_only.cc': '// read only\n',
+    'content/undeclared.cc': '// undeclared\n',
+}
+
+
+class ColdInputs(unittest.TestCase):
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix='sidebar-cold-'))
+        self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
+        self.snapshot = self.tmp / 'chromium-snapshot'
+        for rel, text in SOURCES.items():
+            (self.snapshot / rel).parent.mkdir(parents=True, exist_ok=True)
+            (self.snapshot / rel).write_text(text)
+
+    def tree(self, extra_read=''):
+        root = self.tmp / 'zan'
+        scripts = root / 'engine/scripts'
+        scripts.mkdir(parents=True)
+        (root / 'engine-manifest.json').write_text(json.dumps(
+            {'chromiumCommit': '0' * 40, 'chromiumVersion': '1.2.3.4'}))
+        (scripts / 'verify-child-probe-binding.mjs').write_text(PROBE)
+        (scripts / 'apply-patches.mjs').write_text(APPLIER.replace('EXTRA_READ', extra_read))
+        return root
+
+    def cold(self, root):
+        out = self.tmp / 'out'
+        out.mkdir()
+        return review.cold(root, out, self.snapshot, self.tmp / 'cache', fixture=False)
+
+    def test_list_holds_patched_and_read_only_sources(self):
+        self.assertEqual(review.cold_inputs(self.tree()), ['base/patched.cc', 'content/read_only.cc'])
+
+    def test_cold_apply_reads_only_listed_files(self):
+        patched = self.cold(self.tree())
+        self.assertTrue((patched / 'base/patched.cc').read_text().endswith('// ZAN_PATCHED\n'))
+        self.assertFalse((patched / 'content/undeclared.cc').exists())
+
+    def test_read_outside_list_is_named(self):
+        root = self.tree('fs.readFileSync(path.join(src, "content/undeclared.cc"));')
+        with self.assertRaisesRegex(ValueError, 'missing from the input list: content/undeclared.cc'):
+            self.cold(root)
+
+    def test_patch_targets_alone_miss_read_only_sources(self):
+        # the list before this change (patchFile targets only) against a 2d4a07c-style applier
+        original = review.cold_inputs
+        review.cold_inputs = lambda root: ['base/patched.cc']
+        self.addCleanup(setattr, review, 'cold_inputs', original)
+        with self.assertRaisesRegex(ValueError, 'content/read_only.cc'):
+            self.cold(self.tree())
+
+    def test_cli_mode_exit_codes(self):
+        for extra, want in (('', 0), ('fs.readFileSync(path.join(src, "content/undeclared.cc"));', 2)):
+            with self.subTest(extra=extra):
+                repo = self.tmp / f'repo-{want}'
+                shutil.copytree(self.tree(extra), repo)
+                shutil.rmtree(self.tmp / 'zan')
+                for args in (['init', '-q'], ['add', '-A'],
+                             ['-c', 'user.name=t', '-c', 'user.email=t@example.com', 'commit', '-q', '-m', 'fake']):
+                    subprocess.run(['git', '-C', str(repo), *args], check=True)
+                result = subprocess.run(
+                    [sys.executable, '-I', '-B', str(HERE / 'review.py'), '--mode', 'cold-inputs', '--repo', str(repo),
+                     '--head', 'HEAD', '--chromium-src', str(self.snapshot), '--out', str(self.tmp / f'cli-{want}')],
+                    capture_output=True, text=True)
+                self.assertEqual(result.returncode, want, result.stdout + result.stderr)
+
+    def test_repository_list_covers_the_applier(self):
+        files = review.cold_inputs(ROOT)
+        probe = subprocess.check_output(
+            ['node', '--input-type=module', '-e',
+             'const m = await import(process.argv[1]); console.log(JSON.stringify(m.childProbeSources));',
+             (ROOT / 'engine/scripts/verify-child-probe-binding.mjs').as_uri()])
+        self.assertTrue(set(json.loads(probe)) <= set(files))
+        self.assertNotIn('patchFile', (HERE / 'review.py').read_text())
+
+
+if __name__ == '__main__':
+    unittest.main()

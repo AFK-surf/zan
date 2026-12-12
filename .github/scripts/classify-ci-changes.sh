@@ -6,19 +6,22 @@
 #   EVENT_NAME       GitHub event name (defaults to $GITHUB_EVENT_NAME)
 #   PR_BASE_SHA      pull_request.base.sha
 #   PUSH_BEFORE_SHA  push event before SHA
-#   HEAD_SHA         commit SHA being tested (defaults to ${GITHUB_SHA:-HEAD})
+#   MERGE_GROUP_BASE_SHA  merge_group.base_sha (the target branch tip the queued group is built on)
+#   HEAD_SHA         commit SHA being tested (defaults to ${GITHUB_SHA:-HEAD}; merge_group.head_sha in a merge group)
 #   REPO_DIR         git repository root (defaults to ".")
 #   GITHUB_OUTPUT    if set, outputs are appended here; otherwise printed to stdout
 #
-# Outputs: updater, updater_win, installer, ui, browser (which jobs and steps run) and leak_long (see the end of this
-# script). updater is the Linux job (Go tests, Node script checks, test-classify-ci-changes.sh); updater_win is the
+# Outputs: updater, updater_win, installer, ui, browser, sidebar_cold (which jobs and steps run) and leak_long (see the
+# end of this script). updater is the Linux job (Go tests, Node script checks, test-classify-ci-changes.sh); updater_win is the
 # Windows one (Go tests and the PF64 machine installer), built from updater/, installer/ and scripts/release/ alone.
-# browser is the real browser cases at the end of both native UI jobs.
+# browser is the real browser cases at the end of both native UI jobs. sidebar_cold is the cold patch input check of
+# ui/scripts/tests/sidebar-review (review.py --mode cold-inputs), for what the patch applier and that kit read.
 set -euo pipefail
 
 EVENT_NAME="${EVENT_NAME:-${GITHUB_EVENT_NAME:-}}"
 PR_BASE_SHA="${PR_BASE_SHA:-}"
 PUSH_BEFORE_SHA="${PUSH_BEFORE_SHA:-}"
+MERGE_GROUP_BASE_SHA="${MERGE_GROUP_BASE_SHA:-}"
 HEAD_SHA="${HEAD_SHA:-${GITHUB_SHA:-HEAD}}"
 REPO_DIR="${REPO_DIR:-.}"
 ZERO_SHA="0000000000000000000000000000000000000000"
@@ -27,25 +30,27 @@ CHANGED_RAW="$(mktemp)"
 trap 'rm -f "${CHANGED_RAW}"' EXIT
 
 emit_outputs() {
-  local updater="$1" updater_win="$2" installer="$3" ui="$4" browser="$5" leak_long="$6"
+  local updater="$1" updater_win="$2" installer="$3" ui="$4" browser="$5" leak_long="$6" sidebar_cold="$7"
+  local lines
+  lines="$(printf 'updater=%s\nupdater_win=%s\ninstaller=%s\nui=%s\nbrowser=%s\nleak_long=%s\nsidebar_cold=%s' \
+    "${updater}" "${updater_win}" "${installer}" "${ui}" "${browser}" "${leak_long}" "${sidebar_cold}")"
   if [[ -n "${GITHUB_OUTPUT:-}" ]]; then
-    printf 'updater=%s\nupdater_win=%s\ninstaller=%s\nui=%s\nbrowser=%s\nleak_long=%s\n' \
-      "${updater}" "${updater_win}" "${installer}" "${ui}" "${browser}" "${leak_long}" >> "${GITHUB_OUTPUT}"
+    printf '%s\n' "${lines}" >> "${GITHUB_OUTPUT}"
   else
-    printf 'updater=%s\nupdater_win=%s\ninstaller=%s\nui=%s\nbrowser=%s\nleak_long=%s\n' \
-      "${updater}" "${updater_win}" "${installer}" "${ui}" "${browser}" "${leak_long}"
+    printf '%s\n' "${lines}"
   fi
 }
 
 fallback_all_true() {
   echo "Fallback to full CI matrix: $1" >&2
-  emit_outputs true true true true true true
+  emit_outputs true true true true true true true
   exit 0
 }
 
 case "${EVENT_NAME}" in
   pull_request) BASE_SHA="${PR_BASE_SHA}" ;;
   push) BASE_SHA="${PUSH_BEFORE_SHA}" ;;
+  merge_group) BASE_SHA="${MERGE_GROUP_BASE_SHA}" ;;
   *) fallback_all_true "event '${EVENT_NAME}' has no diff base" ;;
 esac
 
@@ -69,6 +74,7 @@ updater_win=false
 installer=false
 ui=false
 browser=false
+sidebar_cold=false
 seen=0
 
 echo "Changed files (${EVENT_NAME} ${BASE_SHA:0:12}..${HEAD_SHA:0:12}):" >&2
@@ -124,7 +130,8 @@ while IFS= read -r -d '' p; do
       ui=true
       browser=true
       ;;
-    .github/scripts/classify-ci-changes.sh|.github/scripts/test-classify-ci-changes.sh)
+    .github/scripts/classify-ci-changes.sh|.github/scripts/test-classify-ci-changes.sh|.github/scripts/integration-required.py)
+      # the Linux updater job runs test-classify-ci-changes.sh, which also holds integration-required.py to ci.yml
       updater=true
       ;;
     *)
@@ -134,6 +141,15 @@ while IFS= read -r -d '' p; do
       installer=true
       ui=true
       browser=true
+      sidebar_cold=true
+      ;;
+  esac
+  case "${p}" in
+    engine/scripts/*|engine-manifest.json|ui/packages/shell_ui/*|ui/scripts/tests/sidebar-review/*)
+      # what review.py's cold() reads: the patch applier and every script beside it it may import, the pinned
+      # Chromium commit, the shell spacing the applier bakes in, and the kit itself. test-classify-ci-changes.sh holds
+      # this arm to the files the applier really reads.
+      sidebar_cold=true
       ;;
   esac
 done < "${CHANGED_RAW}"
@@ -150,4 +166,4 @@ if bash "${REPO_DIR}/ui/scripts/verify-native-ui.sh" --leak-long-not-due "${BASE
   leak_long=false
 fi
 
-emit_outputs "${updater}" "${updater_win}" "${installer}" "${ui}" "${browser}" "${leak_long}"
+emit_outputs "${updater}" "${updater_win}" "${installer}" "${ui}" "${browser}" "${leak_long}" "${sidebar_cold}"

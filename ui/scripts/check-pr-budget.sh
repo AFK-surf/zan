@@ -8,15 +8,22 @@
 #   4. Reports non-test production diff size vs base ref (warns above AGENTS.md §4 1,200-line cap).
 #
 # Usage:
-#   bash ui/scripts/check-pr-budget.sh [--require-base] [base-ref]
+#   bash ui/scripts/check-pr-budget.sh [--require-base] [--merge-group] [base-ref]
+#
+# --merge-group: base-ref..HEAD is a merge queue group (merge_group.base_sha..head_sha), possibly several PRs on top
+# of each other. Every red line holds for the combined result; the single-domain diff cap is a per-PR rule that each
+# PR already passed on its own, so here it is reported and does not fail.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 REQUIRE_BASE=0
+MERGE_GROUP=0
 BASE_REF=""
 for arg in "$@"; do
   if [ "$arg" = "--require-base" ]; then
     REQUIRE_BASE=1
+  elif [ "$arg" = "--merge-group" ]; then
+    MERGE_GROUP=1
   elif [ -z "$BASE_REF" ]; then
     BASE_REF="$arg"
   fi
@@ -95,7 +102,9 @@ if [ "$BASE_OK" -eq 1 ]; then
     ':!*test*' \
     | awk '$1 ~ /^[0-9]+$/ { s += $1 } END { print s + 0 }')"
   echo "PR_BUDGET_STATS: non_test_added=${PROD_ADDED} (target <= 1200) verifier_added=${VERIFIER_ADDED}"
-  if [ "$PROD_ADDED" -gt 1200 ]; then
+  if [ "$PROD_ADDED" -gt 1200 ] && [ "$MERGE_GROUP" -eq 1 ]; then
+    echo "NOTE: merge group diff (+${PROD_ADDED} lines) spans more than the 1,200-line per-PR cap; each PR is held to it on its own."
+  elif [ "$PROD_ADDED" -gt 1200 ]; then
     echo "ERROR: non-test diff (+${PROD_ADDED} lines) exceeds AGENTS.md §4 1,200-line single-domain hard limit." >&2
     exit 1
   fi
