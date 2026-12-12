@@ -114,10 +114,24 @@ int main() {
   Check(MenuKeyboardHook(HC_ACTION, VK_TAB, Down()) == 0, "Alt+Tab passes");
   g_held[VK_MENU] = false;
   g_held[VK_SHIFT] = true;
+  const int next_before_shift = g_next;
+  for (WPARAM vk : {static_cast<WPARAM>(VK_TAB), static_cast<WPARAM>(VK_L),
+                    static_cast<WPARAM>(VK_DOWN),
+                    static_cast<WPARAM>(VK_ESCAPE)}) {
+    Check(MenuKeyboardHook(HC_ACTION, vk, Down()) == 0, "Shift chord down passes");
+    Check(MenuKeyboardHook(HC_ACTION, vk, Up()) == 0, "Shift chord up passes");
+  }
+  RunTasks();
+  Check(g_next == next_before_shift + 8 && menu.keys.size() == 2 &&
+            menu.cancels == 0,
+        "Shift+Tab/L/Down/Esc pass through CallNextHookEx with zero dispatch");
   Check(MenuKeyboardHook(HC_ACTION, VK_RETURN, Down()) == 1, "Shift+Enter taken");
+  Check(MenuKeyboardHook(HC_ACTION, VK_RETURN, Up()) == 1, "Shift+Enter up eaten");
   g_held[VK_SHIFT] = false;
   RunTasks();
-  Check(menu.keys.back().second == (1 << 1), "Shift+Enter carries EF_SHIFT_DOWN");
+  Check(menu.keys.size() == 3 && menu.keys.back().first == PageMenuKey::kEnter &&
+            menu.keys.back().second == (1 << 1),
+        "Shift+Enter carries EF_SHIFT_DOWN");
 
   // Mouse: inside passes, an outside press is eaten with its button-up.
   Check(MenuMouseHook(HC_ACTION, WM_LBUTTONDOWN, 0) == 0, "press inside passes");
