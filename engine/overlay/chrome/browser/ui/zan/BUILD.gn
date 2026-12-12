@@ -153,6 +153,12 @@ source_set("zan") {
   ]
   sources = [
     "zan_child_responsiveness.cc",
+    "zan_context_menu_delegate.cc",
+    "zan_context_menu_delegate.h",
+    "zan_context_menu_filter.cc",
+    "zan_context_menu_filter.h",
+    "zan_context_menu_filter_policy.h",
+    "zan_context_menu_policy.h",
     "zan_diag_abi.h",
     "zan_download_observer.cc",
     "zan_download_observer.h",
@@ -265,6 +271,7 @@ source_set("zan") {
     "//components/keyed_service/core",
     "//components/omnibox/browser",
     "//components/prefs",
+    "//components/renderer_context_menu",
     "//components/search_engines",
     "//components/security_state/content",
     "//components/security_state/core",
@@ -300,6 +307,7 @@ source_set("zan") {
     "//ui/gfx",
     "//ui/gfx/codec",
     "//ui/gfx/geometry",
+    "//ui/menus",
     "//ui/views",
     "//url",
   ]

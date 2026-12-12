@@ -1,0 +1,415 @@
+#ifndef CHROME_BROWSER_UI_ZAN_ZAN_CONTEXT_MENU_POLICY_H_
+#define CHROME_BROWSER_UI_ZAN_ZAN_CONTEXT_MENU_POLICY_H_
+
+#include <algorithm>
+#include <array>
+#include <cstddef>
+#include <optional>
+#include <string>
+#include <string_view>
+#include <vector>
+
+namespace zan {
+
+// Pure, Chromium-free rules of the web page context menu drawn by Pion +
+// Invar (`kind = "context_menu"`, ui/packages/zan_shell/src/page_menu.pion).
+// The geometry constants mirror the PAGE_MENU_* constants there.
+
+inline constexpr double kPageMenuShadowPad = 8.0;
+inline constexpr double kPageMenuCardPad = 8.0;
+inline constexpr double kPageMenuSubOverlap = 4.0;
+inline constexpr double kPageMenuRowH = 30.0;
+inline constexpr double kPageMenuSepH = 7.0;
+inline constexpr double kPageMenuGap = 1.0;
+inline constexpr double kPageMenuMinW = 220.0;
+inline constexpr double kPageMenuMaxW = 380.0;
+
+// `ui::MenuModel::ItemType` as far as the menu draws it.
+enum class PageMenuRowKind {
+  kCommand,
+  kCheck,
+  kRadio,
+  kSeparator,
+  kSubmenu,
+  kTitle,
+};
+
+inline const char* PageMenuRowKindName(PageMenuRowKind kind) {
+  switch (kind) {
+    case PageMenuRowKind::kCheck:
+      return "check";
+    case PageMenuRowKind::kRadio:
+      return "radio";
+    case PageMenuRowKind::kSeparator:
+      return "separator";
+    case PageMenuRowKind::kSubmenu:
+      return "submenu";
+    case PageMenuRowKind::kTitle:
+      return "title";
+    case PageMenuRowKind::kCommand:
+      break;
+  }
+  return "command";
+}
+
+// ui::MenuModel::ItemType (M160 order: COMMAND, CHECK, RADIO, SEPARATOR,
+// BUTTON_ITEM, SUBMENU, ACTIONABLE_SUBMENU, HIGHLIGHTED, TITLE) as a row;
+// nullopt for button rows, which the page menu does not draw.
+inline std::optional<PageMenuRowKind> PageMenuRowKindForItemType(int type) {
+  using K = PageMenuRowKind;
+  static constexpr std::array<std::optional<K>, 9> kKinds = {
+      K::kCommand, K::kCheck,   K::kRadio,   K::kSeparator, std::nullopt,
+      K::kSubmenu, K::kSubmenu, K::kCommand, K::kTitle};
+  return type >= 0 && static_cast<size_t>(type) < kKinds.size()
+             ? kKinds.at(static_cast<size_t>(type))
+             : std::nullopt;
+}
+
+// Shell glyph (invar icons) for built-in commands; "" for none.
+inline std::string_view GlyphForContextMenuCommand(int command_id) {
+  switch (command_id) {
+    case 33000:  // IDC_BACK
+      return "arrow-left";
+    case 33001:  // IDC_FORWARD
+      return "arrow-right";
+    case 33002:  // IDC_RELOAD
+      return "refresh";
+    case 35004:  // IDC_SAVE_PAGE
+    case 50103:  // IDC_CONTENT_CONTEXT_SAVELINKAS
+      return "download";
+    case 35003:  // IDC_PRINT
+      return "file-text";
+    case 35002:  // IDC_VIEW_SOURCE
+      return "file-code";
+    case 50162:  // IDC_CONTENT_CONTEXT_INSPECTELEMENT
+      return "code";
+    case 50100:  // IDC_CONTENT_CONTEXT_OPENLINKNEWTAB
+      return "plus";
+    case 50101:  // IDC_CONTENT_CONTEXT_OPENLINKNEWWINDOW
+      return "external-link";
+    case 50102:  // IDC_CONTENT_CONTEXT_OPENLINKOFFTHERECORD
+      return "eye-off";
+    case 50110:  // zan::kZanOpenLinkInPeekCommandId ("Open link in Peek")
+      return "eye";
+    case 50104:  // IDC_CONTENT_CONTEXT_COPYLINKLOCATION
+      return "link";
+    default:
+      return {};
+  }
+}
+
+// Which of the visible rows stay once leading, trailing and repeated
+// separators are dropped.
+inline std::vector<bool> KeepAfterSeparatorCollapse(
+    const std::vector<PageMenuRowKind>& kinds) {
+  std::vector<bool> keep(kinds.size(), false);
+  bool pending_separator = false;
+  bool any_kept = false;
+  size_t pending_index = 0;
+  for (size_t i = 0; i < kinds.size(); ++i) {
+    if (kinds.at(i) == PageMenuRowKind::kSeparator) {
+      if (any_kept && !pending_separator) {
+        pending_separator = true;
+        pending_index = i;
+      }
+      continue;
+    }
+    if (pending_separator) {
+      keep.at(pending_index) = true;
+      pending_separator = false;
+    }
+    keep.at(i) = true;
+    any_kept = true;
+  }
+  return keep;
+}
+
+// "&Back" -> "Back", "Save && Close" -> "Save & Close".
+inline std::u16string StripMenuMnemonics(std::u16string_view label) {
+  std::u16string out;
+  out.reserve(label.size());
+  for (size_t i = 0; i < label.size(); ++i) {
+    if (label.at(i) == u'&') {
+      if (i + 1 < label.size() && label.at(i + 1) == u'&') {
+        out.push_back(u'&');
+        ++i;
+      }
+      continue;
+    }
+    out.push_back(label.at(i));
+  }
+  return out;
+}
+
+// --- Index paths -----------------------------------------------------------
+// `Node` has `rows`; each row has `kind`, `enabled` and a pointer-like `sub`.
+// path[k] is the lit row of level k (-1 for none), as Pion sends it.
+
+template <typename Node>
+const Node* PageMenuLevelNode(const Node& root,
+                              const std::vector<int>& path,
+                              size_t level) {
+  const Node* node = &root;
+  for (size_t k = 0; k < level; ++k) {
+    if (k >= path.size() || path.at(k) < 0 ||
+        static_cast<size_t>(path.at(k)) >= node->rows.size()) {
+      return nullptr;
+    }
+    const auto& row = node->rows.at(static_cast<size_t>(path.at(k)));
+    if (row.kind != PageMenuRowKind::kSubmenu || !row.enabled || !row.sub) {
+      return nullptr;
+    }
+    node = &*row.sub;
+  }
+  return node;
+}
+
+// How many levels are open (page_menu_depth): the first while it has rows,
+// then each level the path reaches through an enabled, non-empty submenu.
+template <typename Node>
+size_t PageMenuOpenDepth(const Node& root, const std::vector<int>& path) {
+  if (root.rows.empty()) {
+    return 0;
+  }
+  size_t depth = 1;
+  while (depth < path.size()) {
+    const Node* node = PageMenuLevelNode(root, path, depth);
+    if (!node || node->rows.empty()) {
+      break;
+    }
+    ++depth;
+  }
+  return depth;
+}
+
+// page_menu_selectable: enabled, not a separator or title, and a submenu only
+// with rows.
+template <typename Row>
+bool PageMenuSelectable(const Row& row) {
+  return row.enabled && row.kind != PageMenuRowKind::kSeparator &&
+         row.kind != PageMenuRowKind::kTitle &&
+         (row.kind != PageMenuRowKind::kSubmenu ||
+          (row.sub && !row.sub->rows.empty()));
+}
+
+// The node and row a `pageMenuActivate` path names, when that row runs a
+// command (selectable and not a submenu).
+template <typename Node>
+const Node* PageMenuActivationNode(const Node& root,
+                                   const std::vector<int>& path,
+                                   size_t* row_index) {
+  if (path.empty()) {
+    return nullptr;
+  }
+  const Node* node = PageMenuLevelNode(root, path, path.size() - 1);
+  const int i = path.back();
+  if (!node || i < 0 || static_cast<size_t>(i) >= node->rows.size()) {
+    return nullptr;
+  }
+  const auto& row = node->rows.at(static_cast<size_t>(i));
+  if (!PageMenuSelectable(row) || row.kind == PageMenuRowKind::kSubmenu) {
+    return nullptr;
+  }
+  *row_index = static_cast<size_t>(i);
+  return node;
+}
+
+// --- Keys --------------------------------------------------------------------
+// The host's copy of page_menu_key (Chromium's MenuController rules) for when
+// the menu windows never take the keyboard focus: the arrows move along the
+// deepest open level (wrapping, over rows that are not selectable),
+// Right/Enter open a submenu on its first row, Left/Escape close the deepest
+// submenu, Escape on the first level cancels, Enter on a command activates.
+
+enum class PageMenuKey { kUp, kDown, kLeft, kRight, kEnter, kEscape };
+enum class PageMenuKeyAct { kStay, kActivate, kCancel };
+
+template <typename Node>
+int PageMenuNextRow(const Node& node, int from, int step) {
+  const int n = static_cast<int>(node.rows.size());
+  int i = from;
+  for (int tries = 0; tries < n; ++tries) {
+    i = (i < 0 && step < 0) ? n - 1 : (i + step + n) % n;
+    if (PageMenuSelectable(node.rows.at(static_cast<size_t>(i)))) {
+      return i;
+    }
+  }
+  return -1;
+}
+
+template <typename Node>
+PageMenuKeyAct PageMenuApplyKey(const Node& root,
+                                std::vector<int>& path,
+                                PageMenuKey key) {
+  const size_t depth = PageMenuOpenDepth(root, path);
+  if (depth == 0) {
+    return PageMenuKeyAct::kCancel;
+  }
+  path.resize(depth, -1);
+  const size_t lv = depth - 1;
+  const Node& node = *PageMenuLevelNode(root, path, lv);
+  int& lit = path.at(lv);
+  const bool lit_ok = lit >= 0 && static_cast<size_t>(lit) < node.rows.size() &&
+                      PageMenuSelectable(node.rows.at(static_cast<size_t>(lit)));
+  switch (key) {
+    case PageMenuKey::kUp:
+    case PageMenuKey::kDown:
+      lit = PageMenuNextRow(node, lit, key == PageMenuKey::kDown ? 1 : -1);
+      return PageMenuKeyAct::kStay;
+    case PageMenuKey::kRight:
+    case PageMenuKey::kEnter:
+      if (!lit_ok) {
+        return PageMenuKeyAct::kStay;
+      }
+      if (const auto& row = node.rows.at(static_cast<size_t>(lit));
+          row.kind == PageMenuRowKind::kSubmenu) {
+        path.push_back(PageMenuNextRow(*row.sub, -1, 1));
+        return PageMenuKeyAct::kStay;
+      }
+      return key == PageMenuKey::kEnter ? PageMenuKeyAct::kActivate
+                                        : PageMenuKeyAct::kStay;
+    case PageMenuKey::kLeft:
+    case PageMenuKey::kEscape:
+      if (lv > 0) {
+        path.pop_back();
+        return PageMenuKeyAct::kStay;
+      }
+      return key == PageMenuKey::kEscape ? PageMenuKeyAct::kCancel
+                                         : PageMenuKeyAct::kStay;
+  }
+  return PageMenuKeyAct::kStay;
+}
+
+// Pion's modifier bits (ui::mod_shift_key 1, mod_ctrl 2, mod_alt 4, mod_cmd 8)
+// as ui::EF_* event flags (EF_SHIFT_DOWN 1 << 1, EF_CONTROL_DOWN 1 << 2,
+// EF_ALT_DOWN 1 << 3, EF_COMMAND_DOWN 1 << 4).
+inline int PageMenuModsToEventFlags(int mods) {
+  int flags = 0;
+  if (mods & 1) {
+    flags |= 1 << 1;
+  }
+  if (mods & 2) {
+    flags |= 1 << 2;
+  }
+  if (mods & 4) {
+    flags |= 1 << 3;
+  }
+  if (mods & 8) {
+    flags |= 1 << 4;
+  }
+  return flags;
+}
+
+// --- Geometry (screen DIPs) ------------------------------------------------
+
+struct PageMenuRect {
+  double x = 0;
+  double y = 0;
+  double w = 0;
+  double h = 0;
+};
+
+// page_menu_place: right of / below `anchor`, flipped to end at `flip_x`
+// (the anchor itself when absent) / above when it would cross the work area's
+// edge, then held inside it. Any coordinate may be negative (a display left
+// of or above the primary one).
+inline PageMenuRect PlacePageMenu(double ax,
+                                  double ay,
+                                  double w,
+                                  double h,
+                                  const PageMenuRect& work,
+                                  std::optional<double> flip_x = std::nullopt,
+                                  double row_h = 0.0) {
+  const double left_x = flip_x.value_or(ax);
+  double x = ax + w <= work.x + work.w ? ax : left_x - w;
+  double y = ay + h <= work.y + work.h ? ay : ay + row_h - h;
+  x = std::max(work.x, std::min(x, work.x + work.w - w));
+  y = std::max(work.y, std::min(y, work.y + work.h - h));
+  return {x, y, w, h};
+}
+
+// The first level's window for a click at (cx, cy): its card's corner on the
+// point (the window leaves the shadow room round the card).
+inline PageMenuRect PlaceRootPageMenu(double cx,
+                                      double cy,
+                                      double w,
+                                      double h,
+                                      const PageMenuRect& work) {
+  return PlacePageMenu(cx - kPageMenuShadowPad, cy - kPageMenuShadowPad, w, h,
+                       work, cx + kPageMenuShadowPad,
+                       2.0 * kPageMenuShadowPad);
+}
+
+// A submenu's window for its parent row: the card overlaps the parent card by
+// kPageMenuSubOverlap and its first row lines up with the parent row
+// (window y = row.y - card pad - shadow pad); flipped to the parent's left /
+// bottom-aligned with the row when it would leave the work area. `row` is in
+// the parent window's coordinates.
+inline PageMenuRect PlaceSubPageMenu(const PageMenuRect& parent_window,
+                                     const PageMenuRect& row,
+                                     double w,
+                                     double h,
+                                     const PageMenuRect& work) {
+  const double card_right =
+      parent_window.x + row.x + row.w + kPageMenuCardPad;
+  const double card_left = parent_window.x + row.x - kPageMenuCardPad;
+  const double inset = kPageMenuSubOverlap + kPageMenuShadowPad;
+  const double pad = kPageMenuCardPad + kPageMenuShadowPad;
+  return PlacePageMenu(card_right - inset, parent_window.y + row.y - pad, w, h,
+                       work, card_left + inset, row.h + 2.0 * pad);
+}
+
+// The open submenu's card in its parent window's coordinates (`subRect`).
+inline PageMenuRect PageMenuSubRect(const PageMenuRect& parent_window,
+                                    const PageMenuRect& sub_window) {
+  return {sub_window.x - parent_window.x + kPageMenuShadowPad,
+          sub_window.y - parent_window.y + kPageMenuShadowPad,
+          sub_window.w - 2.0 * kPageMenuShadowPad,
+          sub_window.h - 2.0 * kPageMenuShadowPad};
+}
+
+// Top of row `index` inside its window (page_menu_row_top + shadow room),
+// for when Pion has not reported the row yet.
+inline double PageMenuRowTop(const std::vector<PageMenuRowKind>& kinds,
+                             size_t index) {
+  double y = kPageMenuShadowPad + kPageMenuCardPad;
+  for (size_t i = 0; i < index && i < kinds.size(); ++i) {
+    y += (kinds.at(i) == PageMenuRowKind::kSeparator ? kPageMenuSepH
+                                                     : kPageMenuRowH) +
+         kPageMenuGap;
+  }
+  return y;
+}
+
+// The window a level wants before Pion measures it: exact height, width from
+// the longest label / accelerator (the card clamps to 220..380pt).
+inline double EstimatePageMenuHeight(
+    const std::vector<PageMenuRowKind>& kinds) {
+  if (kinds.empty()) {
+    return 2.0 * (kPageMenuShadowPad + kPageMenuCardPad);
+  }
+  return PageMenuRowTop(kinds, kinds.size()) - kPageMenuGap +
+         kPageMenuCardPad + kPageMenuShadowPad;
+}
+
+inline double EstimatePageMenuWidth(size_t max_label_chars,
+                                    size_t max_accel_chars,
+                                    bool icons,
+                                    bool submenus) {
+  double w = 2.0 * kPageMenuCardPad + 20.0 + 7.0 * max_label_chars;
+  if (icons) {
+    w += 26.0;
+  }
+  if (max_accel_chars > 0) {
+    w += 14.0 + 6.5 * max_accel_chars;
+  }
+  if (submenus) {
+    w += 22.0;
+  }
+  w = std::max(kPageMenuMinW, std::min(w, kPageMenuMaxW));
+  return w + 2.0 * kPageMenuShadowPad;
+}
+
+}  // namespace zan
+
+#endif  // CHROME_BROWSER_UI_ZAN_ZAN_CONTEXT_MENU_POLICY_H_

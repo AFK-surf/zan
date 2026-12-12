@@ -9,7 +9,8 @@
       "engine/patches/0004-sidebar-and-frame.patch",
       "engine/patches/0005-windows-compact-header.patch",
       "engine/patches/0006-mac-identity-and-branding.patch",
-      "engine/patches/0007-peek-entry-points.patch"
+      "engine/patches/0007-peek-entry-points.patch",
+      "engine/patches/0008-page-context-menu.patch"
     ]
   },
   "upstreamPatches": [
@@ -57,7 +58,9 @@
     "content/browser/renderer_host/render_frame_host_impl.cc",
     "components/download/public/common/download_url_parameters.h",
     "third_party/blink/renderer/platform/loader/fetch/resource_request.h",
-    "third_party/blink/renderer/core/loader/frame_loader.cc"
+    "third_party/blink/renderer/core/loader/frame_loader.cc",
+    "chrome/browser/ui/views/renderer_context_menu/render_view_context_menu_views.cc",
+    "chrome/browser/ui/cocoa/renderer_context_menu/render_view_context_menu_mac_cocoa.mm"
   ],
   "upstreamReadOnly": [
     "content/gpu/gpu_child_thread.cc",
