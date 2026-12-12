@@ -41,7 +41,15 @@
     "chrome/browser/prefs/session_startup_pref.cc",
     "chrome/browser/prefs/BUILD.gn",
     "chrome/browser/ui/startup/startup_browser_creator.cc",
-    "chrome/browser/sessions/session_service.cc"
+    "chrome/browser/sessions/session_service.cc",
+    "chrome/browser/renderer_context_menu/render_view_context_menu.cc",
+    "chrome/browser/download/chrome_download_manager_delegate.cc",
+    "third_party/blink/public/mojom/frame/frame.mojom",
+    "third_party/blink/renderer/core/frame/local_frame.cc",
+    "content/browser/renderer_host/render_frame_host_impl.cc",
+    "components/download/public/common/download_url_parameters.h",
+    "third_party/blink/renderer/platform/loader/fetch/resource_request.h",
+    "third_party/blink/renderer/core/loader/frame_loader.cc"
   ],
   "upstreamReadOnly": [
     "content/gpu/gpu_child_thread.cc",

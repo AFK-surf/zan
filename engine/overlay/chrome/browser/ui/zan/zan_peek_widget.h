@@ -1,7 +1,9 @@
 #ifndef CHROME_BROWSER_UI_ZAN_ZAN_PEEK_WIDGET_H_
 #define CHROME_BROWSER_UI_ZAN_ZAN_PEEK_WIDGET_H_
 
+#include <cstdint>
 #include <memory>
+#include <optional>
 #include <vector>
 
 #include "base/callback_list.h"
@@ -20,8 +22,14 @@ class BrowserWindowInterface;
 class GURL;
 
 namespace content {
+class JavaScriptDialogManager;
+struct Referrer;
 class WebContents;
-}
+}  // namespace content
+
+namespace url {
+class Origin;
+}  // namespace url
 
 namespace views {
 class View;
@@ -31,6 +39,7 @@ class WebView;
 namespace zan {
 
 class ZanPeekRootView;
+class ZanPeekTabArming;
 
 // Arc-style Peek: previews a link in a large rounded floating card above the
 // current page without creating a tab.
@@ -64,9 +73,19 @@ class ZanPeekWidget : public content::WebContentsDelegate,
   // Only http:// and https:// URLs may be previewed.
   static bool IsAllowedUrl(const GURL& url);
 
+  // The Peek owned by `browser`'s window, if any.
+  static ZanPeekWidget* FromBrowser(const BrowserWindowInterface* browser);
+  // The Peek currently showing `contents`, if any.
+  static ZanPeekWidget* FromContents(const content::WebContents* contents);
+
   // Opens Peek on `url`, or navigates the open Peek to it. Returns false for
   // disallowed URLs or when the browser window is unavailable.
   bool Open(const GURL& url);
+  // Same, for a link followed from a page: the load carries that page's
+  // `referrer` and `initiator_origin` like a link navigation would.
+  bool Open(const GURL& url,
+            const content::Referrer& referrer,
+            const std::optional<url::Origin>& initiator_origin);
 
   // Dismisses Peek and discards its page. Returns whether it was open. Safe to
   // call from any callback (widget, button, WebContentsDelegate): the widget
@@ -97,6 +116,8 @@ class ZanPeekWidget : public content::WebContentsDelegate,
   base::CallbackListSubscription RegisterStateChangedCallback(
       base::RepeatingClosure callback);
 
+  base::WeakPtr<ZanPeekWidget> GetWeakPtr();
+
   // content::WebContentsDelegate:
   content::WebContents* OpenURLFromTab(
       content::WebContents* source,
@@ -116,6 +137,8 @@ class ZanPeekWidget : public content::WebContentsDelegate,
   void LoadingStateChanged(content::WebContents* source,
                            bool should_show_loading_ui) override;
   void CloseContents(content::WebContents* source) override;
+  content::JavaScriptDialogManager* GetJavaScriptDialogManager(
+      content::WebContents* source) override;
   bool HandleKeyboardEvent(content::WebContents* source,
                            const input::NativeWebKeyboardEvent& event) override;
   void RunFileChooser(content::RenderFrameHost* render_frame_host,
@@ -145,10 +168,18 @@ class ZanPeekWidget : public content::WebContentsDelegate,
   bool EnsureWidget();
   void SyncBounds();
   void ShowAndFocus();
-  // Detaches the WebContents from the WebView and this delegate and returns
-  // ownership to the caller.
+  // Detaches the WebContents from the WebView and this delegate (cancelling
+  // its JavaScript dialogs first) and returns ownership to the caller. May
+  // return null if a dialog callback re-entered and discarded the page.
   std::unique_ptr<content::WebContents> TakeContents();
+  // Cancels the Peek page's dialogs with reset_state=true while this is still
+  // its delegate. Re-entrancy safe.
+  void CancelPageDialogs();
   void CloseIfFocusMovedToBrowser();
+  // A JavaScript dialog of the Peek page closed: give Peek its focus back, as
+  // the dialog hands activation to the browser window, which would otherwise
+  // read as a click back into the browser.
+  void OnPageDialogClosed();
   bool CanPromoteToSplit() const;
   void UpdateControls();
   void DeletePending();
@@ -169,6 +200,17 @@ class ZanPeekWidget : public content::WebContentsDelegate,
   std::vector<std::unique_ptr<content::WebContents>> pending_contents_;
 
   views::UnhandledKeyboardEventHandler unhandled_keyboard_event_handler_;
+  // Forwards to the app-modal manager and counts the Peek page's open dialogs:
+  // while one is up (and as it hands focus back) Peek is not blur-dismissed.
+  class PageDialogManager;
+  std::unique_ptr<PageDialogManager> dialog_manager_;
+  int open_page_dialogs_ = 0;
+  bool cancelling_page_dialogs_ = false;
+  // Bumped whenever `contents_` is created or handed off, so posted work for
+  // one Peek page never acts on the next.
+  uint64_t contents_generation_ = 0;
+  // Arms this window's tabs for Alt/Option+click into Peek.
+  std::unique_ptr<ZanPeekTabArming> tab_arming_;
   base::RepeatingClosureList state_changed_callbacks_;
   base::ScopedMultiSourceObservation<views::Widget, views::WidgetObserver>
       widget_observations_{this};

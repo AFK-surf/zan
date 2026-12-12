@@ -67,6 +67,14 @@ const ALREADY_PATCHED_STUBS = {
   "chrome/browser/extensions/api/messaging/launch_context_posix.cc": "// ZAN_MAC_CHROME_NATIVE_MESSAGING_FALLBACK\n",
   "chrome/browser/ui/views/frame/layout/browser_view_tabbed_layout_impl.cc": "// ZAN_VTS_ZERO_DIP_SINGLE_REFLOW_V2\n",
   "tools/grit/grit/node/message.py": "# ZAN_UI_BRANDING_STRINGS\n",
+  "chrome/browser/renderer_context_menu/render_view_context_menu.cc": "// ZAN_OPEN_LINK_IN_PEEK_V1\n",
+  "chrome/browser/download/chrome_download_manager_delegate.cc": "// ZAN_ALT_CLICK_PEEK_V1\n",
+  "third_party/blink/public/mojom/frame/frame.mojom": "// ZAN_DOWNLOAD_HYPERLINK_SIGNAL_V1\n",
+  "third_party/blink/renderer/core/frame/local_frame.cc": "// ZAN_DOWNLOAD_HYPERLINK_SIGNAL_V1\n",
+  "content/browser/renderer_host/render_frame_host_impl.cc": "// ZAN_DOWNLOAD_HYPERLINK_SIGNAL_V1\n",
+  "components/download/public/common/download_url_parameters.h": "// ZAN_DOWNLOAD_HYPERLINK_SIGNAL_V1\n",
+  "third_party/blink/renderer/platform/loader/fetch/resource_request.h": "// ZAN_DOWNLOAD_HYPERLINK_SIGNAL_V1\n",
+  "third_party/blink/renderer/core/loader/frame_loader.cc": "// ZAN_DOWNLOAD_HYPERLINK_SIGNAL_V1\n",
 };
 
 const TABBED_LAYOUT_TARGET = `source_set("browser_view_tabbed_layout_impl") {
@@ -2513,5 +2521,365 @@ ${MEMBER_RESTORE_ANCHORS}`;
     assert.doesNotMatch(runApply(dir), /^patched:/m);
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+// Excerpts of the M160 (160.0.8195.19) upstream files at the Peek hook points.
+const M160_RENDER_VIEW_CONTEXT_MENU_CC = `#include "chrome/browser/renderer_context_menu/render_view_context_menu.h"
+
+using extensions::MenuItem;
+using extensions::MenuManager;
+
+namespace {
+
+constexpr int kMaxContentCustomCommands = 1000;
+
+}  // namespace
+
+void RenderViewContextMenu::RecordShownItem(int id, bool is_submenu) {
+  // The "RenderViewContextMenu.Shown" histogram is not recorded for submenus.
+  if (is_submenu) {
+    return;
+  }
+}
+
+void RenderViewContextMenu::AppendLinkItems() {
+  if (!params_.link_url.is_empty()) {
+#if !BUILDFLAG(IS_ANDROID)
+    if (show_open_in_new_tab) {
+      if (IsNormalBrowser()) {
+        const int command_index =
+            menu_model_
+                .GetIndexOfCommandId(IDC_CONTENT_CONTEXT_OPENLINKSPLITVIEW)
+                .value();
+        menu_model_.SetElementIdentifierAt(command_index,
+                                           kOpenLinkInSplitMenuItem);
+      }
+    }
+#endif
+
+    if (params_.link_url.is_valid()) {
+      AppendProtocolHandlerSubMenu();
+    }
+  }
+}
+
+bool RenderViewContextMenu::IsCommandIdEnabled(int id) const {
+  bool navigation_allowed = true;
+  bool isolated_mode_enabled =
+      enterprise_isolated_mode::IsolatedModeReplacesIncognito(GetProfile());
+
+  switch (id) {
+    case IDC_BACK:
+      return embedder_web_contents_->GetController().CanGoBack();
+  }
+}
+
+void RenderViewContextMenu::ExecuteCommand(int id, int event_flags) {
+  RenderViewContextMenuBase::ExecuteCommand(id, event_flags);
+  if (command_executed_) {
+    return;
+  }
+}
+`;
+
+const M160_CHROME_DOWNLOAD_MANAGER_DELEGATE_CC = `#include "chrome/browser/download/chrome_download_manager_delegate.h"
+
+using safe_browsing::DownloadFileType;
+using ConnectionType = net::NetworkChangeNotifier::ConnectionType;
+
+namespace {
+}  // namespace
+
+void ChromeDownloadManagerDelegate::SanitizeDownloadParameters(
+    download::DownloadUrlParameters* params) {
+  if (profile_->GetPrefs()->GetBoolean(
+          policy::policy_prefs::kForceGoogleSafeSearch)) {
+    GURL safe_url;
+    safe_search_api::ForceGoogleSafeSearch(params->url(), &safe_url);
+    if (!safe_url.is_empty()) {
+      params->set_url(std::move(safe_url));
+    }
+  }
+}
+
+void ChromeDownloadManagerDelegate::OpenDownloadUsingPlatformHandler(
+    DownloadItem* download) {
+}
+
+void ChromeDownloadManagerDelegate::CheckDownloadAllowed(
+    const content::WebContents::Getter& web_contents_getter,
+    const GURL& url,
+    const std::string& request_method,
+    std::optional<url::Origin> request_initiator,
+    bool from_download_cross_origin_redirect,
+    bool content_initiated,
+    const std::string& mime_type,
+    std::optional<ui::PageTransition> page_transition,
+    content::CheckDownloadAllowedCallback check_download_allowed_cb) {
+  CHECK_CURRENTLY_ON(BrowserThread::UI, base::NotFatalUntil::M161);
+  content::WebContents* web_contents = web_contents_getter.Run();
+}
+`;
+
+test("Peek entry-point patches (link context menu + Alt+click download claim) are cold-applicable and 2x idempotent", () => {
+  const menuRel = "chrome/browser/renderer_context_menu/render_view_context_menu.cc";
+  const downloadRel = "chrome/browser/download/chrome_download_manager_delegate.cc";
+  const dir = createFixtureTree({
+    ...APPLY_PATCH_MARKERS,
+    [menuRel]: M160_RENDER_VIEW_CONTEXT_MENU_CC,
+    [downloadRel]: M160_CHROME_DOWNLOAD_MANAGER_DELEGATE_CC,
+  });
+  try {
+    const first = runApply(dir);
+    assert.match(first, /^patched: chrome\/browser\/renderer_context_menu\/render_view_context_menu\.cc$/m);
+    assert.match(first, /^patched: chrome\/browser\/download\/chrome_download_manager_delegate\.cc$/m);
+    const read = (rel) => fs.readFileSync(path.join(dir, rel), "utf8");
+    const menu = read(menuRel);
+    const download = read(downloadRel);
+
+    // The command id literal must match the overlay header that owns it.
+    const policy = fs.readFileSync(
+      path.join(scriptDir, "../overlay/chrome/browser/ui/zan/zan_peek_policy.h"), "utf8");
+    const policyId = policy.match(/kZanOpenLinkInPeekCommandId = (\d+);/)[1];
+    assert.equal(menu.match(/kZanOpenLinkInPeekCommandId = (\d+);/)[1], policyId);
+
+    // Declarations sit outside the anonymous namespace and match the overlay.
+    assert.ok(menu.indexOf("namespace zan {") < menu.indexOf("namespace {\n"));
+    const entry = fs.readFileSync(
+      path.join(scriptDir, "../overlay/chrome/browser/ui/zan/zan_peek_entry_points.h"), "utf8");
+    const squash = (text) => text.replace(/\s+/g, " ");
+    for (const decl of [
+      "bool ShouldOfferPeekForLink(content::WebContents* source, const GURL& link_url);",
+      "bool OpenLinkInPeek(content::WebContents* source, const GURL& url, const content::Referrer& referrer, const std::optional<url::Origin>& initiator_origin);",
+    ]) {
+      assert.ok(squash(menu).includes(decl), decl);
+      assert.ok(squash(entry).includes(decl), decl);
+    }
+    for (const decl of [
+      "void ClaimDownloadForPeek(const download::DownloadUrlParameters& params);",
+      "bool TakeDownloadForPeek(content::WebContents* web_contents, const GURL& url);",
+    ]) {
+      assert.ok(squash(download).includes(decl), decl);
+      assert.ok(squash(entry).includes(decl), decl);
+    }
+
+    // Item follows the split view item; enabled-state has its own branch; the
+    // command runs before RenderViewContextMenuBase::ExecuteCommand (whose
+    // RecordUsedItem() is NOTREACHED for unknown ids).
+    assert.ok(menu.indexOf("kOpenLinkInSplitMenuItem") < menu.indexOf('u"Open link in Peek"'));
+    assert.ok(menu.indexOf('u"Open link in Peek"') < menu.indexOf("AppendProtocolHandlerSubMenu();"));
+    assert.match(menu, /if \(id == zan::kZanOpenLinkInPeekCommandId\) \{\n    return navigation_allowed && IsOpenLinkAllowedByDlp\(params_\.link_url\) &&/);
+    const exec = menu.slice(menu.indexOf("void RenderViewContextMenu::ExecuteCommand("));
+    assert.ok(exec.indexOf("zan::OpenLinkInPeek(") < exec.indexOf("RenderViewContextMenuBase::ExecuteCommand("));
+    assert.match(exec, /CreateReferrer\(params_\.link_url, params_\),\n\s+params_\.frame_origin\);/);
+    const shown = menu.slice(menu.indexOf("void RenderViewContextMenu::RecordShownItem("));
+    assert.ok(shown.indexOf("kZanOpenLinkInPeekCommandId") < shown.indexOf("if (is_submenu)"));
+
+    // Claim at the end of SanitizeDownloadParameters (after the SafeSearch URL
+    // rewrite) and deny at the top of CheckDownloadAllowed.
+    const sanitize = download.slice(download.indexOf("::SanitizeDownloadParameters("));
+    assert.ok(sanitize.indexOf("params->set_url(std::move(safe_url));") < sanitize.indexOf("zan::ClaimDownloadForPeek(*params);"));
+    assert.ok(sanitize.indexOf("zan::ClaimDownloadForPeek(*params);") < sanitize.indexOf("::OpenDownloadUsingPlatformHandler("));
+    const check = download.slice(download.indexOf("::CheckDownloadAllowed("));
+    assert.ok(check.indexOf("zan::TakeDownloadForPeek(web_contents_getter.Run(), url)") <
+              check.indexOf("content::WebContents* web_contents = web_contents_getter.Run();"));
+    assert.match(check, /if \(content_initiated &&\n      zan::TakeDownloadForPeek\(web_contents_getter\.Run\(\), url\)\) \{\n    OnCheckDownloadAllowedFailed\(std::move\(check_download_allowed_cb\)\);\n    return;\n  \}/);
+
+    // Warm re-apply is a no-op and byte-identical.
+    for (let i = 0; i < 2; i++) {
+      assert.doesNotMatch(runApply(dir), /^patched:/m);
+      assert.strictEqual(read(menuRel), menu);
+      assert.strictEqual(read(downloadRel), download);
+    }
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("Peek entry-point patches fail loudly when an M160 anchor moved", () => {
+  const menuRel = "chrome/browser/renderer_context_menu/render_view_context_menu.cc";
+  const downloadRel = "chrome/browser/download/chrome_download_manager_delegate.cc";
+  for (const [rel, src, label] of [
+    [menuRel, M160_RENDER_VIEW_CONTEXT_MENU_CC.replace("  RenderViewContextMenuBase::ExecuteCommand(id, event_flags);\n", ""), "context_menu_peek:execute"],
+    [downloadRel, M160_CHROME_DOWNLOAD_MANAGER_DELEGATE_CC.replace("CHECK_CURRENTLY_ON(BrowserThread::UI, base::NotFatalUntil::M161);", "DCHECK_CURRENTLY_ON(BrowserThread::UI);"), "download_delegate_peek:take"],
+  ]) {
+    const dir = createFixtureTree({
+      ...APPLY_PATCH_MARKERS,
+      [menuRel]: M160_RENDER_VIEW_CONTEXT_MENU_CC,
+      [downloadRel]: M160_CHROME_DOWNLOAD_MANAGER_DELEGATE_CC,
+      [rel]: src,
+    });
+    try {
+      assert.throws(
+        () => execFileSync(process.execPath, [applyPatchesPath, dir], { encoding: "utf8", stdio: "pipe" }),
+        (err) => String(err.stderr).includes(`Anchor not found (${label})`),
+      );
+      assert.strictEqual(fs.readFileSync(path.join(dir, rel), "utf8"), src);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  }
+});
+
+
+// Excerpts of M160 (160.0.8195.19) at the download hyperlink-signal seams.
+const M160_HYPERLINK_SIGNAL_FILES = {
+  "third_party/blink/public/mojom/frame/frame.mojom": `struct DownloadURLParams {
+  url.mojom.Url url;
+  network.mojom.RedirectMode cross_origin_redirects;
+
+  // Whether to prompt the user for a destination filepath.
+  bool should_prompt_for_save_location = false;
+
+  // True when the download was preceded by a recent gesture from the user.
+  bool has_user_gesture = false;
+};
+
+// Actions browser can ask renderer to perform on a Plugin.
+`,
+  "third_party/blink/renderer/core/frame/local_frame.cc": `void LocalFrame::SaveImageAt(const gfx::Point& window_point) {
+  auto params = mojom::blink::DownloadURLParams::New();
+  params->should_prompt_for_save_location = true;
+  GetLocalFrameHostRemote().DownloadURL(std::move(params));
+}
+
+void LocalFrame::DownloadURL(
+    const ResourceRequest& request,
+    network::mojom::blink::RedirectMode cross_origin_redirect_behavior,
+    mojo::PendingRemote<mojom::blink::BlobURLToken> blob_url_token) {
+  auto params = mojom::blink::DownloadURLParams::New();
+  params->cross_origin_redirects = cross_origin_redirect_behavior;
+  params->blob_url_token = std::move(blob_url_token);
+  params->has_user_gesture = request.HasUserGesture();
+
+  GetLocalFrameHostRemote().DownloadURL(std::move(params));
+}
+`,
+  "content/browser/renderer_host/render_frame_host_impl.cc": `void RenderFrameHostImpl::DownloadURL(
+    blink::mojom::DownloadURLParamsPtr blink_parameters) {
+  parameters->set_content_initiated(true);
+  parameters->set_has_user_gesture(blink_parameters->has_user_gesture &&
+                                   HasTransientUserActivation());
+  parameters->set_suggested_name(
+      blink_parameters->suggested_name.value_or(std::u16string()));
+}
+`,
+  "third_party/blink/renderer/platform/loader/fetch/resource_request.h": `#include "base/time/time.h"
+
+class PLATFORM_EXPORT ResourceRequestHead {
+ public:
+  bool HasTextFragmentToken() const { return has_text_fragment_token_; }
+  void SetHasTextFragmentToken(bool);
+
+ private:
+  bool has_text_fragment_token_ : 1;
+};
+`,
+  "third_party/blink/renderer/core/loader/frame_loader.cc": `void FrameLoader::StartNavigation(FrameLoadRequest& request,
+                                  WebFrameLoadType frame_load_type) {
+  ResourceRequest& resource_request = request.GetResourceRequest();
+  bool text_fragment_token = GetDocumentLoader()->ConsumeTextFragmentToken();
+
+  resource_request.SetHasTextFragmentToken(text_fragment_token);
+
+  Client()->BeginNavigation(
+      resource_request, request.GetRequestorBaseURL(), request.GetFrameType());
+}
+`,
+  "components/download/public/common/download_url_parameters.h": `#include "base/functional/callback.h"
+#include "base/types/optional_ref.h"
+
+class COMPONENTS_DOWNLOAD_EXPORT DownloadUrlParameters {
+ public:
+  void set_has_user_gesture(bool has_user_gesture) {
+    has_user_gesture_ = has_user_gesture;
+  }
+
+  bool has_user_gesture() const { return has_user_gesture_; }
+
+ private:
+  bool has_user_gesture_;
+  bool update_first_party_url_on_redirect_;
+};
+`,
+};
+
+test("download hyperlink-signal patches (mojom -> blink -> content -> DownloadUrlParameters) are cold-applicable and 2x idempotent", () => {
+  const dir = createFixtureTree({ ...APPLY_PATCH_MARKERS, ...M160_HYPERLINK_SIGNAL_FILES });
+  try {
+    const first = runApply(dir);
+    for (const rel of Object.keys(M160_HYPERLINK_SIGNAL_FILES)) {
+      assert.match(first, new RegExp(`^patched: ${rel.replace(/[.]/g, "\\.")}$`, "m"));
+    }
+    const read = (rel) => fs.readFileSync(path.join(dir, rel), "utf8");
+    const out = Object.fromEntries(Object.keys(M160_HYPERLINK_SIGNAL_FILES).map((rel) => [rel, read(rel)]));
+
+    const mojom = out["third_party/blink/public/mojom/frame/frame.mojom"];
+    const struct = mojom.slice(mojom.indexOf("struct DownloadURLParams {"), mojom.indexOf("// Actions browser"));
+    assert.match(struct, /  bool has_user_gesture = false;\n\n  \/\/ ZAN_DOWNLOAD_HYPERLINK_SIGNAL_V1[^]*  bool is_hyperlink_navigation = false;\n[^]*  mojo_base\.mojom\.TimeTicks input_start;\n\};\n/);
+
+    // The click's input start rides FrameLoadRequest -> ResourceRequest.
+    const resource = out["third_party/blink/renderer/platform/loader/fetch/resource_request.h"];
+    assert.match(resource, /base::TimeTicks ZanInputStartTime\(\) const \{ return zan_input_start_time_; \}/);
+    assert.match(resource, /  bool has_text_fragment_token_ : 1;\n  base::TimeTicks zan_input_start_time_;\n/);
+    const loader = out["third_party/blink/renderer/core/loader/frame_loader.cc"];
+    assert.ok(loader.indexOf("resource_request.SetZanInputStartTime(request.GetInputStartTime());") <
+              loader.indexOf("Client()->BeginNavigation("));
+
+    const frame = out["third_party/blink/renderer/core/frame/local_frame.cc"];
+    const saveImage = frame.slice(0, frame.indexOf("void LocalFrame::DownloadURL("));
+    assert.ok(!saveImage.includes("is_hyperlink_navigation"), "image saves stay non-hyperlink");
+    assert.match(frame, /params->has_user_gesture = request\.HasUserGesture\(\);\n  \/\/ ZAN_DOWNLOAD_HYPERLINK_SIGNAL_V1\n  params->is_hyperlink_navigation =\n      request\.GetRequestContext\(\) ==\n      mojom::blink::RequestContextType::HYPERLINK;\n  params->input_start = request\.ZanInputStartTime\(\);\n\n  GetLocalFrameHostRemote\(\)\.DownloadURL/);
+
+    const rfh = out["content/browser/renderer_host/render_frame_host_impl.cc"];
+    assert.ok(rfh.indexOf("HasTransientUserActivation());") < rfh.indexOf("parameters->set_is_hyperlink_navigation("));
+    assert.match(rfh, /parameters->set_is_hyperlink_navigation\(\n      blink_parameters->is_hyperlink_navigation\);\n  parameters->set_input_start\(blink_parameters->input_start\);/);
+
+    const params = out["components/download/public/common/download_url_parameters.h"];
+    assert.match(params, /void set_is_hyperlink_navigation\(bool is_hyperlink_navigation\) \{\n    is_hyperlink_navigation_ = is_hyperlink_navigation;\n  \}/);
+    assert.match(params, /bool is_hyperlink_navigation\(\) const \{ return is_hyperlink_navigation_; \}/);
+    assert.match(params, /  bool has_user_gesture_;\n  bool is_hyperlink_navigation_ = false;\n  base::TimeTicks input_start_;\n/);
+    assert.match(params, /#include "base\/functional\/callback.h"\n#include "base\/time\/time.h"\n/);
+    assert.match(params, /base::TimeTicks input_start\(\) const \{ return input_start_; \}/);
+
+    // The overlay reads exactly this getter.
+    const entry = fs.readFileSync(
+      path.join(scriptDir, "../overlay/chrome/browser/ui/zan/zan_peek_entry_points.cc"), "utf8");
+    assert.ok(entry.includes(".is_hyperlink_navigation = params.is_hyperlink_navigation(),"));
+    assert.ok(entry.includes("arm->Claim(params.input_start(),"));
+
+    for (let i = 0; i < 2; i++) {
+      assert.doesNotMatch(runApply(dir), /^patched:/m);
+      for (const [rel, text] of Object.entries(out)) {
+        assert.strictEqual(read(rel), text, rel);
+      }
+    }
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("download hyperlink-signal patches fail loudly when an M160 anchor moved", () => {
+  for (const [rel, from, to, label] of [
+    ["third_party/blink/public/mojom/frame/frame.mojom", "  bool has_user_gesture = false;\n};", "  bool has_user_gesture;\n};", "download_hyperlink_signal:mojom"],
+    ["third_party/blink/renderer/core/frame/local_frame.cc", "  params->has_user_gesture = request.HasUserGesture();\n", "", "download_hyperlink_signal:local_frame"],
+    ["content/browser/renderer_host/render_frame_host_impl.cc", "HasTransientUserActivation());", "HasTransientUserActivation(this));", "download_hyperlink_signal:render_frame_host"],
+    ["components/download/public/common/download_url_parameters.h", "  bool has_user_gesture_;\n", "  bool has_user_gesture_ = false;\n", "download_hyperlink_signal:member"],
+    ["third_party/blink/renderer/platform/loader/fetch/resource_request.h", "  bool has_text_fragment_token_ : 1;\n", "  bool has_text_fragment_token_;\n", "download_hyperlink_signal:resource_request_member"],
+    ["third_party/blink/renderer/core/loader/frame_loader.cc", "  resource_request.SetHasTextFragmentToken(text_fragment_token);\n", "", "download_hyperlink_signal:frame_loader"],
+  ]) {
+    const moved = M160_HYPERLINK_SIGNAL_FILES[rel].replace(from, to);
+    assert.notStrictEqual(moved, M160_HYPERLINK_SIGNAL_FILES[rel], label);
+    const dir = createFixtureTree({ ...APPLY_PATCH_MARKERS, ...M160_HYPERLINK_SIGNAL_FILES, [rel]: moved });
+    try {
+      assert.throws(
+        () => execFileSync(process.execPath, [applyPatchesPath, dir], { encoding: "utf8", stdio: "pipe" }),
+        (err) => String(err.stderr).includes(`Anchor not found (${label})`),
+      );
+      assert.strictEqual(fs.readFileSync(path.join(dir, rel), "utf8"), moved);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
   }
 });

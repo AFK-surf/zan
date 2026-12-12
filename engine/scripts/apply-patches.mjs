@@ -6853,6 +6853,308 @@ patchFile(
   }
 );
 
+// ZAN_OPEN_LINK_IN_PEEK_V1: "Open link in Peek" in the web page link context
+// menu (Views on Windows/Linux, and the Cocoa menu macOS builds from the same
+// model). The zan:: functions live in chrome/browser/ui/zan/
+// zan_peek_entry_points.cc (linked into the browser through
+// //chrome/browser/ui/zan); they are declared here so the upstream
+// renderer_context_menu target needs no new BUILD.gn dep. The command id is
+// zan::kZanOpenLinkInPeekCommandId (zan_peek_policy.h); 50110 is unused in M160
+// chrome_command_ids.h.
+patchFile("chrome/browser/renderer_context_menu/render_view_context_menu.cc", "ZAN_OPEN_LINK_IN_PEEK_V1", (src) => {
+  let out = replaceOnce(
+    src,
+    "using extensions::MenuManager;\n\nnamespace {\n",
+    `using extensions::MenuManager;
+
+// ZAN_OPEN_LINK_IN_PEEK_V1: defined in chrome/browser/ui/zan/zan_peek_entry_points.cc.
+namespace zan {
+inline constexpr int kZanOpenLinkInPeekCommandId = 50110;
+bool ShouldOfferPeekForLink(content::WebContents* source, const GURL& link_url);
+bool OpenLinkInPeek(content::WebContents* source,
+                    const GURL& url,
+                    const content::Referrer& referrer,
+                    const std::optional<url::Origin>& initiator_origin);
+}  // namespace zan
+
+namespace {
+`,
+    "context_menu_peek:declarations"
+  );
+  // Not in the UMA command table: skip the "Shown" histogram instead of
+  // logging "Update UmaEnumForCommand()" for every link menu.
+  out = replaceOnce(
+    out,
+    "void RenderViewContextMenu::RecordShownItem(int id, bool is_submenu) {\n",
+    `void RenderViewContextMenu::RecordShownItem(int id, bool is_submenu) {
+  if (id == zan::kZanOpenLinkInPeekCommandId) {
+    return;
+  }
+`,
+    "context_menu_peek:shown_metric"
+  );
+  out = replaceOnce(
+    out,
+    `        menu_model_.SetElementIdentifierAt(command_index,
+                                           kOpenLinkInSplitMenuItem);
+      }
+    }
+#endif
+
+    if (params_.link_url.is_valid()) {
+      AppendProtocolHandlerSubMenu();
+    }
+`,
+    `        menu_model_.SetElementIdentifierAt(command_index,
+                                           kOpenLinkInSplitMenuItem);
+      }
+    }
+#endif
+
+    if (show_open_in_new_tab &&
+        zan::ShouldOfferPeekForLink(source_web_contents_, params_.link_url)) {
+      menu_model_.AddItem(zan::kZanOpenLinkInPeekCommandId,
+                          u"Open link in Peek");
+    }
+
+    if (params_.link_url.is_valid()) {
+      AppendProtocolHandlerSubMenu();
+    }
+`,
+    "context_menu_peek:append_item"
+  );
+  out = replaceOnce(
+    out,
+    `      enterprise_isolated_mode::IsolatedModeReplacesIncognito(GetProfile());
+
+  switch (id) {
+    case IDC_BACK:
+`,
+    `      enterprise_isolated_mode::IsolatedModeReplacesIncognito(GetProfile());
+
+  if (id == zan::kZanOpenLinkInPeekCommandId) {
+    return navigation_allowed && IsOpenLinkAllowedByDlp(params_.link_url) &&
+           zan::ShouldOfferPeekForLink(source_web_contents_, params_.link_url);
+  }
+
+  switch (id) {
+    case IDC_BACK:
+`,
+    "context_menu_peek:enabled"
+  );
+  // Before RenderViewContextMenuBase::ExecuteCommand(): its RecordUsedItem()
+  // hits NOTREACHED() for ids missing from the UMA command table.
+  return replaceOnce(
+    out,
+    `void RenderViewContextMenu::ExecuteCommand(int id, int event_flags) {
+  RenderViewContextMenuBase::ExecuteCommand(id, event_flags);
+`,
+    `void RenderViewContextMenu::ExecuteCommand(int id, int event_flags) {
+  if (id == zan::kZanOpenLinkInPeekCommandId) {
+    command_executed_ = true;
+    zan::OpenLinkInPeek(source_web_contents_, params_.link_url,
+                        CreateReferrer(params_.link_url, params_),
+                        params_.frame_origin);
+    return;
+  }
+  RenderViewContextMenuBase::ExecuteCommand(id, event_flags);
+`,
+    "context_menu_peek:execute"
+  );
+});
+
+// ZAN_ALT_CLICK_PEEK_V1: Alt/Option+click on an http(s) link opens Peek
+// instead of downloading the link target. Blink turns an Alt-only click into a
+// DOWNLOAD navigation policy, which reaches the browser as
+// RenderFrameHostImpl::DownloadURL -> DownloadManagerImpl::DownloadUrl, never
+// as a navigation. DownloadUrl() calls SanitizeDownloadParameters() (full
+// request: referrer, redirect mode, suggested name, frame) and then, in the
+// same call stack and before any network request, CheckDownloadAllowed() (can
+// deny). The zan:: side requires a trusted Alt-only press recorded on the tab
+// moments earlier. Defined in chrome/browser/ui/zan/zan_peek_entry_points.cc.
+patchFile("chrome/browser/download/chrome_download_manager_delegate.cc", "ZAN_ALT_CLICK_PEEK_V1", (src) => {
+  let out = replaceOnce(
+    src,
+    "using ConnectionType = net::NetworkChangeNotifier::ConnectionType;\n",
+    `using ConnectionType = net::NetworkChangeNotifier::ConnectionType;
+
+// ZAN_ALT_CLICK_PEEK_V1: defined in chrome/browser/ui/zan/zan_peek_entry_points.cc.
+namespace zan {
+void ClaimDownloadForPeek(const download::DownloadUrlParameters& params);
+bool TakeDownloadForPeek(content::WebContents* web_contents, const GURL& url);
+}  // namespace zan
+`,
+    "download_delegate_peek:declarations"
+  );
+  out = replaceOnce(
+    out,
+    `      params->set_url(std::move(safe_url));
+    }
+  }
+}
+
+void ChromeDownloadManagerDelegate::OpenDownloadUsingPlatformHandler(`,
+    `      params->set_url(std::move(safe_url));
+    }
+  }
+  zan::ClaimDownloadForPeek(*params);
+}
+
+void ChromeDownloadManagerDelegate::OpenDownloadUsingPlatformHandler(`,
+    "download_delegate_peek:claim"
+  );
+  return replaceOnce(
+    out,
+    `    content::CheckDownloadAllowedCallback check_download_allowed_cb) {
+  CHECK_CURRENTLY_ON(BrowserThread::UI, base::NotFatalUntil::M161);
+`,
+    `    content::CheckDownloadAllowedCallback check_download_allowed_cb) {
+  CHECK_CURRENTLY_ON(BrowserThread::UI, base::NotFatalUntil::M161);
+  if (content_initiated &&
+      zan::TakeDownloadForPeek(web_contents_getter.Run(), url)) {
+    OnCheckDownloadAllowedFailed(std::move(check_download_allowed_cb));
+    return;
+  }
+`,
+    "download_delegate_peek:take"
+  );
+});
+
+// ZAN_DOWNLOAD_HYPERLINK_SIGNAL_V1: Blink sends Alt+clicked links and forms
+// alike as DownloadURL(url, kFollow), dropping method and body. Carry the
+// request context (HYPERLINK vs FORM/DOWNLOAD) and the navigation's input start
+// (the click event time, only on FrameLoadRequest) to DownloadUrlParameters,
+// for chrome/browser/ui/zan/zan_peek_entry_points.cc.
+patchFile("third_party/blink/renderer/platform/loader/fetch/resource_request.h", "ZAN_DOWNLOAD_HYPERLINK_SIGNAL_V1", (src) => {
+  const out = replaceOnce(
+    src,
+    "  void SetHasTextFragmentToken(bool);\n",
+    `  void SetHasTextFragmentToken(bool);
+
+  // ZAN_DOWNLOAD_HYPERLINK_SIGNAL_V1: FrameLoadRequest::GetInputStartTime().
+  base::TimeTicks ZanInputStartTime() const { return zan_input_start_time_; }
+  void SetZanInputStartTime(base::TimeTicks time) {
+    zan_input_start_time_ = time;
+  }
+`,
+    "download_hyperlink_signal:resource_request_accessors"
+  );
+  return replaceOnce(
+    out,
+    "  bool has_text_fragment_token_ : 1;\n",
+    "  bool has_text_fragment_token_ : 1;\n  base::TimeTicks zan_input_start_time_;\n",
+    "download_hyperlink_signal:resource_request_member"
+  );
+});
+
+patchFile("third_party/blink/renderer/core/loader/frame_loader.cc", "ZAN_DOWNLOAD_HYPERLINK_SIGNAL_V1", (src) =>
+  replaceOnce(
+    src,
+    "  resource_request.SetHasTextFragmentToken(text_fragment_token);\n",
+    `  resource_request.SetHasTextFragmentToken(text_fragment_token);
+  // ZAN_DOWNLOAD_HYPERLINK_SIGNAL_V1
+  resource_request.SetZanInputStartTime(request.GetInputStartTime());
+`,
+    "download_hyperlink_signal:frame_loader"
+  )
+);
+
+patchFile("third_party/blink/public/mojom/frame/frame.mojom", "ZAN_DOWNLOAD_HYPERLINK_SIGNAL_V1", (src) =>
+  replaceOnce(
+    src,
+    `  // True when the download was preceded by a recent gesture from the user.
+  bool has_user_gesture = false;
+};
+`,
+    `  // True when the download was preceded by a recent gesture from the user.
+  bool has_user_gesture = false;
+
+  // ZAN_DOWNLOAD_HYPERLINK_SIGNAL_V1: a followed link (request context
+  // HYPERLINK), and its navigation's input start (click event time).
+  bool is_hyperlink_navigation = false;
+  mojo_base.mojom.TimeTicks input_start;
+};
+`,
+    "download_hyperlink_signal:mojom"
+  )
+);
+
+patchFile("third_party/blink/renderer/core/frame/local_frame.cc", "ZAN_DOWNLOAD_HYPERLINK_SIGNAL_V1", (src) =>
+  replaceOnce(
+    src,
+    "  params->has_user_gesture = request.HasUserGesture();\n",
+    `  params->has_user_gesture = request.HasUserGesture();
+  // ZAN_DOWNLOAD_HYPERLINK_SIGNAL_V1
+  params->is_hyperlink_navigation =
+      request.GetRequestContext() ==
+      mojom::blink::RequestContextType::HYPERLINK;
+  params->input_start = request.ZanInputStartTime();
+`,
+    "download_hyperlink_signal:local_frame"
+  )
+);
+
+patchFile("content/browser/renderer_host/render_frame_host_impl.cc", "ZAN_DOWNLOAD_HYPERLINK_SIGNAL_V1", (src) =>
+  replaceOnce(
+    src,
+    `  parameters->set_has_user_gesture(blink_parameters->has_user_gesture &&
+                                   HasTransientUserActivation());
+`,
+    `  parameters->set_has_user_gesture(blink_parameters->has_user_gesture &&
+                                   HasTransientUserActivation());
+  // ZAN_DOWNLOAD_HYPERLINK_SIGNAL_V1 (renderer hints).
+  parameters->set_is_hyperlink_navigation(
+      blink_parameters->is_hyperlink_navigation);
+  parameters->set_input_start(blink_parameters->input_start);
+`,
+    "download_hyperlink_signal:render_frame_host"
+  )
+);
+
+patchFile("components/download/public/common/download_url_parameters.h", "ZAN_DOWNLOAD_HYPERLINK_SIGNAL_V1", (src) => {
+  let out = replaceOnce(
+    src,
+    '#include "base/functional/callback.h"\n',
+    '#include "base/functional/callback.h"\n#include "base/time/time.h"\n',
+    "download_hyperlink_signal:time_include"
+  );
+  out = replaceOnce(
+    out,
+    `  void set_has_user_gesture(bool has_user_gesture) {
+    has_user_gesture_ = has_user_gesture;
+  }
+`,
+    `  void set_has_user_gesture(bool has_user_gesture) {
+    has_user_gesture_ = has_user_gesture;
+  }
+
+  // ZAN_DOWNLOAD_HYPERLINK_SIGNAL_V1: blink DownloadURLParams fields.
+  void set_is_hyperlink_navigation(bool is_hyperlink_navigation) {
+    is_hyperlink_navigation_ = is_hyperlink_navigation;
+  }
+  void set_input_start(base::TimeTicks input_start) {
+    input_start_ = input_start;
+  }
+`,
+    "download_hyperlink_signal:setter"
+  );
+  out = replaceOnce(
+    out,
+    "  bool has_user_gesture() const { return has_user_gesture_; }\n",
+    `  bool has_user_gesture() const { return has_user_gesture_; }
+  bool is_hyperlink_navigation() const { return is_hyperlink_navigation_; }
+  base::TimeTicks input_start() const { return input_start_; }
+`,
+    "download_hyperlink_signal:getter"
+  );
+  return replaceOnce(
+    out,
+    "  bool has_user_gesture_;\n",
+    "  bool has_user_gesture_;\n  bool is_hyperlink_navigation_ = false;\n  base::TimeTicks input_start_;\n",
+    "download_hyperlink_signal:member"
+  );
+});
+
 runRegisteredPatches();
 fs.writeFileSync(patchStatePath, JSON.stringify(patchState, null, 2) + "\n", "utf8");
 console.log("All Zan overlays and hooks applied.");

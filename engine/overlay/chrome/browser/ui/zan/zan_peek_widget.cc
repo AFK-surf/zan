@@ -5,8 +5,10 @@
 #include <string>
 #include <utility>
 
+#include "base/auto_reset.h"
 #include "base/functional/bind.h"
 #include "base/location.h"
+#include "base/no_destructor.h"
 #include "base/strings/utf_string_conversions.h"
 #include "base/task/sequenced_task_runner.h"
 #include "base/time/time.h"
@@ -24,14 +26,18 @@
 #include "chrome/browser/ui/tabs/split_tab_metrics.h"
 #include "chrome/browser/ui/tabs/tab_enums.h"
 #include "chrome/browser/ui/tabs/tab_strip_model.h"
+#include "chrome/browser/ui/zan/zan_peek_entry_points.h"
+#include "components/javascript_dialogs/app_modal_dialog_manager.h"
 #include "components/split_tabs/split_tab_id.h"
 #include "components/split_tabs/split_tab_visual_data.h"
 #include "content/public/browser/file_select_listener.h"
 #include "content/public/browser/invalidate_type.h"
+#include "content/public/browser/javascript_dialog_manager.h"
 #include "content/public/browser/navigation_controller.h"
 #include "content/public/browser/navigation_handle.h"
 #include "content/public/browser/page_navigator.h"
 #include "content/public/browser/web_contents.h"
+#include "content/public/common/referrer.h"
 #include "third_party/skia/include/core/SkColor.h"
 #include "ui/base/accelerators/accelerator.h"
 #include "ui/base/metadata/metadata_header_macros.h"
@@ -57,6 +63,7 @@
 #include "ui/views/controls/webview/webview.h"
 #include "ui/views/view.h"
 #include "url/gurl.h"
+#include "url/origin.h"
 #include "url/url_constants.h"
 
 namespace zan {
@@ -74,6 +81,13 @@ constexpr base::TimeDelta kDeactivationSettleDelay = base::Milliseconds(120);
 constexpr char16_t kSplitTooltip[] = u"Open next to the current tab in Split View";
 constexpr char16_t kSplitDisabledTooltip[] =
     u"Current tab is already in Split View";
+
+// Every live Peek (one per browser window), for the entry points that start
+// from a WebContents.
+std::vector<ZanPeekWidget*>& PeekRegistry() {
+  static base::NoDestructor<std::vector<ZanPeekWidget*>> registry;
+  return *registry;
+}
 
 }  // namespace
 
@@ -215,11 +229,93 @@ class ZanPeekRootView : public views::View {
 BEGIN_METADATA(ZanPeekRootView)
 END_METADATA
 
+class ZanPeekWidget::PageDialogManager : public content::JavaScriptDialogManager {
+ public:
+  explicit PageDialogManager(base::WeakPtr<ZanPeekWidget> owner)
+      : owner_(std::move(owner)) {}
+
+  void RunJavaScriptDialog(content::WebContents* web_contents,
+                           content::RenderFrameHost* render_frame_host,
+                           content::JavaScriptDialogType dialog_type,
+                           const std::u16string& message_text,
+                           const std::u16string& default_prompt_text,
+                           DialogClosedCallback callback,
+                           bool* did_suppress_message) override {
+    Opened();
+    javascript_dialogs::AppModalDialogManager::GetInstance()
+        ->RunJavaScriptDialog(web_contents, render_frame_host, dialog_type,
+                              message_text, default_prompt_text,
+                              Wrap(std::move(callback)), did_suppress_message);
+    if (did_suppress_message && *did_suppress_message) {
+      Closed();
+    }
+  }
+
+  void RunBeforeUnloadDialog(content::WebContents* web_contents,
+                             content::RenderFrameHost* render_frame_host,
+                             bool is_reload,
+                             DialogClosedCallback callback) override {
+    Opened();
+    javascript_dialogs::AppModalDialogManager::GetInstance()
+        ->RunBeforeUnloadDialog(web_contents, render_frame_host, is_reload,
+                                Wrap(std::move(callback)));
+  }
+
+  bool HandleJavaScriptDialog(content::WebContents* web_contents,
+                              bool accept,
+                              const std::u16string* prompt_override) override {
+    return javascript_dialogs::AppModalDialogManager::GetInstance()
+        ->HandleJavaScriptDialog(web_contents, accept, prompt_override);
+  }
+
+  void CancelDialogs(content::WebContents* web_contents,
+                     bool reset_state) override {
+    javascript_dialogs::AppModalDialogManager::GetInstance()->CancelDialogs(
+        web_contents, reset_state);
+  }
+
+ private:
+  void Opened() {
+    if (owner_) {
+      ++owner_->open_page_dialogs_;
+    }
+  }
+  void Closed() {
+    if (owner_ && owner_->open_page_dialogs_ > 0) {
+      --owner_->open_page_dialogs_;
+      owner_->OnPageDialogClosed();
+    }
+  }
+  // Every run's callback is called exactly once (answered, cancelled or the
+  // WebContents torn down), so the count can not leak.
+  DialogClosedCallback Wrap(DialogClosedCallback callback) {
+    return base::BindOnce(
+        [](base::WeakPtr<PageDialogManager> self, DialogClosedCallback inner,
+           bool success, const std::u16string& user_input) {
+          if (self) {
+            self->Closed();
+          }
+          std::move(inner).Run(success, user_input);
+        },
+        weak_factory_.GetWeakPtr(), std::move(callback));
+  }
+
+  base::WeakPtr<ZanPeekWidget> owner_;
+  base::WeakPtrFactory<PageDialogManager> weak_factory_{this};
+};
+
 ZanPeekWidget::ZanPeekWidget(views::View* anchor_view,
                              BrowserWindowInterface* browser)
-    : anchor_view_(anchor_view), browser_(browser) {}
+    : anchor_view_(anchor_view), browser_(browser) {
+  PeekRegistry().push_back(this);
+  if (TabStripModel* model = browser_ ? browser_->GetTabStripModel() : nullptr) {
+    tab_arming_ = std::make_unique<ZanPeekTabArming>(model);
+  }
+}
 
 ZanPeekWidget::~ZanPeekWidget() {
+  std::erase(PeekRegistry(), this);
+  tab_arming_.reset();
   widget_observations_.RemoveAllObservations();
   browser_widget_ = nullptr;
   paint_as_active_lock_.reset();
@@ -233,7 +329,10 @@ ZanPeekWidget::~ZanPeekWidget() {
   widget_.reset();
   pending_widgets_.clear();
   if (contents_) {
-    contents_->SetDelegate(nullptr);
+    CancelPageDialogs();
+    if (contents_) {
+      contents_->SetDelegate(nullptr);
+    }
   }
   contents_.reset();
   pending_contents_.clear();
@@ -243,6 +342,34 @@ ZanPeekWidget::~ZanPeekWidget() {
 bool ZanPeekWidget::IsAllowedUrl(const GURL& url) {
   return url.is_valid() &&
          (url.SchemeIs(url::kHttpsScheme) || url.SchemeIs(url::kHttpScheme));
+}
+
+// static
+ZanPeekWidget* ZanPeekWidget::FromBrowser(
+    const BrowserWindowInterface* browser) {
+  if (!browser) {
+    return nullptr;
+  }
+  for (ZanPeekWidget* peek : PeekRegistry()) {
+    if (peek->browser_ == browser) {
+      return peek;
+    }
+  }
+  return nullptr;
+}
+
+// static
+ZanPeekWidget* ZanPeekWidget::FromContents(
+    const content::WebContents* contents) {
+  if (!contents) {
+    return nullptr;
+  }
+  for (ZanPeekWidget* peek : PeekRegistry()) {
+    if (peek->contents_.get() == contents) {
+      return peek;
+    }
+  }
+  return nullptr;
 }
 
 views::Widget* ZanPeekWidget::GetBrowserWidget() const {
@@ -290,6 +417,12 @@ gfx::Rect ZanPeekWidget::GetContentAreaInScreen() const {
 }
 
 bool ZanPeekWidget::Open(const GURL& url) {
+  return Open(url, content::Referrer(), std::nullopt);
+}
+
+bool ZanPeekWidget::Open(const GURL& url,
+                         const content::Referrer& referrer,
+                         const std::optional<url::Origin>& initiator_origin) {
   if (!IsAllowedUrl(url) || !browser_) {
     return false;
   }
@@ -302,9 +435,14 @@ bool ZanPeekWidget::Open(const GURL& url) {
   if (!contents_) {
     contents_ = content::WebContents::Create(
         content::WebContents::CreateParams(profile));
+    ++contents_generation_;
     contents_->SetDelegate(this);
-    auto* strip = browser_->GetTabStripModel();
-    strip->zan_lifecycle().RememberPreview(contents_.get(), strip->GetActiveTab());
+    // Alt/Option+click inside Peek re-navigates this Peek.
+    AttachPeekLinkArming(contents_.get());
+    if (TabStripModel* strip = browser_->GetTabStripModel()) {
+      strip->zan_lifecycle().RememberPreview(contents_.get(),
+                                             strip->GetActiveTab());
+    }
   }
   if (!EnsureWidget()) {
     return false;
@@ -312,6 +450,8 @@ bool ZanPeekWidget::Open(const GURL& url) {
 
   content::NavigationController::LoadURLParams load_params(url);
   load_params.transition_type = ui::PAGE_TRANSITION_LINK;
+  load_params.referrer = referrer;
+  load_params.initiator_origin = initiator_origin;
   contents_->GetController().LoadURLWithParams(load_params);
 
   ShowAndFocus();
@@ -415,13 +555,33 @@ void ZanPeekWidget::ShowAndFocus() {
   }
 }
 
+void ZanPeekWidget::CancelPageDialogs() {
+  if (!contents_ || cancelling_page_dialogs_) {
+    return;
+  }
+  base::AutoReset<bool> cancelling(&cancelling_page_dialogs_, true);
+  // WebContentsImpl only cancels (and resets the per-WebContents suppression
+  // state of) dialogs through its delegate's manager; once the delegate is
+  // detached it skips that, and the app-modal manager's table keyed by the raw
+  // WebContents* would outlive the page. Dialog callbacks may run
+  // synchronously and re-enter (e.g. Close()).
+  javascript_dialogs::AppModalDialogManager::GetInstance()->CancelDialogs(
+      contents_.get(), /*reset_state=*/true);
+}
+
 std::unique_ptr<content::WebContents> ZanPeekWidget::TakeContents() {
+  CancelPageDialogs();
   if (web_view_) {
     web_view_->SetWebContents(nullptr);
   }
   if (contents_) {
+    // An Alt+click intent of this page must not open the next Peek page.
+    InvalidatePeekLinkArming(contents_.get());
     contents_->SetDelegate(nullptr);
   }
+  // A late dialog callback of the old page no longer holds Peek open.
+  open_page_dialogs_ = 0;
+  ++contents_generation_;
   return std::move(contents_);
 }
 
@@ -477,6 +637,11 @@ bool ZanPeekWidget::PromoteToTab(bool activate) {
   const int index =
       active == TabStripModel::kNoTab ? TabStripModel::kNoTab : active + 1;
   std::unique_ptr<content::WebContents> contents = TakeContents();
+  if (!contents) {
+    // A dialog callback re-entered and already discarded the page.
+    Close();
+    return false;
+  }
   // Wrapping into a TabModel runs TabFeatures::Init, which attaches every tab
   // helper (autofill, password manager, extensions, find, sessions, ...).
   int add_types = AddTabTypes::ADD_FORCE_INDEX;
@@ -530,13 +695,18 @@ ZanPeekWidget::PromoteResult ZanPeekWidget::PromoteToSplit() {
     return PromoteResult::kActiveTabAlreadySplit;
   }
   std::unique_ptr<content::WebContents> contents = TakeContents();
+  if (!contents) {
+    Close();
+    return PromoteResult::kNotOpen;
+  }
   const int inserted = model->InsertWebContentsAt(
       active + 1, std::move(contents), AddTabTypes::ADD_FORCE_INDEX);
   Close();
   // AddToNewSplit() pairs the active tab with `inserted`.
   if (inserted != TabStripModel::kNoTab && inserted != model->active_index()) {
+    // Peek's own bar button; split_tab_metrics.h has no Peek-specific source.
     model->AddToNewSplit({inserted}, split_tabs::SplitTabVisualData(),
-                         split_tabs::SplitTabCreatedSource::kLinkContextMenu);
+                         split_tabs::SplitTabCreatedSource::kToolbarButton);
   }
   return PromoteResult::kOk;
 }
@@ -565,6 +735,10 @@ base::CallbackListSubscription ZanPeekWidget::RegisterStateChangedCallback(
   return state_changed_callbacks_.Add(std::move(callback));
 }
 
+base::WeakPtr<ZanPeekWidget> ZanPeekWidget::GetWeakPtr() {
+  return weak_factory_.GetWeakPtr();
+}
+
 void ZanPeekWidget::NotifyStateChanged() {
   if (root_view_ && contents_) {
     root_view_->SetTitle(contents_->GetTitle());
@@ -590,7 +764,7 @@ void ZanPeekWidget::UpdateControls() {
 }
 
 void ZanPeekWidget::CloseIfFocusMovedToBrowser() {
-  if (!IsOpen() || widget_->IsActive()) {
+  if (!IsOpen() || widget_->IsActive() || open_page_dialogs_ > 0) {
     return;
   }
   // Switching to another application keeps Peek; clicking back into this
@@ -692,6 +866,39 @@ void ZanPeekWidget::CloseContents(content::WebContents* source) {
   if (source == contents_.get()) {
     Close();
   }
+}
+
+content::JavaScriptDialogManager* ZanPeekWidget::GetJavaScriptDialogManager(
+    content::WebContents* source) {
+  // Peek pages have no TabModalDialogManager (that is a tab helper attached by
+  // TabFeatures), so use the app-modal manager DevTools windows use too.
+  // Without a manager alert()/confirm()/prompt() are silently suppressed.
+  if (!dialog_manager_) {
+    dialog_manager_ =
+        std::make_unique<PageDialogManager>(weak_factory_.GetWeakPtr());
+  }
+  return dialog_manager_.get();
+}
+
+void ZanPeekWidget::OnPageDialogClosed() {
+  if (open_page_dialogs_ > 0) {
+    return;
+  }
+  // The dialog's window gives activation back to its parent (the browser
+  // window) only after the callback; take it back once that settled.
+  // Bound to this page: if Peek was closed or reopened on another page in
+  // between, the focus grab is stale.
+  base::SequencedTaskRunner::GetCurrentDefault()->PostTask(
+      FROM_HERE, base::BindOnce(
+                     [](base::WeakPtr<ZanPeekWidget> self,
+                        uint64_t generation) {
+                       if (self && self->IsOpen() &&
+                           self->contents_generation_ == generation &&
+                           self->open_page_dialogs_ == 0) {
+                         self->ShowAndFocus();
+                       }
+                     },
+                     weak_factory_.GetWeakPtr(), contents_generation_));
 }
 
 bool ZanPeekWidget::HandleKeyboardEvent(
