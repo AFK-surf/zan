@@ -6,6 +6,7 @@ import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
+import { mergeArgs, profileFiles } from "./gen-args.mjs";
 import {
   BUILD_FIELDS,
   DIGESTS,
@@ -20,7 +21,6 @@ import {
   engineDrift,
   engineInputs,
   hasCommit,
-  mergeGnArgs,
   recordFor,
 } from "./engine-build-id.mjs";
 
@@ -132,7 +132,7 @@ test("checkRecord rejects a record bound to another artifact, platform, pin, pro
     const upper = manifestWith({ ...good, artifactSha256: ARTIFACT.toUpperCase() });
     upper.artifacts["win32-x64"].sha256 = ARTIFACT.toUpperCase();
     assert.deepEqual(fields(upper), ["sha256"]);
-    for (const sha of ["a".repeat(63), `${"a".repeat(63)}g`, "", undefined]) {
+    for (const sha of ["a".repeat(63), `${"a".repeat(63)}g`, "", undefined, 42, ["a".repeat(64)]]) {
       const m = manifestWith(null);
       m.artifacts["win32-x64"].sha256 = sha;
       assert.deepEqual(checkArtifact(m, "win32-x64").map((p) => p.field), ["sha256"], String(sha));
@@ -194,21 +194,52 @@ test("digest version 1 is frozen: its inputs and a known record never change", (
   }
 });
 
-test("mergeGnArgs writes exactly what gen-args.mjs writes", () => {
+test("gnArgsSha256 is the sha256 of what gen-args.mjs writes, for each platform and profile", () => {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "zan-gen-args-"));
+  const clean = execFileSync("git", ["-C", rootDir, "status", "--porcelain", "--", "engine/gn", "engine/scripts/gen-args.mjs"], { encoding: "utf8" }) === "";
   try {
-    for (const plat of ["mac", "win"]) {
-      const out = path.join(tmp, `${plat}.gn`);
-      execFileSync(process.execPath, [path.join(scriptDir, "gen-args.mjs"), plat, out, "--force"], { stdio: "ignore" });
-      const expected = mergeGnArgs(
-        fs.readFileSync(path.join(rootDir, "engine/gn/common.gn"), "utf8"),
-        fs.readFileSync(path.join(rootDir, `engine/gn/${plat}.gn`), "utf8"),
-      );
-      assert.equal(fs.readFileSync(out, "utf8"), expected);
+    for (const [plat, platform] of [["mac", "darwin-arm64"], ["win", "win32-x64"]]) {
+      for (const profile of ["default", "release"]) {
+        const out = path.join(tmp, `${plat}-${profile}.gn`);
+        execFileSync(process.execPath, [path.join(scriptDir, "gen-args.mjs"), plat, out, "--profile", profile, "--force"], { stdio: "ignore" });
+        const text = fs.readFileSync(out, "utf8");
+        assert.match(text, profile === "release" ? /^symbol_level = 1$/m : /^symbol_level = 0$/m);
+        if (clean) {
+          const sha = crypto.createHash("sha256").update(text).digest("hex");
+          assert.equal(describeBuild(rootDir, "HEAD", platform, { gnProfile: profile }).gnArgsSha256, sha, `${plat} ${profile}`);
+        }
+      }
     }
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }
+});
+
+test("gen-args.mjs: the default profile is the plain merge byte for byte; a profile replaces or appends lines", () => {
+  const common = "is_debug = false\nsymbol_level = 0\n\n";
+  const plat = "# win\ntarget_os = \"win\"\n";
+  assert.equal(mergeArgs(common, plat), `${common.trimEnd()}\n${plat.trimEnd()}\n`);
+  assert.equal(
+    mergeArgs(common, plat, ["# comment\nsymbol_level = 1\n", "enable_dsyms = true\n"]),
+    "is_debug = false\nsymbol_level = 1\n# win\ntarget_os = \"win\"\nenable_dsyms = true\n",
+  );
+  assert.deepEqual(profileFiles("default", "mac"), []);
+  assert.deepEqual(profileFiles("release", "mac"), ["profiles/release.gn", "profiles/release.mac.gn"]);
+  const r = spawnSync(process.execPath, [path.join(scriptDir, "gen-args.mjs"), "win", path.join(os.tmpdir(), "x.gn"), "--profile", "nope"], { encoding: "utf8" });
+  assert.equal(r.status, 1);
+  assert.match(r.stderr, /Unknown GN profile nope/);
+});
+
+test("a release host has its own identity and its profile files as inputs", () => {
+  const a = describeBuild(rootDir, "HEAD", "win32-x64");
+  const b = describeBuild(rootDir, "HEAD", "win32-x64", { gnProfile: "release" });
+  assert.notEqual(a.gnArgsSha256, b.gnArgsSha256);
+  assert.deepEqual({ ...a, gnProfile: "", gnArgsSha256: "" }, { ...b, gnProfile: "", gnArgsSha256: "" });
+  assert.ok(engineInputs("win32-x64", "release").includes("engine/gn/profiles/release.gn"));
+  assert.ok(!engineInputs("win32-x64", "release").includes("engine/gn/profiles/release.mac.gn"));
+  assert.ok(engineInputs("darwin-arm64", "release").includes("engine/gn/profiles/release.mac.gn"));
+  assert.ok(!engineInputs("win32-x64").some((p) => p.includes("profiles/")), "a default host does not depend on profile files");
+  assert.throws(() => describeBuild(rootDir, "HEAD", "win32-x64", { gnProfile: "nope" }), /not one of default, release/);
 });
 
 test("PATCH_INPUTS covers every repository file apply-patches.mjs reads outside engine/overlay", () => {
@@ -254,10 +285,10 @@ test("release.yml checks the reused run's manifest at its own commit, and the di
 
 test("engine-drift.mjs: drift, unrecorded, rejected and rebound records, bad arguments, pure JSON", () =>
   withRepo((repo) => {
-    const base = commitAll(repo, "base");
-    for (const f of ["engine-drift.mjs", "engine-build-id.mjs"]) {
+    for (const f of ["engine-drift.mjs", "engine-build-id.mjs", "gen-args.mjs"]) {
       fs.copyFileSync(path.join(scriptDir, f), path.join(repo, "engine/scripts", f));
     }
+    const base = commitAll(repo, "base");
     const record = recordFor(repo, base, "win32-x64", ARTIFACT, "backfill");
     write(repo, "engine-manifest.json", JSON.stringify(manifestWith(record)));
     const recorded = commitAll(repo, "record");
@@ -307,6 +338,11 @@ test("engine-drift.mjs: drift, unrecorded, rejected and rebound records, bad arg
     assert.match(r.stdout, /lost its build record/);
 
     git(repo, "reset", "-q", "--hard", head);
+    for (const dangling of [["--baseline"], ["--baseline", "--fetch"], ["--platform"], ["--head"], ["--manifest"]]) {
+      r = run(dangling);
+      assert.equal(r.status, 2, dangling.join(" "));
+      assert.match(r.stderr, /needs a value/);
+    }
     r = run(["--baseline", "typo-ac887be"]);
     assert.equal(r.status, 1);
     assert.match(r.stderr, /cannot read the baseline manifest at typo-ac887be/);
@@ -333,7 +369,7 @@ test("engine-drift.mjs: drift, unrecorded, rejected and rebound records, bad arg
     write(repo, "bad.json", JSON.stringify(manifestWith({ ...record, gnProfile: "symbols-2" })));
     r = run(["--manifest", "bad.json"]);
     assert.equal(r.status, 1);
-    assert.match(r.stdout, /gnProfile: symbols-2 is not one of default/);
+    assert.match(r.stdout, /gnProfile: symbols-2 is not one of default, release/);
     write(repo, "missing.json", JSON.stringify(manifestWith({ ...record, zanCommit: "b".repeat(40) })));
     r = run(["--manifest", "missing.json"]);
     assert.equal(r.status, 1);

@@ -1,0 +1,5 @@
+# Release candidates: line tables and function names for symbolized crash stacks, archived apart from the package
+# (.pdb next to chrome.dll on Windows, .dSYM on macOS; engine-manifest.json symbolsUrl). Every object's flags change,
+# so a warm tree built with the default profile rebuilds from scratch: bake a separate release snapshot, best at the
+# next Chromium version bump, which is a cold build anyway.
+symbol_level = 1
