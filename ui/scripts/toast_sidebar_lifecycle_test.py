@@ -262,13 +262,16 @@ struct TabStripModelChange {
 };
 
 struct TabStripModel;
+// Like Chromium's, an observer stops observing every model it was added to
+// when it is destroyed.
 class TabStripModelObserver {
  public:
-  virtual ~TabStripModelObserver() = default;
+  virtual ~TabStripModelObserver();
   virtual void OnTabStripModelChanged(TabStripModel*,
                                       const TabStripModelChange&,
                                       const TabStripSelectionChange&) {}
   virtual void OnTabStripModelDestroyed(TabStripModel*) {}
+  std::vector<TabStripModel*> observed_models_;
 };
 
 namespace split_tabs {
@@ -340,12 +343,17 @@ struct TabStripModel {
     if (obs && std::find(observers.begin(), observers.end(), obs) ==
                    observers.end()) {
       observers.push_back(obs);
+      obs->observed_models_.push_back(this);
     }
     bound = !observers.empty();
   }
   void RemoveObserver(TabStripModelObserver* obs) {
     observers.erase(std::remove(observers.begin(), observers.end(), obs),
                     observers.end());
+    if (obs) {
+      auto& models = obs->observed_models_;
+      models.erase(std::remove(models.begin(), models.end(), this), models.end());
+    }
     bound = !observers.empty();
   }
   void NotifyRemoved(int tid, bool transferred) {
@@ -390,6 +398,12 @@ struct TabStripModel {
     ++added;
   }
 };
+inline TabStripModelObserver::~TabStripModelObserver() {
+  const std::vector<TabStripModel*> models = observed_models_;
+  for (TabStripModel* model : models) {
+    model->RemoveObserver(this);
+  }
+}
 
 struct BrowserWindowInterface {
   TabStripModel* m;
