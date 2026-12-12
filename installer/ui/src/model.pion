@@ -21,12 +21,14 @@ pub struct InstallerConfig {
   pub initial_stage : String
   pub initial_detail : String
   pub initial_error : String
+  /// Per-machine Setup (Program Files, for every account), from ZAN_INSTALL_SCOPE=machine.
+  pub machine_scope : Bool
 }
 
 pub fn InstallerConfig::default() -> InstallerConfig {
   InstallerConfig::{
     version: "0.3.4",
-    engine_label: "Chromium M159",
+    engine_label: "Chromium",
     default_dir: "%LOCALAPPDATA%\\Programs\\Zan",
     initial_desktop: true,
     initial_default_browser: false,
@@ -35,6 +37,7 @@ pub fn InstallerConfig::default() -> InstallerConfig {
     initial_stage: "Preparing installation",
     initial_detail: "Fast, quiet install to your user folder.",
     initial_error: "",
+    machine_scope: false,
   }
 }
 

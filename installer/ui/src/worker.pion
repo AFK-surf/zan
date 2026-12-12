@@ -20,6 +20,13 @@ extern "C" fn c_zan_launch_installed(dir : Ptr, dir_len : Int) -> Int = "zan_lau
 
 extern "C" fn c_zan_launch_reset_pending() -> Unit = "zan_launch_reset_pending"
 
+extern "C" fn c_zan_window_fit_height(h : Double) -> Unit = "zan_window_fit_height"
+
+/// Resizes the installer window to `h` logical pixels tall, top-left and width kept (Windows; nothing elsewhere).
+pub fn fit_window_height(h : Double) -> Unit {
+  c_zan_window_fit_height(h)
+}
+
 /// Releases any tracked in-flight launcher handle on installer shutdown
 /// (called only after worker thread has exited).
 pub fn reset_pending_launch() -> Unit {

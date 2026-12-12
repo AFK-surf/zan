@@ -31,4 +31,4 @@ frameworks = [
 ]
 
 [link.windows]
-libs = ["shell32"]
+libs = ["shell32", "advapi32", "user32", "userenv"]

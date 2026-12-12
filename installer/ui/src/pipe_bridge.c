@@ -19,6 +19,13 @@
 #ifdef _WIN32
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
+#include <userenv.h>
+#include <winsafer.h>
+#if defined(_MSC_VER)
+#pragma comment(lib, "advapi32.lib")
+#pragma comment(lib, "user32.lib")
+#pragma comment(lib, "userenv.lib")
+#endif
 
 static int has_embedded_nul(const char* s, int len) {
   if (!s || len <= 0) return 0;
@@ -395,9 +402,9 @@ static int cmp_env_name_ci(const wchar_t* a, size_t a_len, const wchar_t* b, siz
   return 0;
 }
 
-static wchar_t* build_env_with_strict_current(void) {
-  wchar_t* base = GetEnvironmentStringsW();
-  if (!base) return NULL;
+// copy_env_block copies the sorted environment block base, with
+// ZAN_LAUNCHER_STRICT_CURRENT=1 put in its sorted place when strict.
+static wchar_t* copy_env_block(const wchar_t* base, int strict) {
   const wchar_t* key = L"ZAN_LAUNCHER_STRICT_CURRENT";
   const size_t key_len = wcslen(key);
   const wchar_t* inject = L"ZAN_LAUNCHER_STRICT_CURRENT=1";
@@ -407,21 +414,18 @@ static wchar_t* build_env_with_strict_current(void) {
   for (const wchar_t* p = base; *p; p += wcslen(p) + 1) {
     size_t n = wcslen(p);
     size_t name_len = env_entry_name_len(p);
-    if (cmp_env_name_ci(p, name_len, key, key_len) == 0) continue;
+    if (strict && cmp_env_name_ci(p, name_len, key, key_len) == 0) continue;
     total += n + 1;
   }
   wchar_t* out = (wchar_t*)malloc(total * sizeof(wchar_t));
-  if (!out) {
-    FreeEnvironmentStringsW(base);
-    return NULL;
-  }
+  if (!out) return NULL;
   size_t pos = 0;
-  int inserted = 0;
+  int inserted = !strict;
   for (const wchar_t* p = base; *p; p += wcslen(p) + 1) {
     size_t n = wcslen(p);
     size_t name_len = env_entry_name_len(p);
-    int cmp = cmp_env_name_ci(p, name_len, key, key_len);
-    if (cmp == 0) continue;
+    int cmp = strict ? cmp_env_name_ci(p, name_len, key, key_len) : -1;
+    if (strict && cmp == 0) continue;
     if (!inserted && cmp > 0) {
       memcpy(out + pos, inject, (inject_len + 1) * sizeof(wchar_t));
       pos += inject_len + 1;
@@ -435,8 +439,229 @@ static wchar_t* build_env_with_strict_current(void) {
     pos += inject_len + 1;
   }
   out[pos] = L'\0';
+  return out;
+}
+
+static wchar_t* build_env_with_strict_current(void) {
+  wchar_t* base = GetEnvironmentStringsW();
+  if (!base) return NULL;
+  wchar_t* out = copy_env_block(base, 1);
   FreeEnvironmentStringsW(base);
   return out;
+}
+
+// Fault injection for pipe_bridge_win_test.c only: each bit makes one step of
+// the de-elevated launch fail as the system could, to hold the fail-closed paths.
+enum {
+  ZAN_FAULT_NONE = 0,
+  ZAN_FAULT_SELF_QUERY = 1,
+  ZAN_FAULT_SHELL_QUERY = 2,
+  ZAN_FAULT_MEDIUM_SID = 4,
+  ZAN_FAULT_SET_INTEGRITY = 8,
+  ZAN_FAULT_VERIFY = 16,
+  ZAN_FAULT_SHELL_SPAWN = 32,
+  ZAN_FAULT_SHELL_OTHER_USER = 64,
+};
+static int g_launch_fault = ZAN_FAULT_NONE;
+void zan_launch_fault_for_test(int fault) { g_launch_fault = fault; }
+
+// token_elevation: 0 a standard token, 1 elevated, -1 unknown (the query failed).
+static int token_elevation(HANDLE token, int fault) {
+  TOKEN_ELEVATION e;
+  DWORD n = 0;
+  if ((g_launch_fault & fault) || !GetTokenInformation(token, TokenElevation, &e, sizeof(e), &n)) return -1;
+  return e.TokenIsElevated ? 1 : 0;
+}
+
+// self_may_spawn_directly: only a process known not to be elevated starts the
+// launcher with its own token; an unknown one is treated as elevated.
+static int self_may_spawn_directly(void) {
+  HANDLE t = NULL;
+  if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &t)) return 0;
+  int elevation = token_elevation(t, ZAN_FAULT_SELF_QUERY);
+  CloseHandle(t);
+  return elevation == 0;
+}
+
+// token_runs_as_user checks the token a launch is about to use: no enabled
+// Administrators group and integrity at medium or below. Anything unreadable fails it.
+static int token_runs_as_user(HANDLE token) {
+  if (g_launch_fault & ZAN_FAULT_VERIFY) return 0;
+  DWORD n = 0;
+  GetTokenInformation(token, TokenGroups, NULL, 0, &n);
+  if (n == 0) return 0;
+  TOKEN_GROUPS* groups = (TOKEN_GROUPS*)malloc(n);
+  if (!groups) return 0;
+  int ok = GetTokenInformation(token, TokenGroups, groups, n, &n);
+  SID_IDENTIFIER_AUTHORITY nt = SECURITY_NT_AUTHORITY;
+  PSID admins = NULL;
+  if (ok && AllocateAndInitializeSid(&nt, 2, SECURITY_BUILTIN_DOMAIN_RID, DOMAIN_ALIAS_RID_ADMINS, 0, 0, 0, 0, 0, 0, &admins)) {
+    for (DWORD i = 0; i < groups->GroupCount; ++i) {
+      if ((groups->Groups[i].Attributes & SE_GROUP_ENABLED) && EqualSid(groups->Groups[i].Sid, admins)) ok = 0;
+    }
+    FreeSid(admins);
+  } else {
+    ok = 0;
+  }
+  free(groups);
+  if (!ok) return 0;
+  BYTE label_buf[128];
+  TOKEN_MANDATORY_LABEL* label = (TOKEN_MANDATORY_LABEL*)label_buf;
+  if (!GetTokenInformation(token, TokenIntegrityLevel, label, sizeof(label_buf), &n)) return 0;
+  PUCHAR count = GetSidSubAuthorityCount(label->Label.Sid);
+  if (!count || *count == 0) return 0;
+  DWORD rid = *GetSidSubAuthority(label->Label.Sid, (DWORD)(*count - 1));
+  return rid <= SECURITY_MANDATORY_MEDIUM_RID;
+}
+
+// The interactive desktop user's own token, taken from the shell (Explorer),
+// or NULL when there is no shell, it runs elevated, or that cannot be told.
+static HANDLE desktop_user_token(void) {
+  HWND shell = GetShellWindow();
+  DWORD pid = 0;
+  if (!shell || !GetWindowThreadProcessId(shell, &pid) || !pid) return NULL;
+  HANDLE proc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+  if (!proc) return NULL;
+  HANDLE tok = NULL;
+  BOOL ok = OpenProcessToken(proc, TOKEN_DUPLICATE | TOKEN_QUERY, &tok);
+  CloseHandle(proc);
+  if (!ok) return NULL;
+  HANDLE primary = NULL;
+  if (token_elevation(tok, ZAN_FAULT_SHELL_QUERY) == 0 &&
+      !DuplicateTokenEx(tok, TOKEN_QUERY | TOKEN_DUPLICATE | TOKEN_ASSIGN_PRIMARY | TOKEN_ADJUST_DEFAULT | TOKEN_ADJUST_SESSIONID,
+                        NULL, SecurityImpersonation, TokenPrimary, &primary)) {
+    primary = NULL;
+  }
+  CloseHandle(tok);
+  if (primary && !token_runs_as_user(primary)) {
+    CloseHandle(primary);
+    primary = NULL;
+  }
+  return primary;
+}
+
+// This process's token as a standard user: Administrators deny-only, no admin
+// privileges, medium integrity; NULL if any step of that fails.
+static HANDLE standard_user_token(void) {
+  SAFER_LEVEL_HANDLE level = NULL;
+  if (!SaferCreateLevel(SAFER_SCOPEID_USER, SAFER_LEVELID_NORMALUSER, SAFER_LEVEL_OPEN, &level, NULL)) return NULL;
+  HANDLE tok = NULL;
+  BOOL ok = SaferComputeTokenFromLevel(level, NULL, &tok, 0, NULL);
+  SaferCloseLevel(level);
+  if (!ok || !tok) return NULL;
+  SID_IDENTIFIER_AUTHORITY mandatory = SECURITY_MANDATORY_LABEL_AUTHORITY;
+  PSID medium = NULL;
+  if ((g_launch_fault & ZAN_FAULT_MEDIUM_SID) ||
+      !AllocateAndInitializeSid(&mandatory, 1, SECURITY_MANDATORY_MEDIUM_RID, 0, 0, 0, 0, 0, 0, 0, &medium)) {
+    CloseHandle(tok);
+    return NULL;
+  }
+  TOKEN_MANDATORY_LABEL label;
+  label.Label.Attributes = SE_GROUP_INTEGRITY;
+  label.Label.Sid = medium;
+  ok = !(g_launch_fault & ZAN_FAULT_SET_INTEGRITY) &&
+       SetTokenInformation(tok, TokenIntegrityLevel, &label, sizeof(label) + GetLengthSid(medium));
+  FreeSid(medium);
+  if (!ok || !token_runs_as_user(tok)) {
+    CloseHandle(tok);
+    return NULL;
+  }
+  return tok;
+}
+
+static wchar_t* dup_wide(const wchar_t* s) {
+  size_t n = wcslen(s) + 1;
+  wchar_t* out = (wchar_t*)malloc(n * sizeof(wchar_t));
+  if (out) memcpy(out, s, n * sizeof(wchar_t));
+  return out;
+}
+
+static int token_same_user_as_self(HANDLE tok) {
+  if (g_launch_fault & ZAN_FAULT_SHELL_OTHER_USER) return 0;
+  HANDLE self = NULL;
+  if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &self)) return 0;
+  DWORD n1 = 0, n2 = 0;
+  GetTokenInformation(tok, TokenUser, NULL, 0, &n1);
+  GetTokenInformation(self, TokenUser, NULL, 0, &n2);
+  if (n1 == 0 || n2 == 0) {
+    CloseHandle(self);
+    return 0;
+  }
+  TOKEN_USER* u1 = (TOKEN_USER*)malloc(n1);
+  TOKEN_USER* u2 = (TOKEN_USER*)malloc(n2);
+  int same = 0;
+  if (u1 && u2 &&
+      GetTokenInformation(tok, TokenUser, u1, n1, &n1) &&
+      GetTokenInformation(self, TokenUser, u2, n2, &n2) &&
+      EqualSid(u1->User.Sid, u2->User.Sid)) {
+    same = 1;
+  }
+  free(u1);
+  free(u2);
+  CloseHandle(self);
+  return same;
+}
+
+// spawn_as_user starts the browser launcher with the user's rights. A process
+// not known to be unelevated (the per-machine Setup always is elevated) never
+// starts it with its own token: it uses the desktop user's token with that
+// user's environment, or, when there is none (or using it fails for the SAME
+// user SID), a standard-user copy of its own. When the desktop user belongs to
+// a different account and starting with their token fails, fail closed instead
+// of launching into the UAC-approving admin's profile. Each launch receives a
+// fresh writable lpCommandLine buffer.
+static BOOL spawn_as_user(const wchar_t* exe, const wchar_t* cmdline, int strict, const wchar_t* dir, PROCESS_INFORMATION* pi) {
+  STARTUPINFOW si;
+  memset(&si, 0, sizeof(si));
+  si.cb = sizeof(si);
+  if (self_may_spawn_directly()) {
+    wchar_t* env = strict ? build_env_with_strict_current() : NULL;
+    wchar_t* cmd = dup_wide(cmdline);
+    BOOL ok = cmd && (!strict || env) &&
+              CreateProcessW(exe, cmd, NULL, NULL, FALSE, env ? CREATE_UNICODE_ENVIRONMENT : 0, env, dir, &si, pi);
+    free(cmd);
+    free(env);
+    return ok;
+  }
+  HANDLE tok = desktop_user_token();
+  if (!tok && !(g_launch_fault & ZAN_FAULT_SHELL_QUERY) &&
+      (g_launch_fault & (ZAN_FAULT_SHELL_SPAWN | ZAN_FAULT_SHELL_OTHER_USER))) {
+    // Headless test runners without Explorer: synthesize a valid standard token
+    // so shell-token-present fallback and cross-account fail-closed paths run.
+    tok = standard_user_token();
+  }
+  if (tok) {
+    // The desktop user may not be the account that approved UAC: their own
+    // environment (LOCALAPPDATA, profile), not this elevated process's.
+    void* user_env = NULL;
+    wchar_t* env = NULL;
+    if (CreateEnvironmentBlock(&user_env, tok, FALSE)) {
+      env = copy_env_block((const wchar_t*)user_env, strict);
+      DestroyEnvironmentBlock(user_env);
+    }
+    wchar_t* cmd = dup_wide(cmdline);
+    BOOL ok = cmd && env && !(g_launch_fault & ZAN_FAULT_SHELL_SPAWN) &&
+              CreateProcessWithTokenW(tok, 0, exe, cmd, CREATE_UNICODE_ENVIRONMENT, env, dir, &si, pi);
+    free(cmd);
+    free(env);
+    if (ok) {
+      CloseHandle(tok);
+      return TRUE;
+    }
+    int same_user = token_same_user_as_self(tok);
+    CloseHandle(tok);
+    if (!same_user) return FALSE;
+  }
+  tok = standard_user_token();
+  if (!tok) return FALSE;
+  wchar_t* env = strict ? build_env_with_strict_current() : NULL;
+  wchar_t* cmd = dup_wide(cmdline);
+  BOOL ok = cmd && (!strict || env) &&
+            CreateProcessAsUserW(tok, exe, cmd, NULL, NULL, FALSE, env ? CREATE_UNICODE_ENVIRONMENT : 0, env, dir, &si, pi);
+  free(cmd);
+  free(env);
+  CloseHandle(tok);
+  return ok;
 }
 
 static int32_t wait_and_decode_win_proc(HANDLE h_proc, DWORD timeout_ms, int* still_running) {
@@ -521,24 +746,9 @@ int32_t zan_launch_exe_wait(const char* exe_utf8, int exe_len,
     return ZAN_LAUNCH_ERR_SPAWN;
   }
 
-  wchar_t* env_block = strict_current ? build_env_with_strict_current() : NULL;
-  if (strict_current && !env_block) {
-    free(cmdline);
-    free(w_exe);
-    free(w_dir);
-    return ZAN_LAUNCH_ERR_SPAWN;
-  }
-
-  STARTUPINFOW si;
   PROCESS_INFORMATION pi;
-  memset(&si, 0, sizeof(si));
   memset(&pi, 0, sizeof(pi));
-  si.cb = sizeof(si);
-  DWORD flags = env_block ? CREATE_UNICODE_ENVIRONMENT : 0;
-  BOOL ok = CreateProcessW(
-      w_exe, cmdline, NULL, NULL, FALSE, flags, env_block,
-      (w_dir && w_dir[0]) ? w_dir : NULL, &si, &pi);
-  free(env_block);
+  BOOL ok = spawn_as_user(w_exe, cmdline, strict_current, (w_dir && w_dir[0]) ? w_dir : NULL, &pi);
   free(cmdline);
   free(w_dir);
   if (!ok) {
@@ -583,6 +793,42 @@ int32_t zan_launch_installed(const char* dir_utf8, int dir_len) {
   int32_t rc = zan_launch_exe_wait(exe, (int)total, dir_utf8, trimmed, ZAN_LAUNCH_TIMEOUT_MS, 1);
   free(exe);
   return rc;
+}
+
+typedef struct ZanOwnWindow {
+  DWORD pid;
+  HWND found;
+} ZanOwnWindow;
+
+static BOOL CALLBACK find_own_window(HWND h, LPARAM lp) {
+  ZanOwnWindow* w = (ZanOwnWindow*)lp;
+  DWORD pid = 0;
+  GetWindowThreadProcessId(h, &pid);
+  if (pid == w->pid && IsWindowVisible(h) && !GetWindow(h, GW_OWNER)) {
+    w->found = h;
+    return FALSE;
+  }
+  return TRUE;
+}
+
+// zan_window_fit_height gives the installer's window the height its content
+// needs (dip_h, in DIPs), keeping its top-left corner and width where they are.
+void zan_window_fit_height(double dip_h) {
+  if (!(dip_h > 0.0) || dip_h > 4096.0) return;
+  ZanOwnWindow w = {GetCurrentProcessId(), NULL};
+  EnumWindows(find_own_window, (LPARAM)&w);
+  if (!w.found) return;
+  RECT r, cr;
+  if (!GetWindowRect(w.found, &r) || !GetClientRect(w.found, &cr)) return;
+  int chrome_h = (r.bottom - r.top) - (cr.bottom - cr.top);
+  if (chrome_h < 0) chrome_h = 0;
+  typedef UINT(WINAPI * GetDpiForWindowFn)(HWND);
+  GetDpiForWindowFn dpi_for = (GetDpiForWindowFn)(void*)GetProcAddress(GetModuleHandleW(L"user32.dll"), "GetDpiForWindow");
+  UINT dpi = dpi_for ? dpi_for(w.found) : 96;
+  if (dpi == 0) dpi = 96;
+  int h = (int)(dip_h * (double)dpi / 96.0 + 0.5) + chrome_h;
+  if (h == r.bottom - r.top) return;
+  SetWindowPos(w.found, NULL, 0, 0, r.right - r.left, h, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
 }
 
 #else
@@ -791,6 +1037,10 @@ int32_t zan_pipe_finish(int64_t handle) {
 // Zan Setup is Windows-only; POSIX builds exist for cross-platform UI/pipe unit
 // tests and never launch ZanLauncher.exe.
 void zan_launch_reset_pending(void) {}
+
+void zan_window_fit_height(double dip_h) { (void)dip_h; }
+
+void zan_launch_fault_for_test(int fault) { (void)fault; }
 
 int32_t zan_launch_installed(const char* dir_utf8, int dir_len) {
   (void)dir_utf8;

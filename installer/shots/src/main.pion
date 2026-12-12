@@ -102,8 +102,68 @@ pub fn main(_world : World) -> Int {
     theme=lg::ui_theme,
   )
 
+  // The per-machine Setup (zan-setup linked with -X main.installScope=machine).
+  let machine_cfg = zan_installer_ui::InstallerConfig::{
+    ..ready_cfg,
+    version: "0.5.0",
+    default_dir: "C:\\Program Files\\Zan",
+    machine_scope: true,
+  }
+  let machine_installing = zan_installer_ui::InstallerConfig::{
+    ..machine_cfg,
+    initial_phase: zan_installer_ui::InstallPhase::Installing,
+    initial_progress: 0.64,
+    initial_stage: "Unpacking Zan engine",
+    initial_detail: "Verifying payload",
+  }
+  let machine_done = zan_installer_ui::InstallerConfig::{
+    ..machine_cfg,
+    initial_phase: zan_installer_ui::InstallPhase::Done,
+    initial_progress: 1.0,
+  }
+  // Each page at the height it asks the window for (build_installer_view's on_height).
+  let height_of = fn(cfg : zan_installer_ui::InstallerConfig, dark : Bool) -> Double {
+    lg::set_dark(Some(dark))
+    let mut asked = 344.0
+    let t = ui::Tester::tree(
+      fn(root : view::View) -> Unit {
+        zan_installer_ui::build_installer_view(root, cfg, worker, on_height=fn(h : Double) -> Unit { asked = h })
+      },
+      w=480.0,
+      h=600.0,
+      theme=lg::ui_theme,
+    )
+    t.frame(ms=16.0)
+    t.dispose()
+    asked
+  }
+  let mut ok_machine = true
+  for shot in [
+    ("installer-machine-ready-light.png", machine_cfg, false),
+    ("installer-machine-ready-dark.png", machine_cfg, true),
+    ("installer-machine-installing-light.png", machine_installing, false),
+    ("installer-machine-done-dark.png", machine_done, true),
+  ] {
+    let (name, cfg, dark) = shot
+    let h = height_of(cfg, dark)
+    let ok = film::picture(
+      fn(root : view::View) -> Unit {
+        lg::set_dark(Some(dark))
+        zan_installer_ui::build_installer_view(root, cfg, worker)
+      },
+      path="\{out_dir}/\{name}",
+      w=480.0,
+      h=h,
+      scale=2.0,
+      dark=dark,
+      window_corner=16.0,
+      theme=lg::ui_theme,
+    )
+    ok_machine = ok_machine && ok
+  }
+
   worker.close()
-  if ok1 && ok2 && ok3 && ok4 && ok5 {
+  if ok1 && ok2 && ok3 && ok4 && ok5 && ok_machine {
     0
   } else {
     1

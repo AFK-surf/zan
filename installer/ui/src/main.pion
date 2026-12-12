@@ -11,7 +11,9 @@ import "view"
 pub fn main(world : World) -> Int {
   host::install()
   ui::enable_drive()
-  hostapi::window_setup(480.0, 344.0, 480.0, 344.0, inset=true)
+  // 344 is the tallest page (Ready); each page sets the height it needs before
+  // the window first shows, and again on every change (fit_window_height).
+  hostapi::window_setup(480.0, 200.0, 480.0, 344.0, inset=true)
   hostapi::window_hold()
 
   let engine_exe = hostapi::env("ZAN_INSTALL_ENGINE")
@@ -19,6 +21,7 @@ pub fn main(world : World) -> Int {
   let env_dir = hostapi::env("ZAN_INSTALL_DIR")
   let env_desktop = hostapi::env("ZAN_INSTALL_DESKTOP")
   let env_default_browser = hostapi::env("ZAN_INSTALL_DEFAULT_BROWSER")
+  let env_scope = hostapi::env("ZAN_INSTALL_SCOPE")
   let base_cfg = InstallerConfig::default()
   let cfg = InstallerConfig::{
     ..base_cfg,
@@ -26,6 +29,7 @@ pub fn main(world : World) -> Int {
     default_dir: if env_dir != "" { env_dir } else { base_cfg.default_dir },
     initial_desktop: env_desktop != "0",
     initial_default_browser: env_default_browser == "1",
+    machine_scope: env_scope == "machine",
   }
 
   let (worker, ctx) : (ui::Worker[InstallerCmd, InstallerEv], ui::WorkerCtx[InstallerCmd, InstallerEv]) = ui::Worker::pair()
@@ -35,10 +39,30 @@ pub fn main(world : World) -> Int {
         handle_cmd_native(engine_exe, cmd, emit)
       })
     })
-    ui::on_before_frame(fn() -> Unit { hostapi::window_show() })
+    // Shown once the first page has its height, so the window never shows at
+    // another; a few frames in it shows regardless.
+    let mut shown = false
+    let mut frames = 0
+    let show = fn() -> Unit {
+      if !shown {
+        shown = true
+        hostapi::window_show()
+      }
+    }
+    ui::on_before_frame(fn() -> Unit {
+      frames = frames + 1
+      if frames > 3 {
+        show()
+      }
+    })
     ui::run(
       "Install Zan",
-      fn(root : view::View) -> Unit { build_installer_view(root, cfg, worker) },
+      fn(root : view::View) -> Unit {
+        build_installer_view(root, cfg, worker, on_height=fn(h : Double) -> Unit {
+          fit_window_height(h)
+          show()
+        })
+      },
       theme=lg::ui_theme,
     )
     cancel_active_engine()

@@ -823,7 +823,7 @@ jobs:
           package main
           import ("os"; "time")
           func main() {
-            f, _ := os.OpenFile(os.Getenv("ZAN_PB_CNT1"), os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0644)
+            f, _ := os.OpenFile("cnt1.txt", os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0644)
             if f != nil { _, _ = f.WriteString("1\n"); _ = f.Close() }
             time.Sleep(600 * time.Millisecond)
           }
@@ -832,7 +832,7 @@ jobs:
           package main
           import ("os"; "time")
           func main() {
-            f, _ := os.OpenFile(os.Getenv("ZAN_PB_CNT2"), os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0644)
+            f, _ := os.OpenFile("cnt2.txt", os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0644)
             if f != nil { _, _ = f.WriteString("1\n"); _ = f.Close() }
             time.Sleep(500 * time.Millisecond)
             os.Exit(126)
@@ -843,25 +843,53 @@ jobs:
           import ("os"; "strings")
           func main() {
             if os.Getenv("ZAN_LAUNCHER_STRICT_CURRENT") != "1" { os.Exit(9) }
-            strictIdx, underIdx := -1, -1
-            for i, kv := range os.Environ() {
-              upper := strings.ToUpper(kv)
-              if strings.HasPrefix(upper, "ZAN_LAUNCHER_STRICT_CURRENT=") { strictIdx = i }
-              if strings.HasPrefix(upper, "_ZAN_UNDERSCORE_PROBE=") { underIdx = i }
+            env := os.Environ()
+            strictIdx := -1
+            for i, kv := range env {
+              if strings.HasPrefix(strings.ToUpper(kv), "ZAN_LAUNCHER_STRICT_CURRENT=") {
+                strictIdx = i
+                break
+              }
             }
-            if strictIdx < 0 || underIdx < 0 || strictIdx > underIdx { os.Exit(10) }
+            if strictIdx < 0 { os.Exit(10) }
+            for i, kv := range env {
+              if len(kv) == 0 || kv[0] == '=' { continue }
+              eq := strings.IndexByte(kv, '=')
+              if eq <= 0 { continue }
+              name := strings.ToUpper(kv[:eq])
+              if name < "ZAN_LAUNCHER_STRICT_CURRENT" && i > strictIdx { os.Exit(10) }
+              if name > "ZAN_LAUNCHER_STRICT_CURRENT" && i < strictIdx { os.Exit(10) }
+            }
+          }
+          '@
+          # Exits 0 only without administrator rights and at medium integrity or below.
+          $hAdmin = Queue-PbHelper "h_admin" @'
+          package main
+          import ("os"; "syscall"; "unsafe")
+          func main() {
+            if r, _, _ := syscall.NewLazyDLL("shell32.dll").NewProc("IsUserAnAdmin").Call(); r != 0 { os.Exit(7) }
+            p, _ := syscall.GetCurrentProcess()
+            var t syscall.Token
+            if syscall.OpenProcessToken(p, syscall.TOKEN_QUERY, &t) != nil { os.Exit(9) }
+            buf := make([]byte, 256)
+            var n uint32
+            if syscall.GetTokenInformation(t, 25, &buf[0], uint32(len(buf)), &n) != nil { os.Exit(9) }
+            sid := *(*uintptr)(unsafe.Pointer(&buf[0]))
+            adv := syscall.NewLazyDLL("advapi32.dll")
+            cnt, _, _ := adv.NewProc("GetSidSubAuthorityCount").Call(sid)
+            rid, _, _ := adv.NewProc("GetSidSubAuthority").Call(sid, uintptr(*(*uint8)(unsafe.Pointer(cnt))-1))
+            if *(*uint32)(unsafe.Pointer(rid)) > 0x2000 { os.Exit(8) }
           }
           '@
           Invoke-ParallelSteps $pbBuildTasks 4
           $strictDir = Join-Path $pbWork "strict-inst"
           New-Item -ItemType Directory -Force -Path $strictDir | Out-Null
           Copy-Item $hEnv (Join-Path $strictDir "ZanLauncher.exe")
-          $env:ZAN_PB_CNT1 = $cnt1
-          $env:ZAN_PB_CNT2 = $cnt2
-          & "out\pipe_bridge_win_test.exe" $hOk $h126 $h127 $hNt $hSlowOk $hSlowFail $hEnv $pbWork $strictDir $cnt1 $cnt2
+          # The runner is elevated: the de-elevation and fail-closed cases must run against an elevated parent.
+          $env:ZAN_PB_REQUIRE_ELEVATED = "1"
+          & "out\pipe_bridge_win_test.exe" $hOk $h126 $h127 $hNt $hSlowOk $hSlowFail $hEnv $pbWork $strictDir $cnt1 $cnt2 $hAdmin
           $pbRc = $LASTEXITCODE
-          Remove-Item Env:ZAN_PB_CNT1 -ErrorAction SilentlyContinue
-          Remove-Item Env:ZAN_PB_CNT2 -ErrorAction SilentlyContinue
+          Remove-Item Env:ZAN_PB_REQUIRE_ELEVATED -ErrorAction SilentlyContinue
           if ($pbRc -ne 0) { throw "pipe_bridge_win_test.exe failed with exit $pbRc" }
           Write-Host "U09_BROKEN_ENGINE_LAUNCH_ERROR_PASS"
           Write-Host "WIN_SINGLE_FILE_PION_INVAR_SFX_E2E_PASS"
