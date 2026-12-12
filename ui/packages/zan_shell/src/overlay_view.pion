@@ -1129,6 +1129,7 @@ fn ov_build_tab_search_results(store : SidebarStore) -> proto::TabSearchResult {
     }
   }
   let closed_items : Array[proto::TabSearchItem] = []
+  let show_closed_space = spaces.length() > 1
   let mut cidx = 0
   for ar in snap.archived_tabs {
     if closed_items.length() >= proto::TAB_SEARCH_MAX_CLOSED {
@@ -1143,9 +1144,9 @@ fn ov_build_tab_search_results(store : SidebarStore) -> proto::TabSearchResult {
         url: ar.url,
         display_host: ov_host_of(ar.url),
         space_id: "",
-        space_name: "Archived",
+        space_name: if show_closed_space { "Archived" } else { "" },
         space_accent: "",
-        space_accent_rgba: 0x8E8E93FFL,
+        space_accent_rgba: if show_closed_space { 0x8E8E93FFL } else { 0L },
         is_active: false,
         is_pinned: false,
         is_favorite: false,
