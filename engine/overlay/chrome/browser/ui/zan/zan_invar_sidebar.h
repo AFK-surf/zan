@@ -85,7 +85,8 @@ void SyncInvarNativeViewBoundsPlatform(views::NativeViewHost* host,
                                        void* native_view,
                                        int flyout_top_radius_dip = 0,
                                        int flyout_bottom_radius_dip = 0,
-                                       bool flyout_active = false);
+                                       bool flyout_active = false,
+                                       bool composited_corners = false);
 void DetachInvarNativeViewPlatform(views::NativeViewHost* host,
                                    void* native_view);
 void FocusInvarNativeViewPlatform(views::NativeViewHost* host,
@@ -209,6 +210,14 @@ class ZanInvarSidebar : public TabStripModelObserver,
   static void OnUnhandledKeyThunk(void* host_ctx,
                                   uint32_t key_code,
                                   uint32_t mods);
+  static void OnComposedThunk(void* host_ctx,
+                              int32_t surface_id,
+                              int32_t composed);
+  // Whether the card floats (its corners rounded), as its region is shaped.
+  bool FlyoutActive() const;
+  // Inside the surface's frame, before it is drawn: reshapes the window region
+  // for the kind of frame (transparent or opaque) about to be shown.
+  void OnComposed(bool composed);
 
   std::string GetActiveProfileId() const;
   void ApplyTransferredPlacementOrDefault(const std::string& profile_id,
@@ -305,6 +314,10 @@ class ZanInvarSidebar : public TabStripModelObserver,
   uint64_t surface_instance_ = 1;
   uint64_t profile_revision_ = 0;
   int32_t surface_id_ = -1;
+  // Attached transparent (zan_invar_attach_composited), and whether its frames
+  // are composed now; while opaque its corners are a hard window region.
+  bool composited_corners_ = false;
+  bool composed_ = false;
   bool attached_to_host_view_ = false;
   bool initial_snapshot_pushed_ = false;
 #if BUILDFLAG(IS_WIN)

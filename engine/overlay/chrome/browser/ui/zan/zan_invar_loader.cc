@@ -140,6 +140,10 @@ bool ZanInvarLoader::EnsureLoaded() {
     return false;
   }
 
+  ResolveOptionalSymbol(lib_handle_, "zan_invar_attach_composited",
+                        &attach_composited_);
+  ResolveOptionalSymbol(lib_handle_, "zan_invar_set_sidebar_corners",
+                        &set_sidebar_corners_);
   ResolveOptionalSymbol(lib_handle_, "zan_invar_set_host_pump",
                         &set_host_pump_);
   ResolveOptionalSymbol(lib_handle_, "zan_invar_put_site_icon",

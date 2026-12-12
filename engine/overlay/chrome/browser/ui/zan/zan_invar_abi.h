@@ -111,6 +111,25 @@ typedef void (*zan_invar_invoke_reply_fn)(int32_t surface_id,
 typedef void (*zan_invar_set_insets_fn)(int32_t surface_id,
                                         int32_t top_inset,
                                         int32_t leading_inset);
+// Optional pair; a host uses the transparent sidebar only when both resolve.
+// `zan_invar_attach_composited` attaches a transparent surface that falls back
+// to an opaque swap chain of its own while DirectComposition is unavailable
+// and returns to transparency once it can. Before the first frame of either
+// kind is drawn, `on_composed` reports it (1 transparent, 0 opaque), so the
+// host's window region always matches what is drawn.
+// `zan_invar_set_sidebar_corners` rounds the content while it is transparent.
+typedef void (*zan_invar_composed_fn)(void* host_ctx,
+                                      int32_t surface_id,
+                                      int32_t composed);
+typedef int32_t (*zan_invar_attach_composited_fn)(
+    const char* surface_kind,
+    uint32_t kind_len,
+    const ZanInvarHostVtable* vtable,
+    void* host_ctx,
+    zan_invar_composed_fn on_composed);
+typedef void (*zan_invar_set_sidebar_corners_fn)(int32_t surface_id,
+                                                 int32_t top_dip,
+                                                 int32_t bottom_dip);
 typedef void (*zan_invar_detach_fn)(int32_t surface_id);
 typedef void (*zan_invar_tick_fn)(void);
 typedef void (*zan_invar_set_host_pump_fn)(int32_t active);

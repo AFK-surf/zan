@@ -16,6 +16,7 @@
 #include "base/no_destructor.h"
 #include "base/time/time.h"
 #include "chrome/browser/ui/zan/zan_vsync_pump.h"
+#include "chrome/browser/ui/zan/zan_win_flyout_region.h"
 #include "ui/display/win/screen_win.h"
 #include "ui/gfx/geometry/rect.h"
 #include "ui/views/controls/native/native_view_host.h"
@@ -32,6 +33,7 @@ struct FlyoutRgnState {
   int top_radius_px = 0;
   int bottom_radius_px = 0;
   bool is_rtl = false;
+  bool coverage = false;
   bool operator==(const FlyoutRgnState&) const = default;
 };
 
@@ -40,47 +42,13 @@ std::map<uintptr_t, FlyoutRgnState>& ChildFlyoutRegions() {
   return *regions;
 }
 
-HRGN CreateHalfAllCornersRoundedRgn(int px_w,
-                                    int y0,
-                                    int y1,
-                                    int radius_px,
-                                    bool is_top) {
-  if (radius_px <= 0) {
-    return CreateRectRgn(0, y0, px_w, y1);
-  }
-  // Round both leading and trailing corners so the floating flyout card (which
-  // sits 8 DIP inset from all edges) has crisp rounded corners on all 4 sides.
-  const int left = 0;
-  const int right = px_w + 1;
-  const int top = is_top ? y0 : (y0 - radius_px);
-  const int bottom = is_top ? (y1 + radius_px + 1) : (y1 + 1);
-  HRGN rounded =
-      CreateRoundRectRgn(left, top, right, bottom, radius_px * 2, radius_px * 2);
-  HRGN clip = CreateRectRgn(0, y0, px_w, y1);
-  if (!rounded || !clip) {
-    if (rounded) {
-      DeleteObject(rounded);
-    }
-    if (clip) {
-      DeleteObject(clip);
-    }
-    return nullptr;
-  }
-  const int combined = CombineRgn(rounded, rounded, clip, RGN_AND);
-  DeleteObject(clip);
-  if (combined == ERROR) {
-    DeleteObject(rounded);
-    return nullptr;
-  }
-  return rounded;
-}
-
 void SyncChildFlyoutRegion(HWND child,
                            int px_w,
                            int px_h,
                            int top_radius_px,
                            int bottom_radius_px,
-                           bool is_rtl) {
+                           bool is_rtl,
+                           bool coverage) {
   const int mid_y = px_h / 2;
   const int tr = std::clamp(top_radius_px, 0, std::min(px_w / 2, mid_y));
   const int br = std::clamp(bottom_radius_px, 0, std::min(px_w / 2, px_h - mid_y));
@@ -96,17 +64,18 @@ void SyncChildFlyoutRegion(HWND child,
     return;
   }
 
-  const FlyoutRgnState next{px_w, px_h, tr, br, is_rtl};
+  const FlyoutRgnState next{px_w, px_h, tr, br, is_rtl, coverage};
   if (auto it = regions.find(key); it != regions.end() && it->second == next) {
     return;
   }
 
   // Round all four corners of the floating flyout card (supporting independent
-  // top/bottom radii while remaining symmetric across LTR and RTL).
-  HRGN top_half =
-      CreateHalfAllCornersRoundedRgn(px_w, 0, mid_y, tr, /*is_top=*/true);
+  // top/bottom radii while remaining symmetric across LTR and RTL). A child
+  // drawn transparent antialiases its own corners: its region only keeps the
+  // pixels they touch (zan_win_flyout_region.h).
+  HRGN top_half = ZanFlyoutRegionHalf(px_w, 0, mid_y, tr, /*is_top=*/1, coverage);
   HRGN bot_half =
-      CreateHalfAllCornersRoundedRgn(px_w, mid_y, px_h, br, /*is_top=*/false);
+      ZanFlyoutRegionHalf(px_w, mid_y, px_h, br, /*is_top=*/0, coverage);
   if (!top_half || !bot_half) {
     if (top_half) {
       DeleteObject(top_half);
@@ -134,7 +103,8 @@ void PositionChildHwnd(views::NativeViewHost* host,
                        int flyout_top_radius_dip,
                        int flyout_bottom_radius_dip,
                        bool flyout_active = false,
-                       bool force_raise = false);
+                       bool force_raise = false,
+                       bool coverage = false);
 
 struct DesiredChildPlacement {
   uintptr_t parent_key = 0;
@@ -143,6 +113,7 @@ struct DesiredChildPlacement {
   int bottom_r_px = 0;
   bool is_rtl = false;
   bool force_raise = false;
+  bool coverage = false;
 };
 
 struct ChildHwndSyncState {
@@ -494,7 +465,8 @@ void PositionChildHwnd(views::NativeViewHost* host,
                        int flyout_top_radius_dip,
                        int flyout_bottom_radius_dip,
                        bool flyout_active,
-                       bool force_raise) {
+                       bool force_raise,
+                       bool coverage) {
   if (!host || !child || !IsWindow(child)) {
     return;
   }
@@ -516,6 +488,7 @@ void PositionChildHwnd(views::NativeViewHost* host,
   desired.placement.member_z_epoch = member_z_epoch;
   desired.is_rtl = base::i18n::IsRTL();
   desired.force_raise = force_raise;
+  desired.coverage = coverage;
   if (host->IsDrawn() && !dip_bounds.IsEmpty()) {
     const UINT dpi = GetDpiForWindow(parent);
     const double scale = dpi > 0 ? static_cast<double>(dpi) / 96.0 : 1.0;
@@ -546,16 +519,16 @@ void PositionChildHwnd(views::NativeViewHost* host,
       desired.placement.y = px.y;
       desired.placement.w = px.w;
       desired.placement.h = px.h;
-      desired.top_r_px =
-          flyout_top_radius_dip > 0
-              ? static_cast<int>(std::lround(
-                    static_cast<double>(flyout_top_radius_dip) * scale))
-              : 0;
-      desired.bottom_r_px =
-          flyout_bottom_radius_dip > 0
-              ? static_cast<int>(std::lround(
-                    static_cast<double>(flyout_bottom_radius_dip) * scale))
-              : 0;
+      // A transparent child draws its arc at the exact scaled radius; its
+      // region rounds down so it never cuts a pixel the arc touches.
+      const auto radius_px = [&](int dip) {
+        const double px = static_cast<double>(dip) * scale;
+        return dip <= 0 ? 0
+                        : static_cast<int>(coverage ? std::floor(px)
+                                                    : std::lround(px));
+      };
+      desired.top_r_px = radius_px(flyout_top_radius_dip);
+      desired.bottom_r_px = radius_px(flyout_bottom_radius_dip);
     }
   }
 
@@ -622,7 +595,8 @@ void PositionChildHwnd(views::NativeViewHost* host,
 
     if (req.placement.visible) {
       SyncChildFlyoutRegion(child, req.placement.w, req.placement.h,
-                            req.top_r_px, req.bottom_r_px, req.is_rtl);
+                            req.top_r_px, req.bottom_r_px, req.is_rtl,
+                            req.coverage);
       it = states.find(key);
       if (it == states.end() || it->second.parent_key != parent_key ||
           !IsWindow(child) || GetParent(child) != parent) {
@@ -828,13 +802,14 @@ void SyncInvarNativeViewBoundsPlatform(views::NativeViewHost* host,
                                        void* native_view,
                                        int flyout_top_radius_dip,
                                        int flyout_bottom_radius_dip,
-                                       bool flyout_active) {
+                                       bool flyout_active,
+                                       bool composited_corners) {
   if (!host || !native_view) {
     return;
   }
   PositionChildHwnd(host, static_cast<HWND>(native_view),
                     flyout_top_radius_dip, flyout_bottom_radius_dip,
-                    flyout_active);
+                    flyout_active, /*force_raise=*/false, composited_corners);
 }
 
 void DetachInvarNativeViewPlatform(views::NativeViewHost* /*host*/,

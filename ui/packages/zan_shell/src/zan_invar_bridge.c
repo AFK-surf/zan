@@ -61,6 +61,7 @@ typedef struct ZanHostSlot {
 #endif
   ZanInvarHostVtable vtable;
   zan_invar_texture_ready_fn on_texture_ready;
+  zan_invar_composed_fn on_composed;
   void* host_ctx;
 } ZanHostSlot;
 
@@ -119,6 +120,9 @@ extern void zan_pion_invoke_reply(int32_t surface_id,
 extern void zan_pion_set_insets(int32_t surface_id,
                                 int32_t top_inset,
                                 int32_t leading_inset);
+extern void zan_pion_set_sidebar_corners(int32_t surface_id,
+                                         int32_t top_dip,
+                                         int32_t bottom_dip);
 extern void zan_pion_detach(int32_t surface_id);
 extern void zan_pion_tick(void);
 extern void zan_pion_set_host_pump(int32_t active);
@@ -211,24 +215,48 @@ ZAN_INVAR_EXPORT int32_t zan_invar_attach(const char* surface_kind,
     return -1;
   }
   int32_t sid = zan_pion_attach(kind_cstr, clear_bg);
+  if (sid <= 0 || sid >= ZAN_MAX_SURFACES) {
+    free(kind_cstr);
+    return -1;
+  }
+  // The slot starts clean before any surface state goes into it, so nothing a
+  // previous surface left (a callback, a platform handle) outlives its detach
+  // and nothing set for this one is cleared again.
+  memset(&g_hosts[sid], 0, sizeof(g_hosts[sid]));
 #if defined(_WIN32)
-  if (sid > 0 && sid < ZAN_MAX_SURFACES && strcmp(kind_cstr, "context_menu") == 0) {
+  if (strcmp(kind_cstr, "context_menu") == 0) {
     HWND hwnd = (HWND)mb_embed_view(sid);
     if (!hwnd || !SetWindowSubclass(hwnd, menu_mouse, sid, 0)) {
+      free(kind_cstr);
       zan_pion_detach(sid);
-      sid = -1;
-    } else {
-      g_hosts[sid].menu_hwnd = hwnd;
+      return -1;
     }
+    g_hosts[sid].menu_hwnd = hwnd;
   }
 #endif
   free(kind_cstr);
-  if (sid <= 0 || sid >= ZAN_MAX_SURFACES) {
-    return -1;
-  }
   g_hosts[sid].active = 1;
   g_hosts[sid].vtable = *vtable;
   g_hosts[sid].host_ctx = host_ctx;
+  return sid;
+}
+
+// Transparent, with an opaque chain of its own while DirectComposition is
+// unavailable (Invar `embed_attach(clear_bg, opaque_fallback)`). The first
+// frame's `on_before_frame` reports which, and so does each later change.
+ZAN_INVAR_EXPORT int32_t zan_invar_attach_composited(
+    const char* surface_kind,
+    uint32_t kind_len,
+    const ZanInvarHostVtable* vtable,
+    void* host_ctx,
+    zan_invar_composed_fn on_composed) {
+  if (!on_composed) {
+    return -1;
+  }
+  int32_t sid = zan_invar_attach(surface_kind, kind_len, 2, vtable, host_ctx);
+  if (sid > 0) {
+    g_hosts[sid].on_composed = on_composed;
+  }
   return sid;
 }
 
@@ -353,6 +381,17 @@ ZAN_INVAR_EXPORT void zan_invar_set_insets(int32_t surface_id,
   zan_pion_set_insets(surface_id, top_inset, leading_inset);
 }
 
+ZAN_INVAR_EXPORT void zan_invar_set_sidebar_corners(int32_t surface_id,
+                                                    int32_t top_dip,
+                                                    int32_t bottom_dip) {
+  if (surface_id <= 0 || surface_id >= ZAN_MAX_SURFACES ||
+      !g_hosts[surface_id].active) {
+    return;
+  }
+  zan_pion_set_sidebar_corners(surface_id, top_dip > 0 ? top_dip : 0,
+                               bottom_dip > 0 ? bottom_dip : 0);
+}
+
 ZAN_INVAR_EXPORT void zan_invar_detach(int32_t surface_id) {
   if (surface_id <= 0 || surface_id >= ZAN_MAX_SURFACES) {
     return;
@@ -429,6 +468,16 @@ void zan_bridge_invoke_json(int32_t surface_id,
       method_len > 0 ? (uint32_t)method_len : 0u,
       params_utf8 ? params_utf8 : "{}",
       params_len > 0 ? (uint32_t)params_len : 0u);
+}
+
+// Called from the surface's own `on_before_frame`, before that frame is drawn.
+void zan_bridge_composed(int32_t surface_id, int32_t composed) {
+  if (surface_id <= 0 || surface_id >= ZAN_MAX_SURFACES ||
+      !g_hosts[surface_id].active || !g_hosts[surface_id].on_composed) {
+    return;
+  }
+  g_hosts[surface_id].on_composed(g_hosts[surface_id].host_ctx, surface_id,
+                                  composed ? 1 : 0);
 }
 
 void zan_bridge_set_drag_rect(int32_t surface_id,
