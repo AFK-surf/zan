@@ -12,16 +12,14 @@ import time
 import websocket
 
 from address_search import check_search, search_provider
-from crashpad import environment, no_dumps, verify_handler
+from crashpad import WIND_DOWN, environment, no_dumps, verify_handler
+from session_recovery import verify_recovery
 from window_actions import exercise as check_windows
 from userdata import read, scratch, settle
 from tabs import check_tabs
 
 NAME = "BrowserProfile"
 RENAMED = "RenamedProfile"
-# The crash handler outlives the browser and writes any last dump in that time.
-# It was gone 0.02 s (macOS) to 0.3 s (Windows) after the browser when measured.
-WIND_DOWN = 2
 
 
 def until(description, observe, proc=None, seconds=15):
@@ -317,6 +315,7 @@ def main():
           "UI SHA256", hashlib.sha256((lib or packaged_lib).read_bytes()).hexdigest(),
           flush=True)
     start = time.monotonic()
+    verify_recovery(exe, lib, until)
     with scratch("zan-search-") as profile, search_provider() as provider:
         with launch(exe, profile, lib, search_base=provider[0]) as browser:
             check_search(browser, until, provider)

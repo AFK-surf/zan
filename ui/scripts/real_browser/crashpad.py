@@ -7,6 +7,11 @@ import time
 import psutil
 
 
+# The crash handler outlives the browser and writes any last dump in that time.
+# It was gone 0.02 s (macOS) to 0.3 s (Windows) after the browser when measured.
+WIND_DOWN = 2
+
+
 def environment(profile):
     database = profile.resolve() / "Crashpad"
     database.mkdir(exist_ok=True)
