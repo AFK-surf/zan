@@ -2,9 +2,12 @@ name: CI (Native UI & Updater)
 
 on:
   pull_request:
-    types: [opened, synchronize, reopened, ready_for_review]
+    types: [opened, synchronize, reopened]
   push:
     branches: [main]
+  workflow_dispatch:
+  schedule:
+    - cron: '17 */4 * * *'
   # The merge queue builds each queued group on the main it would land on; Integration Required judges that result.
   merge_group:
     types: [checks_requested]
@@ -13,12 +16,15 @@ permissions:
   contents: read
 
 concurrency:
-  group: ci-${{ github.ref }}
+  group: ci-${{ github.event_name }}-${{ github.ref }}
   cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 jobs:
   changes:
     name: Detect Changed Paths
+    permissions:
+      contents: read
+      actions: read
     runs-on: ubuntu-latest
     timeout-minutes: 3
     outputs:
@@ -51,6 +57,7 @@ jobs:
       - name: Classify changed paths
         id: filter
         env:
+          GH_TOKEN: ${{ (github.event_name == 'push' || github.event_name == 'schedule') && github.ref == 'refs/heads/main' && github.token || '' }}
           EVENT_NAME: ${{ github.event_name }}
           PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
           PUSH_BEFORE_SHA: ${{ github.event.before }}
@@ -85,6 +92,8 @@ jobs:
           fi
 
   updater:
+    # PRs run the Linux checks. The merge queue tests affected desktops and installers before landing.
+    # Scheduled runs warm main's caches. Manual runs exercise the full matrix.
     name: Go Updater Tests & Cross-Compile
     needs: changes
     if: needs.changes.outputs.updater == 'true'
@@ -191,7 +200,7 @@ jobs:
           echo "STATIC_GLASS_GATE_PASS"
 
       - name: Save Go module & build cache (main only)
-        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.setup-go.outputs.cache-hit != 'true'
+        if: github.ref == 'refs/heads/main' && steps.setup-go.outputs.cache-hit != 'true'
         uses: actions/cache/save@v4
         with:
           path: |
@@ -214,7 +223,7 @@ jobs:
   updater-win:
     name: Go Updater Tests (Windows)
     needs: changes
-    if: needs.changes.outputs.updater_win == 'true'
+    if: needs.changes.outputs.updater_win == 'true' && github.event_name != 'pull_request'
     runs-on: windows-latest
     timeout-minutes: 10
     steps:
@@ -258,7 +267,7 @@ jobs:
           & "$PWD\scripts\release\test-win-machine-installer.ps1"
 
       - name: Save Go module & build cache (main only)
-        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.setup-go.outputs.cache-hit != 'true'
+        if: github.ref == 'refs/heads/main' && steps.setup-go.outputs.cache-hit != 'true'
         uses: actions/cache/save@v4
         with:
           path: |
@@ -283,7 +292,7 @@ jobs:
     # and a signtool-signed SFX. Its own job so the NSIS run above keeps its time budget.
     name: Windows PF64 Machine Installer Acceptance (ZANSFX02)
     needs: changes
-    if: needs.changes.outputs.updater_win == 'true'
+    if: needs.changes.outputs.updater_win == 'true' && github.event_name != 'pull_request' && github.event_name != 'schedule'
     runs-on: windows-latest
     timeout-minutes: 20
     steps:
@@ -334,7 +343,7 @@ jobs:
   win-installer-smoke:
     name: Windows Single-File Pion+Invar SFX E2E Smoke
     needs: changes
-    if: needs.changes.outputs.installer == 'true'
+    if: needs.changes.outputs.installer == 'true' && github.event_name != 'pull_request'
     runs-on: windows-2022
     timeout-minutes: 20
     permissions:
@@ -388,7 +397,7 @@ jobs:
         run: |
           set -euo pipefail
           . .github/scripts/ensure-win-unzip.sh
-          if [ "${GITHUB_EVENT_NAME}" = "pull_request" ] || [ "$ENSURE_WIN_UNZIP_INSTALLED" = "1" ]; then
+          if [ "${GITHUB_EVENT_NAME}" = "merge_group" ] || [ "$ENSURE_WIN_UNZIP_INSTALLED" = "1" ]; then
             _smoke="$(mktemp -d "$(cygpath -u "$RUNNER_TEMP")/unzip-smoke.XXXXXX")"
             trap 'rm -rf "$_smoke"' EXIT
             mkdir -p "$_smoke/src/build/native/include" "$_smoke/out"
@@ -407,7 +416,7 @@ jobs:
           WINSDK_ID="$(ls "/c/Program Files (x86)/Windows Kits/10/Include" 2>/dev/null | grep -E '^[0-9][0-9.]*$' | sort -V | tail -n 1 || true)"
           echo "WIN_TC_ID=${CLANG_ID}-msvc${MSVC_ID:-unknown}-sdk${WINSDK_ID:-unknown}" >> "$GITHUB_ENV"
 
-      # PRs restore only; main pushes save (PR-scoped ~100 MB CAS writes were 70% of the 10 GB quota).
+      # Merge groups restore only; main runs save (PR-scoped ~100 MB CAS writes were 70% of the 10 GB quota).
       - name: Restore Windows Pion CAS
         id: pion-cas
         uses: actions/cache/restore@v4
@@ -816,25 +825,25 @@ jobs:
 
       - name: Save Windows Pion CAS (main only)
         id: pion-cas-save
-        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.pion-cas.outputs.cache-hit != 'true'
+        if: github.ref == 'refs/heads/main' && steps.pion-cas.outputs.cache-hit != 'true'
         uses: actions/cache/save@v4
         with:
           path: ${{ runner.temp }}\pion-cas
           key: ${{ steps.pion-cas.outputs.cache-primary-key }}
 
-      # main keeps the newest 2 CAS snapshots of this toolchain; pull requests only list what main would delete.
+      # main keeps the newest 2 CAS snapshots of this toolchain; merge groups only list what main would delete.
       - name: Prune superseded Windows installer Pion CAS (main keeps 2)
-        if: steps.pion-cas-save.outcome == 'success' || github.event_name == 'pull_request'
+        if: steps.pion-cas-save.outcome == 'success' || github.event_name == 'merge_group'
         continue-on-error: true
         timeout-minutes: 1
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
-          PRUNE_DRY_RUN: ${{ github.event_name == 'pull_request' && '1' || '0' }}
+          PRUNE_DRY_RUN: ${{ github.event_name == 'merge_group' && '1' || '0' }}
         run: sh .github/scripts/ci-prune-caches.sh "$(( $(date +%s) + 50 ))" 2 "zan-win-pion-cas-v2-${WIN_TC_ID}-"
 
       - name: Save Go module & build cache (main only)
-        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.setup-go.outputs.cache-hit != 'true'
+        if: github.ref == 'refs/heads/main' && steps.setup-go.outputs.cache-hit != 'true'
         uses: actions/cache/save@v4
         with:
           path: |
@@ -862,7 +871,7 @@ jobs:
       trace_digest: ${{ steps.trace.outputs.artifact-digest }}
     name: Native GPU UI (Pion+Invar macOS Tests & AppKit Smoke)
     needs: changes
-    if: needs.changes.outputs.ui == 'true' && (github.event_name != 'pull_request' || github.event.pull_request.draft == false)
+    if: needs.changes.outputs.ui == 'true' && github.event_name != 'pull_request'
     runs-on: macos-15
     # 8m20s has been seen with the long leak gate and the real browser cases both due: 15 leaves a slow runner room.
     timeout-minutes: 15
@@ -884,7 +893,7 @@ jobs:
           echo "pion_rev=${PION_REV}" >> "$GITHUB_OUTPUT"
           echo "invar_rev=${INVAR_REV}" >> "$GITHUB_OUTPUT"
 
-      # PRs restore only; main pushes save.
+      # Merge groups restore only; main runs save.
       - name: Restore Pion toolchain cache (macOS arm64)
         id: pion-cache
         uses: actions/cache/restore@v4
@@ -917,7 +926,7 @@ jobs:
           rm -f "$OUT_DIR/pionc0" "$OUT_DIR/pionc1" "$OUT_DIR/libpionrt_cli.a"
 
       - name: Save Pion toolchain cache (macOS arm64, main only)
-        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.pion-cache.outputs.cache-hit != 'true'
+        if: github.ref == 'refs/heads/main' && steps.pion-cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@v4
         with:
           path: |
@@ -926,7 +935,7 @@ jobs:
             .pion/out/libpionrt.a
           key: zan-pion-macos-arm64-${{ steps.deps.outputs.pion_rev }}
 
-      # PRs restore only; main pushes save.
+      # Merge groups restore only; main runs save.
       - name: Restore pinned Invar cache (macOS arm64)
         id: invar-cache
         uses: actions/cache/restore@v4
@@ -948,13 +957,13 @@ jobs:
           echo "MACOS_TC_ID=${CLANG_ID}-sdk${SDK_ID}" >> "$GITHUB_ENV"
 
       - name: Save pinned Invar cache (macOS arm64, main only)
-        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.invar-cache.outputs.cache-hit != 'true'
+        if: github.ref == 'refs/heads/main' && steps.invar-cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@v4
         with:
           path: ui/deps/invar
           key: zan-invar-v1-${{ steps.deps.outputs.invar_rev }}
 
-      # PRs restore only; main pushes save (keeps PR runs from writing per-PR CAS snapshots).
+      # Merge groups restore only; main runs save (keeps PR runs from writing per-PR CAS snapshots).
       - name: Restore macOS Pion CAS
         id: pion-cas
         uses: actions/cache/restore@v4
@@ -1001,20 +1010,20 @@ jobs:
 
       - name: Save macOS Pion CAS (main only)
         id: pion-cas-save
-        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.pion-cas.outputs.cache-hit != 'true'
+        if: github.ref == 'refs/heads/main' && steps.pion-cas.outputs.cache-hit != 'true'
         uses: actions/cache/save@v4
         with:
           path: ${{ runner.temp }}/pion-cas
           key: ${{ steps.pion-cas.outputs.cache-primary-key }}
 
-      # main keeps the newest 2 CAS snapshots of this toolchain; pull requests only list what main would delete.
+      # main keeps the newest 2 CAS snapshots of this toolchain; merge groups only list what main would delete.
       - name: Prune superseded macOS UI Pion CAS (main keeps 2)
-        if: steps.pion-cas-save.outcome == 'success' || github.event_name == 'pull_request'
+        if: steps.pion-cas-save.outcome == 'success' || github.event_name == 'merge_group'
         continue-on-error: true
         timeout-minutes: 1
         env:
           GH_TOKEN: ${{ github.token }}
-          PRUNE_DRY_RUN: ${{ github.event_name == 'pull_request' && '1' || '0' }}
+          PRUNE_DRY_RUN: ${{ github.event_name == 'merge_group' && '1' || '0' }}
         run: sh .github/scripts/ci-prune-caches.sh "$(( $(date +%s) + 50 ))" 2 "zan-macos-ui-pion-cas-v2-${MACOS_TC_ID}-"
 
       - name: Check 60s duration target
@@ -1037,7 +1046,7 @@ jobs:
       trace_digest: ${{ steps.trace.outputs.artifact-digest }}
     name: Native GPU UI (Pion+Invar Windows DLL & Win32 Embed Smoke)
     needs: changes
-    if: needs.changes.outputs.ui == 'true'
+    if: needs.changes.outputs.ui == 'true' && github.event_name != 'pull_request'
     runs-on: windows-2022
     timeout-minutes: 15
     permissions:
@@ -1084,7 +1093,7 @@ jobs:
           WINSDK_ID="$(ls "/c/Program Files (x86)/Windows Kits/10/Include" 2>/dev/null | grep -E '^[0-9][0-9.]*$' | sort -V | tail -n 1 || true)"
           echo "WIN_TC_ID=${CLANG_ID}-msvc${MSVC_ID:-unknown}-sdk${WINSDK_ID:-unknown}" >> "$GITHUB_ENV"
 
-      # PRs restore only; main pushes save (PR-scoped ~100 MB CAS writes were 70% of the 10 GB quota).
+      # Merge groups restore only; main runs save (PR-scoped ~100 MB CAS writes were 70% of the 10 GB quota).
       - name: Restore Windows Pion CAS
         id: pion-cas
         uses: actions/cache/restore@v4
@@ -1185,21 +1194,21 @@ jobs:
 
       - name: Save Windows Pion CAS (main only)
         id: pion-cas-save
-        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.pion-cas.outputs.cache-hit != 'true'
+        if: github.ref == 'refs/heads/main' && steps.pion-cas.outputs.cache-hit != 'true'
         uses: actions/cache/save@v4
         with:
           path: ${{ runner.temp }}\pion-cas
           key: ${{ steps.pion-cas.outputs.cache-primary-key }}
 
-      # main keeps the newest 2 CAS snapshots of this toolchain; pull requests only list what main would delete.
+      # main keeps the newest 2 CAS snapshots of this toolchain; merge groups only list what main would delete.
       - name: Prune superseded Windows UI Pion CAS (main keeps 2)
-        if: steps.pion-cas-save.outcome == 'success' || github.event_name == 'pull_request'
+        if: steps.pion-cas-save.outcome == 'success' || github.event_name == 'merge_group'
         continue-on-error: true
         timeout-minutes: 1
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
-          PRUNE_DRY_RUN: ${{ github.event_name == 'pull_request' && '1' || '0' }}
+          PRUNE_DRY_RUN: ${{ github.event_name == 'merge_group' && '1' || '0' }}
         run: sh .github/scripts/ci-prune-caches.sh "$(( $(date +%s) + 50 ))" 2 "zan-win-ui-pion-cas-v2-${WIN_TC_ID}-"
 
       - name: Check 60s duration target
@@ -1217,7 +1226,7 @@ jobs:
   browser-mac:
     name: Browser darwin-arm64
     needs: [changes, native-ui]
-    if: needs.changes.outputs.browser == 'true' && (github.event_name != 'pull_request' || github.event.pull_request.draft == false)
+    if: needs.changes.outputs.browser == 'true' && github.event_name != 'pull_request' && github.event_name != 'schedule'
     permissions:
       contents: read
       actions: read
@@ -1232,7 +1241,7 @@ jobs:
   browser-win:
     name: Browser win32-x64
     needs: [changes, native-ui-win]
-    if: needs.changes.outputs.browser == 'true'
+    if: needs.changes.outputs.browser == 'true' && github.event_name != 'pull_request' && github.event_name != 'schedule'
     permissions:
       contents: read
       actions: read
@@ -1260,8 +1269,8 @@ jobs:
       - uses: actions/checkout@v4
 
       # The pinned Chromium sources (<commit>/<path>, under 3 MB) both cold checks below read from one directory, so
-      # a run fetches each file from gitiles once (twice in a row drew 429s in the merge queue). PRs restore only;
-      # main pushes save.
+      # a run fetches each file from gitiles once (twice in a row drew 429s in the merge queue). Merge groups restore only;
+      # main runs save.
       - name: Point the cold checks at one pinned-source cache
         run: echo "ZAN_UPSTREAM_CACHE=${RUNNER_TEMP}/zan-upstream" >> "$GITHUB_ENV"
 
@@ -1287,7 +1296,7 @@ jobs:
         run: python3 -I -B ui/scripts/tests/sidebar-review/review.py --mode cold-inputs --repo . --head HEAD --out "$RUNNER_TEMP/sidebar-cold-inputs"
 
       - name: Save pinned Chromium sources (main only)
-        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.upstream-cache.outputs.cache-hit != 'true'
+        if: github.ref == 'refs/heads/main' && steps.upstream-cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@v4
         with:
           path: ${{ runner.temp }}/zan-upstream

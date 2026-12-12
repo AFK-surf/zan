@@ -10,6 +10,7 @@
 #   HEAD_SHA         commit SHA being tested (defaults to ${GITHUB_SHA:-HEAD}; merge_group.head_sha in a merge group)
 #   REPO_DIR         git repository root (defaults to ".")
 #   GITHUB_OUTPUT    if set, outputs are appended here; otherwise printed to stdout
+#   GH_TOKEN         read-only Actions token for main pushes and scheduled runs
 #
 # Outputs: updater, updater_win, installer, ui, browser, sidebar_cold (which jobs and steps run) and leak_long (see the
 # end of this script). updater is the Linux job (Go tests, Node script checks, test-classify-ci-changes.sh); updater_win is the
@@ -47,10 +48,37 @@ fallback_all_true() {
   exit 0
 }
 
+# Only an exact main push or scheduled run can drop work. Resolve the writer groups
+# selected by this diff in one pass over recent runs, without executing API output.
+emit_main_plan() {
+  local key helper skip
+  local args=("$@" "${HEAD_SHA}")
+  local groups=()
+  for key in updater updater_win installer ui sidebar_cold; do
+    if [[ "${!key}" == true ]]; then groups+=("${key}"); fi
+  done
+  if [[ "${GITHUB_REF:-}" == refs/heads/main && "${GITHUB_SHA:-}" == "${HEAD_SHA}" &&
+        -n "${GH_TOKEN:-}" && "${#groups[@]}" -gt 0 ]]; then
+    helper="$(cd "$(dirname "$0")" && pwd)/main-ci-reuse.py"
+    skip="$(cd "${REPO_DIR}" && python3 -I -B "${helper}" "${args[@]}" "${groups[@]}")" || skip=run
+    echo "Main CI reuse for ${HEAD_SHA}: ${skip}" >&2
+    for key in updater updater_win installer ui browser leak_long sidebar_cold; do
+      if [[ " ${skip} " == *" ${key} "* ]]; then printf -v "${key}" false; fi
+    done
+  fi
+  emit_outputs "${updater}" "${updater_win}" "${installer}" "${ui}" "${browser}" "${leak_long}" "${sidebar_cold}"
+}
+
 case "${EVENT_NAME}" in
   pull_request) BASE_SHA="${PR_BASE_SHA}" ;;
   push) BASE_SHA="${PUSH_BEFORE_SHA}" ;;
   merge_group) BASE_SHA="${MERGE_GROUP_BASE_SHA}" ;;
+  schedule)
+    updater=false updater_win=true installer=true ui=true browser=false leak_long=false sidebar_cold=true
+    emit_main_plan --schedule
+    exit 0
+    ;;
+  workflow_dispatch) emit_outputs true true true true true true true; exit 0 ;;
   *) fallback_all_true "event '${EVENT_NAME}' has no diff base" ;;
 esac
 
@@ -168,4 +196,8 @@ if bash "${REPO_DIR}/ui/scripts/verify-native-ui.sh" --leak-long-not-due "${BASE
   leak_long=false
 fi
 
-emit_outputs "${updater}" "${updater_win}" "${installer}" "${ui}" "${browser}" "${leak_long}" "${sidebar_cold}"
+if [[ "${EVENT_NAME}" == push ]]; then
+  emit_main_plan
+else
+  emit_outputs "${updater}" "${updater_win}" "${installer}" "${ui}" "${browser}" "${leak_long}" "${sidebar_cold}"
+fi
