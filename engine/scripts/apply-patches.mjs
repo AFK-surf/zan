@@ -4823,7 +4823,7 @@ def _ApplyZanBranding(name, msg):
 
 patchFile(
   "chrome/browser/ui/views/frame/multi_contents_view.cc",
-  "ZAN_EMPTY_TAB_HIDE_CONTENT_V3",
+  "ZAN_EMPTY_TAB_HIDE_CONTENT_V4",
   (src) => {
     const v4HelpersBlock = `namespace {
 #if defined(USE_AURA)
@@ -4873,6 +4873,7 @@ class ZanBackdropWebContentsObserver : public content::WebContentsObserver {
 struct ZanMcvState {
   raw_ptr<const BrowserWindowInterface> browser = nullptr;
   uint64_t frame_color_token = 0;
+  raw_ptr<zan::ZanEmptyCanvasView> empty_canvas = nullptr;
   std::unique_ptr<zan::ZanInsetCornerMasks> corner_masks;
   std::array<std::unique_ptr<ZanBackdropWebContentsObserver>, 2> wc_observers;
   bool mask_enabled = false;
@@ -4907,6 +4908,7 @@ void DestroyZanMcvState(MultiContentsView* view) {
     if (it->second->corner_masks) {
       it->second->corner_masks->Detach();
     }
+    it->second->empty_canvas = nullptr;
     states.erase(it);
   }
 }
@@ -5042,12 +5044,72 @@ void SyncZanInsetFrameVisuals(MultiContentsView* self,
     }
   }
 
-  // ZAN_EMPTY_TAB_HIDE_CONTENT_V3: Single-source-of-truth empty-state
-  // visibility. While a Route D member Profile is active over this Host
-  // (zan::IsHostContentHiddenByRouteD), Route D owns Host visibility and this
-  // gate never un-hides Host ContentsWebViews.
+  // ZAN_EMPTY_TAB_HIDE_CONTENT_V4: Single-source-of-truth empty-state
+  // visibility + rounded empty-window canvas card. While a Route D member
+  // Profile is active over this Host (zan::IsHostContentHiddenByRouteD),
+  // Route D owns Host visibility and both ContentsWebView and empty_canvas
+  // stay hidden.
   const bool host_hidden_by_route_d =
       browser_view && zan::IsHostContentHiddenByRouteD(browser_view->browser());
+  content::WebContents* active_wc =
+      active_contents_view ? active_contents_view->web_contents() : nullptr;
+  const bool show_empty_canvas = zan::ShouldShowEmptyCanvasCard(
+      zan::EmptyCanvasCardInput{
+          .shell_enabled = zan::IsShellEnabled(),
+          .is_normal_type = browser_view && browser_view->GetIsNormalType(),
+          .is_fullscreen = IsZanBrowserFullscreen(browser_view),
+          .is_in_split = is_in_split,
+          .host_hidden_by_route_d = host_hidden_by_route_d,
+          .active_is_placeholder = zan::IsEmptyPlaceholderTab(active_wc),
+      });
+  if (state->empty_canvas) {
+    std::optional<SkColor> canvas_ref_color = frame_color;
+    if (!canvas_ref_color.has_value() && zan::IsShellEnabled() && browser_view) {
+      if (auto argb = zan::GetFrameColorForBrowser(browser_view->browser())) {
+        const SkColor c = static_cast<SkColor>(*argb);
+        if (SkColorGetA(c) == SK_AlphaOPAQUE) {
+          canvas_ref_color = c;
+        }
+      }
+    }
+    const SkColor surface_color =
+        canvas_ref_color.has_value()
+            ? static_cast<SkColor>(
+                  zan::ComputeEmptyCanvasSurfaceColor(*canvas_ref_color))
+            : static_cast<SkColor>(zan::kZanFallbackEmptyCanvasColor);
+    const SkColor shadow_frame_color =
+        canvas_ref_color.value_or(SK_ColorTRANSPARENT);
+    state->empty_canvas->UpdatePaintState(
+        surface_color, zan::kZanInsetCornerRadius, use_mask,
+        shadow_frame_color);
+    if (show_empty_canvas) {
+      if (allow_invalidate_layout) {
+        for (const auto& ccv : containers) {
+          if (ccv && ccv->contents_view() == active_contents_view &&
+              !ccv->bounds().IsEmpty()) {
+            const gfx::Rect& cb = ccv->bounds();
+            const zan::InsetRect host_rect =
+                (self && self->width() > 0 && self->height() > 0)
+                    ? zan::InsetRect{0, 0, self->width(), self->height()}
+                    : zan::InsetRect{};
+            const zan::EmptyCanvasLayoutSpec ec_layout =
+                zan::ComputeEmptyCanvasLayout(
+                    host_rect,
+                    zan::InsetRect{cb.x(), cb.y(), cb.width(), cb.height()},
+                    use_mask);
+            state->empty_canvas->SetCardRectInView(ec_layout.card_in_view);
+            state->empty_canvas->SetBoundsRect(gfx::Rect(
+                ec_layout.view_bounds.x, ec_layout.view_bounds.y,
+                ec_layout.view_bounds.w, ec_layout.view_bounds.h));
+            break;
+          }
+        }
+      }
+      // Show empty_canvas BEFORE hiding placeholder ContentsWebView so
+      // ZanInsetCornerMasks / ZanBarCardCutout never transiently dip hidden.
+      state->empty_canvas->SetVisible(true);
+    }
+  }
   for (const auto& ccv : containers) {
     ContentsWebView* cw = ccv ? ccv->contents_view() : nullptr;
     if (!cw) {
@@ -5066,6 +5128,11 @@ void SyncZanInsetFrameVisuals(MultiContentsView* self,
     } else if (vis_op == zan::EmptyContentsVisibilityOp::kShow) {
       cw->SetVisible(true);
     }
+  }
+  if (state->empty_canvas && !show_empty_canvas) {
+    // Hide empty_canvas AFTER showing real ContentsWebView (or alongside
+    // hiding ContentsWebView under Route D).
+    state->empty_canvas->SetVisible(false);
   }
 
   if (zan_inset && frame_color.has_value()) {
@@ -5242,18 +5309,36 @@ void SyncZanInsetFrameVisuals(MultiContentsView* self,
         );
       }
 
-      if (!r.includes("corner_masks->AttachToHost(this)")) {
-        r = replaceOnce(
-          r,
-          "  lens_overlay_view_ = AddChildView(std::move(lens_overlay_view));",
-          `  if constexpr (kZanUseAuraCornerMask) {
+      const v3AttachMasks = `  if constexpr (kZanUseAuraCornerMask) {
     if (ZanMcvState* zan_state = GetZanMcvState(this)) {
       zan_state->corner_masks = std::make_unique<zan::ZanInsetCornerMasks>();
       zan_state->corner_masks->AttachToHost(this);
     }
   }
-  lens_overlay_view_ = AddChildView(std::move(lens_overlay_view));`,
-          "multi_contents_view:v3_attach_corner_masks"
+  lens_overlay_view_ = AddChildView(std::move(lens_overlay_view));`;
+      const v4AttachMasks = `  if (ZanMcvState* zan_state = GetZanMcvState(this)) {
+    zan_state->empty_canvas =
+        AddChildView(std::make_unique<zan::ZanEmptyCanvasView>());
+    if constexpr (kZanUseAuraCornerMask) {
+      zan_state->corner_masks = std::make_unique<zan::ZanInsetCornerMasks>();
+      zan_state->corner_masks->AttachToHost(this);
+      zan_state->corner_masks->SetEmptyCanvasView(zan_state->empty_canvas);
+    }
+  }
+  lens_overlay_view_ = AddChildView(std::move(lens_overlay_view));`;
+      if (r.includes(v3AttachMasks)) {
+        r = replaceOnce(
+          r,
+          v3AttachMasks,
+          v4AttachMasks,
+          "multi_contents_view:upgrade_v3_to_v4_attach_empty_canvas"
+        );
+      } else if (!r.includes("SetEmptyCanvasView(")) {
+        r = replaceOnce(
+          r,
+          "  lens_overlay_view_ = AddChildView(std::move(lens_overlay_view));",
+          v4AttachMasks,
+          "multi_contents_view:v4_attach_empty_canvas_and_masks"
         );
       }
 
@@ -5380,13 +5465,7 @@ void SyncZanInsetFrameVisuals(MultiContentsView* self,
         r = replaceOnce(r, v1RadiiFn, v4RadiiFn, "multi_contents_view:upgrade_v1_to_v4_set_background_radii");
       }
 
-      if (!r.includes("PopulateChildLayouts(")) {
-        r = replaceOnce(
-          r,
-          `  layouts.child_layouts.emplace_back(lens_overlay_view_.get(),
-                                     lens_overlay_view_->GetVisible(),
-                                     gfx::Rect(width, height));`,
-          `  if (ZanMcvState* zan_state = GetZanMcvState(this);
+      const v3LayoutMasks = `  if (ZanMcvState* zan_state = GetZanMcvState(this);
       zan_state && zan_state->corner_masks &&
       contents_container_views_.size() >= 2) {
     const bool is_in_split = IsInSplitView();
@@ -5405,8 +5484,72 @@ void SyncZanInsetFrameVisuals(MultiContentsView* self,
   }
   layouts.child_layouts.emplace_back(lens_overlay_view_.get(),
                                      lens_overlay_view_->GetVisible(),
+                                     gfx::Rect(width, height));`;
+      const v4LayoutMasks = `  if (ZanMcvState* zan_state = GetZanMcvState(this);
+      zan_state && contents_container_views_.size() >= 2) {
+    const bool is_in_split = IsInSplitView();
+    const ContentsContainerView* active_container =
+        GetActiveContentsContainerView();
+    const bool is_slot0 =
+        active_container == contents_container_views_[0].get();
+    const gfx::Rect& active_rect = is_slot0 ? start_rect : end_rect;
+    const bool active_visible =
+        active_container && active_container->GetVisible();
+    const bool use_mask =
+        ShouldUseZanCornerMask(browser_view_, background_view_, is_in_split);
+    if (zan_state->empty_canvas) {
+      const ContentsWebView* active_cw = GetActiveContentsView();
+      const content::WebContents* active_wc =
+          active_cw ? active_cw->web_contents() : nullptr;
+      const bool host_hidden_by_route_d =
+          browser_view_ &&
+          zan::IsHostContentHiddenByRouteD(browser_view_->browser());
+      const bool show_empty_canvas =
+          active_visible &&
+          zan::ShouldShowEmptyCanvasCard(zan::EmptyCanvasCardInput{
+              .shell_enabled = zan::IsShellEnabled(),
+              .is_normal_type =
+                  browser_view_ && browser_view_->GetIsNormalType(),
+              .is_fullscreen = IsZanBrowserFullscreen(browser_view_),
+              .is_in_split = is_in_split,
+              .host_hidden_by_route_d = host_hidden_by_route_d,
+              .active_is_placeholder = zan::IsEmptyPlaceholderTab(active_wc),
+          });
+      const zan::EmptyCanvasLayoutSpec ec_layout =
+          zan::ComputeEmptyCanvasLayout(
+              zan::InsetRect{0, 0, width, height},
+              zan::InsetRect{active_rect.x(), active_rect.y(),
+                             active_rect.width(), active_rect.height()},
+              use_mask);
+      layouts.child_layouts.emplace_back(
+          zan_state->empty_canvas.get(), show_empty_canvas,
+          gfx::Rect(ec_layout.view_bounds.x, ec_layout.view_bounds.y,
+                    ec_layout.view_bounds.w, ec_layout.view_bounds.h));
+    }
+    if (zan_state->corner_masks) {
+      zan_state->corner_masks->PopulateChildLayouts(
+          gfx::Rect(width, height), use_mask, zan::kZanInsetCornerRadius,
+          active_visible, active_rect, &layouts.child_layouts);
+    }
+  }
+  layouts.child_layouts.emplace_back(lens_overlay_view_.get(),
+                                     lens_overlay_view_->GetVisible(),
+                                     gfx::Rect(width, height));`;
+      if (r.includes(v3LayoutMasks)) {
+        r = replaceOnce(
+          r,
+          v3LayoutMasks,
+          v4LayoutMasks,
+          "multi_contents_view:upgrade_v3_to_v4_layout_empty_canvas"
+        );
+      } else if (!r.includes("zan_state->empty_canvas.get()")) {
+        r = replaceOnce(
+          r,
+          `  layouts.child_layouts.emplace_back(lens_overlay_view_.get(),
+                                     lens_overlay_view_->GetVisible(),
                                      gfx::Rect(width, height));`,
-          "multi_contents_view:v3_layout_corner_masks"
+          v4LayoutMasks,
+          "multi_contents_view:v4_layout_empty_canvas_and_masks"
         );
       }
 
@@ -5469,16 +5612,30 @@ void SyncZanInsetFrameVisuals(MultiContentsView* self,
           GetBackgroundRadii()));
     }
   }
-  if (ZanMcvState* zan_state = GetZanMcvState(this);
-      zan_state && zan_state->corner_masks) {
-    const bool use_mask =
-        ShouldUseZanCornerMask(browser_view_, background_view_, is_in_split);
-    const SkColor frame_color =
-        PeekZanSolidFrameColor(background_view_, browser_view_)
-            .value_or(SK_ColorTRANSPARENT);
-    zan_state->corner_masks->SyncFromAppliedLayout(
-        layout, GetActiveContentsContainerView(), use_mask,
-        zan::kZanInsetCornerRadius, frame_color);
+  if (ZanMcvState* zan_state = GetZanMcvState(this)) {
+    if (zan_state->empty_canvas) {
+      const auto* active_cl =
+          layout.GetLayoutFor(GetActiveContentsContainerView());
+      const auto* ec_cl = layout.GetLayoutFor(zan_state->empty_canvas.get());
+      if (active_cl && ec_cl && ec_cl->visible) {
+        zan_state->empty_canvas->SetCardRectInView(zan::InsetRect{
+            active_cl->bounds.x() - ec_cl->bounds.x(),
+            active_cl->bounds.y() - ec_cl->bounds.y(),
+            active_cl->bounds.width(),
+            active_cl->bounds.height(),
+        });
+      }
+    }
+    if (zan_state->corner_masks) {
+      const bool use_mask =
+          ShouldUseZanCornerMask(browser_view_, background_view_, is_in_split);
+      const SkColor frame_color =
+          PeekZanSolidFrameColor(background_view_, browser_view_)
+              .value_or(SK_ColorTRANSPARENT);
+      zan_state->corner_masks->SyncFromAppliedLayout(
+          layout, GetActiveContentsContainerView(), use_mask,
+          zan::kZanInsetCornerRadius, frame_color);
+    }
   }
   if (!target_content_bounds_) {`;
       if (r.includes(v2BeforeLayout)) {

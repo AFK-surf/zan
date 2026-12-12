@@ -33,6 +33,20 @@ inline constexpr int kZanCardShadowAlphaOnDark = 102;  // 0.40
 // slides over the card's top edge finds them by ID to learn where the card is.
 inline constexpr int kZanInsetTopLeftTileViewId = 0x5A414E4C;   // 'ZANL'
 inline constexpr int kZanInsetTopRightTileViewId = 0x5A414E52;  // 'ZANR'
+// View ID of the empty-window inset canvas card inside MultiContentsView so
+// Route D (`ZanWindowGroup::SetHostContentVisible(false)`) can hide it
+// synchronously without depending on MultiContentsView headers.
+inline constexpr int kZanEmptyCanvasViewId = 0x5A414E45;        // 'ZANE'
+
+// Returns true when ZanInsetCornerMasks (and ZanBarCardCutout) should paint
+// the rounded corner masks and card shadow: whenever EITHER the active
+// ContentsWebView OR the empty-window inset canvas card is visible. When both
+// are hidden (e.g. Route D member Profile active over Host), nothing is drawn.
+inline constexpr bool ShouldInsetCornerMasksPaintCard(
+    bool web_view_visible,
+    bool empty_canvas_visible) noexcept {
+  return web_view_visible || empty_canvas_visible;
+}
 
 struct InsetRect {
   int x = 0;
@@ -45,6 +59,48 @@ struct InsetRect {
   constexpr bool empty() const { return w <= 0 || h <= 0; }
   constexpr bool operator==(const InsetRect&) const = default;
 };
+
+struct EmptyCanvasLayoutSpec {
+  // Bounds of ZanEmptyCanvasView in MultiContentsView logical coordinates.
+  InsetRect view_bounds{};
+  // Card rect inside ZanEmptyCanvasView's own logical coordinates.
+  InsetRect card_in_view{};
+};
+
+// Computes ZanEmptyCanvasView bounds and its interior card rect.
+// - When Aura's ZanInsetCornerMasks is active (`use_aa_corner_mask == true`),
+//   the 8 mask pieces draw the outer shadow in the gutter, so the canvas view
+//   occupies the exact card rect (`active_bounds`) and draws no shadow itself.
+// - When ZanInsetCornerMasks is inactive (macOS or custom image theme), the
+//   canvas view expands into the available gutter inside `host_bounds` (up to
+//   `kZanCardShadowReach` on each side) so it can draw the exact same 0 3px 8px
+//   card shadow around the 10 DIP rounded card without painting corner fills.
+inline constexpr EmptyCanvasLayoutSpec ComputeEmptyCanvasLayout(
+    const InsetRect& host_bounds,
+    const InsetRect& active_bounds,
+    bool use_aa_corner_mask) noexcept {
+  EmptyCanvasLayoutSpec spec;
+  if (active_bounds.empty()) {
+    return spec;
+  }
+  if (use_aa_corner_mask || host_bounds.empty()) {
+    spec.view_bounds = active_bounds;
+    spec.card_in_view = InsetRect{0, 0, active_bounds.w, active_bounds.h};
+    return spec;
+  }
+  const int left =
+      std::max(host_bounds.x, active_bounds.x - kZanCardShadowReach);
+  const int top =
+      std::max(host_bounds.y, active_bounds.y - kZanCardShadowReach);
+  const int right = std::min(host_bounds.right(),
+                             active_bounds.right() + kZanCardShadowReach);
+  const int bottom = std::min(host_bounds.bottom(),
+                              active_bounds.bottom() + kZanCardShadowReach);
+  spec.view_bounds = InsetRect{left, top, right - left, bottom - top};
+  spec.card_in_view = InsetRect{active_bounds.x - left, active_bounds.y - top,
+                                active_bounds.w, active_bounds.h};
+  return spec;
+}
 
 enum class InsetCorner : int {
   kTopLeft = 0,

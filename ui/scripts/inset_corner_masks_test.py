@@ -1548,21 +1548,43 @@ void TestBarCardCutout() {
   w.LayOutCard(1280, true);
   cutout->Sync(kSpaceBg);
 
-  // 6b. Empty window: the page is hidden with no layout and the card's own
-  // pieces stop painting. The cutout goes with them, and comes back.
+  // 6b. Empty window with ZanEmptyCanvasView vs Route D (both hidden):
+  // - Without empty canvas (or Route D hiding both): hiding web hides cutout.
   w.web->SetVisible(false);
   check(!left->GetVisible() && !right->GetVisible() && !strip->GetVisible(),
-        "Empty window hides the cutout with no layout and no Sync");
+        "Both web and empty canvas hidden hides the cutout with no layout and no Sync");
+  // - Empty window with empty canvas visible keeps cutout drawn!
+  auto* empty_canvas = w.mcv->AddChildView(std::make_unique<zan::ZanEmptyCanvasView>());
+  w.masks.SetEmptyCanvasView(empty_canvas);
+  empty_canvas->SetVisible(true);
+  check(left->GetVisible() && right->GetVisible() && strip->GetVisible(),
+        "Empty canvas card visible keeps the bar cutout drawn over the empty card");
+  // - Route D hides empty canvas too -> cutout hides immediately.
+  empty_canvas->SetVisible(false);
+  check(!left->GetVisible() && !right->GetVisible() && !strip->GetVisible(),
+        "Route D hiding empty canvas hides the cutout");
   w.web->SetVisible(true);
   check(left->GetVisible() && right->GetVisible() && strip->GetVisible(),
         "A real page brings the cutout back");
+  // - Transition real -> empty (empty shown before web hidden): cutout never drops.
+  empty_canvas->SetVisible(true);
   w.web->SetVisible(false);
+  check(left->GetVisible() && right->GetVisible() && strip->GetVisible(),
+        "Real -> empty transition keeps bar cutout visible with zero dip");
+  // - Bar revealed while empty canvas is visible keeps cutout shown.
   w.bar->SetVisible(false);
   cutout->Sync(kSpaceBg);
   w.bar->SetVisible(true);
-  check(!left->GetVisible(), "Revealing the bar over an empty window shows no cutout");
+  check(left->GetVisible(), "Revealing the bar over an empty canvas card shows the cutout");
+  // - Route D hides empty canvas while bar hidden -> revealing bar shows no cutout.
+  empty_canvas->SetVisible(false);
+  w.bar->SetVisible(false);
+  cutout->Sync(kSpaceBg);
+  w.bar->SetVisible(true);
+  check(!left->GetVisible(), "Revealing the bar when both web and empty canvas are hidden shows no cutout");
   w.web->SetVisible(true);
   check(left->GetVisible(), "The page arriving under a revealed bar shows it");
+  w.masks.SetEmptyCanvasView(nullptr);
 
   // 6c. A card whose right edge falls between pixels (999 DIP at 150%): every
   // piece clips out the card rounded outward to whole pixels, as the card's
@@ -2023,6 +2045,145 @@ int main() {
     check(n3 == 0, "A window opened empty paints 0 pieces");
     web->SetVisible(true);
 
+    // 6d. ZanEmptyCanvasView paint & mask synergy:
+    //     Aura solid frame uses 6 DIP interior clip (under 10 DIP AA corner masks);
+    //     non-Aura / image theme uses full 10 DIP AA rounded rect directly.
+    {
+      views::View host5;
+      auto* canvas_view =
+          host5.AddChildView(std::make_unique<zan::ZanEmptyCanvasView>());
+      check(canvas_view->id_ == zan::kZanEmptyCanvasViewId,
+            "ZanEmptyCanvasView carries kZanEmptyCanvasViewId");
+      check(canvas_view->layer() &&
+                canvas_view->layer()->type_ == ui::LAYER_TEXTURED &&
+                !canvas_view->layer()->fills_opaquely_,
+            "ZanEmptyCanvasView uses a translucent LAYER_TEXTURED");
+      check(!canvas_view->GetCanProcessEventsWithinSubtree(),
+            "ZanEmptyCanvasView is click-through");
+      check(canvas_view->GetViewAccessibility().invisible_,
+            "ZanEmptyCanvasView is hidden from a11y");
+      check(!canvas_view->GetVisible(), "ZanEmptyCanvasView starts hidden");
+      canvas_view->SetBoundsRect(gfx::Rect(8, 8, 1000, 800));
+      canvas_view->UpdatePaintState(0xFFF7F6F3u, 10.0f, /*use_aa_corner_mask=*/true);
+      check(canvas_view->paint_count_ == 1, "Initial UpdatePaintState schedules paint");
+      canvas_view->UpdatePaintState(0xFFF7F6F3u, 10.0f, /*use_aa_corner_mask=*/true);
+      check(canvas_view->paint_count_ == 1, "Idempotent UpdatePaintState skips repaint");
+      {
+        gfx::Canvas c;
+        canvas_view->OnPaint(&c);
+        check(c.ops().size() == 1 && c.ops()[0].kind == cc::RecordedOp::kDrawRRect &&
+                  c.ops()[0].rrect.rx == 6.0f && c.ops()[0].rrect.ry == 6.0f &&
+                  c.ops()[0].flags.aa_ && c.ops()[0].flags.color_ == 0xFFF7F6F3u &&
+                  c.ops()[0].flags.looper_.layers.empty(),
+              "Aura mask mode paints 6 DIP AA rounded card with zero duplicate shadow");
+      }
+      // P2 #1: Fractional scale (125/150/175%) odd DIP (999x801) aligns to exact
+      // SnapCardToDevicePixels boundary matching ZanCornerMaskView's clipRRect.
+      for (const bool aa : {true, false}) {
+        canvas_view->SetBoundsRect(gfx::Rect(8, 8, 999, 801));
+        canvas_view->SetCardRectInView(zan::InsetRect{});
+        canvas_view->UpdatePaintState(0xFFF7F6F3u, 10.0f, aa, 0xFFEDEAE5u);
+        for (float sc : {1.0f, 1.25f, 1.5f, 1.75f, 2.0f}) {
+          gfx::Canvas c(sc);
+          canvas_view->OnPaint(&c);
+          const auto e = zan::SnapCardToDevicePixels({0, 0, 999, 801}, sc);
+          check(c.ops().size() == (aa ? 1u : 2u),
+                "Aura emits 1 fill op (0 shadow); non-Aura/image-theme emits shadow + fill");
+          const auto& first = c.ops().front();
+          const auto& fill = c.ops().back();
+          check(std::fabs(first.rrect.rect.w * sc - e.right * sc) < 1e-3f &&
+                    std::fabs(first.rrect.rect.h * sc - e.bottom * sc) < 1e-3f,
+                "Empty canvas drawRRect matches SnapCardToDevicePixels to the exact device pixel");
+          check(std::fabs(fill.rrect.rect.w * sc - e.right * sc) < 1e-3f &&
+                    std::fabs(fill.rrect.rect.h * sc - e.bottom * sc) < 1e-3f,
+                "Fill op matches SnapCardToDevicePixels to the exact device pixel");
+          if (aa) {
+            check(first.flags.looper_.layers.empty(),
+                  "Aura solid-frame mode draws zero shadow (ZanInsetCornerMasks owns it)");
+          } else {
+            check(first.flags.looper_.layers.size() == 1 &&
+                      first.flags.looper_.layers[0].offset.fY == 3.0f &&
+                      first.flags.looper_.layers[0].blur_sigma == 4.0f &&
+                      first.flags.looper_.layers[0].color.argb == 0x3D000000u,
+                  "Non-Aura / image-theme light mode draws 0 3px 8px shadow (alpha 0.24)");
+            check(fill.rrect.rx == 10.0f && fill.flags.color_ == 0xFFF7F6F3u &&
+                      fill.flags.looper_.layers.empty(),
+                  "Non-Aura / image-theme paints 10 DIP AA card over shadow with no corner fill");
+          }
+        }
+      }
+      // P2 #2: Dark non-Aura / image-theme shadow density (alpha 0.40) + expanded gutter layout.
+      const auto ec_mac = zan::ComputeEmptyCanvasLayout(
+          {0, 0, 1016, 816}, {8, 8, 1000, 800}, /*use_aa_corner_mask=*/false);
+      check(ec_mac.view_bounds == (zan::InsetRect{0, 0, 1016, 816}) &&
+                ec_mac.card_in_view == (zan::InsetRect{8, 8, 1000, 800}),
+            "Non-Aura / image-theme expands empty canvas view into 8 DIP gutter for shadow");
+      const auto ec_notop = zan::ComputeEmptyCanvasLayout(
+          {0, 0, 1016, 808}, {8, 0, 1000, 800}, /*use_aa_corner_mask=*/false);
+      check(ec_notop.view_bounds == (zan::InsetRect{0, 0, 1016, 808}) &&
+                ec_notop.card_in_view == (zan::InsetRect{8, 0, 1000, 800}),
+            "Top-toolbar-shown clamps expanded shadow rect to host top edge");
+      const auto ec_aura = zan::ComputeEmptyCanvasLayout(
+          {0, 0, 1016, 816}, {8, 8, 1000, 800}, /*use_aa_corner_mask=*/true);
+      check(ec_aura.view_bounds == (zan::InsetRect{8, 8, 1000, 800}) &&
+                ec_aura.card_in_view == (zan::InsetRect{0, 0, 1000, 800}),
+            "Aura mask mode keeps empty canvas view equal to active card bounds");
+      canvas_view->SetBoundsRect(gfx::Rect(0, 0, 1016, 816));
+      canvas_view->SetCardRectInView(ec_mac.card_in_view);
+      canvas_view->UpdatePaintState(0xFF262628u, 10.0f, /*use_aa_corner_mask=*/false,
+                                    0xFF19191Cu);
+      {
+        gfx::Canvas c;
+        canvas_view->OnPaint(&c);
+        check(c.ops().size() == 2 &&
+                  c.ops()[0].rrect.rect.x == 8.0f && c.ops()[0].rrect.rect.y == 8.0f &&
+                  c.ops()[0].rrect.rect.w == 1000.0f && c.ops()[0].rrect.rect.h == 800.0f &&
+                  c.ops()[0].flags.looper_.layers.size() == 1 &&
+                  c.ops()[0].flags.looper_.layers[0].color.argb == 0x66000000u &&
+                  c.ops()[1].rrect.rx == 10.0f && c.ops()[1].flags.color_ == 0xFF262628u,
+              "Dark non-Aura / image-theme paints 0.40 shadow around inset card at (8,8) + 10 DIP fill");
+      }
+      canvas_view->SetBoundsRect(gfx::Rect(8, 8, 1000, 800));
+      canvas_view->SetCardRectInView(zan::InsetRect{});
+      canvas_view->UpdatePaintState(0xFFF7F6F3u, 10.0f, /*use_aa_corner_mask=*/true);
+
+      // Corner masks stay painted when empty_canvas is visible even while web is hidden,
+      // and stop painting when both are hidden (Route D).
+      zan::ZanInsetCornerMasks masks5;
+      masks5.AttachToHost(&host5);
+      masks5.SetEmptyCanvasView(canvas_view);
+      views::ProposedLayout l5;
+      l5.child_layouts.emplace_back(&pane, true, pane0);
+      masks5.PopulateChildLayouts(host_rect, true, 10.0f, true, pane0,
+                                  &l5.child_layouts);
+      masks5.SyncFromAppliedLayout(l5, &pane, true, 10.0f, kSpaceBg);
+      for (const auto& cl : l5.child_layouts) {
+        cl.child_view->SetVisible(cl.visible);
+        cl.child_view->SetBoundsRect(cl.bounds);
+      }
+      auto painted5 = [&] {
+        int n = 0;
+        for (size_t i = 1; i < host5.children_.size(); ++i) {
+          gfx::Canvas c;
+          host5.children_[i]->OnPaint(&c);
+          n += !c.ops().empty();
+        }
+        return n;
+      };
+      check(painted5() == 8, "Real page paints 8 mask pieces");
+      canvas_view->SetVisible(true);
+      web->SetVisible(false);
+      check(painted5() == 8,
+            "Empty canvas card visible keeps all 8 corner/shadow pieces painting");
+      canvas_view->SetVisible(false);
+      check(painted5() == 0,
+            "Route D hiding both web and empty canvas stops all 8 pieces");
+      web->SetVisible(true);
+      check(painted5() == 8, "Restoring real web view restores all 8 pieces");
+      masks5.Detach();
+      check(canvas_view->observers_.empty(), "Detach stops observing empty_canvas");
+    }
+
     // The observed web view going away, or Detach, must leave no observer.
     masks3.Detach();
     check(web->observers_.size() == 1, "Detach stops observing");
@@ -2106,6 +2267,7 @@ class raw_ptr {{
   raw_ptr(T* p) : ptr_(p) {{}}
   raw_ptr& operator=(T* p) {{ ptr_ = p; return *this; }}
   T* get() const {{ return ptr_; }}
+  T* operator->() const {{ return ptr_; }}
   operator T*() const {{ return ptr_; }}
  private:
   T* ptr_ = nullptr;
@@ -2131,6 +2293,17 @@ class NoDestructor {{
 }}  // namespace base
 
 namespace gfx {{
+struct Rect {{
+  int x_ = 0, y_ = 0, w_ = 0, h_ = 0;
+  constexpr Rect() = default;
+  constexpr Rect(int x, int y, int w, int h) : x_(x), y_(y), w_(w), h_(h) {{}}
+  constexpr int x() const {{ return x_; }}
+  constexpr int y() const {{ return y_; }}
+  constexpr int width() const {{ return w_; }}
+  constexpr int height() const {{ return h_; }}
+  constexpr bool IsEmpty() const {{ return w_ <= 0 || h_ <= 0; }}
+  constexpr bool operator==(const Rect&) const = default;
+}};
 struct RoundedCornersF {{
   float r = 0.0f;
   constexpr RoundedCornersF() = default;
@@ -2209,6 +2382,10 @@ class View {{
   const void* GetWidget() const {{ return has_widget ? this : nullptr; }}
   int invalidate_count = 0;
   void InvalidateLayout() {{ ++invalidate_count; }}
+  int width_ = 1016;
+  int height_ = 816;
+  int width() const {{ return width_; }}
+  int height() const {{ return height_; }}
   gfx::RoundedCornersF bg_radii;
   const gfx::RoundedCornersF& GetRoundedCorners() const {{ return bg_radii; }}
   void SetRoundedCorners(const gfx::RoundedCornersF& r) {{ bg_radii = r; }}
@@ -2253,11 +2430,17 @@ struct ContentsWebView : views::View, content::WebContentsObserver {{
 struct ContentsContainerView {{
   ContentsWebView cw;
   gfx::RoundedCornersF last_corners;
+  gfx::Rect bounds_{{8, 8, 1000, 800}};
   ContentsWebView* contents_view() {{ return &cw; }}
+  const gfx::Rect& bounds() const {{ return bounds_; }}
   void SetRoundedCorners(const gfx::RoundedCornersF& r) {{ last_corners = r; }}
 }};
 
 struct MultiContentsBackgroundView : views::View {{
+  int width_ = 1016;
+  int height_ = 816;
+  int width() const {{ return width_; }}
+  int height() const {{ return height_; }}
   gfx::RoundedCornersF bg_radii;
   const gfx::RoundedCornersF& GetRoundedCorners() const {{ return bg_radii; }}
   void SetRoundedCorners(const gfx::RoundedCornersF& r) {{ bg_radii = r; }}
@@ -2288,6 +2471,25 @@ std::optional<uint32_t> GetFrameColorForBrowser(const BrowserWindowInterface*) {
 void UnregisterFrameColorChangedCallback(const BrowserWindowInterface*, uint64_t) {{
   ++g_unregister_calls;
 }}
+struct ZanEmptyCanvasView {{
+  bool visible = false;
+  SkColor surface_color = 0;
+  SkColor shadow_frame_color = 0;
+  float visual_radius = 0.0f;
+  bool use_mask = false;
+  gfx::Rect bounds_rect{{}};
+  zan::InsetRect card_in_view{{}};
+  bool GetVisible() const {{ return visible; }}
+  void SetVisible(bool v) {{ visible = v; }}
+  void SetBoundsRect(const gfx::Rect& r) {{ bounds_rect = r; }}
+  void SetCardRectInView(const zan::InsetRect& r) {{ card_in_view = r; }}
+  void UpdatePaintState(SkColor c, float r, bool m, SkColor sf = SK_ColorTRANSPARENT) {{
+    surface_color = c;
+    visual_radius = r;
+    use_mask = m;
+    shadow_frame_color = sf;
+  }}
+}};
 struct ZanInsetCornerMasks {{
   SkColor last_color = 0;
   bool detached = false;
@@ -2318,9 +2520,11 @@ int main() {{
   ContentsContainerView c0, c1;
   std::array<ContentsContainerView*, 2> containers{{&c0, &c1}};
 
+  zan::ZanEmptyCanvasView empty_canvas_storage;
   auto state = std::make_unique<ZanMcvState>();
   state->browser = bv.browser();
   state->frame_color_token = 42;
+  state->empty_canvas = &empty_canvas_storage;
   state->corner_masks = std::make_unique<zan::ZanInsetCornerMasks>();
   auto sync_now = [&](bool is_in_split, bool allow_inv, bool sync_obs = true) {{
     // Pass raw_ptr<MultiContentsBackgroundView> directly — exact M159 call shape!
@@ -2470,30 +2674,75 @@ int main() {{
   check(bg.GetRoundedCorners() == gfx::RoundedCornersF(0.0f),
         "Exiting fullscreen re-squares MultiContentsBackgroundView");
 
-  // 5e. Single-source-of-truth empty-state visibility + Route D Host ownership:
+  // 5e. Single-source-of-truth empty-state visibility + empty canvas card + Route D:
   // Basic hide/show + untouched null-WebContents inactive split container:
   c0.cw.SetVisible(true);
   c1.cw.SetWebContents(nullptr);
   c1.cw.SetVisible(false);
   zan::g_host_hidden_by_route_d = false;
+  zan::g_space_color = 0xFFEDEAE5u;
   zan::g_empty_placeholder_wc = &wc;
   sync_now(false, true);
   check(!c0.cw.GetVisible(), "Empty placeholder hides visible ContentsWebView");
+  check(empty_canvas_storage.GetVisible(),
+        "Empty placeholder shows ZanEmptyCanvasView");
+  check(empty_canvas_storage.bounds_rect == c0.bounds(),
+        "ZanEmptyCanvasView syncs exact inset bounds from active container");
+  check(empty_canvas_storage.surface_color == 0xFFF7F6F3u,
+        "Light default frame #EDEAE5 computes #F7F6F3 empty canvas surface color");
   check(!c1.cw.GetVisible(), "Null-WebContents inactive container stays untouched");
+  // Dark Space switch updates empty canvas surface color live:
+  zan::g_space_color = 0xFF19191Cu;
+  sync_now(false, true);
+  check(empty_canvas_storage.GetVisible() &&
+            empty_canvas_storage.surface_color == 0xFF262628u &&
+            empty_canvas_storage.shadow_frame_color == 0xFF19191Cu,
+        "Dark frame #19191C updates empty canvas surface color to #262628");
+  // Custom image theme (LAYER_TEXTURED) disables corner masks and expands
+  // empty_canvas into the 8 DIP gutter so it draws its own 0 3px 8px shadow,
+  // while still honoring the Space frame color (#19191C -> #262628 & 0x66 shadow):
+  bg.layer()->textured = true;
+  sync_now(false, true);
+  check(empty_canvas_storage.GetVisible() && !empty_canvas_storage.use_mask &&
+            empty_canvas_storage.surface_color == 0xFF262628u &&
+            empty_canvas_storage.shadow_frame_color == 0xFF19191Cu &&
+            empty_canvas_storage.bounds_rect == gfx::Rect(0, 0, 1016, 816) &&
+            empty_canvas_storage.card_in_view == (zan::InsetRect{{8, 8, 1000, 800}}),
+        "Image theme expands empty_canvas into gutter for self-drawn shadow");
+  // When both image theme and Space color are absent, fall back cleanly to light neutral:
+  zan::g_space_color = std::nullopt;
+  sync_now(false, true);
+  check(!empty_canvas_storage.use_mask &&
+            empty_canvas_storage.surface_color == zan::kZanFallbackEmptyCanvasColor &&
+            empty_canvas_storage.shadow_frame_color == SK_ColorTRANSPARENT,
+        "Image theme with no Space color falls back to kZanFallbackEmptyCanvasColor");
+  zan::g_space_color = 0xFF19191Cu;
+  bg.layer()->textured = false;
+  sync_now(false, true);
+  check(empty_canvas_storage.use_mask &&
+            empty_canvas_storage.bounds_rect == c0.bounds() &&
+            empty_canvas_storage.card_in_view == (zan::InsetRect{{0, 0, 1000, 800}}),
+        "Solid theme restores exact active bounds on empty_canvas");
+  // Opening a real tab immediately hides empty canvas and shows ContentsWebView:
   zan::g_empty_placeholder_wc = nullptr;
   sync_now(false, true);
   check(c0.cw.GetVisible(), "Exiting empty placeholder restores ContentsWebView");
+  check(!empty_canvas_storage.GetVisible(),
+        "Exiting empty placeholder immediately hides ZanEmptyCanvasView");
   check(!c1.cw.GetVisible(), "Null-WebContents inactive container still untouched");
+  zan::g_space_color = 0xFF123456u;
 
   // Forward order: Route D hides Host first -> Host becomes empty -> Host gets real tab:
   zan::g_host_hidden_by_route_d = true;
   c0.cw.SetVisible(false);
   zan::g_empty_placeholder_wc = &wc;
   sync_now(false, true);
-  check(!c0.cw.GetVisible(), "Forward order: Route D hidden Host stays hidden on empty placeholder");
+  check(!c0.cw.GetVisible() && !empty_canvas_storage.GetVisible(),
+        "Forward order: Route D hidden Host hides both ContentsWebView and empty canvas");
   zan::g_empty_placeholder_wc = nullptr;
   sync_now(false, true);
-  check(!c0.cw.GetVisible(), "Forward order: Route D hidden Host stays hidden when Host gets real tab");
+  check(!c0.cw.GetVisible() && !empty_canvas_storage.GetVisible(),
+        "Forward order: Route D hidden Host stays hidden when Host gets real tab");
 
   // Reverse order (R2 counterexample): Host hidden by empty gate FIRST ->
   // switch to Member -> Host receives background real tab / in-place navigation
@@ -2502,17 +2751,19 @@ int main() {{
   c0.cw.SetVisible(true);
   zan::g_empty_placeholder_wc = &wc;
   sync_now(false, true);
-  check(!c0.cw.GetVisible(), "Reverse order: empty gate hides Host first");
+  check(!c0.cw.GetVisible() && empty_canvas_storage.GetVisible(),
+        "Reverse order: empty gate hides Host web view and shows empty canvas first");
   // Switch to Member (SetHostContentVisible(false)):
   zan::g_host_hidden_by_route_d = true;
   // Background real tab / in-place navigation clears placeholder while Member active:
   zan::g_empty_placeholder_wc = nullptr;
   sync_now(false, true);
-  check(!c0.cw.GetVisible(),
-        "Reverse order: Host MUST stay hidden while Member is active even after background real tab");
+  check(!c0.cw.GetVisible() && !empty_canvas_storage.GetVisible(),
+        "Reverse order: Host web view and empty canvas MUST both stay hidden while Member is active");
 
   // Switch back to Host while Host is STILL empty -> SetHostContentVisible(true)
-  // skips placeholder -> subsequent real tab restores visibility immediately:
+  // skips placeholder -> SyncZanInsetFrameVisuals restores empty canvas ->
+  // subsequent real tab hides empty canvas and restores ContentsWebView:
   zan::g_empty_placeholder_wc = &wc;
   zan::g_host_hidden_by_route_d = false;  // SetHostContentVisible(true) clears flag
   if (zan::ShouldShowHostWebViewOnRouteDRestore(
@@ -2523,10 +2774,12 @@ int main() {{
   check(!c0.cw.GetVisible(),
         "Switch back to empty Host skips SetVisible(true) on placeholder");
   sync_now(false, true);
-  check(!c0.cw.GetVisible(), "Empty Host stays hidden after SyncZanInsetFrameVisuals");
+  check(!c0.cw.GetVisible() && empty_canvas_storage.GetVisible(),
+        "Empty Host keeps web view hidden and restores empty canvas after SyncZanInsetFrameVisuals");
   zan::g_empty_placeholder_wc = nullptr;  // User opens real tab in Host
   sync_now(false, true);
-  check(c0.cw.GetVisible(), "Opening real tab in previously empty Host restores visibility");
+  check(c0.cw.GetVisible() && !empty_canvas_storage.GetVisible(),
+        "Opening real tab in previously empty Host restores web view and hides empty canvas");
 
   // Split-view second pane appearing while Member is active MUST be hidden by
   // SyncZanInsetFrameVisuals, and restored when switching back to Host:
