@@ -145,9 +145,10 @@ while IFS= read -r -d '' p; do
       ;;
   esac
   case "${p}" in
-    engine/scripts/*|engine-manifest.json|ui/packages/shell_ui/*|ui/scripts/tests/sidebar-review/*)
-      # what review.py's cold() reads: the patch applier and every script beside it it may import, the pinned
-      # Chromium commit, the shell spacing the applier bakes in, and the kit itself. test-classify-ci-changes.sh holds
+    engine/scripts/*|engine/patches/*|engine/overlay/*|engine-manifest.json|ui/packages/shell_ui/*|ui/scripts/tests/sidebar-review/*)
+      # what review.py's cold() and patch-manifest.mjs cold-check read: the patch applier and every script beside it
+      # it may import, the declared surface and patches, the overlay it copies, the pinned Chromium commit, the shell
+      # spacing the applier bakes in, and the kit itself. test-classify-ci-changes.sh holds
       # this arm to the files the applier really reads.
       sidebar_cold=true
       ;;

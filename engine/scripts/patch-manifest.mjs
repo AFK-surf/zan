@@ -1,0 +1,612 @@
+#!/usr/bin/env node
+// The declared Chromium patch surface (engine/patches/manifest.json) and the gates that read it.
+// Node builtins only: check-pr-budget.sh runs the base ref's copy of this file from a temp dir, so a
+// PR never measures itself with a ruler it changed.
+//
+//   check [--repo DIR] [--base REF]        manifest red lines + patch surface trend (no network)
+//   cold-check [--repo DIR] [--upstream-dir DIR]
+//                                          cold-apply on the pinned Chromium commit, hold the full write set to the manifest
+//   render-delta --base REF [--head REF] [--repo DIR] [--upstream-dir DIR]
+//                                          render both refs on the same pin, print the shipped diff as JSON
+//   budget --base REF [--repo DIR] [--merge-group] [--upstream-dir DIR]
+//                                          the 1,200-line cap, with declared .patch lines counted as what they render
+import { execFileSync } from "node:child_process";
+import crypto from "node:crypto";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { fileURLToPath, pathToFileURL } from "node:url";
+
+export const MANIFEST_REL = "engine/patches/manifest.json";
+const LEGACY_ENTRY_REL = "engine/scripts/apply-patches.mjs";
+const PATCH_STATE = ".zan-patch-state.json";
+const VERSION_REL = "chrome/VERSION";
+// Room for a format-patch header; anything longer is text the render-delta budget would not see.
+const MAX_PREAMBLE_LINES = 40;
+export const DIFF_CAP = 1200;
+
+export function legacyTargets(src) {
+  return [...src.matchAll(/patchFile\(\s*"([^"]+)"/g)].map((m) => m[1]);
+}
+
+export function legacyRetired(src) {
+  const m = src.match(/RETIRED_ZAN_OVERLAY_FILES\s*=\s*\[([\s\S]*?)\]/);
+  return m ? [...m[1].matchAll(/["']([^"']+)["']/g)].map((x) => x[1]) : [];
+}
+
+// Literal tree paths the legacy entry joins onto the Chromium root outside patchFile(), one or many segments.
+// Computed paths escape this scan; cold-check holds the real write set.
+export function legacyDirectWrites(src) {
+  return [...src.matchAll(/path\.join\(\s*(?:chromiumSrc|srcRoot)\s*((?:,\s*"[^"]+"\s*)+)\)/g)]
+    .map((m) => [...m[1].matchAll(/"([^"]+)"/g)].map((x) => x[1]).join("/"))
+    .filter((rel) => rel !== PATCH_STATE && rel !== VERSION_REL);
+}
+
+function gitEnv(cwd = os.tmpdir()) {
+  return { ...process.env, GIT_CEILING_DIRECTORIES: path.dirname(path.resolve(cwd)) };
+}
+
+// The files a unified diff touches, as git itself parses them, and what a declared patch may not do.
+export function gitPatchTargets(text) {
+  const forbidden = [];
+  const first = text.search(/^diff --git /m);
+  const preamble = first < 0 ? text : text.slice(0, first);
+  if (preamble.split("\n").length > MAX_PREAMBLE_LINES) forbidden.push(`a ${preamble.split("\n").length}-line preamble`);
+  const headers = (text.match(/^diff --git /gm) ?? []).length;
+  const run = (args) => execFileSync("git", ["apply", ...args], { input: text, cwd: os.tmpdir(), env: gitEnv(), encoding: "utf8", stdio: ["pipe", "pipe", "pipe"] });
+  let numstat;
+  let summary;
+  try {
+    numstat = run(["--numstat", "-z", "-"]);
+    summary = run(["--summary", "-"]);
+  } catch (err) {
+    return { targets: [], forbidden: [...forbidden, `unparseable by git apply (${String(err.stderr || err.message).trim().split("\n")[0]})`] };
+  }
+  const targets = [];
+  const fields = numstat.split("\0");
+  for (let i = 0; i < fields.length - 1; i++) {
+    const [added, deleted, name] = fields[i].split("\t");
+    if (name === "") {
+      forbidden.push(`${fields[i + 1]} -> ${fields[i + 2]} (rename)`);
+      targets.push(fields[i + 2]);
+      i += 2;
+      continue;
+    }
+    if (added === "-" || deleted === "-") forbidden.push(`${name} (binary)`);
+    targets.push(name);
+  }
+  for (const line of summary.split("\n").filter((l) => l.trim())) forbidden.push(`${line.trim()}`);
+  if (targets.length !== headers) forbidden.push(`${headers} diff headers but git parsed ${targets.length} files`);
+  return { targets, forbidden };
+}
+
+function readJson(file) {
+  return JSON.parse(fs.readFileSync(file, "utf8"));
+}
+
+export function readManifest(repoDir) {
+  return readJson(path.join(repoDir, MANIFEST_REL));
+}
+
+function walk(dir, base = dir) {
+  if (!fs.existsSync(dir)) return [];
+  return fs.readdirSync(dir, { withFileTypes: true }).flatMap((e) => {
+    const full = path.join(dir, e.name);
+    return e.isDirectory() ? walk(full, base) : [path.relative(base, full).split(path.sep).join("/")];
+  });
+}
+
+export function overlayFiles(repoDir, manifest) {
+  return walk(path.join(repoDir, manifest.overlay.root));
+}
+
+function badRel(rel) {
+  return typeof rel !== "string" || rel === "" || rel.startsWith("/") || rel.includes("\\") ||
+    rel.split("/").some((part) => part === ".." || part === "." || part === "");
+}
+
+// Returns the red-line violations of a repo snapshot's declared patch surface (no network).
+export async function checkManifest(repoDir) {
+  const errors = [];
+  let m;
+  try {
+    m = readManifest(repoDir);
+  } catch (err) {
+    return [`cannot read ${MANIFEST_REL}: ${err.message}`];
+  }
+  if (m.schema !== 1) errors.push(`${MANIFEST_REL}: unsupported schema ${m.schema}`);
+  const lists = {
+    upstreamPatches: m.upstreamPatches,
+    upstreamReadOnly: m.upstreamReadOnly,
+    legacyUnpatch: m.legacyUnpatch,
+    "overlay.upstreamOverwrites": m.overlay?.upstreamOverwrites,
+    "overlay.upstreamDirAdditions": m.overlay?.upstreamDirAdditions,
+  };
+  for (const [name, list] of Object.entries(lists)) {
+    if (!Array.isArray(list)) {
+      errors.push(`${MANIFEST_REL}: ${name} must be an array`);
+      continue;
+    }
+    for (const rel of list) if (badRel(rel)) errors.push(`${MANIFEST_REL}: ${name} has an invalid path ${JSON.stringify(rel)}`);
+    if (new Set(list).size !== list.length) errors.push(`${MANIFEST_REL}: ${name} lists a path twice`);
+  }
+  if (errors.length) return errors;
+  if (m.upstreamPatches.length === 0) errors.push(`${MANIFEST_REL}: upstreamPatches is empty`);
+  const owned = m.overlay.zanOwnedDirs ?? [];
+  if (!Array.isArray(owned) || owned.some((d) => badRel(d.replace(/\/$/, "")) || !d.endsWith("/")))
+    errors.push(`${MANIFEST_REL}: overlay.zanOwnedDirs must be relative directories ending in /`);
+  if (!Array.isArray(m.retiredZanOverlayFiles) || m.retiredZanOverlayFiles.length === 0 ||
+      m.retiredZanOverlayFiles.some((n) => typeof n !== "string" || n.includes("/")))
+    errors.push(`${MANIFEST_REL}: retiredZanOverlayFiles must be a non-empty list of file names`);
+  if (errors.length) return errors;
+
+  const sets = Object.fromEntries(Object.entries(lists).map(([k, v]) => [k, new Set(v)]));
+  const pairs = [["upstreamPatches", "upstreamReadOnly"], ["upstreamPatches", "legacyUnpatch"], ["upstreamReadOnly", "legacyUnpatch"],
+    ["overlay.upstreamOverwrites", "overlay.upstreamDirAdditions"]];
+  for (const [a, b] of pairs) {
+    for (const rel of sets[a]) if (sets[b].has(rel)) errors.push(`${MANIFEST_REL}: ${rel} is in both ${a} and ${b}`);
+  }
+
+  const apply = m.apply ?? {};
+  const declared = sets.upstreamPatches;
+  const compare = (written, source) => {
+    for (const rel of written) if (!declared.has(rel)) errors.push(`${source} writes undeclared upstream path ${rel}`);
+    const seen = new Set(written);
+    for (const rel of declared) if (!seen.has(rel)) errors.push(`${MANIFEST_REL} declares ${rel}, which ${source} never writes`);
+    if (seen.size !== written.length) errors.push(`${source} patches one upstream path twice`);
+  };
+  if (apply.kind === "node-entry") {
+    if (badRel(apply.entry) || !fs.existsSync(path.join(repoDir, apply.entry))) return [...errors, `${MANIFEST_REL}: apply.entry ${apply.entry} is missing`];
+    const src = fs.readFileSync(path.join(repoDir, apply.entry), "utf8");
+    compare(legacyTargets(src), apply.entry);
+    for (const rel of legacyDirectWrites(src)) {
+      if (!declared.has(rel) && !sets.legacyUnpatch.has(rel) && !owned.some((d) => `${rel}/`.startsWith(d)))
+        errors.push(`${apply.entry} touches undeclared upstream path ${rel}`);
+    }
+    if (JSON.stringify(legacyRetired(src)) !== JSON.stringify(m.retiredZanOverlayFiles))
+      errors.push(`${MANIFEST_REL}: retiredZanOverlayFiles differs from RETIRED_ZAN_OVERLAY_FILES in ${apply.entry}`);
+  } else if (apply.kind === "git-apply") {
+    if (!Array.isArray(apply.patches) || apply.patches.length === 0) return [...errors, `${MANIFEST_REL}: apply.patches is empty`];
+    const written = [];
+    for (const rel of apply.patches) {
+      const file = path.join(repoDir, rel);
+      if (badRel(rel) || !rel.startsWith("engine/patches/") || !rel.endsWith(".patch") || !fs.existsSync(file)) {
+        errors.push(`${MANIFEST_REL}: apply.patches entry ${rel} is not an existing engine/patches/*.patch`);
+        continue;
+      }
+      const { targets, forbidden } = gitPatchTargets(fs.readFileSync(file, "utf8"));
+      for (const f of forbidden) errors.push(`${rel}: ${f} is not allowed in a patch (new files belong in the overlay)`);
+      written.push(...targets);
+    }
+    compare(written, "engine/patches");
+    const stray = walk(path.join(repoDir, "engine/patches")).filter(
+      (f) => f !== "manifest.json" && !apply.patches.includes(`engine/patches/${f}`));
+    for (const f of stray) errors.push(`engine/patches/${f} is not listed in apply.patches`);
+  } else {
+    errors.push(`${MANIFEST_REL}: unknown apply.kind ${JSON.stringify(apply.kind)}`);
+  }
+
+  const probe = path.join(repoDir, "engine/scripts/verify-child-probe-binding.mjs");
+  if (fs.existsSync(probe)) {
+    const { childProbeSources } = await import(pathToFileURL(probe).href);
+    for (const rel of childProbeSources ?? []) {
+      if (!sets.upstreamReadOnly.has(rel)) errors.push(`${MANIFEST_REL}: upstreamReadOnly is missing ${rel} (verify-child-probe-binding.mjs reads it)`);
+    }
+  }
+
+  const files = overlayFiles(repoDir, m);
+  const listed = new Set([...sets["overlay.upstreamOverwrites"], ...sets["overlay.upstreamDirAdditions"]]);
+  const fileSet = new Set(files);
+  for (const rel of files) {
+    if (!fs.lstatSync(path.join(repoDir, m.overlay.root, rel)).isFile()) errors.push(`${m.overlay.root}/${rel} is not a regular file`);
+    if (!owned.some((d) => rel.startsWith(d)) && !listed.has(rel))
+      errors.push(`${m.overlay.root}/${rel} writes an upstream path missing from overlay.upstreamOverwrites/upstreamDirAdditions`);
+    for (const name of ["upstreamPatches", "upstreamReadOnly", "legacyUnpatch"]) {
+      if (sets[name].has(rel)) errors.push(`${m.overlay.root}/${rel} overwrites a path in ${name}`);
+    }
+  }
+  for (const rel of listed) {
+    if (owned.some((d) => rel.startsWith(d))) errors.push(`${MANIFEST_REL}: ${rel} is already under a zanOwnedDir`);
+    if (!fileSet.has(rel)) errors.push(`${MANIFEST_REL}: overlay declares ${rel}, which ${m.overlay.root} does not ship`);
+  }
+  for (const name of m.retiredZanOverlayFiles) {
+    if (fileSet.has(`chrome/browser/ui/zan/${name}`))
+      errors.push(`${m.overlay.root}/chrome/browser/ui/zan/${name} reuses a retired overlay file name`);
+  }
+  return errors;
+}
+
+function git(repoDir, args, opts = {}) {
+  return execFileSync("git", ["-C", repoDir, ...args], { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], maxBuffer: 1 << 28, ...opts });
+}
+
+// The declared surface at a ref; refs older than the manifest fall back to the legacy entry.
+export function manifestAt(repoDir, ref) {
+  try {
+    return JSON.parse(git(repoDir, ["show", `${ref}:${MANIFEST_REL}`]));
+  } catch {
+    const src = git(repoDir, ["show", `${ref}:${LEGACY_ENTRY_REL}`]);
+    return { schema: 0, apply: { kind: "node-entry", entry: LEGACY_ENTRY_REL }, upstreamPatches: legacyTargets(src), upstreamReadOnly: [] };
+  }
+}
+
+export function surfaceTrend(repoDir, baseRef) {
+  const head = readManifest(repoDir).upstreamPatches;
+  const base = manifestAt(repoDir, baseRef).upstreamPatches;
+  const added = head.filter((f) => !base.includes(f));
+  const removed = base.filter((f) => !head.includes(f));
+  let plus = 0;
+  let minus = 0;
+  for (const line of git(repoDir, ["diff", "--numstat", baseRef, "--", ":(glob)engine/patches/**/*.patch", LEGACY_ENTRY_REL]).split("\n")) {
+    const [a, d] = line.split("\t");
+    if (/^\d+$/.test(a)) plus += Number(a);
+    if (/^\d+$/.test(d)) minus += Number(d);
+  }
+  return { base: base.length, head: head.length, added, removed, plus, minus };
+}
+
+// The full pin: a version alone does not name the bytes.
+export function chromiumPin(repoDir) {
+  const { chromiumVersion: version, chromiumCommit: commit } = readJson(path.join(repoDir, "engine-manifest.json"));
+  if (typeof version !== "string" || !/^[0-9a-f]{40}$/.test(commit ?? "")) throw new Error("engine-manifest.json needs chromiumVersion and a 40-char chromiumCommit");
+  return { version, commit };
+}
+
+const GITILES = "https://chromium.googlesource.com/chromium/src/+";
+
+// Pinned Chromium sources: a local snapshot (tests, offline trees) or gitiles at the pinned commit.
+export function upstreamSource(pin, upstreamDir) {
+  if (upstreamDir) {
+    return { dir: upstreamDir, fetch() {}, has: (rel) => fs.existsSync(path.join(upstreamDir, rel)) };
+  }
+  const dir = path.join(os.tmpdir(), `zan-upstream-${pin.commit}`);
+  fs.mkdirSync(dir, { recursive: true });
+  return {
+    dir,
+    fetch(rels) {
+      for (const rel of rels) {
+        const cached = path.join(dir, rel);
+        if (fs.existsSync(cached) && fs.statSync(cached).size > 0) continue;
+        fs.mkdirSync(path.dirname(cached), { recursive: true });
+        const b64 = execFileSync("curl", ["-fsSL", "--retry", "3", `${GITILES}/${pin.commit}/${rel}?format=TEXT`], { encoding: "utf8", maxBuffer: 1 << 28 });
+        fs.writeFileSync(cached, Buffer.from(b64, "base64"));
+      }
+    },
+    has(rel) {
+      const code = execFileSync("curl", ["-sS", "--retry", "3", "-o", "/dev/null", "-w", "%{http_code}", `${GITILES}/${pin.commit}/${rel}?format=TEXT`], { encoding: "utf8" }).trim();
+      if (code === "200") return true;
+      if (code === "404") return false;
+      throw new Error(`gitiles answered ${code} for ${rel} at ${pin.commit}`);
+    },
+  };
+}
+
+export function seedTree(work, upstreamDir, rels) {
+  for (const rel of rels) {
+    fs.mkdirSync(path.dirname(path.join(work, rel)), { recursive: true });
+    fs.copyFileSync(path.join(upstreamDir, rel), path.join(work, rel));
+  }
+}
+
+// Type, permission bits and content digest of one path, without following links.
+function describe(full) {
+  const st = fs.lstatSync(full);
+  const body = st.isSymbolicLink() ? Buffer.from(fs.readlinkSync(full)) : st.isFile() ? fs.readFileSync(full) : Buffer.alloc(0);
+  return { type: st.isSymbolicLink() ? "link" : st.isFile() ? "file" : "other", mode: st.mode & 0o777,
+    hash: crypto.createHash("sha256").update(body).digest("hex") };
+}
+
+function snapshot(dir) {
+  const out = new Map();
+  const visit = (sub) => {
+    for (const e of fs.readdirSync(path.join(dir, sub), { withFileTypes: true })) {
+      const rel = sub ? `${sub}/${e.name}` : e.name;
+      if (e.isDirectory()) visit(rel);
+      else out.set(rel, describe(path.join(dir, rel)));
+    }
+  };
+  visit("");
+  return out;
+}
+
+// Preloaded into a node-entry carrier: records every path under the tree root that fs is asked about, whatever the
+// call (existence probes, stats, reads, writes, deletes, renames), sync, callback or promise.
+const FS_AUDIT = `"use strict";
+const fs = require("fs");
+const path = require("path");
+const { fileURLToPath } = require("url");
+const write = fs.writeFileSync;
+const roots = [path.resolve(process.env.ZAN_FS_AUDIT_ROOT)];
+try { roots.push(fs.realpathSync(process.env.ZAN_FS_AUDIT_ROOT)); } catch {}
+const seen = new Set();
+const listed = new Set();
+function note(p, list) {
+  const s = p instanceof URL ? fileURLToPath(p) : Buffer.isBuffer(p) ? p.toString() : p;
+  if (typeof s !== "string") return;
+  const abs = path.resolve(s);
+  for (const r of roots) {
+    const rel = path.relative(r, abs);
+    if (!rel.startsWith("..") && !path.isAbsolute(rel)) return void (list ? listed : seen).add(rel.split(path.sep).join("/"));
+  }
+}
+const two = new Set(["copyFile", "cp", "link", "rename", "symlink"]);
+const names = ["access", "appendFile", "chmod", "chown", "copyFile", "cp", "createReadStream", "createWriteStream", "exists",
+  "lchmod", "lchown", "link", "lstat", "lutimes", "mkdir", "open", "opendir", "readdir", "readFile", "readlink", "realpath",
+  "rename", "rm", "rmdir", "stat", "statfs", "symlink", "truncate", "unlink", "utimes", "watch", "watchFile", "writeFile"];
+for (const name of names) {
+  for (const [obj, key] of [[fs, name], [fs, name + "Sync"], [fs.promises, name]]) {
+    const f = obj[key];
+    if (typeof f !== "function") continue;
+    obj[key] = function (...args) {
+      note(args[0], name === "readdir" || name === "opendir");
+      if (two.has(name)) note(args[1]);
+      return f.apply(this, args);
+    };
+  }
+}
+process.on("exit", () => write(process.env.ZAN_FS_AUDIT_LOG, JSON.stringify({ touched: [...seen], listed: [...listed] })));
+require("module").syncBuiltinESMExports();
+`;
+
+// Runs the carrier on the tree; for a node-entry, returns the tree paths it touched or probed and the directories it
+// listed (a sparse cold tree would hide what a listing sees on a full checkout).
+export function applySnapshot(snapDir, manifest, work) {
+  if (manifest.apply.kind === "node-entry") {
+    const audit = fs.mkdtempSync(path.join(os.tmpdir(), "zan-fs-audit-"));
+    try {
+      fs.writeFileSync(path.join(audit, "audit.cjs"), FS_AUDIT);
+      let failure;
+      try {
+        execFileSync(process.execPath, ["--require", path.join(audit, "audit.cjs"), path.join(snapDir, manifest.apply.entry), work], {
+          stdio: "pipe",
+          env: { ...process.env, ZAN_FS_AUDIT_ROOT: work, ZAN_FS_AUDIT_LOG: path.join(audit, "log.json") },
+        });
+      } catch (err) {
+        // a carrier that dies on the sparse tree still reports what it probed first
+        failure = String(err.stderr || err.message).trim().split("\n").find((l) => /Error/.test(l)) ?? err.message;
+        if (!fs.existsSync(path.join(audit, "log.json"))) throw err;
+      }
+      return { ...JSON.parse(fs.readFileSync(path.join(audit, "log.json"), "utf8")), failure };
+    } finally {
+      fs.rmSync(audit, { recursive: true, force: true });
+    }
+  }
+  fs.cpSync(path.join(snapDir, manifest.overlay.root), work, { recursive: true });
+  execFileSync("git", ["apply", "--whitespace=nowarn", ...manifest.apply.patches.map((p) => path.join(snapDir, p))],
+    { cwd: work, stdio: "pipe", env: gitEnv(work) });
+}
+
+// Cold-apply a snapshot's carrier and hold everything it did to the manifest: declared patch targets change content
+// only, overlay files appear byte-for-byte, nothing else is created, deleted, retyped or rechmodded, and the overlay's
+// overwrite/addition/owned-dir claims hold against the pinned commit.
+export function coldApply(snapDir, manifest, work, src, pin) {
+  // the real VERSION and the warm-tree cleanup targets are seeded too: the cold run must leave them as Chromium has them
+  const inputs = [...new Set([...manifest.upstreamPatches, ...manifest.upstreamReadOnly, ...manifest.legacyUnpatch, VERSION_REL])];
+  src.fetch(inputs);
+  seedTree(work, src.dir, inputs);
+  const before = snapshot(work);
+  const touched = applySnapshot(snapDir, manifest, work);
+  const after = snapshot(work);
+  after.delete(PATCH_STATE);
+  const patched = new Set(manifest.upstreamPatches);
+  const overlayRoot = path.join(snapDir, manifest.overlay.root);
+  const overlay = new Map(overlayFiles(snapDir, manifest).map((rel) => [rel, describe(path.join(overlayRoot, rel))]));
+  const errors = [];
+  if (touched) {
+    if (touched.failure) errors.push(`${manifest.apply.entry} failed on the cold tree: ${touched.failure}`);
+    for (const rel of touched.listed.sort()) errors.push(`${manifest.apply.entry} enumerated tree directory ${rel || "."}`);
+    const known = new Set(["", PATCH_STATE, ...inputs, ...overlay.keys()]);
+    for (const rel of [...known]) for (let d = path.posix.dirname(rel); d !== "."; d = path.posix.dirname(d)) known.add(d);
+    for (const rel of touched.touched.sort()) {
+      if (!known.has(rel) && !manifest.overlay.zanOwnedDirs.some((d) => `${rel}/`.startsWith(d)))
+        errors.push(`${manifest.apply.entry} probed or touched undeclared tree path ${rel}`);
+    }
+  }
+  for (const rel of patched) {
+    if (after.has(rel) && fs.readFileSync(path.join(work, rel)).includes(0) && !fs.readFileSync(path.join(src.dir, rel)).includes(0))
+      errors.push(`${rel} now holds NUL bytes`);
+  }
+  for (const [rel, was] of before) {
+    const now = after.get(rel);
+    if (!now) errors.push(`${rel} was deleted`);
+    else if (now.type !== was.type || now.mode !== was.mode) errors.push(`${rel} changed ${now.type !== was.type ? "type" : "mode"}`);
+    else if (now.hash !== was.hash && !patched.has(rel)) errors.push(`${rel} changed but is not a declared patch target`);
+    else if (now.hash === was.hash && patched.has(rel)) errors.push(`${rel} is declared but the carrier left it unchanged`);
+  }
+  for (const [rel, now] of after) {
+    if (before.has(rel)) continue;
+    const ship = overlay.get(rel);
+    if (!ship) errors.push(`${rel} was created but is not an overlay file`);
+    else if (ship.hash !== now.hash || now.type !== "file" || ship.type !== "file") errors.push(`${rel} differs from ${manifest.overlay.root}/${rel} after the apply`);
+  }
+  for (const rel of overlay.keys()) if (!after.has(rel)) errors.push(`${manifest.overlay.root}/${rel} is missing from the applied tree`);
+  for (const dir of manifest.overlay.zanOwnedDirs) if (src.has(dir.replace(/\/$/, ""))) errors.push(`zanOwnedDir ${dir} exists in Chromium ${pin.commit}`);
+  for (const rel of manifest.overlay.upstreamOverwrites) if (!src.has(rel)) errors.push(`upstreamOverwrites ${rel} does not exist in Chromium ${pin.commit}`);
+  for (const rel of manifest.overlay.upstreamDirAdditions) if (src.has(rel)) errors.push(`upstreamDirAdditions ${rel} already exists in Chromium ${pin.commit}`);
+  return errors;
+}
+
+function compareTrees(a, b) {
+  const [x, y] = [snapshot(a), snapshot(b)];
+  const out = { created: [], deleted: [], changed: [], modeChanged: [] };
+  for (const [rel, was] of x) {
+    const now = y.get(rel);
+    if (!now) out.deleted.push(rel);
+    else if (now.type !== was.type || now.mode !== was.mode) out.modeChanged.push(rel);
+    else if (now.hash !== was.hash) out.changed.push(rel);
+  }
+  for (const rel of y.keys()) if (!x.has(rel)) out.created.push(rel);
+  return out;
+}
+
+// Renders base and head on the same pinned Chromium files and measures what actually ships.
+export async function renderDelta(repoDir, baseRef, headRef, upstreamDir) {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "zan-render-delta-"));
+  try {
+    const snap = (ref, name) => {
+      if (!ref) return repoDir;
+      const dir = path.join(tmp, name);
+      fs.mkdirSync(dir);
+      execFileSync("sh", ["-c", 'git -C "$1" archive "$2" | tar -x -C "$3"', "sh", repoDir, ref, dir]);
+      return dir;
+    };
+    const sides = [];
+    for (const [name, dir] of [["base", snap(baseRef, "base-src")], ["head", snap(headRef, "head-src")]]) {
+      const errors = await checkManifest(dir);
+      if (errors.length) throw new Error(`${name} manifest: ${errors.join("; ")}`);
+      sides.push({ name, dir, manifest: readManifest(dir), pin: chromiumPin(dir) });
+    }
+    const [base, head] = sides;
+    if (base.pin.commit !== head.pin.commit || base.pin.version !== head.pin.version)
+      throw new Error(`Chromium pin changed (${base.pin.version}@${base.pin.commit} -> ${head.pin.version}@${head.pin.commit})`);
+    const src = upstreamSource(base.pin, upstreamDir);
+    for (const side of sides) {
+      side.work = path.join(tmp, `${side.name}-tree`);
+      const errors = coldApply(side.dir, side.manifest, side.work, src, side.pin);
+      if (errors.length) throw new Error(`${side.name} cold apply: ${errors.join("; ")}`);
+      fs.rmSync(path.join(side.work, PATCH_STATE), { force: true });
+    }
+    let out = "";
+    try {
+      out = git(tmp, ["diff", "--no-index", "--numstat", "-z", "base-tree", "head-tree"]);
+    } catch (err) {
+      if (err.status !== 1) throw err;
+      out = err.stdout;
+    }
+    let added = 0;
+    let removed = 0;
+    let binary = 0;
+    for (const entry of out.split("\0")) {
+      const [a, d] = entry.split("\t");
+      if (a === "-") binary++;
+      else if (/^\d+$/.test(a)) {
+        added += Number(a);
+        removed += Number(d);
+      }
+    }
+    const tree = compareTrees(base.work, head.work);
+    const targets = base.manifest.upstreamPatches;
+    const headTargets = new Set(head.manifest.upstreamPatches);
+    const sameTargets = targets.length === headTargets.size && targets.every((t) => headTargets.has(t));
+    const touched = new Set([...tree.changed, ...tree.modeChanged, ...tree.deleted]);
+    return {
+      pin: base.pin, base: baseRef, head: headRef || "worktree", kinds: [base.manifest.apply.kind, head.manifest.apply.kind],
+      sameTargets, identicalTargets: `${targets.filter((t) => !touched.has(t)).length}/${targets.length}`,
+      added, removed, binary, ...tree,
+    };
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+}
+
+export function identical(r) {
+  return r.sameTargets && r.binary === 0 && r.added === 0 && r.removed === 0 &&
+    [r.created, r.deleted, r.changed, r.modeChanged].every((l) => l.length === 0);
+}
+
+// One numstat of base..worktree; every path falls in exactly one class, declared patch files first.
+export function classifyDiff(repoDir, baseRef, patchFiles) {
+  const patches = new Set(patchFiles);
+  const out = git(repoDir, ["diff", "--numstat", "-z", "--no-renames", baseRef, "--", "."]);
+  const sums = { patch: 0, excluded: 0, prod: 0, verifier: 0 };
+  for (const entry of out.split("\0")) {
+    const [a, , rel] = entry.split("\t");
+    if (!rel || !/^\d+$/.test(a)) continue;
+    const added = Number(a);
+    if (/^engine\/scripts\/(e2e|probe)-.*\.mjs$/.test(rel) && !rel.includes("test")) sums.verifier += added;
+    if (patches.has(rel)) sums.patch += added;
+    else if (/test|smoke|probe|e2e/.test(rel) || rel.endsWith(".lock") || rel === "package-lock.json") sums.excluded += added;
+    else sums.prod += added;
+  }
+  return sums;
+}
+
+// The diff cap and carrier equivalence. Returns the lines to print and whether the gate fails.
+export async function budget(repoDir, baseRef, { mergeGroup = false, upstreamDir } = {}) {
+  const head = readManifest(repoDir);
+  const base = manifestAt(repoDir, baseRef);
+  const patchFiles = head.apply.kind === "git-apply" ? head.apply.patches : [];
+  const sums = classifyDiff(repoDir, baseRef, patchFiles);
+  const lines = [`PR_BUDGET_STATS: non_test_added=${sums.prod + sums.patch} (target <= ${DIFF_CAP}) verifier_added=${sums.verifier}` +
+    (sums.patch ? ` (${sums.patch} of them in declared .patch files)` : "")];
+  const errors = [];
+  let effective = sums.prod + sums.patch;
+  if (base.apply.kind !== head.apply.kind) {
+    let r;
+    try {
+      r = await renderDelta(repoDir, baseRef, undefined, upstreamDir);
+    } catch (err) {
+      errors.push(`carrier switch ${base.apply.kind} -> ${head.apply.kind} could not be rendered: ${err.message}`);
+    }
+    if (r) {
+      lines.push(`PATCH_RENDER_DELTA: ${JSON.stringify(r)}`);
+      if (!identical(r)) errors.push(`carrier switch ${base.apply.kind} -> ${head.apply.kind} must render byte-identical on the same pin and targets`);
+      else effective = sums.prod;
+    }
+  } else if (sums.patch > 0 && effective > DIFF_CAP) {
+    try {
+      const r = await renderDelta(repoDir, baseRef, undefined, upstreamDir);
+      lines.push(`PATCH_RENDER_DELTA: ${JSON.stringify(r)}`);
+      if (r.binary === 0) effective = sums.prod + r.added;
+      else lines.push("PATCH_RENDER_DELTA: binary artifact changes; .patch lines count in full");
+    } catch (err) {
+      lines.push(`PATCH_RENDER_DELTA: unavailable (${err.message}); .patch lines count in full`);
+    }
+  }
+  if (effective !== sums.prod + sums.patch) lines.push(`PR_BUDGET_STATS: non_test_added=${effective} with declared .patch lines counted as their rendered diff`);
+  if (effective > DIFF_CAP) {
+    if (mergeGroup) lines.push(`NOTE: merge group diff (+${effective} lines) spans more than the ${DIFF_CAP}-line per-PR cap; each PR is held to it on its own.`);
+    else errors.push(`non-test diff (+${effective} lines) exceeds AGENTS.md §4 ${DIFF_CAP}-line single-domain hard limit.`);
+  }
+  return { lines, errors, effective, sums };
+}
+
+function flag(args, name) {
+  const i = args.indexOf(name);
+  return i >= 0 ? args[i + 1] : undefined;
+}
+
+if (process.argv[1] && fs.realpathSync(process.argv[1]) === fs.realpathSync(fileURLToPath(import.meta.url))) {
+  const [cmd, ...args] = process.argv.slice(2);
+  const repoDir = path.resolve(flag(args, "--repo") || path.join(path.dirname(fileURLToPath(import.meta.url)), "../.."));
+  const base = flag(args, "--base");
+  const upstreamDir = flag(args, "--upstream-dir");
+  const fail = (title, errors) => {
+    console.error(`ERROR: ${title}:\n  ${errors.join("\n  ")}`);
+    process.exit(1);
+  };
+  if (cmd === "check") {
+    const errors = await checkManifest(repoDir);
+    if (errors.length) fail("declared patch surface violations", errors);
+    const m = readManifest(repoDir);
+    console.log(`PATCH_MANIFEST_OK: ${m.upstreamPatches.length} patched, ${m.upstreamReadOnly.length} read-only, ${m.apply.kind}`);
+    if (base) {
+      const t = surfaceTrend(repoDir, base);
+      const list = (xs) => (xs.length ? ` [${xs.join(", ")}]` : "");
+      console.log(`PATCH_SURFACE_TREND: files ${t.base} -> ${t.head} (+${t.added.length}${list(t.added)} -${t.removed.length}${list(t.removed)}), patch source +${t.plus} -${t.minus}`);
+    }
+  } else if (cmd === "cold-check") {
+    const errors = await checkManifest(repoDir);
+    if (errors.length) fail("declared patch surface violations", errors);
+    const m = readManifest(repoDir);
+    const pin = chromiumPin(repoDir);
+    const work = fs.mkdtempSync(path.join(os.tmpdir(), "zan-cold-check-"));
+    try {
+      const cold = coldApply(repoDir, m, work, upstreamSource(pin, upstreamDir), pin);
+      if (cold.length) fail(`cold apply on Chromium ${pin.commit} wrote outside the manifest`, cold);
+    } finally {
+      fs.rmSync(work, { recursive: true, force: true });
+    }
+    console.log(`PATCH_COLD_WRITES_OK: ${m.upstreamPatches.length} patched, ${overlayFiles(repoDir, m).length} overlay files, ` +
+      `${m.upstreamReadOnly.length} read-only unchanged on Chromium ${pin.version}@${pin.commit.slice(0, 12)}`);
+  } else if (cmd === "render-delta" && base) {
+    console.log(JSON.stringify(await renderDelta(repoDir, base, flag(args, "--head"), upstreamDir)));
+  } else if (cmd === "budget" && base) {
+    const r = await budget(repoDir, base, { mergeGroup: args.includes("--merge-group"), upstreamDir });
+    for (const line of r.lines) console.log(line);
+    if (r.errors.length) fail("PR budget", r.errors);
+  } else {
+    console.error("usage: patch-manifest.mjs check|cold-check|render-delta|budget [--repo DIR] [--base REF] [--head REF] [--upstream-dir DIR] [--merge-group]");
+    process.exit(2);
+  }
+}

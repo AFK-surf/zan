@@ -913,7 +913,8 @@ $(cat "${out_file}")"
   PASS_COUNT=$((PASS_COUNT + 1))
 }
 for ON in engine/scripts/apply-patches.mjs engine/scripts/verify-child-probe-binding.mjs engine/scripts/new-check.mjs \
-  engine-manifest.json ui/packages/shell_ui/shell_style.pion ui/scripts/tests/sidebar-review/review.py \
+  engine/scripts/patch-manifest.mjs engine/patches/manifest.json engine/patches/0001-zan.patch \
+  engine/overlay/chrome/browser/ui/zan/zan_heartbeat.cc engine/overlay/chrome/app/theme/chromium/win/chromium.ico engine-manifest.json ui/packages/shell_ui/shell_style.pion ui/scripts/tests/sidebar-review/review.py \
   ui/scripts/tests/sidebar-review/cold_inputs.mjs ui/scripts/tests/sidebar-review/cold_inputs_test.py \
   unknown-root-config.toml .github/workflows/ci.yml .github/actions/new-browser-action/action.yml; do
   HEAD="$(commit_paths "${ON}")"
@@ -922,7 +923,7 @@ done
 HEAD="$(commit_paths engine/scripts/apply-patches.mjs)"
 assert_cold "sidebar-cold-merge-group" merge_group "${BASE_SHA}" "${HEAD}" true
 assert_cold "sidebar-cold-push" push "${BASE_SHA}" "${HEAD}" true
-for OFF in docs/architecture.md ui/packages/zan_shell/src/sidebar.pion engine/overlay/chrome/browser/ui/zan/zan_heartbeat.cc \
+for OFF in docs/architecture.md ui/packages/zan_shell/src/sidebar.pion \
   engine/VERSION updater/cmd/zan-updater/main.go ui/scripts/tests/legacy-045/generate.py ui/scripts/probe_test.py \
   ui/deps.env .github/scripts/integration-required.py; do
   HEAD="$(commit_paths "${OFF}")"
@@ -940,7 +941,7 @@ import os, re, subprocess, sys
 root = sys.argv[1]
 applier = "engine/scripts/apply-patches.mjs"
 text = open(os.path.join(root, applier), encoding="utf-8").read()
-held = {applier, "engine-manifest.json"}
+held = {applier, "engine-manifest.json", "engine/patches/manifest.json", "engine/scripts/patch-manifest.mjs"}
 for rel in re.findall(r'''from\s+["'](\.\.?/[^"']+)["']''', text):
     held.add(os.path.normpath(os.path.join("engine/scripts", rel)).replace(os.sep, "/"))
 for rel in re.findall(r'path\.join\(shellUiDir,\s*"([^"]+)"\)', text):

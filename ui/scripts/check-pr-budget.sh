@@ -1,11 +1,15 @@
 #!/usr/bin/env bash
 # Mechanical red-line & PR-budget verifier (runs locally and unconditionally on every PR in CI):
-#   1. Enforces upstream Chromium patch surface <= 33 (and prints delta vs base ref).
+#   1. Checks the declared upstream patch surface (engine/patches/manifest.json via
+#      engine/scripts/patch-manifest.mjs): nothing may write an upstream Chromium path the manifest does
+#      not declare (patches, overlay overwrites/deletions, retired names). The file count is a trend, not a cap.
 #   2. Blocks ANY new or modified React/WebUI code in `shell/`, new `*.tsx`/`*.jsx`, or new JS added
 #      to `zan_shell_data_source.cc` (pure deletions are allowed for Stage 3C cleanup).
 #   3. Checks pure C++20 offline modules compile cleanly under `-Wunsafe-buffer-usage -Werror`
 #      when clang++ is available.
-#   4. Reports non-test production diff size vs base ref (warns above AGENTS.md §4 1,200-line cap).
+#   4. Enforces the AGENTS.md §4 1,200-line non-test cap (patch-manifest.mjs budget, run from the base ref's copy).
+#      Lines of declared `.patch` files count as the diff they render on pinned Chromium; a change of carrier
+#      (apply.kind) must render byte-identical on the same pin and target set, whatever its size.
 #
 # Usage:
 #   bash ui/scripts/check-pr-budget.sh [--require-base] [--merge-group] [base-ref]
@@ -31,7 +35,6 @@ done
 if [ -z "$BASE_REF" ]; then
   BASE_REF="origin/main"
 fi
-MAX_PATCHED_FILES="${ZAN_MAX_PATCHED_FILES:-33}"
 
 BASE_OK=0
 if git -C "$ROOT" rev-parse -q --verify "${BASE_REF}^{commit}" >/dev/null 2>&1; then
@@ -41,35 +44,13 @@ elif [ "$REQUIRE_BASE" -eq 1 ]; then
   exit 1
 fi
 
-# 1. Patch surface budget check (zero-network static count + delta vs BASE_REF).
-node - "$ROOT" "$BASE_REF" "$MAX_PATCHED_FILES" "$BASE_OK" <<'NODE'
-const fs = require("node:fs");
-const path = require("node:path");
-const { execFileSync } = require("node:child_process");
-
-const [root, baseRef, maxStr, baseOk] = process.argv.slice(2);
-const maxFiles = Number(maxStr) || 33;
-const src = fs.readFileSync(path.join(root, "engine/scripts/apply-patches.mjs"), "utf8");
-const files = [...src.matchAll(/patchFile\(\s*"([^"]+)"/g)].map((m) => m[1]);
-if (files.length === 0 || files.length > maxFiles) {
-  console.error(`ERROR: upstream patch count ${files.length} exceeds budget ${maxFiles}`);
-  process.exit(1);
-}
-if (baseOk === "1") {
-  const baseSrc = execFileSync("git", ["-C", root, "show", `${baseRef}:engine/scripts/apply-patches.mjs`], {
-    encoding: "utf8",
-    stdio: ["ignore", "pipe", "ignore"],
-  });
-  const baseFiles = [...baseSrc.matchAll(/patchFile\(\s*"([^"]+)"/g)].map((m) => m[1]);
-  const added = files.filter((f) => !baseFiles.includes(f));
-  const removed = baseFiles.filter((f) => !files.includes(f));
-  console.log(
-    `PATCH_BUDGET_OK: ${files.length}/${maxFiles} (vs ${baseRef}: ${baseFiles.length} -> ${files.length}, +${added.length} -${removed.length})`,
-  );
-} else {
-  console.log(`PATCH_BUDGET_OK: ${files.length}/${maxFiles}`);
-}
-NODE
+# 1. Declared patch surface (zero-network): manifest red lines, the ruler's own tests, and the trend vs BASE_REF.
+node --test "$ROOT/engine/scripts/patch-manifest.test.mjs" >/dev/null
+if [ "$BASE_OK" -eq 1 ]; then
+  node "$ROOT/engine/scripts/patch-manifest.mjs" check --repo "$ROOT" --base "$BASE_REF"
+else
+  node "$ROOT/engine/scripts/patch-manifest.mjs" check --repo "$ROOT"
+fi
 
 # 2. Zero new React / WebUI red-line check (allows pure deletions in shell/ or zan_shell_data_source.cc).
 if [ "$BASE_OK" -eq 1 ]; then
@@ -93,19 +74,22 @@ if [ "$BASE_OK" -eq 1 ]; then
     fi
   fi
 
-  # 4. Non-test production line delta & separate executable verifier line delta report.
-  PROD_ADDED="$(git -C "$ROOT" diff --numstat "$BASE_REF" -- . \
-    ':!*test*' ':!*smoke*' ':!*probe*' ':!*e2e*' ':!*.lock' ':!package-lock.json' \
-    | awk '$1 ~ /^[0-9]+$/ { s += $1 } END { print s + 0 }')"
-  VERIFIER_ADDED="$(git -C "$ROOT" diff --numstat "$BASE_REF" -- \
-    'engine/scripts/e2e-*.mjs' 'engine/scripts/probe-*.mjs' \
-    ':!*test*' \
-    | awk '$1 ~ /^[0-9]+$/ { s += $1 } END { print s + 0 }')"
-  echo "PR_BUDGET_STATS: non_test_added=${PROD_ADDED} (target <= 1200) verifier_added=${VERIFIER_ADDED}"
-  if [ "$PROD_ADDED" -gt 1200 ] && [ "$MERGE_GROUP" -eq 1 ]; then
-    echo "NOTE: merge group diff (+${PROD_ADDED} lines) spans more than the 1,200-line per-PR cap; each PR is held to it on its own."
-  elif [ "$PROD_ADDED" -gt 1200 ]; then
-    echo "ERROR: non-test diff (+${PROD_ADDED} lines) exceeds AGENTS.md §4 1,200-line single-domain hard limit." >&2
+  # 4. Diff budget and carrier equivalence, measured by the base ref's own patch-manifest.mjs when it has one (a PR
+  # never measures itself with a ruler it changed). Every path falls in exactly one class of one numstat; a carrier
+  # switch must render byte-identical on the same pin, merge group or not.
+  RULER="$ROOT/engine/scripts/patch-manifest.mjs"
+  RULER_DIR="$(mktemp -d)"
+  if git -C "$ROOT" show "${BASE_REF}:engine/scripts/patch-manifest.mjs" > "$RULER_DIR/patch-manifest.mjs" 2>/dev/null; then
+    RULER="$RULER_DIR/patch-manifest.mjs"
+  fi
+  BUDGET_ARGS=(budget --repo "$ROOT" --base "$BASE_REF")
+  if [ "$MERGE_GROUP" -eq 1 ]; then
+    BUDGET_ARGS+=(--merge-group)
+  fi
+  BUDGET_RC=0
+  node "$RULER" "${BUDGET_ARGS[@]}" || BUDGET_RC=$?
+  rm -rf "$RULER_DIR"
+  if [ "$BUDGET_RC" -ne 0 ]; then
     exit 1
   fi
 fi
@@ -213,23 +197,7 @@ if [ "$BASE_OK" -eq 1 ]; then
     exit 1
   fi
 fi
-# 4h. No file under engine/overlay/chrome/browser/ui/zan/ may reuse a retired Stage 3C-2 overlay filename.
-python3 - "$ROOT" <<'PY'
-import pathlib, re, sys
-root = pathlib.Path(sys.argv[1])
-src = (root / "engine/scripts/apply-patches.mjs").read_text(encoding="utf-8")
-m = re.search(r"RETIRED_ZAN_OVERLAY_FILES\s*=\s*\[([\s\S]*?)\]", src)
-retired = re.findall(r"['\"]([^'\"]+)['\"]", m.group(1)) if m else []
-if not retired:
-    print("ERROR: failed to parse RETIRED_ZAN_OVERLAY_FILES from engine/scripts/apply-patches.mjs", file=sys.stderr)
-    sys.exit(1)
-zan_dir = root / "engine/overlay/chrome/browser/ui/zan"
-hits = [name for name in retired if (zan_dir / name).exists()]
-if hits:
-    print(f"ERROR: engine/overlay/chrome/browser/ui/zan collides with RETIRED_ZAN_OVERLAY_FILES: {', '.join(hits)}", file=sys.stderr)
-    sys.exit(1)
-PY
-
+# 4h. Retired Stage 3C-2 overlay file names are checked by patch-manifest.mjs (step 1).
 # 4i. Pure Pion unit test names must not claim "Real Chromium".
 if git -C "$ROOT" grep -nE '^[[:space:]]*test[[:space:]]+"[^"]*Real Chromium' -- 'ui/packages/**/*_test.pion' >/dev/null 2>&1; then
   echo "ERROR: Pure Pion *_test.pion test name must not claim 'Real Chromium' (keep Mock host vs Real Chromium honest):" >&2

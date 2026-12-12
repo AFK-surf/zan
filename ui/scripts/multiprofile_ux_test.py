@@ -36,6 +36,8 @@ import platform
 import subprocess
 import sys
 
+from patch_sources import patch_source
+
 ROOT = Path(__file__).resolve().parents[2]
 ZAN_DIR = ROOT / "engine/overlay/chrome/browser/ui/zan"
 HOOKS_SRC = (ZAN_DIR / "zan_hooks.cc").read_text(encoding="utf-8")
@@ -1222,7 +1224,7 @@ def verify_mac_menu_contracts() -> None:
     assert "MemberBrowsers()" not in HOOKS_SRC
     assert "IDC_SAVE_PAGE" not in HOOKS_SRC
     assert 'base::Value("profile_switch_failed")' in SIDEBAR_SRC
-    patches_src = (ROOT / "engine/scripts/apply-patches.mjs").read_text(encoding="utf-8")
+    patches_src = patch_source("chrome/browser/ui/browser_command_controller.cc")
     assert "ZAN_SHORTCUT_INTERCEPT_V2" in patches_src
     assert "ExecuteCommandWithDisposition(" in patches_src
 
@@ -2589,13 +2591,12 @@ int main() {
 def run_copy_url_shortcut_routing_probe(cxx: str) -> None:
     shell_cc = (ROOT / "engine/overlay/chrome/browser/ui/zan/zan_shell_view.cc").read_text(encoding="utf-8")
     hooks_cc = (ROOT / "engine/overlay/chrome/browser/ui/zan/zan_hooks.cc").read_text(encoding="utf-8")
-    patches_js = (ROOT / "engine/scripts/apply-patches.mjs").read_text(encoding="utf-8")
     assert 'case IDC_COPY_URL:\n      return "copy_url";' in hooks_cc
     # global_keyboard_shortcuts_mac.mm must NEVER remap Cmd+Shift+C globally
-    mac_sc = patches_js[patches_js.index('patchFile(\n  "chrome/browser/global_keyboard_shortcuts_mac.mm"'):patches_js.index('patchFile(\n  "chrome/browser/ui/views/frame/browser_caption_button_container_win.h"')]
+    mac_sc = patch_source("chrome/browser/global_keyboard_shortcuts_mac.mm")
     assert "IDC_COPY_URL" not in mac_sc and "kVK_ANSI_C" not in mac_sc
     # browser_command_controller.cc must NOT mutate upstream sharing policy callback
-    bcc_patch = patches_js[patches_js.index('patchFile("chrome/browser/ui/browser_command_controller.cc"'):patches_js.index('patchFile("chrome/browser/ui/views/frame/browser_view.cc"')]
+    bcc_patch = patch_source("chrome/browser/ui/browser_command_controller.cc")
     assert "UpdateActionsForSharingHubPolicy" not in bcc_patch
     assert "is_locked_fullscreen_" not in bcc_patch
     copy_fn_start = shell_cc.index("void ZanShellView::CopyCurrentUrl(")

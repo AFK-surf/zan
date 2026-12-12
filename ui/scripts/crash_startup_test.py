@@ -6,12 +6,13 @@ import subprocess
 import sys
 import tempfile
 
+from patch_sources import patch_source
 from store_io_test import HARNESS_CODE
 
 ROOT = Path(__file__).resolve().parents[2]
 OVERLAY = ROOT / "engine/overlay"
 ZAN = OVERLAY / "chrome/browser/ui/zan"
-PATCH = (ROOT / "engine/scripts/apply-patches.mjs").read_text()
+PATCH = patch_source("chrome/browser/ui/startup/startup_browser_creator_impl.cc")
 # Compile the emitted hook. With a patched Chromium tree, also exercise the
 # real flags and RestoreOrCreateBrowser call between the hook and startup UI.
 start = "  // ZAN_NATIVE_CRASH_STARTUP"

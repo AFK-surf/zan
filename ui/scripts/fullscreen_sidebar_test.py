@@ -5,6 +5,8 @@ from pathlib import Path
 import subprocess
 import tempfile
 
+from patch_sources import patch_source
+
 ROOT = Path(__file__).resolve().parents[2]
 FRAME = Path("chrome/browser/ui/views/frame")
 
@@ -21,7 +23,9 @@ def generate(chromium):
         vts = (chromium / FRAME / "vertical_tab_strip_region_view.cc").read_text()
         layout = (chromium / FRAME / "layout/browser_view_tabbed_layout_impl.cc").read_text()
     else:
-        browser = vts = layout = (ROOT / "engine/scripts/apply-patches.mjs").read_text()
+        browser = patch_source((FRAME / "browser_view.cc").as_posix())
+        vts = patch_source((FRAME / "vertical_tab_strip_region_view.cc").as_posix())
+        layout = patch_source((FRAME / "layout/browser_view_tabbed_layout_impl.cc").as_posix())
     parts = {
         "ELIGIBLE": between(browser, "bool zan::CanFloatSidebarInFullscreen(", "\n}"),
         "TABSTRIP": between(browser, "  if (browser_widget_ && IsFullscreen() && zan::IsShellEnabled()",

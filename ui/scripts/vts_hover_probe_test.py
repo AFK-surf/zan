@@ -17,13 +17,18 @@ import subprocess
 import sys
 import tempfile
 
+from patch_sources import patch_source
+
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 CXX = os.environ.get("CXX", "clang++")
 EXE_EXT = ".exe" if os.name == "nt" else ""
+VTS = "chrome/browser/ui/views/frame/vertical_tab_strip_region_view.cc"
+LAYOUT = "chrome/browser/ui/views/frame/layout/browser_view_tabbed_layout_impl.cc"
+BROWSER_VIEW = "chrome/browser/ui/views/frame/browser_view.cc"
 
 
 def extract_helper_methods() -> str:
-    patch = (ROOT / "engine/scripts/apply-patches.mjs").read_text(encoding="utf-8")
+    patch = patch_source(VTS)
     start = patch.index("  void ResetHoverTimers(", patch.index("class ZanVtsHelper"))
     end = patch.index("  raw_ptr<VerticalTabStripRegionView>", start)
     return patch[start:end].replace(" override", "").replace(" private:", " public:")
@@ -550,7 +555,7 @@ int main() {
 '''
 
 # The toggle replay has a second state-controller mock with the same interface.
-_patch = (ROOT / "engine/scripts/apply-patches.mjs").read_text()
+_patch = patch_source(VTS)
 _gate_start = _patch.index("bool ZanSidebarCanFloat(")
 _gate = _patch[_gate_start:_patch.index("\n}", _gate_start) + 2]
 HARNESS = HARNESS.replace("ELIGIBILITY", "template<class StateT>\n" +
@@ -707,7 +712,7 @@ def run_post_layout_radii_timing_probe(td: pathlib.Path, sanitize: list[str]) ->
          mismatches across Win 150% DPI + Win 100% DPI (`kClipAndSingleReflow`)
          and macOS (`kRelayoutEveryFrame`) x LTR/RTL x none/trailing/leading
          SidePanel x 4 reveal levels (0, 0.5, 0.99, 1.0) x 8 VTS widths."""
-    apply_src = (ROOT / "engine/scripts/apply-patches.mjs").read_text(encoding="utf-8")
+    apply_src = patch_source(BROWSER_VIEW, LAYOUT)
     anchor = "  const v6PostLayoutBlock = `"
     start = apply_src.index(anchor) + len(anchor)
     end = apply_src.index("`;\n\n  if (out.includes(v5PostLayoutBlock))", start)
@@ -1849,7 +1854,7 @@ def run_zen_curve_continuity_probe(td: pathlib.Path, sanitize: list[str]) -> Non
          (0, 1) has <1e-9 first-frame discontinuity AND strictly monotonic progress
          toward the new target (catching regressions that anchor to raw_hover_width);
       4) Compiles warning-free under -Wunsafe-buffer-usage -Werror on Clang."""
-    apply_src = (ROOT / "engine/scripts/apply-patches.mjs").read_text(encoding="utf-8")
+    apply_src = patch_source(LAYOUT)
     s1 = apply_src.index("struct ZanFlyoutCurveState")
     e1 = apply_src.index("DEFINE_UI_CLASS_PROPERTY_TYPE", s1)
     struct_def = apply_src[s1:e1]
@@ -1954,7 +1959,7 @@ def run_toggle_sidebar_probe(td: pathlib.Path, sanitize: list[str]) -> None:
          wider and narrower than the flyout, and from a flyout that is still
          revealing or already sliding away. Collapsing, expanding from 0 DIP
          and a collapse reversed mid-way still slide."""
-    apply_src = (ROOT / "engine/scripts/apply-patches.mjs").read_text(encoding="utf-8")
+    apply_src = patch_source(VTS, LAYOUT)
 
     label = '"vts:v5_request_collapse_reset_hover_timers"'
     rc_start = apply_src.rindex(

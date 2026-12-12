@@ -5,6 +5,7 @@ from pathlib import Path
 import subprocess
 import tempfile
 
+from patch_sources import patch_source
 from store_io_test import HARNESS_CODE as STORE_MOCK
 
 ROOT = Path(__file__).resolve().parents[2] / "engine/overlay"
@@ -105,21 +106,21 @@ class BrowserWindowInterface {
   std::function<void(BrowserWindowInterface*)> close;
 };
 '''
-ROOT_DIR = ROOT.parent.parent
-patcher = (ROOT_DIR / "engine/scripts/apply-patches.mjs").read_text()
+service_patch = patch_source("chrome/browser/sessions/session_service_base.cc")
+restore_patch = patch_source("chrome/browser/sessions/session_restore.cc")
 sidebar = (ROOT / "chrome/browser/ui/zan/zan_invar_sidebar.cc").read_text()
 # Execute the emitted journal commands. Reset clears all incremental commands.
-tab_rebuild = patcher.split('out = replaceOnce(out, tab, tab + `', 1)[1].split('`, "session_service_base:tab_placement"', 1)[0]
-window_rebuild = patcher.split('return replaceOnce(out, window, `', 1)[1].split('` + window, "session_service_base:window_space"', 1)[0]
+tab_rebuild = service_patch.split('out = replaceOnce(out, tab, tab + `', 1)[1].split('`, "session_service_base:tab_placement"', 1)[0]
+window_rebuild = service_patch.split('return replaceOnce(out, window, `', 1)[1].split('` + window, "session_service_base:window_space"', 1)[0]
 import_placements = sidebar.split("void ZanInvarSidebar::ImportSessionPlacements()", 1)[1].split("void ZanInvarSidebar::OnSessionRestored", 1)[0]
-bind_patch = patcher.split('patchFile("chrome/browser/ui/browser_tabrestore.cc",',1)[1]
+bind_patch = patch_source("chrome/browser/ui/browser_tabrestore.cc")
 bind = bind_patch.split('return replaceOnce(out, anchor, `',1)[1].split('` + anchor, "browser_tabrestore:bind_before_insert"',1)[0]
 reconcile = sidebar.split("std::map<std::string, std::string> folder_spaces;",1)[1].split("for (auto& [tid, pl] : p_it->second) {", 1)[1].split("\n        }\n      }", 1)[0]
-foreign_filter = patcher.split("out = replaceOnce(out, foreignTab, `",1)[1].split("` + foreignTab",1)[0]
+foreign_filter = restore_patch.split("out = replaceOnce(out, foreignTab, `",1)[1].split("` + foreignTab",1)[0]
 # Compile the selector passed to AddRestoredTab as well as the filter.
-selector = patcher.split('"session_restore:local_tab_data"',1)[0].rsplit('"        ',1)[1].split(',\\n',1)[0]
-local_or_foreign = patcher.split('out = replaceOnce(out, group, `',1)[1].split('` + group, "session_restore:foreign_window_data"',1)[0]
-window_patch = patcher.split('const window = "      // 2. Track TYPE_NORMAL browsers.',1)[1]
+selector = restore_patch.split('"session_restore:local_tab_data"',1)[0].rsplit('"        ',1)[1].split(',\\n',1)[0]
+local_or_foreign = restore_patch.split('out = replaceOnce(out, group, `',1)[1].split('` + group, "session_restore:foreign_window_data"',1)[0]
+window_patch = restore_patch.split('const window = "      // 2. Track TYPE_NORMAL browsers.',1)[1]
 window_binding = window_patch.split('return replaceOnce(out, window, `',1)[1].split('` + window, "session_restore:window_space"',1)[0]
 insert = sidebar.split("      ApplyTransferredPlacementOrDefault(active_pid, tid);",1)[1].split("      if (surface_id_",1)[0]
 cases = r'''

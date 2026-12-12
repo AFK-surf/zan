@@ -37,9 +37,13 @@ import platform
 import subprocess
 import tempfile
 
+from patch_sources import manifest, patch_source
+
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 ZAN_DIR = ROOT / "engine" / "overlay" / "chrome" / "browser" / "ui" / "zan"
-PATCHES_MJS = ROOT / "engine" / "scripts" / "apply-patches.mjs"
+BROWSER_VIEW = "chrome/browser/ui/views/frame/browser_view.cc"
+FRAME_WIN_CC = "chrome/browser/ui/views/frame/browser_frame_view_win.cc"
+FRAME_WIN_H = "chrome/browser/ui/views/frame/browser_frame_view_win.h"
 
 
 def compile_and_run(compiler: str, src_path: pathlib.Path, exe_path: pathlib.Path) -> str:
@@ -181,8 +185,8 @@ int main() {
 def run_extracted_descent_and_snap_probes(compiler: str, tmp_path: pathlib.Path) -> None:
     """Compile and run REAL `BrowserView::ShouldDescendIntoChildForEventHandling`
     Win compact-header descent guard + REAL `ZanCompactHoverMonitor` extracted
-    directly from `engine/scripts/apply-patches.mjs`."""
-    js = PATCHES_MJS.read_text(encoding="utf-8")
+    directly from the declared browser_view.cc and browser_frame_view_win.cc patches."""
+    js = patch_source(BROWSER_VIEW, FRAME_WIN_CC)
 
     # Extract real BrowserView::ShouldDescendIntoChildForEventHandling #if BUILDFLAG(IS_WIN) block
     d_anchor = "  // Keep events over the visible Windows Compact Header strip"
@@ -205,7 +209,7 @@ def run_extracted_descent_and_snap_probes(compiler: str, tmp_path: pathlib.Path)
         "    if (zan_compact_topbar_->GetLocalBounds().Contains(topbar_point)) {"
     )
     assert v6_hit in nc_raw, "Expected revealed NonClientHitTest anchor"
-    assert v7_hit in js, "Expected V7 transformed NonClientHitTest upgrade in apply-patches.mjs"
+    assert v7_hit in js, "Expected V7 transformed NonClientHitTest upgrade in browser_frame_view_win.cc"
     nchit_revealed_cpp = nc_raw.replace(v6_hit, v7_hit, 1)
 
     so_start = js.index("  // During slide-out animation, absorb clicks over the visible fading bar")
@@ -929,15 +933,16 @@ int main() {{
 
 
 def verify_v9_patch_contracts() -> None:
-    src = PATCHES_MJS.read_text(encoding="utf-8")
+    src = patch_source(FRAME_WIN_CC, FRAME_WIN_H, BROWSER_VIEW)
+    everything = patch_source(*manifest()["upstreamPatches"])
     assert '"ZAN_COMPACT_TOPBAR_WIN_V9"' in src, "Missing V9 compact topbar marker"
     assert "ZAN_COMPACT_TOPBAR_WIN_H_V3" in src, "Missing V3 compact topbar header marker"
     assert "ZAN_WAVE9_MEMBER_LAYOUT_V6" in src, "Missing V6 BrowserView descent marker"
     assert "SkColor BrowserFrameViewWin::GetFrameColor(" in src, "Missing BrowserFrameViewWin::GetFrameColor override"
     assert "SetID(zan::kZanCompactHeaderViewId)" in src, "Missing kZanCompactHeaderViewId on ZanCompactTopbarView"
     assert "frame_view->GetViewByID(zan::kZanCompactHeaderViewId)" in src, "Missing BrowserView::ShouldDescendIntoChildForEventHandling lookup"
-    assert "ZanCompactHeaderTargeter" not in src, "Custom ZanCompactHeaderTargeter must be deleted"
-    assert "ShouldInterceptCompactHeaderEvent" not in src, "Unused policy helper must be deleted"
+    assert "ZanCompactHeaderTargeter" not in everything, "Custom ZanCompactHeaderTargeter must be deleted"
+    assert "ShouldInterceptCompactHeaderEvent" not in everything, "Unused policy helper must be deleted"
     assert "ConvertPointToTarget(parent(), zan_compact_topbar_, point)" in src, "Win32 NonClientHitTest must share transformed coordinate check"
     assert "OnHideTimerFired" in src, "Missing live-cursor hide timer re-adjudication"
     assert "ComputeCompactHeaderLogicalBounds" in src, "Missing LTR/RTL header bounds helper"
@@ -979,11 +984,9 @@ def verify_v9_patch_contracts() -> None:
 
 
 def caption_container_patch_cpp() -> str:
-    """The C++ that apply-patches.mjs writes into browser_caption_button_container_win.cc."""
-    src = PATCHES_MJS.read_text(encoding="utf-8")
-    start = src.index('"chrome/browser/ui/views/frame/browser_caption_button_container_win.cc"')
-    end = src.index('"chrome/browser/ui/views/frame/browser_frame_view_win.h"', start)
-    return "".join(src[start:end].split("`")[3::4])
+    """The C++ that the declared patch writes into browser_caption_button_container_win.cc."""
+    src = patch_source("chrome/browser/ui/views/frame/browser_caption_button_container_win.cc")
+    return "".join(src.split("`")[3::4])
 
 
 def cpp_method(source: str, signature: str) -> str:
