@@ -218,7 +218,8 @@ void TestIntentTracker() {
   Check(IsNone(plain.Claim(Us(30), Us(500), true)), "plain press");
   zan::PeekIntentTracker expired;
   expired.OnInput(Us(0), true);
-  Check(IsNone(expired.Claim(Us(30), Us(zan::kZanPeekArmWindowMs + 1), true)),
+  Check(IsNone(expired.Claim(Us(30), Us(30 + zan::kZanPeekArmWindowMs + 1),
+                             true)),
         "expired press");
   zan::PeekIntentTracker no_start;
   no_start.OnInput(Us(0), true);
@@ -260,8 +261,73 @@ void TestIntentTracker() {
   zan::PeekIntentTracker stale;
   stale.OnInput(Us(0), true);
   stale.Invalidate();
-  Check(IsNone(stale.Claim(Us(30), Us(zan::kZanPeekArmWindowMs + 1), true)),
+  Check(IsNone(stale.Claim(Us(30), Us(30 + zan::kZanPeekArmWindowMs + 1),
+                           true)),
         "expired invalidated press");
+
+  // Slow Alt+left-click: holding the mouse button >1 s before release +
+  // Blink's 500 ms delay still opens Peek instead of falling back to download.
+  zan::PeekIntentTracker slow_hold;
+  slow_hold.OnInput(Us(3000), true);
+  Check(IsPeek(slow_hold.Claim(Us(4100), Us(4600), true)),
+        "hold 1.1s + 500ms Blink delay opens Peek");
+
+  // Holding up to kZanPeekMaxHoldMs still opens Peek; holding past it expires.
+  zan::PeekIntentTracker max_hold;
+  max_hold.OnInput(Us(1000), true);
+  Check(IsPeek(max_hold.Claim(Us(1000 + zan::kZanPeekMaxHoldMs),
+                              Us(1000 + zan::kZanPeekMaxHoldMs + 500), true)),
+        "hold at max boundary + 500ms delay opens Peek");
+  zan::PeekIntentTracker over_hold;
+  over_hold.OnInput(Us(1000), true);
+  Check(IsNone(over_hold.Claim(Us(1000 + zan::kZanPeekMaxHoldMs + 1),
+                               Us(1000 + zan::kZanPeekMaxHoldMs + 501), true)),
+        "hold past max boundary expires");
+
+  // Slow Alt+click invalidated during Blink's 500 ms delay is swallowed.
+  zan::PeekIntentTracker slow_invalidated;
+  slow_invalidated.OnInput(Us(3000), true);
+  slow_invalidated.Invalidate();
+  Check(IsSwallow(slow_invalidated.Claim(Us(4100), Us(4600), true)),
+        "slow Alt+click invalidated before download is swallowed");
+
+  // Slow Alt+click whose post-click delay exceeds kZanPeekArmWindowMs expires.
+  zan::PeekIntentTracker slow_expired;
+  slow_expired.OnInput(Us(3000), true);
+  Check(IsNone(slow_expired.Claim(Us(4100),
+                                  Us(4100 + zan::kZanPeekArmWindowMs + 1),
+                                  true)),
+        "slow Alt+click expired post-click");
+
+  // Clock backwards relative to input_start is rejected.
+  zan::PeekIntentTracker backwards;
+  backwards.OnInput(Us(1000), true);
+  Check(IsNone(backwards.Claim(Us(1100), Us(1099), true)),
+        "now before input_start rejected");
+
+  // Rounding tolerance: press timestamp up to kZanPeekInputMatchToleranceUs
+  // after input_start still matches.
+  zan::PeekIntentTracker rounded;
+  rounded.OnInput(Us(1000) + zan::kZanPeekInputMatchToleranceUs, true);
+  Check(IsPeek(rounded.Claim(Us(1000), Us(1500), true)),
+        "press within rounding tolerance after input_start opens Peek");
+
+  // Non-arming press boundary: an earlier Alt press on blank space at 1s
+  // followed by a plain press at 4s (then Alt held before release at 4.1s)
+  // must NOT swallow the new 4.1s request; conversely, an old Alt click
+  // released at 3.9s before the 4s plain press and arriving at 4.6s is still
+  // swallowed.
+  zan::PeekIntentTracker after_plain;
+  after_plain.OnInput(Us(1000), true);
+  after_plain.OnInput(Us(4000), false);
+  Check(IsNone(after_plain.Claim(Us(4100), Us(4600), true)),
+        "click after plain press is not swallowed by earlier Alt press");
+
+  zan::PeekIntentTracker before_plain;
+  before_plain.OnInput(Us(1000), true);
+  before_plain.OnInput(Us(4000), false);
+  Check(IsSwallow(before_plain.Claim(Us(3900), Us(4600), true)),
+        "old Alt click released before plain press is still swallowed");
 
   // Claimed for Peek, then invalidated before the posted open runs.
   zan::PeekIntentTracker posted;
@@ -459,10 +525,20 @@ void TestMockHostStaleIntents() {
     w.AltPress(0);
     w.now = 200;
     w.Activate(1);
-    w.now = zan::kZanPeekArmWindowMs + 1;
+    w.now = 30 + zan::kZanPeekArmWindowMs + 1;
     w.DownloadArrives(0, 30);
     Check(w.opened.empty() && w.downloads == std::vector<std::string>{"A"},
           "mock: expired invalidated press downloads as usual");
+  }
+  {
+    MockWindow w = TwoTabs();
+    w.now = 3000;
+    w.AltPress(0);
+    w.now = 4600;
+    w.DownloadArrives(0, 4100);
+    w.RunPosted();
+    Check(w.opened == std::vector<std::string>{"A"} && w.downloads.empty(),
+          "mock: slow Alt+click (1.1s hold + 500ms delay) opens Peek");
   }
   {
     MockWindow w = TwoTabs();
@@ -531,6 +607,96 @@ void TestCommandId() {
   Check(zan::kZanOpenLinkInPeekCommandId == 50110, "Peek command id");
 }
 
+// Mirrors ZanPeekWidget::RequestClose() beforeunload promotion: closing the
+// promoted WebContents by WeakPtr + GetIndexOfWebContents + CloseWebContentsAt
+// never touches another active or multi-selected tab, and becomes a no-op if
+// the promoted tab was already closed or moved to another window.
+void TestRequestCloseTargetIsolation() {
+  constexpr int kNoTab = -1;
+  struct MockContents {
+    int id = 0;
+    bool alive = true;
+  };
+  struct MockTabStrip {
+    std::vector<MockContents*> tabs;
+    int active = -1;
+    std::vector<int> selected;
+    std::vector<int> closed_ids;
+
+    int GetIndexOfWebContents(const MockContents* wc) const {
+      for (size_t i = 0; i < tabs.size(); ++i) {
+        if (tabs[i] == wc) {
+          return static_cast<int>(i);
+        }
+      }
+      return -1;
+    }
+    void CloseWebContentsAt(int index) {
+      closed_ids.push_back(tabs[static_cast<size_t>(index)]->id);
+      tabs.erase(tabs.begin() + index);
+    }
+  };
+
+  auto run_posted_close = [](MockTabStrip& model, MockContents* promoted) {
+    if (!promoted || !promoted->alive) {
+      return;
+    }
+    const int index = model.GetIndexOfWebContents(promoted);
+    if (index == kNoTab) {
+      return;
+    }
+    model.CloseWebContentsAt(index);
+  };
+
+  // 1. User switches active tab from promoted B to A before posted task runs.
+  {
+    MockContents a{.id = 10}, b{.id = 20};
+    MockTabStrip model;
+    model.tabs = {&a, &b};
+    model.active = 0;
+    model.selected = {0};
+    run_posted_close(model, &b);
+    Check(model.closed_ids == std::vector<int>{20} &&
+              model.tabs == std::vector<MockContents*>{&a},
+          "RequestClose: switch to A closes only promoted B");
+  }
+  // 2. User multi-selects A + C before posted task runs.
+  {
+    MockContents a{.id = 10}, c{.id = 30}, b{.id = 20};
+    MockTabStrip model;
+    model.tabs = {&a, &c, &b};
+    model.active = 0;
+    model.selected = {0, 1};
+    run_posted_close(model, &b);
+    Check(model.closed_ids == std::vector<int>{20} &&
+              model.tabs == std::vector<MockContents*>{&a, &c},
+          "RequestClose: multi-select A+C closes only promoted B");
+  }
+  // 3. Promoted B already closed before posted task runs.
+  {
+    MockContents a{.id = 10}, b{.id = 20};
+    MockTabStrip model;
+    model.tabs = {&a};
+    model.active = 0;
+    b.alive = false;
+    run_posted_close(model, &b);
+    Check(model.closed_ids.empty() &&
+              model.tabs == std::vector<MockContents*>{&a},
+          "RequestClose: B already closed closes nothing");
+  }
+  // 4. Promoted B moved to another window before posted task runs.
+  {
+    MockContents a{.id = 10}, b{.id = 20};
+    MockTabStrip model;
+    model.tabs = {&a};
+    model.active = 0;
+    run_posted_close(model, &b);
+    Check(model.closed_ids.empty() &&
+              model.tabs == std::vector<MockContents*>{&a},
+          "RequestClose: B moved to another window closes nothing");
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -542,6 +708,7 @@ int main() {
   TestIntentTracker();
   TestMockHostStaleIntents();
   TestCommandId();
+  TestRequestCloseTargetIsolation();
   std::printf("peek_policy_test: PASS (%d checks)\n", g_checks);
   return 0;
 }

@@ -16,9 +16,15 @@ namespace zan {
 // render_view_context_menu.cc patch embeds it (apply-patches.test.mjs checks).
 inline constexpr int kZanOpenLinkInPeekCommandId = 50110;
 
-// How long an Alt press covers its download: Blink delays it 500 ms after the
-// click (html_anchor_element.cc), plus a slow click and IPC.
+// How long after the click/release (`input_start`) an Alt-armed link download
+// is still fresh: Blink delays it 500 ms after the click
+// (html_anchor_element.cc), plus IPC.
 inline constexpr int64_t kZanPeekArmWindowMs = 1500;
+
+// Maximum hold time between trusted Alt+mousedown and click/release so a slow
+// press-and-hold (e.g. >1 s) still opens Peek while an ancient unconsumed
+// press can never match a later request.
+inline constexpr int64_t kZanPeekMaxHoldMs = 10000;
 
 // Only http(s) links may be previewed (same trust boundary as
 // `ZanPeekWidget::IsAllowedUrl`).
@@ -112,17 +118,20 @@ class PeekIntentTracker {
   // A trusted mouse press, or an Alt+Return, at the event's own time.
   void OnInput(int64_t time_us, bool alt_arming) {
     if (!alt_arming) {
-      // A plain click supersedes pending Alt presses and posted opens.
-      Invalidate();
+      // A plain click supersedes pending Alt presses and posted opens; clicks
+      // at or after `time_us` belong to this later interaction, not an earlier
+      // Alt press.
+      Invalidate(time_us);
       return;
     }
     presses_[next_++ % presses_.size()] = {.time_us = time_us, .used = true};
   }
 
   // Source deactivated (tab switched away, Peek closed or handed off) or its
-  // primary page changed.
-  void Invalidate() {
-    InvalidatePresses();
+  // primary page changed. When `at_us > 0`, clicks at or after `at_us` are
+  // never attributed to earlier invalidated Alt presses.
+  void Invalidate(int64_t at_us = 0) {
+    InvalidatePresses(at_us);
     ++generation_;
   }
 
@@ -131,8 +140,17 @@ class PeekIntentTracker {
     // An exact predecessor wins over one within rounding after the click.
     Press* own = Latest(input_start_us);
     own = own ? own : Latest(input_start_us + kZanPeekInputMatchToleranceUs);
-    if (input_start_us <= 0 || !own || own->consumed ||
-        !IsPeekArmFresh((now_us - own->time_us) / 1000)) {
+    if (input_start_us <= 0 || !own || own->consumed) {
+      return {};
+    }
+    if (own->invalidated_at_us > 0 &&
+        input_start_us >= own->invalidated_at_us) {
+      return {};
+    }
+    const int64_t hold_us = input_start_us - own->time_us;
+    if (hold_us < -kZanPeekInputMatchToleranceUs ||
+        hold_us > kZanPeekMaxHoldMs * 1000 || now_us < input_start_us ||
+        !IsPeekArmFresh((now_us - input_start_us) / 1000)) {
       return {};
     }
     own->consumed = true;
@@ -150,6 +168,7 @@ class PeekIntentTracker {
  private:
   struct Press {
     int64_t time_us = 0;
+    int64_t invalidated_at_us = 0;
     bool used = false;
     bool invalidated = false;
     bool consumed = false;
@@ -166,8 +185,11 @@ class PeekIntentTracker {
     return latest;
   }
 
-  void InvalidatePresses() {
+  void InvalidatePresses(int64_t at_us) {
     for (Press& press : presses_) {
+      if (press.used && press.invalidated_at_us == 0 && at_us > 0) {
+        press.invalidated_at_us = at_us;
+      }
       press.invalidated = true;
     }
   }
