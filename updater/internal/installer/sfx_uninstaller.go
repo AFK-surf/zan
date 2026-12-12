@@ -79,6 +79,13 @@ func payloadUninstaller(exePath string, tr Trailer, stageDir string) (bool, erro
 	})
 }
 
+// PayloadUninstaller is payloadUninstaller for an installer that lays the
+// payload out itself: true means stageDir's root Uninstall.exe is the one to
+// install, false that the stub [0..UIOffset] of exePath is.
+func PayloadUninstaller(exePath string, tr Trailer, stageDir string) (bool, error) {
+	return payloadUninstaller(exePath, tr, stageDir)
+}
+
 // checkStubIntact is the last check before an unsigned installer's stub is cut
 // out as Uninstall.exe: a CheckSum, the one other header field that describes
 // the whole file, must be unset (as the Go linker leaves it) or that of the

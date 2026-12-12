@@ -665,7 +665,7 @@ function fakeSfxTools(events, { failVerify = false } = {}) {
   const credentialsInEnv = () => CREDENTIAL_ENV_KEYS.some((key) => process.env[key] !== undefined);
   return {
     buildWinGoExe: (opts) => {
-      events.push({ step: "build-stub", pkg: opts.pkg, filename: opts.filename, credentialsInEnv: credentialsInEnv() });
+      events.push({ step: "build-stub", pkg: opts.pkg, filename: opts.filename, ldflags: opts.ldflags, credentialsInEnv: credentialsInEnv() });
       writePe(opts.out);
     },
     execFileSync: (cmd, args, opts = {}) => {
@@ -760,6 +760,23 @@ test("packWinSfx without a signer runs the packer exactly as before signing exis
     const noUi = [];
     await packWinSfx({ src: tmp, version: "1.2.3", outPath, tools: fakeSfxTools(noUi) });
     assert.deepEqual(noUi[2].args, ["--stub", noUi[2].stub, "--src", tmp, "--version", "1.2.3", "--out", outPath]);
+  })));
+
+test("packWinSfx links the machine-scope stub only when asked, for the installer and its Uninstall.exe alike", () =>
+  withoutCredentialEnv(() => withTmp(async (tmp) => {
+    const outPath = path.join(tmp, "Zan-Setup.exe");
+    const user = [];
+    await packWinSfx({ src: tmp, version: "1.2.3", outPath, tools: fakeSfxTools(user) });
+    assert.equal(user[0].ldflags, "-H=windowsgui -s -w");
+    const machine = [];
+    const { signer } = makeSigner(fakeTools());
+    await packWinSfx({ src: tmp, version: "1.2.3", outPath, scope: "machine", signer, tools: fakeSfxTools(machine) });
+    assert.equal(machine[0].ldflags, "-H=windowsgui -s -w -X main.installScope=machine");
+    const pack = machine.find((e) => e.step === "pack");
+    assert.equal(pack.uninstallerIsTheStub, true, "the signed Uninstall.exe is the machine-scope stub");
+    const none = [];
+    await assert.rejects(packWinSfx({ src: tmp, version: "1.2.3", outPath, scope: "global", tools: fakeSfxTools(none) }), /unknown installer scope/);
+    assert.deepEqual(none, []);
   })));
 
 test("packWinSfx leaves no installer behind when signing it or reading it back fails", () =>

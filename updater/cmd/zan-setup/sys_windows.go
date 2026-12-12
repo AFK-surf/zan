@@ -75,7 +75,7 @@ func cleanupLegacyFlatInstall(instDir string) {
 
 func grantAppContainerACL(appDir string) error {
 	cmd := exec.Command(
-		"icacls",
+		filepath.Join(systemDir(), "icacls.exe"),
 		appDir,
 		"/grant", "*S-1-15-2-1:(OI)(CI)(RX)",
 		"/grant", "*S-1-15-2-2:(OI)(CI)(RX)",
@@ -136,46 +136,53 @@ func removeShortcuts() {
 	_ = os.Remove(smDir)
 }
 
-type winRegBackend struct{}
-
-func (winRegBackend) readSZ(subkey, name string) (string, bool) {
-	return regReadSZ(hkeyCurrentUser, subkey, name)
+// winRegBackend is regBackend on one registry root: HKCU for the per-user
+// layout, HKLM (64-bit view, as this is a 64-bit process) for the machine one.
+type winRegBackend struct {
+	root      uintptr
+	shortcuts func()
 }
 
-func (winRegBackend) writeSZ(subkey, name, val string) error {
-	return regWriteSZ(hkeyCurrentUser, subkey, name, val)
+var userRegBackend = winRegBackend{root: hkeyCurrentUser, shortcuts: removeShortcuts}
+
+func (b winRegBackend) readSZ(subkey, name string) (string, bool) {
+	return regReadSZ(b.root, subkey, name)
 }
 
-func (winRegBackend) readDWORD(subkey, name string) (uint32, bool) {
-	return regReadDWORD(hkeyCurrentUser, subkey, name)
+func (b winRegBackend) writeSZ(subkey, name, val string) error {
+	return regWriteSZ(b.root, subkey, name, val)
 }
 
-func (winRegBackend) writeDWORD(subkey, name string, val uint32) error {
-	return regWriteDWORD(hkeyCurrentUser, subkey, name, val)
+func (b winRegBackend) readDWORD(subkey, name string) (uint32, bool) {
+	return regReadDWORD(b.root, subkey, name)
 }
 
-func (winRegBackend) deleteValue(subkey, name string) error {
-	return regDeleteValueAllowMissing(hkeyCurrentUser, subkey, name)
+func (b winRegBackend) writeDWORD(subkey, name string, val uint32) error {
+	return regWriteDWORD(b.root, subkey, name, val)
 }
 
-func (winRegBackend) deleteTree(subkey string) error {
-	return regDeleteTreeAllowMissing(hkeyCurrentUser, subkey)
+func (b winRegBackend) deleteValue(subkey, name string) error {
+	return regDeleteValueAllowMissing(b.root, subkey, name)
+}
+
+func (b winRegBackend) deleteTree(subkey string) error {
+	return regDeleteTreeAllowMissing(b.root, subkey)
 }
 
 func (winRegBackend) notifyShell() {
 	procSHChangeNotify.Call(shcneAssocChg, 0, 0, 0)
 }
 
-func (winRegBackend) removeShortcuts() {
-	removeShortcuts()
+func (b winRegBackend) removeShortcuts() {
+	b.shortcuts()
 }
 
 func registerWindowsShellIntegration(instDir, version string, desktopShortcut bool) error {
-	return applyShellIntegration(winRegBackend{}, instDir, version, calcDirSizeKB(instDir), desktopShortcut, createShortcuts)
+	return applyShellIntegration(userRegBackend, instDir, version, "--uninstall", calcDirSizeKB(instDir), desktopShortcut, createShortcuts)
 }
 
 func unregisterWindowsShellIntegration(instDir string) error {
-	return removeShellRegistration(winRegBackend{}, instDir)
+	return removeShellRegistration(userRegBackend, instDir)
 }
 
 func launchInstalledZan(instDir string) {
@@ -195,15 +202,22 @@ func scheduleSelfDelete(exePath, instDir string) {
 	exePtr, _ := syscall.UTF16PtrFromString(exePath)
 	_, _, _ = procMoveFileExW.Call(uintptr(unsafe.Pointer(exePtr)), 0, movefileDelayReboot)
 
-	ps := fmt.Sprintf(`Start-Sleep -Milliseconds 700
-Remove-Item -LiteralPath %s -Force -ErrorAction SilentlyContinue
-if (Test-Path -LiteralPath %s) {
-  $items = @(Get-ChildItem -LiteralPath %s -Force -ErrorAction SilentlyContinue)
-  if ($items.Count -eq 0) {
-    Remove-Item -LiteralPath %s -Force -ErrorAction SilentlyContinue
+	// Retried for a while: an unelevated parent that started this copy through
+	// UAC can still hold the image or the directory for a moment after we exit.
+	ps := fmt.Sprintf(`for ($i = 0; $i -lt 40; $i++) {
+  Start-Sleep -Milliseconds 500
+  Remove-Item -LiteralPath %s -Force -ErrorAction SilentlyContinue
+  if (Test-Path -LiteralPath %s) {
+    $items = @(Get-ChildItem -LiteralPath %s -Force -ErrorAction SilentlyContinue)
+    if ($items.Count -eq 0) {
+      Remove-Item -LiteralPath %s -Force -ErrorAction SilentlyContinue
+    }
   }
+  $kept = (Test-Path -LiteralPath %s) -and @(Get-ChildItem -LiteralPath %s -Force -ErrorAction SilentlyContinue).Count -gt 0
+  if (-not (Test-Path -LiteralPath %s) -and ($kept -or -not (Test-Path -LiteralPath %s))) { break }
 }`,
 		psQuote(exePath), psQuote(instDir), psQuote(instDir), psQuote(instDir),
+		psQuote(instDir), psQuote(instDir), psQuote(exePath), psQuote(instDir),
 	)
 	cmd := exec.Command("powershell.exe", "-NoProfile", "-WindowStyle", "Hidden", "-EncodedCommand", encodePowerShellUTF16(ps))
 	cmd.SysProcAttr = &syscall.SysProcAttr{CreationFlags: createNoWindow}

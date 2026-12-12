@@ -2,6 +2,10 @@
 # Covers: /D= rejection, reparse/ACL/unowned pre-existing dir rejection, clean PF64 install,
 # real standard-user write/rename/delete denial, standard-user launch + Profile preservation,
 # running-browser upgrade rejection, clean upgrade, 3 swap crash-point recoveries, and uninstall.
+# -Format sfx runs the same suite against the machine-scope ZANSFX02 installer (zan-setup linked
+# with -X main.installScope=machine), plus NSIS <-> SFX upgrades both ways and an Authenticode-signed
+# (self-signed, signtool) SFX install, upgrade and uninstall.
+param([ValidateSet("nsis", "sfx")][string]$Format = "nsis")
 $ErrorActionPreference = "Stop"
 
 $repoRoot = (Resolve-Path (Join-Path $PSScriptRoot "..\..")).Path
@@ -118,7 +122,7 @@ func main() {
     Pop-Location
   }
 
-  function Build-NsisSetup([string]$ver, [string]$lBin = "", [string]$uBin = "", [string]$suffix = "") {
+  function New-Stage([string]$ver, [string]$lBin = "", [string]$uBin = "", [string]$suffix = "") {
     if (-not $lBin) { $lBin = $launcherBin }
     if (-not $uBin) { $uBin = $updaterBin }
     $stage = Join-Path $work "stage-$ver$suffix"
@@ -128,6 +132,11 @@ func main() {
     Copy-Item $uBin (Join-Path $stage "zan-updater.exe")
     Copy-Item (Join-Path $repoRoot "scripts\release\zan.ico") (Join-Path $stage "zan.ico")
     Set-Content -Path (Join-Path $stage "zan-version.json") -Value "{`"version`":`"$ver`",`"platform`":`"win32-x64`"}" -Encoding UTF8
+    return $stage
+  }
+
+  function Build-NsisSetup([string]$ver, [string]$lBin = "", [string]$uBin = "", [string]$suffix = "") {
+    $stage = New-Stage $ver $lBin $uBin $suffix
     $outExe = Join-Path $work "Zan-Setup-$ver$suffix-win32-x64.exe"
     $nsi = Join-Path $repoRoot "scripts\release\zan-installer.nsi"
     & makensis.exe "/DVERSION=$ver" "/DVERSION_NUM=$ver.0" "/DSTAGEDIR=$stage" "/DOUTFILE=$outExe" $nsi | Out-Host
@@ -135,8 +144,22 @@ func main() {
     return $outExe
   }
 
-  $setup46 = Build-NsisSetup "0.4.6"
-  $setup47 = Build-NsisSetup "0.4.7"
+  # The release packaging path (package-win-sfx.mjs), unsigned, without the embedded UI: /S never starts it.
+  function Build-SfxSetup([string]$ver, [string]$lBin = "", [string]$uBin = "", [string]$suffix = "") {
+    $stage = New-Stage $ver $lBin $uBin $suffix
+    $outExe = Join-Path $work "Zan-Setup-$ver$suffix-sfx-win32-x64.exe"
+    & node (Join-Path $repoRoot "scripts\release\package-win-sfx.mjs") --src $stage --version $ver --out $outExe --scope machine --skip-signing | Out-Host
+    Assert-Eq $LASTEXITCODE 0 "package-win-sfx.mjs --scope machine $ver$suffix"
+    return $outExe
+  }
+
+  function Build-Setup([string]$ver, [string]$lBin = "", [string]$uBin = "", [string]$suffix = "") {
+    if ($Format -eq "sfx") { return Build-SfxSetup $ver $lBin $uBin $suffix }
+    return Build-NsisSetup $ver $lBin $uBin $suffix
+  }
+
+  $setup46 = Build-Setup "0.4.6"
+  $setup47 = Build-Setup "0.4.7"
 
   # T1: Reject custom /D= root
   $customDir = Join-Path $work "CustomRoot"
@@ -476,7 +499,7 @@ if (-not (Test-Path `$probePath)) { throw "Standard-user chrome-probe.json not w
       Assert-Eq $LASTEXITCODE 0 "go build zan-launcher e2e $v"
       & go build -trimpath -tags zan_test_keys -ldflags "-s -w -buildid=zan-e2e-$v" -o $uV ./cmd/zan-updater
       Assert-Eq $LASTEXITCODE 0 "go build zan-updater e2e $v"
-      $e2eSetups[$v] = Build-NsisSetup $v $lV $uV "-e2e"
+      $e2eSetups[$v] = Build-Setup $v $lV $uV "-e2e"
     }
   } finally {
     Pop-Location
@@ -733,10 +756,107 @@ Set-Content -Path '$t13Out' -Value 'PASS_T13_ALL' -Encoding UTF8
   while ((Test-Path $installDir) -and (Get-Date) -lt $deadline) { Start-Sleep -Milliseconds 250 }
   Assert-True (-not (Test-Path $installDir)) "T13: final cleanup uninstall"
   Write-Host "PASS T13: unprivileged PF64 ZanLauncher.exe legacy per-user cleanup (a/b/c/d/e) verified under disposable standard user"
+
+  if ($Format -eq "sfx") {
+    function Uninstall-AndWait([string]$what) {
+      $p = Start-Process -FilePath (Join-Path $installDir "Uninstall.exe") -ArgumentList "/S" -Wait -PassThru -NoNewWindow
+      Assert-Eq $p.ExitCode 0 "${what}: uninstall exit code"
+      $deadline = (Get-Date).AddSeconds(30)
+      while ((Test-Path $installDir) -and (Get-Date) -lt $deadline) { Start-Sleep -Milliseconds 250 }
+      Assert-True (-not (Test-Path $installDir)) "${what}: $installDir must be removed"
+      Assert-True (-not (Test-Path $uninstKey)) "${what}: HKLM Uninstall key must be removed"
+      Assert-True (-not (Test-Path $smLnk)) "${what}: Start Menu shortcut must be removed"
+      Assert-True (-not (Test-Path $deskLnk)) "${what}: Desktop shortcut must be removed"
+    }
+    $quotedUninst = '"' + (Join-Path $installDir "Uninstall.exe") + '"'
+
+    # T15a: an install zan-installer.nsi made is upgraded in place by the SFX, then removed by the SFX Uninstall.exe
+    $nsis46 = Build-NsisSetup "0.4.6" "" "" "-nsis"
+    Assert-Eq (Invoke-Setup $nsis46 "/S") 0 "T15a: NSIS 0.4.6 install"
+    $nsisUninstHash = (Get-FileHash (Join-Path $installDir "Uninstall.exe")).Hash
+    Assert-Eq (Invoke-Setup $setup47 "/S") 0 "T15a: SFX 0.4.7 over NSIS 0.4.6"
+    Assert-Eq ((Get-Content (Join-Path $installDir "Application\zan-version.json") -Raw | ConvertFrom-Json).version) "0.4.7" "T15a: version"
+    Assert-Eq ([IO.File]::ReadAllText((Join-Path $installDir ".zan-installed"))) "zan=0.4.7`r`nlayout=machine-application-v1`r`n" "T15a: marker"
+    Assert-Eq (Get-ItemPropertyValue $uninstKey "DisplayVersion") "0.4.7" "T15a: HKLM DisplayVersion"
+    Assert-Eq (Get-ItemPropertyValue $uninstKey "UninstallString") $quotedUninst "T15a: HKLM UninstallString as NSIS writes it"
+    Assert-Eq (Get-ItemPropertyValue $uninstKey "QuietUninstallString") "$quotedUninst /S" "T15a: HKLM QuietUninstallString as NSIS writes it"
+    Assert-True ((Get-FileHash (Join-Path $installDir "Uninstall.exe")).Hash -ne $nsisUninstHash) "T15a: Uninstall.exe must be the SFX one"
+    Assert-Eq ($wsh.CreateShortcut($smLnk).TargetPath) (Join-Path $installDir "ZanLauncher.exe") "T15a: Start Menu shortcut target"
+    Assert-Eq ($wsh.CreateShortcut($deskLnk).TargetPath) (Join-Path $installDir "ZanLauncher.exe") "T15a: Desktop shortcut target"
+    Uninstall-AndWait "T15a"
+    Write-Host "PASS T15a: NSIS 0.4.6 -> SFX 0.4.7 in-place upgrade and SFX uninstall"
+
+    # T15b: going back to an NSIS build over an SFX install keeps working
+    $nsis47 = Build-NsisSetup "0.4.7" "" "" "-nsis"
+    Assert-Eq (Invoke-Setup $setup46 "/S") 0 "T15b: SFX 0.4.6 install"
+    Assert-Eq (Invoke-Setup $nsis47 "/S") 0 "T15b: NSIS 0.4.7 over SFX 0.4.6"
+    Assert-Eq ((Get-Content (Join-Path $installDir "Application\zan-version.json") -Raw | ConvertFrom-Json).version) "0.4.7" "T15b: version"
+    Uninstall-AndWait "T15b"
+    Write-Host "PASS T15b: SFX 0.4.6 -> NSIS 0.4.7 in-place upgrade and NSIS uninstall"
+
+    # T15c: the SFX takes the installer mutex zan-installer.nsi takes
+    $mutex = New-Object System.Threading.Mutex($true, "Global\ZanMachineInstallerLock")
+    try {
+      Assert-Eq (Invoke-Setup $setup46 "/S") 4 "T15c: setup while another installer holds the mutex"
+      Assert-True (-not (Test-Path $installDir)) "T15c: refused setup must not create $installDir"
+    } finally {
+      $mutex.ReleaseMutex()
+      $mutex.Dispose()
+    }
+    Write-Host "PASS T15c: concurrent installer refused with rc=4"
+
+    # T14: Authenticode-signed SFX (self-signed certificate, signtool): the installer reads its payload back
+    # behind the certificate table and installs the separately signed Uninstall.exe it carries.
+    $signCert = New-SelfSignedCertificate -Type CodeSigningCert -Subject "CN=Zan CI Test Signing" -CertStoreLocation Cert:\CurrentUser\My -NotAfter (Get-Date).AddDays(1)
+    $signtool = Get-ChildItem "${env:ProgramFiles(x86)}\Windows Kits\10\bin\*\x64\signtool.exe" | Sort-Object FullName | Select-Object -Last 1
+    Assert-True ($null -ne $signtool) "T14: signtool.exe not found"
+    function Invoke-SignTool([string]$file) {
+      & $signtool.FullName sign /fd SHA256 /sha1 $signCert.Thumbprint $file | Out-Host
+      Assert-Eq $LASTEXITCODE 0 "T14: signtool sign $file"
+    }
+    $machineStub = Join-Path $work "zan-setup-machine.exe"
+    $packBin = Join-Path $work "zan-setup-pack.exe"
+    Push-Location $updaterDir
+    try {
+      & go build -trimpath -ldflags "-H=windowsgui -s -w -X main.installScope=machine" -o $machineStub ./cmd/zan-setup
+      Assert-Eq $LASTEXITCODE 0 "T14: go build machine-scope zan-setup"
+      & go build -trimpath -o $packBin ./cmd/zan-setup-pack
+      Assert-Eq $LASTEXITCODE 0 "T14: go build zan-setup-pack"
+    } finally {
+      Pop-Location
+    }
+    function Build-SignedSfxSetup([string]$ver) {
+      $stage = New-Stage $ver "" "" "-signed"
+      $uninst = Join-Path $work "Uninstall-$ver.exe"
+      Copy-Item $machineStub $uninst
+      Invoke-SignTool $uninst
+      $outExe = Join-Path $work "Zan-Setup-$ver-signed-win32-x64.exe"
+      & $packBin --stub $machineStub --src $stage --version $ver --out $outExe --uninstaller $uninst | Out-Host
+      Assert-Eq $LASTEXITCODE 0 "T14: pack signed $ver"
+      Invoke-SignTool $outExe
+      & $packBin --verify $outExe --version $ver --require-signature | Out-Host
+      Assert-Eq $LASTEXITCODE 0 "T14: verify signed $ver"
+      return $outExe
+    }
+    $signed47 = Build-SignedSfxSetup "0.4.7"
+    $signed48 = Build-SignedSfxSetup "0.4.8"
+    foreach ($step in @(@{ Exe = $signed47; Ver = "0.4.7" }, @{ Exe = $signed48; Ver = "0.4.8" })) {
+      Assert-Eq (Get-AuthenticodeSignature $step.Exe).SignerCertificate.Thumbprint $signCert.Thumbprint "T14: $($step.Ver) installer signer"
+      Assert-Eq (Invoke-Setup $step.Exe "/S") 0 "T14: signed $($step.Ver) install"
+      Assert-Eq ((Get-Content (Join-Path $installDir "Application\zan-version.json") -Raw | ConvertFrom-Json).version) $step.Ver "T14: version $($step.Ver)"
+      Assert-Eq (Get-AuthenticodeSignature (Join-Path $installDir "Uninstall.exe")).SignerCertificate.Thumbprint $signCert.Thumbprint "T14: installed Uninstall.exe signer ($($step.Ver))"
+      Assert-True (-not (Test-Path (Join-Path $installDir "Application\Uninstall.exe"))) "T14: Uninstall.exe must not stay in Application ($($step.Ver))"
+    }
+    Uninstall-AndWait "T14"
+    Write-Host "PASS T14: self-signed (signtool) SFX install 0.4.7 -> upgrade 0.4.8 -> signed Uninstall.exe removal"
+  }
   Write-Host "ALL_PF64_MACHINE_INSTALLER_TESTS_PASSED"
 } finally {
   if ($heldProc -and -not $heldProc.HasExited) {
     Stop-Process -Id $heldProc.Id -Force -ErrorAction SilentlyContinue
+  }
+  if ($signCert) {
+    Remove-Item -LiteralPath "Cert:\CurrentUser\My\$($signCert.Thumbprint)" -ErrorAction SilentlyContinue
   }
   Remove-IfExists $installDir
   $progDataCleanup = Join-Path ([Environment]::GetFolderPath([Environment+SpecialFolder]::CommonApplicationData)) "Zan"

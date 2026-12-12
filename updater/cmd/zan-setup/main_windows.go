@@ -66,6 +66,21 @@ func defaultApplyLockPath() string {
 	return state.NewPaths(filepath.Join(local, "Zan", "User Data")).ApplyLockFile
 }
 
+// watchPipeCancel closes the returned channel when the interface writes CANCEL.
+func watchPipeCancel() <-chan struct{} {
+	cancelCh := make(chan struct{})
+	go func() {
+		sc := bufio.NewScanner(os.Stdin)
+		for sc.Scan() {
+			if strings.TrimSpace(sc.Text()) == "CANCEL" {
+				close(cancelCh)
+				return
+			}
+		}
+	}()
+	return cancelCh
+}
+
 func runInstall(exePath string, opts setupOptions, pipeMode bool) error {
 	tr, err := installer.ReadTrailer(exePath)
 	if err != nil {
@@ -86,17 +101,9 @@ func runInstall(exePath string, opts setupOptions, pipeMode bool) error {
 	}
 
 	sharedLockPath := defaultApplyLockPath()
-	cancelCh := make(chan struct{})
+	cancelCh := make(<-chan struct{})
 	if pipeMode {
-		go func() {
-			sc := bufio.NewScanner(os.Stdin)
-			for sc.Scan() {
-				if strings.TrimSpace(sc.Text()) == "CANCEL" {
-					close(cancelCh)
-					return
-				}
-			}
-		}()
+		cancelCh = watchPipeCancel()
 	}
 
 	hooks := &installer.InstallHooks{
@@ -206,6 +213,10 @@ func main() {
 	// If invoked as Uninstall.exe without explicit flags, default to uninstall.
 	if !opts.Uninstall && !opts.InstallPipe && strings.EqualFold(filepath.Base(exePath), "Uninstall.exe") {
 		opts.Uninstall = true
+	}
+
+	if machineScope() {
+		os.Exit(runMachine(exePath, opts))
 	}
 
 	if opts.Uninstall {

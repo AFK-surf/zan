@@ -88,14 +88,14 @@ func TestApplyShellIntegrationInPlaceUpgradeRollbackPreservesOldVersion(t *testi
 	b := newFakeRegBackend()
 	instDir := `C:\Users\lin\AppData\Local\Zan`
 	noopShortcuts := func(string, bool) error { return nil }
-	if err := applyShellIntegration(b, instDir, "0.3.4", 120000, true, noopShortcuts); err != nil {
+	if err := applyShellIntegration(b, instDir, "0.3.4", "--uninstall", 120000, true, noopShortcuts); err != nil {
 		t.Fatalf("initial 0.3.4 registration failed: %v", err)
 	}
 
 	// 1. Mid-HKCU-write failure during 0.3.4 -> 0.3.5 in-place upgrade.
 	b.failWriteSubkey = shellClientKey + `\Capabilities`
 	b.failWriteName = "ApplicationName"
-	if err := applyShellIntegration(b, instDir, "0.3.5", 130000, true, noopShortcuts); err == nil {
+	if err := applyShellIntegration(b, instDir, "0.3.5", "--uninstall", 130000, true, noopShortcuts); err == nil {
 		t.Fatalf("expected injected registration failure")
 	}
 	b.failWriteSubkey = ""
@@ -107,7 +107,7 @@ func TestApplyShellIntegrationInPlaceUpgradeRollbackPreservesOldVersion(t *testi
 	// 2. Cross-step failure: ALL HKCU writes succeed for 0.3.5, then shortcut
 	// creation fails -> HKCU MUST STILL roll back to 0.3.4 and NOT delete existing shortcuts!
 	failShortcuts := func(string, bool) error { return errors.New("injected shortcut creation failure") }
-	if err := applyShellIntegration(b, instDir, "0.3.5", 130000, true, failShortcuts); err == nil {
+	if err := applyShellIntegration(b, instDir, "0.3.5", "--uninstall", 130000, true, failShortcuts); err == nil {
 		t.Fatalf("expected injected shortcut failure")
 	}
 	if ver, ok := b.readSZ(shellUninstallKey, "DisplayVersion"); !ok || ver != "0.3.4" {
@@ -127,7 +127,7 @@ func TestApplyShellIntegrationInPlaceUpgradeRollbackPreservesOldVersion(t *testi
 func TestRemoveShellRegistrationRetryCleansLeftoverKeysAfterPartialFailure(t *testing.T) {
 	b := newFakeRegBackend()
 	instDir := `C:\Users\lin\AppData\Local\Zan`
-	if err := applyShellIntegration(b, instDir, "0.3.4", 120000, true, nil); err != nil {
+	if err := applyShellIntegration(b, instDir, "0.3.4", "--uninstall", 120000, true, nil); err != nil {
 		t.Fatalf("registration failed: %v", err)
 	}
 
@@ -200,13 +200,13 @@ func TestCrossDirectoryUpgradePartialShortcutWriteRollsBackToPreviousTarget(t *t
 	}
 
 	// 1. Install 0.3.4 to dir A (without desktop shortcut so dir B creates a new one).
-	if err := applyShellIntegration(b, dirA, "0.3.4", 120000, false, makeShortcuts(-1)); err != nil {
+	if err := applyShellIntegration(b, dirA, "0.3.4", "--uninstall", 120000, false, makeShortcuts(-1)); err != nil {
 		t.Fatalf("initial 0.3.4 install to dir A failed: %v", err)
 	}
 
 	// 2. Install 0.3.5 to dir B: first shortcut (smMain) is ALREADY overwritten
 	// to dirB\ZanLauncher.exe, then second shortcut (smUninst) fails!
-	if err := applyShellIntegration(b, dirB, "0.3.5", 130000, true, makeShortcuts(1)); err == nil {
+	if err := applyShellIntegration(b, dirB, "0.3.5", "--uninstall", 130000, true, makeShortcuts(1)); err == nil {
 		t.Fatalf("expected injected partial shortcut failure")
 	}
 
@@ -241,7 +241,7 @@ func TestFreshRegistrationFailureDoesNotDeleteUntouchedShortcutsOrUnreadableFile
 	b.failWriteSubkey = shellUninstallKey
 	b.failWriteName = "DisplayName"
 	shortcutCalled := false
-	err := applyShellIntegration(b, `C:\Zan`, "0.3.5", 120000, false, func(string, bool) error {
+	err := applyShellIntegration(b, `C:\Zan`, "0.3.5", "--uninstall", 120000, false, func(string, bool) error {
 		shortcutCalled = true
 		return nil
 	})
