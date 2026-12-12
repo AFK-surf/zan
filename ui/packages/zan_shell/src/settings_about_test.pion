@@ -449,3 +449,116 @@ test "Settings opened directly at About aligns the sidebar selected capsule with
     }
   })
 }
+
+fn assert_word_unclipped(t : ui::Tester, needle : String, tag : String) -> (Double, Double, Double, Double) {
+  for wd in t.drawn_words_found() {
+    let (d, _, _, txt, _) = wd
+    if txt == needle {
+      let (ink_w, _) = ui::host_words_measure(txt, d.words_look, -1.0, 1.0)
+      debug_assert(
+        d.w + 0.5 >= ink_w,
+        "\{tag}: '\{needle}' truncated (allotted=\{d.w}, ink_w=\{ink_w})",
+      )
+      return (d.x, d.y, d.w, d.h)
+    }
+  }
+  panic("\{tag}: expected drawn word '\{needle}'")
+}
+
+fn rects_overlap(a : (Double, Double, Double, Double), b : (Double, Double, Double, Double)) -> Bool {
+  a.0 < b.0 + b.2 - 0.5 && b.0 < a.0 + a.2 - 0.5 && a.1 < b.1 + b.3 - 0.5 && b.1 < a.1 + a.3 - 0.5
+}
+
+test "Settings About narrow 320pt/360pt/640pt: Updates, Local diagnostics, and Release Notes stay unclipped with 0.0pt License shift and zero contrast faults (Light+Dark)" {
+  with_zan_test_globals(fn() {
+    let mut id = 18900
+    for dark in [false, true] {
+      let theme_tag = if dark { "dark" } else { "light" }
+      for w in [320.0, 360.0, 640.0] {
+        id += 1
+        let store = SidebarStore::new(id, fn(_, _) { () }, fn(_, _, _, _) { () })
+        let t = ui::Tester::tree(
+          fn(root : view::View) -> Unit { build_overlay_view(root, store) },
+          w=w,
+          h=800.0,
+          dark=dark,
+          theme=lg::ui_theme,
+        )
+        t.draw()
+        let mut base_lic_y = -1.0
+        for st_name in ["up-to-date", "checking", "downloading", "installing", "ready", "error", "unsupported"] {
+          let tag = "\{theme_tag} w=\{w} state=\{st_name}"
+          let avail = if st_name == "ready" || st_name == "downloading" || st_name == "installing" { "0.4.10" } else { "" }
+          let dl = if st_name == "downloading" { 8400000 } else if st_name == "ready" { 18193000 } else { 0 }
+          let total = if st_name == "downloading" { 20000000 } else if st_name == "ready" { 220030000 } else { 0 }
+          let msg = if st_name == "error" { "Couldn't check for updates." } else { "" }
+          store.apply_snapshot(parse_snapshot_json(
+            "{\"windowId\":\"w-narrow\",\"darkMode\":\{dark},\"activeProfileId\":\"A\",\"activeSpaceId\":\"spA\",\"activeTabId\":1,\"activeUrl\":\"https://docs.example/\",\"sidebarWidth\":230,\"spaces\":[{\"id\":\"spA\",\"name\":\"Work\",\"profileId\":\"A\"}],\"tabs\":[{\"id\":1,\"title\":\"Docs\",\"url\":\"https://docs.example/\",\"spaceId\":\"spA\"}],\"updateStatus\":{\"state\":\"\{st_name}\",\"currentVersion\":\"0.4.9\",\"chromiumVersion\":\"160.0.8195.19\",\"availableVersion\":\"\{avail}\",\"layer\":\"delta\",\"downloadedBytes\":\{dl},\"fullArchiveBytes\":\{total},\"savingsPercent\":92,\"checkedAt\":\"2026-12-12T06:00:00Z\",\"message\":\"\{msg}\"},\"overlay\":{\"open\":true,\"seq\":1,\"intent\":\"settings\",\"scope\":\"about\",\"initialQuery\":\"\"}}",
+          ))
+          t.run_for(300.0)
+          t.draw()
+          let upd_r = assert_word_unclipped(t, "Updates", tag)
+          let diag_r = assert_word_unclipped(t, "Local diagnostics", tag)
+          let diag_btn_r = assert_word_unclipped(t, "Preview export", tag)
+          debug_assert(!rects_overlap(diag_r, diag_btn_r), "\{tag}: Local diagnostics label and button overlap")
+          let rn_r = assert_word_unclipped(t, "Release Notes", tag)
+          let rn_btn_r = assert_word_unclipped(t, "What's New", tag)
+          debug_assert(!rects_overlap(rn_r, rn_btn_r), "\{tag}: Release Notes label and button overlap")
+          if st_name == "up-to-date" {
+            let btn_r = assert_word_unclipped(t, "Check", tag)
+            debug_assert(!rects_overlap(upd_r, btn_r), "\{tag}: Updates label and Check button overlap")
+          } else if st_name == "ready" {
+            let btn_r = assert_word_unclipped(t, "Restart to Update", tag)
+            debug_assert(!rects_overlap(upd_r, btn_r), "\{tag}: Updates label and Restart button overlap")
+          } else if st_name == "error" {
+            let btn_r = assert_word_unclipped(t, "Retry", tag)
+            debug_assert(!rects_overlap(upd_r, btn_r), "\{tag}: Updates label and Retry button overlap")
+          }
+          let (_, lic_y, _, _) = assert_word_unclipped(t, "License", tag)
+          if base_lic_y < 0.0 {
+            base_lic_y = lic_y
+          }
+          debug_assert(
+            lic_y == base_lic_y,
+            "\{tag}: License row shifted vertically (\{lic_y} vs \{base_lic_y})",
+          )
+          if st_name == "up-to-date" || st_name == "ready" || st_name == "error" {
+            lg::assert_apple_ui(t, label="zan-settings-narrow-" + tag, allow_large_overlay=true)
+          }
+        }
+        t.dispose()
+      }
+
+      // All 4 Local diagnostics phases (idle / preparing / ready / saving) at 320pt, 360pt, 640pt:
+      for w in [320.0, 360.0, 640.0] {
+        id += 1
+        let store = SidebarStore::new(id, fn(_, _) { () }, fn(_, _, _, _) { () })
+        let phase = signals::signal(-2)
+        let t = ui::Tester::tree(
+          fn(root : view::View) -> Unit {
+            lg::provide_dark_by(root, fn() { Some(dark) })
+            let _ = root.box(fn(card : view::View) -> Unit {
+              let h_pad = if w < 420.0 { 20.0 } else { 28.0 }
+              let _ = card.padding(view::Live::Is((h_pad, 16.0, h_pad, 16.0)))
+              build_diagnostics_row_with(card, store, phase)
+            })
+          },
+          w=w,
+          h=160.0,
+          dark=dark,
+          theme=lg::ui_theme,
+        )
+        for pair in [(-2, "Preview export"), (0, "Preparing…"), (1, "Save file…"), (2, "Saving…")] {
+          let (p, expected_btn) = pair
+          let tag = "\{theme_tag} diag w=\{w} phase=\{p}"
+          phase.set(p)
+          t.draw()
+          let lbl_r = assert_word_unclipped(t, "Local diagnostics", tag)
+          let btn_r = assert_word_unclipped(t, expected_btn, tag)
+          debug_assert(!rects_overlap(lbl_r, btn_r), "\{tag}: Local diagnostics label and button overlap")
+        }
+        t.dispose()
+      }
+    }
+  })
+}

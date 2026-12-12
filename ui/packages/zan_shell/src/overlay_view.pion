@@ -2174,7 +2174,8 @@ fn build_zan_settings_extra_about(parent : view::View, store : SidebarStore, q :
             .lines_up(view::Live::Is(Some(view::Along::Middle)))
             .height(view::Live::Is(Some(32.0)))
             .gap(view::Live::Is(8.0))
-            .rigid()
+            .shrink(view::Live::Is(1.0))
+            .min_width(view::Live::Is(Some(0.0)))
             ctrl.show(
               fn() { store.update_status.get().state == "downloading" && store.update_status.get().total_bytes > 0L },
               at_once=true,
@@ -2187,6 +2188,7 @@ fn build_zan_settings_extra_about(parent : view::View, store : SidebarStore, q :
               },
             )
             ctrl.show(fn() { store.update_status.get().state != "ready" }, at_once=true, fn(st_wrap : view::View) -> Unit {
+              let _ = st_wrap.shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
               let _ = <ui::Text
                 in={st_wrap}
                 size={13.0}
@@ -2196,7 +2198,7 @@ fn build_zan_settings_extra_about(parent : view::View, store : SidebarStore, q :
                   if st == "error" { lg::surface_in(st_wrap).warning } else { lg::surface_in(st_wrap).ink_secondary }
                 }
                 text_by=>{status_label()}
-              />
+              />.allow_ellipsis(view::Live::Is(true))
             })
             ctrl.show(fn() { store.update_status.get().state == "ready" }, at_once=true, fn(btn_wrap : view::View) -> Unit {
               let _ = shell_ui::shell_settings_primary(
@@ -2224,6 +2226,7 @@ fn build_zan_settings_extra_about(parent : view::View, store : SidebarStore, q :
           })
         },
         group=1,
+        whole=true,
       )
       shell_ui::shell_settings_rule(g)
       build_diagnostics_row(g, store)
@@ -2244,6 +2247,7 @@ fn build_zan_settings_extra_about(parent : view::View, store : SidebarStore, q :
           )
         },
         group=1,
+        whole=true,
       )
     },
   )

@@ -252,19 +252,64 @@ fn sp_row(
   lead? : (view::View) -> Unit,
   group~ : Int = 0,
   whole~ : Bool = false,
+  stack_by? : () -> Bool,
 ) -> Unit {
-  let _ = parent.box(fn(row : view::View) -> Unit {
-    sp_row_layout(row)
-    match lead {
-      Some(f) => f(row)
-      None =>
-      if icon_name != "" {
-        let _ = sp_filled_tile(row, icon_name, group, size=SP_24)
-      }
+  match stack_by {
+    Some(stacked) => {
+      let _ = parent.box(fn(row : view::View) -> Unit {
+        let _ = row
+          .row(view::Live::By(fn() { !stacked() }))
+          .lines_up(view::Live::By(fn() { if stacked() { None } else { Some(view::Along::Middle) } }))
+          .min_height(view::Live::Is(Some(SP_40 + SP_4)))
+          .padding(view::Live::Is((SP_16, SP_8, SP_16, SP_8)))
+          .gap(view::Live::By(fn() { if stacked() { SP_8 } else { SP_12 } }))
+        let _ = row.box(fn(head : view::View) -> Unit {
+          let _ = head
+            .row(view::Live::Is(true))
+            .lines_up(view::Live::Is(Some(view::Along::Middle)))
+            .gap(view::Live::Is(SP_12))
+            .grow(view::Live::By(fn() { if stacked() { 0.0 } else { 1.0 } }))
+            .basis(view::Live::Is(if whole { None } else { Some(SP_0) }))
+            .min_width(view::Live::Is(Some(SP_0)))
+          if whole {
+            let _ = head.shrink(view::Live::Is(0.0))
+          }
+          match lead {
+            Some(f) => f(head)
+            None =>
+            if icon_name != "" {
+              let _ = sp_filled_tile(head, icon_name, group, size=SP_24)
+            }
+          }
+          sp_row_label(head, fn() { label }, whole=whole)
+        })
+        let _ = row.box(fn(tr_wrap : view::View) -> Unit {
+          let _ = tr_wrap
+            .row(view::Live::Is(true))
+            .lines_up(view::Live::Is(Some(view::Along::Middle)))
+            .padding(view::Live::By(fn() {
+              if stacked() && icon_name != "" { (SP_24 + SP_12, SP_0, SP_0, SP_2) } else { (SP_0, SP_0, SP_0, SP_0) }
+            }))
+            .shrink(view::Live::Is(0.0))
+          trailing(tr_wrap)
+        })
+      })
     }
-    sp_row_label(row, fn() { label }, whole=whole)
-    trailing(row)
-  })
+    None => {
+      let _ = parent.box(fn(row : view::View) -> Unit {
+        sp_row_layout(row)
+        match lead {
+          Some(f) => f(row)
+          None =>
+          if icon_name != "" {
+            let _ = sp_filled_tile(row, icon_name, group, size=SP_24)
+          }
+        }
+        sp_row_label(row, fn() { label }, whole=whole)
+        trailing(row)
+      })
+    }
+  }
 }
 
 fn sp_press_row(
@@ -740,8 +785,9 @@ pub fn shell_settings_row(
   trailing : (view::View) -> Unit,
   group~ : Int = 0,
   whole~ : Bool = false,
+  stack_by? : () -> Bool,
 ) -> Unit {
-  sp_row(parent, icon_name, label, trailing, group=group, whole=whole)
+  sp_row(parent, icon_name, label, trailing, group=group, whole=whole, stack_by?=stack_by)
 }
 
 pub fn shell_settings_press_row(
@@ -1060,7 +1106,10 @@ pub fn build_settings_panel(
               }
 
               let _ = shell_scroll_box(pane, dark_by=props.dark, fn(sc : view::View) -> Unit {
-                let _ = sc.padding(view::Live::Is((SP_20, SP_4, SP_20, SP_24))).gap(view::Live::Is(SP_24))
+                let _ = sc.padding(view::Live::By(fn() {
+                  let h = if live_win_w() < 420.0 { SP_12 } else { SP_20 }
+                  (h, SP_4, h, SP_24)
+                })).gap(view::Live::Is(SP_24))
                 let _ = sc.box(fn(pg : view::View) -> Unit {
                 let _ = pg
                 .gap(view::Live::Is(SP_24))
