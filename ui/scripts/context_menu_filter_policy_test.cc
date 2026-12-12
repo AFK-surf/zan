@@ -35,13 +35,24 @@ bool Collapses(const std::vector<zan::ContextMenuEntry>& in,
 }
 
 void TestHiddenIds() {
-  const int hidden[] = {54034, 50174, 50127, 50124, 50134, 50135, 50234, 50235,
-                        50128, 57309, 50183, 50184, 50240, 35016, 51040,
-                        51041, 51042, 51043, 51044, 51045, 51046, 57315,
-                        35011};
+  const int hidden[] = {54034, 50174, 50127, 50134, 50234, 50235, 50128,
+                        57309, 50183, 50184, 50240, 35016, 51040, 51041,
+                        51042, 51043, 51044, 51045, 51046, 57315, 35011};
   for (int id : hidden) {
     Check(zan::IsGoogleOnlyContextMenuCommand(id), "Google-only id hidden");
   }
+  // Google Lens search entries stay hidden, while non-Google default search
+  // provider entries stay visible.
+  Check(zan::IsGoogleOnlyContextMenuCommand(50174), "Lens region search hidden");
+  Check(zan::IsGoogleOnlyContextMenuCommand(50127), "Lens image search hidden");
+  Check(zan::IsGoogleOnlyContextMenuCommand(50134),
+        "Lens video frame search hidden");
+  Check(!zan::IsGoogleOnlyContextMenuCommand(50191),
+        "Search Web for selection kept");
+  Check(!zan::IsGoogleOnlyContextMenuCommand(50124),
+        "Search Web for image kept");
+  Check(!zan::IsGoogleOnlyContextMenuCommand(50135),
+        "Search Web for video frame kept");
   // Kept entries (values from M160 chrome_command_ids.h).
   Check(!zan::IsGoogleOnlyContextMenuCommand(51034), "QR code kept");
   Check(!zan::IsGoogleOnlyContextMenuCommand(51035), "sharing submenu kept");

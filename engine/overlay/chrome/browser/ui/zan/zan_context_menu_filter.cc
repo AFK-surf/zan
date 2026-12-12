@@ -17,11 +17,7 @@ static_assert(IsGoogleOnlyContextMenuCommand(
 static_assert(IsGoogleOnlyContextMenuCommand(
     IDC_CONTENT_CONTEXT_SEARCHLENSFORIMAGE));
 static_assert(IsGoogleOnlyContextMenuCommand(
-    IDC_CONTENT_CONTEXT_SEARCHWEBFORIMAGE));
-static_assert(IsGoogleOnlyContextMenuCommand(
     IDC_CONTENT_CONTEXT_SEARCHLENSFORVIDEOFRAME));
-static_assert(IsGoogleOnlyContextMenuCommand(
-    IDC_CONTENT_CONTEXT_SEARCHWEBFORVIDEOFRAME));
 static_assert(IsGoogleOnlyContextMenuCommand(IDC_CONTENT_CONTEXT_GLIC));
 static_assert(IsGoogleOnlyContextMenuCommand(
     IDC_CONTENT_CONTEXT_GLIC_SMART_SUGGESTION));
@@ -54,6 +50,10 @@ static_assert(!IsGoogleOnlyContextMenuCommand(
 static_assert(!IsGoogleOnlyContextMenuCommand(IDC_LIVE_CAPTION));
 static_assert(!IsGoogleOnlyContextMenuCommand(
     IDC_CONTENT_CONTEXT_SEARCHWEBFOR));
+static_assert(!IsGoogleOnlyContextMenuCommand(
+    IDC_CONTENT_CONTEXT_SEARCHWEBFORIMAGE));
+static_assert(!IsGoogleOnlyContextMenuCommand(
+    IDC_CONTENT_CONTEXT_SEARCHWEBFORVIDEOFRAME));
 
 namespace {
 
