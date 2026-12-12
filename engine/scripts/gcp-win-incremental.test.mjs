@@ -10,7 +10,10 @@ import {
   INPUT_OBJECTS,
   OUTPUT_OBJECTS,
   PHASES,
-  RESOURCE_NOT_FOUND,
+  resourceNotFound,
+  gcsRead,
+  gcsUpload,
+  overwriteRefused,
   cleanupRun,
   decide,
   gcloudPlan,
@@ -86,7 +89,48 @@ test("cleanup reports deleted only when both deletes succeed or find nothing", (
     f = fake([{ status: 1, stderr }, { status: 1, stderr }]);
     assert.equal(cleanupRun(pin, "r1", f.gcloud).length, 2, stderr);
   }
-  assert.ok(RESOURCE_NOT_FOUND.test(notFound("instances")));
+  assert.ok(resourceNotFound("zan-ci-r1").test(notFound("instances")));
+  assert.ok(!resourceNotFound("zan-ci-r1").test(notFound("instances").replace("zan-ci-r1", "zan-ci-r12")));
+  f = fake([{ status: 1, stderr: notFound("instances").replace("zan-ci-r1", "zan-ci-r2") }, { status: 0 }]);
+  assert.equal(cleanupRun(pin, "r1", f.gcloud).length, 1, "another run's not-found is not this run's");
+});
+
+test("GCS IO needs only objects.create (create-only) and objects.get", async () => {
+  const pin = loadPin();
+  const calls = [];
+  const fetchImpl = async (url, init = {}) => {
+    calls.push({ url, method: init.method ?? "GET", auth: init.headers?.authorization });
+    if (url.includes("missing")) return { ok: false, status: 404, text: async () => "" };
+    if (url.includes("denied")) return { ok: false, status: 403, text: async () => "forbidden" };
+    return { ok: true, status: 200, text: async () => "body" };
+  };
+  const token = async () => "t0k";
+  const file = path.join(os.tmpdir(), `zan-gcs-${process.pid}`);
+  fs.writeFileSync(file, "x");
+  try {
+    await gcsUpload(pin, "r1/in/params.json", file, { fetchImpl, token });
+    assert.equal(calls[0].method, "POST");
+    assert.match(calls[0].url, /\/upload\/storage\/v1\/b\/zan-build-code-kitchen-343607\/o\?uploadType=media&ifGenerationMatch=0&name=ci%2Fr1%2Fin%2Fparams\.json$/);
+    assert.equal(calls[0].auth, "Bearer t0k");
+    assert.equal(await gcsRead(pin, "r1/out/RESULT.json", { fetchImpl, token }), "body");
+    assert.match(calls[1].url, /\/storage\/v1\/b\/zan-build-code-kitchen-343607\/o\/ci%2Fr1%2Fout%2FRESULT\.json\?alt=media$/);
+    assert.equal(await gcsRead(pin, "missing", { fetchImpl, token }), null);
+    await assert.rejects(gcsRead(pin, "denied", { fetchImpl, token }), /HTTP 403/);
+    await assert.rejects(gcsUpload(pin, "denied", file, { fetchImpl, token }), /HTTP 403/);
+  } finally {
+    fs.rmSync(file, { force: true });
+  }
+  const src = fs.readFileSync(path.join(scriptDir, "gcp-win-incremental.mjs"), "utf8");
+  assert.doesNotMatch(src, /"storage", "(cp|cat|ls)"/, "gcloud storage cp/cat list the bucket");
+});
+
+test("a second write through a signed output URL must be refused with 412", async () => {
+  const seen = [];
+  const answer = (status) => async (url, init) => (seen.push(init.headers["x-goog-if-generation-match"]), { status });
+  assert.equal(await overwriteRefused("https://x", answer(412)), true);
+  assert.equal(await overwriteRefused("https://x", answer(200)), "HTTP 200");
+  assert.equal(await overwriteRefused("https://x", async () => { throw new Error("offline"); }), "offline");
+  assert.deepEqual(seen, ["0", "0"]);
 });
 
 test("the snapshot check comes before the skip: moving only the pin is unverified, an untouched bundle skips", () => {
@@ -223,7 +267,16 @@ esac
 `,
     { mode: 0o755 },
   );
-  const env = { ...process.env, PATH: `${bin}:${process.env.PATH}`, GITHUB_STEP_SUMMARY: "" };
+  const http = await import("node:http");
+  const server = http.createServer((req, res) => {
+    req.resume();
+    req.on("end", () => {
+      res.statusCode = req.method === "POST" ? 200 : 404;
+      res.end("{}");
+    });
+  });
+  await new Promise((r) => server.listen(0, "127.0.0.1", r));
+  const env = { ...process.env, PATH: `${bin}:${process.env.PATH}`, GITHUB_STEP_SUMMARY: "", ZAN_GCS_ENDPOINT: `http://127.0.0.1:${server.address().port}` };
   try {
     const { spawn } = await import("node:child_process");
     const child = spawn(process.execPath, [path.join(scriptDir, "gcp-win-incremental.mjs"), "--run-id", "cancel1"], { env, stdio: ["ignore", "pipe", "pipe"] });
@@ -243,6 +296,7 @@ esac
     assert.match(denied.stdout, /cleanup of zan-ci-deny1 FAILED/);
     assert.doesNotMatch(denied.stdout, /no VM or disk left|deleted/);
   } finally {
+    server.close();
     fs.rmSync(bin, { recursive: true, force: true });
   }
 });

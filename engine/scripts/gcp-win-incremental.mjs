@@ -199,8 +199,10 @@ export function judgeCase(testCase, result, log, expected) {
 
 // Gone means deleted now, or GCE says this very resource does not exist; any other error (credentials, permission,
 // quota, a typo) is a failure.
-export const RESOURCE_NOT_FOUND = /The resource '[^']*\/(?:instances|disks)\/zan-ci-[a-z0-9-]+' was not found/;
-const gone = (r) => r.status === 0 || RESOURCE_NOT_FOUND.test(r.stderr ?? "");
+export function resourceNotFound(name) {
+  return new RegExp(`The resource '[^']*/(?:instances|disks)/${name}' was not found`);
+}
+const gone = (r, name) => r.status === 0 || resourceNotFound(name).test(r.stderr ?? "");
 
 // Deletes this run's VM and disk; returns the failures (empty when both are gone).
 export function cleanupRun(pin, runId, gcloud = (a) => spawnSync("gcloud", a, { encoding: "utf8" })) {
@@ -208,7 +210,7 @@ export function cleanupRun(pin, runId, gcloud = (a) => spawnSync("gcloud", a, { 
   const failures = [];
   for (const step of [plan.deleteVm, plan.deleteDisk]) {
     const r = gcloud(step);
-    if (!gone(r)) failures.push(`${step.slice(0, 3).join(" ")} ${plan.name}: ${(r.stderr ?? "").trim()}`);
+    if (!gone(r, plan.name)) failures.push(`${step.slice(0, 3).join(" ")} ${plan.name}: ${(r.stderr ?? "").trim()}`);
   }
   return failures;
 }
@@ -225,11 +227,55 @@ function sweep(pin, olderThanMinutes) {
     for (const line of list.stdout.split("\n").filter(Boolean)) {
       const [name, zone] = line.split(/\s+/);
       const r = spawnSync("gcloud", ["compute", kind, "delete", name, `--project=${pin.project}`, `--zone=${zone}`, "--quiet", ...(kind === "instances" ? ["--delete-disks=all"] : [])], { encoding: "utf8" });
-      console.log(`${gone(r) ? "deleted" : "FAILED to delete"} ${kind} ${name} (${zone})`);
-      if (!gone(r)) failures.push(`${kind} ${name}: ${r.stderr.trim()}`);
+      console.log(`${gone(r, name) ? "deleted" : "FAILED to delete"} ${kind} ${name} (${zone})`);
+      if (!gone(r, name)) failures.push(`${kind} ${name}: ${r.stderr.trim()}`);
     }
   }
   return failures;
+}
+
+// GCS through its JSON API with the CI account's token: an upload needs storage.objects.create only (and
+// ifGenerationMatch=0 makes it create-only), a read storage.objects.get only. `gcloud storage cp/cat` also list the
+// bucket, which the CI account may not.
+export function gcsObject(pin, rel) {
+  const m = pin.gcsPrefix.match(/^gs:\/\/([^/]+)\/(.+)$/);
+  if (!m) throw new Error(`bad gcsPrefix ${pin.gcsPrefix}`);
+  return { bucket: m[1], name: `${m[2]}/${rel}` };
+}
+
+const GCS = process.env.ZAN_GCS_ENDPOINT || "https://storage.googleapis.com";
+
+async function gcsToken() {
+  const r = spawnSync("gcloud", ["auth", "print-access-token"], { encoding: "utf8" });
+  if (r.status !== 0) throw new Error(`gcloud auth print-access-token: ${r.stderr.trim()}`);
+  return r.stdout.trim();
+}
+
+export async function gcsUpload(pin, rel, file, { fetchImpl = fetch, token = gcsToken } = {}) {
+  const { bucket, name } = gcsObject(pin, rel);
+  const url = `${GCS}/upload/storage/v1/b/${bucket}/o?uploadType=media&ifGenerationMatch=0&name=${encodeURIComponent(name)}`;
+  const res = await fetchImpl(url, { method: "POST", headers: { authorization: `Bearer ${await token()}`, "content-type": "application/octet-stream" }, body: fs.readFileSync(file) });
+  if (!res.ok) throw new Error(`upload gs://${bucket}/${name}: HTTP ${res.status} ${(await res.text()).slice(0, 300)}`);
+}
+
+// The object's text, or null when it does not exist yet; any other failure throws.
+export async function gcsRead(pin, rel, { fetchImpl = fetch, token = gcsToken } = {}) {
+  const { bucket, name } = gcsObject(pin, rel);
+  const res = await fetchImpl(`${GCS}/storage/v1/b/${bucket}/o/${encodeURIComponent(name)}?alt=media`, { headers: { authorization: `Bearer ${await token()}` } });
+  if (res.status === 404) return null;
+  if (!res.ok) throw new Error(`read gs://${bucket}/${name}: HTTP ${res.status} ${(await res.text()).slice(0, 300)}`);
+  return res.text();
+}
+
+// Every run proves its outputs are create-only: a second write to RESULT.json through its own signed URL must get
+// 412. Returns true, or what happened instead.
+export async function overwriteRefused(url, fetchImpl = fetch) {
+  try {
+    const res = await fetchImpl(url, { method: "PUT", headers: { "content-type": "application/octet-stream", "x-goog-if-generation-match": "0" }, body: "{}" });
+    return res.status === 412 ? true : `HTTP ${res.status}`;
+  } catch (err) {
+    return err.message;
+  }
 }
 
 function signUrls(pin, run, names, verb, minutes) {
@@ -350,15 +396,16 @@ async function main() {
     if (r.status !== 0) throw new Error(`gcloud ${a.slice(0, 3).join(" ")} exited ${r.status}`);
     return r.stdout;
   };
-  const quietly = (a) => gcloudAsync(a, { quiet: true });
   let result = null;
   let log = "";
+  let rewrite = null;
+  let urls = null;
   let failures = [];
   const started = Date.now();
   try {
-    for (const n of INPUT_OBJECTS) await gcloud(["storage", "cp", path.join(out, n), `${plan.run}/in/${n}`]);
+    for (const n of INPUT_OBJECTS) await gcsUpload(pin, `${runId}/in/${n}`, path.join(out, n));
     const minutes = pin.maxRunMinutes + 10;
-    const urls = { get: signUrls(pin, plan.run, INPUT_OBJECTS, "GET", minutes), put: signUrls(pin, plan.run, OUTPUT_OBJECTS, "PUT", minutes) };
+    urls = { get: signUrls(pin, plan.run, INPUT_OBJECTS, "GET", minutes), put: signUrls(pin, plan.run, OUTPUT_OBJECTS, "PUT", minutes) };
     fs.writeFileSync(path.join(out, "urls.json"), JSON.stringify(urls));
     await gcloud(plan.disk);
     await gcloud(plan.vm);
@@ -367,23 +414,22 @@ async function main() {
     while (Date.now() < deadline) {
       await new Promise((r) => setTimeout(r, 15_000));
       while (next < PHASES.length) {
-        const s = await quietly(["storage", "cat", `${plan.run}/out/${OUTPUT_OBJECTS[next]}`]);
-        if (s.status !== 0) break;
+        if ((await gcsRead(pin, `${runId}/out/${OUTPUT_OBJECTS[next]}`)) === null) break;
         console.log(`[${Math.round((Date.now() - started) / 1000)}s] phase ${PHASES[next]}`);
         next++;
       }
-      const r = await quietly(["storage", "cat", `${plan.run}/out/RESULT.json`]);
-      if (r.status === 0) {
+      const text = await gcsRead(pin, `${runId}/out/RESULT.json`);
+      if (text !== null) {
         try {
-          result = JSON.parse(r.stdout.replace(/^\uFEFF/, ""));
+          result = JSON.parse(text.replace(/^\uFEFF/, ""));
         } catch {
-          result = { malformed: r.stdout.slice(0, 200) };
+          result = { malformed: text.slice(0, 200) };
         }
         break;
       }
     }
-    const l = await quietly(["storage", "cat", `${plan.run}/out/build.log`]);
-    if (l.status === 0) log = l.stdout;
+    log = (await gcsRead(pin, `${runId}/out/build.log`)) ?? "";
+    if (result) rewrite = await overwriteRefused(urls.put["RESULT.json"]);
   } finally {
     failures = cleanup();
     fs.rmSync(work, { recursive: true, force: true });
@@ -393,6 +439,10 @@ async function main() {
   if (failures.length) {
     for (const f of failures) console.log(`::error::could not delete: ${f}`);
     say(`**unverified**: run \`${runId}\` (${elapsed} min) could not delete its resources: ${failures.join("; ")}. The workflow's cleanup step and \`--sweep\` retry.`);
+    finish(2);
+  }
+  if (result && rewrite !== true) {
+    say(`**unverified**: a second PUT to this run's RESULT.json was not refused (${rewrite}); the signed outputs are not create-only.`);
     finish(2);
   }
   const verdict = judgeResult(result, expected);
