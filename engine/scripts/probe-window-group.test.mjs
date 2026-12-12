@@ -117,7 +117,7 @@ test("P3-1 createSwitchDriverClient kills hung child on READY timeout and wakes 
 });
 
 test("P1-1 same-layer drag alignment accepts real M159 6 DIP Arc inset layout and catches constant +27px member misalignment", () => {
-  // Real M159 Zan normal non-fullscreen layout (zan_window_group.cc:264 + apply-patches.mjs:2749):
+  // Real M159 Zan normal non-fullscreen layout (zan_window_group.cc:264 + engine/patches/0004-sidebar-and-frame.patch):
   // Host outer: (80, 80, 1280, 820), MultiContentsView (= Member outer): (320, 80, 1040, 820),
   // BOTH Host web area & Member web area inset TLBR(6, 6, 6, 6): (326, 86, 1028, 808).
   const hostWin = { x: 80, y: 80, width: 1280, height: 820 };

@@ -3,6 +3,7 @@
 // Node builtins only: check-pr-budget.sh runs the base ref's copy of this file from a temp dir, so a
 // PR never measures itself with a ruler it changed.
 //
+//   apply --src CHROMIUM_SRC [--repo DIR]  apply the declared patches and overlay to a (warm) Chromium checkout
 //   check [--repo DIR] [--base REF]        manifest red lines + patch surface trend (no network)
 //   cold-check [--repo DIR] [--upstream-dir DIR]
 //                                          cold-apply on the pinned Chromium commit, hold the full write set to the manifest
@@ -18,29 +19,12 @@ import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
 export const MANIFEST_REL = "engine/patches/manifest.json";
-const LEGACY_ENTRY_REL = "engine/scripts/apply-patches.mjs";
+// what the retired node-entry applier left in warm trees
 const PATCH_STATE = ".zan-patch-state.json";
 const VERSION_REL = "chrome/VERSION";
 // Room for a format-patch header; anything longer is text the render-delta budget would not see.
 const MAX_PREAMBLE_LINES = 40;
 export const DIFF_CAP = 1200;
-
-export function legacyTargets(src) {
-  return [...src.matchAll(/patchFile\(\s*"([^"]+)"/g)].map((m) => m[1]);
-}
-
-export function legacyRetired(src) {
-  const m = src.match(/RETIRED_ZAN_OVERLAY_FILES\s*=\s*\[([\s\S]*?)\]/);
-  return m ? [...m[1].matchAll(/["']([^"']+)["']/g)].map((x) => x[1]) : [];
-}
-
-// Literal tree paths the legacy entry joins onto the Chromium root outside patchFile(), one or many segments.
-// Computed paths escape this scan; cold-check holds the real write set.
-export function legacyDirectWrites(src) {
-  return [...src.matchAll(/path\.join\(\s*(?:chromiumSrc|srcRoot)\s*((?:,\s*"[^"]+"\s*)+)\)/g)]
-    .map((m) => [...m[1].matchAll(/"([^"]+)"/g)].map((x) => x[1]).join("/"))
-    .filter((rel) => rel !== PATCH_STATE && rel !== VERSION_REL);
-}
 
 function gitEnv(cwd = os.tmpdir()) {
   return { ...process.env, GIT_CEILING_DIRECTORIES: path.dirname(path.resolve(cwd)) };
@@ -78,6 +62,15 @@ export function gitPatchTargets(text) {
   for (const line of summary.split("\n").filter((l) => l.trim())) forbidden.push(`${line.trim()}`);
   if (targets.length !== headers) forbidden.push(`${headers} diff headers but git parsed ${targets.length} files`);
   return { targets, forbidden };
+}
+
+// Each file of a patch with the full pre- and post-image blob ids `git diff --full-index` records.
+export function patchBlobs(text) {
+  return text.split(/^(?=diff --git )/m).filter((b) => b.startsWith("diff --git ")).map((block) => {
+    const target = block.match(/^diff --git a\/(\S+) b\/\S+/)?.[1];
+    const index = block.match(/^index ([0-9a-f]{40})\.\.([0-9a-f]{40}) (100644|100755)$/m);
+    return { target, before: index?.[1], after: index?.[2], mode: index?.[3] };
+  });
 }
 
 function readJson(file) {
@@ -155,17 +148,7 @@ export async function checkManifest(repoDir) {
     for (const rel of declared) if (!seen.has(rel)) errors.push(`${MANIFEST_REL} declares ${rel}, which ${source} never writes`);
     if (seen.size !== written.length) errors.push(`${source} patches one upstream path twice`);
   };
-  if (apply.kind === "node-entry") {
-    if (badRel(apply.entry) || !fs.existsSync(path.join(repoDir, apply.entry))) return [...errors, `${MANIFEST_REL}: apply.entry ${apply.entry} is missing`];
-    const src = fs.readFileSync(path.join(repoDir, apply.entry), "utf8");
-    compare(legacyTargets(src), apply.entry);
-    for (const rel of legacyDirectWrites(src)) {
-      if (!declared.has(rel) && !sets.legacyUnpatch.has(rel) && !owned.some((d) => `${rel}/`.startsWith(d)))
-        errors.push(`${apply.entry} touches undeclared upstream path ${rel}`);
-    }
-    if (JSON.stringify(legacyRetired(src)) !== JSON.stringify(m.retiredZanOverlayFiles))
-      errors.push(`${MANIFEST_REL}: retiredZanOverlayFiles differs from RETIRED_ZAN_OVERLAY_FILES in ${apply.entry}`);
-  } else if (apply.kind === "git-apply") {
+  if (apply.kind === "git-apply") {
     if (!Array.isArray(apply.patches) || apply.patches.length === 0) return [...errors, `${MANIFEST_REL}: apply.patches is empty`];
     const written = [];
     for (const rel of apply.patches) {
@@ -174,7 +157,9 @@ export async function checkManifest(repoDir) {
         errors.push(`${MANIFEST_REL}: apply.patches entry ${rel} is not an existing engine/patches/*.patch`);
         continue;
       }
-      const { targets, forbidden } = gitPatchTargets(fs.readFileSync(file, "utf8"));
+      const text = fs.readFileSync(file, "utf8");
+      const { targets, forbidden } = gitPatchTargets(text);
+      for (const b of patchBlobs(text)) if (!b.target || !b.before) forbidden.push(`${b.target ?? "a block"} without a full index line and mode (git diff --full-index)`);
       for (const f of forbidden) errors.push(`${rel}: ${f} is not allowed in a patch (new files belong in the overlay)`);
       written.push(...targets);
     }
@@ -220,14 +205,8 @@ function git(repoDir, args, opts = {}) {
   return execFileSync("git", ["-C", repoDir, ...args], { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], maxBuffer: 1 << 28, ...opts });
 }
 
-// The declared surface at a ref; refs older than the manifest fall back to the legacy entry.
 export function manifestAt(repoDir, ref) {
-  try {
-    return JSON.parse(git(repoDir, ["show", `${ref}:${MANIFEST_REL}`]));
-  } catch {
-    const src = git(repoDir, ["show", `${ref}:${LEGACY_ENTRY_REL}`]);
-    return { schema: 0, apply: { kind: "node-entry", entry: LEGACY_ENTRY_REL }, upstreamPatches: legacyTargets(src), upstreamReadOnly: [] };
-  }
+  return JSON.parse(git(repoDir, ["show", `${ref}:${MANIFEST_REL}`]));
 }
 
 export function surfaceTrend(repoDir, baseRef) {
@@ -237,7 +216,7 @@ export function surfaceTrend(repoDir, baseRef) {
   const removed = base.filter((f) => !head.includes(f));
   let plus = 0;
   let minus = 0;
-  for (const line of git(repoDir, ["diff", "--numstat", baseRef, "--", ":(glob)engine/patches/**/*.patch", LEGACY_ENTRY_REL]).split("\n")) {
+  for (const line of git(repoDir, ["diff", "--numstat", baseRef, "--", ":(glob)engine/patches/**/*.patch"]).split("\n")) {
     const [a, d] = line.split("\t");
     if (/^\d+$/.test(a)) plus += Number(a);
     if (/^\d+$/.test(d)) minus += Number(d);
@@ -259,7 +238,8 @@ export function upstreamSource(pin, upstreamDir) {
   if (upstreamDir) {
     return { dir: upstreamDir, fetch() {}, has: (rel) => fs.existsSync(path.join(upstreamDir, rel)) };
   }
-  const dir = path.join(os.tmpdir(), `zan-upstream-${pin.commit}`);
+  // ZAN_UPSTREAM_CACHE: a <commit>/<path> cache shared with review.py --mode cold-inputs (CI keeps it between runs)
+  const dir = process.env.ZAN_UPSTREAM_CACHE ? path.join(process.env.ZAN_UPSTREAM_CACHE, pin.commit) : path.join(os.tmpdir(), `zan-upstream-${pin.commit}`);
   fs.mkdirSync(dir, { recursive: true });
   return {
     dir,
@@ -268,12 +248,28 @@ export function upstreamSource(pin, upstreamDir) {
         const cached = path.join(dir, rel);
         if (fs.existsSync(cached) && fs.statSync(cached).size > 0) continue;
         fs.mkdirSync(path.dirname(cached), { recursive: true });
-        const b64 = execFileSync("curl", ["-fsSL", "--retry", "3", `${GITILES}/${pin.commit}/${rel}?format=TEXT`], { encoding: "utf8", maxBuffer: 1 << 28 });
-        fs.writeFileSync(cached, Buffer.from(b64, "base64"));
+        // a dropped connection can still end in exit 0 with an empty or cut body: only a whole base64 body is kept
+        const part = `${cached}.part-${process.pid}`;
+        let body = "";
+        for (let attempt = 0; ; attempt++) {
+          try {
+            execFileSync("curl", ["-fsSL", "--retry", "6", "-o", part, `${GITILES}/${pin.commit}/${rel}?format=TEXT`], { stdio: "pipe" });
+            body = fs.readFileSync(part, "utf8").replace(/\s+/g, "");
+            if (body && body.length % 4 === 0 && /^[A-Za-z0-9+/]+={0,2}$/.test(body)) break;
+            throw new Error(`gitiles sent ${body.length ? "a malformed" : "an empty"} body for ${rel}`);
+          } catch (err) {
+            if (attempt === 5) throw err;
+            Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 1000 * 2 ** attempt);
+          } finally {
+            fs.rmSync(part, { force: true });
+          }
+        }
+        fs.writeFileSync(part, Buffer.from(body, "base64"));
+        fs.renameSync(part, cached);
       }
     },
     has(rel) {
-      const code = execFileSync("curl", ["-sS", "--retry", "3", "-o", "/dev/null", "-w", "%{http_code}", `${GITILES}/${pin.commit}/${rel}?format=TEXT`], { encoding: "utf8" }).trim();
+      const code = execFileSync("curl", ["-sS", "--retry", "6", "-o", "/dev/null", "-w", "%{http_code}", `${GITILES}/${pin.commit}/${rel}?format=TEXT`], { encoding: "utf8" }).trim();
       if (code === "200") return true;
       if (code === "404") return false;
       throw new Error(`gitiles answered ${code} for ${rel} at ${pin.commit}`);
@@ -309,99 +305,248 @@ function snapshot(dir) {
   return out;
 }
 
-// Preloaded into a node-entry carrier: records every path under the tree root that fs is asked about, whatever the
-// call (existence probes, stats, reads, writes, deletes, renames), sync, callback or promise.
-const FS_AUDIT = `"use strict";
-const fs = require("fs");
-const path = require("path");
-const { fileURLToPath } = require("url");
-const write = fs.writeFileSync;
-const roots = [path.resolve(process.env.ZAN_FS_AUDIT_ROOT)];
-try { roots.push(fs.realpathSync(process.env.ZAN_FS_AUDIT_ROOT)); } catch {}
-const seen = new Set();
-const listed = new Set();
-function note(p, list) {
-  const s = p instanceof URL ? fileURLToPath(p) : Buffer.isBuffer(p) ? p.toString() : p;
-  if (typeof s !== "string") return;
-  const abs = path.resolve(s);
-  for (const r of roots) {
-    const rel = path.relative(r, abs);
-    if (!rel.startsWith("..") && !path.isAbsolute(rel)) return void (list ? listed : seen).add(rel.split(path.sep).join("/"));
-  }
-}
-const two = new Set(["copyFile", "cp", "link", "rename", "symlink"]);
-const names = ["access", "appendFile", "chmod", "chown", "copyFile", "cp", "createReadStream", "createWriteStream", "exists",
-  "lchmod", "lchown", "link", "lstat", "lutimes", "mkdir", "open", "opendir", "readdir", "readFile", "readlink", "realpath",
-  "rename", "rm", "rmdir", "stat", "statfs", "symlink", "truncate", "unlink", "utimes", "watch", "watchFile", "writeFile"];
-for (const name of names) {
-  for (const [obj, key] of [[fs, name], [fs, name + "Sync"], [fs.promises, name]]) {
-    const f = obj[key];
-    if (typeof f !== "function") continue;
-    obj[key] = function (...args) {
-      note(args[0], name === "readdir" || name === "opendir");
-      if (two.has(name)) note(args[1]);
-      return f.apply(this, args);
-    };
-  }
-}
-process.on("exit", () => write(process.env.ZAN_FS_AUDIT_LOG, JSON.stringify({ touched: [...seen], listed: [...listed] })));
-require("module").syncBuiltinESMExports();
-`;
+// Hooks the pre-3C-2 WebUI shell left in two upstream files of warm trees (manifest legacyUnpatch).
+const LEGACY_HOOKS = {
+  "chrome/browser/ui/webui/chrome_web_ui_configs.cc": [
+    /\n#include "chrome\/browser\/ui\/zan\/zan_shell_ui\.h"/g,
+    /\n  map\.AddWebUIConfig\(std::make_unique<zan::ZanShellUIConfig>\(\)\);/g,
+  ],
+  "chrome/browser/ui/webui/BUILD.gn": [/\n    "\/\/chrome\/browser\/ui\/zan",/g],
+};
 
-// Runs the carrier on the tree; for a node-entry, returns the tree paths it touched or probed and the directories it
-// listed (a sparse cold tree would hide what a listing sees on a full checkout).
-export function applySnapshot(snapDir, manifest, work) {
-  if (manifest.apply.kind === "node-entry") {
-    const audit = fs.mkdtempSync(path.join(os.tmpdir(), "zan-fs-audit-"));
-    try {
-      fs.writeFileSync(path.join(audit, "audit.cjs"), FS_AUDIT);
-      let failure;
-      try {
-        execFileSync(process.execPath, ["--require", path.join(audit, "audit.cjs"), path.join(snapDir, manifest.apply.entry), work], {
-          stdio: "pipe",
-          env: { ...process.env, ZAN_FS_AUDIT_ROOT: work, ZAN_FS_AUDIT_LOG: path.join(audit, "log.json") },
-        });
-      } catch (err) {
-        // a carrier that dies on the sparse tree still reports what it probed first
-        failure = String(err.stderr || err.message).trim().split("\n").find((l) => /Error/.test(l)) ?? err.message;
-        if (!fs.existsSync(path.join(audit, "log.json"))) throw err;
+async function verifyChildProbe(repoDir, tree) {
+  const probe = path.join(repoDir, "engine/scripts/verify-child-probe-binding.mjs");
+  if (fs.existsSync(probe)) (await import(pathToFileURL(probe).href)).verifyChildProbeBinding(tree);
+}
+
+// git's blob id of some bytes, as the full index lines of a patch name them.
+export function gitBlobId(bytes) {
+  return crypto.createHash("sha1").update(`blob ${bytes.length}\0`).update(bytes).digest("hex");
+}
+
+function lstatOrNull(full) {
+  try {
+    return fs.lstatSync(full);
+  } catch (err) {
+    if (err.code === "ENOENT") return null;
+    throw err;
+  }
+}
+
+// A path the applier may write or delete reaches its file through real directories inside the tree, and the file
+// is a regular file or absent: no symbolic link or other file type anywhere on the way.
+function unsafeTreePath(tree, rel) {
+  if (badRel(rel)) return `${rel} is not a relative tree path`;
+  const parts = rel.split("/");
+  for (let i = 0; i < parts.length; i++) {
+    const st = lstatOrNull(path.join(tree, ...parts.slice(0, i + 1)));
+    if (!st) return null;
+    const at = parts.slice(0, i + 1).join("/");
+    if (st.isSymbolicLink()) return `${at} is a symbolic link`;
+    if (i < parts.length - 1 && !st.isDirectory()) return `${at} is not a directory`;
+    if (i === parts.length - 1 && !st.isFile()) return `${at} is not a regular file`;
+  }
+  return null;
+}
+
+// Writes every planned change (bytes, or null to delete) or none. Every new file is first created beside its target
+// under a name only this run uses; then each original is renamed to a backup slot and the new file renamed in. Renames
+// need no write access to the files themselves, so a read-only original restores the same way. On a failure every
+// step taken is undone in reverse, every undo step is tried, and an incomplete rollback is reported as such. Only
+// files this run created are ever removed.
+function commitWrites(tree, writes) {
+  const id = `${process.pid}-${crypto.randomBytes(6).toString("hex")}`;
+  const temps = new Set();
+  const swapped = [];
+  try {
+    const staged = [];
+    for (const [rel, next] of writes) {
+      const full = path.join(tree, rel);
+      if (next === null) {
+        staged.push({ full, tmp: null });
+        continue;
       }
-      return { ...JSON.parse(fs.readFileSync(path.join(audit, "log.json"), "utf8")), failure };
-    } finally {
-      fs.rmSync(audit, { recursive: true, force: true });
+      fs.mkdirSync(path.dirname(full), { recursive: true });
+      const tmp = `${full}.zan-apply-${id}`;
+      const fd = fs.openSync(tmp, "wx");
+      temps.add(tmp);
+      try {
+        fs.writeFileSync(fd, next);
+      } finally {
+        fs.closeSync(fd);
+      }
+      const st = lstatOrNull(full);
+      if (st) fs.chmodSync(tmp, st.mode & 0o7777);
+      staged.push({ full, tmp });
+    }
+    for (const { full, tmp } of staged) {
+      const step = { full, backup: null, placed: false };
+      if (lstatOrNull(full)) {
+        const backup = `${full}.zan-backup-${id}`;
+        fs.renameSync(full, backup);
+        step.backup = backup;
+      }
+      swapped.push(step);
+      if (tmp) {
+        fs.renameSync(tmp, full);
+        temps.delete(tmp);
+        step.placed = true;
+      }
+    }
+  } catch (err) {
+    const failed = [];
+    for (const step of swapped.reverse()) {
+      try {
+        if (step.placed) fs.unlinkSync(step.full);
+        if (step.backup) fs.renameSync(step.backup, step.full);
+      } catch (undo) {
+        failed.push(`${path.relative(tree, step.full)}: ${undo.message}`);
+      }
+    }
+    for (const tmp of temps) {
+      try {
+        fs.unlinkSync(tmp);
+      } catch (undo) {
+        failed.push(`${path.relative(tree, tmp)}: ${undo.message}`);
+      }
+    }
+    if (failed.length) throw new Error(`writing the tree failed (${err.message}) and the rollback is INCOMPLETE:\n  ${failed.join("\n  ")}`);
+    throw new Error(`writing the tree failed and was rolled back: ${err.message}`);
+  }
+  const left = [];
+  for (const { backup } of swapped) {
+    if (!backup) continue;
+    try {
+      fs.unlinkSync(backup);
+    } catch (err) {
+      left.push(`${path.relative(tree, backup)}: ${err.message}`);
     }
   }
-  fs.cpSync(path.join(snapDir, manifest.overlay.root), work, { recursive: true });
-  execFileSync("git", ["apply", "--whitespace=nowarn", ...manifest.apply.patches.map((p) => path.join(snapDir, p))],
-    { cwd: work, stdio: "pipe", env: gitEnv(work) });
+  if (left.length) throw new Error(`the tree is written, but these backups could not be removed:\n  ${left.join("\n  ")}`);
+}
+
+// Applies the declared surface to a Chromium checkout, cold or warm, all or nothing. Every target must be the pinned
+// pre-image or the patched post-image its patch's full index line names, with the patch's mode; each patch still to
+// apply is rendered in a scratch copy and must give exactly its post-images, each applied one must reverse to its
+// pre-images; every path written or removed (targets, overlay, retired files, legacy hooks, old applier state) must
+// be safe. Only then is the tree written, in one rolled-back-on-failure step.
+export async function applyToTree(repoDir, tree, log = console.log) {
+  const errors = await checkManifest(repoDir);
+  if (errors.length) throw new Error(`declared patch surface violations:\n  ${errors.join("\n  ")}`);
+  if (!fs.existsSync(path.join(tree, VERSION_REL))) throw new Error(`${tree} is not a Chromium src checkout (no ${VERSION_REL})`);
+  const m = readManifest(repoDir);
+  const retired = m.retiredZanOverlayFiles.map((name) => `chrome/browser/ui/zan/${name}`);
+  const overlay = overlayFiles(repoDir, m);
+  const unsafe = [...new Set([...m.upstreamPatches, ...overlay, ...retired, ...m.legacyUnpatch, PATCH_STATE])]
+    .map((rel) => unsafeTreePath(tree, rel)).filter((v, i, all) => v && all.indexOf(v) === i);
+  if (unsafe.length) throw new Error(`unsafe tree paths (no files modified):\n  ${unsafe.join("\n  ")}`);
+  await verifyChildProbe(repoDir, tree);
+
+  const writes = new Map();
+  const notes = [];
+  const scratch = fs.mkdtempSync(path.join(os.tmpdir(), "zan-apply-"));
+  try {
+    const stale = [];
+    const wrong = [];
+    for (const [n, rel] of m.apply.patches.entries()) {
+      const file = path.join(repoDir, rel);
+      const blobs = patchBlobs(fs.readFileSync(file, "utf8"));
+      const state = blobs.map((b) => {
+        const full = path.join(tree, b.target);
+        const st = lstatOrNull(full);
+        if (!st) return "drift";
+        if (((st.mode & 0o111) !== 0) !== (b.mode === "100755")) {
+          wrong.push(`${b.target} has mode ${(st.mode & 0o777).toString(8)}, the patch says ${b.mode}`);
+          return "drift";
+        }
+        const id = gitBlobId(fs.readFileSync(full));
+        return id === b.after ? "done" : id === b.before ? "todo" : "drift";
+      });
+      if (state.includes("drift") || new Set(state).size > 1) {
+        stale.push({ rel, targets: blobs.filter((b, i) => state[i] !== "todo").map((b) => b.target) });
+        continue;
+      }
+      // render (or, applied, reverse) the patch on a scratch copy of its targets and hold the result to the index
+      const done = state[0] === "done";
+      const work = path.join(scratch, String(n));
+      for (const b of blobs) {
+        fs.mkdirSync(path.dirname(path.join(work, b.target)), { recursive: true });
+        fs.copyFileSync(path.join(tree, b.target), path.join(work, b.target));
+      }
+      try {
+        execFileSync("git", ["apply", "--whitespace=nowarn", ...(done ? ["--reverse"] : []), file], { cwd: work, stdio: "pipe", env: gitEnv(work) });
+      } catch (err) {
+        wrong.push(`${rel} does not ${done ? "reverse" : "apply"} on its targets: ${String(err.stderr || err.message).trim().split("\n")[0]}`);
+        continue;
+      }
+      for (const b of blobs) {
+        const out = fs.readFileSync(path.join(work, b.target));
+        const want = done ? b.before : b.after;
+        if (gitBlobId(out) !== want) wrong.push(`${rel}: ${b.target} ${done ? "reverses" : "renders"} to ${gitBlobId(out)}, its index line says ${want} (regenerate with git diff --full-index)`);
+        else if (!done) writes.set(b.target, out);
+      }
+      notes.push(done ? `already applied: ${rel}` : `applied: ${rel}`);
+    }
+    if (stale.length) {
+      throw new Error(`patch preflight failed for ${stale.map((x) => x.rel).join(", ")} (no files modified): ` +
+        `targets are neither pinned Chromium nor patched; revert them and re-run:\n  git checkout -- ${stale.flatMap((x) => x.targets).join(" ")}` +
+        (wrong.length ? `\n  ${wrong.join("\n  ")}` : ""));
+    }
+    if (wrong.length) throw new Error(`patch preflight failed (no files modified):\n  ${wrong.join("\n  ")}`);
+  } finally {
+    fs.rmSync(scratch, { recursive: true, force: true });
+  }
+
+  const overlayRoot = path.join(repoDir, m.overlay.root);
+  const cleanup = [];
+  for (const rel of overlay) {
+    const next = fs.readFileSync(path.join(overlayRoot, rel));
+    const dst = path.join(tree, rel);
+    if (fs.existsSync(dst) && fs.readFileSync(dst).equals(next)) continue;
+    writes.set(rel, next);
+    cleanup.push(`overlay: ${rel}`);
+  }
+  for (const rel of retired) {
+    if (!fs.existsSync(path.join(tree, rel))) continue;
+    writes.set(rel, null);
+    cleanup.push(`pruned retired overlay: ${rel}`);
+  }
+  for (const rel of m.legacyUnpatch) {
+    const file = path.join(tree, rel);
+    if (!LEGACY_HOOKS[rel] || !fs.existsSync(file)) continue;
+    const orig = fs.readFileSync(file, "utf8");
+    const next = LEGACY_HOOKS[rel].reduce((text, hook) => text.replace(hook, ""), orig);
+    if (next === orig) continue;
+    writes.set(rel, Buffer.from(next));
+    cleanup.push(`unpatched legacy WebUI: ${rel}`);
+  }
+  if (fs.existsSync(path.join(tree, PATCH_STATE))) {
+    writes.set(PATCH_STATE, null);
+    cleanup.push(`removed ${PATCH_STATE} (state of the retired node-entry applier)`);
+  }
+  commitWrites(tree, writes);
+  for (const line of [...cleanup, ...notes]) log(line);
 }
 
 // Cold-apply a snapshot's carrier and hold everything it did to the manifest: declared patch targets change content
 // only, overlay files appear byte-for-byte, nothing else is created, deleted, retyped or rechmodded, and the overlay's
 // overwrite/addition/owned-dir claims hold against the pinned commit.
-export function coldApply(snapDir, manifest, work, src, pin) {
+export async function coldApply(snapDir, manifest, work, src, pin) {
   // the real VERSION and the warm-tree cleanup targets are seeded too: the cold run must leave them as Chromium has them
   const inputs = [...new Set([...manifest.upstreamPatches, ...manifest.upstreamReadOnly, ...manifest.legacyUnpatch, VERSION_REL])];
   src.fetch(inputs);
   seedTree(work, src.dir, inputs);
   const before = snapshot(work);
-  const touched = applySnapshot(snapDir, manifest, work);
+  try {
+    await applyToTree(snapDir, work, () => {});
+  } catch (err) {
+    return [`the carrier failed on the cold tree: ${err.message}`];
+  }
   const after = snapshot(work);
-  after.delete(PATCH_STATE);
   const patched = new Set(manifest.upstreamPatches);
   const overlayRoot = path.join(snapDir, manifest.overlay.root);
   const overlay = new Map(overlayFiles(snapDir, manifest).map((rel) => [rel, describe(path.join(overlayRoot, rel))]));
   const errors = [];
-  if (touched) {
-    if (touched.failure) errors.push(`${manifest.apply.entry} failed on the cold tree: ${touched.failure}`);
-    for (const rel of touched.listed.sort()) errors.push(`${manifest.apply.entry} enumerated tree directory ${rel || "."}`);
-    const known = new Set(["", PATCH_STATE, ...inputs, ...overlay.keys()]);
-    for (const rel of [...known]) for (let d = path.posix.dirname(rel); d !== "."; d = path.posix.dirname(d)) known.add(d);
-    for (const rel of touched.touched.sort()) {
-      if (!known.has(rel) && !manifest.overlay.zanOwnedDirs.some((d) => `${rel}/`.startsWith(d)))
-        errors.push(`${manifest.apply.entry} probed or touched undeclared tree path ${rel}`);
-    }
-  }
   for (const rel of patched) {
     if (after.has(rel) && fs.readFileSync(path.join(work, rel)).includes(0) && !fs.readFileSync(path.join(src.dir, rel)).includes(0))
       errors.push(`${rel} now holds NUL bytes`);
@@ -462,9 +607,8 @@ export async function renderDelta(repoDir, baseRef, headRef, upstreamDir) {
     const src = upstreamSource(base.pin, upstreamDir);
     for (const side of sides) {
       side.work = path.join(tmp, `${side.name}-tree`);
-      const errors = coldApply(side.dir, side.manifest, side.work, src, side.pin);
+      const errors = await coldApply(side.dir, side.manifest, side.work, src, side.pin);
       if (errors.length) throw new Error(`${side.name} cold apply: ${errors.join("; ")}`);
-      fs.rmSync(path.join(side.work, PATCH_STATE), { force: true });
     }
     let out = "";
     try {
@@ -575,7 +719,14 @@ if (process.argv[1] && fs.realpathSync(process.argv[1]) === fs.realpathSync(file
     console.error(`ERROR: ${title}:\n  ${errors.join("\n  ")}`);
     process.exit(1);
   };
-  if (cmd === "check") {
+  if (cmd === "apply" && flag(args, "--src")) {
+    try {
+      await applyToTree(repoDir, path.resolve(flag(args, "--src")));
+    } catch (err) {
+      fail("apply", [err.message]);
+    }
+    console.log("All Zan patches and overlay files applied.");
+  } else if (cmd === "check") {
     const errors = await checkManifest(repoDir);
     if (errors.length) fail("declared patch surface violations", errors);
     const m = readManifest(repoDir);
@@ -592,7 +743,7 @@ if (process.argv[1] && fs.realpathSync(process.argv[1]) === fs.realpathSync(file
     const pin = chromiumPin(repoDir);
     const work = fs.mkdtempSync(path.join(os.tmpdir(), "zan-cold-check-"));
     try {
-      const cold = coldApply(repoDir, m, work, upstreamSource(pin, upstreamDir), pin);
+      const cold = await coldApply(repoDir, m, work, upstreamSource(pin, upstreamDir), pin);
       if (cold.length) fail(`cold apply on Chromium ${pin.commit} wrote outside the manifest`, cold);
     } finally {
       fs.rmSync(work, { recursive: true, force: true });
@@ -606,7 +757,7 @@ if (process.argv[1] && fs.realpathSync(process.argv[1]) === fs.realpathSync(file
     for (const line of r.lines) console.log(line);
     if (r.errors.length) fail("PR budget", r.errors);
   } else {
-    console.error("usage: patch-manifest.mjs check|cold-check|render-delta|budget [--repo DIR] [--base REF] [--head REF] [--upstream-dir DIR] [--merge-group]");
+    console.error("usage: patch-manifest.mjs apply --src DIR|check|cold-check|render-delta|budget [--repo DIR] [--base REF] [--head REF] [--upstream-dir DIR] [--merge-group]");
     process.exit(2);
   }
 }

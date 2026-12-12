@@ -250,7 +250,7 @@ export function computeIndependentHostContentOffset(hostWindowBounds, hostWebAre
 
 /**
  * Measures the Host's symmetric right-side web inset (e.g. 6 DIP in Zan's normal non-fullscreen
- * `MultiContentsView` per `apply-patches.mjs:2749`) directly from Host's own baseline client area
+ * `MultiContentsView` per `engine/patches/0004-sidebar-and-frame.patch`) directly from Host's own baseline client area
  * and web area—completely independent of the left sidebar width.
  */
 export function computeBaselineRightWebInsetDip(hostClientBounds, hostWebAreaBounds, osCoordScale = 1) {
@@ -269,7 +269,7 @@ export function computeBaselineRightWebInsetDip(hostClientBounds, hostWebAreaBou
 /**
  * Same-layer drag alignment gate: compares independent Host `AXWebArea`/`Document` bounds against
  * Member's own `AXWebArea`/`Document` bounds (NOT Member outer window, which sits 6 DIP wider
- * around `MultiContentsView` per `zan_window_group.cc:264` & `apply-patches.mjs:2749`).
+ * around `MultiContentsView` per `zan_window_group.cc:264` & `engine/patches/0004-sidebar-and-frame.patch`).
  * Also verifies Member's outer OS window cleanly encloses its web area within the expected inset envelope.
  */
 export function assertDragSamplesAligned(

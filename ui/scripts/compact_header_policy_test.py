@@ -27,7 +27,7 @@ Compiles and executes three layers under `-std=c++20 -Wall -Wextra -Werror`
        `y=60` -> `CheckCompactExit()` stops `hide_timer_` (`timer_still_armed=0`),
        AND even if `OnHideTimerFired()` fires directly while cursor is in Snap,
        live re-adjudication keeps the header open; leaving Snap hides it.
-  4. Real `apply-patches.mjs` V9 generated output assertions (no tautologies): the card
+  4. Real `engine/patches/0005-windows-compact-header.patch` V9 output assertions (no tautologies): the card
      corner tiles hang under the bar, outside its bounds, and never widen what it hit-tests.
 """
 
@@ -194,23 +194,16 @@ def run_extracted_descent_and_snap_probes(compiler: str, tmp_path: pathlib.Path)
     d_end = js.index("#endif", d_start) + len("#endif")
     descent_cpp = js[d_start:d_end]
 
-    # Extract real BrowserFrameViewWin::NonClientHitTest revealed + slide-out branches (after V6->V7 transform)
+    # Extract real BrowserFrameViewWin::NonClientHitTest revealed + slide-out branches
     nc_start = js.index("  if (IsZanCompactTopbarMode() && zan_compact_revealed_ &&")
-    nc_end = js.index('      "frame_view_win_cc:non_client_hit_test"', nc_start)
-    nc_raw = js[nc_start:nc_end].rsplit("`,", 1)[0]
-    v6_hit = (
-        "    const gfx::Rect compact_visual =\n"
-        "        GetMirroredRect(zan_compact_topbar_->bounds());\n"
-        "    if (compact_visual.Contains(point)) {"
-    )
+    nc_end = js.index("\n\n  // If the point isn't within our bounds", nc_start)
+    nchit_revealed_cpp = js[nc_start:nc_end]
     v7_hit = (
         "    const gfx::Point topbar_point =\n"
         "        ConvertPointToTarget(parent(), zan_compact_topbar_, point);\n"
         "    if (zan_compact_topbar_->GetLocalBounds().Contains(topbar_point)) {"
     )
-    assert v6_hit in nc_raw, "Expected revealed NonClientHitTest anchor"
-    assert v7_hit in js, "Expected V7 transformed NonClientHitTest upgrade in browser_frame_view_win.cc"
-    nchit_revealed_cpp = nc_raw.replace(v6_hit, v7_hit, 1)
+    assert v7_hit in nchit_revealed_cpp, "Expected the transformed NonClientHitTest check in browser_frame_view_win.cc"
 
     so_start = js.index("  // During slide-out animation, absorb clicks over the visible fading bar")
     so_end = js.index("  // Then see if the point is within any of the window controls.", so_start)
@@ -218,7 +211,7 @@ def run_extracted_descent_and_snap_probes(compiler: str, tmp_path: pathlib.Path)
 
     # Extract ZanCompactHoverMonitor
     m_start = js.index("class BrowserFrameViewWin::ZanCompactHoverMonitor")
-    m_end = js.index("`;\n", m_start)
+    m_end = js.index("\n};", m_start) + len("\n};")
     monitor_cpp = js[m_start:m_end].replace(
         "class BrowserFrameViewWin::ZanCompactHoverMonitor",
         "class ZanCompactHoverMonitor",
@@ -935,9 +928,9 @@ int main() {{
 def verify_v9_patch_contracts() -> None:
     src = patch_source(FRAME_WIN_CC, FRAME_WIN_H, BROWSER_VIEW)
     everything = patch_source(*manifest()["upstreamPatches"])
-    assert '"ZAN_COMPACT_TOPBAR_WIN_V9"' in src, "Missing V9 compact topbar marker"
+    assert "// ZAN_COMPACT_TOPBAR_WIN_V9" in src, "Missing V9 compact topbar marker"
     assert "ZAN_COMPACT_TOPBAR_WIN_H_V3" in src, "Missing V3 compact topbar header marker"
-    assert "ZAN_WAVE9_MEMBER_LAYOUT_V6" in src, "Missing V6 BrowserView descent marker"
+    assert "// ZAN_WAVE9_MEMBER_LAYOUT_V7" in src, "Missing V7 BrowserView member layout marker"
     assert "SkColor BrowserFrameViewWin::GetFrameColor(" in src, "Missing BrowserFrameViewWin::GetFrameColor override"
     assert "SetID(zan::kZanCompactHeaderViewId)" in src, "Missing kZanCompactHeaderViewId on ZanCompactTopbarView"
     assert "frame_view->GetViewByID(zan::kZanCompactHeaderViewId)" in src, "Missing BrowserView::ShouldDescendIntoChildForEventHandling lookup"
@@ -986,7 +979,7 @@ def verify_v9_patch_contracts() -> None:
 def caption_container_patch_cpp() -> str:
     """The C++ that the declared patch writes into browser_caption_button_container_win.cc."""
     src = patch_source("chrome/browser/ui/views/frame/browser_caption_button_container_win.cc")
-    return "".join(src.split("`")[3::4])
+    return src
 
 
 def cpp_method(source: str, signature: str) -> str:

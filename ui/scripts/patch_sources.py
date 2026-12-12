@@ -1,12 +1,8 @@
 """The Zan-written source of each declared upstream patch (engine/patches/manifest.json).
 
-Offline tests read hooks through patch_source(rel) instead of opening the patch carrier, so they
-follow the manifest's apply.kind: today the patchFile() section of the node entry, after the switch
-to standard patches the new side of that file's hunks.
-
-Still sliced on node-entry syntax (template literal ends, replaceOnce labels, JS constants), to move to C++ anchors
-with the carrier switch: crash_startup, session_placement, member_rescue, compact_header_policy, inset_corner_masks
-and vts_hover_probe. window_padding, fullscreen_sidebar and multiprofile_ux already read either carrier.
+Offline tests read the hooks through patch_source(rel): the new side of every hunk the declared .patch files hold
+for that upstream file (Zan's lines with their unchanged context), hunks joined by a newline. Slice it on C++ text
+inside one hunk; the full patched file needs a Chromium checkout (the tests' --chromium-src).
 """
 import json
 import re
@@ -18,12 +14,6 @@ MANIFEST = ROOT / "engine/patches/manifest.json"
 
 def manifest():
     return json.loads(MANIFEST.read_text(encoding="utf-8"))
-
-
-def _node_sections(text):
-    starts = [(m.start(), m.group(1)) for m in re.finditer(r'patchFile\(\s*"([^"]+)"', text)]
-    ends = [s for s, _ in starts[1:]] + [len(text)]
-    return {rel: text[s:e] for (s, rel), e in zip(starts, ends)}
 
 
 def _hunks_new_side(text, rel):
@@ -42,11 +32,7 @@ def patch_source(*rels):
     unknown = [rel for rel in rels if rel not in m["upstreamPatches"]]
     if not rels or unknown:
         raise KeyError(f"not declared in {MANIFEST.relative_to(ROOT)} upstreamPatches: {unknown or 'nothing asked'}")
-    kind = m["apply"]["kind"]
-    if kind == "node-entry":
-        sections = _node_sections((ROOT / m["apply"]["entry"]).read_text(encoding="utf-8"))
-        return "\n".join(sections[rel] for rel in rels)
-    if kind == "git-apply":
-        texts = [(ROOT / p).read_text(encoding="utf-8") for p in m["apply"]["patches"]]
-        return "\n".join("\n".join(h for t in texts for h in _hunks_new_side(t, rel)) for rel in rels)
-    raise ValueError(f"unknown apply.kind {kind!r}")
+    if m["apply"]["kind"] != "git-apply":
+        raise ValueError(f"unknown apply.kind {m['apply']['kind']!r}")
+    texts = [(ROOT / p).read_text(encoding="utf-8") for p in m["apply"]["patches"]]
+    return "\n".join("\n".join(h for t in texts for h in _hunks_new_side(t, rel)) for rel in rels)

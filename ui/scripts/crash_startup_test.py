@@ -16,7 +16,7 @@ PATCH = patch_source("chrome/browser/ui/startup/startup_browser_creator_impl.cc"
 # Compile the emitted hook. With a patched Chromium tree, also exercise the
 # real flags and RestoreOrCreateBrowser call between the hook and startup UI.
 start = "  // ZAN_NATIVE_CRASH_STARTUP"
-hook = start + PATCH.split(start, 1)[1].split("` + anchor", 1)[0]
+hook = start + PATCH.split(start, 1)[1].split("  SessionRestore::BehaviorBitmask restore_options =", 1)[0]
 dispatch = """
   int restore_options = restore_tabbed_browser ? SessionRestore::RESTORE_BROWSER : 0;
   if (behavior == BrowserOpenBehavior::SYNCHRONOUS_RESTORE) {

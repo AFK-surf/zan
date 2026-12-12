@@ -142,7 +142,7 @@ jobs:
           (
             node --check engine/scripts/sync-engine.mjs
             node --check engine/scripts/build-engine-delta.mjs
-            node --check engine/scripts/apply-patches.mjs
+            node --check engine/scripts/patch-manifest.mjs
             node --check engine/scripts/verify-m159-patches.mjs
             node --check engine/scripts/e2e-cdp-client.mjs
             node --check engine/scripts/e2e-ax-helper.mjs
@@ -161,7 +161,7 @@ jobs:
             node --check scripts/release/win-signing-gate.mjs
             node --check scripts/release/win-go-build.mjs
             node --check scripts/release/publish-r2-release.mjs
-            node --test engine/scripts/sync-engine.test.mjs engine/scripts/apply-patches.test.mjs engine/scripts/engine-build-id.test.mjs engine/scripts/gcp-win-incremental.test.mjs engine/scripts/probe-window-group.test.mjs scripts/release/provision-profile-mac.test.mjs scripts/release/notary-mac.test.mjs scripts/release/zan-installer.test.mjs scripts/release/packaging.test.mjs scripts/release/sign-win.test.mjs scripts/release/win-go-build.test.mjs scripts/release/r2-state.test.mjs scripts/release/r2-s3.test.mjs scripts/release/publish-r2-release.test.mjs scripts/release/size-gate.test.mjs
+            node --test engine/scripts/sync-engine.test.mjs engine/scripts/patch-manifest.test.mjs engine/scripts/patch-contracts.test.mjs engine/scripts/engine-gn.test.mjs engine/scripts/engine-build-id.test.mjs engine/scripts/gcp-win-incremental.test.mjs engine/scripts/probe-window-group.test.mjs scripts/release/provision-profile-mac.test.mjs scripts/release/notary-mac.test.mjs scripts/release/zan-installer.test.mjs scripts/release/packaging.test.mjs scripts/release/sign-win.test.mjs scripts/release/win-go-build.test.mjs scripts/release/r2-state.test.mjs scripts/release/r2-s3.test.mjs scripts/release/publish-r2-release.test.mjs scripts/release/size-gate.test.mjs
             sh .github/scripts/test-ensure-win-unzip.sh
             sh .github/scripts/test-ci-prune-caches.sh
             bash .github/scripts/test-classify-ci-changes.sh
@@ -1267,6 +1267,20 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      # The pinned Chromium sources (<commit>/<path>, under 3 MB) both cold checks below read from one directory, so
+      # a run fetches each file from gitiles once (twice in a row drew 429s in the merge queue). PRs restore only;
+      # main pushes save.
+      - name: Point the cold checks at one pinned-source cache
+        run: echo "ZAN_UPSTREAM_CACHE=${RUNNER_TEMP}/zan-upstream" >> "$GITHUB_ENV"
+
+      - name: Restore pinned Chromium sources
+        id: upstream-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ runner.temp }}/zan-upstream
+          key: zan-upstream-${{ hashFiles('engine/VERSION', 'engine-manifest.json', 'engine/patches/manifest.json') }}
+          restore-keys: zan-upstream-
+
       - uses: actions/setup-node@v4
         with:
           node-version: 24
@@ -1279,6 +1293,13 @@ jobs:
 
       - name: Cold-apply the patches to the pinned Chromium inputs
         run: python3 -I -B ui/scripts/tests/sidebar-review/review.py --mode cold-inputs --repo . --head HEAD --out "$RUNNER_TEMP/sidebar-cold-inputs"
+
+      - name: Save pinned Chromium sources (main only)
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.upstream-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ runner.temp }}/zan-upstream
+          key: ${{ steps.upstream-cache.outputs.cache-primary-key }}
 
   integration-required:
     # The one check the main ruleset requires of this workflow. It always runs: it passes only when the classification

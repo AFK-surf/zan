@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Compiles the production `ZanVtsHelper` event and timer methods directly from
-`engine/scripts/apply-patches.mjs` under BOTH Cocoa (`IS_MAC=1`) and Aura
+`engine/patches/0004-sidebar-and-frame.patch` under BOTH Cocoa (`IS_MAC=1`) and Aura
 (`IS_MAC=0`) builds and verifies:
   1. Left-edge page-inset trigger works identically when window origin != (0, 0) on
      both Cocoa (window-local root_location -> ConvertPointFromWidget) and Aura
@@ -25,6 +25,13 @@ EXE_EXT = ".exe" if os.name == "nt" else ""
 VTS = "chrome/browser/ui/views/frame/vertical_tab_strip_region_view.cc"
 LAYOUT = "chrome/browser/ui/views/frame/layout/browser_view_tabbed_layout_impl.cc"
 BROWSER_VIEW = "chrome/browser/ui/views/frame/browser_view.cc"
+
+
+def upto(source, start, end, keep_start=True):
+    """The text from `start` (kept or not) to just before `end`: C++ of a patch's post-image, `start` unique in it."""
+    assert source.count(start) == 1, f"{start!r} must occur once"
+    tail = source.split(start, 1)[1].split(end, 1)[0]
+    return start + tail if keep_start else tail
 
 
 def extract_helper_methods() -> str:
@@ -713,16 +720,12 @@ def run_post_layout_radii_timing_probe(td: pathlib.Path, sanitize: list[str]) ->
          and macOS (`kRelayoutEveryFrame`) x LTR/RTL x none/trailing/leading
          SidePanel x 4 reveal levels (0, 0.5, 0.99, 1.0) x 8 VTS widths."""
     apply_src = patch_source(BROWSER_VIEW, LAYOUT)
-    anchor = "  const v6PostLayoutBlock = `"
-    start = apply_src.index(anchor) + len(anchor)
-    end = apply_src.index("`;\n\n  if (out.includes(v5PostLayoutBlock))", start)
-    full_v6_block = apply_src[start:end]
-    split_tok = "  LayoutSuperclass<views::View>(this);\n"
-    _, post_layout_snippet = full_v6_block.split(split_tok, 1)
+    post_layout_snippet = upto(apply_src, "  LayoutSuperclass<views::View>(this);\n",
+                               "\n\n  // TODO(jamescook): Why was this in the middle", False)
 
     layout_anchor = "// ZAN_VTS_ZERO_DIP_SINGLE_REFLOW_V2"
     la_start = apply_src.index("      // Let the vertical tab strip animate out over the content.\n      if (vertical_tab_strip_animation.current_motion) {\n        clip_content_for_animation =\n            vertical_tab_strip_animation.is_expanding_or_collapsing();\n        " + layout_anchor)
-    la_end = apply_src.index("      }`,", la_start) + len("      }")
+    la_end = apply_src.index("\n    }\n    layout.AddChild(views().vertical_tab_strip_region_view,", la_start)
     tabbed_layout_snippet = apply_src[la_start:la_end]
 
     shell_src = (ROOT / "engine/overlay/chrome/browser/ui/zan/zan_shell_view.cc").read_text()
@@ -1847,7 +1850,7 @@ int main() {
 
 def run_zen_curve_continuity_probe(td: pathlib.Path, sanitize: list[str]) -> None:
     """Directly compiles the production `ZanFlyoutCurveState` + `ComputeZanHoverWidthFactor`
-    helpers extracted from `engine/scripts/apply-patches.mjs` and verifies:
+    helpers extracted from `engine/patches/0004-sidebar-and-frame.patch` and verifies:
       1) Uninterrupted reveal hits Zen's ~1.0109 peak at t=0.73 and settles to 1.0;
       2) Uninterrupted hide finishes by 150ms (u=0.75 of 200ms) with zero overshoot;
       3) Mid-flight reversal (expand->collapse and collapse->expand) across raw in
@@ -1859,7 +1862,7 @@ def run_zen_curve_continuity_probe(td: pathlib.Path, sanitize: list[str]) -> Non
     e1 = apply_src.index("DEFINE_UI_CLASS_PROPERTY_TYPE", s1)
     struct_def = apply_src[s1:e1]
     s2 = apply_src.index("double InvertZanShortExpandTween")
-    e2 = apply_src.index("}`,\n      \"tabbed_layout:zen_flyout_curve_helpers\"", s2) + 1
+    e2 = apply_src.index("\n\n// The opacity of the vertical tab strip background", s2)
     helpers = apply_src[s2:e2]
     probe = r'''
 #include <algorithm>
@@ -1941,7 +1944,7 @@ int main() {
 
 def run_toggle_sidebar_probe(td: pathlib.Path, sanitize: list[str]) -> None:
     """Replay the Win11 0.3.6 recording against production code extracted from
-    `apply-patches.mjs`: the `RequestCollapse()` hook, the leading-edge reveal,
+    `engine/patches/0004-sidebar-and-frame.patch`: the `RequestCollapse()` hook, the leading-edge reveal,
     the `Layout()` shell block (with the production helper methods) and the
     parent layout's flyout width block with its helpers. Upstream code those
     call into is transcribed from Chromium M159/M160 (identical in both):
@@ -1961,35 +1964,26 @@ def run_toggle_sidebar_probe(td: pathlib.Path, sanitize: list[str]) -> None:
          and a collapse reversed mid-way still slide."""
     apply_src = patch_source(VTS, LAYOUT)
 
-    label = '"vts:v5_request_collapse_reset_hover_timers"'
-    rc_start = apply_src.rindex(
-        "`void VerticalTabStripRegionView::RequestCollapse(bool collapse) {", 0, apply_src.index(label)) + 1
-    request_collapse_head = apply_src[rc_start:apply_src.index("`", rc_start)]
-
+    # the sidebar patch carries RequestCollapse from its signature (8 lines of context for this file)
+    request_collapse_head = upto(apply_src, "void VerticalTabStripRegionView::RequestCollapse(bool collapse) {",
+                                 "  // Do not trigger the animation before tab_strip_view()").rstrip("\n")
     reveal_tail = "self->AnimateExpandOnHover(/*expand=*/true);\n            }"
     reveal_end = apply_src.index(reveal_tail) + len(reveal_tail)
     edge_reveal = apply_src[apply_src.rindex("[](VerticalTabStripRegionView* self) {", 0, reveal_end):reveal_end]
 
-    layout_anchor = "    const positionShell = `void VerticalTabStripRegionView::LayoutZanSidebar(int allocated_width) {\n"
-    layout_start = apply_src.index(layout_anchor) + len(layout_anchor)
-    layout_block = apply_src[layout_start:apply_src.index("\n}\n\n`;", layout_start)].replace("${flyoutExtraPadding}", "6")
+    layout_block = upto(apply_src, "void VerticalTabStripRegionView::LayoutZanSidebar(int allocated_width) {\n",
+                        "\n}\n\ngfx::Size VerticalTabStripRegionView::GetMinimumSize() const {", False)
 
     layout_block = layout_block.replace("    if (flying_out || state_controller_->IsCollapsed()) {\n      shadow_frame_->SetBoundsRect(zan_shell->bounds());\n      zan_shell->UpdateFlyoutShadowClip(shadow_frame());\n    }", "")
     s1 = apply_src.index("struct ZanFlyoutCurveState")
     curve_state = apply_src[s1:apply_src.index("DEFINE_UI_CLASS_PROPERTY_TYPE", s1)]
     s2 = apply_src.index("double InvertZanShortExpandTween")
-    curve_helpers = apply_src[s2:apply_src.index("}`,\n      \"tabbed_layout:zen_flyout_curve_helpers\"", s2) + 1]
-    width_end = apply_src.index("`,\n      \"tabbed_layout:zen_hover_width_factor\"")
-    width_block = apply_src[apply_src.rindex("`      ZanFlyoutCurveState* zan_curve_state = nullptr;", 0, width_end) + 1:width_end]
-
-    width_block = width_block.replace("${flyoutExtraPadding}", "6")
+    curve_helpers = apply_src[s2:apply_src.index("\n\n// The opacity of the vertical tab strip background", s2)]
+    width_block = upto(apply_src, "      ZanFlyoutCurveState* zan_curve_state = nullptr;", "\n\n      int vertical_tab_strip_width =\n")
     prelude = HARNESS[:HARNESS.index("int main() {")].replace("METHODS", extract_helper_methods()).replace(
         "ZanVtsHelper::", "Harness::")
-    dock_target_marker = '"tabbed_layout:clamp_dock_target"'
-    end = apply_src.index(";`,", apply_src.index("`        const int target_width = zan::IsShellEnabled()"))
-    target_start = apply_src.rindex("`", 0, end)
-    dock_target = apply_src[target_start + 1:end + 1]
-    assert dock_target_marker in apply_src[end:end + 100]
+    dock_target = upto(apply_src, "        const int target_width = zan::IsShellEnabled()",
+                       "\n        if (last_vertical_tab_strip_width_ > target_width) {")
     probe = prelude + r"""
 #include <algorithm>
 #include <array>

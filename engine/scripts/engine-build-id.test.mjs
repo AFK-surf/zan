@@ -66,6 +66,8 @@ function fixtureRepo() {
   write(repo, "engine/gn/win.gn", "target_os = \"win\"\n");
   write(repo, "engine/scripts/gen-args.mjs", "// gen-args\n");
   write(repo, "engine/scripts/apply-patches.mjs", "// patches v1\n");
+  write(repo, "engine/patches/manifest.json", "{}\n");
+  write(repo, "engine/scripts/patch-manifest.mjs", "// patches v2\n");
   write(repo, "engine/overlay/chrome/browser/ui/zan/zan_hooks.cc", "int a;\n");
   write(repo, "ui/packages/shell_ui/shell_frame.pion", "frame v1\n");
   write(repo, "ui/packages/zan_shell/view.pion", "view v1\n");
@@ -86,7 +88,7 @@ test("describeBuild derives every git field and checkRecord accepts the full rec
     const base = commitAll(repo, "base");
     const record = recordFor(repo, base, "win32-x64", ARTIFACT, "backfill");
     assert.deepEqual(Object.keys(record), RECORD_FIELDS);
-    assert.equal(record.schemaVersion, 1);
+    assert.equal(record.schemaVersion, 2);
     assert.equal(record.zanTree, git(repo, "rev-parse", `${base}^{tree}`));
     assert.equal(record.overlayDigest, `git-tree:${git(repo, "rev-parse", `${base}:engine/overlay`)}`);
     assert.match(record.patchDigest, /^sha256:[0-9a-f]{64}$/);
@@ -171,11 +173,13 @@ test("engineDrift lists the platform's engine inputs changed since the build and
     write(repo, "ui/packages/shell_ui/shell_frame.pion", "frame v2\n");
     write(repo, "ui/packages/zan_shell/view.pion", "view v2\n");
     write(repo, "engine/scripts/sync-engine.mjs", "// not compiled into the host\n");
+    write(repo, "engine/scripts/patch-manifest.mjs", "// patches v3\n");
     write(repo, "engine/gn/mac.gn", "# mac only\ntarget_os = \"mac\"\n");
     const head = commitAll(repo, "head");
+    // the shell spacing is baked into the patches (shell_inset_patch_test.py holds them together), so it is no input
     assert.deepEqual(engineDrift(repo, base, head, "win32-x64"), [
       "engine/overlay/chrome/browser/ui/zan/zan_hooks.cc",
-      "ui/packages/shell_ui/shell_frame.pion",
+      "engine/scripts/patch-manifest.mjs",
     ]);
     assert.ok(engineDrift(repo, base, head, "darwin-arm64").includes("engine/gn/mac.gn"));
     assert.equal(describeBuild(repo, base, "win32-x64").gnArgsSha256, describeBuild(repo, head, "win32-x64").gnArgsSha256);
@@ -242,16 +246,26 @@ test("a release host has its own identity and its profile files as inputs", () =
   assert.throws(() => describeBuild(rootDir, "HEAD", "win32-x64", { gnProfile: "nope" }), /not one of default, release/);
 });
 
-test("PATCH_INPUTS covers every repository file apply-patches.mjs reads outside engine/overlay", () => {
-  const src = fs.readFileSync(path.join(scriptDir, "apply-patches.mjs"), "utf8");
-  for (const m of src.matchAll(/from\s+"\.\/([^"]+\.mjs)"/g)) {
-    assert.ok(PATCH_INPUTS.includes(`engine/scripts/${m[1]}`), `apply-patches.mjs imports ${m[1]}; add it to a new DIGESTS version`);
+test("digest version 2 hashes the patch carrier, and a v1 record keeps verifying with v1", () =>
+  withRepo((repo) => {
+    assert.deepEqual(DIGESTS[2].patchInputs, ["engine/patches", "engine/scripts/patch-manifest.mjs", "engine/scripts/verify-child-probe-binding.mjs"]);
+    const base = commitAll(repo, "base");
+    const v1 = { schemaVersion: 1, source: "backfill", artifactSha256: ARTIFACT, ...describeBuild(repo, base, "win32-x64", { schemaVersion: 1 }) };
+    write(repo, "engine/patches/0001-zan.patch", "diff\n");
+    const head = commitAll(repo, "head");
+    assert.notEqual(describeBuild(repo, base, "win32-x64").patchDigest, describeBuild(repo, head, "win32-x64").patchDigest);
+    assert.equal(describeBuild(repo, base, "win32-x64", { schemaVersion: 1 }).patchDigest, describeBuild(repo, head, "win32-x64", { schemaVersion: 1 }).patchDigest);
+    assert.deepEqual(checkRecord(repo, manifestWith(v1), "win32-x64"), []);
+    assert.deepEqual(engineDrift(repo, base, head, "win32-x64"), ["engine/patches/0001-zan.patch"]);
+  }));
+
+test("PATCH_INPUTS covers every repository file the patch carrier reads outside engine/overlay", () => {
+  const src = fs.readFileSync(path.join(scriptDir, "patch-manifest.mjs"), "utf8");
+  for (const m of src.matchAll(/^import .* from "([^"]+)";$/gm)) assert.match(m[1], /^node:/, `patch-manifest.mjs imports ${m[1]}; add it to a new DIGESTS version`);
+  for (const m of src.matchAll(/"(engine\/scripts\/[^"]+\.mjs)"/g)) {
+    assert.ok(PATCH_INPUTS.includes(m[1]), `patch-manifest.mjs reads ${m[1]}; add it to a new DIGESTS version`);
   }
-  const shellUiDir = src.match(/shellUiDir\s*=\s*path\.join\(engineDir,\s*"\.\.\/(ui\/[^"]+)"\)/)?.[1];
-  for (const m of src.matchAll(/path\.join\(shellUiDir,\s*"([^"]+)"\)/g)) {
-    assert.ok(shellUiDir, "apply-patches.mjs reads from shellUiDir but its location changed");
-    assert.ok(PATCH_INPUTS.includes(`${shellUiDir}/${m[1]}`), `apply-patches.mjs reads ${m[1]}; add it to a new DIGESTS version`);
-  }
+  assert.ok(src.includes('MANIFEST_REL = "engine/patches/manifest.json"'), "the carrier reads its manifest from engine/patches");
   for (const platform of PLATFORMS) for (const p of PATCH_INPUTS) assert.ok(engineInputs(platform).includes(p));
 });
 

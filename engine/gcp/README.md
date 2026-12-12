@@ -58,7 +58,7 @@ red in the expected phase with a matching log line. A green run fails the case a
 | `win-header-order` | revert of #346: `<knownfolders.h>` before `<windows.h>` | `compile` (`unknown type name 'EXTERN_C'`) |
 | `missing-gn-dep` | `zan_switches.cc` includes `components/crash/core/app/crashpad.h`, not a dependency of `zan_switches` | `gn_check` |
 | `undefined-symbol` | a declared, called, never defined function | `compile` (the link: `lld-link: error: undefined symbol`) |
-| `missing-read-only-input` | `shell_style.pion`, which `apply-patches.mjs` reads, is left out of the bundle | `apply` |
+| `missing-read-only-input` | `engine/patches/0001-startup-and-crash.patch`, which the manifest declares, is left out of the bundle | `apply` |
 | `combined` | #345 and #346 together: both objects reported in one run | `compile` (both patterns) |
 
 ## Turning it on (P1-1B, needs the project owner)

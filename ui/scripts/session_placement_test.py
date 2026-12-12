@@ -110,18 +110,21 @@ service_patch = patch_source("chrome/browser/sessions/session_service_base.cc")
 restore_patch = patch_source("chrome/browser/sessions/session_restore.cc")
 sidebar = (ROOT / "chrome/browser/ui/zan/zan_invar_sidebar.cc").read_text()
 # Execute the emitted journal commands. Reset clears all incremental commands.
-tab_rebuild = service_patch.split('out = replaceOnce(out, tab, tab + `', 1)[1].split('`, "session_service_base:tab_placement"', 1)[0]
-window_rebuild = service_patch.split('return replaceOnce(out, window, `', 1)[1].split('` + window, "session_service_base:window_space"', 1)[0]
+def upto(source, start, end, keep_start=True):
+    """The text from `start` (kept or not) to just before `end`, both C++ in the patch's post-image."""
+    tail = source.split(start, 1)[1].split(end, 1)[0]
+    return start + tail if keep_start else tail
+tab_rebuild = upto(service_patch, "sessions::CreateSetTabWindowCommand(window_id, session_id));", "\n\n  const int current_index", False)
+window_rebuild = upto(service_patch, "  if (auto space = zan::SerializedWindowSpace(browser)", "  windows_to_track->insert(")
 import_placements = sidebar.split("void ZanInvarSidebar::ImportSessionPlacements()", 1)[1].split("void ZanInvarSidebar::OnSessionRestored", 1)[0]
 bind_patch = patch_source("chrome/browser/ui/browser_tabrestore.cc")
-bind = bind_patch.split('return replaceOnce(out, anchor, `',1)[1].split('` + anchor, "browser_tabrestore:bind_before_insert"',1)[0]
+bind = upto(bind_patch, "  if (from_session_restore && browser->GetProfile()->IsRegularProfile()) {", "  glic::RestoreGlicStateFromExtraData(")
 reconcile = sidebar.split("std::map<std::string, std::string> folder_spaces;",1)[1].split("for (auto& [tid, pl] : p_it->second) {", 1)[1].split("\n        }\n      }", 1)[0]
-foreign_filter = restore_patch.split("out = replaceOnce(out, foreignTab, `",1)[1].split("` + foreignTab",1)[0]
+foreign_filter = upto(restore_patch, "    auto foreign_extra = tab.extra_data;", "    WebContents* web_contents;\n")
 # Compile the selector passed to AddRestoredTab as well as the filter.
-selector = restore_patch.split('"session_restore:local_tab_data"',1)[0].rsplit('"        ',1)[1].split(',\\n',1)[0]
-local_or_foreign = restore_patch.split('out = replaceOnce(out, group, `',1)[1].split('` + group, "session_restore:foreign_window_data"',1)[0]
-window_patch = restore_patch.split('const window = "      // 2. Track TYPE_NORMAL browsers.',1)[1]
-window_binding = window_patch.split('return replaceOnce(out, window, `',1)[1].split('` + window, "session_restore:window_space"',1)[0]
+selector = upto(restore_patch, "tab.user_agent_override,\n        ", ",\n        true /* from_session_restore */", False)
+local_or_foreign = upto(restore_patch, "    std::map<std::string, std::string> foreign_extra;", "    // Apply the stored group.")
+window_binding = upto(restore_patch, "      if (is_normal_window && !is_foreign_session_restore_ &&\n", "      // 2. Track TYPE_NORMAL browsers.")
 insert = sidebar.split("      ApplyTransferredPlacementOrDefault(active_pid, tid);",1)[1].split("      if (surface_id_",1)[0]
 cases = r'''
 namespace sessions {

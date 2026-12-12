@@ -1,0 +1,307 @@
+diff --git a/base/check.cc b/base/check.cc
+index f935dbad049bd60e39ebe19f1beb485339f4fc43..6d3e24d26396082df27e4f8a4a85165473339228 100644
+--- a/base/check.cc
++++ b/base/check.cc
+@@ -60,7 +60,8 @@ constexpr char kCheckFailureMessageSeparator[] =
+     ;
+ 
+ LogSeverity GetDumpSeverity() {
+-#if defined(OFFICIAL_BUILD)
++// ZAN_RELEASE_DUMP_SEVERITY
++#if defined(OFFICIAL_BUILD) || (!DCHECK_IS_ON() && defined(NDEBUG))
+   return DCHECK_IS_ON() ? LOGGING_DCHECK : LOGGING_ERROR;
+ #else
+   // Crash outside official builds (outside user-facing builds) to detect
+diff --git a/chrome/app/chrome_main_delegate.cc b/chrome/app/chrome_main_delegate.cc
+index ca52815ca277e192e29cd1b90f7480ea09439ed4..53c7aa8764011c7802df8fd24231a2813e9721e2 100644
+--- a/chrome/app/chrome_main_delegate.cc
++++ b/chrome/app/chrome_main_delegate.cc
+@@ -11,7 +11,9 @@
+ 
+ #include "base/base_paths.h"
+ #include "base/check.h"
++#include "base/base_switches.h"
+ #include "base/command_line.h"
++#include "base/strings/string_split.h"
+ #include "base/compiler_specific.h"
+ #include "base/cpu.h"
+ #include "base/dcheck_is_on.h"
+@@ -1270,6 +1272,45 @@ std::optional<int> ChromeMainDelegate::BasicStartupComplete() {
+ 
+ #if !defined(BUILDING_CHROME_RENDERER)
+   const bool is_browser = !command_line.HasSwitch(switches::kProcessType);
++  // ZAN_AUTO_PIP_FEATURE_V3: Enable browser-initiated automatic Picture-in-Picture
++  // and (on Windows) device-respecting Fluent OverlayScrollbar unless disabled.
++  if (is_browser && !command_line.HasSwitch("disable-zan-shell")) {
++    auto* mutable_cl = base::CommandLine::ForCurrentProcess();
++    auto has_feature_token = [](const std::string& list,
++                                std::string_view target) {
++      for (std::string_view token : base::SplitStringPiece(
++               list, ",", base::TRIM_WHITESPACE, base::SPLIT_WANT_NONEMPTY)) {
++        const size_t sep = token.find_first_of(":<");
++        if (token.substr(0, sep) == target) {
++          return true;
++        }
++      }
++      return false;
++    };
++    const std::string disabled =
++        mutable_cl->GetSwitchValueASCII(switches::kDisableFeatures);
++    std::string enabled =
++        mutable_cl->GetSwitchValueASCII(switches::kEnableFeatures);
++    bool changed = false;
++    auto maybe_enable = [&](std::string_view token_name,
++                            std::string_view full_spec) {
++      if (!has_feature_token(disabled, token_name) &&
++          !has_feature_token(enabled, token_name)) {
++        enabled = enabled.empty() ? std::string(full_spec)
++                                  : enabled + "," + std::string(full_spec);
++        changed = true;
++      }
++    };
++    maybe_enable("BrowserInitiatedAutomaticPictureInPicture",
++                 "BrowserInitiatedAutomaticPictureInPicture");
++#if BUILDFLAG(IS_WIN)
++    maybe_enable("OverlayScrollbar", "OverlayScrollbar:mode/device");
++#endif
++    if (changed) {
++      mutable_cl->RemoveSwitch(switches::kEnableFeatures);
++      mutable_cl->AppendSwitchASCII(switches::kEnableFeatures, enabled);
++    }
++  }
+ #if BUILDFLAG(IS_WIN)
+   if (is_browser) {
+     CHECK(!command_line.HasSwitch(switches::kChildModuleVersion));
+diff --git a/chrome/browser/prefs/BUILD.gn b/chrome/browser/prefs/BUILD.gn
+index 69141d4c13d14f5ce400cf6de4956f7d1eae1c5d..35b29bce049b873a3550121d21cd9ff98eecdea1 100644
+--- a/chrome/browser/prefs/BUILD.gn
++++ b/chrome/browser/prefs/BUILD.gn
+@@ -534,6 +534,8 @@ source_set("util_impl") {
+   deps = [
+     ":util",
+     "//base",
++    # ZAN_PREFS_UTIL_ZAN_SWITCHES
++    "//chrome/browser/ui/zan:zan_switches",
+     "//chrome/browser/accessibility",
+     "//chrome/browser/profiles:profile",
+     "//chrome/browser/ui:ui_features",
+diff --git a/chrome/browser/prefs/session_startup_pref.cc b/chrome/browser/prefs/session_startup_pref.cc
+index ebf99a645dd0a59663461672c16f230664aebec8..f12160ff521dacb0337b53775f65dade5bba21e3 100644
+--- a/chrome/browser/prefs/session_startup_pref.cc
++++ b/chrome/browser/prefs/session_startup_pref.cc
+@@ -14,6 +14,7 @@
+ #include "chrome/browser/profiles/profile.h"
+ #include "chrome/browser/ui/ui_features.h"
+ #include "chrome/common/pref_names.h"
++#include "chrome/browser/ui/zan/zan_switches.h"
+ #include "components/pref_registry/pref_registry_syncable.h"
+ #include "components/prefs/pref_service.h"
+ #include "components/url_formatter/url_fixer.h"
+@@ -66,6 +67,10 @@ void SessionStartupPref::RegisterProfilePrefs(
+ 
+ // static
+ SessionStartupPref::Type SessionStartupPref::GetDefaultStartupType() {
++  // ZAN_DEFAULT_CONTINUE_SESSION
++  if (zan::IsShellEnabled()) {
++    return SessionStartupPref::LAST;
++  }
+ #if BUILDFLAG(IS_CHROMEOS)
+   return SessionStartupPref::LAST;
+ #else
+diff --git a/chrome/browser/ui/startup/BUILD.gn b/chrome/browser/ui/startup/BUILD.gn
+index a3f355e8e394a4082f818fa8716d1c32211b19af..8e873bff402628be5c3da9ecc4bf639553034dc0 100644
+--- a/chrome/browser/ui/startup/BUILD.gn
++++ b/chrome/browser/ui/startup/BUILD.gn
+@@ -219,6 +219,9 @@ source_set("impl") {
+     deps += [
+       ":startup_tab",
+       "//apps",
++      "//chrome/browser/ui/zan:crash_recovery",
++      "//chrome/browser/ui/zan:zan_switches",
++      "//chrome/browser/ui/zan:zan_hooks",
+       "//base:i18n",
+       "//build:branding_buildflags",
+       "//build:buildflag_header_h",
+diff --git a/chrome/browser/ui/startup/infobar_utils.cc b/chrome/browser/ui/startup/infobar_utils.cc
+index 94d977bdfcc44454f27542ac3cd8d7f72055d7da..8745dda9c883112f5615fa845f56153a2eba015c 100644
+--- a/chrome/browser/ui/startup/infobar_utils.cc
++++ b/chrome/browser/ui/startup/infobar_utils.cc
+@@ -26,6 +26,8 @@
+ #include "chrome/browser/ui/startup/automation_infobar_delegate.h"
+ #include "chrome/browser/ui/startup/bad_flags_prompt.h"
+ #include "chrome/browser/ui/startup/google_api_keys_infobar_delegate.h"
++#include "chrome/browser/sessions/exit_type_service.h"
++#include "chrome/browser/ui/zan/zan_switches.h"
+ #include "chrome/browser/ui/startup/obsolete_system_infobar_delegate.h"
+ #include "chrome/browser/ui/startup/oscryptasync_availability_infobar_delegate.h"
+ #include "chrome/browser/ui/startup/startup_browser_creator.h"
+@@ -214,8 +216,18 @@ void AddInfoBarsIfNecessary(BrowserWindowInterface* browser,
+   }
+ 
+   // Web apps should not display the session restore bubble (crbug.com/40800614)
+-  const bool should_display_bubble =
++  // ZAN_SUPPRESS_CRASH_BUBBLE_V2
++  const bool zan_has_unclean_exit =
+       !is_web_app && HasPendingUncleanExit(browser->GetProfile());
++  const bool zan_suppress_crash_bubble = zan::IsTopToolbarHiddenByDefault();
++  const bool should_display_bubble =
++      zan_has_unclean_exit && !zan_suppress_crash_bubble;
++  if (zan_has_unclean_exit && zan_suppress_crash_bubble) {
++    if (auto* exit_type_service =
++            ExitTypeService::GetInstanceForProfile(browser->GetProfile())) {
++      (void)exit_type_service->CreateCrashedLock();
++    }
++  }
+   base::UmaHistogramBoolean("Startup.CrashBubbleShown", should_display_bubble);
+   if (should_display_bubble) {
+     ShowSessionCrashedBubbleIfNotOffTheRecordProfile(
+@@ -253,7 +265,7 @@ void AddInfoBarsIfNecessary(BrowserWindowInterface* browser,
+   infobars::ContentInfoBarManager* infobar_manager =
+       infobars::ContentInfoBarManager::FromWebContents(web_contents);
+ 
+-  if (!google_apis::HasAPIKeyConfigured()) {
++  if (!zan::IsShellEnabled() && !google_apis::HasAPIKeyConfigured()) {  // ZAN_SUPPRESS_API_KEYS_INFOBAR
+     if (infobars::IsInfoBarMigrated(
+             infobars::InfoBarDelegate::GOOGLE_API_KEYS_INFOBAR_DELEGATE)) {
+       if (auto* manager =
+@@ -311,7 +323,9 @@ void AddInfoBarsIfNecessary(BrowserWindowInterface* browser,
+   }
+ 
+ #if BUILDFLAG(IS_MAC) || BUILDFLAG(IS_WIN) || BUILDFLAG(IS_LINUX)
+-  if (base::FeatureList::IsEnabled(features::kSessionRestoreInfobar)) {
++  // ZAN_SUPPRESS_RECOVERY_PROMPTS_V3
++  if (!(zan_suppress_crash_bubble && is_post_crash_launch) &&
++      base::FeatureList::IsEnabled(features::kSessionRestoreInfobar)) {
+     auto* session_restore_infobar_controller =
+         session_restore_infobar::SessionRestoreInfobarController::From(browser);
+     session_restore_infobar_controller->MaybeShowInfoBar(*profile,
+diff --git a/chrome/browser/ui/startup/startup_browser_creator.cc b/chrome/browser/ui/startup/startup_browser_creator.cc
+index e9687f7f8b507e77fc60fd43984ae55790b2d533..ee74f9817f57dd83423be4ec5a26be3fc70cf8eb 100644
+--- a/chrome/browser/ui/startup/startup_browser_creator.cc
++++ b/chrome/browser/ui/startup/startup_browser_creator.cc
+@@ -3,6 +3,7 @@
+ // found in the LICENSE file.
+ 
+ #include "chrome/browser/ui/startup/startup_browser_creator.h"
++#include "chrome/browser/ui/zan/zan_switches.h"
+ 
+ #include <stddef.h>
+ 
+@@ -924,7 +925,10 @@ void StartupBrowserCreator::LaunchBrowserForLastProfiles(
+   //   `profile` is the last used incognito profile. Restoring it will create a
+   //   browser window for the corresponding original profile.
+   // - All of the last opened profiles fail to initialize.
+-  if (last_opened_profiles.empty() || was_windows_notification_launch) {
++  // ZAN_SINGLE_WINDOW_PROFILE_STARTUP: open only the last used profile; the
++  // others load, restoring only their last session, when switched to.
++  if (last_opened_profiles.empty() || was_windows_notification_launch ||
++      zan::IsShellEnabled()) {
+     if (CanOpenProfileOnStartup(profile_info)) {
+       Profile* profile_to_open = profile->IsGuestSession()
+                                      ? profile->GetPrimaryOTRProfile(
+diff --git a/chrome/browser/ui/startup/startup_browser_creator_impl.cc b/chrome/browser/ui/startup/startup_browser_creator_impl.cc
+index 23a56131e3f17654eec61d54b9fdc8577657e1c4..f9bab4c4e1165cff98ed65c02cfa375e94d2ae5f 100644
+--- a/chrome/browser/ui/startup/startup_browser_creator_impl.cc
++++ b/chrome/browser/ui/startup/startup_browser_creator_impl.cc
+@@ -3,6 +3,9 @@
+ // found in the LICENSE file.
+ 
+ #include "chrome/browser/ui/startup/startup_browser_creator_impl.h"
++#include "chrome/browser/ui/zan/zan_crash_recovery.h"
++#include "chrome/browser/ui/zan/zan_hooks.h"
++#include "content/public/browser/web_contents.h"
+ 
+ #include <algorithm>
+ #include <memory>
+@@ -374,7 +377,16 @@ BrowserWindowInterface* StartupBrowserCreatorImpl::OpenTabsInBrowser(
+   bool process_headless_commands = headless::ShouldProcessHeadlessCommands();
+   custom_handlers::ProtocolHandlerRegistry* registry =
+       ProtocolHandlerRegistryFactory::GetForBrowserContext(profile_);
++  // ZAN_STARTUP_EMPTY_PLACEHOLDER_V1: skip synthetic empty-URL startup
++  // sentinels emitted when Zan suppresses Chromium's default NTP; user-configured
++  // startup URLs (including explicit chrome://newtab/) remain non-empty and untouched.
+   for (auto& tab : tabs) {
++    if (!process_headless_commands &&
++        zan::ShouldSkipSyntheticStartupSentinel(
++            browser, is_active_tab_overwrite == TabOverWrite::kYes,
++            tab.url.is_empty())) {
++      continue;
++    }
+     // We skip URLs that we'd have to launch an external protocol handler for.
+     // This avoids us getting into an infinite loop asking ourselves to open
+     // a URL, should the handler be (incorrectly) configured to be us. Anyone
+@@ -474,7 +486,15 @@ BrowserWindowInterface* StartupBrowserCreatorImpl::OpenTabsInBrowser(
+       !process_headless_commands) {
+     // TODO(sky): this is a work around for 110909. Figure out why it's needed.
+     if (!browser->GetTabStripModel()->count()) {
+-      chrome::AddTabAt(browser, GURL(), -1, true);
++      if (zan::ShouldUseEmptyPlaceholderForEmptyBrowser(browser)) {
++        std::unique_ptr<content::WebContents> wc = content::WebContents::Create(
++            content::WebContents::CreateParams(profile_));
++        zan::MarkAsEmptyPlaceholderTab(wc.get());
++        browser->GetTabStripModel()->AppendWebContents(std::move(wc),
++                                                       /*foreground=*/true);
++      } else {
++        chrome::AddTabAt(browser, GURL(), -1, true);
++      }
+     } else {
+       browser->GetTabStripModel()->ActivateTabAt(0);
+     }
+@@ -576,6 +596,23 @@ void StartupBrowserCreatorImpl::DetermineURLsAndLaunch(
+       StartupBrowserCreator::GetSessionStartupPref(*command_line_, profile_),
+       behavior_options);
+ 
++  // ZAN_NATIVE_CRASH_STARTUP
++  zan::CrashStartup zan_crash;
++  if (is_post_crash_launch &&
++      process_startup == chrome::startup::IsProcessStartup::kYes &&
++      is_first_run_ == chrome::startup::IsFirstRun::kNo &&
++      result.launch_result == LaunchResult::kNormally &&
++      StartupTabProviderImpl().HasCommandLineTabs(
++          *base::CommandLine::ForCurrentProcess(), cur_dir_) ==
++          CommandLineTabsPresent::kNo) {
++    zan_crash = zan::PlanCrashStartup(profile_, is_post_crash_launch,
++                                      restore_tabbed_browser && !IsKioskModeEnabled());
++  }
++  if (zan_crash.restore) {
++    behavior = BrowserOpenBehavior::SYNCHRONOUS_RESTORE;
++    tabs.clear();  // Only the synthetic crash NTP can reach this branch.
++  }
++
+   SessionRestore::BehaviorBitmask restore_options =
+       restore_tabbed_browser ? SessionRestore::RESTORE_BROWSER : 0;
+   if (behavior == BrowserOpenBehavior::SYNCHRONOUS_RESTORE) {
+@@ -652,7 +689,10 @@ StartupBrowserCreatorImpl::DetermineStartupTabs(
+       return {std::move(tabs), launch_result};
+     }
+ 
+-    return {StartupTabs({StartupTab(chrome::ChromeUINewTabURLAsGURL())}),
++    return {StartupTabs({StartupTab(
++                zan::ShouldSuppressSyntheticStartupNtp()
++                    ? GURL()
++                    : chrome::ChromeUINewTabURLAsGURL())}),
+             launch_result};
+   }
+ 
+@@ -720,7 +760,8 @@ StartupBrowserCreatorImpl::DetermineStartupTabs(
+     // Potentially add the New Tab Page.
+     // Note that URLs from preferences are explicitly meant to override showing
+     // the NTP.
+-    if (prefs_tabs_originally_empty) {
++    if (prefs_tabs_originally_empty &&
++        !zan::ShouldSuppressSyntheticStartupNtp()) {
+       AppendTabs(provider.GetNewTabPageTabs(*command_line_, profile_), &tabs);
+     }
+   }
+@@ -806,7 +847,10 @@ BrowserWindowInterface* StartupBrowserCreatorImpl::RestoreOrCreateBrowser(
+   browser = OpenTabsInBrowser(
+       browser, process_startup,
+       (tabs.empty()
+-           ? StartupTabs({StartupTab(chrome::ChromeUINewTabURLAsGURL())})
++           ? StartupTabs({StartupTab(
++                 zan::ShouldSuppressSyntheticStartupNtp()
++                     ? GURL()
++                     : chrome::ChromeUINewTabURLAsGURL())})
+            : tabs),
+       (behavior == BrowserOpenBehavior::USE_EXISTING_AND_OVERWRITE_ACTIVE_TAB
+            ? (TabOverWrite::kYes)

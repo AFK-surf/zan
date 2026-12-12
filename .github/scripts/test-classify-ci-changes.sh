@@ -198,24 +198,24 @@ for SOURCE in engine/overlay/chrome/browser/ui/zan/zan_inset_corner_masks.h engi
   engine/overlay/chrome/browser/ui/zan/zan_abi_notes.h engine/overlay/chrome/browser/ui/zan/zan_diag_abi.h.in \
   engine/overlay/chrome/browser/ui/tabs/zan_diag_abi.h engine/overlay/chrome/browser/ui/zan/diag_abi.h \
   engine/overlay/chrome/browser/ui/zan/zan_invar_view_mac.mm engine/overlay/chrome/browser/ui/tabs/tab_strip_model.cc \
-  engine/overlay/chrome/app/theme/zan/product_logo.svg engine/scripts/apply-patches.mjs engine/scripts/apply-patches.test.mjs \
-  "engine/overlay/chrome/browser/ui/zan/嵌入.h" $'engine/overlay/chrome/browser/ui/zan/line1\nline2.h'; do
+  engine/overlay/chrome/app/theme/zan/product_logo.svg engine/patches/0001-startup-and-crash.patch engine/patches/manifest.json \
+  engine/scripts/patch-manifest.mjs engine/scripts/patch-manifest.test.mjs "engine/overlay/chrome/browser/ui/zan/嵌入.h" $'engine/overlay/chrome/browser/ui/zan/line1\nline2.h'; do
   HEAD="$(commit_paths "${SOURCE}")"
   assert_case "pr-engine-source-${SOURCE}" pull_request "${BASE_SHA}" "" "${HEAD}" linux false true false
   assert_case "push-main-engine-source-${SOURCE}" push "" "${BASE_SHA}" "${HEAD}" linux false true false
 done
 HEAD="$(commit_paths engine/overlay/chrome/browser/ui/zan/BUILD.gn engine/overlay/chrome/browser/ui/zan/zan_inset_corner_masks.cc \
   engine/overlay/chrome/browser/ui/zan/zan_inset_corner_masks.h engine/overlay/chrome/browser/ui/zan/zan_inset_corner_policy.h \
-  engine/scripts/apply-patches.mjs engine/scripts/apply-patches.test.mjs ui/scripts/compact_header_policy_test.py \
+  engine/patches/0004-sidebar-and-frame.patch engine/scripts/patch-manifest.mjs ui/scripts/compact_header_policy_test.py \
   ui/scripts/inset_corner_masks_test.py)"
 assert_case "pr-engine-source-with-offline-tests" pull_request "${BASE_SHA}" "" "${HEAD}" linux false true false
 
 #     what is left of engine/ keeps the browser: the other scripts (the cases run sync-engine and e2e-real-engine, and a
-#     script nobody has looked at yet is not known to be out of them), build arguments, patches, and names that only
-#     begin like the patch applier's
+#     script nobody has looked at yet is not known to be out of them), build arguments, and names that only begin like
+#     the patch applier's or its directories
 for KEPT in engine/scripts/e2e-real-engine.mjs engine/scripts/e2e-cdp-client.mjs engine/scripts/e2e-ax-helper.mjs \
-  engine/scripts/new-tool.mjs engine/scripts/apply-patches.mjs.bak engine/scripts/apply-patches-win.mjs \
-  engine/scripts/lib/apply-patches.mjs engine/gn/win.gn engine/patches/0001-zan.patch engine/overlay.txt; do
+  engine/scripts/new-tool.mjs engine/scripts/patch-manifest.mjs.bak engine/scripts/patch-manifest-win.mjs \
+  engine/scripts/lib/patch-manifest.mjs engine/gn/win.gn engine/patches.txt engine/overlay.txt; do
   HEAD="$(commit_paths "${KEPT}")"
   assert_case "pr-engine-keeps-browser-${KEPT}" pull_request "${BASE_SHA}" "" "${HEAD}" linux false true true
 done
@@ -912,18 +912,18 @@ assert_cold() { # <name> <event> <base> <head> <want>
 $(cat "${out_file}")"
   PASS_COUNT=$((PASS_COUNT + 1))
 }
-for ON in engine/scripts/apply-patches.mjs engine/scripts/verify-child-probe-binding.mjs engine/scripts/new-check.mjs \
+for ON in engine/scripts/verify-child-probe-binding.mjs engine/scripts/new-check.mjs \
   engine/scripts/patch-manifest.mjs engine/patches/manifest.json engine/patches/0001-zan.patch \
-  engine/overlay/chrome/browser/ui/zan/zan_heartbeat.cc engine/overlay/chrome/app/theme/chromium/win/chromium.ico engine-manifest.json ui/packages/shell_ui/shell_style.pion ui/scripts/tests/sidebar-review/review.py \
+  engine/overlay/chrome/browser/ui/zan/zan_heartbeat.cc engine/overlay/chrome/app/theme/chromium/win/chromium.ico engine-manifest.json ui/scripts/tests/sidebar-review/review.py \
   ui/scripts/tests/sidebar-review/cold_inputs.mjs ui/scripts/tests/sidebar-review/cold_inputs_test.py \
   unknown-root-config.toml .github/workflows/ci.yml .github/actions/new-browser-action/action.yml; do
   HEAD="$(commit_paths "${ON}")"
   assert_cold "sidebar-cold-on-${ON}" pull_request "${BASE_SHA}" "${HEAD}" true
 done
-HEAD="$(commit_paths engine/scripts/apply-patches.mjs)"
+HEAD="$(commit_paths engine/patches/0004-sidebar-and-frame.patch)"
 assert_cold "sidebar-cold-merge-group" merge_group "${BASE_SHA}" "${HEAD}" true
 assert_cold "sidebar-cold-push" push "${BASE_SHA}" "${HEAD}" true
-for OFF in docs/architecture.md ui/packages/zan_shell/src/sidebar.pion \
+for OFF in docs/architecture.md ui/packages/zan_shell/src/sidebar.pion ui/packages/shell_ui/shell_style.pion \
   engine/VERSION updater/cmd/zan-updater/main.go ui/scripts/tests/legacy-045/generate.py ui/scripts/probe_test.py \
   ui/deps.env .github/scripts/integration-required.py; do
   HEAD="$(commit_paths "${OFF}")"
@@ -934,22 +934,21 @@ assert_cold "sidebar-cold-push-no-before" push "" "${HEAD}" true
 assert_cold "sidebar-cold-other-event" workflow_dispatch "" "${HEAD}" true
 assert_cold "sidebar-cold-merge-group-no-base" merge_group "" "${HEAD}" true
 
-# the arm held to the repository as it is: the patch applier, every module it imports and file it reads from the Zan
-# tree, the manifest, and the kit, each changed alone, switch sidebar_cold on
+# the arm held to the repository as it is: the patch applier, every module it loads and file it reads from the Zan
+# tree, the manifest and its patches, and the kit, each changed alone, switch sidebar_cold on
 python3 - "${ROOT}" > "${WORK}/cold-held.txt" <<'PY'
-import os, re, subprocess, sys
+import json, os, re, subprocess, sys
 root = sys.argv[1]
-applier = "engine/scripts/apply-patches.mjs"
+applier = "engine/scripts/patch-manifest.mjs"
 text = open(os.path.join(root, applier), encoding="utf-8").read()
-held = {applier, "engine-manifest.json", "engine/patches/manifest.json", "engine/scripts/patch-manifest.mjs"}
-for rel in re.findall(r'''from\s+["'](\.\.?/[^"']+)["']''', text):
-    held.add(os.path.normpath(os.path.join("engine/scripts", rel)).replace(os.sep, "/"))
-for rel in re.findall(r'path\.join\(shellUiDir,\s*"([^"]+)"\)', text):
-    held.add("ui/packages/shell_ui/" + rel)
-if not re.search(r'shellUiDir = path\.join\(engineDir, "\.\./ui/packages/shell_ui"\)', text):
-    sys.exit("apply-patches.mjs reads the shell spacing from somewhere else: hold the sidebar_cold arm to it")
-if not any(p.startswith("ui/packages/shell_ui/") for p in held) or "engine/scripts/verify-child-probe-binding.mjs" not in held:
-    sys.exit("the scan of what apply-patches.mjs reads no longer finds the shell spacing or the child probe check")
+manifest = json.load(open(os.path.join(root, "engine/patches/manifest.json"), encoding="utf-8"))
+held = {applier, "engine-manifest.json", "engine/patches/manifest.json", *manifest["apply"]["patches"]}
+for rel in re.findall(r'^import .* from "([^"]+)";$', text, re.M):
+    if not rel.startswith("node:"):
+        sys.exit(f"patch-manifest.mjs imports {rel}: hold the sidebar_cold arm to it")
+held.update(re.findall(r'"(engine/scripts/[^"]+\.mjs)"', text))
+if "engine/scripts/verify-child-probe-binding.mjs" not in held:
+    sys.exit("the scan of what patch-manifest.mjs reads no longer finds the child probe check")
 kit = subprocess.check_output(["git", "-C", root, "ls-files", "ui/scripts/tests/sidebar-review"], text=True).split()
 if "ui/scripts/tests/sidebar-review/review.py" not in kit:
     sys.exit("ui/scripts/tests/sidebar-review/review.py is gone")
