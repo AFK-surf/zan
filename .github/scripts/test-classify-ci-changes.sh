@@ -73,11 +73,14 @@ assert_case() {
   local want_ui="$8"
   local want_browser="$9"
   local want_leak_long="${10:-false}"
-  # the updater column says true (both updater jobs), false (neither) or linux (the Linux job without the Windows one)
+  # the updater column says true (both updater jobs), false (neither) or just one OS
   local want_updater_win="${want_updater}"
   if [[ "${want_updater}" == "linux" ]]; then
     want_updater=true
     want_updater_win=false
+  elif [[ "${want_updater}" == windows ]]; then
+    want_updater=false
+    want_updater_win=true
   fi
 
   local out_file="${WORK}/out.txt"
@@ -337,7 +340,8 @@ HEAD="$(commit_paths docs/only.md)"
 assert_case "push-main-empty-before" push "" "" "${HEAD}" true true true true true
 assert_case "push-main-zero-before" push "" "0000000000000000000000000000000000000000" "${HEAD}" true true true true true
 assert_case "push-main-unreachable-before" push "" "deadbeefdeadbeefdeadbeefdeadbeefdeadbeef" "${HEAD}" true true true true true
-assert_case "other-event-fallback" workflow_dispatch "" "" "${HEAD}" true true true true true
+assert_case "schedule-cache-jobs" schedule "" "" "${HEAD}" windows true true false
+assert_case "manual-full" workflow_dispatch "" "" "${HEAD}" true true true true true
 
 # 11. leak_long: true for each of verify-native-ui.sh's LEAK_LONG_PATHS (ui/deps.env, frame_log, the script itself,
 #     zan_invar_abi.h and ci.yml are in the cases above), false for their neighbours
@@ -403,7 +407,7 @@ for BROKEN in missing failing; do
   assert_case "pr-leak-long-script-${BROKEN}" pull_request "${BROKEN_SHA}" "" "$(git -C "${REPO}" rev-parse HEAD)" false false false false true
 done
 
-# 12. Verify ci.yml draft vs ready gating & ready_for_review trigger, and that leak_long reaches the leak gate
+# 12. Draft and ready PRs have identical gates. Also verify that leak_long reaches the leak gate.
 python3 - "${CI_YML}" <<'PY'
 import os, re, sys
 
@@ -418,7 +422,9 @@ m_types = re.search(r"(?m)^    types:\s*\[([^\]]+)\]", m_pr.group("body"))
 if not m_types:
     sys.exit("ci.yml on.pull_request missing types: [...]")
 types = {t.strip() for t in m_types.group(1).split(",") if t.strip()}
-required_types = {"opened", "synchronize", "reopened", "ready_for_review"}
+required_types = {"opened", "synchronize", "reopened"}
+if "ready_for_review" in types:
+    sys.exit("ci.yml must not rerun the same Linux checks when a draft becomes ready")
 if not required_types.issubset(types):
     sys.exit(f"ci.yml on.pull_request.types missing {required_types - types}")
 
@@ -442,7 +448,6 @@ def eval_gh_if(expr_str, ui, event_name, draft):
     py = expr_str
     py = py.replace("needs.changes.outputs.ui == 'true'", str(ui))
     py = py.replace("github.event_name != 'pull_request'", str(event_name != "pull_request"))
-    py = py.replace("github.event.pull_request.draft == false", str(draft is False))
     py = py.replace("&&", " and ").replace("||", " or ")
     if any(tok in py for tok in ("needs.", "github.")):
         sys.exit(f"unexpected unparsed token in native-ui if: {expr_str!r}")
@@ -450,7 +455,7 @@ def eval_gh_if(expr_str, ui, event_name, draft):
 
 cases = [
     ("draft PR with ui=true skips macOS", True, "pull_request", True, False),
-    ("ready PR with ui=true runs macOS", True, "pull_request", False, True),
+    ("ready PR with ui=true skips macOS", True, "pull_request", False, False),
     ("ready PR with ui=false skips macOS", False, "pull_request", False, False),
     ("push main with ui=true runs macOS", True, "push", None, True),
     ("push main with ui=false skips macOS", False, "push", None, False),
@@ -491,11 +496,11 @@ if "    if: needs.changes.outputs.updater == 'true'\n" not in m_upd.group("body"
 if "bash .github/scripts/test-classify-ci-changes.sh" not in m_upd.group("body"):
     sys.exit("ci.yml updater job must run .github/scripts/test-classify-ci-changes.sh")
 m_upd_win = re.search(r"(?m)^  updater-win:\n(?P<body>(?:(?:    .*|)\n)+?)(?=^  [a-zA-Z0-9_-]+:|\Z)", text)
-if not m_upd_win or "    if: needs.changes.outputs.updater_win == 'true'\n" not in m_upd_win.group("body"):
-    sys.exit("ci.yml updater-win must run on if: needs.changes.outputs.updater_win == 'true'")
+if not m_upd_win or "    if: needs.changes.outputs.updater_win == 'true' && github.event_name != 'pull_request'\n" not in m_upd_win.group("body"):
+    sys.exit("ci.yml updater-win must require updater_win and exclude pull requests")
 m_upd_win_sfx = re.search(r"(?m)^  updater-win-sfx:\n(?P<body>(?:(?:    .*|)\n)+?)(?=^  [a-zA-Z0-9_-]+:|\Z)", text)
-if not m_upd_win_sfx or "    if: needs.changes.outputs.updater_win == 'true'\n" not in m_upd_win_sfx.group("body"):
-    sys.exit("ci.yml updater-win-sfx must run on if: needs.changes.outputs.updater_win == 'true'")
+if not m_upd_win_sfx or "    if: needs.changes.outputs.updater_win == 'true' && github.event_name != 'pull_request' && github.event_name != 'schedule'\n" not in m_upd_win_sfx.group("body"):
+    sys.exit("ci.yml updater-win-sfx must require updater_win and exclude pull requests and schedules")
 for job, m_job, platform, lib in (("native-ui", m_mac, "darwin-arm64", "libzan_invar_shell.dylib"),
                                   ("native-ui-win", m_win, "win32-x64", "zan_invar_shell.dll")):
     body = m_job.group("body")
@@ -937,6 +942,7 @@ for OFF in docs/architecture.md ui/packages/zan_shell/src/sidebar.pion ui/packag
 done
 HEAD="$(commit_paths docs/only.md)"
 assert_cold "sidebar-cold-push-no-before" push "" "${HEAD}" true
+assert_cold "sidebar-cold-schedule" schedule "" "${HEAD}" true
 assert_cold "sidebar-cold-other-event" workflow_dispatch "" "${HEAD}" true
 assert_cold "sidebar-cold-merge-group-no-base" merge_group "" "${HEAD}" true
 
@@ -993,6 +999,21 @@ for need in ("changes", "sidebar-cold-inputs", "integration-required"):
     if need not in jobs:
         sys.exit(f"ci.yml missing job {need}")
 changes = jobs["changes"]
+if "  workflow_dispatch:\n" not in text or "  schedule:\n    - cron: '17 */4 * * *'\n" not in text:
+    sys.exit("ci.yml must support manual runs and four-hour main cache warming")
+if "      actions: read\n" not in changes or "GH_TOKEN:" not in changes:
+    sys.exit("changes needs Actions read access to verify a main push")
+import runpy
+reuse = runpy.run_path(f"{root}/.github/scripts/main-ci-reuse.py")
+writers = {re.search(r"(?m)^    name: (.+)$", body)[1] for body in jobs.values() if "actions/cache/save@" in body}
+if reuse["GROUP_PATHS"].keys() != reuse["GROUP_WRITERS"].keys():
+    sys.exit("each cache group needs both writers and scheduled refresh inputs")
+if writers != set().union(*reuse["GROUP_WRITERS"].values()) or not text.startswith("name: " + reuse["WORKFLOW"] + "\n"):
+    sys.exit("main-ci-reuse.py must track the workflow and all its cache-writing job names")
+for source in (text, read(".github/actions/setup-win-pion/action.yml")):
+    for guard in re.findall(r"(?m)^ +if: (.+)\n +uses: actions/cache/save@", source):
+        if not guard.startswith("github.ref == 'refs/heads/main' && steps."):
+            sys.exit(f"main cache saves must include scheduled and manual main runs: {guard}")
 for line in ("      sidebar_cold: ${{ steps.filter.outputs.sidebar_cold }}\n",
              "          MERGE_GROUP_BASE_SHA: ${{ github.event.merge_group.base_sha }}\n",
              "          HEAD_SHA: ${{ github.event.merge_group.head_sha || github.sha }}\n"):
@@ -1139,7 +1160,7 @@ def needs(outputs=None, changes="success", **results):
         n[job] = {"result": results.get(job.replace("-", "_"), "success" if due else "skipped"), "outputs": {}}
     return n
 
-def run(n, event="pull_request", draft="false", raw=None):
+def run(n, event="merge_group", draft="", raw=None):
     env = {k: v for k, v in os.environ.items() if k != "GITHUB_STEP_SUMMARY"}
     env.update(NEEDS_JSON=raw if raw is not None else json.dumps(n), EVENT_NAME=event, PR_DRAFT=draft)
     p = subprocess.run([sys.executable, "-I", "-B", judge], env=env, capture_output=True, text=True)
@@ -1152,9 +1173,6 @@ cases = [
     ("ui and browser: both platforms and their browser gates pass", needs({"ui": "true", "browser": "true"}), {}, 0),
     ("merge group: everything due and green", needs(ALL), {"event": "merge_group", "draft": ""}, 0),
     ("push: everything due and green", needs(ALL), {"event": "push", "draft": ""}, 0),
-    ("draft pull request: native-ui skipped as planned", needs({"ui": "true"}, native_ui="skipped"), {"draft": "true"}, 0),
-    ("draft skips only the Mac desktop gate", needs(ALL, native_ui="skipped", browser_mac="skipped"), {"draft": "true"}, 0),
-    ("Windows desktop missing on draft", needs(ALL, native_ui="skipped", browser_mac="skipped", browser_win="skipped"), {"draft": "true"}, 1),
     ("Mac desktop skipped", needs(ALL, browser_mac="skipped"), {}, 1),
     ("Windows desktop failed", needs(ALL, browser_win="failure"), {}, 1),
     ("classification failed", needs(changes="failure"), {}, 1),
@@ -1166,7 +1184,6 @@ cases = [
     ("due job failed", needs(ALL, updater="failure"), {}, 1),
     ("due job cancelled", needs(ALL, native_ui_win="cancelled"), {}, 1),
     ("due job skipped", needs({"sidebar_cold": "true"}, sidebar_cold_inputs="skipped"), {}, 1),
-    ("ready pull request: native-ui skipped although due", needs({"ui": "true"}, native_ui="skipped"), {}, 1),
     ("merge group: native-ui skipped although due", needs({"ui": "true"}, native_ui="skipped"), {"event": "merge_group", "draft": ""}, 1),
     ("job not due ran anyway", needs(win_installer_smoke="success"), {}, 1),
     ("job not due failed", needs(updater_win="failure"), {}, 1),
@@ -1179,6 +1196,34 @@ cases = [
     ("needs missing a job", {k: v for k, v in needs(ALL).items() if k != "sidebar-cold-inputs"}, {}, 1),
     ("needs with a job the table does not know", {**needs(ALL), "new-job": {"result": "success", "outputs": {}}}, {}, 1),
 ]
+LINUX = {"updater", "sidebar-cold-inputs"}
+WARM = {"native-ui", "native-ui-win", "updater-win", "win-installer-smoke", "sidebar-cold-inputs"}
+for label, event, draft, outputs, due in (
+    ("ready PR", "pull_request", "false", ALL, LINUX),
+    ("draft PR", "pull_request", "true", ALL, LINUX),
+    ("UI-only PR", "pull_request", "false", {"ui": "true", "browser": "true"}, set()),
+    ("queued group", "merge_group", "", ALL, set(JOBS)),
+    ("push without proof", "push", "", ALL, set(JOBS)),
+    ("verified push with cold caches", "push", "", {**ALL, "browser": "false", "leak_long": "false"}, set(JOBS) - {"browser-mac", "browser-win"}),
+    ("verified warm push", "push", "", FALSE, set()),
+    ("scheduled warm", "schedule", "", {DUE[j]: "true" for j in WARM}, WARM),
+    ("scheduled UI only", "schedule", "", {"ui": "true"}, {"native-ui", "native-ui-win"}),
+    ("idle schedule", "schedule", "", FALSE, set()),
+    ("manual", "workflow_dispatch", "", ALL, set(JOBS)),
+):
+    kw = dict(event=event, draft=draft)
+    results = {j.replace("-", "_"): "success" if j in due else "skipped" for j in JOBS}
+    cases.append((label, needs(outputs, **results), kw, 0))
+    for job in JOBS:
+        wrong = "skipped" if job in due else "success"
+        cases.append((f"{label}: {job} {wrong}", needs(outputs, **{**results, job.replace("-", "_"): wrong}), kw, 1))
+cases.extend([
+    ("schedule with updater", needs({"updater": "true"}), {"event": "schedule"}, 1),
+    ("schedule with browser", needs({"browser": "true"}, browser_mac="skipped", browser_win="skipped"), {"event": "schedule"}, 1),
+    ("schedule with leak gate", needs({"leak_long": "true"}), {"event": "schedule"}, 1),
+    ("empty dispatch", needs(), {"event": "workflow_dispatch"}, 1),
+    ("unknown event", needs(), {"event": "unknown"}, 1),
+])
 for label, n, kw, want in cases:
     rc, out = run(n, **kw)
     if rc != want:
@@ -1194,5 +1239,163 @@ for want in ("FAIL  updater: due, result 'failure'", "FAIL  native-ui: due, resu
 print(len(cases) + 4)
 PY
 PASS_COUNT=$((PASS_COUNT + 1))
+
+# 19. Exercise the real main classifier with a local Actions API stub and actual Git history.
+check_main() {
+  local head="$1"
+  python3 - "${SCRIPT}" "${REPO}" "${BASE_SHA}" "${head}" "$2" <<'PYTEST'
+import json, os, runpy, subprocess, sys, threading
+from datetime import datetime, timedelta, timezone
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import parse_qs, urlsplit
+
+script, repo, base, head, mode = sys.argv[1:]
+class Actions(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+    disable_nagle_algorithm = True
+
+    def log_message(self, *args):
+        pass
+
+    def do_GET(self):
+        self.server.clients.add(self.client_address)
+        target = urlsplit(self.path)
+        prefix = "/repos/fixture/fixture/actions/"
+        params = parse_qs(target.query)
+        if self.headers.get("Authorization") != "Bearer fixture" or not target.path.startswith(prefix):
+            self.send_error(403)
+            return
+        path = target.path[len(prefix):]
+        if path == "workflows/ci.yml/runs" and params.get("event") == ["merge_group"] and params.get("head_sha") == [head]:
+            data = self.server.mq
+        elif path == "workflows/ci.yml/runs" and params.get("branch") == ["main"] and "head_sha" not in params:
+            data = self.server.main
+        elif path in self.server.jobs:
+            self.server.lookups.append(path)
+            data = self.server.jobs[path]
+        else:
+            data = None
+        if data is None:
+            self.send_error(503)
+            return
+        body = json.dumps(data).encode()
+        self.send_response(200)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+server = ThreadingHTTPServer(("127.0.0.1", 0), Actions)
+threading.Thread(target=server.serve_forever, args=(0.01,), daemon=True).start()
+
+def run(event, age=1, **fields):
+    created = datetime.now(timezone.utc) - timedelta(hours=age)
+    return dict(name="CI (Native UI & Updater)", event=event, head_sha=head if event == "merge_group" else base,
+                head_branch="main", status="completed", conclusion="success", id=1,
+                created_at=created.strftime("%Y-%m-%dT%H:%M:%SZ")) | fields
+
+group, warm = run("merge_group", head_branch="gh-readonly-queue/main/pr-1"), run("push")
+mac = "Native GPU UI (Pion+Invar macOS Tests & AppKit Smoke)"
+win = "Native GPU UI (Pion+Invar Windows DLL & Win32 Embed Smoke)"
+linux = "Go Updater Tests & Cross-Compile"
+writers = [mac, win, linux, "Go Updater Tests (Windows)", "Windows Single-File Pion+Invar SFX E2E Smoke",
+           "Sidebar Review Cold Inputs"]
+verified = {"updater", "updater_win", "installer", "ui", "sidebar_cold"}
+full = verified | {"browser", "leak_long"}
+scheduled = verified - {"updater"}
+
+def jobs(names):
+    return {"jobs": [dict(name=name, conclusion="success" if name in names else "skipped") for name in writers]}
+
+def check(label, want, mq=group, recent=(warm,), succeeded=writers, ref="refs/heads/main",
+          event="push", token="fixture", older=()):
+    server.mq = {"workflow_runs": [mq]} if mq else None
+    server.main = {"workflow_runs": recent} if recent is not None else None
+    server.jobs = {"runs/1/jobs": jobs(succeeded), "runs/3/jobs": jobs(older), "runs/2/jobs": jobs([])}
+    server.jobs["runs/4/jobs"] = None
+    server.lookups = []
+    server.clients = set()
+    env = dict(os.environ, GITHUB_API_URL=f"http://127.0.0.1:{server.server_port}", GH_TOKEN=token,
+               GITHUB_REF=ref, GITHUB_REPOSITORY="fixture/fixture", GITHUB_SHA=head, HEAD_SHA=head,
+               EVENT_NAME=event, PUSH_BEFORE_SHA=base, REPO_DIR=repo, GITHUB_OUTPUT="")
+    output = subprocess.check_output(["bash", script], env=env, text=True, stderr=subprocess.PIPE)
+    active = {k for k, v in (line.split("=") for line in output.splitlines()) if v == "true"}
+    if active != want:
+        sys.exit(f"main {event} {label}: {active}, want {want}")
+
+if mode == "normal":
+    for event in ("push", "workflow_dispatch", "schedule"):
+        check(event, set(), recent=[run("push", 0, id=2), run(event)])
+    for field, value in (("head_sha", base), ("status", "in_progress"), ("event", "push"),
+                         ("conclusion", "failure"), ("name", "other workflow"),
+                         ("head_branch", "gh-readonly-queue/other/pr-1"), ("head_branch", "main")):
+        check(field, full, mq={**group, field: value})
+    check("API error", full, mq=None)
+    check("other branch", full, ref="refs/heads/topic")
+    check("only no-op runs", verified, recent=[run("push", id=2)])
+    check("skipped writers", verified, succeeded=[])
+    check("wrong branch", verified, recent=[run("push", head_branch="topic")])
+    check("expired", verified, recent=[run("schedule", 4)])
+    check("unavailable commit", verified, recent=[run("push", head_sha="0" * 40)])
+    check("Linux only", verified - {"updater"}, succeeded=[linux])
+    check("macOS only", verified, succeeded=[mac])
+    check("both desktops", verified - {"ui"}, succeeded=[mac, win])
+    history = [run("push", 2, id=3), warm]
+    check("separate UI runs", verified, recent=history, succeeded=[mac], older=[win])
+    check("independent windows", verified - {"ui", "updater"}, recent=history, succeeded=[linux], older=[mac, win])
+    check("newest writer wins", verified, recent=[*history[:1], run("push", head_sha="0"*40)], older=writers)
+
+    check("main list unavailable", verified, recent=None)
+    interrupted = [warm, run("push", 2, id=4), run("push", 3, id=3)]
+    check("jobs API fails mid-scan", verified - {"updater"}, recent=interrupted, succeeded=[linux], older=writers)
+    if server.lookups != ["runs/1/jobs", "runs/4/jobs"]:
+        sys.exit(f"expected a single scan stopping on error, got {server.lookups}")
+    check("scan cap", verified, recent=[run("push", id=2)] * 30 + [run("push", 2)])
+    if len(server.lookups) != 30 or len(server.clients) != 1:
+        sys.exit("main lookup must stop at 30 job lists on one HTTP connection")
+
+    # Raise at the same boundary as the HTTP client's deadline, without a real 20-second stall.
+    reuse = runpy.run_path(os.path.join(os.path.dirname(script), "main-ci-reuse.py"))["reuse"]
+    def timeout_api(path):
+        if "event=merge_group" in path:
+            return {"workflow_runs": [group]}
+        if "branch=main" in path:
+            return {"workflow_runs": interrupted}
+        if path.startswith("runs/1/"):
+            return jobs([linux])
+        raise TimeoutError("deadline")
+    os.chdir(repo)
+    if reuse(head, False, verified, timeout_api, datetime.now(timezone.utc)) != {"browser", "leak_long", "updater"}:
+        sys.exit("timeout discarded a queue proof or an earlier cache hit")
+
+    same = [run("schedule", 23, head_sha=head)]
+    check("same SHA", set(), event="schedule", recent=same)
+    check("partial", scheduled - {"ui"}, event="schedule", recent=same, succeeded=[mac, win])
+    check("partial UI", scheduled, event="schedule", recent=same, succeeded=[mac])
+    check("unavailable base", scheduled, event="schedule", recent=[run("push", head_sha="0" * 40)])
+    check("expired", scheduled, event="schedule", recent=[run("push", 24, head_sha=head)])
+    check("API failure", scheduled, event="schedule", recent=None)
+    check("missing token", scheduled, event="schedule", recent=same, token="")
+elif mode.startswith("schedule-"):
+    wanted = set(filter(None, mode.split("-")[1:]))
+    check(mode, wanted, event="schedule", recent=[run("push", 23)])
+    check("expired " + mode, scheduled, event="schedule", recent=[run("push", 24)])
+else:
+    check(mode, verified)
+server.shutdown()
+server.server_close()
+PYTEST
+  PASS_COUNT=$((PASS_COUNT + 1))
+}
+check_main "$(commit_paths .github/workflows/ci.yml)" normal
+check_main "$(commit_paths docs/guide.md)" schedule-
+check_main "$(commit_paths ui/packages/zan_shell/src/sidebar.pion)" schedule-ui
+check_main "$(commit_paths installer/ui/src/main.pion)" schedule-installer
+check_main "$(commit_paths updater/cmd/zan-launcher/main.go)" schedule-updater_win-installer
+check_main "$(commit_paths engine/VERSION)" schedule-sidebar_cold
+check_main "$(commit_paths ui/deps.env)" schedule-ui-installer
+for input in ui/deps.env installer/deps.env go.mod go.sum updater/go.mod updater/go.sum engine/VERSION \
+  engine-manifest.json engine/patches/manifest.json; do
+  check_main "$(commit_paths .github/workflows/ci.yml "${input}")" "${input}"
+done
 
 echo "test-classify-ci-changes: PASS (${PASS_COUNT} checks, bulk_bytes=${BULK_BYTES})"

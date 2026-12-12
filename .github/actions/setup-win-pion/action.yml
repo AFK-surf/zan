@@ -75,7 +75,7 @@ runs:
         "$OUT_DIR/pionc_win_s3.exe" --version
 
     - name: Save bootstrapped Windows pionc toolchain (main only)
-      if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.pion-cache.outputs.cache-hit != 'true'
+      if: github.ref == 'refs/heads/main' && steps.pion-cache.outputs.cache-hit != 'true'
       uses: actions/cache/save@v4
       with:
         path: |

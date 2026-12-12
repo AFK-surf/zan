@@ -15,48 +15,28 @@ import sys
 
 OUTPUTS = ("updater", "updater_win", "installer", "ui", "browser", "leak_long", "sidebar_cold")
 
-# job id -> (its `if:` in ci.yml, whether it is due given the classification, the event and the draft flag)
+# One definition for both --spec and the gate. Ready and draft PRs use the same Linux checks.
+def job(output, *excluded):
+    expr = f"needs.changes.outputs.{output} == 'true'"
+    for event in excluded:
+        expr += f" && github.event_name != '{event}'"
+    return expr, lambda outputs, event: outputs[output] and event not in excluded
+
+
 JOBS = {
-    "updater": (
-        "needs.changes.outputs.updater == 'true'",
-        lambda o, event, draft: o["updater"],
-    ),
-    "updater-win": (
-        "needs.changes.outputs.updater_win == 'true'",
-        lambda o, event, draft: o["updater_win"],
-    ),
-    "updater-win-sfx": (
-        "needs.changes.outputs.updater_win == 'true'",
-        lambda o, event, draft: o["updater_win"],
-    ),
-    "win-installer-smoke": (
-        "needs.changes.outputs.installer == 'true'",
-        lambda o, event, draft: o["installer"],
-    ),
-    "native-ui": (
-        "needs.changes.outputs.ui == 'true' && (github.event_name != 'pull_request' || github.event.pull_request.draft == false)",
-        lambda o, event, draft: o["ui"] and (event != "pull_request" or not draft),
-    ),
-    "native-ui-win": (
-        "needs.changes.outputs.ui == 'true'",
-        lambda o, event, draft: o["ui"],
-    ),
-    "browser-mac": (
-        "needs.changes.outputs.browser == 'true' && (github.event_name != 'pull_request' || github.event.pull_request.draft == false)",
-        lambda o, event, draft: o["browser"] and (event != "pull_request" or not draft),
-    ),
-    "browser-win": (
-        "needs.changes.outputs.browser == 'true'",
-        lambda o, event, draft: o["browser"],
-    ),
-    "sidebar-cold-inputs": (
-        "needs.changes.outputs.sidebar_cold == 'true'",
-        lambda o, event, draft: o["sidebar_cold"],
-    ),
+    "updater": job("updater"),
+    "updater-win": job("updater_win", "pull_request"),
+    "updater-win-sfx": job("updater_win", "pull_request", "schedule"),
+    "win-installer-smoke": job("installer", "pull_request"),
+    "native-ui": job("ui", "pull_request"),
+    "native-ui-win": job("ui", "pull_request"),
+    "browser-mac": job("browser", "pull_request", "schedule"),
+    "browser-win": job("browser", "pull_request", "schedule"),
+    "sidebar-cold-inputs": job("sidebar_cold"),
 }
 
 
-def judge(needs, event, draft):
+def judge(needs, event):
     """Return (ok, report lines)."""
     lines, ok = [], True
 
@@ -80,12 +60,18 @@ def judge(needs, event, draft):
         if value not in ("true", "false"):
             bad(f"changes: output {name}={value!r} (must be 'true' or 'false')")
         outputs[name] = value == "true"
+    if event not in ("pull_request", "merge_group", "push", "schedule", "workflow_dispatch"):
+        bad(f"unknown event {event!r}")
+    if event == "schedule" and any(outputs[k] for k in ("updater", "browser", "leak_long")):
+        bad("schedule may only select cache jobs")
+    if event == "workflow_dispatch" and not all(outputs.values()):
+        bad("workflow_dispatch must select the full matrix")
     if not ok:
         return ok, lines
     lines.append("ok    changes: success (" + " ".join(f"{k}={raw[k]}" for k in OUTPUTS) + ")")
     for job, (_, due_fn) in JOBS.items():
         result = needs[job].get("result")
-        due = due_fn(outputs, event, draft)
+        due = due_fn(outputs, event)
         if due and result == "success":
             lines.append(f"ok    {job}: success")
         elif due:
@@ -111,7 +97,7 @@ def main(argv):
         return 1
     event = os.environ.get("EVENT_NAME", "")
     draft = os.environ.get("PR_DRAFT", "") == "true"
-    ok, lines = judge(needs, event, draft)
+    ok, lines = judge(needs, event)
     head = f"Integration Required ({event}{', draft' if draft else ''}): {'PASS' if ok else 'FAIL'}"
     report = "\n".join([head, *lines])
     print(report)
