@@ -25,6 +25,10 @@ JOBS = {
         "needs.changes.outputs.updater_win == 'true'",
         lambda o, event, draft: o["updater_win"],
     ),
+    "updater-win-sfx": (
+        "needs.changes.outputs.updater_win == 'true'",
+        lambda o, event, draft: o["updater_win"],
+    ),
     "win-installer-smoke": (
         "needs.changes.outputs.installer == 'true'",
         lambda o, event, draft: o["installer"],

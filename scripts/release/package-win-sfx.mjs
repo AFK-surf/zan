@@ -11,7 +11,10 @@
 // package-win.mjs passes its own signer. Run directly, the Certum SimplySign credentials
 // of sign-win.mjs in the environment turn signing on:
 //   node scripts/release/package-win-sfx.mjs --src <stagedDir> --version <ver> --out <out.exe>
-//     [--ui <zan-setup-ui.exe>] [--require-signing | --skip-signing]
+//     [--ui <zan-setup-ui.exe>] [--scope machine] [--require-signing | --skip-signing]
+//
+// --scope machine links the stub as the per-machine installer (%ProgramFiles%\Zan,
+// the layout of zan-installer.nsi); without it the stub keeps the per-user layout.
 import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
@@ -30,9 +33,12 @@ const UNSIGNED = { enabled: false, async signFiles() {} };
  * its own stub reads it. `signer` is a createWinSigner() result; `tools` replaces the Go build and the
  * packer in tests.
  */
-export async function packWinSfx({ src, version, outPath, uiExe = "", signer = UNSIGNED, tools = {} }) {
+export async function packWinSfx({ src, version, outPath, uiExe = "", scope = "user", signer = UNSIGNED, tools = {} }) {
   // An installer of an earlier run must not pass for this one's if anything below fails.
   fs.rmSync(outPath, { force: true });
+  if (scope !== "user" && scope !== "machine") {
+    throw new Error(`packWinSfx: unknown installer scope ${JSON.stringify(scope)} (expected "user" or "machine")`);
+  }
   // Go and the packer inherit this environment; only the signer may hold the credentials.
   const exposed = CREDENTIAL_ENV_KEYS.filter((key) => process.env[key] !== undefined);
   if (exposed.length > 0) {
@@ -47,7 +53,7 @@ export async function packWinSfx({ src, version, outPath, uiExe = "", signer = U
     run.buildWinGoExe({
       pkg: "./cmd/zan-setup",
       out: stubExe,
-      ldflags: "-H=windowsgui -s -w",
+      ldflags: scope === "machine" ? "-H=windowsgui -s -w -X main.installScope=machine" : "-H=windowsgui -s -w",
       version,
       description: "Zan Setup",
       filename: "Zan-Setup.exe",
@@ -94,13 +100,14 @@ export async function packWinSfx({ src, version, outPath, uiExe = "", signer = U
 }
 
 function parseArgs(argv) {
-  const out = { src: "", version: "", outPath: "", uiExe: "" };
+  const out = { src: "", version: "", outPath: "", uiExe: "", scope: "user" };
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
     if (a === "--src" && argv[i + 1]) out.src = path.resolve(argv[++i]);
     else if (a === "--version" && argv[i + 1]) out.version = argv[++i];
     else if (a === "--out" && argv[i + 1]) out.outPath = path.resolve(argv[++i]);
     else if (a === "--ui" && argv[i + 1]) out.uiExe = path.resolve(argv[++i]);
+    else if (a === "--scope" && argv[i + 1]) out.scope = argv[++i];
   }
   return out;
 }
@@ -114,7 +121,7 @@ if (process.argv[1] && fs.realpathSync(path.resolve(process.argv[1])) === fileUR
     if (opts.outPath) fs.rmSync(opts.outPath, { force: true });
     if (!opts.src || !opts.version || !opts.outPath) {
       throw new Error(
-        "Usage: node scripts/release/package-win-sfx.mjs --src <stagedDir> --version <ver> --out <out.exe> [--ui <zan-setup-ui.exe>] [--require-signing | --skip-signing]",
+        "Usage: node scripts/release/package-win-sfx.mjs --src <stagedDir> --version <ver> --out <out.exe> [--ui <zan-setup-ui.exe>] [--scope machine] [--require-signing | --skip-signing]",
       );
     }
     const signer = createWinSigner({

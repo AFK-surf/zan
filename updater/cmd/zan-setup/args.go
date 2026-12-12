@@ -11,6 +11,7 @@ type setupOptions struct {
 	NoLaunch       bool
 	NoDesktop      bool
 	DefaultBrowser bool
+	Elevated       bool
 	InstallDir     string
 	UninstDir      string
 }
@@ -37,6 +38,8 @@ func parseSetupArgs(args []string, rawCmdLine string) setupOptions {
 			opts.NoDesktop = true
 		case upper == "--DEFAULT-BROWSER":
 			opts.DefaultBrowser = true
+		case upper == "--ZAN-ELEVATED":
+			opts.Elevated = true
 		case strings.HasPrefix(upper, "/D="):
 			opts.InstallDir = strings.Trim(a[3:], `"`)
 		case strings.HasPrefix(upper, "--DIR="):

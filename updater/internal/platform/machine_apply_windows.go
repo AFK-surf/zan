@@ -540,27 +540,7 @@ func ElevateMachineApplyWindows(protectedUpdaterExe, workDir, envelopePath, inst
 		return 1, fmt.Errorf("protected updater: %w", err)
 	}
 	_ = f.Close()
-	verb, _ := syscall.UTF16PtrFromString("runas")
-	file, _ := syscall.UTF16PtrFromString(protectedUpdaterExe)
-	params, _ := syscall.UTF16PtrFromString(fmt.Sprintf(`machine-apply --envelope "%s" --installer "%s"`, envelopePath, installerPath))
-	dir, _ := syscall.UTF16PtrFromString(workDir)
-	sei := shellExecuteInfoW{cbSize: uint32(unsafe.Sizeof(shellExecuteInfoW{})), fMask: 0x00000140, lpVerb: verb, lpFile: file, lpParameters: params, lpDirectory: dir}
-	if ok, _, callErr := procShellExecuteExW.Call(uintptr(unsafe.Pointer(&sei))); ok == 0 {
-		if errno, ok := callErr.(syscall.Errno); ok && uint32(errno) == 1223 {
-			return 1223, ErrUACCancelled
-		}
-		return 1, fmt.Errorf("ShellExecuteExW(runas) failed: %w", callErr)
-	}
-	if sei.hProcess == 0 {
-		return 1, errors.New("ShellExecuteExW(runas) returned empty process handle")
-	}
-	defer procCloseHandleWin.Call(sei.hProcess)
-	_, _, _ = procWaitForSingle.Call(sei.hProcess, 0xFFFFFFFF)
-	var code uint32
-	if got, _, _ := procGetExitCode.Call(sei.hProcess, uintptr(unsafe.Pointer(&code))); got == 0 {
-		return 1, errors.New("GetExitCodeProcess failed after elevated machine-apply")
-	}
-	return int(code), nil
+	return RunElevated(protectedUpdaterExe, fmt.Sprintf(`machine-apply --envelope "%s" --installer "%s"`, envelopePath, installerPath), workDir)
 }
 
 // ExecSetupProcess runs the verified private Setup copy with fixed controlled args

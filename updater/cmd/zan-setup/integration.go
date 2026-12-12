@@ -112,7 +112,7 @@ func applyShortcutsAtomically(specs []shortcutSpec, applyFn func([]shortcutSpec)
 // pre-call state. Shortcut rollback is strictly scoped to files actually touched
 // by createShortcutsFn (via applyShortcutsAtomically), so registration failure
 // never deletes pre-existing user shortcuts.
-func applyShellIntegration(b regBackend, instDir, version string, estKB uint32, desktopShortcut bool, createShortcutsFn func(string, bool) error) error {
+func applyShellIntegration(b regBackend, instDir, version, uninstallArg string, estKB uint32, desktopShortcut bool, createShortcutsFn func(string, bool) error) error {
 	launcher := filepath.Join(instDir, "ZanLauncher.exe")
 	uninst := filepath.Join(instDir, "Uninstall.exe")
 	icoRef := filepath.Join(instDir, "zan.ico") + ",0"
@@ -123,8 +123,8 @@ func applyShellIntegration(b regBackend, instDir, version string, estKB uint32, 
 		{shellUninstallKey, "Publisher", shellPublisher},
 		{shellUninstallKey, "InstallLocation", instDir},
 		{shellUninstallKey, "DisplayIcon", icoRef},
-		{shellUninstallKey, "UninstallString", `"` + uninst + `" --uninstall`},
-		{shellUninstallKey, "QuietUninstallString", `"` + uninst + `" --uninstall /S`},
+		{shellUninstallKey, "UninstallString", strings.TrimSpace(`"` + uninst + `" ` + uninstallArg)},
+		{shellUninstallKey, "QuietUninstallString", strings.TrimSpace(`"`+uninst+`" `+uninstallArg) + " /S"},
 		{`Software\Classes\` + shellProgIDHTML, "", "Zan HTML Document"},
 		{`Software\Classes\` + shellProgIDHTML + `\DefaultIcon`, "", icoRef},
 		{`Software\Classes\` + shellProgIDHTML + `\Application`, "ApplicationName", shellAppName},

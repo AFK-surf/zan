@@ -31,6 +31,9 @@ const (
 	maxPayloadBytes     = 2 << 30  // 2 GiB hard cap for uncompressed payload
 )
 
+// SyncExtractedFile flushes each payload file ExtractPayload writes; tests replace it.
+var SyncExtractedFile = func(f *os.File) error { return f.Sync() }
+
 // ErrInstallCancelled is returned when extraction is cancelled gracefully before activation.
 var ErrInstallCancelled = errors.New("installation cancelled")
 
@@ -662,6 +665,11 @@ func ExtractPayload(exePath string, tr Trailer, dstDir string, onProgress Progre
 	return extractPayloadWithCancel(exePath, tr, dstDir, onProgress, nil)
 }
 
+// ExtractPayloadWithCancel is ExtractPayload that stops with ErrInstallCancelled once cancelCh is closed.
+func ExtractPayloadWithCancel(exePath string, tr Trailer, dstDir string, onProgress ProgressFunc, cancelCh <-chan struct{}) error {
+	return extractPayloadWithCancel(exePath, tr, dstDir, onProgress, cancelCh)
+}
+
 func extractPayloadWithCancel(exePath string, tr Trailer, dstDir string, onProgress ProgressFunc, cancelCh <-chan struct{}) error {
 	checkCancel := func() error {
 		if cancelCh == nil {
@@ -779,6 +787,10 @@ func extractPayloadWithCancel(exePath string, tr Trailer, dstDir string, onProgr
 			}
 			remaining := int64(tr.UncompressedSize - written)
 			n, copyErr := io.Copy(out, io.LimitReader(trReader, remaining+1))
+			if copyErr == nil {
+				// On disk before anything is activated from this tree.
+				copyErr = SyncExtractedFile(out)
+			}
 			closeErr := out.Close()
 			if copyErr != nil {
 				return copyErr

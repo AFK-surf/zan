@@ -493,6 +493,9 @@ if "bash .github/scripts/test-classify-ci-changes.sh" not in m_upd.group("body")
 m_upd_win = re.search(r"(?m)^  updater-win:\n(?P<body>(?:(?:    .*|)\n)+?)(?=^  [a-zA-Z0-9_-]+:|\Z)", text)
 if not m_upd_win or "    if: needs.changes.outputs.updater_win == 'true'\n" not in m_upd_win.group("body"):
     sys.exit("ci.yml updater-win must run on if: needs.changes.outputs.updater_win == 'true'")
+m_upd_win_sfx = re.search(r"(?m)^  updater-win-sfx:\n(?P<body>(?:(?:    .*|)\n)+?)(?=^  [a-zA-Z0-9_-]+:|\Z)", text)
+if not m_upd_win_sfx or "    if: needs.changes.outputs.updater_win == 'true'\n" not in m_upd_win_sfx.group("body"):
+    sys.exit("ci.yml updater-win-sfx must run on if: needs.changes.outputs.updater_win == 'true'")
 browser_step = (
     "      - name: Run real browser profile cases\n"
     "        if: needs.changes.outputs.browser == 'true'\n"
@@ -1115,10 +1118,10 @@ grep -q 'zero-React red line violated' "${WORK}/redlines-batch.log" || fail "the
 python3 - "${JUDGE}" <<'PY'
 import json, os, subprocess, sys
 judge = sys.argv[1]
-JOBS = ("updater", "updater-win", "win-installer-smoke", "native-ui", "native-ui-win", "sidebar-cold-inputs")
+JOBS = ("updater", "updater-win", "updater-win-sfx", "win-installer-smoke", "native-ui", "native-ui-win", "sidebar-cold-inputs")
 FALSE = dict(updater="false", updater_win="false", installer="false", ui="false", browser="false", leak_long="false",
              sidebar_cold="false")
-DUE = {"updater": "updater", "updater-win": "updater_win", "win-installer-smoke": "installer", "native-ui": "ui",
+DUE = {"updater": "updater", "updater-win": "updater_win", "updater-win-sfx": "updater_win", "win-installer-smoke": "installer", "native-ui": "ui",
        "native-ui-win": "ui", "sidebar-cold-inputs": "sidebar_cold"}
 
 def needs(outputs=None, changes="success", **results):
@@ -1156,6 +1159,11 @@ cases = [
     ("merge group: native-ui skipped although due", needs({"ui": "true"}, native_ui="skipped"), {"event": "merge_group", "draft": ""}, 1),
     ("job not due ran anyway", needs(win_installer_smoke="success"), {}, 1),
     ("job not due failed", needs(updater_win="failure"), {}, 1),
+    ("ZANSFX02 acceptance failed", needs({"updater_win": "true"}, updater_win_sfx="failure"), {}, 1),
+    ("ZANSFX02 acceptance cancelled", needs({"updater_win": "true"}, updater_win_sfx="cancelled"), {}, 1),
+    ("ZANSFX02 acceptance skipped although due", needs({"updater_win": "true"}, updater_win_sfx="skipped"), {}, 1),
+    ("ZANSFX02 acceptance ran although not due", needs(updater_win_sfx="success"), {}, 1),
+    ("updater_win only: both Windows installer jobs green", needs({"updater_win": "true"}), {}, 0),
     ("two jobs green, their combination red", needs(ALL, native_ui="failure", native_ui_win="failure"), {}, 1),
     ("needs missing a job", {k: v for k, v in needs(ALL).items() if k != "sidebar-cold-inputs"}, {}, 1),
     ("needs with a job the table does not know", {**needs(ALL), "new-job": {"result": "success", "outputs": {}}}, {}, 1),
