@@ -18,21 +18,38 @@ class DesktopInput:
         AX.AXUIElementSetMessagingTimeout(self.app, 1.0)
         AX.AXUIElementSetAttributeValue(self.app, "AXEnhancedUserInterface", True)
 
-    def find(self, label):
-        matches = []
-        stack = list(attr(self.app, "AXWindows") or [])
+    def nodes(self, roots):
+        stack = list(roots)
         visited = set()
         while stack:
             node = stack.pop()
             if node in visited:
                 continue
             visited.add(node)
-            if attr(node, "AXRole") in ("AXWebArea", "AXMenuBar", "AXApplication"):
+            role = attr(node, "AXRole")
+            if role in ("AXWebArea", "AXMenuBar"):
                 continue
-            if label in (attr(node, "AXTitle"), attr(node, "AXDescription")):
-                matches.append(node)
+            if role == "AXApplication":
+                # AXWindows can return the application itself. Walk only our root,
+                # never match its caption, and let visited break the self-cycle.
+                if node == self.app and node in roots:
+                    stack.extend(attr(node, "AXChildren") or [])
+                continue
+            yield node, role
             stack.extend(attr(node, "AXChildren") or [])
-        return matches
+
+    def find(self, label):
+        return [node for node, _ in self.nodes(attr(self.app, "AXWindows") or [])
+                if label in (attr(node, "AXTitle"), attr(node, "AXDescription"))]
+
+    def window_titles(self):
+        return [attr(node, "AXTitle") or ""
+                for node, role in self.nodes(attr(self.app, "AXWindows") or []) if role == "AXWindow"]
+
+    def tab_buttons(self):
+        # A window caption may repeat the active tab title. Only count sidebar buttons.
+        return [(attr(node, "AXDescription") or attr(node, "AXTitle") or "", node)
+                for node, role in self.nodes(self.find("Tabs")) if role == "AXButton"]
 
     @staticmethod
     def field_value(node):
@@ -94,6 +111,13 @@ class DesktopInput:
 
     def settings(self):
         self.key(43, Q.kCGEventFlagMaskCommand)
+
+    def quit_browser(self):
+        from AppKit import NSRunningApplication
+
+        app = NSRunningApplication.runningApplicationWithProcessIdentifier_(self.pid)
+        if app is None or not app.terminate():
+            raise RuntimeError("macOS rejected the normal termination request for the fixture browser")
 
     def text(self, value):
         self.key(0, Q.kCGEventFlagMaskCommand)

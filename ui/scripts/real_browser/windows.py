@@ -79,6 +79,24 @@ class DesktopInput:
         self.require_focus()
         keyboard.send_keys(combo, vk_packet=False)
 
+    def window_titles(self):
+        titles = []
+
+        def collect(hwnd, _):
+            if win32gui.IsWindowVisible(hwnd) and win32process.GetWindowThreadProcessId(hwnd)[1] == self.pid:
+                titles.append(win32gui.GetWindowText(hwnd))
+
+        win32gui.EnumWindows(collect, None)
+        return titles
+
+    def tab_buttons(self):
+        return [(el.window_text(), el) for group in self.find("Tabs")
+                for el in group.descendants(control_type="Button")
+                if el.is_visible() and el.rectangle().width() > 0 and el.rectangle().height() > 0]
+
+    def quit_browser(self):
+        self.shortcut("%{F4}")
+
     def text(self, value):
         self.shortcut("^a")
         self.require_focus()

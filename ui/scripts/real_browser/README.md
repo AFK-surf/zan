@@ -27,3 +27,11 @@ and unmute across confirmed tab switches. The shell
 receives ordinary native input. Chromium's Local State supplies the persistent
 profile IDs and names. Chromium's built-in version page reports the active profile path.
 Every launch must have a live Crashpad handler reporting the isolated database. These tests require a desktop with input permission.
+
+The recovery case uses its own directory and two local, uncached pages. After
+both navigations reach the session journal, it kills only its browser process,
+waits for its children to exit, then starts the same browser without a URL or
+DevTools. Each page needs one native tab button. Before activation, a deferred
+background tab can show its exact loopback address instead of its title. Click
+that row and then switch back, verifying each selection in the native window
+title. Both tabs must end with their real titles and make fresh requests.
