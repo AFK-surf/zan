@@ -893,13 +893,11 @@ void PostToMenu(base::OnceCallback<void(ZanContextMenuWidget*)> work) {
 
 LRESULT CALLBACK MenuKeyboardHook(int code, WPARAM vk, LPARAM lparam) {
   MenuInputHooks& h = Hooks();
-  auto held = [](int key) { return (::GetKeyState(key) & 0x8000) != 0; };
-  // Chords other than modifier+Enter pass (Ctrl+L, Alt+Tab), as in Pion.
+  // Chords other than modifier+Enter pass (Shift+Tab, Ctrl+L, Alt+Tab), as in
+  // Pion.
   if (code != HC_ACTION || !h.menu || !h.menu->IsOpen() ||
-      !PageMenuHookTakesKey(
-          IsModifierKey(vk),
-          held(VK_CONTROL) || held(VK_MENU) || held(VK_LWIN) || held(VK_RWIN),
-          vk == VK_RETURN)) {
+      !PageMenuHookTakesKey(IsModifierKey(vk), HeldEventFlags() != 0,
+                            vk == VK_RETURN)) {
     return ::CallNextHookEx(nullptr, code, vk, lparam);
   }
   const bool down = (HIWORD(lparam) & KF_UP) == 0;

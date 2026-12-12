@@ -283,7 +283,8 @@ PageMenuKeyAct PageMenuApplyKey(const Node& root,
 }
 
 // Whether the menu's keyboard hook takes a key: modifiers alone pass, and so
-// do chords (Ctrl/Alt/Win held) other than modifier+Enter, as the Pion level.
+// do chords (Shift/Ctrl/Alt/Win held) other than modifier+Enter, as the Pion
+// level.
 inline bool PageMenuHookTakesKey(bool modifier_key, bool chord, bool enter) {
   return !modifier_key && (!chord || enter);
 }
