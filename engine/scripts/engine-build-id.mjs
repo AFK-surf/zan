@@ -1,0 +1,244 @@
+#!/usr/bin/env node
+// Engine build identity: which repository sources a prebuilt Chromium host was compiled from.
+//
+// engine-manifest.json keeps one `build` record per published artifact:
+//   schemaVersion   which digest algorithm (DIGESTS below) produced the digests; a published version never changes
+//   source          "backfill": reconstructed after the fact from the build run's evidence, or "receipt": written by
+//                   the build job itself. Either way the record says which sources the build was given; it is not
+//                   a measurement of the binary's contents.
+//   artifactSha256  the artifact the record belongs to (the artifact's own sha256)
+//   zanCommit       the commit the host was built from (may be a pull request head that main received by rebase)
+//   zanTree         that commit's root tree; a rebase-merged commit with the same tree built the same sources
+//   chromiumCommit  the upstream Chromium commit, as engine-manifest.json at zanCommit names it
+//   overlayDigest   git tree of engine/overlay (files copied into the Chromium checkout)
+//   patchDigest     sha256 over the patch applier and every file it reads outside engine/overlay
+//   gnProfile       the args profile the host was generated with
+//   gnArgsSha256    sha256 of the args.gn gen-args.mjs writes for the platform (what the warm tree compares)
+//   platform        darwin-arm64 or win32-x64
+// The fields from zanCommit on are recomputed from git, so a record is checked against the repository, and
+// checkRecord binds it to its artifact and to the manifest that names it.
+import crypto from "node:crypto";
+import { execFileSync } from "node:child_process";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+
+export const PLATFORMS = ["darwin-arm64", "win32-x64"];
+const GN_PLATFORM = { "darwin-arm64": "mac", "win32-x64": "win" };
+export const SOURCES = ["backfill", "receipt"];
+// Profiles a record may name. A profile becomes allowed together with the gen-args.mjs support that builds it.
+export const GN_PROFILES = ["default"];
+
+// Digest algorithms, frozen once published: a new input to the applier gets a new version, so records already in
+// engine-manifest.json keep verifying.
+export const DIGESTS = {
+  1: {
+    patchInputs: [
+      "engine/scripts/apply-patches.mjs",
+      "engine/scripts/verify-child-probe-binding.mjs",
+      "ui/packages/shell_ui/shell_frame.pion",
+      "ui/packages/shell_ui/shell_style.pion",
+    ],
+  },
+};
+export const SCHEMA_VERSION = 1;
+export const PATCH_INPUTS = DIGESTS[SCHEMA_VERSION].patchInputs;
+
+// Every path whose change can change the compiled host of `platform`. A change here that is not in the host's build
+// record is engine source the published host was not built from.
+export function engineInputs(platform) {
+  if (!GN_PLATFORM[platform]) throw new Error(`unknown platform ${platform} (expected ${PLATFORMS.join(" or ")})`);
+  return [
+    "engine/VERSION",
+    "engine/gn/common.gn",
+    `engine/gn/${GN_PLATFORM[platform]}.gn`,
+    "engine/overlay",
+    "engine/scripts/gen-args.mjs",
+    ...PATCH_INPUTS,
+  ];
+}
+// Union over platforms: what a bundle for any host carries.
+export const ENGINE_INPUTS = [...new Set(PLATFORMS.flatMap(engineInputs))];
+
+export const BUILD_FIELDS = [
+  "zanCommit",
+  "zanTree",
+  "chromiumCommit",
+  "overlayDigest",
+  "patchDigest",
+  "gnProfile",
+  "gnArgsSha256",
+  "platform",
+];
+export const RECORD_FIELDS = ["schemaVersion", "source", "artifactSha256", ...BUILD_FIELDS];
+
+function git(repo, args, opts = {}) {
+  return execFileSync("git", ["-C", repo, ...args], {
+    encoding: "utf8",
+    stdio: ["ignore", "pipe", "pipe"],
+    maxBuffer: 64 * 1024 * 1024,
+    ...opts,
+  });
+}
+
+function tryGit(repo, args) {
+  try {
+    return git(repo, args).trim();
+  } catch {
+    return null;
+  }
+}
+
+export function hasCommit(repo, rev) {
+  return tryGit(repo, ["cat-file", "-e", `${rev}^{commit}`]) !== null;
+}
+
+export function ensureCommit(repo, rev, { fetch = false, remote = "origin" } = {}) {
+  if (hasCommit(repo, rev)) return;
+  if (fetch) {
+    tryGit(repo, ["fetch", "--no-tags", "--depth=1", remote, rev]);
+    if (hasCommit(repo, rev)) return;
+  }
+  throw new Error(
+    `commit ${rev} is not in ${repo}${fetch ? ` and could not be fetched from ${remote}` : " (pass --fetch to fetch it)"}`,
+  );
+}
+
+function blobAt(repo, commit, file) {
+  return tryGit(repo, ["rev-parse", "--verify", "--quiet", `${commit}:${file}`]);
+}
+
+export function showAt(repo, commit, file) {
+  return git(repo, ["show", `${commit}:${file}`]);
+}
+
+// Same content gen-args.mjs writes: common.gn and the platform profile, each without trailing whitespace.
+export function mergeGnArgs(common, plat) {
+  return `${common.trimEnd()}\n${plat.trimEnd()}\n`;
+}
+
+export function describeBuild(repo, rev, platform, { gnProfile = "default", schemaVersion = SCHEMA_VERSION } = {}) {
+  if (!GN_PLATFORM[platform]) throw new Error(`unknown platform ${platform} (expected ${PLATFORMS.join(" or ")})`);
+  if (!GN_PROFILES.includes(gnProfile)) throw new Error(`GN profile ${gnProfile} is not one of ${GN_PROFILES.join(", ")}`);
+  const algo = DIGESTS[schemaVersion];
+  if (!algo) throw new Error(`unknown schemaVersion ${schemaVersion}`);
+  const zanCommit = git(repo, ["rev-parse", "--verify", `${rev}^{commit}`]).trim();
+  const zanTree = git(repo, ["rev-parse", `${zanCommit}^{tree}`]).trim();
+  const overlayTree = blobAt(repo, zanCommit, "engine/overlay");
+  if (!overlayTree) throw new Error(`engine/overlay is missing at ${zanCommit}`);
+  const patchHash = crypto.createHash("sha256");
+  for (const file of algo.patchInputs) {
+    patchHash.update(`${file} ${blobAt(repo, zanCommit, file) ?? "absent"}\n`);
+  }
+  const gnArgs = mergeGnArgs(
+    showAt(repo, zanCommit, "engine/gn/common.gn"),
+    showAt(repo, zanCommit, `engine/gn/${GN_PLATFORM[platform]}.gn`),
+  );
+  const manifest = JSON.parse(showAt(repo, zanCommit, "engine-manifest.json"));
+  if (!/^[0-9a-f]{40}$/.test(manifest.chromiumCommit || "")) {
+    throw new Error(`engine-manifest.json at ${zanCommit} has no chromiumCommit`);
+  }
+  return {
+    zanCommit,
+    zanTree,
+    chromiumCommit: manifest.chromiumCommit,
+    overlayDigest: `git-tree:${overlayTree}`,
+    patchDigest: `sha256:${patchHash.digest("hex")}`,
+    gnProfile,
+    gnArgsSha256: crypto.createHash("sha256").update(gnArgs).digest("hex"),
+    platform,
+  };
+}
+
+// A full record for an artifact: the git-derived fields plus what binds them to the artifact.
+export function recordFor(repo, rev, platform, artifactSha256, source) {
+  return { schemaVersion: SCHEMA_VERSION, source, artifactSha256, ...describeBuild(repo, rev, platform) };
+}
+
+// Every reason the record of `platform`'s artifact in `manifest` cannot be trusted as written: its shape, its binding
+// to the artifact, platform and Chromium pin, an allowed profile and digest version, and every git-derived field.
+// Returns [] for a sound record. The CLI and the tests both go through here.
+export function checkRecord(repo, manifest, platform) {
+  const artifact = manifest.artifacts?.[platform];
+  const record = artifact?.build;
+  const problems = [];
+  const want = (field, ok, detail) => {
+    if (!ok) problems.push({ field, detail });
+  };
+  const bad = checkArtifact(manifest, platform);
+  if (bad.length) return bad;
+  if (!record || typeof record !== "object") return [{ field: "build", detail: "no build record" }];
+  for (const k of RECORD_FIELDS) {
+    want(k, k === "schemaVersion" ? Number.isInteger(record[k]) : typeof record[k] === "string" && record[k] !== "", "missing");
+  }
+  const extra = Object.keys(record).filter((k) => !RECORD_FIELDS.includes(k));
+  want("build", extra.length === 0, `unknown fields ${extra.join(", ")}`);
+  if (problems.length) return problems;
+  want("schemaVersion", Boolean(DIGESTS[record.schemaVersion]), `unknown digest version ${record.schemaVersion}`);
+  want("source", SOURCES.includes(record.source), `must be one of ${SOURCES.join(", ")}`);
+  want("artifactSha256", record.artifactSha256 === artifact.sha256, `belongs to artifact ${record.artifactSha256}, not ${artifact.sha256}`);
+  want("platform", record.platform === platform, `recorded ${record.platform} under ${platform}`);
+  want("chromiumCommit", record.chromiumCommit === manifest.chromiumCommit, `recorded ${record.chromiumCommit}, manifest pins ${manifest.chromiumCommit}`);
+  want("gnProfile", GN_PROFILES.includes(record.gnProfile), `${record.gnProfile} is not one of ${GN_PROFILES.join(", ")}`);
+  if (problems.length) return problems;
+  const actual = describeBuild(repo, record.zanCommit, platform, { schemaVersion: record.schemaVersion });
+  for (const k of BUILD_FIELDS) want(k, actual[k] === record[k], `recorded ${record[k]}, git says ${actual[k]}`);
+  return problems;
+}
+
+export const SHA256_RE = /^[0-9a-f]{64}$/;
+
+// The artifact entry itself: a strict lowercase sha256, so one artifact has exactly one spelling.
+export function checkArtifact(manifest, platform) {
+  const artifact = manifest?.artifacts?.[platform];
+  if (!artifact) return [{ field: "artifact", detail: `no ${platform} artifact` }];
+  if (!SHA256_RE.test(artifact.sha256 ?? "")) return [{ field: "sha256", detail: `${JSON.stringify(artifact.sha256)} is not 64 lowercase hex digits` }];
+  return [];
+}
+
+// What a change from `base` (the manifest before) to `head` may not do to a record: an artifact that stays (same
+// sha256, compared case-insensitively so a respelling is the same artifact) keeps its record exactly; it cannot lose
+// one, nor gain one except as a backfill. A platform the base published cannot disappear.
+export function checkRebinding(base, head, platform) {
+  const before = base?.artifacts?.[platform];
+  const after = head?.artifacts?.[platform];
+  if (before && !after) return [{ field: "artifact", detail: `${platform} artifact removed since the baseline` }];
+  const same = (a, b) => typeof a === "string" && typeof b === "string" && a.toLowerCase() === b.toLowerCase();
+  if (!before?.sha256 || !after || !same(before.sha256, after.sha256)) return [];
+  if (before.build) {
+    if (!after.build) return [{ field: "build", detail: `artifact ${after.sha256.slice(0, 12)} lost its build record` }];
+    if (JSON.stringify(before.build) !== JSON.stringify(after.build)) {
+      return [{ field: "build", detail: `artifact ${after.sha256.slice(0, 12)} already has a build record; a published record never changes` }];
+    }
+    return [];
+  }
+  if (after.build && after.build.source !== "backfill") {
+    return [{ field: "source", detail: `a record added to already-published artifact ${after.sha256.slice(0, 12)} must say source "backfill"` }];
+  }
+  return [];
+}
+
+// Engine input files of `platform` that differ between the commit a host was built from and `head`.
+export function engineDrift(repo, fromCommit, head = "HEAD", platform = "win32-x64") {
+  const out = git(repo, ["diff", "--no-renames", "--name-only", "-z", fromCommit, head, "--", ...engineInputs(platform)]);
+  return out.split("\0").filter(Boolean).sort();
+}
+
+const isMain = process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
+if (isMain) {
+  const args = process.argv.slice(2);
+  const flag = (name, fallback) => {
+    const i = args.indexOf(name);
+    return i >= 0 && i + 1 < args.length ? args[i + 1] : fallback;
+  };
+  const repo = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "..");
+  const platform = flag("--platform");
+  const source = flag("--source", "receipt");
+  if (args[0] !== "describe" || !PLATFORMS.includes(platform) || !SOURCES.includes(source) || !flag("--artifact-sha256")) {
+    console.error(
+      "Usage: node engine/scripts/engine-build-id.mjs describe --platform <darwin-arm64|win32-x64> --artifact-sha256 <hex> [--commit REV] [--source receipt|backfill]",
+    );
+    process.exit(2);
+  }
+  const record = recordFor(repo, flag("--commit", "HEAD"), platform, flag("--artifact-sha256"), source);
+  process.stdout.write(`${JSON.stringify(record, null, 2)}\n`);
+}

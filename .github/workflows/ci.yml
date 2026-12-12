@@ -46,6 +46,20 @@ jobs:
           MERGE_GROUP_BASE_SHA: ${{ github.event.merge_group.base_sha }}
           HEAD_SHA: ${{ github.event.merge_group.head_sha || github.sha }}
         run: bash .github/scripts/classify-ci-changes.sh
+      # On every run, whatever changed: which engine sources the published hosts in engine-manifest.json were not
+      # built from (the real browser cases run those hosts, so a change listed here is C++ no case has compiled), and
+      # that no published artifact's build record was changed, dropped or rebound since the base. Fails only on an
+      # unsound or rebound record; drift is reported, never blocking.
+      - name: Engine host provenance and drift
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha || github.event.before }}
+          HEAD_SHA: ${{ github.event.merge_group.head_sha || github.sha }}
+        run: |
+          baseline=()
+          if [[ -n "${BASE_SHA}" && "${BASE_SHA}" != 0000000000000000000000000000000000000000 ]]; then
+            baseline=(--baseline "${BASE_SHA}")
+          fi
+          node engine/scripts/engine-drift.mjs --fetch --head "${HEAD_SHA}" "${baseline[@]}"
 
   updater:
     name: Go Updater Tests & Cross-Compile
@@ -134,6 +148,8 @@ jobs:
             node --check engine/scripts/e2e-ax-helper.mjs
             node --check engine/scripts/probe-window-group.mjs
             node --check engine/scripts/e2e-real-engine.mjs
+            node --check engine/scripts/engine-build-id.mjs
+            node --check engine/scripts/engine-drift.mjs
             node --check scripts/release/native-host-check.mjs
             node --check scripts/release/provision-profile-mac.mjs
             node --check scripts/release/notary-mac.mjs
@@ -144,7 +160,7 @@ jobs:
             node --check scripts/release/win-signing-gate.mjs
             node --check scripts/release/win-go-build.mjs
             node --check scripts/release/publish-r2-release.mjs
-            node --test engine/scripts/sync-engine.test.mjs engine/scripts/apply-patches.test.mjs engine/scripts/probe-window-group.test.mjs scripts/release/provision-profile-mac.test.mjs scripts/release/notary-mac.test.mjs scripts/release/zan-installer.test.mjs scripts/release/packaging.test.mjs scripts/release/sign-win.test.mjs scripts/release/win-go-build.test.mjs scripts/release/r2-state.test.mjs scripts/release/r2-s3.test.mjs scripts/release/publish-r2-release.test.mjs scripts/release/size-gate.test.mjs
+            node --test engine/scripts/sync-engine.test.mjs engine/scripts/apply-patches.test.mjs engine/scripts/engine-build-id.test.mjs engine/scripts/probe-window-group.test.mjs scripts/release/provision-profile-mac.test.mjs scripts/release/notary-mac.test.mjs scripts/release/zan-installer.test.mjs scripts/release/packaging.test.mjs scripts/release/sign-win.test.mjs scripts/release/win-go-build.test.mjs scripts/release/r2-state.test.mjs scripts/release/r2-s3.test.mjs scripts/release/publish-r2-release.test.mjs scripts/release/size-gate.test.mjs
             sh .github/scripts/test-ensure-win-unzip.sh
             sh .github/scripts/test-ci-prune-caches.sh
             bash .github/scripts/test-classify-ci-changes.sh

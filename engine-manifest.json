@@ -29,6 +29,19 @@
       "size": 215787160,
       "treeSha256": "ca8ce89fcf4ea7a498c168813e7370f8de8024b76bd0c8fb972f091e7893ec49",
       "symbolsUrl": "",
+      "build": {
+        "schemaVersion": 1,
+        "source": "backfill",
+        "artifactSha256": "a07432f9b3886c1ffbc297218221ca6c43a4b1f43738d9268fe8f279426e16ef",
+        "zanCommit": "ac887be2399af5c83f6947a115bde5c45d4caec7",
+        "zanTree": "292dd1a87adc0288baddb20b0d0f621c5a5c599c",
+        "chromiumCommit": "5a8465c2f0d8a642643ed08b19b7070c354b5cad",
+        "overlayDigest": "git-tree:b7b0cdea578012894bb810c0e08854391d2b047f",
+        "patchDigest": "sha256:16ade9d07f3685f25a5f2d8024933b1ee9e869d8d38b94a38f985bb4a161af39",
+        "gnProfile": "default",
+        "gnArgsSha256": "6518d61c971fc0b15aac4e70c0c64d0ce908ab8eeb26b6fb7642708044f658fd",
+        "platform": "win32-x64"
+      },
       "deltas": [
         {
           "fromEngineVersion": "0.4.7-m160.0.8195.19",

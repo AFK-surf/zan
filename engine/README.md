@@ -11,6 +11,22 @@ Prebuilt Chromium (`//chrome`) host built from upstream `chrome` target with a m
 - `overlay/chrome/app/theme/` — Windows identity without patches: `gn/win.gn` points `branding_file_path` at `theme/zan/BRANDING` (version resource of `chrome.exe` / `chrome.dll`: `Zan`, `AFK-surf`), and `theme/chromium/win/chromium.ico` replaces the upstream application icon with a byte-identical copy of `scripts/release/zan.ico`. macOS keeps upstream branding (bundle, framework and helper names derive from it).
 - `scripts/package-mac.sh` — Inside-out ad-hoc codesigns `Chromium.app` (Helpers, `Libraries/`, Framework, outer `.app`), verifies with `codesign --verify --deep --strict`, and emits `.tar.gz` + `.sha256`.
 - `scripts/sync-engine.mjs` — Stream-downloads the pinned host archive from R2, verifies SHA-256, and atomically switches `.engine/`.
+- `scripts/engine-build-id.mjs` — Build record of a host (`describe --platform <p> --artifact-sha256 <hex> [--commit <rev>] [--source receipt|backfill]`) and `checkRecord`, the one check of a record: its artifact, platform, Chromium pin, allowed `gnProfile`, digest version (`schemaVersion`; `DIGESTS[1]` is frozen) and every git-derived field. `engineInputs(platform)` lists the repository paths that can change that platform's compiled host.
+- `scripts/engine-drift.mjs` — Checks each artifact's record (with `--baseline <rev>`, also that a published artifact's record was not changed, dropped or rebound) and lists the platform's engine inputs and Chromium pin changed since the recorded build commit. Runs in CI's always-running `changes` job and in release `resolve-version`; drift is reported, never blocking.
+
+## Build provenance
+
+Every artifact in `engine-manifest.json` carries a `build` record (`engine-build-id.mjs describe`) naming the commit the host was compiled from. The packagers copy it into `zan-version.json` as `engineBuild` (`null` for an override host).
+
+A record says which sources a build was given. It does not measure the binary.
+- `source: "receipt"` is written by the build job for the artifact it produced.
+- `source: "backfill"` is reconstructed afterwards from the build run's evidence, and is the only kind that may be added to an artifact already published.
+
+A published artifact (same `sha256`) keeps its record exactly: CI rejects a change that rewrites, drops or rebinds it.
+
+Record the commit that was actually built, even a pull request head that main later received by rebase: `zanTree` matches the rebased commit, and `--fetch` fetches an off-main `zanCommit`. A new input to the patch applier gets a new `DIGESTS` version, so published records keep verifying. An artifact without a record is reported as unverified, never as current.
+
+`0.4.9-m160.0.8195.19` win32-x64 is a backfill from its GCP run (`ac887be`, whose uploaded patch bundle hashes to the recorded `overlayDigest` and `apply-patches.mjs` blob). Its darwin-arm64 build commit was not recorded, so that host stays unverified until the next macOS engine build.
 
 ## Platform Build Requirements
 
