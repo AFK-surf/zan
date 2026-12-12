@@ -387,4 +387,7 @@ void SidebarResizeGrip::FadeIn() {
   fade_.Show();
 }
 
+BEGIN_METADATA(SidebarResizeGrip)
+END_METADATA
+
 }  // namespace zan

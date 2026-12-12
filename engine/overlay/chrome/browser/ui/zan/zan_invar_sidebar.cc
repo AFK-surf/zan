@@ -418,10 +418,13 @@ class ZanInvarSidebar::PendingArchiveObserver
 
 class ZanInvarSidebar::PendingModelObserver : public TabStripModelObserver {
  public:
+  // TabStripModelObserver tracks the models it observes and stops observing
+  // them when destroyed; M160 forbids base::ScopedObservation over
+  // TabStripModel for that reason.
   PendingModelObserver(TabStripModel* model, ZanInvarSidebar* owner)
       : owner_(owner) {
     if (model) {
-      observation_.Observe(model);
+      model->AddObserver(this);
     }
   }
   ~PendingModelObserver() override = default;
@@ -455,15 +458,12 @@ class ZanInvarSidebar::PendingModelObserver : public TabStripModelObserver {
   }
 
   void OnTabStripModelDestroyed(TabStripModel* tab_strip_model) override {
-    observation_.Reset();
     if (ZanInvarSidebar* owner = owner_) {
       owner->ClearPendingArchivesForModel(tab_strip_model);
     }
   }
 
  private:
-  base::ScopedObservation<TabStripModel, TabStripModelObserver> observation_{
-      this};
   raw_ptr<ZanInvarSidebar> owner_;
 };
 
