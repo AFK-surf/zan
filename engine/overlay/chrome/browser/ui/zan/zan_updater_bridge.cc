@@ -57,15 +57,15 @@ std::string ConfirmedWindowsMachineRoot() {
   }
   const base::FilePath root = base::FilePath(pf64).AppendASCII("Zan");
   ::CoTaskMemFree(pf64);
-  std::string marker;
-  if (!base::ReadFileToStringWithMaxSize(root.AppendASCII(".zan-installed"),
-                                         &marker, 4096)) {
-    return std::string();
+  for (const char* name : {".zan-installed", ".zan-staging"}) {
+    std::string marker;
+    if (base::ReadFileToStringWithMaxSize(root.AppendASCII(name), &marker,
+                                          4096) &&
+        HasMachineLayoutMarker(marker)) {
+      return root.AsUTF8Unsafe();
+    }
   }
-  if (marker.find("layout=machine-application-v1") == std::string::npos) {
-    return std::string();
-  }
-  return root.AsUTF8Unsafe();
+  return std::string();
 #else
   return std::string();
 #endif
@@ -227,6 +227,7 @@ UpdateStatusInfo ReadUpdateStatus(const base::FilePath& user_data_dir,
       staged.valid = !staged.version.empty() && staged.method == "installer" &&
                      staged.downloaded_bytes > 0 && IsHexSHA256(sha) &&
                      paths_ok;
+      staged.resume = pend->FindBool("resume").value_or(false);
     }
   } else if (!paths.install_root.empty()) {
     const base::FilePath install_root_path =

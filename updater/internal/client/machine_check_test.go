@@ -13,6 +13,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -333,4 +334,51 @@ func TestCheckAndStageMachineInstallerDownloadsVerifiesAndReuses(t *testing.T) {
 	if len(entries) != 1 || entries[0].Name() != platform.MachineAppDirName {
 		t.Fatalf("machine install root was modified: %v", entries)
 	}
+
+	// 6. Installed 0.4.7 is up to date, unless this installer left 0.4.7 half done: then the feed's
+	// 0.4.7 is staged again, flagged resume, for machine-apply to finish. A half install that
+	// machine-apply would refuse (another installer's, or a tree nobody claims) is never staged.
+	same := cfg
+	same.Paths = state.NewPaths(t.TempDir())
+	same.Bundle.Version = "0.4.7"
+	finished := platform.MachineInstallState{Committed: "0.4.7", Tree: "0.4.7", Intact: true}
+	same.MachineState = &finished
+	if r, err := CheckAndStage(context.Background(), same); err != nil || r.Status.State != "up_to_date" || r.Pending != nil {
+		t.Fatalf("finished 0.4.7: res=%+v err=%v", r, err)
+	}
+	ours := platform.MachineInstallState{Committed: "0.4.7", Tree: "0.4.7", Intact: true, Staging: true, StagingVersion: "0.4.7", StagingSHA256: shaHex}
+	same.MachineState = &ours
+	if r, err := CheckAndStage(context.Background(), same); err != nil || r.Status.State != "staged_app" || r.Pending == nil || r.Pending.Version != "0.4.7" || !r.Pending.Resume {
+		t.Fatalf("our unfinished 0.4.7: res=%+v err=%v", r, err)
+	}
+	// The browser's About page offers the same version only for this flag (zan_updater_policy.h).
+	var onDisk state.PendingAppUpdate
+	if err := state.ReadJSON(same.Paths.PendingFile, &onDisk); err != nil || !onDisk.Resume {
+		t.Fatalf("pending.json resume = %+v, %v", onDisk, err)
+	}
+	// Swapped but not committed: the check compares with the committed 0.4.6 and stages 0.4.7 as a
+	// newer version, still flagged resume, as About reads the 0.4.7 tree.
+	swapped := platform.MachineInstallState{Committed: "0.4.6", Tree: "0.4.7", Intact: true, Staging: true, StagingVersion: "0.4.7", StagingSHA256: shaHex}
+	same.MachineState = &swapped
+	same.Bundle.Version = "0.4.6"
+	same.Paths = state.NewPaths(t.TempDir())
+	if r, err := CheckAndStage(context.Background(), same); err != nil || r.Status.State != "staged_app" || r.Pending == nil || !r.Pending.Resume {
+		t.Fatalf("swapped, uncommitted 0.4.7: res=%+v err=%v", r, err)
+	}
+	for name, st := range map[string]platform.MachineInstallState{
+		"another installer's 0.4.7": {Committed: "0.4.6", Tree: "0.4.7", Intact: true, Staging: true, StagingVersion: "0.4.7", StagingSHA256: strings.Repeat("b", 64)},
+		"a 0.4.7 tree nobody claims": {Committed: "0.4.6", Tree: "0.4.7", Intact: true},
+	} {
+		st := st
+		same.MachineState = &st
+		same.Bundle.Version = "0.4.6"
+		r, err := CheckAndStage(context.Background(), same)
+		if err != nil || r.Status.State != "error" || r.Pending != nil || !strings.Contains(r.Status.Message, "Zan Setup") {
+			t.Fatalf("%s: res=%+v err=%v", name, r, err)
+		}
+		if _, err := os.Stat(same.Paths.PendingFile); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("%s: the resume offer was kept: %v", name, err)
+		}
+	}
+
 }

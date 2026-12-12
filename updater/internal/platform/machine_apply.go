@@ -16,7 +16,6 @@ import (
 
 	"github.com/AFK-surf/zan/updater/internal/keys"
 	"github.com/AFK-surf/zan/updater/internal/manifest"
-	"github.com/AFK-surf/zan/updater/internal/state"
 )
 
 const (
@@ -26,12 +25,11 @@ const (
 )
 
 var (
-	ErrUACCancelled       = errors.New("administrator approval was cancelled")
-	ErrNotElevated        = errors.New("machine-apply requires administrator privileges")
-	ErrMachineUpdateBusy  = errors.New("another Zan machine update is already in progress")
-	ErrInvalidCandidate   = errors.New("invalid or unsafe candidate installer")
-	ErrWatermarkDowngrade = errors.New("candidate version is not newer than installed version")
-	ErrCorruptWatermark   = errors.New("machine watermark is corrupt (refusing to reset)")
+	ErrUACCancelled      = errors.New("administrator approval was cancelled")
+	ErrNotElevated       = errors.New("machine-apply requires administrator privileges")
+	ErrMachineUpdateBusy = errors.New("another Zan machine update is already in progress")
+	ErrInvalidCandidate  = errors.New("invalid or unsafe candidate installer")
+	ErrCorruptWatermark  = errors.New("machine watermark is corrupt (refusing to reset)")
 )
 
 // MachineWatermark stores the admin-protected anti-rollback high-water mark and
@@ -58,6 +56,51 @@ type MachineApplyConfig struct {
 	CreatePrivateDir       func() (string, error)
 	VerifySignedExe        func(exePath string) error
 	ExecSetup              func(exePath string, args []string) (int, error)
+	// TryInstallLock takes, without waiting, the lock Setup itself holds while it
+	// installs (Global\ZanMachineInstallerLock). machine-apply holds it only to
+	// read the root, never while Setup runs; nil means no other installer exists.
+	TryInstallLock func() (release func(), ok bool, err error)
+	// Sleep waits between the tries of the post-Setup record (time.Sleep when nil).
+	Sleep func(time.Duration)
+}
+
+// postSetupRecordTries spread the post-Setup record over about two seconds: a
+// Setup or uninstall started by hand holds the installer lock for its whole run,
+// but a brief hold (another updater reading the root) should not cost the record.
+var postSetupRecordTries = []time.Duration{50, 100, 150, 200, 250, 300, 400, 550}
+
+// ErrMachineInstallConflict is a candidate whose Setup could overwrite a newer
+// or a different installation; Setup refuses the same case with this code.
+var ErrMachineInstallConflict = errors.New("installed state conflicts with candidate")
+
+const MachineConflictExitCode = 17
+
+// withInstallLock runs fn while holding the installer lock, taken without
+// waiting; a busy lock is ErrMachineUpdateBusy and fn does not run.
+func withInstallLock(cfg MachineApplyConfig, fn func() error) error {
+	if cfg.TryInstallLock != nil {
+		release, ok, err := cfg.TryInstallLock()
+		if err != nil {
+			return err
+		}
+		if !ok {
+			return fmt.Errorf("%w: Zan Setup is running", ErrMachineUpdateBusy)
+		}
+		defer release()
+	}
+	return fn()
+}
+
+func lockedExitCode(err error) int {
+	switch {
+	case err == nil:
+		return 0
+	case errors.Is(err, ErrMachineUpdateBusy):
+		return 4
+	case errors.Is(err, ErrMachineInstallConflict):
+		return MachineConflictExitCode
+	}
+	return 1
 }
 
 func isHexSHA256(s string) bool {
@@ -236,14 +279,6 @@ func RunMachineApply(cfg MachineApplyConfig) (int, error) {
 		defer unlock()
 	}
 
-	appDir, err := ValidateMachineAppDir(cfg.InstallRoot)
-	if err != nil {
-		return 1, err
-	}
-	var installedBV state.BundleVersion
-	if err := state.ReadJSON(filepath.Join(appDir, "zan-version.json"), &installedBV); err != nil {
-		return 1, fmt.Errorf("read installed zan-version.json: %w", err)
-	}
 	mwm, err := loadMachineWatermark(cfg.WatermarkPath, cfg.ReadWatermarkFile)
 	if err != nil {
 		return 1, err
@@ -280,18 +315,50 @@ func RunMachineApply(cfg MachineApplyConfig) (int, error) {
 	if m.Paused {
 		return 1, errors.New("manifest is paused")
 	}
-	if cmp, err := manifest.CompareSemver(m.Version, installedBV.Version); err != nil {
-		return 1, err
-	} else if cmp <= 0 {
-		return 1, fmt.Errorf("%w: candidate %s <= installed %s", ErrWatermarkDowngrade, m.Version, installedBV.Version)
-	}
-
 	plat, ok := m.Platforms["win32-x64"]
 	if !ok {
 		return 1, errors.New("manifest missing win32-x64 platform")
 	}
 	if plat.Installer.Size <= 0 || plat.Installer.Size > MaxMachineInstallerBytes || !isHexSHA256(plat.Installer.SHA256) {
 		return 1, fmt.Errorf("%w: manifest installer size/sha256 invalid", ErrInvalidCandidate)
+	}
+
+	recordWatermark := func() error {
+		if cfg.WatermarkPath == "" {
+			return nil
+		}
+		nextWM := MachineWatermark{HighWaterVersion: m.Version, HighWaterPublishedAt: vr.PublishedAt.Format(time.RFC3339), RevokedKeyIds: mergedRevoked}
+		if err := saveMachineWatermark(cfg.WatermarkPath, nextWM, cfg.WriteWatermarkFile); err != nil {
+			return fmt.Errorf("persist machine watermark: %w", err)
+		}
+		return nil
+	}
+	// recordIfComplete is the last check, and the watermark write, in one hold of
+	// the installer lock: nothing can change the root between the two.
+	recordIfComplete := func() error {
+		return withInstallLock(cfg, func() error { return recordIfCompleteLocked(cfg, m.Version, recordWatermark) })
+	}
+
+	// check: what the root holds, read under the installer lock.
+	var action MachineApplyAction
+	var row string
+	var classifyErr error
+	err = withInstallLock(cfg, func() error {
+		action, row, classifyErr = ClassifyMachineApply(ReadMachineInstallState(cfg.InstallRoot), m.Version, plat.Installer.SHA256, mwm.HighWaterVersion)
+		if action == MachineApplyReceipt {
+			// Installed already (a Setup that finished after its caller gave up, or run by hand).
+			return recordIfCompleteLocked(cfg, m.Version, recordWatermark)
+		}
+		return nil
+	})
+	if err != nil {
+		return lockedExitCode(err), err
+	}
+	switch action {
+	case MachineApplyRefuse:
+		return MachineConflictExitCode, fmt.Errorf("%w (%s): %v", ErrMachineInstallConflict, row, classifyErr)
+	case MachineApplyReceipt:
+		return 0, nil
 	}
 	if cfg.CreatePrivateDir == nil || cfg.ExecSetup == nil {
 		return 1, errors.New("CreatePrivateDir and ExecSetup hooks are required")
@@ -314,26 +381,43 @@ func RunMachineApply(cfg MachineApplyConfig) (int, error) {
 		}
 	}
 	// Fixed controlled arguments ONLY: never pass /D= or any caller-supplied arguments.
+	// apply: Setup takes the installer lock itself and checks the root again
+	// under it; this process holds only the update lock while it waits.
 	exitCode, execErr := cfg.ExecSetup(privExe, []string{"/S"})
 	if execErr != nil {
 		return exitCode, execErr
 	}
-	if exitCode == 0 {
-		var afterBV state.BundleVersion
-		if err := state.ReadJSON(filepath.Join(appDir, "zan-version.json"), &afterBV); err != nil {
-			return 1, fmt.Errorf("verify installed zan-version.json after setup: %w", err)
-		}
-		if afterBV.Version != m.Version {
-			return 1, fmt.Errorf("setup exited 0 but installed version is %q, want %q", afterBV.Version, m.Version)
-		}
-		if cfg.WatermarkPath != "" {
-			nextWM := MachineWatermark{HighWaterVersion: m.Version, HighWaterPublishedAt: vr.PublishedAt.Format(time.RFC3339), RevokedKeyIds: mergedRevoked}
-			if err := saveMachineWatermark(cfg.WatermarkPath, nextWM, cfg.WriteWatermarkFile); err != nil {
-				return 1, fmt.Errorf("persist machine watermark: %w", err)
-			}
-		}
+	if exitCode != 0 {
+		return exitCode, nil
 	}
-	return exitCode, nil
+	// check: a Setup or uninstall started by hand after ours exited must not be
+	// recorded as ours. Still busy after the retries: exit 4 with the pending
+	// update kept; the next elevated machine-apply finds the install finished
+	// and records it as a receipt (an ordinary check never writes the watermark).
+	sleep := cfg.Sleep
+	if sleep == nil {
+		sleep = time.Sleep
+	}
+	err = recordIfComplete()
+	for _, wait := range postSetupRecordTries {
+		if !errors.Is(err, ErrMachineUpdateBusy) {
+			break
+		}
+		sleep(wait * time.Millisecond)
+		err = recordIfComplete()
+	}
+	if err != nil {
+		return lockedExitCode(err), err
+	}
+	return 0, nil
+}
+
+// recordIfCompleteLocked is recordIfComplete for a caller already holding the installer lock.
+func recordIfCompleteLocked(cfg MachineApplyConfig, version string, record func() error) error {
+	if err := CheckMachineInstallComplete(cfg.InstallRoot, version); err != nil {
+		return err
+	}
+	return record()
 }
 
 func sortedCopy(in []string) []string {

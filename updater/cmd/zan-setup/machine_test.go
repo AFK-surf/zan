@@ -731,6 +731,145 @@ func TestMachinePayloadSyncFailureTouchesNothingLive(t *testing.T) {
 	}
 }
 
+// Under the installer lock Setup checks the root again itself: it never lays
+// its version over an unfinished newer activation (installed 6, Application 8,
+// Setup 7) or over a half install of its own version by another installer.
+func TestMachineSetupRefusesToUndoAnUnfinishedActivation(t *testing.T) {
+	f := newMachineFixture(t)
+	f.mustInstall("0.4.6")
+	f.write("Application/zan-version.json", `{"version":"0.4.8"}`)
+	f.write(".zan-staging", "zan=0.4.8\r\nlayout=machine-application-v1\r\nsha256=bbbb\r\n")
+	before := f.snapshot()
+	wantCode(t, f.install("0.4.7"), rcConflict, "Setup 7 over an unfinished 8")
+	sameTree(t, "refused Setup 7", f.snapshot(), before)
+	if got := f.read(".zan-staging"); !strings.Contains(got, "zan=0.4.8") {
+		t.Fatalf("refused Setup rewrote .zan-staging: %q", got)
+	}
+
+	f.write("Application/zan-version.json", `{"version":"0.4.7"}`)
+	f.write(".zan-staging", "zan=0.4.7\r\nlayout=machine-application-v1\r\nsha256=bbbb\r\n")
+	wantCode(t, f.install("0.4.7"), rcConflict, "same version, different installer")
+
+	// The installer that started it may finish it, and a committed tree may be replaced by any version.
+	exe, tr := f.pack("0.4.7")
+	sha, err := fileSHA256(exe)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.write(".zan-staging", "zan=0.4.7\r\nlayout=machine-application-v1\r\nsha256="+sha+"\r\n")
+	if err := f.m.install(exe, tr, machineInstallOptions{desktop: true}); err != nil {
+		t.Fatalf("resume by the same installer: %v", err)
+	}
+	if err := f.install("0.4.6"); err != nil {
+		t.Fatalf("committed 0.4.7 replaced by 0.4.6 by hand: %v", err)
+	}
+}
+
+// A /S Setup takes machine-apply's rows under the mutex, so whatever changed
+// the root after machine-apply looked (here a 0.4.8 Setup run by hand between
+// machine-apply's check and its 0.4.7 Setup) is never downgraded.
+func TestMachineSilentSetupTakesMachineApplyRows(t *testing.T) {
+	silent := func(f *machineFixture, version string) error {
+		exe, tr := f.pack(version)
+		return f.m.install(exe, tr, machineInstallOptions{silent: true, desktop: true})
+	}
+	f := newMachineFixture(t)
+	f.mustInstall("0.4.6")
+	f.mustInstall("0.4.8")
+	before := f.snapshot()
+	wantCode(t, silent(f, "0.4.7"), rcConflict, "0.4.7 /S over a committed 0.4.8")
+	sameTree(t, "refused downgrade", f.snapshot(), before)
+	if f.exists(".zan-staging") {
+		t.Fatal("refused /S Setup wrote .zan-staging")
+	}
+
+	f.write("Application/zan-version.json", `{"version":"0.4.9"}`)
+	f.write(".zan-installed", "zan=0.4.8\r\nlayout=machine-application-v1\r\n")
+	wantCode(t, silent(f, "0.4.9"), rcConflict, "a tree of 0.4.9 nobody claims")
+
+	f = newMachineFixture(t)
+	f.mustInstall("0.4.7")
+	f.write(".zan-staging", "zan=0.4.7\r\nlayout=machine-application-v1\r\nsha256=bbbb\r\n")
+	wantCode(t, silent(f, "0.4.7"), rcConflict, "finished 0.4.7 with another installer's staging")
+	_ = os.Remove(f.m.path(".zan-staging"))
+	if err := silent(f, "0.4.7"); err != nil {
+		t.Fatalf("same version finished is reinstalled: %v", err)
+	}
+	if err := silent(f, "0.4.8"); err != nil {
+		t.Fatalf("plain upgrade: %v", err)
+	}
+	// A missing program never opens a way past a provable conflict: another installer's half
+	// install of 0.4.9 cut while it rotated ZanLauncher.exe, or chrome.exe gone under a finished
+	// 0.4.9 that carries another installer's staging.
+	for _, gone := range []string{"ZanLauncher.exe", "Application/chrome.exe"} {
+		g := newMachineFixture(t)
+		g.mustInstall("0.4.8")
+		if gone == "ZanLauncher.exe" {
+			g.write("Application/zan-version.json", `{"version":"0.4.9"}`)
+		} else {
+			g.mustInstall("0.4.9")
+		}
+		g.write(".zan-staging", "zan=0.4.9\r\nlayout=machine-application-v1\r\nsha256=bbbb\r\n")
+		if err := os.Rename(g.m.path(gone), g.m.path(gone)+".old"); err != nil {
+			t.Fatal(err)
+		}
+		cut := g.snapshot()
+		wantCode(t, silent(g, "0.4.9"), rcConflict, "missing "+gone+" under another installer's 0.4.9")
+		sameTree(t, "missing "+gone, g.snapshot(), cut)
+	}
+
+	// Interactively a person may still go back to an older committed version.
+	if err := f.install("0.4.7"); err != nil {
+		t.Fatalf("interactive downgrade: %v", err)
+	}
+}
+
+func TestMachineStagingMarkerNamesTheInstaller(t *testing.T) {
+	f := newMachineFixture(t)
+	f.mustInstall("0.4.6")
+	exe, tr := f.pack("0.4.7")
+	sha, _ := fileSHA256(exe)
+	var during string
+	o := machineInstallOptions{progress: func(pct int, _, _ string) {
+		if pct == 86 {
+			b, _ := os.ReadFile(f.m.path(".zan-staging"))
+			during = string(b)
+		}
+	}}
+	if err := f.m.install(exe, tr, o); err != nil {
+		t.Fatal(err)
+	}
+	if want := "zan=0.4.7\r\nlayout=machine-application-v1\r\nsha256=" + sha + "\r\n"; during != want {
+		t.Fatalf(".zan-staging during the install = %q, want %q", during, want)
+	}
+}
+
+// Turned away before its activation (a browser that started while it unpacked,
+// a cancel, a full rollback) a Setup leaves the .zan-staging that was there.
+func TestMachineRefusalBeforeActivationRestoresStaging(t *testing.T) {
+	for _, prev := range []string{"", "zan=0.4.6\r\nlayout=machine-application-v1\r\n"} {
+		f := newMachineFixture(t)
+		f.mustInstall("0.4.6")
+		if prev != "" {
+			f.write(".zan-staging", prev)
+		}
+		before := f.snapshot()
+		exe, tr := f.pack("0.4.7")
+		o := machineInstallOptions{silent: true, progress: func(pct int, _, _ string) {
+			if pct == 84 {
+				f.host.lockedPaths[filepath.Join(f.m.root, "Application", "chrome.exe")] = true
+			}
+		}}
+		wantCode(t, f.m.install(exe, tr, o), rcBrowserRunning, "browser started while unpacking")
+		f.host.lockedPaths = map[string]bool{}
+		sameTree(t, "late rc 3", f.snapshot(), before)
+		got, err := os.ReadFile(f.m.path(".zan-staging"))
+		if prev == "" && err == nil || prev != "" && string(got) != prev {
+			t.Fatalf(".zan-staging after a late rc 3 = %q (%v), want %q", got, err, prev)
+		}
+	}
+}
+
 func TestMachineInstallCancelledBeforeActivation(t *testing.T) {
 	f := newMachineFixture(t)
 	f.mustInstall("0.4.6")
@@ -792,4 +931,106 @@ func TestCommandLineTail(t *testing.T) {
 	if !opts.Elevated || !opts.Silent || opts.InstallDir != "" {
 		t.Fatalf("parse --zan-elevated: %+v", opts)
 	}
+}
+
+// Setup takes only the installer lock. machine-apply holds the update lock while
+// it waits for Setup; Setup taking that one too would deadlock the pair.
+func TestSetupNeverTakesTheUpdateLock(t *testing.T) {
+	files, err := filepath.Glob("*.go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, f := range files {
+		if strings.HasSuffix(f, "_test.go") {
+			continue
+		}
+		src, err := os.ReadFile(f)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, banned := range []string{"AcquireMachineUpdateLock", "EnsureAdminUpdaterDataDir", "KnownProgramData"} {
+			if strings.Contains(string(src), banned) {
+				t.Errorf("%s uses %s: Setup must never take or touch the update lock", f, banned)
+			}
+		}
+	}
+}
+
+func TestMachineInteractiveRefusesUnfinishedHigherStagingCuts(t *testing.T) {
+	for _, cut := range []string{"before_swap", "mid_swap", "after_marker", "same_ver_other_sha"} {
+		t.Run(cut, func(t *testing.T) {
+			f := newMachineFixture(t)
+			f.mustInstall("0.4.6")
+			exe, tr := f.pack("0.4.7")
+			if cut == "after_marker" {
+				f.mustInstall("0.4.8")
+			}
+			stagingVer := "0.4.8"
+			if cut == "same_ver_other_sha" {
+				stagingVer = "v0.4.7"
+			}
+			f.write(".zan-staging", "zan="+stagingVer+"\r\nlayout=machine-application-v1\r\nsha256="+strings.Repeat("b", 64)+"\r\n")
+			if cut == "mid_swap" {
+				if err := os.Rename(f.m.path("Application"), f.m.path("Application.old")); err != nil {
+					t.Fatal(err)
+				}
+			}
+			before := f.snapshot()
+			wantCode(t, f.m.install(exe, tr, machineInstallOptions{silent: true}), rcConflict, cut+" silent")
+			wantCode(t, f.m.install(exe, tr, machineInstallOptions{}), rcConflict, cut+" interactive")
+			sameTree(t, cut, f.snapshot(), before)
+			if got := f.read(".zan-staging"); !strings.Contains(got, "zan="+stagingVer) {
+				t.Fatalf("%s: .zan-staging modified: %q", cut, got)
+			}
+		})
+	}
+}
+
+func TestMachinePayloadVersionMismatchRejectedBeforeSwap(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		body string
+	}{
+		{"mismatch", `{"version":"0.4.5"}`},
+		{"empty_object", `{}`},
+		{"broken_json", `{broken`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newMachineFixture(t)
+			f.mustInstall("0.4.6")
+			f.write("Application.old/chrome.exe", "chrome 0.4.5")
+			before := f.snapshot()
+			exe, _ := f.pack("0.4.7")
+			src := filepath.Join(f.dir, "src-0.4.7")
+			if err := os.WriteFile(filepath.Join(src, "zan-version.json"), []byte(tc.body), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			badExe := exe + "-" + tc.name
+			tr, err := installer.PackSFX(filepath.Join(f.dir, "stub.exe"), "", src, "0.4.7", badExe)
+			if err != nil {
+				t.Fatal(err)
+			}
+			wantCode(t, f.m.install(badExe, tr, machineInstallOptions{silent: true}), rcStageFailed, tc.name)
+			sameTree(t, tc.name, f.snapshot(), before)
+			if f.exists("Application.staging") || f.exists(".zan-staging") {
+				t.Fatalf("%s: staging artifacts left behind", tc.name)
+			}
+		})
+	}
+}
+
+func TestMachineStagingMarkerRemoveFailureReturnsError(t *testing.T) {
+	f := newMachineFixture(t)
+	f.mustInstall("0.4.6")
+	exe, tr := f.pack("0.4.7")
+	err := f.m.install(exe, tr, machineInstallOptions{
+		silent: true,
+		progress: func(p int, _, _ string) {
+			if p == 94 {
+				_ = os.Remove(f.m.path(".zan-staging"))
+				f.write(".zan-staging/hold", "simulate refused delete")
+			}
+		},
+	})
+	wantCode(t, err, rcMarkerFailed, "refused .zan-staging delete must not return nil")
 }

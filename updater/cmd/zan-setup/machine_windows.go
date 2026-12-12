@@ -204,7 +204,7 @@ func runMachine(exePath string, opts setupOptions) int {
 	if err := lockMachine(); err != nil {
 		return report(err)
 	}
-	o := machineInstallOptions{desktop: !opts.NoDesktop}
+	o := machineInstallOptions{silent: opts.Silent && !opts.InstallPipe, desktop: !opts.NoDesktop}
 	if opts.InstallPipe {
 		o.cancel = watchPipeCancel()
 		o.progress = func(pct int, stage, detail string) {

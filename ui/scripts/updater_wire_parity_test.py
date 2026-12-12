@@ -36,8 +36,8 @@ CPP_HARNESS = r"""
 #include "chrome/browser/ui/zan/zan_updater_policy.h"
 
 int main(int argc, char** argv) {
-  if (argc != 15) {
-    std::fprintf(stderr, "usage: harness bundle_ver is_mac state st_cur avail layer dl full msg pend_valid pend_ver pend_method pend_dl pend_full\n");
+  if (argc != 16) {
+    std::fprintf(stderr, "usage: harness bundle_ver is_mac state st_cur avail layer dl full msg pend_valid pend_ver pend_method pend_dl pend_full pend_resume\n");
     return 2;
   }
   const std::string bundle_ver = argv[1];
@@ -58,6 +58,7 @@ int main(int argc, char** argv) {
   staged.method = argv[12];
   staged.downloaded_bytes = std::atoll(argv[13]);
   staged.full_archive_bytes = std::atoll(argv[14]);
+  staged.resume = std::string(argv[15]) == "1";
 
   const zan::UpdateStatusInfo out = zan::ReconcileUpdateStatus(
       bundle_ver, std::move(info), staged, is_mac);
@@ -94,6 +95,7 @@ def run_cpp(bin_path: Path, *, bundle_ver: str, is_mac: bool,
         str(st_t.get("method", "")),
         str(int(st_t.get("downloadedBytes", 0) or 0)),
         str(int(st_t.get("fullArchiveBytes", 0) or 0)),
+        "1" if st_t.get("resume") else "0",
     ]
     out = subprocess.check_output(args, text=True).rstrip("\n")
     st, cur, avail, layer, pct, msg = out.split("|", 5)
@@ -126,6 +128,9 @@ def main() -> None:
     )
     assert "ConfirmedWindowsMachineRoot()" in bridge_src, (
         "bridge must confirm PF64 machine install root before selecting root zan-updater.exe"
+    )
+    assert '".zan-installed"' in bridge_src and '".zan-staging"' in bridge_src and "HasMachineLayoutMarker(" in bridge_src, (
+        "bridge ConfirmedWindowsMachineRoot must recognize both .zan-installed and .zan-staging markers"
     )
     assert "opts.current_directory = base::FilePath::FromUTF8Unsafe(paths.install_root);" in bridge_src, (
         "bridge must set LaunchOptions.current_directory to install_root in machine mode so helper never locks Application"
@@ -191,6 +196,32 @@ def main() -> None:
         assert run_cpp(cpp_bin, bundle_ver="0.3.1", is_mac=False, status_obj=win_delta, staged=win_staged)[:5] == (
             "up-to-date", "0.3.1", "", "", 0
         )
+        # 1c. A PF64 Setup that swapped in 0.4.7 and stopped: the tree already says 0.4.7, and the
+        # updater stages 0.4.7 again with "resume". Only that flag offers the same version.
+        pf64_resume_status = dict(pf64_status, currentVersion="0.4.7")
+        assert run_cpp(cpp_bin, bundle_ver="0.4.7", is_mac=False, status_obj=pf64_resume_status,
+                       staged=dict(pf64_staged, resume=True))[:3] == ("ready", "0.4.7", "0.4.7")
+        assert run_cpp(cpp_bin, bundle_ver="v0.4.7", is_mac=False, status_obj=pf64_resume_status,
+                       staged=dict(pf64_staged, resume=True))[:3] == ("ready", "v0.4.7", "0.4.7")
+        assert run_cpp(cpp_bin, bundle_ver="0.4.7", is_mac=False, status_obj=pf64_resume_status,
+                       staged=dict(pf64_staged, version="0.4.6", resume=True))[:3] == ("up-to-date", "0.4.7", "")
+        assert run_cpp(cpp_bin, bundle_ver="0.4.7", is_mac=False, status_obj=pf64_resume_status,
+                       staged=pf64_staged)[:3] == ("up-to-date", "0.4.7", "")
+        assert run_cpp(cpp_bin, bundle_ver="0.4.8", is_mac=False, status_obj=pf64_resume_status,
+                       staged=dict(pf64_staged, resume=True))[:3] == ("up-to-date", "0.4.8", "")
+        # A "v" on either side is the same version: the resume is still offered, nothing older or newer.
+        assert run_cpp(cpp_bin, bundle_ver="v0.4.7", is_mac=False, status_obj=pf64_resume_status,
+                       staged=dict(pf64_staged, resume=True))[0] == "ready"
+        assert run_cpp(cpp_bin, bundle_ver="v0.4.7", is_mac=False, status_obj=pf64_resume_status,
+                       staged=pf64_staged)[0] == "up-to-date"
+        # The two states the Go check writes around a resume (cmd/zan-updater, internal/client tests):
+        # swapped but uncommitted -> staged_app with resume=true -> ready; finished, recorded or not ->
+        # status up_to_date with the kept pending's resume cleared -> up-to-date.
+        assert run_cpp(cpp_bin, bundle_ver="0.4.7", is_mac=False, status_obj=dict(pf64_resume_status, state="staged_app"),
+                       staged=dict(pf64_staged, resume=True))[0] == "ready"
+        assert run_cpp(cpp_bin, bundle_ver="0.4.7", is_mac=False,
+                       status_obj={"state": "up_to_date", "currentVersion": "0.4.7"},
+                       staged=dict(pf64_staged, resume=False))[:3] == ("up-to-date", "0.4.7", "")
         win_full = dict(win_delta, layer="full", downloadedBytes=180_000_000)
         assert run_cpp(cpp_bin, bundle_ver="0.3.0", is_mac=False, status_obj=win_full, staged=win_staged)[:5] == (
             "ready", "0.3.0", "0.3.1", "full", 0
@@ -208,6 +239,33 @@ def main() -> None:
             pre_staged = {"valid": True, "version": after, "method": "", "downloadedBytes": 0, "fullArchiveBytes": 0}
             assert run_cpp(cpp_bin, bundle_ver=before, is_mac=False, status_obj=pre_st, staged=pre_staged)[0] == "ready"
             assert run_cpp(cpp_bin, bundle_ver=after, is_mac=False, status_obj=pre_st, staged=pre_staged)[0] == "up-to-date"
+
+        # 1d. Machine layout marker helper and ResolveUpdaterPaths (P1-1b):
+        marker_src = tmp / "marker_check.cc"
+        marker_bin = tmp / f"marker_check{EXE_EXT}"
+        marker_src.write_text(
+            '#include <cassert>\n'
+            '#include "chrome/browser/ui/zan/zan_updater_policy.h"\n'
+            'int main() {\n'
+            '  assert(zan::HasMachineLayoutMarker("zan=0.4.7\\r\\nlayout=machine-application-v1\\r\\n"));\n'
+            '  assert(zan::HasMachineLayoutMarker("\\xef\\xbb\\xbfzan=0.4.8\\r\\nlayout=machine-application-v1\\r\\nsha256=aaaa\\r\\n"));\n'
+            '  assert(!zan::HasMachineLayoutMarker("zan=0.4.7\\r\\n"));\n'
+            '  assert(!zan::HasMachineLayoutMarker("layout=machine-application-v1-fake\\r\\n"));\n'
+            '  auto m = zan::ResolveUpdaterPaths("C:\\\\Program Files\\\\Zan\\\\Application", false, "C:\\\\Program Files\\\\Zan");\n'
+            '  assert(m.is_machine_install);\n'
+            '  assert(m.updater_exe == "C:\\\\Program Files\\\\Zan\\\\zan-updater.exe");\n'
+            '  auto u = zan::ResolveUpdaterPaths("C:\\\\Program Files\\\\Zan\\\\Application", false, "");\n'
+            '  assert(!u.is_machine_install);\n'
+            '  return 0;\n'
+            '}\n',
+            encoding="utf-8",
+        )
+        subprocess.check_call([
+            CXX, "-std=c++20", "-Wall", "-Wextra", "-Werror",
+            f"-I{ROOT / 'engine/overlay'}",
+            str(marker_src), "-o", str(marker_bin),
+        ])
+        subprocess.check_call([str(marker_bin)])
 
         # 3. macOS Layer B pending.json survives subsequent manifest_expired check error.
         mac_pend = {"valid": True, "version": "0.3.2", "method": "delta", "downloadedBytes": 12_000_000, "fullArchiveBytes": 180_000_000}

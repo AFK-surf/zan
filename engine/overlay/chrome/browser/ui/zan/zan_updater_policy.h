@@ -28,6 +28,10 @@ struct StagedAppTarget {
   std::string method;  // "delta" or "full"
   int64_t downloaded_bytes = 0;
   int64_t full_archive_bytes = 0;
+  // A per-machine Setup left this very version half installed and the updater
+  // staged it again to finish it (pending.json "resume"): offered although
+  // bundle_version, read from the half-installed tree, already names it.
+  bool resume = false;
 };
 
 inline std::string NormalizeUpdateState(std::string_view raw) {
@@ -269,7 +273,9 @@ inline UpdateStatusInfo ReconcileUpdateStatus(
   const bool staged_newer =
       staged.valid && !staged.version.empty() &&
       (bundle_version.empty() ||
-       CompareSemverSimple(staged.version, bundle_version) > 0);
+       CompareSemverSimple(staged.version, bundle_version) > 0 ||
+       (staged.resume &&
+        CompareSemverSimple(staged.version, bundle_version) == 0));
   if (staged_newer) {
     const bool had_check_error = (info.state == "error");
     info.state = "ready";
@@ -400,6 +406,36 @@ inline bool WinPathsEqual(std::string_view a_raw, std::string_view b_raw) {
     }
   }
   return true;
+}
+
+inline bool HasMachineLayoutMarker(std::string_view raw) {
+  if (raw.size() >= 3 && raw[0] == '\xef' && raw[1] == '\xbb' &&
+      raw[2] == '\xbf') {
+    raw.remove_prefix(3);
+  }
+  while (!raw.empty()) {
+    const size_t nl = raw.find('\n');
+    std::string_view line =
+        (nl == std::string_view::npos) ? raw : raw.substr(0, nl);
+    while (!line.empty() &&
+           (line.front() == ' ' || line.front() == '\t' ||
+            line.front() == '\r')) {
+      line.remove_prefix(1);
+    }
+    while (!line.empty() &&
+           (line.back() == ' ' || line.back() == '\t' ||
+            line.back() == '\r')) {
+      line.remove_suffix(1);
+    }
+    if (line == "layout=machine-application-v1") {
+      return true;
+    }
+    if (nl == std::string_view::npos) {
+      break;
+    }
+    raw.remove_prefix(nl + 1);
+  }
+  return false;
 }
 
 inline ResolvedUpdaterPaths ResolveUpdaterPaths(

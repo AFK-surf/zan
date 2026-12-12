@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"testing"
 
 	"github.com/AFK-surf/zan/updater/internal/platform"
@@ -51,6 +52,11 @@ func TestPF64AboutToLowPrivElevationFlow(t *testing.T) {
 	}
 	if err := os.WriteFile(filepath.Join(appDir, "zan-version.json"), []byte(`{"version":"0.4.6","platform":"win32-x64"}`), 0o644); err != nil {
 		t.Fatal(err)
+	}
+	for _, prog := range []string{filepath.Join(platform.MachineAppDirName, "chrome.exe"), "ZanLauncher.exe", "zan-updater.exe", "Uninstall.exe"} {
+		if err := os.WriteFile(filepath.Join(installRoot, prog), []byte("x"), 0o755); err != nil {
+			t.Fatal(err)
+		}
 	}
 
 	userData := t.TempDir()
@@ -118,7 +124,7 @@ func TestPF64AboutToLowPrivElevationFlow(t *testing.T) {
 			if writeErr := os.WriteFile(filepath.Join(appDir, "zan-version.json"), []byte(`{"version":"0.4.7","platform":"win32-x64"}`), 0o644); writeErr != nil {
 				return 1, writeErr
 			}
-			return 0, nil
+			return 0, os.WriteFile(filepath.Join(installRoot, ".zan-installed"), []byte("zan=0.4.7\r\n"+platform.MachineLayoutMarkerLine+"\r\n"), 0o644)
 		})
 	if err != nil {
 		t.Fatalf("root zan-updater.exe applyMachineInstallerPending failed: %v", err)
@@ -136,5 +142,176 @@ func TestPF64AboutToLowPrivElevationFlow(t *testing.T) {
 	var st state.UpdateStatus
 	if err := state.ReadJSON(paths.StatusFile, &st); err != nil || st.State != "up_to_date" || st.CurrentVersion != "0.4.7" {
 		t.Fatalf("post-apply status = %+v, err=%v", st, err)
+	}
+}
+
+// A check that staged a newer candidate while machine-apply ran keeps its pending update.
+func TestAppliedPendingClearedOnlyForTheSameCandidate(t *testing.T) {
+	paths := state.NewPaths(t.TempDir())
+	if err := os.MkdirAll(paths.StagedDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	applied := state.PendingAppUpdate{Version: "0.4.7", Method: "installer", InstallerSHA256: "aa",
+		StagedPath: filepath.Join(paths.StagedDir, "a.exe"), EnvelopePath: filepath.Join(paths.StagedDir, "a.json")}
+	newer := applied
+	newer.Version, newer.InstallerSHA256 = "0.4.8", "bb"
+	newer.StagedPath, newer.EnvelopePath = filepath.Join(paths.StagedDir, "b.exe"), filepath.Join(paths.StagedDir, "b.json")
+	for _, f := range []string{applied.StagedPath, applied.EnvelopePath, newer.StagedPath, newer.EnvelopePath} {
+		if err := os.WriteFile(f, []byte("x"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := state.WriteJSONAtomic(paths.PendingFile, newer); err != nil {
+		t.Fatal(err)
+	}
+	if err := state.WriteStatus(paths, state.UpdateStatus{State: "staged_app", AvailableVersion: "0.4.8"}); err != nil {
+		t.Fatal(err)
+	}
+	clearAppliedPending(paths, applied)
+	var st state.UpdateStatus
+	if err := state.ReadJSON(paths.StatusFile, &st); err != nil || st.State != "staged_app" || st.AvailableVersion != "0.4.8" {
+		t.Fatalf("status of the newer staged update overwritten: %+v, %v", st, err)
+	}
+	var got state.PendingAppUpdate
+	if err := state.ReadJSON(paths.PendingFile, &got); err != nil || got.Version != "0.4.8" {
+		t.Fatalf("newer pending = %+v, %v", got, err)
+	}
+	if _, err := os.Stat(newer.StagedPath); err != nil {
+		t.Fatalf("newer staged installer removed: %v", err)
+	}
+
+	lock, ok, err := state.TryLock(paths.CheckLockFile)
+	if err != nil || !ok {
+		t.Fatalf("take check lock: ok=%v err=%v", ok, err)
+	}
+	if err := state.WriteJSONAtomic(paths.PendingFile, applied); err != nil {
+		t.Fatal(err)
+	}
+	if runtime.GOOS == "windows" {
+		clearAppliedPending(paths, applied)
+		if _, err := os.Stat(paths.PendingFile); err != nil {
+			t.Fatalf("pending cleared while another check held the lock: %v", err)
+		}
+	}
+	lock.Unlock()
+	clearAppliedPending(paths, applied)
+	if _, err := os.Stat(paths.PendingFile); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("applied pending kept: %v", err)
+	}
+}
+
+func TestCommittedBundleVersionOffersAHalfInstallAgain(t *testing.T) {
+	root := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(root, platform.MachineAppDirName), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, ".zan-installed"), []byte("zan=0.4.6\r\n"+platform.MachineLayoutMarkerLine+"\r\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	tree := state.BundleVersion{Version: "0.4.7", Platform: "win32-x64"}
+	if got := committedBundleVersion(tree, root, true); got.Version != "0.4.6" || got.Platform != "win32-x64" {
+		t.Fatalf("machine install: %+v, want the committed 0.4.6", got)
+	}
+	if got := committedBundleVersion(tree, root, false); got.Version != "0.4.7" {
+		t.Fatalf("not a machine install: %+v", got)
+	}
+}
+
+func TestSettleUpToDateMachine(t *testing.T) {
+	// (the stale pending's status stays as CheckAndStage wrote it: up to date)
+	paths := state.NewPaths(t.TempDir())
+	if err := os.MkdirAll(paths.StagedDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	stale := state.PendingAppUpdate{Version: "0.4.7", Method: "installer", StagedPath: filepath.Join(paths.StagedDir, "s.exe"), Resume: true}
+	if err := os.WriteFile(stale.StagedPath, []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := state.WriteJSONAtomic(paths.PendingFile, stale); err != nil {
+		t.Fatal(err)
+	}
+	finished := platform.MachineInstallState{Committed: "0.4.7", Tree: "0.4.7", Intact: true}
+	settleUpToDateMachine(paths, finished, "0.4.7")
+	// The receipt material stays for the next elevated machine-apply to record the watermark from.
+	if _, err := os.Stat(paths.PendingFile); err != nil {
+		t.Fatalf("pending of the installed version removed by a check: %v", err)
+	}
+	if _, err := os.Stat(stale.StagedPath); err != nil {
+		t.Fatalf("staged installer removed by a check: %v", err)
+	}
+	// The finished resume is no longer offered (About offers the installed version only for "resume").
+	var kept state.PendingAppUpdate
+	if err := state.ReadJSON(paths.PendingFile, &kept); err != nil || kept.Resume || kept.Version != "0.4.7" {
+		t.Fatalf("pending after a finished resume = %+v, %v", kept, err)
+	}
+
+	// Leading-v committed version settles matching pending resume, while a higher version keeps Resume.
+	for _, tc := range []struct {
+		pendingVer string
+		wantResume bool
+	}{
+		{"0.4.7", false},
+		{"0.4.8", true},
+	} {
+		p := state.PendingAppUpdate{Version: tc.pendingVer, Method: "installer", Resume: true}
+		if err := state.WriteJSONAtomic(paths.PendingFile, p); err != nil {
+			t.Fatal(err)
+		}
+		settleUpToDateMachine(paths, platform.MachineInstallState{Committed: "v0.4.7", Tree: "0.4.7", Intact: true}, "v0.4.7")
+		var got state.PendingAppUpdate
+		if err := state.ReadJSON(paths.PendingFile, &got); err != nil || got.Version != tc.pendingVer || got.Resume != tc.wantResume {
+			t.Fatalf("v-prefix settle pending=%s: got %+v (%v), want resume=%v", tc.pendingVer, got, err, tc.wantResume)
+		}
+	}
+
+	broken := platform.MachineInstallState{Committed: "0.4.7"}
+	settleUpToDateMachine(paths, broken, "0.4.7")
+	var st state.UpdateStatus
+	if err := state.ReadJSON(paths.StatusFile, &st); err != nil || st.State != "error" || !strings.Contains(st.Message, "Zan Setup") {
+		t.Fatalf("incomplete install reported as %+v, %v", st, err)
+	}
+}
+
+func TestRunCheckReadsBOMVersionWithMovedInstalledMarker(t *testing.T) {
+	root := t.TempDir()
+	app := filepath.Join(root, platform.MachineAppDirName)
+	if err := os.MkdirAll(app, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for _, rel := range []string{"Application/chrome.exe", "ZanLauncher.exe", "zan-updater.exe", "Uninstall.exe"} {
+		if err := os.WriteFile(filepath.Join(root, filepath.FromSlash(rel)), []byte("x"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(root, ".zan-staging"), []byte("zan=0.4.7\r\n"+platform.MachineLayoutMarkerLine+"\r\nsha256="+strings.Repeat("a", 64)+"\r\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, ".zan-installed.old"), []byte("zan=0.4.6\r\n"+platform.MachineLayoutMarkerLine+"\r\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(app, "zan-version.json"), []byte("\xef\xbb\xbf"+`{"version":"0.4.7","platform":"win32-x64"}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	ud := t.TempDir()
+	_ = runCheck([]string{"--force", "--bundle-dir", app, "--install-root", root, "--version-file", filepath.Join(app, "zan-version.json"), "--user-data-dir", ud, "--base-url", ":offline"})
+	if _, err := os.Stat(state.NewPaths(ud).StatusFile); err != nil {
+		t.Fatalf("runCheck with BOM zan-version.json and moved .zan-installed did not write status.json: %v", err)
+	}
+}
+
+// A "v" in either the committed marker or the pending version is the same version.
+func TestSettleUpToDateMachineVersionPrefix(t *testing.T) {
+	paths := state.NewPaths(t.TempDir())
+	if err := os.MkdirAll(paths.StagedDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := state.WriteJSONAtomic(paths.PendingFile, state.PendingAppUpdate{Version: "0.4.7", Method: "installer", Resume: true}); err != nil {
+		t.Fatal(err)
+	}
+	finished := platform.MachineInstallState{Committed: "v0.4.7", Tree: "0.4.7", Intact: true}
+	settleUpToDateMachine(paths, finished, "v0.4.7")
+	var kept state.PendingAppUpdate
+	if err := state.ReadJSON(paths.PendingFile, &kept); err != nil || kept.Resume {
+		t.Fatalf("resume of a finished v-prefixed install not cleared: %+v, %v", kept, err)
 	}
 }

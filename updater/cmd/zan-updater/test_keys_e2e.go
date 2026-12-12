@@ -12,6 +12,9 @@ import (
 	"github.com/AFK-surf/zan/updater/internal/keys"
 )
 
+// testKeysBuild lets this unsigned CI updater run the unsigned Setups it is tested with.
+const testKeysBuild = true
+
 // extraTestPinnedKeys is compiled ONLY when building with `-tags zan_test_keys`
 // for Windows CI process-level self-replacement E2E. Production builds never compile this file.
 func extraTestPinnedKeys() ([]keys.PinnedKey, error) {

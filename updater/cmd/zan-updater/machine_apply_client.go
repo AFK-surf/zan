@@ -60,19 +60,48 @@ func applyMachineInstallerPending(
 	if code != 0 {
 		return exitCodeError{code: code, err: fmt.Errorf("elevated installer exited with code %d", code)}
 	}
-	var installedBV state.BundleVersion
-	if err := state.ReadJSON(filepath.Join(installRoot, platform.MachineAppDirName, "zan-version.json"), &installedBV); err != nil {
-		return fmt.Errorf("verify installed version after machine-apply: %w", err)
+	if st := platform.ReadMachineInstallState(installRoot); !st.Complete(pending.Version) {
+		return fmt.Errorf("after machine-apply the root holds committed %q, tree %q, staging %v; want %s", st.Committed, st.Tree, st.Staging, pending.Version)
 	}
-	if installedBV.Version != pending.Version {
-		return fmt.Errorf("installed version %q does not match expected %q after machine-apply", installedBV.Version, pending.Version)
-	}
-	_ = os.Remove(p.PendingFile)
-	_ = os.Remove(pending.StagedPath)
-	_ = os.Remove(cleanEnv)
-	_ = state.WriteStatus(p, state.UpdateStatus{
-		State: "up_to_date", CurrentVersion: installedBV.Version, BundleVersion: installedBV.Version,
-		CheckedAt: time.Now().UTC().Format(time.RFC3339), Message: fmt.Sprintf("Zan %s is up to date.", installedBV.Version),
-	})
+	clearAppliedPending(p, pending)
 	return nil
+}
+
+// clearAppliedPending drops the staged update just applied and reports Zan up
+// to date, under the check lock that writes pending.json and status.json, and
+// only while pending.json still names that very candidate: a check that staged
+// a newer one meanwhile keeps it and its status. A busy lock leaves everything
+// for the next check, which finds the update installed.
+func clearAppliedPending(p state.Paths, applied state.PendingAppUpdate) {
+	lock, ok, err := acquireCheckLock(p.CheckLockFile, 20, 100*time.Millisecond)
+	if err != nil || !ok {
+		return
+	}
+	defer lock.Unlock()
+	var now state.PendingAppUpdate
+	if err := state.ReadJSON(p.PendingFile, &now); err != nil {
+		return
+	}
+	if now.Version != applied.Version || !strings.EqualFold(now.InstallerSHA256, applied.InstallerSHA256) ||
+		filepath.Clean(now.StagedPath) != filepath.Clean(applied.StagedPath) || filepath.Clean(now.EnvelopePath) != filepath.Clean(applied.EnvelopePath) {
+		return
+	}
+	removePending(p, now)
+}
+
+// removePending removes pending.json and what it staged, and reports its version up to date. The caller holds the check lock.
+func removePending(p state.Paths, pending state.PendingAppUpdate) {
+	_ = os.Remove(p.PendingFile)
+	for _, staged := range []string{pending.StagedPath, pending.EnvelopePath} {
+		if staged == "" {
+			continue
+		}
+		if rel, err := filepath.Rel(filepath.Clean(p.StagedDir), filepath.Clean(staged)); err == nil && rel != "." && !strings.HasPrefix(rel, "..") && !filepath.IsAbs(rel) {
+			_ = os.Remove(staged)
+		}
+	}
+	_ = state.WriteStatus(p, state.UpdateStatus{
+		State: "up_to_date", CurrentVersion: pending.Version, BundleVersion: pending.Version,
+		CheckedAt: time.Now().UTC().Format(time.RFC3339), Message: fmt.Sprintf("Zan %s is up to date.", pending.Version),
+	})
 }

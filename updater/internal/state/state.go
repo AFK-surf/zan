@@ -51,6 +51,8 @@ type PendingAppUpdate struct {
 	FullArchiveBytes int64  `json:"fullArchiveBytes"`
 	ReadyAt          string `json:"readyAt"`
 	Swapped          bool   `json:"swapped,omitempty"`
+	// Resume: a machine Setup left Version half installed; this installer finishes it.
+	Resume bool `json:"resume,omitempty"`
 }
 
 // UpdateStatus is written atomically for CLI inspection and the shell's update banner.

@@ -2,6 +2,8 @@ package platform
 
 import (
 	"bufio"
+	"bytes"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -79,16 +81,29 @@ func MachineAppLayoutRoot(dir string) (string, bool) {
 	return root, true
 }
 
+// ReadBundleVersion reads and validates a zan-version.json file, tolerating a
+// leading UTF-8 BOM so state inspection, validation and Setup agree.
+func ReadBundleVersion(path string) (state.BundleVersion, error) {
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return state.BundleVersion{}, err
+	}
+	var bv state.BundleVersion
+	if err := json.Unmarshal(bytes.TrimPrefix(raw, []byte("\xef\xbb\xbf")), &bv); err != nil {
+		return state.BundleVersion{}, err
+	}
+	if err := installer.ValidateVersion(bv.Version); err != nil {
+		return state.BundleVersion{}, err
+	}
+	return bv, nil
+}
+
 // ValidateMachineAppDir verifies that `<root>\Application` contains a valid
 // `zan-version.json` (with a valid version) and a regular `chrome.exe`.
 func ValidateMachineAppDir(root string) (string, error) {
 	appDir := filepath.Join(root, MachineAppDirName)
-	var bv state.BundleVersion
-	if err := state.ReadJSON(filepath.Join(appDir, "zan-version.json"), &bv); err != nil {
-		return "", fmt.Errorf("machine install %s/zan-version.json unreadable (re-run Zan Setup): %w", MachineAppDirName, err)
-	}
-	if err := installer.ValidateVersion(bv.Version); err != nil {
-		return "", fmt.Errorf("machine install %s/zan-version.json invalid version %q (re-run Zan Setup): %w", MachineAppDirName, bv.Version, err)
+	if _, err := ReadBundleVersion(filepath.Join(appDir, "zan-version.json")); err != nil {
+		return "", fmt.Errorf("machine install %s/zan-version.json invalid (re-run Zan Setup): %w", MachineAppDirName, err)
 	}
 	info, err := os.Stat(filepath.Join(appDir, "chrome.exe"))
 	if err != nil || info.IsDir() {

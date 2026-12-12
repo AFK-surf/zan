@@ -2,6 +2,8 @@ package main
 
 import (
 	"bufio"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
@@ -11,6 +13,7 @@ import (
 	"strings"
 
 	"github.com/AFK-surf/zan/updater/internal/installer"
+	"github.com/AFK-surf/zan/updater/internal/manifest"
 	"github.com/AFK-surf/zan/updater/internal/platform"
 )
 
@@ -34,6 +37,9 @@ const (
 	rcNotOwned       = 14
 	rcStageFailed    = 15
 	rcMarkerFailed   = 16
+	// rcConflict is new with this installer: the root holds an unfinished
+	// activation this Setup must not overwrite (machine-apply refuses the same).
+	rcConflict = platform.MachineConflictExitCode
 )
 
 const (
@@ -234,12 +240,15 @@ func (m machineLayout) checkOwned() error {
 	return nil
 }
 
-// writeMarker commits name through name.tmp so a reader sees all of it or none.
-func (m machineLayout) writeMarker(name, version string) error {
+// writeStagingMarker commits .zan-staging through .zan-staging.tmp so a reader
+// sees all of it or none. Beside the lines zan-installer.nsi writes it names
+// the installer by its SHA-256, which machine-apply matches to its candidate.
+func (m machineLayout) writeStagingMarker(version, sha string) error {
+	name := machineStagingMarker
 	tmp := m.path(name + ".tmp")
 	f, err := os.Create(tmp)
 	if err == nil {
-		_, err = io.WriteString(f, markerText(version))
+		_, err = io.WriteString(f, markerText(version)+"sha256="+sha+"\r\n")
 		if err == nil {
 			err = f.Sync()
 		}
@@ -254,6 +263,61 @@ func (m machineLayout) writeMarker(name, version string) error {
 		return failf(rcMarkerFailed, "write %s: %v", name, err)
 	}
 	return nil
+}
+
+// checkCandidate decides, under the installer mutex, whether this Setup may lay
+// version over the root. A /S run takes the rows machine-apply takes
+// (platform.ClassifyMachineApply): it never replaces a newer committed or
+// half-installed version, a tree of its version nobody claims, or another
+// installer's half install of it; the same version finished is reinstalled.
+// Run interactively, a person may replace a committed version of any number,
+// as with zan-installer.nsi, but not an unfinished newer one or another
+// installer's half install of this version.
+func (m machineLayout) checkCandidate(version, sha string, silent bool) error {
+	st := platform.ReadMachineInstallState(m.root)
+	if silent {
+		if action, row, err := platform.ClassifyMachineApply(st, version, sha, ""); action == platform.MachineApplyRefuse {
+			return failf(rcConflict, "refusing to install Zan %s over this installation (%s): %v", version, row, err)
+		}
+		return nil
+	}
+	if st.Committed != "" && st.Complete(st.Committed) {
+		return nil
+	}
+	if st.Staging && st.StagingVersion != "" {
+		if c, err := manifest.CompareSemver(st.StagingVersion, version); err == nil {
+			if c > 0 {
+				return failf(rcConflict, "%s holds an unfinished Zan %s, newer than this Setup (%s); run Zan Setup %s to finish it", machineStagingMarker, st.StagingVersion, version, st.StagingVersion)
+			}
+			if c == 0 && st.StagingSHA256 != "" && !strings.EqualFold(st.StagingSHA256, sha) {
+				return failf(rcConflict, "%s holds an unfinished Zan %s from a different Setup (sha256 %s)", machineStagingMarker, version, st.StagingSHA256)
+			}
+		}
+	}
+	if st.Tree != "" {
+		if c, err := manifest.CompareSemver(st.Tree, version); err == nil && c > 0 {
+			return failf(rcConflict, "%s holds an unfinished Zan %s, newer than this Setup (%s); run Zan Setup %s to finish it", machineAppDir, st.Tree, version, st.Tree)
+		}
+	}
+	if st.Committed != "" {
+		if c, err := manifest.CompareSemver(st.Committed, version); err == nil && c > 0 {
+			return failf(rcConflict, "%s holds an unfinished Zan %s, newer than this Setup (%s); run Zan Setup %s to finish it", installer.MarkerFile, st.Committed, version, st.Committed)
+		}
+	}
+	return nil
+}
+
+func fileSHA256(path string) (string, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return "", err
+	}
+	defer f.Close()
+	h := sha256.New()
+	if _, err := io.Copy(h, f); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(h.Sum(nil)), nil
 }
 
 func (m machineLayout) checkNotRunning() error {
@@ -340,6 +404,8 @@ func fromPrefix(path string, n int64) func() (io.Reader, func(), error) {
 }
 
 type machineInstallOptions struct {
+	// silent is a /S run (zan-updater's machine-apply, or unattended by hand).
+	silent   bool
 	desktop  bool
 	progress func(pct int, stage, detail string)
 	cancel   <-chan struct{}
@@ -366,16 +432,37 @@ func (m machineLayout) install(exePath string, tr installer.Trailer, o machineIn
 	if err := os.MkdirAll(m.root, 0o755); err != nil {
 		return failf(rcStageFailed, "create %s: %v", m.root, err)
 	}
-	if err := m.writeMarker(machineStagingMarker, tr.Version); err != nil {
+	ownSHA, err := fileSHA256(exePath)
+	if err != nil {
+		return failf(rcStageFailed, "hash %s: %v", exePath, err)
+	}
+	if err := m.checkCandidate(tr.Version, ownSHA, o.silent); err != nil {
 		return err
 	}
+	// Refused before .zan-staging is written: a run turned away for a running
+	// browser leaves no staging that a later Setup would read as a half install.
 	if err := m.checkNotRunning(); err != nil {
 		return err
 	}
-
+	// .zan-staging marks the root before anything is unpacked, so an interrupted
+	// first install is still recognized as Zan's. Until the activation starts,
+	// every way out puts back the marker that was there (or none).
 	app, staging := m.path(machineAppDir), m.path(machineAppStaging)
+	prevMarker, prevMarkerErr := os.ReadFile(m.path(machineStagingMarker))
+	if err := m.writeStagingMarker(tr.Version, ownSHA); err != nil {
+		return err
+	}
+	abandon := func(err error) error {
+		_ = os.RemoveAll(staging)
+		if prevMarkerErr == nil {
+			_ = os.WriteFile(m.path(machineStagingMarker), prevMarker, 0o644)
+		} else {
+			_ = os.Remove(m.path(machineStagingMarker))
+		}
+		return err
+	}
 	if err := removeTree(staging); err != nil {
-		return failf(rcStageFailed, "failed to stage Zan %s (existing installation preserved): %v", tr.Version, err)
+		return abandon(failf(rcStageFailed, "failed to stage Zan %s (existing installation preserved): %v", tr.Version, err))
 	}
 	// Nothing live and no backup is removed or moved until everything this run
 	// installs has been written and synced: Application.staging and the root
@@ -384,16 +471,14 @@ func (m machineLayout) install(exePath string, tr installer.Trailer, o machineIn
 	// last committed copy after an interrupted run), and is undone in reverse on
 	// any failure. Backups are dropped only after the commit, and never promoted.
 	stageFail := func(format string, args ...any) error {
-		_ = os.RemoveAll(staging)
-		return failf(rcStageFailed, "failed to stage Zan %s (existing installation preserved): %s", tr.Version, fmt.Sprintf(format, args...))
+		return abandon(failf(rcStageFailed, "failed to stage Zan %s (existing installation preserved): %s", tr.Version, fmt.Sprintf(format, args...)))
 	}
 	progress(10, "Unpacking Zan engine", "Verifying payload")
 	err = installer.ExtractPayloadWithCancel(exePath, tr, staging, func(stage string, pct int) {
 		progress(10+pct*70/100, "Unpacking Zan engine", stage)
 	}, o.cancel)
 	if errors.Is(err, installer.ErrInstallCancelled) {
-		_ = os.RemoveAll(staging)
-		return err
+		return abandon(err)
 	}
 	if err != nil {
 		return stageFail("%v", err)
@@ -402,6 +487,13 @@ func (m machineLayout) install(exePath string, tr installer.Trailer, o machineIn
 		if st, err := os.Lstat(filepath.Join(staging, req)); err != nil || !st.Mode().IsRegular() {
 			return stageFail("payload missing %s", req)
 		}
+	}
+	bv, err := platform.ReadBundleVersion(filepath.Join(staging, "zan-version.json"))
+	if err != nil {
+		return stageFail("payload zan-version.json invalid: %v", err)
+	}
+	if c, err := manifest.CompareSemver(bv.Version, tr.Version); err != nil || c != 0 {
+		return stageFail("payload zan-version.json version %q does not match installer version %q", bv.Version, tr.Version)
 	}
 	ownUninstaller, err := installer.PayloadUninstaller(exePath, tr, staging)
 	if err != nil {
@@ -414,14 +506,12 @@ func (m machineLayout) install(exePath string, tr installer.Trailer, o machineIn
 	if o.cancel != nil {
 		select {
 		case <-o.cancel:
-			_ = os.RemoveAll(staging)
-			return installer.ErrInstallCancelled
+			return abandon(installer.ErrInstallCancelled)
 		default:
 		}
 	}
 	if err := m.checkNotRunning(); err != nil {
-		_ = os.RemoveAll(staging)
-		return err
+		return abandon(err)
 	}
 
 	// Everything the activation installs is written and synced beside the live
@@ -528,7 +618,9 @@ func (m machineLayout) install(exePath string, tr installer.Trailer, o machineIn
 			_ = os.Remove(m.path(slot))
 		}
 	}
-	_ = os.Remove(m.path(machineStagingMarker))
+	if err := m.remove(m.path(machineStagingMarker)); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return failf(rcMarkerFailed, "remove %s: %v", machineStagingMarker, err)
+	}
 	_ = os.Remove(m.path(machineStagingMarker + ".tmp"))
 	return nil
 }

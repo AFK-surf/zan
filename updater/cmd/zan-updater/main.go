@@ -107,15 +107,25 @@ func runCheck(args []string) error {
 	}
 
 	bDir, instRoot, verFile := resolveBundleLocations(*bundleDir, *installRoot, *versionFile)
-	var bv state.BundleVersion
-	if err := state.ReadJSON(verFile, &bv); err != nil {
-		return fmt.Errorf("read %s: %w", verFile, err)
+	machine := isMachineInstallerMode(instRoot)
+	var machineState platform.MachineInstallState
+	if machine {
+		machineState = platform.ReadMachineInstallState(instRoot)
+	}
+	bv, err := platform.ReadBundleVersion(verFile)
+	if err != nil {
+		if machineState.Committed == "" {
+			return fmt.Errorf("read %s: %w", verFile, err)
+		}
+		// A machine install whose tree is gone still checks against its committed version.
+		bv = state.BundleVersion{Version: machineState.Committed}
 	}
 	if bv.Platform == "" {
 		bv.Platform = runtimePlatform()
 	}
 
 	cleanupOldInstallArtifacts(paths, instRoot)
+	bv = committedBundleVersion(bv, instRoot, machine)
 
 	cfg := client.Config{
 		Paths:                paths,
@@ -125,7 +135,10 @@ func runCheck(args []string) error {
 		CheckInstallWritable: makeWritableChecker(instRoot),
 		VerifyStagedApp:      makeStagedVerifier(),
 		ActivateWindowsApp:   makeWindowsActivator(paths, instRoot),
-		MachineInstallerMode: isMachineInstallerMode(instRoot),
+		MachineInstallerMode: machine,
+	}
+	if machine {
+		cfg.MachineState = &machineState
 	}
 	if *baseURL != "" {
 		cfg.BaseURLs = []string{*baseURL}
@@ -138,10 +151,51 @@ func runCheck(args []string) error {
 	if err != nil {
 		return err
 	}
+	if machine && res != nil && res.Status.State == "up_to_date" {
+		settleUpToDateMachine(paths, machineState, bv.Version)
+	}
 	if res != nil && res.Pending != nil && *watchPID > 0 {
 		_ = waitAndApplyOnExit(paths, *res.Pending, *watchPID)
 	}
 	return nil
+}
+
+// committedBundleVersion: in a machine install the version .zan-installed
+// commits decides whether an update is due, not the tree in Application, so a
+// Setup that swapped the tree and then failed is offered (and resumed) again.
+func committedBundleVersion(bv state.BundleVersion, instRoot string, machine bool) state.BundleVersion {
+	if !machine {
+		return bv
+	}
+	if st := platform.ReadMachineInstallState(instRoot); st.Committed != "" && st.Committed != bv.Version {
+		bv.Version = st.Committed
+	}
+	return bv
+}
+
+// settleUpToDateMachine finishes an up-to-date check of a machine install. One
+// with its tree or a program gone is not up to date: only Zan Setup repairs it.
+// A staged installer of the version now installed stays where it is, out of
+// sight (About offers only a newer or a resumed one): it is what the next
+// elevated machine-apply records the watermark from, should the last one have
+// exited before it could.
+func settleUpToDateMachine(p state.Paths, st platform.MachineInstallState, version string) {
+	if st.Complete(version) {
+		// A resume that has since finished: the offer goes, the material stays.
+		var pending state.PendingAppUpdate
+		if err := state.ReadJSON(p.PendingFile, &pending); err == nil && pending.Method == "installer" && platform.SameVersion(pending.Version, version) && pending.Resume {
+			pending.Resume = false
+			_ = state.WriteJSONAtomic(p.PendingFile, pending)
+		}
+		return
+	}
+	if st.Tree != "" && st.Intact {
+		return
+	}
+	_ = state.WriteStatus(p, state.UpdateStatus{
+		State: "error", CurrentVersion: version, CheckedAt: time.Now().UTC().Format(time.RFC3339),
+		Message: "Zan's installation is incomplete. Download and run Zan Setup to repair it.",
+	})
 }
 
 func runApply(args []string) (int, error) {

@@ -53,6 +53,13 @@ type Config struct {
 	// MachineInstallerMode enables low-privilege staging of the full Windows Setup
 	// installer + signed envelope under user-profile StagedDir for PF64 installs.
 	MachineInstallerMode bool
+	// MachineState is what the machine root holds (platform.ReadMachineInstallState).
+	// The feed's candidate is judged against it by machine-apply's own rows
+	// (platform.ClassifyMachineApply, with the candidate's SHA-256): only a resume
+	// of this very installer's half install stages the installed version again,
+	// and a conflict is never staged, so About never offers an elevated restart
+	// that machine-apply would refuse.
+	MachineState *platform.MachineInstallState
 }
 
 // CheckResult summarizes the outcome of a single CheckAndStage call.
@@ -199,7 +206,27 @@ func CheckAndStage(ctx context.Context, cfg Config) (res *CheckResult, err error
 	if err != nil {
 		return nil, err
 	}
-	if cmp <= 0 {
+	resume := false
+	if cfg.MachineInstallerMode && cfg.MachineState != nil && cmp >= 0 {
+		if plat, ok := m.Platforms[cfg.Bundle.Platform]; ok {
+			_, row, cerr := platform.ClassifyMachineApply(*cfg.MachineState, m.Version, plat.Installer.SHA256, "")
+			switch row {
+			case "conflict":
+				dropPendingOf(cfg.Paths, m.Version)
+				st := state.UpdateStatus{
+					State: "error", CurrentVersion: effectiveVer, AvailableVersion: m.Version,
+					Message: fmt.Sprintf("Zan's installation cannot take update %s on its own (%v). Download and run Zan Setup to repair it.", m.Version, cerr),
+				}
+				writeStat(st)
+				return &CheckResult{Status: st}, nil
+			case "resume":
+				// Flagged whatever the committed version says: About compares with
+				// the tree, which already holds this version.
+				resume = true
+			}
+		}
+	}
+	if cmp <= 0 && !resume {
 		st := state.UpdateStatus{State: "up_to_date", Message: fmt.Sprintf("Zan %s is up to date.", effectiveVer)}
 		writeStat(st)
 		return &CheckResult{Status: st}, nil
@@ -215,7 +242,7 @@ func CheckAndStage(ctx context.Context, cfg Config) (res *CheckResult, err error
 	//   signed envelope inside the user profile's StagedDir for elevated apply.
 	// - Otherwise report permission_required immediately with availableVersion.
 	if cfg.MachineInstallerMode {
-		return stageMachineInstaller(ctx, httpClient, activeBaseURL, cfg, m, plat, rawEnv, writeStat, now)
+		return stageMachineInstaller(ctx, httpClient, activeBaseURL, cfg, m, plat, rawEnv, writeStat, now, resume)
 	}
 	if cfg.CheckInstallWritable != nil {
 		if wErr := cfg.CheckInstallWritable(); errors.Is(wErr, platform.ErrMachineInstallUpdate) {
@@ -302,6 +329,7 @@ func stageMachineInstaller(
 	rawEnv []byte,
 	writeStat func(state.UpdateStatus),
 	now time.Time,
+	resume bool,
 ) (*CheckResult, error) {
 	if plat.Installer.URL == "" || plat.Installer.SHA256 == "" || plat.Installer.Size <= 0 {
 		return nil, errors.New("manifest missing win32-x64 installer artifact")
@@ -324,8 +352,9 @@ func stageMachineInstaller(
 			if err := state.WriteFileAtomic(finalEnv, rawEnv, 0o600); err != nil {
 				return nil, err
 			}
-			if filepath.Clean(existing.EnvelopePath) != filepath.Clean(finalEnv) {
+			if filepath.Clean(existing.EnvelopePath) != filepath.Clean(finalEnv) || existing.Resume != resume {
 				existing.EnvelopePath = finalEnv
+				existing.Resume = resume
 				if err := state.WriteJSONAtomic(cfg.Paths.PendingFile, existing); err != nil {
 					return nil, err
 				}
@@ -368,6 +397,7 @@ func stageMachineInstaller(
 	}
 
 	pending := state.PendingAppUpdate{
+		Resume:           resume,
 		Version:          m.Version,
 		FromVersion:      cfg.Bundle.Version,
 		EngineVersion:    m.EngineVersion,
@@ -962,4 +992,14 @@ func validateBaseURL(raw string, allowInsecure bool) error {
 		return errors.New("refusing non-HTTPS base URL")
 	}
 	return nil
+}
+
+// dropPendingOf removes a staged installer of version, which a conflict turned
+// into an offer machine-apply would refuse. The caller holds the check lock.
+func dropPendingOf(p state.Paths, version string) {
+	var pending state.PendingAppUpdate
+	if err := state.ReadJSON(p.PendingFile, &pending); err != nil || pending.Method != "installer" || pending.Version != version {
+		return
+	}
+	_ = os.Remove(p.PendingFile)
 }
