@@ -197,6 +197,9 @@ jobs:
           fi
 
   macos-arm64:
+    outputs:
+      artifact_id: ${{ steps.candidate.outputs.artifact-id }}
+      digest: ${{ steps.candidate.outputs.artifact-digest }}
     name: macOS arm64 (Native GPU UI + DMG + AFK Signing)
     needs: [resolve-version, test-updater]
     if: ${{ needs.resolve-version.outputs.reuse_run_id == '' }}
@@ -330,27 +333,12 @@ jobs:
           rm -f "${RUNNER_TEMP}/zan-devid.provisionprofile"
           bash scripts/release/configure-afk-signing.sh cleanup
 
-      - name: Unpack candidate app for the native UI gate
-        timeout-minutes: 2
-        run: tar -xzf "dist/darwin-arm64/Zan-${ZAN_VERSION}-darwin-arm64.tar.gz" -C "$RUNNER_TEMP"
-
-      - name: Verify packaged browser profile actions
-        timeout-minutes: 3
-        uses: ./.github/actions/real-browser
-        with:
-          package: ${{ runner.temp }}/Zan.app
-
-      - name: Verify packaged browser layout actions
-        timeout-minutes: 2
-        uses: ./.github/actions/real-browser
-        with:
-          package: ${{ runner.temp }}/Zan.app
-          suite: layout
-
       - name: Upload macOS release artifacts
+        id: candidate
         uses: actions/upload-artifact@v4
         with:
-          name: zan-release-darwin-arm64
+          if-no-files-found: error
+          name: zan-release-darwin-arm64-attempt-${{ github.run_attempt }}
           path: dist/darwin-arm64
           retention-days: 14
 
@@ -367,6 +355,10 @@ jobs:
           fi
 
   windows-x64:
+    outputs:
+      artifact_id: ${{ steps.candidate.outputs.artifact-id }}
+      digest: ${{ steps.candidate.outputs.artifact-digest }}
+      signed: ${{ steps.winsign.outputs.enabled }}
     name: Windows x64 (Native GPU UI + Installer + Portable Zip)
     needs: [resolve-version, test-updater]
     if: ${{ needs.resolve-version.outputs.reuse_run_id == '' }}
@@ -618,19 +610,6 @@ jobs:
             "${INSTALL_DIR}/Application/zan_invar_shell.dll" \
             "${INSTALL_DIR}/Application/zan-updater.exe"
 
-      - name: Verify packaged browser profile actions
-        timeout-minutes: 3
-        uses: ./.github/actions/real-browser
-        with:
-          package: C:/Program Files/Zan/Application/chrome.exe
-
-      - name: Verify packaged browser layout actions
-        timeout-minutes: 2
-        uses: ./.github/actions/real-browser
-        with:
-          package: C:/Program Files/Zan/Application/chrome.exe
-          suite: layout
-
       - name: Verify silent PF64 uninstall
         shell: pwsh
         run: |
@@ -652,9 +631,11 @@ jobs:
           Write-Host "Windows ZANSFX02 Setup.exe PF64 silent install & uninstall smoke test PASSED."
 
       - name: Upload Windows release artifacts
+        id: candidate
         uses: actions/upload-artifact@v4
         with:
-          name: zan-release-win32-x64
+          if-no-files-found: error
+          name: zan-release-win32-x64-attempt-${{ github.run_attempt }}
           path: dist/win32-x64
           retention-days: 14
 
@@ -670,16 +651,46 @@ jobs:
             fi
           fi
 
+  browser-mac:
+    name: Browser darwin-arm64
+    needs: [resolve-version, macos-arm64]
+    if: needs.resolve-version.outputs.reuse_run_id == ''
+    permissions:
+      contents: read
+      actions: read
+    uses: ./.github/workflows/browser-desktops.yml
+    with:
+      platform: darwin-arm64
+      artifact_id: ${{ needs.macos-arm64.outputs.artifact_id }}
+      digest: ${{ needs.macos-arm64.outputs.digest }}
+      version: ${{ needs.resolve-version.outputs.version }}
+
+  browser-win:
+    name: Browser win32-x64
+    needs: [resolve-version, windows-x64]
+    if: needs.resolve-version.outputs.reuse_run_id == ''
+    permissions:
+      contents: read
+      actions: read
+    uses: ./.github/workflows/browser-desktops.yml
+    with:
+      platform: win32-x64
+      artifact_id: ${{ needs.windows-x64.outputs.artifact_id }}
+      digest: ${{ needs.windows-x64.outputs.digest }}
+      version: ${{ needs.resolve-version.outputs.version }}
+      signed_windows: ${{ needs.windows-x64.outputs.signed == '1' }}
+
   publish-release:
     name: Tag & Publish R2 Incremental Feed
-    needs: [resolve-version, test-updater, macos-arm64, windows-x64]
+    needs: [resolve-version, test-updater, macos-arm64, windows-x64, browser-mac, browser-win]
     if: >-
       ${{ !failure() && !cancelled() &&
       needs.resolve-version.result == 'success' &&
       ((github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')) ||
        (github.event_name == 'workflow_dispatch' && inputs.publish_release == true && inputs.use_afk_signing == true)) &&
       ((needs.resolve-version.outputs.reuse_run_id != '') ||
-       (needs.test-updater.result == 'success' && needs.macos-arm64.result == 'success' && needs.windows-x64.result == 'success')) }}
+       (needs.test-updater.result == 'success' && needs.macos-arm64.result == 'success' && needs.windows-x64.result == 'success' &&
+        needs.browser-mac.result == 'success' && needs.browser-win.result == 'success')) }}
     concurrency:
       group: zan-r2-release-feed
       cancel-in-progress: false
@@ -723,21 +734,7 @@ jobs:
             exit 1
           fi
 
-      - name: Download macOS artifacts
-        if: ${{ needs.resolve-version.outputs.reuse_run_id == '' }}
-        uses: actions/download-artifact@v4
-        with:
-          name: zan-release-darwin-arm64
-          path: stage-mac
-
-      - name: Download Windows artifacts
-        if: ${{ needs.resolve-version.outputs.reuse_run_id == '' }}
-        uses: actions/download-artifact@v4
-        with:
-          name: zan-release-win32-x64
-          path: stage-win
-
-      - name: Download verified artifacts from prior run
+      - name: Verify prior release run
         id: reuse
         if: ${{ needs.resolve-version.outputs.reuse_run_id != '' }}
         env:
@@ -754,7 +751,8 @@ jobs:
           RUN_EVENT="$(printf '%s' "$RUN_JSON" | jq -r '.event // ""')"
           HEAD_REPO="$(printf '%s' "$RUN_JSON" | jq -r '.head_repository.full_name // ""')"
           RUN_SHA="$(printf '%s' "$RUN_JSON" | jq -r '.head_sha // ""')"
-          RUN_ATTEMPT="$(printf '%s' "$RUN_JSON" | jq -r '.run_attempt // 1')"
+          RUN_ATTEMPT="$(jq -er 'select(.status == "completed" and .conclusion == "success") | .run_attempt' <<< "$RUN_JSON")"
+          [[ "$RUN_ATTEMPT" =~ ^[1-9][0-9]*$ ]]
           if [[ "${WF_PATH}" != ".github/workflows/release.yml" ]]; then
             echo "ERROR: run ${REUSE_RUN_ID} workflow path is '${WF_PATH}', expected '.github/workflows/release.yml'" >&2
             exit 1
@@ -778,21 +776,16 @@ jobs:
             "Test Go Updater & R2 Proxy" \
             "macOS arm64 (Native GPU UI + DMG + AFK Signing)" \
             "Windows x64 (Native GPU UI + Installer + Portable Zip)"; do
-            CONC="$(printf '%s' "$JOBS_JSON" | jq -r --arg n "$REQ_JOB" '[.jobs[] | select(.name == $n) | .conclusion] | first // ""')"
+            CONC="$(printf '%s' "$JOBS_JSON" | jq -r --arg n "$REQ_JOB" '[.jobs[] | select(.name == $n) | .conclusion] | if length == 1 then .[0] else "" end')"
             if [[ "${CONC}" != "success" ]]; then
               echo "ERROR: run ${REUSE_RUN_ID} attempt ${RUN_ATTEMPT} job '${REQ_JOB}' conclusion is '${CONC}', expected 'success'" >&2
               exit 1
             fi
           done
-          jq -e '[.jobs[] | select(.name == "macOS arm64 (Native GPU UI + DMG + AFK Signing)" or
-            .name == "Windows x64 (Native GPU UI + Installer + Portable Zip)") |
-            (any(.steps[]; .name == "Verify packaged browser profile actions" and .conclusion == "success") and
-             any(.steps[]; .name == "Verify packaged browser layout actions" and .conclusion == "success"))]
-            | length == 2 and all' <<< "$JOBS_JSON" >/dev/null
           for REQ_STEP in \
             "Import AFK Developer ID signing keychain" \
             "Package, sign, and notarize Zan.app & Zan.dmg"; do
-            SCONC="$(printf '%s' "$JOBS_JSON" | jq -r --arg s "$REQ_STEP" '[.jobs[] | select(.name == "macOS arm64 (Native GPU UI + DMG + AFK Signing)") | .steps[] | select(.name == $s) | .conclusion] | first // ""')"
+            SCONC="$(printf '%s' "$JOBS_JSON" | jq -r --arg s "$REQ_STEP" '[.jobs[] | select(.name == "macOS arm64 (Native GPU UI + DMG + AFK Signing)") | .steps[] | select(.name == $s) | .conclusion] | if length == 1 then .[0] else "" end')"
             if [[ "${SCONC}" != "success" ]]; then
               echo "ERROR: run ${REUSE_RUN_ID} macOS signing step '${REQ_STEP}' conclusion is '${SCONC}', refusing unsigned/skipped build" >&2
               exit 1
@@ -813,35 +806,14 @@ jobs:
           # The reused artifacts carry the hosts RUN_SHA's manifest names: report their provenance against that commit.
           node engine/scripts/engine-drift.mjs --fetch --manifest "${RUNNER_TEMP}/reused-engine-manifest.json" --head "${RUN_SHA}"
 
-          # Bind exact non-expired artifact IDs from the verified run and unpack separately.
-          ARTS_JSON="$(gh api "repos/${GITHUB_REPOSITORY}/actions/runs/${REUSE_RUN_ID}/artifacts?per_page=100")"
-          download_verified_artifact() {
-            local art_name="$1"
-            local out_dir="$2"
-            local matches
-            matches="$(printf '%s' "$ARTS_JSON" | jq --arg n "$art_name" '[.artifacts[] | select(.name == $n and .expired == false)]')"
-            local count
-            count="$(printf '%s' "$matches" | jq 'length')"
-            if [[ "$count" != "1" ]]; then
-              echo "ERROR: expected exactly 1 non-expired '${art_name}' artifact in run ${REUSE_RUN_ID}, found ${count}" >&2
-              exit 1
-            fi
-            local art_id art_digest
-            art_id="$(printf '%s' "$matches" | jq -r '.[0].id')"
-            art_digest="$(printf '%s' "$matches" | jq -r '.[0].digest // ""')"
-            local zip_path="${RUNNER_TEMP}/${art_name}-${art_id}.zip"
-            gh api "repos/${GITHUB_REPOSITORY}/actions/artifacts/${art_id}/zip" > "${zip_path}"
-            bash .github/scripts/verify-reuse-run-sha.sh --verify-zip-digest "${art_name}" "${art_id}" "${art_digest}" "${zip_path}"
-            if unzip -Z1 "${zip_path}" | grep -qE '(^/|/|\.\.)'; then
-              echo "ERROR: artifact '${art_name}' (id=${art_id}) contains nested or unsafe zip paths" >&2
-              exit 1
-            fi
-            mkdir -p "${out_dir}"
-            unzip -q -o "${zip_path}" -d "${out_dir}"
-            rm -f "${zip_path}"
-          }
-          download_verified_artifact "zan-release-darwin-arm64" "stage-mac"
-          download_verified_artifact "zan-release-win32-x64" "stage-win"
+          echo "attempt=$RUN_ATTEMPT" >> "$GITHUB_OUTPUT"
+
+      - name: Stage the exact artifacts verified on both desktops
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SOURCE_RUN: ${{ needs.resolve-version.outputs.reuse_run_id || github.run_id }}
+          SOURCE_ATTEMPT: ${{ steps.reuse.outputs.attempt || github.run_attempt }}
+        run: python3 .github/scripts/browser_desktops.py stage "$SOURCE_RUN" "$SOURCE_ATTEMPT"
 
       - name: Verify release artifacts, version & SHA-256 sidecars
         env:

@@ -197,11 +197,15 @@ def fullscreen_case(start, profile, until):
             stage = "exit fullscreen"
             if sys.platform == "darwin":
                 browser.desktop.exit_fullscreen(browser, until, window, bounds)
+                stage = "open Settings in the restored window"
+                browser.desktop.restored_settings(browser, until, window, bounds, previous)
+                stage = "verify the restored window"
+                browser.fill("Filter Settings", "Toolbar")
             else:
                 browser.desktop.fullscreen()
-            wait_window(previous)
-            stage = "verify the restored window"
-            open_layout(browser)
+                wait_window(previous)
+                stage = "verify the restored window"
+                open_layout(browser)
             toolbar(browser, until, False)
             native_toolbar(browser, until, False)
             browser.check("one fullscreen toggle kept toolbar hidden after exit")

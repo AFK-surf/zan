@@ -1,0 +1,155 @@
+name: Browser desktops
+on:
+  workflow_call:
+    inputs:
+      platform:
+        type: string
+        required: true
+      artifact_id:
+        type: string
+        required: true
+      digest:
+        type: string
+        required: true
+      version:
+        type: string
+        default: ''
+      signed_windows:
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  desktop:
+    name: ${{ matrix.suite }}
+    strategy:
+      fail-fast: false
+      matrix:
+        suite: [profiles, layout]
+    runs-on: ${{ inputs.platform == 'win32-x64' && 'windows-2022' || 'macos-15' }}
+    timeout-minutes: 5
+    env:
+      ZAN_VERSION: ${{ inputs.version }}
+    steps:
+      - name: Record job start
+        shell: bash
+        run: echo "JOB_START_EPOCH=$(date +%s)" >> "$GITHUB_ENV"
+
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Verify artifact ${{ inputs.artifact_id }} sha256:${{ inputs.digest }}
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PLATFORM: ${{ inputs.platform }}
+          ART_ID: ${{ inputs.artifact_id }}
+          DIGEST: ${{ inputs.digest }}
+        run: |
+          if [[ "$RUNNER_OS" == Windows ]]; then
+            ZAN_GIT_BASH="$(cygpath -w "${BASH%.[eE][xX][eE]}.exe")"
+            export ZAN_GIT_BASH
+          fi
+          python .github/scripts/browser_desktops.py download "$PLATFORM" "$ART_ID" "$DIGEST"
+
+      - name: Unpack candidate app
+        if: inputs.version != '' && runner.os == 'macOS'
+        shell: bash
+        run: tar -xzf "dist/darwin-arm64/Zan-${ZAN_VERSION}-darwin-arm64.tar.gz" -C "$RUNNER_TEMP"
+
+      - name: Install candidate Setup
+        if: inputs.version != '' && runner.os == 'Windows'
+        id: install
+        shell: pwsh
+        run: |
+          $setup = (Resolve-Path "dist/win32-x64/Zan-Setup-$($env:ZAN_VERSION)-win32-x64.exe").Path
+          if (Test-Path "$env:ProgramFiles\Zan") { throw "Expected a clean desktop" }
+          $p = Start-Process $setup -ArgumentList "/S" -Wait -PassThru
+          if ($p.ExitCode -ne 0) { throw "Setup failed with $($p.ExitCode)" }
+          if (!(Test-Path "$env:ProgramFiles\Zan\Application\chrome.exe")) { throw "Missing installed chrome.exe" }
+      - name: Verify installed signatures
+        if: inputs.signed_windows
+        shell: bash
+        run: |
+          node scripts/release/sign-win.mjs --verify "dist/win32-x64/Zan-Setup-${ZAN_VERSION}-win32-x64.exe" \
+            "C:/Program Files/Zan" "C:/Program Files/Zan/Application/chrome.exe" \
+            "C:/Program Files/Zan/Application/zan_invar_shell.dll"
+
+      - name: Prepare browser
+        timeout-minutes: 3
+        uses: ./.github/actions/real-browser
+        with:
+          platform: ${{ inputs.platform }}
+          version: ${{ inputs.version }}
+
+      # A keeps the remaining 120s for subsequent suites on this desktop.
+      - name: Run ${{ matrix.suite }}
+        timeout-minutes: ${{ matrix.suite == 'profiles' && 3 || 2 }}
+        shell: bash
+        env:
+          SUITE: ${{ matrix.suite }}
+        run: python ui/scripts/real_browser/profiles.py --suite "$SUITE" "$CANDIDATE_FLAG" "$CANDIDATE"
+
+      - name: Uninstall candidate
+        if: always() && steps.install.outcome == 'success'
+        shell: pwsh
+        run: |
+          $dir = "$env:ProgramFiles\Zan"
+          $p = Start-Process "$dir\Uninstall.exe" -ArgumentList "/S" -Wait -PassThru
+          if ($p.ExitCode -ne 0 -or (Test-Path $dir) -or (Test-Path "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\Zan")) {
+            throw "Silent uninstall failed"
+          }
+      - name: Check 60s duration target
+        if: always()
+        shell: bash
+        run: |
+          if [[ "${JOB_START_EPOCH:-}" =~ ^[0-9]+$ ]]; then
+            ELAPSED=$(( $(date +%s) - JOB_START_EPOCH ))
+            echo "desktop took ${ELAPSED}s"
+            if [ "$ELAPSED" -gt 60 ]; then
+              echo "::warning title=CI duration > 60s::desktop took ${ELAPSED}s (target <= 60s)"
+            fi
+          fi
+
+  budget:
+    name: Wall clock
+    needs: desktop
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - name: Record job start
+        shell: bash
+        run: echo "JOB_START_EPOCH=$(date +%s)" >> "$GITHUB_ENV"
+
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Check both desktops
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PLATFORM: ${{ inputs.platform }}
+          ART_ID: ${{ inputs.artifact_id }}
+          DIGEST: ${{ inputs.digest }}
+          ZAN_VERSION: ${{ inputs.version }}
+        run: |
+          test "${{ needs.desktop.result }}" = success
+          python3 .github/scripts/browser_desktops.py check "$PLATFORM" "$ART_ID" "$DIGEST"
+
+      - name: Check 60s duration target
+        if: always()
+        shell: bash
+        run: |
+          if [[ "${JOB_START_EPOCH:-}" =~ ^[0-9]+$ ]]; then
+            ELAPSED=$(( $(date +%s) - JOB_START_EPOCH ))
+            echo "budget took ${ELAPSED}s"
+            if [ "$ELAPSED" -gt 60 ]; then
+              echo "::warning title=CI duration > 60s::budget took ${ELAPSED}s (target <= 60s)"
+            fi
+          fi

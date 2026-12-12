@@ -1,17 +1,25 @@
 # Real Chromium UI gate
 
-The CI gate downloads the archive pinned by version and SHA-256 in
-`engine-manifest.json` and starts that browser with the UI library built by the
-same job. Changes to the engine manifest, the native shell packages or this
-gate exercise both real desktops. Release packaging runs the same checks on the unpacked app
-and installed Windows executable before upload. Publishing a reused run checks
-that both packaging jobs passed both real-browser steps.
+Each platform builds once and uploads one candidate for the current workflow
+attempt. Two independent desktops download it by artifact ID and verify the ZIP
+against the upload's SHA-256 and the Actions record before extraction. In CI each
+desktop pairs that UI library with the engine pinned in `engine-manifest.json`.
+For a release, each desktop unpacks the same macOS app or silently installs the
+same Windows Setup. Windows uninstalls it after the checks.
 
-The first step runs the profile, tab and navigation cases (three minutes including
-setup). In the same job, `--suite layout` reuses Python and the same browser and
-library for the toolbar and sidebar cases (two minutes). It checks saved preferences
-across a restart, a single toggle in fullscreen, and separate profile choices in
-a shared window. Each case reports its duration and the first failure stops the run.
+Desktop A runs `--suite profiles` (profiles, tabs and navigation) within 180 seconds
+of job start, including preparation. Desktop B has up to 180 seconds to prepare
+and 120 seconds to run `--suite layout` (restart, fullscreen and per-profile layout
+in a shared window). Each desktop uses isolated user data. The platform limit
+is 300 seconds from the first job start to the last desktop's completion,
+including staggered starts, preparation and cleanup. Queue time before the first
+start is reported separately. The 60-second warnings do not change these limits.
+
+Publishing checks the exact artifacts tested on both desktops. Reuse requires
+a successful release workflow's latest attempt, the original signing and source
+checks, and both suites and the wall-clock check on each platform. Older runs
+without this evidence, skipped steps and artifacts from another attempt are
+ineligible.
 
 Run from the repository root with the dependencies in `requirements.txt`.
 Pass `--ui` to `profiles.py` for the CI engine layout, or `--exe` for an

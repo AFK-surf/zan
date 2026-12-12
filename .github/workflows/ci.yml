@@ -161,6 +161,7 @@ jobs:
             node --check scripts/release/win-go-build.mjs
             node --check scripts/release/publish-r2-release.mjs
             node --test engine/scripts/sync-engine.test.mjs engine/scripts/patch-manifest.test.mjs engine/scripts/patch-contracts.test.mjs engine/scripts/engine-gn.test.mjs engine/scripts/engine-build-id.test.mjs engine/scripts/gcp-win-incremental.test.mjs engine/scripts/probe-window-group.test.mjs scripts/release/provision-profile-mac.test.mjs scripts/release/notary-mac.test.mjs scripts/release/zan-installer.test.mjs scripts/release/packaging.test.mjs scripts/release/sign-win.test.mjs scripts/release/win-go-build.test.mjs scripts/release/r2-state.test.mjs scripts/release/r2-s3.test.mjs scripts/release/publish-r2-release.test.mjs scripts/release/size-gate.test.mjs
+            bash .github/scripts/test-verify-reuse-run-sha.sh
             sh .github/scripts/test-ensure-win-unzip.sh
             sh .github/scripts/test-ci-prune-caches.sh
             bash .github/scripts/test-classify-ci-changes.sh
@@ -847,6 +848,9 @@ jobs:
           fi
 
   native-ui:
+    outputs:
+      artifact_id: ${{ steps.candidate.outputs.artifact-id }}
+      digest: ${{ steps.candidate.outputs.artifact-digest }}
     name: Native GPU UI (Pion+Invar macOS Tests & AppKit Smoke)
     needs: changes
     if: needs.changes.outputs.ui == 'true' && (github.event_name != 'pull_request' || github.event.pull_request.draft == false)
@@ -963,17 +967,15 @@ jobs:
           chmod +x "$PIONC" "$PION_QBE"
           bash ui/scripts/verify-native-ui.sh
 
-      - name: Run real browser profile cases
+      - name: Upload browser candidate
+        id: candidate
         if: needs.changes.outputs.browser == 'true'
-        timeout-minutes: 3
-        uses: ./.github/actions/real-browser
-
-      - name: Run real browser layout cases
-        if: needs.changes.outputs.browser == 'true'
-        timeout-minutes: 2
-        uses: ./.github/actions/real-browser
+        uses: actions/upload-artifact@v4
         with:
-          suite: layout
+          name: zan-browser-darwin-arm64-attempt-${{ github.run_attempt }}
+          path: ui/out/libzan_invar_shell.dylib
+          if-no-files-found: error
+          retention-days: 1
 
       - name: Save macOS Pion CAS (main only)
         id: pion-cas-save
@@ -1006,6 +1008,9 @@ jobs:
           fi
 
   native-ui-win:
+    outputs:
+      artifact_id: ${{ steps.candidate.outputs.artifact-id }}
+      digest: ${{ steps.candidate.outputs.artifact-digest }}
     name: Native GPU UI (Pion+Invar Windows DLL & Win32 Embed Smoke)
     needs: changes
     if: needs.changes.outputs.ui == 'true'
@@ -1132,17 +1137,15 @@ jobs:
           path: ui/out/corners/*.bmp
           retention-days: 7
 
-      - name: Run real browser profile cases
+      - name: Upload browser candidate
+        id: candidate
         if: needs.changes.outputs.browser == 'true'
-        timeout-minutes: 3
-        uses: ./.github/actions/real-browser
-
-      - name: Run real browser layout cases
-        if: needs.changes.outputs.browser == 'true'
-        timeout-minutes: 2
-        uses: ./.github/actions/real-browser
+        uses: actions/upload-artifact@v4
         with:
-          suite: layout
+          name: zan-browser-win32-x64-attempt-${{ github.run_attempt }}
+          path: ui/out/zan_invar_shell.dll
+          if-no-files-found: error
+          retention-days: 1
 
       - name: Save Windows Pion CAS (main only)
         id: pion-cas-save
@@ -1174,6 +1177,32 @@ jobs:
               echo "::warning title=CI duration > 60s::native-ui-win took ${ELAPSED}s (target <= 60s)"
             fi
           fi
+
+  browser-mac:
+    name: Browser darwin-arm64
+    needs: [changes, native-ui]
+    if: needs.changes.outputs.browser == 'true' && (github.event_name != 'pull_request' || github.event.pull_request.draft == false)
+    permissions:
+      contents: read
+      actions: read
+    uses: ./.github/workflows/browser-desktops.yml
+    with:
+      platform: darwin-arm64
+      artifact_id: ${{ needs.native-ui.outputs.artifact_id }}
+      digest: ${{ needs.native-ui.outputs.digest }}
+
+  browser-win:
+    name: Browser win32-x64
+    needs: [changes, native-ui-win]
+    if: needs.changes.outputs.browser == 'true'
+    permissions:
+      contents: read
+      actions: read
+    uses: ./.github/workflows/browser-desktops.yml
+    with:
+      platform: win32-x64
+      artifact_id: ${{ needs.native-ui-win.outputs.artifact_id }}
+      digest: ${{ needs.native-ui-win.outputs.digest }}
 
   sidebar-cold-inputs:
     # review.py's cold() materializes the pinned Chromium files the patch applier's one input list names and applies
@@ -1241,7 +1270,7 @@ jobs:
     # succeeded, every job it switched on succeeded, and every other job was skipped as planned
     # (.github/scripts/integration-required.py, held to this file by test-classify-ci-changes.sh).
     name: Integration Required
-    needs: [changes, updater, updater-win, updater-win-sfx, win-installer-smoke, native-ui, native-ui-win, sidebar-cold-inputs]
+    needs: [changes, updater, updater-win, updater-win-sfx, win-installer-smoke, native-ui, native-ui-win, browser-mac, browser-win, sidebar-cold-inputs]
     if: always()
     runs-on: ubuntu-latest
     timeout-minutes: 3

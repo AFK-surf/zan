@@ -288,13 +288,46 @@ test("ci.yml reports drift from the always-running changes job, so no engine inp
   assert.equal(ci.split("node engine/scripts/engine-drift.mjs").length - 1, 1, "drift runs once, in changes");
 });
 
+const verifyPrior = "      - name: Verify prior release run";
+const stageVerified = "      - name: Stage the exact artifacts verified on both desktops";
+const manifestOut = '          MANIFEST_OUT="${RUNNER_TEMP}/reused-engine-manifest.json" \\';
+const verifySha = "            bash .github/scripts/verify-reuse-run-sha.sh";
+const checkDrift = '          node engine/scripts/engine-drift.mjs --fetch --manifest "${RUNNER_TEMP}/reused-engine-manifest.json" --head "${RUN_SHA}"';
+
+function assertReuseDrift(rel) {
+  const lines = rel.split("\n");
+  const start = lines.indexOf(verifyPrior);
+  const end = lines.indexOf(stageVerified);
+  assert.ok(start >= 0 && end > start, "verify the prior run before staging its artifacts");
+  const reuse = lines.slice(start + 1, end);
+  assert.ok(!reuse.some((line) => line.startsWith("      - ")), "drift belongs in the verification step");
+  const out = reuse.indexOf(manifestOut);
+  const verified = reuse.indexOf(verifySha);
+  assert.ok(out >= 0 && verified === out + 1 && reuse.indexOf(checkDrift) > verified,
+    "verify-reuse-run-sha.sh must export the manifest before drift checks it against RUN_SHA");
+}
+
 test("release.yml checks the reused run's manifest at its own commit, and the dispatch commit otherwise", () => {
   const rel = fs.readFileSync(path.join(rootDir, ".github/workflows/release.yml"), "utf8");
   assert.match(rel, /- name: Engine host provenance and drift\n        if: \$\{\{ steps\.ver\.outputs\.reuse_run_id == '' \}\}\n        run: node engine\/scripts\/engine-drift\.mjs --fetch\n/);
-  const reuse = rel.slice(rel.indexOf("- name: Download verified artifacts from prior run"), rel.indexOf("- name: Verify release artifacts, version"));
-  const verified = reuse.indexOf("bash .github/scripts/verify-reuse-run-sha.sh\n");
-  const drift = reuse.indexOf('node engine/scripts/engine-drift.mjs --fetch --manifest "${RUNNER_TEMP}/reused-engine-manifest.json" --head "${RUN_SHA}"');
-  assert.ok(verified > 0 && drift > verified, "the reuse step checks the reused manifest after verify-reuse-run-sha.sh exported it");
+  assertReuseDrift(rel);
+});
+
+test("release drift rejects missing or reversed steps, misplaced commands and missing drift", () => {
+  const commands = [manifestOut, verifySha, checkDrift];
+  for (const lines of [
+    [...commands, stageVerified],
+    [verifyPrior, ...commands],
+    [stageVerified, ...commands, verifyPrior],
+    [verifyPrior, checkDrift, manifestOut, verifySha, stageVerified],
+    [verifyPrior, verifySha, manifestOut, checkDrift, stageVerified],
+    [verifyPrior, manifestOut, verifySha, "      - name: Other", checkDrift, stageVerified],
+    [verifyPrior, manifestOut, verifySha, checkDrift.replace("reused-engine-manifest", "other"), stageVerified],
+    [verifyPrior, manifestOut, verifySha, checkDrift.replace("RUN_SHA", "TARGET_SHA"), stageVerified],
+    [verifyPrior, manifestOut, verifySha, stageVerified],
+  ]) {
+    assert.throws(() => assertReuseDrift(lines.join("\n")), { code: "ERR_ASSERTION" });
+  }
 });
 
 test("engine-drift.mjs: drift, unrecorded, rejected and rebound records, bad arguments, pure JSON", () =>

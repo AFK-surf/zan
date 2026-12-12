@@ -1,0 +1,149 @@
+"""Bind browser checks and publishing to one artifact on one workflow attempt."""
+from datetime import datetime
+import json
+import os
+from pathlib import Path, PureWindowsPath
+import re
+import subprocess
+import sys
+import tempfile
+import zipfile
+
+
+def require(ok, message):
+    if not ok:
+        raise ValueError(message)
+
+
+def api(path):
+    return ["gh", "api", f"repos/{os.environ['GITHUB_REPOSITORY']}/actions/{path}"]
+
+
+def records(path, key):
+    data = json.loads(subprocess.check_output(api(path + "?per_page=100")))
+    require(data["total_count"] == len(data[key]), f"Incomplete {key} for {path}")
+    return data[key]
+
+
+def unique(rows, name):
+    found = [r for r in rows if r["name"] == name]
+    require(len(found) == 1, f"Expected one {name}, got {len(found)}")
+    return found[0]
+
+
+def artifact(rows, run, attempt, platform, release, expected=None):
+    kind = "release" if release else "browser"
+    row = unique(rows, f"zan-{kind}-{platform}-attempt-{attempt}")
+    require(row["workflow_run"]["id"] == run and row["expired"] is False, f"Wrong run or expired {row['name']}")
+    identity = str(row["id"]), row["digest"]
+    require(re.fullmatch("[1-9][0-9]*", identity[0]) and re.fullmatch("sha256:[a-f0-9]{64}", identity[1]),
+            f"Invalid artifact identity {identity}")
+    if expected is not None:
+        require(identity == expected, f"Expected {expected}, got {identity}")
+    return row
+
+
+def download(row, dest):
+    bash = "bash"
+    if sys.platform == "win32":
+        # A bare bash can resolve to the WSL launcher instead of the runner's Git Bash.
+        bash = os.environ.get("ZAN_GIT_BASH", "")
+        exe = PureWindowsPath(bash)
+        require(exe.is_absolute() and exe.name.lower() == "bash.exe",
+                "Expected an absolute Git Bash executable in ZAN_GIT_BASH")
+    with tempfile.TemporaryDirectory() as tmp:
+        archive = Path(tmp, "candidate.zip")
+        with archive.open("wb") as out:
+            subprocess.run(api(f"artifacts/{row['id']}/zip"), stdout=out, check=True)
+        subprocess.run([bash, ".github/scripts/verify-reuse-run-sha.sh", "--verify-zip-digest",
+                        row["name"], str(row["id"]), row["digest"], archive.as_posix()], check=True)
+        with zipfile.ZipFile(archive) as z:
+            names = z.namelist()
+            require(names and len(set(names)) == len(names) and all(
+                re.fullmatch(r"[\w.+-]+", n) and ".." not in n and n != "." for n in names),
+                f"Unexpected artifact paths {names}")
+            z.extractall(dest)
+
+
+def seconds(row, field):
+    return datetime.fromisoformat(row[field].replace("Z", "+00:00")).timestamp()
+
+
+def check(jobs, run, attempt, platform, row, release, publish=False):
+    def job(label):
+        item = unique(jobs, f"Browser {platform} / {label}")
+        require((item["run_id"], item["run_attempt"]) == (run, attempt)
+                and item["status"] == "completed" and item["conclusion"] == "success",
+                f"Missing successful {label} in {run}/{attempt}")
+        return item
+
+    def step(item, name):
+        s = unique(item["steps"], name)
+        require(s["conclusion"] == "success", f"{item['name']} {name} was {s['conclusion']}")
+        return s
+
+    starts, ends = [], []
+    for suite, limit in (("profiles", 180), ("layout", 120)):
+        item = job(suite)
+        start, end = seconds(item, "started_at"), seconds(item, "completed_at")
+        starts.append(start)
+        ends.append(end)
+        verify = step(item, f"Verify artifact {row['id']} {row['digest']}")
+        if release:
+            if platform == "win32-x64":
+                step(item, "Install candidate Setup")
+                if publish:
+                    step(item, "Verify installed signatures")
+                step(item, "Uninstall candidate")
+            else:
+                step(item, "Unpack candidate app")
+        prep = step(item, "Prepare browser")
+        cases = step(item, f"Run {suite}")
+        ready, finish = seconds(cases, "started_at"), seconds(cases, "completed_at")
+        require(start <= seconds(verify, "started_at") <= seconds(verify, "completed_at")
+                <= seconds(prep, "started_at") <= seconds(prep, "completed_at")
+                <= ready <= finish <= end, f"Invalid {suite} timings")
+        print(f"{platform} {suite}: queued {start - seconds(item, 'created_at'):g}s, "
+              f"prepare {ready-start:g}s, tests {finish-ready:g}s, cleanup {end-finish:g}s")
+        require(ready - start <= 180, f"{suite} preparation exceeded 180s")
+        require(finish - ready <= limit, f"{suite} exceeded {limit}s")
+        if suite == "profiles":
+            require(finish - start <= 180, "Profiles including preparation exceeded 180s")
+    wall = max(ends) - min(starts)
+    print(f"{platform} artifact {row['id']} {row['digest']}: start skew {abs(starts[0]-starts[1]):g}s, wall {wall:g}s")
+    require(wall <= 300, f"{platform} browser checks took {wall:g}s including setup and cleanup")
+    if publish:
+        step(job("Wall clock"), "Check both desktops")
+
+
+def main(mode, *args):
+    run, attempt = int(os.environ["GITHUB_RUN_ID"]), int(os.environ["GITHUB_RUN_ATTEMPT"])
+    if mode == "stage":
+        run, attempt = map(int, args)
+        source = json.loads(subprocess.check_output(api(f"runs/{run}")))
+        require(source["run_attempt"] == attempt, "Obsolete release attempt")
+        if run != int(os.environ["GITHUB_RUN_ID"]):
+            require(source["status"] == "completed" and source["conclusion"] == "success",
+                    "Prior release failed or has not finished")
+    artifacts = records(f"runs/{run}/artifacts", "artifacts")
+    if mode != "download":
+        jobs = records(f"runs/{run}/attempts/{attempt}/jobs", "jobs")
+    if mode == "stage":
+        for platform, dest in (("darwin-arm64", "stage-mac"), ("win32-x64", "stage-win")):
+            row = artifact(artifacts, run, attempt, platform, True)
+            check(jobs, run, attempt, platform, row, True, publish=True)
+            download(row, dest)
+        return
+    platform, art_id, digest = args
+    release = bool(os.environ["ZAN_VERSION"])
+    row = artifact(artifacts, run, attempt, platform, release, (art_id, "sha256:" + digest))
+    if mode == "download":
+        download(row, f"dist/{platform}" if release else "ui/out")
+    elif mode == "check":
+        check(jobs, run, attempt, platform, row, release)
+    else:
+        raise ValueError(mode)
+
+
+if __name__ == "__main__":
+    main(*sys.argv[1:])

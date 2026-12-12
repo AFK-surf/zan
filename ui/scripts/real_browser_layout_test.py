@@ -38,7 +38,7 @@ class FullscreenExitTest(unittest.TestCase):
         self.rect = dict(windowState="fullscreen", top=1, width=1024, height=767)
         self.tick = 0
 
-    def run_exit(self, update=lambda tick: None, foreign=None):
+    def run_exit(self, update=lambda tick: None, foreign=None, *, restored=False):
         def observe(description, predicate, proc):
             for _ in range(10):
                 self.tick += 1
@@ -47,11 +47,118 @@ class FullscreenExitTest(unittest.TestCase):
                     return
             raise RuntimeError("Timed out: " + description)
 
+        def pid(node, _):
+            return 0, 7 if node == foreign else self.tree[node].get("pid", 12)
+
         with mock.patch.object(mac, "attr", lambda node, key: self.tree[node].get(key)), \
-                mock.patch.object(mac.AX, "AXUIElementGetPid", lambda node, _: (0, 7 if node == foreign else 12)), \
+                mock.patch.object(mac.AX, "AXUIElementGetPid", pid), \
                 mock.patch.object(layout, "time") as clock, mock.patch("builtins.print"):
             clock.monotonic.side_effect = lambda: self.tick * .25
-            self.desktop.exit_fullscreen(mock.Mock(), observe, "main", self.rect.copy)
+            if restored:
+                self.desktop.restored_settings(mock.Mock(), observe, "main", self.rect.copy, "normal")
+            else:
+                self.desktop.exit_fullscreen(mock.Mock(), observe, "main", self.rect.copy)
+
+    def restored_window(self):
+        self.rect.update(windowState="normal", top=25, width=1000, height=684)
+        self.tree["main"]["AXFullScreen"] = False
+        self.tree["bar"]["AXChildren"].append("appMenu")
+        self.tree["appMenu"] = dict(AXRole="AXMenuBarItem", AXEnabled=True, AXChildren=["commands"])
+        self.tree["commands"] = dict(AXRole="AXMenu", AXChildren=["settings"])
+        self.tree["settings"] = dict(AXRole="AXMenuItem", AXTitle="Settings…", AXEnabled=True)
+        self.tree["replacement"] = self.tree["settings"].copy()
+
+    def test_restored_settings_wait_for_focus_ax_exit_and_stable_bounds(self):
+        self.restored_window()
+        presses = []
+        self.desktop.click.side_effect = lambda node: presses.append((node, self.tick))
+
+        def update(tick):
+            self.tree["main"]["AXFullScreen"] = tick < 4
+            self.tree["app"]["AXFocusedWindow"] = "other" if tick == 5 else "main"
+            if tick == 7:
+                self.rect.update(top=37, height=672)
+
+        self.run_exit(update, restored=True)
+        # The mock advances one tick for the first visibility check after the menu opens.
+        self.assertEqual(presses, [("appMenu", 9), ("settings", 10)])
+
+    def test_restored_settings_require_original_window_and_one_owned_enabled_item(self):
+        self.restored_window()
+        for node, change in (("app", dict(AXFrontmost=False)), ("app", dict(AXMainWindow="other")),
+                             ("app", dict(AXFocusedWindow="other")), ("main", dict(AXFullScreen=None)),
+                             ("main", dict(AXFullScreen=True)), ("settings", dict(AXEnabled=False)),
+                             ("commands", dict(AXChildren=["settings", "replacement"]))):
+            with self.subTest(node=node, change=change), mock.patch.dict(self.tree[node], change):
+                with self.assertRaises(RuntimeError):
+                    self.run_exit(restored=True)
+                self.desktop.click.assert_not_called()
+        for foreign in ("main", "appMenu", "settings"):
+            with self.subTest(foreign=foreign), self.assertRaises(RuntimeError):
+                self.run_exit(foreign=foreign, restored=True)
+            self.desktop.click.assert_not_called()
+
+    def test_restored_settings_reject_wrong_state_empty_or_moving_bounds(self):
+        self.restored_window()
+        for update in (dict(windowState="fullscreen"), dict(width=0), dict(height=0)):
+            with mock.patch.dict(self.rect, update), self.assertRaises(RuntimeError):
+                self.run_exit(restored=True)
+        with self.assertRaises(RuntimeError):
+            self.run_exit(lambda tick: self.rect.update(top=tick), restored=True)
+        self.desktop.click.assert_not_called()
+
+    def test_restored_settings_distinguish_empty_from_unavailable_visible_children(self):
+        self.restored_window()
+        for visible in ([], ["other"], ["settings"], None):
+            with self.subTest(visible=visible):
+                self.desktop.click.reset_mock()
+                self.tree["commands"]["AXVisibleChildren"] = visible
+                if visible is None or "settings" in visible:
+                    self.run_exit(restored=True)
+                    self.assertEqual(self.desktop.click.call_args_list, [mock.call("appMenu"), mock.call("settings")])
+                else:
+                    with self.assertRaisesRegex(RuntimeError, "visible Settings"):
+                        self.run_exit(restored=True)
+                    self.desktop.click.assert_called_once_with("appMenu")
+
+    def test_restored_settings_wait_for_visibility_without_reopening_the_menu(self):
+        self.restored_window()
+        self.tree["commands"]["AXVisibleChildren"] = []
+        presses = []
+        self.desktop.click.side_effect = lambda node: presses.append((node, self.tick))
+
+        def update(tick):
+            if tick == 6:
+                self.tree["commands"]["AXVisibleChildren"] = ["settings"]
+
+        self.run_exit(update, restored=True)
+        self.assertEqual(presses, [("appMenu", 3), ("settings", 6)])
+
+    def test_restored_settings_refuse_focus_loss_while_waiting_for_visibility(self):
+        self.restored_window()
+        self.tree["commands"]["AXVisibleChildren"] = []
+
+        def update(tick):
+            if tick == 5:
+                self.tree["app"]["AXFocusedWindow"] = "other"
+                self.tree["commands"]["AXVisibleChildren"] = ["settings"]
+
+        with self.assertRaisesRegex(RuntimeError, "original window"):
+            self.run_exit(update, restored=True)
+        self.desktop.click.assert_called_once_with("appMenu")
+
+    def test_restored_settings_never_press_after_focus_or_menu_changes(self):
+        self.restored_window()
+        for node, change in (("app", dict(AXFocusedWindow="other")), ("settings", dict(AXEnabled=False)),
+                             ("settings", dict(pid=7)), ("appMenu", dict(pid=7)), ("main", dict(pid=7)),
+                             ("commands", dict(AXChildren=["replacement"])),
+                             ("commands", dict(AXChildren=["settings", "replacement"]))):
+            with self.subTest(node=node, change=change), mock.patch.dict(self.tree[node]):
+                self.desktop.click.reset_mock()
+                self.desktop.click.side_effect = lambda top: self.tree[node].update(change)
+                with self.assertRaises(RuntimeError):
+                    self.run_exit(restored=True)
+                self.desktop.click.assert_called_once_with("appMenu")
 
     def test_waits_for_overlay_focus_geometry_and_dynamic_title_then_presses_once(self):
         self.desktop.find.side_effect = lambda label: (self.tick == 1 and label == "Filter Settings"
@@ -163,10 +270,11 @@ class LayoutTest(unittest.TestCase):
             with mock.patch.object(sys, "platform", platform), mock.patch.object(layout, "probe_target"), \
                     mock.patch.object(layout, "switch_value", value), mock.patch.object(layout, "wait_stable") as stable:
                 layout.fullscreen_case(start, "profile", until)
-            self.assertEqual(stable.call_count, 4)
+            # On macOS restored_settings waits for AX and CDP together.
+            self.assertEqual(stable.call_count, 4 if platform == "win32" else 3)
             actions = [c for c in browser.mock_calls if c[0] in (
                 "settings", "open_settings", "fill", "click", "desktop.fullscreen", "desktop.fullscreen_settings",
-                "desktop.exit_fullscreen")]
+                "desktop.exit_fullscreen", "desktop.restored_settings")]
             close = mock.call.click("Close Settings")
             toolbar = mock.call.fill("Filter Settings", "Toolbar")
             windowed = [mock.call.open_settings(), toolbar, close]
@@ -177,7 +285,10 @@ class LayoutTest(unittest.TestCase):
             self.assertEqual(actions, windowed + (hover if platform == "win32" else []) + [
                 mock.call.desktop.fullscreen(), mock.call.desktop.fullscreen_settings(browser, until),
                 toolbar, mock.call.click(layout.TOOLBAR + "Shown"), close, leave,
-            ] + windowed)
+            ] + (windowed if platform == "win32" else [
+                mock.call.desktop.restored_settings(browser, until, browser.desktop.fullscreen_settings.return_value,
+                                                    browser.desktop.exit_fullscreen.call_args.args[3], "normal"),
+                toolbar, close]))
 
     def test_first_failure_skips_remaining_cases(self):
         error = RuntimeError("fullscreen failure")
@@ -189,7 +300,9 @@ class LayoutTest(unittest.TestCase):
             member.assert_not_called()
 
     def test_mac_menu_requires_one_enabled_entry_in_the_browser_process(self):
-        desktop = mock.Mock(app="browser", pid=12)
+        desktop = object.__new__(mac.DesktopInput)
+        desktop.app, desktop.pid = "browser", 12
+        desktop.fullscreen_focus, desktop.click = mock.Mock(), mock.Mock()
         tree = {"browser": {"AXMenuBar": "bar"}, "bar": {"AXChildren": ["top"]},
                 "top": {"AXChildren": ["menu"]}, "menu": {"AXChildren": ["entry"]},
                 "entry": {"AXTitle": "Settings…", "AXEnabled": True}}

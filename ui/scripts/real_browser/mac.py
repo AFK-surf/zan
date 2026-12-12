@@ -142,25 +142,64 @@ class DesktopInput:
                 and attr(window, "AXFullScreen") and AX.AXUIElementGetPid(window, None) == (0, self.pid)):
             return window
 
-    def fullscreen_settings(self, browser, until):
-        window = until("focused fullscreen browser window", self.fullscreen_focus, browser.proc)
+    def settings_item(self):
         bar = attr(self.app, "AXMenuBar")
         matches = []
         for top in attr(bar, "AXChildren") or []:
             for menu in attr(top, "AXChildren") or []:
                 for item in attr(menu, "AXChildren") or []:
                     if attr(item, "AXTitle") in ("Settings…", "Settings...", "Settings"):
-                        matches.append((top, item))
+                        matches.append((top, menu, item))
         if len(matches) != 1:
             raise RuntimeError(f"Expected one application Settings menu item, found {len(matches)}")
-        top, item = matches[0]
+        top, menu, item = matches[0]
         if any(AX.AXUIElementGetPid(node, None) != (0, self.pid) for node in (top, item)):
             raise RuntimeError("Settings menu does not belong to the browser")
+        return top, menu, item
+
+    def fullscreen_settings(self, browser, until):
+        window = until("focused fullscreen browser window", self.fullscreen_focus, browser.proc)
+        top, _, item = self.settings_item()
         self.click(top)
         if not attr(item, "AXEnabled"):
             raise RuntimeError("Application Settings menu item is disabled")
         self.click(item)
         return window
+
+    def restored_settings(self, browser, until, window, bounds, expected):
+        from layout import wait_stable
+
+        # CDP can report the previous state while AppKit is still changing Spaces.
+        def ready():
+            rect = bounds()
+            if (rect["windowState"] == expected and rect.get("width", 0) > 0 and rect.get("height", 0) > 0
+                    and AX.AXUIElementGetPid(window, None) == (0, self.pid)
+                    and attr(window, "AXFullScreen") is False and attr(self.app, "AXFrontmost")
+                    and attr(self.app, "AXMainWindow") == window == attr(self.app, "AXFocusedWindow")):
+                return rect
+
+        stable = wait_stable(browser, until, "original window restored and focused after fullscreen", ready)
+
+        def choice():
+            top, menu, item = self.settings_item()
+            if (attr(top, "AXRole") != "AXMenuBarItem" or attr(menu, "AXRole") != "AXMenu"
+                    or AX.AXUIElementGetPid(menu, None) != (0, self.pid) or attr(item, "AXRole") != "AXMenuItem"
+                    or any(attr(node, "AXHidden") or not attr(node, "AXEnabled") for node in (top, item))
+                    or ready() != stable):
+                raise RuntimeError("Settings menu unavailable or original window changed after fullscreen")
+            return top, menu, item
+
+        top, menu, item = choice()
+        self.click(top)
+
+        def visible_settings():
+            visible = attr(menu, "AXVisibleChildren")
+            if choice() != (top, menu, item):
+                raise RuntimeError("Application Settings menu item changed before activation")
+            return visible is None or item in visible
+
+        until("visible Settings in the open application menu", visible_settings, browser.proc)
+        self.click(item)
 
     def exit_fullscreen(self, browser, until, window, bounds):
         from layout import wait_stable
