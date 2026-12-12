@@ -32,6 +32,26 @@ class DesktopInput:
         win32gui.EnumWindows(top, None)
         return [self.desktop.window(handle=h).wrapper_object() for h in handles]
 
+    def foreground_roots(self, window):
+        return [root for root in self.roots()
+                if window and (window == root.handle or win32gui.IsChild(window, root.handle))]
+
+    def focused_address(self):
+        window = win32gui.GetForegroundWindow()
+        try:
+            fields = [el for root in self.foreground_roots(window)
+                      for el in root.descendants(title="Address Bar", control_type="Edit")
+                      if el.is_visible() and el.rectangle().width() > 0 and el.rectangle().height() > 0]
+            if len(fields) > 1:
+                raise RuntimeError("Ambiguous address field in foreground window")
+            if fields and fields[0].element_info.element.CurrentHasKeyboardFocus:
+                value = self.field_value(fields[0])
+                if win32gui.GetForegroundWindow() == window and fields[0].element_info.element.CurrentHasKeyboardFocus:
+                    return window, value
+        except COMError as error:
+            if error.hresult != -2147220991:
+                raise
+
     def find(self, label):
         # Closing a native menu can invalidate its UIA provider between the
         # enumeration and bounds query. Require a fresh complete enumeration.

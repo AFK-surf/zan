@@ -18,6 +18,19 @@ class DesktopInput:
         AX.AXUIElementSetMessagingTimeout(self.app, 1.0)
         AX.AXUIElementSetAttributeValue(self.app, "AXEnhancedUserInterface", True)
 
+    def focused_address(self):
+        window = attr(self.app, "AXFocusedWindow")
+        if not window or not attr(self.app, "AXFrontmost"):
+            return None
+        fields = self.find("Address Bar", roots=[window], role="AXTextField")
+        if len(fields) > 1:
+            raise RuntimeError("Ambiguous address field in focused window")
+        if fields and attr(fields[0], "AXFocused"):
+            value = self.field_value(fields[0])
+            if (attr(self.app, "AXFocusedWindow") == window and attr(self.app, "AXFrontmost")
+                    and attr(fields[0], "AXFocused")):
+                return window, value
+
     def nodes(self, roots):
         stack = list(roots)
         visited = set()
@@ -38,9 +51,12 @@ class DesktopInput:
             yield node, role
             stack.extend(attr(node, "AXChildren") or [])
 
-    def find(self, label):
-        return [node for node, _ in self.nodes(attr(self.app, "AXWindows") or [])
-                if label in (attr(node, "AXTitle"), attr(node, "AXDescription"))]
+    def find(self, label, *, roots=None, role=None):
+        if roots is None:
+            roots = attr(self.app, "AXWindows") or []
+        return [node for node, kind in self.nodes(roots)
+                if (role is None or kind == role)
+                and label in (attr(node, "AXTitle"), attr(node, "AXDescription"))]
 
     def window_titles(self):
         return [attr(node, "AXTitle") or ""

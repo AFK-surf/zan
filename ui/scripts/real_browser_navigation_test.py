@@ -20,7 +20,8 @@ class SearchTest(unittest.TestCase):
     def test_empty_duplicate_query_is_rejected_on_either_side(self):
         with address_search.search_provider() as (base, query, title):
             pair = urlencode({"q": query})
-            for params, status in ((pair, 200), ("q=&" + pair, 404), (pair + "&q=", 404)):
+            for params, status in ((pair, 200), ("q=&" + pair, 404), (pair + "&q=", 404),
+                                   (pair + "&" + pair, 404)):
                 url = urlsplit(base + "search?" + params)
                 self.assertEqual(address_search.matches_search(url, query), status == 200)
                 client = HTTPConnection(url.hostname, url.port, timeout=5)
@@ -32,6 +33,112 @@ class SearchTest(unittest.TestCase):
                         self.assertIn(title, response.read().decode())
                 finally:
                     client.close()
+
+    def test_search_waits_for_focus_and_exact_text_before_return(self):
+        query = "zan browser search Ab9"
+        for platform in ("darwin", "win32"):
+            for mode, last in (("ok", (1, query)), ("first lost", (1, query[1:])),
+                               ("stale", (1, "private old address")), ("case", (1, query.lower())),
+                               ("other window", (2, query)), ("blurred", None), ("never focused", None)):
+                with self.subTest(platform=platform, mode=mode), mock.patch.object(sys, "platform", platform):
+                    browser = mock.Mock()
+                    desktop = browser.desktop
+                    base = "http://127.0.0.1:8000/"
+                    page = dict(type="page", targetId="original", title="result",
+                                url=base + "search?" + urlencode({"q": query}))
+                    browser.cdp.return_value = {"targetInfos": [page]}
+                    frames = iter([] if mode == "never focused" else [None, None, (1, ""), (1, query[:3])])
+                    desktop.focused_address.side_effect = lambda: next(frames, last)
+
+                    def wait(description, read, proc):
+                        for _ in range(4):
+                            value = read()
+                            if value:
+                                return value
+                        raise RuntimeError("Timed out waiting for " + description)
+
+                    def search():
+                        address_search.check_search(browser, wait, (base, query, "result"))
+
+                    focus = mock.call.focused_address()
+                    if mode == "ok":
+                        search()
+                        enter = mock.call.key(36) if platform == "darwin" else mock.call.shortcut("{ENTER}")
+                        self.assertEqual(desktop.method_calls, [focus] * 3 + [mock.call.text(query), focus, focus, enter])
+                        browser.check.assert_called_once()
+                    else:
+                        with self.assertRaisesRegex(RuntimeError, r"stage=.*focused=.*length=") as error:
+                            search()
+                        self.assertNotIn("private old address", str(error.exception))
+                        self.assertNotIn(query, str(error.exception))
+                        desktop.key.assert_not_called()
+                        desktop.shortcut.assert_not_called()
+                        browser.check.assert_not_called()
+                        if mode == "never focused":
+                            desktop.text.assert_not_called()
+                        else:
+                            desktop.text.assert_called_once_with(query)
+                    browser.click.assert_called_once_with("Address Bar")
+
+    def test_receipt_is_final_before_typing_and_stale_input_never_submits(self):
+        browser = mock.Mock(proc=None)
+        desktop = browser.desktop
+        desktop.focused_address.side_effect = [(7, ""), (7, "Fresh")]
+        address_search.submit_address(browser, profiles.until, "Fresh", before_input=desktop.finish)
+        self.assertEqual(desktop.method_calls[:4], [mock.call.focused_address(), mock.call.finish(),
+                                                   mock.call.text("Fresh"), mock.call.focused_address()])
+        desktop.reset_mock()
+        desktop.focused_address.side_effect = [(7, "Fresh")]
+        with self.assertRaisesRegex(RuntimeError, "stage=focus"):
+            address_search.submit_address(browser, profiles.until, "Fresh")
+        self.assertEqual(desktop.method_calls, [mock.call.focused_address()])
+
+    def test_ax_uses_the_newly_focused_overlay_not_the_tab_window(self):
+        with mock.patch.dict(sys.modules, ApplicationServices=mock.Mock(), Quartz=mock.Mock()):
+            import mac
+        desktop = mac.DesktopInput.__new__(mac.DesktopInput)
+        desktop.app = "app"
+        tree = {
+            "app": dict(AXFrontmost=True, AXFocusedWindow="overlay", AXWindows=["tab", "overlay"]),
+            "tab": dict(AXChildren=["wrong"]),
+            "overlay": dict(AXChildren=["button", "field", "web"]),
+            "web": dict(AXRole="AXWebArea", AXChildren=["wrong"]),
+            "wrong": dict(AXRole="AXTextField", AXTitle="Address Bar", AXFocused=True, AXValue="wrong"),
+            "button": dict(AXRole="AXButton", AXTitle="Address Bar", AXFocused=True),
+            "field": dict(AXRole="AXTextField", AXDescription="Address Bar", AXFocused=False, AXValue="Ab9"),
+        }
+        with mock.patch.object(mac, "attr", lambda node, key: tree[node].get(key)):
+            self.assertIsNone(desktop.focused_address())
+            tree["field"]["AXFocused"] = True
+            self.assertEqual(desktop.focused_address(), ("overlay", "Ab9"))
+            tree["app"]["AXFrontmost"] = False
+            self.assertIsNone(desktop.focused_address())
+
+    def test_uia_requires_keyboard_focus_in_foreground(self):
+        import ctypes
+        import _ctypes
+        gui = mock.Mock()
+        with mock.patch.object(ctypes, "windll", mock.Mock(), create=True), mock.patch.object(
+                _ctypes, "COMError", OSError, create=True), mock.patch.dict(
+                "sys.modules", pywinauto=mock.Mock(), win32gui=gui, win32process=mock.Mock()):
+            import windows
+        desktop = windows.DesktopInput.__new__(windows.DesktopInput)
+        root, other, field = mock.Mock(handle=21), mock.Mock(handle=31), mock.Mock()
+        desktop.roots = lambda: [other, root]
+        gui.GetForegroundWindow.return_value = 2
+        gui.IsChild.side_effect = lambda parent, child: (parent, child) == (2, 21)
+        root.descendants.return_value = [field]
+        field.rectangle.return_value.width.return_value = 20
+        field.rectangle.return_value.height.return_value = 20
+        field.iface_value.CurrentValue = "url"
+        field.element_info.element.CurrentHasKeyboardFocus = False
+        self.assertIsNone(desktop.focused_address())
+        field.element_info.element.CurrentHasKeyboardFocus = True
+        self.assertEqual(desktop.focused_address(), (2, "url"))
+        root.descendants.assert_called_with(title="Address Bar", control_type="Edit")
+        other.descendants.assert_not_called()
+        gui.GetForegroundWindow.side_effect = [2, 3]
+        self.assertIsNone(desktop.focused_address())
 
     def test_shutdown_while_a_preconnection_is_idle(self):
         accepted = Event()
