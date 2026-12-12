@@ -275,7 +275,7 @@ try {
   fs.chmodSync(invarDylibOut, 0o755);
   fs.writeFileSync(
     path.join(appPath, "Contents", "Resources", "zan-version.json"),
-    `${JSON.stringify({ version, engineVersion: resolvedEngineVersion, hostSource: chromiumAppArg ? "override" : "manifest", platform: "darwin-arm64" }, null, 2)}\n`,
+    `${JSON.stringify({ version, engineVersion: resolvedEngineVersion, hostSource: chromiumAppArg ? "override" : "manifest", platform: "darwin-arm64", engineBuild: chromiumAppArg ? null : (manifest.artifacts?.["darwin-arm64"]?.build ?? null) }, null, 2)}\n`,
   );
 
   // 4. Compile native arm64 Mach-O ZanLauncher and Go zan-updater

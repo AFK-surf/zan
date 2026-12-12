@@ -227,7 +227,7 @@ try {
   fs.copyFileSync(invarLibPath, path.join(payloadDir, "zan_invar_shell.dll"));
   fs.writeFileSync(
     path.join(payloadDir, "zan-version.json"),
-    `${JSON.stringify({ version, engineVersion: resolvedEngineVersion, hostSource: chromiumDirArg ? "override" : "manifest", platform: "win32-x64" }, null, 2)}\n`,
+    `${JSON.stringify({ version, engineVersion: resolvedEngineVersion, hostSource: chromiumDirArg ? "override" : "manifest", platform: "win32-x64", engineBuild: chromiumDirArg ? null : (manifest.artifacts?.["win32-x64"]?.build ?? null) }, null, 2)}\n`,
   );
   // P1-6: Embed stable zan.ico so Windows shortcuts & ProgID icons survive app-* version rotation.
   const zanIcoSrc = path.join(scriptDir, "zan.ico");

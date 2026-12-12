@@ -127,8 +127,15 @@ jobs:
 
       - name: Run release script & patch unit tests
         run: |
-          node --test engine/scripts/apply-patches.test.mjs scripts/release/zan-installer.test.mjs scripts/release/provision-profile-mac.test.mjs scripts/release/notary-mac.test.mjs scripts/release/packaging.test.mjs scripts/release/sign-win.test.mjs scripts/release/r2-state.test.mjs scripts/release/r2-s3.test.mjs scripts/release/publish-r2-release.test.mjs scripts/release/size-gate.test.mjs
+          node --test engine/scripts/apply-patches.test.mjs engine/scripts/engine-build-id.test.mjs scripts/release/zan-installer.test.mjs scripts/release/provision-profile-mac.test.mjs scripts/release/notary-mac.test.mjs scripts/release/packaging.test.mjs scripts/release/sign-win.test.mjs scripts/release/r2-state.test.mjs scripts/release/r2-s3.test.mjs scripts/release/publish-r2-release.test.mjs scripts/release/size-gate.test.mjs
           bash .github/scripts/test-verify-reuse-run-sha.sh
+
+      # The release ships the hosts engine-manifest.json names; list the engine sources at this commit they were not
+      # built from (job summary and warnings). Fails only on an unsound record. A reused run shipped the hosts of its
+      # own commit's manifest: publish-release checks those instead, once verify-reuse-run-sha.sh has exported it.
+      - name: Engine host provenance and drift
+        if: ${{ steps.ver.outputs.reuse_run_id == '' }}
+        run: node engine/scripts/engine-drift.mjs --fetch
 
   test-updater:
     name: Test Go Updater & R2 Proxy
@@ -730,6 +737,9 @@ jobs:
           REUSE_RUN_ID="${REUSE_RUN_ID}" \
           MANIFEST_OUT="${RUNNER_TEMP}/reused-engine-manifest.json" \
             bash .github/scripts/verify-reuse-run-sha.sh
+
+          # The reused artifacts carry the hosts RUN_SHA's manifest names: report their provenance against that commit.
+          node engine/scripts/engine-drift.mjs --fetch --manifest "${RUNNER_TEMP}/reused-engine-manifest.json" --head "${RUN_SHA}"
 
           # Bind exact non-expired artifact IDs from the verified run and unpack separately.
           ARTS_JSON="$(gh api "repos/${GITHUB_REPOSITORY}/actions/runs/${REUSE_RUN_ID}/artifacts?per_page=100")"
