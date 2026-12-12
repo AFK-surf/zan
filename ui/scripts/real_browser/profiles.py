@@ -12,6 +12,9 @@ import time
 
 import websocket
 
+import app_menu
+import extensions
+import favorites
 import layout
 from address_search import check_search, search_provider
 from crashpad import WIND_DOWN, environment, no_dumps, verify_handler
@@ -104,15 +107,106 @@ class Browser:
         else:
             self.desktop.settings()
 
-    def settings(self):
+    def settings(self, section="Profiles"):
         self.open_settings()
-        self.fill("Filter Settings", "Profiles")
-        self.control("New Profile Name")
+        self.fill("Filter Settings", section)
+        self.control("New Space Name" if section == "Spaces" else "New Profile Name")
 
     def profile_id(self, name):
         return until("persisted profile " + name,
                      lambda: next((k for k, v in catalog(self.profile).items()
                                    if v.get("name") == name), None), self.proc)
+
+
+def folders(browser):
+    raw = read(browser.profile / "Zan" / "profiles" / "Default.json")
+    if raw is None:
+        return {}
+    items = json.loads(raw).get("folders", [])
+    return {item["name"]: item for item in items}
+
+
+FOLDER_NAMES = ("FolderToKeep", "FolderToExercise")
+
+
+def saved_folder_ids(browser):
+    def snapshot():
+        rows = folders(browser)
+        if all(rows.get(name, {}).get("id") for name in FOLDER_NAMES):
+            return {name: rows[name]["id"] for name in FOLDER_NAMES}
+    return until("both saved folder IDs", snapshot, browser.proc)
+
+
+def case_folders(browser):
+    browser.fill("Filter Settings", "Folders")
+    for name in FOLDER_NAMES:
+        browser.fill("New Folder Name", name)
+        browser.click("Add Folder")
+        browser.control("Delete Folder " + name)
+    retained = saved_folder_ids(browser)
+    if len(set(retained.values())) != 2:
+        raise RuntimeError("Distinct native folders share an ID")
+    browser.click("Add Active Tab to Folder FolderToExercise")
+    browser.click("Close Settings")
+    browser.control("Profile smoke")
+
+    def disclosure(stage, collapsed, visible):
+        def changed():
+            record = folders(browser).get("FolderToExercise", {})
+            return (record.get("id") == retained["FolderToExercise"] and record.get("collapsed") is collapsed
+                    and len(browser.desktop.find("FolderToExercise")) == 1
+                    and len(browser.desktop.find("Profile smoke")) == int(visible))
+        until(stage, changed, browser.proc)
+        browser.check(stage)
+
+    # A collapsed folder still shows its active child. Keep that child alive
+    # and switch to a different tab in the same window to test disclosure.
+    original, = favorites.pages(browser)
+    window = browser.cdp("Browser.getWindowForTarget", targetId=original)["windowId"]
+    browser.click("FolderToExercise")
+    disclosure("collapsed folder retains its active child", True, True)
+    other = browser.cdp("Target.createTarget", url="data:text/html,<title>Outside%20folder</title>")["targetId"]
+    if browser.cdp("Browser.getWindowForTarget", targetId=other)["windowId"] != window:
+        raise AssertionError("Folder fixture opened in another window")
+    browser.cdp("Target.activateTarget", targetId=other)
+    browser.control("Outside folder")
+    session = browser.cdp("Target.attachToTarget", targetId=other, flatten=True)["sessionId"]
+    def active():
+        result = browser.cdp("Runtime.evaluate", session=session, returnByValue=True,
+                             expression="document.visibilityState === 'visible' && document.title === 'Outside folder'")
+        return result["result"].get("value") is True
+    until("outside tab active", active, browser.proc)
+    disclosure("collapsed folder hides its inactive child", True, False)
+    if not active() or set(favorites.pages(browser)) != {original, other}:
+        raise AssertionError("Folder collapse lost the original tab or the outside selection")
+    browser.click("FolderToExercise")
+    disclosure("expanded folder restores its inactive child", False, True)
+    if not active() or set(favorites.pages(browser)) != {original, other}:
+        raise AssertionError("Folder disclosure changed the active tab or the tab set")
+    browser.cdp("Target.detachFromTarget", sessionId=session)
+    browser.cdp("Target.closeTarget", targetId=other)
+    until("original tab alone after folder test", lambda: set(favorites.pages(browser)) == {original}, browser.proc)
+    browser.settings()
+    return retained
+
+
+def case_delete_folder(browser, retained):
+    if saved_folder_ids(browser) != retained:
+        raise RuntimeError("Folder IDs did not survive a browser restart")
+    browser.fill("Filter Settings", "Folders")
+    delete = browser.control("Delete Folder FolderToExercise")
+    if sys.platform == "win32":
+        delete.iface_invoke.Invoke()
+    else:
+        browser.desktop.click(delete)
+    def removed():
+        current = folders(browser)
+        return (current.get("FolderToKeep", {}).get("id") == retained["FolderToKeep"]
+                and "FolderToExercise" not in current
+                and len(browser.desktop.find("Delete Folder FolderToKeep")) == 1
+                and not browser.desktop.find("Delete Folder FolderToExercise"))
+    until("only selected folder removed from disk and Settings", removed, browser.proc)
+    browser.check("folder deleted")
 
 
 def case_create(browser):
@@ -223,8 +317,106 @@ def case_delete(browser, profile_id):
     browser.check("delete")
 
 
+def stored_spaces(browser):
+    raw = read(browser.profile / "Zan" / "global.json")
+    if raw is None:
+        return {}
+    return {s["id"]: s for s in json.loads(raw)["spaces"]}
+
+
+def case_create_spaces(browser):
+    browser.fill("Filter Settings", "Spaces")
+    new_spaces = {}
+    for name, submit in (("MorningSpace", "button"), ("AfternoonSpace", "return")):
+        browser.fill("New Space Name", name)
+        if submit == "button":
+            browser.click("Add Space")
+        else:
+            browser.desktop.enter(browser.control("New Space Name"))
+        space_id = until("saved space " + name, lambda: next(
+            (key for key, item in stored_spaces(browser).items()
+             if item["name"] == name and item["profileId"] == "Default"), None), browser.proc)
+        new_spaces[name] = space_id
+        browser.check("create space via " + submit)
+    for name in new_spaces:
+        browser.control("Delete Space " + name)
+    if len(set(new_spaces.values())) != 2:
+        raise AssertionError("The two created spaces must have distinct IDs")
+    return new_spaces
+
+
+def case_switch_spaces(browser):
+    # Only the inactive space exposes Switch. Make each one active in turn.
+    for target, other in (("AfternoonSpace", "MorningSpace"), ("MorningSpace", "AfternoonSpace")):
+        switch = "Switch to Space " + target
+        browser.click(switch)
+        until("switch left the old space", lambda: not browser.desktop.find(switch), browser.proc)
+        if not browser.desktop.find("Filter Settings"):
+            browser.settings("Spaces")
+        browser.control("Switch to Space " + other)
+        if browser.desktop.find("Switch to Space " + target):
+            raise AssertionError("Target space did not become active: " + target)
+        browser.check("switch to " + target)
+
+
+def case_delete_space(browser, new_spaces):
+    if browser.desktop.find("Filter Settings"):
+        browser.fill("Filter Settings", "Spaces")
+    else:
+        browser.settings("Spaces")
+    restored = until("spaces after restart", lambda: stored_spaces(browser), browser.proc)
+    for name, space_id in new_spaces.items():
+        if restored.get(space_id, {}).get("name") != name:
+            raise AssertionError("Created space did not survive restart: " + name)
+        browser.control("Delete Space " + name)
+    actions = ("Delete Space AfternoonSpace", "Confirm Delete Space AfternoonSpace")
+    for label in actions:
+        item = browser.control(label)
+        if sys.platform == "win32":
+            item.iface_invoke.Invoke()
+        else:
+            browser.desktop.click(item)
+
+    find = browser.desktop.find
+    last = {}
+
+    def removed():
+        spaces = stored_spaces(browser)
+        last["spaces"] = {key: item.get("name") for key, item in spaces.items()}
+        last["settings"] = {label: len(find(label)) for label in ("Filter Settings", *actions)}
+        return (last["spaces"].get(new_spaces["MorningSpace"]) == "MorningSpace"
+                and new_spaces["AfternoonSpace"] not in spaces
+                and last["settings"]["Filter Settings"] == 1
+                and not any(last["settings"][label] for label in actions))
+
+    def closed():
+        last["closing"] = {label: len(find(label)) for label in ("Filter Settings", "Close Settings")}
+        return not any(last["closing"].values())
+
+    def sidebar_updated():
+        sidebars = find("Sidebar")
+        last["sidebars"] = len(sidebars)
+        last["buttons"] = {}
+        if len(sidebars) != 1:
+            return False
+        scope = (dict(roots=sidebars, role="AXButton") if sys.platform == "darwin"
+                 else dict(within=sidebars[0], buttons_only=True))
+        for name in ("MorningSpace", "AfternoonSpace"):
+            last["buttons"][name] = len(find("Space " + name, **scope))
+        return last["buttons"] == {"MorningSpace": 1, "AfternoonSpace": 0}
+
+    try:
+        until("space removed on disk and in Settings", removed, browser.proc)
+        browser.click("Close Settings")
+        until("space Settings closed", closed, browser.proc)
+        until("only MorningSpace in the sidebar", sidebar_updated, browser.proc)
+    finally:
+        print("Space deletion", new_spaces, last, flush=True)
+    browser.check("delete space")
+
+
 @contextmanager
-def launch(exe, profile, lib, *, search_base=None, profile_id=None, title="Profile smoke"):
+def launch(exe, profile, lib, extension=None, *, search_base=None, profile_id=None, title="Profile smoke"):
     if sys.platform == "darwin":
         from mac import DesktopInput
     else:
@@ -238,6 +430,8 @@ def launch(exe, profile, lib, *, search_base=None, profile_id=None, title="Profi
         args.extend(["--use-angle=d3d11-warp", "--ignore-gpu-blocklist"])
     else:
         args.append("--use-mock-keychain")
+    if extension:
+        args.append("--load-extension=" + str(extension))
     if search_base:
         args.extend(["--google-base-url=" + search_base, "--no-proxy-server",
                      "--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1"])
@@ -365,38 +559,44 @@ def layout_cases(exe, lib):
             print(f"Layout case {name} took {time.monotonic() - began:.1f}s", flush=True)
 
 
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--suite", choices=("profiles", "layout"), default="profiles")
-    parser.add_argument("--exe", type=Path)
-    parser.add_argument("--ui", type=Path)
-    parser.add_argument("--manifest", type=Path, default=Path("engine-manifest.json"))
-    args = parser.parse_args()
-    manifest = json.loads(args.manifest.read_text())
-    version = manifest["engineVersion"]
-    if tuple(map(int, version.split("-")[0].split("."))) < (0, 4, 5):
-        sys.exit("Profile gate requires the candidate engine with the profile fix (0.4.5 or later)")
-    exe = args.exe
-    if exe is None:
-        if sys.platform == "darwin":
-            app, = (Path(".engine") / version / "darwin-arm64").glob("*.app")
-            exe = mac_executable(app)
-        else:
-            exe, = (Path(".engine") / version / "win32-x64").rglob("chrome.exe")
-    elif exe.suffix == ".app":
-        exe = mac_executable(exe)
-    exe = exe.resolve(strict=True)
-    lib = args.ui.resolve(strict=True) if args.ui else None
-    packaged_lib = (exe.parents[1] / "Resources/libzan_invar_shell.dylib" if sys.platform == "darwin"
-                    else exe.with_name("zan_invar_shell.dll"))
-    print("Real Chromium", manifest["chromiumVersion"], version, exe,
-          "UI SHA256", hashlib.sha256((lib or packaged_lib).read_bytes()).hexdigest(),
-          flush=True)
+def check_sidebar_actions(exe, lib):
+    # Profile path verification leaves member windows alive. Keep this single-window
+    # fixture independent of both that session and the loopback search provider.
     start = time.monotonic()
-    if args.suite == "layout":
-        layout_cases(exe, lib)
-        print(f"Real layout gate passed in {time.monotonic() - start:.1f}s")
-        return
+    with scratch("zan-sidebar-") as directory:
+        extension = directory / "extension"
+        extensions.fixture(extension)
+        profile = directory / "user-data"
+        profile.mkdir()
+        extensions.prepare_sidebar(profile)
+        with launch(exe, profile, lib, extension) as browser:
+            if sys.platform == "win32":
+                app_menu.check_pages(browser, until)
+            pinned = extensions.pin(browser, until)
+            favorite = favorites.save(browser, until)
+            browser.settings()
+            retained = case_folders(browser)
+            spaces = case_create_spaces(browser)
+            case_switch_spaces(browser)
+        print(f"Sidebar first launch and shutdown in {time.monotonic() - start:.1f}s", flush=True)
+        with launch(exe, profile, lib, extension) as browser:
+            # Deleting a space closes Settings to inspect the sole sidebar.
+            case_delete_space(browser, spaces)
+            browser.settings()
+            case_delete_folder(browser, retained)
+            browser.click("Close Settings")
+            until("folder Settings closed", lambda: not browser.desktop.find("Filter Settings")
+                  and not browser.desktop.find("Close Settings"), browser.proc)
+            extensions.verify_and_unpin(browser, pinned, until)
+            favorites.reopen_and_remove(browser, favorite, until)
+        remaining = favorites.records(profile)
+        if remaining is None or any(f["id"] == favorite["id"] for f in remaining):
+            raise AssertionError("Favorite removal did not survive shutdown")
+    print(f"Sidebar gate passed in {time.monotonic() - start:.1f}s", flush=True)
+
+
+def check_profiles(exe, lib):
+    start = time.monotonic()
     verify_recovery(exe, lib, until)
     with scratch("zan-search-") as profile, search_provider() as provider:
         with launch(exe, profile, lib, search_base=provider[0]) as browser:
@@ -436,6 +636,45 @@ def main():
         with open(output, "a", encoding="utf-8") as stream:
             print(f"engine_exe={exe.as_posix()}", file=stream)
     print(f"Real profile gate passed in {time.monotonic() - start:.1f}s")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--suite", choices=("profiles", "sidebar", "layout"),
+                        help="Run a single suite. By default run profiles then sidebar.")
+    parser.add_argument("--exe", type=Path)
+    parser.add_argument("--ui", type=Path)
+    parser.add_argument("--manifest", type=Path, default=Path("engine-manifest.json"))
+    args = parser.parse_args()
+    manifest = json.loads(args.manifest.read_text())
+    version = manifest["engineVersion"]
+    if tuple(map(int, version.split("-")[0].split("."))) < (0, 4, 5):
+        sys.exit("Profile gate requires the candidate engine with the profile fix (0.4.5 or later)")
+    exe = args.exe
+    if exe is None:
+        if sys.platform == "darwin":
+            app, = (Path(".engine") / version / "darwin-arm64").glob("*.app")
+            exe = mac_executable(app)
+        else:
+            exe, = (Path(".engine") / version / "win32-x64").rglob("chrome.exe")
+    elif exe.suffix == ".app":
+        exe = mac_executable(exe)
+    exe = exe.resolve(strict=True)
+    lib = args.ui.resolve(strict=True) if args.ui else None
+    packaged_lib = (exe.parents[1] / "Resources/libzan_invar_shell.dylib" if sys.platform == "darwin"
+                    else exe.with_name("zan_invar_shell.dll"))
+    print("Real Chromium", manifest["chromiumVersion"], version, exe,
+          "UI SHA256", hashlib.sha256((lib or packaged_lib).read_bytes()).hexdigest(),
+          flush=True)
+    if args.suite == "layout":
+        start = time.monotonic()
+        layout_cases(exe, lib)
+        print(f"Real layout gate passed in {time.monotonic() - start:.1f}s")
+        return
+    if args.suite in (None, "profiles"):
+        check_profiles(exe, lib)
+    if args.suite in (None, "sidebar"):
+        check_sidebar_actions(exe, lib)
 
 
 if __name__ == "__main__":

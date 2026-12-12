@@ -94,7 +94,7 @@ def check(jobs, run, attempt, platform, row, release, publish=False):
                 step(item, "Install candidate Setup")
                 if publish:
                     step(item, "Verify installed signatures")
-                step(item, "Uninstall candidate")
+                uninstall = step(item, "Uninstall candidate")
             else:
                 step(item, "Unpack candidate app")
         prep = step(item, "Prepare browser")
@@ -114,9 +114,21 @@ def check(jobs, run, attempt, platform, row, release, publish=False):
             begin, done = seconds(probe, "started_at"), seconds(probe, "completed_at")
             require(finish <= begin <= done <= end, "Invalid multiselect timings")
             print(f"{platform} multiselect: {done-begin:g}s")
+            finish = done
         else:
             require(all(s["conclusion"] == "skipped" for s in item["steps"] if s["name"] == "Run multiselect"),
                     "Unexpected multiselect run")
+        if suite == "profiles":
+            sidebar = step(item, "Run sidebar")
+            begin, done = seconds(sidebar, "started_at"), seconds(sidebar, "completed_at")
+            require(finish <= begin <= done <= end, "Invalid sidebar timings")
+            if release and platform == "win32-x64":
+                require(done <= seconds(uninstall, "started_at"), "Sidebar must run before uninstall")
+            print(f"{platform} sidebar: {done-begin:g}s")
+            require(done - begin <= 120, "Sidebar exceeded 120s")
+        else:
+            require(all(s["conclusion"] == "skipped" for s in item["steps"] if s["name"] == "Run sidebar"),
+                    "Unexpected sidebar run on layout desktop")
     wall = max(ends) - min(starts)
     print(f"{platform} artifact {row['id']} {row['digest']}: start skew {abs(starts[0]-starts[1]):g}s, wall {wall:g}s")
     require(wall <= 300, f"{platform} browser checks took {wall:g}s including setup and cleanup")

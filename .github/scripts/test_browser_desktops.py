@@ -29,13 +29,18 @@ def fixture(platform, skew=150):
     for name, start, duration in (("profiles", 0, 160), ("layout", skew, 120), ("Wall clock", 301, 1)):
         items = [step(f"Verify artifact 31 {row['digest']}", start, start+4),
                  step("Prepare browser", start+5, start+20), step(f"Run {name}", start+20, start+20+duration)]
+        end = start + duration + 30
+        if name == "profiles":
+            items.append(step("Run sidebar", 180, 236))
+            end += 56
         if platform == "win32-x64":
-            items.extend([step("Install candidate Setup"), step("Verify installed signatures"), step("Uninstall candidate")])
+            items.extend([step("Install candidate Setup"), step("Verify installed signatures"),
+                          step("Uninstall candidate", end-5, end)])
         else:
             items.append(step("Unpack candidate app"))
         jobs.append(dict(name=f"Browser {platform} / {name}", status="completed", conclusion="success",
                          run_id=42, run_attempt=2, created_at=stamp(0), started_at=stamp(start),
-                         completed_at=stamp(start+duration+30),
+                         completed_at=stamp(end),
                          steps=items if name != "Wall clock" else [step("Check both desktops")]))
     return row, jobs
 
@@ -60,20 +65,57 @@ class DesktopTest(unittest.TestCase):
         for platform in ("darwin-arm64", "win32-x64"):
             row, jobs = fixture(platform, skew=0)
             steps = jobs[0]["steps"]
-            probe = step("Run multiselect", 180, 299)
+            probe = step("Run multiselect", 180, 200)
+            steps[3] = step("Run sidebar", 200, 299)
             jobs[0]["completed_at"] = stamp(300)
             with redirect_stdout(io.StringIO()):
                 for extra in ([], [probe, probe], [dict(probe, conclusion="skipped")],
                               [dict(probe, conclusion="failure")], [dict(probe, started_at=stamp(179))]):
                     with self.assertRaises(ValueError):
                         gates.check([dict(jobs[0], steps=steps + extra), jobs[1]], 42, 2, platform, row, False)
-                steps.append(probe)
+                steps.insert(3, probe)
                 gates.check(jobs, 42, 2, platform, row, False)
+                with self.assertRaisesRegex(ValueError, "Invalid sidebar timings"):
+                    with patch.dict(steps[4], started_at=stamp(199)):
+                        gates.check(jobs, 42, 2, platform, row, False)
                 with self.assertRaisesRegex(ValueError, "Unexpected multiselect"):
                     gates.check(jobs, 42, 2, platform, row, True)
                 jobs[0]["completed_at"] = stamp(301)
                 with self.assertRaisesRegex(ValueError, "301s"):
                     gates.check(jobs, 42, 2, platform, row, False)
+
+    def test_sidebar_required_for_new_and_reused_releases(self):
+        for platform in ("win32-x64", "darwin-arm64"):
+            row, jobs = fixture(platform)
+            steps = jobs[0]["steps"]
+            sidebar = steps.pop(3)
+            for publish in (False, True):
+                for extra in ([], [sidebar, sidebar], [dict(sidebar, conclusion="skipped")],
+                              [dict(sidebar, conclusion="failure")], [dict(sidebar, started_at=stamp(179))]):
+                    with self.subTest(platform=platform, publish=publish, extra=extra), \
+                            redirect_stdout(io.StringIO()), self.assertRaises(ValueError):
+                        gates.check([dict(jobs[0], steps=steps + extra), *jobs[1:]], 42, 2, platform, row,
+                                    True, publish=publish)
+            steps.insert(3, sidebar)
+            with redirect_stdout(io.StringIO()):
+                with patch.dict(jobs[1], steps=jobs[1]["steps"] + [sidebar]), self.assertRaisesRegex(
+                        ValueError, "Unexpected sidebar"):
+                    gates.check(jobs, 42, 2, platform, row, True)
+                if platform == "win32-x64":
+                    with patch.dict(steps[-1], started_at=stamp(235)), self.assertRaisesRegex(
+                            ValueError, "before uninstall"):
+                        gates.check(jobs, 42, 2, platform, row, True)
+
+    def test_sidebar_limit_inside_platform_wall(self):
+        row, jobs = fixture("darwin-arm64", skew=0)
+        jobs[0]["steps"][2] = step("Run profiles", 20, 170)
+        jobs[0]["steps"][3] = step("Run sidebar", 170, 290)
+        jobs[0]["completed_at"] = stamp(295)
+        with redirect_stdout(io.StringIO()):
+            gates.check(jobs, 42, 2, "darwin-arm64", row, True, publish=True)
+            jobs[0]["steps"][3]["completed_at"] = stamp(291)
+            with self.assertRaisesRegex(ValueError, "Sidebar exceeded 120s"):
+                gates.check(jobs, 42, 2, "darwin-arm64", row, True, publish=True)
 
     def test_suite_budgets(self):
         for index, end in ((0, 181), (1, 291)):
@@ -198,6 +240,14 @@ class DesktopTest(unittest.TestCase):
         self.assertIn("suite: [profiles, layout]", desktop)
         self.assertIn("timeout-minutes: ${{ matrix.suite == 'profiles' && 3 || 2 }}", desktop)
         self.assertIn('profiles.py --suite "$SUITE" "$CANDIDATE_FLAG" "$CANDIDATE"', desktop)
+        sidebar = desktop.split("- name: Run multiselect", 1)[1].split("- name: Run sidebar", 1)[1]
+        sidebar = sidebar.split("- name: Uninstall candidate", 1)[0]
+        self.assertIn("if: success() && matrix.suite == 'profiles'", sidebar)
+        self.assertIn("inputs.version != '' || steps.multiselect.outcome == 'success'", sidebar)
+        self.assertIn("timeout-minutes: 2", sidebar)
+        self.assertIn('profiles.py --suite sidebar --exe "${CANDIDATE:?}"', sidebar)
+        self.assertIn('profiles.py --suite sidebar --exe "${ENGINE_EXE:?}" --ui "${CANDIDATE:?}"', sidebar)
+        self.assertEqual(desktop.count("uses: ./.github/actions/real-browser"), 1)
         self.assertIn("needs: desktop", desktop)
         self.assertIn("browser_desktops.py check", desktop)
         for source, jobs in (("ci", ("native-ui", "native-ui-win")), ("release", ("macos-arm64", "windows-x64"))):

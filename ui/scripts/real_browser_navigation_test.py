@@ -108,6 +108,8 @@ class SearchTest(unittest.TestCase):
             "field": dict(AXRole="AXTextField", AXDescription="Address Bar", AXFocused=False, AXValue="Ab9"),
         }
         with mock.patch.object(mac, "attr", lambda node, key: tree[node].get(key)):
+            self.assertEqual(desktop.find("Address Bar", roots=[]), [])
+            self.assertEqual(desktop.find("Address Bar", roots=["overlay"], role="AXButton"), ["button"])
             self.assertIsNone(desktop.focused_address())
             tree["field"]["AXFocused"] = True
             self.assertEqual(desktop.focused_address(), ("overlay", "Ab9"))
@@ -125,6 +127,7 @@ class SearchTest(unittest.TestCase):
         desktop = windows.DesktopInput.__new__(windows.DesktopInput)
         root, other, field = mock.Mock(handle=21), mock.Mock(handle=31), mock.Mock()
         desktop.roots = lambda: [other, root]
+        other.descendants.return_value = []
         gui.GetForegroundWindow.return_value = 2
         gui.IsChild.side_effect = lambda parent, child: (parent, child) == (2, 21)
         root.descendants.return_value = [field]
@@ -136,6 +139,15 @@ class SearchTest(unittest.TestCase):
         field.element_info.element.CurrentHasKeyboardFocus = True
         self.assertEqual(desktop.focused_address(), (2, "url"))
         root.descendants.assert_called_with(title="Address Bar", control_type="Edit")
+        other.descendants.assert_not_called()
+        sidebar, button, menu = mock.Mock(), mock.Mock(), mock.Mock()
+        sidebar.descendants.return_value = [button, menu]
+        button.element_info.control_type = "Button"
+        menu.element_info.control_type = "MenuItem"
+        button.rectangle.return_value.width.return_value = 20
+        button.rectangle.return_value.height.return_value = 20
+        self.assertEqual(desktop.find("Space MorningSpace", within=sidebar, buttons_only=True), [button])
+        sidebar.descendants.assert_called_once_with(title="Space MorningSpace")
         other.descendants.assert_not_called()
         gui.GetForegroundWindow.side_effect = [2, 3]
         self.assertIsNone(desktop.focused_address())

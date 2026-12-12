@@ -321,6 +321,158 @@ class ScratchTest(Case):
         userdata.remove(directory)
 
 
+class SuiteTest(unittest.TestCase):
+    def run_suites(self, *args, fail=False):
+        calls = []
+        def profiles_case(exe, lib):
+            calls.append("profiles")
+            if fail:
+                raise RuntimeError("profiles failed")
+
+        fixture = str(Path(__file__).resolve())
+        argv = ["profiles.py", "--exe", fixture, "--ui", fixture,
+                "--manifest", str(ROOT / "engine-manifest.json"), *args]
+        with mock.patch.object(sys, "argv", argv), contextlib.redirect_stdout(io.StringIO()), \
+                mock.patch.object(profiles, "check_profiles", profiles_case), \
+                mock.patch.object(profiles, "check_sidebar_actions", lambda exe, lib: calls.append("sidebar")):
+            if fail:
+                with self.assertRaisesRegex(RuntimeError, "profiles failed"):
+                    profiles.main()
+            else:
+                profiles.main()
+        return calls
+
+    def test_default_runs_both_in_order_and_stops_at_first_failure(self):
+        self.assertEqual(self.run_suites(), ["profiles", "sidebar"])
+        self.assertEqual(self.run_suites(fail=True), ["profiles"])
+
+    def test_named_suite_runs_alone(self):
+        for name in ("profiles", "sidebar"):
+            self.assertEqual(self.run_suites("--suite", name), [name])
+
+
+class SidebarSnapshotTest(unittest.TestCase):
+    def setUp(self):
+        self.browser = mock.Mock(proc=None)
+        sleep = mock.patch.object(profiles.time, "sleep")
+        self.addCleanup(sleep.stop)
+        sleep.start()
+
+    def test_folder_creation_needs_both_ids_in_one_read(self):
+        keep = {"FolderToKeep": {"id": "a"}}
+        other = {"FolderToExercise": {"id": "b"}}
+        snapshots = [keep, other, {}, {**keep, **other}]
+        with mock.patch.object(profiles, "folders", side_effect=snapshots):
+            self.assertEqual(profiles.saved_folder_ids(self.browser),
+                             {"FolderToKeep": "a", "FolderToExercise": "b"})
+
+    def check_transition(self, read, both, kept, keep, stale, delete):
+        # A transient read failure at restart, then a saved deletion with the UI still catching up.
+        states = ([], [keep, keep], *[[keep, label] for label in stale], [keep])
+
+        def snapshots():
+            yield {}
+            yield both
+            for visible in states:
+                self.browser.desktop.find.side_effect = lambda label: [s for s in visible if s == label]
+                yield kept
+
+        with mock.patch.object(profiles, read, side_effect=snapshots()) as reads:
+            delete()
+            self.assertEqual(reads.call_count, 2 + len(states))
+
+    def test_folder_must_keep_exactly_one_surviving_row(self):
+        kept = {"FolderToKeep": {"id": "a"}}
+        both = {**kept, "FolderToExercise": {"id": "b"}}
+        ids = {"FolderToKeep": "a", "FolderToExercise": "b"}
+        self.check_transition("folders", both, kept, "Delete Folder FolderToKeep",
+                              ["Delete Folder FolderToExercise"],
+                              lambda: profiles.case_delete_folder(self.browser, ids))
+
+    def test_space_checks_settings_before_closing_then_scopes_buttons_to_sidebar(self):
+        kept = {"a": {"name": "MorningSpace"}}
+        both = {**kept, "b": {"name": "AfternoonSpace"}}
+        ids = {"MorningSpace": "a", "AfternoonSpace": "b"}
+        stale = ["Delete Space AfternoonSpace", "Confirm Delete Space AfternoonSpace"]
+        settings = ["Filter Settings", "Close Settings"]
+        # Missing or duplicate root, missing or duplicate survivor, stale deletion, then settled.
+        states = [([], 0, 0), ([1, 2], 1, 0), ([1], 0, 0), ([1], 2, 0), ([1], 1, 1), ([1], 1, 0)]
+        counts = {}
+
+        def snapshots():
+            yield {}
+            yield both
+            for rows, labels in ((both, []), (kept, [stale[0]]), (kept, [stale[1]]), (kept, [])):
+                settings[2:] = labels
+                yield rows
+
+        def find(label, **scope):
+            if label == "Sidebar":
+                self.assertFalse(settings)
+                sidebar, morning, afternoon = states.pop(0)
+                counts.update({"Space MorningSpace": morning, "Space AfternoonSpace": afternoon})
+                return sidebar
+            if label.startswith("Space "):
+                if sys.platform == "darwin":
+                    self.assertEqual(scope, {"roots": [1], "role": "AXButton"})
+                else:
+                    self.assertEqual(scope, {"within": 1, "buttons_only": True})
+                return [1] * counts[label]
+            return [item for item in settings if item == label]
+
+        def close(label):
+            self.assertEqual(label, "Close Settings")
+            self.assertEqual(settings, ["Filter Settings", "Close Settings"])
+            settings.clear()
+
+        self.browser.desktop.find.side_effect = find
+        self.browser.click.side_effect = close
+        with mock.patch.object(profiles, "stored_spaces", side_effect=snapshots()):
+            profiles.case_delete_space(self.browser, ids)
+        self.browser.click.assert_called_once_with("Close Settings")
+        self.assertFalse(states)
+
+    def test_popup_waits_for_visible_focused_marker_before_one_escape(self):
+        ext = profiles.extensions
+        target = {"targetId": "popup", "url": "chrome-extension://" + "a" * 32 + "/fixture.html"}
+        states = [("hidden", True, ext.MARKER), ("visible", False, ext.MARKER),
+                  ("visible", True, None), ("visible", True, ext.MARKER)]
+        targets = iter([[], [target], [target], []])
+        events = []
+
+        def cdp(method, **kwargs):
+            if method == "Target.getTargets":
+                return {"targetInfos": next(targets)}
+            if method == "Target.attachToTarget":
+                self.assertEqual(kwargs["targetId"], "popup")
+                return {"sessionId": "attached"}
+            if method == "Runtime.evaluate":
+                self.assertEqual(kwargs["session"], "attached")
+                visibility, focus, marker = states.pop(0)
+                value = {"visibility": visibility, "focus": focus, "marker": marker}
+                for token in ("document.visibilityState", "document.hasFocus()", "#fixture"):
+                    self.assertIn(token, kwargs["expression"])
+                return {"result": {"value": value}}
+            self.assertEqual(method, "Target.detachFromTarget")
+            self.assertFalse(states)
+            self.assertEqual(kwargs["sessionId"], "attached")
+            events.append("detach")
+
+        self.browser.cdp.side_effect = cdp
+        self.browser.desktop.shortcut.side_effect = events.append
+        with mock.patch.object(sys, "platform", "win32"), mock.patch.object(ext, "press"):
+            self.assertEqual(ext.popup_action(self.browser, ext.NAME, profiles.until), "a" * 32)
+        self.assertEqual(events, ["detach", "{ESC}"])
+        self.assertEqual(list(targets), [])
+
+    def test_favorite_waits_for_readable_file_then_checks_identity(self):
+        favorite = {"id": "a", "title": "title", "url": "url"}
+        with mock.patch.object(profiles.favorites, "records", side_effect=[None, [dict(favorite, id="b")]]) as read:
+            with self.assertRaisesRegex(AssertionError, "Favorite identity"):
+                profiles.favorites.reopen_and_remove(self.browser, favorite, profiles.until)
+            self.assertEqual(read.call_count, 2)
+
+
 class LaunchTest(Case):
     """profiles.launch() around a mocked browser: what its one closing sequence does on each exit."""
 

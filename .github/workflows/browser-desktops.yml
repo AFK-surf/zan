@@ -98,6 +98,7 @@ jobs:
 
       # Use the time left on desktop A, including shutdown and cleanup.
       - name: Run multiselect
+        id: multiselect
         if: success() && matrix.suite == 'profiles' && inputs.version == ''
         shell: bash
         env:
@@ -106,6 +107,22 @@ jobs:
           set -euo pipefail
           test "$CANDIDATE_FLAG" = --ui
           python ui/scripts/real_browser/multiselect.py --exe "${ENGINE_EXE:?}" --ui "${CANDIDATE:?}"
+
+      - name: Run sidebar
+        if: success() && matrix.suite == 'profiles' && steps.suite.outcome == 'success' && (inputs.version != '' || steps.multiselect.outcome == 'success')
+        timeout-minutes: 2
+        shell: bash
+        env:
+          ENGINE_EXE: ${{ steps.suite.outputs.engine_exe }}
+        run: |
+          set -euo pipefail
+          if [[ -n "$ZAN_VERSION" ]]; then
+            test "$CANDIDATE_FLAG" = --exe
+            python ui/scripts/real_browser/profiles.py --suite sidebar --exe "${CANDIDATE:?}"
+          else
+            test "$CANDIDATE_FLAG" = --ui
+            python ui/scripts/real_browser/profiles.py --suite sidebar --exe "${ENGINE_EXE:?}" --ui "${CANDIDATE:?}"
+          fi
 
       - name: Uninstall candidate
         if: always() && steps.install.outcome == 'success'
