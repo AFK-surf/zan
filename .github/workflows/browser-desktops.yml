@@ -11,6 +11,12 @@ on:
       digest:
         type: string
         required: true
+      trace_id:
+        type: string
+        default: ''
+      trace_digest:
+        type: string
+        default: ''
       version:
         type: string
         default: ''
@@ -45,8 +51,10 @@ jobs:
         with:
           python-version: '3.12'
       - name: Verify artifact ${{ inputs.artifact_id }} sha256:${{ inputs.digest }}
+        id: verify_artifact
         shell: bash
         env:
+          SUITE: ${{ matrix.suite }}
           GH_TOKEN: ${{ github.token }}
           PLATFORM: ${{ inputs.platform }}
           ART_ID: ${{ inputs.artifact_id }}
@@ -55,6 +63,9 @@ jobs:
           if [[ "$RUNNER_OS" == Windows ]]; then
             ZAN_GIT_BASH="$(cygpath -w "${BASH%.[eE][xX][eE]}.exe")"
             export ZAN_GIT_BASH
+            if [[ -z "$ZAN_VERSION" && "$SUITE" == layout ]]; then
+              printf 'ZAN_GIT_BASH=%s\n' "$ZAN_GIT_BASH" >> "$GITHUB_OUTPUT"
+            fi
           fi
           python .github/scripts/browser_desktops.py download "$PLATFORM" "$ART_ID" "$DIGEST"
 
@@ -124,6 +135,25 @@ jobs:
             python ui/scripts/real_browser/profiles.py --suite sidebar --exe "${ENGINE_EXE:?}" --ui "${CANDIDATE:?}"
           fi
 
+      - name: Verify trace ${{ inputs.trace_id }} sha256:${{ inputs.trace_digest }}
+        if: inputs.version == '' && matrix.suite == 'layout' && inputs.trace_id != ''
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PLATFORM: ${{ inputs.platform }}
+          ZAN_GIT_BASH: ${{ steps.verify_artifact.outputs.ZAN_GIT_BASH }}
+          TRACE_ID: ${{ inputs.trace_id }}
+          TRACE_DIGEST: ${{ inputs.trace_digest }}
+        run: python .github/scripts/browser_desktops.py trace "$PLATFORM" "$TRACE_ID" "$TRACE_DIGEST"
+
+      - name: Run trace
+        if: inputs.version == '' && matrix.suite == 'layout' && inputs.trace_id != ''
+        timeout-minutes: 2
+        shell: bash
+        env:
+          ZAN_REQUIRE_ACTION_TRACE: '1'
+        run: python ui/scripts/real_browser/profiles.py --suite profiles --ui "ui/out/trace/${CANDIDATE##*/}"
+
       - name: Uninstall candidate
         if: always() && steps.install.outcome == 'success'
         shell: pwsh
@@ -166,6 +196,8 @@ jobs:
           ART_ID: ${{ inputs.artifact_id }}
           DIGEST: ${{ inputs.digest }}
           ZAN_VERSION: ${{ inputs.version }}
+          TRACE_ID: ${{ inputs.trace_id }}
+          TRACE_DIGEST: ${{ inputs.trace_digest }}
         run: |
           test "${{ needs.desktop.result }}" = success
           python3 .github/scripts/browser_desktops.py check "$PLATFORM" "$ART_ID" "$DIGEST"

@@ -322,17 +322,27 @@ class ScratchTest(Case):
 
 
 class SuiteTest(unittest.TestCase):
-    def run_suites(self, *args, fail=False):
+    def run_suites(self, *args, fail=False, marked=False, packaged=False):
         calls = []
         def profiles_case(exe, lib):
             calls.append("profiles")
             if fail:
                 raise RuntimeError("profiles failed")
 
-        fixture = str(Path(__file__).resolve())
-        argv = ["profiles.py", "--exe", fixture, "--ui", fixture,
-                "--manifest", str(ROOT / "engine-manifest.json"), *args]
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        exe = Path(tmp.name, "MacOS", "Zan")
+        lib = (Path(tmp.name, "Resources", "libzan_invar_shell.dylib") if sys.platform == "darwin"
+               else exe.with_name("zan_invar_shell.dll"))
+        exe.parent.mkdir()
+        exe.touch()
+        lib.parent.mkdir(exist_ok=True)
+        lib.write_bytes(b"ZAN_TEST_ACTION_TRACE_FILE" if marked else b"production")
+        argv = ["profiles.py", "--exe", str(exe), "--manifest", str(ROOT / "engine-manifest.json"), *args]
+        if not packaged:
+            argv.extend(["--ui", str(lib)])
         with mock.patch.object(sys, "argv", argv), contextlib.redirect_stdout(io.StringIO()), \
+                mock.patch.object(profiles, "layout_cases", lambda exe, lib: calls.append("layout")), \
                 mock.patch.object(profiles, "check_profiles", profiles_case), \
                 mock.patch.object(profiles, "check_sidebar_actions", lambda exe, lib: calls.append("sidebar")):
             if fail:
@@ -347,8 +357,21 @@ class SuiteTest(unittest.TestCase):
         self.assertEqual(self.run_suites(fail=True), ["profiles"])
 
     def test_named_suite_runs_alone(self):
-        for name in ("profiles", "sidebar"):
+        for name in ("profiles", "sidebar", "layout"):
             self.assertEqual(self.run_suites("--suite", name), [name])
+
+    def test_trace_requires_explicit_profiles_and_instrumented_ui(self):
+        with mock.patch.object(profiles.TRACE, "enabled", True):
+            for args in ((), ("--suite", "layout"), ("--suite", "sidebar")):
+                with self.subTest(args=args), self.assertRaisesRegex(RuntimeError, "explicit --suite profiles"):
+                    self.run_suites(*args, marked=True)
+            with self.assertRaisesRegex(RuntimeError, "instrumentation"):
+                self.run_suites("--suite", "profiles")
+            with self.assertRaisesRegex(RuntimeError, "instrumentation"):
+                self.run_suites("--suite", "profiles", marked=True, packaged=True)
+            self.assertEqual(self.run_suites("--suite", "profiles", marked=True), ["profiles"])
+        with self.assertRaisesRegex(RuntimeError, "instrumentation"):
+            self.run_suites("--suite", "profiles", marked=True)
 
 
 class SidebarSnapshotTest(unittest.TestCase):

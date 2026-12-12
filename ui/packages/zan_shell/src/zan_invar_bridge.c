@@ -4,6 +4,9 @@
 
 #include "zan_invar_abi.h"
 
+#ifdef ZAN_TEST_ACTION_TRACE
+#include <stdio.h>
+#endif
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
@@ -54,6 +57,9 @@ extern void* mb_embed_view(int32_t wid);
 #define ZAN_MAX_SURFACES 32
 
 typedef struct ZanHostSlot {
+#ifdef ZAN_TEST_ACTION_TRACE
+  char kind[32];
+#endif
   int active;
 #if defined(_WIN32)
   HWND menu_hwnd;
@@ -65,6 +71,10 @@ typedef struct ZanHostSlot {
   void* host_ctx;
 } ZanHostSlot;
 
+#ifdef ZAN_TEST_ACTION_TRACE
+// Reply callbacks may synchronously issue other requests on the UI thread.
+static unsigned int trace_reply_depth;
+#endif
 static ZanHostSlot g_hosts[ZAN_MAX_SURFACES];
 
 #if defined(_WIN32)
@@ -223,6 +233,10 @@ ZAN_INVAR_EXPORT int32_t zan_invar_attach(const char* surface_kind,
   // previous surface left (a callback, a platform handle) outlives its detach
   // and nothing set for this one is cleared again.
   memset(&g_hosts[sid], 0, sizeof(g_hosts[sid]));
+#ifdef ZAN_TEST_ACTION_TRACE
+  snprintf(g_hosts[sid].kind, sizeof(g_hosts[sid].kind), "%.*s",
+           surface_kind ? (int)kind_len : 7, surface_kind ? surface_kind : "sidebar");
+#endif
 #if defined(_WIN32)
   if (strcmp(kind_cstr, "context_menu") == 0) {
     HWND hwnd = (HWND)mb_embed_view(sid);
@@ -278,6 +292,10 @@ ZAN_INVAR_EXPORT int32_t zan_invar_attach_texture(
   free(kind_cstr);
   if (sid <= 0 || sid >= ZAN_MAX_SURFACES) return -1;
   memset(&g_hosts[sid], 0, sizeof(g_hosts[sid]));
+#ifdef ZAN_TEST_ACTION_TRACE
+  snprintf(g_hosts[sid].kind, sizeof(g_hosts[sid].kind), "%.*s",
+           surface_kind ? (int)kind_len : 9, surface_kind ? surface_kind : "tex_probe");
+#endif
   g_hosts[sid].active = 1;
   g_hosts[sid].vtable = vtable->base;
   g_hosts[sid].on_texture_ready = vtable->on_texture_ready;
@@ -367,7 +385,13 @@ ZAN_INVAR_EXPORT void zan_invar_invoke_reply(int32_t surface_id,
   if (!copy) {
     return;
   }
+#ifdef ZAN_TEST_ACTION_TRACE
+  ++trace_reply_depth;
+#endif
   zan_pion_invoke_reply(surface_id, (int64_t)req_id, ok, copy);
+#ifdef ZAN_TEST_ACTION_TRACE
+  --trace_reply_depth;
+#endif
   free(copy);
 }
 
@@ -462,6 +486,17 @@ void zan_bridge_invoke_json(int32_t surface_id,
       !g_hosts[surface_id].active || !g_hosts[surface_id].vtable.invoke_json) {
     return;
   }
+#ifdef ZAN_TEST_ACTION_TRACE
+  const char* destination = getenv("ZAN_TEST_ACTION_TRACE_FILE");
+  if (destination && method_utf8 && method_len > 0) {
+    FILE* trace = fopen(destination, "ab");
+    if (trace) {
+      fprintf(trace, "%s\t%s\t%.*s\n", g_hosts[surface_id].kind,
+              trace_reply_depth ? "reply" : "direct", method_len, method_utf8);
+      fclose(trace);
+    }
+  }
+#endif
   g_hosts[surface_id].vtable.invoke_json(
       g_hosts[surface_id].host_ctx, (uint64_t)req_id,
       method_utf8 ? method_utf8 : "",

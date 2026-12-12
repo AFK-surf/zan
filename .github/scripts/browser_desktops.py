@@ -31,8 +31,8 @@ def unique(rows, name):
     return found[0]
 
 
-def artifact(rows, run, attempt, platform, release, expected=None):
-    kind = "release" if release else "browser"
+def artifact(rows, run, attempt, platform, release, expected=None, *, trace=False):
+    kind = "trace" if trace else "release" if release else "browser"
     row = unique(rows, f"zan-{kind}-{platform}-attempt-{attempt}")
     require(row["workflow_run"]["id"] == run and row["expired"] is False, f"Wrong run or expired {row['name']}")
     identity = str(row["id"]), row["digest"]
@@ -43,7 +43,7 @@ def artifact(rows, run, attempt, platform, release, expected=None):
     return row
 
 
-def download(row, dest):
+def download(row, dest, platform=None, *, trace=False):
     bash = "bash"
     if sys.platform == "win32":
         # A bare bash can resolve to the WSL launcher instead of the runner's Git Bash.
@@ -62,6 +62,10 @@ def download(row, dest):
             require(names and len(set(names)) == len(names) and all(
                 re.fullmatch(r"[\w.+-]+", n) and ".." not in n and n != "." for n in names),
                 f"Unexpected artifact paths {names}")
+            if platform:
+                lib = {"darwin-arm64": "libzan_invar_shell.dylib", "win32-x64": "zan_invar_shell.dll"}[platform]
+                require(names == [lib], f"Wrong CI library for {platform}: {names}")
+                require((b"ZAN_TEST_ACTION_TRACE_FILE" in z.read(lib)) == trace, "Wrong trace marker")
             z.extractall(dest)
 
 
@@ -69,7 +73,7 @@ def seconds(row, field):
     return datetime.fromisoformat(row[field].replace("Z", "+00:00")).timestamp()
 
 
-def check(jobs, run, attempt, platform, row, release, publish=False):
+def check(jobs, run, attempt, platform, row, release, publish=False, trace=None):
     def job(label):
         item = unique(jobs, f"Browser {platform} / {label}")
         require((item["run_id"], item["run_attempt"]) == (run, attempt)
@@ -103,6 +107,22 @@ def check(jobs, run, attempt, platform, row, release, publish=False):
         require(start <= seconds(verify, "started_at") <= seconds(verify, "completed_at")
                 <= seconds(prep, "started_at") <= seconds(prep, "completed_at")
                 <= ready <= finish <= end, f"Invalid {suite} timings")
+        if not release and suite == "layout":
+            require(trace and trace["id"] != row["id"], "Missing independent trace artifact")
+            require(sum(s["name"].startswith("Verify trace ") for s in item["steps"]) == 1,
+                    "Expected one trace download")
+            fetch = step(item, f"Verify trace {trace['id']} {trace['digest']}")
+            receipt = step(item, "Run trace")
+            began, last = seconds(receipt, "started_at"), seconds(receipt, "completed_at")
+            require(item["steps"].index(cases) < item["steps"].index(fetch) < item["steps"].index(receipt)
+                    and finish <= seconds(fetch, "started_at") <= seconds(fetch, "completed_at")
+                    <= began <= last <= end, "Invalid trace order")
+            require(last - began <= 120, "Trace exceeded 120s")
+            print(f"{platform} trace: fetch and wait {began-finish:g}s, tests {last-began:g}s")
+        else:
+            require(all(s["conclusion"] == "skipped" for s in item["steps"]
+                        if s["name"] == "Run trace" or s["name"].startswith("Verify trace ")),
+                    "Unexpected trace on profiles or release")
         print(f"{platform} {suite}: queued {start - seconds(item, 'created_at'):g}s, "
               f"prepare {ready-start:g}s, tests {finish-ready:g}s, after suite {end-finish:g}s")
         require(ready - start <= 180, f"{suite} preparation exceeded 180s")
@@ -146,7 +166,7 @@ def main(mode, *args):
             require(source["status"] == "completed" and source["conclusion"] == "success",
                     "Prior release failed or has not finished")
     artifacts = records(f"runs/{run}/artifacts", "artifacts")
-    if mode != "download":
+    if mode in ("stage", "check"):
         jobs = records(f"runs/{run}/attempts/{attempt}/jobs", "jobs")
     if mode == "stage":
         for platform, dest in (("darwin-arm64", "stage-mac"), ("win32-x64", "stage-win")):
@@ -156,11 +176,20 @@ def main(mode, *args):
         return
     platform, art_id, digest = args
     release = bool(os.environ["ZAN_VERSION"])
+    if mode == "trace":
+        require(not release, "Trace is CI only")
+        trace = artifact(artifacts, run, attempt, platform, False, (art_id, "sha256:" + digest), trace=True)
+        download(trace, "ui/out/trace", platform, trace=True)
+        return
     row = artifact(artifacts, run, attempt, platform, release, (art_id, "sha256:" + digest))
     if mode == "download":
-        download(row, f"dist/{platform}" if release else "ui/out")
+        download(row, f"dist/{platform}" if release else "ui/out", None if release else platform)
     elif mode == "check":
-        check(jobs, run, attempt, platform, row, release)
+        trace = None
+        if not release:
+            expected = os.environ["TRACE_ID"], "sha256:" + os.environ["TRACE_DIGEST"]
+            trace = artifact(artifacts, run, attempt, platform, False, expected, trace=True)
+        check(jobs, run, attempt, platform, row, release, trace=trace)
     else:
         raise ValueError(mode)
 

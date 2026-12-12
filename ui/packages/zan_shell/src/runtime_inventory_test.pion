@@ -1,0 +1,161 @@
+import "lg"
+import "signals"
+import "ui"
+import "view"
+
+// Rebuild the same real surface before each action; e.g. choosing a menu row
+// closes the menu, and may otherwise change the meaning of later node IDs.
+fn inventory_mount(state : String, calls : Array[String]) -> ui::Tester {
+  if state == "page-menu" || state == "toast" {
+    let menu = signals::signal(pm_state([]))
+    let toast = signals::signal(ToastState::{ ..ToastState::empty(), message: "New tab", action_kind: "switch_tab", action_tab_id: 42, pad: 24.0 })
+    let t = ui::Tester::tree(fn(root : view::View) -> Unit {
+      if state == "page-menu" {
+        build_page_menu_level(root, menu, fn(method, _) { calls.push(method) })
+      } else {
+        build_host_toast(root, toast, fn(method, params) {
+          debug_assert(params == "{\"kind\":\"switch_tab\",\"tabId\":42}", "toast action payload")
+          calls.push(method)
+        })
+      }
+    }, w=306.0, h=if state == "toast" { 84.0 } else { 200.0 }, theme=lg::ui_theme)
+    t.draw()
+    calls.clear()
+    return t
+  }
+  let store = SidebarStore::new(6110, fn(method, _params) { calls.push(method) }, fn(_, _, _, _) { () })
+  let settings = state.starts_with("settings")
+  let t = ui::Tester::tree(fn(root : view::View) -> Unit {
+    if settings { build_overlay_view(root, store) }
+    else if state == "new-tab-page" { build_ntp_view(root, store) }
+    else { build_sidebar_view(root, store) }
+  }, w=if settings { 940.0 } else { 280.0 }, h=800.0, platform=3, keys=3, theme=lg::ui_theme)
+  if settings {
+    let profiles = if state == "settings-create" {
+      "[{\"id\":\"Default\",\"name\":\"Home\",\"active\":true}]"
+    } else if state == "settings-rename-secondary" {
+      "[{\"id\":\"Default\",\"name\":\"Home\",\"active\":true},{\"id\":\"Profile 1\",\"name\":\"BrowserProfile\"}]"
+    } else {
+      "[{\"id\":\"Default\",\"name\":\"Home\",\"active\":true},{\"id\":\"Profile 1\",\"name\":\"RenamedProfile\"}]"
+    }
+    store.apply_snapshot(parse_snapshot_json("{\"activeProfileId\":\"Default\",\"overlay\":{\"open\":true,\"seq\":1,\"intent\":\"settings\"},\"profiles\":" + profiles + "}"))
+    t.draw()
+    t.act(view::Role::TextField, view::Action::SetText("Profiles"), label="Filter Settings")
+    if state != "settings-profiles" {
+      t.act(view::Role::TextField, view::Action::SetText("BrowserProfile"), label="New Profile Name")
+    }
+    if state == "settings-rename-secondary" {
+      t.act(view::Role::Button, view::Action::Activate, label="Rename Profile BrowserProfile")
+      t.act(view::Role::TextField, view::Action::SetText("Renamed"), label="Rename Profile")
+    } else if state == "settings-delete" {
+      t.act(view::Role::Button, view::Action::Activate, label="Delete Profile RenamedProfile")
+    }
+  } else if state == "new-tab-page" {
+    store.apply_snapshot(parse_snapshot_json("{\"activeProfileId\":\"Default\",\"activeTabId\":1,\"activeUrl\":\"about:blank\",\"tabs\":[{\"id\":1,\"title\":\"New Tab\",\"url\":\"about:blank\"},{\"id\":2,\"title\":\"Sibling\",\"url\":\"https://example.test/\"}]}"))
+  } else {
+    if state == "virtual-bottom" || state == "virtual-top" {
+      let tabs : Array[String] = []
+      for id in 1..<65 {
+        tabs.push("{\"id\":" + id.to_string() + ",\"title\":\"Row " + id.to_string() + "\",\"url\":\"https://example.test/" + id.to_string() + "\",\"spaceId\":\"sp-a\"}")
+      }
+      let prefix = "{\"activeProfileId\":\"Default\",\"activeSpaceId\":\"sp-a\",\"spaces\":[{\"id\":\"sp-a\",\"name\":\"Work\",\"profileId\":\"Default\"}],\"tabs\":[" + tabs.join(",") + "],\"activeTabId\":"
+      store.apply_snapshot(parse_snapshot_json(prefix + "1}"))
+      t.draw()
+      if state == "virtual-bottom" {
+        store.apply_snapshot(parse_snapshot_json(prefix + "64}"))
+        t.run_for(180.0)
+        debug_assert(t.query(view::Role::Button, label="Row 64") is Some(_), "far row mounted")
+        debug_assert(t.query(view::Role::Button, label="Row 1") is None, "first viewport recycled")
+      }
+    } else if state == "site-controls" {
+      store.apply_snapshot(extension_fixture(1, 0, 0))
+      site_controls_open_by_pointer(t)
+    } else { store.apply_snapshot(am_snapshot_with_extension()) }
+    t.draw()
+    if state == "app-menu" {
+      t.act(view::Role::Button, view::Action::Activate, label="Zan Menu")
+    } else if state == "tab-menu" {
+      let r = t.get(view::Role::Button, label="Alpha").rect
+      t.right_click(r.0 + r.2 * 0.4, r.1 + r.3 * 0.5)
+    }
+  }
+  t.draw()
+  calls.clear()
+  t
+}
+
+fn inventory_activatable(nodes : Array[ui::SemNode]) -> Array[ui::SemNode] {
+  let visible : Array[ui::SemNode] = []
+  for node in nodes {
+    if !node.hidden && !node.disabled && node.actions.contains(view::Action::Activate) { visible.push(node) }
+  }
+  visible
+}
+
+fn inventory_matches(nodes : Array[ui::SemNode], role : view::Role, label : String) -> Array[ui::SemNode] {
+  let matches : Array[ui::SemNode] = []
+  for node in inventory_activatable(nodes) {
+    if node.role == role && node.label == label { matches.push(node) }
+  }
+  matches
+}
+
+fn inventory_actions(world : World) -> Unit {
+  for state in ["sidebar", "app-menu", "tab-menu", "settings-create", "settings-profiles", "settings-rename-secondary", "settings-delete", "virtual-top", "virtual-bottom", "new-tab-page", "page-menu", "toast", "site-controls"] {
+    let calls : Array[String] = []
+    let initial = inventory_mount(state, calls)
+    let nodes = inventory_activatable(initial.semantics())
+    if state == "settings-create" {
+      let add = initial.get(view::Role::Button, label="Add Profile")
+      let disabled = ui::SemNode::{ ..add, disabled: true, id: -1 }
+      let empty = ui::SemNode::{ ..add, label: "", id: -2 }
+      let fixture = [disabled, empty, add]
+      let exact = inventory_matches(fixture, add.role, add.label)
+      let blank = inventory_matches(fixture, add.role, "")
+      debug_assert(exact.length() == 1 && exact[0].id == add.id, "skip disabled namesake before enabled action")
+      debug_assert(blank.length() == 1 && blank[0].id == empty.id, "empty name must not match every action")
+    }
+    if state == "virtual-top" {
+      let src = initial.get(view::Role::Button, label="Row 2").rect
+      let dst = initial.get(view::Role::Button, label="Row 1").rect
+      initial.drag(src.0 + src.2 * 0.4, src.1 + src.3 * 0.5, dst.0 + dst.2 * 0.4, dst.1 + 4.0, steps=12)
+      initial.draw()
+      debug_assert(calls.contains("moveTab"), "virtual native drag must move a tab")
+      io_println(world, "ZAN_ENTRY\tvirtual-top\tButton/Row 2\t0\tdrag-before:Row 1\t" + calls.join(","))
+    } else if state == "sidebar" {
+      let r = initial.get(view::Role::Button, label="Alpha").rect
+      initial.right_click(r.0 + r.2 * 0.4, r.1 + r.3 * 0.5)
+      debug_assert(initial.query(view::Role::Button, label="Mute Tab") is Some(_), "right click opened tab menu")
+      io_println(world, "ZAN_ENTRY\tsidebar\tButton/Alpha\t0\tcontext-menu\t" + (if calls.length() == 0 { "-" } else { calls.join(",") }))
+    }
+    if state == "page-menu" {
+      for action in ["escape", "wheel-outside", "down"] {
+        let fresh = inventory_mount(state, calls)
+        if action == "escape" { fresh.key(ui::key_escape) }
+        else if action == "wheel-outside" { fresh.wheel(3.0, 3.0, 40.0) }
+        else { fresh.key(ui::key_code_down) }
+        debug_assert(calls.contains(if action == "down" { "pageMenuPath" } else { "pageMenuCancel" }), "page menu input")
+        io_println(world, "ZAN_ENTRY\tpage-menu\tWindow/Menu\t0\t" + action + "\t" + calls.join(","))
+        fresh.dispose()
+      }
+    }
+    initial.dispose()
+    let seen : Map[String, Int] = Map::new()
+    for node in nodes {
+      let path = node.role.to_string() + "/" + node.label
+      let ordinal = seen.get(path).unwrap_or(0)
+      seen[path] = ordinal + 1
+      let fresh = inventory_mount(state, calls)
+      let matches = inventory_matches(fresh.semantics(), node.role, node.label)
+      debug_assert(ordinal < matches.length(), "Unstable native tree: " + state + "/" + path)
+      fresh.act_on(matches[ordinal], view::Action::Activate)
+      fresh.draw()
+      io_println(world, "ZAN_ENTRY\t" + state + "\t" + path + "\t" + ordinal.to_string() + "\tactivate\t" + (if calls.length() > 0 { calls.join(",") } else { "-" }))
+      fresh.dispose()
+    }
+  }
+}
+
+test "runtime native host entry inventory" (world : World) {
+  with_zan_test_globals(fn() { inventory_actions(world) })
+}

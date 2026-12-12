@@ -1,6 +1,6 @@
 """Exercise Settings on the candidate browser in an isolated user-data directory."""
 import argparse
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 import hashlib
 import json
 import os
@@ -19,9 +19,12 @@ import layout
 from address_search import check_search, search_provider
 from crashpad import WIND_DOWN, environment, no_dumps, verify_handler
 from session_recovery import verify_recovery
+from runtime_inventory import ActionTrace
 from window_actions import exercise as check_windows
 from userdata import read, scratch, settle
 from tabs import check_tabs
+
+TRACE = ActionTrace()
 
 NAME = "BrowserProfile"
 RENAMED = "RenamedProfile"
@@ -88,10 +91,29 @@ class Browser:
             return matches[0] if matches else None
         return until(label, unique, self.proc)
 
-    def click(self, label):
-        self.desktop.click(self.control(label))
+    def click(self, label, *, witness=None, invoke=False):
+        control = self.control(label)
+        TRACE.finish()
+        scope = nullcontext()
+        if witness and TRACE.enabled:
+            case, state = witness
+            role = TRACE.role(case, state, label)
+            if sys.platform == "win32":
+                if control.element_info.control_type != role or control.window_text() != label:
+                    raise AssertionError(f"Unexpected native {role} for {label}")
+            else:
+                from mac import attr
+                if attr(control, "AXRole") != "AX" + role or label not in (attr(control, "AXTitle"), attr(control, "AXDescription")):
+                    raise AssertionError(f"Unexpected native {role} for {label}")
+            scope = TRACE.input(self, case, state, role, label, until)
+        with scope:
+            if invoke and sys.platform == "win32":
+                control.iface_invoke.Invoke()
+            else:
+                self.desktop.click(control)
 
     def fill(self, label, value):
+        TRACE.finish()
         self.desktop.fill(self.control(label), value)
         def entered():
             matches = self.desktop.find(label)
@@ -99,6 +121,7 @@ class Browser:
         until("exact value in " + label, entered, self.proc)
 
     def open_settings(self):
+        TRACE.finish()
         if sys.platform == "win32":
             # A newly activated Profile can have focus in its web contents.
             # Use the native sidebar rather than sending a shortcut to that page.
@@ -211,7 +234,7 @@ def case_delete_folder(browser, retained):
 
 def case_create(browser):
     browser.fill("New Profile Name", NAME)
-    browser.click("Add Profile")
+    browser.click("Add Profile", witness=("case_create", "settings-create"))
     browser.control("Rename Profile " + NAME)
     profile_id = browser.profile_id(NAME)
     browser.check("create")
@@ -244,9 +267,12 @@ def switch_rename_editor(browser, original, second):
 
 
 def case_rename(browser, profile_id):
+    if profile_id == "Default":
+        raise AssertionError("Rename fixture requires the newly created secondary Profile")
+    browser.control("Switch to Profile " + NAME)
     browser.click("Rename Profile " + NAME)
     browser.fill("Rename Profile", RENAMED)
-    browser.click("Save Rename Profile " + NAME)
+    browser.click("Save Rename Profile " + NAME, witness=("case_rename", "settings-rename-secondary"))
     browser.control("Switch to Profile " + RENAMED)
     if browser.profile_id(RENAMED) != profile_id:
         raise RuntimeError("Rename changed the persisted profile identity")
@@ -286,7 +312,8 @@ def check_active_profile_path(browser, expected_id):
 def case_switch(browser, original):
     for target, previous in ((RENAMED, original), (original, RENAMED)):
         switch = "Switch to Profile " + target
-        browser.click(switch)
+        witness = ("case_switch", "settings-profiles") if target == RENAMED else None
+        browser.click(switch, witness=witness)
         # Activating the other Chromium window can dismiss the Settings surface.
         until("switch action left the old profile", lambda: not browser.desktop.find(switch), browser.proc)
         if not browser.desktop.find("Filter Settings"):
@@ -294,21 +321,17 @@ def case_switch(browser, original):
         browser.control("Switch to Profile " + previous)
         if browser.desktop.find(switch):
             raise RuntimeError("Target profile still offers Switch after it became active")
-        check_active_profile_path(browser, browser.profile_id(target))
+        if not TRACE.enabled:
+            check_active_profile_path(browser, browser.profile_id(target))
     browser.check("switch")
 
 
 def case_delete(browser, profile_id):
     if browser.profile_id(RENAMED) != profile_id:
-        raise RuntimeError("Renamed profile did not survive restart")
+        raise RuntimeError("Renamed profile identity changed before deletion")
     for action in ("Delete Profile ", "Confirm Delete Profile "):
-        control = browser.control(action + RENAMED)
-        if sys.platform == "win32":
-            # Settings rows can scroll when a different Profile is active after
-            # relaunch. Activate the named UIA button even if it is clipped.
-            control.iface_invoke.Invoke()
-        else:
-            browser.desktop.click(control)
+        witness = ("case_delete", "settings-delete") if action.startswith("Confirm") else None
+        browser.click(action + RENAMED, invoke=True, witness=witness)
     def removed():
         profiles = catalog(browser.profile)
         return ("Default" in profiles and profile_id not in profiles
@@ -439,7 +462,10 @@ def launch(exe, profile, lib, extension=None, *, search_base=None, profile_id=No
         args.append("--zan-invar-lib=" + str(lib))
     if profile_id is not None:
         args.append("--profile-directory=" + profile_id)
-    with subprocess.Popen([*args, layout.probe_url(title)], env=environment(profile)) as proc:
+    env = environment(profile)
+    if TRACE.enabled:
+        env["ZAN_TEST_ACTION_TRACE_FILE"] = str(profile / "native-actions.tsv")
+    with subprocess.Popen([*args, layout.probe_url(title)], env=env) as proc:
         ws = None
         browser = None
         failed = True
@@ -597,21 +623,29 @@ def check_sidebar_actions(exe, lib):
 
 def check_profiles(exe, lib):
     start = time.monotonic()
-    verify_recovery(exe, lib, until)
-    with scratch("zan-search-") as profile, search_provider() as provider:
-        with launch(exe, profile, lib, search_base=provider[0]) as browser:
-            check_search(browser, until, provider)
-            check_windows(browser, until)
+    if not TRACE.enabled:
+        verify_recovery(exe, lib, until)
+        with scratch("zan-search-") as profile, search_provider() as provider:
+            with launch(exe, profile, lib, search_base=provider[0]) as browser:
+                check_search(browser, until, provider)
+                check_windows(browser, until)
     with scratch("zan-profiles-") as profile:
         with launch(exe, profile, lib) as browser:
-            check_tabs(browser, until)
+            if not TRACE.enabled:
+                check_tabs(browser, until)
             browser.settings()
             original = until("original profile name",
                              lambda: catalog(profile).get("Default", {}).get("name"), browser.proc)
             created = case_create(browser)
-            original = switch_rename_editor(browser, original, created)
+            if not TRACE.enabled:
+                original = switch_rename_editor(browser, original, created)
             case_rename(browser, created)
             case_switch(browser, original)
+            if TRACE.enabled:
+                case_delete(browser, created)
+        if TRACE.enabled:
+            TRACE.check_complete()
+            return
         with launch(exe, profile, lib) as browser:
             browser.settings()
             case_delete(browser, created)
@@ -639,7 +673,7 @@ def check_profiles(exe, lib):
 
 
 def main():
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=not TRACE.enabled)
     parser.add_argument("--suite", choices=("profiles", "sidebar", "layout"),
                         help="Run a single suite. By default run profiles then sidebar.")
     parser.add_argument("--exe", type=Path)
@@ -663,8 +697,13 @@ def main():
     lib = args.ui.resolve(strict=True) if args.ui else None
     packaged_lib = (exe.parents[1] / "Resources/libzan_invar_shell.dylib" if sys.platform == "darwin"
                     else exe.with_name("zan_invar_shell.dll"))
+    binary = (lib or packaged_lib).read_bytes()
+    if (b"ZAN_TEST_ACTION_TRACE_FILE" in binary) != TRACE.enabled or (TRACE.enabled and not lib):
+        raise RuntimeError("Expected instrumentation only on the dedicated test library")
+    if TRACE.enabled and args.suite != "profiles":
+        raise RuntimeError("Action tracing requires explicit --suite profiles")
     print("Real Chromium", manifest["chromiumVersion"], version, exe,
-          "UI SHA256", hashlib.sha256((lib or packaged_lib).read_bytes()).hexdigest(),
+          "UI SHA256", hashlib.sha256(binary).hexdigest(),
           flush=True)
     if args.suite == "layout":
         start = time.monotonic()
