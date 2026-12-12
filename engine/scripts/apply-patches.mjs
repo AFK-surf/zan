@@ -235,6 +235,78 @@ patchFile("chrome/browser/ui/tabs/tab_strip_prefs.cc", "// ZAN_DEFAULT_VERTICAL_
   )
 );
 
+// Continue where you left off is the shell's default; `--disable-zan-shell`,
+// an explicit user choice and enterprise policy keep Chromium's semantics.
+patchFile("chrome/browser/prefs/session_startup_pref.cc", "ZAN_DEFAULT_CONTINUE_SESSION", (src) => {
+  const out = replaceOnce(
+    src,
+    '#include "chrome/common/pref_names.h"\n',
+    '#include "chrome/common/pref_names.h"\n#include "chrome/browser/ui/zan/zan_switches.h"\n',
+    "session_startup_pref:zan_switches_include"
+  );
+  return replaceOnce(
+    out,
+    "SessionStartupPref::Type SessionStartupPref::GetDefaultStartupType() {\n",
+    "SessionStartupPref::Type SessionStartupPref::GetDefaultStartupType() {\n" +
+      "  // ZAN_DEFAULT_CONTINUE_SESSION\n" +
+      "  if (zan::IsShellEnabled()) {\n    return SessionStartupPref::LAST;\n  }\n",
+    "session_startup_pref:default_continue_session"
+  );
+});
+
+// One window hosts every profile (Route D members are real browsers that
+// Chromium lists as last opened), so startup opens only the last used profile.
+// Every other last-opened profile, standalone windows included, stays unloaded
+// until the user switches to it. Its member window then restores its last
+// session if it is set to continue where it left off; configured startup pages
+// are not opened there.
+patchFile("chrome/browser/ui/startup/startup_browser_creator.cc", "ZAN_SINGLE_WINDOW_PROFILE_STARTUP", (src) => {
+  const out = replaceOnce(
+    src,
+    '#include "chrome/browser/ui/startup/startup_browser_creator.h"\n',
+    '#include "chrome/browser/ui/startup/startup_browser_creator.h"\n#include "chrome/browser/ui/zan/zan_switches.h"\n',
+    "startup_browser_creator:zan_switches_include"
+  );
+  return replaceOnce(
+    out,
+    "  if (last_opened_profiles.empty() || was_windows_notification_launch) {\n",
+    "  // ZAN_SINGLE_WINDOW_PROFILE_STARTUP: open only the last used profile; the\n" +
+      "  // others load, restoring only their last session, when switched to.\n" +
+      "  if (last_opened_profiles.empty() || was_windows_notification_launch ||\n" +
+      "      zan::IsShellEnabled()) {\n",
+    "startup_browser_creator:single_window_profile_startup"
+  );
+});
+
+// A Route D member's first-window restore is decided by its window group
+// (zan::PlanMemberRestore, crash-loop guard included), never implicitly,
+// whether or not kRespectShouldTriggerSessionRestoreOnDesktop is enabled.
+patchFile("chrome/browser/sessions/session_service.cc", "ZAN_MEMBER_RESTORE_OWNED_BY_GROUP", (src) => {
+  const out = replaceOnce(
+    src,
+    '#include "chrome/browser/sessions/session_service.h"\n',
+    '#include "chrome/browser/sessions/session_service.h"\n#include "chrome/browser/ui/zan/zan_hooks.h"\n',
+    "session_service:zan_hooks_include"
+  );
+  return replaceOnce(
+    out,
+    "bool ShouldTriggerSessionRestoreForBrowser(BrowserWindowInterface* browser) {\n",
+    "bool ShouldTriggerSessionRestoreForBrowser(BrowserWindowInterface* browser) {\n" +
+      "  // ZAN_MEMBER_RESTORE_OWNED_BY_GROUP\n" +
+      "  if (zan::IsMemberBrowser(browser)) {\n    return false;\n  }\n",
+    "session_service:member_restore_owned_by_group"
+  );
+});
+
+patchFile("chrome/browser/prefs/BUILD.gn", "ZAN_PREFS_UTIL_ZAN_SWITCHES", (src) =>
+  replaceOnce(
+    src,
+    '  deps = [\n    ":util",\n    "//base",\n',
+    '  deps = [\n    ":util",\n    "//base",\n    # ZAN_PREFS_UTIL_ZAN_SWITCHES\n    "//chrome/browser/ui/zan:zan_switches",\n',
+    "prefs_build_gn:util_impl_zan_switches"
+  )
+);
+
 patchFile("chrome/browser/ui/startup/BUILD.gn", '"//chrome/browser/ui/zan:zan_hooks"', (src) => {
   let out = src;
   if (!out.includes('"//chrome/browser/ui/zan:crash_recovery"')) {
@@ -1944,11 +2016,160 @@ patchFile("chrome/browser/sessions/session_restore.cc", "ZAN_SESSION_RESTORE_EMP
       browser->GetWindow()->Show();`,
     "session_restore:empty_placeholder_fallback"
   );
+  out = replaceOnce(
+    out,
+    `           !browser_->GetProfile()->IsOffTheRecord() &&
+           browser_->GetWindow()->IsVisible();`,
+    `           !browser_->GetProfile()->IsOffTheRecord() &&
+           // ZAN_RESTORE_INTO_HIDDEN_MEMBER: a Route D member hidden behind
+           // another profile is alive, not about to be deleted.
+           (browser_->GetWindow()->IsVisible() ||
+            zan::IsHiddenLiveMemberBrowser(browser_));`,
+    "session_restore:restore_into_hidden_member"
+  );
+  out = replaceOnce(
+    out,
+    `    if (browser_to_activate) {
+      browser_to_activate->GetWindow()->Activate();
+    }`,
+    `    if (browser_to_activate && !zan_member_restore_ &&
+        !zan::IsHiddenLiveMemberBrowser(browser_to_activate)) {
+      browser_to_activate->GetWindow()->Activate();
+    }`,
+    "session_restore:keep_hidden_member_inactive"
+  );
+  // ZAN_MEMBER_SESSION_RESTORE: a Route D member's restore (started by
+  // zan::BeginMemberRestore) only ever fills that member. Its profile's normal
+  // windows merge into it, other windows are dropped, only the invisible
+  // placeholder is replaced, and a member that is closing cancels the restore
+  // as one that has closed does.
+  out = replaceOnce(
+    out,
+    '#include "chrome/browser/ui/zan/zan_hooks.h"\n',
+    '#include "chrome/browser/ui/zan/zan_hooks.h"\n#include "chrome/browser/ui/zan/zan_member_restore.h"\n',
+    "session_restore:member_restore_include"
+  );
+  out = replaceOnce(
+    out,
+    "  raw_ptr<BrowserWindowInterface, DanglingUntriaged> browser_;\n",
+    "  raw_ptr<BrowserWindowInterface, DanglingUntriaged> browser_;\n\n" +
+      "  // ZAN_MEMBER_SESSION_RESTORE\n  bool zan_member_restore_ = false;\n",
+    "session_restore:member_restore_field"
+  );
+  // The one way a member restore ends without filling its member. It stops
+  // observing first, so a browser closed from inside the notification cannot
+  // re-enter, then tells whoever waits (ExitTypeService's crash ack) and ends.
+  out = replaceOnce(
+    out,
+    "  Profile* profile() { return profile_; }\n",
+    `  Profile* profile() { return profile_; }
+
+  void CancelZanMemberRestore() {
+    browser_collection_observation_.Reset();
+    weak_factory_.InvalidateWeakPtrs();
+    if (log_event_) {
+      LogSessionServiceRestoreCanceledEvent(profile_);
+    }
+    SessionRestore::on_session_restored_callbacks()->Notify(profile_, 0);
+    delete this;
+  }
+`,
+    "session_restore:member_restore_cancel_exit"
+  );
+  out = replaceOnce(
+    out,
+    "    active_restorers.insert(this);\n",
+    "    active_restorers.insert(this);\n" +
+      "    zan_member_restore_ = zan::IsMemberRestorePending(browser_);\n",
+    "session_restore:member_restore_flag"
+  );
+  out = replaceOnce(
+    out,
+    `  void OnBrowserClosed(BrowserWindowInterface* browser) override {
+    if (browser == browser_) {
+      if (log_event_) {
+        LogSessionServiceRestoreCanceledEvent(profile_);
+      }
+      delete this;`,
+    `  void OnBrowserClosed(BrowserWindowInterface* browser) override {
+    if (browser == browser_) {
+      // A member closed before its session was read.
+      if (zan_member_restore_) {
+        CancelZanMemberRestore();
+        return;
+      }
+      if (log_event_) {
+        LogSessionServiceRestoreCanceledEvent(profile_);
+      }
+      delete this;`,
+    "session_restore:member_restore_closed_before_read"
+  );
+  out = replaceOnce(
+    out,
+    `      return;
+    }
+
+    ProcessSessionWindowsAndNotify(&windows_, active_window_id_);
+  }`,
+    `      return;
+    }
+
+    // Holds the crash lock for the rest of the restore.
+    std::unique_ptr<zan::MemberRestore> zan_member =
+        zan::TakeMemberRestore(browser_);
+    if (zan_member_restore_ && (!ShouldRestoreToExistingBrowser() ||
+                                !zan::IsLiveMemberBrowser(browser_))) {
+      CancelZanMemberRestore();
+      return;
+    }
+    if (zan_member_restore_) {
+      // The last active normal window leads the merge: its selected tab is the
+      // one selected and its Space the member's.
+      std::ranges::stable_sort(
+          windows_, {},
+          [this](const std::unique_ptr<sessions::SessionWindow>& window) {
+            if (window->type != sessions::SessionWindow::TYPE_NORMAL) {
+              return 2;
+            }
+            return window->window_id == active_window_id_ ? 0 : 1;
+          });
+    }
+    ProcessSessionWindowsAndNotify(&windows_, active_window_id_);
+  }`,
+    "session_restore:member_restore_cancel"
+  );
+  out = replaceOnce(
+    out,
+    `      if (is_first_window && is_normal_window &&
+          ShouldRestoreToExistingBrowser()) {`,
+    `      if (zan_member_restore_ &&
+          (!is_normal_window || !ShouldRestoreToExistingBrowser() ||
+           !zan::IsLiveMemberBrowser(browser_))) {
+        continue;
+      }
+      if ((is_first_window || zan_member_restore_) && is_normal_window &&
+          ShouldRestoreToExistingBrowser()) {`,
+    "session_restore:member_restore_merge"
+  );
+  out = replaceOnce(
+    out,
+    `      bool close_active_tab = clobber_existing_tab_ && is_first_window &&
+                              is_normal_window && active_tab &&
+                              browser == browser_ && !window->tabs.empty();`,
+    `      bool close_active_tab = clobber_existing_tab_ &&
+                              (is_first_window || zan_member_restore_) &&
+                              is_normal_window && active_tab &&
+                              browser == browser_ && !window->tabs.empty() &&
+                              (!zan_member_restore_ ||
+                               zan::IsEmptyPlaceholderTab(active_tab));`,
+    "session_restore:member_restore_clobber_placeholder"
+  );
   if (out.includes("zan::RestoreWindowSpace(browser, window->extra_data);")) {
     return out;
   }
   const window = "      // 2. Track TYPE_NORMAL browsers.";
-  return replaceOnce(out, window, `      if (is_normal_window && !is_foreign_session_restore_) {
+  return replaceOnce(out, window, `      if (is_normal_window && !is_foreign_session_restore_ &&
+          (!zan_member_restore_ || is_first_window)) {
         zan::RestoreWindowSpace(browser, window->extra_data);
       }
 ` + window, "session_restore:window_space");

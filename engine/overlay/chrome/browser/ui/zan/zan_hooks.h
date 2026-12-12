@@ -61,6 +61,14 @@ void RegisterMemberBrowser(const BrowserWindowInterface* browser,
                            const BrowserWindowInterface* host = nullptr);
 void UnregisterMemberBrowser(const BrowserWindowInterface* browser);
 bool IsMemberBrowser(const BrowserWindowInterface* browser);
+// A Route D member hidden behind another profile, not closing. Session restore
+// fills it like a visible window but never shows or activates it.
+bool IsHiddenLiveMemberBrowser(BrowserWindowInterface* browser);
+// A Route D member that is not closing, visible or not.
+bool IsLiveMemberBrowser(BrowserWindowInterface* browser);
+// A Route D member that may still be shown: not one whose deletion is already
+// scheduled (a pending beforeunload prompt keeps it showable).
+bool CanShowMemberBrowser(BrowserWindowInterface* browser);
 const BrowserWindowInterface* GetHostForMemberBrowser(
     const BrowserWindowInterface* browser);
 

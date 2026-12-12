@@ -716,6 +716,11 @@ void UnregisterMemberShellPromoter(BrowserWindowInterface* b) {
   g_shell_promoters.erase(b);
 }
 
+std::vector<BrowserWindowInterface*> g_dropped_member_restores;
+void DropMemberRestore(BrowserWindowInterface* b) {
+  g_dropped_member_restores.push_back(b);
+}
+
 bool PromoteMemberShellForBrowser(BrowserWindowInterface* b) {
   auto it = g_shell_promoters.find(b);
   if (it == g_shell_promoters.end()) return false;
@@ -1348,6 +1353,27 @@ def main() -> int:
     ensure_src = take(GROUP_SRC, "ZanWindowGroup::EnsureMember(", "bool ZanWindowGroup::ShowProfile(")
     for forbidden in ("can_resize = false", "can_maximize = false", "can_fullscreen = false"):
         assert forbidden not in ensure_src, f"EnsureMember must keep native {forbidden.split()[0]} capability"
+    plan = ensure_src.index("PlanMemberRestore(member_profile)")
+    create = ensure_src.index("CreateBrowserWindow(std::move(params))")
+    assert plan < create, "The restore (and crash-loop) decision must precede the member, whose creation acks a crash"
+    assert "params.should_trigger_session_restore = false;" in ensure_src[plan:create], \
+        "Chromium's implicit first-window restore must not bypass the group's crash-guarded decision"
+    seed = ensure_src.index("ShouldSeedRestoringMemberWithPlaceholder(")
+    assert "restoring)" in ensure_src[seed:seed + 160], \
+        "The placeholder is seeded exactly when the member will restore"
+    begin = ensure_src.index("BeginMemberRestore(member, std::move(restore_plan));")
+    assert create < begin < ensure_src.index("MarkAsEmptyPlaceholderTab(wc.get())") and \
+        begin < ensure_src.index("chrome::AddTabAt(member"), \
+        "The restore must be running before the member's first tab, or ExitTypeService acks the crash unread"
+    existing = ensure_src.index("members_.find(member_profile)")
+    assert "CanShowMemberBrowser(it->second.get()) ? it->second.get() : nullptr" in ensure_src[existing:existing + 200], \
+        "Switching to a member whose deletion is scheduled must not show it again"
+    reshow = take(GROUP_SRC, "void ZanWindowGroup::OnWidgetVisibilityChanged(", "void ZanWindowGroup::OnWidgetDestroying(")
+    assert "mw && CanShowMemberBrowser(member)) {\n      mw->Show();" in reshow, \
+        "Re-showing the host must not re-show a member whose deletion is scheduled"
+    assert "DropMemberRestore(browser);" in GROUP_SRC, "A member closing before its session is read drops its crash lock"
+    assert ensure_src.index("MarkAsEmptyPlaceholderTab(wc.get())") < ensure_src.index('GURL("about:blank")'), \
+        "A restoring member must start with the invisible placeholder, not about:blank"
     cxx = os.environ.get("CXX", "clang++")
     is_unix = platform.system() in ("Darwin", "Linux")
     with TemporaryDirectory() as tmp:

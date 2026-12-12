@@ -141,7 +141,8 @@ Extra WindowTabData(const Extra& data, bool is_foreign_session_restore_) {
   return ''' + selector + r''';
 }
 void BindWindow(BrowserWindowInterface* browser, const Extra& extra, bool is_normal_window,
-                bool is_foreign_session_restore_) {
+                bool is_foreign_session_restore_, bool zan_member_restore_ = false,
+                bool is_first_window = true) {
   struct { Extra extra_data; } record{extra};
   auto* window=&record;
 ''' + window_binding + r'''
@@ -266,6 +267,11 @@ int main() {
     BindWindow(&win,source,false,false);
     assert(!TakeRestoredWindowSpace(&win));
     BindWindow(&win,source,true,false);
+    assert(TakeRestoredWindowSpace(&win)=="Work");
+    // A member merging its profile's windows takes only the leading window's Space.
+    BindWindow(&win,source,true,false,/*zan_member_restore_=*/true,/*is_first_window=*/false);
+    assert(!TakeRestoredWindowSpace(&win));
+    BindWindow(&win,source,true,false,/*zan_member_restore_=*/true,/*is_first_window=*/true);
     assert(TakeRestoredWindowSpace(&win)=="Work");
     ZanInvarSidebar sidebar{&win,{},"Personal"};
     sidebar.SaveSessionPlacements();

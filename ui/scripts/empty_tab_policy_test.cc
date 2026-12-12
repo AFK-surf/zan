@@ -971,6 +971,35 @@ void TestStartupAndNewWindowEmptyPlaceholderPolicy() {
   assert(!zan::ShouldUseEmptyPlaceholderForEmptyBrowser(false, true, false));
   assert(!zan::ShouldUseEmptyPlaceholderForEmptyBrowser(true, false, false));
   assert(!zan::ShouldUseEmptyPlaceholderForEmptyBrowser(true, true, true));
+  // 7f'. A Route D member whose first window restores the profile's last
+  //      session seeds the placeholder; an explicit URL or no restore keeps the
+  //      navigable first tab.
+  static_assert(zan::ShouldSeedRestoringMemberWithPlaceholder(false, true));
+  static_assert(!zan::ShouldSeedRestoringMemberWithPlaceholder(true, true));
+  static_assert(!zan::ShouldSeedRestoringMemberWithPlaceholder(false, false));
+  static_assert(!zan::ShouldSeedRestoringMemberWithPlaceholder(true, false));
+  // 7f'''. Member restore decision: configured after a clean exit; after a
+  //        crash only the crash-loop guard decides (B crashing twice in a row
+  //        safe-starts even with "Continue where you left off").
+  static_assert(zan::ShouldRestoreMemberSession(true, false, false));
+  static_assert(!zan::ShouldRestoreMemberSession(false, false, false));
+  static_assert(zan::ShouldRestoreMemberSession(true, true, true));
+  static_assert(!zan::ShouldRestoreMemberSession(true, true, false));
+  static_assert(zan::ShouldRestoreMemberSession(false, true, true));
+  // 7f''. A restore that finishes after the user switched away still fills
+  //       the hidden member; only a closing (or non-member) browser is
+  //       treated as about to be deleted, as Chromium does.
+  // A member waiting on a (cancellable) beforeunload prompt stays showable so
+  // the prompt can be answered; one whose deletion is scheduled never is.
+  static_assert(zan::CanShowMember(false));
+  static_assert(!zan::CanShowMember(true));
+  static_assert(zan::IsLiveMember(true, false));
+  static_assert(!zan::IsLiveMember(true, true));  // visible, waiting on beforeunload
+  static_assert(!zan::IsLiveMember(false, false));
+  static_assert(zan::IsHiddenLiveMember(true, false, false));
+  static_assert(!zan::IsHiddenLiveMember(true, true, false));
+  static_assert(!zan::IsHiddenLiveMember(true, false, true));
+  static_assert(!zan::IsHiddenLiveMember(false, false, false));
 
   // 7g. SessionRestoreImpl::FinishedTabCreation(false, false, ...) replay when
   //     always_create_tabbed_browser_ == true (Continue where you left off with

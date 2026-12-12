@@ -13,17 +13,25 @@ if (is_mac || is_win) {
 }
 
 source_set("crash_recovery") {
-  public = [ "zan_crash_recovery.h" ]
+  public = [
+    "zan_crash_recovery.h",
+    "zan_member_restore.h",
+  ]
   sources = [
     "zan_crash_history.h",
     "zan_crash_recovery.cc",
+    "zan_member_restore.cc",
   ]
   public_deps = [ "//chrome/browser/sessions" ]
   deps = [
+    ":zan_hooks",
     ":zan_switches",
     "//base",
     "//chrome/browser/headless",
     "//chrome/browser/lifetime",
+    "//chrome/browser/prefs:util",
+    "//chrome/browser/ui/browser_window",
+    "//chrome/browser/ui/startup:startup_tab",
     "//chrome/browser/profiles:profile",
     "//chrome/browser/profiles/keep_alive",
     "//chrome/common:constants",
@@ -82,6 +90,7 @@ source_set("zan_hooks") {
     "//chrome/browser/headless",
     "//chrome/browser/ui:unload_controller",
     "//chrome/browser/ui/browser_window",
+    "//ui/base",
     "//url",
   ]
 }
@@ -185,6 +194,7 @@ source_set("zan") {
     "zan_window_group.h",
   ]
   public_deps = [
+    ":crash_recovery",
     ":session_placement",
     ":zan_hooks",
     ":zan_sidebar_resize",
