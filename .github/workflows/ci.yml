@@ -30,6 +30,10 @@ jobs:
       leak_long: ${{ steps.filter.outputs.leak_long }}
       sidebar_cold: ${{ steps.filter.outputs.sidebar_cold }}
     steps:
+      - name: Record job start
+        shell: bash
+        run: echo "JOB_START_EPOCH=$(date +%s)" >> "$GITHUB_ENV"
+
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
@@ -61,6 +65,18 @@ jobs:
           fi
           node engine/scripts/engine-drift.mjs --fetch --head "${HEAD_SHA}" "${baseline[@]}"
 
+      - name: Check 60s duration target
+        if: always()
+        shell: bash
+        run: |
+          if [[ "${JOB_START_EPOCH:-}" =~ ^[0-9]+$ ]]; then
+            ELAPSED=$(( $(date +%s) - JOB_START_EPOCH ))
+            echo "changes took ${ELAPSED}s"
+            if [ "$ELAPSED" -gt 60 ]; then
+              echo "::warning title=CI duration > 60s::changes took ${ELAPSED}s (target <= 60s)"
+            fi
+          fi
+
   updater:
     name: Go Updater Tests & Cross-Compile
     needs: changes
@@ -68,6 +84,10 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
+      - name: Record job start
+        shell: bash
+        run: echo "JOB_START_EPOCH=$(date +%s)" >> "$GITHUB_ENV"
+
       - uses: actions/checkout@v4
 
       - name: Setup Go & restore cache
@@ -170,6 +190,18 @@ jobs:
             ${{ steps.setup-go.outputs.build }}
           key: ${{ steps.setup-go.outputs.cache-primary-key }}
 
+      - name: Check 60s duration target
+        if: always()
+        shell: bash
+        run: |
+          if [[ "${JOB_START_EPOCH:-}" =~ ^[0-9]+$ ]]; then
+            ELAPSED=$(( $(date +%s) - JOB_START_EPOCH ))
+            echo "updater took ${ELAPSED}s"
+            if [ "$ELAPSED" -gt 60 ]; then
+              echo "::warning title=CI duration > 60s::updater took ${ELAPSED}s (target <= 60s)"
+            fi
+          fi
+
   updater-win:
     name: Go Updater Tests (Windows)
     needs: changes
@@ -177,6 +209,10 @@ jobs:
     runs-on: windows-latest
     timeout-minutes: 10
     steps:
+      - name: Record job start
+        shell: bash
+        run: echo "JOB_START_EPOCH=$(date +%s)" >> "$GITHUB_ENV"
+
       - uses: actions/checkout@v4
 
       - name: Setup Go & restore cache
@@ -221,6 +257,18 @@ jobs:
             ${{ steps.setup-go.outputs.build }}
           key: ${{ steps.setup-go.outputs.cache-primary-key }}
 
+      - name: Check 60s duration target
+        if: always()
+        shell: bash
+        run: |
+          if [[ "${JOB_START_EPOCH:-}" =~ ^[0-9]+$ ]]; then
+            ELAPSED=$(( $(date +%s) - JOB_START_EPOCH ))
+            echo "updater-win took ${ELAPSED}s"
+            if [ "$ELAPSED" -gt 60 ]; then
+              echo "::warning title=CI duration > 60s::updater-win took ${ELAPSED}s (target <= 60s)"
+            fi
+          fi
+
   updater-win-sfx:
     # The same acceptance suite against the machine-scope ZANSFX02 installer, plus NSIS <-> SFX upgrades
     # and a signtool-signed SFX. Its own job so the NSIS run above keeps its time budget.
@@ -230,6 +278,10 @@ jobs:
     runs-on: windows-latest
     timeout-minutes: 20
     steps:
+      - name: Record job start
+        shell: bash
+        run: echo "JOB_START_EPOCH=$(date +%s)" >> "$GITHUB_ENV"
+
       - uses: actions/checkout@v4
 
       - name: Setup Go & restore cache
@@ -258,6 +310,18 @@ jobs:
         run: |
           & "$PWD\scripts\release\test-win-machine-installer.ps1" -Format sfx
 
+      - name: Check 60s duration target
+        if: always()
+        shell: bash
+        run: |
+          if [[ "${JOB_START_EPOCH:-}" =~ ^[0-9]+$ ]]; then
+            ELAPSED=$(( $(date +%s) - JOB_START_EPOCH ))
+            echo "updater-win-sfx took ${ELAPSED}s"
+            if [ "$ELAPSED" -gt 60 ]; then
+              echo "::warning title=CI duration > 60s::updater-win-sfx took ${ELAPSED}s (target <= 60s)"
+            fi
+          fi
+
   win-installer-smoke:
     name: Windows Single-File Pion+Invar SFX E2E Smoke
     needs: changes
@@ -268,6 +332,10 @@ jobs:
       contents: read
       actions: write # ci-prune-caches.sh deletes superseded main CAS caches
     steps:
+      - name: Record job start
+        shell: bash
+        run: echo "JOB_START_EPOCH=$(date +%s)" >> "$GITHUB_ENV"
+
       - name: Configure Git LF
         shell: bash
         run: |
@@ -765,6 +833,18 @@ jobs:
             ${{ steps.setup-go.outputs.build }}
           key: ${{ steps.setup-go.outputs.cache-primary-key }}
 
+      - name: Check 60s duration target
+        if: always()
+        shell: bash
+        run: |
+          if [[ "${JOB_START_EPOCH:-}" =~ ^[0-9]+$ ]]; then
+            ELAPSED=$(( $(date +%s) - JOB_START_EPOCH ))
+            echo "win-installer-smoke took ${ELAPSED}s"
+            if [ "$ELAPSED" -gt 60 ]; then
+              echo "::warning title=CI duration > 60s::win-installer-smoke took ${ELAPSED}s (target <= 60s)"
+            fi
+          fi
+
   native-ui:
     name: Native GPU UI (Pion+Invar macOS Tests & AppKit Smoke)
     needs: changes
@@ -776,6 +856,10 @@ jobs:
       contents: read
       actions: write # ci-prune-caches.sh deletes superseded main CAS caches
     steps:
+      - name: Record job start
+        shell: bash
+        run: echo "JOB_START_EPOCH=$(date +%s)" >> "$GITHUB_ENV"
+
       - uses: actions/checkout@v4
 
       - name: Load pinned Pion & Invar revisions
@@ -901,6 +985,18 @@ jobs:
           PRUNE_DRY_RUN: ${{ github.event_name == 'pull_request' && '1' || '0' }}
         run: sh .github/scripts/ci-prune-caches.sh "$(( $(date +%s) + 50 ))" 2 "zan-macos-ui-pion-cas-v2-${MACOS_TC_ID}-"
 
+      - name: Check 60s duration target
+        if: always()
+        shell: bash
+        run: |
+          if [[ "${JOB_START_EPOCH:-}" =~ ^[0-9]+$ ]]; then
+            ELAPSED=$(( $(date +%s) - JOB_START_EPOCH ))
+            echo "native-ui took ${ELAPSED}s"
+            if [ "$ELAPSED" -gt 60 ]; then
+              echo "::warning title=CI duration > 60s::native-ui took ${ELAPSED}s (target <= 60s)"
+            fi
+          fi
+
   native-ui-win:
     name: Native GPU UI (Pion+Invar Windows DLL & Win32 Embed Smoke)
     needs: changes
@@ -911,6 +1007,10 @@ jobs:
       contents: read
       actions: write # ci-prune-caches.sh deletes superseded main CAS caches
     steps:
+      - name: Record job start
+        shell: bash
+        run: echo "JOB_START_EPOCH=$(date +%s)" >> "$GITHUB_ENV"
+
       - name: Configure Git LF
         shell: bash
         run: |
@@ -1036,6 +1136,18 @@ jobs:
           PRUNE_DRY_RUN: ${{ github.event_name == 'pull_request' && '1' || '0' }}
         run: sh .github/scripts/ci-prune-caches.sh "$(( $(date +%s) + 50 ))" 2 "zan-win-ui-pion-cas-v2-${WIN_TC_ID}-"
 
+      - name: Check 60s duration target
+        if: always()
+        shell: bash
+        run: |
+          if [[ "${JOB_START_EPOCH:-}" =~ ^[0-9]+$ ]]; then
+            ELAPSED=$(( $(date +%s) - JOB_START_EPOCH ))
+            echo "native-ui-win took ${ELAPSED}s"
+            if [ "$ELAPSED" -gt 60 ]; then
+              echo "::warning title=CI duration > 60s::native-ui-win took ${ELAPSED}s (target <= 60s)"
+            fi
+          fi
+
   sidebar-cold-inputs:
     # review.py's cold() materializes the pinned Chromium files the patch applier's one input list names and applies
     # the patches to them; a file the applier reads that the list misses (2d4a07c's read-only probe sources) fails here.
@@ -1043,8 +1155,12 @@ jobs:
     needs: changes
     if: needs.changes.outputs.sidebar_cold == 'true'
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    timeout-minutes: 3
     steps:
+      - name: Record job start
+        shell: bash
+        run: echo "JOB_START_EPOCH=$(date +%s)" >> "$GITHUB_ENV"
+
       - uses: actions/checkout@v4
 
       # The pinned Chromium sources (<commit>/<path>, under 3 MB) both cold checks below read from one directory, so
@@ -1081,6 +1197,18 @@ jobs:
           path: ${{ runner.temp }}/zan-upstream
           key: ${{ steps.upstream-cache.outputs.cache-primary-key }}
 
+      - name: Check 60s duration target
+        if: always()
+        shell: bash
+        run: |
+          if [[ "${JOB_START_EPOCH:-}" =~ ^[0-9]+$ ]]; then
+            ELAPSED=$(( $(date +%s) - JOB_START_EPOCH ))
+            echo "sidebar-cold-inputs took ${ELAPSED}s"
+            if [ "$ELAPSED" -gt 60 ]; then
+              echo "::warning title=CI duration > 60s::sidebar-cold-inputs took ${ELAPSED}s (target <= 60s)"
+            fi
+          fi
+
   integration-required:
     # The one check the main ruleset requires of this workflow. It always runs: it passes only when the classification
     # succeeded, every job it switched on succeeded, and every other job was skipped as planned
@@ -1091,6 +1219,10 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 3
     steps:
+      - name: Record job start
+        shell: bash
+        run: echo "JOB_START_EPOCH=$(date +%s)" >> "$GITHUB_ENV"
+
       - uses: actions/checkout@v4
         with:
           sparse-checkout: .github/scripts
@@ -1101,3 +1233,15 @@ jobs:
           EVENT_NAME: ${{ github.event_name }}
           PR_DRAFT: ${{ github.event.pull_request.draft }}
         run: python3 -I -B .github/scripts/integration-required.py
+
+      - name: Check 60s duration target
+        if: always()
+        shell: bash
+        run: |
+          if [[ "${JOB_START_EPOCH:-}" =~ ^[0-9]+$ ]]; then
+            ELAPSED=$(( $(date +%s) - JOB_START_EPOCH ))
+            echo "integration-required took ${ELAPSED}s"
+            if [ "$ELAPSED" -gt 60 ]; then
+              echo "::warning title=CI duration > 60s::integration-required took ${ELAPSED}s (target <= 60s)"
+            fi
+          fi

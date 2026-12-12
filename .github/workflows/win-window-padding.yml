@@ -20,8 +20,12 @@ permissions:
 jobs:
   pixels:
     runs-on: windows-2025
-    timeout-minutes: 5
+    timeout-minutes: 3
     steps:
+      - name: Record job start
+        shell: bash
+        run: echo "JOB_START_EPOCH=$(date +%s)" >> "$GITHUB_ENV"
+
       - uses: actions/checkout@v4
       - uses: ilammy/msvc-dev-cmd@v1
       - name: Build production geometry probe
@@ -53,3 +57,15 @@ jobs:
         with:
           name: sidebar-window-padding
           path: evidence/
+
+      - name: Check 60s duration target
+        if: always()
+        shell: bash
+        run: |
+          if [[ "${JOB_START_EPOCH:-}" =~ ^[0-9]+$ ]]; then
+            ELAPSED=$(( $(date +%s) - JOB_START_EPOCH ))
+            echo "pixels took ${ELAPSED}s"
+            if [ "$ELAPSED" -gt 60 ]; then
+              echo "::warning title=CI duration > 60s::pixels took ${ELAPSED}s (target <= 60s)"
+            fi
+          fi

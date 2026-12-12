@@ -27,10 +27,14 @@ jobs:
   site:
     name: Check & deploy site
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 3
     env:
       CF_PAGES_PROJECT: ${{ vars.CF_PAGES_PROJECT || 'zan-surf' }}
     steps:
+      - name: Record job start
+        shell: bash
+        run: echo "JOB_START_EPOCH=$(date +%s)" >> "$GITHUB_ENV"
+
       - uses: actions/checkout@v4
 
       - uses: actions/setup-node@v4
@@ -107,3 +111,15 @@ jobs:
             --commit-dirty=true | tee deploy.log
           url="$(grep -Eo 'https://[A-Za-z0-9.-]+\.pages\.dev' deploy.log | tail -1 || true)"
           if [[ -n "${url}" ]]; then echo "Deployed: ${url}" >> "$GITHUB_STEP_SUMMARY"; fi
+
+      - name: Check 60s duration target
+        if: always()
+        shell: bash
+        run: |
+          if [[ "${JOB_START_EPOCH:-}" =~ ^[0-9]+$ ]]; then
+            ELAPSED=$(( $(date +%s) - JOB_START_EPOCH ))
+            echo "site took ${ELAPSED}s"
+            if [ "$ELAPSED" -gt 60 ]; then
+              echo "::warning title=CI duration > 60s::site took ${ELAPSED}s (target <= 60s)"
+            fi
+          fi

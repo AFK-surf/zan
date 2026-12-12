@@ -29,5 +29,5 @@ jobs:
       # The one job that waits on Apple may run to 45 (release.yml says why); every step of it that is not the
       # notarization keeps an explicit limit of its own.
       allow-notarize-timeouts: release.yml:macos-arm64
-      require-timing: false
+      require-timing: true
       forbid-pr-cache-save: true
