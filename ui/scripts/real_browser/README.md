@@ -41,3 +41,29 @@ DevTools. Each page needs one native tab button. Before activation, a deferred
 background tab can show its exact loopback address instead of its title. Click
 that row and then switch back, verifying each selection in the native window
 title. Both tabs must end with their real titles and make fresh requests.
+
+## Standalone tab multi-selection probe
+
+Only run this probe on an isolated interactive desktop with a build that
+supports sidebar multi-selection. It sends real mouse and keyboard input.
+Use the dependencies above and the pinned engine. From the repository root,
+pass the candidate library to override the packaged one, or omit `--ui` if
+the app already contains the feature.
+
+```sh
+python3 ui/scripts/real_browser/multiselect.py --exe "/path/to/Zan.app" --ui ui/out/libzan_invar_shell.dylib
+```
+
+```powershell
+python ui/scripts/real_browser/multiselect.py --exe "C:\Program Files\Zan\Application\chrome.exe" --ui ui/out/zan_invar_shell.dll
+```
+
+The probe opens five local pages in a fresh profile. In sidebar order it
+displays row 1, clicks row 2 with Command or Ctrl, Shift-clicks row 4, then
+right-clicks row 3 and chooses **Close 3 Tabs**. The first page must stay
+visible throughout. Rows 1 and 5 must keep their target IDs, titles, URLs
+and relative order. The menu must disappear and shutdown must succeed.
+
+The real probe is separate from the default suites. The native UI gate
+automatically runs its Mock host tests without controlling a desktop.
+Run those tests alone with `python3 ui/scripts/real_browser_multiselect_test.py -v`.
