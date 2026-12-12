@@ -1,0 +1,102 @@
+"""Mock host tests for exact fixture, origin, phase and request order."""
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from types import SimpleNamespace
+import unittest
+
+from runtime_inventory import ActionTrace, TABLE, check_debt, check_receipts, check_tree, table
+
+
+class ReceiptsTest(unittest.TestCase):
+    def test_frozen_gaps_and_unique_cases(self):
+        rows = TABLE.read_text(encoding="utf8").splitlines()
+        reviewed = table(rows)
+        check_debt(reviewed, reviewed)
+        for old, new in [("gap:historical", "exempt:changed"), ("setTabMuted", "setTabMuted,toggleSidebar"),
+                         ("case_create", "gap:historical")]:
+            with self.subTest(old=old), self.assertRaises(ValueError):
+                check_debt(table([line.replace(old, new) for line in rows]), reviewed)
+        with self.assertRaises(ValueError):
+            table([line.replace("case_create", "case_delete") for line in rows])
+        with self.assertRaises(ValueError):
+            table(["case_a\tunknown\tButton/Test\t0\tactivate\texecuteCommand"])
+        with self.assertRaises(ValueError):
+            check_receipts(reviewed, set())
+        with self.assertRaises(ValueError):
+            check_tree([], reviewed)
+
+    def test_late_direct_write_before_next_input_and_at_shutdown(self):
+        for last in (False, True):
+            with self.subTest(last=last), TemporaryDirectory() as profile:
+                browser = SimpleNamespace(profile=Path(profile), proc=None)
+                path = browser.profile / "native-actions.tsv"
+                trace = ActionTrace()
+                trace.reviewed = table(["case_one\tsidebar\tButton/Reload\t0\tactivate\texecuteCommand"])
+                def click():
+                    return trace.input(browser, "case_one", "sidebar", "Button", "Reload",
+                                       lambda _, read, proc: self.assertTrue(read()))
+                path.write_bytes(b"sidebar\tdirect\tpriorInput\n")
+                with click():
+                    with path.open("ab") as stream:
+                        stream.write(b"sidebar\tdirect\texecuteCommand\n")
+                self.assertFalse(trace.observed)
+                with path.open("ab") as stream:
+                    stream.write(b"sidebar\tdirect\ttoggleSidebar\n")
+                with self.assertRaisesRegex(AssertionError, "toggleSidebar"):
+                    if last:
+                        trace.check_complete()
+                    else:
+                        with click():
+                            self.fail("Second input ran before checking the previous one")
+
+    def test_toast_dispatch_changes(self):
+        for methods in ("openDownloads", "toastAction,toastAction"):
+            with self.subTest(methods=methods), self.assertRaises(ValueError):
+                check_tree(["ZAN_ENTRY\ttoast\tButton/Switch to tab\t0\tactivate\t" + methods],
+                           {key: row for key, row in table(TABLE.read_text(encoding="utf8").splitlines()).items()
+                            if key[0] == "toast"})
+
+    def test_actual_trace_reader(self):
+        for state, origin, label, methods in [
+            ("page-menu", "context_menu", "Inspect", "pageMenuActivate"),
+            ("toast", "toast", "Switch to tab", "toastAction"),
+            ("sidebar", "sidebar", "Reload", "executeCommand"),
+            ("settings-create", "overlay", "Add Profile", "createProfile"),
+            ("settings-profiles", "overlay", "Open History", "executeCommand,overlayClose"),
+            ("new-tab-page", "ntp", "Sibling", "activateTab"),
+        ]:
+            with self.subTest(state=state, label=label), TemporaryDirectory() as profile:
+                browser = SimpleNamespace(profile=Path(profile), proc=None)
+                path = browser.profile / "native-actions.tsv"
+                trace = ActionTrace()
+                trace.reviewed = table([f"case_one\t{state}\tButton/{label}\t0\tactivate\t{methods}"])
+
+                def wait(description, observe, proc):
+                    if not observe():
+                        raise TimeoutError(description)
+
+                def exercise(surface, phase, commands):
+                    with trace.input(browser, "case_one", state, "Button", label, wait):
+                        with path.open("a", encoding="utf8") as stream:
+                            for command in commands.split(","):
+                                stream.write(f"{surface}\t{phase}\t{command}\n")
+
+                with self.assertRaises(TimeoutError):
+                    exercise("sidebar" if origin != "sidebar" else "overlay", "direct", methods)
+                with self.assertRaises(TimeoutError):
+                    exercise(origin, "reply", methods)
+                with self.assertRaises(AssertionError):
+                    exercise(origin, "direct", methods + ",extra")
+                if "," in methods:
+                    with self.assertRaises(AssertionError):
+                        exercise(origin, "direct", "overlayClose,executeCommand")
+                self.assertFalse(trace.observed)
+                exercise(origin, "direct", methods)
+                self.assertFalse(trace.observed)
+                trace.check_complete()
+                with self.assertRaises(AssertionError):
+                    exercise(origin, "direct", methods)
+
+
+if __name__ == "__main__":
+    unittest.main()

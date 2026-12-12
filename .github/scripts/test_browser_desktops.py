@@ -45,6 +45,20 @@ def fixture(platform, skew=150):
     return row, jobs
 
 
+def ci_fixture(platform, skew):
+    row, jobs = fixture(platform, skew)
+    row["name"] = f"zan-browser-{platform}-attempt-2"
+    a, b = jobs[:2]
+    a["steps"] = a["steps"][:3] + [step("Run multiselect", 180, 200), step("Run sidebar", 200, 256)]
+    a["completed_at"] = stamp(266)
+    trace = dict(id=32, digest="sha256:" + "a"*64)
+    finish = skew + 140
+    b["steps"] = b["steps"][:3] + [step(f"Verify trace 32 {trace['digest']}", finish, finish+10),
+                                  step("Run trace", finish+10, finish+130)]
+    b["completed_at"] = stamp(finish+140)
+    return row, jobs, trace
+
+
 class DesktopTest(unittest.TestCase):
     def check(self, platform="win32-x64", skew=150, change=lambda jobs: None):
         row, jobs = fixture(platform, skew)
@@ -63,26 +77,27 @@ class DesktopTest(unittest.TestCase):
 
     def test_multiselect_only_after_ci_profiles_within_wall(self):
         for platform in ("darwin-arm64", "win32-x64"):
-            row, jobs = fixture(platform, skew=0)
+            row, jobs, trace = ci_fixture(platform, skew=0)
             steps = jobs[0]["steps"]
-            probe = step("Run multiselect", 180, 200)
+            probe = steps.pop(3)
             steps[3] = step("Run sidebar", 200, 299)
             jobs[0]["completed_at"] = stamp(300)
             with redirect_stdout(io.StringIO()):
                 for extra in ([], [probe, probe], [dict(probe, conclusion="skipped")],
                               [dict(probe, conclusion="failure")], [dict(probe, started_at=stamp(179))]):
                     with self.assertRaises(ValueError):
-                        gates.check([dict(jobs[0], steps=steps + extra), jobs[1]], 42, 2, platform, row, False)
+                        changed = dict(jobs[0], steps=steps[:3] + extra + steps[3:])
+                        gates.check([changed, jobs[1]], 42, 2, platform, row, False, trace=trace)
                 steps.insert(3, probe)
-                gates.check(jobs, 42, 2, platform, row, False)
+                gates.check(jobs, 42, 2, platform, row, False, trace=trace)
                 with self.assertRaisesRegex(ValueError, "Invalid sidebar timings"):
                     with patch.dict(steps[4], started_at=stamp(199)):
-                        gates.check(jobs, 42, 2, platform, row, False)
+                        gates.check(jobs, 42, 2, platform, row, False, trace=trace)
                 with self.assertRaisesRegex(ValueError, "Unexpected multiselect"):
-                    gates.check(jobs, 42, 2, platform, row, True)
+                    self.check(platform, change=lambda js: js[0]["steps"].insert(3, probe))
                 jobs[0]["completed_at"] = stamp(301)
                 with self.assertRaisesRegex(ValueError, "301s"):
-                    gates.check(jobs, 42, 2, platform, row, False)
+                    gates.check(jobs, 42, 2, platform, row, False, trace=trace)
 
     def test_sidebar_required_for_new_and_reused_releases(self):
         for platform in ("win32-x64", "darwin-arm64"):
@@ -214,6 +229,65 @@ class DesktopTest(unittest.TestCase):
                     gates.download(row, dest)
                     self.assertEqual((dest / name).read_text(), "fixture")
 
+    def test_ci_trace_follows_layout_and_counts_toward_wall_clock(self):
+        def check(change=lambda a, b: None):
+            row, jobs, trace = ci_fixture("win32-x64", 20)
+            a, b = jobs[:2]
+            change(a, b)
+            with redirect_stdout(io.StringIO()):
+                gates.check(jobs, 42, 2, "win32-x64", row, False, trace=trace)
+        check()
+        with self.assertRaisesRegex(ValueError, "Run sidebar"):
+            check(lambda a, b: a["steps"].pop(4))
+        with self.assertRaisesRegex(ValueError, "Invalid sidebar timings"):
+            check(lambda a, b: a.update(completed_at=stamp(255)))
+        for bad in ("skipped", "failure", "cancelled"):
+            for index in (-2, -1):
+                with self.assertRaisesRegex(ValueError, bad):
+                    check(lambda a, b: b["steps"][index].update(conclusion=bad))
+        for index in (-1, -2, 2):
+            for action in (lambda a, b: b["steps"].pop(index),
+                           lambda a, b: b["steps"].append(b["steps"][index]),
+                           lambda a, b: b["steps"][index].update(conclusion="skipped")):
+                with self.assertRaises(ValueError):
+                    check(action)
+        for action in (lambda a, b: b["steps"][-2].update(started_at=stamp(159)),
+                       lambda a, b: b["steps"][-2].update(completed_at=stamp(171)),
+                       lambda a, b: b["steps"].insert(2, b["steps"].pop()),
+                       lambda a, b: b["steps"][-2].update(name="Verify trace 31 sha256:" + "b"*64),
+                       lambda a, b: b["steps"].append(step("Verify trace 33 sha256:" + "b"*64)),
+                       lambda a, b: b["steps"].append(a["steps"][3]),
+                       lambda a, b: b["steps"].append(a["steps"][4]),
+                       lambda a, b: a["steps"].append(b["steps"][-2]),
+                       lambda a, b: a["steps"].append(b["steps"][-1])):
+            with self.assertRaises(ValueError):
+                check(action)
+        with self.assertRaisesRegex(ValueError, "Trace exceeded"):
+            check(lambda a, b: b["steps"][-1].update(completed_at=stamp(291)))
+        with self.assertRaisesRegex(ValueError, "301s"):
+            check(lambda a, b: b.update(completed_at=stamp(301)))
+        for i in (0, 1):
+            with self.assertRaisesRegex(ValueError, "Unexpected trace"):
+                self.check(change=lambda jobs: jobs[i]["steps"].append(step("Run trace")))
+
+    def test_ci_library_marker_before_extraction(self):
+        row, _ = fixture("win32-x64")
+        with tempfile.TemporaryDirectory() as tmp:
+            archive = Path(tmp, "fixture.zip")
+            for trace in (False, True):
+                with zipfile.ZipFile(archive, "w") as z:
+                    z.writestr("zan_invar_shell.dll", b"ZAN_TEST_ACTION_TRACE_FILE" if trace else b"production")
+                row["digest"] = "sha256:" + hashlib.sha256(archive.read_bytes()).hexdigest()
+                with patch.object(gates, "api", return_value=[sys.executable, "-c",
+                                  "import sys;sys.stdout.buffer.write(open(sys.argv[1],'rb').read())", str(archive)]):
+                    dest = Path(tmp, str(trace))
+                    with self.assertRaisesRegex(ValueError, "marker"):
+                        gates.download(row, dest, "win32-x64", trace=not trace)
+                    with self.assertRaisesRegex(ValueError, "Wrong CI library"):
+                        gates.download(row, dest, "darwin-arm64", trace=trace)
+                    self.assertFalse(dest.exists())
+                    gates.download(row, dest, "win32-x64", trace=trace)
+
     def test_windows_verify_step_exports_the_current_git_bash(self):
         desktop = (Path(__file__).resolve().parents[1] / "workflows/browser-desktops.yml").read_text()
         step = desktop.split("- name: Verify artifact ", 1)[1].split("\n      - name:", 1)[0]
@@ -272,17 +346,26 @@ class DesktopTest(unittest.TestCase):
     def test_ci_and_release_share_only_the_tested_artifact(self):
         workflows = Path(__file__).resolve().parents[1] / "workflows"
         desktop = (workflows / "browser-desktops.yml").read_text()
+        self.assertIn('printf \'ZAN_GIT_BASH=%s\\n\' "$ZAN_GIT_BASH" >> "$GITHUB_OUTPUT"', desktop)
+        self.assertIn('ZAN_GIT_BASH: ${{ steps.verify_artifact.outputs.ZAN_GIT_BASH }}', desktop)
         self.assertIn("suite: [profiles, layout]", desktop)
         self.assertIn("timeout-minutes: ${{ matrix.suite == 'profiles' && 3 || 2 }}", desktop)
         self.assertIn('profiles.py --suite "$SUITE" "$CANDIDATE_FLAG" "$CANDIDATE"', desktop)
         sidebar = desktop.split("- name: Run multiselect", 1)[1].split("- name: Run sidebar", 1)[1]
-        sidebar = sidebar.split("- name: Uninstall candidate", 1)[0]
+        sidebar = sidebar.split("- name: Verify trace ", 1)[0]
         self.assertIn("if: success() && matrix.suite == 'profiles'", sidebar)
         self.assertIn("inputs.version != '' || steps.multiselect.outcome == 'success'", sidebar)
         self.assertIn("timeout-minutes: 2", sidebar)
         self.assertIn('profiles.py --suite sidebar --exe "${CANDIDATE:?}"', sidebar)
         self.assertIn('profiles.py --suite sidebar --exe "${ENGINE_EXE:?}" --ui "${CANDIDATE:?}"', sidebar)
         self.assertEqual(desktop.count("uses: ./.github/actions/real-browser"), 1)
+        gate = "if: inputs.version == '' && matrix.suite == 'layout' && inputs.trace_id != ''"
+        self.assertEqual(desktop.count(gate), 2)
+        self.assertIn("Run trace\n        " + gate + "\n        timeout-minutes: 2", desktop)
+        self.assertLess(desktop.index("Run ${{ matrix.suite }}"), desktop.index("Verify trace "))
+        self.assertLess(desktop.index("Verify trace "), desktop.index("Run trace"))
+        self.assertEqual(desktop.count("ZAN_REQUIRE_ACTION_TRACE: '1'"), 1)
+        self.assertIn('profiles.py --suite profiles --ui "ui/out/trace/${CANDIDATE##*/}"', desktop)
         self.assertIn("needs: desktop", desktop)
         self.assertIn("browser_desktops.py check", desktop)
         for source, jobs in (("ci", ("native-ui", "native-ui-win")), ("release", ("macos-arm64", "windows-x64"))):
@@ -290,6 +373,12 @@ class DesktopTest(unittest.TestCase):
             self.assertEqual(text.count("uses: ./.github/workflows/browser-desktops.yml"), 2)
             self.assertEqual(text.count("id: candidate\n"), 2)
             for platform, job in zip(("darwin-arm64", "win32-x64"), jobs):
+                if source == "ci":
+                    self.assertIn("trace_id: ${{ needs."+job+".outputs.trace_id }}", text)
+                    self.assertIn("trace_digest: ${{ needs."+job+".outputs.trace_digest }}", text)
+                    self.assertEqual(text.count(f"name: zan-trace-{platform}-attempt-"+"${{ github.run_attempt }}"), 1)
+                else:
+                    self.assertNotIn("trace_id:", text)
                 kind = "release" if source == "release" else "browser"
                 self.assertEqual(text.count(f"name: zan-{kind}-{platform}-attempt-"+"${{ github.run_attempt }}"), 1)
                 self.assertIn(f"name: Browser {platform}\n", text)

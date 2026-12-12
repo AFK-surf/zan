@@ -1,6 +1,6 @@
 # Real Chromium UI gate
 
-Each platform builds once and uploads one candidate for the current workflow
+Each platform uploads one production candidate for the current workflow
 attempt. Two independent desktops download it by artifact ID and verify the ZIP
 against the upload's SHA-256 and the Actions record before extraction. In CI each
 desktop pairs that UI library with the engine pinned in `engine-manifest.json`.
@@ -15,7 +15,11 @@ cases. Release skips the multi-selection probe.
 
 Desktop B has up to 180 seconds to prepare
 and 120 seconds to run `--suite layout` (restart, fullscreen and per-profile layout
-in a shared window). Each desktop uses isolated user data. The platform limit
+in a shared window). In CI only, after layout passes, B downloads and verifies
+the separate trace library for this attempt. It runs a fresh process with the
+same pinned engine, explicit `--suite profiles` and `--ui` pointing to that library.
+Trace has at most 120 seconds within the same platform limit. Each desktop uses
+isolated user data. The platform limit
 is 300 seconds from the first job start to the last desktop's completion,
 including staggered starts, preparation and cleanup. Queue time before the first
 start is reported separately. The 60-second warnings do not change these limits.
@@ -97,3 +101,11 @@ and relative order. The menu must disappear and shutdown must succeed.
 The real probe is separate from the default suites. The native UI gate
 automatically runs its Mock host tests without controlling a desktop.
 Run those tests alone with `python3 ui/scripts/real_browser_multiselect_test.py -v`.
+
+## Mounted actions and browser receipts
+
+`runtime.tsv` lists actions observed by the Pion test on fresh native mounts. The columns are status, fixture, role/name, occurrence, gesture and ordered direct methods. `local` means no request in that fixture. Historical gaps are not coverage. CI compares existing gaps with the base commit and checks the entire mounted inventory against the table on both desktop platforms.
+
+The production library runs all tab, Profile, restart and desktop checks. A separate test library records only surface, phase and method. A single extra launch reuses only actions needing receipts. A `case_` row needs a matching input on the specified surface and the exact direct method sequence. A matching prefix is provisional. After the UI result, the reader rechecks the entire segment from the original offset before another input, or after browser shutdown for the final input. Replies and other surfaces cannot satisfy it. CI checks the trace marker is absent from the production binary. Packaged runs reject instrumented libraries.
+
+These checks measure mounted scenarios. They do not enumerate source sites, every native gesture or every dynamic branch.
