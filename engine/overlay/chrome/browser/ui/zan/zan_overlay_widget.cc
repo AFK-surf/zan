@@ -87,8 +87,12 @@ std::string RequestSignature(const base::DictValue& request) {
   const std::string* intent = request.FindString("intent");
   const std::string* scope = request.FindString("scope");
   const std::string* q = request.FindString("initialQuery");
-  return (intent ? *intent : "") + "|" + (scope ? *scope : "") + "|" +
-         (q ? *q : "");
+  std::string sig = (intent ? *intent : "") + "|" + (scope ? *scope : "") +
+                    "|" + (q ? *q : "");
+  // (centered and anchored, or one capsule and another, are not one show)
+  if (const auto* anchor = request.FindDict("anchor"))
+    sig += "|" + base::WriteJson(*anchor).value_or("");
+  return sig;
 }
 
 #if BUILDFLAG(IS_WIN)
@@ -764,6 +768,18 @@ bool ZanOverlayWidget::ShowFromHost(const std::string& intent,
                            : std::string("all"));
   if (!initial_query.empty()) {
     request.Set("initialQuery", initial_query);
+  }
+  // The address bar (not a new tab) opens from the sidebar's capsule while the
+  // sidebar shows one; otherwise the palette stays centered.
+  if (intent == "navigate" && invar_sidebar_) {
+    if (auto a = invar_sidebar_->AddressAnchorInOverlay()) {
+      base::DictValue anchor;
+      anchor.Set("x", a->x);
+      anchor.Set("y", a->y);
+      anchor.Set("w", a->w);
+      anchor.Set("h", a->h);
+      request.Set("anchor", std::move(anchor));
+    }
   }
   request.Set("targetWindowId", window_id_);
   return Show(std::move(request));

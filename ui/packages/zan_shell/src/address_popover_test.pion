@@ -1,0 +1,116 @@
+import "lg"
+import "ui"
+import "view"
+
+///| An overlay snapshot as the host sends it: `anchor` the capsule's JSON (empty: an older host, which sends none).
+fn ap_overlay_json(intent : String, anchor : String, dark~ : Bool = false) -> String {
+  let a = if anchor == "" { "" } else { ",\"anchor\":" + anchor }
+  "{\"windowId\":\"popover\",\"sidebarWidth\":240,\"darkMode\":\{dark},\"overlay\":{\"open\":true,\"seq\":1,\"intent\":\"\{intent}\",\"scope\":\"all\",\"initialQuery\":\"https://www.example.com/feed\"\{a}}}"
+}
+
+///| The opaque palette card drawn: (x, y, w, radius).
+fn ap_card(t : ui::Tester, dark : Bool) -> (Double, Double, Double, Double) {
+  let ground = if dark { 0x1A1A1AFFL } else { 0xFFFFFFFFL }
+  let mut found = (-1.0, -1.0, -1.0, -1.0)
+  for card in t.drawn() {
+    if card.ground == ground && card.w > 100.0 && card.h > 40.0 {
+      found = (card.x, card.y, card.w, card.radius)
+    }
+  }
+  found
+}
+
+fn ap_open(intent : String, anchor : String, w : Double, dark~ : Bool = false) -> (ui::Tester, SidebarStore) {
+  let store = SidebarStore::new(94, fn(_, _) { () }, fn(_, _, _, _) { () })
+  store.apply_snapshot(parse_snapshot_json(ap_overlay_json(intent, anchor, dark~)))
+  let t = ui::Tester::tree(fn(root) { build_overlay_view(root, store) }, w=w, h=840.0, theme=lg::ui_theme)
+  t.run_for(250.0)
+  (t, store)
+}
+
+test "Address popover: Cmd+L and the sidebar's address bar open it from the capsule, across the sidebar's edge, in light and dark" {
+  with_zan_test_globals(fn() {
+    let capsule = "{\"x\":8,\"y\":52,\"w\":224,\"h\":36}"
+    for dark in [false, true] {
+      let (t, store) = ap_open("navigate", capsule, 1280.0, dark~)
+      let a = store.overlay_anchor.untracked()
+      debug_assert(a.x == 8 && a.y == 52 && a.w == 224 && a.h == 36, "the capsule is parsed from the overlay")
+      // On the capsule's left edge, its field row centered on it, twice its width: over the page by 216pt.
+      let (x, y, w, r) = ap_card(t, dark)
+      debug_assert(x == 8.0 && y == 46.0 && w == 448.0 && r == 12.0, "dark=\{dark}: x=\{x} y=\{y} w=\{w} r=\{r}")
+      debug_assert(x + w > 240.0 + 200.0, "it reaches over the page, past the 240pt sidebar")
+      // Its shadow light and wide (a halo 18pt inside the card, 10pt sigma 12pt down), the card's own a faint contact.
+      let mut halos = 0
+      for d in t.drawn() {
+        let (blur, dy, ink) = d.shadow
+        if blur == 10.0 && dy == 12.0 && d.x == x + 18.0 && d.w == w - 36.0 { halos += 1; debug_assert((ink & 0xFFL) <= 0x73L, "a light halo") }
+        if d.x == x && d.w == w && d.radius == 12.0 { debug_assert(blur <= 1.5 && (ink & 0xFFL) <= 0x40L, "contact shadow: blur=\{blur} ink=\{ink}") }
+      }
+      debug_assert(halos == 1, "one halo under the popover, got \{halos}")
+      debug_assert(t.contrast_faults().length() == 0, "dark=\{dark} contrast: " + t.contrast_faults().join("; "))
+      debug_assert(t.fanout_faults().length() == 0, "dark=\{dark} fanout: " + t.fanout_faults().join("; "))
+      t.assert_shadow_clip(sigma=2.5, include_viewport=true, label="address popover")
+      t.dispose()
+    }
+  })
+}
+
+test "Address popover: a new tab, an older host (no capsule) and a window too narrow keep the centered palette" {
+  with_zan_test_globals(fn() {
+    let capsule = "{\"x\":8,\"y\":52,\"w\":224,\"h\":36}"
+    // Cmd+T is never anchored, even were a capsule sent.
+    let (t1, _) = ap_open("newTab", capsule, 1280.0)
+    let (x1, _, w1, r1) = ap_card(t1, false)
+    debug_assert(w1 == 750.0 && x1 == 265.0 && r1 == 15.0, "newTab: x=\{x1} w=\{w1} r=\{r1}")
+    t1.dispose()
+    // An older host sends no anchor: as before.
+    let (t2, s2) = ap_open("navigate", "", 1280.0)
+    let (x2, _, w2, r2) = ap_card(t2, false)
+    debug_assert(s2.overlay_anchor.untracked().w == 0 && w2 == 750.0 && x2 == 265.0 && r2 == 15.0, "no anchor: x=\{x2} w=\{w2} r=\{r2}")
+    t2.dispose()
+    // A narrow window shortens it to 12pt inside the window; under 320pt it is centered instead.
+    let (t3, _) = ap_open("navigate", capsule, 360.0)
+    let (x3, _, w3, r3) = ap_card(t3, false)
+    debug_assert(x3 == 8.0 && w3 == 340.0 && r3 == 12.0, "360pt: x=\{x3} w=\{w3} r=\{r3}")
+    t3.assert_shadow_clip(sigma=2.5, include_viewport=true, label="narrow address popover")
+    t3.dispose()
+    // A sidebar on the right (its capsule at 1040 in a 1280pt window): leftwards from the capsule's right edge.
+    let (t5, _) = ap_open("navigate", "{\"x\":1048,\"y\":52,\"w\":224,\"h\":36}", 1280.0)
+    let (x5, y5, w5, r5) = ap_card(t5, false)
+    debug_assert(x5 == 824.0 && y5 == 46.0 && w5 == 448.0 && r5 == 12.0, "right sidebar: x=\{x5} y=\{y5} w=\{w5} r=\{r5}")
+    t5.assert_shadow_clip(sigma=2.5, include_viewport=true, label="right-sidebar address popover")
+    t5.dispose()
+    let (t4, _) = ap_open("navigate", capsule, 330.0)
+    let (_, _, _, r4) = ap_card(t4, false)
+    debug_assert(r4 == 15.0, "330pt: centered palette, r=\{r4}")
+    t4.dispose()
+  })
+}
+
+test "Address popover: the sidebar tells the host where its capsule is, and that there is none once the top toolbar takes it" {
+  with_zan_test_globals(fn() {
+    let calls : Array[String] = []
+    let store = SidebarStore::new(5121, fn(m : String, p : String) { if m == "setAddressAnchor" { calls.push(p) } }, fn(_, _, _, _) { () })
+    let t = ui::Tester::tree(fn(root : view::View) -> Unit { build_sidebar_view(root, store) }, w=240.0, h=720.0, theme=lg::ui_theme)
+    store.apply_snapshot(parse_snapshot_json("{\"windowId\":\"cap\",\"sidebarWidth\":240}"))
+    t.run_for(100.0)
+    let (cx, cy, cw, ch) = t.get(view::Role::Region, label="Address Bar Host").rect
+    let want = "{\"x\":\{cx.round().to_int()},\"y\":\{cy.round().to_int()},\"w\":\{cw.round().to_int()},\"h\":\{ch.round().to_int()}}"
+    debug_assert(cw > 100.0 && calls.length() > 0 && calls[calls.length() - 1] == want, "told " + calls.join(" | ") + ", want \{want}")
+    // Told once, not every frame.
+    let told = calls.length()
+    t.run_for(100.0)
+    debug_assert(calls.length() == told, "no change, nothing told again: " + calls.join(" | ") + "")
+    store.apply_snapshot(parse_snapshot_json("{\"windowId\":\"cap\",\"sidebarWidth\":240,\"topToolbarVisible\":true}"))
+    t.run_for(100.0)
+    debug_assert(calls[calls.length() - 1] == "{\"x\":0,\"y\":0,\"w\":0,\"h\":0}", "no capsule: " + calls.join(" | ") + "")
+    // An older host refuses the method: no notice for it, and none it would clear.
+    store.status_notice.set("Tab close cancelled")
+    store.track_invoke(77L, "setAddressAnchor")
+    store.handle_invoke_reply(77L, false, "\"unknown_method\"")
+    store.track_invoke(78L, "setAddressAnchor")
+    store.handle_invoke_reply(78L, true, "true")
+    debug_assert(store.status_notice.untracked() == "Tab close cancelled", "the capsule's replies touch no notice")
+    t.dispose()
+  })
+}

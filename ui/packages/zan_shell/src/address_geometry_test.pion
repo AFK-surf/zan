@@ -18,7 +18,7 @@ test "Address panel follows the window while command and tab search follow the p
         let search_scope = if mode == "tabs" { "tabs" } else { "all" }
         let store = SidebarStore::new(92, fn(_,_) { () }, fn(_,_,_,_) { () })
         store.apply_snapshot(parse_snapshot_json("{\"windowId\":\"geometry\",\"sidebarWidth\":240}"))
-        store.apply_overlay_only(OverlayState::{ open: true, seq: 1, intent: intent, ov_scope: search_scope, initial_query: "" })
+        store.apply_overlay_only(OverlayState::{ open: true, seq: 1, intent: intent, ov_scope: search_scope, initial_query: "", anchor: PopupRect::empty() })
         let t = ui::Tester::tree(fn(root) { build_overlay_view(root, store) }, w=width, h=840.0, theme=lg::ui_theme)
         t.run_for(250.0)
         let expected = if address { address_width } else { size.2 }

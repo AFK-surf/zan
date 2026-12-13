@@ -155,6 +155,7 @@ source_set("zan") {
     "zan_shell_view.h",
   ]
   sources = [
+    "zan_address_anchor_policy.h",
     "zan_child_responsiveness.cc",
     "zan_context_menu_delegate.cc",
     "zan_context_menu_delegate.h",

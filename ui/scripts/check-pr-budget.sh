@@ -132,6 +132,7 @@ if command -v "$CXX_BIN" >/dev/null 2>&1 && "$CXX_BIN" --version 2>/dev/null | g
     "$ROOT/engine/overlay/chrome/browser/ui/zan/zan_favicon_policy.h" \
     "$ROOT/engine/overlay/chrome/browser/ui/zan/zan_extensions_policy.h" \
     "$ROOT/engine/overlay/chrome/browser/ui/zan/zan_omnibox_policy.h" \
+    "$ROOT/engine/overlay/chrome/browser/ui/zan/zan_address_anchor_policy.h" \
     "$ROOT/engine/overlay/chrome/browser/ui/zan/zan_updater_policy.h" \
     "$ROOT/engine/overlay/chrome/browser/ui/zan/zan_download_policy.h" \
     "$ROOT/engine/overlay/chrome/browser/ui/zan/zan_tab_batch_policy.h" \

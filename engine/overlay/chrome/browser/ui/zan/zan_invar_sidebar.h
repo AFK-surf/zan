@@ -22,6 +22,7 @@
 #include "chrome/browser/profiles/profile_attributes_storage.h"
 #include "chrome/browser/profiles/profile_manager_observer.h"
 #include "chrome/browser/ui/tabs/tab_strip_model_observer.h"
+#include "chrome/browser/ui/zan/zan_address_anchor_policy.h"
 #include "chrome/browser/ui/zan/zan_essentials_policy.h"
 #include "chrome/browser/ui/zan/zan_invar_abi.h"
 #include "chrome/browser/ui/zan/zan_pinned_tab_policy.h"
@@ -146,6 +147,9 @@ class ZanInvarSidebar : public TabStripModelObserver,
   // Handles Ctrl/Cmd+W on an active pinned tab (Zen unload-switch policy).
   // Returns true if the active tab was pinned and handled (consumed).
   bool HandleClosePinnedTabShortcut();
+  // The address capsule in the command overlay's space (the client area), for
+  // the address popover to open from; none when the sidebar shows none.
+  std::optional<AddressAnchorRect> AddressAnchorInOverlay() const;
   void PushSnapshot();
   bool HasPendingSnapshot() const {
     return snapshot_coalesce_timer_.IsRunning() ||
@@ -405,6 +409,8 @@ class ZanInvarSidebar : public TabStripModelObserver,
 #endif
   int top_inset_ = 0;
   int leading_inset_ = 0;
+  // The address capsule as the sidebar surface last laid it out (w == 0: none).
+  AddressAnchorRect address_anchor_;
   int flyout_top_corner_radius_dip_ = 0;
   int flyout_bottom_corner_radius_dip_ = 0;
 

@@ -375,7 +375,7 @@ test "An open Settings follows each new session's focus rule both ways: About ->
     let tk = ui::Tester::tree(fn(root : view::View) -> Unit { build_overlay_view(root, ks) }, w=1280.0, h=900.0, theme=lg::ui_theme, corners_held=false)
     tk.draw()
     about_resend(tk, ks, "about", 1)
-    ks.apply_overlay_only(OverlayState::{ open: true, seq: 2, intent: "command", ov_scope: "tabs", initial_query: "" })
+    ks.apply_overlay_only(OverlayState::{ open: true, seq: 2, intent: "command", ov_scope: "tabs", initial_query: "", anchor: PopupRect::empty() })
     tk.run_for(450.0)
     tk.draw()
     debug_assert(ks.tab_search_field.focused(), "Settings at About -> Tab Search: the Tab Search field has the focus")

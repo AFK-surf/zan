@@ -2741,6 +2741,11 @@ pub fn build_overlay_view(root : view::View, store : SidebarStore) -> Unit {
     fn() { () },
     None,
     switch_pill=fn() { omni_switch_pill_sig.get() },
+    // (Cmd+L and the sidebar's address bar: the host sends the capsule with them while the sidebar shows it)
+    anchor=fn() {
+      let a = store.overlay_anchor.get()
+      if a.w > 0 && store.overlay_intent.get() == "navigate" { Some((a.x.to_double(), a.y.to_double(), a.w.to_double(), a.h.to_double())) } else { None }
+    },
     on_field_edit=fn(e : ui::FieldEdit) -> Unit {
       if omni_applying_field.v {
         return
