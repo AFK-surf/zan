@@ -442,13 +442,16 @@ fn build_site_controls_panel(root : view::View, store : SidebarStore, opener : s
     let _ = layer.box(fn(outside) {
       let _ = outside.over(true, edges=(Some(0.0), Some(0.0), Some(0.0), Some(0.0)))
       .ground(0x00000001L).says(Some(view::said(.Button, label="Dismiss Site Controls")))
+      .cursor(view::Live::Is(Some(view::Cursor::Arrow)))
       .on_press(close)
     })
     let _ = layer.box(fn(card) {
       let _ = card.beside(id, side=.Bottom, along=.End, offset=4.0, padding=8.0)
       .width(fn() { Some(site_panel_width(root)) })
       .radius(site_panel_r).rigid()
-      .says(Some(view::said(.Dialog, label="Site Controls"))).on_press(fn() { () })
+      .says(Some(view::said(.Dialog, label="Site Controls")))
+      .cursor(view::Live::Is(Some(view::Cursor::Arrow)))
+      .on_press(fn() { () })
       .ground(fn() { sidebar_menu_ground_for(dark_by()) })
       .edge(fn() { (0.5, if dark_by() { 0xFFFFFF26L } else { 0x00000024L }) })
       .shadow(fn() { (2.8, 1.0, if dark_by() { 0x00000066L } else { 0x00000026L }) })

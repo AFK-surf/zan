@@ -1,0 +1,120 @@
+// Regression tests: container/backdrop grounds in Settings, Site Controls, and Sidebar Context Menu
+// keep Cursor::Arrow (while buttons show Cursor::Hand and text inputs show Cursor::IBeam),
+// and clicking inside a container never dismisses the overlay while clicking outside does.
+
+import "lg"
+import "ui"
+import "view"
+
+test "Settings cursor: arrow on panel ground, text, and scrim; hand on buttons; I-beam on filter input" {
+  with_zan_test_globals(fn() {
+    let calls : Array[String] = []
+    let store = SidebarStore::new(19401, fn(m, p) { calls.push(m + ":" + p) }, fn(_, _, _, _) { () })
+    let t = ui::Tester::tree(fn(root : view::View) -> Unit { build_overlay_view(root, store) }, w=1280.0, h=900.0, theme=lg::ui_theme)
+    t.draw()
+    store.apply_snapshot(parse_snapshot_json(look_snapshot(false, "up-to-date", "all")))
+    t.run_for(400.0)
+    t.draw()
+
+    let dlg = t.get(view::Role::Dialog, label="Settings").rect
+    // 1. Blank padding inside Settings panel shell -> Arrow, and clicking does not close Settings.
+    let blank_x = dlg.0 + 4.0
+    let blank_y = dlg.1 + 4.0
+    t.move_to(blank_x, blank_y)
+    debug_assert(t.cursor() == view::Cursor::Arrow, "Settings blank ground cursor must be Arrow, got " + t.cursor().to_string())
+    calls.clear()
+    t.tap(blank_x, blank_y)
+    t.run_for(200.0)
+    debug_assert(t.query(view::Role::Dialog, label="Settings") is Some(_) && calls.length() == 0, "Clicking Settings blank ground must not dismiss Settings")
+
+    // 2. Non-interactive section heading text inside Settings -> Arrow.
+    guard t.find_last("Appearance") is Some((hx, hy)) else { panic("missing Appearance heading in Settings") }
+    t.move_to(hx, hy)
+    debug_assert(t.cursor() == view::Cursor::Arrow, "Settings non-interactive heading cursor must be Arrow, got " + t.cursor().to_string())
+
+    // 3. Navigation button -> Hand.
+    let (nx, ny, nw, nh) = t.get(view::Role::Button, label="Shortcuts").rect
+    t.move_to(nx + nw / 2.0, ny + nh / 2.0)
+    debug_assert(t.cursor() == view::Cursor::Hand, "Settings nav button cursor must be Hand, got " + t.cursor().to_string())
+
+    // 4. Filter text field -> IBeam.
+    let (fx, fy, fw, fh) = t.get(view::Role::TextField, label="Filter Settings").rect
+    t.move_to(fx + fw / 2.0, fy + fh / 2.0)
+    debug_assert(t.cursor() == view::Cursor::IBeam, "Settings filter input cursor must be IBeam, got " + t.cursor().to_string())
+
+    // 5. Scrim outside Settings -> Arrow, and clicking dismisses Settings.
+    t.move_to(12.0, 12.0)
+    debug_assert(t.cursor() == view::Cursor::Arrow, "Settings scrim cursor must be Arrow, got " + t.cursor().to_string())
+    t.tap(12.0, 12.0)
+    t.run_for(300.0)
+    debug_assert(calls.length() > 0 && calls[0].starts_with("overlayClose:"), "Clicking outside Settings scrim must dismiss Settings, got: " + calls.join(","))
+    t.dispose()
+  })
+}
+
+test "Site Controls cursor: arrow on card ground and outside scrim; hand on buttons; inside click stays open" {
+  with_zan_test_globals(fn() {
+    let store = SidebarStore::new(19402, fn(_, _) { () }, fn(_, _, _, _) { () })
+    let t = ui::Tester::tree(fn(root : view::View) -> Unit { build_sidebar_view(root, store) }, w=260.0, h=580.0, platform=0, keys=0, theme=lg::ui_theme)
+    store.apply_snapshot(extension_fixture(4, 1, 76))
+    t.run_for(250.0)
+    site_controls_open_by_pointer(t)
+
+    let panel = t.get(view::Role::Dialog, label="Site Controls")
+    let (px, py, _, _) = panel.rect
+
+    // 1. Card inner blank padding -> Arrow, and clicking does not close Site Controls.
+    t.move_to(px + 2.0, py + 2.0)
+    debug_assert(t.cursor() == view::Cursor::Arrow, "Site Controls card ground cursor must be Arrow, got " + t.cursor().to_string())
+    t.tap(px + 2.0, py + 2.0)
+    t.run_for(200.0)
+    debug_assert(store.extensions_menu_open.get() && t.query(view::Role::Dialog, label="Site Controls") is Some(_), "Clicking Site Controls card ground must not dismiss panel")
+
+    // 2. Action button inside Site Controls -> Hand.
+    let (bx, by, bw, bh) = t.get(view::Role::Button, label="Add Favorite", within=panel).rect
+    t.move_to(bx + bw / 2.0, by + bh / 2.0)
+    debug_assert(t.cursor() == view::Cursor::Hand, "Site Controls button cursor must be Hand, got " + t.cursor().to_string())
+
+    // 3. Outside dismiss scrim -> Arrow, and clicking dismisses Site Controls.
+    t.move_to(10.0, 560.0)
+    debug_assert(t.cursor() == view::Cursor::Arrow, "Site Controls outside scrim cursor must be Arrow, got " + t.cursor().to_string())
+    t.tap(10.0, 560.0)
+    t.run_for(250.0)
+    debug_assert(!store.extensions_menu_open.get() && t.query(view::Role::Dialog, label="Site Controls") is None, "Clicking outside Site Controls scrim must dismiss panel")
+    t.dispose()
+  })
+}
+
+test "Sidebar Context Menu cursor: arrow on card padding and outside scrim; hand on menu items" {
+  with_zan_test_globals(fn() {
+    let store = SidebarStore::new(19403, fn(_, _) { () }, fn(_, _, _, _) { () })
+    store.apply_snapshot(parse_snapshot_json("{\"activeTabId\":1,\"activeProfileId\":\"Default\",\"activeSpaceId\":\"w\",\"spaces\":[{\"id\":\"w\",\"name\":\"Work\",\"profileId\":\"Default\"}],\"tabs\":[{\"id\":1,\"title\":\"Notes\",\"url\":\"https://example.org\",\"spaceId\":\"w\"}]}"))
+    let t = ui::Tester::tree(fn(root : view::View) -> Unit { build_sidebar_view(root, store) }, w=360.0, h=840.0, theme=lg::ui_theme)
+    t.run_for(200.0)
+
+    let (tx, ty, _, th) = t.get(view::Role::Button, label="Notes").rect
+    t.right_click(tx + 42.0, ty + th / 2.0)
+    t.run_for(200.0)
+
+    let (cx, cy, _, _) = t.get(view::Role::Region, label="Sidebar Context Menu").rect
+    // 1. Card inner padding (8pt) -> Arrow, and clicking does not dismiss menu.
+    t.move_to(cx + 3.0, cy + 3.0)
+    debug_assert(t.cursor() == view::Cursor::Arrow, "Context menu card padding cursor must be Arrow, got " + t.cursor().to_string())
+    t.tap(cx + 3.0, cy + 3.0)
+    t.run_for(200.0)
+    debug_assert(t.query(view::Role::Region, label="Sidebar Context Menu") is Some(_), "Clicking context menu card padding must not dismiss menu")
+
+    // 2. Clickable menu item -> Hand.
+    let (mx, my, mw, mh) = t.get(view::Role::Button, label="Mute Tab").rect
+    t.move_to(mx + mw / 2.0, my + mh / 2.0)
+    debug_assert(t.cursor() == view::Cursor::Hand, "Context menu item cursor must be Hand, got " + t.cursor().to_string())
+
+    // 3. Outside dismiss scrim -> Arrow, and clicking dismisses menu.
+    t.move_to(10.0, 820.0)
+    debug_assert(t.cursor() == view::Cursor::Arrow, "Context menu outside scrim cursor must be Arrow, got " + t.cursor().to_string())
+    t.tap(10.0, 820.0)
+    t.run_for(200.0)
+    debug_assert(t.query(view::Role::Region, label="Sidebar Context Menu") is None, "Clicking outside context menu scrim must dismiss menu")
+    t.dispose()
+  })
+}

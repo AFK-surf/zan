@@ -46,6 +46,7 @@ pub fn build_context_menu_surface(
         .over(view::Live::Is(true), edges=(Some(0.0), Some(0.0), Some(0.0), Some(0.0)))
         .ground(view::Live::Is(0x00000001L))
         .says(view::Live::Is(Some(view::said(view::Role::Button, label="Dismiss Context Menu"))))
+        .cursor(view::Live::Is(Some(view::Cursor::Arrow)))
         .on_press(fn() -> Unit { match outside { Some(f) => f(); None => dismiss(false) } })
       })
 
@@ -98,6 +99,7 @@ pub fn build_context_menu_surface(
           .radius(view::Live::Is(20.0))
           .clips(view::Live::Is(true))
           .rigid()
+          .cursor(view::Live::Is(Some(view::Cursor::Arrow)))
           .on_press(fn() -> Unit { () })
           .says(view::Live::Is(Some(view::said(view::Role::Region, label="Sidebar Context Menu"))))
           .ground(view::Live::By(fn() { sidebar_menu_ground_for(lg::is_dark_in(card)) }))
