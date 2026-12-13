@@ -746,7 +746,7 @@ struct FileEnumerator {
     + r"""
 namespace zan {
 constexpr size_t kMaxStateFileBytes = 8 * 1024 * 1024;
-constexpr size_t kMaxFavoritesPerProfile = 8;
+constexpr size_t kMaxFavoritesPerProfile = 12;
 constexpr size_t kMaxArchivedTabsPerProfile = 200;
 """
     + take(STORE_SRC, "bool WriteJsonAtomicallyOnIo(", "}  // namespace\n")

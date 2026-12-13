@@ -898,9 +898,9 @@ void ZanInvarSidebar::ImportSessionTab(content::WebContents* tab,
                                        const std::string& profile_id) {
   if (auto saved = TakeRestoredPlacement(tab)) {
     const int id = sessions::SessionTabHelper::IdForTab(tab).id();
-    tab_placements_by_profile_[profile_id][id] =
-        TabPlacement{std::move(saved->space_id), std::move(saved->folder_id),
-                     std::move(saved->pinned_url)};
+    tab_placements_by_profile_[profile_id][id] = TabPlacement{
+        std::move(saved->space_id), std::move(saved->folder_id),
+        std::move(saved->pinned_url), std::move(saved->essential_id)};
   }
 }
 
@@ -918,9 +918,9 @@ void ZanInvarSidebar::SaveSessionTab(content::WebContents* tab) {
   if (placement.space_id.empty() && placement.folder_id.empty()) {
     placement.space_id = active_space_id_;
   }
-  SaveTabPlacement(
-      browser, tab,
-      {placement.space_id, placement.folder_id, placement.pinned_url});
+  SaveTabPlacement(browser, tab,
+                   {placement.space_id, placement.folder_id,
+                    placement.pinned_url, placement.essential_id});
 }
 
 void ZanInvarSidebar::SaveSessionPlacements() {
@@ -1011,6 +1011,7 @@ void ZanInvarSidebar::OnSharedStoreRead(uint64_t seq,
 
     if (profile_status == "ok" ||
         GlobalProfileMigrationGate().IsWritable(profile_id)) {
+      PruneOrphanEssentialBindings(profile_id);
       std::map<std::string, std::string> folder_spaces;
       for (const base::Value& item : cached_folders_) {
         if (const base::DictValue* fd = item.GetIfDict()) {
@@ -3194,15 +3195,22 @@ void ZanInvarSidebar::HandleInvokeJson(uint64_t req_id,
       return;
     }
     if (cmd_id == IDC_CLOSE_TAB && model &&
-        model->active_index() != TabStripModel::kNoTab &&
-        model->IsTabPinned(model->active_index())) {
-      base::WeakPtr<ZanInvarSidebar> self = weak_factory_.GetWeakPtr();
-      HandleCloseTabWithPolicy(active_browser, model, model->active_index(),
-                               PinnedCloseTrigger::kShortcut);
-      if (self) {
-        self->Reply(reply_surface_id, req_id, true, base::Value(true));
+        model->active_index() != TabStripModel::kNoTab) {
+      const int active_idx = model->active_index();
+      content::WebContents* active_wc = model->GetWebContentsAt(active_idx);
+      const bool is_essential =
+          active_wc && IsTabBoundToEssential(
+                           GetActiveProfileId(),
+                           sessions::SessionTabHelper::IdForTab(active_wc).id());
+      if (model->IsTabPinned(active_idx) || is_essential) {
+        base::WeakPtr<ZanInvarSidebar> self = weak_factory_.GetWeakPtr();
+        HandleCloseTabWithPolicy(active_browser, model, active_idx,
+                                 PinnedCloseTrigger::kShortcut);
+        if (self) {
+          self->Reply(reply_surface_id, req_id, true, base::Value(true));
+        }
+        return;
       }
-      return;
     }
     base::WeakPtr<ZanInvarSidebar> self = weak_factory_.GetWeakPtr();
     ScopedBypassShortcutIntercept bypass;
@@ -3724,6 +3732,185 @@ void ZanInvarSidebar::HandleInvokeJson(uint64_t req_id,
     return;
   }
 
+  if (method == "selectFavorite" || method == "unloadFavorite" ||
+      method == "resetFavorite" || method == "toggleFavoriteMute" ||
+      method == "splitFavorite") {
+    const std::string* id = params.FindString("id");
+    if (!id || !IsValidEssentialId(*id)) {
+      Reply(reply_surface_id, req_id, false, base::Value("missing_id"));
+      return;
+    }
+    const std::string fav_id = *id;
+    const std::string pid = GetActiveProfileId();
+    if (cached_favorites_profile_id_ != pid) {
+      Reply(reply_surface_id, req_id, false, base::Value("profile_not_ready"));
+      return;
+    }
+    const std::optional<std::string> fav_url = FindFavoriteUrlById(fav_id);
+    if (!fav_url) {
+      Reply(reply_surface_id, req_id, false, base::Value("favorite_not_found"));
+      return;
+    }
+    base::WeakPtr<ZanInvarSidebar> self = weak_factory_.GetWeakPtr();
+    base::WeakPtr<BrowserWindowInterface> target_browser =
+        active_browser->GetWeakPtr();
+    auto alive = [&]() {
+      return self && target_browser &&
+             target_browser->GetTabStripModel() == model;
+    };
+    std::optional<int> bound_idx =
+        FindBoundTabIndexForEssential(model, pid, fav_id);
+
+    if (method == "selectFavorite") {
+      const bool discarded =
+          bound_idx && IsTabDiscarded(model->GetWebContentsAt(*bound_idx));
+      const EssentialTabAction action =
+          DecideEssentialClickAction(bound_idx.has_value(), discarded, *fav_url);
+      if (action == EssentialTabAction::kIgnoreInvalid) {
+        Reply(reply_surface_id, req_id, false, base::Value("invalid_url"));
+        return;
+      }
+      if (action == EssentialTabAction::kActivateBoundTab ||
+          action == EssentialTabAction::kWakeAndActivateBoundTab) {
+        model->ActivateTabAt(*bound_idx);
+        if (alive()) {
+          self->PushSnapshot();
+          self->Reply(reply_surface_id, req_id, true, base::Value(true));
+        }
+        return;
+      }
+      const GURL target(std::string(NormalizeEssentialUrl(*fav_url)));
+      if (!target.is_valid() || !target.SchemeIsHTTPOrHTTPS()) {
+        Reply(reply_surface_id, req_id, false, base::Value("invalid_url"));
+        return;
+      }
+      content::WebContents* created_wc = chrome::AddTabAt(
+          active_browser, target, model->IndexOfFirstNonPinnedTab(),
+          /*foreground=*/true);
+      if (!alive()) {
+        return;
+      }
+      const int ins_idx = created_wc ? model->GetIndexOfWebContents(created_wc)
+                                     : TabStripModel::kNoTab;
+      if (ins_idx == TabStripModel::kNoTab || ins_idx < 0 ||
+          ins_idx >= model->count()) {
+        if (alive()) {
+          self->Reply(reply_surface_id, req_id, false,
+                      base::Value("tab_create_failed"));
+        }
+        return;
+      }
+      BindTabToEssential(model, ins_idx, pid, fav_id, target.spec());
+      if (alive()) {
+        self->PushSnapshot();
+        self->Reply(reply_surface_id, req_id, true, base::Value(true));
+      }
+      return;
+    }
+
+    if (method == "unloadFavorite") {
+      if (!bound_idx) {
+        Reply(reply_surface_id, req_id, false, base::Value("tab_not_found"));
+        return;
+      }
+      const bool ok = UnloadTabAtIndex(active_browser, model, *bound_idx);
+      if (self) {
+        self->Reply(reply_surface_id, req_id, ok, base::Value(ok));
+      }
+      return;
+    }
+
+    if (method == "toggleFavoriteMute") {
+      if (!bound_idx) {
+        Reply(reply_surface_id, req_id, false, base::Value("tab_not_found"));
+        return;
+      }
+      content::WebContents* wc = model->GetWebContentsAt(*bound_idx);
+      const bool ok = wc && SetTabMuted(wc, !wc->IsAudioMuted());
+      if (ok) {
+        PushSnapshot();
+      }
+      Reply(reply_surface_id, req_id, ok, base::Value(ok));
+      return;
+    }
+
+    if (method == "resetFavorite") {
+      if (!bound_idx) {
+        Reply(reply_surface_id, req_id, false, base::Value("tab_not_found"));
+        return;
+      }
+      content::WebContents* wc = model->GetWebContentsAt(*bound_idx);
+      const int tab_id = wc ? sessions::SessionTabHelper::IdForTab(wc).id() : -1;
+      const std::string cur_url = wc ? wc->GetVisibleURL().spec() : std::string();
+      const bool discarded = IsTabDiscarded(wc);
+      if (!ShouldExecuteResetEssential(*fav_url, true, cur_url, discarded)) {
+        Reply(reply_surface_id, req_id, false, base::Value("nothing_to_reset"));
+        return;
+      }
+      const GURL target(std::string(NormalizeEssentialUrl(*fav_url)));
+      if (!target.is_valid() || !target.SchemeIsHTTPOrHTTPS()) {
+        Reply(reply_surface_id, req_id, false, base::Value("invalid_url"));
+        return;
+      }
+      if (discarded || *bound_idx != model->active_index()) {
+        model->ActivateTabAt(*bound_idx);
+        if (!alive()) {
+          return;
+        }
+      }
+      const auto refreshed_idx = FindTabIndexById(model, tab_id);
+      content::WebContents* target_wc =
+          refreshed_idx ? model->GetWebContentsAt(*refreshed_idx) : nullptr;
+      if (!target_wc) {
+        self->Reply(reply_surface_id, req_id, false, base::Value("tab_not_found"));
+        return;
+      }
+      target_wc->GetController().LoadURL(
+          target, content::Referrer(), ui::PAGE_TRANSITION_AUTO_BOOKMARK,
+          std::string());
+      if (!alive()) {
+        return;
+      }
+      self->PushSnapshot();
+      self->Reply(reply_surface_id, req_id, true, base::Value(true));
+      return;
+    }
+
+    if (method == "splitFavorite") {
+      if (!bound_idx) {
+        const GURL target(std::string(NormalizeEssentialUrl(*fav_url)));
+        if (!target.is_valid() || !target.SchemeIsHTTPOrHTTPS()) {
+          Reply(reply_surface_id, req_id, false, base::Value("invalid_url"));
+          return;
+        }
+        content::WebContents* created_wc = chrome::AddTabAt(
+            active_browser, target, model->IndexOfFirstNonPinnedTab(),
+            /*foreground=*/false);
+        if (!alive()) {
+          return;
+        }
+        const int ins_idx = created_wc ? model->GetIndexOfWebContents(created_wc)
+                                       : TabStripModel::kNoTab;
+        if (ins_idx != TabStripModel::kNoTab) {
+          BindTabToEssential(model, ins_idx, pid, fav_id, target.spec());
+        }
+        if (!alive()) {
+          return;
+        }
+        bound_idx = FindBoundTabIndexForEssential(model, pid, fav_id);
+      }
+      const bool ok = bound_idx && ToggleSplitAtIndex(model, *bound_idx);
+      if (alive()) {
+        if (ok) {
+          self->PushSnapshot();
+        }
+        self->Reply(reply_surface_id, req_id, ok,
+                    ok ? base::Value(true) : base::Value("cannot_split"));
+      }
+      return;
+    }
+  }
+
   if (method == "addFavorite" || method == "removeFavorite" ||
       method == "createFolder" || method == "toggleFolderCollapsed" ||
       method == "deleteFolder" || method == "moveTabToFolder" ||
@@ -3751,6 +3938,7 @@ void ZanInvarSidebar::HandleInvokeJson(uint64_t req_id,
     if (method == "addFavorite") {
       std::string url;
       std::string title;
+      int source_tab_id = params.FindInt("tabId").value_or(-1);
       if (const std::string* u = params.FindString("url")) {
         url = *u;
       }
@@ -3765,10 +3953,14 @@ void ZanInvarSidebar::HandleInvokeJson(uint64_t req_id,
             if (title.empty()) {
               title = base::UTF16ToUTF8(wc->GetTitle());
             }
+            if (source_tab_id <= 0) {
+              source_tab_id = sessions::SessionTabHelper::IdForTab(wc).id();
+            }
           }
         }
       }
-      if (IsBlankOrInternalNewTab(url)) {
+      const std::string normalized_url(NormalizeEssentialUrl(url));
+      if (normalized_url.empty() || IsBlankOrInternalNewTab(normalized_url)) {
         Reply(reply_surface_id, req_id, false, base::Value("invalid_url"));
         return;
       }
@@ -3779,23 +3971,61 @@ void ZanInvarSidebar::HandleInvokeJson(uint64_t req_id,
       for (const base::Value& item : cached_favorites_) {
         if (const base::DictValue* d = item.GetIfDict()) {
           if (const std::string* eu = d->FindString("url");
-              eu && *eu == url) {
+              eu && *eu == normalized_url) {
+            if (source_tab_id > 0) {
+              if (const std::string* existing_id = d->FindString("id");
+                  existing_id && IsValidEssentialId(*existing_id) &&
+                  !FindBoundTabIndexForEssential(model, pid, *existing_id)) {
+                if (auto sidx = FindTabIndexById(model, source_tab_id)) {
+                  BindTabToEssential(model, *sidx, pid, *existing_id,
+                                     normalized_url);
+                  PushSnapshot();
+                }
+              }
+            }
             Reply(reply_surface_id, req_id, true, base::Value(true));
             return;
           }
         }
       }
-      if (cached_favorites_.size() >= 8u) {
+      if (cached_favorites_.size() >= kMaxEssentialsPerProfile) {
         Reply(reply_surface_id, req_id, false, base::Value("favorites_full"));
         return;
       }
+      const std::string fav_id = FavoriteIdForUrl(normalized_url);
       base::DictValue fav;
-      fav.Set("id", FavoriteIdForUrl(url));
-      fav.Set("url", url);
-      fav.Set("title", title.empty() ? url : title);
+      fav.Set("id", fav_id);
+      fav.Set("url", normalized_url);
+      fav.Set("title", title.empty() ? normalized_url : title);
       store->WriteProfile(
           pid, MakeCollectionUpsertPatch("favorites", std::move(fav)),
-          reinterpret_cast<uintptr_t>(this), std::move(send_write_reply));
+          reinterpret_cast<uintptr_t>(this),
+          base::BindOnce(
+              [](base::WeakPtr<ZanInvarSidebar> self, int32_t sid, uint64_t rid,
+                 std::string profile_id, std::string essential_id,
+                 std::string essential_url, int tab_id, bool ok,
+                 uint64_t /*ver*/, std::string err,
+                 base::DictValue /*applied*/) {
+                if (!self) {
+                  return;
+                }
+                if (ok && tab_id > 0 &&
+                    self->GetActiveProfileId() == profile_id) {
+                  if (BrowserWindowInterface* b = self->GetActiveBrowser()) {
+                    if (TabStripModel* m = b->GetTabStripModel()) {
+                      if (auto sidx = self->FindTabIndexById(m, tab_id)) {
+                        self->BindTabToEssential(m, *sidx, profile_id,
+                                                 essential_id, essential_url);
+                        self->PushSnapshot();
+                      }
+                    }
+                  }
+                }
+                self->Reply(sid, rid, ok,
+                            ok ? base::Value(true) : base::Value(std::move(err)));
+              },
+              weak_factory_.GetWeakPtr(), reply_surface_id, req_id, pid, fav_id,
+              normalized_url, source_tab_id));
       return;
     }
 
@@ -3805,9 +4035,27 @@ void ZanInvarSidebar::HandleInvokeJson(uint64_t req_id,
         Reply(reply_surface_id, req_id, false, base::Value("missing_id"));
         return;
       }
-      store->WriteProfile(pid, MakeCollectionRemovePatch("favorites", *id),
-                          reinterpret_cast<uintptr_t>(this),
-                          std::move(send_write_reply));
+      const std::string fav_id = *id;
+      store->WriteProfile(
+          pid, MakeCollectionRemovePatch("favorites", fav_id),
+          reinterpret_cast<uintptr_t>(this),
+          base::BindOnce(
+              [](base::WeakPtr<ZanInvarSidebar> self, int32_t sid, uint64_t rid,
+                 std::string profile_id, std::string essential_id, bool ok,
+                 uint64_t /*ver*/, std::string err,
+                 base::DictValue /*applied*/) {
+                if (!self) {
+                  return;
+                }
+                if (ok) {
+                  self->UnbindEssentialTabs(profile_id, essential_id);
+                  self->PushSnapshot();
+                }
+                self->Reply(sid, rid, ok,
+                            ok ? base::Value(true) : base::Value(std::move(err)));
+              },
+              weak_factory_.GetWeakPtr(), reply_surface_id, req_id, pid,
+              fav_id));
       return;
     }
 
@@ -4914,6 +5162,42 @@ base::DictValue ZanInvarSidebar::BuildSnapshot() const {
   }
   snap.Set("spaces", std::move(spaces_out));
 
+  BrowserWindowInterface* snapshot_browser = GetActiveBrowser();
+  TabStripModel* snapshot_model =
+      snapshot_browser ? snapshot_browser->GetTabStripModel() : nullptr;
+  const int snapshot_active_index =
+      snapshot_model ? snapshot_model->active_index() : TabStripModel::kNoTab;
+  base::flat_map<std::string, int> essential_tab_indices;
+  std::set<std::string> live_favorite_ids;
+  if (cached_favorites_profile_id_ == active_profile_id) {
+    for (const base::Value& item : cached_favorites_) {
+      if (const base::DictValue* fav = item.GetIfDict()) {
+        if (const std::string* id = fav->FindString("id"); id && !id->empty()) {
+          live_favorite_ids.insert(*id);
+        }
+      }
+    }
+  }
+  if (snapshot_model && !live_favorite_ids.empty()) {
+    const auto prof_placements_it =
+        tab_placements_by_profile_.find(active_profile_id);
+    if (prof_placements_it != tab_placements_by_profile_.end()) {
+      for (int i = 0; i < snapshot_model->count(); ++i) {
+        content::WebContents* wc = snapshot_model->GetWebContentsAt(i);
+        if (!wc || IsEmptyPlaceholderTab(wc)) {
+          continue;
+        }
+        const int tid = sessions::SessionTabHelper::IdForTab(wc).id();
+        if (auto pit = prof_placements_it->second.find(tid);
+            pit != prof_placements_it->second.end() &&
+            !pit->second.essential_id.empty() &&
+            live_favorite_ids.contains(pit->second.essential_id)) {
+          essential_tab_indices.try_emplace(pit->second.essential_id, i);
+        }
+      }
+    }
+  }
+
   base::ListValue favorites_out;
   if (cached_favorites_profile_id_ == active_profile_id) {
     for (const base::Value& item : cached_favorites_) {
@@ -4923,13 +5207,43 @@ base::DictValue ZanInvarSidebar::BuildSnapshot() const {
           continue;
         }
         base::DictValue out;
-        if (const std::string* id = fav->FindString("id")) {
+        const std::string* id = fav->FindString("id");
+        if (id) {
           out.Set("id", *id);
         }
         if (const std::string* title = fav->FindString("title")) {
           out.Set("title", *title);
         }
         out.Set("url", *url);
+        int bound_tab_id = -1;
+        bool bound_active = false;
+        bool bound_loading = false;
+        bool bound_audible = false;
+        bool bound_muted = false;
+        bool bound_discarded = false;
+        if (id && snapshot_model) {
+          if (auto bit = essential_tab_indices.find(*id);
+              bit != essential_tab_indices.end()) {
+            const int bidx = bit->second;
+            if (bidx >= 0 && bidx < snapshot_model->count()) {
+              if (content::WebContents* bwc =
+                      snapshot_model->GetWebContentsAt(bidx)) {
+                bound_tab_id = sessions::SessionTabHelper::IdForTab(bwc).id();
+                bound_active = (bidx == snapshot_active_index);
+                bound_loading = bwc->IsLoading();
+                bound_audible = bwc->IsCurrentlyAudible();
+                bound_muted = bwc->IsAudioMuted();
+                bound_discarded = IsTabDiscarded(bwc);
+              }
+            }
+          }
+        }
+        out.Set("tabId", bound_tab_id);
+        out.Set("active", bound_active);
+        out.Set("loading", bound_loading);
+        out.Set("audible", bound_audible);
+        out.Set("muted", bound_muted);
+        out.Set("discarded", bound_discarded);
         favorites_out.Append(std::move(out));
       }
     }
@@ -5051,6 +5365,10 @@ base::DictValue ZanInvarSidebar::BuildSnapshot() const {
             }
             if (model->IsTabPinned(i) && !pit->second.pinned_url.empty()) {
               entry.Set("pinnedUrl", pit->second.pinned_url);
+            }
+            if (!pit->second.essential_id.empty() &&
+                live_favorite_ids.contains(pit->second.essential_id)) {
+              entry.Set("essentialId", pit->second.essential_id);
             }
           } else if (!active_space_id_.empty()) {
             entry.Set("spaceId", active_space_id_);
@@ -5257,8 +5575,9 @@ std::vector<PinnedUnloadCandidate> ZanInvarSidebar::BuildUnloadCandidates(
         tab_space = pit->second.space_id;
       }
     }
-    const bool in_space = active_space.empty() || tab_space.empty() ||
-                          tab_space == active_space;
+    const bool is_essential = IsTabBoundToEssential(pid, cid);
+    const bool in_space = is_essential || active_space.empty() ||
+                          tab_space.empty() || tab_space == active_space;
     const bool same_split =
         target_split.has_value() && model->GetSplitForTab(i) == target_split;
     candidates.push_back(PinnedUnloadCandidate{
@@ -5361,8 +5680,11 @@ bool ZanInvarSidebar::HandleCloseTabWithPolicy(
   if (!wc || IsEmptyPlaceholderTab(wc)) {
     return false;
   }
-  const PinnedTabCloseAction action = DecidePinnedTabClose(
-      model->IsTabPinned(index), IsTabDiscarded(wc), trigger);
+  const int tab_id = sessions::SessionTabHelper::IdForTab(wc).id();
+  const bool is_essential =
+      IsTabBoundToEssential(GetActiveProfileId(), tab_id);
+  const PinnedTabCloseAction action = DecideEssentialCloseAction(
+      is_essential, model->IsTabPinned(index), IsTabDiscarded(wc), trigger);
   switch (action) {
     case PinnedTabCloseAction::kCloseTab:
       CloseTabForUser(model, index);
@@ -5387,13 +5709,257 @@ bool ZanInvarSidebar::HandleClosePinnedTabShortcut() {
   BrowserWindowInterface* active_browser = GetActiveBrowser();
   TabStripModel* model =
       active_browser ? active_browser->GetTabStripModel() : nullptr;
-  if (!model || model->active_index() == TabStripModel::kNoTab ||
-      !model->IsTabPinned(model->active_index())) {
+  if (!model || model->active_index() == TabStripModel::kNoTab) {
     return false;
   }
-  HandleCloseTabWithPolicy(active_browser, model, model->active_index(),
+  const int active_idx = model->active_index();
+  content::WebContents* active_wc = model->GetWebContentsAt(active_idx);
+  const bool is_essential =
+      active_wc && IsTabBoundToEssential(
+                       GetActiveProfileId(),
+                       sessions::SessionTabHelper::IdForTab(active_wc).id());
+  if (!model->IsTabPinned(active_idx) && !is_essential) {
+    return false;
+  }
+  HandleCloseTabWithPolicy(active_browser, model, active_idx,
                            PinnedCloseTrigger::kShortcut);
   return true;
+}
+
+std::optional<std::string> ZanInvarSidebar::FindFavoriteUrlById(
+    const std::string& id) const {
+  if (id.empty()) {
+    return std::nullopt;
+  }
+  for (const base::Value& item : cached_favorites_) {
+    const base::DictValue* d = item.GetIfDict();
+    const std::string* fid = d ? d->FindString("id") : nullptr;
+    const std::string* url = d ? d->FindString("url") : nullptr;
+    if (fid && *fid == id && url && !url->empty()) {
+      return *url;
+    }
+  }
+  return std::nullopt;
+}
+
+std::optional<int> ZanInvarSidebar::FindBoundTabIndexForEssential(
+    TabStripModel* model,
+    const std::string& profile_id,
+    const std::string& essential_id) const {
+  if (!model || essential_id.empty()) {
+    return std::nullopt;
+  }
+  const auto p_it = tab_placements_by_profile_.find(profile_id);
+  if (p_it == tab_placements_by_profile_.end()) {
+    return std::nullopt;
+  }
+  for (int i = 0; i < model->count(); ++i) {
+    content::WebContents* wc = model->GetWebContentsAt(i);
+    if (!wc || IsEmptyPlaceholderTab(wc)) {
+      continue;
+    }
+    const int tid = sessions::SessionTabHelper::IdForTab(wc).id();
+    if (auto pit = p_it->second.find(tid);
+        pit != p_it->second.end() && pit->second.essential_id == essential_id) {
+      return i;
+    }
+  }
+  return std::nullopt;
+}
+
+bool ZanInvarSidebar::IsTabBoundToEssential(const std::string& profile_id,
+                                            int tab_id) const {
+  const auto p_it = tab_placements_by_profile_.find(profile_id);
+  if (p_it == tab_placements_by_profile_.end()) {
+    return false;
+  }
+  const auto pit = p_it->second.find(tab_id);
+  if (pit == p_it->second.end() || pit->second.essential_id.empty()) {
+    return false;
+  }
+  if (cached_favorites_profile_id_ != profile_id) {
+    return true;
+  }
+  return FindFavoriteUrlById(pit->second.essential_id).has_value();
+}
+
+void ZanInvarSidebar::BindTabToEssential(TabStripModel* model,
+                                         int index,
+                                         const std::string& profile_id,
+                                         const std::string& essential_id,
+                                         const std::string& essential_url) {
+  if (!model || index < 0 || index >= model->count() ||
+      !IsValidEssentialId(essential_id)) {
+    return;
+  }
+  content::WebContents* wc = model->GetWebContentsAt(index);
+  if (!wc || IsEmptyPlaceholderTab(wc)) {
+    return;
+  }
+  const int tab_id = sessions::SessionTabHelper::IdForTab(wc).id();
+  if (tab_id <= 0) {
+    return;
+  }
+  if (!model->IsTabPinned(index)) {
+    model->SetTabPinned(index, true);
+  }
+  const auto refreshed = FindTabIndexById(model, tab_id);
+  if (!refreshed) {
+    return;
+  }
+  content::WebContents* bound_wc = model->GetWebContentsAt(*refreshed);
+  if (!bound_wc) {
+    return;
+  }
+  auto& placements = tab_placements_by_profile_[profile_id];
+  // Ensure at most one tab holds `essential_id` in this Profile.
+  for (auto& [other_id, other_pl] : placements) {
+    if (other_id != tab_id && other_pl.essential_id == essential_id) {
+      other_pl.essential_id.clear();
+      if (auto oidx = FindTabIndexById(model, other_id)) {
+        SaveSessionTab(model->GetWebContentsAt(*oidx));
+      }
+    }
+  }
+  auto& pl = placements[tab_id];
+  pl.folder_id.clear();
+  pl.essential_id = essential_id;
+  const std::string norm_url(NormalizeEssentialUrl(essential_url));
+  if (!norm_url.empty()) {
+    pl.pinned_url = norm_url;
+  }
+  SaveSessionTab(bound_wc);
+}
+
+void ZanInvarSidebar::UnbindEssentialTabs(const std::string& profile_id,
+                                          const std::string& essential_id) {
+  auto p_it = tab_placements_by_profile_.find(profile_id);
+  if (p_it == tab_placements_by_profile_.end() || essential_id.empty()) {
+    return;
+  }
+  BrowserWindowInterface* active_browser = GetActiveBrowser();
+  TabStripModel* model =
+      (active_browser && GetActiveProfileId() == profile_id)
+          ? active_browser->GetTabStripModel()
+          : nullptr;
+  for (auto& [tab_id, pl] : p_it->second) {
+    if (pl.essential_id != essential_id) {
+      continue;
+    }
+    pl.essential_id.clear();
+    if (pl.space_id.empty()) {
+      pl.space_id = active_space_id_;
+    }
+    if (model) {
+      if (auto idx = FindTabIndexById(model, tab_id)) {
+        SaveSessionTab(model->GetWebContentsAt(*idx));
+      }
+    }
+  }
+}
+
+void ZanInvarSidebar::PruneOrphanEssentialBindings(
+    const std::string& profile_id) {
+  if (cached_favorites_profile_id_ != profile_id) {
+    return;
+  }
+  auto p_it = tab_placements_by_profile_.find(profile_id);
+  if (p_it == tab_placements_by_profile_.end()) {
+    return;
+  }
+  std::set<std::string> live_ids;
+  for (const base::Value& item : cached_favorites_) {
+    if (const base::DictValue* d = item.GetIfDict()) {
+      if (const std::string* id = d->FindString("id"); id && !id->empty()) {
+        live_ids.insert(*id);
+      }
+    }
+  }
+  BrowserWindowInterface* active_browser = GetActiveBrowser();
+  TabStripModel* model =
+      (active_browser && GetActiveProfileId() == profile_id)
+          ? active_browser->GetTabStripModel()
+          : nullptr;
+  for (auto& [tab_id, pl] : p_it->second) {
+    if (!pl.essential_id.empty() && !live_ids.contains(pl.essential_id)) {
+      pl.essential_id.clear();
+      if (pl.space_id.empty()) {
+        pl.space_id = active_space_id_;
+      }
+      if (model) {
+        if (auto idx = FindTabIndexById(model, tab_id)) {
+          SaveSessionTab(model->GetWebContentsAt(*idx));
+        }
+      }
+    }
+  }
+}
+
+bool ZanInvarSidebar::ToggleSplitAtIndex(TabStripModel* model, int target_idx) {
+  if (!model || target_idx < 0 || target_idx >= model->count()) {
+    return false;
+  }
+  if (auto split = model->GetSplitForTab(target_idx); split.has_value()) {
+    model->RemoveSplit(*split);
+    return true;
+  }
+  const int active = model->active_index();
+  const bool active_valid = active >= 0 && active < model->count();
+  const bool active_placeholder =
+      active_valid && IsEmptyPlaceholderTab(model->GetWebContentsAt(active));
+  const bool target_placeholder =
+      IsEmptyPlaceholderTab(model->GetWebContentsAt(target_idx));
+  const bool active_in_split =
+      active_valid && model->GetSplitForTab(active).has_value();
+  if (!active_valid || active_placeholder || target_placeholder ||
+      active_in_split) {
+    if (ShouldShowSplitLimitToast({
+            .has_valid_active = active_valid,
+            .active_is_placeholder = active_placeholder,
+            .target_is_placeholder = target_placeholder,
+            .active_already_in_split = active_in_split,
+            .target_already_in_split = false,
+        })) {
+      ShowToastIfActive(FormatSplitLimitToast());
+    }
+    return false;
+  }
+  int partner = target_idx;
+  if (partner == active) {
+    partner = TabStripModel::kNoTab;
+    if (active + 1 < model->count() &&
+        !IsEmptyPlaceholderTab(model->GetWebContentsAt(active + 1)) &&
+        !model->GetSplitForTab(active + 1).has_value()) {
+      partner = active + 1;
+    } else if (active - 1 >= 0 &&
+               !IsEmptyPlaceholderTab(model->GetWebContentsAt(active - 1)) &&
+               !model->GetSplitForTab(active - 1).has_value()) {
+      partner = active - 1;
+    } else {
+      return shell_view_ && shell_view_->HandleBrowserShortcut("new_tab");
+    }
+  }
+  const bool partner_valid = partner >= 0 && partner < model->count();
+  const bool partner_in_split =
+      partner_valid && model->GetSplitForTab(partner).has_value();
+  const bool active_now_in_split =
+      active_valid && model->GetSplitForTab(active).has_value();
+  if (active_valid && partner_valid && partner != active &&
+      !active_now_in_split && !partner_in_split) {
+    model->AddToNewSplit({partner}, split_tabs::SplitTabVisualData(),
+                         split_tabs::SplitTabCreatedSource::kToolbarButton);
+    return true;
+  }
+  if (ShouldShowSplitLimitToast({
+          .has_valid_active = active_valid,
+          .active_is_placeholder = false,
+          .target_is_placeholder = false,
+          .active_already_in_split = active_now_in_split,
+          .target_already_in_split = partner_in_split,
+      })) {
+    ShowToastIfActive(FormatSplitLimitToast());
+  }
+  return false;
 }
 
 // Whether the strip a batch runs on still stands: told when it is destroyed
@@ -5500,6 +6066,9 @@ zan::TabBatchView ZanInvarSidebar::BuildTabBatchView(
     if (placements != tab_placements_by_profile_.end()) {
       if (auto pit = placements->second.find(t.id);
           pit != placements->second.end()) {
+        if (!pit->second.essential_id.empty()) {
+          continue;
+        }
         t.space_id = pit->second.space_id;
         t.folder_id = pit->second.folder_id;
       }

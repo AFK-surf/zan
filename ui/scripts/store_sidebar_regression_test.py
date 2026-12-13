@@ -156,7 +156,7 @@ Value Value::Clone() const {
 
 using D = base::DictValue;
 using L = base::ListValue;
-constexpr size_t kMaxFavoritesPerProfile = 8;
+constexpr size_t kMaxFavoritesPerProfile = 12;
 """
     + take(STORE_SRC, "base::ListValue UnionSpacesById(", "// Single authoritative collection")
     + take(SIDEBAR_SRC, "std::string EffectiveSpaceProfileId(", "base::DictValue MakeCollectionUpsertPatch(")
@@ -398,21 +398,21 @@ int main() {
            "deleted folder is never resurrected");
   }
 
-  // 5. Two concurrent windows racing for the 8th favorite slot: 9th fails
+  // 5. Two concurrent windows racing for the 12th favorite slot: 13th fails
   //    atomically with favorites_full instead of silently truncating.
   {
     D state, eff;
     auto apply = [&](D patch) {
       return ApplyCollectionOps(state, *patch.FindDict("__ops"), eff);
     };
-    for (int i = 0; i < 9; ++i) {
+    for (int i = 0; i < 13; ++i) {
       string err = apply(
           MakeCollectionUpsertPatch("favorites", D{{"id", std::to_string(i)}}));
-      Expect(i < 8 ? err.empty() : err == "favorites_full",
-             "8th favorite succeeds, 9th returns favorites_full");
+      Expect(i < 12 ? err.empty() : err == "favorites_full",
+             "12th favorite succeeds, 13th returns favorites_full");
     }
-    Expect(state.FindList("favorites")->size() == 8u,
-           "favorites remains capped at 8");
+    Expect(state.FindList("favorites")->size() == 12u,
+           "favorites remains capped at 12");
   }
 
   // 6. DeleteSpace re-homes folders, tabMetaByUrl, AND archivedTabs to fallback.

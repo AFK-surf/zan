@@ -2870,14 +2870,59 @@ fn build_sidebar_contents(
                 None => ()
               }
             })
-            let _ = shell_favicon_tile(
-              tile,
-              fn() { fav_sig.get().url },
-              size=SP_16,
-              letter_by=fn() { fav_sig.get().monogram },
-              ground_by=fn() { lg::prominent_accent_fill(fav_sig.get().accent_rgba, high_contrast=true, dark=false) },
-              scope_by=model.favicon_scope,
-              dark_by=model.dark,
+            let _ = tile.box(fn(icon_wrap : view::View) -> Unit {
+              let _ = icon_wrap
+              .width(view::Live::Is(Some(SP_16)))
+              .height(view::Live::Is(Some(SP_16)))
+              .center()
+              .alpha(view::Live::By(fn() { if fav_sig.get().discarded { 0.55 } else { 1.0 } }))
+              icon_wrap.pick(
+                fn() { fav_sig.get().loading },
+                fn(slot : view::View, is_loading : Bool) -> Unit {
+                  if is_loading {
+                    shell_spinner(slot, model, SP_16)
+                  } else {
+                    let _ = shell_favicon_tile(
+                      slot,
+                      fn() { fav_sig.get().url },
+                      size=SP_16,
+                      letter_by=fn() { fav_sig.get().monogram },
+                      ground_by=fn() { lg::prominent_accent_fill(fav_sig.get().accent_rgba, high_contrast=true, dark=false) },
+                      scope_by=model.favicon_scope,
+                      dark_by=model.dark,
+                    )
+                  }
+                },
+              )
+            })
+            // Compact bottom-right audio/muted badge for live Essentials tabs.
+            tile.show(
+              fn() { let f = fav_sig.get(); f.audible || f.muted },
+              at_once=true,
+              fn(ab : view::View) -> Unit {
+                let _ = ab
+                .over_at(view::Live::Is((None, None, Some(3.0), Some(3.0))))
+                .width(view::Live::Is(Some(14.0)))
+                .height(view::Live::Is(Some(14.0)))
+                .radius(view::Live::Is(7.0))
+                .center()
+                .points(view::Live::Is(false))
+                .ground(view::Live::By(fn() { if model.dark() { 0x2C2C32FFL } else { 0xFFFFFFFFL } }))
+                .edge(view::Live::By(fn() {
+                  (lg::hairline_w, if model.dark() { 0xFFFFFF30L } else { 0x0000001CL })
+                }))
+                ab.pick(
+                  fn() { fav_sig.get().muted },
+                  fn(slot : view::View, is_muted : Bool) -> Unit {
+                    let _ = shell_icon(
+                      slot,
+                      if is_muted { ICON_VOLUME_MUTE } else { ICON_VOLUME },
+                      size=9.0,
+                      color_by=fn() { if model.dark() { 0xF2F2F7FFL } else { 0x1C1C1EFFL } },
+                    )
+                  },
+                )
+              },
             )
           },
         )

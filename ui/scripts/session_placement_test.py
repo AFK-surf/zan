@@ -18,6 +18,7 @@ values = values.replace("  const string* GetIfString() const {", """
   const string* GetIfString() const {""")
 
 mock = r'''
+#include "chrome/browser/ui/zan/zan_essentials_policy.h"
 #include "chrome/browser/ui/zan/zan_pinned_tab_policy.h"
 #include "chrome/browser/ui/zan/zan_session_placement.h"
 #include <cassert>
@@ -399,6 +400,25 @@ int main() {
     RestoreTabPlacement(&r, {{kTabPlacement, string(R"(1:["Work","","")") + bad + R"("])"}});
     RestoreTabPlacement(&r, {{kTabPlacement, string(R"(1:["Work","",")") + bad + R"("])"}});
     assert(!TakeRestoredPlacement(&r));
+  }
+  // Essential ID round-trips cleanly across Spaces and rejects invalid IDs.
+  {
+    Profile p1, p2;
+    BrowserWindowInterface w1(&p1, 90), w2(&p2, 91);
+    content::WebContents t1(701), t2(702);
+    t1.profile = &p1; t2.profile = &p2;
+    const SessionPlacement ess_case{"Work", "", "https://mail.example.com/", "fav-mail"};
+    SaveTabPlacement(&w1, &t1, ess_case);
+    assert(IsTabInWindowSpace(&t1, "Personal"));
+    const string wire = SerializedTabPlacement(&t1);
+    assert(wire.find("fav-mail") != string::npos);
+    RestoreTabPlacement(&t2, {{kTabPlacement, wire}});
+    auto got = TakeRestoredPlacement(&t2);
+    assert(got && *got == ess_case);
+    content::WebContents bad_t(703);
+    bad_t.profile = &p2;
+    RestoreTabPlacement(&bad_t, {{kTabPlacement, R"(1:["Work","","https://mail.example.com/","bad\nid"])"}});
+    assert(!TakeRestoredPlacement(&bad_t) && SerializedTabPlacement(&bad_t).empty());
   }
 }
 '''

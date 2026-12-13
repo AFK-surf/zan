@@ -276,6 +276,12 @@ pub struct ShellFavoriteItem {
   pub accent_rgba : Int64
   ///| The open tab is this favorite: its tile is raised like the selected tab row.
   pub active : Bool
+  ///| Bound live tab ID (`""` when no tab is bound yet).
+  pub tab_id : String
+  pub loading : Bool
+  pub audible : Bool
+  pub muted : Bool
+  pub discarded : Bool
 }
 
 pub impl Eq for ShellFavoriteItem {
@@ -285,7 +291,12 @@ pub impl Eq for ShellFavoriteItem {
     self.url == other.url &&
     self.monogram == other.monogram &&
     self.accent_rgba == other.accent_rgba &&
-    self.active == other.active
+    self.active == other.active &&
+    self.tab_id == other.tab_id &&
+    self.loading == other.loading &&
+    self.audible == other.audible &&
+    self.muted == other.muted &&
+    self.discarded == other.discarded
   }
 }
 

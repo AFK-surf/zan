@@ -310,7 +310,7 @@ struct FakeTimer {
 };
 std::string g_saved_space;
 void SaveWindowSpace(BrowserWindowInterface*, const std::string& space) { g_saved_space = space; }
-struct TabPlacement { std::string space_id; std::string folder_id; };
+struct TabPlacement { std::string space_id; std::string folder_id; std::string essential_id = {}; };
 int g_replies = 0;
 
 class ZanInvarSidebar {

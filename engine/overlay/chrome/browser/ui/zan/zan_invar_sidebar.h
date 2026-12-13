@@ -22,6 +22,7 @@
 #include "chrome/browser/profiles/profile_attributes_storage.h"
 #include "chrome/browser/profiles/profile_manager_observer.h"
 #include "chrome/browser/ui/tabs/tab_strip_model_observer.h"
+#include "chrome/browser/ui/zan/zan_essentials_policy.h"
 #include "chrome/browser/ui/zan/zan_invar_abi.h"
 #include "chrome/browser/ui/zan/zan_pinned_tab_policy.h"
 #include "chrome/browser/ui/zan/zan_popup.h"
@@ -337,6 +338,21 @@ class ZanInvarSidebar : public TabStripModelObserver,
   void CloseTabForUser(TabStripModel* model, int index);
   void SyncPinnedUrlForTab(TabStripModel* model, int index);
   void SyncPinnedUrlsForActiveModel();
+  std::optional<std::string> FindFavoriteUrlById(const std::string& id) const;
+  std::optional<int> FindBoundTabIndexForEssential(
+      TabStripModel* model,
+      const std::string& profile_id,
+      const std::string& essential_id) const;
+  bool IsTabBoundToEssential(const std::string& profile_id, int tab_id) const;
+  void BindTabToEssential(TabStripModel* model,
+                          int index,
+                          const std::string& profile_id,
+                          const std::string& essential_id,
+                          const std::string& essential_url);
+  void UnbindEssentialTabs(const std::string& profile_id,
+                           const std::string& essential_id);
+  void PruneOrphanEssentialBindings(const std::string& profile_id);
+  bool ToggleSplitAtIndex(TabStripModel* model, int target_idx);
   std::vector<PinnedUnloadCandidate> BuildUnloadCandidates(
       TabStripModel* model,
       int target_index) const;
@@ -402,6 +418,7 @@ class ZanInvarSidebar : public TabStripModelObserver,
     std::string space_id;
     std::string folder_id;
     std::string pinned_url = {};
+    std::string essential_id = {};
   };
 
   struct PendingArchive {

@@ -72,6 +72,7 @@ source_set("zan_hooks") {
   public = [
     "zan_compact_header_policy.h",
     "zan_empty_tab_policy.h",
+    "zan_essentials_policy.h",
     "zan_hooks.h",
     "zan_pinned_tab_policy.h",
     "zan_site_controls_policy.h",

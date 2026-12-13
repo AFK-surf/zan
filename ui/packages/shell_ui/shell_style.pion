@@ -232,6 +232,8 @@ pub fn shell_essentials_cols(n : Int, w : Double) -> Int {
     (0.23, 50.0, true)
   } else if n == 5 {
     (0.25, 48.0, false)
+  } else if n >= 8 {
+    (0.22, 48.0, false)
   } else {
     (0.237, 50.0, false)
   }
