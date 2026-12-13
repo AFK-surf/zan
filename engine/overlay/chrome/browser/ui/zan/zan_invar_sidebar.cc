@@ -1560,12 +1560,102 @@ void ZanInvarSidebar::OnHostBoundsChanged() {
       !ZanInvarLoader::Get()->is_loaded()) {
     return;
   }
-  void* native_view = ZanInvarLoader::Get()->native_view()(surface_id_);
+#if BUILDFLAG(IS_WIN)
+  // Re-entrant layout during a pre-show flyout `present_now()` is deferred to
+  // the outer `OnHostBoundsChanged()` call, which immediately syncs the latest
+  // bounds and reveals the child HWND once `present_now()` returns.
+  if (in_flyout_present_now_) {
+    return;
+  }
+#endif
+  ZanInvarLoader* loader = ZanInvarLoader::Get();
+  void* native_view = loader->native_view()(surface_id_);
   if (native_view) {
+    auto weak = weak_factory_.GetWeakPtr();
+#if BUILDFLAG(IS_WIN)
+    const bool using_tex_before =
+        shell_view_ && shell_view_->IsUsingTextureHost();
+    const WinFlyoutPresentProbeState present_probe =
+        QueryWinFlyoutPresentStatePlatform(host_view_, native_view);
+    const FlyoutPresentNowDecisionInput present_input{
+        .flyout_active = FlyoutActive(),
+        .using_texture_host = using_tex_before,
+        .host_drawn_and_non_empty = present_probe.host_drawn_and_non_empty,
+        .parent_visible_and_not_iconic =
+            present_probe.parent_visible_and_not_iconic,
+        .child_currently_visible = present_probe.child_currently_visible,
+        .has_surface_id = surface_id_ > 0,
+        .has_present_now_fn = loader->present_now() != nullptr,
+        .in_composed = in_composed_,
+        .in_present_now = in_flyout_present_now_,
+        .hwnd_sync_in_flight = present_probe.hwnd_sync_in_flight,
+    };
+    if (ShouldPresentFlyoutBeforeShow(present_input)) {
+      struct ScopedFlyoutPresentGuard {
+        base::WeakPtr<ZanInvarSidebar> weak;
+        bool prev;
+        explicit ScopedFlyoutPresentGuard(base::WeakPtr<ZanInvarSidebar> w)
+            : weak(std::move(w)), prev(weak->in_flyout_present_now_) {
+          weak->in_flyout_present_now_ = true;
+        }
+        ~ScopedFlyoutPresentGuard() {
+          if (weak) {
+            weak->in_flyout_present_now_ = prev;
+          }
+        }
+      };
+      {
+        ScopedFlyoutPresentGuard present_guard(weak);
+        const bool flush_dirty = legacy_snapshot_dirty_;
+        if (flush_dirty) {
+          legacy_snapshot_dirty_ = false;
+          snapshot_gate_.Reset();
+          PushSnapshot();
+          if (!weak) {
+            return;
+          }
+        }
+        const bool can_present =
+            attached_to_host_view_ && host_view_ && surface_id_ > 0 &&
+            loader->is_loaded() && loader->present_now() != nullptr &&
+            !(shell_view_ && shell_view_->IsUsingTextureHost()) &&
+            FlyoutActive();
+        native_view =
+            (attached_to_host_view_ && host_view_ && surface_id_ > 0 &&
+             loader->is_loaded())
+                ? loader->native_view()(surface_id_)
+                : nullptr;
+        const bool prepared =
+            can_present && native_view &&
+            PrepareHiddenFlyoutChildHwndPlatform(host_view_, native_view);
+        if (!weak) {
+          return;
+        }
+        if (prepared && attached_to_host_view_ && host_view_ &&
+            surface_id_ > 0 && loader->is_loaded() && loader->present_now()) {
+          (void)loader->present_now()(surface_id_);
+          if (!weak) {
+            return;
+          }
+        }
+      }
+      if (!attached_to_host_view_ || !host_view_ || surface_id_ <= 0 ||
+          !loader->is_loaded()) {
+        return;
+      }
+      native_view = loader->native_view()(surface_id_);
+      if (!native_view) {
+        return;
+      }
+    }
+#endif
     SyncInvarNativeViewBoundsPlatform(host_view_, native_view,
                                       flyout_top_corner_radius_dip_,
                                       flyout_bottom_corner_radius_dip_,
                                       FlyoutActive(), composed_);
+    if (!weak) {
+      return;
+    }
 #if BUILDFLAG(IS_WIN)
     const bool using_tex = shell_view_ && shell_view_->IsUsingTextureHost();
     if (!using_tex) {
@@ -1611,16 +1701,30 @@ void ZanInvarSidebar::OnComposed(bool composed) {
     return;
   }
   composed_ = composed;
+#if BUILDFLAG(IS_WIN)
+  // During a pre-show flyout `present_now()`, the child HWND is still hidden
+  // and `OnHostBoundsChanged()` will immediately apply the updated `composed_`
+  // region and reveal the window once `present_now()` returns.
+  if (in_flyout_present_now_) {
+    return;
+  }
+#endif
   // Only the region: no snapshot or other call back into the DLL mid-frame.
   void* native_view =
       attached_to_host_view_ && host_view_ && surface_id_ > 0
           ? ZanInvarLoader::Get()->native_view()(surface_id_)
           : nullptr;
   if (native_view) {
+    auto weak = weak_factory_.GetWeakPtr();
+    const bool prev_in_composed = in_composed_;
+    in_composed_ = true;
     SyncInvarNativeViewBoundsPlatform(host_view_, native_view,
                                       flyout_top_corner_radius_dip_,
                                       flyout_bottom_corner_radius_dip_,
                                       FlyoutActive(), composed_);
+    if (weak) {
+      in_composed_ = prev_in_composed;
+    }
   }
 }
 

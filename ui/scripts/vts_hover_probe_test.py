@@ -3106,6 +3106,548 @@ int main() {
     subprocess.run([str(exe)], check=True)
 
 
+def run_flyout_present_now_probe(td: pathlib.Path, sanitize: list[str]) -> None:
+    """Compile and execute production `QueryWinFlyoutPresentStatePlatform`,
+    `PrepareHiddenFlyoutChildHwndPlatform`, `SyncInvarNativeViewBoundsPlatform`,
+    `PositionChildHwnd` (`zan_invar_view_win.cc`) together with production
+    `ZanInvarSidebar::OnHostBoundsChanged` and `ZanInvarSidebar::OnComposed`
+    (`zan_invar_sidebar.cc`) against a Win32 + Loader mock verifying:
+      1) First hidden -> visible hover flyout sizes while still hidden, calls
+         `present_now(surface_id_)` ONCE outside `in_flight` and before
+         `SWP_SHOWWINDOW`, then shows and raises;
+      2) Already-visible flyout translation/resize calls `present_now` 0 times;
+      3) Hide -> second reveal calls `present_now` again;
+      4) Docked / texture host / minimized parent skip `present_now`;
+      5) `OnComposed()` outside `present_now` never calls `present_now`;
+      6) `OnComposed()` inside `present_now` defers region+show until outer
+         `OnHostBoundsChanged()` finishes `present_now`;
+      7) Re-entrant `OnHostBoundsChanged()` during `present_now` or during
+         `PositionChildHwnd` `in_flight` skips `present_now`;
+      8) Old DLL (`present_now == nullptr`) degrades cleanly without crashing;
+      9) Dirty legacy snapshot flushes before `present_now`;
+     10) Destroying `ZanInvarSidebar` (`WeakPtr`) during `present_now` exits
+         cleanly with zero UAF under ASan/UBSan."""
+    win_src = (ROOT / "engine/overlay/chrome/browser/ui/zan/zan_invar_view_win.cc").read_text(encoding="utf-8")
+    sidebar_src = (ROOT / "engine/overlay/chrome/browser/ui/zan/zan_invar_sidebar.cc").read_text(encoding="utf-8")
+    rgn_part = (ROOT / "engine/overlay/chrome/browser/ui/zan/zan_win_flyout_region.h").read_text(encoding="utf-8")
+    rgn_part += win_src[win_src.index("struct FlyoutRgnState"):win_src.index("std::map<uintptr_t, ForwardedChildKeyTracker>")]
+    pos_part = win_src[win_src.rindex("void PositionChildHwnd(views::NativeViewHost* host,"):win_src.index("bool MountPeekRailViewPlatform(")]
+    on_bounds = sidebar_src[sidebar_src.index("void ZanInvarSidebar::OnHostBoundsChanged()"):sidebar_src.index("void ZanInvarSidebar::SetFlyoutCornerRadii(")]
+    on_composed = sidebar_src[sidebar_src.index("void ZanInvarSidebar::OnComposed(bool composed)"):sidebar_src.index("// static\nbase::DictValue ZanInvarSidebar::BuildOverlayPayloadDict(")]
+
+    probe = r'''
+#include <algorithm>
+#include <cassert>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <functional>
+#include <map>
+#include <memory>
+#include <optional>
+#include <string>
+#include <utility>
+#include <vector>
+
+#define BUILDFLAG(X) BUILDFLAG_##X
+#define BUILDFLAG_IS_WIN 1
+
+#include "chrome/browser/ui/zan/zan_popup.h"
+using UINT32 = uint32_t;
+#include "chrome/browser/ui/zan/zan_win_layout_policy.h"
+
+namespace base {
+template <typename T>
+class NoDestructor {
+ public:
+  T& operator*() { return val_; }
+ private:
+  T val_;
+};
+namespace i18n {
+static bool g_is_rtl = false;
+bool IsRTL() { return g_is_rtl; }
+}  // namespace i18n
+template <typename T>
+class WeakPtr {
+ public:
+  WeakPtr() = default;
+  WeakPtr(std::shared_ptr<bool> alive, T* ptr) : alive_(std::move(alive)), ptr_(ptr) {}
+  explicit operator bool() const { return alive_ && *alive_ && ptr_ != nullptr; }
+  T* operator->() const { return ptr_; }
+ private:
+  std::shared_ptr<bool> alive_;
+  T* ptr_ = nullptr;
+};
+template <typename T>
+class WeakPtrFactory {
+ public:
+  explicit WeakPtrFactory(T* ptr) : alive_(std::make_shared<bool>(true)), ptr_(ptr) {}
+  ~WeakPtrFactory() { *alive_ = false; }
+  WeakPtr<T> GetWeakPtr() { return WeakPtr<T>(alive_, ptr_); }
+ private:
+  std::shared_ptr<bool> alive_;
+  T* ptr_ = nullptr;
+};
+}  // namespace base
+
+namespace gfx {
+class Rect {
+ public:
+  Rect() = default;
+  Rect(int x, int y, int w, int h) : x_(x), y_(y), w_(w), h_(h) {}
+  int x() const { return x_; }
+  int y() const { return y_; }
+  int width() const { return w_; }
+  int height() const { return h_; }
+  bool IsEmpty() const { return w_ <= 0 || h_ <= 0; }
+ private:
+  int x_ = 0, y_ = 0, w_ = 0, h_ = 0;
+};
+}  // namespace gfx
+
+using HWND = void*;
+using HWINEVENTHOOK = void*;
+using HMODULE = void*;
+using BOOL = int;
+using UINT = unsigned int;
+using DWORD = unsigned long;
+using LONG = long;
+using UINT_PTR = uintptr_t;
+#define CALLBACK
+constexpr BOOL TRUE = 1;
+constexpr BOOL FALSE = 0;
+constexpr int RGN_AND = 1;
+constexpr int RGN_OR = 2;
+constexpr int ERROR = 0;
+constexpr int SW_HIDE = 0;
+constexpr UINT SWP_NOSIZE = 0x0001;
+constexpr UINT SWP_NOMOVE = 0x0002;
+constexpr UINT SWP_NOZORDER = 0x0004;
+constexpr UINT SWP_NOACTIVATE = 0x0010;
+constexpr UINT SWP_SHOWWINDOW = 0x0040;
+constexpr UINT GW_HWNDPREV = 3;
+constexpr DWORD EVENT_OBJECT_SHOW = 0x8002;
+constexpr DWORD EVENT_OBJECT_REORDER = 0x8004;
+constexpr DWORD WINEVENT_OUTOFCONTEXT = 0x0000;
+constexpr LONG OBJID_WINDOW = 0;
+constexpr LONG OBJID_CLIENT = -4;
+constexpr LONG CHILDID_SELF = 0;
+static HWND const HWND_TOP = reinterpret_cast<HWND>(0);
+
+struct MockRgn { bool coverage = false; };
+using HRGN = MockRgn*;
+
+struct MockWin {
+  bool valid = true;
+  HWND parent = nullptr;
+  bool visible = false;
+  bool iconic = false;
+  int x = 0, y = 0, w = 0, h = 0;
+  bool has_rgn = false;
+  int raise_count = 0;
+};
+
+static std::map<HWND, MockWin> g_wins;
+static std::vector<std::string> g_events;
+static std::function<void(HWND)> g_on_show_hide;
+static std::function<void(HWND, UINT)> g_on_set_window_pos;
+
+struct MockRoot {
+  gfx::Rect bounds{0, 0, 1000, 800};
+  gfx::Rect GetLocalBounds() const { return bounds; }
+};
+struct views_Widget {
+  HWND hwnd = nullptr;
+  MockRoot root{};
+  MockRoot* GetRootView() { return &root; }
+};
+struct RECT { int left, top, right, bottom; };
+static RECT native_client{0, 0, 1000, 800};
+BOOL GetClientRect(HWND, RECT* r) { *r = native_client; return TRUE; }
+
+namespace views {
+using Widget = views_Widget;
+class NativeViewHost {
+ public:
+  Widget* widget = nullptr;
+  bool drawn = true;
+  gfx::Rect bounds;
+  Widget* GetWidget() const { return widget; }
+  bool IsDrawn() const { return drawn; }
+  gfx::Rect GetLocalBounds() const { return bounds; }
+  gfx::Rect ConvertRectToWidget(const gfx::Rect& r) const { return r; }
+};
+HWND HWNDForWidget(Widget* w) { return w ? w->hwnd : nullptr; }
+}  // namespace views
+
+HRGN CreateRectRgn(int, int, int, int) { return new MockRgn(); }
+HRGN CreateRoundRectRgn(int, int, int, int, int, int) { return new MockRgn(); }
+int CombineRgn(HRGN, HRGN, HRGN, int) { return 1; }
+BOOL DeleteObject(HRGN r) { delete r; return TRUE; }
+BOOL IsWindow(HWND h) { auto it = g_wins.find(h); return it != g_wins.end() && it->second.valid ? TRUE : FALSE; }
+BOOL IsWindowVisible(HWND h) { auto it = g_wins.find(h); return it != g_wins.end() && it->second.valid && it->second.visible ? TRUE : FALSE; }
+BOOL IsIconic(HWND h) { auto it = g_wins.find(h); return it != g_wins.end() && it->second.valid && it->second.iconic ? TRUE : FALSE; }
+HWND GetParent(HWND h) { auto it = g_wins.find(h); return it != g_wins.end() ? it->second.parent : nullptr; }
+HWND GetWindow(HWND, UINT) { return nullptr; }
+HWND SetParent(HWND h, HWND p) { auto prev = g_wins[h].parent; g_wins[h].parent = p; return prev; }
+DWORD GetCurrentProcessId() { return 4242; }
+using WINEVENTPROC = void (*)(HWINEVENTHOOK, DWORD, HWND, LONG, LONG, DWORD, DWORD);
+HWINEVENTHOOK SetWinEventHook(DWORD, DWORD, HMODULE, WINEVENTPROC, DWORD, DWORD, DWORD) { return reinterpret_cast<HWINEVENTHOOK>(1); }
+BOOL UnhookWinEvent(HWINEVENTHOOK) { return TRUE; }
+UINT GetDpiForWindow(HWND) { return 96; }
+namespace display::win {
+struct ScreenWin {
+  gfx::Rect DIPToClientRect(HWND, const gfx::Rect& rect) { return rect; }
+};
+ScreenWin* GetScreenWin() { static ScreenWin s; return &s; }
+}  // namespace display::win
+void SetLastError(int) {}
+int GetLastError() { return 0; }
+BOOL SetWindowSubclass(HWND, void*, UINT_PTR, uintptr_t) { return TRUE; }
+BOOL RemoveWindowSubclass(HWND, void*, UINT_PTR) { return TRUE; }
+static void* ZanInvarShortcutSubclassProc = nullptr;
+constexpr UINT_PTR kZanInvarShortcutSubclassId = 1;
+std::map<uintptr_t, int>& ForwardedChildKeys() { static std::map<uintptr_t, int> m; return m; }
+
+int SetWindowRgn(HWND h, HRGN r, BOOL) {
+  if (!IsWindow(h)) return 0;
+  g_wins[h].has_rgn = (r != nullptr);
+  if (r) delete r;
+  return 1;
+}
+
+BOOL ShowWindow(HWND h, int cmd) {
+  if (!IsWindow(h)) return FALSE;
+  if (cmd == SW_HIDE) {
+    g_events.push_back("hide");
+    if (g_on_show_hide) {
+      auto cb = std::move(g_on_show_hide);
+      g_on_show_hide = nullptr;
+      cb(h);
+    }
+  }
+  if (!IsWindow(h)) return FALSE;
+  g_wins[h].visible = (cmd != SW_HIDE);
+  return TRUE;
+}
+
+BOOL SetWindowPos(HWND h, HWND after, int x, int y, int w, int ht, UINT flags) {
+  if (!IsWindow(h)) return FALSE;
+  if (flags & SWP_SHOWWINDOW) {
+    g_events.push_back("show");
+  } else if (!(flags & SWP_NOMOVE) || !(flags & SWP_NOSIZE)) {
+    g_events.push_back(g_wins[h].visible ? "move" : "size_hidden");
+  }
+  if (g_on_set_window_pos) {
+    auto cb = std::move(g_on_set_window_pos);
+    g_on_set_window_pos = nullptr;
+    cb(h, flags);
+  }
+  if (!IsWindow(h)) return FALSE;
+  if (!(flags & SWP_NOMOVE)) { g_wins[h].x = x; g_wins[h].y = y; }
+  if (!(flags & SWP_NOSIZE)) { g_wins[h].w = w; g_wins[h].h = ht; }
+  if (flags & SWP_SHOWWINDOW) g_wins[h].visible = true;
+  if (!(flags & SWP_NOZORDER) && after == HWND_TOP) g_wins[h].raise_count++;
+  return TRUE;
+}
+
+namespace zan {
+struct WinFlyoutPresentProbeState {
+  bool host_drawn_and_non_empty = false;
+  bool parent_visible_and_not_iconic = false;
+  bool child_currently_visible = false;
+  bool hwnd_sync_in_flight = false;
+};
+void NotifyMemberWindowRaisedPlatform(void* host_hwnd_ptr);
+namespace {
+''' + rgn_part + '\n' + pos_part + r'''
+
+struct ZanWinVsyncPump {
+  int kicks = 0;
+  static ZanWinVsyncPump* Get() { static ZanWinVsyncPump p; return &p; }
+  void Kick(uint64_t) { ++kicks; }
+};
+
+struct ZanShellView {
+  bool using_tex = false;
+  bool IsUsingTextureHost() const { return using_tex; }
+};
+
+using zan_invar_native_view_fn = void* (*)(int32_t);
+using zan_invar_present_now_fn = int32_t (*)(int32_t);
+
+struct ZanInvarLoader {
+  bool loaded = true;
+  HWND view = nullptr;
+  bool export_present_now = true;
+  int present_now_calls = 0;
+  int32_t present_now_rc = 1;
+  std::function<void(int32_t)> on_present_now;
+
+  static ZanInvarLoader* Get() { static ZanInvarLoader l; return &l; }
+  bool is_loaded() const { return loaded; }
+  static void* NativeViewImpl(int32_t) { return Get()->view; }
+  static int32_t PresentNowImpl(int32_t sid) {
+    auto* self = Get();
+    ++self->present_now_calls;
+    g_events.push_back("present_now");
+    if (self->on_present_now) {
+      auto cb = std::move(self->on_present_now);
+      self->on_present_now = nullptr;
+      cb(sid);
+    }
+    return self->present_now_rc;
+  }
+  zan_invar_native_view_fn native_view() const { return &NativeViewImpl; }
+  zan_invar_present_now_fn present_now() const {
+    return export_present_now ? &PresentNowImpl : nullptr;
+  }
+};
+
+struct ZanInvarSidebar {
+  ZanShellView* shell_view_ = nullptr;
+  views::NativeViewHost* host_view_ = nullptr;
+  int32_t surface_id_ = 1;
+  bool composited_corners_ = true;
+  bool composed_ = false;
+  bool in_composed_ = false;
+  bool attached_to_host_view_ = true;
+  bool in_flyout_present_now_ = false;
+  bool legacy_snapshot_dirty_ = false;
+  bool flyout_active_ = true;
+  int flyout_top_corner_radius_dip_ = 12;
+  int flyout_bottom_corner_radius_dip_ = 12;
+  int snapshot_pushes_ = 0;
+  std::function<void()> on_push_snapshot_;
+  ZanSnapshotGate snapshot_gate_;
+  base::WeakPtrFactory<ZanInvarSidebar> weak_factory_{this};
+
+  bool FlyoutActive() const { return flyout_active_; }
+  void PushSnapshot() {
+    ++snapshot_pushes_;
+    g_events.push_back("push_snapshot");
+    if (on_push_snapshot_) {
+      auto cb = std::move(on_push_snapshot_);
+      on_push_snapshot_ = nullptr;
+      cb();
+    }
+  }
+  void OnHostBoundsChanged();
+  void OnComposed(bool composed);
+};
+
+''' + on_bounds + '\n' + on_composed + r'''
+}  // namespace zan
+
+int main() {
+  using namespace zan;
+  HWND parent = reinterpret_cast<HWND>(0x1000);
+  HWND child = reinterpret_cast<HWND>(0x2001);
+  g_wins[parent] = MockWin{true, nullptr, true, false, 0, 0, 1200, 800, false, 0};
+  g_wins[child] = MockWin{true, parent, false, false, 0, 0, 0, 0, false, 0};
+  views::Widget w{parent};
+  views::NativeViewHost host{&w, false, gfx::Rect(0, 0, 0, 0)};
+  ZanShellView shell;
+  auto* loader = ZanInvarLoader::Get();
+  loader->view = child;
+
+  auto sidebar = std::make_unique<ZanInvarSidebar>();
+  sidebar->shell_view_ = &shell;
+  sidebar->host_view_ = &host;
+
+  // Establish initial hidden state.
+  sidebar->OnHostBoundsChanged();
+  assert(!g_wins[child].visible && loader->present_now_calls == 0);
+
+  // 1) First hidden -> visible hover flyout: dirty snapshot flushes BEFORE
+  //    present_now, child is sized while still hidden, present_now runs outside
+  //    in_flight, THEN PositionChildHwnd shows & raises.
+  g_events.clear();
+  sidebar->legacy_snapshot_dirty_ = true;
+  host.drawn = true;
+  host.bounds = gfx::Rect(4, 4, 232, 792);
+  loader->on_present_now = [&](int32_t sid) {
+    assert(sid == 1);
+    assert(!g_wins[child].visible);
+    assert(g_wins[child].w == 232 && g_wins[child].h == 792);
+    auto it = ChildHwndStates().find(reinterpret_cast<uintptr_t>(child));
+    assert(it == ChildHwndStates().end() || !it->second.in_flight);
+  };
+  sidebar->OnHostBoundsChanged();
+  assert(loader->present_now_calls == 1);
+  assert(g_wins[child].visible && g_wins[child].w == 232);
+  assert(!sidebar->legacy_snapshot_dirty_);
+  assert((g_events == std::vector<std::string>{"push_snapshot", "size_hidden", "present_now", "show"}));
+
+  // 2) Already-visible flyout sliding across frames -> 0 extra present_now calls.
+  host.bounds = gfx::Rect(10, 4, 232, 792);
+  sidebar->OnHostBoundsChanged();
+  host.bounds = gfx::Rect(20, 4, 232, 792);
+  sidebar->OnHostBoundsChanged();
+  assert(loader->present_now_calls == 1);
+
+  // 3) Hide -> second reveal calls present_now again (total 2); OnComposed
+  //    firing synchronously INSIDE present_now updates composed_ without
+  //    prematurely showing, and outer OnHostBoundsChanged finishes show with
+  //    coverage=true.
+  host.drawn = false;
+  sidebar->OnHostBoundsChanged();
+  assert(!g_wins[child].visible);
+  g_events.clear();
+  host.drawn = true;
+  host.bounds = gfx::Rect(4, 4, 232, 792);
+  loader->on_present_now = [&](int32_t) {
+    sidebar->OnComposed(true);
+    // Must still be hidden mid-present_now!
+    assert(!g_wins[child].visible);
+    // Re-entrant OnHostBoundsChanged during present_now must also be skipped!
+    sidebar->OnHostBoundsChanged();
+    assert(!g_wins[child].visible);
+    assert(loader->present_now_calls == 2);
+  };
+  sidebar->OnHostBoundsChanged();
+  assert(loader->present_now_calls == 2);
+  assert(sidebar->composed_);
+  assert(g_wins[child].visible);
+  assert(ChildFlyoutRegions()[reinterpret_cast<uintptr_t>(child)].coverage == true);
+  assert((g_events == std::vector<std::string>{"size_hidden", "present_now", "show"}));
+
+  // 4) OnComposed outside present_now never triggers present_now (even if
+  //    child is hidden and SetWindowPos re-enters OnHostBoundsChanged).
+  host.drawn = false;
+  sidebar->OnHostBoundsChanged();
+  assert(!g_wins[child].visible);
+  host.drawn = true;
+  g_on_set_window_pos = [&](HWND, UINT) {
+    assert(sidebar->in_composed_);
+    sidebar->OnHostBoundsChanged();
+  };
+  sidebar->OnComposed(false);
+  assert(loader->present_now_calls == 2);
+  assert(!sidebar->in_composed_);
+
+  // 5) Re-entrant OnHostBoundsChanged during PositionChildHwnd ShowWindow(SW_HIDE)
+  //    sees st.in_flight == true -> skips present_now and converges cleanly!
+  host.drawn = false;
+  g_on_show_hide = [&](HWND) {
+    host.drawn = true;
+    host.bounds = gfx::Rect(4, 4, 232, 792);
+    sidebar->OnHostBoundsChanged();
+  };
+  sidebar->OnHostBoundsChanged();
+  assert(loader->present_now_calls == 2);
+  assert(g_wins[child].visible);
+
+  // 6) Docked, texture host, minimized parent, and old DLL all skip present_now.
+  host.drawn = false;
+  sidebar->OnHostBoundsChanged();
+  assert(!g_wins[child].visible);
+  // Docked:
+  sidebar->flyout_active_ = false;
+  host.drawn = true;
+  sidebar->OnHostBoundsChanged();
+  assert(g_wins[child].visible && loader->present_now_calls == 2);
+  host.drawn = false;
+  sidebar->OnHostBoundsChanged();
+  sidebar->flyout_active_ = true;
+  // Texture host:
+  shell.using_tex = true;
+  host.drawn = true;
+  sidebar->OnHostBoundsChanged();
+  assert(loader->present_now_calls == 2);
+  host.drawn = false;
+  sidebar->OnHostBoundsChanged();
+  shell.using_tex = false;
+  // Minimized parent:
+  g_wins[parent].iconic = true;
+  host.drawn = true;
+  sidebar->OnHostBoundsChanged();
+  assert(loader->present_now_calls == 2);
+  host.drawn = false;
+  sidebar->OnHostBoundsChanged();
+  g_wins[parent].iconic = false;
+  // Old DLL (present_now == nullptr):
+  loader->export_present_now = false;
+  host.drawn = true;
+  sidebar->OnHostBoundsChanged();
+  assert(g_wins[child].visible && loader->present_now_calls == 2);
+  host.drawn = false;
+  sidebar->OnHostBoundsChanged();
+  loader->export_present_now = true;
+
+  // 7) PushSnapshot() re-entering OnHostBoundsChanged() must NOT re-enter
+  //    present_now or prematurely show; outer OnHostBoundsChanged() still
+  //    completes a single present_now and reveals cleanly.
+  g_events.clear();
+  sidebar->legacy_snapshot_dirty_ = true;
+  sidebar->on_push_snapshot_ = [&]() {
+    assert(sidebar->in_flyout_present_now_);
+    sidebar->OnHostBoundsChanged();
+    assert(!g_wins[child].visible);
+    assert(loader->present_now_calls == 2);
+  };
+  host.drawn = true;
+  sidebar->OnHostBoundsChanged();
+  assert(loader->present_now_calls == 3);
+  assert(g_wins[child].visible);
+  assert(!sidebar->in_flyout_present_now_);
+  assert((g_events == std::vector<std::string>{"push_snapshot", "size_hidden", "present_now", "show"}));
+
+  // 8) Destroying ZanInvarSidebar synchronously inside PushSnapshot() returns
+  //    cleanly with 0 present_now calls and zero UAF (ASan/UBSan).
+  host.drawn = false;
+  sidebar->OnHostBoundsChanged();
+  assert(!g_wins[child].visible);
+  sidebar->legacy_snapshot_dirty_ = true;
+  sidebar->on_push_snapshot_ = [&]() {
+    sidebar.reset();
+  };
+  host.drawn = true;
+  sidebar->OnHostBoundsChanged();
+  assert(sidebar == nullptr && loader->present_now_calls == 3);
+
+  // 9) Destroying ZanInvarSidebar synchronously inside PrepareHiddenFlyoutChildHwndPlatform
+  //    (with SetWindowPos invalidating child so Prepare returns false) exits
+  //    cleanly with 0 extra present_now calls and zero UAF (ASan/UBSan).
+  sidebar = std::make_unique<ZanInvarSidebar>();
+  sidebar->shell_view_ = &shell;
+  sidebar->host_view_ = &host;
+  host.drawn = true;
+  g_on_set_window_pos = [&](HWND h, UINT) {
+    assert(h == child);
+    g_wins[child].valid = false;
+    sidebar.reset();
+  };
+  sidebar->OnHostBoundsChanged();
+  assert(sidebar == nullptr && loader->present_now_calls == 3);
+  g_wins[child].valid = true;
+
+  // 10) Destroying ZanInvarSidebar synchronously inside present_now returns
+  //     cleanly with zero UAF (verified under ASan/UBSan).
+  sidebar = std::make_unique<ZanInvarSidebar>();
+  sidebar->shell_view_ = &shell;
+  sidebar->host_view_ = &host;
+  host.drawn = true;
+  loader->on_present_now = [&](int32_t) {
+    sidebar.reset();
+  };
+  sidebar->OnHostBoundsChanged();
+  assert(sidebar == nullptr && loader->present_now_calls == 4);
+  return 0;
+}
+'''
+    src = td / "flyout_present_now_probe.cc"
+    exe = td / f"flyout_present_now_probe{EXE_EXT}"
+    src.write_text(probe, encoding="utf-8")
+    subprocess.run(
+        [CXX, "-std=c++20", "-Wall", "-Wextra", "-Werror", *sanitize, "-I",
+         str(ROOT / "engine/overlay"), str(src), "-o", str(exe)],
+        check=True,
+    )
+    subprocess.run([str(exe)], check=True)
+
+
 def main() -> int:
     methods = extract_helper_methods()
     sanitize = ["-fsanitize=address,undefined", "-fno-omit-frame-pointer"] if sys.platform in ("darwin", "linux") else []
@@ -3141,7 +3683,8 @@ def main() -> int:
         run_input_subclass_probe(td_path, sanitize)
         run_zen_curve_continuity_probe(td_path, sanitize)
         run_toggle_sidebar_probe(td_path, sanitize)
-    print("VTS_HOVER_PROBE_TEST_PASS (mac_cocoa + win_aura, hover_off, drag_reject, lock_arbitration, asymmetric_flyout_rgn, sidebar_attach_fallback, post_layout_radii, child_hwnd_serializer, input_subclass, zen_curve_continuity, toggle_sidebar)")
+        run_flyout_present_now_probe(td_path, sanitize)
+    print("VTS_HOVER_PROBE_TEST_PASS (mac_cocoa + win_aura, hover_off, drag_reject, lock_arbitration, asymmetric_flyout_rgn, sidebar_attach_fallback, post_layout_radii, child_hwnd_serializer, input_subclass, zen_curve_continuity, toggle_sidebar, flyout_present_now)")
     return 0
 
 

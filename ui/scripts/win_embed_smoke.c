@@ -735,6 +735,52 @@ static int check_overlay_reopen_cloak(HWND host_ov, HWND child_ov, int32_t sid_o
   return all_ok;
 }
 
+// Mirrors ZanInvarSidebar::OnHostBoundsChanged() on hidden -> visible hover
+// flyout reveal: hide child HWND -> push updated snapshot -> size while still
+// hidden (no SWP_SHOWWINDOW) -> zan_invar_present_now(sid_side) == 1 -> show.
+static int check_sidebar_flyout_present_now(HWND child_side,
+                                            int32_t sid_side,
+                                            zan_invar_push_snapshot_fn fn_push,
+                                            zan_invar_present_now_fn fn_present_now,
+                                            IUIAutomation* uia) {
+  ShowWindow(child_side, SW_HIDE);
+  const int hidden_ok = !IsWindowVisible(child_side);
+  const char flyout_snap[] =
+      "{\"windowId\":\"w1\",\"activeProfileId\":\"Default\",\"activeTabId\":1,"
+      "\"activeUrl\":\"https://example.com\",\"topInset\":38,\"leadingInset\":76,"
+      "\"tabs\":[{\"id\":1,\"title\":\"Flyout Present Now\",\"url\":\"https://example.com\",\"loading\":true}]}";
+  fn_push(sid_side, flyout_snap, (uint32_t)(sizeof(flyout_snap) - 1));
+  SetWindowPos(child_side, NULL, 4, 4, 232, 712, SWP_NOZORDER | SWP_NOACTIVATE);
+  const int still_hidden_ok = !IsWindowVisible(child_side);
+  int neg_before_ok = 1;
+  if (uia) {
+    IUIAutomationElement* premature = uia_find_by_name(uia, child_side, L"Stop Loading");
+    neg_before_ok = (premature == NULL);
+    if (premature) premature->lpVtbl->Release(premature);
+  }
+  const int present_ok = fn_present_now ? (fn_present_now(sid_side) == 1) : 0;
+  SetWindowPos(child_side, HWND_TOP, 4, 4, 232, 712, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+  RECT rc = {0};
+  const int shown_ok = IsWindow(child_side) && IsWindowVisible(child_side) &&
+                       GetClientRect(child_side, &rc) && rc.right == 232 && rc.bottom == 712;
+  int uia_ok = 1;
+  if (uia) {
+    IUIAutomationElement* btn = uia_find_by_name(uia, child_side, L"Stop Loading");
+    uia_ok = btn != NULL;
+    if (btn) btn->lpVtbl->Release(btn);
+  }
+  const int all_ok = hidden_ok && still_hidden_ok && neg_before_ok && present_ok && shown_ok && uia_ok;
+  printf("{\"sidebarFlyoutPresentNow\":%s,\"hiddenOk\":%s,\"stillHiddenOk\":%s,\"negBeforeOk\":%s,\"presentOk\":%s,\"shownOk\":%s,\"uiaOk\":%s}\n",
+         all_ok ? "true" : "false",
+         hidden_ok ? "true" : "false",
+         still_hidden_ok ? "true" : "false",
+         neg_before_ok ? "true" : "false",
+         present_ok ? "true" : "false",
+         shown_ok ? "true" : "false",
+         uia_ok ? "true" : "false");
+  return all_ok;
+}
+
 static int capture_client_rgb(HWND hwnd, uint8_t** out_bits, int* out_w,
                               int* out_h, int* out_stride) {
   RECT rc = {0};
@@ -1203,6 +1249,16 @@ int main(int argc, char** argv) {
     return 1;
   }
 
+  int flyout_present_now_ok = check_sidebar_flyout_present_now(
+      child_side, sid_side, fn_push, fn_present_now, uia);
+  if (!flyout_present_now_ok) {
+    if (uia) {
+      uia->lpVtbl->Release(uia);
+    }
+    fprintf(stderr, "FAIL: sidebar hover-flyout hidden -> present_now -> show check failed\n");
+    return 1;
+  }
+
   // Park sidebar on HWND_MESSAGE before detach (exact zan_invar_view_win.cc order).
   ShowWindow(child_side, SW_HIDE);
   SetParent(child_side, HWND_MESSAGE);
@@ -1242,9 +1298,10 @@ int main(int argc, char** argv) {
            uia_side_ok &&
            uia_ov_invoke_ok &&
            reopen_cloak_ok &&
+           flyout_present_now_ok &&
            spinner_recovery_ok;
 
-  printf("{\"ok\":%s,\"dragW240\":%.1f,\"dragW320\":%.1f,\"tabsReadyOk\":%s,\"navReadyOk\":%s,\"activateCount\":%d,\"navCount\":%d,\"closeCount\":%d,\"lastNav\":%s,\"pureMsgLoop\":true,\"uiaSideOk\":%s,\"uiaOverlayInvokeOk\":%s,\"reopenCloakOk\":%s,\"spinnerRecoveryOk\":%s}\n",
+  printf("{\"ok\":%s,\"dragW240\":%.1f,\"dragW320\":%.1f,\"tabsReadyOk\":%s,\"navReadyOk\":%s,\"activateCount\":%d,\"navCount\":%d,\"closeCount\":%d,\"lastNav\":%s,\"pureMsgLoop\":true,\"uiaSideOk\":%s,\"uiaOverlayInvokeOk\":%s,\"reopenCloakOk\":%s,\"flyoutPresentNowOk\":%s,\"spinnerRecoveryOk\":%s}\n",
          ok ? "true" : "false", drag_w240, drag_w320,
          tabs_ready_ok ? "true" : "false", nav_ready_ok ? "true" : "false",
          g_activate_count, g_nav_count, g_close_count,
@@ -1252,6 +1309,7 @@ int main(int argc, char** argv) {
          uia_side_ok ? "true" : "false",
          uia_ov_invoke_ok ? "true" : "false",
          reopen_cloak_ok ? "true" : "false",
+         flyout_present_now_ok ? "true" : "false",
          spinner_recovery_ok ? "true" : "false");
   return ok ? 0 : 1;
 }

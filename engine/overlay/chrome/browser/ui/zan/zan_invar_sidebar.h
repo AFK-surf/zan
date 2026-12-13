@@ -103,9 +103,20 @@ void UnmountPeekRailViewPlatform(views::NativeViewHost* host, void* view);
 void FocusInvarNativeViewPlatform(views::NativeViewHost* host,
                                   void* native_view);
 #if BUILDFLAG(IS_WIN)
+struct WinFlyoutPresentProbeState {
+  bool host_drawn_and_non_empty = false;
+  bool parent_visible_and_not_iconic = false;
+  bool child_currently_visible = false;
+  bool hwnd_sync_in_flight = false;
+};
 void SetInvarPopupShortcutTarget(void* native_view, void* browser_hwnd);
 void NotifyMemberWindowRaisedPlatform(void* host_hwnd_ptr);
 void RaiseFlyoutAboveSiblingsPlatform(views::NativeViewHost* host);
+WinFlyoutPresentProbeState QueryWinFlyoutPresentStatePlatform(
+    views::NativeViewHost* host,
+    void* native_view);
+bool PrepareHiddenFlyoutChildHwndPlatform(views::NativeViewHost* host,
+                                          void* native_view);
 #endif
 
 // WebUI-free Chromium host controller for a single window's native GPU Pion +
@@ -352,9 +363,11 @@ class ZanInvarSidebar : public TabStripModelObserver,
   // are composed now; while opaque its corners are a hard window region.
   bool composited_corners_ = false;
   bool composed_ = false;
+  bool in_composed_ = false;
   bool attached_to_host_view_ = false;
   bool initial_snapshot_pushed_ = false;
 #if BUILDFLAG(IS_WIN)
+  bool in_flyout_present_now_ = false;
   bool legacy_snapshot_dirty_ = false;
 #endif
   int top_inset_ = 0;

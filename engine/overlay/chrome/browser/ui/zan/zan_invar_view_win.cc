@@ -814,6 +814,95 @@ void SyncInvarNativeViewBoundsPlatform(views::NativeViewHost* host,
                     flyout_active, /*force_raise=*/false, composited_corners);
 }
 
+WinFlyoutPresentProbeState QueryWinFlyoutPresentStatePlatform(
+    views::NativeViewHost* host,
+    void* native_view) {
+  WinFlyoutPresentProbeState state;
+  if (!host || !native_view) {
+    return state;
+  }
+  HWND child = static_cast<HWND>(native_view);
+  if (!IsWindow(child)) {
+    return state;
+  }
+  views::Widget* widget = host->GetWidget();
+  HWND parent = widget ? views::HWNDForWidget(widget) : nullptr;
+  if (!parent || GetParent(child) != parent) {
+    return state;
+  }
+  state.parent_visible_and_not_iconic =
+      IsWindowVisible(parent) != 0 && IsIconic(parent) == 0;
+  const gfx::Rect dip_bounds =
+      host->ConvertRectToWidget(host->GetLocalBounds());
+  state.host_drawn_and_non_empty = host->IsDrawn() && !dip_bounds.IsEmpty();
+  const auto& states = ChildHwndStates();
+  auto it = states.find(reinterpret_cast<uintptr_t>(child));
+  if (it != states.end() &&
+      it->second.parent_key == reinterpret_cast<uintptr_t>(parent)) {
+    state.hwnd_sync_in_flight = it->second.in_flight;
+    if (it->second.has_applied && it->second.applied.visible) {
+      state.child_currently_visible = true;
+    }
+  }
+  if (IsWindowVisible(child) != 0) {
+    state.child_currently_visible = true;
+  }
+  return state;
+}
+
+bool PrepareHiddenFlyoutChildHwndPlatform(views::NativeViewHost* host,
+                                          void* native_view) {
+  if (!host || !native_view) {
+    return false;
+  }
+  HWND child = static_cast<HWND>(native_view);
+  views::Widget* widget = host->GetWidget();
+  HWND parent = widget ? views::HWNDForWidget(widget) : nullptr;
+  if (!parent || !IsWindow(child) || GetParent(child) != parent) {
+    return false;
+  }
+  if (!IsWindowVisible(parent) || IsIconic(parent) || IsWindowVisible(child)) {
+    return false;
+  }
+  const auto& states = ChildHwndStates();
+  if (auto it = states.find(reinterpret_cast<uintptr_t>(child));
+      it != states.end() &&
+      it->second.parent_key == reinterpret_cast<uintptr_t>(parent) &&
+      (it->second.in_flight ||
+       (it->second.has_applied && it->second.applied.visible))) {
+    return false;
+  }
+  const gfx::Rect dip_bounds =
+      host->ConvertRectToWidget(host->GetLocalBounds());
+  if (!host->IsDrawn() || dip_bounds.IsEmpty()) {
+    return false;
+  }
+  auto* screen = display::win::GetScreenWin();
+  const gfx::Rect bounds = screen->DIPToClientRect(parent, dip_bounds);
+  ScaledPixelRect px{bounds.x(), bounds.y(), bounds.width(), bounds.height()};
+  RECT client;
+  if (GetClientRect(parent, &client)) {
+    const auto root = screen->DIPToClientRect(
+        parent, widget->GetRootView()->GetLocalBounds());
+    px.h += client.bottom - root.height();
+    if (base::i18n::IsRTL()) {
+      px.x += client.right - root.width();
+    }
+  }
+  if (px.w <= 0 || px.h <= 0) {
+    return false;
+  }
+  // Size and position the child HWND while still hidden (no SWP_SHOWWINDOW, no
+  // `st.in_flight` lock) so `zan_invar_present_now()` renders at the exact
+  // target flyout size before `PositionChildHwnd()` reveals and raises it.
+  if (!SetWindowPos(child, nullptr, px.x, px.y, px.w, px.h,
+                    SWP_NOACTIVATE | SWP_NOZORDER)) {
+    return false;
+  }
+  return IsWindow(child) != 0 && GetParent(child) == parent &&
+         IsWindowVisible(child) == 0;
+}
+
 bool MountPeekRailViewPlatform(views::NativeViewHost* host, void* view) {
   if (!AttachInvarNativeViewPlatform(host, view)) {
     return false;
