@@ -1,0 +1,177 @@
+// End-to-end warm keep-alive regression tests for Zan Settings in `build_overlay_view`:
+// - Lazy mount (Command Bar does not mount Settings) + zero-rebuild reuse across
+//   Settings -> Command Bar -> Settings and multi-cycle open/close.
+// - Full reopen rise/fade animation identical to first open.
+// - Direct reopen to `scope == "about"` lands flush on About on frame 1 (no 120ms slide) with no filter focus.
+// - Dynamic Profile/Space/DarkMode updates while dormant + inline sub-form cleanup on reopen.
+
+import "lg"
+import "ui"
+import "view"
+
+fn ka_snapshot(
+  open : Bool,
+  intent : String,
+  ov_scope : String,
+  seq : Int,
+  dark~ : Bool = false,
+  active_profile~ : String = "Default",
+) -> String {
+  let p0_act = active_profile == "Default"
+  let p1_act = active_profile == "Profile 1"
+  let active_space = if p0_act { "sp-work" } else { "sp-personal" }
+  "{\"windowId\":\"w-keepalive\",\"darkMode\":\{dark},\"activeProfileId\":\"\{active_profile}\",\"activeSpaceId\":\"\{active_space}\",\"activeTabId\":1,\"profiles\":[{\"id\":\"Default\",\"name\":\"Work\",\"active\":\{p0_act}},{\"id\":\"Profile 1\",\"name\":\"Personal\",\"active\":\{p1_act}}],\"spaces\":[{\"id\":\"sp-work\",\"name\":\"Work\",\"profileId\":\"Default\"},{\"id\":\"sp-personal\",\"name\":\"Personal\",\"profileId\":\"Profile 1\"}],\"favorites\":[{\"id\":\"fav-1\",\"title\":\"Docs\",\"url\":\"https://docs.example.com\"}],\"folders\":[{\"id\":\"fld-1\",\"name\":\"Research\",\"spaceId\":\"sp-work\",\"collapsed\":false}],\"tabs\":[{\"id\":1,\"title\":\"Docs\",\"url\":\"https://docs.example.com\",\"spaceId\":\"\{active_space}\"}],\"updateStatus\":{\"state\":\"up-to-date\",\"currentVersion\":\"0.4.4\"},\"overlay\":{\"open\":\{open},\"seq\":\{seq},\"intent\":\"\{intent}\",\"scope\":\"\{ov_scope}\",\"initialQuery\":\"\"}}"
+}
+
+fn ka_alive_nodes() -> Int {
+  match ui::view_tree() {
+    Some(tree) => tree.alive()
+    None => 0
+  }
+}
+
+fn ka_face_y(t : ui::Tester) -> Double {
+  let wash = shell_ui::shell_wash_strong(false)
+  for d in t.drawn() {
+    if d.ground == wash && d.h >= 28.0 && d.h <= 34.0 && d.w > 100.0 {
+      return d.y
+    }
+  }
+  -1.0
+}
+
+test "Zan Settings warm keep-alive: lazy mount before open, zero rebuild across Command Bar round-trip, full reopen motion, and flush direct About" {
+  with_zan_test_globals(fn() {
+    let calls : Array[String] = []
+    let holder : Array[SidebarStore] = []
+    let store = SidebarStore::new(19701, fn(m, p) {
+      calls.push(m + ":" + p)
+      if m == "overlayClose" && holder.length() > 0 {
+        holder[0].apply_snapshot(parse_snapshot_json(ka_snapshot(false, "settings", "all", 99)))
+      }
+    }, fn(_, _, _, _) { () })
+    holder.push(store)
+
+    let t = ui::Tester::tree(fn(root : view::View) -> Unit { build_overlay_view(root, store) }, w=1280.0, h=900.0, theme=lg::ui_theme)
+    t.draw()
+
+    // 1. Lazy mount: opening Command Bar first must NOT mount Settings.
+    let nodes_cold = ka_alive_nodes()
+    store.apply_snapshot(parse_snapshot_json(ka_snapshot(true, "command", "all", 1)))
+    t.run_for(200.0)
+    t.draw()
+    debug_assert(t.query(view::Role::Dialog, label="Settings") is None, "Command Bar must not mount Settings")
+    let nodes_cmdbar_cold = ka_alive_nodes()
+
+    // 2. Close Command Bar, then first open of Settings (General): mounts Settings once.
+    store.apply_snapshot(parse_snapshot_json(ka_snapshot(false, "command", "all", 1)))
+    t.run_for(300.0)
+    store.apply_snapshot(parse_snapshot_json(ka_snapshot(true, "settings", "all", 2)))
+    t.run_for(300.0)
+    t.draw()
+    debug_assert(t.query(view::Role::Dialog, label="Settings") is Some(_), "Settings must open")
+    let nodes_settings_1 = ka_alive_nodes()
+    debug_assert(nodes_settings_1 > nodes_cold + 40, "First open must mount Settings subtree (\{nodes_cold} -> \{nodes_settings_1})")
+    let general_face_y = mo_face_y(t)
+    debug_assert(general_face_y >= 0.0, "Selected face must be drawn on General")
+
+    // 3. Switch Settings -> Command Bar: Settings sleeps warm without blocking Command Bar focus/typing/Escape.
+    store.apply_snapshot(parse_snapshot_json(ka_snapshot(true, "command", "all", 3)))
+    t.run_for(300.0)
+    t.draw()
+    debug_assert(t.query(view::Role::Dialog, label="Settings") is None, "Settings must be hidden while Command Bar is open")
+    debug_assert(ka_alive_nodes() > nodes_cmdbar_cold, "Settings subtree stays warm in tree while dormant")
+    t.type_text("tabs")
+    t.draw()
+    debug_assert(t.get(view::Role::TextField, label="Command Bar Search").value == "tabs", "Command Bar must receive typing cleanly while Settings is dormant")
+
+    // 4. Reopen Settings #2 (General): node count unchanged, full reopen rise/fade plays, filter focused, Apple UI green.
+    store.apply_snapshot(parse_snapshot_json(ka_snapshot(true, "settings", "all", 4)))
+    let mids : Array[Double] = []
+    for _ in 0..<20 {
+      t.frame(ms=16.0)
+      let m = mo_shell_mid(t)
+      if m >= 0.0 {
+        mids.push(m)
+      }
+    }
+    debug_assert(mids.length() >= 16, "Reopen #2 must draw every opening frame (\{mids.length()})")
+    debug_assert(mids[0] > mids[mids.length() - 1] + 4.0, "Reopen #2 must play full SK_OPEN_LIFT rise (\{mids[0]} -> \{mids[mids.length() - 1]})")
+    t.run_for(200.0)
+    t.draw()
+    let nodes_settings_2 = ka_alive_nodes()
+    debug_assert(nodes_settings_2 <= nodes_settings_1, "Reopen #2 must not leak nodes (\{nodes_settings_2} vs \{nodes_settings_1})")
+    let foc_lbl = match t.focused() {
+      Some(n) => n.role.to_string() + ":" + n.label
+      None => "None"
+    }
+    debug_assert(t.get(view::Role::TextField, label="Filter Settings").focused, "Reopen #2 at scope=all must focus filter field (focused=\{foc_lbl})")
+    lg::assert_apple_ui(t, label="zan-settings-keepalive-reopen-general")
+
+    // Close and reopen Settings #3 (General) to assert exact steady-state node count.
+    store.apply_snapshot(parse_snapshot_json(ka_snapshot(false, "settings", "all", 4)))
+    t.run_for(300.0)
+    store.apply_snapshot(parse_snapshot_json(ka_snapshot(true, "settings", "all", 5)))
+    t.run_for(300.0)
+    t.draw()
+    debug_assert(ka_alive_nodes() == nodes_settings_2, "Reopen #3 must keep node count identical (\{ka_alive_nodes()} vs \{nodes_settings_2})")
+
+    // 5. Close via Escape -> Reopen #4 directly to `scope == "about"`:
+    //    Frame 1 must land flush on About row (72pt below General, no 120ms slide) and leave filter unfocused.
+    calls.clear()
+    t.key(ui::key_escape)
+    t.run_for(300.0)
+    t.draw()
+    debug_assert(calls.contains("overlayClose:{}"), "Escape must emit overlayClose")
+    debug_assert(t.query(view::Role::Dialog, label="Settings") is None, "Settings must be dormant after Escape close")
+
+    store.apply_snapshot(parse_snapshot_json(ka_snapshot(true, "settings", "about", 6)))
+    t.frame(ms=16.0)
+    let about_face_frame1 = ka_face_y(t)
+    debug_assert(
+      (about_face_frame1 - (general_face_y + 72.0)).abs() <= 16.0,
+      "Direct reopen to About must land flush on About on frame 1 (got \{about_face_frame1}, expected ~\{general_face_y + 72.0})",
+    )
+    t.run_for(300.0)
+    t.draw()
+    let about_face_rest = mo_face_y(t)
+    debug_assert((about_face_rest - (general_face_y + 72.0)).abs() <= 1.0, "About selected face rests 72pt below General")
+    debug_assert(!t.get(view::Role::TextField, label="Filter Settings").focused, "Direct reopen to About must not focus filter field")
+    let (_, _, aw, ah) = t.ime_rect()
+    debug_assert(aw == 0.0 && ah == 0.0, "Direct reopen to About must not expose IME caret (got \{aw}x\{ah})")
+    lg::assert_apple_ui(t, label="zan-settings-keepalive-reopen-about")
+
+    t.dispose()
+  })
+}
+
+test "Zan Settings warm keep-alive: switching Profile & DarkMode while dormant clears inline sub-forms and syncs live data" {
+  with_zan_test_globals(fn() {
+    let store = SidebarStore::new(19702, fn(_, _) { () }, fn(_, _, _, _) { () })
+    let t = ui::Tester::tree(fn(root : view::View) -> Unit { build_overlay_view(root, store) }, w=1280.0, h=900.0, theme=lg::ui_theme)
+    t.draw()
+
+    // Open Settings on Default profile (Light), open inline Rename Profile sub-form.
+    store.apply_snapshot(parse_snapshot_json(ka_snapshot(true, "settings", "all", 1, dark=false, active_profile="Default")))
+    t.run_for(300.0)
+    t.draw()
+    store.rename_profile_id.set("Default")
+    store.rename_profile_field.set("DraftName")
+    t.draw()
+    debug_assert(store.rename_profile_id.get() == "Default", "Inline rename sub-form should be active")
+
+    // Close Settings, switch to Profile 1 + DarkMode, reopen Settings.
+    store.apply_snapshot(parse_snapshot_json(ka_snapshot(false, "settings", "all", 1, dark=false, active_profile="Default")))
+    t.run_for(300.0)
+    store.apply_snapshot(parse_snapshot_json(ka_snapshot(true, "settings", "all", 2, dark=true, active_profile="Profile 1")))
+    t.run_for(300.0)
+    t.draw()
+
+    debug_assert(store.rename_profile_id.get() == "", "Reopening after profile switch must clear inline rename sub-form")
+    debug_assert(store.active_profile_id.get() == "Profile 1", "Active profile must reflect Profile 1")
+    debug_assert(t.contrast_faults().length() == 0, "Dark mode after warm reopen must have 0 contrast faults")
+    lg::assert_apple_ui(t, label="zan-settings-keepalive-profile-dark")
+
+    t.dispose()
+  })
+}
