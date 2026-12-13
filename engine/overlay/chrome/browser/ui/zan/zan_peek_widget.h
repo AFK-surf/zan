@@ -14,11 +14,8 @@
 #include "base/timer/timer.h"
 #include "base/values.h"
 #include "content/public/browser/web_contents_delegate.h"
-#include "third_party/skia/include/core/SkBitmap.h"
 #include "ui/gfx/geometry/point.h"
 #include "ui/gfx/geometry/rect.h"
-#include "ui/gfx/geometry/rect_f.h"
-#include "ui/gfx/image/image_skia.h"
 #include "ui/views/controls/webview/unhandled_keyboard_event_handler.h"
 #include "ui/views/widget/widget.h"
 #include "ui/views/widget/widget_observer.h"
@@ -192,16 +189,9 @@ class ZanPeekWidget : public content::WebContentsDelegate,
   // page): a new open generation, shown and focused, opening if it is new.
   void DidOpen(bool was_shown, std::optional<gfx::Point> anchor_in_screen);
   // A Peek shown anew opens: the page takes no input till it lands (when its
-  // card reaches its place, or by a deadline of its own). The card grows out
-  // of the clicked element (found, and pictured, first), else the point.
+  // card reaches its place, or by a deadline of its own). Starts immediately
+  // (0 ms wait) with a uniform scale + fade biased toward `anchor_in_screen`.
   void BeginOpening(std::optional<gfx::Point> anchor_in_screen);
-  void CollectOrigin(uint64_t generation,
-                     std::optional<gfx::Point> anchor_in_screen,
-                     const std::vector<content::WebContents*>& panes);
-  void OnPaneCaptured(uint64_t generation, SkBitmap picture, float scale);
-  void OnElementFound(uint64_t generation,
-                      std::optional<gfx::RectF> rect_in_pane);
-  void StartOpeningArc(uint64_t generation);
   void OnLandingDeadline(uint64_t generation);
   // Lands the opening with `generation`; once, and only that opening: the
   // page takes input and focus.
@@ -286,8 +276,6 @@ class ZanPeekWidget : public content::WebContentsDelegate,
   std::unique_ptr<Opening> opening_;
   uint64_t landing_generation_ = 0;
   base::OneShotTimer landing_deadline_;
-  // How long the opening waits for the clicked element and its picture.
-  base::OneShotTimer opening_deadline_;
   std::unique_ptr<Afterglow> afterglow_;
   uint64_t afterglow_generation_ = 0;
   base::OneShotTimer afterglow_deadline_;

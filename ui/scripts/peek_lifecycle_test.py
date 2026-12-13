@@ -90,10 +90,14 @@ struct OneShotTimer {
 };
 }  // namespace base
 namespace gfx {
-struct Point { int x_ = 0, y_ = 0; int x() const { return x_; } int y() const { return y_; } };
+struct Vector2d { int x = 0, y = 0; };
+struct Point {
+  int x_ = 0, y_ = 0;
+  int x() const { return x_; }
+  int y() const { return y_; }
+  Point operator-(const Vector2d& v) const { return {x_ - v.x, y_ - v.y}; }
+};
 struct Size { int w = 0, h = 0; };
-struct SizeF {};
-struct PointF { float x = 0, y = 0; explicit PointF(const Point& p) : x(p.x_), y(p.y_) {} };
 struct Rect {
   int x_ = 0, y_ = 0, w_ = 0, h_ = 0;
   Rect() = default;
@@ -102,55 +106,11 @@ struct Rect {
   int x() const { return x_; } int y() const { return y_; } int width() const { return w_; }
   int height() const { return h_; }
   Size size() const { return {w_, h_}; }
+  Vector2d OffsetFromOrigin() const { return {x_, y_}; }
   bool IsEmpty() const { return w_ <= 0 || h_ <= 0; }
-  void Offset(int dx, int dy) { x_ += dx; y_ += dy; }
-  void Intersect(const Rect& o) {
-    const int l = std::max(x_, o.x_), t = std::max(y_, o.y_);
-    const int r = std::min(x_ + w_, o.x_ + o.w_), b = std::min(y_ + h_, o.y_ + o.h_);
-    *this = r > l && b > t ? Rect(l, t, r - l, b - t) : Rect();
-  }
 };
-struct RectF {
-  float x_ = 0, y_ = 0, w_ = 0, h_ = 0;
-  RectF() = default;
-  RectF(float x, float y, float w, float h) : x_(x), y_(y), w_(w), h_(h) {}
-  RectF(const PointF& p, const SizeF&) : x_(p.x), y_(p.y) {}
-  explicit RectF(const Rect& r) : x_(r.x_), y_(r.y_), w_(r.w_), h_(r.h_) {}
-  float x() const { return x_; } float y() const { return y_; }
-  bool IsEmpty() const { return w_ <= 0 || h_ <= 0; }
-  void Intersect(const RectF& o) {
-    const float l = std::max(x_, o.x_), t = std::max(y_, o.y_);
-    const float r = std::min(x_ + w_, o.x_ + o.w_), b = std::min(y_ + h_, o.y_ + o.h_);
-    *this = r > l && b > t ? RectF(l, t, r - l, b - t) : RectF();
-  }
-};
-inline Rect ToEnclosingRect(const RectF& r) {
-  const int l = int(std::floor(r.x_)), t = int(std::floor(r.y_));
-  return Rect(l, t, int(std::ceil(r.x_ + r.w_)) - l, int(std::ceil(r.y_ + r.h_)) - t);
-}
-struct ImageSkia { bool null = true; bool isNull() const { return null; } };
 struct Animation { static bool PrefersReducedMotion() { return g_reduced; } };
 }  // namespace gfx
-struct SkBitmap { bool pixels = false; void reset() { pixels = false; } };
-static gfx::Rect g_subset;
-static int g_subsets = 0;
-static gfx::ImageSkia CopySubset(const SkBitmap&, float, const gfx::Rect& dip) {
-  ++g_subsets;
-  g_subset = dip;
-  return gfx::ImageSkia{dip.IsEmpty()};
-}
-namespace base {
-struct Value {
-  enum Kind { kNone, kList, kDouble, kInt } kind = kNone;
-  double d = 0;
-  std::vector<Value> list;
-  bool is_list() const { return kind == kList; }
-  const std::vector<Value>& GetList() const { return list; }
-  bool is_double() const { return kind == kDouble; }
-  bool is_int() const { return kind == kInt; }
-  double GetDouble() const { return d; }
-};
-}  // namespace base
 namespace ui { struct Layer; }
 namespace content {
 struct WebContents {
@@ -183,20 +143,28 @@ struct Widget {
   bool visible = true;
   bool closed = false;
   bool has_compositor = true;
+  float opacity = 1.0f;
+  gfx::Rect bounds{100, 50, 1000, 700};
   bool IsVisible() const { return visible; }
   bool IsClosed() const { return closed; }
   void* GetCompositor() const { return has_compositor ? const_cast<Widget*>(this) : nullptr; }
   View* GetRootView() { return nullptr; }
   gfx::Rect GetClientAreaBoundsInScreen() const { return gfx::Rect(0, 0, 0, 700); }
+  gfx::Rect GetWindowBoundsInScreen() const { return bounds; }
+  void SetOpacity(float o) { opacity = o; g_log.push_back("opacity0 " + name); }
   void Hide() {
     if (g_destroying) ++g_hidden_while_destroying;
     visible = false;
+    g_log.push_back("hide " + name);
   }
 };
 struct WebView {
   content::WebContents* shown = nullptr;
   int focus_requests = 0;
-  void SetWebContents(content::WebContents* c) { shown = c; }
+  void SetWebContents(content::WebContents* c) {
+    shown = c;
+    if (!c) g_log.push_back("detach_wc");
+  }
   void RequestFocus() { ++focus_requests; }
 };
 }  // namespace views
@@ -215,9 +183,11 @@ struct ZanPeekRootView {
   int settled = 0;
   std::function<void()> landed_cb;  // as EnsureWidget binds callbacks.landed
   views::WebView view;
-  std::optional<gfx::RectF> arc_from;
-  bool arc_preview = false;
-  void StartArc(const gfx::RectF& origin, gfx::ImageSkia preview) { arc_from = origin; arc_preview = !preview.isNull(); }
+  int arc_starts = 0;
+  int rail_hides = 0;
+  std::optional<gfx::Point> arc_anchor;
+  void StartArc(std::optional<gfx::Point> anchor) { ++arc_starts; arc_anchor = anchor; }
+  void HideRail() { ++rail_hides; g_log.push_back("hide_rail " + name); }
   void ReleaseLayers() { ++released; moves = false; g_log.push_back("release " + name); }
   void ClearCloseConfirmation() { ++confirmations_cleared; }
   void SetCanProcessEventsWithinSubtree(bool can) { takes_events = can; }
@@ -249,7 +219,6 @@ class ZanPeekWidget {
   enum class CloseKind { kMoving, kAtOnce, kTornDown };
   void EndMotionsBeforeOpen(bool shown);
   void DidOpen(bool was_shown, std::optional<gfx::Point> anchor_in_screen);
-  void StartOpeningArc(uint64_t generation);
   void BeginOpening(std::optional<gfx::Point> anchor_in_screen);
   void OnLandingDeadline(uint64_t generation);
   void OnLanded(uint64_t generation);
@@ -274,7 +243,6 @@ class ZanPeekWidget {
   std::unique_ptr<Opening> opening_;
   uint64_t landing_generation_ = 0;
   base::OneShotTimer landing_deadline_;
-  base::OneShotTimer opening_deadline_;
   std::unique_ptr<int> afterglow_;
   uint64_t afterglow_generation_ = 0;
   base::OneShotTimer afterglow_deadline_;
@@ -289,7 +257,6 @@ class ZanPeekWidget {
   int posted_deletes = 0;
   int shown_and_focused = 0;
   int dialog_cancels = 0;
-  int collects = 0;
   std::function<void()> on_cancel_dialogs;
   std::function<void()> on_notify;
   std::function<void()> on_show;
@@ -297,7 +264,6 @@ class ZanPeekWidget {
   struct { int GetWeakPtr() { return 0; } } weak_factory_;
   views::Widget* GetBrowserWidget() const { return nullptr; }
   std::vector<content::WebContents*> GetVisiblePanes() const { return {}; }
-  void CollectOrigin(uint64_t, std::optional<gfx::Point>, const std::vector<content::WebContents*>&) { ++collects; }
   void ShowAndFocus() {
     ++shown_and_focused;
     if (on_show) {
@@ -363,8 +329,8 @@ int main() {
     ZanPeekWidget p; ZanPeekRootView root;
     content::WebContents* page = Open(p, root, "A");
     Check(p.open_generation_ == 1 && p.landing_generation_ == 1 && !p.opening_ && page->ignoring() == 0 &&
-          !p.landing_deadline_.started && page->focused && root.view.focus_requests == 1 && p.collects == 0,
-          "landed at once, input and focus back, nothing collected");
+          !p.landing_deadline_.started && page->focused && root.view.focus_requests == 1 && root.arc_starts == 0,
+          "landed at once, input and focus back, arc not started");
     p.OnLanded(1);
     p.OnLanded(0);
     Check(page->ignoring() == 0 && root.view.focus_requests == 1, "a second or stale landing does nothing");
@@ -373,8 +339,9 @@ int main() {
 
     ZanPeekWidget q; ZanPeekRootView r;
     content::WebContents* page_q = Open(q, r, "Q", /*moves=*/true);
-    Check(q.opening_ && page_q->ignoring() == 1 && q.landing_deadline_.started && q.collects == 1 && !page_q->focused,
-          "moving: the page locked till it lands, the clicked element collected");
+    Check(q.opening_ && page_q->ignoring() == 1 && q.landing_deadline_.started && r.arc_starts == 1 &&
+          r.arc_anchor && r.arc_anchor->x() == -90 && r.arc_anchor->y() == -40 && !page_q->focused,
+          "moving: 0ms immediate StartArc with widget-local anchor, page locked till it lands");
     q.OnLandingDeadline(q.landing_generation_ - 1);
     Check(q.opening_ && r.settled == 0, "a stale deadline does nothing");
     q.OnLandingDeadline(q.landing_generation_);
@@ -400,11 +367,16 @@ int main() {
           root.confirmations_cleared == 1 && widget->IsVisible(), "the page shown, muted, locked; the root inert");
     p.FinishClosing(p.closing_generation_ - 1);
     Check(p.closing_ != nullptr, "a stale end does nothing");
+    g_log.clear();
     p.FinishClosing(p.closing_generation_);  // its motion ended (posted)
     Check(!p.closing_ && root.released == 1 && root.view.shown == nullptr && !widget->IsVisible() &&
+          widget->opacity == 0.0f && root.rail_hides == 1 &&
           p.pending_widgets_.size() == 1 && p.pending_contents_.size() == 1 && page->ignoring() == 0 &&
           !p.closing_deadline_.started && p.posted_deletes == 1 && p.dialog_cancels == 1,
-          "ended: layers back, widget hidden and queued, page queued unlocked");
+          "ended: rail+widget hidden at opacity 0, layers back, widget and page queued unlocked");
+    Check(g_log.size() == 5 && g_log[0] == "hide_rail A" && g_log[1] == "opacity0 A" &&
+          g_log[2] == "hide A" && g_log[3] == "release A" && g_log[4] == "detach_wc",
+          "FinishClosing hides rail and widget at opacity 0 BEFORE releasing layers and detaching WebContents");
     Check(!p.Close(), "nothing more to close");
   }
   {  // 3. Close() again from a dialog callback
@@ -487,7 +459,11 @@ int main() {
     const uint64_t a_close = p.closing_generation_;
     Check(p.closing_ != nullptr, "A moving back");
     content::WebContents* page_b = Open(p, b, "B");
-    Check(g_log.size() == 3 && g_log[1] == "release A" && g_log[2] == "open B" && !p.closing_,
+    auto idx = [](const std::string& s) -> int {
+      for (size_t i = 0; i < g_log.size(); ++i) if (g_log[i] == s) return int(i);
+      return -1;
+    };
+    Check(idx("release A") >= 0 && idx("open B") >= 0 && idx("release A") < idx("open B") && !p.closing_,
           "A's layers back (its motion cut short) before B opens");
     p.FinishClosing(a_close);
     p.OnLanded(1);
@@ -499,7 +475,7 @@ int main() {
     ZanPeekWidget p; ZanPeekRootView root;
     Open(p, root, "A", /*moves=*/true);
     std::unique_ptr<content::WebContents> adopted = p.TakeContents();  // Open as Tab / Split View
-    Check(adopted->ignoring() == 0 && !p.opening_ && !p.landing_deadline_.started && !p.opening_deadline_.started,
+    Check(adopted->ignoring() == 0 && !p.opening_ && !p.landing_deadline_.started,
           "its input back as it is handed over, before the tab shows");
     Check(p.Close(), "closes");
     Check(!p.closing_ && p.pending_widgets_.size() == 1 && !p.pending_widgets_[0]->IsVisible() &&
@@ -573,42 +549,6 @@ int main() {
     p.afterglow_ = std::make_unique<int>(2);
     Open(p, root, "A");
     Check(p.afterglow_ && p.afterglow_generation_ == 1, "an in-place open leaves it");
-  }
-  {  // 12. where the card grows from: the element in its page only, else the point, else the middle
-    auto list = [](std::vector<double> v) {
-      base::Value l;
-      l.kind = base::Value::kList;
-      for (double d : v) { base::Value x; x.kind = base::Value::kDouble; x.d = d; l.list.push_back(x); }
-      return l;
-    };
-    Check(RectFromScript(list({1, 2, 3, 4})).has_value(), "a rect");
-    Check(!RectFromScript(list({NAN, 2, 3, 4})) && !RectFromScript(list({1, INFINITY, 3, 4})) &&
-          !RectFromScript(list({1, 2, -INFINITY, 4})) && !RectFromScript(list({1, 2, 3, NAN})) &&
-          !RectFromScript(list({1e9, 2, 3, 4})) && !RectFromScript(list({1, 2, 0, 4})) &&
-          !RectFromScript(list({1, 2, 3})) && !RectFromScript(base::Value()),
-          "nothing not finite, huge, empty or malformed");
-    ZanPeekWidget p; ZanPeekRootView root;
-    Open(p, root, "A", /*moves=*/true);
-    const uint64_t gen = p.opening_->generation;
-    p.opening_->anchor = gfx::Point{40, 50};
-    p.opening_->pane = gfx::Rect(100, 100, 300, 200);
-    p.opening_->element = gfx::RectF(380, 250, 100, 100);  // partly outside its page
-    p.opening_->picture.pixels = true;
-    p.opening_->picture_scale = 2;
-    p.StartOpeningArc(gen);
-    Check(root.arc_from && root.arc_from->x() == 380 && root.arc_from->w_ == 20 && root.arc_from->h_ == 50 &&
-          g_subset.x() == 280 && g_subset.y() == 150 && g_subset.width() == 20 && g_subset.height() == 50 &&
-          !p.opening_->picture.pixels, "clipped to its page, the picture's part copied, the whole page let go");
-    ZanPeekWidget q; ZanPeekRootView r;
-    Open(q, r, "B", /*moves=*/true);
-    q.opening_->anchor = gfx::Point{40, 50};
-    q.opening_->pane = gfx::Rect(100, 100, 300, 200);
-    q.opening_->element = gfx::RectF(900, 900, 10, 10);  // outside its page
-    const int subsets = g_subsets;
-    q.StartOpeningArc(q.opening_->generation);
-    Check(r.arc_from && r.arc_from->x() == 40 && r.arc_from->y_ == 50 && g_subsets == subsets && !r.arc_preview,
-          "outside its page: from the point, no picture");
-    q.StartOpeningArc(q.opening_->generation - 1);
   }
   {  // the mock's lock holds its page weakly
     auto page = std::make_unique<content::WebContents>();
@@ -837,7 +777,7 @@ int main() {
     m->BeginOpen(&c, false);
     Check(!m->BeginClose(&c), "before the arc: a close cannot move (nothing shown)");
     Check(c.obs.size() == 1 && run.landed == 0, "awaiting the arc, stepping");
-    m->StartArc(&c, pm::Rect{100, 100, 0, 0}, false);
+    m->StartArc(&c, pm::Rect{100, 100, 736, 644});
     for (double t = 0; t <= 2000; t += 16) c.Frame(t);
     Check(run.landed == 1 && c.obs.empty(), "landed once, settled, stepping no more");
     Check(std::abs(page.t.s - pm::kBackgroundScale) < 1e-6, "the page behind shrunk at rest");
@@ -855,7 +795,7 @@ int main() {
       auto m = Make(run, {});
       g_now = 0;
       m->BeginOpen(&c, false);
-      if (phase >= 1) m->StartArc(&c, pm::Rect{100, 100, 10, 10}, false);
+      if (phase >= 1) m->StartArc(&c, pm::Rect{100, 100, 736, 644});
       if (phase == 2) {
         for (double t = 0; t <= 2000; t += 16) c.Frame(t);
         m->BeginClose(&c);
@@ -872,7 +812,7 @@ int main() {
     auto m = Make(run, {});
     g_now = 0;
     m->BeginOpen(&c, false);
-    m->StartArc(&c, pm::Rect{100, 100, 10, 10}, false);
+    m->StartArc(&c, pm::Rect{100, 100, 736, 644});
     for (double t = 0; t <= 2000; t += 16) c.Frame(t);
     m->BeginClose(&c);
     m->Resize(&c, pm::Rect{0, 0, 800, 600}, 700);
@@ -892,7 +832,7 @@ int main() {
       g_now = 0;
       m->BeginOpen(&c, reduced);
       if (m) {
-        m->StartArc(&c, pm::Rect{100, 100, 10, 10}, false);
+        m->StartArc(&c, pm::Rect{100, 100, 736, 644});
         for (double t = 0; t <= 2000 && m; t += 16) c.Frame(t);
       }
       Check(!m && landed == 1 && c.obs.empty() && page.t.s == 1 && page.o == 1,
@@ -907,7 +847,7 @@ int main() {
     m = std::make_unique<PeekMotion>(pm::Rect{0, 0, 1000, 700}, 800, 56, std::vector<ui::Layer*>{}, true, cb);
     g_now = 0;
     m->BeginOpen(&c, false);
-    m->StartArc(&c, pm::Rect{100, 100, 10, 10}, false);
+    m->StartArc(&c, pm::Rect{100, 100, 736, 644});
     for (double t = 0; t <= 2000; t += 16) c.Frame(t);
     m->BeginClose(&c);
     for (double t = 2000; t <= 4000 && m; t += 16) c.Frame(t);
@@ -997,10 +937,8 @@ def main() -> int:
         LIFE
         + take("struct ZanPeekWidget::Opening {", "\n};\n")
         + take("struct ZanPeekWidget::Closing {", "\n};\n")
-        + take("std::optional<gfx::RectF> RectFromScript(const base::Value& value) {")
         + take("void ZanPeekWidget::EndMotionsBeforeOpen(bool shown) {")
         + take("void ZanPeekWidget::DidOpen(bool was_shown,")
-        + take("void ZanPeekWidget::StartOpeningArc(uint64_t generation) {")
         + take("void ZanPeekWidget::BeginOpening(")
         + take("void ZanPeekWidget::OnLandingDeadline(uint64_t generation) {")
         + take("void ZanPeekWidget::OnLanded(uint64_t generation) {")
