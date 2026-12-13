@@ -3617,6 +3617,30 @@ void ZanInvarSidebar::HandleInvokeJson(uint64_t req_id,
     return;
   }
 
+  if (method == "pairSplitTabs") {
+    HandlePairSplitTabs(model, params, reply_surface_id, req_id);
+    return;
+  }
+
+  if (method == "unsplitTab") {
+    HandleUnsplitTab(model, params, reply_surface_id, req_id);
+    return;
+  }
+
+  if (method == "moveTab" && params.Find("unsplit") != nullptr) {
+    const base::Value* unsplit_val = params.Find("unsplit");
+    if (!unsplit_val->is_none()) {
+      if (!unsplit_val->is_bool()) {
+        Reply(reply_surface_id, req_id, false, base::Value("invalid_move"));
+        return;
+      }
+      if (unsplit_val->GetBool()) {
+        HandleUnsplitTab(model, params, reply_surface_id, req_id);
+        return;
+      }
+    }
+  }
+
   if (method == "moveTab") {
     auto id = params.FindInt("id");
     auto idx = id ? FindTabIndexById(model, *id) : std::nullopt;
@@ -6142,6 +6166,543 @@ class ZanTabBatchStripWatch : public TabStripModelObserver {
   }
   bool gone = false;
 };
+
+class ZanSnapshotBatchGuard {
+ public:
+  explicit ZanSnapshotBatchGuard(base::WeakPtr<ZanInvarSidebar> weak)
+      : weak_(std::move(weak)) {
+    if (weak_) {
+      weak_->snapshot_batch_.Begin();
+    }
+  }
+  ZanSnapshotBatchGuard(const ZanSnapshotBatchGuard&) = delete;
+  ZanSnapshotBatchGuard& operator=(const ZanSnapshotBatchGuard&) = delete;
+
+  void RequestForcePush() { force_push_ = true; }
+
+  void Finish() {
+    if (finished_) {
+      return;
+    }
+    finished_ = true;
+    if (!weak_) {
+      return;
+    }
+    const bool due = weak_->snapshot_batch_.End();
+    if (due || weak_->snapshot_coalesce_timer_.IsRunning() || force_push_) {
+      weak_->PushSnapshot();
+    }
+  }
+
+  ~ZanSnapshotBatchGuard() { Finish(); }
+
+ private:
+  base::WeakPtr<ZanInvarSidebar> weak_;
+  bool force_push_ = false;
+  bool finished_ = false;
+};
+
+zan::SplitDragTabState ZanInvarSidebar::ReadSplitDragTabState(
+    TabStripModel* model,
+    const std::string& pid,
+    int tab_id) const {
+  zan::SplitDragTabState state;
+  state.id = tab_id;
+  if (!model || tab_id <= 0) {
+    return state;
+  }
+  const std::optional<int> idx = FindTabIndexById(model, tab_id);
+  if (!idx || *idx < 0 || *idx >= model->count()) {
+    return state;
+  }
+  content::WebContents* wc = model->GetWebContentsAt(*idx);
+  if (!wc) {
+    return state;
+  }
+  state.exists = true;
+  state.index = *idx;
+  state.is_placeholder = IsEmptyPlaceholderTab(wc);
+  state.is_essential = IsTabBoundToEssential(pid, tab_id);
+  state.pinned = model->IsTabPinned(*idx);
+  if (const auto split = model->GetSplitForTab(*idx); split.has_value()) {
+    state.split_id = split->ToString();
+  }
+  state.space_id = active_space_id_;
+  if (const auto p_it = tab_placements_by_profile_.find(pid);
+      p_it != tab_placements_by_profile_.end()) {
+    if (const auto t_it = p_it->second.find(tab_id);
+        t_it != p_it->second.end()) {
+      if (!t_it->second.space_id.empty()) {
+        state.space_id = t_it->second.space_id;
+      }
+      state.folder_id = t_it->second.folder_id;
+    }
+  }
+  return state;
+}
+
+void ZanInvarSidebar::HandlePairSplitTabs(TabStripModel* model,
+                                          const base::DictValue& params,
+                                          int32_t reply_surface_id,
+                                          uint64_t req_id) {
+  zan::SplitDragSide side = zan::SplitDragSide::kRight;
+  if (const base::Value* side_val = params.Find("side");
+      side_val && !side_val->is_none()) {
+    if (!side_val->is_string()) {
+      Reply(reply_surface_id, req_id, false, base::Value("invalid_side"));
+      return;
+    }
+    const auto parsed = zan::ParseSplitDragSide(side_val->GetString());
+    if (!parsed) {
+      Reply(reply_surface_id, req_id, false, base::Value("invalid_side"));
+      return;
+    }
+    side = *parsed;
+  }
+
+  const auto source_id = params.FindInt("sourceId");
+  const auto target_id = params.FindInt("targetId");
+  if (!source_id || !target_id) {
+    Reply(reply_surface_id, req_id, false, base::Value("tab_not_found"));
+    return;
+  }
+
+  const std::string pid = GetActiveProfileId();
+  const zan::SplitDragTabState source_state =
+      ReadSplitDragTabState(model, pid, *source_id);
+  const zan::SplitDragTabState target_state =
+      ReadSplitDragTabState(model, pid, *target_id);
+  const zan::SplitDragPairPlan plan =
+      zan::PlanSplitDragPair(source_state, target_state, side);
+  if (plan.action == zan::SplitDragPairAction::kReject) {
+    if (plan.show_limit_toast) {
+      ShowToastIfActive(FormatSplitLimitToast());
+    }
+    Reply(reply_surface_id, req_id, false, base::Value(plan.error));
+    return;
+  }
+  if (plan.action == zan::SplitDragPairAction::kNoOp) {
+    Reply(reply_surface_id, req_id, true, base::Value(true));
+    return;
+  }
+
+  if (plan.action == zan::SplitDragPairAction::kPair) {
+    if (plan.align_placement) {
+      BrowserWindowInterface* active = GetActiveBrowser();
+      Profile* prof = active ? active->GetProfile() : nullptr;
+      if (std::string err; !ProfileStoreWritable(prof, pid, &err)) {
+        Reply(reply_surface_id, req_id, false, base::Value(err));
+        return;
+      }
+    }
+    if (!plan.target_folder_id.empty()) {
+      content::WebContents* src_wc = model->GetWebContentsAt(source_state.index);
+      const std::string src_url =
+          src_wc ? src_wc->GetVisibleURL().spec() : std::string();
+      if (IsBlankOrInternalNewTab(src_url)) {
+        Reply(reply_surface_id, req_id, false, base::Value("invalid_url"));
+        return;
+      }
+    }
+  }
+
+  auto weak = weak_factory_.GetWeakPtr();
+  ZanTabBatchStripWatch strip(model);
+  auto alive = [&]() -> bool {
+    if (!weak || strip.gone) {
+      return false;
+    }
+    BrowserWindowInterface* now = GetActiveBrowser();
+    return now && now->GetTabStripModel() == model;
+  };
+
+  ZanSnapshotBatchGuard guard(weak);
+  if (plan.action == zan::SplitDragPairAction::kSwap) {
+    if (const auto src_idx = FindTabIndexById(model, *source_id)) {
+      if (const auto split = model->GetSplitForTab(*src_idx);
+          split.has_value()) {
+        model->ReverseTabsInSplit(*split);
+        if (!weak) {
+          return;
+        }
+      }
+    }
+    guard.RequestForcePush();
+    guard.Finish();
+    if (!weak) {
+      return;
+    }
+    Reply(reply_surface_id, req_id, true, base::Value(true));
+    return;
+  }
+
+  if (plan.align_pinned) {
+    if (const auto src_idx = FindTabIndexById(model, *source_id)) {
+      model->SetTabPinned(*src_idx, plan.target_pinned);
+      if (!weak) {
+        return;
+      }
+      if (!alive()) {
+        guard.Finish();
+        if (!weak) {
+          return;
+        }
+        Reply(reply_surface_id, req_id, false, base::Value("cannot_split"));
+        return;
+      }
+    }
+  }
+
+  if (plan.align_placement) {
+    if (const auto src_idx = FindTabIndexById(model, *source_id)) {
+      if (content::WebContents* src_wc = model->GetWebContentsAt(*src_idx)) {
+        PlaceTabInFolder(pid, *source_id, src_wc, plan.target_space_id,
+                         plan.target_folder_id);
+        if (!weak) {
+          return;
+        }
+        if (!alive()) {
+          guard.Finish();
+          if (!weak) {
+            return;
+          }
+          Reply(reply_surface_id, req_id, false, base::Value("cannot_split"));
+          return;
+        }
+      }
+    }
+  }
+
+  const auto src_idx = FindTabIndexById(model, *source_id);
+  const auto tgt_idx = FindTabIndexById(model, *target_id);
+  if (!src_idx || !tgt_idx || *src_idx == *tgt_idx ||
+      !model->GetWebContentsAt(*src_idx) ||
+      !model->GetWebContentsAt(*tgt_idx) ||
+      IsEmptyPlaceholderTab(model->GetWebContentsAt(*src_idx)) ||
+      IsEmptyPlaceholderTab(model->GetWebContentsAt(*tgt_idx)) ||
+      model->GetSplitForTab(*src_idx).has_value() ||
+      model->GetSplitForTab(*tgt_idx).has_value()) {
+    guard.Finish();
+    if (!weak) {
+      return;
+    }
+    Reply(reply_surface_id, req_id, false, base::Value("cannot_split"));
+    return;
+  }
+
+  model->AddToNewSplit({*tgt_idx, *src_idx}, split_tabs::SplitTabVisualData(),
+                       split_tabs::SplitTabCreatedSource::kDragAndDropTab);
+  if (!weak) {
+    return;
+  }
+  if (!alive()) {
+    guard.RequestForcePush();
+    guard.Finish();
+    if (!weak) {
+      return;
+    }
+    Reply(reply_surface_id, req_id, true, base::Value(true));
+    return;
+  }
+
+  const auto src_after = FindTabIndexById(model, *source_id);
+  const auto tgt_after = FindTabIndexById(model, *target_id);
+  if (src_after && tgt_after) {
+    const auto split = model->GetSplitForTab(*src_after);
+    if (split.has_value() && model->GetSplitForTab(*tgt_after) == split &&
+        zan::NeedsReverseSplitOrder(*src_after, *tgt_after, side)) {
+      model->ReverseTabsInSplit(*split);
+      if (!weak) {
+        return;
+      }
+      if (!alive()) {
+        guard.RequestForcePush();
+        guard.Finish();
+        if (!weak) {
+          return;
+        }
+        Reply(reply_surface_id, req_id, true, base::Value(true));
+        return;
+      }
+    }
+  }
+
+  content::WebContents* shown = model->GetActiveWebContents();
+  const int shown_id =
+      shown ? sessions::SessionTabHelper::IdForTab(shown).id() : -1;
+  if (shown_id != *source_id && shown_id != *target_id) {
+    if (const auto src_act = FindTabIndexById(model, *source_id)) {
+      model->ActivateTabAt(*src_act);
+      if (!weak) {
+        return;
+      }
+    }
+  }
+
+  if (alive() && !plan.target_space_id.empty() &&
+      active_space_id_ != plan.target_space_id) {
+    std::set<std::string> profile_spaces;
+    (void)EffectiveSpaceId(&profile_spaces);
+    content::WebContents* now_shown = model->GetActiveWebContents();
+    const int now_shown_id =
+        now_shown ? sessions::SessionTabHelper::IdForTab(now_shown).id() : -1;
+    if ((now_shown_id == *source_id || now_shown_id == *target_id) &&
+        profile_spaces.contains(plan.target_space_id)) {
+      active_space_id_ = plan.target_space_id;
+      SaveWindowSpace(GetActiveBrowser(), active_space_id_);
+    }
+  }
+
+  guard.RequestForcePush();
+  guard.Finish();
+  if (!weak) {
+    return;
+  }
+  Reply(reply_surface_id, req_id, true, base::Value(true));
+}
+
+void ZanInvarSidebar::HandleUnsplitTab(TabStripModel* model,
+                                       const base::DictValue& params,
+                                       int32_t reply_surface_id,
+                                       uint64_t req_id) {
+  const auto tab_id = params.FindInt("id");
+  if (!tab_id) {
+    Reply(reply_surface_id, req_id, false, base::Value("invalid_move"));
+    return;
+  }
+
+  std::optional<bool> desired_pinned;
+  if (const base::Value* pinned_val = params.Find("pinned");
+      pinned_val && !pinned_val->is_none()) {
+    if (!pinned_val->is_bool()) {
+      Reply(reply_surface_id, req_id, false, base::Value("invalid_move"));
+      return;
+    }
+    desired_pinned = pinned_val->GetBool();
+  }
+
+  std::optional<std::string> desired_folder_id;
+  if (const base::Value* folder_val = params.Find("folderId");
+      folder_val && !folder_val->is_none()) {
+    if (!folder_val->is_string()) {
+      Reply(reply_surface_id, req_id, false, base::Value("invalid_move"));
+      return;
+    }
+    desired_folder_id = folder_val->GetString();
+  }
+
+  std::optional<std::string> desired_space_id;
+  if (const base::Value* space_val = params.Find("spaceId");
+      space_val && !space_val->is_none()) {
+    if (!space_val->is_string()) {
+      Reply(reply_surface_id, req_id, false, base::Value("invalid_move"));
+      return;
+    }
+    desired_space_id = space_val->GetString();
+  }
+
+  const std::string pid = GetActiveProfileId();
+  std::set<std::string> profile_spaces;
+  const std::string effective_space = EffectiveSpaceId(&profile_spaces);
+  if (desired_space_id.has_value()) {
+    if (desired_space_id->empty()) {
+      desired_space_id = effective_space;
+    } else if (*desired_space_id != effective_space &&
+               !profile_spaces.contains(*desired_space_id)) {
+      Reply(reply_surface_id, req_id, false, base::Value("space_not_found"));
+      return;
+    }
+  }
+
+  if (desired_folder_id && !desired_folder_id->empty()) {
+    bool folder_found = false;
+    std::string folder_space_id;
+    if (cached_favorites_profile_id_ == pid) {
+      for (const base::Value& fitem : cached_folders_) {
+        if (const base::DictValue* fd = fitem.GetIfDict()) {
+          const std::string* fid = fd->FindString("id");
+          if (fid && *fid == *desired_folder_id) {
+            folder_found = true;
+            if (const std::string* fsp = fd->FindString("spaceId");
+                fsp && !fsp->empty()) {
+              folder_space_id = *fsp;
+            }
+            break;
+          }
+        }
+      }
+    }
+    if (!folder_found) {
+      Reply(reply_surface_id, req_id, false, base::Value("folder_not_found"));
+      return;
+    }
+    if (!folder_space_id.empty()) {
+      if (desired_space_id.has_value() &&
+          *desired_space_id != folder_space_id) {
+        Reply(reply_surface_id, req_id, false, base::Value("invalid_move"));
+        return;
+      }
+      if (!desired_space_id.has_value()) {
+        desired_space_id = folder_space_id;
+      }
+    }
+  }
+
+  std::optional<int> before_id;
+  std::optional<int> to_index;
+  bool has_move_target = false;
+  bool has_valid_before_id = false;
+  bool before_id_is_self = false;
+  bool has_valid_to_index = false;
+  if (const base::Value* before_val = params.Find("beforeId");
+      before_val && !before_val->is_none()) {
+    has_move_target = true;
+    if (before_val->is_int()) {
+      before_id = before_val->GetInt();
+      if (FindTabIndexById(model, *before_id).has_value()) {
+        has_valid_before_id = true;
+        before_id_is_self = (*before_id == *tab_id);
+      }
+    }
+  } else if (const base::Value* to_val = params.Find("toIndex");
+             to_val && !to_val->is_none()) {
+    has_move_target = true;
+    if (to_val->is_int()) {
+      const int ti = to_val->GetInt();
+      if (ti >= 0 && ti < model->count()) {
+        to_index = ti;
+        has_valid_to_index = true;
+      }
+    }
+  }
+
+  zan::SplitDragUnsplitInput in;
+  in.tab = ReadSplitDragTabState(model, pid, *tab_id);
+  in.unsplit_requested = true;
+  in.desired_pinned = desired_pinned;
+  in.desired_folder_id = desired_folder_id;
+  in.desired_space_id = desired_space_id;
+  in.has_move_target = has_move_target;
+  in.has_valid_before_id = has_valid_before_id;
+  in.before_id_is_self = before_id_is_self;
+  in.has_valid_to_index = has_valid_to_index;
+
+  const zan::SplitDragUnsplitPlan plan = zan::PlanSplitDragUnsplit(in);
+  if (!plan.valid) {
+    Reply(reply_surface_id, req_id, false, base::Value(plan.error));
+    return;
+  }
+
+  if (plan.update_placement) {
+    BrowserWindowInterface* active = GetActiveBrowser();
+    Profile* prof = active ? active->GetProfile() : nullptr;
+    if (std::string err; !ProfileStoreWritable(prof, pid, &err)) {
+      Reply(reply_surface_id, req_id, false, base::Value(err));
+      return;
+    }
+  }
+  if (desired_folder_id && !desired_folder_id->empty()) {
+    content::WebContents* wc = model->GetWebContentsAt(in.tab.index);
+    const std::string url = wc ? wc->GetVisibleURL().spec() : std::string();
+    if (IsBlankOrInternalNewTab(url)) {
+      Reply(reply_surface_id, req_id, false, base::Value("invalid_url"));
+      return;
+    }
+  }
+
+  auto weak = weak_factory_.GetWeakPtr();
+  ZanTabBatchStripWatch strip(model);
+  auto alive = [&]() -> bool {
+    if (!weak || strip.gone) {
+      return false;
+    }
+    BrowserWindowInterface* now = GetActiveBrowser();
+    return now && now->GetTabStripModel() == model;
+  };
+
+  ZanSnapshotBatchGuard guard(weak);
+  if (plan.remove_split) {
+    if (const auto idx = FindTabIndexById(model, *tab_id)) {
+      if (const auto split = model->GetSplitForTab(*idx); split.has_value()) {
+        model->RemoveSplit(*split);
+        if (!weak) {
+          return;
+        }
+        if (!alive()) {
+          guard.Finish();
+          if (!weak) {
+            return;
+          }
+          Reply(reply_surface_id, req_id, false, base::Value("invalid_move"));
+          return;
+        }
+      }
+    }
+  }
+
+  if (plan.update_pinned) {
+    if (const auto idx = FindTabIndexById(model, *tab_id)) {
+      if (model->IsTabPinned(*idx) != plan.target_pinned) {
+        model->SetTabPinned(*idx, plan.target_pinned);
+        if (!weak) {
+          return;
+        }
+        if (!alive()) {
+          guard.Finish();
+          if (!weak) {
+            return;
+          }
+          Reply(reply_surface_id, req_id, false, base::Value("invalid_move"));
+          return;
+        }
+      }
+    }
+  }
+
+  if (plan.update_placement) {
+    if (const auto idx = FindTabIndexById(model, *tab_id)) {
+      if (content::WebContents* wc = model->GetWebContentsAt(*idx)) {
+        PlaceTabInFolder(pid, *tab_id, wc, plan.target_space_id,
+                         plan.target_folder_id);
+        if (!weak) {
+          return;
+        }
+        if (!alive()) {
+          guard.Finish();
+          if (!weak) {
+            return;
+          }
+          Reply(reply_surface_id, req_id, false, base::Value("invalid_move"));
+          return;
+        }
+      }
+    }
+  }
+
+  if (plan.move_tab) {
+    const auto idx = FindTabIndexById(model, *tab_id);
+    const auto before_idx =
+        before_id ? FindTabIndexById(model, *before_id) : std::nullopt;
+    if (idx) {
+      const auto target_idx = zan::ComputeClampedMoveIndex(
+          *idx, before_idx, to_index, model->IsTabPinned(*idx),
+          model->IndexOfFirstNonPinnedTab(), model->count());
+      if (target_idx && *target_idx != *idx) {
+        model->MoveWebContentsAt(*idx, *target_idx, false);
+        if (!weak) {
+          return;
+        }
+      }
+    }
+  }
+
+  guard.RequestForcePush();
+  guard.Finish();
+  if (!weak) {
+    return;
+  }
+  Reply(reply_surface_id, req_id, true, base::Value(true));
+}
 
 void ZanInvarSidebar::CloseTabForUser(TabStripModel* model, int index) {
   model->CloseWebContentsAt(index,

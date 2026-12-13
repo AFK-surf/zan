@@ -28,6 +28,7 @@
 #include "chrome/browser/ui/zan/zan_pinned_tab_policy.h"
 #include "chrome/browser/ui/zan/zan_popup.h"
 #include "chrome/browser/ui/zan/zan_shared_store.h"
+#include "chrome/browser/ui/zan/zan_split_drag_policy.h"
 #include "chrome/browser/ui/zan/zan_tab_batch_policy.h"
 #include "chrome/browser/ui/zan/zan_toast_policy.h"
 #include "chrome/browser/ui/zan/zan_updater_policy.h"
@@ -337,6 +338,18 @@ class ZanInvarSidebar : public TabStripModelObserver,
                       const base::DictValue& params,
                       int32_t reply_surface_id,
                       uint64_t req_id);
+  friend class ZanSnapshotBatchGuard;
+  zan::SplitDragTabState ReadSplitDragTabState(TabStripModel* model,
+                                               const std::string& pid,
+                                               int tab_id) const;
+  void HandlePairSplitTabs(TabStripModel* model,
+                           const base::DictValue& params,
+                           int32_t reply_surface_id,
+                           uint64_t req_id);
+  void HandleUnsplitTab(TabStripModel* model,
+                        const base::DictValue& params,
+                        int32_t reply_surface_id,
+                        uint64_t req_id);
   zan::TabBatchView BuildTabBatchView(TabStripModel* model) const;
   // The Space the sidebar shows (zan_effective_space_id); `profile_spaces`,
   // when given, takes the Spaces of the active Profile.
