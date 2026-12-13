@@ -105,6 +105,7 @@ fn inventory_matches(nodes : Array[ui::SemNode], role : view::Role, label : Stri
 }
 
 fn inventory_actions(world : World) -> Unit {
+  let lines : Array[String] = []
   for state in ["sidebar", "app-menu", "tab-menu", "settings-create", "settings-profiles", "settings-rename-secondary", "settings-delete", "settings-chromium", "virtual-top", "virtual-bottom", "new-tab-page", "page-menu", "toast", "site-controls"] {
     let calls : Array[String] = []
     let initial = inventory_mount(state, calls)
@@ -125,12 +126,12 @@ fn inventory_actions(world : World) -> Unit {
       initial.drag(src.0 + src.2 * 0.4, src.1 + src.3 * 0.5, dst.0 + dst.2 * 0.4, dst.1 + 4.0, steps=12)
       initial.draw()
       debug_assert(calls.contains("moveTab"), "virtual native drag must move a tab")
-      io_println(world, "ZAN_ENTRY\tvirtual-top\tButton/Row 2\t0\tdrag-before:Row 1\t" + calls.join(","))
+      lines.push("ZAN_ENTRY\tvirtual-top\tButton/Row 2\t0\tdrag-before:Row 1\t" + calls.join(","))
     } else if state == "sidebar" {
       let r = initial.get(view::Role::Button, label="Alpha").rect
       initial.right_click(r.0 + r.2 * 0.4, r.1 + r.3 * 0.5)
       debug_assert(initial.query(view::Role::Button, label="Mute Tab") is Some(_), "right click opened tab menu")
-      io_println(world, "ZAN_ENTRY\tsidebar\tButton/Alpha\t0\tcontext-menu\t" + (if calls.length() == 0 { "-" } else { calls.join(",") }))
+      lines.push("ZAN_ENTRY\tsidebar\tButton/Alpha\t0\tcontext-menu\t" + (if calls.length() == 0 { "-" } else { calls.join(",") }))
     }
     if state == "page-menu" {
       for action in ["escape", "wheel-outside", "down"] {
@@ -139,7 +140,7 @@ fn inventory_actions(world : World) -> Unit {
         else if action == "wheel-outside" { fresh.wheel(3.0, 3.0, 40.0) }
         else { fresh.key(ui::key_code_down) }
         debug_assert(calls.contains(if action == "down" { "pageMenuPath" } else { "pageMenuCancel" }), "page menu input")
-        io_println(world, "ZAN_ENTRY\tpage-menu\tWindow/Menu\t0\t" + action + "\t" + calls.join(","))
+        lines.push("ZAN_ENTRY\tpage-menu\tWindow/Menu\t0\t" + action + "\t" + calls.join(","))
         fresh.dispose()
       }
     }
@@ -169,9 +170,18 @@ fn inventory_actions(world : World) -> Unit {
           debug_assert(payloads[0] == "{\"command\":\"" + command + "\"}" && payloads[1] == "{}", "Settings command payload: " + path)
         }
       }
-      io_println(world, "ZAN_ENTRY\t" + state + "\t" + path + "\t" + ordinal.to_string() + "\tactivate\t" + (if calls.length() > 0 { calls.join(",") } else { "-" }))
+      lines.push("ZAN_ENTRY\t" + state + "\t" + path + "\t" + ordinal.to_string() + "\tactivate\t" + (if calls.length() > 0 { calls.join(",") } else { "-" }))
       fresh.dispose()
     }
+  }
+  let out_path = env_get(world, "ZAN_RUNTIME_INVENTORY_OUT").unwrap_or("")
+  if out_path != "" {
+    match fs_write(world, out_path, lines.join("\n") + "\n") {
+      Ok(_) => ()
+      Err(msg) => debug_assert(false, "write ZAN_RUNTIME_INVENTORY_OUT failed: " + msg)
+    }
+  } else {
+    for line in lines { io_println(world, line) }
   }
 }
 
