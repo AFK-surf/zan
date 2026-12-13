@@ -142,6 +142,7 @@ int main() {
   Check(menu.cancels == 1, "outside press cancels");
   // The menu closed: StopWatchingInput's part (menu cleared, keyboard hook goes).
   h.menu = nullptr;
+  h.cancel_posted = false;
   UnhookIfIdle();
   Check(h.keyboard == nullptr && h.mouse != nullptr, "mouse hook waits for the button-up");
   Check(MenuMouseHook(HC_ACTION, WM_LBUTTONUP, 0) == 1, "its button-up eaten");
@@ -149,23 +150,131 @@ int main() {
 
   // A lost button-up: a new press after close clears it and is not eaten.
   h.mouse = &g_hook_objs[1];
-  h.eat_up = WM_RBUTTONUP;
-  Check(MenuMouseHook(HC_ACTION, WM_LBUTTONDOWN, 0) == 0 && h.eat_up == 0 && h.mouse == nullptr, "lost button-up cleared");
+  h.eat_up = WM_LBUTTONUP;
+  Check(MenuMouseHook(HC_ACTION, WM_RBUTTONDOWN, 0) == 0 && h.eat_up == 0 && h.mouse == nullptr, "lost button-up cleared by right press");
   // A wheel outside cancels without a button-up to eat.
   ZanContextMenuWidget m2;
   m2.outside = true;
   auto owner2 = std::make_shared<ZanContextMenuWidget*>(&m2);
   h.menu = base::WeakPtr<ZanContextMenuWidget>(owner2);
+  h.cancel_posted = false;
   h.mouse = &g_hook_objs[1];
   Check(MenuMouseHook(HC_ACTION, WM_MOUSEWHEEL, 0) == 1 && h.eat_up == 0, "wheel outside eaten");
   RunTasks();
   Check(m2.cancels == 1, "wheel outside cancels");
   // The menu gone before the task ran: nothing runs.
   m2.open = true;
-  Check(MenuMouseHook(HC_ACTION, WM_RBUTTONDOWN, 0) == 1, "press outside eaten");
+  h.cancel_posted = false;
+  Check(MenuMouseHook(HC_ACTION, WM_LBUTTONDOWN, 0) == 1, "left press outside eaten");
   owner2.reset();
   RunTasks();
   Check(m2.cancels == 1, "a destroyed menu is not touched");
+  h.menu = nullptr;
+  h.eat_up = 0;
+  h.cancel_posted = false;
+  UnhookIfIdle();
+
+  // Helpers mirroring StartWatchingInput / StopWatchingInput on MenuInputHooks.
+  auto start_watching = [&](const std::shared_ptr<ZanContextMenuWidget*>& ow) {
+    h.menu = base::WeakPtr<ZanContextMenuWidget>(ow);
+    h.eat_up = 0;
+    h.cancel_posted = false;
+    if (!h.keyboard) h.keyboard = &g_hook_objs[0];
+    if (!h.mouse) h.mouse = &g_hook_objs[1];
+  };
+  auto stop_watching = [&](ZanContextMenuWidget* self) {
+    if (!h.menu || h.menu.get() == self) {
+      h.menu = nullptr;
+      h.cancel_posted = false;
+      UnhookIfIdle();
+    }
+  };
+
+  // Outside WM_RBUTTONDOWN cancels once, passes through (0), does not eat
+  // WM_RBUTTONUP, and unhooks both hooks cleanly once Cancel closes the menu.
+  {
+    ZanContextMenuWidget mr;
+    mr.outside = true;
+    auto ow = std::make_shared<ZanContextMenuWidget*>(&mr);
+    start_watching(ow);
+    const int next0 = g_next;
+    const int unhooks0 = g_unhooks;
+    Check(MenuMouseHook(HC_ACTION, WM_RBUTTONDOWN, 0) == 0,
+          "outside WM_RBUTTONDOWN passes through");
+    Check(g_next == next0 + 1 && h.eat_up == 0 && h.cancel_posted,
+          "WM_RBUTTONDOWN calls CallNextHookEx, sets cancel_posted, eat_up=0");
+    // While cancel is pending, keys pass through and a second right-click does
+    // not post a duplicate Cancel.
+    Check(MenuKeyboardHook(HC_ACTION, VK_DOWN, Down()) == 0,
+          "keys pass through once cancel_posted");
+    Check(MenuMouseHook(HC_ACTION, WM_RBUTTONUP, 0) == 0,
+          "WM_RBUTTONUP passes through");
+    Check(MenuMouseHook(HC_ACTION, WM_RBUTTONDOWN, 0) == 0,
+          "rapid second WM_RBUTTONDOWN passes through without duplicate cancel");
+    RunTasks();
+    Check(mr.cancels == 1, "Cancel ran exactly once");
+    stop_watching(&mr);
+    Check(h.keyboard == nullptr && h.mouse == nullptr && !h.cancel_posted &&
+              g_unhooks == unhooks0 + 2,
+          "both hooks unhooked cleanly after right-click cancel");
+  }
+
+  // Same for WM_NCRBUTTONDOWN + WM_NCRBUTTONUP.
+  {
+    ZanContextMenuWidget mnc;
+    mnc.outside = true;
+    auto ow = std::make_shared<ZanContextMenuWidget*>(&mnc);
+    start_watching(ow);
+    const int unhooks0 = g_unhooks;
+    Check(MenuMouseHook(HC_ACTION, WM_NCRBUTTONDOWN, 0) == 0 && h.eat_up == 0 &&
+              h.cancel_posted,
+          "outside WM_NCRBUTTONDOWN passes through");
+    Check(MenuMouseHook(HC_ACTION, WM_NCRBUTTONUP, 0) == 0,
+          "WM_NCRBUTTONUP passes through");
+    RunTasks();
+    Check(mnc.cancels == 1, "WM_NCRBUTTONDOWN cancels once");
+    stop_watching(&mnc);
+    Check(h.keyboard == nullptr && h.mouse == nullptr &&
+              g_unhooks == unhooks0 + 2,
+          "both hooks unhooked cleanly after WM_NCRBUTTONDOWN cancel");
+  }
+
+  // Reentrancy: Menu 1 right-click outside posts Cancel, then Menu 2 opens
+  // before Menu 1's Cancel/StopWatchingInput runs. Menu 2 resets cancel_posted,
+  // Menu 1's teardown must not clear Menu 2's hooks, and Menu 2 stays active.
+  {
+    ZanContextMenuWidget first, second;
+    first.outside = true;
+    second.outside = false;
+    auto ow1 = std::make_shared<ZanContextMenuWidget*>(&first);
+    auto ow2 = std::make_shared<ZanContextMenuWidget*>(&second);
+    start_watching(ow1);
+    Check(MenuMouseHook(HC_ACTION, WM_RBUTTONDOWN, 0) == 0 && h.cancel_posted,
+          "first menu right-click outside passes through");
+    // Menu 2 opens before first's Cancel task runs.
+    start_watching(ow2);
+    Check(h.menu.get() == &second && !h.cancel_posted && h.eat_up == 0,
+          "second menu takes hooks and resets cancel_posted");
+    // Now first's queued Cancel runs and calls StopWatchingInput(&first).
+    RunTasks();
+    Check(first.cancels == 1 && second.cancels == 0,
+          "queued Cancel only closes first menu");
+    stop_watching(&first);
+    Check(h.menu.get() == &second && h.keyboard != nullptr &&
+              h.mouse != nullptr,
+          "first menu StopWatchingInput does not clobber second menu hooks");
+    // Menu 2 still handles keyboard input normally.
+    Check(MenuKeyboardHook(HC_ACTION, VK_DOWN, Down()) == 1,
+          "second menu still receives keys");
+    RunTasks();
+    Check(second.keys.size() == 1 &&
+              second.keys[0].first == PageMenuKey::kDown,
+          "second menu handled Down");
+    stop_watching(&second);
+    Check(h.keyboard == nullptr && h.mouse == nullptr,
+          "second menu teardown unhooks cleanly");
+  }
+
   std::printf("CONTEXT_MENU_HOOKS_OK: %d checks\n", g_checks);
   return 0;
 }

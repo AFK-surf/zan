@@ -9,6 +9,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <iostream>
 #include <memory>
 #include <string>
 #include <vector>
@@ -22,7 +23,7 @@ int g_checks = 0;
 void Check(bool ok, const char* what) {
   ++g_checks;
   if (!ok) {
-    std::fprintf(stderr, "CONTEXT_MENU_POLICY_FAIL: %s\n", what);
+    std::cerr << "CONTEXT_MENU_POLICY_FAIL: " << what << '\n';
     std::exit(1);
   }
 }
@@ -284,6 +285,70 @@ void TestDeferredActivationAndHooks() {
   Check(!zan::PageMenuHookTakesKey(false, true, false), "Ctrl+L/Ctrl+Down pass");
   Check(!zan::PageMenuHookTakesKey(true, false, false), "a modifier alone passes");
   Check(!zan::PageMenuHookTakesKey(true, true, false), "Shift with Ctrl held passes");
+
+  using Act = zan::PageMenuOutsideMouseAction;
+  Check(zan::PageMenuOutsideMouseActionForMsg(0x0204) ==
+            Act::kCancelAndPassThrough,
+        "WM_RBUTTONDOWN cancels and passes through");
+  Check(zan::PageMenuOutsideMouseActionForMsg(0x0206) ==
+            Act::kCancelAndPassThrough,
+        "WM_RBUTTONDBLCLK cancels and passes through");
+  Check(zan::PageMenuOutsideMouseActionForMsg(0x00A4) ==
+            Act::kCancelAndPassThrough,
+        "WM_NCRBUTTONDOWN cancels and passes through");
+  Check(zan::PageMenuOutsideMouseActionForMsg(0x00A6) ==
+            Act::kCancelAndPassThrough,
+        "WM_NCRBUTTONDBLCLK cancels and passes through");
+  for (uint32_t eat_msg : {0x0201u, 0x0207u, 0x020Bu, 0x00A1u, 0x00A7u,
+                           0x020Au, 0x020Eu}) {
+    Check(zan::PageMenuOutsideMouseActionForMsg(eat_msg) == Act::kCancelAndEat,
+          "non-right press or wheel outside cancels and eats");
+  }
+  for (uint32_t pass_msg :
+       {0x0200u, 0x0202u, 0x0205u, 0x0208u, 0x020Cu, 0x00A2u, 0x00A5u,
+        0x00A8u, 0x0000u, 0xFFFFu}) {
+    Check(zan::PageMenuOutsideMouseActionForMsg(pass_msg) == Act::kPassThrough,
+          "move, button-up, or unrelated msg passes through");
+  }
+}
+
+void TestCardHitTest() {
+  const zan::PageMenuRect win{100, 200, 236, 300};
+  const zan::PageMenuRect card = zan::PageMenuCardRectInScreen(win);
+  Check(Near(card.x, 108) && Near(card.y, 208) && Near(card.w, 220) &&
+            Near(card.h, 284),
+        "card rect insets window bounds by kPageMenuShadowPad");
+  // Inside card and on inclusive top-left / last-pixel bottom-right edges.
+  Check(zan::PageMenuPointInCard(win, 200, 350), "center inside card");
+  Check(zan::PageMenuPointInCard(win, 108, 208), "top-left card edge inside");
+  Check(zan::PageMenuPointInCard(win, 327.9, 491.9),
+        "bottom-right inside card");
+  // Transparent shadow padding on all four sides counts as outside.
+  Check(!zan::PageMenuPointInCard(win, 100, 300), "left shadow pad outside");
+  Check(!zan::PageMenuPointInCard(win, 107.9, 300),
+        "just left of card outside");
+  Check(!zan::PageMenuPointInCard(win, 328, 300), "right card boundary outside");
+  Check(!zan::PageMenuPointInCard(win, 335, 300), "right shadow pad outside");
+  Check(!zan::PageMenuPointInCard(win, 200, 200), "top shadow pad outside");
+  Check(!zan::PageMenuPointInCard(win, 200, 207.9), "just above card outside");
+  Check(!zan::PageMenuPointInCard(win, 200, 492),
+        "bottom card boundary outside");
+  Check(!zan::PageMenuPointInCard(win, 200, 499), "bottom shadow pad outside");
+  // Negative secondary-display coordinates.
+  const zan::PageMenuRect neg{-500, -400, 236, 300};
+  Check(zan::PageMenuPointInCard(neg, -492, -392),
+        "secondary display top-left inside");
+  Check(!zan::PageMenuPointInCard(neg, -493, -392),
+        "secondary display shadow pad outside");
+  // Tiny / degenerate windows clamp card dimensions to 0 and contain no point.
+  const zan::PageMenuRect tiny{50, 50, 10, 12};
+  const zan::PageMenuRect tiny_card = zan::PageMenuCardRectInScreen(tiny);
+  Check(Near(tiny_card.w, 0) && Near(tiny_card.h, 0),
+        "tiny window clamps card size to zero");
+  Check(!zan::PageMenuPointInCard(tiny, 58, 58), "tiny window contains nothing");
+  const zan::PageMenuRect exact_pad{50, 50, 16, 16};
+  Check(!zan::PageMenuPointInCard(exact_pad, 58, 58),
+        "exact 2*shadow_pad window has empty card");
 }
 
 void TestEstimates() {
@@ -321,6 +386,7 @@ int main() {
   TestPlacement();
   TestKeys();
   TestDeferredActivationAndHooks();
+  TestCardHitTest();
   TestEstimates();
   std::printf("CONTEXT_MENU_POLICY_OK: %d checks\n", g_checks);
   return 0;
