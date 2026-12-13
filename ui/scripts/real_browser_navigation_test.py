@@ -172,6 +172,72 @@ class SearchTest(unittest.TestCase):
                     worker.submit(provider.close).result(timeout=5)
 
 
+class LocalPanel:
+    """Simulate the native panel separately from the five existing host clicks."""
+    def __init__(self, desktop, trace, on_page, fault):
+        self.fault, self.trace, self.on_page = fault, trace, on_page
+        self.actions = []
+        self.card, self.focus, self.value = "Appearance", True, ""
+        desktop.settings_panel.side_effect = self.snapshot
+        desktop.pointer_click.side_effect = self.click
+        desktop.tab.side_effect = self.press_tab
+        desktop.text.side_effect = self.type_text
+
+    def snapshot(self, roles):
+        names = ["Shortcuts", "About", "General", "Filter Settings"]
+        if self.card:
+            names.append(self.card)
+        if self.value:
+            names += ["Clear", "Open History", "Browsing Data & Privacy"]
+            if self.fault == "partial filter":
+                names.append("Sidebar & Toolbar")
+        if self.actions and self.actions[-1] == "Clear" and self.fault == "stale clear":
+            names.append("Clear")
+        if self.card == "Software Update" and self.fault == "old content":
+            names.append("Navigation and tabs")
+        if self.actions and self.fault == "duplicate local":
+            names.append("About")
+        window = 8 if self.actions and self.fault == "other native window" else 7
+        return window, [(name, name) for name in names if name in roles], self.focus, self.value
+
+    def click(self, label):
+        self.actions.append(label)
+        if label == "Filter Settings":
+            self.focus = self.fault != "missed field"
+        elif label == "Clear":
+            self.focus = self.fault != "clear blur"
+            if self.fault != "missed clear":
+                self.value = ""
+                self.card = None if self.fault == "not restored" else "Appearance"
+        else:
+            if self.fault == "tab click blur":
+                self.focus = False
+            if self.fault != "missed " + label:
+                self.card = {"Shortcuts": "Navigation and tabs", "About": "Software Update",
+                             "General": "Appearance"}[label]
+            if label == "About":
+                if self.fault == "empty page":
+                    self.card = None
+                if self.fault == "misclick":
+                    self.card = "Appearance"
+                if self.fault == "unexpected page":
+                    self.on_page()
+                if self.fault == "update":
+                    with self.trace.open("a") as stream:
+                        stream.write("overlay\tdirect\tcheckForUpdates\n")
+
+    def press_tab(self):
+        self.actions.append("Tab")
+        self.focus = self.fault == "tab stays focused"
+
+    def type_text(self, value):
+        self.actions.append(value)
+        self.focus = self.fault != "typing blur"
+        self.value = value.lower() if self.fault == "wrong case" else value
+        if self.fault != "unfiltered":
+            self.card = None
+
+
 class SettingsPagesTest(unittest.TestCase):
     pages = {"Open History": "history", "Open Downloads": "downloads", "Open Bookmarks": "bookmarks",
              "Open Passwords & Privacy in Chromium Settings": "settings", "Close Settings": None}
@@ -285,10 +351,14 @@ class SettingsPagesTest(unittest.TestCase):
         with TemporaryDirectory() as directory, mock.patch.object(sys, "platform", platform), \
                 mock.patch.dict(sys.modules, mac=mock.Mock(attr=attr)), \
                 mock.patch.dict(os.environ, ZAN_REQUIRE_ACTION_TRACE="1"), \
+                mock.patch.object(profiles.app_menu.settings_local, "SETTLE_STEP", 0), \
                 mock.patch.multiple(profiles, TRACE=profiles.ActionTrace(), until=wait):
             browser = profiles.Browser(None, Path(directory), None, desktop, "Original")
             browser.cdp = cdp
             browser.check = mock.Mock()
+            trace = browser.profile / "native-actions.tsv"
+            trace.touch()
+            panel = LocalPanel(desktop, trace, lambda: tabs.append(dict(original, targetId="stray")), fault)
             if inject:
                 methods = "executeCommand,overlayClose" if self.pages[inject] else "overlayClose"
                 with self.assertRaisesRegex(TimeoutError, f"^overlay emitted {methods} after {inject}$"):
@@ -303,6 +373,153 @@ class SettingsPagesTest(unittest.TestCase):
         self.assertEqual(closed, ["history", "downloads", "bookmarks", "settings"])
         self.assertEqual([c.args[1] for c in desktop.fill.call_args_list], ["Chromium"] * 5)
         self.assertEqual(clicked, list(self.pages))
+        self.assertEqual(panel.actions, ["Shortcuts", "About", "General", "Tab", "Filter Settings", "Chromium", "Clear"])
+
+    def test_local_settings_outcomes(self):
+        for platform in ("darwin", "win32"):
+            for fault, reason in [
+                    ("missed Shortcuts", "Settings Shortcuts"), ("missed About", "Settings About"),
+                    ("missed General", "Settings General"), ("misclick", "Settings About"),
+                    ("empty page", "Settings About"), ("old content", "Settings About"),
+                    ("tab click blur", "Settings Shortcuts"), ("tab stays focused", "unfocused filter"),
+                    ("missed field", "field focus"),
+                    ("wrong case", "exact filter"), ("typing blur", "exact filter"),
+                    ("unfiltered", "exact filter"), ("partial filter", "exact filter"),
+                    ("missed clear", "cleared and restored"),
+                    ("clear blur", "cleared and restored"), ("stale clear", "cleared and restored"),
+                    ("not restored", "cleared and restored"), ("update", "wrote to the native trace"),
+                    ("other native window", "changed native window"), ("unexpected page", "tab set"),
+                    ("duplicate local", "Duplicate Settings control")]:
+                with self.subTest(platform=platform, fault=fault), self.assertRaisesRegex(
+                        (AssertionError, TimeoutError), reason):
+                    self.exercise(platform, fault)
+
+    def test_mac_settings_panel_transient_retries(self):
+        from types import SimpleNamespace
+
+        ax = mock.Mock()
+        ax.kAXErrorNoValue = -25212
+        ax.kAXErrorCannotComplete = -25204
+        ax.kAXValueCGPointType = 1
+        ax.kAXValueCGSizeType = 2
+
+        def ax_value_get(raw, kind, _out):
+            if raw is None:
+                raise TypeError("missing AXValue")
+            if kind == ax.kAXValueCGPointType:
+                return True, SimpleNamespace(x=raw[0], y=raw[1])
+            return True, SimpleNamespace(width=raw[0], height=raw[1])
+
+        ax.AXValueGetValue.side_effect = ax_value_get
+        with mock.patch.dict(sys.modules, ApplicationServices=ax, Quartz=mock.Mock()):
+            import mac
+
+        desktop = mac.DesktopInput.__new__(mac.DesktopInput)
+        desktop.app = "app"
+        roles = profiles.app_menu.settings_local.ROLES
+
+        def make_tree():
+            return {
+                "app": dict(AXFrontmost=True, AXFocusedWindow="win"),
+                "win": dict(AXRole="AXWindow", AXChildren=["panel"]),
+                "panel": dict(AXRole="AXGroup", AXTitle="Settings", AXPosition=(0, 0), AXSize=(600, 500),
+                              AXChildren=["tab", "field", "bad_zero", "bad_missing"]),
+                "tab": dict(AXRole="AXButton", AXTitle="Shortcuts", AXPosition=(10, 10), AXSize=(80, 30)),
+                "field": dict(AXRole="AXTextField", AXTitle="Filter Settings", AXPosition=(10, 50), AXSize=(200, 30),
+                              AXFocused=True, AXValue=(ax.kAXErrorNoValue, None)),
+                "bad_zero": dict(AXRole="AXButton", AXTitle="About", AXPosition=(10, 90), AXSize=(0, 30)),
+                "bad_missing": dict(AXRole="AXButton", AXTitle="General", AXPosition=None, AXSize=None),
+            }
+
+        tree = make_tree()
+
+        def copy_attr(node, key, _out):
+            val = tree[node].get(key)
+            if key == "AXValue" and isinstance(val, tuple):
+                return val
+            return (0, val) if val is not None else (ax.kAXErrorNoValue, None)
+
+        ax.AXUIElementCopyAttributeValue.side_effect = copy_attr
+        with mock.patch.object(mac, "AX", ax):
+            # kAXErrorNoValue -> empty string, and transient zero/missing child geometry is skipped.
+            self.assertEqual(desktop.settings_panel(roles),
+                             ("win", [("Filter Settings", "field"), ("Shortcuts", "tab")], True, ""))
+
+            # Normal non-empty AXValue.
+            tree["field"]["AXValue"] = (0, "Chromium")
+            self.assertEqual(desktop.settings_panel(roles),
+                             ("win", [("Filter Settings", "field"), ("Shortcuts", "tab")], True, "Chromium"))
+
+            # High-load kAXErrorCannotComplete retries instead of raising RuntimeError.
+            tree["field"]["AXValue"] = (ax.kAXErrorCannotComplete, None)
+            self.assertIsNone(desktop.settings_panel(roles))
+            tree["field"]["AXValue"] = (ax.kAXErrorNoValue, None)
+
+            # Panel with 0 size or missing AXPosition/AXSize retries instead of raising.
+            tree["panel"]["AXSize"] = (0, 500)
+            self.assertIsNone(desktop.settings_panel(roles))
+            tree["panel"]["AXPosition"] = None
+            tree["panel"]["AXSize"] = None
+            self.assertIsNone(desktop.settings_panel(roles))
+            tree["panel"]["AXPosition"] = (0, 0)
+            tree["panel"]["AXSize"] = (600, 500)
+
+            # 0 panels or >1 panels retry instead of raising ValueError.
+            tree["win"]["AXChildren"] = []
+            self.assertIsNone(desktop.settings_panel(roles))
+            tree["panel2"] = dict(tree["panel"], AXChildren=[])
+            tree["win"]["AXChildren"] = ["panel", "panel2"]
+            self.assertIsNone(desktop.settings_panel(roles))
+
+    def test_settings_trace_settle_waits_for_late_write(self):
+        settings_local = profiles.app_menu.settings_local
+
+        def run_with_sleeps(on_sleep, *, timeout=3.0):
+            desktop = mock.Mock()
+            with TemporaryDirectory() as directory:
+                browser = profiles.Browser(None, Path(directory), None, desktop, "Original")
+                trace = browser.profile / "native-actions.tsv"
+                trace.write_bytes(b"popup\tdirect\texecuteCommand\n")
+                LocalPanel(desktop, trace, lambda: None, fault=None)
+                now = [0.0]
+
+                def fake_monotonic():
+                    return now[0]
+
+                def fake_sleep(step):
+                    now[0] += step
+                    on_sleep(trace, now[0])
+
+                def wait(label, get, _proc):
+                    value = get()
+                    if not value:
+                        raise TimeoutError(label)
+                    return value
+
+                with mock.patch.object(settings_local, "SETTLE_TIMEOUT", timeout), \
+                        mock.patch.object(settings_local, "time",
+                                          mock.Mock(monotonic=fake_monotonic, sleep=fake_sleep)):
+                    quiet = settings_local.exercise(browser, wait, lambda: None)
+                    quiet()
+
+        # A late async popupClose arriving during the first settle step is absorbed.
+        writes = []
+        def late_popup_close(trace, _t):
+            if not writes:
+                writes.append(True)
+                with trace.open("ab") as stream:
+                    stream.write(b"popup\treply\tpopupClose\n")
+
+        run_with_sleeps(late_popup_close)
+        self.assertEqual(len(writes), 1)
+
+        # Continuous writes past SETTLE_TIMEOUT fail with TimeoutError.
+        def endless_writes(trace, t):
+            with trace.open("ab") as stream:
+                stream.write(f"tick\t{t}\n".encode())
+
+        with self.assertRaisesRegex(TimeoutError, "kept changing"):
+            run_with_sleeps(endless_writes, timeout=0.6)
 
     def test_each_settings_row_and_close(self):
         for platform in ("darwin", "win32"):

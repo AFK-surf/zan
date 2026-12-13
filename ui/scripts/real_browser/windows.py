@@ -61,6 +61,34 @@ class DesktopInput:
             if error.hresult != -2147220991:
                 raise
 
+    def settings_panel(self, roles):
+        window = win32gui.GetForegroundWindow()
+        try:
+            panels = [el for root in self.foreground_roots(window)
+                      for el in root.descendants(title="Settings", control_type="Window") if el.is_visible()]
+            if len(panels) != 1:
+                return
+            panel = panels[0]
+            items = []
+            focus = value = None
+            for el in panel.descendants():
+                role = el.element_info.control_type
+                label = el.element_info.name
+                if roles.get(label) != role or not el.is_visible():
+                    continue
+                rect = el.rectangle()
+                if rect.width() <= 0 or rect.height() <= 0:
+                    continue
+                items.append((label, el))
+                if role == "Edit":
+                    focus = el.element_info.element.CurrentHasKeyboardFocus
+                    value = self.field_value(el)
+            if win32gui.GetForegroundWindow() == window:
+                return window, items, focus, value
+        except COMError as error:
+            if error.hresult != -2147220991:
+                raise
+
     def find(self, label, *, within=None, buttons_only=False):
         # Closing a native menu can invalidate its UIA provider between the
         # enumeration and bounds query. Require a fresh complete enumeration.
@@ -90,6 +118,8 @@ class DesktopInput:
     def click(self, el, button="left"):
         self.center(el)
         el.click_input(button=button)
+
+    pointer_click = click
 
     @staticmethod
     def row_point(el, height_fraction=.5):
@@ -193,6 +223,9 @@ class DesktopInput:
     def fill(self, el, value):
         self.click(el)
         self.text(value)
+
+    def tab(self):
+        self.shortcut("{TAB}")
 
     def enter(self, _control):
         self.shortcut("{ENTER}")

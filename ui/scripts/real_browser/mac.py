@@ -438,7 +438,54 @@ class DesktopInput:
     def right_click(self, node):
         self.mouse(self.center(node), Q.kCGMouseButtonRight, Q.kCGEventRightMouseDown, Q.kCGEventRightMouseUp)
 
+    def settings_panel(self, roles):
+        window = attr(self.app, "AXFocusedWindow")
+        if not window or not attr(self.app, "AXFrontmost"):
+            return
+        panels = self.find("Settings", roots=[window], role="AXGroup")
+        if len(panels) != 1:
+            return
+        panel = panels[0]
+        try:
+            x, y, w, h = self.bounds(panel)
+        except (RuntimeError, TypeError):
+            return
+        items = []
+        focus = value = None
+        for node, kind in self.nodes([panel]):
+            if kind not in ("AXButton", "AXGroup", "AXTextField") or attr(node, "AXHidden"):
+                continue
+            role = "Edit" if kind == "AXTextField" else kind[2:]
+            label = attr(node, "AXDescription")
+            if roles.get(label) != role:
+                label = attr(node, "AXTitle")
+            if roles.get(label) != role:
+                continue
+            try:
+                a, b, width, height = self.bounds(node)
+            except (RuntimeError, TypeError):
+                continue
+            if a >= x + w or b >= y + h or a + width <= x or b + height <= y:
+                continue
+            items.append((label, node))
+            if role == "Edit":
+                focus = attr(node, "AXFocused")
+                # Invar returns nil for an empty value. Never coerce an AX read failure to "".
+                error, value = AX.AXUIElementCopyAttributeValue(node, "AXValue", None)
+                if error == AX.kAXErrorNoValue:
+                    value = ""
+                elif error:
+                    return
+        if attr(self.app, "AXFocusedWindow") == window and attr(self.app, "AXFrontmost"):
+            return window, items, focus, value
+
+    def pointer_click(self, node):
+        self.mouse(self.center(node), Q.kCGMouseButtonLeft, Q.kCGEventLeftMouseDown, Q.kCGEventLeftMouseUp)
+
+    def tab(self):
+        self.key(48)
+
     def enter(self, node):
         # A native click makes the field the AppKit first responder for Return.
-        self.mouse(self.center(node), Q.kCGMouseButtonLeft, Q.kCGEventLeftMouseDown, Q.kCGEventLeftMouseUp)
+        self.pointer_click(node)
         self.key(36)
