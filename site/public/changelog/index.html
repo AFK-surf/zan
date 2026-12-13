@@ -19,6 +19,25 @@
   </header>
 
   <main class="cl-list">
+    <article class="cl-entry" id="v0.4.13">
+      <div class="cl-meta">
+        <span class="cl-ver">v0.4.13</span>
+        <time class="cl-date" datetime="2026-12-13">December 13, 2026</time>
+        <span class="cl-chip">Chromium 160</span>
+      </div>
+      <h2 class="cl-summary">Sidebar Now Playing mini-player, expanding address popover, Windows .zdelta updates, and 0-VBlank atomic popups</h2>
+      <ul class="cl-items">
+        <li><strong>Sidebar Now Playing mini-player (#436)</strong>: Compact background audio card above the sidebar footer showing which background tab and Space are playing, with inline mute/unmute, jump-to-tab, and multi-tab stepping; hides automatically with zero height when silent or viewing the active/Split View tab.</li>
+        <li><strong>Expanding address bar popover (#431)</strong>: Clicking the sidebar URL capsule opens a wider expanding address popover over the page edge for easier reading and editing of long URLs.</li>
+        <li><strong>Windows per-machine <code>.zdelta</code> incremental updates (#438)</strong>: Added <code>zdelta-v1</code> delta patching for per-machine Program Files installs on Windows (<code>0.4.12 → 0.4.13</code> downloads <code>15.7 MB</code> instead of <code>216 MB</code>, <code>-92.7%</code>).</li>
+        <li><strong>Windows 0-VBlank atomic popup reveal (#440)</strong>: Upgraded Invar to <code>e24d441b</code> and wired <code>mb_embed_clear_visual</code> + <code>mb_embed_present_now_ex(..., NO_DWM_FLUSH)</code> across overlays, webpage context menus, and hover flyouts — eliminating <code>DwmFlush()</code> stalls (<code>-100%</code>) and cutting warm Command Bar/Omnibox open latency by <code>40–49%</code> on RTX 5080 240Hz.</li>
+        <li><strong>Warm webpage context menu &amp; Omnibox delta sync (#432, #435)</strong>: Added Level-0 warm pooling and pre-estimated bounds for webpage right-click menus (<code>-32.5%</code> warm e2e, zero re-attach), kept Omnibox (<code>Ctrl/Cmd+L</code>) on delta sync instead of 15 KB full snapshots, and extended warm overlay idle reclaim from 30s to 120s (<code>-57%</code> 30s reopen).</li>
+        <li><strong>Settings &amp; popover polish (#437, #439)</strong>: Fixed unintended pointer/hand cursor over blank areas and scrims in Settings, Site Controls, and sidebar context menus; kept Settings open on outside scrim clicks (close via <code>×</code> or <code>Esc</code>).</li>
+        <li><strong>Windows session recovery test reliability (#434)</strong>: Waited for encrypted session journal flush before crash-recovery test kills.</li>
+        <li><strong>Engine</strong>: Rebuilt <code>darwin-arm64</code> and <code>win32-x64</code> hosts on Chromium <code>160.0.8195.19</code> (<code>71034213</code>) with Pion <code>075b10fa</code> and Invar <code>e24d441b</code>, with <code>0.4.12 → 0.4.13</code> <code>.zdelta</code> patches (<code>8.9 MB</code> macOS / <code>15.7 MB</code> Windows).</li>
+      </ul>
+    </article>
+
     <article class="cl-entry" id="v0.4.12">
       <div class="cl-meta">
         <span class="cl-ver">v0.4.12</span>
