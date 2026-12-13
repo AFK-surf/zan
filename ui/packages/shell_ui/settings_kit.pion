@@ -497,7 +497,7 @@ pub fn SkTips::trigger(self : SkTips, node : view::View, words : String) -> Unit
   let key = 1000000 + self.next.v
   let kept : Array[(Int, view::View, String)] = []
   for a in self.anchors.v {
-    if !signals::untracked(fn() { a.1.leaving() }) {
+    if a.1.alive() && !signals::untracked(fn() { a.1.leaving() }) {
       kept.push(a)
     }
   }

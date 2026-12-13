@@ -1,0 +1,173 @@
+// Warm keep-alive tests for `build_settings_panel`:
+// 1. Lazy mount: zero Settings subtree construction before first open.
+// 2. Warm reuse: builder counters remain 1 across close + 2 reopens (zero rebuild, zero node leak).
+// 3. Dormant isolation: closed state never intercepts pointer/keyboard/focus events.
+// 4. Preserved semantics after reopen: close_on_outside=false, IME Escape guard, Cursor::Arrow,
+//    scroll reset to top, and 0 contrast faults in Light & Dark.
+
+import "lg"
+import "signals"
+import "ui"
+import "view"
+import "test_state"
+
+test "build_settings_panel: lazy mount, warm keep-alive (builder count == 1 across 3 opens), dormant isolation, IME Esc, close_on_outside=false, scroll reset, and Cursor::Arrow" {
+  test_state::isolated(fn() {
+    let open = signals::signal(false)
+    let dark = signals::signal(false)
+    let active_tab = signals::signal(SETTINGS_TAB_GENERAL)
+    let open_seq = signals::signal(0)
+    let filter_field = ui::Field::new()
+
+    let banner_builds : signals::Ref[Int] = ui::ref_new(0)
+    let general_builds : signals::Ref[Int] = ui::ref_new(0)
+    let close_calls : signals::Ref[Int] = ui::ref_new(0)
+    let bg_clicks : signals::Ref[Int] = ui::ref_new(0)
+
+    let t = ui::Tester::tree(
+      fn(root : view::View) -> Unit {
+        let _ = root.box(fn(bg : view::View) -> Unit {
+          let _ = bg.fill().center()
+          let _ = sk_button(bg, fn() { "Background Action" }, fn() { bg_clicks.v = bg_clicks.v + 1 }, text_by=fn() { "Background Action" })
+        })
+        build_settings_panel(
+          root,
+          SettingsPanelProps::{
+            open: fn() { open.get() },
+            dark: fn() { dark.get() },
+            active_tab: active_tab,
+            filter_field: Some(filter_field),
+            on_close: fn() -> Unit {
+              close_calls.v = close_calls.v + 1
+              open.set(false)
+            },
+          },
+          banner=Some(fn(_pane : view::View) -> Unit {
+            banner_builds.v = banner_builds.v + 1
+          }),
+          extra_general=Some(fn(v : view::View, _q : () -> String) -> Unit {
+            general_builds.v = general_builds.v + 1
+            for i in 0..<24 {
+              let label = "Setting Item \{i}"
+              let _ = sk_button(v, fn() { label }, fn() { () }, text_by=fn() { label })
+            }
+          }),
+          open_seq=fn() { open_seq.get() },
+        )
+      },
+      w=1280.0,
+      h=720.0,
+      theme=lg::ui_theme,
+    )
+    t.draw()
+
+    // 1. Lazy mount: nothing built before first open, background button works.
+    debug_assert(banner_builds.v == 0, "Settings banner must not build before first open, got \{banner_builds.v}")
+    debug_assert(general_builds.v == 0, "Settings general tab must not build before first open, got \{general_builds.v}")
+    debug_assert(t.query(view::Role::Dialog, label="Settings") is None, "Settings dialog must not exist before first open")
+    t.click(view::Role::Button, label="Background Action")
+    t.draw()
+    debug_assert(bg_clicks.v == 1, "Background button must work before Settings ever opens")
+
+    let alive_nodes = fn() -> Int {
+      match ui::view_tree() {
+        Some(tree) => tree.alive()
+        None => 0
+      }
+    }
+
+    // 2. First open: builds exactly once.
+    open_seq.set(1)
+    open.set(true)
+    t.run_for(300.0)
+    t.draw()
+    debug_assert(banner_builds.v == 1, "First open must build Settings shell once, got \{banner_builds.v}")
+    debug_assert(general_builds.v == 1, "First open must build General tab once, got \{general_builds.v}")
+    debug_assert(t.query(view::Role::Dialog, label="Settings") is Some(_), "Settings dialog must be visible on first open")
+    let nodes_after_open_1 = alive_nodes()
+    debug_assert(t.contrast_faults().length() == 0, "Light Settings must have 0 contrast faults on first open")
+
+    // Scroll down in General tab so we can verify scroll resets to top on reopen.
+    let first_item_top_1 = t.get(view::Role::Button, label="Setting Item 0").rect.1
+    let _ = t.scroll_all_to_end()
+    t.run_for(300.0)
+    t.draw()
+    let first_item_scrolled = t.get(view::Role::Button, label="Setting Item 0").rect.1
+    debug_assert(first_item_scrolled < first_item_top_1 - 20.0, "General tab must scroll down before close")
+
+    // 3. close_on_outside=false: scrim click keeps Settings open and shows Cursor::Arrow.
+    t.move_to(12.0, 12.0)
+    debug_assert(t.cursor() == view::Cursor::Arrow, "Scrim cursor must be Arrow")
+    t.tap(12.0, 12.0)
+    t.run_for(200.0)
+    debug_assert(open.get() && close_calls.v == 0, "Clicking outside scrim must not close Settings")
+
+    // 4. IME Escape guard: composing preedit Escape must not close Settings.
+    t.click(view::Role::TextField, label="Filter Settings")
+    t.compose("に")
+    t.key(ui::key_escape)
+    t.draw()
+    debug_assert(open.get() && close_calls.v == 0, "Escape during IME preedit must not close Settings")
+    t.compose("")
+    t.draw()
+
+    // 5. Real Escape closes Settings -> plays close animation -> enters dormant state.
+    t.key(ui::key_escape)
+    t.run_for(300.0)
+    t.draw()
+    debug_assert(!open.get() && close_calls.v == 1, "Non-IME Escape must close Settings")
+    debug_assert(t.query(view::Role::Dialog, label="Settings") is None, "Dormant Settings must not be exposed to a11y")
+    let (_, _, ime_w, ime_h) = t.ime_rect()
+    debug_assert(ime_w == 0.0 && ime_h == 0.0, "Dormant Settings must release IME caret (got \{ime_w}x\{ime_h})")
+
+    // Dormant Settings must never block pointer/keyboard interaction on background UI.
+    t.click(view::Role::Button, label="Background Action")
+    t.draw()
+    debug_assert(bg_clicks.v == 2, "Background button must remain clickable while Settings is dormant")
+
+    // 6. Reopen #2: ZERO rebuild, scroll reset to top, filter focused, Cursor::Arrow preserved.
+    open_seq.set(2)
+    open.set(true)
+    t.run_for(300.0)
+    t.draw()
+    debug_assert(banner_builds.v == 1, "Reopen #2 must reuse warm Settings shell (got \{banner_builds.v})")
+    debug_assert(general_builds.v == 1, "Reopen #2 must reuse warm General tab (got \{general_builds.v})")
+    debug_assert(alive_nodes() == nodes_after_open_1, "Reopen #2 must keep node count steady (\{alive_nodes()} vs \{nodes_after_open_1})")
+    let first_item_top_2 = t.get(view::Role::Button, label="Setting Item 0").rect.1
+    debug_assert((first_item_top_2 - first_item_top_1).abs() <= 1.0, "Reopen #2 must reset scroll to top (\{first_item_top_2} vs \{first_item_top_1})")
+    debug_assert(t.get(view::Role::TextField, label="Filter Settings").focused, "Reopen #2 must focus filter field")
+
+    let dlg = t.get(view::Role::Dialog, label="Settings").rect
+    t.move_to(dlg.0 + 4.0, dlg.1 + 4.0)
+    debug_assert(t.cursor() == view::Cursor::Arrow, "Blank Settings panel ground must keep Cursor::Arrow after reopen")
+    t.move_to(12.0, 12.0)
+    debug_assert(t.cursor() == view::Cursor::Arrow, "Scrim must keep Cursor::Arrow after reopen")
+
+    // 7. Mid-exit (+48ms) fast reopen: old close sleep timer must be cancelled (never sleeps at +120ms) and filter focuses.
+    t.key(ui::key_escape)
+    t.run_for(48.0)
+    debug_assert(!open.get(), "Escape must start closing Settings")
+    open_seq.set(3)
+    open.set(true)
+    t.run_for(300.0)
+    t.draw()
+    debug_assert(banner_builds.v == 1 && general_builds.v == 1, "Mid-exit reopen must not rebuild Settings")
+    debug_assert(t.query(view::Role::Dialog, label="Settings") is Some(_), "Mid-exit reopen must cancel old sleep timer and stay visible past +120ms")
+    debug_assert(t.get(view::Role::TextField, label="Filter Settings").focused, "Mid-exit reopen must focus filter field")
+
+    // 8. Close -> switch to Dark -> Reopen #4: ZERO rebuild, 0 contrast faults.
+    open.set(false)
+    t.run_for(300.0)
+    dark.set(true)
+    open_seq.set(4)
+    open.set(true)
+    t.run_for(300.0)
+    t.draw()
+    debug_assert(banner_builds.v == 1, "Reopen #4 must reuse warm Settings shell (got \{banner_builds.v})")
+    debug_assert(general_builds.v == 1, "Reopen #4 must reuse warm General tab (got \{general_builds.v})")
+    debug_assert(alive_nodes() == nodes_after_open_1, "Reopen #4 must keep node count steady (\{alive_nodes()} vs \{nodes_after_open_1})")
+    debug_assert(t.contrast_faults().length() == 0, "Dark Settings must have 0 contrast faults after warm reopen")
+
+    t.dispose()
+  })
+}

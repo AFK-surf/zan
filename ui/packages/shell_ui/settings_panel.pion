@@ -617,8 +617,13 @@ fn sp_nav_item(
 
 ///| The one selected face of a list of 32pt rows (`across`: a strip of equal cells, 2pt apart), sliding to the `at`th:
 ///| the sidebar's selected-tab wash and lift.
-fn sp_sliding_face(list : view::View, at : () -> Double, across~ : Bool = false) -> Unit {
-  let slide = sk_follow(list, at, ms=SK_SLIDE_MS)
+fn sp_sliding_face(
+  list : view::View,
+  at : () -> Double,
+  across~ : Bool = false,
+  instant~ : () -> Bool = fn() -> Bool { false },
+) -> Unit {
+  let slide = sk_follow(list, at, ms=SK_SLIDE_MS, instant=instant)
   let cell_w = fn() { ((list.laid_size_told().unwrap_or((0.0, 0.0)).0) - SP_2 * 2.0) / 3.0 }
   let _ = list.box(fn(face : view::View) -> Unit {
     let _ = face
@@ -888,32 +893,116 @@ pub fn build_settings_panel(
   // A page a person picks (the sidebar, the narrow strip, an empty state's button) is brought in; a page the search
   // jumps to as one types is there at once (typing is no cause to move the page under the caret).
   let picks : signals::Ref[Int] = ui::ref_new(0)
+  let ever_opened = signals::signal(signals::untracked(props.open))
+  let was_closed_for_slide : signals::Ref[Bool] = ui::ref_new(false)
   let pick = fn(idx : Int) -> Unit {
     clear_pre_filter()
+    was_closed_for_slide.v = false
     if props.active_tab.untracked() != idx {
       picks.v = picks.v + 1
       props.active_tab.set(idx)
     }
   }
-
-  root.show(props.open, leave=SK_CLOSE_MS, fn(dlg_wrap : view::View) -> Unit {
-    if filter_query().trim() == "" {
-      pre_filter_tab.v = None
+  root.reacts(props.open, fn(is_open : Bool) -> Unit {
+    if is_open && !ever_opened.untracked() {
+      ever_opened.set(true)
     }
+  }, at_start=false)
+
+  // Lazy-mount on first open and keep mounted warm thereafter: closing plays the full SK_CLOSE_MS exit animation
+  // and then puts the subtree to sleep (`laid_nowhere(true)`) so subsequent `Cmd+,` opens reuse all nodes with 0 rebuild.
+  root.show(fn() { ever_opened.get() }, at_once=true, fn(dlg_wrap : view::View) -> Unit {
     let close_now = shell_closes(dlg_wrap, props.on_close)
     // Opening: fades in over SK_FADE_MS while it grows from SK_OPEN_SCALE and rises SK_OPEN_LIFT over SK_OPEN_MS;
-    // closing: back over SK_CLOSE_MS (show's leave), its presses let go on the first frame of the way out.
-    let reveal = shell_reveal(
-      dlg_wrap,
-      built.v,
-      enter_ms=SK_OPEN_MS,
-      exit_ms=SK_CLOSE_MS,
-      from_scale=SK_OPEN_SCALE,
-      fade_ms=SK_FADE_MS,
-    )
-    let _ = dlg_wrap.over(view::Live::Is(true)).center().points(view::Live::By(props.open))
+    // closing: back over SK_CLOSE_MS, its presses and focus let go on the first frame of the way out, then dormant.
+    let start = if built.v { 0.0 } else { 1.0 }
+    let way = motion::NodeWay::new(start)
+    let fade = motion::NodeWay::new(start)
+    let dormant = signals::signal(false)
+    let cancel_sleep : signals::Ref[() -> Unit] = ui::ref_new(fn() {})
+    let pane_scroll = view::Scroll::new()
+    let tips = sk_tips_new(root)
+    dlg_wrap.owns(fn() { (cancel_sleep.v)() })
+    let reveal_shown_on = fn(n : view::View) -> Double { fade.shown(n) }
+    let reveal_progress_on = fn(n : view::View) -> Double { way.shown(n) }
+    let reveal_scale_on = fn(n : view::View) -> Double {
+      if ui::reduced_motion() {
+        1.0
+      } else {
+        let p = way.shown(n)
+        if p >= MO_SCALE_LANDS {
+          1.0
+        } else {
+          SK_OPEN_SCALE + (1.0 - SK_OPEN_SCALE) * p
+        }
+      }
+    }
+    let _ = dlg_wrap.carries_until(fn() -> Double { way.ends_at() })
+    let _ = dlg_wrap
+    .over(view::Live::Is(true))
+    .center()
+    .points(view::Live::By(props.open))
+    .laid_nowhere(view::Live::By(fn() { dormant.get() }))
+    dlg_wrap.reacts(props.open, fn(is_open : Bool) -> Unit {
+      (cancel_sleep.v)()
+      cancel_sleep.v = fn() {}
+      if is_open {
+        if dormant.untracked() {
+          dormant.set(false)
+        }
+        if signals::untracked(filter_query).trim() == "" {
+          pre_filter_tab.v = None
+        }
+        pane_scroll.put(0.0)
+        shell_go(way, dlg_wrap, 1.0, SK_OPEN_MS)
+        shell_go(fade, dlg_wrap, 1.0, SK_FADE_MS)
+        if was_closed_for_slide.v {
+          signals::after_flush(fn() {
+            if signals::untracked(props.open) {
+              was_closed_for_slide.v = false
+            }
+          })
+        }
+      } else {
+        was_closed_for_slide.v = true
+        tips.group.dismiss()
+        if view::transition_now() {
+          let close_ms = if ui::reduced_motion() && SK_CLOSE_MS > MO_REDUCED_MS { MO_REDUCED_MS } else { SK_CLOSE_MS }
+          shell_go(way, dlg_wrap, 0.0, SK_CLOSE_MS)
+          shell_go(fade, dlg_wrap, 0.0, SK_CLOSE_MS)
+          let sleep_at = dlg_wrap.cause_at() + close_ms
+          cancel_sleep.v = dlg_wrap.at_moment(sleep_at, fn() -> Unit {
+            cancel_sleep.v = fn() {}
+            if !signals::untracked(props.open) {
+              way.stop()
+              fade.stop()
+              way.put(0.0)
+              fade.put(0.0)
+              pane_scroll.put(0.0)
+              dormant.set(true)
+            }
+          })
+        } else {
+          way.stop()
+          fade.stop()
+          way.put(0.0)
+          fade.put(0.0)
+          pane_scroll.put(0.0)
+          dormant.set(true)
+        }
+      }
+    })
+    let slide_instant = fn() -> Bool {
+      !signals::untracked(props.open) || dormant.untracked() || was_closed_for_slide.v
+    }
     dlg_wrap.reacts(filter_query, fn(raw : String) -> Unit {
       let qq = raw.trim()
+      if !signals::untracked(props.open) {
+        if qq == "" {
+          pre_filter_tab.v = None
+        }
+        return
+      }
       let cur = props.active_tab.untracked()
       if qq == "" {
         match pre_filter_tab.v {
@@ -970,10 +1059,9 @@ pub fn build_settings_panel(
       .over(view::Live::Is(true))
       .ground(view::Live::By(fn() {
         let base = if (props.dark)() { 0x00000066L } else { 0x0000002EL }
-        lg::alpha(base, reveal.shown_on(scrim))
+        lg::alpha(base, reveal_shown_on(scrim))
       }))
     })
-    let tips = sk_tips_new(root)
     let body = dlg_wrap.box(fn(b : view::View) -> Unit {
       sp_tips.provide_is(b, Some(tips))
       let _ = b.over(view::Live::Is(true)).center()
@@ -984,27 +1072,65 @@ pub fn build_settings_panel(
       props.open,
       close_now,
       fn(dlg_box : view::View, _d : headless::Dialog) -> Unit {
-        reveal.grows(dlg_box)
-        let lift = fn() -> Double { if ui::reduced_motion() { SP_0 } else { SK_OPEN_LIFT * (1.0 - reveal.progress_on(dlg_box)) } }
+        let _ = dlg_box
+        .alpha(view::Live::By(fn() { reveal_shown_on(dlg_box) }))
+        .scale(view::Live::By(fn() { reveal_scale_on(dlg_box) }), about=view::Pivot::At(0.5, 0.5))
+        let lift = fn() -> Double { if ui::reduced_motion() { SP_0 } else { SK_OPEN_LIFT * (1.0 - reveal_progress_on(dlg_box)) } }
         let _ = dlg_box.offset(view::Live::By(fn() { (SP_0, lift()) }))
-        // A new session (`open_seq`) reaching a Settings already open follows the same rule as one that opens it
-        // (`first_takes` below, run once as the layer opens): at large the filter field takes the focus; at a
-        // section the dialog itself does, wherever the focus was (the field: no ring or caret left lit; a
-        // section's button: Enter must not press it and leave the section just asked for). Not as Settings goes:
-        // a session that closes it gives the focus to its own overlay.
-        dlg_box.reacts(open_seq, fn(_seq : Int) -> Unit {
-          if !(props.open)() {
-            return
+        // Re-focus on reopen or a new session (`open_seq`) reaching an already-open Settings, and release focus
+        // immediately on close so a warm-mounted panel never holds focus or an IME caret while hidden.
+        let focus_needed : signals::Ref[Bool] = ui::ref_new(false)
+        let last_focus_open : signals::Ref[Bool] = ui::ref_new(signals::untracked(props.open))
+        let last_focus_seq : signals::Ref[Int] = ui::ref_new(signals::untracked(open_seq))
+        let cancel_focus : signals::Ref[() -> Unit] = ui::ref_new(fn() {})
+        dlg_box.owns(fn() { (cancel_focus.v)() })
+        let apply_focus = fn() -> Bool {
+          if !dlg_box.alive() || !signals::untracked(props.open) {
+            return true
           }
           if focus_filter() {
             match props.filter_field {
-              Some(ff) => ff.focus()
-              None => ()
+              Some(ff) => {
+                ff.focus()
+                ff.focused()
+              }
+              None => true
             }
           } else {
-            let _ = dlg_box.ask_focus()
+            dlg_box.ask_focus()
           }
-        })
+        }
+        dlg_box.reacts(fn() { (props.open(), open_seq(), dlg_wrap.left_out()) }, fn(state : (Bool, Int, Bool)) -> Unit {
+          let (is_open, seq, is_out) = state
+          (cancel_focus.v)()
+          cancel_focus.v = fn() {}
+          if !is_open {
+            last_focus_open.v = false
+            focus_needed.v = false
+            if dlg_box.has_focus_within() {
+              dlg_box.focus_let_go()
+            }
+            return
+          }
+          if !last_focus_open.v || seq != last_focus_seq.v {
+            last_focus_open.v = true
+            last_focus_seq.v = seq
+            focus_needed.v = true
+          }
+          if focus_needed.v && !is_out {
+            if apply_focus() {
+              focus_needed.v = false
+            } else {
+              // Mid-exit reopen (`!is_out`): `presses`/`focusable` commit on the next `Tree::pull()`, so retry once.
+              cancel_focus.v = dlg_box.at_moment(dlg_box.cause_at() + 1.0, fn() -> Unit {
+                cancel_focus.v = fn() {}
+                if focus_needed.v && apply_focus() {
+                  focus_needed.v = false
+                }
+              }, later=true)
+            }
+          }
+        }, at_start=false)
         let _ = lg::liquid_dialog_shell_node(
           dlg_box,
           fn(shell : view::View) -> Unit {
@@ -1012,7 +1138,7 @@ pub fn build_settings_panel(
             let _ = shell_float_rim(
               shell,
               fn() { ((live_win_w() - dlg_w()) / 2.0, (live_win_h() - dlg_h()) / 2.0) },
-              enters=fn() { (SP_0, lift(), reveal.scale_on(dlg_box)) },
+              enters=fn() { (SP_0, lift(), reveal_scale_on(dlg_box)) },
             )
             let _ = shell
             .width(view::Live::By(fn() { Some(dlg_w()) }))
@@ -1048,14 +1174,14 @@ pub fn build_settings_panel(
                 let _ = grp.gap(view::Live::Is(SP_4))
                 // One selected face for the list, sliding to the page shown (from a pick, or the search taking you to
                 // the page that has the match): the sidebar's selected-tab wash and lift.
-                sp_sliding_face(grp, fn() { sp_cat_pos(props.active_tab.get()).to_double() })
+                sp_sliding_face(grp, fn() { sp_cat_pos(props.active_tab.get()).to_double() }, instant=slide_instant)
                 for c in sp_categories() {
                   sp_nav_item(grp, c, props, filter_query, general_has_match, pick)
                 }
               })
               nav.show(is_narrow, at_once=true, fn(line : view::View) -> Unit {
                 let _ = line.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(SP_2))
-                sp_sliding_face(line, fn() { sp_cat_pos(props.active_tab.get()).to_double() }, across=true)
+                sp_sliding_face(line, fn() { sp_cat_pos(props.active_tab.get()).to_double() }, across=true, instant=slide_instant)
                 for c in sp_categories() {
                   sp_strip_item(line, c, props, filter_query, general_has_match, pick)
                 }
@@ -1077,7 +1203,7 @@ pub fn build_settings_panel(
               pane.reacts(fn() { props.active_tab.get() }, fn(tab : Int) -> Unit {
                 let from = sp_cat_pos(last_tab.v)
                 last_tab.v = tab
-                if picks.v == page_seen.v {
+                if !signals::untracked(props.open) || picks.v == page_seen.v {
                   page_way.put(1.0)
                   return
                 }
@@ -1103,7 +1229,7 @@ pub fn build_settings_panel(
                 None => ()
               }
 
-              let _ = shell_scroll_box(pane, dark_by=props.dark, fn(sc : view::View) -> Unit {
+              let _ = shell_scroll_box(pane, scroll=pane_scroll, dark_by=props.dark, fn(sc : view::View) -> Unit {
                 let _ = sc.padding(view::Live::By(fn() {
                   let h = if live_win_w() < 420.0 { SP_12 } else { SP_20 }
                   (h, SP_4, h, SP_24)
