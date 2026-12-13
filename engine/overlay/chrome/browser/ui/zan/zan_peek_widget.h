@@ -11,6 +11,7 @@
 #include "base/memory/raw_ptr.h"
 #include "base/memory/weak_ptr.h"
 #include "base/scoped_multi_source_observation.h"
+#include "base/timer/timer.h"
 #include "base/values.h"
 #include "content/public/browser/web_contents_delegate.h"
 #include "ui/gfx/geometry/rect.h"
@@ -41,18 +42,25 @@ namespace zan {
 class ZanPeekRootView;
 class ZanPeekTabArming;
 
-// Arc-style Peek: previews a link in a large rounded floating card above the
-// current page without creating a tab.
+// Peek: previews a link in a large rounded floating card above the current
+// page without creating a tab.
 //
 // The card is a frameless translucent `views::Widget` parented to the browser
-// window that covers the content area with a dimmed veil (click to dismiss)
-// and centers a card at ~84% of it: a native control bar (Open as Tab, Split
-// View, Close) above a real `views::WebView`. The WebContents is created in
-// the browser window's Profile, so it shares cookies, storage, logins and
-// profile-wide extension content scripts with normal tabs. It is owned here
-// until it is either discarded (Close) or handed to the tab strip intact
-// (PromoteToTab / PromoteToSplit), where TabFeatures attaches the full set of
-// tab helpers.
+// window that covers the content area with a dimmed veil (click to dismiss):
+// a real `views::WebView` 80% wide and full height (moved left, then
+// narrowed, where its right margin cannot hold its side buttons), the side
+// buttons (Close, Open as Tab, Split View) right of it. The WebContents is
+// created in the browser window's Profile, so it shares cookies, storage,
+// logins and profile-wide extension content scripts with normal tabs. It is
+// owned here until it is either discarded (Close) or handed to the tab strip
+// intact (PromoteToTab / PromoteToSplit), where TabFeatures attaches the full
+// set of tab helpers.
+//
+// Its life: opening (the page taking no input till it lands), open, closing
+// (its widget and page held, muted and taking no input, till the close ends),
+// closed. Every step is tied to the Peek it began with (open_generation_,
+// closing_generation_), so nothing late or re-entrant acts on another. Here
+// it lands and closes at once; the motion between is laid on these steps.
 //
 // Owned by the sidebar `ZanShellView` of the same browser window.
 class ZanPeekWidget : public content::WebContentsDelegate,
@@ -168,14 +176,46 @@ class ZanPeekWidget : public content::WebContentsDelegate,
   bool EnsureWidget();
   void SyncBounds();
   void ShowAndFocus();
+  struct Opening;
+  struct Closing;
+  // An Open succeeded (`was_shown`: the Peek shown already, taken to another
+  // page): a new open generation, shown and focused, opening if it is new.
+  void DidOpen(bool was_shown);
+  // A Peek shown anew opens: the page takes no input till it lands (at once,
+  // or by a deadline of its own if nothing lands it).
+  void BeginOpening();
+  // Lands the opening with `generation`; once, and only that opening.
+  void OnLanded(uint64_t generation);
+  // Ends any opening: the page's input given back.
+  void CancelOpening();
+  // `torn_down`: the Peek widget is being destroyed natively: the close ends
+  // at once, the widget not hidden.
+  bool CloseInternal(bool torn_down);
+  // How a close ends: its widget hidden; or being destroyed natively (not
+  // hidden); or this owner going (not hidden, nothing posted).
+  enum class ClosingEnd { kHide, kTornDown, kOwnerGone };
+  // Ends the close with `generation`: the root's layers put back at once, the
+  // widget and page deleted after this call stack. Only that close.
+  void FinishClosing(uint64_t generation,
+                     ClosingEnd end = ClosingEnd::kHide);
+  void PostDeletePending();
   // Detaches the WebContents from the WebView and this delegate (cancelling
   // its JavaScript dialogs first) and returns ownership to the caller. May
   // return null if a dialog callback re-entered and discarded the page.
-  std::unique_ptr<content::WebContents> TakeContents();
+  // `detach_view`: false keeps it shown in the WebView (a closing Peek's);
+  // `cancel_dialogs`: false where the caller cancelled them already. Any
+  // opening ends before the page leaves.
+  std::unique_ptr<content::WebContents> TakeContents(
+      bool detach_view = true,
+      bool cancel_dialogs = true);
   // Cancels the Peek page's dialogs with reset_state=true while this is still
   // its delegate. Re-entrancy safe.
   void CancelPageDialogs();
   void CloseIfFocusMovedToBrowser();
+  // Esc: closes Peek, or first asks to confirm while a field has focus.
+  void OnEscape();
+  // Another document in the page's main frame: Esc asks anew.
+  void OnPrimaryPageChanged();
   // A JavaScript dialog of the Peek page closed: give Peek its focus back, as
   // the dialog hands activation to the browser window, which would otherwise
   // read as a click back into the browser.
@@ -189,6 +229,8 @@ class ZanPeekWidget : public content::WebContentsDelegate,
   raw_ptr<BrowserWindowInterface> browser_;
 
   std::unique_ptr<content::WebContents> contents_;
+  class PageObserver;
+  std::unique_ptr<PageObserver> page_observer_;
   std::unique_ptr<views::Widget> widget_;
   raw_ptr<ZanPeekRootView> root_view_ = nullptr;
   raw_ptr<views::WebView> web_view_ = nullptr;
@@ -209,6 +251,19 @@ class ZanPeekWidget : public content::WebContentsDelegate,
   // Bumped whenever `contents_` is created or handed off, so posted work for
   // one Peek page never acts on the next.
   uint64_t contents_generation_ = 0;
+  // Bumped by every Open that succeeds (Peek shown, or the shown one taken to
+  // another page): a close begun before it never goes on after it.
+  uint64_t open_generation_ = 0;
+  std::unique_ptr<Opening> opening_;
+  uint64_t landing_generation_ = 0;
+  base::OneShotTimer landing_deadline_;
+  std::unique_ptr<Closing> closing_;
+  uint64_t closing_generation_ = 0;
+  base::OneShotTimer closing_deadline_;
+  // The open generation whose close is cancelling its page's dialogs: a
+  // Close() of that same Peek from a dialog callback is not a second one (a
+  // Peek opened since is closed as any).
+  std::optional<uint64_t> closing_open_generation_;
   // Arms this window's tabs for Alt/Option+click into Peek.
   std::unique_ptr<ZanPeekTabArming> tab_arming_;
   base::RepeatingClosureList state_changed_callbacks_;
