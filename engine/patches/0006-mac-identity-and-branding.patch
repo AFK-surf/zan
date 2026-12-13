@@ -196,3 +196,131 @@ index 74413e10aaeef9a863af3b0a6087f62ae4abcada..635bf878a0246a3ae3d799fdb1b72d55
  
    def NameOrOffset(self):
      key = 'name' if 'name' in self.attrs else 'offset'
+diff --git a/chrome/browser/ui/views/frame/browser_window_property_manager_win.cc b/chrome/browser/ui/views/frame/browser_window_property_manager_win.cc
+index f30fa63a0cfcb15c279f3dee67a2244fed4e2439..9893d5321dbe22c3aad9dc6d8c32d070fc2d1ffe 100644
+--- a/chrome/browser/ui/views/frame/browser_window_property_manager_win.cc
++++ b/chrome/browser/ui/views/frame/browser_window_property_manager_win.cc
+@@ -4,8 +4,12 @@
+ 
+ #include "chrome/browser/ui/views/frame/browser_window_property_manager_win.h"
+ 
++#include <windows.h>
++
++#include "base/base_paths.h"
+ #include "base/command_line.h"
+ #include "base/functional/bind.h"
++#include "base/path_service.h"
+ #include "base/strings/utf_string_conversions.h"
+ #include "base/win/windows_version.h"
+ #include "chrome/browser/browser_process.h"
+@@ -17,9 +21,11 @@
+ #include "chrome/browser/ui/browser_init_state.h"
+ #include "chrome/browser/ui/browser_window/public/browser_window_interface.h"
+ #include "chrome/browser/ui/views/frame/browser_view.h"
++#include "chrome/browser/ui/zan/zan_win_identity_policy.h"
+ #include "chrome/browser/web_applications/extensions/web_app_extension_shortcut.h"
+ #include "chrome/browser/web_applications/web_app_helpers.h"
+ #include "chrome/common/pref_names.h"
++#include "chrome/install_static/install_util.h"
+ #include "components/prefs/pref_service.h"
+ #include "extensions/browser/extension_registry.h"
+ #include "ui/base/win/shell.h"
+@@ -72,6 +78,31 @@ void BrowserWindowPropertyManager::UpdateWindowProperties() {
+                 profile->GetPath())
+           : shell_integration::win::GetAppUserModelIdForBrowser(
+                 profile->GetPath());
++  // ZAN_WIN_TASKBAR_IDENTITY: Group normal/popup Zan browser windows under the
++  // unsuffixed base AppUserModelID ("AFKSurf.Zan") matching Zan.lnk, while
++  // leaving PWAs / DevTools / floating app windows untouched.
++  const auto zan_window_kind = [](BrowserWindowInterface::Type type) {
++    switch (type) {
++      case BrowserWindowInterface::Type::TYPE_NORMAL:
++        return zan::WinBrowserWindowKind::kNormal;
++      case BrowserWindowInterface::Type::TYPE_POPUP:
++        return zan::WinBrowserWindowKind::kPopup;
++      case BrowserWindowInterface::Type::TYPE_APP:
++        return zan::WinBrowserWindowKind::kApp;
++      case BrowserWindowInterface::Type::TYPE_APP_POPUP:
++        return zan::WinBrowserWindowKind::kAppPopup;
++      case BrowserWindowInterface::Type::TYPE_DEVTOOLS:
++        return zan::WinBrowserWindowKind::kDevTools;
++      case BrowserWindowInterface::Type::TYPE_FLOATING:
++        return zan::WinBrowserWindowKind::kFloating;
++    }
++    return zan::WinBrowserWindowKind::kOther;
++  }(browser->GetType());
++  const bool use_zan_taskbar_identity =
++      zan::ShouldApplyZanTaskbarIdentity(zan_window_kind);
++  if (use_zan_taskbar_identity) {
++    app_id = install_static::GetBaseAppId();
++  }
+   // Apps set their relaunch details based on app's details.
+   if (browser->GetType() == BrowserWindowInterface::Type::TYPE_APP ||
+       browser->GetType() == BrowserWindowInterface::Type::TYPE_APP_POPUP) {
+@@ -95,7 +126,35 @@ void BrowserWindowPropertyManager::UpdateWindowProperties() {
+   base::FilePath icon_path;
+   std::wstring command_line_string;
+   std::wstring pinned_name;
+-  if ((browser->GetType() == BrowserWindowInterface::Type::TYPE_NORMAL ||
++  bool used_zan_relaunch = false;
++  if (use_zan_taskbar_identity) {
++    base::FilePath exe_path;
++    if (base::PathService::Get(base::FILE_EXE, &exe_path)) {
++      const auto is_regular_file = [](const std::wstring& path) {
++        if (path.empty()) {
++          return false;
++        }
++        const DWORD attrs = ::GetFileAttributesW(path.c_str());
++        return attrs != INVALID_FILE_ATTRIBUTES &&
++               !(attrs & FILE_ATTRIBUTE_DIRECTORY);
++      };
++      const zan::WinLauncherPaths candidates =
++          zan::ResolveWinLauncherPaths(exe_path.value());
++      const bool launcher_exists = is_regular_file(candidates.launcher_exe);
++      const bool icon_exists =
++          launcher_exists && is_regular_file(candidates.icon_ico);
++      const zan::WinRelaunchDetails details = zan::ResolveWinRelaunchDetails(
++          exe_path.value(), launcher_exists, icon_exists);
++      if (!details.command_line.empty()) {
++        command_line_string = details.command_line;
++        icon_path = base::FilePath(details.icon_path);
++        pinned_name = details.pinned_name;
++        used_zan_relaunch = true;
++      }
++    }
++  }
++  if (!used_zan_relaunch &&
++      (browser->GetType() == BrowserWindowInterface::Type::TYPE_NORMAL ||
+        browser->GetType() == BrowserWindowInterface::Type::TYPE_POPUP) &&
+       shortcut_manager &&
+       profile->GetPrefs()->HasPrefPath(prefs::kProfileIconVersion) &&
+diff --git a/chrome/install_static/chromium_install_modes.h b/chrome/install_static/chromium_install_modes.h
+index a6d969df56d13d94eaa968934f909d6fd23b5f2f..8bffaf736bc08c0fc936f00877768b11f51c7a04 100644
+--- a/chrome/install_static/chromium_install_modes.h
++++ b/chrome/install_static/chromium_install_modes.h
+@@ -54,8 +54,9 @@ inline constexpr auto kInstallModes = std::to_array<InstallConstants>({
+         .logo_suffix = L"",  // No logo suffix for the primary install mode.
+         .app_guid =
+             L"",  // Empty app_guid since no integration with Google Update.
+-        .base_app_name = L"Chromium",              // A distinct base_app_name.
+-        .base_app_id = L"Chromium",                // A distinct base_app_id.
++        // ZAN_WIN_APP_IDENTITY
++        .base_app_name = L"Zan",                   // A distinct base_app_name.
++        .base_app_id = L"AFKSurf.Zan",             // A distinct base_app_id.
+         .browser_prog_id_prefix = L"ChromiumHTM",  // Browser ProgID prefix.
+         .browser_prog_id_description =
+             L"Chromium HTML Document",  // Browser ProgID description.
+diff --git a/components/embedder_support/user_agent_utils.cc b/components/embedder_support/user_agent_utils.cc
+index afd1e4c4d2a8818be87dabce8b38ac1eac865da5..a62ad3fce38bf74b9467aaf070b50e7c605eb174 100644
+--- a/components/embedder_support/user_agent_utils.cc
++++ b/components/embedder_support/user_agent_utils.cc
+@@ -164,6 +164,9 @@ const blink::UserAgentBrandList GetUserAgentBrandList(
+   std::optional<std::string> brand;
+ #if !BUILDFLAG(CHROMIUM_BRANDING)
+   brand = version_info::GetProductName();
++#else
++  // ZAN_SEC_CH_UA_BRAND
++  brand = "Zan";
+ #endif
+ 
+   std::string brand_version =

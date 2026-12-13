@@ -15,9 +15,10 @@ import (
 )
 
 const (
-	appName      = "Zan"
-	publisher    = "AFK-surf"
-	uninstallKey = `Software\Microsoft\Windows\CurrentVersion\Uninstall\Zan`
+	appName           = "Zan"
+	publisher         = "AFK-surf"
+	zanAppUserModelID = "AFKSurf.Zan"
+	uninstallKey      = `Software\Microsoft\Windows\CurrentVersion\Uninstall\Zan`
 	clientKey    = `Software\Clients\StartMenuInternet\Zan`
 	progIDHTML   = "ZanHTML"
 
@@ -105,11 +106,11 @@ func createShortcutsAt(instDir, smDir, desktop string, createDesktop bool) error
 	ico := filepath.Join(instDir, "zan.ico")
 
 	specs := []shortcutSpec{
-		{path: filepath.Join(smDir, appName+".lnk"), target: launcher, args: "", icon: ico},
+		{path: filepath.Join(smDir, appName+".lnk"), target: launcher, args: "", icon: ico, appUserModelID: zanAppUserModelID},
 		{path: filepath.Join(smDir, "Uninstall "+appName+".lnk"), target: uninst, args: "--uninstall", icon: ico},
 	}
 	if createDesktop {
-		specs = append(specs, shortcutSpec{path: filepath.Join(desktop, appName+".lnk"), target: launcher, args: "", icon: ico})
+		specs = append(specs, shortcutSpec{path: filepath.Join(desktop, appName+".lnk"), target: launcher, args: "", icon: ico, appUserModelID: zanAppUserModelID})
 	}
 
 	return applyShortcutsAtomically(specs, writeShortcutsCOM)

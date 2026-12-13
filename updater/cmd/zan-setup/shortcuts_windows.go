@@ -24,7 +24,22 @@ const (
 	clsctxInprocServer      = 0x1
 	rpcEChangedMode         = int32(-2147417850) // 0x80010106
 	swShowNormal            = 1
+	vtLPWSTR                = 31
 )
+
+type propertyKey struct {
+	fmtid winGUID
+	pid   uint32
+}
+
+type propVariant struct {
+	vt         uint16
+	wReserved1 uint16
+	wReserved2 uint16
+	wReserved3 uint16
+	val        unsafe.Pointer
+	pad        uintptr
+}
 
 var (
 	// CLSID_ShellLink {00021401-0000-0000-C000-000000000046}
@@ -48,11 +63,29 @@ var (
 		Data3: 0x0000,
 		Data4: [8]byte{0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46},
 	}
+	// IID_IPropertyStore {886D8EEB-8CF2-4446-8D02-CDBA1DBDCF99}
+	iidIPropertyStore = winGUID{
+		Data1: 0x886D8EEB,
+		Data2: 0x8CF2,
+		Data3: 0x4446,
+		Data4: [8]byte{0x8D, 0x02, 0xCD, 0xBA, 0x1D, 0xBD, 0xCF, 0x99},
+	}
+	// PKEY_AppUserModel_ID {9F4C2855-9F79-4B39-A8D0-E1D42DE1D5F3}, 5
+	pkeyAppUserModelID = propertyKey{
+		fmtid: winGUID{
+			Data1: 0x9F4C2855,
+			Data2: 0x9F79,
+			Data3: 0x4B39,
+			Data4: [8]byte{0xA8, 0xD0, 0xE1, 0xD4, 0x2D, 0xE1, 0xD5, 0xF3},
+		},
+		pid: 5,
+	}
 
 	ole32                = syscall.NewLazyDLL("ole32.dll")
 	procCoInitializeEx   = ole32.NewProc("CoInitializeEx")
 	procCoUninitialize   = ole32.NewProc("CoUninitialize")
 	procCoCreateInstance = ole32.NewProc("CoCreateInstance")
+	procPropVariantClear = ole32.NewProc("PropVariantClear")
 
 	procShellExecuteW = shell32.NewProc("ShellExecuteW")
 )
@@ -99,6 +132,21 @@ type iPersistFileVtbl struct {
 
 type iPersistFile struct {
 	vtbl *iPersistFileVtbl
+}
+
+type iPropertyStoreVtbl struct {
+	QueryInterface uintptr // 0
+	AddRef         uintptr // 1
+	Release        uintptr // 2
+	GetCount       uintptr // 3
+	GetAt          uintptr // 4
+	GetValue       uintptr // 5
+	SetValue       uintptr // 6
+	Commit         uintptr // 7
+}
+
+type iPropertyStore struct {
+	vtbl *iPropertyStoreVtbl
 }
 
 func hrFailed(r1 uintptr) bool {
@@ -149,6 +197,12 @@ func (sl *iShellLinkW) release() {
 func (pf *iPersistFile) release() {
 	if pf != nil && pf.vtbl != nil {
 		_, _, _ = syscall.SyscallN(pf.vtbl.Release, uintptr(unsafe.Pointer(pf)))
+	}
+}
+
+func (ps *iPropertyStore) release() {
+	if ps != nil && ps.vtbl != nil {
+		_, _, _ = syscall.SyscallN(ps.vtbl.Release, uintptr(unsafe.Pointer(ps)))
 	}
 }
 
@@ -214,6 +268,52 @@ func (sl *iShellLinkW) queryPersistFile() (*iPersistFile, error) {
 	return pf, nil
 }
 
+func (sl *iShellLinkW) queryPropertyStore() (*iPropertyStore, error) {
+	var ps *iPropertyStore
+	r1, _, _ := syscall.SyscallN(
+		sl.vtbl.QueryInterface,
+		uintptr(unsafe.Pointer(sl)),
+		uintptr(unsafe.Pointer(&iidIPropertyStore)),
+		uintptr(unsafe.Pointer(&ps)),
+	)
+	if hrFailed(r1) || ps == nil {
+		return nil, formatHR("IShellLinkW.QueryInterface(IPropertyStore)", r1)
+	}
+	return ps, nil
+}
+
+func (sl *iShellLinkW) setAppUserModelID(id string) error {
+	ps, err := sl.queryPropertyStore()
+	if err != nil {
+		return err
+	}
+	defer ps.release()
+
+	ptr, err := syscall.UTF16PtrFromString(id)
+	if err != nil {
+		return fmt.Errorf("shortcut AppUserModelID %q: %w", id, err)
+	}
+	pv := propVariant{
+		vt:  vtLPWSTR,
+		val: unsafe.Pointer(ptr),
+	}
+	r1, _, _ := syscall.SyscallN(
+		ps.vtbl.SetValue,
+		uintptr(unsafe.Pointer(ps)),
+		uintptr(unsafe.Pointer(&pkeyAppUserModelID)),
+		uintptr(unsafe.Pointer(&pv)),
+	)
+	runtime.KeepAlive(ptr)
+	if hrFailed(r1) {
+		return formatHR("IPropertyStore.SetValue(AppUserModelID)", r1)
+	}
+	r1, _, _ = syscall.SyscallN(ps.vtbl.Commit, uintptr(unsafe.Pointer(ps)))
+	if hrFailed(r1) {
+		return formatHR("IPropertyStore.Commit", r1)
+	}
+	return nil
+}
+
 func checkPersistFileSaveHR(r1 uintptr) error {
 	// Per Microsoft's IPersistFile::Save contract, ONLY S_OK (0) means saved;
 	// S_FALSE (1) means not saved and must be treated as an error.
@@ -275,6 +375,11 @@ func writeOneShortcutCOM(it shortcutSpec) error {
 	}
 	if it.icon != "" && fileExists(it.icon) {
 		if err := sl.setIconLocation(it.icon, 0); err != nil {
+			return err
+		}
+	}
+	if it.appUserModelID != "" {
+		if err := sl.setAppUserModelID(it.appUserModelID); err != nil {
 			return err
 		}
 	}
