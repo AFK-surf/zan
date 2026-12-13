@@ -25,12 +25,15 @@
         <time class="cl-date" datetime="2026-12-13">December 13, 2026</time>
         <span class="cl-chip">Chromium 160</span>
       </div>
-      <h2 class="cl-summary">Smooth Peek motion, sidebar multi-selection, and cleaner overlays</h2>
+      <h2 class="cl-summary">Essentials, live site controls, smooth Peek motion, and cleaner overlays</h2>
       <ul class="cl-items">
-        <li>Peek now opens and closes with a smooth card-and-backdrop transition from the clicked link, paired with native GPU side buttons to close (with Escape confirmation while typing), expand into a full tab, or drop into Split View.</li>
-        <li>Select multiple tabs in the sidebar with Cmd/Ctrl-click or Shift-click to close, mute, move to another Space, or pair two tabs into Split View in one action.</li>
-        <li>Fixed loading spinner stutter on Windows after hidden surfaces detach and reattach.</li>
-        <li>Eliminated the 1-frame stale flash when reopening context menus, the Command Bar, and popovers on macOS and Windows.</li>
+        <li><strong>Essentials (12 cross-Space persistent tabs)</strong>: Upgraded top Favorites into 12 persistent cross-Space Essential tabs with active glow, audio/mute badges, unloaded dimming, and unload, reset, and split actions.</li>
+        <li><strong>Site Controls live permissions &amp; native PWA actions</strong>: Toggle per-site permissions (Camera, Microphone, Location, Notifications, Clipboard) and Install/Open PWAs directly from the Site Controls popover.</li>
+        <li><strong>Pinned Tab unload &amp; reset (<code>Ctrl/Cmd+W</code>)</strong>: Unload active Pinned Tabs on close instead of deleting them, with one-click reset back to the pinned URL.</li>
+        <li><strong>Full Peek motion &amp; native GPU side buttons</strong>: Peek opens and closes with a smooth card-and-backdrop transition from the clicked link, paired with native GPU side buttons to close (with Escape confirmation while typing), expand into a full tab, or drop into Split View.</li>
+        <li><strong>Sidebar multi-selection</strong>: Select multiple tabs in the sidebar with <code>Cmd/Ctrl</code>-click or <code>Shift</code>-click to close, mute, move to another Space, or pair two tabs into Split View in one action.</li>
+        <li><strong>Native GPU Toast alignment &amp; Chromium toast routing</strong>: Routed non-actionable Chromium native toasts (e.g. "Image copied", "Link copied") to Zan's native GPU toast widget with updated dimensions, glow shadow, and durations.</li>
+        <li><strong>Windows right-click &amp; compositor reliability</strong>: Fixed consecutive right-clicks outside the webpage context menu on Windows, fixed loading spinner stalls after hidden surfaces detach and reattach, and eliminated overlay/flyout first-frame flashes with synchronous <code>present_now</code> presentation and updated Invar (<code>2cc98003</code>).</li>
       </ul>
     </article>
 

@@ -1,10 +1,44 @@
 """Save, reopen and remove a Favorite on the native desktop."""
+from contextlib import contextmanager
+from http.server import BaseHTTPRequestHandler
 import json
+from socketserver import ThreadingTCPServer
 import sys
+import threading
 
 from userdata import read
 
 TITLE = "Saved page fixture"
+
+
+@contextmanager
+def fixture_server():
+    body = f"<title>{TITLE}</title>".encode("utf-8")
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            if self.path != "/saved":
+                self.send_error(404)
+                return
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *args):
+            pass
+
+    with ThreadingTCPServer(("127.0.0.1", 0), Handler) as server:
+        server.daemon_threads = True
+        serving = threading.Thread(target=server.serve_forever, daemon=True)
+        serving.start()
+        try:
+            yield f"http://127.0.0.1:{server.server_address[1]}/saved"
+        finally:
+            server.shutdown()
+            serving.join()
 
 
 def pages(browser):
@@ -25,8 +59,8 @@ def press(browser, label):
         browser.desktop.click(control)
 
 
-def save(browser, until):
-    target = browser.cdp("Target.createTarget", url="data:text/html,<title>Saved%20page%20fixture</title>")["targetId"]
+def save(browser, until, url):
+    target = browser.cdp("Target.createTarget", url=url)["targetId"]
     browser.control(TITLE)
     url = pages(browser)[target]
     browser.settings()

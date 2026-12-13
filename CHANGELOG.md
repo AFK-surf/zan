@@ -9,15 +9,20 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 ## [0.4.12] - 2026-12-13
 
 ### Added
+- **Essentials (12 cross-Space persistent tabs)**: Upgraded top Favorites into 12 persistent cross-Space Essential tabs with active glow, audio/mute badges, unloaded dimming, and unload/reset/split actions.
+- **Site Controls live permissions & native PWA actions**: Toggle per-site permissions (Camera, Microphone, Location, Notifications, Clipboard) and Install/Open PWAs directly from the Site Controls popover.
+- **Pinned Tab unload & reset (`Ctrl/Cmd+W`)**: Unload active Pinned Tabs on close instead of deleting them, with one-click reset back to the pinned URL.
 - Full Peek motion and native GPU side buttons: opening and closing Peek follows a smooth card-and-backdrop transition from the clicked link, with native Invar side buttons (Close with Esc/Confirm in editable inputs, Expand to full tab with pulse, and Split View drop).
 - Sidebar multi-selection: use Cmd/Ctrl-click and Shift-click to select multiple tabs and close, mute, move to another Space, or pair two tabs into Split View in a single action.
 
+### Changed
+- **Native GPU Toast alignment & Chromium toast routing**: Routed non-actionable Chromium native toasts (e.g. "Image copied", "Link copied") to Zan's native GPU toast widget with updated dimensions, glow shadow, and durations.
+
 ### Fixed
-- Fixed Windows loading spinner stutter after hidden-surface detach/reattach and added a real Win32 embed recovery regression gate.
-- Eliminated the 1-frame stale-menu flash when reopening warm-hidden overlays (context menu, Command Bar, popovers) on Windows and macOS via synchronous `mb_embed_present_now` frame presentation and Windows DWM cloaking.
+- **Windows right-click & compositor reliability**: Fixed consecutive right-clicks outside the webpage context menu on Windows, fixed Windows loading spinner stalls after hidden-surface detach/reattach (with a real Win32 embed recovery regression gate), and eliminated overlay/flyout first-frame flashes when reopening warm-hidden overlays on Windows and macOS via synchronous `present_now` (`mb_embed_present_now`) presentation, Windows DWM cloaking, and updated Invar (`2cc98003`).
 
 ### Engine
-- Rebuilt both `darwin-arm64` and `win32-x64` hosts on Chromium `160.0.8195.19` (`43a7d583`) with Pion `075b10fa` and Invar `2cc98003`, with `0.4.10 → 0.4.12` incremental `.zdelta` patches.
+- Rebuilt both `darwin-arm64` and `win32-x64` hosts on Chromium `160.0.8195.19` (`ed0b3932`) with Pion `075b10fa` and Invar `2cc98003`, with `0.4.10 → 0.4.12` incremental `.zdelta` patches.
 
 ## [0.4.10] - 2026-12-12
 
