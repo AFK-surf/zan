@@ -532,7 +532,11 @@ func hasUnsafeArgChars(s string) bool { return s == "" || strings.ContainsAny(s,
 // ElevateMachineApplyWindows launches the protected root zan-updater.exe with UAC ("runas")
 // and CWD set to workDir (installRoot, outside Application\).
 func ElevateMachineApplyWindows(protectedUpdaterExe, workDir, envelopePath, installerPath string) (int, error) {
-	if hasUnsafeArgChars(protectedUpdaterExe) || hasUnsafeArgChars(workDir) || hasUnsafeArgChars(envelopePath) || hasUnsafeArgChars(installerPath) {
+	return ElevateMachineApply(protectedUpdaterExe, workDir, envelopePath, installerPath, false)
+}
+
+func ElevateMachineApply(protectedUpdaterExe, workDir, envelopePath, candidatePath string, isDelta bool) (int, error) {
+	if hasUnsafeArgChars(protectedUpdaterExe) || hasUnsafeArgChars(workDir) || hasUnsafeArgChars(envelopePath) || hasUnsafeArgChars(candidatePath) {
 		return 1, fmt.Errorf("%w: unsafe characters in elevation arguments", ErrInvalidCandidate)
 	}
 	f, err := openLocalRegularFile(protectedUpdaterExe)
@@ -540,7 +544,11 @@ func ElevateMachineApplyWindows(protectedUpdaterExe, workDir, envelopePath, inst
 		return 1, fmt.Errorf("protected updater: %w", err)
 	}
 	_ = f.Close()
-	return RunElevated(protectedUpdaterExe, fmt.Sprintf(`machine-apply --envelope "%s" --installer "%s"`, envelopePath, installerPath), workDir)
+	flagName := "--installer"
+	if isDelta {
+		flagName = "--delta"
+	}
+	return RunElevated(protectedUpdaterExe, fmt.Sprintf(`machine-apply --envelope "%s" %s "%s"`, envelopePath, flagName, candidatePath), workDir)
 }
 
 // ExecSetupProcess runs the verified private Setup copy with fixed controlled args

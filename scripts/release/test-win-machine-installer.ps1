@@ -825,6 +825,24 @@ Set-Content -Path '$t13Out' -Value 'PASS_T13_ALL' -Encoding UTF8
     Remove-IfExists $progDataZan
     Write-Host "PASS T16: machine-apply resume / conflict / receipt / replay rows on the real root"
 
+    # T17: real root zan-updater.exe machine-apply --delta (0.4.6 -> 0.4.7 -> replay reject -> 0.4.7 -> 0.4.8)
+    Remove-IfExists $progDataZan
+    Assert-Eq (Invoke-Setup $e2eSetups["0.4.6"] "/S") 0 "T17: install 0.4.6 e2e bundle"
+    $env:ZAN_WIN_E2E_DELTA_STAGE47 = Join-Path $work "stage-0.4.7-e2e"
+    $env:ZAN_WIN_E2E_DELTA_STAGE48 = Join-Path $work "stage-0.4.8-e2e"
+    Push-Location $updaterDir
+    try {
+      & go test -v -count=1 ./internal/platform -run "^TestWindowsRealMachineDeltaApplyE2E$"
+      Assert-Eq $LASTEXITCODE 0 "T17: real root zan-updater.exe machine-apply --delta 0.4.6 -> 0.4.7 -> 0.4.8 E2E"
+    } finally {
+      Pop-Location
+      Remove-Item Env:ZAN_WIN_E2E_DELTA_STAGE47 -ErrorAction SilentlyContinue
+      Remove-Item Env:ZAN_WIN_E2E_DELTA_STAGE48 -ErrorAction SilentlyContinue
+    }
+    Uninstall-AndWait "T17"
+    Remove-IfExists $progDataZan
+    Write-Host "PASS T17: real root zan-updater.exe machine-apply --delta (0.4.6 -> 0.4.7 -> 0.4.8) and preserved Uninstall.exe verified"
+
     # T14: Authenticode-signed SFX (self-signed certificate, signtool): the installer reads its payload back
     # behind the certificate table and installs the separately signed Uninstall.exe it carries.
     $signCert = New-SelfSignedCertificate -Type CodeSigningCert -Subject "CN=Zan CI Test Signing" -CertStoreLocation Cert:\CurrentUser\My -NotAfter (Get-Date).AddDays(1)

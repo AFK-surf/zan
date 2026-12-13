@@ -321,6 +321,12 @@ func BuildDelta(oldDir, newDir, platform, fromVer, toVer, outPath string) (*Buil
 // All files are created fresh (zero xattrs copied), patched in O(1) streaming memory, verified
 // per-file by SHA-256, and verified end-to-end against expectedToTreeSHA256.
 func ApplyDelta(oldDir, deltaPath, dstDir, expectedToTreeSHA256 string) (*DeltaManifest, error) {
+	return ApplyDeltaWithTempDir(oldDir, deltaPath, dstDir, expectedToTreeSHA256, "")
+}
+
+// ApplyDeltaWithTempDir is ApplyDelta with an explicit base directory for scratch
+// patch files (e.g., an admin-only private dir during elevated Windows machine-apply).
+func ApplyDeltaWithTempDir(oldDir, deltaPath, dstDir, expectedToTreeSHA256, tempBaseDir string) (*DeltaManifest, error) {
 	f, err := os.Open(deltaPath)
 	if err != nil {
 		return nil, err
@@ -471,7 +477,7 @@ func ApplyDelta(oldDir, deltaPath, dstDir, expectedToTreeSHA256 string) (*DeltaM
 	}
 
 	// Pass 2: Stream payloads sequentially from tar.zst (OpAdd directly to file, OpPatch via temp patch file -> streaming Bspatch).
-	patchScratchDir, err := os.MkdirTemp("", "zan-zdelta-patch-*")
+	patchScratchDir, err := os.MkdirTemp(tempBaseDir, "zan-zdelta-patch-*")
 	if err != nil {
 		return nil, err
 	}

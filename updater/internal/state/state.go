@@ -40,6 +40,7 @@ type ShellActive struct {
 type PendingAppUpdate struct {
 	Version          string `json:"version"`
 	FromVersion      string `json:"fromVersion"`
+	DeltaFromVersion string `json:"deltaFromVersion,omitempty"`
 	EngineVersion    string `json:"engineVersion"`
 	TreeSHA256       string `json:"treeSha256"`
 	StagedPath       string `json:"stagedPath"`

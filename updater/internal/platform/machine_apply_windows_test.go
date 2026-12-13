@@ -8,6 +8,7 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"os"
 	"os/exec"
@@ -17,6 +18,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/AFK-surf/zan/updater/internal/delta"
+	"github.com/AFK-surf/zan/updater/internal/manifest"
 	"github.com/AFK-surf/zan/updater/internal/state"
 )
 
@@ -390,6 +393,183 @@ func TestWindowsRealRootUpdaterSelfReplacementE2E(t *testing.T) {
 		t.Fatalf("watermark after 0.4.8: wm=%+v err=%v", wm, err)
 	}
 	// Verify zero apply-* residual staging dirs under %ProgramData%\Zan\Updater.
+	entries, err := os.ReadDir(updData)
+	if err != nil {
+		t.Fatalf("readdir %s: %v", updData, err)
+	}
+	for _, e := range entries {
+		if strings.HasPrefix(e.Name(), "apply-") {
+			t.Fatalf("residual private staging dir found in %s: %s", updData, e.Name())
+		}
+	}
+}
+
+func TestWindowsRealMachineDeltaApplyE2E(t *testing.T) {
+	stage47 := os.Getenv("ZAN_WIN_E2E_DELTA_STAGE47")
+	stage48 := os.Getenv("ZAN_WIN_E2E_DELTA_STAGE48")
+	if stage47 == "" || stage48 == "" {
+		t.Skip("ZAN_WIN_E2E_DELTA_STAGE47/48 not set (invoked by test-win-machine-installer.ps1)")
+	}
+	if !IsCurrentProcessAdmin() {
+		t.Fatal("E2E delta upgrade test requires administrator privileges")
+	}
+
+	pf64, err := KnownProgramFilesX64()
+	if err != nil {
+		t.Fatalf("KnownProgramFilesX64: %v", err)
+	}
+	progData, err := KnownProgramData()
+	if err != nil {
+		t.Fatalf("KnownProgramData: %v", err)
+	}
+	installRoot := filepath.Join(pf64, "Zan")
+	appDir := filepath.Join(installRoot, MachineAppDirName)
+	rootUpdater := filepath.Join(installRoot, "zan-updater.exe")
+	rootLauncher := filepath.Join(installRoot, "ZanLauncher.exe")
+	rootUninst := filepath.Join(installRoot, "Uninstall.exe")
+	updData := filepath.Join(progData, "Zan", "Updater")
+	wmPath := filepath.Join(updData, "watermark.json")
+
+	pub, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pubB64 := base64.StdEncoding.EncodeToString(pub)
+	userStage := t.TempDir()
+
+	buildDeltaAndEnv := func(fromDir, toDir, fromVer, toVer string) (string, string) {
+		t.Helper()
+		deltaPath := filepath.Join(userStage, "Zan-Delta-"+toVer+"-from-"+fromVer+"-win32-x64.zdelta")
+		stats, err := delta.BuildDelta(fromDir, toDir, "win32-x64", fromVer, toVer, deltaPath)
+		if err != nil {
+			t.Fatalf("BuildDelta %s->%s: %v", fromVer, toVer, err)
+		}
+		now := time.Now().UTC()
+		m := manifest.Manifest{
+			SchemaVersion:    1,
+			Channel:          "stable",
+			Version:          toVer,
+			EngineVersion:    "160.0.8195.19",
+			PublishedAt:      now.Add(-5 * time.Minute).Format(time.RFC3339),
+			ExpiresAt:        now.Add(7 * 24 * time.Hour).Format(time.RFC3339),
+			MinBinaryVersion: "0.4.0",
+			RolloutPercent:   100,
+			Platforms: map[string]manifest.PlatformArtifact{
+				"win32-x64": {
+					TreeSHA256: stats.ToTreeSHA,
+					Installer: manifest.FileArtifact{
+						URL:    "releases/" + toVer + "/Zan-Setup-" + toVer + "-win32-x64.exe",
+						SHA256: strings.Repeat("d", 64),
+						Size:   stats.DeltaSize * 4,
+					},
+					Archive: manifest.FileArtifact{
+						URL:    "releases/" + toVer + "/Zan-" + toVer + "-win32-x64.zip",
+						SHA256: strings.Repeat("b", 64),
+						Size:   stats.DeltaSize * 4,
+					},
+					Deltas: []manifest.DeltaArtifact{{
+						FromVersion:    fromVer,
+						FromTreeSHA256: stats.FromTreeSHA,
+						URL:            "releases/" + toVer + "/deltas/win32-x64-from-" + fromVer + ".zdelta",
+						SHA256:         stats.DeltaSHA256,
+						Size:           stats.DeltaSize,
+						Format:         delta.DeltaFormatV1,
+					}},
+				},
+			},
+		}
+		rawM, _ := json.Marshal(m)
+		sig := ed25519.Sign(priv, append([]byte(manifest.SignatureDomainSep), rawM...))
+		rawEnv, _ := json.Marshal(manifest.Envelope{
+			SchemaVersion: 1,
+			Signed:        base64.StdEncoding.EncodeToString(rawM),
+			Sigs:          []manifest.Signature{{KeyID: "test-rel-1", Sig: base64.StdEncoding.EncodeToString(sig)}},
+		})
+		envPath := filepath.Join(userStage, "Zan-Delta-"+toVer+"-latest.json")
+		if err := os.WriteFile(envPath, rawEnv, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		return envPath, deltaPath
+	}
+
+	runRootDelta := func(workDir, envPath, deltaPath string) (string, error) {
+		cmd := exec.Command(rootUpdater, "machine-apply", "--envelope", envPath, "--delta", deltaPath)
+		cmd.Dir = workDir
+		cmd.Env = append(os.Environ(), "ZAN_TEST_PINNED_KEY_B64="+pubB64)
+		out, err := cmd.CombinedOutput()
+		return string(out), err
+	}
+
+	holdFile := func(p string) func() {
+		u16, err := syscall.UTF16PtrFromString(p)
+		if err != nil {
+			t.Fatalf("utf16 %s: %v", p, err)
+		}
+		h, err := syscall.CreateFile(u16, syscall.GENERIC_READ, syscall.FILE_SHARE_READ|syscall.FILE_SHARE_DELETE, nil, syscall.OPEN_EXISTING, syscall.FILE_ATTRIBUTE_NORMAL, 0)
+		if err != nil {
+			t.Fatalf("hold %s: %v", p, err)
+		}
+		return func() { _ = syscall.CloseHandle(h) }
+	}
+
+	updaterHash46 := fileSHA256Hex(t, rootUpdater)
+	launcherHash46 := fileSHA256Hex(t, rootLauncher)
+	uninstHash46 := fileSHA256Hex(t, rootUninst)
+
+	env47, delta47 := buildDeltaAndEnv(appDir, stage47, "0.4.6", "0.4.7")
+	release46 := holdFile(rootLauncher)
+	out, err := runRootDelta(appDir, env47, delta47)
+	release46()
+	if err != nil {
+		t.Fatalf("real delta machine-apply 0.4.6 -> 0.4.7 failed: %v\n%s", err, out)
+	}
+	if st := ReadMachineInstallState(installRoot); !st.Complete("0.4.7") {
+		t.Fatalf("after 0.4.7 delta: state=%+v", st)
+	}
+	updaterHash47 := fileSHA256Hex(t, rootUpdater)
+	launcherHash47 := fileSHA256Hex(t, rootLauncher)
+	if updaterHash47 == updaterHash46 || launcherHash47 == launcherHash46 {
+		t.Fatalf("root binaries were not updated by 0.4.7 delta")
+	}
+	if got := fileSHA256Hex(t, rootUninst); got != uninstHash46 {
+		t.Fatalf("Uninstall.exe changed during delta upgrade")
+	}
+	if gotVer, ok := regReadSZMachine(winHKeyLocalMachine, winMachineUninstallSubky, "DisplayVersion"); !ok || gotVer != "0.4.7" {
+		t.Fatalf("HKLM DisplayVersion = %q (ok=%v), want 0.4.7", gotVer, ok)
+	}
+	if _, err := os.Stat(filepath.Join(installRoot, "Application.old")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("Application.old leftover after 0.4.7 delta: %v", err)
+	}
+	if wm, err := loadMachineWatermark(wmPath, nil); err != nil || wm.HighWaterVersion != "0.4.7" {
+		t.Fatalf("watermark after 0.4.7 delta: wm=%+v err=%v", wm, err)
+	}
+
+	if out, err := runRootDelta(installRoot, env47, delta47); err == nil {
+		t.Fatalf("replay of 0.4.7 delta unexpectedly succeeded:\n%s", out)
+	}
+
+	env48, delta48 := buildDeltaAndEnv(appDir, stage48, "0.4.7", "0.4.8")
+	release47 := holdFile(rootLauncher)
+	out, err = runRootDelta(installRoot, env48, delta48)
+	release47()
+	if err != nil {
+		t.Fatalf("real delta machine-apply 0.4.7 -> 0.4.8 failed: %v\n%s", err, out)
+	}
+	if st := ReadMachineInstallState(installRoot); !st.Complete("0.4.8") {
+		t.Fatalf("after 0.4.8 delta: state=%+v", st)
+	}
+	if fileSHA256Hex(t, rootUpdater) == updaterHash47 || fileSHA256Hex(t, rootLauncher) == launcherHash47 {
+		t.Fatalf("root binaries were not updated by 0.4.8 delta")
+	}
+	if got := fileSHA256Hex(t, rootUninst); got != uninstHash46 {
+		t.Fatalf("Uninstall.exe changed during 0.4.8 delta upgrade")
+	}
+	if gotVer, ok := regReadSZMachine(winHKeyLocalMachine, winMachineUninstallSubky, "DisplayVersion"); !ok || gotVer != "0.4.8" {
+		t.Fatalf("HKLM DisplayVersion = %q (ok=%v), want 0.4.8", gotVer, ok)
+	}
+	if wm, err := loadMachineWatermark(wmPath, nil); err != nil || wm.HighWaterVersion != "0.4.8" {
+		t.Fatalf("watermark after 0.4.8 delta: wm=%+v err=%v", wm, err)
+	}
 	entries, err := os.ReadDir(updData)
 	if err != nil {
 		t.Fatalf("readdir %s: %v", updData, err)

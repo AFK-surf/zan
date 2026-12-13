@@ -17,10 +17,12 @@ import (
 	"testing"
 	"time"
 
+	"github.com/AFK-surf/zan/updater/internal/delta"
 	"github.com/AFK-surf/zan/updater/internal/keys"
 	"github.com/AFK-surf/zan/updater/internal/manifest"
 	"github.com/AFK-surf/zan/updater/internal/platform"
 	"github.com/AFK-surf/zan/updater/internal/state"
+	"github.com/AFK-surf/zan/updater/internal/tree"
 )
 
 func buildSignedMachineTestEnvelope(t *testing.T, ver string, includeShell bool) ([]byte, []keys.PinnedKey) {
@@ -381,4 +383,247 @@ func TestCheckAndStageMachineInstallerDownloadsVerifiesAndReuses(t *testing.T) {
 		}
 	}
 
+}
+
+func TestCheckAndStageMachineDeltaReuseAndFallbacks(t *testing.T) {
+	baseTree := t.TempDir()
+	newTree := t.TempDir()
+	writeTree := func(dir, ver, extra string) {
+		t.Helper()
+		for rel, body := range map[string]string{
+			"chrome.exe":       "chrome-" + ver + "-" + strings.Repeat("A", 4096),
+			"ZanLauncher.exe":  "launcher-" + ver,
+			"zan-updater.exe":  "updater-" + ver,
+			"zan-version.json": `{"version":"` + ver + `","engineVersion":"160.0.8195.19","platform":"win32-x64"}`,
+			"payload.dat":      strings.Repeat("shared-unchanged-block-", 2000) + extra,
+		} {
+			p := filepath.Join(dir, filepath.FromSlash(rel))
+			if err := os.WriteFile(p, []byte(body), 0o644); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	writeTree(baseTree, "0.4.6", "v6")
+	writeTree(newTree, "0.4.7", "v7")
+
+	deltaPath := filepath.Join(t.TempDir(), "win32-x64-from-0.4.6.zdelta")
+	stats, err := delta.BuildDelta(baseTree, newTree, "win32-x64", "0.4.6", "0.4.7", deltaPath)
+	if err != nil {
+		t.Fatalf("BuildDelta: %v", err)
+	}
+	deltaBytes, err := os.ReadFile(deltaPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	installerBytes := make([]byte, stats.DeltaSize*4+1024)
+	for i := range installerBytes {
+		installerBytes[i] = byte(i % 251)
+	}
+	instSum := sha256.Sum256(installerBytes)
+	instSHA := hex.EncodeToString(instSum[:])
+
+	pub, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pinned := []keys.PinnedKey{{ID: "test-rel-1", Role: keys.RoleRelease, PublicKey: pub}}
+	now := time.Now().UTC()
+
+	signManifest := func(exp time.Time, deltaSizeOverride int64) []byte {
+		dSize := stats.DeltaSize
+		if deltaSizeOverride > 0 {
+			dSize = deltaSizeOverride
+		}
+		m := manifest.Manifest{
+			SchemaVersion:    1,
+			Channel:          "stable",
+			Version:          "0.4.7",
+			EngineVersion:    "160.0.8195.19",
+			PublishedAt:      now.Format(time.RFC3339),
+			ExpiresAt:        exp.Format(time.RFC3339),
+			MinBinaryVersion: "0.4.0",
+			RolloutPercent:   100,
+			Platforms: map[string]manifest.PlatformArtifact{
+				"win32-x64": {
+					TreeSHA256: stats.ToTreeSHA,
+					Installer: manifest.FileArtifact{
+						URL:    "releases/0.4.7/Zan-Setup-0.4.7-win32-x64.exe",
+						SHA256: instSHA,
+						Size:   int64(len(installerBytes)),
+					},
+					Archive: manifest.FileArtifact{
+						URL:    "releases/0.4.7/Zan-0.4.7-win32-x64.zip",
+						SHA256: strings.Repeat("b", 64),
+						Size:   int64(len(installerBytes)),
+					},
+					Deltas: []manifest.DeltaArtifact{{
+						FromVersion:    "0.4.6",
+						FromTreeSHA256: stats.FromTreeSHA,
+						URL:            "releases/0.4.7/deltas/win32-x64-from-0.4.6.zdelta",
+						SHA256:         stats.DeltaSHA256,
+						Size:           dSize,
+						Format:         delta.DeltaFormatV1,
+					}},
+				},
+			},
+		}
+		rawM, _ := json.Marshal(m)
+		sig := ed25519.Sign(priv, append([]byte(manifest.SignatureDomainSep), rawM...))
+		out, _ := json.Marshal(manifest.Envelope{
+			SchemaVersion: 1,
+			Signed:        base64.StdEncoding.EncodeToString(rawM),
+			Sigs:          []manifest.Signature{{KeyID: "test-rel-1", Sig: base64.StdEncoding.EncodeToString(sig)}},
+		})
+		return out
+	}
+
+	rawEnv1 := signManifest(now.Add(7*24*time.Hour), 0)
+	rawEnv2 := signManifest(now.Add(14*24*time.Hour), 0)
+	rawEnvOversized := signManifest(now.Add(7*24*time.Hour), int64(len(installerBytes)))
+	currentEnv := rawEnv1
+	failDeltaDownload := false
+	deltaDownloads, instDownloads := 0, 0
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/latest.json":
+			_, _ = w.Write(currentEnv)
+		case "/releases/0.4.7/deltas/win32-x64-from-0.4.6.zdelta":
+			deltaDownloads++
+			if failDeltaDownload {
+				w.WriteHeader(http.StatusInternalServerError)
+				return
+			}
+			_, _ = w.Write(deltaBytes)
+		case "/releases/0.4.7/Zan-Setup-0.4.7-win32-x64.exe":
+			instDownloads++
+			_, _ = w.Write(installerBytes)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	makeRoot := func() (string, string) {
+		root := t.TempDir()
+		appDir := filepath.Join(root, platform.MachineAppDirName)
+		if err := os.MkdirAll(appDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		writeTree(appDir, "0.4.6", "v6")
+		for _, prog := range []string{"ZanLauncher.exe", "zan-updater.exe", "Uninstall.exe"} {
+			if err := os.WriteFile(filepath.Join(root, prog), []byte(prog), 0o755); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := os.WriteFile(filepath.Join(root, ".zan-installed"), []byte("zan=0.4.6\r\n"+platform.MachineLayoutMarkerLine+"\r\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		gotBase, err := tree.HashInstalledDeltaBase(appDir, "win32-x64")
+		if err != nil || gotBase != stats.FromTreeSHA {
+			t.Fatalf("base hash mismatch: got=%s want=%s err=%v", gotBase, stats.FromTreeSHA, err)
+		}
+		return root, appDir
+	}
+
+	root, appDir := makeRoot()
+	ms := platform.ReadMachineInstallState(root)
+	ud := t.TempDir()
+	paths := state.NewPaths(ud)
+	cfg := Config{
+		Paths:                 paths,
+		Bundle:                state.BundleVersion{Version: "0.4.6", EngineVersion: "160.0.8195.19", Platform: "win32-x64"},
+		BundleDir:             appDir,
+		InstallRoot:           root,
+		BaseURLs:              []string{srv.URL},
+		PinnedKeys:            pinned,
+		AllowInsecureTestHTTP: true,
+		MachineInstallerMode:  true,
+		MachineState:          &ms,
+	}
+
+	// 1. Happy path downloads only .zdelta, zero installer download, zero root writes.
+	res, err := CheckAndStage(context.Background(), cfg)
+	if err != nil {
+		t.Fatalf("machine delta CheckAndStage failed: %v", err)
+	}
+	if res.Status.State != "staged_app" || res.Status.Layer != "delta" || res.Status.DownloadedBytes != stats.DeltaSize || res.Status.FullArchiveBytes != int64(len(installerBytes)) {
+		t.Fatalf("unexpected delta status: %+v", res.Status)
+	}
+	if res.Pending == nil || res.Pending.Method != "installer" || res.Pending.DeltaFromVersion != "0.4.6" || res.Pending.InstallerSHA256 != stats.DeltaSHA256 {
+		t.Fatalf("unexpected delta pending: %+v", res.Pending)
+	}
+	if deltaDownloads != 1 || instDownloads != 0 {
+		t.Fatalf("downloads = (delta=%d, inst=%d), want (1, 0)", deltaDownloads, instDownloads)
+	}
+
+	// 2. Cache reuse with renewed envelope skips re-download and refreshes envelope bytes.
+	currentEnv = rawEnv2
+	res2, err := CheckAndStage(context.Background(), cfg)
+	if err != nil || res2.Pending == nil || res2.Pending.DeltaFromVersion != "0.4.6" {
+		t.Fatalf("delta cache reuse failed: res=%+v err=%v", res2, err)
+	}
+	if deltaDownloads != 1 || instDownloads != 0 {
+		t.Fatalf("cache reuse downloads = (delta=%d, inst=%d), want (1, 0)", deltaDownloads, instDownloads)
+	}
+	if gotEnv, err := os.ReadFile(res2.Pending.EnvelopePath); err != nil || string(gotEnv) != string(rawEnv2) {
+		t.Fatalf("cached delta envelope not refreshed: err=%v", err)
+	}
+	stagedDeltaPath := res2.Pending.StagedPath
+
+	// 3. Base tree tamper triggers automatic fallback to full installer and prunes stale .zdelta.
+	if err := os.WriteFile(filepath.Join(appDir, "payload.dat"), []byte("tampered-base"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	res3, err := CheckAndStage(context.Background(), cfg)
+	if err != nil || res3.Pending == nil || res3.Pending.DeltaFromVersion != "" || res3.Pending.InstallerSHA256 != instSHA {
+		t.Fatalf("base-mismatch fallback failed: res=%+v err=%v", res3, err)
+	}
+	if instDownloads != 1 {
+		t.Fatalf("expected 1 installer fallback download, got %d", instDownloads)
+	}
+	if _, err := os.Stat(stagedDeltaPath); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("stale .zdelta was not pruned on fallback: %v", err)
+	}
+	fbLog, err := os.ReadFile(filepath.Join(paths.UpdatesDir, "last-delta-fallback.log"))
+	if err != nil || !strings.Contains(string(fbLog), "base hash mismatch") {
+		t.Fatalf("last-delta-fallback.log = %q, err=%v", string(fbLog), err)
+	}
+
+	// 4. Delta HTTP failure falls back cleanly to full installer.
+	root2, appDir2 := makeRoot()
+	ms2 := platform.ReadMachineInstallState(root2)
+	currentEnv = rawEnv1
+	failDeltaDownload = true
+	instDownloads = 0
+	cfg2 := cfg
+	cfg2.Paths = state.NewPaths(t.TempDir())
+	cfg2.InstallRoot, cfg2.BundleDir, cfg2.MachineState = root2, appDir2, &ms2
+	res4, err := CheckAndStage(context.Background(), cfg2)
+	if err != nil || res4.Pending == nil || res4.Pending.DeltaFromVersion != "" || instDownloads != 1 {
+		t.Fatalf("delta-error fallback failed: res=%+v err=%v instDownloads=%d", res4, err, instDownloads)
+	}
+
+	// 5. Oversized delta (>=80% of installer) falls back cleanly to full installer.
+	failDeltaDownload = false
+	currentEnv = rawEnvOversized
+	instDownloads = 0
+	cfg3 := cfg2
+	cfg3.Paths = state.NewPaths(t.TempDir())
+	res5, err := CheckAndStage(context.Background(), cfg3)
+	if err != nil || res5.Pending == nil || res5.Pending.DeltaFromVersion != "" || instDownloads != 1 {
+		t.Fatalf("oversized-delta fallback failed: res=%+v err=%v instDownloads=%d", res5, err, instDownloads)
+	}
+
+	// 6. Incomplete machine root (!Intact) skips delta and falls back to full installer.
+	currentEnv = rawEnv1
+	instDownloads = 0
+	incomplete := ms2
+	incomplete.Intact = false
+	cfg4 := cfg2
+	cfg4.Paths = state.NewPaths(t.TempDir())
+	cfg4.MachineState = &incomplete
+	res6, err := CheckAndStage(context.Background(), cfg4)
+	if err != nil || res6.Pending == nil || res6.Pending.DeltaFromVersion != "" || instDownloads != 1 {
+		t.Fatalf("incomplete-root fallback failed: res=%+v err=%v instDownloads=%d", res6, err, instDownloads)
+	}
 }
