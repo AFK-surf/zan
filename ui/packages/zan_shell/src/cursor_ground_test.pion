@@ -1,6 +1,8 @@
 // Regression tests: container/backdrop grounds in Settings, Site Controls, and Sidebar Context Menu
 // keep Cursor::Arrow (while buttons show Cursor::Hand and text inputs show Cursor::IBeam),
-// and clicking inside a container never dismisses the overlay while clicking outside does.
+// clicking inside a container never dismisses the overlay, outside scrim clicks dismiss transient
+// overlays (Site Controls, Context Menu), while Settings stays open on outside scrim clicks and
+// closes via Escape or the Close Settings button.
 
 import "lg"
 import "ui"
@@ -42,12 +44,27 @@ test "Settings cursor: arrow on panel ground, text, and scrim; hand on buttons; 
     t.move_to(fx + fw / 2.0, fy + fh / 2.0)
     debug_assert(t.cursor() == view::Cursor::IBeam, "Settings filter input cursor must be IBeam, got " + t.cursor().to_string())
 
-    // 5. Scrim outside Settings -> Arrow, and clicking dismisses Settings.
+    // 5. Scrim outside Settings -> Arrow, and clicking keeps Settings open (no overlayClose).
     t.move_to(12.0, 12.0)
     debug_assert(t.cursor() == view::Cursor::Arrow, "Settings scrim cursor must be Arrow, got " + t.cursor().to_string())
+    calls.clear()
     t.tap(12.0, 12.0)
     t.run_for(300.0)
-    debug_assert(calls.length() > 0 && calls[0].starts_with("overlayClose:"), "Clicking outside Settings scrim must dismiss Settings, got: " + calls.join(","))
+    debug_assert(t.query(view::Role::Dialog, label="Settings") is Some(_) && calls.length() == 0, "Clicking outside Settings scrim must keep Settings open, got: " + calls.join(","))
+
+    // 6. Escape still dismisses Settings (emits overlayClose).
+    t.key(ui::key_escape)
+    t.run_for(200.0)
+    debug_assert(calls.contains("overlayClose:{}"), "Pressing Escape must dismiss Settings, got: " + calls.join(","))
+
+    // 7. Close Settings button shows Hand cursor and dismisses Settings (emits overlayClose).
+    calls.clear()
+    let (cx, cy, cw, ch) = t.get(view::Role::Button, label="Close Settings").rect
+    t.move_to(cx + cw / 2.0, cy + ch / 2.0)
+    debug_assert(t.cursor() == view::Cursor::Hand, "Close Settings button cursor must be Hand, got " + t.cursor().to_string())
+    t.tap(cx + cw / 2.0, cy + ch / 2.0)
+    t.run_for(200.0)
+    debug_assert(calls.contains("overlayClose:{}"), "Clicking Close Settings button must dismiss Settings, got: " + calls.join(","))
     t.dispose()
   })
 }
