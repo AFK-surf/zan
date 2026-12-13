@@ -926,6 +926,39 @@ void TestBackgroundTabToastPolicy() {
   assert(!zan::ShouldDismissBackgroundTabToastOnRemove(tracked, 0));
 }
 
+void TestFlyoutPresentNowPolicy() {
+  using zan::DecideFlyoutPresentNow;
+  using zan::FlyoutPresentNowDecisionInput;
+  using zan::FlyoutPresentNowSkipReason;
+  using zan::ShouldPresentFlyoutBeforeShow;
+
+  const FlyoutPresentNowDecisionInput ok{
+      .flyout_active = true,
+      .using_texture_host = false,
+      .host_drawn_and_non_empty = true,
+      .parent_visible_and_not_iconic = true,
+      .child_currently_visible = false,
+      .has_surface_id = true,
+      .has_present_now_fn = true,
+      .in_composed = false,
+      .in_present_now = false,
+      .hwnd_sync_in_flight = false,
+  };
+  assert(DecideFlyoutPresentNow(ok) == FlyoutPresentNowSkipReason::kPresentNow);
+  assert(ShouldPresentFlyoutBeforeShow(ok));
+
+  { auto t = ok; t.flyout_active = false; assert(DecideFlyoutPresentNow(t) == FlyoutPresentNowSkipReason::kNotFlyout && !ShouldPresentFlyoutBeforeShow(t)); }
+  { auto t = ok; t.using_texture_host = true; assert(DecideFlyoutPresentNow(t) == FlyoutPresentNowSkipReason::kUsingTextureHost && !ShouldPresentFlyoutBeforeShow(t)); }
+  { auto t = ok; t.host_drawn_and_non_empty = false; assert(DecideFlyoutPresentNow(t) == FlyoutPresentNowSkipReason::kHostNotDrawnOrEmpty && !ShouldPresentFlyoutBeforeShow(t)); }
+  { auto t = ok; t.parent_visible_and_not_iconic = false; assert(DecideFlyoutPresentNow(t) == FlyoutPresentNowSkipReason::kParentHiddenOrIconic && !ShouldPresentFlyoutBeforeShow(t)); }
+  { auto t = ok; t.child_currently_visible = true; assert(DecideFlyoutPresentNow(t) == FlyoutPresentNowSkipReason::kAlreadyVisible && !ShouldPresentFlyoutBeforeShow(t)); }
+  { auto t = ok; t.has_surface_id = false; assert(DecideFlyoutPresentNow(t) == FlyoutPresentNowSkipReason::kNoSurfaceId && !ShouldPresentFlyoutBeforeShow(t)); }
+  { auto t = ok; t.has_present_now_fn = false; assert(DecideFlyoutPresentNow(t) == FlyoutPresentNowSkipReason::kMissingPresentNowExport && !ShouldPresentFlyoutBeforeShow(t)); }
+  { auto t = ok; t.in_composed = true; assert(DecideFlyoutPresentNow(t) == FlyoutPresentNowSkipReason::kInComposed && !ShouldPresentFlyoutBeforeShow(t)); }
+  { auto t = ok; t.in_present_now = true; assert(DecideFlyoutPresentNow(t) == FlyoutPresentNowSkipReason::kReentrantPresentNow && !ShouldPresentFlyoutBeforeShow(t)); }
+  { auto t = ok; t.hwnd_sync_in_flight = true; assert(DecideFlyoutPresentNow(t) == FlyoutPresentNowSkipReason::kHwndSyncInFlight && !ShouldPresentFlyoutBeforeShow(t)); }
+}
+
 }  // namespace
 
 int main() {
@@ -943,6 +976,7 @@ int main() {
   TestUpdaterPolicyPathResolutionAndDeltaSavings();
   TestCopyUrlToastPolicy();
   TestBackgroundTabToastPolicy();
-  std::printf("win_layout_policy_test: PASS (endpoint rounding, 3-state sidebar, page-inset trigger, header contrast, 16ms snapshot gate, child HWND placement + member Z-epoch + retry, overlay base flush, child HWND shortcut forwarding, favicon host/hash parity, omnibox policy, extensions policy, updater policy, copy-url & background-tab toast policy)\n");
+  TestFlyoutPresentNowPolicy();
+  std::printf("win_layout_policy_test: PASS (endpoint rounding, 3-state sidebar, page-inset trigger, header contrast, 16ms snapshot gate, child HWND placement + member Z-epoch + retry, overlay base flush, child HWND shortcut forwarding, favicon host/hash parity, omnibox policy, extensions policy, updater policy, copy-url & background-tab toast policy, flyout present_now policy)\n");
   return 0;
 }

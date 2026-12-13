@@ -571,6 +571,77 @@ inline ChildHwndMoveAction PlanChildHwndMove(bool has_prev,
   return ChildHwndMoveAction::kMoveOnly;
 }
 
+// Pure decision policy for synchronously presenting a Windows hover-flyout
+// child HWND via `zan_invar_present_now(surface_id)` on its hidden -> visible
+// transition, strictly outside `OnComposed()`, re-entrant `present_now()`, and
+// `PositionChildHwnd()`'s `in_flight` serializer.
+struct FlyoutPresentNowDecisionInput {
+  bool flyout_active = false;
+  bool using_texture_host = false;
+  bool host_drawn_and_non_empty = false;
+  bool parent_visible_and_not_iconic = false;
+  bool child_currently_visible = false;
+  bool has_surface_id = false;
+  bool has_present_now_fn = false;
+  bool in_composed = false;
+  bool in_present_now = false;
+  bool hwnd_sync_in_flight = false;
+};
+
+enum class FlyoutPresentNowSkipReason {
+  kPresentNow,
+  kNotFlyout,
+  kUsingTextureHost,
+  kHostNotDrawnOrEmpty,
+  kParentHiddenOrIconic,
+  kAlreadyVisible,
+  kNoSurfaceId,
+  kMissingPresentNowExport,
+  kInComposed,
+  kReentrantPresentNow,
+  kHwndSyncInFlight,
+};
+
+inline FlyoutPresentNowSkipReason DecideFlyoutPresentNow(
+    const FlyoutPresentNowDecisionInput& in) {
+  if (!in.flyout_active) {
+    return FlyoutPresentNowSkipReason::kNotFlyout;
+  }
+  if (in.using_texture_host) {
+    return FlyoutPresentNowSkipReason::kUsingTextureHost;
+  }
+  if (!in.host_drawn_and_non_empty) {
+    return FlyoutPresentNowSkipReason::kHostNotDrawnOrEmpty;
+  }
+  if (!in.parent_visible_and_not_iconic) {
+    return FlyoutPresentNowSkipReason::kParentHiddenOrIconic;
+  }
+  if (in.child_currently_visible) {
+    return FlyoutPresentNowSkipReason::kAlreadyVisible;
+  }
+  if (!in.has_surface_id) {
+    return FlyoutPresentNowSkipReason::kNoSurfaceId;
+  }
+  if (!in.has_present_now_fn) {
+    return FlyoutPresentNowSkipReason::kMissingPresentNowExport;
+  }
+  if (in.in_composed) {
+    return FlyoutPresentNowSkipReason::kInComposed;
+  }
+  if (in.in_present_now) {
+    return FlyoutPresentNowSkipReason::kReentrantPresentNow;
+  }
+  if (in.hwnd_sync_in_flight) {
+    return FlyoutPresentNowSkipReason::kHwndSyncInFlight;
+  }
+  return FlyoutPresentNowSkipReason::kPresentNow;
+}
+
+inline bool ShouldPresentFlyoutBeforeShow(
+    const FlyoutPresentNowDecisionInput& in) {
+  return DecideFlyoutPresentNow(in) == FlyoutPresentNowSkipReason::kPresentNow;
+}
+
 // Pure classifier deciding whether a Win32 keydown arriving on a focused Zan
 // sidebar child HWND should be forwarded to the parent Chromium BrowserView
 // HWND so global browser shortcuts keep working while inline text editing,
