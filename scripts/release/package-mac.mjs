@@ -34,14 +34,73 @@ import {
 import { assertNativeGpuHost, assertNativeInvarLib, resolveHostEngineVersion } from "./native-host-check.mjs";
 import { notarizer, notaryBudgetSec, staple } from "./notary-mac.mjs";
 
+const SEMVER_RE = /^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$/;
+const scriptDir = path.dirname(fileURLToPath(import.meta.url));
+const rootDir = path.resolve(scriptDir, "..", "..");
+export const MAC_APP_ICON_PATH = path.join(scriptDir, "zan.icns");
+
+function run(cmd, cmdArgs, opts = {}) {
+  execFileSync(cmd, cmdArgs, { stdio: "inherit", ...opts });
+}
+
+/**
+ * Install Zan's native macOS .icns into `<appPath>/Contents/Resources/app.icns`,
+ * set `CFBundleIconFile` to `"app.icns"`, remove upstream `CFBundleIconName`
+ * (which causes macOS 11+ to load Chromium's blue AppIcon from Assets.car instead
+ * of app.icns), and validate `Info.plist` with `plutil -lint` on macOS.
+ */
+export function installMacAppIcon(appPath, { iconSrcPath = MAC_APP_ICON_PATH } = {}) {
+  if (!fs.existsSync(iconSrcPath)) {
+    throw new Error(`Missing macOS app icon at ${iconSrcPath}`);
+  }
+  const iconHeader = Buffer.alloc(4);
+  const fd = fs.openSync(iconSrcPath, "r");
+  try {
+    fs.readSync(fd, iconHeader, 0, 4, 0);
+  } finally {
+    fs.closeSync(fd);
+  }
+  if (iconHeader.toString("ascii") !== "icns") {
+    throw new Error(`Invalid macOS .icns header in ${iconSrcPath} (expected "icns")`);
+  }
+
+  const plistPath = path.join(appPath, "Contents", "Info.plist");
+  if (!fs.existsSync(plistPath)) {
+    throw new Error(`Missing Info.plist at ${plistPath}`);
+  }
+
+  const resourcesDir = path.join(appPath, "Contents", "Resources");
+  fs.mkdirSync(resourcesDir, { recursive: true });
+  const iconDestPath = path.join(resourcesDir, "app.icns");
+  fs.copyFileSync(iconSrcPath, iconDestPath);
+  fs.chmodSync(iconDestPath, 0o644);
+
+  run("python3", [
+    "-c",
+    `
+import plistlib, sys
+p = sys.argv[1]
+with open(p, "rb") as f:
+    data = plistlib.load(f)
+data["CFBundleIconFile"] = "app.icns"
+data.pop("CFBundleIconName", None)
+with open(p, "wb") as f:
+    plistlib.dump(data, f, fmt=plistlib.FMT_XML)
+`,
+    plistPath,
+  ]);
+  if (process.platform === "darwin") {
+    run("/usr/bin/plutil", ["-lint", plistPath], { stdio: "ignore" });
+  }
+  return { iconDestPath, plistPath };
+}
+
+async function main() {
 if (process.platform !== "darwin") {
   console.error("package-mac.mjs must run on macOS.");
   process.exit(1);
 }
 
-const SEMVER_RE = /^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$/;
-const scriptDir = path.dirname(fileURLToPath(import.meta.url));
-const rootDir = path.resolve(scriptDir, "..", "..");
 const manifest = JSON.parse(fs.readFileSync(path.join(rootDir, "engine-manifest.json"), "utf8"));
 
 const args = process.argv.slice(2);
@@ -103,10 +162,6 @@ if (requireSigning && !isDeveloperId) {
 if (requireNotarization && (!isDeveloperId || !notaryProfile || !signKeychain)) {
   console.error("ERROR: --require-notarization set, but Developer ID / notary profile / keychain are not configured.");
   process.exit(1);
-}
-
-function run(cmd, cmdArgs, opts = {}) {
-  execFileSync(cmd, cmdArgs, { stdio: "inherit", ...opts });
 }
 
 function sha256File(filePath) {
@@ -318,6 +373,7 @@ try {
   setPlist("CFBundleShortVersionString", version);
   stripUpstreamUrlSchemes(plistPath);
   patchInfoPlistStrings(appPath);
+  installMacAppIcon(appPath);
 
   // 5b. Optional Touch ID provisioning profile: ONLY attach restricted keychain-access-groups
   // when (a) a Developer ID build has a matching provisioning profile AND (b) Chromium is
@@ -665,4 +721,10 @@ try {
   }
 } finally {
   fs.rmSync(stageRoot, { recursive: true, force: true });
+}
+}
+
+const isMainModule = process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
+if (isMainModule) {
+  await main();
 }

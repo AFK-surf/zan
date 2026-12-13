@@ -16,6 +16,7 @@ import {
   readMachOLoadDylibs,
   resolveHostEngineVersion,
 } from "./native-host-check.mjs";
+import { MAC_APP_ICON_PATH, installMacAppIcon } from "./package-mac.mjs";
 import { CdpClient } from "../../engine/scripts/e2e-cdp-client.mjs";
 import { ensureMacAxHelper, selectSingleNativeWindow } from "../../engine/scripts/e2e-ax-helper.mjs";
 import {
@@ -391,6 +392,101 @@ test("Windows packaging links the Zan icon + version resource into every Go exec
   }
   // NSIS rejects a non-numeric VIProductVersion, so prerelease versions need the numeric form.
   assert.ok(pkgWin.includes('`-DVERSION_NUM=${version.split("-")[0]}.0`'));
+});
+
+test("macOS packaging ships HIG zan.icns with all Retina icon chunks, installs app.icns before codesign, and strips CFBundleIconName", () => {
+  assert.equal(MAC_APP_ICON_PATH, path.join(scriptDir, "zan.icns"));
+  assert.equal(fs.existsSync(MAC_APP_ICON_PATH), true, "scripts/release/zan.icns must exist");
+
+  // 1. Validate ICNS binary header and required high-resolution PNG chunks.
+  const icnsBuf = fs.readFileSync(MAC_APP_ICON_PATH);
+  assert.ok(icnsBuf.length >= 8, "zan.icns must be larger than the 8-byte ICNS header");
+  assert.equal(icnsBuf.subarray(0, 4).toString("ascii"), "icns", "zan.icns must start with ICNS magic");
+  assert.equal(icnsBuf.readUInt32BE(4), icnsBuf.length, "ICNS header length must match file size");
+
+  const pngSig = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+  const chunks = new Map();
+  let off = 8;
+  while (off < icnsBuf.length) {
+    assert.ok(off + 8 <= icnsBuf.length, `truncated ICNS chunk header at offset ${off}`);
+    const type = icnsBuf.subarray(off, off + 4).toString("ascii");
+    const len = icnsBuf.readUInt32BE(off + 4);
+    assert.ok(len >= 8 && off + len <= icnsBuf.length, `invalid ICNS chunk ${type} length ${len}`);
+    chunks.set(type, icnsBuf.subarray(off + 8, off + len));
+    off += len;
+  }
+  assert.equal(off, icnsBuf.length);
+
+  for (const requiredType of ["ic10", "ic09", "ic08", "ic07", "ic11", "ic12", "ic13", "ic14"]) {
+    const payload = chunks.get(requiredType);
+    assert.ok(payload, `zan.icns is missing required chunk ${requiredType}`);
+    assert.ok(payload.length > 8, `zan.icns chunk ${requiredType} payload is empty`);
+    assert.equal(payload.subarray(0, 8).equals(pngSig), true, `zan.icns chunk ${requiredType} must be PNG-encoded`);
+  }
+
+  // 2. Verify package-mac.mjs installs the icon BEFORE codesigning Zan.app.
+  const pkgMac = fs.readFileSync(path.join(scriptDir, "package-mac.mjs"), "utf8");
+  const installIdx = pkgMac.indexOf("installMacAppIcon(appPath);");
+  const signCallMatch = pkgMac.match(/\n\s+codesignTarget\(/);
+  assert.ok(installIdx > 0, "package-mac.mjs must call installMacAppIcon(appPath)");
+  assert.ok(signCallMatch && signCallMatch.index > installIdx, "installMacAppIcon(appPath) must run before codesignTarget()");
+
+  // 3. Run installMacAppIcon against a synthetic Zan.app containing upstream CFBundleIconName=AppIcon.
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "zan-mac-icon-test-"));
+  try {
+    const appPath = path.join(tmp, "Zan.app");
+    const contentsDir = path.join(appPath, "Contents");
+    const resourcesDir = path.join(contentsDir, "Resources");
+    fs.mkdirSync(resourcesDir, { recursive: true });
+    fs.writeFileSync(path.join(resourcesDir, "app.icns"), Buffer.from("upstream-chromium-icon"));
+
+    const plistPath = path.join(contentsDir, "Info.plist");
+    fs.writeFileSync(
+      plistPath,
+      `<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>CFBundleIdentifier</key>
+  <string>surf.afk.zan</string>
+  <key>CFBundleIconFile</key>
+  <string>chromium.icns</string>
+  <key>CFBundleIconName</key>
+  <string>AppIcon</string>
+</dict>
+</plist>
+`,
+    );
+
+    const res = installMacAppIcon(appPath);
+    assert.equal(res.iconDestPath, path.join(resourcesDir, "app.icns"));
+    assert.equal(res.plistPath, plistPath);
+
+    const installedIcon = fs.readFileSync(res.iconDestPath);
+    assert.equal(installedIcon.equals(icnsBuf), true, "Contents/Resources/app.icns must be byte-identical to zan.icns");
+
+    const parsedPlist = JSON.parse(
+      execFileSync(
+        "python3",
+        ["-c", 'import json, plistlib, sys; print(json.dumps(plistlib.load(open(sys.argv[1], "rb"))))', plistPath],
+        { encoding: "utf8" },
+      ),
+    );
+    assert.equal(parsedPlist.CFBundleIconFile, "app.icns");
+    assert.equal("CFBundleIconName" in parsedPlist, false, "CFBundleIconName must be deleted so Assets.car does not override app.icns");
+    assert.equal(parsedPlist.CFBundleIdentifier, "surf.afk.zan");
+
+    if (process.platform === "darwin") {
+      execFileSync("/usr/bin/plutil", ["-lint", plistPath], { stdio: "pipe" });
+    }
+
+    // Negative control: refuse non-icns file.
+    const badIcon = path.join(tmp, "bad.icns");
+    fs.writeFileSync(badIcon, Buffer.from("not-an-icns"));
+    assert.throws(() => installMacAppIcon(appPath, { iconSrcPath: badIcon }), /Invalid macOS \.icns header/);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
 });
 
 test("pr-redlines.yml runs unconditionally with zero paths filter and check-pr-budget.sh --require-base fails loud, reports verifier_added, and catches stale local invar checkout", async () => {
