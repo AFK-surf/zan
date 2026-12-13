@@ -40,15 +40,19 @@ fn PopupClient::new() -> PopupClient {
     presented:signals::signal(false), surface:signals::signal(None), sent_bounds:signals::ref_new(None)}
 }
 
-fn sj_popup_caps(j : SnapJson) -> Bool {
-  if !sj_eat(j, 123) { sj_skip_value(j, 0); return false }
+///| What the host says it can do: (popups over the page, popupV1; whole tab batches, tabBatchV1).
+fn sj_host_caps(j : SnapJson) -> (Bool, Bool) {
+  if !sj_eat(j, 123) { sj_skip_value(j, 0); return (false, false) }
   let mut first = true
-  let mut supported = false
+  let mut popup = false
+  let mut batch = false
   while sj_next_key(j, first) {
     first = false
-    if sj_key_eq(j, "popupV1") { supported = sj_read_bool(j, false) } else { sj_skip_value(j, 0) }
+    if sj_key_eq(j, "popupV1") { popup = sj_read_bool(j, false) }
+    else if sj_key_eq(j, "tabBatchV1") { batch = sj_read_bool(j, false) }
+    else { sj_skip_value(j, 0) }
   }
-  supported
+  (popup, batch)
 }
 
 fn popup_id(epoch : Int) -> String { "sidebar-" + epoch.to_string() }

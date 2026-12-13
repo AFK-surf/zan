@@ -209,6 +209,8 @@ pub fn DownloadsState::empty() -> DownloadsState {
 #derive(Eq)
 pub struct SidebarSnapshot {
   pub popup_capable : Bool
+  ///| The host runs a whole batch of tab actions in one call (`batchTabs`, hostCaps.tabBatchV1): one snapshot for it.
+  pub tab_batch_capable : Bool
   pub popup_surface : Option[PopupMenuState]
   pub popup_closed : Option[PopupCloseReceipt]
   pub window_id : String
@@ -250,7 +252,7 @@ pub struct SidebarSnapshot {
 
 pub fn SidebarSnapshot::empty() -> SidebarSnapshot {
   SidebarSnapshot::{
-    popup_capable:false, popup_surface:None, popup_closed:None,
+    popup_capable:false, tab_batch_capable:false, popup_surface:None, popup_closed:None,
     window_id: "",
     active_profile_id: "",
     active_space_id: "",
@@ -1213,6 +1215,7 @@ pub fn parse_snapshot_packet(raw : String) -> SnapshotPacket {
   sj_skip_ws(j)
   if !sj_eat(j, 123) { return SnapshotPacket::Invalid }
   let mut popup_capable = false
+  let mut tab_batch_capable = false
   let mut popup_closed = None
   let mut popup_surface = None
   let mut is_ov_only = false
@@ -1285,7 +1288,7 @@ pub fn parse_snapshot_packet(raw : String) -> SnapshotPacket {
       overlay = ov
       popup_surface = menu
     }
-    else if sj_key_eq(j, "hostCaps") { popup_capable = sj_popup_caps(j) }
+    else if sj_key_eq(j, "hostCaps") { let (p, b) = sj_host_caps(j); popup_capable = p; tab_batch_capable = b }
     else if sj_key_eq(j, "popupClosed") { popup_closed = sj_popup_close(j) }
     else if sj_key_eq(j, "omnibox") {
       omnibox_seq = 0
@@ -1339,7 +1342,7 @@ pub fn parse_snapshot_packet(raw : String) -> SnapshotPacket {
     }
   }
   SnapshotPacket::FullSnapshot(SidebarSnapshot::{
-    popup_capable, popup_surface, popup_closed,
+    popup_capable, tab_batch_capable, popup_surface, popup_closed,
     window_id, active_profile_id, active_space_id, is_off_the_record, favicon_scope,
     dark_mode, has_dark_mode, active_tab_id, active_url, active_security_level, can_go_back, can_go_forward,
     top_toolbar_visible, sidebar_expand_on_hover, split_active, sidebar_width, sidebar_presentation,
@@ -1909,6 +1912,10 @@ fn format_invoke_error(method : String, raw_payload : String) -> String {
     "Shared settings file is unreadable"
   } else if code == "profile_not_ready" {
     "Profile store still loading, try again"
+  } else if code == "tab_archive_pending" {
+    "A tab is still being archived, try again"
+  } else if code == "folder_not_found" {
+    "That folder no longer exists"
   } else if method == "copyCurrentUrl" {
     "Could not copy the current URL"
   } else if code != "" && code != "null" {
@@ -1933,6 +1940,10 @@ pub fn SidebarStore::handle_invoke_reply(
   }
   if method.starts_with("popup") {
     self.popup_reply(method, origin_space_epoch, ok, payload_json)
+    return
+  }
+  // (a batch whose tabs changed under it is refused whole, as it must be, and its menu has closed: nothing to tell)
+  if method == "batchTabs" && !ok && payload_json == "\"batch_stale\"" {
     return
   }
   if method == "showProfileInWindow" {

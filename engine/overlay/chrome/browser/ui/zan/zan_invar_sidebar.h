@@ -25,6 +25,7 @@
 #include "chrome/browser/ui/zan/zan_invar_abi.h"
 #include "chrome/browser/ui/zan/zan_popup.h"
 #include "chrome/browser/ui/zan/zan_shared_store.h"
+#include "chrome/browser/ui/zan/zan_tab_batch_policy.h"
 #include "chrome/browser/ui/zan/zan_toast_policy.h"
 #include "chrome/browser/ui/zan/zan_updater_policy.h"
 #include "chrome/browser/ui/zan/zan_win_layout_policy.h"
@@ -122,7 +123,7 @@ class ZanInvarSidebar : public TabStripModelObserver,
   void PushSnapshot();
   bool HasPendingSnapshot() const {
     return snapshot_coalesce_timer_.IsRunning() ||
-           snapshot_gate_.pending_coalesced;
+           snapshot_gate_.pending_coalesced || snapshot_batch_.due;
   }
   static base::DictValue BuildOverlayPayloadDict(
       const base::DictValue& overlay_request,
@@ -295,6 +296,29 @@ class ZanInvarSidebar : public TabStripModelObserver,
              const base::Value& value);
   base::DictValue BuildSnapshot() const;
   std::optional<int> FindTabIndexById(TabStripModel* model, int tab_id) const;
+  // The sidebar's batch actions (`batchTabs`): the whole target checked once
+  // against the window as the sidebar draws it, then the single actions'
+  // own steps, one snapshot pushed at the end.
+  void HandleTabBatch(TabStripModel* model,
+                      const base::DictValue& params,
+                      int32_t reply_surface_id,
+                      uint64_t req_id);
+  zan::TabBatchView BuildTabBatchView(TabStripModel* model) const;
+  // The Space the sidebar shows (zan_effective_space_id); `profile_spaces`,
+  // when given, takes the Spaces of the active Profile.
+  std::string EffectiveSpaceId(std::set<std::string>* profile_spaces) const;
+  // The single actions' steps, shared by the one-tab RPCs and a batch.
+  void CloseTabForUser(TabStripModel* model, int index);
+  void PlaceTabInFolder(const std::string& pid,
+                        int tab_id,
+                        content::WebContents* wc,
+                        const std::string& space_id,
+                        const std::string& folder_id);
+  // Whether the Profile store takes writes (not off the record, a safe id,
+  // migration done); `err` says why not.
+  bool ProfileStoreWritable(Profile* prof,
+                            const std::string& pid,
+                            std::string* err) const;
   std::string GetFaviconScopeKey() const;
   void SyncAllOpenTabFavicons();
   void PrefetchStoredFavicons();
@@ -412,6 +436,8 @@ class ZanInvarSidebar : public TabStripModelObserver,
   base::OneShotTimer snapshot_coalesce_timer_;
   base::RepeatingTimer update_status_poll_timer_;
   ZanSnapshotGate snapshot_gate_;
+  zan::SnapshotBatch snapshot_batch_;
+  mutable zan::SnapshotCounters snapshot_counters_;
   base::ScopedObservation<ProfileManager, ProfileManagerObserver>
       profile_manager_observation_{this};
   base::ScopedObservation<ProfileAttributesStorage,

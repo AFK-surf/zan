@@ -181,6 +181,22 @@ fn build_batch_menu_body(
     }
     close()
   }
+  // (a host that runs a whole batch is handed all of it, once, as it was selected: it checks it again whole and
+  // picks what its op changes; an older host gets the single calls, as `fallback` makes them)
+  // (`op_of` reads the same tabs the row is about to act on, checked as it was pressed: never a label's older ones)
+  let batch = fn(op_of : (Array[TabItem]) -> String, folder : Option[String], fallback : (Array[TabItem]) -> Unit) {
+    run(fn(list) {
+      let snap = store.snapshot.untracked()
+      if snap.tab_batch_capable {
+        match parse_batch_target(signals::untracked(target_id_by)) {
+          Some(bt) => (store.invoke)("batchTabs", json_batch_tabs(op_of(list), bt, folder))
+          None => ()
+        }
+      } else {
+        fallback(list)
+      }
+    })
+  }
   let invoke_each = fn(method : String, ids : Array[Int], params : (Int) -> String) {
     for tid in ids {
       (store.invoke)(method, params(tid))
@@ -234,7 +250,7 @@ fn build_batch_menu_body(
         }
         any
       }, fn(fid) {
-        run(fn(list) {
+        batch(fn(_) { "folder" }, Some(fid), fn(list) {
           let sp = zan_effective_space_id(store.snapshot.untracked())
           invoke_each("moveTabToFolder", ids_of(list, fn(t) { fileable(t) && t.folder_id != fid }), fn(tid) {
             json_obj_move_tab_to_folder(tid, fid, sp)
@@ -243,7 +259,7 @@ fn build_batch_menu_body(
       })
       sub.show(fn() { ids_of(tabs(), fn(t) { t.folder_id != "" }).length() > 0 }, at_once=true, fn(rmw : view::View) -> Unit {
         sidebar_ctx_row(rmw, fn() { "Remove from Folder" }, fn() { shell_ui::ICON_CLOSE }, fn() {
-          run(fn(list) {
+          batch(fn(_) { "folder" }, Some(""), fn(list) {
             let sp = zan_effective_space_id(store.snapshot.untracked())
             invoke_each("moveTabToFolder", ids_of(list, fn(t) { t.folder_id != "" }), fn(tid) {
               json_obj_move_tab_to_folder(tid, "", sp)
@@ -261,7 +277,7 @@ fn build_batch_menu_body(
     fn() { if any_unpinned() { "Pin Tabs" } else { "Unpin Tabs" } },
     fn() { shell_ui::ICON_PIN },
     fn() {
-      run(fn(list) {
+      batch(fn(l) { if ids_of(l, fn(t) { !t.pinned }).length() > 0 { "pin" } else { "unpin" } }, None, fn(list) {
         let to_pin = ids_of(list, fn(t) { !t.pinned })
         if to_pin.length() > 0 {
           invoke_each("setTabPinned", to_pin, fn(tid) { json_obj_int_bool(tid, "pinned", true) })
@@ -287,7 +303,7 @@ fn build_batch_menu_body(
     fn() { if any_unmuted() { "Mute Tabs" } else { "Unmute Tabs" } },
     fn() { if any_unmuted() { shell_ui::ICON_VOLUME_MUTE } else { shell_ui::ICON_VOLUME } },
     fn() {
-      run(fn(list) {
+      batch(fn(l) { if ids_of(l, fn(t) { !t.muted }).length() > 0 { "mute" } else { "unmute" } }, None, fn(list) {
         let to_mute = ids_of(list, fn(t) { !t.muted })
         if to_mute.length() > 0 {
           invoke_each("setTabMuted", to_mute, fn(tid) { json_obj_int_bool(tid, "muted", true) })
@@ -323,11 +339,28 @@ fn build_batch_menu_body(
     fn() { "Close " + tabs().length().to_string() + " Tabs" },
     fn() { shell_ui::ICON_CLOSE },
     fn() {
-      run(fn(list) {
+      batch(fn(_) { "close" }, None, fn(list) {
         let order = batch_close_order(ids_of(list, fn(_) { true }), store.snapshot.untracked().active_tab_id)
         invoke_each("closeTab", order, fn(tid) { json_obj_int("id", tid) })
       })
     },
   )
   sidebar_enter_menu(bm, root, store, keys_by(), fn() { arrows.focus_first(visible=true) })
+}
+
+///| A whole batch for a host that runs one (`batchTabs`): the op, every id as selected, and where it was selected.
+fn json_batch_tabs(op : String, bt : BatchTarget, folder : Option[String]) -> String {
+  let obj : collections::OrderedMap[String, codec::Json] = collections::OrderedMap::new()
+  obj.set("op", codec::Json::string(op))
+  let ids : Array[codec::Json] = []
+  for id in bt.ids { ids.push(codec::Json::number(id.to_double())) }
+  obj.set("ids", codec::Json::array(ids))
+  obj.set("window", codec::Json::string(bt.window))
+  obj.set("profile", codec::Json::string(bt.profile))
+  obj.set("space", codec::Json::string(bt.space))
+  match folder {
+    Some(f) => obj.set("folderId", codec::Json::string(f))
+    None => ()
+  }
+  codec::Json::object(obj).stringify()
 }

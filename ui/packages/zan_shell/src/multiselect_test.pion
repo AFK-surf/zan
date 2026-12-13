@@ -628,3 +628,134 @@ test "multi-select: a tab still naming a collapsed folder of another Space is dr
     t.dispose()
   })
 }
+
+test "multi-select with a host that runs whole batches: one batchTabs with every id as selected; an older host the single calls" {
+  with_zan_test_globals(fn() {
+    let caps = ",\"hostCaps\":{\"tabBatchV1\":true}"
+    let calls : Array[(String, String)] = []
+    let store = SidebarStore::new(914, fn(m, p) { calls.push((m, p)) }, fn(_, _, _, _) { () })
+    store.apply_snapshot(parse_snapshot_json(msel_snapshot("w", false, 1, 0, caps)))
+    debug_assert(store.snapshot.untracked().tab_batch_capable && !store.snapshot.untracked().popup_capable, "caps read apart")
+    let t = ui::Tester::tree(fn(root) { build_sidebar_view(root, store) }, w=260.0, h=760.0, theme=lg::ui_theme)
+    t.run_for(250.0)
+    msel_click(t, "Notes", ui::mod_cmd)
+    msel_click(t, "Delta", ui::mod_shift_key)
+    debug_assert(msel_ids(store) == "1,2,3,4,5", "Notes..Delta: " + msel_ids(store))
+    let row = fn(label : String) -> String {
+      let (x, y, _, h) = t.get(view::Role::Button, label="Gamma").rect
+      t.right_click(x + 30.0, y + h / 2.0)
+      t.run_for(150.0)
+      if label.starts_with("Move to Folder ") || label == "Remove from Folder" {
+        t.click(view::Role::Button, label="Move to Folder")
+        t.run_for(100.0)
+      }
+      calls.clear()
+      t.click(view::Role::Button, label=label)
+      t.run_for(120.0)
+      msel_dump(calls)
+    }
+    let whole = ",\"ids\":[1,2,3,4,5],\"window\":\"A\",\"profile\":\"Default\",\"space\":\"w\""
+    for c in [
+      ("Close 5 Tabs", "batchTabs:{\"op\":\"close\"" + whole + "}"),
+      ("Pin Tabs", "batchTabs:{\"op\":\"pin\"" + whole + "}"),
+      ("Mute Tabs", "batchTabs:{\"op\":\"mute\"" + whole + "}"),
+      ("Move to Folder Reading", "batchTabs:{\"op\":\"folder\"" + whole + ",\"folderId\":\"f\"}"),
+    ] {
+      let (label, want) = c
+      let got = row(label)
+      debug_assert(got == want, label + ": one call with the whole selection, got " + got)
+    }
+    // An older host (no tabBatchV1): the single calls, as before.
+    store.apply_snapshot(parse_snapshot_json(msel_snapshot("w", false, 1, 0, "")))
+    t.run_for(100.0)
+    let got = row("Close 5 Tabs")
+    debug_assert(got == "closeTab:{\"id\":2} | closeTab:{\"id\":3} | closeTab:{\"id\":4} | closeTab:{\"id\":5} | closeTab:{\"id\":1}", "older host: single closes, got " + got)
+    // A stale target: no call at all, with or without the capability.
+    store.apply_snapshot(parse_snapshot_json(msel_snapshot("w", false, 1, 0, caps)))
+    t.run_for(100.0)
+    let (x, y, _, h) = t.get(view::Role::Button, label="Gamma").rect
+    t.right_click(x + 30.0, y + h / 2.0)
+    t.run_for(150.0)
+    calls.clear()
+    store.apply_snapshot(parse_snapshot_json(msel_snapshot("w", false, 1, 3, caps)))
+    t.run_for(120.0)
+    debug_assert(msel_methods(calls, "batchTabs") == "" && store.context_menu_kind.untracked() == "", "stale: menu closed, nothing sent")
+    t.dispose()
+  })
+}
+
+test "multi-select popup with a whole-batch host: cold and warm popups send one batchTabs for Unpin, Unmute and Remove from Folder" {
+  with_zan_test_globals(fn() {
+    let anchor = PopupRect::{x:218, y:130, w:0, h:0}
+    let bounds = PopupRect::{x:210, y:122, w:212, h:500}
+    let target = "{\"w\":\"A\",\"p\":\"Default\",\"s\":\"w\",\"ids\":\"11,12,13\"}"
+    let packet = fn(gen : Int) {
+      let raw = popup_open_json("item", "opener", "tabs", target, false, anchor, bounds)
+      raw.slice(0, raw.length() - 1) + ",\"windowId\":\"A\",\"generation\":" + gen.to_string() +
+        ",\"workAreaLocalDip\":{\"x\":0,\"y\":0,\"w\":920,\"h\":720}}"
+    }
+    let overlay = fn(gen : Int) { "\"overlay\":{\"intent\":\"popup\",\"open\":true,\"seq\":" + gen.to_string() + ",\"popup\":" + packet(gen) + "}" }
+    let kept = ",\"pinned\":true,\"muted\":true,\"folderId\":\"f\",\"spaceId\":\"w\"}"
+    let snap = fn(extra : String) {
+      "{\"windowId\":\"A\",\"activeTabId\":1,\"activeProfileId\":\"Default\",\"activeSpaceId\":\"w\"," +
+        "\"hostCaps\":{\"popupV1\":true,\"tabBatchV1\":true}," +
+        "\"spaces\":[{\"id\":\"w\",\"name\":\"Work\",\"profileId\":\"Default\"}]," +
+        "\"folders\":[{\"id\":\"f\",\"name\":\"Reading\",\"spaceId\":\"w\"}]," +
+        "\"tabs\":[{\"id\":1,\"title\":\"Notes\",\"url\":\"https://notes.example/\",\"spaceId\":\"w\"}," +
+        "{\"id\":11,\"title\":\"Eleven\",\"url\":\"https://e11.example/\"" + kept + "," +
+        "{\"id\":12,\"title\":\"Twelve\",\"url\":\"https://e12.example/\"" + kept + "," +
+        "{\"id\":13,\"title\":\"Thirteen\",\"url\":\"https://e13.example/\"" + kept + "]" + extra + "}"
+    }
+    let whole = ",\"ids\":[11,12,13],\"window\":\"A\",\"profile\":\"Default\",\"space\":\"w\""
+    for row in [
+      ("Unpin Tabs", "batchTabs:{\"op\":\"unpin\"" + whole + "}"),
+      ("Unmute Tabs", "batchTabs:{\"op\":\"unmute\"" + whole + "}"),
+      ("Remove from Folder", "batchTabs:{\"op\":\"folder\"" + whole + ",\"folderId\":\"\"}"),
+    ] {
+      let (label, want) = row
+      for warm in [false, true] {
+        let calls : Array[(String, String)] = []
+        let store = SidebarStore::new(916, fn(m, p) { calls.push((m, p)) }, fn(_, _, _, _) { () })
+        store.apply_snapshot(parse_snapshot_json(snap("")))
+        let t = ui::Tester::tree(fn(root) { build_overlay_view(root, store) }, w=212.0, h=500.0, theme=lg::ui_theme)
+        if warm {
+          // (a popup over a window already shown: only the overlay changes, as a PopupDelta)
+          match parse_snapshot_packet("{\"overlayOnly\":true," + overlay(9) + "}") {
+            SnapshotPacket::PopupDelta(menu) => store.set_popup_surface(Some(menu))
+            _ => panic("expected a PopupDelta")
+          }
+        } else {
+          store.apply_snapshot(parse_snapshot_json(snap("," + overlay(8))))
+        }
+        t.run_for(100.0)
+        if label == "Remove from Folder" {
+          t.click(view::Role::Button, label="Move to Folder")
+          t.run_for(80.0)
+        }
+        calls.clear()
+        t.click(view::Role::Button, label=label)
+        t.run_for(100.0)
+        let sent : Array[String] = []
+        for c in calls { if c.0 != "popupClose" && c.0 != "popupUpdate" { sent.push(c.0 + ":" + c.1) } }
+        debug_assert(sent.join(" | ") == want, label + (if warm { " (warm)" } else { " (cold)" }) + ": " + sent.join(" | "))
+        t.dispose()
+      }
+    }
+  })
+}
+
+test "multi-select: a stale batch refused by the host says nothing; other refusals say what happened in words" {
+  with_zan_test_globals(fn() {
+    let store = SidebarStore::new(917, fn(_, _) { () }, fn(_, _, _, _) { () })
+    store.apply_snapshot(parse_snapshot_json(msel_snapshot("w", false, 1, 0, "")))
+    let reply = fn(rid : Int64, payload : String) -> String {
+      store.status_notice.set("")
+      store.track_invoke(rid, "batchTabs")
+      store.handle_invoke_reply(rid, false, payload)
+      store.status_notice.untracked()
+    }
+    debug_assert(reply(1L, "\"batch_stale\"") == "", "a stale batch: no banner")
+    debug_assert(reply(2L, "\"tab_archive_pending\"") == "A tab is still being archived, try again", "archive pending in words")
+    debug_assert(reply(3L, "\"folder_not_found\"") == "That folder no longer exists", "folder gone in words")
+  })
+}
