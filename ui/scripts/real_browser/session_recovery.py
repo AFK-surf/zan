@@ -15,6 +15,74 @@ from crashpad import WIND_DOWN, environment, no_dumps, verify_handler
 from userdata import read, scratch, settle
 
 TITLES = {"/first": "First session fixture", "/second": "Second session fixture"}
+# Chromium BaseSessionService::ScheduleCommand batches navigation writes with a
+# 2.5s kSaveDelay. An early tab-creation metadata write (~60B) can land before
+# UpdateTabNavigation for /second, so encrypted journals must both grow enough
+# to carry a navigation entry and settle past the save-delay window.
+ENCRYPTED_MIN_DELTA = 120
+ENCRYPTED_FLUSH_WAIT = 3.0
+ENCRYPTED_QUIET_WINDOW = 0.5
+
+
+def encrypted_deltas(baseline, current):
+    """Byte growth per existing encrypted session file since the first checkpoint."""
+    return {
+        name: size - baseline[name]
+        for name, size in current.items()
+        if name in baseline
+    }
+
+
+def session_flush_status(
+    marker,
+    sessions,
+    encrypted,
+    baseline_encrypted,
+    all_hits,
+    *,
+    now,
+    nav_ready_at,
+    last_growth_at,
+    min_delta=ENCRYPTED_MIN_DELTA,
+    flush_wait=ENCRYPTED_FLUSH_WAIT,
+    quiet_window=ENCRYPTED_QUIET_WINDOW,
+):
+    """Decide whether the second navigation has flushed to disk cleanly."""
+    deltas = encrypted_deltas(baseline_encrypted, encrypted)
+    if not all_hits:
+        return False, "waiting for both loopback page hits", deltas
+    if marker != "Crashed":
+        return False, f"waiting for exit_type Crashed (got {marker!r})", deltas
+    if [True, True] in sessions.values():
+        return True, "plaintext session journal contains both URLs", deltas
+    if not deltas:
+        return False, "waiting for encrypted session file", deltas
+    max_delta = max(deltas.values())
+    if max_delta < min_delta:
+        return (
+            False,
+            f"waiting for encrypted journal growth >= {min_delta}B (delta={max_delta}B)",
+            deltas,
+        )
+    elapsed = now - nav_ready_at
+    if elapsed < flush_wait:
+        return (
+            False,
+            f"waiting for Chromium session save delay ({elapsed:.2f}s/{flush_wait:.2f}s, delta={max_delta}B)",
+            deltas,
+        )
+    quiet = now - last_growth_at
+    if quiet < quiet_window:
+        return (
+            False,
+            f"waiting for encrypted journal to settle ({quiet:.2f}s/{quiet_window:.2f}s, delta={max_delta}B)",
+            deltas,
+        )
+    return (
+        True,
+        f"encrypted journal grew by {max_delta}B and settled after {elapsed:.2f}s",
+        deltas,
+    )
 
 
 class Page(BaseHTTPRequestHandler):
@@ -130,23 +198,63 @@ def save_session(exe, profile, lib, server, until):
             desktop.key(36)
         until("second native fixture tab", lambda: desktop.find(TITLES["/second"]), proc)
 
+        nav_ready_at = time.monotonic()
+        high_water = {}
+        last_growth_at = nav_ready_at
+        last_status = ("not evaluated", {})
+
         def fixture_ready():
+            nonlocal last_growth_at, last_status
+            now = time.monotonic()
             marker, sessions, encrypted = fixture_state(profile, urls)
-            # Encrypted journals must grow in the very same file across navigation.
-            appended = any(size > first["encrypted"].get(name, size) for name, size in encrypted.items())
+            for name, size in encrypted.items():
+                if name not in first["encrypted"]:
+                    continue
+                if size > high_water.get(name, size):
+                    high_water[name] = size
+                    last_growth_at = now
+                else:
+                    high_water.setdefault(name, size)
             with server.lock:
-                return (all(server.hits[route] for route in TITLES) and marker == "Crashed"
-                        and ([True, True] in sessions.values() or appended))
+                all_hits = all(server.hits[route] for route in TITLES)
+            ready, reason, deltas = session_flush_status(
+                marker,
+                sessions,
+                encrypted,
+                first["encrypted"],
+                all_hits,
+                now=now,
+                nav_ready_at=nav_ready_at,
+                last_growth_at=last_growth_at,
+            )
+            last_status = (reason, deltas)
+            return ready
 
         try:
             until("second navigation saved with exit_type Crashed", fixture_ready, proc, 45)
         except RuntimeError:
-            print("Fixture state:", fixture_state(profile, urls), dict(server.hits), flush=True)
+            reason, deltas = last_status
+            print(
+                "Fixture state:",
+                fixture_state(profile, urls),
+                dict(server.hits),
+                f"delta={deltas}",
+                f"reason={reason}",
+                flush=True,
+            )
             raise
         until("initial renderer and GPU", lambda: roles(proc.pid), proc)
         no_dumps(profile)
         old = psutil.Process(proc.pid).children(recursive=True)
-        print("Session checkpoints:", first, fixture_state(profile, urls), flush=True)
+        reason, deltas = last_status
+        print(
+            "Session checkpoints:",
+            first,
+            fixture_state(profile, urls),
+            f"delta={deltas}",
+            f"reason={reason}",
+            flush=True,
+        )
         proc.kill()
         if proc.wait(timeout=12) == 0:
             raise RuntimeError("Expected abrupt exit")
