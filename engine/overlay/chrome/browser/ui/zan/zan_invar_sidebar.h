@@ -90,6 +90,16 @@ void SyncInvarNativeViewBoundsPlatform(views::NativeViewHost* host,
                                        bool composited_corners = false);
 void DetachInvarNativeViewPlatform(views::NativeViewHost* host,
                                    void* native_view);
+// Peek's rail: Invar's `view` mounted in the rail's own place under `host`
+// (Windows: a child of the popup's HWND, never a click or focus target;
+// macOS: the only subview of a container of the rail's own, which the host
+// holds, never Invar's view itself), whether it is still there (both alive,
+// each in the place it was put), and taken out of it. `view` null: only the
+// rail's own (its host, its container) is let go of, no view of Invar's
+// touched.
+bool MountPeekRailViewPlatform(views::NativeViewHost* host, void* view);
+bool PeekRailViewMountedPlatform(views::NativeViewHost* host, void* view);
+void UnmountPeekRailViewPlatform(views::NativeViewHost* host, void* view);
 void FocusInvarNativeViewPlatform(views::NativeViewHost* host,
                                   void* native_view);
 #if BUILDFLAG(IS_WIN)

@@ -45,7 +45,7 @@ def main() -> int:
     assert "pm::FinalCard(panel_.w, panel_.h, room_)" in body("  pm::Rect Final() const {", start_at="class PeekMotion")
     for fn in ("  void Layout(PassKey) override {",
                "  bool OnMousePressed(const ui::MouseEvent& event) override {"):
-        assert "CardBounds()" in body(fn), fn
+        assert "CardBounds()" in body(fn, start_at="class ZanPeekRootView"), fn
     assert "void OnPaint(" not in SRC, "nothing painted but the buttons: the card and pages behind are layers"
     sync = body("  void SyncRail(const pm::Frame& frame) {")
     assert "buttons_[i]->SetBoundsRect(gfx::Rect(b.x, b.y, b.w, b.h) + ride);" in sync, "the buttons ride the card"
@@ -58,6 +58,21 @@ def main() -> int:
     page = body("ui::Layer* PageLayer(views::WebView* web_view) {")
     assert "return web_view->layer() ? web_view->layer() : web_view->holder()->layer();" in page, \
         "the page's own layer (the view's, else its holder's) is what moves behind"
+    # Invar's rail: transparent stand-ins only once it drew; where the buttons are, as faded; gone as Peek hides.
+    assert "const bool invar = mode_.Sync(RailDrawing(), &lost);" in sync
+    assert "if (invar) {\n        buttons_[i]->SetTransparent();" in sync
+    assert "PushRail(frame, layout, pill, accent, ride);" in sync, "the surface rides and fades with the buttons"
+    push = body("  void PushRail(const pm::Frame& frame,")
+    assert "const bool shown = layout.shown > 0 && frame.rail_input;" in push
+    assert "rail_->SetOpacity(shown ? static_cast<float>(frame.rail_opacity) : 0);" in push
+    assert "gfx::Rect(s.x, s.y, s.w, s.h) + ride +" in push
+    assert "ReleaseRail();" in body("  void ReleaseLayers() {"), "every close's end lets the surface go"
+    assert "ReleaseRail();" in body("  ~ZanPeekRootView() override {")
+    assert "rail_->Hide();" in body("  void ReleaseRail() {"), "hides popup immediately before DeleteSoon"
+    bounds_changed = body("void ZanPeekWidget::OnWidgetBoundsChanged(views::Widget* widget,")
+    assert "else if (widget == widget_.get() && root_view_)" in bounds_changed and \
+        "root_view_->SyncRail();" in bounds_changed, "pure translation of Peek widget syncs the rail popup"
+    assert "mode_.OnDrawn();" in body("  void OnRailDrawn() {"), "stock till Invar's receipt"
     look = body("  void SetLook(SkColor fill, SkColor ink, bool confirming, int gap, bool words) {")
     assert "SetText(words ? kConfirmLabel : u\"\");" in look and "kConfirmColor" in look
     root = "class ZanPeekRootView"

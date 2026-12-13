@@ -37,6 +37,8 @@
 #include "chrome/browser/ui/zan/zan_inset_corner_policy.h"
 #include "chrome/browser/ui/zan/zan_peek_entry_points.h"
 #include "chrome/browser/ui/zan/zan_peek_motion_policy.h"
+#include "chrome/browser/ui/zan/zan_peek_rail_policy.h"
+#include "chrome/browser/ui/zan/zan_peek_rail_widget.h"
 #include "chrome/common/chrome_isolated_world_ids.h"
 #include "components/javascript_dialogs/app_modal_dialog_manager.h"
 #include "components/split_tabs/split_tab_id.h"
@@ -56,6 +58,7 @@
 #include "content/public/browser/web_contents_observer.h"
 #include "content/public/common/referrer.h"
 #include "third_party/skia/include/core/SkColor.h"
+#include "ui/accessibility/ax_action_data.h"
 #include "ui/accessibility/ax_enums.mojom.h"
 #include "ui/base/accelerators/accelerator.h"
 #include "ui/base/metadata/metadata_header_macros.h"
@@ -122,6 +125,23 @@ constexpr char16_t kOpenAsTabTooltip[] = u"Open this page as a tab";
 constexpr char16_t kSplitTooltip[] = u"Open next to the current tab in Split View";
 constexpr char16_t kSplitDisabledTooltip[] =
     u"Current tab is already in Split View";
+// shell_ui PEEK_* flags of a side button's state.
+constexpr int kRailHover = 1, kRailPress = 2, kRailFocus = 4, kRailOff = 8;
+
+double ArgbToRgba(SkColor c) {
+  return static_cast<double>((static_cast<uint64_t>(c & 0xFFFFFF) << 8) |
+                             (c >> 24));
+}
+
+// Whether `view` and all it is in take events.
+bool TakesEvents(const views::View* view) {
+  for (; view; view = view->parent()) {
+    if (!view->GetCanProcessEventsWithinSubtree()) {
+      return false;
+    }
+  }
+  return true;
+}
 
 // Every live Peek (one per browser window), for the entry points that start
 // from a WebContents.
@@ -483,17 +503,43 @@ class PeekMotion : public ui::CompositorAnimationObserver {
   base::WeakPtrFactory<PeekMotion> weak_factory_{this};
 };
 
-// A side button (Close, Open as Tab, Split View): a stock icon button in
-// Zen's colors; Close turns, while confirming, into a red pill reading
-// "Confirm" (its glyph, `gap`, then its words cut by its width).
+// What Peek's side buttons are drawn as, for each of them.
+class PeekRailHost {
+ public:
+  virtual const PeekRailMode& RailMode() const = 0;
+  // Whether Invar's surface still draws them.
+  virtual bool RailDrawing() const = 0;
+  // A button's state changed: the rail syncs what it shows.
+  virtual void RailChanged() = 0;
+  // (gone before the views in it, as it goes: none of them calls it then)
+  base::WeakPtr<PeekRailHost> GetRailWeakPtr() {
+    return rail_weak_factory_.GetWeakPtr();
+  }
+
+ protected:
+  virtual ~PeekRailHost() = default;
+
+ private:
+  base::WeakPtrFactory<PeekRailHost> rail_weak_factory_{this};
+};
+
+// A side button (Close, Open as Tab, Split View). Drawn by Invar
+// (ZanPeekRailWidget), it is a transparent stand-in taking the pointer, the
+// keyboard and accessibility, and tells what it is doing; else a stock icon
+// button in Zen's colors, Close turning, while confirming, into a red pill
+// reading "Confirm" (its glyph, `gap`, then its words cut by its width). A
+// press acts only as PeekGesture says: on what showed all along.
 class ZanPeekRailButton : public views::LabelButton {
   METADATA_HEADER(ZanPeekRailButton, views::LabelButton)
 
  public:
   ZanPeekRailButton(PressedCallback callback,
                     const gfx::VectorIcon& icon,
-                    std::u16string_view name)
-      : views::LabelButton(std::move(callback)), icon_(icon) {
+                    std::u16string_view name,
+                    base::WeakPtr<PeekRailHost> rail)
+      : views::LabelButton(std::move(callback)),
+        icon_(icon),
+        rail_(std::move(rail)) {
     SetName(name);
     SetBorder(views::CreateEmptyBorder(
         gfx::Insets((pm::kRailButtonSize - pm::kRailIconSize) / 2)));
@@ -516,6 +562,116 @@ class ZanPeekRailButton : public views::LabelButton {
     GetViewAccessibility().SetName(std::u16string(name));
   }
 
+  // Invar draws it: nothing of its own shows, focus ring included.
+  void SetTransparent() {
+    if (transparent_) {
+      return;
+    }
+    transparent_ = true;
+    look_.reset();
+    SetImageModel(STATE_NORMAL, ui::ImageModel());
+    SetImageModel(STATE_DISABLED, ui::ImageModel());
+    SetBackground(nullptr);
+    SetText(u"");
+    SetInstallFocusRingOnFocus(false);
+  }
+
+  // What it is doing, as Invar draws it.
+  int flags() const {
+    const ButtonState state = GetState();
+    return (state == STATE_HOVERED ? kRailHover : 0) |
+           (state == STATE_PRESSED ? kRailPress | kRailHover : 0) |
+           (HasFocus() ? kRailFocus : 0) | (GetEnabled() ? 0 : kRailOff);
+  }
+
+  void CancelGesture() { gesture_.Cancel(); }
+
+  // views::Button:
+  void StateChanged(ButtonState old_state) override {
+    views::LabelButton::StateChanged(old_state);
+    Changed();
+  }
+  void OnFocus() override {
+    views::LabelButton::OnFocus();
+    Changed();
+  }
+  void OnBlur() override {
+    gesture_.Cancel();
+    views::LabelButton::OnBlur();
+    Changed();
+  }
+  bool OnMousePressed(const ui::MouseEvent& event) override {
+    Begin(PeekGesture::Source::kPointer, 0);
+    return views::LabelButton::OnMousePressed(event);
+  }
+  void OnMouseCaptureLost() override {
+    gesture_.Cancel();
+    views::LabelButton::OnMouseCaptureLost();
+  }
+  void OnGestureEvent(ui::GestureEvent* event) override {
+    if (event->type() == ui::EventType::kGestureTapDown) {
+      Begin(PeekGesture::Source::kTouch, 0);
+    } else if (event->type() == ui::EventType::kGestureTapCancel ||
+               event->type() == ui::EventType::kGestureEnd) {
+      gesture_.Cancel();
+    }
+    views::LabelButton::OnGestureEvent(event);
+  }
+  bool OnKeyPressed(const ui::KeyEvent& event) override {
+    if (GetKeyClickActionForEvent(event) != KeyClickAction::kNone) {
+      if (event.is_repeat()) {
+        return true;  // one action per press
+      }
+      Begin(PeekGesture::Source::kKey, event.key_code());
+    }
+    return views::LabelButton::OnKeyPressed(event);
+  }
+  void OnClickCanceled(const ui::Event& event) override {
+    gesture_.Cancel();
+    views::LabelButton::OnClickCanceled(event);
+  }
+  void VisibilityChanged(views::View* starting_from, bool is_visible) override {
+    gesture_.Cancel();
+    views::LabelButton::VisibilityChanged(starting_from, is_visible);
+  }
+  void OnEnabledChanged() override {
+    gesture_.Cancel();
+    views::LabelButton::OnEnabledChanged();
+  }
+  void NotifyClick(const ui::Event& event) override {
+    // A synthesized click (views' own) is no gesture: refused, leaving a real
+    // press under way armed.
+    if (event.flags() & ui::EF_IS_SYNTHESIZED) {
+      return;
+    }
+    const PeekGesture::Source source =
+        event.IsKeyEvent()       ? PeekGesture::Source::kKey
+        : event.IsGestureEvent() ? PeekGesture::Source::kTouch
+                                 : PeekGesture::Source::kPointer;
+    const int key = event.IsKeyEvent() ? event.AsKeyEvent()->key_code() : 0;
+    Changed();
+    if (rail_ && gesture_.Acts(source, key, rail_->RailMode(),
+                               rail_->RailDrawing(),
+                               GetVisible() && GetEnabled())) {
+      views::LabelButton::NotifyClick(event);
+    }
+  }
+  // A screen reader's default action: taken here, once (never views' press
+  // and release of it), whether Invar draws the button or not.
+  bool HandleAccessibleAction(const ui::AXActionData& action_data) override {
+    if (action_data.action != ax::mojom::Action::kDoDefault) {
+      return views::LabelButton::HandleAccessibleAction(action_data);
+    }
+    gesture_.Cancel();
+    if (AccessibleDefaultActs(TakesEvents(this), IsDrawn(),
+                              !size().IsEmpty(),
+                              GetEnabledInViewsSubtree())) {
+      views::LabelButton::NotifyClick(ui::KeyEvent(
+          ui::EventType::kKeyPressed, ui::VKEY_SPACE, ui::EF_NONE));
+    }
+    return true;
+  }
+
   void SetLook(SkColor fill, SkColor ink, bool confirming, int gap, bool words) {
     // (every frame of a motion asks: only a change is made)
     const Look look{fill, ink, confirming, gap, words};
@@ -523,6 +679,10 @@ class ZanPeekRailButton : public views::LabelButton {
       return;
     }
     look_ = look;
+    if (transparent_) {
+      transparent_ = false;
+      SetInstallFocusRingOnFocus(true);
+    }
     const SkColor glyph = confirming ? SK_ColorWHITE : ink;
     SetImageModel(STATE_NORMAL, ui::ImageModel::FromVectorIcon(
                                     *icon_, glyph, pm::kRailIconSize));
@@ -545,8 +705,29 @@ class ZanPeekRailButton : public views::LabelButton {
     bool operator==(const Look&) const = default;
   };
 
+  // A gesture begun on a button that can be pressed now: laid out, enabled,
+  // of the Peek shown now.
+  void Begin(PeekGesture::Source source, int key) {
+    Changed();
+    if (!rail_) {
+      gesture_.Cancel();
+      return;
+    }
+    gesture_.Begin(source, key, rail_->RailMode(), rail_->RailDrawing(),
+                   GetVisible() && GetEnabled() && IsDrawn() &&
+                       TakesEvents(this));
+  }
+  void Changed() {
+    if (rail_) {
+      rail_->RailChanged();
+    }
+  }
+
   const raw_ref<const gfx::VectorIcon> icon_;
+  base::WeakPtr<PeekRailHost> rail_;
   std::optional<Look> look_;
+  bool transparent_ = false;
+  PeekGesture gesture_;
 };
 
 BEGIN_METADATA(ZanPeekRailButton)
@@ -558,7 +739,8 @@ END_METADATA
 // but the buttons: the card (the clicked element's picture, its shadow, the
 // live page) and the pages behind move as compositor layers (PeekMotion).
 class ZanPeekRootView : public views::View,
-                        public ui::CompositorAnimationObserver {
+                        public ui::CompositorAnimationObserver,
+                        public PeekRailHost {
   METADATA_HEADER(ZanPeekRootView, views::View)
 
  public:
@@ -603,7 +785,7 @@ class ZanPeekRootView : public views::View,
         &vector_icons::kCloseIcon, &kOpenInFullIcon, &kSplitSceneIcon};
     for (size_t i = 0; i < buttons_.size(); ++i) {
       buttons_[i] = AddChildView(std::make_unique<ZanPeekRailButton>(
-          presses[i], *icons[i], names[i]));
+          presses[i], *icons[i], names[i], GetRailWeakPtr()));
       // (faded in and out with the card's motion)
       buttons_[i]->SetPaintToLayer();
       buttons_[i]->layer()->SetFillsBoundsOpaquely(false);
@@ -615,6 +797,7 @@ class ZanPeekRootView : public views::View,
   ~ZanPeekRootView() override {
     StopAnimating();
     motion_.reset();
+    ReleaseRail();
   }
 
   views::WebView* web_view() { return web_view_; }
@@ -624,7 +807,10 @@ class ZanPeekRootView : public views::View,
   // Gives back, at once, everything of the pages behind this Peek's motion
   // changed, before the next Peek reads them; called as every close ends, and
   // as the widget goes.
-  void ReleaseLayers() { motion_.reset(); }
+  void ReleaseLayers() {
+    motion_.reset();
+    ReleaseRail();
+  }
 
   // Peek asked to open (`behind`: the layers of the pages behind; `round`
   // rounds their corners as they shrink): nothing moves till StartArc().
@@ -694,9 +880,40 @@ class ZanPeekRootView : public views::View,
         gfx::RoundedCornersF(kCardRadius));
   }
 
+  // Shown: the side buttons are drawn by Invar where the loaded library can
+  // (stock till its first frame is presented; stock again, till Peek hides,
+  // once its surface is lost).
   void SetFrameColor(SkColor frame_color) {
     dark_ = color_utils::IsDark(frame_color);
+    if (!rail_ && mode_.ShouldAttach() && GetWidget() &&
+        ZanPeekRailWidget::IsAvailable()) {
+      rail_ = std::make_unique<ZanPeekRailWidget>(
+          GetWidget(),
+          base::BindOnce(&ZanPeekRootView::SyncRailNow,
+                         weak_factory_.GetWeakPtr()),
+          base::BindOnce(&ZanPeekRootView::OnRailDrawn,
+                         weak_factory_.GetWeakPtr()));
+      if (rail_->Attach()) {
+        mode_.OnAttached();
+        // Its view can go or move while the popup stays: looked at on every
+        // sync and every press, and once a second meanwhile.
+        rail_watch_.Start(FROM_HERE, base::Seconds(1),
+                          base::BindRepeating(&ZanPeekRootView::WatchRail,
+                                              base::Unretained(this)));
+      } else {
+        rail_.reset();
+      }
+    }
     SyncRail();
+  }
+
+  // PeekRailHost:
+  const PeekRailMode& RailMode() const override { return mode_; }
+  bool RailDrawing() const override { return rail_ && rail_->drawing(); }
+  void RailChanged() override {
+    if (buttons_.back()) {  // (all made)
+      SyncRail();
+    }
   }
 
   bool IsConfirmingClose() const { return confirming_; }
@@ -715,6 +932,9 @@ class ZanPeekRootView : public views::View,
     confirm_timer_.Stop();
     ++confirm_generation_;
     StopAnimating();
+    for (ZanPeekRailButton* button : buttons_) {
+      button->CancelGesture();  // nothing pressed carries to the new page
+    }
     if (!confirming_ && pill_start_.is_null()) {
       return;
     }
@@ -732,6 +952,11 @@ class ZanPeekRootView : public views::View,
     SyncRail(motion_ ? motion_->Current() : AwaitingFrame());
   }
   void SyncRail(const pm::Frame& frame) {
+    bool lost = false;
+    const bool invar = mode_.Sync(RailDrawing(), &lost);
+    if (lost) {
+      OnRailLost();
+    }
     const pm::Pill pill = pm::ConfirmPill(PillProgress(), label_width_);
     const pm::RailLayout layout = CurrentLayout(pill.extra());
     const SkColor accent = Accent();
@@ -752,9 +977,16 @@ class ZanPeekRootView : public views::View,
                               frame.rail_input);
       buttons_[i]->layer()->SetOpacity(static_cast<float>(frame.rail_opacity));
       const bool close = i == 0;
-      buttons_[i]->SetLook(fill, accent, close && confirming_,
-                           close ? static_cast<int>(std::lround(pill.gap)) : 0,
-                           close && pill.label > 0);
+      if (invar) {
+        buttons_[i]->SetTransparent();
+      } else {
+        buttons_[i]->SetLook(fill, accent, close && confirming_,
+                             close ? static_cast<int>(std::lround(pill.gap)) : 0,
+                             close && pill.label > 0);
+      }
+    }
+    if (rail_ && GetWidget()) {
+      PushRail(frame, layout, pill, accent, ride);
     }
   }
 
@@ -839,6 +1071,83 @@ class ZanPeekRootView : public views::View,
     preview_->SetVisible(frame.background_active && !frame.at_rest);
     SyncRail(frame);
   }
+  // Invar's surface: where the buttons are (physical screen coordinates, as
+  // the root is never mirrored), as faded, and the very gap and words they
+  // are as wide as.
+  void PushRail(const pm::Frame& frame,
+                const pm::RailLayout& layout,
+                const pm::Pill& pill,
+                SkColor accent,
+                const gfx::Vector2d& ride) {
+    const bool shown = layout.shown > 0 && frame.rail_input;
+    rail_->SetOpacity(shown ? static_cast<float>(frame.rail_opacity) : 0);
+    if (!shown) {
+      base::DictValue none;
+      none.Set("shown", 0);
+      rail_->Push(std::move(none), false);
+      return;
+    }
+    const pm::IntRect& s = layout.surface;
+    rail_->SetBoundsInScreen(
+        gfx::Rect(s.x, s.y, s.w, s.h) + ride +
+        GetWidget()->GetWindowBoundsInScreen().OffsetFromOrigin());
+    base::DictValue state;
+    state.Set("close", buttons_[0]->flags());
+    state.Set("expand", buttons_[1]->flags());
+    state.Set("split", buttons_[2]->flags());
+    state.Set("confirming", confirming_);
+    state.Set("pillGap", pill.gap);
+    state.Set("pillLabel", pill.label);
+    state.Set("pillWords",
+              std::min<double>(label_width_, pm::kConfirmLabelMaxWidth));
+    // Where the first button is in the surface and how far apart they are:
+    // drawn where they are pressed.
+    state.Set("left", layout.buttons[0].x - s.x);
+    state.Set("top", layout.buttons[0].y - s.y);
+    state.Set("gap", layout.gap);
+    state.Set("shown", layout.shown);
+    state.Set("dark", dark_);
+    state.Set("accent", ArgbToRgba(accent));
+    state.Set("label", kConfirmLabel);
+    rail_->Push(std::move(state), true);
+  }
+
+  void SyncRailNow() { SyncRail(); }
+  void OnRailDrawn() {
+    mode_.OnDrawn();
+    SyncRail();
+  }
+  void WatchRail() {
+    if (mode_.transparent() && !RailDrawing()) {
+      SyncRail();
+    }
+  }
+  // Its surface no longer draws: watched no more, let go of after this call
+  // stack (it may be what is being destroyed).
+  void OnRailLost() {
+    rail_watch_.Stop();
+    base::SequencedTaskRunner::GetCurrentDefault()->PostTask(
+        FROM_HERE, base::BindOnce(&ZanPeekRootView::DropLostRail,
+                                  weak_factory_.GetWeakPtr()));
+  }
+  void DropLostRail() {
+    if (mode_.lost()) {
+      rail_.reset();
+      mode_.OnDropped();
+    }
+  }
+  // Peek hidden or going: the surface goes with it (shown again, it is
+  // attached anew), unseen at once and destroyed after this call stack.
+  void ReleaseRail() {
+    rail_watch_.Stop();
+    mode_.Reset();
+    if (rail_) {
+      rail_->Hide();
+      base::SequencedTaskRunner::GetCurrentDefault()->DeleteSoon(
+          FROM_HERE, std::move(rail_));
+    }
+  }
+
   void OnMotionLanded() { callbacks_.landed.Run(); }
   void OnMotionFinished() { callbacks_.closed.Run(close_generation_); }
   pm::RailLayout CurrentLayout(double close_extra) const {
@@ -919,6 +1228,10 @@ class ZanPeekRootView : public views::View,
   base::TimeTicks pill_start_;
   double pill_from_ = 0;
   raw_ptr<ui::Compositor> compositor_ = nullptr;
+  std::unique_ptr<ZanPeekRailWidget> rail_;
+  base::RepeatingTimer rail_watch_;
+  PeekRailMode mode_;
+  base::WeakPtrFactory<ZanPeekRootView> weak_factory_{this};
 };
 
 BEGIN_METADATA(ZanPeekRootView)
@@ -2222,6 +2535,8 @@ void ZanPeekWidget::OnWidgetBoundsChanged(views::Widget* widget,
                                           const gfx::Rect& new_bounds) {
   if (widget == browser_widget_ && IsOpen()) {
     SyncBounds();
+  } else if (widget == widget_.get() && root_view_) {
+    root_view_->SyncRail();
   }
 }
 

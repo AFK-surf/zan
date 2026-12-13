@@ -51,6 +51,15 @@ class ZanInvarLoader {
   zan_invar_tick_fn tick() const { return tick_; }
   zan_invar_set_host_pump_fn set_host_pump() const { return set_host_pump_; }
   zan_invar_put_site_icon_fn put_site_icon() const { return put_site_icon_; }
+  zan_invar_set_presented_callback_fn set_presented_callback() const {
+    return set_presented_callback_;
+  }
+  zan_invar_request_presented_fn request_presented() const {
+    return request_presented_;
+  }
+  zan_invar_cancel_presented_fn cancel_presented() const {
+    return cancel_presented_;
+  }
   zan_diag_event_fn diagnostic_event() const { return diagnostic_event_; }
   zan_diag_heartbeat_fn heartbeat() const { return heartbeat_; }
   zan_diag_event_fn child_event() const { return child_event_; }
@@ -58,6 +67,10 @@ class ZanInvarLoader {
   void MarkAction(uint32_t action) const { if (mark_) mark_(action); }
   uint32_t capabilities() const { return capabilities_; }
   bool HasCapability(uint32_t cap) const { return (capabilities_ & cap) != 0; }
+  bool HasPresentedReceipts() const {
+    return HasCapability(ZAN_INVAR_CAP_PRESENTED) && set_presented_callback_ &&
+           request_presented_ && cancel_presented_;
+  }
   bool HasTextureSurfaceSupport() const {
     return HasCapability(ZAN_INVAR_CAP_TEXTURE_SURFACE) && attach_texture_ &&
            resize_texture_ && set_texture_visible_ && release_texture_slot_;
@@ -96,6 +109,9 @@ class ZanInvarLoader {
   zan_invar_detach_fn detach_ = nullptr;
   zan_invar_tick_fn tick_ = nullptr;
   zan_invar_set_host_pump_fn set_host_pump_ = nullptr;
+  zan_invar_set_presented_callback_fn set_presented_callback_ = nullptr;
+  zan_invar_request_presented_fn request_presented_ = nullptr;
+  zan_invar_cancel_presented_fn cancel_presented_ = nullptr;
   zan_invar_put_site_icon_fn put_site_icon_ = nullptr;
   zan_invar_capabilities_fn capabilities_fn_ = nullptr;
   uint32_t capabilities_ = 0;

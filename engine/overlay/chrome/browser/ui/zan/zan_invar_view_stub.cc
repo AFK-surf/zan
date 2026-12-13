@@ -37,4 +37,12 @@ void DetachInvarNativeViewPlatform(views::NativeViewHost* /*host*/,
 void FocusInvarNativeViewPlatform(views::NativeViewHost* /*host*/,
                                   void* /*native_view*/) {}
 
+bool MountPeekRailViewPlatform(views::NativeViewHost*, void*) {
+  return false;
+}
+bool PeekRailViewMountedPlatform(views::NativeViewHost*, void*) {
+  return false;
+}
+void UnmountPeekRailViewPlatform(views::NativeViewHost*, void*) {}
+
 }  // namespace zan
