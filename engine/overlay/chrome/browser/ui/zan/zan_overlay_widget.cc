@@ -91,6 +91,44 @@ std::string RequestSignature(const base::DictValue& request) {
          (q ? *q : "");
 }
 
+#if BUILDFLAG(IS_WIN)
+// Keeps a newly revealed overlay HWND cloaked from DWM composition while
+// Invar synchronously renders and commits the fresh DirectComposition frame,
+// preventing 1-frame stale-swapchain flashes on warm-hidden reopen.
+class ScopedOverlayCloak {
+ public:
+  explicit ScopedOverlayCloak(HWND hwnd) : hwnd_(hwnd) {
+    if (hwnd_ && ::IsWindow(hwnd_)) {
+      const BOOL cloak_on = TRUE;
+      if (SUCCEEDED(::DwmSetWindowAttribute(
+              hwnd_, DWMWA_CLOAK, &cloak_on, sizeof(cloak_on)))) {
+        cloaked_ = true;
+      }
+    }
+  }
+  ScopedOverlayCloak(const ScopedOverlayCloak&) = delete;
+  ScopedOverlayCloak& operator=(const ScopedOverlayCloak&) = delete;
+  ~ScopedOverlayCloak() { Release(); }
+
+  bool is_cloaked() const { return cloaked_; }
+
+  void Release() {
+    if (cloaked_) {
+      cloaked_ = false;
+      if (hwnd_ && ::IsWindow(hwnd_)) {
+        const BOOL cloak_off = FALSE;
+        ::DwmSetWindowAttribute(hwnd_, DWMWA_CLOAK, &cloak_off,
+                                sizeof(cloak_off));
+      }
+    }
+  }
+
+ private:
+  HWND hwnd_ = nullptr;
+  bool cloaked_ = false;
+};
+#endif
+
 }  // namespace
 
 // NativeViewHost subclass that forwards Views focus restoration back to the
@@ -410,9 +448,9 @@ base::Value ZanOverlayWidget::HandlePopup(const std::string& method,
     }
   } else {
     last_overlay_request_ = std::move(request);
-    SyncBounds();
+    PushInvarOverlayDeltaOnly(last_overlay_request_, true);
     if (weak && popup_owner_.generation == generation)
-      PushInvarOverlayDeltaOnly(last_overlay_request_, true);
+      SyncBounds();
   }
   if (!weak || popup_owner_.generation != generation)
     return {};
@@ -629,10 +667,53 @@ bool ZanOverlayWidget::Show(base::DictValue request) {
   if (!can_continue()) {
     return false;
   }
+#if BUILDFLAG(IS_WIN)
+  const bool was_showing = IsShowing();
+  if (!was_showing) {
+    ScopedOverlayCloak cloak(views::HWNDForWidget(widget_.get()));
+    if (cloak.is_cloaked()) {
+      widget_->ShowInactive();
+    } else {
+      widget_->Show();
+    }
+    if (!can_continue()) {
+      return false;
+    }
+    ZanInvarLoader* loader = ZanInvarLoader::Get();
+    if (loader->is_loaded() && loader->tick()) {
+      loader->tick()();
+      if (!can_continue()) {
+        return false;
+      }
+      if (cloak.is_cloaked()) {
+        ::DwmFlush();
+        if (!can_continue()) {
+          return false;
+        }
+      }
+    }
+    cloak.Release();
+  } else {
+    widget_->Show();
+    if (!can_continue()) {
+      return false;
+    }
+    if (!duplicate_burst) {
+      ZanInvarLoader* loader = ZanInvarLoader::Get();
+      if (loader->is_loaded() && loader->tick()) {
+        loader->tick()();
+        if (!can_continue()) {
+          return false;
+        }
+      }
+    }
+  }
+#else
   widget_->Show();
   if (!can_continue()) {
     return false;
   }
+#endif
   widget_->StackAtTop();
   if (!can_continue()) {
     return false;

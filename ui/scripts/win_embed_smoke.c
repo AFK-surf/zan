@@ -600,6 +600,122 @@ static int check_page_menu(HWND owner, const ZanInvarHostVtable* vt,
   return ok && let_go;
 }
 
+#ifndef DWMWA_CLOAK
+#define DWMWA_CLOAK 13
+#endif
+typedef HRESULT (WINAPI *dwm_set_window_attr_fn)(HWND, DWORD, LPCVOID, DWORD);
+typedef HRESULT (WINAPI *dwm_flush_fn)(void);
+
+// Mirrors ZanOverlayWidget::Show() on warm-hidden reopen: small popup -> hide ->
+// full-window newTab resized while hidden -> DWMWA_CLOAK(TRUE) -> ShowWindow ->
+// single synchronous zan_invar_tick() -> DwmFlush() -> DWMWA_CLOAK(FALSE).
+static int check_overlay_reopen_cloak(HWND host_ov, HWND child_ov, int32_t sid_ov,
+                                      zan_invar_push_snapshot_fn fn_push,
+                                      zan_invar_tick_fn fn_tick,
+                                      IUIAutomation* uia) {
+  HMODULE dwm = LoadLibraryW(L"dwmapi.dll");
+  dwm_set_window_attr_fn fn_dwm_set_attr =
+      dwm ? (dwm_set_window_attr_fn)GetProcAddress(dwm, "DwmSetWindowAttribute") : NULL;
+  dwm_flush_fn fn_dwm_flush =
+      dwm ? (dwm_flush_fn)GetProcAddress(dwm, "DwmFlush") : NULL;
+
+  // 0. Close the modal Settings overlay left open by Step 3 (matching real
+  //    ZanOverlayWidget, which closes any active overlay before opening a popup).
+  const char ov_close_settings[] =
+      "{\"overlayOnly\":true,\"overlay\":{\"open\":false,\"seq\":3}}";
+  fn_push(sid_ov, ov_close_settings, (uint32_t)(sizeof(ov_close_settings) - 1));
+  fn_tick();
+  pump_ms(20);
+
+  // 1. Shrink overlay to a small popup with a valid tab payload (tab 1 exists in
+  //    the preceding baseline snapshot) and verify the context menu renders.
+  SetWindowPos(host_ov, NULL, 0, 0, 260, 180, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
+  SetWindowPos(child_ov, NULL, 0, 0, 240, 160, SWP_NOZORDER | SWP_NOACTIVATE | SWP_SHOWWINDOW);
+  const char ov_popup[] =
+      "{\"overlayOnly\":true,\"overlay\":{\"open\":true,\"seq\":4,\"intent\":\"popup\","
+      "\"popup\":{\"windowId\":\"w1\",\"originSurface\":1,\"popupId\":\"tab-ctx\","
+      "\"generation\":4,\"openerToken\":\"t1\",\"inputSource\":\"pointer\","
+      "\"payload\":\"{\\\"kind\\\":\\\"tab\\\",\\\"target\\\":\\\"1\\\"}\","
+      "\"boundsLocalDip\":{\"x\":10,\"y\":10,\"w\":240,\"h\":160},"
+      "\"anchorLocalDip\":{\"x\":10,\"y\":10,\"w\":1,\"h\":1},"
+      "\"anchorInOverlayDip\":{\"x\":0,\"y\":0,\"w\":1,\"h\":1},"
+      "\"workAreaLocalDip\":{\"x\":0,\"y\":0,\"w\":960,\"h\":640}}}}";
+  fn_push(sid_ov, ov_popup, (uint32_t)(sizeof(ov_popup) - 1));
+  fn_tick();
+  int popup_uia_ok = 1;
+  if (uia) {
+    UiaReadyCtx popup_ready = {uia, child_ov, L"Sidebar Context Menu", 0};
+    popup_uia_ok = pump_until(pred_uia_ready, &popup_ready, 2500);
+  } else {
+    pump_ms(40);
+  }
+
+  // 2. Hide warm overlay HWND (keeping DComp swapchain at popup size).
+  ShowWindow(host_ov, SW_HIDE);
+  const char ov_hide[] = "{\"overlayOnly\":true,\"overlay\":{\"open\":false,\"seq\":4}}";
+  fn_push(sid_ov, ov_hide, (uint32_t)(sizeof(ov_hide) - 1));
+  pump_ms(20);
+
+  // 3. Reopen as full-window newTab: push state & resize while hidden.
+  //    Negative control: before ShowWindow + fn_tick(), newTab UIA must NOT be present.
+  const char ov_newtab[] =
+      "{\"overlayOnly\":true,\"overlay\":{\"open\":true,\"seq\":5,"
+      "\"intent\":\"newTab\",\"scope\":\"all\",\"initialQuery\":\"\"}}";
+  fn_push(sid_ov, ov_newtab, (uint32_t)(sizeof(ov_newtab) - 1));
+  SetWindowPos(host_ov, NULL, 0, 0, 960, 640, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
+  SetWindowPos(child_ov, NULL, 0, 0, 960, 640, SWP_NOZORDER | SWP_NOACTIVATE | SWP_SHOWWINDOW);
+  int neg_before_tick_ok = 1;
+  if (uia) {
+    IUIAutomationElement* premature = uia_find_by_name(uia, child_ov, L"Omnibox Suggestions");
+    neg_before_tick_ok = (premature == NULL);
+    if (premature) {
+      premature->lpVtbl->Release(premature);
+    }
+  }
+
+  // 4. Cloak -> ShowWindow -> single synchronous zan_invar_tick() -> DwmFlush -> uncloak.
+  int cloaked = 0;
+  BOOL cloak_on = TRUE;
+  if (fn_dwm_set_attr &&
+      SUCCEEDED(fn_dwm_set_attr(host_ov, DWMWA_CLOAK, &cloak_on, sizeof(cloak_on)))) {
+    cloaked = 1;
+  }
+  ShowWindow(host_ov, SW_SHOWNOACTIVATE);
+  fn_tick();
+  if (cloaked && fn_dwm_flush) {
+    (void)fn_dwm_flush();
+  }
+  if (cloaked && IsWindow(host_ov)) {
+    BOOL cloak_off = FALSE;
+    (void)fn_dwm_set_attr(host_ov, DWMWA_CLOAK, &cloak_off, sizeof(cloak_off));
+  }
+  if (dwm) {
+    FreeLibrary(dwm);
+  }
+
+  RECT rc = {0};
+  int size_ok = IsWindow(host_ov) && IsWindow(child_ov) && IsWindowVisible(child_ov) &&
+                GetClientRect(child_ov, &rc) && rc.right == 960 && rc.bottom == 640;
+  int sync_uia_ok = 1;
+  if (uia) {
+    IUIAutomationElement* el = uia_find_by_name(uia, child_ov, L"Omnibox Suggestions");
+    sync_uia_ok = el != NULL;
+    if (el) {
+      el->lpVtbl->Release(el);
+    }
+  }
+  pump_ms(40);
+  int all_ok = popup_uia_ok && neg_before_tick_ok && size_ok && sync_uia_ok;
+  printf("{\"overlayReopenCloak\":%s,\"cloaked\":%s,\"popupUiaOk\":%s,\"negBeforeTickOk\":%s,\"sizeOk\":%s,\"syncUiaOk\":%s}\n",
+         all_ok ? "true" : "false",
+         cloaked ? "true" : "false",
+         popup_uia_ok ? "true" : "false",
+         neg_before_tick_ok ? "true" : "false",
+         size_ok ? "true" : "false",
+         sync_uia_ok ? "true" : "false");
+  return all_ok;
+}
+
 int main(int argc, char** argv) {
   if (argc < 2) {
     fprintf(stderr, "usage: %s <path-to-zan_invar_shell.dll> [--expect-clear-fail|--sidebar-corners [shots dir]]\n", argv[0]);
@@ -837,7 +953,16 @@ int main(int argc, char** argv) {
       }
       tb_btn->lpVtbl->Release(tb_btn);
     }
+  }
+
+  int reopen_cloak_ok = check_overlay_reopen_cloak(
+      host_ov, child_ov, sid_ov, fn_push, fn_tick, uia);
+  if (uia) {
     uia->lpVtbl->Release(uia);
+  }
+  if (!reopen_cloak_ok) {
+    fprintf(stderr, "FAIL: overlay warm-reopen DWMWA_CLOAK + synchronous tick check failed\n");
+    return 1;
   }
 
   if (!check_page_menu(host_side, &vt, fn_attach, fn_view, fn_push, fn_detach)) {
@@ -874,14 +999,16 @@ int main(int argc, char** argv) {
            (g_close_count >= 2) &&
            (strcmp(g_last_nav, kExpectedExact) == 0) &&
            uia_side_ok &&
-           uia_ov_invoke_ok;
+           uia_ov_invoke_ok &&
+           reopen_cloak_ok;
 
-  printf("{\"ok\":%s,\"dragW240\":%.1f,\"dragW320\":%.1f,\"tabsReadyOk\":%s,\"navReadyOk\":%s,\"activateCount\":%d,\"navCount\":%d,\"closeCount\":%d,\"lastNav\":%s,\"pureMsgLoop\":true,\"uiaSideOk\":%s,\"uiaOverlayInvokeOk\":%s}\n",
+  printf("{\"ok\":%s,\"dragW240\":%.1f,\"dragW320\":%.1f,\"tabsReadyOk\":%s,\"navReadyOk\":%s,\"activateCount\":%d,\"navCount\":%d,\"closeCount\":%d,\"lastNav\":%s,\"pureMsgLoop\":true,\"uiaSideOk\":%s,\"uiaOverlayInvokeOk\":%s,\"reopenCloakOk\":%s}\n",
          ok ? "true" : "false", drag_w240, drag_w320,
          tabs_ready_ok ? "true" : "false", nav_ready_ok ? "true" : "false",
          g_activate_count, g_nav_count, g_close_count,
          g_last_nav[0] ? g_last_nav : "null",
          uia_side_ok ? "true" : "false",
-         uia_ov_invoke_ok ? "true" : "false");
+         uia_ov_invoke_ok ? "true" : "false",
+         reopen_cloak_ok ? "true" : "false");
   return ok ? 0 : 1;
 }
