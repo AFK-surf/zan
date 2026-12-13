@@ -2236,7 +2236,7 @@ test "overlay-only delta fast path, batched snapshot, and unchanged array suppre
   warm_store.track_invoke(12L, "addFavorite")
   warm_store.apply_overlay_only(OverlayState::closed())
   warm_store.apply_overlay_only(
-    OverlayState::{ open: true, seq: 2, intent: "settings", ov_scope: "all", initial_query: "" },
+    OverlayState::{ open: true, seq: 2, intent: "settings", ov_scope: "all", initial_query: "", anchor: PopupRect::empty() },
   )
   warm_store.new_space_field.set("second draft")
   warm_store.handle_invoke_reply(11L, true, "true")
@@ -3138,14 +3138,14 @@ test "Omnibox selected contrast (T0/T100 Light+Dark), Ctrl+T built-in commands, 
     debug_assert(y_web4_after < y_web4_before && y_web4_after < 200.0, "Short viewport omnibox rows must scroll Web 4 into view (before=" + y_web4_before.to_string() + " after=" + y_web4_after.to_string() + ")")
 
     // Host overlay-only close/reopen delta also clears omnibox_active cleanly:
-    store.apply_overlay_only(OverlayState::{ open: false, seq: 3, intent: "newTab", ov_scope: "all", initial_query: "" })
+    store.apply_overlay_only(OverlayState::{ open: false, seq: 3, intent: "newTab", ov_scope: "all", initial_query: "", anchor: PopupRect::empty() })
     debug_assert(!store.omnibox_active.v, "apply_overlay_only(closed) must clear omnibox_active")
     ov_request_omnibox(store, "te")
     debug_assert(store.omnibox_active.v, "ov_request_omnibox must set omnibox_active")
-    store.apply_overlay_only(OverlayState::{ open: true, seq: 4, intent: "settings", ov_scope: "all", initial_query: "" })
+    store.apply_overlay_only(OverlayState::{ open: true, seq: 4, intent: "settings", ov_scope: "all", initial_query: "", anchor: PopupRect::empty() })
     debug_assert(!store.omnibox_active.v, "apply_overlay_only(reopen settings) must clear omnibox_active")
     // Restore open newTab overlay for step 5 monotonic seq checks:
-    store.apply_overlay_only(OverlayState::{ open: true, seq: 3, intent: "newTab", ov_scope: "all", initial_query: "te" })
+    store.apply_overlay_only(OverlayState::{ open: true, seq: 3, intent: "newTab", ov_scope: "all", initial_query: "te", anchor: PopupRect::empty() })
     ov_request_omnibox(store, "te")
 
     // 5. Monotonic omnibox_req_seq: stop never resets seq to 0, rejecting stale replays while stopped and after requery:
@@ -3571,7 +3571,7 @@ test "Cycle 2: 100-tab Tab Search zero-alloc filter, favicon_host_key edge parit
     }
     shell_ui::shell_site_icons_clear_scope("p:Default")
     store.apply_snapshot(parse_snapshot_json(build_ts_100(false)))
-    store.apply_overlay_only(OverlayState::{ open: true, seq: 1, intent: "command", ov_scope: "tabs", initial_query: "" })
+    store.apply_overlay_only(OverlayState::{ open: true, seq: 1, intent: "command", ov_scope: "tabs", initial_query: "", anchor: PopupRect::empty() })
     let t = ui::Tester::tree(
       fn(root : view::View) -> Unit { build_overlay_view(root, store) },
       w=960.0,
@@ -3628,7 +3628,7 @@ test "Cycle 2: 100-tab Tab Search zero-alloc filter, favicon_host_key edge parit
 
     // Switch to Dark mode (keeping Tab Search open) with active Current tab pill and verify 0 contrast faults + live favicon arrival from empty cache.
     store.apply_snapshot(parse_snapshot_json(build_ts_100(true)))
-    store.apply_overlay_only(OverlayState::{ open: true, seq: 2, intent: "command", ov_scope: "tabs", initial_query: "" })
+    store.apply_overlay_only(OverlayState::{ open: true, seq: 2, intent: "command", ov_scope: "tabs", initial_query: "", anchor: PopupRect::empty() })
     store.tab_search_field.set("pull")
     t.draw()
     t.run_for(250.0)
@@ -3676,7 +3676,7 @@ test "Cycle 3: warm-parked Command Bar and Tab Search overlays (pick_kept), zero
     t.draw()
 
     // 1. First open Command Bar -> settle within 110ms -> Apple UI & contrast==0.
-    store.apply_overlay_only(OverlayState::{ open: true, seq: 1, intent: "command", ov_scope: "all", initial_query: "" })
+    store.apply_overlay_only(OverlayState::{ open: true, seq: 1, intent: "command", ov_scope: "all", initial_query: "", anchor: PopupRect::empty() })
     t.draw()
     t.frame(ms=110.0)
     debug_assert(t.query(view::Role::Button, label="Reload") is Some(_), "1st open renders Command Bar Reload row")
@@ -3697,7 +3697,7 @@ test "Cycle 3: warm-parked Command Bar and Tab Search overlays (pick_kept), zero
     debug_assert(calls.contains("overlayClose:{}"), "1st open Escape emits overlayClose")
 
     // Close (parks Command Bar in DisplayNone) -> ZERO ghost AX buttons and clicking old Reload rect emits ZERO calls.
-    store.apply_overlay_only(OverlayState::{ open: false, seq: 2, intent: "command", ov_scope: "all", initial_query: "" })
+    store.apply_overlay_only(OverlayState::{ open: false, seq: 2, intent: "command", ov_scope: "all", initial_query: "", anchor: PopupRect::empty() })
     t.draw()
     debug_assert(t.query(view::Role::Button, label="Reload") is None, "parked closed Command Bar must expose zero ghost AX buttons")
     calls.clear()
@@ -3709,7 +3709,7 @@ test "Cycle 3: warm-parked Command Bar and Tab Search overlays (pick_kept), zero
     debug_assert(calls.length() == 0, "clicking old rect of parked closed Command Bar must emit zero calls")
 
     // 2. Reopen Command Bar (2nd open via pick_kept warm reuse) -> hints reset, Escape & outside click still work!
-    store.apply_overlay_only(OverlayState::{ open: true, seq: 3, intent: "command", ov_scope: "all", initial_query: "" })
+    store.apply_overlay_only(OverlayState::{ open: true, seq: 3, intent: "command", ov_scope: "all", initial_query: "", anchor: PopupRect::empty() })
     t.draw()
     t.frame(ms=110.0)
     debug_assert(t.query(view::Role::Button, label="Reload") is Some(_), "2nd warm open renders Reload row")
@@ -3721,7 +3721,7 @@ test "Cycle 3: warm-parked Command Bar and Tab Search overlays (pick_kept), zero
     t.draw()
     t.compose("に")
     debug_assert(store.command_bar_field.composing(), "precondition: IME composing active while focused")
-    store.apply_overlay_only(OverlayState::{ open: true, seq: 30, intent: "command", ov_scope: "all", initial_query: "" })
+    store.apply_overlay_only(OverlayState::{ open: true, seq: 30, intent: "command", ov_scope: "all", initial_query: "", anchor: PopupRect::empty() })
     debug_assert(!store.command_bar_field.composing(), "reopening overlay with new seq must clear stale IME composition even when text is empty")
 
     // Outside click on warm-reopened dialog must still dismiss cleanly.
@@ -3735,7 +3735,7 @@ test "Cycle 3: warm-parked Command Bar and Tab Search overlays (pick_kept), zero
     let mut cyc = 4
     while cyc < 14 {
       let is_op = (cyc % 2) == 0
-      store.apply_overlay_only(OverlayState::{ open: is_op, seq: cyc, intent: "command", ov_scope: "all", initial_query: "" })
+      store.apply_overlay_only(OverlayState::{ open: is_op, seq: cyc, intent: "command", ov_scope: "all", initial_query: "", anchor: PopupRect::empty() })
       t.draw()
       if !is_op {
         debug_assert(t.query(view::Role::Button, label="Reload") is None, "closed cycle exposes zero ghost buttons")
@@ -3744,18 +3744,18 @@ test "Cycle 3: warm-parked Command Bar and Tab Search overlays (pick_kept), zero
     }
 
     // 4. Tab Search warm-park + snapshot mutation while parked closed -> reopened Tab Search reflects updated tabs!
-    store.apply_overlay_only(OverlayState::{ open: true, seq: 20, intent: "command", ov_scope: "tabs", initial_query: "" })
+    store.apply_overlay_only(OverlayState::{ open: true, seq: 20, intent: "command", ov_scope: "tabs", initial_query: "", anchor: PopupRect::empty() })
     t.draw()
     t.frame(ms=110.0)
     debug_assert(t.query(view::Role::Button, label="Switch to Initial Spec") is Some(_), "1st Tab Search open shows Initial Spec")
     debug_assert(t.contrast_faults().length() == 0, "Tab Search 1st open Light contrast == 0")
 
     // Park Tab Search closed, then mutate snapshot (replace Initial Spec with Fresh Reopened Tab in Dark mode).
-    store.apply_overlay_only(OverlayState::{ open: false, seq: 21, intent: "command", ov_scope: "tabs", initial_query: "" })
+    store.apply_overlay_only(OverlayState::{ open: false, seq: 21, intent: "command", ov_scope: "tabs", initial_query: "", anchor: PopupRect::empty() })
     t.draw()
     debug_assert(t.query(view::Role::Button, label="Switch to Initial Spec") is None, "parked Tab Search exposes zero ghost rows")
     store.apply_snapshot(parse_snapshot_json(make_snap(true, "Fresh Reopened Tab", 999)))
-    store.apply_overlay_only(OverlayState::{ open: true, seq: 22, intent: "command", ov_scope: "tabs", initial_query: "" })
+    store.apply_overlay_only(OverlayState::{ open: true, seq: 22, intent: "command", ov_scope: "tabs", initial_query: "", anchor: PopupRect::empty() })
     t.draw()
     t.frame(ms=110.0)
     debug_assert(t.query(view::Role::Button, label="Switch to Fresh Reopened Tab") is Some(_), "warm-reopened Tab Search wakes watches and renders new snapshot tab")
@@ -4577,7 +4577,7 @@ test "Cycle 5: incremental snapshot fast path, active-favorite isolation, O(draf
     ov_store.apply_snapshot(parse_snapshot_json(make_c5_snap(1002, "https://two.example.com", "Alpha 1001", false, true, false, "{\"id\":2025,\"title\":\"Fresh BG Tab\",\"url\":\"https://fresh.example.com\",\"spaceId\":\"sp-1\"}")))
     tov.draw()
     // Now open Tab Search via overlay-only delta and filter for the background-added tab.
-    ov_store.apply_overlay_only(OverlayState::{ open: true, seq: 1, intent: "command", ov_scope: "tabs", initial_query: "" })
+    ov_store.apply_overlay_only(OverlayState::{ open: true, seq: 1, intent: "command", ov_scope: "tabs", initial_query: "", anchor: PopupRect::empty() })
     tov.draw()
     ov_store.tab_search_field.set("Fresh BG")
     tov.draw()
@@ -4709,7 +4709,7 @@ test "Cycle 6: pull-computed shell_favicon_tile has_icon_c, consolidated Tab Sea
     // Reopen in Dark mode and verify contrast_faults == 0.
     store.has_host_dark_mode.set(true)
     store.dark_mode.set(true)
-    store.apply_overlay_only(OverlayState::{ open: true, seq: 2, intent: "command", ov_scope: "tabs", initial_query: "" })
+    store.apply_overlay_only(OverlayState::{ open: true, seq: 2, intent: "command", ov_scope: "tabs", initial_query: "", anchor: PopupRect::empty() })
     t.run_for(250.0)
     debug_assert(t.contrast_faults().length() == 0, "c6 dark contrast == 0")
     t.dispose()
@@ -4822,9 +4822,9 @@ test "Cycle 7: zero-show address security/star chrome, Computed tab-row projecti
     cb_store.command_bar_field.set("")
     tcb.draw()
     // Warm close & reopen via pick_kept then execute a tab switch to verify zero stale cb_syncs closures.
-    cb_store.apply_overlay_only(OverlayState::{ open: false, seq: 2, intent: "command", ov_scope: "all", initial_query: "" })
+    cb_store.apply_overlay_only(OverlayState::{ open: false, seq: 2, intent: "command", ov_scope: "all", initial_query: "", anchor: PopupRect::empty() })
     tcb.draw()
-    cb_store.apply_overlay_only(OverlayState::{ open: true, seq: 3, intent: "command", ov_scope: "all", initial_query: "" })
+    cb_store.apply_overlay_only(OverlayState::{ open: true, seq: 3, intent: "command", ov_scope: "all", initial_query: "", anchor: PopupRect::empty() })
     tcb.draw()
     cb_store.command_bar_field.set("Pull Request Beta")
     tcb.draw()
@@ -4835,7 +4835,7 @@ test "Cycle 7: zero-show address security/star chrome, Computed tab-row projecti
 
     cb_store.has_host_dark_mode.set(true)
     cb_store.dark_mode.set(true)
-    cb_store.apply_overlay_only(OverlayState::{ open: true, seq: 4, intent: "command", ov_scope: "all", initial_query: "" })
+    cb_store.apply_overlay_only(OverlayState::{ open: true, seq: 4, intent: "command", ov_scope: "all", initial_query: "", anchor: PopupRect::empty() })
     tcb.run_for(250.0)
     let mut cb_saw_dark = false
     for dr in tcb.drawn_rects() {
@@ -4997,7 +4997,7 @@ test "Open Loop audit Part 1: warm Command Bar & Tab Search scroll/seq reset, sh
     // Close via overlay delta, then reopen with the exact same query `"doc"`.
     cb_store.apply_overlay_only(OverlayState::closed())
     tcb.run_for(120.0)
-    cb_store.apply_overlay_only(OverlayState::{ open: true, seq: 2, intent: "command", ov_scope: "all", initial_query: "doc" })
+    cb_store.apply_overlay_only(OverlayState::{ open: true, seq: 2, intent: "command", ov_scope: "all", initial_query: "doc", anchor: PopupRect::empty() })
     tcb.run_for(250.0)
     let first_top_reopened = tcb.get(view::Role::Button, label="Doc Match 0").rect.1
     debug_assert(
@@ -5009,7 +5009,7 @@ test "Open Loop audit Part 1: warm Command Bar & Tab Search scroll/seq reset, sh
     tcb.run_for(180.0)
     let first_top_scrolled2 = tcb.get(view::Role::Button, label="Doc Match 0").rect.1
     debug_assert(first_top_scrolled2 < first_top_initial - 10.0, "second wheel scroll shifted first row up")
-    cb_store.apply_overlay_only(OverlayState::{ open: true, seq: 3, intent: "command", ov_scope: "all", initial_query: "doc" })
+    cb_store.apply_overlay_only(OverlayState::{ open: true, seq: 3, intent: "command", ov_scope: "all", initial_query: "doc", anchor: PopupRect::empty() })
     tcb.run_for(220.0)
     let first_top_fresh_seq = tcb.get(view::Role::Button, label="Doc Match 0").rect.1
     debug_assert(
@@ -5071,7 +5071,7 @@ test "Open Loop audit Part 1: warm Command Bar & Tab Search scroll/seq reset, sh
     // Warm reopen resets Tab Search scroll back to top.
     ts_store.apply_overlay_only(OverlayState::closed())
     tts.run_for(120.0)
-    ts_store.apply_overlay_only(OverlayState::{ open: true, seq: 2, intent: "command", ov_scope: "tabs", initial_query: "" })
+    ts_store.apply_overlay_only(OverlayState::{ open: true, seq: 2, intent: "command", ov_scope: "tabs", initial_query: "", anchor: PopupRect::empty() })
     tts.run_for(250.0)
     let reopened_ts_top = tts.get(view::Role::Button, label="Switch to Open Short 0").rect.1
     debug_assert(
@@ -5773,7 +5773,7 @@ test "Zen CMD+T foundation: full-window centering, decoupled hover, same-len mat
     debug_assert(t.query(view::Role::Button, label="GitLab Issues") is Some(_), "same-length content swap must refresh rendered rows via hash")
 
     // 4. Same-session Undo/Redo survives inline autocomplete & arrow preview without preview consuming/wiping history!
-    store.apply_overlay_only(OverlayState::{ open: true, seq: 11, intent: "newTab", ov_scope: "all", initial_query: "" })
+    store.apply_overlay_only(OverlayState::{ open: true, seq: 11, intent: "newTab", ov_scope: "all", initial_query: "", anchor: PopupRect::empty() })
     t.draw()
     t.type_text("git")
     t.draw()
@@ -5865,7 +5865,7 @@ test "Zen CMD+T foundation: full-window centering, decoupled hover, same-len mat
     let bg_selected = row0_fill()
     debug_assert(store.overlay_selected_index.get() == 0, "precondition: empty Cmd+T ArrowDown selects Row 0")
     debug_assert(bg_selected != 0L && bg_selected != bg_neutral, "ArrowDown must paint Row 0 highlight fill (neutral=\{bg_neutral}, selected=\{bg_selected})")
-    store.apply_overlay_only(OverlayState::{ open: true, seq: 7, intent: "newTab", ov_scope: "all", initial_query: "" })
+    store.apply_overlay_only(OverlayState::{ open: true, seq: 7, intent: "newTab", ov_scope: "all", initial_query: "", anchor: PopupRect::empty() })
     t.draw()
     let bg_reopened = row0_fill()
     debug_assert(store.overlay_selected_index.get() == -1, "overlayOnly reopen with identical empty query & new seq MUST clear model selection")
@@ -7012,7 +7012,7 @@ test "Zen CMD+T overlay wiring: inline autocomplete, Backspace suppression, acce
     debug_assert(calls.length() == 0, "IME compose + cancel emits 0 host queries: " + calls.join(","))
 
     // 4. Undo/Redo after accepted_url preserves hidden http:// on BOTH Undo and Redo!
-    store.apply_overlay_only(OverlayState::{ open: true, seq: 4, intent: "newTab", ov_scope: "all", initial_query: "" })
+    store.apply_overlay_only(OverlayState::{ open: true, seq: 4, intent: "newTab", ov_scope: "all", initial_query: "", anchor: PopupRect::empty() })
     t.draw()
     t.type_text("wid")
     t.key(ui::key_code_right)
@@ -7023,7 +7023,7 @@ test "Zen CMD+T overlay wiring: inline autocomplete, Backspace suppression, acce
     t.key(ui::key_code_enter)
     debug_assert(calls.contains("createTab:{\"url\":\"http://www.widget.example/\"}"), "Undo after accepted URL edit preserves http://: " + calls.join(","))
 
-    store.apply_overlay_only(OverlayState::{ open: true, seq: 5, intent: "newTab", ov_scope: "all", initial_query: "" })
+    store.apply_overlay_only(OverlayState::{ open: true, seq: 5, intent: "newTab", ov_scope: "all", initial_query: "", anchor: PopupRect::empty() })
     t.draw()
     t.type_text("wid")
     t.key(ui::key_code_right)
@@ -7034,7 +7034,7 @@ test "Zen CMD+T overlay wiring: inline autocomplete, Backspace suppression, acce
     debug_assert(calls.contains("createTab:{\"url\":\"http://www.widget.example/\"}"), "Redo back to accepted URL preserves http://: " + calls.join(","))
 
     // 5. Middle-string word grouping & IME candidate separation (zero t.draw() between q -> compose -> commit) & IME reversed-selection replacement!
-    store.apply_overlay_only(OverlayState::{ open: true, seq: 6, intent: "newTab", ov_scope: "all", initial_query: "" })
+    store.apply_overlay_only(OverlayState::{ open: true, seq: 6, intent: "newTab", ov_scope: "all", initial_query: "", anchor: PopupRect::empty() })
     t.draw()
     t.type_text("ac")
     ui::view_text(3, "", a=1, b=1)
@@ -7045,7 +7045,7 @@ test "Zen CMD+T overlay wiring: inline autocomplete, Backspace suppression, acce
     t.key(ui::key_of_char('z'), mods=ui::mod_cmd)
     debug_assert(store.overlay_query_field.text() == "a c", "middle word undo restores 'a c', got '\{store.overlay_query_field.text()}'")
 
-    store.apply_overlay_only(OverlayState::{ open: true, seq: 7, intent: "newTab", ov_scope: "all", initial_query: "" })
+    store.apply_overlay_only(OverlayState::{ open: true, seq: 7, intent: "newTab", ov_scope: "all", initial_query: "", anchor: PopupRect::empty() })
     t.draw()
     t.type_text("q")
     t.compose("ni")
@@ -7055,7 +7055,7 @@ test "Zen CMD+T overlay wiring: inline autocomplete, Backspace suppression, acce
     debug_assert(store.overlay_query_field.text() == "q", "IME commit undo restores 'q', got '\{store.overlay_query_field.text()}'")
 
     // Reversed selection replaced by IME (even >1000ms pause between preedit & commit) undoes in 1 step!
-    store.apply_overlay_only(OverlayState::{ open: true, seq: 8, intent: "newTab", ov_scope: "all", initial_query: "" })
+    store.apply_overlay_only(OverlayState::{ open: true, seq: 8, intent: "newTab", ov_scope: "all", initial_query: "", anchor: PopupRect::empty() })
     t.draw()
     t.type_text("a旧b")
     ui::view_text(3, "", a=2, b=1)
@@ -7072,7 +7072,7 @@ test "Zen CMD+T overlay wiring: inline autocomplete, Backspace suppression, acce
     )
 
     // 6. Async same-key Calc update ("64" -> "64.0") syncs displayed preview & survives unrelated snapshot; empty-answer Calc matches on click & Enter.
-    store.apply_overlay_only(OverlayState::{ open: true, seq: 9, intent: "newTab", ov_scope: "all", initial_query: "" })
+    store.apply_overlay_only(OverlayState::{ open: true, seq: 9, intent: "newTab", ov_scope: "all", initial_query: "", anchor: PopupRect::empty() })
     t.draw()
     t.type_text("8*8")
     store.omnibox_result_seq.set(store.omnibox_req_seq.v)
@@ -7086,7 +7086,7 @@ test "Zen CMD+T overlay wiring: inline autocomplete, Backspace suppression, acce
     t.draw()
     debug_assert(store.overlay_query_field.text() == "64.0", "same-key async calc update refreshes displayed preview to 64.0")
     let snap9 = store.snapshot.untracked()
-    store.apply_snapshot(SidebarSnapshot::{ ..snap9, dark_mode: !snap9.dark_mode, overlay: OverlayState::{ open: true, seq: 9, intent: "newTab", ov_scope: "all", initial_query: "" }, omnibox_seq: store.omnibox_req_seq.v, omnibox_query: "8*8", omnibox_matches: store.omnibox_matches.untracked() })
+    store.apply_snapshot(SidebarSnapshot::{ ..snap9, dark_mode: !snap9.dark_mode, overlay: OverlayState::{ open: true, seq: 9, intent: "newTab", ov_scope: "all", initial_query: "", anchor: PopupRect::empty() }, omnibox_seq: store.omnibox_req_seq.v, omnibox_query: "8*8", omnibox_matches: store.omnibox_matches.untracked() })
     t.draw()
     debug_assert(store.overlay_query_field.text() == "64.0", "unrelated snapshot keeps updated calc preview 64.0")
     t.key(ui::key_code_up)
@@ -7099,7 +7099,7 @@ test "Zen CMD+T overlay wiring: inline autocomplete, Backspace suppression, acce
     t.draw()
     debug_assert(calls.contains("copyText:{\"text\":\"64.0\"}"), "Enter after async calc update + unrelated snapshot copies 64.0: " + calls.join(","))
 
-    store.apply_overlay_only(OverlayState::{ open: true, seq: 10, intent: "newTab", ov_scope: "all", initial_query: "" })
+    store.apply_overlay_only(OverlayState::{ open: true, seq: 10, intent: "newTab", ov_scope: "all", initial_query: "", anchor: PopupRect::empty() })
     t.draw()
     t.type_text("8*8")
     store.omnibox_result_seq.set(store.omnibox_req_seq.v)
@@ -7110,7 +7110,7 @@ test "Zen CMD+T overlay wiring: inline autocomplete, Backspace suppression, acce
     t.click(view::Role::Button, label="https://search.example/calc")
     t.draw()
     let calc_mouse = calls.join(",")
-    store.apply_overlay_only(OverlayState::{ open: true, seq: 11, intent: "newTab", ov_scope: "all", initial_query: "" })
+    store.apply_overlay_only(OverlayState::{ open: true, seq: 11, intent: "newTab", ov_scope: "all", initial_query: "", anchor: PopupRect::empty() })
     t.draw()
     t.type_text("8*8")
     store.omnibox_result_seq.set(store.omnibox_req_seq.v)
@@ -7145,7 +7145,7 @@ test "Zen CMD+T overlay wiring: inline autocomplete, Backspace suppression, acce
 test "Zen CMD+T overlay wiring R1: keyboard and Edit-menu Cut are their own Undo step, and Edit-menu Undo/Redo availability follows OmniDraftHistory" {
   with_zan_test_globals(fn() {
     let open_at = fn(seq : Int, initial : String) -> OverlayState {
-      OverlayState::{ open: true, seq, intent: "navigate", ov_scope: "all", initial_query: initial }
+      OverlayState::{ open: true, seq, intent: "navigate", ov_scope: "all", initial_query: initial, anchor: PopupRect::empty() }
     }
     // 1. Cut (keyboard chord, then the Edit menu's `key_code_cut`) followed by Backspace undoes separately.
     for menu_cut in [false, true] {
@@ -7263,7 +7263,7 @@ test "New Tab row routes primary middle and keyboard activation" {
       overlay.apply_snapshot(parse_snapshot_json(sample_snapshot_json()))
       let panel = ui::Tester::tree(fn(root) { build_overlay_view(root, overlay) }, w=960.0, h=720.0, theme=lg::ui_theme)
       calls.clear()
-      overlay.apply_overlay_only(OverlayState::{ open: true, seq: 1, intent: "newTab", ov_scope: "all", initial_query: "" })
+      overlay.apply_overlay_only(OverlayState::{ open: true, seq: 1, intent: "newTab", ov_scope: "all", initial_query: "", anchor: PopupRect::empty() })
       panel.run_for(250.0)
       debug_assert(overlay.overlay_query_field.focused(), "new tab address field receives focus")
       let mut queried = false
@@ -7822,7 +7822,7 @@ test "selectFavorite gracefully falls back on legacy host unknown_method without
         if m == "selectFavorite" {
           last_sf_rid.v = rid
         }
-        if m != "setFrameColor" {
+        if m != "setFrameColor" && m != "setAddressAnchor" {
           calls.push("\{m}:\{p}")
         }
       },

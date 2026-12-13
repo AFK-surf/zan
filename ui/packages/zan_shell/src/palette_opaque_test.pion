@@ -18,7 +18,7 @@ test "Address, Command Bar and Tab Search cards are fully opaque over the page i
         store.apply_snapshot(parse_snapshot_json(
           "{\"windowId\":\"opaque\",\"sidebarWidth\":240,\"darkMode\":\{dark}}",
         ))
-        store.apply_overlay_only(OverlayState::{ open: true, seq: 1, intent: intent, ov_scope: search_scope, initial_query: "" })
+        store.apply_overlay_only(OverlayState::{ open: true, seq: 1, intent: intent, ov_scope: search_scope, initial_query: "", anchor: PopupRect::empty() })
         let t = ui::Tester::tree(fn(root) { build_overlay_view(root, store) }, w=1280.0, h=840.0, theme=lg::ui_theme)
         t.run_for(400.0)
         t.draw()

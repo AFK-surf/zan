@@ -9,6 +9,10 @@ pub struct PopupRect {
   h : Int
 }
 
+pub fn PopupRect::empty() -> PopupRect {
+  PopupRect::{ x: 0, y: 0, w: 0, h: 0 }
+}
+
 fn popup_axis(pos : Int, anchor_end : Int, size : Int, lo : Int, hi : Int) -> Int {
   if anchor_end + size <= hi { return anchor_end.max(lo) }
   (pos - size).min(hi - size).max(lo)

@@ -152,6 +152,8 @@ pub struct OverlayState {
   pub intent : String
   pub ov_scope : String
   pub initial_query : String
+  // The sidebar's address capsule in this overlay's window (w == 0: none): the address popover opens from it.
+  pub anchor : PopupRect
 }
 
 pub fn OverlayState::closed() -> OverlayState {
@@ -161,6 +163,7 @@ pub fn OverlayState::closed() -> OverlayState {
     intent: "command",
     ov_scope: "all",
     initial_query: "",
+    anchor: PopupRect::empty(),
   }
 }
 
@@ -832,6 +835,7 @@ fn sj_parse_overlay(j : SnapJson) -> (OverlayState, Option[PopupMenuState]) {
   let mut intent = "command"
   let mut ov_scope = "all"
   let mut initial_query = ""
+  let mut anchor = PopupRect::empty()
   let mut first = true
   while sj_next_key(j, first) {
     first = false
@@ -841,9 +845,10 @@ fn sj_parse_overlay(j : SnapJson) -> (OverlayState, Option[PopupMenuState]) {
     else if sj_key_eq(j, "scope") { ov_scope = sj_read_str(j, "all") }
     else if sj_key_eq(j, "popup") { popup = sj_popup_menu(j) }
     else if sj_key_eq(j, "initialQuery") { initial_query = sj_read_str(j, "") }
+    else if sj_key_eq(j, "anchor") { anchor = sj_popup_rect(j) }
     else { sj_skip_value(j, 0) }
   }
-  (OverlayState::{ open, seq, intent, ov_scope, initial_query }, popup)
+  (OverlayState::{ open, seq, intent, ov_scope, initial_query, anchor }, popup)
 }
 
 fn sj_parse_spaces(j : SnapJson) -> Array[SpaceItem] {
@@ -1684,6 +1689,7 @@ pub struct SidebarStore {
   pub overlay_open : signals::Signal[Bool]
   pub overlay_seq : signals::Signal[Int]
   pub overlay_intent : signals::Signal[String]
+  pub overlay_anchor : signals::Signal[PopupRect]
   pub overlay_scope : signals::Signal[String]
   pub overlay_selected_index : signals::Signal[Int]
   pub omnibox_result_seq : signals::Signal[Int]
@@ -1810,6 +1816,7 @@ pub fn SidebarStore::new(
     overlay_open: signals::signal(false),
     overlay_seq: signals::signal(0),
     overlay_intent: signals::signal("command"),
+    overlay_anchor: signals::signal(PopupRect::empty()),
     overlay_scope: signals::signal("all"),
     overlay_selected_index: signals::signal(0),
     omnibox_result_seq: signals::signal(0),
@@ -2079,6 +2086,10 @@ pub fn SidebarStore::handle_invoke_reply(
     self.popup_reply(method, origin_space_epoch, ok, payload_json)
     return
   }
+  // (the capsule told as the sidebar lays out: no notice of its own, cleared or set, nor one from a host before it)
+  if method == "setAddressAnchor" {
+    return
+  }
   // (a batch whose tabs changed under it is refused whole, as it must be, and its menu has closed: nothing to tell)
   if method == "batchTabs" && !ok && payload_json == "\"batch_stale\"" {
     return
@@ -2341,6 +2352,7 @@ pub fn SidebarStore::apply_overlay_only(self : SidebarStore, ov : OverlayState) 
       self.last_overlay_seq.v = ov.seq
       self.overlay_profile_id.v = active_pid
       self.overlay_intent.set(ov.intent)
+      self.overlay_anchor.set(ov.anchor)
       self.overlay_scope.set(ov.ov_scope)
       self.overlay_selected_index.set(default_overlay_selected_index(ov.intent, ov.ov_scope))
       reset_field_clean(
@@ -3036,6 +3048,7 @@ fn SidebarStore::apply_snapshot_inner(self : SidebarStore, snap : SidebarSnapsho
     self.last_overlay_seq.v = snap.overlay.seq
     self.overlay_profile_id.v = snap.active_profile_id
     self.overlay_intent.set(snap.overlay.intent)
+    self.overlay_anchor.set(snap.overlay.anchor)
     self.overlay_scope.set(snap.overlay.ov_scope)
     self.overlay_selected_index.set(default_overlay_selected_index(snap.overlay.intent, snap.overlay.ov_scope))
     reset_field_clean(self.overlay_query_field, if snap.overlay.ov_scope != "tabs" && (snap.overlay.intent == "navigate" || snap.overlay.intent == "newTab") { snap.overlay.initial_query } else { "" })

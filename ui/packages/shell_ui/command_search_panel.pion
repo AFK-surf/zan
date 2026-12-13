@@ -13,6 +13,7 @@
 ///| - No Unicode pseudo-icons from `proto` (`monogram`): every glyph is a `packages/icons` vector.
 ///| - Hover-only controls are mounted with `.show(...)`, never hidden with `alpha=0`.
 
+import "dmath"
 import "headless"
 import "lg"
 import "motion"
@@ -590,6 +591,57 @@ pub fn shell_palette_top(window_h : Double) -> Double {
   if t < SP_24 { SP_24 } else { t }
 }
 
+///| The address popover (the address palette opened from the sidebar's capsule, as Comma's menus open from what
+///| opened them): a 12pt card (Comma's rounded-xl) whose rows sit 6pt in (its gutter) with 6pt corners, so the card's
+///| corners are its rows' grown by the gutter; its field row as tall as the capsule plus a gutter above and below, so
+///| the words stay on the capsule's line.
+pub let ADDRESS_POPOVER_RADIUS : Double = 12.0
+pub let ADDRESS_POPOVER_GUTTER : Double = 6.0
+pub let ADDRESS_POPOVER_FIELD_H : Double = 48.0
+///| Its icon rail: the gutter and a row's own 8pt lead.
+pub let ADDRESS_POPOVER_RAIL : Double = 14.0
+///| Its shadow, light and wide as Comma's shadow-xl (0 20px 24px -4px at 8%): a halo cast by a box 18pt inside the
+///| card (its negative spread, so the 8pt left to the window's edge is room enough for a 10pt sigma) 12pt down, and a
+///| faint contact shadow on the card's own edge.
+pub let ADDRESS_POPOVER_HALO_INSET : Double = 18.0
+
+fn address_popover_halo(dark : Bool) -> (Double, Double, Int64) {
+  (10.0, 12.0, if dark { 0x00000073L } else { 0x00000024L })
+}
+
+fn address_popover_contact(dark : Bool) -> (Double, Double, Int64) {
+  (1.5, 1.0, if dark { 0x00000040L } else { 0x00000012L })
+}
+
+///| Where the address popover stands for the capsule `anchor` (x, y, w, h in the window): its left, top and width.
+///| Its left edge is the capsule's (it covers it whole, and the 8pt the sidebar leaves to the window's edge keep room
+///| for its shadow), its width twice the capsule's (420 to 560pt, crossing over the page) and kept 12pt inside the
+///| window; a sidebar on the right, with no room for that on the capsule's right, opens it leftwards from the
+///| capsule's right edge. None where there is no capsule or the window leaves it under 320pt (centered then, as
+///| without a sidebar).
+pub fn shell_address_popover_place(anchor : (Double, Double, Double, Double), window_w : Double) -> Option[(Double, Double, Double)] {
+  let (x, y, w, h) = anchor
+  if w <= 0.0 || h <= 0.0 {
+    return None
+  }
+  let top = dmath::max(y + h / 2.0 - ADDRESS_POPOVER_FIELD_H / 2.0, SP_0)
+  let want = dmath::min(dmath::max(2.0 * w, 420.0), 560.0)
+  let left = dmath::max(x, SP_0)
+  if left + want > window_w - SP_12 && x + w - want >= SP_12 {
+    return Some((x + w - want, top, want))
+  }
+  let width = dmath::min(want, window_w - left - SP_12)
+  if width < 320.0 { None } else { Some((left, top, width)) }
+}
+
+///| How tall the address popover's rows may scroll below its field at `top`, the window `window_h` tall: to 12pt
+///| above the window's foot (under the hints when they are open).
+pub fn shell_address_popover_rows_max_h(top : Double, window_h : Double, hints_open : Bool) -> Double {
+  let h = if window_h > 0.0 { window_h } else { SP_160 * 5.0 }
+  let avail = h - top - ADDRESS_POPOVER_FIELD_H - (if hints_open { 52.0 } else { SP_0 }) - SP_12
+  if avail > 0.0 { avail } else { 0.0 }
+}
+
 ///| Max scrollable height for palette rows so short viewports (200pt/400pt) and toggled Keyboard Hints
 ///| never push rows or the footer past the window bottom edge.
 pub fn shell_palette_rows_max_h(window_h : Double, hints_open : Bool) -> Double {
@@ -700,6 +752,7 @@ pub fn shell_palette_ground(dark : Bool) -> Int64 {
 ///| Tab Search) is this. Fully opaque (`shell_palette_ground`): nothing blurs the page under it, so at Zen's acrylic
 ///| 0.95 / 0.92 the page's words and pictures stood sharp behind the rows.
 ///| `rests` and `enters`: where its top left is in the window and how it comes in, for its rim (`shell_float_rim`).
+///| `halo`: the address popover's light wide shadow (ADDRESS_POPOVER_HALO_INSET) in place of the rim's.
 pub fn shell_palette_panel(
   parent : view::View,
   width_by : () -> Double,
@@ -709,10 +762,24 @@ pub fn shell_palette_panel(
   radius~ : Double = SP_12,
   dark_by? : () -> Bool,
   enters? : () -> (Double, Double, Double),
+  halo~ : Bool = false,
 ) -> view::View {
   let eff_dark = match dark_by {
     Some(f) => f
     None => fn() { lg::is_dark_in(parent) }
+  }
+  if halo {
+    // (under the card, hidden by it but for its shadow)
+    parent.box(fn(h : view::View) -> Unit {
+      let i = ADDRESS_POPOVER_HALO_INSET
+      let _ = h
+      .over(view::Live::Is(true), edges=(Some(i), Some(i), Some(i), Some(SP_0)))
+      .radius(radius)
+      .points(false)
+      .ground(view::Live::By(fn() { shell_palette_ground(eff_dark()) }))
+      .shadow(view::Live::By(fn() { address_popover_halo(eff_dark()) }))
+      .shadow_outside(true)
+    })
   }
   let card = parent.box(fn(card : view::View) -> Unit {
     if dark_by is Some(_) {
@@ -730,7 +797,11 @@ pub fn shell_palette_panel(
     }
     body(card)
   })
-  shell_float_rim(card, rests, dark_by=eff_dark, enters?=enters)
+  if halo {
+    shell_float_rim(card, rests, dark_by=eff_dark, cast=address_popover_contact)
+  } else {
+    shell_float_rim(card, rests, dark_by=eff_dark, enters?=enters)
+  }
 }
 
 ///| How a palette comes in, `p` of the way (0 to 1): how far it is drawn off (dx, dy) and how big, 4pt up and 0.975

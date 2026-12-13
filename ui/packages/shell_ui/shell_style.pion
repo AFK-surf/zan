@@ -1068,11 +1068,13 @@ pub fn shell_press(face : view::View, pressed : () -> Bool, sink~ : Double = MO_
 ///| counts the way it comes in by, is a layout behind as the window changes, and is told to nothing when it moves.
 ///| `enters`: how far it is drawn off (dx, dy) and how big about its middle on its way in or out; where it has less
 ///| room there than at rest its shadow is held to that, for as long as it is on its way.
+///| `cast`: a shadow of its own in place of that one (the address popover's contact shadow, under its halo).
 pub fn shell_float_rim(
   v : view::View,
   rests : () -> (Double, Double),
   dark_by? : () -> Bool,
   enters? : () -> (Double, Double, Double),
+  cast? : (Bool) -> (Double, Double, Int64),
 ) -> view::View {
   let eff_dark = match dark_by {
     Some(f) => f
@@ -1081,6 +1083,9 @@ pub fn shell_float_rim(
   v
   .edge(view::Live::By(fn() { (0.5, if eff_dark() { 0x4A4A4AFFL } else { 0x00000033L }) }))
   .shadow(view::Live::By(fn() {
+    if cast is Some(f) {
+      return f(eff_dark())
+    }
     let room = match v.laid_size_told() {
       Some((w, h)) => {
         let (x, y) = rests()

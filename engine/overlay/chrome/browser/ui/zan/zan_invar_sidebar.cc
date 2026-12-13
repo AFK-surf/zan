@@ -1804,6 +1804,10 @@ base::DictValue ZanInvarSidebar::BuildOverlayPayloadDict(
   if (const auto* popup = overlay_request.FindDict("popup"); popup && open) {
     ov.Set("popup", popup->Clone());
   }
+  if (const auto* anchor = overlay_request.FindDict("anchor");
+      anchor && open) {
+    ov.Set("anchor", anchor->Clone());
+  }
   ov.Set("seq", seq);
   return ov;
 }
@@ -1828,6 +1832,16 @@ gfx::Rect ZanInvarSidebar::PopupWorkArea() const {
   auto origin = host_view_->GetBoundsInScreen().origin();
   rect.Offset(-origin.x(), -origin.y());
   return rect;
+}
+
+std::optional<AddressAnchorRect> ZanInvarSidebar::AddressAnchorInOverlay()
+    const {
+  const gfx::Rect work = PopupWorkArea();
+  if (work.IsEmpty())
+    return std::nullopt;
+  return zan::AddressAnchorInOverlay(address_anchor_, host_view_->IsDrawn(),
+                                     -work.x(), -work.y(), host_view_->width(),
+                                     host_view_->height());
 }
 
 PopupOrigin ZanInvarSidebar::CurrentPopupOrigin() const {
@@ -3302,6 +3316,20 @@ void ZanInvarSidebar::HandleInvokeJson(uint64_t req_id,
       return;
     }
     Reply(reply_surface_id, req_id, false, base::Value("no_state_controller"));
+    return;
+  }
+
+  if (method == "setAddressAnchor") {
+    // Only the sidebar's own surface lays out the capsule.
+    if (reply_surface_id != surface_id_) {
+      Reply(reply_surface_id, req_id, false, base::Value(false));
+      return;
+    }
+    const auto num = [&params](const char* key) {
+      return params.FindDouble(key).value_or(0);
+    };
+    address_anchor_ = {num("x"), num("y"), num("w"), num("h")};
+    Reply(reply_surface_id, req_id, true, base::Value(true));
     return;
   }
 
