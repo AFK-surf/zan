@@ -1,4 +1,6 @@
 #include "chrome/browser/ui/zan/zan_invar_sidebar.h"
+
+#include "chrome/browser/ui/zan/zan_invar_mount.h"
 #include "chrome/browser/ui/zan/zan_win_layout_policy.h"
 
 #include <windows.h>
@@ -810,6 +812,36 @@ void SyncInvarNativeViewBoundsPlatform(views::NativeViewHost* host,
   PositionChildHwnd(host, static_cast<HWND>(native_view),
                     flyout_top_radius_dip, flyout_bottom_radius_dip,
                     flyout_active, /*force_raise=*/false, composited_corners);
+}
+
+bool MountPeekRailViewPlatform(views::NativeViewHost* host, void* view) {
+  if (!AttachInvarNativeViewPlatform(host, view)) {
+    return false;
+  }
+  HWND child = static_cast<HWND>(view);
+  ::SetWindowLongPtrW(child, GWL_EXSTYLE,
+                      ::GetWindowLongPtrW(child, GWL_EXSTYLE) |
+                          WS_EX_TRANSPARENT | WS_EX_NOACTIVATE);
+  ::EnableWindow(child, FALSE);
+  return true;
+}
+
+bool PeekRailViewMountedPlatform(views::NativeViewHost* host, void* view) {
+  struct Os {
+    bool Alive(HWND hwnd) const { return ::IsWindow(hwnd); }
+    HWND ParentOf(HWND hwnd) const { return ::GetParent(hwnd); }
+  };
+  views::Widget* widget = host ? host->GetWidget() : nullptr;
+  HWND parent = widget ? views::HWNDForWidget(widget) : nullptr;
+  // Mounted by SetParent() alone: the host holds no view to compare.
+  return InvarViewMounted(static_cast<HWND>(view), parent,
+                          std::optional<HWND>(), Os());
+}
+
+void UnmountPeekRailViewPlatform(views::NativeViewHost* host, void* view) {
+  if (view) {
+    DetachInvarNativeViewPlatform(host, view);  // parked, out of the popup
+  }
 }
 
 void DetachInvarNativeViewPlatform(views::NativeViewHost* /*host*/,

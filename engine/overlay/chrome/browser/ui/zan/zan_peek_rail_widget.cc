@@ -1,0 +1,327 @@
+#include "chrome/browser/ui/zan/zan_peek_rail_widget.h"
+
+#include <optional>
+#include <string_view>
+#include <utility>
+
+#include "base/containers/flat_map.h"
+#include "base/functional/bind.h"
+#include "base/json/json_reader.h"
+#include "base/json/json_writer.h"
+#include "base/location.h"
+#include "base/no_destructor.h"
+#include "base/task/sequenced_task_runner.h"
+#include "build/build_config.h"
+#include "chrome/browser/ui/zan/zan_invar_abi.h"
+#include "chrome/browser/ui/zan/zan_invar_loader.h"
+#include "chrome/browser/ui/zan/zan_invar_sidebar.h"
+#include "chrome/browser/ui/zan/zan_overlay_widget.h"
+#include "chrome/browser/ui/zan/zan_switches.h"
+#include "ui/views/controls/native/native_view_host.h"
+#include "ui/views/widget/widget.h"
+
+namespace zan {
+
+namespace {
+
+constexpr char kKind[] = "peek_rail";
+
+PeekRailTokens& Tokens() {
+  static PeekRailTokens tokens;
+  return tokens;
+}
+
+template <typename K>
+using Rails = base::flat_map<K, base::WeakPtr<ZanPeekRailWidget>>;
+
+// The live leases by token: what the library's tells are checked against.
+Rails<int32_t>& Leases() {
+  static base::NoDestructor<Rails<int32_t>> leases;
+  return *leases;
+}
+
+// The receipts asked and not told yet, by ticket.
+Rails<uint64_t>& Receipts() {
+  static base::NoDestructor<Rails<uint64_t>> receipts;
+  return *receipts;
+}
+
+std::optional<int> LeaseOf(std::string_view params) {
+  std::optional<base::DictValue> dict =
+      base::JSONReader::ReadDict(params, base::JSON_PARSE_RFC);
+  return dict ? dict->FindInt("lease") : std::nullopt;
+}
+
+}  // namespace
+
+// static
+bool ZanPeekRailWidget::IsAvailable() {
+  ZanInvarLoader* loader = ZanInvarLoader::Get();
+  return IsInvarUiEnabled() && loader->EnsureLoaded() && loader->is_loaded() &&
+         loader->HasCapability(ZAN_INVAR_CAP_PEEK_RAIL) &&
+         loader->HasPresentedReceipts();
+}
+
+ZanPeekRailWidget::ZanPeekRailWidget(views::Widget* parent,
+                                     base::OnceClosure lost,
+                                     base::OnceClosure drawn)
+    : parent_(parent), lost_(std::move(lost)), drawn_(std::move(drawn)) {}
+
+ZanPeekRailWidget::~ZanPeekRailWidget() {
+  if (parent_ && observing_parent_) {
+    parent_->RemoveObserver(this);
+  }
+  EndLease();
+  if (widget_) {
+    widget_->RemoveObserver(this);
+    if (!widget_->IsClosed()) {
+      widget_->CloseNow();
+    }
+    widget_.reset();
+  }
+}
+
+bool ZanPeekRailWidget::Attach() {
+  if (lease_.live()) {
+    return true;
+  }
+  if (!parent_ || !IsAvailable()) {
+    return false;
+  }
+  const int32_t token = Tokens().Next();
+  if (token <= 0) {
+    return false;  // none left in this process: stock buttons
+  }
+  if (!observing_parent_) {
+    parent_->AddObserver(this);
+    observing_parent_ = true;
+  }
+  ZanInvarLoader* loader = ZanInvarLoader::Get();
+  if (!widget_) {
+    widget_ = std::make_unique<views::Widget>();
+    views::Widget::InitParams params(
+        views::Widget::InitParams::CLIENT_OWNS_WIDGET,
+        views::Widget::InitParams::TYPE_POPUP);
+    params.parent = parent_->GetNativeView();
+    params.opacity = views::Widget::InitParams::WindowOpacity::kTranslucent;
+    params.activatable = views::Widget::InitParams::Activatable::kNo;
+    params.accept_events = false;
+    params.shadow_type = views::Widget::InitParams::ShadowType::kNone;
+    params.name = "ZanPeekRailWidget";
+#if BUILDFLAG(IS_WIN)
+    params.dont_show_in_taskbar = true;
+#endif
+    widget_->Init(std::move(params));
+    widget_->SetVisibilityChangedAnimationsEnabled(false);
+    widget_->AddObserver(this);
+    host_ = widget_->SetContentsView(std::make_unique<views::NativeViewHost>());
+  }
+  static const ZanInvarHostVtable vtable = {
+      sizeof(ZanInvarHostVtable), 0u, &ZanPeekRailWidget::OnInvoke,
+      /*set_drag_rects=*/nullptr, /*on_unhandled_key=*/nullptr};
+  // The token, not an address: the library hands it back on every tell.
+  void* const host_ctx = reinterpret_cast<void*>(static_cast<uintptr_t>(token));
+  const uint32_t kind_len = static_cast<uint32_t>(sizeof(kKind) - 1);
+  surface_id_ = loader->attach()(kKind, kind_len, /*clear_bg=*/1, &vtable,
+                                 host_ctx);
+  while (surface_id_ <= 0 && ZanOverlayWidget::ReclaimOneHiddenOverlay()) {
+    surface_id_ = loader->attach()(kKind, kind_len, /*clear_bg=*/1, &vtable,
+                                   host_ctx);
+  }
+  void* nv = ViewOfId();
+  if (!nv || !MountPeekRailViewPlatform(host_, nv)) {
+    // Never mounted: the id is still this attach's, detached as its own.
+    if (surface_id_ > 0) {
+      loader->detach()(surface_id_);
+    }
+    surface_id_ = -1;
+    return false;
+  }
+  lease_.Begin(token, reinterpret_cast<uintptr_t>(nv));
+  Leases()[token] = weak_factory_.GetWeakPtr();
+  loader->set_presented_callback()(&ZanPeekRailWidget::OnPresented);
+  // Shown at once (nothing drawn in it yet): a hidden popup may never present
+  // a frame, and so never tell one.
+  widget_->ShowInactive();
+  return true;
+}
+
+void* ZanPeekRailWidget::ViewOfId() const {
+  ZanInvarLoader* loader = ZanInvarLoader::Get();
+  return surface_id_ > 0 && loader->is_loaded()
+             ? loader->native_view()(surface_id_)
+             : nullptr;
+}
+
+bool ZanPeekRailWidget::drawing() const {
+  void* nv = ViewOfId();
+  return lease_.Owns(reinterpret_cast<uintptr_t>(nv)) &&
+         PeekRailViewMountedPlatform(host_, nv);
+}
+
+void ZanPeekRailWidget::SetBoundsInScreen(const gfx::Rect& bounds) {
+  if (!widget_ || !drawing() || widget_->GetWindowBoundsInScreen() == bounds) {
+    return;
+  }
+  widget_->SetBounds(bounds);
+  SyncInvarNativeViewBoundsPlatform(host_, ViewOfId());
+}
+
+void ZanPeekRailWidget::SetOpacity(float opacity) {
+  if (widget_) {
+    widget_->SetOpacity(opacity);  // the popup is the rail's whatever its lease
+  }
+}
+
+void ZanPeekRailWidget::Hide() {
+  if (widget_ && !widget_->IsClosed()) {
+    widget_->SetOpacity(0);
+    widget_->Hide();
+  }
+}
+
+void ZanPeekRailWidget::Push(base::DictValue state, bool shown) {
+  if (!drawing()) {
+    return;
+  }
+  state.Set("lease", lease_.token());
+  base::DictValue root;
+  root.Set("peekRailOnly", true);
+  root.Set("peekRail", std::move(state));
+  std::optional<std::string> payload = base::WriteJson(root);
+  ZanInvarLoader* loader = ZanInvarLoader::Get();
+  if (payload && *payload != last_payload_) {
+    last_payload_ = *payload;
+    loader->push_snapshot()(surface_id_, payload->data(),
+                            static_cast<uint32_t>(payload->size()));
+  }
+  if (!shown) {
+    Cancel();  // a frame of no button is no first frame
+  } else if (!lease_.drawn() && !lease_.ticket()) {
+    const uint64_t ticket = loader->request_presented()(surface_id_);
+    lease_.Asked(ticket);
+    if (lease_.ticket()) {
+      Receipts()[ticket] = weak_factory_.GetWeakPtr();
+    }
+  }
+}
+
+void ZanPeekRailWidget::Cancel() {
+  if (const uint64_t ticket = lease_.ticket()) {
+    Receipts().erase(ticket);
+    lease_.Asked(0);
+    if (surface_id_ > 0) {
+      ZanInvarLoader::Get()->cancel_presented()(surface_id_, ticket);
+    }
+  }
+}
+
+void ZanPeekRailWidget::EndLease() {
+  Cancel();
+  if (const int32_t token = lease_.token()) {
+    Leases().erase(token);  // first: nothing the detach sets off reaches it
+  }
+  void* nv = ViewOfId();
+  const bool mounted = PeekRailViewMountedPlatform(host_, nv);
+  switch (lease_.EndLease(reinterpret_cast<uintptr_t>(nv), mounted)) {
+    case PeekRailLease::End::kDetach:
+      UnmountPeekRailViewPlatform(host_, nv);
+      ZanInvarLoader::Get()->detach()(surface_id_);
+      break;
+    case PeekRailLease::End::kHostOnly:
+      UnmountPeekRailViewPlatform(host_, nullptr);
+      break;
+    case PeekRailLease::End::kNone:
+      break;
+  }
+  surface_id_ = -1;
+  last_payload_.clear();
+}
+
+void ZanPeekRailWidget::OnWidgetDestroying(views::Widget* widget) {
+  if (widget == parent_) {
+    // Peek's own widget going (not a loss): the lease ends now, while its
+    // view is still mounted, before the popup goes with the widget.
+    lost_.Reset();
+    drawn_.Reset();
+    EndLease();
+    parent_->RemoveObserver(this);
+    observing_parent_ = false;
+    parent_ = nullptr;
+    return;
+  }
+  if (widget == widget_.get()) {
+    widget->RemoveObserver(this);
+    EndLease();
+    host_ = nullptr;
+    PostLost();
+  }
+}
+
+// static
+void ZanPeekRailWidget::OnInvoke(void* host_ctx,
+                                 uint64_t /*req_id*/,
+                                 const char* method,
+                                 uint32_t method_len,
+                                 const char* params_json,
+                                 uint32_t params_len) {
+  const uintptr_t raw = reinterpret_cast<uintptr_t>(host_ctx);
+  if (raw == 0 || raw > static_cast<uintptr_t>(INT32_MAX) || !method ||
+      !params_json ||
+      std::string_view(method, method_len) != "peekRailGone") {
+    return;
+  }
+  const int32_t token = static_cast<int32_t>(raw);
+  auto it = Leases().find(token);
+  if (it == Leases().end() || !it->second ||
+      LeaseOf(std::string_view(params_json, params_len)) != token) {
+    return;  // a lease ended (late), a rail gone, or the tell not this lease's
+  }
+  // Nothing of the library called back from here: the lease ends, its owner
+  // hears of it later.
+  ZanPeekRailWidget* rail = it->second.get();
+  Leases().erase(it);
+  if (rail->lease_.OnGone(token)) {
+    Receipts().erase(rail->lease_.ticket());
+    rail->lease_.Asked(0);
+    rail->PostLost();
+  }
+}
+
+// static
+void ZanPeekRailWidget::OnPresented(int32_t /*surface_id*/, uint64_t ticket) {
+  auto it = Receipts().find(ticket);
+  if (it == Receipts().end()) {
+    return;  // withdrawn, or another host's
+  }
+  base::WeakPtr<ZanPeekRailWidget> rail = it->second;
+  Receipts().erase(it);
+  base::SequencedTaskRunner::GetCurrentDefault()->PostTask(
+      FROM_HERE,
+      base::BindOnce(&ZanPeekRailWidget::CheckPresented, rail, ticket));
+}
+
+void ZanPeekRailWidget::CheckPresented(uint64_t ticket) {
+  void* nv = ViewOfId();
+  if (lease_.OnPresented(ticket, reinterpret_cast<uintptr_t>(nv),
+                         PeekRailViewMountedPlatform(host_, nv)) &&
+      drawn_) {
+    std::move(drawn_).Run();
+  }
+}
+
+void ZanPeekRailWidget::PostLost() {
+  if (lost_) {
+    base::SequencedTaskRunner::GetCurrentDefault()->PostTask(
+        FROM_HERE, base::BindOnce(&ZanPeekRailWidget::RunLost,
+                                  weak_factory_.GetWeakPtr()));
+  }
+}
+
+void ZanPeekRailWidget::RunLost() {
+  if (lost_) {
+    std::move(lost_).Run();
+  }
+}
+
+}  // namespace zan

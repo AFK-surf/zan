@@ -4,11 +4,13 @@
 
 #include <algorithm>
 #include <memory>
+#include <optional>
 #include <utility>
 
 #include "content/public/browser/native_event_processor_mac.h"
 #include "content/public/browser/native_event_processor_observer_mac.h"
 
+#include "chrome/browser/ui/zan/zan_invar_mount.h"
 #include "chrome/browser/ui/zan/zan_invar_sidebar.h"
 #include "ui/gfx/native_ui_types.h"
 #include "ui/views/controls/native/native_view_host.h"
@@ -228,6 +230,53 @@ void SyncInvarNativeViewBoundsPlatform(views::NativeViewHost* /*host*/,
   if (ns_view.layer) {
     ns_view.layer.cornerRadius = static_cast<CGFloat>(r);
     ns_view.layer.masksToBounds = (r > 0);
+  }
+}
+
+namespace {
+struct MacViews {
+  bool Alive(NSView* view) const { return view.window != nil; }
+  NSView* ParentOf(NSView* view) const { return view.superview; }
+};
+}  // namespace
+
+bool MountPeekRailViewPlatform(views::NativeViewHost* host, void* view) {
+  if (!host || !view || !host->GetWidget()) {
+    return false;
+  }
+  // Every release of NativeViewHostMac hides and removes the view it holds:
+  // the container, the rail's own.
+  NSView* container = [[NSView alloc] initWithFrame:NSZeroRect];
+  container.autoresizesSubviews = YES;
+  container.wantsLayer = YES;
+  NSView* box = (__bridge NSView*)view;
+  box.frame = container.bounds;
+  box.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
+  [container addSubview:box];
+  host->Attach(gfx::NativeView(container));
+  return true;
+}
+
+bool PeekRailViewMountedPlatform(views::NativeViewHost* host, void* view) {
+  views::Widget* widget = host ? host->GetWidget() : nullptr;
+  if (!widget) {
+    return false;
+  }
+  NSView* container = host->native_view().GetNativeNSView();
+  return InvarViewMounted((__bridge NSView*)view, container,
+                          std::optional<NSView*>(), MacViews()) &&
+         InvarViewMounted(container, widget->GetNativeView().GetNativeNSView(),
+                          std::optional<NSView*>(container), MacViews());
+}
+
+void UnmountPeekRailViewPlatform(views::NativeViewHost* host, void* view) {
+  NSView* container = host ? host->native_view().GetNativeNSView() : nil;
+  if (view && container &&
+      ((__bridge NSView*)view).superview == container) {
+    [(__bridge NSView*)view removeFromSuperview];
+  }
+  if (container) {
+    host->Detach();
   }
 }
 

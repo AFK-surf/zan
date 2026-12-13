@@ -1,0 +1,585 @@
+#!/usr/bin/env python3
+"""Compiles zan_peek_rail_widget.cc as it is (and the real lease header) over
+mock Chromium headers and a fake Invar (Mock host), with ASan/UBSan, and runs
+the rail's lease, receipt and ownership cases: what is detached, unmounted,
+pushed or told, and in what order."""
+
+import os
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[2]
+
+MOCKS = {
+    "build/build_config.h": "#pragma once\n#define BUILDFLAG(x) 0\n",
+    "base/location.h": "#pragma once\n#define FROM_HERE 0\n",
+    "base/memory/raw_ptr.h": "#pragma once\ntemplate <class T> using raw_ptr = T*;\n",
+    "base/functional/callback.h": r'''#pragma once
+#include <functional>
+#include <utility>
+namespace base {
+struct OnceClosure {  // moved from: null, as base's
+  std::function<void()> f;
+  OnceClosure() = default;
+  explicit OnceClosure(std::function<void()> g) : f(std::move(g)) {}
+  OnceClosure(OnceClosure&& o) noexcept : f(std::exchange(o.f, nullptr)) {}
+  OnceClosure& operator=(OnceClosure&& o) noexcept { f = std::exchange(o.f, nullptr); return *this; }
+  explicit operator bool() const { return static_cast<bool>(f); }
+  void Run() && { auto g = std::exchange(f, nullptr); g(); }
+  void Reset() { f = nullptr; }
+};
+}  // namespace base
+''',
+    "base/memory/weak_ptr.h": r'''#pragma once
+#include <memory>
+namespace base {
+template <class T> struct WeakPtr {
+  std::shared_ptr<bool> alive;
+  T* ptr = nullptr;
+  explicit operator bool() const { return alive && *alive; }
+  T* get() const { return *this ? ptr : nullptr; }
+  T* operator->() const { return get(); }
+};
+template <class T> struct WeakPtrFactory {
+  std::shared_ptr<bool> alive = std::make_shared<bool>(true);
+  T* t;
+  explicit WeakPtrFactory(T* p) : t(p) {}
+  ~WeakPtrFactory() { *alive = false; }
+  WeakPtr<T> GetWeakPtr() { return {alive, t}; }
+};
+}  // namespace base
+''',
+    "base/functional/bind.h": r'''#pragma once
+#include "base/functional/callback.h"
+#include "base/memory/weak_ptr.h"
+namespace base {
+template <class C, class... A, class... B>
+OnceClosure BindOnce(void (C::*m)(A...), WeakPtr<C> w, B... b) {
+  return OnceClosure([m, w, b...] { if (C* c = w.get()) (c->*m)(b...); });
+}
+}  // namespace base
+''',
+    "base/no_destructor.h": r'''#pragma once
+namespace base {
+template <class T> struct NoDestructor {
+  T* t = new T();  // leaked by design
+  T& operator*() { return *t; }
+};
+}  // namespace base
+''',
+    "base/containers/flat_map.h": r'''#pragma once
+#include <map>
+namespace base { template <class K, class V> using flat_map = std::map<K, V>; }
+''',
+    "base/task/sequenced_task_runner.h": r'''#pragma once
+#include <vector>
+#include "base/functional/callback.h"
+namespace base {
+inline std::vector<OnceClosure> g_posted;
+struct SequencedTaskRunner {
+  static SequencedTaskRunner* GetCurrentDefault() { static SequencedTaskRunner r; return &r; }
+  void PostTask(int, OnceClosure c) { g_posted.push_back(std::move(c)); }
+};
+inline void RunPosted() {
+  while (!g_posted.empty()) {
+    auto tasks = std::move(g_posted);
+    g_posted.clear();
+    for (auto& t : tasks) std::move(t).Run();
+  }
+}
+}  // namespace base
+''',
+    "base/values.h": r'''#pragma once
+#include <optional>
+#include <string>
+namespace base {
+struct DictValue {  // its JSON, as written
+  std::string body;
+  void Add(const std::string& k, const std::string& v) { body += (body.empty() ? "" : ",") + ("\"" + k + "\":" + v); }
+  void Set(const std::string& k, int v) { Add(k, std::to_string(v)); }
+  void Set(const std::string& k, bool v) { Add(k, v ? "true" : "false"); }
+  void Set(const std::string& k, DictValue v) { Add(k, "{" + v.body + "}"); }
+  std::optional<int> FindInt(const std::string& k) const {
+    const auto at = body.find("\"" + k + "\":");
+    if (at == std::string::npos) return std::nullopt;
+    return std::stoi(body.substr(at + k.size() + 3));
+  }
+};
+}  // namespace base
+''',
+    "base/json/json_writer.h": r'''#pragma once
+#include "base/values.h"
+namespace base {
+inline std::optional<std::string> WriteJson(const DictValue& d) { return "{" + d.body + "}"; }
+}  // namespace base
+''',
+    "base/json/json_reader.h": r'''#pragma once
+#include <string_view>
+#include "base/values.h"
+namespace base {
+inline constexpr int JSON_PARSE_RFC = 0;
+struct JSONReader {
+  static std::optional<DictValue> ReadDict(std::string_view s, int /*options*/) {
+    if (s.size() < 2 || s.front() != '{' || s.back() != '}') return std::nullopt;
+    return DictValue{std::string(s.substr(1, s.size() - 2))};
+  }
+};
+}  // namespace base
+''',
+    "ui/gfx/geometry/rect.h": r'''#pragma once
+namespace gfx {
+struct Rect {
+  int x = 0, y = 0, w = 0, h = 0;
+  bool operator==(const Rect&) const = default;
+};
+}  // namespace gfx
+''',
+    "ui/views/widget/widget_observer.h": r'''#pragma once
+namespace views {
+class Widget;
+struct WidgetObserver {
+  virtual ~WidgetObserver() = default;
+  virtual void OnWidgetDestroying(Widget*) {}
+};
+}  // namespace views
+''',
+    "ui/views/controls/native/native_view_host.h": r'''#pragma once
+namespace views { class View { public: virtual ~View() = default; }; class NativeViewHost : public View {}; }
+''',
+    "ui/views/widget/widget.h": r'''#pragma once
+#include <algorithm>
+#include <memory>
+#include <string>
+#include <vector>
+#include "ui/gfx/geometry/rect.h"
+#include "ui/views/controls/native/native_view_host.h"
+#include "ui/views/widget/widget_observer.h"
+namespace views {
+inline int g_popups_shown = 0, g_popups_closed = 0;
+class Widget;
+inline Widget* g_last_popup = nullptr;
+class Widget {
+ public:
+  struct InitParams {
+    enum Ownership { CLIENT_OWNS_WIDGET };
+    enum Type { TYPE_POPUP };
+    enum class WindowOpacity { kTranslucent };
+    enum class Activatable { kNo };
+    enum class ShadowType { kNone };
+    InitParams(Ownership, Type) {}
+    void* parent = nullptr;
+    WindowOpacity opacity{};
+    Activatable activatable{};
+    bool accept_events = true;
+    ShadowType shadow_type{};
+    std::string name;
+  };
+  ~Widget() { Destroying(); }
+  void Init(InitParams) { g_last_popup = this; }
+  void SetVisibilityChangedAnimationsEnabled(bool) {}
+  void AddObserver(WidgetObserver* o) { obs.push_back(o); }
+  void RemoveObserver(WidgetObserver* o) { obs.erase(std::remove(obs.begin(), obs.end(), o), obs.end()); }
+  template <class T> T* SetContentsView(std::unique_ptr<T> v) { contents.reset(v.release()); return static_cast<T*>(contents.get()); }
+  void ShowInactive() { ++g_popups_shown; shown = true; }
+  void Hide() { shown = false; }
+  bool IsClosed() const { return closed; }
+  void CloseNow() { closed = true; ++g_popups_closed; Destroying(); }
+  gfx::Rect GetWindowBoundsInScreen() const { return bounds; }
+  void SetBounds(const gfx::Rect& b) { bounds = b; }
+  void SetOpacity(float o) { opacity = o; }
+  void* GetNativeView() { return this; }
+  void Destroying() {
+    if (gone) return;
+    gone = true;
+    for (WidgetObserver* o : std::vector<WidgetObserver*>(obs)) o->OnWidgetDestroying(this);
+  }
+  std::vector<WidgetObserver*> obs;
+  std::unique_ptr<View> contents;
+  gfx::Rect bounds;
+  float opacity = 1;
+  bool shown = false, closed = false, gone = false;
+};
+}  // namespace views
+''',
+    "chrome/browser/ui/zan/zan_switches.h": "#pragma once\nnamespace zan { inline bool IsInvarUiEnabled() { return true; } }\n",
+    "chrome/browser/ui/zan/zan_overlay_widget.h": r'''#pragma once
+namespace zan { struct ZanOverlayWidget { static bool ReclaimOneHiddenOverlay() { return false; } }; }
+''',
+    "chrome/browser/ui/zan/zan_invar_sidebar.h": r'''#pragma once
+namespace views { class NativeViewHost; }
+namespace zan {
+bool MountPeekRailViewPlatform(views::NativeViewHost* host, void* view);
+bool PeekRailViewMountedPlatform(views::NativeViewHost* host, void* view);
+void UnmountPeekRailViewPlatform(views::NativeViewHost* host, void* view);
+void SyncInvarNativeViewBoundsPlatform(views::NativeViewHost* host, void* view, int = 0, int = 0, bool = false);
+}  // namespace zan
+''',
+    "chrome/browser/ui/zan/zan_invar_loader.h": r'''#pragma once
+#include "chrome/browser/ui/zan/zan_invar_abi.h"
+namespace zan {
+struct FakeInvar;
+class ZanInvarLoader {
+ public:
+  static ZanInvarLoader* Get() { static ZanInvarLoader l; return &l; }
+  bool EnsureLoaded() { return true; }
+  bool is_loaded() const { return true; }
+  bool HasCapability(uint32_t) const { return true; }
+  bool HasPresentedReceipts() const { return receipts; }
+  zan_invar_attach_fn attach() const;
+  zan_invar_native_view_fn native_view() const;
+  zan_invar_push_snapshot_fn push_snapshot() const;
+  zan_invar_detach_fn detach() const;
+  zan_invar_set_presented_callback_fn set_presented_callback() const;
+  zan_invar_request_presented_fn request_presented() const;
+  zan_invar_cancel_presented_fn cancel_presented() const;
+  bool receipts = true;
+};
+}  // namespace zan
+''',
+}
+
+MAIN = r'''
+#include <cstdio>
+#include <cstdlib>
+#include <map>
+#include <string>
+#include <vector>
+
+#include "chrome/browser/ui/zan/zan_peek_rail_widget.h"
+#include "base/task/sequenced_task_runner.h"
+#include "chrome/browser/ui/zan/zan_invar_loader.h"
+#include "chrome/browser/ui/zan/zan_invar_sidebar.h"
+#include "ui/views/widget/widget.h"
+
+namespace zan {
+
+// ---- a fake Invar: ids and views (both given out again once freed), its receipts, every call logged
+struct Slot { uintptr_t view; const ZanInvarHostVtable* vt; void* ctx; std::string kind; };
+std::map<int32_t, Slot> g_slots;
+std::map<uintptr_t, bool> g_mounted;  // view -> where the rail put it
+std::vector<std::string> g_log;
+zan_invar_presented_fn g_presented = nullptr;
+uint64_t g_next_ticket = 0;
+std::map<int32_t, uint64_t> g_asked;
+int32_t g_next_id = 5;
+uintptr_t g_next_view = 0x100;
+std::vector<int32_t> g_free_ids;
+std::vector<uintptr_t> g_free_views;
+bool g_mount_ok = true;
+
+int32_t Attach(const char* kind, uint32_t n, int32_t, const ZanInvarHostVtable* vt, void* ctx) {
+  int32_t id = g_next_id++;
+  if (!g_free_ids.empty()) { id = g_free_ids.back(); g_free_ids.pop_back(); }
+  uintptr_t view = g_next_view += 0x10;
+  if (!g_free_views.empty()) { view = g_free_views.back(); g_free_views.pop_back(); }
+  g_slots[id] = {view, vt, ctx, std::string(kind, n)};
+  return id;
+}
+void* NativeView(int32_t id) { auto it = g_slots.find(id); return it == g_slots.end() ? nullptr : (void*)it->second.view; }
+void Push(int32_t id, const char* json, uint32_t n) {
+  g_log.push_back("push " + g_slots[id].kind + " " + std::string(json, n));
+}
+void Free(int32_t id) {
+  auto it = g_slots.find(id);
+  if (it == g_slots.end()) return;
+  g_free_ids.push_back(id);
+  g_free_views.push_back(it->second.view);
+  g_mounted.erase(it->second.view);
+  g_asked.erase(id);
+  g_slots.erase(it);
+}
+void Detach(int32_t id) {
+  g_log.push_back("detach " + (g_slots.count(id) ? g_slots[id].kind : std::string("none")));
+  Free(id);
+}
+void SetPresented(zan_invar_presented_fn fn) { g_presented = fn; }
+uint64_t Request(int32_t id) {
+  if (!g_slots.count(id)) return 0;
+  g_log.push_back("ask");
+  return g_asked[id] = ++g_next_ticket;
+}
+void CancelPresented(int32_t id, uint64_t t) {
+  g_log.push_back("cancel " + std::to_string(t));
+  if (g_asked.count(id) && g_asked[id] == t) g_asked.erase(id);
+}
+// A frame of `id` presented: its ticket told (Invar's block on the main queue).
+void Present(int32_t id) {
+  auto it = g_asked.find(id);
+  if (it == g_asked.end()) return;
+  const uint64_t t = it->second;
+  g_asked.erase(it);
+  g_presented(id, t);
+}
+// Invar closes `id` itself: the bridge tells its host "gone" with its lease (Pion's surface_closed).
+void Close(int32_t id) {
+  Slot s = g_slots[id];
+  Free(id);
+  const std::string params = "{\"lease\":" + std::to_string((uintptr_t)s.ctx) + "}";
+  s.vt->invoke_json(s.ctx, 0, "peekRailGone", 12, params.data(), (uint32_t)params.size());
+}
+
+zan_invar_attach_fn ZanInvarLoader::attach() const { return Attach; }
+zan_invar_native_view_fn ZanInvarLoader::native_view() const { return NativeView; }
+zan_invar_push_snapshot_fn ZanInvarLoader::push_snapshot() const { return Push; }
+zan_invar_detach_fn ZanInvarLoader::detach() const { return Detach; }
+zan_invar_set_presented_callback_fn ZanInvarLoader::set_presented_callback() const { return SetPresented; }
+zan_invar_request_presented_fn ZanInvarLoader::request_presented() const { return Request; }
+zan_invar_cancel_presented_fn ZanInvarLoader::cancel_presented() const { return CancelPresented; }
+
+bool MountPeekRailViewPlatform(views::NativeViewHost* host, void* view) {
+  if (!host || !g_mount_ok) return false;
+  g_mounted[(uintptr_t)view] = true;
+  return true;
+}
+bool PeekRailViewMountedPlatform(views::NativeViewHost* host, void* view) {
+  return host && view && g_mounted.count((uintptr_t)view) && g_mounted[(uintptr_t)view];
+}
+void UnmountPeekRailViewPlatform(views::NativeViewHost*, void* view) {
+  g_log.push_back(view ? "unmount view" : "let go of host");
+  if (view) g_mounted[(uintptr_t)view] = false;
+}
+void SyncInvarNativeViewBoundsPlatform(views::NativeViewHost*, void*, int, int, bool) {
+  g_log.push_back("sync bounds");
+}
+
+}  // namespace zan
+
+using zan::ZanPeekRailWidget;
+
+static void Check(bool ok, const char* what) {
+  if (!ok) { std::fprintf(stderr, "PEEK_RAIL_WIDGET_FAIL: %s\n", what); std::exit(1); }
+}
+static int Count(const std::string& s) {
+  int n = 0;
+  for (auto& l : zan::g_log) n += l == s;
+  return n;
+}
+static base::DictValue State(int shown) { base::DictValue d; d.Set("shown", shown); return d; }
+
+struct Peek {
+  views::Widget parent;
+  int lost = 0, drawn = 0;
+  std::unique_ptr<ZanPeekRailWidget> rail;
+  Peek() {
+    rail = std::make_unique<ZanPeekRailWidget>(&parent, base::OnceClosure([this] { ++lost; }),
+                                               base::OnceClosure([this] { ++drawn; }));
+  }
+};
+
+int main() {
+  {  // 1. its first frame: asked once its buttons are pushed, told once, checked on a posted task
+    zan::g_log.clear();
+    Peek p;
+    Check(p.rail->Attach() && p.rail->drawing() && views::g_popups_shown == 1, "attached, mounted, shown at once");
+    p.rail->Push(State(0), false);
+    Check(Count("ask") == 0, "no button laid out: nothing asked");
+    p.rail->Push(State(3), true);
+    p.rail->Push(State(3), true);
+    Check(Count("ask") == 1 && Count("push peek_rail {\"peekRailOnly\":true,\"peekRail\":{\"shown\":3,\"lease\":1}}") == 1,
+          "asked once; the same payload pushed once, with its lease");
+    zan::Present(5);
+    Check(p.drawn == 0, "told: not in Invar's call");
+    base::RunPosted();
+    Check(p.drawn == 1, "drawn once its posted check passed");
+    zan::Present(5);
+    p.rail->Push(State(2), true);
+    base::RunPosted();
+    Check(p.drawn == 1 && Count("ask") == 1, "never asked nor told again");
+  }
+  {  // 2. emptied before its frame: withdrawn; laid out again: asked anew; an old ticket counts for nothing
+    zan::g_log.clear();
+    Peek p;
+    p.rail->Attach();
+    const int32_t id = (int32_t)zan::g_slots.rbegin()->first;
+    p.rail->Push(State(3), true);
+    const uint64_t first = zan::g_asked[id];
+    p.rail->Push(State(0), false);
+    Check(Count("cancel " + std::to_string(first)) == 1 && !zan::g_asked.count(id), "withdrawn");
+    zan::g_presented(id, first);  // late
+    base::RunPosted();
+    Check(p.drawn == 0, "the withdrawn ticket told late: nothing");
+    p.rail->Push(State(1), true);
+    zan::Present(id);  // told, its check posted...
+    p.rail->Push(State(0), false);  // ...emptied and laid out again before it runs
+    p.rail->Push(State(2), true);
+    base::RunPosted();
+    Check(p.drawn == 0, "a ticket replaced before its check: nothing (the latest layout counts)");
+    zan::Present(id);
+    base::RunPosted();
+    Check(p.drawn == 1, "the newest: drawn");
+  }
+  {  // 3. told, but its view no longer where the rail put it by the check: not drawn
+    zan::g_log.clear();
+    Peek p;
+    p.rail->Attach();
+    const int32_t id = (int32_t)zan::g_slots.rbegin()->first;
+    p.rail->Push(State(3), true);
+    zan::Present(id);
+    zan::g_mounted[zan::g_slots[id].view] = false;
+    base::RunPosted();
+    Check(p.drawn == 0 && !p.rail->drawing(), "unmounted before the check: stock stays");
+  }
+  {  // 4. a normal end: unmounted, then its id detached (the ABI's order), once
+    zan::g_log.clear();
+    Peek p;
+    p.rail->Attach();
+    p.rail->Push(State(3), true);
+    p.rail->EndLease();
+    p.rail->EndLease();
+    Check(zan::g_log.size() == 5 && zan::g_log[2].rfind("cancel", 0) == 0 && zan::g_log[3] == "unmount view" &&
+          zan::g_log[4] == "detach peek_rail", "withdrawn, unmounted, then detached, once");
+    p.rail->Push(State(3), true);
+    Check(zan::g_log.size() == 5, "ended: nothing pushed or asked");
+  }
+  {  // 5. Invar closes it ("gone"); the id and its view handle given to a sidebar: none of it touched
+    zan::g_log.clear();
+    Peek p;
+    p.rail->Attach();
+    const int32_t id = (int32_t)zan::g_slots.rbegin()->first;
+    const uintptr_t view = zan::g_slots[id].view;
+    p.rail->Push(State(3), true);
+    zan::Close(id);
+    Check(p.lost == 0, "lost told later, not in Invar's call");
+    zan::Attach("sidebar", 7, 0, nullptr, nullptr);
+    zan::g_mounted[view] = true;  // the sidebar's, mounted by it
+    Check(zan::g_slots[id].view == view, "the same id and view handle given out again");
+    base::RunPosted();
+    Check(p.lost == 1, "lost told once");
+    zan::g_log.clear();
+    p.rail->Push(State(3), true);
+    p.rail->SetBoundsInScreen({1, 2, 3, 4});
+    p.rail->EndLease();
+    Check(zan::g_log.size() == 1 && zan::g_log[0] == "let go of host" && zan::g_slots.count(id),
+          "nothing written, unmounted nor detached: only its own host let go of");
+  }
+  {  // 6. gone told late, of another lease, or as anything else: nothing
+    zan::g_log.clear();
+    Peek p;
+    p.rail->Attach();
+    const int32_t id = (int32_t)zan::g_slots.rbegin()->first;
+    zan::Slot s = zan::g_slots[id];
+    s.vt->invoke_json(s.ctx, 0, "peekRailGone", 12, "{\"lease\":999}", 13);
+    s.vt->invoke_json(s.ctx, 0, "peekRailDrawn", 13, "{\"lease\":6}", 11);
+    s.vt->invoke_json((void*)(uintptr_t)999, 0, "peekRailGone", 12, "{\"lease\":999}", 13);
+    s.vt->invoke_json(nullptr, 0, "peekRailGone", 12, "{}", 2);
+    base::RunPosted();
+    Check(p.lost == 0 && p.rail->drawing(), "the lease lives on");
+  }
+  {  // 7. taken or orphaned (its own, not where the rail put it): not a return; nothing of it touched, id kept
+    zan::g_log.clear();
+    Peek p;
+    p.rail->Attach();
+    const int32_t id = (int32_t)zan::g_slots.rbegin()->first;
+    zan::g_mounted[zan::g_slots[id].view] = false;
+    Check(!p.rail->drawing(), "not drawing once moved");
+    p.rail->EndLease();
+    Check(zan::g_log.size() == 1 && zan::g_log[0] == "let go of host" && zan::g_slots.count(id),
+          "only its own host let go of; the id stays registered");
+    zan::Free(id);
+  }
+  {  // 8. Peek's widget going: the lease ends while still mounted; nothing told after; its popup closed with it
+    zan::g_log.clear();
+    Peek p;
+    p.rail->Attach();
+    p.rail->Push(State(3), true);
+    p.parent.Destroying();
+    views::g_last_popup->Destroying();  // its child popup torn down with it
+    zan::Present((int32_t)5);
+    base::RunPosted();
+    Check(Count("detach peek_rail") == 1 && p.lost == 0 && p.drawn == 0, "detached once, neither lost nor drawn told");
+    p.rail.reset();
+    Check(Count("detach peek_rail") == 1, "its destruction after: nothing more");
+  }
+  {  // 9. the rail destroyed (Peek hidden): its popup closed, its id detached, no loss told
+    zan::g_log.clear();
+    Peek p;
+    p.rail->Attach();
+    const int closed = views::g_popups_closed;
+    p.rail.reset();
+    Check(views::g_popups_closed == closed + 1 && Count("detach peek_rail") == 1, "destroyed: popup closed, id detached");
+    Check(p.lost == 0, "its own end is no loss");
+  }
+  {  // 10. never mounted: its id detached as its own, stock; no token left: nothing attached
+    zan::g_log.clear();
+    zan::g_mount_ok = false;
+    Peek p;
+    Check(!p.rail->Attach() && Count("detach peek_rail") == 1 && !p.rail->drawing(), "not mounted: detached, stock");
+    zan::g_mount_ok = true;
+    zan::ZanInvarLoader::Get()->receipts = false;
+    Check(!ZanPeekRailWidget::IsAvailable(), "no receipts from the library: never Invar's buttons");
+    zan::ZanInvarLoader::Get()->receipts = true;
+  }
+  {  // 11. the receipt of a rail destroyed before it is told: nothing (ASan: no use after free)
+    zan::g_log.clear();
+    auto p = std::make_unique<Peek>();
+    p->rail->Attach();
+    const int32_t id = (int32_t)zan::g_slots.rbegin()->first;
+    p->rail->Push(State(3), true);
+    const uint64_t t = zan::g_asked[id];
+    zan::g_presented(id, t);  // told, its check posted
+    p.reset();
+    base::RunPosted();
+    zan::g_presented(id, t);
+    base::RunPosted();
+  }
+  {  // 12. the lease itself: Invar's gone of another lease, or late, ends nothing; a receipt once
+    zan::PeekRailLease lease;
+    lease.Begin(7, 0x10);
+    Check(!lease.OnGone(8) && lease.live(), "another lease's gone: nothing");
+    lease.Asked(3);
+    Check(!lease.OnPresented(2, 0x10, true) && !lease.OnPresented(3, 0x20, true) && !lease.OnPresented(3, 0x10, false),
+          "an older ticket, another view, not mounted: no");
+    Check(lease.OnPresented(3, 0x10, true) && !lease.OnPresented(3, 0x10, true), "once");
+    Check(lease.OnGone(7) && !lease.live() && !lease.OnGone(7), "its own gone: ended, once");
+    Check(lease.EndLease(0x10, true) == zan::PeekRailLease::End::kHostOnly &&
+          lease.EndLease(0x10, true) == zan::PeekRailLease::End::kNone, "after gone: its host only, then nothing");
+    zan::PeekRailTokens tokens;
+    tokens.SkipTo(0x7fffffffLL);
+    Check(tokens.Next() == 0x7fffffff && tokens.Next() == 0 && tokens.Next() == 0, "INT32_MAX the last; then none");
+  }
+  {  // 13. pure translation (same size, moved origin) updates popup bounds and syncs child view; Hide() hides at once
+    zan::g_log.clear();
+    Peek p;
+    Check(p.rail->Attach(), "attached");
+    p.rail->SetBoundsInScreen({100, 120, 44, 152});
+    Check(views::g_last_popup->GetWindowBoundsInScreen() == (gfx::Rect{100, 120, 44, 152}) &&
+          Count("sync bounds") == 1, "initial bounds synced");
+    p.rail->SetBoundsInScreen({100, 120, 44, 152});
+    Check(Count("sync bounds") == 1, "identical bounds: no-op");
+    p.rail->SetBoundsInScreen({260, 210, 44, 152});
+    Check(views::g_last_popup->GetWindowBoundsInScreen() == (gfx::Rect{260, 210, 44, 152}) &&
+          Count("sync bounds") == 2, "pure translation updates screen bounds and syncs native child");
+    p.rail->Hide();
+    Check(!views::g_last_popup->shown && views::g_last_popup->opacity == 0.0f, "Hide() hides popup and zeroes opacity");
+  }
+  std::printf("peek_rail_widget_test: PASS\n");
+  return 0;
+}
+'''
+
+
+def main() -> int:
+    cxx = os.environ.get("CXX", "clang++")
+    with tempfile.TemporaryDirectory() as tmp:
+        mocks = Path(tmp) / "mocks"
+        for rel, text in MOCKS.items():
+            path = mocks / rel
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(text, encoding="utf-8")
+        src = Path(tmp) / "peek_rail_widget_test.cc"
+        src.write_text(MAIN, encoding="utf-8")
+        out = Path(tmp) / ("peek_rail_widget_test.exe" if sys.platform == "win32" else "peek_rail_widget_test")
+        flags = ["-std=c++20", "-Wall", "-Wextra", "-Werror", "-Wno-unused-parameter",
+                 f"-I{mocks}", f"-I{ROOT / 'engine/overlay'}"]
+        if sys.platform in ("darwin", "linux"):
+            flags += ["-fsanitize=address,undefined", "-fno-omit-frame-pointer"]
+        prod = ROOT / "engine/overlay/chrome/browser/ui/zan/zan_peek_rail_widget.cc"
+        subprocess.run([cxx, *flags, str(src), str(prod), "-o", str(out)], check=True)
+        subprocess.run([str(out)], check=True)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
