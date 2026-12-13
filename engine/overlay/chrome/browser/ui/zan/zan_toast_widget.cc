@@ -219,7 +219,7 @@ void ZanToastWidget::RelayPointerToInvar(int32_t kind,
   loader->inject_pointer()(invar_surface_id_, kind, x, y, button);
 }
 
-void ZanToastWidget::Show(views::Widget* anchor_widget,
+bool ZanToastWidget::Show(views::Widget* anchor_widget,
                           const std::string& message,
                           std::optional<uint32_t> space_frame_argb,
                           int top_inset_dip,
@@ -227,16 +227,16 @@ void ZanToastWidget::Show(views::Widget* anchor_widget,
                           std::optional<int> action_tab_id,
                           base::OnceClosure on_action) {
   if (!anchor_widget || anchor_widget->IsClosed() || message.empty()) {
-    return;
+    return false;
   }
   const gfx::Rect initial_anchor = anchor_widget->GetClientAreaBoundsInScreen();
   if (initial_anchor.width() <= 0 || initial_anchor.height() <= 0) {
     Dismiss();
-    return;
+    return false;
   }
   ZanInvarLoader* loader = ZanInvarLoader::Get();
   if (!IsInvarUiEnabled() || !loader->EnsureLoaded() || !loader->is_loaded()) {
-    return;
+    return false;
   }
   const bool want_accept_events = !action_kind.empty();
   if (anchor_widget_ != anchor_widget ||
@@ -296,7 +296,7 @@ void ZanToastWidget::Show(views::Widget* anchor_widget,
     }
     if (invar_surface_id_ <= 0) {
       Dismiss();
-      return;
+      return false;
     }
     RegisterActiveToast();
   }
@@ -307,7 +307,7 @@ void ZanToastWidget::Show(views::Widget* anchor_widget,
                                        /*forward_browser_shortcuts=*/false,
                                        /*vsync_surface_key=*/0)) {
       Dismiss();
-      return;
+      return false;
     }
     invar_attached_ = true;
 #if BUILDFLAG(IS_WIN)
@@ -323,7 +323,7 @@ void ZanToastWidget::Show(views::Widget* anchor_widget,
 
   if (!Reposition()) {
     Dismiss();
-    return;
+    return false;
   }
   widget_->ShowInactive();
   if (invar_attached_ && invar_host_ && invar_surface_id_ > 0 &&
@@ -338,6 +338,7 @@ void ZanToastWidget::Show(views::Widget* anchor_widget,
       FROM_HERE,
       base::Milliseconds(ToastDurationMs(!action_kind_.empty())),
       base::BindOnce(&ZanToastWidget::Dismiss, base::Unretained(this)));
+  return true;
 }
 
 void ZanToastWidget::PushToastSnapshot(int pad_dip) {

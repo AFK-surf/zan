@@ -85,6 +85,9 @@ ZanShellView::ZanShellView(
       browser_,
       base::BindRepeating(&ZanShellView::HandleBrowserShortcut,
                           base::Unretained(this)));
+  toast_handler_token_ = RegisterToastHandler(
+      browser_,
+      base::BindRepeating(&ZanShellView::ShowToast, base::Unretained(this)));
 #if BUILDFLAG(IS_MAC)
   EnsureMacSettingsMenuRouting();
 #endif
@@ -123,6 +126,10 @@ ZanShellView::ZanShellView(
       UnregisterShortcutHandler(browser_, shortcut_token_);
       shortcut_token_ = 0;
     }
+    if (toast_handler_token_ != 0 && browser_) {
+      UnregisterToastHandler(browser_, toast_handler_token_);
+      toast_handler_token_ = 0;
+    }
     // Fail open so the user always retains a usable address bar. Retry in
     // AddedToWidget() in case BrowserView has not registered its toolbar hook.
     needs_fallback_toolbar_ = true;
@@ -146,6 +153,10 @@ ZanShellView::~ZanShellView() {
     UnregisterShortcutHandler(browser_, shortcut_token_);
     shortcut_token_ = 0;
   }
+  if (toast_handler_token_ != 0 && browser_) {
+    UnregisterToastHandler(browser_, toast_handler_token_);
+    toast_handler_token_ = 0;
+  }
   ClearTopToolbarStateForBrowser(browser_);
   toast_.reset();
 #if BUILDFLAG(IS_WIN)
@@ -155,16 +166,16 @@ ZanShellView::~ZanShellView() {
   peek_.reset();
 }
 
-void ZanShellView::ShowToast(const std::string& message) {
-  ShowActionToast(message, std::string(), 0, base::OnceClosure());
+bool ZanShellView::ShowToast(const std::string& message) {
+  return ShowActionToast(message, std::string(), 0, base::OnceClosure());
 }
 
-void ZanShellView::ShowActionToast(const std::string& message,
+bool ZanShellView::ShowActionToast(const std::string& message,
                                    const std::string& action_kind,
                                    int action_tab_id,
                                    base::OnceClosure on_action) {
   if (!toast_ || message.empty()) {
-    return;
+    return false;
   }
   views::Widget* anchor = GetWidget();
   if (auto* mgr = ZanWindowGroupManager::GetInstance()) {
@@ -176,12 +187,13 @@ void ZanShellView::ShowActionToast(const std::string& message,
     }
   }
   if (!anchor || anchor->IsClosed()) {
-    return;
+    return false;
   }
   std::optional<int> tab_id =
       action_kind.empty() ? std::nullopt : std::optional<int>(action_tab_id);
-  toast_->Show(anchor, message, GetFrameColorForBrowser(browser_),
-               top_caption_inset_, action_kind, tab_id, std::move(on_action));
+  return toast_->Show(anchor, message, GetFrameColorForBrowser(browser_),
+                      top_caption_inset_, action_kind, tab_id,
+                      std::move(on_action));
 }
 
 void ZanShellView::DismissActionToast() {
@@ -542,6 +554,10 @@ void ZanShellView::AddedToWidget() {
       if (shortcut_token_ != 0 && browser_) {
         UnregisterShortcutHandler(browser_, shortcut_token_);
         shortcut_token_ = 0;
+      }
+      if (toast_handler_token_ != 0 && browser_) {
+        UnregisterToastHandler(browser_, toast_handler_token_);
+        toast_handler_token_ = 0;
       }
       needs_fallback_toolbar_ = true;
     }

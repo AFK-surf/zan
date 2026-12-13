@@ -481,9 +481,11 @@ constexpr bool IsHiddenLiveMember(bool is_member,
 }
 
 bool IsShellEnabled() { return true; }
+bool IsInvarUiEnabled() { return true; }
 bool IsTopToolbarHiddenByDefault() { return true; }
 
 using ShortcutHandler = base::RepeatingCallback<bool(const std::string& action)>;
+using ToastHandler = base::RepeatingCallback<bool(const std::string& message)>;
 
 class ScopedBypassShortcutIntercept {
  public:
@@ -505,6 +507,9 @@ void ClearTopToolbarStateForBrowser(const BrowserWindowInterface*);
 uint64_t RegisterShortcutHandler(const BrowserWindowInterface*, ShortcutHandler);
 void UnregisterShortcutHandler(const BrowserWindowInterface*, uint64_t);
 bool TryHandleBrowserShortcut(const BrowserWindowInterface*, int);
+uint64_t RegisterToastHandler(const BrowserWindowInterface*, ToastHandler);
+void UnregisterToastHandler(const BrowserWindowInterface*, uint64_t);
+bool MaybeShowZanToastForBrowser(const BrowserWindowInterface*, const std::string&);
 void RegisterMemberBrowser(const BrowserWindowInterface*, const BrowserWindowInterface* = nullptr);
 void UnregisterMemberBrowser(const BrowserWindowInterface*);
 bool IsMemberBrowser(const BrowserWindowInterface*);
@@ -3000,10 +3005,11 @@ struct ZanToastWidget {
   void Dismiss() { ++dismiss_calls; if (invar_surface_id_ > 0) { DetachInvarSurface(); } }
   void DetachInvarSurface() { ++detach_calls; if (invar_surface_id_ > 0) { --g_active_slots; } invar_surface_id_ = -1; }
   bool Reposition() { return next_reposition_ok; }
-  void RunExtractedAttach(FakeLoader* loader) {
+  bool RunExtractedAttach(FakeLoader* loader) {
 """
         + toast_cc[attach_start:attach_end]
         + r"""
+    return true;
   }
   void OnWidgetDestroying(views::Widget* widget);
   void OnWidgetBoundsChanged(views::Widget* widget, const gfx::Rect& new_bounds);

@@ -188,3 +188,37 @@ test("the Cocoa page menu hides the Google-only items before Show() builds the N
     "  if (zan::IsShellEnabled()) {\n    zan::HideGoogleOnlyPageContextMenuItems(&menu_model_);\n  }\n\n" +
     "  menu_controller_delegate_ = [[MenuControllerCocoaDelegateImpl alloc]\n"));
 });
+
+test("native toast routing: intercepts non-actionable toasts before currently_showing_toast_id_ and anchors fallback over web contents", () => {
+  const toast = postImage("chrome/browser/ui/toasts/toast_controller.cc");
+  assert.ok(toast.includes('#include "base/strings/utf_string_conversions.h"\n'));
+
+  const decls = toast.slice(toast.indexOf("namespace zan {"), toast.indexOf("}  // namespace zan"));
+  for (const [decl, file] of [
+    ["bool IsShellEnabled();", "zan_switches.h"],
+    ["bool IsTopToolbarHiddenForBrowser(const BrowserWindowInterface* browser);", "zan_hooks.h"],
+    ["bool MaybeShowZanToastForBrowser(const BrowserWindowInterface* browser, const std::string& message);", "zan_hooks.h"],
+  ]) {
+    assert.ok(squash(decls).includes(decl), decl);
+    assert.ok(squash(overlay(file)).includes(decl), `${file}: ${decl}`);
+  }
+
+  // Fallback actionable toasts render over web contents whenever the native top toolbar is hidden.
+  const over = after(toast, "bool ToastController::ShouldRenderToastOverWebContents() {");
+  inOrder(
+    over,
+    "if (zan::IsShellEnabled() && browser_window_interface_ &&\n      zan::IsTopToolbarHiddenForBrowser(browser_window_interface_.get())) {\n    return true;\n  }",
+    "BrowserWindowFullscreenController::From(",
+  );
+
+  // Non-actionable, non-throbber toasts route to ZanToastWidget BEFORE currently_showing_toast_id_ is set,
+  // and run params.toast_close_callback.RunAndReset() before returning so IsShowingToast() stays false.
+  const show = after(toast, "const bool is_actionable =");
+  assert.ok(show.includes(
+    "const bool can_route_to_zan =\n      !is_actionable && !current_toast_spec->is_actionable() &&\n      !current_toast_spec->has_throbber();",
+  ));
+  inOrder(show, "if (can_route_to_zan && zan::IsShellEnabled() && browser_window_interface_)", "currently_showing_toast_id_ = params.toast_id;");
+  inOrder(show, "zan::MaybeShowZanToastForBrowser(browser_window_interface_.get(),", "params.toast_close_callback.RunAndReset();");
+  inOrder(show, "params.toast_close_callback.RunAndReset();", "return;");
+  inOrder(show, "return;", "currently_showing_toast_id_ = params.toast_id;");
+});

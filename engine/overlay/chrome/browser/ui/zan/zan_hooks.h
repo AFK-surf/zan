@@ -19,6 +19,7 @@ class WebContents;
 namespace zan {
 
 using ShortcutHandler = base::RepeatingCallback<bool(const std::string& action)>;
+using ToastHandler = base::RepeatingCallback<bool(const std::string& message)>;
 
 class ScopedBypassShortcutIntercept {
  public:
@@ -39,6 +40,13 @@ void UnregisterShortcutHandler(const BrowserWindowInterface* browser,
                                uint64_t token);
 bool TryHandleBrowserShortcut(const BrowserWindowInterface* browser,
                               int command_id);
+
+uint64_t RegisterToastHandler(const BrowserWindowInterface* browser,
+                              ToastHandler handler);
+void UnregisterToastHandler(const BrowserWindowInterface* browser,
+                            uint64_t token);
+bool MaybeShowZanToastForBrowser(const BrowserWindowInterface* browser,
+                                 const std::string& message);
 
 // Route D single-window multi-Profile membership tracking.
 // Member browsers are reparented as frameless content-area child widgets of a

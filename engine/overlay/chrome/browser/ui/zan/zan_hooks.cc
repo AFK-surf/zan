@@ -28,8 +28,14 @@ struct RegisteredShortcut {
   ShortcutHandler handler;
 };
 
+struct RegisteredToastHandler {
+  uint64_t token = 0;
+  ToastHandler handler;
+};
+
 int g_bypass_depth = 0;
 uint64_t g_next_shortcut_token = 1;
+uint64_t g_next_toast_token = 1;
 
 std::map<const BrowserWindowInterface*, bool>& ToolbarHiddenMap() {
   static base::NoDestructor<std::map<const BrowserWindowInterface*, bool>> map;
@@ -39,6 +45,14 @@ std::map<const BrowserWindowInterface*, bool>& ToolbarHiddenMap() {
 std::map<const BrowserWindowInterface*, RegisteredShortcut>& ShortcutHandlerMap() {
   static base::NoDestructor<
       std::map<const BrowserWindowInterface*, RegisteredShortcut>>
+      map;
+  return *map;
+}
+
+std::map<const BrowserWindowInterface*, RegisteredToastHandler>&
+ToastHandlerMap() {
+  static base::NoDestructor<
+      std::map<const BrowserWindowInterface*, RegisteredToastHandler>>
       map;
   return *map;
 }
@@ -246,6 +260,52 @@ bool TryHandleBrowserShortcut(const BrowserWindowInterface* browser,
     return false;
   }
   return it->second.handler.Run(action);
+}
+
+uint64_t RegisterToastHandler(const BrowserWindowInterface* browser,
+                              ToastHandler handler) {
+  if (!browser || !handler) {
+    return 0;
+  }
+  const uint64_t token = g_next_toast_token++;
+  ToastHandlerMap()[browser] =
+      RegisteredToastHandler{token, std::move(handler)};
+  return token;
+}
+
+void UnregisterToastHandler(const BrowserWindowInterface* browser,
+                            uint64_t token) {
+  if (!browser || token == 0) {
+    return;
+  }
+  auto& map = ToastHandlerMap();
+  auto it = map.find(browser);
+  if (it != map.end() && it->second.token == token) {
+    map.erase(it);
+  }
+}
+
+bool MaybeShowZanToastForBrowser(const BrowserWindowInterface* browser,
+                                 const std::string& message) {
+  if (!browser || message.empty() || !IsShellEnabled() || !IsInvarUiEnabled()) {
+    return false;
+  }
+  auto& map = ToastHandlerMap();
+  auto it = map.find(browser);
+  if (it == map.end() || !it->second.handler) {
+    const BrowserWindowInterface* host = GetHostForMemberBrowser(browser);
+    if (!host) {
+      return false;
+    }
+    it = map.find(host);
+    if (it == map.end() || !it->second.handler) {
+      return false;
+    }
+  }
+  // Copy handler before invoking so re-entrant unregistration cannot invalidate
+  // the map iterator or destroy the callback mid-call.
+  ToastHandler handler = it->second.handler;
+  return handler.Run(message);
 }
 
 ScopedPendingMemberProfile::ScopedPendingMemberProfile(const Profile* profile)

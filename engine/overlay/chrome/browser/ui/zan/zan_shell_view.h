@@ -65,8 +65,8 @@ class ZanShellView : public views::View {
                           const std::string& scope,
                           const std::string& initial_query = std::string());
   ZanOverlayWidget* overlay() const { return overlay_.get(); }
-  void ShowToast(const std::string& message);
-  void ShowActionToast(const std::string& message,
+  bool ShowToast(const std::string& message);
+  bool ShowActionToast(const std::string& message,
                        const std::string& action_kind,
                        int action_tab_id,
                        base::OnceClosure on_action);
@@ -135,6 +135,7 @@ class ZanShellView : public views::View {
   int flyout_bottom_corner_radius_dip_ = 0;
   const std::string window_id_;
   uint64_t shortcut_token_ = 0;
+  uint64_t toast_handler_token_ = 0;
   SkRegion draggable_region_;
 
   // `overlay_` holds a raw pointer to `peek_`, so it is declared (and thus
