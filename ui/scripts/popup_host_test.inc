@@ -262,7 +262,10 @@ struct ZanOverlayWidget {
   struct { ZanOverlayWidget* self; auto GetWeakPtr() { return self; } } weak_factory_{this};
   Widget* GetBrowserWidget() { return &browser; }
   bool IsShowing() const { return visible; }
+  std::vector<std::string> update_trace;
+  std::function<void()> on_push_delta;
   void SyncBounds() {
+    update_trace.emplace_back("SyncBounds");
     auto* browser_widget=GetBrowserWidget();
     actual_bounds =
 #include "bounds.inc"
@@ -285,7 +288,10 @@ struct ZanOverlayWidget {
     composing=false;
     return true;
   }
-  void PushInvarOverlayDeltaOnly(const base::DictValue&, bool) {}
+  void PushInvarOverlayDeltaOnly(const base::DictValue&, bool) {
+    update_trace.emplace_back("PushDelta");
+    if (auto cb = on_push_delta) cb();
+  }
 };
 #include "dispatcher.inc"
 #include "visibility.inc"
@@ -375,8 +381,22 @@ void Run() {
     p.Set("windowId","one"); p.Set("generation",gen); p.Set("reason","escape");
     assert(!invoke(other,"popupClose",2).value && other.visible);
     p.Set("boundsLocalDip",RectDict({1090,710,210,140}));
+    w.update_trace.clear();
     assert(invoke(w,"popupUpdate",2).value==gen);
+    assert((w.update_trace==std::vector<std::string>{"PushDelta","SyncBounds"}));
     assert(w.actual_bounds==gfx::Rect(1200,930,100,70));
+    // Reentrancy during PushInvarOverlayDeltaOnly that invalidates generation must skip SyncBounds.
+    {
+      const auto saved_owner = w.popup_owner_;
+      const auto saved_bounds = w.actual_bounds;
+      w.update_trace.clear();
+      w.on_push_delta = [&] { w.popup_owner_.generation = 0; };
+      assert(!invoke(w,"popupUpdate",2).value);
+      assert((w.update_trace==std::vector<std::string>{"PushDelta"}));
+      assert(w.actual_bounds==saved_bounds);
+      w.on_push_delta = {};
+      w.popup_owner_ = saved_owner;
+    }
     const auto* anchor=w.last_overlay_request_.FindDict("popup")->FindDict("anchorInOverlayDip");
     assert(anchor && anchor->FindInt("x")==-865 && anchor->FindInt("y")==-600);
     p.Set("popupId","wrong");
