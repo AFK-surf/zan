@@ -1,0 +1,25 @@
+import "shell_ui"
+
+test "Peek rail wire JSON decodes the host's button states, pill side, theme and accent; other payloads are not its" {
+  with_zan_test_signal_checks(fn() {
+    let raw = "{\"peekRailOnly\":true,\"peekRail\":{\"close\":5,\"expand\":1,\"split\":8,\"confirming\":true,\"dark\":true,\"accent\":4288217855,\"label\":\"Confirm\",\"pillGap\":8,\"pillLabel\":49.5,\"pillWords\":46,\"left\":16,\"top\":6,\"gap\":6,\"shown\":2}}"
+    match parse_peek_rail_json(raw) {
+      Some(s) =>
+        if s.close != shell_ui::PEEK_HOVER + shell_ui::PEEK_FOCUS || s.expand != shell_ui::PEEK_HOVER ||
+          s.split != shell_ui::PEEK_OFF || !s.confirming || !s.dark ||
+          s.accent != 4288217855L || s.label != "Confirm" || s.pill_gap != 8.0 || s.pill_label != 49.5 ||
+          s.pill_words != 46.0 || s.inset_left != 16.0 || s.inset_top != 6.0 || s.spacing != 6.0 || s.shown != 2 {
+          panic("peek rail JSON fields mismatch")
+        }
+      None => panic("parse_peek_rail_json must decode the host's payload")
+    }
+    match parse_peek_rail_json("{\"toastOnly\":true,\"toast\":{\"message\":\"x\"}}") {
+      Some(_) => panic("a toast payload is not the rail's")
+      None => ()
+    }
+    match parse_peek_rail_json("{\"peekRailOnly\":true}") {
+      Some(s) => if s != shell_ui::PeekRailState::empty() { panic("missing state reads as the resting rail") }
+      None => panic("a bare rail payload resets it")
+    }
+  })
+}

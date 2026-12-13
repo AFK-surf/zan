@@ -110,7 +110,7 @@ static void mb_embed_inject_pointer(int32_t wid, int32_t kind, double x, double 
   say(kind == 0 ? "inject down" : kind == 2 ? "inject up" : "inject cancel");
 }
 static void* mb_embed_view(int32_t wid) { (void)wid; return &g_wnd; }
-static int32_t zan_pion_attach(const char* kind, int32_t clear_bg) { (void)kind; (void)clear_bg; say("pion attach"); return g_next_sid; }
+static int32_t zan_pion_attach(const char* kind, int32_t clear_bg, int32_t lease) { (void)kind; (void)clear_bg; (void)lease; say("pion attach"); return g_next_sid; }
 static void zan_pion_detach(int32_t sid) {
   (void)sid;
   say("pion detach");

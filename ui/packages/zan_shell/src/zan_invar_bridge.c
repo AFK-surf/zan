@@ -54,6 +54,15 @@ extern void* mb_embed_view(int32_t wid);
 #define ZAN_INVAR_EXPORT __attribute__((visibility("default")))
 #endif
 
+#if defined(_WIN32) || defined(__APPLE__)
+// Invar's receipt of an embedded surface's next frame presented (win.h,
+// apple.h; embed_receipt.h).
+#define ZAN_HAS_PRESENTED 1
+extern void mb_embed_set_presented_callback(zan_invar_presented_fn fn);
+extern uint64_t mb_embed_request_presented(int32_t wid);
+extern void mb_embed_cancel_presented(int32_t wid, uint64_t ticket);
+#endif
+
 #define ZAN_MAX_SURFACES 32
 
 typedef struct ZanHostSlot {
@@ -117,7 +126,8 @@ static LRESULT CALLBACK menu_mouse(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp,
 
 // Implemented in Pion (`src/entry.pion`).
 extern int32_t zan_pion_init(void);
-extern int32_t zan_pion_attach(const char* kind_cstr, int32_t clear_bg);
+extern int32_t zan_pion_attach(const char* kind_cstr, int32_t clear_bg,
+                               int32_t lease);
 extern int32_t zan_pion_attach_texture(const char* kind_cstr, int32_t pw,
                                        int32_t ph, double scale,
                                        int32_t clear_bg);
@@ -224,14 +234,30 @@ ZAN_INVAR_EXPORT int32_t zan_invar_attach(const char* surface_kind,
   if (!kind_cstr) {
     return -1;
   }
-  int32_t sid = zan_pion_attach(kind_cstr, clear_bg);
+  // A Peek rail's lease is its host's token, which the host passes as its
+  // context: 1 to INT32_MAX, never an address, and it hears its surface
+  // through invoke_json (a rail without either is refused). No other kind
+  // has one: its context stays here.
+  int32_t lease = 0;
+  if (strcmp(kind_cstr, "peek_rail") == 0) {
+    const uintptr_t token = (uintptr_t)host_ctx;
+    if (token == 0 || token > (uintptr_t)INT32_MAX || !vtable->invoke_json) {
+      free(kind_cstr);
+      return -1;
+    }
+    lease = (int32_t)token;
+  }
+  int32_t sid = zan_pion_attach(kind_cstr, clear_bg, lease);
   if (sid <= 0 || sid >= ZAN_MAX_SURFACES) {
+    if (sid >= ZAN_MAX_SURFACES) {
+      zan_pion_detach(sid);
+    }
     free(kind_cstr);
     return -1;
   }
   // The slot starts clean before any surface state goes into it, so nothing a
   // previous surface left (a callback, a platform handle) outlives its detach
-  // and nothing set for this one is cleared again.
+  // or Invar close and nothing set for this one is cleared again.
   memset(&g_hosts[sid], 0, sizeof(g_hosts[sid]));
 #ifdef ZAN_TEST_ACTION_TRACE
   snprintf(g_hosts[sid].kind, sizeof(g_hosts[sid].kind), "%.*s",
@@ -433,6 +459,42 @@ ZAN_INVAR_EXPORT void zan_invar_detach(int32_t surface_id) {
   zan_pion_detach(surface_id);
 }
 
+// The receipt of a surface's next frame presented, Invar's own (a surface
+// id is its window id): asked only of a surface attached here, told through
+// the one callback set (the ticket is unique in the process).
+ZAN_INVAR_EXPORT void zan_invar_set_presented_callback(
+    zan_invar_presented_fn fn) {
+#if defined(ZAN_HAS_PRESENTED)
+  mb_embed_set_presented_callback(fn);
+#else
+  (void)fn;
+#endif
+}
+
+ZAN_INVAR_EXPORT uint64_t zan_invar_request_presented(int32_t surface_id) {
+  if (surface_id <= 0 || surface_id >= ZAN_MAX_SURFACES ||
+      !g_hosts[surface_id].active) {
+    return 0;
+  }
+#if defined(ZAN_HAS_PRESENTED)
+  return mb_embed_request_presented(surface_id);
+#else
+  return 0;
+#endif
+}
+
+ZAN_INVAR_EXPORT void zan_invar_cancel_presented(int32_t surface_id,
+                                                 uint64_t ticket) {
+#if defined(ZAN_HAS_PRESENTED)
+  if (surface_id > 0 && surface_id < ZAN_MAX_SURFACES) {
+    mb_embed_cancel_presented(surface_id, ticket);
+  }
+#else
+  (void)surface_id;
+  (void)ticket;
+#endif
+}
+
 ZAN_INVAR_EXPORT void zan_invar_tick(void) {
   zan_pion_tick();
 }
@@ -443,7 +505,10 @@ ZAN_INVAR_EXPORT void zan_invar_set_host_pump(int32_t active) {
 
 ZAN_INVAR_EXPORT uint32_t zan_invar_capabilities(void) {
   return ZAN_INVAR_CAP_OVERLAY_DELTA | ZAN_INVAR_CAP_HOST_PUMP |
-         ZAN_INVAR_CAP_SITE_ICON
+         ZAN_INVAR_CAP_SITE_ICON | ZAN_INVAR_CAP_PEEK_RAIL
+#if defined(ZAN_HAS_PRESENTED)
+         | ZAN_INVAR_CAP_PRESENTED
+#endif
 #if defined(_WIN32)
          | ZAN_INVAR_CAP_TEXTURE_SURFACE
 #endif
@@ -513,6 +578,30 @@ void zan_bridge_composed(int32_t surface_id, int32_t composed) {
   }
   g_hosts[surface_id].on_composed(g_hosts[surface_id].host_ctx, surface_id,
                                   composed ? 1 : 0);
+}
+
+// Invar closed `surface_id` (not the host's detach, which clears the entry
+// itself first): its host entry let go of first, then that host told through
+// the callback kept from it (`method` empty: nothing told). Nothing of the
+// entry is touched after the call, so a host that attaches again in it,
+// taking the same id, keeps what it set.
+void zan_bridge_surface_closed(int32_t surface_id,
+                               const char* method_utf8,
+                               int32_t method_len,
+                               const char* params_utf8,
+                               int32_t params_len) {
+  if (surface_id <= 0 || surface_id >= ZAN_MAX_SURFACES) {
+    return;
+  }
+  const ZanHostSlot kept = g_hosts[surface_id];
+  memset(&g_hosts[surface_id], 0, sizeof(g_hosts[surface_id]));
+  if (!kept.active || !kept.vtable.invoke_json || !method_utf8 ||
+      method_len <= 0) {
+    return;
+  }
+  kept.vtable.invoke_json(kept.host_ctx, 0u, method_utf8, (uint32_t)method_len,
+                          params_utf8 ? params_utf8 : "{}",
+                          params_len > 0 ? (uint32_t)params_len : 0u);
 }
 
 void zan_bridge_set_drag_rect(int32_t surface_id,

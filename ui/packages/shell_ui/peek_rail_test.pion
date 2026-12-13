@@ -1,0 +1,190 @@
+import "lg"
+import "signals"
+import "ui"
+import "view"
+import "test_state"
+
+// The buttons as drawn (x, y, w, h, fill): the filled rounded rects about 32pt high (a hovered one 2% bigger, a
+// pressed one 2% smaller; a focus ring is drawn unfilled).
+fn peek_circles(t : ui::Tester) -> Array[(Double, Double, Double, Double, Int64)] {
+  let out : Array[(Double, Double, Double, Double, Int64)] = []
+  for r in t.drawn_rects() {
+    if r.3 >= 31.0 && r.3 <= 33.0 && r.2 >= 31.0 && r.4 != 0L {
+      out.push(r)
+    }
+  }
+  out
+}
+
+fn peek_rail_case(state : signals::Signal[PeekRailState]) -> ui::Tester {
+  // The host's surface: 12pt + the widest pill (32 + 8 + 64) + 12pt, by 12 + 3 x 32 + 2 x 12 + 12, with 4pt of glow
+  // room round it.
+  ui::Tester::tree(fn(r : view::View) -> Unit { build_peek_rail(r, state) }, w=136.0, h=152.0, theme=lg::ui_theme)
+}
+
+test "Peek side buttons: Zen's 32pt circles 12pt in and 12pt apart, in either corner, with Zen's fills and glyph ink" {
+  test_state::isolated(fn() {
+    let state = signals::signal(PeekRailState::empty())
+    let t = peek_rail_case(state)
+    t.draw()
+    t.frames(2, ms=16.0)
+    let circles = peek_circles(t)
+    if circles.length() != 3 {
+      panic("three 32pt circles expected, got \{circles.length()}")
+    }
+    for i, c in circles {
+      if c.0 != 16.0 || c.1 != 16.0 + i.to_double() * 44.0 || c.2 != 32.0 {
+        panic("circle \{i} at \{c.0},\{c.1} \{c.2}pt: Zen puts it 12pt into the rail, at 16,\{16 + i * 44} 32pt")
+      }
+      if c.4 != shell_mix(0x1C1C1CFFL, 0x0A84FFFFL, 0.04) {
+        panic("light fill is #1C1C1C with 4% accent")
+      }
+    }
+    t.assert_shadow_clip(sigma=2.5, include_viewport=true, label="peek rail light")
+    // Dark; and the pill only grows right, the circles never move.
+    state.set({ ..state.get(), dark: true })
+    t.frames(6, ms=16.0)  // the fill eases over 50ms
+    for c in peek_circles(t) {
+      if c.0 != 16.0 {
+        panic("circles stay 12pt into the rail, got x=\{c.0}")
+      }
+      if c.4 != shell_mix(0xE2E2E2FFL, 0x0A84FFFFL, 0.04) {
+        panic("dark fill is #E2E2E2 with 4% accent")
+      }
+    }
+    t.dispose()
+  })
+}
+
+test "Peek side buttons follow the host's states: hover and press fills and scales, disabled half-ink, focus ring" {
+  test_state::isolated(fn() {
+    if peek_rail_scale(PEEK_HOVER) != 1.02 || peek_rail_scale(PEEK_PRESS | PEEK_HOVER) != 0.98 ||
+      peek_rail_scale(PEEK_HOVER | PEEK_OFF) != 1.0 || peek_rail_scale(0) != 1.0 {
+      panic("Zen scales: hover 1.02, pressed 0.98, disabled 1")
+    }
+    let s = PeekRailState::empty()
+    if peek_rail_fill(s, PEEK_HOVER, false) != 0x292929FFL ||
+      peek_rail_fill({ ..s, dark: true }, PEEK_PRESS, false) != 0xCCCCCCFFL ||
+      peek_rail_fill(s, PEEK_HOVER | PEEK_OFF, false) != shell_mix(0x1C1C1CFFL, 0x0A84FFFFL, 0.04) ||
+      peek_rail_fill(s, PEEK_HOVER, true) != PEEK_CONFIRM_RED {
+      panic("Zen fills: hover #292929 / #CCCCCC, none when disabled, red while confirming")
+    }
+    let state = signals::signal({ ..s, expand: PEEK_HOVER, split: PEEK_OFF, close: PEEK_FOCUS })
+    let t = peek_rail_case(state)
+    t.draw()
+    t.frames(6, ms=16.0)
+    let circles = peek_circles(t)
+    if circles[1].4 != 0x292929FFL {
+      panic("hovered Open as Tab fills #292929, got \{circles[1].4} of \{circles.length()} at \{circles[1].1}")
+    }
+    // Zen's 50ms fill ease: part way after one frame, there after a few.
+    state.set({ ..state.get(), split: PEEK_HOVER })
+    t.frames(1, ms=16.0)
+    let mid = peek_circles(t)[2].4
+    if mid == 0x292929FFL || mid == shell_mix(0x1C1C1CFFL, 0x0A84FFFFL, 0.04) {
+      panic("the fill eases, not jumps")
+    }
+    t.frames(6, ms=16.0)
+    if peek_circles(t)[2].4 != 0x292929FFL {
+      panic("and arrives at the hover fill")
+    }
+    if peek_rail_ring(s, PEEK_FOCUS) != (2.0, 0x0A84FFFFL) || peek_rail_ring(s, PEEK_HOVER) != (0.0, 0L) {
+      panic("a focused button shows a 2pt accent ring, others none")
+    }
+    t.dispose()
+  })
+}
+
+test "Peek's Confirm pill is exactly as wide as the host lays it out (gap and words), red with white ink, and back" {
+  test_state::isolated(fn() {
+    let state = signals::signal(PeekRailState::empty())
+    let t = peek_rail_case(state)
+    t.draw()
+    // Half way: 8 x 0.5 of gap, min(words, 64 x 0.5) of words.
+    state.set({ ..state.get(), confirming: true, pill_gap: 4.0, pill_label: 32.0 })
+    t.frames(6, ms=16.0)
+    let half = peek_circles(t)[0]
+    if half.2 != 32.0 + 4.0 + 32.0 || half.4 != PEEK_CONFIRM_RED {
+      panic("half-way pill: red, 68pt as the host laid it out, got \{half.2}pt")
+    }
+    state.set({ ..state.get(), pill_gap: 8.0, pill_label: 50.0 })
+    t.frames(6, ms=16.0)
+    if peek_circles(t)[0].2 != 32.0 + 8.0 + 50.0 {
+      panic("open pill: 90pt as laid out")
+    }
+    match t.find("Confirm") {
+      Some(_) => ()
+      None => panic("the Confirm label shows once out")
+    }
+    state.set({ ..state.get(), confirming: false, pill_gap: 0.0, pill_label: 0.0 })
+    t.frames(6, ms=16.0)
+    if peek_circles(t)[0].2 != 32.0 {
+      panic("back to a 32pt circle once the confirmation lapses")
+    }
+    t.dispose()
+  })
+}
+
+test "Peek side buttons go where the host lays them out: closer in a low window, fewer in a lower one, none past it" {
+  test_state::isolated(fn() {
+    // 120pt high (the host's FitRail): all three, 6pt apart, the first 6pt down a surface cut at the area's top.
+    let state = signals::signal({ ..PeekRailState::empty(), inset_top: 6.0, spacing: 6.0 })
+    let t = ui::Tester::tree(fn(r : view::View) -> Unit { build_peek_rail(r, state) }, w=136.0, h=120.0, theme=lg::ui_theme)
+    t.draw()
+    t.frames(2, ms=16.0)
+    let low = peek_circles(t)
+    if low.length() != 3 {
+      panic("three circles at 120pt, got \{low.length()}")
+    }
+    for i, c in low {
+      if c.0 != 16.0 || c.1 != 6.0 + i.to_double() * 38.0 || c.1 + c.3 > 120.0 {
+        panic("circle \{i} at \{c.0},\{c.1}: the host has it at 16,\{6 + i * 38}, whole inside 120pt")
+      }
+    }
+    // 40pt: Close alone, 4pt down; the other two neither drawn nor laid out.
+    state.set({ ..state.get(), inset_top: 4.0, spacing: 4.0, shown: 1 })
+    t.frames(2, ms=16.0)
+    let one = peek_circles(t)
+    if one.length() != 1 || one[0].1 != 4.0 {
+      panic("Close alone at 4pt, got \{one.length()} circles")
+    }
+    state.set({ ..state.get(), shown: 0 })
+    t.frames(2, ms=16.0)
+    if peek_circles(t).length() != 0 {
+      panic("none drawn when none fit")
+    }
+    t.dispose()
+  })
+}
+
+test "Peek's Confirm words show whole in a narrow surface (107pt), however the host's font measured them" {
+  test_state::isolated(fn() {
+    let state = signals::signal(PeekRailState::empty())
+    let t = ui::Tester::tree(fn(r : view::View) -> Unit { build_peek_rail(r, state) }, w=107.0, h=152.0, theme=lg::ui_theme)
+    t.draw()
+    // (measured by the tester's shaper, as the surface's own host measures them)
+    let measured = ui::measure_text_width("Confirm", 12.0, weight=500)
+    if measured <= 0.0 {
+      panic("the tester measures words")
+    }
+    let label = if measured < 64.0 { measured } else { 64.0 }
+    // As measured; and the host's own font narrower than ours by 2pt: ours drawn no wider than what it laid out.
+    for words in [label, label - 2.0] {
+      state.set({ ..state.get(), confirming: true, pill_gap: 8.0, pill_label: words, pill_words: words })
+      t.frames(6, ms=16.0)
+      let pill = peek_circles(t)[0]
+      if pill.2 != 32.0 + 8.0 + words || pill.0 + pill.2 > 107.0 {
+        panic("pill \{pill.2}pt wide at \{pill.0}: as laid out and inside the 107pt surface")
+      }
+      match t.rect_of("Confirm") {
+        Some((x, _, w, _)) =>
+          // Its last letter ends inside the words' room: the pill's padding (8pt) past it.
+          if x + w > pill.0 + pill.2 - 8.0 + 0.01 || w > words + 0.01 || w < words * 0.9 - 0.01 {
+            panic("words \{x}+\{w} past the pill's room (\{pill.0 + pill.2 - 8.0}) for \{words}pt laid out")
+          }
+        None => panic("Confirm shows")
+      }
+    }
+    t.dispose()
+  })
+}
