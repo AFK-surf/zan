@@ -39,12 +39,11 @@ namespace zan {
 @end
 static bool down_secondary, last_down_dragged, down_dragged, wants_menu;
 static NSEvent* down_event;
-#define MB_VIEW_IN(...)
-#define MB_WITH_SELF_WID(...) __VA_ARGS__
+#define view_wid(self_view) ((void)(self_view), 0)
 #define clear_stale_sleep_if_active(...)
 #define mac_canvas_enter(...)
-#define mouse_button(kind,p,event,button) do { (void)(p); if (wants_menu) zan::NotePopupPointerRequestPlatform((__bridge void*)self); } while (0)
-#define mouse(kind,p,event) (void)(p)
+#define mouse_button(wid,kind,p,event,button) do { (void)(wid); (void)(p); if (wants_menu) zan::NotePopupPointerRequestPlatform((__bridge void*)self); } while (0)
+#define mouse(wid,kind,p,event) do { (void)(wid); (void)(p); } while (0)
 @interface SidebarSink : KeySink @end
 @implementation SidebarSink
 - (NSPoint)pt:(NSEvent*)event { return event.locationInWindow; }

@@ -35,6 +35,21 @@
 #include "zan_invar_abi.h"
 #include "zan_win_flyout_region.h"
 
+#ifndef SPI_GETCLIENTAREAANIMATION
+#define SPI_GETCLIENTAREAANIMATION 0x1042
+#endif
+#ifndef SPI_SETCLIENTAREAANIMATION
+#define SPI_SETCLIENTAREAANIMATION 0x1043
+#endif
+
+static int g_anim_forced = 0;
+static void restore_client_area_animation(void) {
+  if (g_anim_forced) {
+    SystemParametersInfoW(SPI_SETCLIENTAREAANIMATION, 0, (PVOID)(uintptr_t)FALSE, 0);
+    g_anim_forced = 0;
+  }
+}
+
 static int g_nav_count = 0;
 static int g_close_count = 0;
 static int g_activate_count = 0;
@@ -716,6 +731,206 @@ static int check_overlay_reopen_cloak(HWND host_ov, HWND child_ov, int32_t sid_o
   return all_ok;
 }
 
+static int capture_client_rgb(HWND hwnd, uint8_t** out_bits, int* out_w,
+                              int* out_h, int* out_stride) {
+  RECT rc = {0};
+  POINT at = {0, 0};
+  if (!GetClientRect(hwnd, &rc) || !ClientToScreen(hwnd, &at) ||
+      rc.right <= 0 || rc.bottom <= 0) {
+    return 0;
+  }
+  const int w = rc.right;
+  const int h = rc.bottom;
+  const int stride = ((w * 3) + 3) & ~3;
+  const size_t nbytes = (size_t)stride * (size_t)h;
+  HDC screen = GetDC(NULL);
+  if (!screen) {
+    return 0;
+  }
+  HDC mem = CreateCompatibleDC(screen);
+  BITMAPINFO bi = {0};
+  bi.bmiHeader.biSize = sizeof(bi.bmiHeader);
+  bi.bmiHeader.biWidth = w;
+  bi.bmiHeader.biHeight = -h;
+  bi.bmiHeader.biPlanes = 1;
+  bi.bmiHeader.biBitCount = 24;
+  bi.bmiHeader.biCompression = BI_RGB;
+  void* bits = NULL;
+  HBITMAP dib = mem ? CreateDIBSection(mem, &bi, DIB_RGB_COLORS, &bits, NULL, 0) : NULL;
+  int ok = 0;
+  if (dib && bits) {
+    HGDIOBJ old = SelectObject(mem, dib);
+    BOOL blt = BitBlt(mem, 0, 0, w, h, screen, at.x, at.y, SRCCOPY | CAPTUREBLT);
+    SelectObject(mem, old);
+    GdiFlush();
+    if (blt) {
+      uint8_t* copy = (uint8_t*)malloc(nbytes);
+      if (copy) {
+        memcpy(copy, bits, nbytes);
+        *out_bits = copy;
+        *out_w = w;
+        *out_h = h;
+        *out_stride = stride;
+        ok = 1;
+      }
+    }
+  }
+  if (dib) DeleteObject(dib);
+  if (mem) DeleteDC(mem);
+  ReleaseDC(NULL, screen);
+  return ok;
+}
+
+static int count_non_uniform_pixels(const uint8_t* buf, int w, int h, int stride) {
+  if (!buf || w <= 0 || h <= 0) return 0;
+  const uint8_t b0 = buf[0], g0 = buf[1], r0 = buf[2];
+  int diff = 0;
+  for (int y = 0; y < h; ++y) {
+    const uint8_t* row = buf + (size_t)y * (size_t)stride;
+    for (int x = 0; x < w; ++x) {
+      const uint8_t* px = row + (size_t)x * 3;
+      if (px[0] != b0 || px[1] != g0 || px[2] != r0) {
+        diff++;
+      }
+    }
+  }
+  return diff;
+}
+
+static int count_diff_pixels(const uint8_t* a, const uint8_t* b, int w, int h, int stride) {
+  if (!a || !b || w <= 0 || h <= 0) return 0;
+  int diff = 0;
+  for (int y = 0; y < h; ++y) {
+    const uint8_t* ra = a + (size_t)y * (size_t)stride;
+    const uint8_t* rb = b + (size_t)y * (size_t)stride;
+    for (int x = 0; x < w; ++x) {
+      const uint8_t* pa = ra + (size_t)x * 3;
+      const uint8_t* pb = rb + (size_t)x * 3;
+      if (pa[0] != pb[0] || pa[1] != pb[1] || pa[2] != pb[2]) {
+        diff++;
+      }
+    }
+  }
+  return diff;
+}
+
+// Regression gate for invar#1180: hiding the only remaining sidebar surface while
+// another embedded surface ("toast") detaches drives win_closed()->tell_state()
+// to set app_visible()=false. Re-showing the sidebar child HWND must recover
+// app_visible() and resume autonomous shell_spinner repaints via WM_TIMER alone
+// (zero fn_push, zero fn_tick, zero mouse/keyboard input).
+static int check_spinner_recovery_after_hidden_detach(
+    const wchar_t* host_class,
+    const ZanInvarHostVtable* vt,
+    zan_invar_attach_fn fn_attach,
+    zan_invar_native_view_fn fn_view,
+    zan_invar_push_snapshot_fn fn_push,
+    zan_invar_detach_fn fn_detach,
+    IUIAutomation* uia) {
+  HWND host_sb = CreateWindowExW(
+      WS_EX_TOPMOST, host_class, L"ZanSpinnerRecoveryHost", WS_POPUP | WS_VISIBLE,
+      40, 40, 240, 320, NULL, NULL, GetModuleHandleW(NULL), NULL);
+  if (!host_sb) {
+    return 0;
+  }
+
+  int32_t sid_sb = fn_attach("sidebar", 7, 0, vt, NULL);
+  HWND child_sb = sid_sb > 0 ? (HWND)fn_view(sid_sb) : NULL;
+  if (sid_sb <= 0 || !child_sb || !IsWindow(child_sb)) {
+    if (sid_sb > 0) {
+      fn_detach(sid_sb);
+    }
+    DestroyWindow(host_sb);
+    return 0;
+  }
+
+  SetParent(child_sb, host_sb);
+  SetWindowPos(child_sb, NULL, 0, 0, 240, 320, SWP_NOZORDER | SWP_NOACTIVATE | SWP_SHOWWINDOW);
+
+  const char loading_snap[] =
+      "{\"windowId\":\"w_spin\",\"activeProfileId\":\"Default\",\"activeTabId\":1,"
+      "\"activeUrl\":\"https://loading.example/\",\"topInset\":0,\"leadingInset\":0,"
+      "\"tabs\":[{\"id\":1,\"title\":\"LoadingTab\",\"url\":\"https://loading.example/\",\"loading\":true}]}";
+  fn_push(sid_sb, loading_snap, (uint32_t)(sizeof(loading_snap) - 1));
+
+  int loading_uia_ok = 1;
+  if (uia) {
+    UiaReadyCtx spin_ready = {uia, child_sb, L"Loading", 0};
+    loading_uia_ok = pump_until(pred_uia_ready, &spin_ready, 2500);
+  } else {
+    pump_ms(80);
+  }
+
+  // Hide sidebar while attaching & immediately detaching a temporary toast surface
+  // so win_closed()->tell_state() observes zero visible surfaces (app_visible=false).
+  ShowWindow(child_sb, SW_HIDE);
+  pump_ms(40);
+  int32_t sid_toast = fn_attach("toast", 5, 1, vt, NULL);
+  if (sid_toast <= 0) {
+    sid_toast = fn_attach("toast", 5, 0, vt, NULL);
+  }
+  int toast_ok = sid_toast > 0;
+  if (toast_ok) {
+    HWND child_toast = (HWND)fn_view(sid_toast);
+    if (child_toast && IsWindow(child_toast)) {
+      ShowWindow(child_toast, SW_HIDE);
+      SetParent(child_toast, HWND_MESSAGE);
+    }
+    fn_detach(sid_toast);
+    pump_ms(40);
+  }
+
+  // Re-show sidebar child HWND and pump ONLY Win32 messages (NO fn_push, NO fn_tick, NO input).
+  ShowWindow(child_sb, SW_SHOW);
+  pump_ms(120);
+
+  uint8_t* f1 = NULL;
+  uint8_t* f2 = NULL;
+  int w1 = 0, h1 = 0, s1 = 0;
+  int w2 = 0, h2 = 0, s2 = 0;
+  int cap1_ok = capture_client_rgb(child_sb, &f1, &w1, &h1, &s1);
+  pump_ms(220);
+  int cap2_ok = capture_client_rgb(child_sb, &f2, &w2, &h2, &s2);
+
+  int non_uniform1 = cap1_ok ? count_non_uniform_pixels(f1, w1, h1, s1) : 0;
+  int non_uniform2 = cap2_ok ? count_non_uniform_pixels(f2, w2, h2, s2) : 0;
+  int diff_px = (cap1_ok && cap2_ok && w1 == w2 && h1 == h2 && s1 == s2)
+                    ? count_diff_pixels(f1, f2, w1, h1, s1)
+                    : 0;
+  if (cap1_ok && cap2_ok && diff_px == 0) {
+    // One extra 160ms window in case WARP scheduling aliased a 1000ms spinner period.
+    uint8_t* f3 = NULL;
+    int w3 = 0, h3 = 0, s3 = 0;
+    pump_ms(160);
+    if (capture_client_rgb(child_sb, &f3, &w3, &h3, &s3) && w3 == w1 && h3 == h1 && s3 == s1) {
+      diff_px = count_diff_pixels(f1, f3, w1, h1, s1);
+      if (non_uniform2 < 100) {
+        non_uniform2 = count_non_uniform_pixels(f3, w3, h3, s3);
+      }
+    }
+    free(f3);
+  }
+  free(f1);
+  free(f2);
+
+  ShowWindow(child_sb, SW_HIDE);
+  SetParent(child_sb, HWND_MESSAGE);
+  fn_detach(sid_sb);
+  pump_ms(40);
+  DestroyWindow(host_sb);
+
+  int ok = loading_uia_ok && toast_ok && cap1_ok && cap2_ok &&
+           non_uniform1 >= 100 && non_uniform2 >= 100 && diff_px >= 4;
+  printf("{\"spinnerRecoveryAfterHiddenDetach\":%s,\"loadingUiaOk\":%s,\"toastOk\":%s,"
+         "\"nonUniform1\":%d,\"nonUniform2\":%d,\"diffPixels\":%d,\"animForced\":%s}\n",
+         ok ? "true" : "false",
+         loading_uia_ok ? "true" : "false",
+         toast_ok ? "true" : "false",
+         non_uniform1, non_uniform2, diff_px,
+         g_anim_forced ? "true" : "false");
+  return ok;
+}
+
 int main(int argc, char** argv) {
   if (argc < 2) {
     fprintf(stderr, "usage: %s <path-to-zan_invar_shell.dll> [--expect-clear-fail|--sidebar-corners [shots dir]]\n", argv[0]);
@@ -727,6 +942,14 @@ int main(int argc, char** argv) {
     SetProcessDPIAware();
     if (argc >= 4 && (CreateDirectoryA(argv[3], NULL) || GetLastError() == ERROR_ALREADY_EXISTS)) {
       g_shots_dir = argv[3];
+    }
+  } else if (!expect_clear_fail) {
+    BOOL anim_was_on = TRUE;
+    if (SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, &anim_was_on, 0) && !anim_was_on) {
+      if (SystemParametersInfoW(SPI_SETCLIENTAREAANIMATION, 0, (PVOID)(uintptr_t)TRUE, 0)) {
+        g_anim_forced = 1;
+        atexit(restore_client_area_animation);
+      }
     }
   }
 
@@ -957,15 +1180,18 @@ int main(int argc, char** argv) {
 
   int reopen_cloak_ok = check_overlay_reopen_cloak(
       host_ov, child_ov, sid_ov, fn_push, fn_tick, uia);
-  if (uia) {
-    uia->lpVtbl->Release(uia);
-  }
   if (!reopen_cloak_ok) {
+    if (uia) {
+      uia->lpVtbl->Release(uia);
+    }
     fprintf(stderr, "FAIL: overlay warm-reopen DWMWA_CLOAK + synchronous tick check failed\n");
     return 1;
   }
 
   if (!check_page_menu(host_side, &vt, fn_attach, fn_view, fn_push, fn_detach)) {
+    if (uia) {
+      uia->lpVtbl->Release(uia);
+    }
     fprintf(stderr, "FAIL: page menu focus/capture or command (measured=%d, activations=%d, target=%d)\n",
             g_menu_measured, g_menu_activations, g_menu_target);
     return 1;
@@ -977,6 +1203,9 @@ int main(int argc, char** argv) {
   fn_detach(sid_side);
   pump_ms(80);
   if (!IsWindow(child_ov)) {
+    if (uia) {
+      uia->lpVtbl->Release(uia);
+    }
     fprintf(stderr, "FAIL: detaching sidebar destroyed overlay child HWND\n");
     return 1;
   }
@@ -987,6 +1216,12 @@ int main(int argc, char** argv) {
   pump_ms(80);
   DestroyWindow(host_side);
   DestroyWindow(host_ov);
+
+  int spinner_recovery_ok = check_spinner_recovery_after_hidden_detach(
+      wc.lpszClassName, &vt, fn_attach, fn_view, fn_push, fn_detach, uia);
+  if (uia) {
+    uia->lpVtbl->Release(uia);
+  }
   CoUninitialize();
 
   const char kExpectedExact[] = "{\"url\":\"\xE4\xBD\xA0\xE5\xA5\xBDWin\"}";
@@ -1000,15 +1235,17 @@ int main(int argc, char** argv) {
            (strcmp(g_last_nav, kExpectedExact) == 0) &&
            uia_side_ok &&
            uia_ov_invoke_ok &&
-           reopen_cloak_ok;
+           reopen_cloak_ok &&
+           spinner_recovery_ok;
 
-  printf("{\"ok\":%s,\"dragW240\":%.1f,\"dragW320\":%.1f,\"tabsReadyOk\":%s,\"navReadyOk\":%s,\"activateCount\":%d,\"navCount\":%d,\"closeCount\":%d,\"lastNav\":%s,\"pureMsgLoop\":true,\"uiaSideOk\":%s,\"uiaOverlayInvokeOk\":%s,\"reopenCloakOk\":%s}\n",
+  printf("{\"ok\":%s,\"dragW240\":%.1f,\"dragW320\":%.1f,\"tabsReadyOk\":%s,\"navReadyOk\":%s,\"activateCount\":%d,\"navCount\":%d,\"closeCount\":%d,\"lastNav\":%s,\"pureMsgLoop\":true,\"uiaSideOk\":%s,\"uiaOverlayInvokeOk\":%s,\"reopenCloakOk\":%s,\"spinnerRecoveryOk\":%s}\n",
          ok ? "true" : "false", drag_w240, drag_w320,
          tabs_ready_ok ? "true" : "false", nav_ready_ok ? "true" : "false",
          g_activate_count, g_nav_count, g_close_count,
          g_last_nav[0] ? g_last_nav : "null",
          uia_side_ok ? "true" : "false",
          uia_ov_invoke_ok ? "true" : "false",
-         reopen_cloak_ok ? "true" : "false");
+         reopen_cloak_ok ? "true" : "false",
+         spinner_recovery_ok ? "true" : "false");
   return ok ? 0 : 1;
 }
