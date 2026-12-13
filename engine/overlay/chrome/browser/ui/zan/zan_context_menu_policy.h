@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <array>
 #include <cstddef>
+#include <cstdint>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -289,6 +290,37 @@ inline bool PageMenuHookTakesKey(bool modifier_key, bool chord, bool enter) {
   return !modifier_key && (!chord || enter);
 }
 
+enum class PageMenuOutsideMouseAction {
+  kPassThrough,
+  kCancelAndEat,
+  kCancelAndPassThrough,
+};
+
+// Action for a Win32 WH_MOUSE message while the pointer is outside every open
+// level's card. Right-button presses cancel and pass through so Chromium opens
+// a new context menu at the new click point; all other presses and wheels
+// cancel and are eaten so dismissing the menu never clicks through to the page.
+inline PageMenuOutsideMouseAction PageMenuOutsideMouseActionForMsg(
+    uint32_t msg) {
+  switch (msg) {
+    case 0x0204:  // WM_RBUTTONDOWN
+    case 0x0206:  // WM_RBUTTONDBLCLK
+    case 0x00A4:  // WM_NCRBUTTONDOWN
+    case 0x00A6:  // WM_NCRBUTTONDBLCLK
+      return PageMenuOutsideMouseAction::kCancelAndPassThrough;
+    case 0x0201:  // WM_LBUTTONDOWN
+    case 0x0207:  // WM_MBUTTONDOWN
+    case 0x020B:  // WM_XBUTTONDOWN
+    case 0x00A1:  // WM_NCLBUTTONDOWN
+    case 0x00A7:  // WM_NCMBUTTONDOWN
+    case 0x020A:  // WM_MOUSEWHEEL
+    case 0x020E:  // WM_MOUSEHWHEEL
+      return PageMenuOutsideMouseAction::kCancelAndEat;
+    default:
+      return PageMenuOutsideMouseAction::kPassThrough;
+  }
+}
+
 // Whether a deferred activation still names the item that was chosen: the
 // model may have changed between the choice and ActivatedAt().
 template <typename Model>
@@ -325,6 +357,24 @@ struct PageMenuRect {
   double w = 0;
   double h = 0;
 };
+
+// The visible card inside a level's window (excluding the transparent shadow
+// pad around all four edges). Width and height clamp to >= 0 for tiny windows.
+inline PageMenuRect PageMenuCardRectInScreen(const PageMenuRect& window_bounds) {
+  const double w = std::max(0.0, window_bounds.w - 2.0 * kPageMenuShadowPad);
+  const double h = std::max(0.0, window_bounds.h - 2.0 * kPageMenuShadowPad);
+  return {window_bounds.x + kPageMenuShadowPad,
+          window_bounds.y + kPageMenuShadowPad, w, h};
+}
+
+// Half-open [x, x + w) x [y, y + h), matching gfx::Rect::Contains(gfx::Point).
+inline bool PageMenuPointInCard(const PageMenuRect& window_bounds,
+                                double px,
+                                double py) {
+  const PageMenuRect card = PageMenuCardRectInScreen(window_bounds);
+  return card.w > 0.0 && card.h > 0.0 && px >= card.x &&
+         px < card.x + card.w && py >= card.y && py < card.y + card.h;
+}
 
 // page_menu_place: right of / below `anchor`, flipped to end at `flip_x`
 // (the anchor itself when absent) / above when it would cross the work area's

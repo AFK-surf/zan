@@ -778,10 +778,13 @@ void ZanContextMenuWidget::WebContentsDestroyed() {
 }
 
 bool ZanContextMenuWidget::PointerOutside() const {
-  // The windows' clear shadow room counts as inside.
+  // Exclude the transparent shadow padding around each level's card.
   const gfx::Point p = display::Screen::Get()->GetCursorScreenPoint();
   return std::none_of(levels_.begin(), levels_.end(), [&](const auto& lv) {
-    return lv->widget && lv->widget->GetWindowBoundsInScreen().Contains(p);
+    return lv->widget &&
+           PageMenuPointInCard(ToPageRect(lv->widget->GetWindowBoundsInScreen()),
+                               static_cast<double>(p.x()),
+                               static_cast<double>(p.y()));
   });
 }
 
@@ -808,13 +811,15 @@ void ZanContextMenuWidget::HandleKey(PageMenuKey key, int event_flags) {
 namespace {
 
 // Thread-local hooks of the open page menu, as the native MenuController owns
-// input without activation: keys go to the menu; a press or wheel outside its
-// windows closes it and is eaten, its button-up too.
+// input without activation: keys go to the menu; a non-right press or wheel
+// outside its cards closes it and is eaten (its button-up too), while a right
+// press outside closes it and passes through so a new menu can open at once.
 struct MenuInputHooks {
   base::WeakPtr<ZanContextMenuWidget> menu;
   HHOOK keyboard = nullptr;
   HHOOK mouse = nullptr;
   UINT eat_up = 0;
+  bool cancel_posted = false;
 };
 
 MenuInputHooks& Hooks() {
@@ -895,7 +900,7 @@ LRESULT CALLBACK MenuKeyboardHook(int code, WPARAM vk, LPARAM lparam) {
   MenuInputHooks& h = Hooks();
   // Chords other than modifier+Enter pass (Shift+Tab, Ctrl+L, Alt+Tab), as in
   // Pion.
-  if (code != HC_ACTION || !h.menu || !h.menu->IsOpen() ||
+  if (code != HC_ACTION || !h.menu || !h.menu->IsOpen() || h.cancel_posted ||
       !PageMenuHookTakesKey(IsModifierKey(vk), HeldEventFlags() != 0,
                             vk == VK_RETURN)) {
     return ::CallNextHookEx(nullptr, code, vk, lparam);
@@ -924,13 +929,22 @@ LRESULT CALLBACK MenuMouseHook(int code, WPARAM wparam, LPARAM lparam) {
       return 1;
     }
   }
-  const bool press = ButtonUpFor(msg) != 0 || msg == WM_MOUSEWHEEL ||
-                     msg == WM_MOUSEHWHEEL;
-  if (code == HC_ACTION && press && h.menu && h.menu->IsOpen() &&
+  if (code == HC_ACTION && h.menu && h.menu->IsOpen() && !h.cancel_posted &&
       h.menu->PointerOutside()) {
-    h.eat_up = ButtonUpFor(msg);
-    PostToMenu(base::BindOnce([](ZanContextMenuWidget* m) { m->Cancel(); }));
-    return 1;
+    switch (PageMenuOutsideMouseActionForMsg(msg)) {
+      case PageMenuOutsideMouseAction::kCancelAndEat:
+        h.eat_up = ButtonUpFor(msg);
+        h.cancel_posted = true;
+        PostToMenu(base::BindOnce([](ZanContextMenuWidget* m) { m->Cancel(); }));
+        return 1;
+      case PageMenuOutsideMouseAction::kCancelAndPassThrough:
+        h.eat_up = 0;
+        h.cancel_posted = true;
+        PostToMenu(base::BindOnce([](ZanContextMenuWidget* m) { m->Cancel(); }));
+        break;
+      case PageMenuOutsideMouseAction::kPassThrough:
+        break;
+    }
   }
   return ::CallNextHookEx(nullptr, code, wparam, lparam);
 }
@@ -943,6 +957,7 @@ void ZanContextMenuWidget::StartWatchingInput() {
   MenuInputHooks& h = Hooks();
   h.menu = weak_factory_.GetWeakPtr();
   h.eat_up = 0;
+  h.cancel_posted = false;
   const DWORD thread = ::GetCurrentThreadId();
   if (!h.keyboard) {
     h.keyboard = ::SetWindowsHookExW(WH_KEYBOARD, &MenuKeyboardHook, nullptr,
@@ -959,6 +974,7 @@ void ZanContextMenuWidget::StopWatchingInput() {
   MenuInputHooks& h = Hooks();
   if (!h.menu || h.menu.get() == this) {
     h.menu = nullptr;
+    h.cancel_posted = false;
     UnhookIfIdle();
   }
 #endif
