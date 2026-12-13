@@ -1,9 +1,12 @@
 ///| Peek's side buttons (Zen Glance's side container): Close, Open as Tab and Split View as 32pt circles in a column
-///| 12pt in and 12pt apart, their 16pt glyphs in the system accent on #1C1C1C (#E2E2E2 dark) with 4% of the accent
-///| mixed in, under a soft 12pt glow (`0 0 12px 1px`, 7% black). Hovered #292929 (#CCCCCC) and 2% bigger, pressed 2%
-///| smaller, its fill easing over 50ms; a disabled glyph at half opacity. Esc in a focused field turns Close into a
-///| red pill whose "Confirm" label slides out (CSS `ease` over 200ms: 8pt of gap and min(label, 64pt) of words, both
-///| times the progress). Display only: the host's native buttons laid over these take the pointer, the keyboard and
+///| 12pt in and 12pt apart. Neutral discs that sit on Peek's dimmed backdrop the way macOS floating controls do: a
+///| white disc with a 6% hairline and a short 1pt-down shadow on a light frame, a graphite one (#323235, a 9% white
+///| hairline) on a dark frame, their 16pt glyphs in a neutral ink (#2E2E30 / #ECECEF; the system accent is kept for
+///| the keyboard focus ring alone). Hovered a shade deeper (#F2F2F4 / #3E3E42) and 2% bigger, pressed deeper still
+///| (#E6E6EA / #4A4A4F) and 2% smaller, the fill easing over 120ms; a disabled glyph at 40% with no hover or press
+///| look. Esc in a focused field turns Close into a red pill (#DC3545, deeper hovered and pressed) whose white
+///| "Confirm" label slides out (CSS `ease` over 200ms: 8pt of gap and min(label, 64pt) of words, both times the
+///| progress). Display only: the host's native buttons laid over these take the pointer, the keyboard and
 ///| accessibility and push what each one is doing here, the pill's gap and label width included, so what is drawn
 ///| and what is pressed are always as wide, and where the first button is and how far apart they are (fewer, closer
 ///| together, in a low window), so they are drawn where they are pressed.
@@ -23,9 +26,22 @@ pub let PEEK_OFF : Int = 8
 pub let PEEK_RAIL_BUTTON : Double = 32.0
 pub let PEEK_RAIL_PAD : Double = 12.0
 pub let PEEK_RAIL_GAP : Double = 12.0
-///| Room round the rail for its glow (sigma 6 plus 1pt of spread clears 2.5 sigma past the 12pt padding).
+///| Room round the rail for its shadow (the padding plus this clears 2.5 sigma and the 1pt drop of the dark one).
 pub let PEEK_RAIL_ROOM : Double = 4.0
 pub let PEEK_CONFIRM_RED : Int64 = 0xDC3545FFL
+///| The Confirm pill hovered and pressed: the same red, deeper (white words on it only gain contrast).
+pub let PEEK_CONFIRM_RED_HOVER : Int64 = 0xC82D3CFFL
+pub let PEEK_CONFIRM_RED_PRESS : Int64 = 0xB52634FFL
+///| The discs at rest, hovered and pressed, and their glyphs' ink, on a light frame and on a dark one (the host's
+///| stock buttons, drawn till the first frame of these and after a lost surface, take the rest fill and the ink).
+pub let PEEK_RAIL_LIGHT : Int64 = 0xFFFFFFFFL
+pub let PEEK_RAIL_LIGHT_HOVER : Int64 = 0xF2F2F4FFL
+pub let PEEK_RAIL_LIGHT_PRESS : Int64 = 0xE6E6EAFFL
+pub let PEEK_RAIL_LIGHT_INK : Int64 = 0x2E2E30FFL
+pub let PEEK_RAIL_DARK : Int64 = 0x323235FFL
+pub let PEEK_RAIL_DARK_HOVER : Int64 = 0x3E3E42FFL
+pub let PEEK_RAIL_DARK_PRESS : Int64 = 0x4A4A4FFFL
+pub let PEEK_RAIL_DARK_INK : Int64 = 0xECECEFFFL
 
 #derive(Eq)
 pub struct PeekRailState {
@@ -73,17 +89,37 @@ fn peek_flag(flags : Int, bit : Int) -> Bool {
   (flags & bit) != 0
 }
 
-///| The fill of a button with `flags`.
+///| The fill of a button with `flags`: neutral, a shade deeper hovered and deeper still pressed (a disabled one
+///| neither), red while it is the Confirm pill.
 pub fn peek_rail_fill(s : PeekRailState, flags : Int, confirm : Bool) -> Int64 {
+  let live = !peek_flag(flags, PEEK_OFF)
+  let press = live && peek_flag(flags, PEEK_PRESS)
+  let hover = live && peek_flag(flags, PEEK_HOVER)
   if confirm {
-    return PEEK_CONFIRM_RED
-  }
-  let on = !peek_flag(flags, PEEK_OFF) && (peek_flag(flags, PEEK_HOVER) || peek_flag(flags, PEEK_PRESS))
-  if on {
-    if s.dark { 0xCCCCCCFFL } else { 0x292929FFL }
+    if press { PEEK_CONFIRM_RED_PRESS } else if hover { PEEK_CONFIRM_RED_HOVER } else { PEEK_CONFIRM_RED }
+  } else if s.dark {
+    if press { PEEK_RAIL_DARK_PRESS } else if hover { PEEK_RAIL_DARK_HOVER } else { PEEK_RAIL_DARK }
   } else {
-    shell_mix(if s.dark { 0xE2E2E2FFL } else { 0x1C1C1CFFL }, s.accent | 0xFFL, 0.04)
+    if press { PEEK_RAIL_LIGHT_PRESS } else if hover { PEEK_RAIL_LIGHT_HOVER } else { PEEK_RAIL_LIGHT }
   }
+}
+
+///| The hairline round a disc (none on the red pill), or the host's keyboard focus ring in the accent in its place.
+pub fn peek_rail_edge(s : PeekRailState, flags : Int, confirm : Bool) -> (Double, Int64) {
+  if peek_flag(flags, PEEK_FOCUS) {
+    peek_rail_ring(s, flags)
+  } else if confirm {
+    (0.0, 0L)
+  } else if s.dark {
+    (1.0, 0xFFFFFF17L)
+  } else {
+    (1.0, 0x0000000FL)
+  }
+}
+
+///| The shadow under the discs (sigma, drop, colour): short and soft on a light frame, deeper on a dark one.
+pub fn peek_rail_shadow(s : PeekRailState) -> (Double, Double, Int64) {
+  if s.dark { (4.0, 1.0, 0x00000059L) } else { (3.0, 1.0, 0x00000024L) }
 }
 
 ///| The scale a button with `flags` is drawn at.
@@ -115,9 +151,10 @@ pub fn peek_rail_word_size(s : PeekRailState, measured : Double) -> Double {
   }
 }
 
-fn peek_ink(s : PeekRailState, flags : Int, confirm : Bool) -> Int64 {
-  let ink = if confirm { 0xFFFFFFFFL } else { s.accent | 0xFFL }
-  if peek_flag(flags, PEEK_OFF) { lg::alpha(ink, 0.5) } else { ink }
+///| The ink of a glyph (and of the Confirm words): neutral on the discs, white on the red pill, at 40% disabled.
+pub fn peek_rail_ink(s : PeekRailState, flags : Int, confirm : Bool) -> Int64 {
+  let ink = if confirm { 0xFFFFFFFFL } else if s.dark { PEEK_RAIL_DARK_INK } else { PEEK_RAIL_LIGHT_INK }
+  if peek_flag(flags, PEEK_OFF) { lg::alpha(ink, 0.4) } else { ink }
 }
 
 fn peek_line(pts : Array[Double], scale : Double) -> (Array[Double], Bool) {
@@ -181,20 +218,20 @@ fn build_peek_rail_button(
     .points(view::Live::Is(false))
     .laid_nowhere(view::Live::By(fn() { index >= state.get().shown }))
     .ground(view::Live::By(fn() { shell_mix(fill_from.v, fill_to.v, fill_way.shown(b)) }))
-    .edge(view::Live::By(fn() { peek_rail_ring(state.get(), flags()) }))
-    .shadow(view::Live::Is((6.0, 0.0, 0x00000012L)))
+    .edge(view::Live::By(fn() { peek_rail_edge(state.get(), flags(), confirm()) }))
+    .shadow(view::Live::By(fn() { peek_rail_shadow(state.get()) }))
     .shadow_outside(view::Live::Is(true))
-    // Zen's `background 0.05s ease`: from what shows now to the new fill.
+    // From what shows now to the new fill, over 120ms of CSS `ease` (none under reduced motion: Way::go's).
     b.reacts(fn() { peek_rail_fill(state.get(), flags(), confirm()) }, fn(to : Int64) -> Unit {
       // (the first fill is shown at once)
       fill_from.v = if fill_set.v { shell_mix(fill_from.v, fill_to.v, fill_way.shown(b)) } else { to }
       fill_to.v = to
       fill_set.v = true
       fill_way.put(0.0)
-      fill_way.go(b, 1.0, shell_spec(50.0, ease=shell_ease()))
+      fill_way.go(b, 1.0, shell_spec(120.0, ease=shell_ease()))
     }, at_start=true)
     b.reacts(fn() { peek_rail_scale(flags()) }, fn(to : Double) -> Unit {
-      size_way.go(b, to, shell_spec(50.0, ease=shell_ease()))
+      size_way.go(b, to, shell_spec(120.0, ease=shell_ease()))
     }, at_start=true)
     let _ = b.scale(view::Live::By(fn() {
       if ui::reduced_motion() { 1.0 } else { size_way.shown(b) }
@@ -206,7 +243,7 @@ fn build_peek_rail_button(
       .shrink(view::Live::Is(0.0))
       .points(view::Live::Is(false))
       .shapes(view::Live::Is(peek_rail_glyph(glyph, 16.0, 0x01010100L)))
-      .tint(view::Live::By(fn() { peek_ink(state.get(), flags(), confirm()) }))
+      .tint(view::Live::By(fn() { peek_rail_ink(state.get(), flags(), confirm()) }))
     })
     if index == 0 {
       let _ = b.box(fn(lw : view::View) -> Unit {
@@ -230,7 +267,7 @@ fn build_peek_rail_button(
             size={12.0}
             weight={500}
             lines={1}
-            color_by=>{peek_ink(state.get(), flags(), confirm())}
+            color_by=>{peek_rail_ink(state.get(), flags(), confirm())}
             text_by=>{state.get().label}
           />
           .allow_ellipsis(view::Live::Is(false))

@@ -22,7 +22,7 @@ fn peek_rail_case(state : signals::Signal[PeekRailState]) -> ui::Tester {
   ui::Tester::tree(fn(r : view::View) -> Unit { build_peek_rail(r, state) }, w=136.0, h=152.0, theme=lg::ui_theme)
 }
 
-test "Peek side buttons: Zen's 32pt circles 12pt in and 12pt apart, in either corner, with Zen's fills and glyph ink" {
+test "Peek side buttons: 32pt circles 12pt in and 12pt apart, white discs on a light frame and graphite on a dark one" {
   test_state::isolated(fn() {
     let state = signals::signal(PeekRailState::empty())
     let t = peek_rail_case(state)
@@ -36,56 +36,85 @@ test "Peek side buttons: Zen's 32pt circles 12pt in and 12pt apart, in either co
       if c.0 != 16.0 || c.1 != 16.0 + i.to_double() * 44.0 || c.2 != 32.0 {
         panic("circle \{i} at \{c.0},\{c.1} \{c.2}pt: Zen puts it 12pt into the rail, at 16,\{16 + i * 44} 32pt")
       }
-      if c.4 != shell_mix(0x1C1C1CFFL, 0x0A84FFFFL, 0.04) {
-        panic("light fill is #1C1C1C with 4% accent")
+      if c.4 != PEEK_RAIL_LIGHT {
+        panic("light frame: a white disc, got \{c.4}")
       }
     }
     t.assert_shadow_clip(sigma=2.5, include_viewport=true, label="peek rail light")
+    let light_faults = t.contrast_faults()
+    if light_faults.length() != 0 {
+      panic("light glyphs read on their discs: " + light_faults.join(" | "))
+    }
     // Dark; and the pill only grows right, the circles never move.
     state.set({ ..state.get(), dark: true })
-    t.frames(6, ms=16.0)  // the fill eases over 50ms
+    t.frames(10, ms=16.0)  // the fill eases over 120ms
     for c in peek_circles(t) {
       if c.0 != 16.0 {
         panic("circles stay 12pt into the rail, got x=\{c.0}")
       }
-      if c.4 != shell_mix(0xE2E2E2FFL, 0x0A84FFFFL, 0.04) {
-        panic("dark fill is #E2E2E2 with 4% accent")
+      if c.4 != PEEK_RAIL_DARK {
+        panic("dark frame: a graphite disc, got \{c.4}")
       }
+    }
+    t.assert_shadow_clip(sigma=2.5, include_viewport=true, label="peek rail dark")
+    let dark_faults = t.contrast_faults()
+    if dark_faults.length() != 0 {
+      panic("dark glyphs read on their discs: " + dark_faults.join(" | "))
+    }
+    // The glyphs are neutral, never the accent (kept for the focus ring), and read well past WCAG's 4.5 on either.
+    let light = PeekRailState::empty()
+    let dark = { ..light, dark: true }
+    if peek_rail_ink(light, 0, false) != PEEK_RAIL_LIGHT_INK || peek_rail_ink(dark, 0, false) != PEEK_RAIL_DARK_INK ||
+      peek_rail_ink(dark, 0, true) != 0xFFFFFFFFL {
+      panic("neutral ink on the discs, white on the pill")
     }
     t.dispose()
   })
 }
 
-test "Peek side buttons follow the host's states: hover and press fills and scales, disabled half-ink, focus ring" {
+test "Peek side buttons follow the host's states: hover and press fills and scales, disabled faint ink, focus ring" {
   test_state::isolated(fn() {
     if peek_rail_scale(PEEK_HOVER) != 1.02 || peek_rail_scale(PEEK_PRESS | PEEK_HOVER) != 0.98 ||
       peek_rail_scale(PEEK_HOVER | PEEK_OFF) != 1.0 || peek_rail_scale(0) != 1.0 {
-      panic("Zen scales: hover 1.02, pressed 0.98, disabled 1")
+      panic("scales: hover 1.02, pressed 0.98, disabled 1")
     }
     let s = PeekRailState::empty()
-    if peek_rail_fill(s, PEEK_HOVER, false) != 0x292929FFL ||
-      peek_rail_fill({ ..s, dark: true }, PEEK_PRESS, false) != 0xCCCCCCFFL ||
-      peek_rail_fill(s, PEEK_HOVER | PEEK_OFF, false) != shell_mix(0x1C1C1CFFL, 0x0A84FFFFL, 0.04) ||
-      peek_rail_fill(s, PEEK_HOVER, true) != PEEK_CONFIRM_RED {
-      panic("Zen fills: hover #292929 / #CCCCCC, none when disabled, red while confirming")
+    let d = { ..s, dark: true }
+    if peek_rail_fill(s, PEEK_HOVER, false) != PEEK_RAIL_LIGHT_HOVER ||
+      peek_rail_fill(s, PEEK_PRESS | PEEK_HOVER, false) != PEEK_RAIL_LIGHT_PRESS ||
+      peek_rail_fill(d, PEEK_HOVER, false) != PEEK_RAIL_DARK_HOVER ||
+      peek_rail_fill(d, PEEK_PRESS, false) != PEEK_RAIL_DARK_PRESS ||
+      peek_rail_fill(s, PEEK_HOVER | PEEK_OFF, false) != PEEK_RAIL_LIGHT ||
+      peek_rail_fill(d, PEEK_PRESS | PEEK_OFF, false) != PEEK_RAIL_DARK ||
+      peek_rail_fill(s, 0, true) != PEEK_CONFIRM_RED || peek_rail_fill(d, PEEK_HOVER, true) != PEEK_CONFIRM_RED_HOVER ||
+      peek_rail_fill(s, PEEK_PRESS, true) != PEEK_CONFIRM_RED_PRESS {
+      panic("fills: a shade deeper hovered, deeper pressed, neither when disabled, red (deeper) while confirming")
+    }
+    if peek_rail_ink(s, PEEK_OFF, false) != lg::alpha(PEEK_RAIL_LIGHT_INK, 0.4) {
+      panic("a disabled glyph at 40%")
+    }
+    // A hairline round each disc, the focus ring in its place, none on the red pill.
+    if peek_rail_edge(s, 0, false) != (1.0, 0x0000000FL) || peek_rail_edge(d, 0, false) != (1.0, 0xFFFFFF17L) ||
+      peek_rail_edge(s, PEEK_FOCUS, false) != (2.0, 0x0A84FFFFL) || peek_rail_edge(s, 0, true) != (0.0, 0L) {
+      panic("hairline edges, the accent ring when focused, none on the pill")
     }
     let state = signals::signal({ ..s, expand: PEEK_HOVER, split: PEEK_OFF, close: PEEK_FOCUS })
     let t = peek_rail_case(state)
     t.draw()
-    t.frames(6, ms=16.0)
+    t.frames(10, ms=16.0)
     let circles = peek_circles(t)
-    if circles[1].4 != 0x292929FFL {
-      panic("hovered Open as Tab fills #292929, got \{circles[1].4} of \{circles.length()} at \{circles[1].1}")
+    if circles[1].4 != PEEK_RAIL_LIGHT_HOVER {
+      panic("hovered Open as Tab fills #F2F2F4, got \{circles[1].4} of \{circles.length()} at \{circles[1].1}")
     }
-    // Zen's 50ms fill ease: part way after one frame, there after a few.
+    // The 120ms fill ease: part way after one frame, there after a few.
     state.set({ ..state.get(), split: PEEK_HOVER })
     t.frames(1, ms=16.0)
     let mid = peek_circles(t)[2].4
-    if mid == 0x292929FFL || mid == shell_mix(0x1C1C1CFFL, 0x0A84FFFFL, 0.04) {
+    if mid == PEEK_RAIL_LIGHT_HOVER || mid == PEEK_RAIL_LIGHT {
       panic("the fill eases, not jumps")
     }
-    t.frames(6, ms=16.0)
-    if peek_circles(t)[2].4 != 0x292929FFL {
+    t.frames(10, ms=16.0)
+    if peek_circles(t)[2].4 != PEEK_RAIL_LIGHT_HOVER {
       panic("and arrives at the hover fill")
     }
     if peek_rail_ring(s, PEEK_FOCUS) != (2.0, 0x0A84FFFFL) || peek_rail_ring(s, PEEK_HOVER) != (0.0, 0L) {
@@ -102,13 +131,13 @@ test "Peek's Confirm pill is exactly as wide as the host lays it out (gap and wo
     t.draw()
     // Half way: 8 x 0.5 of gap, min(words, 64 x 0.5) of words.
     state.set({ ..state.get(), confirming: true, pill_gap: 4.0, pill_label: 32.0 })
-    t.frames(6, ms=16.0)
+    t.frames(10, ms=16.0)
     let half = peek_circles(t)[0]
     if half.2 != 32.0 + 4.0 + 32.0 || half.4 != PEEK_CONFIRM_RED {
       panic("half-way pill: red, 68pt as the host laid it out, got \{half.2}pt")
     }
     state.set({ ..state.get(), pill_gap: 8.0, pill_label: 50.0 })
-    t.frames(6, ms=16.0)
+    t.frames(10, ms=16.0)
     if peek_circles(t)[0].2 != 32.0 + 8.0 + 50.0 {
       panic("open pill: 90pt as laid out")
     }
@@ -116,8 +145,19 @@ test "Peek's Confirm pill is exactly as wide as the host lays it out (gap and wo
       Some(_) => ()
       None => panic("the Confirm label shows once out")
     }
+    // White words on the red pill read, on a light frame and a dark one, hovered too.
+    for dark in [false, true] {
+      state.set({ ..state.get(), dark, close: if dark { PEEK_HOVER } else { 0 } })
+      t.frames(10, ms=16.0)
+      let faults = t.contrast_faults()
+      if faults.length() != 0 {
+        panic("Confirm reads on its pill (dark \{dark}): " + faults.join(" | "))
+      }
+    }
+    state.set({ ..state.get(), dark: false, close: 0 })
+    t.frames(10, ms=16.0)
     state.set({ ..state.get(), confirming: false, pill_gap: 0.0, pill_label: 0.0 })
-    t.frames(6, ms=16.0)
+    t.frames(10, ms=16.0)
     if peek_circles(t)[0].2 != 32.0 {
       panic("back to a 32pt circle once the confirmation lapses")
     }
@@ -171,7 +211,7 @@ test "Peek's Confirm words show whole in a narrow surface (107pt), however the h
     // As measured; and the host's own font narrower than ours by 2pt: ours drawn no wider than what it laid out.
     for words in [label, label - 2.0] {
       state.set({ ..state.get(), confirming: true, pill_gap: 8.0, pill_label: words, pill_words: words })
-      t.frames(6, ms=16.0)
+      t.frames(10, ms=16.0)
       let pill = peek_circles(t)[0]
       if pill.2 != 32.0 + 8.0 + words || pill.0 + pill.2 > 107.0 {
         panic("pill \{pill.2}pt wide at \{pill.0}: as laid out and inside the 107pt surface")
