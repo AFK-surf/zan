@@ -231,7 +231,10 @@ fn build_batch_menu_body(
       fw,
       fn() { "Move to Folder" },
       fn() { shell_ui::ICON_FOLDER },
-      fn() { store.context_menu_folders_open.set(!store.context_menu_folders_open.untracked()) },
+      fn() {
+        store.context_menu_spaces_open.set(false)
+        store.context_menu_folders_open.set(!store.context_menu_folders_open.untracked())
+      },
       trailing_by=Some(fn() { if store.context_menu_folders_open.get() { "▾" } else { "▸" } }),
     )
     fw.show(fn() { store.context_menu_folders_open.get() }, at_once=true, fn(sub : view::View) -> Unit {
@@ -294,6 +297,72 @@ fn build_batch_menu_body(
     },
   )
 
+  // Two tabs side by side, shown as Zen shows them, and a move to another Space of this Profile: a host
+  // with tabBatchV2 only, the whole selection in one call. An older host is never asked to do either tab by tab (a
+  // split it would build around the tab shown, a move it would leave half done or the window on a Space without its
+  // page), so there the rows are not offered.
+  let send_v2 = fn(op : String, to_space : Option[String]) {
+    run(fn(_) {
+      match parse_batch_target(signals::untracked(target_id_by)) {
+        Some(bt) => (store.invoke)("batchTabs", json_batch_tabs(op, bt, None, to_space=to_space))
+        None => ()
+      }
+    })
+  }
+  bm.show(fn() {
+    let l = tabs()
+    store.snapshot.get().tab_batch_v2 && l.length() == 2 && !l[0].in_split && !l[1].in_split &&
+      l[0].pinned == l[1].pinned && l[0].folder_id == l[1].folder_id
+  }, at_once=true, fn(sw : view::View) -> Unit {
+    sidebar_ctx_row(sw, fn() { "Open Side by Side" }, fn() { shell_ui::ICON_SPLIT }, fn() { send_v2("split", None) })
+  })
+  // The other Spaces of this Profile, as the snapshot tells them now (followed: one added or removed while the menu is
+  // open comes or goes at once; read from the snapshot alone, so a Space gone is never asked of the store again).
+  let other_spaces = fn() -> Array[(String, String)] {
+    let snap = store.snapshot.get()
+    let here = zan_effective_space_id(snap)
+    let out : Array[(String, String)] = []
+    for sp in snap.spaces {
+      if sp.id != here && (sp.profile_id == "" || sp.profile_id == snap.active_profile_id) { out.push((sp.id, sp.name)) }
+    }
+    out
+  }
+  // (a split goes whole or not at all: the row waits until both halves are selected)
+  let splits_whole = fn() -> Bool {
+    let l = tabs()
+    let ids : Map[Int, Bool] = Map::new()
+    for t in l { ids.set(t.id, true) }
+    for t in l {
+      if t.split_id != "" {
+        for o in store.snapshot.get().tabs {
+          if o.id != t.id && o.split_id == t.split_id && !ids.contains(o.id) { return false }
+        }
+      }
+    }
+    true
+  }
+  bm.show(fn() {
+    store.snapshot.get().tab_batch_v2 && !store.is_off_the_record.get() && other_spaces().length() > 0 && splits_whole()
+  }, at_once=true, fn(mw : view::View) -> Unit {
+    let _ = mw.gap(view::Live::Is(1.0))
+    sidebar_ctx_row(
+      mw,
+      fn() { "Move to Space" },
+      fn() { shell_ui::ICON_LAYERS },
+      fn() {
+        store.context_menu_folders_open.set(false)
+        store.context_menu_spaces_open.set(!store.context_menu_spaces_open.untracked())
+      },
+      trailing_by=Some(fn() { if store.context_menu_spaces_open.get() { "▾" } else { "▸" } }),
+    )
+    mw.show(fn() { store.context_menu_spaces_open.get() }, at_once=true, fn(sub : view::View) -> Unit {
+      let _ = sub
+      .gap(view::Live::Is(1.0))
+      .padding(view::Live::Is((12.0, 2.0, 0.0, 2.0)))
+      build_space_pick_list(sub, other_spaces, fn(sid) { send_v2("space", Some(sid)) })
+    })
+  })
+
   sidebar_ctx_divider(bm)
 
   // Group 2: how they sound, and their addresses
@@ -349,7 +418,7 @@ fn build_batch_menu_body(
 }
 
 ///| A whole batch for a host that runs one (`batchTabs`): the op, every id as selected, and where it was selected.
-fn json_batch_tabs(op : String, bt : BatchTarget, folder : Option[String]) -> String {
+fn json_batch_tabs(op : String, bt : BatchTarget, folder : Option[String], to_space~ : Option[String] = None) -> String {
   let obj : collections::OrderedMap[String, codec::Json] = collections::OrderedMap::new()
   obj.set("op", codec::Json::string(op))
   let ids : Array[codec::Json] = []
@@ -362,5 +431,59 @@ fn json_batch_tabs(op : String, bt : BatchTarget, folder : Option[String]) -> St
     Some(f) => obj.set("folderId", codec::Json::string(f))
     None => ()
   }
+  match to_space {
+    Some(sp) => obj.set("toSpace", codec::Json::string(sp))
+    None => ()
+  }
   codec::Json::object(obj).stringify()
+}
+
+///| The other Spaces as rows of a menu (a short list that scrolls past five, as the folders'): pressing one hands its
+///| id to `pick`. `spaces_by` gives (id, name), followed.
+fn build_space_pick_list(sub : view::View, spaces_by : () -> Array[(String, String)], pick : (String) -> Unit) -> Unit {
+  let ids_by = fn() -> Array[String] {
+    let out : Array[String] = []
+    for sp in spaces_by() { out.push(sp.0) }
+    out
+  }
+  let name_of = fn(sid : String) -> String {
+    for sp in spaces_by() {
+      if sp.0 == sid { return sp.1 }
+    }
+    ""
+  }
+  let sub_scroll = view::Scroll::new()
+  let list_h = fn() -> Double {
+    let raw = ids_by().length().to_double() * 29.0
+    if raw > 148.0 { 148.0 } else if raw < 28.0 { 28.0 } else { raw }
+  }
+  let _ = sub.box(fn(slist_wrap : view::View) -> Unit {
+    let _ = slist_wrap
+    .height(view::Live::By(fn() { Some(list_h()) }))
+    .clips(view::Live::Is(true))
+    .rigid()
+    let _ = slist_wrap.box(fn(vp : view::View) -> Unit {
+      let _ = vp
+      .scrolls_reused(
+        sub_scroll,
+        ids_by,
+        fn(row_host : view::View, sid_by : () -> String) -> Unit {
+          sidebar_ctx_row(
+            row_host,
+            fn() { name_of(sid_by()) },
+            fn() { shell_ui::ICON_LAYERS },
+            fn() {
+              let sid = signals::untracked(sid_by)
+              if sid != "" { pick(sid) }
+            },
+            a11y_by=Some(fn() { "Move to Space " + name_of(sid_by()) }),
+          )
+        },
+        est=28.0,
+        gap=1.0,
+        slop=ui::touch_slop(),
+      )
+      .fill()
+    })
+  })
 }

@@ -759,3 +759,202 @@ test "multi-select: a stale batch refused by the host says nothing; other refusa
     debug_assert(reply(3L, "\"folder_not_found\"") == "That folder no longer exists", "folder gone in words")
   })
 }
+
+test "multi-select V2: side by side and another Space, by tabBatchV2 whole, never by an older host" {
+  with_zan_test_globals(fn() {
+    let calls : Array[(String, String)] = []
+    let store = SidebarStore::new(960, fn(m, p) { calls.push((m, p)) }, fn(_, _, _, _) { () })
+    let caps2 = ",\"hostCaps\":{\"tabBatchV1\":true,\"tabBatchV2\":true}"
+    let t = ui::Tester::tree(fn(root) { build_sidebar_view(root, store) }, w=260.0, h=760.0, theme=lg::ui_theme)
+    let open_on = fn(label : String) {
+      let (x, y, _, h) = t.get(view::Role::Button, label=label).rect
+      t.right_click(x + 30.0, y + h / 2.0)
+      t.run_for(150.0)
+    }
+    let pick = fn(labels : Array[String]) {
+      store.tab_selection.clear() |> ignore
+      for l in labels { msel_click(t, l, ui::mod_cmd) }
+    }
+    let press = fn(on : String, label : String) -> String {
+      open_on(on)
+      if label.starts_with("Move to Space ") {
+        t.click(view::Role::Button, label="Move to Space")
+        t.run_for(80.0)
+      }
+      calls.clear()
+      t.click(view::Role::Button, label=label)
+      t.run_for(120.0)
+      msel_dump(calls)
+    }
+    for v2 in [true, false] {
+      store.apply_snapshot(parse_snapshot_json(msel_snapshot("w", false, 1, 0, if v2 { caps2 } else { "" })))
+      t.run_for(200.0)
+      for shown_in in [false, true] {
+        if shown_in { pick(["Alpha"]) } else { pick(["Beta", "Notes", "Gamma"]) }
+        let ids = if shown_in { "1,2" } else { "3,4" }
+        debug_assert(msel_ids(store) == ids, "selected: " + msel_ids(store))
+        let on = if shown_in { "Alpha" } else { "Gamma" }
+        if v2 {
+          let got = press(on, "Open Side by Side")
+          debug_assert(got == "batchTabs:{\"op\":\"split\",\"ids\":[" + ids + "],\"window\":\"A\",\"profile\":\"Default\",\"space\":\"w\"}", "v2 split: " + got)
+          let mv = press(on, "Move to Space Home")
+          debug_assert(mv == "batchTabs:{\"op\":\"space\",\"ids\":[" + ids + "],\"window\":\"A\",\"profile\":\"Default\",\"space\":\"w\",\"toSpace\":\"h\"}", "v2 space: " + mv)
+        } else {
+          open_on(on)
+          debug_assert(t.query(view::Role::Button, label="Open Side by Side") is None && t.query(view::Role::Button, label="Move to Space") is None,
+            "older host: neither offered")
+          t.key(ui::key_escape)
+          t.run_for(80.0)
+        }
+      }
+    }
+    t.dispose()
+  })
+}
+
+test "multi-select V2 popup: cold and warm popups send one batchTabs to split or move; refusals read as words" {
+  with_zan_test_globals(fn() {
+    let anchor = PopupRect::{x:218, y:130, w:0, h:0}
+    let bounds = PopupRect::{x:210, y:122, w:212, h:500}
+    let target = "{\"w\":\"A\",\"p\":\"Default\",\"s\":\"w\",\"ids\":\"3,4\"}"
+    let packet = fn(gen : Int) {
+      let raw = popup_open_json("item", "opener", "tabs", target, false, anchor, bounds)
+      raw.slice(0, raw.length() - 1) + ",\"windowId\":\"A\",\"generation\":" + gen.to_string() +
+        ",\"workAreaLocalDip\":{\"x\":0,\"y\":0,\"w\":920,\"h\":720}}"
+    }
+    let overlay = fn(gen : Int) { "\"overlay\":{\"intent\":\"popup\",\"open\":true,\"seq\":" + gen.to_string() + ",\"popup\":" + packet(gen) + "}" }
+    let caps = ",\"hostCaps\":{\"popupV1\":true,\"tabBatchV1\":true,\"tabBatchV2\":true}"
+    let whole = ",\"ids\":[3,4],\"window\":\"A\",\"profile\":\"Default\",\"space\":\"w\""
+    for row in [
+      ("Open Side by Side", "batchTabs:{\"op\":\"split\"" + whole + "}"),
+      ("Move to Space Home", "batchTabs:{\"op\":\"space\"" + whole + ",\"toSpace\":\"h\"}"),
+    ] {
+      let (label, want) = row
+      for warm in [false, true] {
+        let calls : Array[(String, String)] = []
+        let store = SidebarStore::new(918, fn(m, p) { calls.push((m, p)) }, fn(_, _, _, _) { () })
+        store.apply_snapshot(parse_snapshot_json(msel_snapshot("w", false, 1, 0, caps)))
+        let t = ui::Tester::tree(fn(root) { build_overlay_view(root, store) }, w=212.0, h=500.0, theme=lg::ui_theme)
+        if warm {
+          match parse_snapshot_packet("{\"overlayOnly\":true," + overlay(9) + "}") {
+            SnapshotPacket::PopupDelta(menu) => store.set_popup_surface(Some(menu))
+            _ => panic("expected a PopupDelta")
+          }
+        } else {
+          store.apply_snapshot(parse_snapshot_json(msel_snapshot("w", false, 1, 0, caps + "," + overlay(8))))
+        }
+        t.run_for(100.0)
+        if label.starts_with("Move to Space ") {
+          t.click(view::Role::Button, label="Move to Space")
+          t.run_for(80.0)
+        }
+        calls.clear()
+        t.click(view::Role::Button, label=label)
+        t.run_for(100.0)
+        let sent : Array[String] = []
+        for c in calls { if c.0 != "popupClose" && c.0 != "popupUpdate" { sent.push(c.0 + ":" + c.1) } }
+        debug_assert(sent.join(" | ") == want, label + (if warm { " (warm)" } else { " (cold)" }) + ": " + sent.join(" | "))
+        t.dispose()
+      }
+    }
+    // The host's refusals of these read as words, never as its codes.
+    let store = SidebarStore::new(919, fn(_, _) { () }, fn(_, _, _, _) { () })
+    store.apply_snapshot(parse_snapshot_json(msel_snapshot("w", false, 1, 0, caps)))
+    let mut rid = 30L
+    for c in [
+      ("cannot_split", "These two tabs can't be shown side by side"),
+      ("split_apart", "Select both tabs of a split view to move it"),
+      ("space_not_found", "That space is no longer available"),
+    ] {
+      let (code, words) = c
+      rid += 1L
+      store.status_notice.set("")
+      store.track_invoke(rid, "batchTabs")
+      store.handle_invoke_reply(rid, false, "\"" + code + "\"")
+      debug_assert(store.status_notice.untracked() == words, code + ": " + store.status_notice.untracked())
+    }
+  })
+}
+
+test "multi-select V2 menu: when Open Side by Side and Move to Space show, and the Space list follows the snapshot" {
+  with_zan_test_globals(fn() {
+    let calls : Array[(String, String)] = []
+    let store = SidebarStore::new(920, fn(m, p) { calls.push((m, p)) }, fn(_, _, _, _) { () })
+    let caps2 = ",\"hostCaps\":{\"tabBatchV1\":true,\"tabBatchV2\":true}"
+    // Spaces: Work (here), Home, Other (another Profile's); Beta and Gamma a split; Mail pinned; Doc in Reading.
+    let spaces = fn(extra : String) -> String {
+      "\"spaces\":[{\"id\":\"w\",\"name\":\"Work\",\"profileId\":\"Default\"},{\"id\":\"h\",\"name\":\"Home\",\"profileId\":\"Default\"}" +
+        ",{\"id\":\"o\",\"name\":\"Other\",\"profileId\":\"P2\"}" + extra + "]"
+    }
+    let base = msel_snapshot("w", false, 1, 0, caps2)
+    let with_spaces = fn(extra : String, otr : Bool) -> String {
+      let s1 = msel_swap(base, "\"spaces\":[{\"id\":\"w\",\"name\":\"Work\",\"profileId\":\"Default\"},{\"id\":\"h\",\"name\":\"Home\",\"profileId\":\"Default\"}]", spaces(extra))
+      let s2 = msel_swap(s1, "{\"id\":3,\"title\":\"Beta\",\"url\":\"https://beta.example/\",\"spaceId\":\"w\"", "{\"id\":3,\"title\":\"Beta\",\"url\":\"https://beta.example/\",\"spaceId\":\"w\",\"inSplit\":true,\"splitId\":\"s1\"")
+      let s3 = msel_swap(s2, "{\"id\":4,\"title\":\"Gamma\",\"url\":\"https://gamma.example/\",\"spaceId\":\"w\"", "{\"id\":4,\"title\":\"Gamma\",\"url\":\"https://gamma.example/\",\"spaceId\":\"w\",\"inSplit\":true,\"splitId\":\"s1\"")
+      if otr { msel_swap(s3, "\"activeSpaceId\":\"w\"", "\"activeSpaceId\":\"w\",\"isOffTheRecord\":true") } else { s3 }
+    }
+    store.apply_snapshot(parse_snapshot_json(with_spaces("", false)))
+    debug_assert(base != with_spaces("", false), "fixture rewritten")
+    let t = ui::Tester::tree(fn(root) { build_sidebar_view(root, store) }, w=260.0, h=760.0, theme=lg::ui_theme)
+    t.run_for(250.0)
+    let open_with = fn(labels : Array[String], on : String) {
+      store.close_context_menu()
+      store.tab_selection.clear() |> ignore
+      for l in labels { msel_click(t, l, ui::mod_cmd) }
+      let (x, y, _, h) = t.get(view::Role::Button, label=on).rect
+      t.right_click(x + 20.0, y + h / 2.0)
+      t.run_for(150.0)
+    }
+    let shown = fn(label : String) -> Bool { t.query(view::Role::Button, label=label) is Some(_) }
+    // Open Side by Side: two tabs alike only.
+    open_with(["Alpha"], "Alpha")
+    debug_assert(msel_ids(store) == "1,2" && shown("Open Side by Side"), "two loose tabs (Notes shown, Alpha): offered")
+    open_with(["Alpha", "Delta"], "Alpha")
+    debug_assert(!shown("Open Side by Side"), "three tabs: not offered")
+    open_with(["Alpha", "Beta", "Notes"], "Alpha")
+    debug_assert(msel_ids(store) == "2,3" && !shown("Open Side by Side"), "one already in a split: not offered")
+    open_with(["Mail", "Alpha", "Notes"], "Alpha")
+    debug_assert(!shown("Open Side by Side"), "a pinned with an unpinned: not offered")
+    open_with(["Doc", "Alpha", "Notes"], "Alpha")
+    debug_assert(!shown("Open Side by Side"), "different folders: not offered")
+    // Move to Space: half a split never; both halves yes; another Profile's Space never listed.
+    open_with(["Beta", "Alpha", "Notes"], "Alpha")
+    debug_assert(!shown("Move to Space"), "half a split: not offered")
+    open_with(["Beta", "Gamma"], "Beta")
+    debug_assert(shown("Move to Space"), "both halves: offered")
+    t.click(view::Role::Button, label="Move to Space")
+    t.run_for(80.0)
+    debug_assert(shown("Move to Space Home") && !shown("Move to Space Other") && !shown("Move to Space Work"),
+      "this Profile's other Spaces only")
+    // Escape closes the list first, then the menu.
+    t.key(ui::key_escape)
+    t.run_for(60.0)
+    debug_assert(!shown("Move to Space Home") && store.context_menu_kind.untracked() == "tabs", "Escape closes the list first")
+    t.click(view::Role::Button, label="Move to Space")
+    t.run_for(80.0)
+    // A Space added and one removed while the list is open: it follows, and the store keeps one signal a Space.
+    store.apply_snapshot(parse_snapshot_json(with_spaces(",{\"id\":\"t\",\"name\":\"Travel\",\"profileId\":\"Default\"}", false)))
+    t.run_for(100.0)
+    debug_assert(shown("Move to Space Travel") && shown("Move to Space Home"), "a Space added shows at once")
+    let only_travel = msel_swap(with_spaces(",{\"id\":\"t\",\"name\":\"Travel\",\"profileId\":\"Default\"}", false),
+      "{\"id\":\"h\",\"name\":\"Home\",\"profileId\":\"Default\"},", "")
+    store.apply_snapshot(parse_snapshot_json(only_travel))
+    t.run_for(100.0)
+    debug_assert(!shown("Move to Space Home") && shown("Move to Space Travel"), "a Space removed goes at once")
+    debug_assert(store.space_signals.length() == store.space_ids.untracked().length(), "one signal a Space: \{store.space_signals.length()} vs \{store.space_ids.untracked().length()}")
+    calls.clear()
+    t.click(view::Role::Button, label="Move to Space Travel")
+    t.run_for(100.0)
+    debug_assert(msel_methods(calls, "batchTabs").contains("\"toSpace\":\"t\""), "moves to Travel: " + msel_dump(calls))
+    // Only this Space of this Profile left: no row. Off the record: no row.
+    store.apply_snapshot(parse_snapshot_json(msel_swap(only_travel, "{\"id\":\"t\",\"name\":\"Travel\",\"profileId\":\"Default\"}", "{\"id\":\"x\",\"name\":\"Gone\",\"profileId\":\"P3\"}")))
+    t.run_for(100.0)
+    open_with(["Alpha"], "Alpha")
+    debug_assert(!shown("Move to Space"), "no other Space of this Profile: not offered")
+    store.apply_snapshot(parse_snapshot_json(with_spaces("", true)))
+    t.run_for(100.0)
+    open_with(["Alpha"], "Alpha")
+    debug_assert(!shown("Move to Space"), "off the record: not offered")
+    t.dispose()
+  })
+}
