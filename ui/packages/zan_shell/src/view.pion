@@ -570,6 +570,102 @@ fn find_folder_item_url(store : SidebarStore, composite_id : String) -> String {
   }
 }
 
+fn zan_inline_stop_omnibox(store : SidebarStore) -> Unit {
+  if store.omnibox_active.v || store.omnibox_result_seq.untracked() > 0 {
+    store.omnibox_active.v = false
+    store.omnibox_result_seq.set(0)
+    store.omnibox_result_query.set("")
+    if store.omnibox_matches.untracked().length() > 0 {
+      store.omnibox_matches.set([])
+    }
+    (store.invoke)("omniboxStop", "{}")
+  }
+}
+
+fn zan_inline_exit(store : SidebarStore, restore_url : Bool) -> Unit {
+  store.inline_address_editing.set(false)
+  store.inline_address_selected_index.set(-1)
+  store.url_field.let_go()
+  zan_inline_stop_omnibox(store)
+  if restore_url {
+    let raw = store.active_url.untracked()
+    let shown = if raw == "chrome://newtab/" || raw == "about:blank" { "" } else { raw }
+    reset_field_clean(store.url_field, shown)
+    store.url_field.set_selection(0, 0)
+  }
+}
+
+fn zan_inline_enter(store : SidebarStore) -> Unit {
+  store.close_context_menu()
+  store.extensions_menu_open.set(false)
+  store.archive_drawer_open.set(false)
+  zan_close_inline_creators(store)
+  store.omnibox_active.v = false
+  if store.omnibox_result_seq.untracked() != 0 {
+    store.omnibox_result_seq.set(0)
+    store.omnibox_result_query.set("")
+  }
+  if store.omnibox_matches.untracked().length() > 0 {
+    store.omnibox_matches.set([])
+  }
+  let raw = store.active_url.untracked()
+  let initial = if raw == "chrome://newtab/" || raw == "about:blank" { "" } else { raw }
+  reset_field_clean(store.url_field, initial)
+  store.inline_address_selected_index.set(-1)
+  store.inline_address_editing.set(true)
+}
+
+fn zan_inline_build_suggest(store : SidebarStore) -> proto::OmniSuggestState {
+  if !store.inline_address_editing.get() {
+    return proto::OmniSuggestState::empty()
+  }
+  let raw = store.omnibox_matches.get()
+  let n = if raw.length() > 5 { 5 } else { raw.length() }
+  if n == 0 {
+    return proto::OmniSuggestState::empty()
+  }
+  let items : Array[proto::OmniSuggestItem] = []
+  let mut i = 0
+  while i < n {
+    let m = raw[i]
+    items.push(proto::OmniSuggestItem::{
+      category: ov_omni_category_from_wire(m.category),
+      title: if m.title != "" { m.title } else { m.url },
+      url: m.url,
+      subtitle: m.subtitle,
+      badge_label: "",
+      section_title: "",
+      tab_id: "",
+      visits: 0,
+      score: m.relevance.to_double(),
+    })
+    i += 1
+  }
+  let sel = store.inline_address_selected_index.get()
+  let eff_sel = if sel >= 0 && sel < n { sel } else { -1 }
+  proto::OmniSuggestState::{
+    open: true,
+    query: store.omnibox_result_query.get(),
+    items,
+    selected: eff_sel,
+    touched: eff_sel >= 0,
+  }
+}
+
+fn zan_inline_commit_item(store : SidebarStore, item : OmniMatchItem) -> Unit {
+  let target = if item.url != "" {
+    item.url
+  } else if item.fill_into_edit != "" {
+    item.fill_into_edit
+  } else {
+    item.title
+  }
+  zan_inline_exit(store, target.trim() == "")
+  if target.trim() != "" {
+    store.submit_url_text(target.trim())
+  }
+}
+
 fn handle_sidebar_intent(store : SidebarStore, intent : shell_ui::ShellIntent) -> Unit {
   match intent {
     shell_ui::ShellIntent::GoBack =>
@@ -583,10 +679,65 @@ fn handle_sidebar_intent(store : SidebarStore, intent : shell_ui::ShellIntent) -
     shell_ui::ShellIntent::ToggleSidebar =>
       (store.invoke)("toggleSidebar", "{}")
     shell_ui::ShellIntent::OmniboxFocus => {
-      let raw = store.snapshot.untracked().active_url
-      let q = if raw == "chrome://newtab/" || raw == "about:blank" { "" } else { raw }
-      (store.invoke)("openCommandOverlay", json_obj_overlay_query("navigate", "all", q))
+      if !store.inline_address_supported.untracked() {
+        let raw = store.active_url.untracked()
+        let q = if raw == "chrome://newtab/" || raw == "about:blank" { "" } else { raw }
+        (store.invoke)("openCommandOverlay", json_obj_overlay_query("navigate", "all", q))
+      } else {
+        zan_inline_enter(store)
+      }
     }
+    shell_ui::ShellIntent::OmniboxEdit(q) => {
+      store.inline_address_selected_index.set(-1)
+      if q.trim() == "" {
+        zan_inline_stop_omnibox(store)
+      } else {
+        store.omnibox_req_seq.v = store.omnibox_req_seq.v + 1
+        store.omnibox_active.v = true
+        (store.invoke)("omniboxQuery", json_obj_omnibox_query(q, store.omnibox_req_seq.v, false))
+      }
+    }
+    shell_ui::ShellIntent::OmniboxMoveSelection(delta) => {
+      let raw = store.omnibox_matches.untracked()
+      let n = if raw.length() > 5 { 5 } else { raw.length() }
+      if n > 0 {
+        let cur = store.inline_address_selected_index.untracked()
+        let next = if cur < 0 {
+          if delta > 0 { 0 } else { n - 1 }
+        } else {
+          (cur + delta + n) % n
+        }
+        store.inline_address_selected_index.set(next)
+      }
+    }
+    shell_ui::ShellIntent::OmniboxHoverIndex(idx) => {
+      let raw = store.omnibox_matches.untracked()
+      let n = if raw.length() > 5 { 5 } else { raw.length() }
+      if idx >= 0 && idx < n {
+        store.inline_address_selected_index.set(idx)
+      }
+    }
+    shell_ui::ShellIntent::OmniboxSelectIndex(idx) => {
+      let raw = store.omnibox_matches.untracked()
+      if idx >= 0 && idx < raw.length() && idx < 5 {
+        zan_inline_commit_item(store, raw[idx])
+      }
+    }
+    shell_ui::ShellIntent::OmniboxSubmit(q) => {
+      let sel = store.inline_address_selected_index.untracked()
+      let raw = store.omnibox_matches.untracked()
+      if sel >= 0 && sel < raw.length() && sel < 5 {
+        zan_inline_commit_item(store, raw[sel])
+      } else {
+        let trimmed = q.trim()
+        zan_inline_exit(store, trimmed == "")
+        if trimmed != "" {
+          store.submit_url_text(trimmed)
+        }
+      }
+    }
+    shell_ui::ShellIntent::OmniboxEscape | shell_ui::ShellIntent::OmniboxBlur =>
+      zan_inline_exit(store, true)
     shell_ui::ShellIntent::NewTab =>
       (store.invoke)("openCommandOverlay", json_obj_overlay("newTab", "all"))
     shell_ui::ShellIntent::SelectTab(id_str) => {
@@ -1718,10 +1869,10 @@ pub fn build_sidebar_view(root : view::View, store : SidebarStore) -> Unit {
   })
   let model = zan_store_to_shell_model(
     store,
-    fn() { false },
+    fn() { store.inline_address_editing.get() },
     fn() { shell_ui::ExclusiveState::empty() },
     store.url_field,
-    fn() { proto::OmniSuggestState::empty() },
+    fn() { zan_inline_build_suggest(store) },
   )
   // Scope Invar's broadcast dark_ctx to this sidebar surface so all nested
   // slots (Extensions tray, Archive drawer, inline creators, context menu)
@@ -1863,6 +2014,7 @@ pub fn build_sidebar_view(root : view::View, store : SidebarStore) -> Unit {
     top_inset=Some(fn() { store.top_inset.get().to_double() }),
     trailing_inset=Some(fn() { if store.sidebar_pinned.get() { shell_ui::SHELL_DOCKED_TRAILING_INSET } else { shell_ui::SHELL_FLYOUT_TRAILING_INSET } }),
     show_address=Some(fn() { !store.top_toolbar_visible.get() }),
+    inline_address=true,
     on_drag_rect=Some(store.set_drag_rect),
     top_trailing_slot=Some(fn(top : view::View) -> Unit {
       extension_toolbar(top, store, controls_opener, dark_by=model.dark)
@@ -1915,12 +2067,26 @@ pub fn build_sidebar_view(root : view::View, store : SidebarStore) -> Unit {
       store.close_context_menu()
     }
   }, at_start=false)
+  // Re-focus and select-all when the host bumps `inlineAddressFocusSeq` (Cmd/Ctrl+L).
+  root.reacts(fn() { store.inline_address_focus_seq.get() }, fn(seq : Int) -> Unit {
+    if seq > 0 && store.inline_address_editing.untracked() {
+      store.url_field.focus()
+      let len = store.url_field.text().length()
+      if len > 0 {
+        store.url_field.pick(0, len)
+      }
+    }
+  }, at_start=false)
   // Root Escape dismissal hierarchy for floating context menu and inline
   // sidebar sub-panels so pressing Escape closes them in LIFO order even when
   // focus is not inside a text input (while respecting IME preedit inside New
   // Folder).
   let _ = root.on_key(fn(k : view::Key) -> Bool {
     if k.mods == 0 && k.code == ui::key_escape {
+      if store.inline_address_editing.untracked() && !store.url_field.composing() {
+        zan_inline_exit(store, true)
+        return true
+      }
       let kind = store.context_menu_kind.untracked()
       if kind != "" {
         context_menu_escape(store, kind, store.context_menu_target_id.untracked(), dismiss_context_menu)

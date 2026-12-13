@@ -1896,6 +1896,7 @@ class ZanOverlayWidget {
   struct MockSidebar {
     int stop_omnibox_calls = 0;
     void StopOmniboxSession() { ++stop_omnibox_calls; }
+    void NotifyOverlayVisibilityChanged(bool) {}
   };
   struct ZanWindowGroup {
     views::Widget* active_mw = nullptr;

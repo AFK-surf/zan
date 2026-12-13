@@ -377,6 +377,8 @@ class ZanInvarSidebar {
     if (auto f = on_save) f();
   }
   void PushSnapshot();
+  void PushSnapshotInternal(bool notify_overlay);
+  void SyncOverlayOmniboxForPush(base::DictValue&) const {}
   void CloseTabForUser(TabStripModel* model, int index);
   void SyncPinnedUrlForTab(TabStripModel*, int) {}
   void PlaceTabInFolder(const std::string& pid, int tab_id, content::WebContents* wc,

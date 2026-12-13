@@ -199,6 +199,7 @@ struct ZanInvarSidebar {
   int cached_omnibox_seq_ = 0;
   string cached_omnibox_query_;
   std::vector<int> cached_omnibox_matches_;
+  bool omnibox_notify_sidebar_ = false;
 
   string GetActiveProfileId() { return active; }
   int* GetActiveBrowser() { return nullptr; }

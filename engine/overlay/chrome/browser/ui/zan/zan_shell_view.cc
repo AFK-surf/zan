@@ -28,6 +28,7 @@
 #include "chrome/browser/ui/zan/zan_frame_spacing.h"
 #include "chrome/browser/ui/zan/zan_heartbeat.h"
 #include "chrome/browser/ui/zan/zan_hooks.h"
+#include "chrome/browser/ui/zan/zan_inline_address_policy.h"
 #include "chrome/browser/ui/zan/zan_invar_loader.h"
 #include "chrome/browser/ui/zan/zan_invar_sidebar.h"
 #include "chrome/browser/ui/zan/zan_overlay_widget.h"
@@ -683,6 +684,31 @@ bool ZanShellView::HandleBrowserShortcut(const std::string& action) {
           url.spec() != "chrome://newtab/") {
         initial = url.spec();
       }
+    }
+    const bool sidebar_collapsed =
+        state_controller_ ? state_controller_->IsCollapsed() : true;
+    const bool in_fullscreen =
+        (GetWidget() && GetWidget()->IsFullscreen()) ||
+        (active_wc && active_wc->IsFullscreen());
+#if BUILDFLAG(IS_WIN)
+    const bool using_tex = win_flyout_texture_active_;
+#else
+    const bool using_tex = false;
+#endif
+    const FocusLocationTarget target = DecideFocusLocationTarget(
+        FocusLocationInput{
+            .has_sidebar = invar_sidebar_ != nullptr,
+            .sidebar_attached = invar_sidebar_ && invar_sidebar_->IsAttached(),
+            .sidebar_collapsed = sidebar_collapsed,
+            .sidebar_hover_revealed = flyout_layout_active_,
+            .top_toolbar_visible = !IsTopToolbarHiddenForBrowser(browser_),
+            .overlay_open = overlay_->IsShowing(),
+            .in_fullscreen = in_fullscreen,
+            .sidebar_supports_inline_keyboard = !using_tex,
+        });
+    if (target == FocusLocationTarget::kInlineSidebarAddress &&
+        invar_sidebar_ && invar_sidebar_->FocusInlineAddressBar(initial)) {
+      return true;
     }
     return overlay_->ShowFromHost("navigate", "all", initial);
   }

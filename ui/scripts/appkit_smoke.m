@@ -329,7 +329,7 @@ int main(int argc, const char **argv) {
       return 12;
     }
 
-    // Gate 3: Clicking Farview's non-glass Address Bar capsule opens the navigate Omnibox Palette!
+    // Gate 3: Clicking Farview's non-glass Address Bar capsule enters inline editing mode (Zen-aligned).
     (void)[vA accessibilityChildren];
     pump(0.15);
     id addrBtn = ax_find_button(vA, @"Address Bar");
@@ -340,10 +340,11 @@ int main(int argc, const char **argv) {
     int ovOpenBefore = g_open_overlay_count;
     [addrBtn accessibilityPerformPress];
     pump(0.15);
-    if (g_open_overlay_count != ovOpenBefore + 1 ||
-        strstr(g_last_open_overlay, "\"navigate\"") == NULL) {
-      fprintf(stderr, "FAIL: Gate 3 — Address Bar capsule did not open navigate overlay (delta=%d payload=%s)\n",
-              g_open_overlay_count - ovOpenBefore, g_last_open_overlay);
+    (void)[vA accessibilityChildren];
+    pump(0.10);
+    if (g_open_overlay_count != ovOpenBefore || !ax_tree_contains(vA, @"Address Bar")) {
+      fprintf(stderr, "FAIL: Gate 3 — Address Bar capsule did not enter inline edit mode cleanly (ovDelta=%d)\n",
+              g_open_overlay_count - ovOpenBefore);
       return 14;
     }
 

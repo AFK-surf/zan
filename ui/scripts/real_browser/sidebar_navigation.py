@@ -52,7 +52,7 @@ def exercise(browser, until, *, before_input, original_id=None):
         worker = Thread(target=server.serve_forever, args=(0.05,), daemon=True)
         worker.start()
         try:
-            browser.click("Address Bar", witness=("case_sidebar_address", "sidebar"))
+            browser.click("Address Bar")
             submit_address(browser, until, url, before_input=before_input, before_return=begin_request_batch)
 
             def committed(previous_title):

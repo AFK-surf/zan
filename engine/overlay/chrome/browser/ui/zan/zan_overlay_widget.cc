@@ -1304,6 +1304,9 @@ void ZanOverlayWidget::OnWidgetVisibilityChanged(views::Widget* widget,
                                                  bool visible) {
   if (!visible && (widget == widget_.get() || widget == browser_widget_))
     ClosePopup("hidden");
+  if (widget == widget_.get() && invar_sidebar_) {
+    invar_sidebar_->NotifyOverlayVisibilityChanged(visible);
+  }
 }
 
 void ZanOverlayWidget::OnWidgetVisibilityOnScreenChanged(views::Widget* widget,

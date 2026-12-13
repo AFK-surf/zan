@@ -238,6 +238,10 @@ pub struct SidebarSnapshot {
   pub sidebar_presentation : String
   pub top_inset : Int
   pub leading_inset : Int
+  pub inline_address_supported : Bool
+  pub overlay_open_host : Bool
+  pub inline_address_focus_seq : Int
+  pub inline_address_initial_url : String
   pub overlay : OverlayState
   pub omnibox_seq : Int
   pub omnibox_query : String
@@ -278,6 +282,10 @@ pub fn SidebarSnapshot::empty() -> SidebarSnapshot {
     sidebar_presentation: "",
     top_inset: 0,
     leading_inset: 0,
+    inline_address_supported: true,
+    overlay_open_host: false,
+    inline_address_focus_seq: 0,
+    inline_address_initial_url: "",
     overlay: OverlayState::closed(),
     omnibox_seq: 0,
     omnibox_query: "",
@@ -1253,6 +1261,10 @@ pub fn parse_snapshot_packet(raw : String) -> SnapshotPacket {
   let mut sidebar_width = 240
   let mut top_inset = 0
   let mut leading_inset = 0
+  let mut inline_address_supported = true
+  let mut overlay_open_host = false
+  let mut inline_address_focus_seq = 0
+  let mut inline_address_initial_url = ""
   let mut overlay = OverlayState::closed()
   let mut omnibox_seq = 0
   let mut omnibox_query = ""
@@ -1296,6 +1308,10 @@ pub fn parse_snapshot_packet(raw : String) -> SnapshotPacket {
     else if sj_key_eq(j, "sidebarWidth") { sidebar_width = sj_read_int(j, 240) }
     else if sj_key_eq(j, "topInset") { top_inset = sj_read_int(j, 0) }
     else if sj_key_eq(j, "leadingInset") { leading_inset = sj_read_int(j, 0) }
+    else if sj_key_eq(j, "inlineAddressSupported") { inline_address_supported = sj_read_bool(j, true) }
+    else if sj_key_eq(j, "overlayOpen") { overlay_open_host = sj_read_bool(j, false) }
+    else if sj_key_eq(j, "inlineAddressFocusSeq") { inline_address_focus_seq = sj_read_int(j, 0) }
+    else if sj_key_eq(j, "inlineAddressInitialUrl") { inline_address_initial_url = sj_read_str(j, "") }
     else if sj_key_eq(j, "overlay") {
       let (ov, menu) = sj_parse_overlay(j)
       overlay = ov
@@ -1360,7 +1376,9 @@ pub fn parse_snapshot_packet(raw : String) -> SnapshotPacket {
     dark_mode, has_dark_mode, active_tab_id, active_url, active_security_level, can_go_back, can_go_forward,
     top_toolbar_visible, sidebar_expand_on_hover, split_active, sidebar_width, sidebar_presentation,
     top_toolbar_preferred_visible: top_toolbar_preferred_visible.unwrap_or(top_toolbar_visible), top_toolbar_requires_own_window,
-    top_inset, leading_inset, overlay, omnibox_seq, omnibox_query, omnibox_matches,
+    top_inset, leading_inset, inline_address_supported, overlay_open_host,
+    inline_address_focus_seq, inline_address_initial_url,
+    overlay, omnibox_seq, omnibox_query, omnibox_matches,
     extensions, update_status, downloads, profiles, spaces, favorites, folders,
     archived_total_count: if has_archived_total { archived_total } else { archived_tabs.length() },
     archived_tabs, tabs,
@@ -1643,6 +1661,12 @@ pub struct SidebarStore {
   pub composed : signals::Signal[Bool]
   pub top_inset : signals::Signal[Int]
   pub leading_inset : signals::Signal[Int]
+  pub inline_address_supported : signals::Signal[Bool]
+  pub inline_address_editing : signals::Signal[Bool]
+  pub inline_address_focus_seq : signals::Signal[Int]
+  pub inline_address_initial_url : signals::Signal[String]
+  pub inline_address_selected_index : signals::Signal[Int]
+  pub last_inline_address_focus_seq : signals::Ref[Int]
   pub last_synced_url : signals::Ref[String]
   pub url_field : ui::Field
   pub invoke : (String, String) -> Unit
@@ -1762,6 +1786,12 @@ pub fn SidebarStore::new(
     composed: signals::signal(false),
     top_inset: signals::signal(0),
     leading_inset: signals::signal(0),
+    inline_address_supported: signals::signal(true),
+    inline_address_editing: signals::signal(false),
+    inline_address_focus_seq: signals::signal(0),
+    inline_address_initial_url: signals::signal(""),
+    inline_address_selected_index: signals::signal(-1),
+    last_inline_address_focus_seq: signals::ref_new(0),
     last_synced_url: signals::ref_new(""),
     url_field: ui::Field::new(),
     invoke,
@@ -2937,18 +2967,50 @@ fn SidebarStore::apply_snapshot_inner(self : SidebarStore, snap : SidebarSnapsho
     self.rename_profile_id.set("")
     set_field_if_changed(self.rename_profile_field, "")
   }
+  // Reconcile host-triggered inline address focus (`Cmd/Ctrl+L` when sidebar is expanded)
+  // and passive exits (topToolbarVisible, overlayOpen, unsupported texture host, or tab/profile switch)
+  // BEFORE omnibox result reconciliation so stale suggestions never leak across exits.
+  self.inline_address_supported.set(snap.inline_address_supported)
+  let next_target = "\{snap.active_profile_id}:\{snap.active_tab_id}"
+  let target_switched = self.current_target_key.v != "" && next_target != self.current_target_key.v
+  let inline_blocked = snap.top_toolbar_visible || snap.overlay_open_host || snap.overlay.open || !snap.inline_address_supported
+  let mut inline_focus_bumped = false
+  if inline_blocked {
+    self.exit_inline_address_passive()
+    if snap.inline_address_focus_seq > self.last_inline_address_focus_seq.v {
+      self.last_inline_address_focus_seq.v = snap.inline_address_focus_seq
+    }
+  } else if !had_snapshot {
+    if snap.inline_address_focus_seq > self.last_inline_address_focus_seq.v {
+      self.last_inline_address_focus_seq.v = snap.inline_address_focus_seq
+    }
+  } else if snap.inline_address_focus_seq > self.last_inline_address_focus_seq.v {
+    self.last_inline_address_focus_seq.v = snap.inline_address_focus_seq
+    self.inline_address_focus_seq.set(snap.inline_address_focus_seq)
+    self.inline_address_initial_url.set(snap.inline_address_initial_url)
+    self.inline_address_selected_index.set(-1)
+    reset_field_clean(self.url_field, snap.inline_address_initial_url)
+    self.inline_address_editing.set(true)
+    inline_focus_bumped = true
+  } else if target_switched {
+    self.exit_inline_address_passive()
+  }
+
   // Sync Chromium AutocompleteController results AFTER overlay_open /
   // overlay_profile_id / overlay_seq reconciliation so fresh opens never drop
   // results and profile switches / closes / overlay re-opens always clear stale
   // matches. Reject stale/out-of-order seq snapshots before touching store so
   // an older response with identical query text can NEVER overwrite newer rows.
   let ntp_on_blank = self.ntp_surface_active.v && cur_ntp_active
+  let inline_editing = self.inline_address_editing.untracked()
   let reopened_or_switched = if snap.overlay.open {
     !was_open || snap.overlay.seq != prev_overlay_seq || profile_switched_while_open
+  } else if inline_editing {
+    inline_focus_bumped
   } else {
     ntp_context_reset
   }
-  if !snap.overlay.open && !ntp_on_blank {
+  if !snap.overlay.open && !ntp_on_blank && !inline_editing {
     self.omnibox_active.v = false
     if self.omnibox_result_seq.untracked() != 0 {
       self.omnibox_result_seq.set(0)
@@ -3005,7 +3067,6 @@ fn SidebarStore::apply_snapshot_inner(self : SidebarStore, snap : SidebarSnapsho
   } else {
     snap.active_url
   }
-  let next_target = "\{snap.active_profile_id}:\{snap.active_tab_id}"
   if next_target != self.current_target_key.v {
     // Save any unsubmitted draft under the previous (profile, tab) before switching,
     // so switching Profiles/tabs NEVER leaks an old draft into the new target.
@@ -3020,17 +3081,21 @@ fn SidebarStore::apply_snapshot_inner(self : SidebarStore, snap : SidebarSnapsho
     }
     self.current_target_key.v = next_target
     self.last_synced_url.v = shown
-    let next_text = match self.drafts_by_target.get(next_target) {
-      Some(saved) => saved
-      None => shown
+    let next_text = if inline_focus_bumped {
+      snap.inline_address_initial_url
+    } else {
+      match self.drafts_by_target.get(next_target) {
+        Some(saved) => saved
+        None => shown
+      }
     }
     if self.url_field.text() != next_text {
       self.url_field.set(next_text)
     }
-    if !self.url_field.focused() {
+    if !self.url_field.focused() && !inline_focus_bumped {
       self.url_field.set_selection(0, 0)
     }
-  } else if !self.url_field.focused() {
+  } else if !self.url_field.focused() && !self.inline_address_editing.untracked() {
     // Same (profile, tab): preserve focused draft; sync text only when URL
     // changed, and always return unfocused caret to 0 so the URL domain stays
     // left-aligned after blurring even when an identical snapshot arrives.
@@ -3063,6 +3128,24 @@ fn SidebarStore::apply_snapshot_inner(self : SidebarStore, snap : SidebarSnapsho
     for dk in stale_drafts {
       self.drafts_by_target.remove(dk)
     }
+  }
+}
+
+pub fn SidebarStore::exit_inline_address_passive(self : SidebarStore) -> Unit {
+  if !self.inline_address_editing.untracked() {
+    return
+  }
+  self.inline_address_editing.set(false)
+  self.inline_address_selected_index.set(-1)
+  self.url_field.let_go()
+  if self.omnibox_active.v || self.omnibox_result_seq.untracked() > 0 || self.omnibox_matches.untracked().length() > 0 {
+    self.omnibox_active.v = false
+    self.omnibox_result_seq.set(0)
+    self.omnibox_result_query.set("")
+    if self.omnibox_matches.untracked().length() > 0 {
+      self.omnibox_matches.set([])
+    }
+    (self.invoke)("omniboxStop", "{}")
   }
 }
 

@@ -2438,12 +2438,20 @@ fn build_address_capsule(
   revealed~ : () -> Bool = fn() { true },
   sidebar_paper~ : () -> Bool = fn() { false },
   windows_flyout~ : () -> Bool = fn() { false },
+  inline_edit~ : Bool = false,
+  cap_ref~ : Option[signals::Ref[Option[view::View]]] = None,
+  drop_pressing~ : Option[signals::Ref[Bool]] = None,
 ) -> Unit {
   let _ = parent.box(fn(cap : view::View) -> Unit {
+    match cap_ref {
+      Some(r) => r.v = Some(cap)
+      None => ()
+    }
     let controls_open = match hooks {
       Some(h) => match h.site_info_open { Some(f) => f; None => fn() { false } }
       None => fn() { false }
     }
+    let is_inline_editing = fn() -> Bool { inline_edit && model.omnibox_editing() }
     let hover_t = shell_fade_asym(cap, fn() { cap.pointed() || cap.pointed_in() })
     let _ = cap
     .fill()
@@ -2453,7 +2461,7 @@ fn build_address_capsule(
     .min_height(view::Live::Is(Some(SHELL_ADDRESS_H)))
     .max_height(view::Live::Is(Some(SHELL_ADDRESS_H)))
     .shrink(view::Live::Is(1.0))
-    .padding(view::Live::Is((SP_0, SP_0, 5.0, SP_0)))
+    .padding(view::Live::By(fn() { if is_inline_editing() { (SP_0, SP_0, SP_0, SP_0) } else { (SP_0, SP_0, 5.0, SP_0) } }))
     .gap(view::Live::Is(SP_0))
     // (36pt said, its width the row's: the page's actions coming and going lay out the field alone)
     .lays_out_alone()
@@ -2465,7 +2473,18 @@ fn build_address_capsule(
       .points(view::Live::Is(false))
       .ground(view::Live::By(fn() {
         let d = model.dark()
-        shell_mix_rgba(sidebar_control_wash(d, sidebar_paper()), if d { 0xFFFFFF1AL } else { 0x00000014L }, hover_t())
+        if is_inline_editing() {
+          lg::surface_for(d).card
+        } else {
+          shell_mix_rgba(sidebar_control_wash(d, sidebar_paper()), if d { 0xFFFFFF1AL } else { 0x00000014L }, hover_t())
+        }
+      }))
+      .edge(view::Live::By(fn() {
+        if is_inline_editing() {
+          (1.5, lg::surface_for(model.dark()).accent)
+        } else {
+          (0.0, 0x00000000L)
+        }
       }))
     })
     match hooks {
@@ -2475,97 +2494,194 @@ fn build_address_capsule(
       }
       None => ()
     }
-    let _ = headless::button(
-      cap,
-      fn() { "Address Bar" },
-      fn(_e) -> Unit { emit(ShellIntent::OmniboxFocus) },
-      fn(btn_v : view::View, btn : headless::Button) -> Unit {
-        // The ring goes round the whole capsule (what a person sees as the address field).
-        shell_focus_ring(cap, fn() { btn.focus_shown() }, SP_8)
-        let _ = btn_v
-        .fill()
-        .height(view::Live::Is(Some(SHELL_ADDRESS_H)))
-        .row(view::Live::Is(true))
-        .lines_up(view::Live::Is(Some(view::Along::Middle)))
-        .padding(view::Live::By(fn() { (if windows_flyout() { 7.0 } else { SP_10 }, SP_0, SP_4, SP_0) }))
-        .gap(view::Live::Is(SP_10))
-        // Zen's identity icon: search magnifier when empty/no active tab, the site's own icon on HTTPS, a warning
-        // shield on plain HTTP, and a globe on real internal URLs (e.g. `chrome://settings/`).
-        let sec_c = signals::computed(fn(_prev) -> OmniboxSecurity { model.omnibox_security() })
-        let addr_empty = signals::computed(fn(_prev) -> Bool {
-          model.active_tab_id() == "" || model.active_url().trim() == ""
+    cap.pick(is_inline_editing, at_once=true, fn(slot : view::View, editing : Bool) -> Unit {
+      let _ = slot
+      .fill()
+      .height(view::Live::Is(Some(SHELL_ADDRESS_H)))
+      .row(view::Live::Is(true))
+      .lines_up(view::Live::Is(Some(view::Along::Middle)))
+      if editing {
+        let had_focus : signals::Ref[Bool] = ui::ref_new(false)
+        let _ = slot
+        .padding(view::Live::By(fn() { (if windows_flyout() { 7.0 } else { SP_10 }, SP_0, SP_8, SP_0) }))
+        .gap(view::Live::Is(SP_8))
+        .on_key(fn(k : view::Key) -> Bool {
+          if model.omnibox_field.composing() {
+            return false
+          }
+          if k.code == ui::key_escape && k.mods == 0 && signals::untracked(model.omnibox_editing) {
+            emit(ShellIntent::OmniboxEscape)
+            return true
+          }
+          if !model.omnibox_field.focused() {
+            return false
+          }
+          if k.code == proto::KEY_DOWN && k.mods == 0 && model.omnibox_suggest().open {
+            emit(ShellIntent::OmniboxMoveSelection(1))
+            return true
+          }
+          if k.code == proto::KEY_UP && k.mods == 0 && model.omnibox_suggest().open {
+            emit(ShellIntent::OmniboxMoveSelection(-1))
+            return true
+          }
+          false
         })
-        let _ = btn_v.box(fn(ic : view::View) -> Unit {
+        let _ = slot.box(fn(ic : view::View) -> Unit {
           let _ = ic.width(view::Live::Is(Some(SP_16))).height(view::Live::Is(Some(SP_16))).rigid().center()
-          ic.show(fn() { !addr_empty.get() && sec_c.get() is OmniboxSecurity::SecureHttps }, at_once=true, fn(fv : view::View) -> Unit {
-            // (laid over its 16pt slot: a mark hung in the field's end, its own 4pt corner, not the field's)
-            let _ = fv.over(view::Live::Is(true))
-            let _ = shell_favicon_tile(fv, model.active_url, size=SP_16, scope_by=model.favicon_scope, alone=false, dark_by=model.dark)
-          })
-          ic.show(fn() { addr_empty.get() || !(sec_c.get() is OmniboxSecurity::SecureHttps) }, at_once=true, fn(gl : view::View) -> Unit {
-            let _ = shell_icon_by(
-              gl,
-              fn() {
-                if addr_empty.get() {
-                  ICON_SEARCH
-                } else {
-                  match sec_c.get() {
-                    OmniboxSecurity::InsecureHttp => ICON_SHIELD
-                    OmniboxSecurity::EditingSearch => ICON_SEARCH
-                    _ => ICON_GLOBE
-                  }
-                }
-              },
-              size=IC_MD,
-              color_by=fn() {
-                if !addr_empty.get() && sec_c.get() is OmniboxSecurity::InsecureHttp {
-                  lg::surface_for(model.dark()).warning
-                } else {
-                  shell_frame_ink_secondary(model.dark())
-                }
-              },
-            )
+          let _ = shell_icon(ic, ICON_SEARCH, size=IC_MD, color_by=fn() {
+            lg::surface_for(model.dark()).ink_secondary
           })
         })
-        let _ = btn_v.box(fn(tw : view::View) -> Unit {
-          let _ = tw
+        let _ = slot.box(fn(fw : view::View) -> Unit {
+          let _ = fw
           .grow(view::Live::Is(1.0))
-          .basis(view::Live::Is(Some(0.0)))
-          .min_width(view::Live::Is(Some(0.0)))
+          .shrink(view::Live::Is(1.0))
+          .basis(view::Live::Is(Some(SP_0)))
+          .min_width(view::Live::Is(Some(SP_0)))
           .height(view::Live::Is(Some(SP_24)))
+          .lies_along(view::Live::Is(view::Lies::Middle))
+          .clips(view::Live::Is(true))
+          let _ = ui::field(
+            fw,
+            model.omnibox_field,
+            placeholder="Search or enter address",
+            font_size=TX_ROW,
+            max_lines=1,
+            enter_sends=true,
+            label="Address Bar",
+            colors_by=fn() {
+              let d = model.dark()
+              let s = lg::surface_for(d)
+              (s.ink, s.ink_secondary, s.accent)
+            },
+            edited=fn(q : String) -> Unit { emit(ShellIntent::OmniboxEdit(q)) },
+            submitted=fn(q : String) -> Unit { emit(ShellIntent::OmniboxSubmit(q)) },
+          )
+        })
+        // Focus and select all on entering inline edit mode.
+        signals::untracked(fn() -> Unit {
+          let was_focused = model.omnibox_field.focused()
+          if was_focused {
+            model.omnibox_field.let_go()
+          }
+          model.omnibox_field.focus()
+          let len = model.omnibox_field.text().length()
+          if len > 0 {
+            model.omnibox_field.pick(0, len)
+          }
+          if model.omnibox_field.focused() {
+            had_focus.v = true
+          }
+        })
+        slot.reacts(fn() { model.omnibox_field.focused() }, fn(focused : Bool) -> Unit {
+          if focused {
+            had_focus.v = true
+            return
+          }
+          if had_focus.v && signals::untracked(model.omnibox_editing) {
+            let pressing_drop = match drop_pressing {
+              Some(p) => p.v
+              None => false
+            }
+            if !pressing_drop {
+              emit(ShellIntent::OmniboxBlur)
+            }
+          }
+        }, at_start=false)
+        return
+      }
+      let _ = headless::button(
+        slot,
+        fn() { "Address Bar" },
+        fn(_e) -> Unit { emit(ShellIntent::OmniboxFocus) },
+        fn(btn_v : view::View, btn : headless::Button) -> Unit {
+          // The ring goes round the whole capsule (what a person sees as the address field).
+          shell_focus_ring(cap, fn() { !is_inline_editing() && btn.focus_shown() }, SP_8)
+          let _ = btn_v
+          .fill()
+          .height(view::Live::Is(Some(SHELL_ADDRESS_H)))
           .row(view::Live::Is(true))
           .lines_up(view::Live::Is(Some(view::Along::Middle)))
-          .shrink(view::Live::Is(1.0))
-          .clips(view::Live::Is(true))
-          .lays_out_alone()
-          tw.pick(fn() { addr_empty.get() }, at_once=true, fn(label : view::View, placeholder : Bool) -> Unit {
-            let words = <ui::Text
-              in={label}
-              size={TX_ROW}
-              weight={if placeholder { 400 } else { 500 }}
-              color_by=>{if placeholder { sidebar_dimmed_ink(model.dark(), sidebar_paper()) } else { shell_frame_ink(model.dark()) }}
-              text_by=>{
-                if placeholder {
-                  "Search..."
-                } else {
-                  let (h, rest) = shell_url_parts(model.active_url())
-                  if h == "" { rest } else { h }
-                }
-              }
-            />
-            shell_fade_overflow(tw, words)
+          .padding(view::Live::By(fn() { (if windows_flyout() { 7.0 } else { SP_10 }, SP_0, SP_4, SP_0) }))
+          .gap(view::Live::Is(SP_10))
+          // Zen's identity icon: search magnifier when empty/no active tab, the site's own icon on HTTPS, a warning
+          // shield on plain HTTP, and a globe on real internal URLs (e.g. `chrome://settings/`).
+          let sec_c = signals::computed(fn(_prev) -> OmniboxSecurity { model.omnibox_security() })
+          let addr_empty = signals::computed(fn(_prev) -> Bool {
+            model.active_tab_id() == "" || model.active_url().trim() == ""
           })
-        })
-        match hooks {
-          Some(h) => match h.address_inline_slot {
-            Some(cb) => cb(btn_v)
+          let _ = btn_v.box(fn(ic : view::View) -> Unit {
+            let _ = ic.width(view::Live::Is(Some(SP_16))).height(view::Live::Is(Some(SP_16))).rigid().center()
+            ic.show(fn() { !addr_empty.get() && sec_c.get() is OmniboxSecurity::SecureHttps }, at_once=true, fn(fv : view::View) -> Unit {
+              // (laid over its 16pt slot: a mark hung in the field's end, its own 4pt corner, not the field's)
+              let _ = fv.over(view::Live::Is(true))
+              let _ = shell_favicon_tile(fv, model.active_url, size=SP_16, scope_by=model.favicon_scope, alone=false, dark_by=model.dark)
+            })
+            ic.show(fn() { addr_empty.get() || !(sec_c.get() is OmniboxSecurity::SecureHttps) }, at_once=true, fn(gl : view::View) -> Unit {
+              let _ = shell_icon_by(
+                gl,
+                fn() {
+                  if addr_empty.get() {
+                    ICON_SEARCH
+                  } else {
+                    match sec_c.get() {
+                      OmniboxSecurity::InsecureHttp => ICON_SHIELD
+                      OmniboxSecurity::EditingSearch => ICON_SEARCH
+                      _ => ICON_GLOBE
+                    }
+                  }
+                },
+                size=IC_MD,
+                color_by=fn() {
+                  if !addr_empty.get() && sec_c.get() is OmniboxSecurity::InsecureHttp {
+                    lg::surface_for(model.dark()).warning
+                  } else {
+                    shell_frame_ink_secondary(model.dark())
+                  }
+                },
+              )
+            })
+          })
+          let _ = btn_v.box(fn(tw : view::View) -> Unit {
+            let _ = tw
+            .grow(view::Live::Is(1.0))
+            .basis(view::Live::Is(Some(0.0)))
+            .min_width(view::Live::Is(Some(0.0)))
+            .height(view::Live::Is(Some(SP_24)))
+            .row(view::Live::Is(true))
+            .lines_up(view::Live::Is(Some(view::Along::Middle)))
+            .shrink(view::Live::Is(1.0))
+            .clips(view::Live::Is(true))
+            .lays_out_alone()
+            tw.pick(fn() { addr_empty.get() }, at_once=true, fn(label : view::View, placeholder : Bool) -> Unit {
+              let words = <ui::Text
+                in={label}
+                size={TX_ROW}
+                weight={if placeholder { 400 } else { 500 }}
+                color_by=>{if placeholder { sidebar_dimmed_ink(model.dark(), sidebar_paper()) } else { shell_frame_ink(model.dark()) }}
+                text_by=>{
+                  if placeholder {
+                    "Search..."
+                  } else {
+                    let (h, rest) = shell_url_parts(model.active_url())
+                    if h == "" { rest } else { h }
+                  }
+                }
+              />
+              shell_fade_overflow(tw, words)
+            })
+          })
+          match hooks {
+            Some(h) => match h.address_inline_slot {
+              Some(cb) => cb(btn_v)
+              None => ()
+            }
             None => ()
           }
-          None => ()
-        }
-      },
-    )
-    cap.show(fn() { revealed() || controls_open() || cap.focus_within() }, fn(acts : view::View) -> Unit {
+        },
+      )
+    })
+    cap.show(fn() { !is_inline_editing() && (revealed() || controls_open() || cap.focus_within()) }, fn(acts : view::View) -> Unit {
       let fade_in = motion::NodeWay::new(0.0)
       shell_go(fade_in, acts, 1.0, 150.0)
       let _ = acts.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).rigid().alpha(view::Live::By(fn() { fade_in.shown(acts) }))
@@ -3919,6 +4035,182 @@ pub fn build_omnibox_palette(
   })
 }
 
+///| Compact floating suggestion dropdown anchored directly beneath the sidebar
+///| inline address capsule (Zen-aligned). Overlays Favorites/Tabs without
+///| shifting sidebar layout, caps at 5 rows, and maintains strict contrast &
+///| viewport-clip invariants in both Light and Dark themes.
+fn build_inline_address_dropdown(
+  root : view::View,
+  model : ShellModel,
+  emit : (ShellIntent) -> Unit,
+  cap_ref : signals::Ref[Option[view::View]],
+  drop_ref : signals::Ref[Option[view::View]],
+  drop_pressing : signals::Ref[Bool],
+  top_y : () -> Double,
+  left_inset : () -> Double,
+  trailing_inset : () -> Double,
+) -> Unit {
+  let is_editing = fn() -> Bool { model.omnibox_editing() }
+  let has_rows = fn() -> Bool {
+    model.omnibox_editing() && model.omnibox_suggest().open && model.omnibox_suggest().items.length() > 0
+  }
+  let _ = root.box(fn(ov : view::View) -> Unit {
+    let _ = ov.over(view::Live::Is(true)).points(view::Live::Is(false))
+    // Non-swallowing click-outside observer: pressing outside both the address
+    // capsule and suggestion dropdown exits inline edit mode cleanly.
+    // Pressing inside the dropdown arms `drop_pressing` briefly so focus loss
+    // from pointer-down does not cancel before the row's `on_press` fires, while
+    // OS window focus loss during mere hover still blurs cleanly.
+    let mut last_down = signals::untracked(fn() -> Int { ov.window_downs() })
+    ov.reacts(fn() -> Int { ov.window_downs() }, fn(cnt : Int) -> Unit {
+      if cnt == last_down {
+        return
+      }
+      last_down = cnt
+      if !signals::untracked(is_editing) {
+        drop_pressing.v = false
+        return
+      }
+      let (dx, dy) = ov.window_down_point()
+      let in_box = fn(v_opt : Option[view::View]) -> Bool {
+        match v_opt {
+          Some(v) if v.alive() => {
+            let (vx, vy, vw, vh) = v.placed_window_now()
+            vw > 0.0 && vh > 0.0 && dx >= vx && dx <= vx + vw && dy >= vy && dy <= vy + vh
+          }
+          _ => false
+        }
+      }
+      if in_box(drop_ref.v) {
+        drop_pressing.v = true
+        ov.at_moment(ov.cause_at() + 250.0, fn() { drop_pressing.v = false })
+      } else {
+        drop_pressing.v = false
+        if !in_box(cap_ref.v) {
+          emit(ShellIntent::OmniboxBlur)
+        }
+      }
+    })
+    ov.show(has_rows, at_once=true, fn(layer : view::View) -> Unit {
+      let _ = layer
+      .over(view::Live::Is(true), edges=(Some(SP_0), Some(SP_0), Some(SP_0), None))
+      .margin(view::Live::By(fn() { (left_inset(), top_y(), trailing_inset(), 0.0) }))
+      .padding(view::Live::Is((SP_4, SP_4, SP_4, SP_4)))
+      .gap(view::Live::Is(SP_2))
+      .radius(view::Live::Is(SP_12))
+      .clips(view::Live::Is(true))
+      .points(view::Live::Is(true))
+      .ground(view::Live::By(fn() { lg::surface_for(model.dark()).card }))
+      .edge(view::Live::By(fn() {
+        let d = model.dark()
+        (1.0, if d { 0xFFFFFF24L } else { 0x0000001CL })
+      }))
+      .says(view::Live::Is(Some(view::said(view::Role::Region, label="Inline Address Suggestions"))))
+      drop_ref.v = Some(layer)
+      let compact_rows = fn() -> Array[ShellOmniboxRow] {
+        let all = palette_rows(model.omnibox_suggest().items)
+        if all.length() <= 5 {
+          all
+        } else {
+          let out : Array[ShellOmniboxRow] = []
+          let mut i = 0
+          while i < 5 {
+            out.push(all[i])
+            i += 1
+          }
+          out
+        }
+      }
+      layer.each(
+        compact_rows,
+        fn(r : ShellOmniboxRow) -> String { r.key },
+        fn(slot : view::View, row_sig : signals::Signal[ShellOmniboxRow]) -> Unit {
+          let row_sel = signals::computed(fn(_prev) -> Bool {
+            model.omnibox_suggest().selected == row_sig.get().idx
+          })
+          let _ = headless::button(
+            slot,
+            fn() { row_sig.get().title },
+            fn(_e) -> Unit {
+              drop_pressing.v = false
+              emit(ShellIntent::OmniboxSelectIndex(row_sig.untracked().idx))
+            },
+            fn(b : view::View, btn : headless::Button) -> Unit {
+              let _ = b
+              .fill()
+              .row(view::Live::Is(true))
+              .lines_up(view::Live::Is(Some(view::Along::Middle)))
+              .height(view::Live::Is(Some(SP_32)))
+              .padding(view::Live::Is((SP_8, SP_0, SP_8, SP_0)))
+              .gap(view::Live::Is(SP_8))
+              .radius(view::Live::Is(SP_12))
+              .clips(view::Live::Is(true))
+              .ground(view::Live::By(fn() {
+                let d = model.dark()
+                if row_sel.get() {
+                  if d { 0x1D4ED8FFL } else { 0x0066CCFFL }
+                } else if btn.hovered() || btn.pressed() {
+                  shell_wash(d)
+                } else {
+                  0x00000000L
+                }
+              }))
+              b.reacts(fn() { btn.hovered() }, fn(hov : Bool) -> Unit {
+                if hov {
+                  emit(ShellIntent::OmniboxHoverIndex(row_sig.untracked().idx))
+                }
+              }, at_start=false)
+              let _ = b.box(fn(ic : view::View) -> Unit {
+                let _ = ic.width(view::Live::Is(Some(SP_16))).height(view::Live::Is(Some(SP_16))).rigid().center()
+                let is_glyph = fn() -> Bool { !omnibox_row_shows_site(row_sig.get(), ns=(model.favicon_scope)()) }
+                ic.show(is_glyph, at_once=true, fn(g : view::View) -> Unit {
+                  let _ = shell_icon_by(
+                    g,
+                    fn() { row_sig.get().icon_name },
+                    size=IC_SM,
+                    color_by=fn() {
+                      if row_sel.get() { 0xFFFFFFFFL } else { lg::surface_for(model.dark()).ink_secondary }
+                    },
+                  )
+                })
+                ic.show(fn() { !is_glyph() }, at_once=true, fn(s : view::View) -> Unit {
+                  let _ = s.over(view::Live::Is(true))
+                  let _ = shell_favicon_tile(s, fn() { row_sig.get().url }, size=SP_16, scope_by=model.favicon_scope, alone=false, dark_by=model.dark)
+                })
+              })
+              let _ = b.box(fn(tw : view::View) -> Unit {
+                let _ = tw
+                .grow(view::Live::Is(1.0))
+                .shrink(view::Live::Is(1.0))
+                .basis(view::Live::Is(Some(SP_0)))
+                .min_width(view::Live::Is(Some(SP_0)))
+                .row(view::Live::Is(true))
+                .lines_up(view::Live::Is(Some(view::Along::Middle)))
+                .clips(view::Live::Is(true))
+                let _ = <ui::Text
+                  in={tw}
+                  size={12.5}
+                  weight={500}
+                  lines={1}
+                  color_by=>{
+                    if row_sel.get() {
+                      0xFFFFFFFFL
+                    } else {
+                      lg::surface_for(model.dark()).ink
+                    }
+                  }
+                  text_by=>{row_sig.get().title}
+                />.allow_ellipsis(view::Live::Is(true))
+              })
+            },
+          )
+        },
+        at_once=true,
+      )
+    })
+  })
+}
+
 ///| building a page column. Reuses the exact Space-tinted frame ground,
 ///| traffic-light inset, flat navigation buttons, non-glass `build_address_capsule`,
 ///| Favorites grid, Folders, Today divider, tab rows, and Space carousel bar.
@@ -3931,6 +4223,7 @@ pub fn build_embedded_sidebar(
   top_inset~ : Option[() -> Double] = None,
   trailing_inset~ : Option[() -> Double] = None,
   show_address~ : Option[() -> Bool] = None,
+  inline_address~ : Bool = false,
   on_drag_rect~ : Option[(Double, Double, Double, Double) -> Unit] = None,
   footer_slot~ : Option[(view::View) -> Unit] = None,
   bar_leading_slot~ : Option[(view::View) -> Unit] = None,
@@ -3946,6 +4239,9 @@ pub fn build_embedded_sidebar(
   let windows_flyout = fn() { ui::platform() == 3 && !(model.dock)().sidebar_open }
   let toolbar_height = fn() { if windows_flyout() { 36.0 } else { SHELL_TOP_ROW_H } }
   let frame_built : signals::Ref[Bool] = ui::ref_new(false)
+  let cap_ref : signals::Ref[Option[view::View]] = ui::ref_new(None)
+  let drop_ref : signals::Ref[Option[view::View]] = ui::ref_new(None)
+  let drop_pressing : signals::Ref[Bool] = ui::ref_new(false)
   let eff_leading_inset = fn() -> Double {
     match leading_inset {
       Some(f) => {
@@ -4105,12 +4401,26 @@ pub fn build_embedded_sidebar(
           p.show(addr_visible, at_once=true, fn(row : view::View) -> Unit {
             let _ = row.row(view::Live::Is(true)).rigid().height(view::Live::Is(Some(SHELL_ADDRESS_H)))
             .margin(view::Live::By(fn() { (if windows_flyout() { 3.0 } else { SP_0 }, SP_0, SP_0, 1.0) }))
-            build_address_capsule(row, model, emit, hooks, revealed=fn() { sb_hovered.get() }, sidebar_paper=sidebar_paper, windows_flyout=windows_flyout)
+            build_address_capsule(row, model, emit, hooks, revealed=fn() { sb_hovered.get() }, sidebar_paper=sidebar_paper, windows_flyout=windows_flyout, inline_edit=inline_address, cap_ref=Some(cap_ref), drop_pressing=Some(drop_pressing))
           })
         }),
       )
     })
   })
+
+  if inline_address {
+    build_inline_address_dropdown(
+      root,
+      model,
+      emit,
+      cap_ref,
+      drop_ref,
+      drop_pressing,
+      fn() { eff_top_inset() + toolbar_height() + SP_4 + SHELL_ADDRESS_H + SP_4 },
+      fn() { SP_8 + (if windows_flyout() { 3.0 } else { SP_0 }) },
+      eff_trailing_inset,
+    )
+  }
 
   frame_built.v = true
 }

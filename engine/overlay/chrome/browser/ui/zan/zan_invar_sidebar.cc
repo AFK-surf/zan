@@ -582,6 +582,9 @@ ZanInvarSidebar::~ZanInvarSidebar() {
   cached_omnibox_seq_ = 0;
   cached_omnibox_query_.clear();
   cached_omnibox_matches_.clear();
+  omnibox_notify_sidebar_ = false;
+  inline_address_focus_seq_ = 0;
+  inline_address_initial_url_.clear();
   snapshot_coalesce_timer_.Stop();
   collapse_subscription_ = {};
   window_group_subscription_ = {};
@@ -1306,6 +1309,7 @@ void ZanInvarSidebar::OnActiveProfileChanged(BrowserWindowInterface* host,
   cached_omnibox_seq_ = 0;
   cached_omnibox_query_.clear();
   cached_omnibox_matches_.clear();
+  omnibox_notify_sidebar_ = false;
   if (auto* active = GetActiveBrowser()) {
     active_space_id_ = WindowSpace(active);
   }
@@ -1887,10 +1891,53 @@ void ZanInvarSidebar::StopOmniboxSession() {
   if (omnibox_session_) {
     omnibox_session_->Stop();
   }
+  omnibox_notify_sidebar_ = false;
   cached_omnibox_profile_id_.clear();
   cached_omnibox_seq_ = 0;
   cached_omnibox_query_.clear();
   cached_omnibox_matches_.clear();
+}
+
+bool ZanInvarSidebar::FocusInlineAddressBar(const std::string& initial_url) {
+  if (in_focus_inline_address_ || !IsAttached()) {
+    return false;
+  }
+#if BUILDFLAG(IS_WIN)
+  // Windows Texture Host (`ZanInvarTextureViewWin`) does not forward keyboard/IME
+  // events into the sidebar surface; fall back to the floating command overlay.
+  if (shell_view_ && shell_view_->IsUsingTextureHost()) {
+    return false;
+  }
+#endif
+  if (!host_view_ || !host_view_->IsDrawn()) {
+    return false;
+  }
+  base::WeakPtr<ZanInvarSidebar> self = weak_factory_.GetWeakPtr();
+  in_focus_inline_address_ = true;
+  ++inline_address_focus_seq_;
+  inline_address_initial_url_ = initial_url;
+  if (void* native = NativePopupOpenerView()) {
+    FocusInvarNativeViewPlatform(host_view_, native);
+  }
+  if (!self) {
+    return false;
+  }
+  PushSnapshot();
+  if (self) {
+    self->in_focus_inline_address_ = false;
+  }
+  return true;
+}
+
+void ZanInvarSidebar::NotifyOverlayVisibilityChanged(bool visible) {
+  if (surface_id_ <= 0) {
+    return;
+  }
+  if (visible) {
+    PushSnapshotInternal(/*notify_overlay=*/false);
+  } else {
+    ScheduleCoalescedSnapshot();
+  }
 }
 
 base::DictValue ZanInvarSidebar::FlushAndBuildOverlaySnapshot(
@@ -1959,7 +2006,24 @@ void ZanInvarSidebar::SetInsets(int top_inset, int leading_inset) {
   }
 }
 
+void ZanInvarSidebar::SyncOverlayOmniboxForPush(base::DictValue& snap) const {
+  if (omnibox_notify_sidebar_) {
+    snap.Remove("omnibox");
+  } else if (cached_omnibox_seq_ > 0 &&
+             cached_omnibox_profile_id_ == GetActiveProfileId()) {
+    base::DictValue omni;
+    omni.Set("seq", static_cast<int>(cached_omnibox_seq_));
+    omni.Set("query", cached_omnibox_query_);
+    omni.Set("matches", cached_omnibox_matches_.Clone());
+    snap.Set("omnibox", std::move(omni));
+  }
+}
+
 void ZanInvarSidebar::PushSnapshot() {
+  PushSnapshotInternal(/*notify_overlay=*/true);
+}
+
+void ZanInvarSidebar::PushSnapshotInternal(bool notify_overlay) {
   snapshot_coalesce_timer_.Stop();
   snapshot_gate_.ClearPending();
   // (inside a batch: one push at its end, HandleTabBatch)
@@ -2015,7 +2079,8 @@ void ZanInvarSidebar::PushSnapshot() {
     return;
   }
 #endif
-  if (shell_view_) {
+  if (notify_overlay && shell_view_) {
+    SyncOverlayOmniboxForPush(snap);
     shell_view_->NotifyOverlaySnapshotUpdated(snap);
     if (!weak) {
       return;
@@ -3237,6 +3302,10 @@ void ZanInvarSidebar::HandleInvokeJson(uint64_t req_id,
       Reply(reply_surface_id, req_id, true, base::Value(false));
       return;
     }
+    const bool from_overlay =
+        shell_view_ && shell_view_->overlay() &&
+        shell_view_->overlay()->surface().id == reply_surface_id;
+    omnibox_notify_sidebar_ = !from_overlay;
     cached_omnibox_profile_id_ = active_pid;
     cached_omnibox_seq_ = seq;
     cached_omnibox_query_ = query;
@@ -3252,8 +3321,12 @@ void ZanInvarSidebar::HandleInvokeJson(uint64_t req_id,
                   self->cached_omnibox_seq_ != expected_seq) {
                 return;
               }
-              self->shell_view_->NotifyOverlaySnapshotUpdated(
-                  self->BuildSnapshot());
+              if (self->omnibox_notify_sidebar_) {
+                self->PushSnapshotInternal(/*notify_overlay=*/false);
+              } else {
+                self->shell_view_->NotifyOverlaySnapshotUpdated(
+                    self->BuildSnapshotInternal(/*for_overlay=*/true));
+              }
             },
             weak_factory_.GetWeakPtr(), seq));
     return;
@@ -4572,8 +4645,11 @@ void ZanInvarSidebar::OnOmniboxResults(const std::string& profile_id,
   cached_omnibox_query_ = query;
   cached_omnibox_matches_ = std::move(matches);
   PrefetchFaviconsForMatchList(cached_omnibox_matches_);
-  if (shell_view_) {
-    shell_view_->NotifyOverlaySnapshotUpdated(BuildSnapshot());
+  if (omnibox_notify_sidebar_) {
+    PushSnapshotInternal(/*notify_overlay=*/false);
+  } else if (shell_view_) {
+    shell_view_->NotifyOverlaySnapshotUpdated(
+        BuildSnapshotInternal(/*for_overlay=*/true));
   }
 }
 
@@ -4685,6 +4761,10 @@ void ZanInvarSidebar::Reply(int32_t target_surface_id,
 }
 
 base::DictValue ZanInvarSidebar::BuildSnapshot() const {
+  return BuildSnapshotInternal(/*for_overlay=*/false);
+}
+
+base::DictValue ZanInvarSidebar::BuildSnapshotInternal(bool for_overlay) const {
   ++snapshot_counters_.builds;
   base::DictValue snap;
   const std::string active_profile_id = GetActiveProfileId();
@@ -4736,7 +4816,24 @@ base::DictValue ZanInvarSidebar::BuildSnapshot() const {
   snap.Set("sidebarExpandOnHover",
            state_controller_ ? state_controller_->IsExpandOnHoverEnabled()
                              : false);
-  if (cached_omnibox_seq_ > 0 &&
+#if BUILDFLAG(IS_WIN)
+  const bool inline_addr_supported =
+      !(shell_view_ && shell_view_->IsUsingTextureHost());
+#else
+  const bool inline_addr_supported = true;
+#endif
+  snap.Set("inlineAddressSupported", inline_addr_supported);
+  snap.Set("overlayOpen",
+           shell_view_ && shell_view_->overlay() &&
+               shell_view_->overlay()->IsShowing());
+  if (inline_address_focus_seq_ > 0) {
+    snap.Set("inlineAddressFocusSeq",
+             static_cast<int>(inline_address_focus_seq_));
+    snap.Set("inlineAddressInitialUrl", inline_address_initial_url_);
+  }
+  const bool include_omnibox =
+      for_overlay ? !omnibox_notify_sidebar_ : omnibox_notify_sidebar_;
+  if (include_omnibox && cached_omnibox_seq_ > 0 &&
       cached_omnibox_profile_id_ == active_profile_id) {
     base::DictValue omni;
     omni.Set("seq", static_cast<int>(cached_omnibox_seq_));
@@ -5020,6 +5117,9 @@ void ZanInvarSidebar::DetachSurface() {
   cached_omnibox_seq_ = 0;
   cached_omnibox_query_.clear();
   cached_omnibox_matches_.clear();
+  omnibox_notify_sidebar_ = false;
+  inline_address_focus_seq_ = 0;
+  inline_address_initial_url_.clear();
   snapshot_coalesce_timer_.Stop();
   update_status_poll_timer_.Stop();
   snapshot_gate_.Reset();

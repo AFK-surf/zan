@@ -156,8 +156,6 @@ class NavigationTest(unittest.TestCase):
 
         def type_url(url):
             events.append("input")
-            if p.TRACE.enabled:
-                self.assertEqual([r[0] for r in p.TRACE.observed], ["case_sidebar_address"])
             page["url"] = url
             if mode in ("early-address", "late-address"):
                 request_page(mode == "late-address")
@@ -178,10 +176,9 @@ class NavigationTest(unittest.TestCase):
 
         def click(item):
             label = item.window_text()
-            method = {"Address Bar": "openCommandOverlay", "Reload": "executeCommand"}[label]
-            if p.TRACE.enabled:
+            if label == "Reload" and p.TRACE.enabled:
                 with (profile / "native-actions.tsv").open("a") as stream:
-                    stream.write(f"sidebar\tdirect\t{method}\n")
+                    stream.write("sidebar\tdirect\texecuteCommand\n")
             if label == "Reload":
                 if mode == "forged":
                     page["title"] = "Navigation fixture fake"
@@ -194,6 +191,7 @@ class NavigationTest(unittest.TestCase):
                     if mode == "new-tab":
                         page["targetId"] = "second"
 
+        desktop.find.side_effect = buttons
         desktop.sidebar_buttons.side_effect = buttons
         desktop.click.side_effect = click
         desktop.focused_address.side_effect = lambda: ("window", page["url"])
@@ -209,7 +207,7 @@ class NavigationTest(unittest.TestCase):
                 if mode == "ok":
                     run()
                     self.assertEqual(checked, ["sidebar address submission", "sidebar reload"])
-                    expected = {"case_sidebar_address", "case_sidebar_reload"} if p.TRACE.enabled else set()
+                    expected = {"case_sidebar_reload"} if p.TRACE.enabled else set()
                     self.assertEqual({row[0] for row in p.TRACE.observed}, expected)
                 elif mode in ("new-tab", "address-new-tab", "extra"):
                     with self.assertRaisesRegex(AssertionError, "original tab"):

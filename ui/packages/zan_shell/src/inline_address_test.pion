@@ -1,0 +1,218 @@
+import "lg"
+import "ui"
+import "view"
+
+fn inline_addr_fixture_json(
+  focus_seq~ : Int = 0,
+  initial_url~ : String = "",
+  top_toolbar~ : Bool = false,
+  overlay_open~ : Bool = false,
+  inline_supported~ : Bool = true,
+  active_tab_id~ : Int = 102,
+  dark~ : Bool = false,
+  omnibox_json~ : String = "",
+) -> String {
+  let focus_part = if focus_seq > 0 {
+    ",\"inlineAddressFocusSeq\":\{focus_seq},\"inlineAddressInitialUrl\":\"\{initial_url}\""
+  } else {
+    ""
+  }
+  let omni_part = if omnibox_json != "" { ",\"omnibox\":" + omnibox_json } else { "" }
+  "{\"windowId\":\"w-inline\",\"activeProfileId\":\"Default\",\"activeSpaceId\":\"sp-work\",\"darkMode\":" +
+  (if dark { "true" } else { "false" }) +
+  ",\"topToolbarVisible\":" + (if top_toolbar { "true" } else { "false" }) +
+  ",\"overlayOpen\":" + (if overlay_open { "true" } else { "false" }) +
+  ",\"inlineAddressSupported\":" + (if inline_supported { "true" } else { "false" }) +
+  ",\"sidebarWidth\":240,\"activeTabId\":\{active_tab_id},\"activeUrl\":\"https://docs.zen-browser.app/guide\",\"activeSecurityLevel\":\"secure\",\"canGoBack\":true,\"canGoForward\":false" +
+  focus_part + omni_part +
+  ",\"spaces\":[{\"id\":\"sp-work\",\"name\":\"Work\",\"profileId\":\"Default\"}]" +
+  ",\"favorites\":[{\"id\":\"fav-1\",\"title\":\"Docs\",\"url\":\"https://docs.zen-browser.app\"}]" +
+  ",\"tabs\":[{\"id\":101,\"title\":\"Pinned Mail\",\"url\":\"https://mail.example.com\",\"spaceId\":\"sp-work\",\"pinned\":true},{\"id\":102,\"title\":\"Zen Guide\",\"url\":\"https://docs.zen-browser.app/guide\",\"spaceId\":\"sp-work\"}]}"
+}
+
+test "Sidebar inline address bar: click enters inline edit with zero layout shift, live suggestions overlay <= 5 rows, keyboard nav/submit/escape, and host Cmd+L focusSeq" {
+  with_zan_test_globals(fn() {
+    let calls : Array[String] = []
+    let store = SidebarStore::new(77, fn(m, p) { calls.push("\{m}:\{p}") }, fn(_, _, _, _) { () })
+    store.apply_snapshot(parse_snapshot_json(inline_addr_fixture_json()))
+
+    let t = ui::Tester::tree(
+      fn(root : view::View) -> Unit { build_sidebar_view(root, store) },
+      w=240.0,
+      h=800.0,
+      theme=lg::ui_theme,
+    )
+    t.draw()
+
+    // Record resting geometry of Address Bar Host and Favorites/Tabs below it.
+    let cap_rest = t.get(view::Role::Region, label="Address Bar Host").rect
+    let fav_rest = t.get(view::Role::Button, label="Docs").rect
+    let tab_rest = t.get(view::Role::Button, label="Pinned Mail").rect
+    debug_assert(cap_rest.3 == 36.0, "resting address capsule height is 36pt")
+
+    // 1. Clicking sidebar Address Bar enters inline editing without openCommandOverlay.
+    calls.clear()
+    t.click(view::Role::Button, label="Address Bar")
+    t.draw()
+    debug_assert(store.inline_address_editing.untracked(), "clicking Address Bar enters inline edit mode")
+    debug_assert(calls.length() == 0, "clicking Address Bar emits zero RPCs (local focus transition): " + calls.join(","))
+    debug_assert(t.query(view::Role::TextField, label="Address Bar") is Some(_), "inline TextField mounted")
+    debug_assert(store.url_field.focused(), "inline TextField is focused")
+    debug_assert(store.url_field.text() == "https://docs.zen-browser.app/guide", "inline TextField prefilled with active URL")
+
+    // Verify ZERO layout shift when entering inline editing.
+    let cap_edit = t.get(view::Role::Region, label="Address Bar Host").rect
+    let fav_edit = t.get(view::Role::Button, label="Docs").rect
+    let tab_edit = t.get(view::Role::Button, label="Pinned Mail").rect
+    debug_assert(cap_edit.1 == cap_rest.1 && cap_edit.3 == 36.0, "address capsule stays 36pt at same Y")
+    debug_assert(fav_edit.1 == fav_rest.1 && tab_edit.1 == tab_rest.1, "Favorites and Tabs do not shift on inline edit")
+
+    // 2. Typing emits omniboxQuery (newTab=false); receiving 6 matches shows compact <= 5 row overlay.
+    t.act(view::Role::TextField, view::Action::SetText("zen"), label="Address Bar")
+    t.draw()
+    let mut saw_query = false
+    for c in calls {
+      if c.starts_with("omniboxQuery:") && c.contains("\"query\":\"zen\"") && c.contains("\"newTab\":false") {
+        saw_query = true
+      }
+    }
+    debug_assert(saw_query, "editing inline address emits omniboxQuery(newTab=false): " + calls.join(","))
+
+    let seq = store.omnibox_req_seq.v
+    let omni_json = "{\"seq\":\{seq},\"query\":\"zen\",\"matches\":[" +
+      "{\"category\":\"url\",\"title\":\"Zen Browser Docs\",\"url\":\"https://docs.zen-browser.app\",\"subtitle\":\"docs.zen-browser.app\",\"fillIntoEdit\":\"docs.zen-browser.app\",\"relevance\":1200}," +
+      "{\"category\":\"history\",\"title\":\"Zen Release Notes\",\"url\":\"https://zen-browser.app/release-notes\",\"subtitle\":\"zen-browser.app/release-notes\",\"fillIntoEdit\":\"zen-browser.app/release-notes\",\"relevance\":1100}," +
+      "{\"category\":\"bookmark\",\"title\":\"Zen Shortcuts\",\"url\":\"https://docs.zen-browser.app/shortcuts\",\"subtitle\":\"docs.zen-browser.app/shortcuts\",\"fillIntoEdit\":\"docs.zen-browser.app/shortcuts\",\"relevance\":1000}," +
+      "{\"category\":\"search\",\"title\":\"zen vertical tabs\",\"url\":\"https://www.google.com/search?q=zen+vertical+tabs\",\"subtitle\":\"Google Search\",\"fillIntoEdit\":\"zen vertical tabs\",\"relevance\":900}," +
+      "{\"category\":\"search\",\"title\":\"zen compact mode\",\"url\":\"https://www.google.com/search?q=zen+compact+mode\",\"subtitle\":\"Google Search\",\"fillIntoEdit\":\"zen compact mode\",\"relevance\":800}," +
+      "{\"category\":\"search\",\"title\":\"zen sixth hidden item\",\"url\":\"https://www.google.com/search?q=zen+sixth\",\"subtitle\":\"Google Search\",\"fillIntoEdit\":\"zen sixth\",\"relevance\":700}" +
+      "]}"
+    store.apply_snapshot(parse_snapshot_json(inline_addr_fixture_json(omnibox_json=omni_json)))
+    t.draw()
+
+    let drop = t.get(view::Role::Region, label="Inline Address Suggestions")
+    let drop_btns = t.all(view::Role::Button, within=drop)
+    debug_assert(drop_btns.length() == 5, "inline suggestions capped at 5 rows, got \{drop_btns.length()}")
+    // Dropdown overlays without pushing Favorites/Tabs down.
+    debug_assert(t.get(view::Role::Button, label="Docs").rect.1 == fav_rest.1, "dropdown does not push Favorites down")
+    debug_assert(t.get(view::Role::Button, label="Pinned Mail").rect.1 == tab_rest.1, "dropdown does not push Tabs down")
+
+    // Craft, contrast, shadow-clip, and fanout gates in Light mode with dropdown open.
+    lg::assert_apple_ui(t, label="zan-inline-addr-light")
+    t.assert_shadow_clip(sigma=2.5, include_viewport=true, label="zan-inline-addr-light")
+    debug_assert(t.contrast_faults().length() == 0, "light inline address contrast_faults == 0")
+    debug_assert(t.fanout_faults().length() == 0, "light inline address fanout_faults == 0")
+
+    // 3. Keyboard ArrowDown x2 -> selects index 1 -> Enter navigates to index 1 + omniboxStop + exits edit.
+    t.key(ui::key_code_down)
+    t.key(ui::key_code_down)
+    t.draw()
+    debug_assert(store.inline_address_selected_index.untracked() == 1, "ArrowDown x2 selects row 1")
+
+    // Also verify Dark mode craft/contrast gates with selected suggestion row!
+    store.apply_snapshot(parse_snapshot_json(inline_addr_fixture_json(dark=true, omnibox_json=omni_json)))
+    t.draw()
+    lg::assert_apple_ui(t, label="zan-inline-addr-dark")
+    t.assert_shadow_clip(sigma=2.5, include_viewport=true, label="zan-inline-addr-dark")
+    debug_assert(t.contrast_faults().length() == 0, "dark inline address contrast_faults == 0")
+    debug_assert(t.fanout_faults().length() == 0, "dark inline address fanout_faults == 0")
+
+    calls.clear()
+    t.key(ui::key_enter)
+    t.draw()
+    debug_assert(!store.inline_address_editing.untracked(), "Enter exits inline edit mode")
+    debug_assert(calls.contains("omniboxStop:{}"), "Enter dispatches omniboxStop")
+    debug_assert(
+      calls.contains("navigate:{\"url\":\"https://zen-browser.app/release-notes\"}"),
+      "Enter submits selected suggestion URL: " + calls.join(","),
+    )
+
+    // 4. Host-triggered Cmd/Ctrl+L (`inlineAddressFocusSeq`) enters inline edit; Escape cancels & restores URL.
+    calls.clear()
+    store.apply_snapshot(parse_snapshot_json(inline_addr_fixture_json(focus_seq=1, initial_url="https://docs.zen-browser.app/guide")))
+    t.draw()
+    debug_assert(store.inline_address_editing.untracked(), "host inlineAddressFocusSeq=1 enters inline edit")
+    debug_assert(store.url_field.focused(), "host inlineAddressFocusSeq=1 focuses TextField")
+
+    t.act(view::Role::TextField, view::Action::SetText("unsaved-draft"), label="Address Bar")
+    t.draw()
+    calls.clear()
+    t.key(ui::key_escape)
+    t.draw()
+    debug_assert(!store.inline_address_editing.untracked(), "Escape exits inline edit")
+    debug_assert(calls.contains("omniboxStop:{}"), "Escape dispatches omniboxStop")
+    debug_assert(!calls.join(",").contains("navigate:"), "Escape does not navigate")
+    debug_assert(t.query(view::Role::Button, label="Address Bar") is Some(_), "Escape restores Address Bar button")
+    debug_assert(store.url_field.text() == "https://docs.zen-browser.app/guide", "Escape restores original URL")
+
+    // 5. Enabling topToolbarVisible while editing cleanly exits inline edit & stops omnibox.
+    store.apply_snapshot(parse_snapshot_json(inline_addr_fixture_json(focus_seq=2, initial_url="https://docs.zen-browser.app/guide")))
+    t.draw()
+    debug_assert(store.inline_address_editing.untracked(), "focus_seq=2 re-enters inline edit")
+    t.act(view::Role::TextField, view::Action::SetText("bar"), label="Address Bar")
+    t.draw()
+    calls.clear()
+    store.apply_snapshot(parse_snapshot_json(inline_addr_fixture_json(focus_seq=3, initial_url="https://docs.zen-browser.app/guide", top_toolbar=true)))
+    t.draw()
+    debug_assert(!store.inline_address_editing.untracked(), "topToolbarVisible=true exits inline edit")
+    debug_assert(calls.contains("omniboxStop:{}"), "passive exit via topToolbarVisible emits omniboxStop")
+    debug_assert(store.omnibox_matches.untracked().length() == 0, "passive exit clears omnibox matches")
+    // Unblocking topToolbarVisible must NOT replay focus_seq=3 that arrived while blocked!
+    store.apply_snapshot(parse_snapshot_json(inline_addr_fixture_json(focus_seq=3, initial_url="https://docs.zen-browser.app/guide", top_toolbar=false)))
+    t.draw()
+    debug_assert(!store.inline_address_editing.untracked(), "blocked focus_seq=3 must not replay after unblock")
+
+    // 6. Host overlayOpen=true passively exits inline edit, stops omnibox, and advances seq.
+    store.apply_snapshot(parse_snapshot_json(inline_addr_fixture_json(focus_seq=4, initial_url="https://docs.zen-browser.app/guide")))
+    t.draw()
+    debug_assert(store.inline_address_editing.untracked(), "focus_seq=4 enters inline edit")
+    t.act(view::Role::TextField, view::Action::SetText("ov"), label="Address Bar")
+    t.draw()
+    calls.clear()
+    store.apply_snapshot(parse_snapshot_json(inline_addr_fixture_json(focus_seq=5, initial_url="https://docs.zen-browser.app/guide", overlay_open=true)))
+    t.draw()
+    debug_assert(!store.inline_address_editing.untracked(), "overlayOpen=true exits inline edit")
+    debug_assert(calls.contains("omniboxStop:{}"), "overlayOpen=true passive exit emits omniboxStop")
+    store.apply_snapshot(parse_snapshot_json(inline_addr_fixture_json(focus_seq=5, initial_url="https://docs.zen-browser.app/guide", overlay_open=false)))
+    t.draw()
+    debug_assert(!store.inline_address_editing.untracked(), "overlayOpen=false does not replay focus_seq=5")
+
+    // 7. Switching active tab passively exits inline edit and clears stale suggestions before omnibox sync.
+    store.apply_snapshot(parse_snapshot_json(inline_addr_fixture_json(focus_seq=6, initial_url="https://docs.zen-browser.app/guide")))
+    t.draw()
+    t.act(view::Role::TextField, view::Action::SetText("tab"), label="Address Bar")
+    t.draw()
+    let tab_seq = store.omnibox_req_seq.v
+    let tab_omni = "{\"seq\":\{tab_seq},\"query\":\"tab\",\"matches\":[{\"category\":\"url\",\"title\":\"Old Tab Match\",\"url\":\"https://old.example\",\"subtitle\":\"old.example\",\"fillIntoEdit\":\"old.example\",\"relevance\":1000}]}"
+    store.apply_snapshot(parse_snapshot_json(inline_addr_fixture_json(focus_seq=6, omnibox_json=tab_omni)))
+    t.draw()
+    debug_assert(store.omnibox_matches.untracked().length() == 1, "match loaded before tab switch")
+    calls.clear()
+    store.apply_snapshot(parse_snapshot_json(inline_addr_fixture_json(focus_seq=6, active_tab_id=101, omnibox_json=tab_omni)))
+    t.draw()
+    debug_assert(!store.inline_address_editing.untracked(), "tab switch exits inline edit")
+    debug_assert(calls.contains("omniboxStop:{}"), "tab switch passive exit emits omniboxStop")
+    debug_assert(store.omnibox_matches.untracked().length() == 0, "tab switch clears stale omnibox matches")
+
+    // 8. Windows Texture Host (`inlineAddressSupported=false`) falls back to floating command overlay on click.
+    store.apply_snapshot(parse_snapshot_json(inline_addr_fixture_json(focus_seq=6, inline_supported=false)))
+    t.draw()
+    calls.clear()
+    t.click(view::Role::Button, label="Address Bar")
+    t.draw()
+    debug_assert(!store.inline_address_editing.untracked(), "inlineAddressSupported=false never enters inline edit")
+    debug_assert(
+      calls.contains("openCommandOverlay:{\"intent\":\"navigate\",\"scope\":\"all\",\"initialQuery\":\"https://docs.zen-browser.app/guide\"}"),
+      "inlineAddressSupported=false falls back to openCommandOverlay: " + calls.join(","),
+    )
+
+    // 9. Fresh surface baseline with non-zero inlineAddressFocusSeq advances baseline without replaying stale focus.
+    let fresh_calls : Array[String] = []
+    let fresh = SidebarStore::new(78, fn(m, p) { fresh_calls.push("\{m}:\{p}") }, fn(_, _, _, _) { () })
+    fresh.apply_snapshot(parse_snapshot_json(inline_addr_fixture_json(focus_seq=9, initial_url="https://stale.example")))
+    debug_assert(!fresh.inline_address_editing.untracked(), "first-snapshot baseline must not replay stale focus_seq=9")
+    debug_assert(fresh.last_inline_address_focus_seq.v == 9, "first-snapshot baseline advances last_inline_address_focus_seq")
+
+    t.dispose()
+  })
+}

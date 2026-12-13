@@ -142,6 +142,9 @@ class ZanInvarSidebar : public TabStripModelObserver,
   void SetInsets(int top_inset, int leading_inset);
   void SetFlyoutCornerRadii(int top_radius_dip, int bottom_radius_dip);
   void MarkExplicitSidebarToggle(bool target_collapsed);
+  bool IsAttached() const { return attached_to_host_view_ && surface_id_ > 0; }
+  bool FocusInlineAddressBar(const std::string& initial_url);
+  void NotifyOverlayVisibilityChanged(bool visible);
   // Handles Ctrl/Cmd+W on an active pinned tab (Zen unload-switch policy).
   // Returns true if the active tab was pinned and handled (consumed).
   bool HandleClosePinnedTabShortcut();
@@ -320,6 +323,9 @@ class ZanInvarSidebar : public TabStripModelObserver,
              bool ok,
              const base::Value& value);
   base::DictValue BuildSnapshot() const;
+  base::DictValue BuildSnapshotInternal(bool for_overlay) const;
+  void SyncOverlayOmniboxForPush(base::DictValue& snap) const;
+  void PushSnapshotInternal(bool notify_overlay);
   std::optional<int> FindTabIndexById(TabStripModel* model, int tab_id) const;
   // The sidebar's batch actions (`batchTabs`): the whole target checked once
   // against the window as the sidebar draws it, then the single actions'
@@ -454,6 +460,10 @@ class ZanInvarSidebar : public TabStripModelObserver,
   uint64_t cached_omnibox_seq_ = 0;
   std::string cached_omnibox_query_;
   base::ListValue cached_omnibox_matches_;
+  bool omnibox_notify_sidebar_ = false;
+  uint64_t inline_address_focus_seq_ = 0;
+  std::string inline_address_initial_url_;
+  bool in_focus_inline_address_ = false;
   base::flat_map<int, PendingArchive> pending_archives_;
   base::flat_map<TabStripModel*, std::unique_ptr<PendingModelObserver>>
       pending_model_observers_;

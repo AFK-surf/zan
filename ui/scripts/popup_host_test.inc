@@ -196,6 +196,7 @@ struct Sidebar {
   void OnSplitTabChanged(const SplitTabChange&);
   void PushSnapshot() {}
   void StopOmniboxSession() {}
+  void NotifyOverlayVisibilityChanged(bool) {}
   PopupOrigin origin{"one","Profile",{1,1}};
   PopupOrigin CurrentPopupOrigin() const { return origin; }
   TabStripModel model;

@@ -124,12 +124,16 @@ test "sidebar Light & Dark at 240x800 reuse Farview shell_ui, pass Apple UI gate
     t.key(ui::key_enter)
     debug_assert(calls.length() == nav_before_unfocused, "unfocused Return must not fire navigate")
 
-    // Clicking Farview's non-glass Address Bar capsule opens the navigate Omnibox Palette!
+    // Clicking Farview's non-glass Address Bar capsule enters inline editing mode (Zen-aligned).
     t.click(view::Role::Button, label="Address Bar")
+    t.draw()
     debug_assert(
-      calls.contains("openCommandOverlay:{\"intent\":\"navigate\",\"scope\":\"all\",\"initialQuery\":\"https://example.com/docs\"}"),
-      "Address Bar capsule opens navigate palette with active URL",
+      store.inline_address_editing.untracked() && t.query(view::Role::TextField, label="Address Bar") is Some(_),
+      "Address Bar capsule enters inline editing mode with active URL",
     )
+    t.key(ui::key_escape)
+    t.draw()
+    debug_assert(!store.inline_address_editing.untracked(), "Escape exits inline editing mode")
 
     // Switch Space (Profile 1) & open Favorite
     t.click(view::Role::Button, label="Space Personal")
