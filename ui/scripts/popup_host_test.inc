@@ -13,6 +13,7 @@
 #define BUILDFLAG(x) (x)
 #define IS_MAC 1
 #include "chrome/browser/ui/zan/zan_popup.h"
+#include "chrome/browser/ui/zan/zan_tab_batch_policy.h"
 
 namespace gfx {
 struct Point {
@@ -204,6 +205,7 @@ struct Sidebar {
   Widget* shell_view_=&host;
   bool attached_to_host_view_=true;
   int surface_id_=1;
+  zan::SnapshotCounters snapshot_counters_;
   WeakFactory weak_factory_;
   base::DictValue BuildSnapshot() const { return {}; }
   void* NativePopupOpenerView(bool require_drawn=true) const;

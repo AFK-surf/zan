@@ -71,9 +71,14 @@ def make_m160_pin_harness() -> str:
 #include <utility>
 #include <vector>
 #include "chrome/browser/ui/zan/zan_win_layout_policy.h"
+#include "chrome/browser/ui/zan/zan_tab_batch_policy.h"
 
 #define BUILDFLAG(X) 0
 #define FROM_HERE 0
+struct NullLog {
+  template <class T> NullLog& operator<<(const T&) { return *this; }
+};
+#define VLOG(n) NullLog()
 
 namespace base {
 using DictValue = std::string;
@@ -148,6 +153,8 @@ class ZanInvarSidebar : public TabStripModelObserver {
   int surface_id_ = 1;
   bool initial_snapshot_pushed_ = false;
   zan::ZanSnapshotGate snapshot_gate_;
+  zan::SnapshotBatch snapshot_batch_;
+  zan::SnapshotCounters snapshot_counters_;
   FakeTimer snapshot_coalesce_timer_;
   struct Shell { void NotifyOverlaySnapshotUpdated(const base::DictValue&) {} };
   Shell* shell_view_ = nullptr;

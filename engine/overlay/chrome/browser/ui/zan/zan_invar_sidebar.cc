@@ -1765,9 +1765,14 @@ void ZanInvarSidebar::PopupClosed(const PopupOrigin& origin,
                                 InvarNativeViewHasFocusPlatform(NativePopupOpenerView()));
   snap.Set("popupClosed", std::move(event));
   auto json = base::WriteJson(snap);
-  if (json && surface_id_ > 0 && loader->is_loaded())
+  if (json) {
+    ++snapshot_counters_.encodes;
+  }
+  if (json && surface_id_ > 0 && loader->is_loaded()) {
+    ++snapshot_counters_.direct_pushes;
     loader->push_snapshot()(surface_id_, json->data(),
                             static_cast<uint32_t>(json->size()));
+  }
 }
 
 void ZanInvarSidebar::StopOmniboxSession() {
@@ -1789,8 +1794,12 @@ base::DictValue ZanInvarSidebar::FlushAndBuildOverlaySnapshot(
   snapshot_gate_.ClearPending();
   base::DictValue snap = BuildSnapshot();
   if (surface_id_ > 0 && ZanInvarLoader::Get()->is_loaded()) {
-    if (std::optional<std::string> encoded = base::WriteJson(snap);
-        encoded && snapshot_gate_.ShouldPush(*encoded)) {
+    std::optional<std::string> encoded = base::WriteJson(snap);
+    if (encoded) {
+      ++snapshot_counters_.encodes;
+    }
+    if (encoded && snapshot_gate_.ShouldPush(*encoded)) {
+      ++snapshot_counters_.direct_pushes;
 #if BUILDFLAG(IS_WIN)
       if (shell_view_ && shell_view_->IsUsingTextureHost()) {
         legacy_snapshot_dirty_ = true;
@@ -1845,38 +1854,74 @@ void ZanInvarSidebar::SetInsets(int top_inset, int leading_inset) {
 void ZanInvarSidebar::PushSnapshot() {
   snapshot_coalesce_timer_.Stop();
   snapshot_gate_.ClearPending();
+  // (inside a batch: one push at its end, HandleTabBatch)
+  if (snapshot_batch_.Hold()) {
+    ++snapshot_counters_.held;
+    return;
+  }
   if (surface_id_ <= 0 || !ZanInvarLoader::Get()->is_loaded()) {
     return;
   }
+  ++snapshot_counters_.push_builds;
   base::DictValue snap = BuildSnapshot();
   std::optional<std::string> encoded = base::WriteJson(snap);
   if (!encoded) {
     return;
   }
+  ++snapshot_counters_.encodes;
   if (!snapshot_gate_.ShouldPush(*encoded)) {
     return;
   }
+  ++snapshot_counters_.pushes;
+  // The library takes the snapshot across the ABI and the shell and overlay
+  // are told of it: any of them can close the window and this sidebar with it
+  // (a batch's last push included), so nothing here is touched after one that
+  // has.
+  auto weak = weak_factory_.GetWeakPtr();
 #if BUILDFLAG(IS_WIN)
   if (shell_view_ && shell_view_->IsUsingTextureHost()) {
     legacy_snapshot_dirty_ = true;
     shell_view_->OnSidebarSnapshotEncoded(*encoded);
+    if (!weak) {
+      return;
+    }
   } else {
     legacy_snapshot_dirty_ = false;
     ZanInvarLoader::Get()->push_snapshot()(
         surface_id_, encoded->data(), static_cast<uint32_t>(encoded->size()));
+    if (!weak) {
+      return;
+    }
     if (shell_view_) {
       shell_view_->OnSidebarSnapshotEncoded(*encoded);
+      if (!weak) {
+        return;
+      }
     }
     ZanWinVsyncPump::Get()->Kick(reinterpret_cast<uint64_t>(this));
   }
 #else
   ZanInvarLoader::Get()->push_snapshot()(
       surface_id_, encoded->data(), static_cast<uint32_t>(encoded->size()));
+  if (!weak) {
+    return;
+  }
 #endif
   if (shell_view_) {
     shell_view_->NotifyOverlaySnapshotUpdated(snap);
+    if (!weak) {
+      return;
+    }
   }
   initial_snapshot_pushed_ = true;
+  // (each push and what snapshots cost so far, for a run started with
+  // --enable-logging=stderr --vmodule=zan_invar_sidebar=2; silent otherwise)
+  VLOG(2) << "zan snapshot push bytes=" << encoded->size()
+          << " builds=" << snapshot_counters_.builds
+          << " encodes=" << snapshot_counters_.encodes
+          << " pushes=" << snapshot_counters_.pushes
+          << " direct_pushes=" << snapshot_counters_.direct_pushes
+          << " held=" << snapshot_counters_.held;
 }
 
 std::string ZanInvarSidebar::GetFaviconScopeKey() const {
@@ -2726,12 +2771,15 @@ void ZanInvarSidebar::HandleInvokeJson(uint64_t req_id,
       return;
     }
     base::WeakPtr<ZanInvarSidebar> self = weak_factory_.GetWeakPtr();
-    model->CloseWebContentsAt(
-        *idx, TabCloseTypes::CLOSE_USER_GESTURE |
-                  TabCloseTypes::CLOSE_CREATE_HISTORICAL_TAB);
+    CloseTabForUser(model, *idx);
     if (self) {
       self->Reply(reply_surface_id, req_id, true, base::Value(true));
     }
+    return;
+  }
+
+  if (method == "batchTabs") {
+    HandleTabBatch(model, params, reply_surface_id, req_id);
     return;
   }
 
@@ -3271,18 +3319,8 @@ void ZanInvarSidebar::HandleInvokeJson(uint64_t req_id,
     Profile* prof = active_browser->GetProfile();
     const std::string pid = ProfileIdFor(prof);
     auto* store = ZanSharedStore::GetInstance();
-    if (!prof || prof->IsOffTheRecord() || prof->IsGuestSession() ||
-        !ZanSharedStore::IsSafeProfileId(pid) || !store) {
-      Reply(reply_surface_id, req_id, false,
-            base::Value("profile_store_unavailable"));
-      return;
-    }
-    // Block all Profile mutations while legacy migration is still pending or
-    // failed (e.g. corrupt global.json), so user actions can never create a
-    // bare profiles/<id>.json that flips profileStatus to "ok" and seals off
-    // recovery on the next launch.
-    if (!GlobalProfileMigrationGate().IsWritable(pid)) {
-      Reply(reply_surface_id, req_id, false, base::Value("profile_not_ready"));
+    if (std::string err; !ProfileStoreWritable(prof, pid, &err)) {
+      Reply(reply_surface_id, req_id, false, base::Value(err));
       return;
     }
     auto send_write_reply = base::BindOnce(
@@ -3505,9 +3543,7 @@ void ZanInvarSidebar::HandleInvokeJson(uint64_t req_id,
           return;
         }
       }
-      tab_placements_by_profile_[pid][tid] = TabPlacement{space_id, folder_id};
-      SaveSessionTab(wc);
-      PushSnapshot();
+      PlaceTabInFolder(pid, tid, wc, space_id, folder_id);
       Reply(reply_surface_id, req_id, true, base::Value(true));
       return;
     }
@@ -4365,10 +4401,12 @@ void ZanInvarSidebar::Reply(int32_t target_surface_id,
 }
 
 base::DictValue ZanInvarSidebar::BuildSnapshot() const {
+  ++snapshot_counters_.builds;
   base::DictValue snap;
   const std::string active_profile_id = GetActiveProfileId();
   base::DictValue caps;
   caps.Set("popupV1", true);
+  caps.Set("tabBatchV1", true);
   snap.Set("hostCaps", std::move(caps));
   snap.Set("windowId", window_id_);
   snap.Set("activeProfileId", active_profile_id);
@@ -4712,6 +4750,284 @@ void ZanInvarSidebar::DetachSurface() {
   }
   composited_corners_ = false;
   composed_ = false;
+}
+
+// Whether the strip a batch runs on still stands: told when it is destroyed
+// (TabStripModelObserver stops observing by itself when either side goes).
+class ZanTabBatchStripWatch : public TabStripModelObserver {
+ public:
+  explicit ZanTabBatchStripWatch(TabStripModel* model) {
+    model->AddObserver(this);
+  }
+  void OnTabStripModelDestroyed(TabStripModel* /*model*/) override {
+    gone = true;
+  }
+  bool gone = false;
+};
+
+void ZanInvarSidebar::CloseTabForUser(TabStripModel* model, int index) {
+  model->CloseWebContentsAt(index,
+                            TabCloseTypes::CLOSE_USER_GESTURE |
+                                TabCloseTypes::CLOSE_CREATE_HISTORICAL_TAB);
+}
+
+void ZanInvarSidebar::PlaceTabInFolder(const std::string& pid,
+                                       int tab_id,
+                                       content::WebContents* wc,
+                                       const std::string& space_id,
+                                       const std::string& folder_id) {
+  tab_placements_by_profile_[pid][tab_id] = TabPlacement{space_id, folder_id};
+  SaveSessionTab(wc);
+  PushSnapshot();
+}
+
+bool ZanInvarSidebar::ProfileStoreWritable(Profile* prof,
+                                           const std::string& pid,
+                                           std::string* err) const {
+  if (!prof || prof->IsOffTheRecord() || prof->IsGuestSession() ||
+      !ZanSharedStore::IsSafeProfileId(pid) || !ZanSharedStore::GetInstance()) {
+    *err = "profile_store_unavailable";
+    return false;
+  }
+  // Block all Profile mutations while legacy migration is still pending or
+  // failed (e.g. corrupt global.json), so user actions can never create a
+  // bare profiles/<id>.json that flips profileStatus to "ok" and seals off
+  // recovery on the next launch.
+  if (!GlobalProfileMigrationGate().IsWritable(pid)) {
+    *err = "profile_not_ready";
+    return false;
+  }
+  return true;
+}
+
+std::string ZanInvarSidebar::EffectiveSpaceId(
+    std::set<std::string>* profile_spaces) const {
+  // (zan_effective_space_id, over the Spaces BuildSnapshot tells)
+  const std::string pid = GetActiveProfileId();
+  std::string first_of_profile;
+  std::string first_any;
+  for (const base::Value& item : cached_spaces_) {
+    const base::DictValue* sp = item.GetIfDict();
+    const std::string* sid = sp ? sp->FindString("id") : nullptr;
+    if (!sid) {
+      continue;
+    }
+    if (first_any.empty()) {
+      first_any = *sid;
+    }
+    const std::string owner = EffectiveSpaceProfileId(*sp);
+    if (pid.empty() || owner.empty() || owner == pid) {
+      if (profile_spaces) {
+        profile_spaces->insert(*sid);
+      }
+      if (first_of_profile.empty()) {
+        first_of_profile = *sid;
+      }
+    }
+  }
+  return !active_space_id_.empty()   ? active_space_id_
+         : !first_of_profile.empty() ? first_of_profile
+         : !first_any.empty()        ? first_any
+                                     : std::string("default");
+}
+
+zan::TabBatchView ZanInvarSidebar::BuildTabBatchView(
+    TabStripModel* model) const {
+  // (what BuildSnapshot tells the sidebar, read the way model.pion reads it)
+  zan::TabBatchView v;
+  v.window_id = window_id_;
+  v.profile_id = GetActiveProfileId();
+  v.space_id = EffectiveSpaceId(&v.profile_spaces);
+  const auto placements = tab_placements_by_profile_.find(v.profile_id);
+  const int active_index = model->active_index();
+  for (int i = 0; i < model->count(); ++i) {
+    content::WebContents* wc = model->GetWebContentsAt(i);
+    if (!wc || IsEmptyPlaceholderTab(wc)) {
+      continue;
+    }
+    zan::TabBatchTab t;
+    t.id = sessions::SessionTabHelper::IdForTab(wc).id();
+    if (i == active_index) {
+      v.active_id = t.id;
+    }
+    t.space_id = active_space_id_;
+    if (placements != tab_placements_by_profile_.end()) {
+      if (auto pit = placements->second.find(t.id);
+          pit != placements->second.end()) {
+        t.space_id = pit->second.space_id;
+        t.folder_id = pit->second.folder_id;
+      }
+    }
+    if (const auto split = model->GetSplitForTab(i); split.has_value()) {
+      t.split_id = split->ToString();
+    }
+    t.pinned = model->IsTabPinned(i);
+    t.muted = wc->IsAudioMuted();
+    const std::string url = wc->GetVisibleURL().spec();
+    t.copyable = ShouldCopyTabUrl(url);
+    t.refused_by_folder = IsBlankOrInternalNewTab(url);
+    t.archive_pending = pending_archives_.contains(t.id);
+    v.tabs.push_back(std::move(t));
+  }
+  if (cached_favorites_profile_id_ == v.profile_id) {
+    for (const base::Value& item : cached_folders_) {
+      const base::DictValue* f = item.GetIfDict();
+      const std::string* id = f ? f->FindString("id") : nullptr;
+      if (!id || id->empty()) {
+        continue;
+      }
+      const std::string* sp = f->FindString("spaceId");
+      v.folders.push_back({*id, sp ? *sp : std::string(),
+                           f->FindBool("collapsed").value_or(false)});
+    }
+  }
+  return v;
+}
+
+void ZanInvarSidebar::HandleTabBatch(TabStripModel* model,
+                                     const base::DictValue& params,
+                                     int32_t reply_surface_id,
+                                     uint64_t req_id) {
+  const std::string* op_name = params.FindString("op");
+  const std::optional<zan::TabBatchOp> op =
+      op_name ? zan::ParseTabBatchOp(*op_name) : std::nullopt;
+  const base::ListValue* raw_ids = params.FindList("ids");
+  const std::string* window = params.FindString("window");
+  const std::string* profile = params.FindString("profile");
+  const std::string* space = params.FindString("space");
+  const std::string* folder = params.FindString("folderId");
+  if (!op || !raw_ids || !window || !profile || !space ||
+      (*op == zan::TabBatchOp::kFolder && !folder)) {
+    Reply(reply_surface_id, req_id, false, base::Value("batch_invalid"));
+    return;
+  }
+  zan::TabBatchRequest req;
+  req.op = *op;
+  req.window_id = *window;
+  req.profile_id = *profile;
+  req.space_id = *space;
+  req.folder_id = folder ? *folder : std::string();
+  for (const base::Value& item : *raw_ids) {
+    if (!item.is_int()) {
+      Reply(reply_surface_id, req_id, false, base::Value("batch_invalid"));
+      return;
+    }
+    req.ids.push_back(item.GetInt());
+  }
+  BrowserWindowInterface* active = GetActiveBrowser();
+  Profile* prof = active ? active->GetProfile() : nullptr;
+  const std::string pid = ProfileIdFor(prof);
+  if (std::string err; *op == zan::TabBatchOp::kFolder &&
+                       !ProfileStoreWritable(prof, pid, &err)) {
+    Reply(reply_surface_id, req_id, false, base::Value(err));
+    return;
+  }
+  // The whole target, once: any tab short and nothing is done.
+  const zan::TabBatchView view = BuildTabBatchView(model);
+  std::string why;
+  const std::optional<std::vector<int>> verified =
+      zan::VerifyTabBatch(req, view, &why);
+  if (!verified) {
+    Reply(reply_surface_id, req_id, false, base::Value(why));
+    return;
+  }
+  const std::vector<int> plan = zan::PlanTabBatch(req, view, *verified);
+  // Each step is the single action's own; what they push is held and pushed
+  // once at the end. A step can run observers that close or move tabs, switch
+  // the window's strip, Profile or Space, or close the window and this sidebar
+  // with it. So each id is found again (one gone is skipped), and the batch
+  // stops, as far as it got, once the strip it was checked on is gone or no
+  // longer the window's, or the window shows another Profile or Space; a
+  // sidebar gone does nothing more at all, not even reply. A close the page
+  // asks about (beforeunload) is left with the person: it is `waiting`, not
+  // done, and its removal, when they agree, pushes as any removal does.
+  // Reply: {total, done, waiting, stopped: "" | "strip" | "space"}.
+  auto weak = weak_factory_.GetWeakPtr();
+  ZanTabBatchStripWatch strip(model);
+  const zan::SnapshotCounters before = snapshot_counters_;
+  int done = 0;
+  int waiting = 0;
+  std::string stopped;
+  auto stands = [&]() -> bool {
+    BrowserWindowInterface* now = GetActiveBrowser();
+    if (strip.gone || !now || now->GetTabStripModel() != model) {
+      stopped = "strip";
+      return false;
+    }
+    if (GetActiveProfileId() != req.profile_id ||
+        EffectiveSpaceId(nullptr) != req.space_id) {
+      stopped = "space";
+      return false;
+    }
+    return true;
+  };
+  snapshot_batch_.Begin();
+  for (int tab_id : plan) {
+    if (!weak) {
+      return;
+    }
+    if (!stands()) {
+      break;
+    }
+    const std::optional<int> idx = FindTabIndexById(model, tab_id);
+    if (!idx) {
+      continue;
+    }
+    switch (req.op) {
+      case zan::TabBatchOp::kClose:
+        CloseTabForUser(model, *idx);
+        if (!weak) {
+          return;
+        }
+        if (!strip.gone && FindTabIndexById(model, tab_id)) {
+          ++waiting;
+          continue;
+        }
+        break;
+      case zan::TabBatchOp::kPin:
+      case zan::TabBatchOp::kUnpin:
+        model->SetTabPinned(*idx, req.op == zan::TabBatchOp::kPin);
+        break;
+      case zan::TabBatchOp::kMute:
+      case zan::TabBatchOp::kUnmute:
+        SetTabMuted(model->GetWebContentsAt(*idx),
+                    req.op == zan::TabBatchOp::kMute);
+        break;
+      case zan::TabBatchOp::kFolder:
+        PlaceTabInFolder(pid, tab_id, model->GetWebContentsAt(*idx),
+                         req.space_id, req.folder_id);
+        break;
+    }
+    if (!weak) {
+      return;
+    }
+    ++done;
+  }
+  // The batch ends (always: it closes the hold) with one push of what it
+  // changed: the held pushes, and a mute's or unmute's coalesced one (16 ms
+  // later otherwise), which the push takes over.
+  const bool due = snapshot_batch_.End();
+  if (due || snapshot_coalesce_timer_.IsRunning()) {
+    PushSnapshot();
+    if (!weak) {
+      return;
+    }
+  }
+  // (what the batch cost, for a run started with
+  // --enable-logging=stderr --vmodule=zan_invar_sidebar=1; silent otherwise)
+  VLOG(1) << "zan batchTabs op=" << *op_name << " total=" << plan.size()
+          << " done=" << done << " waiting=" << waiting << " stopped="
+          << stopped << " builds="
+          << snapshot_counters_.builds - before.builds
+          << " encodes=" << snapshot_counters_.encodes - before.encodes
+          << " pushes=" << snapshot_counters_.pushes - before.pushes
+          << " held=" << snapshot_counters_.held - before.held;
+  base::DictValue result;
+  result.Set("total", static_cast<int>(plan.size()));
+  result.Set("done", done);
+  result.Set("waiting", waiting);
+  result.Set("stopped", stopped);
+  Reply(reply_surface_id, req_id, true, base::Value(std::move(result)));
 }
 
 }  // namespace zan
