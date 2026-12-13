@@ -62,7 +62,10 @@
     "third_party/blink/renderer/core/loader/frame_loader.cc",
     "chrome/browser/ui/views/renderer_context_menu/render_view_context_menu_views.cc",
     "chrome/browser/ui/cocoa/renderer_context_menu/render_view_context_menu_mac_cocoa.mm",
-    "chrome/browser/ui/toasts/toast_controller.cc"
+    "chrome/browser/ui/toasts/toast_controller.cc",
+    "chrome/install_static/chromium_install_modes.h",
+    "chrome/browser/ui/views/frame/browser_window_property_manager_win.cc",
+    "components/embedder_support/user_agent_utils.cc"
   ],
   "upstreamReadOnly": [
     "content/gpu/gpu_child_thread.cc",

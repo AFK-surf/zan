@@ -43,10 +43,11 @@ type dwSnap struct {
 }
 
 type shortcutSpec struct {
-	path   string
-	target string
-	args   string
-	icon   string
+	path           string
+	target         string
+	args           string
+	icon           string
+	appUserModelID string
 }
 
 type fileSnap struct {

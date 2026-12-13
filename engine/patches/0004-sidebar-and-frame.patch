@@ -1,5 +1,5 @@
 diff --git a/chrome/browser/ui/views/frame/BUILD.gn b/chrome/browser/ui/views/frame/BUILD.gn
-index c5d86ed07676b4a91959662c14c6c4ce0cf7cc82..16f390038cdc4c2e8d5279eafde8851f7b9e1abd 100644
+index c5d86ed07676b4a91959662c14c6c4ce0cf7cc82..61837fc4b75e1217628099173fc2620d4a22a71b 100644
 --- a/chrome/browser/ui/views/frame/BUILD.gn
 +++ b/chrome/browser/ui/views/frame/BUILD.gn
 @@ -572,6 +572,7 @@ source_set("vertical_tab_strip_region_view") {
@@ -30,7 +30,17 @@ index c5d86ed07676b4a91959662c14c6c4ce0cf7cc82..16f390038cdc4c2e8d5279eafde8851f
        ":browser_caption_button_container_win",
        ":browser_view_header",
        ":frame",
-@@ -3138,6 +3145,7 @@ source_set("browser_view_tabbed_layout_impl") {
+@@ -1837,6 +1844,9 @@ if (is_win) {
+       "//components/prefs",
+     ]
+     deps = [
++      # ZAN_WIN_TASKBAR_IDENTITY_DEPS
++      "//chrome/browser/ui/zan:zan_hooks",
++      "//chrome/install_static:install_static_util",
+       "//chrome/browser:browser_process",
+       "//chrome/browser:shell_integration",
+       "//chrome/browser/profiles",
+@@ -3138,6 +3148,7 @@ source_set("browser_view_tabbed_layout_impl") {
    if (is_mac) {
      deps += [ "//chrome/browser/ui:fullscreen_util_mac" ]
    }
@@ -38,7 +48,7 @@ index c5d86ed07676b4a91959662c14c6c4ce0cf7cc82..16f390038cdc4c2e8d5279eafde8851f
  }
  
  source_set("browser_frame_view") {
-@@ -3297,6 +3305,9 @@ source_set("multi_contents_view_impl") {
+@@ -3297,6 +3308,9 @@ source_set("multi_contents_view_impl") {
    sources = [ "multi_contents_view.cc" ]
    public_deps = [ ":multi_contents_view" ]
    deps = [

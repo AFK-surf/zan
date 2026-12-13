@@ -13,11 +13,26 @@ import (
 )
 
 type parsedShortcut struct {
-	target   string
-	workDir  string
-	args     string
-	iconPath string
-	iconIdx  int32
+	target         string
+	workDir        string
+	args           string
+	iconPath       string
+	iconIdx        int32
+	appUserModelID string
+}
+
+func utf16PtrToString(p *uint16) string {
+	if p == nil {
+		return ""
+	}
+	const maxUnits = 4096
+	s := unsafe.Slice(p, maxUnits)
+	for i, v := range s {
+		if v == 0 {
+			return syscall.UTF16ToString(s[:i])
+		}
+	}
+	return syscall.UTF16ToString(s)
 }
 
 const (
@@ -100,6 +115,27 @@ func readShortcutCOM(t *testing.T, lnkPath string) parsedShortcut {
 		}
 		out.iconPath = syscall.UTF16ToString(buf)
 		out.iconIdx = iconIdx
+
+		ps, err := sl.queryPropertyStore()
+		if err != nil {
+			return err
+		}
+		defer ps.release()
+
+		var pv propVariant
+		r1, _, _ = syscall.SyscallN(
+			ps.vtbl.GetValue,
+			uintptr(unsafe.Pointer(ps)),
+			uintptr(unsafe.Pointer(&pkeyAppUserModelID)),
+			uintptr(unsafe.Pointer(&pv)),
+		)
+		if hrFailed(r1) {
+			return formatHR("IPropertyStore.GetValue(AppUserModelID)", r1)
+		}
+		defer procPropVariantClear.Call(uintptr(unsafe.Pointer(&pv)))
+		if pv.vt == vtLPWSTR && pv.val != nil {
+			out.appUserModelID = utf16PtrToString((*uint16)(pv.val))
+		}
 		return nil
 	})
 	if err != nil {
@@ -142,15 +178,24 @@ func TestWriteShortcutsCOMRoundtrip(t *testing.T) {
 	if !strings.EqualFold(smMain.iconPath, ico) || smMain.iconIdx != 0 {
 		t.Fatalf("Start Menu icon = (%q, %d), want (%q, 0)", smMain.iconPath, smMain.iconIdx, ico)
 	}
+	if smMain.appUserModelID != zanAppUserModelID {
+		t.Fatalf("Start Menu AppUserModelID = %q, want %q", smMain.appUserModelID, zanAppUserModelID)
+	}
 
 	smUninst := readShortcutCOM(t, filepath.Join(smDir, "Uninstall Zan.lnk"))
 	if !strings.EqualFold(smUninst.target, uninst) || smUninst.args != "--uninstall" {
 		t.Fatalf("Uninstall shortcut = %+v, want target=%q args=--uninstall", smUninst, uninst)
 	}
+	if smUninst.appUserModelID != "" {
+		t.Fatalf("Uninstall shortcut AppUserModelID = %q, want empty", smUninst.appUserModelID)
+	}
 
 	desk := readShortcutCOM(t, filepath.Join(deskDir, "Zan.lnk"))
 	if !strings.EqualFold(desk.target, launcher) {
 		t.Fatalf("Desktop target = %q, want %q", desk.target, launcher)
+	}
+	if desk.appUserModelID != zanAppUserModelID {
+		t.Fatalf("Desktop AppUserModelID = %q, want %q", desk.appUserModelID, zanAppUserModelID)
 	}
 
 	// Missing icon file must NOT fail and must leave IconLocation unset.
