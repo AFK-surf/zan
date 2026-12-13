@@ -54,7 +54,9 @@ enum class EmptyTabCommandAction {
 // invisible empty-window placeholder.
 // Matches Zen (`browser-commands-js.patch:39-45`, `prefs/zen/zen.yaml:20-21`):
 // - `close_tab` (Ctrl/Cmd+W) while empty closes the window when
-//   `close_window_with_empty` is true (default), otherwise no-ops.
+//   `close_window_with_empty` is true (default) AND `has_other_real_tabs` is
+//   false; if any real tab still exists in the strip (e.g. a discarded pinned
+//   tab or a live tab in another Space), suppress instead of closing the window.
 // - Page/tab-specific actions (`reload`, `stop`, `back`, `forward`,
 //   `duplicate_tab`, `pin_tab`, `copy_url`, `find`, `mute_site`, `split_tab`)
 //   are suppressed (no-op).
@@ -64,11 +66,15 @@ enum class EmptyTabCommandAction {
 constexpr EmptyTabCommandAction DecideCommandOnEmptyPlaceholder(
     std::string_view action,
     bool active_is_placeholder,
-    bool close_window_with_empty = true) noexcept {
+    bool close_window_with_empty = true,
+    bool has_other_real_tabs = false) noexcept {
   if (!active_is_placeholder) {
     return EmptyTabCommandAction::kPassThrough;
   }
   if (action == "close_tab" || action == "closeTab") {
+    if (has_other_real_tabs) {
+      return EmptyTabCommandAction::kSuppress;
+    }
     return close_window_with_empty ? EmptyTabCommandAction::kCloseWindow
                                    : EmptyTabCommandAction::kSuppress;
   }
@@ -84,10 +90,16 @@ constexpr EmptyTabCommandAction DecideCommandOnEmptyPlaceholder(
 // Returns true when inserting a real (non-placeholder) tab into a tab strip
 // that currently holds an invisible placeholder should prune the placeholder
 // with `CLOSE_NONE` (never entering TabRestoreService / Recently Closed).
+// When the placeholder is STILL active after the insert (e.g. a background
+// insert while resting on a placeholder created by unloading the last live
+// pinned tab), defer pruning until `active_tab_changed` switches away so we
+// never accidentally refocus/reload a discarded pinned tab.
 constexpr bool ShouldPrunePlaceholderOnInsert(
     bool inserted_is_placeholder,
-    bool has_existing_placeholder) noexcept {
-  return !inserted_is_placeholder && has_existing_placeholder;
+    bool has_existing_placeholder,
+    bool active_is_placeholder = false) noexcept {
+  return !inserted_is_placeholder && has_existing_placeholder &&
+         !active_is_placeholder;
 }
 
 // Single-source-of-truth visibility decision for a ContentsWebView inside

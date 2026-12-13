@@ -18,6 +18,7 @@ values = values.replace("  const string* GetIfString() const {", """
   const string* GetIfString() const {""")
 
 mock = r'''
+#include "chrome/browser/ui/zan/zan_pinned_tab_policy.h"
 #include "chrome/browser/ui/zan/zan_session_placement.h"
 #include <cassert>
 #include <cctype>
@@ -375,6 +376,30 @@ int main() {
   RestoreTabPlacement(&legacy, {});
   RestoreTabPlacement(&legacy, {{kTabPlacement, "[0]"}});
   assert(!TakeRestoredPlacement(&legacy) && SerializedTabPlacement(&legacy).empty());
+  // Pinned initial URL persists alongside Space/Folder (and standalone when default Space).
+  for (const SessionPlacement& pinned_case : std::vector<SessionPlacement>{
+           {"", "", "https://mail.example.com/inbox"},
+           {"Work", "drafts", "https://docs.example.com/home"}}) {
+    Profile p1, p2;
+    BrowserWindowInterface w1(&p1, 11), w2(&p2, 12);
+    content::WebContents t1(501), t2(502);
+    SaveTabPlacement(&w1, &t1, pinned_case);
+    assert(p1.journal.tabs.contains(501));
+    BindBeforeInsert(&w2, &t2, p1.journal.tabs.at(501));
+    assert(TakeRestoredPlacement(&t2) == pinned_case);
+  }
+  // Dangerous non-HTTP(S) schemes in pinned_url are rejected on both write and restore.
+  for (const string& bad : {string("javascript:alert(1)"), string("file:///etc/passwd"),
+                            string("data:text/html,x"), string("chrome://crash")}) {
+    Profile p;
+    BrowserWindowInterface w(&p, 13);
+    content::WebContents t(503), r(504);
+    SaveTabPlacement(&w, &t, {"Work", "", bad});
+    assert(!p.journal.tabs.contains(503));
+    RestoreTabPlacement(&r, {{kTabPlacement, string(R"(1:["Work","","")") + bad + R"("])"}});
+    RestoreTabPlacement(&r, {{kTabPlacement, string(R"(1:["Work","",")") + bad + R"("])"}});
+    assert(!TakeRestoredPlacement(&r));
+  }
 }
 '''
 with tempfile.TemporaryDirectory() as tmp:

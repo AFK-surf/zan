@@ -415,7 +415,7 @@ fn build_tab_folder_menu_body(
 
     sidebar_ctx_divider(tm)
 
-    // Group 3: Pin/Unpin, Duplicate, Copy URL
+    // Group 3: Pin/Unpin, Reset Pinned Tab, Unload Tab, Duplicate, Copy URL
     sidebar_ctx_row(
       tm,
       fn() {
@@ -437,6 +437,52 @@ fn build_tab_folder_menu_body(
           None => ()
         }
         close()
+      },
+    )
+    tm.show(
+      fn() {
+        match get_tab() {
+          Some(t) => t.pinned && t.pinned_url != "" && t.url != t.pinned_url
+          None => false
+        }
+      },
+      at_once=true,
+      fn(rp_w : view::View) -> Unit {
+        sidebar_ctx_row(
+          rp_w,
+          fn() { "Reset Pinned Tab" },
+          fn() { shell_ui::ICON_UNDO },
+          fn() {
+            match parse_tab_id_str(signals::untracked(target_id_by)) {
+              Some(tid) => (store.invoke)("resetPinnedTab", json_obj_int("id", tid))
+              None => ()
+            }
+            close()
+          },
+        )
+      },
+    )
+    tm.show(
+      fn() {
+        match get_tab() {
+          Some(t) => t.pinned && !t.discarded
+          None => false
+        }
+      },
+      at_once=true,
+      fn(ul_w : view::View) -> Unit {
+        sidebar_ctx_row(
+          ul_w,
+          fn() { "Unload Tab" },
+          fn() { shell_ui::ICON_CLOCK },
+          fn() {
+            match parse_tab_id_str(signals::untracked(target_id_by)) {
+              Some(tid) => (store.invoke)("unloadTab", json_obj_int("id", tid))
+              None => ()
+            }
+            close()
+          },
+        )
       },
     )
     sidebar_ctx_row(
@@ -507,7 +553,14 @@ fn build_tab_folder_menu_body(
       fn() { shell_ui::ICON_CLOSE },
       fn() {
         match parse_tab_id_str(signals::untracked(target_id_by)) {
-          Some(tid) => (store.invoke)("closeTab", json_obj_int("id", tid))
+          Some(tid) => {
+            let is_pinned = match store.tab_by_id(tid) {
+              Some(t) => t.pinned
+              None => false
+            }
+            let payload = if is_pinned { json_obj_int_bool(tid, "force", true) } else { json_obj_int("id", tid) }
+            (store.invoke)("closeTab", payload)
+          }
           None => ()
         }
         close()

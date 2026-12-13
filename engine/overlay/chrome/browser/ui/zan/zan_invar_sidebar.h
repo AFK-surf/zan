@@ -23,6 +23,7 @@
 #include "chrome/browser/profiles/profile_manager_observer.h"
 #include "chrome/browser/ui/tabs/tab_strip_model_observer.h"
 #include "chrome/browser/ui/zan/zan_invar_abi.h"
+#include "chrome/browser/ui/zan/zan_pinned_tab_policy.h"
 #include "chrome/browser/ui/zan/zan_popup.h"
 #include "chrome/browser/ui/zan/zan_shared_store.h"
 #include "chrome/browser/ui/zan/zan_tab_batch_policy.h"
@@ -130,6 +131,9 @@ class ZanInvarSidebar : public TabStripModelObserver,
   void SetInsets(int top_inset, int leading_inset);
   void SetFlyoutCornerRadii(int top_radius_dip, int bottom_radius_dip);
   void MarkExplicitSidebarToggle(bool target_collapsed);
+  // Handles Ctrl/Cmd+W on an active pinned tab (Zen unload-switch policy).
+  // Returns true if the active tab was pinned and handled (consumed).
+  bool HandleClosePinnedTabShortcut();
   void PushSnapshot();
   bool HasPendingSnapshot() const {
     return snapshot_coalesce_timer_.IsRunning() ||
@@ -319,6 +323,18 @@ class ZanInvarSidebar : public TabStripModelObserver,
   std::string EffectiveSpaceId(std::set<std::string>* profile_spaces) const;
   // The single actions' steps, shared by the one-tab RPCs and a batch.
   void CloseTabForUser(TabStripModel* model, int index);
+  void SyncPinnedUrlForTab(TabStripModel* model, int index);
+  void SyncPinnedUrlsForActiveModel();
+  std::vector<PinnedUnloadCandidate> BuildUnloadCandidates(
+      TabStripModel* model,
+      int target_index) const;
+  bool UnloadTabAtIndex(BrowserWindowInterface* active_browser,
+                        TabStripModel* model,
+                        int index);
+  bool HandleCloseTabWithPolicy(BrowserWindowInterface* active_browser,
+                                TabStripModel* model,
+                                int index,
+                                PinnedCloseTrigger trigger);
   void PlaceTabInFolder(const std::string& pid,
                         int tab_id,
                         content::WebContents* wc,
@@ -370,6 +386,7 @@ class ZanInvarSidebar : public TabStripModelObserver,
   struct TabPlacement {
     std::string space_id;
     std::string folder_id;
+    std::string pinned_url = {};
   };
 
   struct PendingArchive {

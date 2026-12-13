@@ -139,6 +139,7 @@ if command -v "$CXX_BIN" >/dev/null 2>&1 && "$CXX_BIN" --version 2>/dev/null | g
     "$ROOT/engine/overlay/chrome/browser/ui/zan/zan_peek_motion_policy.cc" \
     "$ROOT/engine/overlay/chrome/browser/ui/zan/zan_peek_rail_policy.h" \
     "$ROOT/engine/overlay/chrome/browser/ui/zan/zan_peek_rail_lease.h" \
+    "$ROOT/engine/overlay/chrome/browser/ui/zan/zan_pinned_tab_policy.h" \
     "$ROOT/engine/overlay/chrome/browser/ui/zan/zan_invar_mount.h"; do
     if [ -f "$hdr" ]; then
       "$CXX_BIN" -std=c++20 -Wunsafe-buffer-usage -Werror -x c++ -fsyntax-only -I"$ROOT/engine/overlay" "$hdr"

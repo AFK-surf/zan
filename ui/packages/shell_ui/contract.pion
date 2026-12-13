@@ -308,6 +308,9 @@ pub struct ShellTabItem {
   ///| Its page is not loaded (a closed Pinned or Favorite tab keeps its entry): the row is drawn dimmed, and
   ///| pressing it loads the page again.
   pub unloaded : Bool
+  ///| Live Chromium tab discarded from memory (e.g. unloaded pinned tab): favicon dimmed at 0.55 opacity and title
+  ///| drawn in accessible dimmed ink while keeping controls and focus rings crisp.
+  pub discarded : Bool
 }
 
 pub impl Eq for ShellTabItem {
@@ -324,7 +327,8 @@ pub impl Eq for ShellTabItem {
     self.muted == other.muted &&
     self.loading == other.loading &&
     self.split_id == other.split_id &&
-    self.unloaded == other.unloaded
+    self.unloaded == other.unloaded &&
+    self.discarded == other.discarded
   }
 }
 

@@ -159,6 +159,7 @@ base::DictValue GetSiteSecurityInfo(content::WebContents*) {
 struct Placement {
   std::string space_id;
   std::string folder_id;
+  std::string pinned_url;
 };
 
 int main() {

@@ -378,6 +378,7 @@ class ZanInvarSidebar {
   }
   void PushSnapshot();
   void CloseTabForUser(TabStripModel* model, int index);
+  void SyncPinnedUrlForTab(TabStripModel*, int) {}
   void PlaceTabInFolder(const std::string& pid, int tab_id, content::WebContents* wc,
                         const std::string& space_id, const std::string& folder_id);
   bool ProfileStoreWritable(Profile* prof, const std::string& pid, std::string* err) const;

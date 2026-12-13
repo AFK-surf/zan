@@ -29,6 +29,8 @@ bool IsFaviconHostCached(const std::string& scope,
                          const std::string& host_key);
 bool SetTabMuted(content::WebContents* wc, bool muted);
 bool DuplicateTabAtIndex(BrowserWindowInterface* browser, int index);
+bool IsTabDiscarded(content::WebContents* wc);
+bool DiscardTabExternal(content::WebContents* wc);
 
 }  // namespace zan
 

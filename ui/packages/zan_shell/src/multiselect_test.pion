@@ -154,7 +154,7 @@ test "multi-select menu: inside the selection it acts on all of it, outside on t
     calls.clear()
     t.click(view::Role::Button, label="Close Tab")
     t.run_for(120.0)
-    debug_assert(msel_methods(calls, "closeTab") == "{\"id\":7}" && msel_ids(store) == "2,3,4,5", "outside: only Mail closes, selection kept")
+    debug_assert(msel_methods(calls, "closeTab") == "{\"id\":7,\"force\":true}" && msel_ids(store) == "2,3,4,5", "outside: only Mail closes, selection kept")
     // Inside: the batch menu, its rows by what the tabs share.
     open_on("Gamma")
     debug_assert(store.context_menu_kind.untracked() == "tabs" && batch_target_ids(store.context_menu_target_id.untracked()) == "2,3,4,5", "inside: batch kind and target")

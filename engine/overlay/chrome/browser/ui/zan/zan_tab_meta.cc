@@ -69,13 +69,7 @@ void PopulateTabMeta(content::WebContents* wc, base::DictValue& entry) {
   }
   entry.Set("zoomPercent", zoom_percent);
 
-  bool discarded = false;
-  if (auto* lifecycle =
-          resource_coordinator::TabLifecycleUnitExternal::FromWebContents(wc)) {
-    discarded = lifecycle->GetTabState() ==
-                ::mojom::LifecycleUnitState::DISCARDED;
-  }
-  entry.Set("discarded", discarded);
+  entry.Set("discarded", IsTabDiscarded(wc));
 
   int blocked_popups = 0;
   if (auto* popup_helper =
@@ -226,6 +220,31 @@ bool DuplicateTabAtIndex(BrowserWindowInterface* browser, int index) {
     return false;
   }
   return chrome::DuplicateTabAt(browser, index) != nullptr;
+}
+
+bool IsTabDiscarded(content::WebContents* wc) {
+  if (!wc) {
+    return false;
+  }
+  auto* lifecycle =
+      resource_coordinator::TabLifecycleUnitExternal::FromWebContents(wc);
+  return lifecycle &&
+         lifecycle->GetTabState() == ::mojom::LifecycleUnitState::DISCARDED;
+}
+
+bool DiscardTabExternal(content::WebContents* wc) {
+  if (!wc) {
+    return false;
+  }
+  auto* lifecycle =
+      resource_coordinator::TabLifecycleUnitExternal::FromWebContents(wc);
+  if (!lifecycle) {
+    return false;
+  }
+  if (lifecycle->GetTabState() == ::mojom::LifecycleUnitState::DISCARDED) {
+    return true;
+  }
+  return lifecycle->DiscardTab(::mojom::LifecycleUnitDiscardReason::EXTERNAL);
 }
 
 }  // namespace zan

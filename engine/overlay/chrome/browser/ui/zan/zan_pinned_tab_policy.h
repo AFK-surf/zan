@@ -1,0 +1,223 @@
+#ifndef CHROME_BROWSER_UI_ZAN_ZAN_PINNED_TAB_POLICY_H_
+#define CHROME_BROWSER_UI_ZAN_ZAN_PINNED_TAB_POLICY_H_
+
+#include <cstddef>
+#include <limits>
+#include <span>
+#include <string_view>
+
+namespace zan {
+
+// Pure C++20 policy for Zen-aligned pinned tab behavior:
+// - Recording & preserving a pinned tab's initial URL (`pinnedUrl`)
+// - Deciding whether closing a pinned tab unloads/switches or closes
+// - Choosing the next focus target after unloading an active pinned tab
+// - Validating `resetPinnedTab` visibility and execution
+// Zero Chromium header dependencies so offline ASan/UBSan tests compile and
+// exercise the exact production logic.
+
+inline constexpr size_t kMaxPinnedTabUrlBytes = 4096;
+
+constexpr std::string_view TrimPinnedTabUrl(std::string_view raw) noexcept {
+  while (!raw.empty() && (raw.front() == ' ' || raw.front() == '\t' ||
+                          raw.front() == '\r' || raw.front() == '\n')) {
+    raw.remove_prefix(1);
+  }
+  while (!raw.empty() && (raw.back() == ' ' || raw.back() == '\t' ||
+                          raw.back() == '\r' || raw.back() == '\n')) {
+    raw.remove_suffix(1);
+  }
+  return raw;
+}
+
+constexpr bool HasHttpOrHttpsScheme(std::string_view url) noexcept {
+  auto eq_ascii_ci = [](std::string_view a, std::string_view b) noexcept {
+    if (a.size() != b.size()) {
+      return false;
+    }
+    for (size_t i = 0; i < a.size(); ++i) {
+      char ca = a[i];
+      if (ca >= 'A' && ca <= 'Z') {
+        ca = static_cast<char>(ca - 'A' + 'a');
+      }
+      if (ca != b[i]) {
+        return false;
+      }
+    }
+    return true;
+  };
+  if (url.size() > 7 && eq_ascii_ci(url.substr(0, 7), "http://")) {
+    return true;
+  }
+  if (url.size() > 8 && eq_ascii_ci(url.substr(0, 8), "https://")) {
+    return true;
+  }
+  return false;
+}
+
+// Returns a recordable pinned URL (strictly http:// or https://), or empty if
+// the URL uses a non-HTTP(S) scheme (e.g. javascript:, data:, file:, chrome:,
+// about:blank) or exceeds the persistence length cap.
+constexpr std::string_view NormalizePinnedTabUrl(
+    std::string_view raw_url) noexcept {
+  const std::string_view trimmed = TrimPinnedTabUrl(raw_url);
+  if (trimmed.empty() || trimmed.size() > kMaxPinnedTabUrlBytes) {
+    return {};
+  }
+  if (!HasHttpOrHttpsScheme(trimmed)) {
+    return {};
+  }
+  return trimmed;
+}
+
+// Preserves an existing valid pinned URL if already recorded; otherwise
+// captures the tab's current URL at pin/restore time.
+constexpr std::string_view ResolvePinnedUrlOnPin(
+    std::string_view existing_pinned_url,
+    std::string_view current_url) noexcept {
+  const std::string_view existing = NormalizePinnedTabUrl(existing_pinned_url);
+  if (!existing.empty()) {
+    return existing;
+  }
+  return NormalizePinnedTabUrl(current_url);
+}
+
+// Context menu shows "Reset Pinned Tab" only when the tab is pinned, has a
+// recorded initial URL, and has navigated away from that URL.
+constexpr bool ShouldShowResetPinnedTabAction(
+    bool is_pinned,
+    std::string_view pinned_url,
+    std::string_view current_url) noexcept {
+  if (!is_pinned) {
+    return false;
+  }
+  const std::string_view recorded = NormalizePinnedTabUrl(pinned_url);
+  if (recorded.empty()) {
+    return false;
+  }
+  return recorded != NormalizePinnedTabUrl(current_url);
+}
+
+// Executing `resetPinnedTab` is valid whenever the tab is pinned with a valid
+// recorded URL and either has navigated away or is currently discarded (so
+// resetting an unloaded pinned tab activates and reloads it at `pinnedUrl`).
+constexpr bool ShouldExecuteResetPinnedTab(
+    bool is_pinned,
+    std::string_view pinned_url,
+    std::string_view current_url,
+    bool is_discarded) noexcept {
+  if (!is_pinned) {
+    return false;
+  }
+  const std::string_view recorded = NormalizePinnedTabUrl(pinned_url);
+  if (recorded.empty()) {
+    return false;
+  }
+  return is_discarded || recorded != NormalizePinnedTabUrl(current_url);
+}
+
+enum class PinnedCloseTrigger {
+  kShortcut,         // Ctrl/Cmd+W (IDC_CLOSE_TAB)
+  kSidebarRowClose,  // Clicking the row close button (closeTab without force)
+  kContextMenuClose, // Explicit "Close Tab" in right-click menu (force=true)
+  kBatchClose,       // Multi-select batch close
+};
+
+enum class PinnedTabCloseAction {
+  kCloseTab,        // Close and remove the tab from the tab strip
+  kUnloadAndSwitch, // Keep pinned tab, switch focus away if active, DiscardTab
+  kSwitchOrNoop,    // Already-unloaded pinned tab: switch focus away or no-op
+};
+
+// Matches Zen's `onCloseTabShortcut` with `unload-switch` and
+// `closeIfPending = false`:
+// - Unpinned tabs always close.
+// - Explicit context-menu "Close Tab" or batch close closes pinned tabs too.
+// - Ctrl/Cmd+W or row close on a live pinned tab unloads it and switches away.
+// - Ctrl/Cmd+W or row close on an already-unloaded pinned tab never deletes it;
+//   it switches focus to another live tab if active, or no-ops.
+constexpr PinnedTabCloseAction DecidePinnedTabClose(
+    bool is_pinned,
+    bool is_discarded,
+    PinnedCloseTrigger trigger) noexcept {
+  if (!is_pinned) {
+    return PinnedTabCloseAction::kCloseTab;
+  }
+  if (trigger == PinnedCloseTrigger::kContextMenuClose ||
+      trigger == PinnedCloseTrigger::kBatchClose) {
+    return PinnedTabCloseAction::kCloseTab;
+  }
+  return is_discarded ? PinnedTabCloseAction::kSwitchOrNoop
+                      : PinnedTabCloseAction::kUnloadAndSwitch;
+}
+
+struct PinnedUnloadCandidate {
+  int index = -1;
+  bool is_placeholder = false;
+  bool is_being_destroyed = false;
+  bool in_active_space = true;
+  bool is_pinned = false;
+  bool is_discarded = false;
+  bool same_split_as_target = false;
+};
+
+// Picks the next tab to activate before discarding `target_index` (or when
+// blurring away from an already-unloaded pinned tab).
+// Priority:
+//   1. Non-discarded unpinned tab in the active Space (nearest after target,
+//      else nearest before target), excluding same-split partners.
+//   2. Non-discarded pinned tab (other than target) in the active Space
+//      (nearest after target, else nearest before target), excluding same-split partners.
+//   3. -1 if no live non-discarded tab exists in the active Space.
+constexpr int SelectNextTabAfterPinnedUnload(
+    std::span<const PinnedUnloadCandidate> candidates,
+    int target_index) noexcept {
+  auto pick = [&](bool want_pinned) -> int {
+    int best_after = -1;
+    int best_after_dist = std::numeric_limits<int>::max();
+    int best_before = -1;
+    int best_before_dist = std::numeric_limits<int>::max();
+    for (const PinnedUnloadCandidate& c : candidates) {
+      if (c.index < 0 || c.index == target_index || c.is_placeholder ||
+          c.is_being_destroyed || !c.in_active_space || c.is_discarded ||
+          c.same_split_as_target || c.is_pinned != want_pinned) {
+        continue;
+      }
+      if (c.index > target_index) {
+        const int dist = c.index - target_index;
+        if (dist < best_after_dist) {
+          best_after_dist = dist;
+          best_after = c.index;
+        }
+      } else {
+        const int dist = target_index - c.index;
+        if (dist < best_before_dist) {
+          best_before_dist = dist;
+          best_before = c.index;
+        }
+      }
+    }
+    return best_after >= 0 ? best_after : best_before;
+  };
+
+  if (const int unpinned = pick(/*want_pinned=*/false); unpinned >= 0) {
+    return unpinned;
+  }
+  return pick(/*want_pinned=*/true);
+}
+
+// When unloading the currently active tab and no other non-discarded tab exists
+// in the active Space, insert the invisible empty-window placeholder first so
+// the target tab becomes hidden and Chromium's `DiscardTab(EXTERNAL)` succeeds.
+constexpr bool ShouldInsertEmptyPlaceholderForUnload(
+    int next_active_index,
+    bool target_is_active,
+    bool shell_enabled,
+    bool is_normal_browser) noexcept {
+  return target_is_active && next_active_index < 0 && shell_enabled &&
+         is_normal_browser;
+}
+
+}  // namespace zan
+
+#endif  // CHROME_BROWSER_UI_ZAN_ZAN_PINNED_TAB_POLICY_H_

@@ -1136,6 +1136,20 @@ void TestEmptyCanvasCardPolicyAndSurfaceColors() {
   // Non-opaque frame falls back cleanly to kZanFallbackEmptyCanvasColor
   assert(zan::ComputeEmptyCanvasSurfaceColor(0x00000000u) ==
          zan::kZanFallbackEmptyCanvasColor);
+
+  // Unloaded-pinned-tab placeholder invariant: when any real tab remains in
+  // the strip (e.g. discarded pinned tab or live tab in another Space),
+  // Ctrl/Cmd+W on the active placeholder must suppress instead of closing the
+  // window, and background inserts while the placeholder stays active must not
+  // prune it prematurely.
+  assert(zan::DecideCommandOnEmptyPlaceholder("close_tab", true, true, false) ==
+         zan::EmptyTabCommandAction::kCloseWindow);
+  assert(zan::DecideCommandOnEmptyPlaceholder("close_tab", true, true, true) ==
+         zan::EmptyTabCommandAction::kSuppress);
+  assert(zan::DecideCommandOnEmptyPlaceholder("closeTab", true, true, true) ==
+         zan::EmptyTabCommandAction::kSuppress);
+  assert(zan::ShouldPrunePlaceholderOnInsert(false, true, false));
+  assert(!zan::ShouldPrunePlaceholderOnInsert(false, true, true));
 }
 
 }  // namespace
