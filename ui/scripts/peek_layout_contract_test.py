@@ -17,8 +17,8 @@ ROOT = Path(__file__).resolve().parents[2]
 SRC = (ROOT / "engine/overlay/chrome/browser/ui/zan/zan_peek_widget.cc").read_text(encoding="utf-8")
 
 
-def body(start: str) -> str:
-    i = SRC.index(start)
+def body(start: str, start_at: str = "") -> str:
+    i = SRC.index(start, SRC.index(start_at) if start_at else 0)
     depth = 0
     for j in range(SRC.index("{", i), len(SRC)):
         depth += {"{": 1, "}": -1}.get(SRC[j], 0)
@@ -36,20 +36,38 @@ def main() -> int:
     assert "label()->SetFontList(LabelFont());" in SRC, "measured in the font drawn"
     layout = body("  pm::RailLayout CurrentLayout(double close_extra) const {")
     assert "pm::LayOutRail(width(), height(), room_, close_extra)" in layout
-    assert SRC.count("pm::LayOutRail(") == 1 and "pm::FinalCard(" not in SRC, "one layout"
-    for fn in ("  void Layout(PassKey) override {", "  void OnPaint(gfx::Canvas* canvas) override {",
+    assert SRC.count("pm::LayOutRail(") == 1, "one layout"
+    # pm::FinalCard only as the motion's own reference (exact, so a card at rest moves by the identity): what is
+    # laid out, hit tested and drawn is LayOutRail's card.
+    assert SRC.count("pm::FinalCard(") == 2
+    assert "pm::FinalCard(width(), height(), room_)" in body("  pm::Rect Final() const {",
+                                                            start_at="class ZanPeekRootView")
+    assert "pm::FinalCard(panel_.w, panel_.h, room_)" in body("  pm::Rect Final() const {", start_at="class PeekMotion")
+    for fn in ("  void Layout(PassKey) override {",
                "  bool OnMousePressed(const ui::MouseEvent& event) override {"):
         assert "CardBounds()" in body(fn), fn
-    sync = body("  void SyncRail() {")
-    assert "buttons_[i]->SetBoundsRect(gfx::Rect(b.x, b.y, b.w, b.h));" in sync
+    assert "void OnPaint(" not in SRC, "nothing painted but the buttons: the card and pages behind are layers"
+    sync = body("  void SyncRail(const pm::Frame& frame) {")
+    assert "buttons_[i]->SetBoundsRect(gfx::Rect(b.x, b.y, b.w, b.h) + ride);" in sync, "the buttons ride the card"
     assert "pm::ConfirmPill(PillProgress(), label_width_)" in sync
+    assert "SyncRail(motion_ ? motion_->Current() : AwaitingFrame());" in body("  void SyncRail() {")
+    awaiting = body("  pm::Frame AwaitingFrame() const {")
+    assert "rail_opacity" not in awaiting and "background_active" not in awaiting and "rail_input" not in awaiting, \
+        "before its motion: neither card nor buttons shown (pm::Frame's defaults)"
+    assert "shadow_->SetShadowVisible(true);" in SRC, "ShadowFrameView makes no shadow until shown"
+    page = body("ui::Layer* PageLayer(views::WebView* web_view) {")
+    assert "return web_view->layer() ? web_view->layer() : web_view->holder()->layer();" in page, \
+        "the page's own layer (the view's, else its holder's) is what moves behind"
     look = body("  void SetLook(SkColor fill, SkColor ink, bool confirming, int gap, bool words) {")
     assert "SetText(words ? kConfirmLabel : u\"\");" in look and "kConfirmColor" in look
-    for caller in ("  void Layout(PassKey) override {", "  void OnThemeChanged() override {",
-                   "  void SetConfirming(bool confirming) {",
+    root = "class ZanPeekRootView"
+    assert "ApplyFrame(motion_ ? motion_->Current() : AwaitingFrame());" in body("  void Layout(PassKey) override {")
+    assert "SyncRail(frame);" in body("  void ApplyFrame(const pm::Frame& frame) {")
+    for caller in ("  void OnThemeChanged() override {", "  void SetConfirming(bool confirming) {",
                    "  void OnAnimationStep(base::TimeTicks timestamp) override {"):
-        assert "SyncRail();" in body(caller), caller
-    assert "buttons_[i]->SetVisible(static_cast<int>(i) < layout.shown);" in sync, "too low: not shown"
+        assert "SyncRail();" in body(caller, start_at=root), caller
+    assert "buttons_[i]->SetVisible(static_cast<int>(i) < layout.shown &&\n                              frame.rail_input);" in sync, \
+        "too low, or hidden by the motion: not shown"
 
     # Esc's Confirm belongs to one page. Peek's root (and its timer) live on
     # across pages, so another document in the main frame clears it at once:

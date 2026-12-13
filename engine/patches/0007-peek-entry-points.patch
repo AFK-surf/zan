@@ -36,10 +36,10 @@ index d13bb1f08edd551c181891390c736d3336f9fe58..25f1354a5bdac1f43bb161590cb3a068
      BUILDFLAG(IS_MAC)
    // Don't download pdf if it is a file URL, as that might cause an infinite
 diff --git a/chrome/browser/renderer_context_menu/render_view_context_menu.cc b/chrome/browser/renderer_context_menu/render_view_context_menu.cc
-index 153960cb89bfbd762c85d466f52f1fe9461bc872..ea0af5848ba28262c46c20116663b86bb24fc244 100644
+index 153960cb89bfbd762c85d466f52f1fe9461bc872..921551c037c0a69e4150bf448475280c697cfba5 100644
 --- a/chrome/browser/renderer_context_menu/render_view_context_menu.cc
 +++ b/chrome/browser/renderer_context_menu/render_view_context_menu.cc
-@@ -431,6 +431,16 @@ using extensions::Extension;
+@@ -431,6 +431,17 @@ using extensions::Extension;
  using extensions::MenuItem;
  using extensions::MenuManager;
  
@@ -50,13 +50,14 @@ index 153960cb89bfbd762c85d466f52f1fe9461bc872..ea0af5848ba28262c46c20116663b86b
 +bool OpenLinkInPeek(content::WebContents* source,
 +                    const GURL& url,
 +                    const content::Referrer& referrer,
-+                    const std::optional<url::Origin>& initiator_origin);
++                    const std::optional<url::Origin>& initiator_origin,
++                    const gfx::Point& anchor_in_source);
 +}  // namespace zan
 +
  namespace {
  
  constexpr int kMaxContentCustomCommands = 1000;
-@@ -1851,6 +1861,9 @@ void RenderViewContextMenu::RecordUsedItem(int id) {
+@@ -1851,6 +1862,9 @@ void RenderViewContextMenu::RecordUsedItem(int id) {
  }
  
  void RenderViewContextMenu::RecordShownItem(int id, bool is_submenu) {
@@ -66,7 +67,7 @@ index 153960cb89bfbd762c85d466f52f1fe9461bc872..ea0af5848ba28262c46c20116663b86b
    // The "RenderViewContextMenu.Shown" histogram is not recorded for submenus.
    if (is_submenu) {
      return;
-@@ -2107,6 +2120,12 @@ void RenderViewContextMenu::AppendLinkItems() {
+@@ -2107,6 +2121,12 @@ void RenderViewContextMenu::AppendLinkItems() {
      }
  #endif
  
@@ -79,7 +80,7 @@ index 153960cb89bfbd762c85d466f52f1fe9461bc872..ea0af5848ba28262c46c20116663b86b
      if (params_.link_url.is_valid()) {
        AppendProtocolHandlerSubMenu();
      }
-@@ -3659,6 +3678,11 @@ bool RenderViewContextMenu::IsCommandIdEnabled(int id) const {
+@@ -3659,6 +3679,11 @@ bool RenderViewContextMenu::IsCommandIdEnabled(int id) const {
    bool isolated_mode_enabled =
        enterprise_isolated_mode::IsolatedModeReplacesIncognito(GetProfile());
  
@@ -91,7 +92,7 @@ index 153960cb89bfbd762c85d466f52f1fe9461bc872..ea0af5848ba28262c46c20116663b86b
    switch (id) {
      case IDC_BACK:
        return embedder_web_contents_->GetController().CanGoBack();
-@@ -4000,6 +4024,13 @@ void RenderViewContextMenu::OpenURLWithExtraHeaders(
+@@ -4000,6 +4025,13 @@ void RenderViewContextMenu::OpenURLWithExtraHeaders(
  }
  
  void RenderViewContextMenu::ExecuteCommand(int id, int event_flags) {
@@ -99,7 +100,7 @@ index 153960cb89bfbd762c85d466f52f1fe9461bc872..ea0af5848ba28262c46c20116663b86b
 +    command_executed_ = true;
 +    zan::OpenLinkInPeek(source_web_contents_, params_.link_url,
 +                        CreateReferrer(params_.link_url, params_),
-+                        params_.frame_origin);
++                        params_.frame_origin, gfx::Point(params_.x, params_.y));
 +    return;
 +  }
    RenderViewContextMenuBase::ExecuteCommand(id, event_flags);
