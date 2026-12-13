@@ -73,6 +73,7 @@ source_set("zan_hooks") {
     "zan_compact_header_policy.h",
     "zan_empty_tab_policy.h",
     "zan_hooks.h",
+    "zan_pinned_tab_policy.h",
     "zan_win_layout_policy.h",
   ]
   sources = [

@@ -164,6 +164,14 @@ class ZanInvarSidebar : public TabStripModelObserver {
   } weak_factory_{this};
   int GetFaviconScopeKey() { return 0; }
   bool SyncFaviconForWebContents(tabs::TabInterface*, int) { return false; }
+  struct MockModel {
+    static constexpr int kNoTab = -1;
+    int count() const { return 0; }
+    int GetIndexOfTab(tabs::TabInterface*) const { return kNoTab; }
+  };
+  using TabStripModel = MockModel;
+  TabStripModel* observed_model_ = nullptr;
+  void SyncPinnedUrlForTab(TabStripModel*, int) {}
   void PushSnapshot();
   void ScheduleCoalescedSnapshot();
   void OnTabChangedAt(tabs::TabInterface*, TabChangeType);

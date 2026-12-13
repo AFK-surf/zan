@@ -1197,6 +1197,7 @@ fn build_tab_row_by(
   let row_audio_c = signals::computed(fn(_prev) -> Bool { let it = item_by(); it.playing_audio || it.muted })
   let row_pinned_c = signals::computed(fn(_prev) -> Bool { item_by().pinned })
   let row_unloaded_c = signals::computed(fn(_prev) -> Bool { item_by().unloaded })
+  let row_discarded_c = signals::computed(fn(_prev) -> Bool { item_by().discarded })
   let is_active = fn() -> Bool {
     if row_active_flag_c.get() {
       return true
@@ -1538,7 +1539,9 @@ fn build_tab_row_by(
           )
         }
         let _ = btn_v.box(fn(tile_wrap : view::View) -> Unit {
-          let _ = tile_wrap.rigid()
+          let _ = tile_wrap
+          .rigid()
+          .alpha(view::Live::By(fn() { if row_discarded_c.get() { 0.55 } else { 1.0 } }))
           // (a live tab waits for its site's icon on a neutral plate: no letter tile flashing before the icon)
           shell_tab_tile(tile_wrap, model, fn() { row_url_c.get() }, fn() { row_loading_c.get() }, awaits_icon=fn() {
             let u = row_url_c.get()
@@ -1572,7 +1575,7 @@ fn build_tab_row_by(
             let words = <ui::Text
               in={fw}
               size={TX_ROW}
-              color_by=>{if row_unloaded_c.get() { shell_frame_ink_secondary(model.dark()) } else { shell_frame_ink(model.dark()) }}
+              color_by=>{if row_unloaded_c.get() || row_discarded_c.get() { sidebar_dimmed_ink(model.dark(), shell_space_uses_sidebar_paper(model)) } else { shell_frame_ink(model.dark()) }}
               text_by=>{tab_title()}
             />
             shell_fade_overflow(fw, words, soft=2.0 * TX_ROW)
@@ -1695,7 +1698,7 @@ fn build_tab_row_by(
               lg::alpha(shell_frame_ink(model.dark()), 0.10 * face_t() + 0.10 * down_t())
             }))
             .lines(view::Live::By(fn() {
-              // Honest close glyph (Zen's 1.5pt crossed X) matching CloseTab until Batch 2 adds a real C++ resetPinnedTab RPC.
+              // Hover close glyph (Zen's 1.5pt crossed X): unloads live pinned tabs via CloseTab policy; Reset Pinned Tab lives in the pinned context menu.
               let _ = row_pinned_c.get()
               let ink = shell_frame_ink(model.dark())
               let k = x_in.shown(face)
@@ -1889,6 +1892,7 @@ fn build_split_tab_half(
   let url_c = signals::computed(fn(_prev) -> String { item_by().url })
   let loading_c = signals::computed(fn(_prev) -> Bool { item_by().loading })
   let unloaded_c = signals::computed(fn(_prev) -> Bool { item_by().unloaded })
+  let discarded_c = signals::computed(fn(_prev) -> Bool { item_by().discarded })
   let tab_title = fn() -> String { item_by().title }
   let in_selection = shell_row_in_selection(hooks, fn() { id_c.get() })
   let _ = card.box(fn(half : view::View) -> Unit {
@@ -1989,7 +1993,9 @@ fn build_split_tab_half(
         .padding(view::Live::Is((SP_6, SP_0, SP_6, SP_0)))
         .gap(view::Live::Is(SP_6))
         let _ = btn_v.box(fn(tile_wrap : view::View) -> Unit {
-          let _ = tile_wrap.rigid()
+          let _ = tile_wrap
+          .rigid()
+          .alpha(view::Live::By(fn() { if discarded_c.get() { 0.55 } else { 1.0 } }))
           shell_tab_tile(tile_wrap, model, fn() { url_c.get() }, fn() { loading_c.get() }, awaits_icon=fn() {
             let u = url_c.get()
             u.starts_with("https://") || u.starts_with("http://")
@@ -2019,7 +2025,7 @@ fn build_split_tab_half(
             let words = <ui::Text
               in={fw}
               size={TX_BODY}
-              color_by=>{if unloaded_c.get() { shell_frame_ink_secondary(model.dark()) } else { shell_frame_ink(model.dark()) }}
+              color_by=>{if unloaded_c.get() || discarded_c.get() { sidebar_dimmed_ink(model.dark(), shell_space_uses_sidebar_paper(model)) } else { shell_frame_ink(model.dark()) }}
               text_by=>{tab_title()}
             />
             shell_fade_overflow(fw, words, soft=1.5 * TX_BODY)
@@ -3135,7 +3141,8 @@ fn build_sidebar_contents(
       a.muted == b.muted &&
       a.loading == b.loading &&
       a.split_id == b.split_id &&
-      a.unloaded == b.unloaded
+      a.unloaded == b.unloaded &&
+      a.discarded == b.discarded
     }
     let same_folder_item = fn(a : ShellFolderItem, b : ShellFolderItem) -> Bool {
       a.id == b.id && a.name == b.name && a.collapsed == b.collapsed
@@ -3167,6 +3174,7 @@ fn build_sidebar_contents(
                 loading: false,
                 split_id: "",
                 unloaded: is_unloaded_shape,
+                discarded: false,
               }
             }
           },
@@ -3192,6 +3200,7 @@ fn build_sidebar_contents(
             loading: false,
             split_id: "",
             unloaded: false,
+            discarded: false,
           }
         }
         let left_memo = signals::computed_by(

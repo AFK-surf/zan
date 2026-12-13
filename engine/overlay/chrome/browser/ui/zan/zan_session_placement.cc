@@ -13,6 +13,7 @@
 #include "chrome/browser/profiles/profile.h"
 #include "chrome/browser/sessions/session_service_factory.h"
 #include "chrome/browser/ui/browser_window/public/browser_window_interface.h"
+#include "chrome/browser/ui/zan/zan_pinned_tab_policy.h"
 #include "components/sessions/content/session_tab_helper.h"
 #include "content/public/browser/web_contents.h"
 
@@ -20,8 +21,9 @@ namespace zan {
 namespace {
 
 // Space and folder IDs are generated as 36-byte UUIDs. Allow legacy IDs
-// up to 64 bytes. The version precedes both wire formats.
+// up to 64 bytes. Pinned URLs cap at 4096 bytes. The version precedes both wire formats.
 constexpr size_t kMaxIdBytes = 64;
+constexpr size_t kMaxPinnedUrlBytes = 4096;
 constexpr std::string_view kWireVersion = "1:";
 
 struct TabState : base::SupportsUserData::Data {
@@ -84,6 +86,9 @@ std::string SerializedTabPlacement(content::WebContents* tab) {
   base::ListValue fields;
   fields.Append(state->placement.space_id);
   fields.Append(state->placement.folder_id);
+  if (!state->placement.pinned_url.empty()) {
+    fields.Append(state->placement.pinned_url);
+  }
   auto json = base::WriteJson(fields);
   return json ? std::string(kWireVersion) + *json : std::string();
 }
@@ -109,20 +114,29 @@ void RestoreTabPlacement(content::WebContents* tab,
                          const std::map<std::string, std::string>& extra) {
   auto it = extra.find(kTabPlacement);
   if (it == extra.end() || !it->second.starts_with(kWireVersion) ||
-      it->second.size() > 2 * kMaxIdBytes * 6 + 16) {
+      it->second.size() > 2 * kMaxIdBytes * 6 + kMaxPinnedUrlBytes * 6 + 32) {
     return;
   }
   auto fields = base::JSONReader::ReadList(it->second.substr(kWireVersion.size()),
                                            base::JSON_PARSE_RFC);
-  if (!fields || fields->size() != 2 || !(*fields)[0].is_string() ||
-      !(*fields)[1].is_string() ||
-      ((*fields)[0].GetString().empty() && (*fields)[1].GetString().empty()) ||
-      (*fields)[0].GetString().size() > kMaxIdBytes ||
-      (*fields)[1].GetString().size() > kMaxIdBytes) {
+  if (!fields || (fields->size() != 2 && fields->size() != 3) ||
+      !(*fields)[0].is_string() || !(*fields)[1].is_string() ||
+      (fields->size() == 3 && !(*fields)[2].is_string())) {
+    return;
+  }
+  const std::string& space_id = (*fields)[0].GetString();
+  const std::string& folder_id = (*fields)[1].GetString();
+  const std::string raw_pinned_url =
+      fields->size() == 3 ? (*fields)[2].GetString() : std::string();
+  const std::string pinned_url(NormalizePinnedTabUrl(raw_pinned_url));
+  if ((!raw_pinned_url.empty() && pinned_url.empty()) ||
+      (space_id.empty() && folder_id.empty() && pinned_url.empty()) ||
+      space_id.size() > kMaxIdBytes || folder_id.size() > kMaxIdBytes ||
+      pinned_url.size() > kMaxPinnedUrlBytes) {
     return;
   }
   auto* state = UserData<TabState>(tab, true);
-  state->placement = {(*fields)[0].GetString(), (*fields)[1].GetString()};
+  state->placement = {space_id, folder_id, pinned_url};
   state->restored = true;
 }
 
@@ -161,7 +175,10 @@ std::optional<std::string> TakeRestoredWindowSpace(BrowserWindowInterface* brows
 void SaveTabPlacement(BrowserWindowInterface* browser, content::WebContents* tab,
                       const SessionPlacement& placement) {
   if (placement.space_id.size() > kMaxIdBytes ||
-      placement.folder_id.size() > kMaxIdBytes) {
+      placement.folder_id.size() > kMaxIdBytes ||
+      placement.pinned_url.size() > kMaxPinnedUrlBytes ||
+      (!placement.pinned_url.empty() &&
+       NormalizePinnedTabUrl(placement.pinned_url).empty())) {
     return;
   }
   auto* state = UserData<TabState>(tab, placement != SessionPlacement{});

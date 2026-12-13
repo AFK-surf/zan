@@ -1,0 +1,114 @@
+import "lg"
+import "ui"
+import "view"
+
+test "Pinned tab context menu dispatches resetPinnedTab, unloadTab, force closeTab, and dims discarded rows" {
+  with_zan_test_globals(fn() {
+    let calls : Array[String] = []
+    let store = SidebarStore::new(7101, fn(m, p) { calls.push(m + ":" + p) }, fn(_, _, _, _) { () })
+    let t = ui::Tester::tree(fn(root : view::View) -> Unit {
+      build_sidebar_view(root, store)
+    }, w=260.0, h=640.0, platform=3, keys=3, theme=lg::ui_theme)
+
+    // 1. Live pinned tab at its original URL: Unload Tab shown, Reset Pinned Tab hidden.
+    store.apply_snapshot(parse_snapshot_json(
+      "{\"activeProfileId\":\"Default\",\"activeSpaceId\":\"sp-a\",\"activeTabId\":2," +
+      "\"spaces\":[{\"id\":\"sp-a\",\"name\":\"Work\",\"profileId\":\"Default\"}]," +
+      "\"tabs\":[" +
+        "{\"id\":1,\"title\":\"Mail\",\"url\":\"https://mail.example/inbox\",\"pinned\":true,\"pinnedUrl\":\"https://mail.example/inbox\",\"discarded\":false,\"spaceId\":\"sp-a\"}," +
+        "{\"id\":2,\"title\":\"Docs\",\"url\":\"https://docs.example/\",\"pinned\":false,\"discarded\":false,\"spaceId\":\"sp-a\"}" +
+      "]}"
+    ))
+    t.draw()
+
+    let tab1 = store.tab_by_id(1).unwrap_or(TabItem::empty(-1))
+    debug_assert(tab1.pinned && !tab1.discarded && tab1.pinned_url == "https://mail.example/inbox", "snapshot parses pinnedUrl and discarded=false")
+
+    let open_menu = fn(label : String) -> Unit {
+      calls.clear()
+      let r = t.get(view::Role::Button, label=label).rect
+      t.right_click(r.0 + r.2 * 0.4, r.1 + r.3 * 0.5)
+      t.draw()
+    }
+
+    open_menu("Mail")
+    debug_assert(t.query(view::Role::Button, label="Reset Pinned Tab") is None, "Reset Pinned Tab hidden when url == pinnedUrl")
+    debug_assert(t.query(view::Role::Button, label="Unload Tab") is Some(_), "Unload Tab shown for live pinned tab")
+    t.act(view::Role::Button, view::Action::Activate, label="Unload Tab")
+    debug_assert(calls.contains("unloadTab:{\"id\":1}"), "Unload Tab dispatches unloadTab: " + calls.join(","))
+
+    open_menu("Mail")
+    t.act(view::Role::Button, view::Action::Activate, label="Close Tab")
+    debug_assert(calls.contains("closeTab:{\"id\":1,\"force\":true}"), "Pinned Close Tab dispatches force closeTab: " + calls.join(","))
+
+    // Unpinned tab hides Reset Pinned Tab and Unload Tab, and closes without force.
+    open_menu("Docs")
+    debug_assert(t.query(view::Role::Button, label="Reset Pinned Tab") is None, "Unpinned tab hides Reset Pinned Tab")
+    debug_assert(t.query(view::Role::Button, label="Unload Tab") is None, "Unpinned tab hides Unload Tab")
+    t.act(view::Role::Button, view::Action::Activate, label="Close Tab")
+    debug_assert(calls.contains("closeTab:{\"id\":2}"), "Unpinned Close Tab dispatches plain closeTab: " + calls.join(","))
+
+    // 2. Pinned tab navigated away from pinnedUrl: Reset Pinned Tab shown and dispatches resetPinnedTab.
+    store.apply_snapshot(parse_snapshot_json(
+      "{\"activeProfileId\":\"Default\",\"activeSpaceId\":\"sp-a\",\"activeTabId\":2," +
+      "\"spaces\":[{\"id\":\"sp-a\",\"name\":\"Work\",\"profileId\":\"Default\"}]," +
+      "\"tabs\":[" +
+        "{\"id\":1,\"title\":\"Mail Thread\",\"url\":\"https://mail.example/thread/9\",\"pinned\":true,\"pinnedUrl\":\"https://mail.example/inbox\",\"discarded\":false,\"spaceId\":\"sp-a\"}," +
+        "{\"id\":2,\"title\":\"Docs\",\"url\":\"https://docs.example/\",\"pinned\":false,\"discarded\":false,\"spaceId\":\"sp-a\"}" +
+      "]}"
+    ))
+    t.draw()
+
+    open_menu("Mail Thread")
+    debug_assert(t.query(view::Role::Button, label="Reset Pinned Tab") is Some(_), "Reset Pinned Tab shown when url != pinnedUrl")
+    t.act(view::Role::Button, view::Action::Activate, label="Reset Pinned Tab")
+    debug_assert(calls.contains("resetPinnedTab:{\"id\":1}"), "Reset Pinned Tab dispatches resetPinnedTab: " + calls.join(","))
+
+    // 3. Discarded pinned tab hides Unload Tab and still allows Reset Pinned Tab when navigated away.
+    store.apply_snapshot(parse_snapshot_json(
+      "{\"activeProfileId\":\"Default\",\"activeSpaceId\":\"sp-a\",\"activeTabId\":2," +
+      "\"spaces\":[{\"id\":\"sp-a\",\"name\":\"Work\",\"profileId\":\"Default\"}]," +
+      "\"tabs\":[" +
+        "{\"id\":1,\"title\":\"Mail Thread\",\"url\":\"https://mail.example/thread/9\",\"pinned\":true,\"pinnedUrl\":\"https://mail.example/inbox\",\"discarded\":true,\"spaceId\":\"sp-a\"}," +
+        "{\"id\":2,\"title\":\"Docs\",\"url\":\"https://docs.example/\",\"pinned\":false,\"discarded\":false,\"spaceId\":\"sp-a\"}" +
+      "]}"
+    ))
+    t.draw()
+
+    let tab1_disc = store.tab_by_id(1).unwrap_or(TabItem::empty(-1))
+    debug_assert(tab1_disc.discarded, "snapshot parses discarded=true")
+
+    open_menu("Mail Thread")
+    debug_assert(t.query(view::Role::Button, label="Unload Tab") is None, "Discarded pinned tab hides Unload Tab")
+    debug_assert(t.query(view::Role::Button, label="Reset Pinned Tab") is Some(_), "Discarded pinned tab keeps Reset Pinned Tab when url != pinnedUrl")
+    t.key(ui::key_escape)
+    t.draw()
+  })
+}
+
+test "Discarded pinned tab passes Apple UI, contrast, and fanout gates in Light and Dark" {
+  for dark in [false, true] {
+    with_zan_test_globals(fn() {
+      let store = SidebarStore::new(if dark { 7103 } else { 7102 }, fn(_, _) { () }, fn(_, _, _, _) { () })
+      let t = ui::Tester::tree(fn(root : view::View) -> Unit {
+        build_sidebar_view(root, store)
+      }, w=260.0, h=640.0, platform=3, keys=3, theme=lg::ui_theme, fanout_limit=64)
+      let dark_s = if dark { "true" } else { "false" }
+      store.apply_snapshot(parse_snapshot_json(
+        "{\"darkMode\":" + dark_s + ",\"activeProfileId\":\"Default\",\"activeSpaceId\":\"sp-a\",\"activeTabId\":3," +
+        "\"spaces\":[{\"id\":\"sp-a\",\"name\":\"Work\",\"profileId\":\"Default\"}]," +
+        "\"tabs\":[" +
+          "{\"id\":1,\"title\":\"Mail Live\",\"url\":\"https://mail.example/inbox\",\"pinned\":true,\"pinnedUrl\":\"https://mail.example/inbox\",\"discarded\":false,\"spaceId\":\"sp-a\"}," +
+          "{\"id\":2,\"title\":\"Calendar Unloaded\",\"url\":\"https://cal.example/week\",\"pinned\":true,\"pinnedUrl\":\"https://cal.example/\",\"discarded\":true,\"spaceId\":\"sp-a\"}," +
+          "{\"id\":3,\"title\":\"Docs\",\"url\":\"https://docs.example/\",\"pinned\":false,\"discarded\":false,\"spaceId\":\"sp-a\"}" +
+        "]}"
+      ))
+      t.draw()
+      let label = if dark { "dark" } else { "light" }
+      debug_assert(t.contrast_faults().length() == 0, "discarded pinned tab contrast faults (" + label + "): " + t.contrast_faults().length().to_string())
+      debug_assert(t.fanout_faults().length() == 0, "discarded pinned tab fanout faults (" + label + "): " + t.fanout_faults().length().to_string())
+      lg::assert_apple_ui(t)
+      t.dispose()
+    })
+  }
+}

@@ -1,0 +1,142 @@
+#include <cassert>
+#include <cstdio>
+#include <string>
+#include <vector>
+
+#include "chrome/browser/ui/zan/zan_pinned_tab_policy.h"
+
+int main() {
+  using namespace zan;
+
+  // 1. URL normalization and initial pinned URL capture (strict http/https only).
+  assert(NormalizePinnedTabUrl("").empty());
+  assert(NormalizePinnedTabUrl("   ").empty());
+  assert(NormalizePinnedTabUrl("about:blank").empty());
+  assert(NormalizePinnedTabUrl("chrome://newtab").empty());
+  assert(NormalizePinnedTabUrl("chrome://newtab/").empty());
+  assert(NormalizePinnedTabUrl("chrome://crash").empty());
+  assert(NormalizePinnedTabUrl("javascript:alert(1)").empty());
+  assert(NormalizePinnedTabUrl("JAVASCRIPT:alert(1)").empty());
+  assert(NormalizePinnedTabUrl("data:text/html,<h1>x</h1>").empty());
+  assert(NormalizePinnedTabUrl("file:///etc/passwd").empty());
+  assert(NormalizePinnedTabUrl("http://").empty());
+  assert(NormalizePinnedTabUrl("https://").empty());
+  assert(NormalizePinnedTabUrl("  https://docs.example.com/a  ") ==
+         "https://docs.example.com/a");
+  assert(NormalizePinnedTabUrl("HTTP://example.com/path") ==
+         "HTTP://example.com/path");
+  assert(NormalizePinnedTabUrl("HTTPS://example.com/path") ==
+         "HTTPS://example.com/path");
+  assert(NormalizePinnedTabUrl(std::string(kMaxPinnedTabUrlBytes + 1, 'a'))
+             .empty());
+
+  assert(ResolvePinnedUrlOnPin("", "https://mail.example.com/inbox") ==
+         "https://mail.example.com/inbox");
+  assert(ResolvePinnedUrlOnPin("https://mail.example.com/inbox",
+                               "https://mail.example.com/thread/42") ==
+         "https://mail.example.com/inbox");
+  assert(ResolvePinnedUrlOnPin("about:blank",
+                               "https://mail.example.com/inbox") ==
+         "https://mail.example.com/inbox");
+  assert(ResolvePinnedUrlOnPin("", "chrome://newtab/").empty());
+
+  // 2. Reset visibility and execution policy.
+  assert(!ShouldShowResetPinnedTabAction(false, "https://a.test/",
+                                         "https://a.test/sub"));
+  assert(!ShouldShowResetPinnedTabAction(true, "", "https://a.test/sub"));
+  assert(!ShouldShowResetPinnedTabAction(true, "https://a.test/",
+                                         "https://a.test/"));
+  assert(ShouldShowResetPinnedTabAction(true, "https://a.test/",
+                                        "https://a.test/sub"));
+
+  assert(!ShouldExecuteResetPinnedTab(false, "https://a.test/",
+                                      "https://a.test/sub", false));
+  assert(!ShouldExecuteResetPinnedTab(true, "", "https://a.test/sub", true));
+  assert(!ShouldExecuteResetPinnedTab(true, "https://a.test/",
+                                      "https://a.test/", false));
+  assert(ShouldExecuteResetPinnedTab(true, "https://a.test/",
+                                     "https://a.test/", true));
+  assert(ShouldExecuteResetPinnedTab(true, "https://a.test/",
+                                     "https://a.test/sub", false));
+
+  // 3. Close decision matrix (Zen unload-switch, closeIfPending=false).
+  assert(DecidePinnedTabClose(false, false, PinnedCloseTrigger::kShortcut) ==
+         PinnedTabCloseAction::kCloseTab);
+  assert(DecidePinnedTabClose(false, true, PinnedCloseTrigger::kShortcut) ==
+         PinnedTabCloseAction::kCloseTab);
+  assert(DecidePinnedTabClose(true, false, PinnedCloseTrigger::kShortcut) ==
+         PinnedTabCloseAction::kUnloadAndSwitch);
+  assert(DecidePinnedTabClose(true, true, PinnedCloseTrigger::kShortcut) ==
+         PinnedTabCloseAction::kSwitchOrNoop);
+  assert(DecidePinnedTabClose(true, false,
+                              PinnedCloseTrigger::kSidebarRowClose) ==
+         PinnedTabCloseAction::kUnloadAndSwitch);
+  assert(DecidePinnedTabClose(true, true,
+                              PinnedCloseTrigger::kSidebarRowClose) ==
+         PinnedTabCloseAction::kSwitchOrNoop);
+  assert(DecidePinnedTabClose(true, false,
+                              PinnedCloseTrigger::kContextMenuClose) ==
+         PinnedTabCloseAction::kCloseTab);
+  assert(DecidePinnedTabClose(true, true,
+                              PinnedCloseTrigger::kContextMenuClose) ==
+         PinnedTabCloseAction::kCloseTab);
+  assert(DecidePinnedTabClose(true, false, PinnedCloseTrigger::kBatchClose) ==
+         PinnedTabCloseAction::kCloseTab);
+
+  // 4. Focus target selection after unloading a pinned tab.
+  {
+    const std::vector<PinnedUnloadCandidate> tabs = {
+        {0, false, false, true, true, false},   // target pinned tab
+        {1, false, false, true, true, false},   // other live pinned tab
+        {2, false, false, true, false, true},   // discarded unpinned tab
+        {3, false, false, true, false, false},  // live unpinned tab
+    };
+    // Prefers live unpinned tab over live pinned tab, skipping discarded.
+    assert(SelectNextTabAfterPinnedUnload(tabs, 0) == 3);
+  }
+  {
+    const std::vector<PinnedUnloadCandidate> tabs = {
+        {0, false, false, true, true, false},   // target pinned tab
+        {1, false, false, true, true, false},   // other live pinned tab
+        {2, false, false, false, false, false}, // live unpinned in OTHER space
+        {3, true, false, true, false, false},   // empty placeholder
+    };
+    // Falls back to live pinned tab in active space; ignores other space & placeholder.
+    assert(SelectNextTabAfterPinnedUnload(tabs, 0) == 1);
+  }
+  {
+    const std::vector<PinnedUnloadCandidate> tabs = {
+        {0, false, false, true, true, false}, // target pinned tab
+        {1, false, false, true, true, true},  // discarded pinned tab
+        {2, false, true, true, false, false}, // being destroyed
+    };
+    // No live non-discarded tab available -> returns -1.
+    assert(SelectNextTabAfterPinnedUnload(tabs, 0) == -1);
+    assert(ShouldInsertEmptyPlaceholderForUnload(-1, true, true, true));
+    assert(!ShouldInsertEmptyPlaceholderForUnload(-1, false, true, true));
+    assert(!ShouldInsertEmptyPlaceholderForUnload(1, true, true, true));
+    assert(!ShouldInsertEmptyPlaceholderForUnload(-1, true, false, true));
+    assert(!ShouldInsertEmptyPlaceholderForUnload(-1, true, true, false));
+  }
+
+  {
+    const std::vector<PinnedUnloadCandidate> tabs = {
+        {0, false, false, true, true, false, false},  // target pinned tab
+        {1, false, false, true, false, false, true},  // same-split partner (must skip!)
+        {2, false, false, true, true, false, false},  // other live pinned tab
+    };
+    // Excludes same-split partner so unloading target won't keep target visible.
+    assert(SelectNextTabAfterPinnedUnload(tabs, 0) == 2);
+  }
+  {
+    const std::vector<PinnedUnloadCandidate> tabs = {
+        {0, false, false, true, true, false, false},  // target pinned tab
+        {1, false, false, true, false, false, true},  // only other tab is same-split partner
+    };
+    // Must fall back to -1 (empty placeholder) rather than focusing same-split partner.
+    assert(SelectNextTabAfterPinnedUnload(tabs, 0) == -1);
+  }
+
+  std::printf("PINNED_TAB_POLICY_TEST_OK\n");
+  return 0;
+}

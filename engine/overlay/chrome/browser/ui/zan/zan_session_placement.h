@@ -18,6 +18,7 @@ inline constexpr char kWindowSpace[] = "zan.activeSpace";
 struct SessionPlacement {
   std::string space_id;
   std::string folder_id;
+  std::string pinned_url = {};
   bool operator==(const SessionPlacement&) const = default;
 };
 

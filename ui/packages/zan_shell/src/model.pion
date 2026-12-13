@@ -23,6 +23,8 @@ pub struct TabItem {
   pub loading : Bool
   pub audible : Bool
   pub muted : Bool
+  pub discarded : Bool
+  pub pinned_url : String
 }
 
 #derive(Eq)
@@ -306,6 +308,8 @@ pub fn TabItem::empty(id : Int) -> TabItem {
     loading: false,
     audible: false,
     muted: false,
+    discarded: false,
+    pinned_url: "",
   }
 }
 
@@ -1015,6 +1019,8 @@ fn sj_parse_tabs(j : SnapJson) -> Array[TabItem] {
       let mut loading = false
       let mut audible = false
       let mut muted = false
+      let mut discarded = false
+      let mut pinned_url = ""
       let mut of = true
       while sj_next_key(j, of) {
         of = false
@@ -1036,9 +1042,13 @@ fn sj_parse_tabs(j : SnapJson) -> Array[TabItem] {
         else if kl == 8 && k0 == 102 && sj_key_eq(j, "folderId") {
           folder_id = sj_read_str_cached(j, last_folder)
           if folder_id != "" { last_folder = folder_id }
+        } else if kl == 9 && k0 == 100 && sj_key_eq(j, "discarded") {
+          discarded = sj_read_bool(j, false)
+        } else if kl == 9 && k0 == 112 && sj_key_eq(j, "pinnedUrl") {
+          pinned_url = sj_read_str(j, "")
         } else { sj_skip_value(j, 0) }
       }
-      out.push(TabItem::{ id, title, url, space_id, folder_id, pinned, in_split, split_id, loading, audible, muted })
+      out.push(TabItem::{ id, title, url, space_id, folder_id, pinned, in_split, split_id, loading, audible, muted, discarded, pinned_url })
     } else { sj_skip_value(j, 0) }
   }
   out

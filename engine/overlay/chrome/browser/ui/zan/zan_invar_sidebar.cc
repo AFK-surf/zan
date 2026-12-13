@@ -853,7 +853,8 @@ void ZanInvarSidebar::ImportSessionTab(content::WebContents* tab,
   if (auto saved = TakeRestoredPlacement(tab)) {
     const int id = sessions::SessionTabHelper::IdForTab(tab).id();
     tab_placements_by_profile_[profile_id][id] =
-        TabPlacement{std::move(saved->space_id), std::move(saved->folder_id)};
+        TabPlacement{std::move(saved->space_id), std::move(saved->folder_id),
+                     std::move(saved->pinned_url)};
   }
 }
 
@@ -871,7 +872,9 @@ void ZanInvarSidebar::SaveSessionTab(content::WebContents* tab) {
   if (placement.space_id.empty() && placement.folder_id.empty()) {
     placement.space_id = active_space_id_;
   }
-  SaveTabPlacement(browser, tab, {placement.space_id, placement.folder_id});
+  SaveTabPlacement(
+      browser, tab,
+      {placement.space_id, placement.folder_id, placement.pinned_url});
 }
 
 void ZanInvarSidebar::SaveSessionPlacements() {
@@ -890,6 +893,7 @@ void ZanInvarSidebar::OnSessionRestored(Profile* profile, int tab_count) {
   auto* browser = GetActiveBrowser();
   if (tab_count > 0 && browser && profile == browser->GetProfile()) {
     ImportSessionPlacements();
+    SyncPinnedUrlsForActiveModel();
     RefreshSharedStoreState();
     PushSnapshot();
   }
@@ -2340,6 +2344,14 @@ void ZanInvarSidebar::OnTabStripModelChanged(
           SyncFaviconForWebContents(inserted.contents, favicon_scope)) {
         favicon_pushed = true;
       }
+      if (tab_strip_model) {
+        const int ins_idx =
+            tab_strip_model->GetIndexOfWebContents(inserted.contents);
+        if (ins_idx != TabStripModel::kNoTab &&
+            tab_strip_model->IsTabPinned(ins_idx)) {
+          SyncPinnedUrlForTab(tab_strip_model, ins_idx);
+        }
+      }
     }
     const auto& inserted_contents = change.GetInsert()->contents;
     if (shell_view_ && inserted_contents.size() == 1 &&
@@ -2386,8 +2398,11 @@ void ZanInvarSidebar::OnTabStripModelChanged(
           placeholder_wcs.push_back(wc->GetWeakPtr());
         }
       }
+      const bool active_still_placeholder =
+          IsEmptyPlaceholderTab(tab_strip_model->GetActiveWebContents());
       if (ShouldPrunePlaceholderOnInsert(/*inserted_is_placeholder=*/false,
-                                         !placeholder_wcs.empty())) {
+                                         !placeholder_wcs.empty(),
+                                         active_still_placeholder)) {
         // Bind cleanup to the originating BrowserWindowInterface WeakPtr +
         // placeholder WeakPtrs (never a raw TabStripModel* or
         // `self->observed_model_`) so a Profile switch or member destruction
@@ -2477,6 +2492,57 @@ void ZanInvarSidebar::OnTabStripModelChanged(
     RebindActiveZoomObserver();
   }
   if (selection.active_tab_changed() && selection.new_contents) {
+    if (!IsEmptyPlaceholderTab(selection.new_contents) && tab_strip_model) {
+      std::vector<base::WeakPtr<content::WebContents>> placeholder_wcs;
+      for (int i = 0; i < tab_strip_model->count(); ++i) {
+        content::WebContents* wc = tab_strip_model->GetWebContentsAt(i);
+        if (IsEmptyPlaceholderTab(wc)) {
+          placeholder_wcs.push_back(wc->GetWeakPtr());
+        }
+      }
+      if (!placeholder_wcs.empty()) {
+        BrowserWindowInterface* source_browser = nullptr;
+        if (BrowserWindowInterface* active = GetActiveBrowser();
+            active && active->GetTabStripModel() == tab_strip_model) {
+          source_browser = active;
+        } else if (browser_ &&
+                   browser_->GetTabStripModel() == tab_strip_model) {
+          source_browser = browser_;
+        }
+        if (source_browser) {
+          base::SequencedTaskRunner::GetCurrentDefault()->PostTask(
+              FROM_HERE,
+              base::BindOnce(
+                  [](base::WeakPtr<ZanInvarSidebar> self,
+                     base::WeakPtr<BrowserWindowInterface> target_browser,
+                     std::vector<base::WeakPtr<content::WebContents>> phs) {
+                    if (!self || !target_browser) {
+                      return;
+                    }
+                    TabStripModel* target_model =
+                        target_browser->GetTabStripModel();
+                    if (!target_model ||
+                        IsEmptyPlaceholderTab(
+                            target_model->GetActiveWebContents())) {
+                      return;
+                    }
+                    for (const auto& ph : phs) {
+                      if (!ph || !IsEmptyPlaceholderTab(ph.get())) {
+                        continue;
+                      }
+                      const int idx =
+                          target_model->GetIndexOfWebContents(ph.get());
+                      if (idx != TabStripModel::kNoTab) {
+                        target_model->CloseWebContentsAt(
+                            idx, TabCloseTypes::CLOSE_NONE);
+                      }
+                    }
+                  },
+                  weak_factory_.GetWeakPtr(), source_browser->GetWeakPtr(),
+                  std::move(placeholder_wcs)));
+        }
+      }
+    }
     if (shell_view_) {
       const int active_tid =
           sessions::SessionTabHelper::IdForTab(selection.new_contents).id();
@@ -2537,7 +2603,13 @@ void ZanInvarSidebar::OnTabChangedAt(tabs::TabInterface* tab,
 }
 
 #if CHROME_VERSION_MAJOR >= 160
-void ZanInvarSidebar::OnTabPinnedStateChanged(tabs::TabHandle /*tab_handle*/) {
+void ZanInvarSidebar::OnTabPinnedStateChanged(tabs::TabHandle tab_handle) {
+  if (observed_model_) {
+    const int idx = observed_model_->GetIndexOfTab(tab_handle.Get());
+    if (idx != TabStripModel::kNoTab) {
+      SyncPinnedUrlForTab(observed_model_, idx);
+    }
+  }
   PushSnapshot();
 }
 
@@ -2547,7 +2619,10 @@ void ZanInvarSidebar::OnTabAudioChanged(tabs::TabInterface* /*tab*/) {
 }
 #else
 void ZanInvarSidebar::OnTabPinnedStateChanged(tabs::TabInterface* /*tab*/,
-                                              int /*index*/) {
+                                              int index) {
+  if (observed_model_ && index >= 0 && index < observed_model_->count()) {
+    SyncPinnedUrlForTab(observed_model_, index);
+  }
   PushSnapshot();
 }
 #endif
@@ -2874,11 +2949,94 @@ void ZanInvarSidebar::HandleInvokeJson(uint64_t req_id,
       Reply(reply_surface_id, req_id, false, base::Value("tab_not_found"));
       return;
     }
+    const bool force = params.FindBool("force").value_or(false);
+    const PinnedCloseTrigger trigger =
+        force ? PinnedCloseTrigger::kContextMenuClose
+              : PinnedCloseTrigger::kSidebarRowClose;
     base::WeakPtr<ZanInvarSidebar> self = weak_factory_.GetWeakPtr();
-    CloseTabForUser(model, *idx);
+    const bool ok =
+        HandleCloseTabWithPolicy(active_browser, model, *idx, trigger);
     if (self) {
-      self->Reply(reply_surface_id, req_id, true, base::Value(true));
+      self->Reply(reply_surface_id, req_id, ok, base::Value(ok));
     }
+    return;
+  }
+
+  if (method == "unloadTab") {
+    auto id = params.FindInt("id");
+    auto idx = id ? FindTabIndexById(model, *id) : std::nullopt;
+    if (!idx) {
+      Reply(reply_surface_id, req_id, false, base::Value("tab_not_found"));
+      return;
+    }
+    base::WeakPtr<ZanInvarSidebar> self = weak_factory_.GetWeakPtr();
+    const bool ok = UnloadTabAtIndex(active_browser, model, *idx);
+    if (self) {
+      self->Reply(reply_surface_id, req_id, ok, base::Value(ok));
+    }
+    return;
+  }
+
+  if (method == "resetPinnedTab") {
+    auto id = params.FindInt("id");
+    auto idx = id ? FindTabIndexById(model, *id) : std::nullopt;
+    if (!idx) {
+      Reply(reply_surface_id, req_id, false, base::Value("tab_not_found"));
+      return;
+    }
+    if (!model->IsTabPinned(*idx)) {
+      Reply(reply_surface_id, req_id, false, base::Value("tab_not_pinned"));
+      return;
+    }
+    content::WebContents* wc = model->GetWebContentsAt(*idx);
+    const int tab_id = *id;
+    std::string recorded_url;
+    const std::string pid = GetActiveProfileId();
+    if (auto p_it = tab_placements_by_profile_.find(pid);
+        p_it != tab_placements_by_profile_.end()) {
+      if (auto pit = p_it->second.find(tab_id); pit != p_it->second.end()) {
+        recorded_url = pit->second.pinned_url;
+      }
+    }
+    const std::string current_url =
+        wc ? wc->GetVisibleURL().spec() : std::string();
+    const bool discarded = IsTabDiscarded(wc);
+    if (!ShouldExecuteResetPinnedTab(/*is_pinned=*/true, recorded_url,
+                                     current_url, discarded)) {
+      Reply(reply_surface_id, req_id, false, base::Value("nothing_to_reset"));
+      return;
+    }
+    const GURL target(recorded_url);
+    if (!target.is_valid() || !target.SchemeIsHTTPOrHTTPS()) {
+      Reply(reply_surface_id, req_id, false, base::Value("invalid_pinned_url"));
+      return;
+    }
+    base::WeakPtr<ZanInvarSidebar> self = weak_factory_.GetWeakPtr();
+    base::WeakPtr<BrowserWindowInterface> target_browser =
+        active_browser->GetWeakPtr();
+    if (discarded || *idx != model->active_index()) {
+      model->ActivateTabAt(*idx);
+      if (!self || !target_browser ||
+          target_browser->GetTabStripModel() != model) {
+        return;
+      }
+    }
+    const auto refreshed_idx = FindTabIndexById(model, tab_id);
+    content::WebContents* target_wc =
+        refreshed_idx ? model->GetWebContentsAt(*refreshed_idx) : nullptr;
+    if (!target_wc) {
+      self->Reply(reply_surface_id, req_id, false, base::Value("tab_not_found"));
+      return;
+    }
+    target_wc->GetController().LoadURL(
+        target, content::Referrer(), ui::PAGE_TRANSITION_AUTO_BOOKMARK,
+        std::string());
+    if (!self || !target_browser ||
+        target_browser->GetTabStripModel() != model) {
+      return;
+    }
+    self->PushSnapshot();
+    self->Reply(reply_surface_id, req_id, true, base::Value(true));
     return;
   }
 
@@ -2941,8 +3099,19 @@ void ZanInvarSidebar::HandleInvokeJson(uint64_t req_id,
       return;
     }
     content::WebContents* active_wc = model ? model->GetActiveWebContents() : nullptr;
+    bool has_other_real_tabs = false;
+    if (model && IsEmptyPlaceholderTab(active_wc)) {
+      for (int i = 0; i < model->count(); ++i) {
+        content::WebContents* wc = model->GetWebContentsAt(i);
+        if (wc && !IsEmptyPlaceholderTab(wc)) {
+          has_other_real_tabs = true;
+          break;
+        }
+      }
+    }
     const EmptyTabCommandAction empty_action = DecideCommandOnEmptyPlaceholder(
-        *cmd, IsEmptyPlaceholderTab(active_wc));
+        *cmd, IsEmptyPlaceholderTab(active_wc),
+        /*close_window_with_empty=*/true, has_other_real_tabs);
     if (empty_action == EmptyTabCommandAction::kSuppress) {
       Reply(reply_surface_id, req_id, true, base::Value(false));
       return;
@@ -2950,6 +3119,17 @@ void ZanInvarSidebar::HandleInvokeJson(uint64_t req_id,
     if (empty_action == EmptyTabCommandAction::kCloseWindow) {
       base::WeakPtr<ZanInvarSidebar> self = weak_factory_.GetWeakPtr();
       chrome::CloseWindow(browser_);
+      if (self) {
+        self->Reply(reply_surface_id, req_id, true, base::Value(true));
+      }
+      return;
+    }
+    if (cmd_id == IDC_CLOSE_TAB && model &&
+        model->active_index() != TabStripModel::kNoTab &&
+        model->IsTabPinned(model->active_index())) {
+      base::WeakPtr<ZanInvarSidebar> self = weak_factory_.GetWeakPtr();
+      HandleCloseTabWithPolicy(active_browser, model, model->active_index(),
+                               PinnedCloseTrigger::kShortcut);
       if (self) {
         self->Reply(reply_surface_id, req_id, true, base::Value(true));
       }
@@ -4737,6 +4917,9 @@ base::DictValue ZanInvarSidebar::BuildSnapshot() const {
             if (!pit->second.folder_id.empty()) {
               entry.Set("folderId", pit->second.folder_id);
             }
+            if (model->IsTabPinned(i) && !pit->second.pinned_url.empty()) {
+              entry.Set("pinnedUrl", pit->second.pinned_url);
+            }
           } else if (!active_space_id_.empty()) {
             entry.Set("spaceId", active_space_id_);
           }
@@ -4858,6 +5041,222 @@ void ZanInvarSidebar::DetachSurface() {
   composed_ = false;
 }
 
+void ZanInvarSidebar::SyncPinnedUrlForTab(TabStripModel* model, int index) {
+  if (!model || index < 0 || index >= model->count()) {
+    return;
+  }
+  content::WebContents* wc = model->GetWebContentsAt(index);
+  if (!wc || IsEmptyPlaceholderTab(wc)) {
+    return;
+  }
+  const int tab_id = sessions::SessionTabHelper::IdForTab(wc).id();
+  if (tab_id <= 0) {
+    return;
+  }
+  const std::string pid = GetActiveProfileId();
+  auto& placements = tab_placements_by_profile_[pid];
+  const bool is_pinned = model->IsTabPinned(index);
+  if (is_pinned) {
+    const auto existing_it = placements.find(tab_id);
+    const std::string_view existing_url =
+        existing_it != placements.end() ? existing_it->second.pinned_url
+                                        : std::string_view();
+    const GURL& visible = wc->GetVisibleURL();
+    const GURL& url = visible.is_valid() ? visible : wc->GetLastCommittedURL();
+    const std::string resolved(ResolvePinnedUrlOnPin(existing_url, url.spec()));
+    if (resolved.empty() || resolved == existing_url) {
+      return;
+    }
+    if (existing_it == placements.end()) {
+      placements[tab_id] = TabPlacement{active_space_id_, std::string(), resolved};
+    } else {
+      existing_it->second.pinned_url = resolved;
+    }
+    SaveSessionTab(wc);
+  } else if (auto it = placements.find(tab_id);
+             it != placements.end() && !it->second.pinned_url.empty()) {
+    it->second.pinned_url.clear();
+    SaveSessionTab(wc);
+  }
+}
+
+void ZanInvarSidebar::SyncPinnedUrlsForActiveModel() {
+  BrowserWindowInterface* active_browser = GetActiveBrowser();
+  TabStripModel* model =
+      active_browser ? active_browser->GetTabStripModel() : nullptr;
+  if (!model) {
+    return;
+  }
+  for (int i = 0; i < model->count(); ++i) {
+    if (model->IsTabPinned(i)) {
+      SyncPinnedUrlForTab(model, i);
+    }
+  }
+}
+
+std::vector<PinnedUnloadCandidate> ZanInvarSidebar::BuildUnloadCandidates(
+    TabStripModel* model,
+    int target_index) const {
+  const std::string active_space = EffectiveSpaceId(nullptr);
+  const std::string pid = GetActiveProfileId();
+  const auto p_it = tab_placements_by_profile_.find(pid);
+  const std::optional<split_tabs::SplitTabId> target_split =
+      (target_index >= 0 && target_index < model->count())
+          ? model->GetSplitForTab(target_index)
+          : std::nullopt;
+  std::vector<PinnedUnloadCandidate> candidates;
+  candidates.reserve(static_cast<size_t>(model->count()));
+  for (int i = 0; i < model->count(); ++i) {
+    content::WebContents* cand_wc = model->GetWebContentsAt(i);
+    if (!cand_wc) {
+      continue;
+    }
+    const int cid = sessions::SessionTabHelper::IdForTab(cand_wc).id();
+    std::string tab_space;
+    if (p_it != tab_placements_by_profile_.end()) {
+      if (auto pit = p_it->second.find(cid); pit != p_it->second.end()) {
+        tab_space = pit->second.space_id;
+      }
+    }
+    const bool in_space = active_space.empty() || tab_space.empty() ||
+                          tab_space == active_space;
+    const bool same_split =
+        target_split.has_value() && model->GetSplitForTab(i) == target_split;
+    candidates.push_back(PinnedUnloadCandidate{
+        .index = i,
+        .is_placeholder = IsEmptyPlaceholderTab(cand_wc),
+        .is_being_destroyed = cand_wc->IsBeingDestroyed(),
+        .in_active_space = in_space,
+        .is_pinned = model->IsTabPinned(i),
+        .is_discarded = IsTabDiscarded(cand_wc),
+        .same_split_as_target = same_split,
+    });
+  }
+  return candidates;
+}
+
+bool ZanInvarSidebar::UnloadTabAtIndex(BrowserWindowInterface* active_browser,
+                                       TabStripModel* model,
+                                       int index) {
+  if (!active_browser || !model || index < 0 || index >= model->count()) {
+    return false;
+  }
+  content::WebContents* wc = model->GetWebContentsAt(index);
+  if (!wc || IsEmptyPlaceholderTab(wc)) {
+    return false;
+  }
+  if (IsTabDiscarded(wc)) {
+    return true;
+  }
+  base::WeakPtr<ZanInvarSidebar> self = weak_factory_.GetWeakPtr();
+  base::WeakPtr<BrowserWindowInterface> target_browser =
+      active_browser->GetWeakPtr();
+  auto alive = [&]() {
+    return self && target_browser &&
+           target_browser->GetTabStripModel() == model;
+  };
+  const int tab_id = sessions::SessionTabHelper::IdForTab(wc).id();
+  const bool was_active = (index == model->active_index());
+  base::WeakPtr<content::WebContents> inserted_placeholder;
+  if (was_active) {
+    const auto candidates = BuildUnloadCandidates(model, index);
+    const int next_idx = SelectNextTabAfterPinnedUnload(candidates, index);
+    if (next_idx >= 0) {
+      model->ActivateTabAt(next_idx);
+      if (!alive()) {
+        return false;
+      }
+    } else if (ShouldInsertEmptyPlaceholderForUnload(
+                   next_idx, was_active, IsShellEnabled(),
+                   active_browser->GetType() ==
+                       BrowserWindowInterface::TYPE_NORMAL)) {
+      std::unique_ptr<content::WebContents> ph = content::WebContents::Create(
+          content::WebContents::CreateParams(active_browser->GetProfile()));
+      MarkAsEmptyPlaceholderTab(ph.get());
+      inserted_placeholder = ph->GetWeakPtr();
+      model->AppendWebContents(std::move(ph), /*foreground=*/true);
+      if (!alive()) {
+        return false;
+      }
+    } else {
+      return false;
+    }
+  }
+  const auto refreshed_idx = FindTabIndexById(model, tab_id);
+  content::WebContents* target_wc =
+      refreshed_idx ? model->GetWebContentsAt(*refreshed_idx) : nullptr;
+  const bool ok = target_wc && DiscardTabExternal(target_wc);
+  if (!alive()) {
+    return ok;
+  }
+  if (!ok && inserted_placeholder) {
+    if (const auto restore_idx = FindTabIndexById(model, tab_id)) {
+      model->ActivateTabAt(*restore_idx);
+      if (!alive()) {
+        return false;
+      }
+    }
+    if (inserted_placeholder) {
+      const int ph_idx =
+          model->GetIndexOfWebContents(inserted_placeholder.get());
+      if (ph_idx != TabStripModel::kNoTab) {
+        model->CloseWebContentsAt(ph_idx, TabCloseTypes::CLOSE_NONE);
+      }
+    }
+  }
+  if (ok && alive()) {
+    self->PushSnapshot();
+  }
+  return ok;
+}
+
+bool ZanInvarSidebar::HandleCloseTabWithPolicy(
+    BrowserWindowInterface* active_browser,
+    TabStripModel* model,
+    int index,
+    PinnedCloseTrigger trigger) {
+  if (!active_browser || !model || index < 0 || index >= model->count()) {
+    return false;
+  }
+  content::WebContents* wc = model->GetWebContentsAt(index);
+  if (!wc || IsEmptyPlaceholderTab(wc)) {
+    return false;
+  }
+  const PinnedTabCloseAction action = DecidePinnedTabClose(
+      model->IsTabPinned(index), IsTabDiscarded(wc), trigger);
+  switch (action) {
+    case PinnedTabCloseAction::kCloseTab:
+      CloseTabForUser(model, index);
+      return true;
+    case PinnedTabCloseAction::kUnloadAndSwitch:
+      return UnloadTabAtIndex(active_browser, model, index);
+    case PinnedTabCloseAction::kSwitchOrNoop: {
+      if (index == model->active_index()) {
+        const auto candidates = BuildUnloadCandidates(model, index);
+        const int next_idx = SelectNextTabAfterPinnedUnload(candidates, index);
+        if (next_idx >= 0) {
+          model->ActivateTabAt(next_idx);
+        }
+      }
+      return true;
+    }
+  }
+  return false;
+}
+
+bool ZanInvarSidebar::HandleClosePinnedTabShortcut() {
+  BrowserWindowInterface* active_browser = GetActiveBrowser();
+  TabStripModel* model =
+      active_browser ? active_browser->GetTabStripModel() : nullptr;
+  if (!model || model->active_index() == TabStripModel::kNoTab ||
+      !model->IsTabPinned(model->active_index())) {
+    return false;
+  }
+  HandleCloseTabWithPolicy(active_browser, model, model->active_index(),
+                           PinnedCloseTrigger::kShortcut);
+  return true;
+}
+
 // Whether the strip a batch runs on still stands: told when it is destroyed
 // (TabStripModelObserver stops observing by itself when either side goes).
 class ZanTabBatchStripWatch : public TabStripModelObserver {
@@ -4882,7 +5281,9 @@ void ZanInvarSidebar::PlaceTabInFolder(const std::string& pid,
                                        content::WebContents* wc,
                                        const std::string& space_id,
                                        const std::string& folder_id) {
-  tab_placements_by_profile_[pid][tab_id] = TabPlacement{space_id, folder_id};
+  auto& placement = tab_placements_by_profile_[pid][tab_id];
+  placement.space_id = space_id;
+  placement.folder_id = folder_id;
   SaveSessionTab(wc);
   PushSnapshot();
 }
@@ -5129,6 +5530,9 @@ void ZanInvarSidebar::HandleTabBatch(TabStripModel* model,
         case zan::TabBatchOp::kPin:
         case zan::TabBatchOp::kUnpin:
           model->SetTabPinned(*idx, req.op == zan::TabBatchOp::kPin);
+          if (const auto updated_idx = FindTabIndexById(model, tab_id)) {
+            SyncPinnedUrlForTab(model, *updated_idx);
+          }
           break;
         case zan::TabBatchOp::kMute:
         case zan::TabBatchOp::kUnmute:

@@ -609,18 +609,35 @@ bool ZanShellView::HandleBrowserShortcut(const std::string& action) {
       }
     }
   }
+  TabStripModel* active_model =
+      active_browser ? active_browser->GetTabStripModel() : nullptr;
   content::WebContents* active_wc =
-      (active_browser && active_browser->GetTabStripModel())
-          ? active_browser->GetTabStripModel()->GetActiveWebContents()
-          : nullptr;
+      active_model ? active_model->GetActiveWebContents() : nullptr;
+  bool has_other_real_tabs = false;
+  if (active_model && IsEmptyPlaceholderTab(active_wc)) {
+    for (int i = 0; i < active_model->count(); ++i) {
+      content::WebContents* wc = active_model->GetWebContentsAt(i);
+      if (wc && !IsEmptyPlaceholderTab(wc)) {
+        has_other_real_tabs = true;
+        break;
+      }
+    }
+  }
   const EmptyTabCommandAction empty_action = DecideCommandOnEmptyPlaceholder(
-      action, IsEmptyPlaceholderTab(active_wc));
+      action, IsEmptyPlaceholderTab(active_wc),
+      /*close_window_with_empty=*/true, has_other_real_tabs);
   if (empty_action == EmptyTabCommandAction::kCloseWindow) {
     chrome::CloseWindow(browser_);
     return true;
   }
   if (empty_action == EmptyTabCommandAction::kSuppress) {
     return true;
+  }
+  if (action == "close_tab") {
+    if (invar_sidebar_ && invar_sidebar_->HandleClosePinnedTabShortcut()) {
+      return true;
+    }
+    return false;
   }
   if (action == "toggle_sidebar") {
     if (state_controller_) {

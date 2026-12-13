@@ -287,6 +287,7 @@ pub fn zan_store_to_shell_model(
         loading: t.loading,
         split_id: t.split_id,
         unloaded: false,
+        discarded: t.discarded,
       })
     }
     out
@@ -316,6 +317,7 @@ pub fn zan_store_to_shell_model(
         loading: t.loading,
         split_id: t.split_id,
         unloaded: false,
+        discarded: t.discarded,
       })
     }
     for ci in fl.items {
@@ -334,6 +336,7 @@ pub fn zan_store_to_shell_model(
           loading: false,
           split_id: "",
           unloaded: true,
+          discarded: false,
         })
       }
     }
@@ -368,6 +371,7 @@ pub fn zan_store_to_shell_model(
                 loading: false,
                 split_id: "",
                 unloaded: true,
+                discarded: false,
               })
             }
             None => return None
@@ -402,6 +406,7 @@ pub fn zan_store_to_shell_model(
           loading: t.loading,
           split_id: t.split_id,
           unloaded: false,
+          discarded: t.discarded,
         })
       }
       None => None
@@ -428,6 +433,7 @@ pub fn zan_store_to_shell_model(
         loading: t.loading,
         split_id: t.split_id,
         unloaded: false,
+        discarded: t.discarded,
       })
     }
     // 2. Folder live tabs + saved folder bookmark children (unloaded pinned entries).
@@ -451,6 +457,7 @@ pub fn zan_store_to_shell_model(
           loading: t.loading,
           split_id: t.split_id,
           unloaded: false,
+          discarded: t.discarded,
         })
       }
       for ci in fl.items {
@@ -469,6 +476,7 @@ pub fn zan_store_to_shell_model(
             loading: false,
             split_id: "",
             unloaded: true,
+            discarded: false,
           })
         }
       }
@@ -490,6 +498,7 @@ pub fn zan_store_to_shell_model(
         loading: t.loading,
         split_id: t.split_id,
         unloaded: false,
+        discarded: t.discarded,
       })
     }
     out
