@@ -6,7 +6,7 @@
 ///| - Icons are line glyphs alone, neutral ink; the accent only marks state. Controls and motion: `settings_kit`.
 ///| - Categories shown are strictly live & Chromium-backed: General, Shortcuts, About.
 ///| - Below 640pt the sidebar collapses into a compact labeled strip above the pane.
-///| - `headless::dialog` provides focus trap, Escape (respecting IME preedit), and outside-click close.
+///| - `headless::dialog` provides focus trap and Escape close (respecting IME preedit), paired with the Close Settings button (outside scrim clicks keep Settings open).
 
 import "headless"
 import "lg"
@@ -1188,7 +1188,7 @@ pub fn build_settings_panel(
       },
       modal=true,
       close_on_escape=true,
-      close_on_outside=true,
+      close_on_outside=false,
       // Opened to be searched (`focus_filter`), the focus goes to the filter field, ready to type in; opened at a
       // section someone asked for (About, from "Check for Updates"), it stays on the dialog itself: no ring or
       // caret lit on a field nobody reached for. Tab still goes to the field first, and Escape closes.
