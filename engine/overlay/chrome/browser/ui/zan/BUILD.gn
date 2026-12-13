@@ -211,6 +211,7 @@ source_set("zan") {
     "zan_tab_meta.cc",
     "zan_tab_meta.h",
     "zan_tab_batch_policy.h",
+    "zan_tab_tearoff_policy.h",
     "zan_toast_policy.h",
     "zan_toast_widget.cc",
     "zan_toast_widget.h",
