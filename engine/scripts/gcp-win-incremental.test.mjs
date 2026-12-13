@@ -246,15 +246,17 @@ test("every acceptance case stages on this tree and changes what it says", () =>
   }
 });
 
-test("engine-compile-win.yml: every PR, merge groups, cleanup always, never a pass for an unverified lane", () => {
+test("engine-compile-win.yml: manual workflow_dispatch only, cleanup always, never a pass for an unverified lane", () => {
   const wf = fs.readFileSync(path.join(rootDir, ".github/workflows/engine-compile-win.yml"), "utf8");
-  assert.doesNotMatch(wf, /^\s+paths(-ignore)?:/m, "no path filters: a required check must always start");
-  assert.match(wf, /\n  pull_request:\n  merge_group:\n/);
-  assert.doesNotMatch(wf, /\n  push:/, "a push to main is the merge group's commit, compiled already");
-  assert.match(wf, /\n    if: github\.event_name != 'pull_request'\n/);
-  assert.match(wf, /deferred to the merge queue/);
-  assert.match(wf, /\n  merge_group:\n    types: \[checks_requested\]\n/);
-  assert.match(wf, /github\.event\.merge_group\.base_sha/);
+  const onBlock = wf.match(/^on:\n([\s\S]*?)(?=^\S)/m)?.[1] ?? "";
+  const onTriggers = [...onBlock.matchAll(/^  ([a-z_]+):/gm)].map((m) => m[1]);
+  assert.deepEqual(onTriggers, ["workflow_dispatch"], "only manual workflow_dispatch trigger is allowed");
+  assert.doesNotMatch(wf, /^\s*merge_group:/m, "GCP must never auto-trigger on merge_group");
+  assert.doesNotMatch(wf, /^\s*pull_request(_target)?:/m, "GCP must never auto-trigger on pull_request");
+  assert.doesNotMatch(wf, /^\s*push:/m, "GCP must never auto-trigger on push");
+  assert.doesNotMatch(wf, /^\s*schedule:/m, "GCP must never auto-trigger on schedule");
+  assert.doesNotMatch(wf, /github\.event\.merge_group\./, "no leftover merge_group event references");
+  assert.doesNotMatch(wf, /deferred to the merge queue/, "no leftover merge queue deferral lane");
   assert.match(wf, /- name: Delete this run's VM and disk\n        if: always\(\) && vars\.ZAN_GCP_WIF_PROVIDER != '' && vars\.ZAN_GCP_CI_SA != ''\n/);
   assert.match(wf, /--cleanup --run-id "gh\$\{GITHUB_RUN_ID\}-\$\{GITHUB_RUN_ATTEMPT\}"/);
   assert.match(wf, /--deadline-minutes 18/);
@@ -441,10 +443,10 @@ test("parseLease, resourcesGone and liveLeaseHolder treat anything unclear as he
   assert.equal(await liveLeaseHolder(pin, io({ ok: false, status: 403 }, null)), "*");
 });
 
-test("merge groups and dispatches never skip the compile job; without GCP a due compile fails", () => {
+test("manual dispatches never skip the compile job; without GCP a due compile fails", () => {
   const wf = fs.readFileSync(path.join(rootDir, ".github/workflows/engine-compile-win.yml"), "utf8");
   const job = wf.slice(wf.indexOf("  compile:"));
-  assert.match(job, /\n    if: github\.event_name != 'pull_request'\n/);
+  assert.doesNotMatch(job, /^\s{4}if:/m, "compile job must not be conditionally skipped");
   assert.match(job, /if \[\[ "\$\{GCP_CONFIGURED\}" != true \]\]; then args\+=\(--no-gcp\); fi/);
   const src = fs.readFileSync(path.join(scriptDir, "gcp-win-incremental.mjs"), "utf8");
   assert.match(src, /decision\.action === "compile" && args\.includes\("--no-gcp"\)\) \{\n\s+say\("\*\*failed\*\*/);

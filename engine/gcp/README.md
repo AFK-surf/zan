@@ -1,14 +1,15 @@
 # Windows engine compile gate (GCP)
 
-`.github/workflows/engine-compile-win.yml` compiles a candidate's engine sources incrementally on a throwaway GCP VM.
-This is the only CI lane that compiles them: the real browser cases run the published host (`engine-drift.mjs` lists
-what that host lacks).
+`.github/workflows/engine-compile-win.yml` compiles a candidate's engine sources incrementally on a throwaway GCP VM
+via manual `workflow_dispatch` (GCP is reserved for explicit host-update / manual verification runs and is never
+auto-triggered on pull requests, merge queue groups, pushes or schedules). The real browser cases run the published
+host (`engine-drift.mjs` lists what that host lacks).
 
 ## How a run works
 
 1. The driver, `engine/scripts/gcp-win-incremental.mjs`, runs on a GitHub-hosted Ubuntu runner and checks whether there is anything to compile.
    - First, if the candidate's Chromium commit or `args.gn` (`gnArgsSha256`) differs from `win-warm.json`, the run is **unverified**: a new snapshot is needed, and nothing compiles. A change that only moves the pin is never skipped.
-   - Then, with `--since` (the PR, merge group or push base): if nothing in the bundle changed since then, there is nothing for the gate, and it succeeds without starting a VM. The bundle is the win32-x64 engine inputs plus `engine/patches/` and `patch-manifest.mjs`.
+   - Then, when invoked with `--since <base>` (CLI usage): if nothing in the bundle changed since then, there is nothing for the gate, and it succeeds without starting a VM. The bundle is the win32-x64 engine inputs plus `engine/patches/` and `patch-manifest.mjs`.
 2. It stages the win32-x64 engine inputs (`engineInputs` in `engine-build-id.mjs`) at the candidate commit, applies an acceptance case if one was asked for, and uploads the bundle, `params.json` and `gcp-win-incremental.ps1` to `gs://zan-build-code-kitchen-343607/ci/<run>/in/`. `params.json` carries the run id, the candidate commit, the bundle's sha256 and the Chromium paths to restore.
 3. It signs V4 URLs for this run only, valid for `maxRunMinutes + 10`, and passes them as VM metadata:
    - GET for the three inputs;
@@ -48,10 +49,8 @@ Warm incremental builds of this tree took 90–196 s for 750-ish ninja actions o
 ## One build at a time
 
 The project's `SSD_TOTAL_GB` quota (500 GB in us-central1) holds one 400 GB warm disk, and the owner decided against raising it. So at most one GCP build runs at a time, enforced at two layers:
-- **Where builds run.** The compile job runs in the merge queue (`merge_group`), on the exact commit main will get, and on `workflow_dispatch`. There it always runs: without GCP credentials it fails whenever a compile is due, rather than being skipped, because a required check accepts a skip. A pull request reports the status lanes ("deferred to the merge queue"), and its compile job is skipped, which a required check accepts. A push to main is not compiled again, because the merge group already built that commit. Configure the merge queue to build one group at a time.
+- **Where builds run.** The workflow runs **only** on manual `workflow_dispatch` (explicit host-update or manual verification runs), never on `pull_request`, `merge_group`, `push`, or `schedule`. When dispatched, the compile job always runs: without GCP credentials it fails whenever a compile is due, rather than being skipped.
 - **The build lease.** Before it creates a disk, every run, including a `--bake`, takes `gs://…/ci/lease.json` with a create-only write (`ifGenerationMatch=0`). It releases the lease by generation only after its VM and disk are gone; a failed delete keeps it. Only a well-formed lease (a run id and a positive `ttlMinutes`) can expire on its holder's ttl; an empty or corrupt one still blocks and expires only after 300 min. An expired lease is taken over only after GCE confirms its holder's `zan-ci-<run>` VM and disk are gone (for a malformed one, that no `zan-ci` resource exists); otherwise the run stays blocked. A run releases its lease only once GCE confirms its own VM and disk are gone, after waiting out a create still in flight when a signal arrives. A CI run that cannot get the lease within `--lease-wait-minutes` (4) is **unverified** without creating anything, and never races the quota. GitHub's own `concurrency` is not used for this: it keeps one pending run and cancels the rest.
-
-No path filters: the workflow runs on every `pull_request` and `merge_group` and finishes in seconds when nothing in the bundle changed.
 
 ## Acceptance cases (`cases.json`)
 
@@ -89,12 +88,12 @@ These are the minimum permissions. Nothing here is created by this repository. T
 3. Set these repository variables (Variables, not Secrets; they are identifiers, not credentials):
    - `ZAN_GCP_WIF_PROVIDER = projects/<number>/locations/global/workloadIdentityPools/github/providers/zan-ci`
    - `ZAN_GCP_CI_SA = zan-engine-ci@code-kitchen-343607.iam.gserviceaccount.com`
-4. **In the same change**, make `Engine compile (win32-x64, GCP warm snapshot)` a required check for merges. Otherwise a due run that fails, is cancelled or never runs would not block the merge.
+4. Keep the workflow manual-only (`workflow_dispatch`); do **not** wire it into `pull_request` / `merge_group` or required merge checks (GCP is reserved for explicit host-update / manual verification runs).
 5. Recommended: a budget alert on the project, and a daily `--sweep --older-than-minutes 120`.
 
 The VM can touch nothing but this run's named objects, through URLs that expire.
 
-Residual risk: anyone who can push a branch to this repository can change this workflow in a pull request and use the CI account. They can create and delete labelled VMs and disks, and read and write objects under `ci/`. Fork pull requests get no OIDC token and are reported as unverified.
+Residual risk: anyone who can push a branch to this repository can change this workflow on a branch and manually dispatch it to use the CI account. They can create and delete labelled VMs and disks, and read and write objects under `ci/`.
 
 ## Baking a new snapshot
 
