@@ -58,6 +58,10 @@ class ZanContextMenuWidget : public views::WidgetObserver,
   bool PointerOutside() const;
   void HandleKey(PageMenuKey key, int event_flags);
 
+  // Immediately destroys the single warm-hidden Level 0 menu slot if present,
+  // freeing its Invar surface under surface-pool pressure.
+  static bool ReclaimOneWarmMenu();
+
   // views::WidgetObserver:
   void OnWidgetActivationChanged(views::Widget* widget, bool active) override;
   void OnWidgetBoundsChanged(views::Widget* widget,
@@ -73,6 +77,7 @@ class ZanContextMenuWidget : public views::WidgetObserver,
  private:
   struct Node;
   struct Level;
+  class WarmMenuPool;
   struct Target {  // The item a close runs, and the event flags.
     base::WeakPtr<ui::MenuModel> model;
     size_t index = 0;
@@ -86,6 +91,9 @@ class ZanContextMenuWidget : public views::WidgetObserver,
                             uint32_t method_len,
                             const char* params_json,
                             uint32_t params_len);
+  static void DestroyLevel(std::unique_ptr<Level> level,
+                           views::WidgetObserver* observer = nullptr);
+  static void PushEmptySnapshot(int32_t surface_id);
 
   void HandleInvoke(const std::string& method, const std::string& params_json);
   std::unique_ptr<Node> BuildNode(ui::MenuModel* model,
@@ -93,13 +101,18 @@ class ZanContextMenuWidget : public views::WidgetObserver,
                                   size_t depth);
   void BuildSnapshotItems();
   const Node* NodeAtLevel(size_t level) const;
-  std::unique_ptr<Level> CreateLevel(size_t level);
-  void DestroyLevel(std::unique_ptr<Level> level);
+  gfx::Rect EstimateInitialRootBounds() const;
+  gfx::Rect EstimateLevelBounds(size_t level,
+                                double* width_out,
+                                double* height_out) const;
+  std::unique_ptr<Level> CreateLevel(size_t level,
+                                     const gfx::Rect& initial_bounds);
   void SyncOpenLevels();
   void RetireLevelsFrom(size_t level);
   void CloseModelsFrom(size_t level);
-  void PlaceLevel(size_t level);
-  void PlaceFrom(size_t level);  // Places levels from `level`, pushes all.
+  bool PlaceLevel(size_t level);
+  bool PlaceFrom(size_t level);  // Places levels from `level`, pushes all.
+  bool TryPresentNow(size_t level);
   void PushAll();
   void Push(size_t level);
   void KickAll();
@@ -123,6 +136,8 @@ class ZanContextMenuWidget : public views::WidgetObserver,
   int epoch_ = 0;
   bool shown_ = false;
   bool open_ = false;
+  bool in_present_now_ = false;
+  bool needs_present_after_measure_ = false;
   // Models MenuWillShow() ran on, root first, until their MenuWillClose().
   std::vector<base::WeakPtr<ui::MenuModel>> shown_models_;
   std::optional<bool> dark_mode_;

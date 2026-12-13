@@ -11,6 +11,8 @@
 #include "base/no_destructor.h"
 #include "base/strings/string_number_conversions.h"
 #include "base/task/sequenced_task_runner.h"
+#include "base/time/time.h"
+#include "base/timer/timer.h"
 #include "build/build_config.h"
 #include "chrome/browser/ui/zan/zan_context_menu_policy.h"
 #include "chrome/browser/ui/zan/zan_invar_abi.h"
@@ -41,7 +43,10 @@
 #if BUILDFLAG(IS_WIN)
 #include <windows.h>
 
+#include <dwmapi.h>
+
 #include "chrome/browser/ui/zan/zan_vsync_pump.h"
+#include "ui/views/win/hwnd_util.h"
 #endif
 
 namespace zan {
@@ -86,6 +91,47 @@ std::string IconFor(const ui::MenuModel& model, size_t index, float scale) {
   return IsFaviconHostCached(kIconScope, key) ? "img:" + key : std::string();
 }
 
+int NextProcessMenuEpoch() {
+  static int g_next_epoch = 0;
+  return NextPageMenuEpoch(g_next_epoch);
+}
+
+#if BUILDFLAG(IS_WIN)
+// Keeps a newly revealed context-menu HWND cloaked from DWM composition while
+// Invar synchronously renders and commits the fresh DirectComposition frame,
+// preventing 1-frame stale-swapchain flashes on warm-hidden reopen.
+class ScopedMenuCloak {
+ public:
+  explicit ScopedMenuCloak(HWND hwnd) : hwnd_(hwnd) {
+    if (hwnd_ && ::IsWindow(hwnd_)) {
+      const BOOL cloak_on = TRUE;
+      if (SUCCEEDED(::DwmSetWindowAttribute(
+              hwnd_, DWMWA_CLOAK, &cloak_on, sizeof(cloak_on)))) {
+        cloaked_ = true;
+      }
+    }
+  }
+  ScopedMenuCloak(const ScopedMenuCloak&) = delete;
+  ScopedMenuCloak& operator=(const ScopedMenuCloak&) = delete;
+  ~ScopedMenuCloak() { Release(); }
+
+  void Release() {
+    if (cloaked_) {
+      cloaked_ = false;
+      if (hwnd_ && ::IsWindow(hwnd_)) {
+        const BOOL cloak_off = FALSE;
+        ::DwmSetWindowAttribute(hwnd_, DWMWA_CLOAK, &cloak_off,
+                                sizeof(cloak_off));
+      }
+    }
+  }
+
+ private:
+  HWND hwnd_ = nullptr;
+  bool cloaked_ = false;
+};
+#endif
+
 }  // namespace
 
 struct ZanContextMenuWidget::Node {
@@ -114,6 +160,9 @@ struct ZanContextMenuWidget::Level {
                : nullptr;
   }
 
+  // Stable invoke routing target: cleared before parking in the warm pool or
+  // destroying, so stale surface callbacks after close can never UAF.
+  base::WeakPtr<ZanContextMenuWidget> owner;
   std::unique_ptr<views::Widget> widget;
   raw_ptr<views::NativeViewHost> host = nullptr;
   int32_t surface_id = -1;
@@ -124,6 +173,182 @@ struct ZanContextMenuWidget::Level {
   PageMenuRect row;
 };
 
+// Single-slot parent-bound warm pool for Level 0 context menu surfaces.
+// Keeps at most 1 hidden Level 0 widget + DirectComposition swapchain warm for
+// 30s so repeated right-clicks skip HWND + swapchain creation, while freeing
+// immediately on parent destruction, timeout, or surface-pool pressure.
+class ZanContextMenuWidget::WarmMenuPool final : public views::WidgetObserver {
+ public:
+  static WarmMenuPool& Get() {
+    static base::NoDestructor<WarmMenuPool> pool;
+    return *pool;
+  }
+
+  WarmMenuPool() = default;
+  WarmMenuPool(const WarmMenuPool&) = delete;
+  WarmMenuPool& operator=(const WarmMenuPool&) = delete;
+  ~WarmMenuPool() override = default;
+
+  std::unique_ptr<Level> Take(views::Widget* parent) {
+    const bool parent_alive = parent && !parent->IsClosed();
+    const PageMenuWarmAcquireResult res =
+        policy_.TryAcquire(KeyOf(parent), parent_alive);
+    switch (res) {
+      case PageMenuWarmAcquireResult::kMiss:
+        return nullptr;
+      case PageMenuWarmAcquireResult::kEvictDifferentParentAndMiss:
+        ResetOwnedSlot();
+        return nullptr;
+      case PageMenuWarmAcquireResult::kReuseSameParent: {
+        reclaim_timer_.Stop();
+        if (parent_) {
+          parent_->RemoveObserver(this);
+          parent_ = nullptr;
+        }
+        std::unique_ptr<Level> lv = std::move(slot_);
+        if (lv && lv->widget) {
+          lv->widget->RemoveObserver(this);
+        }
+        if (lv && lv->widget && !lv->widget->IsClosed() &&
+            lv->surface_id > 0 && lv->attached) {
+          return lv;
+        }
+        DestroyLevel(std::move(lv), nullptr);
+        return nullptr;
+      }
+    }
+    return nullptr;
+  }
+
+  // Parks `lv` into the single-slot warm pool. Returns nullptr when parked, or
+  // hands `lv` back untouched (never calling DestroyLevel/detach synchronously)
+  // when rejected so callers in an Invar invoke stack can retire it safely.
+  std::unique_ptr<Level> Park(views::Widget* parent,
+                              std::unique_ptr<Level> lv,
+                              bool teardown_now) {
+    if (lv) {
+      lv->owner.reset();
+    }
+    const bool parent_alive = parent && !parent->IsClosed();
+    const bool healthy = lv && lv->widget && !lv->widget->IsClosed() &&
+                         lv->surface_id > 0 && lv->attached;
+    const PageMenuWarmParkResult res = policy_.TryPark(
+        lv ? lv->key() : 0, KeyOf(parent), parent_alive, teardown_now, healthy,
+        NowMs());
+    if (res == PageMenuWarmParkResult::kRejectedDestroy) {
+      return lv;
+    }
+    if (res == PageMenuWarmParkResult::kReplacedAndParked) {
+      ResetOwnedSlot();
+    }
+#if BUILDFLAG(IS_WIN)
+    ZanWinVsyncPump::Get()->UnregisterSurface(lv->key());
+#endif
+    lv->widget->Hide();
+    PushEmptySnapshot(lv->surface_id);
+    lv->w = 0;
+    lv->h = 0;
+    lv->lit_row = -1;
+    lv->row = PageMenuRect();
+    slot_ = std::move(lv);
+    parent_ = parent;
+    parent_->AddObserver(this);
+    slot_->widget->AddObserver(this);
+    reclaim_timer_.Start(FROM_HERE, base::Seconds(kPageMenuWarmReclaimSeconds),
+                         base::BindOnce(&WarmMenuPool::OnReclaimTimeout,
+                                        base::Unretained(this)));
+    return nullptr;
+  }
+
+  bool ReclaimOne() {
+    const bool had_policy_slot = policy_.ReclaimOne();
+    const bool had_owned_slot = slot_ != nullptr;
+    ResetOwnedSlot();
+    return had_policy_slot || had_owned_slot;
+  }
+
+  // views::WidgetObserver:
+  void OnWidgetDestroying(views::Widget* widget) override {
+    HandleWidgetGone(widget);
+  }
+
+  void OnWidgetDestroyed(views::Widget* widget) override {
+    HandleWidgetGone(widget);
+  }
+
+ private:
+  static uintptr_t KeyOf(views::Widget* widget) {
+    return reinterpret_cast<uintptr_t>(widget);
+  }
+
+  static int64_t NowMs() {
+    return (base::TimeTicks::Now() - base::TimeTicks()).InMilliseconds();
+  }
+
+  void ResetOwnedSlot() {
+    reclaim_timer_.Stop();
+    if (parent_) {
+      parent_->RemoveObserver(this);
+      parent_ = nullptr;
+    }
+    if (slot_) {
+      DestroyLevel(std::move(slot_), this);
+    }
+  }
+
+  void OnReclaimTimeout() {
+    policy_.ReclaimOne();
+    ResetOwnedSlot();
+  }
+
+  void HandleWidgetGone(views::Widget* widget) {
+    if (!widget) {
+      return;
+    }
+    if (widget == parent_) {
+      policy_.OnParentDestroyed(KeyOf(widget));
+      ResetOwnedSlot();
+      return;
+    }
+    if (slot_ && widget == slot_->widget.get()) {
+      policy_.ReclaimOne();
+      reclaim_timer_.Stop();
+      if (parent_) {
+        parent_->RemoveObserver(this);
+        parent_ = nullptr;
+      }
+      widget->RemoveObserver(this);
+      base::SequencedTaskRunner::GetCurrentDefault()->DeleteSoon(
+          FROM_HERE, std::move(slot_->widget));
+      DestroyLevel(std::move(slot_), nullptr);
+    }
+  }
+
+  PageMenuWarmPoolState policy_;
+  std::unique_ptr<Level> slot_;
+  raw_ptr<views::Widget> parent_ = nullptr;
+  base::OneShotTimer reclaim_timer_;
+};
+
+// static
+bool ZanContextMenuWidget::ReclaimOneWarmMenu() {
+  return WarmMenuPool::Get().ReclaimOne();
+}
+
+// static
+void ZanContextMenuWidget::PushEmptySnapshot(int32_t surface_id) {
+  ZanInvarLoader* loader = ZanInvarLoader::Get();
+  if (surface_id <= 0 || !loader->is_loaded()) {
+    return;
+  }
+  // Non-positive epoch resets page_menu.pion to PageMenuState::empty(),
+  // clearing rows and pending timers before the surface is hidden and reused.
+  static constexpr std::string_view kEmptySnapshot =
+      R"({"pageMenuOnly":true,"menu":{"epoch":0,"level":0,"items":[],"path":[],"subRect":[0,0,0,0],"iconScope":""}})";
+  loader->push_snapshot()(surface_id, kEmptySnapshot.data(),
+                          static_cast<uint32_t>(kEmptySnapshot.size()));
+}
+
 ZanContextMenuWidget::ZanContextMenuWidget(ui::SimpleMenuModel* model)
     : model_(model) {}
 
@@ -133,7 +358,7 @@ ZanContextMenuWidget::~ZanContextMenuWidget() {
     parent_->RemoveObserver(this);
   }
   for (auto& level : levels_) {
-    DestroyLevel(std::move(level));
+    DestroyLevel(std::move(level), this);
   }
   DestroyRetiredLevels();
 }
@@ -148,7 +373,12 @@ void ZanContextMenuWidget::OnInvokeThunk(void* host_ctx,
   if (!host_ctx || !method) {
     return;
   }
-  static_cast<ZanContextMenuWidget*>(host_ctx)->HandleInvoke(
+  auto* lv = static_cast<Level*>(host_ctx);
+  if (!PageMenuShouldDispatchInvoke(lv->owner != nullptr,
+                                    lv->owner && lv->owner->IsOpen())) {
+    return;
+  }
+  lv->owner->HandleInvoke(
       std::string(method, method_len),
       params_json && params_len > 0 ? std::string(params_json, params_len)
                                     : std::string("{}"));
@@ -160,12 +390,33 @@ bool ZanContextMenuWidget::Show(views::Widget* parent,
   if (!parent || parent->IsClosed() || !model_ || shown_) {
     return false;
   }
+  ZanInvarLoader* loader = ZanInvarLoader::Get();
+  if (!IsInvarUiEnabled() || !loader->EnsureLoaded() || !loader->is_loaded()) {
+    return false;
+  }
   parent_ = parent;
   anchor_ = screen_point;
-  std::unique_ptr<Level> root = CreateLevel(0);
-  if (!root) {
-    parent_ = nullptr;
-    return false;
+
+  // Acquire or create Level 0 BEFORE calling model_->MenuWillShow() so that a
+  // false return leaves `model_` completely untouched for the native fallback.
+  std::unique_ptr<Level> root = WarmMenuPool::Get().Take(parent_);
+  if (root) {
+    root->owner = weak_factory_.GetWeakPtr();
+    root->w = 0;
+    root->h = 0;
+    root->lit_row = -1;
+    root->row = PageMenuRect();
+    root->widget->AddObserver(this);
+#if BUILDFLAG(IS_WIN)
+    ZanWinVsyncPump::Get()->RegisterSurface(root->key(), root->widget.get());
+#endif
+  } else {
+    const gfx::Rect pre_bounds = EstimateInitialRootBounds();
+    root = CreateLevel(0, pre_bounds);
+    if (!root) {
+      parent_ = nullptr;
+      return false;
+    }
   }
   levels_.push_back(std::move(root));
   shown_ = open_ = true;
@@ -173,6 +424,10 @@ bool ZanContextMenuWidget::Show(views::Widget* parent,
 
   // As MenuModelAdapter: metrics, SetShowingContextMenu, the shown notice.
   model_->MenuWillShow();
+  if (!open_ || !parent_ || parent_->IsClosed()) {
+    Close(std::nullopt, 0, /*teardown_now=*/true);
+    return true;
+  }
   if (const ui::ColorProvider* cp = parent_->GetColorProvider()) {
     dark_mode_ =
         IsDarkDialogBackgroundArgb(cp->GetColor(ui::kColorDialogBackground));
@@ -184,14 +439,71 @@ bool ZanContextMenuWidget::Show(views::Widget* parent,
     Close(std::nullopt, 0, /*teardown_now=*/true);
     return true;
   }
+
+  // Size the still-hidden Level 0 window to the final estimated bounds before
+  // revealing it, avoiding any 1x1 -> estimated ResizeBuffers.
+  double est_w = 0;
+  double est_h = 0;
+  const gfx::Rect final_bounds = EstimateLevelBounds(0, &est_w, &est_h);
+  levels_[0]->w = est_w;
+  levels_[0]->h = est_h;
+  if (final_bounds != levels_[0]->widget->GetWindowBoundsInScreen()) {
+    levels_[0]->widget->SetBounds(final_bounds);
+  }
+  if (void* nv = levels_[0]->native_view(); nv && levels_[0]->attached) {
+    SyncInvarNativeViewBoundsPlatform(levels_[0]->host, nv);
+  }
+
   StartWatchingInput();
   if (views::Widget* top = parent_->GetTopLevelWidget()) {
     paint_as_active_lock_ = top->LockPaintAsActive();
   }
-  PlaceLevel(0);
   Push(0);
+
+  const int show_epoch = epoch_;
+  base::WeakPtr<ZanContextMenuWidget> weak_self = weak_factory_.GetWeakPtr();
+  needs_present_after_measure_ = false;
+  bool presented = false;
+#if BUILDFLAG(IS_WIN)
+  ScopedMenuCloak cloak(views::HWNDForWidget(levels_[0]->widget.get()));
   levels_[0]->widget->ShowInactive();
-  KickAll();
+  if (!weak_self || !IsOpen() || epoch_ != show_epoch || levels_.empty()) {
+    return true;
+  }
+  presented = TryPresentNow(0);
+  if (!weak_self || !IsOpen() || epoch_ != show_epoch || levels_.empty()) {
+    return true;
+  }
+  if (needs_present_after_measure_) {
+    needs_present_after_measure_ = false;
+    presented = PageMenuPresentedAfterMeasure(presented, /*needs_second=*/true,
+                                              TryPresentNow(0));
+    if (!weak_self || !IsOpen() || epoch_ != show_epoch || levels_.empty()) {
+      return true;
+    }
+  }
+  cloak.Release();
+#else
+  presented = TryPresentNow(0);
+  if (!weak_self || !IsOpen() || epoch_ != show_epoch || levels_.empty()) {
+    return true;
+  }
+  if (needs_present_after_measure_) {
+    needs_present_after_measure_ = false;
+    presented = PageMenuPresentedAfterMeasure(presented, /*needs_second=*/true,
+                                              TryPresentNow(0));
+    if (!weak_self || !IsOpen() || epoch_ != show_epoch || levels_.empty()) {
+      return true;
+    }
+  }
+  levels_[0]->widget->ShowInactive();
+  if (!weak_self || !IsOpen() || epoch_ != show_epoch || levels_.empty()) {
+    return true;
+  }
+#endif
+  if (!presented) {
+    KickAll();
+  }
   return true;
 }
 
@@ -212,11 +524,15 @@ void ZanContextMenuWidget::Rebuild() {
   PlaceFrom(0);
 }
 
-void ZanContextMenuWidget::PlaceFrom(size_t level) {
+bool ZanContextMenuWidget::PlaceFrom(size_t level) {
+  bool any_changed = false;
   for (size_t k = level; k < levels_.size(); ++k) {
-    PlaceLevel(k);
+    if (PlaceLevel(k)) {
+      any_changed = true;
+    }
   }
   PushAll();
+  return any_changed;
 }
 
 gfx::Rect ZanContextMenuWidget::GetRootBoundsInScreen() const {
@@ -281,7 +597,19 @@ void ZanContextMenuWidget::HandleInvoke(const std::string& method,
     }
     levels_[level]->w = w;
     levels_[level]->h = h;
-    PlaceFrom(level);
+    const int measured_epoch = epoch_;
+    const bool bounds_changed = PlaceFrom(level);
+    if (in_present_now_) {
+      if (bounds_changed && IsOpen() && epoch_ == measured_epoch &&
+          level < levels_.size()) {
+        needs_present_after_measure_ = true;
+      }
+      return;
+    }
+    if (bounds_changed && IsOpen() && epoch_ == measured_epoch &&
+        level < levels_.size() && TryPresentNow(level)) {
+      return;
+    }
   }
   KickAll();
 }
@@ -367,7 +695,7 @@ void ZanContextMenuWidget::BuildSnapshotItems() {
   root_ = BuildNode(model_, &items, 0);
   if (epoch_ == 0 || items != items_) {
     items_ = std::move(items);
-    ++epoch_;
+    epoch_ = NextProcessMenuEpoch();
   }
 }
 
@@ -376,8 +704,116 @@ const ZanContextMenuWidget::Node* ZanContextMenuWidget::NodeAtLevel(
   return root_ ? PageMenuLevelNode(*root_, path_, level) : nullptr;
 }
 
+gfx::Rect ZanContextMenuWidget::EstimateInitialRootBounds() const {
+  std::vector<PageMenuRowKind> raw_kinds;
+  std::vector<size_t> visible_indices;
+  if (model_) {
+    for (size_t i = 0; i < model_->GetItemCount(); ++i) {
+      if (!model_->IsVisibleAt(i)) {
+        continue;
+      }
+      const std::optional<PageMenuRowKind> kind =
+          PageMenuRowKindForItemType(model_->GetTypeAt(i));
+      if (!kind) {
+        continue;
+      }
+      visible_indices.push_back(i);
+      raw_kinds.push_back(*kind);
+    }
+  }
+  const std::vector<bool> keep = KeepAfterSeparatorCollapse(raw_kinds);
+  std::vector<PageMenuRowKind> kinds;
+  size_t max_label = 0;
+  size_t max_accel = 0;
+  bool icons = false;
+  bool submenus = false;
+  for (size_t c = 0; c < visible_indices.size(); ++c) {
+    if (!keep[c]) {
+      continue;
+    }
+    const size_t i = visible_indices[c];
+    const PageMenuRowKind kind = raw_kinds[c];
+    kinds.push_back(kind);
+    if (kind == PageMenuRowKind::kSeparator) {
+      continue;
+    }
+    const std::u16string label = StripMenuMnemonics(model_->GetLabelAt(i));
+    max_label = std::max(max_label, label.size());
+    ui::Accelerator accelerator;
+    if (model_->GetAcceleratorAt(i, &accelerator)) {
+      max_accel = std::max(max_accel, accelerator.GetShortcutText().size());
+    }
+    if (kind == PageMenuRowKind::kCheck || kind == PageMenuRowKind::kRadio ||
+        !GlyphForContextMenuCommand(model_->GetCommandIdAt(i)).empty() ||
+        model_->GetIconAt(i).IsImage()) {
+      icons = true;
+    }
+    if (kind == PageMenuRowKind::kSubmenu) {
+      submenus = true;
+    }
+  }
+  const double est_w = EstimatePageMenuWidth(max_label, max_accel, icons,
+                                             submenus);
+  const double est_h =
+      kinds.empty()
+          ? 2.0 * (kPageMenuShadowPad + kPageMenuCardPad) + 4.0 * kPageMenuRowH
+          : EstimatePageMenuHeight(kinds);
+  const PageMenuRect work = ToPageRect(
+      display::Screen::Get()->GetDisplayNearestPoint(anchor_).work_area());
+  const PageMenuRect r = PlaceRootPageMenu(
+      anchor_.x(), anchor_.y(), std::min(est_w, work.w), std::min(est_h, work.h),
+      work);
+  return gfx::ToEnclosingRect(gfx::RectF(r.x, r.y, r.w, r.h));
+}
+
+gfx::Rect ZanContextMenuWidget::EstimateLevelBounds(size_t k,
+                                                    double* width_out,
+                                                    double* height_out) const {
+  const Node* node = NodeAtLevel(k);
+  if (!node) {
+    return gfx::Rect(anchor_, gfx::Size(1, 1));
+  }
+  const double est_w = EstimatePageMenuWidth(node->max_label, node->max_accel,
+                                             node->icons, node->submenus);
+  const double est_h = EstimatePageMenuHeight(node->kinds);
+  if (width_out) {
+    *width_out = est_w;
+  }
+  if (height_out) {
+    *height_out = est_h;
+  }
+  const PageMenuRect work = ToPageRect(
+      display::Screen::Get()->GetDisplayNearestPoint(anchor_).work_area());
+  const double w = std::min(est_w, work.w);
+  const double h = std::min(est_h, work.h);
+  PageMenuRect r;
+  if (k == 0) {
+    r = PlaceRootPageMenu(anchor_.x(), anchor_.y(), w, h, work);
+  } else {
+    if (k - 1 >= levels_.size()) {
+      return gfx::Rect(anchor_, gfx::Size(1, 1));
+    }
+    const Level& parent = *levels_[k - 1];
+    const Node* parent_node = NodeAtLevel(k - 1);
+    const int lit = k - 1 < path_.size() ? path_[k - 1] : -1;
+    if (!parent.widget || !parent_node || lit < 0) {
+      return gfx::Rect(anchor_, gfx::Size(1, 1));
+    }
+    PageMenuRect row = parent.row;
+    if (parent.lit_row != lit || row.h <= 0) {
+      const double inset = kPageMenuShadowPad + kPageMenuCardPad;
+      row = {inset, PageMenuRowTop(parent_node->kinds, static_cast<size_t>(lit)),
+             parent.w - 2.0 * inset, kPageMenuRowH};
+    }
+    r = PlaceSubPageMenu(
+        ToPageRect(parent.widget->GetWindowBoundsInScreen()), row, w, h, work);
+  }
+  return gfx::ToEnclosingRect(gfx::RectF(r.x, r.y, r.w, r.h));
+}
+
 std::unique_ptr<ZanContextMenuWidget::Level> ZanContextMenuWidget::CreateLevel(
-    size_t level) {
+    size_t /*level*/,
+    const gfx::Rect& initial_bounds) {
   ZanInvarLoader* loader = ZanInvarLoader::Get();
   if (!parent_ || !IsInvarUiEnabled() || !loader->EnsureLoaded() ||
       !loader->is_loaded()) {
@@ -391,12 +827,14 @@ std::unique_ptr<ZanContextMenuWidget::Level> ZanContextMenuWidget::CreateLevel(
       /*on_unhandled_key=*/nullptr,
   };
   auto lv = std::make_unique<Level>();
+  lv->owner = weak_factory_.GetWeakPtr();
   lv->widget = std::make_unique<views::Widget>();
   views::Widget::InitParams params(
       views::Widget::InitParams::CLIENT_OWNS_WIDGET,
       views::Widget::InitParams::TYPE_MENU);
   params.parent = parent_->GetNativeView();
-  params.bounds = gfx::Rect(anchor_, gfx::Size(1, 1));
+  params.bounds = initial_bounds.IsEmpty() ? gfx::Rect(anchor_, gfx::Size(1, 1))
+                                           : initial_bounds;
   params.opacity = views::Widget::InitParams::WindowOpacity::kTranslucent;
   // WS_EX_NOACTIVATE as the native menu: the page keeps its focus and
   // selection; keys come through the input hooks (StartWatchingInput).
@@ -413,18 +851,19 @@ std::unique_ptr<ZanContextMenuWidget::Level> ZanContextMenuWidget::CreateLevel(
 
   auto attach = [&] {
     return loader->attach()(kKind, static_cast<uint32_t>(sizeof(kKind) - 1),
-                            /*clear_bg=*/1, &kVtable, this);
+                            /*clear_bg=*/1, &kVtable, lv.get());
   };
   lv->surface_id = attach();
-  while (lv->surface_id <= 0 && (ZanOverlayWidget::ReclaimOneHiddenOverlay() ||
-                                 ZanToastWidget::ReclaimOneToast())) {
+  while (lv->surface_id <= 0 &&
+         (ReclaimOneWarmMenu() || ZanOverlayWidget::ReclaimOneHiddenOverlay() ||
+          ZanToastWidget::ReclaimOneToast())) {
     lv->surface_id = attach();
   }
   void* nv = lv->native_view();
   if (!nv || !AttachInvarNativeViewPlatform(lv->host, nv,
                                             /*forward_browser_shortcuts=*/false,
                                             lv->key())) {
-    DestroyLevel(std::move(lv));
+    DestroyLevel(std::move(lv), nullptr);
     return nullptr;
   }
   lv->attached = true;
@@ -435,15 +874,18 @@ std::unique_ptr<ZanContextMenuWidget::Level> ZanContextMenuWidget::CreateLevel(
   return lv;
 }
 
-void ZanContextMenuWidget::DestroyLevel(std::unique_ptr<Level> lv) {
+// static
+void ZanContextMenuWidget::DestroyLevel(std::unique_ptr<Level> lv,
+                                        views::WidgetObserver* observer) {
   if (!lv) {
     return;
   }
+  lv->owner.reset();
 #if BUILDFLAG(IS_WIN)
   ZanWinVsyncPump::Get()->UnregisterSurface(lv->key());
 #endif
-  if (lv->widget) {
-    lv->widget->RemoveObserver(this);
+  if (lv->widget && observer) {
+    lv->widget->RemoveObserver(observer);
   }
   if (lv->attached && lv->host) {
     DetachInvarNativeViewPlatform(lv->host, lv->native_view());
@@ -465,7 +907,7 @@ void ZanContextMenuWidget::DestroyRetiredLevels() {
   std::vector<std::unique_ptr<Level>> retired = std::move(retired_);
   retired_.clear();
   for (auto& lv : retired) {
-    DestroyLevel(std::move(lv));
+    DestroyLevel(std::move(lv), this);
   }
 }
 
@@ -496,7 +938,16 @@ void ZanContextMenuWidget::SyncOpenLevels() {
       }
       BuildSnapshotItems();
       node = NodeAtLevel(k);
-      lv = node && !node->rows.empty() ? CreateLevel(k) : nullptr;
+      if (node && !node->rows.empty()) {
+        double est_w = 0;
+        double est_h = 0;
+        const gfx::Rect initial_bounds = EstimateLevelBounds(k, &est_w, &est_h);
+        lv = CreateLevel(k, initial_bounds);
+        if (lv) {
+          lv->w = est_w;
+          lv->h = est_h;
+        }
+      }
     }
     if (!lv) {
       // Not mounted: close what showed and keep the path at the mounted depth.
@@ -519,6 +970,7 @@ void ZanContextMenuWidget::SyncOpenLevels() {
 
 void ZanContextMenuWidget::RetireLevelsFrom(size_t level) {
   while (levels_.size() > level) {
+    levels_.back()->owner.reset();
     if (levels_.back()->widget) {
       levels_.back()->widget->Hide();
     }
@@ -536,14 +988,14 @@ void ZanContextMenuWidget::CloseModelsFrom(size_t level) {
   }
 }
 
-void ZanContextMenuWidget::PlaceLevel(size_t k) {
+bool ZanContextMenuWidget::PlaceLevel(size_t k) {
   if (k >= levels_.size() || !levels_[k]->widget) {
-    return;
+    return false;
   }
   Level& lv = *levels_[k];
   const Node* node = NodeAtLevel(k);
   if (!node) {
-    return;
+    return false;
   }
   const PageMenuRect work = ToPageRect(
       display::Screen::Get()->GetDisplayNearestPoint(anchor_).work_area());
@@ -562,7 +1014,7 @@ void ZanContextMenuWidget::PlaceLevel(size_t k) {
     const Node* parent_node = NodeAtLevel(k - 1);
     const int lit = k - 1 < path_.size() ? path_[k - 1] : -1;
     if (!parent.widget || !parent_node || lit < 0) {
-      return;
+      return false;
     }
     PageMenuRect row = parent.row;
     if (parent.lit_row != lit || row.h <= 0) {
@@ -575,12 +1027,51 @@ void ZanContextMenuWidget::PlaceLevel(size_t k) {
   }
   const gfx::Rect bounds =
       gfx::ToEnclosingRect(gfx::RectF(r.x, r.y, r.w, r.h));
-  if (bounds != lv.widget->GetWindowBoundsInScreen()) {
+  const bool bounds_changed = bounds != lv.widget->GetWindowBoundsInScreen();
+  if (bounds_changed) {
     lv.widget->SetBounds(bounds);
   }
   if (void* nv = lv.native_view(); nv && lv.attached) {
     SyncInvarNativeViewBoundsPlatform(lv.host, nv);
   }
+  return bounds_changed;
+}
+
+bool ZanContextMenuWidget::TryPresentNow(size_t k) {
+  if (k >= levels_.size()) {
+    return false;
+  }
+  ZanInvarLoader* loader = ZanInvarLoader::Get();
+  const int32_t surface_id = levels_[k]->surface_id;
+  const PageMenuPresentDecision decision = DecidePageMenuPresent({
+      .loader_ready = loader->is_loaded(),
+      .has_present_now = loader->present_now() != nullptr,
+      .surface_id = surface_id,
+      .in_present_now = in_present_now_,
+      .widget_open = IsOpen(),
+      .bounds_changed = true,
+  });
+  if (decision != PageMenuPresentDecision::kPresentNow) {
+    return false;
+  }
+  struct ScopedPresentGuard {
+    base::WeakPtr<ZanContextMenuWidget> weak;
+    bool prev = false;
+    ScopedPresentGuard(base::WeakPtr<ZanContextMenuWidget> w)
+        : weak(std::move(w)), prev(weak->in_present_now_) {
+      weak->in_present_now_ = true;
+    }
+    ~ScopedPresentGuard() {
+      if (weak) {
+        weak->in_present_now_ = prev;
+      }
+    }
+  };
+  base::WeakPtr<ZanContextMenuWidget> weak_self = weak_factory_.GetWeakPtr();
+  ScopedPresentGuard guard(weak_self);
+  const bool presented = loader->present_now()(surface_id) != 0;
+  return weak_self && IsOpen() &&
+         !PageMenuNeedsKickAfterPresent(decision, presented);
 }
 
 void ZanContextMenuWidget::Push(size_t k) {
@@ -678,11 +1169,40 @@ void ZanContextMenuWidget::Close(std::optional<std::vector<int>> activate_path,
   StopWatchingInput();
   Observe(nullptr);
   base::WeakPtr<views::Widget> parent;
-  if (views::Widget* p = std::exchange(parent_, nullptr)) {
-    p->RemoveObserver(this);
-    parent = p->GetWeakPtr();
+  views::Widget* raw_parent = std::exchange(parent_, nullptr);
+  if (raw_parent) {
+    raw_parent->RemoveObserver(this);
+    parent = raw_parent->GetWeakPtr();
   }
-  RetireLevelsFrom(0);
+  // Submenus (levels_[1..]) always retire and destroy; Level 0 parks in the
+  // single-slot warm pool unless tearing down now or the parent is gone.
+  if (!levels_.empty()) {
+    RetireLevelsFrom(1);
+    std::unique_ptr<Level> root_level = std::move(levels_[0]);
+    levels_.clear();
+    if (root_level) {
+      root_level->owner.reset();
+      if (root_level->widget) {
+        root_level->widget->RemoveObserver(this);
+      }
+      if (teardown_now) {
+        DestroyLevel(std::move(root_level), nullptr);
+      } else if (raw_parent && !raw_parent->IsClosed()) {
+        if (std::unique_ptr<Level> rejected = WarmMenuPool::Get().Park(
+                raw_parent, std::move(root_level), /*teardown_now=*/false)) {
+          if (rejected->widget) {
+            rejected->widget->Hide();
+          }
+          retired_.push_back(std::move(rejected));
+        }
+      } else {
+        if (root_level->widget) {
+          root_level->widget->Hide();
+        }
+        retired_.push_back(std::move(root_level));
+      }
+    }
+  }
   paint_as_active_lock_.reset();
   if (teardown_now) {
     DestroyRetiredLevels();
@@ -752,7 +1272,7 @@ void ZanContextMenuWidget::OnWidgetDestroying(views::Widget* widget) {
       widget->RemoveObserver(this);
       base::SequencedTaskRunner::GetCurrentDefault()->DeleteSoon(
           FROM_HERE, std::move(lv->widget));
-      DestroyLevel(std::move(lv));
+      DestroyLevel(std::move(lv), nullptr);
       list->erase(std::find(list->begin(), list->end(), nullptr));
       Cancel();
       return;
