@@ -30,7 +30,7 @@ namespace zan {
 namespace {
 
 constexpr size_t kMaxStateFileBytes = 8 * 1024 * 1024;  // 8 MiB read & write cap.
-constexpr size_t kMaxFavoritesPerProfile = 8;
+constexpr size_t kMaxFavoritesPerProfile = 12;
 constexpr size_t kMaxArchivedTabsPerProfile = 200;
 
 bool WriteJsonAtomicallyOnIo(const base::FilePath& path, std::string json) {
@@ -285,7 +285,7 @@ std::string ApplyCollectionOps(base::DictValue& candidate,
 // Single authoritative collection-invariant pass applied to EVERY profile
 // write (both plain full-field writes and `__ops` incremental writes):
 //   - archivedTabs: newest-first (archivedAt descending), capped at 200
-//   - favorites: capped at 8 per Profile
+//   - favorites: capped at 12 per Profile
 void NormalizeProfileCollections(base::DictValue& candidate,
                                  base::DictValue& effective_patch) {
   if (effective_patch.contains("archivedTabs")) {

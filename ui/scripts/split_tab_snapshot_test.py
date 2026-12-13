@@ -30,6 +30,7 @@ PROGRAM = r"""
 #include <iostream>
 #include <map>
 #include <optional>
+#include <set>
 #include <string>
 #include <utility>
 #include <vector>
@@ -168,6 +169,7 @@ struct Placement {
   std::string space_id;
   std::string folder_id;
   std::string pinned_url;
+  std::string essential_id;
 };
 
 int main() {
@@ -192,6 +194,7 @@ int main() {
   std::string active_profile_id = "Default";
   std::string active_space_id_ = "sp-work";
   std::map<std::string, std::map<int, Placement>> tab_placements_by_profile_;
+  std::set<std::string> live_favorite_ids;
 
 """ + loop_snippet + r"""
 

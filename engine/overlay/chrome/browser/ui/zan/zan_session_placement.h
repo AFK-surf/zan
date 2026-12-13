@@ -19,6 +19,7 @@ struct SessionPlacement {
   std::string space_id;
   std::string folder_id;
   std::string pinned_url = {};
+  std::string essential_id = {};
   bool operator==(const SessionPlacement&) const = default;
 };
 

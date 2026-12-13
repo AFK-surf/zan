@@ -139,8 +139,8 @@ test "sidebar Light & Dark at 240x800 reuse Farview shell_ui, pass Apple UI gate
     )
     t.click(view::Role::Button, label="Docs")
     debug_assert(
-      calls.contains("createTab:{\"url\":\"https://docs.example.com\"}"),
-      "favorite click opens tab",
+      calls.contains("selectFavorite:{\"id\":\"fav-1\"}"),
+      "favorite click dispatches selectFavorite",
     )
 
     // Switch tab
@@ -565,9 +565,9 @@ test "Stage 3A R2 probes: same-profile Space/Folder scoping, 240x480 8-favorites
     debug_assert(py >= 0.0 && py + ph <= 480.0, "Library menu's Profile/Settings row stays inside 240x480")
     t_short.key(ui::key_escape)
 
-    // 3. Clicking an already-open Favorite activates tab 55 (ZERO createTab)!
+    // 3. Clicking an Essential tile dispatches selectFavorite with its ID!
     t_short.click(view::Role::Button, label="Fav 1")
-    debug_assert(short_calls.contains("activateTab:{\"id\":55}"), "open favorite must activateTab(55)")
+    debug_assert(short_calls.contains("selectFavorite:{\"id\":\"fav-1\"}"), "favorite click must dispatch selectFavorite(fav-1)")
     debug_assert(!short_calls.contains("createTab:{\"url\":\"https://f1.example\"}"), "open favorite must not duplicate via createTab")
     t_short.dispose()
 
@@ -705,7 +705,7 @@ test "Stage 3A R3 probes: deleted Space tab reachability, Settings cross-Profile
   ))
   pal_store.track_invoke(55L, "addFavorite")
   pal_store.handle_invoke_reply(55L, false, "\"favorites_full\"")
-  debug_assert(pal_store.status_notice.get() == "Favorites limit reached (max 8)", "Palette surfaces addFavorite error")
+  debug_assert(pal_store.status_notice.get() == "Favorites limit reached (max 12)", "Palette surfaces addFavorite error")
   debug_assert(!pal_calls.contains("overlayClose:{}"), "Palette stays open on failure so error is visible")
   pal_store.track_invoke(56L, "addFavorite")
   pal_store.handle_invoke_reply(56L, true, "true")
@@ -4147,7 +4147,7 @@ test "Zen sidebar right-click context menu (Tab, Favorite, Folder item) passes A
 
     open_tab2_menu()
     t.act(view::Role::Button, view::Action::Activate, label="Add to Favorites")
-    debug_assert(calls.contains("addFavorite:{\"url\":\"https://orphan.example.com\",\"title\":\"Orphan Tab\"}"), "Add to Favorites dispatches addFavorite: " + calls.join(","))
+    debug_assert(calls.contains("addFavorite:{\"url\":\"https://orphan.example.com\",\"title\":\"Orphan Tab\",\"tabId\":2}"), "Add to Favorites dispatches addFavorite with tabId: " + calls.join(","))
 
     open_tab2_menu()
     t.act(view::Role::Button, view::Action::Activate, label="Archive Tab")
@@ -4185,7 +4185,7 @@ test "Zen sidebar right-click context menu (Tab, Favorite, Folder item) passes A
     t.right_click(rf.0 + rf.2 * 0.5, rf.1 + rf.3 * 0.5)
     t.draw()
     calls.clear()
-    t.act(view::Role::Button, view::Action::Activate, label="Remove from Favorites")
+    t.act(view::Role::Button, view::Action::Activate, label="Remove from Essentials")
     debug_assert(calls.contains("removeFavorite:{\"id\":\"99\"}"), "Favorite Remove dispatches removeFavorite: " + calls.join(","))
 
     // 5. Right-clicking unloaded saved folder bookmark ("Saved Guide") opens fitem menu:
@@ -7682,5 +7682,200 @@ test "default sidebar Paper material with Essentials, Pinned, Split View pair, a
       debug_assert(t.contrast_faults().length() == 0, "paper split hover contrast_faults == 0")
       t.dispose()
     }
+  })
+}
+
+test "Essentials 12-tile cross-Space live tabs, states, context menu, and Apple UI gates in light and dark" {
+  with_zan_test_globals(fn() {
+    for dark in [false, true] {
+      let dm = if dark { "true" } else { "false" }
+      let calls : Array[String] = []
+      let store = SidebarStore::new(9820, fn(m : String, p : String) { calls.push("\{m}:\{p}") }, fn(_, _, _, _) { () })
+      let t = ui::Tester::tree(fn(root : view::View) -> Unit { build_sidebar_view(root, store) }, w=240.0, h=720.0, theme=lg::ui_theme, fanout_limit=64)
+      let favs =
+        "[" +
+        "{\"id\":\"e1\",\"title\":\"Mail\",\"url\":\"https://mail.example.com/\",\"tabId\":201,\"active\":true,\"loading\":false,\"audible\":false,\"muted\":false,\"discarded\":false}," +
+        "{\"id\":\"e2\",\"title\":\"Music\",\"url\":\"https://music.example.com/\",\"tabId\":202,\"active\":false,\"loading\":false,\"audible\":true,\"muted\":false,\"discarded\":false}," +
+        "{\"id\":\"e3\",\"title\":\"Video\",\"url\":\"https://video.example.com/\",\"tabId\":203,\"active\":false,\"loading\":false,\"audible\":false,\"muted\":true,\"discarded\":false}," +
+        "{\"id\":\"e4\",\"title\":\"Docs\",\"url\":\"https://docs.example.com/\",\"tabId\":204,\"active\":false,\"loading\":false,\"audible\":false,\"muted\":false,\"discarded\":true}," +
+        "{\"id\":\"e5\",\"title\":\"CI\",\"url\":\"https://ci.example.com/\",\"tabId\":205,\"active\":false,\"loading\":true,\"audible\":false,\"muted\":false,\"discarded\":false}," +
+        "{\"id\":\"e6\",\"title\":\"Chat\",\"url\":\"https://chat.example.com/\",\"tabId\":-1}," +
+        "{\"id\":\"e7\",\"title\":\"Calendar\",\"url\":\"https://cal.example.com/\",\"tabId\":-1}," +
+        "{\"id\":\"e8\",\"title\":\"Linear\",\"url\":\"https://linear.example.com/\",\"tabId\":-1}," +
+        "{\"id\":\"e9\",\"title\":\"GitHub\",\"url\":\"https://github.example.com/\",\"tabId\":-1}," +
+        "{\"id\":\"e10\",\"title\":\"Notes\",\"url\":\"https://notes.example.com/\",\"tabId\":-1}," +
+        "{\"id\":\"e11\",\"title\":\"Drive\",\"url\":\"https://drive.example.com/\",\"tabId\":-1}," +
+        "{\"id\":\"e12\",\"title\":\"Design\",\"url\":\"https://design.example.com/\",\"tabId\":-1}," +
+        "{\"id\":\"e13\",\"title\":\"Overflow\",\"url\":\"https://overflow.example.com/\",\"tabId\":-1}" +
+        "]"
+      let snap_json =
+        "{\"windowId\":\"win-ess12\",\"darkMode\":" + dm +
+        ",\"activeProfileId\":\"Default\",\"activeSpaceId\":\"sp-work\",\"activeTabId\":201,\"activeUrl\":\"https://mail.example.com/inbox\",\"canGoBack\":false,\"canGoForward\":false," +
+        "\"spaces\":[{\"id\":\"sp-work\",\"name\":\"Work\",\"profileId\":\"Default\"},{\"id\":\"sp-play\",\"name\":\"Play\",\"profileId\":\"Default\"}]," +
+        "\"favorites\":" + favs + "," +
+        "\"folders\":[]," +
+        "\"tabs\":[" +
+        "{\"id\":201,\"title\":\"Mail Inbox\",\"url\":\"https://mail.example.com/inbox\",\"spaceId\":\"sp-work\",\"pinned\":true,\"essentialId\":\"e1\"}," +
+        "{\"id\":202,\"title\":\"Music Stream\",\"url\":\"https://music.example.com/\",\"spaceId\":\"sp-work\",\"pinned\":true,\"audible\":true,\"essentialId\":\"e2\"}," +
+        "{\"id\":204,\"title\":\"Docs Guide\",\"url\":\"https://docs.example.com/\",\"spaceId\":\"sp-work\",\"pinned\":true,\"discarded\":true,\"essentialId\":\"e4\"}," +
+        "{\"id\":301,\"title\":\"Space Pinned\",\"url\":\"https://pinned.example.com/\",\"spaceId\":\"sp-work\",\"pinned\":true}," +
+        "{\"id\":302,\"title\":\"Today Tab\",\"url\":\"https://today.example.com/\",\"spaceId\":\"sp-work\"}" +
+        "]}"
+      store.apply_snapshot(parse_snapshot_json(snap_json))
+      t.run_for(250.0)
+      // 1. Cap at 12 Essentials (e1..e12 mounted, e13 excluded) in 4 columns x 3 rows.
+      debug_assert(store.favorite_ids.untracked().length() == 12, "Essentials capped at 12")
+      debug_assert(t.query(view::Role::Button, label="Design") is Some(_), "12th Essential renders")
+      debug_assert(t.query(view::Role::Button, label="Overflow") is None, "13th Essential is excluded")
+      // 2. Essential-bound tabs never duplicate in per-Space Pinned or Today lists.
+      debug_assert(t.query(view::Role::Button, label="Mail Inbox") is None, "Essential-bound tab hidden from Space list")
+      debug_assert(t.query(view::Role::Button, label="Space Pinned") is Some(_), "Normal pinned tab stays visible")
+      debug_assert(t.query(view::Role::Button, label="Today Tab") is Some(_), "Normal today tab stays visible")
+      // 3. Apple UI, contrast, and fanout gates pass in both Light and Dark.
+      lg::assert_apple_ui(t, label=if dark { "essentials-12-dark" } else { "essentials-12-light" })
+      debug_assert(t.contrast_faults().length() == 0, "Essentials 12 contrast_faults == 0")
+      debug_assert(t.fanout_faults().length() == 0, "Essentials 12 fanout_faults == 0")
+      // 4. Right-click on audible bound Essential ("Music") exposes Unload/Reset/Mute/Split/Remove.
+      if !dark {
+        let (mx, my, mw, mh) = t.get(view::Role::Button, label="Music").rect
+        t.right_click(mx + mw * 0.5, my + mh * 0.5)
+        t.run_for(250.0)
+        debug_assert(t.query(view::Role::Button, label="Unload Tab") is Some(_), "live Essential menu shows Unload Tab")
+        debug_assert(t.query(view::Role::Button, label="Reset Essential") is Some(_), "bound Essential menu shows Reset Essential")
+        debug_assert(t.query(view::Role::Button, label="Mute") is Some(_), "audible Essential menu shows Mute")
+        debug_assert(t.query(view::Role::Button, label="Split View") is Some(_), "Essential menu shows Split View")
+        debug_assert(t.query(view::Role::Button, label="Remove from Essentials") is Some(_), "Essential menu shows Remove from Essentials")
+        t.act(view::Role::Button, view::Action::Activate, label="Unload Tab")
+        debug_assert(calls.contains("unloadFavorite:{\"id\":\"e2\"}"), "Unload Tab dispatches unloadFavorite")
+        // Right-click on discarded Essential ("Docs"): hides Unload Tab, shows Reset Essential.
+        let (dx, dy, dw, dh) = t.get(view::Role::Button, label="Docs").rect
+        t.right_click(dx + dw * 0.5, dy + dh * 0.5)
+        t.run_for(250.0)
+        debug_assert(t.query(view::Role::Button, label="Unload Tab") is None, "discarded Essential hides Unload Tab")
+        t.act(view::Role::Button, view::Action::Activate, label="Reset Essential")
+        debug_assert(calls.contains("resetFavorite:{\"id\":\"e4\"}"), "Reset Essential dispatches resetFavorite")
+        // Right-click on muted Essential ("Video"): shows Unmute and dispatches toggleFavoriteMute.
+        let (vx, vy, vw, vh) = t.get(view::Role::Button, label="Video").rect
+        t.right_click(vx + vw * 0.5, vy + vh * 0.5)
+        t.run_for(250.0)
+        t.act(view::Role::Button, view::Action::Activate, label="Unmute")
+        debug_assert(calls.contains("toggleFavoriteMute:{\"id\":\"e3\"}"), "Unmute dispatches toggleFavoriteMute")
+        // Right-click on unbound Essential ("Chat"): Split View dispatches splitFavorite.
+        let (cx, cy, cw, ch) = t.get(view::Role::Button, label="Chat").rect
+        t.right_click(cx + cw * 0.5, cy + ch * 0.5)
+        t.run_for(250.0)
+        t.act(view::Role::Button, view::Action::Activate, label="Split View")
+        debug_assert(calls.contains("splitFavorite:{\"id\":\"e6\"}"), "Split View dispatches splitFavorite")
+        // 5. At 12 Essentials, right-clicking a normal tab hides "Add to Favorites".
+        let (tx, ty, tw, th) = t.get(view::Role::Button, label="Today Tab").rect
+        t.right_click(tx + tw * 0.5, ty + th * 0.5)
+        t.run_for(250.0)
+        debug_assert(t.query(view::Role::Button, label="Add to Favorites") is None, "12 Essentials hides Add to Favorites")
+        t.key(ui::key_escape)
+        // 6. With 9 Essentials and 9th Essential navigated in-site to a subpage URL, active_favorite_id tracks e9 and right-click Add to Favorites works with tabId!
+        let favs9 =
+          "[" +
+          "{\"id\":\"e1\",\"title\":\"Mail\",\"url\":\"https://mail.example.com/\",\"tabId\":-1}," +
+          "{\"id\":\"e2\",\"title\":\"Music\",\"url\":\"https://music.example.com/\",\"tabId\":-1}," +
+          "{\"id\":\"e3\",\"title\":\"Video\",\"url\":\"https://video.example.com/\",\"tabId\":-1}," +
+          "{\"id\":\"e4\",\"title\":\"Docs\",\"url\":\"https://docs.example.com/\",\"tabId\":-1}," +
+          "{\"id\":\"e5\",\"title\":\"CI\",\"url\":\"https://ci.example.com/\",\"tabId\":-1}," +
+          "{\"id\":\"e6\",\"title\":\"Chat\",\"url\":\"https://chat.example.com/\",\"tabId\":-1}," +
+          "{\"id\":\"e7\",\"title\":\"Calendar\",\"url\":\"https://cal.example.com/\",\"tabId\":-1}," +
+          "{\"id\":\"e8\",\"title\":\"Linear\",\"url\":\"https://linear.example.com/\",\"tabId\":-1}," +
+          "{\"id\":\"e9\",\"title\":\"GitHub\",\"url\":\"https://github.example.com/\",\"tabId\":209,\"active\":true}" +
+          "]"
+        store.apply_snapshot(parse_snapshot_json(
+          "{\"windowId\":\"win-ess12\",\"darkMode\":false,\"activeProfileId\":\"Default\",\"activeSpaceId\":\"sp-work\",\"activeTabId\":209,\"activeUrl\":\"https://github.com/AFK-surf/zan/pulls\"," +
+          "\"spaces\":[{\"id\":\"sp-work\",\"name\":\"Work\",\"profileId\":\"Default\"}]," +
+          "\"favorites\":" + favs9 + "," +
+          "\"tabs\":[{\"id\":209,\"title\":\"Zan PRs\",\"url\":\"https://github.com/AFK-surf/zan/pulls\",\"spaceId\":\"sp-work\",\"pinned\":true,\"essentialId\":\"e9\"},{\"id\":302,\"title\":\"Today Tab\",\"url\":\"https://today.example.com/\",\"spaceId\":\"sp-work\"}]}",
+        ))
+        t.run_for(250.0)
+        debug_assert(store.active_favorite_id.untracked() == "e9", "9th Essential active_favorite_id stays synced after in-site navigation")
+        let (tx2, ty2, tw2, th2) = t.get(view::Role::Button, label="Today Tab").rect
+        t.right_click(tx2 + tw2 * 0.5, ty2 + th2 * 0.5)
+        t.run_for(250.0)
+        t.act(view::Role::Button, view::Action::Activate, label="Add to Favorites")
+        debug_assert(calls.contains("addFavorite:{\"url\":\"https://today.example.com/\",\"title\":\"Today Tab\",\"tabId\":302}"), "9/12 right-click Add to Favorites dispatches addFavorite with tabId=302")
+      }
+      t.dispose()
+    }
+  })
+}
+
+test "selectFavorite gracefully falls back on legacy host unknown_method without breaking new-host errors or cross-profile replies" {
+  with_zan_test_globals(fn() {
+    let calls : Array[String] = []
+    let next_req = signals::ref_new(500L)
+    let last_sf_rid = signals::ref_new(0L)
+    let store_ref : signals::Ref[Option[SidebarStore]] = signals::ref_new(None)
+    let store = SidebarStore::new(
+      9825,
+      fn(m : String, p : String) {
+        let rid = next_req.v
+        next_req.v = rid + 1L
+        match store_ref.v {
+          Some(st) => st.track_invoke(rid, m)
+          None => ()
+        }
+        if m == "selectFavorite" {
+          last_sf_rid.v = rid
+        }
+        if m != "setFrameColor" {
+          calls.push("\{m}:\{p}")
+        }
+      },
+      fn(_, _, _, _) { () },
+    )
+    store_ref.v = Some(store)
+    let t = ui::Tester::tree(fn(root : view::View) -> Unit { build_sidebar_view(root, store) }, w=240.0, h=640.0, theme=lg::ui_theme)
+    let base_snap =
+      "{\"windowId\":\"win-sf\",\"activeProfileId\":\"Default\",\"activeSpaceId\":\"sp-work\",\"activeTabId\":10,\"activeUrl\":\"https://open.example.com/\"," +
+      "\"spaces\":[{\"id\":\"sp-work\",\"name\":\"Work\",\"profileId\":\"Default\"}]," +
+      "\"favorites\":[{\"id\":\"f-open\",\"title\":\"OpenFav\",\"url\":\"https://open.example.com/\"},{\"id\":\"f-closed\",\"title\":\"ClosedFav\",\"url\":\"https://closed.example.com/\"}]," +
+      "\"tabs\":[{\"id\":10,\"title\":\"Open Page\",\"url\":\"https://open.example.com/\",\"spaceId\":\"sp-work\"}]}"
+    store.apply_snapshot(parse_snapshot_json(base_snap))
+    t.run_for(250.0)
+
+    // 1. New host ok=true: no fallback activateTab/createTab.
+    t.click(view::Role::Button, label="ClosedFav")
+    store.handle_invoke_reply(last_sf_rid.v, true, "true")
+    debug_assert(calls.length() == 1 && calls[0] == "selectFavorite:{\"id\":\"f-closed\"}", "ok=true must not trigger fallback: " + calls.join(","))
+    debug_assert(store.status_notice.get() == "", "ok=true clears status notice")
+
+    // 2a. Legacy host unknown_method with no open tab -> falls back to createTab(url) silently.
+    t.click(view::Role::Button, label="ClosedFav")
+    store.handle_invoke_reply(last_sf_rid.v, false, "\"unknown_method\"")
+    debug_assert(calls.contains("createTab:{\"url\":\"https://closed.example.com/\"}"), "unknown_method without open tab falls back to createTab: " + calls.join(","))
+    debug_assert(store.status_notice.get() == "", "unknown_method fallback must not show error notice")
+
+    // 2b. Legacy host unknown_method with already-open tab -> falls back to activateTab(id) silently.
+    t.click(view::Role::Button, label="OpenFav")
+    store.handle_invoke_reply(last_sf_rid.v, false, "\"unknown_method\"")
+    debug_assert(calls.contains("activateTab:{\"id\":10}"), "unknown_method with open tab falls back to activateTab(10): " + calls.join(","))
+    debug_assert(store.status_notice.get() == "", "unknown_method activateTab fallback must not show error notice")
+
+    // 3. New host real error ("favorite_not_found") -> no fallback createTab, surfaces error.
+    let before_err_len = calls.length()
+    t.click(view::Role::Button, label="ClosedFav")
+    store.handle_invoke_reply(last_sf_rid.v, false, "\"favorite_not_found\"")
+    debug_assert(calls.length() == before_err_len + 1, "favorite_not_found must not trigger fallback createTab: " + calls.join(","))
+    debug_assert(store.status_notice.get().contains("favorite_not_found"), "real error surfaces status notice")
+
+    // 4. Stale cross-Profile unknown_method reply -> silently ignored, no createTab/activateTab.
+    store.status_notice.set("")
+    let before_stale_len = calls.length()
+    t.click(view::Role::Button, label="ClosedFav")
+    let stale_rid = last_sf_rid.v
+    store.apply_snapshot(parse_snapshot_json(
+      "{\"windowId\":\"win-sf\",\"activeProfileId\":\"Profile 2\",\"activeSpaceId\":\"sp-p2\",\"activeTabId\":20,\"spaces\":[{\"id\":\"sp-p2\",\"name\":\"Other\",\"profileId\":\"Profile 2\"}],\"favorites\":[],\"tabs\":[{\"id\":20,\"title\":\"Other\",\"url\":\"https://other.example.com/\",\"spaceId\":\"sp-p2\"}]}",
+    ))
+    store.handle_invoke_reply(stale_rid, false, "\"unknown_method\"")
+    debug_assert(calls.length() == before_stale_len + 1, "cross-profile stale unknown_method must not trigger fallback: " + calls.join(","))
+    debug_assert(store.status_notice.get() == "", "cross-profile stale unknown_method must not show error notice")
+    debug_assert(store.pending_select_favs.length() == 0, "all pending selectFavorite entries consumed cleanly")
+
+    t.dispose()
   })
 }

@@ -376,7 +376,7 @@ fn build_tab_folder_menu_body(
             Some(t) => sidebar_url_is_copyable(t.url)
             None => false
           }
-          ok_url && store.favorite_ids.get().length() < 8
+          ok_url && store.favorite_ids.get().length() < 12
         }
       },
       at_once=true,
@@ -394,7 +394,7 @@ fn build_tab_folder_menu_body(
                 Some(tid) =>
                   match store.tab_by_id(tid) {
                     Some(t) if sidebar_url_is_copyable(t.url) =>
-                      (store.invoke)("addFavorite", json_obj_str2("url", t.url, "title", tab_display_title(t)))
+                      (store.invoke)("addFavorite", json_obj_add_favorite(t.url, tab_display_title(t), t.id))
                     _ => ()
                   }
                 None => ()
@@ -406,7 +406,7 @@ fn build_tab_folder_menu_body(
             if tab_fav_id() != "" {
               ""
             } else {
-              store.favorite_ids.get().length().to_string() + "/8"
+              store.favorite_ids.get().length().to_string() + "/12"
             }
           }),
         )

@@ -221,13 +221,19 @@ pub fn zan_store_to_shell_model(
     for fid in store.favorite_ids.get() {
       let fav = store.favorite_signal(fid).get()
       let (accent, _) = zan_space_preset_at(idx + 1)
+      let is_active = if fav.tab_id >= 0 { fav.active } else { cur_url != "" && cur_url == fav.url }
       out.push(shell_ui::ShellFavoriteItem::{
         id: fav.id,
         title: favorite_chip_title(fav),
         url: fav.url,
         monogram: zan_monogram(fav.title, fav.url),
         accent_rgba: accent,
-        active: cur_url != "" && cur_url == fav.url,
+        active: is_active,
+        tab_id: if fav.tab_id >= 0 { fav.tab_id.to_string() } else { "" },
+        loading: fav.loading,
+        audible: fav.audible,
+        muted: fav.muted,
+        discarded: fav.discarded,
       })
       idx = idx + 1
     }
@@ -621,16 +627,10 @@ fn handle_sidebar_intent(store : SidebarStore, intent : shell_ui::ShellIntent) -
       }
     }
     shell_ui::ShellIntent::SelectFavorite(fid) => {
-      let fav = store.favorite_signal(fid).untracked()
-      if fav.url != "" {
-        let snap = store.snapshot.untracked()
-        for t in snap.tabs {
-          if t.url == fav.url {
-            (store.invoke)("activateTab", json_obj_int("id", t.id))
-            return
-          }
-        }
-        (store.invoke)("createTab", json_obj_str("url", fav.url))
+      if fid != "" {
+        store.pending_select_fav_fid.v = fid
+        (store.invoke)("selectFavorite", json_obj_str("id", fid))
+        store.pending_select_fav_fid.v = ""
       }
     }
     shell_ui::ShellIntent::ToggleFolder(fid) => {
@@ -723,7 +723,7 @@ fn handle_sidebar_intent(store : SidebarStore, intent : shell_ui::ShellIntent) -
           } else if container == proto::TAB_DROP_FAVORITES {
             match store.tab_by_id(tid) {
               Some(t) if t.url != "" =>
-                (store.invoke)("addFavorite", json_obj_str2("title", tab_display_title(t), "url", t.url))
+                (store.invoke)("addFavorite", json_obj_add_favorite(t.url, tab_display_title(t), t.id))
               _ => ()
             }
           } else if container.starts_with(proto::TAB_DROP_FOLDER) {
@@ -1127,32 +1127,63 @@ fn build_sidebar_context_menu(
       let h = root.window_h()
       (if w > 0.0 { w } else { 240.0 }, if h > 0.0 { h } else { 800.0 })
     }, dismiss, measured=Some(fn(h) { store.measure_popup_opener(h) }), extra_rows=Some(fn(body : view::View, list_max_h : () -> Double) {
-    // 2. Favorite Tile Context Menu
+    // 2. Essential Tile Context Menu
     body.show(fn() { store.context_menu_kind.get() == "favorite" }, at_once=true, fn(fm : view::View) -> Unit {
       let _ = fm.gap(view::Live::Is(1.0))
       let get_fav = fn() -> FavoriteItem {
         store.favorite_signal(store.context_menu_target_id.get()).get()
       }
+      fm.show(fn() { let f = get_fav(); f.tab_id >= 0 && !f.discarded }, at_once=true, fn(uw : view::View) -> Unit {
+        sidebar_ctx_row(
+          uw,
+          fn() { "Unload Tab" },
+          fn() { shell_ui::ICON_CLOCK },
+          fn() {
+            let fid = store.context_menu_target_id.untracked()
+            store.close_context_menu()
+            if fid != "" {
+              (store.invoke)("unloadFavorite", json_obj_str("id", fid))
+            }
+          },
+        )
+      })
+      fm.show(fn() { get_fav().tab_id >= 0 }, at_once=true, fn(rw : view::View) -> Unit {
+        sidebar_ctx_row(
+          rw,
+          fn() { "Reset Essential" },
+          fn() { shell_ui::ICON_UNDO },
+          fn() {
+            let fid = store.context_menu_target_id.untracked()
+            store.close_context_menu()
+            if fid != "" {
+              (store.invoke)("resetFavorite", json_obj_str("id", fid))
+            }
+          },
+        )
+      })
+      fm.show(fn() { let f = get_fav(); f.tab_id >= 0 && (f.audible || f.muted) }, at_once=true, fn(mw : view::View) -> Unit {
+        sidebar_ctx_row(
+          mw,
+          fn() { if get_fav().muted { "Unmute" } else { "Mute" } },
+          fn() { if get_fav().muted { shell_ui::ICON_VOLUME } else { shell_ui::ICON_VOLUME_MUTE } },
+          fn() {
+            let fid = store.context_menu_target_id.untracked()
+            store.close_context_menu()
+            if fid != "" {
+              (store.invoke)("toggleFavoriteMute", json_obj_str("id", fid))
+            }
+          },
+        )
+      })
       sidebar_ctx_row(
         fm,
-        fn() { "Open Tab" },
-        fn() { shell_ui::ICON_EXTERNAL },
+        fn() { "Split View" },
+        fn() { shell_ui::ICON_SPLIT },
         fn() {
-          let f = store.favorite_signal(store.context_menu_target_id.untracked()).untracked()
+          let fid = store.context_menu_target_id.untracked()
           store.close_context_menu()
-          if f.url != "" {
-            let mut open_id = -1
-            for t in store.snapshot.untracked().tabs {
-              if t.url == f.url {
-                open_id = t.id
-                break
-              }
-            }
-            if open_id >= 0 {
-              (store.invoke)("activateTab", json_obj_int("id", open_id))
-            } else {
-              (store.invoke)("createTab", json_obj_str("url", f.url))
-            }
+          if fid != "" {
+            (store.invoke)("splitFavorite", json_obj_str("id", fid))
           }
         },
       )
@@ -1173,7 +1204,7 @@ fn build_sidebar_context_menu(
       sidebar_ctx_divider(fm)
       sidebar_ctx_row(
         fm,
-        fn() { "Remove from Favorites" },
+        fn() { "Remove from Essentials" },
         fn() { shell_ui::ICON_STAR_FILLED },
         fn() {
           let fid = store.context_menu_target_id.untracked()

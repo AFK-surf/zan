@@ -1854,7 +1854,7 @@ fn build_zan_settings_extra_general(
   shell_ui::shell_settings_group(
     parent,
     "Favorites",
-    "Up to 8 per profile, at the top of the sidebar.",
+    "Up to 12 per profile, at the top of the sidebar.",
     fn() { !store.is_off_the_record.get() && matches(ov_kw_favorites) },
     fn(g : view::View) -> Unit {
       g.each(
