@@ -832,12 +832,17 @@ void TestCopyUrlToastPolicy() {
   assert(zan::EstimateToastPillWidthDip("Copied current URL!") <= zan::kZanToastMaxWidthDip);
 
   // 3. LTR top-right & RTL top-left positioning with top inset and strict small-window clamps.
+  assert(zan::kZanToastHeightDip == 44);
+  assert(zan::kZanToastCornerRadiusDip == 14);
+  assert(zan::kZanToastShadowPadDip == 28);
+  assert(zan::kZanToastMarginTrailingDip == 28);
+  assert(zan::kZanToastMarginTopDip == 28);
   const auto ltr = zan::ComputeToastBoundsInScreen(100, 50, 1280, 800, 210, 0, false);
   assert(ltr.pill_w == 210 && ltr.pill_h == zan::kZanToastHeightDip);
   assert(ltr.widget_x + ltr.pill_x == 100 + 1280 - zan::kZanToastMarginTrailingDip - 210);
   assert(ltr.widget_y + ltr.pill_y == 50 + zan::kZanToastMarginTopDip);
-  assert(zan::kZanToastShadowPadDip == 24);
   assert(ltr.widget_w == 210 + 2 * zan::kZanToastShadowPadDip);
+  assert(ltr.widget_h == zan::kZanToastHeightDip + 2 * zan::kZanToastShadowPadDip);
 
   const auto rtl = zan::ComputeToastBoundsInScreen(100, 50, 1280, 800, 210, 32, true);
   assert(rtl.widget_x + rtl.pill_x == 100 + zan::kZanToastMarginTrailingDip);
@@ -904,14 +909,16 @@ void TestBackgroundTabToastPolicy() {
   { auto t = ok; t.is_normal_browser = false; assert(!zan::ShouldShowBackgroundTabToast(t)); }
   { auto t = ok; t.is_active_window = false; assert(!zan::ShouldShowBackgroundTabToast(t)); }
 
-  // Action toast duration vs plain notification toast duration.
+  // Action toast duration vs plain notification toast duration (Zen: 2000ms default, 3000ms action).
+  assert(zan::kZanToastDurationMs == 2000);
+  assert(zan::kZanToastActionDurationMs == 3000);
   assert(zan::ToastDurationMs(/*has_action=*/false) == zan::kZanToastDurationMs);
   assert(zan::ToastDurationMs(/*has_action=*/true) == zan::kZanToastActionDurationMs);
   assert(zan::kZanToastActionDurationMs > zan::kZanToastDurationMs);
 
-  // Width estimator accommodates "New background tab opened!".
+  // Width estimator accommodates "New background tab opened!" with 66 DIP base width (12+8+28+8+10).
   const int bg_w = zan::EstimateToastPillWidthDip(zan::kZanBackgroundTabToastMessage);
-  assert(bg_w >= 240 && bg_w <= zan::kZanToastMaxWidthDip);
+  assert(bg_w == 262 && bg_w >= 240 && bg_w <= zan::kZanToastMaxWidthDip);
 
   // Consecutive background tab opens update target; switching to or closing
   // that target dismisses the toast, while unrelated tabs do not.

@@ -11,14 +11,14 @@
 
 namespace zan {
 
-inline constexpr int kZanToastMarginTrailingDip = 24;
-inline constexpr int kZanToastMarginTopDip = 24;
-inline constexpr int kZanToastHeightDip = 36;
-inline constexpr int kZanToastCornerRadiusDip = 12;
-inline constexpr int kZanToastShadowPadDip = 24;
+inline constexpr int kZanToastMarginTrailingDip = 28;
+inline constexpr int kZanToastMarginTopDip = 28;
+inline constexpr int kZanToastHeightDip = 44;
+inline constexpr int kZanToastCornerRadiusDip = 14;
+inline constexpr int kZanToastShadowPadDip = 28;
 inline constexpr int kZanToastMinWidthDip = 140;
 inline constexpr int kZanToastMaxWidthDip = 460;
-inline constexpr int kZanToastDurationMs = 1800;
+inline constexpr int kZanToastDurationMs = 2000;
 inline constexpr int kZanToastActionDurationMs = 3000;
 inline constexpr std::string_view kZanBackgroundTabToastMessage =
     "New background tab opened!";
@@ -155,8 +155,8 @@ inline int EstimateToastPillWidthDip(std::string_view message) {
       i += 4;
     }
   }
-  // 10px leading + 22px badge + 8px gap + text + 14px trailing + 8px breathing.
-  return std::clamp(62 + text_w, kZanToastMinWidthDip, kZanToastMaxWidthDip);
+  // 12pt leading + text + 8pt gap + 28pt badge/button + 8pt trailing + 10pt breathing.
+  return std::clamp(66 + text_w, kZanToastMinWidthDip, kZanToastMaxWidthDip);
 }
 
 // Computes screen coordinates for the non-activating top-trailing toast pill.
