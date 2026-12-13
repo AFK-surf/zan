@@ -1,0 +1,320 @@
+// The sidebar's Now Playing bar, above its foot: while a tab other than the shown one plays sound (in any Space,
+// in a folder, an Essential, scrolled away), one quiet card says which tab it is and where it plays, and lets it be
+// muted or let play again without leaving the page, or brought forward with a press. With no such tab it takes no
+// room; the tab itself coming forward takes it away (the page shows it then).
+
+import "headless"
+import "lg"
+import "shell_ui"
+import "signals"
+import "ui"
+import "view"
+
+///| What the bar shows: the tab, its place among the tabs the bar could show, and how many those are.
+#derive(Eq)
+pub struct MediaPick {
+  pub tab : TabItem
+  pub index : Int
+  pub count : Int
+}
+
+///| The split the shown tab (`active`) is in, empty when it is in none: its partner shows beside it, so is not in
+///| the background.
+fn zan_media_shown_split(tabs : Array[TabItem], active : Int) -> String {
+  for t in tabs {
+    if t.id == active {
+      return if t.in_split { t.split_id } else { "" }
+    }
+  }
+  ""
+}
+
+///| Whether `t` is on screen: the shown tab, or its partner in a split.
+fn zan_media_on_screen(t : TabItem, active : Int, split : String) -> Bool {
+  t.id == active || (split != "" && t.split_id == split)
+}
+
+///| The tabs the bar can show, in the snapshot's order: each tab not on screen that plays sound unmuted (Chromium
+///| still calls a muted tab audible while it plays), and `bar_muted` (muted from the bar) while it stays in the
+///| background muted, so it can be let play again in place.
+pub fn zan_media_candidates(tabs : Array[TabItem], active : Int, bar_muted : Int) -> Array[TabItem] {
+  let split = zan_media_shown_split(tabs, active)
+  let out : Array[TabItem] = []
+  for t in tabs {
+    if !zan_media_on_screen(t, active, split) && ((t.audible && !t.muted) || (t.muted && t.id == bar_muted)) {
+      out.push(t)
+    }
+  }
+  out
+}
+
+///| Where the tab `bar_muted` stands: -1 gone, on screen or silent unmuted, 0 playing unmuted in the background, 1
+///| there muted.
+pub fn zan_media_bar_muted_state(tabs : Array[TabItem], active : Int, bar_muted : Int) -> Int {
+  let split = zan_media_shown_split(tabs, active)
+  for t in tabs {
+    if t.id == bar_muted {
+      return if zan_media_on_screen(t, active, split) { -1 } else if t.muted { 1 } else if t.audible { 0 } else { -1 }
+    }
+  }
+  -1
+}
+
+///| The tab the bar shows: `held` (the one it shows now) while it can be shown, so it does not jump as others start
+///| or stop, else the first that plays unmuted, else the first there is; `None` when there is none.
+pub fn zan_media_pick(tabs : Array[TabItem], active : Int, held : Int, bar_muted : Int) -> Option[MediaPick] {
+  let c = zan_media_candidates(tabs, active, bar_muted)
+  let n = c.length()
+  if n == 0 {
+    return None
+  }
+  let mut idx = -1
+  for i in 0..<n {
+    if c[i].id == held {
+      idx = i
+      break
+    }
+  }
+  if idx < 0 {
+    for i in 0..<n {
+      if c[i].audible && !c[i].muted {
+        idx = i
+        break
+      }
+    }
+  }
+  if idx < 0 {
+    idx = 0
+  }
+  Some(MediaPick::{ tab: c[idx], index: idx, count: n })
+}
+
+///| What the bar's first line says: whether the tab plays or is muted, and the Space it plays in when that is not
+///| the one shown (`space_name`, empty for the shown Space or an Essential).
+pub fn zan_media_caption(t : TabItem, space_name : String) -> String {
+  let state = if t.muted { "Muted" } else { "Playing" }
+  if space_name == "" { state } else { state + " in " + space_name }
+}
+
+fn zan_media_space_name(store : SidebarStore, t : TabItem) -> String {
+  if t.essential_id != "" || t.space_id == "" {
+    return ""
+  }
+  let snap = store.snapshot.get()
+  if t.space_id == zan_effective_space_id(snap) {
+    return ""
+  }
+  for sp in snap.spaces {
+    if sp.id == t.space_id {
+      return sp.name
+    }
+  }
+  ""
+}
+
+///| One of the bar's buttons (32x36, or at least 32 wide with 4pt sides when `wide`, 4pt in from the card's 12pt corner; the shell's least corner, 12, is its own).
+fn zan_media_btn(
+  bar : view::View,
+  label : () -> String,
+  on_press : () -> Unit,
+  face : (view::View) -> Unit,
+  wide~ : Bool = false,
+) -> Unit {
+  let _ = headless::button(
+    bar,
+    label,
+    fn(_e) -> Unit { on_press() },
+    fn(b : view::View, btn : headless::Button) -> Unit {
+      let _ = if wide {
+        b.min_width(view::Live::Is(Some(32.0))).padding(view::Live::Is((4.0, 0.0, 4.0, 0.0)))
+      } else {
+        b.width(view::Live::Is(Some(32.0)))
+      }
+      let _ = b
+      .height(view::Live::Is(Some(36.0)))
+      .radius(view::Live::Is(12.0))
+      .rigid()
+      .center()
+      .ground(view::Live::By(fn() {
+        if btn.hovered() || btn.pressed() { shell_ui::shell_wash_hover(lg::is_dark_in(b)) } else { 0L }
+      }))
+      shell_ui::shell_press(b, fn() { btn.pressed() })
+      shell_ui::shell_focus_ring(b, fn() { btn.focus_shown() }, 12.0)
+      face(b)
+    },
+  )
+}
+
+fn build_media_bar(sb : view::View, store : SidebarStore) -> Unit {
+  // `held`: the tab on the bar, so it stays put. `bar_muted`: the tab muted from the bar, kept there muted until it is
+  // let play, stepped from, shown, closed, unmuted elsewhere, or the profile changes.
+  let held : signals::Signal[Int] = signals::signal(-1)
+  let bar_muted : signals::Signal[Int] = signals::signal(-1)
+  let pick = signals::computed(fn(_) -> Option[MediaPick] {
+    zan_media_pick(store.snapshot.get().tabs, store.active_tab_id.get(), held.get(), bar_muted.get())
+  })
+  // `held` follows the tab shown, also when it was let go of and the same tab is picked again.
+  sb.reacts(fn() { (match pick.get() { Some(p) => p.tab.id; None => -1 }, held.get()) }, fn(st : (Int, Int)) -> Unit {
+    let (id, _) = st
+    if held.untracked() != id {
+      held.set(id)
+    }
+  })
+  // Unmuted counts only once the host has said muted: the press sets `bar_muted` before the snapshot catches up.
+  let seen_muted : signals::Ref[Bool] = ui::ref_new(false)
+  sb.reacts(
+    fn() {
+      let id = bar_muted.get()
+      if id == -1 { (-1, -1) } else { (id, zan_media_bar_muted_state(store.snapshot.get().tabs, store.active_tab_id.get(), id)) }
+    },
+    fn(st : (Int, Int)) -> Unit {
+      let (id, state) = st
+      if id == -1 {
+        seen_muted.v = false
+      } else if state == 1 {
+        seen_muted.v = true
+      } else if state == -1 || seen_muted.v {
+        seen_muted.v = false
+        bar_muted.set(-1)
+      }
+    },
+  )
+  // Another profile: its tabs are other tabs (the first run is no change).
+  let profile : signals::Ref[String] = ui::ref_new(signals::untracked(fn() { store.active_profile_id.get() }))
+  sb.reacts(fn() { store.active_profile_id.get() }, fn(id : String) -> Unit {
+    if id == profile.v {
+      return
+    }
+    profile.v = id
+    if held.untracked() != -1 { held.set(-1) }
+    if bar_muted.untracked() != -1 { bar_muted.set(-1) }
+  })
+  sb.show(fn() { pick.get() is Some(_) }, at_once=true, fn(bar : view::View) -> Unit {
+    let last : signals::Ref[MediaPick] = ui::ref_new(match signals::untracked(fn() { pick.get() }) {
+      Some(p) => p
+      None => MediaPick::{ tab: TabItem::empty(-1), index: 0, count: 0 }
+    })
+    let cur = fn() -> MediaPick {
+      match pick.get() {
+        Some(p) => {
+          last.v = p
+          p
+        }
+        None => last.v
+      }
+    }
+    let title = fn() -> String { tab_display_title(cur().tab) }
+    let dark = fn() -> Bool { lg::is_dark_in(bar) }
+    let _ = bar
+    .row(view::Live::Is(true))
+    .lines_up(view::Live::Is(Some(view::Along::Middle)))
+    .margin(view::Live::Is((0.0, 4.0, 0.0, 4.0)))
+    .padding(view::Live::Is((0.0, 0.0, 4.0, 0.0)))
+    .gap(view::Live::Is(2.0))
+    .radius(view::Live::Is(12.0))
+    .rigid()
+    .ground(view::Live::By(fn() { shell_ui::shell_wash(dark()) }))
+    .says(view::Live::Is(Some(view::said(view::Role::Group, label="Now Playing"))))
+    // The tab: its icon, where and how it plays, its title; a press brings it forward. It fills the card's height
+    // from its leading edge (its corners the card's), its icon 12pt in, out of the corner's reach.
+    let _ = headless::button(
+      bar,
+      fn() { "Go to " + title() },
+      fn(_e) -> Unit { (store.invoke)("activateTab", json_obj_int("id", cur().tab.id)) },
+      fn(b : view::View, btn : headless::Button) -> Unit {
+        let _ = b
+        .row(view::Live::Is(true))
+        .lines_up(view::Live::Is(Some(view::Along::Middle)))
+        .grow(view::Live::Is(1.0))
+        .shrink(view::Live::Is(1.0))
+        .basis(view::Live::Is(Some(0.0)))
+        .min_width(view::Live::Is(Some(0.0)))
+        .height(view::Live::Is(Some(44.0)))
+        .padding(view::Live::Is((12.0, 0.0, 6.0, 0.0)))
+        .gap(view::Live::Is(8.0))
+        .radius(view::Live::Is(12.0))
+        .ground(view::Live::By(fn() {
+          if btn.hovered() || btn.pressed() { shell_ui::shell_wash_hover(dark()) } else { 0L }
+        }))
+        shell_ui::shell_focus_ring(b, fn() { btn.focus_shown() }, 12.0)
+        let _ = shell_ui::shell_favicon_tile(
+          b,
+          fn() { cur().tab.url },
+          size=shell_ui::SP_24,
+          scope_by=fn() { store.favicon_scope.get() },
+          alone=false,
+          dark_by=dark,
+        )
+        let _ = b.box(fn(words : view::View) -> Unit {
+          let _ = words
+          .grow(view::Live::Is(1.0))
+          .shrink(view::Live::Is(1.0))
+          .basis(view::Live::Is(Some(0.0)))
+          .min_width(view::Live::Is(Some(0.0)))
+          .gap(view::Live::Is(1.0))
+          let _ = <ui::Text
+            in={words}
+            size={11.0}
+            lines={1}
+            color_by=>{shell_ui::shell_frame_ink_secondary(dark())}
+            text_by=>{ let p = cur(); zan_media_caption(p.tab, zan_media_space_name(store, p.tab)) }
+          />.allow_ellipsis(view::Live::Is(true))
+          let _ = <ui::Text
+            in={words}
+            size={12.0}
+            weight={500}
+            lines={1}
+            color_by=>{shell_ui::shell_frame_ink(dark())}
+            text_by=>{title()}
+          />.allow_ellipsis(view::Live::Is(true))
+        })
+      },
+    )
+    // More than one tab playing: which of them this is, and a press moves to the next.
+    bar.show(fn() { cur().count > 1 }, at_once=true, fn(slot : view::View) -> Unit {
+      let _ = slot.rigid()
+      zan_media_btn(
+        slot,
+        fn() { "Next Playing Tab, \{cur().index + 1} of \{cur().count}" },
+        fn() {
+          let p = cur()
+          let c = zan_media_candidates(store.snapshot.get().tabs, store.active_tab_id.get(), bar_muted.untracked())
+          if c.length() > 1 {
+            let next = c[(p.index + 1) % c.length()].id
+            bar_muted.set(-1)
+            held.set(next)
+          }
+        },
+        fn(b : view::View) -> Unit {
+          let _ = <ui::Text
+            in={b}
+            size={11.0}
+            weight={500}
+            lines={1}
+            color_by=>{shell_ui::shell_frame_ink_secondary(dark())}
+            text_by=>{ let p = cur(); "\{p.index + 1}/\{p.count}" }
+          />
+        },
+        wide=true,
+      )
+    })
+    zan_media_btn(
+      bar,
+      fn() { if cur().tab.muted { "Unmute Now Playing" } else { "Mute Now Playing" } },
+      fn() {
+        let t = cur().tab
+        // Let play again: `bar_muted` holds until the host says unmuted, so the bar keeps its tab meanwhile.
+        if !t.muted { bar_muted.set(t.id) }
+        (store.invoke)("setTabMuted", json_obj_int_bool(t.id, "muted", !t.muted))
+      },
+      fn(b : view::View) -> Unit {
+        let _ = shell_ui::shell_icon_by(
+          b,
+          fn() { if cur().tab.muted { shell_ui::ICON_VOLUME_MUTE } else { shell_ui::ICON_VOLUME } },
+          size=shell_ui::IC_MD,
+          color_by=fn() { shell_ui::shell_frame_ink(dark()) },
+        )
+      },
+    )
+  })
+}

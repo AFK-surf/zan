@@ -1,0 +1,321 @@
+// The Now Playing bar: a background tab playing sound gets one card above the sidebar's foot, which mutes it or lets it
+// play again in place and brings it forward with a press; it keeps a tab muted from it, steps through several, takes
+// no room when nothing plays, and goes once the tab itself is shown.
+
+import "lg"
+import "ui"
+import "view"
+
+fn mb_tab(id : Int, title : String, url : String, space~ : String = "sp-a", audible~ : Bool = false, muted~ : Bool = false, extra~ : String = "") -> String {
+  "{\"id\":\{id},\"title\":\"\{title}\",\"url\":\"\{url}\",\"spaceId\":\"\{space}\",\"audible\":\{audible},\"muted\":\{muted}\{extra}}"
+}
+
+fn mb_snapshot(active : Int, tabs : Array[String], filler~ : Int = 0) -> SidebarSnapshot {
+  let all : Array[String] = []
+  for t in tabs {
+    all.push(t)
+  }
+  for i in 0..<filler {
+    all.push(mb_tab(100 + i, "Reading list \{i}", "https://notes.example.com/\{i}"))
+  }
+  parse_snapshot_json(
+    "{\"activeProfileId\":\"Default\",\"activeSpaceId\":\"sp-a\",\"activeTabId\":\{active},\"spaces\":[{\"id\":\"sp-a\",\"name\":\"Main\",\"profileId\":\"Default\"},{\"id\":\"sp-b\",\"name\":\"Work\",\"profileId\":\"Default\"}],\"tabs\":[" + all.join(",") + "]}",
+  )
+}
+
+let mb_podcast : String = "Design Systems Podcast, Episode 12"
+let mb_radio : String = "Late Night Radio"
+
+fn mb_page() -> String { mb_tab(1, "Quarterly planning notes", "https://docs.example.com/plan") }
+
+fn mb_pod(audible~ : Bool = true, muted~ : Bool = false) -> String {
+  mb_tab(7, mb_podcast, "https://podcasts.example.com/ep12", space="sp-b", audible~, muted~)
+}
+
+fn mb_radio_tab() -> String { mb_tab(9, mb_radio, "https://music.example.com/live", audible=true) }
+
+fn mb_tester(store : SidebarStore, w : Double) -> ui::Tester {
+  ui::Tester::tree(fn(root : view::View) -> Unit { build_sidebar_view(root, store) }, w=w, h=720.0, theme=lg::ui_theme, fanout_limit=64)
+}
+
+fn mb_audit(t : ui::Tester, label : String) -> Unit {
+  for dark in [false, true] {
+    lg::set_dark(Some(dark))
+    t.draw()
+    t.run_for(200.0)
+    debug_assert(t.contrast_faults().length() == 0, label + " dark=\{dark} contrast: " + t.contrast_faults().join("; "))
+    t.assert_shadow_clip(sigma=2.5, include_viewport=true, label=label + " dark=\{dark}")
+    lg::assert_apple_ui(t, label=label + " dark=\{dark}")
+  }
+  lg::set_dark(Some(false))
+  t.draw()
+  debug_assert(t.fanout_faults().length() == 0, label + ": no signal feeds more than 64: " + t.fanout_faults().join("; "))
+}
+
+test "media bar: which background tab it shows" {
+  let tabs = fn(a7 : Bool, m7 : Bool, a9 : Bool, m9 : Bool) -> Array[TabItem] {
+    [
+      TabItem::{ ..TabItem::empty(1), audible: true },
+      TabItem::{ ..TabItem::empty(7), audible: a7, muted: m7 },
+      TabItem::{ ..TabItem::empty(9), audible: a9, muted: m9 },
+    ]
+  }
+  // The shown tab playing is never on the bar.
+  debug_assert(zan_media_pick(tabs(false, false, false, false), 1, -1, -1) is None, "only the shown tab plays: none")
+  // A muted tab that is not on the bar does not come onto it; one playing does.
+  debug_assert(zan_media_pick(tabs(false, true, false, false), 1, -1, -1) is None, "muted, silent, not held: none")
+  match zan_media_pick(tabs(true, false, false, false), 1, -1, -1) {
+    Some(p) => debug_assert(p.tab.id == 7 && p.index == 0 && p.count == 1, "one playing")
+    None => debug_assert(false, "a playing background tab is shown")
+  }
+  // Muted from the bar, it stays while it is in the background.
+  match zan_media_pick(tabs(false, true, false, false), 1, 7, 7) {
+    Some(p) => debug_assert(p.tab.id == 7 && p.tab.muted, "held muted tab stays")
+    None => debug_assert(false, "held muted tab stays")
+  }
+  // Brought forward, it goes.
+  match zan_media_pick(tabs(false, true, false, false), 7, 7, 7) {
+    Some(p) => debug_assert(p.tab.id == 1 && p.count == 1, "shown: it goes, the page it left (playing) takes the bar")
+    None => debug_assert(false, "the page left behind plays")
+  }
+  // Several: the held one stays put; with none held, the first playing unmuted comes before a muted one.
+  match zan_media_pick(tabs(true, false, true, false), 1, 9, -1) {
+    Some(p) => debug_assert(p.tab.id == 9 && p.index == 1 && p.count == 2, "held stays among several")
+    None => debug_assert(false, "several")
+  }
+  match zan_media_pick(tabs(true, true, true, false), 1, -1, -1) {
+    Some(p) => debug_assert(p.tab.id == 9, "unmuted first, got \{p.tab.id}")
+    None => debug_assert(false, "several, one muted")
+  }
+  // Chromium calls a muted tab audible while it plays: muted elsewhere, it stays off the bar; muted from the bar, on.
+  debug_assert(zan_media_pick(tabs(true, true, false, false), 1, -1, -1) is None, "audible and muted, not from the bar: none")
+  debug_assert(zan_media_pick(tabs(true, true, false, false), 1, 7, -1) is None, "audible and muted, held but not muted from the bar: none")
+  match zan_media_pick(tabs(true, true, true, false), 1, 7, -1) {
+    Some(p) => debug_assert(p.tab.id == 9 && p.count == 1, "muted elsewhere: the next playing takes the bar")
+    None => debug_assert(false, "the radio still plays")
+  }
+  match zan_media_pick(tabs(true, true, false, false), 1, 7, 7) {
+    Some(p) => debug_assert(p.tab.id == 7 && p.tab.muted, "audible and muted from the bar: it stays")
+    None => debug_assert(false, "muted from the bar stays")
+  }
+  // Muted from the bar: held while muted in the background; let go when shown, gone, or unmuted.
+  debug_assert(zan_media_bar_muted_state(tabs(true, true, false, false), 1, 7) == 1, "muted in the background")
+  debug_assert(zan_media_bar_muted_state(tabs(true, false, false, false), 1, 7) == 0, "unmuted in the background")
+  debug_assert(zan_media_bar_muted_state(tabs(false, false, false, false), 1, 7) == -1, "unmuted and silent: let go")
+  debug_assert(zan_media_bar_muted_state(tabs(true, true, false, false), 7, 7) == -1, "shown")
+  debug_assert(zan_media_bar_muted_state(tabs(true, true, false, false), 1, 5) == -1, "closed")
+  // A split: the shown tab's partner is on screen, not in the background; a split in the background still counts.
+  let split = fn(id : Int, sid : String, audible : Bool) -> TabItem {
+    TabItem::{ ..TabItem::empty(id), audible, in_split: sid != "", split_id: sid }
+  }
+  let ts = [split(1, "s1", false), split(2, "s1", true), split(3, "s2", true), split(4, "s2", false)]
+  match zan_media_pick(ts, 1, -1, -1) {
+    Some(p) => debug_assert(p.tab.id == 3 && p.count == 1, "partner on screen, background split playing: got \{p.tab.id} of \{p.count}")
+    None => debug_assert(false, "the background split plays")
+  }
+  match zan_media_pick(ts, 3, -1, -1) {
+    Some(p) => debug_assert(p.tab.id == 2, "the other way round")
+    None => debug_assert(false, "the other way round")
+  }
+  debug_assert(zan_media_bar_muted_state([split(1, "s1", false), TabItem::{ ..split(2, "s1", true), muted: true }], 1, 2) == -1, "muted partner on screen: let go")
+  let t = TabItem::empty(7)
+  debug_assert(zan_media_caption(t, "") == "Playing", "caption")
+  debug_assert(zan_media_caption(TabItem::{ ..t, muted: true }, "Work") == "Muted in Work", "caption muted elsewhere")
+}
+
+test "media bar: sits above the foot whole at 190/240/320pt, mutes in place, brings the tab forward, and takes no room when silent" {
+  let appearance = lg::dark_override()
+  with_zan_test_globals(fn() {
+    for w in [190.0, 240.0, 320.0] {
+      let calls : Array[String] = []
+      let store = SidebarStore::new(5401, fn(m : String, p : String) { if m != "setFrameColor" && m != "setAddressAnchor" { calls.push(m + ":" + p) } }, fn(_, _, _, _) { () })
+      store.apply_snapshot(mb_snapshot(1, [mb_page(), mb_pod(audible=false)], filler=60))
+      let t = mb_tester(store, w)
+      t.run_for(200.0)
+      debug_assert(t.query(view::Role::Group, label="Now Playing") is None, "\{w}pt: silent, no bar")
+      let foot_y = t.get(view::Role::Button, label="Library").rect.1
+      mb_audit(t, "silent \{w}")
+
+      // The podcast in Work starts playing: the bar comes above the foot, inside the sidebar.
+      store.apply_snapshot(mb_snapshot(1, [mb_page(), mb_pod()], filler=60))
+      t.run_for(200.0)
+      let (bx, by, bw, bh) = t.get(view::Role::Group, label="Now Playing").rect
+      let ly = t.get(view::Role::Button, label="Library").rect.1
+      debug_assert(ly == foot_y, "\{w}pt: the foot stays where it was (\{ly} vs \{foot_y})")
+      debug_assert(bx >= 0.0 && bx + bw <= w && by + bh <= ly && bh == 44.0, "\{w}pt: bar \{bx},\{by} \{bw}x\{bh} above the foot at \{ly}")
+      let (gx, _, gw, _) = t.get(view::Role::Button, label="Go to " + mb_podcast).rect
+      let (mx, my, mw, mh) = t.get(view::Role::Button, label="Mute Now Playing").rect
+      debug_assert(gx >= bx && gx + gw <= mx && mx + mw <= bx + bw && mw == 32.0 && mh == 36.0 && my >= by, "\{w}pt: go and mute in order inside the bar")
+      let mut saw_caption = false
+      for words in t.words() {
+        if words.0 == "Playing in Work" {
+          saw_caption = words.1 >= gx && words.1 + words.3 <= gx + gw
+        }
+      }
+      debug_assert(saw_caption, "\{w}pt: the caption says it plays in Work, inside the bar")
+      debug_assert(t.query(view::Role::Button, label="Next Playing Tab, 1 of 1") is None, "\{w}pt: one tab, no stepper")
+      mb_audit(t, "playing \{w}")
+
+      // Mute: the tab is muted without being shown, and stays on the bar as muted.
+      calls.clear()
+      t.click(view::Role::Button, label="Mute Now Playing")
+      debug_assert(calls.join(",") == "setTabMuted:{\"id\":7,\"muted\":true}", "\{w}pt: mute only: " + calls.join(","))
+      store.apply_snapshot(mb_snapshot(1, [mb_page(), mb_pod(audible=false, muted=true)], filler=60))
+      t.run_for(200.0)
+      debug_assert(t.get(view::Role::Button, label="Unmute Now Playing").rect.0 == mx, "\{w}pt: muted, the button stays in place")
+      let mut saw_muted = false
+      for words in t.words() {
+        if words.0 == "Muted in Work" { saw_muted = true }
+      }
+      debug_assert(saw_muted, "\{w}pt: caption says muted")
+      mb_audit(t, "muted \{w}")
+
+      // Go to: the tab comes forward and the bar goes; back on the page, the muted silent tab does not come back.
+      calls.clear()
+      t.click(view::Role::Button, label="Go to " + mb_podcast)
+      debug_assert(calls.join(",") == "activateTab:{\"id\":7}", "\{w}pt: go to: " + calls.join(","))
+      store.apply_snapshot(mb_snapshot(7, [mb_page(), mb_pod(audible=false, muted=true)], filler=60))
+      t.run_for(200.0)
+      debug_assert(t.query(view::Role::Group, label="Now Playing") is None, "\{w}pt: shown, the bar goes")
+      store.apply_snapshot(mb_snapshot(1, [mb_page(), mb_pod(audible=false, muted=true)], filler=60))
+      t.run_for(200.0)
+      debug_assert(t.query(view::Role::Group, label="Now Playing") is None, "\{w}pt: muted and silent, it does not come back")
+      t.dispose()
+    }
+  })
+  lg::set_dark(appearance)
+}
+
+test "media bar: several tabs playing step one by one, and the bar keeps its tab as others come" {
+  let appearance = lg::dark_override()
+  with_zan_test_globals(fn() {
+    for w in [190.0, 260.0] {
+      let store = SidebarStore::new(5402, fn(_, _) { () }, fn(_, _, _, _) { () })
+      store.apply_snapshot(mb_snapshot(1, [mb_page(), mb_pod()]))
+      let t = mb_tester(store, w)
+      t.run_for(200.0)
+      // The radio starts too: the podcast stays on the bar, now 1 of 2.
+      store.apply_snapshot(mb_snapshot(1, [mb_page(), mb_pod(), mb_radio_tab()]))
+      t.run_for(200.0)
+      debug_assert(t.query(view::Role::Button, label="Go to " + mb_podcast) is Some(_), "\{w}pt: keeps the podcast")
+      let (bx, _, bw, _) = t.get(view::Role::Group, label="Now Playing").rect
+      let (gx, _, gw, _) = t.get(view::Role::Button, label="Go to " + mb_podcast).rect
+      let (nx, _, nw, _) = t.get(view::Role::Button, label="Next Playing Tab, 1 of 2").rect
+      let (mx, _, mw, _) = t.get(view::Role::Button, label="Mute Now Playing").rect
+      debug_assert(gx + gw <= nx && nx + nw <= mx && mx + mw <= bx + bw && gw >= 60.0, "\{w}pt: go (\{gw}pt), next, mute in order inside the bar")
+      mb_audit(t, "two playing \{w}")
+      t.click(view::Role::Button, label="Next Playing Tab, 1 of 2")
+      t.run_for(200.0)
+      debug_assert(t.query(view::Role::Button, label="Go to " + mb_radio) is Some(_), "\{w}pt: next shows the radio")
+      debug_assert(t.query(view::Role::Button, label="Next Playing Tab, 2 of 2") is Some(_), "\{w}pt: 2 of 2")
+      t.click(view::Role::Button, label="Next Playing Tab, 2 of 2")
+      t.run_for(200.0)
+      debug_assert(t.query(view::Role::Button, label="Go to " + mb_podcast) is Some(_), "\{w}pt: wraps to the podcast")
+      // The podcast stops: the radio takes the bar, alone.
+      store.apply_snapshot(mb_snapshot(1, [mb_page(), mb_pod(audible=false), mb_radio_tab()]))
+      t.run_for(200.0)
+      debug_assert(t.query(view::Role::Button, label="Go to " + mb_radio) is Some(_), "\{w}pt: the radio takes the bar")
+      debug_assert(t.query(view::Role::Button, label="Next Playing Tab, 1 of 1") is None, "\{w}pt: one left, no stepper")
+      t.dispose()
+    }
+  })
+  lg::set_dark(appearance)
+}
+
+test "media bar: Chromium's audible muted tabs — muted from the bar stays until shown or stepped from, muted elsewhere leaves" {
+  let appearance = lg::dark_override()
+  with_zan_test_globals(fn() {
+    let calls : Array[String] = []
+    let store = SidebarStore::new(5403, fn(m : String, p : String) { if m == "setTabMuted" || m == "activateTab" { calls.push(m + ":" + p) } }, fn(_, _, _, _) { () })
+    let muted_pod = mb_pod(audible=true, muted=true)
+    store.apply_snapshot(mb_snapshot(1, [mb_page(), mb_pod(), mb_radio_tab()]))
+    let t = mb_tester(store, 240.0)
+    t.run_for(200.0)
+    debug_assert(t.query(view::Role::Button, label="Go to " + mb_podcast) is Some(_), "the podcast on the bar")
+    // Mute from the bar: it keeps playing (audible), muted, and stays on the bar.
+    t.click(view::Role::Button, label="Mute Now Playing")
+    debug_assert(calls.join(",") == "setTabMuted:{\"id\":7,\"muted\":true}", "mute: " + calls.join(","))
+    store.apply_snapshot(mb_snapshot(1, [mb_page(), muted_pod, mb_radio_tab()]))
+    t.run_for(200.0)
+    debug_assert(t.query(view::Role::Button, label="Unmute Now Playing") is Some(_), "muted from the bar: stays")
+    debug_assert(t.query(view::Role::Button, label="Next Playing Tab, 1 of 2") is Some(_), "1 of 2")
+    // Step away: the muted podcast leaves; the radio is alone.
+    t.click(view::Role::Button, label="Next Playing Tab, 1 of 2")
+    t.run_for(200.0)
+    debug_assert(t.query(view::Role::Button, label="Go to " + mb_radio) is Some(_), "stepped to the radio")
+    debug_assert(t.query(view::Role::Button, label="Next Playing Tab, 1 of 1") is None && t.query(view::Role::Button, label="Next Playing Tab, 2 of 2") is None, "the muted podcast left the bar")
+    // The podcast shown and left again, still audible and muted: it does not come back.
+    store.apply_snapshot(mb_snapshot(7, [mb_page(), muted_pod]))
+    t.run_for(200.0)
+    debug_assert(t.query(view::Role::Group, label="Now Playing") is None, "the podcast shown: no bar")
+    store.apply_snapshot(mb_snapshot(1, [mb_page(), muted_pod]))
+    t.run_for(200.0)
+    debug_assert(t.query(view::Role::Group, label="Now Playing") is None, "back on the page: the muted podcast stays off")
+    // A background tab that starts playing already muted never takes the bar.
+    store.apply_snapshot(mb_snapshot(1, [mb_page(), muted_pod, mb_tab(11, "Autoplay trailer", "https://video.example.com/t", audible=true, muted=true)]))
+    t.run_for(200.0)
+    debug_assert(t.query(view::Role::Group, label="Now Playing") is None, "pre-muted autoplay: no bar")
+    // Muted from the tab row, not the bar: it leaves and the next playing one takes the bar.
+    store.apply_snapshot(mb_snapshot(1, [mb_page(), mb_pod(), mb_radio_tab()]))
+    t.run_for(200.0)
+    debug_assert(t.query(view::Role::Button, label="Go to " + mb_podcast) is Some(_), "the podcast plays again")
+    store.apply_snapshot(mb_snapshot(1, [mb_page(), muted_pod, mb_radio_tab()]))
+    t.run_for(200.0)
+    debug_assert(t.query(view::Role::Button, label="Go to " + mb_radio) is Some(_), "muted elsewhere: the radio takes the bar")
+    t.dispose()
+  })
+  lg::set_dark(appearance)
+}
+
+test "media bar: a split's partner on screen is not background audio; a split in the background is" {
+  with_zan_test_globals(fn() {
+    let store = SidebarStore::new(5404, fn(_, _) { () }, fn(_, _, _, _) { () })
+    let sp = ",\"inSplit\":true,\"splitId\":\"s1\""
+    let page = mb_tab(1, "Quarterly planning notes", "https://docs.example.com/plan", extra=sp)
+    let partner = mb_tab(7, mb_podcast, "https://podcasts.example.com/ep12", audible=true, extra=sp)
+    store.apply_snapshot(mb_snapshot(1, [page, partner, mb_tab(3, "Inbox", "https://mail.example.com/")]))
+    let t = mb_tester(store, 240.0)
+    t.run_for(200.0)
+    debug_assert(t.query(view::Role::Group, label="Now Playing") is None, "the partner shows beside the page: no bar")
+    store.apply_snapshot(mb_snapshot(3, [page, partner, mb_tab(3, "Inbox", "https://mail.example.com/")]))
+    t.run_for(200.0)
+    debug_assert(t.query(view::Role::Button, label="Go to " + mb_podcast) is Some(_), "the split in the background: on the bar")
+    t.dispose()
+  })
+}
+
+test "media bar: Unmute from the bar keeps the bar on its tab until the host says unmuted, alone or among several" {
+  let appearance = lg::dark_override()
+  with_zan_test_globals(fn() {
+    for two in [false, true] {
+      let calls : Array[String] = []
+      let store = SidebarStore::new(5405, fn(m : String, p : String) { if m == "setTabMuted" { calls.push(p) } }, fn(_, _, _, _) { () })
+      let tabs = fn(pod : String) -> Array[String] { if two { [mb_page(), pod, mb_radio_tab()] } else { [mb_page(), pod] } }
+      store.apply_snapshot(mb_snapshot(1, tabs(mb_pod())))
+      let t = mb_tester(store, 240.0)
+      t.run_for(200.0)
+      t.click(view::Role::Button, label="Mute Now Playing")
+      store.apply_snapshot(mb_snapshot(1, tabs(mb_pod(audible=true, muted=true))))
+      t.run_for(200.0)
+      let (mx, _, _, _) = t.get(view::Role::Button, label="Unmute Now Playing").rect
+      calls.clear()
+      t.click(view::Role::Button, label="Unmute Now Playing")
+      t.run_for(50.0)
+      debug_assert(calls.join(",") == "{\"id\":7,\"muted\":false}", "two=\{two}: unmute: " + calls.join(","))
+      // Before the host answers: the bar stays, on the podcast, still muted.
+      debug_assert(t.query(view::Role::Button, label="Go to " + mb_podcast) is Some(_), "two=\{two}: before the host answers, the bar keeps the podcast")
+      debug_assert(t.get(view::Role::Button, label="Unmute Now Playing").rect.0 == mx, "two=\{two}: the button stays in place")
+      // The host says unmuted, playing: still the podcast, the button back to Mute.
+      store.apply_snapshot(mb_snapshot(1, tabs(mb_pod())))
+      t.run_for(200.0)
+      debug_assert(t.query(view::Role::Button, label="Go to " + mb_podcast) is Some(_), "two=\{two}: after, the podcast stays")
+      debug_assert(t.get(view::Role::Button, label="Mute Now Playing").rect.0 == mx, "two=\{two}: Mute again, in place")
+      // And it no longer holds as muted from the bar: muted elsewhere now, it leaves.
+      store.apply_snapshot(mb_snapshot(1, tabs(mb_pod(audible=true, muted=true))))
+      t.run_for(200.0)
+      debug_assert(t.query(view::Role::Button, label="Go to " + mb_podcast) is None, "two=\{two}: muted elsewhere afterwards, it leaves")
+      t.dispose()
+    }
+  })
+  lg::set_dark(appearance)
+}
