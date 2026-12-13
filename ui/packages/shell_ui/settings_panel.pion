@@ -1020,8 +1020,6 @@ pub fn build_settings_panel(
             .padding(view::Live::Is((SP_8, SP_8, SP_8, SP_8)))
             .gap(view::Live::Is(SP_8))
             .row(view::Live::By(fn() { !is_narrow() }))
-            .presses(view::Live::Is(true))
-            .on_press(fn() -> Unit { () })
             tips.arm_by(shell)
             // The veil: denser glass, so the sidebar's words keep a steady ground over a bright or busy page.
             let _ = shell.box(fn(veil : view::View) -> Unit {
