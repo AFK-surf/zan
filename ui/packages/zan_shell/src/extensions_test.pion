@@ -397,3 +397,88 @@ test "Site Controls: the foot says Internal only of the browser's own pages" {
     t.dispose()
   })
 }
+
+test "Site Controls: live site permissions toggle/reset and PWA install/open rows in light and dark" {
+  with_zan_test_globals(fn() {
+    // 1. Legacy snapshot without permission/PWA fields keeps safe defaults.
+    let legacy = parse_snapshot_json("{\"activeProfileId\":\"Default\",\"activeSpaceId\":\"s0\",\"activeTabId\":1,\"activeUrl\":\"https://legacy.example/\",\"spaces\":[{\"id\":\"s0\",\"name\":\"S0\",\"profileId\":\"Default\"}],\"tabs\":[{\"id\":1,\"title\":\"Legacy\",\"url\":\"https://legacy.example/\",\"spaceId\":\"s0\"}]}")
+    debug_assert(legacy.active_site_permissions.length() == 0 && legacy.active_pwa_state == "none" && legacy.active_pwa_name == "", "legacy snapshot defaults cleanly")
+
+    // 2. Unknown permission keys and states are sanitized at decode time.
+    let rich = parse_snapshot_json("{\"activeProfileId\":\"Default\",\"activeSpaceId\":\"s0\",\"activeTabId\":1,\"activeUrl\":\"https://meet.example.com/room\",\"activeSecurityLevel\":\"secure\",\"activeSitePermissions\":[{\"key\":\"camera\",\"state\":\"allow\",\"inUse\":true},{\"key\":\"notifications\",\"state\":\"block\",\"inUse\":false},{\"key\":\"geolocation\",\"state\":\"ask\",\"inUse\":true},{\"key\":\"bogus\",\"state\":\"allow\",\"inUse\":true}],\"activePwaState\":\"installable\",\"activePwaName\":\"Meet Studio\",\"spaces\":[{\"id\":\"s0\",\"name\":\"S0\",\"profileId\":\"Default\"}],\"tabs\":[{\"id\":1,\"title\":\"Meet Studio\",\"url\":\"https://meet.example.com/room\",\"spaceId\":\"s0\"}]}")
+    debug_assert(rich.active_site_permissions.length() == 3, "filters unsupported permission keys")
+    debug_assert(rich.active_pwa_state == "installable" && rich.active_pwa_name == "Meet Studio", "parses PWA installable metadata")
+
+    for dark in [false, true] {
+      for width in [160, 260] {
+        let calls : Array[String] = []
+        let store = SidebarStore::new(6140, fn(m, p) { calls.push(m + ":" + p) }, fn(_, _, _, _) { () })
+        lg::set_dark(Some(dark))
+        let t = ui::Tester::tree(fn(root) { build_sidebar_view(root, store) }, w=width.to_double(), h=620.0, platform=3, keys=3, dark=dark, theme=lg::ui_theme, fanout_limit=64)
+        store.apply_snapshot(SidebarSnapshot::{ ..rich, dark_mode: dark, has_dark_mode: true })
+        t.run_for(250.0)
+        site_controls_open_by_pointer(t)
+        let panel = t.get(.Dialog, label="Site Controls")
+        debug_assert(t.query(.Button, label="Camera: Allow", within=panel) is Some(_), "Camera Allow button rendered")
+        debug_assert(t.query(.Button, label="Reset Camera", within=panel) is Some(_), "Reset Camera button rendered for Allow")
+        debug_assert(t.query(.Button, label="Notifications: Blocked", within=panel) is Some(_), "Notifications Blocked button rendered")
+        debug_assert(t.query(.Button, label="Reset Notifications", within=panel) is Some(_), "Reset Notifications button rendered for Block")
+        debug_assert(t.query(.Button, label="Location: Ask", within=panel) is Some(_), "Location Ask button rendered")
+        debug_assert(t.query(.Button, label="Reset Location", within=panel) is None, "Reset Location hidden when state is Ask")
+        debug_assert(t.query(.Button, label="Install Meet Studio", within=panel) is Some(_), "Install PWA row rendered")
+        for b in t.all(.Button, within=panel) {
+          debug_assert(rect_inside(b.rect, panel.rect) && seen_whole(t, b), b.label + " fits inside panel at \{width}/dark=\{dark}")
+        }
+        t.assert_shadow_clip(sigma=2.5, include_viewport=true)
+        debug_assert(t.contrast_faults().length() == 0, "permissions/PWA contrast at \{width}/dark=\{dark}: " + t.contrast_faults().join(" | "))
+        debug_assert(t.fanout_faults().length() == 0, "permissions/PWA fanout at \{width}/dark=\{dark}")
+        lg::assert_apple_ui(t, label="site_controls_perms_\{width}_\{dark}")
+
+        // Toggle Camera Allow -> Block (panel stays open)
+        calls.clear()
+        t.click(.Button, label="Camera: Allow")
+        t.draw()
+        debug_assert(calls.contains("setSitePermission:{\"key\":\"camera\",\"state\":\"block\"}") && store.extensions_menu_open.get(), "Camera toggle sends setSitePermission block in place: " + calls.join(","))
+
+        // Toggle Notifications Blocked -> Allow (panel stays open)
+        calls.clear()
+        t.click(.Button, label="Notifications: Blocked")
+        t.draw()
+        debug_assert(calls.contains("setSitePermission:{\"key\":\"notifications\",\"state\":\"allow\"}") && store.extensions_menu_open.get(), "Notifications toggle sends setSitePermission allow in place: " + calls.join(","))
+
+        // Reset Camera -> Ask (panel stays open)
+        calls.clear()
+        t.click(.Button, label="Reset Camera")
+        t.draw()
+        debug_assert(calls.contains("setSitePermission:{\"key\":\"camera\",\"state\":\"ask\"}") && store.extensions_menu_open.get(), "Reset Camera sends setSitePermission ask in place: " + calls.join(","))
+
+        // Trigger Install PWA -> closes panel and sends triggerPwaAction install
+        calls.clear()
+        t.click(.Button, label="Install Meet Studio")
+        t.run_for(230.0)
+        debug_assert(calls.contains("triggerPwaAction:{\"action\":\"install\"}") && !store.extensions_menu_open.get(), "Install PWA closes panel and sends install: " + calls.join(","))
+
+        // Switch to installed PWA -> shows Open in Meet Studio and sends open
+        store.apply_snapshot(SidebarSnapshot::{ ..rich, dark_mode: dark, has_dark_mode: true, active_pwa_state: "installed", active_pwa_name: "Meet Studio" })
+        t.run_for(120.0)
+        site_controls_open_by_pointer(t)
+        calls.clear()
+        t.click(.Button, label="Open in Meet Studio")
+        t.run_for(230.0)
+        debug_assert(calls.contains("triggerPwaAction:{\"action\":\"open\"}") && !store.extensions_menu_open.get(), "Open in PWA closes panel and sends open: " + calls.join(","))
+
+        // Fallback names when activePwaName is empty
+        store.apply_snapshot(SidebarSnapshot::{ ..rich, dark_mode: dark, has_dark_mode: true, active_pwa_state: "installable", active_pwa_name: "" })
+        t.run_for(120.0)
+        site_controls_open_by_pointer(t)
+        debug_assert(t.query(.Button, label="Install App") is Some(_), "empty PWA name falls back to Install App")
+
+        // None hides PWA row and empty permissions hides Permissions section
+        store.apply_snapshot(SidebarSnapshot::{ ..legacy, dark_mode: dark, has_dark_mode: true })
+        t.run_for(120.0)
+        debug_assert(t.query(.Button, label="Install App") is None && t.query(.Button, label="Camera: Allow") is None, "empty permissions and none PWA stay hidden")
+        t.dispose()
+      }
+    }
+  })
+}

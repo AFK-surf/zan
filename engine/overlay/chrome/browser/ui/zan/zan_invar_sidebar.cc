@@ -27,6 +27,7 @@
 #include "chrome/app/chrome_command_ids.h"
 #include "chrome/browser/autocomplete/autocomplete_classifier_factory.h"
 #include "chrome/browser/browser_process.h"
+#include "chrome/browser/content_settings/host_content_settings_map_factory.h"
 #include "chrome/browser/favicon/favicon_service_factory.h"
 #include "chrome/browser/profiles/delete_profile_helper.h"
 #include "chrome/browser/profiles/nuke_profile_directory_utils.h"
@@ -59,6 +60,7 @@
 #include "chrome/browser/ui/zan/zan_session_placement.h"
 #include "chrome/browser/ui/zan/zan_shared_store.h"
 #include "chrome/browser/ui/zan/zan_shell_view.h"
+#include "chrome/browser/ui/zan/zan_site_controls_policy.h"
 #include "chrome/browser/ui/zan/zan_switches.h"
 #include "chrome/browser/ui/zan/zan_tab_meta.h"
 #include "chrome/browser/ui/zan/zan_toast_policy.h"
@@ -69,6 +71,9 @@
 #if BUILDFLAG(IS_WIN)
 #include "chrome/browser/ui/zan/zan_vsync_pump.h"
 #endif
+#include "components/content_settings/core/browser/content_settings_observer.h"
+#include "components/content_settings/core/browser/host_content_settings_map.h"
+#include "components/content_settings/core/common/content_settings_types.h"
 #include "components/favicon/core/favicon_service.h"
 #include "components/favicon_base/favicon_types.h"
 #include "components/keyed_service/core/service_access_type.h"
@@ -485,6 +490,43 @@ class ZanInvarSidebar::ActiveSecurityObserver
   raw_ptr<ZanInvarSidebar> owner_;
 };
 
+class ZanInvarSidebar::ActiveContentSettingsObserver
+    : public content_settings::Observer {
+ public:
+  ActiveContentSettingsObserver(HostContentSettingsMap* map,
+                                ZanInvarSidebar* owner)
+      : map_(map), owner_(owner) {
+    if (map_) {
+      observation_.Observe(map_);
+    }
+  }
+
+  HostContentSettingsMap* map() const { return map_.get(); }
+
+  void OnContentSettingChanged(
+      const ContentSettingsPattern& /*primary_pattern*/,
+      const ContentSettingsPattern& /*secondary_pattern*/,
+      ContentSettingsTypeSet content_type_set) override {
+    if (!owner_) {
+      return;
+    }
+    if (content_type_set.ContainsAllTypes() ||
+        content_type_set.Contains(ContentSettingsType::MEDIASTREAM_CAMERA) ||
+        content_type_set.Contains(ContentSettingsType::MEDIASTREAM_MIC) ||
+        content_type_set.Contains(ContentSettingsType::GEOLOCATION) ||
+        content_type_set.Contains(ContentSettingsType::NOTIFICATIONS) ||
+        content_type_set.Contains(ContentSettingsType::CLIPBOARD_READ_WRITE)) {
+      owner_->ScheduleCoalescedSnapshot();
+    }
+  }
+
+ private:
+  base::ScopedObservation<HostContentSettingsMap, content_settings::Observer>
+      observation_{this};
+  raw_ptr<HostContentSettingsMap> map_;
+  raw_ptr<ZanInvarSidebar> owner_;
+};
+
 class ZanInvarSidebar::ActiveZoomObserver : public zoom::ZoomObserver {
  public:
   ActiveZoomObserver(zoom::ZoomController* controller,
@@ -559,6 +601,7 @@ ZanInvarSidebar::~ZanInvarSidebar() {
   profile_storage_observation_.Reset();
   profile_manager_observation_.Reset();
   active_zoom_observer_.reset();
+  active_content_settings_observer_.reset();
   active_security_observer_.reset();
   pending_model_observers_.clear();
   pending_archives_.clear();
@@ -708,6 +751,7 @@ void ZanInvarSidebar::RebindActiveTabStripObserver() {
   TabStripModel* next_model = active ? active->GetTabStripModel() : nullptr;
   if (observed_model_ == next_model) {
     RebindActiveSecurityObserver();
+    RebindActiveContentSettingsObserver();
     RebindActiveZoomObserver();
     return;
   }
@@ -716,11 +760,13 @@ void ZanInvarSidebar::RebindActiveTabStripObserver() {
     observed_model_ = nullptr;
   }
   active_zoom_observer_.reset();
+  active_content_settings_observer_.reset();
   active_security_observer_.reset();
   if (next_model) {
     observed_model_ = next_model;
     observed_model_->AddObserver(this);
     RebindActiveSecurityObserver();
+    RebindActiveContentSettingsObserver();
     RebindActiveZoomObserver();
     const std::string pid = GetActiveProfileId();
     if (!pid.empty()) {
@@ -2221,6 +2267,25 @@ void ZanInvarSidebar::RebindActiveSecurityObserver() {
   }
 }
 
+void ZanInvarSidebar::RebindActiveContentSettingsObserver() {
+  content::WebContents* active_wc =
+      observed_model_ ? observed_model_->GetActiveWebContents() : nullptr;
+  Profile* profile =
+      active_wc ? Profile::FromBrowserContext(active_wc->GetBrowserContext())
+                : nullptr;
+  HostContentSettingsMap* map =
+      profile ? HostContentSettingsMapFactory::GetForProfile(profile) : nullptr;
+  if (active_content_settings_observer_ &&
+      active_content_settings_observer_->map() == map) {
+    return;
+  }
+  active_content_settings_observer_.reset();
+  if (map) {
+    active_content_settings_observer_ =
+        std::make_unique<ActiveContentSettingsObserver>(map, this);
+  }
+}
+
 void ZanInvarSidebar::RebindActiveZoomObserver() {
   content::WebContents* active_wc =
       observed_model_ ? observed_model_->GetActiveWebContents() : nullptr;
@@ -2484,11 +2549,13 @@ void ZanInvarSidebar::OnTabStripModelChanged(
       favicon_pushed = true;
     }
     RebindActiveSecurityObserver();
+    RebindActiveContentSettingsObserver();
     RebindActiveZoomObserver();
   }
   if (selection.active_tab_changed()) {
     ZanInvarLoader::Get()->MarkAction(1);
     RebindActiveSecurityObserver();
+    RebindActiveContentSettingsObserver();
     RebindActiveZoomObserver();
   }
   if (selection.active_tab_changed() && selection.new_contents) {
@@ -2637,6 +2704,7 @@ void ZanInvarSidebar::OnTabStripModelDestroyed(TabStripModel* tab_strip_model) {
   ClearPendingArchivesForModel(tab_strip_model);
   if (observed_model_ == tab_strip_model) {
     active_zoom_observer_.reset();
+    active_content_settings_observer_.reset();
     active_security_observer_.reset();
     observed_model_->RemoveObserver(this);
     observed_model_ = nullptr;
@@ -2644,6 +2712,7 @@ void ZanInvarSidebar::OnTabStripModelDestroyed(TabStripModel* tab_strip_model) {
 }
 
 void ZanInvarSidebar::OnProfileManagerDestroying() {
+  active_content_settings_observer_.reset();
   profile_storage_observation_.Reset();
   profile_manager_observation_.Reset();
 }
@@ -3140,6 +3209,66 @@ void ZanInvarSidebar::HandleInvokeJson(uint64_t req_id,
     const bool executed = chrome::ExecuteCommand(active_browser, cmd_id);
     if (self) {
       self->Reply(reply_surface_id, req_id, executed, base::Value(executed));
+    }
+    return;
+  }
+
+  if (method == "setSitePermission") {
+    content::WebContents* active_wc =
+        model ? model->GetActiveWebContents() : nullptr;
+    if (!active_wc || IsEmptyPlaceholderTab(active_wc)) {
+      Reply(reply_surface_id, req_id, false, base::Value("no_active_tab"));
+      return;
+    }
+    const std::string* key_str = params.FindString("key");
+    const std::string* state_str = params.FindString("state");
+    const std::optional<SitePermissionKey> key =
+        key_str ? ParseSitePermissionKey(*key_str) : std::nullopt;
+    const std::optional<SitePermissionSetting> setting =
+        state_str ? ParsePermissionSetting(*state_str) : std::nullopt;
+    if (!key.has_value() || !setting.has_value()) {
+      Reply(reply_surface_id, req_id, false,
+            base::Value("invalid_site_permission"));
+      return;
+    }
+    base::WeakPtr<ZanInvarSidebar> self = weak_factory_.GetWeakPtr();
+    const bool ok = SetSitePermission(active_wc, *key, *setting);
+    if (self) {
+      if (ok) {
+        self->PushSnapshot();
+      }
+      self->Reply(reply_surface_id, req_id, ok, base::Value(ok));
+    }
+    return;
+  }
+
+  if (method == "triggerPwaAction") {
+    content::WebContents* active_wc =
+        model ? model->GetActiveWebContents() : nullptr;
+    if (!active_wc || IsEmptyPlaceholderTab(active_wc)) {
+      Reply(reply_surface_id, req_id, false, base::Value("no_active_tab"));
+      return;
+    }
+    const std::string* action_str = params.FindString("action");
+    const std::optional<SitePwaAction> action =
+        action_str ? ParseSitePwaAction(*action_str) : std::nullopt;
+    if (!action.has_value()) {
+      Reply(reply_surface_id, req_id, false, base::Value("invalid_pwa_action"));
+      return;
+    }
+    const SitePwaInfo pwa = GetSitePwaState(active_wc);
+    if (!CanTriggerSitePwaAction(pwa.state, *action)) {
+      Reply(reply_surface_id, req_id, false,
+            base::Value("pwa_action_unavailable"));
+      return;
+    }
+    base::WeakPtr<ZanInvarSidebar> self = weak_factory_.GetWeakPtr();
+    const bool ok = TriggerPwaAction(active_browser, *action);
+    if (self) {
+      if (ok) {
+        self->ScheduleCoalescedSnapshot();
+      }
+      self->Reply(reply_surface_id, req_id, ok, base::Value(ok));
     }
     return;
   }
@@ -4882,6 +5011,9 @@ base::DictValue ZanInvarSidebar::BuildSnapshot() const {
   bool split_active = false;
   std::string active_url;
   std::string active_security_level;
+  base::ListValue active_site_permissions;
+  std::string active_pwa_state = "none";
+  std::string active_pwa_name;
 
   if (BrowserWindowInterface* active_browser = GetActiveBrowser()) {
     if (TabStripModel* model = active_browser->GetTabStripModel()) {
@@ -4937,6 +5069,10 @@ base::DictValue ZanInvarSidebar::BuildSnapshot() const {
           if (const std::string* lvl = sec.FindString("securityLevel")) {
             active_security_level = *lvl;
           }
+          active_site_permissions = GetSitePermissions(wc);
+          const SitePwaInfo pwa = GetSitePwaState(wc);
+          active_pwa_state = std::string(SitePwaStateToString(pwa.state));
+          active_pwa_name = pwa.name;
         }
         tabs.Append(std::move(entry));
       }
@@ -4946,6 +5082,9 @@ base::DictValue ZanInvarSidebar::BuildSnapshot() const {
   snap.Set("activeTabId", active_tab_id);
   snap.Set("activeUrl", active_url);
   snap.Set("activeSecurityLevel", active_security_level);
+  snap.Set("activeSitePermissions", std::move(active_site_permissions));
+  snap.Set("activePwaState", active_pwa_state);
+  snap.Set("activePwaName", active_pwa_name);
   snap.Set("splitActive", split_active);
   snap.Set("canGoBack", can_go_back);
   snap.Set("canGoForward", can_go_forward);

@@ -74,6 +74,7 @@ source_set("zan_hooks") {
     "zan_empty_tab_policy.h",
     "zan_hooks.h",
     "zan_pinned_tab_policy.h",
+    "zan_site_controls_policy.h",
     "zan_win_layout_policy.h",
   ]
   sources = [
@@ -268,12 +269,14 @@ source_set("zan") {
     "//chrome/browser/ui/views/frame:shadow",
     "//chrome/browser/ui/views/page_info",
     "//chrome/browser/ui/views/toolbar",
+    "//chrome/browser/web_applications",
     "//chrome/common",
     "//chrome/common:constants",
     "//chrome/common:version_header",
     "//components/blocked_content",
     "//components/bookmarks/browser",
     "//components/bookmarks/common",
+    "//components/content_settings/browser",
     "//components/content_settings/core/browser",
     "//components/content_settings/core/common",
     "//components/crash/core/app",

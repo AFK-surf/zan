@@ -155,6 +155,14 @@ base::DictValue GetSiteSecurityInfo(content::WebContents*) {
   d.Set("securityLevel", "secure");
   return d;
 }
+enum class SitePwaState { kNone, kInstallable, kInstalled };
+struct SitePwaInfo {
+  SitePwaState state = SitePwaState::kNone;
+  std::string name;
+};
+std::string_view SitePwaStateToString(SitePwaState) { return "none"; }
+base::ListValue GetSitePermissions(content::WebContents*) { return {}; }
+SitePwaInfo GetSitePwaState(content::WebContents*) { return {}; }
 
 struct Placement {
   std::string space_id;
@@ -178,6 +186,9 @@ int main() {
   bool split_active = false;
   std::string active_url;
   std::string active_security_level;
+  base::ListValue active_site_permissions;
+  std::string active_pwa_state;
+  std::string active_pwa_name;
   std::string active_profile_id = "Default";
   std::string active_space_id_ = "sp-work";
   std::map<std::string, std::map<int, Placement>> tab_placements_by_profile_;
@@ -191,6 +202,9 @@ int main() {
   (void)can_go_forward;
   (void)active_url;
   (void)active_security_level;
+  (void)active_site_permissions;
+  (void)active_pwa_state;
+  (void)active_pwa_name;
 
   // Non-split tab: inSplit=false and splitId omitted.
   assert(tabs.items[0].FindInt("id") == 100);

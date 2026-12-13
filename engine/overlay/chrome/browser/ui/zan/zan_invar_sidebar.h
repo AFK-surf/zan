@@ -283,6 +283,7 @@ class ZanInvarSidebar : public TabStripModelObserver,
   void ClearPendingArchivesForModel(TabStripModel* tab_strip_model);
   void OnClearTodayTabSettled(uint64_t batch_id, bool closed);
   void RebindActiveSecurityObserver();
+  void RebindActiveContentSettingsObserver();
   void RebindActiveZoomObserver();
   void OnActiveTabZoomChanged(content::WebContents* wc,
                               double old_zoom_level,
@@ -394,6 +395,7 @@ class ZanInvarSidebar : public TabStripModelObserver,
   class PendingArchiveObserver;
   class PendingModelObserver;
   class ActiveSecurityObserver;
+  class ActiveContentSettingsObserver;
   class ActiveZoomObserver;
 
   struct TabPlacement {
@@ -442,6 +444,8 @@ class ZanInvarSidebar : public TabStripModelObserver,
   base::flat_map<std::string, base::flat_map<int, TabPlacement>>
       tab_placements_by_profile_;
   std::unique_ptr<ActiveSecurityObserver> active_security_observer_;
+  std::unique_ptr<ActiveContentSettingsObserver>
+      active_content_settings_observer_;
   std::unique_ptr<ActiveZoomObserver> active_zoom_observer_;
   std::set<std::string> restoring_archive_ids_;
   std::set<std::string> requested_favicon_hosts_;
