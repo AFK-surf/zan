@@ -5,6 +5,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -475,6 +476,204 @@ inline double EstimatePageMenuWidth(size_t max_label_chars,
   }
   w = std::max(kPageMenuMinW, std::min(w, kPageMenuMaxW));
   return w + 2.0 * kPageMenuShadowPad;
+}
+
+// --- Level 0 warm-hidden slot & synchronous present policy -----------------
+
+inline constexpr int kPageMenuWarmReclaimSeconds = 30;
+inline constexpr int64_t kPageMenuWarmReclaimMs =
+    static_cast<int64_t>(kPageMenuWarmReclaimSeconds) * 1000;
+
+enum class PageMenuWarmAcquireResult {
+  kMiss,
+  kReuseSameParent,
+  kEvictDifferentParentAndMiss,
+};
+
+enum class PageMenuWarmParkResult {
+  kParked,
+  kReplacedAndParked,
+  kRejectedDestroy,
+};
+
+// Pure state machine for the single-slot parent-bound warm pool of Level 0
+// context menu surfaces (max 1 hidden surface process-wide).
+class PageMenuWarmPoolState {
+ public:
+  bool has_slot() const { return slot_id_ != 0; }
+  uint64_t slot_id() const { return slot_id_; }
+  uintptr_t parent_key() const { return parent_key_; }
+  int64_t parked_at_ms() const { return parked_at_ms_; }
+
+  PageMenuWarmAcquireResult TryAcquire(uintptr_t parent_key,
+                                       bool parent_alive,
+                                       uint64_t* slot_out = nullptr) {
+    if (slot_out) {
+      *slot_out = 0;
+    }
+    if (!has_slot()) {
+      return PageMenuWarmAcquireResult::kMiss;
+    }
+    if (!parent_alive || parent_key == 0) {
+      return PageMenuWarmAcquireResult::kMiss;
+    }
+    const uint64_t id = slot_id_;
+    const bool same_parent = parent_key_ == parent_key;
+    Clear();
+    if (slot_out) {
+      *slot_out = id;
+    }
+    return same_parent
+               ? PageMenuWarmAcquireResult::kReuseSameParent
+               : PageMenuWarmAcquireResult::kEvictDifferentParentAndMiss;
+  }
+
+  PageMenuWarmParkResult TryPark(uint64_t slot_id,
+                                 uintptr_t parent_key,
+                                 bool parent_alive,
+                                 bool teardown_now,
+                                 bool surface_healthy,
+                                 int64_t now_ms,
+                                 uint64_t* evicted_slot_out = nullptr) {
+    if (evicted_slot_out) {
+      *evicted_slot_out = 0;
+    }
+    if (teardown_now || !parent_alive || parent_key == 0 || slot_id == 0 ||
+        !surface_healthy) {
+      return PageMenuWarmParkResult::kRejectedDestroy;
+    }
+    const bool had_old = has_slot();
+    if (had_old && evicted_slot_out) {
+      *evicted_slot_out = slot_id_;
+    }
+    slot_id_ = slot_id;
+    parent_key_ = parent_key;
+    parked_at_ms_ = now_ms;
+    return had_old ? PageMenuWarmParkResult::kReplacedAndParked
+                   : PageMenuWarmParkResult::kParked;
+  }
+
+  bool OnParentDestroyed(uintptr_t parent_key,
+                         uint64_t* evicted_slot_out = nullptr) {
+    if (evicted_slot_out) {
+      *evicted_slot_out = 0;
+    }
+    if (!has_slot() || parent_key == 0 || parent_key_ != parent_key) {
+      return false;
+    }
+    if (evicted_slot_out) {
+      *evicted_slot_out = slot_id_;
+    }
+    Clear();
+    return true;
+  }
+
+  bool OnReclaimTimer(int64_t now_ms,
+                      int64_t reclaim_delay_ms = kPageMenuWarmReclaimMs,
+                      uint64_t* evicted_slot_out = nullptr) {
+    if (evicted_slot_out) {
+      *evicted_slot_out = 0;
+    }
+    if (!has_slot() || now_ms - parked_at_ms_ < reclaim_delay_ms) {
+      return false;
+    }
+    if (evicted_slot_out) {
+      *evicted_slot_out = slot_id_;
+    }
+    Clear();
+    return true;
+  }
+
+  bool ReclaimOne(uint64_t* evicted_slot_out = nullptr) {
+    if (evicted_slot_out) {
+      *evicted_slot_out = 0;
+    }
+    if (!has_slot()) {
+      return false;
+    }
+    if (evicted_slot_out) {
+      *evicted_slot_out = slot_id_;
+    }
+    Clear();
+    return true;
+  }
+
+ private:
+  void Clear() {
+    slot_id_ = 0;
+    parent_key_ = 0;
+    parked_at_ms_ = 0;
+  }
+
+  uint64_t slot_id_ = 0;
+  uintptr_t parent_key_ = 0;
+  int64_t parked_at_ms_ = 0;
+};
+
+// Stale invokes from a closed or parked surface are silently dropped.
+inline bool PageMenuShouldDispatchInvoke(bool has_active_owner,
+                                         bool owner_open) {
+  return has_active_owner && owner_open;
+}
+
+struct PageMenuPresentInput {
+  bool loader_ready = false;
+  bool has_present_now = false;
+  int32_t surface_id = -1;
+  bool in_present_now = false;
+  bool widget_open = false;
+  bool bounds_changed = true;
+};
+
+enum class PageMenuPresentDecision {
+  kPresentNow,
+  kDeferAfterPresentNow,
+  kFallbackKick,
+  kSkip,
+};
+
+inline PageMenuPresentDecision DecidePageMenuPresent(
+    const PageMenuPresentInput& in) {
+  if (!in.widget_open || !in.bounds_changed) {
+    return PageMenuPresentDecision::kSkip;
+  }
+  if (in.in_present_now) {
+    return PageMenuPresentDecision::kDeferAfterPresentNow;
+  }
+  if (!in.loader_ready || !in.has_present_now || in.surface_id <= 0) {
+    return PageMenuPresentDecision::kFallbackKick;
+  }
+  return PageMenuPresentDecision::kPresentNow;
+}
+
+// Fail-open: whenever synchronous present_now is unavailable or returns 0,
+// fall back to kicking the VSync pump so the menu never stalls invisible.
+inline bool PageMenuNeedsKickAfterPresent(PageMenuPresentDecision decision,
+                                          bool present_succeeded) {
+  return decision == PageMenuPresentDecision::kFallbackKick ||
+         (decision == PageMenuPresentDecision::kPresentNow &&
+          !present_succeeded);
+}
+
+// When a synchronous pageMenuMeasured during the first present_now() resized
+// the window, the final present status is solely the second present_now()'s
+// outcome: if the second present fails, we must fail-open to KickAll() rather
+// than trusting the stale first frame.
+inline bool PageMenuPresentedAfterMeasure(bool first_presented,
+                                          bool needs_second,
+                                          bool second_presented) {
+  return needs_second ? second_presented : first_presented;
+}
+
+// Monotonically increasing positive epoch shared across menu instances so a
+// reused warm surface never collides with a previous menu's epoch.
+inline int NextPageMenuEpoch(int& counter) {
+  if (counter <= 0 || counter == std::numeric_limits<int>::max()) {
+    counter = 1;
+  } else {
+    ++counter;
+  }
+  return counter;
 }
 
 }  // namespace zan

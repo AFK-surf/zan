@@ -275,6 +275,70 @@ int main() {
           "second menu teardown unhooks cleanly");
   }
 
+  // Consecutive right-click warm-slot handoff: Menu 1 outside right-click
+  // cancels and parks Level 0 (clearing its invoke owner so stale callbacks
+  // drop silently), then Menu 2 immediately reuses the parked slot and takes
+  // over input hooks with zero UAF or hook clobber.
+  {
+    PageMenuWarmPoolState warm;
+    ZanContextMenuWidget m1, m2;
+    m1.outside = true;
+    m2.outside = false;
+    auto ow1 = std::make_shared<ZanContextMenuWidget*>(&m1);
+    auto ow2 = std::make_shared<ZanContextMenuWidget*>(&m2);
+    base::WeakPtr<ZanContextMenuWidget> slot_owner(ow1);
+    const uintptr_t parent_key = 0xCAFE;
+    const uint64_t slot_id = 42;
+    int process_epoch = 0;
+    const int epoch1 = NextPageMenuEpoch(process_epoch);
+
+    start_watching(ow1);
+    Check(MenuMouseHook(HC_ACTION, WM_RBUTTONDOWN, 0) == 0 && h.cancel_posted,
+          "menu 1 right-click outside passes through for warm handoff");
+    RunTasks();
+    Check(m1.cancels == 1 && !m1.open, "menu 1 cancelled");
+    // Menu 1 parks Level 0 and clears slot_owner before Menu 2 opens.
+    stop_watching(&m1);
+    slot_owner = nullptr;
+    Check(!PageMenuShouldDispatchInvoke(slot_owner.get() != nullptr,
+                                        m1.IsOpen()),
+          "stale invoke after menu 1 close/park is silently dropped");
+    Check(warm.TryPark(slot_id, parent_key, true, false, true, 100) ==
+              PageMenuWarmParkResult::kParked,
+          "menu 1 parks Level 0 into warm pool");
+    // Destroy Menu 1's WeakPtr owner to confirm zero dangling reference.
+    ow1.reset();
+    // Menu 2 opens immediately at the new right-click point and reuses slot 42.
+    uint64_t reused = 0;
+    Check(warm.TryAcquire(parent_key, true, &reused) ==
+                  PageMenuWarmAcquireResult::kReuseSameParent &&
+              reused == slot_id,
+          "menu 2 immediately reuses menu 1's warm Level 0 slot");
+    const int epoch2 = NextPageMenuEpoch(process_epoch);
+    Check(epoch2 > epoch1,
+          "menu 2 gets strictly newer monotonic epoch on reused slot");
+    slot_owner = base::WeakPtr<ZanContextMenuWidget>(ow2);
+    start_watching(ow2);
+    Check(PageMenuShouldDispatchInvoke(slot_owner.get() != nullptr,
+                                       m2.IsOpen()),
+          "menu 2 owns reused slot and receives invokes");
+    Check(MenuKeyboardHook(HC_ACTION, VK_DOWN, Down()) == 1,
+          "menu 2 receives keys on reused slot");
+    RunTasks();
+    Check(m2.keys.size() == 1 && m2.keys[0].first == PageMenuKey::kDown,
+          "menu 2 handled Down");
+    stop_watching(&m2);
+    // Unhealthy surface on non-teardown close is rejected by warm pool so the
+    // caller retires it asynchronously instead of detaching inside invoke.
+    Check(warm.TryPark(slot_id, parent_key, true, /*teardown_now=*/false,
+                       /*surface_healthy=*/false, 200) ==
+              PageMenuWarmParkResult::kRejectedDestroy &&
+              !warm.has_slot(),
+          "unhealthy surface rejected from warm pool for deferred retire");
+    Check(h.keyboard == nullptr && h.mouse == nullptr,
+          "menu 2 unhooks cleanly");
+  }
+
   std::printf("CONTEXT_MENU_HOOKS_OK: %d checks\n", g_checks);
   return 0;
 }

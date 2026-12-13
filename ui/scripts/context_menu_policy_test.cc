@@ -377,6 +377,181 @@ void TestNextRowBounds() {
   Check(zan::PageMenuNextRow(node, INT_MAX, -1) == 2, "from INT_MAX up");
 }
 
+void TestWarmPoolStateMachine() {
+  using Acq = zan::PageMenuWarmAcquireResult;
+  using Park = zan::PageMenuWarmParkResult;
+
+  zan::PageMenuWarmPoolState pool;
+  uint64_t slot = 999;
+  Check(!pool.has_slot(), "pool starts empty");
+  Check(pool.TryAcquire(0x1000, true, &slot) == Acq::kMiss && slot == 0,
+        "empty pool misses");
+
+  // Park on normal close and immediately reuse on consecutive right-click.
+  uint64_t evicted = 999;
+  Check(pool.TryPark(101, 0x1000, /*parent_alive=*/true,
+                     /*teardown_now=*/false, /*surface_healthy=*/true,
+                     /*now_ms=*/1000, &evicted) == Park::kParked &&
+            evicted == 0 && pool.has_slot() && pool.slot_id() == 101,
+        "normal close parks Level 0");
+  Check(pool.TryAcquire(0x1000, /*parent_alive=*/true, &slot) ==
+                Acq::kReuseSameParent &&
+            slot == 101 && !pool.has_slot(),
+        "consecutive right-click on same parent reuses warm slot immediately");
+
+  // Different parent evicts the cached slot and misses (single-slot cap <= 1).
+  Check(pool.TryPark(101, 0x1000, true, false, true, 2000, &evicted) ==
+            Park::kParked,
+        "re-park on parent 0x1000");
+  Check(pool.TryAcquire(0x2000, true, &slot) ==
+                Acq::kEvictDifferentParentAndMiss &&
+            slot == 101 && !pool.has_slot(),
+        "different parent evicts old slot and misses");
+
+  // Re-entrant / interleaved close: parking a second slot replaces and evicts
+  // the first so process-wide warm count never exceeds 1.
+  Check(pool.TryPark(101, 0x1000, true, false, true, 3000, &evicted) ==
+            Park::kParked,
+        "menu 1 parks slot 101");
+  Check(pool.TryPark(202, 0x1000, true, false, true, 3050, &evicted) ==
+                Park::kReplacedAndParked &&
+            evicted == 101 && pool.slot_id() == 202,
+        "menu 2 parking replaces slot 101 without leaking");
+
+  // teardown_now, dead parent, or unhealthy surface never park.
+  Check(pool.TryPark(303, 0x1000, true, /*teardown_now=*/true, true, 3100,
+                     &evicted) == Park::kRejectedDestroy &&
+            pool.slot_id() == 202,
+        "teardown_now never parks");
+  Check(pool.TryPark(303, 0x1000, /*parent_alive=*/false, false, true, 3100,
+                     &evicted) == Park::kRejectedDestroy,
+        "dead parent never parks");
+  Check(pool.TryPark(303, 0x1000, true, false, /*surface_healthy=*/false, 3100,
+                     &evicted) == Park::kRejectedDestroy,
+        "unhealthy surface never parks");
+
+  // Parent destruction evicts only matching parent.
+  Check(!pool.OnParentDestroyed(0x9999, &evicted) && pool.has_slot(),
+        "unrelated parent destruction keeps slot");
+  Check(pool.OnParentDestroyed(0x1000, &evicted) && evicted == 202 &&
+            !pool.has_slot(),
+        "matching parent destruction immediately clears slot");
+
+  // 30s reclaim timer.
+  Check(pool.TryPark(404, 0x1000, true, false, true, 5000, &evicted) ==
+            Park::kParked,
+        "park slot 404 at t=5000ms");
+  Check(!pool.OnReclaimTimer(5000 + zan::kPageMenuWarmReclaimMs - 1,
+                             zan::kPageMenuWarmReclaimMs, &evicted) &&
+            pool.has_slot(),
+        "slot survives at 29.999s");
+  Check(pool.OnReclaimTimer(5000 + zan::kPageMenuWarmReclaimMs,
+                            zan::kPageMenuWarmReclaimMs, &evicted) &&
+            evicted == 404 && !pool.has_slot(),
+        "slot reclaims at 30s");
+
+  // External surface-pool pressure ReclaimOne().
+  Check(!pool.ReclaimOne(&evicted), "ReclaimOne on empty pool returns false");
+  Check(pool.TryPark(505, 0x1000, true, false, true, 9000, &evicted) ==
+            Park::kParked,
+        "park slot 505");
+  Check(pool.ReclaimOne(&evicted) && evicted == 505 && !pool.has_slot(),
+        "ReclaimOne destroys warm slot under pressure");
+}
+
+void TestPresentNowAndStaleInvoke() {
+  using Dec = zan::PageMenuPresentDecision;
+
+  // Stale callback safety after close/park (owner cleared -> zero UAF).
+  Check(!zan::PageMenuShouldDispatchInvoke(/*has_active_owner=*/false,
+                                           /*owner_open=*/true),
+        "cleared slot owner drops stale invoke");
+  Check(!zan::PageMenuShouldDispatchInvoke(/*has_active_owner=*/true,
+                                           /*owner_open=*/false),
+        "closed menu drops stale invoke");
+  Check(zan::PageMenuShouldDispatchInvoke(/*has_active_owner=*/true,
+                                          /*owner_open=*/true),
+        "active open owner dispatches invoke");
+
+  // Synchronous present_now decisions & fail-open fallback.
+  zan::PageMenuPresentInput in;
+  in.loader_ready = true;
+  in.has_present_now = true;
+  in.surface_id = 7;
+  in.in_present_now = false;
+  in.widget_open = true;
+  in.bounds_changed = true;
+  Check(zan::DecidePageMenuPresent(in) == Dec::kPresentNow,
+        "ready surface uses synchronous present_now");
+  Check(!zan::PageMenuNeedsKickAfterPresent(Dec::kPresentNow, true),
+        "successful present_now needs no VSync kick");
+  Check(zan::PageMenuNeedsKickAfterPresent(Dec::kPresentNow, false),
+        "present_now returning 0 fails open to KickAll");
+
+  // Reentrancy guard inside present_now defers instead of re-entering.
+  in.in_present_now = true;
+  Check(zan::DecidePageMenuPresent(in) == Dec::kDeferAfterPresentNow,
+        "reentrant pageMenuMeasured during present_now defers");
+  Check(!zan::PageMenuNeedsKickAfterPresent(Dec::kDeferAfterPresentNow, false),
+        "deferred measure lets outer Show handle present/kick");
+  in.in_present_now = false;
+
+  // Missing present_now symbol or invalid surface falls back to KickAll.
+  in.has_present_now = false;
+  Check(zan::DecidePageMenuPresent(in) == Dec::kFallbackKick,
+        "missing present_now falls back to KickAll");
+  Check(zan::PageMenuNeedsKickAfterPresent(Dec::kFallbackKick, false),
+        "fallback decision triggers KickAll");
+  in.has_present_now = true;
+  in.surface_id = 0;
+  Check(zan::DecidePageMenuPresent(in) == Dec::kFallbackKick,
+        "non-positive surface_id falls back to KickAll");
+
+  // Closed menu or unchanged bounds skips present_now.
+  in.surface_id = 7;
+  in.bounds_changed = false;
+  Check(zan::DecidePageMenuPresent(in) == Dec::kSkip,
+        "unchanged bounds skips present_now");
+  in.bounds_changed = true;
+  in.widget_open = false;
+  Check(zan::DecidePageMenuPresent(in) == Dec::kSkip,
+        "closed menu skips present_now");
+
+  // Second present_now after synchronous pageMenuMeasured must fail open to
+  // KickAll() if the second present fails, even if the first succeeded.
+  Check(!zan::PageMenuPresentedAfterMeasure(/*first_presented=*/true,
+                                            /*needs_second=*/true,
+                                            /*second_presented=*/false),
+        "failed second present_now after measure fails open to KickAll");
+  Check(zan::PageMenuPresentedAfterMeasure(/*first_presented=*/true,
+                                           /*needs_second=*/true,
+                                           /*second_presented=*/true),
+        "succeeded second present_now needs no KickAll");
+  Check(zan::PageMenuPresentedAfterMeasure(/*first_presented=*/true,
+                                           /*needs_second=*/false,
+                                           /*second_presented=*/false),
+        "no second present needed preserves first success");
+  Check(!zan::PageMenuPresentedAfterMeasure(/*first_presented=*/false,
+                                            /*needs_second=*/false,
+                                            /*second_presented=*/false),
+        "no second present needed preserves first failure");
+
+  // Process-wide monotonic epoch prevents cross-menu epoch collisions on warm
+  // surface reuse and wraps safely from INT_MAX back to 1.
+  int epoch_counter = 0;
+  const int e1 = zan::NextPageMenuEpoch(epoch_counter);
+  const int e2 = zan::NextPageMenuEpoch(epoch_counter);
+  const int e3 = zan::NextPageMenuEpoch(epoch_counter);
+  Check(e1 == 1 && e2 == 2 && e3 == 3,
+        "monotonic epoch increments across menus");
+  int max_counter = INT_MAX;
+  Check(zan::NextPageMenuEpoch(max_counter) == 1 && max_counter == 1,
+        "epoch wraps safely from INT_MAX to 1");
+  int neg_counter = -5;
+  Check(zan::NextPageMenuEpoch(neg_counter) == 1 && neg_counter == 1,
+        "non-positive epoch counter resets to 1");
+}
+
 int main() {
   TestNextRowBounds();
   TestItemTypes();
@@ -388,6 +563,8 @@ int main() {
   TestDeferredActivationAndHooks();
   TestCardHitTest();
   TestEstimates();
+  TestWarmPoolStateMachine();
+  TestPresentNowAndStaleInvoke();
   std::printf("CONTEXT_MENU_POLICY_OK: %d checks\n", g_checks);
   return 0;
 }
