@@ -11,17 +11,12 @@
      so active M159 locks (`keep_current_state_lock_count_ > 0`) prevent collapse
      and keep the exit poll running until unlocked.
 """
-import os
 import pathlib
-import subprocess
-import sys
 import tempfile
 
+from cpp_host_harness import REPO_ROOT as ROOT, compile_and_run
 from patch_sources import patch_source
 
-ROOT = pathlib.Path(__file__).resolve().parents[2]
-CXX = os.environ.get("CXX", "clang++")
-EXE_EXT = ".exe" if os.name == "nt" else ""
 VTS = "chrome/browser/ui/views/frame/vertical_tab_strip_region_view.cc"
 LAYOUT = "chrome/browser/ui/views/frame/layout/browser_view_tabbed_layout_impl.cc"
 BROWSER_VIEW = "chrome/browser/ui/views/frame/browser_view.cc"
@@ -571,7 +566,7 @@ HARNESS = HARNESS.replace("ELIGIBILITY", "template<class StateT>\n" +
 
 
 
-def run_flyout_region_probe(td: pathlib.Path, sanitize: list[str]) -> None:
+def run_flyout_region_probe(td: pathlib.Path) -> None:
     """Compile and execute production `SyncChildFlyoutRegion` from `zan_invar_view_win.cc`
     against a Win32 GDI mock verifying:
       1) Asymmetric top/bottom trailing radii (LTR & RTL) produce distinct top/bottom
@@ -745,17 +740,10 @@ int main() {
   return 0;
 }
 '''
-    src = td / "flyout_region_probe.cc"
-    exe = td / f"flyout_region_probe{EXE_EXT}"
-    src.write_text(probe, encoding="utf-8")
-    subprocess.run(
-        [CXX, "-std=c++20", "-Wall", "-Wextra", "-Werror", *sanitize, str(src), "-o", str(exe)],
-        check=True,
-    )
-    subprocess.run([str(exe)], check=True)
+    compile_and_run(probe, "flyout_region_probe", tmp_dir=td, include_overlay=False)
 
 
-def run_sidebar_attach_fallback_probe(td: pathlib.Path, sanitize: list[str]) -> None:
+def run_sidebar_attach_fallback_probe(td: pathlib.Path) -> None:
     """Compile production `ZanInvarSidebar::Init`'s attach step from `zan_invar_sidebar.cc` against a mock loader:
       1) a DLL with both composited exports attaches transparent once;
       2) a transparent attach that fails falls back to main's opaque attach (clear_bg 0) before any overlay or toast
@@ -862,17 +850,10 @@ int main() {
   return 0;
 }
 '''
-    src_path = td / "sidebar_attach_fallback_probe.cc"
-    exe = td / f"sidebar_attach_fallback_probe{EXE_EXT}"
-    src_path.write_text(probe, encoding="utf-8")
-    subprocess.run(
-        [CXX, "-std=c++20", "-Wall", "-Wextra", "-Werror", *sanitize, str(src_path), "-o", str(exe)],
-        check=True,
-    )
-    subprocess.run([str(exe)], check=True)
+    compile_and_run(probe, "sidebar_attach_fallback_probe", tmp_dir=td, include_overlay=False)
 
 
-def run_post_layout_radii_timing_probe(td: pathlib.Path, sanitize: list[str]) -> None:
+def run_post_layout_radii_timing_probe(td: pathlib.Path) -> None:
     """Verify:
       1) BrowserView post-LayoutSuperclass sync gives the child HWND this exact
          frame's background radii across consecutive frames (12/6 -> 12/12 DIP)
@@ -1240,17 +1221,10 @@ int main() {
   return 0;
 }
 '''
-    src = td / "post_layout_radii_probe.cc"
-    exe = td / f"post_layout_radii_probe{EXE_EXT}"
-    src.write_text(probe, encoding="utf-8")
-    subprocess.run(
-        [CXX, "-std=c++20", "-Wall", "-Wextra", "-Werror", *sanitize, "-I", str(ROOT / "engine/overlay"), str(src), "-o", str(exe)],
-        check=True,
-    )
-    subprocess.run([str(exe)], check=True)
+    compile_and_run(probe, "post_layout_radii_probe", tmp_dir=td)
 
 
-def run_child_hwnd_serializer_probe(td: pathlib.Path, sanitize: list[str]) -> None:
+def run_child_hwnd_serializer_probe(td: pathlib.Path) -> None:
     """Compile and execute production `SyncChildFlyoutRegion`, `PositionChildHwnd`,
     `NotifyMemberWindowRaisedPlatform`, and `DetachInvarNativeViewPlatform` from
     `zan_invar_view_win.cc` against a Win32 Mock host verifying all 7 re-entrancy cases:
@@ -1841,17 +1815,10 @@ int main() {
   return 0;
 }
 '''
-    src = td / "child_hwnd_serializer_probe.cc"
-    exe = td / f"child_hwnd_serializer_probe{EXE_EXT}"
-    src.write_text(probe, encoding="utf-8")
-    subprocess.run(
-        [CXX, "-std=c++20", "-Wall", "-Wextra", "-Werror", *sanitize, "-I", str(ROOT / "engine/overlay"), str(src), "-o", str(exe)],
-        check=True,
-    )
-    subprocess.run([str(exe)], check=True)
+    compile_and_run(probe, "child_hwnd_serializer_probe", tmp_dir=td)
 
 
-def run_input_subclass_probe(td: pathlib.Path, sanitize: list[str]) -> None:
+def run_input_subclass_probe(td: pathlib.Path) -> None:
     """Compile and execute production `ZanInvarShortcutSubclassProc` from
     `zan_invar_view_win.cc` verifying:
       1) Overlay (`forward_shortcuts=false`, `vsync_surface_key!=0`) kicks
@@ -2189,17 +2156,10 @@ void CheckEscapeCharacter(bool sidebar, bool expect_page) {
   }
 }
 """)
-    src = td / "input_subclass_probe.cc"
-    exe = td / f"input_subclass_probe{EXE_EXT}"
-    src.write_text(probe, encoding="utf-8")
-    subprocess.run(
-        [CXX, "-std=c++20", "-Wall", "-Wextra", "-Werror", *sanitize, "-I", str(ROOT / "engine/overlay"),
-         str(src), str(receipt_file), "-o", str(exe)], check=True,
-    )
-    subprocess.run([str(exe)], check=True)
+    compile_and_run(probe, "input_subclass_probe", tmp_dir=td, extra_sources=[receipt_file])
 
 
-def run_zen_curve_continuity_probe(td: pathlib.Path, sanitize: list[str]) -> None:
+def run_zen_curve_continuity_probe(td: pathlib.Path) -> None:
     """Directly compiles the production `ZanFlyoutCurveState` + `ComputeZanHoverWidthFactor`
     helpers extracted from `engine/patches/0004-sidebar-and-frame.patch` and verifies:
       1) Uninterrupted reveal hits Zen's ~1.0109 peak at t=0.73 and settles to 1.0;
@@ -2281,19 +2241,16 @@ int main() {
   return 0;
 }
 '''
-    src = td / "zen_curve_continuity_probe.cc"
-    exe = td / f"zen_curve_continuity_probe{EXE_EXT}"
-    src.write_text(probe, encoding="utf-8")
-    ver = subprocess.run([CXX, "--version"], capture_output=True, text=True).stdout.lower()
-    extra_warn = ["-Wunsafe-buffer-usage"] if "clang" in ver else []
-    subprocess.run(
-        [CXX, "-std=c++20", "-Wall", "-Wextra", *extra_warn, "-Werror", *sanitize, str(src), "-o", str(exe)],
-        check=True,
+    compile_and_run(
+        probe,
+        "zen_curve_continuity_probe",
+        tmp_dir=td,
+        include_overlay=False,
+        unsafe_buffer_usage=True,
     )
-    subprocess.run([str(exe)], check=True)
 
 
-def run_toggle_sidebar_probe(td: pathlib.Path, sanitize: list[str]) -> None:
+def run_toggle_sidebar_probe(td: pathlib.Path) -> None:
     """Replay the Win11 0.3.6 recording against production code extracted from
     `engine/patches/0004-sidebar-and-frame.patch`: the `RequestCollapse()` hook, the leading-edge reveal,
     the `Layout()` shell block (with the production helper methods) and the
@@ -3095,18 +3052,10 @@ int main() {
   return 0;
 }
 """
-    src = td / "toggle_sidebar_probe.cc"
-    exe = td / f"toggle_sidebar_probe{EXE_EXT}"
-    src.write_text(probe, encoding="utf-8")
-    subprocess.run(
-        [CXX, "-std=c++20", "-Wall", "-Wextra", "-Werror", *sanitize, "-DTEST_IS_MAC=0", "-I",
-         str(ROOT / "engine/overlay"), str(src), "-o", str(exe)],
-        check=True,
-    )
-    subprocess.run([str(exe)], check=True)
+    compile_and_run(probe, "toggle_sidebar_probe", tmp_dir=td, defines=["TEST_IS_MAC=0"])
 
 
-def run_flyout_present_now_probe(td: pathlib.Path, sanitize: list[str]) -> None:
+def run_flyout_present_now_probe(td: pathlib.Path) -> None:
     """Compile and execute production `QueryWinFlyoutPresentStatePlatform`,
     `PrepareHiddenFlyoutChildHwndPlatform`, `SyncInvarNativeViewBoundsPlatform`,
     `PositionChildHwnd` (`zan_invar_view_win.cc`) together with production
@@ -3751,53 +3700,29 @@ int main() {
   return 0;
 }
 '''
-    src = td / "flyout_present_now_probe.cc"
-    exe = td / f"flyout_present_now_probe{EXE_EXT}"
-    src.write_text(probe, encoding="utf-8")
-    subprocess.run(
-        [CXX, "-std=c++20", "-Wall", "-Wextra", "-Werror", *sanitize, "-I",
-         str(ROOT / "engine/overlay"), str(src), "-o", str(exe)],
-        check=True,
-    )
-    subprocess.run([str(exe)], check=True)
+    compile_and_run(probe, "flyout_present_now_probe", tmp_dir=td)
 
 
 def main() -> int:
     methods = extract_helper_methods()
-    sanitize = ["-fsanitize=address,undefined", "-fno-omit-frame-pointer"] if sys.platform in ("darwin", "linux") else []
+    probe_code = HARNESS.replace("METHODS", methods).replace("ZanVtsHelper::", "Harness::")
     with tempfile.TemporaryDirectory(prefix="zan_vts_hover_probe_") as td:
         td_path = pathlib.Path(td)
-        src = td_path / "probe.cc"
-        src.write_text(
-            HARNESS.replace("METHODS", methods).replace("ZanVtsHelper::", "Harness::"),
-            encoding="utf-8",
-        )
         for label, is_mac in [("mac_cocoa", 1), ("win_aura", 0)]:
-            exe = td_path / f"probe_{label}{EXE_EXT}"
-            cmd = [
-                CXX,
-                "-std=c++20",
-                "-Wall",
-                "-Wextra",
-                "-Werror",
-                *sanitize,
-                f"-DTEST_IS_MAC={is_mac}",
-                "-I",
-                str(ROOT / "engine/overlay"),
-                str(src),
-                "-o",
-                str(exe),
-            ]
-            subprocess.run(cmd, check=True)
-            subprocess.run([str(exe)], check=True)
-        run_flyout_region_probe(td_path, sanitize)
-        run_sidebar_attach_fallback_probe(td_path, sanitize)
-        run_post_layout_radii_timing_probe(td_path, sanitize)
-        run_child_hwnd_serializer_probe(td_path, sanitize)
-        run_input_subclass_probe(td_path, sanitize)
-        run_zen_curve_continuity_probe(td_path, sanitize)
-        run_toggle_sidebar_probe(td_path, sanitize)
-        run_flyout_present_now_probe(td_path, sanitize)
+            compile_and_run(
+                probe_code,
+                f"probe_{label}",
+                tmp_dir=td_path,
+                defines=[f"TEST_IS_MAC={is_mac}"],
+            )
+        run_flyout_region_probe(td_path)
+        run_sidebar_attach_fallback_probe(td_path)
+        run_post_layout_radii_timing_probe(td_path)
+        run_child_hwnd_serializer_probe(td_path)
+        run_input_subclass_probe(td_path)
+        run_zen_curve_continuity_probe(td_path)
+        run_toggle_sidebar_probe(td_path)
+        run_flyout_present_now_probe(td_path)
     print("VTS_HOVER_PROBE_TEST_PASS (mac_cocoa + win_aura, hover_off, drag_reject, lock_arbitration, asymmetric_flyout_rgn, sidebar_attach_fallback, post_layout_radii, child_hwnd_serializer, input_subclass, zen_curve_continuity, toggle_sidebar, flyout_present_now)")
     return 0
 

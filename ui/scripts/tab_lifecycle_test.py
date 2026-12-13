@@ -1,17 +1,10 @@
 #!/usr/bin/env python3
 """Run the native createTab dispatch against a recording tab strip."""
-from pathlib import Path
-import os
-import subprocess
-import sys
-import tempfile
+from cpp_host_harness import OVERLAY_DIR, ZAN_DIR, compile_and_run, extract_slice
 
-ROOT = Path(__file__).resolve().parents[2]
-SIDEBAR = ROOT / "engine/overlay/chrome/browser/ui/zan/zan_invar_sidebar.cc"
+SIDEBAR = ZAN_DIR / "zan_invar_sidebar.cc"
 source = SIDEBAR.read_text()
-begin = source.index('  if (method == "createTab") {')
-end = source.index('    Reply(', begin)
-dispatch = source[begin:end]
+dispatch = extract_slice(source, '  if (method == "createTab") {', '    Reply(')
 program = r"""
 #include <cassert>
 #include <string>
@@ -72,18 +65,18 @@ int main() {
   assert(shortcuts.size() == 1 && shortcuts[0] == "new_tab");
 }
 """
-with tempfile.TemporaryDirectory() as tmp:
-    src = Path(tmp, "tab_lifecycle.cc")
-    exe = Path(tmp, "tab_lifecycle.exe")
-    src.write_text(program)
-    compiler = os.environ.get("CXX", "clang++")
-    subprocess.run([compiler, "-std=c++20", str(src), "-o", str(exe)], check=True)
-    subprocess.run([str(exe)], check=True)
+compile_and_run(
+    program,
+    "tab_lifecycle",
+    include_overlay=False,
+    sanitize=False,
+    extra_flags=["-Wno-unused-const-variable"],
+)
 print("PASS: new-tab dispatch uses the target window's first non-pinned slot")
 
 # Compile the production window policy with tab handles, navigation state and
 # recorded close requests. The native model owns the post-removal index shift.
-tabs_dir = ROOT / "engine/overlay/chrome/browser/ui/tabs"
+tabs_dir = OVERLAY_DIR / "chrome/browser/ui/tabs"
 def without_local_includes(path):
     return "\n".join(line for line in path.read_text().splitlines()
                      if not line.startswith('#include "'))
@@ -380,15 +373,15 @@ int main() {
   assert(!zan::TabLifecycle::BackWithoutHistory(&child.wc,true).has_value());
 }
 """
-with tempfile.TemporaryDirectory() as tmp:
-    src = Path(tmp, "window_policy.cc")
-    exe = Path(tmp, "window_policy.exe")
-    src.write_text("#include <utility>\n" + preamble +
-                   without_local_includes(tabs_dir / "zan_tab_lifecycle.h") +
-                   model + without_local_includes(tabs_dir / "zan_tab_lifecycle.cc") + peek_source + cases)
-    flags = ["-std=c++20", "-Wall", "-Wextra", "-Werror"]
-    if sys.platform != "win32":
-        flags += ["-fsanitize=address,undefined"]
-    subprocess.run([compiler, *flags, str(src), "-o", str(exe)], check=True)
-    subprocess.run([str(exe)], check=True)
+compile_and_run(
+    "#include <utility>\n"
+    + preamble
+    + without_local_includes(tabs_dir / "zan_tab_lifecycle.h")
+    + model
+    + without_local_includes(tabs_dir / "zan_tab_lifecycle.cc")
+    + peek_source
+    + cases,
+    "window_policy",
+    include_overlay=False,
+)
 print("PASS: window-local link order, owner lifetime, MRU and recorded back-close calls")

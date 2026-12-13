@@ -19,25 +19,13 @@ and verifies:
      before `currently_showing_toast_id_ = params.toast_id;`.
 """
 
-import os
-from pathlib import Path
-import platform
-import subprocess
-import tempfile
+from cpp_host_harness import REPO_ROOT as ROOT, ZAN_DIR, compile_and_run, extract_slice
 
-ROOT = Path(__file__).resolve().parents[2]
-ZAN_DIR = ROOT / "engine/overlay/chrome/browser/ui/zan"
 HOOKS_CC = (ZAN_DIR / "zan_hooks.cc").read_text(encoding="utf-8")
 SHELL_VIEW_CC = (ZAN_DIR / "zan_shell_view.cc").read_text(encoding="utf-8")
 PATCH_TEXT = (ROOT / "engine/patches/0009-native-toast-routing.patch").read_text(
     encoding="utf-8"
 )
-
-
-def extract_slice(source: str, start: str, end: str) -> str:
-    idx = source.index(start)
-    end_idx = source.index(end, idx)
-    return source[idx:end_idx]
 
 
 def build_cpp_source() -> str:
@@ -303,25 +291,13 @@ def check_patch_structure() -> None:
 def main() -> None:
     check_shell_view_wiring()
     check_patch_structure()
-
-    cxx = os.environ.get("CXX", "clang++")
-    flags = [
-        cxx,
-        "-std=c++20",
-        "-Wall",
-        "-Wextra",
-        "-Werror",
-        "-Wunsafe-buffer-usage",
-    ]
-    if platform.system() in ("Darwin", "Linux"):
-        flags.extend(["-fsanitize=address,undefined", "-fno-omit-frame-pointer"])
-
-    with tempfile.TemporaryDirectory(prefix="zan-native-toast-test-") as work:
-        src = Path(work) / "native_toast_routing_test.cc"
-        exe = Path(work) / "native_toast_routing_test"
-        src.write_text(build_cpp_source(), encoding="utf-8")
-        subprocess.run([*flags, str(src), "-o", str(exe)], check=True)
-        subprocess.run([str(exe)], check=True)
+    compile_and_run(
+        build_cpp_source(),
+        "native_toast_routing_test",
+        prefix="zan-native-toast-test-",
+        include_overlay=False,
+        unsafe_buffer_usage=True,
+    )
 
 
 if __name__ == "__main__":

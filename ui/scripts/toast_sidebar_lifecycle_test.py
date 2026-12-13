@@ -20,21 +20,11 @@ Extracts REAL production methods from `zan_invar_sidebar.cc` (`PendingArchiveObs
      toast contracts.
 """
 
-from pathlib import Path
-from tempfile import TemporaryDirectory
-import os
-import platform
-import subprocess
 import sys
 
-ROOT = Path(__file__).resolve().parents[2]
-ZAN_DIR = ROOT / "engine/overlay/chrome/browser/ui/zan"
+from cpp_host_harness import ZAN_DIR, compile_and_run, extract_slice as take
+
 SIDEBAR_SRC = (ZAN_DIR / "zan_invar_sidebar.cc").read_text(encoding="utf-8")
-
-
-def take(source: str, start: str, end: str) -> str:
-    idx = source.index(start)
-    return source[idx : source.index(end, idx)]
 
 
 HARNESS_CODE = (
@@ -869,28 +859,11 @@ int main() {
 
 
 def main() -> int:
-    cxx = os.environ.get("CXX", "clang++")
-    with TemporaryDirectory(prefix="zan_toast_sidebar_lifecycle_") as td:
-        src = Path(td) / "toast_sidebar_lifecycle_test.cc"
-        exe = Path(td) / (
-            "toast_sidebar_lifecycle_test.exe"
-            if platform.system() == "Windows"
-            else "toast_sidebar_lifecycle_test"
-        )
-        src.write_text(HARNESS_CODE, encoding="utf-8")
-        cmd = [
-            cxx,
-            "-std=c++20",
-            "-Wall",
-            "-Wextra",
-            "-Werror",
-            f"-I{ROOT / 'engine/overlay'}",
-        ]
-        if platform.system() in ("Darwin", "Linux"):
-            cmd += ["-fsanitize=address,undefined", "-fno-omit-frame-pointer"]
-        cmd += [str(src), "-o", str(exe)]
-        subprocess.run(cmd, check=True)
-        subprocess.run([str(exe)], check=True)
+    compile_and_run(
+        HARNESS_CODE,
+        "toast_sidebar_lifecycle_test",
+        prefix="zan_toast_sidebar_lifecycle_",
+    )
     return 0
 
 

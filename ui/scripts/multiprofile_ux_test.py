@@ -31,26 +31,24 @@ under `-Wall -Wextra -Werror` (and ASan/UBSan on macOS/Linux):
 
 from pathlib import Path
 from tempfile import TemporaryDirectory
-import os
 import platform
-import subprocess
 import sys
 
+from cpp_host_harness import (
+    REPO_ROOT as ROOT,
+    ZAN_DIR,
+    compile_and_run,
+    cxx_compiler,
+    extract_slice as take,
+)
 from patch_sources import patch_source
 
-ROOT = Path(__file__).resolve().parents[2]
-ZAN_DIR = ROOT / "engine/overlay/chrome/browser/ui/zan"
 HOOKS_SRC = (ZAN_DIR / "zan_hooks.cc").read_text(encoding="utf-8")
 GROUP_SRC = (ZAN_DIR / "zan_window_group.cc").read_text(encoding="utf-8")
 GROUP_MAC_SRC = (ZAN_DIR / "zan_window_group_mac.mm").read_text(encoding="utf-8")
 OVERLAY_SRC = (ZAN_DIR / "zan_overlay_widget.cc").read_text(encoding="utf-8")
 SIDEBAR_SRC = (ZAN_DIR / "zan_invar_sidebar.cc").read_text(encoding="utf-8")
 SHELL_VIEW_SRC = (ZAN_DIR / "zan_shell_view.cc").read_text(encoding="utf-8")
-
-
-def take(source: str, start: str, end: str) -> str:
-    idx = source.index(start)
-    return source[idx : source.index(end, idx)]
 
 
 HARNESS_CODE = (
@@ -1442,29 +1440,15 @@ int main() {
 }
 """
     )
-    with TemporaryDirectory(prefix="zan_mac_settings_menu_") as td:
-        src = Path(td) / "mac_settings_menu_probe.mm"
-        exe = Path(td) / "mac_settings_menu_probe"
-        src.write_text(probe_src, encoding="utf-8")
-        subprocess.run(
-            [
-                cxx,
-                "-std=c++20",
-                "-Wall",
-                "-Wextra",
-                "-Werror",
-                "-fobjc-arc",
-                "-fsanitize=address,undefined",
-                "-fno-omit-frame-pointer",
-                "-framework",
-                "Cocoa",
-                str(src),
-                "-o",
-                str(exe),
-            ],
-            check=True,
-        )
-        subprocess.run([str(exe)], check=True)
+    compile_and_run(
+        probe_src,
+        "mac_settings_menu_probe",
+        prefix="zan_mac_settings_menu_",
+        suffix=".mm",
+        include_overlay=False,
+        extra_flags=["-fobjc-arc", "-framework", "Cocoa"],
+        cxx=cxx,
+    )
 
 
 def run_overlay_focus_subclass_probe(cxx: str) -> None:
@@ -2900,20 +2884,12 @@ int main() {
 }
 """
     )
-    with TemporaryDirectory(prefix="zan_overlay_focus_subclass_") as td:
-        src_path = Path(td) / "overlay_focus_subclass_probe.cc"
-        exe_path = Path(td) / (
-            "overlay_focus_subclass_probe.exe"
-            if platform.system() == "Windows"
-            else "overlay_focus_subclass_probe"
-        )
-        src_path.write_text(probe_src, encoding="utf-8")
-        cmd = [cxx, "-std=c++20", "-Wall", "-Wextra", "-Werror", f"-I{ROOT / 'engine/overlay'}"]
-        if platform.system() in ("Darwin", "Linux"):
-            cmd += ["-fsanitize=address,undefined", "-fno-omit-frame-pointer"]
-        cmd += [str(src_path), "-o", str(exe_path)]
-        subprocess.run(cmd, check=True)
-        subprocess.run([str(exe_path)], check=True)
+    compile_and_run(
+        probe_src,
+        "overlay_focus_subclass_probe",
+        prefix="zan_overlay_focus_subclass_",
+        cxx=cxx,
+    )
 
 
 def run_overlay_omnibox_teardown_probe(cxx: str) -> None:
@@ -2996,20 +2972,12 @@ int main() {
 }
 """
     )
-    with TemporaryDirectory(prefix="zan_overlay_omnibox_teardown_") as td:
-        src_path = Path(td) / "overlay_omnibox_teardown_probe.cc"
-        exe_path = Path(td) / (
-            "overlay_omnibox_teardown_probe.exe"
-            if platform.system() == "Windows"
-            else "overlay_omnibox_teardown_probe"
-        )
-        src_path.write_text(probe_src, encoding="utf-8")
-        cmd = [cxx, "-std=c++20", "-Wall", "-Wextra", "-Werror", f"-I{ROOT / 'engine/overlay'}"]
-        if platform.system() in ("Darwin", "Linux"):
-            cmd += ["-fsanitize=address,undefined", "-fno-omit-frame-pointer"]
-        cmd += [str(src_path), "-o", str(exe_path)]
-        subprocess.run(cmd, check=True)
-        subprocess.run([str(exe_path)], check=True)
+    compile_and_run(
+        probe_src,
+        "overlay_omnibox_teardown_probe",
+        prefix="zan_overlay_omnibox_teardown_",
+        cxx=cxx,
+    )
 
 
 def run_toast_widget_abi_and_teardown_probe(cxx: str) -> None:
@@ -3194,16 +3162,7 @@ int main() {
 }
 """
     )
-    with TemporaryDirectory(prefix="zan_toast_abi_") as td:
-        src_path = Path(td) / "toast_abi_probe.cc"
-        exe_path = Path(td) / ("toast_abi_probe.exe" if platform.system() == "Windows" else "toast_abi_probe")
-        src_path.write_text(probe_src, encoding="utf-8")
-        cmd = [cxx, "-std=c++20", "-Wall", "-Wextra", "-Werror", f"-I{ROOT / 'engine/overlay'}"]
-        if platform.system() in ("Darwin", "Linux"):
-            cmd += ["-fsanitize=address,undefined", "-fno-omit-frame-pointer"]
-        cmd += [str(src_path), "-o", str(exe_path)]
-        subprocess.run(cmd, check=True)
-        subprocess.run([str(exe_path)], check=True)
+    compile_and_run(probe_src, "toast_abi_probe", prefix="zan_toast_abi_", cxx=cxx)
 
 
 def run_copy_url_shortcut_routing_probe(cxx: str) -> None:
@@ -3520,41 +3479,32 @@ int main() {
 """
     )
     with TemporaryDirectory(prefix="zan_copy_shortcut_") as td:
-        src_path = Path(td) / "copy_shortcut_probe.cc"
-        src_path.write_text(probe_src, encoding="utf-8")
+        tmp = Path(td)
         for is_cros in (0, 1):
-            exe_path = Path(td) / (f"copy_shortcut_probe_{is_cros}.exe" if platform.system() == "Windows" else f"copy_shortcut_probe_{is_cros}")
-            cmd = [cxx, "-std=c++20", "-Wall", "-Wextra", "-Werror", f"-DIS_CHROMEOS={is_cros}", f"-I{ROOT / 'engine/overlay'}"]
-            if platform.system() in ("Darwin", "Linux"):
-                cmd += ["-fsanitize=address,undefined", "-fno-omit-frame-pointer"]
-            cmd += [str(src_path), "-o", str(exe_path)]
-            subprocess.run(cmd, check=True)
-            subprocess.run([str(exe_path)], check=True)
+            compile_and_run(
+                probe_src,
+                f"copy_shortcut_probe_{is_cros}",
+                tmp_dir=tmp,
+                defines=[f"IS_CHROMEOS={is_cros}"],
+                cxx=cxx,
+            )
 
 
 def main() -> int:
     verify_mac_menu_contracts()
-    cxx = os.environ.get("CXX", "clang++")
+    cxx = cxx_compiler()
     run_overlay_focus_subclass_probe(cxx)
     run_overlay_omnibox_teardown_probe(cxx)
     run_toast_widget_abi_and_teardown_probe(cxx)
     run_copy_url_shortcut_routing_probe(cxx)
     if platform.system() == "Darwin":
         run_mac_settings_menu_probe(cxx)
-    with TemporaryDirectory(prefix="zan_multiprofile_ux_") as td:
-        src = Path(td) / "multiprofile_ux_test.cc"
-        exe = Path(td) / (
-            "multiprofile_ux_test.exe"
-            if platform.system() == "Windows"
-            else "multiprofile_ux_test"
-        )
-        src.write_text(HARNESS_CODE, encoding="utf-8")
-        cmd = [cxx, "-std=c++20", "-Wall", "-Wextra", "-Werror", f"-I{ROOT / 'engine/overlay'}"]
-        if platform.system() in ("Darwin", "Linux"):
-            cmd += ["-fsanitize=address,undefined", "-fno-omit-frame-pointer"]
-        cmd += [str(src), "-o", str(exe)]
-        subprocess.run(cmd, check=True)
-        subprocess.run([str(exe)], check=True)
+    compile_and_run(
+        HARNESS_CODE,
+        "multiprofile_ux_test",
+        prefix="zan_multiprofile_ux_",
+        cxx=cxx,
+    )
     return 0
 
 

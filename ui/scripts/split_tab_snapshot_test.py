@@ -1,15 +1,9 @@
 #!/usr/bin/env python3
 """C++20 offline test for ZanInvarSidebar PushSnapshot() splitId serialization."""
 
-from pathlib import Path
-from tempfile import TemporaryDirectory
-import os
-import platform
-import subprocess
-import sys
+from cpp_host_harness import ZAN_DIR, compile_and_run
 
-ROOT = Path(__file__).resolve().parents[2]
-SIDEBAR = ROOT / "engine/overlay/chrome/browser/ui/zan/zan_invar_sidebar.cc"
+SIDEBAR = ZAN_DIR / "zan_invar_sidebar.cc"
 SOURCE = SIDEBAR.read_text(encoding="utf-8")
 
 # Verify OnSplitTabChanged triggers PushSnapshot() immediately.
@@ -237,14 +231,4 @@ int main() {
 }
 """
 
-with TemporaryDirectory() as tmp:
-    src = Path(tmp) / "split_tab_snapshot_test.cc"
-    exe = Path(tmp) / "split_tab_snapshot_test"
-    src.write_text(PROGRAM, encoding="utf-8")
-    cxx = os.environ.get("CXX", "clang++")
-    cmd = [cxx, "-std=c++20", "-Wall", "-Wextra", "-Werror"]
-    if platform.system() in ("Darwin", "Linux"):
-        cmd += ["-fsanitize=address,undefined", "-fno-omit-frame-pointer"]
-    cmd += [str(src), "-o", str(exe)]
-    subprocess.run(cmd, check=True)
-    subprocess.run([str(exe)], check=True)
+compile_and_run(PROGRAM, "split_tab_snapshot_test", include_overlay=False)

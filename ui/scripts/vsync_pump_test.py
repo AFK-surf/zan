@@ -11,15 +11,11 @@
      churn, Widget/Window destruction, compositor shutdown, and CAP_HOST_PUMP gating.
 """
 
-import os
 import pathlib
-import subprocess
-import sys
 import tempfile
 
-ROOT = pathlib.Path(__file__).resolve().parents[2]
-CXX = os.environ.get("CXX", "clang++")
-EXE_EXT = ".exe" if os.name == "nt" else ""
+from cpp_host_harness import REPO_ROOT as ROOT, ZAN_DIR, compile_and_run
+
 INVAR_SCHED = ROOT / "ui/deps/invar/packages/host/native/win_embed_sched.h"
 
 POLICY_AND_INVAR_TEST = r'''
@@ -662,43 +658,28 @@ int main() {
 
 
 def main() -> int:
-    sanitize = ["-fsanitize=address,undefined", "-fno-omit-frame-pointer"] if sys.platform in ("darwin", "linux") else []
     with tempfile.TemporaryDirectory(prefix="zan_vsync_pump_test_") as td:
         td_path = pathlib.Path(td)
 
         # Test 1: Policy + real Invar win_embed_sched.h
-        p_src = td_path / "policy_test.cc"
-        p_exe = td_path / f"policy_test{EXE_EXT}"
-        p_src.write_text(POLICY_AND_INVAR_TEST, encoding="utf-8")
-        cmd1 = [
-            CXX, "-std=c++20", "-Wall", "-Wextra", "-Werror", *sanitize,
-            "-I", str(ROOT / "engine/overlay"),
-        ]
-        if INVAR_SCHED.exists():
-            cmd1 += ["-DHAVE_INVAR_WIN_EMBED_SCHED=1", "-I", str(INVAR_SCHED.parent)]
-        cmd1 += [str(p_src), "-o", str(p_exe)]
-        subprocess.run(cmd1, check=True)
-        subprocess.run([str(p_exe)], check=True)
+        defines = ["HAVE_INVAR_WIN_EMBED_SCHED=1"] if INVAR_SCHED.exists() else []
+        include_dirs = [INVAR_SCHED.parent] if INVAR_SCHED.exists() else []
+        compile_and_run(
+            POLICY_AND_INVAR_TEST,
+            "policy_test",
+            tmp_dir=td_path,
+            defines=defines,
+            include_dirs=include_dirs,
+        )
 
         # Test 2: Production zan_vsync_pump.cc against Chromium Views/Aura/Compositor mocks
-        stubs_dir = td_path / "stubs"
-        for rel, content in STUB_HEADERS.items():
-            f = stubs_dir / rel
-            f.parent.mkdir(parents=True, exist_ok=True)
-            f.write_text(content, encoding="utf-8")
-        r_src = td_path / "runtime_test.cc"
-        r_exe = td_path / f"runtime_test{EXE_EXT}"
-        r_src.write_text(RUNTIME_TEST, encoding="utf-8")
-        cmd2 = [
-            CXX, "-std=c++20", "-Wall", "-Wextra", "-Werror", *sanitize,
-            "-I", str(stubs_dir),
-            "-I", str(ROOT / "engine/overlay"),
-            str(ROOT / "engine/overlay/chrome/browser/ui/zan/zan_vsync_pump.cc"),
-            str(r_src),
-            "-o", str(r_exe),
-        ]
-        subprocess.run(cmd2, check=True)
-        subprocess.run([str(r_exe)], check=True)
+        compile_and_run(
+            RUNTIME_TEST,
+            "runtime_test",
+            tmp_dir=td_path,
+            extra_sources=[ZAN_DIR / "zan_vsync_pump.cc"],
+            mock_headers=STUB_HEADERS,
+        )
 
     print("VSYNC_PUMP_TEST_PASS")
     return 0

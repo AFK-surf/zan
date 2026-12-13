@@ -1,17 +1,12 @@
 #!/usr/bin/env python3
 """Mock host: exercise the production session adapter across two process lifetimes."""
-import os
-from pathlib import Path
-import subprocess
-import tempfile
-
+from cpp_host_harness import OVERLAY_DIR as ROOT, compile_and_run, extract_slice
 from patch_sources import patch_source
 from store_io_test import HARNESS_CODE as STORE_MOCK
 
-ROOT = Path(__file__).resolve().parents[2] / "engine/overlay"
 SOURCE = (ROOT / "chrome/browser/ui/zan/zan_session_placement.cc").read_text()
 # Use the same in-memory base::Value and JSON codec as the store tests.
-values = STORE_MOCK[STORE_MOCK.index("namespace base {"):STORE_MOCK.index("struct JSONReader {")]
+values = extract_slice(STORE_MOCK, "namespace base {", "struct JSONReader {")
 values = values.replace("  const string* GetIfString() const {", """
   bool is_string() const { return GetIfString() != nullptr; }
   const string& GetString() const { return *GetIfString(); }
@@ -422,11 +417,9 @@ int main() {
   }
 }
 '''
-with tempfile.TemporaryDirectory() as tmp:
-    src = Path(tmp) / "session.cc"
-    exe = Path(tmp) / "session-test"
-    src.write_text(mock + SOURCE[SOURCE.index("namespace zan {"):] + cases)
-    subprocess.run([os.environ.get("CXX", "clang++"), "-std=c++20", "-Wall", "-Wextra",
-                    "-Werror", f"-I{ROOT}", str(src), "-o", str(exe)], check=True)
-    subprocess.run([str(exe)], check=True)
+compile_and_run(
+    mock + SOURCE[SOURCE.index("namespace zan {"):] + cases,
+    "session",
+    sanitize=False,
+)
 print("SESSION_PLACEMENT_ROUND_TRIP_OK")

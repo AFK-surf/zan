@@ -23,16 +23,16 @@ Compiles and executes three production layers under `-std=c++20 -Wall -Wextra -W
      - Split View disables extra AA mask and preserves `split_radii` untouched.
 """
 
-import os
 import pathlib
-import platform
-import subprocess
 import tempfile
 
+from cpp_host_harness import (
+    REPO_ROOT as ROOT,
+    ZAN_DIR,
+    compile_and_run,
+    cxx_compiler,
+)
 from patch_sources import patch_source
-
-ROOT = pathlib.Path(__file__).resolve().parents[2]
-ZAN_DIR = ROOT / "engine/overlay/chrome/browser/ui/zan"
 MASKS_CC = ZAN_DIR / "zan_inset_corner_masks.cc"
 MASKS_H = ZAN_DIR / "zan_inset_corner_masks.h"
 BUILD_GN = ZAN_DIR / "BUILD.gn"
@@ -2817,27 +2817,16 @@ int main() {{
   return 0;
 }}
 """
-    mcv_src = tmp_path / "mcv_v4_probe.cc"
-    mcv_exe = tmp_path / ("mcv_v4_probe.exe" if platform.system() == "Windows" else "mcv_v4_probe")
-    mcv_src.write_text(probe_src, encoding="utf-8")
-    cmd = [
-        compiler,
-        "-std=c++20",
-        "-Wall",
-        "-Wextra",
-        "-Werror",
-    ]
-    if platform.system() in ("Darwin", "Linux"):
-        cmd += ["-fsanitize=address,undefined", "-fno-omit-frame-pointer"]
-    cmd += [
-        f"-I{ZAN_DIR}",
-        str(mcv_src),
-        "-o",
-        str(mcv_exe),
-    ]
-    subprocess.run(cmd, check=True)
-    res = subprocess.run([str(mcv_exe)], check=True, capture_output=True, text=True)
-    print(res.stdout.strip())
+    out = compile_and_run(
+        probe_src,
+        "mcv_v4_probe",
+        tmp_dir=tmp_path,
+        include_overlay=False,
+        include_dirs=[ZAN_DIR],
+        capture_output=True,
+        cxx=compiler,
+    )
+    print(out.strip())
 
 
 def main():
@@ -2865,64 +2854,34 @@ def main():
     hooks_gn = build_gn[build_gn.index('source_set("zan_hooks")'):build_gn.index('source_set("zan_inset_corners")')]
     assert '":zan_inset_corners",' in hooks_gn
 
-    compiler = os.environ.get("CXX", "clang++")
+    compiler = cxx_compiler()
     with tempfile.TemporaryDirectory() as tmp:
         tmp_path = pathlib.Path(tmp)
         # 1. Policy geometry unit test
-        src = tmp_path / "policy_test.cc"
-        exe = tmp_path / "policy_bin"
-        src.write_text(POLICY_HARNESS, encoding="utf-8")
-        subprocess.run(
-            [
-                compiler,
-                "-std=c++20",
-                "-Wall",
-                "-Wextra",
-                "-Werror",
-                f"-I{ZAN_DIR}",
-                str(src),
-                "-o",
-                str(exe),
-            ],
-            check=True,
+        out1 = compile_and_run(
+            POLICY_HARNESS,
+            "policy_test",
+            tmp_dir=tmp_path,
+            include_overlay=False,
+            include_dirs=[ZAN_DIR],
+            sanitize=False,
+            capture_output=True,
+            cxx=compiler,
         )
-        res1 = subprocess.run([str(exe)], check=True, capture_output=True, text=True)
-        print(res1.stdout.strip())
+        print(out1.strip())
 
         # 2. Real production `zan_inset_corner_masks.cc`
-        stub_inc = tmp_path / "stubs"
-        for rel, content in STUB_HEADERS.items():
-            p = stub_inc / rel
-            p.parent.mkdir(parents=True, exist_ok=True)
-            p.write_text(content, encoding="utf-8")
-        rt_src = tmp_path / "runtime_test.cc"
-        rt_exe = tmp_path / "runtime_bin"
-        rt_src.write_text(RUNTIME_HARNESS, encoding="utf-8")
         # The cutout watches views it does not own: run its teardown orders under ASan.
-        sanitizers = (
-            ["-fsanitize=address,undefined", "-fno-omit-frame-pointer"]
-            if platform.system() in ("Darwin", "Linux")
-            else []
+        out2 = compile_and_run(
+            RUNTIME_HARNESS,
+            "runtime_test",
+            tmp_dir=tmp_path,
+            extra_sources=[MASKS_CC],
+            mock_headers=STUB_HEADERS,
+            capture_output=True,
+            cxx=compiler,
         )
-        subprocess.run(
-            [
-                compiler,
-                "-std=c++20",
-                "-Wall",
-                "-Wextra",
-                "-Werror",
-                *sanitizers,
-                f"-I{ROOT / 'engine/overlay'}",
-                f"-I{stub_inc}",
-                str(MASKS_CC),
-                str(rt_src),
-                "-o",
-                str(rt_exe),
-            ],
-            check=True,
-        )
-        res2 = subprocess.run([str(rt_exe)], check=True, capture_output=True, text=True)
-        print(res2.stdout.strip())
+        print(out2.strip())
 
         # 3. Real extracted `multi_contents_view.cc` V4 anonymous-namespace helpers
         run_mcv_v4_helper_probe(compiler, tmp_path)

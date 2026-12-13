@@ -40,19 +40,15 @@ zan_peek_motion_policy.h:
 Evidence tier: Mock host (source taken from production, Chromium mocked).
 """
 
-import os
-import subprocess
 import sys
-import tempfile
-from pathlib import Path
 
-ROOT = Path(__file__).resolve().parents[2]
-SRC = (ROOT / "engine/overlay/chrome/browser/ui/zan/zan_peek_widget.cc").read_text(encoding="utf-8")
+from cpp_host_harness import ZAN_DIR, compile_and_run, extract_slice
+
+SRC = (ZAN_DIR / "zan_peek_widget.cc").read_text(encoding="utf-8")
 
 
 def take(start: str, end: str = "\n}\n") -> str:
-    i = SRC.index(start)
-    return SRC[i : SRC.index(end, i) + len(end)]
+    return extract_slice(SRC, start, end, include_end=True)
 
 
 LIFE = r"""
@@ -919,17 +915,12 @@ int main() {
 
 
 def build_and_run(code: str, name: str, extra: tuple = ()) -> None:
-    cxx = os.environ.get("CXX", "clang++")
-    flags = ["-std=c++20", "-Wall", "-Wextra", "-Werror", "-Wno-unused-parameter",
-             f"-I{ROOT / 'engine/overlay'}"]
-    if sys.platform in ("darwin", "linux"):
-        flags += ["-fsanitize=address,undefined", "-fno-omit-frame-pointer"]
-    with tempfile.TemporaryDirectory() as tmp:
-        src = Path(tmp) / f"{name}.cc"
-        src.write_text(code, encoding="utf-8")
-        out = Path(tmp) / name
-        subprocess.run([cxx, *flags, str(src), *map(str, extra), "-o", str(out)], check=True)
-        subprocess.run([str(out)], check=True)
+    compile_and_run(
+        code,
+        name,
+        extra_flags=["-Wno-unused-parameter"],
+        extra_sources=extra,
+    )
 
 
 def main() -> int:
@@ -958,8 +949,7 @@ def main() -> int:
         + take("class PeekMotion : public ui::CompositorAnimationObserver {", "\n};\n")
         + MOTION_MAIN.replace("@AFTERGLOW@", take("class ZanPeekWidget::Afterglow : public ui::CompositorAnimationObserver,", "\n};\n"))
     )
-    build_and_run(motion, "peek_motion",
-                  (ROOT / "engine/overlay/chrome/browser/ui/zan/zan_peek_motion_policy.cc",))
+    build_and_run(motion, "peek_motion", (ZAN_DIR / "zan_peek_motion_policy.cc",))
     print("peek_lifecycle_test: PASS")
     return 0
 

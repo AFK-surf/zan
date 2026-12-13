@@ -31,29 +31,33 @@ Compiles and executes three layers under `-std=c++20 -Wall -Wextra -Werror`
      corner tiles hang under the bar, outside its bounds, and never widen what it hit-tests.
 """
 
-import os
 import pathlib
 import platform
-import subprocess
 import tempfile
 
+from cpp_host_harness import (
+    ZAN_DIR,
+    compile_and_run as _compile_and_run,
+    cxx_compiler,
+    extract_braced as cpp_method,
+)
 from patch_sources import manifest, patch_source
 
-ROOT = pathlib.Path(__file__).resolve().parents[2]
-ZAN_DIR = ROOT / "engine" / "overlay" / "chrome" / "browser" / "ui" / "zan"
 BROWSER_VIEW = "chrome/browser/ui/views/frame/browser_view.cc"
 FRAME_WIN_CC = "chrome/browser/ui/views/frame/browser_frame_view_win.cc"
 FRAME_WIN_H = "chrome/browser/ui/views/frame/browser_frame_view_win.h"
 
 
 def compile_and_run(compiler: str, src_path: pathlib.Path, exe_path: pathlib.Path) -> str:
-    cmd = [compiler, "-std=c++20", "-Wall", "-Wextra", "-Werror"]
-    if platform.system() in ("Darwin", "Linux"):
-        cmd += ["-fsanitize=address,undefined", "-fno-omit-frame-pointer"]
-    cmd += [f"-I{ZAN_DIR}", str(src_path), "-o", str(exe_path)]
-    subprocess.run(cmd, check=True)
-    res = subprocess.run([str(exe_path)], check=True, capture_output=True, text=True)
-    return res.stdout.strip()
+    return _compile_and_run(
+        src_path.read_text(encoding="utf-8"),
+        exe_path.name,
+        tmp_dir=exe_path.parent,
+        include_overlay=False,
+        include_dirs=[ZAN_DIR],
+        capture_output=True,
+        cxx=compiler,
+    ).strip()
 
 
 def run_policy_probe(compiler: str, tmp_path: pathlib.Path) -> None:
@@ -982,16 +986,6 @@ def caption_container_patch_cpp() -> str:
     return src
 
 
-def cpp_method(source: str, signature: str) -> str:
-    pos = source.index(signature)
-    i = source.index("{", pos) + 1
-    depth = 1
-    while depth:
-        depth += (source[i] == "{") - (source[i] == "}")
-        i += 1
-    return source[pos:i]
-
-
 def run_caption_fill_probe(compiler: str, tmp_path: pathlib.Path) -> None:
     """Replays the real patched BrowserCaptionButtonContainer methods against a layer that,
     like M160's, claims to be opaque when it is created. On the compact bar the buttons have
@@ -1121,7 +1115,7 @@ int main() {
 
 
 def main() -> None:
-    compiler = os.environ.get("CXX", "clang++")
+    compiler = cxx_compiler()
     with tempfile.TemporaryDirectory(prefix="zan_compact_hdr_") as td:
         td_path = pathlib.Path(td)
         run_policy_probe(compiler, td_path)
