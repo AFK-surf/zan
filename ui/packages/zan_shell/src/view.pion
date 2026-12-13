@@ -1606,6 +1606,9 @@ fn build_sidebar_footer(sb : view::View, store : SidebarStore) -> Unit {
       })
     },
   )
+
+  // What plays in the background, right above the foot.
+  build_media_bar(sb, store)
 }
 
 /// The side of the `...` app menu button in the sidebar's top row.

@@ -26,8 +26,9 @@ test "Audio control stays between the tab icon and title when muted or playing" 
         t.run_for(240.0)
         let close_x = t.get(role,label="Close " + title).rect.0
         let mut title_y = -1.0
+        let (_,ry,_,rh) = t.get(role, label=title).rect
         for words in t.words() {
-          if words.0 == title {
+          if words.0 == title && words.2 >= ry && words.2 < ry + rh {
             debug_assert(words.1 >= ax + aw + 1.0, "title starts past the audio hitbox")
             title_y = words.2 + words.4 / 2.0
           }
