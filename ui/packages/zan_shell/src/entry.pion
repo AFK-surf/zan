@@ -1,6 +1,8 @@
 // C ABI guest entry points exported into `libzan_invar_shell.dylib`
 // (`--no-main --emit-cdylib`), bridged by `src/zan_invar_bridge.c`.
 
+import "codec"
+import "collections"
 import "host"
 import "hostapi"
 import "lg"
@@ -17,6 +19,14 @@ extern "C" fn c_zan_bridge_invoke_json(
   params_ptr : Ptr,
   params_len : Int,
 ) -> Unit = "zan_bridge_invoke_json"
+
+extern "C" fn c_zan_bridge_surface_closed(
+  surface_id : Int,
+  method_ptr : Ptr,
+  method_len : Int,
+  params_ptr : Ptr,
+  params_len : Int,
+) -> Unit = "zan_bridge_surface_closed"
 
 extern "C" fn c_zan_bridge_set_drag_rect(
   surface_id : Int,
@@ -39,8 +49,82 @@ let next_req_id : signals::Ref[Int64] = signals::ref_new(1L)
 let stores_by_wid : Map[Int, SidebarStore] = Map::new()
 let toasts_by_wid : Map[Int, signals::Signal[ToastState]] = Map::new()
 let page_menus_by_wid : Map[Int, signals::Signal[PageMenuState]] = Map::new()
+let peek_rails_by_wid : Map[Int, signals::Signal[shell_ui::PeekRailState]] = Map::new()
 let tex_probes_by_wid : Map[Int, signals::Signal[String]] = Map::new()
 let composed_hooks_by_wid : Map[Int, Int] = Map::new()
+// A Peek rail's lease, per id: its host's token (1 to 2147483647), bound as it is attached (every push must carry
+// it). Its first frame its host learns from Invar itself (zan_invar_request_presented).
+let rail_leases_by_wid : Map[Int, Int] = Map::new()
+let surface_hooks_installed : signals::Ref[Bool] = signals::ref_new(false)
+
+///| Everything routed to id `wid` let go of: on its detach, when Invar closes it, and before an attach takes the id.
+fn forget_surface(wid : Int) -> Unit {
+  match composed_hooks_by_wid.get(wid) {
+    Some(hook) => {
+      ui::remove_before_frame(hook)
+      composed_hooks_by_wid.remove(wid)
+    }
+    None => ()
+  }
+  stores_by_wid.remove(wid)
+  toasts_by_wid.remove(wid)
+  page_menus_by_wid.remove(wid)
+  peek_rails_by_wid.remove(wid)
+  tex_probes_by_wid.remove(wid)
+  rail_leases_by_wid.remove(wid)
+}
+
+///| Invar closed window `wid` (its native view gone, or the app's own close): its routes forgotten first, then a rail's
+///| host told once with the lease it had bound (none bound: nothing told), so that whatever the host does in the call
+///| (attach again, taking the id) is not forgotten after it. An explicit detach forgets the id first: nothing told.
+fn surface_closed(wid : Int) -> Unit {
+  let was_rail = peek_rails_by_wid.contains(wid)
+  let lease = rail_leases_by_wid.get(wid).unwrap_or(0)
+  forget_surface(wid)
+  diagnostic_detach(wid)
+  // Last: the bridge lets go of the id's host entry, then tells that host (a rail's, with its lease) through the
+  // callback it kept; whatever the host does in the call (attach again, taking the id) is left as it made it.
+  if was_rail && lease != 0 {
+    surface_closed_tell.v(wid, "peekRailGone", "{\"lease\":" + lease.to_string() + "}")
+  } else {
+    surface_closed_tell.v(wid, "", "")
+  }
+}
+
+// The bridge's close of an id (its host entry let go of, then that host told): the tests' to read.
+let surface_closed_tell : signals::Ref[(Int, String, String) -> Unit] = signals::ref_new(fn(
+  wid : Int,
+  method : String,
+  params : String,
+) -> Unit {
+  let m_bytes = method.to_bytes()
+  let p_bytes = params.to_bytes()
+  c_zan_bridge_surface_closed(wid, bytes_data_ptr(m_bytes), m_bytes.length(), bytes_data_ptr(p_bytes), p_bytes.length())
+})
+
+fn route_rail(
+  wid : Int,
+  rail_sig : signals::Signal[shell_ui::PeekRailState],
+  root : collections::OrderedMap[String, codec::Json],
+) -> Unit {
+  // Only the lease bound at attach writes.
+  let bound = rail_leases_by_wid.get(wid).unwrap_or(0)
+  if bound == 0 || peek_rail_lease(root) != bound {
+    return
+  }
+  let rs = peek_rail_from_root(root)
+  ui::in_window(wid, fn() -> Unit {
+    rail_sig.set(rs)
+  })
+}
+
+fn install_surface_hooks() -> Unit {
+  if surface_hooks_installed.v {
+    return
+  }
+  surface_hooks_installed.v = true
+  ui::when_window_closed(surface_closed)
+}
 
 fn build_tex_probe_view(root : view::View, pattern : signals::Signal[String]) -> Unit {
   let probe_color = fn(expected : Int64) -> Int64 {
@@ -142,6 +226,20 @@ fn resolve_surface_builder(wid : Int, kind : String) -> (view::View) -> Unit {
       })
     }
   }
+  if kind == "peek_rail" {
+    let rail_sig = match peek_rails_by_wid.get(wid) {
+      Some(existing) => existing
+      None => {
+        let created = signals::signal(shell_ui::PeekRailState::empty())
+        peek_rails_by_wid[wid] = created
+        created
+      }
+    }
+    return fn(root : view::View) -> Unit {
+      diagnostic_root(wid, root, kind)
+      shell_ui::build_peek_rail(root, rail_sig)
+    }
+  }
   if kind == "context_menu" {
     let menu_sig = match page_menus_by_wid.get(wid) {
       Some(existing) => existing
@@ -205,6 +303,7 @@ fn ensure_embed_started() -> Unit {
   host::install()
   zan_apply_desktop_press_rules()
   ui::embed_start(resolve_surface_builder, theme=lg::ui_theme)
+  install_surface_hooks()
   diagnostic_begin()
 }
 
@@ -213,7 +312,9 @@ pub extern "C" fn zan_pion_init() -> Int {
   1
 }
 
-fn register_attached_surface(wid : Int, kind : String) -> Unit {
+fn register_attached_surface(wid : Int, kind : String, lease~ : Int = 0) -> Unit {
+  // (before its tree is made: Invar makes it lazily, at the id's first frame or in_window)
+  forget_surface(wid)
   if kind == "tex_probe" {
     if !tex_probes_by_wid.contains(wid) {
       tex_probes_by_wid[wid] = signals::signal("srgb_probe")
@@ -224,6 +325,17 @@ fn register_attached_surface(wid : Int, kind : String) -> Unit {
   if kind == "toast" {
     if !toasts_by_wid.contains(wid) {
       toasts_by_wid[wid] = signals::signal(ToastState::empty())
+    }
+    return
+  }
+  if kind == "peek_rail" {
+    if !peek_rails_by_wid.contains(wid) {
+      peek_rails_by_wid[wid] = signals::signal(shell_ui::PeekRailState::empty())
+    }
+    // Bound as it is attached, so a push of another lease is never taken, whichever comes first, and a close before
+    // any push still tells the right host. None given: no push is ever taken.
+    if peek_rail_lease_valid(lease) {
+      rail_leases_by_wid[wid] = lease
     }
     return
   }
@@ -265,18 +377,25 @@ fn watch_composed(wid : Int) -> Unit {
   })
 }
 
-pub extern "C" fn zan_pion_attach(kind_cstr : Ptr, clear_bg : Int) -> Int {
+///| `lease`: a Peek rail's host token, as the bridge hands it from the host's context (1 to 2147483647; 0 for any other
+///| kind).
+pub extern "C" fn zan_pion_attach(kind_cstr : Ptr, clear_bg : Int, lease : Int) -> Int {
   ensure_embed_started()
   let kind = cstr_to_str(kind_cstr)
   let wid = ui::embed_attach(ptr_null(), kind, clear_bg=clear_bg != 0, opaque_fallback=clear_bg == 2)
   if wid <= 0 {
     return -1
   }
-  register_attached_surface(wid, kind)
+  register_attached_surface(wid, kind, lease=lease)
   if clear_bg == 2 {
     watch_composed(wid)
   }
   wid
+}
+
+///| A rail only ever comes with its lease, which a texture attach has none of.
+fn texture_kind_allowed(kind : String) -> Bool {
+  kind != "peek_rail"
 }
 
 pub extern "C" fn zan_pion_attach_texture(
@@ -288,6 +407,9 @@ pub extern "C" fn zan_pion_attach_texture(
 ) -> Int {
   ensure_embed_started()
   let kind = cstr_to_str(kind_cstr)
+  if !texture_kind_allowed(kind) {
+    return -1
+  }
   let wid = ui::embed_attach_texture(pw, ph, scale, kind, clear_bg=clear_bg != 0)
   if wid <= 0 {
     return -1
@@ -301,7 +423,22 @@ pub extern "C" fn zan_pion_container(surface_id : Int) -> Ptr {
 }
 
 pub extern "C" fn zan_pion_push_snapshot(surface_id : Int, json_cstr : Ptr) -> Unit {
-  let raw = cstr_to_str(json_cstr)
+  route_snapshot(surface_id, cstr_to_str(json_cstr))
+}
+
+fn route_snapshot(surface_id : Int, raw : String) -> Unit {
+  // A rail's payload (parsed once, its top-level flag true) is only ever a rail's: never routed to whatever else
+  // holds the id now (a menu would empty), and on a rail only its lease's.
+  match peek_rail_root(raw) {
+    Some(root) => {
+      match peek_rails_by_wid.get(surface_id) {
+        Some(rail_sig) => route_rail(surface_id, rail_sig, root)
+        None => ()
+      }
+      return
+    }
+    None => ()
+  }
   if tex_probes_by_wid.length() > 0 {
     match tex_probes_by_wid.get(surface_id) {
       Some(probe_sig) => {
@@ -325,6 +462,9 @@ pub extern "C" fn zan_pion_push_snapshot(surface_id : Int, json_cstr : Ptr) -> U
       return
     }
     None => ()
+  }
+  if peek_rails_by_wid.contains(surface_id) {
+    return  // not a rail's payload
   }
   match page_menus_by_wid.get(surface_id) {
     Some(menu_sig) => {
@@ -399,21 +539,9 @@ pub extern "C" fn zan_pion_set_sidebar_corners(surface_id : Int, top_dip : Int, 
 }
 
 pub extern "C" fn zan_pion_detach(surface_id : Int) -> Unit {
-  match composed_hooks_by_wid.get(surface_id) {
-    Some(hook) => {
-      ui::remove_before_frame(hook)
-      composed_hooks_by_wid.remove(surface_id)
-    }
-    None => ()
-  }
   diagnostic_detach(surface_id)
+  forget_surface(surface_id)
   ui::embed_detach(surface_id)
-  stores_by_wid.remove(surface_id)
-  toasts_by_wid.remove(surface_id)
-  page_menus_by_wid.remove(surface_id)
-  if tex_probes_by_wid.length() > 0 {
-    tex_probes_by_wid.remove(surface_id)
-  }
 }
 
 pub extern "C" fn zan_pion_tick() -> Unit {

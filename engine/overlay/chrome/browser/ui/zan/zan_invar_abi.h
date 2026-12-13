@@ -30,6 +30,11 @@ extern "C" {
 #define ZAN_INVAR_CAP_HOST_PUMP (1u << 1)
 #define ZAN_INVAR_CAP_SITE_ICON (1u << 2)
 #define ZAN_INVAR_CAP_TEXTURE_SURFACE (1u << 3)
+// The library builds `kind = "peek_rail"` surfaces (Peek's side buttons). An older one
+// builds its sidebar for an unknown kind, so the host asks before attaching one.
+#define ZAN_INVAR_CAP_PEEK_RAIL (1u << 4)
+// Exports zan_invar_{set_presented_callback,request_presented,cancel_presented}.
+#define ZAN_INVAR_CAP_PRESENTED (1u << 5)
 
 typedef struct ZanInvarRect {
   float x;
@@ -134,6 +139,14 @@ typedef void (*zan_invar_detach_fn)(int32_t surface_id);
 typedef void (*zan_invar_tick_fn)(void);
 typedef void (*zan_invar_set_host_pump_fn)(int32_t active);
 typedef uint32_t (*zan_invar_capabilities_fn)(void);
+// Invar's receipt of a surface's next frame presented (ZAN_INVAR_CAP_PRESENTED):
+// a ticket asked (nonzero, unique in the process; 0: none, no such surface),
+// told once on the UI thread through the one callback set, or withdrawn.
+typedef void (*zan_invar_presented_fn)(int32_t surface_id, uint64_t ticket);
+typedef void (*zan_invar_set_presented_callback_fn)(zan_invar_presented_fn fn);
+typedef uint64_t (*zan_invar_request_presented_fn)(int32_t surface_id);
+typedef void (*zan_invar_cancel_presented_fn)(int32_t surface_id,
+                                              uint64_t ticket);
 typedef void (*zan_invar_put_site_icon_fn)(const char* key_utf8,
                                            uint32_t key_len,
                                            const char* hash_utf8,

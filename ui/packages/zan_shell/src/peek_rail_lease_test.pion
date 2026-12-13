@@ -1,0 +1,343 @@
+// On the pinned Invar's Tester (Mock host: its fake host's windows beside the first, real Invar window slots, close
+// tells, lazy builders). An id taken again by another attach is the zan_shell side of it (register_attached_surface
+// on the same number with the lease the bridge hands, as zan_pion_attach does after embed_attach): the fake host never
+// gives a closed id out again. A rail's first frame is Invar's own receipt, not told from here.
+import "lg"
+import "shell_ui"
+import "signals"
+import "ui"
+import "view"
+
+fn rail_json(lease : Int64, shown : Int) -> String {
+  rail_json_raw(lease.to_string(), shown)
+}
+
+fn rail_json_raw(lease : String, shown : Int) -> String {
+  "{\"peekRailOnly\":true,\"peekRail\":{\"lease\":" + lease + ",\"shown\":" + shown.to_string() +
+  ",\"close\":0,\"expand\":0,\"split\":0}}"
+}
+
+fn told_count(told : Array[(Int, String, String)], wid : Int, method : String) -> Int {
+  let mut n = 0
+  for e in told {
+    if e.0 == wid && e.1 == method {
+      n += 1
+    }
+  }
+  n
+}
+
+fn lease_run(body : (ui::Tester, Array[(Int, String, String)]) -> Unit) -> Unit {
+  with_zan_test_globals(fn() {
+    let told : Array[(Int, String, String)] = []
+    let keep_closed = surface_closed_tell.v
+    surface_closed_tell.v = fn(wid : Int, method : String, params : String) -> Unit {
+      if method != "" {
+        told.push((wid, method, params))
+      }
+    }
+    install_surface_hooks()
+    let t = ui::Tester::new(fn(_c : ui::Ctx) -> Unit { () }, w=400.0, h=300.0, windows_beside=true)
+    ui::set_window_tree(fn(wid : Int, what : String) { resolve_surface_builder(wid, what) })
+    body(t, told)
+    t.dispose()
+    surface_closed_tell.v = keep_closed
+  })
+}
+
+fn frame_of(wid : Int, at : Double) -> Unit {
+  let _ = ui::window_frame(wid, 136.0, 152.0, 2.0, at)
+}
+
+test "rail lease: bound at attach: only that lease writes, whichever push comes first" {
+  lease_run(fn(t, _told) {
+    let wid = ui::window_open_here("peek_rail")
+    register_attached_surface(wid, "peek_rail", lease=11)
+    route_snapshot(wid, rail_json(22L, 1))
+    route_snapshot(wid, rail_json(0L, 1))
+    route_snapshot(wid, rail_json(11L, 3))
+    match peek_rails_by_wid.get(wid) {
+      Some(s) => debug_assert(s.untracked().shown == 3, "only lease 11's layout")
+      None => debug_assert(false, "rail registered")
+    }
+    // The id taken again by another rail: the old host's push before the new one's first is refused.
+    t.close_window_beside(wid)
+    t.frame()
+    register_attached_surface(wid, "peek_rail", lease=33)
+    route_snapshot(wid, rail_json(11L, 3))
+    match peek_rails_by_wid.get(wid) {
+      Some(s) => debug_assert(s.untracked() == shell_ui::PeekRailState::empty(), "untouched by the old lease")
+      None => debug_assert(false, "rail registered")
+    }
+    route_snapshot(wid, rail_json(33L, 2))
+    match peek_rails_by_wid.get(wid) {
+      Some(s) => debug_assert(s.untracked().shown == 2, "the new lease writes")
+      None => debug_assert(false, "rail registered")
+    }
+  })
+}
+
+test "rail lease: none bound (no lease handed): no push taken, nothing told on close" {
+  lease_run(fn(t, told) {
+    let wid = ui::window_open_here("peek_rail")
+    register_attached_surface(wid, "peek_rail")
+    route_snapshot(wid, rail_json(11L, 3))
+    match peek_rails_by_wid.get(wid) {
+      Some(s) => debug_assert(s.untracked() == shell_ui::PeekRailState::empty(), "nothing taken")
+      None => debug_assert(false, "rail registered")
+    }
+    t.close_window_beside(wid)
+    t.frame()
+    debug_assert(told.length() == 0, "nothing told")
+  })
+}
+
+test "rail lease: closed before any push: the right host told" {
+  lease_run(fn(t, told) {
+    let wid = ui::window_open_here("peek_rail")
+    register_attached_surface(wid, "peek_rail", lease=11)
+    t.close_window_beside(wid)
+    t.frame()
+    debug_assert(told.length() == 1 && told[0].1 == "peekRailGone" && told[0].2 == "{\"lease\":11}", "gone, lease 11")
+  })
+}
+
+test "rail lease: a texture attach never makes a rail" {
+  debug_assert(!texture_kind_allowed("peek_rail") && texture_kind_allowed("sidebar") && texture_kind_allowed("tex_probe"),
+    "peek_rail refused on the texture path, others as before")
+}
+
+test "rail lease: Invar closing the window tells the host once, forgets every route, and the id taken again is the new one's" {
+  lease_run(fn(t, told) {
+    let wid = ui::window_open_here("peek_rail")
+    register_attached_surface(wid, "peek_rail", lease=11)
+    route_snapshot(wid, rail_json(11L, 3))
+    frame_of(wid, 10.0)
+    t.close_window_beside(wid)
+    t.frame()
+    debug_assert(told_count(told, wid, "peekRailGone") == 1, "gone told once")
+    debug_assert(!peek_rails_by_wid.contains(wid) && !rail_leases_by_wid.contains(wid), "routes forgotten")
+    // The id taken by a page menu: the old rail's late push neither reaches nor empties it; the menu's own does.
+    register_attached_surface(wid, "context_menu")
+    let menu = page_menus_by_wid.get(wid)
+    match menu {
+      Some(m) => m.set({ ..m.untracked(), level: 7 })
+      None => debug_assert(false, "menu registered")
+    }
+    route_snapshot(wid, rail_json(11L, 3))
+    match page_menus_by_wid.get(wid) {
+      Some(m) => debug_assert(m.untracked().level == 7, "a rail's late push does not empty a menu")
+      None => debug_assert(false, "menu kept")
+    }
+    // Taken by another rail: its lease binds; the old one's is dropped.
+    register_attached_surface(wid, "peek_rail", lease=33)
+    debug_assert(!page_menus_by_wid.contains(wid), "the menu's route goes with the attach that takes the id")
+    route_snapshot(wid, rail_json(33L, 2))
+    route_snapshot(wid, rail_json(11L, 3))
+    match peek_rails_by_wid.get(wid) {
+      Some(s) => debug_assert(s.untracked().shown == 2, "the new lease's layout only")
+      None => debug_assert(false, "rail registered")
+    }
+    debug_assert(told_count(told, wid, "peekRailGone") == 1, "the new rail is not told gone")
+  })
+}
+
+test "rail lease: an explicit detach forgets first, so nothing is told; a close told while closing is not told twice" {
+  lease_run(fn(t, told) {
+    let wid = ui::window_open_here("peek_rail")
+    register_attached_surface(wid, "peek_rail", lease=11)
+    route_snapshot(wid, rail_json(11L, 3))
+    zan_pion_detach(wid)
+    t.frame()
+    debug_assert(told.length() == 0, "the host ended it: no gone")
+    debug_assert(!peek_rails_by_wid.contains(wid), "routes forgotten")
+    // A host that, told gone, closes again in the call: told once, nothing left.
+    let wid2 = ui::window_open_here("peek_rail")
+    register_attached_surface(wid2, "peek_rail", lease=12)
+    route_snapshot(wid2, rail_json(12L, 3))
+    surface_closed_tell.v = fn(w : Int, m : String, p : String) -> Unit {
+      if m != "" {
+        told.push((w, m, p))
+      }
+      if m == "peekRailGone" {
+        zan_pion_detach(w)
+        t.close_window_beside(w)
+      }
+    }
+    t.close_window_beside(wid2)
+    t.frame()
+    t.frame()
+    debug_assert(told_count(told, wid2, "peekRailGone") == 1, "told once, re-entered or not")
+    debug_assert(!peek_rails_by_wid.contains(wid2) && !rail_leases_by_wid.contains(wid2), "nothing left")
+  })
+}
+
+test "rail lease: fifty opens and closes leave nothing behind and tell each close once" {
+  lease_run(fn(t, told) {
+    let before = ui::windows_open_here().length()
+    for i in 0..<50 {
+      let wid = ui::window_open_here("peek_rail")
+      register_attached_surface(wid, "peek_rail", lease=100 + i)
+      route_snapshot(wid, rail_json((100 + i).to_int64(), 3))
+      frame_of(wid, 10.0 + i.to_double())
+      if i % 2 == 0 {
+        t.close_window_beside(wid)
+      } else {
+        zan_pion_detach(wid)
+      }
+      t.frame()
+    }
+    let mut gone = 0
+    for e in told {
+      if e.1 == "peekRailGone" { gone += 1 }
+    }
+    debug_assert(gone == 25, "each Invar close told once (explicit detaches not)")
+    debug_assert(peek_rails_by_wid.length() == 0 && rail_leases_by_wid.length() == 0, "no route or lease left")
+    debug_assert(ui::windows_open_here().length() == before, "no window left open")
+  })
+}
+
+test "rail lease: a page payload merely saying peekRailOnly (a title) routes as before" {
+  lease_run(fn(_t, _told) {
+    let wid = ui::window_open_here("context_menu")
+    register_attached_surface(wid, "context_menu")
+    route_snapshot(wid, "{\"pageMenuOnly\":true,\"title\":\"peekRailOnly\",\"menu\":{\"epoch\":1,\"items\":[{\"type\":\"command\",\"id\":42,\"label\":\"peekRailOnly\"}],\"path\":[]}}")
+    match page_menus_by_wid.get(wid) {
+      Some(m) => debug_assert(m.untracked().items.length() == 1, "routed to its menu, not swallowed")
+      None => debug_assert(false, "menu registered")
+    }
+  })
+}
+
+test "rail lease: a host told gone that attaches again in the call keeps its new route" {
+  lease_run(fn(t, told) {
+    let wid = ui::window_open_here("peek_rail")
+    register_attached_surface(wid, "peek_rail", lease=11)
+    route_snapshot(wid, rail_json(11L, 3))
+    surface_closed_tell.v = fn(w : Int, m : String, p : String) -> Unit {
+      if m != "" {
+        told.push((w, m, p))
+      }
+      if m == "peekRailGone" {
+        register_attached_surface(w, "peek_rail", lease=44)  // the id taken again in the call
+        route_snapshot(w, rail_json(44L, 1))
+      }
+    }
+    t.close_window_beside(wid)
+    t.frame()
+    debug_assert(told_count(told, wid, "peekRailGone") == 1 && told[0].2 == "{\"lease\":11}", "told once, the old lease")
+    match peek_rails_by_wid.get(wid) {
+      Some(s) => debug_assert(s.untracked().shown == 1 && rail_leases_by_wid.get(wid) == Some(44), "the new route lives")
+      None => debug_assert(false, "the route registered in the call survives")
+    }
+  })
+}
+
+test "rail lease: only whole numbers from 1 to 2147483647 are leases, pushed or handed at attach" {
+  lease_run(fn(_t, _told) {
+    for case in [(0, false), (1, true), (2147483647, true), (-1, false)] {
+      debug_assert(peek_rail_lease_valid(case.0) == case.1, "lease range")
+    }
+    let wid = ui::window_open_here("peek_rail")
+    register_attached_surface(wid, "peek_rail", lease=0)
+    debug_assert(!rail_leases_by_wid.contains(wid), "0 binds nothing")
+    let top = ui::window_open_here("peek_rail")
+    register_attached_surface(top, "peek_rail", lease=2147483647)
+    // Pushed: the bound one, and nothing else that might round or wrap to it.
+    for raw in ["2147483647.5", "2147483648", "4294967295", "-2147483647", "1e10"] {
+      route_snapshot(top, rail_json_raw(raw, 1))
+    }
+    match peek_rails_by_wid.get(top) {
+      Some(s) => debug_assert(s.untracked() == shell_ui::PeekRailState::empty(), "none of those taken")
+      None => debug_assert(false, "rail registered")
+    }
+    route_snapshot(top, rail_json_raw("2147483647", 2))
+    match peek_rails_by_wid.get(top) {
+      Some(s) => debug_assert(s.untracked().shown == 2, "the upper bound itself taken")
+      None => debug_assert(false, "rail registered")
+    }
+    let low = ui::window_open_here("peek_rail")
+    register_attached_surface(low, "peek_rail", lease=11)
+    route_snapshot(low, rail_json_raw("11.5", 1))
+    route_snapshot(low, rail_json_raw("10.9999999999", 1))
+    match peek_rails_by_wid.get(low) {
+      Some(s) => debug_assert(s.untracked() == shell_ui::PeekRailState::empty(), "fractions never taken")
+      None => debug_assert(false, "rail registered")
+    }
+  })
+}
+
+test "rail lease: Invar's close lets go of diagnostics and the bridge entry (once, last), a non-rail id too" {
+  lease_run(fn(t, _told) {
+    let closed : Array[(Int, String)] = []
+    surface_closed_tell.v = fn(wid : Int, method : String, _params : String) -> Unit {
+      closed.push((wid, method))
+      // At the call, everything of the id on this side is gone already.
+      debug_assert(!peek_rails_by_wid.contains(wid) && !diagnostic_surfaces.contains(wid) && !stores_by_wid.contains(wid),
+        "routes and diagnostics let go of before the bridge is told")
+    }
+    let rail = ui::window_open_here("peek_rail")
+    register_attached_surface(rail, "peek_rail", lease=11)
+    let side = ui::window_open_here("sidebar")
+    register_attached_surface(side, "sidebar")
+    debug_assert(diagnostic_surfaces.contains(rail) && diagnostic_surfaces.contains(side), "diagnosed while open")
+    t.close_window_beside(rail)
+    t.close_window_beside(side)
+    t.frame()
+    debug_assert(closed.length() == 2 && closed[0] == (rail, "peekRailGone") && closed[1] == (side, ""),
+      "each id's bridge entry let go of once; only the rail's host told")
+    debug_assert(!diagnostic_surfaces.contains(rail) && !diagnostic_surfaces.contains(side), "no diagnostics left")
+  })
+}
+
+test "rail lease: a host that attaches again in the close's call keeps its routes and diagnostics" {
+  lease_run(fn(t, _told) {
+    let wid = ui::window_open_here("peek_rail")
+    register_attached_surface(wid, "peek_rail", lease=11)
+    surface_closed_tell.v = fn(w : Int, method : String, _params : String) -> Unit {
+      if method == "peekRailGone" {
+        register_attached_surface(w, "peek_rail", lease=12)  // B takes the id in the call
+      }
+    }
+    t.close_window_beside(wid)
+    t.frame()
+    debug_assert(peek_rails_by_wid.contains(wid) && rail_leases_by_wid.get(wid) == Some(12) &&
+      diagnostic_surfaces.contains(wid), "B's routes, lease and diagnostics survive the close of A")
+  })
+}
+
+test "rail lease: an explicit detach lets the bridge entry go once with nothing told; the id taken next is left be" {
+  lease_run(fn(t, _told) {
+    let closed : Array[(Int, String)] = []
+    surface_closed_tell.v = fn(wid : Int, method : String, _params : String) -> Unit { closed.push((wid, method)) }
+    let wid = ui::window_open_here("peek_rail")
+    register_attached_surface(wid, "peek_rail", lease=11)
+    zan_pion_detach(wid)  // the host's detach: the bridge cleared the entry before this
+    register_attached_surface(wid, "peek_rail", lease=12)  // B takes the id
+    t.frame()
+    debug_assert(closed.length() == 1 && closed[0] == (wid, ""), "once, nothing told (it was the host's own)")
+    debug_assert(rail_leases_by_wid.get(wid) == Some(12) && diagnostic_surfaces.contains(wid), "B left be")
+  })
+}
+
+test "rail lease: a non-rail closed by Invar tells nobody; a rail taking its id after is its own" {
+  lease_run(fn(t, told) {
+    let closed : Array[(Int, String)] = []
+    let keep = surface_closed_tell.v
+    surface_closed_tell.v = fn(wid : Int, method : String, params : String) -> Unit {
+      closed.push((wid, method))
+      keep(wid, method, params)
+    }
+    let wid = ui::window_open_here("sidebar")
+    register_attached_surface(wid, "sidebar")
+    t.close_window_beside(wid)
+    t.frame()
+    register_attached_surface(wid, "peek_rail", lease=13)
+    route_snapshot(wid, rail_json(13L, 2))
+    debug_assert(closed.length() == 1 && closed[0] == (wid, "") && told.length() == 0, "nobody told for the sidebar")
+    match peek_rails_by_wid.get(wid) {
+      Some(s) => debug_assert(s.untracked().shown == 2, "the rail taking the id writes")
+      None => debug_assert(false, "rail registered")
+    }
+  })
+}

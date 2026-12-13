@@ -1,0 +1,235 @@
+// zan_invar_bridge.c compiled as it is, its Pion and Invar calls stubbed
+// (Mock host), run by zan_invar_bridge_lease_test.py: what a Peek rail's
+// attach hands Pion (its host's token as its lease: 1..INT32_MAX, never an
+// address; refused without one or without invoke_json), what any other
+// attach hands (nothing of its context), and what an id given out again keeps
+// of its last host (nothing).
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+
+#include "zan_invar_abi.h"
+
+static int32_t g_pion_lease = -1;
+static int g_pion_attaches = 0;
+static int32_t g_next_attach_sid = 5;
+static int32_t g_last_detached_sid = -1;
+static int g_detach_saw_active = -1;
+static void* g_invoked_ctx = 0;
+static int g_invokes = 0;
+
+int32_t zan_pion_attach(const char* k, int32_t c, int32_t lease) {
+  (void)k;
+  (void)c;
+  ++g_pion_attaches;
+  g_pion_lease = lease;
+  return g_next_attach_sid;
+}
+int32_t zan_pion_init(void) { return 1; }
+int32_t zan_pion_attach_texture(const char* k, int32_t pw, int32_t ph, double s, int32_t c) {
+  (void)k; (void)pw; (void)ph; (void)s; (void)c;
+  return -1;
+}
+void* zan_pion_container(int32_t s) { (void)s; return 0; }
+void zan_pion_push_snapshot(int32_t s, const char* j) { (void)s; (void)j; }
+void zan_pion_invoke_reply(int32_t s, int64_t r, int32_t ok, const char* j) { (void)s; (void)r; (void)ok; (void)j; }
+void zan_pion_set_insets(int32_t s, int32_t t, int32_t l) { (void)s; (void)t; (void)l; }
+void zan_pion_set_sidebar_corners(int32_t s, int32_t t, int32_t b) { (void)s; (void)t; (void)b; }
+void zan_pion_detach(int32_t s);
+void zan_pion_tick(void) {}
+void zan_pion_set_host_pump(int32_t a) { (void)a; }
+void zan_pion_put_site_icon(const char* k, const char* h, const uint8_t* p, int32_t n) { (void)k; (void)h; (void)p; (void)n; }
+void* mb_embed_view(int32_t w) { (void)w; return 0; }
+#if defined(_WIN32) || defined(__APPLE__)
+// Invar's receipt (win.h / apple.h), recorded.
+static zan_invar_presented_fn g_presented_fn = 0;
+static int32_t g_receipt_wid = 0;
+static uint64_t g_receipt_cancelled = 0;
+void mb_embed_set_presented_callback(zan_invar_presented_fn fn) { g_presented_fn = fn; }
+uint64_t mb_embed_request_presented(int32_t wid) {
+  g_receipt_wid = wid;
+  return 77;
+}
+void mb_embed_cancel_presented(int32_t wid, uint64_t ticket) {
+  g_receipt_wid = wid;
+  g_receipt_cancelled = ticket;
+}
+static void Presented(int32_t wid, uint64_t ticket) { (void)wid; (void)ticket; }
+#endif
+#if defined(_WIN32)
+void* mb_render_device_acquire(uint64_t* gen_out) { (void)gen_out; return 0; }
+int mb_render_is_software_fallback(void) { return 0; }
+void mb_embed_resize_texture(int32_t wid, int32_t pw, int32_t ph, double scale) {
+  (void)wid; (void)pw; (void)ph; (void)scale;
+}
+void mb_embed_set_texture_visible(int32_t wid, int32_t visible) { (void)wid; (void)visible; }
+void mb_embed_set_texture_ready_callback(
+    void (*fn)(int32_t, int32_t, void*, uint64_t, int32_t, int32_t, uint64_t)) {
+  (void)fn;
+}
+int32_t mb_embed_release_texture_slot(int32_t wid, int32_t slot_idx, uint64_t gen,
+                                      uint64_t frame_serial) {
+  (void)wid; (void)slot_idx; (void)gen; (void)frame_serial;
+  return 0;
+}
+void mb_embed_inject_pointer(int32_t wid, int32_t kind, double x, double y, int32_t button) {
+  (void)wid; (void)kind; (void)x; (void)y; (void)button;
+}
+void mb_embed_inject_wheel(int32_t wid, double x, double y, double dx, double dy, int32_t mods) {
+  (void)wid; (void)x; (void)y; (void)dx; (void)dy; (void)mods;
+}
+int32_t mb_embed_get_cursor(int32_t wid) { (void)wid; return 0; }
+void mb_render_set_preferred_adapter_luid(uint32_t low_part, int32_t high_part) {
+  (void)low_part; (void)high_part;
+}
+#endif
+
+#include "../packages/zan_shell/src/zan_invar_bridge.c"
+
+static int g_detach_calls = 0;
+void zan_pion_detach(int32_t s) {
+  ++g_detach_calls;
+  g_last_detached_sid = s;
+  if (s > 0 && s < ZAN_MAX_SURFACES) {
+    g_detach_saw_active = g_hosts[s].active;
+  }
+}
+static int g_detach_in_call_tells = 0;
+static void DetachInCall(void* ctx, uint64_t req, const char* m, uint32_t ml, const char* p, uint32_t pl) {
+  (void)ctx; (void)req; (void)m; (void)ml; (void)p; (void)pl;
+  ++g_detach_in_call_tells;
+  zan_invar_detach(5);
+}
+static const ZanInvarHostVtable detach_in_call_vt = {sizeof(ZanInvarHostVtable), 0, DetachInCall, 0, 0};
+
+static void Invoke(void* ctx, uint64_t req, const char* m, uint32_t ml, const char* p, uint32_t pl) {
+  (void)req; (void)m; (void)ml; (void)p; (void)pl;
+  g_invoked_ctx = ctx;
+  ++g_invokes;
+}
+static void StaleReady(void* ctx, int32_t sid, int32_t slot, void* h, uint64_t gen, int32_t pw, int32_t ph,
+                       uint64_t fs) {
+  (void)ctx; (void)sid; (void)slot; (void)h; (void)gen; (void)pw; (void)ph; (void)fs;
+}
+
+static void* g_closed_ctx = 0;
+static int g_closed_saw_active = -1;
+static int g_closed_calls = 0;
+static void Reenter(void* ctx, uint64_t req, const char* m, uint32_t ml, const char* p, uint32_t pl);
+static const ZanInvarHostVtable reenter_vt = {sizeof(ZanInvarHostVtable), 0, Reenter, 0, 0};
+static void Reenter(void* ctx, uint64_t req, const char* m, uint32_t ml, const char* p, uint32_t pl) {
+  (void)req; (void)m; (void)ml; (void)p; (void)pl;
+  ++g_closed_calls;
+  g_closed_ctx = ctx;
+  g_closed_saw_active = g_hosts[5].active;
+  zan_invar_attach("peek_rail", 9, 1, &reenter_vt, (void*)(uintptr_t)22);  // B takes id 5 in the call
+}
+
+static int g_bad = 0;
+static void Check(int ok, const char* what) {
+  if (!ok) {
+    printf("ZAN_INVAR_BRIDGE_LEASE_FAIL: %s\n", what);
+    ++g_bad;
+  }
+}
+
+static int Refused(const char* kind, const ZanInvarHostVtable* vt, uintptr_t ctx) {
+  const int before = g_pion_attaches;
+  return zan_invar_attach(kind, (uint32_t)strlen(kind), 1, vt, (void*)ctx) == -1 && g_pion_attaches == before;
+}
+
+int main(void) {
+  const ZanInvarHostVtable vt = {sizeof(ZanInvarHostVtable), 0, Invoke, 0, 0};
+  // The frozen 3b's display-only vtable: no invoke_json.
+  const ZanInvarHostVtable display_only = {sizeof(ZanInvarHostVtable), 0, 0, 0, 0};
+  zan_invar_init(ZAN_INVAR_ABI_VERSION);
+
+  Check(zan_invar_attach("peek_rail", 9, 1, &vt, (void*)(uintptr_t)7) == 5 && g_pion_lease == 7,
+        "a rail's token handed to Pion as its lease");
+  Check(zan_invar_attach("peek_rail", 9, 1, &vt, (void*)(uintptr_t)INT32_MAX) == 5 && g_pion_lease == INT32_MAX,
+        "the upper bound handed as it is");
+  Check(Refused("peek_rail", &vt, 0), "a rail with token 0 refused");
+  Check(Refused("peek_rail", &vt, (uintptr_t)INT32_MAX + 1u), "a rail token past INT32_MAX refused");
+  Check(Refused("peek_rail", &vt, (uintptr_t)&g_bad), "a rail context that is an address refused");
+  Check(Refused("peek_rail", &display_only, 7), "a rail without invoke_json (the old display-only vtable) refused");
+
+  int local = 0;
+  Check(zan_invar_attach("sidebar", 7, 0, &vt, &local) == 5 && g_pion_lease == 0 && g_hosts[5].host_ctx == &local,
+        "a sidebar: its context kept here, never handed on");
+  Check(zan_invar_attach("toast", 5, 1, &display_only, &local) == 5 && g_pion_lease == 0,
+        "other kinds attach without invoke_json as before");
+
+  g_next_attach_sid = ZAN_MAX_SURFACES;
+  g_last_detached_sid = -1;
+  Check(zan_invar_attach("sidebar", 7, 0, &vt, &local) == -1 && g_last_detached_sid == ZAN_MAX_SURFACES,
+        "sid >= ZAN_MAX_SURFACES detached before returning -1");
+  g_next_attach_sid = 5;
+
+  g_hosts[5].on_texture_ready = StaleReady;
+  g_hosts[5].active = 1;
+  zan_invar_attach("peek_rail", 9, 1, &vt, (void*)(uintptr_t)9);
+  Check(g_hosts[5].on_texture_ready == 0, "an attach keeps nothing of the id's last host (its texture callback)");
+
+  zan_bridge_invoke_json(5, 1, "peekRailDrawn", 13, "{}", 2);
+  Check(g_invoked_ctx == (void*)(uintptr_t)9, "a tell reaches the id's current host");
+  zan_invar_detach(5);
+  Check(g_detach_saw_active == 0, "detach: the host's entry cleared before Pion's");
+  const int invokes = g_invokes;
+  zan_bridge_invoke_json(5, 2, "peekRailGone", 12, "{}", 2);
+  Check(g_invokes == invokes, "after a detach a late tell reaches nobody");
+
+  // Invar closes an id: the entry let go of first, the kept callback told after; a host attaching again in the call
+  // (taking the same id) keeps its entry; with no method nothing is told; a bad id is ignored.
+  zan_invar_attach("peek_rail", 9, 1, &reenter_vt, (void*)(uintptr_t)21);
+  zan_bridge_surface_closed(5, "peekRailGone", 12, "{\"lease\":21}", 13);
+  Check(g_closed_ctx == (void*)(uintptr_t)21 && g_closed_saw_active == 0, "told with the kept context after the entry went");
+  Check(g_hosts[5].active && g_hosts[5].host_ctx == (void*)(uintptr_t)22, "B, attached in the call, keeps its entry");
+  const int before_close = g_closed_calls;
+  zan_bridge_surface_closed(5, 0, 0, 0, 0);
+  Check(!g_hosts[5].active && g_closed_calls == before_close, "no method: entry let go of, nobody told");
+  zan_bridge_surface_closed(0, "peekRailGone", 12, "{}", 2);
+  zan_bridge_surface_closed(ZAN_MAX_SURFACES, "peekRailGone", 12, "{}", 2);
+  Check(g_closed_calls == before_close, "bad ids ignored");
+
+  // A rail's gone, and its host detaching the id explicitly inside that call: Pion's detach once, the entry clear,
+  // nothing told twice.
+  g_detach_calls = 0;
+  zan_invar_attach("peek_rail", 9, 1, &detach_in_call_vt, (void*)(uintptr_t)31);
+  const int calls_before = g_detach_in_call_tells;
+  zan_bridge_surface_closed(5, "peekRailGone", 12, "{\"lease\":31}", 13);
+  Check(g_detach_in_call_tells == calls_before + 1 && g_detach_calls == 1 && !g_hosts[5].active,
+        "an explicit detach in the gone call: once, entry clear");
+  // A non-rail with invoke_json (a sidebar) closed by Invar: its entry and texture callback go, its host is not called.
+  zan_invar_attach("sidebar", 7, 0, &vt, &local);
+  g_hosts[5].on_texture_ready = StaleReady;
+  const int invokes_before = g_invokes;
+  zan_bridge_surface_closed(5, 0, 0, 0, 0);
+  Check(!g_hosts[5].active && !g_hosts[5].on_texture_ready && g_invokes == invokes_before,
+        "a non-rail's close: nothing told, nothing of it kept");
+
+#if defined(_WIN32) || defined(__APPLE__)
+  // Invar's receipt of a frame presented: asked only of an id attached here, as Invar's own; its callback and its
+  // withdrawal passed through as they are.
+  Check((zan_invar_capabilities() & ZAN_INVAR_CAP_PRESENTED) != 0, "receipts said");
+  zan_invar_set_presented_callback(Presented);
+  Check(g_presented_fn == Presented, "the callback is Invar's");
+  g_receipt_wid = 0;
+  Check(zan_invar_request_presented(5) == 0 && g_receipt_wid == 0, "an id not attached here: no ticket, Invar not asked");
+  Check(zan_invar_request_presented(0) == 0 && zan_invar_request_presented(ZAN_MAX_SURFACES) == 0 && g_receipt_wid == 0,
+        "bad ids: no ticket");
+  zan_invar_attach("peek_rail", 9, 1, &vt, (void*)(uintptr_t)41);
+  Check(zan_invar_request_presented(5) == 77 && g_receipt_wid == 5, "an attached id: Invar's ticket for its window");
+  zan_invar_cancel_presented(5, 77);
+  Check(g_receipt_cancelled == 77, "withdrawn as asked");
+  zan_invar_detach(5);
+#else
+  Check((zan_invar_capabilities() & ZAN_INVAR_CAP_PRESENTED) == 0, "no receipts where Invar has none");
+#endif
+
+  if (g_bad) {
+    printf("zan_invar_bridge_lease_probe: FAIL (%d)\n", g_bad);
+    return 1;
+  }
+  printf("ZAN_INVAR_BRIDGE_LEASE_PASS\n");
+  return 0;
+}

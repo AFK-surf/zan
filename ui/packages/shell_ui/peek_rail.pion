@@ -1,0 +1,270 @@
+///| Peek's side buttons (Zen Glance's side container): Close, Open as Tab and Split View as 32pt circles in a column
+///| 12pt in and 12pt apart, their 16pt glyphs in the system accent on #1C1C1C (#E2E2E2 dark) with 4% of the accent
+///| mixed in, under a soft 12pt glow (`0 0 12px 1px`, 7% black). Hovered #292929 (#CCCCCC) and 2% bigger, pressed 2%
+///| smaller, its fill easing over 50ms; a disabled glyph at half opacity. Esc in a focused field turns Close into a
+///| red pill whose "Confirm" label slides out (CSS `ease` over 200ms: 8pt of gap and min(label, 64pt) of words, both
+///| times the progress). Display only: the host's native buttons laid over these take the pointer, the keyboard and
+///| accessibility and push what each one is doing here, the pill's gap and label width included, so what is drawn
+///| and what is pressed are always as wide, and where the first button is and how far apart they are (fewer, closer
+///| together, in a low window), so they are drawn where they are pressed.
+
+import "lg"
+import "motion"
+import "paint"
+import "signals"
+import "ui"
+import "view"
+
+pub let PEEK_HOVER : Int = 1
+pub let PEEK_PRESS : Int = 2
+pub let PEEK_FOCUS : Int = 4
+pub let PEEK_OFF : Int = 8
+
+pub let PEEK_RAIL_BUTTON : Double = 32.0
+pub let PEEK_RAIL_PAD : Double = 12.0
+pub let PEEK_RAIL_GAP : Double = 12.0
+///| Room round the rail for its glow (sigma 6 plus 1pt of spread clears 2.5 sigma past the 12pt padding).
+pub let PEEK_RAIL_ROOM : Double = 4.0
+pub let PEEK_CONFIRM_RED : Int64 = 0xDC3545FFL
+
+#derive(Eq)
+pub struct PeekRailState {
+  /// PEEK_* flags of Close, Open as Tab and Split View.
+  pub close : Int
+  pub expand : Int
+  pub split : Int
+  pub confirming : Bool
+  pub dark : Bool
+  pub accent : Int64
+  pub label : String
+  /// The Close pill's gap after its glyph and width of words, as the host lays them out.
+  pub pill_gap : Double
+  pub pill_label : Double
+  /// The width the host measured the words at in its own font (at most 64pt): the words are drawn no wider, so the
+  /// last letter shows whole in the pill however the two fonts' widths differ.
+  pub pill_words : Double
+  /// Where the first button's corner is in the surface, how far apart the buttons are, and how many are shown.
+  pub inset_left : Double
+  pub inset_top : Double
+  pub spacing : Double
+  pub shown : Int
+}
+
+pub fn PeekRailState::empty() -> PeekRailState {
+  PeekRailState::{
+    close: 0,
+    expand: 0,
+    split: 0,
+    confirming: false,
+    dark: false,
+    accent: 0x0A84FFFFL,
+    label: "Confirm",
+    pill_gap: 0.0,
+    pill_label: 0.0,
+    pill_words: 0.0,
+    inset_left: PEEK_RAIL_ROOM + PEEK_RAIL_PAD,
+    inset_top: PEEK_RAIL_ROOM + PEEK_RAIL_PAD,
+    spacing: PEEK_RAIL_GAP,
+    shown: 3,
+  }
+}
+
+fn peek_flag(flags : Int, bit : Int) -> Bool {
+  (flags & bit) != 0
+}
+
+///| The fill of a button with `flags`.
+pub fn peek_rail_fill(s : PeekRailState, flags : Int, confirm : Bool) -> Int64 {
+  if confirm {
+    return PEEK_CONFIRM_RED
+  }
+  let on = !peek_flag(flags, PEEK_OFF) && (peek_flag(flags, PEEK_HOVER) || peek_flag(flags, PEEK_PRESS))
+  if on {
+    if s.dark { 0xCCCCCCFFL } else { 0x292929FFL }
+  } else {
+    shell_mix(if s.dark { 0xE2E2E2FFL } else { 0x1C1C1CFFL }, s.accent | 0xFFL, 0.04)
+  }
+}
+
+///| The scale a button with `flags` is drawn at.
+pub fn peek_rail_scale(flags : Int) -> Double {
+  if peek_flag(flags, PEEK_OFF) {
+    1.0
+  } else if peek_flag(flags, PEEK_PRESS) {
+    0.98
+  } else if peek_flag(flags, PEEK_HOVER) {
+    1.02
+  } else {
+    1.0
+  }
+}
+
+///| The ring a button with `flags` shows (the host's keyboard focus).
+pub fn peek_rail_ring(s : PeekRailState, flags : Int) -> (Double, Int64) {
+  if peek_flag(flags, PEEK_FOCUS) { (2.0, s.accent | 0xFFL) } else { (0.0, 0L) }
+}
+
+///| The size the words are drawn at: 12pt, or less by as much as the host measured them narrower (by at most a tenth;
+///| past that they are cut at the pill's edge as Zen cuts them).
+pub fn peek_rail_word_size(s : PeekRailState, measured : Double) -> Double {
+  if s.pill_words <= 0.0 || measured <= s.pill_words {
+    12.0
+  } else {
+    let k = s.pill_words / measured
+    12.0 * (if k < 0.9 { 0.9 } else { k })
+  }
+}
+
+fn peek_ink(s : PeekRailState, flags : Int, confirm : Bool) -> Int64 {
+  let ink = if confirm { 0xFFFFFFFFL } else { s.accent | 0xFFL }
+  if peek_flag(flags, PEEK_OFF) { lg::alpha(ink, 0.5) } else { ink }
+}
+
+fn peek_line(pts : Array[Double], scale : Double) -> (Array[Double], Bool) {
+  let out : Array[Double] = []
+  for p in pts {
+    out.push(p * scale)
+  }
+  (out, false)
+}
+
+///| Glyphs on a 24-unit grid: two arrows out to opposite corners (Open as Tab) and a page split down the middle
+///| (Split View); Close is the icon set's cross.
+pub fn peek_rail_glyph(name : String, size : Double, ink : Int64) -> Array[paint::Shape] {
+  let k = size / 24.0
+  let w = if 1.75 * k > 1.0 { 1.75 * k } else { 1.0 }
+  match name {
+    "expand" => [
+      paint::shape_of([
+        peek_line([13.5, 10.5, 19.0, 5.0], k),
+        peek_line([14.0, 5.0, 19.0, 5.0, 19.0, 10.0], k),
+        peek_line([10.5, 13.5, 5.0, 19.0], k),
+        peek_line([5.0, 14.0, 5.0, 19.0, 10.0, 19.0], k),
+      ], stroke=ink, width=w),
+    ]
+    "split" => [
+      paint::shape_of([
+        (peek_line([6.0, 5.0, 18.0, 5.0, 20.0, 7.0, 20.0, 17.0, 18.0, 19.0, 6.0, 19.0, 4.0, 17.0, 4.0, 7.0], k).0, true),
+        peek_line([12.0, 5.0, 12.0, 19.0], k),
+      ], stroke=ink, width=w),
+    ]
+    _ => shell_icon_shapes(name, size, ink)
+  }
+}
+
+fn build_peek_rail_button(
+  column : view::View,
+  state : signals::Signal[PeekRailState],
+  index : Int,
+  glyph : String,
+) -> Unit {
+  let flags = fn() -> Int {
+    let s = state.get()
+    if index == 0 { s.close } else if index == 1 { s.expand } else { s.split }
+  }
+  let confirm = fn() -> Bool { index == 0 && state.get().confirming }
+  let size_way = motion::NodeWay::new(1.0)
+  let fill_way = motion::NodeWay::new(1.0)
+  let fill_from = signals::ref_new(0L)
+  let fill_to = signals::ref_new(0L)
+  let fill_set = signals::ref_new(false)
+  let _ = column.box(fn(b : view::View) -> Unit {
+    let _ = b
+    .row(view::Live::Is(true))
+    .lines_up(view::Live::Is(Some(view::Along::Middle)))
+    .height(view::Live::Is(Some(PEEK_RAIL_BUTTON)))
+    .min_width(view::Live::Is(Some(PEEK_RAIL_BUTTON)))
+    .padding(view::Live::Is((8.0, 0.0, 8.0, 0.0)))
+    .gap(view::Live::By(fn() { if index == 0 { state.get().pill_gap } else { 0.0 } }))
+    .radius(view::Live::Is(PEEK_RAIL_BUTTON / 2.0))
+    .rigid()
+    .points(view::Live::Is(false))
+    .laid_nowhere(view::Live::By(fn() { index >= state.get().shown }))
+    .ground(view::Live::By(fn() { shell_mix(fill_from.v, fill_to.v, fill_way.shown(b)) }))
+    .edge(view::Live::By(fn() { peek_rail_ring(state.get(), flags()) }))
+    .shadow(view::Live::Is((6.0, 0.0, 0x00000012L)))
+    .shadow_outside(view::Live::Is(true))
+    // Zen's `background 0.05s ease`: from what shows now to the new fill.
+    b.reacts(fn() { peek_rail_fill(state.get(), flags(), confirm()) }, fn(to : Int64) -> Unit {
+      // (the first fill is shown at once)
+      fill_from.v = if fill_set.v { shell_mix(fill_from.v, fill_to.v, fill_way.shown(b)) } else { to }
+      fill_to.v = to
+      fill_set.v = true
+      fill_way.put(0.0)
+      fill_way.go(b, 1.0, shell_spec(50.0, ease=shell_ease()))
+    }, at_start=true)
+    b.reacts(fn() { peek_rail_scale(flags()) }, fn(to : Double) -> Unit {
+      size_way.go(b, to, shell_spec(50.0, ease=shell_ease()))
+    }, at_start=true)
+    let _ = b.scale(view::Live::By(fn() {
+      if ui::reduced_motion() { 1.0 } else { size_way.shown(b) }
+    }))
+    let _ = b.box(fn(g : view::View) -> Unit {
+      let _ = g
+      .width(view::Live::Is(Some(16.0)))
+      .height(view::Live::Is(Some(16.0)))
+      .shrink(view::Live::Is(0.0))
+      .points(view::Live::Is(false))
+      .shapes(view::Live::Is(peek_rail_glyph(glyph, 16.0, 0x01010100L)))
+      .tint(view::Live::By(fn() { peek_ink(state.get(), flags(), confirm()) }))
+    })
+    if index == 0 {
+      let _ = b.box(fn(lw : view::View) -> Unit {
+        let _ = lw
+        .shrink(view::Live::Is(0.0))
+        .width(view::Live::By(fn() { Some(state.get().pill_label) }))
+        .clips(view::Live::Is(true))
+        .points(view::Live::Is(false))
+        let _ = lw.box(fn(tw : view::View) -> Unit {
+          // Its words at their full width, cut (not ellipsized) by the pill as it slides, as Zen's overflow is.
+          let _ = tw
+          .rigid()
+          .width(view::Live::By(fn() {
+            let s = state.get()
+            let measured = ui::measure_text_width(s.label, 12.0, weight=500)
+            Some(ui::measure_text_width(s.label, peek_rail_word_size(s, measured), weight=500))
+          }))
+          .points(view::Live::Is(false))
+          let _ = <ui::Text
+            in={tw}
+            size={12.0}
+            weight={500}
+            lines={1}
+            color_by=>{peek_ink(state.get(), flags(), confirm())}
+            text_by=>{state.get().label}
+          />
+          .allow_ellipsis(view::Live::Is(false))
+          .words_look(view::Live::By(fn() {
+            let s = state.get()
+            let size = peek_rail_word_size(s, ui::measure_text_width(s.label, 12.0, weight=500))
+            view::WordsLook::of(size, weight=500, wrap=true, max_lines=1)
+          }))
+        })
+      })
+    }
+  })
+}
+
+///| Mounts the side buttons in a surface 12pt + the widest pill + 12pt wide and 144pt high, with PEEK_RAIL_ROOM more
+///| on every side for their glow (cut by the host at the content area's edges): the buttons where the host says they
+///| are (12pt into the rail and apart by default), the pill only ever growing right, into the room kept for it.
+pub fn build_peek_rail(root : view::View, state : signals::Signal[PeekRailState]) -> Unit {
+  let _ = root
+  .fill()
+  .ground(view::Live::Is(0L))
+  .points(view::Live::Is(false))
+  let _ = root.box(fn(col : view::View) -> Unit {
+    let _ = col
+    .fill()
+    .padding(view::Live::By(fn() {
+      let s = state.get()
+      (s.inset_left, s.inset_top, 0.0, 0.0)
+    }))
+    .gap(view::Live::By(fn() { state.get().spacing }))
+    .lines_up(view::Live::Is(Some(view::Along::Start)))
+    .points(view::Live::Is(false))
+    build_peek_rail_button(col, state, 0, "close")
+    build_peek_rail_button(col, state, 1, "expand")
+    build_peek_rail_button(col, state, 2, "split")
+  })
+}
