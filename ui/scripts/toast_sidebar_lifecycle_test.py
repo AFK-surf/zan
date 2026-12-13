@@ -528,14 +528,17 @@ struct ZanInvarSidebar : public TabStripModelObserver {
   void ScheduleCoalescedSnapshot() {}
   void PushSnapshot() {}
   void RebindActiveSecurityObserver() {}
+  void RebindActiveContentSettingsObserver() {}
 
   std::unique_ptr<ActiveZoomObserver> active_zoom_observer_;
+  std::unique_ptr<int> active_content_settings_observer_;
   std::unique_ptr<int> active_security_observer_;
 
   ZanInvarSidebar() { first.AddObserver(this); }
 
   ~ZanInvarSidebar() override {
     active_zoom_observer_.reset();
+    active_content_settings_observer_.reset();
     active_security_observer_.reset();
     pending_model_observers_.clear();
     pending_archives_.clear();

@@ -170,6 +170,104 @@ fn site_section_title(section : view::View, text : String, dark_by~ : () -> Bool
   })
 }
 
+fn site_permission_label(key : String) -> String {
+  if key == "camera" { "Camera" }
+  else if key == "microphone" { "Microphone" }
+  else if key == "geolocation" { "Location" }
+  else if key == "notifications" { "Notifications" }
+  else if key == "clipboard" { "Clipboard" }
+  else { key }
+}
+
+fn site_permission_icon(key : String) -> String {
+  if key == "camera" { "camera" }
+  else if key == "microphone" { "mic" }
+  else if key == "geolocation" { shell_ui::ICON_PIN }
+  else if key == "notifications" { "bell" }
+  else if key == "clipboard" { shell_ui::ICON_COPY }
+  else { shell_ui::ICON_SHIELD }
+}
+
+fn site_permission_state_words(state : String) -> String {
+  if state == "allow" { "Allow" }
+  else if state == "block" { "Blocked" }
+  else { "Ask" }
+}
+
+fn site_pwa_action_title(state : String, name : String) -> String {
+  if state == "installed" {
+    if name != "" { "Open in " + name } else { "Open in App" }
+  } else {
+    if name != "" { "Install " + name } else { "Install App" }
+  }
+}
+
+fn site_permission_state_color(dark : Bool, state : String) -> Int64 {
+  if state == "allow" {
+    if dark { 0x6EB8FFFFL } else { 0x0052A3FFL }
+  } else if state == "block" {
+    if dark { 0xFF7A85FFL } else { 0xB40014FFL }
+  } else {
+    shell_ui::shell_frame_ink_secondary(dark)
+  }
+}
+
+fn site_permission_row(row : view::View, store : SidebarStore, perm_by : () -> SitePermissionItem, dark_by~ : () -> Bool) -> Unit {
+  let _ = row.row(true).height(28.0).gap(6.0).rigid().lines_up(Some(view::Along::Middle))
+  let _ = row.box(fn(ic : view::View) -> Unit {
+    let _ = ic.width(18.0).height(18.0).rigid().center().points(false)
+    let _ = shell_ui::shell_icon_by(ic, fn() { site_permission_icon(perm_by().key) }, size=14.0, color_by=fn() {
+      let d = dark_by()
+      let p = perm_by()
+      if p.in_use && p.state == "allow" { site_permission_state_color(d, "allow") }
+      else { shell_ui::shell_frame_ink_secondary(d) }
+    })
+  })
+  let _ = row.box(fn(label_box : view::View) -> Unit {
+    let _ = label_box.grow(1.0).basis(0.0).min_width(0.0).points(false)
+    let _ = <ui::Text in={label_box} size={12.0} weight={400} color_by=>{shell_ui::shell_frame_ink(dark_by())} text_by=>{site_permission_label(perm_by().key)} />.allow_ellipsis(true)
+  })
+  let _ = headless::button(
+    row,
+    fn() {
+      let p = perm_by()
+      site_permission_label(p.key) + ": " + site_permission_state_words(p.state)
+    },
+    fn(_) {
+      let p = signals::untracked(perm_by)
+      let next = if p.state == "allow" { "block" } else { "allow" }
+      (store.invoke)("setSitePermission", json_obj_str2("key", p.key, "state", next))
+    },
+    fn(b : view::View, btn : headless::Button) -> Unit {
+      let hover_t = shell_ui::shell_fade(b, fn() { btn.hovered() || btn.pressed() })
+      let _ = b.height(22.0).padding((7.0, 0.0, 7.0, 0.0)).radius(site_tile_r).rigid().center()
+      .focus_ring(fn() { Some((2.0, 0.0, lg::surface_in(b).accent)) }).ring_inset(true)
+      .ground(fn() { site_tile_ground(dark_by(), hover_t()) })
+      let _ = <ui::Text in={b} size={11.0} weight={500} color_by=>{
+        site_permission_state_color(dark_by(), perm_by().state)
+      } text_by=>{site_permission_state_words(perm_by().state)} />
+    },
+  )
+  row.show(fn() { perm_by().state != "ask" }, at_once=true, fn(slot : view::View) -> Unit {
+    let _ = slot.rigid()
+    let _ = headless::button(
+      slot,
+      fn() { "Reset " + site_permission_label(perm_by().key) },
+      fn(_) {
+        let p = signals::untracked(perm_by)
+        (store.invoke)("setSitePermission", json_obj_str2("key", p.key, "state", "ask"))
+      },
+      fn(b : view::View, btn : headless::Button) -> Unit {
+        let hover_t = shell_ui::shell_fade(b, fn() { btn.hovered() || btn.pressed() })
+        let _ = b.width(22.0).height(22.0).radius(site_tile_r).rigid().center()
+        .focus_ring(fn() { Some((2.0, 0.0, lg::surface_in(b).accent)) }).ring_inset(true)
+        .ground(fn() { site_tile_ground(dark_by(), hover_t()) })
+        let _ = shell_ui::shell_icon(b, shell_ui::ICON_UNDO, size=12.0, color_by=fn() { shell_ui::shell_frame_ink_secondary(dark_by()) })
+      },
+    )
+  })
+}
+
 /// What the foot says of the page: Chromium's verdict on a web page, `Internal` only for the browser's own pages,
 /// and no verdict where Chromium gives none (a page on localhost, a file).
 fn site_security_words(url : String, level : String) -> String {
@@ -221,6 +319,14 @@ fn build_site_controls_card(card : view::View, root : view::View, store : Sideba
     site_extension_grid(section, root, store, dark_by=dark_by)
   })
 
+  card.show(fn() { store.active_site_permissions.get().length() > 0 }, at_once=true, fn(section : view::View) -> Unit {
+    let _ = section.padding((site_pad, site_pad, site_pad, 6.0)).gap(4.0).rigid()
+    site_section_title(section, "Permissions", dark_by=dark_by)
+    section.each(fn() { store.active_site_permissions.get() }, fn(p) { p.key }, fn(row, perm) {
+      site_permission_row(row, store, fn() { perm.get() }, dark_by=dark_by)
+    }, at_once=true)
+  })
+
   let _ = card.box(fn(section : view::View) -> Unit {
     let _ = section.padding((site_pad, site_pad, site_pad, 12.0)).gap(6.0).rigid()
     site_section_title(section, "Settings", dark_by=dark_by)
@@ -248,6 +354,44 @@ fn build_site_controls_card(card : view::View, root : view::View, store : Sideba
             None => "All sites"
           }
         } />.allow_ellipsis(true)
+      })
+    })
+    section.show(fn() {
+      let st = store.active_pwa_state.get()
+      st == "installable" || st == "installed"
+    }, at_once=true, fn(pwa_slot : view::View) -> Unit {
+      let _ = pwa_slot.rigid()
+      let pwa_title = fn() -> String {
+        site_pwa_action_title(store.active_pwa_state.get(), store.active_pwa_name.get())
+      }
+      let _ = headless::button(pwa_slot, pwa_title, fn(_) {
+        let st = store.active_pwa_state.untracked()
+        let act = if st == "installed" { "open" } else { "install" }
+        close()
+        (store.invoke)("triggerPwaAction", json_obj_str("action", act))
+      }, fn(b : view::View, btn : headless::Button) -> Unit {
+        let lit_t = shell_ui::shell_fade(b, fn() { btn.hovered() || btn.pressed() })
+        let _ = b.row(true).gap(site_gap).height(34.0).radius(site_tile_r).rigid().lines_up(Some(view::Along::Middle))
+        .focus_ring(fn() { Some((2.0, 0.0, lg::surface_in(b).accent)) }).ring_inset(true)
+        let _ = b.box(fn(mark : view::View) -> Unit {
+          let _ = mark.width(34.0).height(34.0).rigid().center().points(false)
+          let _ = mark.box(fn(disc : view::View) -> Unit {
+            let _ = disc.width(32.0).height(32.0).radius(16.0).center().ground(fn() {
+              site_tile_ground(dark_by(), lit_t())
+            })
+            shell_ui::shell_press(disc, fn() { btn.pressed() })
+            let _ = shell_ui::shell_icon_by(disc, fn() {
+              if store.active_pwa_state.get() == "installed" { shell_ui::ICON_EXTERNAL } else { shell_ui::ICON_DOWNLOAD }
+            }, size=15.0, color_by=fn() { shell_ui::shell_frame_ink(dark_by()) })
+          })
+        })
+        let _ = b.box(fn(words : view::View) -> Unit {
+          let _ = words.grow(1.0).basis(0.0).min_width(0.0).gap(1.0).points(false)
+          let _ = <ui::Text in={words} size={12.0} weight={500} color_by=>{shell_ui::shell_frame_ink(dark_by())} text_by=>{pwa_title()} />.allow_ellipsis(true)
+          let _ = <ui::Text in={words} size={10.0} color_by=>{shell_ui::shell_frame_ink_secondary(dark_by())} text_by=>{
+            if store.active_pwa_state.get() == "installed" { "Installed app" } else { "Web app" }
+          } />.allow_ellipsis(true)
+        })
       })
     })
   })

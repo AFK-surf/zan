@@ -1,7 +1,10 @@
 #ifndef CHROME_BROWSER_UI_ZAN_ZAN_WINDOW_BRIDGE_H_
 #define CHROME_BROWSER_UI_ZAN_ZAN_WINDOW_BRIDGE_H_
 
+#include <string>
+
 #include "base/values.h"
+#include "chrome/browser/ui/zan/zan_site_controls_policy.h"
 
 class BrowserWindowInterface;
 
@@ -11,8 +14,19 @@ class WebContents;
 
 namespace zan {
 
+struct SitePwaInfo {
+  SitePwaState state = SitePwaState::kNone;
+  std::string name;
+};
+
 bool SetTopToolbarVisible(BrowserWindowInterface* browser, bool visible);
 base::DictValue GetSiteSecurityInfo(content::WebContents* wc);
+base::ListValue GetSitePermissions(content::WebContents* wc);
+SitePwaInfo GetSitePwaState(content::WebContents* wc);
+bool SetSitePermission(content::WebContents* wc,
+                       SitePermissionKey key,
+                       SitePermissionSetting setting);
+bool TriggerPwaAction(BrowserWindowInterface* browser, SitePwaAction action);
 
 }  // namespace zan
 
