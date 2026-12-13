@@ -64,6 +64,22 @@ int32_t mb_embed_present_now(int32_t wid) {
 static void Presented(int32_t wid, uint64_t ticket) { (void)wid; (void)ticket; }
 #endif
 #if defined(_WIN32)
+static int32_t g_clear_visual_wid = 0;
+static int g_clear_visual_calls = 0;
+static int32_t g_present_now_ex_wid = 0;
+static uint32_t g_present_now_ex_flags = 0;
+static int g_present_now_ex_calls = 0;
+int32_t mb_embed_clear_visual(int32_t wid) {
+  g_clear_visual_wid = wid;
+  ++g_clear_visual_calls;
+  return 1;
+}
+int32_t mb_embed_present_now_ex(int32_t wid, uint32_t flags) {
+  g_present_now_ex_wid = wid;
+  g_present_now_ex_flags = flags;
+  ++g_present_now_ex_calls;
+  return 1;
+}
 void* mb_render_device_acquire(uint64_t* gen_out) { (void)gen_out; return 0; }
 int mb_render_is_software_fallback(void) { return 0; }
 void mb_embed_resize_texture(int32_t wid, int32_t pw, int32_t ph, double scale) {
@@ -235,13 +251,52 @@ int main(void) {
         "present_now rejects invalid surface_id without calling Invar");
   Check(zan_invar_present_now(5) == 1 && g_present_now_wid == 5 && g_present_now_calls == 1,
         "present_now forwards active surface_id to mb_embed_present_now");
+#if defined(_WIN32)
+  g_clear_visual_wid = 0;
+  g_clear_visual_calls = 0;
+  g_present_now_ex_wid = 0;
+  g_present_now_ex_flags = 0;
+  g_present_now_ex_calls = 0;
+  Check(zan_invar_clear_visual(0) == 0 && zan_invar_clear_visual(ZAN_MAX_SURFACES) == 0 && g_clear_visual_calls == 0,
+        "clear_visual rejects invalid surface_id without calling Invar");
+  Check(zan_invar_clear_visual(5) == 1 && g_clear_visual_wid == 5 && g_clear_visual_calls == 1,
+        "clear_visual forwards active surface_id to mb_embed_clear_visual");
+  Check(zan_invar_present_now_ex(0, ZAN_INVAR_PRESENT_NO_DWM_FLUSH) == 0 &&
+            zan_invar_present_now_ex(ZAN_MAX_SURFACES, ZAN_INVAR_PRESENT_NO_DWM_FLUSH) == 0 &&
+            g_present_now_ex_calls == 0,
+        "present_now_ex rejects invalid surface_id without calling Invar");
+  Check(zan_invar_present_now_ex(5, ZAN_INVAR_PRESENT_NO_DWM_FLUSH) == 1 &&
+            g_present_now_ex_wid == 5 &&
+            g_present_now_ex_flags == ZAN_INVAR_PRESENT_NO_DWM_FLUSH &&
+            g_present_now_ex_calls == 1,
+        "present_now_ex forwards active surface_id and flags to mb_embed_present_now_ex");
+#else
+  Check(zan_invar_clear_visual(5) == 0,
+        "clear_visual is a safe no-op returning 0 on non-Windows");
+  Check(zan_invar_present_now_ex(5, ZAN_INVAR_PRESENT_NO_DWM_FLUSH) == 1 &&
+            g_present_now_wid == 5 && g_present_now_calls == 2,
+        "present_now_ex degrades to present_now on macOS");
+#endif
   zan_invar_detach(5);
-  Check(zan_invar_present_now(5) == 0 && g_present_now_calls == 1,
+  Check(zan_invar_present_now(5) == 0 && g_present_now_calls ==
+#if defined(_WIN32)
+            1
+#else
+            2
+#endif
+        ,
         "present_now returns 0 for detached/inactive surface_id without calling Invar");
+  Check(zan_invar_clear_visual(5) == 0,
+        "clear_visual returns 0 for detached/inactive surface_id");
+  Check(zan_invar_present_now_ex(5, ZAN_INVAR_PRESENT_NO_DWM_FLUSH) == 0,
+        "present_now_ex returns 0 for detached/inactive surface_id");
 #else
   Check((zan_invar_capabilities() & ZAN_INVAR_CAP_PRESENTED) == 0, "no receipts where Invar has none");
   Check((zan_invar_capabilities() & ZAN_INVAR_CAP_PRESENT_NOW) == 0, "no present_now where Invar has none");
   Check(zan_invar_present_now(5) == 0, "present_now returns 0 on unsupported platforms");
+  Check(zan_invar_clear_visual(5) == 0, "clear_visual returns 0 on unsupported platforms");
+  Check(zan_invar_present_now_ex(5, ZAN_INVAR_PRESENT_NO_DWM_FLUSH) == 0,
+        "present_now_ex returns 0 on unsupported platforms");
 #endif
 
   if (g_bad) {

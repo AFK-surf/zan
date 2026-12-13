@@ -112,7 +112,7 @@ class ZanContextMenuWidget : public views::WidgetObserver,
   void CloseModelsFrom(size_t level);
   bool PlaceLevel(size_t level);
   bool PlaceFrom(size_t level);  // Places levels from `level`, pushes all.
-  bool TryPresentNow(size_t level);
+  bool TryPresentNow(size_t level, bool no_dwm_flush = false);
   void PushAll();
   void Push(size_t level);
   void KickAll();

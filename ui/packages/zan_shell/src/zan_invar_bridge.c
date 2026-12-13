@@ -38,6 +38,8 @@ extern void mb_embed_inject_wheel(int32_t wid, double x, double y, double dx,
 extern int32_t mb_embed_get_cursor(int32_t wid);
 extern void mb_render_set_preferred_adapter_luid(uint32_t low_part,
                                                  int32_t high_part);
+extern int32_t mb_embed_clear_visual(int32_t wid);
+extern int32_t mb_embed_present_now_ex(int32_t wid, uint32_t flags);
 BOOL WINAPI DllMain(HINSTANCE hinst, DWORD reason, LPVOID reserved) {
   (void)reserved;
   if (reason == DLL_PROCESS_ATTACH) {
@@ -509,6 +511,32 @@ ZAN_INVAR_EXPORT int32_t zan_invar_present_now(int32_t surface_id) {
   return mb_embed_present_now(surface_id);
 #else
   return 0;
+#endif
+}
+
+ZAN_INVAR_EXPORT int32_t zan_invar_clear_visual(int32_t surface_id) {
+  if (surface_id <= 0 || surface_id >= ZAN_MAX_SURFACES ||
+      !g_hosts[surface_id].active) {
+    return 0;
+  }
+#if defined(_WIN32)
+  return mb_embed_clear_visual(surface_id);
+#else
+  return 0;
+#endif
+}
+
+ZAN_INVAR_EXPORT int32_t zan_invar_present_now_ex(int32_t surface_id,
+                                                  uint32_t flags) {
+  if (surface_id <= 0 || surface_id >= ZAN_MAX_SURFACES ||
+      !g_hosts[surface_id].active) {
+    return 0;
+  }
+#if defined(_WIN32)
+  return mb_embed_present_now_ex(surface_id, flags);
+#else
+  (void)flags;
+  return zan_invar_present_now(surface_id);
 #endif
 }
 

@@ -139,7 +139,15 @@ typedef void (*zan_invar_set_sidebar_corners_fn)(int32_t surface_id,
                                                  int32_t bottom_dip);
 typedef void (*zan_invar_detach_fn)(int32_t surface_id);
 typedef void (*zan_invar_tick_fn)(void);
+// Flag for `zan_invar_present_now_ex(surface_id, flags)`: skip the trailing
+// `DwmFlush()` wait on Windows when the visual was already cleared on hide
+// (or newly created empty), committing the fresh frame in one DComp batch.
+#define ZAN_INVAR_PRESENT_NO_DWM_FLUSH 1u
+
 typedef int32_t (*zan_invar_present_now_fn)(int32_t surface_id);
+typedef int32_t (*zan_invar_present_now_ex_fn)(int32_t surface_id,
+                                               uint32_t flags);
+typedef int32_t (*zan_invar_clear_visual_fn)(int32_t surface_id);
 typedef void (*zan_invar_set_host_pump_fn)(int32_t active);
 typedef uint32_t (*zan_invar_capabilities_fn)(void);
 // Invar's receipt of a surface's next frame presented (ZAN_INVAR_CAP_PRESENTED):

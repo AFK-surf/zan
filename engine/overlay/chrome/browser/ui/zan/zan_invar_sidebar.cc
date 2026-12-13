@@ -1573,6 +1573,7 @@ bool ZanInvarSidebar::OnAddedToWidget() {
   }
   attached_to_host_view_ = true;
 #if BUILDFLAG(IS_WIN)
+  flyout_visual_cleared_ = true;
   if (views::Widget* w = host_view_->GetWidget()) {
     ZanWinVsyncPump::Get()->RegisterSurface(reinterpret_cast<uint64_t>(this),
                                             w);
@@ -1630,6 +1631,11 @@ void ZanInvarSidebar::OnHostBoundsChanged() {
         shell_view_ && shell_view_->IsUsingTextureHost();
     const WinFlyoutPresentProbeState present_probe =
         QueryWinFlyoutPresentStatePlatform(host_view_, native_view);
+    const WinFlyoutPresentExport initial_present_export =
+        ChooseFlyoutPresentExport(flyout_visual_cleared_,
+                                  loader->clear_visual() != nullptr,
+                                  loader->present_now_ex() != nullptr,
+                                  loader->present_now() != nullptr);
     const FlyoutPresentNowDecisionInput present_input{
         .flyout_active = FlyoutActive(),
         .using_texture_host = using_tex_before,
@@ -1638,7 +1644,8 @@ void ZanInvarSidebar::OnHostBoundsChanged() {
             present_probe.parent_visible_and_not_iconic,
         .child_currently_visible = present_probe.child_currently_visible,
         .has_surface_id = surface_id_ > 0,
-        .has_present_now_fn = loader->present_now() != nullptr,
+        .has_present_now_fn =
+            initial_present_export != WinFlyoutPresentExport::kNone,
         .in_composed = in_composed_,
         .in_present_now = in_flyout_present_now_,
         .hwnd_sync_in_flight = present_probe.hwnd_sync_in_flight,
@@ -1668,9 +1675,15 @@ void ZanInvarSidebar::OnHostBoundsChanged() {
             return;
           }
         }
+        const WinFlyoutPresentExport present_export =
+            ChooseFlyoutPresentExport(flyout_visual_cleared_,
+                                      loader->clear_visual() != nullptr,
+                                      loader->present_now_ex() != nullptr,
+                                      loader->present_now() != nullptr);
         const bool can_present =
             attached_to_host_view_ && host_view_ && surface_id_ > 0 &&
-            loader->is_loaded() && loader->present_now() != nullptr &&
+            loader->is_loaded() &&
+            present_export != WinFlyoutPresentExport::kNone &&
             !(shell_view_ && shell_view_->IsUsingTextureHost()) &&
             FlyoutActive();
         native_view =
@@ -1685,8 +1698,19 @@ void ZanInvarSidebar::OnHostBoundsChanged() {
           return;
         }
         if (prepared && attached_to_host_view_ && host_view_ &&
-            surface_id_ > 0 && loader->is_loaded() && loader->present_now()) {
-          (void)loader->present_now()(surface_id_);
+            surface_id_ > 0 && loader->is_loaded()) {
+          const WinFlyoutPresentExport final_export =
+              ChooseFlyoutPresentExport(flyout_visual_cleared_,
+                                        loader->clear_visual() != nullptr,
+                                        loader->present_now_ex() != nullptr,
+                                        loader->present_now() != nullptr);
+          flyout_visual_cleared_ = false;
+          if (final_export == WinFlyoutPresentExport::kPresentNowExNoDwmFlush) {
+            (void)loader->present_now_ex()(surface_id_,
+                                           ZAN_INVAR_PRESENT_NO_DWM_FLUSH);
+          } else if (final_export == WinFlyoutPresentExport::kPresentNowLegacy) {
+            (void)loader->present_now()(surface_id_);
+          }
           if (!weak) {
             return;
           }
@@ -1711,6 +1735,31 @@ void ZanInvarSidebar::OnHostBoundsChanged() {
     }
 #if BUILDFLAG(IS_WIN)
     const bool using_tex = shell_view_ && shell_view_->IsUsingTextureHost();
+    if (attached_to_host_view_ && host_view_ && surface_id_ > 0 &&
+        loader->is_loaded()) {
+      void* post_native_view = loader->native_view()(surface_id_);
+      const WinFlyoutPresentProbeState post_probe =
+          QueryWinFlyoutPresentStatePlatform(host_view_, post_native_view);
+      if (post_probe.child_currently_visible) {
+        flyout_visual_cleared_ = false;
+      } else if (ShouldClearFlyoutVisualAfterHide({
+                     .using_texture_host = using_tex,
+                     .child_was_visible = present_probe.child_currently_visible,
+                     .post_child_visible = post_probe.child_currently_visible,
+                     .post_host_drawn_and_non_empty =
+                         post_probe.host_drawn_and_non_empty,
+                     .post_hwnd_sync_in_flight = post_probe.hwnd_sync_in_flight,
+                     .in_composed = in_composed_,
+                     .flyout_active = FlyoutActive(),
+                     .has_clear_visual = loader->clear_visual() != nullptr,
+                     .has_surface_id = surface_id_ > 0,
+                 })) {
+        flyout_visual_cleared_ = (loader->clear_visual()(surface_id_) != 0);
+        if (!weak) {
+          return;
+        }
+      }
+    }
     if (!using_tex) {
       if (legacy_snapshot_dirty_) {
         legacy_snapshot_dirty_ = false;
@@ -5493,6 +5542,7 @@ std::optional<int> ZanInvarSidebar::FindTabIndexById(TabStripModel* model,
 void ZanInvarSidebar::DetachSurface() {
   ++surface_instance_;
 #if BUILDFLAG(IS_WIN)
+  flyout_visual_cleared_ = false;
   ZanWinVsyncPump::Get()->UnregisterSurface(reinterpret_cast<uint64_t>(this));
 #endif
   favicon_task_tracker_.TryCancelAll();

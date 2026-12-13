@@ -3376,12 +3376,23 @@ struct ZanShellView {
 
 using zan_invar_native_view_fn = void* (*)(int32_t);
 using zan_invar_present_now_fn = int32_t (*)(int32_t);
+using zan_invar_present_now_ex_fn = int32_t (*)(int32_t, uint32_t);
+using zan_invar_clear_visual_fn = int32_t (*)(int32_t);
+#ifndef ZAN_INVAR_PRESENT_NO_DWM_FLUSH
+#define ZAN_INVAR_PRESENT_NO_DWM_FLUSH 1u
+#endif
 
 struct ZanInvarLoader {
   bool loaded = true;
   HWND view = nullptr;
   bool export_present_now = true;
+  bool export_present_now_ex = false;
+  bool export_clear_visual = false;
   int present_now_calls = 0;
+  int present_now_ex_calls = 0;
+  uint32_t last_present_now_ex_flags = 0;
+  int clear_visual_calls = 0;
+  int32_t clear_visual_rc = 1;
   int32_t present_now_rc = 1;
   std::function<void(int32_t)> on_present_now;
 
@@ -3399,9 +3410,33 @@ struct ZanInvarLoader {
     }
     return self->present_now_rc;
   }
+  static int32_t PresentNowExImpl(int32_t sid, uint32_t flags) {
+    auto* self = Get();
+    ++self->present_now_ex_calls;
+    self->last_present_now_ex_flags = flags;
+    g_events.push_back("present_now_ex");
+    if (self->on_present_now) {
+      auto cb = std::move(self->on_present_now);
+      self->on_present_now = nullptr;
+      cb(sid);
+    }
+    return self->present_now_rc;
+  }
+  static int32_t ClearVisualImpl(int32_t) {
+    auto* self = Get();
+    ++self->clear_visual_calls;
+    g_events.push_back("clear_visual");
+    return self->clear_visual_rc;
+  }
   zan_invar_native_view_fn native_view() const { return &NativeViewImpl; }
   zan_invar_present_now_fn present_now() const {
     return export_present_now ? &PresentNowImpl : nullptr;
+  }
+  zan_invar_present_now_ex_fn present_now_ex() const {
+    return export_present_now_ex ? &PresentNowExImpl : nullptr;
+  }
+  zan_invar_clear_visual_fn clear_visual() const {
+    return export_clear_visual ? &ClearVisualImpl : nullptr;
   }
 };
 
@@ -3415,6 +3450,7 @@ struct ZanInvarSidebar {
   bool attached_to_host_view_ = true;
   bool in_flyout_present_now_ = false;
   bool legacy_snapshot_dirty_ = false;
+  bool flyout_visual_cleared_ = false;
   bool flyout_active_ = true;
   int flyout_top_corner_radius_dip_ = 12;
   int flyout_bottom_corner_radius_dip_ = 12;
@@ -3634,6 +3670,84 @@ int main() {
   };
   sidebar->OnHostBoundsChanged();
   assert(sidebar == nullptr && loader->present_now_calls == 4);
+
+  // 11) When present_now_ex and clear_visual are exported and flyout_visual_cleared_
+  //     is true (e.g. fresh surface or cleared on prior hide): flyout reveal uses
+  //     present_now_ex(sid, ZAN_INVAR_PRESENT_NO_DWM_FLUSH) and resets the flag;
+  //     subsequent flyout hide calls clear_visual(sid) and arms the flag again.
+  sidebar = std::make_unique<ZanInvarSidebar>();
+  sidebar->shell_view_ = &shell;
+  sidebar->host_view_ = &host;
+  sidebar->flyout_visual_cleared_ = true;
+  loader->export_present_now_ex = true;
+  loader->export_clear_visual = true;
+  loader->clear_visual_rc = 1;
+  loader->present_now_calls = 0;
+  loader->present_now_ex_calls = 0;
+  loader->clear_visual_calls = 0;
+  g_wins[child].visible = false;
+  g_events.clear();
+  host.drawn = true;
+  sidebar->OnHostBoundsChanged();
+  assert(loader->present_now_ex_calls == 1 && loader->present_now_calls == 0);
+  assert(loader->last_present_now_ex_flags == ZAN_INVAR_PRESENT_NO_DWM_FLUSH);
+  assert(!sidebar->flyout_visual_cleared_);
+  assert((g_events == std::vector<std::string>{"size_hidden", "present_now_ex", "show"}));
+  assert(g_wins[child].visible);
+  g_events.clear();
+  host.drawn = false;
+  sidebar->OnHostBoundsChanged();
+  assert(!g_wins[child].visible);
+  assert(loader->clear_visual_calls == 1 && sidebar->flyout_visual_cleared_);
+  assert((g_events == std::vector<std::string>{"hide", "clear_visual"}));
+
+  // 12) If clear_visual() returns 0 (e.g. MBUI_NO_DCOMP=1), flyout_visual_cleared_
+  //     becomes false and the next reveal falls back to legacy present_now().
+  g_events.clear();
+  host.drawn = true;
+  sidebar->OnHostBoundsChanged();
+  assert(loader->present_now_ex_calls == 2 && g_wins[child].visible);
+  loader->clear_visual_rc = 0;
+  g_events.clear();
+  host.drawn = false;
+  sidebar->OnHostBoundsChanged();
+  assert(!g_wins[child].visible);
+  assert(loader->clear_visual_calls == 2 && !sidebar->flyout_visual_cleared_);
+  g_events.clear();
+  host.drawn = true;
+  sidebar->OnHostBoundsChanged();
+  assert(loader->present_now_calls == 1 && loader->present_now_ex_calls == 2);
+  assert((g_events == std::vector<std::string>{"size_hidden", "present_now", "show"}));
+  assert(g_wins[child].visible);
+  loader->clear_visual_rc = 1;
+
+  // 13) Docked-mode hide (flyout_active_ == false) must NOT call clear_visual()
+  //     and keeps flyout_visual_cleared_ == false.
+  sidebar->flyout_active_ = false;
+  g_events.clear();
+  host.drawn = false;
+  sidebar->OnHostBoundsChanged();
+  assert(!g_wins[child].visible);
+  assert(loader->clear_visual_calls == 2 && !sidebar->flyout_visual_cleared_);
+  sidebar->flyout_active_ = true;
+
+  // 14) Re-entrant show during hide (post_probe.child_currently_visible == true)
+  //     must NOT call clear_visual() and must force flyout_visual_cleared_ = false.
+  host.drawn = true;
+  sidebar->OnHostBoundsChanged();
+  assert(g_wins[child].visible);
+  g_events.clear();
+  g_on_show_hide = [&](HWND h) {
+    if (h == child) {
+      host.drawn = true;
+      sidebar->OnHostBoundsChanged();
+    }
+  };
+  host.drawn = false;
+  sidebar->OnHostBoundsChanged();
+  g_on_show_hide = nullptr;
+  assert(g_wins[child].visible);
+  assert(loader->clear_visual_calls == 2 && !sidebar->flyout_visual_cleared_);
   return 0;
 }
 '''

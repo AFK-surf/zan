@@ -1835,10 +1835,11 @@ test "PR #82 R1 Astra probes: CJK IME Escape preserves draft, scrolled Settings 
     time.compose("に")
     debug_assert(ime_store.new_folder_field.composing() && ime_store.new_folder_field.text() == "kept", "active preedit over committed draft")
     time.key(ui::key_escape)
-    debug_assert(ime_store.new_folder_open.get() && ime_store.new_folder_field.text() == "kept", "first IME Escape must keep creator open and preserve committed draft")
-    debug_assert(!ime_store.new_folder_field.composing(), "first IME Escape must end preedit")
+    debug_assert(ime_store.new_folder_open.get() && ime_store.new_folder_field.text() == "kept", "IME Escape must keep creator open and preserve committed draft")
+    debug_assert(ime_store.new_folder_field.composing(), "Invar f0f50e98 swallows unmodified Escape during IME composition without force-clearing preedit")
+    time.compose("")
     time.key(ui::key_escape)
-    debug_assert(!ime_store.new_folder_open.get() && ime_store.new_folder_field.text() == "", "second Escape dismisses creator and clears draft")
+    debug_assert(!ime_store.new_folder_open.get() && ime_store.new_folder_field.text() == "", "post-IME Escape dismisses creator and clears draft")
 
     // 2. Closing New Folder (opened from the foot's Create New, Zen's `+`) via its Cancel clears validation notice and draft.
     time.click(view::Role::Button, label="Create New")
@@ -2327,10 +2328,11 @@ test "Computer Use Click-Graph C1-C5: sidebar inline Escape, mutual exclusion, d
     st_store.rename_profile_field.compose("ni")
     tst.key(ui::key_escape)
     tst.draw()
-    debug_assert(!st_store.rename_profile_field.composing() && st_store.rename_profile_id.get() == "p2" && st_store.overlay_open.get(), "1st Escape cancels Rename IME preedit only")
+    debug_assert(st_store.rename_profile_field.composing() && st_store.rename_profile_id.get() == "p2" && st_store.overlay_open.get(), "IME Escape stays with OS IME without closing Rename or Settings")
+    st_store.rename_profile_field.compose("")
     tst.key(ui::key_escape)
     tst.draw()
-    debug_assert(st_store.rename_profile_id.get() == "" && st_store.overlay_open.get(), "2nd Escape cancels inline Rename without closing Settings")
+    debug_assert(st_store.rename_profile_id.get() == "" && st_store.overlay_open.get(), "post-IME Escape cancels inline Rename without closing Settings")
 
     // Escape hierarchy on 2-step Delete Profile + mutual exclusion with Delete Space:
     // Opening Delete Space then clicking Delete Profile MUST clear Delete Space (never two live Confirms).

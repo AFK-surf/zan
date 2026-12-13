@@ -406,6 +406,7 @@ class ZanInvarSidebar : public TabStripModelObserver,
 #if BUILDFLAG(IS_WIN)
   bool in_flyout_present_now_ = false;
   bool legacy_snapshot_dirty_ = false;
+  bool flyout_visual_cleared_ = false;
 #endif
   int top_inset_ = 0;
   int leading_inset_ = 0;
