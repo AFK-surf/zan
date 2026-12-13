@@ -136,6 +136,11 @@ pub fn build_context_menu_surface(
 }
 
 fn context_menu_escape(store : SidebarStore, kind : String, target_id : String, dismiss : (Bool) -> Unit) -> Unit {
+  // (an open Move to Space list closes first, as Move to Folder's does)
+  if kind == "tabs" && store.context_menu_spaces_open.untracked() {
+    store.context_menu_spaces_open.set(false)
+    return
+  }
   if store.context_menu_folders_open.untracked() {
     let folder_row_visible = (kind == "tabs" && batch_can_file(store, batch_verify(store, store.snapshot.untracked(), target_id).unwrap_or([]))) ||
       kind == "tab" &&

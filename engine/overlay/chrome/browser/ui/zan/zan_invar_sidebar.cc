@@ -4407,6 +4407,8 @@ base::DictValue ZanInvarSidebar::BuildSnapshot() const {
   base::DictValue caps;
   caps.Set("popupV1", true);
   caps.Set("tabBatchV1", true);
+  // (batchTabs ops `space` and `split`)
+  caps.Set("tabBatchV2", true);
   snap.Set("hostCaps", std::move(caps));
   snap.Set("windowId", window_id_);
   snap.Set("activeProfileId", active_profile_id);
@@ -4896,8 +4898,10 @@ void ZanInvarSidebar::HandleTabBatch(TabStripModel* model,
   const std::string* profile = params.FindString("profile");
   const std::string* space = params.FindString("space");
   const std::string* folder = params.FindString("folderId");
+  const std::string* to_space = params.FindString("toSpace");
   if (!op || !raw_ids || !window || !profile || !space ||
-      (*op == zan::TabBatchOp::kFolder && !folder)) {
+      (*op == zan::TabBatchOp::kFolder && !folder) ||
+      (*op == zan::TabBatchOp::kSpace && !to_space)) {
     Reply(reply_surface_id, req_id, false, base::Value("batch_invalid"));
     return;
   }
@@ -4907,6 +4911,7 @@ void ZanInvarSidebar::HandleTabBatch(TabStripModel* model,
   req.profile_id = *profile;
   req.space_id = *space;
   req.folder_id = folder ? *folder : std::string();
+  req.to_space = to_space ? *to_space : std::string();
   for (const base::Value& item : *raw_ids) {
     if (!item.is_int()) {
       Reply(reply_surface_id, req_id, false, base::Value("batch_invalid"));
@@ -4917,7 +4922,8 @@ void ZanInvarSidebar::HandleTabBatch(TabStripModel* model,
   BrowserWindowInterface* active = GetActiveBrowser();
   Profile* prof = active ? active->GetProfile() : nullptr;
   const std::string pid = ProfileIdFor(prof);
-  if (std::string err; *op == zan::TabBatchOp::kFolder &&
+  if (std::string err; (*op == zan::TabBatchOp::kFolder ||
+                        *op == zan::TabBatchOp::kSpace) &&
                        !ProfileStoreWritable(prof, pid, &err)) {
     Reply(reply_surface_id, req_id, false, base::Value(err));
     return;
@@ -4962,46 +4968,105 @@ void ZanInvarSidebar::HandleTabBatch(TabStripModel* model,
     return true;
   };
   snapshot_batch_.Begin();
-  for (int tab_id : plan) {
-    if (!weak) {
-      return;
-    }
-    if (!stands()) {
-      break;
-    }
-    const std::optional<int> idx = FindTabIndexById(model, tab_id);
-    if (!idx) {
-      continue;
-    }
-    switch (req.op) {
-      case zan::TabBatchOp::kClose:
-        CloseTabForUser(model, *idx);
-        if (!weak) {
-          return;
+  // Two tabs side by side, as Chromium makes a split of two: the first in the
+  // sidebar's order is the pivot, the second moves beside it and takes its
+  // pinned state (checked equal). Then the split is shown, as Zen shows it: the
+  // tab shown keeps the focus when it is one of the two, else the first is.
+  if (req.op == zan::TabBatchOp::kSplit) {
+    const std::optional<int> a = FindTabIndexById(model, plan[0]);
+    const std::optional<int> b = FindTabIndexById(model, plan[1]);
+    if (a && b && !model->GetSplitForTab(*a) && !model->GetSplitForTab(*b)) {
+      model->AddToNewSplit({*a, *b}, split_tabs::SplitTabVisualData(),
+                           split_tabs::SplitTabCreatedSource::kTabContextMenu);
+      if (!weak) {
+        return;
+      }
+      done = 2;
+      // (what the split set off may have closed the window or switched its
+      // strip, Profile or Space: nothing of the strip is read unless it stands)
+      if (stands()) {
+        content::WebContents* shown = model->GetActiveWebContents();
+        const int shown_id =
+            shown ? sessions::SessionTabHelper::IdForTab(shown).id() : -1;
+        if (shown_id != plan[0] && shown_id != plan[1]) {
+          if (const std::optional<int> first =
+                  FindTabIndexById(model, plan[0])) {
+            model->ActivateTabAt(*first);
+            if (!weak) {
+              return;
+            }
+          }
         }
-        if (!strip.gone && FindTabIndexById(model, tab_id)) {
-          ++waiting;
-          continue;
-        }
-        break;
-      case zan::TabBatchOp::kPin:
-      case zan::TabBatchOp::kUnpin:
-        model->SetTabPinned(*idx, req.op == zan::TabBatchOp::kPin);
-        break;
-      case zan::TabBatchOp::kMute:
-      case zan::TabBatchOp::kUnmute:
-        SetTabMuted(model->GetWebContentsAt(*idx),
-                    req.op == zan::TabBatchOp::kMute);
-        break;
-      case zan::TabBatchOp::kFolder:
-        PlaceTabInFolder(pid, tab_id, model->GetWebContentsAt(*idx),
-                         req.space_id, req.folder_id);
-        break;
+      }
     }
-    if (!weak) {
-      return;
+  } else {
+    for (int tab_id : plan) {
+      if (!weak) {
+        return;
+      }
+      if (!stands()) {
+        break;
+      }
+      const std::optional<int> idx = FindTabIndexById(model, tab_id);
+      if (!idx) {
+        continue;
+      }
+      switch (req.op) {
+        case zan::TabBatchOp::kClose:
+          CloseTabForUser(model, *idx);
+          if (!weak) {
+            return;
+          }
+          if (!strip.gone && FindTabIndexById(model, tab_id)) {
+            ++waiting;
+            continue;
+          }
+          break;
+        case zan::TabBatchOp::kPin:
+        case zan::TabBatchOp::kUnpin:
+          model->SetTabPinned(*idx, req.op == zan::TabBatchOp::kPin);
+          break;
+        case zan::TabBatchOp::kMute:
+        case zan::TabBatchOp::kUnmute:
+          SetTabMuted(model->GetWebContentsAt(*idx),
+                      req.op == zan::TabBatchOp::kMute);
+          break;
+        case zan::TabBatchOp::kFolder:
+          PlaceTabInFolder(pid, tab_id, model->GetWebContentsAt(*idx),
+                           req.space_id, req.folder_id);
+          break;
+        case zan::TabBatchOp::kSpace:
+          // (out of its folder, which is this Space's; pinned stays pinned)
+          PlaceTabInFolder(pid, tab_id, model->GetWebContentsAt(*idx),
+                           req.to_space, std::string());
+          break;
+        case zan::TabBatchOp::kSplit:
+          break;
+      }
+      if (!weak) {
+        return;
+      }
+      ++done;
     }
-    ++done;
+  }
+  // The tab shown went with them: the window follows it to that Space (as
+  // ActivateTabById does), so it never shows a Space without its own page.
+  // Also when the batch stopped after the tab shown had gone (not when the
+  // window itself moved to another Space, nor when the strip is gone).
+  if (req.op == zan::TabBatchOp::kSpace && stopped != "space" && !strip.gone &&
+      GetActiveBrowser() && GetActiveBrowser()->GetTabStripModel() == model) {
+    BrowserWindowInterface* now = GetActiveBrowser();
+    content::WebContents* shown = model->GetActiveWebContents();
+    const int shown_id =
+        shown ? sessions::SessionTabHelper::IdForTab(shown).id() : -1;
+    const auto placed = tab_placements_by_profile_[pid].find(shown_id);
+    if (placed != tab_placements_by_profile_[pid].end() &&
+        placed->second.space_id == req.to_space &&
+        active_space_id_ != req.to_space) {
+      active_space_id_ = req.to_space;
+      SaveWindowSpace(now, active_space_id_);
+      PushSnapshot();  // (held: pushed once below)
+    }
   }
   // The batch ends (always: it closes the hold) with one push of what it
   // changed: the held pushes, and a mute's or unmute's coalesced one (16 ms

@@ -25,7 +25,16 @@ PushSnapshot's branches (IS_WIN 0 and 1), with ASan/UBSan where available:
   g) folder moves pass the Profile store's gate (off the record: refused);
      into a folder and out of folders, the tabs moved are the ones the single
      calls moved (the sidebar's shell_url_copyable and moveTabToFolder's own
-     refusal), over sidebar_test.pion's URL set.
+     refusal), over sidebar_test.pion's URL set;
+  h) two tabs side by side (V2): Chromium's AddToNewSplit semantics, the
+     first in the strip the pivot in either order asked, focus as Zen; a tab
+     in a split, pinned apart, folders apart or three tabs refused; the strip
+     or sidebar gone or another Space shown while the split is made;
+  i) another Space of this Profile (V2): placements only, the window follows
+     the tab shown; half a split (its other half folded or not), no toSpace,
+     this Space, another Profile's or none, off the record refused; blank,
+     new-tab and pinned tabs go as any; stopped mid-batch: never follows;
+  j) mute and unmute: one push at the batch's end, the coalesced one taken over.
 Evidence tier: Mock host (production code over a fake TabStripModel).
 """
 
@@ -51,6 +60,7 @@ PUSH = take(SIDEBAR_CC, "void ZanInvarSidebar::PushSnapshot()", "std::string Zan
 BATCH = take(SIDEBAR_CC, "// Whether the strip a batch runs on still stands", "}  // namespace zan")
 
 HARNESS = r"""
+#include <algorithm>
 #include <cassert>
 #include <chrono>
 #include <cstdio>
@@ -147,6 +157,10 @@ struct SessionId { int v; int id() const { return v; } };
 struct SessionTabHelper { static SessionId IdForTab(const content::WebContents* wc) { return {wc->id}; } };
 }
 struct SplitId { std::string s; std::string ToString() const { return s; } };
+namespace split_tabs {
+struct SplitTabVisualData {};
+enum class SplitTabCreatedSource { kToolbarButton, kTabContextMenu };
+}
 enum TabCloseTypes { CLOSE_NONE = 0, CLOSE_USER_GESTURE = 1, CLOSE_CREATE_HISTORICAL_TAB = 2 };
 
 struct TabStripModel;
@@ -166,6 +180,7 @@ struct TabStripModel {
   std::function<void()> on_change;              // the sidebar's observer (each change pushes)
   std::function<void(int)> on_close;            // what else a close does (reentrant)
   std::vector<int> unload_pending;              // pages asking before they are left
+  std::function<void()> on_split;               // what else making a split does (reentrant)
   void AddObserver(TabStripModelObserver* o) { observers.push_back(o); o->observed_.push_back(this); }
   void RemoveObserver(TabStripModelObserver* o) { std::erase(observers, o); }
   ~TabStripModel() {
@@ -183,6 +198,33 @@ struct TabStripModel {
     return SplitId{s};
   }
   bool IsTabPinned(int i) const { return tabs.at(static_cast<size_t>(i)).pinned; }
+  content::WebContents* GetActiveWebContents() const { return active >= 0 ? GetWebContentsAt(active) : nullptr; }
+  void ActivateTabAt(int i) { active = i; if (on_change) on_change(); }
+  // As Chromium's (tab_strip_model.cc @ 5a8465c2): the first index is the pivot; neither may be in a split (CHECK);
+  // the tabs, in index order, move to the pivot's place and take its pinned state; the tab shown stays shown.
+  int splits = 0;
+  void AddToNewSplit(std::vector<int> indices, split_tabs::SplitTabVisualData, split_tabs::SplitTabCreatedSource) {
+    assert(indices.size() == 2);
+    const int pivot = indices[0];
+    const bool pinned = IsTabPinned(pivot);
+    const int shown = GetActiveWebContents()->id;
+    std::sort(indices.begin(), indices.end());
+    for (int i : indices) assert(tabs.at(static_cast<size_t>(i)).split.empty());
+    int dest = pivot;
+    for (int i : indices) if (i < pivot) --dest;
+    std::vector<Entry> moved;
+    for (auto it = indices.rbegin(); it != indices.rend(); ++it) {
+      moved.insert(moved.begin(), std::move(tabs.at(static_cast<size_t>(*it))));
+      tabs.erase(tabs.begin() + *it);
+    }
+    const std::string id = "split-" + std::to_string(++splits);
+    for (auto& e : moved) { e.pinned = pinned; e.split = id; }
+    tabs.insert(tabs.begin() + dest, std::make_move_iterator(moved.begin()), std::make_move_iterator(moved.end()));
+    for (int i = 0; i < count(); ++i) if (GetWebContentsAt(i)->id == shown) active = i;
+    if (on_change) on_change();  // OnSplitTabChanged
+    // (a copy: what it does may destroy this strip, and its callback with it)
+    if (auto split = on_split) split();
+  }
   void Remove(int i) {
     const int id = tabs.at(static_cast<size_t>(i)).wc->id;
     tabs.erase(tabs.begin() + i);
@@ -266,6 +308,8 @@ struct FakeTimer {
   void Stop() { running = false; }
   bool IsRunning() const { return running; }
 };
+std::string g_saved_space;
+void SaveWindowSpace(BrowserWindowInterface*, const std::string& space) { g_saved_space = space; }
 struct TabPlacement { std::string space_id; std::string folder_id; };
 int g_replies = 0;
 
@@ -327,7 +371,11 @@ class ZanInvarSidebar {
       if (model->GetWebContentsAt(i)->id == id) return i;
     return std::nullopt;
   }
-  void SaveSessionTab(content::WebContents*) { ++saved; }
+  std::function<void()> on_save;  // what else a placement's write does (reentrant)
+  void SaveSessionTab(content::WebContents*) {
+    ++saved;
+    if (auto f = on_save) f();
+  }
   void PushSnapshot();
   void CloseTabForUser(TabStripModel* model, int index);
   void PlaceTabInFolder(const std::string& pid, int tab_id, content::WebContents* wc,
@@ -593,6 +641,186 @@ int main(int argc, char** argv) {
     // (nothing to change: no push at all)
     w.sidebar->HandleTabBatch(&w.browser.model, Params("unmute", {2, 3}), 1, 1);
     assert(w.r("done") == 0 && w.c().encodes == 2);
+  }
+  // h) two side by side: pages and the others' order kept, the tab shown kept, one push
+  {
+    World w(4);  // tabs 1..44, 1 shown
+    auto order = [&] { std::vector<int> v; for (auto& e : w.browser.model.tabs) v.push_back(e.wc->id); return v; };
+    const std::vector<int> before = order();
+    w.sidebar->HandleTabBatch(&w.browser.model, Params("split", {3, 5}), 1, 1);
+    assert(w.sidebar->replies.back().first && w.r("done") == 2 && w.c().pushes == 1);
+    std::vector<int> after = order(), want;
+    for (int id : before) if (id != 5) want.push_back(id);
+    want.insert(std::find(want.begin(), want.end(), 3) + 1, 5);
+    // (shown as Zen shows it: the tab shown, 1, was not one of the two, so the first, 3, is now)
+    assert(after == want && w.browser.model.GetActiveWebContents()->id == 3);
+    std::vector<int> a = after, b = before;
+    std::sort(a.begin(), a.end()); std::sort(b.begin(), b.end());
+    assert(a == b);  // (no page made or lost)
+    const auto i3 = *w.sidebar->FindTabIndexById(&w.browser.model, 3);
+    assert(w.browser.model.GetSplitForTab(i3) && w.browser.model.GetSplitForTab(i3 + 1)->s == w.browser.model.GetSplitForTab(i3)->s);
+    // the tab shown one of the two: it keeps the focus
+    w.browser.model.active = *w.sidebar->FindTabIndexById(&w.browser.model, 12);
+    w.sidebar->HandleTabBatch(&w.browser.model, Params("split", {11, 12}), 1, 1);
+    assert(w.sidebar->replies.back().first && w.browser.model.GetActiveWebContents()->id == 12 && w.c().encodes == 2);  // (the fake's snapshot has no split field: the gate may drop the push)
+    // refused: a tab already in a split, a pinned with an unpinned, three tabs
+    w.sidebar->HandleTabBatch(&w.browser.model, Params("split", {3, 7}), 1, 1);
+    assert(!w.sidebar->replies.back().first && w.err() == "cannot_split");
+    w.browser.model.tabs[8].pinned = true;  // tab 9
+    w.sidebar->HandleTabBatch(&w.browser.model, Params("split", {8, 9}), 1, 1);
+    assert(!w.sidebar->replies.back().first && w.err() == "cannot_split");
+    w.sidebar->HandleTabBatch(&w.browser.model, Params("split", {10, 11, 12}), 1, 1);
+    assert(!w.sidebar->replies.back().first && w.err() == "cannot_split");
+    assert(w.browser.model.splits == 2 && w.c().encodes == 2);
+  }
+  // i) another Space of this Profile: placements only, strip untouched; the window follows the tab shown
+  for (int with_shown = 0; with_shown < 2; ++with_shown) {
+    World w(4);
+    auto order = [&] { std::vector<int> v; for (auto& e : w.browser.model.tabs) v.push_back(e.wc->id); return v; };
+    const std::vector<int> before = order();
+    w.sidebar->tab_placements_by_profile_["Default"][3] = {"w", "f"};
+    zan::g_saved_space.clear();
+    base::DictValue p = Params("space", with_shown ? std::vector<int>{1, 3} : std::vector<int>{2, 3});
+    p.Set("toSpace", base::Value("h"));
+    w.sidebar->HandleTabBatch(&w.browser.model, p, 1, 1);
+    assert(w.sidebar->replies.back().first && w.r("done") == 2 && w.c().pushes == 1 && order() == before);
+    const auto& pl = w.sidebar->tab_placements_by_profile_["Default"];
+    assert(pl.at(3).space_id == "h" && pl.at(3).folder_id.empty());
+    assert(w.sidebar->active_space_id_ == (with_shown ? "h" : "w") && zan::g_saved_space == (with_shown ? "h" : ""));
+    assert(w.browser.model.GetActiveWebContents()->id == 1);
+  }
+  {
+    World w(4);
+    base::DictValue other;
+    other.Set("id", base::Value("o"));
+    other.Set("profileId", base::Value("P2"));
+    w.sidebar->cached_spaces_.push_back(base::Value(other));
+    w.browser.model.tabs[1].split = "s";  // tabs 2 and 3, a split
+    w.browser.model.tabs[2].split = "s";
+    {
+      base::DictValue half = Params("space", {2, 4});
+      half.Set("toSpace", base::Value("h"));
+      w.sidebar->HandleTabBatch(&w.browser.model, half, 1, 1);
+      assert(!w.sidebar->replies.back().first && w.err() == "split_apart");
+      base::DictValue whole = Params("space", {2, 3});
+      whole.Set("toSpace", base::Value("h"));
+      w.sidebar->HandleTabBatch(&w.browser.model, whole, 1, 1);
+      assert(w.sidebar->replies.back().first && w.r("done") == 2);
+      w.sidebar->tab_placements_by_profile_.clear();
+      w.c() = zan::SnapshotCounters();
+    }
+    for (const char* to : {"w", "o", "nowhere"}) {
+      base::DictValue p = Params("space", {2, 3});
+      p.Set("toSpace", base::Value(to));
+      w.sidebar->HandleTabBatch(&w.browser.model, p, 1, 1);
+      assert(!w.sidebar->replies.back().first && w.err() == "space_not_found");
+    }
+    w.browser.profile.otr = true;
+    base::DictValue p = Params("space", {2, 3});
+    p.Set("toSpace", base::Value("h"));
+    w.sidebar->HandleTabBatch(&w.browser.model, p, 1, 1);
+    assert(!w.sidebar->replies.back().first && w.err() == "profile_store_unavailable");
+    assert(w.sidebar->tab_placements_by_profile_.empty() && w.c().pushes == 0);
+  }
+  // h2) side by side, more: asked in either order; in one folder or both pinned; folders apart refused; and what
+  // making the split sets off (the strip gone, the sidebar gone, another Space shown): nothing read after
+  for (int reversed = 0; reversed < 2; ++reversed) {
+    World w(4);
+    w.sidebar->HandleTabBatch(&w.browser.model, Params("split", reversed ? std::vector<int>{5, 3} : std::vector<int>{3, 5}), 1, 1);
+    const auto i3 = *w.sidebar->FindTabIndexById(&w.browser.model, 3);
+    assert(w.sidebar->replies.back().first && i3 == 2 && w.browser.model.GetWebContentsAt(3)->id == 5);
+    assert(w.browser.model.GetActiveWebContents()->id == 3);  // (the first in the strip, asked first or not)
+  }
+  {
+    World w(4);
+    w.sidebar->tab_placements_by_profile_["Default"][3] = {"w", "f"};
+    w.sidebar->HandleTabBatch(&w.browser.model, Params("split", {3, 5}), 1, 1);
+    assert(!w.sidebar->replies.back().first && w.err() == "cannot_split" && w.browser.model.splits == 0);
+    w.sidebar->tab_placements_by_profile_["Default"][5] = {"w", "f"};
+    w.sidebar->HandleTabBatch(&w.browser.model, Params("split", {3, 5}), 1, 1);
+    assert(w.sidebar->replies.back().first && w.r("done") == 2 && w.browser.model.splits == 1);
+    w.browser.model.tabs[7].pinned = true;  // tabs 8 and 9
+    w.browser.model.tabs[8].pinned = true;
+    w.sidebar->HandleTabBatch(&w.browser.model, Params("split", {8, 9}), 1, 1);
+    const auto i8 = *w.sidebar->FindTabIndexById(&w.browser.model, 8);
+    assert(w.sidebar->replies.back().first && w.browser.model.IsTabPinned(i8) && w.browser.model.IsTabPinned(i8 + 1));
+    assert(w.browser.model.GetSplitForTab(i8) && w.browser.model.GetSplitForTab(i8 + 1)->s == w.browser.model.GetSplitForTab(i8)->s);
+  }
+  for (int how = 0; how < 3; ++how) {
+    World w(4);  // 1 shown
+    const int replies = zan::g_replies;
+    w.browser.model.on_split = [&] {
+      if (how == 0) {
+        w.sidebar->browser = &w.other;
+        w.browser.owned.reset();
+      }
+      if (how == 1) w.sidebar.reset();
+      if (how == 2) w.sidebar->active_space_id_ = "h";
+    };
+    w.sidebar->HandleTabBatch(&w.browser.model, Params("split", {3, 5}), 1, 1);
+    if (how == 1) {
+      assert(!w.sidebar && zan::g_replies == replies && w.browser.model.GetActiveWebContents()->id == 1);
+      continue;
+    }
+    assert(w.sidebar->replies.back().first && w.r("done") == 2 && w.stopped() == (how == 0 ? "strip" : "space"));
+    // (another Space shown: its own tab shown is not taken from it)
+    if (how == 2) assert(w.browser.model.GetActiveWebContents()->id == 1 && w.c().pushes == 1);
+  }
+  // i2) another Space, more: no toSpace; a split's other half in a folded folder; blank, new-tab and pinned tabs
+  // go as any; the strip gone or switched, or another Space shown mid-batch: the window never follows
+  {
+    World w(4);
+    w.browser.model.tabs[1].split = "s";  // tabs 2 and 3, a split; 3 in the folded folder f
+    w.browser.model.tabs[2].split = "s";
+    w.sidebar->tab_placements_by_profile_["Default"][3] = {"w", "f"};
+    base::DictValue f;
+    f.Set("id", base::Value("f"));
+    f.Set("spaceId", base::Value("w"));
+    f.Set("collapsed", base::Value(true));
+    w.sidebar->cached_folders_[0] = base::Value(f);
+    w.sidebar->HandleTabBatch(&w.browser.model, Params("space", {2, 4}), 1, 1);
+    assert(!w.sidebar->replies.back().first && w.err() == "batch_invalid");
+    base::DictValue half = Params("space", {2, 4});
+    half.Set("toSpace", base::Value("h"));
+    w.sidebar->HandleTabBatch(&w.browser.model, half, 1, 1);
+    assert(!w.sidebar->replies.back().first && w.err() == "split_apart");
+    assert(w.sidebar->tab_placements_by_profile_["Default"].size() == 1 && w.c().pushes == 0);
+  }
+  {
+    World w(4);
+    w.browser.model.GetWebContentsAt(3)->url = "chrome://newtab/";  // tab 4
+    w.browser.model.GetWebContentsAt(4)->url = "about:blank";       // tab 5
+    w.browser.model.tabs[5].pinned = true;                          // tab 6
+    base::DictValue p = Params("space", {4, 5, 6});
+    p.Set("toSpace", base::Value("h"));
+    w.sidebar->HandleTabBatch(&w.browser.model, p, 1, 1);
+    assert(w.sidebar->replies.back().first && w.r("done") == 3 && w.c().pushes == 1);
+    for (int id : {4, 5, 6}) assert(w.sidebar->tab_placements_by_profile_["Default"].at(id).space_id == "h");
+    assert(w.browser.model.IsTabPinned(5) && w.sidebar->active_space_id_ == "w");
+  }
+  for (int how = 0; how < 3; ++how) {
+    World w(4);  // 1 shown, asked with 3: 1 goes first, then the step's write sets this off
+    base::DictValue t;
+    t.Set("id", base::Value("t"));
+    t.Set("profileId", base::Value("Default"));
+    w.sidebar->cached_spaces_.push_back(base::Value(t));
+    zan::g_saved_space.clear();
+    w.sidebar->on_save = [&] {
+      w.sidebar->on_save = nullptr;
+      if (how == 0) {
+        w.sidebar->browser = &w.other;
+        w.browser.owned.reset();
+      }
+      if (how == 1) w.sidebar->browser = &w.other;
+      if (how == 2) w.sidebar->active_space_id_ = "t";
+    };
+    base::DictValue p = Params("space", {1, 3});
+    p.Set("toSpace", base::Value("h"));
+    w.sidebar->HandleTabBatch(&w.browser.model, p, 1, 1);
+    assert(w.sidebar->replies.back().first && w.r("done") == 1 && w.stopped() == (how == 2 ? "space" : "strip"));
+    assert(w.sidebar->active_space_id_ == (how == 2 ? "t" : "w") && zan::g_saved_space.empty());
+    assert(w.sidebar->tab_placements_by_profile_["Default"].at(1).space_id == "h");
+    assert(!w.sidebar->tab_placements_by_profile_["Default"].contains(3));
   }
   std::printf("TAB_BATCH_HOST_TEST_OK (IS_WIN=%d; Mock host)\n", ZAN_TEST_IS_WIN);
   return 0;

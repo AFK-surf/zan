@@ -21,7 +21,7 @@ namespace zan {
 // (`VerifyTabBatch`, the rule of batch_verify / sidebar_list_keys_of), then on
 // the ones its op changes (`PlanTabBatch`). Never on what is left of it.
 
-enum class TabBatchOp { kClose, kPin, kUnpin, kMute, kUnmute, kFolder };
+enum class TabBatchOp { kClose, kPin, kUnpin, kMute, kUnmute, kFolder, kSpace, kSplit };
 
 inline std::optional<TabBatchOp> ParseTabBatchOp(std::string_view op) {
   if (op == "close") return TabBatchOp::kClose;
@@ -30,6 +30,8 @@ inline std::optional<TabBatchOp> ParseTabBatchOp(std::string_view op) {
   if (op == "mute") return TabBatchOp::kMute;
   if (op == "unmute") return TabBatchOp::kUnmute;
   if (op == "folder") return TabBatchOp::kFolder;
+  if (op == "space") return TabBatchOp::kSpace;
+  if (op == "split") return TabBatchOp::kSplit;
   return std::nullopt;
 }
 
@@ -73,6 +75,7 @@ struct TabBatchRequest {
   std::string space_id;
   std::vector<int> ids;
   std::string folder_id;  // kFolder: the folder ("" takes them out)
+  std::string to_space;   // kSpace: another Space of this Profile
 };
 
 // Whether a tab placed in `space` is drawn in `view`'s Space (model.pion: an
@@ -117,6 +120,11 @@ inline std::optional<std::vector<int>> VerifyTabBatch(
   if (req.op == TabBatchOp::kFolder && !req.folder_id.empty() &&
       !listed.contains(req.folder_id))
     return fail("folder_not_found");
+  // Another Space of this Profile only: a tab cannot cross Profiles.
+  if (req.op == TabBatchOp::kSpace &&
+      (req.to_space.empty() || req.to_space == view.space_id ||
+       !view.profile_spaces.contains(req.to_space)))
+    return fail("space_not_found");
   // (the tabs drawn in this Space, in strip order, and each folder's in order)
   std::unordered_map<int, size_t> drawn;
   std::unordered_map<std::string, std::vector<size_t>> by_folder;
@@ -164,6 +172,30 @@ inline std::optional<std::vector<int>> VerifyTabBatch(
         !c->second.contains(id))
       return fail("batch_stale");
   }
+  // A move to another Space takes a split whole or not at all: never one
+  // half there and the other here.
+  if (req.op == TabBatchOp::kSpace) {
+    std::unordered_set<int> asked(req.ids.begin(), req.ids.end());
+    for (int id : req.ids) {
+      const TabBatchTab& t = view.tabs[drawn[id]];
+      if (t.split_id.empty()) continue;
+      for (const TabBatchTab& o : view.tabs) {
+        if (o.id != id && o.split_id == t.split_id && !asked.contains(o.id))
+          return fail("split_apart");
+      }
+    }
+  }
+  // Two tabs side by side: neither in a split already (Chromium CHECKs it),
+  // both pinned or neither and in the same folder (AddToNewSplit gives the
+  // second the first's pinned state and moves it beside the first).
+  if (req.op == TabBatchOp::kSplit) {
+    if (req.ids.size() != 2) return fail("cannot_split");
+    const TabBatchTab& a = view.tabs[drawn[req.ids[0]]];
+    const TabBatchTab& b = view.tabs[drawn[req.ids[1]]];
+    if (!a.split_id.empty() || !b.split_id.empty() || a.pinned != b.pinned ||
+        a.folder_id != b.folder_id)
+      return fail("cannot_split");
+  }
   return req.ids;
 }
 
@@ -197,6 +229,10 @@ inline std::vector<int> PlanTabBatch(const TabBatchRequest& req,
       case TabBatchOp::kUnmute:
         if (t.muted) out.push_back(id);
         break;
+      case TabBatchOp::kSpace:
+      case TabBatchOp::kSplit:
+        out.push_back(id);
+        break;
       case TabBatchOp::kFolder:
         if (req.folder_id.empty()) {
           if (!t.folder_id.empty() && !t.refused_by_folder) out.push_back(id);
@@ -209,6 +245,12 @@ inline std::vector<int> PlanTabBatch(const TabBatchRequest& req,
   }
   if (shown) out.push_back(view.active_id);
   if (req.op == TabBatchOp::kUnpin) std::reverse(out.begin(), out.end());
+  // (two side by side: the first in the strip is the pivot, whatever order
+  // they were asked in; both share a folder and pinned state, so this is the
+  // sidebar's order too)
+  if (req.op == TabBatchOp::kSplit && out.size() == 2 &&
+      by_id.at(out[0]) > by_id.at(out[1]))
+    std::swap(out[0], out[1]);
   return out;
 }
 

@@ -211,6 +211,8 @@ pub struct SidebarSnapshot {
   pub popup_capable : Bool
   ///| The host runs a whole batch of tab actions in one call (`batchTabs`, hostCaps.tabBatchV1): one snapshot for it.
   pub tab_batch_capable : Bool
+  ///| The host's batches also move tabs to another Space and put two side by side (`space`, `split`: tabBatchV2).
+  pub tab_batch_v2 : Bool
   pub popup_surface : Option[PopupMenuState]
   pub popup_closed : Option[PopupCloseReceipt]
   pub window_id : String
@@ -252,7 +254,7 @@ pub struct SidebarSnapshot {
 
 pub fn SidebarSnapshot::empty() -> SidebarSnapshot {
   SidebarSnapshot::{
-    popup_capable:false, tab_batch_capable:false, popup_surface:None, popup_closed:None,
+    popup_capable:false, tab_batch_capable:false, tab_batch_v2:false, popup_surface:None, popup_closed:None,
     window_id: "",
     active_profile_id: "",
     active_space_id: "",
@@ -1216,6 +1218,7 @@ pub fn parse_snapshot_packet(raw : String) -> SnapshotPacket {
   if !sj_eat(j, 123) { return SnapshotPacket::Invalid }
   let mut popup_capable = false
   let mut tab_batch_capable = false
+  let mut tab_batch_v2 = false
   let mut popup_closed = None
   let mut popup_surface = None
   let mut is_ov_only = false
@@ -1288,7 +1291,7 @@ pub fn parse_snapshot_packet(raw : String) -> SnapshotPacket {
       overlay = ov
       popup_surface = menu
     }
-    else if sj_key_eq(j, "hostCaps") { let (p, b) = sj_host_caps(j); popup_capable = p; tab_batch_capable = b }
+    else if sj_key_eq(j, "hostCaps") { let (p, b, b2) = sj_host_caps(j); popup_capable = p; tab_batch_capable = b; tab_batch_v2 = b2 }
     else if sj_key_eq(j, "popupClosed") { popup_closed = sj_popup_close(j) }
     else if sj_key_eq(j, "omnibox") {
       omnibox_seq = 0
@@ -1342,7 +1345,7 @@ pub fn parse_snapshot_packet(raw : String) -> SnapshotPacket {
     }
   }
   SnapshotPacket::FullSnapshot(SidebarSnapshot::{
-    popup_capable, tab_batch_capable, popup_surface, popup_closed,
+    popup_capable, tab_batch_capable, tab_batch_v2, popup_surface, popup_closed,
     window_id, active_profile_id, active_space_id, is_off_the_record, favicon_scope,
     dark_mode, has_dark_mode, active_tab_id, active_url, active_security_level, can_go_back, can_go_forward,
     top_toolbar_visible, sidebar_expand_on_hover, split_active, sidebar_width, sidebar_presentation,
@@ -1564,6 +1567,8 @@ pub struct SidebarStore {
   pub context_menu_target_id : signals::Signal[String]
   pub context_menu_anchor_y : signals::Signal[Double]
   pub context_menu_folders_open : signals::Signal[Bool]
+  ///| The batch menu's Move to Space list is open (one of it and Move to Folder at a time).
+  pub context_menu_spaces_open : signals::Signal[Bool]
   pub status_notice : signals::Signal[String]
   pub confirm_delete_profile_id : signals::Signal[String]
   pub confirm_delete_space_id : signals::Signal[String]
@@ -1684,6 +1689,7 @@ pub fn SidebarStore::new(
     context_menu_target_id: signals::signal(""),
     context_menu_anchor_y: signals::signal(0.0),
     context_menu_folders_open: signals::signal(false),
+    context_menu_spaces_open: signals::signal(false),
     status_notice: signals::signal(""),
     confirm_delete_profile_id: signals::signal(""),
     confirm_delete_space_id: signals::signal(""),
@@ -1793,6 +1799,7 @@ pub fn SidebarStore::close_context_menu(self : SidebarStore) -> Unit {
     self.context_menu_kind.set("")
     self.context_menu_target_id.set("")
     self.context_menu_folders_open.set(false)
+    self.context_menu_spaces_open.set(false)
   }
 }
 
@@ -1916,6 +1923,12 @@ fn format_invoke_error(method : String, raw_payload : String) -> String {
     "A tab is still being archived, try again"
   } else if code == "folder_not_found" {
     "That folder no longer exists"
+  } else if code == "cannot_split" {
+    "These two tabs can't be shown side by side"
+  } else if code == "split_apart" {
+    "Select both tabs of a split view to move it"
+  } else if code == "space_not_found" {
+    "That space is no longer available"
   } else if method == "copyCurrentUrl" {
     "Could not copy the current URL"
   } else if code != "" && code != "null" {
