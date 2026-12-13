@@ -642,6 +642,79 @@ inline bool ShouldPresentFlyoutBeforeShow(
   return DecideFlyoutPresentNow(in) == FlyoutPresentNowSkipReason::kPresentNow;
 }
 
+// Pure decision policy for Windows 0-VBlank atomic popup reveal:
+// Only skip DWMWA_CLOAK and use ZAN_INVAR_PRESENT_NO_DWM_FLUSH when BOTH
+// `clear_visual` and `present_now_ex` are exported AND this surface's DComp
+// visual is guaranteed empty (newly created or cleared on hide). Otherwise
+// fall back to DWMWA_CLOAK + legacy `present_now()` (or `tick()` + DwmFlush).
+enum class WinPopupPresentMode {
+  kZeroVblankNoCloak,
+  kCloakWithPresentNow,
+  kCloakWithTickFallback,
+};
+
+struct WinPopupPresentInput {
+  bool visual_is_clean = false;
+  bool has_clear_visual = false;
+  bool has_present_now_ex = false;
+  bool has_present_now = false;
+};
+
+inline WinPopupPresentMode DecideWinPopupPresentMode(
+    const WinPopupPresentInput& in) {
+  if (in.visual_is_clean && in.has_clear_visual && in.has_present_now_ex) {
+    return WinPopupPresentMode::kZeroVblankNoCloak;
+  }
+  if (in.has_present_now) {
+    return WinPopupPresentMode::kCloakWithPresentNow;
+  }
+  return WinPopupPresentMode::kCloakWithTickFallback;
+}
+
+// Export selection for the Windows hover-flyout pre-show synchronous present.
+enum class WinFlyoutPresentExport {
+  kNone,
+  kPresentNowExNoDwmFlush,
+  kPresentNowLegacy,
+};
+
+inline WinFlyoutPresentExport ChooseFlyoutPresentExport(
+    bool visual_is_clean,
+    bool has_clear_visual,
+    bool has_present_now_ex,
+    bool has_present_now) {
+  if (visual_is_clean && has_clear_visual && has_present_now_ex) {
+    return WinFlyoutPresentExport::kPresentNowExNoDwmFlush;
+  }
+  if (has_present_now) {
+    return WinFlyoutPresentExport::kPresentNowLegacy;
+  }
+  return WinFlyoutPresentExport::kNone;
+}
+
+// Whether `ZanInvarSidebar::OnHostBoundsChanged()` should clear the DComp
+// visual right after hiding a visible non-texture flyout child HWND.
+// Requires re-probing post-sync state so a re-entrant show, active in_flight
+// serializer, or docked-mode hide can never clear a visible/docked visual.
+struct FlyoutClearVisualInput {
+  bool using_texture_host = false;
+  bool child_was_visible = false;
+  bool post_child_visible = false;
+  bool post_host_drawn_and_non_empty = false;
+  bool post_hwnd_sync_in_flight = false;
+  bool in_composed = false;
+  bool flyout_active = false;
+  bool has_clear_visual = false;
+  bool has_surface_id = false;
+};
+
+inline bool ShouldClearFlyoutVisualAfterHide(const FlyoutClearVisualInput& in) {
+  return !in.using_texture_host && in.child_was_visible &&
+         !in.post_child_visible && !in.post_host_drawn_and_non_empty &&
+         !in.post_hwnd_sync_in_flight && !in.in_composed && in.flyout_active &&
+         in.has_clear_visual && in.has_surface_id;
+}
+
 // Pure classifier deciding whether a Win32 keydown arriving on a focused Zan
 // sidebar child HWND should be forwarded to the parent Chromium BrowserView
 // HWND so global browser shortcuts keep working while inline text editing,

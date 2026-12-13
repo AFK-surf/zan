@@ -550,6 +550,41 @@ void TestPresentNowAndStaleInvoke() {
   int neg_counter = -5;
   Check(zan::NextPageMenuEpoch(neg_counter) == 1 && neg_counter == 1,
         "non-positive epoch counter resets to 1");
+
+  // Windows 0-VBlank atomic reveal policy: requires BOTH clear_visual and
+  // present_now_ex AND a guaranteed-clean visual (fresh Level 0 or cleared on
+  // warm park). Never skips ScopedMenuCloak when visual_is_clean is false or
+  // either symbol is absent (0.4.12 backward compatibility).
+  Check(zan::ShouldUsePageMenuZeroVblank({
+            .visual_is_clean = true,
+            .has_clear_visual = true,
+            .has_present_now_ex = true,
+        }),
+        "0-VBlank enabled when visual is clean and both symbols exported");
+  Check(!zan::ShouldUsePageMenuZeroVblank({
+            .visual_is_clean = false,
+            .has_clear_visual = true,
+            .has_present_now_ex = true,
+        }),
+        "0-VBlank disabled when visual was not cleared (never skip cloak)");
+  Check(!zan::ShouldUsePageMenuZeroVblank({
+            .visual_is_clean = true,
+            .has_clear_visual = false,
+            .has_present_now_ex = true,
+        }),
+        "0-VBlank disabled when clear_visual symbol is missing");
+  Check(!zan::ShouldUsePageMenuZeroVblank({
+            .visual_is_clean = true,
+            .has_clear_visual = true,
+            .has_present_now_ex = false,
+        }),
+        "0-VBlank disabled when present_now_ex symbol is missing");
+  Check(!zan::ShouldUsePageMenuZeroVblank({
+            .visual_is_clean = true,
+            .has_clear_visual = false,
+            .has_present_now_ex = false,
+        }),
+        "0-VBlank disabled on legacy 0.4.12 UI DLL");
 }
 
 int main() {

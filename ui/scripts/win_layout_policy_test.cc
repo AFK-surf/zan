@@ -966,6 +966,121 @@ void TestFlyoutPresentNowPolicy() {
   { auto t = ok; t.hwnd_sync_in_flight = true; assert(DecideFlyoutPresentNow(t) == FlyoutPresentNowSkipReason::kHwndSyncInFlight && !ShouldPresentFlyoutBeforeShow(t)); }
 }
 
+void TestWinZeroVblankPopupAndFlyoutPolicy() {
+  using zan::ChooseFlyoutPresentExport;
+  using zan::DecideWinPopupPresentMode;
+  using zan::ShouldClearFlyoutVisualAfterHide;
+  using zan::WinFlyoutPresentExport;
+  using zan::WinPopupPresentInput;
+  using zan::WinPopupPresentMode;
+
+  // 1. Both new symbols present + clean visual (cold fresh window or after
+  //    successful clear_visual on warm hide) -> 0-VBlank without DWMWA_CLOAK.
+  const WinPopupPresentInput clean_new{
+      .visual_is_clean = true,
+      .has_clear_visual = true,
+      .has_present_now_ex = true,
+      .has_present_now = true,
+  };
+  assert(DecideWinPopupPresentMode(clean_new) ==
+         WinPopupPresentMode::kZeroVblankNoCloak);
+  // Even if legacy present_now were somehow absent, clean_new still uses ex.
+  {
+    auto t = clean_new;
+    t.has_present_now = false;
+    assert(DecideWinPopupPresentMode(t) ==
+           WinPopupPresentMode::kZeroVblankNoCloak);
+  }
+
+  // 2. Boundary safety: NEVER skip cloak when visual_is_clean == false
+  //    (e.g. clear_visual() was never called or returned 0 on hide).
+  {
+    auto t = clean_new;
+    t.visual_is_clean = false;
+    assert(DecideWinPopupPresentMode(t) ==
+           WinPopupPresentMode::kCloakWithPresentNow);
+    t.has_present_now = false;
+    assert(DecideWinPopupPresentMode(t) ==
+           WinPopupPresentMode::kCloakWithTickFallback);
+  }
+
+  // 3. Missing either new symbol (partial or 0.4.12 legacy UI DLL) -> always
+  //    fall back to DWMWA_CLOAK + present_now (or tick fallback).
+  {
+    auto t = clean_new;
+    t.has_clear_visual = false;
+    assert(DecideWinPopupPresentMode(t) ==
+           WinPopupPresentMode::kCloakWithPresentNow);
+  }
+  {
+    auto t = clean_new;
+    t.has_present_now_ex = false;
+    assert(DecideWinPopupPresentMode(t) ==
+           WinPopupPresentMode::kCloakWithPresentNow);
+  }
+  {
+    auto t = clean_new;
+    t.has_clear_visual = false;
+    t.has_present_now_ex = false;
+    assert(DecideWinPopupPresentMode(t) ==
+           WinPopupPresentMode::kCloakWithPresentNow);
+    t.has_present_now = false;
+    assert(DecideWinPopupPresentMode(t) ==
+           WinPopupPresentMode::kCloakWithTickFallback);
+  }
+
+  // 4. Flyout pre-show export selection requires visual_is_clean &&
+  //    has_clear_visual && has_present_now_ex for NO_DWM_FLUSH; otherwise
+  //    safely falls back to legacy present_now or kNone.
+  assert(ChooseFlyoutPresentExport(/*visual_is_clean=*/true,
+                                   /*has_clear_visual=*/true,
+                                   /*has_present_now_ex=*/true,
+                                   /*has_present_now=*/true) ==
+         WinFlyoutPresentExport::kPresentNowExNoDwmFlush);
+  assert(ChooseFlyoutPresentExport(true, true, true, false) ==
+         WinFlyoutPresentExport::kPresentNowExNoDwmFlush);
+  // Uncleared visual (e.g. clear_visual returned 0, MBUI_NO_DCOMP=1, or
+  // docked->flyout transition) MUST fall back to legacy present_now.
+  assert(ChooseFlyoutPresentExport(false, true, true, true) ==
+         WinFlyoutPresentExport::kPresentNowLegacy);
+  assert(ChooseFlyoutPresentExport(false, true, true, false) ==
+         WinFlyoutPresentExport::kNone);
+  // Missing either new symbol falls back to legacy present_now.
+  assert(ChooseFlyoutPresentExport(true, false, true, true) ==
+         WinFlyoutPresentExport::kPresentNowLegacy);
+  assert(ChooseFlyoutPresentExport(true, true, false, true) ==
+         WinFlyoutPresentExport::kPresentNowLegacy);
+  assert(ChooseFlyoutPresentExport(true, false, false, true) ==
+         WinFlyoutPresentExport::kPresentNowLegacy);
+  assert(ChooseFlyoutPresentExport(true, false, false, false) ==
+         WinFlyoutPresentExport::kNone);
+
+  // 5. Flyout clear_visual after hide requires re-probed post-sync state:
+  //    non-texture, visible -> hidden, post-sync NOT visible / NOT drawn /
+  //    NOT in_flight, outside OnComposed, FlyoutActive(), clear_visual loaded.
+  const zan::FlyoutClearVisualInput clear_ok{
+      .using_texture_host = false,
+      .child_was_visible = true,
+      .post_child_visible = false,
+      .post_host_drawn_and_non_empty = false,
+      .post_hwnd_sync_in_flight = false,
+      .in_composed = false,
+      .flyout_active = true,
+      .has_clear_visual = true,
+      .has_surface_id = true,
+  };
+  assert(ShouldClearFlyoutVisualAfterHide(clear_ok));
+  { auto t = clear_ok; t.using_texture_host = true; assert(!ShouldClearFlyoutVisualAfterHide(t)); }
+  { auto t = clear_ok; t.child_was_visible = false; assert(!ShouldClearFlyoutVisualAfterHide(t)); }
+  { auto t = clear_ok; t.post_child_visible = true; assert(!ShouldClearFlyoutVisualAfterHide(t)); }
+  { auto t = clear_ok; t.post_host_drawn_and_non_empty = true; assert(!ShouldClearFlyoutVisualAfterHide(t)); }
+  { auto t = clear_ok; t.post_hwnd_sync_in_flight = true; assert(!ShouldClearFlyoutVisualAfterHide(t)); }
+  { auto t = clear_ok; t.in_composed = true; assert(!ShouldClearFlyoutVisualAfterHide(t)); }
+  { auto t = clear_ok; t.flyout_active = false; assert(!ShouldClearFlyoutVisualAfterHide(t)); }
+  { auto t = clear_ok; t.has_clear_visual = false; assert(!ShouldClearFlyoutVisualAfterHide(t)); }
+  { auto t = clear_ok; t.has_surface_id = false; assert(!ShouldClearFlyoutVisualAfterHide(t)); }
+}
+
 }  // namespace
 
 int main() {
@@ -984,6 +1099,7 @@ int main() {
   TestCopyUrlToastPolicy();
   TestBackgroundTabToastPolicy();
   TestFlyoutPresentNowPolicy();
-  std::printf("win_layout_policy_test: PASS (endpoint rounding, 3-state sidebar, page-inset trigger, header contrast, 16ms snapshot gate, child HWND placement + member Z-epoch + retry, overlay base flush, child HWND shortcut forwarding, favicon host/hash parity, omnibox policy, extensions policy, updater policy, copy-url & background-tab toast policy, flyout present_now policy)\n");
+  TestWinZeroVblankPopupAndFlyoutPolicy();
+  std::printf("win_layout_policy_test: PASS (endpoint rounding, 3-state sidebar, page-inset trigger, header contrast, 16ms snapshot gate, child HWND placement + member Z-epoch + retry, overlay base flush, child HWND shortcut forwarding, favicon host/hash parity, omnibox policy, extensions policy, updater policy, copy-url & background-tab toast policy, flyout present_now policy, win 0-vblank popup/flyout policy)\n");
   return 0;
 }

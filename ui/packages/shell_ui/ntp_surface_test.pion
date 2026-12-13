@@ -149,6 +149,7 @@ test "Arc Blank Page design-system surface: 3-stop gradient, Light/Dark contrast
     events.clear()
     t.key(ui::key_escape)
     debug_assert(!events.contains("escape"), "IME Escape must not emit OmniboxEscape while composing")
+    t.compose("")
     t.key(ui::key_escape)
     debug_assert(events.contains("escape"), "non-IME Escape emits OmniboxEscape")
 

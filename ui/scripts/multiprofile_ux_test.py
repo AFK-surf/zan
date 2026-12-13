@@ -1529,8 +1529,8 @@ def run_overlay_focus_subclass_probe(cxx: str) -> None:
     hide_internal_body = take(
         src.split("bool ZanOverlayWidget::HideInternal(", 1)[1],
         "  const bool showing = IsShowing();",
-        "  if (invar_surface_id_ > 0) {",
-    )
+        "    // Keep up to kMaxWarmHiddenOverlays",
+    ) + "  }\n"
     overlay_close_branch = take(
         src.split("void ZanOverlayWidget::HandleInvarInvoke(", 1)[1],
         '  if (method == "overlayClose") {',
@@ -1543,9 +1543,13 @@ def run_overlay_focus_subclass_probe(cxx: str) -> None:
 #include <functional>
 #include <map>
 #include <memory>
+#include <optional>
 #include <set>
 #include <string>
 #include <vector>
+
+#include "chrome/browser/ui/zan/zan_invar_abi.h"
+#include "chrome/browser/ui/zan/zan_win_layout_policy.h"
 
 #define IS_WIN 1
 #define IS_MAC 0
@@ -1588,6 +1592,13 @@ static std::function<int32_t(int32_t)> g_on_present_now;
 static int g_present_now_calls = 0;
 static int32_t g_last_present_now_sid = 0;
 static int32_t g_present_now_rc = 1;
+static int g_present_now_ex_calls = 0;
+static int32_t g_last_present_now_ex_sid = 0;
+static uint32_t g_last_present_now_ex_flags = 0;
+static int32_t g_present_now_ex_rc = 1;
+static int g_clear_visual_calls = 0;
+static int32_t g_last_clear_visual_sid = 0;
+static int32_t g_clear_visual_rc = 1;
 
 static void RecordShowEvent(const char* ev) {
   if (g_trace_show_events) {
@@ -1596,6 +1607,7 @@ static void RecordShowEvent(const char* ev) {
 }
 
 namespace base {
+struct DictValue {};
 struct RepeatingClosure {
   std::function<void()> fn;
   RepeatingClosure() = default;
@@ -1850,6 +1862,8 @@ struct ZanInvarLoader {
   bool loaded = true;
   bool has_tick = true;
   bool has_present_now = false;
+  bool has_present_now_ex = false;
+  bool has_clear_visual = false;
   static ZanInvarLoader* Get() {
     static ZanInvarLoader l;
     return &l;
@@ -1872,11 +1886,31 @@ struct ZanInvarLoader {
     if (auto cb = g_on_present_now) return cb(sid);
     return g_present_now_rc;
   }
+  static int32_t PresentNowExFn(int32_t sid, uint32_t flags) {
+    ++g_present_now_ex_calls;
+    g_last_present_now_ex_sid = sid;
+    g_last_present_now_ex_flags = flags;
+    RecordShowEvent("present_now_ex");
+    if (auto cb = g_on_present_now) return cb(sid);
+    return g_present_now_ex_rc;
+  }
+  static int32_t ClearVisualFn(int32_t sid) {
+    ++g_clear_visual_calls;
+    g_last_clear_visual_sid = sid;
+    RecordShowEvent("clear_visual");
+    return g_clear_visual_rc;
+  }
   auto native_view() const { return &NativeViewFn; }
   auto invoke_reply() const { return &InvokeReplyFn; }
   void (*tick() const)() { return has_tick ? &TickFn : nullptr; }
   int32_t (*present_now() const)(int32_t) {
     return has_present_now ? &PresentNowFn : nullptr;
+  }
+  int32_t (*present_now_ex() const)(int32_t, uint32_t) {
+    return has_present_now_ex ? &PresentNowExFn : nullptr;
+  }
+  int32_t (*clear_visual() const)(int32_t) {
+    return has_clear_visual ? &ClearVisualFn : nullptr;
   }
 };
 
@@ -1934,6 +1968,7 @@ class ZanOverlayWidget {
   views::NativeViewHost* invar_host_ = nullptr;
   int32_t invar_surface_id_ = 1;
   bool invar_attached_ = true;
+  bool visual_cleared_ = false;
   bool focusing_invar_surface_ = false;
   std::unique_ptr<views::PaintAsActiveLock> paint_as_active_lock_;
   base::WeakPtrFactory<ZanOverlayWidget> weak_factory_{this};
@@ -1941,6 +1976,7 @@ class ZanOverlayWidget {
   bool IsShowing() const { return widget_ && widget_->IsVisible(); }
   views::Widget* GetBrowserWidget() const { return browser_widget_; }
   void ApplyWindowCorners() {}
+  void PushInvarOverlayDeltaOnly(const base::DictValue&, bool) {}
   void KickVsyncPump();
   void SyncBounds();
   bool RunShowLockAndPresent(views::Widget* browser_widget,
@@ -2773,6 +2809,87 @@ int main() {
                 g_invar_tick_calls == 0 && g_dwm_flush_calls == 0,
             "present_now() reentrancy failure uncloaks via RAII and skips fallback");
     }
+
+    // 20j. 0-VBlank atomic reveal when visual_cleared_==true and both new
+    //      symbols are exported: skips DWMWA_CLOAK, calls present_now_ex with
+    //      ZAN_INVAR_PRESENT_NO_DWM_FLUSH, and marks visual_cleared_ = false.
+    reset_cloak_probe();
+    g_present_now_ex_calls = 0;
+    g_last_present_now_ex_sid = 0;
+    g_last_present_now_ex_flags = 0;
+    g_present_now_ex_rc = 1;
+    {
+      views::Widget bw;
+      views::NativeViewHost zvh;
+      ZanOverlayWidget ov_zv;
+      ov_zv.browser_widget_ = &bw;
+      ov_zv.invar_host_ = &zvh;
+      ov_zv.invar_surface_id_ = 9;
+      ov_zv.widget_->visible = false;
+      ov_zv.visual_cleared_ = true;
+      ZanInvarLoader::Get()->has_present_now = true;
+      ZanInvarLoader::Get()->has_present_now_ex = true;
+      ZanInvarLoader::Get()->has_clear_visual = true;
+      const bool ok = ov_zv.RunShowLockAndPresent(&bw);
+      const std::vector<std::string> expected = {
+          "SyncBounds", "ShowInactive", "present_now_ex", "StackAtTop",
+          "Activate"};
+      Check(ok && g_show_trace == expected && g_dwm_cloak_calls == 0 &&
+                g_dwm_flush_calls == 0 && g_present_now_ex_calls == 1 &&
+                g_last_present_now_ex_sid == 9 &&
+                g_last_present_now_ex_flags == ZAN_INVAR_PRESENT_NO_DWM_FLUSH &&
+                !ov_zv.visual_cleared_,
+            "0-VBlank reveal skips cloak, calls present_now_ex(NO_DWM_FLUSH), clears flag");
+
+      // 20k. Boundary safety: reopening without clear_visual (visual_cleared_==false)
+      //      MUST NOT skip DWMWA_CLOAK, even when both new symbols are exported!
+      g_show_trace.clear();
+      g_dwm_cloak_calls = 0;
+      g_present_now_calls = 0;
+      g_present_now_rc = 1;
+      ov_zv.widget_->visible = false;
+      const bool ok2 = ov_zv.RunShowLockAndPresent(&bw);
+      const std::vector<std::string> expected2 = {
+          "SyncBounds", "DWMWA_CLOAK(TRUE)", "ShowInactive", "present_now",
+          "DWMWA_CLOAK(FALSE)", "StackAtTop", "Activate"};
+      Check(ok2 && g_show_trace == expected2 && g_present_now_calls == 1 &&
+                g_present_now_ex_calls == 1,
+            "uncleared visual never skips DWMWA_CLOAK and falls back to present_now");
+
+      // 20l. Closed-loop HideInternal() -> clear_visual() == 1 -> Show()
+      //      uses 0-VBlank without cloak; HideInternal() -> clear_visual() == 0
+      //      -> Show() falls back to DWMWA_CLOAK + present_now().
+      g_show_trace.clear();
+      g_clear_visual_calls = 0;
+      g_last_clear_visual_sid = 0;
+      g_clear_visual_rc = 1;
+      g_dwm_cloak_calls = 0;
+      ov_zv.widget_->visible = true;
+      Check(ov_zv.RunHideInternalWin(/*restore_member_focus=*/false) &&
+                g_clear_visual_calls == 1 && g_last_clear_visual_sid == 9 &&
+                ov_zv.visual_cleared_,
+            "HideInternal calls clear_visual(9) and marks visual_cleared_ = true on rc=1");
+      g_show_trace.clear();
+      Check(ov_zv.RunShowLockAndPresent(&bw) && g_show_trace == expected &&
+                g_dwm_cloak_calls == 0 && g_present_now_ex_calls == 2 &&
+                !ov_zv.visual_cleared_,
+            "closed-loop warm reopen after clear_visual()==1 skips cloak and calls present_now_ex");
+
+      g_clear_visual_rc = 0;
+      g_show_trace.clear();
+      g_dwm_cloak_calls = 0;
+      ov_zv.widget_->visible = true;
+      Check(ov_zv.RunHideInternalWin(/*restore_member_focus=*/false) &&
+                g_clear_visual_calls == 2 && !ov_zv.visual_cleared_,
+            "HideInternal leaves visual_cleared_ = false when clear_visual() returns 0");
+      g_show_trace.clear();
+      Check(ov_zv.RunShowLockAndPresent(&bw) && g_show_trace == expected2 &&
+                g_present_now_calls == 2 && g_present_now_ex_calls == 2,
+            "closed-loop warm reopen after clear_visual()==0 keeps cloak and falls back to present_now");
+    }
+    g_clear_visual_rc = 1;
+    ZanInvarLoader::Get()->has_present_now_ex = false;
+    ZanInvarLoader::Get()->has_clear_visual = false;
 
     g_trace_show_events = false;
     reset_cloak_probe();

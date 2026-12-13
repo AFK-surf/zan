@@ -665,6 +665,20 @@ inline bool PageMenuPresentedAfterMeasure(bool first_presented,
   return needs_second ? second_presented : first_presented;
 }
 
+// Pure decision policy for Windows 0-VBlank atomic context-menu reveal:
+// Only skip ScopedMenuCloak and pass ZAN_INVAR_PRESENT_NO_DWM_FLUSH when the
+// visual is guaranteed empty (fresh Level 0 or cleared via clear_visual on
+// warm park) AND both `clear_visual` and `present_now_ex` are exported.
+struct PageMenuZeroVblankInput {
+  bool visual_is_clean = false;
+  bool has_clear_visual = false;
+  bool has_present_now_ex = false;
+};
+
+inline bool ShouldUsePageMenuZeroVblank(const PageMenuZeroVblankInput& in) {
+  return in.visual_is_clean && in.has_clear_visual && in.has_present_now_ex;
+}
+
 // Monotonically increasing positive epoch shared across menu instances so a
 // reused warm surface never collides with a previous menu's epoch.
 inline int NextPageMenuEpoch(int& counter) {

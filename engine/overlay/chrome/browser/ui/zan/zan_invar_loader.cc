@@ -148,6 +148,10 @@ bool ZanInvarLoader::EnsureLoaded() {
                         &set_host_pump_);
   ResolveOptionalSymbol(lib_handle_, "zan_invar_present_now",
                         &present_now_);
+  ResolveOptionalSymbol(lib_handle_, "zan_invar_present_now_ex",
+                        &present_now_ex_);
+  ResolveOptionalSymbol(lib_handle_, "zan_invar_clear_visual",
+                        &clear_visual_);
   ResolveOptionalSymbol(lib_handle_, "zan_invar_set_presented_callback",
                         &set_presented_callback_);
   ResolveOptionalSymbol(lib_handle_, "zan_invar_request_presented",
