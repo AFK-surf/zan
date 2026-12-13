@@ -210,9 +210,11 @@ struct ZanInvarSidebar {
   void RefreshSharedStoreState() {}
   int extensions_sync_count = 0;
   int downloads_sync_count = 0;
+  int boosts_sync_count = 0;
   void SyncAllOpenTabFavicons() {}
   void SyncExtensionsBridge() { ++extensions_sync_count; }
   void SyncDownloadObserver() { ++downloads_sync_count; }
+  void SyncBoostManager() { ++boosts_sync_count; }
   void PushSnapshot() {}
   void BindTopToolbarPreference(Profile*) {}
   void OnActiveProfileChanged(BrowserWindowInterface*, Profile*);
@@ -366,6 +368,7 @@ int main() {
                sb.omnibox_session_generation_ == 2u &&
                sb.extensions_sync_count == 1 &&
                sb.downloads_sync_count == 1 &&
+               sb.boosts_sync_count == 1 &&
                sb.cached_omnibox_profile_id_.empty() &&
                sb.cached_omnibox_seq_ == 0 &&
                sb.cached_omnibox_query_.empty() &&

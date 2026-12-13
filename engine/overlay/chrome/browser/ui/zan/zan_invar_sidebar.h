@@ -60,6 +60,7 @@ class ZoomController;
 
 namespace zan {
 
+class ZanBoostManager;
 class ZanDownloadObserver;
 class ZanExtensionsBridge;
 class ZanOmniboxSession;
@@ -312,6 +313,8 @@ class ZanInvarSidebar : public TabStripModelObserver,
   void SyncDownloadObserver();
   void OnDownloadsChanged();
   void OnDownloadToast(const std::string& message);
+  void SyncBoostManager();
+  void OnBoostsChanged();
   void ActivateTabById(int tab_id);
   bool IsActiveHostWindow() const;
 
@@ -478,6 +481,7 @@ class ZanInvarSidebar : public TabStripModelObserver,
   std::unique_ptr<ZanOmniboxSession> omnibox_session_;
   std::unique_ptr<ZanExtensionsBridge> extensions_bridge_;
   std::unique_ptr<ZanDownloadObserver> download_observer_;
+  std::unique_ptr<ZanBoostManager> boost_manager_;
   std::string cached_omnibox_profile_id_;
   uint64_t omnibox_session_generation_ = 1;
   uint64_t cached_omnibox_seq_ = 0;

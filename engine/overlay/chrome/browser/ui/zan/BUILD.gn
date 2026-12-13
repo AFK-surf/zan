@@ -156,6 +156,9 @@ source_set("zan") {
   ]
   sources = [
     "zan_address_anchor_policy.h",
+    "zan_boost_manager.cc",
+    "zan_boost_manager.h",
+    "zan_boost_policy.h",
     "zan_child_responsiveness.cc",
     "zan_context_menu_delegate.cc",
     "zan_context_menu_delegate.h",

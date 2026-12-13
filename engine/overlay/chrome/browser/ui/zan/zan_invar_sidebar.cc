@@ -48,6 +48,7 @@
 #include "chrome/browser/ui/tabs/tab_strip_model.h"
 #include "chrome/browser/ui/tabs/vertical_tab_strip_state_controller.h"
 #include "chrome/browser/ui/views/frame/browser_view.h"
+#include "chrome/browser/ui/zan/zan_boost_manager.h"
 #include "chrome/browser/ui/zan/zan_download_observer.h"
 #include "chrome/browser/ui/zan/zan_hooks.h"
 #include "chrome/browser/ui/zan/zan_extension_actions.h"
@@ -620,6 +621,9 @@ ZanInvarSidebar::~ZanInvarSidebar() {
   }
   if (download_observer_) {
     download_observer_->Reset();
+  }
+  if (boost_manager_) {
+    boost_manager_->Reset();
   }
   ++omnibox_session_generation_;
   cached_omnibox_profile_id_.clear();
@@ -1367,6 +1371,7 @@ void ZanInvarSidebar::OnActiveProfileChanged(BrowserWindowInterface* host,
   SyncAllOpenTabFavicons();
   SyncExtensionsBridge();
   SyncDownloadObserver();
+  SyncBoostManager();
   BindTopToolbarPreference(active_profile);
   PushSnapshot();
 }
@@ -1538,6 +1543,7 @@ bool ZanInvarSidebar::Init() {
   PrefetchStoredFavicons();
   SyncExtensionsBridge();
   SyncDownloadObserver();
+  SyncBoostManager();
   RefreshUpdateStatusAsync();
   update_status_poll_timer_.Start(
       FROM_HERE, base::Minutes(5),
@@ -1587,6 +1593,7 @@ bool ZanInvarSidebar::OnAddedToWidget() {
   PrefetchStoredFavicons();
   SyncExtensionsBridge();
   SyncDownloadObserver();
+  SyncBoostManager();
   PushSnapshot();
   return true;
 }
@@ -4694,6 +4701,46 @@ void ZanInvarSidebar::HandleInvokeJson(uint64_t req_id,
     return;
   }
 
+  if (method == "saveBoost" || method == "toggleBoost" ||
+      method == "deleteBoost" || method == "startBoostZap" ||
+      method == "stopBoostZap" || method == "undoBoostZap" ||
+      method == "resetBoostZaps") {
+    SyncBoostManager();
+    if (method == "stopBoostZap") {
+      boost_manager_->StopZap();
+      Reply(reply_surface_id, req_id, true, base::Value(true));
+      return;
+    }
+    Profile* prof = active_browser->GetProfile();
+    const std::string pid = ProfileIdFor(prof);
+    if (std::string err; !ProfileStoreWritable(prof, pid, &err)) {
+      Reply(reply_surface_id, req_id, false, base::Value(err));
+      return;
+    }
+    if (method == "startBoostZap") {
+      std::string err;
+      const bool ok = boost_manager_->StartZap(&err);
+      Reply(reply_surface_id, req_id, ok,
+            ok ? base::Value(true) : base::Value(std::move(err)));
+      return;
+    }
+    auto send_boost_reply = base::BindOnce(
+        [](base::WeakPtr<ZanInvarSidebar> self, int32_t sid, uint64_t rid,
+           bool ok, std::string err) {
+          if (self) {
+            self->Reply(sid, rid, ok,
+                        ok ? base::Value(true) : base::Value(std::move(err)));
+          }
+        },
+        weak_factory_.GetWeakPtr(), reply_surface_id, req_id);
+    if (method == "saveBoost") boost_manager_->SaveBoost(params, std::move(send_boost_reply));
+    else if (method == "toggleBoost") boost_manager_->ToggleBoost(params, std::move(send_boost_reply));
+    else if (method == "deleteBoost") boost_manager_->DeleteBoost(params, std::move(send_boost_reply));
+    else if (method == "undoBoostZap") boost_manager_->UndoZap(params, std::move(send_boost_reply));
+    else boost_manager_->ResetZaps(params, std::move(send_boost_reply));
+    return;
+  }
+
   if (method == "createProfile") {
     if (!profiles::IsProfileCreationAllowed()) {
       Reply(reply_surface_id, req_id, false,
@@ -5077,6 +5124,26 @@ void ZanInvarSidebar::SyncDownloadObserver() {
 
 void ZanInvarSidebar::OnDownloadsChanged() {
   if (surface_id_ > 0) PushSnapshot();
+}
+
+void ZanInvarSidebar::SyncBoostManager() {
+  if (!boost_manager_) {
+    boost_manager_ = std::make_unique<ZanBoostManager>(
+        base::BindRepeating(&ZanInvarSidebar::OnBoostsChanged,
+                            weak_factory_.GetWeakPtr()));
+  }
+  BrowserWindowInterface* active_browser = GetActiveBrowser();
+  Profile* active_profile =
+      active_browser ? active_browser->GetProfile() : nullptr;
+  TabStripModel* active_model =
+      active_browser ? active_browser->GetTabStripModel() : nullptr;
+  boost_manager_->SetContext(active_profile, active_model);
+}
+
+void ZanInvarSidebar::OnBoostsChanged() {
+  if (surface_id_ > 0) {
+    PushSnapshot();
+  }
 }
 
 bool ZanInvarSidebar::IsActiveHostWindow() const {
@@ -5521,6 +5588,15 @@ base::DictValue ZanInvarSidebar::BuildSnapshot() const {
     dl.Set("activeCount", 0); dl.Set("aggregatePercent", -1); dl.Set("items", base::ListValue());
     snap.Set("downloads", std::move(dl));
   }
+  if (boost_manager_) {
+    snap.Set("boosts", boost_manager_->BuildBoostsSnapshotList());
+    snap.Set("activeBoostHost", boost_manager_->GetActiveBoostHost());
+    snap.Set("boostZapActive", boost_manager_->IsZapActive());
+  } else {
+    snap.Set("boosts", base::ListValue());
+    snap.Set("activeBoostHost", std::string());
+    snap.Set("boostZapActive", false);
+  }
   return snap;
 }
 
@@ -5560,6 +5636,9 @@ void ZanInvarSidebar::DetachSurface() {
   }
   if (download_observer_) {
     download_observer_->Reset();
+  }
+  if (boost_manager_) {
+    boost_manager_->Reset();
   }
   ++omnibox_session_generation_;
   cached_omnibox_profile_id_.clear();

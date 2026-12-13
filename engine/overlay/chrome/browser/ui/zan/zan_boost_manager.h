@@ -1,0 +1,103 @@
+#ifndef CHROME_BROWSER_UI_ZAN_ZAN_BOOST_MANAGER_H_
+#define CHROME_BROWSER_UI_ZAN_ZAN_BOOST_MANAGER_H_
+
+#include <cstdint>
+#include <memory>
+#include <string>
+#include <vector>
+
+#include "base/callback_list.h"
+#include "base/containers/flat_map.h"
+#include "base/functional/callback.h"
+#include "base/memory/raw_ptr.h"
+#include "base/memory/weak_ptr.h"
+#include "base/scoped_observation.h"
+#include "base/timer/timer.h"
+#include "base/values.h"
+#include "chrome/browser/profiles/profile_observer.h"
+#include "chrome/browser/ui/tabs/tab_strip_model_observer.h"
+#include "chrome/browser/ui/zan/zan_boost_policy.h"
+
+class Profile;
+class TabStripModel;
+namespace content { class WebContents; }
+
+namespace zan {
+
+class ZanBoostManager : public TabStripModelObserver,
+                        public ProfileObserver {
+ public:
+  using WriteDoneCallback = base::OnceCallback<void(bool ok, std::string err)>;
+
+  explicit ZanBoostManager(base::RepeatingClosure on_state_changed);
+  ZanBoostManager(const ZanBoostManager&) = delete;
+  ZanBoostManager& operator=(const ZanBoostManager&) = delete;
+  ~ZanBoostManager() override;
+
+  void SetContext(Profile* profile, TabStripModel* tab_strip_model);
+  void Reset();
+  base::ListValue BuildBoostsSnapshotList() const;
+  std::string GetActiveBoostHost() const;
+  bool IsZapActive() const { return zap_active_; }
+
+  void SaveBoost(const base::DictValue& params, WriteDoneCallback callback);
+  void ToggleBoost(const base::DictValue& params, WriteDoneCallback callback);
+  void DeleteBoost(const base::DictValue& params, WriteDoneCallback callback);
+  bool StartZap(std::string* error_out);
+  void StopZap(bool notify = true);
+  void UndoZap(const base::DictValue& params, WriteDoneCallback callback);
+  void ResetZaps(const base::DictValue& params, WriteDoneCallback callback);
+
+  void OnTabStripModelChanged(TabStripModel* tab_strip_model,
+                              const TabStripModelChange& change,
+                              const TabStripSelectionChange& selection) override;
+  void OnTabStripModelDestroyed(TabStripModel* tab_strip_model) override;
+  void OnProfileWillBeDestroyed(Profile* profile) override;
+
+ private:
+  class TabObserver;
+
+  void EnsureStoreSubscription();
+  void OnSharedStoreChanged(uintptr_t origin_id, const base::DictValue& payload);
+  void ReloadFromStore();
+  void OnStoreRead(uint64_t seq, std::string profile_id, base::DictValue state);
+  void ApplyBoostListFromStore(const base::ListValue* list);
+  void OnWriteComplete(uint64_t write_seq, std::string expected_pid,
+                       WriteDoneCallback cb, bool ok, uint64_t ver,
+                       std::string err, base::DictValue applied_patch);
+  void AttachTabObserver(content::WebContents* wc);
+  void OnTabDestroyed(content::WebContents* wc);
+  void ApplyBoostToWebContents(content::WebContents* wc, bool force_clear);
+  void ApplyBoostToMatchingTabs(const std::string& host, bool force_clear);
+  void ApplyAllTabs(bool force_clear);
+  void UpsertLocal(const BoostConfig& config);
+  std::string ResolveTargetHost(const base::DictValue& params) const;
+  void CommitBoostUpdate(const BoostConfig& cfg, WriteDoneCallback callback);
+  void PersistPatch(base::DictValue patch, WriteDoneCallback callback);
+  void PollZapQueue();
+  void OnZapDrainResult(uint64_t generation, base::Value result);
+  void NotifyStateChanged() { if (on_state_changed_) on_state_changed_.Run(); }
+
+  base::RepeatingClosure on_state_changed_;
+  raw_ptr<Profile> profile_ = nullptr;
+  std::string profile_id_;
+  raw_ptr<TabStripModel> tab_strip_model_ = nullptr;
+  base::flat_map<std::string, BoostConfig> boosts_by_host_;
+  std::vector<std::string> boost_order_;
+  base::flat_map<content::WebContents*, std::unique_ptr<TabObserver>> tab_observers_;
+  base::CallbackListSubscription store_subscription_;
+  base::ScopedObservation<Profile, ProfileObserver> profile_observation_{this};
+  uint64_t store_read_seq_ = 0;
+
+  bool zap_active_ = false;
+  bool zap_drain_in_flight_ = false;
+  uint64_t zap_generation_ = 0;
+  raw_ptr<content::WebContents> zap_target_wc_ = nullptr;
+  std::string zap_target_host_;
+  base::RepeatingTimer zap_poll_timer_;
+  base::WeakPtrFactory<ZanBoostManager> weak_factory_{this};
+};
+
+}  // namespace zan
+
+#endif  // CHROME_BROWSER_UI_ZAN_ZAN_BOOST_MANAGER_H_
