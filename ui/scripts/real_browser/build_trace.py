@@ -12,11 +12,21 @@ root = Path.cwd()
 package = root / "ui/packages/zan_shell"
 pion = os.environ["PIONC"]
 reviewed = table(TABLE.read_text(encoding="utf8").splitlines())
-run = subprocess.run([pion, "test", str(package), "--filter", "runtime native host entry inventory"],
-                     stdout=subprocess.PIPE, stderr=subprocess.STDOUT, encoding="utf8", errors="replace")
-if run.returncode:
-    sys.exit(run.stdout)
-check_tree(run.stdout.splitlines(), reviewed)
+with tempfile.TemporaryDirectory(prefix=".inventory-out-") as inv_dir:
+    inv_out = Path(inv_dir) / "inventory.tsv"
+    env = os.environ.copy()
+    env["ZAN_RUNTIME_INVENTORY_OUT"] = str(inv_out)
+    run = subprocess.run([pion, "test", str(package), "--filter", "runtime native host entry inventory"],
+                         stdout=subprocess.PIPE, stderr=subprocess.STDOUT, encoding="utf8", errors="replace",
+                         env=env)
+    if run.returncode:
+        sys.exit(run.stdout)
+    if not inv_out.is_file():
+        raise RuntimeError(f"Expected runtime inventory output file: {inv_out}")
+    inv_text = inv_out.read_text(encoding="utf8")
+    if not inv_text.strip():
+        raise RuntimeError(f"Empty runtime inventory output file: {inv_out}")
+    check_tree(inv_text.splitlines(), reviewed)
 # Keep relative manifest dependencies intact. The production package and output
 # library are never edited; only this disposable manifest enables the trace.
 out = root / "ui/out/trace" / ("zan_invar_shell.dll" if os.name == "nt" else "libzan_invar_shell.dylib")
