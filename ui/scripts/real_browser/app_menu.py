@@ -1,6 +1,8 @@
 """Exercise Chromium pages opened from the Windows Zan menu and native Settings."""
 from urllib.parse import urlsplit
 
+import settings_local
+
 
 MENU = (("History", "history"), ("Downloads", "downloads"),
         ("Bookmarks", "bookmarks"), ("Extensions", "extensions"))
@@ -40,7 +42,10 @@ def check_pages(browser, until, *, settings=False):
     for label, host in SETTINGS if settings else MENU:
         if settings:
             browser.open_settings()
+            quiet = settings_local.exercise(browser, until, unchanged) if label == SETTINGS[0][0] else None
             browser.fill("Filter Settings", "Chromium")
+            if quiet:
+                quiet()
             if host is None:
                 browser.control("Open History")
             browser.click(label, witness=("case_chromium_" + (host or "close"), "settings-chromium"),
