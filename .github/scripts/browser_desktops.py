@@ -128,7 +128,9 @@ def check(jobs, run, attempt, platform, row, release, publish=False, trace=None)
         require(ready - start <= 180, f"{suite} preparation exceeded 180s")
         require(finish - ready <= limit, f"{suite} exceeded {limit}s")
         if suite == "profiles":
-            require(finish - start <= 180, "Profiles including preparation exceeded 180s")
+            profiles_total = 240 if release and platform == "win32-x64" else 180
+            require(finish - start <= profiles_total,
+                    f"Profiles including preparation exceeded {profiles_total}s")
         if suite == "profiles" and not release:
             probe = step(item, "Run multiselect")
             begin, done = seconds(probe, "started_at"), seconds(probe, "completed_at")
@@ -149,9 +151,12 @@ def check(jobs, run, attempt, platform, row, release, publish=False, trace=None)
         else:
             require(all(s["conclusion"] == "skipped" for s in item["steps"] if s["name"] == "Run sidebar"),
                     "Unexpected sidebar run on layout desktop")
-    wall = max(ends) - min(starts)
-    print(f"{platform} artifact {row['id']} {row['digest']}: start skew {abs(starts[0]-starts[1]):g}s, wall {wall:g}s")
-    require(wall <= 300, f"{platform} browser checks took {wall:g}s including setup and cleanup")
+    span = max(ends) - min(starts)
+    max_job_wall = max(end - start for start, end in zip(starts, ends))
+    print(f"{platform} artifact {row['id']} {row['digest']}: "
+          f"start skew {abs(starts[0]-starts[1]):g}s, max job {max_job_wall:g}s, wall {span:g}s")
+    require(max_job_wall <= 300,
+            f"{platform} browser job took {max_job_wall:g}s including setup and cleanup")
     if publish:
         step(job("Wall clock"), "Check both desktops")
 

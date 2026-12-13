@@ -67,13 +67,32 @@ class DesktopTest(unittest.TestCase):
             gates.check(jobs, 42, 2, platform, row, True, publish=True)
         return out.getvalue()
 
-    def test_wall_clock_includes_skew_and_cleanup(self):
+    def test_wall_clock_measures_each_job_not_runner_start_skew(self):
         for platform in ("darwin-arm64", "win32-x64"):
-            self.assertIn("start skew 150s, wall 300s", self.check(platform))
+            self.assertIn("start skew 150s, max job 246s, wall 300s", self.check(platform))
+
+            def skewed_healthy_jobs(jobs):
+                jobs[0]["steps"][1] = step("Prepare browser", 5, 15)
+                jobs[0]["steps"][2] = step("Run profiles", 15, 139)
+                jobs[0]["steps"][3] = step("Run sidebar", 139, 175)
+                if platform == "win32-x64":
+                    jobs[0]["steps"][-1] = step("Uninstall candidate", 178, 183)
+                jobs[0]["completed_at"] = stamp(183)
+                jobs[1]["steps"][0]["started_at"] = stamp(182)
+                jobs[1]["steps"][0]["completed_at"] = stamp(186)
+                jobs[1]["steps"][1] = step("Prepare browser", 187, 197)
+                jobs[1]["steps"][2] = step("Run layout", 197, 274)
+                if platform == "win32-x64":
+                    jobs[1]["steps"][-1] = step("Uninstall candidate", 321, 326)
+                jobs[1]["completed_at"] = stamp(326)
+
+            out = self.check(platform, skew=182, change=skewed_healthy_jobs)
+            self.assertIn("start skew 182s, max job 183s, wall 326s", out)
+
             with self.assertRaisesRegex(ValueError, "301s"):
-                self.check(platform, 151)
-        with self.assertRaisesRegex(ValueError, "301s"):
-            self.check(change=lambda js: js[1].update(completed_at=stamp(301)))
+                self.check(platform, change=lambda js: js[0].update(completed_at=stamp(301)))
+            with self.assertRaisesRegex(ValueError, "301s"):
+                self.check(platform, change=lambda js: js[1].update(completed_at=stamp(451)))
 
     def test_multiselect_only_after_ci_profiles_within_wall(self):
         for platform in ("darwin-arm64", "win32-x64"):
@@ -133,9 +152,38 @@ class DesktopTest(unittest.TestCase):
                 gates.check(jobs, 42, 2, "darwin-arm64", row, True, publish=True)
 
     def test_suite_budgets(self):
-        for index, end in ((0, 181), (1, 291)):
-            with self.assertRaisesRegex(ValueError, "exceeded"):
-                self.check(change=lambda js: js[index]["steps"][2].update(completed_at=stamp(end)))
+        for platform, index, end in (("darwin-arm64", 0, 181), ("darwin-arm64", 1, 291), ("win32-x64", 1, 291)):
+            with self.subTest(platform=platform, index=index, end=end), \
+                    self.assertRaisesRegex(ValueError, "exceeded"):
+                self.check(platform, change=lambda js: js[index]["steps"][2].update(completed_at=stamp(end)))
+
+    def test_release_windows_profiles_budget_allows_install_and_signing(self):
+        def set_win_profiles(jobs, prepare, tests):
+            finish = prepare + tests
+            jobs[0]["steps"][1] = step("Prepare browser", 40, prepare)
+            jobs[0]["steps"][2] = step("Run profiles", prepare, finish)
+            jobs[0]["steps"][3] = step("Run sidebar", finish, finish + 10)
+            jobs[0]["steps"][-1] = step("Uninstall candidate", finish + 15, finish + 20)
+            jobs[0]["completed_at"] = stamp(finish + 20)
+
+        out = self.check("win32-x64", change=lambda js: set_win_profiles(js, 52, 131))
+        self.assertIn("win32-x64 profiles: queued 0s, prepare 52s, tests 131s", out)
+        with self.assertRaisesRegex(ValueError, "profiles exceeded 180s"):
+            self.check("win32-x64", change=lambda js: set_win_profiles(js, 52, 189))
+        with self.assertRaisesRegex(ValueError, "Profiles including preparation exceeded 240s"):
+            self.check("win32-x64", change=lambda js: set_win_profiles(js, 61, 180))
+        with self.assertRaisesRegex(ValueError, "Profiles including preparation exceeded 180s"):
+            def mac_over(jobs):
+                jobs[0]["steps"][2] = step("Run profiles", 20, 181)
+                jobs[0]["steps"][3] = step("Run sidebar", 181, 236)
+            self.check("darwin-arm64", change=mac_over)
+        for platform in ("darwin-arm64", "win32-x64"):
+            row, jobs, trace = ci_fixture(platform, skew=0)
+            jobs[0]["steps"][2] = step("Run profiles", 20, 181)
+            jobs[0]["steps"][3] = step("Run multiselect", 181, 200)
+            with self.subTest(platform=platform), redirect_stdout(io.StringIO()), \
+                    self.assertRaisesRegex(ValueError, "Profiles including preparation exceeded 180s"):
+                gates.check(jobs, 42, 2, platform, row, False, trace=trace)
 
     def test_incomplete_wrong_attempt_and_unsuccessful_jobs(self):
         for index in range(3):
@@ -264,8 +312,9 @@ class DesktopTest(unittest.TestCase):
                 check(action)
         with self.assertRaisesRegex(ValueError, "Trace exceeded"):
             check(lambda a, b: b["steps"][-1].update(completed_at=stamp(291)))
+        check(lambda a, b: b.update(completed_at=stamp(320)))
         with self.assertRaisesRegex(ValueError, "301s"):
-            check(lambda a, b: b.update(completed_at=stamp(301)))
+            check(lambda a, b: b.update(completed_at=stamp(321)))
         for i in (0, 1):
             with self.assertRaisesRegex(ValueError, "Unexpected trace"):
                 self.check(change=lambda jobs: jobs[i]["steps"].append(step("Run trace")))
