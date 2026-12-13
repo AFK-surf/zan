@@ -34,6 +34,7 @@ fn site_controls_toggle(store : SidebarStore, opener : signals::Ref[Option[(view
     store.archive_drawer_open.set(false)
     zan_close_inline_creators(store)
     store.close_context_menu()
+    boost_close(store)
   }
   store.extensions_menu_open.set(next)
 }
@@ -330,6 +331,7 @@ fn build_site_controls_card(card : view::View, root : view::View, store : Sideba
   let _ = card.box(fn(section : view::View) -> Unit {
     let _ = section.padding((site_pad, site_pad, site_pad, 12.0)).gap(6.0).rigid()
     site_section_title(section, "Settings", dark_by=dark_by)
+    site_boost_row(section, store, close, dark_by=dark_by)
     let _ = headless::button(section, fn() { "Site Settings" }, fn(_) { open_url(zan_site_settings_url(signals::untracked(url))) }, fn(b : view::View, btn : headless::Button) -> Unit {
       let lit_t = shell_ui::shell_fade(b, fn() { btn.hovered() || btn.pressed() })
       let _ = b.row(true).gap(site_gap).height(34.0).radius(site_tile_r).rigid().lines_up(Some(view::Along::Middle))

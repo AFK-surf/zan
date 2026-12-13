@@ -247,6 +247,12 @@ pub struct SidebarSnapshot {
   pub active_site_permissions : Array[SitePermissionItem]
   pub active_pwa_state : String
   pub active_pwa_name : String
+  ///| The person's Boosts and the page's host for one (`""`: a page no Boost applies to); `boosts_known` once a host
+  ///| says them (an older host never does: what the panel changed stays as it was changed).
+  pub boosts : Array[BoostItem]
+  pub boosts_known : Bool
+  pub active_boost_host : String
+  pub boost_zap_active : Bool
   pub can_go_back : Bool
   pub can_go_forward : Bool
   pub top_toolbar_visible : Bool
@@ -290,6 +296,10 @@ pub fn SidebarSnapshot::empty() -> SidebarSnapshot {
     active_site_permissions: [],
     active_pwa_state: "none",
     active_pwa_name: "",
+    boosts: [],
+    boosts_known: false,
+    active_boost_host: "",
+    boost_zap_active: false,
     can_go_back: false,
     can_go_forward: false,
     top_toolbar_visible: false,
@@ -1322,6 +1332,10 @@ pub fn parse_snapshot_packet(raw : String) -> SnapshotPacket {
   let mut active_site_permissions : Array[SitePermissionItem] = []
   let mut active_pwa_state = "none"
   let mut active_pwa_name = ""
+  let mut boosts : Array[BoostItem] = []
+  let mut boosts_known = false
+  let mut active_boost_host : Option[String] = None
+  let mut boost_zap_active = false
   let mut can_go_back = false
   let mut can_go_forward = false
   let mut top_toolbar_visible = false
@@ -1371,6 +1385,9 @@ pub fn parse_snapshot_packet(raw : String) -> SnapshotPacket {
       active_pwa_state = if raw == "installable" || raw == "installed" { raw } else { "none" }
     }
     else if sj_key_eq(j, "activePwaName") { active_pwa_name = sj_read_str(j, "") }
+    else if sj_key_eq(j, "boosts") { boosts = sj_parse_boosts(j); boosts_known = true }
+    else if sj_key_eq(j, "activeBoostHost") { active_boost_host = Some(sj_read_str(j, "")) }
+    else if sj_key_eq(j, "boostZapActive") { boost_zap_active = sj_read_bool(j, false) }
     else if sj_key_eq(j, "canGoBack") { can_go_back = sj_read_bool(j, false) }
     else if sj_key_eq(j, "canGoForward") { can_go_forward = sj_read_bool(j, false) }
     else if sj_key_eq(j, "topToolbarVisible") { top_toolbar_visible = sj_read_bool(j, false) }
@@ -1445,6 +1462,8 @@ pub fn parse_snapshot_packet(raw : String) -> SnapshotPacket {
     window_id, active_profile_id, active_space_id, is_off_the_record, favicon_scope,
     dark_mode, has_dark_mode, active_tab_id, active_url, active_security_level,
     active_site_permissions, active_pwa_state, active_pwa_name, can_go_back, can_go_forward,
+    boosts, boosts_known, boost_zap_active,
+    active_boost_host: match active_boost_host { Some(h) => h; None => boost_host_of_url(active_url) },
     top_toolbar_visible, sidebar_expand_on_hover, split_active, sidebar_width, sidebar_presentation,
     top_toolbar_preferred_visible: top_toolbar_preferred_visible.unwrap_or(top_toolbar_visible), top_toolbar_requires_own_window,
     top_inset, leading_inset, overlay, omnibox_seq, omnibox_query, omnibox_matches,
@@ -1633,6 +1652,10 @@ pub fn json_obj_move_tab_index(tab_id : Int, to_index : Int) -> String {
 /// window never resets an explicit Dark/Light choice made in Settings on another window.
 pub let zan_theme_override : signals::Signal[String] = signals::signal("system")
 
+/// The Command Bar asking a window's sidebar to open its Boost panel: (window, ask number, page), process-shared because
+/// the bar and the sidebar are two surfaces with stores of their own.
+pub let zan_boost_ask : signals::Signal[(String, Int, String)] = signals::signal(("", 0, ""))
+
 /// Per-surface fine-grained reactive sidebar state (one instance per Chromium window).
 pub struct SidebarStore {
   pub popup : PopupClient
@@ -1672,6 +1695,14 @@ pub struct SidebarStore {
   pub new_space_epoch : signals::Ref[Int]
   pub new_space_in_flight : signals::Ref[Bool]
   pub extensions_menu_open : signals::Signal[Bool]
+  pub boosts : signals::Signal[Array[BoostItem]]
+  pub active_boost_host : signals::Signal[String]
+  pub boost_zap_active : signals::Signal[Bool]
+  pub boost_open : signals::Signal[Bool]
+  ///| The Boost panel's page: "main" (the card), "zap", "code" or "all".
+  pub boost_tab : signals::Signal[String]
+  ///| The Boost's CSS as it is being written (Escape asks it first whether an input method is composing).
+  pub boost_css : ui::Field
   pub extensions : signals::Signal[Array[ExtensionItem]]
   pub context_menu_anchor_x : signals::Signal[Double]
   pub context_menu_kind : signals::Signal[String]
@@ -1763,6 +1794,7 @@ pub fn SidebarStore::new(
   let has_host_dark_mode = signals::signal(false)
   has_host_dark_mode.set_broadcast(true)
   zan_theme_override.set_broadcast(true)
+  zan_boost_ask.set_broadcast(true)
   SidebarStore::{
     popup:PopupClient::new(),
     tab_selection:shell_ui::ShellTabSelection::new(),
@@ -1800,6 +1832,12 @@ pub fn SidebarStore::new(
     new_space_epoch: signals::ref_new(1),
     new_space_in_flight: signals::ref_new(false),
     extensions_menu_open: signals::signal(false),
+    boosts: signals::signal([]),
+    active_boost_host: signals::signal(""),
+    boost_zap_active: signals::signal(false),
+    boost_open: signals::signal(false),
+    boost_tab: signals::signal("main"),
+    boost_css: ui::Field::new(),
     extensions: signals::signal([]),
     context_menu_anchor_x: signals::signal(8.0),
     context_menu_kind: signals::signal(""),
@@ -2089,6 +2127,16 @@ pub fn SidebarStore::handle_invoke_reply(
   // (the capsule told as the sidebar lays out: no notice of its own, cleared or set, nor one from a host before it)
   if method == "setAddressAnchor" {
     return
+  }
+  // (a host from before Boosts: the panel keeps what it changed, and says nothing of a call the host cannot take)
+  if !ok && boost_method(method) && payload_json == "\"unknown_method\"" {
+    return
+  }
+  // (a host that refused it says no snapshot after: what was changed here goes back to what it last said)
+  if !ok && boost_method(method) && self.snapshot.untracked().boosts_known {
+    let snap = self.snapshot.untracked()
+    self.boosts.set(snap.boosts)
+    self.boost_zap_active.set(snap.boost_zap_active)
   }
   // (a batch whose tabs changed under it is refused whole, as it must be, and its menu has closed: nothing to tell)
   if method == "batchTabs" && !ok && payload_json == "\"batch_stale\"" {
@@ -2947,6 +2995,11 @@ fn SidebarStore::apply_snapshot_inner(self : SidebarStore, snap : SidebarSnapsho
   self.active_site_permissions.set(snap.active_site_permissions)
   self.active_pwa_state.set(snap.active_pwa_state)
   self.active_pwa_name.set(snap.active_pwa_name)
+  self.active_boost_host.set(snap.active_boost_host)
+  if snap.boosts_known {
+    self.boosts.set(snap.boosts)
+    self.boost_zap_active.set(snap.boost_zap_active)
+  }
   let mut next_active_fav_id = ""
   let mut next_active_fav_url = ""
   let mut fi = 0
@@ -2983,6 +3036,13 @@ fn SidebarStore::apply_snapshot_inner(self : SidebarStore, snap : SidebarSnapsho
   if snap.active_profile_id != prev_profile_id || snap.active_tab_id != prev_active_tab_id ||
       snap.active_space_id != self.active_space_id.untracked() {
     self.extensions_menu_open.set(false)
+    // (an older host never says a Zap ended with the page it was on)
+    if !snap.boosts_known { self.boost_zap_active.set(false) }
+  }
+  // (a Boost is the Profile's: another one puts the panel away, and an older host's Boosts kept here go with it)
+  if snap.active_profile_id != prev_profile_id && prev_profile_id != "" {
+    boost_close(self)
+    if !snap.boosts_known { self.boosts.set([]); self.boost_zap_active.set(false) }
   }
   self.active_space_id.set(snap.active_space_id)
   self.is_off_the_record.set(snap.is_off_the_record)

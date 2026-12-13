@@ -104,6 +104,7 @@ fn extension_toolbar_btn(slot : view::View, store : SidebarStore, ext_by : () ->
       let e = signals::untracked(ext_by)
       if !e.enabled { return }
       store.extensions_menu_open.set(false)
+      boost_close(store)
       let (x, y, w, h) = v.rect()
       (store.invoke)("triggerExtensionAction", json_obj_extension_trigger(e.id, x.to_int(), y.to_int(), w.to_int(), h.to_int()))
     },

@@ -1,0 +1,983 @@
+import "codec"
+import "collections"
+import "headless"
+import "lg"
+import "proto"
+import "shell_ui"
+import "signals"
+import "ui"
+import "view"
+
+/// One site's Boost as the host keeps it (`boosts[]`, its color a lowercase `#rrggbb` as the host has it): a tint, contrast and lightness, a smart dark mode, a type
+/// face, size and case, the elements zapped off its pages, and CSS of the person's own.
+#derive(Eq)
+pub struct BoostItem {
+  pub host : String
+  pub enabled : Bool
+  pub color_hex : String
+  pub color_contrast : Int
+  pub color_lightness : Int
+  pub invert : Bool
+  pub font_family : String
+  pub font_size_pct : Int
+  pub text_case : String
+  pub zapped_selectors : Array[String]
+  pub custom_css : String
+}
+
+pub fn BoostItem::blank(host : String) -> BoostItem {
+  BoostItem::{
+    host, enabled: true, color_hex: "", color_contrast: 50, color_lightness: 50, invert: false, font_family: "",
+    font_size_pct: 100, text_case: "", zapped_selectors: [], custom_css: "",
+  }
+}
+
+/// Whether it changes nothing yet (what Reset brings it back to).
+pub fn BoostItem::is_plain(self : BoostItem) -> Bool {
+  BoostItem::{ ..self, enabled: true } == BoostItem::blank(self.host)
+}
+
+fn boost_clamp(v : Int, lo : Int, hi : Int) -> Int {
+  if v < lo { lo } else if v > hi { hi } else { v }
+}
+
+fn boost_one_of(v : String, allowed : Array[String]) -> String {
+  if allowed.contains(v) { v } else { "" }
+}
+
+fn sj_parse_boost_strs(j : SnapJson) -> Array[String] {
+  let out : Array[String] = []
+  if !sj_eat(j, 91) { sj_skip_value(j, 0); return out }
+  let mut first = true
+  while sj_next_elem(j, first) {
+    first = false
+    let v = sj_read_str(j, "")
+    if v != "" { out.push(v) }
+  }
+  out
+}
+
+fn sj_parse_boosts(j : SnapJson) -> Array[BoostItem] {
+  let out : Array[BoostItem] = []
+  if !sj_eat(j, 91) { sj_skip_value(j, 0); return out }
+  let mut af = true
+  while sj_next_elem(j, af) {
+    af = false
+    if !sj_eat(j, 123) { sj_skip_value(j, 0); continue }
+    let mut b = BoostItem::blank("")
+    let mut of = true
+    while sj_next_key(j, of) {
+      of = false
+      if sj_key_eq(j, "host") { b = BoostItem::{ ..b, host: sj_read_str(j, "") } }
+      else if sj_key_eq(j, "enabled") { b = BoostItem::{ ..b, enabled: sj_read_bool(j, true) } }
+      else if sj_key_eq(j, "colorHex") { let c = ov_ascii_lower(sj_read_str(j, "")); b = BoostItem::{ ..b, color_hex: if boost_hex_ok(c) { c } else { "" } } }
+      else if sj_key_eq(j, "colorContrast") { b = BoostItem::{ ..b, color_contrast: boost_clamp(sj_read_int(j, 50), 0, 100) } }
+      else if sj_key_eq(j, "colorLightness") { b = BoostItem::{ ..b, color_lightness: boost_clamp(sj_read_int(j, 50), 0, 100) } }
+      else if sj_key_eq(j, "invert") { b = BoostItem::{ ..b, invert: sj_read_bool(j, false) } }
+      else if sj_key_eq(j, "fontFamily") { b = BoostItem::{ ..b, font_family: boost_one_of(sj_read_str(j, ""), ["sans", "serif", "mono", "rounded"]) } }
+      else if sj_key_eq(j, "fontSizePct") { b = BoostItem::{ ..b, font_size_pct: boost_clamp(sj_read_int(j, 100), 75, 150) } }
+      else if sj_key_eq(j, "textCase") { b = BoostItem::{ ..b, text_case: boost_one_of(sj_read_str(j, ""), ["uppercase", "lowercase"]) } }
+      else if sj_key_eq(j, "zappedSelectors") { b = BoostItem::{ ..b, zapped_selectors: sj_parse_boost_strs(j) } }
+      else if sj_key_eq(j, "customCss") { b = BoostItem::{ ..b, custom_css: sj_read_str(j, "") } }
+      else { sj_skip_value(j, 0) }
+    }
+    if b.host != "" { out.push(b) }
+  }
+  out
+}
+
+/// The host a Boost of this page is kept under, as an older host that does not say `activeBoostHost` would have it:
+/// a web page's lowercase host name, nothing for any other page.
+fn boost_host_of_url(url : String) -> String {
+  match zan_site_of(url) {
+    Some((_, host, _)) => host
+    None => ""
+  }
+}
+
+fn boost_method(method : String) -> Bool {
+  method == "saveBoost" || method == "toggleBoost" || method == "deleteBoost" || method == "startBoostZap" ||
+  method == "stopBoostZap" || method == "undoBoostZap" || method == "resetBoostZaps"
+}
+
+/// `saveBoost`'s parameters, every field of the Boost.
+pub fn json_obj_boost(b : BoostItem) -> String {
+  let m : collections::OrderedMap[String, codec::Json] = collections::OrderedMap::new()
+  m.set("host", codec::Json::string(b.host))
+  m.set("enabled", codec::Json::boolean(b.enabled))
+  m.set("colorHex", codec::Json::string(b.color_hex))
+  m.set("colorContrast", codec::Json::number(b.color_contrast.to_double()))
+  m.set("colorLightness", codec::Json::number(b.color_lightness.to_double()))
+  m.set("invert", codec::Json::boolean(b.invert))
+  m.set("fontFamily", codec::Json::string(b.font_family))
+  m.set("fontSizePct", codec::Json::number(b.font_size_pct.to_double()))
+  m.set("textCase", codec::Json::string(b.text_case))
+  let zaps : Array[codec::Json] = []
+  for z in b.zapped_selectors { zaps.push(codec::Json::string(z)) }
+  m.set("zappedSelectors", codec::Json::array(zaps))
+  m.set("customCss", codec::Json::string(b.custom_css))
+  codec::Json::object(m).stringify()
+}
+
+/// The page's Boost, or none yet.
+fn boost_find(store : SidebarStore, host : String) -> Option[BoostItem] {
+  if host == "" { return None }
+  for b in store.boosts.get() {
+    if b.host == host { return Some(b) }
+  }
+  None
+}
+
+/// The Boosts kept here with `host`'s changed by `f` (`None`: taken out).
+fn boost_edit(store : SidebarStore, host : String, f : (BoostItem) -> Option[BoostItem]) -> Unit {
+  let next : Array[BoostItem] = []
+  for x in store.boosts.untracked() {
+    if x.host != host { next.push(x) } else if f(x) is Some(y) { next.push(y) }
+  }
+  store.boosts.set(next)
+}
+
+/// What the person changed, kept here at once (an older host never says it back) and handed to the host.
+fn boost_put(store : SidebarStore, b : BoostItem) -> Unit {
+  if boost_find(store, b.host) is Some(_) {
+    boost_edit(store, b.host, fn(_) { Some(b) })
+  } else {
+    let next = store.boosts.untracked().copy()
+    next.push(b)
+    store.boosts.set(next)
+  }
+  (store.invoke)("saveBoost", json_obj_boost(b))
+}
+
+fn boost_turn(store : SidebarStore, host : String, on : Bool) -> Unit {
+  match boost_find(store, host) {
+    Some(b) => {
+      boost_edit(store, host, fn(x) { Some(BoostItem::{ ..x, enabled: on }) })
+      let m : collections::OrderedMap[String, codec::Json] = collections::OrderedMap::new()
+      m.set("host", codec::Json::string(b.host))
+      m.set("enabled", codec::Json::boolean(on))
+      (store.invoke)("toggleBoost", codec::Json::object(m).stringify())
+    }
+    None => if on { boost_put(store, BoostItem::blank(host)) }
+  }
+}
+
+fn boost_delete(store : SidebarStore, host : String) -> Unit {
+  boost_edit(store, host, fn(_) { None })
+  (store.invoke)("deleteBoost", json_obj_str("host", host))
+}
+
+fn boost_zap(store : SidebarStore, on : Bool) -> Unit {
+  store.boost_zap_active.set(on)
+  (store.invoke)(if on { "startBoostZap" } else { "stopBoostZap" }, "{}")
+}
+
+fn boost_zaps(store : SidebarStore, host : String, undo : Bool) -> Unit {
+  match boost_find(store, host) {
+    Some(b) if b.zapped_selectors.length() > 0 => {
+      let left = b.zapped_selectors.copy()
+      if undo { let _ = left.pop() } else { left.clear() }
+      boost_edit(store, host, fn(x) { Some(BoostItem::{ ..x, zapped_selectors: left }) })
+      (store.invoke)(if undo { "undoBoostZap" } else { "resetBoostZaps" }, json_obj_str("host", host))
+    }
+    _ => ()
+  }
+}
+
+/// Opens the panel on `tab`, putting Site Controls away.
+fn boost_open(store : SidebarStore, tab : String) -> Unit {
+  store.extensions_menu_open.set(false)
+  store.archive_drawer_open.set(false)
+  zan_close_inline_creators(store)
+  store.close_context_menu()
+  if tab != "" { store.boost_tab.set(tab) }
+  store.boost_open.set(true)
+}
+
+fn boost_close(store : SidebarStore) -> Unit {
+  if store.boost_zap_active.untracked() { boost_zap(store, false) }
+  store.boost_open.set(false)
+}
+
+/// The Command Bar's Boost actions: `edit` and `zap` open this window's sidebar panel, `toggle` turns the page's
+/// Boost on or off (opening the panel where there is none yet).
+fn boost_command(store : SidebarStore, what : String) -> Unit {
+  let host = store.active_boost_host.untracked()
+  let ask = fn(tab : String) {
+    let (_, n, _) = zan_boost_ask.untracked()
+    zan_boost_ask.set((store.snapshot.untracked().window_id, n + 1, tab))
+  }
+  // (the Command Bar closes as this runs: the sidebar that hears the ask starts the Zap, so its replies are its own)
+  if what == "zap" && host != "" {
+    ask("zap")
+  } else if what == "toggle" && boost_find(store, host) is Some(b) {
+    boost_turn(store, host, !b.enabled)
+  } else {
+    ask("main")
+  }
+}
+
+/// The canvas's colors, at one brightness, written as the host keeps them (lowercase `#rrggbb`).
+let boost_bright : Double = 0.92
+
+fn boost_unit(v : Double) -> Double {
+  if v < 0.0 { 0.0 } else if v > 1.0 { 1.0 } else { v }
+}
+
+fn boost_hsv_rgba(h : Double, s : Double, v : Double) -> Int64 {
+  let hh = (if h >= 360.0 { 0.0 } else { h }) / 60.0
+  let i = hh.floor()
+  let f = hh - i
+  let p = v * (1.0 - s)
+  let q = v * (1.0 - s * f)
+  let t = v * (1.0 - s * (1.0 - f))
+  let (r, g, b) = match i.to_int() { 0 => (v, t, p); 1 => (q, v, p); 2 => (p, v, t); 3 => (p, q, v); 4 => (t, p, v); _ => (v, p, q) }
+  let byte = fn(c : Double) -> Int64 { (boost_unit(c) * 255.0).round().to_int64() }
+  (byte(r) << 24) | (byte(g) << 16) | (byte(b) << 8) | 0xFFL
+}
+
+fn boost_rgba_hex(c : Int64) -> String {
+  let digits = "0123456789abcdef"
+  let out = StringBuilder()
+  out.write_string("#")
+  let mut shift = 28
+  while shift >= 8 {
+    let d = ((c >> shift) & 0xFL).to_int()
+    out.write_string(digits.slice(d, d + 1))
+    shift -= 4
+  }
+  out.to_string()
+}
+
+/// Whether it is a color as the host keeps one: `#` and six hex digits.
+fn boost_hex_ok(hex : String) -> Bool {
+  if hex.length() != 7 || hex.code_unit_at(0).to_int() != 35 { return false }
+  for i in 1..<7 {
+    let c = hex.code_unit_at(i).to_int()
+    if !((c >= 48 && c <= 57) || (c >= 65 && c <= 70) || (c >= 97 && c <= 102)) { return false }
+  }
+  true
+}
+
+fn boost_hex_rgba(hex : String) -> Int64 {
+  if !boost_hex_ok(hex) { return 0L }
+  let mut v = 0L
+  for i in 1..<7 {
+    let c = hex.code_unit_at(i).to_int()
+    let d = if c >= 48 && c <= 57 { c - 48 } else if c >= 65 && c <= 70 { c - 55 } else if c >= 97 && c <= 102 { c - 87 } else { 0 }
+    v = v * 16L + d.to_int64()
+  }
+  (v << 8) | 0xFFL
+}
+
+/// The ring's hue at each corner, clockwise from the top left (230° blue, 320° pink, 30° orange, 130° green), each
+/// past the last so they run on round the ring; and the canvas's direction to each corner from its middle (y down).
+let boost_corner_hues : Array[Double] = [230.0, 320.0, 390.0, 490.0, 590.0]
+let boost_corner_turns : Array[Double] = [-135.0, -45.0, 45.0, 135.0, 225.0]
+
+fn boost_hsv_of(hex : String) -> (Double, Double) {
+  let c = boost_hex_rgba(hex)
+  let r = ((c >> 24) & 0xFFL).to_double() / 255.0
+  let g = ((c >> 16) & 0xFFL).to_double() / 255.0
+  let b = ((c >> 8) & 0xFFL).to_double() / 255.0
+  let hi = r.max(g).max(b)
+  let d = hi - r.min(g).min(b)
+  let h = if d == 0.0 { 0.0 } else if hi == r { 60.0 * ((g - b) / d) } else if hi == g { 60.0 * ((b - r) / d + 2.0) } else { 60.0 * ((r - g) / d + 4.0) }
+  (if h < 0.0 { h + 360.0 } else { h }, if hi > 0.0 { d / hi } else { 0.0 })
+}
+
+/// The canvas as a wheel lined up with its ring: a color's hue is its direction from the middle (each corner the ring's
+/// hue there, between them in step), its strength how far out it is (a near grey in the middle, full a half-width out).
+fn boost_canvas_hex(along : Double, down : Double) -> String {
+  let dx = boost_unit(along) - 0.5
+  let dy = boost_unit(down) - 0.5
+  let (polar_turn, polar_r) = shell_ui::shell_polar(dx, dy)
+  let mut turn = polar_turn
+  if turn < -135.0 { turn += 360.0 }
+  let mut i = 0
+  while i < 3 && turn > boost_corner_turns[i + 1] { i += 1 }
+  let t = (turn - boost_corner_turns[i]) / 90.0
+  let hue = boost_corner_hues[i] + t * (boost_corner_hues[i + 1] - boost_corner_hues[i])
+  let strength = 0.08 + 0.92 * boost_unit(polar_r / 0.5)
+  boost_rgba_hex(boost_hsv_rgba(hue - (hue / 360.0).floor() * 360.0, strength, boost_bright))
+}
+
+/// Where a color sits on the canvas, (along, down) in 0…1: `boost_canvas_hex` the other way.
+fn boost_canvas_at(hex : String) -> (Double, Double) {
+  let (h, s) = boost_hsv_of(hex)
+  let hue = if h < 230.0 { h + 360.0 } else { h }
+  let mut i = 0
+  while i < 3 && hue > boost_corner_hues[i + 1] { i += 1 }
+  let turn = boost_corner_turns[i] + (hue - boost_corner_hues[i]) / (boost_corner_hues[i + 1] - boost_corner_hues[i]) * 90.0
+  let (dx, dy) = shell_ui::shell_unpolar(turn, boost_unit((s - 0.08) / 0.92) * 0.5)
+  (0.5 + dx, 0.5 + dy)
+}
+
+fn boost_text(parent : view::View, text : () -> String, size~ : Double = 12.0, weight~ : Int = 400, ink~ : (Bool) -> Int64 = shell_ui::shell_frame_ink, dark_by~ : () -> Bool) -> view::View {
+  <ui::Text in={parent} size={size} weight={weight} lines={1} color_by=>{ink(dark_by())} text_by=>{text()} />.allow_ellipsis(true)
+}
+
+/// Dark mode as one part of the card reads it: its many controls follow this, not each the window's own (whose
+/// every reader is told at once as it changes).
+fn boost_dark(dark_by : () -> Bool) -> () -> Bool {
+  let c = signals::computed(fn(_) { dark_by() })
+  fn() { c.get() }
+}
+
+fn boost_grow(parent : view::View) -> Unit {
+  let _ = parent.box(fn(space : view::View) -> Unit { let _ = space.grow(1.0).basis(0.0).min_width(0.0) })
+}
+
+/// A flat chip of the panel (`lit`: the one picked, raised as a segmented control's thumb), the Site Controls tiles'
+/// wash.
+fn boost_chip(parent : view::View, label : () -> String, run : () -> Unit, lit : () -> Bool, dark_by~ : () -> Bool, grow~ : Bool = true, flat~ : Bool = false, shown? : () -> String, disabled~ : () -> Bool = fn() { false }) -> view::View {
+  headless::button(parent, label, fn(_) { run() }, fn(b : view::View, btn : headless::Button) -> Unit {
+    let hover_t = shell_ui::shell_fade(b, fn() { !btn.disabled() && (btn.hovered() || btn.pressed()) })
+    let lit_t = shell_ui::shell_fade(b, lit)
+    let _ = b.height(26.0).padding((8.0, 0.0, 8.0, 0.0)).radius(site_tile_r).rigid().center()
+    .focus_ring(fn() { Some((2.0, 0.0, lg::surface_in(b).accent)) }).ring_inset(true)
+    .ground(fn() {
+      let d = dark_by()
+      let base = if flat { lg::alpha(shell_ui::shell_wash_hover(d), hover_t()) } else { site_tile_ground(d, hover_t()) }
+      shell_ui::shell_mix_rgba(base, shell_ui::sk_raised(d), lit_t())
+    })
+    .shadow(fn() { let (r, y, c) = shell_ui::sk_raised_shadow(dark_by()); (r, y, lg::alpha(c, lit_t())) }).shadow_outside(true)
+    if grow { let _ = b.grow(1.0).basis(0.0).min_width(0.0) }
+    shell_ui::shell_press(b, fn() { btn.pressed() && !btn.disabled() })
+    let _ = boost_text(b, match shown { Some(f) => f; None => label }, size=11.0, weight=500, ink=fn(d) {
+      if btn.disabled() { shell_ui::shell_frame_ink_tertiary(d) } else if lit() { shell_ui::shell_frame_ink(d) } else { shell_ui::shell_frame_ink_secondary(d) }
+    }, dark_by=dark_by)
+  }, disabled=disabled)
+}
+
+/// A square icon button.
+fn boost_icon_button(parent : view::View, label : () -> String, icon : String, run : () -> Unit, dark_by~ : () -> Bool, disabled~ : () -> Bool = fn() { false }, side~ : Double = 26.0) -> view::View {
+  headless::button(parent, label, fn(_) { run() }, fn(b : view::View, btn : headless::Button) -> Unit {
+    let hover_t = shell_ui::shell_fade(b, fn() { !btn.disabled() && (btn.hovered() || btn.pressed()) })
+    let _ = b.width(side).height(side).radius(site_tile_r).rigid().center()
+    .focus_ring(fn() { Some((2.0, 0.0, lg::surface_in(b).accent)) }).ring_inset(true)
+    .ground(fn() { lg::alpha(shell_ui::shell_wash_hover(dark_by()), hover_t()) })
+    let _ = shell_ui::shell_icon(b, icon, size=14.0, color_by=fn() {
+      let d = dark_by()
+      if btn.disabled() { lg::alpha(shell_ui::shell_frame_ink_tertiary(d), 0.55) } else { shell_ui::shell_frame_ink_secondary(d) }
+    })
+  }, disabled=disabled)
+}
+
+/// A small round button of the card's head (Arc's close and reset).
+fn boost_round(parent : view::View, label : String, icon : String, run : () -> Unit, dark_by~ : () -> Bool, disabled~ : () -> Bool = fn() { false }) -> Unit {
+  let _ = headless::button(parent, fn() { label }, fn(_) { run() }, fn(b : view::View, btn : headless::Button) -> Unit {
+    let hover_t = shell_ui::shell_fade(b, fn() { !btn.disabled() && (btn.hovered() || btn.pressed()) })
+    let _ = b.width(24.0).height(24.0).radius(12.0).rigid().center()
+    .focus_ring(fn() { Some((2.0, 1.0, lg::surface_in(b).accent)) })
+    .ground(fn() { site_tile_ground(dark_by(), hover_t()) })
+    shell_ui::shell_press(b, fn() { btn.pressed() && !btn.disabled() })
+    let _ = shell_ui::shell_icon(b, icon, size=12.0, color_by=fn() {
+      let d = dark_by()
+      if btn.disabled() { shell_ui::shell_frame_ink_tertiary(d) } else { shell_ui::shell_frame_ink_secondary(d) }
+    })
+  }, disabled=disabled)
+}
+
+fn boost_row(parent : view::View, h : Double, f : (view::View) -> Unit) -> Unit {
+  let _ = parent.box(fn(row : view::View) -> Unit {
+    let _ = row.row(true).height(h).gap(6.0).rigid().lines_up(Some(view::Along::Middle))
+    f(row)
+  })
+}
+
+/// A 0…100 slider after its glyph: a thin track with the accent's fill and a round knob, its name read out; grey and
+/// still while `off` holds.
+fn boost_slider(parent : view::View, name : String, glyph : (view::View, () -> Int64) -> Unit, value : () -> Int, change : (Int) -> Unit, off : () -> Bool, dark_by~ : () -> Bool) -> Unit {
+  let _ = parent.box(fn(row : view::View) -> Unit {
+    let _ = row.row(true).height(26.0).gap(8.0).grow(1.0).basis(0.0).min_width(0.0).lines_up(Some(view::Along::Middle))
+    let ink = fn() { let d = dark_by(); if off() { shell_ui::shell_frame_ink_tertiary(d) } else { shell_ui::shell_frame_ink_secondary(d) } }
+    glyph(row, ink)
+    let knob = 14.0
+    let _ = headless::slider(row, fn() { name }, fn() { value().to_double() }, min=0.0, max=100.0, step=5.0, fn(v) { if !off() { change(v.to_int()) } }, fn(s : view::View, sl : headless::Slider) -> Unit {
+      let _ = s.height(18.0).grow(1.0).basis(0.0).min_width(0.0).focus_ring(fn() { Some((2.0, 1.0, lg::surface_in(s).accent)) })
+      let span = fn() -> Double { match s.laid_size_told() { Some(z) => z.0 - knob; None => 0.0 } }
+      let _ = s.box(fn(track : view::View) -> Unit {
+        let _ = track.over(true, edges=(Some(knob / 2.0), Some(7.0), Some(knob / 2.0), None)).height(4.0).radius(2.0).points(false)
+        .ground(fn() { shell_ui::shell_wash_hover(dark_by()) })
+      })
+      let _ = s.box(fn(fill : view::View) -> Unit {
+        let _ = fill.over(true, edges=(Some(knob / 2.0), Some(7.0), None, None)).height(4.0).radius(2.0).points(false)
+        .width(fn() { Some(sl.part() * span()) })
+        .ground(fn() { let d = dark_by(); if off() { lg::alpha(shell_ui::shell_frame_ink_tertiary(d), 0.35) } else { lg::surface_for(d).accent } })
+      })
+      let _ = s.box(fn(thumb : view::View) -> Unit {
+        let _ = thumb.over(true, edges=(Some(0.0), Some(2.0), None, None)).width(knob).height(knob).radius(knob / 2.0).points(false)
+        .offset(fn() { (sl.part() * span(), 0.0) })
+        .ground(fn() { if dark_by() { if off() { 0x8E8E93FFL } else { 0xE8E8EDFFL } } else if off() { 0xF2F2F4FFL } else { 0xFFFFFFFFL } })
+        .edge(fn() { (0.5, if dark_by() { 0x00000066L } else { 0x00000026L }) })
+        .shadow(fn() { if off() { (0.0, 0.0, 0L) } else { (1.5, 0.5, 0x00000033L) } }).shadow_outside(true)
+      })
+    // (inert, not disabled, while it rests: a control going in and out of the keys' order retells every focusable
+    // node of the sidebar; it says why it does not move)
+    }, thumb_room=knob / 2.0, value_text=fn(v) { if off() { "Pick a color first" } else { v.to_int().to_string() } })
+  })
+}
+
+/// The contrast glyph: a circle half filled, as the system draws it.
+fn boost_contrast_glyph(row : view::View, ink : () -> Int64) -> Unit {
+  let _ = row.box(fn(slot : view::View) -> Unit {
+    let _ = slot.width(14.0).height(14.0).rigid().center().points(false)
+    let _ = slot.box(fn(ring : view::View) -> Unit {
+      let _ = ring.width(12.0).height(12.0).radius(6.0).clips(true).row(true).edge(fn() { (1.25, ink()) })
+      let _ = ring.box(fn(half : view::View) -> Unit { let _ = half.width(6.0).height(12.0).ground(ink) })
+    })
+  })
+}
+
+/// The color canvas: drag (or press) anywhere on it to tint the site with the color there, the arrows moving the
+/// handle by steps; its handle shows the Boost's color, none while the site keeps its own. A drag shows its color at
+/// once and tells the host at most every `boost_send_ms` (each tell is a save and a snapshot there), the last as it
+/// lets go; a color the Boost already has is not told again.
+let boost_send_ms : Double = 60.0
+let boost_edge : Double = 18.0
+
+fn boost_canvas(page : view::View, cur : () -> BoostItem, put : (BoostItem) -> Unit, dark_by~ : () -> Bool) -> Unit {
+  let dragged : signals::Signal[String] = signals::signal("")
+  let sent_at : signals::Ref[Double] = ui::ref_new(-1.0e9)
+  let shown_c = signals::computed(fn(_) { let d = dragged.get(); if d != "" { d } else { cur().color_hex } })
+  let shown = fn() { shown_c.get() }
+  let send = fn(hex : String) { if hex != cur().color_hex { put(BoostItem::{ ..cur(), color_hex: hex }) } }
+  let _ = page.box(fn(pad : view::View) -> Unit {
+    let _ = pad.aspect(1.0).radius(20.0).rigid()
+    .says(fn() { Some(view::said(.Slider, label="Site Color", value=if shown() == "" { "Original" } else { shown() })) })
+    .focus_ring(fn() { Some((2.0, 1.0, lg::surface_in(pad).accent)) })
+    .on_drag(fn(d : view::Drag) {
+      if d.kind == view::DragIs::Down { pad.ask_focus(visible=false) |> ignore }
+      if d.kind == view::DragIs::Down || d.kind == view::DragIs::Moved {
+        // (the handle's middle stays clear of the canvas's edge: its shadow is never cut, and its edges are colors too)
+        let hex = boost_canvas_hex((d.x - boost_edge) / (d.w - boost_edge * 2.0).max(1.0), (d.y - boost_edge) / (d.h - boost_edge * 2.0).max(1.0))
+        if hex == shown() { return }
+        dragged.set(hex)
+        if d.kind == view::DragIs::Down || d.at - sent_at.v >= boost_send_ms { sent_at.v = d.at; send(hex) }
+      } else {
+        let last = dragged.get()
+        if last != "" { send(last) }
+        dragged.set("")
+      }
+    }, captures=true)
+    pad.focusable(true, keys=0) |> ignore
+    let _ = pad.on_focused_key(fn(k) {
+      if k.mods != 0 { return false }
+      let (a, w) = if cur().color_hex == "" { (0.5, 0.5) } else { boost_canvas_at(cur().color_hex) }
+      let step = 0.05
+      let go = fn(na : Double, nw : Double) { send(boost_canvas_hex(na, nw)) }
+      if k.code == ui::key_code_left { go(a - step, w) } else if k.code == ui::key_code_right { go(a + step, w) }
+      else if k.code == ui::key_code_up { go(a, w - step) } else if k.code == ui::key_code_down { go(a, w + step) } else { return false }
+      true
+    })
+    // (Arc's: a rainbow ring round a quiet square, faintly tinted with the color picked: blue to pink along its top,
+    // pink to orange down its right, green to orange along its foot, blue to green down its left)
+    // (the ring and its field clipped to their corners; the handle over them, its shadow never cut)
+    let _ = pad.box(fn(ring : view::View) -> Unit {
+      let _ = ring.over(true, edges=(Some(0.0), Some(0.0), Some(0.0), Some(0.0))).radius(20.0).clips(true).points(false)
+      let hue = fn(h : Double) -> Int64 { boost_hsv_rgba(h, 0.8, 1.0) }
+      for side in [(0, 230.0, 320.0), (1, 320.0, 30.0), (2, 130.0, 30.0), (3, 230.0, 130.0)] {
+        let (k, from, to) = side
+        let _ = ring.box(fn(strip : view::View) -> Unit {
+          let edges = if k == 0 { (Some(0.0), Some(0.0), Some(0.0), None) } else if k == 1 { (None, Some(0.0), Some(0.0), Some(0.0)) }
+            else if k == 2 { (Some(0.0), None, Some(0.0), Some(0.0)) } else { (Some(0.0), Some(0.0), None, Some(0.0)) }
+          let _ = strip.over(true, edges=edges)
+          let _ = if k == 0 || k == 2 { strip.height(20.0) } else { strip.width(20.0) }
+          let _ = shell_ui::shell_gradient(strip, fn() { hue(from) }, fn() { hue(to) }, angle=if k == 0 || k == 2 { 90.0 } else { 180.0 })
+        })
+      }
+      let _ = ring.box(fn(field : view::View) -> Unit {
+        let _ = field.over(true, edges=(Some(5.0), Some(5.0), Some(5.0), Some(5.0))).radius(15.0).clips(true)
+        .ground(fn() {
+          let base = if dark_by() { 0x2C2C2EFFL } else { 0xFBFBFBFFL }
+          if shown() == "" { base } else { shell_ui::shell_mix_rgba(base, boost_hex_rgba(shown()), 0.12) }
+        })
+        let _ = shell_ui::shell_dot_grid(field, fn() { match field.laid_size_told() { Some(z) => z; None => (0.0, 0.0) } }, color_by=fn() {
+          if dark_by() { 0xFFFFFF1FL } else { 0x0000001AL }
+        })
+      })
+    })
+    pad.show(fn() { shown() != "" }, at_once=true, fn(handle : view::View) -> Unit {
+      let size = fn() -> (Double, Double) { match pad.laid_size_told() { Some(z) => z; None => (0.0, 0.0) } }
+      let _ = handle.over(true, edges=(Some(0.0), Some(0.0), None, None)).width(24.0).height(24.0).radius(12.0).points(false)
+      .offset(fn() {
+        let (w, h) = size()
+        let (a, d) = boost_canvas_at(shown())
+        (boost_edge - 12.0 + a * (w - boost_edge * 2.0), boost_edge - 12.0 + d * (h - boost_edge * 2.0))
+      })
+      .ground(fn() { boost_hex_rgba(shown()) })
+      .edge(fn() { (2.5, 0xFFFFFFFFL) })
+      .shadow(fn() { (4.0, 1.5, 0x00000047L) }).shadow_outside(true)
+    })
+  })
+}
+
+let boost_sizes : Array[Int] = [75, 80, 90, 100, 110, 125, 150]
+
+/// The text's next size, round again to the least after the largest.
+fn boost_size_next(now : Int) -> Int {
+  for s in boost_sizes { if s > now { return s } }
+  75
+}
+
+/// A full-width row of the card (Arc's Zap and Code): its name on the left, its mark on the right.
+fn boost_bar(parent : view::View, label : String, words : String, icon : String, run : () -> Unit, dark_by~ : () -> Bool) -> Unit {
+  let _ = headless::button(parent, fn() { label }, fn(_) { run() }, fn(b : view::View, btn : headless::Button) -> Unit {
+    let hover_t = shell_ui::shell_fade(b, fn() { btn.hovered() || btn.pressed() })
+    let _ = b.row(true).height(34.0).padding((12.0, 0.0, 12.0, 0.0)).radius(8.0).rigid().lines_up(Some(view::Along::Middle))
+    .focus_ring(fn() { Some((2.0, 0.0, lg::surface_in(b).accent)) }).ring_inset(true)
+    .ground(fn() { site_tile_ground(dark_by(), hover_t()) })
+    shell_ui::shell_press(b, fn() { btn.pressed() })
+    let _ = b.box(fn(w : view::View) -> Unit {
+      let _ = w.grow(1.0).basis(0.0).min_width(0.0)
+      let _ = boost_text(w, fn() { words }, size=13.0, weight=500, dark_by=dark_by)
+    })
+    let _ = shell_ui::shell_icon(b, icon, size=15.0, color_by=fn() { shell_ui::shell_frame_ink(dark_by()) })
+  })
+}
+
+/// A half-width pill (the text's size, its case): grey at the site's own, the accent's once changed.
+fn boost_pill(parent : view::View, label : () -> String, words : () -> String, changed : () -> Bool, run : () -> Unit, dark_by~ : () -> Bool) -> Unit {
+  let _ = headless::button(parent, label, fn(_) { run() }, fn(b : view::View, btn : headless::Button) -> Unit {
+    let hover_t = shell_ui::shell_fade(b, fn() { btn.hovered() || btn.pressed() })
+    let on_t = shell_ui::shell_fade(b, changed)
+    let fill = fn() -> Int64 { let d = dark_by(); lg::prominent_accent_fill(lg::surface_for(d).accent, high_contrast=true, dark=d) }
+    let _ = b.grow(1.0).basis(0.0).min_width(0.0).height(30.0).radius(8.0).center()
+    .focus_ring(fn() { Some((2.0, 1.0, lg::surface_in(b).accent)) })
+    .ground(fn() { shell_ui::shell_mix_rgba(site_tile_ground(dark_by(), hover_t()), fill(), on_t()) })
+    shell_ui::shell_press(b, fn() { btn.pressed() })
+    let _ = boost_text(b, words, size=13.0, weight=600, ink=fn(d) { if changed() { 0xFFFFFFFFL } else { shell_ui::shell_frame_ink(d) } }, dark_by=dark_by)
+  })
+}
+
+/// One of the three square-cornered keys under the canvas (`lit`: on, raised in the accent's ink).
+fn boost_key(parent : view::View, label : String, lit : () -> Bool, run : () -> Unit, mark : (view::View, () -> Int64) -> Unit, dark_by~ : () -> Bool, disabled~ : () -> Bool = fn() { false }) -> Unit {
+  let _ = headless::button(parent, fn() { label }, fn(_) { run() }, fn(b : view::View, btn : headless::Button) -> Unit {
+    let hover_t = shell_ui::shell_fade(b, fn() { !btn.disabled() && (btn.hovered() || btn.pressed()) })
+    let lit_t = shell_ui::shell_fade(b, lit)
+    let _ = b.grow(1.0).basis(0.0).min_width(0.0).height(32.0).radius(8.0).center()
+    .focus_ring(fn() { Some((2.0, 0.0, lg::surface_in(b).accent)) }).ring_inset(true)
+    .ground(fn() { let d = dark_by(); shell_ui::shell_mix_rgba(site_tile_ground(d, hover_t()), shell_ui::sk_raised(d), lit_t()) })
+    .shadow(fn() { let (r, y, c) = shell_ui::sk_raised_shadow(dark_by()); (r, y, lg::alpha(c, lit_t())) }).shadow_outside(true)
+    shell_ui::shell_press(b, fn() { btn.pressed() && !btn.disabled() })
+    mark(b, fn() {
+      let d = dark_by()
+      if btn.disabled() { shell_ui::shell_frame_ink_tertiary(d) } else if lit() { shell_ui::shell_accent_text_for(d) } else { shell_ui::shell_frame_ink(d) }
+    })
+  }, disabled=disabled)
+}
+
+let boost_case_order : Array[String] = ["", "uppercase", "lowercase"]
+
+fn boost_case_words(c : String) -> String {
+  if c == "uppercase" { "AA" } else if c == "lowercase" { "aa" } else { "Aa" }
+}
+
+/// The card's one page, as Arc's: the canvas, the three keys under it (smart dark, the brightness and contrast
+/// sliders shown or put away, the site's own colors back), the faces as specimens, the text's size and case, the
+/// ways into Zap and Code, and the Boost turned on or off.
+fn boost_main_page(page : view::View, store : SidebarStore, cur : () -> BoostItem, put : (BoostItem) -> Unit, dark_by~ : () -> Bool) -> Unit {
+  let window_dark = dark_by
+  boost_canvas(page, cur, put, dark_by=boost_dark(window_dark))
+  let dark_by = boost_dark(window_dark)
+  // (each control follows its own field of the Boost, not the whole of it)
+  let untinted_c = signals::computed(fn(_) { cur().color_hex == "" })
+  let untinted = fn() { untinted_c.get() }
+  let light_c = signals::computed(fn(_) { cur().color_lightness })
+  let contrast_c = signals::computed(fn(_) { cur().color_contrast })
+  let invert_c = signals::computed(fn(_) { cur().invert })
+  let face_c = signals::computed(fn(_) { cur().font_family })
+  let pct_c = signals::computed(fn(_) { cur().font_size_pct })
+  let case_c = signals::computed(fn(_) { cur().text_case })
+  let colors_plain_c = signals::computed(fn(_) { let b = cur(); b.color_hex == "" && b.color_contrast == 50 && b.color_lightness == 50 && !b.invert })
+  let tune = signals::signal(false)
+  let _ = page.box(fn(keys : view::View) -> Unit {
+    let _ = keys.row(true).gap(8.0).rigid()
+    boost_key(keys, "Smart Dark Mode", fn() { invert_c.get() }, fn() { put(BoostItem::{ ..cur(), invert: !cur().invert }) }, fn(b, ink) {
+      let _ = shell_ui::shell_icon(b, "moon", size=16.0, color_by=ink)
+    }, dark_by=dark_by)
+    boost_key(keys, "Adjust Colors", fn() { tune.get() }, fn() { tune.set(!tune.get()) }, fn(b, ink) {
+      let _ = shell_ui::shell_icon(b, shell_ui::ICON_DRAWER, size=16.0, color_by=ink)
+    }, dark_by=dark_by)
+    boost_key(keys, "Original Colors", fn() { false }, fn() { put(BoostItem::{ ..cur(), color_hex: "", color_contrast: 50, color_lightness: 50, invert: false }) }, fn(b, ink) {
+      let _ = shell_ui::shell_none_icon(b, size=17.0, color_by=ink)
+    }, dark_by=dark_by, disabled=fn() { colors_plain_c.get() })
+  })
+  // (brightness and contrast work on the site's tint: without one they rest; put away until asked for)
+  page.show(fn() { tune.get() }, at_once=true, fn(sliders : view::View) -> Unit {
+    let _ = sliders.gap(2.0).rigid()
+    boost_row(sliders, 28.0, fn(row) {
+      boost_slider(row, "Brightness", fn(r, ink) { let _ = shell_ui::shell_icon(r, "sun", size=14.0, color_by=ink) }, fn() { light_c.get() }, fn(v) { put(BoostItem::{ ..cur(), color_lightness: v }) }, untinted, dark_by=dark_by)
+    })
+    boost_row(sliders, 28.0, fn(row) {
+      boost_slider(row, "Contrast", boost_contrast_glyph, fn() { contrast_c.get() }, fn(v) { put(BoostItem::{ ..cur(), color_contrast: v }) }, untinted, dark_by=dark_by)
+    })
+  })
+  // The faces, each shown in itself, on a raised card of their own.
+  let dark_by = boost_dark(window_dark)
+  // (the face under the pointer, else the one picked, named under them)
+  let face_hover = signals::signal("")
+  let face_names = [("", "Original", 400, false, false), ("sans", "Sans", 600, false, false), ("serif", "Serif", 400, true, false), ("mono", "Mono", 400, false, true), ("rounded", "Rounded", 500, false, false)]
+  let _ = page.box(fn(card : view::View) -> Unit {
+    let _ = card.padding((4.0, 4.0, 4.0, 2.0)).radius(10.0).rigid()
+    .ground(fn() { shell_ui::sk_raised(dark_by()) })
+    .shadow(fn() { shell_ui::sk_raised_shadow(dark_by()) }).shadow_outside(true)
+  let _ = card.box(fn(faces : view::View) -> Unit {
+    let _ = faces.row(true).gap(2.0).rigid()
+    for f in face_names {
+      let (key, name, weight, serif, mono) = f
+      let _ = headless::button(faces, fn() { name }, fn(_) { put(BoostItem::{ ..cur(), font_family: key }) }, fn(b : view::View, btn : headless::Button) -> Unit {
+        let on = fn() { face_c.get() == key }
+        let hover_t = shell_ui::shell_fade(b, fn() { btn.hovered() || btn.pressed() })
+        let on_t = shell_ui::shell_fade(b, on)
+        let _ = b.grow(1.0).basis(0.0).min_width(0.0).height(30.0).radius(10.0).center()
+        .focus_ring(fn() { Some((2.0, 0.0, lg::surface_in(b).accent)) }).ring_inset(true)
+        .ground(fn() { let d = dark_by(); shell_ui::shell_mix_rgba(lg::alpha(shell_ui::shell_wash(d), hover_t()), shell_ui::shell_wash_hover(d), on_t()) })
+        shell_ui::shell_press(b, fn() { btn.pressed() })
+        b.reacts(fn() { btn.hovered() }, fn(over) { if over { face_hover.set(name) } else if face_hover.untracked() == name { face_hover.set("") } }, at_start=false)
+        let _ = b.box(fn(w : view::View) -> Unit {
+          let _ = w.points(false)
+          let _ = shell_ui::shell_specimen(w, "Aa", size=14.0, weight=weight, serif=serif, mono=mono, fn() {
+            let d = dark_by()
+            if on() { shell_ui::shell_frame_ink(d) } else { shell_ui::shell_frame_ink_secondary(d) }
+          })
+        })
+      })
+    }
+  })
+    let _ = card.box(fn(caption : view::View) -> Unit {
+      let _ = caption.height(16.0).rigid().center()
+      let _ = boost_text(caption, fn() {
+        let h = face_hover.get()
+        if h != "" { h } else { let k = face_c.get(); let mut n = "Original"; for f in face_names { if f.0 == k { n = f.1 } }; n }
+      }, size=10.0, ink=shell_ui::shell_frame_ink_secondary, dark_by=dark_by)
+    })
+  })
+  let _ = page.box(fn(pills : view::View) -> Unit {
+    let _ = pills.row(true).gap(8.0).rigid()
+    let pct = fn() { pct_c.get() }
+    boost_pill(pills, fn() { "Text Size " + pct().to_string() + "%" }, fn() { pct().to_string() + "%" }, fn() { pct() != 100 }, fn() {
+      let now = cur().font_size_pct
+      put(BoostItem::{ ..cur(), font_size_pct: boost_size_next(now) })
+    }, dark_by=dark_by)
+    boost_pill(pills, fn() { "Text Case " + boost_case_words(case_c.get()) }, fn() { boost_case_words(case_c.get()) }, fn() { case_c.get() != "" }, fn() {
+      let i = boost_case_order.index_of(cur().text_case).unwrap_or(0)
+      put(BoostItem::{ ..cur(), text_case: boost_case_order[(i + 1) % 3] })
+    }, dark_by=dark_by)
+  })
+  let dark_by = boost_dark(window_dark)
+  boost_bar(page, "Zap Elements", "Zap", shell_ui::ICON_ZAP, fn() {
+    if !store.boost_zap_active.get() { boost_zap(store, true) }
+    store.boost_tab.set("zap")
+  }, dark_by=dark_by)
+  boost_bar(page, "Custom CSS", "Code", "code", fn() { store.boost_tab.set("code") }, dark_by=dark_by)
+  let _ = page.box(fn(line : view::View) -> Unit { let _ = line.height(1.0).margin((-12.0, 2.0, -12.0, 2.0)).rigid().ground(fn() { shell_ui::shell_wash_hover(dark_by()) }) })
+  // (the Boost on or off, where Arc shares it: Zan keeps Boosts on this machine)
+  let on_c = signals::computed(fn(_) { match boost_find(store, cur().host) { Some(b) => if b.enabled { 2 } else { 1 }; None => 0 } })
+  let _ = headless::toggle(page, headless::ToggleKind::Switch, fn() { "Boost " + cur().host }, fn() { on_c.get() == 2 }, fn(on) { boost_turn(store, cur().host, on) }, fn(b : view::View, sw : headless::Toggle) -> Unit {
+    let hover_t = shell_ui::shell_fade(b, fn() { sw.hovered() || sw.pressed() })
+    let on_t = shell_ui::shell_fade(b, fn() { sw.on() })
+    let fill = fn() -> Int64 { let d = dark_by(); lg::prominent_accent_fill(lg::surface_for(d).accent, high_contrast=true, dark=d) }
+    let _ = b.row(true).height(36.0).padding((12.0, 0.0, 12.0, 0.0)).radius(12.0).rigid().lines_up(Some(view::Along::Middle))
+    .focus_ring(fn() { Some((2.0, 1.0, lg::surface_in(b).accent)) })
+    .ground(fn() { shell_ui::shell_mix_rgba(site_tile_ground(dark_by(), hover_t()), fill(), on_t()) })
+    shell_ui::shell_press(b, fn() { sw.pressed() })
+    let ink = fn(d : Bool) -> Int64 { if sw.on() { 0xFFFFFFFFL } else { shell_ui::shell_frame_ink(d) } }
+    let _ = b.box(fn(w : view::View) -> Unit {
+      let _ = w.grow(1.0).basis(0.0).min_width(0.0)
+      let _ = boost_text(w, fn() { let n = on_c.get(); if n == 2 { "Boost On" } else if n == 1 { "Boost Off" } else { "Boost This Site" } }, size=13.0, weight=600, ink=ink, dark_by=dark_by)
+    })
+    let _ = shell_ui::shell_icon_by(b, fn() { if on_c.get() == 2 { shell_ui::ICON_CHECK } else { shell_ui::ICON_PLUS } }, size=15.0, color_by=fn() { ink(dark_by()) })
+  })
+}
+
+fn boost_zap_page(page : view::View, store : SidebarStore, cur : () -> BoostItem, dark_by~ : () -> Bool) -> Unit {
+  let zapping = fn() { store.boost_zap_active.get() }
+  let _ = page.box(fn(card : view::View) -> Unit {
+    let _ = card.row(true).height(44.0).gap(8.0).padding((10.0, 0.0, 6.0, 0.0)).radius(site_tile_r).rigid().lines_up(Some(view::Along::Middle))
+    .ground(fn() {
+      let d = dark_by()
+      if zapping() { lg::alpha(lg::surface_for(d).accent, if d { 0.24 } else { 0.12 }) } else { shell_ui::shell_wash(d) }
+    })
+    // (the bolt on the first of the two lines beside it)
+    let _ = card.box(fn(ic : view::View) -> Unit {
+      let _ = ic.width(16.0).height(32.0).padding((0.0, 0.5, 0.0, 0.0)).rigid()
+      let _ = shell_ui::shell_icon(ic, shell_ui::ICON_ZAP, size=16.0, color_by=fn() {
+        let d = dark_by()
+        if zapping() { shell_ui::shell_accent_text_for(d) } else { shell_ui::shell_frame_ink_secondary(d) }
+      })
+    })
+    let _ = card.box(fn(words : view::View) -> Unit {
+      let _ = words.grow(1.0).basis(0.0).min_width(0.0).gap(1.0)
+      let _ = boost_text(words, fn() { if zapping() { "Zapping" } else { "Zap Elements" } }, weight=500, dark_by=dark_by)
+      let _ = boost_text(words, fn() { if zapping() { "Click to hide" } else { "Hide clutter" } }, size=10.0, ink=shell_ui::shell_frame_ink_secondary, dark_by=dark_by)
+    })
+    let _ = shell_ui::sk_button(card, fn() { if zapping() { "Done Zapping" } else { "Start Zapping" } }, fn() { boost_zap(store, !zapping()) },
+      kind=shell_ui::SkButton::Primary, text_by=fn() { if zapping() { "Done" } else { "Start" } }, small=true)
+  })
+  boost_row(page, 28.0, fn(row) {
+    let n = fn() { cur().zapped_selectors.length() }
+    let _ = row.box(fn(words : view::View) -> Unit {
+      let _ = words.grow(1.0).basis(0.0).min_width(0.0)
+      let _ = boost_text(words, fn() { if n() == 0 { "Nothing hidden yet" } else if n() == 1 { "1 element hidden" } else { n().to_string() + " elements hidden" } }, size=11.0, ink=shell_ui::shell_frame_ink_secondary, dark_by=dark_by)
+    })
+    let host = fn() { store.active_boost_host.untracked() }
+    let _ = boost_icon_button(row, fn() { "Undo Last Zap" }, shell_ui::ICON_UNDO, fn() { boost_zaps(store, host(), true) }, dark_by=dark_by, disabled=fn() { n() == 0 })
+    let _ = boost_chip(row, fn() { "Reset Zapped Elements" }, fn() { boost_zaps(store, host(), false) }, fn() { false }, dark_by=dark_by, grow=false, shown=fn() { "Reset" }, disabled=fn() { n() == 0 })
+  })
+  page.each(fn() {
+    let all = cur().zapped_selectors
+    let from = if all.length() > 4 { all.length() - 4 } else { 0 }
+    let out : Array[(Int, String)] = []
+    for i in from..<all.length() { out.push((i, all[i])) }
+    out
+  }, fn(it) { it.0.to_string() }, fn(line, it) {
+    let _ = line.row(true).height(22.0).padding((8.0, 0.0, 8.0, 0.0)).radius(site_tile_r).rigid().lines_up(Some(view::Along::Middle))
+    .ground(fn() { shell_ui::shell_wash(dark_by()) })
+    let _ = <ui::Text in={line} size={10.5} lines={1} color_by=>{shell_ui::shell_frame_ink_secondary(dark_by())} text_by=>{it.get().1} />.allow_ellipsis(true)
+  }, at_once=true)
+  // (the four latest shown: the rest said, never dropped unseen)
+  page.show(fn() { cur().zapped_selectors.length() > 4 }, at_once=true, fn(more : view::View) -> Unit {
+    let _ = more.height(16.0).padding((8.0, 0.0, 8.0, 0.0)).rigid()
+    let _ = boost_text(more, fn() { "+" + (cur().zapped_selectors.length() - 4).to_string() + " earlier" }, size=10.5, ink=shell_ui::shell_frame_ink_secondary, dark_by=dark_by)
+  })
+}
+
+fn boost_code_page(page : view::View, store : SidebarStore, css : ui::Field, cur : () -> BoostItem, put : (BoostItem) -> Unit, dark_by~ : () -> Bool) -> Unit {
+  let apply = fn() { put(BoostItem::{ ..cur(), custom_css: css.text() }) }
+  let _ = page.box(fn(fw : view::View) -> Unit {
+    let _ = fw.padding((8.0, 6.0, 8.0, 6.0)).radius(site_tile_r).rigid().clips(true)
+    .ground(fn() { shell_ui::shell_wash(dark_by()) })
+    .edge(fn() { (lg::hairline_w, lg::surface_for(dark_by()).separator) })
+    let _ = ui::field(fw, css, font_size=11.0, min_lines=7, max_lines=7, mono=true, command_sends=true, label="Custom CSS",
+      placeholder_by=fn() { "/* CSS for " + store.active_boost_host.get() + " */" },
+      colors_by=fn() {
+        let d = dark_by()
+        (shell_ui::shell_frame_ink(d), shell_ui::shell_frame_ink_secondary(d), lg::surface_for(d).accent)
+      },
+      submitted=fn(_) { apply() })
+  })
+  boost_row(page, 28.0, fn(row) {
+    let mac = proto::keys_are_macos(ui::platform())
+    let _ = boost_text(row, fn() { if mac { "⌘Return to apply" } else { "Ctrl+Enter to apply" } }, size=10.0, ink=shell_ui::shell_frame_ink_secondary, dark_by=dark_by)
+    boost_grow(row)
+    let _ = shell_ui::sk_button(row, fn() { "Apply CSS" }, apply, kind=shell_ui::SkButton::Primary, text_by=fn() { "Apply" }, small=true,
+      disabled=fn() { css.text() == cur().custom_css })
+  })
+}
+
+fn boost_all_page(page : view::View, store : SidebarStore, dark_by~ : () -> Bool) -> Unit {
+  page.show(fn() { store.boosts.get().length() == 0 }, at_once=true, fn(empty : view::View) -> Unit {
+    let _ = empty.height(48.0).rigid().center()
+    let _ = boost_text(empty, fn() { "No Boosts yet" }, size=11.0, ink=shell_ui::shell_frame_ink_secondary, dark_by=dark_by)
+  })
+  page.show(fn() { store.boosts.get().length() > 0 }, at_once=true, fn(list : view::View) -> Unit {
+    // (six rows seen at once, the rest scrolled to)
+    let _ = list.height(fn() { Some(store.boosts.get().length().min(6).to_double() * 36.0) }).clips(true).rigid()
+    let _ = shell_ui::shell_scroll_box(list, dark_by=dark_by, fn(rows : view::View) -> Unit { boost_all_rows(rows, store, dark_by=dark_by) })
+  })
+}
+
+fn boost_all_rows(page : view::View, store : SidebarStore, dark_by~ : () -> Bool) -> Unit {
+  page.each(fn() { store.boosts.get() }, fn(b) { b.host }, fn(row, it) {
+    let _ = row.row(true).height(36.0).gap(6.0).rigid().lines_up(Some(view::Along::Middle))
+    let _ = row.box(fn(dot : view::View) -> Unit {
+      let _ = dot.width(10.0).height(10.0).radius(5.0).rigid().ground(fn() {
+        let b = it.get()
+        if b.color_hex != "" { boost_hex_rgba(b.color_hex) } else { shell_ui::shell_wash_hover(dark_by()) }
+      })
+    })
+    let _ = row.box(fn(words : view::View) -> Unit {
+      let _ = words.grow(1.0).basis(0.0).min_width(0.0)
+      let _ = boost_text(words, fn() { it.get().host }, ink=fn(d) { if it.get().enabled { shell_ui::shell_frame_ink(d) } else { shell_ui::shell_frame_ink_secondary(d) } }, dark_by=dark_by)
+    })
+    let _ = shell_ui::sk_switch(row, fn() { it.get().enabled }, fn(on) { boost_turn(store, it.untracked().host, on) }, fn() { "Boost " + it.get().host })
+    let _ = boost_icon_button(row, fn() { "Delete Boost " + it.get().host }, "trash", fn() { boost_delete(store, it.untracked().host) }, dark_by=dark_by)
+  }, at_once=true)
+}
+
+/// The Boost panel: hung under the address (or Site Controls' button where the address is in the toolbar) inside
+/// the sidebar's window, so the page beside it stays in view as it changes. It is not modal: the sidebar stays in
+/// use beside it, following the page shown as tabs change; Escape, its close button, a context menu, its anchor moving
+/// between the sidebar and the toolbar, or another Profile put it away (ending a Zap).
+fn build_boost_panel(root : view::View, store : SidebarStore, anchors : Array[signals::Ref[Option[(view::NodeId, Bool)]]], dark_by~ : () -> Bool) -> Unit {
+  // (a private window keeps no Boosts: the host refuses them there, so the panel offers none)
+  let host = fn() { if store.is_off_the_record.get() { "" } else { store.active_boost_host.get() } }
+  let cur = signals::computed(fn(_) -> BoostItem {
+    let h = host()
+    match boost_find(store, h) { Some(b) => b; None => BoostItem::blank(h) }
+  })
+  let put = fn(b : BoostItem) { boost_put(store, b) }
+  let panel_w = fn() { let w = root.window_w(); if w > 0.0 { (w - 16.0).min(208.0) } else { 208.0 } }
+  let css = store.boost_css
+  // (the draft goes back to what is kept as the page's host or its Profile changes; the kept CSS changing, a reply's
+  // or a refusal's, only where the draft still says what was kept, so a change being written is never lost)
+  let kept_css : signals::Ref[String] = ui::ref_new("")
+  root.reacts(fn() { (host(), store.active_profile_id.get()) }, fn(_) { kept_css.v = cur.untracked().custom_css; css.set(kept_css.v) }, at_start=true)
+  // (what the host last said it keeps, where it says its Boosts: an Apply it refuses leaves the draft as written)
+  let confirmed_css = signals::computed(fn(_) {
+    let snap = store.snapshot.get()
+    if !snap.boosts_known { return cur.get().custom_css }
+    for b in snap.boosts { if b.host == host() { return b.custom_css } }
+    ""
+  })
+  root.reacts(fn() { confirmed_css.get() }, fn(now) {
+    if css.text() == kept_css.v { css.set(now) }
+    kept_css.v = now
+  }, at_start=false)
+  root.reacts(fn() { zan_boost_ask.get() }, fn(ask) {
+    let (window, n, tab) = ask
+    if n > 0 && window != "" && window == store.snapshot.untracked().window_id {
+      if tab == "zap" && host() != "" && !store.boost_zap_active.untracked() { boost_zap(store, true) }
+      boost_open(store, tab)
+    }
+  }, at_start=false)
+  // (one floating thing over the sidebar at a time: a context menu opened, or the anchor moved between the sidebar
+  // and the toolbar, puts it away)
+  root.reacts(fn() { store.context_menu_kind.get() != "" }, fn(open) { if open { boost_close(store) } }, at_start=false)
+  root.reacts(fn() { store.top_toolbar_visible.get() }, fn(_) { boost_close(store) }, at_start=false)
+  root.reacts(fn() { store.boost_zap_active.get() }, fn(on) { if on { boost_open(store, "zap") } }, at_start=true)
+  root.show(fn() { store.boost_open.get() }, fn(layer) {
+    let reveal = shell_ui::shell_popover_reveal(layer, true)
+    let _ = layer.over(true, edges=(Some(0.0), Some(0.0), Some(0.0), Some(0.0))).stacked(51)
+    let _ = layer.box(fn(card) {
+      let mut hung_on : Option[view::View] = None
+      for a in anchors {
+        if hung_on is None && a.v is Some((id, _)) && root.tree.view_of(id) is Some(v) {
+          let _ = card.beside(id, side=.Bottom, along=.End, offset=6.0, padding=8.0)
+          hung_on = Some(v)
+        }
+      }
+      if hung_on is None { let _ = card.over(true, edges=(None, Some(store.top_inset.untracked().to_double() + 44.0), Some(8.0), None)) }
+      let _ = card.width(fn() { Some(panel_w()) })
+      .radius(12.0).rigid()
+      .says(Some(view::said(.Dialog, label="Boost")))
+      .cursor(view::Live::Is(Some(view::Cursor::Arrow)))
+      .on_press(fn() { () })
+      .ground(fn() { sidebar_menu_ground_for(dark_by()) })
+      .edge(fn() { (0.5, if dark_by() { 0xFFFFFF26L } else { 0x00000024L }) })
+      .shadow(fn() { (2.8, 1.0, if dark_by() { 0x00000066L } else { 0x00000026L }) })
+      .shadow_outside(true)
+      reveal.grows_only(card, ox=1.0, oy=0.0)
+      let tab = fn() { if host() == "" { "all" } else { store.boost_tab.get() } }
+      let sub = fn() { tab() != "main" }
+      // Head, as Arc's: a round close (or back) on the left, the site's name and a way to every Boost in the middle, the
+      // Boost reset on the right.
+      boost_row(card, 44.0, fn(head) {
+        let _ = head.gap(4.0).padding((12.0, 6.0, 12.0, 0.0))
+        let back = fn() { sub() && host() != "" }
+        head.pick(back, fn(lead : view::View, is_back : Bool) -> Unit {
+          let _ = lead.rigid()
+          if is_back {
+            boost_round(lead, "Back to Boost", shell_ui::ICON_BACK, fn() {
+              // (back on the card, a press on the page is a press again: the Zap ends)
+              if store.boost_zap_active.untracked() { boost_zap(store, false) }
+              store.boost_tab.set("main")
+            }, dark_by=dark_by)
+          } else {
+            boost_round(lead, "Close Boost", shell_ui::ICON_CLOSE, fn() { boost_close(store) }, dark_by=dark_by)
+          }
+        })
+        let _ = head.box(fn(mid : view::View) -> Unit {
+          let _ = mid.row(true).grow(1.0).basis(0.0).min_width(0.0).lies_along(view::Lies::Middle)
+          mid.pick(fn() { !sub() }, fn(title : view::View, menu : Bool) -> Unit {
+            let _ = title.row(true).min_width(0.0).shrink(1.0)
+            let words = fn() {
+              let t = tab()
+              if store.is_off_the_record.get() { "Not in private windows" } else if host() == "" { "Boosts" } else if t == "zap" { "Zap" } else if t == "code" { "Custom CSS" } else if t == "all" { "All Boosts" } else { host() }
+            }
+            if !menu {
+              let _ = boost_text(title, words, size=13.0, weight=600, dark_by=dark_by)
+              return
+            }
+            let _ = headless::button(title, fn() { "All Boosts" }, fn(_) { store.boost_tab.set("all") }, fn(b : view::View, btn : headless::Button) -> Unit {
+              let hover_t = shell_ui::shell_fade(b, fn() { btn.hovered() || btn.pressed() })
+              let _ = b.row(true).height(26.0).gap(3.0).padding((6.0, 0.0, 4.0, 0.0)).radius(site_tile_r).min_width(0.0).shrink(1.0).lines_up(Some(view::Along::Middle))
+              .focus_ring(fn() { Some((2.0, 0.0, lg::surface_in(b).accent)) }).ring_inset(true)
+              .ground(fn() { lg::alpha(shell_ui::shell_wash_hover(dark_by()), hover_t()) })
+              let _ = b.box(fn(w : view::View) -> Unit {
+                let _ = w.min_width(0.0).shrink(1.0)
+                let _ = boost_text(w, words, size=13.0, weight=600, dark_by=dark_by)
+              })
+              let _ = shell_ui::shell_icon(b, shell_ui::ICON_CHEVRON_DOWN, size=12.0, color_by=fn() { shell_ui::shell_frame_ink_secondary(dark_by()) })
+            })
+          })
+        })
+        head.pick(fn() { !sub() }, fn(tail : view::View, reset : Bool) -> Unit {
+          let _ = tail.width(24.0).height(24.0).rigid()
+          if reset {
+            boost_round(tail, "Reset Boost", shell_ui::ICON_UNDO, fn() { put(BoostItem::{ ..BoostItem::blank(host()), enabled: cur.untracked().enabled }) }, dark_by=dark_by,
+              disabled=fn() { match boost_find(store, host()) { Some(b) => b.is_plain(); None => true } })
+          }
+        })
+      })
+      card.show(fn() { host() == "" }, at_once=true, fn(note : view::View) -> Unit {
+        let _ = note.padding((14.0, 2.0, 14.0, 4.0)).rigid()
+        let _ = <ui::Text in={note} size={11.0} wrap={true} color_by=>{shell_ui::shell_frame_ink_secondary(dark_by())} text_by=>{
+          if store.is_off_the_record.get() { "A private window keeps no Boosts." } else { "Open a site to change its colors, type and clutter. Your Boosts are below." }
+        } />
+      })
+      // (the card's body as tall as it is, up to what the window has below its head; more than that scrolls)
+      let top = match hung_on { Some(v) => { let (_, y, _, h) = v.laid_window_now(); y + h + 6.0 }; None => store.top_inset.untracked().to_double() + 44.0 }
+      let held : signals::Ref[Option[view::View]] = ui::ref_new(None)
+      let held_rev = signals::signal(0)
+      let _ = card.box(fn(body : view::View) -> Unit {
+        let _ = body.clips(true).rigid().height(fn() {
+          let room = (root.window_h() - top - 44.0 - 8.0).max(120.0)
+          let _ = held_rev.get()
+          match held.v { Some(c) => match c.laid_size_told() { Some(z) => Some(z.1.min(room)); None => Some(room) }; None => Some(room) }
+        })
+        let _ = shell_ui::shell_scroll_box(body, dark_by=dark_by, fn(rows : view::View) -> Unit {
+          rows.pick(tab, fn(page : view::View, which : String) -> Unit {
+            let dark_by = boost_dark(dark_by)
+            let _ = page.padding((12.0, 6.0, 12.0, 12.0)).gap(8.0).rigid()
+            if which == "zap" { boost_zap_page(page, store, fn() { cur.get() }, dark_by=dark_by) }
+            else if which == "code" { boost_code_page(page, store, css, fn() { cur.get() }, put, dark_by=dark_by) }
+            else if which == "all" { boost_all_page(page, store, dark_by=dark_by) }
+            else { boost_main_page(page, store, fn() { cur.get() }, put, dark_by=dark_by) }
+          })
+          held.v = Some(rows)
+          held_rev.set(1)
+        })
+      })
+    })
+  }, leave=100.0, at_once=true)
+}
+
+/// Site Controls' way into the page's Boost: its state beside the mark, a switch once there is one.
+fn site_boost_row(section : view::View, store : SidebarStore, close : () -> Unit, dark_by~ : () -> Bool) -> Unit {
+  let host = fn() { store.active_boost_host.get() }
+  section.show(fn() { host() != "" && !store.is_off_the_record.get() }, at_once=true, fn(slot : view::View) -> Unit {
+    let _ = slot.row(true).gap(site_gap).rigid().lines_up(Some(view::Along::Middle))
+    let found = fn() { boost_find(store, host()) }
+    let _ = headless::button(slot, fn() { if found() is Some(_) { "Edit Boost" } else { "Boost This Site" } }, fn(_) {
+      close()
+      boost_open(store, "main")
+    }, fn(b : view::View, btn : headless::Button) -> Unit {
+      let lit_t = shell_ui::shell_fade(b, fn() { btn.hovered() || btn.pressed() })
+      let _ = b.row(true).gap(site_gap).height(34.0).radius(site_tile_r).grow(1.0).basis(0.0).min_width(0.0).lines_up(Some(view::Along::Middle))
+      .focus_ring(fn() { Some((2.0, 0.0, lg::surface_in(b).accent)) }).ring_inset(true)
+      let tint = fn() -> Int64 { match found() { Some(f) if f.enabled && f.color_hex != "" => boost_hex_rgba(f.color_hex); _ => 0L } }
+      let _ = b.box(fn(mark : view::View) -> Unit {
+        let _ = mark.width(34.0).height(34.0).rigid().center().points(false)
+        let _ = mark.box(fn(disc : view::View) -> Unit {
+          let _ = disc.width(32.0).height(32.0).radius(16.0).center().ground(fn() { if tint() != 0L { tint() } else { site_tile_ground(dark_by(), lit_t()) } })
+          shell_ui::shell_press(disc, fn() { btn.pressed() })
+          let _ = shell_ui::shell_icon(disc, "palette", size=15.0, color_by=fn() { if tint() != 0L { shell_ui::sk_ink_on(tint()) } else { shell_ui::shell_frame_ink(dark_by()) } })
+        })
+      })
+      let _ = b.box(fn(words : view::View) -> Unit {
+        let _ = words.grow(1.0).basis(0.0).min_width(0.0).gap(1.0).points(false)
+        let _ = boost_text(words, fn() { if found() is Some(_) { "Boost" } else { "Boost This Site" } }, weight=500, dark_by=dark_by)
+        let _ = boost_text(words, fn() {
+          match found() { Some(f) => if f.enabled { "On" } else { "Off" }; None => "Restyle " + host() }
+        }, size=10.0, ink=shell_ui::shell_frame_ink_secondary, dark_by=dark_by)
+      })
+    })
+    slot.show(fn() { found() is Some(_) }, at_once=true, fn(sw : view::View) -> Unit {
+      let _ = sw.rigid()
+      let _ = shell_ui::sk_switch(sw, fn() { match found() { Some(f) => f.enabled; None => false } }, fn(on) { boost_turn(store, host(), on) }, fn() { "Boost " + host() })
+    })
+  })
+}
