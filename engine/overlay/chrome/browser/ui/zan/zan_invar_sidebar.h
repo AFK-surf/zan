@@ -478,6 +478,7 @@ class ZanInvarSidebar : public TabStripModelObserver,
   std::unique_ptr<ZanExtensionsBridge> extensions_bridge_;
   std::unique_ptr<ZanDownloadObserver> download_observer_;
   std::string cached_omnibox_profile_id_;
+  uint64_t omnibox_session_generation_ = 1;
   uint64_t cached_omnibox_seq_ = 0;
   std::string cached_omnibox_query_;
   base::ListValue cached_omnibox_matches_;

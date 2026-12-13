@@ -17,6 +17,7 @@
 #include "base/values.h"
 #include "build/build_config.h"
 #include "chrome/browser/ui/zan/zan_invar_abi.h"
+#include "chrome/browser/ui/zan/zan_omnibox_policy.h"
 #include "chrome/browser/ui/zan/zan_popup.h"
 #include "chrome/browser/ui/zan/zan_win_layout_policy.h"
 #include "ui/views/widget/widget.h"
@@ -72,7 +73,9 @@ class ZanOverlayWidget : public views::WidgetObserver {
   bool IsShowing() const;
   static bool ReclaimOneHiddenOverlay();
   void SetInvarSidebar(ZanInvarSidebar* sidebar);
-  void OnSidebarSnapshotUpdated(const base::DictValue& base_snapshot);
+  void OnSidebarSnapshotUpdated(
+      const base::DictValue& base_snapshot,
+      OverlaySnapshotUpdateKind kind = OverlaySnapshotUpdateKind::kBaseState);
 
   // Internal Win32 subclass callbacks (also directly unit-testable).
   void HandleParentNativeSetFocus();
@@ -160,7 +163,7 @@ class ZanOverlayWidget : public views::WidgetObserver {
   base::TimeTicks show_grace_until_;
   base::TimeTicks last_show_time_;
   std::string last_show_signature_;
-  bool overlay_base_synced_ = false;
+  OverlaySyncState overlay_sync_state_;
   ZanSnapshotGate overlay_snapshot_gate_;
   base::OneShotTimer release_hidden_timer_;
 
