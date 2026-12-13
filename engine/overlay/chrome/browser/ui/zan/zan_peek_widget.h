@@ -14,7 +14,11 @@
 #include "base/timer/timer.h"
 #include "base/values.h"
 #include "content/public/browser/web_contents_delegate.h"
+#include "third_party/skia/include/core/SkBitmap.h"
+#include "ui/gfx/geometry/point.h"
 #include "ui/gfx/geometry/rect.h"
+#include "ui/gfx/geometry/rect_f.h"
+#include "ui/gfx/image/image_skia.h"
 #include "ui/views/controls/webview/unhandled_keyboard_event_handler.h"
 #include "ui/views/widget/widget.h"
 #include "ui/views/widget/widget_observer.h"
@@ -90,10 +94,12 @@ class ZanPeekWidget : public content::WebContentsDelegate,
   // disallowed URLs or when the browser window is unavailable.
   bool Open(const GURL& url);
   // Same, for a link followed from a page: the load carries that page's
-  // `referrer` and `initiator_origin` like a link navigation would.
+  // `referrer` and `initiator_origin` like a link navigation would. A newly
+  // shown Peek grows out of the link at `anchor_in_screen`, else the middle.
   bool Open(const GURL& url,
             const content::Referrer& referrer,
-            const std::optional<url::Origin>& initiator_origin);
+            const std::optional<url::Origin>& initiator_origin,
+            std::optional<gfx::Point> anchor_in_screen = std::nullopt);
 
   // Dismisses Peek and discards its page. Returns whether it was open. Safe to
   // call from any callback (widget, button, WebContentsDelegate): the widget
@@ -172,25 +178,48 @@ class ZanPeekWidget : public content::WebContentsDelegate,
 
  private:
   views::Widget* GetBrowserWidget() const;
+  // The active tab's page, or both pages of its split.
+  std::vector<content::WebContents*> GetVisiblePanes() const;
   gfx::Rect GetContentAreaInScreen() const;
   bool EnsureWidget();
   void SyncBounds();
   void ShowAndFocus();
   struct Opening;
   struct Closing;
+  class Afterglow;
+  void EndMotionsBeforeOpen(bool shown);
   // An Open succeeded (`was_shown`: the Peek shown already, taken to another
   // page): a new open generation, shown and focused, opening if it is new.
-  void DidOpen(bool was_shown);
-  // A Peek shown anew opens: the page takes no input till it lands (at once,
-  // or by a deadline of its own if nothing lands it).
-  void BeginOpening();
-  // Lands the opening with `generation`; once, and only that opening.
+  void DidOpen(bool was_shown, std::optional<gfx::Point> anchor_in_screen);
+  // A Peek shown anew opens: the page takes no input till it lands (when its
+  // card reaches its place, or by a deadline of its own). The card grows out
+  // of the clicked element (found, and pictured, first), else the point.
+  void BeginOpening(std::optional<gfx::Point> anchor_in_screen);
+  void CollectOrigin(uint64_t generation,
+                     std::optional<gfx::Point> anchor_in_screen,
+                     const std::vector<content::WebContents*>& panes);
+  void OnPaneCaptured(uint64_t generation, SkBitmap picture, float scale);
+  void OnElementFound(uint64_t generation,
+                      std::optional<gfx::RectF> rect_in_pane);
+  void StartOpeningArc(uint64_t generation);
+  void OnLandingDeadline(uint64_t generation);
+  // Lands the opening with `generation`; once, and only that opening: the
+  // page takes input and focus.
   void OnLanded(uint64_t generation);
   // Ends any opening: the page's input given back.
   void CancelOpening();
-  // `torn_down`: the Peek widget is being destroyed natively: the close ends
-  // at once, the widget not hidden.
-  bool CloseInternal(bool torn_down);
+  // kMoving: the card moves back when it can; kAtOnce: no motion (the browser
+  // window going); kTornDown: the Peek widget is being destroyed natively, the
+  // close ends at once, the widget not hidden.
+  enum class CloseKind { kMoving, kAtOnce, kTornDown };
+  bool CloseInternal(CloseKind kind);
+  // Open as Tab / Split View from the side buttons: as the other promotions,
+  // then the new tab pulses or drops in.
+  void PromoteFromButton(bool split);
+  void StartAfterglow(base::WeakPtr<content::WebContents> page,
+                      bool split,
+                      uint64_t generation);
+  void OnAfterglowDone(uint64_t generation);
   // How a close ends: its widget hidden; or being destroyed natively (not
   // hidden); or this owner going (not hidden, nothing posted).
   enum class ClosingEnd { kHide, kTornDown, kOwnerGone };
@@ -257,6 +286,11 @@ class ZanPeekWidget : public content::WebContentsDelegate,
   std::unique_ptr<Opening> opening_;
   uint64_t landing_generation_ = 0;
   base::OneShotTimer landing_deadline_;
+  // How long the opening waits for the clicked element and its picture.
+  base::OneShotTimer opening_deadline_;
+  std::unique_ptr<Afterglow> afterglow_;
+  uint64_t afterglow_generation_ = 0;
+  base::OneShotTimer afterglow_deadline_;
   std::unique_ptr<Closing> closing_;
   uint64_t closing_generation_ = 0;
   base::OneShotTimer closing_deadline_;

@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cmath>
 #include <cstdint>
 #include <optional>
 #include <string>
@@ -12,12 +13,14 @@
 #include "base/location.h"
 #include "base/memory/raw_ref.h"
 #include "base/no_destructor.h"
+#include "base/strings/strcat.h"
+#include "base/strings/string_number_conversions.h"
 #include "base/strings/utf_string_conversions.h"
+#include "base/task/bind_post_task.h"
 #include "base/task/sequenced_task_runner.h"
 #include "base/time/time.h"
 #include "base/timer/timer.h"
 #include "build/build_config.h"
-#include "cc/paint/paint_flags.h"
 #include "chrome/app/vector_icons/vector_icons.h"
 #include "chrome/browser/file_select_helper.h"
 #include "chrome/browser/media/webrtc/media_capture_devices_dispatcher.h"
@@ -29,20 +32,26 @@
 #include "chrome/browser/ui/tabs/split_tab_metrics.h"
 #include "chrome/browser/ui/tabs/tab_enums.h"
 #include "chrome/browser/ui/tabs/tab_strip_model.h"
+#include "chrome/browser/ui/views/frame/shadow_frame_view.h"
 #include "chrome/browser/ui/zan/zan_hooks.h"
 #include "chrome/browser/ui/zan/zan_inset_corner_policy.h"
 #include "chrome/browser/ui/zan/zan_peek_entry_points.h"
 #include "chrome/browser/ui/zan/zan_peek_motion_policy.h"
+#include "chrome/common/chrome_isolated_world_ids.h"
 #include "components/javascript_dialogs/app_modal_dialog_manager.h"
 #include "components/split_tabs/split_tab_id.h"
 #include "components/split_tabs/split_tab_visual_data.h"
 #include "components/vector_icons/vector_icons.h"
+#include "components/viz/common/frame_sinks/copy_output_result.h"
 #include "content/public/browser/file_select_listener.h"
 #include "content/public/browser/invalidate_type.h"
 #include "content/public/browser/javascript_dialog_manager.h"
 #include "content/public/browser/navigation_controller.h"
 #include "content/public/browser/navigation_handle.h"
 #include "content/public/browser/page_navigator.h"
+#include "content/public/browser/render_frame_host.h"
+#include "content/public/browser/render_widget_host_view.h"
+#include "content/public/browser/visibility.h"
 #include "content/public/browser/web_contents.h"
 #include "content/public/browser/web_contents_observer.h"
 #include "content/public/common/referrer.h"
@@ -58,19 +67,24 @@
 #include "ui/color/color_provider.h"
 #include "ui/compositor/compositor.h"
 #include "ui/compositor/compositor_animation_observer.h"
+#include "ui/compositor/layer.h"
+#include "ui/compositor/layer_observer.h"
+#include "ui/display/display.h"
+#include "ui/display/screen.h"
 #include "ui/events/event.h"
 #include "ui/events/event_constants.h"
 #include "ui/events/keycodes/keyboard_codes.h"
-#include "ui/gfx/canvas.h"
+#include "ui/gfx/animation/animation.h"
 #include "ui/gfx/color_utils.h"
 #include "ui/gfx/font.h"
 #include "ui/gfx/font_list.h"
 #include "ui/gfx/geometry/insets.h"
 #include "ui/gfx/geometry/rect_conversions.h"
 #include "ui/gfx/geometry/rounded_corners_f.h"
-#include "ui/gfx/geometry/vector2d.h"
-#include "ui/gfx/shadow_value.h"
-#include "ui/gfx/skia_paint_util.h"
+#include "ui/gfx/geometry/point_conversions.h"
+#include "ui/gfx/geometry/transform.h"
+#include "ui/gfx/geometry/transform_util.h"
+#include "ui/gfx/geometry/vector2d_conversions.h"
 #include "ui/gfx/text_constants.h"
 #include "ui/gfx/text_utils.h"
 #include "ui/views/accessibility/view_accessibility.h"
@@ -79,9 +93,11 @@
 #include "ui/views/controls/button/label_button.h"
 #include "ui/views/controls/label.h"
 #include "ui/views/controls/highlight_path_generator.h"
+#include "ui/views/controls/image_view.h"
 #include "ui/views/controls/native/native_view_host.h"
 #include "ui/views/controls/webview/webview.h"
 #include "ui/views/view.h"
+#include "ui/views/view_utils.h"
 #include "url/gurl.h"
 #include "url/origin.h"
 #include "url/url_constants.h"
@@ -93,12 +109,13 @@ namespace {
 namespace pm = peek_motion;
 
 constexpr float kCardRadius = kZanInsetCornerRadius;
-constexpr SkColor kVeilColor = SkColorSetARGB(0x47, 0x0A, 0x0E, 0x18);
 constexpr SkColor kConfirmColor = SkColorSetRGB(220, 53, 69);
 constexpr base::TimeDelta kDeactivationSettleDelay = base::Milliseconds(120);
 // The longest an opening or a close may take before it ends by itself (no
 // frame ever drawing its motion, the compositor gone).
 constexpr base::TimeDelta kMotionDeadline = base::Milliseconds(1000);
+// How long an opening waits for the clicked element and a picture of it.
+constexpr base::TimeDelta kSnapshotTimeout = base::Milliseconds(100);
 constexpr char16_t kConfirmLabel[] = u"Confirm";
 constexpr char16_t kCloseTooltip[] = u"Close Peek (Esc)";
 constexpr char16_t kOpenAsTabTooltip[] = u"Open this page as a tab";
@@ -113,7 +130,358 @@ std::vector<ZanPeekWidget*>& PeekRegistry() {
   return *registry;
 }
 
+double Ms(base::TimeTicks t) {
+  return (t - base::TimeTicks()).InMillisecondsF();
+}
+
+// The transform that moves a layer whose top-left is at `origin` (the Peek
+// widget's coordinates) with the card from `card` to `frame`.
+gfx::Transform CardTransform(const pm::ArcFrame& frame,
+                             const pm::Rect& card,
+                             const gfx::PointF& origin) {
+  gfx::Transform t;
+  t.Translate(static_cast<float>(frame.x + frame.sx * (origin.x() - card.x) -
+                                 origin.x()),
+              static_cast<float>(frame.y + frame.sy * (origin.y() - card.y) -
+                                 origin.y()));
+  t.Scale(static_cast<float>(frame.sx), static_cast<float>(frame.sy));
+  return t;
+}
+
+// The one layer Peek moves for a page: its WebView's own (ContentsWebView's
+// opaque backing, under which its NativeViewHost and the page lie, so the
+// page and what is behind it move and fade as one), else its NativeViewHost's
+// (under which the page's own layer is parented on macOS by
+// WebContentsViewMac and on Aura by NativeViewHostAura). Never the page's own
+// layer too: it would move twice.
+ui::Layer* PageLayer(views::WebView* web_view) {
+  if (!web_view) {
+    return nullptr;
+  }
+  return web_view->layer() ? web_view->layer() : web_view->holder()->layer();
+}
+
+views::WebView* FindWebView(views::View* view, content::WebContents* contents) {
+  if (auto* web_view = views::AsViewClass<views::WebView>(view);
+      web_view && web_view->web_contents() == contents) {
+    return web_view;
+  }
+  for (views::View* child : view->children()) {
+    if (views::WebView* found = FindWebView(child, contents)) {
+      return found;
+    }
+  }
+  return nullptr;
+}
+
+// The page's picture: its pixels and how many make a DIP (none: empty).
+std::pair<SkBitmap, float> BitmapFromCopy(
+    const content::CopyFromSurfaceResult& result,
+    int dip_width) {
+  if (!result.has_value() || result->bitmap.drawsNothing() || dip_width <= 0) {
+    return {};
+  }
+  return {result->bitmap,
+          static_cast<float>(result->bitmap.width()) / dip_width};
+}
+
+// The part `dip` of a page's `picture` (`scale` pixels a DIP), copied out so
+// the whole page's pixels can go.
+gfx::ImageSkia CopySubset(const SkBitmap& picture,
+                          float scale,
+                          const gfx::Rect& dip) {
+  if (picture.drawsNothing() || !(scale > 0) || dip.IsEmpty()) {
+    return {};
+  }
+  SkBitmap part;
+  const auto px = [scale](int v) {
+    return static_cast<int>(std::lround(v * scale));
+  };
+  const SkIRect pixels =
+      SkIRect::MakeXYWH(px(dip.x()), px(dip.y()), std::max(1, px(dip.width())),
+                        std::max(1, px(dip.height())));
+  SkBitmap copy;
+  if (!picture.extractSubset(&part, pixels) ||
+      !copy.tryAllocPixels(part.info()) ||
+      !part.readPixels(copy.pixmap())) {
+    return {};
+  }
+  copy.setImmutable();
+  return gfx::ImageSkia::CreateFromBitmap(copy, scale);
+}
+
+// Bounds of the link (or of the clicked element when larger) at `point` of a
+// page's main frame, all in DIP. Runs in an isolated world, read only; frames
+// and plugins answer null, so Peek opens from the point instead.
+std::u16string ElementRectScript(const gfx::Point& point, float dsf) {
+  return base::StrCat(
+      {u"(() => { const z = devicePixelRatio / ", base::NumberToString16(dsf),
+       u"; const t = document.elementFromPoint(",
+       base::NumberToString16(point.x()), u" / z, ",
+       base::NumberToString16(point.y()),
+       u" / z); if (!t || /^(IFRAME|FRAME|OBJECT|EMBED)$/.test(t.tagName))"
+       u" return null; const a = t.closest('a[href],area[href]');"
+       u" let r = (a || t).getBoundingClientRect();"
+       u" const o = t.getBoundingClientRect();"
+       u" if (o.width * o.height > r.width * r.height) r = o;"
+       u" return [r.left * z, r.top * z, r.width * z, r.height * z]; })()"});
+}
+
+std::optional<gfx::RectF> RectFromScript(const base::Value& value) {
+  if (!value.is_list() || value.GetList().size() != 4) {
+    return std::nullopt;
+  }
+  std::vector<float> v;
+  for (const base::Value& item : value.GetList()) {
+    if (!item.is_double() && !item.is_int()) {
+      return std::nullopt;
+    }
+    const double d = item.GetDouble();
+    if (!std::isfinite(d) || std::abs(d) > 1e6) {
+      return std::nullopt;
+    }
+    v.push_back(static_cast<float>(d));
+  }
+  if (!(v[2] > 0) || !(v[3] > 0)) {
+    return std::nullopt;
+  }
+  return gfx::RectF(v[0], v[1], v[2], v[3]);
+}
+
 }  // namespace
+
+// A layer Peek moves or dims (a page behind, a tab pulsing), put back exactly
+// as it was found (transform, opacity, corners) as this goes, unless the layer
+// went first.
+class PeekLayerTouch : public ui::LayerObserver {
+ public:
+  explicit PeekLayerTouch(ui::Layer* layer)
+      : layer_(layer),
+        transform_(layer->transform()),
+        opacity_(layer->opacity()),
+        radii_(layer->rounded_corner_radii()) {
+    layer_->AddObserver(this);
+  }
+  PeekLayerTouch(const PeekLayerTouch&) = delete;
+  PeekLayerTouch& operator=(const PeekLayerTouch&) = delete;
+  ~PeekLayerTouch() override {
+    if (layer_) {
+      layer_->RemoveObserver(this);
+      layer_->SetTransform(transform_);
+      layer_->SetOpacity(opacity_);
+      if (touched_radii_) {
+        layer_->SetRoundedCornerRadius(radii_);
+      }
+    }
+  }
+
+  // Scaled about its middle and faded (from what it was found as, never from
+  // what was set last), its corners rounded as it shrinks.
+  void Set(double scale, double opacity, bool round) {
+    if (!layer_) {
+      return;
+    }
+    const gfx::Size size = layer_->bounds().size();
+    layer_->SetTransform(
+        transform_ * gfx::TransformAboutPivot(
+                         gfx::PointF(size.width() / 2.0f, size.height() / 2.0f),
+                         gfx::Transform::MakeScale(static_cast<float>(scale))));
+    layer_->SetOpacity(opacity_ * static_cast<float>(opacity));
+    // Its corners only once rounded here: never written over otherwise (the
+    // window's own, which may change meanwhile).
+    if (round || touched_radii_) {
+      layer_->SetRoundedCornerRadius(round ? gfx::RoundedCornersF(kCardRadius)
+                                           : radii_);
+      touched_radii_ = round;
+    }
+  }
+
+  // ui::LayerObserver:
+  void LayerDestroyed(ui::Layer* layer) override { layer_ = nullptr; }
+
+ private:
+  raw_ptr<ui::Layer> layer_;
+  const gfx::Transform transform_;
+  const float opacity_;
+  const gfx::RoundedCornersF radii_;
+  bool touched_radii_ = false;
+};
+
+// A Peek's motion (zan_peek_motion_policy.h) stepped on its widget's
+// compositor and handed to `apply` each frame, the pages behind dimmed and
+// shrunk as it goes and put back as it goes away. With no frames to come (no
+// compositor, the compositor going, reduced motion) it lands, or ends, at
+// once: it never leaves the page locked or the pages behind dimmed. Any of its
+// callbacks may destroy it: nothing of it is touched after one that did.
+class PeekMotion : public ui::CompositorAnimationObserver {
+ public:
+  struct Callbacks {
+    base::RepeatingCallback<void(const pm::Frame&)> apply;
+    base::RepeatingClosure landed;    // the card reached its place: once
+    base::RepeatingClosure finished;  // the close ended: once
+  };
+
+  PeekMotion(const pm::Rect& panel,
+             double viewport_h,
+             double room,
+             const std::vector<ui::Layer*>& behind,
+             bool round,
+             Callbacks callbacks)
+      : motion_(panel.w, panel.h, viewport_h, room),
+        panel_(panel),
+        viewport_h_(viewport_h),
+        room_(room),
+        round_(round),
+        callbacks_(std::move(callbacks)) {
+    for (ui::Layer* layer : behind) {
+      behind_.push_back(std::make_unique<PeekLayerTouch>(layer));
+    }
+  }
+  PeekMotion(const PeekMotion&) = delete;
+  PeekMotion& operator=(const PeekMotion&) = delete;
+  ~PeekMotion() override { Stop(); }
+
+  // Asked to open: nothing moves till StartArc(); with reduced motion the
+  // card is in place at once.
+  void BeginOpen(ui::Compositor* compositor, bool reduced) {
+    if (reduced) {
+      motion_.StartArc(-1e6, Final(), /*has_preview=*/false);
+    } else {
+      motion_.BeginOpen(NowMs());
+    }
+    Run(compositor);
+  }
+  void StartArc(ui::Compositor* compositor,
+                const pm::Rect& origin,
+                bool has_preview) {
+    if (motion_.started()) {
+      return;
+    }
+    motion_.StartArc(NowMs(), origin, has_preview);
+    Run(compositor);
+  }
+  // Moves back on `compositor`; false when it cannot (none, or nothing shown
+  // yet): the caller ends the close at once.
+  bool BeginClose(ui::Compositor* compositor) {
+    if (!compositor || !motion_.started() || motion_.closing()) {
+      return false;
+    }
+    motion_.BeginClose(NowMs());
+    base::WeakPtr<PeekMotion> self = weak_factory_.GetWeakPtr();
+    Run(compositor);
+    return self && !finished_;
+  }
+  void Resize(ui::Compositor* compositor,
+              const pm::Rect& panel,
+              double viewport_h) {
+    panel_ = panel;
+    viewport_h_ = viewport_h;
+    motion_.Resize(NowMs(), panel.w, panel.h, viewport_h);
+    Run(compositor);
+  }
+  // Ends any motion now: an opening (even one not started) lands, a close
+  // ends.
+  void Settle() {
+    Stop();
+    if (!motion_.started()) {
+      motion_.StartArc(-1e6, Final(), /*has_preview=*/false);
+    } else {
+      motion_.Resize(NowMs(), panel_.w, panel_.h, viewport_h_);
+    }
+    pm::Frame frame;
+    Step(NowMs(), &frame);
+  }
+  pm::Frame Current() const { return motion_.At(NowMs()); }
+  bool landed() const { return landed_; }
+  bool closing() const { return motion_.closing(); }
+
+  // ui::CompositorAnimationObserver:
+  void OnAnimationStep(base::TimeTicks timestamp) override {
+    pm::Frame frame;
+    if (Step(Ms(timestamp), &frame) && frame.settled) {
+      Stop();
+    }
+  }
+  void OnCompositingShuttingDown(ui::Compositor* compositor) override {
+    Settle();
+  }
+
+ private:
+  static double NowMs() { return Ms(base::TimeTicks::Now()); }
+  pm::Rect Final() const { return pm::FinalCard(panel_.w, panel_.h, room_); }
+
+  // Steps now, then on `compositor` every frame till it settles; with no
+  // compositor, settles at once.
+  void Run(ui::Compositor* compositor) {
+    pm::Frame frame;
+    if (!Step(NowMs(), &frame)) {
+      return;  // destroyed by a callback
+    }
+    if (frame.settled) {
+      Stop();
+      return;
+    }
+    if (!compositor) {
+      Settle();
+      return;
+    }
+    if (compositor_ != compositor) {
+      Stop();
+      compositor_ = compositor;
+      compositor_->AddAnimationObserver(this);
+    }
+  }
+  void Stop() {
+    if (compositor_) {
+      compositor_->RemoveAnimationObserver(this);
+      compositor_ = nullptr;
+    }
+  }
+  // One frame at `now` into `frame`; false when a callback destroyed this.
+  bool Step(double now, pm::Frame* frame) {
+    *frame = motion_.At(now);
+    for (const auto& touch : behind_) {
+      touch->Set(frame->background_scale, frame->background_opacity,
+                 round_ && frame->background_scale < 1);
+    }
+    base::WeakPtr<PeekMotion> self = weak_factory_.GetWeakPtr();
+    callbacks_.apply.Run(*frame);
+    if (!self) {
+      return false;
+    }
+    if (!motion_.closing() && frame->at_rest && !landed_) {
+      landed_ = true;
+      if (frame->settled) {
+        Stop();
+      }
+      callbacks_.landed.Run();
+      if (!self) {
+        return false;
+      }
+    }
+    if (frame->finished && !finished_) {
+      finished_ = true;
+      Stop();
+      callbacks_.finished.Run();
+      if (!self) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  pm::Motion motion_;
+  pm::Rect panel_;
+  double viewport_h_;
+  const double room_;
+  const bool round_;
+  Callbacks callbacks_;
+  std::vector<std::unique_ptr<PeekLayerTouch>> behind_;
+  raw_ptr<ui::Compositor> compositor_ = nullptr;
+  bool landed_ = false;
+  bool finished_ = false;
+  base::WeakPtrFactory<PeekMotion> weak_factory_{this};
+};
 
 // A side button (Close, Open as Tab, Split View): a stock icon button in
 // Zen's colors; Close turns, while confirming, into a red pill reading
@@ -149,6 +517,12 @@ class ZanPeekRailButton : public views::LabelButton {
   }
 
   void SetLook(SkColor fill, SkColor ink, bool confirming, int gap, bool words) {
+    // (every frame of a motion asks: only a change is made)
+    const Look look{fill, ink, confirming, gap, words};
+    if (look_ == look) {
+      return;
+    }
+    look_ = look;
     const SkColor glyph = confirming ? SK_ColorWHITE : ink;
     SetImageModel(STATE_NORMAL, ui::ImageModel::FromVectorIcon(
                                     *icon_, glyph, pm::kRailIconSize));
@@ -163,15 +537,26 @@ class ZanPeekRailButton : public views::LabelButton {
   }
 
  private:
+  struct Look {
+    SkColor fill, ink;
+    bool confirming;
+    int gap;
+    bool words;
+    bool operator==(const Look&) const = default;
+  };
+
   const raw_ref<const gfx::VectorIcon> icon_;
+  std::optional<Look> look_;
 };
 
 BEGIN_METADATA(ZanPeekRailButton)
 END_METADATA
 
-// Veil, card and side buttons, all laid out from one physical layout
+// Card and side buttons, all laid out from one physical layout
 // (pm::LayOutRail): the root is never mirrored, so in RTL too the buttons sit
-// right of the card, where the room for them is kept.
+// right of the card, where the room for them is kept. Nothing here is painted
+// but the buttons: the card (the clicked element's picture, its shadow, the
+// live page) and the pages behind move as compositor layers (PeekMotion).
 class ZanPeekRootView : public views::View,
                         public ui::CompositorAnimationObserver {
   METADATA_HEADER(ZanPeekRootView, views::View)
@@ -179,6 +564,9 @@ class ZanPeekRootView : public views::View,
  public:
   struct Callbacks {
     base::RepeatingClosure close, open_as_tab, split, escape;
+    base::RepeatingClosure landed;  // the card reached its place
+    // The motion back of the close with this generation ended.
+    base::RepeatingCallback<void(uint64_t)> closed;
   };
 
   ZanPeekRootView(std::unique_ptr<views::WebView> web_view, Callbacks callbacks)
@@ -190,9 +578,23 @@ class ZanPeekRootView : public views::View,
     GetViewAccessibility().SetRole(ax::mojom::Role::kDialog);
     SetTitle({});
     card_ = AddChildView(std::make_unique<views::View>());
-    card_->SetBackground(views::CreateRoundedRectBackground(
-        ui::kColorDialogBackground, kCardRadius));
-    web_view_ = card_->AddChildView(std::move(web_view));
+    card_->SetPaintToLayer(ui::LAYER_NOT_DRAWN);
+    card_->layer()->SetOpacity(0);  // nothing shows before the card moves
+    preview_ = card_->AddChildView(std::make_unique<views::ImageView>());
+    preview_->SetPaintToLayer();
+    preview_->layer()->SetFillsBoundsOpaquely(false);
+    preview_->layer()->SetRoundedCornerRadius(
+        gfx::RoundedCornersF(kCardRadius));
+    preview_->layer()->SetMasksToBounds(true);
+    preview_->SetVisible(false);
+    content_ = card_->AddChildView(std::make_unique<views::View>());
+    content_->SetPaintToLayer(ui::LAYER_NOT_DRAWN);
+    // Glance's card shadow (0 3px 8px, 24% black) as a stock shadow box.
+    shadow_ = content_->AddChildView(std::make_unique<ShadowFrameView>(
+        4, ShadowFrameView::ShadowAlpha{0.24, 0.0, 0.40, 0.0}));
+    shadow_->SetShadowCornerRadius(static_cast<int>(kCardRadius));
+    shadow_->SetShadowVisible(true);  // (no shadow is made before)
+    web_view_ = content_->AddChildView(std::move(web_view));
     const std::array<std::u16string_view, 3> names = {
         kCloseTooltip, kOpenAsTabTooltip, kSplitTooltip};
     const std::array<base::RepeatingClosure, 3> presses = {
@@ -202,19 +604,74 @@ class ZanPeekRootView : public views::View,
     for (size_t i = 0; i < buttons_.size(); ++i) {
       buttons_[i] = AddChildView(std::make_unique<ZanPeekRailButton>(
           presses[i], *icons[i], names[i]));
+      // (faded in and out with the card's motion)
+      buttons_[i]->SetPaintToLayer();
+      buttons_[i]->layer()->SetFillsBoundsOpaquely(false);
     }
     AddAccelerator(ui::Accelerator(ui::VKEY_ESCAPE, ui::EF_NONE));
   }
   ZanPeekRootView(const ZanPeekRootView&) = delete;
   ZanPeekRootView& operator=(const ZanPeekRootView&) = delete;
-  ~ZanPeekRootView() override { StopAnimating(); }
+  ~ZanPeekRootView() override {
+    StopAnimating();
+    motion_.reset();
+  }
 
   views::WebView* web_view() { return web_view_; }
+  bool landed() const { return !motion_ || motion_->landed(); }
+  bool can_animate_close() const { return motion_ && !motion_->closing(); }
 
-  // Gives back, at once, whatever of the pages behind this Peek's motion has
-  // changed (nothing yet: no motion moves them), before the next Peek reads
-  // them; called as every close ends, and as the widget goes.
-  void ReleaseLayers() {}
+  // Gives back, at once, everything of the pages behind this Peek's motion
+  // changed, before the next Peek reads them; called as every close ends, and
+  // as the widget goes.
+  void ReleaseLayers() { motion_.reset(); }
+
+  // Peek asked to open (`behind`: the layers of the pages behind; `round`
+  // rounds their corners as they shrink): nothing moves till StartArc().
+  void BeginOpen(const std::vector<ui::Layer*>& behind,
+                 bool round,
+                 int viewport_height,
+                 bool reduced) {
+    viewport_height_ = viewport_height;
+    motion_size_ = size();
+    PeekMotion::Callbacks callbacks;
+    callbacks.apply = base::BindRepeating(&ZanPeekRootView::ApplyFrame,
+                                          base::Unretained(this));
+    callbacks.landed = base::BindRepeating(&ZanPeekRootView::OnMotionLanded,
+                                           base::Unretained(this));
+    callbacks.finished = base::BindRepeating(
+        &ZanPeekRootView::OnMotionFinished, base::Unretained(this));
+    motion_ = std::make_unique<PeekMotion>(Panel(), viewport_height_, room_,
+                                           behind, round, std::move(callbacks));
+    motion_->BeginOpen(Compositor(), reduced);
+  }
+
+  // The card leaves `origin`; `preview` (may be null) is the clicked element.
+  void StartArc(const gfx::RectF& origin, gfx::ImageSkia preview) {
+    if (!motion_) {
+      return;
+    }
+    if (!preview.isNull()) {
+      preview_->SetImage(ui::ImageModel::FromImageSkia(preview));
+    }
+    motion_->StartArc(Compositor(),
+                      {origin.x(), origin.y(), origin.width(), origin.height()},
+                      !preview.isNull());
+  }
+
+  // Moves back for the close with `generation`; false when it cannot (the
+  // caller ends the close at once).
+  bool BeginClose(uint64_t generation) {
+    close_generation_ = generation;
+    return motion_ && motion_->BeginClose(Compositor());
+  }
+
+  // Ends any motion now (an opening lands, a close ends).
+  void Settle() {
+    if (motion_) {
+      motion_->Settle();
+    }
+  }
 
   // The page title names the dialog (Peek has no visible title bar).
   void SetTitle(std::u16string_view title) {
@@ -268,20 +725,32 @@ class ZanPeekRootView : public views::View,
   }
 
   // Lays the side buttons out and gives them their look, from the one layout:
-  // on resize, on every step of the Confirm pill and on a change of theme.
+  // on resize, on every step of the Confirm pill and of the card's motion and
+  // on a change of theme. They ride on the card (moved, not scaled) and fade
+  // with it; hidden, they take no click, focus or accessibility action.
   void SyncRail() {
+    SyncRail(motion_ ? motion_->Current() : AwaitingFrame());
+  }
+  void SyncRail(const pm::Frame& frame) {
     const pm::Pill pill = pm::ConfirmPill(PillProgress(), label_width_);
     const pm::RailLayout layout = CurrentLayout(pill.extra());
     const SkColor accent = Accent();
     const SkColor fill = color_utils::AlphaBlend(
         dark_ ? SkColorSetRGB(0xE2, 0xE2, 0xE2) : SkColorSetRGB(0x1C, 0x1C, 0x1C),
         accent, 0.96f);
+    const gfx::PointF column(layout.column.x, layout.column.y);
+    const gfx::Vector2d ride = gfx::ToRoundedVector2d(
+        CardTransform(frame.card, Final(), gfx::PointF())
+            .MapPoint(column + gfx::Vector2dF(frame.rail_offset_x, 0)) -
+        column);
     for (size_t i = 0; i < buttons_.size(); ++i) {
       const pm::IntRect& b = layout.buttons[i];
-      buttons_[i]->SetBoundsRect(gfx::Rect(b.x, b.y, b.w, b.h));
-      // One the content area is too low for: not drawn, pressed, tabbed to
-      // nor read out.
-      buttons_[i]->SetVisible(static_cast<int>(i) < layout.shown);
+      buttons_[i]->SetBoundsRect(gfx::Rect(b.x, b.y, b.w, b.h) + ride);
+      // One the content area is too low for, or the motion hides: not drawn,
+      // pressed, tabbed to nor read out.
+      buttons_[i]->SetVisible(static_cast<int>(i) < layout.shown &&
+                              frame.rail_input);
+      buttons_[i]->layer()->SetOpacity(static_cast<float>(frame.rail_opacity));
       const bool close = i == 0;
       buttons_[i]->SetLook(fill, accent, close && confirming_,
                            close ? static_cast<int>(std::lround(pill.gap)) : 0,
@@ -293,27 +762,24 @@ class ZanPeekRootView : public views::View,
   void Layout(PassKey) override {
     const gfx::Rect card = CardBounds();
     card_->SetBoundsRect(card);
+    preview_->SetBoundsRect(gfx::Rect(card.size()));
+    preview_->SetImageSize(card.size());
+    content_->SetBoundsRect(gfx::Rect(card.size()));
+    shadow_->SetBoundsRect(gfx::Rect(card.size()));
     web_view_->SetBoundsRect(gfx::Rect(card.size()));
-    SyncRail();
-  }
-
-  void OnPaint(gfx::Canvas* canvas) override {
-    canvas->DrawColor(kVeilColor);
-    // Soft drop shadow under the card; the card paints its own background.
-    cc::PaintFlags shadow;
-    shadow.setAntiAlias(true);
-    shadow.setLooper(gfx::CreateShadowDrawLooper(
-        {gfx::ShadowValue(gfx::Vector2d(0, 12), 48,
-                          SkColorSetA(SK_ColorBLACK, 0x5C)),
-         gfx::ShadowValue(gfx::Vector2d(0, 2), 8,
-                          SkColorSetA(SK_ColorBLACK, 0x2E))}));
-    // Near-transparent fill: only the looper's shadow passes are visible.
-    shadow.setColor(SkColorSetA(SK_ColorBLACK, 0x01));
-    canvas->DrawRoundRect(CardBounds(), kCardRadius, shadow);
+    if (motion_ && size() != motion_size_) {
+      // A motion under way settles at the new size; a later close starts
+      // from the new card.
+      motion_size_ = size();
+      motion_->Resize(Compositor(), Panel(), viewport_height_);
+      return;
+    }
+    ApplyFrame(motion_ ? motion_->Current() : AwaitingFrame());
   }
 
   bool OnMousePressed(const ui::MouseEvent& event) override {
-    // Clicking the veil (anywhere but the card and the buttons) dismisses Peek.
+    // Clicking the backdrop (anywhere but the card and the buttons) dismisses
+    // Peek.
     if (!CardBounds().Contains(event.location())) {
       callbacks_.close.Run();
       return true;
@@ -348,6 +814,33 @@ class ZanPeekRootView : public views::View,
   }
 
  private:
+  pm::Rect Panel() const {
+    return {0, 0, static_cast<double>(width()), static_cast<double>(height())};
+  }
+  pm::Rect Final() const { return pm::FinalCard(width(), height(), room_); }
+  ui::Compositor* Compositor() {
+    return GetWidget() ? GetWidget()->GetCompositor() : nullptr;
+  }
+  // Before any motion (shown, its opening not begun yet), and after it went:
+  // nothing of the card nor its buttons shows or takes input.
+  pm::Frame AwaitingFrame() const {
+    pm::Frame frame;
+    const pm::Rect card = Final();
+    frame.card = {card.x, card.y, 1, 1};
+    return frame;
+  }
+
+  // One frame of the motion on the card, its picture and the side buttons.
+  void ApplyFrame(const pm::Frame& frame) {
+    card_->SetTransform(
+        CardTransform(frame.card, Final(), gfx::PointF(card_->origin())));
+    card_->layer()->SetOpacity(frame.background_active ? 1.0f : 0.0f);
+    content_->layer()->SetOpacity(static_cast<float>(frame.content_opacity));
+    preview_->SetVisible(frame.background_active && !frame.at_rest);
+    SyncRail(frame);
+  }
+  void OnMotionLanded() { callbacks_.landed.Run(); }
+  void OnMotionFinished() { callbacks_.closed.Run(close_generation_); }
   pm::RailLayout CurrentLayout(double close_extra) const {
     return pm::LayOutRail(width(), height(), room_, close_extra);
   }
@@ -409,8 +902,15 @@ class ZanPeekRootView : public views::View,
   // Kept right of the card for the rail and the whole pill, fixed while open.
   const double room_;
   raw_ptr<views::View> card_ = nullptr;
+  raw_ptr<views::ImageView> preview_ = nullptr;
+  raw_ptr<views::View> content_ = nullptr;
+  raw_ptr<ShadowFrameView> shadow_ = nullptr;
   raw_ptr<views::WebView> web_view_ = nullptr;
   std::array<raw_ptr<ZanPeekRailButton>, 3> buttons_{};
+  std::unique_ptr<PeekMotion> motion_;
+  gfx::Size motion_size_;
+  int viewport_height_ = 0;
+  uint64_t close_generation_ = 0;
   bool dark_ = false;
   bool confirming_ = false;
   base::OneShotTimer confirm_timer_;
@@ -424,10 +924,95 @@ class ZanPeekRootView : public views::View,
 BEGIN_METADATA(ZanPeekRootView)
 END_METADATA
 
-// An opening: the page takes no input till it lands.
+// An opening: the page takes no input till it lands; first the clicked
+// element's bounds and a picture of it are collected (the card grows out of
+// it).
 struct ZanPeekWidget::Opening {
   uint64_t generation = 0;
   std::optional<content::WebContents::ScopedIgnoreInputEvents> no_input;
+  int pending = 0;
+  std::optional<gfx::Point> anchor;  // Peek widget coordinates
+  gfx::Rect pane;                    // the page clicked in, same coordinates
+  std::optional<gfx::RectF> element;
+  SkBitmap picture;  // that page, `picture_scale` pixels a DIP
+  float picture_scale = 0;
+};
+
+// After Open as Tab or Split View from its button: the page, now a tab,
+// pulses or drops in (Zen's full-open pulse and split drop) on the browser's
+// compositor, its layer put back as this goes. It stops at once if its page
+// goes or is hidden (another tab shown) or the compositor goes.
+class ZanPeekWidget::Afterglow : public ui::CompositorAnimationObserver,
+                                 public content::WebContentsObserver {
+ public:
+  Afterglow(content::WebContents* page,
+            ui::Layer* layer,
+            ui::Compositor* compositor,
+            bool split,
+            base::OnceClosure done)
+      : content::WebContentsObserver(page),
+        touch_(layer),
+        compositor_(compositor),
+        split_(split),
+        start_(Ms(base::TimeTicks::Now())),
+        done_(std::move(done)) {
+    compositor_->AddAnimationObserver(this);
+    Step(start_);
+  }
+  Afterglow(const Afterglow&) = delete;
+  Afterglow& operator=(const Afterglow&) = delete;
+  ~Afterglow() override { Stop(); }
+
+  // ui::CompositorAnimationObserver:
+  void OnAnimationStep(base::TimeTicks timestamp) override {
+    Step(Ms(timestamp));
+  }
+  void OnCompositingShuttingDown(ui::Compositor* compositor) override {
+    Finish();
+  }
+
+  // content::WebContentsObserver:
+  void WebContentsDestroyed() override { Finish(); }
+  void OnVisibilityChanged(content::Visibility visibility) override {
+    if (visibility == content::Visibility::HIDDEN) {
+      Finish();
+    }
+  }
+
+ private:
+  void Step(double now) {
+    const double t = now - start_;
+    if (split_) {
+      const pm::Drop drop = pm::SplitDrop(t);
+      touch_.Set(drop.scale, drop.opacity, false);
+    } else {
+      touch_.Set(pm::ExpandPulse(t), 1, false);
+    }
+    if (t >= (split_ ? pm::kSplitDropDelayMs + pm::kSplitDropMs
+                     : pm::kExpandPulseMs)) {
+      Finish();
+    }
+  }
+  void Stop() {
+    if (compositor_) {
+      compositor_->RemoveAnimationObserver(this);
+      compositor_ = nullptr;
+    }
+  }
+  // Stops; its owner lets it go (the layer put back) after this call.
+  void Finish() {
+    Stop();
+    if (done_) {
+      base::SequencedTaskRunner::GetCurrentDefault()->PostTask(
+          FROM_HERE, std::move(done_));
+    }
+  }
+
+  PeekLayerTouch touch_;
+  raw_ptr<ui::Compositor> compositor_;
+  const bool split_;
+  const double start_;
+  base::OnceClosure done_;
 };
 
 // A closed Peek's widget and page until the close ends: shown, but silent and
@@ -543,6 +1128,8 @@ ZanPeekWidget::ZanPeekWidget(views::View* anchor_view,
 ZanPeekWidget::~ZanPeekWidget() {
   std::erase(PeekRegistry(), this);
   widget_observations_.RemoveAllObservations();
+  afterglow_deadline_.Stop();
+  afterglow_.reset();
   CancelOpening();
   FinishClosing(closing_generation_, ClosingEnd::kOwnerGone);
   tab_arming_.reset();
@@ -606,26 +1193,32 @@ views::Widget* ZanPeekWidget::GetBrowserWidget() const {
   return widget ? widget->GetTopLevelWidget() : nullptr;
 }
 
+std::vector<content::WebContents*> ZanPeekWidget::GetVisiblePanes() const {
+  std::vector<content::WebContents*> panes;
+  TabStripModel* model = browser_ ? browser_->GetTabStripModel() : nullptr;
+  const int active = model ? model->active_index() : TabStripModel::kNoTab;
+  if (active == TabStripModel::kNoTab) {
+    return panes;
+  }
+  // The whole visible page area, i.e. both panes of a split.
+  const std::optional<split_tabs::SplitTabId> split =
+      model->GetSplitForTab(active);
+  for (int i = 0; i < model->count(); ++i) {
+    if (i != active && (!split || model->GetSplitForTab(i) != split)) {
+      continue;
+    }
+    content::WebContents* wc = model->GetWebContentsAt(i);
+    if (wc && !wc->GetContainerBounds().IsEmpty()) {
+      panes.push_back(wc);
+    }
+  }
+  return panes;
+}
+
 gfx::Rect ZanPeekWidget::GetContentAreaInScreen() const {
   gfx::Rect area;
-  if (TabStripModel* model = browser_ ? browser_->GetTabStripModel() : nullptr) {
-    const int active = model->active_index();
-    if (active != TabStripModel::kNoTab) {
-      // Cover the whole visible page area, i.e. both panes of a split.
-      const std::optional<split_tabs::SplitTabId> split =
-          model->GetSplitForTab(active);
-      for (int i = 0; i < model->count(); ++i) {
-        if (i != active && (!split || model->GetSplitForTab(i) != split)) {
-          continue;
-        }
-        if (content::WebContents* wc = model->GetWebContentsAt(i)) {
-          const gfx::Rect bounds = wc->GetContainerBounds();
-          if (!bounds.IsEmpty()) {
-            area.Union(bounds);
-          }
-        }
-      }
-    }
+  for (content::WebContents* pane : GetVisiblePanes()) {
+    area.Union(pane->GetContainerBounds());
   }
   if (!area.IsEmpty()) {
     return area;
@@ -651,7 +1244,8 @@ bool ZanPeekWidget::Open(const GURL& url) {
 
 bool ZanPeekWidget::Open(const GURL& url,
                          const content::Referrer& referrer,
-                         const std::optional<url::Origin>& initiator_origin) {
+                         const std::optional<url::Origin>& initiator_origin,
+                         std::optional<gfx::Point> anchor_in_screen) {
   if (!IsAllowedUrl(url) || !browser_) {
     return false;
   }
@@ -661,9 +1255,8 @@ bool ZanPeekWidget::Open(const GURL& url,
     return false;
   }
 
-  // A close still under way ends before a Peek opens (its layers back first).
-  FinishClosing(closing_generation_);
   const bool shown = widget_ != nullptr;
+  EndMotionsBeforeOpen(shown);
   if (!contents_) {
     contents_ = content::WebContents::Create(
         content::WebContents::CreateParams(profile));
@@ -698,34 +1291,200 @@ bool ZanPeekWidget::Open(const GURL& url,
   if (!widget_ || !contents_) {
     return false;  // the load closed Peek, or took its page, re-entrantly
   }
-  DidOpen(shown);
+  DidOpen(shown, anchor_in_screen);
   return true;
 }
 
-void ZanPeekWidget::DidOpen(bool was_shown) {
+void ZanPeekWidget::EndMotionsBeforeOpen(bool shown) {
+  // A close still under way ends before a Peek opens, and (for a Peek shown
+  // anew) a tab still pulsing stops: their layers are back as they were
+  // before this one reads them.
+  FinishClosing(closing_generation_);
+  if (!shown) {
+    ++afterglow_generation_;
+    afterglow_deadline_.Stop();
+    afterglow_.reset();
+  }
+}
+
+void ZanPeekWidget::DidOpen(bool was_shown,
+                            std::optional<gfx::Point> anchor_in_screen) {
   ++open_generation_;
   ShowAndFocus();
   if (!widget_ || !contents_) {
     return;  // closed, or its page taken, re-entrantly: nothing to open
   }
   if (!was_shown) {
-    BeginOpening();
+    BeginOpening(anchor_in_screen);
   }
   NotifyStateChanged();
 }
 
-void ZanPeekWidget::BeginOpening() {
+void ZanPeekWidget::BeginOpening(
+    std::optional<gfx::Point> anchor_in_screen) {
   const uint64_t generation = ++landing_generation_;
   opening_ = std::make_unique<Opening>();
   opening_->generation = generation;
   if (contents_) {
     opening_->no_input.emplace(contents_->IgnoreInputEvents(std::nullopt));
   }
+  auto weak = weak_factory_.GetWeakPtr();
+  // However the motion goes (no frame ever drawn), it lands by then.
   landing_deadline_.Start(
       FROM_HERE, kMotionDeadline,
-      base::BindOnce(&ZanPeekWidget::OnLanded, weak_factory_.GetWeakPtr(),
-                     generation));
-  // Nothing moves yet: it lands at once.
+      base::BindOnce(&ZanPeekWidget::OnLandingDeadline, weak, generation));
+  // The pages behind dim and shrink live, as compositor layers.
+  views::Widget* browser_widget = GetBrowserWidget();
+  const std::vector<content::WebContents*> panes = GetVisiblePanes();
+  std::vector<ui::Layer*> behind;
+  for (content::WebContents* pane : panes) {
+    if (ui::Layer* layer = PageLayer(
+            browser_widget ? FindWebView(browser_widget->GetRootView(), pane)
+                           : nullptr)) {
+      behind.push_back(layer);
+    }
+  }
+  const bool reduced = gfx::Animation::PrefersReducedMotion();
+  root_view_->BeginOpen(
+      behind, /*round=*/!BUILDFLAG(IS_MAC),
+      browser_widget ? browser_widget->GetClientAreaBoundsInScreen().height()
+                     : 0,
+      reduced);
+  // Landed already (reduced motion, no compositor): nothing to collect.
+  if (opening_ && opening_->generation == generation && widget_) {
+    CollectOrigin(generation, anchor_in_screen, panes);
+  }
+}
+
+void ZanPeekWidget::CollectOrigin(
+    uint64_t generation,
+    std::optional<gfx::Point> anchor_in_screen,
+    const std::vector<content::WebContents*>& panes) {
+  // Find the clicked element (the card grows out of it) and take a picture of
+  // its page before the card moves.
+  auto weak = weak_factory_.GetWeakPtr();
+  const gfx::Vector2d origin =
+      widget_->GetWindowBoundsInScreen().OffsetFromOrigin();
+  if (anchor_in_screen) {
+    opening_->anchor = *anchor_in_screen - origin;
+  }
+  for (content::WebContents* pane : panes) {
+    content::RenderWidgetHostView* view = pane->GetRenderWidgetHostView();
+    const gfx::Rect bounds = view ? view->GetViewBounds() : gfx::Rect();
+    content::RenderFrameHost* frame_host = pane->GetPrimaryMainFrame();
+    if (!anchor_in_screen || !bounds.Contains(*anchor_in_screen) ||
+        !frame_host->IsRenderFrameLive()) {
+      continue;
+    }
+    opening_->pane = bounds - origin;
+    const display::Screen* screen = display::Screen::Get();
+    float dsf = screen ? screen->GetDisplayNearestView(pane->GetNativeView())
+                             .device_scale_factor()
+                       : 1.0f;
+    dsf = std::isfinite(dsf) && dsf > 0 ? dsf : 1.0f;
+    opening_->pending = 2;
+    frame_host->ExecuteJavaScriptInIsolatedWorld(
+        ElementRectScript(*anchor_in_screen - bounds.OffsetFromOrigin(), dsf),
+        base::BindOnce(
+            [](base::WeakPtr<ZanPeekWidget> self, uint64_t gen,
+               base::Value value) {
+              if (self) {
+                self->OnElementFound(gen, RectFromScript(value));
+              }
+            },
+            weak, generation),
+        ISOLATED_WORLD_ID_CHROME_INTERNAL);
+    view->CopyFromSurface(
+        gfx::Rect(), gfx::Size(), kSnapshotTimeout,
+        base::BindPostTaskToCurrentDefault(base::BindOnce(
+            [](base::WeakPtr<ZanPeekWidget> self, uint64_t gen, int dip_width,
+               const content::CopyFromSurfaceResult& result) {
+              if (self) {
+                auto [picture, scale] = BitmapFromCopy(result, dip_width);
+                self->OnPaneCaptured(gen, std::move(picture), scale);
+              }
+            },
+            weak, generation, bounds.width())));
+    break;
+  }
+  if (opening_ && opening_->generation == generation &&
+      opening_->pending > 0) {
+    opening_deadline_.Start(
+        FROM_HERE, kSnapshotTimeout,
+        base::BindOnce(&ZanPeekWidget::StartOpeningArc, weak, generation));
+  } else {
+    StartOpeningArc(generation);
+  }
+}
+
+void ZanPeekWidget::OnPaneCaptured(uint64_t generation,
+                                   SkBitmap picture,
+                                   float scale) {
+  if (!opening_ || opening_->generation != generation ||
+      opening_->pending <= 0) {
+    return;
+  }
+  opening_->picture = std::move(picture);
+  opening_->picture_scale = scale;
+  if (--opening_->pending == 0) {
+    StartOpeningArc(generation);
+  }
+}
+
+void ZanPeekWidget::OnElementFound(uint64_t generation,
+                                   std::optional<gfx::RectF> rect_in_pane) {
+  if (!opening_ || opening_->generation != generation ||
+      opening_->pending <= 0) {
+    return;
+  }
+  if (rect_in_pane) {
+    rect_in_pane->Offset(opening_->pane.x(), opening_->pane.y());
+    opening_->element = rect_in_pane;
+  }
+  if (--opening_->pending == 0) {
+    StartOpeningArc(generation);
+  }
+}
+
+void ZanPeekWidget::StartOpeningArc(uint64_t generation) {
+  if (!opening_ || opening_->generation != generation || !root_view_) {
+    return;
+  }
+  opening_deadline_.Stop();
+  opening_->pending = 0;
+  // From the element (its picture under the page as it fades in), else from
+  // the point, else from the middle.
+  gfx::RectF origin(root_view_->width() / 2.0f, root_view_->height() / 2.0f,
+                    0, 0);
+  if (opening_->anchor) {
+    origin = gfx::RectF(gfx::PointF(*opening_->anchor), gfx::SizeF());
+  }
+  gfx::ImageSkia preview;
+  if (opening_->element) {
+    // Only what of it is in the page clicked in (a page's script may say
+    // anything): none, and the card grows out of the point.
+    gfx::RectF element = *opening_->element;
+    element.Intersect(gfx::RectF(opening_->pane));
+    if (!element.IsEmpty()) {
+      origin = element;
+      gfx::Rect src = gfx::ToEnclosingRect(element);
+      src.Offset(-opening_->pane.x(), -opening_->pane.y());
+      src.Intersect(gfx::Rect(opening_->pane.size()));
+      preview = CopySubset(opening_->picture, opening_->picture_scale, src);
+    }
+  }
+  opening_->picture.reset();  // the whole page's pixels go now
+  root_view_->StartArc(origin, std::move(preview));
+}
+
+void ZanPeekWidget::OnLandingDeadline(uint64_t generation) {
+  if (!opening_ || opening_->generation != generation) {
+    return;
+  }
+  // No frame ever drew the card's way in: it lands now.
+  if (root_view_) {
+    root_view_->Settle();
+  }
   OnLanded(generation);
 }
 
@@ -734,10 +1493,16 @@ void ZanPeekWidget::OnLanded(uint64_t generation) {
     return;
   }
   CancelOpening();
+  // The page takes input again, and the focus (which it ignored meanwhile).
+  if (web_view_ && contents_) {
+    web_view_->RequestFocus();
+    contents_->Focus();
+  }
 }
 
 void ZanPeekWidget::CancelOpening() {
   landing_deadline_.Stop();
+  opening_deadline_.Stop();
   opening_.reset();
 }
 
@@ -780,18 +1545,36 @@ bool ZanPeekWidget::EnsureWidget() {
   callbacks.open_as_tab = base::BindRepeating(
       [](base::WeakPtr<ZanPeekWidget> self) {
         if (self) {
-          self->PromoteToTab();
+          self->PromoteFromButton(/*split=*/false);
         }
       },
       weak);
   callbacks.split = base::BindRepeating(
       [](base::WeakPtr<ZanPeekWidget> self) {
         if (self) {
-          self->PromoteToSplit();
+          self->PromoteFromButton(/*split=*/true);
         }
       },
       weak);
   callbacks.escape = base::BindRepeating(&ZanPeekWidget::OnEscape, weak);
+  callbacks.landed = base::BindRepeating(
+      [](base::WeakPtr<ZanPeekWidget> self) {
+        if (self && self->opening_) {
+          self->OnLanded(self->opening_->generation);
+        }
+      },
+      weak);
+  // Carries the generation of the close that ended (a late one never ends the
+  // next), and ends it after the frame that ended it (that frame's motion
+  // goes with it).
+  callbacks.closed = base::BindRepeating(
+      [](base::WeakPtr<ZanPeekWidget> self, uint64_t generation) {
+        base::SequencedTaskRunner::GetCurrentDefault()->PostTask(
+            FROM_HERE,
+            base::BindOnce(&ZanPeekWidget::FinishClosing, self, generation,
+                           ClosingEnd::kHide));
+      },
+      weak);
   auto root =
       std::make_unique<ZanPeekRootView>(std::move(web_view), std::move(callbacks));
   root_view_ = root.get();
@@ -896,10 +1679,10 @@ std::unique_ptr<content::WebContents> ZanPeekWidget::TakeContents(
 }
 
 bool ZanPeekWidget::Close() {
-  return CloseInternal(/*torn_down=*/false);
+  return CloseInternal(CloseKind::kMoving);
 }
 
-bool ZanPeekWidget::CloseInternal(bool torn_down) {
+bool ZanPeekWidget::CloseInternal(CloseKind kind) {
   if (!widget_ && !contents_) {
     return false;
   }
@@ -951,11 +1734,22 @@ bool ZanPeekWidget::CloseInternal(bool torn_down) {
       FROM_HERE, kMotionDeadline,
       base::BindOnce(&ZanPeekWidget::FinishClosing, weak_factory_.GetWeakPtr(),
                      closing_generation, ClosingEnd::kHide));
-  // Nothing moves yet: every close ends here, at once. One torn down
-  // natively always will (it never moves), its widget not hidden while it is
-  // being destroyed.
-  FinishClosing(closing_generation,
-                torn_down ? ClosingEnd::kTornDown : ClosingEnd::kHide);
+  // The card moves back only with a page it still holds, on a live, shown
+  // widget with a compositor, motion allowed; else (and when it cannot start)
+  // the close ends here, at once. One torn down natively never moves, its
+  // widget not hidden while it is being destroyed.
+  Closing* const c = closing_.get();
+  const bool moves =
+      kind == CloseKind::kMoving && c->contents && c->widget &&
+      !c->widget->IsClosed() && c->widget->IsVisible() && c->root &&
+      c->root->can_animate_close() &&
+      !gfx::Animation::PrefersReducedMotion() &&
+      c->widget->GetCompositor() && c->root->BeginClose(closing_generation);
+  if (!moves) {
+    FinishClosing(closing_generation, kind == CloseKind::kTornDown
+                                          ? ClosingEnd::kTornDown
+                                          : ClosingEnd::kHide);
+  }
   NotifyStateChanged();
   return true;
 }
@@ -1009,6 +1803,54 @@ void ZanPeekWidget::DeletePending() {
   widgets.clear();
   std::vector<std::unique_ptr<content::WebContents>> contents;
   contents.swap(pending_contents_);
+}
+
+void ZanPeekWidget::PromoteFromButton(bool split) {
+  base::WeakPtr<content::WebContents> page =
+      contents_ ? contents_->GetWeakPtr() : nullptr;
+  const bool done = split ? PromoteToSplit() == PromoteResult::kOk
+                          : PromoteToTab(/*activate=*/true);
+  if (!done || !page || gfx::Animation::PrefersReducedMotion()) {
+    return;
+  }
+  // The tab lays its page out after this; then it pulses or drops in, unless
+  // a newer Peek or promotion came first.
+  afterglow_deadline_.Stop();
+  afterglow_.reset();
+  base::SequencedTaskRunner::GetCurrentDefault()->PostTask(
+      FROM_HERE, base::BindOnce(&ZanPeekWidget::StartAfterglow,
+                                weak_factory_.GetWeakPtr(), std::move(page),
+                                split, ++afterglow_generation_));
+}
+
+void ZanPeekWidget::StartAfterglow(base::WeakPtr<content::WebContents> page,
+                                   bool split,
+                                   uint64_t generation) {
+  views::Widget* browser_widget = GetBrowserWidget();
+  if (generation != afterglow_generation_ || !page || !browser_widget ||
+      browser_widget->IsClosed() || !browser_widget->GetCompositor()) {
+    return;
+  }
+  ui::Layer* layer =
+      PageLayer(FindWebView(browser_widget->GetRootView(), page.get()));
+  if (!layer) {
+    return;
+  }
+  auto done = base::BindRepeating(&ZanPeekWidget::OnAfterglowDone,
+                                  weak_factory_.GetWeakPtr(), generation);
+  afterglow_ = std::make_unique<Afterglow>(page.get(), layer,
+                                           browser_widget->GetCompositor(),
+                                           split, base::OnceClosure(done));
+  // Without frames (a hidden window) it ends anyway: no page left see-through.
+  afterglow_deadline_.Start(FROM_HERE, kMotionDeadline,
+                            base::OnceClosure(done));
+}
+
+void ZanPeekWidget::OnAfterglowDone(uint64_t generation) {
+  if (generation == afterglow_generation_) {
+    afterglow_deadline_.Stop();
+    afterglow_.reset();
+  }
 }
 
 bool ZanPeekWidget::PromoteToTab(bool activate) {
@@ -1404,9 +2246,14 @@ void ZanPeekWidget::OnWidgetDestroying(views::Widget* widget) {
   if (widget == widget_.get()) {
     // The Peek window closed natively: Peek ends at once, never hidden nor
     // moved while its widget is destroyed.
-    CloseInternal(/*torn_down=*/true);
+    CloseInternal(CloseKind::kTornDown);
   } else if (widget == browser_widget_) {
-    Close();  // the browser window is closing: Peek goes with it
+    // The browser window is closing, its compositor with it: Peek goes at
+    // once, nothing moving on it any more.
+    ++afterglow_generation_;
+    afterglow_deadline_.Stop();
+    afterglow_.reset();
+    CloseInternal(CloseKind::kAtOnce);
   }
 }
 

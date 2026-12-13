@@ -77,7 +77,7 @@ test("Peek entry points: link context menu item and Alt+click download claim (#3
   const entry = overlay("zan_peek_entry_points.h");
   for (const [source, decls] of [[menu, [
     "bool ShouldOfferPeekForLink(content::WebContents* source, const GURL& link_url);",
-    "bool OpenLinkInPeek(content::WebContents* source, const GURL& url, const content::Referrer& referrer, const std::optional<url::Origin>& initiator_origin);",
+    "bool OpenLinkInPeek(content::WebContents* source, const GURL& url, const content::Referrer& referrer, const std::optional<url::Origin>& initiator_origin, const gfx::Point& anchor_in_source);",
   ]], [download, [
     "void ClaimDownloadForPeek(const download::DownloadUrlParameters& params);",
     "bool TakeDownloadForPeek(content::WebContents* web_contents, const GURL& url);",
@@ -94,7 +94,8 @@ test("Peek entry points: link context menu item and Alt+click download claim (#3
   assert.match(menu, /if \(id == zan::kZanOpenLinkInPeekCommandId\) \{\n    return navigation_allowed && IsOpenLinkAllowedByDlp\(params_\.link_url\) &&/);
   const exec = after(menu, "void RenderViewContextMenu::ExecuteCommand(int id, int event_flags) {");
   inOrder(exec, "zan::OpenLinkInPeek(", "RenderViewContextMenuBase::ExecuteCommand(");
-  assert.match(exec, /CreateReferrer\(params_\.link_url, params_\),\n\s+params_\.frame_origin\);/);
+  // the link's own position (where the menu was asked for), never the pointer once the menu closed
+  assert.match(exec, /CreateReferrer\(params_\.link_url, params_\),\n\s+params_\.frame_origin, gfx::Point\(params_\.x, params_\.y\)\);/);
   const shown = after(menu, "void RenderViewContextMenu::RecordShownItem(int id, bool is_submenu) {");
   inOrder(shown, "kZanOpenLinkInPeekCommandId", "if (is_submenu)");
   // claim at the end of SanitizeDownloadParameters (after the SafeSearch URL rewrite), deny at the top of

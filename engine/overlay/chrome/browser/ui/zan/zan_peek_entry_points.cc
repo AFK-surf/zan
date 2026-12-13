@@ -17,6 +17,7 @@
 #include "components/download/public/common/download_url_parameters.h"
 #include "components/tabs/public/tab_interface.h"
 #include "content/public/browser/render_frame_host.h"
+#include "content/public/browser/render_widget_host_view.h"
 #include "content/public/browser/web_contents.h"
 #include "content/public/browser/web_contents_observer.h"
 #include "content/public/browser/web_contents_user_data.h"
@@ -28,6 +29,8 @@
 #include "third_party/blink/public/common/input/web_keyboard_event.h"
 #include "third_party/blink/public/common/input/web_mouse_event.h"
 #include "ui/events/keycodes/keyboard_codes.h"
+#include "ui/gfx/geometry/point.h"
+#include "ui/gfx/geometry/point_conversions.h"
 #include "url/gurl.h"
 #include "url/origin.h"
 
@@ -140,6 +143,8 @@ struct PendingPeek {
   PeekClaimKind kind = PeekClaimKind::kNone;
   // PeekIntentTracker generation a kPeek claim is bound to.
   uint64_t token = 0;
+  // Where the arming Alt+press was, in screen DIP (none for Alt+Return).
+  std::optional<gfx::Point> anchor_in_screen;
 };
 
 // Per-source (tab or Peek page) record of the last trusted Alt-only
@@ -192,8 +197,18 @@ class PeekLinkArm : public content::WebContentsObserver,
     if (alt_arming ||
         event.GetType() == blink::WebInputEvent::Type::kMouseDown) {
       tracker_.OnInput(ToUs(event.TimeStamp()), alt_arming);
+      // The press itself, not the pointer when Peek opens (Blink follows an
+      // Alt+click link 500 ms later): Peek grows out of where it was.
+      arm_point_.reset();
+      if (alt_arming &&
+          event.GetType() == blink::WebInputEvent::Type::kMouseDown) {
+        arm_point_ = gfx::ToRoundedPoint(
+            static_cast<const blink::WebMouseEvent&>(event).PositionInScreen());
+      }
     }
   }
+
+  const std::optional<gfx::Point>& arm_point() const { return arm_point_; }
 
   // A new primary document: an intent from the previous one is stale.
   void PrimaryPageChanged(content::Page& page) override { Invalidate(); }
@@ -206,6 +221,7 @@ class PeekLinkArm : public content::WebContentsObserver,
         content::WebContentsUserData<PeekLinkArm>(*contents) {}
 
   PeekIntentTracker tracker_;
+  std::optional<gfx::Point> arm_point_;
   std::optional<PendingPeek> claim_;
   base::WeakPtrFactory<PeekLinkArm> weak_factory_{this};
 
@@ -223,7 +239,8 @@ void OpenPendingPeek(base::WeakPtr<PeekLinkArm> arm,
                       IsSourceActive(arm->web_contents(), peek.get()))) {
     return;
   }
-  peek->Open(pending.url, pending.referrer, pending.initiator_origin);
+  peek->Open(pending.url, pending.referrer, pending.initiator_origin,
+             pending.anchor_in_screen);
 }
 
 }  // namespace
@@ -237,12 +254,21 @@ bool ShouldOfferPeekForLink(content::WebContents* source,
 bool OpenLinkInPeek(content::WebContents* source,
                     const GURL& url,
                     const content::Referrer& referrer,
-                    const std::optional<url::Origin>& initiator_origin) {
+                    const std::optional<url::Origin>& initiator_origin,
+                    const gfx::Point& anchor_in_source) {
   if (!IsShellEnabled()) {
     return false;
   }
   ZanPeekWidget* peek = PeekForSource(source);
-  return peek && peek->Open(url, referrer, initiator_origin);
+  if (!peek) {
+    return false;
+  }
+  std::optional<gfx::Point> anchor;
+  if (content::RenderWidgetHostView* view =
+          source ? source->GetRenderWidgetHostView() : nullptr) {
+    anchor = view->GetViewBounds().origin() + anchor_in_source.OffsetFromOrigin();
+  }
+  return peek->Open(url, referrer, initiator_origin, anchor);
 }
 
 void ClaimDownloadForPeek(const download::DownloadUrlParameters& params) {
@@ -289,6 +315,7 @@ void ClaimDownloadForPeek(const download::DownloadUrlParameters& params) {
       .initiator_origin = params.initiator(),
       .kind = claim.kind,
       .token = claim.token,
+      .anchor_in_screen = arm->arm_point(),
   });
 }
 

@@ -17,6 +17,10 @@ namespace download {
 class DownloadUrlParameters;
 }  // namespace download
 
+namespace gfx {
+class Point;
+}  // namespace gfx
+
 namespace url {
 class Origin;
 }  // namespace url
@@ -37,11 +41,13 @@ bool ShouldOfferPeekForLink(content::WebContents* source, const GURL& link_url);
 
 // Opens `url` in the Peek of `source`'s window, or re-navigates the Peek that
 // shows `source`. `referrer` / `initiator_origin` describe the page the link
-// came from.
+// came from; `anchor_in_source` is where the link was (the context menu's
+// point, relative to `source`'s view), which Peek grows out of.
 bool OpenLinkInPeek(content::WebContents* source,
                     const GURL& url,
                     const content::Referrer& referrer,
-                    const std::optional<url::Origin>& initiator_origin);
+                    const std::optional<url::Origin>& initiator_origin,
+                    const gfx::Point& anchor_in_source);
 
 // Alt/Option+click on a link reaches the browser as a renderer download
 // (Blink's DOWNLOAD navigation policy). Called from
