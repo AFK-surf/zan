@@ -6,6 +6,24 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.4.13] - 2026-12-13
+
+### Added
+- **Sidebar Now Playing mini-player (#436)**: Compact background audio card above the sidebar footer showing which background tab and Space are playing, with inline mute/unmute, jump-to-tab, and multi-tab stepping; hides automatically with zero height when silent or viewing the active/Split View tab.
+- **Expanding address bar popover (#431)**: Clicking the sidebar URL capsule opens a wider expanding address popover over the page edge for easier reading and editing of long URLs.
+- **Windows per-machine `.zdelta` incremental updates (#438)**: Added `zdelta-v1` delta patching for per-machine Program Files installs on Windows (`0.4.12 → 0.4.13` downloads `15.7 MB` instead of `216 MB`, `-92.7%`).
+
+### Performance
+- **Windows 0-VBlank atomic popup reveal (#440)**: Upgraded Invar to `e24d441b` and wired `mb_embed_clear_visual` + `mb_embed_present_now_ex(..., NO_DWM_FLUSH)` across overlays, webpage context menus, and hover flyouts — eliminating `DwmFlush()` stalls (`-100%`) and cutting warm Command Bar/Omnibox open latency by `40–49%` on RTX 5080 240Hz.
+- **Warm webpage context menu & Omnibox delta sync (#432, #435)**: Added Level-0 warm pooling and pre-estimated bounds for webpage right-click menus (`-32.5%` warm e2e, zero re-attach), kept Omnibox (`Ctrl/Cmd+L`) on delta sync instead of 15 KB full snapshots, and extended warm overlay idle reclaim from 30s to 120s (`-57%` 30s reopen).
+
+### Fixed
+- **Settings & popover polish (#437, #439)**: Fixed unintended pointer/hand cursor over blank areas and scrims in Settings, Site Controls, and sidebar context menus; kept Settings open on outside scrim clicks (close via `×` or `Esc`).
+- **Windows session recovery test reliability (#434)**: Waited for encrypted session journal flush before crash-recovery test kills.
+
+### Engine
+- Rebuilt `darwin-arm64` and `win32-x64` hosts on Chromium `160.0.8195.19` (`71034213`) with Pion `075b10fa` and Invar `e24d441b`, with `0.4.12 → 0.4.13` `.zdelta` patches (`8.9 MB` macOS / `15.7 MB` Windows).
+
 ## [0.4.12] - 2026-12-13
 
 ### Added
