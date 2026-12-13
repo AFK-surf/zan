@@ -3784,7 +3784,7 @@ void ZanInvarSidebar::HandleInvokeJson(uint64_t req_id,
         Reply(reply_surface_id, req_id, false, base::Value("invalid_url"));
         return;
       }
-      content::WebContents* created_wc = chrome::AddTabAt(
+      content::WebContents* created_wc = chrome::AddAndReturnTabAt(
           active_browser, target, model->IndexOfFirstNonPinnedTab(),
           /*foreground=*/true);
       if (!alive()) {
@@ -3883,7 +3883,7 @@ void ZanInvarSidebar::HandleInvokeJson(uint64_t req_id,
           Reply(reply_surface_id, req_id, false, base::Value("invalid_url"));
           return;
         }
-        content::WebContents* created_wc = chrome::AddTabAt(
+        content::WebContents* created_wc = chrome::AddAndReturnTabAt(
             active_browser, target, model->IndexOfFirstNonPinnedTab(),
             /*foreground=*/false);
         if (!alive()) {
