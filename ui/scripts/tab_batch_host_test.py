@@ -41,19 +41,11 @@ Evidence tier: Mock host (production code over a fake TabStripModel).
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import argparse
-import os
-import platform
-import subprocess
 import sys
 
-ROOT = Path(__file__).resolve().parents[2]
-SIDEBAR_CC = (ROOT / "engine/overlay/chrome/browser/ui/zan/zan_invar_sidebar.cc").read_text(encoding="utf-8")
+from cpp_host_harness import ZAN_DIR, compile_and_run, extract_slice as take
 
-
-def take(src: str, start: str, end: str) -> str:
-    i = src.index(start)
-    j = src.index(end, i)
-    return src[i:j]
+SIDEBAR_CC = (ZAN_DIR / "zan_invar_sidebar.cc").read_text(encoding="utf-8")
 
 
 PUSH = take(SIDEBAR_CC, "void ZanInvarSidebar::PushSnapshot()", "std::string ZanInvarSidebar::GetFaviconScopeKey")
@@ -834,20 +826,18 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--sizes", default="30", help="batch sizes to count, e.g. 30,120,800")
     args = parser.parse_args()
-    cxx = os.environ.get("CXX", "clang++")
-    is_unix = platform.system() in ("Darwin", "Linux")
     sizes = [s for s in args.sizes.split(",") if s]
     with TemporaryDirectory() as td:
-        src = Path(td) / "tab_batch_host.cc"
-        src.write_text(HARNESS, encoding="utf-8")
+        tmp = Path(td)
         for win in (0, 1):
-            exe = Path(td) / f"tab_batch_host_{win}"
-            cmd = [cxx, "-std=c++20", "-Wall", "-Wextra", "-Werror", f"-I{ROOT / 'engine/overlay'}", "-O1",
-                   f"-DZAN_TEST_IS_WIN={win}"]
-            if is_unix:
-                cmd += ["-fsanitize=address,undefined", "-fno-omit-frame-pointer"]
-            subprocess.run(cmd + [str(src), "-o", str(exe)], check=True)
-            subprocess.run([str(exe), *sizes], check=True)
+            compile_and_run(
+                HARNESS,
+                f"tab_batch_host_{win}",
+                tmp_dir=tmp,
+                extra_flags=["-O1"],
+                defines=[f"ZAN_TEST_IS_WIN={win}"],
+                args=sizes,
+            )
     return 0
 
 

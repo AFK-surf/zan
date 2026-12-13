@@ -6,20 +6,15 @@ on release and Enter on press, a key's auto-repeat, views' own synthesized
 click, View::HandleAccessibleAction's press and release), with ASan/UBSan
 (Mock host): a press acts once, only on what showed all along."""
 
-import os
-import subprocess
 import sys
-import tempfile
-from pathlib import Path
 
-ROOT = Path(__file__).resolve().parents[2]
-SRC = (ROOT / "engine/overlay/chrome/browser/ui/zan/zan_peek_widget.cc").read_text(encoding="utf-8")
+from cpp_host_harness import ZAN_DIR, compile_and_run, extract_slice
+
+SRC = (ZAN_DIR / "zan_peek_widget.cc").read_text(encoding="utf-8")
 
 
 def take(start: str, end: str = "\n}\n") -> str:
-    i = SRC.index(start)
-    j = SRC.index(end, i) + len(end)
-    return SRC[i:j]
+    return extract_slice(SRC, start, end, include_end=True)
 
 
 PRELUDE = r'''
@@ -367,15 +362,17 @@ def main() -> int:
             + take("class PeekRailHost {", "\n};\n")
             + take("class ZanPeekRailButton : public views::LabelButton {", "\n};\n")
             + MAIN)
-    cxx = os.environ.get("CXX", "clang++")
-    flags = ["-std=c++20", "-Wall", "-Wextra", "-Werror", "-Wno-unused-parameter", "-Wno-unused-function",
-             "-Wno-unused-const-variable", "-Wno-main"]
-    if sys.platform in ("darwin", "linux"):
-        flags += ["-fsanitize=address,undefined", "-fno-omit-frame-pointer"]
-    with tempfile.TemporaryDirectory() as tmp:
-        mocks = Path(tmp) / "mocks" / "base" / "memory"
-        mocks.mkdir(parents=True)
-        (mocks / "weak_ptr.h").write_text(r'''#pragma once
+    compile_and_run(
+        code,
+        "peek_rail_button_test",
+        extra_flags=[
+            "-Wno-unused-parameter",
+            "-Wno-unused-function",
+            "-Wno-unused-const-variable",
+            "-Wno-main",
+        ],
+        mock_headers={
+            "base/memory/weak_ptr.h": r'''#pragma once
 #include <memory>
 namespace base {
 template <class T> struct WeakPtr {
@@ -392,13 +389,9 @@ template <class T> struct WeakPtrFactory {
   WeakPtr<T> GetWeakPtr() { return {alive, t}; }
 };
 }  // namespace base
-''', encoding="utf-8")
-        src = Path(tmp) / "peek_rail_button_test.cc"
-        src.write_text(code, encoding="utf-8")
-        out = Path(tmp) / ("peek_rail_button_test.exe" if sys.platform == "win32" else "peek_rail_button_test")
-        subprocess.run([cxx, *flags, f"-I{Path(tmp) / 'mocks'}", f"-I{ROOT / 'engine/overlay'}", str(src),
-                        "-o", str(out)], check=True)
-        subprocess.run([str(out)], check=True)
+''',
+        },
+    )
     return 0
 
 

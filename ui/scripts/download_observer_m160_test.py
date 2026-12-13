@@ -7,15 +7,9 @@ against exact Chromium M160 observer & DownloadItem virtual signatures
 `-std=c++20 -Wall -Wextra -Werror` (and ASan/UBSan on macOS/Linux).
 """
 
-from pathlib import Path
-from tempfile import TemporaryDirectory
-import os
-import platform
-import subprocess
 import sys
 
-ROOT = Path(__file__).resolve().parents[2]
-ZAN_DIR = ROOT / "engine/overlay/chrome/browser/ui/zan"
+from cpp_host_harness import ZAN_DIR, compile_and_run
 
 STUBS = {
     "base/files/file_path.h": r"""
@@ -609,37 +603,13 @@ int main() {
 
 
 def main() -> int:
-    cxx = os.environ.get("CXX", "clang++")
-    is_unix = platform.system() in ("Darwin", "Linux")
-    with TemporaryDirectory() as tmp:
-        tmp_path = Path(tmp)
-        for rel, content in STUBS.items():
-            p = tmp_path / rel
-            p.parent.mkdir(parents=True, exist_ok=True)
-            p.write_text(content, encoding="utf-8")
-        harness = tmp_path / "harness.cc"
-        harness.write_text(HARNESS, encoding="utf-8")
-        exe = tmp_path / ("download_observer_m160" + (".exe" if not is_unix else ""))
-        cmd = [
-            cxx,
-            "-std=c++20",
-            "-Wall",
-            "-Wextra",
-            "-Werror",
-            "-O2",
-        ]
-        if is_unix:
-            cmd += ["-fsanitize=address,undefined", "-fno-omit-frame-pointer"]
-        cmd += [
-            f"-I{tmp_path}",
-            f"-I{ROOT / 'engine/overlay'}",
-            str(ZAN_DIR / "zan_download_observer.cc"),
-            str(harness),
-            "-o",
-            str(exe),
-        ]
-        subprocess.run(cmd, check=True)
-        subprocess.run([str(exe)], check=True)
+    compile_and_run(
+        HARNESS,
+        "download_observer_m160",
+        extra_flags=["-O2"],
+        extra_sources=[ZAN_DIR / "zan_download_observer.cc"],
+        mock_headers=STUBS,
+    )
     return 0
 
 

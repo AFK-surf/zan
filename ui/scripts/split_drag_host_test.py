@@ -9,21 +9,11 @@ under -Wall -Wextra -Werror (and ASan/UBSan on macOS/Linux).
 Evidence tier: Mock host (production sidebar methods; no Chromium).
 """
 
-import os
-from pathlib import Path
-import platform
-import subprocess
 import sys
-import tempfile
 
-ROOT = Path(__file__).resolve().parents[2]
-SIDEBAR_CC = (ROOT / "engine/overlay/chrome/browser/ui/zan/zan_invar_sidebar.cc").read_text(encoding="utf-8")
+from cpp_host_harness import ZAN_DIR, compile_and_run, extract_slice as take
 
-
-def take(src: str, start: str, end: str) -> str:
-    i = src.index(start)
-    j = src.index(end, i)
-    return src[i:j]
+SIDEBAR_CC = (ZAN_DIR / "zan_invar_sidebar.cc").read_text(encoding="utf-8")
 
 
 DISPATCH = take(
@@ -728,30 +718,7 @@ int main() {
 
 
 def main() -> int:
-    cxx = os.environ.get("CXX", "clang++")
-    san = (
-        ["-fsanitize=address,undefined", "-fno-omit-frame-pointer"]
-        if platform.system() in ("Darwin", "Linux")
-        else []
-    )
-    with tempfile.TemporaryDirectory(prefix="zan_split_drag_host_") as tmp:
-        src = Path(tmp) / "split_drag_host_test.cc"
-        exe = Path(tmp) / "split_drag_host_test"
-        src.write_text(HARNESS, encoding="utf-8")
-        cmd = [
-            cxx,
-            "-std=c++20",
-            "-Wall",
-            "-Wextra",
-            "-Werror",
-            *san,
-            f"-I{ROOT / 'engine/overlay'}",
-            str(src),
-            "-o",
-            str(exe),
-        ]
-        subprocess.run(cmd, check=True)
-        subprocess.run([str(exe)], check=True)
+    compile_and_run(HARNESS, "split_drag_host_test", prefix="zan_split_drag_host_")
     return 0
 
 

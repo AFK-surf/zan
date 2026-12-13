@@ -7,22 +7,12 @@ Compiles and runs real production logic extracted from `zan_shared_store.cc` and
 for Chromium `base::Value` containers.
 """
 
-from pathlib import Path
-from tempfile import TemporaryDirectory
-import os
-import platform
-import subprocess
 import sys
 
-ROOT = Path(__file__).resolve().parents[2]
-ZAN_DIR = ROOT / "engine/overlay/chrome/browser/ui/zan"
+from cpp_host_harness import ZAN_DIR, compile_and_run, extract_slice as take
+
 SIDEBAR_SRC = (ZAN_DIR / "zan_invar_sidebar.cc").read_text(encoding="utf-8")
 STORE_SRC = (ZAN_DIR / "zan_shared_store.cc").read_text(encoding="utf-8")
-
-
-def take(source: str, start: str, end: str) -> str:
-    idx = source.index(start)
-    return source[idx : source.index(end, idx)]
 
 
 HARNESS_CODE = (
@@ -511,31 +501,12 @@ int main() {
 
 
 def main() -> int:
-    cxx = os.environ.get("CXX", "clang++")
-    is_unix = platform.system() in ("Darwin", "Linux")
-    with TemporaryDirectory() as tmp:
-        src = Path(tmp) / "store_sidebar_regression.cc"
-        exe = Path(tmp) / ("store_sidebar_regression.exe" if not is_unix else "store_sidebar_regression")
-        src.write_text(HARNESS_CODE, encoding="utf-8")
-        cmd = [
-            cxx,
-            "-std=c++20",
-            "-Wall",
-            "-Wextra",
-            "-Werror",
-            "-Wno-range-loop-construct",
-        ]
-        if is_unix:
-            cmd += ["-fsanitize=address,undefined", "-fno-omit-frame-pointer"]
-        cmd += [
-            f"-I{ROOT / 'engine/overlay'}",
-            str(ZAN_DIR / "zan_profile_gate.cc"),
-            str(src),
-            "-o",
-            str(exe),
-        ]
-        subprocess.run(cmd, check=True)
-        subprocess.run([str(exe)], check=True)
+    compile_and_run(
+        HARNESS_CODE,
+        "store_sidebar_regression",
+        extra_flags=["-Wno-range-loop-construct"],
+        extra_sources=[ZAN_DIR / "zan_profile_gate.cc"],
+    )
     return 0
 
 

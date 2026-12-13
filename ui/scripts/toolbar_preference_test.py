@@ -1,14 +1,14 @@
 #!/usr/bin/env python3
 """Run the sidebar preference binding and RPC across windows and mock process restarts."""
-import os
 from pathlib import Path
 import re
 import subprocess
 from tempfile import TemporaryDirectory
 
-ROOT = Path(__file__).resolve().parents[2]
-SRC = (ROOT / "engine/overlay/chrome/browser/ui/zan/zan_invar_sidebar.cc").read_text()
-rpc = SRC[SRC.index('  if (method == "setTopToolbarVisible")'):SRC.index('  if (method == "setSidebarWidth")')]
+from cpp_host_harness import ZAN_DIR, cxx_compiler, exe_name, extract_slice, sanitizer_flags
+
+SRC = (ZAN_DIR / "zan_invar_sidebar.cc").read_text()
+rpc = extract_slice(SRC, '  if (method == "setTopToolbarVisible")', '  if (method == "setSidebarWidth")')
 key = re.search(r'constexpr char kTopToolbarVisiblePref\[\] = "[^"]+";', SRC)
 
 HARNESS = r"""
@@ -255,12 +255,10 @@ code = (HARNESS.replace("PROFILE_PREFS", helper).replace("TOOLBAR_FIELDS", field
 with TemporaryDirectory() as directory:
     work = Path(directory)
     src = work / "toolbar.cc"
-    exe = work / ("toolbar.exe" if os.name == "nt" else "toolbar")
+    exe = work / exe_name("toolbar")
     src.write_text(code)
-    flags = ["-std=c++20", "-Wall", "-Wextra", "-Werror"]
-    if os.name != "nt":
-        flags += ["-fsanitize=address,undefined", "-fno-omit-frame-pointer"]
-    subprocess.run([os.environ.get("CXX", "clang++"), *flags, str(src), "-o", str(exe)], check=True)
+    flags = ["-std=c++20", "-Wall", "-Wextra", "-Werror", *sanitizer_flags()]
+    subprocess.run([cxx_compiler(), *flags, str(src), "-o", str(exe)], check=True)
     for phase in ("save", "restore"):
         subprocess.run([str(exe), phase, directory], check=True)
 print("TOOLBAR_PREFERENCE_PASS two_processes same_profile active_member private fallback")

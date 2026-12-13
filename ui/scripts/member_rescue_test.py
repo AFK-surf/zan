@@ -32,24 +32,13 @@ and Astra R1 probes:
   7. Normal Host close (not deleting), OTR-safe host lookup, and clean teardown.
 """
 
-from pathlib import Path
-from tempfile import TemporaryDirectory
-import os
-import platform
-import subprocess
 import sys
 
+from cpp_host_harness import ZAN_DIR, compile_and_run, extract_slice as take
 from patch_sources import patch_source
 
-ROOT = Path(__file__).resolve().parents[2]
-ZAN_DIR = ROOT / "engine/overlay/chrome/browser/ui/zan"
 GROUP_SRC = (ZAN_DIR / "zan_window_group.cc").read_text(encoding="utf-8")
 SIDEBAR_SRC = (ZAN_DIR / "zan_invar_sidebar.cc").read_text(encoding="utf-8")
-
-
-def take(source: str, start: str, end: str) -> str:
-    idx = source.index(start)
-    return source[idx : source.index(end, idx)]
 
 
 PATCHER = patch_source("chrome/browser/ui/views/frame/browser_view.cc")
@@ -1370,32 +1359,11 @@ def main() -> int:
     assert "DropMemberRestore(browser);" in GROUP_SRC, "A member closing before its session is read drops its crash lock"
     assert ensure_src.index("MarkAsEmptyPlaceholderTab(wc.get())") < ensure_src.index('GURL("about:blank")'), \
         "A restoring member must start with the invisible placeholder, not about:blank"
-    cxx = os.environ.get("CXX", "clang++")
-    is_unix = platform.system() in ("Darwin", "Linux")
-    with TemporaryDirectory() as tmp:
-        src = Path(tmp) / "member_rescue_test.cc"
-        exe = Path(tmp) / (
-            "member_rescue_test.exe" if not is_unix else "member_rescue_test"
-        )
-        src.write_text(HARNESS_CODE, encoding="utf-8")
-        cmd = [
-            cxx,
-            "-std=c++20",
-            "-Wall",
-            "-Wextra",
-            "-Werror",
-            f"-I{ROOT / 'engine/overlay'}",
-        ]
-        if is_unix:
-            cmd += ["-fsanitize=address,undefined", "-fno-omit-frame-pointer"]
-        cmd += [
-            str(ZAN_DIR / "zan_profile_gate.cc"),
-            str(src),
-            "-o",
-            str(exe),
-        ]
-        subprocess.run(cmd, check=True)
-        subprocess.run([str(exe)], check=True)
+    compile_and_run(
+        HARNESS_CODE,
+        "member_rescue_test",
+        extra_sources=[ZAN_DIR / "zan_profile_gate.cc"],
+    )
     return 0
 
 

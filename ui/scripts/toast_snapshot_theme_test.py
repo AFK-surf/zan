@@ -15,22 +15,11 @@ real `zan_toast_policy.h`, verifying:
      (preserving legacy host fallback in Pion).
 """
 
-from pathlib import Path
-from tempfile import TemporaryDirectory
-import os
-import platform
-import subprocess
 import sys
 
-ROOT = Path(__file__).resolve().parents[2]
-ZAN_DIR = ROOT / "engine/overlay/chrome/browser/ui/zan"
+from cpp_host_harness import ZAN_DIR, compile_and_run, extract_slice as take
+
 TOAST_CC = (ZAN_DIR / "zan_toast_widget.cc").read_text(encoding="utf-8")
-
-
-def take(src: str, start: str, end: str) -> str:
-    i = src.index(start)
-    j = src.index(end, i)
-    return src[i:j]
 
 
 PUSH_FN = take(
@@ -198,19 +187,7 @@ int main() {{
 
 
 def main() -> int:
-    cxx = os.environ.get("CXX", "clang++")
-    is_unix = platform.system() in ("Darwin", "Linux")
-    with TemporaryDirectory() as td:
-        tmp = Path(td)
-        src = tmp / "toast_snapshot_theme.cc"
-        exe = tmp / ("toast_snapshot_theme.exe" if not is_unix else "toast_snapshot_theme")
-        src.write_text(make_harness(), encoding="utf-8")
-        cmd = [cxx, "-std=c++20", "-Wall", "-Wextra", "-Werror", f"-I{ROOT / 'engine/overlay'}"]
-        if is_unix:
-            cmd += ["-fsanitize=address,undefined", "-fno-omit-frame-pointer"]
-        cmd += [str(src), "-o", str(exe)]
-        subprocess.run(cmd, check=True)
-        subprocess.run([str(exe)], check=True)
+    compile_and_run(make_harness(), "toast_snapshot_theme")
     return 0
 
 

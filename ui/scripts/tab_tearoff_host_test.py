@@ -10,23 +10,11 @@ from `zan_invar_sidebar.cc` under -Wall -Wextra -Werror -Wunsafe-buffer-usage
 Evidence tier: Mock host (production sidebar methods; no Chromium).
 """
 
-import os
-from pathlib import Path
-import platform
-import subprocess
 import sys
-import tempfile
 
-ROOT = Path(__file__).resolve().parents[2]
-SIDEBAR_CC = (
-    ROOT / "engine/overlay/chrome/browser/ui/zan/zan_invar_sidebar.cc"
-).read_text(encoding="utf-8")
+from cpp_host_harness import ZAN_DIR, compile_and_run, extract_slice as take
 
-
-def take(src: str, start: str, end: str) -> str:
-    i = src.index(start)
-    j = src.index(end, i)
-    return src[i:j]
+SIDEBAR_CC = (ZAN_DIR / "zan_invar_sidebar.cc").read_text(encoding="utf-8")
 
 
 DISPATCH = take(
@@ -1092,32 +1080,13 @@ int main() {
 
 
 def main() -> int:
-    cxx = os.environ.get("CXX", "clang++")
-    san = (
-        ["-fsanitize=address,undefined", "-fno-omit-frame-pointer"]
-        if platform.system() in ("Darwin", "Linux")
-        else []
+    compile_and_run(
+        HARNESS,
+        "tab_tearoff_host_test",
+        prefix="zan_tab_tearoff_host_",
+        unsafe_buffer_usage=True,
+        extra_sources=[ZAN_DIR / "zan_profile_gate.cc"],
     )
-    with tempfile.TemporaryDirectory(prefix="zan_tab_tearoff_host_") as tmp:
-        src = Path(tmp) / "tab_tearoff_host_test.cc"
-        exe = Path(tmp) / "tab_tearoff_host_test"
-        src.write_text(HARNESS, encoding="utf-8")
-        cmd = [
-            cxx,
-            "-std=c++20",
-            "-Wall",
-            "-Wextra",
-            "-Werror",
-            "-Wunsafe-buffer-usage",
-            *san,
-            f"-I{ROOT / 'engine/overlay'}",
-            str(ROOT / "engine/overlay/chrome/browser/ui/zan/zan_profile_gate.cc"),
-            str(src),
-            "-o",
-            str(exe),
-        ]
-        subprocess.run(cmd, check=True)
-        subprocess.run([str(exe)], check=True)
     return 0
 
 

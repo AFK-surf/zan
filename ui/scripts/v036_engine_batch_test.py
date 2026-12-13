@@ -21,23 +21,14 @@ Extracts and runs REAL production code from:
 
 from pathlib import Path
 from tempfile import TemporaryDirectory
-import os
-import platform
 import re
-import subprocess
 import sys
 
-ROOT = Path(__file__).resolve().parents[2]
-ZAN_DIR = ROOT / "engine/overlay/chrome/browser/ui/zan"
+from cpp_host_harness import ZAN_DIR, compile_and_run, extract_slice as take
+
 SIDEBAR_H = (ZAN_DIR / "zan_invar_sidebar.h").read_text(encoding="utf-8")
 SIDEBAR_CC = (ZAN_DIR / "zan_invar_sidebar.cc").read_text(encoding="utf-8")
 SHELL_VIEW_CC = (ZAN_DIR / "zan_shell_view.cc").read_text(encoding="utf-8")
-
-
-def take(src: str, start: str, end: str) -> str:
-    i = src.index(start)
-    j = src.index(end, i)
-    return src[i:j]
 
 
 PIN_HDR_BLOCK = re.search(
@@ -501,30 +492,15 @@ int main() {{
 """
 
 
-def compile_and_run(cxx: str, is_unix: bool, tmp: Path, name: str, code: str, defs: list[str]) -> None:
-    src = tmp / f"{name}.cc"
-    exe = tmp / (f"{name}.exe" if not is_unix else name)
-    src.write_text(code, encoding="utf-8")
-    cmd = [cxx, "-std=c++20", "-Wall", "-Wextra", "-Werror", f"-I{ROOT / 'engine/overlay'}"]
-    cmd += [f"-D{d}" for d in defs]
-    if is_unix:
-        cmd += ["-fsanitize=address,undefined", "-fno-omit-frame-pointer"]
-    cmd += [str(src), "-o", str(exe)]
-    subprocess.run(cmd, check=True)
-    subprocess.run([str(exe)], check=True)
-
-
 def main() -> int:
-    cxx = os.environ.get("CXX", "clang++")
-    is_unix = platform.system() in ("Darwin", "Linux")
     with TemporaryDirectory() as td:
         tmp = Path(td)
         pin_code = make_m160_pin_harness()
-        compile_and_run(cxx, is_unix, tmp, "pin_m159", pin_code, ["CHROME_VERSION_MAJOR=159"])
-        compile_and_run(cxx, is_unix, tmp, "pin_m160", pin_code, ["CHROME_VERSION_MAJOR=160"])
+        compile_and_run(pin_code, "pin_m159", tmp_dir=tmp, defines=["CHROME_VERSION_MAJOR=159"])
+        compile_and_run(pin_code, "pin_m160", tmp_dir=tmp, defines=["CHROME_VERSION_MAJOR=160"])
         copy_code = make_copy_url_harness()
-        compile_and_run(cxx, is_unix, tmp, "copy_desktop", copy_code, ["BUILDFLAG_IS_CHROMEOS=0"])
-        compile_and_run(cxx, is_unix, tmp, "copy_chromeos", copy_code, ["BUILDFLAG_IS_CHROMEOS=1"])
+        compile_and_run(copy_code, "copy_desktop", tmp_dir=tmp, defines=["BUILDFLAG_IS_CHROMEOS=0"])
+        compile_and_run(copy_code, "copy_chromeos", tmp_dir=tmp, defines=["BUILDFLAG_IS_CHROMEOS=1"])
     return 0
 
 

@@ -43,22 +43,12 @@ lifecycle and covering ALL Astra PR #59/#61 probes:
      re-locking a recreated live profile; permanent=false resets to kUnchecked
 """
 
-from pathlib import Path
-from tempfile import TemporaryDirectory
-import os
-import platform
-import subprocess
 import sys
 
-ROOT = Path(__file__).resolve().parents[2]
-ZAN_DIR = ROOT / "engine/overlay/chrome/browser/ui/zan"
+from cpp_host_harness import ZAN_DIR, compile_and_run, extract_slice as take
+
 GROUP_SRC = (ZAN_DIR / "zan_window_group.cc").read_text(encoding="utf-8")
 SIDEBAR_SRC = (ZAN_DIR / "zan_invar_sidebar.cc").read_text(encoding="utf-8")
-
-
-def take(source: str, start: str, end: str) -> str:
-    idx = source.index(start)
-    return source[idx : source.index(end, idx)]
 
 
 HARNESS_CODE = (
@@ -1481,27 +1471,12 @@ int main() {
 
 
 def main() -> int:
-    cxx = os.environ.get("CXX", "clang++")
-    with TemporaryDirectory(prefix="zan_delete_lifecycle_") as td:
-        src = Path(td) / "delete_lifecycle_test.cc"
-        exe = Path(td) / (
-            "delete_lifecycle_test.exe"
-            if platform.system() == "Windows"
-            else "delete_lifecycle_test"
-        )
-        src.write_text(HARNESS_CODE, encoding="utf-8")
-        cmd = [cxx, "-std=c++20", "-Wall", "-Wextra", "-Werror"]
-        if platform.system() in ("Darwin", "Linux"):
-            cmd += ["-fsanitize=address,undefined", "-fno-omit-frame-pointer"]
-        cmd += [
-            f"-I{ROOT / 'engine/overlay'}",
-            str(ZAN_DIR / "zan_profile_gate.cc"),
-            str(src),
-            "-o",
-            str(exe),
-        ]
-        subprocess.run(cmd, check=True)
-        subprocess.run([str(exe)], check=True)
+    compile_and_run(
+        HARNESS_CODE,
+        "delete_lifecycle_test",
+        prefix="zan_delete_lifecycle_",
+        extra_sources=[ZAN_DIR / "zan_profile_gate.cc"],
+    )
     return 0
 
 

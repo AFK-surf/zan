@@ -4,13 +4,9 @@ mock Chromium headers and a fake Invar (Mock host), with ASan/UBSan, and runs
 the rail's lease, receipt and ownership cases: what is detached, unmounted,
 pushed or told, and in what order."""
 
-import os
-import subprocess
 import sys
-import tempfile
-from pathlib import Path
 
-ROOT = Path(__file__).resolve().parents[2]
+from cpp_host_harness import ZAN_DIR, compile_and_run
 
 MOCKS = {
     "build/build_config.h": "#pragma once\n#define BUILDFLAG(x) 0\n",
@@ -561,23 +557,13 @@ int main() {
 
 
 def main() -> int:
-    cxx = os.environ.get("CXX", "clang++")
-    with tempfile.TemporaryDirectory() as tmp:
-        mocks = Path(tmp) / "mocks"
-        for rel, text in MOCKS.items():
-            path = mocks / rel
-            path.parent.mkdir(parents=True, exist_ok=True)
-            path.write_text(text, encoding="utf-8")
-        src = Path(tmp) / "peek_rail_widget_test.cc"
-        src.write_text(MAIN, encoding="utf-8")
-        out = Path(tmp) / ("peek_rail_widget_test.exe" if sys.platform == "win32" else "peek_rail_widget_test")
-        flags = ["-std=c++20", "-Wall", "-Wextra", "-Werror", "-Wno-unused-parameter",
-                 f"-I{mocks}", f"-I{ROOT / 'engine/overlay'}"]
-        if sys.platform in ("darwin", "linux"):
-            flags += ["-fsanitize=address,undefined", "-fno-omit-frame-pointer"]
-        prod = ROOT / "engine/overlay/chrome/browser/ui/zan/zan_peek_rail_widget.cc"
-        subprocess.run([cxx, *flags, str(src), str(prod), "-o", str(out)], check=True)
-        subprocess.run([str(out)], check=True)
+    compile_and_run(
+        MAIN,
+        "peek_rail_widget_test",
+        extra_flags=["-Wno-unused-parameter"],
+        extra_sources=[ZAN_DIR / "zan_peek_rail_widget.cc"],
+        mock_headers=MOCKS,
+    )
     return 0
 
 

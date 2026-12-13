@@ -11,21 +11,13 @@ Win32 `CreateFileW`/`GetFileInformationByHandle`/`DeleteFileW`/`FindFirstFileExW
 on Windows).
 """
 
-from pathlib import Path
-from tempfile import TemporaryDirectory
-import os
-import platform
 import re
-import subprocess
 import sys
 
-ROOT = Path(__file__).resolve().parents[2]
-STORE_SRC = (
-    ROOT / "engine/overlay/chrome/browser/ui/zan/zan_shared_store.cc"
-).read_text(encoding="utf-8")
-SIDEBAR_SRC = (
-    ROOT / "engine/overlay/chrome/browser/ui/zan/zan_invar_sidebar.cc"
-).read_text(encoding="utf-8")
+from cpp_host_harness import REPO_ROOT as ROOT, ZAN_DIR, compile_and_run, extract_slice as take
+
+STORE_SRC = (ZAN_DIR / "zan_shared_store.cc").read_text(encoding="utf-8")
+SIDEBAR_SRC = (ZAN_DIR / "zan_invar_sidebar.cc").read_text(encoding="utf-8")
 SIDEBAR_CHANGE_CB_BODY = (
     SIDEBAR_SRC.split(
         "shared_store_subscription_ = store->RegisterChangeCallback(", 1
@@ -33,11 +25,6 @@ SIDEBAR_CHANGE_CB_BODY = (
     .split("const base::DictValue& payload) {", 1)[1]
     .split("\n              },", 1)[0]
 )
-
-
-def take(source: str, start: str, end: str) -> str:
-    idx = source.index(start)
-    return source[idx : source.index(end, idx)]
 
 
 HARNESS_CODE = (
@@ -1498,18 +1485,7 @@ def main() -> int:
             "(breaks Chromium base/files/file_util.h DeleteFileW/CreateDirectoryW macro mapping on Windows)"
         )
 
-    cxx = os.environ.get("CXX", "clang++")
-    is_unix = platform.system() in ("Darwin", "Linux")
-    with TemporaryDirectory() as tmp:
-        src = Path(tmp) / "store_io_test.cc"
-        exe = Path(tmp) / ("store_io_test.exe" if not is_unix else "store_io_test")
-        src.write_text(HARNESS_CODE, encoding="utf-8")
-        cmd = [cxx, "-std=c++20", "-Wall", "-Wextra", "-Werror"]
-        if is_unix:
-            cmd += ["-fsanitize=address,undefined", "-fno-omit-frame-pointer"]
-        cmd += [str(src), "-o", str(exe)]
-        subprocess.run(cmd, check=True)
-        subprocess.run([str(exe)], check=True)
+    compile_and_run(HARNESS_CODE, "store_io_test", include_overlay=False)
     return 0
 
 

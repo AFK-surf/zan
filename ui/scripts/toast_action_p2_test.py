@@ -11,24 +11,13 @@
      visibility sync (`active_space_id_`, `SaveWindowSpace`, `PushSnapshot`).
 """
 
-from pathlib import Path
-from tempfile import TemporaryDirectory
-import os
-import platform
-import subprocess
 import sys
 
-ROOT = Path(__file__).resolve().parents[2]
-ZAN_DIR = ROOT / "engine/overlay/chrome/browser/ui/zan"
+from cpp_host_harness import ZAN_DIR, compile_and_run, extract_slice as take
+
 TOAST_CC = (ZAN_DIR / "zan_toast_widget.cc").read_text(encoding="utf-8")
 LOADER_CC = (ZAN_DIR / "zan_invar_loader.cc").read_text(encoding="utf-8")
 SIDEBAR_CC = (ZAN_DIR / "zan_invar_sidebar.cc").read_text(encoding="utf-8")
-
-
-def take(src: str, start: str, end: str) -> str:
-    i = src.index(start)
-    j = src.index(end, i)
-    return src[i:j]
 
 
 def verify_source_invariants() -> None:
@@ -525,21 +514,14 @@ int main() {{
 
 def main() -> int:
     verify_source_invariants()
-    cxx = os.environ.get("CXX", "clang++")
-    is_unix = platform.system() in ("Darwin", "Linux")
-    with TemporaryDirectory(prefix="zan_toast_p2_") as tmp_s:
-        tmp = Path(tmp_s)
-        src = tmp / "toast_action_p2.cc"
-        exe = tmp / ("toast_action_p2" if is_unix else "toast_action_p2.exe")
-        src.write_text(make_harness(), encoding="utf-8")
-        cmd = [cxx, "-std=c++20", "-Wall", "-Wextra", "-Werror", f"-I{ROOT / 'engine/overlay'}"]
-        if is_unix:
-            cmd += ["-fsanitize=address,undefined", "-fno-omit-frame-pointer"]
-        cmd += [str(src), "-o", str(exe)]
-        subprocess.run(cmd, check=True)
-        out = subprocess.run([str(exe)], check=True, capture_output=True, text=True).stdout
-        assert "TOAST_ACTION_P2_PASS" in out, out
-        print(out.strip())
+    out = compile_and_run(
+        make_harness(),
+        "toast_action_p2",
+        prefix="zan_toast_p2_",
+        capture_output=True,
+    )
+    assert "TOAST_ACTION_P2_PASS" in out, out
+    print(out.strip())
     return 0
 
 
