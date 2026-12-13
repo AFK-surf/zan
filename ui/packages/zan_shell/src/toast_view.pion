@@ -83,14 +83,14 @@ pub fn parse_toast_only_json(raw : String) -> Option[ToastState] {
   }
 }
 
-/// Zen's toast button (`.zen-toast button`): a 28pt rounded square at the pill's trailing end, 4pt in (its corner the
-/// ladder's least, 12, as the pill's: not squarer in its corner) on the badge wash, its 14pt glyph in the ink.
+/// Zen's toast button (`.zen-toast button`): a 28pt capsule at the pill's trailing end, 8pt in from top, bottom, and
+/// trailing edges inside the 44pt pill, on the badge wash with its 14pt glyph in the ink.
 fn build_toast_badge(parent : view::View, state : signals::Signal[ToastState]) -> Unit {
   let _ = parent.box(fn(badge : view::View) -> Unit {
     let _ = badge
     .width(view::Live::Is(Some(28.0)))
     .height(view::Live::Is(Some(28.0)))
-    .radius(view::Live::Is(12.0))
+    .radius(view::Live::Is(14.0))
     .rigid()
     .center()
     .points(view::Live::Is(false))
@@ -140,13 +140,13 @@ fn toast_effective_dark(st : ToastState, surface_dark : Bool) -> Bool {
   }
 }
 
-/// The toast's shadow in a window `pad` wider than its pill on every side: Zen's `0 0 22px 2px` glow (sigma 11) as far
-/// as that room holds it (1pt down, 2pt once there are 16pt).
+/// Zen's `--zen-toast-shadow`: `light-dark(rgba(0, 0, 0, 0.1), rgba(0, 0, 0, 0.4)) 0 0 22px 2px`
+/// (centered soft glow, dy=0, Gaussian sigma=11 for 22px blur) held within the host window's shadow room `pad`
+/// so 2.5*sigma never clips at any edge (`pad=28` reaches the full sigma=11.0).
 pub fn toast_shadow(pad : Double, dark~ : Bool = false) -> (Double, Double, Int64) {
-  let dy = if pad >= 16.0 { 2.0 } else { 1.0 }
-  let sigma = (pad - dy - 0.5) / 2.5
+  let sigma = (pad - 0.5) / 2.5
   let s = if sigma > 11.0 { 11.0 } else if sigma > 0.0 { sigma } else { 0.0 }
-  (s, dy, if dark { 0x00000066L } else { 0x0000002EL })
+  (s, 0.0, if dark { 0x00000066L } else { 0x0000002EL })
 }
 
 fn toast_uses_dark_ink(s : ToastState) -> Bool {
@@ -204,7 +204,7 @@ fn build_toast_action_button(
       let _ = b
       .width(view::Live::Is(Some(28.0)))
       .height(view::Live::Is(Some(28.0)))
-      .radius(view::Live::Is(12.0))
+      .radius(view::Live::Is(14.0))
       .rigid()
       .center()
       .ground(view::Live::By(fn() {
@@ -265,17 +265,17 @@ pub fn build_toast_view(
     }))
     .points(view::Live::Is(false))
 
-    // Zen's toast (`#zen-toast-container .zen-toast`): a borderless pill (its 14px squircle as Invar's smooth 12) on
-    // the host's Space-colored fill, laid under what it holds; its words 14pt semibold 12pt in, its button at the
-    // trailing end; Zen's 22px glow held to the shadow room the host's window leaves round it (`pad`: 2.5 sigma clear
-    // of every edge, so no edge of that window cuts it).
+    // Zen's toast (`#zen-toast-container .zen-toast`): a 44pt borderless pill with 14pt corners on the host's
+    // Space-colored fill, laid under what it holds; 14pt semibold words 12pt in, 28pt trailing badge/action capsule
+    // 8pt in from top/bottom/trailing edges; Zen's centered 22px soft glow (sigma 11, dy 0) held within the host
+    // window's shadow room (`pad=28` gives 2.5*sigma = 27.5 <= 28, zero edge clipping).
     let _ = wrap.box(fn(pill : view::View) -> Unit {
       let _ = pill
       .fill()
       .row(view::Live::Is(true))
       .lines_up(view::Live::Is(Some(view::Along::Middle)))
       .padding(view::Live::By(fn() {
-        if state.get().rtl { (4.0, 0.0, 12.0, 0.0) } else { (12.0, 0.0, 4.0, 0.0) }
+        if state.get().rtl { (8.0, 0.0, 12.0, 0.0) } else { (12.0, 0.0, 8.0, 0.0) }
       }))
       .gap(view::Live::Is(8.0))
       .points(view::Live::Is(false))
@@ -285,7 +285,7 @@ pub fn build_toast_view(
       let _ = pill.box(fn(bg : view::View) -> Unit {
         let _ = bg
         .over(view::Live::Is(true), edges=(Some(0.0), Some(0.0), Some(0.0), Some(0.0)))
-        .radius(view::Live::Is(12.0))
+        .radius(view::Live::Is(14.0))
         .points(view::Live::Is(false))
         .ground(view::Live::By(fn() { state.get().fill_rgba }))
         .shadow(view::Live::By(fn() {

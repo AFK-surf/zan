@@ -11,11 +11,11 @@ test "Pion/Invar toast surface decodes wire JSON, passes Apple UI & contrast=0, 
 
 fn check_toast_surface() -> Unit {
   let state : signals::Signal[ToastState] = signals::signal(ToastState::empty())
-  // The host's real window for "Copied current URL!": its 202pt x 36pt pill (zan_toast_policy.h) with pad=8 round it.
+  // The host's real window for "Copied current URL!": its 206pt x 44pt pill (zan_toast_policy.h) with pad=8 round it.
   let t = ui::Tester::tree(
     fn(r : view::View) -> Unit { build_toast_view(r, state) },
-    w=218.0,
-    h=52.0,
+    w=222.0,
+    h=60.0,
     theme=lg::ui_theme,
   )
 
@@ -41,7 +41,7 @@ fn check_toast_surface() -> Unit {
     Some(pt) => pt
     None => panic("LTR toast label must be rendered")
   }
-  if lx > 109.0 {
+  if lx > 111.0 {
     panic("LTR toast label (Zen: words first) should sit left of the trailing 28pt button: cx=\{lx}")
   }
 
@@ -68,13 +68,21 @@ fn check_toast_surface() -> Unit {
     None => panic("RTL toast label must be rendered")
   }
   // In RTL, the button moves to the leading (left) edge so the label shifts right by >= 20pt without overlap.
-  if rx < 109.0 || rx - lx < 20.0 {
+  if rx < 111.0 || rx - lx < 20.0 {
     panic("RTL toast label did not shift right of the leading button: ltr_cx=\{lx} rtl_cx=\{rx}")
   }
-  // Zen's wider glow grows with the room: 24pt of pad gives sigma 8.6, 2pt down, and still clears the window's edge.
+  // Zen's centered 22px soft glow (`0 0 22px 2px`, sigma 11, dy 0): pad=28 achieves full sigma=11.0 unclipped.
+  let (s28, dy28, col_l) = toast_shadow(28.0, dark=false)
+  let (s28_d, dy28_d, col_d) = toast_shadow(28.0, dark=true)
+  if s28 != 11.0 || dy28 != 0.0 || 2.5 * s28 + dy28 > 28.0 {
+    panic("toast_shadow(28) must achieve full Zen 22px glow (sigma=11, dy=0) unclipped: sigma=\{s28} dy=\{dy28}")
+  }
+  if s28_d != 11.0 || dy28_d != 0.0 || col_l == col_d || col_d != 0x00000066L {
+    panic("toast_shadow(28, dark=true) must use Zen dark glow opacity 0x66: sigma=\{s28_d} dy=\{dy28_d}")
+  }
   let (s24, dy24, _) = toast_shadow(24.0)
-  if s24 < 8.0 || dy24 != 2.0 || 2.5 * s24 + dy24 > 24.0 {
-    panic("toast_shadow(24) must widen toward Zen's 22px glow within the room: sigma=\{s24} dy=\{dy24}")
+  if s24 < 9.0 || dy24 != 0.0 || 2.5 * s24 + dy24 > 24.0 {
+    panic("toast_shadow(24) must stay unclipped within 24pt pad: sigma=\{s24} dy=\{dy24}")
   }
 
   // 3. Non-toast payloads return None so sidebar/overlay snapshots stay untouched.
@@ -85,7 +93,7 @@ fn check_toast_surface() -> Unit {
   t.dispose()
 }
 
-test "Pion/Invar toast surface renders longest sidebar-hidden copy at real pad=24 host width with zero truncation, zero contrast faults, and unclipped shadow (negative-tested against old 340pt cap)" {
+test "Pion/Invar toast surface renders longest sidebar-hidden copy at real pad=28 host width with zero truncation, zero contrast faults, and unclipped shadow (negative-tested against old 340pt cap)" {
   with_zan_test_signal_checks(fn() {
     with_zan_test_globals(check_long_action_toast_surface)
   })
@@ -99,27 +107,27 @@ fn measure_action_toast_glyphs(
   assert_apple : Bool,
 ) -> Int {
   let state : signals::Signal[ToastState] = signals::signal(ToastState::empty())
-  // Real host height with pad=24 is 36 + 2 * 24 = 84pt.
+  // Real host height with pad=28 is 44 + 2 * 28 = 100pt.
   let t = ui::Tester::tree(
     fn(r : view::View) -> Unit { build_toast_view(r, state) },
     w=width,
-    h=84.0,
+    h=100.0,
     theme=lg::ui_theme,
   )
   let json = if dark {
-    "{\"toastOnly\":true,\"toast\":{\"message\":\"" + msg + "\",\"fill\":507153151,\"ink\":4294967295,\"badge\":36,\"border\":4294967086,\"rtl\":" + rtl.to_string() + ",\"pad\":24,\"darkMode\":true}}"
+    "{\"toastOnly\":true,\"toast\":{\"message\":\"" + msg + "\",\"fill\":507153151,\"ink\":4294967295,\"badge\":36,\"border\":4294967086,\"rtl\":" + rtl.to_string() + ",\"pad\":28,\"darkMode\":true}}"
   } else {
-    "{\"toastOnly\":true,\"toast\":{\"message\":\"" + msg + "\",\"fill\":3899352319,\"ink\":336860671,\"badge\":4294967078,\"border\":40,\"rtl\":" + rtl.to_string() + ",\"pad\":24,\"darkMode\":false}}"
+    "{\"toastOnly\":true,\"toast\":{\"message\":\"" + msg + "\",\"fill\":3899352319,\"ink\":336860671,\"badge\":4294967078,\"border\":40,\"rtl\":" + rtl.to_string() + ",\"pad\":28,\"darkMode\":false}}"
   }
   match parse_toast_only_json(json) {
     Some(parsed) => state.set(parsed)
-    None => panic("parse_toast_only_json must decode pad=24 action toast payload")
+    None => panic("parse_toast_only_json must decode pad=28 action toast payload")
   }
   t.draw()
   if assert_apple {
     lg::assert_apple_ui(t)
   }
-  t.assert_shadow_clip(sigma=2.5, include_viewport=true, label="action toast pad=24")
+  t.assert_shadow_clip(sigma=2.5, include_viewport=true, label="action toast pad=28")
   let faults = t.contrast_faults()
   if faults.length() > 0 {
     panic("action toast contrast faults: " + faults.join("; "))
@@ -136,15 +144,17 @@ fn check_long_action_toast_surface() -> Unit {
   let longest = "Sidebar hidden! Use Ctrl+Shift+S to bring it back."
   for dark in [false, true] {
     for rtl in [false, true] {
-      // Exact real host widths: EstimateToastPillWidthDip(msg) + 2 * pad(24).
+      // Exact real host widths: EstimateToastPillWidthDip(msg) + 2 * pad(28).
       for pair in [
-        (longest, 465.0),
-        ("Sidebar hidden! Hover edge or use ⌘K to show.", 439.0),
-        ("Tabs closed! Use Ctrl+Shift+T to undo.", 384.0),
-        ("Tabs closed! Use ⌘⇧T to undo.", 328.0),
-        ("Can't add more panels to the split view!", 394.0),
-        ("Profile renamed!", 226.0),
-        ("125%", 188.0),
+        (longest, 477.0),
+        ("Sidebar hidden! Hover edge or use ⌘K to show.", 451.0),
+        ("Tabs closed! Use Ctrl+Shift+T to undo.", 396.0),
+        ("Tabs closed! Use ⌘⇧T to undo.", 340.0),
+        ("Can't add more panels to the split view!", 406.0),
+        ("New background tab opened!", 318.0),
+        ("Profile renamed!", 238.0),
+        ("Space renamed!", 228.0),
+        ("125%", 196.0),
       ] {
         let (msg, host_w) = pair
         let full_glyphs = measure_action_toast_glyphs(msg, 768.0, dark, rtl, false)
@@ -153,10 +163,10 @@ fn check_long_action_toast_surface() -> Unit {
           panic("toast truncated at real host width \{host_w}: got \{normal_glyphs}, want \{full_glyphs} for " + msg)
         }
         if msg == longest {
-          // Negative control 1: old 340pt pill cap (340 + 48 = 388pt) MUST truncate.
-          let old_cap_glyphs = measure_action_toast_glyphs(msg, 388.0, dark, rtl, false)
+          // Negative control 1: old 340pt pill cap (340 + 56 = 396pt) MUST truncate.
+          let old_cap_glyphs = measure_action_toast_glyphs(msg, 396.0, dark, rtl, false)
           if old_cap_glyphs >= full_glyphs {
-            panic("negative control failed: old 340pt cap (388pt) should truncate longest toast: \{old_cap_glyphs} vs \{full_glyphs}")
+            panic("negative control failed: old 340pt cap (396pt) should truncate longest toast: \{old_cap_glyphs} vs \{full_glyphs}")
           }
           // Negative control 2: narrow 320pt window clamp MUST truncate.
           let narrow_glyphs = measure_action_toast_glyphs(msg, 320.0, dark, rtl, false)
@@ -178,20 +188,20 @@ test "Interactive background-tab toast renders switch-to-tab button, fires toast
 fn check_interactive_background_tab_toast() -> Unit {
   let state : signals::Signal[ToastState] = signals::signal(ToastState::empty())
   let fired : Array[String] = []
-  // 258pt pill + 24pt shadow pad on each side = 306pt x 84pt window.
+  // 262pt pill + 28pt shadow pad on each side = 318pt x 100pt window (44pt pill + 56pt shadow pad).
   let t = ui::Tester::tree(
     fn(r : view::View) -> Unit {
       build_toast_view(r, state, on_action=fn(kind : String, tab_id : Int) -> Unit {
         fired.push(kind + ":" + tab_id.to_string())
       })
     },
-    w=306.0,
-    h=84.0,
+    w=318.0,
+    h=100.0,
     theme=lg::ui_theme,
   )
 
   // 1. Plain toast has no interactive "Switch to tab" button.
-  let plain_json = "{\"toastOnly\":true,\"toast\":{\"message\":\"Copied current URL!\",\"fill\":3899352319,\"ink\":336860671,\"badge\":4294967078,\"border\":40,\"rtl\":false,\"pad\":24,\"darkMode\":false}}"
+  let plain_json = "{\"toastOnly\":true,\"toast\":{\"message\":\"Copied current URL!\",\"fill\":3899352319,\"ink\":336860671,\"badge\":4294967078,\"border\":40,\"rtl\":false,\"pad\":28,\"darkMode\":false}}"
   match parse_toast_only_json(plain_json) {
     Some(parsed) => {
       if parsed.action_kind != "" || parsed.action_tab_id != 0 {
@@ -208,7 +218,7 @@ fn check_interactive_background_tab_toast() -> Unit {
   }
 
   // 2. LTR default amber background-tab toast with switch_tab action.
-  let ltr_bg_json = "{\"toastOnly\":true,\"toast\":{\"message\":\"New background tab opened!\",\"fill\":3899352319,\"ink\":336860671,\"badge\":4294967078,\"border\":40,\"rtl\":false,\"pad\":24,\"darkMode\":false,\"actionKind\":\"switch_tab\",\"actionTabId\":42}}"
+  let ltr_bg_json = "{\"toastOnly\":true,\"toast\":{\"message\":\"New background tab opened!\",\"fill\":3899352319,\"ink\":336860671,\"badge\":4294967078,\"border\":40,\"rtl\":false,\"pad\":28,\"darkMode\":false,\"actionKind\":\"switch_tab\",\"actionTabId\":42}}"
   match parse_toast_only_json(ltr_bg_json) {
     Some(parsed) => {
       if parsed.action_kind != "switch_tab" || parsed.action_tab_id != 42 {
@@ -220,7 +230,7 @@ fn check_interactive_background_tab_toast() -> Unit {
   }
   t.draw()
   lg::assert_apple_ui(t, label="bg-tab toast LTR amber")
-  t.assert_shadow_clip(sigma=2.5, include_viewport=true, label="bg-tab toast LTR amber pad=24")
+  t.assert_shadow_clip(sigma=2.5, include_viewport=true, label="bg-tab toast LTR amber pad=28")
   let c_ltr = t.contrast_faults()
   if c_ltr.length() > 0 {
     panic("LTR interactive toast contrast faults: " + c_ltr.join("; "))
@@ -252,14 +262,14 @@ fn check_interactive_background_tab_toast() -> Unit {
   }
 
   // 4. RTL dark navy Space fill: button moves to leading (left) edge, contrast=0, click works.
-  let rtl_bg_json = "{\"toastOnly\":true,\"toast\":{\"message\":\"New background tab opened!\",\"fill\":507153151,\"ink\":4294967295,\"badge\":36,\"border\":4294967086,\"rtl\":true,\"pad\":24,\"darkMode\":true,\"actionKind\":\"switch_tab\",\"actionTabId\":55}}"
+  let rtl_bg_json = "{\"toastOnly\":true,\"toast\":{\"message\":\"New background tab opened!\",\"fill\":507153151,\"ink\":4294967295,\"badge\":36,\"border\":4294967086,\"rtl\":true,\"pad\":28,\"darkMode\":true,\"actionKind\":\"switch_tab\",\"actionTabId\":55}}"
   match parse_toast_only_json(rtl_bg_json) {
     Some(parsed) => state.set(parsed)
     None => panic("interactive RTL toast JSON must parse")
   }
   t.draw()
   lg::assert_apple_ui(t, label="bg-tab toast RTL dark navy")
-  t.assert_shadow_clip(sigma=2.5, include_viewport=true, label="bg-tab toast RTL dark navy pad=24")
+  t.assert_shadow_clip(sigma=2.5, include_viewport=true, label="bg-tab toast RTL dark navy pad=28")
   let c_rtl = t.contrast_faults()
   if c_rtl.length() > 0 {
     panic("RTL interactive toast contrast faults: " + c_rtl.join("; "))

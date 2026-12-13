@@ -278,6 +278,20 @@ void TestSplitLimitAndRenameToastPolicy() {
 }
 
 void TestActionToastWidthsNoTruncation() {
+  Check(zan::kZanToastHeightDip == 44,
+        "kZanToastHeightDip aligned to Zen 44 DIP height");
+  Check(zan::kZanToastCornerRadiusDip == 14,
+        "kZanToastCornerRadiusDip aligned to Zen 14 DIP radius");
+  Check(zan::kZanToastShadowPadDip == 28 &&
+            zan::kZanToastMarginTrailingDip == 28 &&
+            zan::kZanToastMarginTopDip == 28,
+        "shadow pad and outer margins reserve 28 DIP for full Zen 22px glow");
+  Check(zan::kZanToastDurationMs == 2000 &&
+            zan::ToastDurationMs(/*has_action=*/false) == 2000,
+        "plain toast duration aligned to Zen DEFAULT_TOAST_TIMEOUT_MS (2000ms)");
+  Check(zan::kZanToastActionDurationMs == 3000 &&
+            zan::ToastDurationMs(/*has_action=*/true) == 3000,
+        "action toast duration aligned to Zen 3000ms");
   Check(zan::kZanToastMaxWidthDip == 460,
         "kZanToastMaxWidthDip raised to 460 for longer action toast copy");
 
@@ -299,15 +313,20 @@ void TestActionToastWidthsNoTruncation() {
   const int w_rename = zan::EstimateToastPillWidthDip(rename_msg);
 
   // Longer action toasts must not be truncated at the old 340 DIP cap.
-  Check(w_win_hidden == 417 && w_win_hidden > 340 &&
+  Check(w_win_hidden == 421 && w_win_hidden > 340 &&
             w_win_hidden <= zan::kZanToastMaxWidthDip,
-        "Windows sidebar-hidden toast fits full 417 DIP width without 340 cap");
-  Check(w_mac_hidden == 391 && w_mac_hidden > 340 &&
+        "Windows sidebar-hidden toast fits full 421 DIP width without 340 cap");
+  Check(w_mac_hidden == 395 && w_mac_hidden > 340 &&
             w_mac_hidden <= zan::kZanToastMaxWidthDip,
-        "macOS sidebar-hidden toast fits full 391 DIP width without 340 cap");
-  Check(w_split_limit == 346 && w_split_limit > 340 &&
+        "macOS sidebar-hidden toast fits full 395 DIP width without 340 cap");
+  Check(w_split_limit == 350 && w_split_limit > 340 &&
             w_split_limit <= zan::kZanToastMaxWidthDip,
-        "split-limit toast fits full 346 DIP width without 340 cap");
+        "split-limit toast fits full 350 DIP width without 340 cap");
+  Check(zan::EstimateToastPillWidthDip(
+            zan::FormatRenameToast(zan::RenameTargetKind::kSpace)) == 172,
+        "space rename toast includes 66 DIP base width for 8pt trailing pad");
+  Check(zan::EstimateToastPillWidthDip(zan::kZanBackgroundTabToastMessage) == 262,
+        "background-tab toast includes 66 DIP base width for 8pt trailing pad");
   Check(w_win_clear >= zan::kZanToastMinWidthDip &&
             w_win_clear <= zan::kZanToastMaxWidthDip,
         "Windows clear-today toast fits within pill bounds");
