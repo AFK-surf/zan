@@ -1968,6 +1968,7 @@ pub fn build_sidebar_view(root : view::View, store : SidebarStore) -> Unit {
     at_start=true,
   )
   let controls_opener : signals::Ref[Option[(view::NodeId, Bool)]] = ui::ref_new(None)
+  let address_cap : signals::Ref[Option[(view::NodeId, Bool)]] = ui::ref_new(None)
   let base_hooks = shell_ui::ShellHostHooks::empty()
   let hooks = shell_ui::ShellHostHooks::{
     ..base_hooks,
@@ -1983,7 +1984,10 @@ pub fn build_sidebar_view(root : view::View, store : SidebarStore) -> Unit {
       }
     }),
     on_site_info: Some(fn(button : view::View, keys : Bool) -> Unit { site_controls_toggle(store, controls_opener, button, keys) }),
-    on_address_bar_view: Some(fn(cap : view::View) -> Unit { report_address_anchor(store, cap) }),
+    on_address_bar_view: Some(fn(cap : view::View) -> Unit {
+      address_cap.v = Some((cap.id(), false))
+      report_address_anchor(store, cap)
+    }),
     site_info_open: Some(fn() { store.extensions_menu_open.get() }),
     sidebar_folder_create_slot: Some(fn(sb : view::View) -> Unit {
       build_sidebar_folder_slots(sb, store)
@@ -2118,6 +2122,7 @@ pub fn build_sidebar_view(root : view::View, store : SidebarStore) -> Unit {
     bar_reserved=116.0,
   )
   build_site_controls_panel(root, store, controls_opener, dark_by=model.dark)
+  build_boost_panel(root, store, [address_cap, controls_opener], dark_by=model.dark)
   // (the address and its Site Controls button move between the sidebar and the native toolbar: the panel goes with its anchor)
   root.reacts(fn() { store.top_toolbar_visible.get() }, fn(_) { store.extensions_menu_open.set(false) }, at_start=false)
   let dismiss_context_menu = fn(escape : Bool) -> Unit {
@@ -2151,6 +2156,11 @@ pub fn build_sidebar_view(root : view::View, store : SidebarStore) -> Unit {
         if controls_opener.v is Some((id, keys)) && root.tree.view_of(id) is Some(button) {
           button.ask_focus(visible=keys) |> ignore
         }
+        return true
+      }
+      if store.boost_open.untracked() {
+        if store.boost_css.composing() { let c = store.boost_css.caret(); store.boost_css.set(store.boost_css.text()); store.boost_css.set_selection(c, c); return true }
+        boost_close(store)
         return true
       }
       if store.archive_drawer_open.untracked() {

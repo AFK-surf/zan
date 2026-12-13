@@ -9,8 +9,10 @@ import "dmath"
 import "headless"
 import "lg"
 import "motion"
+import "paint"
 import "proto"
 import "signals"
+import "text"
 import "ui"
 import "view"
 
@@ -1289,4 +1291,70 @@ pub fn shell_animated_height(node : view::View, target : () -> Double) -> () -> 
   let height = motion::NodeWay::new(signals::untracked(target))
   node.reacts(target, fn(h) { shell_go(height, node, h, MO_KEY_MS) }, at_start=false)
   fn() { height.shown(node) }
+}
+
+///| A box's ground as a linear gradient from `from` to `to` (RRGGBBAA) at `angle` degrees (CSS's: 90 left to right,
+///| 180 top to bottom), as they change.
+pub fn shell_gradient(v : view::View, from : () -> Int64, to : () -> Int64, angle~ : Double = 180.0) -> view::View {
+  v.gradient(view::Live::By(fn() { Some(paint::linear_gradient(from=from(), to=to(), angle=angle)) }))
+}
+
+///| A type specimen ("Aa") in a face of the system's: serif, mono, or the shell's own at `weight`, as it changes ink.
+pub fn shell_specimen(v : view::View, words : String, size~ : Double, weight~ : Int = 400, serif~ : Bool = false, mono~ : Bool = false, ink : () -> Int64) -> view::View {
+  let _ = v.words_runs(view::Live::Is([text::span(words, weight=weight, serif=serif, mono=mono)]), look=view::WordsLook::of(size, weight=weight))
+  v.ink(view::Live::By(ink))
+}
+
+///| The "none" mark (a circle struck through, ⊘) at `size`, stroked in its tint.
+pub fn shell_none_icon(parent : view::View, size~ : Double = 15.0, color_by~ : () -> Int64) -> view::View {
+  parent.box(fn(node : view::View) -> Unit {
+    let r = size * 0.4
+    let c = size / 2.0
+    let ring : Array[Double] = []
+    for i in 0..<32 {
+      let a = i.to_double() * 3.141592653589793 / 16.0
+      ring.push(c + r * dmath::cos(a))
+      ring.push(c + r * dmath::sin(a))
+    }
+    let k = r * 0.7071
+    let bar = [c - k, c + k, c + k, c - k]
+    let w = size / 12.0
+    let _ = node.width(view::Live::Is(Some(size))).height(view::Live::Is(Some(size))).shrink(view::Live::Is(0.0)).points(view::Live::Is(false))
+    .shapes(view::Live::Is([paint::shape_of([(ring, true)], stroke=0x01010100L, width=w), paint::shape_of([(bar, false)], stroke=0x01010100L, width=w)]))
+    .tint(view::Live::By(color_by))
+  })
+}
+
+///| A quiet grid of dots `step` apart over a `size_by()` box (a canvas's ground, as Arc's color pad), in its tint.
+pub fn shell_dot_grid(parent : view::View, size_by : () -> (Double, Double), step~ : Double = 9.0, dot~ : Double = 1.2, color_by~ : () -> Int64) -> view::View {
+  parent.box(fn(node : view::View) -> Unit {
+    let _ = node.over(view::Live::Is(true), edges=(Some(0.0), Some(0.0), Some(0.0), Some(0.0))).points(view::Live::Is(false))
+    .shapes(view::Live::By(fn() {
+      let (w, h) = size_by()
+      if w <= 0.0 || h <= 0.0 || step <= 0.0 || dot <= 0.0 { return [] }
+      let outlines : Array[(Array[Double], Bool)] = []
+      let mut y = step
+      while y < h - step / 2.0 {
+        let mut x = step
+        while x < w - step / 2.0 {
+          outlines.push(([x, y, x + dot, y, x + dot, y + dot, x, y + dot], true))
+          x += step
+        }
+        y += step
+      }
+      [paint::shape_of(outlines, fill=0x01010100L)]
+    }))
+    .tint(view::Live::By(color_by))
+  })
+}
+
+///| (dx, dy) as a turn in degrees from +x (y down: clockwise) and a length.
+pub fn shell_polar(dx : Double, dy : Double) -> (Double, Double) {
+  (dmath::atan2(dy, dx) * 180.0 / 3.141592653589793, (dx * dx + dy * dy).sqrt())
+}
+
+///| A turn in degrees and a length as (dx, dy): `shell_polar` the other way.
+pub fn shell_unpolar(turn : Double, r : Double) -> (Double, Double) {
+  let a = turn * 3.141592653589793 / 180.0
+  (r * dmath::cos(a), r * dmath::sin(a))
 }

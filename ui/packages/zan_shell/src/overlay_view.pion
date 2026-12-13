@@ -326,6 +326,9 @@ fn ov_build_static_actions(mac : Bool, ready : Bool) -> Array[(String, String, S
     ("swap_split_panes", "Swap Split Panes", ""),
     ("today_clear", "Archive Current Tab", ""),
     ("favorite_tab", "Add Current Tab to Favorites", ""),
+    ("boost_edit", "Boost This Site…", ""),
+    ("boost_toggle", "Turn Boost On / Off", ""),
+    ("boost_zap", "Zap Elements on This Page", ""),
     ("save_page", "Save Page…", mod_k("S")),
     ("check_for_updates", "Check for Updates", ""),
   ]
@@ -405,6 +408,9 @@ fn ov_execute_action_id(store : SidebarStore, action_id : String) -> Unit {
     }
   } else if action_id == "favorite_tab" {
     (store.invoke)("addFavorite", "{}")
+  } else if action_id.starts_with("boost_") {
+    boost_command(store, action_id.slice(6, action_id.length()))
+    ov_close(store)
   } else if action_id == "save_page" {
     (store.invoke)("executeCommand", json_obj_str("command", "savePage"))
     ov_close(store)

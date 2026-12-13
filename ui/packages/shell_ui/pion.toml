@@ -17,6 +17,7 @@ dmath = { path = "../../deps/invar/packages/dmath" }
 paint = { path = "../../deps/invar/packages/paint" }
 pixels = { path = "../../deps/invar/packages/pixels" }
 color = { path = "../../deps/invar/packages/color" }
+text = { path = "../../deps/invar/packages/text" }
 
 [dev-dependencies]
 test_state = { path = "../test_state" }
