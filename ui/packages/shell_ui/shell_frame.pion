@@ -307,7 +307,10 @@ let tab_hover_gone_at : signals::Ref[Double] = signals::ref_new(-1.0e9)
 ///| 1.02 and the selected row's shadow); a 2pt accent line shows where it lands between rows, a folder or the
 ///| Favorites grid it is over takes the strong wash; letting go emits `MoveTab`, Escape or a drop outside puts it
 ///| back (easing home over MO_KEY_MS). A click (moved less than `TAB_DRAG_SLOP`) still selects, a right-click still
-///| opens the menu, a finger drags only after a long press (so it scrolls the list otherwise).
+///| opens the menu, a finger drags only after a long press (so it scrolls the list otherwise). Over the middle of a
+///| lone tab it shows the Split View the two make (`PairSplitTabs`); a Split View half over its partner shows the
+///| pair traded (`SwapSplitTab`), and let go between rows it leaves its pair for there (`MoveTab`, said to the host
+///| as `unsplitTab`).
 struct TabDrag {
   ///| the tab held ("" while none)
   id : signals::Signal[String]
@@ -316,6 +319,9 @@ struct TabDrag {
   drop_before_keyed : signals::Keyed[String]
   drop_foot_keyed : signals::Keyed[String]
   drop_folder_keyed : signals::Keyed[String]
+  ///| the row a drop pairs into a Split View with (`TAB_DROP_SPLIT_*`), the half a drop trades sides with
+  drop_split_keyed : signals::Keyed[String]
+  drop_swap_keyed : signals::Keyed[String]
   ///| where the pointer went down and where it is now (window terms)
   start : signals::Ref[(Double, Double)]
   at_x : signals::Signal[Double]
@@ -325,6 +331,9 @@ struct TabDrag {
   before : signals::Signal[String]
   ///| a drag called off by Escape: its let go does nothing
   cancelled : signals::Ref[Bool]
+  ///| when the last drag ended (the tree's clock): a close button shown under the pointer as it ends is there at once,
+  ///| not drawn in as one the pointer came onto
+  ended_at : signals::Ref[Double]
   ///| what is laid out where, by id: tab rows, folder headers, the Favorites grid, the Today divider
   rows : Map[String, view::View]
   split_halves : Map[String, view::View]
@@ -342,6 +351,8 @@ struct TabDrag {
   ghost_at : signals::Ref[(Double, Double, Double, Double)]
   ghost_title : signals::Ref[String]
   ghost_url : signals::Ref[String]
+  ///| the copy follows the pointer across as well as down (a Split View half, which can trade sides); a row only down
+  ghost_free : signals::Ref[Bool]
   ///| Whether Pinned and the folders are folded away, as the list last told it (kept as data: a closure here would hold
   ///| the sidebar it reads in a cycle with itself)
   folded : signals::Ref[Bool]
@@ -376,6 +387,20 @@ let TAB_DRAG_SLOP : Double = 4.0 // SP_4
 ///| How long a finger holds still on a tab before it drags it (ms).
 let TAB_DRAG_HOLD_MS : Double = 400.0
 
+///| `TabDrag.target`s of a drop on a tab rather than between tabs (its `before` is that tab): paired with it into a
+///| Split View, the held tab on its left or its right, or (a half on its partner) the pair trading sides.
+let TAB_DROP_SPLIT_LEFT : String = "split:left"
+let TAB_DROP_SPLIT_RIGHT : String = "split:right"
+let TAB_DROP_SWAP : String = "split:swap"
+
+///| Whether drop target `c` is on a tab (a pairing or a swap) rather than between tabs or on a container.
+fn tab_drop_on_tab(c : String) -> Bool {
+  c == TAB_DROP_SPLIT_LEFT || c == TAB_DROP_SPLIT_RIGHT || c == TAB_DROP_SWAP
+}
+
+///| The share of a row's height at its top and at its foot that still drops between rows; between them it pairs.
+let TAB_DROP_EDGE : Double = 0.3
+
 fn TabDrag::new(edge : Double) -> TabDrag {
   TabDrag::{
     id: signals::signal(""),
@@ -383,12 +408,15 @@ fn TabDrag::new(edge : Double) -> TabDrag {
     drop_before_keyed: signals::keyed(),
     drop_foot_keyed: signals::keyed(),
     drop_folder_keyed: signals::keyed(),
+    drop_split_keyed: signals::keyed(),
+    drop_swap_keyed: signals::keyed(),
     start: view::ref_new((0.0, 0.0)),
     at_x: signals::signal(0.0),
     at_y: signals::signal(0.0),
     target: signals::signal(""),
     before: signals::signal(""),
     cancelled: view::ref_new(false),
+    ended_at: view::ref_new(-1.0e9),
     rows: Map::new(),
     split_halves: Map::new(),
     folders: Map::new(),
@@ -401,6 +429,7 @@ fn TabDrag::new(edge : Double) -> TabDrag {
     ghost_at: view::ref_new((0.0, 0.0, 0.0, 0.0)),
     ghost_title: view::ref_new(""),
     ghost_url: view::ref_new(""),
+    ghost_free: view::ref_new(false),
     folded: view::ref_new(false),
   }
 }
@@ -491,39 +520,32 @@ fn TabDrag::clear(self : TabDrag) -> Unit {
   tab_drag_live.v = None
   signals::start_batch()
   self.ghost_on.set(false)
+  self.ghost_free.v = false
   self.id.set("")
   self.held_keyed.set([])
   self.drop_before_keyed.set([])
   self.drop_foot_keyed.set([])
   self.drop_folder_keyed.set([])
+  self.drop_split_keyed.set([])
+  self.drop_swap_keyed.set([])
   self.target.set("")
   self.before.set("")
   signals::end_batch_in_turn()
 }
 
 fn TabDrag::sync_drop_keyed(self : TabDrag, model : ShellModel, hid : String, c : String, b : String) -> Unit {
-  if hid == "" || c == "" {
-    self.drop_before_keyed.set([])
-    self.drop_foot_keyed.set([])
-    self.drop_folder_keyed.set([])
-    return
-  }
-  if c.starts_with(proto::TAB_DROP_FOLDER) {
-    let fid = c.slice(proto::TAB_DROP_FOLDER.length(), c.length())
-    self.drop_before_keyed.set([])
-    self.drop_foot_keyed.set([])
-    self.drop_folder_keyed.set(if fid != "" { [fid] } else { [] })
-    return
-  }
-  self.drop_folder_keyed.set([])
-  if b != "" && b != hid {
-    self.drop_before_keyed.set([b])
-    self.drop_foot_keyed.set([])
-  } else {
-    self.drop_before_keyed.set([])
-    let last_id = signals::untracked(fn() { sidebar_last_in(model, c, hid) })
-    self.drop_foot_keyed.set(if last_id != "" { [last_id] } else { [] })
-  }
+  let on = hid != "" && c != ""
+  let swap = on && c == TAB_DROP_SWAP
+  let pair = on && tab_drop_on_tab(c) && !swap
+  let folder = on && c.starts_with(proto::TAB_DROP_FOLDER)
+  let between = on && !pair && !swap && !folder
+  self.drop_split_keyed.set(if pair { [b] } else { [] })
+  self.drop_swap_keyed.set(if swap { [b] } else { [] })
+  let fid = if folder { c.slice(proto::TAB_DROP_FOLDER.length(), c.length()) } else { "" }
+  self.drop_folder_keyed.set(if fid != "" { [fid] } else { [] })
+  self.drop_before_keyed.set(if between && b != "" && b != hid { [b] } else { [] })
+  let foot = if between && (b == "" || b == hid) { signals::untracked(fn() { sidebar_last_in(model, c, hid) }) } else { "" }
+  self.drop_foot_keyed.set(if foot != "" { [foot] } else { [] })
 }
 
 fn sidebar_folder_tabs(model : ShellModel, fid : String) -> Array[ShellTabItem] {
@@ -645,6 +667,31 @@ fn sidebar_tab_folder_id(model : ShellModel, id : String) -> String {
   }
 }
 
+///| The other half of the Split View pair `id` is drawn in ("" when it is drawn alone): its neighbour in its own list
+///| (its folder's, Pinned or Today) with the same split id.
+fn sidebar_split_partner(model : ShellModel, id : String) -> String {
+  guard signals::untracked(fn() { (model.tab_by_id)(id) }) is Some(t) && t.split_id != "" else { return "" }
+  let ids = signals::untracked(fn() -> Array[String] {
+    if t.folder_id == "" && !t.pinned {
+      return (model.today_tab_ids)()
+    }
+    let out : Array[String] = []
+    for x in if t.folder_id != "" { sidebar_folder_tabs(model, t.folder_id) } else { sidebar_pinned_tabs(model) } {
+      out.push(x.id)
+    }
+    out
+  })
+  let same = fn(k : Int) -> Bool {
+    k >= 0 && k < ids.length() && signals::untracked(fn() { (model.tab_by_id)(ids[k]) }) is Some(o) && o.split_id == t.split_id
+  }
+  for k in 0..<ids.length() {
+    if ids[k] == id {
+      return if same(k - 1) { ids[k - 1] } else if same(k + 1) { ids[k + 1] } else { "" }
+    }
+  }
+  ""
+}
+
 ///| Every ordered tab row the sidebar draws: Pinned and Today (Chromium's two contiguous
 ///| TabStripModel partitions where exact insertion-line reordering is guaranteed).
 ///| Folders are container-membership drop zones only (no intra-folder insertion line).
@@ -687,6 +734,22 @@ fn sidebar_drop_rows(model : ShellModel) -> Array[(String, String)] {
   out
 }
 
+///| `sidebar_drop_rows` while `held` is held: a Split View half held leaves its row to its partner, which stays there
+///| (so a drop beside the row lands by the partner, never past the row as if it had gone with the held half).
+fn sidebar_drop_rows_holding(model : ShellModel, held : String) -> Array[(String, String)] {
+  let rows = sidebar_drop_rows(model)
+  let partner = sidebar_split_partner(model, held)
+  if partner == "" {
+    return rows
+  }
+  let out : Array[(String, String)] = []
+  for r in rows {
+    let (c, id) = r
+    out.push((c, if id == held { partner } else { id }))
+  }
+  out
+}
+
 ///| The first row after `k` in container `c` that is not the held tab ("" none: the end).
 fn sidebar_next_in(rows : Array[(String, String)], k : Int, c : String, held : String) -> String {
   let mut i = k + 1
@@ -706,7 +769,7 @@ fn sidebar_next_in(rows : Array[(String, String)], k : Int, c : String, held : S
 ///| The last row of container `c` that is not the held tab ("" none).
 fn sidebar_last_in(model : ShellModel, c : String, held : String) -> String {
   let mut last = ""
-  for r in sidebar_drop_rows(model) {
+  for r in sidebar_drop_rows_holding(model, held) {
     let (ci, id) = r
     if ci == c && id != held {
       last = id
@@ -800,6 +863,28 @@ fn tab_drag_aim(dr : TabDrag, model : ShellModel, wx : Double, wy : Double) -> (
       None => v.alive() && v.was_placed()
     }
   }
+  // A Split View half held: over its partner the pair trades sides; anywhere else on its own row, nothing.
+  let partner = sidebar_split_partner(model, held)
+  if partner != "" {
+    match dr.split_halves.get(partner) {
+      Some(pv) if is_attached(pv) => {
+        let (px, py, pw, ph) = pv.laid_window_now()
+        if pw > 0.0 && wx >= px && wx < px + pw && wy >= py && wy < py + ph {
+          return (TAB_DROP_SWAP, partner)
+        }
+      }
+      _ => ()
+    }
+    match dr.rows.get(held) {
+      Some(rv) if is_attached(rv) => {
+        let (_, ry, _, rh) = rv.laid_window_now()
+        if rh > 0.0 && wy >= ry - SP_2 && wy < ry + rh {
+          return ("", "")
+        }
+      }
+      _ => ()
+    }
+  }
   let folders = signals::untracked(model.folders)
   let selected_folder = sidebar_tab_folder_id(model, signals::untracked(model.active_tab_id))
   for f in folders {
@@ -837,7 +922,7 @@ fn tab_drag_aim(dr : TabDrag, model : ShellModel, wx : Double, wy : Double) -> (
       return (proto::TAB_DROP_FOLDER + f.id, "")
     }
   }
-  let rows = signals::untracked(fn() { sidebar_drop_rows(model) })
+  let rows = signals::untracked(fn() { sidebar_drop_rows_holding(model, held) })
   let mut k = 0
   let mut bottom = 0.0
   let mut bottom_container = ""
@@ -854,6 +939,13 @@ fn tab_drag_aim(dr : TabDrag, model : ShellModel, wx : Double, wy : Double) -> (
           // (the held row is drawn where the pointer is, not where it stands: it is no target; over the gap it left
           // there is no target either, so letting go there leaves it where it was)
           if id != held && wy >= y - SP_2 && wy < y + h {
+            // (its middle pairs a lone, live tab with another, on the side of the row the pointer is on; a tab already
+            // in a Split View, held or under the pointer, only ever drops between rows)
+            let band = h * TAB_DROP_EDGE
+            if wy >= y + band && wy < y + h - band && tab_drop_pairs_with(model, held) && tab_drop_pairs_with(model, id) {
+              let (x, _, w, _) = rv.laid_window_now()
+              return (if wx < x + (dr.edge + w) / 2.0 { TAB_DROP_SPLIT_LEFT } else { TAB_DROP_SPLIT_RIGHT }, id)
+            }
             return if wy < y + h / 2.0 { (c, id) } else { (c, sidebar_next_in(rows, k, c, held)) }
           }
         }
@@ -892,6 +984,15 @@ fn tab_drag_aim(dr : TabDrag, model : ShellModel, wx : Double, wy : Double) -> (
     }
   }
   ("", "")
+}
+
+///| Whether tab `id` can be paired into a Split View by a drop: a live tab not in one already (nor paired with a
+///| Favorite, whose own half is not drawn in the list).
+fn tab_drop_pairs_with(model : ShellModel, id : String) -> Bool {
+  match signals::untracked(fn() { (model.tab_by_id)(id) }) {
+    Some(t) => t.split_id == "" && !t.unloaded
+    None => false
+  }
 }
 
 ///| Calls off a pending preview open (any row's, or only `owner`'s when given).
@@ -940,6 +1041,10 @@ fn tab_drag_same_place(model : ShellModel, id : String, c : String, b : String) 
   if c.starts_with(proto::TAB_DROP_FOLDER) {
     return c == proto::TAB_DROP_FOLDER + sidebar_tab_folder_id(model, id)
   }
+  // (a Split View half let go between rows leaves its pair, even beside it)
+  if sidebar_split_partner(model, id) != "" {
+    return false
+  }
   let rows = signals::untracked(fn() { sidebar_drop_rows(model) })
   let mut k = 0
   while k < rows.length() {
@@ -958,7 +1063,14 @@ fn tab_drag_drop(dr : TabDrag, model : ShellModel, emit : (ShellIntent) -> Unit,
   let id = dr.id.untracked()
   let (c, b) = tab_drag_aim(dr, model, wx, wy)
   dr.clear()
-  if id != "" && c != "" && !tab_drag_same_place(model, id, c, b) {
+  if id == "" || c == "" {
+    return
+  }
+  if c == TAB_DROP_SWAP {
+    emit(ShellIntent::SwapSplitTab(id))
+  } else if c == TAB_DROP_SPLIT_LEFT || c == TAB_DROP_SPLIT_RIGHT {
+    emit(ShellIntent::PairSplitTabs(id, b, if c == TAB_DROP_SPLIT_LEFT { "left" } else { "right" }))
+  } else if !tab_drag_same_place(model, id, c, b) {
     emit(ShellIntent::MoveTab(id, c, b))
   }
 }
@@ -983,6 +1095,7 @@ fn tab_drag_gesture(
   // (Escape, from this row's keys or the app's key handler: back home, and the let go does nothing)
   let cancel = fn() -> Unit {
     let (mx, my) = signals::untracked(fn() { dr.moved() })
+    dr.ended_at.v = v.cause_at()
     dr.cancelled.v = true
     dr.clear()
     home(mx, my)
@@ -1011,6 +1124,7 @@ fn tab_drag_gesture(
         Down =>
         if !dr.cancelled.v {
           dr.start.v = down_at.v
+          tab_hover_call_off()
           signals::start_batch()
           lifted()
           dr.id.set(id)
@@ -1022,6 +1136,7 @@ fn tab_drag_gesture(
         Moved => if dr.id.untracked() == id { tab_drag_move(dr, model, d.wx, d.wy) }
         Up =>
         if dr.id.untracked() == id {
+          dr.ended_at.v = v.cause_at()
           tab_drag_drop(dr, model, emit, d.wx, d.wy)
         } else if !dr.cancelled.v && !picked.v && v.finger_target(d.wx, d.wy) {
           // (let go after a long press, never dragged: still a press)
@@ -1029,6 +1144,7 @@ fn tab_drag_gesture(
         }
         Off =>
         if dr.id.untracked() == id {
+          dr.ended_at.v = v.cause_at()
           let (mx, my) = signals::untracked(fn() { dr.moved() })
           dr.clear()
           home(mx, my)
@@ -1061,6 +1177,87 @@ fn tab_drop_line(host : view::View, inset : Double, on : () -> Bool, foot~ : Boo
     .points(view::Live::Is(false))
     .ground(view::Live::By(fn() { lg::surface_in(line).accent }))
   })
+}
+
+///| Where a tab let go on a tab goes, drawn in that row's place (`host`) while `on()`: the Split View card it makes
+///| (Zen's card: two slots split by a 1pt seam) with the held tab in its slot, lit in the accent (a tint and a 1.5pt
+///| ring, easing in and crossing sides over MO_KEY_MS). `slots()`: whether the held tab goes right, and the (title,
+///| url) of the left and right slots. It never reads as a drop between rows; the row's own words and the lifted copy
+///| give it their place while it shows.
+fn tab_split_preview(host : view::View, inset : Double, model : ShellModel, on : () -> Bool,
+    slots : () -> (Bool, (String, String), (String, String))) -> Unit {
+  host.show(on, fn(card : view::View) -> Unit {
+    let right = fn() -> Bool { slots().0 }
+    let side_way = motion::NodeWay::new(if signals::untracked(right) { 1.0 } else { 0.0 })
+    card.reacts(right, fn(r : Bool) -> Unit { shell_go(side_way, card, if r { 1.0 } else { 0.0 }, MO_KEY_MS) }, at_start=false)
+    let appear = motion::NodeWay::new(0.0)
+    shell_go(appear, card, 1.0, MO_KEY_MS)
+    let _ = card
+    .over(view::Live::Is(true), edges=(Some(inset), Some(SP_2), Some(SP_0), Some(SP_2)))
+    .points(view::Live::Is(false))
+    .row(view::Live::Is(true))
+    .lines_up(view::Live::Is(Some(view::Along::Middle)))
+    .padding(view::Live::Is((SHELL_SPLIT_GROUP_PAD, SHELL_SPLIT_GROUP_PAD, SHELL_SPLIT_GROUP_PAD, SHELL_SPLIT_GROUP_PAD)))
+    .radius(view::Live::Is(SHELL_SPLIT_GROUP_R))
+    .ground(view::Live::By(fn() { lg::alpha(shell_wash_hover(model.dark()), appear.shown(card)) }))
+    // (`first`: the left slot, the held tab's while it goes left)
+    let slot = fn(first : Bool) -> Unit {
+      let lit = fn() -> Double { let k = side_way.shown(card); if first { 1.0 - k } else { k } }
+      let tab = fn() -> (String, String) { let (_, l, r) = slots(); if first { l } else { r } }
+      let _ = card.box(fn(h : view::View) -> Unit {
+        let _ = h
+        .grow(view::Live::Is(1.0))
+        .basis(view::Live::Is(Some(0.0)))
+        .min_width(view::Live::Is(Some(0.0)))
+        .height(view::Live::Is(Some(SHELL_ROW_H - 2.0 * SHELL_SPLIT_GROUP_PAD)))
+        .row(view::Live::Is(true))
+        .lines_up(view::Live::Is(Some(view::Along::Middle)))
+        .padding(view::Live::Is((SP_6, SP_0, SP_6, SP_0)))
+        .gap(view::Live::Is(SP_6))
+        .radius(view::Live::Is(SHELL_SPLIT_SLOT_R))
+        .points(view::Live::Is(false))
+        .ground(view::Live::By(fn() { lg::alpha(lg::surface_in(h).accent, 0.16 * lit() * appear.shown(card)) }))
+        .edge(view::Live::By(fn() { (1.5, lg::alpha(lg::surface_in(h).accent, lit() * appear.shown(card))) }))
+        shell_tab_tile(h, model, fn() { tab().1 }, fn() { false })
+        let _ = h.box(fn(fw : view::View) -> Unit {
+          let _ = fw
+          .grow(view::Live::Is(1.0))
+          .basis(view::Live::Is(Some(0.0)))
+          .min_width(view::Live::Is(Some(0.0)))
+          .height(view::Live::Is(Some(SP_20)))
+          .row(view::Live::Is(true))
+          .lines_up(view::Live::Is(Some(view::Along::Middle)))
+          .clips(view::Live::Is(true))
+          .lays_out_alone()
+          let words = <ui::Text in={fw} size={TX_BODY} color_by=>{shell_frame_ink(model.dark())} text_by=>{tab().0} />
+          shell_fade_overflow(fw, words, soft=1.5 * TX_BODY)
+        })
+      })
+    }
+    slot(true)
+    let _ = card.box(fn(seam : view::View) -> Unit {
+      let _ = seam
+      .rigid()
+      .width(view::Live::Is(Some(1.0)))
+      .height(view::Live::Is(Some(SHELL_SPLIT_DIVIDER_H)))
+      .points(view::Live::Is(false))
+      .ground(view::Live::By(fn() { lg::alpha(shell_frame_divider(model.dark()), appear.shown(card)) }))
+    })
+    slot(false)
+  })
+}
+
+///| Whether the row of tab `tid` shows the Split View a drop on it would make (followed).
+fn tab_split_previewed(dr : TabDrag, tid : String) -> Bool {
+  tid != "" && dr.drop_split_keyed.has(tid)
+}
+
+///| The (title, url) of tab `id` (followed).
+fn tab_title_url(model : ShellModel, id : String) -> (String, String) {
+  match (model.tab_by_id)(id) {
+    Some(t) => (t.title, t.url)
+    None => ("", "")
+  }
 }
 
 ///| Zen's label end (Firefox's `textoverflow` masks: a tab's `--tab-label-mask-size` 2em, the URL bar's 3ch): `box`
@@ -1476,6 +1673,11 @@ fn build_tab_row_by(
       let tid = row_id_c.get()
       tid != "" && dr.drop_foot_keyed.has(tid)
     })
+    tab_split_preview(slot, lead, model, fn() { tab_split_previewed(dr, row_id_c.get()) }, fn() {
+      let held = (dr.ghost_title.v, dr.ghost_url.v)
+      let target = tab_title_url(model, row_id_c.get())
+      if dr.target.get() == TAB_DROP_SPLIT_RIGHT { (true, target, held) } else { (false, held, target) }
+    })
 
     let row_mods : signals::Ref[() -> Int] = ui::ref_new(fn() { ui::mods_held() })
     let tab_button = headless::button(
@@ -1507,6 +1709,7 @@ fn build_tab_row_by(
         .padding(view::Live::Is((lead + SP_8 + 4.0 / 3.0, SP_0, SP_8, SP_0)))
         .gap(view::Live::Is(SP_10))
         .cursor(view::Live::By(fn() { if held() { Some(view::Cursor::Grabbing) } else { None } }))
+        .alpha(view::Live::By(fn() { if tab_split_previewed(dr, row_id_c.get()) { 0.0 } else { 1.0 } }))
         // Only live tabs support drag-and-drop; unopened saved folder bookmarks (`unloaded` / `fitem:`)
         // remain plain clickable buttons so dragging off them cancels cleanly without opening a tab.
         let init_item = item_untracked()
@@ -1594,7 +1797,7 @@ fn build_tab_row_by(
         return false
       }
       let tid = row_id_c.get()
-      !dr.held_keyed.has(tid)
+      !dr.held_keyed.has(tid) && !tab_split_previewed(dr, tid)
     }, fn(au_wrap : view::View) -> Unit {
       let audio_x = lead + SP_8 + 4.0 / 3.0 + SP_16 + SP_6
       let _ = au_wrap
@@ -1673,7 +1876,8 @@ fn build_tab_row_by(
           let down_t = shell_fade(cb, fn() { btn.pressed() }, duration_ms=MO_KEY_MS)
           // Zen's X draws itself in as it shows (`@starting-style`): its strokes from flat and 12pt long to crossed at
           // 45 degrees and 15pt, over 120ms on CSS `ease` (`vertical-tabs.css` `.tab-close-button::before/::after`).
-          let reduced = signals::untracked(ui::reduced_motion)
+          // (shown as a drag lets go over the row, it is there at once: the row came to the pointer, not it to the row)
+          let reduced = signals::untracked(ui::reduced_motion) || cb.cause_at() - dr.ended_at.v < MO_KEY_MS
           let x_in = motion::NodeWay::new(if reduced { 1.0 } else { 0.0 })
           if !reduced {
             x_in.go(cb, 1.0, shell_spec(TAB_X_IN_MS, ease=shell_ease()))
@@ -1895,7 +2099,12 @@ fn build_split_tab_half(
   let discarded_c = signals::computed(fn(_prev) -> Bool { item_by().discarded })
   let tab_title = fn() -> String { item_by().title }
   let in_selection = shell_row_in_selection(hooks, fn() { id_c.get() })
+  let held = fn() -> Bool { let t = id_c.get(); t != "" && dr.held_keyed.has(t) }
   let _ = card.box(fn(half : view::View) -> Unit {
+    // Held, the half leaves its gap in the card (the lifted copy follows the pointer).
+    let home = motion::NodeWay::new(0.0)
+    let home_from = view::ref_new((0.0, 0.0))
+    let pressed = signals::signal(false)
     let bound_id : signals::Ref[String] = ui::ref_new("")
     let sync_half_id = fn(next_id : String) -> Unit {
       let prev_id = bound_id.v
@@ -1905,13 +2114,15 @@ fn build_split_tab_half(
           Some(v) if v.id() == half.id() => dr.split_halves.remove(prev_id)
           _ => ()
         }
+        // (a slot taken over by another tab: none of the last one's motion or press)
+        home.put(0.0)
+        pressed.set(false)
       }
       bound_id.v = next_id
       if next_id != "" { dr.split_halves.set(next_id, half) }
     }
     sync_half_id(item_untracked().id)
     half.reacts(fn() { id_c.get() }, sync_half_id, at_start=false)
-    let pressed = signals::signal(false)
     let closable : signals::Signal[Bool] = signals::signal(false)
     let close_id : signals::Ref[Option[view::NodeId]] = ui::ref_new(None)
     let pointed_from_frame : signals::Ref[Int] = ui::ref_new(-1)
@@ -1972,7 +2183,15 @@ fn build_split_tab_half(
       if in_selection() { lg::over(shell_selection_tint(model), own) } else { own }
     }))
     .edge(view::Live::By(fn() {
-      if in_selection() { (1.0, shell_selection_ring(model)) } else { (0.0, 0x00000000L) }
+      if in_selection() {
+        (1.0, shell_selection_ring(model))
+      } else {
+        (0.0, 0x00000000L)
+      }
+    }))
+    .alpha(view::Live::By(fn() { if held() { 0.0 } else { 1.0 } }))
+    .offset(view::Live::By(fn() {
+      if held() { (SP_0, SP_0) } else { let (hx, hy) = home_from.v; let k = home.shown(half); (hx * k, hy * k) }
     }))
     let half_mods : signals::Ref[() -> Int] = ui::ref_new(fn() { ui::mods_held() })
     let half_btn = headless::button(
@@ -1981,6 +2200,32 @@ fn build_split_tab_half(
       fn(_e) -> Unit { shell_row_pressed(model, emit, hooks, dr, item_untracked().id, (half_mods.v)()) },
       fn(btn_v : view::View, btn : headless::Button) -> Unit {
         half_mods.v = shell_row_press_mods(btn_v)
+        // (a half drags as a row does: onto its partner the pair trades sides, between rows it leaves the pair)
+        if !item_untracked().unloaded {
+          tab_drag_gesture(
+            btn_v,
+            dr,
+            model,
+            emit,
+            fn() { item_untracked().id },
+            fn() { !signals::untracked(is_active) },
+            fn(mx : Double, my : Double) -> Unit {
+              home_from.v = (mx, my)
+              home.put(1.0)
+              shell_go(home, half, 0.0, MO_KEY_MS)
+            },
+            lifted=fn() {
+              shell_selection_end(hooks)
+              dr.ghost_at.v = half.laid_window_now()
+              dr.ghost_free.v = true
+              let it = item_untracked()
+              dr.ghost_title.v = it.title
+              dr.ghost_url.v = it.url
+              dr.ghost_on.set(true)
+            },
+          )
+        }
+        let _ = btn_v.cursor(view::Live::By(fn() { if held() { Some(view::Cursor::Grabbing) } else { None } }))
         btn_v.reacts(fn() { btn.pressed() }, fn(p : Bool) -> Unit { pressed.set(p) }, at_start=false)
         shell_focus_ring(half, fn() { btn.focus_shown() }, SHELL_SPLIT_SLOT_R)
         let _ = btn_v
@@ -2234,8 +2479,15 @@ fn build_split_tab_row_by(
       }
       None => ()
     }
+    let keyed_by = fn(k : signals::Keyed[String]) -> Bool {
+      let l = left_id_c.get()
+      let r = right_id_c.get()
+      (l != "" && k.has(l)) || (r != "" && k.has(r))
+    }
+    let swapping = fn() -> Bool { keyed_by(dr.drop_swap_keyed) }
     let _ = slot.box(fn(card : view::View) -> Unit {
       let _ = card
+      .alpha(view::Live::By(fn() { if swapping() { 0.0 } else { 1.0 } }))
       .grow(view::Live::Is(1.0))
       .basis(view::Live::Is(Some(0.0)))
       .min_width(view::Live::Is(Some(0.0)))
@@ -2279,14 +2531,14 @@ fn build_split_tab_row_by(
       })
       build_split_tab_half(card, right_by, right_active, group_active, model, emit, hooks, dr)
     })
-    tab_drop_line(slot, lead + SP_8, fn() {
-      let tid = left_id_c.get()
-      tid != "" && dr.drop_before_keyed.has(tid)
+    // A half held over its partner: the pair as it will be, sides traded, the held one's new slot lit.
+    tab_split_preview(slot, lead, model, swapping, fn() {
+      let l = left_id_c.get()
+      (dr.id.get() == l, tab_title_url(model, right_id_c.get()), tab_title_url(model, l))
     })
-    tab_drop_line(slot, lead + SP_8, foot=true, fn() {
-      let tid = left_id_c.get()
-      tid != "" && dr.drop_foot_keyed.has(tid)
-    })
+    // (keyed by either half: the partner of a held half stands for the row)
+    tab_drop_line(slot, lead + SP_8, fn() { keyed_by(dr.drop_before_keyed) })
+    tab_drop_line(slot, lead + SP_8, foot=true, fn() { keyed_by(dr.drop_foot_keyed) })
   })
 }
 
@@ -2298,7 +2550,10 @@ fn build_tab_drag_ghost(sb : view::View, model : ShellModel, dr : TabDrag) -> Un
   sb.show(fn() { dr.ghost_on.get() }, fn(g : view::View) -> Unit {
     let lift = motion::NodeWay::new(0.0)
     shell_go(lift, g, 1.0, MO_KEY_MS)
-    let (gx, gy, gw, gh) = dr.ghost_at.v
+    let (gx, gy, row_w, gh) = dr.ghost_at.v
+    // (laid 2% in so the lift's 1.02 brings it to the row's own width: its shadow keeps the room the row's has from
+    // the window edge)
+    let gw = if ui::reduced_motion() { row_w } else { row_w / 1.02 }
     let title = dr.ghost_title.v
     let url = dr.ghost_url.v
     let _ = g
@@ -2321,11 +2576,25 @@ fn build_tab_drag_ghost(sb : view::View, model : ShellModel, dr : TabDrag) -> Un
     .shadow_outside(view::Live::Is(true))
     .scale(view::Live::By(fn() { if ui::reduced_motion() { 1.0 } else { 1.0 + 0.02 * lift.shown(g) } }))
     .offset(view::Live::By(fn() {
-      let (_, dy) = dr.moved()
+      let (dx, dy) = dr.moved()
       let (sx, sy, _, _) = sb.laid_window_now()
-      (gx - sx, gy - sy + dy)
+      let x0 = gx + (row_w - gw) / 2.0
+      // (a half's copy goes across only as far as the rows' own washes reach: its shadow keeps their room)
+      let x = match dr.list_vp.v {
+        Some(vp) if dr.ghost_free.v => {
+          let (lx, _, lw, _) = vp.laid_window_now()
+          let lo = lx + dr.edge
+          let hi = lx + lw - gw
+          let want = x0 + dx
+          if lw <= 0.0 || hi < lo { x0 } else if want < lo { lo } else if want > hi { hi } else { want }
+        }
+        _ => x0
+      }
+      (x - sx, gy - sy + dy)
     }))
     .cursor(view::Live::Is(Some(view::Cursor::Grabbing)))
+    // (over a tab it is shown where it would go instead: in the card it would make, or its partner's lit slot)
+    .alpha(view::Live::By(fn() { if tab_drop_on_tab(dr.target.get()) { 0.0 } else { 1.0 } }))
     shell_tab_tile(g, model, fn() { url }, fn() { false })
     let _ = g.box(fn(tw : view::View) -> Unit {
       let _ = tw.grow(view::Live::Is(1.0)).basis(view::Live::Is(Some(0.0))).min_width(view::Live::Is(Some(0.0))).cut()
@@ -3167,7 +3436,12 @@ fn build_sidebar_contents(
         return []
       }
       let fid = sidebar_tab_folder_id(model, hid)
-      if fid != "" {
+      let partner = sidebar_split_partner(model, hid)
+      if partner != "" {
+        // (a half held: its pair's row, whichever side it is on, keeps the gesture's button alive)
+        let p = if fid != "" { "fsp:" } else { "sp:" }
+        [p + hid + "|" + partner, p + partner + "|" + hid]
+      } else if fid != "" {
         ["ft:" + hid]
       } else {
         ["t:" + hid]

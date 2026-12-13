@@ -704,7 +704,13 @@ fn handle_sidebar_intent(store : SidebarStore, intent : shell_ui::ShellIntent) -
           }
           let in_folder = cur_folder_id != ""
           let before_tid = zan_parse_int_opt(before)
-          if container == proto::TAB_DROP_PINNED {
+          if container != proto::TAB_DROP_FAVORITES && zan_tab_in_pair(snap, tid) {
+            let to_folder = container.starts_with(proto::TAB_DROP_FOLDER) && container.length() > proto::TAB_DROP_FOLDER.length()
+            if container == proto::TAB_DROP_PINNED || container == proto::TAB_DROP_TODAY || to_folder {
+              store.call_split_ahead(zan_tabs_unsplit(snap.tabs, tid, container, before_tid), "unsplitTab",
+                zan_unsplit_args(snap, tid, container, before_tid, in_folder, was_pinned, eff_sp))
+            }
+          } else if container == proto::TAB_DROP_PINNED {
             if in_folder {
               (store.invoke)("moveTabToFolder", json_obj_move_tab_to_folder(tid, "", eff_sp))
             }
@@ -764,8 +770,157 @@ fn handle_sidebar_intent(store : SidebarStore, intent : shell_ui::ShellIntent) -
         None => ()
       }
     }
+    shell_ui::ShellIntent::PairSplitTabs(src, dst, side) =>
+      match (zan_parse_int_opt(src), zan_parse_int_opt(dst)) {
+        (Some(a), Some(b)) if a != b =>
+          match zan_tabs_paired(store.snapshot.untracked().tabs, a, b, side == "left") {
+            Some(tabs) => store.call_split_ahead(tabs, "pairSplitTabs", json_obj_pair_split(a, b, side))
+            None => ()
+          }
+        _ => ()
+      }
+    shell_ui::ShellIntent::SwapSplitTab(id_str) =>
+      match zan_parse_int_opt(id_str) {
+        Some(tid) => {
+          store.call_split_ahead(zan_tabs_swapped(store.snapshot.untracked().tabs, tid), "swapSplitPanes", json_obj_int("id", tid))
+        }
+        None => ()
+      }
     _ => ()
   }
+}
+
+///| Whether tab `tid` is one of a Split View pair (another tab shares its split id).
+fn zan_tab_in_pair(snap : SidebarSnapshot, tid : Int) -> Bool {
+  let mut sid = ""
+  for t in snap.tabs {
+    if t.id == tid { sid = t.split_id }
+  }
+  if sid == "" { return false }
+  let mut n = 0
+  for t in snap.tabs {
+    if t.split_id == sid { n += 1 }
+  }
+  n >= 2
+}
+
+///| `tabs` with `src` paired with `dst` as `pairSplitTabs` pairs them: beside it (on its left when `left`), in its list.
+///| None when either is missing or already in a Split View (the host pairs neither: nothing is asked).
+fn zan_tabs_paired(tabs : Array[TabItem], src : Int, dst : Int, left : Bool) -> Option[Array[TabItem]] {
+  let sid = "ahead:\{src}:\{dst}"
+  let mut moved : Option[TabItem] = None
+  let mut target : Option[TabItem] = None
+  for t in tabs {
+    if t.id == src { moved = Some(t) }
+    if t.id == dst { target = Some(t) }
+  }
+  guard moved is Some(m) && target is Some(d) else { return None }
+  if m.split_id != "" || m.in_split || d.split_id != "" || d.in_split {
+    return None
+  }
+  let m2 = TabItem::{ ..m, split_id: sid, in_split: true, pinned: d.pinned, folder_id: d.folder_id, space_id: d.space_id }
+  let out : Array[TabItem] = []
+  for t in tabs {
+    if t.id == src {
+      continue
+    }
+    if t.id == dst {
+      let d2 = TabItem::{ ..t, split_id: sid, in_split: true }
+      if left { out.push(m2); out.push(d2) } else { out.push(d2); out.push(m2) }
+    } else {
+      out.push(t)
+    }
+  }
+  Some(out)
+}
+
+///| `tabs` with the pair of `id` trading sides.
+fn zan_tabs_swapped(tabs : Array[TabItem], id : Int) -> Array[TabItem] {
+  let out = tabs.copy()
+  for i in 0..<out.length() {
+    if out[i].id == id && out[i].split_id != "" {
+      let j = if i + 1 < out.length() && out[i + 1].split_id == out[i].split_id { i + 1 } else if i > 0 && out[i - 1].split_id == out[i].split_id { i - 1 } else { -1 }
+      if j >= 0 {
+        let a = out[i]
+        out[i] = out[j]
+        out[j] = a
+      }
+      return out
+    }
+  }
+  out
+}
+
+///| `tabs` with `tid` out of its pair (and its partner alone) and moved as `unsplitTab` moves it: into a folder where it
+///| stands, else before `before_tid` or at the end of `container` (Pinned or Today).
+fn zan_tabs_unsplit(tabs : Array[TabItem], tid : Int, container : String, before_tid : Option[Int]) -> Array[TabItem] {
+  let mut sid = ""
+  let mut moved : Option[TabItem] = None
+  for t in tabs {
+    if t.id == tid { sid = t.split_id; moved = Some(t) }
+  }
+  guard moved is Some(m) else { return tabs }
+  let folder = container.starts_with(proto::TAB_DROP_FOLDER)
+  let m2 = TabItem::{
+    ..m,
+    split_id: "",
+    in_split: false,
+    pinned: if folder { m.pinned } else { container == proto::TAB_DROP_PINNED },
+    folder_id: if folder { container.slice(proto::TAB_DROP_FOLDER.length(), container.length()) } else { "" },
+  }
+  let before = match before_tid { Some(b) if b != tid => b; _ => -1 }
+  // (into a folder the host leaves the tab where it stands in the strip, its pin kept: only its folder changes)
+  let in_place = folder && before < 0
+  let out : Array[TabItem] = []
+  let mut placed = false
+  for t in tabs {
+    if t.id == tid {
+      if in_place {
+        out.push(m2)
+        placed = true
+      }
+      continue
+    }
+    if t.id == before {
+      out.push(m2)
+      placed = true
+    }
+    out.push(if sid != "" && t.split_id == sid { TabItem::{ ..t, split_id: "", in_split: false } } else { t })
+  }
+  if !placed {
+    // (the end of Pinned is after its last tab; of Today or a folder, the end of the strip)
+    let mut at = out.length()
+    if m2.pinned && !folder {
+      at = 0
+      for k in 0..<out.length() {
+        if out[k].pinned { at = k + 1 }
+      }
+    }
+    out.insert(at, m2)
+  }
+  out
+}
+
+///| `unsplitTab`'s arguments for a Split View half dropped in `container` (before `before_tid`, else at its end): what
+///| `MoveTab` does for a lone tab, said to the host as one call so the pair is split and the tab moved together.
+fn zan_unsplit_args(snap : SidebarSnapshot, tid : Int, container : String, before_tid : Option[Int], in_folder : Bool,
+    was_pinned : Bool, eff_sp : String) -> String {
+  if container.starts_with(proto::TAB_DROP_FOLDER) {
+    let fid = container.slice(proto::TAB_DROP_FOLDER.length(), container.length())
+    return json_obj_unsplit_tab(tid, -1, -1, None, Some(fid), eff_sp)
+  }
+  let pinned = container == proto::TAB_DROP_PINNED
+  let folder = if in_folder { Some("") } else { None }
+  match before_tid {
+    Some(bid) if bid != tid => return json_obj_unsplit_tab(tid, bid, -1, Some(pinned), folder, eff_sp)
+    _ => ()
+  }
+  let mut pinned_cnt = 0
+  for t in snap.tabs {
+    if t.pinned { pinned_cnt += 1 }
+  }
+  let end_idx = if !pinned { snap.tabs.length() - 1 } else if was_pinned && pinned_cnt > 0 { pinned_cnt - 1 } else { pinned_cnt }
+  json_obj_unsplit_tab(tid, -1, if end_idx >= 0 { end_idx } else { 0 }, Some(pinned), folder, eff_sp)
 }
 
 /// Flat non-glass pill button for the sidebar footer (strictly `shell_wash` / `shell_wash_hover`).

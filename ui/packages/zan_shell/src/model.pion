@@ -1629,6 +1629,30 @@ pub fn json_obj_move_tab_index(tab_id : Int, to_index : Int) -> String {
   codec::Json::object(m).stringify()
 }
 
+/// Encodes `{"sourceId", "targetId", "side": "left" | "right"}` for `pairSplitTabs`.
+pub fn json_obj_pair_split(source_id : Int, target_id : Int, side : String) -> String {
+  let m : collections::OrderedMap[String, codec::Json] = collections::OrderedMap::new()
+  m.set("sourceId", codec::Json::number(source_id.to_double()))
+  m.set("targetId", codec::Json::number(target_id.to_double()))
+  m.set("side", codec::Json::string(side))
+  codec::Json::object(m).stringify()
+}
+
+/// Encodes `unsplitTab`: the tab leaves its Split View for before `before_id` or `to_index` (each left out when < 0),
+/// Pinned or not (`pinned`), and a folder (`folder_id`, "" for none; with the Space it is in).
+pub fn json_obj_unsplit_tab(tab_id : Int, before_id : Int, to_index : Int, pinned : Option[Bool], folder_id : Option[String], space_id : String) -> String {
+  let m : collections::OrderedMap[String, codec::Json] = collections::OrderedMap::new()
+  m.set("id", codec::Json::number(tab_id.to_double()))
+  if before_id >= 0 { m.set("beforeId", codec::Json::number(before_id.to_double())) }
+  if to_index >= 0 { m.set("toIndex", codec::Json::number(to_index.to_double())) }
+  if pinned is Some(p) { m.set("pinned", codec::Json::boolean(p)) }
+  if folder_id is Some(f) {
+    m.set("folderId", codec::Json::string(f))
+    if space_id != "" && space_id != "default" { m.set("spaceId", codec::Json::string(space_id)) }
+  }
+  codec::Json::object(m).stringify()
+}
+
 /// Process-shared user theme override ("system" | "light" | "dark") so opening a second
 /// window never resets an explicit Dark/Light choice made in Settings on another window.
 pub let zan_theme_override : signals::Signal[String] = signals::signal("system")
@@ -1714,6 +1738,13 @@ pub struct SidebarStore {
   pub pending_invokes : Map[Int64, (String, String, Int, Int)]
   pub pending_select_fav_fid : signals::Ref[String]
   pub pending_select_favs : Map[Int64, String]
+  ///| The host's last snapshot while a drag-to-split change is drawn ahead of it (`apply_split_ahead`): put back if the
+  ///| host refuses the change, dropped once the host tells a snapshot of its own.
+  split_ahead_of : signals::Ref[Option[SidebarSnapshot]]
+  split_ahead_on : signals::Ref[Bool]
+  ///| the call that change was drawn ahead of (-1 none), and whether the call being made now is it (`track_invoke`)
+  split_ahead_req : signals::Ref[Int64]
+  split_ahead_calling : signals::Ref[Bool]
   pub tab_count : signals::Signal[Int]
   pub pinned_ids : signals::Signal[Array[Int]]
   pub unpinned_ids : signals::Signal[Array[Int]]
@@ -1841,6 +1872,10 @@ pub fn SidebarStore::new(
     pending_invokes: Map::new(),
     pending_select_fav_fid: signals::ref_new(""),
     pending_select_favs: Map::new(),
+    split_ahead_of: signals::ref_new(None),
+    split_ahead_on: signals::ref_new(false),
+    split_ahead_req: signals::ref_new(-1L),
+    split_ahead_calling: signals::ref_new(false),
     tab_count: signals::signal(0),
     pinned_ids: signals::signal([]),
     unpinned_ids: signals::signal([]),
@@ -2003,6 +2038,10 @@ pub fn SidebarStore::folder_tabs_signal(self : SidebarStore, fid : String) -> si
 pub fn SidebarStore::track_invoke(self : SidebarStore, req_id : Int64, method : String) -> Unit {
   let sp_epoch = if method == "createSpace" && self.new_space_in_flight.v { self.new_space_epoch.v } else if method == "popupClose" && self.popup.closing.v is Some(old) { old.epoch } else if method.starts_with("popup") { self.popup.epoch.v } else { 0 }
   self.pending_invokes[req_id] = (method, self.active_profile_id.get(), self.last_overlay_seq.v, sp_epoch)
+  if self.split_ahead_calling.v {
+    self.split_ahead_req.v = req_id
+    self.split_ahead_calling.v = false
+  }
   if method == "selectFavorite" && self.pending_select_fav_fid.v != "" {
     self.pending_select_favs[req_id] = self.pending_select_fav_fid.v
     self.pending_select_fav_fid.v = ""
@@ -2135,6 +2174,19 @@ pub fn SidebarStore::handle_invoke_reply(
       }
       return
     }
+  }
+  // (refused, a change drawn ahead goes back to the host's last snapshot; a host from before drag-to-split does nothing
+  // with these: the drop just does not happen, as on a stale target, and says nothing)
+  // (only the call a change was drawn ahead of answers for it: yes, it stands; no, the host's last snapshot is back)
+  if req_id == self.split_ahead_req.v {
+    self.split_ahead_req.v = -1L
+    match self.split_ahead_of.v {
+      Some(base) if !ok => self.apply_snapshot(base)
+      _ => self.split_ahead_of.v = None
+    }
+  }
+  if (method == "pairSplitTabs" || method == "unsplitTab") && !ok && payload_json == "\"unknown_method\"" {
+    return
   }
   if method == "createSpace" && origin_space_epoch > 0 {
     if origin_space_epoch != self.new_space_epoch.v { return }
@@ -2418,6 +2470,9 @@ pub fn SidebarStore::apply_overlay_only(self : SidebarStore, ov : OverlayState) 
 }
 
 pub fn SidebarStore::apply_snapshot(self : SidebarStore, snap : SidebarSnapshot) -> Unit {
+  if !self.split_ahead_on.v {
+    self.split_ahead_of.v = None
+  }
   let prev = self.snapshot.untracked()
   let had = self.has_applied_snapshot.v
   if snapshot_active_tab_closed(had, prev, snap) {
@@ -2438,6 +2493,23 @@ pub fn SidebarStore::apply_snapshot(self : SidebarStore, snap : SidebarSnapshot)
   } else {
     apply()
   }
+}
+
+///| Calls `method` for a pair made, swapped or split by a drop, drawn at once as `tabs` ahead of the host's snapshot of
+///| it (the dropped row never springs back to where it was for the frames the host takes). The host's own snapshot, or
+///| its yes to this call, then stands; its no puts its last snapshot back (`handle_invoke_reply`).
+pub fn SidebarStore::call_split_ahead(self : SidebarStore, tabs : Array[TabItem], method : String, args : String) -> Unit {
+  // (neither carries the popup's close receipt: put back or drawn ahead, no popup closes again)
+  let now = SidebarSnapshot::{ ..self.snapshot.untracked(), popup_closed: None }
+  if self.split_ahead_of.v is None {
+    self.split_ahead_of.v = Some(now)
+  }
+  self.split_ahead_on.v = true
+  self.apply_snapshot(SidebarSnapshot::{ ..now, tabs })
+  self.split_ahead_on.v = false
+  self.split_ahead_calling.v = true
+  (self.invoke)(method, args)
+  self.split_ahead_calling.v = false
 }
 
 ///| Whether `next` removed `prev`'s active tab and moved selection to another tab in the same Profile and Space.
