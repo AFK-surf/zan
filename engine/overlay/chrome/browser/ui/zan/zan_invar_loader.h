@@ -49,6 +49,7 @@ class ZanInvarLoader {
   }
   zan_invar_detach_fn detach() const { return detach_; }
   zan_invar_tick_fn tick() const { return tick_; }
+  zan_invar_present_now_fn present_now() const { return present_now_; }
   zan_invar_set_host_pump_fn set_host_pump() const { return set_host_pump_; }
   zan_invar_put_site_icon_fn put_site_icon() const { return put_site_icon_; }
   zan_invar_set_presented_callback_fn set_presented_callback() const {
@@ -108,6 +109,7 @@ class ZanInvarLoader {
   zan_invar_set_sidebar_corners_fn set_sidebar_corners_ = nullptr;
   zan_invar_detach_fn detach_ = nullptr;
   zan_invar_tick_fn tick_ = nullptr;
+  zan_invar_present_now_fn present_now_ = nullptr;
   zan_invar_set_host_pump_fn set_host_pump_ = nullptr;
   zan_invar_set_presented_callback_fn set_presented_callback_ = nullptr;
   zan_invar_request_presented_fn request_presented_ = nullptr;

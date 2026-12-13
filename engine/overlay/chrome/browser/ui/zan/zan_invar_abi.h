@@ -35,6 +35,8 @@ extern "C" {
 #define ZAN_INVAR_CAP_PEEK_RAIL (1u << 4)
 // Exports zan_invar_{set_presented_callback,request_presented,cancel_presented}.
 #define ZAN_INVAR_CAP_PRESENTED (1u << 5)
+// Exports zan_invar_present_now(surface_id) for synchronous warm-reopen present.
+#define ZAN_INVAR_CAP_PRESENT_NOW (1u << 6)
 
 typedef struct ZanInvarRect {
   float x;
@@ -137,6 +139,7 @@ typedef void (*zan_invar_set_sidebar_corners_fn)(int32_t surface_id,
                                                  int32_t bottom_dip);
 typedef void (*zan_invar_detach_fn)(int32_t surface_id);
 typedef void (*zan_invar_tick_fn)(void);
+typedef int32_t (*zan_invar_present_now_fn)(int32_t surface_id);
 typedef void (*zan_invar_set_host_pump_fn)(int32_t active);
 typedef uint32_t (*zan_invar_capabilities_fn)(void);
 // Invar's receipt of a surface's next frame presented (ZAN_INVAR_CAP_PRESENTED):

@@ -209,17 +209,23 @@ int main(int argc, const char **argv) {
     zan_invar_push_snapshot_fn push = dlsym(lib, "zan_invar_push_snapshot");
     zan_invar_detach_fn detach = dlsym(lib, "zan_invar_detach");
     zan_invar_capabilities_fn caps_fn = dlsym(lib, "zan_invar_capabilities");
+    zan_invar_present_now_fn present_now = dlsym(lib, "zan_invar_present_now");
     zan_invar_put_site_icon_fn put_icon = dlsym(lib, "zan_invar_put_site_icon");
-    if (!init || !attach || !nv || !push || !detach || !caps_fn || !put_icon ||
+    if (!init || !attach || !nv || !push || !detach || !caps_fn || !present_now || !put_icon ||
         init(ZAN_INVAR_ABI_VERSION) != 1) {
       fprintf(stderr, "FAIL: ABI symbol lookup or init failed\n");
       return 3;
     }
     const uint32_t expected_caps =
-        ZAN_INVAR_CAP_OVERLAY_DELTA | ZAN_INVAR_CAP_SITE_ICON;
+        ZAN_INVAR_CAP_OVERLAY_DELTA | ZAN_INVAR_CAP_SITE_ICON |
+        ZAN_INVAR_CAP_PRESENT_NOW;
     if ((caps_fn() & expected_caps) != expected_caps) {
       fprintf(stderr, "FAIL: zan_invar_capabilities()=0x%x missing expected 0x%x\n",
               caps_fn(), expected_caps);
+      return 3;
+    }
+    if (present_now(0) != 0 || present_now(999) != 0) {
+      fprintf(stderr, "FAIL: zan_invar_present_now rejected invalid surface_id check\n");
       return 3;
     }
     static const uint8_t kMinPng[67] = {

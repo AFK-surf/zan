@@ -45,6 +45,8 @@ void* mb_embed_view(int32_t w) { (void)w; return 0; }
 static zan_invar_presented_fn g_presented_fn = 0;
 static int32_t g_receipt_wid = 0;
 static uint64_t g_receipt_cancelled = 0;
+static int32_t g_present_now_wid = 0;
+static int g_present_now_calls = 0;
 void mb_embed_set_presented_callback(zan_invar_presented_fn fn) { g_presented_fn = fn; }
 uint64_t mb_embed_request_presented(int32_t wid) {
   g_receipt_wid = wid;
@@ -53,6 +55,11 @@ uint64_t mb_embed_request_presented(int32_t wid) {
 void mb_embed_cancel_presented(int32_t wid, uint64_t ticket) {
   g_receipt_wid = wid;
   g_receipt_cancelled = ticket;
+}
+int32_t mb_embed_present_now(int32_t wid) {
+  g_present_now_wid = wid;
+  ++g_present_now_calls;
+  return 1;
 }
 static void Presented(int32_t wid, uint64_t ticket) { (void)wid; (void)ticket; }
 #endif
@@ -221,9 +228,20 @@ int main(void) {
   Check(zan_invar_request_presented(5) == 77 && g_receipt_wid == 5, "an attached id: Invar's ticket for its window");
   zan_invar_cancel_presented(5, 77);
   Check(g_receipt_cancelled == 77, "withdrawn as asked");
+  Check((zan_invar_capabilities() & ZAN_INVAR_CAP_PRESENT_NOW) != 0, "present_now capability advertised");
+  g_present_now_wid = 0;
+  g_present_now_calls = 0;
+  Check(zan_invar_present_now(0) == 0 && zan_invar_present_now(ZAN_MAX_SURFACES) == 0 && g_present_now_calls == 0,
+        "present_now rejects invalid surface_id without calling Invar");
+  Check(zan_invar_present_now(5) == 1 && g_present_now_wid == 5 && g_present_now_calls == 1,
+        "present_now forwards active surface_id to mb_embed_present_now");
   zan_invar_detach(5);
+  Check(zan_invar_present_now(5) == 0 && g_present_now_calls == 1,
+        "present_now returns 0 for detached/inactive surface_id without calling Invar");
 #else
   Check((zan_invar_capabilities() & ZAN_INVAR_CAP_PRESENTED) == 0, "no receipts where Invar has none");
+  Check((zan_invar_capabilities() & ZAN_INVAR_CAP_PRESENT_NOW) == 0, "no present_now where Invar has none");
+  Check(zan_invar_present_now(5) == 0, "present_now returns 0 on unsupported platforms");
 #endif
 
   if (g_bad) {

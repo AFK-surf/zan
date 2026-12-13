@@ -680,15 +680,24 @@ bool ZanOverlayWidget::Show(base::DictValue request) {
       return false;
     }
     ZanInvarLoader* loader = ZanInvarLoader::Get();
-    if (loader->is_loaded() && loader->tick()) {
-      loader->tick()();
-      if (!can_continue()) {
-        return false;
-      }
-      if (cloak.is_cloaked()) {
-        ::DwmFlush();
+    if (loader->is_loaded()) {
+      bool presented = false;
+      if (loader->present_now() && invar_surface_id_ > 0) {
+        presented = loader->present_now()(invar_surface_id_) != 0;
         if (!can_continue()) {
           return false;
+        }
+      }
+      if (!presented && loader->tick()) {
+        loader->tick()();
+        if (!can_continue()) {
+          return false;
+        }
+        if (cloak.is_cloaked()) {
+          ::DwmFlush();
+          if (!can_continue()) {
+            return false;
+          }
         }
       }
     }
@@ -709,6 +718,16 @@ bool ZanOverlayWidget::Show(base::DictValue request) {
     }
   }
 #else
+  const bool was_showing = IsShowing();
+  if (!was_showing) {
+    ZanInvarLoader* loader = ZanInvarLoader::Get();
+    if (loader->is_loaded() && loader->present_now() && invar_surface_id_ > 0) {
+      (void)loader->present_now()(invar_surface_id_);
+      if (!can_continue()) {
+        return false;
+      }
+    }
+  }
   widget_->Show();
   if (!can_continue()) {
     return false;
