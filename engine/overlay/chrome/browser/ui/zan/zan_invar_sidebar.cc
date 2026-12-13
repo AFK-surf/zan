@@ -42,11 +42,13 @@
 #include "chrome/browser/ui/browser_commands.h"
 #include "chrome/browser/ui/browser_tabstrip.h"
 #include "chrome/browser/ui/browser_window/public/browser_window_interface.h"
+#include "chrome/browser/ui/browser_window/public/create_browser_window.h"
 #include "chrome/browser/ui/browser_window/public/global_browser_collection.h"
 #include "chrome/browser/ui/tabs/split_tab_metrics.h"
 #include "chrome/browser/ui/tabs/tab_enums.h"
 #include "chrome/browser/ui/tabs/tab_strip_model.h"
 #include "chrome/browser/ui/tabs/vertical_tab_strip_state_controller.h"
+#include "chrome/browser/ui/unload_controller.h"
 #include "chrome/browser/ui/views/frame/browser_view.h"
 #include "chrome/browser/ui/zan/zan_boost_manager.h"
 #include "chrome/browser/ui/zan/zan_download_observer.h"
@@ -95,6 +97,7 @@
 #include "third_party/skia/include/core/SkColor.h"
 #include "third_party/skia/include/core/SkRect.h"
 #include "third_party/skia/include/core/SkRegion.h"
+#include "ui/base/base_window.h"
 #include "ui/base/clipboard/scoped_clipboard_writer.h"
 #include "ui/base/page_transition_types.h"
 #include "ui/color/color_id.h"
@@ -592,12 +595,16 @@ ZanInvarSidebar::ZanInvarSidebar(
       window_id_(std::move(window_id)) {
   if (browser_) {
     LiveSidebarsByHost()[browser_] = this;
+    NotifyOtherSidebarsWindowListChanged(browser_->GetProfile(),
+                                         /*exclude_self=*/true);
   }
 }
 
 ZanInvarSidebar::~ZanInvarSidebar() {
   if (browser_) {
     LiveSidebarsByHost().erase(browser_);
+    NotifyOtherSidebarsWindowListChanged(/*profile=*/nullptr,
+                                         /*exclude_self=*/true);
   }
   profile_storage_observation_.Reset();
   profile_manager_observation_.Reset();
@@ -1372,6 +1379,8 @@ void ZanInvarSidebar::OnActiveProfileChanged(BrowserWindowInterface* host,
   SyncExtensionsBridge();
   SyncDownloadObserver();
   SyncBoostManager();
+  NotifyOtherSidebarsWindowListChanged(/*profile=*/nullptr,
+                                       /*exclude_self=*/true);
   BindTopToolbarPreference(active_profile);
   PushSnapshot();
 }
@@ -2454,18 +2463,17 @@ void ZanInvarSidebar::OnTabStripModelChanged(
   if (shell_view_ && shell_view_->overlay())
     shell_view_->overlay()->RefreshPopupMouseAccess();
   const std::string active_pid = GetActiveProfileId();
-#if BUILDFLAG(IS_WIN)
   auto weak_self = weak_factory_.GetWeakPtr();
-#endif
   const std::string favicon_scope = GetFaviconScopeKey();
   bool favicon_pushed = false;
+  bool inserted_real = false;
+  bool removed_real = false;
   if (change.type() == TabStripModelChange::kInserted) {
     if (auto* active = GetActiveBrowser()) {
       if (auto space = TakeRestoredWindowSpace(active)) {
         active_space_id_ = std::move(*space);
       }
     }
-    bool inserted_real = false;
     for (const auto& inserted : change.GetInsert()->contents) {
       if (!inserted.contents) {
         continue;
@@ -2707,6 +2715,9 @@ void ZanInvarSidebar::OnTabStripModelChanged(
       if (!removed.contents) {
         continue;
       }
+      if (!IsEmptyPlaceholderTab(removed.contents)) {
+        removed_real = true;
+      }
       ForgetFaviconSource(removed.contents);
       const int tid =
           sessions::SessionTabHelper::IdForTab(removed.contents).id();
@@ -2722,6 +2733,12 @@ void ZanInvarSidebar::OnTabStripModelChanged(
     }
   }
   PushSnapshot();
+  if (weak_self && (inserted_real || removed_real) &&
+      LiveSidebarsByHost().size() > 1) {
+    BrowserWindowInterface* active = GetActiveBrowser();
+    NotifyOtherSidebarsWindowListChanged(
+        active ? active->GetProfile() : nullptr, /*exclude_self=*/true);
+  }
 #if BUILDFLAG(IS_WIN)
   if (selection.active_tab_changed() && weak_self && weak_self->host_view_) {
     // Keep an active Flyout sidebar above the newly activated tab's
@@ -3614,6 +3631,16 @@ void ZanInvarSidebar::HandleInvokeJson(uint64_t req_id,
         base::BindOnce(&LaunchUpdaterRelaunch, user_data_dir, exe_dir),
         base::BindOnce(&ZanInvarSidebar::OnUpdaterRelaunchLaunched,
                        weak_factory_.GetWeakPtr(), reply_surface_id, req_id));
+    return;
+  }
+
+  if (method == "detachTabToNewWindow") {
+    HandleDetachTabToNewWindow(model, params, reply_surface_id, req_id);
+    return;
+  }
+
+  if (method == "moveTabToWindow") {
+    HandleMoveTabToWindow(model, params, reply_surface_id, req_id);
     return;
   }
 
@@ -5248,8 +5275,10 @@ base::DictValue ZanInvarSidebar::BuildSnapshot() const {
   caps.Set("tabBatchV1", true);
   // (batchTabs ops `space` and `split`)
   caps.Set("tabBatchV2", true);
+  caps.Set("tabTearOffV1", true);
   snap.Set("hostCaps", std::move(caps));
   snap.Set("windowId", window_id_);
+  snap.Set("otherWindows", BuildOtherWindowsList());
   snap.Set("activeProfileId", active_profile_id);
   snap.Set("activeSpaceId", active_space_id_);
   const bool is_off_the_record =
@@ -7038,6 +7067,709 @@ void ZanInvarSidebar::HandleTabBatch(TabStripModel* model,
   result.Set("waiting", waiting);
   result.Set("stopped", stopped);
   Reply(reply_surface_id, req_id, true, base::Value(std::move(result)));
+}
+
+// Tab Tear-off (`detachTabToNewWindow`, `moveTabToWindow`, `otherWindows`).
+namespace {
+
+BrowserWindowInterface* FindBrowserForProfileOnHost(
+    BrowserWindowInterface* host,
+    Profile* profile) {
+  if (!host || !profile) {
+    return nullptr;
+  }
+  if (host->GetProfile() == profile) {
+    return host;
+  }
+  if (auto* mgr = ZanWindowGroupManager::GetInstance()) {
+    if (ZanWindowGroup* group = mgr->GetGroupForHost(host)) {
+      if (BrowserWindowInterface* active_member = group->active_member();
+          active_member && active_member->GetProfile() == profile) {
+        return active_member;
+      }
+      for (const auto& [m_prof, m_browser] : group->GetSurvivingMembers()) {
+        if (m_prof == profile && m_browser) {
+          return m_browser;
+        }
+      }
+    }
+  }
+  return nullptr;
+}
+
+bool ParseTearOffTabIds(const base::DictValue& params,
+                        std::vector<int>* out_ids,
+                        std::string* err) {
+  out_ids->clear();
+  if (const base::Value* ids_val = params.Find("ids");
+      ids_val && !ids_val->is_none()) {
+    const base::ListValue* list = ids_val->GetIfList();
+    if (!list) {
+      *err = "invalid_ids";
+      return false;
+    }
+    out_ids->reserve(list->size());
+    for (const base::Value& item : *list) {
+      if (!item.is_int()) {
+        *err = "invalid_ids";
+        return false;
+      }
+      out_ids->push_back(item.GetInt());
+    }
+    return true;
+  }
+  if (const base::Value* id_val = params.Find("id");
+      id_val && !id_val->is_none()) {
+    if (!id_val->is_int()) {
+      *err = "invalid_ids";
+      return false;
+    }
+    out_ids->push_back(id_val->GetInt());
+    return true;
+  }
+  *err = "no_tabs";
+  return false;
+}
+
+std::vector<zan::TabTearOffStripTab> BuildStripTabsForTearOff(
+    TabStripModel* model) {
+  std::vector<zan::TabTearOffStripTab> out;
+  if (!model) {
+    return out;
+  }
+  out.reserve(static_cast<size_t>(model->count()));
+  for (int i = 0; i < model->count(); ++i) {
+    content::WebContents* wc = model->GetWebContentsAt(i);
+    zan::TabTearOffStripTab tab;
+    tab.index = i;
+    tab.id = wc ? sessions::SessionTabHelper::IdForTab(wc).id() : -1;
+    tab.is_placeholder = IsEmptyPlaceholderTab(wc);
+    tab.pinned = model->IsTabPinned(i);
+    if (const auto split = model->GetSplitForTab(i); split.has_value()) {
+      tab.split_id = split->ToString();
+    }
+    out.push_back(std::move(tab));
+  }
+  return out;
+}
+
+base::DictValue MakeTearOffError(const std::string& reason) {
+  base::DictValue err;
+  err.Set("ok", false);
+  err.Set("reason", reason);
+  return err;
+}
+
+base::DictValue MakeTearOffSuccess(int moved_count,
+                                   const std::string& target_window_id) {
+  base::DictValue res;
+  res.Set("ok", true);
+  res.Set("movedCount", moved_count);
+  res.Set("targetWindowId", target_window_id);
+  return res;
+}
+
+bool IsBrowserClosing(BrowserWindowInterface* b) {
+  const UnloadController* uc = b ? UnloadController::From(b) : nullptr;
+  return uc &&
+         (uc->is_attempting_to_close_browser() || uc->is_delete_scheduled());
+}
+
+void CloseEmptyTargetWindow(BrowserWindowInterface* b) {
+  if (b && b->GetTabStripModel() && b->GetTabStripModel()->empty() &&
+      b->GetWindow()) {
+    b->GetWindow()->Close();
+  }
+}
+
+std::vector<split_tabs::SplitTabId> CollectLiveSplitIdsToBreak(
+    TabStripModel* model,
+    const std::vector<int>& split_break_indices) {
+  std::vector<split_tabs::SplitTabId> out;
+  out.reserve(split_break_indices.size());
+  for (int break_idx : split_break_indices) {
+    if (break_idx >= 0 && break_idx < model->count()) {
+      if (const auto sid = model->GetSplitForTab(break_idx); sid.has_value()) {
+        if (std::find(out.begin(), out.end(), *sid) == out.end()) {
+          out.push_back(*sid);
+        }
+      }
+    }
+  }
+  return out;
+}
+
+}  // namespace
+
+void ZanInvarSidebar::NotifyOtherSidebarsWindowListChanged(Profile* profile,
+                                                           bool exclude_self) {
+  if (g_browser_process && g_browser_process->IsShuttingDown()) {
+    return;
+  }
+  std::vector<base::WeakPtr<ZanInvarSidebar>> targets;
+  for (const auto& [host, sb] : LiveSidebarsByHost()) {
+    if (!sb || (exclude_self && sb == this) || !sb->IsAttached()) {
+      continue;
+    }
+    if (profile != nullptr) {
+      BrowserWindowInterface* sb_active = sb->GetActiveBrowser();
+      Profile* sb_profile =
+          sb_active ? sb_active->GetProfile() : (host ? host->GetProfile() : nullptr);
+      if (sb_profile != profile && (!host || host->GetProfile() != profile)) {
+        continue;
+      }
+    }
+    targets.push_back(sb->weak_factory_.GetWeakPtr());
+  }
+  if (targets.empty() || !base::SequencedTaskRunner::HasCurrentDefault()) {
+    return;
+  }
+  base::SequencedTaskRunner::GetCurrentDefault()->PostTask(
+      FROM_HERE,
+      base::BindOnce(
+          [](std::vector<base::WeakPtr<ZanInvarSidebar>> list) {
+            for (const auto& other : list) {
+              if (other && other->IsAttached()) {
+                other->ScheduleCoalescedSnapshot();
+              }
+            }
+          },
+          std::move(targets)));
+}
+
+base::ListValue ZanInvarSidebar::BuildOtherWindowsList() const {
+  base::ListValue out;
+  BrowserWindowInterface* active_browser = GetActiveBrowser();
+  Profile* src_profile = active_browser ? active_browser->GetProfile() : nullptr;
+  auto* collection = GlobalBrowserCollection::GetInstance();
+  if (!src_profile || !collection) {
+    return out;
+  }
+
+  std::vector<zan::OtherWindowCandidateInput> candidates;
+  const auto& live_sidebars = LiveSidebarsByHost();
+  collection->ForEach(
+      [&](BrowserWindowInterface* b) {
+        if (!b || b->GetType() != BrowserWindowInterface::TYPE_NORMAL ||
+            IsMemberBrowser(b)) {
+          return true;
+        }
+        auto sit = live_sidebars.find(b);
+        if (sit == live_sidebars.end() || !sit->second) {
+          return true;
+        }
+        ZanInvarSidebar* sb = sit->second;
+        BrowserWindowInterface* profile_browser =
+            FindBrowserForProfileOnHost(b, src_profile);
+
+        zan::OtherWindowCandidateInput in;
+        in.window_id = sb->window_id();
+        in.is_self = (b == browser_ || sb == this);
+        in.is_normal = (b->GetType() == BrowserWindowInterface::TYPE_NORMAL);
+        in.is_member = IsMemberBrowser(b);
+        in.is_closing = IsBrowserClosing(b) || IsBrowserClosing(profile_browser);
+        in.profile_matches = (profile_browser != nullptr);
+
+        if (profile_browser && profile_browser->GetTabStripModel()) {
+          TabStripModel* m = profile_browser->GetTabStripModel();
+          int real_count = 0;
+          std::string fallback_title;
+          for (int i = 0; i < m->count(); ++i) {
+            content::WebContents* wc = m->GetWebContentsAt(i);
+            if (!wc || IsEmptyPlaceholderTab(wc)) {
+              continue;
+            }
+            ++real_count;
+            if (fallback_title.empty()) {
+              fallback_title = base::UTF16ToUTF8(wc->GetTitle());
+            }
+          }
+          in.real_tab_count = real_count;
+          content::WebContents* active_wc = m->GetActiveWebContents();
+          if (active_wc && !IsEmptyPlaceholderTab(active_wc)) {
+            in.active_tab_title = base::UTF16ToUTF8(active_wc->GetTitle());
+          }
+          if (in.active_tab_title.empty()) {
+            in.active_tab_title = std::move(fallback_title);
+          }
+        }
+        candidates.push_back(std::move(in));
+        return true;
+      },
+      BrowserCollection::Order::kActivation);
+
+  for (const auto& item : zan::BuildOtherWindowsCandidates(candidates)) {
+    base::DictValue entry;
+    entry.Set("windowId", item.window_id);
+    entry.Set("title", item.title);
+    entry.Set("tabCount", item.tab_count);
+    out.Append(std::move(entry));
+  }
+  return out;
+}
+
+void ZanInvarSidebar::HandleDetachTabToNewWindow(TabStripModel* model,
+                                                 const base::DictValue& params,
+                                                 int32_t reply_surface_id,
+                                                 uint64_t req_id) {
+  std::vector<int> requested_ids;
+  std::string parse_err;
+  if (!ParseTearOffTabIds(params, &requested_ids, &parse_err)) {
+    Reply(reply_surface_id, req_id, false,
+          base::Value(MakeTearOffError(parse_err)));
+    return;
+  }
+
+  BrowserWindowInterface* src_browser = GetActiveBrowser();
+  Profile* src_profile = src_browser ? src_browser->GetProfile() : nullptr;
+  if (!src_browser || !src_profile || !model ||
+      src_browser->GetTabStripModel() != model) {
+    Reply(reply_surface_id, req_id, false,
+          base::Value(MakeTearOffError("no_active_browser")));
+    return;
+  }
+
+  zan::TabTearOffPlanInput input;
+  input.target_kind = zan::TabTearOffTargetKind::kNewWindow;
+  input.requested_ids = std::move(requested_ids);
+  input.strip_tabs = BuildStripTabsForTearOff(model);
+  const zan::TabTearOffPlan plan = zan::PlanTabTearOff(input);
+  if (!plan.ok) {
+    Reply(reply_surface_id, req_id, false,
+          base::Value(MakeTearOffError(plan.reason)));
+    return;
+  }
+
+  if (GetBrowserWindowCreationStatusForProfile(*src_profile) !=
+      BrowserWindowInterface::CreationStatus::kOk) {
+    Reply(reply_surface_id, req_id, false,
+          base::Value(MakeTearOffError("window_creation_blocked")));
+    return;
+  }
+
+  auto weak = weak_factory_.GetWeakPtr();
+  ZanTabBatchStripWatch strip(model);
+  auto alive = [&]() -> bool {
+    if (!weak || strip.gone) {
+      return false;
+    }
+    BrowserWindowInterface* now = GetActiveBrowser();
+    return now == src_browser && now->GetTabStripModel() == model;
+  };
+
+  const std::string pid = GetActiveProfileId();
+  ZanSnapshotBatchGuard guard(weak);
+
+  // Create the destination window BEFORE mutating/breaking any source splits so
+  // a failed CreateBrowserWindow leaves the source window untouched.
+  BrowserWindowCreateParams create_params(src_profile,
+                                          /*from_user_gesture=*/true);
+  BrowserWindowInterface* target = CreateBrowserWindow(std::move(create_params));
+  if (!weak) {
+    CloseEmptyTargetWindow(target);
+    return;
+  }
+  if (!target || !target->GetTabStripModel()) {
+    CloseEmptyTargetWindow(target);
+    guard.Finish();
+    if (weak) {
+      Reply(reply_surface_id, req_id, false,
+            base::Value(MakeTearOffError("window_creation_failed")));
+    }
+    return;
+  }
+  base::WeakPtr<BrowserWindowInterface> target_browser_weak =
+      target->GetWeakPtr();
+  if (!alive()) {
+    CloseEmptyTargetWindow(target_browser_weak.get());
+    guard.Finish();
+    if (weak) {
+      Reply(reply_surface_id, req_id, false,
+            base::Value(MakeTearOffError("strip_changed")));
+    }
+    return;
+  }
+
+  // Re-plan against the live strip after CreateBrowserWindow to compute fresh
+  // indices, only-tab guard, and partial splits to break.
+  auto replan_live = [&]() -> zan::TabTearOffPlan {
+    zan::TabTearOffPlanInput live_in;
+    live_in.target_kind = zan::TabTearOffTargetKind::kNewWindow;
+    live_in.requested_ids = plan.movable_ids;
+    live_in.strip_tabs = BuildStripTabsForTearOff(model);
+    return zan::PlanTabTearOff(live_in);
+  };
+
+  zan::TabTearOffPlan live_plan = replan_live();
+  if (!live_plan.ok) {
+    CloseEmptyTargetWindow(target_browser_weak.get());
+    guard.Finish();
+    if (weak) {
+      Reply(reply_surface_id, req_id, false,
+            base::Value(MakeTearOffError(live_plan.reason)));
+    }
+    return;
+  }
+
+  for (const auto& sid :
+       CollectLiveSplitIdsToBreak(model, live_plan.split_break_indices)) {
+    model->RemoveSplit(sid);
+    if (!weak) {
+      CloseEmptyTargetWindow(target_browser_weak.get());
+      return;
+    }
+    if (!alive() || !target_browser_weak ||
+        !target_browser_weak->GetTabStripModel()) {
+      CloseEmptyTargetWindow(target_browser_weak.get());
+      guard.Finish();
+      if (weak) {
+        Reply(reply_surface_id, req_id, false,
+              base::Value(MakeTearOffError("strip_changed")));
+      }
+      return;
+    }
+  }
+
+  zan::TabTearOffPlan final_plan = replan_live();
+  if (!final_plan.ok) {
+    CloseEmptyTargetWindow(target_browser_weak.get());
+    guard.Finish();
+    if (weak) {
+      Reply(reply_surface_id, req_id, false,
+            base::Value(MakeTearOffError(final_plan.reason)));
+    }
+    return;
+  }
+
+  // Resolve primary detached tab's Space (prefer active tab if being detached,
+  // else first detached tab) so the new window inherits it instead of resetting
+  // to Space 1 on OnSharedStoreRead -> ReconcileActiveSpaceId.
+  int primary_tid = final_plan.movable_ids.front();
+  if (content::WebContents* active_wc = model->GetActiveWebContents()) {
+    const int active_tid = sessions::SessionTabHelper::IdForTab(active_wc).id();
+    if (std::find(final_plan.movable_ids.begin(), final_plan.movable_ids.end(),
+                  active_tid) != final_plan.movable_ids.end()) {
+      primary_tid = active_tid;
+    }
+  }
+  std::string detached_space_id = active_space_id_;
+
+  // Stash normalized cross-window placement: preserve Space (falling back to
+  // active_space_id_) and clear folder_id / essential binding so the new window
+  // never inherits a dangling folderId or stale essential binding.
+  if (!pid.empty()) {
+    auto& handoff = GlobalTabPlacementHandoff();
+    auto pit = tab_placements_by_profile_.find(pid);
+    for (int tid : final_plan.movable_ids) {
+      std::string space_id = active_space_id_;
+      if (pit != tab_placements_by_profile_.end()) {
+        if (auto tit = pit->second.find(tid);
+            tit != pit->second.end() && !tit->second.space_id.empty()) {
+          space_id = tit->second.space_id;
+        }
+      }
+      if (tid == primary_tid && !space_id.empty()) {
+        detached_space_id = space_id;
+      }
+      if (!space_id.empty()) {
+        handoff.Stash(pid, tid, std::move(space_id), std::string());
+      }
+    }
+  }
+
+  const int moved_count = static_cast<int>(final_plan.movable_indices.size());
+  chrome::MoveTabsToExistingWindow(src_browser, target_browser_weak.get(),
+                                   final_plan.movable_indices);
+  if (!weak) {
+    return;
+  }
+
+  if (!pid.empty()) {
+    if (auto pit = tab_placements_by_profile_.find(pid);
+        pit != tab_placements_by_profile_.end()) {
+      for (int tid : final_plan.movable_ids) {
+        pit->second.erase(tid);
+      }
+    }
+  }
+
+  std::string target_window_id;
+  if (target_browser_weak) {
+    if (target_browser_weak->GetWindow()) {
+      target_browser_weak->GetWindow()->Show();
+      target_browser_weak->GetWindow()->Activate();
+      if (!weak) {
+        return;
+      }
+    }
+    if (target_browser_weak) {
+      if (ZanInvarSidebar* target_sb =
+              FindSidebarForBrowser(target_browser_weak.get())) {
+        target_window_id = target_sb->window_id();
+        if (target_sb->active_space_id_.empty() && !detached_space_id.empty()) {
+          target_sb->active_space_id_ = detached_space_id;
+          SaveWindowSpace(target_browser_weak.get(),
+                          target_sb->active_space_id_);
+        }
+        target_sb->PushSnapshot();
+        if (!weak) {
+          return;
+        }
+      }
+    }
+  }
+
+  guard.RequestForcePush();
+  guard.Finish();
+  if (!weak) {
+    return;
+  }
+  NotifyOtherSidebarsWindowListChanged(src_profile, /*exclude_self=*/true);
+  Reply(reply_surface_id, req_id, true,
+        base::Value(MakeTearOffSuccess(moved_count, target_window_id)));
+}
+
+void ZanInvarSidebar::HandleMoveTabToWindow(TabStripModel* model,
+                                            const base::DictValue& params,
+                                            int32_t reply_surface_id,
+                                            uint64_t req_id) {
+  std::vector<int> requested_ids;
+  std::string parse_err;
+  if (!ParseTearOffTabIds(params, &requested_ids, &parse_err)) {
+    Reply(reply_surface_id, req_id, false,
+          base::Value(MakeTearOffError(parse_err)));
+    return;
+  }
+
+  const std::string* target_wid_ptr = params.FindString("targetWindowId");
+  const std::string target_wid =
+      target_wid_ptr ? *target_wid_ptr : std::string();
+
+  BrowserWindowInterface* src_browser = GetActiveBrowser();
+  Profile* src_profile = src_browser ? src_browser->GetProfile() : nullptr;
+  if (!src_browser || !src_profile || !model ||
+      src_browser->GetTabStripModel() != model) {
+    Reply(reply_surface_id, req_id, false,
+          base::Value(MakeTearOffError("no_active_browser")));
+    return;
+  }
+
+  BrowserWindowInterface* target_host = nullptr;
+  ZanInvarSidebar* target_sb = nullptr;
+  if (!target_wid.empty()) {
+    for (const auto& [host, sb] : LiveSidebarsByHost()) {
+      if (sb && sb->window_id() == target_wid) {
+        target_host = host;
+        target_sb = sb;
+        break;
+      }
+    }
+  }
+
+  zan::TabTearOffTargetWindow tw;
+  tw.window_id = target_wid;
+  if (!target_wid.empty() && target_wid == window_id_) {
+    tw.is_self = true;
+  }
+  if (target_host && target_sb) {
+    BrowserWindowInterface* matched_browser =
+        FindBrowserForProfileOnHost(target_host, src_profile);
+    tw.exists = true;
+    tw.is_self = (target_host == browser_ || target_sb == this);
+    tw.is_normal =
+        (target_host->GetType() == BrowserWindowInterface::TYPE_NORMAL);
+    tw.is_member = IsMemberBrowser(target_host);
+    tw.is_closing =
+        IsBrowserClosing(target_host) || IsBrowserClosing(matched_browser);
+    tw.profile_matches = (matched_browser != nullptr);
+  }
+
+  zan::TabTearOffPlanInput input;
+  input.target_kind = zan::TabTearOffTargetKind::kExistingWindow;
+  input.requested_ids = std::move(requested_ids);
+  input.strip_tabs = BuildStripTabsForTearOff(model);
+  input.target_window = std::move(tw);
+  const zan::TabTearOffPlan plan = zan::PlanTabTearOff(input);
+  if (!plan.ok) {
+    Reply(reply_surface_id, req_id, false,
+          base::Value(MakeTearOffError(plan.reason)));
+    return;
+  }
+
+  auto weak = weak_factory_.GetWeakPtr();
+  auto target_sb_weak = target_sb->weak_factory_.GetWeakPtr();
+  base::WeakPtr<BrowserWindowInterface> target_host_weak =
+      target_host->GetWeakPtr();
+  ZanTabBatchStripWatch strip(model);
+  auto alive = [&]() -> bool {
+    if (!weak || strip.gone) {
+      return false;
+    }
+    BrowserWindowInterface* now = GetActiveBrowser();
+    return now == src_browser && now->GetTabStripModel() == model;
+  };
+
+  const std::string pid = GetActiveProfileId();
+  ZanSnapshotBatchGuard guard(weak);
+
+  // Switch the destination ZanWindowGroup to `src_profile` and verify the
+  // target Browser BEFORE executing any destructive RemoveSplit on the source.
+  if (auto* mgr = ZanWindowGroupManager::GetInstance()) {
+    if (ZanWindowGroup* target_group =
+            mgr->GetGroupForHost(target_host_weak.get());
+        target_group && target_group->active_profile() != src_profile) {
+      if (!target_group->ShowProfile(src_profile, GURL())) {
+        guard.Finish();
+        if (weak) {
+          Reply(reply_surface_id, req_id, false,
+                base::Value(MakeTearOffError("target_window_unavailable")));
+        }
+        return;
+      }
+      if (!weak) {
+        return;
+      }
+      if (!alive() || !target_sb_weak || !target_host_weak) {
+        guard.Finish();
+        if (weak) {
+          Reply(reply_surface_id, req_id, false,
+                base::Value(MakeTearOffError("strip_changed")));
+        }
+        return;
+      }
+    }
+  }
+
+  BrowserWindowInterface* target_browser = target_sb_weak->GetActiveBrowser();
+  if (!target_browser || target_browser == src_browser ||
+      target_browser->GetProfile() != src_profile ||
+      !target_browser->GetTabStripModel() ||
+      IsBrowserClosing(target_host_weak.get()) ||
+      IsBrowserClosing(target_browser)) {
+    guard.Finish();
+    if (weak) {
+      const bool closing = IsBrowserClosing(target_host_weak.get()) ||
+                           IsBrowserClosing(target_browser);
+      Reply(reply_surface_id, req_id, false,
+            base::Value(MakeTearOffError(closing ? "target_window_closing"
+                                                 : "target_window_unavailable")));
+    }
+    return;
+  }
+  base::WeakPtr<BrowserWindowInterface> target_browser_weak =
+      target_browser->GetWeakPtr();
+
+  auto replan_live = [&]() -> zan::TabTearOffPlan {
+    zan::TabTearOffPlanInput live_in;
+    live_in.target_kind = zan::TabTearOffTargetKind::kExistingWindow;
+    live_in.requested_ids = plan.movable_ids;
+    live_in.strip_tabs = BuildStripTabsForTearOff(model);
+    live_in.target_window.window_id = target_wid;
+    live_in.target_window.exists = true;
+    live_in.target_window.is_normal = true;
+    live_in.target_window.profile_matches = true;
+    return zan::PlanTabTearOff(live_in);
+  };
+
+  zan::TabTearOffPlan live_plan = replan_live();
+  if (!live_plan.ok) {
+    guard.Finish();
+    if (weak) {
+      Reply(reply_surface_id, req_id, false,
+            base::Value(MakeTearOffError(live_plan.reason)));
+    }
+    return;
+  }
+
+  for (const auto& sid :
+       CollectLiveSplitIdsToBreak(model, live_plan.split_break_indices)) {
+    model->RemoveSplit(sid);
+    if (!weak) {
+      return;
+    }
+    if (!alive() || !target_sb_weak || !target_host_weak ||
+        !target_browser_weak || !target_browser_weak->GetTabStripModel() ||
+        IsBrowserClosing(target_host_weak.get()) ||
+        IsBrowserClosing(target_browser_weak.get())) {
+      guard.Finish();
+      if (weak) {
+        Reply(reply_surface_id, req_id, false,
+              base::Value(MakeTearOffError("strip_changed")));
+      }
+      return;
+    }
+  }
+
+  zan::TabTearOffPlan final_plan = replan_live();
+  if (!final_plan.ok) {
+    guard.Finish();
+    if (weak) {
+      Reply(reply_surface_id, req_id, false,
+            base::Value(MakeTearOffError(final_plan.reason)));
+    }
+    return;
+  }
+
+  // Normalize placement into the destination window's active Space with no
+  // dangling folderId / essential binding.
+  if (!pid.empty()) {
+    const std::string target_space = !target_sb_weak->active_space_id_.empty()
+                                         ? target_sb_weak->active_space_id_
+                                         : active_space_id_;
+    auto& handoff = GlobalTabPlacementHandoff();
+    for (int tid : final_plan.movable_ids) {
+      if (!target_space.empty()) {
+        handoff.Stash(pid, tid, target_space, std::string());
+      }
+    }
+  }
+
+  const int moved_count = static_cast<int>(final_plan.movable_indices.size());
+  chrome::MoveTabsToExistingWindow(src_browser, target_browser_weak.get(),
+                                   final_plan.movable_indices);
+  if (!weak) {
+    return;
+  }
+
+  if (!pid.empty()) {
+    if (auto pit = tab_placements_by_profile_.find(pid);
+        pit != tab_placements_by_profile_.end()) {
+      for (int tid : final_plan.movable_ids) {
+        pit->second.erase(tid);
+      }
+    }
+  }
+
+  if (target_host_weak && target_host_weak->GetWindow()) {
+    target_host_weak->GetWindow()->Show();
+    target_host_weak->GetWindow()->Activate();
+    if (!weak) {
+      return;
+    }
+  }
+  if (target_browser_weak && target_browser_weak.get() != target_host_weak.get() &&
+      target_browser_weak->GetWindow()) {
+    target_browser_weak->GetWindow()->Show();
+    if (!weak) {
+      return;
+    }
+  }
+
+  if (target_sb_weak) {
+    target_sb_weak->PushSnapshot();
+    if (!weak) {
+      return;
+    }
+  }
+
+  guard.RequestForcePush();
+  guard.Finish();
+  if (!weak) {
+    return;
+  }
+  NotifyOtherSidebarsWindowListChanged(src_profile, /*exclude_self=*/true);
+  Reply(reply_surface_id, req_id, true,
+        base::Value(MakeTearOffSuccess(moved_count, target_wid)));
 }
 
 }  // namespace zan

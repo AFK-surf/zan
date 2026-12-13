@@ -30,6 +30,7 @@
 #include "chrome/browser/ui/zan/zan_shared_store.h"
 #include "chrome/browser/ui/zan/zan_split_drag_policy.h"
 #include "chrome/browser/ui/zan/zan_tab_batch_policy.h"
+#include "chrome/browser/ui/zan/zan_tab_tearoff_policy.h"
 #include "chrome/browser/ui/zan/zan_toast_policy.h"
 #include "chrome/browser/ui/zan/zan_updater_policy.h"
 #include "chrome/browser/ui/zan/zan_win_layout_policy.h"
@@ -175,6 +176,8 @@ class ZanInvarSidebar : public TabStripModelObserver,
                    base::DictValue event,
                    PopupFocusReturn focus);
   BrowserWindowInterface* GetActiveBrowser() const;
+  const std::string& window_id() const { return window_id_; }
+  bool IsAttached() const { return attached_to_host_view_ && surface_id_ > 0; }
   gfx::Rect PopupWorkArea() const;
   base::DictValue AttachOverlayToSnapshot(
       base::DictValue base_snapshot,
@@ -350,6 +353,17 @@ class ZanInvarSidebar : public TabStripModelObserver,
                         const base::DictValue& params,
                         int32_t reply_surface_id,
                         uint64_t req_id);
+  base::ListValue BuildOtherWindowsList() const;
+  void HandleDetachTabToNewWindow(TabStripModel* model,
+                                  const base::DictValue& params,
+                                  int32_t reply_surface_id,
+                                  uint64_t req_id);
+  void HandleMoveTabToWindow(TabStripModel* model,
+                             const base::DictValue& params,
+                             int32_t reply_surface_id,
+                             uint64_t req_id);
+  void NotifyOtherSidebarsWindowListChanged(Profile* profile,
+                                            bool exclude_self = true);
   zan::TabBatchView BuildTabBatchView(TabStripModel* model) const;
   // The Space the sidebar shows (zan_effective_space_id); `profile_spaces`,
   // when given, takes the Spaces of the active Profile.

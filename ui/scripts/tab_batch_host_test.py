@@ -58,7 +58,7 @@ def take(src: str, start: str, end: str) -> str:
 
 PUSH = take(SIDEBAR_CC, "void ZanInvarSidebar::PushSnapshot()", "std::string ZanInvarSidebar::GetFaviconScopeKey")
 WATCH = take(SIDEBAR_CC, "// Whether the strip a batch runs on still stands", "class ZanSnapshotBatchGuard")
-BATCH = WATCH + take(SIDEBAR_CC, "void ZanInvarSidebar::CloseTabForUser", "}  // namespace zan")
+BATCH = WATCH + take(SIDEBAR_CC, "void ZanInvarSidebar::CloseTabForUser", "// Tab Tear-off (`detachTabToNewWindow`")
 
 HARNESS = r"""
 #include <algorithm>
