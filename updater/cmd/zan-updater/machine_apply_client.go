@@ -27,7 +27,7 @@ func applyMachineInstallerPending(
 	pending state.PendingAppUpdate,
 	selfExe string,
 	installRoot string,
-	elevate func(protectedUpdater, workDir, envPath, installerPath string) (int, error),
+	elevate func(protectedUpdater, workDir, envPath, candidatePath string, isDelta bool) (int, error),
 ) error {
 	if pending.Method != "installer" {
 		return nil
@@ -50,7 +50,7 @@ func applyMachineInstallerPending(
 	// Elevate the root zan-updater.exe (outside Application\) with CWD at installRoot
 	// so neither the process image nor CWD locks Application during NSIS tree swap.
 	protectedUpdater := filepath.Join(installRoot, "zan-updater.exe")
-	code, err := elevate(protectedUpdater, installRoot, cleanEnv, pending.StagedPath)
+	code, err := elevate(protectedUpdater, installRoot, cleanEnv, pending.StagedPath, pending.DeltaFromVersion != "")
 	if err != nil {
 		if code == 0 {
 			code = 1

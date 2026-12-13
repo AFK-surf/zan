@@ -91,7 +91,7 @@ func TestPF64AboutToLowPrivElevationFlow(t *testing.T) {
 	// 1. Invoking apply from Application\zan-updater.exe MUST be rejected before elevation.
 	elevateCalled := false
 	err := applyMachineInstallerPending(paths, pending, filepath.Join(appDir, "zan-updater.exe"), installRoot,
-		func(string, string, string, string) (int, error) {
+		func(string, string, string, string, bool) (int, error) {
 			elevateCalled = true
 			return 0, nil
 		})
@@ -110,9 +110,10 @@ func TestPF64AboutToLowPrivElevationFlow(t *testing.T) {
 		t.Fatalf("chdir into appDir: %v", err)
 	}
 	var gotUpdater, gotWorkDir, gotEnv, gotInstaller string
+	var gotIsDelta bool
 	err = applyMachineInstallerPending(paths, pending, filepath.Join(installRoot, "zan-updater.exe"), installRoot,
-		func(protectedUpdater, workDir, envPath, installerPath string) (int, error) {
-			gotUpdater, gotWorkDir, gotEnv, gotInstaller = protectedUpdater, workDir, envPath, installerPath
+		func(protectedUpdater, workDir, envPath, installerPath string, isDelta bool) (int, error) {
+			gotUpdater, gotWorkDir, gotEnv, gotInstaller, gotIsDelta = protectedUpdater, workDir, envPath, installerPath, isDelta
 			// On Windows, renaming appDir fails if this waiting low-priv process still has CWD == appDir.
 			oldAppDir := appDir + ".old"
 			if renErr := os.Rename(appDir, oldAppDir); renErr != nil {
@@ -130,9 +131,9 @@ func TestPF64AboutToLowPrivElevationFlow(t *testing.T) {
 		t.Fatalf("root zan-updater.exe applyMachineInstallerPending failed: %v", err)
 	}
 	wantUpdater := filepath.Join(installRoot, "zan-updater.exe")
-	if gotUpdater != wantUpdater || gotWorkDir != installRoot || gotEnv != stagedEnv || gotInstaller != stagedExe {
-		t.Fatalf("elevation args mismatch:\n got=(%q, %q, %q, %q)\nwant=(%q, %q, %q, %q)",
-			gotUpdater, gotWorkDir, gotEnv, gotInstaller, wantUpdater, installRoot, stagedEnv, stagedExe)
+	if gotUpdater != wantUpdater || gotWorkDir != installRoot || gotEnv != stagedEnv || gotInstaller != stagedExe || gotIsDelta {
+		t.Fatalf("elevation args mismatch:\n got=(%q, %q, %q, %q, isDelta=%v)\nwant=(%q, %q, %q, %q, isDelta=false)",
+			gotUpdater, gotWorkDir, gotEnv, gotInstaller, gotIsDelta, wantUpdater, installRoot, stagedEnv, stagedExe)
 	}
 	for _, removed := range []string{paths.PendingFile, stagedExe, stagedEnv} {
 		if _, statErr := os.Stat(removed); !errors.Is(statErr, os.ErrNotExist) {
@@ -331,5 +332,81 @@ func TestReadCheckBundleVersionMachineVsUser(t *testing.T) {
 	}
 	if _, err := readCheckBundleVersion(verFile, true); err == nil {
 		t.Fatalf("machine check must still enforce 32-byte Windows SFX limit")
+	}
+}
+
+func TestPF64AboutToLowPrivDeltaElevationFlow(t *testing.T) {
+	installRoot := t.TempDir()
+	appDir := filepath.Join(installRoot, platform.MachineAppDirName)
+	if err := os.MkdirAll(appDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(installRoot, ".zan-installed"), []byte("zan=0.4.6\r\n"+platform.MachineLayoutMarkerLine+"\r\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(appDir, "zan-version.json"), []byte(`{"version":"0.4.6","platform":"win32-x64"}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	for _, prog := range []string{filepath.Join(platform.MachineAppDirName, "chrome.exe"), "ZanLauncher.exe", "zan-updater.exe", "Uninstall.exe"} {
+		if err := os.WriteFile(filepath.Join(installRoot, prog), []byte("x"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	userData := t.TempDir()
+	paths := state.NewPaths(userData)
+	if err := os.MkdirAll(paths.StagedDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	deltaBytes := []byte("verified-zdelta-0.4.6-to-0.4.7-payload")
+	sum := sha256.Sum256(deltaBytes)
+	deltaSHA := hex.EncodeToString(sum[:])
+	stagedDelta := filepath.Join(paths.StagedDir, "Zan-Delta-0.4.7-from-0.4.6-win32-x64.zdelta")
+	stagedEnv := filepath.Join(paths.StagedDir, "Zan-Delta-0.4.7-latest.json")
+	if err := os.WriteFile(stagedDelta, deltaBytes, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(stagedEnv, []byte(`{"schemaVersion":1}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	pending := state.PendingAppUpdate{
+		Version:          "0.4.7",
+		FromVersion:      "0.4.6",
+		DeltaFromVersion: "0.4.6",
+		Method:           "installer",
+		StagedPath:       stagedDelta,
+		EnvelopePath:     stagedEnv,
+		InstallerSHA256:  deltaSHA,
+		DownloadedBytes:  int64(len(deltaBytes)),
+		FullArchiveBytes: 200 * 1024 * 1024,
+	}
+	if err := state.WriteJSONAtomic(paths.PendingFile, pending); err != nil {
+		t.Fatal(err)
+	}
+
+	origWD, wdErr := os.Getwd()
+	if wdErr == nil {
+		defer os.Chdir(origWD)
+	}
+	var gotIsDelta bool
+	var gotCand string
+	err := applyMachineInstallerPending(paths, pending, filepath.Join(installRoot, "zan-updater.exe"), installRoot,
+		func(protectedUpdater, workDir, envPath, candidatePath string, isDelta bool) (int, error) {
+			gotIsDelta, gotCand = isDelta, candidatePath
+			if err := os.WriteFile(filepath.Join(appDir, "zan-version.json"), []byte(`{"version":"0.4.7","platform":"win32-x64"}`), 0o644); err != nil {
+				return 1, err
+			}
+			return 0, os.WriteFile(filepath.Join(installRoot, ".zan-installed"), []byte("zan=0.4.7\r\n"+platform.MachineLayoutMarkerLine+"\r\n"), 0o644)
+		})
+	if err != nil {
+		t.Fatalf("delta applyMachineInstallerPending failed: %v", err)
+	}
+	if !gotIsDelta || gotCand != stagedDelta {
+		t.Fatalf("got isDelta=%v cand=%q, want true %q", gotIsDelta, gotCand, stagedDelta)
+	}
+	for _, removed := range []string{paths.PendingFile, stagedDelta, stagedEnv} {
+		if _, statErr := os.Stat(removed); !errors.Is(statErr, os.ErrNotExist) {
+			t.Fatalf("expected %s cleaned up after delta apply, statErr=%v", removed, statErr)
+		}
 	}
 }

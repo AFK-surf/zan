@@ -68,7 +68,7 @@ func applyPendingNow(p state.Paths, pending state.PendingAppUpdate, _ int) error
 	if err != nil {
 		return fmt.Errorf("locate 64-bit Program Files: %w", err)
 	}
-	return applyMachineInstallerPending(p, pending, selfExe, filepath.Join(pf64, "Zan"), platform.ElevateMachineApplyWindows)
+	return applyMachineInstallerPending(p, pending, selfExe, filepath.Join(pf64, "Zan"), platform.ElevateMachineApply)
 }
 
 func runMachineApply(args []string) (int, error) {
@@ -78,11 +78,12 @@ func runMachineApply(args []string) (int, error) {
 	fs := flag.NewFlagSet("machine-apply", flag.ContinueOnError)
 	envelopePath := fs.String("envelope", "", "Path to signed latest.json envelope")
 	installerPath := fs.String("installer", "", "Path to candidate Zan-Setup installer")
+	deltaPath := fs.String("delta", "", "Path to candidate zdelta-v1 patch")
 	if err := fs.Parse(args); err != nil {
 		return 2, err
 	}
-	if *envelopePath == "" || *installerPath == "" {
-		return 2, errors.New("machine-apply requires --envelope and --installer")
+	if *envelopePath == "" || (*installerPath == "") == (*deltaPath == "") {
+		return 2, errors.New("machine-apply requires --envelope and exactly one of --installer or --delta")
 	}
 	pf64, err := platform.KnownProgramFilesX64()
 	if err != nil {
@@ -108,6 +109,7 @@ func runMachineApply(args []string) (int, error) {
 		WatermarkPath:          filepath.Join(updaterDataDir, "watermark.json"),
 		EnvelopePath:           *envelopePath,
 		CandidateInstallerPath: *installerPath,
+		CandidateDeltaPath:     *deltaPath,
 		PinnedKeys:             pinned,
 		IsAdmin:                platform.IsCurrentProcessAdmin,
 		PrepareMachineDir: func() error {
@@ -123,9 +125,10 @@ func runMachineApply(args []string) (int, error) {
 		CreatePrivateDir: func() (string, error) {
 			return platform.CreateAdminPrivateDir(updaterDataDir)
 		},
-		ExecSetup:       platform.ExecSetupProcess,
-		VerifySignedExe: platform.NewSignedExeVerifier(selfExe, testKeysBuild, nil),
-		TryInstallLock:  platform.TryMachineInstallerLock,
+		ExecSetup:         platform.ExecSetupProcess,
+		ApplyMachineDelta: platform.ApplyMachineDeltaWindows,
+		VerifySignedExe:   platform.NewSignedExeVerifier(selfExe, testKeysBuild, nil),
+		TryInstallLock:    platform.TryMachineInstallerLock,
 	})
 }
 

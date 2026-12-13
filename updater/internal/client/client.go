@@ -242,7 +242,7 @@ func CheckAndStage(ctx context.Context, cfg Config) (res *CheckResult, err error
 	//   signed envelope inside the user profile's StagedDir for elevated apply.
 	// - Otherwise report permission_required immediately with availableVersion.
 	if cfg.MachineInstallerMode {
-		return stageMachineInstaller(ctx, httpClient, activeBaseURL, cfg, m, plat, rawEnv, writeStat, now, resume)
+		return stageMachineUpdate(ctx, httpClient, activeBaseURL, cfg, m, plat, rawEnv, writeStat, now, resume)
 	}
 	if cfg.CheckInstallWritable != nil {
 		if wErr := cfg.CheckInstallWritable(); errors.Is(wErr, platform.ErrMachineInstallUpdate) {
@@ -319,6 +319,196 @@ func verifyStagedRegularFile(stagedDir, targetPath, expectedSHA string, expected
 	return nil
 }
 
+func recordDeltaFallback(cfg Config, targetVersion string, now time.Time, fallback error) {
+	// Detached launcher checks discard stderr. Retain the latest decision across checks.
+	line := fmt.Sprintf("%s %s %s -> %s: %v\n", now.Format(time.RFC3339), cfg.Bundle.Platform, cfg.Bundle.Version, targetVersion, fallback)
+	if err := state.WriteFileAtomic(filepath.Join(cfg.Paths.UpdatesDir, "last-delta-fallback.log"), []byte(line), 0o600); err != nil {
+		fmt.Fprintf(os.Stderr, "record delta fallback: %v; %s", err, line)
+	}
+}
+
+func isHexSHA256(s string) bool {
+	if len(s) != 64 {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) {
+			return false
+		}
+	}
+	return true
+}
+
+func pruneMachineStagedFiles(stagedDir, keepPayload, keepEnv string) {
+	entries, err := os.ReadDir(stagedDir)
+	if err != nil {
+		return
+	}
+	for _, de := range entries {
+		name := de.Name()
+		if (strings.HasPrefix(name, "Zan-Setup-") || strings.HasPrefix(name, "Zan-Delta-")) &&
+			name != keepPayload && name != keepEnv {
+			_ = os.Remove(filepath.Join(stagedDir, name))
+		}
+	}
+}
+
+func stageMachineUpdate(
+	ctx context.Context,
+	httpClient *http.Client,
+	baseURL string,
+	cfg Config,
+	m *manifest.Manifest,
+	plat manifest.PlatformArtifact,
+	rawEnv []byte,
+	writeStat func(state.UpdateStatus),
+	now time.Time,
+	resume bool,
+) (*CheckResult, error) {
+	var fallback error
+	switch {
+	case resume:
+		fallback = errors.New("resuming interrupted machine installation")
+	case cfg.MachineState != nil && !cfg.MachineState.Complete(cfg.Bundle.Version):
+		fallback = errors.New("machine installation is incomplete or staging is pending")
+	default:
+		res, err := stageMachineDelta(ctx, httpClient, baseURL, cfg, m, plat, rawEnv, writeStat, now)
+		if err == nil {
+			return res, nil
+		}
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		fallback = err
+	}
+	recordDeltaFallback(cfg, m.Version, now, fallback)
+	return stageMachineInstaller(ctx, httpClient, baseURL, cfg, m, plat, rawEnv, writeStat, now, resume)
+}
+
+func stageMachineDelta(
+	ctx context.Context,
+	httpClient *http.Client,
+	baseURL string,
+	cfg Config,
+	m *manifest.Manifest,
+	plat manifest.PlatformArtifact,
+	rawEnv []byte,
+	writeStat func(state.UpdateStatus),
+	now time.Time,
+) (*CheckResult, error) {
+	fullSize := plat.Installer.Size
+	if fullSize <= 0 {
+		fullSize = plat.Archive.Size
+	}
+	chosen, err := findEligibleDeltaForSize(plat, cfg.Bundle.Version, fullSize)
+	if err != nil {
+		return nil, err
+	}
+	if chosen.URL == "" || chosen.Size <= 0 || chosen.Size > platform.MaxMachineInstallerBytes {
+		return nil, fmt.Errorf("invalid delta artifact metadata (size=%d)", chosen.Size)
+	}
+	if !isHexSHA256(plat.TreeSHA256) || !isHexSHA256(chosen.SHA256) || !isHexSHA256(chosen.FromTreeSHA256) {
+		return nil, errors.New("delta metadata missing valid sha256")
+	}
+	if err := installer.ValidateVersion(m.Version); err != nil {
+		return nil, fmt.Errorf("target version %q: %w", m.Version, err)
+	}
+	if err := installer.ValidateVersion(chosen.FromVersion); err != nil {
+		return nil, fmt.Errorf("delta fromVersion %q: %w", chosen.FromVersion, err)
+	}
+	baseSHA, err := tree.HashInstalledDeltaBase(cfg.BundleDir, cfg.Bundle.Platform)
+	if err != nil {
+		return nil, fmt.Errorf("scan installed delta base: %w", err)
+	}
+	if baseSHA != chosen.FromTreeSHA256 {
+		return nil, fmt.Errorf("installed delta base hash mismatch: got %s want %s", baseSHA, chosen.FromTreeSHA256)
+	}
+	if err := os.MkdirAll(cfg.Paths.StagedDir, 0o700); err != nil {
+		return nil, err
+	}
+	finalDelta := filepath.Join(cfg.Paths.StagedDir, fmt.Sprintf("Zan-Delta-%s-from-%s-win32-x64.zdelta", m.Version, chosen.FromVersion))
+	finalEnv := filepath.Join(cfg.Paths.StagedDir, fmt.Sprintf("Zan-Delta-%s-latest.json", m.Version))
+
+	var existing state.PendingAppUpdate
+	if err := state.ReadJSON(cfg.Paths.PendingFile, &existing); err == nil &&
+		existing.Method == "installer" &&
+		existing.Version == m.Version &&
+		existing.DeltaFromVersion == chosen.FromVersion &&
+		existing.InstallerSHA256 == chosen.SHA256 &&
+		filepath.Clean(existing.StagedPath) == filepath.Clean(finalDelta) {
+		if vErr := verifyStagedRegularFile(cfg.Paths.StagedDir, finalDelta, chosen.SHA256, chosen.Size); vErr == nil {
+			if err := state.WriteFileAtomic(finalEnv, rawEnv, 0o600); err != nil {
+				return nil, err
+			}
+			if filepath.Clean(existing.EnvelopePath) != filepath.Clean(finalEnv) || existing.Resume {
+				existing.EnvelopePath = finalEnv
+				existing.Resume = false
+				if err := state.WriteJSONAtomic(cfg.Paths.PendingFile, existing); err != nil {
+					return nil, err
+				}
+			}
+			st := state.UpdateStatus{
+				State:            "staged_app",
+				AvailableVersion: m.Version,
+				Layer:            "delta",
+				DownloadedBytes:  chosen.Size,
+				FullArchiveBytes: fullSize,
+				Message:          fmt.Sprintf("Update %s ready · Click Update to install", m.Version),
+			}
+			writeStat(st)
+			return &CheckResult{Status: st, Pending: &existing}, nil
+		}
+	}
+
+	tmpDelta, err := downloadVerified(ctx, httpClient, baseURL, chosen.URL, chosen.SHA256, chosen.Size, cfg.AllowInsecureTestHTTP,
+		downloadStatus(writeStat, m.Version, "delta", chosen.Size))
+	if err != nil {
+		return nil, fmt.Errorf("download delta: %w", err)
+	}
+	defer os.Remove(tmpDelta)
+
+	if err := moveOrCopyFileAtomic(tmpDelta, finalDelta, 0o600); err != nil {
+		return nil, err
+	}
+	if err := state.WriteFileAtomic(finalEnv, rawEnv, 0o600); err != nil {
+		_ = os.Remove(finalDelta)
+		return nil, err
+	}
+	pruneMachineStagedFiles(cfg.Paths.StagedDir, filepath.Base(finalDelta), filepath.Base(finalEnv))
+
+	// Method stays "installer" so already-shipped Zan host binaries validate pending.json
+	// without requiring an engine rebuild; DeltaFromVersion signals --delta to machine-apply.
+	pending := state.PendingAppUpdate{
+		Version:          m.Version,
+		FromVersion:      cfg.Bundle.Version,
+		DeltaFromVersion: chosen.FromVersion,
+		EngineVersion:    m.EngineVersion,
+		TreeSHA256:       plat.TreeSHA256,
+		StagedPath:       finalDelta,
+		InstallPath:      cfg.InstallRoot,
+		Method:           "installer",
+		InstallerSHA256:  chosen.SHA256,
+		EnvelopePath:     finalEnv,
+		DownloadedBytes:  chosen.Size,
+		FullArchiveBytes: fullSize,
+		ReadyAt:          now.Format(time.RFC3339),
+	}
+	if err := state.WriteJSONAtomic(cfg.Paths.PendingFile, pending); err != nil {
+		return nil, err
+	}
+	st := state.UpdateStatus{
+		State:            "staged_app",
+		AvailableVersion: m.Version,
+		Layer:            "delta",
+		DownloadedBytes:  chosen.Size,
+		FullArchiveBytes: fullSize,
+		Message:          fmt.Sprintf("Update %s ready · Click Update to install", m.Version),
+	}
+	writeStat(st)
+	return &CheckResult{Status: st, Pending: &pending}, nil
+}
+
 func stageMachineInstaller(
 	ctx context.Context,
 	httpClient *http.Client,
@@ -386,15 +576,7 @@ func stageMachineInstaller(
 		_ = os.Remove(finalExe)
 		return nil, err
 	}
-	if entries, err := os.ReadDir(cfg.Paths.StagedDir); err == nil {
-		keepExe, keepEnv := filepath.Base(finalExe), filepath.Base(finalEnv)
-		for _, de := range entries {
-			name := de.Name()
-			if strings.HasPrefix(name, "Zan-Setup-") && name != keepExe && name != keepEnv {
-				_ = os.Remove(filepath.Join(cfg.Paths.StagedDir, name))
-			}
-		}
-	}
+	pruneMachineStagedFiles(cfg.Paths.StagedDir, filepath.Base(finalExe), filepath.Base(finalEnv))
 
 	pending := state.PendingAppUpdate{
 		Resume:           resume,
@@ -668,11 +850,7 @@ func stageLayerB(
 	usedMethod := "delta"
 	downloadedBytes, fallback := stageDelta(ctx, httpClient, baseURL, cfg, m.Version, plat, stagedDir, writeStat)
 	if fallback != nil {
-		// Detached launcher checks discard stderr. Retain the latest decision across checks.
-		line := fmt.Sprintf("%s %s %s -> %s: %v\n", now.Format(time.RFC3339), cfg.Bundle.Platform, cfg.Bundle.Version, m.Version, fallback)
-		if err := state.WriteFileAtomic(filepath.Join(cfg.Paths.UpdatesDir, "last-delta-fallback.log"), []byte(line), 0o600); err != nil {
-			fmt.Fprintf(os.Stderr, "record delta fallback: %v; %s", err, line)
-		}
+		recordDeltaFallback(cfg, m.Version, now, fallback)
 		// A failed apply may have left a partial target.
 		if err := os.RemoveAll(stagedDir); err != nil {
 			return nil, err
@@ -806,15 +984,26 @@ func stageDelta(ctx context.Context, httpClient *http.Client, baseURL string, cf
 }
 
 func findEligibleDelta(plat manifest.PlatformArtifact, fromBundleVersion string) (*manifest.DeltaArtifact, error) {
-	maxDeltaBytes := (plat.Archive.Size * DeltaFallbackRatioPct) / 100
+	return findEligibleDeltaForSize(plat, fromBundleVersion, plat.Archive.Size)
+}
+
+func findEligibleDeltaForSize(plat manifest.PlatformArtifact, fromBundleVersion string, fullSize int64) (*manifest.DeltaArtifact, error) {
+	if fullSize <= 0 {
+		return nil, errors.New("missing full artifact size")
+	}
+	maxDeltaBytes := (fullSize * DeltaFallbackRatioPct) / 100
 	reason := fmt.Errorf("no delta from %s", fromBundleVersion)
 	for i := range plat.Deltas {
 		d := &plat.Deltas[i]
-		if d.FromVersion != fromBundleVersion {
+		if !platform.SameVersion(d.FromVersion, fromBundleVersion) {
 			continue
 		}
 		if d.Format != delta.DeltaFormatV1 {
 			reason = fmt.Errorf("unsupported delta format %q", d.Format)
+			continue
+		}
+		if d.Size <= 0 {
+			reason = fmt.Errorf("invalid delta size %d", d.Size)
 			continue
 		}
 		if d.Size >= maxDeltaBytes {

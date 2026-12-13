@@ -14,6 +14,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/AFK-surf/zan/updater/internal/delta"
 	"github.com/AFK-surf/zan/updater/internal/keys"
 	"github.com/AFK-surf/zan/updater/internal/manifest"
 )
@@ -46,6 +47,7 @@ type MachineApplyConfig struct {
 	WatermarkPath          string
 	EnvelopePath           string
 	CandidateInstallerPath string
+	CandidateDeltaPath     string
 	PinnedKeys             []keys.PinnedKey
 	Now                    func() time.Time
 	IsAdmin                func() bool
@@ -56,6 +58,7 @@ type MachineApplyConfig struct {
 	CreatePrivateDir       func() (string, error)
 	VerifySignedExe        func(exePath string) error
 	ExecSetup              func(exePath string, args []string) (int, error)
+	ApplyMachineDelta      func(req MachineDeltaRequest) error
 	// TryInstallLock takes, without waiting, the lock Setup itself holds while it
 	// installs (Global\ZanMachineInstallerLock). machine-apply holds it only to
 	// read the root, never while Setup runs; nil means no other installer exists.
@@ -240,6 +243,15 @@ func RunMachineApply(cfg MachineApplyConfig) (int, error) {
 	}
 	now := nowFn().UTC()
 
+	isDelta := cfg.CandidateDeltaPath != ""
+	if (cfg.CandidateInstallerPath == "") == (cfg.CandidateDeltaPath == "") {
+		return 1, fmt.Errorf("%w: must specify exactly one of installer or delta candidate", ErrInvalidCandidate)
+	}
+	candPath := cfg.CandidateInstallerPath
+	if isDelta {
+		candPath = cfg.CandidateDeltaPath
+	}
+
 	// Validate & handle-open both untrusted inputs BEFORE creating any machine directory or lock.
 	envFile, err := openLocalRegularFile(cfg.EnvelopePath)
 	if err != nil {
@@ -257,9 +269,9 @@ func RunMachineApply(cfg MachineApplyConfig) (int, error) {
 		return 1, fmt.Errorf("verify signed manifest: %w", err)
 	}
 
-	candFile, err := openLocalRegularFile(cfg.CandidateInstallerPath)
+	candFile, err := openLocalRegularFile(candPath)
 	if err != nil {
-		return 1, fmt.Errorf("candidate installer: %w", err)
+		return 1, fmt.Errorf("candidate payload: %w", err)
 	}
 	defer candFile.Close()
 
@@ -319,9 +331,6 @@ func RunMachineApply(cfg MachineApplyConfig) (int, error) {
 	if !ok {
 		return 1, errors.New("manifest missing win32-x64 platform")
 	}
-	if plat.Installer.Size <= 0 || plat.Installer.Size > MaxMachineInstallerBytes || !isHexSHA256(plat.Installer.SHA256) {
-		return 1, fmt.Errorf("%w: manifest installer size/sha256 invalid", ErrInvalidCandidate)
-	}
 
 	recordWatermark := func() error {
 		if cfg.WatermarkPath == "" {
@@ -337,6 +346,14 @@ func RunMachineApply(cfg MachineApplyConfig) (int, error) {
 	// the installer lock: nothing can change the root between the two.
 	recordIfComplete := func() error {
 		return withInstallLock(cfg, func() error { return recordIfCompleteLocked(cfg, m.Version, recordWatermark) })
+	}
+
+	if isDelta {
+		return runMachineDeltaApply(cfg, candFile, m, plat, mwm.HighWaterVersion, recordWatermark)
+	}
+
+	if plat.Installer.Size <= 0 || plat.Installer.Size > MaxMachineInstallerBytes || !isHexSHA256(plat.Installer.SHA256) {
+		return 1, fmt.Errorf("%w: manifest installer size/sha256 invalid", ErrInvalidCandidate)
 	}
 
 	// check: what the root holds, read under the installer lock.
@@ -457,4 +474,154 @@ func copyVerifiedReader(src io.Reader, dstPath, expectedSHA string, expectedSize
 	}
 	ok = true
 	return nil
+}
+
+func runMachineDeltaApply(
+	cfg MachineApplyConfig,
+	candFile *os.File,
+	m *manifest.Manifest,
+	plat manifest.PlatformArtifact,
+	highWater string,
+	recordWatermark func() error,
+) (int, error) {
+	if !isHexSHA256(plat.TreeSHA256) || len(plat.Deltas) == 0 {
+		return 1, fmt.Errorf("%w: manifest missing win32-x64 delta metadata", ErrInvalidCandidate)
+	}
+	// Record the official installer SHA-256 in .zan-staging so an interrupted
+	// delta swap can be resumed seamlessly by full Zan-Setup.exe.
+	stagingSHA := ""
+	if isHexSHA256(plat.Installer.SHA256) {
+		stagingSHA = plat.Installer.SHA256
+	}
+
+	var action MachineApplyAction
+	var row string
+	var classifyErr error
+	err := withInstallLock(cfg, func() error {
+		action, row, classifyErr = ClassifyMachineApply(ReadMachineInstallState(cfg.InstallRoot), m.Version, stagingSHA, highWater)
+		if action == MachineApplyReceipt {
+			return recordIfCompleteLocked(cfg, m.Version, recordWatermark)
+		}
+		return nil
+	})
+	if err != nil {
+		return lockedExitCode(err), err
+	}
+	switch action {
+	case MachineApplyRefuse:
+		return MachineConflictExitCode, fmt.Errorf("%w (%s): %v", ErrMachineInstallConflict, row, classifyErr)
+	case MachineApplyReceipt:
+		return 0, nil
+	}
+	if row != "candidate" {
+		return 1, fmt.Errorf("machine delta apply requires a complete older installation (state=%s); run full Zan Setup", row)
+	}
+
+	if cfg.CreatePrivateDir == nil || cfg.ApplyMachineDelta == nil {
+		return 1, errors.New("CreatePrivateDir and ApplyMachineDelta hooks are required")
+	}
+	privDir, err := cfg.CreatePrivateDir()
+	if err != nil {
+		return 1, fmt.Errorf("create private staging dir: %w", err)
+	}
+	defer os.RemoveAll(privDir)
+
+	privDelta := filepath.Join(privDir, "update.zdelta")
+	chosen, err := copyVerifiedDeltaReader(candFile, privDelta, plat.Deltas)
+	if err != nil {
+		return 1, err
+	}
+	_ = candFile.Close()
+	if stagingSHA == "" {
+		stagingSHA = chosen.SHA256
+	}
+
+	err = withInstallLock(cfg, func() error {
+		st := ReadMachineInstallState(cfg.InstallRoot)
+		act, r, cerr := ClassifyMachineApply(st, m.Version, stagingSHA, highWater)
+		switch act {
+		case MachineApplyReceipt:
+			return recordIfCompleteLocked(cfg, m.Version, recordWatermark)
+		case MachineApplyRefuse:
+			return fmt.Errorf("%w (%s): %v", ErrMachineInstallConflict, r, cerr)
+		}
+		if r != "candidate" {
+			return fmt.Errorf("machine delta apply requires a complete older installation (state=%s); run full Zan Setup", r)
+		}
+		if err := cfg.ApplyMachineDelta(MachineDeltaRequest{
+			InstallRoot:    cfg.InstallRoot,
+			DeltaPath:      privDelta,
+			TempBaseDir:    privDir,
+			TargetVersion:  m.Version,
+			StagingSHA256:  stagingSHA,
+			FromTreeSHA256: chosen.FromTreeSHA256,
+			ToTreeSHA256:   plat.TreeSHA256,
+		}); err != nil {
+			return err
+		}
+		return recordIfCompleteLocked(cfg, m.Version, recordWatermark)
+	})
+	if err != nil {
+		if code := machineExitCodeOf(err); code != 1 {
+			return code, err
+		}
+		return lockedExitCode(err), err
+	}
+	return 0, nil
+}
+
+func copyVerifiedDeltaReader(src io.Reader, dstPath string, deltas []manifest.DeltaArtifact) (*manifest.DeltaArtifact, error) {
+	var maxAllowed int64
+	for _, d := range deltas {
+		if d.Format == delta.DeltaFormatV1 && d.Size > 0 && d.Size <= MaxMachineInstallerBytes &&
+			isHexSHA256(d.SHA256) && isHexSHA256(d.FromTreeSHA256) {
+			if d.Size > maxAllowed {
+				maxAllowed = d.Size
+			}
+		}
+	}
+	if maxAllowed <= 0 {
+		return nil, fmt.Errorf("%w: manifest contains no valid zdelta-v1 artifact", ErrInvalidCandidate)
+	}
+	dst, err := os.OpenFile(dstPath, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
+	if err != nil {
+		return nil, fmt.Errorf("create private delta copy: %w", err)
+	}
+	ok := false
+	defer func() {
+		if !ok {
+			_ = dst.Close()
+			_ = os.Remove(dstPath)
+		}
+	}()
+	h := sha256.New()
+	n, err := io.Copy(io.MultiWriter(dst, h), io.LimitReader(src, maxAllowed+1))
+	if err != nil {
+		return nil, fmt.Errorf("%w: copy delta candidate: %v", ErrInvalidCandidate, err)
+	}
+	if n <= 0 || n > maxAllowed {
+		return nil, fmt.Errorf("%w: delta candidate size %d outside signed manifest bounds", ErrInvalidCandidate, n)
+	}
+	gotSHA := hex.EncodeToString(h.Sum(nil))
+	var matched *manifest.DeltaArtifact
+	for i := range deltas {
+		d := &deltas[i]
+		if d.Format == delta.DeltaFormatV1 && d.Size == n &&
+			isHexSHA256(d.SHA256) && isHexSHA256(d.FromTreeSHA256) &&
+			strings.EqualFold(d.SHA256, gotSHA) {
+			matched = d
+			break
+		}
+	}
+	if matched == nil {
+		return nil, fmt.Errorf("%w: delta candidate sha256 %s (size %d) not signed in manifest", ErrInvalidCandidate, gotSHA, n)
+	}
+	if err := dst.Sync(); err != nil {
+		return nil, fmt.Errorf("sync private delta copy: %w", err)
+	}
+	if err := dst.Close(); err != nil {
+		return nil, fmt.Errorf("close private delta copy: %w", err)
+	}
+	ok = true
+	return matched, nil
 }
