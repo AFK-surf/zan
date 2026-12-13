@@ -619,20 +619,23 @@ static int check_page_menu(HWND owner, const ZanInvarHostVtable* vt,
 #define DWMWA_CLOAK 13
 #endif
 typedef HRESULT (WINAPI *dwm_set_window_attr_fn)(HWND, DWORD, LPCVOID, DWORD);
-typedef HRESULT (WINAPI *dwm_flush_fn)(void);
 
 // Mirrors ZanOverlayWidget::Show() on warm-hidden reopen: small popup -> hide ->
 // full-window newTab resized while hidden -> DWMWA_CLOAK(TRUE) -> ShowWindow ->
-// single synchronous zan_invar_tick() -> DwmFlush() -> DWMWA_CLOAK(FALSE).
+// zan_invar_present_now(sid_ov) -> DWMWA_CLOAK(FALSE).
 static int check_overlay_reopen_cloak(HWND host_ov, HWND child_ov, int32_t sid_ov,
                                       zan_invar_push_snapshot_fn fn_push,
                                       zan_invar_tick_fn fn_tick,
+                                      zan_invar_capabilities_fn fn_caps,
+                                      zan_invar_present_now_fn fn_present_now,
                                       IUIAutomation* uia) {
   HMODULE dwm = LoadLibraryW(L"dwmapi.dll");
   dwm_set_window_attr_fn fn_dwm_set_attr =
       dwm ? (dwm_set_window_attr_fn)GetProcAddress(dwm, "DwmSetWindowAttribute") : NULL;
-  dwm_flush_fn fn_dwm_flush =
-      dwm ? (dwm_flush_fn)GetProcAddress(dwm, "DwmFlush") : NULL;
+
+  int caps_ok = fn_caps != NULL && ((fn_caps() & ZAN_INVAR_CAP_PRESENT_NOW) != 0);
+  int invalid_sid_ok =
+      fn_present_now != NULL && fn_present_now(0) == 0 && fn_present_now(999) == 0;
 
   // 0. Close the modal Settings overlay left open by Step 3 (matching real
   //    ZanOverlayWidget, which closes any active overlay before opening a popup).
@@ -688,7 +691,7 @@ static int check_overlay_reopen_cloak(HWND host_ov, HWND child_ov, int32_t sid_o
     }
   }
 
-  // 4. Cloak -> ShowWindow -> single synchronous zan_invar_tick() -> DwmFlush -> uncloak.
+  // 4. Cloak -> ShowWindow -> synchronous zan_invar_present_now(sid_ov) -> uncloak.
   int cloaked = 0;
   BOOL cloak_on = TRUE;
   if (fn_dwm_set_attr &&
@@ -696,10 +699,7 @@ static int check_overlay_reopen_cloak(HWND host_ov, HWND child_ov, int32_t sid_o
     cloaked = 1;
   }
   ShowWindow(host_ov, SW_SHOWNOACTIVATE);
-  fn_tick();
-  if (cloaked && fn_dwm_flush) {
-    (void)fn_dwm_flush();
-  }
+  int present_now_ok = fn_present_now ? (fn_present_now(sid_ov) == 1) : 0;
   if (cloaked && IsWindow(host_ov)) {
     BOOL cloak_off = FALSE;
     (void)fn_dwm_set_attr(host_ov, DWMWA_CLOAK, &cloak_off, sizeof(cloak_off));
@@ -720,10 +720,14 @@ static int check_overlay_reopen_cloak(HWND host_ov, HWND child_ov, int32_t sid_o
     }
   }
   pump_ms(40);
-  int all_ok = popup_uia_ok && neg_before_tick_ok && size_ok && sync_uia_ok;
-  printf("{\"overlayReopenCloak\":%s,\"cloaked\":%s,\"popupUiaOk\":%s,\"negBeforeTickOk\":%s,\"sizeOk\":%s,\"syncUiaOk\":%s}\n",
+  int all_ok = caps_ok && invalid_sid_ok && present_now_ok && popup_uia_ok &&
+               neg_before_tick_ok && size_ok && sync_uia_ok;
+  printf("{\"overlayReopenCloak\":%s,\"cloaked\":%s,\"capsOk\":%s,\"invalidSidOk\":%s,\"presentNowOk\":%s,\"popupUiaOk\":%s,\"negBeforeTickOk\":%s,\"sizeOk\":%s,\"syncUiaOk\":%s}\n",
          all_ok ? "true" : "false",
          cloaked ? "true" : "false",
+         caps_ok ? "true" : "false",
+         invalid_sid_ok ? "true" : "false",
+         present_now_ok ? "true" : "false",
          popup_uia_ok ? "true" : "false",
          neg_before_tick_ok ? "true" : "false",
          size_ok ? "true" : "false",
@@ -972,6 +976,8 @@ int main(int argc, char** argv) {
   zan_invar_set_insets_fn fn_insets = (zan_invar_set_insets_fn)GetProcAddress(dll, "zan_invar_set_insets");
   zan_invar_detach_fn fn_detach = (zan_invar_detach_fn)GetProcAddress(dll, "zan_invar_detach");
   zan_invar_tick_fn fn_tick = (zan_invar_tick_fn)GetProcAddress(dll, "zan_invar_tick");
+  zan_invar_capabilities_fn fn_caps = (zan_invar_capabilities_fn)GetProcAddress(dll, "zan_invar_capabilities");
+  zan_invar_present_now_fn fn_present_now = (zan_invar_present_now_fn)GetProcAddress(dll, "zan_invar_present_now");
   if (!fn_init || !fn_attach || !fn_view || !fn_push || !fn_reply || !fn_insets ||
       !fn_detach || !fn_tick) {
     fprintf(stderr, "FAIL: missing exported zan_invar_* symbol in DLL\n");
@@ -1179,7 +1185,7 @@ int main(int argc, char** argv) {
   }
 
   int reopen_cloak_ok = check_overlay_reopen_cloak(
-      host_ov, child_ov, sid_ov, fn_push, fn_tick, uia);
+      host_ov, child_ov, sid_ov, fn_push, fn_tick, fn_caps, fn_present_now, uia);
   if (!reopen_cloak_ok) {
     if (uia) {
       uia->lpVtbl->Release(uia);

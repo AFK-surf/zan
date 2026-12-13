@@ -56,11 +56,12 @@ extern void* mb_embed_view(int32_t wid);
 
 #if defined(_WIN32) || defined(__APPLE__)
 // Invar's receipt of an embedded surface's next frame presented (win.h,
-// apple.h; embed_receipt.h).
+// apple.h; embed_receipt.h) and synchronous warm-reopen present.
 #define ZAN_HAS_PRESENTED 1
 extern void mb_embed_set_presented_callback(zan_invar_presented_fn fn);
 extern uint64_t mb_embed_request_presented(int32_t wid);
 extern void mb_embed_cancel_presented(int32_t wid, uint64_t ticket);
+extern int32_t mb_embed_present_now(int32_t wid);
 #endif
 
 #define ZAN_MAX_SURFACES 32
@@ -499,6 +500,18 @@ ZAN_INVAR_EXPORT void zan_invar_tick(void) {
   zan_pion_tick();
 }
 
+ZAN_INVAR_EXPORT int32_t zan_invar_present_now(int32_t surface_id) {
+  if (surface_id <= 0 || surface_id >= ZAN_MAX_SURFACES ||
+      !g_hosts[surface_id].active) {
+    return 0;
+  }
+#if defined(_WIN32) || defined(__APPLE__)
+  return mb_embed_present_now(surface_id);
+#else
+  return 0;
+#endif
+}
+
 ZAN_INVAR_EXPORT void zan_invar_set_host_pump(int32_t active) {
   zan_pion_set_host_pump(active);
 }
@@ -507,7 +520,7 @@ ZAN_INVAR_EXPORT uint32_t zan_invar_capabilities(void) {
   return ZAN_INVAR_CAP_OVERLAY_DELTA | ZAN_INVAR_CAP_HOST_PUMP |
          ZAN_INVAR_CAP_SITE_ICON | ZAN_INVAR_CAP_PEEK_RAIL
 #if defined(ZAN_HAS_PRESENTED)
-         | ZAN_INVAR_CAP_PRESENTED
+         | ZAN_INVAR_CAP_PRESENTED | ZAN_INVAR_CAP_PRESENT_NOW
 #endif
 #if defined(_WIN32)
          | ZAN_INVAR_CAP_TEXTURE_SURFACE
