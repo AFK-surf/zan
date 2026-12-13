@@ -90,6 +90,14 @@ struct FontList {
 };
 }  // namespace gfx
 namespace views {
+struct InkDropHost {
+  enum class InkDropMode { OFF, ON, ON_NO_GESTURE_HANDLER };
+  InkDropMode mode = InkDropMode::ON;
+  void SetMode(InkDropMode m) { mode = m; }
+};
+struct InkDrop {
+  static InkDropHost* Get(class View* v);
+};
 struct Background {};
 struct Border {};
 inline std::unique_ptr<Border> CreateEmptyBorder(gfx::Insets) { return nullptr; }
@@ -121,8 +129,10 @@ class View {
   bool takes_events_ = true, visible_ = true, enabled_ = true, focused_ = false;
   gfx::Size size_;
   ViewAccessibility ax_;
+  InkDropHost ink_drop_;
   static inline int g_view_presses = 0;
 };
+inline InkDropHost* InkDrop::Get(View* v) { return v ? &v->ink_drop_ : nullptr; }
 class LabelButton : public View {
  public:
   using PressedCallback = std::function<void()>;
@@ -333,6 +343,14 @@ int main() {
     b.OnMousePressed(ui::MouseEvent(ui::EventType::kMousePressed));
     b.OnMouseReleased(true);
     Check(acted == 0, "no root: nothing acts");
+  }
+  {  // SetTransparent disables InkDrop; SetLook restores it
+    Rig r(false);
+    Check(views::InkDrop::Get(r.b.get())->mode == views::InkDropHost::InkDropMode::ON, "initial ink drop ON");
+    r.b->SetTransparent();
+    Check(views::InkDrop::Get(r.b.get())->mode == views::InkDropHost::InkDropMode::OFF, "transparent disables ink drop");
+    r.b->SetLook(0xFFF5F5F7, 0xFF1F2328, false, 0, false);
+    Check(views::InkDrop::Get(r.b.get())->mode == views::InkDropHost::InkDropMode::ON, "stock look restores ink drop");
   }
   std::printf("peek_rail_button_test: PASS\n");
   return 0;

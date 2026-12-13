@@ -48,27 +48,44 @@ def main() -> int:
         assert "CardBounds()" in body(fn, start_at="class ZanPeekRootView"), fn
     assert "void OnPaint(" not in SRC, "nothing painted but the buttons: the card and pages behind are layers"
     sync = body("  void SyncRail(const pm::Frame& frame) {")
-    assert "buttons_[i]->SetBoundsRect(gfx::Rect(b.x, b.y, b.w, b.h) + ride);" in sync, "the buttons ride the card"
+    assert "buttons_[i]->SetBoundsRect(gfx::Rect(b.x, b.y, b.w, b.h));" in sync, \
+        "the buttons sit at the settled rail rect (no per-frame ride)"
     assert "pm::ConfirmPill(PillProgress(), label_width_)" in sync
+    assert "SkColorSetRGB(0xFF, 0xFF, 0xFF)" in sync and "SkColorSetRGB(0x2E, 0x2E, 0x30)" in sync, \
+        "light fallback matches peek_rail.pion (#FFFFFF fill + #2E2E30 ink)"
+    assert "SkColorSetRGB(0x32, 0x32, 0x35)" in sync and "SkColorSetRGB(0xEC, 0xEC, 0xEF)" in sync, \
+        "dark fallback matches peek_rail.pion (#323235 fill + #ECECEF ink)"
     assert "SyncRail(motion_ ? motion_->Current() : AwaitingFrame());" in body("  void SyncRail() {")
     awaiting = body("  pm::Frame AwaitingFrame() const {")
     assert "rail_opacity" not in awaiting and "background_active" not in awaiting and "rail_input" not in awaiting, \
         "before its motion: neither card nor buttons shown (pm::Frame's defaults)"
     assert "shadow_->SetShadowVisible(true);" in SRC, "ShadowFrameView makes no shadow until shown"
+    assert "CopyFromSurface" not in SRC and "CopySubset" not in SRC and "preview_" not in SRC, \
+        "no 4K CopyFromSurface readback or stretched preview thumbnail"
     page = body("ui::Layer* PageLayer(views::WebView* web_view) {")
     assert "return web_view->layer() ? web_view->layer() : web_view->holder()->layer();" in page, \
         "the page's own layer (the view's, else its holder's) is what moves behind"
-    # Invar's rail: transparent stand-ins only once it drew; where the buttons are, as faded; gone as Peek hides.
+    # Invar's rail: transparent stand-ins only once it drew; fixed at settled rail rect (no per-frame SetWindowPos).
     assert "const bool invar = mode_.Sync(RailDrawing(), &lost);" in sync
     assert "if (invar) {\n        buttons_[i]->SetTransparent();" in sync
-    assert "PushRail(frame, layout, pill, accent, ride);" in sync, "the surface rides and fades with the buttons"
+    assert "PushRail(frame, layout, pill, accent);" in sync, "the surface sits fixed and fades with the buttons"
     push = body("  void PushRail(const pm::Frame& frame,")
     assert "const bool shown = layout.shown > 0 && frame.rail_input;" in push
     assert "rail_->SetOpacity(shown ? static_cast<float>(frame.rail_opacity) : 0);" in push
-    assert "gfx::Rect(s.x, s.y, s.w, s.h) + ride +" in push
+    assert "gfx::Rect(s.x, s.y, s.w, s.h) +" in push and "ride" not in push
     assert "ReleaseRail();" in body("  void ReleaseLayers() {"), "every close's end lets the surface go"
     assert "ReleaseRail();" in body("  ~ZanPeekRootView() override {")
     assert "rail_->Hide();" in body("  void ReleaseRail() {"), "hides popup immediately before DeleteSoon"
+    finish = body("void ZanPeekWidget::FinishClosing(uint64_t generation, ClosingEnd end) {")
+    assert finish.index("closing->widget->SetOpacity(0.0f);") < finish.index("closing->widget->Hide();") < \
+        finish.index("closing->root->ReleaseLayers();") < finish.index("SetWebContents(nullptr);"), \
+        "FinishClosing hides widget at opacity 0 before releasing layers and detaching WebContents"
+    # Win32 rail popup click-through contract: parent + child both intercept WM_NCHITTEST -> HTTRANSPARENT.
+    win_src = (ROOT / "engine/overlay/chrome/browser/ui/zan/zan_invar_view_win.cc").read_text(encoding="utf-8")
+    assert "WM_NCHITTEST" in win_src and "HTTRANSPARENT" in win_src and "ZanPeekRailClickThroughSubclassProc" in win_src, \
+        "Win32 Peek rail popup must subclass WM_NCHITTEST -> HTTRANSPARENT for click-through"
+    assert "WS_EX_LAYERED" not in win_src[win_src.index("bool MountPeekRailViewPlatform("):win_src.index("bool PeekRailViewMountedPlatform(")], \
+        "MountPeekRailViewPlatform must not add WS_EX_LAYERED (preserves DComp)"
     bounds_changed = body("void ZanPeekWidget::OnWidgetBoundsChanged(views::Widget* widget,")
     assert "else if (widget == widget_.get() && root_view_)" in bounds_changed and \
         "root_view_->SyncRail();" in bounds_changed, "pure translation of Peek widget syncs the rail popup"

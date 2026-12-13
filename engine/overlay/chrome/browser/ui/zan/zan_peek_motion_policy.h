@@ -10,26 +10,29 @@
 
 namespace zan::peek_motion {
 
-// Pure C++20 motion model of Peek: a clean-room port of the timing and
-// geometry of Zen Browser's Glance (card path, page fade, dimmed background,
-// side buttons, Open as Tab pulse, Split View drop). The offline test (ui/scripts/peek_motion_policy_test.cc)
-// checks it against the reference at the same timestamps. Times are ms,
-// lengths DIP in the Peek widget (origin: the content area's top-left).
+// Pure C++20 motion model of Peek: uniform scale + opacity card expansion,
+// synchronized dimmed background open/close, fixed side rail fade, Open as Tab
+// pulse, and Split View drop. Times are ms, lengths DIP in the Peek widget
+// (origin: the content area's top-left).
 
-inline constexpr double kDurationMs = 400;  // zen.glance.animation-duration
-inline constexpr double kOpenBounce = 0.2;
+inline constexpr double kDurationMs = 260;
+inline constexpr double kCloseDurationMs = 200;
+inline constexpr double kOpenBounce = 0.15;
+inline constexpr double kCardStartScale = 0.92;
+inline constexpr double kAnchorBias = 0.15;
+inline constexpr double kAnchorMaxOffset = 48.0;
 inline constexpr double kBackgroundScale = 0.97;
 inline constexpr double kBackgroundOpacity = 0.3;
-inline constexpr double kBackgroundCloseVisualMs = kDurationMs / 1.5;
+inline constexpr double kBackgroundCloseVisualMs = kCloseDurationMs;
 inline constexpr double kCardWidthFraction = 0.8;  // full height
 inline constexpr int kArcSteps = 90;
-inline constexpr double kContentFadeInMs = kDurationMs / 4;  // ease-in-out
-inline constexpr double kContentFadeOutMs = 150;             // ease-in-out
-inline constexpr double kRailInVisualMs = 200;
+inline constexpr double kContentFadeInMs = 120;
+inline constexpr double kContentFadeOutMs = kCloseDurationMs;
+inline constexpr double kRailInVisualMs = 140;
 inline constexpr double kRailInDelayMs = kDurationMs - kRailInVisualMs;
-inline constexpr double kRailInOffset = -20;
-inline constexpr double kRailOutVisualMs = 120;
-inline constexpr double kRailOutBounce = 0.25;
+inline constexpr double kRailInOffset = 0;
+inline constexpr double kRailOutVisualMs = 100;
+inline constexpr double kRailOutBounce = 0.0;
 
 // Side buttons, right of the card.
 inline constexpr int kRailTop = 15;
@@ -218,6 +221,28 @@ inline Rect FinalCard(double panel_w, double panel_h, double right_room) {
   return {x, 0, w, panel_h};
 }
 
+// Uniformly scaled starting rect (sx == sy == kCardStartScale) centered on
+// `card`, gently biased toward the click anchor (if any) by at most
+// `kAnchorMaxOffset` DIP. Avoids non-uniform stretching of WebView content.
+inline Rect UniformOrigin(const Rect& card,
+                          double anchor_x,
+                          double anchor_y,
+                          bool has_anchor) {
+  const double w = card.w * kCardStartScale;
+  const double h = card.h * kCardStartScale;
+  const double cx = card.x + card.w / 2;
+  const double cy = card.y + card.h / 2;
+  double dx = 0;
+  double dy = 0;
+  if (has_anchor) {
+    dx = std::clamp((anchor_x - cx) * kAnchorBias, -kAnchorMaxOffset,
+                    kAnchorMaxOffset);
+    dy = std::clamp((anchor_y - cy) * kAnchorBias, -kAnchorMaxOffset,
+                    kAnchorMaxOffset);
+  }
+  return {cx + dx - w / 2, cy + dy - h / 2, w, h};
+}
+
 // One keyframe of the card: top-left, and scale against the final card.
 struct ArcFrame {
   double x = 0, y = 0, sx = 1, sy = 1;
@@ -292,11 +317,9 @@ class Motion {
 
   // Asked to open: the side buttons count from here; nothing moves yet.
   void BeginOpen(double now) { rail_start_ = now; }
-  // The card leaves `origin` (the clicked element, or a point). With
-  // `has_preview` the page fades in over the element's image.
-  void StartArc(double now, Rect origin, bool has_preview) {
+  // The card expands smoothly from `origin` (uniform scale, no preview).
+  void StartArc(double now, Rect origin) {
     origin_ = origin;
-    has_preview_ = has_preview;
     const Spring spring = OpeningSpring();
     const Rect card = FinalCard(w_, h_, room_);
     arc_ = ArcSequence(origin, card, card.w, card.h, viewport_h_,
@@ -318,8 +341,7 @@ class Motion {
     const Rect from{from_.card.x, from_.card.y, from_.card.sx * card.w,
                     from_.card.sy * card.h};
     arc_ = ArcSequence(from, origin_, card.w, card.h, viewport_h_, {});
-    arc_ms_ = kDurationMs;
-    background_ = SpringProgress(kBackgroundCloseVisualMs, 0);
+    arc_ms_ = kCloseDurationMs;
     rail_ = SpringProgress(kRailOutVisualMs, kRailOutBounce);
     start_ = now;
     phase_ = Phase::kClosing;
@@ -353,33 +375,33 @@ class Motion {
     }
     const bool opening = phase_ == Phase::kOpening;
     const double t = now - start_;
-    f.card = SampleArc(arc_, opening ? EaseInOut(t / arc_ms_)
-                                     : EaseOut(t / arc_ms_));
-    const double p = SampleKeyframes(background_.progress,
-                                     t / background_.duration_ms);
-    const Frame& a = opening ? Frame() : from_;  // where this motion started
-    const double s1 = opening ? kBackgroundScale : 1;
-    const double o1 = opening ? kBackgroundOpacity : 1;
     f.background_active = true;
-    f.background_scale = a.background_scale + (s1 - a.background_scale) * p;
-    f.background_opacity =
-        Clamp01(a.background_opacity + (o1 - a.background_opacity) * p);
     if (!opening) {
-      f.content_opacity =
-          from_.content_opacity * (1 - EaseInOut(t / kContentFadeOutMs));
+      const double progress = EaseOut(t / arc_ms_);
+      f.card = SampleArc(arc_, progress);
+      f.background_scale =
+          from_.background_scale + (1.0 - from_.background_scale) * progress;
+      f.background_opacity = Clamp01(
+          from_.background_opacity + (1.0 - from_.background_opacity) * progress);
+      f.content_opacity = Clamp01(from_.content_opacity * (1.0 - progress));
       const double rp = SampleKeyframes(rail_.progress, t / rail_.duration_ms);
-      f.rail_opacity = Clamp01(from_.rail_opacity * (1 - rp));
-      f.rail_offset_x = from_.rail_offset_x;
+      f.rail_opacity = Clamp01(from_.rail_opacity * (1.0 - rp));
+      f.rail_offset_x = 0;
       f.settled = f.finished = t >= arc_ms_;
       return f;
     }
-    f.content_opacity = has_preview_ ? EaseInOut(t / kContentFadeInMs) : 1;
+    f.card = SampleArc(arc_, EaseInOut(t / arc_ms_));
+    const double p = SampleKeyframes(background_.progress,
+                                     t / background_.duration_ms);
+    f.background_scale = 1.0 + (kBackgroundScale - 1.0) * p;
+    f.background_opacity = Clamp01(1.0 + (kBackgroundOpacity - 1.0) * p);
+    f.content_opacity = EaseOut(t / kContentFadeInMs);
     const double rt = now - rail_start_ - kRailInDelayMs;
     if (rt >= 0) {
       const double rp = SampleKeyframes(rail_.progress, rt / rail_.duration_ms);
       f.rail_opacity = Clamp01(rp);
-      f.rail_offset_x = kRailInOffset * (1 - rp);
     }
+    f.rail_offset_x = 0;
     // Invisible buttons never catch a click meant for the page behind.
     f.rail_input = f.rail_opacity > 0;
     f.at_rest = t >= arc_ms_ - 1e-6;
@@ -393,7 +415,6 @@ class Motion {
   double w_, h_, viewport_h_, room_;
   Phase phase_ = Phase::kAwaiting;
   Rect origin_;
-  bool has_preview_ = false;
   double rail_start_ = 0, start_ = 0, arc_ms_ = kDurationMs;
   std::vector<ArcFrame> arc_;
   Spring background_, rail_;

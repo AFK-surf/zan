@@ -1000,6 +1000,140 @@ static int check_spinner_recovery_after_hidden_detach(
   return ok;
 }
 
+static int g_peek_rail_click_through = 0;
+
+static LRESULT CALLBACK peek_rail_popup_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+  if (g_peek_rail_click_through) {
+    if (msg == WM_NCHITTEST) {
+      return HTTRANSPARENT;
+    }
+    if (msg == WM_MOUSEACTIVATE) {
+      return MA_NOACTIVATEANDEAT;
+    }
+  }
+  return DefWindowProcW(hwnd, msg, wp, lp);
+}
+
+// Mirrors ZanPeekRailWidget + MountPeekRailViewPlatform on Windows:
+// verifies that an owned top-level popup with WS_EX_TRANSPARENT | WS_EX_NOACTIVATE
+// + WM_NCHITTEST -> HTTRANSPARENT and a disabled DComp child HWND passes
+// WindowFromPoint straight through to the underlying Peek widget while still
+// presenting rendered DirectComposition pixels.
+static int check_peek_rail_click_through(const wchar_t* host_class,
+                                         const ZanInvarHostVtable* vt,
+                                         zan_invar_attach_fn fn_attach,
+                                         zan_invar_native_view_fn fn_view,
+                                         zan_invar_push_snapshot_fn fn_push,
+                                         zan_invar_detach_fn fn_detach,
+                                         zan_invar_tick_fn fn_tick) {
+  WNDCLASSEXW rwc = {0};
+  rwc.cbSize = sizeof(rwc);
+  rwc.lpfnWndProc = peek_rail_popup_wndproc;
+  rwc.hInstance = GetModuleHandleW(NULL);
+  rwc.lpszClassName = L"ZanPeekRailClickThroughPopup";
+  RegisterClassExW(&rwc);
+
+  HBRUSH bg_brush = CreateSolidBrush(RGB(240, 240, 240));
+  HWND host_peek = CreateWindowExW(
+      WS_EX_TOPMOST, host_class, L"ZanPeekUnderlyingHost", WS_POPUP | WS_VISIBLE,
+      100, 100, 320, 320, NULL, NULL, GetModuleHandleW(NULL), NULL);
+  if (!host_peek) {
+    if (bg_brush) DeleteObject(bg_brush);
+    return 0;
+  }
+  SetClassLongPtrW(host_peek, GCLP_HBRBACKGROUND, (LONG_PTR)bg_brush);
+  RedrawWindow(host_peek, NULL, NULL, RDW_INVALIDATE | RDW_ERASE | RDW_UPDATENOW);
+
+  HWND rail_popup = CreateWindowExW(
+      WS_EX_NOACTIVATE | WS_EX_TOPMOST, rwc.lpszClassName, L"ZanPeekRailPopup",
+      WS_POPUP, 180, 120, 120, 180, host_peek, NULL, GetModuleHandleW(NULL), NULL);
+  if (!rail_popup) {
+    SetClassLongPtrW(host_peek, GCLP_HBRBACKGROUND, 0);
+    DestroyWindow(host_peek);
+    if (bg_brush) DeleteObject(bg_brush);
+    return 0;
+  }
+
+  int32_t sid_rail = fn_attach("peek_rail", 9, 1, vt, (void*)11);
+  HWND child_rail = sid_rail > 0 ? (HWND)fn_view(sid_rail) : NULL;
+  if (sid_rail <= 0 || !child_rail || !IsWindow(child_rail)) {
+    if (sid_rail > 0) fn_detach(sid_rail);
+    DestroyWindow(rail_popup);
+    SetClassLongPtrW(host_peek, GCLP_HBRBACKGROUND, 0);
+    DestroyWindow(host_peek);
+    if (bg_brush) DeleteObject(bg_brush);
+    return 0;
+  }
+
+  SetParent(child_rail, rail_popup);
+  SetWindowLongPtrW(child_rail, GWL_EXSTYLE,
+                    GetWindowLongPtrW(child_rail, GWL_EXSTYLE) |
+                        WS_EX_TRANSPARENT | WS_EX_NOACTIVATE);
+  EnableWindow(child_rail, FALSE);
+  SetWindowPos(child_rail, NULL, 0, 0, 120, 180,
+               SWP_NOZORDER | SWP_NOACTIVATE | SWP_SHOWWINDOW);
+
+  const char rail_snap[] =
+      "{\"peekRailOnly\":true,\"peekRail\":{\"shown\":3,\"left\":12,\"top\":12,"
+      "\"gap\":12,\"dark\":false,\"accent\":255,\"close\":0,\"expand\":0,\"split\":0,"
+      "\"confirming\":false,\"pillGap\":0,\"pillLabel\":0,\"pillWords\":48,"
+      "\"label\":\"Confirm\",\"lease\":11}}";
+  fn_push(sid_rail, rail_snap, (uint32_t)(sizeof(rail_snap) - 1));
+  ShowWindow(rail_popup, SW_SHOWNOACTIVATE);
+  for (int i = 0; i < 4; ++i) {
+    fn_tick();
+    pump_ms(30);
+  }
+
+  // Negative control: without HTTRANSPARENT on rail_popup, WindowFromPoint is
+  // swallowed by rail_popup (or child_rail) and never reaches host_peek.
+  POINT pt = {180 + 28, 120 + 28};
+  g_peek_rail_click_through = 0;
+  HWND hit_before = WindowFromPoint(pt);
+  const int neg_swallowed = (hit_before != host_peek);
+
+  // Enable click-through (exact MountPeekRailViewPlatform behavior).
+  g_peek_rail_click_through = 1;
+  SetWindowLongPtrW(rail_popup, GWL_EXSTYLE,
+                    GetWindowLongPtrW(rail_popup, GWL_EXSTYLE) |
+                        WS_EX_TRANSPARENT | WS_EX_NOACTIVATE);
+  SetWindowPos(rail_popup, NULL, 0, 0, 0, 0,
+               SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
+  fn_tick();
+  pump_ms(40);
+
+  const LRESULT nchittest = SendMessageW(rail_popup, WM_NCHITTEST, 0, MAKELPARAM(pt.x, pt.y));
+  HWND hit_after = WindowFromPoint(pt);
+  const int hit_through = (nchittest == HTTRANSPARENT) && (hit_after == host_peek);
+
+  // Confirm DComp surface still renders visible non-uniform pixels (buttons).
+  uint8_t* bits = NULL;
+  int cw = 0, ch = 0, cstride = 0;
+  int non_uniform = 0;
+  if (capture_client_rgb(rail_popup, &bits, &cw, &ch, &cstride)) {
+    non_uniform = count_non_uniform_pixels(bits, cw, ch, cstride);
+    free(bits);
+  }
+  const int dcomp_rendered = non_uniform >= 20;
+
+  ShowWindow(child_rail, SW_HIDE);
+  SetParent(child_rail, HWND_MESSAGE);
+  fn_detach(sid_rail);
+  pump_ms(40);
+  DestroyWindow(rail_popup);
+  SetClassLongPtrW(host_peek, GCLP_HBRBACKGROUND, 0);
+  DestroyWindow(host_peek);
+  if (bg_brush) DeleteObject(bg_brush);
+
+  const int ok = neg_swallowed && hit_through && dcomp_rendered;
+  printf("{\"peekRailClickThrough\":%s,\"negSwallowed\":%s,\"hitThrough\":%s,"
+         "\"nchittest\":%ld,\"dcompRendered\":%s,\"nonUniform\":%d}\n",
+         ok ? "true" : "false", neg_swallowed ? "true" : "false",
+         hit_through ? "true" : "false", (long)nchittest,
+         dcomp_rendered ? "true" : "false", non_uniform);
+  return ok;
+}
+
 int main(int argc, char** argv) {
   if (argc < 2) {
     fprintf(stderr, "usage: %s <path-to-zan_invar_shell.dll> [--expect-clear-fail|--sidebar-corners [shots dir]]\n", argv[0]);
@@ -1303,6 +1437,8 @@ int main(int argc, char** argv) {
 
   int spinner_recovery_ok = check_spinner_recovery_after_hidden_detach(
       wc.lpszClassName, &vt, fn_attach, fn_view, fn_push, fn_detach, uia);
+  int peek_rail_click_through_ok = check_peek_rail_click_through(
+      wc.lpszClassName, &vt, fn_attach, fn_view, fn_push, fn_detach, fn_tick);
   if (uia) {
     uia->lpVtbl->Release(uia);
   }
@@ -1321,9 +1457,10 @@ int main(int argc, char** argv) {
            uia_ov_invoke_ok &&
            reopen_cloak_ok &&
            flyout_present_now_ok &&
-           spinner_recovery_ok;
+           spinner_recovery_ok &&
+           peek_rail_click_through_ok;
 
-  printf("{\"ok\":%s,\"dragW240\":%.1f,\"dragW320\":%.1f,\"tabsReadyOk\":%s,\"navReadyOk\":%s,\"activateCount\":%d,\"navCount\":%d,\"closeCount\":%d,\"lastNav\":%s,\"pureMsgLoop\":true,\"uiaSideOk\":%s,\"uiaOverlayInvokeOk\":%s,\"reopenCloakOk\":%s,\"flyoutPresentNowOk\":%s,\"spinnerRecoveryOk\":%s}\n",
+  printf("{\"ok\":%s,\"dragW240\":%.1f,\"dragW320\":%.1f,\"tabsReadyOk\":%s,\"navReadyOk\":%s,\"activateCount\":%d,\"navCount\":%d,\"closeCount\":%d,\"lastNav\":%s,\"pureMsgLoop\":true,\"uiaSideOk\":%s,\"uiaOverlayInvokeOk\":%s,\"reopenCloakOk\":%s,\"flyoutPresentNowOk\":%s,\"spinnerRecoveryOk\":%s,\"peekRailClickThroughOk\":%s}\n",
          ok ? "true" : "false", drag_w240, drag_w320,
          tabs_ready_ok ? "true" : "false", nav_ready_ok ? "true" : "false",
          g_activate_count, g_nav_count, g_close_count,
@@ -1332,6 +1469,7 @@ int main(int argc, char** argv) {
          uia_ov_invoke_ok ? "true" : "false",
          reopen_cloak_ok ? "true" : "false",
          flyout_present_now_ok ? "true" : "false",
-         spinner_recovery_ok ? "true" : "false");
+         spinner_recovery_ok ? "true" : "false",
+         peek_rail_click_through_ok ? "true" : "false");
   return ok ? 0 : 1;
 }
