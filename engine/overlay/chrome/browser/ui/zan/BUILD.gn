@@ -206,6 +206,7 @@ source_set("zan") {
     "zan_shared_store.cc",
     "zan_shared_store.h",
     "zan_shell_view.cc",
+    "zan_split_drag_policy.h",
     "zan_tab_meta.cc",
     "zan_tab_meta.h",
     "zan_tab_batch_policy.h",
