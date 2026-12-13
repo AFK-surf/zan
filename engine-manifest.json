@@ -7,19 +7,19 @@
   "artifacts": {
     "darwin-arm64": {
       "url": "0.4.12-m160.0.8195.19/zan-engine-0.4.12-m160.0.8195.19-darwin-arm64.tar.gz",
-      "sha256": "8ac4ed88006a12009fd5a046b80b0e23fb9caff4a241523b61b0315e617fa7c5",
-      "size": 171339891,
-      "treeSha256": "1b178299a88320226024021021bcf37ca7915f1f7c29ab50b784ad5c534dd02e",
+      "sha256": "8301417fcd64b140afc1ce387099d0f0102e556c703ec28f601aeacfc35a5a27",
+      "size": 171363868,
+      "treeSha256": "04e43b443a53950ca638792d0ca06a92aba6ed5822a8e252d2245aa8b918c92c",
       "symbolsUrl": "",
       "build": {
         "schemaVersion": 2,
         "source": "receipt",
-        "artifactSha256": "8ac4ed88006a12009fd5a046b80b0e23fb9caff4a241523b61b0315e617fa7c5",
-        "zanCommit": "43a7d583dafb7d613c94d702eb1b39d25726081a",
-        "zanTree": "3c6f7f406798ed0ea13890c10c146bb1d2bc7f7b",
+        "artifactSha256": "8301417fcd64b140afc1ce387099d0f0102e556c703ec28f601aeacfc35a5a27",
+        "zanCommit": "ed0b39327309023eb5b1cb2d01228f97e2604e37",
+        "zanTree": "46a718ab622b44138ffef009c7b06dd46bf8b706",
         "chromiumCommit": "5a8465c2f0d8a642643ed08b19b7070c354b5cad",
-        "overlayDigest": "git-tree:4e84a0fa2eab13a31fa654500b83686ae62511f7",
-        "patchDigest": "sha256:8ce05b8c9d5281063be1efad0484e37d4f6f139775ae8738b8f1346f44687cf2",
+        "overlayDigest": "git-tree:5a5bb95ee741531ee9962281ae6da76704bf44e2",
+        "patchDigest": "sha256:51270d9a389628ca4eb180f541c352e72abef2158cc890dd32a8a47caaa4f4e6",
         "gnProfile": "default",
         "gnArgsSha256": "9f234bd46d9bedfc6a989ddb7997c743fdd3f3ec9172d61292eac8636d28fcb0",
         "platform": "darwin-arm64"
@@ -28,29 +28,29 @@
         {
           "fromEngineVersion": "0.4.10-m160.0.8195.19",
           "fromTreeSha256": "12fc4e7d66a73a5fc2d5367d00af3b39b5216fc5e75466f45c95d34a90cea103",
-          "toTreeSha256": "1b178299a88320226024021021bcf37ca7915f1f7c29ab50b784ad5c534dd02e",
+          "toTreeSha256": "04e43b443a53950ca638792d0ca06a92aba6ed5822a8e252d2245aa8b918c92c",
           "url": "0.4.12-m160.0.8195.19/deltas/darwin-arm64-from-0.4.10-m160.0.8195.19.zdelta",
-          "sha256": "0b40d60fc3c503359111342df8ce3af4b2ac75976e752fa2ad618c9d2296c004",
-          "size": 10589898,
+          "sha256": "7ed812f79a7e1dbf3599a062032950505d26a6d569feafec3445f159c3e03920",
+          "size": 10319105,
           "format": "zdelta-v1"
         }
       ]
     },
     "win32-x64": {
       "url": "0.4.12-m160.0.8195.19/zan-engine-0.4.12-m160.0.8195.19-win32-x64.zip",
-      "sha256": "bd6dcc4843bbe430ec66c5c21811d8d2a05002dbe44917c56f4c4935c05f6578",
-      "size": 215933288,
-      "treeSha256": "2c2bd82b24c61abf66b1c7026eed1622f8c6e9b8e6d01ba1d0a2ee21aa576e99",
+      "sha256": "2f9b5c85416ecd283db92761f4981ea95f9be976d89d55c4d938bb2ed0191fe5",
+      "size": 215951572,
+      "treeSha256": "a72948a6c485e176fd8bcec61076ec9718376f08c617655289ec088e46262017",
       "symbolsUrl": "",
       "build": {
         "schemaVersion": 2,
         "source": "receipt",
-        "artifactSha256": "bd6dcc4843bbe430ec66c5c21811d8d2a05002dbe44917c56f4c4935c05f6578",
-        "zanCommit": "43a7d583dafb7d613c94d702eb1b39d25726081a",
-        "zanTree": "3c6f7f406798ed0ea13890c10c146bb1d2bc7f7b",
+        "artifactSha256": "2f9b5c85416ecd283db92761f4981ea95f9be976d89d55c4d938bb2ed0191fe5",
+        "zanCommit": "ed0b39327309023eb5b1cb2d01228f97e2604e37",
+        "zanTree": "46a718ab622b44138ffef009c7b06dd46bf8b706",
         "chromiumCommit": "5a8465c2f0d8a642643ed08b19b7070c354b5cad",
-        "overlayDigest": "git-tree:4e84a0fa2eab13a31fa654500b83686ae62511f7",
-        "patchDigest": "sha256:8ce05b8c9d5281063be1efad0484e37d4f6f139775ae8738b8f1346f44687cf2",
+        "overlayDigest": "git-tree:5a5bb95ee741531ee9962281ae6da76704bf44e2",
+        "patchDigest": "sha256:51270d9a389628ca4eb180f541c352e72abef2158cc890dd32a8a47caaa4f4e6",
         "gnProfile": "default",
         "gnArgsSha256": "6518d61c971fc0b15aac4e70c0c64d0ce908ab8eeb26b6fb7642708044f658fd",
         "platform": "win32-x64"
@@ -59,10 +59,10 @@
         {
           "fromEngineVersion": "0.4.10-m160.0.8195.19",
           "fromTreeSha256": "0a8ad96476f603880527b136531c87a81abbfb11283c090ac651d0097ea092e3",
-          "toTreeSha256": "2c2bd82b24c61abf66b1c7026eed1622f8c6e9b8e6d01ba1d0a2ee21aa576e99",
+          "toTreeSha256": "a72948a6c485e176fd8bcec61076ec9718376f08c617655289ec088e46262017",
           "url": "0.4.12-m160.0.8195.19/deltas/win32-x64-from-0.4.10-m160.0.8195.19.zdelta",
-          "sha256": "bdd3003e51511866d6a205bf55e756e9385222019c4d6f9bad9055f3963ab3a1",
-          "size": 17923303,
+          "sha256": "734e9c8291772259c53fa6ab16f6234657119f48d96f56f4989563e9321c2c8b",
+          "size": 18148944,
           "format": "zdelta-v1"
         }
       ]

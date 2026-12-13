@@ -595,7 +595,7 @@ def check_sidebar_actions(exe, lib):
     # Profile path verification leaves member windows alive. Keep this single-window
     # fixture independent of both that session and the loopback search provider.
     start = time.monotonic()
-    with scratch("zan-sidebar-") as directory:
+    with scratch("zan-sidebar-") as directory, favorites.fixture_server() as favorite_url:
         extension = directory / "extension"
         extensions.fixture(extension)
         profile = directory / "user-data"
@@ -605,7 +605,7 @@ def check_sidebar_actions(exe, lib):
             if sys.platform == "win32":
                 app_menu.check_pages(browser, until)
             pinned = extensions.pin(browser, until)
-            favorite = favorites.save(browser, until)
+            favorite = favorites.save(browser, until, favorite_url)
             browser.settings()
             retained = case_folders(browser)
             spaces = case_create_spaces(browser)
