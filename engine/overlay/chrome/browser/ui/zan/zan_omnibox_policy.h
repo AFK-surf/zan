@@ -159,6 +159,76 @@ inline bool ShouldAcceptOmniboxResult(std::string_view active_profile_id,
   return true;
 }
 
+// Distinguishes real sidebar base-state mutations (tabs, spaces, favorites,
+// folders, site controls, profile, extensions, downloads) from pure omnibox
+// autocomplete result pushes so late/hidden omnibox updates never dirty a
+// warm hidden overlay's synced base snapshot.
+enum class OverlaySnapshotUpdateKind {
+  kBaseState,
+  kOmniboxOnly,
+};
+
+enum class OverlayOpenPushMode {
+  kFullSnapshot,
+  kDeltaOnly,
+};
+
+// Keep up to `kMaxWarmHiddenOverlays` hidden overlay swapchains warm for 120s
+// before idle teardown (surface-pool pressure still reclaims immediately via
+// `ZanOverlayWidget::ReclaimOneHiddenOverlay()`).
+inline constexpr int kZanHiddenOverlayReclaimDelaySeconds = 120;
+
+// Only real base-state changes while the overlay is hidden invalidate the
+// warm overlay's cached base snapshot; pure omnibox updates while hidden are
+// ignored without forcing the next reopen back to a full snapshot.
+inline bool ShouldInvalidateOverlayBase(bool overlay_showing,
+                                        OverlaySnapshotUpdateKind kind) {
+  return !overlay_showing && kind == OverlaySnapshotUpdateKind::kBaseState;
+}
+
+// Guards deferred `omniboxQuery` PostTask delivery against stopped/superseded
+// sessions and hidden overlays so stale callbacks never build or push a
+// snapshot after `StopOmniboxSession()` or `Hide()`.
+inline bool ShouldDeliverOmniboxPostTask(uint64_t current_generation,
+                                         uint64_t expected_generation,
+                                         uint64_t current_seq,
+                                         uint64_t expected_seq,
+                                         bool overlay_showing) {
+  return overlay_showing && expected_generation != 0 &&
+         current_generation == expected_generation && expected_seq != 0 &&
+         current_seq == expected_seq;
+}
+
+// Pure state machine tracking whether a warm `ZanOverlayWidget` surface holds
+// an up-to-date base snapshot and can reopen via `PushInvarOverlayDeltaOnly`.
+struct OverlaySyncState {
+  bool base_synced = false;
+
+  void Reset() { base_synced = false; }
+  void MarkBaseSynced() { base_synced = true; }
+
+  // Processes a sidebar/omnibox snapshot update. Returns true iff the overlay
+  // is currently visible and should push the updated snapshot.
+  bool OnSnapshotUpdated(bool overlay_showing,
+                         OverlaySnapshotUpdateKind kind) {
+    if (!overlay_showing) {
+      if (ShouldInvalidateOverlayBase(overlay_showing, kind)) {
+        base_synced = false;
+      }
+      return false;
+    }
+    return true;
+  }
+
+  OverlayOpenPushMode PlanOpenPush(bool has_pending_sidebar_snapshot,
+                                   bool has_overlay_delta_cap) const {
+    if (base_synced && !has_pending_sidebar_snapshot && has_overlay_delta_cap) {
+      return OverlayOpenPushMode::kDeltaOnly;
+    }
+    return OverlayOpenPushMode::kFullSnapshot;
+  }
+};
+
 inline constexpr size_t kMaxEmptyQueryTopSites = 8;
 
 struct ZanTopSiteEntry {

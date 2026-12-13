@@ -2847,6 +2847,12 @@ struct ZanOverlayWidget {
   bool invar_attached_ = true;
   int invar_surface_id_ = 1;
   void* invar_host_ = this;
+  struct ResetCounter {
+    int resets = 0;
+    void Reset() { ++resets; }
+  };
+  ResetCounter overlay_sync_state_;
+  ResetCounter overlay_snapshot_gate_;
   std::unique_ptr<int> paint_as_active_lock_;
   void UnregisterHiddenWarm() {}
   void UninstallParentFocusSubclass() {}

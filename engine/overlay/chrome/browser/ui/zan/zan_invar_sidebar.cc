@@ -621,6 +621,7 @@ ZanInvarSidebar::~ZanInvarSidebar() {
   if (download_observer_) {
     download_observer_->Reset();
   }
+  ++omnibox_session_generation_;
   cached_omnibox_profile_id_.clear();
   cached_omnibox_seq_ = 0;
   cached_omnibox_query_.clear();
@@ -1349,6 +1350,7 @@ void ZanInvarSidebar::OnActiveProfileChanged(BrowserWindowInterface* host,
   if (omnibox_session_) {
     omnibox_session_->Reset();
   }
+  ++omnibox_session_generation_;
   cached_omnibox_profile_id_.clear();
   cached_omnibox_seq_ = 0;
   cached_omnibox_query_.clear();
@@ -1945,6 +1947,7 @@ void ZanInvarSidebar::PopupClosed(const PopupOrigin& origin,
 }
 
 void ZanInvarSidebar::StopOmniboxSession() {
+  ++omnibox_session_generation_;
   if (omnibox_session_) {
     omnibox_session_->Stop();
   }
@@ -3405,6 +3408,7 @@ void ZanInvarSidebar::HandleInvokeJson(uint64_t req_id,
     cached_omnibox_profile_id_ = active_pid;
     cached_omnibox_seq_ = seq;
     cached_omnibox_query_ = query;
+    const uint64_t expected_generation = omnibox_session_generation_;
     cached_omnibox_matches_ =
         omnibox_session_->Query(active_profile, active_pid, seq, query, is_new_tab);
     PrefetchFaviconsForMatchList(cached_omnibox_matches_);
@@ -3412,15 +3416,20 @@ void ZanInvarSidebar::HandleInvokeJson(uint64_t req_id,
     base::SequencedTaskRunner::GetCurrentDefault()->PostTask(
         FROM_HERE,
         base::BindOnce(
-            [](base::WeakPtr<ZanInvarSidebar> self, uint64_t expected_seq) {
+            [](base::WeakPtr<ZanInvarSidebar> self,
+               uint64_t expected_generation,
+               uint64_t expected_seq) {
               if (!self || !self->shell_view_ ||
-                  self->cached_omnibox_seq_ != expected_seq) {
+                  !ShouldDeliverOmniboxPostTask(
+                      self->omnibox_session_generation_, expected_generation,
+                      self->cached_omnibox_seq_, expected_seq,
+                      self->shell_view_->IsOverlayShowing())) {
                 return;
               }
               self->shell_view_->NotifyOverlaySnapshotUpdated(
-                  self->BuildSnapshot());
+                  self->BuildSnapshot(), /*omnibox_only=*/true);
             },
-            weak_factory_.GetWeakPtr(), seq));
+            weak_factory_.GetWeakPtr(), expected_generation, seq));
     return;
   }
 
@@ -4977,8 +4986,9 @@ void ZanInvarSidebar::OnOmniboxResults(const std::string& profile_id,
   cached_omnibox_query_ = query;
   cached_omnibox_matches_ = std::move(matches);
   PrefetchFaviconsForMatchList(cached_omnibox_matches_);
-  if (shell_view_) {
-    shell_view_->NotifyOverlaySnapshotUpdated(BuildSnapshot());
+  if (shell_view_ && shell_view_->IsOverlayShowing()) {
+    shell_view_->NotifyOverlaySnapshotUpdated(BuildSnapshot(),
+                                              /*omnibox_only=*/true);
   }
 }
 
@@ -5501,6 +5511,7 @@ void ZanInvarSidebar::DetachSurface() {
   if (download_observer_) {
     download_observer_->Reset();
   }
+  ++omnibox_session_generation_;
   cached_omnibox_profile_id_.clear();
   cached_omnibox_seq_ = 0;
   cached_omnibox_query_.clear();

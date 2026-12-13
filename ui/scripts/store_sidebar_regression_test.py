@@ -196,6 +196,7 @@ struct ZanInvarSidebar {
   std::unique_ptr<MockOmniboxSession> omnibox_session_ =
       std::make_unique<MockOmniboxSession>();
   string cached_omnibox_profile_id_;
+  uint64_t omnibox_session_generation_ = 1;
   int cached_omnibox_seq_ = 0;
   string cached_omnibox_query_;
   std::vector<int> cached_omnibox_matches_;
@@ -362,6 +363,7 @@ int main() {
     sb.active = "Profile 1";
     sb.OnActiveProfileChanged(nullptr, nullptr);
     Expect(sb.omnibox_session_->reset_count == 1 &&
+               sb.omnibox_session_generation_ == 2u &&
                sb.extensions_sync_count == 1 &&
                sb.downloads_sync_count == 1 &&
                sb.cached_omnibox_profile_id_.empty() &&
@@ -372,7 +374,9 @@ int main() {
     sb.cached_favorites_profile_id_ = "Profile 1";
     sb.active = "Default";
     sb.OnActiveProfileChanged(nullptr, nullptr);
-    Expect(sb.pointer_resets == 2 && sb.profile_revision_ == 2 && sb.tab_placements_by_profile_["Default"].contains(42) &&
+    Expect(sb.pointer_resets == 2 && sb.profile_revision_ == 2 &&
+               sb.omnibox_session_generation_ == 3u &&
+               sb.tab_placements_by_profile_["Default"].contains(42) &&
                sb.tab_placements_by_profile_["Default"][42] ==
                    std::make_pair(string("life"), string("reading")),
            "A -> B -> A preserves live tab 42 space and folder");

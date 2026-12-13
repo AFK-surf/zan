@@ -73,7 +73,9 @@ class ZanShellView : public views::View {
   void DismissActionToast();
   void DismissToastIfActionTab(int tab_id);
   void CopyCurrentUrl(base::OnceCallback<void(bool)> done);
-  void NotifyOverlaySnapshotUpdated(const base::DictValue& base_snapshot);
+  bool IsOverlayShowing() const;
+  void NotifyOverlaySnapshotUpdated(const base::DictValue& base_snapshot,
+                                    bool omnibox_only = false);
 #if BUILDFLAG(IS_WIN)
   void OnSidebarSnapshotEncoded(const std::string& encoded_json);
   bool IsUsingTextureHost() const { return win_flyout_texture_active_; }

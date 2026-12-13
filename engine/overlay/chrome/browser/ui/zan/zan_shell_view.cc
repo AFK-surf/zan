@@ -303,10 +303,17 @@ bool ZanShellView::ShowCommandOverlay(const std::string& intent,
   return overlay_ && overlay_->ShowFromHost(intent, scope, initial_query);
 }
 
+bool ZanShellView::IsOverlayShowing() const {
+  return overlay_ && overlay_->IsShowing();
+}
+
 void ZanShellView::NotifyOverlaySnapshotUpdated(
-    const base::DictValue& base_snapshot) {
+    const base::DictValue& base_snapshot,
+    bool omnibox_only) {
   if (overlay_) {
-    overlay_->OnSidebarSnapshotUpdated(base_snapshot);
+    overlay_->OnSidebarSnapshotUpdated(
+        base_snapshot, omnibox_only ? OverlaySnapshotUpdateKind::kOmniboxOnly
+                                    : OverlaySnapshotUpdateKind::kBaseState);
   }
 }
 

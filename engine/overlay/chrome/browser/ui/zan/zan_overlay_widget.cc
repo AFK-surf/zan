@@ -51,7 +51,8 @@ namespace {
 constexpr base::TimeDelta kDeactivationSettleDelay = base::Milliseconds(120);
 constexpr base::TimeDelta kShowActivationGrace = base::Milliseconds(300);
 constexpr base::TimeDelta kDuplicateShowWindow = base::Milliseconds(150);
-constexpr base::TimeDelta kHiddenOverlayReclaimDelay = base::Seconds(30);
+constexpr base::TimeDelta kHiddenOverlayReclaimDelay =
+    base::Seconds(kZanHiddenOverlayReclaimDelaySeconds);
 constexpr size_t kMaxWarmHiddenOverlays = 4;
 
 std::vector<ZanOverlayWidget*>& HiddenWarmOverlays() {
@@ -231,18 +232,21 @@ void ZanOverlayWidget::SetInvarSidebar(ZanInvarSidebar* sidebar) {
 }
 
 void ZanOverlayWidget::OnSidebarSnapshotUpdated(
-    const base::DictValue& base_snapshot) {
+    const base::DictValue& base_snapshot,
+    OverlaySnapshotUpdateKind kind) {
   if (invar_surface_id_ <= 0) {
     return;
   }
-  if (!IsShowing()) {
-    overlay_base_synced_ = false;
+  if (!overlay_sync_state_.OnSnapshotUpdated(IsShowing(), kind)) {
     return;
   }
   if (popup_owner_.generation) {
     const auto* active = base_snapshot.FindString("activeProfileId");
     if (!active || *active != popup_owner_.origin.profile || !invar_sidebar_ ||
         invar_sidebar_->CurrentPopupOrigin() != popup_owner_.origin) {
+      if (kind == OverlaySnapshotUpdateKind::kBaseState) {
+        overlay_sync_state_.Reset();
+      }
       DismissPopup();
       return;
     }
@@ -312,7 +316,7 @@ void ZanOverlayWidget::PushInvarOverlayState(
   if (!encoded) {
     return;
   }
-  overlay_base_synced_ = true;
+  overlay_sync_state_.MarkBaseSynced();
   if (!overlay_snapshot_gate_.ShouldPush(*encoded)) {
     return;
   }
@@ -632,7 +636,11 @@ bool ZanOverlayWidget::Show(base::DictValue request) {
   } else if (!duplicate_burst) {
     ++overlay_open_seq_;
     last_overlay_request_ = request.Clone();
-    if (overlay_base_synced_ && !invar_sidebar_->HasPendingSnapshot()) {
+    const bool has_delta_cap =
+        ZanInvarLoader::Get()->HasCapability(ZAN_INVAR_CAP_OVERLAY_DELTA);
+    if (overlay_sync_state_.PlanOpenPush(invar_sidebar_->HasPendingSnapshot(),
+                                         has_delta_cap) ==
+        OverlayOpenPushMode::kDeltaOnly) {
       invar_sidebar_->StopOmniboxSession();
       if (!lifecycle || revision != root_revision_)
         return false;
@@ -788,6 +796,9 @@ bool ZanOverlayWidget::ShowFromHost(const std::string& intent,
 bool ZanOverlayWidget::Hide() {
   if (popup_owner_.generation)
     return ClosePopup("dismiss");
+  if (invar_sidebar_) {
+    invar_sidebar_->StopOmniboxSession();
+  }
   ++root_revision_;
   return HideInternal(/*restore_member_focus=*/true);
 }
@@ -911,7 +922,7 @@ bool ZanOverlayWidget::HideInternal(bool restore_member_focus,
     PushInvarOverlayDeltaOnly(base::DictValue(), /*open=*/false);
     if (!weak_self || revision != root_revision_ || IsShowing())
       return true;
-    // Keep up to kMaxWarmHiddenOverlays GPU swapchains warm for 30s so repeated
+    // Keep up to kMaxWarmHiddenOverlays GPU swapchains warm for 120s so repeated
     // Cmd+K / Cmd+L / Settings opens pay 0 OS window & swapchain allocation,
     // while evicting oldest immediately on cap or surface-pool pressure.
     RegisterHiddenWarm();
@@ -1038,7 +1049,7 @@ void ZanOverlayWidget::EnsureWidget() {
   ZanWinVsyncPump::Get()->RegisterSurface(reinterpret_cast<uint64_t>(this),
                                           widget_.get());
 #endif
-  overlay_base_synced_ = false;
+  overlay_sync_state_.Reset();
   overlay_snapshot_gate_.Reset();
   widget_observations_.AddObservation(widget_.get());
   if (!widget_observations_.IsObservingSource(browser_widget)) {
@@ -1084,7 +1095,7 @@ void ZanOverlayWidget::DestroyWidget() {
     invar_surface_id_ = -1;
   }
   invar_host_ = nullptr;
-  overlay_base_synced_ = false;
+  overlay_sync_state_.Reset();
   overlay_snapshot_gate_.Reset();
   widget_.reset();
 }
@@ -1401,6 +1412,8 @@ void ZanOverlayWidget::OnWidgetDestroying(views::Widget* widget) {
       invar_surface_id_ = -1;
     }
     invar_host_ = nullptr;
+    overlay_sync_state_.Reset();
+    overlay_snapshot_gate_.Reset();
     paint_as_active_lock_.reset();
     base::SequencedTaskRunner::GetCurrentDefault()->DeleteSoon(
         FROM_HERE, std::move(widget_));
