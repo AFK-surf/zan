@@ -310,7 +310,7 @@ class ZanToastWidget {{
   void RegisterActiveToast() {{}}
   void DetachInvarSurface() {{ invar_attached_ = false; invar_surface_id_ = -1; }}
   bool Reposition() {{ return true; }}
-  void Show(views::Widget* anchor_widget,
+  bool Show(views::Widget* anchor_widget,
             const std::string& message,
             std::optional<uint32_t> space_frame_argb,
             int top_inset_dip = 0,
