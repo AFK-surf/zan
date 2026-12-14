@@ -17,10 +17,11 @@
 namespace zan {
 namespace {
 constexpr auto kPeriod = base::Milliseconds(32);
+constexpr auto kIdlePeriod = base::Milliseconds(200);
 constexpr auto kThreshold = base::Milliseconds(250);
 
-// The worker owns the interval and the event. UI only acknowledges a queued
-// task or invalidates the generation. Neither operation depends on the worker.
+// The worker owns the interval and the event. UI acknowledges tasks,
+// requests a wake or cancels without waiting for the worker.
 class Probe : public base::RefCountedThreadSafe<Probe> {
  public:
   Probe(zan_diag_heartbeat_fn sink,
@@ -37,6 +38,9 @@ class Probe : public base::RefCountedThreadSafe<Probe> {
   void Start() {
     worker_->PostTask(FROM_HERE, base::BindOnce(&Probe::Ping, this));
   }
+  void RequestWake() {
+    worker_->PostTask(FROM_HERE, base::BindOnce(&Probe::Wake, this));
+  }
   void Cancel() { cancelled_.store(true); }
 
  private:
@@ -47,8 +51,15 @@ class Probe : public base::RefCountedThreadSafe<Probe> {
       hook_(point, ticket_);
   }
   void Later() {
-    worker_->PostDelayedTask(FROM_HERE, base::BindOnce(&Probe::Tick, this),
-                             kPeriod);
+    idle_ = action_ && !action_();
+    worker_->PostDelayedTask(FROM_HERE,
+                             base::BindOnce(&Probe::Tick, this, ++generation_),
+                             idle_ ? kIdlePeriod : kPeriod);
+  }
+  void Wake() {
+    // Finish the acknowledged interval before replacing its delayed tick.
+    if (idle_ && !cancelled_.load() && !ack_.load().is_null())
+      Tick(generation_);
   }
   void Ping() {
     if (cancelled_.load()) {
@@ -80,7 +91,9 @@ class Probe : public base::RefCountedThreadSafe<Probe> {
     Checkpoint(HeartbeatPoint::kAck);
     ack_.store(ack);
   }
-  void Tick() {
+  void Tick(uint64_t generation) {
+    if (generation != generation_)
+      return;
     TRACE_EVENT_INSTANT(TRACE_DISABLED_BY_DEFAULT("cpu_profiler"),
                         "ZanHeartbeat.Watchdog");
     if (cancelled_.load()) {
@@ -137,6 +150,8 @@ class Probe : public base::RefCountedThreadSafe<Probe> {
   std::atomic<bool> cancelled_{false};
   std::atomic<base::TimeTicks> ack_{};
   std::optional<base::ElapsedNoSleepTimer> timer_;
+  uint64_t generation_ = 0;
+  bool idle_ = false;
   bool discarded_ = false;
   base::TimeTicks post_, previous_ack_;
   std::atomic<int64_t> ack_utc_ms_{0};
@@ -148,8 +163,12 @@ class Probe : public base::RefCountedThreadSafe<Probe> {
 
 base::OnceClosure StartUiHeartbeat(zan_diag_heartbeat_fn sink,
                                    zan_diag_action_fn action,
-                                   HeartbeatTestHook hook, bool (*debugger_for_testing)()) {
+                                   HeartbeatTestHook hook,
+                                   bool (*debugger_for_testing)(),
+                                   base::RepeatingClosure* wake) {
   auto probe = base::MakeRefCounted<Probe>(sink, action, hook, debugger_for_testing);
+  if (wake)
+    *wake = base::BindRepeating(&Probe::RequestWake, probe);
   probe->Start();
   return base::BindOnce(&Probe::Cancel, std::move(probe));
 }

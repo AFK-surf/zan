@@ -12,6 +12,7 @@ using HeartbeatTestHook = void (*)(HeartbeatPoint, uint64_t);
 base::OnceClosure StartUiHeartbeat(zan_diag_heartbeat_fn sink,
                                    zan_diag_action_fn action,
                                    HeartbeatTestHook hook = nullptr,
-                                   bool (*debugger_for_testing)() = nullptr);
+                                   bool (*debugger_for_testing)() = nullptr,
+                                   base::RepeatingClosure* wake = nullptr);
 }  // namespace zan
 #endif

@@ -59,14 +59,17 @@ struct Monitor : public base::PowerSuspendObserver,
     if (loader->child_event()) SetChildMonitoringActive(foreground);
     if (!foreground || !loader->heartbeat() || base::CommandLine::ForCurrentProcess()->HasSwitch(
                            "zan-disable-ui-heartbeat")) {
-      if (cancel)
+      if (cancel) {
+        loader->heartbeat_wake().Reset();
         std::move(cancel).Run();
+      }
       return;
     }
     if (cancel)
       return;
     cancel = StartUiHeartbeat(loader->heartbeat(),
-                              loader->diagnostic_action());
+                              loader->diagnostic_action(), nullptr, nullptr,
+                              &loader->heartbeat_wake());
   }
 };
 Monitor& GetMonitor() {

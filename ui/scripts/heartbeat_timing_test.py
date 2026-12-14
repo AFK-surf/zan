@@ -30,7 +30,8 @@ struct Runner {
  function<void()> next;bool is_ui;
  bool PostTask(int,function<void()> f){if(is_ui){now_us+=preenqueue_delay;preenqueue_delay=0;}if (is_ui && ack_inline) {f(); now_us+=postreturn_delay;}
  else {next=std::move(f);} return true;}
- void PostDelayedTask(int,function<void()> f,Delta){next=std::move(f);}
+ Delta delay{};
+ void PostDelayedTask(int,function<void()> f,Delta d){delay=d;next=std::move(f);}
  void run(){auto f=std::move(next);assert(f);f();}
 };
 namespace base {
@@ -55,7 +56,39 @@ cpp+=section('constexpr auto kPeriod','// The worker').replace('constexpr auto',
 cpp+=section('  void Start()',' private:')+section('  void Checkpoint','  const scoped_refptr')+section('  std::atomic<bool> cancelled_','\n};\n}  // namespace')+'};\n'
 cpp+=r'''
 int main(){
- Probe a; now_us=100;preenqueue_delay=300000;a.Start();a.worker.run();
+ static uint32_t action=0;
+ Probe idle; idle.action_=[](){return action;};now_us=100;idle.Start();idle.worker.run();
+ assert(idle.worker.delay.us==200000);
+ now_us+=200000;idle.worker.run();assert(rows.empty());
+ now_us+=60000;idle.ui.run();action=4;now_us+=140000;idle.worker.run();
+ assert(rows.size()==1 && rows.back().e.duration_us==260000);
+ assert(idle.worker.delay.us==32000);
+ idle.ui.run();action=0;now_us+=32000;idle.worker.run();
+ assert(idle.worker.delay.us==200000);
+ rows.clear();
+ Probe first;
+ first.action_=[](){return action;};
+ first.Start();
+ first.worker.run();
+ first.ui.run();
+ assert(first.worker.delay.us==200000);
+ now_us+=50000;
+ action=4;
+ auto stale=std::move(first.worker.next);
+ first.RequestWake();
+ first.worker.run();
+ const auto generation=first.generation_;
+ now_us+=150000;
+ stale();
+ assert(first.generation_==generation);
+ now_us+=150000;
+ first.ui.run();
+ first.worker.run();
+ assert(rows.size()==1 && rows[0].e.action==4 && rows[0].e.duration_us>=290000);
+ assert(rows[0].gap==50000 && first.worker.delay.us==32000);
+ puts("first action 50ms after idle ACK: 300ms stall reported");
+ rows.clear();
+ Probe a; now_us=100;preenqueue_delay=300000;a.Start();a.worker.run();assert(a.worker.delay.us==32000);
  // UI runs as soon as the job becomes available.
  a.ui.run();now_us+=32000;a.worker.run();
  assert(rows.empty());
