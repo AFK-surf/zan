@@ -525,7 +525,7 @@ fn boost_size_next(now : Int) -> Int {
 fn boost_bar(parent : view::View, label : String, words : String, icon : String, run : () -> Unit, dark_by~ : () -> Bool) -> Unit {
   let _ = headless::button(parent, fn() { label }, fn(_) { run() }, fn(b : view::View, btn : headless::Button) -> Unit {
     let hover_t = shell_ui::shell_fade(b, fn() { btn.hovered() || btn.pressed() })
-    let _ = b.row(true).height(34.0).padding((12.0, 0.0, 12.0, 0.0)).radius(8.0).rigid().lines_up(Some(view::Along::Middle))
+    let _ = b.row(true).height(34.0).gap(8.0).padding((12.0, 0.0, 12.0, 0.0)).radius(8.0).rigid().lines_up(Some(view::Along::Middle))
     .focus_ring(fn() { Some((2.0, 0.0, lg::surface_in(b).accent)) }).ring_inset(true)
     .ground(fn() { site_tile_ground(dark_by(), hover_t()) })
     shell_ui::shell_press(b, fn() { btn.pressed() })
@@ -776,6 +776,14 @@ fn boost_all_page(page : view::View, store : SidebarStore, dark_by~ : () -> Bool
     // (six rows seen at once, the rest scrolled to)
     let _ = list.height(fn() { Some(store.boosts.get().length().min(6).to_double() * 36.0) }).clips(true).rigid()
     let _ = shell_ui::shell_scroll_box(list, dark_by=dark_by, fn(rows : view::View) -> Unit { boost_all_rows(rows, store, dark_by=dark_by) })
+  })
+  // (every Boost at full width, its CSS and zaps whole: Settings' Boosts page, the card put away)
+  page.show(fn() { !store.is_off_the_record.get() }, at_once=true, fn(foot : view::View) -> Unit {
+    let _ = foot.rigid()
+    boost_bar(foot, "Manage Boosts in Settings", "Manage in Settings…", shell_ui::ICON_SETTINGS, fn() {
+      boost_close(store)
+      boosts_manage_open(store)
+    }, dark_by=dark_by)
   })
 }
 

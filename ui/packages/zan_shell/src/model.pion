@@ -1727,6 +1727,15 @@ pub struct SidebarStore {
   pub boost_tab : signals::Signal[String]
   ///| The Boost's CSS as it is being written (Escape asks it first whether an input method is composing).
   pub boost_css : ui::Field
+  ///| Settings → Boosts: the site opened to edit (`""`: none), the one asking to be deleted, its CSS being written and
+  ///| the CSS that draft started from.
+  pub boost_edit_host : signals::Signal[String]
+  pub boost_confirm_host : signals::Signal[String]
+  pub boost_edit_css : ui::Field
+  pub boost_edit_kept : signals::Ref[String]
+  ///| Drafts of CSS left unapplied as their site was closed, by site, given back as it opens again (the Settings
+  ///| session's: dropped as it closes or the Profile changes).
+  pub boost_edit_drafts : signals::Ref[Array[(String, String)]]
   pub extensions : signals::Signal[Array[ExtensionItem]]
   pub context_menu_anchor_x : signals::Signal[Double]
   pub context_menu_kind : signals::Signal[String]
@@ -1826,6 +1835,7 @@ pub fn SidebarStore::new(
   has_host_dark_mode.set_broadcast(true)
   zan_theme_override.set_broadcast(true)
   zan_boost_ask.set_broadcast(true)
+  zan_settings_boosts_ask.set_broadcast(true)
   SidebarStore::{
     popup:PopupClient::new(),
     tab_selection:shell_ui::ShellTabSelection::new(),
@@ -1869,6 +1879,11 @@ pub fn SidebarStore::new(
     boost_open: signals::signal(false),
     boost_tab: signals::signal("main"),
     boost_css: ui::Field::new(),
+    boost_edit_host: signals::signal(""),
+    boost_confirm_host: signals::signal(""),
+    boost_edit_css: ui::Field::new(),
+    boost_edit_kept: signals::ref_new(""),
+    boost_edit_drafts: signals::ref_new([]),
     extensions: signals::signal([]),
     context_menu_anchor_x: signals::signal(8.0),
     context_menu_kind: signals::signal(""),

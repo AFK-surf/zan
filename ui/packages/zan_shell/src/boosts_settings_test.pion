@@ -1,0 +1,323 @@
+import "lg"
+import "ui"
+import "view"
+
+let bs_news_json : String = "{\"host\":\"news.example.com\",\"enabled\":false,\"fontFamily\":\"mono\",\"customCss\":\"body { font-size: 15px; }\"}"
+
+fn bs_settings_snap(extra : String, seq~ : Int = 1, otr~ : Bool = false, profile~ : String = "Default", open~ : Bool = true) -> SidebarSnapshot {
+  boost_fixture("https://docs.example.com/", extra + ",\"isOffTheRecord\":\{otr},\"activeProfileId\":\"" + profile + "\",\"overlay\":{\"open\":\{open},\"seq\":\{seq},\"intent\":\"settings\",\"scope\":\"all\",\"initialQuery\":\"\"}")
+}
+
+fn bs_boosts(list : String) -> String {
+  ",\"boosts\":[" + list + "],\"activeBoostHost\":\"docs.example.com\",\"boostZapActive\":false"
+}
+
+/// Settings opened by Manage Boosts… over `list`, in a `dark` 1280 by 860 window; what it asks of its host to `calls`.
+fn bs_open(id : Int, dark : Bool, list : String, calls : Array[(String, String)], w~ : Double = 1280.0) -> (SidebarStore, ui::Tester) {
+  let store = SidebarStore::new(id, fn(m, p) { calls.push((m, p)) }, fn(_, _, _, _) { () })
+  let t = ui::Tester::tree(fn(root) { build_overlay_view(root, store) }, w=w, h=860.0, theme=lg::ui_theme, fanout_limit=64)
+  store.apply_snapshot(bs_settings_snap(bs_boosts(list), open=false))
+  t.draw()
+  ov_execute_action_id(store, "manage_boosts")
+  debug_assert(boost_calls_with(calls, "openCommandOverlay") == ["{\"intent\":\"settings\",\"scope\":\"all\"}"], "Manage Boosts… asks for Settings")
+  store.apply_snapshot(bs_settings_snap(bs_boosts(list) + ",\"darkMode\":\{dark}"))
+  t.run_for(400.0)
+  t.draw()
+  (store, t)
+}
+
+test "Settings Boosts: Manage Boosts… lands on the page, every Boost listed with its count, turned off, opened, deleted after asking; light and dark" {
+  with_zan_test_globals(fn() {
+    let mut id = 19700
+    for dark in [false, true] {
+      id += 1
+      let tag = "settings-boosts-" + (if dark { "dark" } else { "light" })
+      let calls : Array[(String, String)] = []
+      let (store, t) = bs_open(id, dark, boost_docs_json + "," + bs_news_json, calls)
+      debug_assert(t.find_last("1 enabled · 2 total") is Some(_) && t.query(.Switch, label="Boost news.example.com") is Some(_), tag + ": the Boosts page, its count and every Boost")
+      debug_assert(t.find_last("Off · Mono · CSS\u{a0}1\u{a0}line") is Some(_), tag + ": what a Boost changes, said under its site")
+      debug_assert(!zan_settings_boosts_ask.get().2, "the ask is taken once")
+      lg::assert_apple_ui(t, label=tag)
+      t.assert_shadow_clip(sigma=2.5, include_viewport=true, label=tag)
+      debug_assert(t.contrast_faults().length() == 0, tag + ": contrast")
+      t.click(.Switch, label="Boost news.example.com")
+      t.run_for(200.0)
+      debug_assert(boost_calls_with(calls, "toggleBoost") == ["{\"host\":\"news.example.com\",\"enabled\":true}"] && t.find_last("2 enabled · 2 total") is Some(_), tag + ": turned on from its row")
+      // Delete asks once more; Cancel keeps it.
+      t.click(.Button, label="Delete Boost news.example.com")
+      t.run_for(200.0)
+      t.click(.Button, label="Cancel Delete Boost news.example.com")
+      t.run_for(200.0)
+      debug_assert(boost_calls_with(calls, "deleteBoost").length() == 0 && store.boosts.get().length() == 2, tag + ": Cancel keeps it")
+      t.click(.Button, label="Delete Boost news.example.com")
+      t.run_for(200.0)
+      t.click(.Button, label="Confirm Delete Boost news.example.com")
+      t.run_for(250.0)
+      debug_assert(boost_calls_with(calls, "deleteBoost") == ["{\"host\":\"news.example.com\"}"] && t.query(.Switch, label="Boost news.example.com") is None, tag + ": deleted")
+      // Open to edit: the CSS whole, every zap, the style.
+      t.click(.Button, label="Edit Boost docs.example.com")
+      t.run_for(250.0)
+      debug_assert(store.boost_edit_host.get() == "docs.example.com" && t.query(.TextField, label="Custom CSS for docs.example.com") is Some(_), tag + ": the editor opens under its row")
+      debug_assert(t.find_last(".cookie-banner") is Some(_) && t.find_last("#promo") is Some(_) && t.find_last("2 hidden") is Some(_), tag + ": every zapped element listed")
+      debug_assert(t.get(.Button, label="Apply CSS for docs.example.com").disabled && t.get(.Button, label="Revert CSS for docs.example.com").disabled, tag + ": nothing to apply or revert")
+      lg::assert_apple_ui(t, label=tag + "-edit", allow_large_overlay=true)
+      t.assert_shadow_clip(sigma=2.5, include_viewport=true, label=tag + "-edit")
+      let cf = t.contrast_faults()
+      debug_assert(cf.length() == 0, tag + ": editor contrast: " + cf.join(" ; "))
+      t.dispose()
+    }
+  })
+}
+
+test "Settings Boosts editor: Apply and ⌘Return save the CSS, Revert, a refusal keeps the draft, zaps undone and reset, style reset keeps zaps and CSS" {
+  with_zan_test_globals(fn() {
+    let calls : Array[(String, String)] = []
+    let (store, t) = bs_open(19710, false, boost_docs_json, calls)
+    t.click(.Button, label="Edit Boost docs.example.com")
+    t.run_for(250.0)
+    t.click(.TextField, label="Custom CSS for docs.example.com")
+    t.type_text("a{}")
+    t.run_for(100.0)
+    debug_assert(t.find_last("Unsaved changes") is Some(_) && !t.get(.Button, label="Apply CSS for docs.example.com").disabled, "a draft can be applied")
+    t.click(.Button, label="Revert CSS for docs.example.com")
+    t.run_for(100.0)
+    debug_assert(store.boost_edit_css.text() == "p { color: red; }" && boost_calls_with(calls, "saveBoost").length() == 0, "Revert puts the kept CSS back, nothing sent")
+    t.click(.TextField, label="Custom CSS for docs.example.com")
+    t.type_text("b{}")
+    t.key(ui::key_code_enter, mods=ui::mod_cmd)
+    t.run_for(200.0)
+    let saved = boost_calls_with(calls, "saveBoost")
+    debug_assert(saved.length() == 1 && store.boosts.get()[0].custom_css.contains("b{}") && store.boosts.get()[0].zapped_selectors.length() == 2, "⌘Return saves the CSS alone: " + saved.join(" | "))
+    // A refusal: the host's Boosts come back, the draft stays as written.
+    t.type_text("c{}")
+    t.click(.Button, label="Apply CSS for docs.example.com")
+    store.track_invoke(4242L, "saveBoost")
+    store.handle_invoke_reply(4242L, false, "\"profile_store_unwritable\"")
+    t.run_for(200.0)
+    debug_assert(store.boost_edit_css.text().contains("c{}") && store.boosts.get()[0].custom_css == "p { color: red; }", "a refused Apply keeps the draft: " + store.boost_edit_css.text())
+    debug_assert(t.find_last("profile_store_unwritable") is Some(_) || store.status_notice.get() != "", "the refusal told on the page")
+    let _ = t.scroll_all_to_end()
+    t.run_for(300.0)
+    t.click(.Button, label="Undo Last Zap on docs.example.com")
+    t.run_for(200.0)
+    debug_assert(boost_calls_with(calls, "undoBoostZap") == ["{\"host\":\"docs.example.com\"}"] && t.find_last("1 hidden") is Some(_), "Undo Last")
+    t.click(.Button, label="Reset Zapped Elements on docs.example.com")
+    t.run_for(200.0)
+    debug_assert(boost_calls_with(calls, "resetBoostZaps").length() == 1 && t.get(.Button, label="Undo Last Zap on docs.example.com").disabled, "Reset All")
+    store.apply_snapshot(bs_settings_snap(bs_boosts(boost_docs_json)))
+    t.run_for(200.0)
+    let _ = t.scroll_all_to_end()
+    t.run_for(300.0)
+    t.click(.Button, label="Reset Style of docs.example.com")
+    t.run_for(200.0)
+    let b = store.boosts.get()[0]
+    debug_assert(b.color_hex == "" && !b.invert && b.font_family == "" && b.zapped_selectors.length() == 2 && b.custom_css == "p { color: red; }", "Reset Style keeps zaps and CSS: \{b.color_hex} \{b.invert} \{b.font_family} \{b.zapped_selectors.length()} \{b.custom_css}")
+    debug_assert(t.get(.Button, label="Reset Style of docs.example.com").disabled, "nothing more to reset")
+    t.dispose()
+  })
+}
+
+test "Settings Boosts: search by site, CSS or zap; Escape closes asking, then editing, then Settings; another Profile and private windows" {
+  with_zan_test_globals(fn() {
+    let calls : Array[(String, String)] = []
+    let (store, t) = bs_open(19720, false, boost_docs_json + "," + bs_news_json, calls)
+    t.click(.TextField, label="Filter Settings")
+    t.type_text("font-size")
+    t.run_for(200.0)
+    debug_assert(t.query(.Switch, label="Boost news.example.com") is Some(_) && t.query(.Switch, label="Boost docs.example.com") is None, "found by its CSS")
+    t.key(ui::key_code_select_all)
+    t.type_text(".cookie")
+    t.run_for(200.0)
+    debug_assert(t.query(.Switch, label="Boost docs.example.com") is Some(_) && t.query(.Switch, label="Boost news.example.com") is None, "found by a zapped element")
+    t.key(ui::key_code_select_all)
+    t.type_text("zzqx")
+    t.run_for(200.0)
+    debug_assert(t.find_last("No matching settings in this section") is Some(_), "nothing found: the panel's own word")
+    t.key(ui::key_code_select_all)
+    t.key(ui::key_code_backspace)
+    t.run_for(200.0)
+    t.click(.Button, label="Edit Boost docs.example.com")
+    t.click(.Button, label="Delete Boost docs.example.com")
+    t.run_for(200.0)
+    t.key(ui::key_escape)
+    t.run_for(150.0)
+    debug_assert(store.boost_confirm_host.get() == "" && store.boost_edit_host.get() == "docs.example.com" && store.overlay_open.get(), "Escape: the delete asked first")
+    t.key(ui::key_escape)
+    t.run_for(150.0)
+    debug_assert(store.boost_edit_host.get() == "" && boost_calls_with(calls, "overlayClose").length() == 0, "then the editor")
+    t.key(ui::key_escape)
+    t.run_for(150.0)
+    debug_assert(boost_calls_with(calls, "overlayClose").length() == 1, "then Settings")
+    // Another Profile: the editor closes.
+    store.apply_snapshot(bs_settings_snap(bs_boosts(boost_docs_json), seq=2))
+    t.run_for(300.0)
+    boosts_edit(store, "docs.example.com")
+    store.apply_snapshot(bs_settings_snap(bs_boosts(boost_docs_json), seq=2, profile="Other"))
+    t.run_for(300.0)
+    debug_assert(store.boost_edit_host.get() == "", "another Profile closes the editor")
+    // A private window: a word, no rows, no editing.
+    store.apply_snapshot(bs_settings_snap(bs_boosts(""), seq=3, otr=true))
+    t.run_for(300.0)
+    t.click(.Button, label="Boosts")
+    t.run_for(300.0)
+    debug_assert(t.find_last("Not in Private Windows") is Some(_) && t.query(.Button, label="Edit Boost docs.example.com") is None, "private: nothing to edit")
+    lg::assert_apple_ui(t, label="settings-boosts-private")
+    t.dispose()
+  })
+}
+
+test "Settings Boosts: no Boosts yet; the card's All Boosts opens Settings on them, the card put away" {
+  with_zan_test_globals(fn() {
+    let calls : Array[(String, String)] = []
+    let (_, t) = bs_open(19730, false, "", calls)
+    debug_assert(t.find_last("No Boosts yet") is Some(_), "a word where there are none")
+    lg::assert_apple_ui(t, label="settings-boosts-empty")
+    t.dispose()
+    let side : Array[(String, String)] = []
+    let store = SidebarStore::new(19731, fn(m, p) { side.push((m, p)) }, fn(_, _, _, _) { () })
+    let ts = ui::Tester::tree(fn(root) { build_sidebar_view(root, store) }, w=300.0, h=720.0, theme=lg::ui_theme, fanout_limit=64)
+    store.apply_snapshot(boost_fixture("https://docs.example.com/", bs_boosts(boost_docs_json)))
+    ts.run_for(250.0)
+    boost_open(store, "all")
+    ts.run_for(300.0)
+    lg::assert_apple_ui(ts, label="boost-all-manage")
+    ts.click(.Button, label="Manage Boosts in Settings")
+    ts.run_for(300.0)
+    debug_assert(!store.boost_open.get() && zan_settings_boosts_ask.get().0 == "w1" && zan_settings_boosts_ask.get().2 && boost_calls_with(side, "openCommandOverlay") == ["{\"intent\":\"settings\",\"scope\":\"all\"}"], "the card goes, Settings asked for on Boosts")
+    ts.dispose()
+  })
+}
+
+test "Settings Boosts R2: the ask is its window's alone, an open Settings goes to Boosts at once, Delete asks where it is pressed" {
+  with_zan_test_globals(fn() {
+    let calls : Array[(String, String)] = []
+    let (store, t) = bs_open(19740, false, boost_docs_json + "," + bs_news_json, calls)
+    // Another window's ask: this Settings stays where it is; its own, with no new open from the host, goes at once.
+    t.click(.Button, label="General")
+    t.run_for(300.0)
+    let other = SidebarStore::new(19741, fn(_, _) { () }, fn(_, _, _, _) { () })
+    other.apply_snapshot(parse_snapshot_json("{\"windowId\":\"w2\"}"))
+    boosts_manage_open(other)
+    t.run_for(300.0)
+    debug_assert(t.query(.Switch, label="Boost docs.example.com") is None && zan_settings_boosts_ask.get().2, "another window's ask is left for it")
+    t.click(.TextField, label="Filter Settings")
+    t.type_text("theme")
+    t.run_for(200.0)
+    boosts_manage_open(store)
+    t.run_for(300.0)
+    debug_assert(t.query(.Switch, label="Boost docs.example.com") is Some(_) && !zan_settings_boosts_ask.get().2, "its own: Boosts at once, the ask taken")
+    debug_assert(t.get(.TextField, label="Filter Settings").value == "", "the old search cleared")
+    // The host's own open for that ask, a tick later past its burst guard: Boosts kept, from General's search or About.
+    store.apply_snapshot(bs_settings_snap(bs_boosts(boost_docs_json + "," + bs_news_json), seq=2))
+    t.run_for(300.0)
+    debug_assert(t.query(.Switch, label="Boost docs.example.com") is Some(_), "the host's echo keeps Boosts")
+    t.click(.Button, label="About")
+    t.run_for(300.0)
+    boosts_manage_open(store)
+    t.run_for(100.0)
+    store.apply_snapshot(bs_settings_snap(bs_boosts(boost_docs_json + "," + bs_news_json), seq=3))
+    t.run_for(300.0)
+    debug_assert(t.query(.Switch, label="Boost docs.example.com") is Some(_), "from About too")
+    // A later open of its own (no ask) is General again.
+    store.apply_snapshot(bs_settings_snap(bs_boosts(boost_docs_json + "," + bs_news_json), seq=4))
+    t.run_for(300.0)
+    debug_assert(t.query(.Switch, label="Boost docs.example.com") is None, "the echo is taken once")
+    t.click(.Button, label="Boosts")
+    t.run_for(300.0)
+    // Delete pressed at the editor's foot, its row's head scrolled away: asked there.
+    t.click(.Button, label="Edit Boost docs.example.com")
+    t.run_for(250.0)
+    let _ = t.scroll_all_to_end()
+    t.run_for(300.0)
+    t.click(.Button, label="Delete This Boost docs.example.com")
+    t.run_for(200.0)
+    debug_assert(t.query(.Button, label="Confirm Delete This Boost docs.example.com") is Some(_) && t.find_last("Delete this Boost and everything it changes?") is Some(_), "asked where pressed")
+    lg::assert_apple_ui(t, label="settings-boosts-foot-ask", allow_large_overlay=true)
+    t.click(.Button, label="Cancel Delete This Boost docs.example.com")
+    t.run_for(200.0)
+    debug_assert(store.boost_confirm_host.get() == "" && t.query(.Button, label="Delete This Boost docs.example.com") is Some(_), "Cancel there")
+    t.click(.Button, label="Delete This Boost docs.example.com")
+    t.run_for(200.0)
+    t.click(.Button, label="Confirm Delete This Boost docs.example.com")
+    t.run_for(250.0)
+    debug_assert(boost_calls_with(calls, "deleteBoost") == ["{\"host\":\"docs.example.com\"}"] && store.boost_edit_host.get() == "", "deleted from the foot, the editor gone with it")
+    t.dispose()
+  })
+}
+
+test "Settings Boosts R2: nothing hidden takes Escape; a Boost swapped for another closes; refusals told on Boosts; drafts kept across rows" {
+  with_zan_test_globals(fn() {
+    let calls : Array[(String, String)] = []
+    let (store, t) = bs_open(19750, false, boost_docs_json + "," + bs_news_json, calls)
+    // Open and asked, then hidden by the search: Escape closes Settings.
+    t.click(.Button, label="Edit Boost docs.example.com")
+    t.click(.Button, label="Delete Boost docs.example.com")
+    t.run_for(200.0)
+    t.click(.TextField, label="Filter Settings")
+    t.type_text("font-size")
+    t.run_for(200.0)
+    debug_assert(store.boost_confirm_host.get() == "", "a delete hidden is no longer asked")
+    t.key(ui::key_escape)
+    t.run_for(200.0)
+    debug_assert(boost_calls_with(calls, "overlayClose").length() == 1, "Escape passes what it cannot see and closes Settings")
+    // Settings again; one Boost swapped for another of the same count: the one open is closed.
+    store.apply_snapshot(bs_settings_snap(bs_boosts(boost_docs_json + "," + bs_news_json), seq=2, open=false))
+    t.run_for(200.0)
+    boosts_manage_open(store)
+    store.apply_snapshot(bs_settings_snap(bs_boosts(boost_docs_json + "," + bs_news_json), seq=3))
+    t.run_for(300.0)
+    t.click(.Button, label="Edit Boost news.example.com")
+    t.run_for(200.0)
+    store.apply_snapshot(bs_settings_snap(bs_boosts(boost_docs_json + ",{\"host\":\"other.example.com\",\"enabled\":true}"), seq=3))
+    t.run_for(300.0)
+    debug_assert(store.boost_edit_host.get() == "", "the open Boost gone, though as many remain")
+    // A refusal is told on Boosts, and not carried to General.
+    t.click(.Switch, label="Boost docs.example.com")
+    store.track_invoke(5151L, "toggleBoost")
+    store.handle_invoke_reply(5151L, false, "\"profile_store_unwritable\"")
+    t.run_for(200.0)
+    debug_assert(store.status_notice.get() != "" && t.find_last(store.status_notice.get()) is Some(_), "the refusal told on Boosts: " + store.status_notice.get())
+    t.click(.Button, label="General")
+    t.run_for(300.0)
+    debug_assert(store.status_notice.get() == "", "not carried to General")
+    t.click(.Button, label="Boosts")
+    t.run_for(300.0)
+    // A draft left by Done comes back with its row, still unsaved; Revert ends it.
+    t.click(.Button, label="Edit Boost docs.example.com")
+    t.run_for(200.0)
+    t.click(.TextField, label="Custom CSS for docs.example.com")
+    t.type_text("x{}")
+    t.click(.Button, label="Done Editing docs.example.com")
+    t.run_for(200.0)
+    t.click(.Button, label="Edit Boost other.example.com")
+    t.run_for(200.0)
+    t.click(.Button, label="Done Editing other.example.com")
+    t.click(.Button, label="Edit Boost docs.example.com")
+    t.run_for(200.0)
+    debug_assert(store.boost_edit_css.text().contains("x{}") && t.find_last("Unsaved changes") is Some(_), "the draft back: " + store.boost_edit_css.text())
+    t.click(.Button, label="Revert CSS for docs.example.com")
+    t.click(.Button, label="Done Editing docs.example.com")
+    t.click(.Button, label="Edit Boost docs.example.com")
+    t.run_for(200.0)
+    debug_assert(store.boost_edit_css.text() == "p { color: red; }", "reverted, no draft kept")
+    t.dispose()
+  })
+}
+
+test "Settings Boosts R2: a narrow window's strip of four pages reaches Boosts" {
+  with_zan_test_globals(fn() {
+    for dark in [false, true] {
+      let calls : Array[(String, String)] = []
+      let (_, t) = bs_open(19760, dark, boost_docs_json, calls, w=600.0)
+      debug_assert(t.query(.Switch, label="Boost docs.example.com") is Some(_), "Boosts in a narrow window")
+      t.click(.Button, label="Shortcuts")
+      t.run_for(300.0)
+      t.click(.Button, label="Boosts")
+      t.run_for(300.0)
+      debug_assert(t.query(.Switch, label="Boost docs.example.com") is Some(_), "back on Boosts from the strip")
+      lg::assert_apple_ui(t, label="settings-boosts-narrow", allow_large_overlay=true)
+      debug_assert(t.contrast_faults().length() == 0, "narrow contrast")
+      t.dispose()
+    }
+  })
+}

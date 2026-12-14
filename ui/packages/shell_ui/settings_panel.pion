@@ -17,6 +17,7 @@ import "ui"
 import "view"
 
 pub let SETTINGS_TAB_GENERAL : Int = 0
+pub let SETTINGS_TAB_BOOSTS : Int = 3
 pub let SETTINGS_TAB_SHORTCUTS : Int = 6
 pub let SETTINGS_TAB_ABOUT : Int = 7
 
@@ -115,16 +116,18 @@ struct SpCategory {
   name : String
 }
 
-fn sp_categories() -> Array[SpCategory] {
-  [
-    SpCategory::{ idx: SETTINGS_TAB_GENERAL, group: 0, icon: "settings", name: "General" },
-    SpCategory::{ idx: SETTINGS_TAB_SHORTCUTS, group: 2, icon: "command", name: "Shortcuts" },
-    SpCategory::{ idx: SETTINGS_TAB_ABOUT, group: 0, icon: "info", name: "About" },
-  ]
+///| The pages, Boosts among them where the panel is given one (`extra_boosts`).
+fn sp_categories(boosts : Bool) -> Array[SpCategory] {
+  let cats = [SpCategory::{ idx: SETTINGS_TAB_GENERAL, group: 0, icon: "settings", name: "General" }]
+  if boosts {
+    cats.push(SpCategory::{ idx: SETTINGS_TAB_BOOSTS, group: 0, icon: "palette", name: "Boosts" })
+  }
+  cats.push(SpCategory::{ idx: SETTINGS_TAB_SHORTCUTS, group: 2, icon: "command", name: "Shortcuts" })
+  cats.push(SpCategory::{ idx: SETTINGS_TAB_ABOUT, group: 0, icon: "info", name: "About" })
+  cats
 }
 
-fn sp_category(idx : Int) -> SpCategory {
-  let cats = sp_categories()
+fn sp_category(cats : Array[SpCategory], idx : Int) -> SpCategory {
   for c in cats {
     if c.idx == idx {
       return c
@@ -133,8 +136,7 @@ fn sp_category(idx : Int) -> SpCategory {
   cats[0]
 }
 
-fn sp_cat_pos(idx : Int) -> Int {
-  let cats = sp_categories()
+fn sp_cat_pos(cats : Array[SpCategory], idx : Int) -> Int {
   let mut i = 0
   while i < cats.length() {
     if cats[i].idx == idx {
@@ -186,11 +188,16 @@ fn sp_matches_filter(query : String, haystack : String) -> Bool {
   sp_ascii_lower(haystack).contains(q)
 }
 
-fn sp_tab_has_match(tab : Int, q : String, general_has_match : Option[(String) -> Bool]) -> Bool {
+fn sp_tab_has_match(tab : Int, q : String, general_has_match : Option[(String) -> Bool], boosts_has_match : Option[(String) -> Bool]) -> Bool {
   if tab == SETTINGS_TAB_GENERAL {
     match general_has_match {
       Some(check) => check(q)
       None => sp_matches_filter(q, sp_kw_general)
+    }
+  } else if tab == SETTINGS_TAB_BOOSTS {
+    match boosts_has_match {
+      Some(check) => check(q)
+      None => sp_matches_filter(q, "boosts")
     }
   } else if tab == SETTINGS_TAB_SHORTCUTS {
     sp_matches_filter(q, sp_kw_shortcuts())
@@ -343,13 +350,21 @@ fn sp_group_dyn(
   shown : () -> Bool,
   rows : (view::View) -> Unit,
   single_line~ : Bool = false,
+  aside_by? : () -> String,
 ) -> Unit {
   parent.show(shown, at_once=true, fn(sec : view::View) -> Unit {
     let _ = sec.gap(view::Live::Is(SP_6))
     if caption != "" {
       let _ = sec.box(fn(cap : view::View) -> Unit {
-        let _ = cap.padding(view::Live::Is((SP_12, SP_0, SP_12, SP_0))).rigid()
-        <ui::Text in={cap} size={TX_FOOTNOTE} weight={500} color_by=>{lg::surface_in(cap).ink_secondary} text={caption} />
+        let _ = cap.padding(view::Live::Is((SP_12, SP_0, SP_12, SP_0))).rigid().row(true).gap(SP_8)
+        let _ = cap.box(fn(w : view::View) -> Unit {
+          let _ = w.grow(1.0).basis(SP_0).min_width(SP_0)
+          <ui::Text in={w} size={TX_FOOTNOTE} weight={500} lines={1} color_by=>{lg::surface_in(w).ink_secondary} text={caption} />.allow_ellipsis(true)
+        })
+        // (beside the caption, its count: what the card holds, said before it)
+        if aside_by is Some(aside) {
+          <ui::Text in={cap} size={TX_FOOTNOTE} lines={1} color_by=>{lg::surface_in(cap).ink_secondary} text_by=>{aside()} />
+        }
       })
     }
     let card = shell_card_rim(lg::surface_card_node(sec, rows, radius=SP_12, pad=SP_0, label=fn() { caption }))
@@ -572,13 +587,13 @@ fn sp_nav_item(
   cat : SpCategory,
   props : SettingsPanelProps,
   q : () -> String,
-  general_has_match : Option[(String) -> Bool],
+  has_match : (Int, String) -> Bool,
   pick : (Int) -> Unit,
 ) -> Unit {
   let is_act = fn() -> Bool { props.active_tab.get() == cat.idx }
   let dimmed = fn() -> Bool {
     let qq = q()
-    qq.trim() != "" && !sp_tab_has_match(cat.idx, qq, general_has_match) && !is_act()
+    qq.trim() != "" && !has_match(cat.idx, qq) && !is_act()
   }
   let _ = headless::button(
     parent,
@@ -621,10 +636,12 @@ fn sp_sliding_face(
   list : view::View,
   at : () -> Double,
   across~ : Bool = false,
+  cells~ : Int = 3,
   instant~ : () -> Bool = fn() -> Bool { false },
 ) -> Unit {
   let slide = sk_follow(list, at, ms=SK_SLIDE_MS, instant=instant)
-  let cell_w = fn() { ((list.laid_size_told().unwrap_or((0.0, 0.0)).0) - SP_2 * 2.0) / 3.0 }
+  let n = cells.max(1).to_double()
+  let cell_w = fn() { ((list.laid_size_told().unwrap_or((0.0, 0.0)).0) - SP_2 * (n - 1.0)) / n }
   let _ = list.box(fn(face : view::View) -> Unit {
     let _ = face
     .over(view::Live::Is(true), edges=(Some(SP_0), Some(SP_0), if across { None } else { Some(SP_0) }, None))
@@ -644,13 +661,13 @@ fn sp_strip_item(
   cat : SpCategory,
   props : SettingsPanelProps,
   q : () -> String,
-  general_has_match : Option[(String) -> Bool],
+  has_match : (Int, String) -> Bool,
   pick : (Int) -> Unit,
 ) -> Unit {
   let is_act = fn() -> Bool { props.active_tab.get() == cat.idx }
   let dimmed = fn() -> Bool {
     let qq = q()
-    qq.trim() != "" && !sp_tab_has_match(cat.idx, qq, general_has_match) && !is_act()
+    qq.trim() != "" && !has_match(cat.idx, qq) && !is_act()
   }
   let _ = parent.box(fn(cell : view::View) -> Unit {
     let _ = cell.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).basis(view::Live::Is(Some(SP_0))).min_width(view::Live::Is(Some(SP_0)))
@@ -779,8 +796,9 @@ pub fn shell_settings_group_dyn(
   shown : () -> Bool,
   rows : (view::View) -> Unit,
   single_line~ : Bool = false,
+  aside_by? : () -> String,
 ) -> Unit {
-  sp_group_dyn(parent, caption, footnote, shown, rows, single_line=single_line)
+  sp_group_dyn(parent, caption, footnote, shown, rows, single_line=single_line, aside_by?=aside_by)
 }
 
 pub fn shell_settings_row(
@@ -836,6 +854,8 @@ pub fn build_settings_panel(
   props : SettingsPanelProps,
   extra_general~ : Option[(view::View, () -> String) -> Unit] = None,
   general_has_match~ : Option[(String) -> Bool] = None,
+  extra_boosts~ : Option[(view::View, () -> String) -> Unit] = None,
+  boosts_has_match~ : Option[(String) -> Bool] = None,
   extra_about~ : Option[(view::View, () -> String) -> Unit] = None,
   open_url~ : Option[(String) -> Unit] = None,
   banner~ : Option[(view::View) -> Unit] = None,
@@ -864,6 +884,8 @@ pub fn build_settings_panel(
     }
   }
   let is_narrow = fn() -> Bool { live_win_w() < sp_narrow_breakpoint }
+  let cats = sp_categories(extra_boosts is Some(_))
+  let has_match = fn(tab : Int, q : String) -> Bool { sp_tab_has_match(tab, q, general_has_match, boosts_has_match) }
   let filter_query = fn() -> String {
     match props.filter_field {
       Some(f) => f.text()
@@ -1026,7 +1048,7 @@ pub fn build_settings_panel(
       // so the user is never stranded on an unrelated empty section.
       match pre_filter_tab.v {
         Some(orig) =>
-          if sp_tab_has_match(orig, qq, general_has_match) {
+          if has_match(orig, qq) {
             if cur != orig {
               props.active_tab.set(orig)
             }
@@ -1034,12 +1056,12 @@ pub fn build_settings_panel(
           }
         None => ()
       }
-      if sp_tab_has_match(cur, qq, general_has_match) {
+      if has_match(cur, qq) {
         return
       }
       let mut found_tab : Option[Int] = None
-      for c in sp_categories() {
-        if sp_tab_has_match(c.idx, qq, general_has_match) {
+      for c in cats {
+        if has_match(c.idx, qq) {
           found_tab = Some(c.idx)
           break
         }
@@ -1174,16 +1196,16 @@ pub fn build_settings_panel(
                 let _ = grp.gap(view::Live::Is(SP_4))
                 // One selected face for the list, sliding to the page shown (from a pick, or the search taking you to
                 // the page that has the match): the sidebar's selected-tab wash and lift.
-                sp_sliding_face(grp, fn() { sp_cat_pos(props.active_tab.get()).to_double() }, instant=slide_instant)
-                for c in sp_categories() {
-                  sp_nav_item(grp, c, props, filter_query, general_has_match, pick)
+                sp_sliding_face(grp, fn() { sp_cat_pos(cats, props.active_tab.get()).to_double() }, instant=slide_instant)
+                for c in cats {
+                  sp_nav_item(grp, c, props, filter_query, has_match, pick)
                 }
               })
               nav.show(is_narrow, at_once=true, fn(line : view::View) -> Unit {
                 let _ = line.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(SP_2))
-                sp_sliding_face(line, fn() { sp_cat_pos(props.active_tab.get()).to_double() }, across=true, instant=slide_instant)
-                for c in sp_categories() {
-                  sp_strip_item(line, c, props, filter_query, general_has_match, pick)
+                sp_sliding_face(line, fn() { sp_cat_pos(cats, props.active_tab.get()).to_double() }, across=true, cells=cats.length(), instant=slide_instant)
+                for c in cats {
+                  sp_strip_item(line, c, props, filter_query, has_match, pick)
                 }
               })
             })
@@ -1201,14 +1223,14 @@ pub fn build_settings_panel(
               let page_seen = ui::ref_new(picks.v)
               let last_tab = ui::ref_new(props.active_tab.untracked())
               pane.reacts(fn() { props.active_tab.get() }, fn(tab : Int) -> Unit {
-                let from = sp_cat_pos(last_tab.v)
+                let from = sp_cat_pos(cats, last_tab.v)
                 last_tab.v = tab
                 if !signals::untracked(props.open) || picks.v == page_seen.v {
                   page_way.put(1.0)
                   return
                 }
                 page_seen.v = picks.v
-                page_dir.v = if sp_cat_pos(tab) > from { 1.0 } else { -1.0 }
+                page_dir.v = if sp_cat_pos(cats, tab) > from { 1.0 } else { -1.0 }
                 page_way.put(0.0)
                 shell_go(page_way, pane, 1.0, SK_PAGE_MS, ease=shell_ease_out())
               }, at_start=false)
@@ -1220,7 +1242,7 @@ pub fn build_settings_panel(
                 .lies_along(view::Live::Is(view::Lies::Middle))
                 .margin(view::Live::Is((SP_0, SP_8, SP_0, SP_0)))
                 .padding(view::Live::Is((SP_20, SP_0, SP_8, SP_0)))
-                let _ = shell_panel_header(hdr, fn() { sp_category(props.active_tab.get()).name }, "Close Settings", close_now)
+                let _ = shell_panel_header(hdr, fn() { sp_category(cats, props.active_tab.get()).name }, "Close Settings", close_now)
 
               })
 
@@ -1253,6 +1275,10 @@ pub fn build_settings_panel(
                     None => ()
                   }
                 })
+                match extra_boosts {
+                  Some(cb) => tab_view(SETTINGS_TAB_BOOSTS, fn(v) { cb(v, filter_query) })
+                  None => ()
+                }
                 tab_view(SETTINGS_TAB_SHORTCUTS, fn(v) { sp_build_shortcuts(v, filter_query) })
                 tab_view(SETTINGS_TAB_ABOUT, fn(v) {
                   sp_build_about(v, filter_query, extra_about=extra_about, open_url=open_url)
@@ -1261,7 +1287,7 @@ pub fn build_settings_panel(
                 pg.show(
                   fn() -> Bool {
                     let qq = filter_query().trim()
-                    qq != "" && !sp_tab_has_match(props.active_tab.get(), qq, general_has_match)
+                    qq != "" && !has_match(props.active_tab.get(), qq)
                   },
                   at_once=true,
                   fn(emp : view::View) -> Unit {
@@ -1277,8 +1303,8 @@ pub fn build_settings_panel(
                         let qq = filter_query().trim()
                         let cur = props.active_tab.get()
                         let mut any = false
-                        for c in sp_categories() {
-                          if c.idx != cur && sp_tab_has_match(c.idx, qq, general_has_match) {
+                        for c in cats {
+                          if c.idx != cur && has_match(c.idx, qq) {
                             any = true
                           }
                         }
@@ -1287,9 +1313,9 @@ pub fn build_settings_panel(
                     />
                     let _ = emp.box(fn(acts : view::View) -> Unit {
                       let _ = acts.row(view::Live::Is(true)).gap(view::Live::Is(SP_6)).padding(view::Live::Is((SP_0, SP_6, SP_0, SP_0)))
-                      for c in sp_categories() {
+                      for c in cats {
                         acts.show(
-                          fn() { c.idx != props.active_tab.get() && sp_tab_has_match(c.idx, filter_query().trim(), general_has_match) },
+                          fn() { c.idx != props.active_tab.get() && has_match(c.idx, filter_query().trim()) },
                           at_once=true,
                           fn(slot : view::View) -> Unit {
                             let _ = sk_button(slot, fn() { "Found in " + c.name }, fn() { pick(c.idx) }, text_by=fn() { c.name })
