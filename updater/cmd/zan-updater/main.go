@@ -85,25 +85,26 @@ func runCheck(args []string) error {
 	startupDelay := fs.Duration("startup-delay", 0, "Initial delay before contacting update feed")
 	_ = fs.Parse(args)
 
+	paths := state.NewPaths(*userData)
+	// A check that is not due yet exits before the startup delay: every browser launch
+	// would otherwise leave an updater asleep for the whole delay only to find nothing to do.
+	if checkedRecently(paths, *minInterval, *force) {
+		return nil
+	}
+
 	if *startupDelay > 0 {
 		time.Sleep(*startupDelay)
 	}
 
-	paths := state.NewPaths(*userData)
 	lock, ok, err := acquireCheckLock(paths.CheckLockFile, 5, 100*time.Millisecond)
 	if err != nil || !ok {
 		return err
 	}
 	defer lock.Unlock()
 
-	if !*force && *minInterval > 0 {
-		if st, err := state.LoadClientState(paths); err == nil && st.LastCheckAt != "" {
-			if last, parseErr := time.Parse(time.RFC3339, st.LastCheckAt); parseErr == nil {
-				if time.Since(last) < *minInterval {
-					return nil
-				}
-			}
-		}
+	// Asked again under the lock: another check may have finished during the delay.
+	if checkedRecently(paths, *minInterval, *force) {
+		return nil
 	}
 
 	bDir, instRoot, verFile := resolveBundleLocations(*bundleDir, *installRoot, *versionFile)
@@ -158,6 +159,20 @@ func runCheck(args []string) error {
 		_ = waitAndApplyOnExit(paths, *res.Pending, *watchPID)
 	}
 	return nil
+}
+
+// checkedRecently: the last check finished less than minInterval ago, so a background check
+// is not due. force or a zero interval always checks.
+func checkedRecently(paths state.Paths, minInterval time.Duration, force bool) bool {
+	if force || minInterval <= 0 {
+		return false
+	}
+	st, err := state.LoadClientState(paths)
+	if err != nil || st.LastCheckAt == "" {
+		return false
+	}
+	last, err := time.Parse(time.RFC3339, st.LastCheckAt)
+	return err == nil && time.Since(last) < minInterval
 }
 
 // readCheckBundleVersion reads zan-version.json for `zan-updater check`.

@@ -18,6 +18,16 @@ $stdUser = "zanstdtest"
 $stdPassPlain = "ZanTest!" + [Guid]::NewGuid().ToString("N").Substring(0, 12) + "9a"
 $stdUserCreated = $false
 $heldProc = $null
+$buildProcs = @()
+
+# A check that finished just now, as on any machine past its first launch: the background
+# `zan-updater check --min-interval 4h` ZanLauncher.exe spawns is not due, so it exits at once
+# instead of holding Start-Process -Wait for its 15s startup delay and reaching the public feed.
+$seedLastCheck = @'
+$zanUpdates = Join-Path $env:LOCALAPPDATA 'Zan\User Data\updates'
+New-Item -ItemType Directory -Force -Path $zanUpdates | Out-Null
+[IO.File]::WriteAllText((Join-Path $zanUpdates 'state.json'), ('{"deviceBucket":0,"lastCheckAt":"' + [DateTime]::UtcNow.ToString('o', [Globalization.CultureInfo]::InvariantCulture) + '"}'), [Text.UTF8Encoding]::new($false))
+'@
 
 function Invoke-Setup([string]$exe, [string]$argsStr = "/S") {
   $p = Start-Process -FilePath $exe -ArgumentList $argsStr -Wait -PassThru -NoNewWindow
@@ -45,6 +55,39 @@ function Remove-IfExists([string]$p) {
   }
 }
 
+# Starts one build in the background with its own log; Wait-Builds collects it.
+function Start-Build([string]$name, [string]$exe, [string[]]$argv, [string]$dir) {
+  $cmd = (Get-Command $exe -CommandType Application -ErrorAction Stop | Select-Object -First 1).Source
+  $log = Join-Path $work ("build-" + ($name -replace '[^\w.-]', '_'))
+  $argStr = ($argv | ForEach-Object {
+      if ($_ -eq "") { '""' } elseif ($_ -match '[\s"]') { '"' + ($_ -replace '"', '\"') + '"' } else { $_ }
+    }) -join " "
+  $p = Start-Process -FilePath $cmd -ArgumentList $argStr -WorkingDirectory $dir -NoNewWindow -PassThru `
+    -RedirectStandardOutput "$log.out.txt" -RedirectStandardError "$log.err.txt"
+  $null = $p.Handle # keeps ExitCode readable after exit
+  $script:buildProcs += $p
+  return @{ Name = $name; Proc = $p; Log = $log; Started = Get-Date }
+}
+
+# Waits for every build, then fails with the full output of each one that did not exit 0.
+function Wait-Builds($builds) {
+  $failed = @()
+  foreach ($b in $builds) {
+    $b.Proc.WaitForExit()
+    if ($b.Proc.ExitCode -ne 0) { $failed += $b }
+    Write-Host ("built {0}: exit {1}, {2:N1}s since start" -f $b.Name, $b.Proc.ExitCode, ((Get-Date) - $b.Started).TotalSeconds)
+  }
+  foreach ($b in $failed) {
+    Write-Host "----- $($b.Name) stdout -----"
+    Write-Host (Get-Content -Raw -LiteralPath "$($b.Log).out.txt" -ErrorAction SilentlyContinue)
+    Write-Host "----- $($b.Name) stderr -----"
+    Write-Host (Get-Content -Raw -LiteralPath "$($b.Log).err.txt" -ErrorAction SilentlyContinue)
+  }
+  if ($failed.Count -gt 0) {
+    throw "ASSERTION FAILED (build): $((@($failed | ForEach-Object { "$($_.Name) exit $($_.Proc.ExitCode)" })) -join '; ')"
+  }
+}
+
 try {
   # Clean any pre-existing installDir
   Remove-IfExists $installDir
@@ -54,16 +97,6 @@ try {
   $launcherBin = Join-Path $work "ZanLauncher.exe"
   $updaterBin = Join-Path $work "zan-updater.exe"
   $chromeBin = Join-Path $work "chrome.exe"
-
-  Push-Location $updaterDir
-  try {
-    & go build -trimpath -ldflags "-H=windowsgui -s -w" -o $launcherBin ./cmd/zan-launcher
-    Assert-Eq $LASTEXITCODE 0 "go build zan-launcher"
-    & go build -trimpath -ldflags "-s -w" -o $updaterBin ./cmd/zan-updater
-    Assert-Eq $LASTEXITCODE 0 "go build zan-updater"
-  } finally {
-    Pop-Location
-  }
 
   $probeSrc = Join-Path $work "chrome_probe.go"
   @'
@@ -114,13 +147,25 @@ func main() {
 }
 '@ | Set-Content -Path $probeSrc -Encoding UTF8
 
-  Push-Location $work
-  try {
-    & go build -o $chromeBin $probeSrc
-    Assert-Eq $LASTEXITCODE 0 "go build chrome_probe"
-  } finally {
-    Pop-Location
+  # Every Go binary the suite needs builds at once: the T12 e2e pair per version and, for -Format sfx,
+  # T14's machine-scope zan-setup and zan-setup-pack.
+  $goBuilds = @(
+    Start-Build "go build zan-launcher" "go" @("build", "-trimpath", "-ldflags", "-H=windowsgui -s -w", "-o", $launcherBin, "./cmd/zan-launcher") $updaterDir
+    Start-Build "go build zan-updater" "go" @("build", "-trimpath", "-ldflags", "-s -w", "-o", $updaterBin, "./cmd/zan-updater") $updaterDir
+    Start-Build "go build chrome_probe" "go" @("build", "-o", $chromeBin, $probeSrc) $work
+  )
+  $e2eVersions = @("0.4.6", "0.4.7", "0.4.8")
+  foreach ($v in $e2eVersions) {
+    $goBuilds += Start-Build "go build zan-launcher e2e $v" "go" @("build", "-trimpath", "-ldflags", "-H=windowsgui -s -w -buildid=zan-e2e-$v", "-o", (Join-Path $work "ZanLauncher-e2e-$v.exe"), "./cmd/zan-launcher") $updaterDir
+    $goBuilds += Start-Build "go build zan-updater e2e $v" "go" @("build", "-trimpath", "-tags", "zan_test_keys", "-ldflags", "-s -w -buildid=zan-e2e-$v", "-o", (Join-Path $work "zan-updater-e2e-$v.exe"), "./cmd/zan-updater") $updaterDir
   }
+  $machineStub = Join-Path $work "zan-setup-machine.exe"
+  $packBin = Join-Path $work "zan-setup-pack.exe"
+  if ($Format -eq "sfx") {
+    $goBuilds += Start-Build "T14: go build machine-scope zan-setup" "go" @("build", "-trimpath", "-ldflags", "-H=windowsgui -s -w -X main.installScope=machine", "-o", $machineStub, "./cmd/zan-setup") $updaterDir
+    $goBuilds += Start-Build "T14: go build zan-setup-pack" "go" @("build", "-trimpath", "-o", $packBin, "./cmd/zan-setup-pack") $updaterDir
+  }
+  Wait-Builds $goBuilds
 
   function New-Stage([string]$ver, [string]$lBin = "", [string]$uBin = "", [string]$suffix = "") {
     if (-not $lBin) { $lBin = $launcherBin }
@@ -135,31 +180,49 @@ func main() {
     return $stage
   }
 
-  function Build-NsisSetup([string]$ver, [string]$lBin = "", [string]$uBin = "", [string]$suffix = "") {
+  # Each Start-*Setup stages its own directory and packs it in the background into its own .exe;
+  # the build's .Out is that .exe once Wait-Builds has collected it.
+  function Start-NsisSetup([string]$ver, [string]$lBin = "", [string]$uBin = "", [string]$suffix = "") {
     $stage = New-Stage $ver $lBin $uBin $suffix
     $outExe = Join-Path $work "Zan-Setup-$ver$suffix-win32-x64.exe"
     $nsi = Join-Path $repoRoot "scripts\release\zan-installer.nsi"
-    & makensis.exe "/DVERSION=$ver" "/DVERSION_NUM=$ver.0" "/DSTAGEDIR=$stage" "/DOUTFILE=$outExe" $nsi | Out-Host
-    Assert-Eq $LASTEXITCODE 0 "makensis $ver$suffix"
-    return $outExe
+    $b = Start-Build "makensis $ver$suffix" "makensis.exe" @("/DVERSION=$ver", "/DVERSION_NUM=$ver.0", "/DSTAGEDIR=$stage", "/DOUTFILE=$outExe", $nsi) $work
+    $b.Out = $outExe
+    return $b
   }
 
   # The release packaging path (package-win-sfx.mjs), unsigned, without the embedded UI: /S never starts it.
-  function Build-SfxSetup([string]$ver, [string]$lBin = "", [string]$uBin = "", [string]$suffix = "") {
+  # It packs in throwaway temp directories of its own, so several run side by side.
+  function Start-SfxSetup([string]$ver, [string]$lBin = "", [string]$uBin = "", [string]$suffix = "") {
     $stage = New-Stage $ver $lBin $uBin $suffix
     $outExe = Join-Path $work "Zan-Setup-$ver$suffix-sfx-win32-x64.exe"
-    & node (Join-Path $repoRoot "scripts\release\package-win-sfx.mjs") --src $stage --version $ver --out $outExe --scope machine --skip-signing | Out-Host
-    Assert-Eq $LASTEXITCODE 0 "package-win-sfx.mjs --scope machine $ver$suffix"
-    return $outExe
+    $b = Start-Build "package-win-sfx.mjs --scope machine $ver$suffix" "node" @((Join-Path $repoRoot "scripts\release\package-win-sfx.mjs"), "--src", $stage, "--version", $ver, "--out", $outExe, "--scope", "machine", "--skip-signing") $repoRoot
+    $b.Out = $outExe
+    return $b
   }
 
-  function Build-Setup([string]$ver, [string]$lBin = "", [string]$uBin = "", [string]$suffix = "") {
-    if ($Format -eq "sfx") { return Build-SfxSetup $ver $lBin $uBin $suffix }
-    return Build-NsisSetup $ver $lBin $uBin $suffix
+  function Start-Setup([string]$ver, [string]$lBin = "", [string]$uBin = "", [string]$suffix = "") {
+    if ($Format -eq "sfx") { return Start-SfxSetup $ver $lBin $uBin $suffix }
+    return Start-NsisSetup $ver $lBin $uBin $suffix
   }
 
-  $setup46 = Build-Setup "0.4.6"
-  $setup47 = Build-Setup "0.4.7"
+  # All installers pack at once. T1-T11 need only 0.4.6 and 0.4.7; the T12 e2e bundles and the T15
+  # NSIS builds finish in the background meanwhile and are collected before T12.
+  $b46 = Start-Setup "0.4.6"
+  $b47 = Start-Setup "0.4.7"
+  $e2eBuilds = @{}
+  foreach ($v in $e2eVersions) {
+    $e2eBuilds[$v] = Start-Setup $v (Join-Path $work "ZanLauncher-e2e-$v.exe") (Join-Path $work "zan-updater-e2e-$v.exe") "-e2e"
+  }
+  $laterBuilds = @($e2eVersions | ForEach-Object { $e2eBuilds[$_] })
+  if ($Format -eq "sfx") {
+    $bNsis46 = Start-NsisSetup "0.4.6" "" "" "-nsis"
+    $bNsis47 = Start-NsisSetup "0.4.7" "" "" "-nsis"
+    $laterBuilds += @($bNsis46, $bNsis47)
+  }
+  Wait-Builds @($b46, $b47)
+  $setup46 = $b46.Out
+  $setup47 = $b47.Out
 
   # T1: Reject custom /D= root
   $customDir = Join-Path $work "CustomRoot"
@@ -266,6 +329,7 @@ foreach (`$op in @(
   if (-not `$denied) { throw "Standard user unexpectedly succeeded in `$(`$op.Name)" }
   `$log += "DENIED:`$(`$op.Name)"
 }
+$seedLastCheck
 `$lp = Start-Process -FilePath (Join-Path `$inst 'ZanLauncher.exe') -Wait -PassThru -NoNewWindow
 if (`$lp.ExitCode -ne 0) { throw "Standard-user ZanLauncher exited `$(`$lp.ExitCode)" }
 `$probePath = Join-Path `$env:LOCALAPPDATA 'Zan\User Data\chrome-probe.json'
@@ -489,21 +553,9 @@ if (-not (Test-Path `$probePath)) { throw "Standard-user chrome-probe.json not w
   $progDataZan = Join-Path ([Environment]::GetFolderPath([Environment+SpecialFolder]::CommonApplicationData)) "Zan"
   Remove-IfExists $progDataZan
 
+  Wait-Builds $laterBuilds
   $e2eSetups = @{}
-  Push-Location $updaterDir
-  try {
-    foreach ($v in @("0.4.6", "0.4.7", "0.4.8")) {
-      $lV = Join-Path $work "ZanLauncher-e2e-$v.exe"
-      $uV = Join-Path $work "zan-updater-e2e-$v.exe"
-      & go build -trimpath -ldflags "-H=windowsgui -s -w -buildid=zan-e2e-$v" -o $lV ./cmd/zan-launcher
-      Assert-Eq $LASTEXITCODE 0 "go build zan-launcher e2e $v"
-      & go build -trimpath -tags zan_test_keys -ldflags "-s -w -buildid=zan-e2e-$v" -o $uV ./cmd/zan-updater
-      Assert-Eq $LASTEXITCODE 0 "go build zan-updater e2e $v"
-      $e2eSetups[$v] = Build-Setup $v $lV $uV "-e2e"
-    }
-  } finally {
-    Pop-Location
-  }
+  foreach ($v in $e2eVersions) { $e2eSetups[$v] = $e2eBuilds[$v].Out }
 
   $rc = Invoke-Setup $e2eSetups["0.4.6"] "/S"
   Assert-Eq $rc 0 "T12: install 0.4.6 e2e bundle"
@@ -604,6 +656,7 @@ New-Item -ItemType Directory -Force -Path (Split-Path `$userPrefs -Parent) | Out
 New-Item -ItemType Directory -Force -Path `$scratch | Out-Null
 [IO.File]::WriteAllBytes(`$userPrefs, [Text.Encoding]::UTF8.GetBytes('{"profile":"disposable","keep":"0123456789"}' + "`n"))
 `$prefsHash = Get-Sha256 `$userPrefs
+$seedLastCheck
 
 # T13a: Owned payloads + matching shortcuts + matching HKCU cleaned; unrelated notes.txt & external Desktop Zan.lnk & User Data preserved
 New-Item -ItemType Directory -Force -Path (Join-Path `$legacy 'app-0.4.5\locales') | Out-Null
@@ -771,7 +824,7 @@ Set-Content -Path '$t13Out' -Value 'PASS_T13_ALL' -Encoding UTF8
     $quotedUninst = '"' + (Join-Path $installDir "Uninstall.exe") + '"'
 
     # T15a: an install zan-installer.nsi made is upgraded in place by the SFX, then removed by the SFX Uninstall.exe
-    $nsis46 = Build-NsisSetup "0.4.6" "" "" "-nsis"
+    $nsis46 = $bNsis46.Out
     Assert-Eq (Invoke-Setup $nsis46 "/S") 0 "T15a: NSIS 0.4.6 install"
     $nsisUninstHash = (Get-FileHash (Join-Path $installDir "Uninstall.exe")).Hash
     Assert-Eq (Invoke-Setup $setup47 "/S") 0 "T15a: SFX 0.4.7 over NSIS 0.4.6"
@@ -787,7 +840,7 @@ Set-Content -Path '$t13Out' -Value 'PASS_T13_ALL' -Encoding UTF8
     Write-Host "PASS T15a: NSIS 0.4.6 -> SFX 0.4.7 in-place upgrade and SFX uninstall"
 
     # T15b: going back to an NSIS build over an SFX install keeps working
-    $nsis47 = Build-NsisSetup "0.4.7" "" "" "-nsis"
+    $nsis47 = $bNsis47.Out
     Assert-Eq (Invoke-Setup $setup46 "/S") 0 "T15b: SFX 0.4.6 install"
     Assert-Eq (Invoke-Setup $nsis47 "/S") 0 "T15b: NSIS 0.4.7 over SFX 0.4.6"
     Assert-Eq ((Get-Content (Join-Path $installDir "Application\zan-version.json") -Raw | ConvertFrom-Json).version) "0.4.7" "T15b: version"
@@ -852,17 +905,6 @@ Set-Content -Path '$t13Out' -Value 'PASS_T13_ALL' -Encoding UTF8
       & $signtool.FullName sign /fd SHA256 /sha1 $signCert.Thumbprint $file | Out-Host
       Assert-Eq $LASTEXITCODE 0 "T14: signtool sign $file"
     }
-    $machineStub = Join-Path $work "zan-setup-machine.exe"
-    $packBin = Join-Path $work "zan-setup-pack.exe"
-    Push-Location $updaterDir
-    try {
-      & go build -trimpath -ldflags "-H=windowsgui -s -w -X main.installScope=machine" -o $machineStub ./cmd/zan-setup
-      Assert-Eq $LASTEXITCODE 0 "T14: go build machine-scope zan-setup"
-      & go build -trimpath -o $packBin ./cmd/zan-setup-pack
-      Assert-Eq $LASTEXITCODE 0 "T14: go build zan-setup-pack"
-    } finally {
-      Pop-Location
-    }
     function Build-SignedSfxSetup([string]$ver) {
       $stage = New-Stage $ver "" "" "-signed"
       $uninst = Join-Path $work "Uninstall-$ver.exe"
@@ -890,6 +932,11 @@ Set-Content -Path '$t13Out' -Value 'PASS_T13_ALL' -Encoding UTF8
   }
   Write-Host "ALL_PF64_MACHINE_INSTALLER_TESTS_PASSED"
 } finally {
+  foreach ($bp in $buildProcs) {
+    if (-not $bp.HasExited -and $bp.Id -gt 0) {
+      & taskkill.exe /T /F /PID $bp.Id 2>&1 | Out-Null
+    }
+  }
   if ($heldProc -and -not $heldProc.HasExited) {
     Stop-Process -Id $heldProc.Id -Force -ErrorAction SilentlyContinue
   }
