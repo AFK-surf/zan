@@ -531,6 +531,12 @@ void ZanShellView::SetDraggableRegion(SkRegion region) {
   draggable_region_ = std::move(region);
 }
 
+void ZanShellView::BindEdgeSidebarHost(views::View* browser_view) {
+  if (invar_sidebar_) {
+    invar_sidebar_->BindEdgeSidebarHost(browser_view);
+  }
+}
+
 void ZanShellView::Layout(PassKey) {
   LayoutSuperclass<views::View>(this);
   if (invar_host_) {

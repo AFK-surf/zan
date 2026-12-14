@@ -96,6 +96,14 @@ FrameColorCallbacks() {
   return *map;
 }
 
+std::map<const void*, base::RepeatingCallback<int(int)>>&
+EdgeSidebarReservedWidthCallbacks() {
+  static base::NoDestructor<
+      std::map<const void*, base::RepeatingCallback<int(int)>>>
+      map;
+  return *map;
+}
+
 const Profile*& PendingMemberProfile() {
   static const Profile* profile = nullptr;
   return profile;
@@ -562,6 +570,25 @@ bool ShouldUseEmptyPlaceholderForEmptyBrowser(
       IsShellEnabled(),
       browser && browser->GetType() == BrowserWindowInterface::TYPE_NORMAL,
       headless::IsHeadlessMode());
+}
+
+void SetEdgeSidebarReservedWidthCallback(
+    const void* browser_view_key,
+    base::RepeatingCallback<int(int window_width_dip)> callback) {
+  if (!browser_view_key) return;
+  if (!callback) { EdgeSidebarReservedWidthCallbacks().erase(browser_view_key); return; }
+  EdgeSidebarReservedWidthCallbacks()[browser_view_key] = std::move(callback);
+}
+
+void ClearEdgeSidebarReservedWidthCallback(const void* browser_view_key) {
+  if (browser_view_key) EdgeSidebarReservedWidthCallbacks().erase(browser_view_key);
+}
+
+int GetEdgeSidebarReservedWidthForView(const void* browser_view_key, int window_width_dip) {
+  if (!browser_view_key || !IsShellEnabled()) return 0;
+  auto& map = EdgeSidebarReservedWidthCallbacks();
+  auto it = map.find(browser_view_key);
+  return (it == map.end() || !it->second) ? 0 : std::max(0, it->second.Run(window_width_dip));
 }
 
 }  // namespace zan
