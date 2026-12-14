@@ -34,7 +34,8 @@ constexpr int kPopupH = static_cast<int>(kDragCardPortraitH) + 2 * kCardRoom;
 bool ZanDragCardWidget::IsAvailable() {
   ZanInvarLoader* loader = ZanInvarLoader::Get();
   return IsInvarUiEnabled() && loader->EnsureLoaded() && loader->is_loaded() &&
-         loader->HasCapability(ZAN_INVAR_CAP_DRAG_CARD);
+         loader->HasCapability(ZAN_INVAR_CAP_DRAG_CARD) &&
+         loader->attach_ex() != nullptr;
 }
 
 ZanDragCardWidget::ZanDragCardWidget(views::Widget* parent) : parent_(parent) {
@@ -101,11 +102,11 @@ bool ZanDragCardWidget::Attach() {
   static const ZanInvarHostVtable vtable = {sizeof(ZanInvarHostVtable), 0u,
                                             nullptr, nullptr, nullptr};
   ZanInvarLoader* loader = ZanInvarLoader::Get();
-  surface_id_ = loader->attach()(
+  surface_id_ = loader->attach_ex()(
       kKind, static_cast<uint32_t>(sizeof(kKind) - 1), /*clear_bg=*/1,
+      ZAN_INVAR_EMBED_NON_ACTIVATING | ZAN_INVAR_EMBED_CLICK_THROUGH,
       &vtable, /*host_ctx=*/nullptr);
   void* nv = ViewOfId();
-  // INFRA-WORKAROUND(invar): click-through/no-activate embed mount via MountPeekRailViewPlatform; retire once Zan bumps invar past ec00e03c (mb_embed_attach_ex).
   if (!nv || !MountPeekRailViewPlatform(host_, nv)) {
     if (surface_id_ > 0) {
       loader->detach()(surface_id_);

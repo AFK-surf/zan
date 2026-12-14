@@ -835,6 +835,7 @@ static int check_overlay_reopen_cloak(HWND host_ov, HWND child_ov, int32_t sid_o
                                       zan_invar_present_now_fn fn_present_now,
                                       zan_invar_clear_visual_fn fn_clear_visual,
                                       zan_invar_present_now_ex_fn fn_present_now_ex,
+                                      zan_invar_set_root_cloaked_fn fn_set_root_cloaked,
                                       IUIAutomation* uia) {
   HMODULE dwm = LoadLibraryW(L"dwmapi.dll");
   dwm_set_window_attr_fn fn_dwm_set_attr =
@@ -846,7 +847,9 @@ static int check_overlay_reopen_cloak(HWND host_ov, HWND child_ov, int32_t sid_o
       fn_clear_visual != NULL && fn_clear_visual(0) == 0 && fn_clear_visual(999) == 0 &&
       fn_present_now_ex != NULL &&
       fn_present_now_ex(0, ZAN_INVAR_PRESENT_NO_DWM_FLUSH) == 0 &&
-      fn_present_now_ex(999, ZAN_INVAR_PRESENT_NO_DWM_FLUSH) == 0;
+      fn_present_now_ex(999, ZAN_INVAR_PRESENT_NO_DWM_FLUSH) == 0 &&
+      fn_set_root_cloaked != NULL && fn_set_root_cloaked(0, 1) == 0 &&
+      fn_set_root_cloaked(999, 1) == 0;
 
   // 0. Close the modal Settings overlay left open by Step 3 (matching real
   //    ZanOverlayWidget, which closes any active overlay before opening a popup).
@@ -931,15 +934,17 @@ static int check_overlay_reopen_cloak(HWND host_ov, HWND child_ov, int32_t sid_o
     }
   }
   pump_ms(40);
-  // 5. Exercise 0-VBlank atomic reopen: hide -> clear_visual -> uncloaked
-  //    ShowWindow -> present_now_ex(sid_ov, ZAN_INVAR_PRESENT_NO_DWM_FLUSH).
+  // 5. Exercise Order #2 0-VBlank atomic reopen: hide -> clear_visual ->
+  //    present_now_ex(SYNC_PARENT | NO_DWM_FLUSH) BEFORE ShowWindow -> show.
   ShowWindow(host_ov, SW_HIDE);
   int clear_visual_ok = fn_clear_visual ? (fn_clear_visual(sid_ov) == 1) : 0;
-  ShowWindow(host_ov, SW_SHOWNOACTIVATE);
   int present_now_ex_ok =
       fn_present_now_ex
-          ? (fn_present_now_ex(sid_ov, ZAN_INVAR_PRESENT_NO_DWM_FLUSH) == 1)
+          ? (fn_present_now_ex(sid_ov,
+                               ZAN_INVAR_PRESENT_SYNC_PARENT |
+                                   ZAN_INVAR_PRESENT_NO_DWM_FLUSH) == 1)
           : 0;
+  ShowWindow(host_ov, SW_SHOWNOACTIVATE);
   pump_ms(20);
   int all_ok = caps_ok && invalid_sid_ok && present_now_ok && clear_visual_ok &&
                present_now_ex_ok && popup_uia_ok && neg_before_tick_ok &&
@@ -1221,12 +1226,13 @@ static LRESULT CALLBACK peek_rail_popup_wndproc(HWND hwnd, UINT msg, WPARAM wp, 
 
 // Mirrors ZanPeekRailWidget + MountPeekRailViewPlatform on Windows:
 // verifies that an owned top-level popup with WS_EX_TRANSPARENT | WS_EX_NOACTIVATE
-// + WM_NCHITTEST -> HTTRANSPARENT and a disabled DComp child HWND passes
+// + WM_NCHITTEST -> HTTRANSPARENT and an Invar Order #1 child HWND attached with
+// ZAN_INVAR_EMBED_NON_ACTIVATING | ZAN_INVAR_EMBED_CLICK_THROUGH passes
 // WindowFromPoint straight through to the underlying Peek widget while still
 // presenting rendered DirectComposition pixels.
 static int check_peek_rail_click_through(const wchar_t* host_class,
                                          const ZanInvarHostVtable* vt,
-                                         zan_invar_attach_fn fn_attach,
+                                         zan_invar_attach_ex_fn fn_attach_ex,
                                          zan_invar_native_view_fn fn_view,
                                          zan_invar_push_snapshot_fn fn_push,
                                          zan_invar_detach_fn fn_detach,
@@ -1259,7 +1265,12 @@ static int check_peek_rail_click_through(const wchar_t* host_class,
     return 0;
   }
 
-  int32_t sid_rail = fn_attach("peek_rail", 9, 1, vt, (void*)11);
+  int32_t sid_rail =
+      fn_attach_ex ? fn_attach_ex("peek_rail", 9, 1,
+                                  ZAN_INVAR_EMBED_NON_ACTIVATING |
+                                      ZAN_INVAR_EMBED_CLICK_THROUGH,
+                                  vt, (void*)11)
+                   : -1;
   HWND child_rail = sid_rail > 0 ? (HWND)fn_view(sid_rail) : NULL;
   if (sid_rail <= 0 || !child_rail || !IsWindow(child_rail)) {
     if (sid_rail > 0) fn_detach(sid_rail);
@@ -1271,10 +1282,6 @@ static int check_peek_rail_click_through(const wchar_t* host_class,
   }
 
   SetParent(child_rail, rail_popup);
-  SetWindowLongPtrW(child_rail, GWL_EXSTYLE,
-                    GetWindowLongPtrW(child_rail, GWL_EXSTYLE) |
-                        WS_EX_TRANSPARENT | WS_EX_NOACTIVATE);
-  EnableWindow(child_rail, FALSE);
   SetWindowPos(child_rail, NULL, 0, 0, 120, 180,
                SWP_NOZORDER | SWP_NOACTIVATE | SWP_SHOWWINDOW);
 
@@ -1307,9 +1314,11 @@ static int check_peek_rail_click_through(const wchar_t* host_class,
   fn_tick();
   pump_ms(40);
 
+  const LRESULT child_nchittest = SendMessageW(child_rail, WM_NCHITTEST, 0, MAKELPARAM(pt.x, pt.y));
   const LRESULT nchittest = SendMessageW(rail_popup, WM_NCHITTEST, 0, MAKELPARAM(pt.x, pt.y));
   HWND hit_after = WindowFromPoint(pt);
-  const int hit_through = (nchittest == HTTRANSPARENT) && (hit_after == host_peek);
+  const int hit_through = (child_nchittest == HTTRANSPARENT) &&
+                          (nchittest == HTTRANSPARENT) && (hit_after == host_peek);
 
   // Confirm DComp surface still renders visible non-uniform pixels (buttons).
   uint8_t* bits = NULL;
@@ -1374,6 +1383,7 @@ int main(int argc, char** argv) {
 
   zan_invar_init_fn fn_init = (zan_invar_init_fn)GetProcAddress(dll, "zan_invar_init");
   zan_invar_attach_fn fn_attach = (zan_invar_attach_fn)GetProcAddress(dll, "zan_invar_attach");
+  zan_invar_attach_ex_fn fn_attach_ex = (zan_invar_attach_ex_fn)GetProcAddress(dll, "zan_invar_attach_ex");
   zan_invar_native_view_fn fn_view = (zan_invar_native_view_fn)GetProcAddress(dll, "zan_invar_native_view");
   zan_invar_push_snapshot_fn fn_push = (zan_invar_push_snapshot_fn)GetProcAddress(dll, "zan_invar_push_snapshot");
   zan_invar_invoke_reply_fn fn_reply = (zan_invar_invoke_reply_fn)GetProcAddress(dll, "zan_invar_invoke_reply");
@@ -1384,6 +1394,7 @@ int main(int argc, char** argv) {
   zan_invar_present_now_fn fn_present_now = (zan_invar_present_now_fn)GetProcAddress(dll, "zan_invar_present_now");
   zan_invar_clear_visual_fn fn_clear_visual = (zan_invar_clear_visual_fn)GetProcAddress(dll, "zan_invar_clear_visual");
   zan_invar_present_now_ex_fn fn_present_now_ex = (zan_invar_present_now_ex_fn)GetProcAddress(dll, "zan_invar_present_now_ex");
+  zan_invar_set_root_cloaked_fn fn_set_root_cloaked = (zan_invar_set_root_cloaked_fn)GetProcAddress(dll, "zan_invar_set_root_cloaked");
   if (!fn_init || !fn_attach || !fn_view || !fn_push || !fn_reply || !fn_insets ||
       !fn_detach || !fn_tick) {
     fprintf(stderr, "FAIL: missing exported zan_invar_* symbol in DLL\n");
@@ -1592,7 +1603,7 @@ int main(int argc, char** argv) {
 
   int reopen_cloak_ok = check_overlay_reopen_cloak(
       host_ov, child_ov, sid_ov, fn_push, fn_tick, fn_caps, fn_present_now,
-      fn_clear_visual, fn_present_now_ex, uia);
+      fn_clear_visual, fn_present_now_ex, fn_set_root_cloaked, uia);
   if (!reopen_cloak_ok) {
     if (uia) {
       uia->lpVtbl->Release(uia);
@@ -1653,7 +1664,7 @@ int main(int argc, char** argv) {
   int spinner_recovery_ok = check_spinner_recovery_after_hidden_detach(
       wc.lpszClassName, &vt, fn_attach, fn_view, fn_push, fn_detach, uia);
   int peek_rail_click_through_ok = check_peek_rail_click_through(
-      wc.lpszClassName, &vt, fn_attach, fn_view, fn_push, fn_detach, fn_tick);
+      wc.lpszClassName, &vt, fn_attach_ex, fn_view, fn_push, fn_detach, fn_tick);
   if (uia) {
     uia->lpVtbl->Release(uia);
   }

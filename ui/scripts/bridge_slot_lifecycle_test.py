@@ -33,7 +33,7 @@ def main() -> int:
     src = BRIDGE.read_text(encoding="utf-8")
     slots = between(src, "#define ZAN_MAX_SURFACES", "// Implemented in Pion")
     copy = between(src, "static char* copy_n_cstr", "ZAN_INVAR_EXPORT int32_t zan_invar_init")
-    attach = between(src, "ZAN_INVAR_EXPORT int32_t zan_invar_attach(", "#if defined(_WIN32)\nZAN_INVAR_EXPORT int32_t zan_invar_attach_texture")
+    attach = between(src, "ZAN_INVAR_EXPORT int32_t zan_invar_attach_ex(", "#if defined(_WIN32)\nZAN_INVAR_EXPORT int32_t zan_invar_attach_texture")
     detach = between(src, "ZAN_INVAR_EXPORT void zan_invar_detach(", "ZAN_INVAR_EXPORT void zan_invar_tick(")
     menu = "menu_mouse" in slots
     probe = ("#define PROBE_MENU 1\n" if menu else "") + r'''
@@ -109,6 +109,13 @@ static void mb_embed_inject_pointer(int32_t wid, int32_t kind, double x, double 
   (void)wid; (void)x; (void)y; (void)b;
   say(kind == 0 ? "inject down" : kind == 2 ? "inject up" : "inject cancel");
 }
+static int32_t g_last_flags_wid = 0;
+static int32_t g_last_flags = 0;
+static void mb_embed_set_flags(int32_t wid, int32_t flags) {
+  g_last_flags_wid = wid;
+  g_last_flags = flags;
+  say("set_flags");
+}
 static void* mb_embed_view(int32_t wid) { (void)wid; return &g_wnd; }
 static int32_t zan_pion_attach(const char* kind, int32_t clear_bg, int32_t lease) { (void)kind; (void)clear_bg; (void)lease; say("pion attach"); return g_next_sid; }
 static void zan_pion_detach(int32_t sid) {
@@ -123,6 +130,7 @@ static void zan_pion_detach(int32_t sid) {
 
 static void reset(void) {
   g_capture = NULL; g_sub = NULL; g_sub_id = 0; g_subclass_fails = 0; g_next_sid = 5; g_log_n = 0;
+  g_last_flags_wid = 0; g_last_flags = 0;
 }
 
 static void on_composed(void* ctx, int32_t sid, int32_t composed) { (void)ctx; (void)sid; (void)composed; }
@@ -188,7 +196,25 @@ int main(void) {
   assert(said("pion detach") > said("pion attach") && !g_hosts[5].active && g_hosts[5].menu_hwnd == NULL);
 
 #else
-  (void)sid;
+  // 4) context_menu and attach_ex forward Order #1 embed flags via mb_embed_set_flags (no SetWindowSubclass)
+  reset();
+  sid = zan_invar_attach("context_menu", 12, 1, &vt, (void*)3);
+  assert(sid == 5 && g_hosts[5].active && g_last_flags_wid == 5 &&
+         g_last_flags == ZAN_INVAR_EMBED_NON_ACTIVATING && g_sub == NULL);
+  // 5) detaching while the surface holds mouse capture releases capture BEFORE Pion teardown
+  g_capture = &g_wnd;
+  g_log_n = 0;
+  zan_invar_detach(sid);
+  assert(g_capture == NULL && said("ReleaseCapture") >= 0 &&
+         said("pion detach") > said("ReleaseCapture") && !g_hosts[5].active);
+
+  reset();
+  sid = zan_invar_attach_ex("drag_card", 9, 1,
+                            ZAN_INVAR_EMBED_NON_ACTIVATING | ZAN_INVAR_EMBED_CLICK_THROUGH,
+                            &vt, NULL);
+  assert(sid == 5 && g_hosts[5].active && g_last_flags_wid == 5 &&
+         g_last_flags == (ZAN_INVAR_EMBED_NON_ACTIVATING | ZAN_INVAR_EMBED_CLICK_THROUGH));
+  zan_invar_detach(sid);
 #endif
 
   // 3) every copied kind freed

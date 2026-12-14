@@ -140,6 +140,7 @@ bool ZanInvarLoader::EnsureLoaded() {
     return false;
   }
 
+  ResolveOptionalSymbol(lib_handle_, "zan_invar_attach_ex", &attach_ex_);
   ResolveOptionalSymbol(lib_handle_, "zan_invar_attach_composited",
                         &attach_composited_);
   ResolveOptionalSymbol(lib_handle_, "zan_invar_set_sidebar_corners",
@@ -152,6 +153,8 @@ bool ZanInvarLoader::EnsureLoaded() {
                         &present_now_ex_);
   ResolveOptionalSymbol(lib_handle_, "zan_invar_clear_visual",
                         &clear_visual_);
+  ResolveOptionalSymbol(lib_handle_, "zan_invar_set_root_cloaked",
+                        &set_root_cloaked_);
   ResolveOptionalSymbol(lib_handle_, "zan_invar_set_presented_callback",
                         &set_presented_callback_);
   ResolveOptionalSymbol(lib_handle_, "zan_invar_request_presented",
