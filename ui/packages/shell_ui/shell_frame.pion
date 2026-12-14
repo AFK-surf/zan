@@ -1532,6 +1532,36 @@ fn build_tab_row(
   )
 }
 
+///| How long a tab gone quiet keeps its speaker: a call's pause between speakers, a breath, the gap to the next track
+///| (Chromium calls a tab silent within a few hundred milliseconds of its sound stopping).
+pub let SHELL_AUDIO_GRACE_MS : Double = 5000.0
+
+///| Whether a tab's speaker shows on `v` (its row or tile), by `state` (id, audible, muted, discarded): muted, playing
+///| unmuted, or so within SHELL_AUDIO_GRACE_MS, so a pause does not blink it. Muted, discarded, or another tab bound to
+///| `v`, it goes by what the tab is now. The count is `v`'s own, let go with it: one tab's sound wakes its row alone.
+pub fn shell_audio_shown(v : view::View, state : () -> (String, Bool, Bool, Bool)) -> signals::Computed[Bool] {
+  let (id0, audible0, muted0, discarded0) = signals::untracked(state)
+  let heard = signals::signal(audible0 && !muted0 && !discarded0)
+  let bound : signals::Ref[String] = ui::ref_new(id0)
+  let stop : signals::Ref[() -> Unit] = ui::ref_new(fn() { () })
+  v.reacts(state, fn(st : (String, Bool, Bool, Bool)) -> Unit {
+    let (id, audible, muted, discarded) = st
+    let live = audible && !muted && !discarded
+    (stop.v)()
+    stop.v = fn() { () }
+    if live || muted || discarded || id != bound.v {
+      bound.v = id
+      heard.set(live)
+    } else if heard.untracked() {
+      stop.v = ui::after(v, SHELL_AUDIO_GRACE_MS, later=true, fn() {
+        stop.v = fn() { () }
+        heard.set(false)
+      })
+    }
+  }, at_start=false)
+  signals::computed(fn(_prev) -> Bool { heard.get() || state().2 })
+}
+
 fn build_tab_row_by(
   parent : view::View,
   item_by : () -> ShellTabItem,
@@ -1548,7 +1578,6 @@ fn build_tab_row_by(
   let row_active_flag_c = signals::computed(fn(_prev) -> Bool { item_by().active })
   let row_url_c = signals::computed(fn(_prev) -> String { item_by().url })
   let row_loading_c = signals::computed(fn(_prev) -> Bool { item_by().loading })
-  let row_audio_c = signals::computed(fn(_prev) -> Bool { let it = item_by(); it.playing_audio || it.muted })
   let row_pinned_c = signals::computed(fn(_prev) -> Bool { item_by().pinned })
   let row_unloaded_c = signals::computed(fn(_prev) -> Bool { item_by().unloaded })
   let row_discarded_c = signals::computed(fn(_prev) -> Bool { item_by().discarded })
@@ -1573,6 +1602,7 @@ fn build_tab_row_by(
   }
   let in_selection = shell_row_in_selection(hooks, fn() { row_id_c.get() })
   let _ = parent.box(fn(slot : view::View) -> Unit {
+    let row_audio_c = shell_audio_shown(slot, fn() { let it = item_by(); (it.id, it.playing_audio, it.muted, it.discarded) })
     let bound_id : signals::Ref[String] = ui::ref_new("")
     // (the button's press, lifted to the row: the wash is the row's)
     let pressed = signals::signal(false)
@@ -3503,9 +3533,10 @@ fn build_sidebar_contents(
                 },
               )
             })
-            // Compact bottom-right audio/muted badge for live Essentials tabs.
+            // Compact bottom-right audio/muted badge for live Essentials tabs, kept through a pause as a row's speaker.
+            let tile_audio_c = shell_audio_shown(tile, fn() { let f = fav_sig.get(); (f.tab_id, f.audible, f.muted, f.discarded) })
             tile.show(
-              fn() { let f = fav_sig.get(); f.audible || f.muted },
+              fn() { tile_audio_c.get() },
               at_once=true,
               fn(ab : view::View) -> Unit {
                 let _ = ab

@@ -4781,8 +4781,8 @@ test "Cycle 7: zero-show address security/star chrome, Computed tab-row projecti
     tsb.draw()
     debug_assert(sb_calls.contains("setTabMuted:{\"id\":1001,\"muted\":true}"), "Mute button dispatches setTabMuted")
     sb_store.apply_snapshot(parse_snapshot_json(make_sb_snap("https://secure2.example.com", "Updated Title 1001", false, false, false)))
-    tsb.draw()
-    debug_assert(tsb.query(view::Role::Button, label="Mute Updated Title 1001") is None, "row_audio_c unmounts Mute button cleanly")
+    tsb.run_for(ZAN_MEDIA_GRACE_MS + 200.0)
+    debug_assert(tsb.query(view::Role::Button, label="Mute Updated Title 1001") is None, "row_audio_c unmounts Mute button cleanly once its grace is over")
 
     // Dark mode contrast gate.
     sb_store.has_host_dark_mode.set(true)
