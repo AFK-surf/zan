@@ -87,6 +87,8 @@ struct Harness {
   Widget widget;
   views::View browser{}, region{}, bookmarks{};
   bool toolbar = false, has_bookmarks = false;
+  // (the window controls' strip above a left icon rail with no toolbar)
+  int zan_controls_strip = 0;
   Contents contents;
   Views refs{&browser, &region, &bookmarks, &contents};
   Layout layout;
@@ -200,6 +202,21 @@ int main(int argc, char** argv) {
     assert(origin+region.l+card.x == 1000-width+5);
     assert(1000-(origin+region.l+card.x+card.w) == width-326);
     (void)inset;
+    ++count;
+  }
+  // Zan's left icon rail under the window controls' strip (no toolbar): its
+  // flyout keeps below the strip, the right rail's beside it keeps the top.
+  for (bool on_right : {false,true}) for (int origin : {0,7}) for (int strip : {0,28}) {
+    Harness h;
+    h.widget.root.rect = {0,0,1000,810};
+    h.browser = {{origin,2,1000-2*origin,808},nullptr,&h.widget,false,true,false};
+    h.region = {{0,5,60,790},&h.browser,&h.widget,true,true,false,on_right};
+    h.zan_controls_strip = strip;
+    h.layout.children[&h.region] = {h.region.rect};
+    h.Apply(gfx::Rect{0,0,1000,38});
+    const auto region = h.layout.children[&h.region].bounds;
+    // (the client is the window in the browser view: 2 above its top)
+    assert(region.t == -2 + (on_right ? 0 : strip) && region.t + region.h == 808);
     ++count;
   }
   const int dom = zan::FlyoutWindowInset(true,true);

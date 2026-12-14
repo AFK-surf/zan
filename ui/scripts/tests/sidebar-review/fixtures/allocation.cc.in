@@ -30,6 +30,7 @@ struct View {
  Size GetPreferredSize()const{return {pref};}
  int uncollapsed_width()const{return user;}
  bool ZanSidebarOnRight()const{return false;}
+ bool ZanIconRailOnLeft()const{return false;}
  SidePanelType GetCurrentEntryType()const{return SidePanelType::kContent;}
 };
 bool IsParentedToAndVisible(const View* v,const View*){return v&&v->visible;}

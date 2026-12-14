@@ -7,14 +7,21 @@
 ///| - the Pinned / Today separator a 1px hairline (`rgba(0,0,0,.1)` / `rgba(255,255,255,.1)`) inset `--zen-space-4`
 ///|   from both sides;
 ///| - the selected tab Zen's selected card (`--tab-border-radius` 8px, one soft lift), a hovered one washed;
-///| - a playing tab keeps its speaker as a small badge on the icon's corner; a Split View's tabs stacked, joined by a
-///|   bar at their side; a folder its own tile, its tabs under it while it is open (the one shown while it is closed);
+///| - a playing tab keeps its speaker as a small badge on the icon's corner; a Split View's two tabs stacked in one
+///|   rounded card (Zen's collapsed `split-view-group`), lit as the selected card while either of them is shown, the
+///|   pane in focus washed inside it; a folder its own tile, its tabs under it while it is open (the one shown while it
+///|   is closed);
 ///| - the foot's buttons stacked in one column (`#zen-sidebar-foot-buttons` `flex-direction: column`): New Tab, then
 ///|   the Spaces.
 
 ///| A tile's face: Zen's collapsed tab background, 40pt across the 48pt tab and `--tab-min-height` 36pt tall.
 pub let SHELL_RAIL_TILE_W : Double = 40.0
 pub let SHELL_RAIL_TILE_H : Double = 36.0
+
+///| A Split View's card on the rail: its two tiles 4pt apart inside a 2pt rim, so it is 44pt across and its 10pt corner
+///| is concentric with theirs (Zen 1.26b's collapsed `split-view-group`, measured 44 x 80 on the 60pt rail).
+pub let SHELL_RAIL_SPLIT_PAD : Double = 2.0
+pub let SHELL_RAIL_SPLIT_R : Double = 10.0
 
 ///| What an Essential's id is told to `ShellHostHooks::on_tab_context` with from the rail.
 pub let SHELL_RAIL_FAVORITE_PREFIX : String = "fav:"
@@ -148,7 +155,9 @@ fn rail_spaces(model : ShellModel) -> Array[ShellSpaceItem] {
 }
 
 ///| One site tile of the rail: the 16pt icon (a spinner while it loads) centred on a 40 × 36 face. `rest` is its wash at
-///| rest (an Essential's), the selected card while `active`, `hover` washed in over either.
+///| rest (an Essential's), the selected card while `active`, `hover` washed in over either. In a Split View's card
+///| (`paired`) the card is the selected one: the tile in focus takes the focused pane's wash instead, with no lift, and
+///| the card's corner (its 2pt rim is too thin for a smaller concentric one).
 fn rail_tile(
   parent : view::View,
   model : ShellModel,
@@ -162,6 +171,7 @@ fn rail_tile(
   on_menu : (view::View, view::Menu, Bool) -> Unit,
   ns : String,
   rest~ : (Bool) -> Int64 = fn(_d) { 0x00000000L },
+  paired~ : () -> Bool = fn() { false },
   letter_by? : () -> String,
   ground_by? : () -> Int64,
 ) -> Unit {
@@ -177,16 +187,17 @@ fn rail_tile(
       .height(view::Live::Is(Some(SHELL_RAIL_TILE_H)))
       .rigid()
       .center()
-      .radius(view::Live::Is(SP_8))
+      .radius(view::Live::By(fn() { if paired() { SHELL_RAIL_SPLIT_R } else { SP_8 } }))
       .ground(view::Live::By(fn() {
         let d = model.dark()
         let base = shell_mix_rgba(rest(d), shell_wash_hover(d), hover_t())
         let a = act_t()
-        if a <= 0.0 { base } else { shell_mix_rgba(base, shell_tab_selected(model), a) }
+        let lit = if paired() { shell_split_slot_active_wash(d) } else { shell_tab_selected(model) }
+        if a <= 0.0 { base } else { shell_mix_rgba(base, lit, a) }
       }))
       .shadow(view::Live::By(fn() {
         let a = act_t()
-        if a <= 0.0 {
+        if a <= 0.0 || paired() {
           (0.0, 0.0, 0x00000000L)
         } else {
           let (blur, dy, c) = shell_row_lift(model.dark())
@@ -194,7 +205,9 @@ fn rail_tile(
         }
       }))
       .shadow_outside(view::Live::Is(true))
-      shell_focus_ring(tile, fn() { btn.focus_shown() }, SP_8)
+      // (the ring follows the face's corner: the card's inside a Split View)
+      shell_focus_ring(tile, fn() { btn.focus_shown() && !paired() }, SP_8)
+      shell_focus_ring(tile, fn() { btn.focus_shown() && paired() }, SHELL_RAIL_SPLIT_R)
       shell_press(tile, fn() { btn.pressed() }, sink=MO_ROW_PRESS_SINK)
       // (a secondary press, or Shift+F10 / the menu key on the focused tile: `by_keys`, so the menu hangs on the tile
       // and Escape gives the focus back to it)
@@ -256,6 +269,7 @@ fn rail_tab_tile(
   id : String,
   shown : signals::Keyed[String],
   ns : String,
+  paired : () -> Bool,
 ) -> Unit {
   let tab = signals::computed(fn(_) -> ShellTabItem { rail_tab_of(model, id) })
   rail_tile(
@@ -274,6 +288,7 @@ fn rail_tab_tile(
       }
     },
     ns,
+    paired~,
   )
 }
 
@@ -313,7 +328,8 @@ fn rail_folder_tile(
   )
 }
 
-///| A list of the rail's groups: a folder's tile, a tab, or a Split View's two tabs stacked and joined by a bar.
+///| A list of the rail's groups: a folder's tile, a tab, or a Split View's two tabs stacked in one card. `rest` is the
+///| card's wash while neither of its tabs is shown (an Essential's resting wash).
 fn rail_tab_list(
   parent : view::View,
   model : ShellModel,
@@ -322,6 +338,7 @@ fn rail_tab_list(
   groups : () -> Array[RailGroup],
   shown : signals::Keyed[String],
   ns : String,
+  rest : (Bool) -> Int64,
 ) -> Unit {
   parent.each(
     groups,
@@ -332,24 +349,57 @@ fn rail_tab_list(
         rail_folder_tile(row, model, emit, hooks, fid)
         return
       }
-      let _ = row.center().gap(view::Live::Is(SP_2))
-      // (a Split View's tabs stacked as one: a 2pt bar along their side joins them, the card itself left bare so each
-      // tile keeps its own corner)
+      let _ = row.center()
       let split = fn() { g.get().ids.length() > 1 }
+      // (a Split View: one card around both tabs, Zen's selected card while either is shown; each tab reads its own
+      // key, so a switch inside the pair or away from it wakes this card and the two tiles, no other row)
+      let lit_t = shell_fade(row, fn() {
+        let ids = g.get().ids
+        let mut any = false
+        if ids.length() > 1 {
+          for id in ids {
+            if shown.has(id) { any = true }
+          }
+        }
+        any
+      }, duration_ms=MO_KEY_MS)
       let _ = row
-      .padding(view::Live::By(fn() { if split() { (5.0, SP_0, 5.0, SP_0) } else { (SP_0, SP_0, SP_0, SP_0) } }))
+      .width(view::Live::By(fn() { if split() { Some(SHELL_RAIL_TILE_W + 2.0 * SHELL_RAIL_SPLIT_PAD) } else { None } }))
+      .padding(view::Live::By(fn() {
+        let p = if split() { SHELL_RAIL_SPLIT_PAD } else { SP_0 }
+        (p, p, p, p)
+      }))
+      .gap(view::Live::Is(SP_4))
+      .radius(view::Live::By(fn() { if split() { SHELL_RAIL_SPLIT_R } else { SP_0 } }))
+      .ground(view::Live::By(fn() {
+        if !split() { return 0x00000000L }
+        let d = model.dark()
+        shell_mix_rgba(rest(d), shell_tab_selected(model), lit_t())
+      }))
+      .edge(view::Live::By(fn() {
+        let a = lit_t()
+        if !split() || a <= 0.0 {
+          (0.0, 0x00000000L)
+        } else {
+          (lg::hairline_w, lg::alpha(if model.dark() { 0xFFFFFF1AL } else { 0x0000000FL }, a))
+        }
+      }))
+      .shadow(view::Live::By(fn() {
+        let a = lit_t()
+        if !split() || a <= 0.0 {
+          (0.0, 0.0, 0x00000000L)
+        } else {
+          let (blur, dy, c) = shell_row_lift(model.dark())
+          (blur, dy, lg::alpha(c, a))
+        }
+      }))
+      .shadow_outside(view::Live::Is(true))
       .says(view::Live::By(fn() { if split() { Some(view::said(view::Role::Group, label="Split View")) } else { None } }))
-      row.show(split, at_once=true, fn(bar : view::View) -> Unit {
-        let _ = bar
-        .over_at(view::Live::Is((Some(SP_0), Some(SP_10), None, Some(SP_10))))
-        .width(view::Live::Is(Some(SP_2)))
-        .radius(view::Live::Is(1.0))
-        .points(view::Live::Is(false))
-        .ground(view::Live::By(fn() { lg::alpha(shell_frame_ink_tertiary(model.dark()), 0.5) }))
-      })
       row.each_of(
         fn() { g.get().ids },
-        fn(slot : view::View, id : String) -> Unit { rail_tab_tile(slot, model, emit, hooks, id, shown, ns) },
+        fn(slot : view::View, id : String) -> Unit {
+          rail_tab_tile(slot, model, emit, hooks, id, shown, ns, split)
+        },
         at_once=true,
       )
     },
@@ -449,9 +499,10 @@ pub fn build_icon_rail(
         let shown : signals::Keyed[String] = signals::keyed()
         list.reacts(model.active_tab_id, fn(id : String) -> Unit { shown.set(if id != "" { [id] } else { [] }) })
         rail_separator(list, model, fn() { has_favs.get() && (pinned.get().length() > 0 || today.get().length() > 0) })
-        rail_tab_list(list, model, emit, hooks, fn() { pinned.get() }, shown, ns)
+        let rest = fn(d : Bool) -> Int64 { sidebar_control_wash(d, sidebar_paper()) }
+        rail_tab_list(list, model, emit, hooks, fn() { pinned.get() }, shown, ns, rest)
         rail_separator(list, model, fn() { pinned.get().length() > 0 && today.get().length() > 0 })
-        rail_tab_list(list, model, emit, hooks, fn() { today.get() }, shown, ns)
+        rail_tab_list(list, model, emit, hooks, fn() { today.get() }, shown, ns, rest)
       }, at_once=true)
     }, dark_by=model.dark)
     // Zen's collapsed foot: its buttons in one column, New Tab first, then the Spaces.
