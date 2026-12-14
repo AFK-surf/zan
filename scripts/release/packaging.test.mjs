@@ -28,6 +28,7 @@ import {
   assertValidProcessTreeMetrics,
   assertZeroZanUiSwitches,
   buildLaunchArgs,
+  captureWinProcessSnapshot,
   collectProcessTree,
   extractUserDataDirValues,
   findResidualProcesses,
@@ -1335,5 +1336,235 @@ test("R02 anti-cheat: e2e-real-engine enforces post-discovery +1 new-tab attribu
     assert.match(updatedManifest.runId || "", /^run-/);
   } finally {
     fs.rmSync(tmpShots, { recursive: true, force: true });
+  }
+});
+
+test("Windows process snapshots come from win32_process_snapshot.py, fall back to PowerShell only without Python, and never swallow a failed run", () => {
+  const rows = [
+    { pid: 300, ppid: 4, rssBytes: 2048, startKey: "2026-12-09T01:00:00.1234567Z", name: "chrome.exe", args: "chrome.exe" },
+    { pid: 301, ppid: 300, rssBytes: null, startKey: "", name: "chrome.exe", args: "" },
+  ];
+  const enoent = (exe) => Object.assign(new Error(`spawnSync ${exe} ENOENT`), { code: "ENOENT" });
+  const recorder = (behaviour) => {
+    const calls = [];
+    const execFile = (exe, args, opts) => {
+      calls.push({ exe, args, opts });
+      return behaviour(exe, args);
+    };
+    return { calls, execFile };
+  };
+  const snapshotScript = path.join(rootDir, "engine/scripts/win32_process_snapshot.py");
+
+  // (1) default: `python` runs the Win32 snapshot script, its JSON parses as a CIM snapshot, the 15 s timeout stays.
+  const first = recorder(() => JSON.stringify(rows));
+  const snap = captureWinProcessSnapshot({ execFile: first.execFile });
+  assert.deepEqual(first.calls.map((c) => c.exe), ["python"]);
+  assert.deepEqual(first.calls[0].args, ["-I", "-B", snapshotScript]);
+  assert.equal(first.calls[0].opts.timeout, 15000);
+  assert.deepEqual(snap.map((r) => [r.pid, r.ppid, r.rssKb, r.startKey]), [
+    [300, 4, 2, "2026-12-09T01:00:00.1234567Z"],
+    [301, 300, null, ""],
+  ]);
+
+  // (2) --input-python is used as given, with no other interpreter tried.
+  const given = recorder(() => JSON.stringify(rows));
+  captureWinProcessSnapshot({ python: "C:\\Py\\python.exe", execFile: given.execFile });
+  assert.deepEqual(given.calls.map((c) => c.exe), ["C:\\Py\\python.exe"]);
+
+  // (3) only a missing interpreter moves on: python3 next, then the PowerShell/CIM query.
+  const python3 = recorder((exe) => {
+    if (exe === "python") throw enoent(exe);
+    return JSON.stringify(rows);
+  });
+  assert.equal(captureWinProcessSnapshot({ execFile: python3.execFile }).length, 2);
+  assert.deepEqual(python3.calls.map((c) => c.exe), ["python", "python3"]);
+  const noPython = recorder((exe, args) => {
+    if (exe !== "powershell") throw enoent(exe);
+    assert.equal(args[0], "-NoProfile");
+    return JSON.stringify(rows);
+  });
+  assert.equal(captureWinProcessSnapshot({ execFile: noPython.execFile }).length, 2);
+  assert.deepEqual(noPython.calls.map((c) => c.exe), ["python", "python3", "powershell"]);
+  const missingGiven = recorder((exe) => {
+    if (exe !== "powershell") throw enoent(exe);
+    return JSON.stringify(rows);
+  });
+  captureWinProcessSnapshot({ python: "C:\\gone\\python.exe", execFile: missingGiven.execFile });
+  assert.deepEqual(missingGiven.calls.map((c) => c.exe), ["C:\\gone\\python.exe", "powershell"]);
+
+  // (4) a script that ran and failed, or timed out, throws INVALID_TELEMETRY with no slow-path retry.
+  for (const failure of [
+    Object.assign(new Error("Command failed: python win32_process_snapshot.py"), { status: 1 }),
+    Object.assign(new Error("spawnSync python ETIMEDOUT"), { code: "ETIMEDOUT" }),
+  ]) {
+    const failing = recorder(() => {
+      throw failure;
+    });
+    assert.throws(() => captureWinProcessSnapshot({ execFile: failing.execFile }), /INVALID_TELEMETRY: Win32 process snapshot via python failed/);
+    assert.deepEqual(failing.calls.map((c) => c.exe), ["python"]);
+  }
+  const garbage = recorder(() => "not-json");
+  assert.throws(() => captureWinProcessSnapshot({ execFile: garbage.execFile }), /INVALID_TELEMETRY/);
+  assert.deepEqual(garbage.calls.map((c) => c.exe), ["python"]);
+
+  // The script's pure parts on this host: FILETIME -> PowerShell 'o' UTC text, Win64 structure layouts, the JSON shape,
+  // and a refusal to run off Windows.
+  const pyCheck = String.raw`
+import ctypes, json, sys
+sys.path.insert(0, sys.argv[1])
+import win32_process_snapshot as m
+out = {
+  "zero": m.filetime_to_iso(0, 0),
+  "unixEpoch": m.filetime_to_iso(116444736000000000 & 0xFFFFFFFF, 116444736000000000 >> 32),
+  "oneTick": m.filetime_to_iso(1, 0),
+  "sample": m.filetime_to_iso(2644426375, 31295352),
+  "max": m.filetime_to_iso(3519037439, 617110110),
+  "overflow": m.filetime_to_iso(3519037440, 617110110),
+  "allOnes": m.filetime_to_iso(0xFFFFFFFF, 0xFFFFFFFF),
+  "json": m.snapshot_json([{"pid": 1, "ppid": 0, "rssBytes": None, "startKey": "", "name": "\u00e9.exe", "args": ""}]),
+  "pointer": ctypes.sizeof(ctypes.c_void_p),
+  "sizes": [ctypes.sizeof(m.PROCESSENTRY32W), ctypes.sizeof(m.PROCESS_MEMORY_COUNTERS), ctypes.sizeof(m.UNICODE_STRING), ctypes.sizeof(m.FILETIME)],
+  "offsets": [m.PROCESSENTRY32W.th32DefaultHeapID.offset, m.PROCESSENTRY32W.th32ParentProcessID.offset, m.PROCESSENTRY32W.szExeFile.offset, m.PROCESS_MEMORY_COUNTERS.WorkingSetSize.offset, m.UNICODE_STRING.Buffer.offset],
+}
+units = (m.WCHAR * m.MAX_PATH)(*[ord(c) for c in "chrome.exe"])
+out["exeName"] = m.utf16_units_to_str(units)
+# _enumerate against an in-memory kernel32: ERROR_NO_MORE_FILES ends the walk, any other error fails it, and the
+# snapshot handle is closed either way.
+class FakeToolhelp:
+    def __init__(self, procs, stop_error):
+        self.procs, self.stop_error, self.next, self.last_error, self.closed = procs, stop_error, 0, 0, []
+    def CreateToolhelp32Snapshot(self, flags, pid):
+        assert flags == m.TH32CS_SNAPPROCESS
+        return 0x1234
+    def _fill(self, ref):
+        if self.next >= len(self.procs):
+            self.last_error = self.stop_error
+            return 0
+        entry = ref._obj
+        assert entry.dwSize == ctypes.sizeof(m.PROCESSENTRY32W)
+        pid, ppid, name = self.procs[self.next]
+        self.next += 1
+        entry.th32ProcessID, entry.th32ParentProcessID = pid, ppid
+        for i, ch in enumerate(name + "\0"):
+            entry.szExeFile[i] = ord(ch)
+        return 1
+    def Process32FirstW(self, snap, ref):
+        return self._fill(ref)
+    def Process32NextW(self, snap, ref):
+        return self._fill(ref)
+    def CloseHandle(self, h):
+        self.closed.append(h)
+        return 1
+procs = [(4, 0, "System"), (300, 4, "chrome.exe"), (301, 300, "gpu.exe")]
+done = FakeToolhelp(procs, m.ERROR_NO_MORE_FILES)
+out["enumerated"] = m._enumerate(done, get_last_error=lambda: done.last_error)
+out["enumClosed"] = done.closed
+broken = FakeToolhelp(procs[:2], 6)  # ERROR_INVALID_HANDLE after two rows
+try:
+    m._enumerate(broken, get_last_error=lambda: broken.last_error)
+    out["enumBroken"] = "returned"
+except OSError as err:
+    out["enumBroken"] = [err.errno, str(err)]
+out["enumBrokenClosed"] = broken.closed
+
+# _command_line against an in-memory ntdll: bounded regrow on the three length statuses, and the UNICODE_STRING is
+# read only when it lies inside what was written (a wild Buffer would crash this process if it were read).
+HEAD = ctypes.sizeof(m.UNICODE_STRING)
+def write_cmd(buf, text, length=None, maximum=None, pointer=None):
+    data = text.encode("utf-16-le")
+    us = m.UNICODE_STRING.from_buffer(buf)
+    us.Length = len(data) if length is None else length
+    us.MaximumLength = len(data) + 2 if maximum is None else maximum
+    us.Buffer = ctypes.addressof(buf) + HEAD if pointer is None else pointer
+    ctypes.memmove(ctypes.addressof(buf) + HEAD, data, len(data))
+    return HEAD + len(data) + 2
+class FakeNt:
+    def __init__(self, behaviour):
+        self.behaviour, self.sizes = behaviour, []
+    def NtQueryInformationProcess(self, h, cls, buf, size, ret_ref):
+        assert cls == m.PROCESS_COMMAND_LINE_INFORMATION and ctypes.sizeof(buf) == size
+        self.sizes.append(size)
+        return self.behaviour(len(self.sizes), buf, size, ret_ref._obj)
+def run_cmd(behaviour):
+    nt = FakeNt(behaviour)
+    return [m._command_line(nt, 1), nt.sizes]
+CMD = "chrome.exe --type=gpu-process"
+def ok(**kw):
+    def behaviour(call, buf, size, ret):
+        ret.value = write_cmd(buf, CMD, **kw)
+        return 0
+    return behaviour
+def grow_then_ok(status, want):
+    def behaviour(call, buf, size, ret):
+        if call == 1:
+            ret.value = want
+            return status
+        ret.value = write_cmd(buf, CMD)
+        return 0
+    return behaviour
+cmd = {"ok": run_cmd(ok())}
+for name, status in [("mismatch", m.STATUS_INFO_LENGTH_MISMATCH), ("tooSmall", m.STATUS_BUFFER_TOO_SMALL),
+                     ("overflow", m.STATUS_BUFFER_OVERFLOW), ("signedMismatch", m.STATUS_INFO_LENGTH_MISMATCH - 2**32)]:
+    cmd[name] = run_cmd(grow_then_ok(status, 20000))
+cmd["atLimit"] = run_cmd(grow_then_ok(m.STATUS_BUFFER_TOO_SMALL, m._MAX_CMDLINE_BUFFER))
+cmd["overLimit"] = run_cmd(grow_then_ok(m.STATUS_BUFFER_TOO_SMALL, m._MAX_CMDLINE_BUFFER + 1))
+cmd["notLarger"] = run_cmd(grow_then_ok(m.STATUS_BUFFER_TOO_SMALL, 100))
+cmd["otherStatus"] = run_cmd(grow_then_ok(0xC0000022, 20000))  # STATUS_ACCESS_DENIED
+cmd["oddLength"] = run_cmd(ok(length=len(CMD) * 2 - 1))
+cmd["overMaximum"] = run_cmd(ok(maximum=4))
+cmd["nullBuffer"] = run_cmd(ok(pointer=0))
+cmd["wildBuffer"] = run_cmd(ok(pointer=8))
+def inside_header(call, buf, size, ret):
+    ret.value = write_cmd(buf, CMD, pointer=ctypes.addressof(buf))  # text would overlap the header itself
+    return 0
+cmd["insideHeader"] = run_cmd(inside_header)
+def past_written(call, buf, size, ret):
+    write_cmd(buf, CMD)
+    ret.value = HEAD + 4  # claims fewer bytes than Length covers
+    return 0
+cmd["pastWritten"] = run_cmd(past_written)
+out["cmd"] = cmd
+out["maxCmd"] = m._MAX_CMDLINE_BUFFER
+print(json.dumps(out))
+`;
+  const python = process.platform === "win32" ? "python" : "python3";
+  const py = JSON.parse(execFileSync(python, ["-I", "-B", "-c", pyCheck, path.dirname(snapshotScript)], { encoding: "utf8" }));
+  assert.equal(py.zero, "");
+  assert.equal(py.unixEpoch, "1970-01-01T00:00:00.0000000Z");
+  assert.equal(py.oneTick, "1601-01-01T00:00:00.0000001Z");
+  assert.equal(py.sample, "2026-12-09T01:00:00.1234567Z");
+  assert.equal(py.max, "9999-12-31T23:59:59.9999999Z");
+  assert.equal(py.overflow, "");
+  assert.equal(py.allOnes, "");
+  assert.equal(py.json, '[{"pid":1,"ppid":0,"rssBytes":null,"startKey":"","name":"\\u00e9.exe","args":""}]');
+  assert.equal(parseWinProcessSnapshot(py.json.replace('"pid":1', '"pid":7'))[0].name, "é.exe");
+  assert.equal(py.exeName, "chrome.exe");
+  assert.deepEqual(py.enumerated, [[4, 0, "System"], [300, 4, "chrome.exe"], [301, 300, "gpu.exe"]]);
+  assert.deepEqual(py.enumClosed, [0x1234]);
+  assert.equal(py.enumBroken[0], 6);
+  assert.match(py.enumBroken[1], /Process32NextW failed/);
+  assert.deepEqual(py.enumBrokenClosed, [0x1234]);
+  const cmdLine = "chrome.exe --type=gpu-process";
+  assert.equal(py.maxCmd, 65536 + 16 + 64);
+  assert.deepEqual(py.cmd.ok, [cmdLine, [8192]]);
+  for (const grown of ["mismatch", "tooSmall", "overflow", "signedMismatch"]) {
+    assert.deepEqual(py.cmd[grown], [cmdLine, [8192, 20064]], grown);
+  }
+  assert.deepEqual(py.cmd.atLimit, [cmdLine, [8192, py.maxCmd]]);
+  for (const refused of ["overLimit", "notLarger", "otherStatus"]) {
+    assert.deepEqual(py.cmd[refused], ["", [8192]], refused);
+  }
+  for (const bad of ["oddLength", "overMaximum", "nullBuffer", "wildBuffer", "insideHeader", "pastWritten"]) {
+    assert.deepEqual(py.cmd[bad], ["", [8192]], bad);
+  }
+  if (py.pointer === 8) {
+    // Windows x64/ARM64: sizeof(PROCESSENTRY32W)=568, PROCESS_MEMORY_COUNTERS=72, UNICODE_STRING=16, FILETIME=8.
+    assert.deepEqual(py.sizes, [568, 72, 16, 8]);
+    assert.deepEqual(py.offsets, [16, 32, 44, 16, 8]);
+  }
+  if (process.platform !== "win32") {
+    const offWindows = spawnSync(python, ["-I", "-B", snapshotScript], { encoding: "utf8" });
+    assert.equal(offWindows.status, 2);
+    assert.match(offWindows.stderr, /Windows only/);
   }
 });

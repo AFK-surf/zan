@@ -742,20 +742,40 @@ const WIN_PS_SNAPSHOT_CMD =
   "[pscustomobject]@{ pid = [int]$_.ProcessId; ppid = [int]$_.ParentProcessId; rssBytes = $rss; startKey = $c; name = [string]$_.Name; args = [string]$_.CommandLine } " +
   "}); ConvertTo-Json -Compress -Depth 3 $rows";
 
-function captureSystemProcessSnapshot() {
-  const execOpts = { encoding: "utf8", timeout: 15000, maxBuffer: 16 * 1024 * 1024 };
-  if (process.platform === "win32") {
-    const out = execFileSync("powershell", ["-NoProfile", "-Command", WIN_PS_SNAPSHOT_CMD], execOpts);
+const WIN32_SNAPSHOT_SCRIPT = path.join(SCRIPT_DIR, "win32_process_snapshot.py");
+const PROCESS_SNAPSHOT_EXEC_OPTS = { encoding: "utf8", timeout: 15000, maxBuffer: 16 * 1024 * 1024 };
+
+// Windows process snapshot straight from the Win32 kernel APIs (win32_process_snapshot.py) instead of a cold
+// PowerShell 5.1 + WMI round trip per sample, which stalls past the timeout while Chromium spawns its process tree.
+// `python` (runCli's --input-python) is used as given; otherwise python, then python3. Only a missing interpreter
+// (ENOENT) falls back to the PowerShell/CIM query; a snapshot script that ran and failed or timed out throws.
+export function captureWinProcessSnapshot({ python = "", execFile = execFileSync } = {}) {
+  for (const exe of python ? [python] : ["python", "python3"]) {
+    let out;
+    try {
+      out = execFile(exe, ["-I", "-B", WIN32_SNAPSHOT_SCRIPT], PROCESS_SNAPSHOT_EXEC_OPTS);
+    } catch (err) {
+      if (err?.code === "ENOENT") continue;
+      throw new Error(`INVALID_TELEMETRY: Win32 process snapshot via ${exe} failed: ${err?.message || err}`);
+    }
     return parseWinProcessSnapshot(out);
   }
-  const unixOpts = { ...execOpts, env: { ...process.env, LC_ALL: "C" } };
+  const out = execFile("powershell", ["-NoProfile", "-Command", WIN_PS_SNAPSHOT_CMD], PROCESS_SNAPSHOT_EXEC_OPTS);
+  return parseWinProcessSnapshot(out);
+}
+
+function captureSystemProcessSnapshot({ python = "" } = {}) {
+  if (process.platform === "win32") {
+    return captureWinProcessSnapshot({ python });
+  }
+  const unixOpts = { ...PROCESS_SNAPSHOT_EXEC_OPTS, env: { ...process.env, LC_ALL: "C" } };
   const out = execFileSync("ps", ["-axo", "pid=,ppid=,pgid=,rss=,lstart=,args="], unixOpts);
   const commOut = execFileSync("ps", ["-axo", "pid=,comm="], unixOpts);
   return parseUnixPsSnapshot(out, commOut);
 }
 
-export function measureProcessTree(rootPid, opts = {}) {
-  const snapshot = captureSystemProcessSnapshot();
+export function measureProcessTree(rootPid, { python = "", ...opts } = {}) {
+  const snapshot = captureSystemProcessSnapshot({ python });
   return assertValidProcessTreeMetrics(collectProcessTree(snapshot, rootPid, opts));
 }
 
@@ -767,7 +787,8 @@ export async function waitForNoResidualProcesses(
     rootPgid = null,
     runnerPgid = null,
     platform = process.platform,
-    captureSnapshot = captureSystemProcessSnapshot,
+    python = "",
+    captureSnapshot = () => captureSystemProcessSnapshot({ python }),
     timeoutMs = RESIDUAL_POLL_TIMEOUT_MS,
     intervalMs = RESIDUAL_POLL_INTERVAL_MS,
   } = {},
@@ -1114,7 +1135,7 @@ async function runCli(argv = process.argv.slice(2)) {
       throw new Error(`Expected 0 legacy WebUI targets after navigation/action, got ${zanShellTargetsAfter}`);
     }
 
-    const mem = measureProcessTree(activeRun.child.pid, { rootPgid: activeRun.rootPgid });
+    const mem = measureProcessTree(activeRun.child.pid, { ...nativeInput, rootPgid: activeRun.rootPgid });
     const boot1RootPgid = activeRun.rootPgid;
     pageCdp.close();
     pageCdp = null;
@@ -1135,6 +1156,7 @@ async function runCli(argv = process.argv.slice(2)) {
       profileDir: tmpProfileDir,
       runnerPid: process.pid,
       rootPgid: boot1RootPgid,
+      ...nativeInput,
     });
 
     // --- Boot #2 (when --persisted-store-fixture): verify store survives restart in live native UI ---
@@ -1156,7 +1178,7 @@ async function runCli(argv = process.argv.slice(2)) {
       await waitForNativeAxLabel(activeRun.child.pid, `Space ${FIXTURE_SPACE_NAME}`, 10000, axOptsHome);
       persistedUiVerifiedRestart = true;
 
-      const boot2Mem = measureProcessTree(activeRun.child.pid, { rootPgid: activeRun.rootPgid });
+      const boot2Mem = measureProcessTree(activeRun.child.pid, { ...nativeInput, rootPgid: activeRun.rootPgid });
       const boot2RootPgid = activeRun.rootPgid;
       const exit2 = await closeBrowserGracefully(
         versionInfo2.webSocketDebuggerUrl,
@@ -1173,6 +1195,7 @@ async function runCli(argv = process.argv.slice(2)) {
         profileDir: tmpProfileDir,
         runnerPid: process.pid,
         rootPgid: boot2RootPgid,
+        ...nativeInput,
       });
 
       const globalJson = JSON.parse(fs.readFileSync(path.join(tmpProfileDir, "Zan", "global.json"), "utf8"));
