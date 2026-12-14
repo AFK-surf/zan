@@ -137,7 +137,7 @@ index bda5b2b0ab02d4d4b254bf3ed64e1ccbfbf51b83..c2eb348738b7eaadf2b9970b81683140
    const raw_ptr<WindowsCaptionButton> minimize_button_;
    const raw_ptr<WindowsCaptionButton> maximize_button_;
 diff --git a/chrome/browser/ui/views/frame/browser_frame_view_win.cc b/chrome/browser/ui/views/frame/browser_frame_view_win.cc
-index 8bcc77c6b9a6e0926fa220831cd32773f010d0ae..b1c0b5bfddda65f461e519a3d5ab28276d24b83c 100644
+index 8bcc77c6b9a6e0926fa220831cd32773f010d0ae..a778503229701d30034903b905775ff0a52939c1 100644
 --- a/chrome/browser/ui/views/frame/browser_frame_view_win.cc
 +++ b/chrome/browser/ui/views/frame/browser_frame_view_win.cc
 @@ -23,7 +23,32 @@
@@ -696,7 +696,7 @@ index 8bcc77c6b9a6e0926fa220831cd32773f010d0ae..b1c0b5bfddda65f461e519a3d5ab2827
  }
  
  gfx::RoundedCornersF BrowserFrameViewWin::GetWindowRoundedCorners() const {
-@@ -462,6 +932,161 @@ bool BrowserFrameViewWin::IsMaximized() const {
+@@ -462,6 +932,162 @@ bool BrowserFrameViewWin::IsMaximized() const {
  ///////////////////////////////////////////////////////////////////////////////
  // BrowserFrameViewWin, views::View overrides:
  
@@ -751,7 +751,8 @@ index 8bcc77c6b9a6e0926fa220831cd32773f010d0ae..b1c0b5bfddda65f461e519a3d5ab2827
 +  }
 +  const zan::CompactHeaderRect logical = zan::ComputeCompactHeaderLogicalBounds(
 +      width(), WindowTopY(), zan::kZanCompactTopbarHeight, sidebar_visual,
-+      has_visible_sidebar, base::i18n::IsRTL());
++      has_visible_sidebar, base::i18n::IsRTL(),
++      zan::IsSidebarOnRightForBrowser(GetBrowserView()->browser()));
 +  return gfx::Rect(logical.x, logical.y, logical.width, logical.height);
 +}
 +
@@ -858,7 +859,7 @@ index 8bcc77c6b9a6e0926fa220831cd32773f010d0ae..b1c0b5bfddda65f461e519a3d5ab2827
  void BrowserFrameViewWin::OnPaint(gfx::Canvas* canvas) {
    TRACE_EVENT0("views.frame", "BrowserFrameViewWin::OnPaint");
    PaintTitlebar(canvas);
-@@ -606,6 +1231,19 @@ bool BrowserFrameViewWin::ShouldShowWindowTitle(TitlebarType type) const {
+@@ -606,6 +1232,19 @@ bool BrowserFrameViewWin::ShouldShowWindowTitle(TitlebarType type) const {
    return GetBrowserView()->ShouldShowWindowTitle();
  }
  
@@ -878,7 +879,7 @@ index 8bcc77c6b9a6e0926fa220831cd32773f010d0ae..b1c0b5bfddda65f461e519a3d5ab2827
  SkColor BrowserFrameViewWin::GetTitlebarColor() const {
    return GetFrameColor(BrowserFrameActiveState::kUseCurrent);
  }
-@@ -727,13 +1365,53 @@ void BrowserFrameViewWin::LayoutTitleBar() {
+@@ -727,13 +1366,53 @@ void BrowserFrameViewWin::LayoutTitleBar() {
  void BrowserFrameViewWin::LayoutCaptionButtons() {
    TRACE_EVENT0("views.frame", "BrowserFrameViewWin::LayoutCaptionButtons");
  
@@ -935,7 +936,7 @@ index 8bcc77c6b9a6e0926fa220831cd32773f010d0ae..b1c0b5bfddda65f461e519a3d5ab2827
    const int height =
        !GetBrowserView()->GetWebAppFrameToolbarPreferredSize().IsEmpty()
            ? (TitlebarHeight(false) - WindowTopY())
-@@ -746,6 +1424,9 @@ void BrowserFrameViewWin::LayoutCaptionButtons() {
+@@ -746,6 +1425,9 @@ void BrowserFrameViewWin::LayoutCaptionButtons() {
  
  void BrowserFrameViewWin::LayoutClientView() {
    client_view_bounds_ = GetLocalBounds();

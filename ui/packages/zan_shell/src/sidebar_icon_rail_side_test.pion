@@ -1,0 +1,139 @@
+// The Icon Rail on the window's right (`zan.sidebar_side` = "right", Zen's `zen.tabs.vertical.right-side`): left
+// stays the default; only the rail moves, so the Arc sidebar keeps the left and Settings offers the side only while
+// the rail shows; the rail draws the same 60pt column on either side.
+
+import "lg"
+import "ui"
+import "view"
+
+/// `rail_snapshot` with the side the host says (`""` says none, as an older host does).
+fn side_snapshot(mode : String, width : Int, side : String, dark~ : Bool = false, extra~ : String = "") -> String {
+  let side_json = if side == "" { "" } else { ",\"sidebarSide\":\"\{side}\"" }
+  rail_snapshot(mode, width, dark=dark, extra=side_json + extra)
+}
+
+/// Settings opened on `mode` and `side`, the host's answers to what it is asked applied as it would.
+fn side_settings(id : Int, mode : String, side : String, calls : Array[String]) -> (ui::Tester, SidebarStore) {
+  let (t, store) = rows_open(id, "all", calls=calls)
+  let snap = look_snapshot(false, "up-to-date", "all")
+    .replace("\"windowId\":\"w-look\"", "\"windowId\":\"w-look-\{id}\",\"sidebarMode\":\"\{mode}\",\"sidebarSide\":\"\{side}\"")
+  store.apply_snapshot(parse_snapshot_json(snap))
+  t.run_for(400.0)
+  t.draw()
+  (t, store)
+}
+
+test "Icon Rail side: left by default, and anything but right is left" {
+  with_zan_test_globals(fn() {
+    let store = SidebarStore::new(4401, fn(_, _) { () }, fn(_, _, _, _) { () })
+    for side in ["", "left", "Right", "trailing", "end"] {
+      store.apply_snapshot(parse_snapshot_json(side_snapshot(SIDEBAR_MODE_ICON_RAIL, 60, side)))
+      debug_assert(store.sidebar_side.get() == SIDEBAR_SIDE_LEFT, "sidebarSide \"\{side}\" is the left")
+      debug_assert(!store.sidebar_on_right(), "sidebarSide \"\{side}\": not on the right")
+    }
+    store.apply_snapshot(parse_snapshot_json(side_snapshot(SIDEBAR_MODE_ICON_RAIL, 60, "right")))
+    debug_assert(store.sidebar_side.get() == SIDEBAR_SIDE_RIGHT && store.sidebar_on_right(), "right puts the rail there")
+    // (the Arc sidebar keeps the left and the choice is kept for the rail)
+    store.apply_snapshot(parse_snapshot_json(side_snapshot(SIDEBAR_MODE_ARC, 240, "right")))
+    debug_assert(store.sidebar_side.get() == SIDEBAR_SIDE_RIGHT, "the choice is kept while the Arc sidebar shows")
+    debug_assert(!store.sidebar_on_right(), "the Arc sidebar is never on the right")
+    debug_assert(sidebar_side_of("right") == SIDEBAR_SIDE_RIGHT && sidebar_side_of("RIGHT") == SIDEBAR_SIDE_LEFT, "names")
+  })
+}
+
+test "Icon Rail side: on the right the rail is the same 60pt centred column, light and dark, no clipped shadow" {
+  with_zan_test_globals(fn() {
+    for dark in [false, true] {
+      let store = SidebarStore::new(4402, fn(_, _) { () }, fn(_, _, _, _) { () })
+      store.apply_snapshot(parse_snapshot_json(side_snapshot(SIDEBAR_MODE_ICON_RAIL, 60, "right", dark=dark, extra=",\"topInset\":0,\"leadingInset\":0")))
+      let t = rail_tester(store, 60.0, h=900.0)
+      t.run_for(250.0)
+      let tag = if dark { "rail-right-dark" } else { "rail-right-light" }
+      lg::assert_apple_ui(t, label=tag)
+      t.assert_shadow_clip(sigma=2.5, include_viewport=true, label=tag)
+      debug_assert(t.contrast_faults().length() == 0, "\{tag} contrast faults: \{t.contrast_faults().join(" | ")}")
+      debug_assert(t.fanout_faults().length() == 0, "\{tag} fan-out <= 64: \{t.fanout_faults().join(" | ")}")
+      for label in ["Expand Sidebar", "Docs", "Folder Design Docs", "Pinned Mail", "Today 0", "Today 3", "New Tab", "Space Work"] {
+        let (x, _, w, _) = t.get(view::Role::Button, label=label).rect
+        debug_assert(x >= 0.0 && x + w <= 60.0, "\{tag}: \{label} stays inside the rail (x=\{x}, w=\{w})")
+        debug_assert((x + w / 2.0 - 30.0).abs() < 0.6, "\{tag}: \{label} is centred on the rail")
+      }
+      // (no window controls on its side: only the 12pt band the window moves from above its top button)
+      let (_, by, _, _) = t.get(view::Role::Button, label="Expand Sidebar").rect
+      debug_assert(by >= 12.0 && by < 20.0, "\{tag}: Expand Sidebar sits under the 12pt band, not a traffic-light row (y=\{by})")
+      t.dispose()
+    }
+  })
+}
+
+test "Icon Rail side: a press, a menu and the top button behave on the right as on the left" {
+  with_zan_test_globals(fn() {
+    let calls : Array[String] = []
+    let store = SidebarStore::new(4403, fn(m, p) { calls.push("\{m}:\{p}") }, fn(_, _, _, _) { () })
+    store.apply_snapshot(parse_snapshot_json(side_snapshot(SIDEBAR_MODE_ICON_RAIL, 60, "right", extra=",\"hostCaps\":{\"popupV1\":true}")))
+    let t = rail_tester(store, 60.0)
+    t.run_for(250.0)
+    t.click(view::Role::Button, label="Today 3")
+    debug_assert(calls.contains("activateTab:{\"id\":103}"), "a tab's icon selects it: \{calls.join(" | ")}")
+    let (x, y, w, h) = t.get(view::Role::Button, label="Docs").rect
+    calls.clear()
+    t.right_click(x + w / 2.0, y + h / 2.0)
+    t.run_for(100.0)
+    debug_assert(calls.length() > 0 && calls[calls.length() - 1].starts_with("popupGeometry:"), "an Essential's menu goes to the host's popup: \{calls.join(" | ")}")
+    store.close_context_menu()
+    t.run_for(100.0)
+    calls.clear()
+    t.click(view::Role::Button, label="Expand Sidebar")
+    debug_assert(calls == ["setSidebarMode:{\"mode\":\"arc\"}"], "the top button asks for the Arc sidebar, never the side: \{calls.join(" | ")}")
+    t.dispose()
+  })
+}
+
+test "Settings: Sidebar Position shows only with the Icon Rail, and asks the host for the side" {
+  with_zan_test_globals(fn() {
+    let calls : Array[String] = []
+    let (t, store) = side_settings(4404, SIDEBAR_MODE_ARC, SIDEBAR_SIDE_LEFT, calls)
+    debug_assert(store.sidebar_mode.get() == SIDEBAR_MODE_ARC, "Arc by default")
+    debug_assert(t.find("Sidebar Position") is None, "the Arc sidebar shows no side row")
+    debug_assert(t.query(view::Role::Button, label="Sidebar Position: Right") is None, "nor its control")
+    t.dispose()
+    let (t2, store2) = side_settings(4405, SIDEBAR_MODE_ICON_RAIL, SIDEBAR_SIDE_LEFT, calls)
+    debug_assert(t2.find("Sidebar Position") is Some(_), "the rail shows the side row")
+    debug_assert(store2.sidebar_side.get() == SIDEBAR_SIDE_LEFT && t2.query(view::Role::Button, label="Sidebar Position: Left") is Some(_), "left is chosen by default")
+    calls.clear()
+    t2.click(view::Role::Button, label="Sidebar Position: Right")
+    debug_assert(calls.contains("setSidebarSide:{\"side\":\"right\"}"), "Right is asked for: \{calls.join(" | ")}")
+    calls.clear()
+    t2.click(view::Role::Button, label="Sidebar Position: Left")
+    debug_assert(calls.contains("setSidebarSide:{\"side\":\"left\"}"), "Left is asked for: \{calls.join(" | ")}")
+    for c in calls {
+      debug_assert(!c.starts_with("setSidebarMode:"), "the side never changes the style: \{c}")
+    }
+    // (the host answers: the rail on the right; then the Arc sidebar, the side row gone; then the rail again, on the
+    // right where it was)
+    let base = look_snapshot(false, "up-to-date", "all").replace("\"windowId\":\"w-look\"", "\"windowId\":\"w-look-4405\"")
+    let with = fn(mode : String, side : String) -> String {
+      base.replace("\"windowId\":\"w-look-4405\"", "\"windowId\":\"w-look-4405\",\"sidebarMode\":\"\{mode}\",\"sidebarSide\":\"\{side}\"")
+    }
+    store2.apply_snapshot(parse_snapshot_json(with(SIDEBAR_MODE_ICON_RAIL, SIDEBAR_SIDE_RIGHT)))
+    t2.run_for(250.0)
+    debug_assert(store2.sidebar_side.get() == SIDEBAR_SIDE_RIGHT && t2.query(view::Role::Button, label="Sidebar Position: Right") is Some(_), "Right is shown chosen")
+    store2.apply_snapshot(parse_snapshot_json(with(SIDEBAR_MODE_ARC, SIDEBAR_SIDE_RIGHT)))
+    t2.run_for(250.0)
+    debug_assert(t2.find("Sidebar Position") is None, "back to Arc: the side row goes")
+    store2.apply_snapshot(parse_snapshot_json(with(SIDEBAR_MODE_ICON_RAIL, SIDEBAR_SIDE_RIGHT)))
+    t2.run_for(250.0)
+    debug_assert(store2.sidebar_side.get() == SIDEBAR_SIDE_RIGHT && t2.find("Sidebar Position") is Some(_), "the rail comes back on the right")
+    lg::assert_apple_ui(t2, label="settings-rail-side")
+    debug_assert(t2.contrast_faults().length() == 0, "settings contrast faults: \{t2.contrast_faults().join(" | ")}")
+    t2.dispose()
+  })
+}
+
+test "Settings: the search finds Sidebar Position by left, right, side and position" {
+  with_zan_test_globals(fn() {
+    for word in ["left", "right", "side", "position", "expanded", "collapsed", "sidebar style"] {
+      debug_assert(shell_ui::shell_settings_matches_filter(word, ov_kw_chrome), "\"\{word}\" finds the Sidebar & Toolbar group")
+    }
+  })
+}

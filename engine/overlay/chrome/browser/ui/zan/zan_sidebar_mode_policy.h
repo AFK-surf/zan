@@ -58,6 +58,41 @@ constexpr bool SidebarResizable(SidebarMode mode) {
   return mode == SidebarMode::kArc;
 }
 
+// Which window edge the rail sits on, kept per Profile in `zan.sidebar_side`:
+// left (the default, any value it does not know included) or right, as Zen's
+// `zen.tabs.vertical.right-side`. Right is the trailing edge of the layout.
+enum class SidebarSide { kLeft, kRight };
+
+inline constexpr char kSidebarSidePref[] = "zan.sidebar_side";
+inline constexpr std::string_view kSidebarSideLeft = "left";
+inline constexpr std::string_view kSidebarSideRight = "right";
+
+constexpr bool IsSidebarSideName(std::string_view name) {
+  return name == kSidebarSideLeft || name == kSidebarSideRight;
+}
+
+constexpr SidebarSide ParseSidebarSide(std::string_view name) {
+  return name == kSidebarSideRight ? SidebarSide::kRight : SidebarSide::kLeft;
+}
+
+constexpr std::string_view SidebarSideName(SidebarSide side) {
+  return side == SidebarSide::kRight ? kSidebarSideRight : kSidebarSideLeft;
+}
+
+// The edge the sidebar is laid out on: the chosen one for the rail; the Arc
+// sidebar always on the left (the choice is kept, so switching back to the
+// rail puts it where it was).
+constexpr SidebarSide EffectiveSidebarSide(SidebarMode mode,
+                                           SidebarSide pref_side) {
+  return mode == SidebarMode::kIconRail ? pref_side : SidebarSide::kLeft;
+}
+
+// The edge helpers take "the sidebar is at the physical right": RTL already
+// puts the leading sidebar there, and a right (trailing) rail flips it back.
+constexpr bool SidebarAtPhysicalRight(bool is_rtl, SidebarSide side) {
+  return is_rtl != (side == SidebarSide::kRight);
+}
+
 }  // namespace zan
 
 #endif  // CHROME_BROWSER_UI_ZAN_ZAN_SIDEBAR_MODE_POLICY_H_

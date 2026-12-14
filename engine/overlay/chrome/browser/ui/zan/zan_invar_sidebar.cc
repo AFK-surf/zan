@@ -1334,6 +1334,34 @@ void ZanInvarSidebar::ApplySidebarModePreference() {
   RelayoutForSidebarMode();
 }
 
+// The rail's side follows the Profile's choice as its style does; the Arc
+// sidebar stays on the left and keeps the choice for when the rail returns.
+void ZanInvarSidebar::ApplySidebarSidePreference() {
+  const PrefService* prefs = TopToolbarPrefsFor(browser_->GetProfile());
+  if (!prefs) {
+    return;
+  }
+  ApplySidebarSide(ParseSidebarSide(prefs->GetString(kSidebarSidePref)));
+}
+
+void ZanInvarSidebar::ApplySidebarSide(SidebarSide side) {
+  if (side == ChosenSidebarSideForBrowser(browser_)) {
+    return;
+  }
+  const bool moves =
+      EffectiveSidebarSide(SidebarModeForBrowser(browser_), side) !=
+      SidebarSideForBrowser(browser_);
+  if (moves) {
+    CancelActiveTabDrag(/*immediate=*/true);
+  }
+  SetSidebarSideForBrowser(browser_, side);
+  if (moves) {
+    RelayoutForSidebarMode();
+  } else {
+    PushSnapshot();
+  }
+}
+
 // The sidebar laid out at its new width before the snapshot says it, so
 // overlays centre on the page as it now is.
 void ZanInvarSidebar::RelayoutForSidebarMode() {
@@ -1477,6 +1505,11 @@ bool ZanInvarSidebar::Init() {
           kSidebarModePref,
           base::BindRepeating(&ZanInvarSidebar::ApplySidebarModePreference,
                               weak_factory_.GetWeakPtr()));
+      sidebar_mode_pref_.Add(
+          kSidebarSidePref,
+          base::BindRepeating(&ZanInvarSidebar::ApplySidebarSidePreference,
+                              weak_factory_.GetWeakPtr()));
+      ApplySidebarSidePreference();
       ApplySidebarModePreference();
     }
     RebindActiveTabStripObserver();
@@ -3069,6 +3102,21 @@ void ZanInvarSidebar::HandleInvokeJson(uint64_t req_id,
       CancelActiveTabDrag(/*immediate=*/true);
       SetSidebarModeForBrowser(browser_, ParseSidebarMode(*name));
       RelayoutForSidebarMode();
+    }
+    Reply(reply_surface_id, req_id, true, base::Value(true));
+    return;
+  }
+
+  if (method == "setSidebarSide") {
+    const std::string* name = params.FindString("side");
+    if (!name || !IsSidebarSideName(*name)) {
+      Reply(reply_surface_id, req_id, false, base::Value("invalid_side"));
+      return;
+    }
+    if (PrefService* prefs = TopToolbarPrefsFor(browser_->GetProfile())) {
+      prefs->SetString(kSidebarSidePref, *name);
+    } else {
+      ApplySidebarSide(ParseSidebarSide(*name));
     }
     Reply(reply_surface_id, req_id, true, base::Value(true));
     return;
@@ -5481,6 +5529,10 @@ base::DictValue ZanInvarSidebar::BuildSnapshot() const {
   }
   const SidebarMode sidebar_mode = SidebarModeForBrowser(browser_);
   snap.Set("sidebarMode", std::string(SidebarModeName(sidebar_mode)));
+  // The side chosen for the rail (kept while the Arc sidebar shows); the
+  // sidebar is on the right only when the rail is.
+  snap.Set("sidebarSide",
+           std::string(SidebarSideName(ChosenSidebarSideForBrowser(browser_))));
   // The rail is as wide as it is laid out once it is (macOS widens it to the
   // window controls it holds); its own width before that.
   int sidebar_layout_width =

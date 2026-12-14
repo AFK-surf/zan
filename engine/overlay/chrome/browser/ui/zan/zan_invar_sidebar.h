@@ -28,6 +28,7 @@
 #include "chrome/browser/ui/zan/zan_pinned_tab_policy.h"
 #include "chrome/browser/ui/zan/zan_popup.h"
 #include "chrome/browser/ui/zan/zan_shared_store.h"
+#include "chrome/browser/ui/zan/zan_sidebar_mode_policy.h"
 #include "chrome/browser/ui/zan/zan_split_drag_policy.h"
 #include "chrome/browser/ui/zan/zan_tab_batch_policy.h"
 #include "chrome/browser/ui/zan/zan_tab_tearoff_policy.h"
@@ -310,6 +311,8 @@ class ZanInvarSidebar : public TabStripModelObserver,
   void ApplyTopToolbarPreference();
   void OnTopToolbarPreferenceChanged();
   void ApplySidebarModePreference();
+  void ApplySidebarSidePreference();
+  void ApplySidebarSide(SidebarSide side);
   void RelayoutForSidebarMode();
   void BindTopToolbarPreference(Profile* profile);
   void OnActiveProfileChanged(BrowserWindowInterface* host,

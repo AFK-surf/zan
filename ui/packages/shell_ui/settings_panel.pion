@@ -809,8 +809,18 @@ pub fn shell_settings_row(
   group~ : Int = 0,
   whole~ : Bool = false,
   stack_by? : () -> Bool,
+  icon_by? : () -> String,
 ) -> Unit {
-  sp_row(parent, icon_name, label, trailing, group=group, whole=whole, stack_by?=stack_by)
+  // (`icon_by`: a glyph that follows the row's value, in place of `icon_name`)
+  let lead = match icon_by {
+    Some(name_by) => Some(fn(row : view::View) -> Unit {
+      row.pick(name_by, fn(slot : view::View, name : String) -> Unit {
+        let _ = sp_filled_tile(slot, name, group, size=SP_24)
+      }, at_once=true)
+    })
+    None => None
+  }
+  sp_row(parent, icon_name, label, trailing, lead?=lead, group=group, whole=whole, stack_by?=stack_by)
 }
 
 pub fn shell_settings_press_row(

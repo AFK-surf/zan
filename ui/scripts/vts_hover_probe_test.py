@@ -180,6 +180,8 @@ struct Vts {
   Widget w;
   ShellCardView card;
   bool has_card = true;
+  bool on_right = false;
+  bool ZanSidebarOnRight() const { return on_right; }
   Widget* GetWidget() { return &w; }
   gfx::Rect GetBoundsInScreen() const { return gfx::Rect{100, 0, 240, 800}; }
   const ShellCardView* GetViewByID(int id) const {
@@ -870,7 +872,7 @@ def run_post_layout_radii_timing_probe(td: pathlib.Path) -> None:
                                "\n\n  // TODO(jamescook): Why was this in the middle", False)
 
     layout_anchor = "// ZAN_VTS_ZERO_DIP_SINGLE_REFLOW_V2"
-    la_start = apply_src.index("      // Let the vertical tab strip animate out over the content.\n      if (vertical_tab_strip_animation.current_motion) {\n        clip_content_for_animation =\n            vertical_tab_strip_animation.is_expanding_or_collapsing();\n        " + layout_anchor)
+    la_start = apply_src.index("      // Let the vertical tab strip animate out over the content.\n      int zan_content_inset = inset_amount;\n      if (vertical_tab_strip_animation.current_motion) {\n        clip_content_for_animation =\n            vertical_tab_strip_animation.is_expanding_or_collapsing();\n        " + layout_anchor)
     la_end = apply_src.index("\n    }\n    layout.AddChild(views().vertical_tab_strip_region_view,", la_start)
     tabbed_layout_snippet = apply_src[la_start:la_end]
 
@@ -888,6 +890,7 @@ def run_post_layout_radii_timing_probe(td: pathlib.Path) -> None:
 #include <cmath>
 #include <cstdio>
 #include <optional>
+#include "chrome/browser/ui/zan/zan_sidebar_mode_policy.h"
 #include "chrome/browser/ui/zan/zan_win_layout_policy.h"
 
 namespace base::i18n {
@@ -936,6 +939,12 @@ namespace zan {
 inline constexpr int kZanShellViewId = 42;
 bool IsShellEnabled() { return true; }
 bool IsMemberBrowser(const void*) { return false; }
+// (Zan's right icon rail: the card's inner corners are then its left ones)
+static bool g_on_right = false;
+SidebarSide SidebarSideForBrowser(const void*) {
+  return g_on_right ? SidebarSide::kRight : SidebarSide::kLeft;
+}
+bool PhysicalRight() { return SidebarAtPhysicalRight(base::i18n::g_rtl, SidebarSideForBrowser(nullptr)); }
 
 struct MockSidebar {
   int top = 0, bottom = 0, pushes = 0;
@@ -989,10 +998,11 @@ class ZanShellView {
 struct Corners {
   int top = 0;
   int bottom = 0;
-  double upper_left() const { return base::i18n::g_rtl ? top : 0.0; }
-  double upper_right() const { return base::i18n::g_rtl ? 0.0 : top; }
-  double lower_left() const { return base::i18n::g_rtl ? bottom : 0.0; }
-  double lower_right() const { return base::i18n::g_rtl ? 0.0 : bottom; }
+  // (the rounded corners are the ones away from the window edge the sidebar is on)
+  double upper_left() const { return zan::PhysicalRight() ? top : 0.0; }
+  double upper_right() const { return zan::PhysicalRight() ? 0.0 : top; }
+  double lower_left() const { return zan::PhysicalRight() ? bottom : 0.0; }
+  double lower_right() const { return zan::PhysicalRight() ? 0.0 : bottom; }
 };
 
 struct CustomCornersBackground {
@@ -1023,6 +1033,8 @@ struct FloatingCornerView {
 };
 
 struct VtsView {
+  bool on_right = false;
+  bool ZanSidebarOnRight() const { return on_right; }
   CustomCornersBackground bg;
   ShadowFrameView shadow;
   ShadowFrameView* shadow_frame() { return &shadow; }
@@ -1098,6 +1110,11 @@ struct TabbedLayoutHarness {
     const bool no_rail = horizontal_layout.vertical_tab_strip_width == 0 &&
         views().vertical_tab_strip_region_view->GetViewByID(zan::kZanShellViewId);
     params.InsetHorizontal(no_rail ? 0 : inset_amount, true);
+    // (the left sidebar: Zan's right icon rail is replayed by window_padding_test)
+    const bool zan_on_right = false;
+    const bool zan_rail_below_toolbar = false;
+    int zan_deferred_content_inset = 0;
+    (void)zan_deferred_content_inset;
 ''' + tabbed_layout_snippet + r'''
     // Exact M159 SidePanel + shadow_box layout (lines 1152-1177):
     const bool side_panel_is_animating = (panel_mode != 0 && reveal > 0.0 && reveal < 1.0);
@@ -1129,9 +1146,12 @@ struct TabbedLayoutHarness {
 };
 
 int main() {
-  // 1) BrowserView post-layout floating-corner opacity + flyout radii (LTR & RTL):
+  // 1) BrowserView post-layout floating-corner opacity + flyout radii (LTR & RTL,
+  //    left sidebar and Zan's right icon rail):
+  for (bool on_right : {false, true})
   for (bool rtl : {false, true}) {
     base::i18n::g_rtl = rtl;
+    zan::g_on_right = on_right;
     BrowserViewHarness bv;
     bv.vts.bg.current = {12, 0};
     for (Corners next : std::array<Corners, 2>{{{12, 6}, {12, 12}}}) {
@@ -1179,6 +1199,8 @@ int main() {
     bv.RunFrame({12, 12}, false);
     assert(bv.vts.shell.sidebar.top == 0 && bv.vts.shell.sidebar.bottom == 0);
   }
+
+  zan::g_on_right = false;
 
   // 2) Full 256+ case BrowserViewTabbedLayoutImpl pre-intersection matrix:
   //    Win 150% DPI (overlap=1) + Win 100% DPI (overlap=0) + macOS (kRelayoutEveryFrame)
@@ -2611,6 +2633,8 @@ class VerticalTabStripRegionView {
   int keep_current_state_lock_count_ = 0;
   int resize_area_width_ = 5;
   int ZanDockedHandleWidth() const { return resize_area_width_; }
+  bool zan_on_right = false;
+  bool ZanSidebarOnRight() const { return zan_on_right; }
   StateController state;
   StateController* state_controller_ = &state;
   bool ShouldShowResizeArea() const { return true; }

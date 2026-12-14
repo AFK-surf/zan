@@ -41,6 +41,15 @@ void SetSidebarModeForBrowser(const BrowserWindowInterface* browser,
                               SidebarMode mode);
 SidebarMode SidebarModeForBrowser(const BrowserWindowInterface* browser);
 
+// The edge the host window lays its sidebar out on: the rail's chosen side
+// (`zan.sidebar_side`), left for the Arc sidebar and every other window.
+void SetSidebarSideForBrowser(const BrowserWindowInterface* browser,
+                              SidebarSide side);
+// The side chosen for the rail, kept while the Arc sidebar shows.
+SidebarSide ChosenSidebarSideForBrowser(const BrowserWindowInterface* browser);
+SidebarSide SidebarSideForBrowser(const BrowserWindowInterface* browser);
+bool IsSidebarOnRightForBrowser(const BrowserWindowInterface* browser);
+
 uint64_t RegisterShortcutHandler(const BrowserWindowInterface* browser,
                                  ShortcutHandler handler);
 void UnregisterShortcutHandler(const BrowserWindowInterface* browser,

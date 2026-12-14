@@ -130,6 +130,19 @@ int main() {
       ComputeCompactHeaderLogicalBounds(1280, 1, 32, CompactHeaderRect{}, false, true);
   check(rtl_hidden.x == 0 && rtl_hidden.width == 1280,
         "RTL collapsed sidebar produces full 1280 DIP header");
+  // Zan's right icon rail (60 DIP at the trailing edge, under the caption
+  // buttons): the header spans the whole window in LTR and RTL.
+  const CompactHeaderRect right_rail{1220, 0, 60, 800};
+  const CompactHeaderRect ltr_right =
+      ComputeCompactHeaderLogicalBounds(1280, 1, 32, right_rail, true, false, true);
+  check(ltr_right.x == 0 && ltr_right.width == 1280 && ltr_right.y == 1 && ltr_right.height == 32,
+        "Right rail keeps the full 1280 DIP header with the caption buttons in its corner");
+  const CompactHeaderRect rtl_right = ComputeCompactHeaderLogicalBounds(
+      1280, 1, 32, CompactHeaderRect{0, 0, 60, 800}, true, true, true);
+  check(rtl_right.x == 0 && rtl_right.width == 1280,
+        "RTL trailing rail keeps the full header too");
+  check(ComputeCompactHeaderLogicalBounds(1280, 1, 32, ltr_sidebar, true, false, false).x == 240,
+        "Left sidebar default is unchanged");
 
   // 5. Mirrored LTR & RTL Win11 Snap Layouts keep-open zone
   check(IsInWin11SnapLayoutsZone(true, true, cap_btns, 38, 1100, 120, false),

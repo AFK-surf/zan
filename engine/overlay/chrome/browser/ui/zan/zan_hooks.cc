@@ -48,6 +48,12 @@ std::map<const BrowserWindowInterface*, SidebarMode>& SidebarModeMap() {
   return *map;
 }
 
+std::map<const BrowserWindowInterface*, SidebarSide>& SidebarSideMap() {
+  static base::NoDestructor<std::map<const BrowserWindowInterface*, SidebarSide>>
+      map;
+  return *map;
+}
+
 std::map<const BrowserWindowInterface*, RegisteredShortcut>& ShortcutHandlerMap() {
   static base::NoDestructor<
       std::map<const BrowserWindowInterface*, RegisteredShortcut>>
@@ -231,12 +237,38 @@ SidebarMode SidebarModeForBrowser(const BrowserWindowInterface* browser) {
   return it != SidebarModeMap().end() ? it->second : SidebarMode::kArc;
 }
 
+void SetSidebarSideForBrowser(const BrowserWindowInterface* browser,
+                              SidebarSide side) {
+  if (!browser || browser->GetType() != BrowserWindowInterface::TYPE_NORMAL) {
+    return;
+  }
+  SidebarSideMap()[browser] = side;
+}
+
+SidebarSide ChosenSidebarSideForBrowser(const BrowserWindowInterface* browser) {
+  if (!browser || !IsShellEnabled()) {
+    return SidebarSide::kLeft;
+  }
+  auto it = SidebarSideMap().find(browser);
+  return it != SidebarSideMap().end() ? it->second : SidebarSide::kLeft;
+}
+
+SidebarSide SidebarSideForBrowser(const BrowserWindowInterface* browser) {
+  return EffectiveSidebarSide(SidebarModeForBrowser(browser),
+                              ChosenSidebarSideForBrowser(browser));
+}
+
+bool IsSidebarOnRightForBrowser(const BrowserWindowInterface* browser) {
+  return SidebarSideForBrowser(browser) == SidebarSide::kRight;
+}
+
 void ClearTopToolbarStateForBrowser(const BrowserWindowInterface* browser) {
   if (!browser) {
     return;
   }
   ToolbarHiddenMap().erase(browser);
   SidebarModeMap().erase(browser);
+  SidebarSideMap().erase(browser);
   MemberHostMap().erase(browser);
   for (auto it = MemberHostMap().begin(); it != MemberHostMap().end();) {
     if (it->second == browser) {
