@@ -6,6 +6,7 @@
 
 import "codec"
 import "collections"
+import "json"
 import "shell_ui"
 import "signals"
 import "ui"
@@ -1529,166 +1530,250 @@ pub fn favorite_chip_title(f : FavoriteItem) -> String {
   f.url
 }
 
-/// Encodes a single-string JSON object `{"<k>": "<v>"}` safely via `codec::Json`.
+/// Appends `"<key>":` to an object being written: `{` before its first key, `,` before each further one.
+fn jw_key(sb : StringBuilder, key : String) -> Unit {
+  sb.write_char(if sb.length() == 0 { '{' } else { ',' })
+  json::write_json_string(sb, key)
+  sb.write_char(':')
+}
+
+/// Closes the object written by `jw_key` calls and returns its text.
+fn jw_end(sb : StringBuilder) -> String {
+  sb.write_char('}')
+  sb.to_string()
+}
+
+/// Encodes a single-string JSON object `{"<k>": "<v>"}`.
 pub fn json_obj_str(key : String, v : String) -> String {
-  let m : collections::OrderedMap[String, codec::Json] = collections::OrderedMap::new()
-  m.set(key, codec::Json::string(v))
-  codec::Json::object(m).stringify()
+  let sb = StringBuilder()
+  jw_key(sb, key)
+  json::write(sb, v)
+  jw_end(sb)
 }
 
-/// Encodes a single-int JSON object `{"<k>": <n>}` safely via `codec::Json`.
+/// Encodes a single-int JSON object `{"<k>": <n>}`.
 pub fn json_obj_int(key : String, v : Int) -> String {
-  let m : collections::OrderedMap[String, codec::Json] = collections::OrderedMap::new()
-  m.set(key, codec::Json::number(v.to_double()))
-  codec::Json::object(m).stringify()
+  let sb = StringBuilder()
+  jw_key(sb, key)
+  json::write(sb, v)
+  jw_end(sb)
 }
 
-/// Encodes a single-bool JSON object `{"<k>": true|false}` safely via `codec::Json`.
+/// Encodes a single-bool JSON object `{"<k>": true|false}`.
 pub fn json_obj_bool(key : String, v : Bool) -> String {
-  let m : collections::OrderedMap[String, codec::Json] = collections::OrderedMap::new()
-  m.set(key, if v { codec::Json::True } else { codec::Json::False })
-  codec::Json::object(m).stringify()
+  let sb = StringBuilder()
+  jw_key(sb, key)
+  json::write(sb, v)
+  jw_end(sb)
+}
+
+/// `omniboxQuery`'s parameters.
+#derive(Json)
+#json(rename_all = "camelCase")
+struct OmniboxQueryParams {
+  query : String
+  seq : Int
+  new_tab : Bool
 }
 
 /// Encodes `{"query": ..., "seq": ..., "newTab": ...}` for `omniboxQuery`.
 pub fn json_obj_omnibox_query(query : String, seq : Int, is_new_tab : Bool) -> String {
-  let m : collections::OrderedMap[String, codec::Json] = collections::OrderedMap::new()
-  m.set("query", codec::Json::string(query))
-  m.set("seq", codec::Json::number(seq.to_double()))
-  m.set("newTab", if is_new_tab { codec::Json::True } else { codec::Json::False })
-  codec::Json::object(m).stringify()
+  json::to_string(OmniboxQueryParams::{ query, seq, new_tab: is_new_tab })
+}
+
+/// `triggerExtensionAction`'s parameters.
+#derive(Json)
+struct ExtensionTriggerParams {
+  id : String
+  x : Int
+  y : Int
+  w : Int
+  h : Int
 }
 
 /// Encodes `{"id": ..., "x": ..., "y": ..., "w": ..., "h": ...}` for `triggerExtensionAction`.
 pub fn json_obj_extension_trigger(id : String, x : Int, y : Int, w : Int, h : Int) -> String {
-  let m : collections::OrderedMap[String, codec::Json] = collections::OrderedMap::new()
-  m.set("id", codec::Json::string(id))
-  m.set("x", codec::Json::number(x.to_double()))
-  m.set("y", codec::Json::number(y.to_double()))
-  m.set("w", codec::Json::number(w.to_double()))
-  m.set("h", codec::Json::number(h.to_double()))
-  codec::Json::object(m).stringify()
+  json::to_string(ExtensionTriggerParams::{ id, x, y, w, h })
+}
+
+/// `setExtensionPinned`'s parameters.
+#derive(Json)
+struct ExtensionPinParams {
+  id : String
+  pinned : Bool
 }
 
 /// Encodes `{"id": ..., "pinned": ...}` for `setExtensionPinned`.
 pub fn json_obj_extension_pin(id : String, pinned : Bool) -> String {
-  let m : collections::OrderedMap[String, codec::Json] = collections::OrderedMap::new()
-  m.set("id", codec::Json::string(id))
-  m.set("pinned", if pinned { codec::Json::True } else { codec::Json::False })
-  codec::Json::object(m).stringify()
+  json::to_string(ExtensionPinParams::{ id, pinned })
+}
+
+/// `openCommandOverlay`'s parameters without an initial query.
+#derive(Json)
+struct OverlayParams {
+  intent : String
+  #json(rename = "scope")
+  ov_scope : String
 }
 
 /// Encodes `{"intent": ..., "scope": ...}` for `openCommandOverlay`.
 pub fn json_obj_overlay(intent : String, ov_scope : String) -> String {
-  let m : collections::OrderedMap[String, codec::Json] = collections::OrderedMap::new()
-  m.set("intent", codec::Json::string(intent))
-  m.set("scope", codec::Json::string(ov_scope))
-  codec::Json::object(m).stringify()
+  json::to_string(OverlayParams::{ intent, ov_scope })
 }
 
-/// Encodes `{"intent": ..., "scope": ..., "initialQuery": ...}` for `openCommandOverlay`.
+/// Encodes `{"intent": ..., "scope": ..., "initialQuery": ...}` for `openCommandOverlay` (`initialQuery` left out when "").
 pub fn json_obj_overlay_query(intent : String, ov_scope : String, initial_query : String) -> String {
-  let m : collections::OrderedMap[String, codec::Json] = collections::OrderedMap::new()
-  m.set("intent", codec::Json::string(intent))
-  m.set("scope", codec::Json::string(ov_scope))
+  let sb = StringBuilder()
+  jw_key(sb, "intent")
+  json::write(sb, intent)
+  jw_key(sb, "scope")
+  json::write(sb, ov_scope)
   if initial_query != "" {
-    m.set("initialQuery", codec::Json::string(initial_query))
+    jw_key(sb, "initialQuery")
+    json::write(sb, initial_query)
   }
-  codec::Json::object(m).stringify()
+  jw_end(sb)
+}
+
+/// `showProfileInWindow`'s parameters.
+#derive(Json)
+#json(rename_all = "camelCase")
+struct SpaceSwitchParams {
+  id : String
+  space_id : String
 }
 
 /// Encodes `{"id": profile_id, "spaceId": space_id}` for `showProfileInWindow`.
 pub fn json_obj_space_switch(profile_id : String, space_id : String) -> String {
-  let m : collections::OrderedMap[String, codec::Json] = collections::OrderedMap::new()
-  m.set("id", codec::Json::string(profile_id))
-  m.set("spaceId", codec::Json::string(space_id))
-  codec::Json::object(m).stringify()
+  json::to_string(SpaceSwitchParams::{ id: profile_id, space_id })
 }
 
 /// Encodes `{"id": <int>, "<k>": true|false}` for `setTabPinned` / `setTabMuted`.
 pub fn json_obj_int_bool(id : Int, key : String, v : Bool) -> String {
-  let m : collections::OrderedMap[String, codec::Json] = collections::OrderedMap::new()
-  m.set("id", codec::Json::number(id.to_double()))
-  m.set(key, if v { codec::Json::True } else { codec::Json::False })
-  codec::Json::object(m).stringify()
+  let sb = StringBuilder()
+  jw_key(sb, "id")
+  json::write(sb, id)
+  jw_key(sb, key)
+  json::write(sb, v)
+  jw_end(sb)
 }
 
 /// Encodes `{"id": "<str>", "<k>": true|false}` for `toggleFolderCollapsed`.
 pub fn json_obj_str_bool(id : String, key : String, v : Bool) -> String {
-  let m : collections::OrderedMap[String, codec::Json] = collections::OrderedMap::new()
-  m.set("id", codec::Json::string(id))
-  m.set(key, if v { codec::Json::True } else { codec::Json::False })
-  codec::Json::object(m).stringify()
+  let sb = StringBuilder()
+  jw_key(sb, "id")
+  json::write(sb, id)
+  jw_key(sb, key)
+  json::write(sb, v)
+  jw_end(sb)
 }
 
-/// Encodes `{"<k1>": "<v1>", "<k2>": "<v2>"}` for `addFavorite` / `createSpace`.
+/// Encodes `{"<k1>": "<v1>", "<k2>": "<v2>"}` for `createFolder` / `createSpace` / `copyText` and the like.
 pub fn json_obj_str2(k1 : String, v1 : String, k2 : String, v2 : String) -> String {
-  let m : collections::OrderedMap[String, codec::Json] = collections::OrderedMap::new()
-  m.set(k1, codec::Json::string(v1))
-  m.set(k2, codec::Json::string(v2))
-  codec::Json::object(m).stringify()
+  let sb = StringBuilder()
+  jw_key(sb, k1)
+  json::write(sb, v1)
+  jw_key(sb, k2)
+  json::write(sb, v2)
+  jw_end(sb)
 }
 
-/// Encodes `{"url": "<url>", "title": "<title>", "tabId": <id>}` for `addFavorite`.
+/// Encodes `{"url": "<url>", "title": "<title>", "tabId": <id>}` for `addFavorite` (`tabId` left out when <= 0).
 pub fn json_obj_add_favorite(url : String, title : String, tab_id : Int) -> String {
-  let m : collections::OrderedMap[String, codec::Json] = collections::OrderedMap::new()
-  m.set("url", codec::Json::string(url))
-  m.set("title", codec::Json::string(title))
+  let sb = StringBuilder()
+  jw_key(sb, "url")
+  json::write(sb, url)
+  jw_key(sb, "title")
+  json::write(sb, title)
   if tab_id > 0 {
-    m.set("tabId", codec::Json::number(tab_id.to_double()))
+    jw_key(sb, "tabId")
+    json::write(sb, tab_id)
   }
-  codec::Json::object(m).stringify()
+  jw_end(sb)
 }
 
-/// Encodes `{"id": <tab_id>, "folderId": "<folder_id>", "spaceId": "<space_id>"}` for `moveTabToFolder`.
+/// Encodes `{"id": <tab_id>, "folderId": "<folder_id>", "spaceId": "<space_id>"}` for `moveTabToFolder`
+/// (`spaceId` left out for "" and "default").
 pub fn json_obj_move_tab_to_folder(tab_id : Int, folder_id : String, space_id : String) -> String {
-  let m : collections::OrderedMap[String, codec::Json] = collections::OrderedMap::new()
-  m.set("id", codec::Json::number(tab_id.to_double()))
-  m.set("folderId", codec::Json::string(folder_id))
+  let sb = StringBuilder()
+  jw_key(sb, "id")
+  json::write(sb, tab_id)
+  jw_key(sb, "folderId")
+  json::write(sb, folder_id)
   if space_id != "" && space_id != "default" {
-    m.set("spaceId", codec::Json::string(space_id))
+    jw_key(sb, "spaceId")
+    json::write(sb, space_id)
   }
-  codec::Json::object(m).stringify()
+  jw_end(sb)
+}
+
+/// `moveTab`'s parameters to land before a tab.
+#derive(Json)
+#json(rename_all = "camelCase")
+struct MoveTabBeforeParams {
+  id : Int
+  before_id : Int
 }
 
 /// Encodes `{"id": <tab_id>, "beforeId": <before_id>}` for `moveTab`.
 pub fn json_obj_move_tab_before(tab_id : Int, before_id : Int) -> String {
-  let m : collections::OrderedMap[String, codec::Json] = collections::OrderedMap::new()
-  m.set("id", codec::Json::number(tab_id.to_double()))
-  m.set("beforeId", codec::Json::number(before_id.to_double()))
-  codec::Json::object(m).stringify()
+  json::to_string(MoveTabBeforeParams::{ id: tab_id, before_id })
+}
+
+/// `moveTab`'s parameters to land at an index.
+#derive(Json)
+#json(rename_all = "camelCase")
+struct MoveTabIndexParams {
+  id : Int
+  to_index : Int
 }
 
 /// Encodes `{"id": <tab_id>, "toIndex": <to_index>}` for `moveTab`.
 pub fn json_obj_move_tab_index(tab_id : Int, to_index : Int) -> String {
-  let m : collections::OrderedMap[String, codec::Json] = collections::OrderedMap::new()
-  m.set("id", codec::Json::number(tab_id.to_double()))
-  m.set("toIndex", codec::Json::number(to_index.to_double()))
-  codec::Json::object(m).stringify()
+  json::to_string(MoveTabIndexParams::{ id: tab_id, to_index })
+}
+
+/// `pairSplitTabs`' parameters.
+#derive(Json)
+#json(rename_all = "camelCase")
+struct PairSplitParams {
+  source_id : Int
+  target_id : Int
+  side : String
 }
 
 /// Encodes `{"sourceId", "targetId", "side": "left" | "right"}` for `pairSplitTabs`.
 pub fn json_obj_pair_split(source_id : Int, target_id : Int, side : String) -> String {
-  let m : collections::OrderedMap[String, codec::Json] = collections::OrderedMap::new()
-  m.set("sourceId", codec::Json::number(source_id.to_double()))
-  m.set("targetId", codec::Json::number(target_id.to_double()))
-  m.set("side", codec::Json::string(side))
-  codec::Json::object(m).stringify()
+  json::to_string(PairSplitParams::{ source_id, target_id, side })
 }
 
 /// Encodes `unsplitTab`: the tab leaves its Split View for before `before_id` or `to_index` (each left out when < 0),
 /// Pinned or not (`pinned`), and a folder (`folder_id`, "" for none; with the Space it is in).
 pub fn json_obj_unsplit_tab(tab_id : Int, before_id : Int, to_index : Int, pinned : Option[Bool], folder_id : Option[String], space_id : String) -> String {
-  let m : collections::OrderedMap[String, codec::Json] = collections::OrderedMap::new()
-  m.set("id", codec::Json::number(tab_id.to_double()))
-  if before_id >= 0 { m.set("beforeId", codec::Json::number(before_id.to_double())) }
-  if to_index >= 0 { m.set("toIndex", codec::Json::number(to_index.to_double())) }
-  if pinned is Some(p) { m.set("pinned", codec::Json::boolean(p)) }
-  if folder_id is Some(f) {
-    m.set("folderId", codec::Json::string(f))
-    if space_id != "" && space_id != "default" { m.set("spaceId", codec::Json::string(space_id)) }
+  let sb = StringBuilder()
+  jw_key(sb, "id")
+  json::write(sb, tab_id)
+  if before_id >= 0 {
+    jw_key(sb, "beforeId")
+    json::write(sb, before_id)
   }
-  codec::Json::object(m).stringify()
+  if to_index >= 0 {
+    jw_key(sb, "toIndex")
+    json::write(sb, to_index)
+  }
+  if pinned is Some(p) {
+    jw_key(sb, "pinned")
+    json::write(sb, p)
+  }
+  if folder_id is Some(f) {
+    jw_key(sb, "folderId")
+    json::write(sb, f)
+    if space_id != "" && space_id != "default" {
+      jw_key(sb, "spaceId")
+      json::write(sb, space_id)
+    }
+  }
+  jw_end(sb)
 }
 
 /// Process-shared user theme override ("system" | "light" | "dark") so opening a second

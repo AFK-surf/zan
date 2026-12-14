@@ -1,5 +1,5 @@
 import "codec"
-import "collections"
+import "json"
 import "lg"
 import "shell_ui"
 import "signals"
@@ -16,14 +16,18 @@ pub struct BatchTarget {
   ids : Array[Int]
 }
 
+///| A batch target on the wire: window, Profile, Space and the ids joined by commas.
+#derive(Json)
+struct BatchTargetWire {
+  w : String
+  p : String
+  s : String
+  ids : String
+}
+
 ///| The batch target of `ids` (the selection, in order) as the window stands now.
 fn batch_target_of(snap : SidebarSnapshot, ids : Array[String]) -> String {
-  let obj : collections::OrderedMap[String, codec::Json] = collections::OrderedMap::new()
-  obj.set("w", codec::Json::string(snap.window_id))
-  obj.set("p", codec::Json::string(snap.active_profile_id))
-  obj.set("s", codec::Json::string(zan_effective_space_id(snap)))
-  obj.set("ids", codec::Json::string(ids.join(",")))
-  codec::Json::object(obj).stringify()
+  json::to_string(BatchTargetWire::{ w: snap.window_id, p: snap.active_profile_id, s: zan_effective_space_id(snap), ids: ids.join(",") })
 }
 
 ///| A batch target read back; None when it is not one, or holds fewer than two distinct tab ids.
@@ -419,23 +423,26 @@ fn build_batch_menu_body(
 
 ///| A whole batch for a host that runs one (`batchTabs`): the op, every id as selected, and where it was selected.
 fn json_batch_tabs(op : String, bt : BatchTarget, folder : Option[String], to_space~ : Option[String] = None) -> String {
-  let obj : collections::OrderedMap[String, codec::Json] = collections::OrderedMap::new()
-  obj.set("op", codec::Json::string(op))
-  let ids : Array[codec::Json] = []
-  for id in bt.ids { ids.push(codec::Json::number(id.to_double())) }
-  obj.set("ids", codec::Json::array(ids))
-  obj.set("window", codec::Json::string(bt.window))
-  obj.set("profile", codec::Json::string(bt.profile))
-  obj.set("space", codec::Json::string(bt.space))
-  match folder {
-    Some(f) => obj.set("folderId", codec::Json::string(f))
-    None => ()
+  let sb = StringBuilder()
+  jw_key(sb, "op")
+  json::write(sb, op)
+  jw_key(sb, "ids")
+  json::write_array(sb, bt.ids)
+  jw_key(sb, "window")
+  json::write(sb, bt.window)
+  jw_key(sb, "profile")
+  json::write(sb, bt.profile)
+  jw_key(sb, "space")
+  json::write(sb, bt.space)
+  if folder is Some(f) {
+    jw_key(sb, "folderId")
+    json::write(sb, f)
   }
-  match to_space {
-    Some(sp) => obj.set("toSpace", codec::Json::string(sp))
-    None => ()
+  if to_space is Some(sp) {
+    jw_key(sb, "toSpace")
+    json::write(sb, sp)
   }
-  codec::Json::object(obj).stringify()
+  jw_end(sb)
 }
 
 ///| The other Spaces as rows of a menu (a short list that scrolls past five, as the folders'): pressing one hands its

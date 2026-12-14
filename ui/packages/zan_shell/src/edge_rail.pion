@@ -4,8 +4,6 @@
 // corner); a hairline, then `+` adds the page shown in the window. While a site's panel is open, the foot of the rail
 // carries that panel's Reload, Open in New Tab and Close, so the panel needs no chrome of its own.
 
-import "codec"
-import "collections"
 import "headless"
 import "lg"
 import "proto"
@@ -102,12 +100,7 @@ pub fn edge_rail_can_add(s : EdgeRailState, url : String) -> Bool {
   true
 }
 
-fn edge_rail_add_params(url : String, title : String) -> String {
-  let m : collections::OrderedMap[String, codec::Json] = collections::OrderedMap::new()
-  m.set("url", codec::Json::string(url))
-  m.set("title", codec::Json::string(title))
-  codec::Json::object(m).stringify()
-}
+fn edge_rail_add_params(url : String, title : String) -> String { json_obj_str2("url", url, "title", title) }
 
 fn edge_rail_add_current(store : SidebarStore) -> Unit {
   let url = store.active_url.get()
