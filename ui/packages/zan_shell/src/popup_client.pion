@@ -1,4 +1,4 @@
-import "codec"
+import "json"
 import "signals"
 import "shell_ui"
 import "ui"
@@ -42,19 +42,17 @@ fn PopupClient::new() -> PopupClient {
 
 ///| What the host says it can do: (popupV1, tabBatchV1, tabBatchV2, webviewSplitDragV1).
 fn sj_host_caps(j : SnapJson) -> (Bool, Bool, Bool, Bool) {
-  if !sj_eat(j, 123) { sj_skip_value(j, 0); return (false, false, false, false) }
-  let mut first = true
+  if !sj_begin_object(j) { return (false, false, false, false) }
   let mut popup = false
   let mut batch = false
   let mut batch2 = false
   let mut webview_split_drag = false
-  while sj_next_key(j, first) {
-    first = false
+  while sj_next_key(j) {
     if sj_key_eq(j, "popupV1") { popup = sj_read_bool(j, false) }
     else if sj_key_eq(j, "tabBatchV1") { batch = sj_read_bool(j, false) }
     else if sj_key_eq(j, "tabBatchV2") { batch2 = sj_read_bool(j, false) }
     else if sj_key_eq(j, "webviewSplitDragV1") { webview_split_drag = sj_read_bool(j, false) }
-    else { sj_skip_value(j, 0) }
+    else { sj_skip(j) }
   }
   (popup, batch, batch2, webview_split_drag)
 }
@@ -139,7 +137,11 @@ fn SidebarStore::popup_reply(self : SidebarStore, method : String, epoch : Int,
   }
   if method != "popupOpen" && method != "popupGeometry" { return }
   let gen = if method == "popupOpen" && ok {
-    match codec::parse_json(raw) { Ok(codec::Json::Number(n, _)) => n.to_int(); _ => 0 }
+    match json::parse(raw) {
+      Ok(json::JsonValue::JInt(n)) => jv_clamp_int(n)
+      Ok(json::JsonValue::JFloat(d)) => d.to_int()
+      _ => 0
+    }
   } else { 0 }
   guard self.popup.opening.v is Some(req) && req.id == popup_id(epoch) &&
       req.profile == self.active_profile_id.untracked() && self.context_menu_kind.untracked() == req.kind &&

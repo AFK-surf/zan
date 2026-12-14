@@ -1,4 +1,3 @@
-import "codec"
 import "json"
 
 #derive(Eq, Json)
@@ -85,22 +84,20 @@ fn sj_popup_rect(j : SnapJson) -> PopupRect {
   let mut y = 0
   let mut w = 0
   let mut h = 0
-  if sj_eat(j, 123) {
-    let mut first = true
-    while sj_next_key(j, first) {
-      first = false
+  if sj_begin_object(j) {
+    while sj_next_key(j) {
       if sj_key_eq(j, "x") { x = sj_read_int(j, 0) }
       else if sj_key_eq(j, "y") { y = sj_read_int(j, 0) }
       else if sj_key_eq(j, "w") { w = sj_read_int(j, 0) }
       else if sj_key_eq(j, "h") { h = sj_read_int(j, 0) }
-      else { sj_skip_value(j, 0) }
+      else { sj_skip(j) }
     }
-  } else { sj_skip_value(j, 0) }
+  }
   PopupRect::{ x, y, w, h }
 }
 
 fn sj_popup_menu(j : SnapJson) -> Option[PopupMenuState] {
-  if !sj_eat(j, 123) { sj_skip_value(j, 0); return None }
+  if !sj_begin_object(j) { return None }
   let mut window_id = ""
   let mut id = ""
   let mut generation = 0
@@ -109,9 +106,7 @@ fn sj_popup_menu(j : SnapJson) -> Option[PopupMenuState] {
   let mut anchor = PopupRect::{x:0, y:0, w:0, h:0}
   let mut area = anchor
   let mut bounds = anchor
-  let mut first = true
-  while sj_next_key(j, first) {
-    first = false
+  while sj_next_key(j) {
     if sj_key_eq(j, "windowId") { window_id = sj_read_str(j, "") }
     else if sj_key_eq(j, "popupId") { id = sj_read_str(j, "") }
     else if sj_key_eq(j, "generation") { generation = sj_read_int(j, 0) }
@@ -120,15 +115,15 @@ fn sj_popup_menu(j : SnapJson) -> Option[PopupMenuState] {
     else if sj_key_eq(j, "anchorLocalDip") { anchor = sj_popup_rect(j) }
     else if sj_key_eq(j, "workAreaLocalDip") { area = sj_popup_rect(j) }
     else if sj_key_eq(j, "boundsLocalDip") { bounds = sj_popup_rect(j) }
-    else { sj_skip_value(j, 0) }
+    else { sj_skip(j) }
   }
-  if window_id == "" || id == "" || generation <= 0 || area.w <= 0 || area.h <= 0 ||
+  if j.failed || window_id == "" || id == "" || generation <= 0 || area.w <= 0 || area.h <= 0 ||
       bounds.w <= 0 || bounds.h <= 0 || payload.length() > POPUP_PAYLOAD_BYTES { return None }
   if input_source != "keyboard" && input_source != "pointer" { return None }
-  match codec::parse_json(payload) {
-    Ok(codec::Json::Object(obj)) => {
-      let kind = json_str(obj, "kind", "")
-      let target = json_str(obj, "target", "")
+  match json::parse(payload) {
+    Ok(obj) if obj is json::JsonValue::JObj(_) => {
+      let kind = jv_str(obj, "kind", "")
+      let target = jv_str(obj, "target", "")
       // (an Essential's and a saved link's menus come from the Icon Rail, too narrow to hold them)
       if (kind != "folder" && kind != "tab" && kind != "tabs" && kind != "favorite" && kind != "fitem") || target == "" { return None }
       if kind == "tabs" && parse_batch_target(target) is None { return None }
@@ -178,22 +173,20 @@ pub struct PopupCloseReceipt {
 }
 
 fn sj_popup_close(j : SnapJson) -> Option[PopupCloseReceipt] {
-  if !sj_eat(j, 123) { sj_skip_value(j, 0); return None }
+  if !sj_begin_object(j) { return None }
   let mut id = ""
   let mut generation = 0
   let mut opener = ""
   let mut reason = ""
   let mut restore = false
-  let mut first = true
-  while sj_next_key(j, first) {
-    first = false
+  while sj_next_key(j) {
     if sj_key_eq(j, "popupId") { id = sj_read_str(j, "") }
     else if sj_key_eq(j, "generation") { generation = sj_read_int(j, 0) }
     else if sj_key_eq(j, "openerToken") { opener = sj_read_str(j, "") }
     else if sj_key_eq(j, "reason") { reason = sj_read_str(j, "") }
     else if sj_key_eq(j, "restoreFocus") { restore = sj_read_bool(j, false) }
-    else { sj_skip_value(j, 0) }
+    else { sj_skip(j) }
   }
-  if id == "" || generation <= 0 || opener == "" { return None }
+  if j.failed || id == "" || generation <= 0 || opener == "" { return None }
   Some(PopupCloseReceipt::{ id, generation, opener, failed:reason == "failed", restore:restore && reason == "escape" })
 }

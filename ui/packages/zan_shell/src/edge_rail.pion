@@ -41,20 +41,16 @@ pub fn EdgeRailState::empty() -> EdgeRailState {
 
 fn sj_parse_edge_rail_apps(j : SnapJson) -> Array[EdgeRailApp] {
   let out : Array[EdgeRailApp] = []
-  if !sj_eat(j, 91) { sj_skip_value(j, 0); return out }
-  let mut af = true
-  while sj_next_elem(j, af) {
-    af = false
-    if !sj_eat(j, 123) { sj_skip_value(j, 0); continue }
+  if !sj_begin_array(j) { return out }
+  while sj_next_elem(j) {
+    if !sj_begin_object(j) { continue }
     let mut a = EdgeRailApp::{ id: "", url: "", title: "", unread: false }
-    let mut of = true
-    while sj_next_key(j, of) {
-      of = false
+    while sj_next_key(j) {
       if sj_key_eq(j, "id") { a = EdgeRailApp::{ ..a, id: sj_read_str(j, "") } }
       else if sj_key_eq(j, "url") { a = EdgeRailApp::{ ..a, url: sj_read_str(j, "") } }
       else if sj_key_eq(j, "title") { a = EdgeRailApp::{ ..a, title: sj_read_str(j, "") } }
       else if sj_key_eq(j, "unread") { a = EdgeRailApp::{ ..a, unread: sj_read_bool(j, false) } }
-      else { sj_skip_value(j, 0) }
+      else { sj_skip(j) }
     }
     if a.id != "" && out.length() < EDGE_RAIL_MAX_APPS { out.push(a) }
   }
@@ -62,16 +58,14 @@ fn sj_parse_edge_rail_apps(j : SnapJson) -> Array[EdgeRailApp] {
 }
 
 fn sj_parse_edge_rail(j : SnapJson) -> EdgeRailState {
-  if !sj_eat(j, 123) { sj_skip_value(j, 0); return EdgeRailState::empty() }
+  if !sj_begin_object(j) { return EdgeRailState::empty() }
   let mut s = EdgeRailState::empty()
-  let mut first = true
-  while sj_next_key(j, first) {
-    first = false
+  while sj_next_key(j) {
     if sj_key_eq(j, "enabled") { s = EdgeRailState::{ ..s, enabled: sj_read_bool(j, false) } }
     else if sj_key_eq(j, "activeAppId") { s = EdgeRailState::{ ..s, active_app_id: sj_read_str(j, "") } }
     else if sj_key_eq(j, "panelOpen") { s = EdgeRailState::{ ..s, panel_open: sj_read_bool(j, false) } }
     else if sj_key_eq(j, "apps") { s = EdgeRailState::{ ..s, apps: sj_parse_edge_rail_apps(j) } }
-    else { sj_skip_value(j, 0) }
+    else { sj_skip(j) }
   }
   s
 }
