@@ -52,7 +52,6 @@
 #include "chrome/browser/ui/views/frame/browser_view.h"
 #include "chrome/browser/ui/zan/zan_boost_manager.h"
 #include "chrome/browser/ui/zan/zan_download_observer.h"
-#include "chrome/browser/ui/zan/zan_drag_overlay_widget.h"
 #include "chrome/browser/ui/zan/zan_edge_sidebar_controller.h"
 #include "chrome/browser/ui/zan/zan_hooks.h"
 #include "chrome/browser/ui/zan/zan_extension_actions.h"
@@ -605,7 +604,6 @@ ZanInvarSidebar::ZanInvarSidebar(
 
 ZanInvarSidebar::~ZanInvarSidebar() {
   CancelActiveTabDrag(/*immediate=*/true);
-  drag_overlay_ = nullptr;
   if (browser_) {
     LiveSidebarsByHost().erase(browser_);
     NotifyOtherSidebarsWindowListChanged(/*profile=*/nullptr,
@@ -1429,7 +1427,6 @@ bool ZanInvarSidebar::Init() {
   surface_id_ = attach_sidebar();
   while (surface_id_ <= 0 &&
          (ZanOverlayWidget::ReclaimOneHiddenOverlay() ||
-          ZanDragOverlayWidget::ReclaimOneHidden() ||
           ZanToastWidget::ReclaimOneToast())) {
     surface_id_ = attach_sidebar();
   }
@@ -3058,14 +3055,17 @@ void ZanInvarSidebar::HandleInvokeJson(uint64_t req_id,
                             base::Value("profile_load_failed"));
                 return;
               }
+              self->CancelActiveTabDrag(/*immediate=*/true);
               ZanWindowGroup* group =
                   ZanWindowGroupManager::GetInstance()->GetOrCreateGroup(
                       self->browser_);
               const bool ok = group && group->ShowProfile(loaded, url);
               if (ok && !requested_space_id.empty()) {
-                if (self->active_space_id_ != requested_space_id &&
-                    self->shell_view_) {
-                  self->shell_view_->DismissActionToast();
+                if (self->active_space_id_ != requested_space_id) {
+                  self->CancelActiveTabDrag(/*immediate=*/true);
+                  if (self->shell_view_) {
+                    self->shell_view_->DismissActionToast();
+                  }
                 }
                 self->active_space_id_ = requested_space_id;
               }
@@ -5368,7 +5368,7 @@ base::DictValue ZanInvarSidebar::BuildSnapshot() const {
   // (batchTabs ops `space` and `split`)
   caps.Set("tabBatchV2", true);
   caps.Set("tabTearOffV1", true);
-  // webviewSplitDragV1 is advertised once PR-2 lands the drag_overlay Pion UI.
+  caps.Set("webviewSplitDragV1", true);
   snap.Set("hostCaps", std::move(caps));
   snap.Set("windowId", window_id_);
   snap.Set("otherWindows", BuildOtherWindowsList());
@@ -6296,114 +6296,70 @@ BrowserWindowInterface* FindBrowserForProfileOnHost(BrowserWindowInterface* host
 bool IsBrowserClosing(BrowserWindowInterface* b);
 std::vector<zan::TabTearOffStripTab> BuildStripTabsForTearOff(TabStripModel* model);
 
-constexpr size_t kMaxDragOverlayUrlLen = 256;
-
 zan::WebViewDragRect ToWebViewDragRect(const gfx::Rect& r) {
   return {static_cast<double>(r.x()), static_cast<double>(r.y()),
           static_cast<double>(r.width()), static_cast<double>(r.height())};
 }
 }  // namespace
 
-void ZanInvarSidebar::SetDragOverlay(ZanDragOverlayWidget* drag_overlay) {
-  if (drag_overlay_ && drag_overlay_ != drag_overlay) {
-    drag_overlay_->SetOnExternalHideCallback(base::RepeatingClosure());
-    CancelActiveTabDrag(/*immediate=*/true);
-  }
-  drag_overlay_ = drag_overlay;
-  if (drag_overlay_) {
-    drag_overlay_->SetOnExternalHideCallback(base::BindRepeating(
-        &ZanInvarSidebar::OnDragOverlayExternalHide, weak_factory_.GetWeakPtr()));
-  }
-}
-
-void ZanInvarSidebar::OnDragOverlayExternalHide() {
-  active_drag_state_.active = false;
-  active_drag_state_.tab_id = -1;
-  active_drag_state_.last_zone = zan::WebViewDragZone::kSidebar;
-  active_drag_state_.target_window_id.clear();
-  active_drag_state_.target_window_title.clear();
-  ++drag_overlay_post_seq_;
-}
-
-void ZanInvarSidebar::PostDragOverlayUpdate(base::DictValue payload,
-                                            uint64_t drag_session_seq) {
-  const uint64_t post_seq = ++drag_overlay_post_seq_;
+void ZanInvarSidebar::PostSplitDropTargetUpdate(
+    std::optional<zan::SplitDropTargetSide> side,
+    bool suppress_animation) {
+  const uint64_t post_seq = ++split_drop_target_post_seq_;
   base::SequencedTaskRunner::GetCurrentDefault()->PostTask(
       FROM_HERE,
-      base::BindOnce(&ZanInvarSidebar::ApplyPostedDragOverlayUpdate,
-                     weak_factory_.GetWeakPtr(), post_seq, drag_session_seq,
-                     std::move(payload)));
+      base::BindOnce(&ZanInvarSidebar::ApplyPostedSplitDropTargetUpdate,
+                     weak_factory_.GetWeakPtr(), post_seq, side,
+                     suppress_animation));
 }
 
-void ZanInvarSidebar::PostDragOverlayFinishAndHide(base::DictValue inactive_payload) {
-  const uint64_t post_seq = ++drag_overlay_post_seq_;
-  base::SequencedTaskRunner::GetCurrentDefault()->PostTask(
-      FROM_HERE,
-      base::BindOnce(&ZanInvarSidebar::ApplyPostedDragOverlayFinish,
-                     weak_factory_.GetWeakPtr(), post_seq,
-                     std::move(inactive_payload)));
-}
-
-void ZanInvarSidebar::PostDragOverlayHideImmediately() {
-  const uint64_t post_seq = ++drag_overlay_post_seq_;
-  base::SequencedTaskRunner::GetCurrentDefault()->PostTask(
-      FROM_HERE,
-      base::BindOnce(&ZanInvarSidebar::ApplyPostedDragOverlayHide,
-                     weak_factory_.GetWeakPtr(), post_seq));
-}
-
-void ZanInvarSidebar::ApplyPostedDragOverlayUpdate(uint64_t post_seq,
-                                                   uint64_t drag_session_seq,
-                                                   base::DictValue payload) {
-  if (post_seq != drag_overlay_post_seq_ || !drag_overlay_ ||
-      !active_drag_state_.active) {
+void ZanInvarSidebar::ApplyPostedSplitDropTargetUpdate(
+    uint64_t post_seq,
+    std::optional<zan::SplitDropTargetSide> side,
+    bool suppress_animation) {
+  if (post_seq != split_drop_target_post_seq_) return;
+  if (side.has_value()) {
+    if (!active_drag_state_.active) return;
+    const BrowserWindowInterface* target = GetActiveBrowser();
+    if (active_drag_state_.drop_target_browser &&
+        active_drag_state_.drop_target_browser != target) {
+      zan::UpdateMultiContentsDropTarget(
+          active_drag_state_.drop_target_browser, std::nullopt,
+          /*suppress_animation=*/true);
+    }
+    active_drag_state_.drop_target_browser = target;
+    zan::UpdateMultiContentsDropTarget(target, side, suppress_animation);
     return;
   }
-  BrowserView* host_bv = browser_ ? BrowserView::GetBrowserViewForBrowser(browser_) : nullptr;
-  views::Widget* host_w = host_view_ ? host_view_->GetWidget() : nullptr;
-  views::Widget* browser_widget =
-      host_w ? host_w->GetTopLevelWidget() : (host_bv ? host_bv->GetWidget() : nullptr);
-  if (!browser_widget) return;
-  drag_overlay_->Update(browser_widget, std::move(payload), drag_session_seq);
-}
-
-void ZanInvarSidebar::ApplyPostedDragOverlayFinish(uint64_t post_seq,
-                                                   base::DictValue inactive_payload) {
-  if (post_seq != drag_overlay_post_seq_ || !drag_overlay_) return;
-  drag_overlay_->FinishAndHide(std::move(inactive_payload));
-}
-
-void ZanInvarSidebar::ApplyPostedDragOverlayHide(uint64_t post_seq) {
-  if (post_seq != drag_overlay_post_seq_ || !drag_overlay_) return;
-  drag_overlay_->HideImmediately();
+  const BrowserWindowInterface* target =
+      active_drag_state_.drop_target_browser
+          ? active_drag_state_.drop_target_browser
+          : GetActiveBrowser();
+  active_drag_state_.drop_target_browser = nullptr;
+  zan::UpdateMultiContentsDropTarget(target, std::nullopt, suppress_animation);
 }
 
 void ZanInvarSidebar::CancelActiveTabDrag(bool immediate, bool async_hide) {
   const bool was_active = active_drag_state_.active;
+  const BrowserWindowInterface* shown_browser =
+      active_drag_state_.drop_target_browser
+          ? active_drag_state_.drop_target_browser
+          : GetActiveBrowser();
   active_drag_state_.active = false;
   active_drag_state_.tab_id = -1;
   active_drag_state_.last_zone = zan::WebViewDragZone::kSidebar;
   active_drag_state_.target_window_id.clear();
   active_drag_state_.target_window_title.clear();
   ++active_drag_state_.seq;
-  ++drag_overlay_post_seq_;
-  if (!drag_overlay_) return;
-  if (immediate || !was_active) {
-    if (async_hide) {
-      PostDragOverlayHideImmediately();
-    } else {
-      drag_overlay_->HideImmediately();
-    }
-    return;
-  }
-  base::DictValue inactive;
-  inactive.Set("active", false);
-  inactive.Set("zone", "cancel");
-  inactive.Set("seq", static_cast<double>(active_drag_state_.seq));
+  ++split_drop_target_post_seq_;
+  const bool suppress_anim = immediate || !was_active;
   if (async_hide) {
-    PostDragOverlayFinishAndHide(std::move(inactive));
+    active_drag_state_.drop_target_browser = shown_browser;
+    PostSplitDropTargetUpdate(std::nullopt, suppress_anim);
   } else {
-    drag_overlay_->FinishAndHide(std::move(inactive));
+    active_drag_state_.drop_target_browser = nullptr;
+    zan::UpdateMultiContentsDropTarget(shown_browser, std::nullopt,
+                                       suppress_anim);
   }
 }
 
@@ -6510,12 +6466,10 @@ void ZanInvarSidebar::HandleTabDragUpdate(TabStripModel* model,
 
   const std::string pid = GetActiveProfileId();
   int active_tab_id = -1;
-  std::string active_title;
   if (model) {
     if (content::WebContents* awc = model->GetActiveWebContents();
         awc && !IsEmptyPlaceholderTab(awc)) {
       active_tab_id = sessions::SessionTabHelper::IdForTab(awc).id();
-      active_title = base::UTF16ToUTF8(awc->GetTitle());
     }
   }
 
@@ -6544,7 +6498,10 @@ void ZanInvarSidebar::HandleTabDragUpdate(TabStripModel* model,
   const std::string zone_str(zan::WebViewDragZoneToString(zone_res.zone));
 
   if (phase == "drop") {
-    CancelActiveTabDrag(/*immediate=*/true, /*async_hide=*/true);
+    // Synchronously hide drop_target_view_ before HandlePairSplitTabs opens the
+    // real Split View so they never coexist for a frame (pure Views Hide(true),
+    // no Invar C-ABI re-entrancy).
+    CancelActiveTabDrag(/*immediate=*/true, /*async_hide=*/false);
     const zan::WebViewDragDropAction drop = zan::PlanWebViewDragDropAction(
         zone_res.zone, tab_id, active_tab_id, zone_res.target_window_id);
     if (drop.kind == zan::WebViewDragDropActionKind::kPairLeft ||
@@ -6583,56 +6540,13 @@ void ZanInvarSidebar::HandleTabDragUpdate(TabStripModel* model,
   active_drag_state_.target_window_title = zone_res.target_window_title;
   ++active_drag_state_.seq;
 
-  if (drag_overlay_) {
-    if (zan::ShouldShowDragOverlay(zone_res.zone, /*active=*/true) && browser_widget) {
-      std::string title = params.FindString("title") ? *params.FindString("title") : "";
-      std::string url = params.FindString("url") ? *params.FindString("url") : "";
-      std::string favicon_key =
-          params.FindString("faviconKey") ? *params.FindString("faviconKey") : "";
-      if ((title.empty() || url.empty()) && source_state.exists && model &&
-          source_state.index >= 0 && source_state.index < model->count()) {
-        if (content::WebContents* wc = model->GetWebContentsAt(source_state.index)) {
-          if (title.empty()) title = base::UTF16ToUTF8(wc->GetTitle());
-          if (url.empty()) url = wc->GetVisibleURL().spec();
-        }
-      }
-      if (url.size() > kMaxDragOverlayUrlLen) url.resize(kMaxDragOverlayUrlLen);
-      bool dark_mode = false;
-      if (host_bv && host_bv->GetColorProvider()) {
-        const SkColor bg = host_bv->GetColorProvider()->GetColor(ui::kColorDialogBackground);
-        dark_mode = (static_cast<int>(SkColorGetR(bg)) * 299 +
-                     static_cast<int>(SkColorGetG(bg)) * 587 +
-                     static_cast<int>(SkColorGetB(bg)) * 114) < 128000;
-      }
-      const int accent_rgb =
-          GetFrameColorForBrowser(browser_).has_value()
-              ? static_cast<int>(*GetFrameColorForBrowser(browser_) & 0x00FFFFFFu)
-              : 0;
-      base::DictValue webview_local;
-      webview_local.Set("x", webview_rect.x() - client_rect.x());
-      webview_local.Set("y", webview_rect.y() - client_rect.y());
-      webview_local.Set("w", webview_rect.width());
-      webview_local.Set("h", webview_rect.height());
-      base::DictValue payload;
-      payload.Set("active", true); payload.Set("tabId", tab_id);
-      payload.Set("title", title); payload.Set("url", url);
-      payload.Set("faviconKey", favicon_key); payload.Set("iconScope", GetFaviconScopeKey());
-      payload.Set("activeTitle", active_title); payload.Set("zone", zone_str);
-      payload.Set("targetWindowId", zone_res.target_window_id);
-      payload.Set("targetWindowTitle", zone_res.target_window_title);
-      payload.Set("canSplit", can_split); payload.Set("canDetach", can_detach);
-      payload.Set("cursorX", cursor_screen.x - static_cast<double>(client_rect.x()));
-      payload.Set("cursorY", cursor_screen.y - static_cast<double>(client_rect.y()));
-      payload.Set("webviewRect", std::move(webview_local));
-      payload.Set("accentRgb", accent_rgb); payload.Set("darkMode", dark_mode);
-      payload.Set("seq", static_cast<double>(active_drag_state_.seq));
-      PostDragOverlayUpdate(std::move(payload), active_drag_state_.drag_session_seq);
-    } else {
-      base::DictValue inactive;
-      inactive.Set("active", false); inactive.Set("zone", zone_str);
-      inactive.Set("seq", static_cast<double>(active_drag_state_.seq));
-      PostDragOverlayFinishAndHide(std::move(inactive));
-    }
+  if (zan::ShouldShowNativeDropTarget(zone_res.zone, /*active=*/true)) {
+    const auto side = (zone_res.zone == zan::WebViewDragZone::kWebViewLeft)
+                          ? zan::SplitDropTargetSide::kLeft
+                          : zan::SplitDropTargetSide::kRight;
+    PostSplitDropTargetUpdate(side, /*suppress_animation=*/false);
+  } else {
+    PostSplitDropTargetUpdate(std::nullopt, /*suppress_animation=*/false);
   }
 
   base::DictValue res;

@@ -36,7 +36,6 @@ namespace zan {
 bool IsHostShowingMember(BrowserWindowInterface* host);
 
 class HeartbeatWindow;
-class ZanDragOverlayWidget;
 class ZanInvarSidebar;
 class ZanOverlayWidget;
 class ZanPeekWidget;
@@ -66,7 +65,6 @@ class ZanShellView : public views::View {
                           const std::string& scope,
                           const std::string& initial_query = std::string());
   ZanOverlayWidget* overlay() const { return overlay_.get(); }
-  ZanDragOverlayWidget* drag_overlay() const { return drag_overlay_.get(); }
   bool ShowToast(const std::string& message);
   bool ShowActionToast(const std::string& message,
                        const std::string& action_kind,
@@ -148,7 +146,6 @@ class ZanShellView : public views::View {
   // so it is torn down before `~View()` deletes children.
   std::unique_ptr<ZanPeekWidget> peek_;
   std::unique_ptr<ZanOverlayWidget> overlay_;
-  std::unique_ptr<ZanDragOverlayWidget> drag_overlay_;
   std::unique_ptr<ZanToastWidget> toast_;
   raw_ptr<views::NativeViewHost> invar_host_ = nullptr;
 #if BUILDFLAG(IS_WIN)

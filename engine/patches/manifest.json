@@ -45,6 +45,8 @@
     "chrome/app/chrome_exe_main_mac.c",
     "chrome/browser/extensions/api/messaging/launch_context_posix.cc",
     "tools/grit/grit/node/message.py",
+    "chrome/browser/ui/views/frame/multi_contents_drop_target_view.cc",
+    "chrome/browser/ui/views/frame/multi_contents_drop_target_view.h",
     "chrome/browser/ui/views/frame/multi_contents_view.cc",
     "chrome/browser/ui/views/frame/layout/browser_view_tabbed_layout_impl.cc",
     "chrome/app/chrome_main_delegate.cc",

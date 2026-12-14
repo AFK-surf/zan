@@ -232,6 +232,8 @@ pub struct SidebarSnapshot {
   pub tab_batch_capable : Bool
   ///| The host's batches also move tabs to another Space and put two side by side (`space`, `split`: tabBatchV2).
   pub tab_batch_v2 : Bool
+  ///| The host supports dragging a sidebar tab out over the WebView / other windows (`tabDragUpdate`: webviewSplitDragV1).
+  pub webview_split_drag_capable : Bool
   pub popup_surface : Option[PopupMenuState]
   pub popup_closed : Option[PopupCloseReceipt]
   pub window_id : String
@@ -282,7 +284,7 @@ pub struct SidebarSnapshot {
 
 pub fn SidebarSnapshot::empty() -> SidebarSnapshot {
   SidebarSnapshot::{
-    popup_capable:false, tab_batch_capable:false, tab_batch_v2:false, popup_surface:None, popup_closed:None,
+    popup_capable:false, tab_batch_capable:false, tab_batch_v2:false, webview_split_drag_capable:false, popup_surface:None, popup_closed:None,
     window_id: "",
     active_profile_id: "",
     active_space_id: "",
@@ -1316,6 +1318,7 @@ pub fn parse_snapshot_packet(raw : String) -> SnapshotPacket {
   let mut popup_capable = false
   let mut tab_batch_capable = false
   let mut tab_batch_v2 = false
+  let mut webview_split_drag_capable = false
   let mut popup_closed = None
   let mut popup_surface = None
   let mut is_ov_only = false
@@ -1404,7 +1407,7 @@ pub fn parse_snapshot_packet(raw : String) -> SnapshotPacket {
       overlay = ov
       popup_surface = menu
     }
-    else if sj_key_eq(j, "hostCaps") { let (p, b, b2) = sj_host_caps(j); popup_capable = p; tab_batch_capable = b; tab_batch_v2 = b2 }
+    else if sj_key_eq(j, "hostCaps") { let (p, b, b2, wsd) = sj_host_caps(j); popup_capable = p; tab_batch_capable = b; tab_batch_v2 = b2; webview_split_drag_capable = wsd }
     else if sj_key_eq(j, "popupClosed") { popup_closed = sj_popup_close(j) }
     else if sj_key_eq(j, "omnibox") {
       omnibox_seq = 0
@@ -1458,7 +1461,7 @@ pub fn parse_snapshot_packet(raw : String) -> SnapshotPacket {
     }
   }
   SnapshotPacket::FullSnapshot(SidebarSnapshot::{
-    popup_capable, tab_batch_capable, tab_batch_v2, popup_surface, popup_closed,
+    popup_capable, tab_batch_capable, tab_batch_v2, webview_split_drag_capable, popup_surface, popup_closed,
     window_id, active_profile_id, active_space_id, is_off_the_record, favicon_scope,
     dark_mode, has_dark_mode, active_tab_id, active_url, active_security_level,
     active_site_permissions, active_pwa_state, active_pwa_name, can_go_back, can_go_forward,
@@ -1785,6 +1788,9 @@ pub struct SidebarStore {
   ///| the call that change was drawn ahead of (-1 none), and whether the call being made now is it (`track_invoke`)
   split_ahead_req : signals::Ref[Int64]
   split_ahead_calling : signals::Ref[Bool]
+  ///| Last `zone` returned by host `tabDragUpdate` reply (e.g. "webview_left", "cancel").
+  pub external_drag_zone : signals::Ref[String]
+  pub external_drag_epoch : signals::Ref[Int]
   pub tab_count : signals::Signal[Int]
   pub pinned_ids : signals::Signal[Array[Int]]
   pub unpinned_ids : signals::Signal[Array[Int]]
@@ -1929,6 +1935,8 @@ pub fn SidebarStore::new(
     split_ahead_on: signals::ref_new(false),
     split_ahead_req: signals::ref_new(-1L),
     split_ahead_calling: signals::ref_new(false),
+    external_drag_zone: signals::ref_new(""),
+    external_drag_epoch: signals::ref_new(0),
     tab_count: signals::signal(0),
     pinned_ids: signals::signal([]),
     unpinned_ids: signals::signal([]),
@@ -2089,7 +2097,7 @@ pub fn SidebarStore::folder_tabs_signal(self : SidebarStore, fid : String) -> si
 }
 
 pub fn SidebarStore::track_invoke(self : SidebarStore, req_id : Int64, method : String) -> Unit {
-  let sp_epoch = if method == "createSpace" && self.new_space_in_flight.v { self.new_space_epoch.v } else if method == "popupClose" && self.popup.closing.v is Some(old) { old.epoch } else if method.starts_with("popup") { self.popup.epoch.v } else { 0 }
+  let sp_epoch = if method == "createSpace" && self.new_space_in_flight.v { self.new_space_epoch.v } else if method == "popupClose" && self.popup.closing.v is Some(old) { old.epoch } else if method.starts_with("popup") { self.popup.epoch.v } else if method == "tabDragUpdate" { self.external_drag_epoch.v } else { 0 }
   self.pending_invokes[req_id] = (method, self.active_profile_id.get(), self.last_overlay_seq.v, sp_epoch)
   if self.split_ahead_calling.v {
     self.split_ahead_req.v = req_id
@@ -2180,6 +2188,19 @@ pub fn SidebarStore::handle_invoke_reply(
   }
   // (the capsule told as the sidebar lays out: no notice of its own, cleared or set, nor one from a host before it)
   if method == "setAddressAnchor" {
+    return
+  }
+  if method == "tabDragUpdate" {
+    if ok && origin_space_epoch == self.external_drag_epoch.v {
+      match codec::parse_json(payload_json) {
+        Ok(codec::Json::Object(obj)) =>
+          match obj.get("zone") {
+            Some(codec::Json::String(z)) => self.external_drag_zone.v = z
+            _ => ()
+          }
+        _ => ()
+      }
+    }
     return
   }
   // (a host from before Boosts: the panel keeps what it changed, and says nothing of a call the host cannot take)

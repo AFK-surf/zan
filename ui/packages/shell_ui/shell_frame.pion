@@ -368,6 +368,16 @@ struct TabDrag {
   ///| Whether Pinned and the folders are folded away, as the list last told it (kept as data: a closure here would hold
   ///| the sidebar it reads in a cycle with itself)
   folded : signals::Ref[Bool]
+  ///| Whether the host advertises `webviewSplitDragV1` (external WebView split / tear-off drag).
+  external_enabled : () -> Bool
+  ///| Whether the host's last `tabDragUpdate` reply zone will commit a split/window-move/detach on drop.
+  external_commits : () -> Bool
+  ///| True while the current drag has crossed outside the sidebar bounds and notified the host.
+  ext_active : signals::Ref[Bool]
+  ///| Last `cause_at()` timestamp (ms) at which a throttled external `"move"` was emitted.
+  ext_last_ms : signals::Ref[Double]
+  ///| Tab id currently reported to the host during external drag (for clean `"cancel"` on teardown/Space switch).
+  ext_tab_id : signals::Ref[String]
 }
 
 let sidebar_rows : ui::Context[TabDrag] = ui::Context::new(fn() { TabDrag::new(0.0) })
@@ -474,6 +484,9 @@ pub fn shell_tab_rows_settle(f : () -> Unit) -> Unit {
   }
 }
 
+///| Throttle interval (ms) for external host `tabDragUpdate("move")` calls once the pointer leaves the sidebar.
+let TAB_DRAG_EXT_THROTTLE_MS : Double = 8.0
+
 ///| How far a press moves before it drags the tab (pt).
 let TAB_DRAG_SLOP : Double = 4.0 // SP_4
 
@@ -494,7 +507,11 @@ fn tab_drop_on_tab(c : String) -> Bool {
 ///| The share of a row's height at its top and at its foot that still drops between rows; between them it pairs.
 let TAB_DROP_EDGE : Double = 0.3
 
-fn TabDrag::new(edge : Double) -> TabDrag {
+fn TabDrag::new(
+  edge : Double,
+  external_enabled~ : () -> Bool = fn() { false },
+  external_commits~ : () -> Bool = fn() { false },
+) -> TabDrag {
   TabDrag::{
     id: signals::signal(""),
     held_keyed: signals::keyed(),
@@ -530,6 +547,11 @@ fn TabDrag::new(edge : Double) -> TabDrag {
     ghost_free: view::ref_new(false),
     landing: signals::signal(""),
     folded: view::ref_new(false),
+    external_enabled,
+    external_commits,
+    ext_active: view::ref_new(false),
+    ext_last_ms: view::ref_new(-1000.0),
+    ext_tab_id: view::ref_new(""),
   }
 }
 
@@ -1172,7 +1194,40 @@ fn shell_bring_row_into_sight(row : view::View, sc : view::Scroll, vp : view::Vi
   }
 }
 
-fn tab_drag_move(dr : TabDrag, model : ShellModel, wx : Double, wy : Double) -> Unit {
+fn tab_drag_outside_sidebar(dr : TabDrag, wx : Double, wy : Double) -> Bool {
+  match dr.sb_box.v {
+    Some(sb) => {
+      let ww = sb.window_w()
+      let wh = sb.window_h()
+      ww > 0.0 && wh > 0.0 && (wx < 0.0 || wx >= ww || wy < 0.0 || wy >= wh)
+    }
+    None => false
+  }
+}
+
+fn tab_drag_now_ms(dr : TabDrag) -> Double {
+  match dr.sb_box.v {
+    Some(sb) => sb.cause_at()
+    None => 0.0
+  }
+}
+
+///| Whether an external drag-out `"move"` should be emitted now (first exit, or >= 8ms since last emit, or clock reset).
+pub fn shell_tab_drag_ext_should_send(active : Bool, now_ms : Double, last_ms : Double) -> Bool {
+  !active || now_ms - last_ms >= TAB_DRAG_EXT_THROTTLE_MS || now_ms < last_ms
+}
+
+fn tab_drag_ext_cancel(dr : TabDrag, emit : (ShellIntent) -> Unit) -> Unit {
+  if dr.ext_active.v {
+    let tid = dr.ext_tab_id.v
+    dr.ext_active.v = false
+    dr.ext_tab_id.v = ""
+    dr.ext_last_ms.v = -1000.0
+    emit(ShellIntent::TabDragExternal(tid, "cancel"))
+  }
+}
+
+fn tab_drag_move(dr : TabDrag, model : ShellModel, emit : (ShellIntent) -> Unit, wx : Double, wy : Double) -> Unit {
   let (c, b) = tab_drag_aim(dr, model, wx, wy)
   let hid = dr.id.untracked()
   signals::start_batch()
@@ -1182,6 +1237,20 @@ fn tab_drag_move(dr : TabDrag, model : ShellModel, wx : Double, wy : Double) -> 
   dr.before.set(b)
   dr.sync_drop_keyed(model, hid, c, b)
   signals::end_batch_in_turn()
+  if (dr.external_enabled)() && hid != "" {
+    if tab_drag_outside_sidebar(dr, wx, wy) {
+      let now = tab_drag_now_ms(dr)
+      if shell_tab_drag_ext_should_send(dr.ext_active.v, now, dr.ext_last_ms.v) {
+        let phase = if !dr.ext_active.v { "start" } else { "move" }
+        dr.ext_active.v = true
+        dr.ext_tab_id.v = hid
+        dr.ext_last_ms.v = now
+        emit(ShellIntent::TabDragExternal(hid, phase))
+      }
+    } else if dr.ext_active.v {
+      tab_drag_ext_cancel(dr, emit)
+    }
+  }
 }
 
 ///| Whether landing `id` in `c` before `b` leaves it where it is.
@@ -1209,6 +1278,27 @@ fn tab_drag_same_place(model : ShellModel, id : String, c : String, b : String) 
 ///| so crossing a drop boundary on `Up` never commits a stale `Moved` target.
 fn tab_drag_drop(dr : TabDrag, model : ShellModel, emit : (ShellIntent) -> Unit, wx : Double, wy : Double) -> Unit {
   let id = dr.id.untracked()
+  if (dr.external_enabled)() && id != "" && tab_drag_outside_sidebar(dr, wx, wy) {
+    let will_commit = (dr.external_commits)()
+    dr.ext_active.v = false
+    dr.ext_tab_id.v = ""
+    dr.ext_last_ms.v = -1000.0
+    emit(ShellIntent::TabDragExternal(id, "drop"))
+    if will_commit {
+      // Valid external drop target (outer 25% WebView hotzone, other window, or tear-off):
+      // clear immediately with no ghost fly-back animation.
+      dr.clear(landing="", keep_held=false)
+      return
+    }
+    // Neutral center 50% / blocked zone: let the sidebar ghost fly back home naturally.
+    let lands = dr.ghost_on.untracked() && !ui::reduced_motion()
+    dr.clear(landing=if lands { id } else { "" }, keep_held=true)
+    if !lands {
+      dr.held_keyed.set([])
+    }
+    return
+  }
+  tab_drag_ext_cancel(dr, emit)
   let (c, b) = tab_drag_aim(dr, model, wx, wy)
   // (let go between rows, or over nothing, its copy lands where the tab then is; on a tab, the card it made is there)
   let lands = id != "" && !tab_drop_on_tab(c) && dr.ghost_on.untracked() && !ui::reduced_motion()
@@ -1250,6 +1340,7 @@ fn tab_drag_gesture(
   let mouse = fn() -> Bool { ui::pointing() is ui::Pointing::Mouse }
   // (Escape, from this row's keys or the app's key handler: back home, and the let go does nothing)
   let cancel = fn() -> Unit {
+    tab_drag_ext_cancel(dr, emit)
     let (mx, my) = signals::untracked(fn() { dr.moved() })
     dr.ended_at.v = v.cause_at()
     dr.cancelled.v = true
@@ -1289,9 +1380,9 @@ fn tab_drag_gesture(
           dr.held_keyed.set(if id != "" { [id] } else { [] })
           signals::end_batch_in_turn()
           tab_drag_live.v = Some(cancel)
-          tab_drag_move(dr, model, d.wx, d.wy)
+          tab_drag_move(dr, model, emit, d.wx, d.wy)
         }
-        Moved => if dr.id.untracked() == id { tab_drag_move(dr, model, d.wx, d.wy) }
+        Moved => if dr.id.untracked() == id { tab_drag_move(dr, model, emit, d.wx, d.wy) }
         Up =>
         if dr.id.untracked() == id {
           dr.ended_at.v = v.cause_at()
@@ -1302,6 +1393,7 @@ fn tab_drag_gesture(
         }
         Off =>
         if dr.id.untracked() == id {
+          tab_drag_ext_cancel(dr, emit)
           dr.ended_at.v = v.cause_at()
           let (mx, my) = signals::untracked(fn() { dr.moved() })
           dr.clear()
@@ -3361,10 +3453,12 @@ fn build_sidebar_contents(
   hovered~ : () -> Bool = fn() { false },
   sidebar_paper~ : () -> Bool = fn() { false },
   windows_flyout~ : () -> Bool = fn() { false },
+  external_tab_drag~ : () -> Bool = fn() { false },
+  external_tab_drag_commits~ : () -> Bool = fn() { false },
 ) -> Unit {
   // Tab drag state shared by every row of this sidebar. `edge`: the room between the window edge and the rows
   // that still takes their presses (the docked sidebar's inset; 0 in the drawer).
-  let dr = TabDrag::new(edge)
+  let dr = TabDrag::new(edge, external_enabled=external_tab_drag, external_commits=external_tab_drag_commits)
   sidebar_rows.provide_is(sb, dr)
   dr.sb_box.v = Some(sb)
   let live : Array[TabDrag] = []
@@ -3376,6 +3470,7 @@ fn build_sidebar_contents(
   live.push(dr)
   tab_drags.v = live
   let _ = sb.owns(fn() {
+    tab_drag_ext_cancel(dr, emit)
     let keep : Array[TabDrag] = []
     for d in tab_drags.v {
       if !physical_equal(d, dr) {
@@ -3796,6 +3891,7 @@ fn build_sidebar_contents(
     // (and a tab still landing is on its place at once: where it lands may be gone)
     let cancel_active_drag = fn() -> Unit {
       dr.landed()
+      tab_drag_ext_cancel(dr, emit)
       if dr.id.untracked() != "" {
         dr.cancelled.v = true
         let _ = shell_tab_drag_cancel()
@@ -4700,6 +4796,8 @@ pub fn build_embedded_sidebar(
   top_leading_reserved~ : Option[() -> Double] = None,
   top_trailing_slot~ : Option[(view::View) -> Unit] = None,
   top_trailing_reserved~ : Option[() -> Double] = None,
+  external_tab_drag~ : () -> Bool = fn() { false },
+  external_tab_drag_commits~ : () -> Bool = fn() { false },
 ) -> Unit {
   let model = shell_model_with_space_mode(model)
   let tabs_scroll = view::Scroll::new()
@@ -4861,6 +4959,8 @@ pub fn build_embedded_sidebar(
         hovered=fn() { sb_hovered.get() },
         sidebar_paper=sidebar_paper,
         windows_flyout=windows_flyout,
+        external_tab_drag=external_tab_drag,
+        external_tab_drag_commits=external_tab_drag_commits,
         address=Some(fn(p : view::View) -> Unit {
           p.show(addr_visible, at_once=true, fn(row : view::View) -> Unit {
             let _ = row.row(view::Live::Is(true)).rigid().height(view::Live::Is(Some(SHELL_ADDRESS_H)))

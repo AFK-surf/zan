@@ -203,9 +203,6 @@ class Widget {
     "chrome/browser/ui/zan/zan_overlay_widget.h": r'''#pragma once
 namespace zan { struct ZanOverlayWidget { static bool ReclaimOneHiddenOverlay() { return false; } }; }
 ''',
-    "chrome/browser/ui/zan/zan_drag_overlay_widget.h": r'''#pragma once
-namespace zan { struct ZanDragOverlayWidget { static bool ReclaimOneHidden() { return false; } }; }
-''',
     "chrome/browser/ui/zan/zan_invar_sidebar.h": r'''#pragma once
 namespace views { class NativeViewHost; }
 namespace zan {

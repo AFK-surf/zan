@@ -4,6 +4,8 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <cstdint>
+#include <optional>
 
 namespace zan {
 
@@ -453,6 +455,75 @@ inline constexpr int BarSlideTravel(int bar_height, int bar_y) {
 // `origin_dip` on `want_px`.
 inline float SubpixelOffsetForPx(int origin_dip, int want_px, float scale) {
   return static_cast<float>(want_px) / scale - static_cast<float>(origin_dip);
+}
+
+// Zen-parity Split View drop-target fill & 2px border colors derived from the
+// active Space frame background color (`0xAARRGGBB`). Guarantees visible
+// contrast against light neutral (`#EBEBEB`), dark neutral (`#1B1B1B`), and
+// saturated Space frames (never draws `frame` on top of `frame`).
+struct SplitDropTargetColors {
+  uint32_t fill_argb = 0x1FFFFFFFu;
+  uint32_t border_argb = 0x6BFFFFFFu;
+};
+
+inline SplitDropTargetColors ComputeSplitDropTargetColors(
+    std::optional<uint32_t> frame_argb) noexcept {
+  SplitDropTargetColors out;
+  if (!frame_argb.has_value() || (((*frame_argb) >> 24) & 0xFFu) != 0xFFu) {
+    return out;
+  }
+  const uint32_t c = *frame_argb;
+  const uint32_t r = (c >> 16) & 0xFFu;
+  const uint32_t g = (c >> 8) & 0xFFu;
+  const uint32_t b = c & 0xFFu;
+  const uint32_t chroma = std::max(r, std::max(g, b)) - std::min(r, std::min(g, b));
+
+  auto srgb_lin = [](double v) -> double {
+    const double s = v / 255.0;
+    return s <= 0.03928 ? s / 12.92 : std::pow((s + 0.055) / 1.055, 2.4);
+  };
+  auto rel_luma = [&](double cr, double cg, double cb) -> double {
+    return 0.2126 * srgb_lin(cr) + 0.7152 * srgb_lin(cg) + 0.0722 * srgb_lin(cb);
+  };
+  const double bg_luma = rel_luma(static_cast<double>(r), static_cast<double>(g),
+                                  static_cast<double>(b));
+  auto contrast_over_frame = [&](uint32_t fg) -> double {
+    const double a = static_cast<double>((fg >> 24) & 0xFFu) / 255.0;
+    const double fr = static_cast<double>((fg >> 16) & 0xFFu);
+    const double fg_g = static_cast<double>((fg >> 8) & 0xFFu);
+    const double fb = static_cast<double>(fg & 0xFFu);
+    const double cr = fr * a + static_cast<double>(r) * (1.0 - a);
+    const double cg = fg_g * a + static_cast<double>(g) * (1.0 - a);
+    const double cb = fb * a + static_cast<double>(b) * (1.0 - a);
+    const double fl = rel_luma(cr, cg, cb);
+    return (std::max(fl, bg_luma) + 0.05) / (std::min(fl, bg_luma) + 0.05);
+  };
+
+  // Fill: pick higher-contrast translucent frosted surface (light vs dark).
+  constexpr uint32_t kLightFill = 0x2EFFFFFFu;  // rgba(255,255,255,0.18)
+  constexpr uint32_t kDarkFill = 0x22000000u;   // rgba(0,0,0,0.133)
+  out.fill_argb = contrast_over_frame(kLightFill) >= contrast_over_frame(kDarkFill)
+                      ? kLightFill
+                      : kDarkFill;
+
+  // Border: pick higher-contrast candidate (light vs dark) for >= 2.8:1 across full RGB gamut.
+  uint32_t light_border = 0x99FFFFFFu;  // rgba(255,255,255,0.60)
+  uint32_t dark_border = 0x99000000u;   // rgba(0,0,0,0.60)
+  if (chroma >= 28u) {
+    const uint32_t lr = r + ((255u - r) * 72u + 50u) / 100u;
+    const uint32_t lg = g + ((255u - g) * 72u + 50u) / 100u;
+    const uint32_t lb = b + ((255u - b) * 72u + 50u) / 100u;
+    light_border = (0xF2u << 24) | (lr << 16) | (lg << 8) | lb;
+    const uint32_t dr = (r * 28u + 50u) / 100u;
+    const uint32_t dg = (g * 28u + 50u) / 100u;
+    const uint32_t db = (b * 28u + 50u) / 100u;
+    dark_border = (0xF2u << 24) | (dr << 16) | (dg << 8) | db;
+  }
+  out.border_argb =
+      contrast_over_frame(light_border) >= contrast_over_frame(dark_border)
+          ? light_border
+          : dark_border;
+  return out;
 }
 
 }  // namespace zan

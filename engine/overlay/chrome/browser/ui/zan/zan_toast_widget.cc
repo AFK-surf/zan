@@ -18,7 +18,6 @@
 #include "base/task/sequenced_task_runner.h"
 #include "base/time/time.h"
 #include "base/values.h"
-#include "chrome/browser/ui/zan/zan_drag_overlay_widget.h"
 #include "chrome/browser/ui/zan/zan_invar_abi.h"
 #include "chrome/browser/ui/zan/zan_invar_loader.h"
 #include "chrome/browser/ui/zan/zan_invar_sidebar.h"
@@ -290,8 +289,7 @@ bool ZanToastWidget::Show(views::Widget* anchor_widget,
         kKind, static_cast<uint32_t>(sizeof(kKind) - 1), /*clear_bg=*/1,
         &vtable, this);
     while (invar_surface_id_ <= 0 &&
-           (ZanOverlayWidget::ReclaimOneHiddenOverlay() ||
-            ZanDragOverlayWidget::ReclaimOneHidden())) {
+           ZanOverlayWidget::ReclaimOneHiddenOverlay()) {
       invar_surface_id_ = loader->attach()(
           kKind, static_cast<uint32_t>(sizeof(kKind) - 1), /*clear_bg=*/1,
           &vtable, this);

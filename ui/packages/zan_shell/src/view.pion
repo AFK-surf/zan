@@ -787,6 +787,31 @@ fn handle_sidebar_intent(store : SidebarStore, intent : shell_ui::ShellIntent) -
         }
         None => ()
       }
+    shell_ui::ShellIntent::TabDragExternal(id_str, phase) =>
+      if store.snapshot.untracked().webview_split_drag_capable {
+        if phase == "cancel" {
+          store.external_drag_epoch.v += 1
+          store.external_drag_zone.v = ""
+          (store.invoke)("tabDragUpdate", "{\"phase\":\"cancel\"}")
+        } else {
+          let wire_phase = if phase == "start" {
+            store.external_drag_epoch.v += 1
+            store.external_drag_zone.v = ""
+            "move"
+          } else {
+            if phase == "drop" {
+              store.external_drag_epoch.v += 1
+              store.external_drag_zone.v = ""
+            }
+            phase
+          }
+          match zan_parse_int_opt(id_str) {
+            Some(tid) =>
+              (store.invoke)("tabDragUpdate", "{\"phase\":\"" + wire_phase + "\",\"tabId\":" + tid.to_string() + "}")
+            None => ()
+          }
+        }
+      }
     _ => ()
   }
 }
@@ -2120,6 +2145,11 @@ pub fn build_sidebar_view(root : view::View, store : SidebarStore) -> Unit {
     }),
     bar_trailing_slot=Some(fn(right : view::View) -> Unit { zan_foot_btn(right, store, "Create New", shell_ui::ICON_PLUS, "create", dark_by=model.dark) }),
     bar_reserved=116.0,
+    external_tab_drag=fn() { store.snapshot.untracked().webview_split_drag_capable },
+    external_tab_drag_commits=fn() {
+      let z = store.external_drag_zone.v
+      z == "webview_left" || z == "webview_right" || z == "other_window" || z == "detach_new_window"
+    },
   )
   build_site_controls_panel(root, store, controls_opener, dark_by=model.dark)
   build_boost_panel(root, store, [address_cap, controls_opener], dark_by=model.dark)

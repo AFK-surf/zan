@@ -173,8 +173,6 @@ source_set("zan") {
     "zan_download_observer.cc",
     "zan_download_observer.h",
     "zan_download_policy.h",
-    "zan_drag_overlay_widget.cc",
-    "zan_drag_overlay_widget.h",
     "zan_edge_sidebar_controller.cc",
     "zan_edge_sidebar_controller.h",
     "zan_edge_sidebar_policy.h",

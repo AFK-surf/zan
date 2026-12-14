@@ -1,5 +1,5 @@
 diff --git a/chrome/browser/ui/views/frame/BUILD.gn b/chrome/browser/ui/views/frame/BUILD.gn
-index c5d86ed07676b4a91959662c14c6c4ce0cf7cc82..e285b9df4f63499ee639f8c9ca7a99b76b3dbdbf 100644
+index c5d86ed07676b4a91959662c14c6c4ce0cf7cc82..d949c4931f036ddb579191ecad92b0945823a486 100644
 --- a/chrome/browser/ui/views/frame/BUILD.gn
 +++ b/chrome/browser/ui/views/frame/BUILD.gn
 @@ -572,6 +572,7 @@ source_set("vertical_tab_strip_region_view") {
@@ -19,7 +19,16 @@ index c5d86ed07676b4a91959662c14c6c4ce0cf7cc82..e285b9df4f63499ee639f8c9ca7a99b7
      ":app_menu_button",
      ":browser_frame_view",
      ":browser_native_widget",
-@@ -1791,6 +1794,10 @@ if (is_win) {
+@@ -1437,6 +1440,8 @@ source_set("multi_contents_drop_target_view") {
+   deps = [
+     "//chrome/app:generated_resources",
+     "//chrome/app/vector_icons",
++    "//chrome/browser/ui/zan:zan_inset_corners",
++    "//chrome/browser/ui/zan:zan_switches",
+     "//ui/base",
+     "//ui/base:features",
+     "//ui/compositor",
+@@ -1791,6 +1796,10 @@ if (is_win) {
      public_deps = [ ":browser_frame_view_win" ]
  
      deps = [
@@ -30,7 +39,7 @@ index c5d86ed07676b4a91959662c14c6c4ce0cf7cc82..e285b9df4f63499ee639f8c9ca7a99b7
        ":browser_caption_button_container_win",
        ":browser_view_header",
        ":frame",
-@@ -1837,6 +1844,9 @@ if (is_win) {
+@@ -1837,6 +1846,9 @@ if (is_win) {
        "//components/prefs",
      ]
      deps = [
@@ -40,7 +49,7 @@ index c5d86ed07676b4a91959662c14c6c4ce0cf7cc82..e285b9df4f63499ee639f8c9ca7a99b7
        "//chrome/browser:browser_process",
        "//chrome/browser:shell_integration",
        "//chrome/browser/profiles",
-@@ -3138,6 +3148,8 @@ source_set("browser_view_tabbed_layout_impl") {
+@@ -3138,6 +3150,8 @@ source_set("browser_view_tabbed_layout_impl") {
    if (is_mac) {
      deps += [ "//chrome/browser/ui:fullscreen_util_mac" ]
    }
@@ -49,7 +58,7 @@ index c5d86ed07676b4a91959662c14c6c4ce0cf7cc82..e285b9df4f63499ee639f8c9ca7a99b7
  }
  
  source_set("browser_frame_view") {
-@@ -3297,6 +3309,9 @@ source_set("multi_contents_view_impl") {
+@@ -3297,6 +3311,9 @@ source_set("multi_contents_view_impl") {
    sources = [ "multi_contents_view.cc" ]
    public_deps = [ ":multi_contents_view" ]
    deps = [
@@ -956,8 +965,142 @@ index 462a89218b72ff56237a4cdddfdad9b080bc64aa..2d1873d127aef429db36e23400d3e6f3
    OrganizerPanelAnimation CalculateOrganizerPanelAnimation() const;
    VerticalTabStripAnimation CalculateVerticalTabStripAnimation();
    int GetCollapsedVerticalTabStripRelativeTop() const;
+diff --git a/chrome/browser/ui/views/frame/multi_contents_drop_target_view.cc b/chrome/browser/ui/views/frame/multi_contents_drop_target_view.cc
+index 99703151fb8399f75e2528dc91afc01daa199cb9..5d94850a9566e53f362304b80e3d27284f31bab8 100644
+--- a/chrome/browser/ui/views/frame/multi_contents_drop_target_view.cc
++++ b/chrome/browser/ui/views/frame/multi_contents_drop_target_view.cc
+@@ -6,7 +6,11 @@
+ 
+ #include "base/memory/raw_ptr.h"
+ #include "chrome/app/vector_icons/vector_icons.h"
++#include "chrome/browser/ui/zan/zan_frame_spacing.h"
++#include "chrome/browser/ui/zan/zan_inset_corner_policy.h"
++#include "chrome/browser/ui/zan/zan_switches.h"
+ #include "chrome/grit/generated_resources.h"
++#include "third_party/skia/include/core/SkColor.h"
+ #include "ui/base/dragdrop/os_exchange_data.h"
+ #include "ui/base/l10n/l10n_util.h"
+ #include "ui/base/metadata/metadata_impl_macros.h"
+@@ -37,6 +41,9 @@ constexpr float kInnerCornerRadius = 6;
+ constexpr int kOuterPadding = 8;
+ constexpr int kIconSize = 24;
+ constexpr int kAnimationDurationMs = 450;
++constexpr int kZanAnimationDurationMs = 150;
++constexpr int kZanDropTargetBorderThickness = 2;
++constexpr int kZanMinRemainingContentsWidth = 200;
+ constexpr gfx::Insets kInnerContainerMargins = gfx::Insets::VH(24, 10);
+ 
+ }  // namespace
+@@ -52,7 +59,8 @@ MultiContentsDropTargetView::MultiContentsDropTargetView()
+       ->SetOrientation(views::LayoutOrientation::kVertical)
+       .SetMainAxisAlignment(views::LayoutAlignment::kCenter)
+       .SetCrossAxisAlignment(views::LayoutAlignment::kCenter)
+-      .SetInteriorMargin(gfx::Insets(kOuterPadding))
++      .SetInteriorMargin(zan::IsShellEnabled() ? gfx::Insets()
++                                               : gfx::Insets(kOuterPadding))
+       .SetDefault(
+           views::kFlexBehaviorKey,
+           views::FlexSpecification(views::MinimumFlexSizeRule::kScaleToZero,
+@@ -111,6 +119,37 @@ MultiContentsDropTargetView::MultiContentsDropTargetView()
+ 
+   animation_.SetTweenType(gfx::Tween::Type::EASE_IN_OUT_EMPHASIZED);
+   animation_.SetSlideDuration(base::Milliseconds(kAnimationDurationMs));
++  if (zan::IsShellEnabled()) {
++    icon_view_->SetVisible(false);
++    label_->SetVisible(false);
++    animation_.SetTweenType(gfx::Tween::Type::FAST_OUT_SLOW_IN);
++    animation_.SetSlideDuration(base::Milliseconds(kZanAnimationDurationMs));
++    SetZanFrameColor(std::nullopt);
++  }
++}
++
++void MultiContentsDropTargetView::SetZanFrameColor(
++    std::optional<SkColor> frame_color) {
++  if (!zan::IsShellEnabled() || !inner_container_) {
++    return;
++  }
++  if (zan_style_applied_ && last_zan_frame_color_ == frame_color) {
++    return;
++  }
++  zan_style_applied_ = true;
++  last_zan_frame_color_ = frame_color;
++  const std::optional<uint32_t> frame_argb =
++      frame_color.has_value()
++          ? std::optional<uint32_t>(static_cast<uint32_t>(*frame_color))
++          : std::nullopt;
++  const zan::SplitDropTargetColors colors =
++      zan::ComputeSplitDropTargetColors(frame_argb);
++  inner_container_->SetBackground(views::CreateRoundedRectBackground(
++      static_cast<SkColor>(colors.fill_argb), zan::kZanInsetCornerRadius,
++      kZanDropTargetBorderThickness));
++  inner_container_->SetBorder(views::CreateRoundedRectBorder(
++      kZanDropTargetBorderThickness, zan::kZanInsetCornerRadius,
++      static_cast<SkColor>(colors.border_argb)));
+ }
+ 
+ MultiContentsDropTargetView::~MultiContentsDropTargetView() = default;
+@@ -138,6 +177,15 @@ bool MultiContentsDropTargetView::IsVisibleAndNotClosing() const {
+ int MultiContentsDropTargetView::GetMaxSize(int web_contents_size,
+                                             DropTargetState state,
+                                             DragType drag_type) {
++  if (zan::IsShellEnabled() && state == DropTargetState::kFull &&
++      drag_type == DragType::kTab) {
++    const int max_for_remaining =
++        std::max(kDropTargetMinSize,
++                 web_contents_size - kZanMinRemainingContentsWidth);
++    return std::clamp(web_contents_size / 2 - zan::kPageFrameInsetDip / 2,
++                      kDropTargetMinSize,
++                      max_for_remaining);
++  }
+   int min_size = 0;
+   int max_size = 0;
+   int percentage = 0;
+@@ -213,7 +261,12 @@ void MultiContentsDropTargetView::Show(DropSide side,
+     animation_.Reset(0);
+   }
+ 
+-  label_->SetVisible(state != DropTargetState::kNudge);
++  if (zan::IsShellEnabled()) {
++    icon_view_->SetVisible(false);
++    label_->SetVisible(false);
++  } else {
++    label_->SetVisible(state != DropTargetState::kNudge);
++  }
+ 
+   side_ = side;
+   state_ = state;
+diff --git a/chrome/browser/ui/views/frame/multi_contents_drop_target_view.h b/chrome/browser/ui/views/frame/multi_contents_drop_target_view.h
+index 563a91145c5feafe896c1d25a03bf5238840e3d2..e3162a852c609a80f42fabe4ba55346da3b1b915 100644
+--- a/chrome/browser/ui/views/frame/multi_contents_drop_target_view.h
++++ b/chrome/browser/ui/views/frame/multi_contents_drop_target_view.h
+@@ -7,6 +7,7 @@
+ 
+ #include "base/memory/raw_ptr.h"
+ #include "chrome/browser/ui/views/tabs/dragging/tab_drag_controller.h"
++#include "third_party/skia/include/core/SkColor.h"
+ #include "ui/base/interaction/element_identifier.h"
+ #include "ui/base/metadata/metadata_header_macros.h"
+ #include "ui/gfx/animation/slide_animation.h"
+@@ -89,6 +90,7 @@ class MultiContentsDropTargetView : public views::View,
+ 
+   void Show(DropSide side, DropTargetState state, DragType drag_type);
+   void Hide(bool suppress_animation_ = false);
++  void SetZanFrameColor(std::optional<SkColor> frame_color);
+ 
+   bool IsClosing() const;
+   bool IsVisibleAndNotClosing() const;
+@@ -164,6 +166,9 @@ class MultiContentsDropTargetView : public views::View,
+ 
+   raw_ptr<views::ImageView> icon_view_ = nullptr;
+   raw_ptr<views::Label> label_ = nullptr;
++
++  bool zan_style_applied_ = false;
++  std::optional<SkColor> last_zan_frame_color_;
+ };
+ 
+ #endif  // CHROME_BROWSER_UI_VIEWS_FRAME_MULTI_CONTENTS_DROP_TARGET_VIEW_H_
 diff --git a/chrome/browser/ui/views/frame/multi_contents_view.cc b/chrome/browser/ui/views/frame/multi_contents_view.cc
-index fce93f3a13464e03f9848107e92dd27ed1609b3d..2531a9d3de4e34fd7963ef0c07728deacbb69bd4 100644
+index fce93f3a13464e03f9848107e92dd27ed1609b3d..ef3cce08a940a012194b9dbdc6a38c24305aa425 100644
 --- a/chrome/browser/ui/views/frame/multi_contents_view.cc
 +++ b/chrome/browser/ui/views/frame/multi_contents_view.cc
 @@ -19,6 +19,9 @@
@@ -995,7 +1138,7 @@ index fce93f3a13464e03f9848107e92dd27ed1609b3d..2531a9d3de4e34fd7963ef0c07728dea
  #include "ui/gfx/geometry/outsets.h"
  #include "ui/gfx/geometry/rect.h"
  #include "ui/gfx/geometry/rounded_corners_f.h"
-@@ -63,6 +83,375 @@ void MultiContentsView::ContentsSeparators::Reset() {
+@@ -63,6 +83,380 @@ void MultiContentsView::ContentsSeparators::Reset() {
    corner_separator = nullptr;
  }
  
@@ -1047,6 +1190,7 @@ index fce93f3a13464e03f9848107e92dd27ed1609b3d..2531a9d3de4e34fd7963ef0c07728dea
 +struct ZanMcvState {
 +  raw_ptr<const BrowserWindowInterface> browser = nullptr;
 +  uint64_t frame_color_token = 0;
++  uint64_t split_drop_target_token = 0;
 +  raw_ptr<zan::ZanEmptyCanvasView> empty_canvas = nullptr;
 +  std::unique_ptr<zan::ZanInsetCornerMasks> corner_masks;
 +  raw_ptr<zan::SidebarResizeGrip> sidebar_resize_gap = nullptr;
@@ -1076,6 +1220,10 @@ index fce93f3a13464e03f9848107e92dd27ed1609b3d..2531a9d3de4e34fd7963ef0c07728dea
 +    if (it->second->frame_color_token != 0) {
 +      zan::UnregisterFrameColorChangedCallback(it->second->browser,
 +                                               it->second->frame_color_token);
++    }
++    if (it->second->split_drop_target_token != 0) {
++      zan::UnregisterSplitDropTargetHandler(
++          it->second->browser, it->second->split_drop_target_token);
 +    }
 +    for (auto& obs : it->second->wc_observers) {
 +      obs.reset();
@@ -1371,7 +1519,7 @@ index fce93f3a13464e03f9848107e92dd27ed1609b3d..2531a9d3de4e34fd7963ef0c07728dea
  MultiContentsView::MultiContentsView(
      BrowserView* browser_view,
      std::unique_ptr<MultiContentsViewDelegate> delegate)
-@@ -77,6 +466,38 @@ MultiContentsView::MultiContentsView(
+@@ -77,6 +471,74 @@ MultiContentsView::MultiContentsView(
  
    background_view_ =
        AddChildView(std::make_unique<MultiContentsBackgroundView>(browser_view));
@@ -1390,6 +1538,42 @@ index fce93f3a13464e03f9848107e92dd27ed1609b3d..2531a9d3de4e34fd7963ef0c07728dea
 +        base::Unretained(this));
 +    state->frame_color_token =
 +        zan::RegisterFrameColorChangedCallback(state->browser, sync_cb);
++    state->split_drop_target_token = zan::RegisterSplitDropTargetHandler(
++        state->browser,
++        base::BindRepeating(
++            [](MultiContentsView* self,
++               std::optional<zan::SplitDropTargetSide> side,
++               bool suppress_animation) {
++              if (!self || !self->drop_target_view_) {
++                return;
++              }
++              if (!side.has_value()) {
++                if (self->drop_target_view_->GetVisible()) {
++                  self->drop_target_view_->Hide(suppress_animation);
++                }
++                return;
++              }
++              const auto drop_side =
++                  (*side == zan::SplitDropTargetSide::kLeft)
++                      ? MultiContentsDropTargetView::DropSide::START
++                      : MultiContentsDropTargetView::DropSide::END;
++              const std::optional<SkColor> frame_color = PeekZanSolidFrameColor(
++                  self->background_view_, self->browser_view_);
++              self->drop_target_view_->SetZanFrameColor(frame_color);
++              if (self->drop_target_view_->IsVisibleAndNotClosing() &&
++                  self->drop_target_view_->side() == drop_side) {
++                return;
++              }
++              if (self->drop_target_view_->IsVisibleAndNotClosing() &&
++                  self->drop_target_view_->side() != drop_side) {
++                self->drop_target_view_->Hide(/*suppress_animation=*/true);
++              }
++              self->drop_target_view_->Show(
++                  drop_side,
++                  MultiContentsDropTargetView::DropTargetState::kFull,
++                  MultiContentsDropTargetView::DragType::kTab);
++            },
++            base::Unretained(this)));
 +    auto ready_cb = base::BindRepeating(
 +        [](MultiContentsView* self) {
 +          SyncZanInsetFrameVisuals(
@@ -1410,7 +1594,7 @@ index fce93f3a13464e03f9848107e92dd27ed1609b3d..2531a9d3de4e34fd7963ef0c07728dea
  
    contents_container_views_.push_back(
        AddChildView(std::make_unique<ContentsContainerView>(browser_view_)));
-@@ -133,6 +554,26 @@ MultiContentsView::MultiContentsView(
+@@ -133,6 +595,26 @@ MultiContentsView::MultiContentsView(
                                   kLensOverlayViewElementId);
    lens_overlay_view->SetVisible(false);
    lens_overlay_view->SetLayoutManager(std::make_unique<views::FillLayout>());
@@ -1437,7 +1621,7 @@ index fce93f3a13464e03f9848107e92dd27ed1609b3d..2531a9d3de4e34fd7963ef0c07728dea
    lens_overlay_view_ = AddChildView(std::move(lens_overlay_view));
  
    for (auto& contents_container_view : contents_container_views_) {
-@@ -183,6 +624,7 @@ MultiContentsView::MultiContentsView(
+@@ -183,6 +665,7 @@ MultiContentsView::MultiContentsView(
  }
  
  MultiContentsView::~MultiContentsView() {
@@ -1445,7 +1629,7 @@ index fce93f3a13464e03f9848107e92dd27ed1609b3d..2531a9d3de4e34fd7963ef0c07728dea
    // Clear the map and vectors before `RemoveAllChildViews()` to avoid having
    // dangling pointers.
    container_focusable_map_.clear();
-@@ -217,18 +659,34 @@ ContentsContainerView* MultiContentsView::GetInactiveContentsContainerView()
+@@ -217,18 +700,34 @@ ContentsContainerView* MultiContentsView::GetInactiveContentsContainerView()
  }
  
  const gfx::RoundedCornersF& MultiContentsView::GetBackgroundRadii() const {
@@ -1483,7 +1667,7 @@ index fce93f3a13464e03f9848107e92dd27ed1609b3d..2531a9d3de4e34fd7963ef0c07728dea
      GetInactiveContentsContainerView()->SetRoundedCorners(
          gfx::RoundedCornersF());
    }
-@@ -438,6 +896,13 @@ double MultiContentsView::CalculateRatioWithSnapPoints(
+@@ -438,6 +937,13 @@ double MultiContentsView::CalculateRatioWithSnapPoints(
  
  void MultiContentsView::OnThemeChanged() {
    views::View::OnThemeChanged();
@@ -1497,7 +1681,7 @@ index fce93f3a13464e03f9848107e92dd27ed1609b3d..2531a9d3de4e34fd7963ef0c07728dea
    UpdateContentsBorderAndOverlay();
  }
  
-@@ -507,8 +972,12 @@ views::ProposedLayout MultiContentsView::CalculateProposedLayout(
+@@ -507,12 +1013,17 @@ views::ProposedLayout MultiContentsView::CalculateProposedLayout(
  
    gfx::Rect available_space = gfx::Rect(width, height);
  
@@ -1511,7 +1695,13 @@ index fce93f3a13464e03f9848107e92dd27ed1609b3d..2531a9d3de4e34fd7963ef0c07728dea
    layouts.child_layouts.emplace_back(background_view_.get(), show_background,
                                       available_space);
  
-@@ -520,8 +989,19 @@ views::ProposedLayout MultiContentsView::CalculateProposedLayout(
+-  if (IsDragAndDropEnabled()) {
++  if (IsDragAndDropEnabled() ||
++      (zan::IsShellEnabled() && drop_target_view_->GetVisible())) {
+     available_space =
+         CalculateDropTargetLayout(available_space, layouts.child_layouts);
+   }
+@@ -520,8 +1031,19 @@ views::ProposedLayout MultiContentsView::CalculateProposedLayout(
    available_space =
        CalculateSeparatorLayouts(available_space, layouts.child_layouts);
  
@@ -1532,7 +1722,7 @@ index fce93f3a13464e03f9848107e92dd27ed1609b3d..2531a9d3de4e34fd7963ef0c07728dea
    }
    ViewSizes sizes = GetViewSizes(available_space);
  
-@@ -550,6 +1030,62 @@ views::ProposedLayout MultiContentsView::CalculateProposedLayout(
+@@ -550,6 +1072,64 @@ views::ProposedLayout MultiContentsView::CalculateProposedLayout(
    layouts.child_layouts.emplace_back(contents_container_views_[1].get(),
                                       contents_container_views_[1]->GetVisible(),
                                       end_rect);
@@ -1587,15 +1777,17 @@ index fce93f3a13464e03f9848107e92dd27ed1609b3d..2531a9d3de4e34fd7963ef0c07728dea
 +      zan_state && zan_state->sidebar_resize_gap) {
 +    const int gap =
 +        IsInSplitView() ? split_view_insets_.left() : zan::kPageFrameInsetDip;
++    const bool show_resize_gap =
++        zan_inset && gap > 0 && !drop_target_view_->GetVisible();
 +    layouts.child_layouts.emplace_back(
-+        zan_state->sidebar_resize_gap.get(), zan_inset && gap > 0,
++        zan_state->sidebar_resize_gap.get(), show_resize_gap,
 +        gfx::Rect(start_rect.x() - gap, start_rect.y(), gap,
 +                  available_space.height()));
 +  }
    layouts.child_layouts.emplace_back(lens_overlay_view_.get(),
                                       lens_overlay_view_->GetVisible(),
                                       gfx::Rect(width, height));
-@@ -561,6 +1097,48 @@ views::ProposedLayout MultiContentsView::CalculateProposedLayout(
+@@ -561,6 +1141,48 @@ views::ProposedLayout MultiContentsView::CalculateProposedLayout(
  void MultiContentsView::BeforeApplyLayout(const views::ProposedLayout& layout) {
    UpdateTopSeparatorLayer(layout);
  
@@ -1644,7 +1836,57 @@ index fce93f3a13464e03f9848107e92dd27ed1609b3d..2531a9d3de4e34fd7963ef0c07728dea
    if (!target_content_bounds_) {
      for (auto& contents : contents_container_views_) {
        contents->SetTargetContentBounds(std::nullopt);
-@@ -812,13 +1390,18 @@ void MultiContentsView::UpdateContentsBorderAndOverlay() {
+@@ -635,7 +1257,8 @@ void MultiContentsView::UpdateTopSeparatorLayer(
+ gfx::Rect MultiContentsView::CalculateDropTargetLayout(
+     const gfx::Rect& available_space,
+     views::ProposedLayout::ChildLayoutList& child_layouts) const {
+-  CHECK(IsDragAndDropEnabled());
++  CHECK(IsDragAndDropEnabled() ||
++        (zan::IsShellEnabled() && drop_target_view_->GetVisible()));
+   if (!drop_target_view_->GetVisible()) {
+     child_layouts.emplace_back(drop_target_view_.get(), false, gfx::Rect());
+     return available_space;
+@@ -664,6 +1287,21 @@ gfx::Rect MultiContentsView::CalculateDropTargetLayout(
+   }
+   drop_target_bounds.Subtract(remaining_space);
+ 
++  if (IsZanInsetActive(browser_view_)) {
++    const int zan_top_inset =
++        zan::IsTopToolbarHiddenForBrowser(browser_view_->browser())
++            ? zan::kPageFrameInsetDip
++            : 0;
++    const int pad = zan::kPageFrameInsetDip;
++    if (drop_target_view_->side() ==
++        MultiContentsDropTargetView::DropSide::START) {
++      drop_target_bounds.Inset(gfx::Insets::TLBR(zan_top_inset, pad, pad, 0));
++    } else if (drop_target_view_->side() ==
++               MultiContentsDropTargetView::DropSide::END) {
++      drop_target_bounds.Inset(gfx::Insets::TLBR(zan_top_inset, 0, pad, pad));
++    }
++  }
++
+   child_layouts.emplace_back(drop_target_view_.get(), true, drop_target_bounds);
+   return remaining_space;
+ }
+@@ -695,7 +1333,9 @@ gfx::Rect MultiContentsView::CalculateSeparatorLayouts(
+       contents_separators_.should_show_top,
+       gfx::Rect(available_space.origin(), {width, separator_height}));
+ 
++  const bool suppress_drop_separators = IsZanInsetActive(browser_view_);
+   const bool should_show_leading =
++      !suppress_drop_separators &&
+       drop_target_view_->side() == MultiContentsDropTargetView::DropSide::START;
+   const int leading_separator_width =
+       should_show_leading
+@@ -706,6 +1346,7 @@ gfx::Rect MultiContentsView::CalculateSeparatorLayouts(
+       gfx::Rect(available_space.origin(), {leading_separator_width, height}));
+ 
+   const bool should_show_trailing =
++      !suppress_drop_separators &&
+       drop_target_view_->side() == MultiContentsDropTargetView::DropSide::END;
+ 
+   const int trailing_separator_width =
+@@ -812,13 +1453,18 @@ void MultiContentsView::UpdateContentsBorderAndOverlay() {
    for (auto& contents_container_view : contents_container_views_) {
      const bool is_active =
          contents_container_view->contents_view() == GetActiveContentsView();

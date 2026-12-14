@@ -721,3 +721,125 @@ test "Split drag R6: only a move within its own list is drawn ahead; a Favorite'
     debug_assert(calls == ["moveTab:{\"id\":2,\"beforeId\":1}"], calls.join(","))
   })
 }
+
+test "WebView drag_out: throttled move, no fly-back on drop, cancel on Escape/Space/dispose, zero calls on legacy host" {
+  with_zan_test_globals(fn() {
+    // 1. Legacy host (no webviewSplitDragV1): zero tabDragUpdate calls when dragging outside sidebar.
+    let legacy_calls : Array[String] = []
+    let st_old = sd_store(legacy_calls, [sd_tab(1, "Alpha"), sd_tab(2, "Beta")], active=1, host_back=false)
+    let t_old = ui::Tester::tree(fn(root) { build_sidebar_view(root, st_old) }, w=260.0, h=640.0, theme=lg::ui_theme)
+    t_old.run_for(120.0)
+    let (ox, oy) = sd_at(t_old, "Beta", 0.5, 0.5)
+    t_old.move_to(ox, oy)
+    t_old.press_at(ox, oy)
+    t_old.hold_move(310.0, oy)
+    t_old.run_for(20.0)
+    t_old.release(310.0, oy)
+    t_old.run_for(120.0)
+    for c in legacy_calls {
+      debug_assert(!c.starts_with("tabDragUpdate:"), "legacy host must receive 0 tabDragUpdate calls: " + c)
+    }
+    t_old.dispose()
+
+    // 2. Modern host (webviewSplitDragV1: true): move throttling (<=8ms), re-entry cancel, drop without fly-back.
+    let calls : Array[String] = []
+    let st = sd_store(calls, [sd_tab(1, "Alpha"), sd_tab(2, "Beta")], active=1, host_back=false)
+    let base_snap = st.snapshot.untracked()
+    st.apply_snapshot(SidebarSnapshot::{ ..base_snap, webview_split_drag_capable: true })
+    let t = ui::Tester::tree(fn(root) { build_sidebar_view(root, st) }, w=260.0, h=640.0, theme=lg::ui_theme)
+    t.run_for(120.0)
+    let drag_calls = fn() -> Array[String] {
+      let out : Array[String] = []
+      for c in calls {
+        if c.starts_with("tabDragUpdate:") { out.push(c) }
+      }
+      out
+    }
+    let (sx, sy) = sd_at(t, "Beta", 0.5, 0.5)
+    t.move_to(sx, sy)
+    t.press_at(sx, sy)
+    // Stay inside sidebar first -> 0 external calls.
+    t.hold_move(sx + 10.0, sy + 10.0)
+    debug_assert(drag_calls().length() == 0, "dragging inside sidebar emits 0 tabDragUpdate")
+    // Throttle predicate checks (<= 8ms throttle window).
+    debug_assert(shell_ui::shell_tab_drag_ext_should_send(false, 100.0, 99.0), "first exit always sends")
+    debug_assert(!shell_ui::shell_tab_drag_ext_should_send(true, 107.9, 100.0), "delta < 8ms is throttled")
+    debug_assert(shell_ui::shell_tab_drag_ext_should_send(true, 108.0, 100.0), "delta == 8ms sends")
+    debug_assert(shell_ui::shell_tab_drag_ext_should_send(true, 120.0, 100.0), "delta > 8ms sends")
+    debug_assert(shell_ui::shell_tab_drag_ext_should_send(true, 5.0, 100.0), "clock reset sends")
+
+    // Cross outside sidebar -> immediate first move.
+    t.hold_move(300.0, sy)
+    debug_assert(drag_calls() == ["tabDragUpdate:{\"phase\":\"move\",\"tabId\":2}"],
+      "first exit emits move immediately: " + drag_calls().join(","))
+    // Subsequent move after >=8ms (Tester::hold_move advances 16ms) -> next move emitted.
+    t.hold_move(340.0, sy)
+    debug_assert(drag_calls().length() == 2, "move after >=8ms emits again: " + drag_calls().join(","))
+    // Re-enter sidebar -> cancel emitted.
+    t.hold_move(sx, sy)
+    debug_assert(drag_calls().length() == 3 && drag_calls()[2] == "tabDragUpdate:{\"phase\":\"cancel\"}",
+      "re-entering sidebar emits cancel: " + drag_calls().join(","))
+    // Exit again with host replying neutral center 50% ("cancel") -> release outside flies ghost back!
+    t.hold_move(310.0, sy)
+    st.track_invoke(901L, "tabDragUpdate")
+    st.handle_invoke_reply(901L, true, "{\"ok\":true,\"zone\":\"cancel\"}")
+    t.release(310.0, sy)
+    debug_assert(shell_ui::shell_tab_landing(),
+      "drop over neutral center 50% (zone=cancel) must fly ghost back home")
+    t.run_for(400.0)
+    debug_assert(!shell_ui::shell_tab_landing() && !shell_ui::shell_tab_drag_active(),
+      "fly-back settles cleanly after center 50% release")
+
+    // Exit with host replying valid outer-25% hotzone ("webview_left") -> drop emits, NO ghost fly-back!
+    calls.clear()
+    let (sx_hot, sy_hot) = sd_at(t, "Beta", 0.5, 0.5)
+    t.move_to(sx_hot, sy_hot)
+    t.press_at(sx_hot, sy_hot)
+    t.hold_move(310.0, sy_hot)
+    st.track_invoke(902L, "tabDragUpdate")
+    st.handle_invoke_reply(902L, true, "{\"ok\":true,\"zone\":\"webview_left\"}")
+    t.release(310.0, sy_hot)
+    debug_assert(!shell_ui::shell_tab_landing() && !shell_ui::shell_tab_drag_active(),
+      "drop over valid outer-25% hotzone (zone=webview_left) must NOT fly ghost back")
+    let dc = drag_calls()
+    debug_assert(dc.length() == 2 && dc[1] == "tabDragUpdate:{\"phase\":\"drop\",\"tabId\":2}",
+      "release outside emits drop: " + dc.join(","))
+
+    // 3. Escape while dragged outside emits cancel.
+    calls.clear()
+    let (sx2, sy2) = sd_at(t, "Beta", 0.5, 0.5)
+    t.move_to(sx2, sy2)
+    t.press_at(sx2, sy2)
+    t.hold_move(310.0, sy2)
+    let _ = shell_ui::shell_tab_drag_cancel()
+    debug_assert(drag_calls() == ["tabDragUpdate:{\"phase\":\"move\",\"tabId\":2}", "tabDragUpdate:{\"phase\":\"cancel\"}"],
+      "Escape emits cancel: " + drag_calls().join(","))
+    t.release(310.0, sy2)
+    t.run_for(50.0)
+
+    // 4. Space switch mid-drag outside emits cancel.
+    calls.clear()
+    let (sx3, sy3) = sd_at(t, "Beta", 0.5, 0.5)
+    t.move_to(sx3, sy3)
+    t.press_at(sx3, sy3)
+    t.hold_move(310.0, sy3)
+    st.apply_snapshot(SidebarSnapshot::{ ..st.snapshot.untracked(), active_space_id: "sp-other" })
+    t.run_for(1000.0 / 60.0)
+    debug_assert(drag_calls() == ["tabDragUpdate:{\"phase\":\"move\",\"tabId\":2}", "tabDragUpdate:{\"phase\":\"cancel\"}"],
+      "Space switch emits cancel: " + drag_calls().join(","))
+    t.release(310.0, sy3)
+    t.run_for(50.0)
+
+    // 5. Sidebar dispose mid-drag outside emits cancel.
+    st.apply_snapshot(SidebarSnapshot::{ ..base_snap, webview_split_drag_capable: true })
+    t.run_for(50.0)
+    calls.clear()
+    let (sx4, sy4) = sd_at(t, "Beta", 0.5, 0.5)
+    t.move_to(sx4, sy4)
+    t.press_at(sx4, sy4)
+    t.hold_move(310.0, sy4)
+    t.dispose()
+    debug_assert(drag_calls() == ["tabDragUpdate:{\"phase\":\"move\",\"tabId\":2}", "tabDragUpdate:{\"phase\":\"cancel\"}"],
+      "dispose mid-drag emits cancel: " + drag_calls().join(","))
+  })
+}

@@ -2472,6 +2472,7 @@ std::optional<uint32_t> GetFrameColorForBrowser(const BrowserWindowInterface*) {
 void UnregisterFrameColorChangedCallback(const BrowserWindowInterface*, uint64_t) {{
   ++g_unregister_calls;
 }}
+void UnregisterSplitDropTargetHandler(const BrowserWindowInterface*, uint64_t) {{}}
 struct ZanEmptyCanvasView {{
   bool visible = false;
   SkColor surface_color = 0;
