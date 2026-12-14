@@ -16,6 +16,8 @@ mkdir -p "${REPO}"
 git -C "${REPO}" init -q
 git -C "${REPO}" config user.name "Test"
 git -C "${REPO}" config user.email "test@example.com"
+# the parts below write objects side by side: no automatic gc under them
+git -C "${REPO}" config gc.auto 0
 printf 'init\n' > "${REPO}/README.md"
 # leak_long is answered by the classified repository's own ui/scripts/verify-native-ui.sh, so the fixture carries it.
 mkdir -p "${REPO}/ui/scripts"
@@ -23,24 +25,41 @@ cp "${ROOT}/ui/scripts/verify-native-ui.sh" "${REPO}/ui/scripts/verify-native-ui
 git -C "${REPO}" add README.md ui/scripts/verify-native-ui.sh
 git -C "${REPO}" commit -q -m "base"
 BASE_SHA="$(git -C "${REPO}" rev-parse HEAD)"
+# The fixture repository. Its working tree stays the base commit's (the classifier runs the verify-native-ui.sh it
+# holds): commit_paths makes its commits from git objects alone, and a fixture built by hand is built in a working
+# tree of its own (own_tree).
+FIXTURE="${REPO}"
 
 PASS_COUNT=0
+PART=main # the part running (each keeps its classifier outputs in a file of its own)
 fail() {
   echo "test-classify-ci-changes: FAIL: $*" >&2
   exit 1
 }
 
-commit_paths() {
-  git -C "${REPO}" checkout -q -f "${BASE_SHA}"
-  git -C "${REPO}" clean -fdq
+commit_paths() { # <path>...: print a commit on ${PARENT:-BASE_SHA} that adds a line to each path (no checkout)
+  local parent="${PARENT:-${BASE_SHA}}" index rel entry mode blob tree
+  index="$(mktemp -d "${WORK}/index.XXXXXX")/index"
+  GIT_INDEX_FILE="${index}" git -C "${REPO}" read-tree "${parent}"
   for rel in "$@"; do
-    mkdir -p "${REPO}/$(dirname -- "${rel}")"
     # appended, so a file of the base commit changed here keeps what it had (verify-native-ui.sh still answers)
-    printf 'change %s\n' "${rel}" >> "${REPO}/${rel}"
-    git -C "${REPO}" add -- "${rel}"
+    entry="$(GIT_INDEX_FILE="${index}" git -C "${REPO}" ls-files -s -- ":(literal)${rel}")"
+    mode=100644 blob=""
+    if [[ -n "${entry}" ]]; then
+      read -r mode blob _ <<< "${entry}"
+    fi
+    blob="$({ if [[ -n "${blob}" ]]; then git -C "${REPO}" cat-file blob "${blob}"; fi
+      printf 'change %s\n' "${rel}"; } | git -C "${REPO}" hash-object -w --stdin)"
+    GIT_INDEX_FILE="${index}" git -C "${REPO}" update-index --add --cacheinfo "${mode},${blob},${rel}"
   done
-  git -C "${REPO}" commit -q -m "change fixture"
-  git -C "${REPO}" rev-parse HEAD
+  tree="$(GIT_INDEX_FILE="${index}" git -C "${REPO}" write-tree)"
+  rm -rf "$(dirname -- "${index}")"
+  git -C "${REPO}" commit-tree "${tree}" -p "${parent}" -m "change fixture"
+}
+
+own_tree() { # <name>: a working tree of its own at the base commit for a fixture built by hand; REPO names it
+  REPO="${WORK}/tree-$1"
+  git -C "${FIXTURE}" worktree add -q --detach "${REPO}" "${BASE_SHA}"
 }
 
 # For a merge_group event the third column (pr_base) is merge_group.base_sha. assert_case compares the outputs but
@@ -83,7 +102,7 @@ assert_case() {
     want_updater_win=true
   fi
 
-  local out_file="${WORK}/out.txt"
+  local out_file="${WORK}/out.${PART}.txt"
   run_classifier "${event}" "${pr_base}" "${push_before}" "${head_sha}" "${out_file}"
 
   local got want
@@ -103,6 +122,7 @@ ${want}"
   PASS_COUNT=$((PASS_COUNT + 1))
 }
 
+part_paths() { # sections 1-5b: what each path switches on
 # 1. Docs / site / unrelated metadata -> all false
 HEAD="$(commit_paths docs/architecture.md site/index.html scripts/site/build.mjs CHANGELOG.md LICENSE .gitignore .github/workflows/pages.yml .github/workflows/pr-redlines.yml)"
 assert_case "pr-docs-and-site-only" pull_request "${BASE_SHA}" "" "${HEAD}" false false false false
@@ -229,8 +249,7 @@ HEAD="$(commit_paths engine/overlay/chrome/browser/ui/zan/zan_shell_view.cc ui/p
 assert_case "pr-engine-source-and-ui-package" pull_request "${BASE_SHA}" "" "${HEAD}" linux false true true
 HEAD="$(commit_paths engine/overlay/chrome/browser/ui/zan/zan_shell_view.cc updater/cmd/zan-updater/main.go)"
 assert_case "pr-engine-source-and-updater" pull_request "${BASE_SHA}" "" "${HEAD}" true true true false
-git -C "${REPO}" checkout -q -f "${BASE_SHA}"
-git -C "${REPO}" clean -fdq
+own_tree abi-rename
 mkdir -p "${REPO}/engine/overlay/chrome/browser/ui/zan"
 printf 'typedef struct ZanInvarAbi ZanInvarAbi;\nvoid zan_attach(void);\nvoid zan_detach(void);\nvoid zan_frame(void);\n' \
   > "${REPO}/engine/overlay/chrome/browser/ui/zan/zan_invar_abi.h"
@@ -242,7 +261,10 @@ git -C "${REPO}" commit -q -m "rename the ABI header"
 POST_RENAME_SHA="$(git -C "${REPO}" rev-parse HEAD)"
 assert_case "pr-engine-abi-renamed" pull_request "${PRE_RENAME_SHA}" "" "${POST_RENAME_SHA}" linux false true true true
 assert_case "push-main-engine-abi-renamed" push "" "${PRE_RENAME_SHA}" "${POST_RENAME_SHA}" linux false true true true
+REPO="${FIXTURE}"
+}
 
+part_paths_more() { # sections 5c-11: offline tests, fail-closed paths, renames, the bulk diff, fallbacks, leak_long
 # 5c. An offline test beside its runners (ui/scripts/*_test.{py,cc,cc.in}) -> ui without browser; anything below
 #     ui/scripts/ (real_browser/ is what the cases run), and every other script, keeps it
 for OFFLINE in ui/scripts/store_io_test.py ui/scripts/win_layout_policy_test.cc ui/scripts/window_padding_test.cc.in \
@@ -264,8 +286,7 @@ assert_case "pr-offline-test-and-real-browser" pull_request "${BASE_SHA}" "" "${
 HEAD="$(commit_paths ui/scripts/store_io_test.py ui/deps.env)"
 assert_case "pr-offline-test-and-deps-env" pull_request "${BASE_SHA}" "" "${HEAD}" false true true true true
 #     an offline test moved under real_browser/ is a change to real_browser/ (and one moved out of it too)
-git -C "${REPO}" checkout -q -f "${BASE_SHA}"
-git -C "${REPO}" clean -fdq
+own_tree offline-move
 mkdir -p "${REPO}/ui/scripts/real_browser"
 printf 'import unittest\n\n\nclass ProbeTest(unittest.TestCase):\n    def test_probe(self):\n        self.assertTrue(True)\n' \
   > "${REPO}/ui/scripts/probe_test.py"
@@ -277,6 +298,7 @@ git -C "${REPO}" commit -q -m "move the test under real_browser"
 POST_RENAME_SHA="$(git -C "${REPO}" rev-parse HEAD)"
 assert_case "pr-offline-test-moved-into-real-browser" pull_request "${PRE_RENAME_SHA}" "" "${POST_RENAME_SHA}" false false true true
 assert_case "pr-offline-test-moved-out-of-real-browser" pull_request "${POST_RENAME_SHA}" "" "${PRE_RENAME_SHA}" false false true true
+REPO="${FIXTURE}"
 
 # 6. Classifier script & its test -> the Linux updater only (it runs test-classify-ci-changes.sh)
 HEAD="$(commit_paths .github/scripts/classify-ci-changes.sh .github/scripts/test-classify-ci-changes.sh)"
@@ -294,8 +316,7 @@ HEAD="$(commit_paths .github/workflows/release.yml)"
 assert_case "fail-closed-release-yml" pull_request "${BASE_SHA}" "" "${HEAD}" true true true true false
 
 # 8. Moving/renaming a native file to docs/ must still classify the deleted source path (--no-renames)
-git -C "${REPO}" checkout -q -f "${BASE_SHA}"
-git -C "${REPO}" clean -fdq
+own_tree native-to-docs
 mkdir -p "${REPO}/ui/packages/zan_shell/src" "${REPO}/docs"
 printf 'pub fn panel() -> Int { 42 }\n' > "${REPO}/ui/packages/zan_shell/src/movable.pion"
 git -C "${REPO}" add ui/packages/zan_shell/src/movable.pion
@@ -306,14 +327,14 @@ git -C "${REPO}" commit -q -m "move native source to docs"
 POST_RENAME_SHA="$(git -C "${REPO}" rev-parse HEAD)"
 assert_case "pr-rename-native-to-docs" pull_request "${PRE_RENAME_SHA}" "" "${POST_RENAME_SHA}" false false true true
 assert_case "push-main-rename-native-to-docs" push "" "${PRE_RENAME_SHA}" "${POST_RENAME_SHA}" false false true true
+REPO="${FIXTURE}"
 
 # 9. Large batch (>80 KB path list): single ci.yml vs ci.yml + 1,600 docs must match identically (zero SIGPIPE)
 HEAD_SINGLE="$(commit_paths .github/workflows/ci.yml)"
 assert_case "pr-ci-yml-single" pull_request "${BASE_SHA}" "" "${HEAD_SINGLE}" true true true true true
 assert_case "push-ci-yml-single" push "" "${BASE_SHA}" "${HEAD_SINGLE}" true true true true true
 
-git -C "${REPO}" checkout -q -f "${BASE_SHA}"
-git -C "${REPO}" clean -fdq
+own_tree bulk
 python3 - "${REPO}" <<'PY'
 import pathlib, sys
 repo = pathlib.Path(sys.argv[1])
@@ -332,8 +353,10 @@ BULK_BYTES="$(git -C "${REPO}" diff --no-renames --name-only "${BASE_SHA}" "${HE
 if [[ "${BULK_BYTES}" -lt 80000 ]]; then
   fail "bulk diff fixture too small (${BULK_BYTES} bytes, expected >= 80000)"
 fi
+echo "${BULK_BYTES}" > "${WORK}/bulk_bytes"
 assert_case "pr-ci-yml-plus-1600-docs" pull_request "${BASE_SHA}" "" "${HEAD_BULK}" true true true true true
 assert_case "push-ci-yml-plus-1600-docs" push "" "${BASE_SHA}" "${HEAD_BULK}" true true true true true
+REPO="${FIXTURE}"
 
 # 10. push: main WITHOUT reachable before SHA falls back to all true (leak_long too: what changed cannot be told)
 HEAD="$(commit_paths docs/only.md)"
@@ -372,8 +395,7 @@ HEAD="$(commit_paths $'ui/packages/proto/a\nui/deps.env')"
 assert_case "pr-leak-short-newline-not-listed" pull_request "${BASE_SHA}" "" "${HEAD}" false false true true false
 
 # a listed file moved out of the list and changed still counts under the name it had (--no-renames)
-git -C "${REPO}" checkout -q -f "${BASE_SHA}"
-git -C "${REPO}" clean -fdq
+own_tree entry-rename
 mkdir -p "${REPO}/ui/packages/zan_shell/src"
 printf 'fn attach() {}\nfn detach() {}\nfn frame() {}\nfn resize() {}\nfn insets() {}\n' > "${REPO}/ui/packages/zan_shell/src/entry.pion"
 git -C "${REPO}" add ui/packages/zan_shell/src/entry.pion
@@ -388,11 +410,11 @@ if [[ "$(git -C "${REPO}" diff --name-status -M "${PRE_RENAME_SHA}" "${POST_RENA
 fi
 assert_case "pr-leak-long-renamed-and-changed" pull_request "${PRE_RENAME_SHA}" "" "${POST_RENAME_SHA}" false false true true true
 assert_case "push-main-leak-long-renamed-and-changed" push "" "${PRE_RENAME_SHA}" "${POST_RENAME_SHA}" false false true true true
+REPO="${FIXTURE}"
 
 # verify-native-ui.sh missing from the repository, or failing: the long form stays due
 for BROKEN in missing failing; do
-  git -C "${REPO}" checkout -q -f "${BASE_SHA}"
-  git -C "${REPO}" clean -fdq
+  own_tree "broken-${BROKEN}"
   if [[ "${BROKEN}" == "missing" ]]; then
     git -C "${REPO}" rm -q ui/scripts/verify-native-ui.sh
   else
@@ -405,8 +427,11 @@ for BROKEN in missing failing; do
   git -C "${REPO}" add docs/after.md
   git -C "${REPO}" commit -q -m "docs on top"
   assert_case "pr-leak-long-script-${BROKEN}" pull_request "${BROKEN_SHA}" "" "$(git -C "${REPO}" rev-parse HEAD)" false false false false true
+  REPO="${FIXTURE}"
 done
+}
 
+part_held() { # sections 12-14: ci.yml's gates and the classifier held to what is read
 # 12. Draft and ready PRs have identical gates. Also verify that leak_long reaches the leak gate.
 python3 - "${CI_YML}" <<'PY'
 import os, re, sys
@@ -466,6 +491,18 @@ for label, ui, ev, draft, want in cases:
     got = eval_gh_if(expr, ui, ev, draft)
     if got != want:
         sys.exit(f"native-ui if check failed ({label}): got={got}, want={want}, expr={expr!r}")
+
+# the native UI gate in two halves: Linux runs verify-native-ui.sh's offline steps whenever macOS runs the rest
+m_off = re.search(r"(?m)^  native-ui-offline:\n(?P<body>(?:(?:    .*|)\n)+?)(?=^  [a-zA-Z0-9_-]+:|\Z)", text)
+if not m_off or "        run: bash ui/scripts/verify-native-ui.sh --offline-only\n" not in m_off.group("body"):
+    sys.exit("ci.yml native-ui-offline must run bash ui/scripts/verify-native-ui.sh --offline-only")
+if "    runs-on: ubuntu-latest\n" not in m_off.group("body") or "continue-on-error" in m_off.group("body"):
+    sys.exit("ci.yml native-ui-offline must run on ubuntu-latest and stop on a failure")
+if "          bash ui/scripts/verify-native-ui.sh --macos-only\n" not in m_mac.group("body"):
+    sys.exit("ci.yml native-ui must run bash ui/scripts/verify-native-ui.sh --macos-only")
+m_off_if = re.search(r"(?m)^    if:\s*(.+)$", m_off.group("body"))
+if not m_off_if or not m_off_if.group(1).strip().startswith(expr + " && "):
+    sys.exit(f"ci.yml native-ui-offline must run whenever native-ui does outside a schedule: {m_off_if and m_off_if.group(1)!r}")
 
 m_win = re.search(r"(?m)^  native-ui-win:\n(?P<body>(?:(?:    .*|)\n)+?)(?=^  [a-zA-Z0-9_-]+:|\Z)", text)
 if not m_win or "if: needs.changes.outputs.ui == 'true'" not in m_win.group("body"):
@@ -884,7 +921,9 @@ python3 "${WORK}/held_scan.py" "${SCAN}" > "${WORK}/rescanned.txt"
 if ! cmp -s "${WORK}/scanned.txt" "${WORK}/rescanned.txt"; then
   fail "the scan's fixture did not come back to what it was after the cases that stop it"
 fi
+}
 
+part_queue_cold() { # sections 15-16: merge groups and sidebar_cold
 # 15. merge_group: the queued group is classified by merge_group.base_sha..head_sha like a pull request (never a
 #     full-matrix fallback when the base is there), several PRs in one group add up, and a missing or unreachable
 #     base fails closed
@@ -893,16 +932,13 @@ assert_case "merge-group-docs-only" merge_group "${BASE_SHA}" "" "${HEAD}" false
 HEAD="$(commit_paths ui/packages/zan_shell/src/sidebar.pion)"
 assert_case "merge-group-ui" merge_group "${BASE_SHA}" "" "${HEAD}" false false true true
 HEAD="$(commit_paths updater/cmd/zan-updater/main.go)"
-mkdir -p "${REPO}/ui/packages/zan_shell/src"
-printf 'second queued pr\n' >> "${REPO}/ui/packages/zan_shell/src/sidebar.pion"
-git -C "${REPO}" add -- ui/packages/zan_shell/src/sidebar.pion
-git -C "${REPO}" commit -q -m "second queued pr"
-assert_case "merge-group-two-prs-add-up" merge_group "${BASE_SHA}" "" "$(git -C "${REPO}" rev-parse HEAD)" true true true true
+SECOND_PR="$(PARENT="${HEAD}" commit_paths ui/packages/zan_shell/src/sidebar.pion)"
+assert_case "merge-group-two-prs-add-up" merge_group "${BASE_SHA}" "" "${SECOND_PR}" true true true true
 assert_case "merge-group-empty-base" merge_group "" "" "${HEAD}" true true true true true
 assert_case "merge-group-unreachable-base" merge_group "deadbeefdeadbeefdeadbeefdeadbeefdeadbeef" "" "${HEAD}" true true true true true
 # a merge_group run takes neither the pull request's base nor the push's before SHA
 HEAD="$(commit_paths docs/queued.md)"
-OUT_FILE="${WORK}/out.txt"
+OUT_FILE="${WORK}/out.${PART}.txt"
 : > "${OUT_FILE}"
 EVENT_NAME=merge_group PR_BASE_SHA="${BASE_SHA}" PUSH_BEFORE_SHA="${BASE_SHA}" MERGE_GROUP_BASE_SHA="" HEAD_SHA="${HEAD}" \
   REPO_DIR="${REPO}" GITHUB_OUTPUT="${OUT_FILE}" bash "${SCRIPT}" 2>/dev/null
@@ -912,7 +948,7 @@ PASS_COUNT=$((PASS_COUNT + 1))
 # 16. sidebar_cold: what review.py --mode cold-inputs reads switches it on; the rest of the repository does not, and
 #     every fallback keeps it on
 assert_cold() { # <name> <event> <base> <head> <want>
-  local out_file="${WORK}/out.txt" push_before=""
+  local out_file="${WORK}/out.${PART}.txt" push_before=""
   local base="$3"
   if [[ "$2" == "push" ]]; then
     push_before="$3"
@@ -974,7 +1010,9 @@ while IFS= read -r HELD_PATH; do
   HEAD="$(commit_paths "${HELD_PATH}")"
   assert_cold "sidebar-cold-held-${HELD_PATH}" pull_request "${BASE_SHA}" "${HEAD}" true
 done < "${WORK}/cold-held.txt"
+}
 
+part_workflows() { # section 17 and pr-redlines.yml
 # 17. The workflows wired for the merge queue and Integration Required: merge_group on the three required workflows,
 #     the merge_group SHAs reaching the classifier, the cold input job, and Integration Required needing every other
 #     job of ci.yml under the very if: the judge assumes
@@ -1106,51 +1144,65 @@ redlines 1 "" EVENT_NAME=push PUSH_BEFORE_SHA=deadbeefdeadbeefdeadbeefdeadbeefde
 
 # the same against the real check-pr-budget.sh on a copy of this repository: a batch of two +700-line PRs pushed to
 # main passes (the per-PR cap is reported), one +1,400-line commit still fails it, and a .tsx in the batch fails
-RB="${WORK}/redlines-batch"
-rm -rf "${RB}"
-git clone -q --shared --no-checkout "${ROOT}" "${RB}"
-git -C "${RB}" checkout -q --detach "$(git -C "${ROOT}" rev-parse HEAD)"
-RB_BASE="$(git -C "${RB}" rev-parse HEAD)"
-rb_commit() { # <file> <lines> [message]
-  mkdir -p "${RB}/$(dirname -- "$1")"
-  seq 1 "$2" | sed 's/^/batch line /' >> "${RB}/$1"
-  git -C "${RB}" add -- "$1"
-  git -C "${RB}" -c user.name="Peng Xiao" -c user.email=pengxiao@outlook.com commit -q -m "${3:-batch}"
-}
-rb_run() { # <want exit> <name>
-  local rc=0
-  (cd "${RB}" && env -i PATH="${PATH}" HOME="${HOME}" EVENT_NAME=push PUSH_BEFORE_SHA="${RB_BASE}" \
-    bash -e "${WORK}/redlines-run.sh") > "${WORK}/redlines-batch.log" 2>&1 || rc=$?
-  if [[ "${rc}" -ne "$1" ]]; then
-    fail "pr-redlines.yml with check-pr-budget.sh ($2): exit ${rc}, want $1
-$(tail -5 "${WORK}/redlines-batch.log")"
+#     (each batch on a clone of its own, the three side by side)
+rb_case() { # <name> <want exit> <what its log must hold, or ""> <what it says when it does not> <file:lines:message>...
+  local name="$1" want="$2" text="$3" missing="$4" rb="${WORK}/redlines-batch-$1" base rc=0 spec file lines message
+  shift 4
+  git clone -q --shared --no-checkout "${ROOT}" "${rb}"
+  git -C "${rb}" checkout -q --detach "$(git -C "${ROOT}" rev-parse HEAD)"
+  base="$(git -C "${rb}" rev-parse HEAD)"
+  for spec in "$@"; do
+    IFS=: read -r file lines message <<< "${spec}"
+    mkdir -p "${rb}/$(dirname -- "${file}")"
+    seq 1 "${lines}" | sed 's/^/batch line /' >> "${rb}/${file}"
+    git -C "${rb}" add -- "${file}"
+    git -C "${rb}" -c user.name="Peng Xiao" -c user.email=pengxiao@outlook.com commit -q -m "${message}"
+  done
+  (cd "${rb}" && env -i PATH="${PATH}" HOME="${HOME}" EVENT_NAME=push PUSH_BEFORE_SHA="${base}" \
+    bash -e "${WORK}/redlines-run.sh") > "${rb}.log" 2>&1 || rc=$?
+  if [[ "${rc}" -ne "${want}" ]]; then
+    fail "pr-redlines.yml with check-pr-budget.sh (${name}): exit ${rc}, want ${want}
+$(tail -5 "${rb}.log")"
   fi
-  PASS_COUNT=$((PASS_COUNT + 1))
+  if [[ -n "${text}" ]] && ! grep -q -- "${text}" "${rb}.log"; then
+    fail "${missing}"
+  fi
 }
-rb_commit docs/batch-a.txt 700 "first pr"
-rb_commit docs/batch-b.txt 700 "second pr"
-rb_run 0 "two +700-line PRs pushed together"
-grep -q '^NOTE: merge group diff (+1400 lines)' "${WORK}/redlines-batch.log" || fail "the batch push did not report the cap"
-git -C "${RB}" reset -q --hard "${RB_BASE}"
-rb_commit docs/batch-c.txt 1400 "one large pr"
-rb_run 1 "one +1,400-line commit"
-git -C "${RB}" reset -q --hard "${RB_BASE}"
-rb_commit docs/batch-a.txt 700 "first pr"
-rb_commit ui/sample.tsx 3 "second pr"
-rb_run 1 "a .tsx in the batch"
-grep -q 'zero-React red line violated' "${WORK}/redlines-batch.log" || fail "the batch .tsx was not refused as a red line"
+RB_RUNS=()
+rb_case "two +700-line PRs pushed together" 0 '^NOTE: merge group diff (+1400 lines)' "the batch push did not report the cap" \
+  "docs/batch-a.txt:700:first pr" "docs/batch-b.txt:700:second pr" &
+RB_RUNS+=("$!")
+rb_case "one +1,400-line commit" 1 "" "" "docs/batch-c.txt:1400:one large pr" &
+RB_RUNS+=("$!")
+rb_case "a .tsx in the batch" 1 'zero-React red line violated' "the batch .tsx was not refused as a red line" \
+  "docs/batch-a.txt:700:first pr" "ui/sample.tsx:3:second pr" &
+RB_RUNS+=("$!")
+# every batch waited for before any failure is told (none left writing to WORK when it goes)
+RB_FAILED=0
+for RB_RUN in "${RB_RUNS[@]}"; do
+  if wait "${RB_RUN}"; then
+    PASS_COUNT=$((PASS_COUNT + 1))
+  else
+    RB_FAILED=$((RB_FAILED + 1))
+  fi
+done
+if [[ "${RB_FAILED}" -gt 0 ]]; then
+  fail "${RB_FAILED} batch(es) of pr-redlines.yml with check-pr-budget.sh failed (above)"
+fi
+}
 
+part_judge() { # section 18: integration-required.py
 # 18. integration-required.py judged on toJSON(needs) as Actions hands it over: a due job must succeed, a job not due
 #     must be skipped, and a failed or malformed classification, a cancellation, a due job skipped, a job that ran
 #     although not due, or a needs set out of step with the table each fail it
 python3 - "${JUDGE}" <<'PY'
 import json, os, subprocess, sys
 judge = sys.argv[1]
-JOBS = ("updater", "updater-win", "updater-win-sfx", "win-installer-smoke", "native-ui", "native-ui-win", "browser-mac", "browser-win", "sidebar-cold-inputs")
+JOBS = ("updater", "updater-win", "updater-win-sfx", "win-installer-smoke", "native-ui", "native-ui-offline", "native-ui-win", "browser-mac", "browser-win", "sidebar-cold-inputs")
 FALSE = dict(updater="false", updater_win="false", installer="false", ui="false", browser="false", leak_long="false",
              sidebar_cold="false")
 DUE = {"updater": "updater", "updater-win": "updater_win", "updater-win-sfx": "updater_win", "win-installer-smoke": "installer", "native-ui": "ui",
-       "native-ui-win": "ui", "browser-mac": "browser", "browser-win": "browser", "sidebar-cold-inputs": "sidebar_cold"}
+       "native-ui-offline": "ui", "native-ui-win": "ui", "browser-mac": "browser", "browser-win": "browser", "sidebar-cold-inputs": "sidebar_cold"}
 
 def needs(outputs=None, changes="success", **results):
     outputs = {**FALSE, **(outputs or {})}
@@ -1185,6 +1237,8 @@ cases = [
     ("due job cancelled", needs(ALL, native_ui_win="cancelled"), {}, 1),
     ("due job skipped", needs({"sidebar_cold": "true"}, sidebar_cold_inputs="skipped"), {}, 1),
     ("merge group: native-ui skipped although due", needs({"ui": "true"}, native_ui="skipped"), {"event": "merge_group", "draft": ""}, 1),
+    ("merge group: native-ui-offline failed", needs({"ui": "true"}, native_ui_offline="failure"), {"event": "merge_group", "draft": ""}, 1),
+    ("merge group: ui on both halves of the native UI gate", needs({"ui": "true"}), {"event": "merge_group", "draft": ""}, 0),
     ("job not due ran anyway", needs(win_installer_smoke="success"), {}, 1),
     ("job not due failed", needs(updater_win="failure"), {}, 1),
     ("ZANSFX02 acceptance failed", needs({"updater_win": "true"}, updater_win_sfx="failure"), {}, 1),
@@ -1224,8 +1278,11 @@ cases.extend([
     ("empty dispatch", needs(), {"event": "workflow_dispatch"}, 1),
     ("unknown event", needs(), {"event": "unknown"}, 1),
 ])
-for label, n, kw, want in cases:
-    rc, out = run(n, **kw)
+# each case is a run of the judge of its own: side by side, judged in order
+from concurrent.futures import ThreadPoolExecutor
+with ThreadPoolExecutor(max_workers=max(2, os.cpu_count() or 2)) as pool:
+    results = list(pool.map(lambda case: run(case[1], **case[2]), cases))
+for (label, n, kw, want), (rc, out) in zip(cases, results):
     if rc != want:
         sys.exit(f"integration-required.py ({label}): exit {rc}, want {want}\n{out}")
 for label, raw in (("NEEDS_JSON empty", ""), ("NEEDS_JSON not JSON", "{"), ("NEEDS_JSON a list", "[]")):
@@ -1239,7 +1296,9 @@ for want in ("FAIL  updater: due, result 'failure'", "FAIL  native-ui: due, resu
 print(len(cases) + 4)
 PY
 PASS_COUNT=$((PASS_COUNT + 1))
+}
 
+part_main() { # section 19: the main classifier against an Actions stub
 # 19. Exercise the real main classifier with a local Actions API stub and actual Git history.
 check_main() {
   local head="$1"
@@ -1322,7 +1381,8 @@ def check(label, want, mq=group, recent=(warm,), succeeded=writers, ref="refs/he
     if active != want:
         sys.exit(f"main {event} {label}: {active}, want {want}")
 
-if mode == "normal":
+# the push and scheduled checks in three runs of their own (queue, window, scheduled), side by side
+if mode == "queue":
     for event in ("push", "workflow_dispatch", "schedule"):
         check(event, set(), recent=[run("push", 0, id=2), run(event)])
     for field, value in (("head_sha", base), ("status", "in_progress"), ("event", "push"),
@@ -1331,6 +1391,7 @@ if mode == "normal":
         check(field, full, mq={**group, field: value})
     check("API error", full, mq=None)
     check("other branch", full, ref="refs/heads/topic")
+elif mode == "window":
     check("only no-op runs", verified, recent=[run("push", id=2)])
     check("skipped writers", verified, succeeded=[])
     check("wrong branch", verified, recent=[run("push", head_branch="topic")])
@@ -1366,7 +1427,7 @@ if mode == "normal":
     os.chdir(repo)
     if reuse(head, False, verified, timeout_api, datetime.now(timezone.utc)) != {"browser", "leak_long", "updater"}:
         sys.exit("timeout discarded a queue proof or an earlier cache hit")
-
+elif mode == "scheduled":
     same = [run("schedule", 23, head_sha=head)]
     check("same SHA", set(), event="schedule", recent=same)
     check("partial", scheduled - {"ui"}, event="schedule", recent=same, succeeded=[mac, win])
@@ -1384,18 +1445,62 @@ else:
 server.shutdown()
 server.server_close()
 PYTEST
-  PASS_COUNT=$((PASS_COUNT + 1))
 }
-check_main "$(commit_paths .github/workflows/ci.yml)" normal
-check_main "$(commit_paths docs/guide.md)" schedule-
-check_main "$(commit_paths ui/packages/zan_shell/src/sidebar.pion)" schedule-ui
-check_main "$(commit_paths installer/ui/src/main.pion)" schedule-installer
-check_main "$(commit_paths updater/cmd/zan-launcher/main.go)" schedule-updater_win-installer
-check_main "$(commit_paths engine/VERSION)" schedule-sidebar_cold
-check_main "$(commit_paths ui/deps.env)" schedule-ui-installer
+MAIN_RUNS=()
+main_case() { # <head> <mode>: check_main in the background, each with its own Actions stub
+  check_main "$@" &
+  MAIN_RUNS+=("$!")
+}
+CI_HEAD="$(commit_paths .github/workflows/ci.yml)"
+for MODE in queue window scheduled; do
+  main_case "${CI_HEAD}" "${MODE}"
+done
+main_case "$(commit_paths docs/guide.md)" schedule-
+main_case "$(commit_paths ui/packages/zan_shell/src/sidebar.pion)" schedule-ui
+main_case "$(commit_paths installer/ui/src/main.pion)" schedule-installer
+main_case "$(commit_paths updater/cmd/zan-launcher/main.go)" schedule-updater_win-installer
+main_case "$(commit_paths engine/VERSION)" schedule-sidebar_cold
+main_case "$(commit_paths ui/deps.env)" schedule-ui-installer
 for input in ui/deps.env installer/deps.env go.mod go.sum updater/go.mod updater/go.sum engine/VERSION \
   engine-manifest.json engine/patches/manifest.json; do
-  check_main "$(commit_paths .github/workflows/ci.yml "${input}")" "${input}"
+  main_case "$(commit_paths .github/workflows/ci.yml "${input}")" "${input}"
 done
+# every check waited for before any failure is told (none left writing to WORK when it goes)
+MAIN_FAILED=0
+for MAIN_RUN in "${MAIN_RUNS[@]}"; do
+  if wait "${MAIN_RUN}"; then
+    PASS_COUNT=$((PASS_COUNT + 1))
+  else
+    MAIN_FAILED=$((MAIN_FAILED + 1))
+  fi
+done
+if [[ "${MAIN_FAILED}" -gt 0 ]]; then
+  fail "${MAIN_FAILED} check(s) of the main classifier failed (above)"
+fi
 
+}
+
+# The parts run side by side, each in a subshell with a PASS_COUNT of its own and its output kept apart, shown in
+# order once all have ended; one that fails fails the whole.
+PARTS=(part_paths part_paths_more part_held part_queue_cold part_workflows part_judge part_main)
+PART_PIDS=()
+for PART in "${PARTS[@]}"; do
+  (PASS_COUNT=0; SECONDS=0; "${PART}"; echo "${PASS_COUNT}" > "${WORK}/${PART}.passed"
+    echo "test-classify-ci-changes: ${PART}: ${PASS_COUNT} checks in ${SECONDS}s") > "${WORK}/${PART}.log" 2>&1 &
+  PART_PIDS+=("$!")
+done
+FAILED_PARTS=()
+for i in "${!PARTS[@]}"; do
+  if ! wait "${PART_PIDS[$i]}" || [[ ! -s "${WORK}/${PARTS[$i]}.passed" ]]; then
+    FAILED_PARTS+=("${PARTS[$i]}")
+  fi
+  cat "${WORK}/${PARTS[$i]}.log" >&2
+done
+if [[ "${#FAILED_PARTS[@]}" -gt 0 ]]; then
+  fail "${FAILED_PARTS[*]} failed (above)"
+fi
+for PART in "${PARTS[@]}"; do
+  PASS_COUNT=$((PASS_COUNT + $(cat "${WORK}/${PART}.passed")))
+done
+BULK_BYTES="$(cat "${WORK}/bulk_bytes")"
 echo "test-classify-ci-changes: PASS (${PASS_COUNT} checks, bulk_bytes=${BULK_BYTES})"

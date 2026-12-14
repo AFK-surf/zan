@@ -29,6 +29,7 @@ JOBS = {
     "updater-win-sfx": job("updater_win", "pull_request", "schedule"),
     "win-installer-smoke": job("installer", "pull_request"),
     "native-ui": job("ui", "pull_request"),
+    "native-ui-offline": job("ui", "pull_request", "schedule"),
     "native-ui-win": job("ui", "pull_request"),
     "browser-mac": job("browser", "pull_request", "schedule"),
     "browser-win": job("browser", "pull_request", "schedule"),

@@ -45,6 +45,16 @@ if [ -z "${PIONC:-}" ]; then
 fi
 PIONC="${PIONC:-pionc}"
 
+# Which steps run: all of them by default (what to run before a push), or one of CI's two halves. `--offline-only`
+# is steps 1-1b, which need no toolchain and no Mac (CI's Linux native-ui-offline job); `--macos-only` is steps 2-4,
+# the Pion tests, the cdylib and the AppKit gates (CI's macos-15 native-ui job). Either is followed by the usual
+# arguments (`--base <ref>` for step 1).
+STEPS=all
+case "${1:-}" in
+  --offline-only) STEPS=offline; shift ;;
+  --macos-only) STEPS=macos; shift ;;
+esac
+
 # Fast loop while iterating: `verify-native-ui.sh --fast <shell_ui|zan_shell> [test name filter]`
 # runs that package's tests only (seconds). The full gate below still runs once before a push.
 if [ "${1:-}" = "--fast" ]; then
@@ -57,6 +67,12 @@ if [ "${1:-}" = "--fast" ]; then
   exit 0
 fi
 
+GATE_DIR=""
+TMP_BIN=""
+LEAK_BIN=""
+trap 'rm -rf "$GATE_DIR" "$TMP_BIN" "$LEAK_BIN"' EXIT
+
+if [ "$STEPS" != macos ]; then
 # 1. Verify zero Glass::liquid, zero liquid_toggle_node, and zero unauthorized `<lg::TextField>`/`<lg::Button>`
 #    across BOTH `ui/packages/zan_shell` and vendored `ui/packages/shell_ui`
 #    (material rule: sidebar has 0 glass; floating overlays use single-layer outer glass shells with flat interior controls).
@@ -96,8 +112,7 @@ SANITIZE_FLAGS=()
 if [ "$(uname -s)" = "Darwin" ] || [ "$(uname -s)" = "Linux" ]; then
   SANITIZE_FLAGS=(-fsanitize=address,undefined -fno-omit-frame-pointer)
 fi
-GATE_DIR="$(mktemp -d -t zan_cpp20_tests)"
-trap 'rm -rf "$GATE_DIR"' EXIT
+GATE_DIR="$(mktemp -d -t zan_cpp20_tests.XXXXXX)"
 # Auto-discover and run all independent C++20 (*.cc) and Python (*_test.py) offline unit
 # tests in parallel (bounded by CPU count), preserving deterministic output ordering.
 ROOT="$ROOT" CXX="$CXX_BIN" GATE_DIR="$GATE_DIR" \
@@ -161,6 +176,10 @@ if failed:
     sys.exit(1)
 print(f"CPP20_OFFLINE_TESTS_OK: {len(results)}/{len(results)} passed (auto-discovered, {workers}-way parallel)")
 PY
+fi
+if [ "$STEPS" = offline ]; then
+  exit 0
+fi
 
 # 2. Run Pion + Invar headless ui::Tester & lg::assert_apple_ui unit tests.
 (cd "$ROOT" && "$PIONC" test ui/packages/shell_ui)
@@ -172,13 +191,27 @@ python3 -I "$ROOT/ui/scripts/tests/legacy-045/replay.py"
 if [ "$(uname -s)" = "Darwin" ]; then
   mkdir -p "$ROOT/ui/out"
   DYLIB="$ROOT/ui/out/libzan_invar_shell.dylib"
-  (cd "$ROOT" && "$PIONC" build --no-main --emit-cdylib "$DYLIB" ui/packages/zan_shell)
-  TMP_BIN="$(mktemp -t zan_appkit_smoke)"
-  LEAK_BIN="$(mktemp -t zan_appkit_leak_gate)"
-  trap 'rm -rf "$GATE_DIR"; rm -f "$TMP_BIN" "$LEAK_BIN"' EXIT
+  TMP_BIN="$(mktemp -t zan_appkit_smoke.XXXXXX)"
+  LEAK_BIN="$(mktemp -t zan_appkit_leak_gate.XXXXXX)"
+  # The two harnesses build beside the cdylib (they only link it at run time); each compile's exit is checked.
   clang -fobjc-arc -O2 -framework Cocoa \
     -I"$ROOT/engine/overlay/chrome/browser/ui/zan" \
-    "$ROOT/ui/scripts/appkit_smoke.m" -o "$TMP_BIN"
+    "$ROOT/ui/scripts/appkit_smoke.m" -o "$TMP_BIN" &
+  SMOKE_CC=$!
+  clang -fobjc-arc -O2 -framework Cocoa \
+    -I"$ROOT/engine/overlay/chrome/browser/ui/zan" \
+    "$ROOT/ui/scripts/appkit_leak_gate.m" -o "$LEAK_BIN" &
+  LEAK_CC=$!
+  CDYLIB_RC=0
+  (cd "$ROOT" && "$PIONC" build --no-main --emit-cdylib "$DYLIB" ui/packages/zan_shell) || CDYLIB_RC=$?
+  SMOKE_CC_RC=0
+  wait "$SMOKE_CC" || SMOKE_CC_RC=$?
+  LEAK_CC_RC=0
+  wait "$LEAK_CC" || LEAK_CC_RC=$?
+  if [ "$CDYLIB_RC" != 0 ] || [ "$SMOKE_CC_RC" != 0 ] || [ "$LEAK_CC_RC" != 0 ]; then
+    echo "ERROR: build failed (cdylib exit $CDYLIB_RC, appkit_smoke.m exit $SMOKE_CC_RC, appkit_leak_gate.m exit $LEAK_CC_RC)" >&2
+    exit 1
+  fi
   "$TMP_BIN" "$DYLIB"
 
   # 4. Leak gate: a surface attached and detached gives its memory back (appkit_leak_gate.m says how it is judged).
@@ -198,20 +231,18 @@ if [ "$(uname -s)" = "Darwin" ]; then
     echo "ERROR: ZAN_LEAK_LONG=$LEAK_LONG is not 0 or 1" >&2
     exit 1
   fi
-  clang -fobjc-arc -O2 -framework Cocoa \
-    -I"$ROOT/engine/overlay/chrome/browser/ui/zan" \
-    "$ROOT/ui/scripts/appkit_leak_gate.m" -o "$LEAK_BIN"
   #    First that the gate can fail, in a few rounds each: a setting that is not valid, a memory reading that fails
   #    (named by surface and stretch), and memory kept on one surface, which must fail that surface and no other.
+  #    The eight are independent short runs, so they run side by side, each into a log of its own, and are judged one
+  #    by one once all have ended; the two real measurements below still run alone, one after the other.
+  SELF_DIR="$(mktemp -d -t zan_leak_self_check.XXXXXX)"
+  trap 'rm -rf "$GATE_DIR" "$TMP_BIN" "$LEAK_BIN" "$SELF_DIR"' EXIT
+  SELF_CHECKS=()
   leak_gate_fails() { # <exit code> <what its one FAIL line must hold> <settings...>
-    local want="$1" text="$2" out rc=0
-    shift 2
-    out="$(env "$@" "$LEAK_BIN" "$DYLIB" 2>&1)" || rc=$?
-    if [ "$rc" != "$want" ] || [ "$(grep -c '^FAIL: ' <<<"$out")" != "1" ] || ! grep -qF -- "FAIL: Leak gate: $text" <<<"$out"; then
-      echo "ERROR: leak gate self-check: with $* it exited $rc (want $want, and one FAIL line holding '$text'):" >&2
-      echo "$out" >&2
-      exit 1
-    fi
+    local n="${#SELF_CHECKS[@]}"
+    printf '%s\n%s\n%s\n' "$1" "$2" "${*:3}" >"$SELF_DIR/$n.want"
+    (rc=0; env "${@:3}" "$LEAK_BIN" "$DYLIB" >"$SELF_DIR/$n.out" 2>&1 || rc=$?; echo "$rc" >"$SELF_DIR/$n.rc") &
+    SELF_CHECKS+=("$!")
   }
   leak_gate_fails 2 'ZAN_LEAK_STRETCH=oops is not' ZAN_LEAK_STRETCH=oops ZAN_LEAK_WARM=0
   leak_gate_fails 2 'ZAN_LEAK_STRETCH=0 is not' ZAN_LEAK_STRETCH=0
@@ -225,6 +256,25 @@ if [ "$(uname -s)" = "Darwin" ]; then
     leak_gate_fails 80 "$SURFACE keeps at least" ZAN_LEAK_WARM=4 ZAN_LEAK_STRETCH=4 ZAN_LEAK_LIMIT_KB=1000 \
       ZAN_LEAK_SELFTEST_KB=4096 ZAN_LEAK_SELFTEST_SURFACE="$SURFACE"
   done
+  SELF_FAILED=0
+  for n in "${!SELF_CHECKS[@]}"; do
+    wait "${SELF_CHECKS[$n]}" || true
+    { read -r want; read -r text; read -r settings; } <"$SELF_DIR/$n.want"
+    rc="$(cat "$SELF_DIR/$n.rc" 2>/dev/null || echo none)"
+    out="$(cat "$SELF_DIR/$n.out" 2>/dev/null || true)"
+    if [ "$rc" != "$want" ] || [ "$(grep -c '^FAIL: ' <<<"$out")" != "1" ] || ! grep -qF -- "FAIL: Leak gate: $text" <<<"$out"; then
+      echo "ERROR: leak gate self-check: with $settings it exited $rc (want $want, and one FAIL line holding '$text'):" >&2
+      echo "$out" >&2
+      SELF_FAILED=1
+    fi
+  done
+  if [ "$SELF_FAILED" != 0 ]; then
+    exit 1
+  fi
+  if [ "${#SELF_CHECKS[@]}" != 8 ]; then
+    echo "ERROR: leak gate self-check: ${#SELF_CHECKS[@]} checks ran, want 8" >&2
+    exit 1
+  fi
   echo "LEAK_GATE_SELF_CHECK_OK: 8/8 failed as they must"
   ZAN_LEAK_LONG=0 "$LEAK_BIN" "$DYLIB"
   if [ "$LEAK_LONG" = "1" ]; then

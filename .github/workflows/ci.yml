@@ -983,7 +983,7 @@ jobs:
           ZAN_LEAK_LONG: ${{ needs.changes.outputs.leak_long == 'true' && '1' || '0' }}
         run: |
           chmod +x "$PIONC" "$PION_QBE"
-          bash ui/scripts/verify-native-ui.sh
+          bash ui/scripts/verify-native-ui.sh --macos-only
           if [[ "${{ needs.changes.outputs.browser }}" == true ]]; then
             python3 -B ui/scripts/real_browser/build_trace.py
           fi
@@ -1035,6 +1035,68 @@ jobs:
             echo "native-ui took ${ELAPSED}s"
             if [ "$ELAPSED" -gt 60 ]; then
               echo "::warning title=CI duration > 60s::native-ui took ${ELAPSED}s (target <= 60s)"
+            fi
+          fi
+
+  native-ui-offline:
+    # verify-native-ui.sh's steps that need neither the Pion toolchain nor a Mac (the material greps, the surface theme
+    # audit, check-pr-budget.sh, the deps.env lockstep, and every ui/scripts/*_test.cc under ASan/UBSan and
+    # *_test.py), beside native-ui on Linux, which runs the rest (--macos-only). Same trigger as native-ui; it saves no
+    # cache, so it is no writer of main-ci-reuse.py's ui group, and a scheduled run (cache warming) leaves it off.
+    name: Native UI Offline Tests (C++20 Sanitizers & Python)
+    needs: changes
+    if: needs.changes.outputs.ui == 'true' && github.event_name != 'pull_request' && github.event_name != 'schedule'
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - name: Record job start
+        shell: bash
+        run: echo "JOB_START_EPOCH=$(date +%s)" >> "$GITHUB_ENV"
+
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+
+      # updater_wire_parity_test.py builds the updater with updater/go.mod's Go. Restore only: the updater jobs keep
+      # the cache.
+      - name: Setup Go & restore cache
+        uses: ./.github/actions/setup-go-cached
+
+      # Several offline tests read pinned Invar's host sources (win_ime.h and others), and check-pr-budget.sh holds
+      # ui/deps/invar to INVAR_REV: the same checkout as native-ui's.
+      - name: Checkout pinned Invar
+        run: bash ui/scripts/fetch-deps.sh
+
+      # The tests build under -fsanitize=address,undefined with clang and clang++: when the image's clang++ links no
+      # sanitized program, install its version's runtime (the tests themselves never skip on a missing compiler).
+      - name: Ensure the clang sanitizer runtime
+        run: |
+          set -euo pipefail
+          probe="$(mktemp -d)"
+          trap 'rm -rf "$probe"' EXIT
+          printf 'int main() { return 0; }\n' > "$probe/probe.cc"
+          if ! clang++ -std=c++20 -fsanitize=address,undefined "$probe/probe.cc" -o "$probe/probe" 2>/dev/null; then
+            major="$(clang++ -dumpversion | cut -d. -f1)"
+            sudo apt-get update -qq
+            sudo apt-get install -y -qq --no-install-recommends "libclang-rt-${major}-dev"
+            clang++ -std=c++20 -fsanitize=address,undefined "$probe/probe.cc" -o "$probe/probe"
+          fi
+          "$probe/probe"
+
+      - name: Run the offline native UI gates (verify-native-ui.sh --offline-only)
+        run: bash ui/scripts/verify-native-ui.sh --offline-only
+
+      - name: Check 60s duration target
+        if: always()
+        shell: bash
+        run: |
+          if [[ "${JOB_START_EPOCH:-}" =~ ^[0-9]+$ ]]; then
+            ELAPSED=$(( $(date +%s) - JOB_START_EPOCH ))
+            echo "native-ui-offline took ${ELAPSED}s"
+            if [ "$ELAPSED" -gt 60 ]; then
+              echo "::warning title=CI duration > 60s::native-ui-offline took ${ELAPSED}s (target <= 60s)"
             fi
           fi
 
@@ -1319,7 +1381,7 @@ jobs:
     # succeeded, every job it switched on succeeded, and every other job was skipped as planned
     # (.github/scripts/integration-required.py, held to this file by test-classify-ci-changes.sh).
     name: Integration Required
-    needs: [changes, updater, updater-win, updater-win-sfx, win-installer-smoke, native-ui, native-ui-win, browser-mac, browser-win, sidebar-cold-inputs]
+    needs: [changes, updater, updater-win, updater-win-sfx, win-installer-smoke, native-ui, native-ui-offline, native-ui-win, browser-mac, browser-win, sidebar-cold-inputs]
     if: always()
     runs-on: ubuntu-latest
     timeout-minutes: 3
