@@ -1,0 +1,194 @@
+#!/usr/bin/env python3
+"""Compiles zan_drag_card_widget.cc as it is over the Peek rail test's mock
+Chromium headers and a fake Invar (Mock host), with ASan/UBSan: the card's
+surface is attached on its first show, pushed only what changed, centred on
+the pointer, detached when the drag ends, and never written or detached once
+the id names another surface's view."""
+
+import sys
+
+from cpp_host_harness import ZAN_DIR, compile_and_run
+from peek_rail_widget_test import MOCKS as RAIL_MOCKS
+
+MOCKS = dict(RAIL_MOCKS)
+MOCKS["ui/gfx/geometry/point.h"] = r'''#pragma once
+namespace gfx {
+struct Point {
+  int x_ = 0, y_ = 0;
+  int x() const { return x_; }
+  int y() const { return y_; }
+};
+}  // namespace gfx
+'''
+MOCKS["base/values.h"] = RAIL_MOCKS["base/values.h"].replace(
+    '  void Set(const std::string& k, int v) { Add(k, std::to_string(v)); }',
+    '  void Set(const std::string& k, int v) { Add(k, std::to_string(v)); }\n'
+    '  void Set(const std::string& k, const char* v) { Add(k, "\\"" + std::string(v) + "\\""); }',
+)
+MOCKS["ui/views/widget/widget.h"] = (
+    RAIL_MOCKS["ui/views/widget/widget.h"]
+    .replace("    std::string name;\n", "    std::string name;\n    gfx::Rect bounds;\n")
+    .replace("  void Hide() { shown = false; }", "  void Hide() { shown = false; }\n  bool IsVisible() const { return shown; }")
+)
+MOCKS["chrome/browser/ui/zan/zan_invar_sidebar.h"] = RAIL_MOCKS["chrome/browser/ui/zan/zan_invar_sidebar.h"]
+
+MAIN = r'''
+#include <cstdio>
+#include <cstdlib>
+#include <map>
+#include <string>
+#include <vector>
+
+#include "chrome/browser/ui/zan/zan_drag_card_widget.h"
+#include "chrome/browser/ui/zan/zan_invar_loader.h"
+#include "chrome/browser/ui/zan/zan_invar_sidebar.h"
+#include "ui/views/widget/widget.h"
+
+namespace zan {
+
+struct Slot { uintptr_t view; std::string kind; };
+std::map<int32_t, Slot> g_slots;
+std::map<uintptr_t, bool> g_mounted;
+std::vector<std::string> g_log;
+int32_t g_next_id = 5;
+uintptr_t g_next_view = 0x100;
+
+int32_t Attach(const char* kind, uint32_t n, int32_t, const ZanInvarHostVtable*, void*) {
+  const int32_t id = g_next_id++;
+  g_slots[id] = {g_next_view += 0x10, std::string(kind, n)};
+  g_log.push_back("attach " + g_slots[id].kind);
+  return id;
+}
+void* NativeView(int32_t id) { auto it = g_slots.find(id); return it == g_slots.end() ? nullptr : (void*)it->second.view; }
+void Push(int32_t id, const char* json, uint32_t n) { g_log.push_back("push " + g_slots[id].kind + " " + std::string(json, n)); }
+void Detach(int32_t id) {
+  g_log.push_back("detach " + (g_slots.count(id) ? g_slots[id].kind : std::string("none")));
+  g_slots.erase(id);
+}
+zan_invar_attach_fn ZanInvarLoader::attach() const { return Attach; }
+zan_invar_native_view_fn ZanInvarLoader::native_view() const { return NativeView; }
+zan_invar_push_snapshot_fn ZanInvarLoader::push_snapshot() const { return Push; }
+zan_invar_detach_fn ZanInvarLoader::detach() const { return Detach; }
+zan_invar_set_presented_callback_fn ZanInvarLoader::set_presented_callback() const { return nullptr; }
+zan_invar_request_presented_fn ZanInvarLoader::request_presented() const { return nullptr; }
+zan_invar_cancel_presented_fn ZanInvarLoader::cancel_presented() const { return nullptr; }
+
+bool MountPeekRailViewPlatform(views::NativeViewHost* host, void* view) {
+  if (!host) return false;
+  g_mounted[(uintptr_t)view] = true;
+  return true;
+}
+bool PeekRailViewMountedPlatform(views::NativeViewHost* host, void* view) {
+  return host && view && g_mounted.count((uintptr_t)view) && g_mounted[(uintptr_t)view];
+}
+void UnmountPeekRailViewPlatform(views::NativeViewHost*, void* view) {
+  g_log.push_back(view ? "unmount view" : "let go of host");
+  if (view) g_mounted[(uintptr_t)view] = false;
+}
+// Windows hides Invar's child while its host is not drawn: a sync only counts once the popup shows.
+void SyncInvarNativeViewBoundsPlatform(views::NativeViewHost*, void*, int, int, bool) {
+  g_log.push_back(views::g_last_popup && views::g_last_popup->shown ? "sync shown" : "sync hidden");
+}
+
+}  // namespace zan
+
+static void Check(bool ok, const char* what) {
+  if (!ok) { std::fprintf(stderr, "DRAG_CARD_WIDGET_FAIL: %s\n", what); std::exit(1); }
+}
+static int Count(const std::string& s) {
+  int n = 0;
+  for (auto& l : zan::g_log) n += l == s;
+  return n;
+}
+static base::DictValue Card(bool sideways) {
+  base::DictValue d;
+  d.Set("title", "Hacker News");
+  d.Set("sideways", sideways);
+  return d;
+}
+
+int main() {
+  {
+    views::Widget parent;
+    zan::ZanDragCardWidget card(&parent);
+    Check(card.Show({800, 400}, Card(false)), "first show attaches and draws");
+    views::Widget* popup = views::g_last_popup;
+    Check(Count("attach drag_card") == 1 && popup && popup->shown, "one drag_card surface, popup shown");
+    Check(popup->bounds.x == 800 - 123 && popup->bounds.y == 400 - 105 &&
+              popup->bounds.w == 246 && popup->bounds.h == 211,
+          "popup the largest card plus 18pt (3 sigma) room, centred on the pointer");
+    Check(Count("sync shown") == 1 && Count("sync hidden") == 0,
+          "Invar's view placed only once the popup is shown (never left hidden)");
+    Check(Count("push drag_card {\"dragCardOnly\":true,\"dragCard\":{\"title\":\"Hacker News\",\"sideways\":false}}") == 1,
+          "pushed as a dragCardOnly payload");
+    const size_t pushes = zan::g_log.size();
+    Check(card.Show({810, 402}, Card(false)), "moved");
+    Check(zan::g_log.size() == pushes + 1 && zan::g_log.back() == "sync shown" &&
+              popup->bounds.x == 810 - 123,
+          "the same card is not pushed again; the popup follows and its view with it");
+    Check(card.Show({1500, 400}, Card(true)), "out past the window");
+    Check(zan::g_log.back().find("\"sideways\":true") != std::string::npos, "sideways pushed");
+    card.End();
+    Check(!popup->shown && Count("unmount view") == 1 && Count("detach drag_card") == 1,
+          "the drag ends: hidden, unmounted, its id given back");
+    Check(card.Show({500, 300}, Card(false)) && Count("attach drag_card") == 2,
+          "the next drag attaches again");
+  }
+  Check(Count("detach drag_card") == 2, "destroyed mid-drag: detached");
+  {
+    // Its own popup's native window goes mid-drag: detached, and the dying widget never hidden.
+    views::Widget parent;
+    zan::ZanDragCardWidget card(&parent);
+    Check(card.Show({1, 1}, Card(false)), "shown");
+    views::Widget* popup = views::g_last_popup;
+    const int detached = Count("detach drag_card");
+    popup->Destroying();
+    Check(Count("detach drag_card") == detached + 1 && popup->shown,
+          "popup destroyed: detached, no Hide() on it");
+    Check(card.Show({1, 1}, Card(false)) && views::g_last_popup != popup,
+          "the next show makes a new popup");
+  }
+  {
+    // Invar gave the id to another surface (its view changed): nothing of the card's written to it.
+    views::Widget parent;
+    zan::ZanDragCardWidget card(&parent);
+    Check(card.Show({1, 1}, Card(false)), "shown");
+    const int32_t id = zan::g_next_id - 1;
+    zan::g_slots[id] = {0x9999, "sidebar"};
+    const size_t log_before = zan::g_log.size();
+    Check(!card.Show({2, 2}, Card(true)), "a lost surface is not drawn on");
+    for (size_t i = log_before; i < zan::g_log.size(); ++i) {
+      Check(zan::g_log[i].rfind("push", 0) != 0 && zan::g_log[i] != "detach sidebar",
+            "nothing pushed to, nor detached from, the other surface");
+    }
+    Check(Count("let go of host") == 1, "only the card's own host let go of");
+  }
+  {
+    // The browser window goes first: the card ends with it.
+    auto parent = std::make_unique<views::Widget>();
+    zan::ZanDragCardWidget card(parent.get());
+    Check(card.Show({1, 1}, Card(false)), "shown");
+    const int detached = Count("detach drag_card");
+    parent.reset();
+    Check(Count("detach drag_card") == detached + 1, "parent destroyed: detached");
+    Check(!card.Show({1, 1}, Card(false)), "no parent: no card");
+  }
+  std::printf("DRAG_CARD_WIDGET_TEST_OK\n");
+  return 0;
+}
+'''
+
+
+def main() -> int:
+    compile_and_run(
+        MAIN,
+        "drag_card_widget_test",
+        extra_flags=["-Wno-unused-parameter"],
+        extra_sources=[ZAN_DIR / "zan_drag_card_widget.cc"],
+        mock_headers=MOCKS,
+    )
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

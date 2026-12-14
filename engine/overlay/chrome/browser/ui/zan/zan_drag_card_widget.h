@@ -1,0 +1,63 @@
+#ifndef CHROME_BROWSER_UI_ZAN_ZAN_DRAG_CARD_WIDGET_H_
+#define CHROME_BROWSER_UI_ZAN_ZAN_DRAG_CARD_WIDGET_H_
+
+#include <cstdint>
+#include <memory>
+#include <string>
+
+#include "base/memory/raw_ptr.h"
+#include "base/values.h"
+#include "ui/gfx/geometry/point.h"
+#include "ui/views/widget/widget_observer.h"
+
+namespace views {
+class NativeViewHost;
+class Widget;
+}  // namespace views
+
+namespace zan {
+
+// The card a sidebar tab becomes once it is dragged out over the page (Arc,
+// `kind = "drag_card"`, drawn by Pion + Invar): a card-sized click-through,
+// non-activating popup that follows the pointer, inside the window and out
+// past it. Its surface is held for one drag only: attached on the drag's
+// first move out of the sidebar, detached (its id back to Invar) as the drag
+// ends. Every write checks the id still names the view it mounted.
+class ZanDragCardWidget : public views::WidgetObserver {
+ public:
+  // Whether the loaded shell library draws "drag_card" surfaces (an older one
+  // would build its sidebar for the unknown kind): if not, no card.
+  static bool IsAvailable();
+
+  explicit ZanDragCardWidget(views::Widget* parent);
+  ZanDragCardWidget(const ZanDragCardWidget&) = delete;
+  ZanDragCardWidget& operator=(const ZanDragCardWidget&) = delete;
+  ~ZanDragCardWidget() override;
+
+  // Shows `card` (the `dragCard` object of the surface's wire JSON) centred on
+  // `cursor` (screen DIP), attaching the surface first if it has none. False
+  // when it cannot (no library, no id left, not mounted): no card is drawn.
+  bool Show(const gfx::Point& cursor, base::DictValue card);
+  // The drag is over: the popup hides (unless it is itself going) and the
+  // surface is detached.
+  void End(bool popup_going = false);
+
+  // views::WidgetObserver:
+  void OnWidgetDestroying(views::Widget* widget) override;
+
+ private:
+  bool Attach();
+  void* ViewOfId() const;
+  bool Owns() const;
+
+  raw_ptr<views::Widget> parent_;
+  std::unique_ptr<views::Widget> widget_;
+  raw_ptr<views::NativeViewHost> host_ = nullptr;
+  int32_t surface_id_ = -1;
+  uintptr_t view_ = 0;
+  std::string last_payload_;
+};
+
+}  // namespace zan
+
+#endif  // CHROME_BROWSER_UI_ZAN_ZAN_DRAG_CARD_WIDGET_H_

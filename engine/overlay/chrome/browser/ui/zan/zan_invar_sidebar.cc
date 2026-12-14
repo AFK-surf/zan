@@ -52,6 +52,7 @@
 #include "chrome/browser/ui/views/frame/browser_view.h"
 #include "chrome/browser/ui/zan/zan_boost_manager.h"
 #include "chrome/browser/ui/zan/zan_download_observer.h"
+#include "chrome/browser/ui/zan/zan_drag_card_widget.h"
 #include "chrome/browser/ui/zan/zan_edge_sidebar_controller.h"
 #include "chrome/browser/ui/zan/zan_hooks.h"
 #include "chrome/browser/ui/zan/zan_extension_actions.h"
@@ -103,7 +104,9 @@
 #include "ui/base/page_transition_types.h"
 #include "ui/color/color_id.h"
 #include "ui/color/color_provider.h"
+#include "ui/display/display.h"
 #include "ui/display/screen.h"
+#include "ui/gfx/geometry/size.h"
 #include "ui/views/controls/native/native_view_host.h"
 #include "ui/views/widget/widget.h"
 #include "url/gurl.h"
@@ -5480,6 +5483,21 @@ void ZanInvarSidebar::Reply(int32_t target_surface_id,
       static_cast<uint32_t>(payload.size()));
 }
 
+namespace {
+// Whether the window's chrome is dark (its dialog background's luma).
+bool IsHostDark(BrowserView* bv) {
+  const ui::ColorProvider* cp = bv ? bv->GetColorProvider() : nullptr;
+  if (!cp) {
+    return false;
+  }
+  const SkColor bg = cp->GetColor(ui::kColorDialogBackground);
+  return static_cast<int>(SkColorGetR(bg)) * 299 +
+             static_cast<int>(SkColorGetG(bg)) * 587 +
+             static_cast<int>(SkColorGetB(bg)) * 114 <
+         128000;
+}
+}  // namespace
+
 base::DictValue ZanInvarSidebar::BuildSnapshot() const {
   ++snapshot_counters_.builds;
   base::DictValue snap;
@@ -5506,17 +5524,7 @@ base::DictValue ZanInvarSidebar::BuildSnapshot() const {
   snap.Set("leadingInset", leading_inset_);
   BrowserView* host_bv =
       browser_ ? BrowserView::GetBrowserViewForBrowser(browser_) : nullptr;
-  bool dark_mode = false;
-  if (host_bv) {
-    if (const ui::ColorProvider* cp = host_bv->GetColorProvider()) {
-      const SkColor bg = cp->GetColor(ui::kColorDialogBackground);
-      const int luma = static_cast<int>(SkColorGetR(bg)) * 299 +
-                       static_cast<int>(SkColorGetG(bg)) * 587 +
-                       static_cast<int>(SkColorGetB(bg)) * 114;
-      dark_mode = luma < 128000;
-    }
-  }
-  snap.Set("darkMode", dark_mode);
+  snap.Set("darkMode", IsHostDark(host_bv));
   snap.Set("topToolbarVisible",
            host_bv ? host_bv->IsToolbarVisible()
                    : !IsTopToolbarHiddenForBrowser(browser_));
@@ -6478,6 +6486,32 @@ void ZanInvarSidebar::ApplyPostedSplitDropTargetUpdate(
   zan::UpdateMultiContentsDropTarget(target, std::nullopt, suppress_animation);
 }
 
+void ZanInvarSidebar::PostDragCard(std::optional<gfx::Point> cursor,
+                                   base::DictValue card) {
+  const uint64_t post_seq = ++drag_card_post_seq_;
+  base::SequencedTaskRunner::GetCurrentDefault()->PostTask(
+      FROM_HERE,
+      base::BindOnce(&ZanInvarSidebar::ApplyPostedDragCard,
+                     weak_factory_.GetWeakPtr(), post_seq, cursor,
+                     std::move(card)));
+}
+
+void ZanInvarSidebar::ApplyPostedDragCard(uint64_t post_seq,
+                                          std::optional<gfx::Point> cursor,
+                                          base::DictValue card) {
+  if (post_seq != drag_card_post_seq_) return;
+  if (!cursor || !active_drag_state_.active) {
+    if (drag_card_) drag_card_->End();
+    return;
+  }
+  if (!drag_card_) {
+    views::Widget* w = host_view_ ? host_view_->GetWidget() : nullptr;
+    if (!w || !ZanDragCardWidget::IsAvailable()) return;
+    drag_card_ = std::make_unique<ZanDragCardWidget>(w->GetTopLevelWidget());
+  }
+  drag_card_->Show(*cursor, std::move(card));
+}
+
 void ZanInvarSidebar::CancelActiveTabDrag(bool immediate, bool async_hide) {
   const bool was_active = active_drag_state_.active;
   const BrowserWindowInterface* shown_browser =
@@ -6491,6 +6525,7 @@ void ZanInvarSidebar::CancelActiveTabDrag(bool immediate, bool async_hide) {
   active_drag_state_.target_window_title.clear();
   ++active_drag_state_.seq;
   ++split_drop_target_post_seq_;
+  PostDragCard(std::nullopt, base::DictValue());
   const bool suppress_anim = immediate || !was_active;
   if (async_hide) {
     active_drag_state_.drop_target_browser = shown_browser;
@@ -6631,6 +6666,7 @@ void ZanInvarSidebar::HandleTabDragUpdate(TabStripModel* model,
   zone_in.prev_zone =
       active_drag_state_.active ? active_drag_state_.last_zone : zan::WebViewDragZone::kSidebar;
   zone_in.can_split_with_active = can_split;
+  zone_in.source_is_active = tab_id == active_tab_id;
   zone_in.can_detach_to_new_window = can_detach;
   zone_in.other_windows = CollectOtherWindowsForDrag();
   const zan::WebViewDragZoneResult zone_res = zan::PlanWebViewDragZone(zone_in);
@@ -6650,6 +6686,16 @@ void ZanInvarSidebar::HandleTabDragUpdate(TabStripModel* model,
       p.Set("targetId", drop.target_tab_id);
       p.Set("side", drop.kind == zan::WebViewDragDropActionKind::kPairLeft ? "left" : "right");
       HandlePairSplitTabs(model, p, reply_surface_id, req_id);
+    } else if (drop.kind == zan::WebViewDragDropActionKind::kActivate) {
+      const std::optional<int> idx = FindTabIndexById(model, drop.source_tab_id);
+      if (idx) {
+        model->ActivateTabAt(*idx);
+      }
+      base::DictValue res;
+      res.Set("ok", idx.has_value());
+      res.Set("action", "activate");
+      res.Set("zone", zone_str);
+      Reply(reply_surface_id, req_id, true, base::Value(std::move(res)));
     } else if (drop.kind == zan::WebViewDragDropActionKind::kMoveToWindow) {
       base::DictValue p;
       p.Set("id", drop.source_tab_id);
@@ -6658,6 +6704,8 @@ void ZanInvarSidebar::HandleTabDragUpdate(TabStripModel* model,
     } else if (drop.kind == zan::WebViewDragDropActionKind::kDetachNewWindow) {
       base::DictValue p;
       p.Set("id", drop.source_tab_id);
+      p.Set("dropX", static_cast<int>(cursor_screen.x));
+      p.Set("dropY", static_cast<int>(cursor_screen.y));
       HandleDetachTabToNewWindow(model, p, reply_surface_id, req_id);
     } else {
       base::DictValue res;
@@ -6680,12 +6728,33 @@ void ZanInvarSidebar::HandleTabDragUpdate(TabStripModel* model,
   ++active_drag_state_.seq;
 
   if (zan::ShouldShowNativeDropTarget(zone_res.zone, /*active=*/true)) {
-    const auto side = (zone_res.zone == zan::WebViewDragZone::kWebViewLeft)
-                          ? zan::SplitDropTargetSide::kLeft
-                          : zan::SplitDropTargetSide::kRight;
+    const auto side =
+        zone_res.zone == zan::WebViewDragZone::kWebViewLeft
+            ? zan::SplitDropTargetSide::kLeft
+            : (zone_res.zone == zan::WebViewDragZone::kWebViewRight
+                   ? zan::SplitDropTargetSide::kRight
+                   : zan::SplitDropTargetSide::kCenter);
     PostSplitDropTargetUpdate(side, /*suppress_animation=*/false);
   } else {
     PostSplitDropTargetUpdate(std::nullopt, /*suppress_animation=*/false);
+  }
+  if (zone_res.zone == zan::WebViewDragZone::kSidebar) {
+    PostDragCard(std::nullopt, base::DictValue());
+  } else {
+    base::DictValue card;
+    if (model && source_state.exists && source_state.index >= 0 &&
+        source_state.index < model->count()) {
+      if (content::WebContents* wc = model->GetWebContentsAt(source_state.index)) {
+        card.Set("title", base::UTF16ToUTF8(wc->GetTitle()));
+        card.Set("url", wc->GetVisibleURL().spec());
+      }
+    }
+    card.Set("iconScope", GetFaviconScopeKey());
+    card.Set("dark", IsHostDark(host_bv));
+    card.Set("sideways", zan::DragCardIsLandscape(zone_res.zone));
+    PostDragCard(gfx::Point(static_cast<int>(cursor_screen.x),
+                            static_cast<int>(cursor_screen.y)),
+                 std::move(card));
   }
 
   base::DictValue res;
@@ -6694,6 +6763,38 @@ void ZanInvarSidebar::HandleTabDragUpdate(TabStripModel* model,
   res.Set("targetWindowTitle", zone_res.target_window_title);
   res.Set("canSplit", can_split); res.Set("canDetach", can_detach);
   Reply(reply_surface_id, req_id, true, base::Value(std::move(res)));
+}
+
+void ZanInvarSidebar::PlaceTornOffWindow(
+    const base::DictValue& params,
+    BrowserWindowCreateParams* create_params) const {
+  // A tab let go outside the window: the new window opens where it fell,
+  // as large as this one, whole on that display.
+  const std::optional<int> drop_x = params.FindInt("dropX");
+  const std::optional<int> drop_y = params.FindInt("dropY");
+  views::Widget* host_w =
+      host_view_ && host_view_->GetWidget()
+          ? host_view_->GetWidget()->GetTopLevelWidget()
+          : nullptr;
+  display::Screen* screen = display::Screen::Get();
+  if (!drop_x || !drop_y || !host_w || !screen) {
+    return;
+  }
+  const gfx::Point drop(*drop_x, *drop_y);
+  const gfx::Size size = host_w->GetWindowBoundsInScreen().size();
+  const zan::WebViewDragRect r = zan::PlanTearOffWindowBounds(
+      {static_cast<double>(drop.x()), static_cast<double>(drop.y())},
+      size.width(), size.height(),
+      ToWebViewDragRect(
+          screen->GetDisplayNearestPoint(drop).work_area()));
+  if (r.IsEmpty()) {
+    return;
+  }
+  create_params->initial_bounds =
+      gfx::Rect(static_cast<int>(r.x), static_cast<int>(r.y),
+                static_cast<int>(r.w), static_cast<int>(r.h));
+  create_params->initial_origin_specified =
+      BrowserWindowCreateParams::ValueSpecified::kSpecified;
 }
 
 // Whether the strip a batch runs on still stands: told when it is destroyed
@@ -7877,6 +7978,7 @@ void ZanInvarSidebar::HandleDetachTabToNewWindow(TabStripModel* model,
   // a failed CreateBrowserWindow leaves the source window untouched.
   BrowserWindowCreateParams create_params(src_profile,
                                           /*from_user_gesture=*/true);
+  PlaceTornOffWindow(params, &create_params);
   BrowserWindowInterface* target = CreateBrowserWindow(std::move(create_params));
   if (!weak) {
     CloseEmptyTargetWindow(target);

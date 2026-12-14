@@ -1,0 +1,126 @@
+///| The card a sidebar tab becomes once it is dragged out over the page (Arc 1.170, `kind = "drag_card"`): upright,
+///| 135 x 175pt, while it is over this window (its edges split, its middle activates); 210 x 140pt on its side once it
+///| is out past the window (let go there, the tab opens in a new window). A 12pt-cornered plate (white on a light
+///| frame, #0D0D0F on a dark one) with a soft drop shadow, the site's 24pt icon in its middle and the title under it
+///| (two lines at most); on its side the site's name under the title too. Nothing else: no hint words, no badges.
+///| It eases between the two shapes over 180ms. Display only: the host's popup follows the pointer and takes no input.
+
+import "lg"
+import "motion"
+import "proto"
+import "signals"
+import "ui"
+import "view"
+
+pub let DRAG_CARD_UPRIGHT_W : Double = 135.0
+pub let DRAG_CARD_UPRIGHT_H : Double = 175.0
+pub let DRAG_CARD_SIDEWAYS_W : Double = 210.0
+pub let DRAG_CARD_SIDEWAYS_H : Double = 140.0
+pub let DRAG_CARD_RADIUS : Double = 12.0
+///| Room round the widest and tallest card for its shadow: the host's popup is 210 + 2 x 18 by 175 + 2 x 18 (3 sigma of
+///| the shadow below its 2pt drop).
+pub let DRAG_CARD_ROOM : Double = 18.0
+pub let DRAG_CARD_LIGHT : Int64 = 0xFFFFFFFFL
+pub let DRAG_CARD_DARK : Int64 = 0x0D0D0FFFL
+pub let DRAG_CARD_LIGHT_INK : Int64 = 0x1D1D1FFFL
+pub let DRAG_CARD_DARK_INK : Int64 = 0xECECEFFFL
+
+#derive(Eq)
+pub struct DragCardState {
+  pub title : String
+  pub url : String
+  ///| The favicon cache scope of the window the tab is from.
+  pub icon_scope : String
+  pub dark : Bool
+  ///| Out past the window: the card on its side.
+  pub sideways : Bool
+}
+
+pub fn DragCardState::empty() -> DragCardState {
+  DragCardState::{ title: "", url: "", icon_scope: "", dark: false, sideways: false }
+}
+
+pub fn drag_card_fill(s : DragCardState) -> Int64 {
+  if s.dark { DRAG_CARD_DARK } else { DRAG_CARD_LIGHT }
+}
+
+pub fn drag_card_ink(s : DragCardState) -> Int64 {
+  if s.dark { DRAG_CARD_DARK_INK } else { DRAG_CARD_LIGHT_INK }
+}
+
+///| The hairline round the plate: on a dark frame a faint white one keeps #0D0D0F apart from a dark page.
+pub fn drag_card_edge(s : DragCardState) -> (Double, Int64) {
+  if s.dark { (1.0, 0xFFFFFF1FL) } else { (1.0, 0x0000000FL) }
+}
+
+///| The shadow under the plate (sigma, drop, colour): soft and lifted, deeper on a dark frame.
+pub fn drag_card_shadow(s : DragCardState) -> (Double, Double, Int64) {
+  if s.dark { (5.0, 2.0, 0x00000080L) } else { (5.0, 2.0, 0x0000002EL) }
+}
+
+fn drag_card_lerp(a : Double, b : Double, t : Double) -> Double {
+  a + (b - a) * t
+}
+
+///| Mounts the card in the middle of the host's popup (DRAG_CARD_ROOM round the largest shape).
+pub fn build_drag_card(root : view::View, state : signals::Signal[DragCardState]) -> Unit {
+  let _ = root
+  .fill()
+  .ground(view::Live::Is(0L))
+  .points(view::Live::Is(false))
+  .center()
+  // 0 upright, 1 on its side; the first shape is shown at once.
+  let turn = motion::NodeWay::new(0.0)
+  let turned = signals::ref_new(false)
+  let _ = root.box(fn(card : view::View) -> Unit {
+    card.reacts(fn() { if state.get().sideways { 1.0 } else { 0.0 } }, fn(to : Double) -> Unit {
+      if turned.v {
+        turn.go(card, to, shell_spec(180.0, ease=shell_ease()))
+      } else {
+        turn.put(to)
+        turned.v = true
+      }
+    }, at_start=true)
+    let t = fn() -> Double { if ui::reduced_motion() { turn.target() } else { turn.shown(card) } }
+    let _ = card
+    .width(view::Live::By(fn() { Some(drag_card_lerp(DRAG_CARD_UPRIGHT_W, DRAG_CARD_SIDEWAYS_W, t())) }))
+    .height(view::Live::By(fn() { Some(drag_card_lerp(DRAG_CARD_UPRIGHT_H, DRAG_CARD_SIDEWAYS_H, t())) }))
+    .shrink(view::Live::Is(0.0))
+    .radius(view::Live::Is(DRAG_CARD_RADIUS))
+    .clips(view::Live::Is(true))
+    .padding(view::Live::Is((14.0, 14.0, 14.0, 14.0)))
+    .gap(view::Live::Is(8.0))
+    .center()
+    .points(view::Live::Is(false))
+    .ground(view::Live::By(fn() { drag_card_fill(state.get()) }))
+    .edge(view::Live::By(fn() { drag_card_edge(state.get()) }))
+    .shadow(view::Live::By(fn() { drag_card_shadow(state.get()) }))
+    .shadow_outside(view::Live::Is(true))
+    let _ = shell_favicon_tile(
+      card,
+      fn() { state.get().url },
+      size=SP_24,
+      scope_by=fn() { state.get().icon_scope },
+      dark_by=fn() { state.get().dark },
+    )
+    let _ = <ui::Text
+      in={card}
+      size={12.0}
+      weight={500}
+      lines={2}
+      center={true}
+      color_by=>{drag_card_ink(state.get())}
+      text_by=>{state.get().title}
+    />
+    card.show(fn() { state.get().sideways && proto::favicon_host_key(state.get().url) != "" }, contents=true, fn(site : view::View) -> Unit {
+      let _ = <ui::Text
+        in={site}
+        size={11.0}
+        lines={1}
+        center={true}
+        color_by=>{lg::alpha(drag_card_ink(state.get()), 0.66)}
+        text_by=>{proto::favicon_host_key(state.get().url)}
+      />
+    })
+  })
+}

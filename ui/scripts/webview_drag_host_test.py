@@ -187,8 +187,11 @@ def build_host_cpp() -> str:
             "void ZanInvarSidebar::CancelActiveTabDrag(",
             "void ZanInvarSidebar::HandleOverlayInvokeJson(",
             "void ZanInvarSidebar::HandleTabDragUpdate(",
+            "void ZanInvarSidebar::PostDragCard(",
+            "void ZanInvarSidebar::ApplyPostedDragCard(",
         )
     )
+    is_host_dark = extract_braced(SIDEBAR_CC, "bool IsHostDark(")
     to_rect = extract_braced(SIDEBAR_CC, "zan::WebViewDragRect ToWebViewDragRect(")
 
     return f"""
@@ -403,6 +406,7 @@ struct TabStripModel {{
   std::vector<content::WebContents*> tabs;
   int active = 0;
   int count() const {{ return static_cast<int>(tabs.size()); }}
+  void ActivateTabAt(int i) {{ active = i; }}
   content::WebContents* GetWebContentsAt(int i) const {{ return tabs[static_cast<size_t>(i)]; }}
   content::WebContents* GetActiveWebContents() const {{
     return (active >= 0 && active < count()) ? tabs[static_cast<size_t>(active)] : nullptr;
@@ -434,6 +438,26 @@ inline std::optional<uint32_t> GetFrameColorForBrowser(BrowserWindowInterface*) 
 enum class SplitDropTargetSide {{
   kLeft,
   kRight,
+  kCenter,
+}};
+
+// The drag card popup as the sidebar drives it: what it was last shown, and
+// whether it was ended since.
+struct ZanDragCardWidget {{
+  static inline bool available = true;
+  static inline int shows = 0;
+  static inline int ends = 0;
+  static inline gfx::Point last_cursor;
+  static inline base::DictValue last_card;
+  static bool IsAvailable() {{ return available; }}
+  explicit ZanDragCardWidget(views::Widget*) {{}}
+  bool Show(const gfx::Point& cursor, base::DictValue card) {{
+    ++shows;
+    last_cursor = cursor;
+    last_card = std::move(card);
+    return true;
+  }}
+  void End() {{ ++ends; }}
 }};
 
 struct DropTargetCall {{
@@ -467,6 +491,7 @@ std::vector<zan::TabTearOffStripTab> BuildStripTabsForTearOff(TabStripModel* mod
 }}
 
 {to_rect}
+{is_host_dark}
 }}  // namespace
 
 class ZanInvarSidebar {{
@@ -487,6 +512,8 @@ class ZanInvarSidebar {{
   views::View* host_view_ = nullptr;
   ActiveWebViewDragState active_drag_state_;
   uint64_t split_drop_target_post_seq_ = 0;
+  std::unique_ptr<ZanDragCardWidget> drag_card_;
+  uint64_t drag_card_post_seq_ = 0;
   std::vector<zan::WebViewDragOtherWindow> mock_other_windows;
   std::map<int, zan::SplitDragTabState> mock_split_states;
 
@@ -513,6 +540,15 @@ class ZanInvarSidebar {{
                                         std::optional<zan::SplitDropTargetSide> side,
                                         bool suppress_animation);
   void CancelActiveTabDrag(bool immediate, bool async_hide = false);
+  void PostDragCard(std::optional<gfx::Point> cursor, base::DictValue card);
+  void ApplyPostedDragCard(uint64_t post_seq, std::optional<gfx::Point> cursor,
+                           base::DictValue card);
+  std::optional<int> FindTabIndexById(TabStripModel* m, int id) const {{
+    for (int i = 0; m && i < m->count(); ++i) {{
+      if (m->GetWebContentsAt(i)->id == id) return i;
+    }}
+    return std::nullopt;
+  }}
   void HandleOverlayInvokeJson(uint64_t req_id, int32_t reply_surface_id,
                                const std::string& method, const std::string& params_json);
   void HandleInvokeJson(uint64_t, int32_t, const std::string&, const std::string&) {{ invoked_main = true; }}
@@ -541,8 +577,10 @@ class ZanInvarSidebar {{
     last_move_win_id = params.FindString("targetWindowId") ? *params.FindString("targetWindowId") : "";
     Reply(s, r, true, base::Value(true));
   }}
-  void HandleDetachTabToNewWindow(TabStripModel*, const base::DictValue&, int32_t s, uint64_t r) {{
+  int last_detach_drop_x = -1;
+  void HandleDetachTabToNewWindow(TabStripModel*, const base::DictValue& params, int32_t s, uint64_t r) {{
     ++detach_calls;
+    last_detach_drop_x = params.FindInt("dropX").value_or(-1);
     Reply(s, r, true, base::Value(true));
   }}
   void Reply(int32_t, uint64_t, bool ok, const base::Value& value) {{
@@ -612,14 +650,51 @@ int main() {{
             !zan::g_drop_target_calls.back().suppress_animation,
         "coalesced PostTask delivers only latest outer-25% right side");
 
-  // 3. Moving into center 50% hides native drop target smoothly (suppress_animation=false).
+  Check(zan::ZanDragCardWidget::shows == 1 &&
+            zan::ZanDragCardWidget::last_cursor.x() == 1200 &&
+            zan::ZanDragCardWidget::last_cursor.y() == 300 &&
+            *zan::ZanDragCardWidget::last_card.FindString("title") == "Tab Two" &&
+            zan::ZanDragCardWidget::last_card.FindBool("sideways") == false &&
+            zan::ZanDragCardWidget::last_card.FindBool("dark") == true,
+        "coalesced card shown once, upright, centred on the latest pointer, dark");
+
+  // 3. Moving into center 50% (another tab than the active one): the split
+  //    preview gives way to the center accent frame, smoothly.
   display::Screen::Get()->cursor = {{820, 300}};
   sb.HandleTabDragUpdate(&model, move_p, 1, 12);
   runner->RunAll();
   Check(zan::g_drop_target_calls.size() == 2 &&
-            !zan::g_drop_target_calls.back().side.has_value() &&
+            zan::g_drop_target_calls.back().side == zan::SplitDropTargetSide::kCenter &&
             !zan::g_drop_target_calls.back().suppress_animation,
-        "center 50% hides native drop target smoothly");
+        "center 50% shows the center frame smoothly");
+  Check(sb.last_reply_val.GetIfDict() &&
+            *sb.last_reply_val.GetIfDict()->FindString("zone") == "webview_center",
+        "center 50% replies webview_center (no fly-back)");
+
+  // 3b. Let go in the middle: the dragged tab becomes the page.
+  base::DictValue drop_center;
+  drop_center.Set("phase", "drop");
+  drop_center.Set("tabId", 2);
+  sb.HandleTabDragUpdate(&model, drop_center, 1, 120);
+  Check(model.active == 1 && sb.pair_calls == 0 && sb.last_reply_val.GetIfDict() &&
+            *sb.last_reply_val.GetIfDict()->FindString("action") == "activate",
+        "drop webview_center activates the dragged tab");
+  runner->RunAll();
+  Check(zan::ZanDragCardWidget::ends >= 1, "drop ends the card");
+  // The active tab itself over the middle: neutral, no frame, no jump.
+  base::DictValue move_active;
+  move_active.Set("phase", "move");
+  move_active.Set("tabId", 2);
+  sb.HandleTabDragUpdate(&model, move_active, 1, 121);
+  runner->RunAll();
+  Check(!zan::g_drop_target_calls.back().side.has_value() &&
+            *sb.last_reply_val.GetIfDict()->FindString("zone") == "cancel",
+        "active tab over the middle shows nothing");
+  sb.HandleTabDragUpdate(&model, drop_center, 1, 122);
+  Check(model.active == 1 && *sb.last_reply_val.GetIfDict()->FindString("action") == "none",
+        "active tab let go in the middle does nothing");
+  runner->RunAll();
+  model.active = 0;
 
   // 4. Drop without explicit tabId is rejected even if a drag was active.
   display::Screen::Get()->cursor = {{420, 300}};
@@ -674,8 +749,14 @@ int main() {{
   // 7. Drop outside by >= 28 DIP -> HandleDetachTabToNewWindow.
   sb.mock_other_windows.clear();
   sb.HandleTabDragUpdate(&model, drop_p, 1, 17);
-  Check(sb.detach_calls == 1, "drop detach_new_window delegates to HandleDetachTabToNewWindow");
+  Check(sb.detach_calls == 1 && sb.last_detach_drop_x == 1500,
+        "drop detach_new_window delegates to HandleDetachTabToNewWindow at the drop point");
   runner->RunAll();
+  // Out past the window the card turns on its side.
+  sb.HandleTabDragUpdate(&model, move_p, 1, 171);
+  runner->RunAll();
+  Check(zan::ZanDragCardWidget::last_card.FindBool("sideways") == true,
+        "card sideways out past the window");
 
   // 8. Cancel phase -> async smooth hide + action == cancel.
   display::Screen::Get()->cursor = {{420, 300}};
@@ -694,6 +775,12 @@ int main() {{
             !zan::g_drop_target_calls.back().side.has_value() &&
             !zan::g_drop_target_calls.back().suppress_animation,
         "posted smooth hide ran on task runner");
+  // Back into the sidebar: the card goes (the sidebar's own copy takes over).
+  const int ends_before = zan::ZanDragCardWidget::ends;
+  display::Screen::Get()->cursor = {{200, 300}};
+  sb.HandleTabDragUpdate(&model, move_p, 1, 20);
+  runner->RunAll();
+  Check(zan::ZanDragCardWidget::ends == ends_before + 1, "card ends over the sidebar");
 
   std::cout << "WEBVIEW_DRAG_HOST_CPP_OK: " << g_checks << " checks passed\\n";
   return 0;

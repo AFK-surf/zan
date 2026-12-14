@@ -39,6 +39,9 @@ extern "C" {
 #define ZAN_INVAR_CAP_PRESENT_NOW (1u << 6)
 // The library builds `kind = "edge_rail"` surfaces (the Edge-style Web-App rail).
 #define ZAN_INVAR_CAP_EDGE_RAIL (1u << 7)
+// The library builds `kind = "drag_card"` surfaces (a dragged tab's card over the page);
+// asked before attaching one, as for the Peek rail.
+#define ZAN_INVAR_CAP_DRAG_CARD (1u << 8)
 
 typedef struct ZanInvarRect {
   float x;

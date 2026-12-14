@@ -843,3 +843,44 @@ test "WebView drag_out: throttled move, no fly-back on drop, cancel on Escape/Sp
       "dispose mid-drag emits cancel: " + drag_calls().join(","))
   })
 }
+
+test "WebView drag_out: out over the page the host's card is the one copy, the sidebar's own hides and comes back" {
+  with_zan_test_globals(fn() {
+    let calls : Array[String] = []
+    let st = sd_store(calls, [sd_tab(1, "Alpha"), sd_tab(2, "Beta")], active=1, host_back=false)
+    st.apply_snapshot(SidebarSnapshot::{ ..st.snapshot.untracked(), webview_split_drag_capable: true })
+    let t = ui::Tester::tree(fn(root) { build_sidebar_view(root, st) }, w=260.0, h=640.0, theme=lg::ui_theme)
+    t.run_for(120.0)
+    // (the words "Beta" drawn and seen: while held, the row's own are hidden and only its copy's can be)
+    let beta_seen = fn() -> Bool {
+      let mut seen = false
+      for w in t.words() {
+        if w.0 == "Beta" && w.5 > 0.01 { seen = true }
+      }
+      seen
+    }
+    let (sx, sy) = sd_at(t, "Beta", 0.5, 0.5)
+    t.move_to(sx, sy)
+    t.press_at(sx, sy)
+    t.hold_move(sx + 10.0, sy + 30.0)
+    t.run_for(200.0)
+    debug_assert(beta_seen(), "held inside the sidebar its copy shows")
+    t.hold_move(300.0, sy)
+    t.run_for(50.0)
+    debug_assert(!beta_seen(), "out over the page the copy hides (the host's card follows)")
+    t.hold_move(sx + 10.0, sy + 30.0)
+    t.run_for(50.0)
+    debug_assert(beta_seen(), "back in the sidebar the copy shows again")
+    // Out again and let go where nothing happens: the copy shows to fly home.
+    t.hold_move(310.0, sy)
+    t.run_for(50.0)
+    debug_assert(!beta_seen(), "out again: hidden again")
+    st.track_invoke(903L, "tabDragUpdate")
+    st.handle_invoke_reply(903L, true, "{\"ok\":true,\"zone\":\"cancel\"}")
+    t.release(310.0, sy)
+    t.run_for(16.0)
+    debug_assert(shell_ui::shell_tab_landing() && beta_seen(), "a drop that does nothing flies the copy home, seen")
+    t.run_for(400.0)
+    t.dispose()
+  })
+}

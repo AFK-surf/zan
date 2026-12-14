@@ -40,6 +40,8 @@ void TestZoneStrings() {
         "kWebViewRight string");
   Check(zan::WebViewDragZoneToString(zan::WebViewDragZone::kWebViewBlocked) == "webview_blocked",
         "kWebViewBlocked string");
+  Check(zan::WebViewDragZoneToString(zan::WebViewDragZone::kWebViewCenter) == "webview_center",
+        "kWebViewCenter string");
   Check(zan::WebViewDragZoneToString(zan::WebViewDragZone::kOtherWindow) == "other_window",
         "kOtherWindow string");
   Check(zan::WebViewDragZoneToString(zan::WebViewDragZone::kDetachNewWindow) == "detach_new_window",
@@ -64,16 +66,26 @@ void TestSidebarAndWebViewEdgeHotzones() {
   Check(zan::PlanWebViewDragZone(in).zone == zan::WebViewDragZone::kWebViewLeft,
         "cursor just inside left 25% boundary");
 
-  // Middle 50% neutral zone [580.0, 1060.0] -> kCancel (no accidental split flash).
+  // Middle 50% [580.0, 1060.0] -> kWebViewCenter (Arc: accent frame, let go
+  // activates; no split flash).
   in.cursor_screen = {580.0, 300.0};
-  Check(zan::PlanWebViewDragZone(in).zone == zan::WebViewDragZone::kCancel,
-        "cursor at exact left 25% boundary returns neutral cancel");
+  Check(zan::PlanWebViewDragZone(in).zone == zan::WebViewDragZone::kWebViewCenter,
+        "cursor at exact left 25% boundary returns center");
+  in.cursor_screen = {820.0, 300.0};
+  Check(zan::PlanWebViewDragZone(in).zone == zan::WebViewDragZone::kWebViewCenter,
+        "cursor at center of webview returns center");
+  in.cursor_screen = {1060.0, 300.0};
+  Check(zan::PlanWebViewDragZone(in).zone == zan::WebViewDragZone::kWebViewCenter,
+        "cursor at exact right 25% boundary returns center");
+  // The active tab itself has nothing to activate: neutral cancel, no frame.
+  in.source_is_active = true;
   in.cursor_screen = {820.0, 300.0};
   Check(zan::PlanWebViewDragZone(in).zone == zan::WebViewDragZone::kCancel,
-        "cursor at center of webview returns neutral cancel");
-  in.cursor_screen = {1060.0, 300.0};
-  Check(zan::PlanWebViewDragZone(in).zone == zan::WebViewDragZone::kCancel,
-        "cursor at exact right 25% boundary returns neutral cancel");
+        "active tab over the middle returns neutral cancel");
+  in.cursor_screen = {400.0, 300.0};
+  Check(zan::PlanWebViewDragZone(in).zone == zan::WebViewDragZone::kWebViewLeft,
+        "edges unchanged by source_is_active");
+  in.source_is_active = false;
 
   // Outer right 25% hotzone (> 1060.0).
   in.cursor_screen = {1060.1, 300.0};
@@ -94,8 +106,14 @@ void TestEdgeHysteresis() {
         "edge hysteresis keeps left within +18 DIP");
 
   in.cursor_screen = {598.0, 300.0};
-  Check(zan::PlanWebViewDragZone(in).zone == zan::WebViewDragZone::kCancel,
-        "edge hysteresis releases left to neutral cancel at +18 DIP");
+  Check(zan::PlanWebViewDragZone(in).zone == zan::WebViewDragZone::kWebViewCenter,
+        "edge hysteresis releases left to center at +18 DIP");
+  // Back from the middle: no hysteresis inward, the 25% line itself switches.
+  in.prev_zone = zan::WebViewDragZone::kWebViewCenter;
+  in.cursor_screen = {579.9, 300.0};
+  Check(zan::PlanWebViewDragZone(in).zone == zan::WebViewDragZone::kWebViewLeft,
+        "center to left at the 25% line");
+  in.prev_zone = zan::WebViewDragZone::kWebViewLeft;
 
   // Holding right past 75% boundary down to right_edge - 18.
   in.prev_zone = zan::WebViewDragZone::kWebViewRight;
@@ -104,8 +122,8 @@ void TestEdgeHysteresis() {
         "edge hysteresis keeps right within -18 DIP");
 
   in.cursor_screen = {1042.0, 300.0};
-  Check(zan::PlanWebViewDragZone(in).zone == zan::WebViewDragZone::kCancel,
-        "edge hysteresis releases right to neutral cancel at -18 DIP");
+  Check(zan::PlanWebViewDragZone(in).zone == zan::WebViewDragZone::kWebViewCenter,
+        "edge hysteresis releases right to center at -18 DIP");
 
   // Ultra-narrow webview clamps hysteresis to 0.15*w so left/right never overlap.
   in.webview_screen = {340.0, 50.0, 40.0, 800.0};  // left=350, right=370, hyst=6
@@ -114,8 +132,8 @@ void TestEdgeHysteresis() {
   Check(zan::PlanWebViewDragZone(in).zone == zan::WebViewDragZone::kWebViewLeft,
         "narrow webview clamps hysteresis (holds left inside 0.15*w)");
   in.cursor_screen = {356.1, 300.0};
-  Check(zan::PlanWebViewDragZone(in).zone == zan::WebViewDragZone::kCancel,
-        "narrow webview releases left to neutral center past 0.15*w");
+  Check(zan::PlanWebViewDragZone(in).zone == zan::WebViewDragZone::kWebViewCenter,
+        "narrow webview releases left to center past 0.15*w");
 }
 
 void TestRightSideSidebarAndCompactMode() {
@@ -135,8 +153,8 @@ void TestRightSideSidebarAndCompactMode() {
         "right-side sidebar webview left 25%");
 
   in.cursor_screen = {580.0, 200.0};
-  Check(zan::PlanWebViewDragZone(in).zone == zan::WebViewDragZone::kCancel,
-        "right-side sidebar webview center 50% neutral");
+  Check(zan::PlanWebViewDragZone(in).zone == zan::WebViewDragZone::kWebViewCenter,
+        "right-side sidebar webview center 50%");
 
   in.cursor_screen = {920.0, 200.0};
   Check(zan::PlanWebViewDragZone(in).zone == zan::WebViewDragZone::kWebViewRight,
@@ -210,8 +228,8 @@ void TestMultiMonitorNegativeCoords() {
         "negative coords webview left 25%");
 
   in.cursor_screen = {-1080.0, 100.0};
-  Check(zan::PlanWebViewDragZone(in).zone == zan::WebViewDragZone::kCancel,
-        "negative coords webview center 50% neutral");
+  Check(zan::PlanWebViewDragZone(in).zone == zan::WebViewDragZone::kWebViewCenter,
+        "negative coords webview center 50%");
 
   in.cursor_screen = {-700.0, 100.0};
   Check(zan::PlanWebViewDragZone(in).zone == zan::WebViewDragZone::kWebViewRight,
@@ -316,6 +334,14 @@ void TestDropActionAndOverlayVisibility() {
             a_detach.source_tab_id == 42,
         "drop detach_new_window -> kDetachNewWindow");
 
+  auto a_center = zan::PlanWebViewDragDropAction(
+      zan::WebViewDragZone::kWebViewCenter, 42, 7, "");
+  Check(a_center.kind == zan::WebViewDragDropActionKind::kActivate &&
+            a_center.source_tab_id == 42,
+        "drop webview_center -> kActivate the dragged tab");
+  Check(zan::PlanWebViewDragDropAction(zan::WebViewDragZone::kWebViewCenter, 42, 42, "")
+                .kind == zan::WebViewDragDropActionKind::kNone,
+        "drop webview_center of the active tab -> kNone (no jump)");
   Check(zan::PlanWebViewDragDropAction(zan::WebViewDragZone::kSidebar, 42, 7, "")
                 .kind == zan::WebViewDragDropActionKind::kNone,
         "drop sidebar -> kNone");
@@ -337,6 +363,8 @@ void TestDropActionAndOverlayVisibility() {
         "native drop target shown for webview_left");
   Check(zan::ShouldShowNativeDropTarget(zan::WebViewDragZone::kWebViewRight, true),
         "native drop target shown for webview_right");
+  Check(zan::ShouldShowNativeDropTarget(zan::WebViewDragZone::kWebViewCenter, true),
+        "native center frame shown for webview_center");
   Check(!zan::ShouldShowNativeDropTarget(zan::WebViewDragZone::kWebViewBlocked, true),
         "native drop target hidden for webview_blocked");
   Check(!zan::ShouldShowNativeDropTarget(zan::WebViewDragZone::kOtherWindow, true),
@@ -345,6 +373,43 @@ void TestDropActionAndOverlayVisibility() {
         "native drop target hidden for detach_new_window");
   Check(!zan::ShouldShowNativeDropTarget(zan::WebViewDragZone::kCancel, true),
         "native drop target hidden for cancel");
+}
+
+void TestDragCardAndTearOffBounds() {
+  Check(!zan::DragCardIsLandscape(zan::WebViewDragZone::kWebViewLeft) &&
+            !zan::DragCardIsLandscape(zan::WebViewDragZone::kWebViewCenter) &&
+            !zan::DragCardIsLandscape(zan::WebViewDragZone::kCancel),
+        "card upright over this window");
+  Check(zan::DragCardIsLandscape(zan::WebViewDragZone::kDetachNewWindow) &&
+            zan::DragCardIsLandscape(zan::WebViewDragZone::kOtherWindow),
+        "card sideways out past the window");
+
+  const zan::WebViewDragRect work = {0.0, 25.0, 1440.0, 875.0};
+  // Room enough: top-left where the sideways card's was (cursor - 105, -70).
+  auto r = zan::PlanTearOffWindowBounds({800.0, 400.0}, 600.0, 400.0, work);
+  Check(r.x == 695.0 && r.y == 330.0 && r.w == 600.0 && r.h == 400.0,
+        "new window opens under the card");
+  // Near the right / bottom edges: pulled back whole inside the work area.
+  r = zan::PlanTearOffWindowBounds({1430.0, 890.0}, 600.0, 400.0, work);
+  Check(r.x == 840.0 && r.y == 500.0, "clamped to bottom-right of work area");
+  // Near the top-left (menu bar): never above or left of the work area.
+  r = zan::PlanTearOffWindowBounds({10.0, 0.0}, 600.0, 400.0, work);
+  Check(r.x == 0.0 && r.y == 25.0, "clamped to top-left of work area");
+  // Bigger than the display: shrunk to the work area.
+  r = zan::PlanTearOffWindowBounds({100.0, 100.0}, 2000.0, 1200.0, work);
+  Check(r.x == 0.0 && r.y == 25.0 && r.w == 1440.0 && r.h == 875.0,
+        "shrunk to the work area");
+  // Second display left of the primary (negative coords).
+  const zan::WebViewDragRect left_work = {-1920.0, 0.0, 1920.0, 1080.0};
+  r = zan::PlanTearOffWindowBounds({-5.0, 500.0}, 800.0, 600.0, left_work);
+  Check(r.x == -800.0 && r.y == 430.0, "clamped on a negative-coordinate display");
+  // Nothing to place on: empty (the platform's default bounds).
+  Check(zan::PlanTearOffWindowBounds({1.0, 1.0}, 600.0, 400.0, {}).IsEmpty(),
+        "empty work area -> no bounds");
+  Check(zan::PlanTearOffWindowBounds({std::numeric_limits<double>::quiet_NaN(), 1.0},
+                                     600.0, 400.0, work)
+            .IsEmpty(),
+        "non-finite cursor -> no bounds");
 }
 
 void TestNonFiniteCoordinates() {
@@ -437,6 +502,7 @@ int main() {
   TestOtherWindowsAndTearOffDeadZone();
   TestDropActionAndOverlayVisibility();
   TestNonFiniteCoordinates();
+  TestDragCardAndTearOffBounds();
   TestDropTargetColorContrast();
   std::cout << "WEBVIEW_DRAG_POLICY_TESTS_OK: " << g_checks
             << " checks passed\n";

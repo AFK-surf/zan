@@ -125,10 +125,12 @@ void UnregisterFrameColorChangedCallback(const BrowserWindowInterface* browser,
                                          uint64_t token);
 
 // Native MultiContentsView::drop_target_view_ driver for Zen-parity sidebar
-// drag-to-split preview (replaces ZanDragOverlayWidget).
+// drag-to-split preview (replaces ZanDragOverlayWidget). kCenter: no split
+// preview, an accent frame around the whole page (Arc: let go activates).
 enum class SplitDropTargetSide {
   kLeft,
   kRight,
+  kCenter,
 };
 using SplitDropTargetCallback = base::RepeatingCallback<void(
     std::optional<SplitDropTargetSide> side,

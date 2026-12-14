@@ -1,0 +1,120 @@
+import "lg"
+import "signals"
+import "ui"
+import "view"
+import "test_state"
+
+// The host's popup: the largest card's width and height with DRAG_CARD_ROOM round them.
+let CARD_SURFACE_W : Double = 246.0
+let CARD_SURFACE_H : Double = 211.0
+
+fn card_case(state : signals::Signal[DragCardState]) -> ui::Tester {
+  ui::Tester::tree(fn(r : view::View) -> Unit { build_drag_card(r, state) }, w=CARD_SURFACE_W, h=CARD_SURFACE_H, theme=lg::ui_theme)
+}
+
+// The plate as drawn (x, y, w, h, fill): the one filled rect of a card's size.
+fn card_plate(t : ui::Tester) -> (Double, Double, Double, Double, Int64) {
+  for r in t.drawn_rects() {
+    if r.2 >= 130.0 && r.3 >= 130.0 && r.4 != 0L {
+      return r
+    }
+  }
+  panic("no card plate drawn")
+}
+
+fn check_card(t : ui::Tester, w : Double, h : Double, fill : Int64, label : String) -> Unit {
+  let p = card_plate(t)
+  if (p.2 - w).abs() > 0.5 || (p.3 - h).abs() > 0.5 {
+    panic("\{label}: a \{w} x \{h} card expected, got \{p.2} x \{p.3}")
+  }
+  // In the middle of the popup, so the pointer the host centres it on is in its middle too.
+  if (p.0 - (CARD_SURFACE_W - w) / 2.0).abs() > 0.5 || (p.1 - (CARD_SURFACE_H - h) / 2.0).abs() > 0.5 {
+    panic("\{label}: card off centre at \{p.0},\{p.1}")
+  }
+  if p.4 != fill {
+    panic("\{label}: plate \{fill} expected, got \{p.4}")
+  }
+  lg::assert_apple_ui(t, label=label)
+  t.assert_shadow_clip(sigma=2.5, include_viewport=true, label=label)
+  let faults = t.contrast_faults()
+  if faults.length() != 0 {
+    panic(label + ": " + faults.join(" | "))
+  }
+}
+
+test "Drag card: upright 135 x 175 over the window, white on light and #0D0D0F on dark, shadow inside the popup" {
+  test_state::isolated(fn() {
+    let state = signals::signal({ ..DragCardState::empty(), title: "MDN Web Docs", url: "https://developer.mozilla.org/" })
+    let t = card_case(state)
+    t.draw()
+    t.frames(2, ms=16.0)
+    check_card(t, DRAG_CARD_UPRIGHT_W, DRAG_CARD_UPRIGHT_H, DRAG_CARD_LIGHT, "drag card upright light")
+    state.set({ ..state.get(), dark: true })
+    t.frames(2, ms=16.0)
+    check_card(t, DRAG_CARD_UPRIGHT_W, DRAG_CARD_UPRIGHT_H, DRAG_CARD_DARK, "drag card upright dark")
+    t.dispose()
+  })
+}
+
+test "Drag card: out past the window it eases onto its side, 210 x 140, and back" {
+  test_state::isolated(fn() {
+    let state = signals::signal({ ..DragCardState::empty(), title: "Hacker News", url: "https://news.ycombinator.com/" })
+    let t = card_case(state)
+    t.draw()
+    t.frames(2, ms=16.0)
+    state.set({ ..state.get(), sideways: true })
+    t.frames(2, ms=16.0)
+    let mid = card_plate(t)
+    if !(mid.2 > DRAG_CARD_UPRIGHT_W && mid.2 < DRAG_CARD_SIDEWAYS_W) {
+      panic("the card turns over time, not at once: \{mid.2} wide two frames in")
+    }
+    t.frames(20, ms=16.0)
+    check_card(t, DRAG_CARD_SIDEWAYS_W, DRAG_CARD_SIDEWAYS_H, DRAG_CARD_LIGHT, "drag card sideways light")
+    state.set({ ..state.get(), dark: true })
+    t.frames(2, ms=16.0)
+    check_card(t, DRAG_CARD_SIDEWAYS_W, DRAG_CARD_SIDEWAYS_H, DRAG_CARD_DARK, "drag card sideways dark")
+    state.set({ ..state.get(), sideways: false })
+    t.frames(20, ms=16.0)
+    check_card(t, DRAG_CARD_UPRIGHT_W, DRAG_CARD_UPRIGHT_H, DRAG_CARD_DARK, "drag card back upright dark")
+    t.dispose()
+  })
+}
+
+test "Drag card: a title past two lines and a site name past the card end in an ellipsis inside it, light and dark" {
+  test_state::isolated(fn() {
+    let state = signals::signal({
+      ..DragCardState::empty(),
+      title: "The Extraordinarily Long Title Of A Page That Goes On And On Well Past Any Two Lines Of A Card",
+      url: "https://a-very-long-subdomain-name.of-a-very-long-registered-domain-name.example.com/path",
+    })
+    let t = card_case(state)
+    t.draw()
+    t.frames(2, ms=16.0)
+    check_card(t, DRAG_CARD_UPRIGHT_W, DRAG_CARD_UPRIGHT_H, DRAG_CARD_LIGHT, "drag card long upright light")
+    state.set({ ..state.get(), sideways: true })
+    t.frames(20, ms=16.0)
+    check_card(t, DRAG_CARD_SIDEWAYS_W, DRAG_CARD_SIDEWAYS_H, DRAG_CARD_LIGHT, "drag card long sideways light")
+    state.set({ ..state.get(), dark: true })
+    t.frames(2, ms=16.0)
+    check_card(t, DRAG_CARD_SIDEWAYS_W, DRAG_CARD_SIDEWAYS_H, DRAG_CARD_DARK, "drag card long sideways dark")
+    // Every word drawn stays inside the card (cut with an ellipsis, never past its edge).
+    let p = card_plate(t)
+    for w in t.words() {
+      if w.1 < p.0 - 0.5 || w.1 + w.3 > p.0 + p.2 + 0.5 || w.2 < p.1 - 0.5 || w.2 + w.4 > p.1 + p.3 + 0.5 {
+        panic("words \"\{w.0}\" at \{w.1},\{w.2} \{w.3}x\{w.4} leave the card \{p.0},\{p.1} \{p.2}x\{p.3}")
+      }
+    }
+    t.dispose()
+  })
+}
+
+test "Drag card: neutral ink that reads on its plate, never hint words" {
+  let light = DragCardState::empty()
+  let dark = { ..light, dark: true }
+  if drag_card_ink(light) != DRAG_CARD_LIGHT_INK || drag_card_ink(dark) != DRAG_CARD_DARK_INK {
+    panic("near-black ink on white, near-white on #0D0D0F")
+  }
+  if drag_card_fill(light) != 0xFFFFFFFFL || drag_card_fill(dark) != 0x0D0D0FFFL {
+    panic("Arc's plates: pure white, matte #0D0D0F")
+  }
+}
