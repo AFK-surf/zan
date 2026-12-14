@@ -4972,7 +4972,8 @@ void ZanInvarSidebar::HandleInvokeJson(uint64_t req_id,
       const std::string* id = params.FindString("id");
       ok = edge_sidebar_controller_->OpenAppInTab(id ? *id : std::string(), &err);
     }
-    Reply(reply_surface_id, req_id, ok, ok ? result : base::Value(std::move(err)));
+    Reply(reply_surface_id, req_id, ok,
+          ok ? std::move(result) : base::Value(std::move(err)));
     return;
   }
 
