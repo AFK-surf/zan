@@ -1337,94 +1337,8 @@ fn build_sidebar_context_menu(
       let h = root.window_h()
       (if w > 0.0 { w } else { 240.0 }, if h > 0.0 { h } else { 800.0 })
     }, dismiss, measured=Some(fn(h) { store.measure_popup_opener(h) }), extra_rows=Some(fn(body : view::View, list_max_h : () -> Double) {
-    // 2. Essential Tile Context Menu
-    body.show(fn() { store.context_menu_kind.get() == "favorite" }, at_once=true, fn(fm : view::View) -> Unit {
-      let _ = fm.gap(view::Live::Is(1.0))
-      let get_fav = fn() -> FavoriteItem {
-        store.favorite_signal(store.context_menu_target_id.get()).get()
-      }
-      fm.show(fn() { let f = get_fav(); f.tab_id >= 0 && !f.discarded }, at_once=true, fn(uw : view::View) -> Unit {
-        sidebar_ctx_row(
-          uw,
-          fn() { "Unload Tab" },
-          fn() { shell_ui::ICON_CLOCK },
-          fn() {
-            let fid = store.context_menu_target_id.untracked()
-            store.close_context_menu()
-            if fid != "" {
-              (store.invoke)("unloadFavorite", json_obj_str("id", fid))
-            }
-          },
-        )
-      })
-      fm.show(fn() { get_fav().tab_id >= 0 }, at_once=true, fn(rw : view::View) -> Unit {
-        sidebar_ctx_row(
-          rw,
-          fn() { "Reset Essential" },
-          fn() { shell_ui::ICON_UNDO },
-          fn() {
-            let fid = store.context_menu_target_id.untracked()
-            store.close_context_menu()
-            if fid != "" {
-              (store.invoke)("resetFavorite", json_obj_str("id", fid))
-            }
-          },
-        )
-      })
-      fm.show(fn() { let f = get_fav(); f.tab_id >= 0 && (f.audible || f.muted) }, at_once=true, fn(mw : view::View) -> Unit {
-        sidebar_ctx_row(
-          mw,
-          fn() { if get_fav().muted { "Unmute" } else { "Mute" } },
-          fn() { if get_fav().muted { shell_ui::ICON_VOLUME } else { shell_ui::ICON_VOLUME_MUTE } },
-          fn() {
-            let fid = store.context_menu_target_id.untracked()
-            store.close_context_menu()
-            if fid != "" {
-              (store.invoke)("toggleFavoriteMute", json_obj_str("id", fid))
-            }
-          },
-        )
-      })
-      sidebar_ctx_row(
-        fm,
-        fn() { "Split View" },
-        fn() { shell_ui::ICON_SPLIT },
-        fn() {
-          let fid = store.context_menu_target_id.untracked()
-          store.close_context_menu()
-          if fid != "" {
-            (store.invoke)("splitFavorite", json_obj_str("id", fid))
-          }
-        },
-      )
-      fm.show(fn() { sidebar_url_is_copyable(get_fav().url) }, at_once=true, fn(cp_w : view::View) -> Unit {
-        sidebar_ctx_row(
-          cp_w,
-          fn() { "Copy URL" },
-          fn() { shell_ui::ICON_COPY },
-          fn() {
-            let f = store.favorite_signal(store.context_menu_target_id.untracked()).untracked()
-            if sidebar_url_is_copyable(f.url) {
-              (store.invoke)("copyText", json_obj_str2("text", f.url, "toast", "Copied current URL!"))
-            }
-            store.close_context_menu()
-          },
-        )
-      })
-      sidebar_ctx_divider(fm)
-      sidebar_ctx_row(
-        fm,
-        fn() { "Remove from Essentials" },
-        fn() { shell_ui::ICON_STAR_FILLED },
-        fn() {
-          let fid = store.context_menu_target_id.untracked()
-          store.close_context_menu()
-          if fid != "" {
-            (store.invoke)("removeFavorite", json_obj_str("id", fid))
-          }
-        },
-      )
-    })
+    // 2-3. An Essential's menu and a folder's saved link's (shared with the host's popup: context_menu.pion)
+    build_essential_menu_rows(body, store, fn() { store.context_menu_kind.get() }, fn() { store.context_menu_target_id.get() }, fn() { store.close_context_menu() })
 
     // 4. The foot's Library (Zen's `zen-library-button`): the profile (its settings), the archive, Search Tabs,
     //    Downloads.
@@ -1620,42 +1534,6 @@ fn build_sidebar_context_menu(
       sidebar_enter_menu(sm, root, store, menu_opener.v is Some((_, true)), fn() { focus_space(0) })
     })
 
-    // 3. Unloaded Saved Folder Bookmark Context Menu
-    body.show(fn() { store.context_menu_kind.get() == "fitem" }, at_once=true, fn(im : view::View) -> Unit {
-      let _ = im.gap(view::Live::Is(1.0))
-      let get_url = fn() -> String {
-        match sidebar_find_fitem(store, store.context_menu_target_id.get()) {
-          Some((_, u)) => u
-          None => ""
-        }
-      }
-      sidebar_ctx_row(
-        im,
-        fn() { "Open Tab" },
-        fn() { shell_ui::ICON_EXTERNAL },
-        fn() {
-          let u = signals::untracked(get_url)
-          store.close_context_menu()
-          if u != "" {
-            (store.invoke)("createTab", json_obj_str("url", u))
-          }
-        },
-      )
-      im.show(fn() { sidebar_url_is_copyable(get_url()) }, at_once=true, fn(cp_w : view::View) -> Unit {
-        sidebar_ctx_row(
-          cp_w,
-          fn() { "Copy URL" },
-          fn() { shell_ui::ICON_COPY },
-          fn() {
-            let u = signals::untracked(get_url)
-            if sidebar_url_is_copyable(u) {
-              (store.invoke)("copyText", json_obj_str2("text", u, "toast", "Copied current URL!"))
-            }
-            store.close_context_menu()
-          },
-        )
-      })
-    })
   }))
 }
 
@@ -2020,6 +1898,8 @@ pub fn build_sidebar_view(root : view::View, store : SidebarStore) -> Unit {
     on_tab_context: Some(fn(raw_id : String, button : view::View, m : view::Menu, by_keys : Bool) -> Unit {
       let mut next_kind = if raw_id.starts_with("fitem:") {
         "fitem"
+      } else if raw_id.starts_with(shell_ui::SHELL_RAIL_FAVORITE_PREFIX) {
+        "favorite"
       } else {
         match parse_tab_id_str(raw_id) {
           Some(tid) if store.live_tab_ids.has(tid) => "tab"
@@ -2031,7 +1911,7 @@ pub fn build_sidebar_view(root : view::View, store : SidebarStore) -> Unit {
       }
       // (a right-click on a row of the selection acts on all of it; on any other row, on that row alone, the
       // selection left as it is)
-      let mut target = raw_id
+      let mut target = if next_kind == "favorite" { raw_id.slice(shell_ui::SHELL_RAIL_FAVORITE_PREFIX.length(), raw_id.length()) } else { raw_id }
       if next_kind == "tab" && store.tab_selection.holds_many(raw_id) {
         next_kind = "tabs"
         target = batch_target_of(store.snapshot.untracked(), store.tab_selection.ids.untracked())
@@ -2045,7 +1925,10 @@ pub fn build_sidebar_view(root : view::View, store : SidebarStore) -> Unit {
       store.archive_drawer_open.set(false)
       zan_close_inline_creators(store)
       store.context_menu_folders_open.set(false)
-      let row_menu = next_kind == "tab" || next_kind == "tabs"
+      // (on the Icon Rail an Essential's and a saved link's menus go to the host's popup too: the rail is too narrow
+      // to hold them)
+      let row_menu = next_kind == "tab" || next_kind == "tabs" ||
+        (store.sidebar_mode.untracked() == SIDEBAR_MODE_ICON_RAIL && (next_kind == "favorite" || next_kind == "fitem"))
       if row_menu { menu_opener.v = Some((button.id(), by_keys)) }
       let (_, row_y, _, _) = button.placed_window_now()
       store.context_menu_anchor_x.set(m.wx)
@@ -2150,11 +2033,26 @@ pub fn build_sidebar_view(root : view::View, store : SidebarStore) -> Unit {
       let z = store.external_drag_zone.v
       z == "webview_left" || z == "webview_right" || z == "other_window" || z == "detach_new_window"
     },
+    rail=Some(shell_ui::ShellRail::{
+      on: fn() { store.sidebar_mode.get() == SIDEBAR_MODE_ICON_RAIL },
+      expand: fn() { (store.invoke)("setSidebarMode", json_obj_str("mode", SIDEBAR_MODE_ARC)) },
+    }),
   )
   build_site_controls_panel(root, store, controls_opener, dark_by=model.dark)
   build_boost_panel(root, store, [address_cap, controls_opener], dark_by=model.dark)
   // (the address and its Site Controls button move between the sidebar and the native toolbar: the panel goes with its anchor)
   root.reacts(fn() { store.top_toolbar_visible.get() }, fn(_) { store.extensions_menu_open.set(false) }, at_start=false)
+  // (the Arc sidebar's panels, menus, selection and a drag in hand belong to the sidebar that goes: none crosses
+  // between it and the Icon Rail)
+  root.reacts(fn() { store.sidebar_mode.get() }, fn(_) {
+    store.extensions_menu_open.set(false)
+    store.archive_drawer_open.set(false)
+    zan_close_inline_creators(store)
+    store.close_context_menu()
+    boost_close(store)
+    store.tab_selection.clear() |> ignore
+    shell_ui::shell_tab_drag_cancel() |> ignore
+  }, at_start=false)
   let dismiss_context_menu = fn(escape : Bool) -> Unit {
     let kind = store.context_menu_kind.untracked()
     store.close_context_menu()

@@ -2610,6 +2610,7 @@ class VerticalTabStripRegionView {
   int force_collapse_lock_count_ = 0;
   int keep_current_state_lock_count_ = 0;
   int resize_area_width_ = 5;
+  int ZanDockedHandleWidth() const { return resize_area_width_; }
   StateController state;
   StateController* state_controller_ = &state;
   bool ShouldShowResizeArea() const { return true; }

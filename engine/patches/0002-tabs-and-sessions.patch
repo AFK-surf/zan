@@ -694,10 +694,10 @@ index 1cc76e0201b5c90bfe98b4fba7f539810922d44e..d0b1a44b7ed02b527646d0de172ba1a0
  
    // The model for tab groups hosted within this TabStripModel.
 diff --git a/chrome/browser/ui/tabs/tab_strip_prefs.cc b/chrome/browser/ui/tabs/tab_strip_prefs.cc
-index 9a855747c23c7f62e34b71004df2cb68850cd7d0..cb3fc12819e1cd1e7651fb8e1e42a25064b1ee99 100644
+index 9a855747c23c7f62e34b71004df2cb68850cd7d0..7229da3825b1394dc929ea91a2fcb24b69523756 100644
 --- a/chrome/browser/ui/tabs/tab_strip_prefs.cc
 +++ b/chrome/browser/ui/tabs/tab_strip_prefs.cc
-@@ -25,7 +25,11 @@ void RegisterProfilePrefs(user_prefs::PrefRegistrySyncable* registry) {
+@@ -25,7 +25,12 @@ void RegisterProfilePrefs(user_prefs::PrefRegistrySyncable* registry) {
    registry->RegisterBooleanPref(prefs::kOrganizerPanelPinnedToTabstrip, true);
    registry->RegisterBooleanPref(prefs::kEverythingMenuPinnedToTabstrip, true);
    registry->RegisterBooleanPref(prefs::kTabScrollButtonsPinnedToTabstrip, true);
@@ -707,6 +707,7 @@ index 9a855747c23c7f62e34b71004df2cb68850cd7d0..cb3fc12819e1cd1e7651fb8e1e42a250
 +  registry->RegisterBooleanPref("zan.edge_sidebar_enabled", false);
 +  registry->RegisterListPref("zan.edge_sidebar_apps");
 +  registry->RegisterIntegerPref("zan.edge_sidebar_panel_width", 400);
++  registry->RegisterStringPref("zan.sidebar_mode", "arc");
    registry->RegisterBooleanPref(prefs::kVerticalTabsExpandOnHoverEnabled, true);
    registry->RegisterBooleanPref(prefs::kVerticalTabsEnabledFirstTime, false);
    registry->RegisterBooleanPref(prefs::kVerticalTabsCollapsedState, false);

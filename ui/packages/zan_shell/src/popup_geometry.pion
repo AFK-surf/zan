@@ -136,7 +136,8 @@ fn sj_popup_menu(j : SnapJson) -> Option[PopupMenuState] {
     Ok(codec::Json::Object(obj)) => {
       let kind = json_str(obj, "kind", "")
       let target = json_str(obj, "target", "")
-      if (kind != "folder" && kind != "tab" && kind != "tabs") || target == "" { return None }
+      // (an Essential's and a saved link's menus come from the Icon Rail, too narrow to hold them)
+      if (kind != "folder" && kind != "tab" && kind != "tabs" && kind != "favorite" && kind != "fitem") || target == "" { return None }
       if kind == "tabs" && parse_batch_target(target) is None { return None }
       Some(PopupMenuState::{ window_id, id, generation, keyboard:input_source == "keyboard", kind, target, anchor, area, bounds })
     }

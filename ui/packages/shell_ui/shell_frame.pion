@@ -386,7 +386,8 @@ let sidebar_rows : ui::Context[TabDrag] = ui::Context::new(fn() { TabDrag::new(0
 pub fn sidebar_menu_refocus(button : view::View, kind : String, id : String) -> () -> Bool {
   let owner = sidebar_rows.try_untracked(button)
   fn() {
-    guard owner is Some(rows) else { return false }
+    // (a button no virtual list rebinds, the Icon Rail's tiles: the button itself)
+    guard owner is Some(rows) else { return button.alive() && button.ask_focus(visible=true) }
     let current = if kind == "folder" {
       rows.folders.get(id)
     } else {
@@ -4798,9 +4799,9 @@ pub fn build_embedded_sidebar(
   top_trailing_reserved~ : Option[() -> Double] = None,
   external_tab_drag~ : () -> Bool = fn() { false },
   external_tab_drag_commits~ : () -> Bool = fn() { false },
+  rail~ : Option[ShellRail] = None,
 ) -> Unit {
   let model = shell_model_with_space_mode(model)
-  let tabs_scroll = view::Scroll::new()
   let windows_flyout = fn() { ui::platform() == 3 && !(model.dock)().sidebar_open }
   let toolbar_height = fn() { if windows_flyout() { 36.0 } else { SHELL_TOP_ROW_H } }
   let frame_built : signals::Ref[Bool] = ui::ref_new(false)
@@ -4831,146 +4832,170 @@ pub fn build_embedded_sidebar(
   let sidebar_paper = fn() { paper.get() }
   build_space_theme_ground(root, model, stops_by=frame_stops, sidebar_paper=sidebar_paper)
 
-  let _ = root.box(fn(sb : view::View) -> Unit {
-    // (8pt from the window edge to every row, as Zen's 6pt toolbox padding and 2pt tab margin; 2pt on the page side,
-    // whose card keeps its own 8pt; Zen's 6pt foot. Sections touch, each carrying Zen's own rhythm.)
-    let _ = sb
-    .fill()
-    .padding(view::Live::By(fn() { (SP_8, eff_top_inset(), eff_trailing_inset(), SP_6) }))
-    .gap(view::Live::Is(SP_0))
-    .min_height(view::Live::Is(Some(0.0)))
-    .says(view::Live::Is(Some(view::said(view::Role::Navigation, label="Sidebar"))))
-    // Zen's implicit hover: the pointer anywhere over the sidebar (one cell: the address field's actions and the
-    // separator's Clear read it, nothing per row).
-    let sb_hovered = signals::computed(fn(_prev) -> Bool { sb.pointed() || sb.pointed_in() })
+  let build_arc = fn(host : view::View) -> Unit {
+    let tabs_scroll = view::Scroll::new()
+    let _ = host.box(fn(sb : view::View) -> Unit {
+      // (8pt from the window edge to every row, as Zen's 6pt toolbox padding and 2pt tab margin; 2pt on the page side,
+      // whose card keeps its own 8pt; Zen's 6pt foot. Sections touch, each carrying Zen's own rhythm.)
+      let _ = sb
+      .fill()
+      .padding(view::Live::By(fn() { (SP_8, eff_top_inset(), eff_trailing_inset(), SP_6) }))
+      .gap(view::Live::Is(SP_0))
+      .min_height(view::Live::Is(Some(0.0)))
+      .says(view::Live::Is(Some(view::said(view::Role::Navigation, label="Sidebar"))))
+      // Zen's implicit hover: the pointer anywhere over the sidebar (one cell: the address field's actions and the
+      // separator's Clear read it, nothing per row).
+      let sb_hovered = signals::computed(fn(_prev) -> Bool { sb.pointed() || sb.pointed_in() })
 
-    // Top row: macOS traffic-light clearance + flat nav controls + draggable spacer.
-    let _ = sb.box(fn(top : view::View) -> Unit {
-      let _ = top
-      .row(view::Live::Is(true))
-      .height(view::Live::By(fn() { Some(toolbar_height()) }))
-      .margin(view::Live::Is((SP_0, SP_0, SP_0, SP_4)))
-      .shrink(view::Live::Is(0.0))
-      .lines_up(view::Live::Is(Some(view::Along::Middle)))
-      .padding(view::Live::By(fn() {
-        let inset = eff_leading_inset()
-        ((if inset > SP_8 { inset - SP_8 } else { SP_0 }), SP_0, SP_0, SP_0)
-      }))
-      .moves_window(view::Live::Is(true))
-      .says(view::Live::Is(Some(view::said(view::Role::Toolbar, label="Browser Toolbar"))))
-
-      // (what the host puts before the sidebar toggle: Zen's `...` app menu button)
-      match top_leading_slot {
-        Some(f) => f(top)
-        None => ()
-      }
-      let _ = shell_frame_icon_btn(
-        top,
-        model,
-        "Toggle Sidebar",
-        ICON_SIDEBAR,
-        fn() { emit(ShellIntent::ToggleSidebar) },
-      ).shrink(1.0)
-      let _ = top.box(fn(spacer : view::View) -> Unit {
-        let _ = spacer
-        .grow(view::Live::Is(1.0))
-        .basis(view::Live::Is(Some(0.0)))
-        .min_width(view::Live::Is(Some(0.0)))
+      // Top row: macOS traffic-light clearance + flat nav controls + draggable spacer.
+      let _ = sb.box(fn(top : view::View) -> Unit {
+        let _ = top
+        .row(view::Live::Is(true))
         .height(view::Live::By(fn() { Some(toolbar_height()) }))
-        match on_drag_rect {
-          Some(report_drag) => {
-            let extra_right = match top_trailing_reserved {
-              Some(f) => f
-              None => fn() { 0.0 }
+        .margin(view::Live::Is((SP_0, SP_0, SP_0, SP_4)))
+        .shrink(view::Live::Is(0.0))
+        .lines_up(view::Live::Is(Some(view::Along::Middle)))
+        .padding(view::Live::By(fn() {
+          let inset = eff_leading_inset()
+          ((if inset > SP_8 { inset - SP_8 } else { SP_0 }), SP_0, SP_0, SP_0)
+        }))
+        .moves_window(view::Live::Is(true))
+        .says(view::Live::Is(Some(view::said(view::Role::Toolbar, label="Browser Toolbar"))))
+
+        // (what the host puts before the sidebar toggle: Zen's `...` app menu button)
+        match top_leading_slot {
+          Some(f) => f(top)
+          None => ()
+        }
+        let _ = shell_frame_icon_btn(
+          top,
+          model,
+          "Toggle Sidebar",
+          ICON_SIDEBAR,
+          fn() { emit(ShellIntent::ToggleSidebar) },
+        ).shrink(1.0)
+        let _ = top.box(fn(spacer : view::View) -> Unit {
+          let _ = spacer
+          .grow(view::Live::Is(1.0))
+          .basis(view::Live::Is(Some(0.0)))
+          .min_width(view::Live::Is(Some(0.0)))
+          .height(view::Live::By(fn() { Some(toolbar_height()) }))
+          match on_drag_rect {
+            Some(report_drag) => {
+              let extra_right = match top_trailing_reserved {
+                Some(f) => f
+                None => fn() { 0.0 }
+              }
+              let extra_left = match top_leading_reserved {
+                Some(f) => f
+                None => fn() { 0.0 }
+              }
+              spacer.reacts(fn() {
+                let buttons = extra_right()
+                let trailing = eff_trailing_inset() + (if buttons > 0.0 { buttons } else { 0.0 })
+                ((root.window_w(), eff_leading_inset(), eff_top_inset(), trailing), extra_left(), toolbar_height())
+              }, fn(state : ((Double, Double, Double, Double), Double, Double)) -> Unit {
+                let (quad, ext_l, row_h) = state
+                let (ww, inset, top_y, ext_r) = quad
+                let eff_w = if ww > 0.0 { ww } else { 240.0 }
+                let lead = if inset > SP_8 { inset } else { SP_8 }
+                // Drag strip spans the empty space between Toggle Sidebar (32pt, after what `top_leading_slot` holds: `top_leading_reserved`) and Back/Forward/Reload (3 * 32pt = 96pt) plus any inline extension buttons.
+                let rx = lead + (if ext_l > 0.0 { ext_l } else { 0.0 }) + SP_32
+                let reserved_right = SP_32 * 3.0 + ext_r
+                let rw = if eff_w > rx + reserved_right { eff_w - rx - reserved_right } else { 0.0 }
+                report_drag(rx, top_y, rw, row_h)
+              })
             }
-            let extra_left = match top_leading_reserved {
-              Some(f) => f
-              None => fn() { 0.0 }
-            }
-            spacer.reacts(fn() {
-              let buttons = extra_right()
-              let trailing = eff_trailing_inset() + (if buttons > 0.0 { buttons } else { 0.0 })
-              ((root.window_w(), eff_leading_inset(), eff_top_inset(), trailing), extra_left(), toolbar_height())
-            }, fn(state : ((Double, Double, Double, Double), Double, Double)) -> Unit {
-              let (quad, ext_l, row_h) = state
-              let (ww, inset, top_y, ext_r) = quad
-              let eff_w = if ww > 0.0 { ww } else { 240.0 }
-              let lead = if inset > SP_8 { inset } else { SP_8 }
-              // Drag strip spans the empty space between Toggle Sidebar (32pt, after what `top_leading_slot` holds: `top_leading_reserved`) and Back/Forward/Reload (3 * 32pt = 96pt) plus any inline extension buttons.
-              let rx = lead + (if ext_l > 0.0 { ext_l } else { 0.0 }) + SP_32
-              let reserved_right = SP_32 * 3.0 + ext_r
-              let rw = if eff_w > rx + reserved_right { eff_w - rx - reserved_right } else { 0.0 }
-              report_drag(rx, top_y, rw, row_h)
-            })
+            None => ()
           }
+        })
+        let _ = shell_frame_icon_btn(
+          top,
+          model,
+          "Back",
+          ICON_BACK,
+          fn() { emit(ShellIntent::GoBack) },
+          disabled=fn() { !model.can_back() },
+        ).shrink(1.0)
+        let _ = shell_frame_icon_btn(
+          top,
+          model,
+          "Forward",
+          ICON_FORWARD,
+          fn() { emit(ShellIntent::GoForward) },
+          disabled=fn() { !model.can_forward() },
+        ).shrink(1.0)
+        let _ = shell_frame_icon_btn(
+          top,
+          model,
+          "Reload",
+          ICON_RELOAD,
+          fn() { emit(if signals::untracked(model.loading) { ShellIntent::StopLoading } else { ShellIntent::Reload }) },
+          label_by=fn() { if model.loading() { "Stop Loading" } else { "Reload" } },
+          icon_by=fn() { if model.loading() { ICON_CLOSE } else { ICON_RELOAD } },
+          disabled=fn() { model.active_tab_id() == "" },
+        ).shrink(1.0)
+        match top_trailing_slot {
+          Some(build_trailing) => build_trailing(top)
           None => ()
         }
       })
-      let _ = shell_frame_icon_btn(
-        top,
-        model,
-        "Back",
-        ICON_BACK,
-        fn() { emit(ShellIntent::GoBack) },
-        disabled=fn() { !model.can_back() },
-      ).shrink(1.0)
-      let _ = shell_frame_icon_btn(
-        top,
-        model,
-        "Forward",
-        ICON_FORWARD,
-        fn() { emit(ShellIntent::GoForward) },
-        disabled=fn() { !model.can_forward() },
-      ).shrink(1.0)
-      let _ = shell_frame_icon_btn(
-        top,
-        model,
-        "Reload",
-        ICON_RELOAD,
-        fn() { emit(if signals::untracked(model.loading) { ShellIntent::StopLoading } else { ShellIntent::Reload }) },
-        label_by=fn() { if model.loading() { "Stop Loading" } else { "Reload" } },
-        icon_by=fn() { if model.loading() { ICON_CLOSE } else { ICON_RELOAD } },
-        disabled=fn() { model.active_tab_id() == "" },
-      ).shrink(1.0)
-      match top_trailing_slot {
-        Some(build_trailing) => build_trailing(top)
-        None => ()
-      }
-    })
 
-    let _ = sb.box(fn(tabs : view::View) -> Unit {
-      let _ = tabs.fill().gap(view::Live::Is(SP_0)).min_height(view::Live::Is(Some(0.0)))
-      let addr_visible = match show_address {
-        Some(f) => f
-        None => fn() { true }
-      }
-      build_sidebar_contents(
-        tabs,
-        model,
-        emit,
-        true,
-        hooks,
-        tabs_scroll=Some(tabs_scroll),
-        edge=SP_8,
-        footer_slot=footer_slot,
-        bar_leading_slot=bar_leading_slot,
-        bar_trailing_slot=bar_trailing_slot,
-        bar_reserved=bar_reserved,
-        hovered=fn() { sb_hovered.get() },
-        sidebar_paper=sidebar_paper,
-        windows_flyout=windows_flyout,
-        external_tab_drag=external_tab_drag,
-        external_tab_drag_commits=external_tab_drag_commits,
-        address=Some(fn(p : view::View) -> Unit {
-          p.show(addr_visible, at_once=true, fn(row : view::View) -> Unit {
-            let _ = row.row(view::Live::Is(true)).rigid().height(view::Live::Is(Some(SHELL_ADDRESS_H)))
-            .margin(view::Live::By(fn() { (if windows_flyout() { 3.0 } else { SP_0 }, SP_0, SP_0, 1.0) }))
-            build_address_capsule(row, model, emit, hooks, revealed=fn() { sb_hovered.get() }, sidebar_paper=sidebar_paper, windows_flyout=windows_flyout)
-          })
-        }),
-      )
+      let _ = sb.box(fn(tabs : view::View) -> Unit {
+        let _ = tabs.fill().gap(view::Live::Is(SP_0)).min_height(view::Live::Is(Some(0.0)))
+        let addr_visible = match show_address {
+          Some(f) => f
+          None => fn() { true }
+        }
+        build_sidebar_contents(
+          tabs,
+          model,
+          emit,
+          true,
+          hooks,
+          tabs_scroll=Some(tabs_scroll),
+          edge=SP_8,
+          footer_slot=footer_slot,
+          bar_leading_slot=bar_leading_slot,
+          bar_trailing_slot=bar_trailing_slot,
+          bar_reserved=bar_reserved,
+          hovered=fn() { sb_hovered.get() },
+          sidebar_paper=sidebar_paper,
+          windows_flyout=windows_flyout,
+          external_tab_drag=external_tab_drag,
+          external_tab_drag_commits=external_tab_drag_commits,
+          address=Some(fn(p : view::View) -> Unit {
+            p.show(addr_visible, at_once=true, fn(row : view::View) -> Unit {
+              let _ = row.row(view::Live::Is(true)).rigid().height(view::Live::Is(Some(SHELL_ADDRESS_H)))
+              .margin(view::Live::By(fn() { (if windows_flyout() { 3.0 } else { SP_0 }, SP_0, SP_0, 1.0) }))
+              build_address_capsule(row, model, emit, hooks, revealed=fn() { sb_hovered.get() }, sidebar_paper=sidebar_paper, windows_flyout=windows_flyout)
+            })
+          }),
+        )
+      })
     })
-  })
+  }
+  match rail {
+    None => build_arc(root)
+    // The Icon Rail style: the rail or the Arc sidebar, one at a time, laid out by `root` as the sidebar alone is.
+    Some(r) => root.pick(r.on, fn(slot : view::View, on : Bool) -> Unit {
+      if on {
+        build_icon_rail(
+          slot,
+          model,
+          emit,
+          hooks,
+          r,
+          eff_top_inset,
+          fn() { if eff_leading_inset() > 0.0 { toolbar_height() } else { SP_0 } },
+          sidebar_paper,
+          on_drag_rect,
+        )
+      } else {
+        build_arc(slot)
+      }
+    }, at_once=true, contents=true)
+  }
 
   frame_built.v = true
 }

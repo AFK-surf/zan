@@ -8,6 +8,7 @@
 #include "base/functional/callback.h"
 #include "base/memory/stack_allocated.h"
 #include "chrome/browser/ui/zan/zan_empty_tab_policy.h"
+#include "chrome/browser/ui/zan/zan_sidebar_mode_policy.h"
 
 class BrowserWindowInterface;
 class Profile;
@@ -33,6 +34,12 @@ void SetTopToolbarHiddenForBrowser(const BrowserWindowInterface* browser,
                                    bool hidden);
 bool IsTopToolbarHiddenForBrowser(const BrowserWindowInterface* browser);
 void ClearTopToolbarStateForBrowser(const BrowserWindowInterface* browser);
+
+// The sidebar style the host window lays its sidebar out in (`zan.sidebar_mode`,
+// applied by ZanInvarSidebar); Arc until set, and for every other window.
+void SetSidebarModeForBrowser(const BrowserWindowInterface* browser,
+                              SidebarMode mode);
+SidebarMode SidebarModeForBrowser(const BrowserWindowInterface* browser);
 
 uint64_t RegisterShortcutHandler(const BrowserWindowInterface* browser,
                                  ShortcutHandler handler);

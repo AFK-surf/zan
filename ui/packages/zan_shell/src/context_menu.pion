@@ -20,6 +20,7 @@ pub fn build_context_menu_surface(
   keys_by~ : () -> Bool = fn() { false },
   height_limit~ : Option[() -> Double] = None,
   extra_rows~ : Option[(view::View, () -> Double) -> Unit] = None,
+  anchors_all~ : Bool = false,
 ) -> Unit {
   let is_open = fn() -> Bool { kind_by() != "" }
   let _ = root.box(fn(ctx_host : view::View) -> Unit {
@@ -52,7 +53,8 @@ pub fn build_context_menu_surface(
 
       let anchored = fn() -> Bool {
         let kind = kind_by()
-        kind == "tab" || kind == "tabs" || kind == "folder"
+        // (the host's popup hangs every menu it shows on its anchor: an Essential's or a saved link's too)
+        anchors_all || kind == "tab" || kind == "tabs" || kind == "folder"
       }
       let top_pad = fn() -> Double {
         let h = area_by().1
@@ -114,7 +116,7 @@ pub fn build_context_menu_surface(
           if measured is Some(report) {
             card.reacts(fn() { (kind_by(), target_id_by(), card.laid_size_told()) }, fn(state) {
               let (kind, _, size) = state
-              if (kind == "folder" || kind == "tab" || kind == "tabs") && size is Some((_, h)) && h > 0.0 {
+              if (kind == "folder" || kind == "tab" || kind == "tabs" || kind == "favorite" || kind == "fitem") && size is Some((_, h)) && h > 0.0 {
                 report(h.ceil().to_int())
               }
             }, at_start=true)
@@ -682,6 +684,138 @@ fn build_folder_pick_list(sub : view::View, store : SidebarStore, checked : (Str
         slop=ui::touch_slop(),
       )
       .fill()
+    })
+  })
+}
+
+/// An Essential's menu (`favorite`) and a folder's saved link's (`fitem`), in the sidebar's own surface and in the
+/// host's popup beside the Icon Rail alike: `kind_by` / `target_id_by` what it is open for, `close` how it goes.
+fn build_essential_menu_rows(
+  body : view::View, store : SidebarStore, kind_by : () -> String, target_id_by : () -> String, close : () -> Unit,
+) -> Unit {
+  // 2. Essential Tile Context Menu
+  body.show(fn() { kind_by() == "favorite" }, at_once=true, fn(fm : view::View) -> Unit {
+    let _ = fm.gap(view::Live::Is(1.0))
+    let get_fav = fn() -> FavoriteItem {
+      store.favorite_signal(target_id_by()).get()
+    }
+    fm.show(fn() { let f = get_fav(); f.tab_id >= 0 && !f.discarded }, at_once=true, fn(uw : view::View) -> Unit {
+      sidebar_ctx_row(
+        uw,
+        fn() { "Unload Tab" },
+        fn() { shell_ui::ICON_CLOCK },
+        fn() {
+          let fid = signals::untracked(target_id_by)
+          close()
+          if fid != "" {
+            (store.invoke)("unloadFavorite", json_obj_str("id", fid))
+          }
+        },
+      )
+    })
+    fm.show(fn() { get_fav().tab_id >= 0 }, at_once=true, fn(rw : view::View) -> Unit {
+      sidebar_ctx_row(
+        rw,
+        fn() { "Reset Essential" },
+        fn() { shell_ui::ICON_UNDO },
+        fn() {
+          let fid = signals::untracked(target_id_by)
+          close()
+          if fid != "" {
+            (store.invoke)("resetFavorite", json_obj_str("id", fid))
+          }
+        },
+      )
+    })
+    fm.show(fn() { let f = get_fav(); f.tab_id >= 0 && (f.audible || f.muted) }, at_once=true, fn(mw : view::View) -> Unit {
+      sidebar_ctx_row(
+        mw,
+        fn() { if get_fav().muted { "Unmute" } else { "Mute" } },
+        fn() { if get_fav().muted { shell_ui::ICON_VOLUME } else { shell_ui::ICON_VOLUME_MUTE } },
+        fn() {
+          let fid = signals::untracked(target_id_by)
+          close()
+          if fid != "" {
+            (store.invoke)("toggleFavoriteMute", json_obj_str("id", fid))
+          }
+        },
+      )
+    })
+    sidebar_ctx_row(
+      fm,
+      fn() { "Split View" },
+      fn() { shell_ui::ICON_SPLIT },
+      fn() {
+        let fid = signals::untracked(target_id_by)
+        close()
+        if fid != "" {
+          (store.invoke)("splitFavorite", json_obj_str("id", fid))
+        }
+      },
+    )
+    fm.show(fn() { sidebar_url_is_copyable(get_fav().url) }, at_once=true, fn(cp_w : view::View) -> Unit {
+      sidebar_ctx_row(
+        cp_w,
+        fn() { "Copy URL" },
+        fn() { shell_ui::ICON_COPY },
+        fn() {
+          let f = store.favorite_signal(signals::untracked(target_id_by)).untracked()
+          if sidebar_url_is_copyable(f.url) {
+            (store.invoke)("copyText", json_obj_str2("text", f.url, "toast", "Copied current URL!"))
+          }
+          close()
+        },
+      )
+    })
+    sidebar_ctx_divider(fm)
+    sidebar_ctx_row(
+      fm,
+      fn() { "Remove from Essentials" },
+      fn() { shell_ui::ICON_STAR_FILLED },
+      fn() {
+        let fid = signals::untracked(target_id_by)
+        close()
+        if fid != "" {
+          (store.invoke)("removeFavorite", json_obj_str("id", fid))
+        }
+      },
+    )
+  })
+
+  // 3. Unloaded Saved Folder Bookmark Context Menu
+  body.show(fn() { kind_by() == "fitem" }, at_once=true, fn(im : view::View) -> Unit {
+    let _ = im.gap(view::Live::Is(1.0))
+    let get_url = fn() -> String {
+      match sidebar_find_fitem(store, target_id_by()) {
+        Some((_, u)) => u
+        None => ""
+      }
+    }
+    sidebar_ctx_row(
+      im,
+      fn() { "Open Tab" },
+      fn() { shell_ui::ICON_EXTERNAL },
+      fn() {
+        let u = signals::untracked(get_url)
+        close()
+        if u != "" {
+          (store.invoke)("createTab", json_obj_str("url", u))
+        }
+      },
+    )
+    im.show(fn() { sidebar_url_is_copyable(get_url()) }, at_once=true, fn(cp_w : view::View) -> Unit {
+      sidebar_ctx_row(
+        cp_w,
+        fn() { "Copy URL" },
+        fn() { shell_ui::ICON_COPY },
+        fn() {
+          let u = signals::untracked(get_url)
+          if sidebar_url_is_copyable(u) {
+            (store.invoke)("copyText", json_obj_str2("text", u, "toast", "Copied current URL!"))
+          }
+          close()
+        },
+      )
     })
   })
 }
