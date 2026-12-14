@@ -1,0 +1,91 @@
+import "proto"
+import "signals"
+import "ui"
+import "view"
+
+fn bring_test_tab(id : String, active : Bool) -> ShellTabItem {
+  ShellTabItem::{
+    id: id,
+    title: "Tab " + id,
+    url: "https://example.test/" + id,
+    folder_id: "",
+    space_id: "sp-work",
+    pinned: false,
+    favorite: false,
+    active: active,
+    playing_audio: false,
+    muted: false,
+    loading: false,
+    split_id: "",
+    unloaded: false,
+    discarded: false,
+  }
+}
+
+test "tab row on_layout bring: skips stale scroll when slot deactivates or rebinds before layout" {
+  let field = ui::Field::new()
+  let suggest = signals::signal_by(proto::OmniSuggestState::empty(), same=fn(_a, _b) { false })
+  let active_id = signals::signal("tab-other")
+  let item_sig = signals::signal(bring_test_tab("tab-1", false))
+  let model = ShellModel::{
+    ..ntp_test_model(field, suggest),
+    active_tab_id: fn() { active_id.get() },
+  }
+  let sc = view::Scroll::new()
+  let vp_ref : signals::Ref[Option[view::View]] = signals::ref_new(None)
+  let list_built = signals::ref_new(true)
+  let dr = TabDrag::new(0.0)
+  let t = ui::Tester::tree(fn(root : view::View) {
+    let _ = root.box(fn(vp : view::View) {
+      vp_ref.v = Some(vp)
+      let _ = vp
+        .width(240.0)
+        .height(120.0)
+        .scrolls(sc, fn(content : view::View) {
+          let _ = content.box(fn(spacer : view::View) {
+            let _ = spacer.height(240.0)
+          })
+          build_tab_row_by(
+            content,
+            fn() { item_sig.get() },
+            model,
+            fn(_intent : ShellIntent) { () },
+            None,
+            dr,
+            list_scroll=Some((sc, vp_ref, list_built)),
+          )
+        })
+    })
+  }, w=240.0, h=120.0, scale=1.0)
+  let scroll_at = fn() -> Double {
+    match vp_ref.v {
+      Some(vp) => sc.at(vp.tree)
+      None => -1.0
+    }
+  }
+  t.draw()
+  debug_assert(scroll_at() == 0.0, "initially at top before activation")
+
+  // 1. Deactivation before on_layout: activate tab-1 (arming on_layout), then deactivate before draw.
+  active_id.set("tab-1")
+  active_id.set("tab-other")
+  t.draw()
+  debug_assert(scroll_at() == 0.0, "deactivated slot must not scroll on layout (got \{scroll_at()})")
+
+  // 2. Slot rebind before on_layout while active: arm on_layout for tab-1, then rebind the same slot
+  //    to tab-2 (active: true so is_active stays true and only row_id_c changes) before draw.
+  active_id.set("tab-1")
+  item_sig.set(bring_test_tab("tab-2", true))
+  t.draw()
+  debug_assert(scroll_at() == 0.0, "rebound slot must not fire stale scroll for previous tab id (got \{scroll_at()})")
+
+  // 3. Positive control: resetting to inactive, then activating tab-2 and keeping it bound scrolls it into sight.
+  item_sig.set(bring_test_tab("tab-2", false))
+  active_id.set("tab-other")
+  t.draw()
+  debug_assert(scroll_at() == 0.0, "still at top before positive activation")
+  active_id.set("tab-2")
+  t.draw()
+  debug_assert(scroll_at() > 0.0, "active off-screen row scrolls into sight on layout (got \{scroll_at()})")
+  t.dispose()
+}

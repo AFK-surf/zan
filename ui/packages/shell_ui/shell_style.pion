@@ -769,26 +769,8 @@ pub fn shell_spec(ms : Double, ease? : (Double) -> Double) -> motion::Spec {
   motion::tween_to(duration=ms, ease=e)
 }
 
-///| Runs `f` with Invar's reduced-motion zeroing lifted, so an opacity tween keeps its (capped) duration under
-///| reduced motion. Invar's `Way::go` sets every duration to 0 while `ui::reduced_motion()` holds; the shell's
-///| policy is "gentler, not zero": opacity and color still ease, transforms are dropped by the callers.
-///| A stopgap until `Way::go` keeps short opacity tweens itself (upstream): the override is lifted only for the
-///| synchronous `go`, inside a batch, so nothing the way's write sets off runs before it is put back.
-fn shell_motion_kept(f : () -> Unit) -> Unit {
-  if !ui::reduced_motion() {
-    f()
-    return
-  }
-  let override_before = ui::reduced_motion_override()
-  signals::start_batch()
-  ui::set_reduced_motion(Some(false))
-  f()
-  ui::set_reduced_motion(override_before)
-  signals::end_batch_in_turn()
-}
-
 ///| `way.go` toward `to` over `ms` with the shell's reduced-motion policy (opacity ways only: under reduced
-///| motion the tween is kept, capped at MO_REDUCED_MS).
+///| motion the tween is kept, capped at MO_REDUCED_MS, via Invar's native `reduced_fade_ms`).
 pub fn shell_go(
   way : motion::NodeWay,
   n : view::View,
@@ -796,12 +778,8 @@ pub fn shell_go(
   ms : Double,
   ease? : (Double) -> Double,
 ) -> Unit {
-  if ui::reduced_motion() {
-    let capped = if ms > MO_REDUCED_MS { MO_REDUCED_MS } else { ms }
-    shell_motion_kept(fn() { way.go(n, to, shell_spec(capped, ease?=ease)) })
-  } else {
-    way.go(n, to, shell_spec(ms, ease?=ease))
-  }
+  let reduced_ms = if ms > MO_REDUCED_MS { MO_REDUCED_MS } else { ms }
+  way.go(n, to, shell_spec(ms, ease?=ease), reduced_fade_ms=reduced_ms)
 }
 
 ///| Asymmetric hover wash: fast `in_ms` enter (90ms) + silky `out_ms` exit (140ms) for tactile Arc feel.

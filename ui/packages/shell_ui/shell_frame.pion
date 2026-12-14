@@ -439,6 +439,7 @@ pub fn shell_tab_rows_settle(f : () -> Unit) -> Unit {
   for w in was {
     let (dr, sb, at) = w
     let gen = dr.settle_gen.v
+    // INFRA-WORKAROUND(invar): settle must run after f() commits and outside layout telling so view::transition starts a fresh FLIP pass; retire once Invar provides post-commit virtual-list FLIP.
     let _ = sb.at_moment(sb.cause_at() + 1.0, fn() {
       if dr.settle_gen.v != gen {
         return
@@ -1812,17 +1813,18 @@ fn build_tab_row_by(
     // the list keep the list where it was kept.
     match list_scroll {
       Some((sc, vp_ref, list_built)) => {
+        let cancel_bring : signals::Ref[() -> Unit] = view::ref_new(fn() { () })
         let bring = fn() -> Unit {
-          let _ = slot.at_moment(slot.cause_at() + 1.0, fn() {
-            match vp_ref.v {
-              Some(vp) =>
-              if slot.was_placed() {
+          (cancel_bring.v)()
+          cancel_bring.v = fn() { () }
+          let want_id = signals::untracked(fn() { row_id_c.get() })
+          cancel_bring.v = slot.on_layout(fn(_, _, _, _) {
+            (cancel_bring.v)()
+            cancel_bring.v = fn() { () }
+            if signals::untracked(is_active) && signals::untracked(fn() { row_id_c.get() }) == want_id {
+              if vp_ref.v is Some(vp) {
                 shell_bring_row_into_sight(slot, sc, vp)
-              } else {
-                // (made in this change: once it is laid out)
-                let _ = slot.at_moment(slot.cause_at() + LIST_FADE_FRAME_MS, fn() { shell_bring_row_into_sight(slot, sc, vp) })
               }
-              None => ()
             }
           })
         }
@@ -1832,6 +1834,9 @@ fn build_tab_row_by(
         slot.reacts(is_active, fn(on : Bool) -> Unit {
           if on {
             bring()
+          } else {
+            (cancel_bring.v)()
+            cancel_bring.v = fn() { () }
           }
         }, at_start=false)
       }
@@ -2686,16 +2691,25 @@ fn build_split_tab_row_by(
     .height(view::Live::Is(Some(SHELL_ROW_SLOT_H)))
     match list_scroll {
       Some((sc, vp_ref, list_built)) => {
+        let cancel_bring : signals::Ref[() -> Unit] = view::ref_new(fn() { () })
         let bring = fn() -> Unit {
-          let _ = slot.at_moment(slot.cause_at() + 1.0, fn() {
-            match vp_ref.v {
-              Some(vp) =>
-                if slot.was_placed() {
-                  shell_bring_row_into_sight(slot, sc, vp)
-                } else {
-                  let _ = slot.at_moment(slot.cause_at() + LIST_FADE_FRAME_MS, fn() { shell_bring_row_into_sight(slot, sc, vp) })
-                }
-              None => ()
+          (cancel_bring.v)()
+          cancel_bring.v = fn() { () }
+          let want_pair = (
+            signals::untracked(fn() { left_id_c.get() }),
+            signals::untracked(fn() { right_id_c.get() }),
+          )
+          cancel_bring.v = slot.on_layout(fn(_, _, _, _) {
+            (cancel_bring.v)()
+            cancel_bring.v = fn() { () }
+            let cur_pair = (
+              signals::untracked(fn() { left_id_c.get() }),
+              signals::untracked(fn() { right_id_c.get() }),
+            )
+            if signals::untracked(group_active) && cur_pair == want_pair {
+              if vp_ref.v is Some(vp) {
+                shell_bring_row_into_sight(slot, sc, vp)
+              }
             }
           })
         }
@@ -2705,6 +2719,9 @@ fn build_split_tab_row_by(
         slot.reacts(group_active, fn(on : Bool) -> Unit {
           if on {
             bring()
+          } else {
+            (cancel_bring.v)()
+            cancel_bring.v = fn() { () }
           }
         }, at_start=false)
       }
@@ -2827,45 +2844,56 @@ fn build_tab_drag_ghost(sb : view::View, model : ShellModel, dr : TabDrag) -> Un
     // moment of bare words; onto the tab shown, whose own card is the same, not at all)
     let handover = motion::NodeWay::new(0.0)
     let mix = fn(a : Double, b : Double) -> Double { a + (b - a) * k() }
+    let cancel_aim : signals::Ref[() -> Unit] = view::ref_new(fn() { () })
     g.reacts(fn() { dr.landing.get() }, fn(id : String) -> Unit {
+      (cancel_aim.v)()
+      cancel_aim.v = fn() { () }
       if id == "" {
         return
       }
       land_from.v = signals::untracked(held_at)
-      // (once the change it lands in is laid out: a row made by it is placed a frame or so after)
+      // (once the change it lands in is laid out: first pass via `on_layout` with a fail-open timer fallback, then bounded retries for async host/folded targets)
       let tries = view::ref_new(0)
-      let aim : signals::Ref[() -> Unit] = view::ref_new(fn() { () })
-      aim.v = fn() {
-        let _ = g.at_moment(g.cause_at() + (if tries.v == 0 { 1.0 } else { LIST_FADE_FRAME_MS }), fn() {
-          if dr.landing.untracked() != id {
-            return
-          }
-          match tab_land_place(dr, id) {
-            Some(to) => {
-              land_id.v = id
-              land_to.set(Some(to))
-              land.put(0.0)
-              land.go(g, 1.0, shell_spec(MO_LAND_MS, ease=shell_ease()))
-              if signals::untracked(model.active_tab_id) != id {
-                let _ = g.at_moment(g.cause_at() + MO_LAND_MS - LAND_HANDOVER_MS, fn() {
-                  handover.go(g, 1.0, shell_spec(LAND_HANDOVER_MS, ease=fn(x) { x }))
-                })
-              }
-              let _ = g.at_moment(g.cause_at() + MO_LAND_MS, fn() {
-                dr.ended_at.v = g.cause_at()
-                dr.landed()
+      let retry : signals::Ref[() -> Unit] = view::ref_new(fn() { () })
+      let attempt = fn() {
+        (cancel_aim.v)()
+        cancel_aim.v = fn() { () }
+        if dr.landing.untracked() != id {
+          return
+        }
+        match tab_land_place(dr, id) {
+          Some(to) => {
+            land_id.v = id
+            land_to.set(Some(to))
+            land.put(0.0)
+            land.go(g, 1.0, shell_spec(MO_LAND_MS, ease=shell_ease()))
+            if signals::untracked(model.active_tab_id) != id {
+              let _ = g.at_moment(g.cause_at() + MO_LAND_MS - LAND_HANDOVER_MS, fn() {
+                handover.go(g, 1.0, shell_spec(LAND_HANDOVER_MS, ease=fn(x) { x }))
               })
             }
-            // (a tab gone, or not laid out in sight a few frames on: on its place at once)
-            None if tries.v < 3 && signals::untracked(fn() { (model.tab_by_id)(id) }) is Some(_) => {
-              tries.v += 1
-              (aim.v)()
-            }
-            None => dr.landed()
+            let _ = g.at_moment(g.cause_at() + MO_LAND_MS, fn() {
+              dr.ended_at.v = g.cause_at()
+              dr.landed()
+            })
           }
-        })
+          // (a tab gone, or not laid out in sight a few frames on: on its place at once)
+          None if tries.v < 3 && signals::untracked(fn() { (model.tab_by_id)(id) }) is Some(_) => {
+            tries.v += 1
+            (retry.v)()
+          }
+          None => dr.landed()
+        }
       }
-      (aim.v)()
+      retry.v = fn() {
+        cancel_aim.v = g.at_moment(g.cause_at() + LIST_FADE_FRAME_MS, attempt)
+      }
+      let stop_layout = g.on_layout(fn(_, _, _, _) { attempt() })
+      let stop_fallback = g.at_moment(g.cause_at() + MO_LAND_MS, attempt)
+      cancel_aim.v = fn() {
+        stop_layout()
+        stop_fallback()
+      }
     }, at_start=false)
     let _ = g
     .over(view::Live::Is(true), edges=(Some(SP_0), Some(SP_0), None, None))
