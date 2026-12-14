@@ -237,27 +237,37 @@ jobs:
         id: setup-go
         uses: ./.github/actions/setup-go-cached
 
-      - name: Test & Vet Go Updater & Installer (Windows)
-        working-directory: updater
-        shell: bash
-        run: |
-          set -euo pipefail
-          go vet ./...
-          go test -count=1 ./...
-
-      - name: Setup NSIS 3.12 (SHA-256 verified)
+      # NSIS downloads and unpacks while the Go tests run; both must succeed.
+      - name: Test & Vet Go Updater & Installer (Windows) + Setup NSIS 3.12 (SHA-256 verified)
         shell: bash
         run: |
           set -euo pipefail
           NSIS_VER="3.12"
           NSIS_SHA256="56581f90db321581c5381193d796fffcf2d24b2f8fed2160a6c6a3baa67f2c4f"
           TOOLS="$RUNNER_TEMP/nsis-tools"
-          mkdir -p "$TOOLS"
-          if [ ! -f "$TOOLS/nsis-$NSIS_VER/makensis.exe" ]; then
-            curl -sSfL --retry 3 -o "$RUNNER_TEMP/nsis.zip" \
-              "https://sourceforge.net/projects/nsis/files/NSIS%203/$NSIS_VER/nsis-$NSIS_VER.zip/download"
-            echo "$NSIS_SHA256  $RUNNER_TEMP/nsis.zip" | sha256sum -c -
-            python -m zipfile -e "$(cygpath -w "$RUNNER_TEMP/nsis.zip")" "$(cygpath -w "$TOOLS")"
+          NSIS_LOG="$RUNNER_TEMP/nsis-setup.log"
+          (
+            set -euo pipefail
+            mkdir -p "$TOOLS"
+            if [ ! -f "$TOOLS/nsis-$NSIS_VER/makensis.exe" ]; then
+              curl -sSfL --retry 3 -o "$RUNNER_TEMP/nsis.zip" \
+                "https://sourceforge.net/projects/nsis/files/NSIS%203/$NSIS_VER/nsis-$NSIS_VER.zip/download"
+              echo "$NSIS_SHA256  $RUNNER_TEMP/nsis.zip" | sha256sum -c -
+              python -m zipfile -e "$(cygpath -w "$RUNNER_TEMP/nsis.zip")" "$(cygpath -w "$TOOLS")"
+            fi
+          ) > "$NSIS_LOG" 2>&1 &
+          nsis_pid=$!
+          (
+            cd updater
+            go vet ./...
+            go test -count=1 ./...
+          )
+          nsis_rc=0
+          wait "$nsis_pid" || nsis_rc=$?
+          cat "$NSIS_LOG"
+          if [ "$nsis_rc" -ne 0 ]; then
+            echo "::error title=Setup NSIS::NSIS $NSIS_VER download/verify/unpack failed (exit $nsis_rc)"
+            exit "$nsis_rc"
           fi
           cygpath -w "$TOOLS/nsis-$NSIS_VER" >> "$GITHUB_PATH"
 
