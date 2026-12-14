@@ -1718,9 +1718,12 @@ void ZanInvarSidebar::OnHostBoundsChanged() {
     return;
   }
 #if BUILDFLAG(IS_WIN)
-  // Re-entrant layout during a pre-show flyout `present_now()` is deferred to
-  // the outer `OnHostBoundsChanged()` call, which immediately syncs the latest
-  // bounds and reveals the child HWND once `present_now()` returns.
+  // INFRA-WORKAROUND(invar): Re-entrant layout during a pre-show flyout
+  // `present_now()` / `present_now_ex()` is deferred to the outer
+  // `OnHostBoundsChanged()` call, which immediately syncs the latest bounds
+  // and reveals the child HWND once presentation returns. Exit condition:
+  // remove once Invar guarantees `mb_embed_present_now_ex` never synchronously
+  // re-enters host layout callbacks.
   if (in_flyout_present_now_) {
     return;
   }
@@ -1796,7 +1799,9 @@ void ZanInvarSidebar::OnHostBoundsChanged() {
                 : nullptr;
         const bool prepared =
             can_present && native_view &&
-            PrepareHiddenFlyoutChildHwndPlatform(host_view_, native_view);
+            PrepareHiddenFlyoutChildHwndPlatform(host_view_, native_view,
+                                                 surface_id_,
+                                                 loader->set_bounds());
         if (!weak) {
           return;
         }

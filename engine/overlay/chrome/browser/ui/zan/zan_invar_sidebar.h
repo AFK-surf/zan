@@ -130,8 +130,11 @@ void RaiseFlyoutAboveSiblingsPlatform(views::NativeViewHost* host);
 WinFlyoutPresentProbeState QueryWinFlyoutPresentStatePlatform(
     views::NativeViewHost* host,
     void* native_view);
-bool PrepareHiddenFlyoutChildHwndPlatform(views::NativeViewHost* host,
-                                          void* native_view);
+bool PrepareHiddenFlyoutChildHwndPlatform(
+    views::NativeViewHost* host,
+    void* native_view,
+    int32_t surface_id,
+    zan_invar_set_bounds_fn set_bounds_fn);
 #endif
 
 // WebUI-free Chromium host controller for a single window's native GPU Pion +

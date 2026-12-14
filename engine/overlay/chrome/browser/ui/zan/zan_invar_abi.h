@@ -171,6 +171,13 @@ typedef int32_t (*zan_invar_present_now_ex_fn)(int32_t surface_id,
 typedef int32_t (*zan_invar_clear_visual_fn)(int32_t surface_id);
 typedef int32_t (*zan_invar_set_root_cloaked_fn)(int32_t surface_id,
                                                  int32_t cloaked);
+// Positions and sizes an embedded surface without altering visibility or Z-order
+// (Windows: parent client physical pixels; macOS: parent NSView points).
+typedef int32_t (*zan_invar_set_bounds_fn)(int32_t surface_id,
+                                           int32_t x,
+                                           int32_t y,
+                                           int32_t w,
+                                           int32_t h);
 typedef void (*zan_invar_set_host_pump_fn)(int32_t active);
 typedef uint32_t (*zan_invar_capabilities_fn)(void);
 // Invar's receipt of a surface's next frame presented (ZAN_INVAR_CAP_PRESENTED):

@@ -1277,6 +1277,7 @@ def run_child_hwnd_serializer_probe(td: pathlib.Path) -> None:
 #include <utility>
 #include <vector>
 
+#include "chrome/browser/ui/zan/zan_invar_abi.h"
 #include "chrome/browser/ui/zan/zan_popup.h"
 using UINT32 = uint32_t;
 #include "chrome/browser/ui/zan/zan_win_layout_policy.h"
@@ -3126,6 +3127,7 @@ def run_flyout_present_now_probe(td: pathlib.Path) -> None:
 #define BUILDFLAG(X) BUILDFLAG_##X
 #define BUILDFLAG_IS_WIN 1
 
+#include "chrome/browser/ui/zan/zan_invar_abi.h"
 #include "chrome/browser/ui/zan/zan_popup.h"
 using UINT32 = uint32_t;
 #include "chrome/browser/ui/zan/zan_win_layout_policy.h"
@@ -3224,6 +3226,7 @@ struct MockWin {
 
 static std::map<HWND, MockWin> g_wins;
 static std::vector<std::string> g_events;
+static int g_set_window_pos_calls = 0;
 static std::function<void(HWND)> g_on_show_hide;
 static std::function<void(HWND, UINT)> g_on_set_window_pos;
 
@@ -3307,6 +3310,7 @@ BOOL ShowWindow(HWND h, int cmd) {
 }
 
 BOOL SetWindowPos(HWND h, HWND after, int x, int y, int w, int ht, UINT flags) {
+  ++g_set_window_pos_calls;
   if (!IsWindow(h)) return FALSE;
   if (flags & SWP_SHOWWINDOW) {
     g_events.push_back("show");
@@ -3348,27 +3352,28 @@ struct ZanShellView {
   bool IsUsingTextureHost() const { return using_tex; }
 };
 
-using zan_invar_native_view_fn = void* (*)(int32_t);
-using zan_invar_present_now_fn = int32_t (*)(int32_t);
-using zan_invar_present_now_ex_fn = int32_t (*)(int32_t, uint32_t);
-using zan_invar_clear_visual_fn = int32_t (*)(int32_t);
-#ifndef ZAN_INVAR_PRESENT_NO_DWM_FLUSH
-#define ZAN_INVAR_PRESENT_NO_DWM_FLUSH 1u
-#endif
-
 struct ZanInvarLoader {
   bool loaded = true;
   HWND view = nullptr;
   bool export_present_now = true;
   bool export_present_now_ex = false;
   bool export_clear_visual = false;
+  bool export_set_bounds = true;
   int present_now_calls = 0;
   int present_now_ex_calls = 0;
   uint32_t last_present_now_ex_flags = 0;
   int clear_visual_calls = 0;
+  int set_bounds_calls = 0;
+  int32_t last_set_bounds_sid = 0;
+  int32_t last_set_bounds_x = 0;
+  int32_t last_set_bounds_y = 0;
+  int32_t last_set_bounds_w = 0;
+  int32_t last_set_bounds_h = 0;
   int32_t clear_visual_rc = 1;
   int32_t present_now_rc = 1;
+  int32_t set_bounds_rc = 1;
   std::function<void(int32_t)> on_present_now;
+  std::function<void(int32_t, int32_t, int32_t, int32_t, int32_t)> on_set_bounds;
 
   static ZanInvarLoader* Get() { static ZanInvarLoader l; return &l; }
   bool is_loaded() const { return loaded; }
@@ -3402,6 +3407,28 @@ struct ZanInvarLoader {
     g_events.push_back("clear_visual");
     return self->clear_visual_rc;
   }
+  static int32_t SetBoundsImpl(int32_t sid, int32_t x, int32_t y, int32_t w, int32_t h) {
+    auto* self = Get();
+    ++self->set_bounds_calls;
+    self->last_set_bounds_sid = sid;
+    self->last_set_bounds_x = x;
+    self->last_set_bounds_y = y;
+    self->last_set_bounds_w = w;
+    self->last_set_bounds_h = h;
+    g_events.push_back("set_bounds");
+    if (self->on_set_bounds) {
+      auto cb = std::move(self->on_set_bounds);
+      self->on_set_bounds = nullptr;
+      cb(sid, x, y, w, h);
+    }
+    if (self->set_bounds_rc != 0 && self->view && IsWindow(self->view)) {
+      g_wins[self->view].x = x;
+      g_wins[self->view].y = y;
+      g_wins[self->view].w = w;
+      g_wins[self->view].h = h;
+    }
+    return self->set_bounds_rc;
+  }
   zan_invar_native_view_fn native_view() const { return &NativeViewImpl; }
   zan_invar_present_now_fn present_now() const {
     return export_present_now ? &PresentNowImpl : nullptr;
@@ -3411,6 +3438,9 @@ struct ZanInvarLoader {
   }
   zan_invar_clear_visual_fn clear_visual() const {
     return export_clear_visual ? &ClearVisualImpl : nullptr;
+  }
+  zan_invar_set_bounds_fn set_bounds() const {
+    return export_set_bounds ? &SetBoundsImpl : nullptr;
   }
 };
 
@@ -3471,15 +3501,22 @@ int main() {
   assert(!g_wins[child].visible && loader->present_now_calls == 0);
 
   // 1) First hidden -> visible hover flyout: dirty snapshot flushes BEFORE
-  //    present_now, child is sized while still hidden, present_now runs outside
-  //    in_flight, THEN PositionChildHwnd shows & raises.
+  //    present_now, child is sized while still hidden via Invar `set_bounds`
+  //    (zero direct `SetWindowPos` on `child` during prepare), present_now runs
+  //    outside in_flight, THEN PositionChildHwnd shows & raises.
   g_events.clear();
+  g_set_window_pos_calls = 0;
   sidebar->legacy_snapshot_dirty_ = true;
   host.drawn = true;
   host.bounds = gfx::Rect(4, 4, 232, 792);
   loader->on_present_now = [&](int32_t sid) {
     assert(sid == 1);
     assert(!g_wins[child].visible);
+    assert(g_set_window_pos_calls == 0);
+    assert(loader->set_bounds_calls == 1);
+    assert(loader->last_set_bounds_sid == 1 && loader->last_set_bounds_x == 4 &&
+           loader->last_set_bounds_y == 4 && loader->last_set_bounds_w == 232 &&
+           loader->last_set_bounds_h == 792);
     assert(g_wins[child].w == 232 && g_wins[child].h == 792);
     auto it = ChildHwndStates().find(reinterpret_cast<uintptr_t>(child));
     assert(it == ChildHwndStates().end() || !it->second.in_flight);
@@ -3488,7 +3525,7 @@ int main() {
   assert(loader->present_now_calls == 1);
   assert(g_wins[child].visible && g_wins[child].w == 232);
   assert(!sidebar->legacy_snapshot_dirty_);
-  assert((g_events == std::vector<std::string>{"push_snapshot", "size_hidden", "present_now", "show"}));
+  assert((g_events == std::vector<std::string>{"push_snapshot", "set_bounds", "present_now", "show"}));
 
   // 2) Already-visible flyout sliding across frames -> 0 extra present_now calls.
   host.bounds = gfx::Rect(10, 4, 232, 792);
@@ -3521,7 +3558,7 @@ int main() {
   assert(sidebar->composed_);
   assert(g_wins[child].visible);
   assert(ChildFlyoutRegions()[reinterpret_cast<uintptr_t>(child)].coverage == true);
-  assert((g_events == std::vector<std::string>{"size_hidden", "present_now", "show"}));
+  assert((g_events == std::vector<std::string>{"set_bounds", "present_now", "show"}));
 
   // 4) OnComposed outside present_now never triggers present_now (even if
   //    child is hidden and SetWindowPos re-enters OnHostBoundsChanged).
@@ -3602,7 +3639,7 @@ int main() {
   assert(loader->present_now_calls == 3);
   assert(g_wins[child].visible);
   assert(!sidebar->in_flyout_present_now_);
-  assert((g_events == std::vector<std::string>{"push_snapshot", "size_hidden", "present_now", "show"}));
+  assert((g_events == std::vector<std::string>{"push_snapshot", "set_bounds", "present_now", "show"}));
 
   // 8) Destroying ZanInvarSidebar synchronously inside PushSnapshot() returns
   //    cleanly with 0 present_now calls and zero UAF (ASan/UBSan).
@@ -3618,14 +3655,16 @@ int main() {
   assert(sidebar == nullptr && loader->present_now_calls == 3);
 
   // 9) Destroying ZanInvarSidebar synchronously inside PrepareHiddenFlyoutChildHwndPlatform
-  //    (with SetWindowPos invalidating child so Prepare returns false) exits
-  //    cleanly with 0 extra present_now calls and zero UAF (ASan/UBSan).
+  //    (`set_bounds` invalidating child so Prepare returns false) exits cleanly
+  //    with 0 extra present_now calls and zero UAF (ASan/UBSan).
   sidebar = std::make_unique<ZanInvarSidebar>();
   sidebar->shell_view_ = &shell;
   sidebar->host_view_ = &host;
   host.drawn = true;
-  g_on_set_window_pos = [&](HWND h, UINT) {
-    assert(h == child);
+  g_set_window_pos_calls = 0;
+  loader->on_set_bounds = [&](int32_t sid, int32_t, int32_t, int32_t, int32_t) {
+    assert(sid == 1);
+    assert(g_set_window_pos_calls == 0);
     g_wins[child].valid = false;
     sidebar.reset();
   };
@@ -3666,7 +3705,7 @@ int main() {
   assert(loader->present_now_ex_calls == 1 && loader->present_now_calls == 0);
   assert(loader->last_present_now_ex_flags == ZAN_INVAR_PRESENT_NO_DWM_FLUSH);
   assert(!sidebar->flyout_visual_cleared_);
-  assert((g_events == std::vector<std::string>{"size_hidden", "present_now_ex", "show"}));
+  assert((g_events == std::vector<std::string>{"set_bounds", "present_now_ex", "show"}));
   assert(g_wins[child].visible);
   g_events.clear();
   host.drawn = false;
@@ -3691,7 +3730,7 @@ int main() {
   host.drawn = true;
   sidebar->OnHostBoundsChanged();
   assert(loader->present_now_calls == 1 && loader->present_now_ex_calls == 2);
-  assert((g_events == std::vector<std::string>{"size_hidden", "present_now", "show"}));
+  assert((g_events == std::vector<std::string>{"set_bounds", "present_now", "show"}));
   assert(g_wins[child].visible);
   loader->clear_visual_rc = 1;
 
@@ -3722,6 +3761,26 @@ int main() {
   g_on_show_hide = nullptr;
   assert(g_wins[child].visible);
   assert(loader->clear_visual_calls == 2 && !sidebar->flyout_visual_cleared_);
+
+  // 15) Legacy DLL fallback (`set_bounds == nullptr`): pre-show prepare falls
+  //     back cleanly to direct `SetWindowPos` without regression.
+  host.drawn = false;
+  sidebar->OnHostBoundsChanged();
+  assert(!g_wins[child].visible);
+  loader->export_set_bounds = false;
+  loader->export_present_now_ex = false;
+  loader->export_clear_visual = false;
+  const int set_bounds_before_legacy = loader->set_bounds_calls;
+  const int present_now_before_legacy = loader->present_now_calls;
+  g_events.clear();
+  host.drawn = true;
+  host.bounds = gfx::Rect(4, 4, 232, 792);
+  sidebar->OnHostBoundsChanged();
+  assert(loader->set_bounds_calls == set_bounds_before_legacy);
+  assert(loader->present_now_calls == present_now_before_legacy + 1);
+  assert(g_wins[child].visible && g_wins[child].w == 232 && g_wins[child].h == 792);
+  assert((g_events == std::vector<std::string>{"size_hidden", "present_now", "show"}));
+  loader->export_set_bounds = true;
   return 0;
 }
 '''

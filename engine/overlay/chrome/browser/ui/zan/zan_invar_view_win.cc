@@ -880,8 +880,11 @@ WinFlyoutPresentProbeState QueryWinFlyoutPresentStatePlatform(
   return state;
 }
 
-bool PrepareHiddenFlyoutChildHwndPlatform(views::NativeViewHost* host,
-                                          void* native_view) {
+bool PrepareHiddenFlyoutChildHwndPlatform(
+    views::NativeViewHost* host,
+    void* native_view,
+    int32_t surface_id,
+    zan_invar_set_bounds_fn set_bounds_fn) {
   if (!host || !native_view) {
     return false;
   }
@@ -923,10 +926,18 @@ bool PrepareHiddenFlyoutChildHwndPlatform(views::NativeViewHost* host,
     return false;
   }
   // Size and position the child HWND while still hidden (no SWP_SHOWWINDOW, no
-  // `st.in_flight` lock) so `zan_invar_present_now()` renders at the exact
-  // target flyout size before `PositionChildHwnd()` reveals and raises it.
-  if (!SetWindowPos(child, nullptr, px.x, px.y, px.w, px.h,
-                    SWP_NOACTIVATE | SWP_NOZORDER)) {
+  // `st.in_flight` lock) via Invar's `mb_embed_set_bounds` so
+  // `zan_invar_present_now*()` renders at the exact target flyout size before
+  // `PositionChildHwnd()` reveals and raises it.
+  if (set_bounds_fn != nullptr) {
+    if (surface_id <= 0 ||
+        set_bounds_fn(surface_id, px.x, px.y, px.w, px.h) == 0) {
+      return false;
+    }
+  } else if (!SetWindowPos(child, nullptr, px.x, px.y, px.w, px.h,
+                           SWP_NOACTIVATE | SWP_NOZORDER)) {
+    // Legacy compatibility fallback for older hot-loaded DLLs that do not
+    // export `zan_invar_set_bounds`.
     return false;
   }
   return IsWindow(child) != 0 && GetParent(child) == parent &&
