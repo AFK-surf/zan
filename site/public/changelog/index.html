@@ -19,6 +19,24 @@
   </header>
 
   <main class="cl-list">
+    <article class="cl-entry" id="v0.5.0">
+      <div class="cl-meta">
+        <span class="cl-ver">v0.5.0</span>
+        <time class="cl-date" datetime="2026-12-14">December 14, 2026</time>
+        <span class="cl-chip">Chromium 160</span>
+      </div>
+      <h2 class="cl-summary">Site Boosts, native Split View drag &amp; tab tear-off, collapsible left/right Icon Rail, and optional right Web-App sidebar</h2>
+      <ul class="cl-items">
+        <li><strong>Site Boosts &amp; Settings manager (#443, #459)</strong>: Customize any website with live color palette, typography, element Zap picker, and custom CSS, plus a dedicated Boosts management page in Settings with a wide CSS editor.</li>
+        <li><strong>Native Split View drag-and-drop &amp; tab tear-off (#456, #470, #476)</strong>: Drag sidebar tabs onto page edges to open Split View via Chromium's native multi-contents drop target, with a floating upright/sideways drag preview card, center highlight to activate, drag-to-swap/unsplit, and drop outside the window to tear off into a new window at the drop point.</li>
+        <li><strong>Collapsed Icon Rail on left or right (#471, #474, #475)</strong>: Switch Sidebar Style between <code>Expanded</code> and <code>Collapsed</code>, place the 60pt Collapsed rail on the <code>Left</code> or <code>Right</code> edge, and view paired Split View tabs in a unified vertical pill card (with macOS traffic lights tucked into a top strip when the toolbar is hidden).</li>
+        <li><strong>Optional right-edge Web-App sidebar (#469, #473)</strong>: Enable a native 46pt right-edge Web-App icon rail and keep-alive side panel from Settings (off by default; coexists cleanly with Left or Right Collapsed rails).</li>
+        <li><strong>Sidebar &amp; Settings polish (#447, #457, #458, #472)</strong>: Smooth landing transitions when dropping tabs into groups, flicker-free Now Playing &amp; tab audio badges across brief audio pauses, aligned Settings add rows with Enter-to-create (no trailing Add buttons) and whole-row clickable Favorites, and warm-mounted Settings for faster reopen.</li>
+        <li><strong>Platform identity &amp; Peek reliability</strong>: Native macOS <code>zan.icns</code> app icon, Windows taskbar <code>AppUserModelID</code> / relaunch / <code>Sec-CH-UA</code> brand identity, Windows Peek rail click-through &amp; flash-free open/close with refined light/dark neutral surfaces, and Windows webpage context-menu child-HWND sync.</li>
+        <li><strong>Engine</strong>: Rebuilt <code>darwin-arm64</code> and <code>win32-x64</code> hosts on Chromium <code>160.0.8195.19</code> (<code>62dc39f8</code>) with Pion <code>12911f56</code> and Invar <code>491d5c26</code> (retiring Win32 subclassing &amp; <code>DWMWA_CLOAK</code> host workarounds via first-class embed flags and cross-platform pre-show presentation), with <code>0.4.13 → 0.5.0</code> <code>.zdelta</code> patches (<code>11.5 MB</code> macOS / <code>23.7 MB</code> Windows).</li>
+      </ul>
+    </article>
+
     <article class="cl-entry" id="v0.4.13">
       <div class="cl-meta">
         <span class="cl-ver">v0.4.13</span>
