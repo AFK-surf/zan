@@ -58,6 +58,12 @@ static int g_present_now_ex_calls = 0;
 static int32_t g_cloak_wid = 0;
 static int32_t g_cloak_on = 0;
 static int g_cloak_calls = 0;
+static int32_t g_set_bounds_wid = 0;
+static int32_t g_set_bounds_x = 0;
+static int32_t g_set_bounds_y = 0;
+static int32_t g_set_bounds_w = 0;
+static int32_t g_set_bounds_h = 0;
+static int g_set_bounds_calls = 0;
 void mb_embed_set_flags(int32_t wid, int32_t flags) {
   g_set_flags_wid = wid;
   g_set_flags_val = flags;
@@ -92,6 +98,15 @@ int32_t mb_embed_set_root_cloaked(int32_t wid, int32_t cloaked) {
   g_cloak_wid = wid;
   g_cloak_on = cloaked;
   ++g_cloak_calls;
+  return 1;
+}
+int32_t mb_embed_set_bounds(int32_t wid, int32_t x, int32_t y, int32_t w, int32_t h) {
+  g_set_bounds_wid = wid;
+  g_set_bounds_x = x;
+  g_set_bounds_y = y;
+  g_set_bounds_w = w;
+  g_set_bounds_h = h;
+  ++g_set_bounds_calls;
   return 1;
 }
 static void Presented(int32_t wid, uint64_t ticket) { (void)wid; (void)ticket; }
@@ -280,6 +295,12 @@ int main(void) {
   g_cloak_wid = 0;
   g_cloak_on = 0;
   g_cloak_calls = 0;
+  g_set_bounds_wid = 0;
+  g_set_bounds_x = 0;
+  g_set_bounds_y = 0;
+  g_set_bounds_w = 0;
+  g_set_bounds_h = 0;
+  g_set_bounds_calls = 0;
   Check(zan_invar_clear_visual(0) == 0 && zan_invar_clear_visual(ZAN_MAX_SURFACES) == 0 && g_clear_visual_calls == 0,
         "clear_visual rejects invalid surface_id without calling Invar");
   Check(zan_invar_clear_visual(5) == 1 && g_clear_visual_wid == 5 && g_clear_visual_calls == 1,
@@ -299,6 +320,15 @@ int main(void) {
   Check(zan_invar_set_root_cloaked(5, 1) == 1 && g_cloak_calls == 1 &&
             g_cloak_wid == 5 && g_cloak_on == 1,
         "set_root_cloaked forwards active surface_id and cloaked");
+  Check(zan_invar_set_bounds(0, 4, 8, 240, 800) == 0 &&
+            zan_invar_set_bounds(ZAN_MAX_SURFACES, 4, 8, 240, 800) == 0 &&
+            g_set_bounds_calls == 0,
+        "set_bounds rejects invalid surface_id without calling Invar");
+  Check(zan_invar_set_bounds(5, 4, 8, 240, 800) == 1 &&
+            g_set_bounds_calls == 1 && g_set_bounds_wid == 5 &&
+            g_set_bounds_x == 4 && g_set_bounds_y == 8 &&
+            g_set_bounds_w == 240 && g_set_bounds_h == 800,
+        "set_bounds forwards active surface_id and bounds to mb_embed_set_bounds");
   zan_invar_detach(5);
   Check(zan_invar_present_now(5) == 0 && g_present_now_calls == 1,
         "present_now returns 0 for detached/inactive surface_id without calling Invar");
@@ -308,6 +338,8 @@ int main(void) {
         "present_now_ex returns 0 for detached/inactive surface_id");
   Check(zan_invar_set_root_cloaked(5, 1) == 0,
         "set_root_cloaked returns 0 for detached/inactive surface_id");
+  Check(zan_invar_set_bounds(5, 4, 8, 240, 800) == 0 && g_set_bounds_calls == 1,
+        "set_bounds returns 0 for detached/inactive surface_id without calling Invar");
 #else
   Check((zan_invar_capabilities() & ZAN_INVAR_CAP_PRESENTED) == 0, "no receipts where Invar has none");
   Check((zan_invar_capabilities() & ZAN_INVAR_CAP_PRESENT_NOW) == 0, "no present_now where Invar has none");
@@ -316,6 +348,7 @@ int main(void) {
   Check(zan_invar_present_now_ex(5, ZAN_INVAR_PRESENT_NO_DWM_FLUSH) == 0,
         "present_now_ex returns 0 on unsupported platforms");
   Check(zan_invar_set_root_cloaked(5, 1) == 0, "set_root_cloaked returns 0 on unsupported platforms");
+  Check(zan_invar_set_bounds(5, 4, 8, 240, 800) == 0, "set_bounds returns 0 on unsupported platforms");
 #endif
 
   if (g_bad) {

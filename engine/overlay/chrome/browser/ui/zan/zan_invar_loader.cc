@@ -155,6 +155,7 @@ bool ZanInvarLoader::EnsureLoaded() {
                         &clear_visual_);
   ResolveOptionalSymbol(lib_handle_, "zan_invar_set_root_cloaked",
                         &set_root_cloaked_);
+  ResolveOptionalSymbol(lib_handle_, "zan_invar_set_bounds", &set_bounds_);
   ResolveOptionalSymbol(lib_handle_, "zan_invar_set_presented_callback",
                         &set_presented_callback_);
   ResolveOptionalSymbol(lib_handle_, "zan_invar_request_presented",

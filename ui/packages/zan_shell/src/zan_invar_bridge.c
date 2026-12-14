@@ -65,6 +65,11 @@ extern int32_t mb_embed_present_now(int32_t wid);
 extern int32_t mb_embed_present_now_ex(int32_t wid, uint32_t flags);
 extern int32_t mb_embed_clear_visual(int32_t wid);
 extern int32_t mb_embed_set_root_cloaked(int32_t wid, int32_t cloaked);
+extern int32_t mb_embed_set_bounds(int32_t wid,
+                                   int32_t x,
+                                   int32_t y,
+                                   int32_t w,
+                                   int32_t h);
 #endif
 
 #define ZAN_MAX_SURFACES 32
@@ -515,6 +520,26 @@ ZAN_INVAR_EXPORT int32_t zan_invar_set_root_cloaked(int32_t surface_id,
   return mb_embed_set_root_cloaked(surface_id, cloaked);
 #else
   (void)cloaked;
+  return 0;
+#endif
+}
+
+ZAN_INVAR_EXPORT int32_t zan_invar_set_bounds(int32_t surface_id,
+                                              int32_t x,
+                                              int32_t y,
+                                              int32_t w,
+                                              int32_t h) {
+  if (surface_id <= 0 || surface_id >= ZAN_MAX_SURFACES ||
+      !g_hosts[surface_id].active) {
+    return 0;
+  }
+#if defined(_WIN32) || defined(__APPLE__)
+  return mb_embed_set_bounds(surface_id, x, y, w, h);
+#else
+  (void)x;
+  (void)y;
+  (void)w;
+  (void)h;
   return 0;
 #endif
 }
