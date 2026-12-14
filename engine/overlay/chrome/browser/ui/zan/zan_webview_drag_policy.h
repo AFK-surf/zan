@@ -11,8 +11,9 @@ namespace zan {
 
 // Pure, Chromium-free hit-testing, hysteresis, and drop-action planning for
 // dragging a sidebar tab over the WebView's outer 25% edges (Zen-parity Split
-// View via native MultiContentsView::drop_target_view_), another Zan window,
-// or outside the window (Tab Tear-off into a new window).
+// View via native MultiContentsView::drop_target_view_), its middle 50% (Arc:
+// accent frame around the page, let go activates the tab), another Zan
+// window, or outside the window (Tab Tear-off into a new window).
 
 inline constexpr double kWebViewSplitEdgeRatio = 0.25;
 inline constexpr double kWebViewSplitEdgeHysteresisDip = 18.0;
@@ -23,6 +24,7 @@ enum class WebViewDragZone {
   kWebViewLeft,
   kWebViewRight,
   kWebViewBlocked,
+  kWebViewCenter,
   kOtherWindow,
   kDetachNewWindow,
   kCancel,
@@ -34,6 +36,7 @@ inline std::string_view WebViewDragZoneToString(WebViewDragZone zone) {
     case WebViewDragZone::kWebViewLeft: return "webview_left";
     case WebViewDragZone::kWebViewRight: return "webview_right";
     case WebViewDragZone::kWebViewBlocked: return "webview_blocked";
+    case WebViewDragZone::kWebViewCenter: return "webview_center";
     case WebViewDragZone::kOtherWindow: return "other_window";
     case WebViewDragZone::kDetachNewWindow: return "detach_new_window";
     case WebViewDragZone::kCancel: return "cancel";
@@ -80,6 +83,8 @@ struct WebViewDragZoneInput {
   WebViewDragRect webview_screen;
   WebViewDragZone prev_zone = WebViewDragZone::kSidebar;
   bool can_split_with_active = false;
+  // The dragged tab is already the active one: the middle has nothing to do.
+  bool source_is_active = false;
   bool can_detach_to_new_window = false;
   std::vector<WebViewDragOtherWindow> other_windows;
   double edge_hysteresis_dip = kWebViewSplitEdgeHysteresisDip;
@@ -127,7 +132,8 @@ inline WebViewDragZoneResult PlanWebViewDragZone(const WebViewDragZoneInput& in)
                          : WebViewDragZone::kWebViewRight;
       return out;
     }
-    out.zone = WebViewDragZone::kCancel;
+    out.zone = in.source_is_active ? WebViewDragZone::kCancel
+                                   : WebViewDragZone::kWebViewCenter;
     return out;
   }
   if (in.browser_client_screen.Contains(in.cursor_screen)) {
@@ -156,6 +162,7 @@ enum class WebViewDragDropActionKind {
   kNone,
   kPairLeft,
   kPairRight,
+  kActivate,
   kMoveToWindow,
   kDetachNewWindow,
 };
@@ -182,6 +189,10 @@ inline WebViewDragDropAction PlanWebViewDragDropAction(
                       : WebViewDragDropActionKind::kPairRight;
     action.source_tab_id = source_tab_id;
     action.target_tab_id = active_tab_id;
+  } else if (zone == WebViewDragZone::kWebViewCenter &&
+             active_tab_id != source_tab_id) {
+    action.kind = WebViewDragDropActionKind::kActivate;
+    action.source_tab_id = source_tab_id;
   } else if (zone == WebViewDragZone::kOtherWindow &&
              !target_window_id.empty()) {
     action.kind = WebViewDragDropActionKind::kMoveToWindow;
@@ -194,9 +205,42 @@ inline WebViewDragDropAction PlanWebViewDragDropAction(
   return action;
 }
 
+// Arc's follow card: portrait over this window, landscape outside it.
+inline constexpr double kDragCardPortraitW = 135.0;
+inline constexpr double kDragCardPortraitH = 175.0;
+inline constexpr double kDragCardLandscapeW = 210.0;
+inline constexpr double kDragCardLandscapeH = 140.0;
+
+inline bool DragCardIsLandscape(WebViewDragZone zone) {
+  return zone == WebViewDragZone::kDetachNewWindow ||
+         zone == WebViewDragZone::kOtherWindow;
+}
+
+// Where a torn-off tab's new window opens: `w`x`h` (shrunk to fit) with its
+// top-left where the landscape card's was (centred on the cursor), kept
+// whole inside the drop display's work area.
+inline WebViewDragRect PlanTearOffWindowBounds(const WebViewDragPoint& cursor,
+                                               double w,
+                                               double h,
+                                               const WebViewDragRect& work) {
+  WebViewDragRect out;
+  if (work.IsEmpty() || !(w > 0.0) || !(h > 0.0) ||
+      !std::isfinite(cursor.x) || !std::isfinite(cursor.y)) {
+    return out;
+  }
+  out.w = std::min(w, work.w);
+  out.h = std::min(h, work.h);
+  out.x = std::clamp(cursor.x - kDragCardLandscapeW / 2.0, work.x,
+                     work.x + work.w - out.w);
+  out.y = std::clamp(cursor.y - kDragCardLandscapeH / 2.0, work.y,
+                     work.y + work.h - out.h);
+  return out;
+}
+
 inline bool ShouldShowNativeDropTarget(WebViewDragZone zone, bool active) {
   return active && (zone == WebViewDragZone::kWebViewLeft ||
-                    zone == WebViewDragZone::kWebViewRight);
+                    zone == WebViewDragZone::kWebViewRight ||
+                    zone == WebViewDragZone::kWebViewCenter);
 }
 
 }  // namespace zan

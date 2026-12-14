@@ -390,6 +390,7 @@ struct GlobalBrowserCollection {
 struct BrowserWindowCreateParams {
   Profile* profile = nullptr;
   bool from_user_gesture = false;
+  int placed_at_x = -1;  // what PlaceTornOffWindow put (its own unit tests the geometry)
   BrowserWindowCreateParams(Profile* p, bool g)
       : profile(p), from_user_gesture(g) {}
 };
@@ -607,6 +608,10 @@ class ZanInvarSidebar {
                              const base::DictValue& params,
                              int32_t reply_surface_id,
                              uint64_t req_id);
+  void PlaceTornOffWindow(const base::DictValue& params,
+                          BrowserWindowCreateParams* create_params) const {
+    create_params->placed_at_x = params.FindInt("dropX").value_or(-1);
+  }
   void NotifyOtherSidebarsWindowListChanged(Profile* profile,
                                             bool exclude_self = true);
 
@@ -851,6 +856,8 @@ int main() {
     g_create_browser_window = [&](BrowserWindowCreateParams params) {
       Check(params.profile == &p1 && params.from_user_gesture,
             "CreateBrowserWindow receives src_profile and from_user_gesture=true");
+      Check(params.placed_at_x == -1,
+            "a detach without a drop point keeps the platform's default bounds");
       created_win = std::make_unique<MockWindow>(params.profile, "w-new-1");
       created_win->sidebar->active_space_id_.clear();
       return created_win->browser.get();

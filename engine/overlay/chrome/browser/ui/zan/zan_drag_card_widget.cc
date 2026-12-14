@@ -1,0 +1,203 @@
+#include "chrome/browser/ui/zan/zan_drag_card_widget.h"
+
+#include <optional>
+#include <utility>
+
+#include "base/json/json_writer.h"
+#include "build/build_config.h"
+#include "chrome/browser/ui/zan/zan_invar_abi.h"
+#include "chrome/browser/ui/zan/zan_invar_loader.h"
+#include "chrome/browser/ui/zan/zan_invar_sidebar.h"
+#include "chrome/browser/ui/zan/zan_switches.h"
+#include "chrome/browser/ui/zan/zan_webview_drag_policy.h"
+#include "ui/gfx/geometry/rect.h"
+#include "ui/views/controls/native/native_view_host.h"
+#include "ui/views/widget/widget.h"
+#if BUILDFLAG(IS_WIN)
+#include "chrome/browser/ui/zan/zan_vsync_pump.h"
+#endif
+
+namespace zan {
+
+namespace {
+
+constexpr char kKind[] = "drag_card";
+// The largest card (upright height, sideways width) with shell_ui's
+// DRAG_CARD_ROOM round it for its shadow.
+constexpr int kCardRoom = 18;
+constexpr int kPopupW = static_cast<int>(kDragCardLandscapeW) + 2 * kCardRoom;
+constexpr int kPopupH = static_cast<int>(kDragCardPortraitH) + 2 * kCardRoom;
+
+}  // namespace
+
+// static
+bool ZanDragCardWidget::IsAvailable() {
+  ZanInvarLoader* loader = ZanInvarLoader::Get();
+  return IsInvarUiEnabled() && loader->EnsureLoaded() && loader->is_loaded() &&
+         loader->HasCapability(ZAN_INVAR_CAP_DRAG_CARD);
+}
+
+ZanDragCardWidget::ZanDragCardWidget(views::Widget* parent) : parent_(parent) {
+  if (parent_) {
+    parent_->AddObserver(this);
+  }
+}
+
+ZanDragCardWidget::~ZanDragCardWidget() {
+  if (parent_) {
+    parent_->RemoveObserver(this);
+  }
+  End();
+  if (widget_) {
+    widget_->RemoveObserver(this);
+    if (!widget_->IsClosed()) {
+      widget_->CloseNow();
+    }
+    widget_.reset();
+  }
+}
+
+void* ZanDragCardWidget::ViewOfId() const {
+  ZanInvarLoader* loader = ZanInvarLoader::Get();
+  return surface_id_ > 0 && loader->is_loaded()
+             ? loader->native_view()(surface_id_)
+             : nullptr;
+}
+
+bool ZanDragCardWidget::Owns() const {
+  void* nv = ViewOfId();
+  return nv && reinterpret_cast<uintptr_t>(nv) == view_ &&
+         PeekRailViewMountedPlatform(host_, nv);
+}
+
+bool ZanDragCardWidget::Attach() {
+  if (!parent_ || parent_->IsClosed() || !IsAvailable()) {
+    return false;
+  }
+  if (widget_ && (widget_->IsClosed() || !host_)) {
+    widget_->RemoveObserver(this);
+    widget_.reset();  // its native window went: a new popup
+  }
+  if (!widget_) {
+    widget_ = std::make_unique<views::Widget>();
+    views::Widget::InitParams params(
+        views::Widget::InitParams::CLIENT_OWNS_WIDGET,
+        views::Widget::InitParams::TYPE_POPUP);
+    params.parent = parent_->GetNativeView();
+    params.opacity = views::Widget::InitParams::WindowOpacity::kTranslucent;
+    params.activatable = views::Widget::InitParams::Activatable::kNo;
+    params.accept_events = false;
+    params.shadow_type = views::Widget::InitParams::ShadowType::kNone;
+    params.bounds = gfx::Rect(0, 0, kPopupW, kPopupH);
+    params.name = "ZanDragCardWidget";
+#if BUILDFLAG(IS_WIN)
+    params.dont_show_in_taskbar = true;
+#endif
+    widget_->Init(std::move(params));
+    widget_->SetVisibilityChangedAnimationsEnabled(false);
+    widget_->AddObserver(this);
+    host_ = widget_->SetContentsView(std::make_unique<views::NativeViewHost>());
+  }
+  static const ZanInvarHostVtable vtable = {sizeof(ZanInvarHostVtable), 0u,
+                                            nullptr, nullptr, nullptr};
+  ZanInvarLoader* loader = ZanInvarLoader::Get();
+  surface_id_ = loader->attach()(
+      kKind, static_cast<uint32_t>(sizeof(kKind) - 1), /*clear_bg=*/1,
+      &vtable, /*host_ctx=*/nullptr);
+  void* nv = ViewOfId();
+  // INFRA-WORKAROUND(invar): click-through/no-activate embed mount via MountPeekRailViewPlatform; retire once Zan bumps invar past ec00e03c (mb_embed_attach_ex).
+  if (!nv || !MountPeekRailViewPlatform(host_, nv)) {
+    if (surface_id_ > 0) {
+      loader->detach()(surface_id_);
+    }
+    surface_id_ = -1;
+    return false;
+  }
+  view_ = reinterpret_cast<uintptr_t>(nv);
+#if BUILDFLAG(IS_WIN)
+  ZanWinVsyncPump::Get()->RegisterSurface(reinterpret_cast<uint64_t>(this),
+                                          widget_.get());
+#endif
+  return true;
+}
+
+bool ZanDragCardWidget::Show(const gfx::Point& cursor, base::DictValue card) {
+  if (surface_id_ <= 0 && !Attach()) {
+    return false;
+  }
+  const gfx::Rect bounds(cursor.x() - kPopupW / 2, cursor.y() - kPopupH / 2,
+                         kPopupW, kPopupH);
+  bool placed = false;
+  if (widget_->GetWindowBoundsInScreen() != bounds) {
+    widget_->SetBounds(bounds);
+    placed = true;
+  }
+  // Shown before the first push (as Peek's rail): a hidden popup may never
+  // present a frame.
+  if (!widget_->IsVisible()) {
+    widget_->ShowInactive();
+    placed = true;
+  }
+  if (!Owns()) {
+    End();  // Invar closed it, or gave the id to another
+    return false;
+  }
+  if (placed) {
+    // Only once the popup is drawn: on Windows a host not drawn hides Invar's
+    // child window (and a move to another display rescales it).
+    SyncInvarNativeViewBoundsPlatform(host_, ViewOfId());
+#if BUILDFLAG(IS_WIN)
+    ZanWinVsyncPump::Get()->Kick(reinterpret_cast<uint64_t>(this));
+#endif
+  }
+  base::DictValue root;
+  root.Set("dragCardOnly", true);
+  root.Set("dragCard", std::move(card));
+  std::optional<std::string> payload = base::WriteJson(root);
+  if (payload && *payload != last_payload_) {
+    last_payload_ = *payload;
+    ZanInvarLoader::Get()->push_snapshot()(
+        surface_id_, payload->data(), static_cast<uint32_t>(payload->size()));
+#if BUILDFLAG(IS_WIN)
+    ZanWinVsyncPump::Get()->Kick(reinterpret_cast<uint64_t>(this));
+#endif
+  }
+  return true;
+}
+
+void ZanDragCardWidget::End(bool popup_going) {
+  if (!popup_going && widget_ && !widget_->IsClosed() && widget_->IsVisible()) {
+    widget_->Hide();
+  }
+  if (surface_id_ > 0) {
+#if BUILDFLAG(IS_WIN)
+    ZanWinVsyncPump::Get()->UnregisterSurface(reinterpret_cast<uint64_t>(this));
+#endif
+    void* nv = ViewOfId();
+    if (Owns()) {
+      UnmountPeekRailViewPlatform(host_, nv);
+      ZanInvarLoader::Get()->detach()(surface_id_);
+    } else {
+      UnmountPeekRailViewPlatform(host_, nullptr);  // only ours let go of
+    }
+  }
+  surface_id_ = -1;
+  view_ = 0;
+  last_payload_.clear();
+}
+
+void ZanDragCardWidget::OnWidgetDestroying(views::Widget* widget) {
+  if (widget == parent_) {
+    End();
+    parent_->RemoveObserver(this);
+    parent_ = nullptr;
+    return;
+  }
+  if (widget == widget_.get()) {
+    widget->RemoveObserver(this);
+    End(/*popup_going=*/true);  // never Hide() a widget being destroyed
+    host_ = nullptr;
+  }
+}
+
+}  // namespace zan

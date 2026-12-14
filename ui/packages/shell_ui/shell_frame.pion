@@ -378,6 +378,8 @@ struct TabDrag {
   ext_last_ms : signals::Ref[Double]
   ///| Tab id currently reported to the host during external drag (for clean `"cancel"` on teardown/Space switch).
   ext_tab_id : signals::Ref[String]
+  ///| The pointer is out over the page with the host's card following it: the sidebar's own copy hides (one copy).
+  ext_out : signals::Signal[Bool]
 }
 
 let sidebar_rows : ui::Context[TabDrag] = ui::Context::new(fn() { TabDrag::new(0.0) })
@@ -553,6 +555,7 @@ fn TabDrag::new(
     ext_active: view::ref_new(false),
     ext_last_ms: view::ref_new(-1000.0),
     ext_tab_id: view::ref_new(""),
+    ext_out: signals::signal(false),
   }
 }
 
@@ -1219,6 +1222,7 @@ pub fn shell_tab_drag_ext_should_send(active : Bool, now_ms : Double, last_ms : 
 }
 
 fn tab_drag_ext_cancel(dr : TabDrag, emit : (ShellIntent) -> Unit) -> Unit {
+  dr.ext_out.set(false)
   if dr.ext_active.v {
     let tid = dr.ext_tab_id.v
     dr.ext_active.v = false
@@ -1240,6 +1244,7 @@ fn tab_drag_move(dr : TabDrag, model : ShellModel, emit : (ShellIntent) -> Unit,
   signals::end_batch_in_turn()
   if (dr.external_enabled)() && hid != "" {
     if tab_drag_outside_sidebar(dr, wx, wy) {
+      dr.ext_out.set(true)
       let now = tab_drag_now_ms(dr)
       if shell_tab_drag_ext_should_send(dr.ext_active.v, now, dr.ext_last_ms.v) {
         let phase = if !dr.ext_active.v { "start" } else { "move" }
@@ -1281,6 +1286,8 @@ fn tab_drag_drop(dr : TabDrag, model : ShellModel, emit : (ShellIntent) -> Unit,
   let id = dr.id.untracked()
   if (dr.external_enabled)() && id != "" && tab_drag_outside_sidebar(dr, wx, wy) {
     let will_commit = (dr.external_commits)()
+    // (the sidebar's copy shows again: it flies home, or goes with the drag)
+    dr.ext_out.set(false)
     dr.ext_active.v = false
     dr.ext_tab_id.v = ""
     dr.ext_last_ms.v = -1000.0
@@ -3030,8 +3037,9 @@ fn build_tab_drag_ghost(sb : view::View, model : ShellModel, dr : TabDrag) -> Un
       (x - sx, y - sy)
     }))
     .cursor(view::Live::Is(Some(view::Cursor::Grabbing)))
-    // (over a tab it is shown where it would go instead: in the card it would make, or its partner's lit slot)
-    .alpha(view::Live::By(fn() { if tab_drop_on_tab(dr.target.get()) { 0.0 } else { 1.0 } }))
+    // (over a tab it is shown where it would go instead: in the card it would make, or its partner's lit slot; out
+    // over the page the host's card is the one copy)
+    .alpha(view::Live::By(fn() { if tab_drop_on_tab(dr.target.get()) || dr.ext_out.get() { 0.0 } else { 1.0 } }))
     shell_tab_tile(g, model, fn() { url }, fn() { false })
     let _ = g.box(fn(tw : view::View) -> Unit {
       let _ = tw.grow(view::Live::Is(1.0)).basis(view::Live::Is(Some(0.0))).min_width(view::Live::Is(Some(0.0))).cut()

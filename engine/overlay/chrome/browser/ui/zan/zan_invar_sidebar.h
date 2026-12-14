@@ -38,9 +38,11 @@
 #include "chrome/browser/ui/zan/zan_win_layout_policy.h"
 #include "chrome/common/chrome_version.h"
 #include "components/prefs/pref_change_registrar.h"
+#include "ui/gfx/geometry/point.h"
 #include "ui/gfx/geometry/rect.h"
 
 class BrowserWindowInterface;
+struct BrowserWindowCreateParams;
 class Profile;
 class ProfileManager;
 class TabStripModel;
@@ -66,6 +68,7 @@ namespace zan {
 
 class ZanBoostManager;
 class ZanDownloadObserver;
+class ZanDragCardWidget;
 class ZanEdgeSidebarController;
 class ZanExtensionsBridge;
 class ZanOmniboxSession;
@@ -379,6 +382,14 @@ class ZanInvarSidebar : public TabStripModelObserver,
                            uint64_t req_id);
   void PostSplitDropTargetUpdate(std::optional<zan::SplitDropTargetSide> side,
                                  bool suppress_animation);
+  // A tab let go outside the window (`dropX`/`dropY`): its new window there.
+  void PlaceTornOffWindow(const base::DictValue& params,
+                          BrowserWindowCreateParams* create_params) const;
+  // The dragged tab's card over the page, centred on `cursor`; none: hidden.
+  void PostDragCard(std::optional<gfx::Point> cursor, base::DictValue card);
+  void ApplyPostedDragCard(uint64_t post_seq,
+                           std::optional<gfx::Point> cursor,
+                           base::DictValue card);
   void ApplyPostedSplitDropTargetUpdate(
       uint64_t post_seq,
       std::optional<zan::SplitDropTargetSide> side,
@@ -521,6 +532,8 @@ class ZanInvarSidebar : public TabStripModelObserver,
 
   ActiveWebViewDragState active_drag_state_;
   uint64_t split_drop_target_post_seq_ = 0;
+  std::unique_ptr<ZanDragCardWidget> drag_card_;
+  uint64_t drag_card_post_seq_ = 0;
 
   base::CallbackListSubscription session_restored_subscription_;
   std::string active_space_id_;

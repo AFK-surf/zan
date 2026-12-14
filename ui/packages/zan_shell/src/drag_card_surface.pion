@@ -1,0 +1,28 @@
+// The card a sidebar tab becomes over the page (`kind = "drag_card"`), drawn by shell_ui's `build_drag_card`. Display
+// only: the host's popup follows the pointer, takes no input, and pushes what the card shows.
+
+import "codec"
+import "shell_ui"
+
+/// Decodes `{"dragCardOnly":true,"dragCard":{...}}` pushed by the host's drag card popup; None for anything else (a
+/// page title merely saying the word is not one).
+pub fn parse_drag_card_json(raw : String) -> Option[shell_ui::DragCardState] {
+  if !raw.contains("\"dragCardOnly\"") {
+    return None
+  }
+  match codec::parse_json(raw) {
+    Ok(codec::Json::Object(root)) if json_bool(root, "dragCardOnly", false) =>
+      match root.get("dragCard") {
+        Some(codec::Json::Object(m)) =>
+          Some(shell_ui::DragCardState::{
+            title: json_str(m, "title", ""),
+            url: json_str(m, "url", ""),
+            icon_scope: json_str(m, "iconScope", ""),
+            dark: json_bool(m, "dark", false),
+            sideways: json_bool(m, "sideways", false),
+          })
+        _ => Some(shell_ui::DragCardState::empty())
+      }
+    _ => None
+  }
+}

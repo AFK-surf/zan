@@ -245,6 +245,7 @@ int main(void) {
   zan_invar_cancel_presented(5, 77);
   Check(g_receipt_cancelled == 77, "withdrawn as asked");
   Check((zan_invar_capabilities() & ZAN_INVAR_CAP_PRESENT_NOW) != 0, "present_now capability advertised");
+  Check((zan_invar_capabilities() & ZAN_INVAR_CAP_DRAG_CARD) != 0, "drag_card capability advertised");
   g_present_now_wid = 0;
   g_present_now_calls = 0;
   Check(zan_invar_present_now(0) == 0 && zan_invar_present_now(ZAN_MAX_SURFACES) == 0 && g_present_now_calls == 0,
