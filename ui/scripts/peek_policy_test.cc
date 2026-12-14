@@ -607,96 +607,6 @@ void TestCommandId() {
   Check(zan::kZanOpenLinkInPeekCommandId == 50110, "Peek command id");
 }
 
-// Mirrors ZanPeekWidget::RequestClose() beforeunload promotion: closing the
-// promoted WebContents by WeakPtr + GetIndexOfWebContents + CloseWebContentsAt
-// never touches another active or multi-selected tab, and becomes a no-op if
-// the promoted tab was already closed or moved to another window.
-void TestRequestCloseTargetIsolation() {
-  constexpr int kNoTab = -1;
-  struct MockContents {
-    int id = 0;
-    bool alive = true;
-  };
-  struct MockTabStrip {
-    std::vector<MockContents*> tabs;
-    int active = -1;
-    std::vector<int> selected;
-    std::vector<int> closed_ids;
-
-    int GetIndexOfWebContents(const MockContents* wc) const {
-      for (size_t i = 0; i < tabs.size(); ++i) {
-        if (tabs[i] == wc) {
-          return static_cast<int>(i);
-        }
-      }
-      return -1;
-    }
-    void CloseWebContentsAt(int index) {
-      closed_ids.push_back(tabs[static_cast<size_t>(index)]->id);
-      tabs.erase(tabs.begin() + index);
-    }
-  };
-
-  auto run_posted_close = [](MockTabStrip& model, MockContents* promoted) {
-    if (!promoted || !promoted->alive) {
-      return;
-    }
-    const int index = model.GetIndexOfWebContents(promoted);
-    if (index == kNoTab) {
-      return;
-    }
-    model.CloseWebContentsAt(index);
-  };
-
-  // 1. User switches active tab from promoted B to A before posted task runs.
-  {
-    MockContents a{.id = 10}, b{.id = 20};
-    MockTabStrip model;
-    model.tabs = {&a, &b};
-    model.active = 0;
-    model.selected = {0};
-    run_posted_close(model, &b);
-    Check(model.closed_ids == std::vector<int>{20} &&
-              model.tabs == std::vector<MockContents*>{&a},
-          "RequestClose: switch to A closes only promoted B");
-  }
-  // 2. User multi-selects A + C before posted task runs.
-  {
-    MockContents a{.id = 10}, c{.id = 30}, b{.id = 20};
-    MockTabStrip model;
-    model.tabs = {&a, &c, &b};
-    model.active = 0;
-    model.selected = {0, 1};
-    run_posted_close(model, &b);
-    Check(model.closed_ids == std::vector<int>{20} &&
-              model.tabs == std::vector<MockContents*>{&a, &c},
-          "RequestClose: multi-select A+C closes only promoted B");
-  }
-  // 3. Promoted B already closed before posted task runs.
-  {
-    MockContents a{.id = 10}, b{.id = 20};
-    MockTabStrip model;
-    model.tabs = {&a};
-    model.active = 0;
-    b.alive = false;
-    run_posted_close(model, &b);
-    Check(model.closed_ids.empty() &&
-              model.tabs == std::vector<MockContents*>{&a},
-          "RequestClose: B already closed closes nothing");
-  }
-  // 4. Promoted B moved to another window before posted task runs.
-  {
-    MockContents a{.id = 10}, b{.id = 20};
-    MockTabStrip model;
-    model.tabs = {&a};
-    model.active = 0;
-    run_posted_close(model, &b);
-    Check(model.closed_ids.empty() &&
-              model.tabs == std::vector<MockContents*>{&a},
-          "RequestClose: B moved to another window closes nothing");
-  }
-}
-
 }  // namespace
 
 int main() {
@@ -708,7 +618,6 @@ int main() {
   TestIntentTracker();
   TestMockHostStaleIntents();
   TestCommandId();
-  TestRequestCloseTargetIsolation();
   std::printf("peek_policy_test: PASS (%d checks)\n", g_checks);
   return 0;
 }

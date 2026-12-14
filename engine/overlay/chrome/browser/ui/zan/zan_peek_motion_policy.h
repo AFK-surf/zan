@@ -18,15 +18,13 @@ namespace zan::peek_motion {
 inline constexpr double kDurationMs = 260;
 inline constexpr double kCloseDurationMs = 200;
 inline constexpr double kOpenBounce = 0.15;
-inline constexpr double kCardStartScale = 0.92;
-inline constexpr double kAnchorBias = 0.15;
-inline constexpr double kAnchorMaxOffset = 48.0;
+inline constexpr double kCardStartScale = 0.4;
 inline constexpr double kBackgroundScale = 0.97;
-inline constexpr double kBackgroundOpacity = 0.3;
+inline constexpr double kBackgroundOpacity = 0.68;
 inline constexpr double kBackgroundCloseVisualMs = kCloseDurationMs;
 inline constexpr double kCardWidthFraction = 0.8;  // full height
 inline constexpr int kArcSteps = 90;
-inline constexpr double kContentFadeInMs = 120;
+inline constexpr double kContentFadeInMs = 160;
 inline constexpr double kContentFadeOutMs = kCloseDurationMs;
 inline constexpr double kRailInVisualMs = 140;
 inline constexpr double kRailInDelayMs = kDurationMs - kRailInVisualMs;
@@ -194,53 +192,34 @@ inline Spring OpeningSpring() {
   return spring;
 }
 
-// Room right of the card for the side buttons with the whole Close pill
-// (12 + 32 + 8 + its words, at most 64, + 4 from the edge), from the label's
-// real width; fixed while Peek is open, whatever the pill is doing.
+// Share the space for the widest pill between both margins. While the
+// label grows, the card can slide left without resizing the live page.
 inline double RightRoom(double label_width) {
-  return std::max<double>(kRailWidth, kRailPadding + kRailButtonSize +
-                                          kConfirmLabelGap +
-                                          std::min<double>(label_width,
-                                                           kConfirmLabelMaxWidth) +
-                                          kPillEdge);
+  const double full = kRailPadding + kRailButtonSize + kConfirmLabelGap +
+                      std::min<double>(label_width, kConfirmLabelMaxWidth) +
+                      kPillEdge;
+  return std::max<double>(kRailWidth, std::ceil((full + kRailPadding) / 2));
 }
 
-// The final card: Zen's 80% of the content width, full height, centered.
-// Where its right margin is less than `right_room` it moves left (keeping at
-// least 12 DIP on its left), and only then narrows; never negative.
 inline Rect FinalCard(double panel_w, double panel_h, double right_room) {
-  double w = panel_w * kCardWidthFraction;
-  double x = (panel_w - w) / 2;
-  if (panel_w - (x + w) < right_room) {
-    x = panel_w - right_room - w;
-    if (x < kRailPadding) {
-      x = std::min<double>(kRailPadding, std::max(0.0, panel_w - right_room));
-      w = std::max(0.0, panel_w - right_room - x);
-    }
-  }
-  return {x, 0, w, panel_h};
+  const double w = std::max(0.0, std::min(panel_w * kCardWidthFraction,
+                                         panel_w - 2 * right_room));
+  return {(panel_w - w) / 2, 0, w, panel_h};
 }
 
-// Uniformly scaled starting rect (sx == sy == kCardStartScale) centered on
-// `card`, gently biased toward the click anchor (if any) by at most
-// `kAnchorMaxOffset` DIP. Avoids non-uniform stretching of WebView content.
+// FinalCard is centered and full height. Keep the small card centered on
+// the link until one of its edges reaches the content area's boundary.
 inline Rect UniformOrigin(const Rect& card,
                           double anchor_x,
                           double anchor_y,
                           bool has_anchor) {
   const double w = card.w * kCardStartScale;
   const double h = card.h * kCardStartScale;
-  const double cx = card.x + card.w / 2;
-  const double cy = card.y + card.h / 2;
-  double dx = 0;
-  double dy = 0;
-  if (has_anchor) {
-    dx = std::clamp((anchor_x - cx) * kAnchorBias, -kAnchorMaxOffset,
-                    kAnchorMaxOffset);
-    dy = std::clamp((anchor_y - cy) * kAnchorBias, -kAnchorMaxOffset,
-                    kAnchorMaxOffset);
-  }
-  return {cx + dx - w / 2, cy + dy - h / 2, w, h};
+  const double panel_w = 2 * card.x + card.w;
+  const double x = has_anchor ? anchor_x : panel_w / 2;
+  const double y = has_anchor ? anchor_y : card.h / 2;
+  return {std::clamp(x - w / 2, 0.0, panel_w - w),
+          std::clamp(y - h / 2, 0.0, card.h - h), w, h};
 }
 
 // One keyframe of the card: top-left, and scale against the final card.
@@ -249,18 +228,14 @@ struct ArcFrame {
 };
 
 // The card's curved path from `from` to `to`. Opening follows `spring` (its
-// nearest sample), closing 1 - (1 - t)^6. The arc bulges up to 30 DIP towards
+// nearest sample), closing follows ease-out. The arc bulges up to 30 DIP towards
 // the roomier side of the window (`viewport_h` high).
 inline std::vector<ArcFrame> ArcSequence(Rect from, Rect to, double ref_w,
                                          double ref_h, double viewport_h,
                                          const std::vector<double>& spring) {
   const bool opening = !spring.empty();
   const double x0 = from.x + from.w / 2, y0 = from.y + from.h / 2;
-  double x1 = to.x + to.w / 2, y1 = to.y + to.h / 2;
-  if (!opening) {
-    x1 = std::floor(x1);
-    y1 = std::floor(y1);
-  }
+  const double x1 = to.x + to.w / 2, y1 = to.y + to.h / 2;
   const double top = std::min(y0, y1);
   const double bottom = viewport_h - std::max(y0, y1);
   const bool down = bottom > top;
@@ -269,15 +244,17 @@ inline std::vector<ArcFrame> ArcSequence(Rect from, Rect to, double ref_w,
   std::vector<ArcFrame> frames;
   for (int i = 0; i <= kArcSteps; ++i) {
     const double t = static_cast<double>(i) / kArcSteps;
-    const double e =
-        opening ? spring[static_cast<size_t>(std::round(
-                      t * static_cast<double>(spring.size() - 1)))]
-                : 1 - std::pow(1 - t, 6);
+    // A full-height card has no room for spring overshoot.
+    const double e = opening
+                         ? Clamp01(spring[static_cast<size_t>(std::round(
+                               t * static_cast<double>(spring.size() - 1)))])
+                         : t;
     const double w = from.w + (to.w - from.w) * e;
     const double h = from.h + (to.h - from.h) * e;
     const double y =
         y0 + (y1 - y0) * e + (down ? 1 : -1) * arc * (1 - std::pow(2 * e - 1, 2));
-    frames.push_back({x0 + (x1 - x0) * e - w / 2, y - h / 2,
+    frames.push_back({x0 + (x1 - x0) * e - w / 2,
+                      std::clamp(y - h / 2, 0.0, std::max(0.0, ref_h - h)),
                       ref_w > 0 ? w / ref_w : 0, ref_h > 0 ? h / ref_h : 0});
   }
   return frames;
@@ -294,7 +271,8 @@ inline ArcFrame SampleArc(const std::vector<ArcFrame>& v, double f) {
 // Everything drawn for one frame.
 struct Frame {
   ArcFrame card;
-  double content_opacity = 1;
+  double card_opacity = 0;
+  double content_opacity = 0;
   double background_scale = 1;
   double background_opacity = 1;
   bool background_active = false;  // the dimmed page shows (not the live one)
@@ -350,6 +328,12 @@ class Motion {
   // The content area was resized: Peek settles at the new size (a later close
   // starts from the new card); a close under way ends.
   void Resize(double now, double panel_w, double panel_h, double viewport_h) {
+    if (phase_ == Phase::kOpening) {
+      const double x = w_ > 0 ? (origin_.x + origin_.w / 2) / w_ : 0.5;
+      const double y = h_ > 0 ? (origin_.y + origin_.h / 2) / h_ : 0.5;
+      origin_ = UniformOrigin(FinalCard(panel_w, panel_h, room_),
+                              x * panel_w, y * panel_h, true);
+    }
     w_ = panel_w;
     h_ = panel_h;
     viewport_h_ = viewport_h;
@@ -383,7 +367,8 @@ class Motion {
           from_.background_scale + (1.0 - from_.background_scale) * progress;
       f.background_opacity = Clamp01(
           from_.background_opacity + (1.0 - from_.background_opacity) * progress);
-      f.content_opacity = Clamp01(from_.content_opacity * (1.0 - progress));
+      f.card_opacity = 1.0 - progress;
+      f.content_opacity = from_.content_opacity;
       const double rp = SampleKeyframes(rail_.progress, t / rail_.duration_ms);
       f.rail_opacity = Clamp01(from_.rail_opacity * (1.0 - rp));
       f.rail_offset_x = 0;
@@ -395,7 +380,8 @@ class Motion {
                                      t / background_.duration_ms);
     f.background_scale = 1.0 + (kBackgroundScale - 1.0) * p;
     f.background_opacity = Clamp01(1.0 + (kBackgroundOpacity - 1.0) * p);
-    f.content_opacity = EaseOut(t / kContentFadeInMs);
+    f.card_opacity = 1;
+    f.content_opacity = EaseInOut(t / kContentFadeInMs);
     const double rt = now - rail_start_ - kRailInDelayMs;
     if (rt >= 0) {
       const double rp = SampleKeyframes(rail_.progress, rt / rail_.duration_ms);
@@ -443,10 +429,13 @@ struct Pill {
   double gap = 0, label = 0;
   double extra() const { return gap + label; }
 };
-inline Pill ConfirmPill(double progress, double label_width) {
+inline Pill ConfirmPill(double progress, double label_width,
+                        double panel_w = kConfirmPillMaxWidth + kRailPadding + kPillEdge) {
+  const double available = std::max(
+      0.0, panel_w - kRailPadding - kRailButtonSize - kPillEdge - kConfirmLabelGap);
   const double p = Clamp01(progress);
   return {kConfirmLabelGap * p,
-          std::min(label_width, double{kConfirmLabelMaxWidth} * p)};
+          std::min({label_width, double{kConfirmLabelMaxWidth} * p, available})};
 }
 
 // How many side buttons a content area `h` DIP high fits, and how far apart:
@@ -499,6 +488,10 @@ inline RailLayout LayOutRail(double panel_w, double panel_h, double right_room,
   if (!fit.shown) {
     return l;
   }
+  const int needed = kRailPadding + kRailButtonSize + kPillEdge +
+                     static_cast<int>(std::lround(close_extra));
+  l.card.x = std::clamp(static_cast<int>(panel_w) - needed - l.card.w, 0,
+                        l.card.x);
   const int column_h =
       fit.shown * kRailButtonSize + (fit.shown + 1) * fit.gap;
   const int y = std::min(kRailTop, h - column_h);

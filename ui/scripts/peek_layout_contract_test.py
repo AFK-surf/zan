@@ -46,11 +46,25 @@ def main() -> int:
     for fn in ("  void Layout(PassKey) override {",
                "  bool OnMousePressed(const ui::MouseEvent& event) override {"):
         assert "CardBounds()" in body(fn, start_at="class ZanPeekRootView"), fn
+    assert "backing_ = content_->AddChildView" in ctor, "opaque card before first page paint"
+    assert ctor.index("shadow_ =") < ctor.index("backing_ =") < ctor.index("web_view_ =")
+    assert "backing_->SetPaintToLayer(ui::LAYER_SOLID_COLOR)" in ctor
+    assert "backing_->layer()->SetRoundedCornerRadius(gfx::RoundedCornersF(kCardRadius))" in ctor
+    assert "backing_->SetBoundsRect(gfx::Rect(card.size()))" in body(
+        "  void Layout(PassKey) override {", start_at="class ZanPeekRootView")
+    color = body("  void UpdateCardColor() {")
+    assert "ui::kColorDialogBackground" in color and "SkColorSetA(color, SK_AlphaOPAQUE)" in color
+    assert "UpdateCardColor();" in body("  void SetFrameColor(SkColor frame_color) {")
+    assert "UpdateCardColor();" in body("  void OnThemeChanged() override {", start_at="class ZanPeekRootView")
+    apply = body("  void ApplyFrame(const pm::Frame& frame) {")
+    assert "card_->layer()->SetOpacity(static_cast<float>(frame.card_opacity))" in apply
+    assert "web_view_->layer()->SetOpacity(static_cast<float>(frame.content_opacity))" in apply
+    assert "content_->layer()->SetOpacity" not in apply, "only the live page fades over the card"
     assert "void OnPaint(" not in SRC, "nothing painted but the buttons: the card and pages behind are layers"
     sync = body("  void SyncRail(const pm::Frame& frame) {")
     assert "buttons_[i]->SetBoundsRect(gfx::Rect(b.x, b.y, b.w, b.h));" in sync, \
         "the buttons sit at the settled rail rect (no per-frame ride)"
-    assert "pm::ConfirmPill(PillProgress(), label_width_)" in sync
+    assert "pm::ConfirmPill(PillProgress(), label_width_, width())" in sync
     assert "SkColorSetRGB(0xFF, 0xFF, 0xFF)" in sync and "SkColorSetRGB(0x2E, 0x2E, 0x30)" in sync, \
         "light fallback matches peek_rail.pion (#FFFFFF fill + #2E2E30 ink)"
     assert "SkColorSetRGB(0x32, 0x32, 0x35)" in sync and "SkColorSetRGB(0xEC, 0xEC, 0xEF)" in sync, \
@@ -72,6 +86,9 @@ def main() -> int:
     push = body("  void PushRail(const pm::Frame& frame,")
     assert "const bool shown = layout.shown > 0 && frame.rail_input;" in push
     assert "rail_->SetOpacity(shown ? static_cast<float>(frame.rail_opacity) : 0);" in push
+    assert "!frame.background_active || close_generation_" in push and "if (!shown)" not in push, \
+        "prepaint through the transparent lead-in, with no early input"
+    assert "card_->SetX(layout.card.x);" in sync
     assert "gfx::Rect(s.x, s.y, s.w, s.h) +" in push and "ride" not in push
     assert "ReleaseRail();" in body("  void ReleaseLayers() {"), "every close's end lets the surface go"
     assert "ReleaseRail();" in body("  ~ZanPeekRootView() override {")
@@ -132,9 +149,11 @@ def main() -> int:
     take = body("std::unique_ptr<content::WebContents> ZanPeekWidget::TakeContents(")
     assert take.index("page_observer_.reset();") < take.index("CancelPageDialogs();"), "a handed-off page is not watched"
     clear = body("  void ClearCloseConfirmation() {")
-    for step in ("confirm_timer_.Stop();", "++confirm_generation_;", "StopAnimating();", "confirming_ = false;",
-                 "pill_start_ = base::TimeTicks();", "buttons_[0]->SetName(kCloseTooltip);", "SyncRail();"):
-        assert step in clear, step
+    assert "CancelConfirmationInput();" in clear and "SetConfirming(false);" in clear
+    cancel = body("  void CancelConfirmationInput() {")
+    for step in ("confirm_timer_.Stop();", "++confirm_generation_;", "button->CancelGesture();"):
+        assert step in cancel, step
+    assert "AsSolidColor()->SetColor(" in color
     show = body("  void ShowCloseConfirmation() {")
     assert "&ZanPeekRootView::LapseConfirmation" in show and "confirm_generation_" in show, "the lapse knows its page"
     lapse = body("  void LapseConfirmation(uint64_t generation) {")
@@ -142,6 +161,14 @@ def main() -> int:
     esc = body("void ZanPeekWidget::OnEscape() {")
     assert "!root_view_->IsConfirmingClose()" in esc and "IsFocusedElementEditable()" in esc
 
+    for fn in ("PromoteFromButton", "RunFileChooser", "EnumerateDirectory", "RequestMediaAccessPermission"):
+        entry = body("void ZanPeekWidget::" + fn + "(")
+        guard = entry.split("PromoteTo")[0]
+        assert "beforeunload_pending_" in guard and "return;" in guard, fn + " must not hand off a pending page"
+        if fn in ("RunFileChooser", "EnumerateDirectory"):
+            assert "FileSelectionCanceled();" in guard
+        if fn == "RequestMediaAccessPermission":
+            assert "std::move(callback).Run(" in guard and "INVALID_STATE" in guard
     print("peek_layout_contract_test: PASS")
     return 0
 
