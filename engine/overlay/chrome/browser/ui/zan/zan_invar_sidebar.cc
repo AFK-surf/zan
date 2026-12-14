@@ -5683,7 +5683,7 @@ base::DictValue ZanInvarSidebar::BuildSnapshot() const {
                       snapshot_model->GetWebContentsAt(bidx)) {
                 bound_tab_id = sessions::SessionTabHelper::IdForTab(bwc).id();
                 bound_active = (bidx == snapshot_active_index);
-                bound_loading = bwc->IsLoading();
+                bound_loading = bwc->ShouldShowLoadingUI();
                 bound_audible = bwc->IsCurrentlyAudible();
                 bound_muted = bwc->IsAudioMuted();
                 bound_discarded = IsTabDiscarded(bwc);
@@ -5804,7 +5804,7 @@ base::DictValue ZanInvarSidebar::BuildSnapshot() const {
         if (split_id.has_value()) {
           entry.Set("splitId", split_id->ToString());
         }
-        entry.Set("loading", wc->IsLoading());
+        entry.Set("loading", wc->ShouldShowLoadingUI());
         const auto prof_placements_it =
             tab_placements_by_profile_.find(active_profile_id);
         if (prof_placements_it != tab_placements_by_profile_.end()) {

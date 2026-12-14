@@ -4,7 +4,9 @@
 from cpp_host_harness import ZAN_DIR, compile_and_run
 
 SIDEBAR = ZAN_DIR / "zan_invar_sidebar.cc"
+PEEK = ZAN_DIR / "zan_peek_widget.cc"
 SOURCE = SIDEBAR.read_text(encoding="utf-8")
+PEEK_SOURCE = PEEK.read_text(encoding="utf-8")
 
 # Verify OnSplitTabChanged triggers PushSnapshot() immediately.
 on_split_start = SOURCE.index("void ZanInvarSidebar::OnSplitTabChanged(")
@@ -12,6 +14,38 @@ on_split_end = SOURCE.index("}", on_split_start) + 1
 on_split_body = SOURCE[on_split_start:on_split_end]
 assert "PushSnapshot();" in on_split_body, (
     "OnSplitTabChanged must call PushSnapshot() so split changes update the sidebar immediately"
+)
+
+# Verify OnTabChangedAt schedules a snapshot so ShouldShowLoadingUI() transitions
+# (true -> false) always clear the sidebar spinner promptly.
+on_tab_changed_start = SOURCE.index("void ZanInvarSidebar::OnTabChangedAt(")
+on_tab_changed_end = SOURCE.index("\n}", on_tab_changed_start) + 2
+on_tab_changed_body = SOURCE[on_tab_changed_start:on_tab_changed_end]
+assert "ScheduleCoalescedSnapshot();" in on_tab_changed_body, (
+    "OnTabChangedAt must call ScheduleCoalescedSnapshot() so loading-UI transitions flush to the sidebar"
+)
+
+# Verify bound Essential/Favorite tiles and Peek state serialize ShouldShowLoadingUI(),
+# never raw WebContents::IsLoading() (which stays true for hanging subframes/beacons).
+assert "bound_loading = bwc->ShouldShowLoadingUI();" in SOURCE, (
+    "bound Essential loading state must use bwc->ShouldShowLoadingUI()"
+)
+assert "->IsLoading()" not in SOURCE, (
+    "zan_invar_sidebar.cc must not read raw WebContents::IsLoading() for UI spinner state"
+)
+peek_serialize_start = PEEK_SOURCE.index("base::DictValue ZanPeekWidget::SerializeState()")
+peek_serialize_end = PEEK_SOURCE.index("\n}", peek_serialize_start) + 2
+peek_serialize_body = PEEK_SOURCE[peek_serialize_start:peek_serialize_end]
+assert "contents_->ShouldShowLoadingUI()" in peek_serialize_body, (
+    "ZanPeekWidget::SerializeState must use contents_->ShouldShowLoadingUI()"
+)
+assert "->IsLoading()" not in PEEK_SOURCE, (
+    "zan_peek_widget.cc must not read raw WebContents::IsLoading() for UI spinner state"
+)
+peek_loading_start = PEEK_SOURCE.index("void ZanPeekWidget::LoadingStateChanged(")
+peek_loading_end = PEEK_SOURCE.index("\n}", peek_loading_start) + 2
+assert "NotifyStateChanged();" in PEEK_SOURCE[peek_loading_start:peek_loading_end], (
+    "ZanPeekWidget::LoadingStateChanged must notify so Peek loading-UI transitions flush"
 )
 
 # Extract the production per-tab serialization loop from PushSnapshot().
@@ -103,10 +137,12 @@ struct WebContents {
   std::string title;
   GURL url;
   bool loading = false;
+  bool show_loading_ui = false;
   NavController nav;
   const std::string& GetTitle() const { return title; }
   const GURL& GetVisibleURL() const { return url; }
   bool IsLoading() const { return loading; }
+  bool ShouldShowLoadingUI() const { return show_loading_ui; }
   NavController& GetController() { return nav; }
 };
 }  // namespace content
@@ -168,10 +204,10 @@ struct Placement {
 
 int main() {
   TabStripModel model_obj;
-  model_obj.rows.push_back({{100, "Plain", {"https://plain.example"}, false, {}}, false, std::nullopt});
-  model_obj.rows.push_back({{101, "Left A", {"https://a1.example"}, false, {}}, false, split_tabs::SplitTabId("00112233445566778899AABBCCDDEEFF")});
-  model_obj.rows.push_back({{102, "Right A", {"https://a2.example"}, false, {}}, false, split_tabs::SplitTabId("00112233445566778899AABBCCDDEEFF")});
-  model_obj.rows.push_back({{103, "Left B", {"https://b1.example"}, false, {}}, false, split_tabs::SplitTabId("FFEEDDCCBBAA99887766554433221100")});
+  model_obj.rows.push_back({{100, "Plain", {"https://plain.example"}, false, false, {}}, false, std::nullopt});
+  model_obj.rows.push_back({{101, "Left A", {"https://a1.example"}, true, false, {}}, false, split_tabs::SplitTabId("00112233445566778899AABBCCDDEEFF")});
+  model_obj.rows.push_back({{102, "Right A", {"https://a2.example"}, true, true, {}}, false, split_tabs::SplitTabId("00112233445566778899AABBCCDDEEFF")});
+  model_obj.rows.push_back({{103, "Left B", {"https://b1.example"}, false, false, {}}, false, split_tabs::SplitTabId("FFEEDDCCBBAA99887766554433221100")});
   model_obj.active = 1;
 
   TabStripModel* model = &model_obj;
@@ -203,21 +239,27 @@ int main() {
   (void)active_pwa_state;
   (void)active_pwa_name;
 
-  // Non-split tab: inSplit=false and splitId omitted.
+  // Non-split tab: inSplit=false, splitId omitted, loading=false.
   assert(tabs.items[0].FindInt("id") == 100);
   assert(tabs.items[0].FindBool("inSplit") == false);
   assert(tabs.items[0].FindString("splitId") == nullptr);
+  assert(tabs.items[0].FindBool("loading") == false);
 
   // Split group A pair: both inSplit=true and identical non-empty splitId.
+  // Tab 101 has IsLoading()==true but ShouldShowLoadingUI()==false (hanging subframe/beacon):
+  // serialized loading MUST be false so the sidebar spinner does not keep Metal awake.
   assert(tabs.items[1].FindInt("id") == 101);
   assert(tabs.items[1].FindBool("inSplit") == true);
   assert(tabs.items[1].FindString("splitId") != nullptr);
   assert(*tabs.items[1].FindString("splitId") == "00112233445566778899AABBCCDDEEFF");
+  assert(tabs.items[1].FindBool("loading") == false);
 
+  // Tab 102 has ShouldShowLoadingUI()==true: serialized loading MUST be true.
   assert(tabs.items[2].FindInt("id") == 102);
   assert(tabs.items[2].FindBool("inSplit") == true);
   assert(tabs.items[2].FindString("splitId") != nullptr);
   assert(*tabs.items[2].FindString("splitId") == *tabs.items[1].FindString("splitId"));
+  assert(tabs.items[2].FindBool("loading") == true);
 
   // Split group B: distinct splitId.
   assert(tabs.items[3].FindInt("id") == 103);

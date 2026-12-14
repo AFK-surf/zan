@@ -2068,7 +2068,7 @@ base::DictValue ZanPeekWidget::SerializeState() {
   dict.Set("url", open ? contents_->GetVisibleURL().spec() : std::string());
   dict.Set("title", open ? base::UTF16ToUTF8(contents_->GetTitle())
                          : std::string());
-  dict.Set("loading", open && contents_->IsLoading());
+  dict.Set("loading", open && contents_->ShouldShowLoadingUI());
   return dict;
 }
 

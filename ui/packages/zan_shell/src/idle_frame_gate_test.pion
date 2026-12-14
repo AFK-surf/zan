@@ -1,0 +1,97 @@
+// Deterministic offline 7-tab idle & spinner-teardown frame quiescence gate:
+// Replays the real Zan 0.5.0 7-tab benchmark snapshot (example.com, Wikipedia,
+// MDN, Hacker News, GitHub, Apple, Tailwind CSS) at 240x840 in light & dark:
+// 1. All 7 tabs with loading=false must request strictly 0/60 unwanted frames
+//    (!wanted_after().is_finite(), frames_paced() == 0.0, cycles().is_empty())
+//    and pass lg::assert_apple_ui + contrast_faults == 0.
+// 2. Enabling loading=true on an active/background tab mounts the paced spinner
+//    cycle; clearing loading back to false must immediately return to 0/60
+//    unwanted frames with zero leaked cycle readers.
+// 3. Hovering long-title overflowing rows (GitHub, Tailwind CSS) must settle
+//    cleanly back to 0 Hz with zero contrast faults.
+
+import "lg"
+import "ui"
+import "view"
+
+fn ifg_7tab_snapshot(dark : Bool, bg_loading : Bool, active_loading : Bool) -> String {
+  "{\"windowId\":\"927427800\",\"activeProfileId\":\"Default\",\"activeSpaceId\":\"\",\"activeTabId\":927427808,\"activeUrl\":\"https://tailwindcss.com/\",\"activeBoostHost\":\"tailwindcss.com\",\"activeSecurityLevel\":\"secure\",\"activeSitePermissions\":[{\"inUse\":true,\"key\":\"notifications\",\"state\":\"ask\"}],\"activePwaState\":\"none\",\"activePwaName\":\"\",\"canGoBack\":false,\"canGoForward\":false,\"darkMode\":\{dark},\"faviconScope\":\"p:Default\",\"leadingInset\":74,\"topInset\":0,\"sidebarExpandOnHover\":true,\"sidebarMode\":\"arc\",\"sidebarPresentation\":\"pinned\",\"sidebarSide\":\"left\",\"sidebarWidth\":240,\"splitActive\":false,\"topToolbarPreferredVisible\":false,\"topToolbarRequiresOwnWindow\":false,\"topToolbarVisible\":false,\"profiles\":[{\"active\":true,\"id\":\"Default\",\"name\":\"Your Zan\"}],\"spaces\":[],\"favorites\":[],\"folders\":[],\"archivedTabs\":[],\"archivedTotalCount\":0,\"extensions\":[],\"boosts\":[],\"boostZapActive\":false,\"downloads\":{\"activeCount\":0,\"aggregatePercent\":-1,\"items\":[]},\"tabs\":[" +
+  "{\"id\":927427802,\"title\":\"Example Domain\",\"url\":\"https://example.com/\",\"pinned\":false,\"loading\":false,\"audible\":false,\"muted\":false,\"discarded\":false,\"inSplit\":false}," +
+  "{\"id\":927427803,\"title\":\"Web browser - Wikipedia\",\"url\":\"https://en.wikipedia.org/wiki/Web_browser\",\"pinned\":false,\"loading\":false,\"audible\":false,\"muted\":false,\"discarded\":false,\"inSplit\":false}," +
+  "{\"id\":927427804,\"title\":\"MDN Web Docs\",\"url\":\"https://developer.mozilla.org/en-US/\",\"pinned\":false,\"loading\":false,\"audible\":false,\"muted\":false,\"discarded\":false,\"inSplit\":false}," +
+  "{\"id\":927427805,\"title\":\"Hacker News\",\"url\":\"https://news.ycombinator.com/\",\"pinned\":false,\"loading\":false,\"audible\":false,\"muted\":false,\"discarded\":false,\"inSplit\":false}," +
+  "{\"id\":927427806,\"title\":\"GitHub - AFK-surf/zan: Zan — Arc-inspired browser built on a prebuilt Chromium (//chrome) engine + independent UI shell · GitHub\",\"url\":\"https://github.com/AFK-surf/zan\",\"pinned\":false,\"loading\":\{bg_loading},\"audible\":false,\"muted\":false,\"discarded\":false,\"inSplit\":false}," +
+  "{\"id\":927427807,\"title\":\"Apple\",\"url\":\"https://www.apple.com/\",\"pinned\":false,\"loading\":false,\"audible\":false,\"muted\":false,\"discarded\":false,\"inSplit\":false}," +
+  "{\"id\":927427808,\"title\":\"Tailwind CSS - Rapidly build modern websites without ever leaving your HTML.\",\"url\":\"https://tailwindcss.com/\",\"pinned\":false,\"loading\":\{active_loading},\"audible\":false,\"muted\":false,\"discarded\":false,\"inSplit\":false}" +
+  "]}"
+}
+
+fn ifg_assert_strict_zero_hz(t : ui::Tester, label : String) -> Unit {
+  let mut unwanted = 0
+  for _ in 0..<60 {
+    if t.wanted_after().is_finite() || t.frames_paced() > 0.0 || !t.cycles().is_empty() {
+      unwanted += 1
+      t.frame(ms=16.6667)
+    }
+  }
+  let cyc = t.cycles().join(",")
+  debug_assert(
+    unwanted == 0 && !t.wanted_after().is_finite() && t.frames_paced() == 0.0 && t.cycles().is_empty(),
+    "\{label}: expected 0/60 unwanted idle frames, got unwanted=\{unwanted} wanted_after=\{t.wanted_after()} paced=\{t.frames_paced()} why=\{t.wanted_why()} cycles=\{cyc}",
+  )
+}
+
+test "7-tab idle sidebar settles to strict 0 Hz, tears down loading spinners without leaked cycles, and passes Apple UI contrast gates" {
+  with_zan_test_globals(fn() {
+    for dark in [false, true] {
+      let tone = if dark { "dark" } else { "light" }
+      let st = SidebarStore::new(9801, fn(_, _) { () }, fn(_, _, _, _) { () })
+      st.apply_snapshot(parse_snapshot_json(ifg_7tab_snapshot(dark, false, false)))
+      let t = ui::Tester::tree(fn(root : view::View) -> Unit { build_sidebar_view(root, st) }, w=240.0, h=840.0, theme=lg::ui_theme)
+      // Settle initial mount and any one-shot icon-await timers.
+      t.run_for(3000.0)
+      ifg_assert_strict_zero_hz(t, "7tab-idle-\{tone}")
+      lg::assert_apple_ui(t, label="7tab-idle-\{tone}")
+      let idle_cf = t.contrast_faults()
+      debug_assert(idle_cf.length() == 0, "7tab-idle-\{tone} contrast_faults: " + idle_cf.join(" | "))
+
+      // Spinner active on background GitHub + active Tailwind tabs: cycle runs and paces.
+      st.apply_snapshot(parse_snapshot_json(ifg_7tab_snapshot(dark, true, true)))
+      t.draw()
+      let mut saw_cycle = !t.cycles().is_empty() || t.wanted_after().is_finite()
+      let mut saw_paced = t.frames_paced() > 0.0
+      for _ in 0..<10 {
+        t.frame(ms=16.6667)
+        if !t.cycles().is_empty() || t.wanted_after().is_finite() {
+          saw_cycle = true
+        }
+        if t.frames_paced() > 0.0 {
+          saw_paced = true
+        }
+      }
+      debug_assert(saw_cycle && saw_paced, "7tab-loading-\{tone}: expected active paced spinner cycle (saw_cycle=\{saw_cycle}, saw_paced=\{saw_paced}, paced=\{t.frames_paced()}, why=\{t.wanted_why()})")
+
+      // Clear loading back to false (as ShouldShowLoadingUI() does when main load finishes):
+      // spinner must unmount immediately with 0/60 unwanted frames and 0 leaked cycle readers.
+      st.apply_snapshot(parse_snapshot_json(ifg_7tab_snapshot(dark, false, false)))
+      t.draw()
+      ifg_assert_strict_zero_hz(t, "7tab-after-loading-\{tone}")
+
+      // Hover overflowing long-title rows (GitHub and Tailwind CSS), then leave; must settle to 0 Hz.
+      let gh_label = "GitHub - AFK-surf/zan: Zan — Arc-inspired browser built on a prebuilt Chromium (//chrome) engine + independent UI shell · GitHub"
+      let tw_label = "Tailwind CSS - Rapidly build modern websites without ever leaving your HTML."
+      for row_label in [gh_label, tw_label] {
+        let (rx, ry, rw, rh) = t.get(view::Role::Button, label=row_label).rect
+        t.move_to(rx + rw / 2.0, ry + rh / 2.0)
+        t.run_for(500.0)
+        ifg_assert_strict_zero_hz(t, "7tab-hover-\{tone}")
+        let hover_cf = t.contrast_faults()
+        debug_assert(hover_cf.length() == 0, "7tab-hover-\{tone} contrast_faults: " + hover_cf.join(" | "))
+      }
+      t.move_to(239.0, 839.0)
+      t.run_for(500.0)
+      ifg_assert_strict_zero_hz(t, "7tab-hover-exit-\{tone}")
+      t.dispose()
+    }
+  })
+}
