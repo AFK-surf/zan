@@ -505,6 +505,9 @@ pub enum ShellIntent {
   PairSplitTabs(String, String, String)
   ///| A Split View half dropped on its partner: the pair trades sides (the half's tab id).
   SwapSplitTab(String)
+  ///| A sidebar tab drag crossed outside the sidebar bounds (host-driven native split drop target / tear-off):
+  ///| (tab id, phase: "move" | "drop" | "cancel"). Only emitted when `external_tab_drag` is enabled.
+  TabDragExternal(String, String)
   ///| The docked sidebar's width dragged at its edge (0 = back to the default); `commit` on release.
   SetSidebarWidth(Double, Bool)
   NewTab

@@ -495,6 +495,77 @@ void UnregisterFrameColorChangedCallback(const BrowserWindowInterface* browser,
   }
 }
 
+namespace {
+
+using SplitDropTargetEntry = std::pair<uint64_t, SplitDropTargetCallback>;
+
+std::map<const BrowserWindowInterface*, std::vector<SplitDropTargetEntry>>&
+SplitDropTargetHandlers() {
+  static base::NoDestructor<std::map<const BrowserWindowInterface*,
+                                     std::vector<SplitDropTargetEntry>>>
+      handlers;
+  return *handlers;
+}
+
+uint64_t g_next_split_drop_target_token = 1;
+
+}  // namespace
+
+uint64_t RegisterSplitDropTargetHandler(const BrowserWindowInterface* browser,
+                                        SplitDropTargetCallback callback) {
+  if (!browser || !callback) {
+    return 0;
+  }
+  const uint64_t token = g_next_split_drop_target_token++;
+  SplitDropTargetHandlers()[browser].emplace_back(token, std::move(callback));
+  return token;
+}
+
+void UnregisterSplitDropTargetHandler(const BrowserWindowInterface* browser,
+                                      uint64_t token) {
+  if (!browser || token == 0) {
+    return;
+  }
+  auto& handlers = SplitDropTargetHandlers();
+  auto it = handlers.find(browser);
+  if (it == handlers.end()) {
+    return;
+  }
+  auto& vec = it->second;
+  vec.erase(std::remove_if(vec.begin(), vec.end(),
+                           [token](const SplitDropTargetEntry& e) {
+                             return e.first == token;
+                           }),
+            vec.end());
+  if (vec.empty()) {
+    handlers.erase(it);
+  }
+}
+
+void UpdateMultiContentsDropTarget(const BrowserWindowInterface* browser,
+                                   std::optional<SplitDropTargetSide> side,
+                                   bool suppress_animation) {
+  if (!browser) {
+    return;
+  }
+  auto& handlers = SplitDropTargetHandlers();
+  auto it = handlers.find(browser);
+  if (it == handlers.end()) {
+    return;
+  }
+  // Snapshot before invoking so handlers can safely unregister during callback.
+  std::vector<SplitDropTargetCallback> snapshot;
+  snapshot.reserve(it->second.size());
+  for (const auto& entry : it->second) {
+    snapshot.push_back(entry.second);
+  }
+  for (const auto& cb : snapshot) {
+    if (cb) {
+      cb.Run(side, suppress_animation);
+    }
+  }
+}
+
 void MarkAsEmptyPlaceholderTab(content::WebContents* contents) {
   if (!contents) {
     return;

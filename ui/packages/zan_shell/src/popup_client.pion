@@ -40,21 +40,23 @@ fn PopupClient::new() -> PopupClient {
     presented:signals::signal(false), surface:signals::signal(None), sent_bounds:signals::ref_new(None)}
 }
 
-///| What the host says it can do: (popups over the page, popupV1; whole tab batches, tabBatchV1).
-fn sj_host_caps(j : SnapJson) -> (Bool, Bool, Bool) {
-  if !sj_eat(j, 123) { sj_skip_value(j, 0); return (false, false, false) }
+///| What the host says it can do: (popupV1, tabBatchV1, tabBatchV2, webviewSplitDragV1).
+fn sj_host_caps(j : SnapJson) -> (Bool, Bool, Bool, Bool) {
+  if !sj_eat(j, 123) { sj_skip_value(j, 0); return (false, false, false, false) }
   let mut first = true
   let mut popup = false
   let mut batch = false
   let mut batch2 = false
+  let mut webview_split_drag = false
   while sj_next_key(j, first) {
     first = false
     if sj_key_eq(j, "popupV1") { popup = sj_read_bool(j, false) }
     else if sj_key_eq(j, "tabBatchV1") { batch = sj_read_bool(j, false) }
     else if sj_key_eq(j, "tabBatchV2") { batch2 = sj_read_bool(j, false) }
+    else if sj_key_eq(j, "webviewSplitDragV1") { webview_split_drag = sj_read_bool(j, false) }
     else { sj_skip_value(j, 0) }
   }
-  (popup, batch, batch2)
+  (popup, batch, batch2, webview_split_drag)
 }
 
 fn popup_id(epoch : Int) -> String { "sidebar-" + epoch.to_string() }

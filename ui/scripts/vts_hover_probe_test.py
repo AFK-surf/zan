@@ -797,9 +797,6 @@ struct ZanOverlayWidget {
     return g->reclaims-- > 0;
   }
 };
-struct ZanDragOverlayWidget {
-  static bool ReclaimOneHidden() { return false; }
-};
 struct ZanToastWidget {
   static bool ReclaimOneToast() { return false; }
 };

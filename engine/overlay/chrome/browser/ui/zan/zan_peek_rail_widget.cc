@@ -12,7 +12,6 @@
 #include "base/no_destructor.h"
 #include "base/task/sequenced_task_runner.h"
 #include "build/build_config.h"
-#include "chrome/browser/ui/zan/zan_drag_overlay_widget.h"
 #include "chrome/browser/ui/zan/zan_invar_abi.h"
 #include "chrome/browser/ui/zan/zan_invar_loader.h"
 #include "chrome/browser/ui/zan/zan_invar_sidebar.h"
@@ -126,8 +125,7 @@ bool ZanPeekRailWidget::Attach() {
   surface_id_ = loader->attach()(kKind, kind_len, /*clear_bg=*/1, &vtable,
                                  host_ctx);
   while (surface_id_ <= 0 &&
-         (ZanOverlayWidget::ReclaimOneHiddenOverlay() ||
-          ZanDragOverlayWidget::ReclaimOneHidden())) {
+         ZanOverlayWidget::ReclaimOneHiddenOverlay()) {
     surface_id_ = loader->attach()(kKind, kind_len, /*clear_bg=*/1, &vtable,
                                    host_ctx);
   }

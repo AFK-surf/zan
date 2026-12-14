@@ -108,6 +108,23 @@ uint64_t RegisterFrameColorChangedCallback(const BrowserWindowInterface* browser
 void UnregisterFrameColorChangedCallback(const BrowserWindowInterface* browser,
                                          uint64_t token);
 
+// Native MultiContentsView::drop_target_view_ driver for Zen-parity sidebar
+// drag-to-split preview (replaces ZanDragOverlayWidget).
+enum class SplitDropTargetSide {
+  kLeft,
+  kRight,
+};
+using SplitDropTargetCallback = base::RepeatingCallback<void(
+    std::optional<SplitDropTargetSide> side,
+    bool suppress_animation)>;
+uint64_t RegisterSplitDropTargetHandler(const BrowserWindowInterface* browser,
+                                        SplitDropTargetCallback callback);
+void UnregisterSplitDropTargetHandler(const BrowserWindowInterface* browser,
+                                      uint64_t token);
+void UpdateMultiContentsDropTarget(const BrowserWindowInterface* browser,
+                                   std::optional<SplitDropTargetSide> side,
+                                   bool suppress_animation = false);
+
 // Single source of truth for the on-demand invisible empty-window placeholder
 // tab (`ZanEmptyTabMarker` attached via `SupportsUserData` before insertion).
 void MarkAsEmptyPlaceholderTab(content::WebContents* contents);

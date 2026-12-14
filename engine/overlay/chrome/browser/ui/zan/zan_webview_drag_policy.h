@@ -10,12 +10,13 @@
 namespace zan {
 
 // Pure, Chromium-free hit-testing, hysteresis, and drop-action planning for
-// dragging a sidebar tab over the WebView (Split View), another Zan window,
+// dragging a sidebar tab over the WebView's outer 25% edges (Zen-parity Split
+// View via native MultiContentsView::drop_target_view_), another Zan window,
 // or outside the window (Tab Tear-off into a new window).
 
-inline constexpr double kWebViewSplitCenterHysteresisDip = 18.0;
+inline constexpr double kWebViewSplitEdgeRatio = 0.25;
+inline constexpr double kWebViewSplitEdgeHysteresisDip = 18.0;
 inline constexpr double kTabTearOffMarginDip = 28.0;
-inline constexpr int kDragOverlayHideDelayMs = 180;
 
 enum class WebViewDragZone {
   kSidebar,
@@ -81,7 +82,7 @@ struct WebViewDragZoneInput {
   bool can_split_with_active = false;
   bool can_detach_to_new_window = false;
   std::vector<WebViewDragOtherWindow> other_windows;
-  double center_hysteresis_dip = kWebViewSplitCenterHysteresisDip;
+  double edge_hysteresis_dip = kWebViewSplitEdgeHysteresisDip;
   double tear_off_margin_dip = kTabTearOffMarginDip;
 };
 
@@ -102,23 +103,31 @@ inline WebViewDragZoneResult PlanWebViewDragZone(const WebViewDragZoneInput& in)
     return out;
   }
   if (in.webview_screen.Contains(in.cursor_screen)) {
-    if (!in.can_split_with_active) {
-      out.zone = WebViewDragZone::kWebViewBlocked;
+    const double left_edge =
+        in.webview_screen.x + in.webview_screen.w * kWebViewSplitEdgeRatio;
+    const double right_edge =
+        in.webview_screen.x + in.webview_screen.w * (1.0 - kWebViewSplitEdgeRatio);
+    // Clamp hysteresis so left (<=0.40*w) and right (>=0.60*w) bands never overlap.
+    const double hyst = std::min(std::max(0.0, in.edge_hysteresis_dip),
+                                 in.webview_screen.w * 0.15);
+    const bool in_left =
+        in.cursor_screen.x < left_edge ||
+        (in.prev_zone == WebViewDragZone::kWebViewLeft &&
+         in.cursor_screen.x < left_edge + hyst);
+    const bool in_right =
+        in.cursor_screen.x > right_edge ||
+        (in.prev_zone == WebViewDragZone::kWebViewRight &&
+         in.cursor_screen.x > right_edge - hyst);
+    if (in_left || in_right) {
+      if (!in.can_split_with_active) {
+        out.zone = WebViewDragZone::kWebViewBlocked;
+        return out;
+      }
+      out.zone = in_left ? WebViewDragZone::kWebViewLeft
+                         : WebViewDragZone::kWebViewRight;
       return out;
     }
-    const double mid_x = in.webview_screen.x + in.webview_screen.w * 0.5;
-    const double hyst = std::min(std::max(0.0, in.center_hysteresis_dip),
-                                 in.webview_screen.w * 0.45);
-    if (in.prev_zone == WebViewDragZone::kWebViewLeft &&
-        in.cursor_screen.x < mid_x + hyst) {
-      out.zone = WebViewDragZone::kWebViewLeft;
-    } else if (in.prev_zone == WebViewDragZone::kWebViewRight &&
-               in.cursor_screen.x > mid_x - hyst) {
-      out.zone = WebViewDragZone::kWebViewRight;
-    } else {
-      out.zone = (in.cursor_screen.x < mid_x) ? WebViewDragZone::kWebViewLeft
-                                              : WebViewDragZone::kWebViewRight;
-    }
+    out.zone = WebViewDragZone::kCancel;
     return out;
   }
   if (in.browser_client_screen.Contains(in.cursor_screen)) {
@@ -185,8 +194,9 @@ inline WebViewDragDropAction PlanWebViewDragDropAction(
   return action;
 }
 
-inline bool ShouldShowDragOverlay(WebViewDragZone zone, bool active) {
-  return active && zone != WebViewDragZone::kSidebar;
+inline bool ShouldShowNativeDropTarget(WebViewDragZone zone, bool active) {
+  return active && (zone == WebViewDragZone::kWebViewLeft ||
+                    zone == WebViewDragZone::kWebViewRight);
 }
 
 }  // namespace zan

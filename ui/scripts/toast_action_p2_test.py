@@ -270,9 +270,6 @@ struct ZanInvarLoader {{
 struct ZanOverlayWidget {{
   static bool ReclaimOneHiddenOverlay() {{ return false; }}
 }};
-struct ZanDragOverlayWidget {{
-  static bool ReclaimOneHidden() {{ return false; }}
-}};
 static bool AttachInvarNativeViewPlatform(void*, void*, bool, uint64_t) {{ return true; }}
 static void SyncInvarNativeViewBoundsPlatform(void*, void*) {{}}
 

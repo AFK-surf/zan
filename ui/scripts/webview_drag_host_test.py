@@ -1,30 +1,28 @@
 #!/usr/bin/env python3
-"""Host wiring & passive drag-overlay invariant tests for WebView Split Drag PR-1.
+"""Host wiring & native MultiContentsView drop-target tests for Zen-parity WebView Split Drag.
 
 Verifies:
-  1. Static non-activating, click-through, PostTask async, symmetric reclaim,
-     warm-cap, StackAtTop, no-ReclaimOneToast, no-screenX/Y, and entry.pion
-     safe-placeholder invariants across zan_drag_overlay_widget.{h,cc},
-     zan_invar_sidebar.{h,cc}, zan_shell_view.{h,cc}, zan_overlay_widget.cc,
-     zan_context_menu_widget.cc, zan_toast_widget.cc, zan_peek_rail_widget.cc,
-     entry.pion, and BUILD.gn.
-  2. Compiles and runs the REAL extracted HandleTabDragUpdate, PostTask helpers,
-     CancelActiveTabDrag, OnDragOverlayExternalHide, SetDragOverlay, and
-     HandleOverlayInvokeJson from zan_invar_sidebar.cc under -Wall -Wextra
-     -Werror -Wunsafe-buffer-usage (and ASan/UBSan on macOS/Linux).
-Evidence tier: Mock host (production sidebar methods; no Chromium).
+  1. Static invariants: ZanDragOverlayWidget is completely deleted with zero
+     remaining references across zan/* and entry.pion; 0004-sidebar-and-frame.patch
+     wires MultiContentsView::drop_target_view_ with Zen-parity styling (0 text,
+     0 icon, 150ms ease-out, kZanInsetCornerRadius, 2px Space-accent border);
+     ZanInvarSidebar advertises webviewSplitDragV1 and drives
+     UpdateMultiContentsDropTarget asynchronously via PostTask.
+  2. Compiles and runs the REAL extracted PostSplitDropTargetUpdate,
+     ApplyPostedSplitDropTargetUpdate, CancelActiveTabDrag,
+     HandleOverlayInvokeJson, and HandleTabDragUpdate from zan_invar_sidebar.cc
+     under -Wall -Wextra -Werror -Wunsafe-buffer-usage (and ASan/UBSan).
+Evidence tier: Mock host (production sidebar methods + patch source checks; no Chromium).
 """
 
 from __future__ import annotations
 
-import re
 import sys
 
 from cpp_host_harness import REPO_ROOT, ZAN_DIR, compile_and_run, extract_braced
 
 BUILD_GN = (ZAN_DIR / "BUILD.gn").read_text(encoding="utf-8")
-DRAG_OVERLAY_H = (ZAN_DIR / "zan_drag_overlay_widget.h").read_text(encoding="utf-8")
-DRAG_OVERLAY_CC = (ZAN_DIR / "zan_drag_overlay_widget.cc").read_text(encoding="utf-8")
+SIDEBAR_H = (ZAN_DIR / "zan_invar_sidebar.h").read_text(encoding="utf-8")
 SIDEBAR_CC = (ZAN_DIR / "zan_invar_sidebar.cc").read_text(encoding="utf-8")
 SHELL_VIEW_H = (ZAN_DIR / "zan_shell_view.h").read_text(encoding="utf-8")
 SHELL_VIEW_CC = (ZAN_DIR / "zan_shell_view.cc").read_text(encoding="utf-8")
@@ -32,6 +30,10 @@ OVERLAY_CC = (ZAN_DIR / "zan_overlay_widget.cc").read_text(encoding="utf-8")
 MENU_CC = (ZAN_DIR / "zan_context_menu_widget.cc").read_text(encoding="utf-8")
 TOAST_CC = (ZAN_DIR / "zan_toast_widget.cc").read_text(encoding="utf-8")
 PEEK_RAIL_CC = (ZAN_DIR / "zan_peek_rail_widget.cc").read_text(encoding="utf-8")
+HOOKS_H = (ZAN_DIR / "zan_hooks.h").read_text(encoding="utf-8")
+HOOKS_CC = (ZAN_DIR / "zan_hooks.cc").read_text(encoding="utf-8")
+PATCH_0004 = (REPO_ROOT / "engine/patches/0004-sidebar-and-frame.patch").read_text(encoding="utf-8")
+MANIFEST_JSON = (REPO_ROOT / "engine/patches/manifest.json").read_text(encoding="utf-8")
 ENTRY_PION = (REPO_ROOT / "ui/packages/zan_shell/src/entry.pion").read_text(encoding="utf-8")
 
 
@@ -41,109 +43,123 @@ def assert_true(cond: bool, msg: str) -> None:
 
 
 def check_static_invariants() -> None:
-    for name in (
-        '"zan_drag_overlay_widget.cc"',
-        '"zan_drag_overlay_widget.h"',
-        '"zan_webview_drag_policy.h"',
-    ):
-        assert_true(name in BUILD_GN, f"BUILD.gn missing {name}")
-
-    # Passive, click-through, non-activating, StackAtTop, warm-cap, no-toast-reclaim.
-    for tok in (
-        "views::Widget::InitParams::TYPE_POPUP",
-        "views::Widget::InitParams::WindowOpacity::kTranslucent",
-        "views::Widget::InitParams::Activatable::kNo",
-        "params.accept_events = false;",
-        "views::Widget::InitParams::ShadowType::kNone",
-        "params.dont_show_in_taskbar = true;",
-        "WS_EX_TRANSPARENT | WS_EX_NOACTIVATE",
-        "::EnableWindow(child, FALSE);",
-        'constexpr char kKind[] = "drag_overlay";',
-        'root.Set("dragOverlayOnly", true);',
-        "widget_->ShowInactive();",
-        "widget_->StackAtTop();",
-        "kMaxWarmHiddenDragOverlays = 2",
-        "attach_failed_seq_",
-        "ZanWinVsyncPump::Get()->RegisterSurface(",
-        "ZanWinVsyncPump::Get()->UnregisterSurface(",
-        "ZanWinVsyncPump::Get()->Kick(",
-        "ZanContextMenuWidget::ReclaimOneWarmMenu()",
-        "ZanOverlayWidget::ReclaimOneHiddenOverlay()",
-        "ReclaimOneHidden()",
-        "loader->clear_visual()",
-        "DeleteSoon(",
-    ):
-        assert_true(tok in DRAG_OVERLAY_CC, f"zan_drag_overlay_widget.cc missing {tok!r}")
-
+    # 1. ZanDragOverlayWidget must be completely removed.
     assert_true(
-        "ReclaimOneToast" not in DRAG_OVERLAY_CC,
-        "ZanDragOverlayWidget must NEVER reclaim active toasts",
+        not (ZAN_DIR / "zan_drag_overlay_widget.h").exists()
+        and not (ZAN_DIR / "zan_drag_overlay_widget.cc").exists(),
+        "zan_drag_overlay_widget.{h,cc} must be deleted",
     )
-    assert_true(
-        re.search(r"\bActivate\s*\(", DRAG_OVERLAY_CC) is None
-        and re.search(r"\bActivate\s*\(", DRAG_OVERLAY_H) is None,
-        "ZanDragOverlayWidget must NEVER call Activate()",
-    )
-
-    # Symmetric ReclaimOneHidden() across all 5 surface-attaching widgets.
+    assert_true('"zan_webview_drag_policy.h"' in BUILD_GN, "BUILD.gn missing zan_webview_drag_policy.h")
     for fname, src in (
+        ("BUILD.gn", BUILD_GN),
+        ("zan_invar_sidebar.h", SIDEBAR_H),
         ("zan_invar_sidebar.cc", SIDEBAR_CC),
+        ("zan_shell_view.h", SHELL_VIEW_H),
+        ("zan_shell_view.cc", SHELL_VIEW_CC),
         ("zan_overlay_widget.cc", OVERLAY_CC),
         ("zan_context_menu_widget.cc", MENU_CC),
         ("zan_toast_widget.cc", TOAST_CC),
         ("zan_peek_rail_widget.cc", PEEK_RAIL_CC),
+        ("entry.pion", ENTRY_PION),
     ):
         assert_true(
-            "ZanDragOverlayWidget::ReclaimOneHidden()" in src,
-            f"{fname} missing symmetric ZanDragOverlayWidget::ReclaimOneHidden()",
+            "ZanDragOverlayWidget" not in src and "drag_overlay" not in src,
+            f"{fname} still contains obsolete ZanDragOverlayWidget / drag_overlay reference",
         )
 
-    # PR-1 must NOT advertise webviewSplitDragV1 yet, and entry.pion must safely handle drag_overlay.
+    # 2. Native MultiContentsView::drop_target_view_ patch & Zen styling invariants.
+    for tok in (
+        "chrome/browser/ui/views/frame/multi_contents_drop_target_view.cc",
+        "chrome/browser/ui/views/frame/multi_contents_drop_target_view.h",
+    ):
+        assert_true(tok in MANIFEST_JSON, f"manifest.json missing {tok}")
+        assert_true(tok in PATCH_0004, f"0004-sidebar-and-frame.patch missing {tok}")
+
+    for tok in (
+        "kZanAnimationDurationMs = 150",
+        "gfx::Tween::Type::FAST_OUT_SLOW_IN",
+        "icon_view_->SetVisible(false);",
+        "label_->SetVisible(false);",
+        "zan::ComputeSplitDropTargetColors(",
+        "zan::kZanInsetCornerRadius",
+        "views::CreateRoundedRectBackground(",
+        "views::CreateRoundedRectBorder(",
+        "SetZanFrameColor(",
+        "last_zan_frame_color_",
+        "zan_style_applied_",
+        "SetInteriorMargin(zan::IsShellEnabled() ? gfx::Insets()",
+        "drop_target_bounds.Inset(gfx::Insets::TLBR(zan_top_inset, pad, pad, 0));",
+        "drop_target_bounds.Inset(gfx::Insets::TLBR(zan_top_inset, 0, pad, pad));",
+        "!drop_target_view_->GetVisible()",
+        "zan::RegisterSplitDropTargetHandler(",
+        "zan::UnregisterSplitDropTargetHandler(",
+        "self->drop_target_view_->Hide(/*suppress_animation=*/true);",
+        "self->drop_target_view_->Show(",
+        "self->drop_target_view_->Hide(suppress_animation)",
+        "MultiContentsDropTargetView::DropSide::START",
+        "MultiContentsDropTargetView::DropSide::END",
+    ):
+        assert_true(tok in PATCH_0004, f"0004-sidebar-and-frame.patch missing {tok!r}")
+
+    # P1-3: Never globally bypass MultiContentsView::IsDragAndDropEnabled().
     assert_true(
-        'caps.Set("webviewSplitDragV1", true)' not in SIDEBAR_CC,
-        "PR-1 must not advertise webviewSplitDragV1 before PR-2 Pion UI lands",
+        "bool MultiContentsView::IsDragAndDropEnabled()" not in PATCH_0004,
+        "0004 must not modify MultiContentsView::IsDragAndDropEnabled()",
     )
+    # P3-1: Show() must not call animation_.Reset(0) on side switch.
     assert_true(
-        'if kind == "drag_overlay"' in ENTRY_PION,
-        "entry.pion must have safe placeholder branch for drag_overlay",
+        "+    if (side_.has_value() && *side_ != side)" not in PATCH_0004,
+        "MultiContentsDropTargetView::Show must not reset animation_ directly",
+    )
+    # P1-2: ShowProfile path must cancel active drag BEFORE group->ShowProfile.
+    show_prof_idx = SIDEBAR_CC.find("group->ShowProfile(loaded, url)")
+    assert_true(show_prof_idx > 0, "ShowProfile(loaded, url) not found")
+    pre_show_prof = SIDEBAR_CC[max(0, show_prof_idx - 300):show_prof_idx]
+    assert_true(
+        "self->CancelActiveTabDrag(/*immediate=*/true);" in pre_show_prof,
+        "ShowProfile path must call CancelActiveTabDrag(/*immediate=*/true) BEFORE group->ShowProfile",
     )
 
-    # HandleTabDragUpdate must be async-only (PostTask) and never accept screenX/screenY.
+    for tok in (
+        "enum class SplitDropTargetSide",
+        "RegisterSplitDropTargetHandler(",
+        "UnregisterSplitDropTargetHandler(",
+        "UpdateMultiContentsDropTarget(",
+    ):
+        assert_true(tok in HOOKS_H, f"zan_hooks.h missing {tok!r}")
+        if not tok.startswith("enum "):
+            assert_true(tok in HOOKS_CC, f"zan_hooks.cc missing {tok!r}")
+
+    # 3. Host advertises webviewSplitDragV1.
+    assert_true(
+        'caps.Set("webviewSplitDragV1", true);' in SIDEBAR_CC,
+        "ZanInvarSidebar must advertise webviewSplitDragV1",
+    )
+
+    # 4. HandleTabDragUpdate must be async-only (PostTask) and never accept screenX/screenY.
     handle_drag_body = extract_braced(SIDEBAR_CC, "void ZanInvarSidebar::HandleTabDragUpdate(")
     assert_true(
         "screenX" not in handle_drag_body and "screenY" not in handle_drag_body,
         "HandleTabDragUpdate must not accept screenX/screenY overrides",
     )
     assert_true(
-        "drag_overlay_->Update(" not in handle_drag_body
-        and "drag_overlay_->FinishAndHide(" not in handle_drag_body
-        and "drag_overlay_->HideImmediately(" not in handle_drag_body,
-        "HandleTabDragUpdate must never call drag_overlay_ synchronously inside Invar invoke stack",
+        "UpdateMultiContentsDropTarget(" not in handle_drag_body,
+        "HandleTabDragUpdate must never call UpdateMultiContentsDropTarget synchronously inside Invar invoke stack",
     )
     assert_true(
-        "PostDragOverlayUpdate(" in handle_drag_body
-        and "PostDragOverlayFinishAndHide(" in handle_drag_body,
-        "HandleTabDragUpdate must post drag_overlay_ updates asynchronously",
+        "PostSplitDropTargetUpdate(" in handle_drag_body,
+        "HandleTabDragUpdate must post native drop target updates asynchronously",
     )
     assert_true(
         "SequencedTaskRunner::GetCurrentDefault()->PostTask(" in SIDEBAR_CC,
-        "PostDragOverlay* must use SequencedTaskRunner::PostTask",
+        "PostSplitDropTargetUpdate must use SequencedTaskRunner::PostTask",
     )
 
-    # ZanShellView & ZanInvarSidebar lifecycle wiring.
-    assert_true("std::unique_ptr<ZanDragOverlayWidget> drag_overlay_;" in SHELL_VIEW_H,
-                "ZanShellView must own drag_overlay_")
-    assert_true("drag_overlay_ = std::make_unique<ZanDragOverlayWidget>();" in SHELL_VIEW_CC,
-                "ZanShellView must construct drag_overlay_")
-    assert_true("invar_sidebar_->SetDragOverlay(drag_overlay_.get());" in SHELL_VIEW_CC,
-                "ZanShellView must inject drag_overlay_ into invar_sidebar_")
-    assert_true("invar_sidebar_->SetDragOverlay(nullptr);" in SHELL_VIEW_CC,
-                "ZanShellView destructor must detach drag_overlay_")
-    assert_true("drag_overlay_->HideImmediately();" in SHELL_VIEW_CC,
-                "ZanShellView::RemovedFromWidget must hide drag_overlay_")
-    assert_true("invar_sidebar_->CancelActiveTabDrag(/*immediate=*/true);" in SHELL_VIEW_CC,
-                "ZanShellView::VisibilityChanged(!is_visible) must cancel active drag")
-
+    # 5. Lifecycle cleanup & surface isolation.
+    assert_true(
+        "invar_sidebar_->CancelActiveTabDrag(/*immediate=*/true);" in SHELL_VIEW_CC,
+        "ZanShellView::VisibilityChanged(!is_visible) must cancel active drag",
+    )
     overlay_invoke = extract_braced(SIDEBAR_CC, "void ZanInvarSidebar::HandleOverlayInvokeJson(")
     assert_true(
         'if (method == "tabDragUpdate")' in overlay_invoke
@@ -166,14 +182,8 @@ def build_host_cpp() -> str:
     extracted = "\n".join(
         extract_braced(SIDEBAR_CC, sig)
         for sig in (
-            "void ZanInvarSidebar::SetDragOverlay(",
-            "void ZanInvarSidebar::OnDragOverlayExternalHide(",
-            "void ZanInvarSidebar::PostDragOverlayUpdate(",
-            "void ZanInvarSidebar::PostDragOverlayFinishAndHide(",
-            "void ZanInvarSidebar::PostDragOverlayHideImmediately(",
-            "void ZanInvarSidebar::ApplyPostedDragOverlayUpdate(",
-            "void ZanInvarSidebar::ApplyPostedDragOverlayFinish(",
-            "void ZanInvarSidebar::ApplyPostedDragOverlayHide(",
+            "void ZanInvarSidebar::PostSplitDropTargetUpdate(",
+            "void ZanInvarSidebar::ApplyPostedSplitDropTargetUpdate(",
             "void ZanInvarSidebar::CancelActiveTabDrag(",
             "void ZanInvarSidebar::HandleOverlayInvokeJson(",
             "void ZanInvarSidebar::HandleTabDragUpdate(",
@@ -421,38 +431,27 @@ inline std::optional<uint32_t> GetFrameColorForBrowser(BrowserWindowInterface*) 
   return 0xFF336699u;
 }}
 
-class ZanDragOverlayWidget {{
- public:
-  int update_calls = 0;
-  int finish_calls = 0;
-  int hide_immediate_calls = 0;
-  uint64_t last_drag_seq = 0;
-  base::DictValue last_payload;
-  base::RepeatingClosure on_external_hide;
-
-  void SetOnExternalHideCallback(base::RepeatingClosure cb) {{
-    on_external_hide = std::move(cb);
-  }}
-  bool Update(views::Widget*, base::DictValue drag_payload, uint64_t drag_seq = 0) {{
-    ++update_calls;
-    last_drag_seq = drag_seq;
-    last_payload = std::move(drag_payload);
-    return true;
-  }}
-  void FinishAndHide(base::DictValue inactive_payload) {{
-    ++finish_calls;
-    last_payload = std::move(inactive_payload);
-  }}
-  void HideImmediately() {{ ++hide_immediate_calls; }}
-  void SimulateExternalHide() {{
-    HideImmediately();
-    if (on_external_hide) on_external_hide();
-  }}
+enum class SplitDropTargetSide {{
+  kLeft,
+  kRight,
 }};
 
-namespace {{
-constexpr size_t kMaxDragOverlayUrlLen = 256;
+struct DropTargetCall {{
+  const BrowserWindowInterface* browser = nullptr;
+  std::optional<SplitDropTargetSide> side;
+  bool suppress_animation = false;
+}};
 
+std::vector<DropTargetCall> g_drop_target_calls;
+
+inline void UpdateMultiContentsDropTarget(
+    const BrowserWindowInterface* browser,
+    std::optional<SplitDropTargetSide> side,
+    bool suppress_animation = false) {{
+  g_drop_target_calls.push_back({{browser, side, suppress_animation}});
+}}
+
+namespace {{
 std::vector<zan::TabTearOffStripTab> BuildStripTabsForTearOff(TabStripModel* model) {{
   std::vector<zan::TabTearOffStripTab> out;
   if (!model) return out;
@@ -480,13 +479,14 @@ class ZanInvarSidebar {{
     std::string target_window_title;
     uint64_t seq = 0;
     uint64_t drag_session_seq = 0;
+    const BrowserWindowInterface* drop_target_browser = nullptr;
   }};
 
   BrowserWindowInterface* browser_ = nullptr;
+  BrowserWindowInterface* active_browser_override_ = nullptr;
   views::View* host_view_ = nullptr;
-  ZanDragOverlayWidget* drag_overlay_ = nullptr;
   ActiveWebViewDragState active_drag_state_;
-  uint64_t drag_overlay_post_seq_ = 0;
+  uint64_t split_drop_target_post_seq_ = 0;
   std::vector<zan::WebViewDragOtherWindow> mock_other_windows;
   std::map<int, zan::SplitDragTabState> mock_split_states;
 
@@ -494,6 +494,7 @@ class ZanInvarSidebar {{
   std::string last_pair_side;
   int last_pair_src = -1;
   int last_pair_tgt = -1;
+  bool drop_target_hidden_before_pair = false;
   int move_win_calls = 0;
   std::string last_move_win_id;
   int detach_calls = 0;
@@ -503,14 +504,14 @@ class ZanInvarSidebar {{
   bool invoked_main = false;
   base::WeakPtrFactory<ZanInvarSidebar> weak_factory_{{this}};
 
-  void SetDragOverlay(ZanDragOverlayWidget* drag_overlay);
-  void OnDragOverlayExternalHide();
-  void PostDragOverlayUpdate(base::DictValue payload, uint64_t drag_session_seq);
-  void PostDragOverlayFinishAndHide(base::DictValue inactive_payload);
-  void PostDragOverlayHideImmediately();
-  void ApplyPostedDragOverlayUpdate(uint64_t post_seq, uint64_t drag_session_seq, base::DictValue payload);
-  void ApplyPostedDragOverlayFinish(uint64_t post_seq, base::DictValue inactive_payload);
-  void ApplyPostedDragOverlayHide(uint64_t post_seq);
+  BrowserWindowInterface* GetActiveBrowser() const {{
+    return active_browser_override_ ? active_browser_override_ : browser_;
+  }}
+  void PostSplitDropTargetUpdate(std::optional<zan::SplitDropTargetSide> side,
+                                 bool suppress_animation);
+  void ApplyPostedSplitDropTargetUpdate(uint64_t post_seq,
+                                        std::optional<zan::SplitDropTargetSide> side,
+                                        bool suppress_animation);
   void CancelActiveTabDrag(bool immediate, bool async_hide = false);
   void HandleOverlayInvokeJson(uint64_t req_id, int32_t reply_surface_id,
                                const std::string& method, const std::string& params_json);
@@ -526,6 +527,10 @@ class ZanInvarSidebar {{
   }}
   void HandlePairSplitTabs(TabStripModel*, const base::DictValue& params, int32_t s, uint64_t r) {{
     ++pair_calls;
+    drop_target_hidden_before_pair =
+        !g_drop_target_calls.empty() &&
+        !g_drop_target_calls.back().side.has_value() &&
+        g_drop_target_calls.back().suppress_animation;
     last_pair_src = params.FindInt("sourceId").value_or(-1);
     last_pair_tgt = params.FindInt("targetId").value_or(-1);
     last_pair_side = params.FindString("side") ? *params.FindString("side") : "";
@@ -568,11 +573,9 @@ int main() {{
   model.tabs = {{&wc1, &wc2}};
   model.active = 0;
 
-  zan::ZanDragOverlayWidget overlay;
   zan::ZanInvarSidebar sb;
   sb.browser_ = &browser;
   sb.host_view_ = &sidebar_view;
-  sb.SetDragOverlay(&overlay);
   auto make_tab = [](int id, int index) {{
     zan::SplitDragTabState s;
     s.exists = true;
@@ -592,80 +595,105 @@ int main() {{
         "overlay surface rejects tabDragUpdate");
 
   // 2. High-frequency move events are async PostTask & coalesced to latest seq only.
-  display::Screen::Get()->cursor = {{500, 300}};  // webview_left
+  // WebView is [340..1300) -> left 25% < 580, right 25% > 1060, center [580..1060].
+  display::Screen::Get()->cursor = {{420, 300}};  // webview_left (outer 25%)
   base::DictValue move_p;
   move_p.Set("phase", "move");
   move_p.Set("tabId", 2);
   sb.HandleTabDragUpdate(&model, move_p, 1, 10);
-  display::Screen::Get()->cursor = {{1000, 300}};  // webview_right
+  display::Screen::Get()->cursor = {{1200, 300}};  // webview_right (outer 25%)
   sb.HandleTabDragUpdate(&model, move_p, 1, 11);
-  Check(overlay.update_calls == 0 && sb.push_snapshot_calls == 0,
-        "HandleTabDragUpdate never calls drag_overlay_->Update synchronously");
+  Check(zan::g_drop_target_calls.empty() && sb.push_snapshot_calls == 0,
+        "HandleTabDragUpdate never calls UpdateMultiContentsDropTarget synchronously");
   runner->RunAll();
-  Check(overlay.update_calls == 1 && overlay.last_drag_seq == 1,
-        "coalesced PostTask delivers only latest move frame");
-  Check(overlay.last_payload.FindString("zone") &&
-            *overlay.last_payload.FindString("zone") == "webview_right",
-        "latest coalesced zone is webview_right");
-  Check(overlay.last_payload.FindString("url") &&
-            overlay.last_payload.FindString("url")->size() == 256,
-        "long data: URL truncated to 256 bytes");
+  Check(zan::g_drop_target_calls.size() == 1 &&
+            zan::g_drop_target_calls.back().browser == &browser &&
+            zan::g_drop_target_calls.back().side == zan::SplitDropTargetSide::kRight &&
+            !zan::g_drop_target_calls.back().suppress_animation,
+        "coalesced PostTask delivers only latest outer-25% right side");
 
-  // 3. External hide (e.g. window deactivation) resets active_drag_state_ hysteresis.
-  overlay.SimulateExternalHide();
-  Check(!sb.active_drag_state_.active &&
-            sb.active_drag_state_.last_zone == zan::WebViewDragZone::kSidebar,
-        "external hide resets active_drag_state_");
+  // 3. Moving into center 50% hides native drop target smoothly (suppress_animation=false).
+  display::Screen::Get()->cursor = {{820, 300}};
+  sb.HandleTabDragUpdate(&model, move_p, 1, 12);
+  runner->RunAll();
+  Check(zan::g_drop_target_calls.size() == 2 &&
+            !zan::g_drop_target_calls.back().side.has_value() &&
+            !zan::g_drop_target_calls.back().suppress_animation,
+        "center 50% hides native drop target smoothly");
 
   // 4. Drop without explicit tabId is rejected even if a drag was active.
-  display::Screen::Get()->cursor = {{500, 300}};
-  sb.HandleTabDragUpdate(&model, move_p, 1, 12);
+  display::Screen::Get()->cursor = {{420, 300}};
+  sb.HandleTabDragUpdate(&model, move_p, 1, 13);
   base::DictValue drop_no_id;
   drop_no_id.Set("phase", "drop");
-  sb.HandleTabDragUpdate(&model, drop_no_id, 1, 13);
+  sb.HandleTabDragUpdate(&model, drop_no_id, 1, 14);
   Check(!sb.last_reply_ok && sb.last_reply_val.GetIfString() &&
             *sb.last_reply_val.GetIfString() == "invalid_tab_id",
         "drop without explicit tabId rejected");
 
-  // 5. Drop on webview_left -> async HideImmediately + delegates to HandlePairSplitTabs(left).
+  // 5. Drop on webview_left -> synchronous immediate hide BEFORE HandlePairSplitTabs(left) (P3-4).
   base::DictValue drop_p;
   drop_p.Set("phase", "drop");
   drop_p.Set("tabId", 2);
-  sb.HandleTabDragUpdate(&model, drop_p, 1, 14);
+  sb.HandleTabDragUpdate(&model, drop_p, 1, 15);
   Check(sb.pair_calls == 1 && sb.last_pair_src == 2 && sb.last_pair_tgt == 1 &&
             sb.last_pair_side == "left",
         "drop webview_left delegates to HandlePairSplitTabs");
-  const int prev_hide = overlay.hide_immediate_calls;
+  Check(sb.drop_target_hidden_before_pair,
+        "drop hides drop_target_view_ synchronously BEFORE HandlePairSplitTabs opens split");
   runner->RunAll();
-  Check(overlay.hide_immediate_calls == prev_hide + 1,
-        "drop posts HideImmediately asynchronously");
+
+  // 5b. P1-2: Switching active Profile/Browser mid-drag hides the OLD browser's drop_target_view_.
+  BrowserWindowInterface member_browser;
+  sb.active_browser_override_ = &browser;
+  display::Screen::Get()->cursor = {{420, 300}};
+  sb.HandleTabDragUpdate(&model, move_p, 1, 151);
+  runner->RunAll();
+  Check(sb.active_drag_state_.drop_target_browser == &browser,
+        "drop_target_browser records browser that showed drop target");
+  // Simulate Profile switch changing GetActiveBrowser() to member_browser before CancelActiveTabDrag.
+  sb.active_browser_override_ = &member_browser;
+  const size_t before_prof_cancel = zan::g_drop_target_calls.size();
+  sb.CancelActiveTabDrag(/*immediate=*/true);
+  Check(zan::g_drop_target_calls.size() == before_prof_cancel + 1 &&
+            zan::g_drop_target_calls.back().browser == &browser &&
+            !zan::g_drop_target_calls.back().side.has_value() &&
+            zan::g_drop_target_calls.back().suppress_animation &&
+            sb.active_drag_state_.drop_target_browser == nullptr,
+        "CancelActiveTabDrag hides OLD browser's drop_target_view_ even after active browser switched");
+  sb.active_browser_override_ = nullptr;
 
   // 6. Drop on another window -> HandleMoveTabToWindow.
   sb.mock_other_windows = {{{{.window_id = "w2", .title = "Second", .bounds_screen = {{1400, 50, 800, 600}}}}}};
   display::Screen::Get()->cursor = {{1500, 200}};
-  sb.HandleTabDragUpdate(&model, drop_p, 1, 15);
+  sb.HandleTabDragUpdate(&model, drop_p, 1, 16);
   Check(sb.move_win_calls == 1 && sb.last_move_win_id == "w2",
         "drop other_window delegates to HandleMoveTabToWindow");
   runner->RunAll();
 
   // 7. Drop outside by >= 28 DIP -> HandleDetachTabToNewWindow.
   sb.mock_other_windows.clear();
-  sb.HandleTabDragUpdate(&model, drop_p, 1, 16);
+  sb.HandleTabDragUpdate(&model, drop_p, 1, 17);
   Check(sb.detach_calls == 1, "drop detach_new_window delegates to HandleDetachTabToNewWindow");
   runner->RunAll();
 
-  // 8. Cancel phase -> async FinishAndHide + action == cancel.
-  display::Screen::Get()->cursor = {{500, 300}};
-  sb.HandleTabDragUpdate(&model, move_p, 1, 17);
+  // 8. Cancel phase -> async smooth hide + action == cancel.
+  display::Screen::Get()->cursor = {{420, 300}};
+  sb.HandleTabDragUpdate(&model, move_p, 1, 18);
+  runner->RunAll();
+  const size_t before_cancel = zan::g_drop_target_calls.size();
   base::DictValue cancel_p;
   cancel_p.Set("phase", "cancel");
-  sb.HandleTabDragUpdate(&model, cancel_p, 1, 18);
-  Check(overlay.finish_calls == 0 && sb.last_reply_ok &&
+  sb.HandleTabDragUpdate(&model, cancel_p, 1, 19);
+  Check(zan::g_drop_target_calls.size() == before_cancel && sb.last_reply_ok &&
             sb.last_reply_val.GetIfDict() &&
             *sb.last_reply_val.GetIfDict()->FindString("action") == "cancel",
-        "cancel replies synchronously and posts FinishAndHide");
+        "cancel replies synchronously and posts smooth hide");
   runner->RunAll();
-  Check(overlay.finish_calls == 1, "posted FinishAndHide ran on task runner");
+  Check(zan::g_drop_target_calls.size() == before_cancel + 1 &&
+            !zan::g_drop_target_calls.back().side.has_value() &&
+            !zan::g_drop_target_calls.back().suppress_animation,
+        "posted smooth hide ran on task runner");
 
   std::cout << "WEBVIEW_DRAG_HOST_CPP_OK: " << g_checks << " checks passed\\n";
   return 0;
