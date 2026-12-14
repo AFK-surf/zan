@@ -10,7 +10,7 @@ fn mb_tab(id : Int, title : String, url : String, space~ : String = "sp-a", audi
   "{\"id\":\{id},\"title\":\"\{title}\",\"url\":\"\{url}\",\"spaceId\":\"\{space}\",\"audible\":\{audible},\"muted\":\{muted}\{extra}}"
 }
 
-fn mb_snapshot(active : Int, tabs : Array[String], filler~ : Int = 0) -> SidebarSnapshot {
+fn mb_snapshot(active : Int, tabs : Array[String], filler~ : Int = 0, profile~ : String = "Default") -> SidebarSnapshot {
   let all : Array[String] = []
   for t in tabs {
     all.push(t)
@@ -19,7 +19,7 @@ fn mb_snapshot(active : Int, tabs : Array[String], filler~ : Int = 0) -> Sidebar
     all.push(mb_tab(100 + i, "Reading list \{i}", "https://notes.example.com/\{i}"))
   }
   parse_snapshot_json(
-    "{\"activeProfileId\":\"Default\",\"activeSpaceId\":\"sp-a\",\"activeTabId\":\{active},\"spaces\":[{\"id\":\"sp-a\",\"name\":\"Main\",\"profileId\":\"Default\"},{\"id\":\"sp-b\",\"name\":\"Work\",\"profileId\":\"Default\"}],\"tabs\":[" + all.join(",") + "]}",
+    "{\"activeProfileId\":\"\{profile}\",\"activeSpaceId\":\"sp-a\",\"activeTabId\":\{active},\"spaces\":[{\"id\":\"sp-a\",\"name\":\"Main\",\"profileId\":\"Default\"},{\"id\":\"sp-b\",\"name\":\"Work\",\"profileId\":\"Default\"}],\"tabs\":[" + all.join(",") + "]}",
   )
 }
 
@@ -98,10 +98,10 @@ test "media bar: which background tab it shows" {
     Some(p) => debug_assert(p.tab.id == 7 && p.tab.muted, "audible and muted from the bar: it stays")
     None => debug_assert(false, "muted from the bar stays")
   }
-  // Muted from the bar: held while muted in the background; let go when shown, gone, or unmuted.
+  // Muted from the bar: held while muted in the background; let go when shown, gone, or unmuted (once said muted).
   debug_assert(zan_media_bar_muted_state(tabs(true, true, false, false), 1, 7) == 1, "muted in the background")
   debug_assert(zan_media_bar_muted_state(tabs(true, false, false, false), 1, 7) == 0, "unmuted in the background")
-  debug_assert(zan_media_bar_muted_state(tabs(false, false, false, false), 1, 7) == -1, "unmuted and silent: let go")
+  debug_assert(zan_media_bar_muted_state(tabs(false, false, false, false), 1, 7) == 0, "unmuted and silent (a pause): unmuted")
   debug_assert(zan_media_bar_muted_state(tabs(true, true, false, false), 7, 7) == -1, "shown")
   debug_assert(zan_media_bar_muted_state(tabs(true, true, false, false), 1, 5) == -1, "closed")
   // A split: the shown tab's partner is on screen, not in the background; a split in the background still counts.
@@ -118,6 +118,23 @@ test "media bar: which background tab it shows" {
     None => debug_assert(false, "the other way round")
   }
   debug_assert(zan_media_bar_muted_state([split(1, "s1", false), TabItem::{ ..split(2, "s1", true), muted: true }], 1, 2) == -1, "muted partner on screen: let go")
+  // In a pause (`quiet`): the tab on the bar keeps it while nothing else plays, unless shown, muted or discarded.
+  let paused = [TabItem::{ ..TabItem::empty(1), audible: true }, TabItem::empty(7), TabItem::empty(9)]
+  match zan_media_pick(paused, 1, 7, -1, quiet=7) {
+    Some(p) => debug_assert(p.tab.id == 7 && p.count == 1, "quiet: kept")
+    None => debug_assert(false, "quiet: kept")
+  }
+  debug_assert(zan_media_pick(paused, 1, 9, -1, quiet=-1) is None, "its grace over: none")
+  match zan_media_pick(paused, 7, 7, -1, quiet=7) {
+    Some(p) => debug_assert(p.tab.id == 1 && p.count == 1, "quiet and shown: it goes, the page it left (playing) takes the bar")
+    None => debug_assert(false, "the page left behind plays")
+  }
+  debug_assert(zan_media_pick([paused[0], TabItem::{ ..paused[1], muted: true }], 1, 7, -1, quiet=7) is None, "quiet and muted elsewhere: none")
+  debug_assert(zan_media_pick([paused[0], TabItem::{ ..paused[1], discarded: true }], 1, 7, -1, quiet=7) is None, "quiet and discarded: none")
+  match zan_media_pick([paused[0], paused[1], TabItem::{ ..paused[2], audible: true }], 1, 7, -1, quiet=7) {
+    Some(p) => debug_assert(p.tab.id == 9 && p.count == 1, "quiet, another playing: it takes the bar alone")
+    None => debug_assert(false, "another playing")
+  }
   let t = TabItem::empty(7)
   debug_assert(zan_media_caption(t, "") == "Playing", "caption")
   debug_assert(zan_media_caption(TabItem::{ ..t, muted: true }, "Work") == "Muted in Work", "caption muted elsewhere")
@@ -131,14 +148,14 @@ test "media bar: sits above the foot whole at 190/240/320pt, mutes in place, bri
       let store = SidebarStore::new(5401, fn(m : String, p : String) { if m != "setFrameColor" && m != "setAddressAnchor" { calls.push(m + ":" + p) } }, fn(_, _, _, _) { () })
       store.apply_snapshot(mb_snapshot(1, [mb_page(), mb_pod(audible=false)], filler=60))
       let t = mb_tester(store, w)
-      t.run_for(200.0)
+      t.run_for(400.0)
       debug_assert(t.query(view::Role::Group, label="Now Playing") is None, "\{w}pt: silent, no bar")
       let foot_y = t.get(view::Role::Button, label="Library").rect.1
       mb_audit(t, "silent \{w}")
 
       // The podcast in Work starts playing: the bar comes above the foot, inside the sidebar.
       store.apply_snapshot(mb_snapshot(1, [mb_page(), mb_pod()], filler=60))
-      t.run_for(200.0)
+      t.run_for(400.0)
       let (bx, by, bw, bh) = t.get(view::Role::Group, label="Now Playing").rect
       let ly = t.get(view::Role::Button, label="Library").rect.1
       debug_assert(ly == foot_y, "\{w}pt: the foot stays where it was (\{ly} vs \{foot_y})")
@@ -161,7 +178,7 @@ test "media bar: sits above the foot whole at 190/240/320pt, mutes in place, bri
       t.click(view::Role::Button, label="Mute Now Playing")
       debug_assert(calls.join(",") == "setTabMuted:{\"id\":7,\"muted\":true}", "\{w}pt: mute only: " + calls.join(","))
       store.apply_snapshot(mb_snapshot(1, [mb_page(), mb_pod(audible=false, muted=true)], filler=60))
-      t.run_for(200.0)
+      t.run_for(400.0)
       debug_assert(t.get(view::Role::Button, label="Unmute Now Playing").rect.0 == mx, "\{w}pt: muted, the button stays in place")
       let mut saw_muted = false
       for words in t.words() {
@@ -175,10 +192,10 @@ test "media bar: sits above the foot whole at 190/240/320pt, mutes in place, bri
       t.click(view::Role::Button, label="Go to " + mb_podcast)
       debug_assert(calls.join(",") == "activateTab:{\"id\":7}", "\{w}pt: go to: " + calls.join(","))
       store.apply_snapshot(mb_snapshot(7, [mb_page(), mb_pod(audible=false, muted=true)], filler=60))
-      t.run_for(200.0)
+      t.run_for(400.0)
       debug_assert(t.query(view::Role::Group, label="Now Playing") is None, "\{w}pt: shown, the bar goes")
       store.apply_snapshot(mb_snapshot(1, [mb_page(), mb_pod(audible=false, muted=true)], filler=60))
-      t.run_for(200.0)
+      t.run_for(400.0)
       debug_assert(t.query(view::Role::Group, label="Now Playing") is None, "\{w}pt: muted and silent, it does not come back")
       t.dispose()
     }
@@ -193,10 +210,10 @@ test "media bar: several tabs playing step one by one, and the bar keeps its tab
       let store = SidebarStore::new(5402, fn(_, _) { () }, fn(_, _, _, _) { () })
       store.apply_snapshot(mb_snapshot(1, [mb_page(), mb_pod()]))
       let t = mb_tester(store, w)
-      t.run_for(200.0)
+      t.run_for(400.0)
       // The radio starts too: the podcast stays on the bar, now 1 of 2.
       store.apply_snapshot(mb_snapshot(1, [mb_page(), mb_pod(), mb_radio_tab()]))
-      t.run_for(200.0)
+      t.run_for(400.0)
       debug_assert(t.query(view::Role::Button, label="Go to " + mb_podcast) is Some(_), "\{w}pt: keeps the podcast")
       let (bx, _, bw, _) = t.get(view::Role::Group, label="Now Playing").rect
       let (gx, _, gw, _) = t.get(view::Role::Button, label="Go to " + mb_podcast).rect
@@ -205,15 +222,15 @@ test "media bar: several tabs playing step one by one, and the bar keeps its tab
       debug_assert(gx + gw <= nx && nx + nw <= mx && mx + mw <= bx + bw && gw >= 60.0, "\{w}pt: go (\{gw}pt), next, mute in order inside the bar")
       mb_audit(t, "two playing \{w}")
       t.click(view::Role::Button, label="Next Playing Tab, 1 of 2")
-      t.run_for(200.0)
+      t.run_for(400.0)
       debug_assert(t.query(view::Role::Button, label="Go to " + mb_radio) is Some(_), "\{w}pt: next shows the radio")
       debug_assert(t.query(view::Role::Button, label="Next Playing Tab, 2 of 2") is Some(_), "\{w}pt: 2 of 2")
       t.click(view::Role::Button, label="Next Playing Tab, 2 of 2")
-      t.run_for(200.0)
+      t.run_for(400.0)
       debug_assert(t.query(view::Role::Button, label="Go to " + mb_podcast) is Some(_), "\{w}pt: wraps to the podcast")
       // The podcast stops: the radio takes the bar, alone.
       store.apply_snapshot(mb_snapshot(1, [mb_page(), mb_pod(audible=false), mb_radio_tab()]))
-      t.run_for(200.0)
+      t.run_for(400.0)
       debug_assert(t.query(view::Role::Button, label="Go to " + mb_radio) is Some(_), "\{w}pt: the radio takes the bar")
       debug_assert(t.query(view::Role::Button, label="Next Playing Tab, 1 of 1") is None, "\{w}pt: one left, no stepper")
       t.dispose()
@@ -230,37 +247,37 @@ test "media bar: Chromium's audible muted tabs — muted from the bar stays unti
     let muted_pod = mb_pod(audible=true, muted=true)
     store.apply_snapshot(mb_snapshot(1, [mb_page(), mb_pod(), mb_radio_tab()]))
     let t = mb_tester(store, 240.0)
-    t.run_for(200.0)
+    t.run_for(400.0)
     debug_assert(t.query(view::Role::Button, label="Go to " + mb_podcast) is Some(_), "the podcast on the bar")
     // Mute from the bar: it keeps playing (audible), muted, and stays on the bar.
     t.click(view::Role::Button, label="Mute Now Playing")
     debug_assert(calls.join(",") == "setTabMuted:{\"id\":7,\"muted\":true}", "mute: " + calls.join(","))
     store.apply_snapshot(mb_snapshot(1, [mb_page(), muted_pod, mb_radio_tab()]))
-    t.run_for(200.0)
+    t.run_for(400.0)
     debug_assert(t.query(view::Role::Button, label="Unmute Now Playing") is Some(_), "muted from the bar: stays")
     debug_assert(t.query(view::Role::Button, label="Next Playing Tab, 1 of 2") is Some(_), "1 of 2")
     // Step away: the muted podcast leaves; the radio is alone.
     t.click(view::Role::Button, label="Next Playing Tab, 1 of 2")
-    t.run_for(200.0)
+    t.run_for(400.0)
     debug_assert(t.query(view::Role::Button, label="Go to " + mb_radio) is Some(_), "stepped to the radio")
     debug_assert(t.query(view::Role::Button, label="Next Playing Tab, 1 of 1") is None && t.query(view::Role::Button, label="Next Playing Tab, 2 of 2") is None, "the muted podcast left the bar")
     // The podcast shown and left again, still audible and muted: it does not come back.
     store.apply_snapshot(mb_snapshot(7, [mb_page(), muted_pod]))
-    t.run_for(200.0)
+    t.run_for(400.0)
     debug_assert(t.query(view::Role::Group, label="Now Playing") is None, "the podcast shown: no bar")
     store.apply_snapshot(mb_snapshot(1, [mb_page(), muted_pod]))
-    t.run_for(200.0)
+    t.run_for(400.0)
     debug_assert(t.query(view::Role::Group, label="Now Playing") is None, "back on the page: the muted podcast stays off")
     // A background tab that starts playing already muted never takes the bar.
     store.apply_snapshot(mb_snapshot(1, [mb_page(), muted_pod, mb_tab(11, "Autoplay trailer", "https://video.example.com/t", audible=true, muted=true)]))
-    t.run_for(200.0)
+    t.run_for(400.0)
     debug_assert(t.query(view::Role::Group, label="Now Playing") is None, "pre-muted autoplay: no bar")
     // Muted from the tab row, not the bar: it leaves and the next playing one takes the bar.
     store.apply_snapshot(mb_snapshot(1, [mb_page(), mb_pod(), mb_radio_tab()]))
-    t.run_for(200.0)
+    t.run_for(400.0)
     debug_assert(t.query(view::Role::Button, label="Go to " + mb_podcast) is Some(_), "the podcast plays again")
     store.apply_snapshot(mb_snapshot(1, [mb_page(), muted_pod, mb_radio_tab()]))
-    t.run_for(200.0)
+    t.run_for(400.0)
     debug_assert(t.query(view::Role::Button, label="Go to " + mb_radio) is Some(_), "muted elsewhere: the radio takes the bar")
     t.dispose()
   })
@@ -275,10 +292,10 @@ test "media bar: a split's partner on screen is not background audio; a split in
     let partner = mb_tab(7, mb_podcast, "https://podcasts.example.com/ep12", audible=true, extra=sp)
     store.apply_snapshot(mb_snapshot(1, [page, partner, mb_tab(3, "Inbox", "https://mail.example.com/")]))
     let t = mb_tester(store, 240.0)
-    t.run_for(200.0)
+    t.run_for(400.0)
     debug_assert(t.query(view::Role::Group, label="Now Playing") is None, "the partner shows beside the page: no bar")
     store.apply_snapshot(mb_snapshot(3, [page, partner, mb_tab(3, "Inbox", "https://mail.example.com/")]))
-    t.run_for(200.0)
+    t.run_for(400.0)
     debug_assert(t.query(view::Role::Button, label="Go to " + mb_podcast) is Some(_), "the split in the background: on the bar")
     t.dispose()
   })
@@ -293,10 +310,10 @@ test "media bar: Unmute from the bar keeps the bar on its tab until the host say
       let tabs = fn(pod : String) -> Array[String] { if two { [mb_page(), pod, mb_radio_tab()] } else { [mb_page(), pod] } }
       store.apply_snapshot(mb_snapshot(1, tabs(mb_pod())))
       let t = mb_tester(store, 240.0)
-      t.run_for(200.0)
+      t.run_for(400.0)
       t.click(view::Role::Button, label="Mute Now Playing")
       store.apply_snapshot(mb_snapshot(1, tabs(mb_pod(audible=true, muted=true))))
-      t.run_for(200.0)
+      t.run_for(400.0)
       let (mx, _, _, _) = t.get(view::Role::Button, label="Unmute Now Playing").rect
       calls.clear()
       t.click(view::Role::Button, label="Unmute Now Playing")
@@ -307,15 +324,298 @@ test "media bar: Unmute from the bar keeps the bar on its tab until the host say
       debug_assert(t.get(view::Role::Button, label="Unmute Now Playing").rect.0 == mx, "two=\{two}: the button stays in place")
       // The host says unmuted, playing: still the podcast, the button back to Mute.
       store.apply_snapshot(mb_snapshot(1, tabs(mb_pod())))
-      t.run_for(200.0)
+      t.run_for(400.0)
       debug_assert(t.query(view::Role::Button, label="Go to " + mb_podcast) is Some(_), "two=\{two}: after, the podcast stays")
       debug_assert(t.get(view::Role::Button, label="Mute Now Playing").rect.0 == mx, "two=\{two}: Mute again, in place")
       // And it no longer holds as muted from the bar: muted elsewhere now, it leaves.
       store.apply_snapshot(mb_snapshot(1, tabs(mb_pod(audible=true, muted=true))))
-      t.run_for(200.0)
+      t.run_for(400.0)
       debug_assert(t.query(view::Role::Button, label="Go to " + mb_podcast) is None, "two=\{two}: muted elsewhere afterwards, it leaves")
       t.dispose()
     }
   })
   lg::set_dark(appearance)
+}
+
+/// One frame at a time for `ms`: the bar there at each, where it was (`rest`: y and height), on `label`'s tab.
+fn mb_hold(t : ui::Tester, ms : Double, rest : (Double, Double, Double, Double), label : String, why : String) -> Unit {
+  let mut at = 0.0
+  while at < ms {
+    t.frame()
+    at = at + 1000.0 / 60.0
+    match t.query(view::Role::Group, label="Now Playing") {
+      Some(n) => debug_assert(n.rect.1 == rest.1 && n.rect.3 == rest.3, why + ": at \{at}ms the bar is at y=\{n.rect.1} h=\{n.rect.3}, was y=\{rest.1} h=\{rest.3}")
+      None => debug_assert(false, why + ": at \{at}ms the bar is gone")
+    }
+    debug_assert(t.query(view::Role::Button, label="Go to " + label) is Some(_), why + ": at \{at}ms the bar left " + label)
+  }
+}
+
+fn mb_says(t : ui::Tester, caption : String) -> Bool {
+  for words in t.words() {
+    if words.0 == caption { return true }
+  }
+  false
+}
+
+test "media bar: a pause in the sound (a call's quiet between speakers, a breath, the next track) holds the bar still" {
+  with_zan_test_globals(fn() {
+    for pause in [350.0, 2000.0, 4500.0] {
+      let store = SidebarStore::new(5406, fn(_, _) { () }, fn(_, _, _, _) { () })
+      store.apply_snapshot(mb_snapshot(1, [mb_page(), mb_pod()], filler=60))
+      let t = mb_tester(store, 240.0)
+      t.run_for(600.0)
+      let rest = t.get(view::Role::Group, label="Now Playing").rect
+      // A Meet call in the background: its speaker stops for `pause` (Chromium says it silent all that time), then
+      // speaks again. The bar does not move, nor leave its tab, nor say anything else.
+      store.apply_snapshot(mb_snapshot(1, [mb_page(), mb_pod(audible=false)], filler=60))
+      mb_hold(t, pause, rest, mb_podcast, "\{pause}ms quiet")
+      debug_assert(mb_says(t, "Playing in Work"), "\{pause}ms quiet: still says it plays")
+      store.apply_snapshot(mb_snapshot(1, [mb_page(), mb_pod()], filler=60))
+      mb_hold(t, 600.0, rest, mb_podcast, "\{pause}ms quiet, then speaking again")
+      // Several such pauses in a row each hold it.
+      for _ in 0..<3 {
+        store.apply_snapshot(mb_snapshot(1, [mb_page(), mb_pod(audible=false)], filler=60))
+        mb_hold(t, 330.0, rest, mb_podcast, "\{pause}ms: a short pause again")
+        store.apply_snapshot(mb_snapshot(1, [mb_page(), mb_pod()], filler=60))
+        mb_hold(t, 170.0, rest, mb_podcast, "\{pause}ms: sound again")
+      }
+      t.dispose()
+    }
+  })
+}
+
+test "media bar: silent past the grace it goes and stays gone; playing again it comes back, its next pause held again" {
+  with_zan_test_globals(fn() {
+    let store = SidebarStore::new(5407, fn(_, _) { () }, fn(_, _, _, _) { () })
+    store.apply_snapshot(mb_snapshot(1, [mb_page(), mb_pod()], filler=60))
+    let t = mb_tester(store, 240.0)
+    t.run_for(600.0)
+    let rest = t.get(view::Role::Group, label="Now Playing").rect
+    store.apply_snapshot(mb_snapshot(1, [mb_page(), mb_pod(audible=false)], filler=60))
+    mb_hold(t, ZAN_MEDIA_GRACE_MS - 100.0, rest, mb_podcast, "within the grace")
+    t.run_for(800.0)
+    debug_assert(t.query(view::Role::Group, label="Now Playing") is None, "past the grace: gone")
+    t.run_for(3000.0)
+    debug_assert(t.query(view::Role::Group, label="Now Playing") is None, "past the grace: it does not come back by itself")
+    store.apply_snapshot(mb_snapshot(1, [mb_page(), mb_pod()], filler=60))
+    t.run_for(600.0)
+    debug_assert(t.get(view::Role::Group, label="Now Playing").rect == rest, "playing again: back where it was")
+    store.apply_snapshot(mb_snapshot(1, [mb_page(), mb_pod(audible=false)], filler=60))
+    mb_hold(t, 4500.0, rest, mb_podcast, "its next pause")
+    t.dispose()
+  })
+}
+
+test "media bar: in a pause, the tab shown, closed, discarded, muted elsewhere, beside the page in a split or another profile takes the bar away at once" {
+  with_zan_test_globals(fn() {
+    let pod_url = "https://podcasts.example.com/ep12"
+    let sp = ",\"inSplit\":true,\"splitId\":\"s1\""
+    let cases : Array[(String, SidebarSnapshot)] = [
+      ("shown", mb_snapshot(7, [mb_page(), mb_pod(audible=false)])),
+      ("closed", mb_snapshot(1, [mb_page()])),
+      ("discarded", mb_snapshot(1, [mb_page(), mb_tab(7, mb_podcast, pod_url, space="sp-b", extra=",\"discarded\":true")])),
+      ("muted elsewhere", mb_snapshot(1, [mb_page(), mb_pod(audible=false, muted=true)])),
+      ("split partner", mb_snapshot(1, [mb_tab(1, "Quarterly planning notes", "https://docs.example.com/plan", extra=sp), mb_tab(7, mb_podcast, pod_url, extra=sp)])),
+      ("another profile", mb_snapshot(1, [mb_page(), mb_pod(audible=false)], profile="Work")),
+    ]
+    for c in cases {
+      let (why, snap) = c
+      let store = SidebarStore::new(5408, fn(_, _) { () }, fn(_, _, _, _) { () })
+      store.apply_snapshot(mb_snapshot(1, [mb_page(), mb_pod()]))
+      let t = mb_tester(store, 240.0)
+      t.run_for(600.0)
+      store.apply_snapshot(mb_snapshot(1, [mb_page(), mb_pod(audible=false)]))
+      t.run_for(300.0)
+      debug_assert(t.query(view::Role::Group, label="Now Playing") is Some(_), why + ": held in the pause")
+      store.apply_snapshot(snap)
+      t.run_for(400.0)
+      debug_assert(t.query(view::Role::Group, label="Now Playing") is None, why + ": gone at once, not at the grace's end")
+      t.run_for(ZAN_MEDIA_GRACE_MS)
+      debug_assert(t.query(view::Role::Group, label="Now Playing") is None, why + ": and stays gone")
+      t.dispose()
+    }
+  })
+}
+
+test "media bar: in a pause, another tab starting to play takes the bar in place, the paused one let go" {
+  with_zan_test_globals(fn() {
+    let store = SidebarStore::new(5409, fn(_, _) { () }, fn(_, _, _, _) { () })
+    store.apply_snapshot(mb_snapshot(1, [mb_page(), mb_pod()], filler=60))
+    let t = mb_tester(store, 240.0)
+    t.run_for(600.0)
+    let rest = t.get(view::Role::Group, label="Now Playing").rect
+    store.apply_snapshot(mb_snapshot(1, [mb_page(), mb_pod(audible=false)], filler=60))
+    mb_hold(t, 500.0, rest, mb_podcast, "the pause")
+    store.apply_snapshot(mb_snapshot(1, [mb_page(), mb_pod(audible=false), mb_radio_tab()], filler=60))
+    mb_hold(t, 600.0, rest, mb_radio, "the radio starts")
+    debug_assert(t.query(view::Role::Button, label="Next Playing Tab, 1 of 1") is None && t.query(view::Role::Button, label="Next Playing Tab, 1 of 2") is None, "the paused podcast is let go: no stepper")
+    t.run_for(ZAN_MEDIA_GRACE_MS + 1000.0)
+    debug_assert(t.query(view::Role::Button, label="Go to " + mb_radio) is Some(_), "the radio stays")
+    t.dispose()
+  })
+}
+
+test "media bar: muted from the bar in a pause it stays as long as it is muted; let play and still quiet, it gets the grace again" {
+  with_zan_test_globals(fn() {
+    let calls : Array[String] = []
+    let store = SidebarStore::new(5410, fn(m : String, p : String) { if m == "setTabMuted" { calls.push(p) } }, fn(_, _, _, _) { () })
+    store.apply_snapshot(mb_snapshot(1, [mb_page(), mb_pod()]))
+    let t = mb_tester(store, 240.0)
+    t.run_for(600.0)
+    let rest = t.get(view::Role::Group, label="Now Playing").rect
+    store.apply_snapshot(mb_snapshot(1, [mb_page(), mb_pod(audible=false)]))
+    t.run_for(300.0)
+    t.click(view::Role::Button, label="Mute Now Playing")
+    debug_assert(calls.join(",") == "{\"id\":7,\"muted\":true}", "mute in the pause: " + calls.join(","))
+    store.apply_snapshot(mb_snapshot(1, [mb_page(), mb_pod(audible=false, muted=true)]))
+    t.run_for(ZAN_MEDIA_GRACE_MS + 1000.0)
+    debug_assert(t.get(view::Role::Group, label="Now Playing").rect == rest, "muted from the bar: stays past the grace")
+    debug_assert(t.query(view::Role::Button, label="Unmute Now Playing") is Some(_), "and can be let play in place")
+    calls.clear()
+    t.click(view::Role::Button, label="Unmute Now Playing")
+    debug_assert(calls.join(",") == "{\"id\":7,\"muted\":false}", "unmute: " + calls.join(","))
+    store.apply_snapshot(mb_snapshot(1, [mb_page(), mb_pod(audible=false)]))
+    mb_hold(t, 1000.0, rest, mb_podcast, "let play, still quiet")
+    t.run_for(ZAN_MEDIA_GRACE_MS + 500.0)
+    debug_assert(t.query(view::Role::Group, label="Now Playing") is None, "quiet past the grace: gone")
+    t.dispose()
+  })
+}
+
+test "media bar: comes as its room opens, grown from its foot, and goes as it closes; at once where motion is reduced" {
+  let motion = ui::reduced_motion_override()
+  with_zan_test_globals(fn() {
+    for reduced in [false, true] {
+      ui::set_reduced_motion(Some(reduced))
+      let store = SidebarStore::new(5411, fn(_, _) { () }, fn(_, _, _, _) { () })
+      store.apply_snapshot(mb_snapshot(1, [mb_page(), mb_pod(audible=false)], filler=60))
+      let t = mb_tester(store, 240.0)
+      t.run_for(600.0)
+      let foot = t.get(view::Role::Button, label="Library").rect.1
+      store.apply_snapshot(mb_snapshot(1, [mb_page(), mb_pod()], filler=60))
+      // In: its height and its words' opacity only ever grow, through more than one step, to whole by 300ms.
+      let mut h = 0.0
+      let mut a = 0.0
+      let mut steps = 0
+      for i in 0..<18 {
+        t.frame()
+        debug_assert(t.get(view::Role::Button, label="Library").rect.1 == foot, "reduced=\{reduced}: the foot stays put")
+        let bh = t.get(view::Role::Group, label="Now Playing").rect.3
+        let mut wa = -1.0
+        for words in t.words() {
+          if words.0 == "Playing in Work" { wa = words.5 }
+        }
+        debug_assert(bh >= h && wa >= a, "reduced=\{reduced}: frame \{i} h \{h}->\{bh} alpha \{a}->\{wa}")
+        if bh < 44.0 || wa < 1.0 { steps = steps + 1 }
+        h = bh
+        a = wa
+      }
+      debug_assert(h == 44.0 && a == 1.0, "reduced=\{reduced}: whole, h=\{h} alpha=\{a}")
+      debug_assert(if reduced { steps == 0 } else { steps >= 6 }, "reduced=\{reduced}: \{steps} frames on its way in")
+      // Out (the tab shown): its words fade only ever down while its room closes, gone by 300ms.
+      store.apply_snapshot(mb_snapshot(7, [mb_page(), mb_pod()], filler=60))
+      let mut last = 1.0
+      let mut seen = 0
+      for i in 0..<18 {
+        t.frame()
+        let mut wa = 0.0
+        for words in t.words() {
+          if words.0 == "Playing in Work" { wa = words.5; seen = seen + 1 }
+        }
+        debug_assert(wa <= last, "reduced=\{reduced}: out frame \{i} alpha \{last}->\{wa}")
+        last = wa
+      }
+      debug_assert(t.query(view::Role::Group, label="Now Playing") is None && last == 0.0, "reduced=\{reduced}: gone")
+      debug_assert(if reduced { seen == 0 } else { seen >= 4 }, "reduced=\{reduced}: \{seen} frames on its way out")
+      t.dispose()
+    }
+  })
+  ui::set_reduced_motion(motion)
+}
+
+test "media bar: muted from the bar in a pause but off the bar before the host says so, or discarded, it is let go: muted later it never brings the bar back" {
+  with_zan_test_globals(fn() {
+    let pod_url = "https://podcasts.example.com/ep12"
+    let discarded = fn(muted : Bool) -> String { mb_tab(7, mb_podcast, pod_url, space="sp-b", muted~, extra=",\"discarded\":true") }
+    // (what happens before the host answers the press, then what it says of the podcast)
+    let cases : Array[(String, Double, Array[String], Array[String])] = [
+      ("its grace over", ZAN_MEDIA_GRACE_MS + 400.0, [mb_page(), mb_pod(audible=false)], [mb_page(), mb_pod(audible=false, muted=true)]),
+      ("the radio takes the bar", 400.0, [mb_page(), mb_pod(audible=false), mb_radio_tab()], [mb_page(), mb_pod(audible=false, muted=true), mb_radio_tab()]),
+      ("discarded", 400.0, [mb_page(), discarded(false)], [mb_page(), discarded(true)]),
+    ]
+    for c in cases {
+      let (why, wait, before, after) = c
+      let store = SidebarStore::new(5412, fn(_, _) { () }, fn(_, _, _, _) { () })
+      store.apply_snapshot(mb_snapshot(1, [mb_page(), mb_pod()]))
+      let t = mb_tester(store, 240.0)
+      t.run_for(600.0)
+      store.apply_snapshot(mb_snapshot(1, [mb_page(), mb_pod(audible=false)]))
+      t.run_for(300.0)
+      t.click(view::Role::Button, label="Mute Now Playing")
+      store.apply_snapshot(mb_snapshot(1, before))
+      t.run_for(wait)
+      debug_assert(t.query(view::Role::Button, label="Go to " + mb_podcast) is None, why + ": the podcast is off the bar")
+      store.apply_snapshot(mb_snapshot(1, after))
+      t.run_for(400.0)
+      debug_assert(t.query(view::Role::Button, label="Go to " + mb_podcast) is None, why + ": muted afterwards, it does not come back")
+      debug_assert(t.query(view::Role::Button, label="Next Playing Tab, 1 of 2") is None, why + ": nor counts beside another")
+      t.dispose()
+    }
+    // Muted from the bar, the host saying so, then discarded: it goes at once.
+    let store = SidebarStore::new(5413, fn(_, _) { () }, fn(_, _, _, _) { () })
+    store.apply_snapshot(mb_snapshot(1, [mb_page(), mb_pod()]))
+    let t = mb_tester(store, 240.0)
+    t.run_for(600.0)
+    t.click(view::Role::Button, label="Mute Now Playing")
+    store.apply_snapshot(mb_snapshot(1, [mb_page(), mb_pod(muted=true)]))
+    t.run_for(400.0)
+    debug_assert(t.query(view::Role::Button, label="Unmute Now Playing") is Some(_), "muted from the bar: stays")
+    store.apply_snapshot(mb_snapshot(1, [mb_page(), discarded(true)]))
+    t.run_for(400.0)
+    debug_assert(t.query(view::Role::Group, label="Now Playing") is None, "muted from the bar, then discarded: gone")
+    t.dispose()
+  })
+}
+
+test "media bar: its way in or out turned back halfway ends where it was turned to, the foot pressable, nothing left over" {
+  with_zan_test_globals(fn() {
+    let store = SidebarStore::new(5414, fn(_, _) { () }, fn(_, _, _, _) { () })
+    store.apply_snapshot(mb_snapshot(1, [mb_page(), mb_pod()], filler=60))
+    let t = mb_tester(store, 240.0)
+    t.run_for(600.0)
+    let rest = t.get(view::Role::Group, label="Now Playing").rect
+    let foot = t.get(view::Role::Button, label="Library").rect
+    let alpha = fn() -> Double {
+      let mut a = 0.0
+      for words in t.words() {
+        if words.0 == "Playing in Work" { a = words.5 }
+      }
+      a
+    }
+    // Out, the call's tab shown, and back halfway: it comes back whole where it was.
+    store.apply_snapshot(mb_snapshot(7, [mb_page(), mb_pod()], filler=60))
+    t.run_for(100.0)
+    store.apply_snapshot(mb_snapshot(1, [mb_page(), mb_pod()], filler=60))
+    t.run_for(400.0)
+    debug_assert(t.get(view::Role::Group, label="Now Playing").rect == rest && alpha() == 1.0, "out, turned back: whole, a=\{alpha()}")
+    // In from nothing, the call's tab shown halfway: it goes, nothing of it left.
+    store.apply_snapshot(mb_snapshot(7, [mb_page(), mb_pod()], filler=60))
+    t.run_for(400.0)
+    store.apply_snapshot(mb_snapshot(1, [mb_page(), mb_pod()], filler=60))
+    t.run_for(120.0)
+    debug_assert(t.query(view::Role::Group, label="Now Playing") is Some(_), "on its way in")
+    store.apply_snapshot(mb_snapshot(7, [mb_page(), mb_pod()], filler=60))
+    t.run_for(400.0)
+    debug_assert(t.query(view::Role::Group, label="Now Playing") is None && alpha() == 0.0, "in, turned back: gone, a=\{alpha()}")
+    for words in t.words() {
+      debug_assert(words.0 != "Playing in Work" && words.0 != mb_podcast || words.2 < rest.1, "no words of the bar left: " + words.0)
+    }
+    debug_assert(t.get(view::Role::Button, label="Library").rect == foot, "the foot where it was")
+    let calls = t.query(view::Role::Button, label="Library")
+    debug_assert(calls is Some(_), "the foot is there")
+    t.click(view::Role::Button, label="Library")
+    t.run_for(200.0)
+    t.dispose()
+  })
 }

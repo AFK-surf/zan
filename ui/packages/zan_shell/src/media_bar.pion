@@ -5,10 +5,15 @@
 
 import "headless"
 import "lg"
+import "motion"
 import "shell_ui"
 import "signals"
 import "ui"
 import "view"
+
+///| How long the tab on the bar may fall quiet and keep it: a call's pause between speakers, a breath, the gap to the
+///| next track (Chromium says a tab silent within a few hundred milliseconds of its sound stopping).
+pub let ZAN_MEDIA_GRACE_MS : Double = 5000.0
 
 ///| What the bar shows: the tab, its place among the tabs the bar could show, and how many those are.
 #derive(Eq)
@@ -36,34 +41,41 @@ fn zan_media_on_screen(t : TabItem, active : Int, split : String) -> Bool {
 
 ///| The tabs the bar can show, in the snapshot's order: each tab not on screen that plays sound unmuted (Chromium
 ///| still calls a muted tab audible while it plays), and `bar_muted` (muted from the bar) while it stays in the
-///| background muted, so it can be let play again in place.
-pub fn zan_media_candidates(tabs : Array[TabItem], active : Int, bar_muted : Int) -> Array[TabItem] {
+///| background muted, so it can be let play again in place. With none of those, `quiet` (the tab on the bar, gone
+///| quiet within its grace) while it stays in the background unmuted and loaded, so a pause does not take the bar away.
+pub fn zan_media_candidates(tabs : Array[TabItem], active : Int, bar_muted : Int, quiet~ : Int = -1) -> Array[TabItem] {
   let split = zan_media_shown_split(tabs, active)
   let out : Array[TabItem] = []
+  let kept : Array[TabItem] = []
   for t in tabs {
-    if !zan_media_on_screen(t, active, split) && ((t.audible && !t.muted) || (t.muted && t.id == bar_muted)) {
-      out.push(t)
+    if !zan_media_on_screen(t, active, split) {
+      if (t.audible && !t.muted) || (t.muted && t.id == bar_muted && !t.discarded) {
+        out.push(t)
+      } else if t.id == quiet && !t.muted && !t.discarded {
+        kept.push(t)
+      }
     }
   }
-  out
+  if out.length() == 0 { kept } else { out }
 }
 
-///| Where the tab `bar_muted` stands: -1 gone, on screen or silent unmuted, 0 playing unmuted in the background, 1
-///| there muted.
+///| Where the tab `bar_muted` stands: -1 gone, on screen or discarded, 0 unmuted in the background (playing or in a
+///| pause: a quiet tab on the bar can be muted from it too), 1 there muted.
 pub fn zan_media_bar_muted_state(tabs : Array[TabItem], active : Int, bar_muted : Int) -> Int {
   let split = zan_media_shown_split(tabs, active)
   for t in tabs {
     if t.id == bar_muted {
-      return if zan_media_on_screen(t, active, split) { -1 } else if t.muted { 1 } else if t.audible { 0 } else { -1 }
+      return if zan_media_on_screen(t, active, split) || t.discarded { -1 } else if t.muted { 1 } else { 0 }
     }
   }
   -1
 }
 
-///| The tab the bar shows: `held` (the one it shows now) while it can be shown, so it does not jump as others start
-///| or stop, else the first that plays unmuted, else the first there is; `None` when there is none.
-pub fn zan_media_pick(tabs : Array[TabItem], active : Int, held : Int, bar_muted : Int) -> Option[MediaPick] {
-  let c = zan_media_candidates(tabs, active, bar_muted)
+///| The tab the bar shows (`quiet` as zan_media_candidates): `held` (the one it shows now) while it can be shown, so
+///| it does not jump as others start or stop, else the first that plays unmuted, else the first there is; `None` when
+///| there is none.
+pub fn zan_media_pick(tabs : Array[TabItem], active : Int, held : Int, bar_muted : Int, quiet~ : Int = -1) -> Option[MediaPick] {
+  let c = zan_media_candidates(tabs, active, bar_muted, quiet~)
   let n = c.length()
   if n == 0 {
     return None
@@ -145,14 +157,49 @@ fn zan_media_btn(
   )
 }
 
+///| How the bar fades over the column's way (its room opening and closing, Invar's ~230ms ease-out): in a little
+///| slower than its room, so it is whole once its room is; out quicker, so it is gone before its room is.
+let zan_media_in : motion::Spec = motion::tween(260.0, ease=.Out)
+
+let zan_media_out : motion::Spec = motion::tween(150.0, ease=.Leave)
+
 fn build_media_bar(sb : view::View, store : SidebarStore) -> Unit {
   // `held`: the tab on the bar, so it stays put. `bar_muted`: the tab muted from the bar, kept there muted until it is
   // let play, stepped from, shown, closed, unmuted elsewhere, or the profile changes.
+  // `lapsed`: the tab whose grace ran out, quiet all of it, let go till it plays again.
   let held : signals::Signal[Int] = signals::signal(-1)
   let bar_muted : signals::Signal[Int] = signals::signal(-1)
+  let lapsed : signals::Signal[Int] = signals::signal(-1)
   let pick = signals::computed(fn(_) -> Option[MediaPick] {
-    zan_media_pick(store.snapshot.get().tabs, store.active_tab_id.get(), held.get(), bar_muted.get())
+    let h = held.get()
+    let quiet = if h != lapsed.get() { h } else { -1 }
+    zan_media_pick(store.snapshot.get().tabs, store.active_tab_id.get(), h, bar_muted.get(), quiet~)
   })
+  // The tab on the bar gone quiet (silent, unmuted) keeps it for ZAN_MEDIA_GRACE_MS, then is let go; its sound back,
+  // or the bar on another tab, ends the count. What takes it away for sure (shown, closed, discarded, muted elsewhere,
+  // another profile) does at once: it is no longer one pick can keep.
+  let grace_stop : signals::Ref[() -> Unit] = ui::ref_new(fn() { () })
+  sb.reacts(
+    fn() {
+      match pick.get() {
+        Some(p) => (p.tab.id, !p.tab.audible && !p.tab.muted)
+        None => (-1, false)
+      }
+    },
+    fn(st : (Int, Bool)) -> Unit {
+      let (id, quiet) = st
+      (grace_stop.v)()
+      grace_stop.v = fn() { () }
+      if id != -1 && quiet {
+        grace_stop.v = ui::after(sb, ZAN_MEDIA_GRACE_MS, later=true, fn() {
+          grace_stop.v = fn() { () }
+          lapsed.set(id)
+        })
+      } else if id != -1 && lapsed.untracked() == id {
+        lapsed.set(-1)
+      }
+    },
+  )
   // `held` follows the tab shown, also when it was let go of and the same tab is picked again.
   sb.reacts(fn() { (match pick.get() { Some(p) => p.tab.id; None => -1 }, held.get()) }, fn(st : (Int, Int)) -> Unit {
     let (id, _) = st
@@ -160,20 +207,26 @@ fn build_media_bar(sb : view::View, store : SidebarStore) -> Unit {
       held.set(id)
     }
   })
-  // Unmuted counts only once the host has said muted: the press sets `bar_muted` before the snapshot catches up.
+  // Unmuted counts only once the host has said muted: the press sets `bar_muted` before the snapshot catches up. Off
+  // the bar before the host said so (its grace over, another taking the bar), it is let go: muted later elsewhere, it
+  // is not one muted from the bar.
   let seen_muted : signals::Ref[Bool] = ui::ref_new(false)
   sb.reacts(
     fn() {
       let id = bar_muted.get()
-      if id == -1 { (-1, -1) } else { (id, zan_media_bar_muted_state(store.snapshot.get().tabs, store.active_tab_id.get(), id)) }
+      if id == -1 {
+        (-1, -1, false)
+      } else {
+        (id, zan_media_bar_muted_state(store.snapshot.get().tabs, store.active_tab_id.get(), id), held.get() == id)
+      }
     },
-    fn(st : (Int, Int)) -> Unit {
-      let (id, state) = st
+    fn(st : (Int, Int, Bool)) -> Unit {
+      let (id, state, on_bar) = st
       if id == -1 {
         seen_muted.v = false
       } else if state == 1 {
         seen_muted.v = true
-      } else if state == -1 || seen_muted.v {
+      } else if state == -1 || seen_muted.v || !on_bar {
         seen_muted.v = false
         bar_muted.set(-1)
       }
@@ -188,8 +241,28 @@ fn build_media_bar(sb : view::View, store : SidebarStore) -> Unit {
     profile.v = id
     if held.untracked() != -1 { held.set(-1) }
     if bar_muted.untracked() != -1 { bar_muted.set(-1) }
+    if lapsed.untracked() != -1 { lapsed.set(-1) }
   })
-  sb.show(fn() { pick.get() is Some(_) }, at_once=true, fn(bar : view::View) -> Unit {
+  // In and out on its way: the column's, opening its room as it comes and closing it as it goes (at once where motion
+  // is reduced), told as a transition within its own holder, so nothing else the same snapshot changes moves with it.
+  // Over that the card fades, a touch smaller as it is fainter, grown from its foot: a look of its holder's (the card
+  // itself drawn as it was while its room closes).
+  let shown : signals::Signal[Bool] = signals::signal(signals::untracked(fn() { pick.get() is Some(_) }))
+  let fade = motion::NodeWay::new(if shown.untracked() { 1.0 } else { 0.0 })
+  let holder = sb.box(fn(h : view::View) -> Unit {
+    let _ = h
+    .rigid()
+    .alpha(view::Live::By(fn() { fade.shown(h) }))
+    .scale(view::Live::By(fn() { 0.96 + 0.04 * fade.shown(h) }), about=view::Pivot::At(0.5, 1.0))
+  })
+  sb.reacts(fn() { pick.get() is Some(_) }, fn(on : Bool) -> Unit {
+    if shown.untracked() != on {
+      let to = if on { 1.0 } else { 0.0 }
+      if ui::reduced_motion() { fade.put(to) } else { fade.go(holder, to, if on { zan_media_in } else { zan_media_out }) }
+      view::transition(fn() { shown.set(on) }, within=holder)
+    }
+  })
+  holder.show(fn() { shown.get() }, fn(bar : view::View) -> Unit {
     let last : signals::Ref[MediaPick] = ui::ref_new(match signals::untracked(fn() { pick.get() }) {
       Some(p) => p
       None => MediaPick::{ tab: TabItem::empty(-1), index: 0, count: 0 }
