@@ -503,6 +503,7 @@ jobs:
             if errorlevel 1 exit /b 1
           )
           set "CPATH=%CD%\.pion\runtime"
+          set "PION_SRC=%CD%\ui\deps\pion"
           set "PION_CACHE_DIR=%RUNNER_TEMP%\pion-cas"
           mkdir ui\out 2>nul
           "%PIONC%" test ui/packages/zan_shell

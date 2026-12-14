@@ -11,6 +11,10 @@ from runtime_inventory import TABLE, check_tree, table
 root = Path.cwd()
 package = root / "ui/packages/zan_shell"
 pion = os.environ["PIONC"]
+# `{ std = true }` dependencies resolve in `$PION_SRC/std`: the std/ fetch-deps.sh pins in ui/deps/pion unless set (as
+# verify-native-ui.sh does).
+if not os.environ.get("PION_SRC") and (root / "ui/deps/pion/std/os/pion.toml").is_file():
+    os.environ["PION_SRC"] = str(root / "ui/deps/pion")
 reviewed = table(TABLE.read_text(encoding="utf8").splitlines())
 with tempfile.TemporaryDirectory(prefix=".inventory-out-") as inv_dir:
     inv_out = Path(inv_dir) / "inventory.tsv"

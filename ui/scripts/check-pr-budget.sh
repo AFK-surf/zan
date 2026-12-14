@@ -94,24 +94,27 @@ if [ "$BASE_OK" -eq 1 ]; then
   fi
 fi
 
-# 2b. If ui/deps/invar exists locally, verify its git metadata and exact 40-char HEAD match ui/deps.env INVAR_REV.
-if [ -d "$ROOT/ui/deps/invar" ]; then
-  if [ ! -e "$ROOT/ui/deps/invar/.git" ]; then
-    echo "ERROR: local ui/deps/invar exists without git metadata (.git missing); cannot prove INVAR_REV provenance." >&2
+# 2b. If ui/deps/invar or ui/deps/pion (fetch-deps.sh's pinned std/) exists locally, verify its git metadata and
+# that its HEAD is exactly the full 40-char ui/deps.env INVAR_REV / PION_REV.
+for DEP in invar pion; do
+  [ -d "$ROOT/ui/deps/$DEP" ] || continue
+  KEY="$(printf '%s' "$DEP" | tr '[:lower:]' '[:upper:]')_REV"
+  if [ ! -e "$ROOT/ui/deps/$DEP/.git" ]; then
+    echo "ERROR: local ui/deps/$DEP exists without git metadata (.git missing); cannot prove $KEY provenance." >&2
     exit 1
   fi
-  PIN_INVAR="$(grep -E '^INVAR_REV=' "$ROOT/ui/deps.env" | cut -d= -f2 | tr -d '[:space:]')"
-  if ! printf '%s\n' "$PIN_INVAR" | grep -qE '^[0-9a-f]{40}$'; then
-    echo "ERROR: ui/deps.env INVAR_REV (${PIN_INVAR:-missing}) must be a full 40-char commit SHA (required by fetch-deps.sh)." >&2
+  PIN="$(grep -E "^${KEY}=" "$ROOT/ui/deps.env" | cut -d= -f2 | tr -d '[:space:]')"
+  if ! printf '%s\n' "$PIN" | grep -qE '^[0-9a-f]{40}$'; then
+    echo "ERROR: ui/deps.env $KEY (${PIN:-missing}) must be a full 40-char commit SHA (required by fetch-deps.sh)." >&2
     exit 1
   fi
-  ACTUAL_INVAR="$(git -C "$ROOT/ui/deps/invar" rev-parse HEAD 2>/dev/null || true)"
-  if [ "$ACTUAL_INVAR" != "$PIN_INVAR" ]; then
-    echo "ERROR: local ui/deps/invar HEAD (${ACTUAL_INVAR:-missing}) does not match ui/deps.env INVAR_REV (${PIN_INVAR}). Update ui/deps/invar cleanly to ${PIN_INVAR} (or run bash ui/scripts/fetch-deps.sh on a clean checkout)." >&2
+  ACTUAL="$(git -C "$ROOT/ui/deps/$DEP" rev-parse HEAD 2>/dev/null || true)"
+  if [ "$ACTUAL" != "$PIN" ]; then
+    echo "ERROR: local ui/deps/$DEP HEAD (${ACTUAL:-missing}) does not match ui/deps.env $KEY (${PIN}). Update ui/deps/$DEP cleanly to ${PIN} (or run bash ui/scripts/fetch-deps.sh on a clean checkout)." >&2
     exit 1
   fi
-  echo "INVAR_PIN_CHECK_OK: ${ACTUAL_INVAR:0:12}"
-fi
+  echo "$(printf '%s' "$DEP" | tr '[:lower:]' '[:upper:]')_PIN_CHECK_OK: ${ACTUAL:0:12}"
+done
 
 # 3. Pure C++20 offline modules & policy headers must stay clean under -Wunsafe-buffer-usage -Werror.
 CXX_BIN="${CXX:-clang++}"

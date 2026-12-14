@@ -1,7 +1,7 @@
 import "codec"
-import "collections"
+import "json"
 
-#derive(Eq)
+#derive(Eq, Json)
 pub struct PopupRect {
   x : Int
   y : Int
@@ -31,26 +31,11 @@ fn popup_placement(area : PopupRect, anchor : PopupRect, card_w : Int, card_h : 
   Some(PopupRect::{ x, y, w, h })
 }
 
-fn PopupRect::json(self : PopupRect) -> codec::Json {
-  let obj : collections::OrderedMap[String, codec::Json] = collections::OrderedMap::new()
-  obj.set("x", codec::Json::number(self.x.to_double()))
-  obj.set("y", codec::Json::number(self.y.to_double()))
-  obj.set("w", codec::Json::number(self.w.to_double()))
-  obj.set("h", codec::Json::number(self.h.to_double()))
-  codec::Json::object(obj)
-}
-
 fn popup_work_area(raw : String) -> Option[PopupRect] {
-  match codec::parse_json(raw) {
-    Ok(codec::Json::Object(obj)) => {
-      let x = json_int(obj, "x", -65537)
-      let y = json_int(obj, "y", -65537)
-      let w = json_int(obj, "w", 0)
-      let h = json_int(obj, "h", 0)
-      if x < -65536 || x > 65536 || y < -65536 || y > 65536 ||
-          w <= 0 || w > 65536 || h <= 0 || h > 65536 { return None }
-      Some(PopupRect::{x, y, w, h})
-    }
+  let parsed : Result[PopupRect, json::DecodeError] = json::from_str(raw)
+  match parsed {
+    Ok(r) if r.x >= -65536 && r.x <= 65536 && r.y >= -65536 && r.y <= 65536 &&
+        r.w > 0 && r.w <= 65536 && r.h > 0 && r.h <= 65536 => Some(r)
     _ => None
   }
 }
@@ -62,16 +47,24 @@ let POPUP_PAYLOAD_BYTES : Int = 8192
 
 fn popup_payload(kind : String, target : String) -> String { json_obj_str2("kind", kind, "target", target) }
 
+/// `popupOpen`'s parameters.
+#derive(Json)
+#json(rename_all = "camelCase")
+struct PopupOpenParams {
+  popup_id : String
+  opener_token : String
+  input_source : String
+  payload : String
+  anchor_local_dip : PopupRect
+  bounds_local_dip : PopupRect
+}
+
 fn popup_open_json(id : String, token : String, kind : String, target : String,
                    keyboard : Bool, anchor : PopupRect, placement : PopupRect) -> String {
-  let obj : collections::OrderedMap[String, codec::Json] = collections::OrderedMap::new()
-  obj.set("popupId", codec::Json::string(id))
-  obj.set("openerToken", codec::Json::string(token))
-  obj.set("inputSource", codec::Json::string(if keyboard { "keyboard" } else { "pointer" }))
-  obj.set("payload", codec::Json::string(popup_payload(kind, target)))
-  obj.set("anchorLocalDip", anchor.json())
-  obj.set("boundsLocalDip", placement.json())
-  codec::Json::object(obj).stringify()
+  json::to_string(PopupOpenParams::{
+    popup_id: id, opener_token: token, input_source: if keyboard { "keyboard" } else { "pointer" },
+    payload: popup_payload(kind, target), anchor_local_dip: anchor, bounds_local_dip: placement,
+  })
 }
 
 #derive(Eq)
@@ -149,14 +142,30 @@ fn PopupMenuState::message(self : PopupMenuState, reason : String, bounds : Opti
   popup_message(self.window_id, self.id, self.generation, reason, bounds)
 }
 
+/// `popupUpdate`'s parameters (new bounds) and `popupClose`'s (a reason).
+#derive(Json)
+#json(rename_all = "camelCase")
+struct PopupUpdateParams {
+  window_id : String
+  popup_id : String
+  generation : Int
+  bounds_local_dip : PopupRect
+}
+
+#derive(Json)
+#json(rename_all = "camelCase")
+struct PopupCloseParams {
+  window_id : String
+  popup_id : String
+  generation : Int
+  reason : String
+}
+
 fn popup_message(window : String, id : String, gen : Int, reason : String, bounds : Option[PopupRect]) -> String {
-  let obj : collections::OrderedMap[String, codec::Json] = collections::OrderedMap::new()
-  obj.set("windowId", codec::Json::string(window))
-  obj.set("popupId", codec::Json::string(id))
-  obj.set("generation", codec::Json::number(gen.to_double()))
-  if bounds is Some(rect) { obj.set("boundsLocalDip", rect.json()) }
-  if reason != "" { obj.set("reason", codec::Json::string(reason)) }
-  codec::Json::object(obj).stringify()
+  match bounds {
+    Some(rect) => json::to_string(PopupUpdateParams::{ window_id: window, popup_id: id, generation: gen, bounds_local_dip: rect })
+    None => json::to_string(PopupCloseParams::{ window_id: window, popup_id: id, generation: gen, reason })
+  }
 }
 
 #derive(Eq)

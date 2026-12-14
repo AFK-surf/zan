@@ -44,6 +44,9 @@ if [ -z "${PIONC:-}" ]; then
   fi
 fi
 PIONC="${PIONC:-pionc}"
+# `{ std = true }` dependencies (std/json, ...) resolve in `$PION_SRC/std`: default it to the std/ fetch-deps.sh pins
+# to PION_REV in ui/deps/pion (a toolchain from ~/.cache/shelf or CI's toolchain cache has none beside it).
+if [ -z "${PION_SRC:-}" ] && [ -f "$ROOT/ui/deps/pion/std/os/pion.toml" ]; then export PION_SRC="$ROOT/ui/deps/pion"; fi
 
 # Which steps run: all of them by default (what to run before a push), or one of CI's two halves. `--offline-only`
 # is steps 1-1b, which need no toolchain and no Mac (CI's Linux native-ui-offline job); `--macos-only` is steps 2-4,
