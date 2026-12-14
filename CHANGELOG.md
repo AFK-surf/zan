@@ -6,6 +6,21 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-14
+
+### Added
+- **Site Boosts & Settings manager (#443, #459)**: Customize any website with live color palette, typography, element Zap picker, and custom CSS, plus a dedicated Boosts management page in Settings with a wide CSS editor.
+- **Native Split View drag-and-drop & tab tear-off (#456, #470, #476)**: Drag sidebar tabs onto page edges to open Split View via Chromium's native multi-contents drop target, with a floating upright/sideways drag preview card, center highlight to activate, drag-to-swap/unsplit, and drop outside the window to tear off into a new window at the drop point.
+- **Collapsed Icon Rail on left or right (#471, #474, #475)**: Switch Sidebar Style between `Expanded` and `Collapsed`, place the 60pt Collapsed rail on the `Left` or `Right` edge, and view paired Split View tabs in a unified vertical pill card (with macOS traffic lights tucked into a top strip when the toolbar is hidden).
+- **Optional right-edge Web-App sidebar (#469, #473)**: Enable a native 46pt right-edge Web-App icon rail and keep-alive side panel from Settings (off by default; coexists cleanly with Left or Right Collapsed rails).
+
+### Fixed & Improved
+- **Sidebar & Settings polish (#447, #457, #458, #472)**: Smooth landing transitions when dropping tabs into groups, flicker-free Now Playing & tab audio badges across brief audio pauses, aligned Settings add rows with Enter-to-create (no trailing Add buttons) and whole-row clickable Favorites, and warm-mounted Settings for faster reopen.
+- **Platform identity & Peek reliability**: Native macOS `zan.icns` app icon, Windows taskbar `AppUserModelID` / relaunch / `Sec-CH-UA` brand identity, Windows Peek rail click-through & flash-free open/close with refined light/dark neutral surfaces, and Windows webpage context-menu child-HWND sync.
+
+### Engine
+- Rebuilt `darwin-arm64` and `win32-x64` hosts on Chromium `160.0.8195.19` (`62dc39f8`) with Pion `12911f56` and Invar `491d5c26` (retiring Win32 subclassing & `DWMWA_CLOAK` host workarounds via first-class embed flags and cross-platform pre-show presentation), with `0.4.13 → 0.5.0` `.zdelta` patches (`11.5 MB` macOS / `23.7 MB` Windows).
+
 ## [0.4.13] - 2026-12-13
 
 ### Added
