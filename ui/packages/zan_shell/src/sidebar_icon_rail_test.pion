@@ -81,12 +81,65 @@ test "Icon Rail: centred icons inside 60pt, light and dark, no title, no clipped
         let (_, _, w, h) = t.get(view::Role::Button, label=label).rect
         debug_assert(w == 40.0 && h == 36.0, "\{label} is Zen's 40 x 36 collapsed tab (\{w} x \{h})")
       }
-      // (a Split View's two tabs stacked in one card, the playing tab's speaker on its corner)
+      // (a Split View's two tabs stacked in one 44 x 80 card centred on the rail, a 2pt rim round them and 4pt between)
       let split = t.get(view::Role::Group, label="Split View").rect
-      let (_, y1, _, _) = t.get(view::Role::Button, label="Today 1").rect
+      let (x1, y1, _, _) = t.get(view::Role::Button, label="Today 1").rect
       let (_, y2, _, h2) = t.get(view::Role::Button, label="Today 2").rect
       debug_assert(split.1 <= y1 && y2 + h2 <= split.1 + split.3, "the Split View card holds both its tabs")
+      debug_assert(split.2 == 44.0 && split.3 == 80.0 && split.0 == 8.0, "Zen's 44 x 80 card centred on the rail: \{split.0},\{split.2}x\{split.3}")
+      debug_assert(x1 == split.0 + 2.0 && y1 == split.1 + 2.0 && y2 == y1 + 40.0, "a 2pt rim, 4pt between the tiles")
       debug_assert(t.query(view::Role::Group, label="Split View") is Some(_), "one Split View card")
+      t.dispose()
+    }
+  })
+}
+
+test "Icon Rail: a Split View is one card, lit while either tab is shown with the focused pane washed inside it" {
+  with_zan_test_globals(fn() {
+    for dark in [false, true] {
+      let calls : Array[String] = []
+      let store = SidebarStore::new(4312, fn(m, p) { calls.push("\{m}:\{p}") }, fn(_, _, _, _) { () })
+      let card_of = fn(t : ui::Tester) -> (Int64, Int, Int) {
+        // (the card's ground, and how many of its tiles carry the focused pane's wash or the selected lift's card)
+        let (cx, cy, _, _) = t.get(view::Role::Group, label="Split View").rect
+        let mut ground = -1L
+        let mut washed = 0
+        let mut stray = 0
+        for d in t.drawn() {
+          if d.x == cx && d.y == cy && d.w == 44.0 && d.h == 80.0 && d.radius == shell_ui::SHELL_RAIL_SPLIT_R {
+            ground = d.ground
+          } else if d.w == 40.0 && d.h == 36.0 && d.x == cx + 2.0 && d.y >= cy && d.y + d.h <= cy + 80.0 && d.ground != 0L {
+            if d.ground == shell_ui::shell_split_slot_active_wash(dark) { washed = washed + 1 } else { stray = stray + 1 }
+          }
+        }
+        (ground, washed, stray)
+      }
+      for active in [100, 101, 102] {
+        let tag = "split-\{dark}-\{active}"
+        store.apply_snapshot(parse_snapshot_json(rail_snapshot(SIDEBAR_MODE_ICON_RAIL, 60, dark=dark, active=active)))
+        let t = rail_tester(store, 60.0)
+        t.run_for(400.0)
+        lg::assert_apple_ui(t, label=tag)
+        t.assert_shadow_clip(sigma=2.5, include_viewport=true, label=tag)
+        debug_assert(t.contrast_faults().length() == 0, "\{tag} contrast faults: \{t.contrast_faults().join(" | ")}")
+        let (ground, washed, stray) = card_of(t)
+        debug_assert(ground != -1L, "\{tag}: the card is drawn")
+        let lit = active != 100
+        let alpha = ground & 0xFFL
+        let strong = shell_ui::shell_wash_strong(dark) & 0xFFL
+        debug_assert((alpha == strong) == lit, "\{tag}: the card is Zen's selected card only while one of its tabs is shown (alpha \{alpha})")
+        debug_assert(washed == (if lit { 1 } else { 0 }) && stray == 0, "\{tag}: only the focused pane is washed, no tile lifts on its own (\{washed}, \{stray})")
+        debug_assert(t.query(view::Role::Group, label="Split View") is Some(_) && t.find("Today 1") is None, "\{tag}: one card, no titles")
+        t.dispose()
+      }
+      // Each tab keeps its own press and menu.
+      let t = rail_tester(store, 60.0)
+      t.run_for(250.0)
+      for id in [101, 102] {
+        calls.clear()
+        t.click(view::Role::Button, label="Today \{id - 100}")
+        debug_assert(calls.contains("activateTab:{\"id\":\{id}}"), "Today \{id - 100} selects its own tab: \{calls.join(" | ")}")
+      }
       t.dispose()
     }
   })
