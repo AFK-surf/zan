@@ -66,6 +66,7 @@ HARNESS_CODE = (
 #include <utility>
 #include <vector>
 
+#include "chrome/browser/ui/zan/zan_sidebar_mode_policy.h"
 #include "chrome/browser/ui/zan/zan_toast_policy.h"
 
 #define BUILDFLAG(x) 0

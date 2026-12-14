@@ -1,0 +1,304 @@
+// The optional Icon Rail sidebar style (Zen's collapsed rail, `zan.sidebar_mode` = "icon_rail"): the Arc sidebar stays
+// the default and unchanged; the rail draws centred icons inside its 60pt, presses reach the host, and its top button
+// returns to the Arc sidebar.
+
+import "lg"
+import "ui"
+import "view"
+
+/// A window of `n` Today tabs (the first active and playing, the second and third one Split View unless `split` is
+/// false) beside two Essentials, a folder of one tab (closed when `folded`) and two Pinned tabs, the sidebar style
+/// `mode` ("" says none, as an older host does), `extra` more of the snapshot's fields.
+fn rail_snapshot(mode : String, width : Int, n~ : Int = 4, dark~ : Bool = false, split~ : Bool = true, folded~ : Bool = false, active~ : Int = 100, extra~ : String = "") -> String {
+  let tabs : Array[String] = [
+    "{\"id\":10,\"title\":\"Folder Spec\",\"url\":\"https://spec.example.com\",\"spaceId\":\"sp-work\",\"pinned\":true,\"folderId\":\"fl\"}",
+    "{\"id\":11,\"title\":\"Pinned Mail\",\"url\":\"https://mail.example.com\",\"spaceId\":\"sp-work\",\"pinned\":true}",
+    "{\"id\":12,\"title\":\"Pinned Board\",\"url\":\"https://board.example.com\",\"spaceId\":\"sp-work\",\"pinned\":true}",
+  ]
+  for i in 0..<n {
+    let id = 100 + i
+    let split = if split && (i == 1 || i == 2) { ",\"splitId\":\"s1\"" } else { "" }
+    let audio = if i == 0 { ",\"audible\":true" } else { "" }
+    tabs.push("{\"id\":\{id},\"title\":\"Today \{i}\",\"url\":\"https://site\{i}.example.com\",\"spaceId\":\"sp-work\"\{split}\{audio}}")
+  }
+  let mode_json = if mode == "" { "" } else { ",\"sidebarMode\":\"\{mode}\"" }
+  "{\"windowId\":\"w-rail\",\"darkMode\":\{dark},\"activeProfileId\":\"Default\",\"activeSpaceId\":\"sp-work\",\"activeTabId\":\{active},\"activeUrl\":\"https://site0.example.com\",\"sidebarWidth\":\{width}\{mode_json}\{extra},\"folders\":[{\"id\":\"fl\",\"name\":\"Design Docs\",\"spaceId\":\"sp-work\",\"collapsed\":\{folded}}],\"spaces\":[{\"id\":\"sp-work\",\"name\":\"Work\",\"profileId\":\"Default\"},{\"id\":\"sp-read\",\"name\":\"Reading\",\"profileId\":\"Default\"}],\"favorites\":[{\"id\":\"f1\",\"title\":\"Docs\",\"url\":\"https://docs.example.com\"},{\"id\":\"f2\",\"title\":\"Calendar\",\"url\":\"https://calendar.example.com\"}],\"tabs\":[" +
+  tabs.join(",") +
+  "]}"
+}
+
+fn rail_tester(store : SidebarStore, w : Double, h~ : Double = 720.0) -> ui::Tester {
+  ui::Tester::tree(
+    fn(root : view::View) -> Unit { build_sidebar_view(root, store) },
+    w=w,
+    h=h,
+    theme=lg::ui_theme,
+    scroll_each_limit=200,
+    fanout_limit=64,
+  )
+}
+
+test "Icon Rail: Arc stays the default, and an older host's snapshot draws it" {
+  with_zan_test_globals(fn() {
+    let store = SidebarStore::new(4301, fn(_, _) { () }, fn(_, _, _, _) { () })
+    for mode in ["", "arc", "Icon_Rail", "compact"] {
+      store.apply_snapshot(parse_snapshot_json(rail_snapshot(mode, 240)))
+      debug_assert(store.sidebar_mode.get() == SIDEBAR_MODE_ARC, "sidebarMode \"\{mode}\" draws the Arc sidebar")
+    }
+    let t = rail_tester(store, 240.0)
+    t.run_for(250.0)
+    debug_assert(t.query(view::Role::Button, label="Toggle Sidebar") is Some(_), "the Arc top row")
+    debug_assert(t.query(view::Role::Button, label="Expand Sidebar") is None, "no rail")
+    debug_assert(t.find("Today 3") is Some(_), "Arc rows keep their titles")
+    t.dispose()
+  })
+}
+
+test "Icon Rail: centred icons inside 60pt, light and dark, no title, no clipped shadow, fan-out within 64" {
+  with_zan_test_globals(fn() {
+    for dark in [false, true] {
+      let store = SidebarStore::new(4302, fn(_, _) { () }, fn(_, _, _, _) { () })
+      store.apply_snapshot(parse_snapshot_json(rail_snapshot(SIDEBAR_MODE_ICON_RAIL, 60, n=70, dark=dark)))
+      debug_assert(store.sidebar_width.get() == 60, "the rail's width is taken from the host")
+      let t = rail_tester(store, 60.0, h=1400.0)
+      t.run_for(250.0)
+      let tag = if dark { "rail-dark" } else { "rail-light" }
+      lg::assert_apple_ui(t, label=tag)
+      t.assert_shadow_clip(sigma=2.5, include_viewport=true, label=tag)
+      debug_assert(t.contrast_faults().length() == 0, "\{tag} contrast faults: \{t.contrast_faults().join(" | ")}")
+      debug_assert(t.fanout_faults().length() == 0, "\{tag} fan-out <= 64: \{t.fanout_faults().join(" | ")}")
+      debug_assert(t.query(view::Role::Button, label="Toggle Sidebar") is None, "the Arc top row is gone")
+      for title in ["Pinned Mail", "Today 0", "Today 5"] {
+        debug_assert(t.find(title) is None, "\{title}: no title is drawn on the rail")
+      }
+      for label in ["Expand Sidebar", "Docs", "Calendar", "Folder Design Docs", "Folder Spec", "Pinned Mail", "Pinned Board", "Today 0", "Today 1", "Today 2", "Today 3", "New Tab", "Space Work"] {
+        let (x, _, w, _) = t.get(view::Role::Button, label=label).rect
+        debug_assert(x >= 0.0 && x + w <= 60.0, "\{label} stays inside the rail (x=\{x}, w=\{w})")
+        let c = x + w / 2.0
+        debug_assert((c - 60.0 / 2.0).abs() < 0.6, "\{label} is centred on the rail (\{c} vs 30)")
+      }
+      for label in ["Docs", "Pinned Mail", "Today 0"] {
+        let (_, _, w, h) = t.get(view::Role::Button, label=label).rect
+        debug_assert(w == 40.0 && h == 36.0, "\{label} is Zen's 40 x 36 collapsed tab (\{w} x \{h})")
+      }
+      // (a Split View's two tabs stacked in one card, the playing tab's speaker on its corner)
+      let split = t.get(view::Role::Group, label="Split View").rect
+      let (_, y1, _, _) = t.get(view::Role::Button, label="Today 1").rect
+      let (_, y2, _, h2) = t.get(view::Role::Button, label="Today 2").rect
+      debug_assert(split.1 <= y1 && y2 + h2 <= split.1 + split.3, "the Split View card holds both its tabs")
+      debug_assert(t.query(view::Role::Group, label="Split View") is Some(_), "one Split View card")
+      t.dispose()
+    }
+  })
+}
+
+test "Icon Rail: presses reach the host, and the top button returns to the Arc sidebar at its own width" {
+  with_zan_test_globals(fn() {
+    let calls : Array[String] = []
+    let store = SidebarStore::new(4303, fn(m, p) { calls.push("\{m}:\{p}") }, fn(_, _, _, _) { () })
+    store.apply_snapshot(parse_snapshot_json(rail_snapshot(SIDEBAR_MODE_ICON_RAIL, 60)))
+    let t = rail_tester(store, 60.0)
+    t.run_for(250.0)
+    t.click(view::Role::Button, label="Today 3")
+    debug_assert(calls.contains("activateTab:{\"id\":103}"), "a tab's icon selects it: \{calls.join(" | ")}")
+    t.click(view::Role::Button, label="New Tab")
+    debug_assert(calls.contains("openCommandOverlay:{\"intent\":\"newTab\",\"scope\":\"all\"}"), "New Tab opens the address panel: \{calls.join(" | ")}")
+    t.click(view::Role::Button, label="Space Reading")
+    debug_assert(calls.contains("showProfileInWindow:" + json_obj_space_switch("Default", "sp-read")), "a Space's dot switches to it: \{calls.join(" | ")}")
+    calls.clear()
+    t.click(view::Role::Button, label="Expand Sidebar")
+    debug_assert(calls == ["setSidebarMode:{\"mode\":\"arc\"}"], "the top button asks for the Arc sidebar: \{calls.join(" | ")}")
+    // The host answers with the Arc sidebar at the width the person chose for it.
+    store.apply_snapshot(parse_snapshot_json(rail_snapshot(SIDEBAR_MODE_ARC, 333)))
+    t.resize(333.0, 720.0)
+    t.run_for(250.0)
+    debug_assert(store.sidebar_width.get() == 333, "the Arc width comes back")
+    debug_assert(t.query(view::Role::Button, label="Expand Sidebar") is None, "the rail is gone")
+    debug_assert(t.query(view::Role::Button, label="Toggle Sidebar") is Some(_), "the Arc sidebar is back")
+    debug_assert(t.find("Today 3") is Some(_), "with its titles")
+    t.dispose()
+  })
+}
+
+test "Icon Rail: with no Split View the list spans the rail and a selected tile's lift is not cut; floating, the same" {
+  with_zan_test_globals(fn() {
+    for floating in [false, true] {
+      let extra = if floating { ",\"sidebarPresentation\":\"floating\"" } else { "" }
+      let w = if floating { 61 } else { 60 }
+      for active in [100, 11, 10] {
+        let store = SidebarStore::new(4306, fn(_, _) { () }, fn(_, _, _, _) { () })
+        store.apply_snapshot(parse_snapshot_json(rail_snapshot(SIDEBAR_MODE_ICON_RAIL, w, split=false, active=active, extra=extra)))
+        let t = rail_tester(store, w.to_double())
+        t.run_for(250.0)
+        let tag = "rail-no-split-\{floating}-\{active}"
+        t.assert_shadow_clip(sigma=2.5, include_viewport=true, label=tag)
+        debug_assert(t.query(view::Role::Group, label="Split View") is None, "\{tag}: no Split View")
+        for label in ["Expand Sidebar", "Docs", "Pinned Mail", "Today 1", "New Tab"] {
+          let (x, _, bw, _) = t.get(view::Role::Button, label=label).rect
+          debug_assert((x + bw / 2.0 - w.to_double() / 2.0).abs() < 0.6, "\{tag}: \{label} centred (x=\{x})")
+        }
+        t.dispose()
+      }
+    }
+  })
+}
+
+test "Icon Rail: the window moves from the band over the rail, the traffic lights' row on macOS, and nothing is counted twice" {
+  with_zan_test_globals(fn() {
+    for inset in [0, 78] {
+      let rects : Array[(Double, Double, Double, Double)] = []
+      let store = SidebarStore::new(4307, fn(_, _) { () }, fn(x, y, w, h) { rects.push((x, y, w, h)) })
+      store.apply_snapshot(parse_snapshot_json(rail_snapshot(SIDEBAR_MODE_ICON_RAIL, if inset > 0 { 80 } else { 60 }, extra=",\"leadingInset\":\{inset},\"topInset\":0")))
+      let w = if inset > 0 { 80.0 } else { 60.0 }
+      let t = ui::Tester::tree(fn(root : view::View) -> Unit { build_sidebar_view(root, store) }, w=w, h=720.0, theme=lg::ui_theme, platform=if inset > 0 { 0 } else { 3 })
+      t.run_for(250.0)
+      debug_assert(rects.length() > 0, "a drag area is reported")
+      let (dx, dy, dw, dh) = rects[rects.length() - 1]
+      let band = if inset > 0 { shell_ui::SHELL_TOP_ROW_H } else { 12.0 }
+      debug_assert(dx == 0.0 && dy == 0.0 && dw == w && dh == band, "inset \{inset}: the drag band spans the rail's top (\{dx},\{dy},\{dw},\{dh})")
+      let (_, by, _, _) = t.get(view::Role::Button, label="Expand Sidebar").rect
+      debug_assert(by >= dh && by < dh + 8.0, "inset \{inset}: Expand Sidebar sits right under the band, never under it (y=\{by})")
+      t.dispose()
+    }
+  })
+}
+
+test "Icon Rail: an Essential's menu opens in the host's popup from a press or the keys, and lists the Essential's actions" {
+  with_zan_test_globals(fn() {
+    let calls : Array[(String, String)] = []
+    let store = SidebarStore::new(4308, fn(m, p) { calls.push((m, p)) }, fn(_, _, _, _) { () })
+    store.apply_snapshot(parse_snapshot_json(rail_snapshot(SIDEBAR_MODE_ICON_RAIL, 60, extra=",\"hostCaps\":{\"popupV1\":true}")))
+    let t = rail_tester(store, 60.0)
+    t.run_for(250.0)
+    let (x, y, w, h) = t.get(view::Role::Button, label="Docs").rect
+    t.right_click(x + w / 2.0, y + h / 2.0)
+    t.run_for(100.0)
+    debug_assert(store.context_menu_kind.untracked() == "favorite" && store.context_menu_target_id.untracked() == "f1", "the Essential's menu is asked for")
+    debug_assert(calls.length() > 0 && calls[calls.length() - 1].0 == "popupGeometry", "it goes to the host's popup, not into the rail")
+    debug_assert(t.query(view::Role::Region, label="Sidebar Context Menu") is None || store.popup.opening.v is Some(_), "the rail holds no menu of its own")
+    store.close_context_menu()
+    t.run_for(100.0)
+    // (from the keys: Shift+F10 on the focused tile)
+    calls.clear()
+    for _i in 0..<20 {
+      if t.get(view::Role::Button, label="Calendar").focused { break }
+      t.key(ui::key_tab)
+      t.draw()
+    }
+    debug_assert(t.get(view::Role::Button, label="Calendar").focused, "Tab reaches Calendar")
+    t.key(ui::key_code_f10, mods=ui::mod_shift_key)
+    t.run_for(100.0)
+    debug_assert(store.context_menu_target_id.untracked() == "f2" && calls.length() > 0 && calls[calls.length() - 1].0 == "popupGeometry", "Shift+F10 opens it too")
+    t.dispose()
+    // The popup draws the Essential's own actions, and they reach the host.
+    let pcalls : Array[(String, String)] = []
+    let pstore = SidebarStore::new(4309, fn(m, p) { pcalls.push((m, p)) }, fn(_, _, _, _) { () })
+    let anchor = PopupRect::{x:60, y:130, w:0, h:0}
+    let bounds = PopupRect::{x:60, y:122, w:212, h:300}
+    let raw = popup_open_json("item", "opener", "favorite", "f1", false, anchor, bounds)
+    let packet = raw.slice(0, raw.length() - 1) + ",\"windowId\":\"w-rail\",\"generation\":3,\"workAreaLocalDip\":{\"x\":0,\"y\":0,\"w\":920,\"h\":720}}"
+    pstore.apply_snapshot(parse_snapshot_json(rail_snapshot(SIDEBAR_MODE_ICON_RAIL, 60, extra=",\"overlay\":{\"intent\":\"popup\",\"open\":true,\"seq\":3,\"popup\":" + packet + "}")))
+    let tp = ui::Tester::tree(fn(root) { build_overlay_view(root, pstore) }, w=212.0, h=300.0, theme=lg::ui_theme)
+    tp.run_for(100.0)
+    pcalls.clear()
+    tp.click(view::Role::Button, label="Remove from Essentials")
+    tp.run_for(100.0)
+    let sent : Array[String] = []
+    for c in pcalls { if c.0 != "popupClose" && c.0 != "popupUpdate" { sent.push(c.0 + ":" + c.1) } }
+    debug_assert(sent.join(" | ") == "removeFavorite:{\"id\":\"f1\"}", "Remove from Essentials reaches the host: " + sent.join(" | "))
+    tp.dispose()
+  })
+}
+
+test "Icon Rail: a closed folder keeps the tab shown, an open one all its tabs, and its tile opens and closes it" {
+  with_zan_test_globals(fn() {
+    let calls : Array[String] = []
+    let store = SidebarStore::new(4310, fn(m, p) { calls.push("\{m}:\{p}") }, fn(_, _, _, _) { () })
+    store.apply_snapshot(parse_snapshot_json(rail_snapshot(SIDEBAR_MODE_ICON_RAIL, 60, folded=true)))
+    let t = rail_tester(store, 60.0)
+    t.run_for(250.0)
+    debug_assert(t.query(view::Role::Button, label="Folder Design Docs") is Some(_), "the folder's tile")
+    debug_assert(t.query(view::Role::Button, label="Folder Spec") is None, "closed: its tab not shown")
+    store.apply_snapshot(parse_snapshot_json(rail_snapshot(SIDEBAR_MODE_ICON_RAIL, 60, folded=true, active=10)))
+    t.run_for(250.0)
+    debug_assert(t.query(view::Role::Button, label="Folder Spec") is Some(_), "closed, the tab shown stays")
+    store.apply_snapshot(parse_snapshot_json(rail_snapshot(SIDEBAR_MODE_ICON_RAIL, 60)))
+    t.run_for(250.0)
+    debug_assert(t.query(view::Role::Button, label="Folder Spec") is Some(_), "open: its tabs under it")
+    calls.clear()
+    t.click(view::Role::Button, label="Folder Design Docs")
+    debug_assert(calls.length() > 0 && calls[calls.length() - 1].starts_with("toggleFolderCollapsed:"), "the tile opens and closes it: \{calls.join(" | ")}")
+    t.dispose()
+  })
+}
+
+test "Icon Rail: switching the tab shown, a title, loading and sound wakes no list past 64" {
+  with_zan_test_globals(fn() {
+    let store = SidebarStore::new(4311, fn(_, _) { () }, fn(_, _, _, _) { () })
+    store.apply_snapshot(parse_snapshot_json(rail_snapshot(SIDEBAR_MODE_ICON_RAIL, 60, n=70)))
+    let t = rail_tester(store, 60.0, h=1400.0)
+    t.run_for(250.0)
+    let changed = rail_snapshot(SIDEBAR_MODE_ICON_RAIL, 60, n=70, active=140)
+      .replace("\"title\":\"Today 5\"", "\"title\":\"Today Five\",\"loading\":true")
+      .replace("\"title\":\"Today 9\"", "\"title\":\"Today 9\",\"audible\":true")
+    store.apply_snapshot(parse_snapshot_json(changed))
+    t.run_for(250.0)
+    debug_assert(t.fanout_faults().length() == 0, "fan-out <= 64 after the changes: \{t.fanout_faults().join(" | ")}")
+    debug_assert(t.query(view::Role::Button, label="Today Five") is Some(_), "the retitled tile reads its tab")
+    t.dispose()
+  })
+}
+
+test "Icon Rail: switching styles closes the Arc sidebar's panels, menus and selection" {
+  with_zan_test_globals(fn() {
+    let store = SidebarStore::new(4312, fn(_, _) { () }, fn(_, _, _, _) { () })
+    store.apply_snapshot(parse_snapshot_json(rail_snapshot(SIDEBAR_MODE_ARC, 240, extra=",\"hostCaps\":{\"popupV1\":true,\"tabBatchV1\":true}")))
+    let t = rail_tester(store, 240.0)
+    t.run_for(250.0)
+    store.extensions_menu_open.set(true)
+    store.select_context_menu("app", "")
+    msel_click(t, "Today 0", ui::mod_cmd)
+    msel_click(t, "Today 3", ui::mod_cmd)
+    debug_assert(store.tab_selection.holds_many("103"), "two rows selected first")
+    store.apply_snapshot(parse_snapshot_json(rail_snapshot(SIDEBAR_MODE_ICON_RAIL, 60)))
+    t.resize(60.0, 720.0)
+    t.run_for(100.0)
+    debug_assert(!store.extensions_menu_open.untracked(), "the extensions menu closes")
+    debug_assert(store.context_menu_kind.untracked() == "", "the open menu closes")
+    debug_assert(!store.tab_selection.holds_many("103"), "the selection is let go")
+    t.dispose()
+  })
+}
+
+test "Icon Rail: reduced motion switches styles with no motion left running" {
+  with_zan_test_globals(fn() {
+    ui::set_reduced_motion(Some(true))
+    let store = SidebarStore::new(4304, fn(_, _) { () }, fn(_, _, _, _) { () })
+    store.apply_snapshot(parse_snapshot_json(rail_snapshot(SIDEBAR_MODE_ARC, 240)))
+    let t = rail_tester(store, 240.0)
+    t.run_for(50.0)
+    store.apply_snapshot(parse_snapshot_json(rail_snapshot(SIDEBAR_MODE_ICON_RAIL, 60)))
+    t.resize(60.0, 720.0)
+    t.run_for(16.0)
+    debug_assert(t.query(view::Role::Button, label="Expand Sidebar") is Some(_), "the rail shows on the next frame")
+    t.click(view::Role::Button, label="Today 2")
+    t.run_for(16.0)
+    t.dispose()
+    ui::set_reduced_motion(None)
+  })
+}
+
+test "Settings: Sidebar Style switches between Arc and Icon Rail" {
+  with_zan_test_globals(fn() {
+    let calls : Array[String] = []
+    let (t, store) = rows_open(4305, "all", calls=calls)
+    debug_assert(store.sidebar_mode.get() == SIDEBAR_MODE_ARC, "Arc by default")
+    calls.clear()
+    t.click(view::Role::Button, label="Sidebar Style: Icon Rail")
+    debug_assert(calls.contains("setSidebarMode:{\"mode\":\"icon_rail\"}"), "Icon Rail is asked for: \{calls.join(" | ")}")
+    calls.clear()
+    t.click(view::Role::Button, label="Sidebar Style: Arc")
+    debug_assert(calls.contains("setSidebarMode:{\"mode\":\"arc\"}"), "Arc is asked for: \{calls.join(" | ")}")
+    t.dispose()
+  })
+}

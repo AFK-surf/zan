@@ -203,6 +203,9 @@ fn SidebarStore::restore_popup_focus(self : SidebarStore, req : PopupAttempt, sn
       alive = true
     } else if req.kind == "folder" {
       for folder in snap.folders { if folder.id == req.target { alive = true; break } }
+    } else if req.kind == "favorite" || req.kind == "fitem" {
+      // (the Icon Rail's tile it was opened from: `refocus` finds it, or the sidebar itself takes the focus)
+      alive = true
     }
     self.popup.focused.v = match req.refocus(alive) {
       Some(node) => Some((req,node))
@@ -234,6 +237,11 @@ fn build_popup_menu(root : view::View, store : SidebarStore) -> Unit {
     fn(escape) { close(if escape { "escape" } else { "action" }) },
     outside=Some(fn() { close("outside") }),
     keys_by=fn() { match current() { Some(m) => m.keyboard; None => false } },
+    extra_rows=Some(fn(body : view::View, _max_h : () -> Double) {
+      build_essential_menu_rows(body, store, fn() { match current() { Some(m) => m.kind; None => "" } },
+        fn() { match current() { Some(m) => m.target; None => "" } }, fn() { close("action") })
+    }),
+    anchors_all=true,
     height_limit=Some(fn() { match current() { Some(m) => m.area.h.to_double(); None => 0.0 } }),
     measured=Some(fn(h) {
       guard store.popup.surface.untracked() is Some(m) &&

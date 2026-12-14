@@ -42,6 +42,12 @@ std::map<const BrowserWindowInterface*, bool>& ToolbarHiddenMap() {
   return *map;
 }
 
+std::map<const BrowserWindowInterface*, SidebarMode>& SidebarModeMap() {
+  static base::NoDestructor<std::map<const BrowserWindowInterface*, SidebarMode>>
+      map;
+  return *map;
+}
+
 std::map<const BrowserWindowInterface*, RegisteredShortcut>& ShortcutHandlerMap() {
   static base::NoDestructor<
       std::map<const BrowserWindowInterface*, RegisteredShortcut>>
@@ -209,11 +215,28 @@ bool IsTopToolbarHiddenForBrowser(const BrowserWindowInterface* browser) {
   return IsTopToolbarHiddenByDefault();
 }
 
+void SetSidebarModeForBrowser(const BrowserWindowInterface* browser,
+                              SidebarMode mode) {
+  if (!browser || browser->GetType() != BrowserWindowInterface::TYPE_NORMAL) {
+    return;
+  }
+  SidebarModeMap()[browser] = mode;
+}
+
+SidebarMode SidebarModeForBrowser(const BrowserWindowInterface* browser) {
+  if (!browser || !IsShellEnabled()) {
+    return SidebarMode::kArc;
+  }
+  auto it = SidebarModeMap().find(browser);
+  return it != SidebarModeMap().end() ? it->second : SidebarMode::kArc;
+}
+
 void ClearTopToolbarStateForBrowser(const BrowserWindowInterface* browser) {
   if (!browser) {
     return;
   }
   ToolbarHiddenMap().erase(browser);
+  SidebarModeMap().erase(browser);
   MemberHostMap().erase(browser);
   for (auto it = MemberHostMap().begin(); it != MemberHostMap().end();) {
     if (it->second == browser) {

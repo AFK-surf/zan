@@ -309,6 +309,8 @@ class ZanInvarSidebar : public TabStripModelObserver,
   bool TopToolbarPreferredVisible(BrowserWindowInterface* browser) const;
   void ApplyTopToolbarPreference();
   void OnTopToolbarPreferenceChanged();
+  void ApplySidebarModePreference();
+  void RelayoutForSidebarMode();
   void BindTopToolbarPreference(Profile* profile);
   void OnActiveProfileChanged(BrowserWindowInterface* host,
                               Profile* active_profile);
@@ -564,6 +566,7 @@ class ZanInvarSidebar : public TabStripModelObserver,
 
   PrefChangeRegistrar toolbar_pref_;
   PrefChangeRegistrar member_toolbar_pref_;
+  PrefChangeRegistrar sidebar_mode_pref_;
   base::CallbackListSubscription shared_store_subscription_;
   base::CallbackListSubscription window_group_subscription_;
   base::CallbackListSubscription collapse_subscription_;
