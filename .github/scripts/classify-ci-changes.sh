@@ -148,7 +148,8 @@ while IFS= read -r -d '' p; do
       browser=true
       ;;
     ui/scripts/*_test.py|ui/scripts/*_test.cc|ui/scripts/*_test.cc.in)
-      # an offline test beside its runners: both native UI jobs run it and the real browser cases never read it
+      # an offline test beside its runners: the native UI jobs run it (native-ui-offline on Linux, native-ui-win) and
+      # the real browser cases never read it
       # (a path below ui/scripts/, real_browser/ among them, is not one of these)
       ui=true
       case "${p#ui/scripts/}" in
