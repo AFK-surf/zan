@@ -13,6 +13,7 @@
 #include "base/files/file_path.h"
 #include "base/functional/callback_helpers.h"
 #include "base/memory/raw_ptr.h"
+#include "base/memory/raw_ptr_exclusion.h"
 #include "base/memory/weak_ptr.h"
 #include "base/scoped_observation.h"
 #include "base/task/cancelable_task_tracker.h"
@@ -24,6 +25,7 @@
 #include "chrome/browser/ui/tabs/tab_strip_model_observer.h"
 #include "chrome/browser/ui/zan/zan_address_anchor_policy.h"
 #include "chrome/browser/ui/zan/zan_essentials_policy.h"
+#include "chrome/browser/ui/zan/zan_hooks.h"
 #include "chrome/browser/ui/zan/zan_invar_abi.h"
 #include "chrome/browser/ui/zan/zan_pinned_tab_policy.h"
 #include "chrome/browser/ui/zan/zan_popup.h"
@@ -57,6 +59,7 @@ struct FaviconImageResult;
 
 namespace views {
 class NativeViewHost;
+class View;
 class Widget;
 }
 
@@ -527,7 +530,8 @@ class ZanInvarSidebar : public TabStripModelObserver,
     uint64_t drag_session_seq = 0;
     // Opaque registry key for whichever Browser's MultiContentsView currently
     // shows drop_target_view_ (never dereferenced; safe across Profile switch).
-    const BrowserWindowInterface* drop_target_browser = nullptr;
+    RAW_PTR_EXCLUSION const BrowserWindowInterface* drop_target_browser =
+        nullptr;
   };
 
   ActiveWebViewDragState active_drag_state_;

@@ -81,7 +81,7 @@ ZanEdgeSidebarController::~ZanEdgeSidebarController() { Reset(); }
 BrowserWindowInterface* ZanEdgeSidebarController::GetActiveBrowser() const {
   return active_browser_getter_ ? active_browser_getter_.Run() : nullptr;
 }
-views::WebView* ZanEdgeSidebarController::GetPanelWebView() const {
+views::WebView* ZanEdgeSidebarController::GetPanelWebView() {
   return static_cast<views::WebView*>(panel_web_view_tracker_.view());
 }
 void ZanEdgeSidebarController::SetContext(Profile* active_profile) {

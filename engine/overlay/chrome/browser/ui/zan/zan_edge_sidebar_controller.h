@@ -105,7 +105,7 @@ class ZanEdgeSidebarController : public content::WebContentsDelegate,
   };
 
   BrowserWindowInterface* GetActiveBrowser() const;
-  views::WebView* GetPanelWebView() const;
+  views::WebView* GetPanelWebView();
   void UnbindHostBrowserView(bool host_is_deleting = false);
   void LoadFromPrefs();
   void PersistAppsToPrefs();
