@@ -14,6 +14,7 @@ inline constexpr char kZanWinTextureEmbedSwitch[] = "zan-win-texture-embed";
 inline constexpr char kZanWinTextureProbeSwitch[] = "zan-win-texture-probe";
 inline constexpr int kZanShellViewId = 0x5A414E01;
 inline constexpr int kZanEdgeSidebarPanelViewId = 0x5A414E05;
+inline constexpr int kZanEdgeSidebarRailViewId = 0x5A414E06;
 inline constexpr int kZanEdgeSidebarRailWidthDip = 46;
 inline constexpr int kZanCompactTopbarHeight = 32;
 

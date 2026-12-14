@@ -37,6 +37,8 @@ extern "C" {
 #define ZAN_INVAR_CAP_PRESENTED (1u << 5)
 // Exports zan_invar_present_now(surface_id) for synchronous warm-reopen present.
 #define ZAN_INVAR_CAP_PRESENT_NOW (1u << 6)
+// The library builds `kind = "edge_rail"` surfaces (the Edge-style Web-App rail).
+#define ZAN_INVAR_CAP_EDGE_RAIL (1u << 7)
 
 typedef struct ZanInvarRect {
   float x;

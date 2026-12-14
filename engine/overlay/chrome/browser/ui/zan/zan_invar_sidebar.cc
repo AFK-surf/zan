@@ -1417,6 +1417,7 @@ void ZanInvarSidebar::OnActiveProfileChanged(BrowserWindowInterface* host,
   SyncDownloadObserver();
   SyncBoostManager();
   SyncEdgeSidebarController();
+  PrefetchStoredFavicons();  // the new profile's rail sites
   NotifyOtherSidebarsWindowListChanged(/*profile=*/nullptr,
                                        /*exclude_self=*/true);
   BindTopToolbarPreference(active_profile);
@@ -1595,12 +1596,12 @@ bool ZanInvarSidebar::Init() {
   }
   snapshot_gate_.Reset();
   loader->set_insets()(surface_id_, top_inset_, leading_inset_);
+  SyncEdgeSidebarController();
   SyncAllOpenTabFavicons();
   PrefetchStoredFavicons();
   SyncExtensionsBridge();
   SyncDownloadObserver();
   SyncBoostManager();
-  SyncEdgeSidebarController();
   RefreshUpdateStatusAsync();
   update_status_poll_timer_.Start(
       FROM_HERE, base::Minutes(5),
@@ -1646,12 +1647,12 @@ bool ZanInvarSidebar::OnAddedToWidget() {
   OnHostBoundsChanged();
   snapshot_gate_.Reset();
   loader->set_insets()(surface_id_, top_inset_, leading_inset_);
+  SyncEdgeSidebarController();
   SyncAllOpenTabFavicons();
   PrefetchStoredFavicons();
   SyncExtensionsBridge();
   SyncDownloadObserver();
   SyncBoostManager();
-  SyncEdgeSidebarController();
   PushSnapshot();
   return true;
 }
@@ -2160,6 +2161,9 @@ void ZanInvarSidebar::PushSnapshot() {
     return;
   }
   ++snapshot_counters_.encodes;
+  if (edge_sidebar_controller_) {
+    edge_sidebar_controller_->PushRail(snap);  // (its own payload, pushed when it changes)
+  }
   if (!snapshot_gate_.ShouldPush(*encoded)) {
     return;
   }
@@ -2308,6 +2312,11 @@ void ZanInvarSidebar::PrefetchStoredFavicons() {
           }
         }
       }
+    }
+  }
+  if (edge_sidebar_controller_) {
+    for (const EdgeSidebarApp& app : edge_sidebar_controller_->apps()) {
+      request_url(&app.url);
     }
   }
   // `cached_archived_tabs_` appends newly archived tabs to the tail, so
@@ -5327,7 +5336,9 @@ void ZanInvarSidebar::SyncEdgeSidebarController() {
         base::BindRepeating(&ZanInvarSidebar::OnEdgeSidebarChanged,
                             weak_factory_.GetWeakPtr()),
         base::BindRepeating(&ZanInvarSidebar::GetActiveBrowser,
-                            base::Unretained(this)));
+                            base::Unretained(this)),
+        base::BindRepeating(&ZanInvarSidebar::HandleInvokeJson,
+                            weak_factory_.GetWeakPtr()));
   }
   BrowserWindowInterface* active_browser = GetActiveBrowser();
   Profile* active_profile =
@@ -5337,6 +5348,7 @@ void ZanInvarSidebar::SyncEdgeSidebarController() {
 
 void ZanInvarSidebar::OnEdgeSidebarChanged() {
   if (surface_id_ > 0) {
+    PrefetchStoredFavicons();
     PushSnapshot();
   }
 }
@@ -5345,6 +5357,9 @@ void ZanInvarSidebar::BindEdgeSidebarHost(views::View* browser_view) {
   SyncEdgeSidebarController();
   if (edge_sidebar_controller_) {
     edge_sidebar_controller_->BindHostBrowserView(browser_view);
+  }
+  if (surface_id_ > 0) {
+    PushSnapshot();  // a rail mounted with the host is drawn at once
   }
 }
 

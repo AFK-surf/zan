@@ -206,6 +206,7 @@ struct ZanInvarSidebar {
   void SyncDownloadObserver() { ++downloads_sync_count; }
   void SyncBoostManager() { ++boosts_sync_count; }
   void SyncEdgeSidebarController() {}
+  void PrefetchStoredFavicons() {}
   void PushSnapshot() {}
   void BindTopToolbarPreference(Profile*) {}
   void CancelActiveTabDrag(bool) {}
