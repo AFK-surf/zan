@@ -1,8 +1,7 @@
 // Native GPU side buttons of Peek (`kind = "peek_rail"`), drawn by shell_ui's `build_peek_rail`. Display only: the
 // host's native buttons over them take the pointer, the keyboard and accessibility, and push what each is doing.
 
-import "codec"
-import "collections"
+import "json"
 import "shell_ui"
 
 /// Decodes `{"peekRailOnly":true,"peekRail":{...}}` pushed by the host's Peek widget; None for anything else.
@@ -15,12 +14,12 @@ pub fn parse_peek_rail_json(raw : String) -> Option[shell_ui::PeekRailState] {
 
 /// The payload parsed once, where it is a rail's: its top-level `peekRailOnly` true (a page title merely saying the
 /// word is not).
-pub fn peek_rail_root(raw : String) -> Option[collections::OrderedMap[String, codec::Json]] {
+pub fn peek_rail_root(raw : String) -> Option[json::JsonValue] {
   if !raw.contains("\"peekRailOnly\"") {
     return None
   }
-  match codec::parse_json(raw) {
-    Ok(codec::Json::Object(root)) => if json_bool(root, "peekRailOnly", false) { Some(root) } else { None }
+  match json::parse(raw) {
+    Ok(root) if root is json::JsonValue::JObj(_) => if jv_bool(root, "peekRailOnly", false) { Some(root) } else { None }
     _ => None
   }
 }
@@ -31,37 +30,38 @@ pub fn peek_rail_lease_valid(lease : Int) -> Bool {
 }
 
 /// The lease a rail's payload carries: 0 (none) unless it is a whole number in range, never a fraction or one rounded.
-pub fn peek_rail_lease(root : collections::OrderedMap[String, codec::Json]) -> Int {
-  match root.get("peekRail") {
-    Some(codec::Json::Object(m)) =>
-      match m.get("lease") {
-        Some(codec::Json::Number(d, _)) if d >= 1.0 && d <= 2147483647.0 && d == d.floor() => d.to_int()
+pub fn peek_rail_lease(root : json::JsonValue) -> Int {
+  match json::obj_get(root, "peekRail") {
+    Some(m) if m is json::JsonValue::JObj(_) =>
+      match json::obj_get(m, "lease") {
+        Some(json::JsonValue::JInt(n)) if n >= 1L && n <= 2147483647L => n.to_int()
+        Some(json::JsonValue::JFloat(d)) if d >= 1.0 && d <= 2147483647.0 && d == d.floor() => d.to_int()
         _ => 0
       }
     _ => 0
   }
 }
 
-pub fn peek_rail_from_root(root : collections::OrderedMap[String, codec::Json]) -> shell_ui::PeekRailState {
+pub fn peek_rail_from_root(root : json::JsonValue) -> shell_ui::PeekRailState {
   let empty = shell_ui::PeekRailState::empty()
-  match root.get("peekRail") {
-    Some(codec::Json::Object(m)) =>
+  match json::obj_get(root, "peekRail") {
+    Some(m) if m is json::JsonValue::JObj(_) =>
       shell_ui::PeekRailState::{
-        close: json_int(m, "close", 0),
-        expand: json_int(m, "expand", 0),
-        split: json_int(m, "split", 0),
-        confirming: json_bool(m, "confirming", false),
-        dark: json_bool(m, "dark", false),
-        accent: json_int64(m, "accent", empty.accent),
-        label: json_str(m, "label", empty.label),
-        pill_gap: json_double(m, "pillGap"),
-        pill_label: json_double(m, "pillLabel"),
-        pill_words: json_double(m, "pillWords"),
+        close: jv_int(m, "close", 0),
+        expand: jv_int(m, "expand", 0),
+        split: jv_int(m, "split", 0),
+        confirming: jv_bool(m, "confirming", false),
+        dark: jv_bool(m, "dark", false),
+        accent: jv_int64(m, "accent", empty.accent),
+        label: jv_str(m, "label", empty.label),
+        pill_gap: jv_double(m, "pillGap"),
+        pill_label: jv_double(m, "pillLabel"),
+        pill_words: jv_double(m, "pillWords"),
         // An older host says nothing of where the buttons go: Zen's place for all three.
-        inset_left: json_double_or(m, "left", empty.inset_left),
-        inset_top: json_double_or(m, "top", empty.inset_top),
-        spacing: json_double_or(m, "gap", empty.spacing),
-        shown: clamp_shown(json_int(m, "shown", empty.shown)),
+        inset_left: jv_double_or(m, "left", empty.inset_left),
+        inset_top: jv_double_or(m, "top", empty.inset_top),
+        spacing: jv_double_or(m, "gap", empty.spacing),
+        shown: clamp_shown(jv_int(m, "shown", empty.shown)),
       }
     _ => empty
   }
@@ -71,16 +71,14 @@ fn clamp_shown(n : Int) -> Int {
   if n < 0 { 0 } else if n > 3 { 3 } else { n }
 }
 
-fn json_double_or(m : collections::OrderedMap[String, codec::Json], key : String, fallback : Double) -> Double {
-  match m.get(key) {
-    Some(codec::Json::Number(n, _)) => if n > 0.0 { n } else { 0.0 }
+fn jv_double_or(m : json::JsonValue, key : String, fallback : Double) -> Double {
+  match json::obj_get(m, key) {
+    Some(json::JsonValue::JInt(n)) => if n > 0L { n.to_double() } else { 0.0 }
+    Some(json::JsonValue::JFloat(n)) => if n > 0.0 { n } else { 0.0 }
     _ => fallback
   }
 }
 
-fn json_double(m : collections::OrderedMap[String, codec::Json], key : String) -> Double {
-  match m.get(key) {
-    Some(codec::Json::Number(n, _)) => if n > 0.0 { n } else { 0.0 }
-    _ => 0.0
-  }
+fn jv_double(m : json::JsonValue, key : String) -> Double {
+  jv_double_or(m, key, 0.0)
 }

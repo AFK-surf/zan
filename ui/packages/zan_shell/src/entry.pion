@@ -1,10 +1,9 @@
 // C ABI guest entry points exported into `libzan_invar_shell.dylib`
 // (`--no-main --emit-cdylib`), bridged by `src/zan_invar_bridge.c`.
 
-import "codec"
-import "collections"
 import "host"
 import "hostapi"
+import "json"
 import "lg"
 import "shell_ui"
 import "signals"
@@ -107,7 +106,7 @@ let surface_closed_tell : signals::Ref[(Int, String, String) -> Unit] = signals:
 fn route_rail(
   wid : Int,
   rail_sig : signals::Signal[shell_ui::PeekRailState],
-  root : collections::OrderedMap[String, codec::Json],
+  root : json::JsonValue,
 ) -> Unit {
   // Only the lease bound at attach writes.
   let bound = rail_leases_by_wid.get(wid).unwrap_or(0)

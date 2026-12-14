@@ -23,8 +23,7 @@
 // - `pageMenuCancel {}`: close the whole menu. A wheel turned anywhere outside the menu's windows, a click outside,
 //   deactivation and navigation cancel on the host's side.
 
-import "codec"
-import "collections"
+import "json"
 import "lg"
 import "shell_ui"
 import "signals"
@@ -355,27 +354,27 @@ fn page_menu_kind_of(s : String) -> Option[PageMenuKind] {
 }
 
 /// An integer as JSON gives it (`1`, not `1.5`), at least `least`.
-fn page_menu_int_of(j : codec::Json, least : Int) -> Option[Int] {
+fn page_menu_int_of(j : json::JsonValue, least : Int) -> Option[Int] {
   match j {
-    codec::Json::Number(d, _) if d == d.floor() && d >= least.to_double() && d < 1.0e9 => Some(d.to_int())
+    json::JsonValue::JInt(n) if n >= least.to_int64() && n < 1000000000L => Some(n.to_int())
+    json::JsonValue::JFloat(d) if d == d.floor() && d >= least.to_double() && d < 1.0e9 => Some(d.to_int())
     _ => None
   }
 }
 
 /// A field that is either missing (its fallback) or of its type; anything else spoils the packet.
-fn page_menu_str_field(m : collections::OrderedMap[String, codec::Json], key : String) -> Option[String] {
-  match m.get(key) {
-    None | Some(codec::Json::Null) => Some("")
-    Some(codec::Json::String(s)) => Some(s)
+fn page_menu_str_field(m : json::JsonValue, key : String) -> Option[String] {
+  match json::obj_get(m, key) {
+    None | Some(json::JsonValue::JNull) => Some("")
+    Some(json::JsonValue::JStr(s)) => Some(s)
     _ => None
   }
 }
 
-fn page_menu_bool_field(m : collections::OrderedMap[String, codec::Json], key : String, fallback : Bool) -> Option[Bool] {
-  match m.get(key) {
-    None | Some(codec::Json::Null) => Some(fallback)
-    Some(codec::Json::True) => Some(true)
-    Some(codec::Json::False) => Some(false)
+fn page_menu_bool_field(m : json::JsonValue, key : String, fallback : Bool) -> Option[Bool] {
+  match json::obj_get(m, key) {
+    None | Some(json::JsonValue::JNull) => Some(fallback)
+    Some(json::JsonValue::JBool(b)) => Some(b)
     _ => None
   }
 }
@@ -383,16 +382,16 @@ fn page_menu_bool_field(m : collections::OrderedMap[String, codec::Json], key : 
 /// A row needs its `type` and, but for a separator, its `id` and `label`; one that does not hold (not an object, a
 /// field missing, an unknown type, a field of the wrong kind) keeps its slot as an inert
 /// separator: every row after it stays at the index the host's model has it, and nothing of it is clickable.
-fn page_menu_item_of(j : codec::Json) -> PageMenuItem {
-  guard j is codec::Json::Object(m) else { return page_menu_sep() }
-  let kind = match m.get("type") {
-    Some(codec::Json::String(s)) => match page_menu_kind_of(s) {
+fn page_menu_item_of(j : json::JsonValue) -> PageMenuItem {
+  guard j is json::JsonValue::JObj(_) else { return page_menu_sep() }
+  let kind = match json::obj_get(j, "type") {
+    Some(json::JsonValue::JStr(s)) => match page_menu_kind_of(s) {
       Some(k) => k
       None => return page_menu_sep()
     }
     _ => return page_menu_sep()
   }
-  let id = match m.get("id") {
+  let id = match json::obj_get(j, "id") {
     None if kind == Separator => -1
     Some(v) => match page_menu_int_of(v, -2147483647) {
       Some(i) => i
@@ -400,21 +399,21 @@ fn page_menu_item_of(j : codec::Json) -> PageMenuItem {
     }
     _ => return page_menu_sep()
   }
-  if kind != Separator && !(m.get("label") is Some(codec::Json::String(_))) { return page_menu_sep() }
-  let sub = match m.get("items") {
-    None | Some(codec::Json::Null) => []
-    Some(codec::Json::Array(a)) => page_menu_items_of(a)
+  if kind != Separator && !(json::obj_get(j, "label") is Some(json::JsonValue::JStr(_))) { return page_menu_sep() }
+  let sub = match json::obj_get(j, "items") {
+    None | Some(json::JsonValue::JNull) => []
+    Some(json::JsonValue::JArr(a)) => page_menu_items_of(a)
     _ => return page_menu_sep()
   }
-  guard page_menu_str_field(m, "label") is Some(label) else { return page_menu_sep() }
-  guard page_menu_str_field(m, "accel") is Some(accel) else { return page_menu_sep() }
-  guard page_menu_str_field(m, "icon") is Some(icon) else { return page_menu_sep() }
-  guard page_menu_bool_field(m, "enabled", kind != Separator && kind != Title) is Some(enabled) else { return page_menu_sep() }
-  guard page_menu_bool_field(m, "checked", false) is Some(checked) else { return page_menu_sep() }
+  guard page_menu_str_field(j, "label") is Some(label) else { return page_menu_sep() }
+  guard page_menu_str_field(j, "accel") is Some(accel) else { return page_menu_sep() }
+  guard page_menu_str_field(j, "icon") is Some(icon) else { return page_menu_sep() }
+  guard page_menu_bool_field(j, "enabled", kind != Separator && kind != Title) is Some(enabled) else { return page_menu_sep() }
+  guard page_menu_bool_field(j, "checked", false) is Some(checked) else { return page_menu_sep() }
   PageMenuItem::{ kind, id, label, accel, enabled, checked, icon, sub }
 }
 
-fn page_menu_items_of(arr : Array[codec::Json]) -> Array[PageMenuItem] {
+fn page_menu_items_of(arr : Array[json::JsonValue]) -> Array[PageMenuItem] {
   let out : Array[PageMenuItem] = []
   for j in arr {
     out.push(page_menu_item_of(j))
@@ -426,31 +425,31 @@ fn page_menu_items_of(arr : Array[codec::Json]) -> Array[PageMenuItem] {
 /// not hold (cut short or not JSON at all included).
 pub fn parse_page_menu_json(raw : String) -> Option[PageMenuState] {
   if !raw.contains("\"pageMenuOnly\"") { return None }
-  guard codec::parse_json(raw) is Ok(codec::Json::Object(root)) else { return Some(PageMenuState::empty()) }
-  if !json_bool(root, "pageMenuOnly", false) { return None }
-  guard root.get("menu") is Some(codec::Json::Object(mm)) else { return Some(PageMenuState::empty()) }
+  guard json::parse(raw) is Ok(root) && root is json::JsonValue::JObj(_) else { return Some(PageMenuState::empty()) }
+  if !jv_bool(root, "pageMenuOnly", false) { return None }
+  guard json::obj_get(root, "menu") is Some(mm) && mm is json::JsonValue::JObj(_) else { return Some(PageMenuState::empty()) }
   Some(page_menu_state_of(mm).unwrap_or(PageMenuState::empty()))
 }
 
-fn page_menu_state_of(mm : collections::OrderedMap[String, codec::Json]) -> Option[PageMenuState] {
-  guard mm.get("epoch") is Some(ej) else { return None }
+fn page_menu_state_of(mm : json::JsonValue) -> Option[PageMenuState] {
+  guard json::obj_get(mm, "epoch") is Some(ej) else { return None }
   guard page_menu_int_of(ej, 1) is Some(epoch) else { return None }
-  let level = match mm.get("level") {
+  let level = match json::obj_get(mm, "level") {
     None => 0
     Some(lj) => match page_menu_int_of(lj, 0) {
       Some(l) => l
       None => return None
     }
   }
-  let items = match mm.get("items") {
-    Some(codec::Json::Array(a)) => page_menu_items_of(a)
+  let items = match json::obj_get(mm, "items") {
+    Some(json::JsonValue::JArr(a)) => page_menu_items_of(a)
     None => []
     _ => return None
   }
   let path : Array[Int] = []
-  match mm.get("path") {
+  match json::obj_get(mm, "path") {
     None => ()
-    Some(codec::Json::Array(a)) => {
+    Some(json::JsonValue::JArr(a)) => {
       for p in a {
         match page_menu_int_of(p, -1) {
           Some(i) => path.push(i)
@@ -461,12 +460,13 @@ fn page_menu_state_of(mm : collections::OrderedMap[String, codec::Json]) -> Opti
     _ => return None
   }
   let rect : Array[Double] = []
-  match mm.get("subRect") {
-    None | Some(codec::Json::Null) => ()
-    Some(codec::Json::Array(r)) => {
+  match json::obj_get(mm, "subRect") {
+    None | Some(json::JsonValue::JNull) => ()
+    Some(json::JsonValue::JArr(r)) => {
       for x in r {
         match x {
-          codec::Json::Number(d, _) => rect.push(d)
+          json::JsonValue::JInt(n) => rect.push(n.to_double())
+          json::JsonValue::JFloat(d) => rect.push(d)
           _ => return None
         }
       }
@@ -476,9 +476,8 @@ fn page_menu_state_of(mm : collections::OrderedMap[String, codec::Json]) -> Opti
   }
   let sub_rect = if rect.length() == 4 { (rect[0], rect[1], rect[2], rect[3]) } else { (0.0, 0.0, 0.0, 0.0) }
   guard page_menu_str_field(mm, "iconScope") is Some(icon_scope) else { return None }
-  let dark_mode = match mm.get("darkMode") {
-    Some(codec::Json::True) => Some(true)
-    Some(codec::Json::False) => Some(false)
+  let dark_mode = match json::obj_get(mm, "darkMode") {
+    Some(json::JsonValue::JBool(b)) => Some(b)
     _ => None
   }
   // A level the path does not reach (past its open depth, or through a row that opens nothing) is no level of this model.

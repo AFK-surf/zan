@@ -1,0 +1,72 @@
+test "std/json decoders saturate out-of-range int32 values instead of wrapping" {
+  let i32_min = -2147483647 - 1
+  debug_assert(jv_clamp_int(0L) == 0, "zero unchanged")
+  debug_assert(jv_clamp_int(2147483647L) == 2147483647, "INT32_MAX unchanged")
+  debug_assert(jv_clamp_int(-2147483648L) == i32_min, "INT32_MIN unchanged")
+  debug_assert(jv_clamp_int(4294967301L) == 2147483647, "positive > 2^32 saturates to INT32_MAX")
+  debug_assert(jv_clamp_int(-4294967291L) == i32_min, "negative < -2^32 saturates to INT32_MIN")
+
+  guard parse_toast_only_json("{\"toastOnly\":true,\"toast\":{\"message\":\"hi\",\"actionTabId\":4294967301,\"pad\":4294967297}}") is Some(t_hi) else {
+    debug_assert(false, "toast high saturation must decode")
+    return
+  }
+  debug_assert(t_hi.action_tab_id == 2147483647, "toast actionTabId saturates high instead of wrapping to 5")
+  debug_assert(t_hi.pad == 32.0, "toast pad saturates high then clamps to 32.0 instead of wrapping to 1")
+
+  guard parse_toast_only_json("{\"toastOnly\":true,\"toast\":{\"message\":\"hi\",\"actionTabId\":-4294967291,\"pad\":-4294967295}}") is Some(t_lo) else {
+    debug_assert(false, "toast low saturation must decode")
+    return
+  }
+  debug_assert(t_lo.action_tab_id == i32_min, "toast actionTabId saturates low instead of wrapping to 5")
+  debug_assert(t_lo.pad == 0.0, "toast pad saturates low then clamps to 0.0")
+
+  guard parse_peek_rail_json("{\"peekRailOnly\":true,\"peekRail\":{\"close\":4294967301,\"expand\":-4294967291,\"shown\":4294967298}}") is Some(pr) else {
+    debug_assert(false, "peek rail saturation must decode")
+    return
+  }
+  debug_assert(pr.close == 2147483647, "peek rail close saturates high")
+  debug_assert(pr.expand == i32_min, "peek rail expand saturates low")
+  debug_assert(pr.shown == 3, "peek rail shown saturates high then clamps to 3 instead of wrapping to 2")
+}
+
+test "parse_snapshot_packet tolerates field type mismatches and rejects truncated, over-deep, or trailing-garbage JSON" {
+  // Mismatched field types (null/number/string/object/array) must be skipped cleanly while decoding remaining fields.
+  let mixed = "{\"windowId\":123,\"activeProfileId\":null,\"activeTabId\":\"abc\",\"darkMode\":{\"bad\":true},\"spaces\":\"not-array\",\"overlay\":[1,2],\"tabs\":[{\"id\":7,\"title\":null,\"url\":\"https://ok.test\",\"pinned\":\"yes\",\"spaceId\":99}],\"activeUrl\":\"https://final.test\",\"sidebarWidth\":280}"
+  match parse_snapshot_packet(mixed) {
+    SnapshotPacket::FullSnapshot(snap) => {
+      debug_assert(snap.window_id == "", "int for string falls back")
+      debug_assert(snap.active_profile_id == "", "null for string falls back")
+      debug_assert(snap.active_tab_id == -1, "string for int falls back")
+      debug_assert(!snap.dark_mode, "object for bool falls back")
+      debug_assert(snap.spaces.length() == 0, "string for array falls back")
+      debug_assert(!snap.overlay.open, "array for object falls back")
+      debug_assert(snap.tabs.length() == 1 && snap.tabs[0].id == 7 && snap.tabs[0].url == "https://ok.test" && !snap.tabs[0].pinned, "tab decoded after field mismatches")
+      debug_assert(snap.active_url == "https://final.test" && snap.sidebar_width == 280, "trailing valid fields still decoded")
+    }
+    _ => debug_assert(false, "type-mismatched fields must not turn valid JSON into Invalid")
+  }
+
+  // Truncated JSON -> Invalid.
+  match parse_snapshot_packet("{\"activeTabId\":1,\"tabs\":[{\"id\":2") {
+    SnapshotPacket::Invalid => ()
+    _ => debug_assert(false, "truncated JSON must return Invalid")
+  }
+
+  // Depth > 64 -> Invalid.
+  let deep = StringBuilder::new()
+  deep.write_string("{\"x\":")
+  for _ in 0..<70 { deep.write_string("[") }
+  deep.write_string("0")
+  for _ in 0..<70 { deep.write_string("]") }
+  deep.write_string("}")
+  match parse_snapshot_packet(deep.to_string()) {
+    SnapshotPacket::Invalid => ()
+    _ => debug_assert(false, "depth > 64 must return Invalid")
+  }
+
+  // Trailing non-whitespace characters -> Invalid.
+  match parse_snapshot_packet("{\"activeTabId\":1} trailing") {
+    SnapshotPacket::Invalid => ()
+    _ => debug_assert(false, "trailing garbage after root object must return Invalid")
+  }
+}

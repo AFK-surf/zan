@@ -1,7 +1,7 @@
 // The card a sidebar tab becomes over the page (`kind = "drag_card"`), drawn by shell_ui's `build_drag_card`. Display
 // only: the host's popup follows the pointer, takes no input, and pushes what the card shows.
 
-import "codec"
+import "json"
 import "shell_ui"
 
 /// Decodes `{"dragCardOnly":true,"dragCard":{...}}` pushed by the host's drag card popup; None for anything else (a
@@ -10,16 +10,16 @@ pub fn parse_drag_card_json(raw : String) -> Option[shell_ui::DragCardState] {
   if !raw.contains("\"dragCardOnly\"") {
     return None
   }
-  match codec::parse_json(raw) {
-    Ok(codec::Json::Object(root)) if json_bool(root, "dragCardOnly", false) =>
-      match root.get("dragCard") {
-        Some(codec::Json::Object(m)) =>
+  match json::parse(raw) {
+    Ok(root) if root is json::JsonValue::JObj(_) && jv_bool(root, "dragCardOnly", false) =>
+      match json::obj_get(root, "dragCard") {
+        Some(m) if m is json::JsonValue::JObj(_) =>
           Some(shell_ui::DragCardState::{
-            title: json_str(m, "title", ""),
-            url: json_str(m, "url", ""),
-            icon_scope: json_str(m, "iconScope", ""),
-            dark: json_bool(m, "dark", false),
-            sideways: json_bool(m, "sideways", false),
+            title: jv_str(m, "title", ""),
+            url: jv_str(m, "url", ""),
+            icon_scope: jv_str(m, "iconScope", ""),
+            dark: jv_bool(m, "dark", false),
+            sideways: jv_bool(m, "sideways", false),
           })
         _ => Some(shell_ui::DragCardState::empty())
       }

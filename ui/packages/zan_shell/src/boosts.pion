@@ -47,10 +47,8 @@ fn boost_one_of(v : String, allowed : Array[String]) -> String {
 
 fn sj_parse_boost_strs(j : SnapJson) -> Array[String] {
   let out : Array[String] = []
-  if !sj_eat(j, 91) { sj_skip_value(j, 0); return out }
-  let mut first = true
-  while sj_next_elem(j, first) {
-    first = false
+  if !sj_begin_array(j) { return out }
+  while sj_next_elem(j) {
     let v = sj_read_str(j, "")
     if v != "" { out.push(v) }
   }
@@ -59,15 +57,11 @@ fn sj_parse_boost_strs(j : SnapJson) -> Array[String] {
 
 fn sj_parse_boosts(j : SnapJson) -> Array[BoostItem] {
   let out : Array[BoostItem] = []
-  if !sj_eat(j, 91) { sj_skip_value(j, 0); return out }
-  let mut af = true
-  while sj_next_elem(j, af) {
-    af = false
-    if !sj_eat(j, 123) { sj_skip_value(j, 0); continue }
+  if !sj_begin_array(j) { return out }
+  while sj_next_elem(j) {
+    if !sj_begin_object(j) { continue }
     let mut b = BoostItem::blank("")
-    let mut of = true
-    while sj_next_key(j, of) {
-      of = false
+    while sj_next_key(j) {
       if sj_key_eq(j, "host") { b = BoostItem::{ ..b, host: sj_read_str(j, "") } }
       else if sj_key_eq(j, "enabled") { b = BoostItem::{ ..b, enabled: sj_read_bool(j, true) } }
       else if sj_key_eq(j, "colorHex") { let c = ov_ascii_lower(sj_read_str(j, "")); b = BoostItem::{ ..b, color_hex: if boost_hex_ok(c) { c } else { "" } } }
@@ -79,7 +73,7 @@ fn sj_parse_boosts(j : SnapJson) -> Array[BoostItem] {
       else if sj_key_eq(j, "textCase") { b = BoostItem::{ ..b, text_case: boost_one_of(sj_read_str(j, ""), ["uppercase", "lowercase"]) } }
       else if sj_key_eq(j, "zappedSelectors") { b = BoostItem::{ ..b, zapped_selectors: sj_parse_boost_strs(j) } }
       else if sj_key_eq(j, "customCss") { b = BoostItem::{ ..b, custom_css: sj_read_str(j, "") } }
-      else { sj_skip_value(j, 0) }
+      else { sj_skip(j) }
     }
     if b.host != "" { out.push(b) }
   }
