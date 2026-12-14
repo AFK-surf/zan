@@ -1,0 +1,157 @@
+import "lg"
+import "ui"
+import "view"
+
+// The foot of each Settings list card (Profiles, Spaces, Folders, Favorites): its `+` centred in the column the rows'
+// avatars and glyphs sit in, and what it adds starting where the rows' titles do; no button of its own beside it: a
+// name is given up by Enter, and Favorites' foot (the current tab, no name to type) is pressed whole.
+
+///| Give up what a Settings name field holds, as a person does: the field focused, then Enter.
+fn settings_field_enter(t : ui::Tester, label : String) -> Unit {
+  t.act(view::Role::TextField, view::Action::Focus, label=label)
+  t.key(ui::key_enter)
+  t.draw()
+}
+
+fn sab_snapshot(dark : Bool, url~ : String = "https://news.example.com/today", favorites~ : Int = 1) -> String {
+  let favs : Array[String] = ["{\"id\":\"fav-1\",\"title\":\"Docs Home\",\"url\":\"https://docs.example.com\"}"]
+  for i in 2..<(favorites + 1) {
+    favs.push("{\"id\":\"fav-\{i}\",\"title\":\"Site \{i}\",\"url\":\"https://s\{i}.example.com\"}")
+  }
+  "{\"darkMode\":\{dark},\"activeProfileId\":\"Default\",\"activeSpaceId\":\"sp-a\",\"activeTabId\":10,\"activeUrl\":\"" + url + "\"," +
+  "\"overlay\":{\"open\":true,\"seq\":1,\"intent\":\"settings\",\"scope\":\"all\",\"initialQuery\":\"\"}," +
+  "\"profiles\":[{\"id\":\"Default\",\"name\":\"Work\",\"active\":true},{\"id\":\"Profile 1\",\"name\":\"Personal\"}]," +
+  "\"spaces\":[{\"id\":\"sp-a\",\"name\":\"Studio\",\"profileId\":\"Default\"},{\"id\":\"sp-b\",\"name\":\"Errands\",\"profileId\":\"Default\"}]," +
+  "\"folders\":[{\"id\":\"fld-1\",\"name\":\"Reading\",\"collapsed\":false,\"items\":[]},{\"id\":\"fld-2\",\"name\":\"Recipes\",\"collapsed\":false,\"items\":[]}]," +
+  "\"favorites\":[" + favs.join(",") + "]," +
+  "\"tabs\":[{\"id\":10,\"title\":\"Tab Ten\",\"url\":\"" + url + "\",\"spaceId\":\"sp-a\"}]}"
+}
+
+// The box `w`×`w` on the line through `cy`, left of `before`: a row's leading column (28pt) or the bar's `+` (16pt).
+fn sab_box_left_of(t : ui::Tester, w : Double, cy : Double, before : Double) -> (Double, Double, Double, Double) {
+  for b in t.boxes_held() {
+    if b.w == w && b.h == w && b.x + b.w <= before && b.y <= cy && cy <= b.y + b.h {
+      return (b.x, b.y, b.w, b.h)
+    }
+  }
+  debug_assert(false, "no \{w}pt box left of x=\{before} through y=\{cy}")
+  (0.0, 0.0, 0.0, 0.0)
+}
+
+fn sab_check(t : ui::Tester, card : String, title : String, foot : (Double, Double, Double, Double), tag : String) -> Unit {
+  let title_r = match t.rect_of(title) {
+    Some(r) => r
+    None => {
+      debug_assert(false, "\{card}: no row titled \{title}")
+      (0.0, 0.0, 0.0, 0.0)
+    }
+  }
+  let lead = sab_box_left_of(t, 28.0, title_r.1 + title_r.3 / 2.0, title_r.0)
+  let plus = sab_box_left_of(t, 16.0, foot.1 + foot.3 / 2.0, foot.0)
+  let d_centre = (plus.0 + plus.2 / 2.0) - (lead.0 + lead.2 / 2.0)
+  let d_left = foot.0 - title_r.0
+  debug_assert(d_centre.abs() < 0.6, "\{tag} \{card}: + centre off the rows' leading column by \{d_centre}pt")
+  debug_assert(d_left.abs() < 0.6, "\{tag} \{card}: add bar's words start \{d_left}pt from the rows' titles")
+}
+
+test "settings add bars line up with their rows and give up by Enter" {
+  with_zan_test_globals(fn() {
+    for dark in [false, true] {
+      let tag = if dark { "dark" } else { "light" }
+      let calls : Array[String] = []
+      let store = SidebarStore::new(4242, fn(m, p) { calls.push("\{m}:\{p}") }, fn(_, _, _, _) { () })
+      store.apply_snapshot(parse_snapshot_json(sab_snapshot(dark)))
+      let t = ui::Tester::tree(fn(root : view::View) -> Unit { build_overlay_view(root, store) }, w=940.0, h=2400.0, dark=dark, theme=lg::ui_theme)
+      t.run_for(300.0)
+      let field = fn(label : String) { t.get(view::Role::TextField, label=label).rect }
+      sab_check(t, "Profiles", "Personal", field("New Profile Name"), tag)
+      sab_check(t, "Spaces", "Errands", field("New Space Name"), tag)
+      sab_check(t, "Folders", "Recipes", field("New Folder Name"), tag)
+      match t.rect_of("The current tab") {
+        Some(r) => sab_check(t, "Favorites", "Docs Home", r, tag)
+        None => debug_assert(false, "Favorites add bar missing")
+      }
+      // (no Add button beside a name: Enter gives it up; Favorites' foot is one button, the whole bar)
+      for b in ["Add Profile", "Add Space", "Add Folder"] {
+        debug_assert(t.query(view::Role::Button, label=b) is None, "\{tag}: \{b} button is gone")
+      }
+      // (Favorites is the last card: scrolled into the dialog's sight, where a pointer reaches it)
+      let _ = t.scroll_all_to_end()
+      t.run_for(300.0)
+      t.draw()
+      let fav = t.get(view::Role::Button, label="Favorite Current Tab")
+      let docs = t.rect_of("Docs Home").unwrap_or((0.0, 0.0, 0.0, 0.0))
+      let words = t.rect_of("The current tab").unwrap_or((0.0, 0.0, 0.0, 0.0))
+      debug_assert(!fav.disabled, "\{tag}: a web page not yet a Favorite can be added")
+      let remove = t.get(view::Role::Button, label="Remove Favorite Docs Home").rect
+      debug_assert(fav.rect.0 < docs.0 - 36.0 && fav.rect.0 + fav.rect.2 >= remove.0 + remove.2 + 6.0 && words.0 + words.2 < remove.0,
+        "\{tag}: the whole bar, the row's width, is the button: \{fav.rect.0},\{fav.rect.2}")
+      debug_assert(t.query(view::Role::Button, label="Add") is None, "\{tag}: no Add button left in any card")
+      // (pressed anywhere on it, its far right end included, and by Enter and Space as it holds the focus)
+      calls.clear()
+      t.tap(fav.rect.0 + fav.rect.2 - 12.0, fav.rect.1 + fav.rect.3 / 2.0)
+      t.draw()
+      debug_assert(calls == ["addFavorite:{}"], "\{tag}: a press at the bar's right end adds the tab: \{calls.join(",")} at \{fav.rect.0},\{fav.rect.1},\{fav.rect.2},\{fav.rect.3}")
+      // (the pointer over it is the hand)
+      t.move_to(fav.rect.0 + fav.rect.2 / 2.0, fav.rect.1 + fav.rect.3 / 2.0)
+      t.frame(ms=16.0)
+      debug_assert(t.cursor() == view::Cursor::Hand, "\{tag}: the pointer over the bar is the hand")
+      for k in [ui::key_enter, ui::key_space] {
+        calls.clear()
+        t.act(view::Role::Button, view::Action::Focus, label="Favorite Current Tab")
+        t.key(k)
+        t.draw()
+        debug_assert(calls == ["addFavorite:{}"], "\{tag}: a key presses the focused bar: \{calls.join(",")}")
+      }
+      let submit = fn(label : String, words : String) {
+        t.act(view::Role::TextField, view::Action::SetText(words), label=label)
+        settings_field_enter(t, label)
+      }
+      submit("New Profile Name", "Travel")
+      debug_assert(calls.contains("createProfile:{\"name\":\"Travel\"}"), "Enter creates the Profile")
+      submit("New Space Name", "Garden")
+      debug_assert(calls.contains("createSpace:{\"name\":\"Garden\",\"profileId\":\"Default\"}"), "Enter creates the Space")
+      submit("New Folder Name", "Taxes")
+      debug_assert(calls.contains("createFolder:{\"name\":\"Taxes\",\"spaceId\":\"sp-a\"}"), "Enter creates the Folder")
+      // (an empty name: told so, nothing sent)
+      calls.clear()
+      submit("New Profile Name", "  ")
+      debug_assert(calls.length() == 0 && store.status_notice.get() == "Enter a profile name", "empty Enter sets the notice")
+      lg::assert_apple_ui(t, label="zan-settings-add-bars-" + tag, allow_large_overlay=true)
+      t.dispose()
+    }
+  })
+}
+
+test "settings Favorites add bar: nothing to add takes no press" {
+  with_zan_test_globals(fn() {
+    // (no web page; the page a Favorite already; the profile's 12 held)
+    let cases : Array[(String, String, Int)] = [
+      ("new tab", "chrome://newtab/", 1),
+      ("file", "file:///tmp/a.txt", 1),
+      ("already a Favorite", "https://docs.example.com", 1),
+      ("12 held", "https://news.example.com/today", 12),
+    ]
+    for c in cases {
+      let (what, url, n) = c
+      let calls : Array[String] = []
+      let store = SidebarStore::new(4243, fn(m, p) { calls.push("\{m}:\{p}") }, fn(_, _, _, _) { () })
+      store.apply_snapshot(parse_snapshot_json(sab_snapshot(false, url=url, favorites=n)))
+      let t = ui::Tester::tree(fn(root : view::View) -> Unit { build_overlay_view(root, store) }, w=940.0, h=2400.0, theme=lg::ui_theme)
+      t.run_for(300.0)
+      let _ = t.scroll_all_to_end()
+      t.run_for(300.0)
+      t.draw()
+      let fav = t.get(view::Role::Button, label="Favorite Current Tab")
+      debug_assert(fav.disabled, "\{what}: the bar is disabled")
+      calls.clear()
+      t.tap(fav.rect.0 + fav.rect.2 / 2.0, fav.rect.1 + fav.rect.3 / 2.0)
+      t.draw()
+      t.move_to(fav.rect.0 + fav.rect.2 / 2.0, fav.rect.1 + fav.rect.3 / 2.0)
+      t.frame(ms=16.0)
+      debug_assert(calls.length() == 0, "\{what}: a press sends nothing: \{calls.join(",")}")
+      debug_assert(t.cursor() != view::Cursor::Hand, "\{what}: no hand over a bar that takes no press")
+      t.dispose()
+    }
+  })
+}

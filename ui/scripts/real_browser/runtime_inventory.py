@@ -103,14 +103,16 @@ class ActionTrace:
         self.finish()
         check_receipts(self.reviewed, self.observed)
 
-    def role(self, case, state, label):
-        role, = [role for role in ("Button", "MenuItem")
-                 if self.reviewed.get((state, role + "/" + label, "0", "activate"), (None,))[0] == case]
+    def role(self, case, state, label, action="activate"):
+        # A name field is given up by Enter ("enter"); a button or menu item is pressed ("activate").
+        roles = ("TextField",) if action == "enter" else ("Button", "MenuItem")
+        role, = [role for role in roles
+                 if self.reviewed.get((state, role + "/" + label, "0", action), (None,))[0] == case]
         return role
 
     @contextmanager
-    def input(self, browser, case, state, role, label, until):
-        key = state, role + "/" + label, "0", "activate"
+    def input(self, browser, case, state, role, label, until, action="activate"):
+        key = state, role + "/" + label, "0", action
         declared, methods = self.reviewed[key]
         if case != declared:
             raise AssertionError(f"{key} belongs to {declared}, was exercised by {case}")

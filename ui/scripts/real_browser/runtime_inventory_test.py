@@ -61,7 +61,7 @@ class ReceiptsTest(unittest.TestCase):
             ("page-menu", "context_menu", "Inspect", "pageMenuActivate"),
             ("toast", "toast", "Switch to tab", "toastAction"),
             ("sidebar", "sidebar", "Reload", "executeCommand"),
-            ("settings-create", "overlay", "Add Profile", "createProfile"),
+            ("settings-create", "overlay", "Close Settings", "overlayClose"),
             ("settings-profiles", "overlay", "Open History", "executeCommand,overlayClose"),
             ("new-tab-page", "ntp", "Sibling", "activateTab"),
         ]:
@@ -96,6 +96,25 @@ class ReceiptsTest(unittest.TestCase):
                 trace.check_complete()
                 with self.assertRaises(AssertionError):
                     exercise(origin, "direct", methods)
+
+    def test_enter_in_a_name_field(self):
+        with TemporaryDirectory() as profile:
+            browser = SimpleNamespace(profile=Path(profile), proc=None)
+            path = browser.profile / "native-actions.tsv"
+            trace = ActionTrace()
+            trace.reviewed = table(TABLE.read_text(encoding="utf8").splitlines())
+            label = "New Profile Name"
+            self.assertEqual(trace.role("case_create", "settings-create", label, "enter"), "TextField")
+            with self.assertRaises(ValueError):
+                trace.role("case_create", "settings-create", label)
+            trace.reviewed = {key: row for key, row in trace.reviewed.items() if row[0] == "case_create"}
+            with trace.input(browser, "case_create", "settings-create", "TextField", label,
+                             lambda _, read, proc: self.assertTrue(read()), action="enter"):
+                with path.open("a", encoding="utf8") as stream:
+                    stream.write("overlay\tdirect\tcreateProfile\n")
+            trace.check_complete()
+            self.assertEqual(trace.observed, {("case_create", "settings-create", "TextField/" + label, "0", "enter",
+                                               "createProfile")})
 
 
 if __name__ == "__main__":

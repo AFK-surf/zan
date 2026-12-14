@@ -1393,8 +1393,10 @@ pub fn shell_settings_action_gap(parent : view::View, slot_w~ : Double = SK_CTRL
   })
 }
 
-///| The foot of a list card where something is added (a name field and its button): a band of its own under the
-///| list's rows, set apart by its ground and a hairline, so it reads as adding rather than as one more row.
+///| The foot of a list card where something is added (a name field, given up by Enter): a band of its own under the
+///| list's rows, set apart by its ground and a hairline, so it reads as adding rather than as one more row. Its `+`
+///| sits in the rows' leading column (an avatar's, a glyph's: `shell_settings_row_glyph`), so it and what follows it
+///| line up with the rows above: the bar's padding and gap are a row's.
 pub fn shell_settings_add_bar(parent : view::View, body : (view::View) -> Unit) -> Unit {
   let _ = parent.box(fn(bar : view::View) -> Unit {
     let _ = bar
@@ -1403,8 +1405,51 @@ pub fn shell_settings_add_bar(parent : view::View, body : (view::View) -> Unit) 
     .padding(view::Live::Is((SP_12, SP_8, SP_12, SP_8)))
     .gap(view::Live::Is(SP_8))
     .ground(view::Live::By(fn() { lg::surface_in(bar).card_secondary }))
-    let _ = shell_icon(bar, ICON_PLUS, size=IC_MD, color_by=fn() { sk_ink_soft(lg::is_dark_in(bar)) })
+    shell_settings_row_glyph(bar, ICON_PLUS)
     body(bar)
+  })
+}
+
+///| The foot of a list card where what is added needs no name (the current tab): the add bar
+///| (`shell_settings_add_bar`) pressed whole, `words` beside its `+`, no button of its own. Its `+` and words line up
+///| with the rows above as the add bar's do; the pointer over it washes it as a pressable row (`sp_press_row`), Enter
+///| and Space press it, and while `disabled` it takes no press and its `+` and words dim.
+pub fn shell_settings_add_press_bar(
+  parent : view::View,
+  a11y : String,
+  words : String,
+  on_press : () -> Unit,
+  disabled~ : () -> Bool = fn() { false },
+) -> Unit {
+  let _ = parent.box(fn(bar : view::View) -> Unit {
+    let _ = bar.ground(view::Live::By(fn() { lg::surface_in(bar).card_secondary }))
+    let _ = headless::button(
+      bar,
+      fn() { a11y },
+      fn(_v : view::View) -> Unit { on_press() },
+      fn(b : view::View, btn : headless::Button) -> Unit {
+        let wash_t = sk_face(b, fn() { btn.hovered() && !btn.disabled() }, fn() { btn.pressed() && !btn.disabled() }, sink=0.0)
+        let _ = b
+        .row(view::Live::Is(true))
+        .lines_up(view::Live::Is(Some(view::Along::Middle)))
+        .padding(view::Live::Is((SP_12, SP_8, SP_12, SP_8)))
+        .gap(view::Live::Is(SP_8))
+        .ground(view::Live::By(fn() { lg::alpha(lg::surface_in(b).row_hover, wash_t()) }))
+        let ink = fn() {
+          let sf = lg::surface_in(b)
+          if btn.disabled() { sf.ink_tertiary } else { sf.ink_secondary }
+        }
+        let _ = b.box(fn(col : view::View) -> Unit {
+          let _ = col.width(view::Live::Is(Some(SP_24 + SP_4))).height(view::Live::Is(Some(SP_24 + SP_4))).shrink(view::Live::Is(0.0)).points(view::Live::Is(false)).center()
+          let _ = shell_icon(col, ICON_PLUS, size=IC_MD, color_by=fn() { if btn.disabled() { lg::surface_in(col).ink_tertiary } else { sk_ink_soft(lg::is_dark_in(col)) } })
+        })
+        let _ = b.box(fn(lbl : view::View) -> Unit {
+          let _ = lbl.grow(view::Live::Is(1.0)).basis(view::Live::Is(Some(0.0))).min_width(view::Live::Is(Some(0.0))).height(view::Live::Is(Some(SP_24 + SP_4))).points(view::Live::Is(false)).lines_up(view::Live::Is(Some(view::Along::Middle))).row(view::Live::Is(true))
+          let _ = <ui::Text in={lbl} size={13.0} lines={1} color_by=>{ink()} text={words} />.allow_ellipsis(view::Live::Is(true))
+        })
+      },
+      disabled=disabled,
+    )
   })
 }
 

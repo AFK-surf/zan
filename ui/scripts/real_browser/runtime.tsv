@@ -1,4 +1,4 @@
-case_create	settings-create	Button/Add Profile	0	activate	createProfile
+case_create	settings-create	TextField/New Profile Name	0	enter	createProfile
 case_delete	settings-delete	Button/Confirm Delete Profile RenamedProfile	0	activate	deleteProfile
 case_rename	settings-rename-secondary	Button/Save Rename Profile BrowserProfile	0	activate	renameProfile
 case_switch	settings-profiles	Button/Switch to Profile RenamedProfile	0	activate	showProfileInWindow
@@ -28,10 +28,8 @@ gap:historical	page-menu	Window/Menu	0	down	pageMenuPath,pageMenuRow
 gap:historical	page-menu	Window/Menu	0	escape	pageMenuPath,pageMenuCancel
 gap:historical	page-menu	Window/Menu	0	wheel-outside	pageMenuCancel
 gap:historical	settings-create	Button/Close Settings	0	activate	overlayClose
-gap:historical	settings-delete	Button/Add Profile	0	activate	createProfile
 gap:historical	settings-delete	Button/Close Settings	0	activate	overlayClose
 gap:historical	settings-profiles	Button/Close Settings	0	activate	overlayClose
-gap:historical	settings-rename-secondary	Button/Add Profile	0	activate	createProfile
 gap:historical	settings-rename-secondary	Button/Close Settings	0	activate	overlayClose
 gap:historical	sidebar	Button/1Password	0	activate	triggerExtensionAction
 case_sidebar_address	sidebar	Button/Address Bar	0	activate	openCommandOverlay
@@ -152,7 +150,6 @@ local	settings-delete	TextField/Filter Settings	0	activate	-
 local	settings-delete	TextField/New Profile Name	0	activate	-
 local	settings-profiles	Button/About	0	activate	-
 local	settings-profiles	Button/Boosts	0	activate	-
-local	settings-profiles	Button/Add Profile	0	activate	-
 local	settings-profiles	Button/Clear	0	activate	-
 local	settings-profiles	Button/Delete Profile Home	0	activate	-
 local	settings-profiles	Button/Delete Profile RenamedProfile	0	activate	-

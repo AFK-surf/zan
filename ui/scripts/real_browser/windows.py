@@ -227,7 +227,15 @@ class DesktopInput:
     def tab(self):
         self.shortcut("{TAB}")
 
-    def enter(self, _control):
+    def enter(self, control, timeout=5.0):
+        # Enter goes to whatever holds the keyboard focus: the field first, or Enter is lost or sent elsewhere.
+        if not control.element_info.element.CurrentHasKeyboardFocus:
+            self.click(control)
+            deadline = time.monotonic() + timeout
+            while not control.element_info.element.CurrentHasKeyboardFocus:
+                if time.monotonic() > deadline:
+                    raise RuntimeError("Field never took keyboard focus before Enter")
+                time.sleep(.025)
         self.shortcut("{ENTER}")
 
 
