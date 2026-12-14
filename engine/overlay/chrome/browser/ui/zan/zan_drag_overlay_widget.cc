@@ -62,6 +62,54 @@ void ZanDragOverlayWidget::NotifyExternalHide() {
   if (on_external_hide_) on_external_hide_.Run();
 }
 
+// The browser window hidden or deactivated may be told from inside an Invar invoke (a drop opening a new window):
+// the overlay goes, and its sidebar is told, on the next task, never in that stack.
+void ZanDragOverlayWidget::PostExternalHide() {
+  base::SequencedTaskRunner::GetCurrentDefault()->PostTask(
+      FROM_HERE, base::BindOnce(&ZanDragOverlayWidget::ApplyExternalHide,
+                                weak_factory_.GetWeakPtr(), external_hide_gen_));
+}
+
+// (an Update() since it was posted, or the browser window visible and active again by now: a newer drag's overlay,
+// left as it is)
+void ZanDragOverlayWidget::ApplyExternalHide(uint64_t gen) {
+  if (gen != external_hide_gen_ ||
+      (browser_widget_ && browser_widget_->IsVisible() && browser_widget_->IsActive())) {
+    return;
+  }
+  HideImmediately();
+  NotifyExternalHide();
+}
+
+// Before the window is hidden at once: the Pion overlay put back to nothing this frame (no tween left half way on a
+// hidden window, nothing of this drag left for the next).
+void ZanDragOverlayWidget::PushResetPayload() {
+  base::DictValue reset;
+  reset.Set("active", false);
+  reset.Set("zone", "reset");
+  reset.Set("immediate", true);
+  PushDragPayload(std::move(reset));
+}
+
+// The surface drawn now with what was just pushed, so the window shown next holds that frame, never the last drag's.
+// Only from Update() (a posted task, never an Invar invoke stack) and never re-entered.
+void ZanDragOverlayWidget::PresentNow(bool no_dwm_flush) {
+  ZanInvarLoader* loader = ZanInvarLoader::Get();
+  const bool use_ex = no_dwm_flush && loader->present_now_ex() != nullptr;
+  if (in_present_now_ || invar_surface_id_ <= 0 || !loader->is_loaded() ||
+      (!use_ex && !loader->present_now())) {
+    return;
+  }
+  base::WeakPtr<ZanDragOverlayWidget> weak = weak_factory_.GetWeakPtr();
+  in_present_now_ = true;
+  if (use_ex) {
+    loader->present_now_ex()(invar_surface_id_, ZAN_INVAR_PRESENT_NO_DWM_FLUSH);
+  } else {
+    loader->present_now()(invar_surface_id_);
+  }
+  if (weak) in_present_now_ = false;
+}
+
 void ZanDragOverlayWidget::RegisterHidden() {
   UnregisterHidden();
   auto& hidden = HiddenDragOverlays();
@@ -247,6 +295,7 @@ bool ZanDragOverlayWidget::Update(views::Widget* browser_widget,
   hide_timer_.Stop();
   reclaim_timer_.Stop();
   UnregisterHidden();
+  ++external_hide_gen_;
   if (browser_widget_ && browser_widget_ != browser_widget) DestroyWidget();
   if (!widget_ && !EnsureWidget(browser_widget)) {
     if (drag_seq != 0) attach_failed_seq_ = drag_seq;
@@ -259,9 +308,25 @@ bool ZanDragOverlayWidget::Update(views::Widget* browser_widget,
   }
   PushDragPayload(std::move(drag_payload));
   if (!widget_->IsVisible()) {
+    base::WeakPtr<ZanDragOverlayWidget> weak = weak_factory_.GetWeakPtr();
+#if BUILDFLAG(IS_WIN)
+    // (hidden, IsDrawn() is false and the child HWND is not resized: shown and laid out first, its visual already
+    // cleared by HideImmediately, then the new frame presented at the window's size, without a DwmFlush wait)
     widget_->ShowInactive();
+    if (!weak || !widget_) return false;
     widget_->StackAtTop();
     SyncBounds();
+    PresentNow(/*no_dwm_flush=*/true);
+    if (!weak || !widget_) return false;
+#else
+    // (the layer keeps its last frame while hidden: the new one presented before the window is shown again)
+    PresentNow();
+    if (!weak || !widget_) return false;
+    widget_->ShowInactive();
+    if (!weak || !widget_) return false;
+    widget_->StackAtTop();
+    SyncBounds();
+#endif
   }
   KickVsyncPump();
   return true;
@@ -284,6 +349,7 @@ void ZanDragOverlayWidget::HideImmediately() {
   hide_timer_.Stop();
   attach_failed_seq_ = 0;
   const bool was_visible = widget_ && widget_->IsVisible();
+  if (was_visible) PushResetPayload();
   if (!was_visible) {
     if (invar_surface_id_ <= 0 || reclaim_timer_.IsRunning()) return;
   } else {
@@ -337,18 +403,12 @@ void ZanDragOverlayWidget::OnWidgetBoundsChanged(views::Widget* widget,
 
 void ZanDragOverlayWidget::OnWidgetVisibilityChanged(views::Widget* widget,
                                                      bool visible) {
-  if (widget == browser_widget_ && !visible) {
-    HideImmediately();
-    NotifyExternalHide();
-  }
+  if (widget == browser_widget_ && !visible) PostExternalHide();
 }
 
 void ZanDragOverlayWidget::OnWidgetActivationChanged(views::Widget* widget,
                                                      bool active) {
-  if (widget == browser_widget_ && !active) {
-    HideImmediately();
-    NotifyExternalHide();
-  }
+  if (widget == browser_widget_ && !active) PostExternalHide();
 }
 
 }  // namespace zan

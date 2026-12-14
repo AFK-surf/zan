@@ -1973,6 +1973,24 @@ pub fn build_sidebar_view(root : view::View, store : SidebarStore) -> Unit {
   let hooks = shell_ui::ShellHostHooks::{
     ..base_hooks,
     tab_selection: Some(store.tab_selection),
+    // (a host from before webviewSplitDragV1 is told nothing: the sidebar keeps a drag inside itself)
+    on_tab_drag_out: Some(fn(phase : String, raw_id : String) -> Bool {
+      let snap = store.snapshot.untracked()
+      let tid = zan_parse_int_opt(raw_id).unwrap_or(0)
+      if !snap.webview_split_drag || (phase != "cancel" && tid <= 0) {
+        return false
+      }
+      let mut title = ""
+      let mut url = ""
+      for t in snap.tabs {
+        if phase == "move" && t.id == tid {
+          title = t.title
+          url = t.url
+        }
+      }
+      (store.invoke)("tabDragUpdate", json_obj_tab_drag(phase, tid, title, url))
+      true
+    }),
     active_tab_snap_id: Some(fn() {
       let id = store.snap_active_tab_id.v
       if id >= 0 { id.to_string() } else { "" }

@@ -1,0 +1,447 @@
+// The window's drag overlay (`kind = "drag_overlay"`): a passive, click-through surface over the browser's client
+// area, shown by the host while a sidebar tab is dragged past the sidebar (ZanDragOverlayWidget). It draws only what
+// the host's `dragOverlayOnly` pushes say: the half of the page a drop splits into, the tab carried as a pill at the
+// pointer, and what letting go there does (a new window, another window, nothing: a tab that cannot pair).
+
+import "codec"
+import "collections"
+import "lg"
+import "motion"
+import "shell_ui"
+import "signals"
+import "ui"
+import "view"
+
+#derive(Eq)
+pub struct DragOverlayState {
+  pub active : Bool
+  pub tab_id : Int
+  pub title : String
+  pub url : String
+  pub icon_scope : String
+  pub active_title : String
+  ///| the host's zone (`zan_webview_drag_policy.h`): sidebar, webview_left, webview_right, webview_blocked,
+  ///| other_window, detach_new_window, cancel
+  pub zone : String
+  pub target_window_title : String
+  ///| where the pointer is and where the page is laid, in the overlay's own terms (pt)
+  pub cursor : (Double, Double)
+  pub webview : (Double, Double, Double, Double)
+  pub accent_rgb : Int
+  pub dark_mode : Bool
+  pub seq : Int
+}
+
+pub fn DragOverlayState::empty() -> DragOverlayState {
+  DragOverlayState::{
+    active: false, tab_id: 0, title: "", url: "", icon_scope: "", active_title: "", zone: "",
+    target_window_title: "", cursor: (0.0, 0.0), webview: (0.0, 0.0, 0.0, 0.0), accent_rgb: 0, dark_mode: false, seq: 0,
+  }
+}
+
+fn dov_num(m : collections::OrderedMap[String, codec::Json], key : String) -> Double {
+  match m.get(key) {
+    Some(codec::Json::Number(d, _)) if d == d => d
+    _ => 0.0
+  }
+}
+
+///| Decodes a `{"dragOverlayOnly":true,"drag":{...}}` push (None for anything else). A push of `active: false` (the
+///| host's `FinishAndHide`) says only that and the zone left for: what was shown is kept, so it leaves from there. One
+///| of `immediate: true` (zone "reset": the host's `HideImmediately`, its window hidden next) forgets all of it.
+pub fn parse_drag_overlay_json(raw : String, prev : DragOverlayState) -> Option[DragOverlayState] {
+  if !raw.contains("\"dragOverlayOnly\"") {
+    return None
+  }
+  guard codec::parse_json(raw) is Ok(codec::Json::Object(root)) && json_bool(root, "dragOverlayOnly", false) else {
+    return None
+  }
+  guard root.get("drag") is Some(codec::Json::Object(d)) else { return Some(DragOverlayState::{ ..prev, active: false }) }
+  let zone = json_str(d, "zone", "cancel")
+  let seq = json_int(d, "seq", prev.seq)
+  if !json_bool(d, "active", false) {
+    if zone == "reset" || json_bool(d, "immediate", false) {
+      return Some(DragOverlayState::{ ..DragOverlayState::empty(), zone: "reset", seq })
+    }
+    return Some(DragOverlayState::{ ..prev, active: false, zone, seq })
+  }
+  let wv = match d.get("webviewRect") {
+    Some(codec::Json::Object(r)) => (dov_num(r, "x"), dov_num(r, "y"), dov_num(r, "w"), dov_num(r, "h"))
+    _ => (0.0, 0.0, 0.0, 0.0)
+  }
+  Some(DragOverlayState::{
+    active: true,
+    tab_id: json_int(d, "tabId", 0),
+    title: json_str(d, "title", ""),
+    url: json_str(d, "url", ""),
+    icon_scope: json_str(d, "iconScope", ""),
+    active_title: json_str(d, "activeTitle", ""),
+    zone,
+    target_window_title: json_str(d, "targetWindowTitle", ""),
+    cursor: (dov_num(d, "cursorX"), dov_num(d, "cursorY")),
+    webview: wv,
+    accent_rgb: json_int(d, "accentRgb", 0),
+    dark_mode: json_bool(d, "darkMode", false),
+    seq,
+  })
+}
+
+///| The pill carried at the pointer: its width, its height alone and with what a drop does under it (pt).
+let DOV_PILL_W : Double = 248.0
+let DOV_PILL_H : Double = 36.0
+let DOV_PILL_ROW2 : Double = 26.0
+///| How far right of the pointer the pill rides, and the room kept from the window's edges for its shadow.
+let DOV_PILL_GAP : Double = 14.0
+let DOV_EDGE : Double = 24.0
+///| The split halves' inset in the page and the gap between them, and their corner (Zan's row corner).
+let DOV_INSET : Double = 8.0
+let DOV_R : Double = 12.0
+///| How long the pill waits before it comes in from nothing (ms: about three frames).
+let DOV_PILL_DELAY_MS : Double = 50.0
+///| How long what leaves takes: inside the host's 180ms `FinishAndHide` grace.
+let DOV_OUT_MS : Double = 140.0
+
+///| Whether the host hid the window at once (`HideImmediately`): everything is put back to nothing this frame, so the
+///| window shown again for the next drag starts from nothing (no half sliding in from the last drag's side, the pill's
+///| beat kept), its last frame never one of the last drag.
+pub fn drag_overlay_is_reset(s : DragOverlayState) -> Bool {
+  !s.active && s.zone == "reset"
+}
+
+pub fn drag_overlay_is_split(zone : String) -> Bool {
+  zone == "webview_left" || zone == "webview_right"
+}
+
+///| Whether the pill shows: the tab carried anywhere a drop does not show it in a half (and nowhere once given back to
+///| the sidebar, whose own copy then shows it: never two).
+pub fn drag_overlay_pill_on(s : DragOverlayState) -> Bool {
+  s.active && s.zone != "sidebar" && !drag_overlay_is_split(s.zone)
+}
+
+///| What a drop does here, said under the pill ("" nothing to say).
+pub fn drag_overlay_action(s : DragOverlayState) -> String {
+  if s.zone == "detach_new_window" {
+    "Open in New Window"
+  } else if s.zone == "other_window" {
+    if s.target_window_title != "" { "Move to " + s.target_window_title } else { "Move to Other Window" }
+  } else if s.zone == "webview_blocked" {
+    "Can't Split with This Page"
+  } else {
+    ""
+  }
+}
+
+///| The two halves of the page a split shows (left x, right x, top, half width, height): the page less DOV_INSET round
+///| it, split by a DOV_INSET gap.
+pub fn drag_overlay_halves(s : DragOverlayState) -> (Double, Double, Double, Double, Double) {
+  let (x, y, w, h) = s.webview
+  let iw = if w - 2.0 * DOV_INSET > 0.0 { w - 2.0 * DOV_INSET } else { 0.0 }
+  let ih = if h - 2.0 * DOV_INSET > 0.0 { h - 2.0 * DOV_INSET } else { 0.0 }
+  let hw = if iw > DOV_INSET { (iw - DOV_INSET) / 2.0 } else { 0.0 }
+  (x + DOV_INSET, x + DOV_INSET + hw + DOV_INSET, y + DOV_INSET, hw, ih)
+}
+
+///| The pill's top left for the pointer at `cursor` in a `ww` by `wh` window, `h` tall: right of the pointer, its middle
+///| on it, held DOV_EDGE in from every edge (sliding along one rather than leaving it).
+pub fn drag_overlay_pill_at(cursor : (Double, Double), ww : Double, wh : Double, h : Double) -> (Double, Double) {
+  let (cx, cy) = cursor
+  let clamp = fn(v : Double, lo : Double, hi : Double) -> Double { if hi < lo { lo } else if v < lo { lo } else if v > hi { hi } else { v } }
+  (clamp(cx + DOV_PILL_GAP, DOV_EDGE, ww - DOV_EDGE - DOV_PILL_W), clamp(cy - DOV_PILL_H / 2.0, DOV_EDGE, wh - DOV_EDGE - h))
+}
+
+fn dov_dark(s : DragOverlayState) -> Bool {
+  let ov = zan_theme_override.get()
+  if ov == "dark" { true } else if ov == "light" { false } else { s.dark_mode }
+}
+
+///| The Space's color (the host's frame color) when it is a color that reads on the card (saturated, 3:1 on it), else
+///| the system accent: what lights the half a drop splits into. (A Space with no color of its own has the frame's own
+///| neutral gray, #EBEBEB or #1B1B1B, which would light nothing.)
+pub fn drag_overlay_accent(rgb : Int, dark : Bool) -> Int64 {
+  let system = if dark { 0x0A84FFFFL } else { 0x007AFFFFL }
+  if rgb <= 0 {
+    return system
+  }
+  let c = ((rgb.to_int64() & 0xFFFFFFL) << 8) | 0xFFL
+  let r = ((c >> 24) & 0xFFL).to_double()
+  let g = ((c >> 16) & 0xFFL).to_double()
+  let b = ((c >> 8) & 0xFFL).to_double()
+  let hi = if r > g { if r > b { r } else { b } } else if g > b { g } else { b }
+  let lo = if r < g { if r < b { r } else { b } } else if g < b { g } else { b }
+  let saturation = if hi <= 0.0 { 0.0 } else { (hi - lo) / hi }
+  if saturation < 0.25 || ui::contrast_ratio(c, dov_card(dark)) < 3.0 { system } else { c }
+}
+
+///| Off to `to`, at once under reduced motion (one frame, nothing left half way).
+fn dov_go(way : motion::NodeWay, n : view::View, to : Double, spec : motion::Spec) -> Unit {
+  if ui::reduced_motion() { way.put(to) } else { way.go(n, to, spec) }
+}
+
+///| The side a split slides between: a soft spring (it keeps its speed when the pointer turns back mid-way).
+fn dov_side_spec() -> motion::Spec {
+  motion::spring(ratio=0.9, stiffness=520.0, threshold=0.002)
+}
+
+fn dov_card_shadow(dark : Bool) -> (Double, Double, Int64) {
+  if dark { (8.0, 3.0, 0x00000073L) } else { (8.0, 3.0, 0x0000002EL) }
+}
+
+fn dov_card(dark : Bool) -> Int64 {
+  lg::surface_for(dark).card | 0xFFL
+}
+
+///| A favicon and a title on one line (`size` words), as the sidebar's rows draw them.
+fn dov_tab_line(parent : view::View, state : signals::Computed[DragOverlayState], title : () -> String, size : Double,
+    ink : () -> Int64) -> Unit {
+  let _ = parent.box(fn(line : view::View) -> Unit {
+    let _ = line
+    .row(view::Live::Is(true))
+    .lines_up(view::Live::Is(Some(view::Along::Middle)))
+    .gap(view::Live::Is(shell_ui::SP_8))
+    .min_width(view::Live::Is(Some(0.0)))
+    .points(view::Live::Is(false))
+    let _ = line.box(fn(slot : view::View) -> Unit {
+      let _ = slot.width(view::Live::Is(Some(16.0))).height(view::Live::Is(Some(16.0))).rigid().center().points(view::Live::Is(false))
+      let _ = shell_ui::shell_favicon_tile(slot, fn() { state.get().url }, size=16.0, scope_by=fn() { state.get().icon_scope },
+        alone=false, dark_by=fn() { dov_dark(state.get()) })
+    })
+    let _ = line.box(fn(tw : view::View) -> Unit {
+      let _ = tw.grow(view::Live::Is(1.0)).basis(view::Live::Is(Some(0.0))).min_width(view::Live::Is(Some(0.0))).clips(view::Live::Is(true))
+      .points(view::Live::Is(false))
+      let _ = <ui::Text in={tw} size={size} lines={1} color_by=>{ink()} text_by=>{title()} />.allow_ellipsis(view::Live::Is(true))
+    })
+  })
+}
+
+///| The half of the page a drop splits into, lit in the accent, and the other half, where the page shown goes, quietly
+///| dimmed. Both slide across together when the pointer crosses the page's middle; the words and icon of each side
+///| cross-fade as they go (never cut).
+fn build_dov_split(root : view::View, state : signals::Computed[DragOverlayState], dark : () -> Bool) -> Unit {
+  let on = motion::NodeWay::new(0.0)
+  let side = motion::NodeWay::new(0.0)
+  root.reacts(fn() { let s = state.get(); if s.active && drag_overlay_is_split(s.zone) { s.zone } else { "" } }, fn(z : String) -> Unit {
+    if z == "" {
+      dov_go(on, root, 0.0, shell_ui::shell_spec(DOV_OUT_MS))
+      return
+    }
+    let to = if z == "webview_right" { 1.0 } else { 0.0 }
+    // (shown afresh: on its side at once; already shown: it slides over)
+    if on.shown(root) < 0.05 { side.put(to) } else { dov_go(side, root, to, dov_side_spec()) }
+    dov_go(on, root, 1.0, shell_ui::shell_spec(shell_ui::MO_POP_MS))
+  }, at_start=false)
+  root.reacts(fn() { drag_overlay_is_reset(state.get()) }, fn(r : Bool) -> Unit { if r { on.put(0.0) } }, at_start=false)
+  let k = fn() -> Double { side.shown(root) }
+  let accent = fn() -> Int64 { let s = state.get(); drag_overlay_accent(s.accent_rgb, dark()) }
+  // (`lit`: the half the drop splits into; else the page's own)
+  let half = fn(lit : Bool) -> Unit {
+    let _ = root.box(fn(p : view::View) -> Unit {
+      let _ = p
+      .over(view::Live::Is(true), edges=(Some(0.0), Some(0.0), None, None))
+      .width(view::Live::By(fn() { let (_, _, _, hw, _) = drag_overlay_halves(state.get()); Some(hw) }))
+      .height(view::Live::By(fn() { let (_, _, _, _, h) = drag_overlay_halves(state.get()); Some(h) }))
+      .offset(view::Live::By(fn() {
+        let (lx, rx, y, _, _) = drag_overlay_halves(state.get())
+        let t = if lit { k() } else { 1.0 - k() }
+        (lx + (rx - lx) * t, y)
+      }))
+      .radius(view::Live::Is(DOV_R))
+      .points(view::Live::Is(false))
+      .center()
+      .alpha(view::Live::By(fn() { on.shown(root) }))
+      .scale(view::Live::By(fn() { if ui::reduced_motion() { 1.0 } else { 0.98 + 0.02 * on.shown(root) } }))
+      .ground(view::Live::By(fn() {
+        if lit { lg::alpha(accent(), if dark() { 0.22 } else { 0.14 }) } else if dark() { 0x00000038L } else { 0x0000000FL }
+      }))
+      .edge(view::Live::By(fn() { if lit { (2.0, lg::alpha(accent(), 0.85)) } else { (1.0, shell_ui::shell_frame_divider(dark())) } }))
+      if lit {
+        build_dov_split_card(p, state, dark, accent, k)
+      } else {
+        // (where the page shown goes: its title, quietly, on its own lifted chip; none without a title)
+        p.show(fn() { state.get().active_title != "" }, at_once=true, fn(chip : view::View) -> Unit {
+          let _ = chip
+          .max_width(view::Live::By(fn() { let (_, _, _, hw, _) = drag_overlay_halves(state.get()); Some(if hw - 48.0 > 0.0 { hw - 48.0 } else { 0.0 }) }))
+          .padding(view::Live::Is((12.0, 6.0, 12.0, 6.0)))
+          .radius(view::Live::Is(14.0))
+          .points(view::Live::Is(false))
+          .ground(view::Live::By(fn() { lg::alpha(dov_card(dark()), 0.92) }))
+          .edge(view::Live::By(fn() { (1.0, shell_ui::shell_frame_divider(dark())) }))
+          .shadow(view::Live::By(fn() { if dark() { (3.0, 1.0, 0x00000040L) } else { (3.0, 1.0, 0x0000001AL) } }))
+          .shadow_outside(view::Live::Is(true))
+          let _ = <ui::Text in={chip} size={shell_ui::TX_FOOTNOTE} lines={1} color_by=>{shell_ui::shell_frame_ink_secondary(dark())}
+            text_by=>{state.get().active_title} />.allow_ellipsis(view::Live::Is(true))
+        })
+      }
+    })
+  }
+  half(false)
+  half(true)
+}
+
+///| The lit half's card: which side (its icon and words cross-fading as the half slides) and the tab carried.
+fn build_dov_split_card(p : view::View, state : signals::Computed[DragOverlayState], dark : () -> Bool, accent : () -> Int64,
+    k : () -> Double) -> Unit {
+  let _ = p.box(fn(card : view::View) -> Unit {
+    let _ = card
+    .width(view::Live::By(fn() {
+      let (_, _, _, hw, _) = drag_overlay_halves(state.get())
+      let w = hw - 48.0
+      Some(if w > 260.0 { 260.0 } else if w > 0.0 { w } else { 0.0 })
+    }))
+    .padding(view::Live::Is((16.0, 14.0, 16.0, 14.0)))
+    .gap(view::Live::Is(shell_ui::SP_8))
+    .lines_up(view::Live::Is(Some(view::Along::Middle)))
+    .radius(view::Live::Is(16.0))
+    .points(view::Live::Is(false))
+    .ground(view::Live::By(fn() { dov_card(dark()) }))
+    .shadow(view::Live::By(fn() { dov_card_shadow(dark()) }))
+    .shadow_outside(view::Live::Is(true))
+    .says(view::Live::By(fn() { Some(view::said(view::Role::Region, label=if k() > 0.5 { "Split Right" } else { "Split Left" })) }))
+    // (one head, its side's: it fades out to the page's middle and in again past it, as the half slides; never the two
+    // sides' words over each other)
+    let right = fn() -> Bool { k() > 0.5 }
+    let _ = card.box(fn(head : view::View) -> Unit {
+      let _ = head
+      .height(view::Live::Is(Some(24.0)))
+      .row(view::Live::Is(true))
+      .center()
+      .gap(view::Live::Is(shell_ui::SP_8))
+      .points(view::Live::Is(false))
+      .alpha(view::Live::By(fn() { let a = (2.0 * k() - 1.0).abs(); if a > 1.0 { 1.0 } else { a } }))
+      let _ = shell_ui::shell_icon_by(head, fn() { if right() { shell_ui::ICON_SPLIT } else { shell_ui::ICON_SIDEBAR } }, size=18.0,
+        color_by=accent)
+      let _ = <ui::Text in={head} size={shell_ui::TX_CALLOUT} weight={600} lines={1} color_by=>{shell_ui::shell_frame_ink(dark())}
+        text_by=>{if right() { "Split Right" } else { "Split Left" }} />
+    })
+    dov_tab_line(card, state, fn() { state.get().title }, shell_ui::TX_FOOTNOTE, fn() { shell_ui::shell_frame_ink_secondary(dark()) })
+  })
+}
+
+///| A tab that cannot pair with the page shown: the page quietly dimmed in neutral (never a red flash), the pill saying why.
+fn build_dov_blocked(root : view::View, state : signals::Computed[DragOverlayState], dark : () -> Bool) -> Unit {
+  let on = motion::NodeWay::new(0.0)
+  root.reacts(fn() { let s = state.get(); s.active && s.zone == "webview_blocked" }, fn(b : Bool) -> Unit {
+    dov_go(on, root, if b { 1.0 } else { 0.0 }, shell_ui::shell_spec(if b { shell_ui::MO_POP_MS } else { DOV_OUT_MS }))
+  }, at_start=false)
+  root.reacts(fn() { drag_overlay_is_reset(state.get()) }, fn(r : Bool) -> Unit { if r { on.put(0.0) } }, at_start=false)
+  let _ = root.box(fn(w : view::View) -> Unit {
+    let _ = w
+    .over(view::Live::Is(true), edges=(Some(0.0), Some(0.0), None, None))
+    .width(view::Live::By(fn() { let (_, _, ww, _) = state.get().webview; Some(if ww - 2.0 * DOV_INSET > 0.0 { ww - 2.0 * DOV_INSET } else { 0.0 }) }))
+    .height(view::Live::By(fn() { let (_, _, _, wh) = state.get().webview; Some(if wh - 2.0 * DOV_INSET > 0.0 { wh - 2.0 * DOV_INSET } else { 0.0 }) }))
+    .offset(view::Live::By(fn() { let (x, y, _, _) = state.get().webview; (x + DOV_INSET, y + DOV_INSET) }))
+    .radius(view::Live::Is(DOV_R))
+    .points(view::Live::Is(false))
+    .alpha(view::Live::By(fn() { on.shown(root) }))
+    .ground(view::Live::By(fn() { if dark() { 0x00000029L } else { 0x0000000AL } }))
+    .edge(view::Live::By(fn() { (1.0, shell_ui::shell_frame_divider(dark())) }))
+  })
+}
+
+///| The tab carried, as a pill riding right of the pointer: in over MO_POP_MS (a touch of scale), it opens downward to
+///| say what a drop there does (a new window, another window, why it cannot split) and closes again as the pointer
+///| leaves; it is gone at once as the sidebar takes the tab back (its own copy shows it there).
+fn build_dov_pill(root : view::View, state : signals::Computed[DragOverlayState], dark : () -> Bool) -> Unit {
+  let on = motion::NodeWay::new(0.0)
+  let open = motion::NodeWay::new(0.0)
+  root.reacts(fn() { let s = state.get(); (drag_overlay_pill_on(s), s.active || s.zone != "sidebar") }, fn(v : (Bool, Bool)) -> Unit {
+    let (shown, kept) = v
+    if !kept {
+      // (the sidebar has it back: gone this frame, never beside the sidebar's copy)
+      on.put(0.0)
+      open.put(0.0)
+    } else if shown && on.shown(root) < 0.05 {
+      // (from nothing, a beat late: a pointer only crossing the gutter between the sidebar and the page on its way into
+      // a half never flashes it)
+      dov_go(on, root, 1.0, motion::tween(shell_ui::MO_POP_MS, ease=ui::Ease::Out, delay=DOV_PILL_DELAY_MS))
+    } else {
+      dov_go(on, root, if shown { 1.0 } else { 0.0 }, shell_ui::shell_spec(if shown { shell_ui::MO_POP_MS } else { DOV_OUT_MS }))
+    }
+  }, at_start=false)
+  root.reacts(fn() { let s = state.get(); s.active && drag_overlay_action(s) != "" }, fn(o : Bool) -> Unit {
+    dov_go(open, root, if o { 1.0 } else { 0.0 }, if o { shell_ui::shell_spring_popover() } else { shell_ui::shell_spec(DOV_OUT_MS) })
+  }, at_start=false)
+  // (what it says stays while it closes, so its words never go before it has)
+  let said : signals::Signal[(String, String)] = signals::signal(("", ""))
+  root.reacts(fn() { let s = state.get(); (drag_overlay_action(s), s.zone) }, fn(v : (String, String)) -> Unit {
+    if v.0 != "" { said.set(v) }
+  }, at_start=false)
+  root.reacts(fn() { drag_overlay_is_reset(state.get()) }, fn(r : Bool) -> Unit {
+    if r {
+      on.put(0.0)
+      open.put(0.0)
+      said.set(("", ""))
+    }
+  }, at_start=false)
+  let h = fn() -> Double { DOV_PILL_H + DOV_PILL_ROW2 * open.shown(root) }
+  let _ = root.box(fn(pill : view::View) -> Unit {
+    let _ = pill
+    .over(view::Live::Is(true), edges=(Some(0.0), Some(0.0), None, None))
+    .width(view::Live::Is(Some(DOV_PILL_W)))
+    .height(view::Live::By(fn() { Some(h()) }))
+    .offset(view::Live::By(fn() {
+      drag_overlay_pill_at(state.get().cursor, root.window_w(), root.window_h(), DOV_PILL_H + DOV_PILL_ROW2)
+    }))
+    .padding(view::Live::Is((12.0, 0.0, 12.0, 0.0)))
+    .radius(view::Live::Is(DOV_R))
+    .clips(view::Live::Is(true))
+    .points(view::Live::Is(false))
+    .alpha(view::Live::By(fn() { on.shown(root) }))
+    .scale(view::Live::By(fn() { if ui::reduced_motion() { 1.0 } else { 0.94 + 0.06 * on.shown(root) } }))
+    .ground(view::Live::By(fn() { lg::over(dov_card(dark()), shell_ui::shell_wash_strong(dark())) | 0xFFL }))
+    .edge(view::Live::By(fn() { (1.0, shell_ui::shell_frame_divider(dark())) }))
+    .shadow(view::Live::By(fn() { dov_card_shadow(dark()) }))
+    .shadow_outside(view::Live::Is(true))
+    .says(view::Live::By(fn() { Some(view::said(view::Role::Region, label=state.get().title)) }))
+    let _ = pill.box(fn(row1 : view::View) -> Unit {
+      let _ = row1.height(view::Live::Is(Some(DOV_PILL_H))).rigid().row(view::Live::Is(true))
+      .lines_up(view::Live::Is(Some(view::Along::Middle))).points(view::Live::Is(false))
+      dov_tab_line(row1, state, fn() { state.get().title }, shell_ui::TX_ROW, fn() { shell_ui::shell_frame_ink(dark()) })
+    })
+    let _ = pill.box(fn(row2 : view::View) -> Unit {
+      let blocked = fn() -> Bool { said.get().1 == "webview_blocked" }
+      let ink = fn() -> Int64 {
+        // (the accent as words, lifted a third toward white in Dark: 4.5:1 on the pill's lit card)
+        if blocked() {
+          shell_ui::shell_frame_ink_secondary(dark())
+        } else if dark() {
+          shell_ui::shell_mix(shell_ui::shell_accent_text_for(true), 0xFFFFFFFFL, 0.3)
+        } else {
+          shell_ui::shell_accent_text_for(false)
+        }
+      }
+      let _ = row2.height(view::Live::Is(Some(DOV_PILL_ROW2))).rigid().row(view::Live::Is(true))
+      .lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(shell_ui::SP_8)).points(view::Live::Is(false))
+      .alpha(view::Live::By(fn() { let t = open.shown(root); if t > 1.0 { 1.0 } else { t * t } }))
+      let _ = shell_ui::shell_icon_by(row2, fn() {
+        let z = said.get().1
+        if z == "detach_new_window" { shell_ui::ICON_EXTERNAL } else if z == "other_window" { shell_ui::ICON_ARROW_RIGHT } else { shell_ui::ICON_INFO }
+      }, size=16.0, color_by=ink)
+      let _ = row2.box(fn(tw : view::View) -> Unit {
+        let _ = tw.grow(view::Live::Is(1.0)).basis(view::Live::Is(Some(0.0))).min_width(view::Live::Is(Some(0.0))).clips(view::Live::Is(true))
+        .points(view::Live::Is(false))
+        let _ = <ui::Text in={tw} size={shell_ui::TX_FOOTNOTE} weight={600} lines={1} color_by=>{ink()} text_by=>{said.get().0} />
+        .allow_ellipsis(view::Live::Is(true))
+      })
+    })
+  })
+}
+
+///| Mounts the drag overlay: nothing takes the pointer, nothing shows until the host's first active push; an inactive
+///| one sends all of it away over DOV_OUT_MS (inside the host's 180ms grace), at once under reduced motion.
+pub fn build_drag_overlay(root : view::View, sig : signals::Signal[DragOverlayState]) -> Unit {
+  let state = signals::computed(fn(_prev) -> DragOverlayState { sig.get() })
+  let dark_c = signals::computed(fn(_prev) -> Bool { dov_dark(state.get()) })
+  let dark = fn() -> Bool { dark_c.get() }
+  let _ = root.fill().ground(view::Live::Is(0L)).points(view::Live::Is(false))
+  let _ = root.box(fn(layer : view::View) -> Unit {
+    let alive = motion::NodeWay::new(0.0)
+    layer.reacts(fn() { state.get().active }, fn(a : Bool) -> Unit {
+      if a { alive.put(1.0) } else { dov_go(alive, layer, 0.0, shell_ui::shell_spec(DOV_OUT_MS)) }
+    }, at_start=false)
+    layer.reacts(fn() { drag_overlay_is_reset(state.get()) }, fn(r : Bool) -> Unit { if r { alive.put(0.0) } }, at_start=false)
+    let _ = layer.fill().points(view::Live::Is(false)).alpha(view::Live::By(fn() { alive.shown(layer) }))
+    build_dov_blocked(layer, state, dark)
+    build_dov_split(layer, state, dark)
+    build_dov_pill(layer, state, dark)
+  })
+}

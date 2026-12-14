@@ -1,0 +1,274 @@
+// The window's drag overlay (`drag_overlay.pion`): the host's pushes decoded, what each zone draws (light and dark:
+// no contrast fault, no shadow cut by the window, no signal feeding more than 64), the split half sliding across the
+// page's middle (never cut over), the pill gone the frame the sidebar takes the tab back, and reduced motion.
+
+import "lg"
+import "signals"
+import "ui"
+import "view"
+
+let DOV_T_W : Double = 1200.0
+let DOV_T_H : Double = 760.0
+
+fn dov_t_json(zone : String, cx : Double, cy : Double, active~ : Bool = true, dark~ : Bool = false,
+    target~ : String = "", seq~ : Int = 1) -> String {
+  if !active {
+    return "{\"dragOverlayOnly\":true,\"drag\":{\"active\":false,\"zone\":\"\{zone}\",\"seq\":\{seq}}}"
+  }
+  "{\"dragOverlayOnly\":true,\"drag\":{\"active\":true,\"tabId\":7,\"title\":\"Quarterly Planning Notes\",\"url\":\"https://docs.example.com/q3\",\"faviconKey\":\"docs.example.com\",\"iconScope\":\"p:DovTest\",\"activeTitle\":\"Inbox - Mail\",\"zone\":\"\{zone}\",\"targetWindowId\":\"w2\",\"targetWindowTitle\":\"\{target}\",\"canSplit\":true,\"canDetach\":true,\"cursorX\":\{cx},\"cursorY\":\{cy},\"webviewRect\":{\"x\":268,\"y\":8,\"w\":924,\"h\":744},\"accentRgb\":5933018,\"darkMode\":\{dark},\"seq\":\{seq}}}"
+}
+
+fn dov_t_push(sig : signals::Signal[DragOverlayState], raw : String) -> Unit {
+  match parse_drag_overlay_json(raw, sig.untracked()) {
+    Some(s) => sig.set(s)
+    None => panic("a drag push must decode: " + raw)
+  }
+}
+
+fn dov_t_tree(sig : signals::Signal[DragOverlayState]) -> ui::Tester {
+  let t = ui::Tester::tree(fn(r : view::View) -> Unit { build_drag_overlay(r, sig) }, w=DOV_T_W, h=DOV_T_H, theme=lg::ui_theme,
+    fanout_limit=64)
+  t.run_for(50.0)
+  t
+}
+
+///| How many glyphs are seen inside (x, y, w, h).
+fn dov_t_glyphs_in(t : ui::Tester, r : (Double, Double, Double, Double)) -> Int {
+  let (x, y, w, h) = r
+  let mut n = 0
+  for g in t.glyphs_seen() {
+    let (x0, y0, x1, y1) = g
+    let cx = (x0 + x1) / 2.0
+    let cy = (y0 + y1) / 2.0
+    if cx >= x && cx < x + w && cy >= y && cy < y + h { n += 1 }
+  }
+  n
+}
+
+fn dov_t_pill_rect(cx : Double, cy : Double) -> (Double, Double, Double, Double) {
+  let (px, py) = drag_overlay_pill_at((cx, cy), DOV_T_W, DOV_T_H, 62.0)
+  (px, py, 248.0, 62.0)
+}
+
+fn dov_t_audit(t : ui::Tester, label : String) -> Unit {
+  t.assert_shadow_clip(sigma=2.5, include_viewport=true, label~)
+  let c = t.contrast_faults()
+  debug_assert(c.length() == 0, label + " contrast faults: " + c.join("; "))
+  debug_assert(t.fanout_faults().length() == 0, label + " fanout <= 64: " + t.fanout_faults().join("; "))
+}
+
+test "Drag overlay: pushes decode, an inactive push keeps what was shown, anything else is not a drag push" {
+  with_zan_test_globals(fn() {
+    let a = parse_drag_overlay_json(dov_t_json("webview_right", 900.0, 300.0, target="Mail"), DragOverlayState::empty())
+    guard a is Some(s) else { panic("active push decodes") }
+    debug_assert(s.active && s.tab_id == 7 && s.zone == "webview_right" && s.cursor == (900.0, 300.0), "fields")
+    debug_assert(s.webview == (268.0, 8.0, 924.0, 744.0) && s.accent_rgb == 5933018 && s.icon_scope == "p:DovTest", "rect, accent, scope")
+    let b = parse_drag_overlay_json(dov_t_json("cancel", 0.0, 0.0, active=false, seq=9), s)
+    guard b is Some(off) else { panic("inactive push decodes") }
+    debug_assert(!off.active && off.zone == "cancel" && off.seq == 9, "inactive: off, its zone and seq")
+    debug_assert(off.title == s.title && off.cursor == s.cursor && off.webview == s.webview, "inactive keeps what was shown")
+    debug_assert(parse_drag_overlay_json("{\"toastOnly\":true,\"toast\":{}}", s) is None, "a toast push is not a drag push")
+    debug_assert(parse_drag_overlay_json("{\"tabs\":[]}", s) is None, "a snapshot is not a drag push")
+    // What a drop says, by zone.
+    debug_assert(drag_overlay_action({ ..s, zone: "detach_new_window" }) == "Open in New Window", "detach")
+    debug_assert(drag_overlay_action({ ..s, zone: "other_window", target_window_title: "Mail" }) == "Move to Mail", "other window")
+    debug_assert(drag_overlay_action({ ..s, zone: "other_window", target_window_title: "" }) == "Move to Other Window", "untitled")
+    debug_assert(drag_overlay_action({ ..s, zone: "webview_blocked" }) == "Can't Split with This Page", "blocked")
+    debug_assert(drag_overlay_action({ ..s, zone: "cancel" }) == "" && drag_overlay_action(s) == "", "nothing to say")
+    // The pill never leaves the window, sliding along its edge as the pointer goes past it.
+    let (px, py) = drag_overlay_pill_at((1500.0, -80.0), DOV_T_W, DOV_T_H, 62.0)
+    debug_assert(px == DOV_T_W - 24.0 - 248.0 && py == 24.0, "clamped in: \{px},\{py}")
+    debug_assert(drag_overlay_accent(0, false) == 0x007AFFFFL && drag_overlay_accent(0x5A87DA, true) == 0x5A87DAFFL, "accent")
+  })
+}
+
+test "Drag overlay: every zone, light and dark, draws with no contrast fault, no shadow cut and fanout <= 64" {
+  with_zan_test_globals(fn() {
+    for dark in [false, true] {
+      let sig = signals::signal(DragOverlayState::empty())
+      let t = dov_t_tree(sig)
+      let mode = if dark { "dark" } else { "light" }
+      // (nothing before the host's first push)
+      debug_assert(t.glyphs_seen().length() == 0, mode + ": nothing shown before a push")
+      dov_t_push(sig, dov_t_json("webview_right", 1000.0, 120.0, dark~))
+      t.run_for(400.0)
+      dov_t_audit(t, mode + " webview_right")
+      debug_assert(t.query(view::Role::Region, label="Split Right") is Some(_), mode + ": Split Right card")
+      debug_assert(t.find("Inbox - Mail") is Some(_), mode + ": the page shown's half says its title")
+      debug_assert(dov_t_glyphs_in(t, dov_t_pill_rect(1000.0, 120.0)) == 0, mode + ": no pill over a split (the half shows the tab)")
+      dov_t_push(sig, dov_t_json("webview_left", 420.0, 380.0, dark~, seq=2))
+      t.run_for(600.0)
+      dov_t_audit(t, mode + " webview_left")
+      debug_assert(t.query(view::Role::Region, label="Split Left") is Some(_), mode + ": Split Left card")
+      for z in [("webview_blocked", 700.0, 300.0, ""), ("detach_new_window", 1300.0, 200.0, ""),
+          ("other_window", 1260.0, 500.0, "Research — 4 Tabs"), ("cancel", 700.0, 4.0, "")] {
+        let (zone, cx, cy, target) = z
+        dov_t_push(sig, dov_t_json(zone, cx, cy, dark~, target~, seq=3))
+        t.run_for(500.0)
+        dov_t_audit(t, mode + " " + zone)
+        let seen = dov_t_glyphs_in(t, dov_t_pill_rect(cx, cy))
+        debug_assert(seen > 0, mode + " " + zone + ": the pill is seen at the pointer")
+        let says = drag_overlay_action(sig.untracked())
+        if says != "" {
+          debug_assert(t.find(says) is Some(_), mode + " " + zone + ": says " + says)
+        }
+        // (the split's halves gone: nothing seen but the pill)
+        debug_assert(seen == t.glyphs_seen().length(), mode + " " + zone + ": no words left over from the split")
+      }
+      // Let go of (the host's FinishAndHide): all of it gone within the host's 180ms grace.
+      dov_t_push(sig, dov_t_json("cancel", 0.0, 0.0, active=false, seq=4))
+      t.run_for(170.0)
+      debug_assert(t.glyphs_seen().length() == 0, mode + ": gone within 180ms")
+      t.dispose()
+    }
+  })
+}
+
+test "Drag overlay: crossing the page's middle slides the lit half across over several frames, never cut over" {
+  with_zan_test_globals(fn() {
+    let sig = signals::signal(DragOverlayState::empty())
+    let t = dov_t_tree(sig)
+    dov_t_push(sig, dov_t_json("webview_right", 960.0, 380.0))
+    t.run_for(500.0)
+    let card_x = fn() -> Double {
+      let r = match t.query(view::Role::Region, label="Split Right") {
+        Some(n) => n.rect
+        None => t.get(view::Role::Region, label="Split Left").rect
+      }
+      r.0 + r.2 / 2.0
+    }
+    let right_x = card_x()
+    dov_t_push(sig, dov_t_json("webview_left", 600.0, 380.0, seq=2))
+    let xs : Array[Double] = []
+    for _ in 0..<40 {
+      t.run_for(1000.0 / 60.0)
+      xs.push(card_x())
+    }
+    let left_x = xs[xs.length() - 1]
+    let span = right_x - left_x
+    debug_assert(span > 300.0, "the lit half moved a half's width: \{right_x} -> \{left_x}")
+    let mut between = 0
+    let mut biggest = 0.0
+    let mut prev = right_x
+    for x in xs {
+      if x < right_x - 2.0 && x > left_x + 2.0 { between += 1 }
+      let step = (prev - x).abs()
+      if step > biggest { biggest = step }
+      prev = x
+    }
+    debug_assert(between >= 5, "seen on its way across for at least 5 frames (60fps): \{between}")
+    debug_assert(biggest < span * 0.35, "no frame jumps more than a third of the way: \{biggest} of \{span}")
+    // Turned back mid-way, it goes back from where it is (no jump to either side).
+    dov_t_push(sig, dov_t_json("webview_right", 960.0, 380.0, seq=3))
+    t.run_for(1000.0 / 60.0 * 4.0)
+    let mid = card_x()
+    dov_t_push(sig, dov_t_json("webview_left", 600.0, 380.0, seq=4))
+    t.run_for(1000.0 / 60.0)
+    debug_assert((card_x() - mid).abs() < span * 0.35, "turned back from where it was")
+    debug_assert(t.fanout_faults().length() == 0, "fanout <= 64")
+    t.dispose()
+  })
+}
+
+test "Drag overlay: the pill is gone the frame the sidebar takes the tab back (never two copies), and eases out otherwise" {
+  with_zan_test_globals(fn() {
+    let sig = signals::signal(DragOverlayState::empty())
+    let t = dov_t_tree(sig)
+    dov_t_push(sig, dov_t_json("cancel", 700.0, 380.0))
+    t.run_for(300.0)
+    let pill = dov_t_pill_rect(700.0, 380.0)
+    debug_assert(dov_t_glyphs_in(t, pill) > 0, "the pill is seen")
+    // Back into the sidebar: the host's inactive push says so, and the pill is gone on the very next frame.
+    dov_t_push(sig, dov_t_json("sidebar", 0.0, 0.0, active=false, seq=2))
+    t.run_for(1000.0 / 60.0)
+    debug_assert(dov_t_glyphs_in(t, pill) == 0, "gone on the next frame: the sidebar's copy shows it")
+    // Out again, then let go of anywhere else: it eases out (seen a frame on), gone within the grace.
+    dov_t_push(sig, dov_t_json("cancel", 700.0, 380.0, seq=3))
+    t.run_for(300.0)
+    dov_t_push(sig, dov_t_json("cancel", 0.0, 0.0, active=false, seq=4))
+    t.run_for(1000.0 / 60.0)
+    debug_assert(dov_t_glyphs_in(t, pill) > 0, "a cancel eases out (still seen a frame on)")
+    t.run_for(160.0)
+    debug_assert(dov_t_glyphs_in(t, pill) == 0, "gone within the host's 180ms")
+    t.dispose()
+  })
+}
+
+test "Drag overlay: under reduced motion every change is there on the next frame, nothing half way" {
+  with_zan_test_globals(fn() {
+    let before = ui::reduced_motion_override()
+    ui::set_reduced_motion(Some(true))
+    let sig = signals::signal(DragOverlayState::empty())
+    let t = dov_t_tree(sig)
+    dov_t_push(sig, dov_t_json("webview_right", 960.0, 380.0))
+    t.run_for(1000.0 / 60.0)
+    let r = t.get(view::Role::Region, label="Split Right").rect
+    dov_t_push(sig, dov_t_json("webview_left", 600.0, 380.0, seq=2))
+    t.run_for(1000.0 / 60.0)
+    let l = t.get(view::Role::Region, label="Split Left").rect
+    debug_assert(r.0 - l.0 > 300.0, "on the other side at once: \{r.0} -> \{l.0}")
+    t.run_for(1000.0 / 60.0)
+    debug_assert(t.get(view::Role::Region, label="Split Left").rect == l, "and still there: nothing eases after")
+    dov_t_push(sig, dov_t_json("detach_new_window", 1300.0, 200.0, seq=3))
+    t.run_for(1000.0 / 60.0)
+    debug_assert(t.find("Open in New Window") is Some(_) && dov_t_glyphs_in(t, dov_t_pill_rect(1300.0, 200.0)) > 0, "pill open at once")
+    dov_t_push(sig, dov_t_json("cancel", 0.0, 0.0, active=false, seq=4))
+    t.run_for(1000.0 / 60.0)
+    debug_assert(t.glyphs_seen().length() == 0, "gone at once")
+    t.dispose()
+    ui::set_reduced_motion(before)
+  })
+}
+
+test "Drag overlay: the host's immediate hide puts all back to nothing, so the next drag starts fresh on its own side" {
+  with_zan_test_globals(fn() {
+    let sig = signals::signal(DragOverlayState::empty())
+    let t = dov_t_tree(sig)
+    // Drag 1: let go over the right half (the host hides the window at once: its reset push first).
+    dov_t_push(sig, dov_t_json("webview_right", 1000.0, 120.0))
+    t.run_for(400.0)
+    let reset = "{\"dragOverlayOnly\":true,\"drag\":{\"active\":false,\"zone\":\"reset\",\"immediate\":true,\"seq\":2}}"
+    dov_t_push(sig, reset)
+    debug_assert(drag_overlay_is_reset(sig.untracked()) && sig.untracked().title == "", "a reset forgets the drag")
+    t.run_for(1000.0 / 60.0)
+    debug_assert(t.glyphs_seen().length() == 0, "nothing left the frame after a reset (the window's last frame is empty)")
+    // Drag 2: straight into the left half: on its side from its first frame, never sliding over from the right.
+    dov_t_push(sig, dov_t_json("webview_left", 500.0, 120.0, seq=3))
+    t.run_for(1000.0 / 60.0)
+    let (lx, _, _, _) = t.get(view::Role::Region, label="Split Left").rect
+    t.run_for(400.0)
+    let (lx2, _, _, _) = t.get(view::Role::Region, label="Split Left").rect
+    debug_assert((lx - lx2).abs() < 2.0, "on the left from its first frame: \{lx} vs \{lx2}")
+    // Drag 3 after another reset: the pill keeps its beat (not shown a frame on), then comes in.
+    dov_t_push(sig, reset)
+    t.run_for(1000.0 / 60.0)
+    dov_t_push(sig, dov_t_json("cancel", 700.0, 380.0, seq=5))
+    t.run_for(1000.0 / 60.0)
+    debug_assert(dov_t_glyphs_in(t, dov_t_pill_rect(700.0, 380.0)) == 0, "the pill waits its beat after a reset")
+    t.run_for(250.0)
+    debug_assert(dov_t_glyphs_in(t, dov_t_pill_rect(700.0, 380.0)) > 0, "then it is seen")
+    t.dispose()
+  })
+}
+
+test "Drag overlay: a Space without a color (the frame's own #EBEBEB / #1B1B1B) lights the half in the system accent" {
+  with_zan_test_globals(fn() {
+    debug_assert(drag_overlay_accent(0xEBEBEB, false) == 0x007AFFFFL, "light gray frame: system blue")
+    debug_assert(drag_overlay_accent(0x1B1B1B, true) == 0x0A84FFFFL, "dark frame: system blue")
+    debug_assert(drag_overlay_accent(0xF6E7A1, false) == 0x007AFFFFL, "a pale Space color under 3:1: system blue")
+    debug_assert(drag_overlay_accent(0x5A87DA, false) == 0x5A87DAFFL, "a Space color that reads is kept")
+    for dark in [false, true] {
+      let sig = signals::signal(DragOverlayState::empty())
+      let t = dov_t_tree(sig)
+      let rgb = if dark { "1776411" } else { "15461355" }
+      let raw = dov_t_json("webview_right", 1000.0, 120.0, dark~).replace("\"accentRgb\":5933018", "\"accentRgb\":" + rgb)
+      dov_t_push(sig, raw)
+      t.run_for(400.0)
+      dov_t_audit(t, "neutral frame color dark=\{dark}")
+      let a = drag_overlay_accent(sig.untracked().accent_rgb, dark)
+      let card = lg::surface_for(dark).card | 0xFFL
+      debug_assert(ui::contrast_ratio(a, card) >= 3.0, "the lit half's accent reads on the card: \{ui::contrast_ratio(a, card)}")
+      t.dispose()
+    }
+  })
+}

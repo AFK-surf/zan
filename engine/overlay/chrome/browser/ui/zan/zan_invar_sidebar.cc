@@ -5293,7 +5293,7 @@ base::DictValue ZanInvarSidebar::BuildSnapshot() const {
   // (batchTabs ops `space` and `split`)
   caps.Set("tabBatchV2", true);
   caps.Set("tabTearOffV1", true);
-  // webviewSplitDragV1 is advertised once PR-2 lands the drag_overlay Pion UI.
+  caps.Set("webviewSplitDragV1", true);
   snap.Set("hostCaps", std::move(caps));
   snap.Set("windowId", window_id_);
   snap.Set("otherWindows", BuildOtherWindowsList());

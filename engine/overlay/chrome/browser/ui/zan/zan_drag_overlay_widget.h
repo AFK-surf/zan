@@ -53,6 +53,10 @@ class ZanDragOverlayWidget : public views::WidgetObserver {
   void PushDragPayload(base::DictValue drag_payload);
   void KickVsyncPump();
   void NotifyExternalHide();
+  void PostExternalHide();
+  void ApplyExternalHide(uint64_t gen);
+  void PushResetPayload();
+  void PresentNow(bool no_dwm_flush = false);
   void ReleaseHiddenSurface();
   void RegisterHidden();
   void UnregisterHidden();
@@ -63,6 +67,9 @@ class ZanDragOverlayWidget : public views::WidgetObserver {
   int32_t invar_surface_id_ = -1;
   bool invar_attached_ = false;
   uint64_t attach_failed_seq_ = 0;
+  // Bumped by every Update(): an external hide posted before it never hides the overlay it shows.
+  uint64_t external_hide_gen_ = 0;
+  bool in_present_now_ = false;
   std::string last_pushed_json_;
   base::RepeatingClosure on_external_hide_;
   base::OneShotTimer hide_timer_;

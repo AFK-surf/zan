@@ -1,0 +1,255 @@
+// A sidebar tab carried past the sidebar (hostCaps.webviewSplitDragV1): the host is told where it is
+// (`tabDragUpdate` move, at most once per 8ms) and draws it over the page, the sidebar drawing none of it meanwhile;
+// back in, the host is told once and the sidebar's own copy eases back; let go out there, the host is told `drop`
+// and the row never flies home; Escape, a Space switch or the sidebar going tell `cancel`. A host without the cap is
+// told nothing, the drag staying inside the sidebar as before.
+
+import "lg"
+import "signals"
+import "ui"
+import "view"
+
+///| A store over Alpha, Beta, Gamma whose host records its calls (and has the cap when `cap`).
+fn do_store(calls : Array[String], cap~ : Bool = true) -> SidebarStore {
+  let st = SidebarStore::new(4301, fn(m, p) {
+    if m != "setFrameColor" && m != "setAddressAnchor" && m != "activateTab" { calls.push("\{m}:\{p}") }
+  }, fn(_, _, _, _) { () })
+  let snap = split_test_snapshot(false, 1, 260, [sd_tab(1, "Alpha"), sd_tab(2, "Beta"), sd_tab(3, "Gamma")].join(","))
+  st.apply_snapshot(SidebarSnapshot::{ ..snap, webview_split_drag: cap })
+  st
+}
+
+///| Only the `tabDragUpdate` calls, and how many calls were anything else.
+fn do_drag_calls(calls : Array[String]) -> (Array[String], Int) {
+  let out : Array[String] = []
+  let mut other = 0
+  for c in calls {
+    if c.starts_with("tabDragUpdate:") { out.push(c.slice(14, c.length())) } else { other += 1 }
+  }
+  (out, other)
+}
+
+///| How many glyphs are seen across the sidebar in the band `y` +/- 12 (where the held row and its copy are).
+fn do_band(t : ui::Tester, y : Double) -> Int {
+  let mut n = 0
+  for g in t.glyphs_seen() {
+    let (x0, y0, x1, y1) = g
+    let cx = (x0 + x1) / 2.0
+    let cy = (y0 + y1) / 2.0
+    if cx >= 0.0 && cx < 260.0 && cy >= y - 12.0 && cy < y + 12.0 { n += 1 }
+  }
+  n
+}
+
+///| The most opaque glyph drawn across the sidebar in the band `y` +/- 12 (0 to 255).
+fn do_band_alpha(t : ui::Tester, y : Double) -> Int64 {
+  let mut most = 0L
+  for g in t.drawn_glyphs() {
+    let (gx, gy, c) = g
+    if gx >= 0.0 && gx < 260.0 && gy >= y - 12.0 && gy < y + 12.0 && (c & 0xFFL) > most { most = c & 0xFFL }
+  }
+  most
+}
+
+///| Gamma held, carried out past the sidebar's right edge on its own row's line.
+fn do_carry_out(t : ui::Tester) -> (Double, Double) {
+  let (sx, sy) = sd_at(t, "Gamma", 0.4, 0.5)
+  t.move_to(sx, sy)
+  t.press_at(sx, sy)
+  t.hold_move(sx + 30.0, sy)
+  t.run_for(1000.0 / 60.0)
+  t.hold_move(330.0, sy)
+  t.run_for(1000.0 / 60.0)
+  (sx, sy)
+}
+
+test "Drag out: past the sidebar the host is told and draws it, the sidebar none of it; back in, the sidebar's copy eases back" {
+  with_zan_test_globals(fn() {
+    let calls : Array[String] = []
+    let st = do_store(calls)
+    let t = sd_tree(st)
+    let (sx, sy) = do_carry_out(t)
+    let (drag, other) = do_drag_calls(calls)
+    debug_assert(other == 0, "nothing but tabDragUpdate is asked: " + calls.join(","))
+    debug_assert(drag == ["{\"phase\":\"move\",\"tabId\":3,\"title\":\"Gamma\",\"url\":\"https://t3.example\",\"faviconKey\":\"t3.example\"}"],
+      "one move, with what the overlay shows of the tab: " + drag.join(","))
+    t.run_for(200.0)
+    debug_assert(do_band(t, sy) == 0, "past the sidebar its copy and row are unseen (never two copies)")
+    // (moved on out there: told again)
+    t.hold_move(520.0, sy + 40.0)
+    t.run_for(1000.0 / 60.0)
+    debug_assert(do_drag_calls(calls).0.length() == 2, "a move out there is told")
+    // Back in: told once, the copy eased back.
+    t.hold_move(sx + 20.0, sy)
+    let back = do_drag_calls(calls).0
+    debug_assert(back.length() == 3 && back[2].starts_with("{\"phase\":\"move\",\"tabId\":3"), "back in, told once: " + back.join(","))
+    t.run_for(1000.0 / 60.0)
+    let first = do_band_alpha(t, sy)
+    t.run_for(200.0)
+    debug_assert(do_band(t, sy) > 0, "the sidebar's copy is seen again")
+    debug_assert(first < do_band_alpha(t, sy), "eased back, not cut in: \{first} -> \{do_band_alpha(t, sy)}")
+    // Moves inside are not told.
+    t.hold_move(sx + 10.0, sy - 3.0)
+    t.run_for(1000.0 / 60.0)
+    debug_assert(do_drag_calls(calls).0.length() == 3, "inside the sidebar nothing is told")
+    // Let go inside (on Alpha's top edge): the sidebar's own drop, and the host's drag ended.
+    let (ax, ay) = sd_at(t, "Alpha", 0.5, 0.1)
+    t.hold_move(ax, ay)
+    t.run_for(1000.0 / 60.0)
+    t.release(ax, ay)
+    t.run_for(450.0)
+    debug_assert(calls.contains("moveTab:{\"id\":3,\"beforeId\":1}"), "dropped in the sidebar as before: " + calls.join(","))
+    debug_assert(calls.contains("tabDragUpdate:{\"phase\":\"cancel\"}"), "the host's drag ended: " + calls.join(","))
+    debug_assert(t.fanout_faults().length() == 0, "fanout <= 64")
+    t.dispose()
+  })
+}
+
+test "Drag out: let go past the sidebar, the host is told drop and the row keeps its gap, never flying home" {
+  with_zan_test_globals(fn() {
+    let calls : Array[String] = []
+    let st = do_store(calls)
+    let t = sd_tree(st)
+    let (_, sy) = do_carry_out(t)
+    t.hold_move(700.0, 300.0)
+    t.run_for(1000.0 / 60.0)
+    t.release(700.0, 300.0)
+    let (drag, other) = do_drag_calls(calls)
+    debug_assert(other == 0, "no sidebar drop (no pair, no move): " + calls.join(","))
+    debug_assert(drag[drag.length() - 1] == "{\"phase\":\"drop\",\"tabId\":3}", "told drop: " + drag.join(","))
+    debug_assert(!drag.contains("{\"phase\":\"cancel\"}"), "never cancel after a drop: " + drag.join(","))
+    t.run_for(1000.0 / 60.0 * 3.0)
+    debug_assert(do_band(t, sy) == 0, "its row keeps its gap a moment (what the host does with it shows next)")
+    t.run_for(400.0)
+    debug_assert(do_band(t, sy) > 0, "still there after: its row shows again")
+    debug_assert(!shell_ui::shell_tab_drag_active(), "nothing held")
+    t.dispose()
+  })
+}
+
+test "Drag out: Escape, a Space switch and the sidebar going each tell the host cancel once; moves are told at most every 8ms" {
+  with_zan_test_globals(fn() {
+    let calls : Array[String] = []
+    let st = do_store(calls)
+    let open = signals::signal(true)
+    let t = ui::Tester::tree(fn(root) {
+      root.show(fn() { open.get() }, fn(a) { build_sidebar_view(a, st) })
+    }, w=260.0, h=640.0, theme=lg::ui_theme, fanout_limit=64)
+    t.run_for(200.0)
+    let cancels = fn() -> Int {
+      let mut n = 0
+      for c in do_drag_calls(calls).0 { if c == "{\"phase\":\"cancel\"}" { n += 1 } }
+      n
+    }
+    // Throttle: of three moves in one moment one is told, the last once the limit is up; one a frame on is told.
+    let _ = do_carry_out(t)
+    let n0 = do_drag_calls(calls).0.length()
+    t.move_to(400.0, 200.0)
+    t.move_to(410.0, 210.0)
+    t.move_to(420.0, 220.0)
+    debug_assert(do_drag_calls(calls).0.length() == n0 + 1, "of three moves in one moment, the first is told, the rest within 8ms not")
+    t.run_for(1000.0 / 60.0)
+    debug_assert(do_drag_calls(calls).0.length() == n0 + 2, "the last held back is told once the limit is up")
+    t.hold_move(430.0, 230.0)
+    debug_assert(do_drag_calls(calls).0.length() == n0 + 3, "a move a frame on is told")
+    // Escape (the app's key handler asks the drag first).
+    let _ = shell_ui::shell_tab_drag_cancel()
+    debug_assert(cancels() == 1, "Escape: cancel told once: " + calls.join(","))
+    t.release(430.0, 230.0)
+    t.run_for(400.0)
+    debug_assert(cancels() == 1 && !do_drag_calls(calls).0.contains("{\"phase\":\"drop\",\"tabId\":3}"), "a let go after Escape tells nothing")
+    // A Space switch.
+    let _ = do_carry_out(t)
+    st.apply_snapshot(SidebarSnapshot::{ ..st.snapshot.untracked(), active_space_id: "sp-other" })
+    t.run_for(1000.0 / 60.0)
+    debug_assert(cancels() == 2, "a Space switch: cancel told: " + calls.join(","))
+    t.release(430.0, 230.0)
+    t.run_for(400.0)
+    st.apply_snapshot(SidebarSnapshot::{ ..st.snapshot.untracked(), active_space_id: "sp-work" })
+    t.run_for(300.0)
+    // The sidebar going (its window closing) with a tab out.
+    let _ = do_carry_out(t)
+    open.set(false)
+    t.run_for(1000.0 / 60.0)
+    debug_assert(cancels() == 3, "the sidebar going: cancel told: " + calls.join(","))
+    t.dispose()
+  })
+}
+
+test "Drag out: a host without webviewSplitDragV1 is told nothing; the drag stays in the sidebar as before" {
+  with_zan_test_globals(fn() {
+    let calls : Array[String] = []
+    let st = do_store(calls, cap=false)
+    let t = sd_tree(st)
+    let (sx, sy) = do_carry_out(t)
+    t.run_for(1000.0 / 60.0)
+    debug_assert(do_drag_calls(calls).0.length() == 0, "nothing told: " + calls.join(","))
+    t.hold_move(sx, sy)
+    t.run_for(1000.0 / 60.0)
+    t.hold_move(330.0, sy)
+    t.release(330.0, sy)
+    t.run_for(450.0)
+    debug_assert(calls.length() == 0, "let go outside: nothing asked at all: " + calls.join(","))
+    debug_assert(do_band(t, sy) > 0, "the row is back")
+    t.dispose()
+  })
+}
+
+test "Drag out: a drop the host did nothing with (action none, or refused) shows its row again at once" {
+  with_zan_test_globals(fn() {
+    for reply in [(true, "{\"ok\":true,\"action\":\"none\",\"zone\":\"cancel\"}"), (false, "\"invalid_tab_id\"")] {
+      let calls : Array[String] = []
+      let st = do_store(calls)
+      let t = sd_tree(st)
+      let (_, sy) = do_carry_out(t)
+      t.hold_move(700.0, 300.0)
+      t.run_for(1000.0 / 60.0)
+      t.release(700.0, 300.0)
+      t.run_for(1000.0 / 60.0)
+      debug_assert(do_band(t, sy) == 0, "its gap kept while the host answers")
+      st.track_invoke(9901L, "tabDragUpdate")
+      st.handle_invoke_reply(9901L, reply.0, reply.1)
+      t.run_for(1000.0 / 60.0)
+      debug_assert(do_band(t, sy) > 0, "the row is back the next frame, not after 300ms: " + reply.1)
+      t.dispose()
+    }
+    // A drop the host carried out (a pair, a new window) keeps the gap: what it did shows next.
+    let calls : Array[String] = []
+    let st = do_store(calls)
+    let t = sd_tree(st)
+    let (_, sy) = do_carry_out(t)
+    t.hold_move(700.0, 300.0)
+    t.run_for(1000.0 / 60.0)
+    t.release(700.0, 300.0)
+    st.track_invoke(9902L, "tabDragUpdate")
+    st.handle_invoke_reply(9902L, true, "true")
+    t.run_for(1000.0 / 60.0)
+    debug_assert(do_band(t, sy) == 0, "a drop carried out keeps its gap")
+    t.dispose()
+  })
+}
+
+test "Drag out: a move held back by the 8ms limit is told once the limit is up (a pointer stopping there is never left behind)" {
+  with_zan_test_globals(fn() {
+    let calls : Array[String] = []
+    let st = do_store(calls)
+    let t = sd_tree(st)
+    let _ = do_carry_out(t)
+    t.move_to(400.0, 200.0)
+    let n = do_drag_calls(calls).0.length()
+    t.move_to(480.0, 260.0)
+    debug_assert(do_drag_calls(calls).0.length() == n, "held back within 8ms")
+    t.run_for(1000.0 / 60.0)
+    debug_assert(do_drag_calls(calls).0.length() == n + 1, "told once the limit was up, with nothing else moving")
+    t.run_for(100.0)
+    debug_assert(do_drag_calls(calls).0.length() == n + 1, "told once only")
+    // (held back, then let go: the pending one is called off, the drop told)
+    t.move_to(500.0, 270.0)
+    t.move_to(510.0, 275.0)
+    t.release(510.0, 275.0)
+    t.run_for(100.0)
+    let d = do_drag_calls(calls).0
+    debug_assert(d[d.length() - 1] == "{\"phase\":\"drop\",\"tabId\":3}", "the drop is the last told: " + d.join(","))
+    t.dispose()
+  })
+}

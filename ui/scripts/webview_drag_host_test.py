@@ -98,14 +98,76 @@ def check_static_invariants() -> None:
             f"{fname} missing symmetric ZanDragOverlayWidget::ReclaimOneHidden()",
         )
 
-    # PR-1 must NOT advertise webviewSplitDragV1 yet, and entry.pion must safely handle drag_overlay.
+    # PR-2 advertises webviewSplitDragV1 now that entry.pion builds the drag_overlay Pion UI.
     assert_true(
-        'caps.Set("webviewSplitDragV1", true)' not in SIDEBAR_CC,
-        "PR-1 must not advertise webviewSplitDragV1 before PR-2 Pion UI lands",
+        'caps.Set("webviewSplitDragV1", true)' in SIDEBAR_CC,
+        "the host must advertise webviewSplitDragV1 once the drag_overlay Pion UI lands",
     )
     assert_true(
-        'if kind == "drag_overlay"' in ENTRY_PION,
-        "entry.pion must have safe placeholder branch for drag_overlay",
+        'if kind == "drag_overlay"' in ENTRY_PION and "build_drag_overlay(root, drag_sig)" in ENTRY_PION,
+        "entry.pion must build the drag_overlay surface",
+    )
+    # A hide from outside (the browser window deactivated or hidden) never runs inside a possible invoke stack.
+    for fn_sig in (
+        "void ZanDragOverlayWidget::OnWidgetVisibilityChanged(",
+        "void ZanDragOverlayWidget::OnWidgetActivationChanged(",
+    ):
+        body = extract_braced(DRAG_OVERLAY_CC, fn_sig)
+        assert_true(
+            "PostExternalHide();" in body and "HideImmediately();" not in body
+            and "NotifyExternalHide();" not in body,
+            f"{fn_sig} must hide through PostExternalHide (async), never synchronously",
+        )
+    apply_hide = extract_braced(DRAG_OVERLAY_CC, "void ZanDragOverlayWidget::ApplyExternalHide(")
+    assert_true(
+        "gen != external_hide_gen_" in apply_hide and "IsActive()" in apply_hide,
+        "ApplyExternalHide must skip a stale generation and a browser window visible and active again",
+    )
+    update_body = extract_braced(DRAG_OVERLAY_CC, "bool ZanDragOverlayWidget::Update(")
+    assert_true("++external_hide_gen_;" in update_body, "Update must bump external_hide_gen_")
+    assert_true(
+        "#if BUILDFLAG(IS_WIN)" in update_body and "#else" in update_body
+        and "base::WeakPtr<ZanDragOverlayWidget> weak = weak_factory_.GetWeakPtr();" in update_body,
+        "Update must split the show order by platform under a weak pointer",
+    )
+    win_path = update_body[update_body.index("#if BUILDFLAG(IS_WIN)"):update_body.index("#else")]
+    mac_path = update_body[update_body.index("#else"):update_body.index("#endif")]
+    assert_true(
+        win_path.index("widget_->ShowInactive();") < win_path.index("SyncBounds();")
+        < win_path.index("PresentNow(/*no_dwm_flush=*/true);")
+        and win_path.index("widget_->ShowInactive();") < win_path.index("if (!weak || !widget_) return false;"),
+        "Windows: ShowInactive, weak check, SyncBounds (child HWND drawn and sized), then PresentNow without DwmFlush",
+    )
+    assert_true(
+        mac_path.index("PresentNow();") < mac_path.index("if (!weak || !widget_) return false;")
+        < mac_path.index("widget_->ShowInactive();"),
+        "macOS: PresentNow, weak check, then ShowInactive",
+    )
+    assert_true(mac_path.count("if (!weak || !widget_) return false;") == 2
+                and win_path.count("if (!weak || !widget_) return false;") == 2,
+                "every call that may destroy the widget is followed by a weak check")
+    present_body_ex = extract_braced(DRAG_OVERLAY_CC, "void ZanDragOverlayWidget::PresentNow(")
+    assert_true("present_now_ex()" in present_body_ex and "ZAN_INVAR_PRESENT_NO_DWM_FLUSH" in present_body_ex,
+                "PresentNow uses present_now_ex without DwmFlush when asked")
+    hide_body = extract_braced(DRAG_OVERLAY_CC, "void ZanDragOverlayWidget::HideImmediately(")
+    assert_true(
+        hide_body.index("PushResetPayload();") < hide_body.index("widget_->Hide();"),
+        "HideImmediately must push the reset payload before hiding",
+    )
+    reset_body = extract_braced(DRAG_OVERLAY_CC, "void ZanDragOverlayWidget::PushResetPayload(")
+    assert_true('"reset"' in reset_body and '"immediate", true' in reset_body, "reset payload is immediate")
+    present_body = extract_braced(DRAG_OVERLAY_CC, "void ZanDragOverlayWidget::PresentNow(")
+    assert_true("in_present_now_" in present_body and "GetWeakPtr()" in present_body,
+                "PresentNow must guard re-entry through a weak pointer")
+    assert_true(
+        "PresentNow(" not in hide_body and "PresentNow(" not in extract_braced(
+            DRAG_OVERLAY_CC, "void ZanDragOverlayWidget::FinishAndHide("),
+        "PresentNow only runs from Update (a posted task), never a hide that may sit in an invoke stack",
+    )
+    post_hide = extract_braced(DRAG_OVERLAY_CC, "void ZanDragOverlayWidget::PostExternalHide(")
+    assert_true(
+        "SequencedTaskRunner::GetCurrentDefault()->PostTask(" in post_hide and "GetWeakPtr()" in post_hide,
+        "PostExternalHide must PostTask through a weak pointer",
     )
 
     # HandleTabDragUpdate must be async-only (PostTask) and never accept screenX/screenY.
@@ -500,6 +562,7 @@ class ZanInvarSidebar {{
   int push_snapshot_calls = 0;
   bool last_reply_ok = false;
   base::Value last_reply_val;
+  int reply_calls = 0;
   bool invoked_main = false;
   base::WeakPtrFactory<ZanInvarSidebar> weak_factory_{{this}};
 
@@ -541,6 +604,7 @@ class ZanInvarSidebar {{
     Reply(s, r, true, base::Value(true));
   }}
   void Reply(int32_t, uint64_t, bool ok, const base::Value& value) {{
+    ++reply_calls;
     last_reply_ok = ok;
     last_reply_val = value;
   }}
@@ -585,7 +649,9 @@ int main() {{
   auto* runner = base::SequencedTaskRunner::GetCurrentDefault();
 
   // 1. HandleOverlayInvokeJson rejects tabDragUpdate.
+  sb.reply_calls = 0;
   sb.HandleOverlayInvokeJson(1, 9, "tabDragUpdate", "{{}}");
+  Check(sb.reply_calls == 1, "every tabDragUpdate path replies exactly once");
   Check(!sb.last_reply_ok && !sb.invoked_main &&
             sb.last_reply_val.GetIfString() &&
             *sb.last_reply_val.GetIfString() == "unsupported_surface",
@@ -596,9 +662,13 @@ int main() {{
   base::DictValue move_p;
   move_p.Set("phase", "move");
   move_p.Set("tabId", 2);
+  sb.reply_calls = 0;
   sb.HandleTabDragUpdate(&model, move_p, 1, 10);
+  Check(sb.reply_calls == 1, "every tabDragUpdate path replies exactly once");
   display::Screen::Get()->cursor = {{1000, 300}};  // webview_right
+  sb.reply_calls = 0;
   sb.HandleTabDragUpdate(&model, move_p, 1, 11);
+  Check(sb.reply_calls == 1, "every tabDragUpdate path replies exactly once");
   Check(overlay.update_calls == 0 && sb.push_snapshot_calls == 0,
         "HandleTabDragUpdate never calls drag_overlay_->Update synchronously");
   runner->RunAll();
@@ -619,10 +689,14 @@ int main() {{
 
   // 4. Drop without explicit tabId is rejected even if a drag was active.
   display::Screen::Get()->cursor = {{500, 300}};
+  sb.reply_calls = 0;
   sb.HandleTabDragUpdate(&model, move_p, 1, 12);
+  Check(sb.reply_calls == 1, "every tabDragUpdate path replies exactly once");
   base::DictValue drop_no_id;
   drop_no_id.Set("phase", "drop");
+  sb.reply_calls = 0;
   sb.HandleTabDragUpdate(&model, drop_no_id, 1, 13);
+  Check(sb.reply_calls == 1, "every tabDragUpdate path replies exactly once");
   Check(!sb.last_reply_ok && sb.last_reply_val.GetIfString() &&
             *sb.last_reply_val.GetIfString() == "invalid_tab_id",
         "drop without explicit tabId rejected");
@@ -631,7 +705,9 @@ int main() {{
   base::DictValue drop_p;
   drop_p.Set("phase", "drop");
   drop_p.Set("tabId", 2);
+  sb.reply_calls = 0;
   sb.HandleTabDragUpdate(&model, drop_p, 1, 14);
+  Check(sb.reply_calls == 1, "every tabDragUpdate path replies exactly once");
   Check(sb.pair_calls == 1 && sb.last_pair_src == 2 && sb.last_pair_tgt == 1 &&
             sb.last_pair_side == "left",
         "drop webview_left delegates to HandlePairSplitTabs");
@@ -643,29 +719,72 @@ int main() {{
   // 6. Drop on another window -> HandleMoveTabToWindow.
   sb.mock_other_windows = {{{{.window_id = "w2", .title = "Second", .bounds_screen = {{1400, 50, 800, 600}}}}}};
   display::Screen::Get()->cursor = {{1500, 200}};
+  sb.reply_calls = 0;
   sb.HandleTabDragUpdate(&model, drop_p, 1, 15);
+  Check(sb.reply_calls == 1, "every tabDragUpdate path replies exactly once");
   Check(sb.move_win_calls == 1 && sb.last_move_win_id == "w2",
         "drop other_window delegates to HandleMoveTabToWindow");
   runner->RunAll();
 
   // 7. Drop outside by >= 28 DIP -> HandleDetachTabToNewWindow.
   sb.mock_other_windows.clear();
+  sb.reply_calls = 0;
   sb.HandleTabDragUpdate(&model, drop_p, 1, 16);
+  Check(sb.reply_calls == 1, "every tabDragUpdate path replies exactly once");
   Check(sb.detach_calls == 1, "drop detach_new_window delegates to HandleDetachTabToNewWindow");
   runner->RunAll();
 
   // 8. Cancel phase -> async FinishAndHide + action == cancel.
   display::Screen::Get()->cursor = {{500, 300}};
+  sb.reply_calls = 0;
   sb.HandleTabDragUpdate(&model, move_p, 1, 17);
+  Check(sb.reply_calls == 1, "every tabDragUpdate path replies exactly once");
   base::DictValue cancel_p;
   cancel_p.Set("phase", "cancel");
+  sb.reply_calls = 0;
   sb.HandleTabDragUpdate(&model, cancel_p, 1, 18);
+  Check(sb.reply_calls == 1, "every tabDragUpdate path replies exactly once");
   Check(overlay.finish_calls == 0 && sb.last_reply_ok &&
             sb.last_reply_val.GetIfDict() &&
             *sb.last_reply_val.GetIfDict()->FindString("action") == "cancel",
         "cancel replies synchronously and posts FinishAndHide");
   runner->RunAll();
   Check(overlay.finish_calls == 1, "posted FinishAndHide ran on task runner");
+
+  // 9. An unknown phase is refused, replied to once.
+  base::DictValue bad_p;
+  bad_p.Set("phase", "hover");
+  sb.reply_calls = 0;
+  sb.HandleTabDragUpdate(&model, bad_p, 1, 19);
+  Check(sb.reply_calls == 1 && !sb.last_reply_ok && sb.last_reply_val.GetIfString() &&
+            *sb.last_reply_val.GetIfString() == "invalid_phase",
+        "invalid_phase replied exactly once");
+
+  // 10. A move back over the sidebar posts FinishAndHide, replied to once.
+  display::Screen::Get()->cursor = {{500, 300}};
+  sb.reply_calls = 0;
+  sb.HandleTabDragUpdate(&model, move_p, 1, 20);
+  Check(sb.reply_calls == 1, "move into webview replied exactly once");
+  runner->RunAll();
+  const int finish_before = overlay.finish_calls;
+  display::Screen::Get()->cursor = {{150, 300}};  // the sidebar
+  sb.reply_calls = 0;
+  sb.HandleTabDragUpdate(&model, move_p, 1, 21);
+  Check(sb.reply_calls == 1 && sb.last_reply_val.GetIfDict() &&
+            *sb.last_reply_val.GetIfDict()->FindString("zone") == "sidebar",
+        "move back to the sidebar replied exactly once with zone sidebar");
+  runner->RunAll();
+  Check(overlay.finish_calls == finish_before + 1, "move back to the sidebar posts FinishAndHide");
+
+  // 11. A drop over the sidebar does nothing: action none, replied to once.
+  const int pairs_before = sb.pair_calls;
+  sb.reply_calls = 0;
+  sb.HandleTabDragUpdate(&model, drop_p, 1, 22);
+  Check(sb.reply_calls == 1 && sb.last_reply_ok && sb.last_reply_val.GetIfDict() &&
+            *sb.last_reply_val.GetIfDict()->FindString("action") == "none" &&
+            sb.pair_calls == pairs_before && sb.move_win_calls == 1 && sb.detach_calls == 1,
+        "drop with action none replied exactly once, nothing done");
+  runner->RunAll();
 
   std::cout << "WEBVIEW_DRAG_HOST_CPP_OK: " << g_checks << " checks passed\\n";
   return 0;

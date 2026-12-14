@@ -50,6 +50,7 @@ let stores_by_wid : Map[Int, SidebarStore] = Map::new()
 let toasts_by_wid : Map[Int, signals::Signal[ToastState]] = Map::new()
 let page_menus_by_wid : Map[Int, signals::Signal[PageMenuState]] = Map::new()
 let peek_rails_by_wid : Map[Int, signals::Signal[shell_ui::PeekRailState]] = Map::new()
+let drag_overlays_by_wid : Map[Int, signals::Signal[DragOverlayState]] = Map::new()
 let tex_probes_by_wid : Map[Int, signals::Signal[String]] = Map::new()
 let composed_hooks_by_wid : Map[Int, Int] = Map::new()
 // A Peek rail's lease, per id: its host's token (1 to 2147483647), bound as it is attached (every push must carry
@@ -70,6 +71,7 @@ fn forget_surface(wid : Int) -> Unit {
   toasts_by_wid.remove(wid)
   page_menus_by_wid.remove(wid)
   peek_rails_by_wid.remove(wid)
+  drag_overlays_by_wid.remove(wid)
   tex_probes_by_wid.remove(wid)
   rail_leases_by_wid.remove(wid)
 }
@@ -241,9 +243,10 @@ fn resolve_surface_builder(wid : Int, kind : String) -> (view::View) -> Unit {
     }
   }
   if kind == "drag_overlay" {
+    let drag_sig = drag_overlay_signal(wid)
     return fn(root : view::View) -> Unit {
       diagnostic_root(wid, root, kind)
-      let _ = root.fill()
+      build_drag_overlay(root, drag_sig)
     }
   }
   if kind == "context_menu" {
@@ -301,6 +304,17 @@ fn resolve_surface_builder(wid : Int, kind : String) -> (view::View) -> Unit {
   }
 }
 
+fn drag_overlay_signal(wid : Int) -> signals::Signal[DragOverlayState] {
+  match drag_overlays_by_wid.get(wid) {
+    Some(existing) => existing
+    None => {
+      let created = signals::signal(DragOverlayState::empty())
+      drag_overlays_by_wid[wid] = created
+      created
+    }
+  }
+}
+
 fn ensure_embed_started() -> Unit {
   if embed_started.v {
     return
@@ -346,6 +360,7 @@ fn register_attached_surface(wid : Int, kind : String, lease~ : Int = 0) -> Unit
     return
   }
   if kind == "drag_overlay" {
+    let _ = drag_overlay_signal(wid)
     return
   }
   if kind == "context_menu" {
@@ -474,6 +489,17 @@ fn route_snapshot(surface_id : Int, raw : String) -> Unit {
   }
   if peek_rails_by_wid.contains(surface_id) {
     return  // not a rail's payload
+  }
+  match drag_overlays_by_wid.get(surface_id) {
+    Some(drag_sig) => {
+      // (only the host's drag pushes: anything else leaves what it shows as it is)
+      match parse_drag_overlay_json(raw, drag_sig.untracked()) {
+        Some(ds) => ui::in_window(surface_id, fn() -> Unit { drag_sig.set(ds) })
+        None => ()
+      }
+      return
+    }
+    None => ()
   }
   match page_menus_by_wid.get(surface_id) {
     Some(menu_sig) => {

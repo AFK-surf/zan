@@ -82,6 +82,10 @@ pub struct ShellHostHooks {
   ///| The window's multi-selection of tab rows (Cmd/Ctrl and Shift clicks). Without it a click with them shows the
   ///| tab as a plain one does.
   pub tab_selection : Option[ShellTabSelection]
+  ///| A sidebar tab carried past the sidebar, told to the host ("move", "drop", "cancel"; the tab's id): the host draws
+  ///| the drag over the page (a split, a new window, another window). False: the host cannot (the sidebar keeps a drag
+  ///| inside itself, as before).
+  pub on_tab_drag_out : Option[(String, String) -> Bool]
 }
 
 ///| What the sidebar's download row shows.
@@ -129,6 +133,7 @@ pub fn ShellHostHooks::empty() -> ShellHostHooks {
     pane_loading: None,
     active_tab_snap_id: None,
     tab_selection: None,
+    on_tab_drag_out: None,
   }
 }
 
@@ -368,6 +373,17 @@ struct TabDrag {
   ///| Whether Pinned and the folders are folded away, as the list last told it (kept as data: a closure here would hold
   ///| the sidebar it reads in a cycle with itself)
   folded : signals::Ref[Bool]
+  ///| Past the sidebar (`ShellHostHooks.on_tab_drag_out`): how the host is told, whether the pointer is past it with the
+  ///| host drawing the drag (the sidebar then draws none of it), whether the host has been told of this drag, and when
+  ///| last (the tree's clock).
+  out_tell : signals::Ref[(String, String) -> Bool]
+  out : signals::Signal[Bool]
+  out_told : signals::Ref[Bool]
+  out_told_at : signals::Ref[Double]
+  ///| the last move held back by the 8ms limit, told once that is up (how to call it off; none: a no-op)
+  out_flush : signals::Ref[() -> Unit]
+  ///| a tab let go past the sidebar whose row keeps its gap for what the host does with it
+  out_hold : signals::Ref[Bool]
 }
 
 let sidebar_rows : ui::Context[TabDrag] = ui::Context::new(fn() { TabDrag::new(0.0) })
@@ -529,6 +545,12 @@ fn TabDrag::new(edge : Double) -> TabDrag {
     ghost_free: view::ref_new(false),
     landing: signals::signal(""),
     folded: view::ref_new(false),
+    out_tell: view::ref_new(fn(_p, _id) { false }),
+    out: signals::signal(false),
+    out_told: view::ref_new(false),
+    out_told_at: view::ref_new(-1.0e9),
+    out_flush: view::ref_new(fn() { () }),
+    out_hold: view::ref_new(false),
   }
 }
 
@@ -638,7 +660,41 @@ pub fn shell_tab_drag_cancel() -> Bool {
   }
 }
 
+///| Calls off the move held back for the end of the 8ms limit, if one is.
+fn TabDrag::out_flush_off(self : TabDrag) -> Unit {
+  let off = self.out_flush.v
+  self.out_flush.v = fn() { () }
+  off()
+}
+
+///| The host did nothing with a tab let go past the sidebar (`action: "none"`, or it refused): its row shows again at
+///| once, not after TAB_DRAG_OUT_HOLD_MS.
+pub fn shell_tab_drag_out_settle() -> Unit {
+  for dr in tab_drags.v {
+    if dr.out_hold.v && dr.id.untracked() == "" && dr.landing.untracked() == "" {
+      dr.out_hold.v = false
+      dr.held_keyed.set([])
+    }
+  }
+}
+
+///| Ends what the host was told of this drag (`phase`: "drop" where it was let go past the sidebar, else "cancel"):
+///| nothing when it was told nothing.
+fn TabDrag::out_end(self : TabDrag, phase : String) -> Unit {
+  self.out_flush_off()
+  if !self.out_told.v {
+    return
+  }
+  self.out_told.v = false
+  self.out_told_at.v = -1.0e9
+  if self.out.untracked() {
+    self.out.set(false)
+  }
+  let _ = (self.out_tell.v)(phase, self.id.untracked())
+}
+
 fn TabDrag::clear(self : TabDrag, landing~ : String = "", keep_held~ : Bool = false) -> Unit {
+  self.out_end("cancel")
   tab_drag_live.v = None
   signals::start_batch()
   // (a tab landing keeps its copy shown and its place empty till the copy is there)
@@ -1171,6 +1227,69 @@ fn shell_bring_row_into_sight(row : view::View, sc : view::Scroll, vp : view::Vi
   }
 }
 
+///| At most how often the host is told where a tab carried past the sidebar is (ms: a 120Hz frame).
+let TAB_DRAG_OUT_TELL_MS : Double = 8.0
+
+///| How long a tab let go past the sidebar keeps its row's gap for what the host does with it (it leaves the list, or
+///| turns into a Split View) before the row shows again (ms).
+let TAB_DRAG_OUT_HOLD_MS : Double = 300.0
+
+///| Whether window point `(wx, wy)` is past the sidebar's own window (where the host draws a drag).
+fn tab_drag_past(dr : TabDrag, wx : Double, wy : Double) -> Bool {
+  match dr.sb_box.v {
+    Some(sb) => {
+      let ww = sb.window_w()
+      let wh = sb.window_h()
+      ww > 0.0 && wh > 0.0 && (wx < 0.0 || wx >= ww || wy < 0.0 || wy >= wh)
+    }
+    None => false
+  }
+}
+
+///| Past the sidebar, the host is told where the held tab is (at most once per TAB_DRAG_OUT_TELL_MS) and draws it; as
+///| it comes back, told once more, so its overlay goes and the sidebar draws the drag again.
+fn tab_drag_tell_out(dr : TabDrag, past : Bool) -> Unit {
+  let id = dr.id.untracked()
+  if id == "" {
+    return
+  }
+  let now = match dr.sb_box.v {
+    Some(sb) => sb.cause_at()
+    None => 0.0
+  }
+  if past {
+    if dr.out.untracked() && now - dr.out_told_at.v < TAB_DRAG_OUT_TELL_MS {
+      // (held back: told once the limit is up, so a pointer that stops here is never left in the last zone told)
+      match dr.sb_box.v {
+        Some(sb) if sb.alive() => {
+          dr.out_flush_off()
+          dr.out_flush.v = sb.at_moment(dr.out_told_at.v + TAB_DRAG_OUT_TELL_MS, fn() {
+            dr.out_flush.v = fn() { () }
+            if dr.out.untracked() && dr.id.untracked() == id && (dr.out_tell.v)("move", id) {
+              dr.out_told_at.v = sb.cause_at()
+            }
+          }, later=true)
+        }
+        _ => ()
+      }
+      return
+    }
+    dr.out_flush_off()
+    if (dr.out_tell.v)("move", id) {
+      dr.out_told.v = true
+      dr.out_told_at.v = now
+      if !dr.out.untracked() {
+        dr.out.set(true)
+      }
+    }
+  } else if dr.out.untracked() {
+    dr.out_flush_off()
+    dr.out.set(false)
+    dr.out_told_at.v = now
+    let _ = (dr.out_tell.v)("move", id)
+  }
+}
+
 fn tab_drag_move(dr : TabDrag, model : ShellModel, wx : Double, wy : Double) -> Unit {
   let (c, b) = tab_drag_aim(dr, model, wx, wy)
   let hid = dr.id.untracked()
@@ -1181,6 +1300,30 @@ fn tab_drag_move(dr : TabDrag, model : ShellModel, wx : Double, wy : Double) -> 
   dr.before.set(b)
   dr.sync_drop_keyed(model, hid, c, b)
   signals::end_batch_in_turn()
+  tab_drag_tell_out(dr, tab_drag_past(dr, wx, wy))
+}
+
+///| Let go past the sidebar with the host drawing the drag: the host does what its overlay showed. The row keeps its gap
+///| a moment for that (never flying back home), then shows again if it is still there.
+fn tab_drag_drop_out(dr : TabDrag) -> Unit {
+  dr.out_hold.v = true
+  dr.out_end("drop")
+  dr.clear(keep_held=true)
+  let seq = dr.ghost_seq.v
+  match dr.sb_box.v {
+    Some(sb) if sb.alive() => {
+      let _ = sb.at_moment(sb.cause_at() + TAB_DRAG_OUT_HOLD_MS, fn() {
+        if dr.out_hold.v && dr.ghost_seq.v == seq && dr.id.untracked() == "" && dr.landing.untracked() == "" {
+          dr.out_hold.v = false
+          dr.held_keyed.set([])
+        }
+      })
+    }
+    _ => {
+      dr.out_hold.v = false
+      dr.held_keyed.set([])
+    }
+  }
 }
 
 ///| Whether landing `id` in `c` before `b` leaves it where it is.
@@ -1208,6 +1351,11 @@ fn tab_drag_same_place(model : ShellModel, id : String, c : String, b : String) 
 ///| so crossing a drop boundary on `Up` never commits a stale `Moved` target.
 fn tab_drag_drop(dr : TabDrag, model : ShellModel, emit : (ShellIntent) -> Unit, wx : Double, wy : Double) -> Unit {
   let id = dr.id.untracked()
+  // (only a drag the host was told of and drew is let go to it: one it never took, an old host's, drops as before)
+  if id != "" && dr.out_told.v && tab_drag_past(dr, wx, wy) {
+    tab_drag_drop_out(dr)
+    return
+  }
   let (c, b) = tab_drag_aim(dr, model, wx, wy)
   // (let go between rows, or over nothing, its copy lands where the tab then is; on a tab, the card it made is there)
   let lands = id != "" && !tab_drop_on_tab(c) && dr.ghost_on.untracked() && !ui::reduced_motion()
@@ -1260,6 +1408,11 @@ fn tab_drag_gesture(
     press=fn(d : view::Drag) {
       // (a press while a tab still lands: it is on its place at once)
       dr.landed()
+      // (and a row still keeping its gap for a drop past the sidebar shows again)
+      if dr.out_hold.v {
+        dr.out_hold.v = false
+        dr.held_keyed.set([])
+      }
       down_at.v = (d.wx, d.wy)
       picked.v = false
       dr.cancelled.v = false
@@ -2784,6 +2937,10 @@ fn build_tab_drag_ghost(sb : view::View, model : ShellModel, dr : TabDrag) -> Un
     }
     let lift = motion::NodeWay::new(0.0)
     shell_go(lift, g, 1.0, MO_KEY_MS)
+    let back = motion::NodeWay::new(if dr.out.untracked() { 0.0 } else { 1.0 })
+    g.reacts(fn() { dr.out.get() }, fn(out : Bool) -> Unit {
+      if out { back.put(0.0) } else if ui::reduced_motion() { back.put(1.0) } else { shell_go(back, g, 1.0, MO_HOVER_MS, ease=shell_ease()) }
+    }, at_start=false)
     let (gx, gy, row_w, gh) = dr.ghost_at.v
     // (laid 2% in so the lift's 1.02 brings it to the row's own width: its shadow keeps the room the row's has from
     // the window edge)
@@ -2909,8 +3066,9 @@ fn build_tab_drag_ghost(sb : view::View, model : ShellModel, dr : TabDrag) -> Un
       (x - sx, y - sy)
     }))
     .cursor(view::Live::Is(Some(view::Cursor::Grabbing)))
-    // (over a tab it is shown where it would go instead: in the card it would make, or its partner's lit slot)
-    .alpha(view::Live::By(fn() { if tab_drop_on_tab(dr.target.get()) { 0.0 } else { 1.0 } }))
+    // (over a tab it is shown where it would go instead: in the card it would make, or its partner's lit slot; past
+    // the sidebar the host's overlay shows it, never both: gone at once as it leaves, eased in as it comes back)
+    .alpha(view::Live::By(fn() { if tab_drop_on_tab(dr.target.get()) { 0.0 } else { back.shown(g) } }))
     shell_tab_tile(g, model, fn() { url }, fn() { false })
     let _ = g.box(fn(tw : view::View) -> Unit {
       let _ = tw.grow(view::Live::Is(1.0)).basis(view::Live::Is(Some(0.0))).min_width(view::Live::Is(Some(0.0))).cut()
@@ -3339,6 +3497,9 @@ fn build_sidebar_contents(
   let dr = TabDrag::new(edge)
   sidebar_rows.provide_is(sb, dr)
   dr.sb_box.v = Some(sb)
+  if hooks is Some(h) && h.on_tab_drag_out is Some(tell) {
+    dr.out_tell.v = tell
+  }
   let live : Array[TabDrag] = []
   for d in tab_drags.v {
     if d.sb_box.v is Some(v) && v.alive() {
@@ -3348,6 +3509,8 @@ fn build_sidebar_contents(
   live.push(dr)
   tab_drags.v = live
   let _ = sb.owns(fn() {
+    // (a sidebar going with a tab carried past it: the host's overlay goes too)
+    dr.out_end("cancel")
     let keep : Array[TabDrag] = []
     for d in tab_drags.v {
       if !physical_equal(d, dr) {

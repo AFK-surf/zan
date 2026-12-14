@@ -6,6 +6,7 @@
 
 import "codec"
 import "collections"
+import "proto"
 import "shell_ui"
 import "signals"
 import "ui"
@@ -232,6 +233,8 @@ pub struct SidebarSnapshot {
   pub tab_batch_capable : Bool
   ///| The host's batches also move tabs to another Space and put two side by side (`space`, `split`: tabBatchV2).
   pub tab_batch_v2 : Bool
+  ///| A tab dragged past the sidebar is drawn over the page by the host (`tabDragUpdate`, hostCaps.webviewSplitDragV1).
+  pub webview_split_drag : Bool
   pub popup_surface : Option[PopupMenuState]
   pub popup_closed : Option[PopupCloseReceipt]
   pub window_id : String
@@ -282,7 +285,7 @@ pub struct SidebarSnapshot {
 
 pub fn SidebarSnapshot::empty() -> SidebarSnapshot {
   SidebarSnapshot::{
-    popup_capable:false, tab_batch_capable:false, tab_batch_v2:false, popup_surface:None, popup_closed:None,
+    popup_capable:false, tab_batch_capable:false, tab_batch_v2:false, webview_split_drag:false, popup_surface:None, popup_closed:None,
     window_id: "",
     active_profile_id: "",
     active_space_id: "",
@@ -1316,6 +1319,7 @@ pub fn parse_snapshot_packet(raw : String) -> SnapshotPacket {
   let mut popup_capable = false
   let mut tab_batch_capable = false
   let mut tab_batch_v2 = false
+  let mut webview_split_drag = false
   let mut popup_closed = None
   let mut popup_surface = None
   let mut is_ov_only = false
@@ -1404,7 +1408,7 @@ pub fn parse_snapshot_packet(raw : String) -> SnapshotPacket {
       overlay = ov
       popup_surface = menu
     }
-    else if sj_key_eq(j, "hostCaps") { let (p, b, b2) = sj_host_caps(j); popup_capable = p; tab_batch_capable = b; tab_batch_v2 = b2 }
+    else if sj_key_eq(j, "hostCaps") { let (p, b, b2, d) = sj_host_caps(j); popup_capable = p; tab_batch_capable = b; tab_batch_v2 = b2; webview_split_drag = d }
     else if sj_key_eq(j, "popupClosed") { popup_closed = sj_popup_close(j) }
     else if sj_key_eq(j, "omnibox") {
       omnibox_seq = 0
@@ -1458,7 +1462,7 @@ pub fn parse_snapshot_packet(raw : String) -> SnapshotPacket {
     }
   }
   SnapshotPacket::FullSnapshot(SidebarSnapshot::{
-    popup_capable, tab_batch_capable, tab_batch_v2, popup_surface, popup_closed,
+    popup_capable, tab_batch_capable, tab_batch_v2, webview_split_drag, popup_surface, popup_closed,
     window_id, active_profile_id, active_space_id, is_off_the_record, favicon_scope,
     dark_mode, has_dark_mode, active_tab_id, active_url, active_security_level,
     active_site_permissions, active_pwa_state, active_pwa_name, can_go_back, can_go_forward,
@@ -1645,6 +1649,20 @@ pub fn json_obj_move_tab_index(tab_id : Int, to_index : Int) -> String {
   let m : collections::OrderedMap[String, codec::Json] = collections::OrderedMap::new()
   m.set("id", codec::Json::number(tab_id.to_double()))
   m.set("toIndex", codec::Json::number(to_index.to_double()))
+  codec::Json::object(m).stringify()
+}
+
+/// Encodes `tabDragUpdate` for a sidebar tab carried past the sidebar: `{"phase": "move" | "drop" | "cancel", "tabId",
+/// and on a move the tab's "title", "url" and "faviconKey"}` (the host reads the pointer itself).
+pub fn json_obj_tab_drag(phase : String, tab_id : Int, title : String, url : String) -> String {
+  let m : collections::OrderedMap[String, codec::Json] = collections::OrderedMap::new()
+  m.set("phase", codec::Json::string(phase))
+  if phase != "cancel" { m.set("tabId", codec::Json::number(tab_id.to_double())) }
+  if phase == "move" {
+    m.set("title", codec::Json::string(title))
+    m.set("url", codec::Json::string(url))
+    m.set("faviconKey", codec::Json::string(proto::favicon_host_key(url)))
+  }
   codec::Json::object(m).stringify()
 }
 
@@ -2176,6 +2194,14 @@ pub fn SidebarStore::handle_invoke_reply(
     let snap = self.snapshot.untracked()
     self.boosts.set(snap.boosts)
     self.boost_zap_active.set(snap.boost_zap_active)
+  }
+  // (a tab carried past the sidebar: what the host did with its drop is what the sidebar shows; nothing done, or
+  // refused, its row shows again at once. Nothing else of these calls is the user's to be told)
+  if method == "tabDragUpdate" {
+    if !ok || payload_json.contains("\"action\":\"none\"") {
+      shell_ui::shell_tab_drag_out_settle()
+    }
+    return
   }
   // (a batch whose tabs changed under it is refused whole, as it must be, and its menu has closed: nothing to tell)
   if method == "batchTabs" && !ok && payload_json == "\"batch_stale\"" {
