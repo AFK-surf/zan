@@ -108,10 +108,7 @@ class ZanPeekWidget : public content::WebContentsDelegate,
   // Peek.
   bool PromoteToTab(bool activate = true);
 
-  // User-initiated dismissal (Close button, backdrop click, Esc): if the page
-  // has an active beforeunload handler (unsaved form/editor), promotes it to an
-  // active tab and invokes native tab close confirmation instead of silently
-  // discarding user input.
+  // Dismiss in place, including when the page asks whether to leave.
   bool RequestClose();
 
   // Moves the Peek page into the tab strip and puts it in a native Split View
@@ -147,6 +144,9 @@ class ZanPeekWidget : public content::WebContentsDelegate,
                               content::InvalidateTypes changed_flags) override;
   void LoadingStateChanged(content::WebContents* source,
                            bool should_show_loading_ui) override;
+  void BeforeUnloadFired(content::WebContents* source,
+                         bool proceed,
+                         bool* proceed_to_fire_unload) override;
   void CloseContents(content::WebContents* source) override;
   content::JavaScriptDialogManager* GetJavaScriptDialogManager(
       content::WebContents* source) override;
@@ -190,7 +190,7 @@ class ZanPeekWidget : public content::WebContentsDelegate,
   void DidOpen(bool was_shown, std::optional<gfx::Point> anchor_in_screen);
   // A Peek shown anew opens: the page takes no input till it lands (when its
   // card reaches its place, or by a deadline of its own). Starts immediately
-  // (0 ms wait) with a uniform scale + fade biased toward `anchor_in_screen`.
+  // (0 ms wait) with a uniform scale from `anchor_in_screen`.
   void BeginOpening(std::optional<gfx::Point> anchor_in_screen);
   void OnLandingDeadline(uint64_t generation);
   // Lands the opening with `generation`; once, and only that opening: the
@@ -266,6 +266,7 @@ class ZanPeekWidget : public content::WebContentsDelegate,
   class PageDialogManager;
   std::unique_ptr<PageDialogManager> dialog_manager_;
   int open_page_dialogs_ = 0;
+  bool beforeunload_pending_ = false;
   bool cancelling_page_dialogs_ = false;
   // Bumped whenever `contents_` is created or handed off, so posted work for
   // one Peek page never acts on the next.

@@ -19,6 +19,9 @@
 #include "chrome/browser/ui/zan/zan_switches.h"
 #include "ui/views/controls/native/native_view_host.h"
 #include "ui/views/widget/widget.h"
+#if BUILDFLAG(IS_WIN)
+#include "chrome/browser/ui/zan/zan_vsync_pump.h"
+#endif
 
 namespace zan {
 
@@ -145,6 +148,10 @@ bool ZanPeekRailWidget::Attach() {
   loader->set_presented_callback()(&ZanPeekRailWidget::OnPresented);
   // Shown at once (nothing drawn in it yet): a hidden popup may never present
   // a frame, and so never tell one.
+#if BUILDFLAG(IS_WIN)
+  ZanWinVsyncPump::Get()->RegisterSurface(reinterpret_cast<uint64_t>(this),
+                                          widget_.get());
+#endif
   widget_->ShowInactive();
   return true;
 }
@@ -168,6 +175,9 @@ void ZanPeekRailWidget::SetBoundsInScreen(const gfx::Rect& bounds) {
   }
   widget_->SetBounds(bounds);
   SyncInvarNativeViewBoundsPlatform(host_, ViewOfId());
+#if BUILDFLAG(IS_WIN)
+  ZanWinVsyncPump::Get()->Kick(reinterpret_cast<uint64_t>(this));
+#endif
 }
 
 void ZanPeekRailWidget::SetOpacity(float opacity) {
@@ -193,7 +203,8 @@ void ZanPeekRailWidget::Push(base::DictValue state, bool shown) {
   root.Set("peekRail", std::move(state));
   std::optional<std::string> payload = base::WriteJson(root);
   ZanInvarLoader* loader = ZanInvarLoader::Get();
-  if (payload && *payload != last_payload_) {
+  const bool changed = payload && *payload != last_payload_;
+  if (changed) {
     last_payload_ = *payload;
     loader->push_snapshot()(surface_id_, payload->data(),
                             static_cast<uint32_t>(payload->size()));
@@ -207,6 +218,11 @@ void ZanPeekRailWidget::Push(base::DictValue state, bool shown) {
       Receipts()[ticket] = weak_factory_.GetWeakPtr();
     }
   }
+#if BUILDFLAG(IS_WIN)
+  if (changed) {
+    ZanWinVsyncPump::Get()->Kick(reinterpret_cast<uint64_t>(this));
+  }
+#endif
 }
 
 void ZanPeekRailWidget::Cancel() {
@@ -220,6 +236,11 @@ void ZanPeekRailWidget::Cancel() {
 }
 
 void ZanPeekRailWidget::EndLease() {
+#if BUILDFLAG(IS_WIN)
+  if (surface_id_ > 0) {
+    ZanWinVsyncPump::Get()->UnregisterSurface(reinterpret_cast<uint64_t>(this));
+  }
+#endif
   Cancel();
   if (const int32_t token = lease_.token()) {
     Leases().erase(token);  // first: nothing the detach sets off reaches it

@@ -52,6 +52,8 @@ def take(start: str, end: str = "\n}\n") -> str:
 
 
 LIFE = r"""
+#include "chrome/browser/ui/zan/zan_peek_motion_policy.h"
+namespace pm = zan::peek_motion;
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
@@ -111,6 +113,13 @@ namespace ui { struct Layer; }
 namespace content {
 struct WebContents {
   std::string name;
+  bool listener = false;
+  int dispatches = 0;
+  bool NeedToFireBeforeUnload() const { return listener; }
+  void DispatchBeforeUnload(bool auto_cancel) {
+    if (auto_cancel) std::abort();
+    ++dispatches;
+  }
   bool muted = false;
   bool focused = false;
   void* delegate = nullptr;
@@ -157,6 +166,9 @@ struct Widget {
 struct WebView {
   content::WebContents* shown = nullptr;
   int focus_requests = 0;
+  int layouts = 0;
+  WebView* holder() { return this; }
+  void InvalidateLayout() { ++layouts; }
   void SetWebContents(content::WebContents* c) {
     shown = c;
     if (!c) g_log.push_back("detach_wc");
@@ -185,16 +197,28 @@ struct ZanPeekRootView {
   void StartArc(std::optional<gfx::Point> anchor) { ++arc_starts; arc_anchor = anchor; }
   void HideRail() { ++rail_hides; g_log.push_back("hide_rail " + name); }
   void ReleaseLayers() { ++released; moves = false; g_log.push_back("release " + name); }
-  void ClearCloseConfirmation() { ++confirmations_cleared; }
+  struct Card {
+    int left = 0;
+    int x() const { return left; }
+    void SetX(int x) { left = x; }
+  } card, *card_ = &card;
+  std::optional<int> closing_card_x_;
+  double extra = 0;
+  const double room_ = pm::RightRoom(44);
+  void StopAnimating() {}
+  void CancelConfirmationInput() { ++confirmations_cleared; }
+  void SyncRail() { card_->SetX(CurrentLayout(extra).card.x); }
+  @CURRENT_LAYOUT@
+  @FREEZE_CONFIRMATION@
   void SetCanProcessEventsWithinSubtree(bool can) { takes_events = can; }
   views::WebView* web_view() { return &view; }
   bool can_animate_close() const { return moves; }
-  bool BeginClose(uint64_t generation) { closing_for = generation; return close_starts; }
+  bool BeginClose(uint64_t generation) { closing_for = generation; extra = 0; SyncRail(); return close_starts; }
   void BeginOpen(const std::vector<ui::Layer*>&, bool, int, bool reduced) {
     if (reduced || lands_at_once) landed_cb();
   }
   void Settle() { ++settled; if (landed_cb) landed_cb(); }
-  int width() const { return 1000; }
+  int width() const { return 800; }
   int height() const { return 700; }
 };
 struct Observations {
@@ -220,6 +244,9 @@ class ZanPeekWidget {
   void OnLanded(uint64_t generation);
   void CancelOpening();
   std::unique_ptr<content::WebContents> TakeContents(bool detach_view = true, bool cancel_dialogs = true);
+  bool beforeunload_pending_ = false;
+  bool RequestClose();
+  void BeforeUnloadFired(content::WebContents*, bool, bool*);
   bool Close();
   bool CloseInternal(CloseKind kind);
   void FinishClosing(uint64_t generation, ClosingEnd end = ClosingEnd::kHide);
@@ -321,6 +348,27 @@ static content::WebContents* Open(ZanPeekWidget& p, ZanPeekRootView& root, const
 }
 
 int main() {
+  {
+    ZanPeekWidget p; ZanPeekRootView root;
+    auto* page = Open(p, root, "listener", true);
+    p.OnLanded(p.landing_generation_);
+    page->listener = true;
+    Check(root.view.layouts == 1, "a compositor landing refreshes the native viewport");
+    Check(p.RequestClose() && p.RequestClose() && p.IsOpen() && page->dispatches == 1,
+          "one in-place dispatch even on repeated close");
+    bool unload = true;
+    content::WebContents other;
+    p.BeforeUnloadFired(&other, true, &unload);
+    Check(!unload && p.IsOpen(), "another page cannot close Peek");
+    p.BeforeUnloadFired(page, false, &unload);
+    Check(!unload && p.IsOpen() && p.contents_.get() == page, "Stay preserves the editor");
+    Check(p.RequestClose() && page->dispatches == 2, "may retry after Stay");
+    p.BeforeUnloadFired(page, true, &unload);
+    Check(!unload && !p.IsOpen() && p.closing_ && p.closing_->contents.get() == page,
+          "silent handler or Leave animates the same page without visiting the tab strip");
+    Open(p, root, "next");
+    Check(p.RequestClose() && !p.IsOpen(), "no listener closes immediately");
+  }
   {  // 1. an opening: at once without motion; with motion, when it lands or by its deadline
     ZanPeekWidget p; ZanPeekRootView root;
     content::WebContents* page = Open(p, root, "A");
@@ -339,8 +387,10 @@ int main() {
           r.arc_anchor && r.arc_anchor->x() == -90 && r.arc_anchor->y() == -40 && !page_q->focused,
           "moving: 0ms immediate StartArc with widget-local anchor, page locked till it lands");
     q.OnLandingDeadline(q.landing_generation_ - 1);
-    Check(q.opening_ && r.settled == 0, "a stale deadline does nothing");
+    Check(q.opening_ && r.settled == 0 && r.view.layouts == 0, "a stale deadline does nothing");
     q.OnLandingDeadline(q.landing_generation_);
+    q.OnLanded(q.landing_generation_);
+    Check(r.view.layouts == 1, "landing relayouts the native page once at the final transform");
     Check(!q.opening_ && r.settled == 1 && page_q->ignoring() == 0 && page_q->focused && !q.landing_deadline_.started,
           "the deadline: the card settles, the page unlocked and focused");
   }
@@ -356,7 +406,12 @@ int main() {
     content::WebContents* page = Open(p, root, "A", /*moves=*/true);
     p.OnLanded(p.landing_generation_);
     views::Widget* widget = p.widget_.get();
+    root.extra = pm::ConfirmPill(1, 44, 800).extra();
+    root.SyncRail();
+    const int before = root.card_->x();
+    Check(before < 80, "800 DIP Confirm has shifted the card left");
     Check(p.Close(), "closes");
+    Check(root.card_->x() == before, "800 DIP Confirm close keeps the last painted x");
     Check(!p.widget_ && !p.contents_ && !p.root_view_ && p.closing_ && root.closing_for == p.closing_generation_ &&
           p.closing_deadline_.started, "closed at once, its card moving back, its deadline set");
     Check(root.view.shown == page && page->muted && page->ignoring() == 1 && !root.takes_events &&
@@ -924,8 +979,12 @@ def build_and_run(code: str, name: str, extra: tuple = ()) -> None:
 
 
 def main() -> int:
+    request = take("bool ZanPeekWidget::RequestClose() {")
+    assert "PromoteToTab" not in request and "CloseWebContentsAt" not in request, \
+        "dismissal must not activate a tab or add it to recently closed"
     life = (
-        LIFE
+        LIFE.replace("@CURRENT_LAYOUT@", take("  pm::RailLayout CurrentLayout(", "\n  }"))
+        .replace("@FREEZE_CONFIRMATION@", take("  void FreezeCloseConfirmation() {", "\n  }"))
         + take("struct ZanPeekWidget::Opening {", "\n};\n")
         + take("struct ZanPeekWidget::Closing {", "\n};\n")
         + take("void ZanPeekWidget::EndMotionsBeforeOpen(bool shown) {")
@@ -935,6 +994,8 @@ def main() -> int:
         + take("void ZanPeekWidget::OnLanded(uint64_t generation) {")
         + take("void ZanPeekWidget::CancelOpening() {")
         + take("std::unique_ptr<content::WebContents> ZanPeekWidget::TakeContents(")
+        + request
+        + take("void ZanPeekWidget::BeforeUnloadFired(")
         + take("bool ZanPeekWidget::Close() {")
         + take("bool ZanPeekWidget::CloseInternal(CloseKind kind) {")
         + take("void ZanPeekWidget::FinishClosing(uint64_t generation, ClosingEnd end) {")

@@ -41,6 +41,7 @@
 #include "components/split_tabs/split_tab_visual_data.h"
 #include "components/vector_icons/vector_icons.h"
 #include "content/public/browser/file_select_listener.h"
+#include "content/public/browser/media_stream_request.h"
 #include "content/public/browser/invalidate_type.h"
 #include "content/public/browser/javascript_dialog_manager.h"
 #include "content/public/browser/navigation_controller.h"
@@ -51,6 +52,7 @@
 #include "content/public/browser/web_contents.h"
 #include "content/public/browser/web_contents_observer.h"
 #include "content/public/common/referrer.h"
+#include "third_party/blink/public/mojom/mediastream/media_stream.mojom.h"
 #include "third_party/skia/include/core/SkColor.h"
 #include "ui/accessibility/ax_action_data.h"
 #include "ui/accessibility/ax_enums.mojom.h"
@@ -66,6 +68,7 @@
 #include "ui/compositor/compositor_animation_observer.h"
 #include "ui/compositor/layer.h"
 #include "ui/compositor/layer_observer.h"
+#include "ui/compositor/layer_solid_color.h"
 #include "ui/events/event.h"
 #include "ui/events/event_constants.h"
 #include "ui/events/keycodes/keyboard_codes.h"
@@ -144,12 +147,15 @@ double Ms(base::TimeTicks t) {
 
 // The transform that moves a layer whose top-left is at `origin` (the Peek
 // widget's coordinates) with the card from `card` to `frame`.
-gfx::Transform CardTransform(const pm::ArcFrame& frame,
+gfx::Transform CardTransform(const pm::Frame& motion,
                              const pm::Rect& card,
                              const gfx::PointF& origin) {
   gfx::Transform t;
-  t.Translate(static_cast<float>(frame.x + frame.sx * (origin.x() - card.x) -
-                                 origin.x()),
+  const auto& frame = motion.card;
+  // The Confirm offset starts at its painted position and goes to zero
+  // with the close, so the destination is still the original link.
+  const double offset = motion.card_opacity * (origin.x() - card.x);
+  t.Translate(static_cast<float>(frame.x + offset - origin.x()),
               static_cast<float>(frame.y + frame.sy * (origin.y() - card.y) -
                                  origin.y()));
   t.Scale(static_cast<float>(frame.sx), static_cast<float>(frame.sy));
@@ -681,13 +687,19 @@ class ZanPeekRootView : public views::View,
     card_->SetPaintToLayer(ui::LAYER_NOT_DRAWN);
     card_->layer()->SetOpacity(0);  // nothing shows before the card moves
     content_ = card_->AddChildView(std::make_unique<views::View>());
-    content_->SetPaintToLayer(ui::LAYER_NOT_DRAWN);
     // Card shadow (0 3px 8px, 24% black) as a stock shadow box.
     shadow_ = content_->AddChildView(std::make_unique<ShadowFrameView>(
         4, ShadowFrameView::ShadowAlpha{0.24, 0.0, 0.40, 0.0}));
     shadow_->SetShadowCornerRadius(static_cast<int>(kCardRadius));
     shadow_->SetShadowVisible(true);  // (no shadow is made before)
+    // The page may not have a frame yet. Only the page fades in over the
+    // opaque card. On close the whole stack fades out as one.
+    backing_ = content_->AddChildView(std::make_unique<views::View>());
+    backing_->SetPaintToLayer(ui::LAYER_SOLID_COLOR);
+    backing_->layer()->SetRoundedCornerRadius(gfx::RoundedCornersF(kCardRadius));
     web_view_ = content_->AddChildView(std::move(web_view));
+    web_view_->SetPaintToLayer();
+    web_view_->layer()->SetFillsBoundsOpaquely(false);
     const std::array<std::u16string_view, 3> names = {
         kCloseTooltip, kOpenAsTabTooltip, kSplitTooltip};
     const std::array<base::RepeatingClosure, 3> presses = {
@@ -750,7 +762,7 @@ class ZanPeekRootView : public views::View,
     }
   }
 
-  // The card expands immediately from a uniform scale biased toward `anchor`.
+  // The card expands immediately from a uniform scale centered at `anchor`.
   void StartArc(std::optional<gfx::Point> anchor) {
     if (!motion_) {
       return;
@@ -802,6 +814,7 @@ class ZanPeekRootView : public views::View,
   // once its surface is lost).
   void SetFrameColor(SkColor frame_color) {
     dark_ = color_utils::IsDark(frame_color);
+    UpdateCardColor();
     if (!rail_ && mode_.ShouldAttach() && GetWidget() &&
         ZanPeekRailWidget::IsAvailable()) {
       rail_ = std::make_unique<ZanPeekRailWidget>(
@@ -842,23 +855,17 @@ class ZanPeekRootView : public views::View,
                                         base::Unretained(this),
                                         confirm_generation_));
   }
-  // A new page in Peek (another document in its main frame, or Peek opened
-  // again on a link) asks anew: what was asked of the last one goes at once,
-  // its timer with it, and nothing it left behind can touch the new one.
   void ClearCloseConfirmation() {
-    confirm_timer_.Stop();
-    ++confirm_generation_;
+    CancelConfirmationInput();
+    SetConfirming(false);
+  }
+
+  // Preserve the actual last frame, even halfway through the pill animation.
+  // Recomputing PillProgress() at close time could already move the card.
+  void FreezeCloseConfirmation() {
+    closing_card_x_ = card_->x();
     StopAnimating();
-    for (ZanPeekRailButton* button : buttons_) {
-      button->CancelGesture();  // nothing pressed carries to the new page
-    }
-    if (!confirming_ && pill_start_.is_null()) {
-      return;
-    }
-    confirming_ = false;
-    pill_start_ = base::TimeTicks();
-    buttons_[0]->SetName(kCloseTooltip);
-    SyncRail();
+    CancelConfirmationInput();
   }
 
   // Lays the side buttons out and gives them their look, from the one layout:
@@ -875,8 +882,9 @@ class ZanPeekRootView : public views::View,
     if (lost) {
       OnRailLost();
     }
-    const pm::Pill pill = pm::ConfirmPill(PillProgress(), label_width_);
+    const pm::Pill pill = pm::ConfirmPill(PillProgress(), label_width_, width());
     const pm::RailLayout layout = CurrentLayout(pill.extra());
+    card_->SetX(layout.card.x);
     const SkColor accent = Accent();
     const SkColor fill = dark_ ? SkColorSetRGB(0x32, 0x32, 0x35)
                                : SkColorSetRGB(0xFF, 0xFF, 0xFF);
@@ -910,6 +918,7 @@ class ZanPeekRootView : public views::View,
     card_->SetBoundsRect(card);
     content_->SetBoundsRect(gfx::Rect(card.size()));
     shadow_->SetBoundsRect(gfx::Rect(card.size()));
+    backing_->SetBoundsRect(gfx::Rect(card.size()));
     web_view_->SetBoundsRect(gfx::Rect(card.size()));
     if (motion_ && size() != motion_size_) {
       // A motion under way settles at the new size; a later close starts
@@ -941,6 +950,7 @@ class ZanPeekRootView : public views::View,
 
   void OnThemeChanged() override {
     views::View::OnThemeChanged();
+    UpdateCardColor();
     SyncRail();
   }
 
@@ -977,9 +987,9 @@ class ZanPeekRootView : public views::View,
   // One frame of the motion on the card and the side buttons.
   void ApplyFrame(const pm::Frame& frame) {
     card_->SetTransform(
-        CardTransform(frame.card, Final(), gfx::PointF(card_->origin())));
-    card_->layer()->SetOpacity(frame.background_active ? 1.0f : 0.0f);
-    content_->layer()->SetOpacity(static_cast<float>(frame.content_opacity));
+        CardTransform(frame, Final(), gfx::PointF(card_->origin())));
+    card_->layer()->SetOpacity(static_cast<float>(frame.card_opacity));
+    web_view_->layer()->SetOpacity(static_cast<float>(frame.content_opacity));
     SyncRail(frame);
   }
   // Invar's surface: fixed at the settled rail rect (physical screen
@@ -991,7 +1001,9 @@ class ZanPeekRootView : public views::View,
                 SkColor accent) {
     const bool shown = layout.shown > 0 && frame.rail_input;
     rail_->SetOpacity(shown ? static_cast<float>(frame.rail_opacity) : 0);
-    if (!shown) {
+    // Ask for a real frame during the transparent lead-in. Input remains
+    // with Views and disabled until the rail starts to fade in.
+    if (layout.shown == 0 || !frame.background_active || close_generation_) {
       base::DictValue none;
       none.Set("shown", 0);
       rail_->Push(std::move(none), false);
@@ -1061,11 +1073,25 @@ class ZanPeekRootView : public views::View,
   void OnMotionLanded() { callbacks_.landed.Run(); }
   void OnMotionFinished() { callbacks_.closed.Run(close_generation_); }
   pm::RailLayout CurrentLayout(double close_extra) const {
-    return pm::LayOutRail(width(), height(), room_, close_extra);
+    auto layout = pm::LayOutRail(width(), height(), room_, close_extra);
+    if (closing_card_x_) {
+      layout.card.x = *closing_card_x_;
+    }
+    return layout;
   }
   gfx::Rect CardBounds() const {
-    const pm::IntRect c = CurrentLayout(0).card;
+    const pm::IntRect c =
+        CurrentLayout(pm::ConfirmPill(PillProgress(), label_width_, width()).extra()).card;
     return gfx::Rect(c.x, c.y, c.w, c.h);
+  }
+
+  void UpdateCardColor() {
+    const ui::ColorProvider* provider = GetColorProvider();
+    const SkColor color = provider ? provider->GetColor(ui::kColorDialogBackground)
+                                   : (dark_ ? SkColorSetRGB(0x32, 0x32, 0x35)
+                                            : SK_ColorWHITE);
+    backing_->layer()->AsSolidColor()->SetColor(
+        SkColor4f::FromColor(SkColorSetA(color, SK_AlphaOPAQUE)));
   }
 
   SkColor Accent() const {
@@ -1082,6 +1108,14 @@ class ZanPeekRootView : public views::View,
     }
     const double t = (at - pill_start_).InMillisecondsF() / pm::kConfirmLabelMs;
     return t >= 1 ? target : pill_from_ + (target - pill_from_) * pm::Ease(t);
+  }
+
+  void CancelConfirmationInput() {
+    confirm_timer_.Stop();
+    ++confirm_generation_;
+    for (ZanPeekRailButton* button : buttons_) {
+      button->CancelGesture();
+    }
   }
 
   void LapseConfirmation(uint64_t generation) {
@@ -1118,10 +1152,11 @@ class ZanPeekRootView : public views::View,
 
   Callbacks callbacks_;
   const double label_width_;
-  // Kept right of the card for the rail and the whole pill, fixed while open.
+  // Shared between both margins, fixed while open.
   const double room_;
   raw_ptr<views::View> card_ = nullptr;
   raw_ptr<views::View> content_ = nullptr;
+  raw_ptr<views::View> backing_ = nullptr;
   raw_ptr<ShadowFrameView> shadow_ = nullptr;
   raw_ptr<views::WebView> web_view_ = nullptr;
   std::array<raw_ptr<ZanPeekRailButton>, 3> buttons_{};
@@ -1129,6 +1164,7 @@ class ZanPeekRootView : public views::View,
   gfx::Size motion_size_;
   int viewport_height_ = 0;
   uint64_t close_generation_ = 0;
+  std::optional<int> closing_card_x_;
   bool dark_ = false;
   bool confirming_ = false;
   base::OneShotTimer confirm_timer_;
@@ -1523,6 +1559,7 @@ void ZanPeekWidget::EndMotionsBeforeOpen(bool shown) {
 
 void ZanPeekWidget::DidOpen(bool was_shown,
                             std::optional<gfx::Point> anchor_in_screen) {
+  beforeunload_pending_ = false;
   ++open_generation_;
   ShowAndFocus();
   if (!widget_ || !contents_) {
@@ -1593,6 +1630,9 @@ void ZanPeekWidget::OnLanded(uint64_t generation) {
   CancelOpening();
   // The page takes input again, and the focus (which it ignored meanwhile).
   if (web_view_ && contents_) {
+    // NativeViewHost samples ancestor transforms during layout. The final
+    // compositor transform alone leaves Aura at the entry scale and offset.
+    web_view_->holder()->InvalidateLayout();
     web_view_->RequestFocus();
     contents_->Focus();
   }
@@ -1723,6 +1763,7 @@ void ZanPeekWidget::ShowAndFocus() {
 }
 
 void ZanPeekWidget::OnPrimaryPageChanged() {
+  beforeunload_pending_ = false;
   if (root_view_) {
     root_view_->ClearCloseConfirmation();
   }
@@ -1755,6 +1796,7 @@ void ZanPeekWidget::CancelPageDialogs() {
 std::unique_ptr<content::WebContents> ZanPeekWidget::TakeContents(
     bool detach_view,
     bool cancel_dialogs) {
+  beforeunload_pending_ = false;
   page_observer_.reset();
   if (cancel_dialogs) {
     CancelPageDialogs();
@@ -1820,7 +1862,7 @@ bool ZanPeekWidget::CloseInternal(CloseKind kind) {
   closing->widget = std::move(widget_);
   closing->root = root_view_;
   if (closing->root) {
-    closing->root->ClearCloseConfirmation();
+    closing->root->FreezeCloseConfirmation();
     closing->root->SetCanProcessEventsWithinSubtree(false);
   }
   root_view_ = nullptr;
@@ -1910,6 +1952,10 @@ void ZanPeekWidget::DeletePending() {
 }
 
 void ZanPeekWidget::PromoteFromButton(bool split) {
+  // The beforeunload ACK must return to Peek, never a new tab's delegate.
+  if (beforeunload_pending_) {
+    return;
+  }
   base::WeakPtr<content::WebContents> page =
       contents_ ? contents_->GetWeakPtr() : nullptr;
   const bool done = split ? PromoteToSplit() == PromoteResult::kOk
@@ -1987,39 +2033,30 @@ bool ZanPeekWidget::RequestClose() {
   if (!widget_ && !contents_) {
     return false;
   }
-  if (browser_ && contents_ && contents_->NeedToFireBeforeUnload()) {
-    // Promote to an active real tab and close that exact promoted WebContents
-    // so Chromium's UnloadController shows the standard beforeunload
-    // confirmation dialog without ever closing another active or selected tab
-    // if focus or selection changes before the posted task runs.
-    base::WeakPtr<content::WebContents> promoted = contents_->GetWeakPtr();
-    if (PromoteToTab(/*activate=*/true)) {
-      base::SequencedTaskRunner::GetCurrentDefault()->PostTask(
-          FROM_HERE,
-          base::BindOnce(
-              [](base::WeakPtr<ZanPeekWidget> self,
-                 base::WeakPtr<content::WebContents> promoted_contents) {
-                if (!self || !self->browser_ || !promoted_contents) {
-                  return;
-                }
-                TabStripModel* model = self->browser_->GetTabStripModel();
-                if (!model) {
-                  return;
-                }
-                const int index =
-                    model->GetIndexOfWebContents(promoted_contents.get());
-                if (index == TabStripModel::kNoTab) {
-                  return;
-                }
-                model->CloseWebContentsAt(
-                    index, TabCloseTypes::CLOSE_USER_GESTURE |
-                               TabCloseTypes::CLOSE_CREATE_HISTORICAL_TAB);
-              },
-              weak_factory_.GetWeakPtr(), std::move(promoted)));
-      return true;
-    }
+  if (beforeunload_pending_) {
+    return true;
+  }
+  if (contents_ && contents_->NeedToFireBeforeUnload()) {
+    beforeunload_pending_ = true;
+    contents_->DispatchBeforeUnload(/*auto_cancel=*/false);
+    return true;
   }
   return Close();
+}
+
+void ZanPeekWidget::BeforeUnloadFired(content::WebContents* source,
+                                      bool proceed,
+                                      bool* proceed_to_fire_unload) {
+  // Keep the renderer alive for the moving close. Peek owns its page and
+  // releases it at the end of the animation, without a TabStripModel close.
+  *proceed_to_fire_unload = false;
+  if (source != contents_.get() || !beforeunload_pending_) {
+    return;
+  }
+  beforeunload_pending_ = false;
+  if (proceed) {
+    Close();
+  }
 }
 
 ZanPeekWidget::PromoteResult ZanPeekWidget::PromoteToSplit() {
@@ -2106,7 +2143,8 @@ void ZanPeekWidget::UpdateControls() {
 }
 
 void ZanPeekWidget::CloseIfFocusMovedToBrowser() {
-  if (!IsOpen() || widget_->IsActive() || open_page_dialogs_ > 0) {
+  if (!IsOpen() || widget_->IsActive() || open_page_dialogs_ > 0 ||
+      beforeunload_pending_) {
     return;
   }
   // Switching to another application keeps Peek; clicking back into this
@@ -2259,7 +2297,7 @@ void ZanPeekWidget::RunFileChooser(
     content::RenderFrameHost* render_frame_host,
     scoped_refptr<content::FileSelectListener> listener,
     const blink::mojom::FileChooserParams& params) {
-  if (!render_frame_host ||
+  if (beforeunload_pending_ || !render_frame_host ||
       content::WebContents::FromRenderFrameHost(render_frame_host) !=
           contents_.get()) {
     if (listener) {
@@ -2283,7 +2321,8 @@ void ZanPeekWidget::EnumerateDirectory(
     content::WebContents* web_contents,
     scoped_refptr<content::FileSelectListener> listener,
     const base::FilePath& path) {
-  if (!web_contents || web_contents != contents_.get()) {
+  if (beforeunload_pending_ || !web_contents ||
+      web_contents != contents_.get()) {
     if (listener) {
       listener->FileSelectionCanceled();
     }
@@ -2302,6 +2341,12 @@ void ZanPeekWidget::RequestMediaAccessPermission(
     content::WebContents* web_contents,
     const content::MediaStreamRequest& request,
     content::MediaResponseCallback callback) {
+  if (beforeunload_pending_) {
+    std::move(callback).Run(blink::mojom::StreamDevicesSet(),
+                            blink::mojom::MediaStreamRequestResult::INVALID_STATE,
+                            nullptr);
+    return;
+  }
   if (!web_contents || web_contents != contents_.get()) {
     MediaCaptureDevicesDispatcher::GetInstance()->ProcessMediaAccessRequest(
         web_contents, request, std::move(callback));

@@ -9,7 +9,21 @@ import sys
 from cpp_host_harness import ZAN_DIR, compile_and_run
 
 MOCKS = {
-    "build/build_config.h": "#pragma once\n#define BUILDFLAG(x) 0\n",
+    "chrome/browser/ui/zan/zan_vsync_pump.h": r"""#pragma once
+#include <cstdint>
+namespace views { class Widget; }
+namespace zan {
+struct ZanWinVsyncPump {
+  int kicks = 0;
+  uint64_t key = 0;
+  static ZanWinVsyncPump* Get() { static ZanWinVsyncPump pump; return &pump; }
+  void RegisterSurface(uint64_t k, views::Widget*) { key = k; }
+  void UnregisterSurface(uint64_t k) { if (key == k) key = 0; }
+  void Kick(uint64_t k) { if (key && k == key) ++kicks; }
+};
+}
+""",
+    "build/build_config.h": "#pragma once\n#define BUILDFLAG(x) BUILDFLAG_##x\n#define BUILDFLAG_IS_WIN 1\n",
     "base/location.h": "#pragma once\n#define FROM_HERE 0\n",
     "base/memory/raw_ptr.h": "#pragma once\ntemplate <class T> using raw_ptr = T*;\n",
     "base/functional/callback.h": r'''#pragma once
@@ -168,6 +182,7 @@ class Widget {
     void* parent = nullptr;
     WindowOpacity opacity{};
     Activatable activatable{};
+    bool dont_show_in_taskbar = false;
     bool accept_events = true;
     ShadowType shadow_type{};
     std::string name;
@@ -244,7 +259,12 @@ MAIN = r'''
 #include <string>
 #include <vector>
 
+#include "build/build_config.h"
+#if !BUILDFLAG(IS_WIN) || BUILDFLAG(IS_MAC)
+#error Expected only the Windows rail
+#endif
 #include "chrome/browser/ui/zan/zan_peek_rail_widget.h"
+#include "chrome/browser/ui/zan/zan_vsync_pump.h"
 #include "base/task/sequenced_task_runner.h"
 #include "chrome/browser/ui/zan/zan_invar_loader.h"
 #include "chrome/browser/ui/zan/zan_invar_sidebar.h"
@@ -372,6 +392,7 @@ struct Peek {
 };
 
 int main() {
+  auto* pump = zan::ZanWinVsyncPump::Get();
   {  // 1. its first frame: asked once its buttons are pushed, told once, checked on a posted task
     zan::g_log.clear();
     Peek p;
@@ -380,8 +401,11 @@ int main() {
           "peek_rail attaches with Order #1 NON_ACTIVATING | CLICK_THROUGH flags");
     p.rail->Push(State(0), false);
     Check(Count("ask") == 0, "no button laid out: nothing asked");
+    Check(pump->key == reinterpret_cast<uint64_t>(p.rail.get()), "live Win32 rail registered");
+    const int before = pump->kicks;
     p.rail->Push(State(3), true);
     p.rail->Push(State(3), true);
+    Check(pump->kicks == before + 1, "first visible payload kicks once, duplicate stays idle");
     Check(Count("ask") == 1 && Count("push peek_rail {\"peekRailOnly\":true,\"peekRail\":{\"shown\":3,\"lease\":1}}") == 1,
           "asked once; the same payload pushed once, with its lease");
     zan::Present(5);
@@ -391,8 +415,10 @@ int main() {
     zan::Present(5);
     p.rail->Push(State(2), true);
     base::RunPosted();
+    Check(pump->kicks == before + 2, "later state changes restart the pump");
     Check(p.drawn == 1 && Count("ask") == 1, "never asked nor told again");
   }
+  Check(!pump->key, "lease end releases frame pump");
   {  // 2. emptied before its frame: withdrawn; laid out again: asked anew; an old ticket counts for nothing
     zan::g_log.clear();
     Peek p;

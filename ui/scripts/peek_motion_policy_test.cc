@@ -57,15 +57,38 @@ void TestUniformOrigin() {
   Check(Near(centered.x + centered.w / 2, card.x + card.w / 2) &&
             Near(centered.y + centered.h / 2, card.y + card.h / 2),
         "centered origin keeps card center");
-  // Extreme anchor is clamped to +/- kAnchorMaxOffset.
-  const pm::Rect biased = pm::UniformOrigin(card, 0, 0, /*has_anchor=*/true);
-  Check(Near(biased.w / card.w, pm::kCardStartScale) &&
-            Near(biased.h / card.h, pm::kCardStartScale),
-        "biased origin stays uniform");
-  const double dx = (biased.x + biased.w / 2) - (card.x + card.w / 2);
-  const double dy = (biased.y + biased.h / 2) - (card.y + card.h / 2);
-  Check(Near(dx, -pm::kAnchorMaxOffset) && Near(dy, -pm::kAnchorMaxOffset),
-        "anchor bias clamped");
+  Check(pm::kCardStartScale >= 0.35 && pm::kCardStartScale <= 0.45,
+        "small card at the link");
+  const pm::Rect link = pm::UniformOrigin(card, 440.25, 250.5, true);
+  Check(Near(link.x + link.w / 2, 440.25) && Near(link.y + link.h / 2, 250.5),
+        "centered at the click without a fixed offset cap");
+  for (double x : {-300., 440.25, kPanelW + 500}) {
+    for (double y : {-300., 250.5, kPanelH + 500}) {
+      const auto origin = pm::UniformOrigin(card, x, y, true);
+      pm::Motion m(kPanelW, kPanelH, kViewportH, kRoom);
+      m.BeginOpen(0);
+      m.StartArc(0, origin);
+      const auto start = m.At(0).card;
+      Check(Near(start.x, std::clamp(x - origin.w / 2, 0., kPanelW - origin.w)) &&
+                Near(start.y, std::clamp(y - origin.h / 2, 0., kPanelH - origin.h)),
+            "clamp at the panel edges");
+      for (int leg = 0; leg < 2; ++leg) {
+        if (leg) m.BeginClose(500);
+        const double duration = leg ? pm::kCloseDurationMs : pm::kDurationMs;
+        for (double t = 0; t <= duration; t += 2) {
+          const auto f = m.At(leg * 500 + t).card;
+          Check(Near(f.sx, f.sy) && f.x >= -1e-6 && f.y >= -1e-6 &&
+                    f.x + f.sx * card.w <= kPanelW + 1e-6 &&
+                    f.y + f.sy * card.h <= kPanelH + 1e-6,
+                "entire opening and closing path inside panel", t);
+        }
+      }
+      const auto end = m.At(500 + pm::kCloseDurationMs).card;
+      Check(Near(end.x, start.x) && Near(end.y, start.y) &&
+                Near(end.sx, start.sx) && Near(end.sy, start.sy),
+            "close returns to the same link");
+    }
+  }
 }
 
 void TestOpenUniformAndFixedRail() {
@@ -79,13 +102,18 @@ void TestOpenUniformAndFixedRail() {
   Check(Near(first.card.sx, pm::kCardStartScale) &&
             Near(first.card.sy, pm::kCardStartScale),
         "starts at uniform kCardStartScale");
-  Check(Near(first.content_opacity, 0.0), "fades in from 0");
+  Check(motion.At(1040).content_opacity < 0.5, "no opaque white flash on entry");
+  Check(motion.At(1500).background_opacity >= 0.6 &&
+            motion.At(1500).background_opacity < 0.85, "readable, dimmed background");
+  Check(first.card_opacity == 1 && first.content_opacity == 0,
+        "opaque backing even before first web frame");
   // Every frame of opening keeps sx == sy (zero non-uniform WebView stretch)
   // and rail_offset_x == 0 (zero per-frame SetWindowPos).
   for (double t = 0; t <= pm::kDurationMs + 200; t += 8.0) {
     const pm::Frame f = motion.At(1000 + t);
     Check(Near(f.card.sx, f.card.sy, 1e-6), "uniform scale throughout open", t);
     Check(f.rail_offset_x == 0, "fixed rail position throughout open", t);
+    Check(f.card_opacity == 1, "no background bleed on entry", t);
     Check(f.content_opacity >= 0 && f.content_opacity <= 1, "opacity clamped", t);
   }
   const pm::Frame faded = motion.At(1000 + pm::kContentFadeInMs);
@@ -121,7 +149,7 @@ void TestSynchronizedClose() {
     const double expected_progress = pm::EaseOut(t / pm::kCloseDurationMs);
     Check(Near(f.card.sx, f.card.sy, 1e-6), "uniform scale throughout close", t);
     Check(f.rail_offset_x == 0, "fixed rail position throughout close", t);
-    Check(Near(f.content_opacity, 1.0 - expected_progress),
+    Check(Near(f.card_opacity, 1.0 - expected_progress) && f.content_opacity == 1,
           "card opacity tracks close progress", t);
     Check(Near(f.background_opacity,
                pm::kBackgroundOpacity +
@@ -135,7 +163,7 @@ void TestSynchronizedClose() {
   const pm::Frame done = motion.At(5000 + pm::kCloseDurationMs);
   Check(done.finished && !motion.At(5000 + pm::kCloseDurationMs - 1).finished,
         "finished at kCloseDurationMs");
-  Check(Near(done.content_opacity, 0.0) && Near(done.background_scale, 1.0) &&
+  Check(Near(done.card_opacity, 0.0) && Near(done.background_scale, 1.0) &&
             Near(done.background_opacity, 1.0) && Near(done.rail_opacity, 0.0),
         "card, rail, and background all finish together");
 }
@@ -155,11 +183,12 @@ void TestCloseWhileOpening() {
         "no jump at the interruption");
   Check(Near(start.background_scale, shown.background_scale) &&
             Near(start.background_opacity, shown.background_opacity) &&
+            Near(start.card_opacity, shown.card_opacity) &&
             Near(start.content_opacity, shown.content_opacity),
         "background and page continue");
   const pm::Frame end = motion.At(80 + pm::kCloseDurationMs);
   Check(end.finished && Near(end.background_scale, 1.0) &&
-            Near(end.background_opacity, 1.0) && Near(end.content_opacity, 0.0),
+            Near(end.background_opacity, 1.0) && Near(end.card_opacity, 0.0),
         "finishes cleanly");
   Check(end.rail_opacity == 0, "buttons never flash in");
 }
@@ -220,30 +249,17 @@ void TestSplitDropAndPulse() {
   }
 }
 
-// The room kept right of the card and how the card gives it up: Zen's centered
-// 80% wherever its margin holds the rail and the whole Close pill; else moved
-// left (at least 12 DIP kept on its left); only then narrowed; never negative.
 void TestRightRoom() {
-  Check(Near(kRoom, 12 + 32 + 8 + kWords + 4), "room from the real words");
-  Check(pm::RightRoom(0) == 56 && pm::RightRoom(200) == 12 + 32 + 8 + 64 + 4,
-        "at least the rail, words capped at 64");
-  // Roomy: untouched (0.1 W >= room from 1034 DIP on).
-  for (double w : {1034.0, 1035.0, 1600.0, 1601.0, 3000.0}) {
-    const pm::Rect c = pm::FinalCard(w, 900, kRoom);
-    Check(Near(c.w, 0.8 * w) && Near(c.x, 0.1 * w), "Zen's card when roomy", w);
-  }
-  // 800: keeps 640 DIP, moved about 24 left.
-  const pm::Rect c800 = pm::FinalCard(800, 900, kRoom);
-  Check(Near(c800.w, 640) && Near(80 - c800.x, kRoom - 80), "800: 640 wide, moved left", 800);
-  for (double w : {100.0, 120.0, 400.0, 401.0, 559.0, 560.0, 561.0, 800.0, 801.0,
-                   1032.0, 1033.0}) {
-    const pm::Rect c = pm::FinalCard(w, 900, kRoom);
-    Check(c.x >= 0 && c.w >= 0, "never negative", w);
-    Check(w - (c.x + c.w) >= kRoom - 1e-9 || c.w == 0, "room kept on the right", w);
-    Check(c.x >= 12 - 1e-9 || w - kRoom < 12, "12 DIP on the left", w);
-    Check(c.w <= 0.8 * w + 1e-9, "never wider than Zen's", w);
-    if (c.w < 0.8 * w - 1e-9) {
-      Check(Near(c.x, 12) || w - kRoom < 12, "narrowed only once fully left", w);
+  for (double w : {320.0, 400.0, 401.0, 560.0, 626.0, 800.0, 801.0, 1033.0, 1600.0}) {
+    for (double words : {0.0, kWords, 90.0}) {
+      const double room = pm::RightRoom(words);
+      const auto c = pm::FinalCard(w, 900, room);
+      Check(Near(2 * c.x + c.w, w), "closed pill leaves card centered", w);
+      Check(c.x >= pm::kRailWidth && c.w > 0, "room for the rail", w);
+      if (w >= 660) Check(Near(c.w, 0.8 * w), "full width when roomy", w);
+      const auto open = pm::LayOutRail(w, 900, room, pm::ConfirmPill(1, words).extra());
+      Check(open.card.x >= 0 && open.card.w == pm::Snap(c).w, "opening never reflows the page", w);
+      Check(open.buttons[0].x + open.buttons[0].w + 4 <= w, "Confirm fits", w);
     }
   }
 }
@@ -263,7 +279,7 @@ void TestRailLayout() {
     int last_shown = 0;
     for (double h : heights) {
       for (int step = 0; step <= 10; ++step) {
-        const pm::Pill pill = pm::ConfirmPill(pm::Ease(step / 10.0), kWords);
+        const pm::Pill pill = pm::ConfirmPill(pm::Ease(step / 10.0), kWords, w);
         const pm::RailLayout l = pm::LayOutRail(w, h, kRoom, pill.extra());
         const int ih = static_cast<int>(std::floor(h));
         // As many as fit: three from 112 DIP (4 DIP apart), two from 76, one from 32.
@@ -314,10 +330,12 @@ void TestRailLayout() {
   // The leader's case: 120 DIP high keeps all three, the last ending inside it.
   const pm::RailLayout low = pm::LayOutRail(800, 120, kRoom, 0);
   Check(low.shown == 3 && low.gap == 6 && low.buttons[2].y + 32 == 114, "120 DIP: 6 apart, last ends at 114");
-  // The pill only grows right: its circle never moves.
+  // Only the overflow moves the card and the rail.
   const pm::RailLayout rest = pm::LayOutRail(800, 900, kRoom, 0);
   const pm::RailLayout open = pm::LayOutRail(800, 900, kRoom, 8 + kWords);
-  Check(rest.buttons[0].x == open.buttons[0].x, "the circle stays");
+  Check(rest.buttons[0].x > open.buttons[0].x &&
+            rest.buttons[0].x - open.buttons[0].x == rest.card.x - open.card.x,
+        "the card and the rail move together only while confirming");
   Check(pm::ConfirmPill(1, 90).label == 64, "words capped at 64 DIP");
   Check(pm::ConfirmPill(0.5, kWords).label == 32 && pm::ConfirmPill(0.5, kWords).gap == 4,
         "half way: min(words, 32) and 4");
@@ -356,7 +374,10 @@ void TestResize() {
   const pm::Frame start = motion.At(2000);
   Check(Near(start.card.x, card.x) && Near(start.card.sx, 1),
         "close starts from the new card");
-  Check(motion.At(2000 + pm::kCloseDurationMs).finished, "and still ends");
+  const auto end = motion.At(2000 + pm::kCloseDurationMs);
+  Check(end.finished && Near(end.card.sx, pm::kCardStartScale) &&
+            Near(end.card.sx, end.card.sy) && end.card.x >= 0 && end.card.y >= 0,
+        "resize preserves a small, uniform return target");
   // Mid-opening: settles at once.
   pm::Motion opening(kPanelW, kPanelH, kViewportH, kRoom);
   opening.BeginOpen(0);
@@ -373,7 +394,7 @@ void TestResize() {
 }
 
 void TestNarrowWindow() {
-  // 800 DIP: the card keeps 640 DIP, moved left, and the motion lands on it.
+  // 800 DIP: the card keeps 640 DIP, centered, and the motion lands on it.
   pm::Motion motion(800, 600, 700, kRoom);
   const pm::Rect card = pm::FinalCard(800, 600, kRoom);
   motion.BeginOpen(0);
