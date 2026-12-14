@@ -104,9 +104,10 @@ test "A tab switch eases both rows between their two washes with no darker or gr
           "before: the selected card on Docs (\{docs_from}), \{if pressed { "the hover wash" } else { "nothing" }} on Mail (\{mail_from})",
         )
         if pressed {
-          // (a mouse's press selects as it goes down; the host answers with the tab selected)
           t.press_at(mx + mw / 2.0, my + mh / 2.0)
-          debug_assert(calls.contains("activateTab:{\"id\":2}"), "the press asks for the tab: " + calls.join(","))
+          debug_assert(!calls.contains("activateTab:{\"id\":2}"), "mouse down may still become a drag")
+          t.release(mx + mw / 2.0, my + mh / 2.0)
+          debug_assert(calls.contains("activateTab:{\"id\":2}"), "the click asks for the tab: " + calls.join(","))
         }
         st.apply_snapshot(parse_snapshot_json(tsw_snapshot(dark, 2)))
         let docs_seen : Array[Int64] = []
@@ -115,9 +116,6 @@ test "A tab switch eases both rows between their two washes with no darker or gr
           t.frame(ms=8.0)
           docs_seen.push(tsw_wash(t, docs_y))
           mail_seen.push(tsw_wash(t, my))
-          if pressed && i == 14 {
-            t.release(mx + mw / 2.0, my + mh / 2.0)
-          }
         }
         let tone = (if dark { "dark" } else { "light" }) + (if pressed { ", pressed" } else { ", by the keyboard" })
         tsw_held("\{tone}: the row selected", mail_seen, mail_from, docs_from, frame_bg)
