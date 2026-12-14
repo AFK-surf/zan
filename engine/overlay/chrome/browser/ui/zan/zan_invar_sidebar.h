@@ -66,6 +66,7 @@ namespace zan {
 class ZanBoostManager;
 class ZanDownloadObserver;
 class ZanDragOverlayWidget;
+class ZanEdgeSidebarController;
 class ZanExtensionsBridge;
 class ZanOmniboxSession;
 class ZanShellView;
@@ -150,6 +151,7 @@ class ZanInvarSidebar : public TabStripModelObserver,
   void CancelActiveTabDrag(bool immediate, bool async_hide = false);
   void SetInsets(int top_inset, int leading_inset);
   void SetFlyoutCornerRadii(int top_radius_dip, int bottom_radius_dip);
+  void BindEdgeSidebarHost(views::View* browser_view);
   void MarkExplicitSidebarToggle(bool target_collapsed);
   // Handles Ctrl/Cmd+W on an active pinned tab (Zen unload-switch policy).
   // Returns true if the active tab was pinned and handled (consumed).
@@ -323,6 +325,8 @@ class ZanInvarSidebar : public TabStripModelObserver,
   void OnDownloadToast(const std::string& message);
   void SyncBoostManager();
   void OnBoostsChanged();
+  void SyncEdgeSidebarController();
+  void OnEdgeSidebarChanged();
   void ActivateTabById(int tab_id);
   bool IsActiveHostWindow() const;
 
@@ -542,6 +546,7 @@ class ZanInvarSidebar : public TabStripModelObserver,
   std::unique_ptr<ZanExtensionsBridge> extensions_bridge_;
   std::unique_ptr<ZanDownloadObserver> download_observer_;
   std::unique_ptr<ZanBoostManager> boost_manager_;
+  std::unique_ptr<ZanEdgeSidebarController> edge_sidebar_controller_;
   std::string cached_omnibox_profile_id_;
   uint64_t omnibox_session_generation_ = 1;
   uint64_t cached_omnibox_seq_ = 0;

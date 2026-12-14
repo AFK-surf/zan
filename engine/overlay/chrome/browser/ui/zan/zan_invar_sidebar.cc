@@ -53,6 +53,7 @@
 #include "chrome/browser/ui/zan/zan_boost_manager.h"
 #include "chrome/browser/ui/zan/zan_download_observer.h"
 #include "chrome/browser/ui/zan/zan_drag_overlay_widget.h"
+#include "chrome/browser/ui/zan/zan_edge_sidebar_controller.h"
 #include "chrome/browser/ui/zan/zan_hooks.h"
 #include "chrome/browser/ui/zan/zan_extension_actions.h"
 #include "chrome/browser/ui/zan/zan_favicon_policy.h"
@@ -635,6 +636,9 @@ ZanInvarSidebar::~ZanInvarSidebar() {
   }
   if (boost_manager_) {
     boost_manager_->Reset();
+  }
+  if (edge_sidebar_controller_) {
+    edge_sidebar_controller_->Reset();
   }
   ++omnibox_session_generation_;
   cached_omnibox_profile_id_.clear();
@@ -1384,6 +1388,7 @@ void ZanInvarSidebar::OnActiveProfileChanged(BrowserWindowInterface* host,
   SyncExtensionsBridge();
   SyncDownloadObserver();
   SyncBoostManager();
+  SyncEdgeSidebarController();
   NotifyOtherSidebarsWindowListChanged(/*profile=*/nullptr,
                                        /*exclude_self=*/true);
   BindTopToolbarPreference(active_profile);
@@ -1560,6 +1565,7 @@ bool ZanInvarSidebar::Init() {
   SyncExtensionsBridge();
   SyncDownloadObserver();
   SyncBoostManager();
+  SyncEdgeSidebarController();
   RefreshUpdateStatusAsync();
   update_status_poll_timer_.Start(
       FROM_HERE, base::Minutes(5),
@@ -1610,6 +1616,7 @@ bool ZanInvarSidebar::OnAddedToWidget() {
   SyncExtensionsBridge();
   SyncDownloadObserver();
   SyncBoostManager();
+  SyncEdgeSidebarController();
   PushSnapshot();
   return true;
 }
@@ -4809,6 +4816,47 @@ void ZanInvarSidebar::HandleInvokeJson(uint64_t req_id,
     return;
   }
 
+  if (method == "setEdgeSidebarEnabled" || method == "addEdgeSidebarApp" ||
+      method == "removeEdgeSidebarApp" || method == "reorderEdgeSidebarApps" ||
+      method == "toggleEdgeSidebarApp" || method == "closeEdgeSidebarPanel" ||
+      method == "resizeEdgeSidebarPanel" || method == "reloadEdgeSidebarApp" ||
+      method == "openEdgeSidebarAppInTab") {
+    SyncEdgeSidebarController();
+    std::string err;
+    bool ok = false;
+    base::Value result(true);
+    if (method == "setEdgeSidebarEnabled") {
+      if (auto enabled = params.FindBool("enabled")) ok = edge_sidebar_controller_->SetEnabled(*enabled, &err);
+      else err = "missing_enabled";
+    } else if (method == "addEdgeSidebarApp") {
+      base::DictValue added;
+      ok = edge_sidebar_controller_->AddApp(params, &added, &err);
+      if (ok) result = base::Value(std::move(added));
+    } else if (method == "removeEdgeSidebarApp") {
+      if (const std::string* id = params.FindString("id"); id && !id->empty()) ok = edge_sidebar_controller_->RemoveApp(*id, &err);
+      else err = "missing_id";
+    } else if (method == "reorderEdgeSidebarApps") {
+      if (const base::ListValue* ids = params.FindList("ids")) ok = edge_sidebar_controller_->ReorderApps(*ids, &err);
+      else err = "missing_ids";
+    } else if (method == "toggleEdgeSidebarApp") {
+      if (const std::string* id = params.FindString("id"); id && !id->empty()) ok = edge_sidebar_controller_->ToggleApp(*id, &err);
+      else err = "missing_id";
+    } else if (method == "closeEdgeSidebarPanel") {
+      ok = edge_sidebar_controller_->ClosePanel();
+    } else if (method == "resizeEdgeSidebarPanel") {
+      if (auto width = params.FindInt("width")) ok = edge_sidebar_controller_->ResizePanel(*width, &err);
+      else err = "missing_width";
+    } else if (method == "reloadEdgeSidebarApp") {
+      const std::string* id = params.FindString("id");
+      ok = edge_sidebar_controller_->ReloadApp(id ? *id : std::string(), &err);
+    } else {
+      const std::string* id = params.FindString("id");
+      ok = edge_sidebar_controller_->OpenAppInTab(id ? *id : std::string(), &err);
+    }
+    Reply(reply_surface_id, req_id, ok, ok ? result : base::Value(std::move(err)));
+    return;
+  }
+
   if (method == "createProfile") {
     if (!profiles::IsProfileCreationAllowed()) {
       Reply(reply_surface_id, req_id, false,
@@ -5211,6 +5259,33 @@ void ZanInvarSidebar::SyncBoostManager() {
 void ZanInvarSidebar::OnBoostsChanged() {
   if (surface_id_ > 0) {
     PushSnapshot();
+  }
+}
+
+void ZanInvarSidebar::SyncEdgeSidebarController() {
+  if (!edge_sidebar_controller_) {
+    edge_sidebar_controller_ = std::make_unique<ZanEdgeSidebarController>(
+        base::BindRepeating(&ZanInvarSidebar::OnEdgeSidebarChanged,
+                            weak_factory_.GetWeakPtr()),
+        base::BindRepeating(&ZanInvarSidebar::GetActiveBrowser,
+                            base::Unretained(this)));
+  }
+  BrowserWindowInterface* active_browser = GetActiveBrowser();
+  Profile* active_profile =
+      active_browser ? active_browser->GetProfile() : nullptr;
+  edge_sidebar_controller_->SetContext(active_profile);
+}
+
+void ZanInvarSidebar::OnEdgeSidebarChanged() {
+  if (surface_id_ > 0) {
+    PushSnapshot();
+  }
+}
+
+void ZanInvarSidebar::BindEdgeSidebarHost(views::View* browser_view) {
+  SyncEdgeSidebarController();
+  if (edge_sidebar_controller_) {
+    edge_sidebar_controller_->BindHostBrowserView(browser_view);
   }
 }
 
@@ -5668,6 +5743,17 @@ base::DictValue ZanInvarSidebar::BuildSnapshot() const {
     snap.Set("activeBoostHost", std::string());
     snap.Set("boostZapActive", false);
   }
+  if (edge_sidebar_controller_) {
+    snap.Set("edgeSidebar", edge_sidebar_controller_->BuildSnapshotDict());
+  } else {
+    base::DictValue edge;
+    edge.Set("enabled", false);
+    edge.Set("activeAppId", std::string());
+    edge.Set("panelOpen", false);
+    edge.Set("panelWidth", kEdgeSidebarDefaultPanelWidthDip);
+    edge.Set("apps", base::ListValue());
+    snap.Set("edgeSidebar", std::move(edge));
+  }
   return snap;
 }
 
@@ -5710,6 +5796,9 @@ void ZanInvarSidebar::DetachSurface() {
   }
   if (boost_manager_) {
     boost_manager_->Reset();
+  }
+  if (edge_sidebar_controller_) {
+    edge_sidebar_controller_->Reset();
   }
   ++omnibox_session_generation_;
   cached_omnibox_profile_id_.clear();

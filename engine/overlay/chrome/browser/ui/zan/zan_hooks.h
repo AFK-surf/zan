@@ -129,6 +129,16 @@ bool ShouldSkipSyntheticStartupSentinel(const BrowserWindowInterface* browser,
 bool ShouldUseEmptyPlaceholderForEmptyBrowser(
     const BrowserWindowInterface* browser);
 
+// Edge-style right sidebar reserved width hook, keyed by BrowserView* (opaque
+// pointer so BrowserViewTabbedLayoutImpl needs zero extra view headers).
+// Returns 0 whenever `zan.edge_sidebar_enabled` is false (default).
+void SetEdgeSidebarReservedWidthCallback(
+    const void* browser_view_key,
+    base::RepeatingCallback<int(int window_width_dip)> callback);
+void ClearEdgeSidebarReservedWidthCallback(const void* browser_view_key);
+int GetEdgeSidebarReservedWidthForView(const void* browser_view_key,
+                                       int window_width_dip);
+
 }  // namespace zan
 
 #endif  // CHROME_BROWSER_UI_ZAN_ZAN_HOOKS_H_

@@ -92,6 +92,7 @@ class ZanShellView : public views::View {
   void SetFlyoutCornerRadii(int top_radius_dip,
                             int bottom_radius_dip,
                             ShadowFrameView* shadow);
+  void BindEdgeSidebarHost(views::View* browser_view);
   std::optional<int> ResizeSidebarToWidth(int width);
   views::View* PrepareExtensionPopupAnchor(int x, int y, int w, int h);
   views::View* GetExtensionPopupAnchor() const;
