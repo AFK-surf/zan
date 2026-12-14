@@ -1,0 +1,77 @@
+"""Exercise the actual Zan startup block with a minimal command line."""
+import os
+from pathlib import Path
+import subprocess
+import tempfile
+
+root = Path(__file__).resolve().parents[2]
+patch = (root / "engine/patches/0001-startup-and-crash.patch").read_text()
+start = patch.index("+  // ZAN_AUTO_PIP_FEATURE")
+end = patch.index("\n #if BUILDFLAG(IS_WIN)", start)
+block = "\n".join(line[1:] for line in patch[start:end].splitlines())
+cpp = r'''
+#include <cassert>
+#include <map>
+#include <string>
+#include <string_view>
+#include <vector>
+#define BUILDFLAG(x) 1
+namespace switches { enum { kEnableFeatures, kDisableFeatures }; }
+namespace base {
+enum { TRIM_WHITESPACE, SPLIT_WANT_NONEMPTY };
+auto SplitStringPiece(std::string_view list, const char*, int, int) {
+  std::vector<std::string_view> result;
+  while (!list.empty()) {
+    auto i = list.find(',');
+    auto token = list.substr(0, i);
+    if (!token.empty()) result.push_back(token);
+    if (i == list.npos) break;
+    list.remove_prefix(i + 1);
+  }
+  return result;
+}
+struct CommandLine {
+  bool disabled = false;
+  std::map<int, std::string> args;
+  static CommandLine* ForCurrentProcess() { static CommandLine cl; return &cl; }
+  bool HasSwitch(std::string_view s) const { return disabled && s=="disable-zan-shell"; }
+  std::string GetSwitchValueASCII(int k) { return args[k]; }
+  void RemoveSwitch(int k) { args.erase(k); }
+  void AppendSwitchASCII(int k, std::string v) { assert(args.emplace(k, v).second); }
+};
+}
+void startup(bool is_browser) {
+  const auto& command_line = *base::CommandLine::ForCurrentProcess();
+''' + block + r'''
+}
+int main() {
+  auto& cl = *base::CommandLine::ForCurrentProcess();
+  startup(false);
+  cl.disabled = true;
+  startup(true);
+  assert(cl.args.empty());
+  cl.disabled = false;
+  startup(true);
+  assert(cl.args[1]=="PreloadTopChromeWebUI,Prewarm,TransientKeepAlivePolicy");
+  assert(cl.args[0]=="BrowserInitiatedAutomaticPictureInPicture,OverlayScrollbar:mode/device");
+  auto original = cl.args;
+  startup(true);
+  assert(original==cl.args);
+  cl.args[0]="Prewarm<Study,TransientKeepAlivePolicy:count/1,PreloadTopChromeWebUILessNavigations";
+  cl.args[1]="Other,OverlayScrollbar";
+  startup(true);
+  assert(cl.args[1]=="Other,OverlayScrollbar,PreloadTopChromeWebUI");
+  assert(cl.args[0].ends_with(",BrowserInitiatedAutomaticPictureInPicture"));
+  cl.args[0]="PreloadTopChromeWebUI";
+  cl.args[1]="Prewarm,TransientKeepAlivePolicy";
+  startup(true);
+  assert(cl.args[1]=="Prewarm,TransientKeepAlivePolicy");
+}
+'''
+with tempfile.TemporaryDirectory() as d:
+    path = Path(d) / "startup.cc"
+    path.write_text(cpp)
+    exe = path.with_suffix("")
+    subprocess.run([os.environ.get("CXX", "c++"), "-std=c++20", "-Wall", "-Wextra",
+                    "-Werror", str(path), "-o", str(exe)], check=True)
+    subprocess.run([str(exe)], check=True)

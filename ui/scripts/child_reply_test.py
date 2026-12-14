@@ -108,6 +108,9 @@ cpp += section('  void RenderWidgetHostVisibilityChanged', '\n\n private:').repl
 loader = (overlay / "zan_invar_loader.cc").read_text()
 routing = (overlay / "zan_heartbeat.cc").read_text()
 cpp += r'''};
+'''
+cpp += section('class ProbeCadence', 'class Monitor :')
+cpp += r'''
 int timer_starts = 0;
 void SetChildMonitoringActive(bool active) { if (active) ++timer_starts; }
 struct Switches { bool disabled; bool HasSwitch(const char*) const { return disabled; } };
@@ -133,6 +136,20 @@ void interrupted() {
   assert(events.size()==1 && events[0].phase==4 && events[0].duration_us==0);
 }
 int main() {
+  ProbeCadence cadence;
+  auto idle = []() -> uint32_t { return 0; };
+  auto active = []() -> uint32_t { return 4; };
+  for (int tick=1; tick<=12; ++tick)
+    assert(cadence.Due(idle) == (tick==1 || tick==2 || tick==7 || tick==12));
+  assert(!cadence.Due(idle) && cadence.Due(active) && cadence.Due(active));
+  assert(!cadence.Due(idle) && cadence.Due(nullptr));
+  cadence = {};
+  assert(cadence.Due(idle) && cadence.Due(idle));
+  reset(); { Target t; t.CheckPending(); assert(!t.peer_.p->query_.reply);
+             armed(t); browser_clear=false; t.CheckPending(); browser_clear=true;
+             ticks+=4000000; t.peer_.p->Ack(); interrupted();
+             t.Stop(); t.CheckPending(); }
+  reset();
   Switches off{true}, on{false};
   Feature disabled, enabled;
   disabled.load(&off); disabled.sync(true); disabled.sync(false);

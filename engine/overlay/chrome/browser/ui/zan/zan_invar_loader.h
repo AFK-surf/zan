@@ -1,6 +1,7 @@
 #ifndef CHROME_BROWSER_UI_ZAN_ZAN_INVAR_LOADER_H_
 #define CHROME_BROWSER_UI_ZAN_ZAN_INVAR_LOADER_H_
 
+#include "base/functional/callback.h"
 #include "base/memory/raw_ptr_exclusion.h"
 #include "base/no_destructor.h"
 #include "chrome/browser/ui/zan/zan_diag_abi.h"
@@ -72,7 +73,15 @@ class ZanInvarLoader {
   zan_diag_heartbeat_fn heartbeat() const { return heartbeat_; }
   zan_diag_event_fn child_event() const { return child_event_; }
   zan_diag_action_fn diagnostic_action() const { return diagnostic_action_; }
-  void MarkAction(uint32_t action) const { if (mark_) mark_(action); }
+  // The foreground monitor installs and clears this callback on UI.
+  base::RepeatingClosure& heartbeat_wake() { return heartbeat_wake_; }
+  void MarkAction(uint32_t action) const {
+    if (mark_) {
+      mark_(action);
+      if (heartbeat_wake_)
+        heartbeat_wake_.Run();
+    }
+  }
   uint32_t capabilities() const { return capabilities_; }
   bool HasCapability(uint32_t cap) const { return (capabilities_ & cap) != 0; }
   bool HasPresentedReceipts() const {
@@ -129,6 +138,7 @@ class ZanInvarLoader {
   zan_invar_put_site_icon_fn put_site_icon_ = nullptr;
   zan_invar_capabilities_fn capabilities_fn_ = nullptr;
   uint32_t capabilities_ = 0;
+  base::RepeatingClosure heartbeat_wake_;
   zan_diag_heartbeat_fn heartbeat_ = nullptr;
   zan_diag_event_fn child_event_ = nullptr;
   zan_diag_event_fn diagnostic_event_ = nullptr;

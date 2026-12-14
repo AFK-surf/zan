@@ -13,7 +13,7 @@ index f935dbad049bd60e39ebe19f1beb485339f4fc43..6d3e24d26396082df27e4f8a4a851654
  #else
    // Crash outside official builds (outside user-facing builds) to detect
 diff --git a/chrome/app/chrome_main_delegate.cc b/chrome/app/chrome_main_delegate.cc
-index ca52815ca277e192e29cd1b90f7480ea09439ed4..53c7aa8764011c7802df8fd24231a2813e9721e2 100644
+index ca52815ca277e192e29cd1b90f7480ea09439ed4..6d977ee102a7b60dad8098c52f3146cf8d65ed1c 100644
 --- a/chrome/app/chrome_main_delegate.cc
 +++ b/chrome/app/chrome_main_delegate.cc
 @@ -11,7 +11,9 @@
@@ -26,7 +26,7 @@ index ca52815ca277e192e29cd1b90f7480ea09439ed4..53c7aa8764011c7802df8fd24231a281
  #include "base/compiler_specific.h"
  #include "base/cpu.h"
  #include "base/dcheck_is_on.h"
-@@ -1270,6 +1272,45 @@ std::optional<int> ChromeMainDelegate::BasicStartupComplete() {
+@@ -1270,6 +1272,62 @@ std::optional<int> ChromeMainDelegate::BasicStartupComplete() {
  
  #if !defined(BUILDING_CHROME_RENDERER)
    const bool is_browser = !command_line.HasSwitch(switches::kProcessType);
@@ -45,7 +45,7 @@ index ca52815ca277e192e29cd1b90f7480ea09439ed4..53c7aa8764011c7802df8fd24231a281
 +      }
 +      return false;
 +    };
-+    const std::string disabled =
++    std::string disabled =
 +        mutable_cl->GetSwitchValueASCII(switches::kDisableFeatures);
 +    std::string enabled =
 +        mutable_cl->GetSwitchValueASCII(switches::kEnableFeatures);
@@ -67,6 +67,23 @@ index ca52815ca277e192e29cd1b90f7480ea09439ed4..53c7aa8764011c7802df8fd24231a281
 +    if (changed) {
 +      mutable_cl->RemoveSwitch(switches::kEnableFeatures);
 +      mutable_cl->AppendSwitchASCII(switches::kEnableFeatures, enabled);
++    }
++
++    // Keep speculative renderers out of the native shell unless requested.
++    // --disable-features overrides field trials for all three features.
++    const size_t original_size = disabled.size();
++    for (const char* name : {"PreloadTopChromeWebUI", "Prewarm",
++                             "TransientKeepAlivePolicy"}) {
++      if (!has_feature_token(enabled, name) &&
++          !has_feature_token(disabled, name)) {
++        if (!disabled.empty())
++          disabled += ",";
++        disabled += name;
++      }
++    }
++    if (disabled.size() != original_size) {
++      mutable_cl->RemoveSwitch(switches::kDisableFeatures);
++      mutable_cl->AppendSwitchASCII(switches::kDisableFeatures, disabled);
 +    }
 +  }
  #if BUILDFLAG(IS_WIN)

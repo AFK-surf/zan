@@ -74,6 +74,11 @@ class Peer {
   }
   ~Peer() { Interrupt(); }
 
+  void CheckPending() {
+    if (clock_ && (!visible_->load() || !Observable()))
+      Interrupt();
+  }
+
   void Tick() {
     if (!visible_->load()) return;
     if (!Observable()) { Interrupt(); return; }
@@ -165,6 +170,10 @@ class Target : public content::RenderWidgetHostObserver, public content::RenderP
   void RenderProcessHostDestroyed(content::RenderProcessHost*) override { Stop(); }
 
   void Visit() { peer_.AsyncCall(&Peer::Tick); }
+  void CheckPending() {
+    if (!retired())
+      peer_.AsyncCall(&Peer::CheckPending);
+  }
   void Stop() {
     visible_->store(false);
     widget_.Reset();
@@ -180,11 +189,30 @@ class Target : public content::RenderWidgetHostObserver, public content::RenderP
   base::ScopedObservation<content::RenderProcessHost, content::RenderProcessHostObserver> process_{this};
 };
 
+// Sample the action window every second, including during backoff. Keep the
+// first two visits close together for the untimed handshake and first probe.
+class ProbeCadence {
+ public:
+  bool Due(zan_diag_action_fn action) {
+    if (!action || action() || --remaining_ == 0) {
+      remaining_ = initial_ ? 1 : 5;
+      initial_ = false;
+      return true;
+    }
+    return false;
+  }
+
+ private:
+  int remaining_ = 1;
+  bool initial_ = true;
+};
+
 class Monitor : public content::BrowserChildProcessObserver {
  public:
   void Active(bool active) {
     if (timer_.IsRunning() == active) return;
     if (active) {
+      cadence_ = {};
       Add(this);
       timer_.Start(FROM_HERE, base::Seconds(1), this, &Monitor::Tick);
     } else {
@@ -201,6 +229,13 @@ class Monitor : public content::BrowserChildProcessObserver {
 
  private:
   void Tick() {
+    if (!cadence_.Due(ZanInvarLoader::Get()->diagnostic_action())) {
+      // A debugger or suspend during an outstanding request must still
+      // invalidate it even if it has gone away by the time the reply arrives.
+      for (auto& [id, target] : targets_)
+        target->CheckPending();
+      return;
+    }
     std::set<Id> present;
     for (content::BrowserChildProcessHostIterator it(content::PROCESS_TYPE_GPU);
          !it.Done(); ++it) {
@@ -235,6 +270,7 @@ class Monitor : public content::BrowserChildProcessObserver {
   const scoped_refptr<base::SequencedTaskRunner> runner_ =
       base::ThreadPool::CreateSequencedTaskRunner({base::TaskPriority::USER_VISIBLE});
   std::map<Id, std::unique_ptr<Target>> targets_;
+  ProbeCadence cadence_;
   base::RepeatingTimer timer_;
 };
 }  // namespace
