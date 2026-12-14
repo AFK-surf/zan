@@ -1,0 +1,89 @@
+// Byte-exact wire format of every outbound host-call encoder (`json_obj_*`, `edge_rail_add_params`,
+// `batch_target_of`, `json_batch_tabs`): key order, optional keys left out (never `null`), integers as
+// integers, and RFC 8259 escaping of quotes, backslashes, control characters, with UTF-8 passed through.
+
+fn oj_eq(got : String, want : String, what : String) -> Unit {
+  debug_assert(got == want, "\{what}: got \{got} want \{want}")
+}
+
+/// A string holding every escape the encoders must get right.
+fn oj_nasty() -> String {
+  "a\"b\\c\nd\te\rf" + (8).unsafe_to_char().to_string() + (12).unsafe_to_char().to_string() +
+  (1).unsafe_to_char().to_string() + (31).unsafe_to_char().to_string() + "/中文🚀"
+}
+
+let oj_nasty_json : String = "\"a\\\"b\\\\c\\nd\\te\\rf\\b\\f\\u0001\\u001f/中文🚀\""
+
+test "outbound json: single-key objects" {
+  oj_eq(json_obj_str("url", "https://example.com/"), "{\"url\":\"https://example.com/\"}", "str")
+  oj_eq(json_obj_str("url", ""), "{\"url\":\"\"}", "str empty")
+  oj_eq(json_obj_str("k\"\n", oj_nasty()), "{\"k\\\"\\n\":" + oj_nasty_json + "}", "str escaped key and value")
+  oj_eq(json_obj_int("id", 0), "{\"id\":0}", "int 0")
+  oj_eq(json_obj_int("id", 42), "{\"id\":42}", "int +")
+  oj_eq(json_obj_int("id", -7), "{\"id\":-7}", "int -")
+  oj_eq(json_obj_int("id", 2147483647), "{\"id\":2147483647}", "int max")
+  oj_eq(json_obj_int("id", -2147483648), "{\"id\":-2147483648}", "int min")
+  oj_eq(json_obj_bool("on", true), "{\"on\":true}", "bool t")
+  oj_eq(json_obj_bool("on", false), "{\"on\":false}", "bool f")
+  oj_eq(json_obj_bool("中", true), "{\"中\":true}", "bool utf8 key")
+}
+
+test "outbound json: id plus one field" {
+  oj_eq(json_obj_int_bool(5, "muted", true), "{\"id\":5,\"muted\":true}", "int_bool")
+  oj_eq(json_obj_int_bool(-1, "pinned", false), "{\"id\":-1,\"pinned\":false}", "int_bool -")
+  oj_eq(json_obj_int_bool(0, "a\tb", false), "{\"id\":0,\"a\\tb\":false}", "int_bool escaped key")
+  oj_eq(json_obj_str_bool("f1", "collapsed", true), "{\"id\":\"f1\",\"collapsed\":true}", "str_bool")
+  oj_eq(json_obj_str_bool(oj_nasty(), "collapsed", false), "{\"id\":" + oj_nasty_json + ",\"collapsed\":false}", "str_bool escaped")
+  oj_eq(json_obj_str2("name", "Work", "spaceId", "sp-1"), "{\"name\":\"Work\",\"spaceId\":\"sp-1\"}", "str2")
+  oj_eq(json_obj_str2("text", "a\nb", "toast", oj_nasty()), "{\"text\":\"a\\nb\",\"toast\":" + oj_nasty_json + "}", "str2 escaped")
+  oj_eq(json_obj_str2("", "", "\\", ""), "{\"\":\"\",\"\\\\\":\"\"}", "str2 empty and backslash keys")
+}
+
+test "outbound json: fixed-field objects" {
+  oj_eq(json_obj_omnibox_query("q \"x\"", 3, true), "{\"query\":\"q \\\"x\\\"\",\"seq\":3,\"newTab\":true}", "omnibox")
+  oj_eq(json_obj_omnibox_query("", -1, false), "{\"query\":\"\",\"seq\":-1,\"newTab\":false}", "omnibox empty")
+  oj_eq(json_obj_extension_trigger("ext-1", 0, -2, 30, 40), "{\"id\":\"ext-1\",\"x\":0,\"y\":-2,\"w\":30,\"h\":40}", "trigger")
+  oj_eq(json_obj_extension_pin("e\\1", true), "{\"id\":\"e\\\\1\",\"pinned\":true}", "pin")
+  oj_eq(json_obj_extension_pin("e", false), "{\"id\":\"e\",\"pinned\":false}", "pin f")
+  oj_eq(json_obj_overlay("newTab", "window"), "{\"intent\":\"newTab\",\"scope\":\"window\"}", "overlay")
+  oj_eq(json_obj_space_switch("Default", "sp-读"), "{\"id\":\"Default\",\"spaceId\":\"sp-读\"}", "space switch")
+  oj_eq(json_obj_move_tab_before(4, 9), "{\"id\":4,\"beforeId\":9}", "before")
+  oj_eq(json_obj_move_tab_before(4, -1), "{\"id\":4,\"beforeId\":-1}", "before -")
+  oj_eq(json_obj_move_tab_index(4, 0), "{\"id\":4,\"toIndex\":0}", "index")
+  oj_eq(json_obj_pair_split(1, 2, "left"), "{\"sourceId\":1,\"targetId\":2,\"side\":\"left\"}", "pair split")
+  oj_eq(json_obj_pair_split(-3, 0, "right"), "{\"sourceId\":-3,\"targetId\":0,\"side\":\"right\"}", "pair split -")
+}
+
+test "outbound json: optional keys are left out, never null" {
+  oj_eq(json_obj_overlay_query("cmd", "tab", "hi\n"), "{\"intent\":\"cmd\",\"scope\":\"tab\",\"initialQuery\":\"hi\\n\"}", "overlay query")
+  oj_eq(json_obj_overlay_query("cmd", "tab", ""), "{\"intent\":\"cmd\",\"scope\":\"tab\"}", "overlay query none")
+  oj_eq(json_obj_add_favorite("https://a/", "T\"", 7), "{\"url\":\"https://a/\",\"title\":\"T\\\"\",\"tabId\":7}", "fav")
+  oj_eq(json_obj_add_favorite("https://a/", "", 0), "{\"url\":\"https://a/\",\"title\":\"\"}", "fav 0")
+  oj_eq(json_obj_add_favorite("u", "t", -5), "{\"url\":\"u\",\"title\":\"t\"}", "fav -")
+  oj_eq(json_obj_move_tab_to_folder(3, "f1", "sp2"), "{\"id\":3,\"folderId\":\"f1\",\"spaceId\":\"sp2\"}", "to folder")
+  oj_eq(json_obj_move_tab_to_folder(3, "f1", ""), "{\"id\":3,\"folderId\":\"f1\"}", "to folder no space")
+  oj_eq(json_obj_move_tab_to_folder(3, "", "default"), "{\"id\":3,\"folderId\":\"\"}", "to folder default space")
+}
+
+test "outbound json: unsplitTab every branch" {
+  oj_eq(json_obj_unsplit_tab(8, -1, -1, None, None, "sp"), "{\"id\":8}", "bare")
+  oj_eq(json_obj_unsplit_tab(8, 0, -1, None, None, ""), "{\"id\":8,\"beforeId\":0}", "before 0")
+  oj_eq(json_obj_unsplit_tab(8, -1, 0, None, None, ""), "{\"id\":8,\"toIndex\":0}", "index 0")
+  oj_eq(json_obj_unsplit_tab(8, 2, 5, Some(true), None, "sp"), "{\"id\":8,\"beforeId\":2,\"toIndex\":5,\"pinned\":true}", "pinned, no folder: no space")
+  oj_eq(json_obj_unsplit_tab(8, -1, -1, Some(false), Some(""), "default"), "{\"id\":8,\"pinned\":false,\"folderId\":\"\"}", "folder in default space")
+  oj_eq(json_obj_unsplit_tab(8, -1, -1, None, Some("f\"1"), ""), "{\"id\":8,\"folderId\":\"f\\\"1\"}", "folder no space")
+  oj_eq(json_obj_unsplit_tab(8, 1, 2, Some(true), Some("f1"), "sp-🚀"), "{\"id\":8,\"beforeId\":1,\"toIndex\":2,\"pinned\":true,\"folderId\":\"f1\",\"spaceId\":\"sp-🚀\"}", "all")
+}
+
+test "outbound json: edge rail and batch menus" {
+  oj_eq(edge_rail_add_params("https://mail.example.com/", "Mail"), "{\"url\":\"https://mail.example.com/\",\"title\":\"Mail\"}", "edge rail")
+  oj_eq(edge_rail_add_params("u", oj_nasty()), "{\"url\":\"u\",\"title\":" + oj_nasty_json + "}", "edge rail escaped")
+  let snap = parse_snapshot_json("{\"windowId\":\"w\\\"1\",\"activeProfileId\":\"P\",\"activeSpaceId\":\"spA\",\"spaces\":[{\"id\":\"spA\",\"name\":\"Work\",\"profileId\":\"P\"}],\"tabs\":[]}")
+  oj_eq(batch_target_of(snap, ["3", "1", "2"]), "{\"w\":\"w\\\"1\",\"p\":\"P\",\"s\":\"spA\",\"ids\":\"3,1,2\"}", "batch target")
+  oj_eq(batch_target_of(snap, []), "{\"w\":\"w\\\"1\",\"p\":\"P\",\"s\":\"spA\",\"ids\":\"\"}", "batch target empty")
+  let bt = BatchTarget::{ window: "w1", profile: "P", space: "spA", ids: [3, -1, 0] }
+  oj_eq(json_batch_tabs("close", bt, None), "{\"op\":\"close\",\"ids\":[3,-1,0],\"window\":\"w1\",\"profile\":\"P\",\"space\":\"spA\"}", "batch tabs")
+  oj_eq(json_batch_tabs("folder", bt, Some("f\n")), "{\"op\":\"folder\",\"ids\":[3,-1,0],\"window\":\"w1\",\"profile\":\"P\",\"space\":\"spA\",\"folderId\":\"f\\n\"}", "batch tabs folder")
+  oj_eq(json_batch_tabs("move", bt, None, to_space=Some("sp中")), "{\"op\":\"move\",\"ids\":[3,-1,0],\"window\":\"w1\",\"profile\":\"P\",\"space\":\"spA\",\"toSpace\":\"sp中\"}", "batch tabs to space")
+  oj_eq(json_batch_tabs("x", BatchTarget::{ ..bt, ids: [] }, Some(""), to_space=Some("")), "{\"op\":\"x\",\"ids\":[],\"window\":\"w1\",\"profile\":\"P\",\"space\":\"spA\",\"folderId\":\"\",\"toSpace\":\"\"}", "batch tabs both")
+}
