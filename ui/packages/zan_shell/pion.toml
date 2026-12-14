@@ -21,6 +21,7 @@ view = { path = "../../deps/invar/packages/view" }
 ui = { path = "../../deps/invar/packages/ui" }
 utf16 = { path = "../../deps/invar/packages/utf16" }
 lg = { path = "../../deps/invar/packages/lg" }
+motion = { path = "../../deps/invar/packages/motion" }
 pixels = { path = "../../deps/invar/packages/pixels" }
 proto = { path = "../proto" }
 shell_ui = { path = "../shell_ui" }
