@@ -485,7 +485,14 @@ class DesktopInput:
     def tab(self):
         self.key(48)
 
-    def enter(self, node):
-        # A native click makes the field the AppKit first responder for Return.
-        self.pointer_click(node)
+    def enter(self, node, timeout=5.0):
+        # A native click makes the field the AppKit first responder for Return. The click goes through the HID tap and
+        # Return to the PID: no order between the two, so Return waits until the field says it holds the focus.
+        if not attr(node, "AXFocused"):
+            self.pointer_click(node)
+            deadline = time.monotonic() + timeout
+            while not attr(node, "AXFocused"):
+                if time.monotonic() > deadline:
+                    raise RuntimeError("Field never took focus before Return")
+                time.sleep(.025)
         self.key(36)

@@ -1207,8 +1207,9 @@ fn ov_flat_settings_input(
     .basis(view::Live::Is(Some(0.0)))
     .min_width(view::Live::Is(Some(120.0)))
     .height(view::Live::Is(Some(28.0)))
-    .padding(view::Live::Is((10.0, 4.0, 10.0, 4.0)))
-    .radius(view::Live::Is(8.0))
+    // (bare, in an add bar: its words start where the rows' titles above it do, no inset of their own)
+    .padding(view::Live::Is((if bare { 0.0 } else { 10.0 }, 4.0, 10.0, 4.0)))
+    .radius(view::Live::Is(if bare { 0.0 } else { 8.0 }))
     .clips(view::Live::Is(true))
     .ground(view::Live::By(fn() { if bare { 0L } else { shell_ui::sk_fill(lg::is_dark_in(box)) } }))
     let _ = ui::field(
@@ -1230,9 +1231,9 @@ fn ov_flat_settings_input(
 let ov_kw_appearance : String = "general appearance theme light dark system color mode"
 let ov_kw_chrome : String = "general chrome; sidebar & toolbar; sidebar style arc icon rail compact; top address toolbar; expand sidebar on hover"
 let ov_kw_profiles : String = "general profiles profile switch rename delete add account"
-let ov_kw_spaces : String = "general spaces space workspace switch create delete"
-let ov_kw_folders : String = "general folders folder create delete move tab"
-let ov_kw_favorites : String = "general favorites favorite star pin remove"
+let ov_kw_spaces : String = "general spaces space workspace switch create add delete"
+let ov_kw_folders : String = "general folders folder create add delete move tab"
+let ov_kw_favorites : String = "general favorites favorite star pin remove add current tab"
 let ov_kw_chromium : String = "general browsing data & privacy; history; downloads; bookmarks; passwords & privacy; chromium settings; search engine; cookies; site permissions; clear browsing data; extensions"
 let ov_kw_extensions : String = "general extensions extension add-ons addons pin sidebar; manage extensions"
 
@@ -1590,7 +1591,7 @@ fn build_zan_settings_extra_general(
           },
           at_once=true,
         )
-        // Add Profile row (flat input + primary button).
+        // Add Profile row (a flat input, given up by Enter).
         shell_ui::shell_settings_add_bar(list, fn(add_row : view::View) -> Unit {
           ov_add_settings_input(
             add_row,
@@ -1607,21 +1608,6 @@ fn build_zan_settings_extra_general(
                 (store.invoke)("createProfile", json_obj_str("name", trimmed))
               }
             },
-          )
-          let _ = shell_ui::shell_settings_secondary(
-            add_row,
-            fn() { "Add Profile" },
-            fn() {
-              let trimmed = store.new_profile_field.text().trim()
-              if trimmed == "" {
-                store.status_notice.set("Enter a profile name")
-                store.new_profile_field.focus()
-              } else {
-                store.status_notice.set("")
-                (store.invoke)("createProfile", json_obj_str("name", trimmed))
-              }
-            },
-            text_by=fn() { "Add" },
           )
         })
       })
@@ -1778,23 +1764,6 @@ fn build_zan_settings_extra_general(
             }
           },
         )
-        let _ = shell_ui::shell_settings_secondary(
-          add_row,
-          fn() { "Add Space" },
-          fn() {
-            let trimmed = store.new_space_field.text().trim()
-            if trimmed == "" {
-              store.status_notice.set("Enter a space name")
-              store.new_space_field.focus()
-            } else {
-              store.status_notice.set("")
-              let pid = store.active_profile_id.untracked()
-              let eff_pid = if pid != "" { pid } else { "Default" }
-              (store.invoke)("createSpace", json_obj_str2("name", trimmed, "profileId", eff_pid))
-            }
-          },
-          text_by=fn() { "Add" },
-        )
       })
     },
   )
@@ -1867,12 +1836,6 @@ fn build_zan_settings_extra_general(
           "New Folder Name",
           fn(v : String) -> Unit { zan_submit_new_folder(store, v) },
         )
-        let _ = shell_ui::shell_settings_secondary(
-          add_row,
-          fn() { "Add Folder" },
-          fn() { zan_submit_new_folder(store, store.new_folder_field.text()) },
-          text_by=fn() { "Add" },
-        )
       })
     },
   )
@@ -1929,19 +1892,18 @@ fn build_zan_settings_extra_general(
         },
         at_once=true,
       )
-      shell_ui::shell_settings_add_bar(g, fn(add_row : view::View) -> Unit {
-        // (as the other cards' add bars: what is added on the left, the button on the right)
-        let _ = add_row.box(fn(lbl : view::View) -> Unit {
-          let _ = lbl.grow(view::Live::Is(1.0)).basis(view::Live::Is(Some(0.0))).min_width(view::Live::Is(Some(0.0))).padding(view::Live::Is((10.0, 0.0, 0.0, 0.0)))
-          let _ = <ui::Text in={lbl} size={13.0} lines={1} color_by=>{lg::surface_in(lbl).ink_secondary} text="The current tab" />
-        })
-        let _ = shell_ui::shell_settings_secondary(
-          add_row,
-          fn() { "Favorite Current Tab" },
-          fn() { (store.invoke)("addFavorite", "{}") },
-          text_by=fn() { "Add" },
-        )
-      })
+      // (no name to type here: the bar is pressed whole; nothing to add while the tab is no web page, is a Favorite
+      // already, or the profile holds as many as it can)
+      shell_ui::shell_settings_add_press_bar(
+        g,
+        "Favorite Current Tab",
+        "The current tab",
+        fn() { (store.invoke)("addFavorite", "{}") },
+        disabled=fn() {
+          zan_site_of(store.active_url.get()) is None || zan_active_favorite_id(store) != "" ||
+          store.favorite_ids.get().length() >= 12
+        },
+      )
     },
   )
 

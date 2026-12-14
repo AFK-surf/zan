@@ -501,7 +501,7 @@ test "Stage 3A parity: folders, favorites star/remove, mute, archive drawer rest
     debug_assert(ov_calls.contains("showProfileInWindow:{\"id\":\"Profile 1\"}"), "Settings switches Profile")
     ov_store.new_profile_field.set("QA Profile")
     ov_store.track_invoke(1L, "createProfile")
-    tov.click(view::Role::Button, label="Add Profile")
+    settings_field_enter(tov, "New Profile Name")
     debug_assert(ov_calls.contains("createProfile:{\"name\":\"QA Profile\"}"), "Settings creates Profile")
     // Input stays preserved until host replies ok=true; error keeps input and sets visible status_notice!
     debug_assert(ov_store.new_profile_field.text() == "QA Profile", "new_profile_field preserved until host reply")
@@ -592,7 +592,7 @@ test "Stage 3A R2 probes: same-profile Space/Folder scoping, 240x480 8-favorites
     )
     t_sp.draw()
     sp_store.new_space_field.set("Design")
-    tap_ax_btn(t_sp, "Add Space")
+    settings_field_enter(t_sp, "New Space Name")
     debug_assert(
       sp_calls.contains("createSpace:{\"name\":\"Design\",\"profileId\":\"Default\"}"),
       "Settings creates Space even from empty state",
@@ -1174,7 +1174,7 @@ test "PR #63 R2 gates: live search re-filtering, Folder/Favorite CRUD, StopLoadi
     // Settings Folders & Favorites CRUD (all 4 RPCs)
     calls.clear()
     store.new_folder_field.set("Reading")
-    t.act(view::Role::Button, view::Action::Activate, label="Add Folder")
+    settings_field_enter(t, "New Folder Name")
     debug_assert(calls.contains("createFolder:{\"name\":\"Reading\",\"spaceId\":\"sp-a\"}"), "Settings dispatches createFolder")
     t.act(view::Role::Button, view::Action::Activate, label="Add Active Tab to Folder Research")
     debug_assert(calls.contains("moveTabToFolder:{\"id\":102,\"folderId\":\"fld-1\",\"spaceId\":\"sp-a\"}"), "Settings dispatches moveTabToFolder")
@@ -1793,7 +1793,7 @@ test "Computer Use rubric R1-R6: 240pt sidebar New Folder 2-row bounds, Esc dism
     debug_assert(sb_store.context_menu_kind.get() != "folder", "Escape dismisses folder menu")
     tsb.dispose()
 
-    // 3. Settings empty-input feedback for Add Profile, Add Space, and Add Folder (0 RPCs + clear status_notice).
+    // 3. Settings empty-input feedback for Enter in New Profile / Space / Folder Name (0 RPCs + clear status_notice).
     let ov_calls : Array[String] = []
     let ov_store = SidebarStore::new(99, fn(m, p) { ov_calls.push("\{m}:\{p}") }, fn(_, _, _, _) { () })
     ov_store.apply_snapshot(parse_snapshot_json(
@@ -1806,20 +1806,20 @@ test "Computer Use rubric R1-R6: 240pt sidebar New Folder 2-row bounds, Esc dism
       theme=lg::ui_theme,
     )
     tov.draw()
-    tov.act(view::Role::Button, view::Action::Activate, label="Add Profile")
+    settings_field_enter(tov, "New Profile Name")
     debug_assert(ov_calls.length() == 0 && ov_store.status_notice.get() == "Enter a profile name", "empty Add Profile sets notice")
-    tov.act(view::Role::Button, view::Action::Activate, label="Add Space")
+    settings_field_enter(tov, "New Space Name")
     debug_assert(ov_calls.length() == 0 && ov_store.status_notice.get() == "Enter a space name", "empty Add Space sets notice")
-    tov.act(view::Role::Button, view::Action::Activate, label="Add Folder")
+    settings_field_enter(tov, "New Folder Name")
     debug_assert(ov_calls.length() == 0 && ov_store.status_notice.get() == "Enter a folder name", "empty Add Folder sets notice")
 
-    // 4. OTR/Guest Settings Profiles card shows read-only row (non-empty card, no Add Profile button).
+    // 4. OTR/Guest Settings Profiles card shows read-only row (non-empty card, no New Profile Name field).
     ov_store.apply_snapshot(parse_snapshot_json(
       "{\"activeProfileId\":\"Default\",\"activeSpaceId\":\"sp-a\",\"activeTabId\":10,\"isOffTheRecord\":true,\"overlay\":{\"open\":true,\"seq\":2,\"intent\":\"settings\",\"scope\":\"all\",\"initialQuery\":\"\"},\"profiles\":[{\"id\":\"Default\",\"name\":\"Guest\",\"active\":true}],\"spaces\":[{\"id\":\"sp-a\",\"name\":\"Work\",\"profileId\":\"Default\"}],\"tabs\":[{\"id\":10,\"title\":\"Docs\",\"url\":\"https://docs.example.com\"}]}",
     ))
     tov.draw()
     debug_assert(tov.find("Guest / Incognito window") is Some(_), "OTR Settings Profiles card renders read-only row")
-    debug_assert(tov.query(view::Role::Button, label="Add Profile") is None, "OTR Settings hides Add Profile")
+    debug_assert(tov.query(view::Role::TextField, label="New Profile Name") is None, "OTR Settings hides adding a Profile")
     tov.dispose()
   })
 }
@@ -1861,13 +1861,13 @@ test "PR #82 R1 Astra probes: CJK IME Escape preserves draft, scrolled Settings 
     let tsc = ui::Tester::tree(fn(root : view::View) -> Unit { build_overlay_view(root, sc_store) }, w=900.0, h=700.0, theme=lg::ui_theme)
     tsc.run_for(300.0)
     for _ in 0..<12 {
-      if tsc.get(view::Role::Button, label="Add Folder").rect.1 <= 570.0 {
+      if tsc.get(view::Role::TextField, label="New Folder Name").rect.1 <= 570.0 {
         break
       }
       tsc.wheel(600.0, 500.0, 75.0)
       tsc.run_for(160.0)
     }
-    tsc.click(view::Role::Button, label="Add Folder")
+    settings_field_enter(tsc, "New Folder Name")
     tsc.run_for(150.0)
     debug_assert(sc_calls.length() == 0 && sc_store.new_folder_field.focused(), "empty Create Folder focuses field with 0 RPCs")
     let hdr = tsc.get(view::Role::Button, label="Close Settings").rect

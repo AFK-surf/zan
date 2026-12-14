@@ -51,6 +51,13 @@ def records(profile):
     return json.loads(raw).get("favorites", []) if raw is not None else None
 
 
+def enabled(control):
+    if sys.platform == "win32":
+        return control.is_enabled()
+    from mac import attr
+    return bool(attr(control, "AXEnabled"))
+
+
 def press(browser, label):
     control = browser.control(label)
     if sys.platform == "win32":
@@ -65,6 +72,8 @@ def save(browser, until, url):
     url = pages(browser)[target]
     browser.settings()
     browser.fill("Filter Settings", "Favorites")
+    # The row takes a press only while the active tab is a web page not yet a Favorite.
+    until("Favorite Current Tab enabled", lambda: enabled(browser.control("Favorite Current Tab")), browser.proc)
     press(browser, "Favorite Current Tab")
     def saved():
         entries = records(browser.profile)

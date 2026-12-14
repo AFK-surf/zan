@@ -118,6 +118,25 @@ class Browser:
             else:
                 self.desktop.click(control)
 
+    def submit(self, label, *, witness=None):
+        """Give up what a name field holds by Enter (Settings has no Add button beside a name)."""
+        control = self.control(label)
+        TRACE.finish()
+        scope = nullcontext()
+        if witness and TRACE.enabled:
+            case, state = witness
+            role = TRACE.role(case, state, label, "enter")
+            if sys.platform == "win32":
+                if control.element_info.control_type != "Edit" or control.element_info.name != label:
+                    raise AssertionError(f"Unexpected native field for {label}")
+            else:
+                from mac import attr
+                if attr(control, "AXRole") != "AXTextField" or label not in (attr(control, "AXTitle"), attr(control, "AXDescription")):
+                    raise AssertionError(f"Unexpected native field for {label}")
+            scope = TRACE.input(self, case, state, role, label, until, action="enter")
+        with scope:
+            self.desktop.enter(control)
+
     def fill(self, label, value):
         TRACE.finish()
         self.desktop.fill(self.control(label), value)
@@ -170,7 +189,7 @@ def case_folders(browser):
     browser.fill("Filter Settings", "Folders")
     for name in FOLDER_NAMES:
         browser.fill("New Folder Name", name)
-        browser.click("Add Folder")
+        browser.submit("New Folder Name")
         browser.control("Delete Folder " + name)
     retained = saved_folder_ids(browser)
     if len(set(retained.values())) != 2:
@@ -240,7 +259,7 @@ def case_delete_folder(browser, retained):
 
 def case_create(browser):
     browser.fill("New Profile Name", NAME)
-    browser.click("Add Profile", witness=("case_create", "settings-create"))
+    browser.submit("New Profile Name", witness=("case_create", "settings-create"))
     browser.control("Rename Profile " + NAME)
     profile_id = browser.profile_id(NAME)
     browser.check("create")
@@ -356,17 +375,14 @@ def stored_spaces(browser):
 def case_create_spaces(browser):
     browser.fill("Filter Settings", "Spaces")
     new_spaces = {}
-    for name, submit in (("MorningSpace", "button"), ("AfternoonSpace", "return")):
+    for name in ("MorningSpace", "AfternoonSpace"):
         browser.fill("New Space Name", name)
-        if submit == "button":
-            browser.click("Add Space")
-        else:
-            browser.desktop.enter(browser.control("New Space Name"))
+        browser.submit("New Space Name")
         space_id = until("saved space " + name, lambda: next(
             (key for key, item in stored_spaces(browser).items()
              if item["name"] == name and item["profileId"] == "Default"), None), browser.proc)
         new_spaces[name] = space_id
-        browser.check("create space via " + submit)
+        browser.check("create space " + name)
     for name in new_spaces:
         browser.control("Delete Space " + name)
     if len(set(new_spaces.values())) != 2:

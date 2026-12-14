@@ -111,7 +111,7 @@ fn inventory_actions(world : World) -> Unit {
     let initial = inventory_mount(state, calls)
     let nodes = inventory_activatable(initial.semantics())
     if state == "settings-create" {
-      let add = initial.get(view::Role::Button, label="Add Profile")
+      let add = initial.get(view::Role::Button, label="Close Settings")
       let disabled = ui::SemNode::{ ..add, disabled: true, id: -1 }
       let empty = ui::SemNode::{ ..add, label: "", id: -2 }
       let fixture = [disabled, empty, add]
@@ -119,6 +119,12 @@ fn inventory_actions(world : World) -> Unit {
       let blank = inventory_matches(fixture, add.role, "")
       debug_assert(exact.length() == 1 && exact[0].id == add.id, "skip disabled namesake before enabled action")
       debug_assert(blank.length() == 1 && blank[0].id == empty.id, "empty name must not match every action")
+      // (a name is given up by Enter in its field: no Add button beside it)
+      initial.act(view::Role::TextField, view::Action::Focus, label="New Profile Name")
+      initial.key(ui::key_enter)
+      initial.draw()
+      debug_assert(calls.join(",") == "createProfile", "Enter in New Profile Name creates the profile")
+      lines.push("ZAN_ENTRY\tsettings-create\tTextField/New Profile Name\t0\tenter\t" + calls.join(","))
     }
     if state == "virtual-top" {
       let src = initial.get(view::Role::Button, label="Row 2").rect
