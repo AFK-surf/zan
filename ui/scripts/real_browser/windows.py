@@ -1,19 +1,87 @@
 """Windows input via the native mbui window's UIA controls, as in the pixel smoke."""
-from ctypes import c_void_p, windll
+from ctypes import Structure, Union, c_int32, c_uint32, c_uint64, c_void_p, sizeof, windll
 from _ctypes import COMError
 import time
 
 windll.user32.SetProcessDpiAwarenessContext(c_void_p(-4))
 
-from pywinauto import Desktop, keyboard, mouse
+# Attribute imports from the package keep the mock-host tests' single stubbed pywinauto module working.
+from pywinauto import Desktop, ElementNotFoundError, controls, keyboard, mouse, uia_element_info
 import win32gui
 import win32process
+
+UIAWrapper = controls.uiawrapper.UIAWrapper
+UIAElementInfo = uia_element_info.UIAElementInfo
+SM_SWAPBUTTON, SM_CXDOUBLECLK, SM_CYDOUBLECLK = 23, 36, 37
+INPUT_MOUSE = 0
+# (down, up) MOUSEEVENTF_* flags per physical button.
+MOUSE_FLAGS = {"left": (0x0002, 0x0004), "right": (0x0008, 0x0010), "middle": (0x0020, 0x0040)}
+# UIA_E_ELEMENTNOTAVAILABLE and E_INVALIDARG: the window closed between EnumWindows and wrapping.
+CLOSED_WINDOW_HRESULTS = (-2147220991, -2147024809)
+
+
+# Win64 ABI layouts (winuser.h): MOUSEINPUT is 32 bytes, INPUT is 40.
+class MOUSEINPUT(Structure):
+    _fields_ = [("dx", c_int32), ("dy", c_int32), ("mouseData", c_uint32),
+                ("dwFlags", c_uint32), ("time", c_uint32), ("dwExtraInfo", c_uint64)]
+
+
+class _INPUTUNION(Union):
+    _fields_ = [("mi", MOUSEINPUT)]
+
+
+class INPUT(Structure):
+    _fields_ = [("type", c_uint32), ("u", _INPUTUNION)]
+
+
+def mouse_inputs(flags):
+    return (INPUT * len(flags))(*(INPUT(INPUT_MOUSE, _INPUTUNION(mi=MOUSEINPUT(dwFlags=f))) for f in flags))
+
+
+def send_click(user32, point, button, last, clock=time.monotonic, sleep=time.sleep):
+    """Click at a screen point; return the new last-click record (time, button, x, y).
+
+    pywinauto's click_input waits out the double-click time after ANY input (a
+    key press included) and sleeps 90 ms after every click. Only a click on the
+    same button inside the double-click rectangle and time of the previous one
+    can turn into a double click, so wait out just that remainder.
+    """
+    x, y = point
+    if last is not None:
+        then, last_button, last_x, last_y = last
+        window = user32.GetDoubleClickTime() / 1000.0
+        elapsed = clock() - then
+        if (last_button == button and elapsed < window
+                and abs(x - last_x) <= user32.GetSystemMetrics(SM_CXDOUBLECLK)
+                and abs(y - last_y) <= user32.GetSystemMetrics(SM_CYDOUBLECLK)):
+            sleep(window - elapsed)
+    physical = button
+    if button in ("left", "right") and user32.GetSystemMetrics(SM_SWAPBUTTON):
+        physical = "right" if button == "left" else "left"
+    if not user32.SetCursorPos(x, y):
+        raise RuntimeError("SetCursorPos failed")
+    if user32.SendInput(2, mouse_inputs(MOUSE_FLAGS[physical]), sizeof(INPUT)) != 2:
+        raise RuntimeError("SendInput did not inject the click")
+    return clock(), button, x, y
+
+
+def _wrap_hwnd(h):
+    try:
+        return UIAWrapper(UIAElementInfo(h))
+    except ElementNotFoundError:
+        return None
+    except COMError as error:
+        if error.hresult not in CLOSED_WINDOW_HRESULTS:
+            raise
+        return None
 
 
 class DesktopInput:
     def __init__(self, pid):
         self.pid = pid
         self.desktop = Desktop(backend="uia")
+        self._user32 = windll.user32
+        self._last_click = None
 
     def roots(self):
         handles = []
@@ -30,7 +98,7 @@ class DesktopInput:
                 collect(hwnd, None)
                 win32gui.EnumChildWindows(hwnd, collect, None)
         win32gui.EnumWindows(top, None)
-        return [self.desktop.window(handle=h).wrapper_object() for h in handles]
+        return [root for root in map(_wrap_hwnd, handles) if root is not None]
 
     def foreground_roots(self, window):
         return [root for root in self.roots()
@@ -116,8 +184,7 @@ class DesktopInput:
         mouse.move(coords=self.center(el))
 
     def click(self, el, button="left"):
-        self.center(el)
-        el.click_input(button=button)
+        self._last_click = send_click(self._user32, self.center(el), button, self._last_click)
 
     pointer_click = click
 
@@ -143,9 +210,16 @@ class DesktopInput:
     right_click = context_menu
 
     def native_address_visible(self):
-        windows = self.desktop.windows(process=self.pid, class_name="Chrome_WidgetWin_1",
-                                       visible_only=True)
-        for window in windows:
+        handles = []
+
+        def collect(hwnd, _):
+            if (win32gui.IsWindowVisible(hwnd)
+                    and win32process.GetWindowThreadProcessId(hwnd)[1] == self.pid
+                    and win32gui.GetClassName(hwnd) == "Chrome_WidgetWin_1"):
+                handles.append(hwnd)
+
+        win32gui.EnumWindows(collect, None)
+        for window in filter(None, map(_wrap_hwnd, handles)):
             for field in window.descendants(title="Address and search bar", control_type="Edit"):
                 bounds = field.rectangle()
                 if bounds.width() <= 0 or bounds.height() <= 0:
@@ -185,7 +259,9 @@ class DesktopInput:
 
     def shortcut(self, combo):
         self.require_focus()
-        keyboard.send_keys(combo, vk_packet=False)
+        # pywinauto defaults to 50 ms per key (62.5 ms on a 15.6 ms tick) and a
+        # NumLock round trip; SendInput already delivers keys in order.
+        keyboard.send_keys(combo, pause=0, turn_off_numlock=False, vk_packet=False)
 
     def window_titles(self):
         titles = []
@@ -210,7 +286,7 @@ class DesktopInput:
         self.require_focus()
         # Text input must preserve case. The virtual-key path maps a and A to
         # the same VK without pressing Shift. Keep shortcuts on virtual keys.
-        keyboard.send_keys(value, vk_packet=True, with_spaces=True)
+        keyboard.send_keys(value, pause=0, turn_off_numlock=False, vk_packet=True, with_spaces=True)
 
     @staticmethod
     def field_value(el):
