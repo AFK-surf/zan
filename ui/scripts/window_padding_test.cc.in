@@ -13,6 +13,7 @@ struct Rect {
   int y() const { return t; }
   int width() const { return w; }
   int bottom() const { return t + h; }
+  int right() const { return l + w; }
   bool operator==(const Rect&) const = default;
 };
 }
@@ -23,8 +24,9 @@ struct View {
   gfx::Rect rect;
   View* owner = nullptr;
   Widget* widget = nullptr;
-  bool zan_shell = false, hover = true, rtl = false;
+  bool zan_shell = false, hover = true, rtl = false, on_right = false;
   View* parent() const { return owner; }
+  bool ZanSidebarOnRight() const { return on_right; }
   View* GetViewByID(int) { return zan_shell ? this : nullptr; }
   Widget* GetWidget() const { return widget; }
   bool is_expanded_on_hover() const { return hover; }
@@ -176,6 +178,28 @@ int main(int argc, char** argv) {
     assert(origin+region.l+card.x == width-326);
     assert(2+region.t+card.y == (bars == 0 ? inset : (bars == 1 ? 40 : 64)-inset));
     assert(2+region.t+card.y+card.h == 810-inset);
+    ++count;
+  }
+  // Zan's right icon rail: the region hugs the window's trailing edge and the
+  // card, mirrored inside it, slides in from there with the same padding.
+  for (bool rtl : {false,true}) for (int origin : {0,7}) for (bool fs : {false,true})
+  for (int width : {30,60,330}) {
+    Harness h;
+    h.widget.root.rect = {0,0,1000,810};
+    h.widget.fullscreen = fs;
+    h.browser = {{origin,2,1000-2*origin,808},nullptr,&h.widget,false,true,rtl};
+    h.region = {{0,5,width,790},&h.browser,&h.widget,true,true,false,true};
+    h.layout.children[&h.region] = {h.region.rect};
+    h.Apply(gfx::Rect{0,0,1000,38});
+    const auto region = h.layout.children[&h.region].bounds;
+    assert(origin+region.l+region.w == 1000);
+    const int inset = zan::FlyoutWindowInset(fs,false);
+    const auto card = zan::ComputeSidebarShellLayout(width,region.h,0,5,320,6,
+        false,true,false,false,12,12,inset,/*on_right=*/true);
+    assert(card.visible && card.w == 321 && card.x == 5);
+    assert(origin+region.l+card.x == 1000-width+5);
+    assert(1000-(origin+region.l+card.x+card.w) == width-326);
+    (void)inset;
     ++count;
   }
   const int dom = zan::FlyoutWindowInset(true,true);

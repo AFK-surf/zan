@@ -455,8 +455,11 @@ void ZanShellView::UpdateFlyoutShadowClip(ShadowFrameView* shadow) const {
       const int inset = GetFlyoutWindowInset();
       const gfx::Rect card = shadow->layer()->bounds();
       clip = decoration->bounds();
-      const int left = base::i18n::IsRTL() ? clip.x() : card.x() - inset;
-      const int right = base::i18n::IsRTL() ? card.right() + inset : clip.right();
+      // (the page side is the left one when the sidebar is at the right)
+      const bool at_right = SidebarAtPhysicalRight(
+          base::i18n::IsRTL(), SidebarSideForBrowser(browser_));
+      const int left = at_right ? clip.x() : card.x() - inset;
+      const int right = at_right ? card.right() + inset : clip.right();
       clip.Intersect(gfx::Rect(left, card.y() - inset, right - left,
                                card.height() + 2 * inset));
       clip.Offset(-decoration->bounds().OffsetFromOrigin());

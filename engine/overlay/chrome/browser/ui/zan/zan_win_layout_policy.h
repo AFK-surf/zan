@@ -353,7 +353,9 @@ inline TrailingCornerRadiiDip SelectTrailingCornerRadiiDip(double upper_left,
 // VerticalTabStripRegionView. During collapse/expand or hover-flyout
 // animations, keeps the surface at its full target width and slides it off the
 // leading edge (`x <= 0`) rather than squishing UI or hard-popping at < 80 DIP,
-// hiding only once the region reaches 0 DIP.
+// hiding only once the region reaches 0 DIP. A sidebar on the trailing edge
+// (`on_right`, Zan's right icon rail) is the mirror image: its handle on the
+// leading side, the card sliding in from the trailing window edge.
 struct SidebarShellLayout {
   bool visible = false;
   int x = 0;
@@ -377,7 +379,8 @@ inline SidebarShellLayout ComputeSidebarShellLayout(
     bool is_docking_flyout,
     int flyout_top_radius_dip,
     int flyout_bottom_radius_dip,
-    int window_inset = kFlyoutWindowInsetDip) {
+    int window_inset = kFlyoutWindowInsetDip,
+    bool on_right = false) {
   const int safe_top = top_y_dip > 0 ? top_y_dip : 0;
   const int shell_h = region_height_dip - safe_top;
   if (is_member || region_width_dip <= 0 || shell_h <= 0 ||
@@ -390,7 +393,7 @@ inline SidebarShellLayout ComputeSidebarShellLayout(
     return {};
   }
   if (!is_flying_out && !is_animating_size) {
-    return {true, 0, safe_top, avail_w, shell_h};
+    return {true, on_right ? safe_resize_w : 0, safe_top, avail_w, shell_h};
   }
 
   // The row has six more DIPs of padding only while the native card is drawn.
@@ -417,7 +420,10 @@ inline SidebarShellLayout ComputeSidebarShellLayout(
   }
   const auto radii = FlyoutCardRadii(is_flying_out, flyout_top_radius_dip,
                                      flyout_bottom_radius_dip);
-  return SidebarShellLayout{true, slide_x, final_y, full_w, final_h, radii.top,
+  // Mirrored inside the region: what overhangs it does so past the window's
+  // trailing edge.
+  const int x = on_right ? region_width_dip - slide_x - full_w : slide_x;
+  return SidebarShellLayout{true, x, final_y, full_w, final_h, radii.top,
                             radii.bottom};
 }
 

@@ -288,16 +288,16 @@ test "Icon Rail: reduced motion switches styles with no motion left running" {
   })
 }
 
-test "Settings: Sidebar Style switches between Arc and Icon Rail" {
+test "Settings: Sidebar Style switches between Expanded and Collapsed" {
   with_zan_test_globals(fn() {
     let calls : Array[String] = []
     let (t, store) = rows_open(4305, "all", calls=calls)
     debug_assert(store.sidebar_mode.get() == SIDEBAR_MODE_ARC, "Arc by default")
     calls.clear()
-    t.click(view::Role::Button, label="Sidebar Style: Icon Rail")
+    t.click(view::Role::Button, label="Sidebar Style: Collapsed")
     debug_assert(calls.contains("setSidebarMode:{\"mode\":\"icon_rail\"}"), "Icon Rail is asked for: \{calls.join(" | ")}")
     calls.clear()
-    t.click(view::Role::Button, label="Sidebar Style: Arc")
+    t.click(view::Role::Button, label="Sidebar Style: Expanded")
     debug_assert(calls.contains("setSidebarMode:{\"mode\":\"arc\"}"), "Arc is asked for: \{calls.join(" | ")}")
     t.dispose()
   })

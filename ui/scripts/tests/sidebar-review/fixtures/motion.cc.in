@@ -795,6 +795,8 @@ class VerticalTabStripRegionView {
   gfx::Rect bounds() const { return gfx::Rect{0, 0, region_w, 800}; }
   gfx::Size GetMinimumSize() const { return gfx::Size{0, 0}; }
   int uncollapsed_width() const { return docked_w; }
+  int ZanDockedHandleWidth() const { return resize_area_width_; }
+  bool ZanSidebarOnRight() const { return false; }
   ZanFlyoutCurveState* GetProperty(int) { return curve.get(); }
   ZanFlyoutCurveState* SetProperty(int, std::unique_ptr<ZanFlyoutCurveState> v) {
     curve = std::move(v);
@@ -873,6 +875,8 @@ struct ParentLayout {
       int zan_expanded_width;
     } horizontal_layout{v.vertical_tab_strip_region_view->DockedWidth(),
         std::min(v.vertical_tab_strip_region_view->window_cap, v.vertical_tab_strip_region_view->docked_w)};
+    bool zan_on_right = false;
+    (void)zan_on_right;
 PARENT_WIDTH
     return vertical_tab_strip_width;
   }

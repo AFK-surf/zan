@@ -46,6 +46,38 @@ int main() {
   static_assert(SidebarResizable(SidebarMode::kArc));
   static_assert(!SidebarResizable(SidebarMode::kIconRail));
 
+  // Side: left unless the pref says right; unknown values are left.
+  static_assert(IsSidebarSideName("left"));
+  static_assert(IsSidebarSideName("right"));
+  static_assert(!IsSidebarSideName(""));
+  static_assert(!IsSidebarSideName("Right"));
+  static_assert(!IsSidebarSideName("trailing"));
+  static_assert(ParseSidebarSide("right") == SidebarSide::kRight);
+  static_assert(ParseSidebarSide("left") == SidebarSide::kLeft);
+  static_assert(ParseSidebarSide("") == SidebarSide::kLeft);
+  static_assert(ParseSidebarSide("end") == SidebarSide::kLeft);
+  static_assert(SidebarSideName(SidebarSide::kLeft) == "left");
+  static_assert(SidebarSideName(SidebarSide::kRight) == "right");
+
+  // Only the rail moves; the Arc sidebar is always on the left, and the
+  // choice comes back with the rail.
+  static_assert(EffectiveSidebarSide(SidebarMode::kIconRail,
+                                     SidebarSide::kRight) == SidebarSide::kRight);
+  static_assert(EffectiveSidebarSide(SidebarMode::kIconRail,
+                                     SidebarSide::kLeft) == SidebarSide::kLeft);
+  static_assert(EffectiveSidebarSide(SidebarMode::kArc, SidebarSide::kRight) ==
+                SidebarSide::kLeft);
+  static_assert(EffectiveSidebarSide(ParseSidebarMode("bogus"),
+                                     ParseSidebarSide("right")) ==
+                SidebarSide::kLeft);
+
+  // The physical edge: LTR right rail and RTL left sidebar are both at the
+  // right; the two flips cancel.
+  static_assert(SidebarAtPhysicalRight(false, SidebarSide::kRight));
+  static_assert(SidebarAtPhysicalRight(true, SidebarSide::kLeft));
+  static_assert(!SidebarAtPhysicalRight(false, SidebarSide::kLeft));
+  static_assert(!SidebarAtPhysicalRight(true, SidebarSide::kRight));
+
   std::puts("SIDEBAR_MODE_POLICY_OK");
   return 0;
 }

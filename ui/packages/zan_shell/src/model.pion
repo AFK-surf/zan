@@ -268,6 +268,9 @@ pub struct SidebarSnapshot {
   ///| The sidebar's style (`zan.sidebar_mode`): `"arc"` (the wide sidebar, and what an older host that says nothing
   ///| means) or `"icon_rail"` (Zen's collapsed rail of icons).
   pub sidebar_mode : String
+  ///| The side chosen for the Icon Rail (`zan.sidebar_side`): `"left"` (and what an older host that says nothing
+  ///| means) or `"right"`; kept while the Arc sidebar shows, which is always on the left.
+  pub sidebar_side : String
   pub top_inset : Int
   pub leading_inset : Int
   pub overlay : OverlayState
@@ -317,6 +320,7 @@ pub fn SidebarSnapshot::empty() -> SidebarSnapshot {
     sidebar_width: 240,
     sidebar_presentation: "",
     sidebar_mode: SIDEBAR_MODE_ARC,
+    sidebar_side: SIDEBAR_SIDE_LEFT,
     top_inset: 0,
     leading_inset: 0,
     overlay: OverlayState::closed(),
@@ -1356,6 +1360,7 @@ pub fn parse_snapshot_packet(raw : String) -> SnapshotPacket {
   let mut sidebar_presentation = ""
   let mut sidebar_width = 240
   let mut sidebar_mode = SIDEBAR_MODE_ARC
+  let mut sidebar_side = SIDEBAR_SIDE_LEFT
   let mut top_inset = 0
   let mut leading_inset = 0
   let mut overlay = OverlayState::closed()
@@ -1410,6 +1415,7 @@ pub fn parse_snapshot_packet(raw : String) -> SnapshotPacket {
     else if sj_key_eq(j, "sidebarPresentation") { sidebar_presentation = sj_read_str(j, "") }
     else if sj_key_eq(j, "sidebarWidth") { sidebar_width = sj_read_int(j, 240) }
     else if sj_key_eq(j, "sidebarMode") { sidebar_mode = sidebar_mode_of(sj_read_str(j, "")) }
+    else if sj_key_eq(j, "sidebarSide") { sidebar_side = sidebar_side_of(sj_read_str(j, "")) }
     else if sj_key_eq(j, "topInset") { top_inset = sj_read_int(j, 0) }
     else if sj_key_eq(j, "leadingInset") { leading_inset = sj_read_int(j, 0) }
     else if sj_key_eq(j, "overlay") {
@@ -1477,7 +1483,7 @@ pub fn parse_snapshot_packet(raw : String) -> SnapshotPacket {
     active_site_permissions, active_pwa_state, active_pwa_name, can_go_back, can_go_forward,
     boosts, boosts_known, boost_zap_active, edge_rail,
     active_boost_host: match active_boost_host { Some(h) => h; None => boost_host_of_url(active_url) },
-    top_toolbar_visible, sidebar_expand_on_hover, split_active, sidebar_width, sidebar_presentation, sidebar_mode,
+    top_toolbar_visible, sidebar_expand_on_hover, split_active, sidebar_width, sidebar_presentation, sidebar_mode, sidebar_side,
     top_toolbar_preferred_visible: top_toolbar_preferred_visible.unwrap_or(top_toolbar_visible), top_toolbar_requires_own_window,
     top_inset, leading_inset, overlay, omnibox_seq, omnibox_query, omnibox_matches,
     extensions, update_status, downloads, profiles, spaces, favorites, folders,
@@ -1766,6 +1772,7 @@ pub struct SidebarStore {
   pub rename_profile_id : signals::Signal[String]
   pub sidebar_width : signals::Signal[Int]
   pub sidebar_mode : signals::Signal[String]
+  pub sidebar_side : signals::Signal[String]
   sidebar_pinned : signals::Signal[Bool]
   pub overlay_open : signals::Signal[Bool]
   pub overlay_seq : signals::Signal[Int]
@@ -1853,6 +1860,20 @@ pub fn sidebar_mode_of(name : String) -> String {
   if name == SIDEBAR_MODE_ICON_RAIL { SIDEBAR_MODE_ICON_RAIL } else { SIDEBAR_MODE_ARC }
 }
 
+///| The two window edges a snapshot's `sidebarSide` names for the Icon Rail (`zan_sidebar_mode_policy.h`).
+pub let SIDEBAR_SIDE_LEFT : String = "left"
+pub let SIDEBAR_SIDE_RIGHT : String = "right"
+
+///| A `sidebarSide` as the host lays it out: anything but right is the left default.
+pub fn sidebar_side_of(name : String) -> String {
+  if name == SIDEBAR_SIDE_RIGHT { SIDEBAR_SIDE_RIGHT } else { SIDEBAR_SIDE_LEFT }
+}
+
+///| Whether the sidebar is on the window's right now: only the Icon Rail moves there (`EffectiveSidebarSide`).
+pub fn SidebarStore::sidebar_on_right(self : SidebarStore) -> Bool {
+  self.sidebar_mode.get() == SIDEBAR_MODE_ICON_RAIL && self.sidebar_side.get() == SIDEBAR_SIDE_RIGHT
+}
+
 pub fn SidebarStore::new(
   surface_id : Int,
   invoke : (String, String) -> Unit,
@@ -1928,6 +1949,7 @@ pub fn SidebarStore::new(
     rename_profile_id: signals::signal(""),
     sidebar_width: signals::signal(240),
     sidebar_mode: signals::signal(SIDEBAR_MODE_ARC),
+    sidebar_side: signals::signal(SIDEBAR_SIDE_LEFT),
     sidebar_pinned: signals::signal(true),
     overlay_open: signals::signal(false),
     overlay_seq: signals::signal(0),
@@ -3222,6 +3244,7 @@ fn SidebarStore::apply_snapshot_inner(self : SidebarStore, snap : SidebarSnapsho
     _ => if snap.sidebar_width >= 0 { self.sidebar_pinned.set(snap.sidebar_width > 0) }
   }
   self.sidebar_mode.set(snap.sidebar_mode)
+  self.sidebar_side.set(snap.sidebar_side)
   // (the rail's one width too: it is narrower than any width the Arc sidebar takes)
   if snap.sidebar_width == 0 || snap.sidebar_width >= 160 || (snap.sidebar_mode == SIDEBAR_MODE_ICON_RAIL && snap.sidebar_width > 0) {
     self.sidebar_width.set(snap.sidebar_width)

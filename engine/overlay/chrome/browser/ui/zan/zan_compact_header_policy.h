@@ -53,12 +53,16 @@ inline constexpr CompactHeaderRect ComputeCompactHeaderLogicalBounds(
     int bar_height,
     const CompactHeaderRect& sidebar_visual_in_frame,
     bool has_visible_sidebar,
-    bool is_rtl) {
+    bool is_rtl,
+    bool sidebar_on_right = false) {
   if (frame_width <= 0 || bar_height <= 0) {
     return CompactHeaderRect{0, window_top_y, 0, bar_height > 0 ? bar_height : 0};
   }
+  // A rail on the trailing edge sits under the caption buttons: the header
+  // spans the whole window so they stay in its corner when it slides out.
   int leading_inset = 0;
-  if (has_visible_sidebar && !sidebar_visual_in_frame.IsEmpty()) {
+  if (has_visible_sidebar && !sidebar_on_right &&
+      !sidebar_visual_in_frame.IsEmpty()) {
     const int raw_inset = is_rtl
                               ? (frame_width - sidebar_visual_in_frame.x)
                               : sidebar_visual_in_frame.right();

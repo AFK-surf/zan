@@ -12,6 +12,7 @@
 #include "chrome/browser/ui/zan/zan_omnibox_policy.h"
 #include "chrome/browser/ui/zan/zan_toast_policy.h"
 #include "chrome/browser/ui/zan/zan_updater_policy.h"
+#include "chrome/browser/ui/zan/zan_sidebar_mode_policy.h"
 #include "chrome/browser/ui/zan/zan_win_layout_policy.h"
 
 namespace {
@@ -88,6 +89,44 @@ void TestSidebarThreeStateAndOccupiedWidth() {
          mid_collapse.x == 38 - 238 && mid_collapse.x + mid_collapse.w == 38 &&
          mid_collapse.flyout_top_corner_radius_dip == 0 &&
          mid_collapse.flyout_bottom_corner_radius_dip == 0);
+
+  // 3b) Zan's right icon rail mirrors each of these inside its region: the
+  //     handle on the leading side, the card overhanging the trailing edge.
+  const auto docked_right = zan::ComputeSidebarShellLayout(
+      60, 800, 0, 0, 60, 6, false, false, false, false, 12, 6,
+      zan::kFlyoutWindowInsetDip, /*on_right=*/true);
+  assert(docked_right.visible && docked_right.x == 0 && docked_right.w == 60 &&
+         docked_right.h == 800);
+  const auto handle_right = zan::ComputeSidebarShellLayout(
+      320, 800, 32, 5, 320, 6, false, false, false, false, 12, 6,
+      zan::kFlyoutWindowInsetDip, /*on_right=*/true);
+  assert(handle_right.x == 5 && handle_right.w == 315 && handle_right.y == 32);
+  const auto collapse_right = zan::ComputeSidebarShellLayout(
+      40, 800, 0, 2, 240, 6, false, false, true, false, 12, 6,
+      zan::kFlyoutWindowInsetDip, /*on_right=*/true);
+  assert(collapse_right.visible && collapse_right.w == mid_collapse.w &&
+         collapse_right.x == 2 && collapse_right.x + collapse_right.w > 40);
+  for (const int region : {30, 60, 75, 400}) {
+    const auto left = zan::ComputeSidebarShellLayout(
+        region, 800, 0, 5, 60, 6, false, true, true, false, 18, 6);
+    const auto right = zan::ComputeSidebarShellLayout(
+        region, 800, 0, 5, 60, 6, false, true, true, false, 18, 6,
+        zan::kFlyoutWindowInsetDip, /*on_right=*/true);
+    assert(right.visible == left.visible && right.w == left.w &&
+           right.y == left.y && right.h == left.h &&
+           right.flyout_top_corner_radius_dip == left.flyout_top_corner_radius_dip);
+    assert(right.x == region - (left.x + left.w));
+  }
+  // The edge helpers take the right rail as RTL does its sidebar.
+  assert(zan::SidebarAtPhysicalRight(false, zan::SidebarSide::kRight));
+  assert(!zan::SidebarAtPhysicalRight(false, zan::SidebarSide::kLeft));
+  assert(!zan::SidebarAtPhysicalRight(true, zan::SidebarSide::kRight));
+  assert(zan::IsPointInLeadingEdgeTrigger(
+      1279, 400, 1280, 800, false,
+      zan::SidebarAtPhysicalRight(false, zan::SidebarSide::kRight)));
+  assert(!zan::IsPointInLeadingEdgeTrigger(
+      0, 400, 1280, 800, false,
+      zan::SidebarAtPhysicalRight(false, zan::SidebarSide::kRight)));
 
   for (const int user_width : {160, 200, 240, 320, 400}) {
     const int margin = zan::kFlyoutWindowInsetDip;

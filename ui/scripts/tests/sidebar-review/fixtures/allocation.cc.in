@@ -20,7 +20,7 @@ enum class LayoutConstant {kSidePanelInset};
 constexpr double kMaxContentsHeightSidePanelFraction=0.66;
 constexpr int kContentsContainerMinimumWidth=200;
 int GetLayoutConstant(LayoutConstant){return 10;}
-struct Size {int w; int width() const{return w;} Size ContentWithPadding() const{return *this;}};
+struct Size {int w; int width() const{return w;} bool IsEmpty() const{return w<=0;} Size ContentWithPadding() const{return *this;}};
 struct BrowserLayoutParams {Size visual_client_area,leading_exclusion,trailing_exclusion;};
 struct View {
  int pref=0,min=0,user=0;
@@ -29,6 +29,7 @@ struct View {
  Size GetMinimumSize()const{return {min};}
  Size GetPreferredSize()const{return {pref};}
  int uncollapsed_width()const{return user;}
+ bool ZanSidebarOnRight()const{return false;}
  SidePanelType GetCurrentEntryType()const{return SidePanelType::kContent;}
 };
 bool IsParentedToAndVisible(const View* v,const View*){return v&&v->visible;}
@@ -49,6 +50,7 @@ struct BrowserViewTabbedLayoutImpl {
  const Views& views()const{return v;}
  const auto& delegate() const{return *this;}
  bool IsActiveTabSplit()const{return false;}
+ bool IsToolbarVisible()const{return false;}
  auto GetVerticalTabStripCollapsedState()const{return state;}
  int GetMinimumGrabHandlePadding()const{return 40;}
  void IncreasePaddingToMinimum(BrowserLayoutParams& p,int w)const{p.trailing_exclusion.w=std::max(w,p.trailing_exclusion.w);}
