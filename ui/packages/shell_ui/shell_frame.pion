@@ -1329,22 +1329,18 @@ fn tab_drag_drop(dr : TabDrag, model : ShellModel, emit : (ShellIntent) -> Unit,
   }
 }
 
-///| The press and drag of a tab row (or a favorite tile) `v`, whose tab is `id_of()`: the primary mouse button selects
-///| on its way down (Arc's mouse-down select, which is also what lets a drag start from the selected tab); a finger
-///| and the keyboard select on their way up (`v.press()`); moved past the slop it drags. `home` eases a called-off
-///| drag back to its place.
+///| A press is a click only on release. Until then keep the current page as
+///| the potential split partner, including when dragging a split half.
 fn tab_drag_gesture(
   v : view::View,
   dr : TabDrag,
   model : ShellModel,
   emit : (ShellIntent) -> Unit,
   id_of : () -> String,
-  select_on_down : () -> Bool,
   home : (Double, Double) -> Unit,
   lifted~ : () -> Unit = fn() { () },
 ) -> Unit {
   let down_at = view::ref_new((0.0, 0.0))
-  let picked = view::ref_new(false)
   let mouse = fn() -> Bool { ui::pointing() is ui::Pointing::Mouse }
   // (Escape, from this row's keys or the app's key handler: back home, and the let go does nothing)
   let cancel = fn() -> Unit {
@@ -1361,15 +1357,10 @@ fn tab_drag_gesture(
       // (a press while a tab still lands: it is on its place at once)
       dr.landed()
       down_at.v = (d.wx, d.wy)
-      picked.v = false
       dr.cancelled.v = false
-      if mouse() && select_on_down() {
-        picked.v = true
-        let _ = v.press()
-      }
     },
     tap=fn(d : view::Drag) {
-      if !picked.v && v.finger_target(d.wx, d.wy) {
+      if v.finger_target(d.wx, d.wy) {
         let _ = v.press()
       }
     },
@@ -1395,7 +1386,7 @@ fn tab_drag_gesture(
         if dr.id.untracked() == id {
           dr.ended_at.v = v.cause_at()
           tab_drag_drop(dr, model, emit, d.wx, d.wy)
-        } else if !dr.cancelled.v && !picked.v && v.finger_target(d.wx, d.wy) {
+        } else if !dr.cancelled.v && v.finger_target(d.wx, d.wy) {
           // (let go after a long press, never dragged: still a press)
           let _ = v.press()
         }
@@ -2044,7 +2035,6 @@ fn build_tab_row_by(
             model,
             emit,
             fn() { item_untracked().id },
-            fn() { !signals::untracked(is_active) },
             fn(_mx : Double, my : Double) -> Unit {
               home_from.v = (SP_0, my)
               home.put(1.0)
@@ -2534,7 +2524,6 @@ fn build_split_tab_half(
             model,
             emit,
             fn() { item_untracked().id },
-            fn() { !signals::untracked(is_active) },
             fn(mx : Double, my : Double) -> Unit {
               home_from.v = (mx, my)
               home.put(1.0)

@@ -718,6 +718,25 @@ int main() {{
         "drop hides drop_target_view_ synchronously BEFORE HandlePairSplitTabs opens split");
   runner->RunAll();
 
+  // Cross the page without changing its active tab. Re-evaluate the
+  // release point even when the last preview was the center frame.
+  for (int x : {{420, 1200, 820}}) {{
+    display::Screen::Get()->cursor = {{x, 300}};
+    sb.HandleTabDragUpdate(&model, move_p, 1, 150);
+    runner->RunAll();
+    const auto expected = x == 420 ? zan::SplitDropTargetSide::kLeft
+                          : x == 1200 ? zan::SplitDropTargetSide::kRight
+                                      : zan::SplitDropTargetSide::kCenter;
+    Check(model.active == 0 && zan::g_drop_target_calls.back().side == expected,
+          "dragging tab 2 preserves tab 1 through left, right and center previews");
+  }}
+  display::Screen::Get()->cursor = {{1200, 300}};
+  sb.HandleTabDragUpdate(&model, drop_p, 1, 150);
+  Check(sb.pair_calls == 2 && sb.last_pair_src == 2 && sb.last_pair_tgt == 1 &&
+            sb.last_pair_side == "right" && sb.drop_target_hidden_before_pair,
+        "release at the right edge pairs with the original page");
+  runner->RunAll();
+
   // 5b. P1-2: Switching active Profile/Browser mid-drag hides the OLD browser's drop_target_view_.
   BrowserWindowInterface member_browser;
   sb.active_browser_override_ = &browser;

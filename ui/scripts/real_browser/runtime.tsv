@@ -111,7 +111,7 @@ gap:historical	virtual-top	Button/Row 14	0	activate	activateTab
 gap:historical	virtual-top	Button/Row 15	0	activate	activateTab
 gap:historical	virtual-top	Button/Row 16	0	activate	activateTab
 gap:historical	virtual-top	Button/Row 2	0	activate	activateTab
-gap:historical	virtual-top	Button/Row 2	0	drag-before:Row 1	activateTab,moveTab
+case_drag_before	virtual-top	Button/Row 2	0	drag-before:Row 1	moveTab
 gap:historical	virtual-top	Button/Row 3	0	activate	activateTab
 gap:historical	virtual-top	Button/Row 4	0	activate	activateTab
 gap:historical	virtual-top	Button/Row 5	0	activate	activateTab

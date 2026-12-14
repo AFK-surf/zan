@@ -643,6 +643,36 @@ def check_sidebar_actions(exe, lib):
     print(f"Sidebar gate passed in {time.monotonic() - start:.1f}s", flush=True)
 
 
+def case_drag_before(browser):
+    original = only_page(browser)["targetId"]
+    target = browser.cdp("Target.createTarget", url=layout.probe_url("Row 2"), background=True)["targetId"]
+    session = browser.cdp("Target.attachToTarget", targetId=original, flatten=True)["sessionId"]
+
+    def row(label, fraction=.5):
+        return browser.desktop.row_point(browser.control(label, sidebar=True), fraction)
+
+    previous = None
+
+    def settled():
+        nonlocal previous
+        points = row("Row 2"), row("Row 1", .15)
+        ready = points == previous and points[0][1] > points[1][1]
+        previous = points
+        return points if ready else None
+
+    start, end = until("inactive Row 2 below Row 1", settled, browser.proc)
+    with TRACE.input(browser, "case_drag_before", "virtual-top", "Button", "Row 2", until,
+                     action="drag-before:Row 1"):
+        browser.desktop.drag(start, end)
+    until("Row 2 moved before Row 1", lambda: row("Row 2")[1] < row("Row 1")[1], browser.proc)
+    if browser.cdp("Runtime.evaluate", session=session, expression="document.hidden")["result"]["value"]:
+        raise AssertionError("Dragging Row 2 switched away from Row 1")
+    TRACE.finish()
+    browser.cdp("Target.detachFromTarget", sessionId=session)
+    browser.cdp("Target.closeTarget", targetId=target)
+    until("drag fixture removed", lambda: not browser.desktop.find("Row 2"), browser.proc)
+
+
 def check_profiles(exe, lib):
     start = time.monotonic()
     if not TRACE.enabled:
@@ -654,10 +684,12 @@ def check_profiles(exe, lib):
                 check_windows(browser, until)
                 check_navigation(browser, until, before_input=TRACE.finish, original_id=original_id)
     with scratch("zan-profiles-") as profile:
-        with launch(exe, profile, lib) as browser:
+        title = "Row 1" if TRACE.enabled else "Profile smoke"
+        with launch(exe, profile, lib, title=title) as browser:
             if not TRACE.enabled:
                 check_tabs(browser, until)
             else:
+                case_drag_before(browser)
                 check_navigation(browser, until, before_input=TRACE.finish)
                 app_menu.check_pages(browser, until, settings=True)
             browser.settings()
