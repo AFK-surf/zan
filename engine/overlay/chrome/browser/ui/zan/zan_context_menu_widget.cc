@@ -450,29 +450,40 @@ bool ZanContextMenuWidget::Show(views::Widget* parent,
     return true;
   }
 
-  // Size the still-hidden Level 0 window to the final estimated bounds before
-  // revealing it, avoiding any 1x1 -> estimated ResizeBuffers.
+  const int show_epoch = epoch_;
+  base::WeakPtr<ZanContextMenuWidget> weak_self = weak_factory_.GetWeakPtr();
+  needs_present_after_measure_ = false;
+  pending_place_level_.reset();
+
+  // Push the new snapshot before sizing/syncing so any synchronous WM_SIZE on
+  // a reused warm window never lays out the parked empty state. Size the
+  // still-hidden Level 0 window to the final estimated bounds before revealing
+  // it, avoiding any 1x1 -> estimated ResizeBuffers.
   double est_w = 0;
   double est_h = 0;
   const gfx::Rect final_bounds = EstimateLevelBounds(0, &est_w, &est_h);
   levels_[0]->w = est_w;
   levels_[0]->h = est_h;
+  Push(0);
   if (final_bounds != levels_[0]->widget->GetWindowBoundsInScreen()) {
     levels_[0]->widget->SetBounds(final_bounds);
   }
+  levels_[0]->widget->LayoutRootViewIfNecessary();
+  if (!weak_self || !IsOpen() || epoch_ != show_epoch || levels_.empty()) {
+    return true;
+  }
   if (void* nv = levels_[0]->native_view(); nv && levels_[0]->attached) {
     SyncInvarNativeViewBoundsPlatform(levels_[0]->host, nv);
+  }
+  if (!weak_self || !IsOpen() || epoch_ != show_epoch || levels_.empty()) {
+    return true;
   }
 
   StartWatchingInput();
   if (views::Widget* top = parent_->GetTopLevelWidget()) {
     paint_as_active_lock_ = top->LockPaintAsActive();
   }
-  Push(0);
 
-  const int show_epoch = epoch_;
-  base::WeakPtr<ZanContextMenuWidget> weak_self = weak_factory_.GetWeakPtr();
-  needs_present_after_measure_ = false;
   bool presented = false;
 #if BUILDFLAG(IS_WIN)
   const bool use_zero_vblank = ShouldUsePageMenuZeroVblank({
@@ -489,9 +500,35 @@ bool ZanContextMenuWidget::Show(views::Widget* parent,
   if (!weak_self || !IsOpen() || epoch_ != show_epoch || levels_.empty()) {
     return true;
   }
+  // While the widget was hidden, host->IsDrawn() was false so
+  // SyncInvarNativeViewBoundsPlatform hid the child HWND without resizing it.
+  // Now that ShowInactive() made the widget visible, lay out and sync the
+  // child HWND to final_bounds BEFORE TryPresentNow(0) so frame 1 never
+  // renders at the default 240x600px (160x400pt @ 1.5x) or stale warm size.
+  levels_[0]->widget->LayoutRootViewIfNecessary();
+  if (!weak_self || !IsOpen() || epoch_ != show_epoch || levels_.empty()) {
+    return true;
+  }
+  if (void* nv = levels_[0]->native_view(); nv && levels_[0]->attached) {
+    SyncInvarNativeViewBoundsPlatform(levels_[0]->host, nv);
+  }
+  if (!weak_self || !IsOpen() || epoch_ != show_epoch || levels_.empty()) {
+    return true;
+  }
   presented = TryPresentNow(0, /*no_dwm_flush=*/use_zero_vblank);
   if (!weak_self || !IsOpen() || epoch_ != show_epoch || levels_.empty()) {
     return true;
+  }
+  if (pending_place_level_) {
+    const size_t pl = *pending_place_level_;
+    pending_place_level_.reset();
+    const bool bounds_changed = pl < levels_.size() ? PlaceFrom(pl) : false;
+    if (!weak_self || !IsOpen() || epoch_ != show_epoch || levels_.empty()) {
+      return true;
+    }
+    if (bounds_changed) {
+      needs_present_after_measure_ = true;
+    }
   }
   if (needs_present_after_measure_) {
     needs_present_after_measure_ = false;
@@ -501,6 +538,7 @@ bool ZanContextMenuWidget::Show(views::Widget* parent,
     if (!weak_self || !IsOpen() || epoch_ != show_epoch || levels_.empty()) {
       return true;
     }
+    pending_place_level_.reset();
   }
   if (cloak) {
     cloak->Release();
@@ -510,6 +548,17 @@ bool ZanContextMenuWidget::Show(views::Widget* parent,
   if (!weak_self || !IsOpen() || epoch_ != show_epoch || levels_.empty()) {
     return true;
   }
+  if (pending_place_level_) {
+    const size_t pl = *pending_place_level_;
+    pending_place_level_.reset();
+    const bool bounds_changed = pl < levels_.size() ? PlaceFrom(pl) : false;
+    if (!weak_self || !IsOpen() || epoch_ != show_epoch || levels_.empty()) {
+      return true;
+    }
+    if (bounds_changed) {
+      needs_present_after_measure_ = true;
+    }
+  }
   if (needs_present_after_measure_) {
     needs_present_after_measure_ = false;
     presented = PageMenuPresentedAfterMeasure(presented, /*needs_second=*/true,
@@ -517,6 +566,7 @@ bool ZanContextMenuWidget::Show(views::Widget* parent,
     if (!weak_self || !IsOpen() || epoch_ != show_epoch || levels_.empty()) {
       return true;
     }
+    pending_place_level_.reset();
   }
   levels_[0]->widget->ShowInactive();
   if (!weak_self || !IsOpen() || epoch_ != show_epoch || levels_.empty()) {
@@ -614,23 +664,55 @@ void ZanContextMenuWidget::HandleInvoke(const std::string& method,
   } else if (method == "pageMenuMeasured" && level < levels_.size()) {
     const double w = params.FindDouble("w").value_or(0);
     const double h = params.FindDouble("h").value_or(0);
-    if (w <= 0 || h <= 0) {
+    const Node* node = NodeAtLevel(level);
+    const bool level_has_rows = node && !node->rows.empty();
+    if (!PageMenuAcceptMeasuredBounds(epoch_, params.FindInt("epoch"),
+                                      level_has_rows, w, h)) {
       return;
     }
     levels_[level]->w = w;
     levels_[level]->h = h;
-    const int measured_epoch = epoch_;
-    const bool bounds_changed = PlaceFrom(level);
+    // Never call PlaceFrom() inside TryPresentNow(): SetWindowPos triggers a
+    // synchronous WM_SIZE -> draw_frame() while frame_depth > 0, re-entering
+    // Pion's on_frame(). Defer placement until TryPresentNow() unwinds.
     if (in_present_now_) {
-      if (bounds_changed && IsOpen() && epoch_ == measured_epoch &&
-          level < levels_.size()) {
-        needs_present_after_measure_ = true;
+      if (!pending_place_level_ || level < *pending_place_level_) {
+        pending_place_level_ = level;
       }
       return;
     }
-    if (bounds_changed && IsOpen() && epoch_ == measured_epoch &&
-        level < levels_.size() && TryPresentNow(level)) {
+    base::WeakPtr<ZanContextMenuWidget> weak_self = weak_factory_.GetWeakPtr();
+    const int measured_epoch = epoch_;
+    const bool bounds_changed = PlaceFrom(level);
+    if (!weak_self || !IsOpen() || epoch_ != measured_epoch ||
+        level >= levels_.size()) {
       return;
+    }
+    if (bounds_changed) {
+      bool presented = TryPresentNow(level);
+      if (!weak_self || !IsOpen() || epoch_ != measured_epoch) {
+        return;
+      }
+      if (pending_place_level_) {
+        const size_t pl = *pending_place_level_;
+        pending_place_level_.reset();
+        const bool follow_changed =
+            pl < levels_.size() ? PlaceFrom(pl) : false;
+        if (!weak_self || !IsOpen() || epoch_ != measured_epoch) {
+          return;
+        }
+        if (follow_changed && pl < levels_.size()) {
+          presented = PageMenuPresentedAfterMeasure(
+              presented, /*needs_second=*/true, TryPresentNow(pl));
+          if (!weak_self || !IsOpen() || epoch_ != measured_epoch) {
+            return;
+          }
+          pending_place_level_.reset();
+        }
+      }
+      if (presented) {
+        return;
+      }
     }
   }
   KickAll();
@@ -934,6 +1016,7 @@ void ZanContextMenuWidget::DestroyRetiredLevels() {
 }
 
 void ZanContextMenuWidget::SyncOpenLevels() {
+  base::WeakPtr<ZanContextMenuWidget> weak_self = weak_factory_.GetWeakPtr();
   const size_t depth =
       std::max<size_t>(1, root_ ? PageMenuOpenDepth(*root_, path_) : 0);
   // Levels from the first whose submenu changed (a sibling opened) close too.
@@ -955,8 +1038,11 @@ void ZanContextMenuWidget::SyncOpenLevels() {
       // A submenu may fill its rows as it shows; build again after.
       shown_models_.push_back(sub);
       sub->MenuWillShow();
-      if (!IsOpen()) {
+      if (!weak_self) {
         return;
+      }
+      if (!IsOpen()) {
+        break;
       }
       BuildSnapshotItems();
       node = NodeAtLevel(k);
@@ -981,6 +1067,22 @@ void ZanContextMenuWidget::SyncOpenLevels() {
     PlaceLevel(k);
     Push(k);
     levels_[k]->widget->ShowInactive();
+    if (!weak_self) {
+      return;
+    }
+    if (!IsOpen() || k >= levels_.size()) {
+      break;
+    }
+    levels_[k]->widget->LayoutRootViewIfNecessary();
+    if (!weak_self) {
+      return;
+    }
+    if (!IsOpen() || k >= levels_.size()) {
+      break;
+    }
+    if (void* nv = levels_[k]->native_view(); nv && levels_[k]->attached) {
+      SyncInvarNativeViewBoundsPlatform(levels_[k]->host, nv);
+    }
   }
   if (!retired_.empty()) {
     // The closing level may be the surface whose invoke runs right now.
@@ -1053,6 +1155,7 @@ bool ZanContextMenuWidget::PlaceLevel(size_t k) {
   if (bounds_changed) {
     lv.widget->SetBounds(bounds);
   }
+  lv.widget->LayoutRootViewIfNecessary();
   if (void* nv = lv.native_view(); nv && lv.attached) {
     SyncInvarNativeViewBoundsPlatform(lv.host, nv);
   }
@@ -1179,6 +1282,8 @@ void ZanContextMenuWidget::Close(std::optional<std::vector<int>> activate_path,
     return;
   }
   open_ = false;
+  needs_present_after_measure_ = false;
+  pending_place_level_.reset();
   Target target;
   size_t row = 0;
   if (const Node* node =

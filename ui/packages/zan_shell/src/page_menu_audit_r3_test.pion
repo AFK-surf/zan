@@ -13,7 +13,7 @@ test "page menu audit r3: multi level nested selected scroll" {
       let state=signals::signal(PageMenuState::empty())
       let calls=PmCalls::{calls:[]}
       let t=ui::Tester::tree(fn(r:view::View)->Unit {
-        r.pick(fn() { state.get().level },fn(lv:view::View,_n:Int)->Unit {
+        r.pick(fn() { state.get().level }, at_once=true, fn(lv:view::View,_n:Int)->Unit {
           let _=lv.fill()
           build_page_menu_level(lv,state,fn(m:String,p:String){calls.calls.push((m,p))})
         })
@@ -39,7 +39,7 @@ test "page menu audit r3: user wheel nested selected scroll" {
       let state=signals::signal(PageMenuState::empty())
       let calls=PmCalls::{calls:[]}
       let t=ui::Tester::tree(fn(r:view::View)->Unit {
-        r.pick(fn() { state.get().level },fn(lv:view::View,_n:Int)->Unit {
+        r.pick(fn() { state.get().level }, at_once=true, fn(lv:view::View,_n:Int)->Unit {
           let _=lv.fill()
           build_page_menu_level(lv,state,fn(m:String,p:String){calls.calls.push((m,p))})
         })

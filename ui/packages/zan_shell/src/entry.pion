@@ -253,7 +253,7 @@ fn resolve_surface_builder(wid : Int, kind : String) -> (view::View) -> Unit {
       diagnostic_root(wid, root, kind)
       // The host pushes a level's first snapshot before it shows the window; a level built before that (or a model
       // rebuilt to another level) is built again for its own level.
-      root.pick(fn() { menu_sig.get().level }, fn(lv_root : view::View, _lv : Int) -> Unit {
+      root.pick(fn() { menu_sig.get().level }, at_once=true, fn(lv_root : view::View, _lv : Int) -> Unit {
         let _ = lv_root.fill()
         build_page_menu_level(lv_root, menu_sig, fn(method : String, params : String) -> Unit {
           invoke_host(wid, method, params)

@@ -587,6 +587,55 @@ void TestPresentNowAndStaleInvoke() {
         "0-VBlank disabled on legacy 0.4.12 UI DLL");
 }
 
+void TestMeasuredBoundsPolicy() {
+  const double empty_h =
+      2.0 * (zan::kPageMenuShadowPad + zan::kPageMenuCardPad);  // 32.0
+
+  // Normal measurement with matching epoch or omitted epoch (legacy DLL).
+  Check(zan::PageMenuAcceptMeasuredBounds(5, 5, true, 240.0, 279.0),
+        "matching epoch and full height accepted");
+  Check(zan::PageMenuAcceptMeasuredBounds(5, std::nullopt, true, 240.0, 279.0),
+        "absent epoch accepted for backward compatibility with older Pion DLL");
+
+  // Stale / mismatched epoch rejected.
+  Check(!zan::PageMenuAcceptMeasuredBounds(5, 4, true, 240.0, 279.0),
+        "stale previous epoch rejected");
+  Check(!zan::PageMenuAcceptMeasuredBounds(5, 0, true, 240.0, 279.0),
+        "epoch 0 (parked empty) rejected");
+  Check(!zan::PageMenuAcceptMeasuredBounds(5, 6, true, 240.0, 279.0),
+        "future mismatched epoch rejected");
+
+  // Empty-capsule height (<= 32pt) rejected when the level has rows.
+  Check(!zan::PageMenuAcceptMeasuredBounds(5, 5, true, 236.0, empty_h),
+        "exact 0-row empty capsule height (32pt) rejected for non-empty level");
+  Check(!zan::PageMenuAcceptMeasuredBounds(5, std::nullopt, true, 236.0, 16.0),
+        "sub-capsule height rejected even without epoch");
+  Check(zan::PageMenuAcceptMeasuredBounds(5, 5, true, 236.0, empty_h + 1.0),
+        "height above empty capsule accepted for non-empty level");
+  Check(zan::PageMenuAcceptMeasuredBounds(5, 5, false, 236.0, empty_h),
+        "empty-capsule height allowed only when level_has_rows is false");
+
+  // Non-positive and NaN dimensions rejected.
+  Check(!zan::PageMenuAcceptMeasuredBounds(5, 5, true, 0.0, 279.0),
+        "zero width rejected");
+  Check(!zan::PageMenuAcceptMeasuredBounds(5, 5, true, 240.0, 0.0),
+        "zero height rejected");
+  Check(!zan::PageMenuAcceptMeasuredBounds(5, 5, true, -10.0, 279.0),
+        "negative width rejected");
+  Check(!zan::PageMenuAcceptMeasuredBounds(5, 5, true, 240.0, -1.0),
+        "negative height rejected");
+  const double nan_v = std::numeric_limits<double>::quiet_NaN();
+  const double inf_v = std::numeric_limits<double>::infinity();
+  Check(!zan::PageMenuAcceptMeasuredBounds(5, 5, true, nan_v, 279.0),
+        "NaN width rejected");
+  Check(!zan::PageMenuAcceptMeasuredBounds(5, 5, true, 240.0, nan_v),
+        "NaN height rejected");
+  Check(!zan::PageMenuAcceptMeasuredBounds(5, 5, true, inf_v, 279.0),
+        "Inf width rejected");
+  Check(!zan::PageMenuAcceptMeasuredBounds(5, 5, true, 240.0, inf_v),
+        "Inf height rejected");
+}
+
 int main() {
   TestNextRowBounds();
   TestItemTypes();
@@ -600,6 +649,7 @@ int main() {
   TestEstimates();
   TestWarmPoolStateMachine();
   TestPresentNowAndStaleInvoke();
+  TestMeasuredBoundsPolicy();
   std::printf("CONTEXT_MENU_POLICY_OK: %d checks\n", g_checks);
   return 0;
 }

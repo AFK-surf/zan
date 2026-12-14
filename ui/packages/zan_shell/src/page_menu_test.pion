@@ -305,3 +305,228 @@ test "page menu surface: a submenu level draws its own rows tight without an ico
     })
   })
 }
+
+fn pm_numbered_items(prefix : String, n : Int) -> Array[PageMenuItem] {
+  let out : Array[PageMenuItem] = []
+  for i in 0..<n {
+    out.push(page_menu_cmd(100 + i, "\{prefix} \{i}"))
+  }
+  out
+}
+
+fn pm_measured_calls(calls : PmCalls) -> Array[String] {
+  let out : Array[String] = []
+  for c in calls.calls {
+    if c.0 == "pageMenuMeasured" {
+      out.push(c.1)
+    }
+  }
+  out
+}
+
+fn pm_parse_double_field(json : String, key : String) -> Double {
+  let needle = "\"\{key}\":"
+  let n = json.length()
+  let m = needle.length()
+  let mut start = -1
+  for i in 0..<(n - m + 1) {
+    if json.slice(i, i + m) == needle {
+      start = i + m
+      break
+    }
+  }
+  if start < 0 { return -1.0 }
+  let mut end = start
+  while end < n {
+    let ch = json[end]
+    if (ch >= 48 && ch <= 57) || ch == 46 || ch == 45 {
+      end += 1
+    } else {
+      break
+    }
+  }
+  let s = json.slice(start, end)
+  let mut int_part = 0.0
+  let mut frac_part = 0.0
+  let mut frac_div = 1.0
+  let mut in_frac = false
+  for i in 0..<s.length() {
+    let ch = s[i]
+    if ch == 46 {
+      in_frac = true
+    } else if ch >= 48 && ch <= 57 {
+      let d = (ch - 48).to_double()
+      if in_frac {
+        frac_div = frac_div * 10.0
+        frac_part = frac_part + d / frac_div
+      } else {
+        int_part = int_part * 10.0 + d
+      }
+    }
+  }
+  int_part + frac_part
+}
+
+fn pm_long_items() -> Array[PageMenuItem] {
+  [
+    page_menu_cmd(1, "Back", accel="Alt+Left Arrow", icon="arrow-left"),
+    page_menu_cmd(2, "Forward", enabled=false, icon="arrow-right"),
+    page_menu_cmd(3, "Reload", accel="Ctrl+R", icon="refresh"),
+    page_menu_sep(),
+    page_menu_cmd(4, "Save as...", accel="Ctrl+S", icon="download"),
+    page_menu_cmd(5, "Print...", accel="Ctrl+P", icon="file-text"),
+    page_menu_cmd(6, "Cast..."),
+    page_menu_cmd(7, "Open in reading mode", icon="eye"),
+    page_menu_cmd(8, "Search Google for this page"),
+    page_menu_cmd(9, "Translate to English"),
+    page_menu_sep(),
+    page_menu_cmd(10, "View page source", accel="Ctrl+U", icon="file-code"),
+    page_menu_cmd(11, "Inspect", accel="Ctrl+Shift+I", icon="code"),
+  ]
+}
+
+test "page menu surface: empty state never measures and 236x32 window escapes fixed-point deadlock on frame 1" {
+  with_zan_test_signal_checks(fn() {
+    with_zan_test_globals(fn() {
+      let state = signals::signal(PageMenuState::empty())
+      let calls = PmCalls::{ calls: [] }
+      let t = ui::Tester::tree(
+        fn(r : view::View) -> Unit {
+          r.pick(fn() { state.get().level }, at_once=true, fn(lv_root : view::View, _lv : Int) -> Unit {
+            let _ = lv_root.fill()
+            build_page_menu_level(lv_root, state, fn(m : String, p : String) { calls.calls.push((m, p)) })
+          })
+        },
+        w=236.0,
+        h=32.0,
+        scale=1.5,
+        theme=lg::ui_theme,
+      )
+      // Empty initial state in a 236x32 window must emit zero pageMenuMeasured reports.
+      t.draw()
+      pm_check(pm_measured_calls(calls).length() == 0, "empty initial state in 236x32 emits 0 pageMenuMeasured")
+
+      // Push 13-item menu (11 cmds + 2 shown seps => natural card 372pt, window 388pt) while window is still 236x32.
+      state.set(PageMenuState::of(pm_long_items(), epoch=1))
+      t.draw()
+      let m1 = pm_measured_calls(calls)
+      pm_check(m1.length() == 1, "escaping 236x32 emits 1 pageMenuMeasured on frame 1 (got \{m1.length()})")
+      let h1 = pm_parse_double_field(m1[0], "h")
+      pm_check(
+        m1[0].contains("\"epoch\":1") && m1[0].contains("\"level\":0") && h1 == 388.0,
+        "frame 1 from 236x32 reports epoch 1 and full natural height 388 (got \{m1[0]})",
+      )
+
+      // Host resizes window to measured (236, 388): all rows lay out with zero redundant measure.
+      t.resize(236.0, h1)
+      t.draw()
+      let (_, y_back) = pm_at(t, "Back")
+      let (_, y_inspect) = pm_at(t, "Inspect")
+      pm_check(y_inspect - y_back >= 300.0, "all 13 items laid out after resize (dy=\{y_inspect - y_back})")
+      pm_check(pm_measured_calls(calls).length() == 1, "resizing to reported height emits 0 redundant measures")
+      t.dispose()
+
+      // Wide-window 400x32 capsule also escapes on frame 1 with BOTH wide width (w > 236 for "Open in reading mode")
+      // and full natural height (h == 388).
+      let state_w = signals::signal(PageMenuState::empty())
+      let calls_w = PmCalls::{ calls: [] }
+      let tw = ui::Tester::tree(
+        fn(r : view::View) -> Unit {
+          r.pick(fn() { state_w.get().level }, at_once=true, fn(lv_root : view::View, _lv : Int) -> Unit {
+            let _ = lv_root.fill()
+            build_page_menu_level(lv_root, state_w, fn(m : String, p : String) { calls_w.calls.push((m, p)) })
+          })
+        },
+        w=400.0,
+        h=32.0,
+        scale=1.5,
+        theme=lg::ui_theme,
+      )
+      tw.draw()
+      pm_check(pm_measured_calls(calls_w).length() == 0, "empty initial state in 400x32 emits 0 pageMenuMeasured")
+      state_w.set(PageMenuState::of(pm_long_items(), epoch=1))
+      tw.draw()
+      let mw = pm_measured_calls(calls_w)
+      pm_check(mw.length() == 1, "escaping 400x32 emits 1 pageMenuMeasured on frame 1 (got \{mw.length()})")
+      let ww = pm_parse_double_field(mw[0], "w")
+      let hw = pm_parse_double_field(mw[0], "h")
+      pm_check(
+        mw[0].contains("\"epoch\":1") && ww > 236.0 && hw == 388.0,
+        "400x32 frame 1 reports wide w>236 and full h=388 (got \{mw[0]})",
+      )
+      tw.dispose()
+    })
+  })
+}
+
+test "page menu surface: warm reopen from empty lays out full height and width on frame 1 without empty-capsule measure" {
+  with_zan_test_signal_checks(fn() {
+    with_zan_test_globals(fn() {
+      let state = signals::signal(PageMenuState::empty())
+      let calls = PmCalls::{ calls: [] }
+      let t = ui::Tester::tree(
+        fn(r : view::View) -> Unit {
+          r.pick(fn() { state.get().level }, at_once=true, fn(lv_root : view::View, _lv : Int) -> Unit {
+            let _ = lv_root.fill()
+            build_page_menu_level(lv_root, state, fn(m : String, p : String) { calls.calls.push((m, p)) })
+          })
+        },
+        w=400.0,
+        h=460.0,
+        scale=1.5,
+        theme=lg::ui_theme,
+      )
+      // Initial empty parked state must emit zero pageMenuMeasured reports.
+      t.draw()
+      pm_check(pm_measured_calls(calls).length() == 0, "empty initial state emits 0 pageMenuMeasured")
+
+      // Menu A (13 items including wide "Open in reading mode", epoch=1): full width (> 236) and full height (388) on frame 1.
+      state.set(PageMenuState::of(pm_long_items(), epoch=1))
+      t.draw()
+      let m1 = pm_measured_calls(calls)
+      pm_check(m1.length() == 1, "menu A emits 1 pageMenuMeasured (got \{m1.length()})")
+      let w1 = pm_parse_double_field(m1[0], "w")
+      let h1 = pm_parse_double_field(m1[0], "h")
+      pm_check(
+        m1[0].contains("\"epoch\":1") && w1 > 236.0 && h1 == 388.0,
+        "menu A frame 1 reports epoch 1, wide w>236, h=388 (got \{m1[0]})",
+      )
+
+      // Park (WarmMenuPool::Park pushes empty snapshot): must emit zero empty-capsule pageMenuMeasured.
+      state.set(PageMenuState::empty())
+      t.draw()
+      pm_check(pm_measured_calls(calls).length() == 1, "parking to empty emits 0 empty-capsule pageMenuMeasured")
+
+      // Menu B (8 rows, epoch=2): full height = 8*30 + 7*1 + 16 + 16 = 279pt on frame 1.
+      state.set(PageMenuState::of(pm_numbered_items("Row", 8), epoch=2))
+      t.draw()
+      let (_, y0_b) = pm_at(t, "Row 0")
+      let (_, y7_b) = pm_at(t, "Row 7")
+      pm_check(y7_b - y0_b >= 210.0, "menu B lays out all 8 rows on frame 1 (dy=\{y7_b - y0_b})")
+      let m2 = pm_measured_calls(calls)
+      pm_check(m2.length() == 2, "menu B emits 1 new pageMenuMeasured (got \{m2.length()})")
+      pm_check(
+        m2[1].contains("\"epoch\":2") && pm_parse_double_field(m2[1], "h") == 279.0,
+        "menu B frame 1 reports epoch 2 and h=279 (got \{m2[1]})",
+      )
+
+      // Park again, then reopen Menu C (8 rows, identical dimensions to B, epoch=3).
+      state.set(PageMenuState::empty())
+      t.draw()
+      pm_check(pm_measured_calls(calls).length() == 2, "second park emits 0 empty-capsule pageMenuMeasured")
+
+      state.set(PageMenuState::of(pm_numbered_items("Same", 8), epoch=3))
+      t.draw()
+      let (_, y0_c) = pm_at(t, "Same 0")
+      let (_, y7_c) = pm_at(t, "Same 7")
+      pm_check(y7_c - y0_c >= 210.0, "menu C (same size as B) lays out all 8 rows on frame 1 (dy=\{y7_c - y0_c})")
+      let m3 = pm_measured_calls(calls)
+      pm_check(m3.length() == 3, "menu C emits 1 new pageMenuMeasured after park (got \{m3.length()})")
+      pm_check(
+        m3[2].contains("\"epoch\":3") && pm_parse_double_field(m3[2], "h") == 279.0,
+        "menu C frame 1 reports epoch 3 and h=279 (got \{m3[2]})",
+      )
+      t.dispose()
+    })
+  })
+}

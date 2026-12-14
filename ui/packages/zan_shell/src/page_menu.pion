@@ -311,6 +311,24 @@ pub fn page_menu_sep_shown(items : Array[PageMenuItem], index : Int) -> Bool {
   false
 }
 
+/// Natural (unclipped) height of a level's card (rows + shown separators + gaps + top/bottom card pad).
+pub fn page_menu_natural_card_height(items : Array[PageMenuItem]) -> Double {
+  let mut h = 0.0
+  let mut count = 0
+  for i in 0..<items.length() {
+    if items[i].kind != Separator {
+      if count > 0 { h += PAGE_MENU_GAP }
+      h += PAGE_MENU_ROW_H
+      count += 1
+    } else if page_menu_sep_shown(items, i) {
+      if count > 0 { h += PAGE_MENU_GAP }
+      h += PAGE_MENU_SEP_H
+      count += 1
+    }
+  }
+  h + 2.0 * PAGE_MENU_PAD
+}
+
 /// The top of row `index` inside its card (unscrolled).
 pub fn page_menu_row_top(items : Array[PageMenuItem], index : Int) -> Double {
   let mut y = PAGE_MENU_PAD
@@ -532,7 +550,7 @@ fn page_menu_icon_cell(parent : view::View, icon : String, label : String, icon_
     if icon.starts_with("img:") {
       let key = icon.slice(4, icon.length())
       shell_ui::shell_site_icons_ensure_registered()
-      ic.pick(fn() { shell_ui::shell_site_icon_raw_scoped(icon_ns, key) }, fn(cell : view::View, got : Option[String]) -> Unit {
+      ic.pick(fn() { shell_ui::shell_site_icon_raw_scoped(icon_ns, key) }, at_once=true, fn(cell : view::View, got : Option[String]) -> Unit {
         let _ = cell.center().points(false)
         match got {
           Some(img) => {
@@ -768,20 +786,35 @@ fn build_page_menu_card_with(
         drop_pending()
       }
     }, at_start=false)
-    card.reacts(fn() { card.laid_size_told() }, fn(sz) {
-      match sz {
-        Some((w, h)) => {
-          let pad = 2.0 * PAGE_MENU_SHADOW_PAD
-          invoke("pageMenuMeasured", "{\"level\":\{level},\"w\":\{page_menu_num(w + pad)},\"h\":\{page_menu_num(h + pad)}}")
-        }
-        None => ()
-      }
-    }, at_start=false)
-    // The lit row, after every frame: where it now is told to the host whenever that changed (first layout, a
-    // rebuild, a scroll); scrolled out of the card's view, its submenu closes.
+    let my_wid = ui::current_window_id()
+    let last_measured : signals::Ref[String] = signals::ref_new("")
+    let last_measure_key : signals::Ref[(Int, Int, Double, Double)] = signals::ref_new((-1, -1, -1.0, -1.0))
+    // After every frame's layout: report the card's post-layout size once per (epoch, level, w, h) — never for an
+    // empty/parked state and never with a stale pre-layout width — then report the lit row's rect.
     let check_row = fn() -> Unit {
       if !card.alive() { return }
       let st = state.untracked()
+      let items = page_menu_level_items(st, level)
+      if st.epoch <= 0 || items.length() == 0 {
+        last_measured.v = ""
+        last_measure_key.v = (-1, -1, -1.0, -1.0)
+      } else {
+        let (_, _, cw, ch) = card.placed_window_now()
+        if cw > 0.0 && ch > 0.0 {
+          let key = (st.epoch, items.length(), cw, ch)
+          if key != last_measure_key.v {
+            last_measure_key.v = key
+            let pad = 2.0 * PAGE_MENU_SHADOW_PAD
+            let want_h = ch.max(page_menu_natural_card_height(items))
+            let measured = "{\"epoch\":\{st.epoch},\"level\":\{level},\"w\":\{page_menu_num(cw + pad)},\"h\":\{page_menu_num(want_h + pad)}}"
+            if measured != last_measured.v {
+              last_measured.v = measured
+              invoke("pageMenuMeasured", measured)
+              if !card.alive() || state.untracked() != st { return }
+            }
+          }
+        }
+      }
       let i = if level >= 0 && level < st.path.length() { st.path[level] } else { -1 }
       if i < 0 || i >= rows.v.length() {
         reported.v = ""
@@ -835,7 +868,12 @@ fn build_page_menu_card_with(
       true
     }
     reveal_fn.v = reveal_now
-    let frame_hook = ui::on_before_frame(fn() { ui::after_frame(check_row) })
+    let frame_hook = ui::on_before_frame(fn() {
+      if ui::current_window_id() != my_wid {
+        return
+      }
+      ui::after_frame(check_row)
+    })
     let _ = card.owns(fn() { ui::remove_before_frame(frame_hook) })
     card.reacts(fn() {
       let st = state.get()
@@ -855,7 +893,7 @@ fn build_page_menu_card_with(
       .rigid()
       viewport.v = Some(sc_wrap)
       let _ = shell_ui::shell_scroll_box(sc_wrap, scroll~, dark_by=dark, fn(sc : view::View) -> Unit {
-        sc.pick(fn() { page_menu_level_key(state.get(), level) }, fn(body : view::View, _key : String) -> Unit {
+        sc.pick(fn() { page_menu_level_key(state.get(), level) }, at_once=true, fn(body : view::View, _key : String) -> Unit {
           let _ = body.gap(PAGE_MENU_GAP)
           let st0 = state.untracked()
           let items = page_menu_level_items(st0, level)

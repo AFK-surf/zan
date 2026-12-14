@@ -138,6 +138,7 @@ class ZanContextMenuWidget : public views::WidgetObserver,
   bool open_ = false;
   bool in_present_now_ = false;
   bool needs_present_after_measure_ = false;
+  std::optional<size_t> pending_place_level_;
   // Models MenuWillShow() ran on, root first, until their MenuWillClose().
   std::vector<base::WeakPtr<ui::MenuModel>> shown_models_;
   std::optional<bool> dark_mode_;
