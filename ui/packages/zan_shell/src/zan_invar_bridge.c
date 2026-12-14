@@ -421,17 +421,6 @@ ZAN_INVAR_EXPORT void zan_invar_detach(int32_t surface_id) {
   if (surface_id <= 0 || surface_id >= ZAN_MAX_SURFACES) {
     return;
   }
-#if defined(_WIN32)
-  // INFRA-WORKAROUND(invar): mb_embed_detach destroys a parked HWND_MESSAGE child
-  // without calling ReleaseCapture() first (no WM_CAPTURECHANGED); retire once
-  // Invar calls ReleaseCapture() inside mb_embed_detach (win_app.c:4044) before DestroyWindow.
-  if (g_hosts[surface_id].active) {
-    HWND hwnd = (HWND)mb_embed_view(surface_id);
-    if (hwnd && GetCapture() == hwnd) {
-      ReleaseCapture();
-    }
-  }
-#endif
   // Clear host vtable BEFORE calling into Pion teardown so no callback can
   // reach a destroyed C++ ZanInvarSidebar instance.
   memset(&g_hosts[surface_id], 0, sizeof(g_hosts[surface_id]));
