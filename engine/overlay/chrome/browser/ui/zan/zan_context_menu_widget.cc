@@ -673,9 +673,11 @@ void ZanContextMenuWidget::HandleInvoke(const std::string& method,
     }
     levels_[level]->w = w;
     levels_[level]->h = h;
-    // Never call PlaceFrom() inside TryPresentNow(): SetWindowPos triggers a
-    // synchronous WM_SIZE -> draw_frame() while frame_depth > 0, re-entering
-    // Pion's on_frame(). Defer placement until TryPresentNow() unwinds.
+    // Defer PlaceFrom() while TryPresentNow() is on the stack: Invar's
+    // `mb_win_embed_sync_draw_enter` already prevents re-entrant draw_frame(),
+    // so an inner TryPresentNow() would return 0 and defer to the async embed
+    // timer. Waiting for the outer TryPresentNow() to unwind lets the follow-up
+    // PlaceFrom() + TryPresentNow() present synchronously without extra delay.
     if (in_present_now_) {
       if (!pending_place_level_ || level < *pending_place_level_) {
         pending_place_level_ = level;

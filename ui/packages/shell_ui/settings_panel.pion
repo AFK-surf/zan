@@ -1143,13 +1143,14 @@ pub fn build_settings_panel(
             if apply_focus() {
               focus_needed.v = false
             } else {
-              // Mid-exit reopen (`!is_out`): `presses`/`focusable` commit on the next `Tree::pull()`, so retry once.
-              cancel_focus.v = dlg_box.at_moment(dlg_box.cause_at() + 1.0, fn() -> Unit {
+              // Mid-exit reopen (`!is_out`): `presses`/`focusable` commit on the next `Tree::pull()` + layout pass, so retry once via `on_layout`.
+              cancel_focus.v = dlg_box.on_layout(fn(_, _, _, _) -> Unit {
+                (cancel_focus.v)()
                 cancel_focus.v = fn() {}
                 if focus_needed.v && apply_focus() {
                   focus_needed.v = false
                 }
-              }, later=true)
+              })
             }
           }
         }, at_start=false)
