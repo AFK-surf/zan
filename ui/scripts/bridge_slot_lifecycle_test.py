@@ -10,7 +10,10 @@ and with a page menu subclass:
   4) the menu's slot keeps its subclassed HWND after attach (the slot is cleaned before it is set, not after);
   5) detaching while the button is still down removes that subclass and releases capture before Pion tears the
      surface down, and no pointer is injected after the subclass is gone;
-  6) a subclass that cannot be installed frees the kind, detaches the Pion surface and fails the attach."""
+  6) a subclass that cannot be installed frees the kind, detaches the Pion surface and fails the attach;
+without one (Invar embed flags):
+  5) detaching a surface that holds capture leaves the release to Invar's `mb_embed_detach` (the bridge calls no
+     `ReleaseCapture()`), with the slot already cleared when Pion tears the surface down."""
 import os
 import pathlib
 import subprocess
@@ -117,10 +120,11 @@ static void mb_embed_set_flags(int32_t wid, int32_t flags) {
   say("set_flags");
 }
 static void* mb_embed_view(int32_t wid) { (void)wid; return &g_wnd; }
+static int (*g_slot_live)(int32_t sid);
 static int32_t zan_pion_attach(const char* kind, int32_t clear_bg, int32_t lease) { (void)kind; (void)clear_bg; (void)lease; say("pion attach"); return g_next_sid; }
 static void zan_pion_detach(int32_t sid) {
-  (void)sid;
   say("pion detach");
+  if (g_slot_live && g_slot_live(sid)) say("slot live at pion detach");
   // (Invar destroys the surface's HWND: the subclass, if still there, sees its last messages)
   if (g_capture == &g_wnd) { g_capture = NULL; if (g_sub) g_sub(&g_wnd, WM_CAPTURECHANGED, 0, 0, g_sub_id, 0); }
   if (g_sub) g_sub(&g_wnd, WM_NCDESTROY, 0, 0, g_sub_id, 0);
@@ -128,7 +132,12 @@ static void zan_pion_detach(int32_t sid) {
 
 ''' + slots + copy + attach + detach + r'''
 
+static int slot_live(int32_t sid) {
+  return sid > 0 && sid < ZAN_MAX_SURFACES && (g_hosts[sid].active || g_hosts[sid].host_ctx != NULL);
+}
+
 static void reset(void) {
+  g_slot_live = slot_live;
   g_capture = NULL; g_sub = NULL; g_sub_id = 0; g_subclass_fails = 0; g_next_sid = 5; g_log_n = 0;
   g_last_flags_wid = 0; g_last_flags = 0;
 }
@@ -201,12 +210,13 @@ int main(void) {
   sid = zan_invar_attach("context_menu", 12, 1, &vt, (void*)3);
   assert(sid == 5 && g_hosts[5].active && g_last_flags_wid == 5 &&
          g_last_flags == ZAN_INVAR_EMBED_NON_ACTIVATING && g_sub == NULL);
-  // 5) detaching while the surface holds mouse capture releases capture BEFORE Pion teardown
+  // 5) detaching while the surface holds mouse capture: the bridge clears the slot and leaves the capture
+  // release to Invar's mb_embed_detach (invar@e1829767), which the mock Pion teardown stands in for
   g_capture = &g_wnd;
   g_log_n = 0;
   zan_invar_detach(sid);
-  assert(g_capture == NULL && said("ReleaseCapture") >= 0 &&
-         said("pion detach") > said("ReleaseCapture") && !g_hosts[5].active);
+  assert(said("ReleaseCapture") < 0 && said("pion detach") >= 0 && said("slot live at pion detach") < 0 &&
+         g_capture == NULL && !g_hosts[5].active);
 
   reset();
   sid = zan_invar_attach_ex("drag_card", 9, 1,
