@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <limits>
@@ -688,6 +689,28 @@ inline int NextPageMenuEpoch(int& counter) {
     ++counter;
   }
   return counter;
+}
+
+// Whether a `pageMenuMeasured` report from Pion should be accepted to resize a
+// menu level. Rejects non-finite/non-positive dimensions, stale epochs (when
+// `epoch` is provided; absent epoch stays accepted for older Pion DLLs), and
+// empty 0-row capsule heights (<= 2 * (shadow + card pad)) when the level has
+// rows.
+inline bool PageMenuAcceptMeasuredBounds(int current_epoch,
+                                         std::optional<int> reported_epoch,
+                                         bool level_has_rows,
+                                         double w,
+                                         double h) {
+  if (!std::isfinite(w) || !std::isfinite(h) || w <= 0.0 || h <= 0.0) {
+    return false;
+  }
+  if (reported_epoch.has_value() && *reported_epoch != current_epoch) {
+    return false;
+  }
+  if (level_has_rows && h <= 2.0 * (kPageMenuShadowPad + kPageMenuCardPad)) {
+    return false;
+  }
+  return true;
 }
 
 }  // namespace zan

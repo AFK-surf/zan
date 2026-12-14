@@ -217,7 +217,7 @@ test "page menu edge: initial real nested same epoch update" {
       let calls = PmCalls::{calls: []}
       let t = ui::Tester::tree(
         fn(r : view::View) -> Unit {
-          r.pick(fn() { state.get().level },fn(root : view::View, _lv : Int) -> Unit {
+          r.pick(fn() { state.get().level }, at_once=true, fn(root : view::View, _lv : Int) -> Unit {
             let _ = root.fill()
             build_page_menu_level(root,state,fn(m : String,p : String){ calls.calls.push((m,p)) })
           })

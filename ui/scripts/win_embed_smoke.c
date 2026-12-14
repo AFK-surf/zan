@@ -57,8 +57,39 @@ static int g_toolbar_toggle_count = 0;
 static char g_last_nav[512];
 static float g_last_drag_w = 0.0f;
 static int g_menu_measured;
+static int g_menu_measure_count;
+static int g_menu_empty_measure_count;
+static double g_menu_last_h;
+static int g_menu_last_epoch;
 static int g_menu_activations;
 static int g_menu_target;
+
+static int parse_json_number_field(const char* json, uint32_t len, const char* key, double* out) {
+  if (!json || !key || !out) return 0;
+  char pat[64];
+  int plen = snprintf(pat, sizeof(pat), "\"%s\":", key);
+  if (plen <= 0 || (uint32_t)plen >= len) return 0;
+  for (uint32_t i = 0; i + (uint32_t)plen < len; ++i) {
+    if (memcmp(json + i, pat, (size_t)plen) == 0) {
+      char buf[64];
+      uint32_t pos = i + (uint32_t)plen;
+      uint32_t n = 0;
+      while (pos + n < len && n < sizeof(buf) - 1) {
+        char c = json[pos + n];
+        if ((c >= '0' && c <= '9') || c == '.' || c == '-') {
+          buf[n++] = c;
+        } else {
+          break;
+        }
+      }
+      if (n == 0) return 0;
+      buf[n] = '\0';
+      *out = atof(buf);
+      return 1;
+    }
+  }
+  return 0;
+}
 
 static void on_invoke_json(void* host_ctx,
                            uint64_t req_id,
@@ -73,6 +104,18 @@ static void on_invoke_json(void* host_ctx,
   }
   if (method_len == 16 && memcmp(method, "pageMenuMeasured", 16) == 0) {
     g_menu_measured = 1;
+    g_menu_measure_count++;
+    double h = 0.0;
+    double ep = 0.0;
+    if (parse_json_number_field(params_json, params_len, "h", &h)) {
+      g_menu_last_h = h;
+      if (h <= 40.0) {
+        g_menu_empty_measure_count++;
+      }
+    }
+    if (parse_json_number_field(params_json, params_len, "epoch", &ep)) {
+      g_menu_last_epoch = (int)ep;
+    }
   } else if (method_len == 16 && memcmp(method, "pageMenuActivate", 16) == 0) {
     const char expected[] = "{\"epoch\":7,\"path\":[1],\"flags\":0}";
     ++g_menu_activations;
@@ -613,6 +656,168 @@ static int check_page_menu(HWND owner, const ZanInvarHostVtable* vt,
          g_destroyed_at);
   DestroyWindow(popup);
   return ok && let_go;
+}
+
+static int menu_measured_epoch_8(void* ctx) {
+  (void)ctx;
+  return g_menu_last_epoch == 8 && g_menu_last_h >= 240.0;
+}
+
+static int menu_measured_epoch_9(void* ctx) {
+  (void)ctx;
+  return g_menu_last_epoch == 9 && g_menu_last_h >= 240.0;
+}
+
+static int check_page_menu_warm_reopen(HWND owner,
+                                       const ZanInvarHostVtable* vt,
+                                       zan_invar_attach_fn attach,
+                                       zan_invar_native_view_fn view,
+                                       zan_invar_push_snapshot_fn push,
+                                       zan_invar_detach_fn detach,
+                                       zan_invar_clear_visual_fn clear_visual,
+                                       zan_invar_present_now_ex_fn present_now_ex) {
+  g_menu_measured = 0;
+  g_menu_measure_count = 0;
+  g_menu_empty_measure_count = 0;
+  g_menu_last_h = 0.0;
+  g_menu_last_epoch = 0;
+
+  HWND popup = CreateWindowExW(WS_EX_NOACTIVATE, L"ZanWinEmbedSmokeHost", L"MenuWarm",
+      WS_POPUP, 40, 40, 320, 360, owner, NULL, GetModuleHandleW(NULL), NULL);
+  if (!popup) return 0;
+  int32_t sid = attach("context_menu", 12, 1, vt, (void*)4);
+  HWND child = sid > 0 ? (HWND)view(sid) : NULL;
+  if (!child) {
+    DestroyWindow(popup);
+    return 0;
+  }
+  SetParent(child, popup);
+  SetWindowPos(child, HWND_TOP, 0, 0, 320, 360, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+
+  const char snap7[] =
+      "{\"pageMenuOnly\":true,\"menu\":{\"epoch\":7,\"level\":0,\"items\":["
+      "{\"type\":\"command\",\"id\":1,\"label\":\"Back\"},"
+      "{\"type\":\"command\",\"id\":2,\"label\":\"Forward\"},"
+      "{\"type\":\"command\",\"id\":3,\"label\":\"Reload\"},"
+      "{\"type\":\"command\",\"id\":4,\"label\":\"Save as...\"},"
+      "{\"type\":\"command\",\"id\":5,\"label\":\"Print...\"},"
+      "{\"type\":\"command\",\"id\":6,\"label\":\"Open in reading mode\"},"
+      "{\"type\":\"command\",\"id\":7,\"label\":\"View page source\"},"
+      "{\"type\":\"command\",\"id\":8,\"label\":\"Inspect\"}]}}";
+  push(sid, snap7, sizeof(snap7) - 1);
+  ShowWindow(popup, SW_SHOWNOACTIVATE);
+  SetWindowPos(child, HWND_TOP, 0, 0, 320, 360, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+  if (present_now_ex) {
+    (void)present_now_ex(sid, ZAN_INVAR_PRESENT_NO_DWM_FLUSH);
+  }
+  if (!g_menu_measured) {
+    (void)pump_until(menu_measured, NULL, 2500);
+  }
+  const int open1_ok = (g_menu_measure_count >= 1) &&
+                       (g_menu_empty_measure_count == 0) &&
+                       (g_menu_last_h >= 240.0) &&
+                       (g_menu_last_epoch == 7);
+  const double h1 = g_menu_last_h;
+
+  // Park and explicitly shrink popup/child to stale 236x32 capsule size:
+  // must emit 0 empty-capsule pageMenuMeasured reports.
+  ShowWindow(popup, SW_HIDE);
+  const char snap_empty[] =
+      "{\"pageMenuOnly\":true,\"menu\":{\"epoch\":0,\"level\":0,\"items\":[],"
+      "\"path\":[],\"subRect\":[0,0,0,0],\"iconScope\":\"\"}}";
+  push(sid, snap_empty, sizeof(snap_empty) - 1);
+  if (clear_visual) {
+    (void)clear_visual(sid);
+  }
+  SetWindowPos(popup, NULL, 40, 40, 236, 32, SWP_NOZORDER | SWP_NOACTIVATE);
+  SetWindowPos(child, NULL, 0, 0, 236, 32, SWP_NOZORDER | SWP_NOACTIVATE);
+  pump_ms(50);
+  const int park_empty_count = g_menu_empty_measure_count;
+
+  // Escape-from-236x32 check (epoch=8): even if first present runs at 236x32,
+  // page_menu.pion must immediately report full natural height >= 240pt.
+  const int before_escape_count = g_menu_measure_count;
+  g_menu_last_h = 0.0;
+  g_menu_last_epoch = 0;
+  const char snap8[] =
+      "{\"pageMenuOnly\":true,\"menu\":{\"epoch\":8,\"level\":0,\"items\":["
+      "{\"type\":\"command\",\"id\":1,\"label\":\"Back\"},"
+      "{\"type\":\"command\",\"id\":2,\"label\":\"Forward\"},"
+      "{\"type\":\"command\",\"id\":3,\"label\":\"Reload\"},"
+      "{\"type\":\"command\",\"id\":4,\"label\":\"Save as...\"},"
+      "{\"type\":\"command\",\"id\":5,\"label\":\"Print...\"},"
+      "{\"type\":\"command\",\"id\":6,\"label\":\"Open in reading mode\"},"
+      "{\"type\":\"command\",\"id\":7,\"label\":\"View page source\"},"
+      "{\"type\":\"command\",\"id\":8,\"label\":\"Inspect\"}]}}";
+  push(sid, snap8, sizeof(snap8) - 1);
+  ShowWindow(popup, SW_SHOWNOACTIVATE);
+  if (present_now_ex) {
+    (void)present_now_ex(sid, ZAN_INVAR_PRESENT_NO_DWM_FLUSH);
+  }
+  if (g_menu_last_epoch != 8) {
+    (void)pump_until(menu_measured_epoch_8, NULL, 2500);
+  }
+  const int escape_ok = (g_menu_measure_count > before_escape_count) &&
+                        (g_menu_empty_measure_count == 0) &&
+                        (g_menu_last_h >= 240.0) &&
+                        (g_menu_last_epoch == 8);
+  const double h_escape = g_menu_last_h;
+
+  // Park again and force stale default attach size (240x600), then reopen
+  // epoch=9 following Show()'s exact order: Push -> ShowWindow(SW_SHOWNOACTIVATE)
+  // -> SetWindowPos(child to new target 340x320) -> present_now_ex. Verify
+  // GetClientRect(child) reflects the synced 340x320 bounds (never stale).
+  ShowWindow(popup, SW_HIDE);
+  push(sid, snap_empty, sizeof(snap_empty) - 1);
+  if (clear_visual) {
+    (void)clear_visual(sid);
+  }
+  SetWindowPos(popup, NULL, 40, 40, 240, 600, SWP_NOZORDER | SWP_NOACTIVATE);
+  SetWindowPos(child, NULL, 0, 0, 240, 600, SWP_NOZORDER | SWP_NOACTIVATE);
+  pump_ms(50);
+
+  const int before_reopen_count = g_menu_measure_count;
+  g_menu_last_h = 0.0;
+  g_menu_last_epoch = 0;
+  const char snap9[] =
+      "{\"pageMenuOnly\":true,\"menu\":{\"epoch\":9,\"level\":0,\"items\":["
+      "{\"type\":\"command\",\"id\":1,\"label\":\"Back\"},"
+      "{\"type\":\"command\",\"id\":2,\"label\":\"Forward\"},"
+      "{\"type\":\"command\",\"id\":3,\"label\":\"Reload\"},"
+      "{\"type\":\"command\",\"id\":4,\"label\":\"Save as...\"},"
+      "{\"type\":\"command\",\"id\":5,\"label\":\"Print...\"},"
+      "{\"type\":\"command\",\"id\":6,\"label\":\"Open in reading mode\"},"
+      "{\"type\":\"command\",\"id\":7,\"label\":\"View page source\"},"
+      "{\"type\":\"command\",\"id\":8,\"label\":\"Inspect\"}]}}";
+  push(sid, snap9, sizeof(snap9) - 1);
+  ShowWindow(popup, SW_SHOWNOACTIVATE);
+  SetWindowPos(popup, NULL, 40, 40, 340, 320, SWP_NOZORDER | SWP_NOACTIVATE);
+  SetWindowPos(child, HWND_TOP, 0, 0, 340, 320, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+  if (present_now_ex) {
+    (void)present_now_ex(sid, ZAN_INVAR_PRESENT_NO_DWM_FLUSH);
+  }
+  if (g_menu_last_epoch != 9) {
+    (void)pump_until(menu_measured_epoch_9, NULL, 2500);
+  }
+  RECT rc = {0, 0, 0, 0};
+  const int client_ok = GetClientRect(child, &rc) && rc.right == 340 && rc.bottom == 320;
+  const int open2_ok = client_ok &&
+                       (g_menu_measure_count > before_reopen_count) &&
+                       (g_menu_empty_measure_count == 0) &&
+                       (g_menu_last_h >= 240.0) &&
+                       (g_menu_last_epoch == 9);
+  const double h2 = g_menu_last_h;
+  const int ok = open1_ok && (park_empty_count == 0) && escape_ok && open2_ok;
+
+  printf("{\"pageMenuWarmReopen\":%s,\"h1\":%.1f,\"hEscape\":%.1f,\"h2\":%.1f,\"clientW\":%ld,\"clientH\":%ld,\"emptyMeasures\":%d,\"epoch2\":%d}\n",
+         ok ? "true" : "false", h1, h_escape, h2, (long)rc.right, (long)rc.bottom,
+         g_menu_empty_measure_count, g_menu_last_epoch);
+
+  ShowWindow(child, SW_HIDE);
+  SetParent(child, HWND_MESSAGE);
+  detach(sid);
+  DestroyWindow(popup);
+  return ok;
 }
 
 #ifndef DWMWA_CLOAK
@@ -1402,6 +1607,16 @@ int main(int argc, char** argv) {
     }
     fprintf(stderr, "FAIL: page menu focus/capture or command (measured=%d, activations=%d, target=%d)\n",
             g_menu_measured, g_menu_activations, g_menu_target);
+    return 1;
+  }
+
+  if (!check_page_menu_warm_reopen(host_side, &vt, fn_attach, fn_view, fn_push,
+                                   fn_detach, fn_clear_visual, fn_present_now_ex)) {
+    if (uia) {
+      uia->lpVtbl->Release(uia);
+    }
+    fprintf(stderr, "FAIL: page menu warm reopen (measures=%d, emptyMeasures=%d, lastH=%.1f, lastEpoch=%d)\n",
+            g_menu_measure_count, g_menu_empty_measure_count, g_menu_last_h, g_menu_last_epoch);
     return 1;
   }
 
