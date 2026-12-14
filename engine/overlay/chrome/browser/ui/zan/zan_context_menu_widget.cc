@@ -15,6 +15,7 @@
 #include "base/timer/timer.h"
 #include "build/build_config.h"
 #include "chrome/browser/ui/zan/zan_context_menu_policy.h"
+#include "chrome/browser/ui/zan/zan_drag_overlay_widget.h"
 #include "chrome/browser/ui/zan/zan_invar_abi.h"
 #include "chrome/browser/ui/zan/zan_invar_loader.h"
 #include "chrome/browser/ui/zan/zan_invar_sidebar.h"
@@ -960,6 +961,7 @@ std::unique_ptr<ZanContextMenuWidget::Level> ZanContextMenuWidget::CreateLevel(
   lv->surface_id = attach();
   while (lv->surface_id <= 0 &&
          (ReclaimOneWarmMenu() || ZanOverlayWidget::ReclaimOneHiddenOverlay() ||
+          ZanDragOverlayWidget::ReclaimOneHidden() ||
           ZanToastWidget::ReclaimOneToast())) {
     lv->surface_id = attach();
   }

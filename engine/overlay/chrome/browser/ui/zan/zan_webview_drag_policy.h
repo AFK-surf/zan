@@ -1,0 +1,194 @@
+#ifndef CHROME_BROWSER_UI_ZAN_ZAN_WEBVIEW_DRAG_POLICY_H_
+#define CHROME_BROWSER_UI_ZAN_ZAN_WEBVIEW_DRAG_POLICY_H_
+
+#include <algorithm>
+#include <cmath>
+#include <string>
+#include <string_view>
+#include <vector>
+
+namespace zan {
+
+// Pure, Chromium-free hit-testing, hysteresis, and drop-action planning for
+// dragging a sidebar tab over the WebView (Split View), another Zan window,
+// or outside the window (Tab Tear-off into a new window).
+
+inline constexpr double kWebViewSplitCenterHysteresisDip = 18.0;
+inline constexpr double kTabTearOffMarginDip = 28.0;
+inline constexpr int kDragOverlayHideDelayMs = 180;
+
+enum class WebViewDragZone {
+  kSidebar,
+  kWebViewLeft,
+  kWebViewRight,
+  kWebViewBlocked,
+  kOtherWindow,
+  kDetachNewWindow,
+  kCancel,
+};
+
+inline std::string_view WebViewDragZoneToString(WebViewDragZone zone) {
+  switch (zone) {
+    case WebViewDragZone::kSidebar: return "sidebar";
+    case WebViewDragZone::kWebViewLeft: return "webview_left";
+    case WebViewDragZone::kWebViewRight: return "webview_right";
+    case WebViewDragZone::kWebViewBlocked: return "webview_blocked";
+    case WebViewDragZone::kOtherWindow: return "other_window";
+    case WebViewDragZone::kDetachNewWindow: return "detach_new_window";
+    case WebViewDragZone::kCancel: return "cancel";
+  }
+  return "cancel";
+}
+
+struct WebViewDragPoint {
+  double x = 0.0;
+  double y = 0.0;
+};
+
+struct WebViewDragRect {
+  double x = 0.0;
+  double y = 0.0;
+  double w = 0.0;
+  double h = 0.0;
+
+  bool IsEmpty() const { return !std::isfinite(w) || !std::isfinite(h) || w <= 0.0 || h <= 0.0; }
+  bool Contains(double px, double py) const {
+    return !IsEmpty() && std::isfinite(px) && std::isfinite(py) &&
+           px >= x && px < x + w && py >= y && py < y + h;
+  }
+  bool Contains(const WebViewDragPoint& p) const { return Contains(p.x, p.y); }
+  bool IsOutsideByAtLeast(double px, double py, double margin) const {
+    if (IsEmpty() || !std::isfinite(px) || !std::isfinite(py)) return false;
+    const double m = std::max(0.0, margin);
+    const double dx = std::max(0.0, std::max(x - px, px - (x + w)));
+    const double dy = std::max(0.0, std::max(y - py, py - (y + h)));
+    return dx >= m || dy >= m;
+  }
+};
+
+struct WebViewDragOtherWindow {
+  std::string window_id;
+  std::string title;
+  WebViewDragRect bounds_screen;
+};
+
+struct WebViewDragZoneInput {
+  WebViewDragPoint cursor_screen;
+  WebViewDragRect browser_client_screen;
+  WebViewDragRect sidebar_screen;
+  WebViewDragRect webview_screen;
+  WebViewDragZone prev_zone = WebViewDragZone::kSidebar;
+  bool can_split_with_active = false;
+  bool can_detach_to_new_window = false;
+  std::vector<WebViewDragOtherWindow> other_windows;
+  double center_hysteresis_dip = kWebViewSplitCenterHysteresisDip;
+  double tear_off_margin_dip = kTabTearOffMarginDip;
+};
+
+struct WebViewDragZoneResult {
+  WebViewDragZone zone = WebViewDragZone::kCancel;
+  std::string target_window_id;
+  std::string target_window_title;
+};
+
+inline WebViewDragZoneResult PlanWebViewDragZone(const WebViewDragZoneInput& in) {
+  WebViewDragZoneResult out;
+  if (!std::isfinite(in.cursor_screen.x) || !std::isfinite(in.cursor_screen.y)) {
+    out.zone = WebViewDragZone::kCancel;
+    return out;
+  }
+  if (in.sidebar_screen.Contains(in.cursor_screen)) {
+    out.zone = WebViewDragZone::kSidebar;
+    return out;
+  }
+  if (in.webview_screen.Contains(in.cursor_screen)) {
+    if (!in.can_split_with_active) {
+      out.zone = WebViewDragZone::kWebViewBlocked;
+      return out;
+    }
+    const double mid_x = in.webview_screen.x + in.webview_screen.w * 0.5;
+    const double hyst = std::min(std::max(0.0, in.center_hysteresis_dip),
+                                 in.webview_screen.w * 0.45);
+    if (in.prev_zone == WebViewDragZone::kWebViewLeft &&
+        in.cursor_screen.x < mid_x + hyst) {
+      out.zone = WebViewDragZone::kWebViewLeft;
+    } else if (in.prev_zone == WebViewDragZone::kWebViewRight &&
+               in.cursor_screen.x > mid_x - hyst) {
+      out.zone = WebViewDragZone::kWebViewRight;
+    } else {
+      out.zone = (in.cursor_screen.x < mid_x) ? WebViewDragZone::kWebViewLeft
+                                              : WebViewDragZone::kWebViewRight;
+    }
+    return out;
+  }
+  if (in.browser_client_screen.Contains(in.cursor_screen)) {
+    out.zone = WebViewDragZone::kCancel;
+    return out;
+  }
+  for (const auto& win : in.other_windows) {
+    if (!win.window_id.empty() && win.bounds_screen.Contains(in.cursor_screen)) {
+      out.zone = WebViewDragZone::kOtherWindow;
+      out.target_window_id = win.window_id;
+      out.target_window_title = win.title;
+      return out;
+    }
+  }
+  if (in.can_detach_to_new_window &&
+      in.browser_client_screen.IsOutsideByAtLeast(
+          in.cursor_screen.x, in.cursor_screen.y, in.tear_off_margin_dip)) {
+    out.zone = WebViewDragZone::kDetachNewWindow;
+    return out;
+  }
+  out.zone = WebViewDragZone::kCancel;
+  return out;
+}
+
+enum class WebViewDragDropActionKind {
+  kNone,
+  kPairLeft,
+  kPairRight,
+  kMoveToWindow,
+  kDetachNewWindow,
+};
+
+struct WebViewDragDropAction {
+  WebViewDragDropActionKind kind = WebViewDragDropActionKind::kNone;
+  int source_tab_id = -1;
+  int target_tab_id = -1;
+  std::string target_window_id;
+};
+
+inline WebViewDragDropAction PlanWebViewDragDropAction(
+    WebViewDragZone zone,
+    int source_tab_id,
+    int active_tab_id,
+    std::string_view target_window_id) {
+  WebViewDragDropAction action;
+  if (source_tab_id <= 0) return action;
+  if ((zone == WebViewDragZone::kWebViewLeft ||
+       zone == WebViewDragZone::kWebViewRight) &&
+      active_tab_id > 0 && active_tab_id != source_tab_id) {
+    action.kind = (zone == WebViewDragZone::kWebViewLeft)
+                      ? WebViewDragDropActionKind::kPairLeft
+                      : WebViewDragDropActionKind::kPairRight;
+    action.source_tab_id = source_tab_id;
+    action.target_tab_id = active_tab_id;
+  } else if (zone == WebViewDragZone::kOtherWindow &&
+             !target_window_id.empty()) {
+    action.kind = WebViewDragDropActionKind::kMoveToWindow;
+    action.source_tab_id = source_tab_id;
+    action.target_window_id = std::string(target_window_id);
+  } else if (zone == WebViewDragZone::kDetachNewWindow) {
+    action.kind = WebViewDragDropActionKind::kDetachNewWindow;
+    action.source_tab_id = source_tab_id;
+  }
+  return action;
+}
+
+inline bool ShouldShowDragOverlay(WebViewDragZone zone, bool active) {
+  return active && zone != WebViewDragZone::kSidebar;
+}
+
+}  // namespace zan
+
+#endif  // CHROME_BROWSER_UI_ZAN_ZAN_WEBVIEW_DRAG_POLICY_H_

@@ -33,6 +33,7 @@
 #include "chrome/browser/ui/zan/zan_tab_tearoff_policy.h"
 #include "chrome/browser/ui/zan/zan_toast_policy.h"
 #include "chrome/browser/ui/zan/zan_updater_policy.h"
+#include "chrome/browser/ui/zan/zan_webview_drag_policy.h"
 #include "chrome/browser/ui/zan/zan_win_layout_policy.h"
 #include "chrome/common/chrome_version.h"
 #include "components/prefs/pref_change_registrar.h"
@@ -64,6 +65,7 @@ namespace zan {
 
 class ZanBoostManager;
 class ZanDownloadObserver;
+class ZanDragOverlayWidget;
 class ZanExtensionsBridge;
 class ZanOmniboxSession;
 class ZanShellView;
@@ -144,6 +146,8 @@ class ZanInvarSidebar : public TabStripModelObserver,
   bool OnAddedToWidget();
   void OnRemovedFromWidget();
   void OnHostBoundsChanged();
+  void SetDragOverlay(ZanDragOverlayWidget* drag_overlay);
+  void CancelActiveTabDrag(bool immediate, bool async_hide = false);
   void SetInsets(int top_inset, int leading_inset);
   void SetFlyoutCornerRadii(int top_radius_dip, int bottom_radius_dip);
   void MarkExplicitSidebarToggle(bool target_collapsed);
@@ -362,6 +366,21 @@ class ZanInvarSidebar : public TabStripModelObserver,
                              const base::DictValue& params,
                              int32_t reply_surface_id,
                              uint64_t req_id);
+  void HandleTabDragUpdate(TabStripModel* model,
+                           const base::DictValue& params,
+                           int32_t reply_surface_id,
+                           uint64_t req_id);
+  void OnDragOverlayExternalHide();
+  void PostDragOverlayUpdate(base::DictValue payload, uint64_t drag_session_seq);
+  void PostDragOverlayFinishAndHide(base::DictValue inactive_payload);
+  void PostDragOverlayHideImmediately();
+  void ApplyPostedDragOverlayUpdate(uint64_t post_seq,
+                                    uint64_t drag_session_seq,
+                                    base::DictValue payload);
+  void ApplyPostedDragOverlayFinish(uint64_t post_seq,
+                                    base::DictValue inactive_payload);
+  void ApplyPostedDragOverlayHide(uint64_t post_seq);
+  std::vector<zan::WebViewDragOtherWindow> CollectOtherWindowsForDrag() const;
   void NotifyOtherSidebarsWindowListChanged(Profile* profile,
                                             bool exclude_self = true);
   zan::TabBatchView BuildTabBatchView(TabStripModel* model) const;
@@ -483,6 +502,20 @@ class ZanInvarSidebar : public TabStripModelObserver,
     raw_ptr<TabStripModel> source_model = nullptr;
     std::string profile_id;
   };
+
+  struct ActiveWebViewDragState {
+    bool active = false;
+    int tab_id = -1;
+    zan::WebViewDragZone last_zone = zan::WebViewDragZone::kSidebar;
+    std::string target_window_id;
+    std::string target_window_title;
+    uint64_t seq = 0;
+    uint64_t drag_session_seq = 0;
+  };
+
+  raw_ptr<ZanDragOverlayWidget> drag_overlay_ = nullptr;
+  ActiveWebViewDragState active_drag_state_;
+  uint64_t drag_overlay_post_seq_ = 0;
 
   base::CallbackListSubscription session_restored_subscription_;
   std::string active_space_id_;
