@@ -1,6 +1,5 @@
-import "codec"
-import "collections"
 import "headless"
+import "json"
 import "lg"
 import "proto"
 import "shell_ui"
@@ -10,7 +9,8 @@ import "view"
 
 /// One site's Boost as the host keeps it (`boosts[]`, its color a lowercase `#rrggbb` as the host has it): a tint, contrast and lightness, a smart dark mode, a type
 /// face, size and case, the elements zapped off its pages, and CSS of the person's own.
-#derive(Eq)
+#derive(Eq, Json)
+#json(rename_all = "camelCase")
 pub struct BoostItem {
   pub host : String
   pub enabled : Bool
@@ -101,23 +101,7 @@ fn boost_method(method : String) -> Bool {
 }
 
 /// `saveBoost`'s parameters, every field of the Boost.
-pub fn json_obj_boost(b : BoostItem) -> String {
-  let m : collections::OrderedMap[String, codec::Json] = collections::OrderedMap::new()
-  m.set("host", codec::Json::string(b.host))
-  m.set("enabled", codec::Json::boolean(b.enabled))
-  m.set("colorHex", codec::Json::string(b.color_hex))
-  m.set("colorContrast", codec::Json::number(b.color_contrast.to_double()))
-  m.set("colorLightness", codec::Json::number(b.color_lightness.to_double()))
-  m.set("invert", codec::Json::boolean(b.invert))
-  m.set("fontFamily", codec::Json::string(b.font_family))
-  m.set("fontSizePct", codec::Json::number(b.font_size_pct.to_double()))
-  m.set("textCase", codec::Json::string(b.text_case))
-  let zaps : Array[codec::Json] = []
-  for z in b.zapped_selectors { zaps.push(codec::Json::string(z)) }
-  m.set("zappedSelectors", codec::Json::array(zaps))
-  m.set("customCss", codec::Json::string(b.custom_css))
-  codec::Json::object(m).stringify()
-}
+pub fn json_obj_boost(b : BoostItem) -> String { json::to_string(b) }
 
 /// The page's Boost, or none yet.
 fn boost_find(store : SidebarStore, host : String) -> Option[BoostItem] {
@@ -149,14 +133,18 @@ fn boost_put(store : SidebarStore, b : BoostItem) -> Unit {
   (store.invoke)("saveBoost", json_obj_boost(b))
 }
 
+/// `toggleBoost`'s parameters.
+#derive(Json)
+struct BoostToggle {
+  host : String
+  enabled : Bool
+}
+
 fn boost_turn(store : SidebarStore, host : String, on : Bool) -> Unit {
   match boost_find(store, host) {
     Some(b) => {
       boost_edit(store, host, fn(x) { Some(BoostItem::{ ..x, enabled: on }) })
-      let m : collections::OrderedMap[String, codec::Json] = collections::OrderedMap::new()
-      m.set("host", codec::Json::string(b.host))
-      m.set("enabled", codec::Json::boolean(on))
-      (store.invoke)("toggleBoost", codec::Json::object(m).stringify())
+      (store.invoke)("toggleBoost", json::to_string(BoostToggle::{ host: b.host, enabled: on }))
     }
     None => if on { boost_put(store, BoostItem::blank(host)) }
   }

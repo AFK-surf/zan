@@ -1,7 +1,9 @@
 #!/usr/bin/env bash
-# Fetches the pinned public infrastructure dependency (`AFK-surf/invar`) into
-# `ui/deps/` using a zero-symlink layout that works identically on macOS,
-# Linux, and Windows (Git Bash).
+# Fetches the pinned public infrastructure dependencies into `ui/deps/` using a
+# zero-symlink layout that works identically on macOS, Linux, and Windows (Git Bash):
+# `AFK-surf/invar` in full, and only the `std/` of `AFK-surf/pion` (the standard
+# library `{ std = true }` dependencies resolve in through `PION_SRC=ui/deps/pion`),
+# both at the revisions `ui/deps.env` pins.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
@@ -25,6 +27,7 @@ checkout_pinned() {
   local repo="$1"
   local rev="$2"
   local dest="$3"
+  local sparse="${4:-}"
   if [ -e "$dest/.git" ]; then
     local cur
     cur="$(git -C "$dest" rev-parse HEAD 2>/dev/null || true)"
@@ -44,9 +47,12 @@ checkout_pinned() {
     local parent
     parent="$(dirname "$dest")"
     mkdir -p "$parent"
-    TMP_STAGE="$(mktemp -d "${parent}/.fetch-invar.XXXXXX")"
+    TMP_STAGE="$(mktemp -d "${parent}/.fetch-$(basename "$dest").XXXXXX")"
     trap 'rm -rf "${TMP_STAGE:-}"' EXIT INT TERM
     git clone --filter=blob:none --no-checkout "$repo" "$TMP_STAGE/repo"
+    if [ -n "$sparse" ]; then
+      git -C "$TMP_STAGE/repo" sparse-checkout set "$sparse"
+    fi
     git -C "$TMP_STAGE/repo" fetch --depth=1 origin "$rev"
     git -C "$TMP_STAGE/repo" checkout --detach --no-overwrite-ignore "$rev"
     if atomic_publish_dir "$TMP_STAGE/repo" "$dest"; then
@@ -70,3 +76,4 @@ checkout_pinned() {
 }
 
 checkout_pinned "${INVAR_REPO_URL:-https://github.com/AFK-surf/invar.git}" "$INVAR_REV" "$ROOT/ui/deps/invar"
+checkout_pinned "${PION_REPO_URL:-https://github.com/AFK-surf/pion.git}" "$PION_REV" "$ROOT/ui/deps/pion" std

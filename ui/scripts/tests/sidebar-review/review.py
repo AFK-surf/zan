@@ -226,6 +226,7 @@ def main():
     p.add_argument('--repo',type=Path,default=Path.cwd())
     p.add_argument('--base');p.add_argument('--head',required=True)
     p.add_argument('--invar',type=Path,help='pinned Invar checkout; defaults to <repo>/ui/deps/invar')
+    p.add_argument('--pion',type=Path,help='pinned Pion std/ checkout (fetch-deps.sh); defaults to <repo>/ui/deps/pion when present')
     p.add_argument('--chromium-src',type=Path,help='M160 git checkout or trusted clean source snapshot; default fetch pinned files')
     p.add_argument('--out',type=Path,required=True,help='new directory; all generated sources and results stay here')
     p.add_argument('--sweep', action='store_true', help='also check both directions across gesture boundaries at asymmetric interruption times')
@@ -235,6 +236,10 @@ def main():
     if args.mode=='cold-inputs':return check_cold_inputs(repo,args.head,out,args.chromium_src)
     if not args.base:p.error('--base is required for --mode '+args.mode)
     inv=(args.invar or repo/'ui/deps/invar').resolve()
+    pion=(args.pion or repo/'ui/deps/pion').resolve()
+    if not (pion/'std/os/pion.toml').is_file():
+        if args.pion:raise ValueError(f'--pion {pion} has no std/os/pion.toml')
+        pion=None
     cfg=json.loads(args.cases.read_text())
     if args.sweep:
         for profile in (300,400):
@@ -250,6 +255,7 @@ def main():
         pin=dict(l.split('=',1) for l in (root/'ui/deps.env').read_text().splitlines() if l.startswith(('INVAR_REV=','PION_REV=')))
         if git(inv,'rev-parse','HEAD').decode().strip()!=pin['INVAR_REV']:raise ValueError('Invar pin mismatch for '+name)
         (root/'ui/deps').mkdir(exist_ok=True);(root/'ui/deps/invar').symlink_to(inv,target_is_directory=True)
+        if pion:(root/'ui/deps/pion').symlink_to(pion,target_is_directory=True)
         print(name,revs[name],flush=True)
         if args.mode=='legacy':
             rows=legacy_frames(HERE.parent/'legacy-045/expected.csv');write_csv(tests/'frames.csv',rows)

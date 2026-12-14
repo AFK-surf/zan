@@ -174,7 +174,13 @@ if (!skipBuild) {
   console.log(`Building native GPU UI DLL (${invarLibPath}) ...`);
   fs.mkdirSync(path.dirname(invarLibPath), { recursive: true });
   const pionc = process.env.PIONC || "pionc";
-  run(pionc, ["build", "--no-main", "--emit-cdylib", invarLibPath, "ui/packages/zan_shell"], { cwd: rootDir });
+  // `{ std = true }` dependencies resolve in `$PION_SRC/std`: the std/ fetch-deps.sh pins in ui/deps/pion unless set
+  // (as verify-native-ui.sh does).
+  const env = { ...process.env };
+  if (!env.PION_SRC && fs.existsSync(path.join(rootDir, "ui/deps/pion/std/os/pion.toml"))) {
+    env.PION_SRC = path.join(rootDir, "ui/deps/pion");
+  }
+  run(pionc, ["build", "--no-main", "--emit-cdylib", invarLibPath, "ui/packages/zan_shell"], { cwd: rootDir, env });
 }
 assertNativeInvarLib(invarLibPath, "win32");
 
