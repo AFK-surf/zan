@@ -1738,7 +1738,7 @@ pub struct SidebarStore {
   pub pending_invokes : Map[Int64, (String, String, Int, Int)]
   pub pending_select_fav_fid : signals::Ref[String]
   pub pending_select_favs : Map[Int64, String]
-  ///| The host's last snapshot while a drag-to-split change is drawn ahead of it (`apply_split_ahead`): put back if the
+  ///| The host's last snapshot while a tab dropped in the sidebar is drawn ahead of it (`draw_ahead`): put back if the
   ///| host refuses the change, dropped once the host tells a snapshot of its own.
   split_ahead_of : signals::Ref[Option[SidebarSnapshot]]
   split_ahead_on : signals::Ref[Bool]
@@ -2495,18 +2495,23 @@ pub fn SidebarStore::apply_snapshot(self : SidebarStore, snap : SidebarSnapshot)
   }
 }
 
-///| Calls `method` for a pair made, swapped or split by a drop, drawn at once as `tabs` ahead of the host's snapshot of
-///| it (the dropped row never springs back to where it was for the frames the host takes). The host's own snapshot, or
-///| its yes to this call, then stands; its no puts its last snapshot back (`handle_invoke_reply`).
-pub fn SidebarStore::call_split_ahead(self : SidebarStore, tabs : Array[TabItem], method : String, args : String) -> Unit {
+///| A tab dropped in the sidebar (moved, paired, swapped or split) drawn at once as `tabs`, ahead of the host's snapshot
+///| of it (the dropped row never springs back for the frames the host takes), the rows it moves easing to their places
+///| (`shell_tab_rows_settle`). The host's own snapshot, or its yes to the call made with `call_ahead`, then stands; its
+///| no puts its last snapshot back (`handle_invoke_reply`).
+pub fn SidebarStore::draw_ahead(self : SidebarStore, tabs : Array[TabItem]) -> Unit {
   // (neither carries the popup's close receipt: put back or drawn ahead, no popup closes again)
   let now = SidebarSnapshot::{ ..self.snapshot.untracked(), popup_closed: None }
   if self.split_ahead_of.v is None {
     self.split_ahead_of.v = Some(now)
   }
   self.split_ahead_on.v = true
-  self.apply_snapshot(SidebarSnapshot::{ ..now, tabs })
+  shell_ui::shell_tab_rows_settle(fn() { self.apply_snapshot(SidebarSnapshot::{ ..now, tabs }) })
   self.split_ahead_on.v = false
+}
+
+///| Calls `method`, the call whose answer settles what `draw_ahead` drew.
+pub fn SidebarStore::call_ahead(self : SidebarStore, method : String, args : String) -> Unit {
   self.split_ahead_calling.v = true
   (self.invoke)(method, args)
   self.split_ahead_calling.v = false

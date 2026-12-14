@@ -201,7 +201,10 @@ test "Split tab group drag preserves split contiguity before and after pair swap
           calls.clear()
           let end_ratio = if bottom { 0.85 } else { 0.15 }
           t.drag(x + w * 0.4, y + h * 0.5, u + j * 0.4, v + k * end_ratio, steps=12)
-          t.run_for(220.0)
+          t.run_for(350.0)
+          // (the host keeps its order: the move drawn ahead of it goes back once its copy has landed)
+          st.apply_snapshot(if rev { tm_snapshot([b, a, c, d]) } else { tm_snapshot([a, b, c, d]) })
+          t.run_for(300.0)
           let want = if bottom { 3 } else { left }
           if !calls.contains("{\"id\":4,\"beforeId\":\{want}}") {
             results.push("pin=\{pin} rev=\{rev} bottom=\{bottom} want=\{want} got=" + calls.join(","))
