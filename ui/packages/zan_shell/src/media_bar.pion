@@ -11,9 +11,8 @@ import "signals"
 import "ui"
 import "view"
 
-///| How long the tab on the bar may fall quiet and keep it: a call's pause between speakers, a breath, the gap to the
-///| next track (Chromium says a tab silent within a few hundred milliseconds of its sound stopping).
-pub let ZAN_MEDIA_GRACE_MS : Double = 5000.0
+///| How long the tab on the bar may fall quiet and keep it: as long as its row keeps its speaker.
+pub let ZAN_MEDIA_GRACE_MS : Double = shell_ui::SHELL_AUDIO_GRACE_MS
 
 ///| What the bar shows: the tab, its place among the tabs the bar could show, and how many those are.
 #derive(Eq)
