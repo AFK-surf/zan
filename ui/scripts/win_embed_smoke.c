@@ -412,6 +412,37 @@ static void save_client_bmp(HDC screen, HWND parent, const char* label, int phas
   if (mem) DeleteDC(mem);
 }
 
+// One BitBlt of the r x r screen square at (x0, y0) into `out` as GetPixel's COLORREFs (a GetPixel each makes
+// the compositor read the screen back each time). 0 when nothing could be read.
+static int capture_rect_colorrefs(HDC screen, int x0, int y0, int r, COLORREF* out) {
+  if (!screen || !out || r <= 0 || r > 64) return 0;
+  HDC mem = CreateCompatibleDC(screen);
+  BITMAPINFO bi = {0};
+  bi.bmiHeader.biSize = sizeof(bi.bmiHeader);
+  bi.bmiHeader.biWidth = r;
+  bi.bmiHeader.biHeight = -r;  // (top-down)
+  bi.bmiHeader.biPlanes = 1;
+  bi.bmiHeader.biBitCount = 32;
+  bi.bmiHeader.biCompression = BI_RGB;
+  void* bits = NULL;
+  HBITMAP dib = mem ? CreateDIBSection(mem, &bi, DIB_RGB_COLORS, &bits, NULL, 0) : NULL;
+  int ok = 0;
+  HGDIOBJ old = dib && bits ? SelectObject(mem, dib) : NULL;
+  if (old && old != HGDI_ERROR) {
+    const int blt = BitBlt(mem, 0, 0, r, r, screen, x0, y0, SRCCOPY | CAPTUREBLT) != 0;
+    const int flushed = GdiFlush() != 0;
+    HGDIOBJ restored = SelectObject(mem, old);
+    ok = blt && flushed && restored && restored != HGDI_ERROR;
+    for (int i = 0; ok && i < r * r; ++i) {
+      const uint8_t* p = (const uint8_t*)bits + (size_t)i * 4;  // (BGRX)
+      out[i] = RGB(p[2], p[1], p[0]);
+    }
+  }
+  if (mem) DeleteDC(mem);  // (before the DIB, which it may still hold)
+  if (dib) DeleteObject(dib);
+  return ok;
+}
+
 // The r x r top-left corner over each parent color: how much of the parent shows through each pixel (percent).
 static CornerLook sample_corner(const char* label, HWND parent, int r, zan_invar_tick_fn tick) {
   static COLORREF px[2][64 * 64];
@@ -428,8 +459,14 @@ static CornerLook sample_corner(const char* label, HWND parent, int r, zan_invar
       pump_ms(40);
     }
     HDC screen = GetDC(NULL);
-    for (int y = 0; y < r; ++y)
-      for (int x = 0; x < r; ++x) px[phase][y * r + x] = GetPixel(screen, origin.x + x, origin.y + y);
+    if (!screen || !capture_rect_colorrefs(screen, origin.x, origin.y, r, px[phase])) {
+      fprintf(stderr, "FAIL: [corner] %s: could not read the %dx%d screen corner at (%ld,%ld)\n", label, r, r,
+              origin.x, origin.y);
+      if (screen) ReleaseDC(NULL, screen);
+      SetClassLongPtrW(parent, GCLP_HBRBACKGROUND, 0);
+      DeleteObject(brush);
+      exit(1);
+    }
     save_client_bmp(screen, parent, label, phase);
     ReleaseDC(NULL, screen);
     SetClassLongPtrW(parent, GCLP_HBRBACKGROUND, 0);
