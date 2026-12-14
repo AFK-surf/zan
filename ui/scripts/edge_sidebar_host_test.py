@@ -23,7 +23,12 @@ Verifies:
      - P2-9 / P3-1 / P3-2 / P3-5: async `defer_delete=true` on profile switch, global `[320, 640]`
        pref persistence in `ResizePanel`, `ToggleApp` fails cleanly with `create_failed`,
        and live `active_browser_getter_` lookup.
-  6. Zero forbidden infra workarounds (SetWindowSubclass, responder hooks,
+  6. PR-2 rail: the 46 DIP NativeViewHost (`kZanEdgeSidebarRailViewId`) laid
+     out by the same SSOT `children()` match, an `edge_rail` Invar surface
+     mounted only while enabled (capability-gated, ABI detach order kept,
+     removed when off), pushes only to the surface it mounted, and only the
+     Edge sidebar's own RPCs forwarded from it.
+  7. Zero forbidden infra workarounds (SetWindowSubclass, responder hooks,
      in_present_now_, INFRA-WORKAROUND) in Edge sidebar files.
 
 Evidence tier: Mock host / static contract verification (no Chromium binary).
@@ -56,6 +61,8 @@ FORBIDDEN_PATTERNS = [
     "INFRA-WORKAROUND",
     "NSResponder",
     "method_exchangeImplementations",
+    "ReclaimOneHidden",
+    "at_moment",
 ]
 
 
@@ -161,7 +168,37 @@ def main() -> int:
     assert 'if (!GetOrCreateLiveContents(*app)) return Fail(error_out, "create_failed");' in ctrl_cc
     assert "active_browser_getter_" in ctrl_h and "raw_ptr<BrowserWindowInterface>" not in ctrl_h
 
-    # 6. Zero forbidden infra workarounds in new Edge sidebar files.
+    # 6. PR-2 rail host contract.
+    assert "layout.AddChild(child, edge_rail_bounds, !edge_rail_bounds.IsEmpty());" in p0004
+    assert "params.visual_client_area.right() - zan::kZanEdgeSidebarRailWidthDip," in p0004
+    switches_h = (ZAN_DIR / "zan_switches.h").read_text(encoding="utf-8")
+    assert "inline constexpr int kZanEdgeSidebarRailViewId = 0x5A414E06;" in switches_h
+    abi_h = (ZAN_DIR / "zan_invar_abi.h").read_text(encoding="utf-8")
+    assert "#define ZAN_INVAR_CAP_EDGE_RAIL (1u << 7)" in abi_h
+    bridge_c = (ROOT / "ui/packages/zan_shell/src/zan_invar_bridge.c").read_text(encoding="utf-8")
+    assert "ZAN_INVAR_CAP_EDGE_RAIL" in bridge_c
+    entry = (ROOT / "ui/packages/zan_shell/src/entry.pion").read_text(encoding="utf-8")
+    assert 'kind == "edge_rail"' in entry and "build_edge_rail_view(root, store)" in entry
+    assert 'constexpr char kKind[] = "edge_rail";' in ctrl_cc
+    assert "loader->HasCapability(ZAN_INVAR_CAP_EDGE_RAIL)" in ctrl_cc
+    assert "if (!enabled_ || !host_browser_view_) {" in ctrl_cc
+    unmount = ctrl_cc[ctrl_cc.index("void ZanEdgeSidebarController::UnmountRail"):]
+    assert unmount.index("DetachInvarNativeViewPlatform(host") < unmount.index("ZanInvarLoader::Get()->detach()(rail_surface_id_)")
+    assert "if (host && !host_is_deleting && host_browser_view_ && host->parent() == host_browser_view_) {" in unmount
+    assert "== rail_native_view_;" in ctrl_cc and "if (!OwnsRailView()) return;" in ctrl_cc
+    assert "if (!IsEdgeSidebarRailMethod(m)) return;" in ctrl_cc
+    # R2: narrow windows reserve nothing, the HWND follows show/hide, the rail leaves before the window's HWND, and
+    # nothing of an id Invar gave another surface is touched.
+    assert "params.visual_client_area.width() >= zan::kZanEdgeSidebarRailWidthDip)" in p0004
+    assert "? std::min(zan::GetEdgeSidebarReservedWidthForView(" in p0004
+    assert "void ZanEdgeSidebarController::OnViewVisibilityChanged(" in ctrl_cc
+    assert "if (observed_view == host_browser_view_.get()) UnmountRail(/*host_is_deleting=*/false);" in ctrl_cc
+    assert "const bool owns = OwnsRailView();" in ctrl_cc and "if (owns) ZanInvarLoader::Get()->detach()(rail_surface_id_);" in ctrl_cc
+    assert "ZanWinVsyncPump::Get()->UnregisterSurface(reinterpret_cast<uint64_t>(this));" in ctrl_cc
+    assert ctrl_cc.index("UnmountRail(host_is_deleting);") < ctrl_cc.index("panel_web_view_tracker_.SetView(nullptr);")
+    assert sidebar_cc.index("edge_sidebar_controller_->PushRail(snap);") < sidebar_cc.index("if (!snapshot_gate_.ShouldPush(*encoded)) {\n    return;\n  }\n  ++snapshot_counters_.pushes;")
+
+    # 7. Zero forbidden infra workarounds in new Edge sidebar files.
     for path in (
         ZAN_DIR / "zan_edge_sidebar_policy.h",
         ZAN_DIR / "zan_edge_sidebar_controller.h",

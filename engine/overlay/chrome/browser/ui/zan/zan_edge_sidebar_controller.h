@@ -24,7 +24,7 @@ class BrowserWindowInterface;
 class Profile;
 
 namespace content { class JavaScriptDialogManager; class WebContents; }
-namespace views { class WebView; }
+namespace views { class NativeViewHost; class WebView; }
 
 namespace zan {
 
@@ -35,9 +35,13 @@ class ZanEdgeSidebarController : public content::WebContentsDelegate,
                                  public views::ViewObserver {
  public:
   using ActiveBrowserGetter = base::RepeatingCallback<BrowserWindowInterface*()>;
+  // The rail surface's own Edge sidebar calls, answered to `surface_id`.
+  using RailInvoke = base::RepeatingCallback<void(uint64_t req_id, int32_t surface_id,
+                                                  const std::string& method, const std::string& params_json)>;
 
   ZanEdgeSidebarController(base::RepeatingClosure on_state_changed,
-                           ActiveBrowserGetter active_browser_getter);
+                           ActiveBrowserGetter active_browser_getter,
+                           RailInvoke on_rail_invoke);
   ZanEdgeSidebarController(const ZanEdgeSidebarController&) = delete;
   ZanEdgeSidebarController& operator=(const ZanEdgeSidebarController&) = delete;
   ~ZanEdgeSidebarController() override;
@@ -47,6 +51,10 @@ class ZanEdgeSidebarController : public content::WebContentsDelegate,
   void Reset();
   int GetReservedWidth(int window_width_dip) const;
   base::DictValue BuildSnapshotDict() const;
+  const std::vector<EdgeSidebarApp>& apps() const { return apps_; }
+  // Hands the rail surface what it draws from the window's snapshot (its theme, the page shown, `edgeSidebar`);
+  // nothing while no rail is mounted.
+  void PushRail(const base::DictValue& window_snapshot);
 
   bool SetEnabled(bool enabled, std::string* error_out);
   bool AddApp(const base::DictValue& params, base::DictValue* added_out, std::string* error_out);
@@ -79,6 +87,10 @@ class ZanEdgeSidebarController : public content::WebContentsDelegate,
 
   // views::ViewObserver:
   void OnViewIsDeleting(views::View* observed_view) override;
+  void OnViewBoundsChanged(views::View* observed_view) override;
+  void OnViewVisibilityChanged(views::View* observed_view, views::View* starting_view, bool visible) override;
+  void OnViewAddedToWidget(views::View* observed_view) override;
+  void OnViewRemovedFromWidget(views::View* observed_view) override;
 
  private:
   class AppPageObserver;
@@ -113,6 +125,16 @@ class ZanEdgeSidebarController : public content::WebContentsDelegate,
   void HandleAppContentsDestroyed(const std::string& app_id, const content::WebContents* destroyed);
   void InvalidateHostLayout();
   void NotifyStateChanged();
+  // The 46 DIP rail: a NativeViewHost child of the BrowserView (laid out by
+  // BrowserViewTabbedLayoutImpl by its id) holding an Invar `edge_rail`
+  // surface, there only while the sidebar is on.
+  void SyncRail();
+  void UnmountRail(bool host_is_deleting);
+  // Whether Invar's view for the rail's id is still the one it mounted (an id Invar closed may be another's now).
+  bool OwnsRailView() const;
+  void SyncRailBounds();
+  static void OnRailInvokeThunk(void* host_ctx, uint64_t req_id, const char* method, uint32_t method_len,
+                                const char* params_json, uint32_t params_len);
 
   base::RepeatingClosure on_state_changed_;
   ActiveBrowserGetter active_browser_getter_;
@@ -120,6 +142,12 @@ class ZanEdgeSidebarController : public content::WebContentsDelegate,
   raw_ptr<views::View> host_browser_view_ = nullptr;
   views::ViewTracker panel_web_view_tracker_;
   base::ScopedObservation<views::View, views::ViewObserver> host_view_observation_{this};
+  RailInvoke on_rail_invoke_;
+  raw_ptr<views::NativeViewHost> rail_host_ = nullptr;
+  base::ScopedObservation<views::View, views::ViewObserver> rail_host_observation_{this};
+  int32_t rail_surface_id_ = -1;
+  uintptr_t rail_native_view_ = 0;
+  std::string rail_pushed_;
   PrefChangeRegistrar pref_registrar_;
   bool writing_pref_ = false;
   bool enabled_ = false;

@@ -5,9 +5,11 @@
 
 #include "base/auto_reset.h"
 #include "base/functional/bind.h"
+#include "base/json/json_writer.h"
 #include "base/location.h"
 #include "base/strings/utf_string_conversions.h"
 #include "base/task/sequenced_task_runner.h"
+#include "build/build_config.h"
 #include "chrome/browser/file_select_helper.h"
 #include "chrome/browser/media/webrtc/media_capture_devices_dispatcher.h"
 #include "chrome/browser/profiles/profile.h"
@@ -16,7 +18,13 @@
 #include "chrome/browser/ui/navigator/browser_navigator.h"
 #include "chrome/browser/ui/navigator/browser_navigator_params.h"
 #include "chrome/browser/ui/zan/zan_hooks.h"
+#include "chrome/browser/ui/zan/zan_invar_abi.h"
+#include "chrome/browser/ui/zan/zan_invar_loader.h"
+#include "chrome/browser/ui/zan/zan_invar_sidebar.h"
 #include "chrome/browser/ui/zan/zan_switches.h"
+#if BUILDFLAG(IS_WIN)
+#include "chrome/browser/ui/zan/zan_vsync_pump.h"
+#endif
 #include "components/javascript_dialogs/app_modal_dialog_manager.h"
 #include "components/prefs/pref_service.h"
 #include "content/public/browser/file_select_listener.h"
@@ -28,6 +36,7 @@
 #include "content/public/browser/web_contents_observer.h"
 #include "ui/base/page_transition_types.h"
 #include "ui/base/window_open_disposition.h"
+#include "ui/views/controls/native/native_view_host.h"
 #include "ui/views/controls/webview/webview.h"
 #include "ui/views/widget/widget.h"
 #include "url/gurl.h"
@@ -63,9 +72,11 @@ ZanEdgeSidebarController::LiveAppEntry::LiveAppEntry(LiveAppEntry&&) = default;
 ZanEdgeSidebarController::LiveAppEntry& ZanEdgeSidebarController::LiveAppEntry::operator=(LiveAppEntry&&) = default;
 ZanEdgeSidebarController::LiveAppEntry::~LiveAppEntry() = default;
 ZanEdgeSidebarController::ZanEdgeSidebarController(base::RepeatingClosure on_state_changed,
-                                                   ActiveBrowserGetter active_browser_getter)
+                                                   ActiveBrowserGetter active_browser_getter,
+                                                   RailInvoke on_rail_invoke)
     : on_state_changed_(std::move(on_state_changed)),
-      active_browser_getter_(std::move(active_browser_getter)) {}
+      active_browser_getter_(std::move(active_browser_getter)),
+      on_rail_invoke_(std::move(on_rail_invoke)) {}
 ZanEdgeSidebarController::~ZanEdgeSidebarController() { Reset(); }
 BrowserWindowInterface* ZanEdgeSidebarController::GetActiveBrowser() const {
   return active_browser_getter_ ? active_browser_getter_.Run() : nullptr;
@@ -94,6 +105,7 @@ void ZanEdgeSidebarController::SetContext(Profile* active_profile) {
     pref_registrar_.Add(kEdgeSidebarPanelWidthPref, cb);
   }
   LoadFromPrefs();
+  SyncRail();
   InvalidateHostLayout();
 }
 void ZanEdgeSidebarController::Reset() {
@@ -113,8 +125,10 @@ void ZanEdgeSidebarController::BindHostBrowserView(views::View* browser_view) {
   host_view_observation_.Observe(browser_view);
   SetEdgeSidebarReservedWidthCallback(
       browser_view, base::BindRepeating(&ZanEdgeSidebarController::GetReservedWidth, base::Unretained(this)));
+  SyncRail();
 }
 void ZanEdgeSidebarController::UnbindHostBrowserView(bool host_is_deleting) {
+  UnmountRail(host_is_deleting);
   if (views::WebView* panel = GetPanelWebView()) {
     panel->SetWebContents(nullptr);
     if (!host_is_deleting && host_browser_view_ && panel->parent() == host_browser_view_) {
@@ -129,6 +143,10 @@ void ZanEdgeSidebarController::UnbindHostBrowserView(bool host_is_deleting) {
   }
 }
 void ZanEdgeSidebarController::OnViewIsDeleting(views::View* observed_view) {
+  if (rail_host_ && observed_view == rail_host_.get()) {
+    UnmountRail(/*host_is_deleting=*/true);
+    return;
+  }
   if (observed_view == host_browser_view_) {
     DestroyAllLiveApps(/*defer_delete=*/false);
     UnbindHostBrowserView(/*host_is_deleting=*/true);
@@ -211,7 +229,7 @@ void ZanEdgeSidebarController::PersistAppsToPrefs() {
 }
 void ZanEdgeSidebarController::OnPrefChanged() {
   if (writing_pref_) return;
-  LoadFromPrefs(); InvalidateHostLayout(); NotifyStateChanged();
+  LoadFromPrefs(); SyncRail(); InvalidateHostLayout(); NotifyStateChanged();
 }
 bool ZanEdgeSidebarController::SetEnabled(bool enabled, std::string* error_out) {
   PrefService* prefs = active_profile_ ? active_profile_->GetPrefs() : nullptr;
@@ -226,7 +244,7 @@ bool ZanEdgeSidebarController::SetEnabled(bool enabled, std::string* error_out) 
     }
   }
   { base::AutoReset<bool> writing(&writing_pref_, true); prefs->SetBoolean(kEdgeSidebarEnabledPref, enabled_); }
-  InvalidateHostLayout(); NotifyStateChanged();
+  SyncRail(); InvalidateHostLayout(); NotifyStateChanged();
   return true;
 }
 bool ZanEdgeSidebarController::AddApp(const base::DictValue& params, base::DictValue* added_out, std::string* error_out) {
@@ -431,6 +449,125 @@ void ZanEdgeSidebarController::HandleAppContentsDestroyed(const std::string& app
   if (active_app_id_ == id_copy && panel_open_) {
     panel_open_ = false; active_app_id_.clear(); InvalidateHostLayout(); NotifyStateChanged();
   }
+}
+void ZanEdgeSidebarController::SyncRail() {
+  if (!enabled_ || !host_browser_view_) {
+    UnmountRail(/*host_is_deleting=*/false);
+    return;
+  }
+  if (rail_surface_id_ > 0 || !host_browser_view_->GetWidget()) return;
+  ZanInvarLoader* loader = ZanInvarLoader::Get();
+  // An older library builds its sidebar for an unknown kind: it is asked first.
+  if (!IsInvarUiEnabled() || !loader->EnsureLoaded() || !loader->is_loaded() ||
+      !loader->HasCapability(ZAN_INVAR_CAP_EDGE_RAIL)) return;
+  auto* host = host_browser_view_->AddChildView(std::make_unique<views::NativeViewHost>());
+  host->SetID(kZanEdgeSidebarRailViewId);
+  static constexpr ZanInvarHostVtable kVtable = {
+      sizeof(ZanInvarHostVtable), 0u, &ZanEdgeSidebarController::OnRailInvokeThunk,
+      /*set_drag_rects=*/nullptr, /*on_unhandled_key=*/nullptr};
+  constexpr char kKind[] = "edge_rail";
+  const int32_t sid = loader->attach()(kKind, static_cast<uint32_t>(sizeof(kKind) - 1), /*clear_bg=*/0, &kVtable, this);
+  void* nv = sid > 0 ? loader->native_view()(sid) : nullptr;
+  if (!nv || !AttachInvarNativeViewPlatform(host, nv)) {
+    // Never mounted: the id is still this attach's, detached as its own; no rail drawn (its 46 DIP stay frame).
+    if (sid > 0) loader->detach()(sid);
+    host_browser_view_->RemoveChildViewT(host);
+    return;
+  }
+  rail_host_ = host;
+  rail_surface_id_ = sid;
+  rail_native_view_ = reinterpret_cast<uintptr_t>(nv);
+  rail_pushed_.clear();
+  rail_host_observation_.Observe(host);
+#if BUILDFLAG(IS_WIN)
+  ZanWinVsyncPump::Get()->RegisterSurface(reinterpret_cast<uint64_t>(this), host_browser_view_->GetWidget());
+  ZanWinVsyncPump::Get()->Kick(reinterpret_cast<uint64_t>(this));
+#endif
+}
+bool ZanEdgeSidebarController::OwnsRailView() const {
+  ZanInvarLoader* loader = ZanInvarLoader::Get();
+  return rail_surface_id_ > 0 && loader->is_loaded() &&
+         reinterpret_cast<uintptr_t>(loader->native_view()(rail_surface_id_)) == rail_native_view_;
+}
+void ZanEdgeSidebarController::SyncRailBounds() {
+  // (Windows: the child HWND follows its host's place and shown state; macOS: NativeViewHost already does)
+  if (rail_host_ && OwnsRailView()) {
+    SyncInvarNativeViewBoundsPlatform(rail_host_.get(), reinterpret_cast<void*>(rail_native_view_));
+  }
+}
+void ZanEdgeSidebarController::UnmountRail(bool host_is_deleting) {
+  views::NativeViewHost* host = rail_host_;
+  const bool owns = OwnsRailView();
+  rail_host_ = nullptr;
+  rail_host_observation_.Reset();
+#if BUILDFLAG(IS_WIN)
+  if (rail_surface_id_ > 0) ZanWinVsyncPump::Get()->UnregisterSurface(reinterpret_cast<uint64_t>(this));
+#endif
+  // Invar's view out of its host first (the ABI's detach order), then the surface: only while the id is still the
+  // rail's (one Invar closed and gave another surface is never touched; the host lets go of nothing of its).
+  if (host) DetachInvarNativeViewPlatform(host, owns ? reinterpret_cast<void*>(rail_native_view_) : nullptr);
+  if (owns) ZanInvarLoader::Get()->detach()(rail_surface_id_);
+  rail_surface_id_ = -1;
+  rail_native_view_ = 0;
+  rail_pushed_.clear();
+  if (host && !host_is_deleting && host_browser_view_ && host->parent() == host_browser_view_) {
+    host_browser_view_->RemoveChildViewT(host);
+  }
+}
+void ZanEdgeSidebarController::OnViewBoundsChanged(views::View* observed_view) {
+  if (observed_view == rail_host_.get() || observed_view == host_browser_view_.get()) SyncRailBounds();
+}
+void ZanEdgeSidebarController::OnViewVisibilityChanged(views::View* observed_view, views::View* /*starting_view*/,
+                                                       bool /*visible*/) {
+  // Fullscreen or a horizontal tab strip hides the rail's host: its child HWND hides with it.
+  if (observed_view == rail_host_.get() || observed_view == host_browser_view_.get()) SyncRailBounds();
+}
+void ZanEdgeSidebarController::OnViewAddedToWidget(views::View* observed_view) {
+  if (observed_view == host_browser_view_.get()) SyncRail();
+}
+void ZanEdgeSidebarController::OnViewRemovedFromWidget(views::View* observed_view) {
+  // Before the window's own HWND goes (and takes the rail's child with it): the rail leaves first.
+  if (observed_view == host_browser_view_.get()) UnmountRail(/*host_is_deleting=*/false);
+}
+void ZanEdgeSidebarController::PushRail(const base::DictValue& snap) {
+  // Only the surface this rail mounted is written: an id Invar closed and gave another surface never is.
+  if (!OwnsRailView()) return;
+  ZanInvarLoader* loader = ZanInvarLoader::Get();
+  base::DictValue rail;
+  for (const char* key : {"windowId", "darkMode", "activeProfileId", "activeSpaceId", "activeTabId", "activeUrl",
+                          "faviconScope", "isOffTheRecord", "spaces", "edgeSidebar"}) {
+    if (const base::Value* v = snap.Find(key)) rail.Set(key, v->Clone());
+  }
+  // The page shown alone, for `+` to name what it adds.
+  base::ListValue tabs;
+  const std::optional<int> active_tab = snap.FindInt("activeTabId");
+  if (const base::ListValue* all = snap.FindList("tabs"); all && active_tab) {
+    for (const base::Value& tab : *all) {
+      if (const base::DictValue* d = tab.GetIfDict(); d && d->FindInt("id") == active_tab) {
+        tabs.Append(tab.Clone());
+        break;
+      }
+    }
+  }
+  rail.Set("tabs", std::move(tabs));
+  std::optional<std::string> encoded = base::WriteJson(rail);
+  if (!encoded || *encoded == rail_pushed_) return;
+  rail_pushed_ = *encoded;
+  loader->push_snapshot()(rail_surface_id_, rail_pushed_.data(), static_cast<uint32_t>(rail_pushed_.size()));
+#if BUILDFLAG(IS_WIN)
+  ZanWinVsyncPump::Get()->Kick(reinterpret_cast<uint64_t>(this));
+#endif
+}
+// static
+void ZanEdgeSidebarController::OnRailInvokeThunk(void* host_ctx, uint64_t req_id, const char* method,
+                                                 uint32_t method_len, const char* params_json, uint32_t params_len) {
+  auto* self = static_cast<ZanEdgeSidebarController*>(host_ctx);
+  if (!self || !method || self->rail_surface_id_ <= 0 || !self->on_rail_invoke_) return;
+  const std::string m(method, method_len);
+  // The rail asks for the Edge sidebar's own calls and nothing else of the window's.
+  if (!IsEdgeSidebarRailMethod(m)) return;
+  self->on_rail_invoke_.Run(req_id, self->rail_surface_id_, m,
+                            params_json && params_len > 0 ? std::string(params_json, params_len) : std::string("{}"));
 }
 void ZanEdgeSidebarController::InvalidateHostLayout() { if (host_browser_view_) host_browser_view_->InvalidateLayout(); }
 void ZanEdgeSidebarController::NotifyStateChanged() { if (on_state_changed_) on_state_changed_.Run(); }

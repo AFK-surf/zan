@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <initializer_list>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -134,6 +135,17 @@ inline std::string NormalizeEdgeSidebarUrl(std::string_view raw) {
 }
 
 inline bool IsAllowedEdgeSidebarUrl(std::string_view raw) { return !NormalizeEdgeSidebarUrl(raw).empty(); }
+
+// The calls the rail surface may make: the Edge sidebar's own, nothing else of the window's. Never turning the
+// sidebar off (Settings' switch does that): that would detach the rail's surface inside its own press.
+inline bool IsEdgeSidebarRailMethod(std::string_view method) {
+  for (std::string_view m : {"addEdgeSidebarApp", "removeEdgeSidebarApp",
+                             "reorderEdgeSidebarApps", "toggleEdgeSidebarApp", "closeEdgeSidebarPanel",
+                             "resizeEdgeSidebarPanel", "reloadEdgeSidebarApp", "openEdgeSidebarAppInTab"}) {
+    if (method == m) return true;
+  }
+  return false;
+}
 
 // User-gesture popups (e.g. OAuth/SSO window.open("", name)) may start empty or
 // at about:blank before navigating; dangerous schemes remain strictly blocked.

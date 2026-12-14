@@ -332,6 +332,9 @@ class ZanInvarSidebar {
   ZanSnapshotGate snapshot_gate_;
   SnapshotBatch snapshot_batch_;
   mutable SnapshotCounters snapshot_counters_;
+  // (the Edge rail's own push, told the window's snapshot: none mounted here)
+  struct EdgeRail { void PushRail(const base::DictValue&) {} };
+  EdgeRail* edge_sidebar_controller_ = nullptr;
   struct Shell {
     bool texture = false;
     std::function<void()> on_encoded, on_overlay;  // what telling the shell or the overlay can do

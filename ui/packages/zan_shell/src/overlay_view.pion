@@ -1228,7 +1228,7 @@ fn ov_flat_settings_input(
 // Single source of truth for General Settings group filter keywords (shared by group visibility
 // AND `build_settings_panel(general_has_match=...)` so empty-state never disagrees with groups).
 let ov_kw_appearance : String = "general appearance theme light dark system color mode"
-let ov_kw_chrome : String = "general chrome; sidebar & toolbar; sidebar style arc icon rail compact; top address toolbar; expand sidebar on hover"
+let ov_kw_chrome : String = "general chrome; sidebar & toolbar; sidebar style arc icon rail compact; top address toolbar; expand sidebar on hover; web app sidebar; right sidebar; edge"
 let ov_kw_profiles : String = "general profiles profile switch rename delete add account"
 let ov_kw_spaces : String = "general spaces space workspace switch create delete"
 let ov_kw_folders : String = "general folders folder create delete move tab"
@@ -1376,6 +1376,26 @@ fn build_zan_settings_extra_general(
         },
         group=0,
       )
+      shell_ui::shell_settings_rule(g)
+      shell_ui::shell_settings_row(
+        g,
+        "panel-right",
+        "Web App Sidebar",
+        fn(tr : view::View) -> Unit {
+          let _ = shell_ui::shell_settings_toggle(
+            tr,
+            fn() { store.edge_rail.get().enabled },
+            fn(next : Bool) -> Unit {
+              (store.invoke)("setEdgeSidebarEnabled", json_obj_bool("enabled", next))
+            },
+            fn() {
+              if store.edge_rail.get().enabled { "Web App Sidebar: On" } else { "Web App Sidebar: Off" }
+            },
+          )
+        },
+        group=0,
+      )
+      build_edge_rail_settings_apps(g, store)
     },
   )
 

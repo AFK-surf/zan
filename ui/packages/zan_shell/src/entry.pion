@@ -287,6 +287,11 @@ fn resolve_surface_builder(wid : Int, kind : String) -> (view::View) -> Unit {
       diagnostic_root(wid, root, kind)
       build_ntp_view(root, store)
     }
+  } else if kind == "edge_rail" {
+    fn(root : view::View) -> Unit {
+      diagnostic_root(wid, root, kind)
+      build_edge_rail_view(root, store)
+    }
   } else {
     fn(root : view::View) -> Unit {
       diagnostic_root(wid, root, kind)

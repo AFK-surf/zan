@@ -16,6 +16,7 @@ using zan::EdgeSidebarLruSlot;
 using zan::HasUnreadBadgeInTitle;
 using zan::IsAllowedEdgeSidebarPopupTargetUrl;
 using zan::IsAllowedEdgeSidebarUrl;
+using zan::IsEdgeSidebarRailMethod;
 using zan::kEdgeSidebarDefaultPanelWidthDip;
 using zan::kEdgeSidebarMaxPanelWidthDip;
 using zan::kEdgeSidebarMinPanelWidthDip;
@@ -262,6 +263,22 @@ void TestPanelWidthAndDisabledZeroLayout() {
   assert(ComputeEdgeSidebarReservedWidth(true, true, 900, 1000) == 46 + 450);
 }
 
+void TestRailMethodAllowlist() {
+  // The rail surface may only make the Edge sidebar's own calls.
+  for (const char* m : {"addEdgeSidebarApp", "removeEdgeSidebarApp",
+                        "reorderEdgeSidebarApps", "toggleEdgeSidebarApp", "closeEdgeSidebarPanel",
+                        "resizeEdgeSidebarPanel", "reloadEdgeSidebarApp", "openEdgeSidebarAppInTab"}) {
+    assert(IsEdgeSidebarRailMethod(m));
+  }
+  // Turning the sidebar off is Settings' alone (it would detach the rail inside its own press).
+  assert(!IsEdgeSidebarRailMethod("setEdgeSidebarEnabled"));
+  assert(!IsEdgeSidebarRailMethod("closeTab"));
+  assert(!IsEdgeSidebarRailMethod("setFrameColor"));
+  assert(!IsEdgeSidebarRailMethod("navigate"));
+  assert(!IsEdgeSidebarRailMethod(""));
+  assert(!IsEdgeSidebarRailMethod("toggleEdgeSidebarAppX"));
+}
+
 }  // namespace
 
 int main() {
@@ -270,6 +287,7 @@ int main() {
   TestLruEvictionPolicy();
   TestUnreadBadgeDetection();
   TestPanelWidthAndDisabledZeroLayout();
+  TestRailMethodAllowlist();
   std::cout << "EDGE_SIDEBAR_POLICY_TEST_OK\n";
   return 0;
 }
