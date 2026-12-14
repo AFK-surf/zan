@@ -3839,6 +3839,10 @@ test "orphaned-Space & cross-Profile Today tabs drag-reorder cleanly while Space
 
     // Mid-drag: tab #2 moves into valid Space B -> visible_tab_ids drops #2 and cancels drag.
     invokes.clear()
+    // (the moves above were drawn ahead of the host, which keeps its order: its snapshot puts the rows back)
+    t.run_for(300.0)
+    store.apply_snapshot(parse_snapshot_json(base_snap))
+    t.run_for(300.0)
     t.move_to(x2, y2)
     t.press_at(x2, y2)
     t.hold_move(x2, y4_top)
