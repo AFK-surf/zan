@@ -24,6 +24,7 @@
 #include "chrome/browser/ui/tabs/vertical_tab_strip_state.h"
 #include "chrome/browser/ui/tabs/vertical_tab_strip_state_controller.h"
 #include "chrome/browser/ui/views/frame/shadow_frame_view.h"
+#include "chrome/browser/ui/zan/zan_drag_overlay_widget.h"
 #include "chrome/browser/ui/zan/zan_extensions_policy.h"
 #include "chrome/browser/ui/zan/zan_frame_spacing.h"
 #include "chrome/browser/ui/zan/zan_heartbeat.h"
@@ -79,6 +80,7 @@ ZanShellView::ZanShellView(
   peek_ = std::make_unique<ZanPeekWidget>(this, browser);
   overlay_ = std::make_unique<ZanOverlayWidget>(this, browser, peek_.get(),
                                                 window_id_);
+  drag_overlay_ = std::make_unique<ZanDragOverlayWidget>();
   toast_ = std::make_unique<ZanToastWidget>();
 
   shortcut_token_ = RegisterShortcutHandler(
@@ -134,14 +136,22 @@ ZanShellView::ZanShellView(
     // AddedToWidget() in case BrowserView has not registered its toolbar hook.
     needs_fallback_toolbar_ = true;
     SetTopToolbarVisible(browser_, true);
-  } else if (overlay_) {
-    overlay_->SetInvarSidebar(invar_sidebar_.get());
+  } else {
+    if (overlay_) {
+      overlay_->SetInvarSidebar(invar_sidebar_.get());
+    }
+    if (drag_overlay_) {
+      invar_sidebar_->SetDragOverlay(drag_overlay_.get());
+    }
   }
 }
 
 ZanShellView::~ZanShellView() {
   if (overlay_) {
     overlay_->SetInvarSidebar(nullptr);
+  }
+  if (invar_sidebar_) {
+    invar_sidebar_->SetDragOverlay(nullptr);
   }
   invar_sidebar_.reset();
   extension_popup_anchor_ = nullptr;
@@ -159,6 +169,7 @@ ZanShellView::~ZanShellView() {
   }
   ClearTopToolbarStateForBrowser(browser_);
   toast_.reset();
+  drag_overlay_.reset();
 #if BUILDFLAG(IS_WIN)
   win_texture_probe_.reset();
 #endif
@@ -543,7 +554,10 @@ void ZanShellView::OnBoundsChanged(const gfx::Rect& /*previous_bounds*/) {
 }
 
 void ZanShellView::VisibilityChanged(views::View* /*starting_from*/,
-                                     bool /*is_visible*/) {
+                                     bool is_visible) {
+  if (!is_visible && invar_sidebar_) {
+    invar_sidebar_->CancelActiveTabDrag(/*immediate=*/true);
+  }
   if (invar_sidebar_) {
     invar_sidebar_->OnHostBoundsChanged();
   }
@@ -595,6 +609,9 @@ void ZanShellView::RemovedFromWidget() {
 #endif
   if (toast_) {
     toast_->Dismiss();
+  }
+  if (drag_overlay_) {
+    drag_overlay_->HideImmediately();
   }
   if (invar_sidebar_) {
     invar_sidebar_->OnRemovedFromWidget();

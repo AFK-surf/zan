@@ -20,6 +20,7 @@
 #include "base/time/time.h"
 #include "build/build_config.h"
 #include "chrome/browser/ui/browser_window/public/browser_window_interface.h"
+#include "chrome/browser/ui/zan/zan_drag_overlay_widget.h"
 #include "chrome/browser/ui/zan/zan_invar_loader.h"
 #include "chrome/browser/ui/zan/zan_invar_sidebar.h"
 #include "chrome/browser/ui/zan/zan_peek_widget.h"
@@ -1046,7 +1047,9 @@ void ZanOverlayWidget::EnsureWidget() {
                                        /*clear_bg=*/1, &GetInvarVtable(),
                                        this);
   while (invar_surface_id_ <= 0 &&
-         (ReclaimOneHiddenOverlay() || ZanToastWidget::ReclaimOneToast())) {
+         (ReclaimOneHiddenOverlay() ||
+          ZanDragOverlayWidget::ReclaimOneHidden() ||
+          ZanToastWidget::ReclaimOneToast())) {
     invar_surface_id_ = loader->attach()(kKind, sizeof(kKind) - 1,
                                          /*clear_bg=*/1, &GetInvarVtable(),
                                          this);

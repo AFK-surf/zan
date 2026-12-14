@@ -240,6 +240,12 @@ fn resolve_surface_builder(wid : Int, kind : String) -> (view::View) -> Unit {
       shell_ui::build_peek_rail(root, rail_sig)
     }
   }
+  if kind == "drag_overlay" {
+    return fn(root : view::View) -> Unit {
+      diagnostic_root(wid, root, kind)
+      let _ = root.fill()
+    }
+  }
   if kind == "context_menu" {
     let menu_sig = match page_menus_by_wid.get(wid) {
       Some(existing) => existing
@@ -337,6 +343,9 @@ fn register_attached_surface(wid : Int, kind : String, lease~ : Int = 0) -> Unit
     if peek_rail_lease_valid(lease) {
       rail_leases_by_wid[wid] = lease
     }
+    return
+  }
+  if kind == "drag_overlay" {
     return
   }
   if kind == "context_menu" {

@@ -3045,6 +3045,9 @@ static bool ReclaimOneHiddenOverlay() {
   return false;
 }
 }
+namespace ZanDragOverlayWidget {
+static bool ReclaimOneHidden() { return false; }
+}
 static int32_t FakeAttach(const char* kind, uint32_t kind_len, int32_t clear_bg,
                           const ZanInvarHostVtable* vtable, void* host_ctx) {
   ++g_attach_calls;

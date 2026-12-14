@@ -207,6 +207,7 @@ struct ZanInvarSidebar {
   void SyncBoostManager() { ++boosts_sync_count; }
   void PushSnapshot() {}
   void BindTopToolbarPreference(Profile*) {}
+  void CancelActiveTabDrag(bool) {}
   void NotifyOtherSidebarsWindowListChanged(Profile*, bool = true) {}
   void OnActiveProfileChanged(BrowserWindowInterface*, Profile*);
 };
