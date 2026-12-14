@@ -215,9 +215,11 @@ if [ "$(uname -s)" = "Darwin" ]; then
   "$TMP_BIN" "$DYLIB"
 
   # 4. Leak gate: a surface attached and detached gives its memory back (appkit_leak_gate.m says how it is judged).
-  #    The long form (stretches of 400 rounds against 3 KB a round, about three and a half minutes) runs after the
-  #    short one when this branch changes one of LEAK_LONG_PATHS, and when that cannot be told (no merge base with
-  #    origin/main here). ZAN_LEAK_LONG=1 or 0 says so outright (CI does, from its changed paths).
+  #    The long form (stretches of 400 rounds against 3 KB a round) runs after the short one when this branch
+  #    changes one of LEAK_LONG_PATHS, and when that cannot be told (no merge base with origin/main here). It does
+  #    not stand in for the short one: the smallest stretch is judged, and a step down that a 60-round stretch stays
+  #    clear of can sink a 400-round one under its limit. ZAN_LEAK_LONG=1 or 0 says so outright (CI does, from its
+  #    changed paths).
   LEAK_LONG="${ZAN_LEAK_LONG:-}"
   if [ -z "$LEAK_LONG" ]; then
     if BASE="$(git -C "$ROOT" merge-base origin/main HEAD 2>/dev/null)"; then
@@ -233,21 +235,26 @@ if [ "$(uname -s)" = "Darwin" ]; then
   fi
   #    First that the gate can fail, in a few rounds each: a setting that is not valid, a memory reading that fails
   #    (named by surface and stretch), and memory kept on one surface, which must fail that surface and no other.
-  #    The eight are independent short runs, so they run side by side, each into a log of its own, and are judged one
-  #    by one once all have ended; the two real measurements below still run alone, one after the other.
+  #    The ten are independent short runs, so they run side by side, each into a log of its own, and are judged one
+  #    by one once all have ended.
   SELF_DIR="$(mktemp -d -t zan_leak_self_check.XXXXXX)"
   trap 'rm -rf "$GATE_DIR" "$TMP_BIN" "$LEAK_BIN" "$SELF_DIR"' EXIT
   SELF_CHECKS=()
   leak_gate_fails() { # <exit code> <what its one FAIL line must hold> <settings...>
     local n="${#SELF_CHECKS[@]}"
     printf '%s\n%s\n%s\n' "$1" "$2" "${*:3}" >"$SELF_DIR/$n.want"
-    (rc=0; env "${@:3}" "$LEAK_BIN" "$DYLIB" >"$SELF_DIR/$n.out" 2>&1 || rc=$?; echo "$rc" >"$SELF_DIR/$n.rc") &
+    # (ZAN_LEAK_SURFACE= first: one set outside would measure one surface, and a check could pass or fail for that)
+    (rc=0; env ZAN_LEAK_SURFACE= "${@:3}" "$LEAK_BIN" "$DYLIB" >"$SELF_DIR/$n.out" 2>&1 || rc=$?
+      echo "$rc" >"$SELF_DIR/$n.rc") &
     SELF_CHECKS+=("$!")
   }
   leak_gate_fails 2 'ZAN_LEAK_STRETCH=oops is not' ZAN_LEAK_STRETCH=oops ZAN_LEAK_WARM=0
   leak_gate_fails 2 'ZAN_LEAK_STRETCH=0 is not' ZAN_LEAK_STRETCH=0
   leak_gate_fails 2 'ZAN_LEAK_LIMIT_KB=0 is not' ZAN_LEAK_LIMIT_KB=0
   leak_gate_fails 2 'ZAN_LEAK_LONG=yes is not' ZAN_LEAK_LONG=yes
+  leak_gate_fails 2 'ZAN_LEAK_SURFACE=bogus is not' ZAN_LEAK_SURFACE=bogus
+  leak_gate_fails 2 'ZAN_LEAK_SELFTEST_SURFACE=overlay is not measured with ZAN_LEAK_SURFACE=toast' \
+    ZAN_LEAK_SURFACE=toast ZAN_LEAK_SELFTEST_SURFACE=overlay ZAN_LEAK_SELFTEST_KB=4096
   #    (the limit out of reach here: a surface over it is measured a second time, and at one round a stretch the
   #    sidebar often is, which would put the seventh reading in the sidebar's second measurement, not the overlay's first)
   leak_gate_fails 5 'overlay: the process'"'"'s memory could not be read after stretch 2 of measurement 1' \
@@ -271,13 +278,40 @@ if [ "$(uname -s)" = "Darwin" ]; then
   if [ "$SELF_FAILED" != 0 ]; then
     exit 1
   fi
-  if [ "${#SELF_CHECKS[@]}" != 8 ]; then
-    echo "ERROR: leak gate self-check: ${#SELF_CHECKS[@]} checks ran, want 8" >&2
+  if [ "${#SELF_CHECKS[@]}" != 10 ]; then
+    echo "ERROR: leak gate self-check: ${#SELF_CHECKS[@]} checks ran, want 10" >&2
     exit 1
   fi
-  echo "LEAK_GATE_SELF_CHECK_OK: 8/8 failed as they must"
-  ZAN_LEAK_LONG=0 "$LEAK_BIN" "$DYLIB"
+  echo "LEAK_GATE_SELF_CHECK_OK: 10/10 failed as they must"
+  #    Then the real measurement, each surface in a process of its own, side by side: phys_footprint is the process's
+  #    own, so one surface's rounds are not in another's readings. Once all three have ended, each one's JSON line
+  #    (and any FAIL line) is printed in turn, and any one that did not exit 0 fails this script with its exit code.
+  run_leak_gate_parallel() { # <ZAN_LEAK_LONG: 0 or 1>
+    local long="$1" surface n rc pids=() measure_rc=0
+    for surface in sidebar overlay toast; do
+      (rc=0; ZAN_LEAK_LONG="$long" ZAN_LEAK_SURFACE="$surface" "$LEAK_BIN" "$DYLIB" \
+        >"$SELF_DIR/measure-$long-$surface.out" 2>&1 || rc=$?; echo "$rc" >"$SELF_DIR/measure-$long-$surface.rc") &
+      pids+=("$!")
+    done
+    for n in "${!pids[@]}"; do
+      wait "${pids[$n]}" || true
+    done
+    for surface in sidebar overlay toast; do
+      rc="$(cat "$SELF_DIR/measure-$long-$surface.rc" 2>/dev/null || echo none)"
+      cat "$SELF_DIR/measure-$long-$surface.out" 2>/dev/null || true
+      if [ "$rc" != 0 ]; then
+        echo "ERROR: leak gate: $surface (ZAN_LEAK_LONG=$long) exited $rc" >&2
+        if [ "$measure_rc" = 0 ]; then
+          case "$rc" in ''|*[!0-9]*) measure_rc=1 ;; *) measure_rc="$rc" ;; esac
+        fi
+      fi
+    done
+    if [ "$measure_rc" != 0 ]; then
+      exit "$measure_rc"
+    fi
+  }
+  run_leak_gate_parallel 0
   if [ "$LEAK_LONG" = "1" ]; then
-    ZAN_LEAK_LONG=1 "$LEAK_BIN" "$DYLIB"
+    run_leak_gate_parallel 1
   fi
 fi

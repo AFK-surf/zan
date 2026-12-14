@@ -5,7 +5,8 @@
 // every such pair left the whole tree behind: about 235 KB for a 100-tab sidebar, 150 KB for the opened overlay,
 // 40 KB for a toast, round after round without end.
 //
-// For the sidebar (100 tabs), the overlay (opened) and the toast, one after the other in one process: attach the
+// For the sidebar (100 tabs), the overlay (opened) and the toast, one after the other in one process (or only the one
+// ZAN_LEAK_SURFACE names, so that each can be measured in a process of its own, side by side): attach the
 // surface, put its native view in a window, push a snapshot, let a frame run, take the view out and detach. After
 // ZAN_LEAK_WARM rounds that are not measured, three stretches of ZAN_LEAK_STRETCH rounds each, the process's memory
 // (phys_footprint, what Activity Monitor shows as Memory) read at the start and at the end of each stretch.
@@ -35,18 +36,22 @@
 // attach and a memory reading that fails each end the run with an error (which surface, which stretch).
 //
 // Settings (environment): ZAN_LEAK_LONG 0 or 1; ZAN_LEAK_WARM rounds before the first reading (100);
-// ZAN_LEAK_STRETCH rounds a stretch, at least 1 (60, long 400); ZAN_LEAK_LIMIT_KB at least 1 (10, long 3).
+// ZAN_LEAK_STRETCH rounds a stretch, at least 1 (60, long 400); ZAN_LEAK_LIMIT_KB at least 1 (10, long 3);
+// ZAN_LEAK_SURFACE sidebar, overlay or toast to measure that one alone (unset: all three). Each surface is measured
+// the same way alone as among the three: its own window, its own warm rounds and stretches, and phys_footprint is
+// the process's own, so another process measuring beside it is not in its readings.
 // To check the gate itself: ZAN_LEAK_SELFTEST_KB=<n> makes it keep n KB every round, on the surface named by
-// ZAN_LEAK_SELFTEST_SURFACE (sidebar, overlay or toast) or on all three; ZAN_LEAK_SELFTEST_BLIND=<n> makes its
-// n-th memory reading fail.
+// ZAN_LEAK_SELFTEST_SURFACE (sidebar, overlay or toast) or on all three measured; ZAN_LEAK_SELFTEST_BLIND=<n> makes
+// its n-th memory reading fail. A self-test surface that ZAN_LEAK_SURFACE leaves out ends the run with an error (the
+// memory kept would never be measured, and the run would pass).
 //
 // The window is borderless, fully transparent, takes no mouse and is ordered to the back; the app never activates and
 // no window is made key, so nothing comes to the front or takes the keyboard.
 //
 // Usage: appkit_leak_gate <libzan_invar_shell.dylib>
-// Prints one JSON line last, and only when every surface was measured; exit 0 when each is under the limit, 80 when
-// one is over; 2 for a wrong usage or setting, 3 when the library does not load, 4 when a surface does not attach,
-// 5 when the process's memory cannot be read.
+// Prints one JSON line last, and only when every surface was measured (the one named, or all three); exit 0 when each
+// is under the limit, 80 when one is over; 2 for a wrong usage or setting, 3 when the library does not load, 4 when a
+// surface does not attach, 5 when the process's memory cannot be read.
 
 #include "zan_invar_abi.h"
 #import <Cocoa/Cocoa.h>
@@ -73,13 +78,17 @@ static void pump(double sec) {
   }
 }
 
+// One FAIL line, whatever a setting's value holds (a line break in it is printed as a space).
 static _Noreturn void die(int code, const char *fmt, ...) {
+  char msg[1024];
   va_list ap;
   va_start(ap, fmt);
-  fputs("FAIL: Leak gate: ", stderr);
-  vfprintf(stderr, fmt, ap);
-  fputc('\n', stderr);
+  vsnprintf(msg, sizeof msg, fmt, ap);
   va_end(ap);
+  for (char *c = msg; *c; c++) {
+    if (*c == '\n' || *c == '\r') *c = ' ';
+  }
+  fprintf(stderr, "FAIL: Leak gate: %s\n", msg);
   exit(code);
 }
 
@@ -111,6 +120,16 @@ static int env_int(const char *name, int dflt, int lo, int hi) {
     die(2, "%s=%s is not a whole number from %d to %d", name, v, lo, hi);
   }
   return (int)n;
+}
+
+// A surface named by setting `name`: unset or empty is KINDS (none named); anything but a surface's name ends the run.
+static int env_kind(const char *name) {
+  const char *v = getenv(name);
+  if (!v || !*v) return KINDS;
+  for (int kind = 0; kind < KINDS; kind++) {
+    if (!strcmp(v, kind_names[kind])) return kind;
+  }
+  die(2, "%s=%s is not sidebar, overlay or toast", name, v);
 }
 
 static NSString *snapshot(int kind) {
@@ -194,10 +213,11 @@ int main(int argc, const char **argv) {
     double limit = (double)env_int("ZAN_LEAK_LIMIT_KB", is_long ? 3 : 10, 1, 1000000);
     selftest_kb = env_int("ZAN_LEAK_SELFTEST_KB", 0, 0, 4096);
     selftest_blind = env_int("ZAN_LEAK_SELFTEST_BLIND", 0, 0, 1000000);
-    const char *on = getenv("ZAN_LEAK_SELFTEST_SURFACE");
-    if (on && *on) {
-      for (selftest_kind = 0; selftest_kind < KINDS && strcmp(on, kind_names[selftest_kind]); selftest_kind++) {}
-      if (selftest_kind == KINDS) die(2, "ZAN_LEAK_SELFTEST_SURFACE=%s is not sidebar, overlay or toast", on);
+    selftest_kind = env_kind("ZAN_LEAK_SELFTEST_SURFACE");
+    int only = env_kind("ZAN_LEAK_SURFACE");
+    if (only != KINDS && selftest_kind != KINDS && selftest_kind != only) {
+      die(2, "ZAN_LEAK_SELFTEST_SURFACE=%s is not measured with ZAN_LEAK_SURFACE=%s", kind_names[selftest_kind],
+          kind_names[only]);
     }
     [NSApplication sharedApplication];
     [NSApp setActivationPolicy:NSApplicationActivationPolicyAccessory];
@@ -222,6 +242,7 @@ int main(int argc, const char **argv) {
     NSMutableString *out = [NSMutableString string];
     BOOL ok = YES;
     for (int kind = 0; kind < KINDS; kind++) {
+      if (only != KINDS && kind != only) continue;
       NSWindow *win = [[NSWindow alloc] initWithContentRect:NSMakeRect(40, 40, sizes[kind].width, sizes[kind].height)
                                                   styleMask:NSWindowStyleMaskBorderless
                                                     backing:NSBackingStoreBuffered
@@ -248,7 +269,7 @@ int main(int argc, const char **argv) {
                 "(%.1f %.1f %.1f, then %.1f %.1f %.1f; limit %.0f)\n",
                 kind_names[kind], least < least2 ? least : least2, first[0], first[1], first[2], again[0], again[1], again[2], limit);
       }
-      [out appendFormat:@"%s\"%s\":{\"kb_per_round\":%.1f,\"stretches\":[%.1f,%.1f,%.1f]", kind ? "," : "", kind_names[kind], least,
+      [out appendFormat:@"%s\"%s\":{\"kb_per_round\":%.1f,\"stretches\":[%.1f,%.1f,%.1f]", out.length ? "," : "", kind_names[kind], least,
                         first[0], first[1], first[2]];
       if (retried) [out appendFormat:@",\"again\":[%.1f,%.1f,%.1f]", again[0], again[1], again[2]];
       [out appendFormat:@",\"over\":%s}", over ? "true" : "false"];
