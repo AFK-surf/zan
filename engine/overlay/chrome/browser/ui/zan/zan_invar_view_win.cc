@@ -31,18 +31,22 @@ namespace {
 
 constexpr UINT_PTR kZanPeekRailClickThroughSubclassId = 0x5A414E50;
 
-// Click-through subclass for Peek's top-level rail popup and its DComp child
-// HWND: returning HTTRANSPARENT on WM_NCHITTEST passes same-thread hit-testing
-// straight through to ZanPeekWidget beneath without WS_EX_LAYERED (preserving
-// DirectComposition alpha rendering).
-LRESULT CALLBACK ZanPeekRailClickThroughSubclassProc(HWND hwnd,
-                                                     UINT msg,
-                                                     WPARAM wparam,
-                                                     LPARAM lparam,
-                                                     UINT_PTR u_id_subclass,
-                                                     DWORD_PTR /*dw_ref_data*/) {
+// Click-through subclass for Chromium's own top-level `TYPE_POPUP` parent HWND
+// (not an Invar gap): without WS_EX_LAYERED, Win32's DefWindowProc returns
+// HTCLIENT for `parent` even with WS_EX_TRANSPARENT set. Returning
+// HTTRANSPARENT passes hit-testing through to the underlying Peek/Browser
+// window while preserving DComp alpha. The embedded Invar child HWND itself is
+// handled natively by Invar Order #1 (`MB_EMBED_NON_ACTIVATING |
+// MB_EMBED_CLICK_THROUGH`).
+LRESULT CALLBACK ZanPeekRailParentClickThroughSubclassProc(
+    HWND hwnd,
+    UINT msg,
+    WPARAM wparam,
+    LPARAM lparam,
+    UINT_PTR u_id_subclass,
+    DWORD_PTR /*dw_ref_data*/) {
   if (msg == WM_NCDESTROY) {
-    RemoveWindowSubclass(hwnd, ZanPeekRailClickThroughSubclassProc,
+    RemoveWindowSubclass(hwnd, ZanPeekRailParentClickThroughSubclassProc,
                          u_id_subclass);
     return DefSubclassProc(hwnd, msg, wparam, lparam);
   }
@@ -939,23 +943,17 @@ bool MountPeekRailViewPlatform(views::NativeViewHost* host, void* view) {
     UnmountPeekRailViewPlatform(host, view);
     return false;
   }
+  // Layer boundary: `parent` is Chromium's own TYPE_POPUP HWND (not an Invar
+  // gap) and must return HTTRANSPARENT to pass clicks through without breaking
+  // DComp alpha; `child` is Invar's embedded HWND and is handled natively by
+  // Invar Order #1 (`MB_EMBED_NON_ACTIVATING | MB_EMBED_CLICK_THROUGH`).
   ::SetWindowLongPtrW(parent, GWL_EXSTYLE,
                       ::GetWindowLongPtrW(parent, GWL_EXSTYLE) |
                           WS_EX_TRANSPARENT | WS_EX_NOACTIVATE);
   ::SetWindowPos(parent, nullptr, 0, 0, 0, 0,
                  SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE |
                      SWP_FRAMECHANGED);
-  if (!::SetWindowSubclass(parent, ZanPeekRailClickThroughSubclassProc,
-                           kZanPeekRailClickThroughSubclassId, 0)) {
-    UnmountPeekRailViewPlatform(host, view);
-    return false;
-  }
-  HWND child = static_cast<HWND>(view);
-  ::SetWindowLongPtrW(child, GWL_EXSTYLE,
-                      ::GetWindowLongPtrW(child, GWL_EXSTYLE) |
-                          WS_EX_TRANSPARENT | WS_EX_NOACTIVATE);
-  ::EnableWindow(child, FALSE);
-  if (!::SetWindowSubclass(child, ZanPeekRailClickThroughSubclassProc,
+  if (!::SetWindowSubclass(parent, ZanPeekRailParentClickThroughSubclassProc,
                            kZanPeekRailClickThroughSubclassId, 0)) {
     UnmountPeekRailViewPlatform(host, view);
     return false;
@@ -979,15 +977,10 @@ void UnmountPeekRailViewPlatform(views::NativeViewHost* host, void* view) {
   views::Widget* widget = host ? host->GetWidget() : nullptr;
   HWND parent = widget ? views::HWNDForWidget(widget) : nullptr;
   if (parent && ::IsWindow(parent)) {
-    ::RemoveWindowSubclass(parent, ZanPeekRailClickThroughSubclassProc,
+    ::RemoveWindowSubclass(parent, ZanPeekRailParentClickThroughSubclassProc,
                            kZanPeekRailClickThroughSubclassId);
   }
   if (view) {
-    HWND child = static_cast<HWND>(view);
-    if (::IsWindow(child)) {
-      ::RemoveWindowSubclass(child, ZanPeekRailClickThroughSubclassProc,
-                             kZanPeekRailClickThroughSubclassId);
-    }
     DetachInvarNativeViewPlatform(host, view);  // parked, out of the popup
   }
 }

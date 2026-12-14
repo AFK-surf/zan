@@ -14,7 +14,6 @@
 #if defined(_WIN32)
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
-#include <commctrl.h>
 #include <d3d11.h>
 #include <dxgi.h>
 #include <imm.h>
@@ -38,8 +37,6 @@ extern void mb_embed_inject_wheel(int32_t wid, double x, double y, double dx,
 extern int32_t mb_embed_get_cursor(int32_t wid);
 extern void mb_render_set_preferred_adapter_luid(uint32_t low_part,
                                                  int32_t high_part);
-extern int32_t mb_embed_clear_visual(int32_t wid);
-extern int32_t mb_embed_present_now_ex(int32_t wid, uint32_t flags);
 BOOL WINAPI DllMain(HINSTANCE hinst, DWORD reason, LPVOID reserved) {
   (void)reserved;
   if (reason == DLL_PROCESS_ATTACH) {
@@ -57,13 +54,17 @@ extern void* mb_embed_view(int32_t wid);
 #endif
 
 #if defined(_WIN32) || defined(__APPLE__)
-// Invar's receipt of an embedded surface's next frame presented (win.h,
-// apple.h; embed_receipt.h) and synchronous warm-reopen present.
+// Invar's embed flags, presented receipts, and synchronous warm-reopen
+// primitives (`win.h`, `mac_embed.h`, `embed_flags.h`).
 #define ZAN_HAS_PRESENTED 1
+extern void mb_embed_set_flags(int32_t wid, int32_t flags);
 extern void mb_embed_set_presented_callback(zan_invar_presented_fn fn);
 extern uint64_t mb_embed_request_presented(int32_t wid);
 extern void mb_embed_cancel_presented(int32_t wid, uint64_t ticket);
 extern int32_t mb_embed_present_now(int32_t wid);
+extern int32_t mb_embed_present_now_ex(int32_t wid, uint32_t flags);
+extern int32_t mb_embed_clear_visual(int32_t wid);
+extern int32_t mb_embed_set_root_cloaked(int32_t wid, int32_t cloaked);
 #endif
 
 #define ZAN_MAX_SURFACES 32
@@ -73,10 +74,6 @@ typedef struct ZanHostSlot {
   char kind[32];
 #endif
   int active;
-#if defined(_WIN32)
-  HWND menu_hwnd;
-  int menu_pressed;
-#endif
   ZanInvarHostVtable vtable;
   zan_invar_texture_ready_fn on_texture_ready;
   zan_invar_composed_fn on_composed;
@@ -88,44 +85,6 @@ typedef struct ZanHostSlot {
 static unsigned int trace_reply_depth;
 #endif
 static ZanHostSlot g_hosts[ZAN_MAX_SURFACES];
-
-#if defined(_WIN32)
-// Invar's HWND calls SetFocus on button-down. In a non-activating menu
-// that deactivates Chromium and cancels the menu before the press can
-// finish. Keep capture and route the primary click through the embed API.
-static LRESULT CALLBACK menu_mouse(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp,
-                                   UINT_PTR sid, DWORD_PTR data) {
-  (void)data;
-  ZanHostSlot* slot = &g_hosts[sid];
-  if (msg == WM_NCDESTROY) {
-    slot->menu_hwnd = NULL;
-    RemoveWindowSubclass(hwnd, menu_mouse, sid);
-  } else if (slot->active) {
-    if (msg == WM_MOUSEACTIVATE) return MA_NOACTIVATE;
-    if (msg == WM_CAPTURECHANGED && slot->menu_pressed) {
-      slot->menu_pressed = 0;
-      mb_embed_inject_pointer((int32_t)sid, 3, -1, -1, 0);
-    }
-    const int down = msg == WM_LBUTTONDOWN || msg == WM_LBUTTONDBLCLK;
-    if (down || (msg == WM_LBUTTONUP && slot->menu_pressed)) {
-      const UINT dpi = GetDpiForWindow(hwnd);
-      const double scale = dpi ? dpi / 96.0 : 1.0;
-      if (down) {
-        SetCapture(hwnd);
-        slot->menu_pressed = 1;
-      } else {
-        slot->menu_pressed = 0;
-        if (GetCapture() == hwnd) ReleaseCapture();
-      }
-      mb_embed_inject_pointer((int32_t)sid, down ? 0 : 2,
-                              (short)LOWORD(lp) / scale,
-                              (short)HIWORD(lp) / scale, 0);
-      return 0;
-    }
-  }
-  return DefSubclassProc(hwnd, msg, wp, lp);
-}
-#endif
 
 // Implemented in Pion (`src/entry.pion`).
 extern int32_t zan_pion_init(void);
@@ -224,11 +183,12 @@ static int zan_bridge_verify_adapter_luid(uint32_t expected_luid_low,
 }
 #endif
 
-ZAN_INVAR_EXPORT int32_t zan_invar_attach(const char* surface_kind,
-                         uint32_t kind_len,
-                         int32_t clear_bg,
-                         const ZanInvarHostVtable* vtable,
-                         void* host_ctx) {
+ZAN_INVAR_EXPORT int32_t zan_invar_attach_ex(const char* surface_kind,
+                                             uint32_t kind_len,
+                                             int32_t clear_bg,
+                                             int32_t flags,
+                                             const ZanInvarHostVtable* vtable,
+                                             void* host_ctx) {
   if (!vtable || vtable->struct_size < sizeof(ZanInvarHostVtable)) {
     return -1;
   }
@@ -250,6 +210,13 @@ ZAN_INVAR_EXPORT int32_t zan_invar_attach(const char* surface_kind,
     }
     lease = (int32_t)token;
   }
+  // Backward-compatibility guard: a newer UI DLL may run on an older M160
+  // engine that still calls `zan_invar_attach("context_menu")` instead of
+  // `zan_invar_attach_ex(..., ZAN_INVAR_EMBED_NON_ACTIVATING)`.
+  const int32_t effective_flags =
+      flags | (strcmp(kind_cstr, "context_menu") == 0
+                   ? ZAN_INVAR_EMBED_NON_ACTIVATING
+                   : 0);
   int32_t sid = zan_pion_attach(kind_cstr, clear_bg, lease);
   if (sid <= 0 || sid >= ZAN_MAX_SURFACES) {
     if (sid >= ZAN_MAX_SURFACES) {
@@ -266,22 +233,27 @@ ZAN_INVAR_EXPORT int32_t zan_invar_attach(const char* surface_kind,
   snprintf(g_hosts[sid].kind, sizeof(g_hosts[sid].kind), "%.*s",
            surface_kind ? (int)kind_len : 7, surface_kind ? surface_kind : "sidebar");
 #endif
-#if defined(_WIN32)
-  if (strcmp(kind_cstr, "context_menu") == 0) {
-    HWND hwnd = (HWND)mb_embed_view(sid);
-    if (!hwnd || !SetWindowSubclass(hwnd, menu_mouse, sid, 0)) {
-      free(kind_cstr);
-      zan_pion_detach(sid);
-      return -1;
-    }
-    g_hosts[sid].menu_hwnd = hwnd;
+#if defined(_WIN32) || defined(__APPLE__)
+  if (effective_flags != 0) {
+    mb_embed_set_flags(sid, effective_flags);
   }
+#else
+  (void)effective_flags;
 #endif
   free(kind_cstr);
   g_hosts[sid].active = 1;
   g_hosts[sid].vtable = *vtable;
   g_hosts[sid].host_ctx = host_ctx;
   return sid;
+}
+
+ZAN_INVAR_EXPORT int32_t zan_invar_attach(const char* surface_kind,
+                                          uint32_t kind_len,
+                                          int32_t clear_bg,
+                                          const ZanInvarHostVtable* vtable,
+                                          void* host_ctx) {
+  return zan_invar_attach_ex(surface_kind, kind_len, clear_bg, 0, vtable,
+                             host_ctx);
 }
 
 // Transparent, with an opaque chain of its own while DirectComposition is
@@ -450,10 +422,14 @@ ZAN_INVAR_EXPORT void zan_invar_detach(int32_t surface_id) {
     return;
   }
 #if defined(_WIN32)
-  HWND menu = g_hosts[surface_id].menu_hwnd;
-  if (menu) {
-    RemoveWindowSubclass(menu, menu_mouse, surface_id);
-    if (GetCapture() == menu) ReleaseCapture();
+  // INFRA-WORKAROUND(invar): mb_embed_detach destroys a parked HWND_MESSAGE child
+  // without calling ReleaseCapture() first (no WM_CAPTURECHANGED); retire once
+  // Invar calls ReleaseCapture() inside mb_embed_detach (win_app.c:4044) before DestroyWindow.
+  if (g_hosts[surface_id].active) {
+    HWND hwnd = (HWND)mb_embed_view(surface_id);
+    if (hwnd && GetCapture() == hwnd) {
+      ReleaseCapture();
+    }
   }
 #endif
   // Clear host vtable BEFORE calling into Pion teardown so no callback can
@@ -519,7 +495,7 @@ ZAN_INVAR_EXPORT int32_t zan_invar_clear_visual(int32_t surface_id) {
       !g_hosts[surface_id].active) {
     return 0;
   }
-#if defined(_WIN32)
+#if defined(_WIN32) || defined(__APPLE__)
   return mb_embed_clear_visual(surface_id);
 #else
   return 0;
@@ -532,11 +508,25 @@ ZAN_INVAR_EXPORT int32_t zan_invar_present_now_ex(int32_t surface_id,
       !g_hosts[surface_id].active) {
     return 0;
   }
-#if defined(_WIN32)
+#if defined(_WIN32) || defined(__APPLE__)
   return mb_embed_present_now_ex(surface_id, flags);
 #else
   (void)flags;
-  return zan_invar_present_now(surface_id);
+  return 0;
+#endif
+}
+
+ZAN_INVAR_EXPORT int32_t zan_invar_set_root_cloaked(int32_t surface_id,
+                                                    int32_t cloaked) {
+  if (surface_id <= 0 || surface_id >= ZAN_MAX_SURFACES ||
+      !g_hosts[surface_id].active) {
+    return 0;
+  }
+#if defined(_WIN32) || defined(__APPLE__)
+  return mb_embed_set_root_cloaked(surface_id, cloaked);
+#else
+  (void)cloaked;
+  return 0;
 #endif
 }
 

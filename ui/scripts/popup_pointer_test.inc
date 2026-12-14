@@ -40,6 +40,8 @@ namespace zan {
 static bool down_secondary, last_down_dragged, down_dragged, wants_menu;
 static NSEvent* down_event;
 #define view_wid(self_view) ((void)(self_view), 0)
+#define mac_view_embed_flags(self_view) ((void)(self_view), 0)
+#define mb_embed_should_focus(emb, flags) ((void)(emb), (void)(flags), 1)
 #define clear_stale_sleep_if_active(...)
 #define mac_canvas_enter(...)
 #define mouse_button(wid,kind,p,event,button) do { (void)(wid); (void)(p); if (wants_menu) zan::NotePopupPointerRequestPlatform((__bridge void*)self); } while (0)

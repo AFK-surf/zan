@@ -59,7 +59,7 @@ bool ZanPeekRailWidget::IsAvailable() {
   ZanInvarLoader* loader = ZanInvarLoader::Get();
   return IsInvarUiEnabled() && loader->EnsureLoaded() && loader->is_loaded() &&
          loader->HasCapability(ZAN_INVAR_CAP_PEEK_RAIL) &&
-         loader->HasPresentedReceipts();
+         loader->HasPresentedReceipts() && loader->attach_ex() != nullptr;
 }
 
 ZanPeekRailWidget::ZanPeekRailWidget(views::Widget* parent,
@@ -122,12 +122,14 @@ bool ZanPeekRailWidget::Attach() {
   // The token, not an address: the library hands it back on every tell.
   void* const host_ctx = reinterpret_cast<void*>(static_cast<uintptr_t>(token));
   const uint32_t kind_len = static_cast<uint32_t>(sizeof(kKind) - 1);
-  surface_id_ = loader->attach()(kKind, kind_len, /*clear_bg=*/1, &vtable,
-                                 host_ctx);
+  const int32_t embed_flags =
+      ZAN_INVAR_EMBED_NON_ACTIVATING | ZAN_INVAR_EMBED_CLICK_THROUGH;
+  surface_id_ = loader->attach_ex()(kKind, kind_len, /*clear_bg=*/1,
+                                    embed_flags, &vtable, host_ctx);
   while (surface_id_ <= 0 &&
          ZanOverlayWidget::ReclaimOneHiddenOverlay()) {
-    surface_id_ = loader->attach()(kKind, kind_len, /*clear_bg=*/1, &vtable,
-                                   host_ctx);
+    surface_id_ = loader->attach_ex()(kKind, kind_len, /*clear_bg=*/1,
+                                      embed_flags, &vtable, host_ctx);
   }
   void* nv = ViewOfId();
   if (!nv || !MountPeekRailViewPlatform(host_, nv)) {

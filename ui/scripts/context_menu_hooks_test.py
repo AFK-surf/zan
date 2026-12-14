@@ -17,26 +17,26 @@ def generate():
 
 def check_show_push_ordering():
     source = WIDGET.read_text()
+    assert "ScopedMenuCloak" not in source and "DWMWA_CLOAK" not in source, (
+        "zan_context_menu_widget.cc must not use raw DWMWA_CLOAK / ScopedMenuCloak (Order #2 retired)"
+    )
     show_start = source.index("bool ZanContextMenuWidget::Show(")
     show_end = source.index("bool ZanContextMenuWidget::IsOpen()", show_start)
     show_body = source[show_start:show_end]
     push_pos = show_body.index("Push(0);")
+    assert "#if BUILDFLAG(IS_WIN)" not in show_body[push_pos:], (
+        "Show() reveal must use unified cross-platform present-before-ShowInactive ordering (no IS_WIN inversion)"
+    )
     set_bounds_pos = show_body.index("SetBounds(final_bounds);")
     layout_after_bounds = show_body.index("LayoutRootViewIfNecessary();", set_bounds_pos)
     sync_before_show = show_body.index("SyncInvarNativeViewBoundsPlatform(", layout_after_bounds)
-    win_branch_start = show_body.index("#if BUILDFLAG(IS_WIN)")
-    show_inactive_pos = show_body.index("ShowInactive();", win_branch_start)
+    present_pos = show_body.index("TryPresentNow(0,", sync_before_show)
+    pending_pos = show_body.index("if (pending_place_level_)", present_pos)
+    show_inactive_pos = show_body.index("ShowInactive();", pending_pos)
     layout_after_show = show_body.index("LayoutRootViewIfNecessary();", show_inactive_pos)
     sync_after_show = show_body.index("SyncInvarNativeViewBoundsPlatform(", layout_after_show)
-    present_pos = show_body.index("TryPresentNow(0,", show_inactive_pos)
-    assert push_pos < set_bounds_pos < layout_after_bounds < sync_before_show, (
-        "Show() must Push(0) -> SetBounds -> LayoutRootViewIfNecessary -> SyncInvarNativeViewBoundsPlatform"
-    )
-    assert show_inactive_pos < layout_after_show < sync_after_show < present_pos, (
-        "Show() on Windows must LayoutRootViewIfNecessary + SyncInvarNativeViewBoundsPlatform after ShowInactive() and before TryPresentNow(0)"
-    )
-    assert present_pos < show_body.index("if (pending_place_level_)", present_pos), (
-        "Show() must consume pending_place_level_ after TryPresentNow(0) unwinds"
+    assert push_pos < set_bounds_pos < layout_after_bounds < sync_before_show < present_pos < pending_pos < show_inactive_pos < layout_after_show < sync_after_show, (
+        "Show() must Push(0) -> SetBounds -> Layout/Sync -> TryPresentNow(0) -> pending_place_level_ -> ShowInactive() -> Layout/Sync"
     )
 
     invoke_start = source.index("void ZanContextMenuWidget::HandleInvoke(")

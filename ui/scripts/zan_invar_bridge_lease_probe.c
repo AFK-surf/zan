@@ -41,12 +41,28 @@ void zan_pion_set_host_pump(int32_t a) { (void)a; }
 void zan_pion_put_site_icon(const char* k, const char* h, const uint8_t* p, int32_t n) { (void)k; (void)h; (void)p; (void)n; }
 void* mb_embed_view(int32_t w) { (void)w; return 0; }
 #if defined(_WIN32) || defined(__APPLE__)
-// Invar's receipt (win.h / apple.h), recorded.
+// Invar's Order #1/#2 & receipt hooks (win.h / mac_embed.h), recorded.
 static zan_invar_presented_fn g_presented_fn = 0;
 static int32_t g_receipt_wid = 0;
 static uint64_t g_receipt_cancelled = 0;
 static int32_t g_present_now_wid = 0;
 static int g_present_now_calls = 0;
+static int32_t g_set_flags_wid = 0;
+static int32_t g_set_flags_val = 0;
+static int g_set_flags_calls = 0;
+static int32_t g_clear_visual_wid = 0;
+static int g_clear_visual_calls = 0;
+static int32_t g_present_now_ex_wid = 0;
+static uint32_t g_present_now_ex_flags = 0;
+static int g_present_now_ex_calls = 0;
+static int32_t g_cloak_wid = 0;
+static int32_t g_cloak_on = 0;
+static int g_cloak_calls = 0;
+void mb_embed_set_flags(int32_t wid, int32_t flags) {
+  g_set_flags_wid = wid;
+  g_set_flags_val = flags;
+  ++g_set_flags_calls;
+}
 void mb_embed_set_presented_callback(zan_invar_presented_fn fn) { g_presented_fn = fn; }
 uint64_t mb_embed_request_presented(int32_t wid) {
   g_receipt_wid = wid;
@@ -61,14 +77,6 @@ int32_t mb_embed_present_now(int32_t wid) {
   ++g_present_now_calls;
   return 1;
 }
-static void Presented(int32_t wid, uint64_t ticket) { (void)wid; (void)ticket; }
-#endif
-#if defined(_WIN32)
-static int32_t g_clear_visual_wid = 0;
-static int g_clear_visual_calls = 0;
-static int32_t g_present_now_ex_wid = 0;
-static uint32_t g_present_now_ex_flags = 0;
-static int g_present_now_ex_calls = 0;
 int32_t mb_embed_clear_visual(int32_t wid) {
   g_clear_visual_wid = wid;
   ++g_clear_visual_calls;
@@ -80,6 +88,15 @@ int32_t mb_embed_present_now_ex(int32_t wid, uint32_t flags) {
   ++g_present_now_ex_calls;
   return 1;
 }
+int32_t mb_embed_set_root_cloaked(int32_t wid, int32_t cloaked) {
+  g_cloak_wid = wid;
+  g_cloak_on = cloaked;
+  ++g_cloak_calls;
+  return 1;
+}
+static void Presented(int32_t wid, uint64_t ticket) { (void)wid; (void)ticket; }
+#endif
+#if defined(_WIN32)
 void* mb_render_device_acquire(uint64_t* gen_out) { (void)gen_out; return 0; }
 int mb_render_is_software_fallback(void) { return 0; }
 void mb_embed_resize_texture(int32_t wid, int32_t pw, int32_t ph, double scale) {
@@ -252,45 +269,45 @@ int main(void) {
         "present_now rejects invalid surface_id without calling Invar");
   Check(zan_invar_present_now(5) == 1 && g_present_now_wid == 5 && g_present_now_calls == 1,
         "present_now forwards active surface_id to mb_embed_present_now");
-#if defined(_WIN32)
   g_clear_visual_wid = 0;
   g_clear_visual_calls = 0;
   g_present_now_ex_wid = 0;
   g_present_now_ex_flags = 0;
   g_present_now_ex_calls = 0;
+  g_set_flags_wid = 0;
+  g_set_flags_val = 0;
+  g_set_flags_calls = 0;
+  g_cloak_wid = 0;
+  g_cloak_on = 0;
+  g_cloak_calls = 0;
   Check(zan_invar_clear_visual(0) == 0 && zan_invar_clear_visual(ZAN_MAX_SURFACES) == 0 && g_clear_visual_calls == 0,
         "clear_visual rejects invalid surface_id without calling Invar");
   Check(zan_invar_clear_visual(5) == 1 && g_clear_visual_wid == 5 && g_clear_visual_calls == 1,
-        "clear_visual forwards active surface_id to mb_embed_clear_visual");
-  Check(zan_invar_present_now_ex(0, ZAN_INVAR_PRESENT_NO_DWM_FLUSH) == 0 &&
-            zan_invar_present_now_ex(ZAN_MAX_SURFACES, ZAN_INVAR_PRESENT_NO_DWM_FLUSH) == 0 &&
+        "clear_visual forwards active surface_id to mb_embed_clear_visual on both Win and macOS");
+  const uint32_t ex_flags = ZAN_INVAR_PRESENT_NO_DWM_FLUSH | ZAN_INVAR_PRESENT_SYNC_PARENT;
+  Check(zan_invar_present_now_ex(0, ex_flags) == 0 &&
+            zan_invar_present_now_ex(ZAN_MAX_SURFACES, ex_flags) == 0 &&
             g_present_now_ex_calls == 0,
         "present_now_ex rejects invalid surface_id without calling Invar");
-  Check(zan_invar_present_now_ex(5, ZAN_INVAR_PRESENT_NO_DWM_FLUSH) == 1 &&
+  Check(zan_invar_present_now_ex(5, ex_flags) == 1 &&
             g_present_now_ex_wid == 5 &&
-            g_present_now_ex_flags == ZAN_INVAR_PRESENT_NO_DWM_FLUSH &&
+            g_present_now_ex_flags == ex_flags &&
             g_present_now_ex_calls == 1,
-        "present_now_ex forwards active surface_id and flags to mb_embed_present_now_ex");
-#else
-  Check(zan_invar_clear_visual(5) == 0,
-        "clear_visual is a safe no-op returning 0 on non-Windows");
-  Check(zan_invar_present_now_ex(5, ZAN_INVAR_PRESENT_NO_DWM_FLUSH) == 1 &&
-            g_present_now_wid == 5 && g_present_now_calls == 2,
-        "present_now_ex degrades to present_now on macOS");
-#endif
+        "present_now_ex forwards active surface_id and flags to mb_embed_present_now_ex on both Win and macOS");
+  Check(zan_invar_set_root_cloaked(0, 1) == 0 && g_cloak_calls == 0,
+        "set_root_cloaked rejects invalid surface_id");
+  Check(zan_invar_set_root_cloaked(5, 1) == 1 && g_cloak_calls == 1 &&
+            g_cloak_wid == 5 && g_cloak_on == 1,
+        "set_root_cloaked forwards active surface_id and cloaked");
   zan_invar_detach(5);
-  Check(zan_invar_present_now(5) == 0 && g_present_now_calls ==
-#if defined(_WIN32)
-            1
-#else
-            2
-#endif
-        ,
+  Check(zan_invar_present_now(5) == 0 && g_present_now_calls == 1,
         "present_now returns 0 for detached/inactive surface_id without calling Invar");
   Check(zan_invar_clear_visual(5) == 0,
         "clear_visual returns 0 for detached/inactive surface_id");
-  Check(zan_invar_present_now_ex(5, ZAN_INVAR_PRESENT_NO_DWM_FLUSH) == 0,
+  Check(zan_invar_present_now_ex(5, ex_flags) == 0,
         "present_now_ex returns 0 for detached/inactive surface_id");
+  Check(zan_invar_set_root_cloaked(5, 1) == 0,
+        "set_root_cloaked returns 0 for detached/inactive surface_id");
 #else
   Check((zan_invar_capabilities() & ZAN_INVAR_CAP_PRESENTED) == 0, "no receipts where Invar has none");
   Check((zan_invar_capabilities() & ZAN_INVAR_CAP_PRESENT_NOW) == 0, "no present_now where Invar has none");
@@ -298,6 +315,7 @@ int main(void) {
   Check(zan_invar_clear_visual(5) == 0, "clear_visual returns 0 on unsupported platforms");
   Check(zan_invar_present_now_ex(5, ZAN_INVAR_PRESENT_NO_DWM_FLUSH) == 0,
         "present_now_ex returns 0 on unsupported platforms");
+  Check(zan_invar_set_root_cloaked(5, 1) == 0, "set_root_cloaked returns 0 on unsupported platforms");
 #endif
 
   if (g_bad) {

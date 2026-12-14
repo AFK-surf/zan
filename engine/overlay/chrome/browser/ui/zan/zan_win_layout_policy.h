@@ -648,11 +648,12 @@ inline bool ShouldPresentFlyoutBeforeShow(
   return DecideFlyoutPresentNow(in) == FlyoutPresentNowSkipReason::kPresentNow;
 }
 
-// Pure decision policy for Windows 0-VBlank atomic popup reveal:
-// Only skip DWMWA_CLOAK and use ZAN_INVAR_PRESENT_NO_DWM_FLUSH when BOTH
-// `clear_visual` and `present_now_ex` are exported AND this surface's DComp
-// visual is guaranteed empty (newly created or cleared on hide). Otherwise
-// fall back to DWMWA_CLOAK + legacy `present_now()` (or `tick()` + DwmFlush).
+// Pure decision policy for 0-VBlank atomic popup reveal:
+// Only skip root cloak (`set_root_cloaked`) and pass
+// `ZAN_INVAR_PRESENT_NO_DWM_FLUSH` when BOTH `clear_visual` and
+// `present_now_ex` are exported AND this surface's visual is guaranteed empty
+// (newly created or cleared on hide). Otherwise fall back to root cloak +
+// synchronous present (or `tick()`).
 enum class WinPopupPresentMode {
   kZeroVblankNoCloak,
   kCloakWithPresentNow,

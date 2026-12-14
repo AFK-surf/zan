@@ -78,12 +78,23 @@ typedef struct ZanInvarTextureVtable {
   zan_invar_texture_ready_fn on_texture_ready;
 } ZanInvarTextureVtable;
 
+// Embed flags for `zan_invar_attach_ex` (mirroring Invar's `embed_flags.h`
+// `MB_EMBED_NON_ACTIVATING` / `MB_EMBED_CLICK_THROUGH`).
+#define ZAN_INVAR_EMBED_NON_ACTIVATING 1
+#define ZAN_INVAR_EMBED_CLICK_THROUGH 2
+
 typedef int32_t (*zan_invar_init_fn)(uint32_t abi_version);
 typedef int32_t (*zan_invar_attach_fn)(const char* surface_kind,
                                        uint32_t kind_len,
                                        int32_t clear_bg,
                                        const ZanInvarHostVtable* vtable,
                                        void* host_ctx);
+typedef int32_t (*zan_invar_attach_ex_fn)(const char* surface_kind,
+                                          uint32_t kind_len,
+                                          int32_t clear_bg,
+                                          int32_t flags,
+                                          const ZanInvarHostVtable* vtable,
+                                          void* host_ctx);
 typedef int32_t (*zan_invar_attach_texture_fn)(
     const char* surface_kind, uint32_t kind_len, int32_t pw, int32_t ph,
     double scale, int32_t clear_bg, uint32_t expected_luid_low,
@@ -144,15 +155,22 @@ typedef void (*zan_invar_set_sidebar_corners_fn)(int32_t surface_id,
                                                  int32_t bottom_dip);
 typedef void (*zan_invar_detach_fn)(int32_t surface_id);
 typedef void (*zan_invar_tick_fn)(void);
-// Flag for `zan_invar_present_now_ex(surface_id, flags)`: skip the trailing
-// `DwmFlush()` wait on Windows when the visual was already cleared on hide
-// (or newly created empty), committing the fresh frame in one DComp batch.
+// Flags for `zan_invar_present_now_ex(surface_id, flags)` (mirroring Invar's
+// `embed_flags.h` `MB_EMBED_PRESENT_*`):
+// - `NO_DWM_FLUSH`: skip the trailing `DwmFlush()` wait on Windows when the
+//   visual was already cleared on hide (or newly created empty), committing
+//   the fresh frame in one DComp batch (no-op on macOS).
+// - `SYNC_PARENT`: before drawing, sync the embedded surface to its parent's
+//   client/superview bounds even while the parent window is still hidden.
 #define ZAN_INVAR_PRESENT_NO_DWM_FLUSH 1u
+#define ZAN_INVAR_PRESENT_SYNC_PARENT 2u
 
 typedef int32_t (*zan_invar_present_now_fn)(int32_t surface_id);
 typedef int32_t (*zan_invar_present_now_ex_fn)(int32_t surface_id,
                                                uint32_t flags);
 typedef int32_t (*zan_invar_clear_visual_fn)(int32_t surface_id);
+typedef int32_t (*zan_invar_set_root_cloaked_fn)(int32_t surface_id,
+                                                 int32_t cloaked);
 typedef void (*zan_invar_set_host_pump_fn)(int32_t active);
 typedef uint32_t (*zan_invar_capabilities_fn)(void);
 // Invar's receipt of a surface's next frame presented (ZAN_INVAR_CAP_PRESENTED):

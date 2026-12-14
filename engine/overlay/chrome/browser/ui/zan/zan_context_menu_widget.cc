@@ -43,8 +43,6 @@
 #if BUILDFLAG(IS_WIN)
 #include <windows.h>
 
-#include <dwmapi.h>
-
 #include "chrome/browser/ui/zan/zan_vsync_pump.h"
 #include "ui/views/win/hwnd_util.h"
 #endif
@@ -96,42 +94,6 @@ int NextProcessMenuEpoch() {
   return NextPageMenuEpoch(g_next_epoch);
 }
 
-#if BUILDFLAG(IS_WIN)
-// Keeps a newly revealed context-menu HWND cloaked from DWM composition while
-// Invar synchronously renders and commits the fresh DirectComposition frame,
-// preventing 1-frame stale-swapchain flashes on warm-hidden reopen.
-class ScopedMenuCloak {
- public:
-  explicit ScopedMenuCloak(HWND hwnd) : hwnd_(hwnd) {
-    if (hwnd_ && ::IsWindow(hwnd_)) {
-      const BOOL cloak_on = TRUE;
-      if (SUCCEEDED(::DwmSetWindowAttribute(
-              hwnd_, DWMWA_CLOAK, &cloak_on, sizeof(cloak_on)))) {
-        cloaked_ = true;
-      }
-    }
-  }
-  ScopedMenuCloak(const ScopedMenuCloak&) = delete;
-  ScopedMenuCloak& operator=(const ScopedMenuCloak&) = delete;
-  ~ScopedMenuCloak() { Release(); }
-
-  void Release() {
-    if (cloaked_) {
-      cloaked_ = false;
-      if (hwnd_ && ::IsWindow(hwnd_)) {
-        const BOOL cloak_off = FALSE;
-        ::DwmSetWindowAttribute(hwnd_, DWMWA_CLOAK, &cloak_off,
-                                sizeof(cloak_off));
-      }
-    }
-  }
-
- private:
-  HWND hwnd_ = nullptr;
-  bool cloaked_ = false;
-};
-#endif
-
 }  // namespace
 
 struct ZanContextMenuWidget::Node {
@@ -167,9 +129,7 @@ struct ZanContextMenuWidget::Level {
   raw_ptr<views::NativeViewHost> host = nullptr;
   int32_t surface_id = -1;
   bool attached = false;
-#if BUILDFLAG(IS_WIN)
   bool visual_cleared = true;
-#endif
   double w = 0;  // Window size wanted, shadow room included.
   double h = 0;
   int lit_row = -1;  // Lit row and its rect in this window (`pageMenuRow`).
@@ -249,13 +209,11 @@ class ZanContextMenuWidget::WarmMenuPool final : public views::WidgetObserver {
 #endif
     lv->widget->Hide();
     PushEmptySnapshot(lv->surface_id);
-#if BUILDFLAG(IS_WIN)
     ZanInvarLoader* loader = ZanInvarLoader::Get();
     lv->visual_cleared =
         (lv->surface_id > 0 && loader->is_loaded() && loader->clear_visual())
             ? (loader->clear_visual()(lv->surface_id) != 0)
             : false;
-#endif
     lv->w = 0;
     lv->h = 0;
     lv->lit_row = -1;
@@ -484,38 +442,17 @@ bool ZanContextMenuWidget::Show(views::Widget* parent,
     paint_as_active_lock_ = top->LockPaintAsActive();
   }
 
-  bool presented = false;
-#if BUILDFLAG(IS_WIN)
   const bool use_zero_vblank = ShouldUsePageMenuZeroVblank({
       .visual_is_clean = levels_[0]->visual_cleared,
       .has_clear_visual = loader->clear_visual() != nullptr,
       .has_present_now_ex = loader->present_now_ex() != nullptr,
   });
   levels_[0]->visual_cleared = false;
-  std::optional<ScopedMenuCloak> cloak;
-  if (!use_zero_vblank) {
-    cloak.emplace(views::HWNDForWidget(levels_[0]->widget.get()));
+  std::optional<ScopedInvarRootCloak> cloak;
+  if (!use_zero_vblank && levels_[0]->surface_id > 0) {
+    cloak.emplace(loader->set_root_cloaked(), levels_[0]->surface_id);
   }
-  levels_[0]->widget->ShowInactive();
-  if (!weak_self || !IsOpen() || epoch_ != show_epoch || levels_.empty()) {
-    return true;
-  }
-  // While the widget was hidden, host->IsDrawn() was false so
-  // SyncInvarNativeViewBoundsPlatform hid the child HWND without resizing it.
-  // Now that ShowInactive() made the widget visible, lay out and sync the
-  // child HWND to final_bounds BEFORE TryPresentNow(0) so frame 1 never
-  // renders at the default 240x600px (160x400pt @ 1.5x) or stale warm size.
-  levels_[0]->widget->LayoutRootViewIfNecessary();
-  if (!weak_self || !IsOpen() || epoch_ != show_epoch || levels_.empty()) {
-    return true;
-  }
-  if (void* nv = levels_[0]->native_view(); nv && levels_[0]->attached) {
-    SyncInvarNativeViewBoundsPlatform(levels_[0]->host, nv);
-  }
-  if (!weak_self || !IsOpen() || epoch_ != show_epoch || levels_.empty()) {
-    return true;
-  }
-  presented = TryPresentNow(0, /*no_dwm_flush=*/use_zero_vblank);
+  bool presented = TryPresentNow(0, /*no_dwm_flush=*/use_zero_vblank);
   if (!weak_self || !IsOpen() || epoch_ != show_epoch || levels_.empty()) {
     return true;
   }
@@ -540,39 +477,31 @@ bool ZanContextMenuWidget::Show(views::Widget* parent,
     }
     pending_place_level_.reset();
   }
-  if (cloak) {
-    cloak->Release();
-  }
-#else
-  presented = TryPresentNow(0);
-  if (!weak_self || !IsOpen() || epoch_ != show_epoch || levels_.empty()) {
-    return true;
-  }
-  if (pending_place_level_) {
-    const size_t pl = *pending_place_level_;
-    pending_place_level_.reset();
-    const bool bounds_changed = pl < levels_.size() ? PlaceFrom(pl) : false;
-    if (!weak_self || !IsOpen() || epoch_ != show_epoch || levels_.empty()) {
-      return true;
-    }
-    if (bounds_changed) {
-      needs_present_after_measure_ = true;
-    }
-  }
-  if (needs_present_after_measure_) {
-    needs_present_after_measure_ = false;
-    presented = PageMenuPresentedAfterMeasure(presented, /*needs_second=*/true,
-                                              TryPresentNow(0));
-    if (!weak_self || !IsOpen() || epoch_ != show_epoch || levels_.empty()) {
-      return true;
-    }
-    pending_place_level_.reset();
-  }
   levels_[0]->widget->ShowInactive();
   if (!weak_self || !IsOpen() || epoch_ != show_epoch || levels_.empty()) {
     return true;
   }
-#endif
+  levels_[0]->widget->LayoutRootViewIfNecessary();
+  if (!weak_self || !IsOpen() || epoch_ != show_epoch || levels_.empty()) {
+    return true;
+  }
+  if (void* nv = levels_[0]->native_view(); nv && levels_[0]->attached) {
+    SyncInvarNativeViewBoundsPlatform(levels_[0]->host, nv);
+  }
+  if (!weak_self || !IsOpen() || epoch_ != show_epoch || levels_.empty()) {
+    return true;
+  }
+  if (!presented && !loader->present_now_ex()) {
+    // Legacy DLL fallback without present_now_ex(SYNC_PARENT): present once
+    // ShowInactive() + SyncInvarNativeViewBoundsPlatform sized the child.
+    presented = TryPresentNow(0, /*no_dwm_flush=*/false);
+    if (!weak_self || !IsOpen() || epoch_ != show_epoch || levels_.empty()) {
+      return true;
+    }
+  }
+  if (cloak) {
+    cloak->Release();
+  }
   if (!presented) {
     KickAll();
   }
@@ -672,11 +601,9 @@ void ZanContextMenuWidget::HandleInvoke(const std::string& method,
     }
     levels_[level]->w = w;
     levels_[level]->h = h;
-    // Defer PlaceFrom() while TryPresentNow() is on the stack: Invar's
-    // `mb_win_embed_sync_draw_enter` already prevents re-entrant draw_frame(),
-    // so an inner TryPresentNow() would return 0 and defer to the async embed
-    // timer. Waiting for the outer TryPresentNow() to unwind lets the follow-up
-    // PlaceFrom() + TryPresentNow() present synchronously without extra delay.
+    // INFRA-WORKAROUND(invar): defer PlaceFrom() while TryPresentNow() is on
+    // the stack because pageMenuMeasured is emitted inside drawFrame(); retire
+    // once Invar exposes a pre-present measure-only pass.
     if (in_present_now_) {
       if (!pending_place_level_ || level < *pending_place_level_) {
         pending_place_level_ = level;
@@ -956,6 +883,11 @@ std::unique_ptr<ZanContextMenuWidget::Level> ZanContextMenuWidget::CreateLevel(
       lv->widget->SetContentsView(std::make_unique<views::NativeViewHost>());
 
   auto attach = [&] {
+    if (loader->attach_ex()) {
+      return loader->attach_ex()(
+          kKind, static_cast<uint32_t>(sizeof(kKind) - 1), /*clear_bg=*/1,
+          ZAN_INVAR_EMBED_NON_ACTIVATING, &kVtable, lv.get());
+    }
     return loader->attach()(kKind, static_cast<uint32_t>(sizeof(kKind) - 1),
                             /*clear_bg=*/1, &kVtable, lv.get());
   };
@@ -1170,7 +1102,7 @@ bool ZanContextMenuWidget::TryPresentNow(size_t k, bool no_dwm_flush) {
   }
   ZanInvarLoader* loader = ZanInvarLoader::Get();
   const int32_t surface_id = levels_[k]->surface_id;
-  const bool use_ex = no_dwm_flush && loader->present_now_ex() != nullptr;
+  const bool use_ex = loader->present_now_ex() != nullptr;
   const PageMenuPresentDecision decision = DecidePageMenuPresent({
       .loader_ready = loader->is_loaded(),
       .has_present_now = use_ex || loader->present_now() != nullptr,
@@ -1197,11 +1129,12 @@ bool ZanContextMenuWidget::TryPresentNow(size_t k, bool no_dwm_flush) {
   };
   base::WeakPtr<ZanContextMenuWidget> weak_self = weak_factory_.GetWeakPtr();
   ScopedPresentGuard guard(weak_self);
+  const uint32_t present_flags =
+      ZAN_INVAR_PRESENT_SYNC_PARENT |
+      (no_dwm_flush ? ZAN_INVAR_PRESENT_NO_DWM_FLUSH : 0u);
   const bool presented =
-      use_ex
-          ? (loader->present_now_ex()(surface_id,
-                                      ZAN_INVAR_PRESENT_NO_DWM_FLUSH) != 0)
-          : (loader->present_now()(surface_id) != 0);
+      use_ex ? (loader->present_now_ex()(surface_id, present_flags) != 0)
+             : (loader->present_now()(surface_id) != 0);
   return weak_self && IsOpen() &&
          !PageMenuNeedsKickAfterPresent(decision, presented);
 }

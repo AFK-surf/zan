@@ -1486,12 +1486,18 @@ def run_overlay_focus_subclass_probe(cxx: str) -> None:
         "\n}\n",
     )
 
-    # Extract the real production ScopedOverlayCloak, ZanOverlayNativeViewHost,
+    # Extract the real production ScopedInvarRootCloak, ZanOverlayNativeViewHost,
     # Win32 subclass, and focus-guard methods verbatim so breaking any of them fails.
+    assert "ScopedOverlayCloak" not in src and "DWMWA_CLOAK" not in src, (
+        "zan_overlay_widget.cc must not use raw DWMWA_CLOAK / ScopedOverlayCloak (Order #2 retired)"
+    )
+    loader_src = (
+        ROOT / "engine/overlay/chrome/browser/ui/zan/zan_invar_loader.h"
+    ).read_text(encoding="utf-8")
     cloak_cls_block = take(
-        src,
-        "class ScopedOverlayCloak {",
-        "#endif\n\n}  // namespace",
+        loader_src,
+        "class ScopedInvarRootCloak {",
+        "}  // namespace zan",
     )
     host_cls_block = take(
         src,
@@ -1556,8 +1562,8 @@ using LPARAM = intptr_t;
 using DWORD_PTR = uintptr_t;
 using UINT_PTR = uintptr_t;
 
-constexpr BOOL TRUE = 1;
-constexpr BOOL FALSE = 0;
+[[maybe_unused]] constexpr BOOL TRUE = 1;
+[[maybe_unused]] constexpr BOOL FALSE = 0;
 constexpr HRESULT S_OK = 0;
 constexpr HRESULT E_FAIL = -1;
 constexpr DWORD DWMWA_CLOAK = 13u;
@@ -1851,6 +1857,7 @@ struct ZanInvarLoader {
   bool has_present_now = false;
   bool has_present_now_ex = false;
   bool has_clear_visual = false;
+  bool has_set_root_cloaked = true;
   static ZanInvarLoader* Get() {
     static ZanInvarLoader l;
     return &l;
@@ -1887,6 +1894,21 @@ struct ZanInvarLoader {
     RecordShowEvent("clear_visual");
     return g_clear_visual_rc;
   }
+  static int32_t SetRootCloakedFn(int32_t sid, int32_t cloaked) {
+    ++g_dwm_cloak_calls;
+    HWND key = reinterpret_cast<HWND>(static_cast<uintptr_t>(sid));
+    if (cloaked) {
+      RecordShowEvent("root_cloak(1)");
+      if (!SUCCEEDED(g_dwm_cloak_on_hr)) {
+        return 0;
+      }
+      g_hwnd_cloaked[key] = true;
+      return 1;
+    }
+    RecordShowEvent("root_cloak(0)");
+    g_hwnd_cloaked[key] = false;
+    return 1;
+  }
   auto native_view() const { return &NativeViewFn; }
   auto invoke_reply() const { return &InvokeReplyFn; }
   void (*tick() const)() { return has_tick ? &TickFn : nullptr; }
@@ -1898,6 +1920,9 @@ struct ZanInvarLoader {
   }
   int32_t (*clear_visual() const)(int32_t) {
     return has_clear_visual ? &ClearVisualFn : nullptr;
+  }
+  int32_t (*set_root_cloaked() const)(int32_t, int32_t) {
+    return has_set_root_cloaked ? &SetRootCloakedFn : nullptr;
   }
 };
 
@@ -2516,7 +2541,7 @@ int main() {
     g_child_parent_hwnd = nullptr;
   }
 
-  // 20. Production Win32 Show() DWMWA_CLOAK + synchronous tick() anti-flash gate:
+  // 20. Production unified Show() Invar Order #2 (present_now_ex + set_root_cloaked) anti-flash gate:
   {
     auto reset_cloak_probe = [&]() {
       g_show_trace.clear();
@@ -2535,11 +2560,13 @@ int main() {
       ZanInvarLoader::Get()->loaded = true;
       ZanInvarLoader::Get()->has_tick = true;
       ZanInvarLoader::Get()->has_present_now = false;
+      ZanInvarLoader::Get()->has_present_now_ex = false;
+      ZanInvarLoader::Get()->has_clear_visual = false;
+      ZanInvarLoader::Get()->has_set_root_cloaked = true;
     };
 
-    // 20a. !was_showing on IS_WIN=1: strict order SyncBounds -> DWMWA_CLOAK(TRUE)
-    //      -> ShowInactive -> tick() (with visible=true) -> DwmFlush -> DWMWA_CLOAK(FALSE)
-    //      -> StackAtTop -> Activate.
+    // 20a. Legacy fallback (!was_showing, no present_now/present_now_ex):
+    //      SyncBounds -> root_cloak(1) -> ShowInactive -> tick -> root_cloak(0) -> StackAtTop -> Activate.
     reset_cloak_probe();
     g_trace_show_events = true;
     {
@@ -2548,95 +2575,79 @@ int main() {
       ZanOverlayNativeViewHost ch(base::RepeatingClosure([&]() {}));
       ov_c.browser_widget_ = &bw;
       ov_c.invar_host_ = &ch;
+      ov_c.invar_surface_id_ = 7;
       ov_c.widget_->visible = false;
       bool visible_during_tick = false;
       bool cloaked_during_tick = false;
-      HWND ov_hwnd = views::HWNDForWidget(ov_c.widget_.get());
+      HWND sid_key = reinterpret_cast<HWND>(static_cast<uintptr_t>(7));
       g_on_invar_tick = [&]() {
         visible_during_tick = ov_c.widget_->IsVisible();
-        cloaked_during_tick = g_hwnd_cloaked[ov_hwnd];
+        cloaked_during_tick = g_hwnd_cloaked[sid_key];
       };
       const bool ok = ov_c.RunShowLockAndPresent(&bw);
       const std::vector<std::string> expected = {
-          "SyncBounds", "DWMWA_CLOAK(TRUE)", "ShowInactive", "tick", "DwmFlush",
-          "DWMWA_CLOAK(FALSE)", "StackAtTop", "Activate"};
+          "SyncBounds", "root_cloak(1)", "ShowInactive", "tick",
+          "root_cloak(0)", "StackAtTop", "Activate"};
       Check(ok && g_show_trace == expected && visible_during_tick &&
-                cloaked_during_tick && !g_hwnd_cloaked[ov_hwnd],
-            "Win32 !was_showing runs SyncBounds->Cloak(TRUE)->ShowInactive->tick(visible,cloaked)->DwmFlush->Cloak(FALSE)->StackAtTop->Activate");
+                cloaked_during_tick && !g_hwnd_cloaked[sid_key] &&
+                g_dwm_flush_calls == 0,
+            "fallback !was_showing runs SyncBounds->root_cloak(1)->ShowInactive->tick(visible,cloaked)->root_cloak(0)->StackAtTop->Activate");
     }
 
-    // 20b. Reentrancy failure inside ShowInactive() (!can_continue via revision bump or destroy):
-    //      RAII MUST uncloak valid HWND (never leak cloak) and skip tick()/DwmFlush().
+    // 20b. Reentrancy failure inside ShowInactive(): RAII uncloaks and skips tick().
     reset_cloak_probe();
     {
       views::Widget bw;
       ZanOverlayWidget ov_s;
       ov_s.browser_widget_ = &bw;
+      ov_s.invar_surface_id_ = 7;
       ov_s.widget_->visible = false;
-      HWND ov_hwnd = views::HWNDForWidget(ov_s.widget_.get());
+      HWND sid_key = reinterpret_cast<HWND>(static_cast<uintptr_t>(7));
       ov_s.widget_->on_show = [&]() { ++ov_s.root_revision_; };
       const bool ok = ov_s.RunShowLockAndPresent(&bw);
       const std::vector<std::string> expected = {
-          "SyncBounds", "DWMWA_CLOAK(TRUE)", "ShowInactive", "DWMWA_CLOAK(FALSE)"};
+          "SyncBounds", "root_cloak(1)", "ShowInactive", "root_cloak(0)"};
       Check(!ok && g_show_trace == expected && g_invar_tick_calls == 0 &&
-                g_dwm_flush_calls == 0 && !g_hwnd_cloaked[ov_hwnd],
-            "ShowInactive() reentrancy failure uncloaks via RAII and skips tick()/DwmFlush()");
-    }
-    reset_cloak_probe();
-    {
-      views::Widget bw;
-      auto owned_s = std::make_unique<ZanOverlayWidget>();
-      owned_s->browser_widget_ = &bw;
-      owned_s->widget_->visible = false;
-      HWND ov_hwnd = views::HWNDForWidget(owned_s->widget_.get());
-      owned_s->widget_->on_show = [&]() {
-        g_destroyed_hwnds.insert(ov_hwnd);
-        owned_s.reset();
-      };
-      const bool ok = owned_s->RunShowLockAndPresent(&bw);
-      Check(!ok && !owned_s && g_invar_tick_calls == 0 &&
-                g_dwm_flush_calls == 0 && g_dwm_cloak_calls == 1,
-            "ShowInactive() destroying owner+HWND skips uncloak on dead HWND with 0 UAF");
+                !g_hwnd_cloaked[sid_key],
+            "ShowInactive() reentrancy failure uncloaks via RAII and skips tick()");
     }
 
-    // 20c. Reentrancy failure inside tick() (revision bump / hide / owner destroy):
-    //      RAII MUST uncloak valid HWND, skip DwmFlush/StackAtTop/Activate, 0 UAF under ASan.
+    // 20c. Reentrancy / owner destroy inside tick(): RAII uncloaks with 0 UAF under ASan.
     reset_cloak_probe();
     {
       views::Widget bw;
       ZanOverlayWidget ov_t;
       ov_t.browser_widget_ = &bw;
+      ov_t.invar_surface_id_ = 7;
       ov_t.widget_->visible = false;
-      HWND ov_hwnd = views::HWNDForWidget(ov_t.widget_.get());
+      HWND sid_key = reinterpret_cast<HWND>(static_cast<uintptr_t>(7));
       g_on_invar_tick = [&]() {
         ov_t.widget_->visible = false;
         ++ov_t.root_revision_;
       };
       const bool ok = ov_t.RunShowLockAndPresent(&bw);
       const std::vector<std::string> expected = {
-          "SyncBounds", "DWMWA_CLOAK(TRUE)", "ShowInactive", "tick", "DWMWA_CLOAK(FALSE)"};
-      Check(!ok && g_show_trace == expected && !g_hwnd_cloaked[ov_hwnd] &&
-                g_dwm_flush_calls == 0 && ov_t.widget_->stack_calls == 0 &&
-                ov_t.widget_->activate_calls == 0,
-            "tick() reentrancy failure uncloaks via RAII and skips DwmFlush/StackAtTop/Activate");
+          "SyncBounds", "root_cloak(1)", "ShowInactive", "tick", "root_cloak(0)"};
+      Check(!ok && g_show_trace == expected && !g_hwnd_cloaked[sid_key] &&
+                ov_t.widget_->stack_calls == 0 && ov_t.widget_->activate_calls == 0,
+            "tick() reentrancy failure uncloaks via RAII and skips StackAtTop/Activate");
     }
     reset_cloak_probe();
     {
       views::Widget bw;
       auto owned_t = std::make_unique<ZanOverlayWidget>();
       owned_t->browser_widget_ = &bw;
+      owned_t->invar_surface_id_ = 7;
       owned_t->widget_->visible = false;
-      HWND ov_hwnd = views::HWNDForWidget(owned_t->widget_.get());
+      HWND sid_key = reinterpret_cast<HWND>(static_cast<uintptr_t>(7));
       g_on_invar_tick = [&]() { owned_t.reset(); };
       const bool ok = owned_t->RunShowLockAndPresent(&bw);
-      Check(!ok && !owned_t && !g_hwnd_cloaked[ov_hwnd] &&
-                g_dwm_flush_calls == 0 && g_dwm_cloak_calls == 2,
-            "tick() destroying owner while HWND still valid uncloaks via RAII with 0 UAF");
+      Check(!ok && !owned_t && !g_hwnd_cloaked[sid_key] && g_dwm_cloak_calls == 2,
+            "tick() destroying owner uncloaks via RAII with 0 UAF");
     }
 
-    // 20d. DWMWA_CLOAK failure (fail-open): falls back to Show() -> tick -> StackAtTop -> Activate,
-    //      with 0 DwmFlush and no redundant DWMWA_CLOAK(FALSE).
-    //      Also verify DwmFlush failure is fail-open and still uncloaks + activates.
+    // 20d. set_root_cloaked returning 0 (fail-open / macOS) skips redundant uncloak;
+    //      null tick() still uncloaks cleanly.
     reset_cloak_probe();
     {
       views::Widget bw;
@@ -2644,31 +2655,14 @@ int main() {
       ZanOverlayNativeViewHost foh(base::RepeatingClosure([&]() {}));
       ov_fo.browser_widget_ = &bw;
       ov_fo.invar_host_ = &foh;
+      ov_fo.invar_surface_id_ = 7;
       ov_fo.widget_->visible = false;
       g_dwm_cloak_on_hr = E_FAIL;
       const bool ok = ov_fo.RunShowLockAndPresent(&bw);
       const std::vector<std::string> expected = {
-          "SyncBounds", "DWMWA_CLOAK(TRUE)", "Show", "tick", "StackAtTop", "Activate"};
-      Check(ok && g_show_trace == expected && g_dwm_cloak_calls == 1 &&
-                g_dwm_flush_calls == 0,
-            "DWMWA_CLOAK fail-open falls back to Show+tick+StackAtTop+Activate without DwmFlush or redundant uncloak");
-    }
-    reset_cloak_probe();
-    {
-      views::Widget bw;
-      ZanOverlayWidget ov_df;
-      ZanOverlayNativeViewHost dfh(base::RepeatingClosure([&]() {}));
-      ov_df.browser_widget_ = &bw;
-      ov_df.invar_host_ = &dfh;
-      ov_df.widget_->visible = false;
-      HWND ov_hwnd = views::HWNDForWidget(ov_df.widget_.get());
-      g_dwm_flush_hr = E_FAIL;
-      const bool ok = ov_df.RunShowLockAndPresent(&bw);
-      const std::vector<std::string> expected = {
-          "SyncBounds", "DWMWA_CLOAK(TRUE)", "ShowInactive", "tick", "DwmFlush",
-          "DWMWA_CLOAK(FALSE)", "StackAtTop", "Activate"};
-      Check(ok && g_show_trace == expected && !g_hwnd_cloaked[ov_hwnd],
-            "DwmFlush failure is fail-open and still uncloaks and activates");
+          "SyncBounds", "root_cloak(1)", "ShowInactive", "tick", "StackAtTop", "Activate"};
+      Check(ok && g_show_trace == expected && g_dwm_cloak_calls == 1,
+            "set_root_cloaked fail-open skips redundant uncloak and still activates");
     }
     reset_cloak_probe();
     {
@@ -2677,14 +2671,15 @@ int main() {
       ZanOverlayNativeViewHost nth(base::RepeatingClosure([&]() {}));
       ov_nt.browser_widget_ = &bw;
       ov_nt.invar_host_ = &nth;
+      ov_nt.invar_surface_id_ = 7;
       ov_nt.widget_->visible = false;
       ZanInvarLoader::Get()->has_tick = false;
       const bool ok = ov_nt.RunShowLockAndPresent(&bw);
       const std::vector<std::string> expected = {
-          "SyncBounds", "DWMWA_CLOAK(TRUE)", "ShowInactive",
-          "DWMWA_CLOAK(FALSE)", "StackAtTop", "Activate"};
-      Check(ok && g_show_trace == expected && g_dwm_flush_calls == 0,
-            "Null tick() skips DwmFlush and still uncloaks cleanly");
+          "SyncBounds", "root_cloak(1)", "ShowInactive",
+          "root_cloak(0)", "StackAtTop", "Activate"};
+      Check(ok && g_show_trace == expected,
+            "Null tick() still uncloaks cleanly");
     }
 
     // 20e. was_showing == true && !duplicate_burst: 0 cloak calls, synchronous tick() runs;
@@ -2733,7 +2728,7 @@ int main() {
             "was_showing && duplicate_burst skips both cloak and tick()");
     }
 
-    // 20g. present_now() returning 1 replaces tick()+DwmFlush() on !was_showing.
+    // 20g. Legacy present_now() returning 1 runs before ShowInactive() and skips tick().
     reset_cloak_probe();
     {
       views::Widget bw;
@@ -2747,14 +2742,14 @@ int main() {
       g_present_now_rc = 1;
       const bool ok = ov_pn.RunShowLockAndPresent(&bw);
       const std::vector<std::string> expected = {
-          "SyncBounds", "DWMWA_CLOAK(TRUE)", "ShowInactive", "present_now",
-          "DWMWA_CLOAK(FALSE)", "StackAtTop", "Activate"};
+          "SyncBounds", "root_cloak(1)", "present_now", "ShowInactive",
+          "root_cloak(0)", "StackAtTop", "Activate"};
       Check(ok && g_show_trace == expected && g_last_present_now_sid == 7 &&
-                g_invar_tick_calls == 0 && g_dwm_flush_calls == 0,
-            "present_now()==1 replaces tick()+DwmFlush() on Win32 !was_showing");
+                g_invar_tick_calls == 0,
+            "legacy present_now()==1 runs before ShowInactive() and skips tick()");
     }
 
-    // 20h. present_now() returning 0 falls back to tick()+DwmFlush().
+    // 20h. Legacy present_now() returning 0 retries after ShowInactive() and falls back to tick().
     reset_cloak_probe();
     {
       views::Widget bw;
@@ -2768,13 +2763,13 @@ int main() {
       g_present_now_rc = 0;
       const bool ok = ov_fb.RunShowLockAndPresent(&bw);
       const std::vector<std::string> expected = {
-          "SyncBounds", "DWMWA_CLOAK(TRUE)", "ShowInactive", "present_now",
-          "tick", "DwmFlush", "DWMWA_CLOAK(FALSE)", "StackAtTop", "Activate"};
+          "SyncBounds", "root_cloak(1)", "present_now", "ShowInactive",
+          "present_now", "tick", "root_cloak(0)", "StackAtTop", "Activate"};
       Check(ok && g_show_trace == expected && g_last_present_now_sid == 7,
-            "present_now()==0 falls back to tick()+DwmFlush()");
+            "legacy present_now()==0 retries after ShowInactive() and falls back to tick()");
     }
 
-    // 20i. Reentrancy failure inside present_now() uncloaks via RAII and skips tick()/DwmFlush().
+    // 20i. Reentrancy failure inside present_now() uncloaks via RAII and skips ShowInactive/tick().
     reset_cloak_probe();
     {
       views::Widget bw;
@@ -2782,7 +2777,7 @@ int main() {
       ov_re.browser_widget_ = &bw;
       ov_re.invar_surface_id_ = 7;
       ov_re.widget_->visible = false;
-      HWND ov_hwnd = views::HWNDForWidget(ov_re.widget_.get());
+      HWND sid_key = reinterpret_cast<HWND>(static_cast<uintptr_t>(7));
       ZanInvarLoader::Get()->has_present_now = true;
       g_on_present_now = [&](int32_t) -> int32_t {
         ++ov_re.root_revision_;
@@ -2790,16 +2785,15 @@ int main() {
       };
       const bool ok = ov_re.RunShowLockAndPresent(&bw);
       const std::vector<std::string> expected = {
-          "SyncBounds", "DWMWA_CLOAK(TRUE)", "ShowInactive", "present_now",
-          "DWMWA_CLOAK(FALSE)"};
-      Check(!ok && g_show_trace == expected && !g_hwnd_cloaked[ov_hwnd] &&
-                g_invar_tick_calls == 0 && g_dwm_flush_calls == 0,
-            "present_now() reentrancy failure uncloaks via RAII and skips fallback");
+          "SyncBounds", "root_cloak(1)", "present_now", "root_cloak(0)"};
+      Check(!ok && g_show_trace == expected && !g_hwnd_cloaked[sid_key] &&
+                g_invar_tick_calls == 0,
+            "present_now() reentrancy failure uncloaks via RAII and skips ShowInactive/tick");
     }
 
-    // 20j. 0-VBlank atomic reveal when visual_cleared_==true and both new
-    //      symbols are exported: skips DWMWA_CLOAK, calls present_now_ex with
-    //      ZAN_INVAR_PRESENT_NO_DWM_FLUSH, and marks visual_cleared_ = false.
+    // 20j. Order #2 0-VBlank atomic reveal when visual_cleared_==true and both
+    //      symbols are exported: skips root cloak, calls present_now_ex with
+    //      SYNC_PARENT | NO_DWM_FLUSH BEFORE ShowInactive(), clears visual_cleared_.
     reset_cloak_probe();
     g_present_now_ex_calls = 0;
     g_last_present_now_ex_sid = 0;
@@ -2819,33 +2813,33 @@ int main() {
       ZanInvarLoader::Get()->has_clear_visual = true;
       const bool ok = ov_zv.RunShowLockAndPresent(&bw);
       const std::vector<std::string> expected = {
-          "SyncBounds", "ShowInactive", "present_now_ex", "StackAtTop",
+          "SyncBounds", "present_now_ex", "ShowInactive", "StackAtTop",
           "Activate"};
+      const uint32_t expected_zv_flags =
+          ZAN_INVAR_PRESENT_SYNC_PARENT | ZAN_INVAR_PRESENT_NO_DWM_FLUSH;
       Check(ok && g_show_trace == expected && g_dwm_cloak_calls == 0 &&
                 g_dwm_flush_calls == 0 && g_present_now_ex_calls == 1 &&
                 g_last_present_now_ex_sid == 9 &&
-                g_last_present_now_ex_flags == ZAN_INVAR_PRESENT_NO_DWM_FLUSH &&
+                g_last_present_now_ex_flags == expected_zv_flags &&
                 !ov_zv.visual_cleared_,
-            "0-VBlank reveal skips cloak, calls present_now_ex(NO_DWM_FLUSH), clears flag");
+            "0-VBlank reveal skips cloak, calls present_now_ex(SYNC_PARENT|NO_DWM_FLUSH) before ShowInactive()");
 
       // 20k. Boundary safety: reopening without clear_visual (visual_cleared_==false)
-      //      MUST NOT skip DWMWA_CLOAK, even when both new symbols are exported!
+      //      MUST NOT skip root cloak and MUST NOT pass NO_DWM_FLUSH!
       g_show_trace.clear();
       g_dwm_cloak_calls = 0;
-      g_present_now_calls = 0;
-      g_present_now_rc = 1;
       ov_zv.widget_->visible = false;
       const bool ok2 = ov_zv.RunShowLockAndPresent(&bw);
       const std::vector<std::string> expected2 = {
-          "SyncBounds", "DWMWA_CLOAK(TRUE)", "ShowInactive", "present_now",
-          "DWMWA_CLOAK(FALSE)", "StackAtTop", "Activate"};
-      Check(ok2 && g_show_trace == expected2 && g_present_now_calls == 1 &&
-                g_present_now_ex_calls == 1,
-            "uncleared visual never skips DWMWA_CLOAK and falls back to present_now");
+          "SyncBounds", "root_cloak(1)", "present_now_ex", "ShowInactive",
+          "root_cloak(0)", "StackAtTop", "Activate"};
+      Check(ok2 && g_show_trace == expected2 && g_present_now_ex_calls == 2 &&
+                g_last_present_now_ex_flags == ZAN_INVAR_PRESENT_SYNC_PARENT,
+            "uncleared visual keeps root_cloak and drops NO_DWM_FLUSH (SYNC_PARENT only)");
 
       // 20l. Closed-loop HideInternal() -> clear_visual() == 1 -> Show()
       //      uses 0-VBlank without cloak; HideInternal() -> clear_visual() == 0
-      //      -> Show() falls back to DWMWA_CLOAK + present_now().
+      //      -> Show() engages root_cloak + present_now_ex(SYNC_PARENT).
       g_show_trace.clear();
       g_clear_visual_calls = 0;
       g_last_clear_visual_sid = 0;
@@ -2858,9 +2852,10 @@ int main() {
             "HideInternal calls clear_visual(9) and marks visual_cleared_ = true on rc=1");
       g_show_trace.clear();
       Check(ov_zv.RunShowLockAndPresent(&bw) && g_show_trace == expected &&
-                g_dwm_cloak_calls == 0 && g_present_now_ex_calls == 2 &&
+                g_dwm_cloak_calls == 0 && g_present_now_ex_calls == 3 &&
+                g_last_present_now_ex_flags == expected_zv_flags &&
                 !ov_zv.visual_cleared_,
-            "closed-loop warm reopen after clear_visual()==1 skips cloak and calls present_now_ex");
+            "closed-loop warm reopen after clear_visual()==1 skips cloak and calls present_now_ex(SYNC_PARENT|NO_DWM_FLUSH)");
 
       g_clear_visual_rc = 0;
       g_show_trace.clear();
@@ -2871,8 +2866,9 @@ int main() {
             "HideInternal leaves visual_cleared_ = false when clear_visual() returns 0");
       g_show_trace.clear();
       Check(ov_zv.RunShowLockAndPresent(&bw) && g_show_trace == expected2 &&
-                g_present_now_calls == 2 && g_present_now_ex_calls == 2,
-            "closed-loop warm reopen after clear_visual()==0 keeps cloak and falls back to present_now");
+                g_present_now_ex_calls == 4 &&
+                g_last_present_now_ex_flags == ZAN_INVAR_PRESENT_SYNC_PARENT,
+            "closed-loop warm reopen after clear_visual()==0 keeps root_cloak and SYNC_PARENT-only present_now_ex");
     }
     g_clear_visual_rc = 1;
     ZanInvarLoader::Get()->has_present_now_ex = false;

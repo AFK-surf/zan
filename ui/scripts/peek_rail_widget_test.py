@@ -224,6 +224,7 @@ class ZanInvarLoader {
   bool HasCapability(uint32_t) const { return true; }
   bool HasPresentedReceipts() const { return receipts; }
   zan_invar_attach_fn attach() const;
+  zan_invar_attach_ex_fn attach_ex() const;
   zan_invar_native_view_fn native_view() const;
   zan_invar_push_snapshot_fn push_snapshot() const;
   zan_invar_detach_fn detach() const;
@@ -316,7 +317,13 @@ void Close(int32_t id) {
   s.vt->invoke_json(s.ctx, 0, "peekRailGone", 12, params.data(), (uint32_t)params.size());
 }
 
+int32_t g_last_attach_flags = 0;
+int32_t AttachEx(const char* kind, uint32_t n, int32_t clear_bg, int32_t flags, const ZanInvarHostVtable* vt, void* ctx) {
+  g_last_attach_flags = flags;
+  return Attach(kind, n, clear_bg, vt, ctx);
+}
 zan_invar_attach_fn ZanInvarLoader::attach() const { return Attach; }
+zan_invar_attach_ex_fn ZanInvarLoader::attach_ex() const { return AttachEx; }
 zan_invar_native_view_fn ZanInvarLoader::native_view() const { return NativeView; }
 zan_invar_push_snapshot_fn ZanInvarLoader::push_snapshot() const { return Push; }
 zan_invar_detach_fn ZanInvarLoader::detach() const { return Detach; }
@@ -369,6 +376,8 @@ int main() {
     zan::g_log.clear();
     Peek p;
     Check(p.rail->Attach() && p.rail->drawing() && views::g_popups_shown == 1, "attached, mounted, shown at once");
+    Check(zan::g_last_attach_flags == (ZAN_INVAR_EMBED_NON_ACTIVATING | ZAN_INVAR_EMBED_CLICK_THROUGH),
+          "peek_rail attaches with Order #1 NON_ACTIVATING | CLICK_THROUGH flags");
     p.rail->Push(State(0), false);
     Check(Count("ask") == 0, "no button laid out: nothing asked");
     p.rail->Push(State(3), true);

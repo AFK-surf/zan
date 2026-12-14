@@ -23,6 +23,7 @@ class ZanInvarLoader {
   bool is_loaded() const { return loaded_; }
 
   zan_invar_attach_fn attach() const { return attach_; }
+  zan_invar_attach_ex_fn attach_ex() const { return attach_ex_; }
   zan_invar_attach_texture_fn attach_texture() const { return attach_texture_; }
   zan_invar_resize_texture_fn resize_texture() const { return resize_texture_; }
   zan_invar_set_texture_visible_fn set_texture_visible() const {
@@ -52,6 +53,9 @@ class ZanInvarLoader {
   zan_invar_present_now_fn present_now() const { return present_now_; }
   zan_invar_present_now_ex_fn present_now_ex() const { return present_now_ex_; }
   zan_invar_clear_visual_fn clear_visual() const { return clear_visual_; }
+  zan_invar_set_root_cloaked_fn set_root_cloaked() const {
+    return set_root_cloaked_;
+  }
   zan_invar_set_host_pump_fn set_host_pump() const { return set_host_pump_; }
   zan_invar_put_site_icon_fn put_site_icon() const { return put_site_icon_; }
   zan_invar_set_presented_callback_fn set_presented_callback() const {
@@ -94,6 +98,7 @@ class ZanInvarLoader {
 
   zan_invar_init_fn init_ = nullptr;
   zan_invar_attach_fn attach_ = nullptr;
+  zan_invar_attach_ex_fn attach_ex_ = nullptr;
   zan_invar_attach_texture_fn attach_texture_ = nullptr;
   zan_invar_resize_texture_fn resize_texture_ = nullptr;
   zan_invar_set_texture_visible_fn set_texture_visible_ = nullptr;
@@ -114,6 +119,7 @@ class ZanInvarLoader {
   zan_invar_present_now_fn present_now_ = nullptr;
   zan_invar_present_now_ex_fn present_now_ex_ = nullptr;
   zan_invar_clear_visual_fn clear_visual_ = nullptr;
+  zan_invar_set_root_cloaked_fn set_root_cloaked_ = nullptr;
   zan_invar_set_host_pump_fn set_host_pump_ = nullptr;
   zan_invar_set_presented_callback_fn set_presented_callback_ = nullptr;
   zan_invar_request_presented_fn request_presented_ = nullptr;
@@ -126,6 +132,37 @@ class ZanInvarLoader {
   zan_diag_event_fn diagnostic_event_ = nullptr;
   zan_diag_action_fn diagnostic_action_ = nullptr;
   void (*mark_)(uint32_t) = nullptr;
+};
+
+// RAII wrapper around Invar's `mb_embed_set_root_cloaked` (`zan_invar_set_root_cloaked`).
+// Keeps an embedded popup's root window cloaked during fallback warm-reopen
+// presents without raw Win32 DWM calls; safe no-op on macOS and on older DLLs
+// that do not export `zan_invar_set_root_cloaked`.
+class ScopedInvarRootCloak {
+ public:
+  ScopedInvarRootCloak(zan_invar_set_root_cloaked_fn fn, int32_t surface_id)
+      : fn_(fn), surface_id_(surface_id) {
+    if (fn_ && surface_id_ > 0 && fn_(surface_id_, 1) != 0) {
+      cloaked_ = true;
+    }
+  }
+  ScopedInvarRootCloak(const ScopedInvarRootCloak&) = delete;
+  ScopedInvarRootCloak& operator=(const ScopedInvarRootCloak&) = delete;
+  ~ScopedInvarRootCloak() { Release(); }
+
+  bool is_cloaked() const { return cloaked_; }
+
+  void Release() {
+    if (cloaked_) {
+      cloaked_ = false;
+      fn_(surface_id_, 0);
+    }
+  }
+
+ private:
+  zan_invar_set_root_cloaked_fn fn_ = nullptr;
+  int32_t surface_id_ = -1;
+  bool cloaked_ = false;
 };
 
 }  // namespace zan

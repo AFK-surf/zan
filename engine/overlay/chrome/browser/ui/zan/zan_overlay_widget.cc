@@ -97,44 +97,6 @@ std::string RequestSignature(const base::DictValue& request) {
   return sig;
 }
 
-#if BUILDFLAG(IS_WIN)
-// Keeps a newly revealed overlay HWND cloaked from DWM composition while
-// Invar synchronously renders and commits the fresh DirectComposition frame,
-// preventing 1-frame stale-swapchain flashes on warm-hidden reopen.
-class ScopedOverlayCloak {
- public:
-  explicit ScopedOverlayCloak(HWND hwnd) : hwnd_(hwnd) {
-    if (hwnd_ && ::IsWindow(hwnd_)) {
-      const BOOL cloak_on = TRUE;
-      if (SUCCEEDED(::DwmSetWindowAttribute(
-              hwnd_, DWMWA_CLOAK, &cloak_on, sizeof(cloak_on)))) {
-        cloaked_ = true;
-      }
-    }
-  }
-  ScopedOverlayCloak(const ScopedOverlayCloak&) = delete;
-  ScopedOverlayCloak& operator=(const ScopedOverlayCloak&) = delete;
-  ~ScopedOverlayCloak() { Release(); }
-
-  bool is_cloaked() const { return cloaked_; }
-
-  void Release() {
-    if (cloaked_) {
-      cloaked_ = false;
-      if (hwnd_ && ::IsWindow(hwnd_)) {
-        const BOOL cloak_off = FALSE;
-        ::DwmSetWindowAttribute(hwnd_, DWMWA_CLOAK, &cloak_off,
-                                sizeof(cloak_off));
-      }
-    }
-  }
-
- private:
-  HWND hwnd_ = nullptr;
-  bool cloaked_ = false;
-};
-#endif
-
 }  // namespace
 
 // NativeViewHost subclass that forwards Views focus restoration back to the
@@ -680,10 +642,9 @@ bool ZanOverlayWidget::Show(base::DictValue request) {
   if (!can_continue()) {
     return false;
   }
-#if BUILDFLAG(IS_WIN)
   const bool was_showing = IsShowing();
+  ZanInvarLoader* loader = ZanInvarLoader::Get();
   if (!was_showing) {
-    ZanInvarLoader* loader = ZanInvarLoader::Get();
     const WinPopupPresentMode present_mode = DecideWinPopupPresentMode({
         .visual_is_clean = visual_cleared_,
         .has_clear_visual =
@@ -694,46 +655,55 @@ bool ZanOverlayWidget::Show(base::DictValue request) {
             loader->is_loaded() && loader->present_now() != nullptr,
     });
     visual_cleared_ = false;
-    std::optional<ScopedOverlayCloak> cloak;
-    if (present_mode != WinPopupPresentMode::kZeroVblankNoCloak) {
-      cloak.emplace(views::HWNDForWidget(widget_.get()));
+    std::optional<ScopedInvarRootCloak> cloak;
+    if (present_mode != WinPopupPresentMode::kZeroVblankNoCloak &&
+        loader->is_loaded() && invar_surface_id_ > 0) {
+      cloak.emplace(loader->set_root_cloaked(), invar_surface_id_);
     }
-    if (present_mode == WinPopupPresentMode::kZeroVblankNoCloak ||
-        (cloak && cloak->is_cloaked())) {
-      widget_->ShowInactive();
-    } else {
-      widget_->Show();
+    bool presented = false;
+    if (loader->is_loaded() && invar_surface_id_ > 0) {
+      if (loader->present_now_ex()) {
+        const uint32_t flags =
+            ZAN_INVAR_PRESENT_SYNC_PARENT |
+            (present_mode == WinPopupPresentMode::kZeroVblankNoCloak
+                 ? ZAN_INVAR_PRESENT_NO_DWM_FLUSH
+                 : 0u);
+        presented = loader->present_now_ex()(invar_surface_id_, flags) != 0;
+        if (!can_continue()) {
+          return false;
+        }
+      } else if (loader->present_now()) {
+        presented = loader->present_now()(invar_surface_id_) != 0;
+        if (!can_continue()) {
+          return false;
+        }
+      }
     }
+    widget_->ShowInactive();
     if (!can_continue()) {
       return false;
     }
-    if (loader->is_loaded()) {
-      bool presented = false;
-      if (invar_surface_id_ > 0) {
-        if (present_mode == WinPopupPresentMode::kZeroVblankNoCloak &&
-            loader->present_now_ex()) {
-          presented = loader->present_now_ex()(
-                          invar_surface_id_, ZAN_INVAR_PRESENT_NO_DWM_FLUSH) != 0;
-          if (!can_continue()) {
-            return false;
-          }
-        } else if (loader->present_now()) {
-          presented = loader->present_now()(invar_surface_id_) != 0;
-          if (!can_continue()) {
-            return false;
-          }
+    if (invar_attached_ && invar_host_ && invar_surface_id_ > 0 &&
+        loader->is_loaded()) {
+      if (void* nv = loader->native_view()(invar_surface_id_)) {
+        SyncInvarNativeViewBoundsPlatform(invar_host_, nv);
+        if (!can_continue()) {
+          return false;
+        }
+      }
+    }
+    if (!presented && loader->is_loaded()) {
+      if (invar_surface_id_ > 0 && loader->present_now() &&
+          !loader->present_now_ex()) {
+        presented = loader->present_now()(invar_surface_id_) != 0;
+        if (!can_continue()) {
+          return false;
         }
       }
       if (!presented && loader->tick()) {
         loader->tick()();
         if (!can_continue()) {
           return false;
-        }
-        if (cloak && cloak->is_cloaked()) {
-          ::DwmFlush();
-          if (!can_continue()) {
-            return false;
-          }
         }
       }
     }
@@ -745,32 +715,13 @@ bool ZanOverlayWidget::Show(base::DictValue request) {
     if (!can_continue()) {
       return false;
     }
-    if (!duplicate_burst) {
-      ZanInvarLoader* loader = ZanInvarLoader::Get();
-      if (loader->is_loaded() && loader->tick()) {
-        loader->tick()();
-        if (!can_continue()) {
-          return false;
-        }
-      }
-    }
-  }
-#else
-  const bool was_showing = IsShowing();
-  if (!was_showing) {
-    ZanInvarLoader* loader = ZanInvarLoader::Get();
-    if (loader->is_loaded() && loader->present_now() && invar_surface_id_ > 0) {
-      (void)loader->present_now()(invar_surface_id_);
+    if (!duplicate_burst && loader->is_loaded() && loader->tick()) {
+      loader->tick()();
       if (!can_continue()) {
         return false;
       }
     }
   }
-  widget_->Show();
-  if (!can_continue()) {
-    return false;
-  }
-#endif
   widget_->StackAtTop();
   if (!can_continue()) {
     return false;
@@ -948,14 +899,12 @@ bool ZanOverlayWidget::HideInternal(bool restore_member_focus,
     PushInvarOverlayDeltaOnly(base::DictValue(), /*open=*/false);
     if (!weak_self || revision != root_revision_ || IsShowing())
       return true;
-#if BUILDFLAG(IS_WIN)
     ZanInvarLoader* hide_loader = ZanInvarLoader::Get();
     visual_cleared_ = (hide_loader->is_loaded() && hide_loader->clear_visual())
                           ? (hide_loader->clear_visual()(invar_surface_id_) != 0)
                           : false;
     if (!weak_self || revision != root_revision_ || IsShowing())
       return true;
-#endif
     // Keep up to kMaxWarmHiddenOverlays GPU swapchains warm for 120s so repeated
     // Cmd+K / Cmd+L / Settings opens pay 0 OS window & swapchain allocation,
     // while evicting oldest immediately on cap or surface-pool pressure.
@@ -1079,9 +1028,7 @@ void ZanOverlayWidget::EnsureWidget() {
     return;
   }
   invar_attached_ = true;
-#if BUILDFLAG(IS_WIN)
   visual_cleared_ = true;
-#endif
   InstallParentFocusSubclass();
 #if BUILDFLAG(IS_WIN)
   ZanWinVsyncPump::Get()->RegisterSurface(reinterpret_cast<uint64_t>(this),
@@ -1132,9 +1079,7 @@ void ZanOverlayWidget::DestroyWidget() {
     }
     invar_surface_id_ = -1;
   }
-#if BUILDFLAG(IS_WIN)
   visual_cleared_ = false;
-#endif
   invar_host_ = nullptr;
   overlay_sync_state_.Reset();
   overlay_snapshot_gate_.Reset();

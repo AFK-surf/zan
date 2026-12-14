@@ -154,9 +154,7 @@ class ZanOverlayWidget : public views::WidgetObserver {
   raw_ptr<ZanInvarSidebar> invar_sidebar_ = nullptr;
   int32_t invar_surface_id_ = -1;
   bool invar_attached_ = false;
-#if BUILDFLAG(IS_WIN)
   bool visual_cleared_ = false;
-#endif
   bool focusing_invar_surface_ = false;
   uint64_t overlay_open_seq_ = 0;
   base::DictValue last_overlay_request_;

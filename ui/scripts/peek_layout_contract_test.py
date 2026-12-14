@@ -80,12 +80,24 @@ def main() -> int:
     assert finish.index("closing->widget->SetOpacity(0.0f);") < finish.index("closing->widget->Hide();") < \
         finish.index("closing->root->ReleaseLayers();") < finish.index("SetWebContents(nullptr);"), \
         "FinishClosing hides widget at opacity 0 before releasing layers and detaching WebContents"
-    # Win32 rail popup click-through contract: parent + child both intercept WM_NCHITTEST -> HTTRANSPARENT.
+    # Win32 rail popup click-through contract (Order #1 layer boundary):
+    # 1) Chromium's own TYPE_POPUP parent HWND subclasses WM_NCHITTEST -> HTTRANSPARENT without WS_EX_LAYERED;
+    # 2) MountPeekRailViewPlatform NEVER touches child (no SetWindowSubclass/EnableWindow/SetWindowLongPtrW on child);
+    # 3) ZanPeekRailWidget attaches child via attach_ex(NON_ACTIVATING | CLICK_THROUGH).
     win_src = (ROOT / "engine/overlay/chrome/browser/ui/zan/zan_invar_view_win.cc").read_text(encoding="utf-8")
-    assert "WM_NCHITTEST" in win_src and "HTTRANSPARENT" in win_src and "ZanPeekRailClickThroughSubclassProc" in win_src, \
-        "Win32 Peek rail popup must subclass WM_NCHITTEST -> HTTRANSPARENT for click-through"
-    assert "WS_EX_LAYERED" not in win_src[win_src.index("bool MountPeekRailViewPlatform("):win_src.index("bool PeekRailViewMountedPlatform(")], \
+    rail_src = (ROOT / "engine/overlay/chrome/browser/ui/zan/zan_peek_rail_widget.cc").read_text(encoding="utf-8")
+    assert "ZanPeekRailParentClickThroughSubclassProc" in win_src and "WM_NCHITTEST" in win_src and "HTTRANSPARENT" in win_src, \
+        "Win32 Peek rail parent popup must subclass WM_NCHITTEST -> HTTRANSPARENT for click-through"
+    mount_body = win_src[win_src.index("bool MountPeekRailViewPlatform("):win_src.index("bool PeekRailViewMountedPlatform(")]
+    assert "SetWindowSubclass(parent, ZanPeekRailParentClickThroughSubclassProc" in mount_body, \
+        "MountPeekRailViewPlatform must attach ZanPeekRailParentClickThroughSubclassProc to parent popup HWND"
+    assert "WS_EX_LAYERED" not in mount_body, \
         "MountPeekRailViewPlatform must not add WS_EX_LAYERED (preserves DComp)"
+    for forbidden in ("SetWindowSubclass(child", "EnableWindow(child", "SetWindowLongPtrW(child"):
+        assert forbidden not in mount_body, \
+            f"MountPeekRailViewPlatform must not call {forbidden} (Invar Order #1 handles embedded child natively)"
+    assert "attach_ex()" in rail_src and "ZAN_INVAR_EMBED_NON_ACTIVATING" in rail_src and "ZAN_INVAR_EMBED_CLICK_THROUGH" in rail_src, \
+        "ZanPeekRailWidget must attach with ZAN_INVAR_EMBED_NON_ACTIVATING | ZAN_INVAR_EMBED_CLICK_THROUGH"
     bounds_changed = body("void ZanPeekWidget::OnWidgetBoundsChanged(views::Widget* widget,")
     assert "else if (widget == widget_.get() && root_view_)" in bounds_changed and \
         "root_view_->SyncRail();" in bounds_changed, "pure translation of Peek widget syncs the rail popup"

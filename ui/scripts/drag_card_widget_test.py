@@ -27,6 +27,10 @@ MOCKS["base/values.h"] = RAIL_MOCKS["base/values.h"].replace(
 )
 MOCKS["ui/views/widget/widget.h"] = (
     RAIL_MOCKS["ui/views/widget/widget.h"]
+    .replace("inline int g_popups_shown = 0, g_popups_closed = 0;",
+             "inline int g_popups_shown = 0, g_popups_closed = 0, g_popups_inited = 0;")
+    .replace("  void Init(InitParams) { g_last_popup = this; }",
+             "  void Init(InitParams) { ++g_popups_inited; g_last_popup = this; }")
     .replace("    std::string name;\n", "    std::string name;\n    gfx::Rect bounds;\n")
     .replace("  void Hide() { shown = false; }", "  void Hide() { shown = false; }\n  bool IsVisible() const { return shown; }")
 )
@@ -65,7 +69,13 @@ void Detach(int32_t id) {
   g_log.push_back("detach " + (g_slots.count(id) ? g_slots[id].kind : std::string("none")));
   g_slots.erase(id);
 }
+int32_t g_last_attach_flags = 0;
+int32_t AttachEx(const char* kind, uint32_t n, int32_t clear_bg, int32_t flags, const ZanInvarHostVtable* vt, void* ctx) {
+  g_last_attach_flags = flags;
+  return Attach(kind, n, clear_bg, vt, ctx);
+}
 zan_invar_attach_fn ZanInvarLoader::attach() const { return Attach; }
+zan_invar_attach_ex_fn ZanInvarLoader::attach_ex() const { return AttachEx; }
 zan_invar_native_view_fn ZanInvarLoader::native_view() const { return NativeView; }
 zan_invar_push_snapshot_fn ZanInvarLoader::push_snapshot() const { return Push; }
 zan_invar_detach_fn ZanInvarLoader::detach() const { return Detach; }
@@ -114,6 +124,8 @@ int main() {
     Check(card.Show({800, 400}, Card(false)), "first show attaches and draws");
     views::Widget* popup = views::g_last_popup;
     Check(Count("attach drag_card") == 1 && popup && popup->shown, "one drag_card surface, popup shown");
+    Check(zan::g_last_attach_flags == (ZAN_INVAR_EMBED_NON_ACTIVATING | ZAN_INVAR_EMBED_CLICK_THROUGH),
+          "drag_card attaches with Order #1 NON_ACTIVATING | CLICK_THROUGH flags");
     Check(popup->bounds.x == 800 - 123 && popup->bounds.y == 400 - 105 &&
               popup->bounds.w == 246 && popup->bounds.h == 211,
           "popup the largest card plus 18pt (3 sigma) room, centred on the pointer");
@@ -142,10 +154,13 @@ int main() {
     Check(card.Show({1, 1}, Card(false)), "shown");
     views::Widget* popup = views::g_last_popup;
     const int detached = Count("detach drag_card");
+    const int inited = views::g_popups_inited;
     popup->Destroying();
     Check(Count("detach drag_card") == detached + 1 && popup->shown,
           "popup destroyed: detached, no Hide() on it");
-    Check(card.Show({1, 1}, Card(false)) && views::g_last_popup != popup,
+    Check(card.Show({1, 1}, Card(false)) &&
+              views::g_popups_inited == inited + 1 &&
+              views::g_last_popup && !views::g_last_popup->gone,
           "the next show makes a new popup");
   }
   {
