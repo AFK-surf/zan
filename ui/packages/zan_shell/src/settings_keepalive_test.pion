@@ -117,7 +117,7 @@ test "Zan Settings warm keep-alive: lazy mount before open, zero rebuild across 
     debug_assert(ka_alive_nodes() == nodes_settings_2, "Reopen #3 must keep node count identical (\{ka_alive_nodes()} vs \{nodes_settings_2})")
 
     // 5. Close via Escape -> Reopen #4 directly to `scope == "about"`:
-    //    Frame 1 must land flush on About row (72pt below General, no 120ms slide) and leave filter unfocused.
+    //    Frame 1 must land flush on About row (108pt below General, past Boosts and Shortcuts, no 120ms slide) and leave filter unfocused.
     calls.clear()
     t.key(ui::key_escape)
     t.run_for(300.0)
@@ -129,13 +129,13 @@ test "Zan Settings warm keep-alive: lazy mount before open, zero rebuild across 
     t.frame(ms=16.0)
     let about_face_frame1 = ka_face_y(t)
     debug_assert(
-      (about_face_frame1 - (general_face_y + 72.0)).abs() <= 16.0,
-      "Direct reopen to About must land flush on About on frame 1 (got \{about_face_frame1}, expected ~\{general_face_y + 72.0})",
+      (about_face_frame1 - (general_face_y + 108.0)).abs() <= 16.0,
+      "Direct reopen to About must land flush on About on frame 1 (got \{about_face_frame1}, expected ~\{general_face_y + 108.0})",
     )
     t.run_for(300.0)
     t.draw()
     let about_face_rest = mo_face_y(t)
-    debug_assert((about_face_rest - (general_face_y + 72.0)).abs() <= 1.0, "About selected face rests 72pt below General")
+    debug_assert((about_face_rest - (general_face_y + 108.0)).abs() <= 1.0, "About selected face rests 108pt below General")
     debug_assert(!t.get(view::Role::TextField, label="Filter Settings").focused, "Direct reopen to About must not focus filter field")
     let (_, _, aw, ah) = t.ime_rect()
     debug_assert(aw == 0.0 && ah == 0.0, "Direct reopen to About must not expose IME caret (got \{aw}x\{ah})")

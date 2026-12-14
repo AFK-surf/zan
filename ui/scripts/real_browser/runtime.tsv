@@ -133,6 +133,7 @@ local	app-menu	Region/Sidebar Context Menu	0	activate	-
 local	new-tab-page	Button/Keyboard Hints	0	activate	-
 local	new-tab-page	TextField/Search or Enter URL	0	activate	-
 local	settings-create	Button/About	0	activate	-
+local	settings-create	Button/Boosts	0	activate	-
 local	settings-create	Button/Clear	0	activate	-
 local	settings-create	Button/General	0	activate	-
 local	settings-create	Button/Rename Profile Home	0	activate	-
@@ -140,6 +141,7 @@ local	settings-create	Button/Shortcuts	0	activate	-
 local	settings-create	TextField/Filter Settings	0	activate	-
 local	settings-create	TextField/New Profile Name	0	activate	-
 local	settings-delete	Button/About	0	activate	-
+local	settings-delete	Button/Boosts	0	activate	-
 local	settings-delete	Button/Cancel Delete Profile	0	activate	-
 local	settings-delete	Button/Clear	0	activate	-
 local	settings-delete	Button/Delete Profile Home	0	activate	-
@@ -149,6 +151,7 @@ local	settings-delete	Button/Shortcuts	0	activate	-
 local	settings-delete	TextField/Filter Settings	0	activate	-
 local	settings-delete	TextField/New Profile Name	0	activate	-
 local	settings-profiles	Button/About	0	activate	-
+local	settings-profiles	Button/Boosts	0	activate	-
 local	settings-profiles	Button/Add Profile	0	activate	-
 local	settings-profiles	Button/Clear	0	activate	-
 local	settings-profiles	Button/Delete Profile Home	0	activate	-
@@ -160,6 +163,7 @@ local	settings-profiles	Button/Shortcuts	0	activate	-
 local	settings-profiles	TextField/Filter Settings	0	activate	-
 local	settings-profiles	TextField/New Profile Name	0	activate	-
 local	settings-rename-secondary	Button/About	0	activate	-
+local	settings-rename-secondary	Button/Boosts	0	activate	-
 local	settings-rename-secondary	Button/Cancel Rename Profile	0	activate	-
 local	settings-rename-secondary	Button/Clear	0	activate	-
 local	settings-rename-secondary	Button/Delete Profile Home	0	activate	-
@@ -206,6 +210,7 @@ local	settings-chromium	Button/Clear	0	activate	-
 local	settings-chromium	Button/General	0	activate	-
 local	settings-chromium	Button/Shortcuts	0	activate	-
 local	settings-chromium	Button/About	0	activate	-
+local	settings-chromium	Button/Boosts	0	activate	-
 case_chromium_close	settings-chromium	Button/Close Settings	0	activate	overlayClose
 case_chromium_history	settings-chromium	Button/Open History	0	activate	executeCommand,overlayClose
 case_chromium_downloads	settings-chromium	Button/Open Downloads	0	activate	executeCommand,overlayClose

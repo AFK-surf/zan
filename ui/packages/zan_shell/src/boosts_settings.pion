@@ -1,0 +1,387 @@
+import "lg"
+import "proto"
+import "shell_ui"
+import "signals"
+import "ui"
+import "view"
+
+// Settings → Boosts: every Boost of the Profile in one list, each turned on or off, opened to edit at full width (its
+// CSS, the elements zapped off its pages, its colors and type) or deleted. It changes the Boosts by the very calls the
+// sidebar's card makes (`boost_put`, `boost_turn`, `boost_delete`, `boost_zaps`).
+
+/// A window asking its Settings for the Boosts page (the Command Bar's Manage Boosts…, the card's way in): (window,
+/// ask number, still to be taken). Process-shared and told to every surface, the sidebar and the bar being two with
+/// stores of their own; the host keeps only `all`, `about` and `tabs` as Settings' scopes, and an open Settings asked
+/// again within its burst guard is not opened anew, so that window's Settings takes the ask itself: at once if open,
+/// else as it opens.
+pub let zan_settings_boosts_ask : signals::Signal[(String, Int, Bool)] = signals::signal(("", 0, false))
+
+fn boosts_manage_open(store : SidebarStore) -> Unit {
+  let (_, n, _) = zan_settings_boosts_ask.untracked()
+  zan_settings_boosts_ask.set((store.snapshot.untracked().window_id, n + 1, true))
+  (store.invoke)("openCommandOverlay", json_obj_overlay("settings", "all"))
+}
+
+/// Takes this window's ask for the Boosts page, if one is waiting.
+fn boosts_ask_take(store : SidebarStore) -> Bool {
+  let (w, n, waiting) = zan_settings_boosts_ask.untracked()
+  if !waiting || w != store.snapshot.untracked().window_id { return false }
+  zan_settings_boosts_ask.set((w, n, false))
+  true
+}
+
+/// What the Settings page's search finds it by, beside each Boost's own words.
+let boosts_kw : String = "boosts boost sites restyle colors color tint type font text size case zap zapped elements custom css code smart dark"
+
+fn boost_css_lines(css : String) -> Int {
+  let t = css.trim()
+  if t == "" { return 0 }
+  let mut n = 1
+  for i in 0..<t.length() { if t.code_unit_at(i).to_int() == 10 { n += 1 } }
+  n
+}
+
+/// What a Boost changes, in short words: its tint, smart dark, face, size and case, its zaps and its CSS.
+fn boost_tags(b : BoostItem) -> Array[String] {
+  let out : Array[String] = []
+  if b.color_hex != "" { out.push("Tint") }
+  if b.invert { out.push("Smart Dark") }
+  if b.font_family != "" { out.push(if b.font_family == "sans" { "Sans" } else if b.font_family == "serif" { "Serif" } else if b.font_family == "mono" { "Mono" } else { "Rounded" }) }
+  if b.font_size_pct != 100 { out.push(b.font_size_pct.to_string() + "%") }
+  if b.text_case != "" { out.push(if b.text_case == "uppercase" { "Uppercase" } else { "Lowercase" }) }
+  let z = b.zapped_selectors.length()
+  if z > 0 { out.push(z.to_string() + (if z == 1 { " Zap" } else { " Zaps" })) }
+  let l = boost_css_lines(b.custom_css)
+  if l > 0 { out.push("CSS\u{a0}" + l.to_string() + (if l == 1 { "\u{a0}line" } else { "\u{a0}lines" })) }
+  out
+}
+
+fn boost_summary(b : BoostItem) -> String {
+  let tags = boost_tags(b)
+  if tags.length() == 0 { "No changes yet" } else { tags.join(" · ") }
+}
+
+/// Whether the Boost is one the search asks for: by its site, what it changes, its zapped elements or its CSS.
+fn boost_found(b : BoostItem, q : String) -> Bool {
+  let m = fn(s : String) { shell_ui::shell_settings_matches_filter(q, s) }
+  if m(b.host) || m(boost_summary(b)) || m(b.custom_css) { return true }
+  for z in b.zapped_selectors { if m(z) { return true } }
+  false
+}
+
+/// Whether the page has anything for the search: its own words, else one of the Profile's Boosts.
+fn boosts_has_match(store : SidebarStore, q : String) -> Bool {
+  if shell_ui::shell_settings_matches_filter(q, boosts_kw) { return true }
+  if store.is_off_the_record.get() { return false }
+  for b in store.boosts.get() { if boost_found(b, q) { return true } }
+  false
+}
+
+fn boosts_shown(store : SidebarStore, q : String) -> Array[(Int, BoostItem)] {
+  let all = shell_ui::shell_settings_matches_filter(q, boosts_kw)
+  let out : Array[(Int, BoostItem)] = []
+  for b in store.boosts.get() {
+    if all || boost_found(b, q) { out.push((out.length(), b)) }
+  }
+  out
+}
+
+/// Opens `host` to edit (`""`: closes it), its CSS draft the one left there this session, else what it keeps; the
+/// draft of the site it leaves kept for its return (`keep`), unless that site is gone.
+fn boosts_edit(store : SidebarStore, host : String, keep~ : Bool = true) -> Unit {
+  store.boost_confirm_host.set("")
+  let prev = store.boost_edit_host.untracked()
+  let drafts : Array[(String, String)] = []
+  let mut draft : Option[String] = None
+  for d in store.boost_edit_drafts.v {
+    if d.0 == host { draft = Some(d.1) } else if d.0 != prev { drafts.push(d) }
+  }
+  if keep && prev != "" && prev != host && boost_find(store, prev) is Some(b) && store.boost_edit_css.text() != b.custom_css {
+    drafts.push((prev, store.boost_edit_css.text()))
+  }
+  store.boost_edit_drafts.v = drafts
+  let css = match boost_find(store, host) { Some(b) => b.custom_css; None => "" }
+  store.boost_edit_kept.v = css
+  store.boost_edit_css.set(draft.unwrap_or(css))
+  store.boost_edit_host.set(host)
+}
+
+/// Settings opened, closed or on another Profile: nothing open or asked, no draft kept.
+fn boosts_reset(store : SidebarStore) -> Unit {
+  store.boost_edit_drafts.v = []
+  boosts_edit(store, "", keep=false)
+}
+
+/// Escape in Settings, before it closes: an input method composing CSS first, then a delete being asked, then the
+/// Boost open to edit; each only where it is in view (the search shows its site, not a private window), never taken
+/// unseen.
+fn boosts_escape(store : SidebarStore, q : String) -> Bool {
+  let f = store.boost_edit_css
+  if f.composing() { f.compose(""); return true }
+  if store.is_off_the_record.untracked() { return false }
+  let seen = fn(h : String) { h != "" && boosts_hosts_of(boosts_shown(store, q)).contains(h) }
+  if seen(store.boost_confirm_host.untracked()) { store.boost_confirm_host.set(""); return true }
+  if seen(store.boost_edit_host.untracked()) { boosts_edit(store, ""); return true }
+  false
+}
+
+fn boosts_hosts_of(list : Array[(Int, BoostItem)]) -> Array[String] {
+  let out : Array[String] = []
+  for e in list { out.push(e.1.host) }
+  out
+}
+
+fn boosts_delete(store : SidebarStore, host : String) -> Unit {
+  store.boost_confirm_host.set("")
+  let drafts : Array[(String, String)] = []
+  for d in store.boost_edit_drafts.v { if d.0 != host { drafts.push(d) } }
+  store.boost_edit_drafts.v = drafts
+  if store.boost_edit_host.untracked() == host { boosts_edit(store, "", keep=false) }
+  boost_delete(store, host)
+}
+
+fn bs_caption(parent : view::View, words : String, aside : () -> String) -> Unit {
+  let _ = parent.box(fn(cap : view::View) -> Unit {
+    let _ = cap.row(true).gap(8.0).rigid().lines_up(Some(view::Along::Middle))
+    let _ = cap.box(fn(w : view::View) -> Unit {
+      let _ = w.grow(1.0).basis(0.0).min_width(0.0)
+      <ui::Text in={w} size={shell_ui::TX_FOOTNOTE} weight={600} lines={1} color_by=>{lg::surface_in(w).ink} text={words} />
+    })
+    <ui::Text in={cap} size={shell_ui::TX_FOOTNOTE} lines={1} color_by=>{lg::surface_in(cap).ink_secondary} text_by=>{aside()} />
+  })
+}
+
+fn bs_line(parent : view::View, f : (view::View) -> Unit) -> Unit {
+  let _ = parent.box(fn(row : view::View) -> Unit {
+    let _ = row.row(true).gap(8.0).rigid().lines_up(Some(view::Along::Middle))
+    f(row)
+  })
+}
+
+fn bs_grow(parent : view::View) -> Unit {
+  let _ = parent.box(fn(space : view::View) -> Unit { let _ = space.grow(1.0).basis(0.0).min_width(0.0) })
+}
+
+/// The site's mark: its tint as a dot, a hollow ring while it keeps its own colors.
+fn bs_dot(parent : view::View, b : () -> BoostItem) -> Unit {
+  let _ = parent.box(fn(dot : view::View) -> Unit {
+    let _ = dot.width(14.0).height(14.0).radius(7.0).rigid().points(false)
+    .ground(fn() { let h = b().color_hex; if h != "" { boost_hex_rgba(h) } else { 0L } })
+    .edge(fn() {
+      let s = lg::surface_in(dot)
+      if b().color_hex != "" { (lg::hairline_w, s.separator) } else { (1.25, s.ink_tertiary) }
+    })
+    .alpha(fn() { if b().enabled { 1.0 } else { 0.45 } })
+  })
+}
+
+/// The open Boost, at the card's full width: its CSS, its zapped elements and its colors and type.
+fn bs_editor(parent : view::View, store : SidebarStore, host : String, is_asking : () -> Bool) -> Unit {
+  let cur_c = signals::computed(fn(_) -> BoostItem { match boost_find(store, host) { Some(b) => b; None => BoostItem::blank(host) } })
+  let cur = fn() { cur_c.get() }
+  let css = store.boost_edit_css
+  // (as the card's draft: the CSS the host confirms comes in only where the draft still says what was kept, so a
+  // change being written, or one the host refused, is never lost)
+  let confirmed = signals::computed(fn(_) {
+    let snap = store.snapshot.get()
+    if !snap.boosts_known { return cur().custom_css }
+    for b in snap.boosts { if b.host == host { return b.custom_css } }
+    ""
+  })
+  parent.reacts(fn() { confirmed.get() }, fn(now) {
+    if css.text() == store.boost_edit_kept.v { css.set(now) }
+    store.boost_edit_kept.v = now
+  }, at_start=false)
+  let dirty = fn() { css.text() != cur().custom_css }
+  let apply = fn() { if css.text() != cur().custom_css { boost_put(store, BoostItem::{ ..cur(), custom_css: css.text() }) } }
+  shell_ui::shell_settings_rule(parent)
+  let _ = parent.box(fn(ed : view::View) -> Unit {
+    let _ = ed.padding((16.0, 14.0, 16.0, 16.0)).gap(10.0).rigid()
+    .ground(fn() { lg::surface_in(ed).card_secondary })
+    // 1. Custom CSS, as wide as Settings is.
+    bs_caption(ed, "Custom CSS", fn() {
+      if dirty() { "Unsaved changes" } else {
+        let n = boost_css_lines(cur().custom_css)
+        if n == 0 { "None yet" } else if n == 1 { "1 line applied" } else { n.to_string() + " lines applied" }
+      }
+    })
+    let _ = ed.box(fn(fw : view::View) -> Unit {
+      let _ = fw.padding((10.0, 8.0, 10.0, 8.0)).radius(8.0).rigid().clips(true)
+      .ground(fn() { lg::surface_in(fw).card })
+      .edge(fn() { (lg::hairline_w, lg::surface_in(fw).separator) })
+      let _ = ui::field(fw, css, font_size=12.0, min_lines=12, max_lines=20, mono=true, command_sends=true, label="Custom CSS for " + host,
+        placeholder_by=fn() { "/* CSS for " + host + " */" },
+        colors_by=fn() { let s = lg::surface_in(fw); (s.ink, s.ink_secondary, s.accent) },
+        submitted=fn(_) { apply() })
+    })
+    bs_line(ed, fn(row) {
+      let mac = proto::keys_are_macos(ui::platform())
+      <ui::Text in={row} size={shell_ui::TX_FOOTNOTE} lines={1} color_by=>{lg::surface_in(row).ink_secondary} text={if mac { "⌘Return to apply" } else { "Ctrl+Enter to apply" }} />
+      bs_grow(row)
+      let _ = shell_ui::sk_button(row, fn() { "Revert CSS for " + host }, fn() { css.set(cur().custom_css) }, text_by=fn() { "Revert" }, small=true, min_w=64.0, disabled=fn() { !dirty() })
+      let _ = shell_ui::sk_button(row, fn() { "Apply CSS for " + host }, apply, kind=shell_ui::SkButton::Primary, text_by=fn() { "Apply" }, small=true, min_w=64.0, disabled=fn() { !dirty() })
+    })
+    // 2. The elements zapped off its pages, every one, latest last.
+    let zaps = fn() { cur().zapped_selectors }
+    let _ = ed.box(fn(gap : view::View) -> Unit { let _ = gap.height(4.0).rigid() })
+    bs_caption(ed, "Zapped Elements", fn() { let n = zaps().length(); if n == 0 { "None" } else if n == 1 { "1 hidden" } else { n.to_string() + " hidden" } })
+    let _ = ed.box(fn(list : view::View) -> Unit {
+      let _ = list.radius(8.0).rigid().clips(true)
+      .ground(fn() { lg::surface_in(list).card })
+      .edge(fn() { (lg::hairline_w, lg::surface_in(list).separator) })
+      list.show(fn() { zaps().length() == 0 }, at_once=true, fn(none : view::View) -> Unit {
+        let _ = none.height(36.0).padding((12.0, 0.0, 12.0, 0.0)).rigid().lies_along(view::Lies::Middle)
+        <ui::Text in={none} size={shell_ui::TX_FOOTNOTE} lines={1} color_by=>{lg::surface_in(none).ink_secondary} text="Nothing zapped on this site. Use Zap in the sidebar's Boost card to hide an element." />.allow_ellipsis(true)
+      })
+      list.each(fn() {
+        let out : Array[(Int, String)] = []
+        for i, z in zaps() { out.push((i, z)) }
+        out
+      }, fn(e) { e.0.to_string() + ":" + e.1 }, fn(slot, it) {
+        let (i, sel) = it.untracked()
+        let _ = slot.rigid()
+        if i > 0 { shell_ui::shell_settings_rule(slot) }
+        let _ = slot.box(fn(line : view::View) -> Unit {
+          let _ = line.row(true).height(30.0).gap(10.0).padding((12.0, 0.0, 12.0, 0.0)).rigid().lines_up(Some(view::Along::Middle))
+          let _ = line.box(fn(n : view::View) -> Unit {
+            let _ = n.width(18.0).rigid()
+            <ui::Text in={n} size={11.0} lines={1} color_by=>{lg::surface_in(n).ink_secondary} text={(i + 1).to_string()} />
+          })
+          let _ = line.box(fn(w : view::View) -> Unit {
+            let _ = w.grow(1.0).basis(0.0).min_width(0.0)
+            let _ = shell_ui::shell_specimen(w, sel, size=11.5, mono=true, fn() { lg::surface_in(w).ink }).allow_ellipsis(true)
+          })
+        })
+      }, at_once=true)
+    })
+    bs_line(ed, fn(row) {
+      bs_grow(row)
+      let none = fn() { zaps().length() == 0 }
+      let _ = shell_ui::sk_button(row, fn() { "Undo Last Zap on " + host }, fn() { boost_zaps(store, host, true) }, text_by=fn() { "Undo Last" }, small=true, min_w=64.0, disabled=none)
+      let _ = shell_ui::sk_button(row, fn() { "Reset Zapped Elements on " + host }, fn() { boost_zaps(store, host, false) }, text_by=fn() { "Reset All" }, small=true, min_w=64.0, disabled=none)
+    })
+    // 3. Its colors and type, as the card set them, put back in one press.
+    let style_plain = fn() { let b = cur(); BoostItem::{ ..b, zapped_selectors: [], custom_css: "" }.is_plain() }
+    let _ = ed.box(fn(gap : view::View) -> Unit { let _ = gap.height(4.0).rigid() })
+    bs_caption(ed, "Colors & Type", fn() {
+      let b = cur()
+      let parts : Array[String] = []
+      if b.color_hex != "" { parts.push("Tint " + b.color_hex) }
+      if b.color_contrast != 50 || b.color_lightness != 50 { parts.push("Brightness \{b.color_lightness} · Contrast \{b.color_contrast}") }
+      for t in boost_tags(BoostItem::{ ..b, color_hex: "", zapped_selectors: [], custom_css: "" }) { parts.push(t) }
+      if parts.length() == 0 { "The site's own" } else { parts.join(" · ") }
+    })
+    // (Delete asks here, where it was pressed, as well as on the row's head far above)
+    bs_line(ed, fn(row) {
+      let _ = row.box(fn(w : view::View) -> Unit {
+        let _ = w.grow(1.0).basis(0.0).min_width(0.0)
+        <ui::Text in={w} size={shell_ui::TX_FOOTNOTE} lines={1} color_by=>{let s = lg::surface_in(w); if is_asking() { s.ink } else { s.ink_secondary }}
+          text_by=>{if is_asking() { "Delete this Boost and everything it changes?" } else { "Set them in the sidebar's Boost card." }} />.allow_ellipsis(true)
+      })
+      row.show(fn() { !is_asking() }, at_once=true, fn(acts : view::View) -> Unit {
+        let _ = acts.row(true).gap(8.0).rigid()
+        let _ = shell_ui::sk_button(acts, fn() { "Reset Style of " + host }, fn() {
+          let b = cur()
+          boost_put(store, BoostItem::{ ..BoostItem::blank(host), enabled: b.enabled, zapped_selectors: b.zapped_selectors, custom_css: b.custom_css })
+        }, text_by=fn() { "Reset Style" }, small=true, min_w=64.0, disabled=style_plain)
+        let _ = shell_ui::sk_button(acts, fn() { "Delete This Boost " + host }, fn() { store.boost_confirm_host.set(host) }, kind=shell_ui::SkButton::Danger, text_by=fn() { "Delete Boost" }, small=true, min_w=64.0)
+      })
+      row.show(is_asking, at_once=true, fn(cf : view::View) -> Unit {
+        let _ = cf.row(true).gap(8.0).rigid()
+        let _ = shell_ui::sk_button(cf, fn() { "Cancel Delete This Boost " + host }, fn() { store.boost_confirm_host.set("") }, text_by=fn() { "Cancel" }, small=true, min_w=64.0)
+        let _ = shell_ui::sk_button(cf, fn() { "Confirm Delete This Boost " + host }, fn() { boosts_delete(store, host) }, kind=shell_ui::SkButton::Danger, text_by=fn() { "Delete" }, small=true, min_w=64.0)
+      })
+    })
+  })
+}
+
+/// One Boost's row: its mark, its whole site name over what it changes, its switch, and Edit and Delete (Delete asks
+/// once more); opened, its editor under it.
+fn bs_row(slot : view::View, store : SidebarStore, it : signals::Signal[(Int, BoostItem)], open : signals::Keyed[String], asking : signals::Keyed[String]) -> Unit {
+  let b = fn() { it.get().1 }
+  let host = it.untracked().1.host
+  let is_open = fn() { open.has(host) }
+  let is_asking = fn() { asking.has(host) }
+  let _ = slot.rigid()
+  slot.show(fn() { it.get().0 > 0 }, at_once=true, fn(r : view::View) -> Unit { shell_ui::shell_settings_rule(r) })
+  let _ = slot.box(fn(row : view::View) -> Unit {
+    let _ = row.row(true).gap(12.0).min_height(52.0).padding((16.0, 8.0, 12.0, 8.0)).rigid().lines_up(Some(view::Along::Middle))
+    // (the mark beside the site's name, its first line however many the name takes)
+    let _ = row.box(fn(lead : view::View) -> Unit {
+      let _ = lead.row(true).gap(12.0).grow(1.0).basis(0.0).min_width(0.0).lines_up(Some(view::Along::Start))
+    let _ = lead.box(fn(slot : view::View) -> Unit {
+      let _ = slot.height(18.0).rigid().center()
+      bs_dot(slot, b)
+    })
+    let _ = lead.box(fn(words : view::View) -> Unit {
+      let _ = words.grow(1.0).basis(0.0).min_width(0.0).gap(2.0)
+      // (the site's name whole, as a person tells sites apart by their ends; what it changes gives way)
+      <ui::Text in={words} size={shell_ui::TX_BODY} weight={500} wrap={true} color_by=>{let s = lg::surface_in(words); if b().enabled { s.ink } else { s.ink_secondary }} text={host} />
+      <ui::Text in={words} size={shell_ui::TX_FOOTNOTE} lines={2} color_by=>{lg::surface_in(words).ink_secondary} text_by=>{(if b().enabled { "" } else { "Off · " }) + boost_summary(b())} />.allow_ellipsis(true)
+    })
+    })
+    row.show(fn() { !is_asking() }, at_once=true, fn(acts : view::View) -> Unit {
+      let _ = acts.row(true).gap(8.0).rigid().lines_up(Some(view::Along::Middle))
+      let _ = shell_ui::sk_switch(acts, fn() { b().enabled }, fn(on) { boost_turn(store, host, on) }, fn() { "Boost " + host })
+      let _ = shell_ui::sk_button(acts, fn() { (if is_open() { "Done Editing " } else { "Edit Boost " }) + host }, fn() {
+        boosts_edit(store, if store.boost_edit_host.untracked() == host { "" } else { host })
+      }, text_by=fn() { if is_open() { "Done" } else { "Edit" } }, small=true, min_w=64.0)
+      let _ = shell_ui::shell_settings_icon_action(acts, fn() { "Delete Boost " + host }, fn() { store.boost_confirm_host.set(host) }, "trash", "Delete", danger=true)
+    })
+    row.show(is_asking, at_once=true, fn(cf : view::View) -> Unit {
+      let _ = cf.row(true).gap(6.0).rigid().lines_up(Some(view::Along::Middle))
+      let _ = shell_ui::shell_settings_danger(cf, fn() { "Confirm Delete Boost " + host }, fn() { boosts_delete(store, host) }, text_by=fn() { "Delete" })
+      let _ = shell_ui::shell_settings_action(cf, fn() { "Cancel Delete Boost " + host }, fn() { store.boost_confirm_host.set("") }, text_by=fn() { "Cancel" })
+    })
+  })
+  slot.show(is_open, at_once=true, fn(ed : view::View) -> Unit { bs_editor(ed, store, host, is_asking) })
+}
+
+/// The Boosts page of Settings: lazily built as it is picked, as every page is.
+fn build_zan_settings_boosts(parent : view::View, store : SidebarStore, q : () -> String) -> Unit {
+  let otr = fn() { store.is_off_the_record.get() }
+  shell_ui::shell_settings_group(parent, "", "Private and Guest windows keep no Boosts. Open a regular window to manage this Profile's Boosts.", otr, fn(g) {
+    shell_ui::shell_settings_row(g, "lock", "Not in Private Windows", fn(tr) {
+      <ui::Text in={tr} size={shell_ui::TX_BODY} lines={1} color_by=>{lg::surface_in(tr).ink_secondary} text="Read-only" />
+    }, whole=true)
+  })
+  let shown_c = signals::computed(fn(_) { boosts_shown(store, q()) })
+  let total = fn() { store.boosts.get().length() }
+  // (one row's state told to that row alone: opening one wakes two rows, not every row)
+  let open : signals::Keyed[String] = signals::keyed()
+  let asking : signals::Keyed[String] = signals::keyed()
+  parent.reacts(fn() { store.boost_edit_host.get() }, fn(h) { open.set(if h == "" { [] } else { [h] }) })
+  parent.reacts(fn() { store.boost_confirm_host.get() }, fn(h) { asking.set(if h == "" { [] } else { [h] }) })
+  // (a Boost gone, deleted here or by another window, is no longer open or asked about; one the search hides, or a
+  // private window, is no longer asked about: a delete is only ever confirmed in view)
+  parent.reacts(fn() -> (Array[String], Array[String], Bool) {
+    let all : Array[String] = []
+    for b in store.boosts.get() { all.push(b.host) }
+    (all, boosts_hosts_of(shown_c.get()), otr())
+  }, fn(now) {
+    let (all, shown, private) = now
+    let ask = store.boost_confirm_host.untracked()
+    if ask != "" && (private || !shown.contains(ask)) { store.boost_confirm_host.set("") }
+    let open_h = store.boost_edit_host.untracked()
+    if open_h != "" && (private || !all.contains(open_h)) { boosts_edit(store, "", keep=false) }
+  }, at_start=false)
+  shell_ui::shell_settings_group_dyn(parent, "Sites", fn() {
+    if total() == 0 { "" } else { "Boosts belong to this Profile and stay on this device. Turning one off keeps its changes for later." }
+  }, fn() { !otr() && (total() == 0 || shown_c.get().length() > 0) }, fn(card) {
+    card.show(fn() { total() == 0 }, at_once=true, fn(empty : view::View) -> Unit {
+      let _ = empty.padding((24.0, 28.0, 24.0, 28.0)).gap(6.0).rigid().lines_up(Some(view::Along::Middle))
+      let _ = shell_ui::shell_icon(empty, "palette", size=22.0, color_by=fn() { lg::surface_in(empty).ink_secondary })
+      <ui::Text in={empty} size={shell_ui::TX_BODY} weight={600} color_by=>{lg::surface_in(empty).ink} text="No Boosts yet" />
+      <ui::Text in={empty} size={shell_ui::TX_FOOTNOTE} wrap={true} center={true} color_by=>{lg::surface_in(empty).ink_secondary}
+        text="Open a site and choose Boost This Site in Site Controls or the Command Bar to change its colors, type and clutter. Every Boost you make shows up here." />
+    })
+    card.each(fn() { shown_c.get() }, fn(e) { e.1.host }, fn(slot, it) { bs_row(slot, store, it, open, asking) }, at_once=true)
+  }, aside_by=fn() {
+    let n = total()
+    if n == 0 { "" } else {
+      let mut on = 0
+      for b in store.boosts.get() { if b.enabled { on += 1 } }
+      on.to_string() + " enabled · " + n.to_string() + " total"
+    }
+  })
+}

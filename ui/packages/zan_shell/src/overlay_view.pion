@@ -329,6 +329,7 @@ fn ov_build_static_actions(mac : Bool, ready : Bool) -> Array[(String, String, S
     ("boost_edit", "Boost This Site…", ""),
     ("boost_toggle", "Turn Boost On / Off", ""),
     ("boost_zap", "Zap Elements on This Page", ""),
+    ("manage_boosts", "Manage Boosts…", ""),
     ("save_page", "Save Page…", mod_k("S")),
     ("check_for_updates", "Check for Updates", ""),
   ]
@@ -408,6 +409,8 @@ fn ov_execute_action_id(store : SidebarStore, action_id : String) -> Unit {
     }
   } else if action_id == "favorite_tab" {
     (store.invoke)("addFavorite", "{}")
+  } else if action_id == "manage_boosts" {
+    boosts_manage_open(store)
   } else if action_id.starts_with("boost_") {
     boost_command(store, action_id.slice(6, action_id.length()))
     ov_close(store)
@@ -2928,13 +2931,18 @@ pub fn build_overlay_view(root : view::View, store : SidebarStore) -> Unit {
   // Sync Settings tab and inline sub-forms BEFORE `build_settings_panel` mounts
   // `sp_sliding_face`, so opening directly to `scope == "about"` lands flush on
   // the About row on the very first frame (no 120ms slide from General).
+  // (an ask taken at once by an open Settings, under the Profile it was taken in: the host's own open for that same ask,
+  // coming a tick later as a new seq, keeps Boosts rather than going back to General)
+  let boosts_ask_echo : signals::Ref[String] = signals::ref_new("")
   root.reacts(
     fn() { (store.overlay_open.get(), store.overlay_seq.get(), store.active_profile_id.get()) },
     fn(triple : (Bool, Int, String)) -> Unit {
-      let (open, _seq, _pid) = triple
+      let (open, _seq, pid) = triple
       if !open {
         signals::untracked(fn() -> Unit {
+          boosts_ask_echo.v = ""
           reset_field_clean(settings_filter, "")
+          boosts_reset(store)
         })
         return
       }
@@ -2943,9 +2951,13 @@ pub fn build_overlay_view(root : view::View, store : SidebarStore) -> Unit {
           reset_field_clean(settings_filter, "")
           let want_tab = if store.overlay_scope.untracked() == "about" {
             shell_ui::SETTINGS_TAB_ABOUT
+          } else if boosts_ask_take(store) || (boosts_ask_echo.v != "" && boosts_ask_echo.v == pid) {
+            shell_ui::SETTINGS_TAB_BOOSTS
           } else {
             shell_ui::SETTINGS_TAB_GENERAL
           }
+          boosts_ask_echo.v = ""
+          boosts_reset(store)
           if settings_tab.untracked() != want_tab {
             settings_tab.set(want_tab)
           }
@@ -2956,13 +2968,30 @@ pub fn build_overlay_view(root : view::View, store : SidebarStore) -> Unit {
     },
     at_start=true,
   )
+  // (this window's Settings already open when asked for Boosts, the host's burst guard opening nothing anew: there at once)
+  root.reacts(fn() { zan_settings_boosts_ask.get() }, fn(_) {
+    if ov_is_settings(store) && boosts_ask_take(store) {
+      reset_field_clean(settings_filter, "")
+      boosts_edit(store, "")
+      boosts_ask_echo.v = store.active_profile_id.untracked()
+      // (after the search's clearing has run its course, which takes Settings back to the page it was searched from)
+      signals::after_flush(fn() { settings_tab.set(shell_ui::SETTINGS_TAB_BOOSTS) })
+    }
+  }, at_start=false)
+  let settings_shown_tab : signals::Ref[Int] = signals::ref_new(-1)
   root.reacts(
     fn() { (settings_tab.get(), settings_filter.text(), store.is_off_the_record.get()) },
     fn(state : (Int, String, Bool)) -> Unit {
       let (tab, q, is_otr) = state
       signals::untracked(fn() -> Unit {
+        // (a page's notice and a delete asked on it stay on that page)
+        let moved = tab != settings_shown_tab.v
+        settings_shown_tab.v = tab
+        if moved { store.status_notice.set("") }
+        if moved && tab != shell_ui::SETTINGS_TAB_BOOSTS { boosts_ask_echo.v = "" }
+        if tab != shell_ui::SETTINGS_TAB_BOOSTS { store.boost_confirm_host.set("") }
         if tab != shell_ui::SETTINGS_TAB_GENERAL {
-          ov_clear_settings_submodes(store)
+          if moved { ov_clear_settings_submodes(store) }
           return
         }
         if is_otr || !shell_ui::shell_settings_matches_filter(q, ov_kw_profiles) {
@@ -2996,16 +3025,18 @@ pub fn build_overlay_view(root : view::View, store : SidebarStore) -> Unit {
     },
     extra_general=Some(fn(v : view::View, q : () -> String) -> Unit { build_zan_settings_extra_general(v, store, q) }),
     general_has_match=Some(fn(q : String) -> Bool { ov_general_has_match(store, q) }),
+    extra_boosts=Some(fn(v : view::View, q : () -> String) -> Unit { build_zan_settings_boosts(v, store, q) }),
+    boosts_has_match=Some(fn(q : String) -> Bool { boosts_has_match(store, q) }),
     extra_about=Some(fn(v : view::View, q : () -> String) -> Unit { build_zan_settings_extra_about(v, store, q) }),
     open_url=Some(fn(url : String) -> Unit {
       (store.invoke)("createTab", json_obj_str("url", url))
       ov_close(store)
     }),
-    focus_filter=fn() { store.overlay_scope.untracked() == "all" },
+    focus_filter=fn() { settings_tab.untracked() == shell_ui::SETTINGS_TAB_GENERAL },
     open_seq=fn() { store.overlay_seq.get() },
     banner=Some(fn(pane : view::View) -> Unit {
       pane.show(
-        fn() { settings_tab.get() == shell_ui::SETTINGS_TAB_GENERAL && store.status_notice.get() != "" },
+        fn() { let tab = settings_tab.get(); (tab == shell_ui::SETTINGS_TAB_GENERAL || tab == shell_ui::SETTINGS_TAB_BOOSTS) && store.status_notice.get() != "" },
         at_once=true,
         fn(wrap : view::View) -> Unit {
         let _ = wrap.padding(view::Live::Is((20.0, 0.0, 20.0, 8.0))).rigid()
@@ -3035,6 +3066,9 @@ pub fn build_overlay_view(root : view::View, store : SidebarStore) -> Unit {
         } else {
           false
         }
+      }
+      if settings_tab.untracked() == shell_ui::SETTINGS_TAB_BOOSTS && boosts_escape(store, settings_filter.text()) {
+        return true
       }
       if cancel_ime(store.rename_profile_field) ||
          cancel_ime(store.new_profile_field) ||

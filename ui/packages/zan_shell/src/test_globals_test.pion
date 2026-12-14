@@ -9,10 +9,12 @@ import "ui"
 fn with_zan_test_globals(run : () -> Unit, favicon_scopes~ : Array[String] = []) -> Unit {
   let appearance = zan_theme_override.untracked()
   let boost_ask = zan_boost_ask.untracked()
+  let boosts_page_ask = zan_settings_boosts_ask.untracked()
   test_state::isolated(run, restore=fn() {
     for ns in favicon_scopes { shell_ui::shell_site_icons_clear_scope(ns) }
     zan_theme_override.set(appearance)
     zan_boost_ask.set(boost_ask)
+    zan_settings_boosts_ask.set(boosts_page_ask)
   })
 }
 
