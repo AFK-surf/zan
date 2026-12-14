@@ -1,5 +1,6 @@
 """Measure selected tabs' actual drawn rectangles on both Pion layout branches."""
 import itertools
+import os
 from pathlib import Path
 import re
 import subprocess
@@ -16,12 +17,9 @@ def legacy_frames(csv_path):
 
 def render(root,out,rows):
     pkg=root/'ui/packages/zan_shell'
-    manifest=pkg/'pion.toml'
-    if not re.search(r'^film\s*=',manifest.read_text(),re.M):
-        manifest.write_text(manifest.read_text().replace('[dependencies]', '[dependencies]\nfilm = { path = "../../deps/invar/packages/film" }'))
     # Old host frames have no viewport notification. Never infer a mode from the oracle.
     has_vp='pub extern "C" fn zan_pion_set_docked_viewport' in (pkg/'src/entry.pion').read_text()
-    tests=['import "ui"','import "lg"','import "view"','import "film"']
+    tests=['import "ui"','import "lg"','import "view"']
     metadata={}
     for group,(_,it) in enumerate(itertools.groupby(rows,key=lambda r:r['scenario'])):
         frames=list(it)
@@ -37,7 +35,11 @@ def render(root,out,rows):
                 values=[f for _,f in consecutive]; f=values[0]
                 segments.append('('+','.join(map(str,(f['child'],f['snapshot_width'],f['viewport'],{'floating':1,'pinned':2,'':0}[f.get('presentation','')],f['visible'],f['frame'],len(values))))+')')
         tests.append('''
-test "sidebar review draw GROUP" {
+test "sidebar review draw GROUP" (w : World) {
+ // Frame rows go to a file: `pionc test` truncates captured stdout at 8 KiB.
+ let dir=match env_get(w,"ZAN_SIDEBAR_REVIEW_OUT") { Some(d) => d, None => "" }
+ debug_assert(dir!="","ZAN_SIDEBAR_REVIEW_OUT is not set")
+ let sb=StringBuilder::new()
  for platform in [0,3] {
   let st=SidebarStore::new(1,fn(_,_) { () },fn(_,_,_,_) { () })
   let t=ui::Tester::tree(fn(root : view::View) { build_sidebar_view(root,st) },w=300.0,h=640.0,theme=lg::ui_theme,platform=platform)
@@ -62,20 +64,27 @@ test "sidebar review draw GROUP" {
      if rect.0==8.0 && rect.1>=row.1-2.0 && rect.1<row.1+row.3 && rect.3==36.0 && rect.2>widest {widest=rect.2}
     }
     debug_assert(widest>0.0,"selected row was not identified in the display list")
-    film::say("REVIEW,GROUP,\\{platform},\\{first+j},\\{widest}")
+    sb.write_string("REVIEW,GROUP,\\{platform},\\{first+j},\\{widest}\\n")
    }
   }
   t.dispose()
+ }
+ match fs_write(w,dir+"/frames-GROUP.txt",sb.to_string()) {
+  Ok(_) => (),
+  Err(e) => debug_assert(false,"cannot write sidebar review frames: "+e),
  }
 }
 '''.replace('GROUP',str(group)).replace('INPUT',','.join(segments)).replace('NOTIFY','if viewport>=0 {st.docked_viewport.set(viewport)}' if has_vp else ''))
     tests.append((Path(__file__).parent/'fixtures/narrow.pion.in').read_text())
     (pkg/'src/review_geometry_gate_test.pion').write_text('\n'.join(tests))
     log=out/'pion.log'
+    frames=out/'pion-frames';frames.mkdir()
+    env=dict(os.environ,ZAN_SIDEBAR_REVIEW_OUT=frames.resolve().as_posix())
     with log.open('w') as f:
-        subprocess.run(['bash','ui/scripts/verify-native-ui.sh','--fast','zan_shell','sidebar review draw'],cwd=root,stdout=f,stderr=subprocess.STDOUT,check=True)
+        subprocess.run(['bash','ui/scripts/verify-native-ui.sh','--fast','zan_shell','sidebar review draw'],cwd=root,env=env,stdout=f,stderr=subprocess.STDOUT,check=True)
     result=[]; seen=set(); boundary=[]
-    for line in log.read_text().splitlines():
+    lines=[l for name in sorted(frames.glob('frames-*.txt')) for l in name.read_text().splitlines()]
+    for line in lines:
         if line.startswith('BOUNDARY,'):
             _, platform, width, actual, expected = line.split(',')
             boundary.append(dict(platform=platform, width=width, actual=actual, expected=expected))
@@ -90,7 +99,7 @@ test "sidebar review draw GROUP" {
                            child_right_gap=int(f['child'])-8-width,
                            region_right='' if x=='' else int(x)+8+width))
     if seen!={(g,p,n) for g,n in metadata for p in (0,3)}:
-        raise ValueError('incomplete Pion frame output: see '+str(log))
+        raise ValueError('incomplete Pion frame output: see '+str(frames))
     for platform in ('0','3'):
         widths=[int(v['width']) for v in boundary if v['platform']==platform]
         if widths != [300,0,126,159,160,300]:
