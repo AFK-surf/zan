@@ -473,6 +473,13 @@ void TestNonEmptyWindowCloseAndWeakPtrCleanup() {
          zan::EmptyTabCommandAction::kPassThrough);
   assert(zan::DecideCommandOnEmptyPlaceholder("restore_tab", true) ==
          zan::EmptyTabCommandAction::kPassThrough);
+  for (const char* command : {"newWindow", "newIncognitoWindow"}) {
+    for (bool has_other_real_tabs : {false, true}) {
+      assert(zan::DecideCommandOnEmptyPlaceholder(
+                 command, true, /*close_window_with_empty=*/true,
+                 has_other_real_tabs) == zan::EmptyTabCommandAction::kPassThrough);
+    }
+  }
 
   // Ctrl+Shift+T restores the closed real tab and prunes placeholder with CLOSE_NONE.
   win->ExecuteCommand("restore_tab");
