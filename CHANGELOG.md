@@ -6,6 +6,18 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.5.2] - 2026-12-15
+
+### Added & Improved
+- **Full-sidebar Space creation, two-column Library drawer & trackpad Space swipe (#510, #513, #516)**: Added a full-sidebar Create a Space flow with an Emoji and Central Icon picker, Profile selector, live theme preview, and landing transition; introduced a two-column Library drawer (`Downloads`, `Spaces`, `Boosts`, `Archived Tabs`) with live search; added two-finger horizontal trackpad swipe across the sidebar to switch Spaces with live adjacent Space preview, gradient and dot interpolation, and edge rubber-band rebound.
+- **Interactive Space theme editor & full-window paper grain (#498, #502, #508)**: Added an interactive Space theme palette editor (1–3 draggable color stops, auto/light/dark mode, preset pages, grain and intensity controls with persistence) and extended Space gradients and refined paper grain continuously across the sidebar, 8 DIP frame border, and empty-tab canvas with zero seam.
+- **Full frame border drag & persistent empty-tab command bar (#500, #508, #511, #514)**: Enabled window dragging across the entire 8 DIP frame border (preserving resize grips), kept the command bar centered on empty pages, added zero-query default recommendations (open tabs, Favorites, and Most Visited sites, with incognito-safe filtering), and fixed a macOS shutdown crash when unmounting an empty-tab surface.
+- **Unified icon system, footer polish & menu motion (#497, #501, #503, #504, #507, #509)**: Switched all 94 app icons to Central Icons with contextual filled states; aligned top-bar controls with macOS traffic lights; consolidated bottom-left Downloads into the Library button with a hover recent-downloads stack, active progress bar, and relative timestamps (`updatedMs`); replaced the Space indicator with a centered 5-dot stepped sliding carousel; kept footer menus anchored to their buttons across snapshots with Space-tinted rows and unified anchor-unfolding open/close motion across all menus.
+- **Idle CPU, GPU, and VRAM reduction (#499, #506)**: Backed off idle watchdog and child responsiveness timers (`-79%` idle wakeups on macOS, eliminating Windows `4.8/s` idle wakeups) and released the Windows Invar VSync compositor on demand when no frames are due (`invar@03dd56db`, bringing hidden-overlay GPU VRAM reclamation to macOS and Windows).
+
+### Engine
+- Rebuilt `darwin-arm64` and `win32-x64` hosts on Chromium `160.0.8195.19` (`a6aee1a5`) with Invar `03dd56db` and `0.5.1 → 0.5.2` `.zdelta` patches (`10.1 MiB` macOS / `16.3 MiB` Windows).
+
 ## [0.5.1] - 2026-12-15
 
 ### Fixed & Improved
