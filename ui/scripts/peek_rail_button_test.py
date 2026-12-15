@@ -339,6 +339,16 @@ int main() {
     b.OnMouseReleased(true);
     Check(acted == 0, "no root: nothing acts");
   }
+  {  // Reload becomes Stop while loading. Disabled navigation stays inert.
+    gfx::VectorIcon stop;
+    Rig r(false);
+    r.b->SetIcon(stop);
+    r.b->SetLook(0, 0xFF1F2328, false, 0, false);
+    r.b->SetEnabled(false);
+    Check((r.b->flags() & kRailOff) != 0, "no history");
+    r.Click();
+    Check(!r.acted, "disabled button");
+  }
   {  // SetTransparent disables InkDrop; SetLook restores it
     Rig r(false);
     Check(views::InkDrop::Get(r.b.get())->mode == views::InkDropHost::InkDropMode::ON, "initial ink drop ON");

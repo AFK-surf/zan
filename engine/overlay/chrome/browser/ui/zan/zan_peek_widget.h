@@ -48,9 +48,8 @@ class ZanPeekTabArming;
 //
 // The card is a frameless translucent `views::Widget` parented to the browser
 // window that covers the content area with a dimmed veil (click to dismiss):
-// a real `views::WebView` 80% wide and full height (moved left, then
-// narrowed, where its right margin cannot hold its side buttons), the side
-// buttons (Close, Open as Tab, Split View) right of it. The WebContents is
+// a centered card with a 41 DIP header above a real views::WebView.
+// The WebContents is
 // created in the browser window's Profile, so it shares cookies, storage,
 // logins and profile-wide extension content scripts with normal tabs. It is
 // owned here until it is either discarded (Close) or handed to the tab strip
@@ -203,7 +202,7 @@ class ZanPeekWidget : public content::WebContentsDelegate,
   // close ends at once, the widget not hidden.
   enum class CloseKind { kMoving, kAtOnce, kTornDown };
   bool CloseInternal(CloseKind kind);
-  // Open as Tab / Split View from the side buttons: as the other promotions,
+  // Open as Tab / Split View from the header buttons: as the other promotions,
   // then the new tab pulses or drops in.
   void PromoteFromButton(bool split);
   void StartAfterglow(base::WeakPtr<content::WebContents> page,
@@ -287,7 +286,7 @@ class ZanPeekWidget : public content::WebContentsDelegate,
   // Close() of that same Peek from a dialog callback is not a second one (a
   // Peek opened since is closed as any).
   std::optional<uint64_t> closing_open_generation_;
-  // Arms this window's tabs for Alt/Option+click into Peek.
+  // Arms this window's tabs for Shift+click into Peek.
   std::unique_ptr<ZanPeekTabArming> tab_arming_;
   base::RepeatingClosureList state_changed_callbacks_;
   base::ScopedMultiSourceObservation<views::Widget, views::WidgetObserver>

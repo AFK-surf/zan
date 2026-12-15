@@ -1,4 +1,4 @@
-// Mock host: Peek's side buttons one gesture at a time, the
+// Mock host: Peek's header buttons one gesture at a time, the
 // events in M160's order (ButtonController: a state change syncing the rail
 // before NotifyClick; OnMouseReleased not asking whether it was pressed;
 // VisibilityChanged / OnBlur / OnEnabledChanged / TapCancel / GestureEnd only
@@ -580,6 +580,11 @@ int main() {
     PeekRailMode mode;
     mode.OnAttached();
     mode.OnDrawn();
+    if (mode.Sync(true, nullptr, false) || !mode.Sync(true, nullptr, true) ||
+        mode.Sync(true, nullptr, false) || mode.lost()) {
+      std::puts("PEEK_RAIL_POLICY_FAIL: stock while moving, GPU at rest");
+      ++wrong;
+    }
     mode.Sync(true);
     PeekGesture g;
     g.Begin(Source::kPointer, 0, mode, /*drawing=*/false, true);

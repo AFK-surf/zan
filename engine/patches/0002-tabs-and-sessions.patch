@@ -380,10 +380,32 @@ index 359b914e32c9418943a5ad1ce45cfeaf64b500aa..c1ad7d1193421ce05d48467ae9b9af13
    contextual_tasks::ContextualTasksTabRestoreData::RestoreFromExtraData(
        web_contents.get(), extra_data);
 diff --git a/chrome/browser/ui/navigator/browser_navigator.cc b/chrome/browser/ui/navigator/browser_navigator.cc
-index a0b70b956954e67a3033193623542d5519972583..10def1a12eea487bcb57c568b8e7fa70f03fa6ad 100644
+index a0b70b956954e67a3033193623542d5519972583..569a901ff6a4a4976552fa5f890e1b21d3fa4cd4 100644
 --- a/chrome/browser/ui/navigator/browser_navigator.cc
 +++ b/chrome/browser/ui/navigator/browser_navigator.cc
-@@ -831,6 +831,7 @@ base::WeakPtr<content::NavigationHandle> NavigateImpl(
+@@ -112,6 +112,10 @@
+ #include "components/captive_portal/content/captive_portal_tab_helper.h"
+ #endif
+
++namespace zan {
++bool MaybeOpenShiftLinkInPeek(const NavigateParams& params);
++}  // namespace zan
++
+ using content::GlobalRequestID;
+ using content::NavigationController;
+ using content::WebContents;
+@@ -827,10 +831,18 @@ base::WeakPtr<content::NavigationHandle> NavigateImpl(
+     }
+   }
+
++  // Check the actual source before falling back to the selected tab or
++  // creating a window. Script-created contents follow the insertion path.
++  if (params->disposition == ui::mojom::WindowOpenDisposition::kNewWindow &&
++      zan::MaybeOpenShiftLinkInPeek(*params)) {
++    return nullptr;
++  }
++
+   // If no source WebContents was specified, we use the selected one from the
    // target browser. This must happen before GetBrowserAndTabForDisposition()
    // has a chance to replace |params->browser| with another one, but after the
    // above check that relies on the original source_contents value.
@@ -391,7 +413,7 @@ index a0b70b956954e67a3033193623542d5519972583..10def1a12eea487bcb57c568b8e7fa70
    if (!params->source_contents && params->browser) {
      params->source_contents =
          params->browser->GetTabStripModel()->GetActiveWebContents();
-@@ -1177,6 +1178,28 @@ base::WeakPtr<content::NavigationHandle> NavigateImpl(
+@@ -1177,6 +1189,28 @@ base::WeakPtr<content::NavigationHandle> NavigateImpl(
            group = params->browser->GetTabStripModel()->GetFocusedGroup();
          }
        }

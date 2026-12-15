@@ -5,7 +5,7 @@
 
 namespace zan {
 
-// What Peek's side buttons are: Invar's transparent stand-ins once its
+// What Peek's header buttons are: Invar's transparent stand-ins once its
 // surface told it drew them (its first frame's receipt) and while it still
 // draws, else stock buttons: attached, they stay stock till that receipt. A
 // surface lost while shown (its popup gone, its view gone or moved) is not
@@ -24,13 +24,13 @@ class PeekRailMode {
   // On every sync, given whether the surface draws now: whether the buttons
   // are transparent. True in `lost` the once it is found no longer drawing:
   // then the caller stops watching it and ends its lease.
-  bool Sync(bool drawing, bool* lost = nullptr) {
+  bool Sync(bool drawing, bool* lost = nullptr, bool at_rest = true) {
     const bool now_lost = attached_ && !lost_ && !drawing;
     lost_ = lost_ || now_lost;
     if (lost) {
       *lost = now_lost;
     }
-    const bool transparent = attached_ && drawn_ && !lost_;
+    const bool transparent = at_rest && attached_ && drawn_ && !lost_;
     if (transparent != transparent_) {
       transparent_ = transparent;
       ++look_;
@@ -64,7 +64,7 @@ class PeekRailMode {
   uint64_t look_ = 0;
 };
 
-// One gesture on one side button: begun by a pointer press, a touch's tap
+// One gesture on one header button: begun by a pointer press, a touch's tap
 // down or a click key's press (not its auto-repeat, which the button eats
 // before views sees it: each button acts once per press) on a button that
 // can be pressed then (laid out, enabled, of the Peek shown now; else nothing

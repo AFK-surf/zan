@@ -62,6 +62,7 @@ bool ZanPeekRailWidget::IsAvailable() {
   ZanInvarLoader* loader = ZanInvarLoader::Get();
   return IsInvarUiEnabled() && loader->EnsureLoaded() && loader->is_loaded() &&
          loader->HasCapability(ZAN_INVAR_CAP_PEEK_RAIL) &&
+         loader->HasCapability(ZAN_INVAR_CAP_PEEK_HEADER) &&
          loader->HasPresentedReceipts() && loader->attach_ex() != nullptr;
 }
 
@@ -152,6 +153,7 @@ bool ZanPeekRailWidget::Attach() {
   ZanWinVsyncPump::Get()->RegisterSurface(reinterpret_cast<uint64_t>(this),
                                           widget_.get());
 #endif
+  widget_->SetOpacity(0);
   widget_->ShowInactive();
   return true;
 }
@@ -170,10 +172,21 @@ bool ZanPeekRailWidget::drawing() const {
 }
 
 void ZanPeekRailWidget::SetBoundsInScreen(const gfx::Rect& bounds) {
-  if (!widget_ || !drawing() || widget_->GetWindowBoundsInScreen() == bounds) {
+  if (!widget_ || widget_->IsClosed() || !drawing()) {
     return;
   }
-  widget_->SetBounds(bounds);
+  if (widget_->GetWindowBoundsInScreen() != bounds) {
+    widget_->SetBounds(bounds);
+  } else if (widget_->IsVisible()) {
+    return;
+  }
+  if (!widget_->IsVisible()) {
+    widget_->ShowInactive();
+  }
+  // A hidden host leaves the native child hidden, even at the same bounds.
+  if (!drawing()) {
+    return;
+  }
   SyncInvarNativeViewBoundsPlatform(host_, ViewOfId());
 #if BUILDFLAG(IS_WIN)
   ZanWinVsyncPump::Get()->Kick(reinterpret_cast<uint64_t>(this));
@@ -187,7 +200,7 @@ void ZanPeekRailWidget::SetOpacity(float opacity) {
 }
 
 void ZanPeekRailWidget::Hide() {
-  if (widget_ && !widget_->IsClosed()) {
+  if (widget_ && !widget_->IsClosed() && widget_->IsVisible()) {
     widget_->SetOpacity(0);
     widget_->Hide();
   }
