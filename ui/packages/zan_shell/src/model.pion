@@ -201,7 +201,8 @@ pub fn UpdateStatusState::empty() -> UpdateStatusState {
 }
 
 /// One of the host's recent downloads (`downloads.items[]`): `state` is "in_progress", "complete",
-/// "interrupted" or "cancelled"; `percent` is -1 while the total size is unknown.
+/// "interrupted" or "cancelled"; `percent` is -1 while the total size is unknown; `updated_ms` when it last changed
+/// (finished, else started), in ms since 1970, 0 from a host that does not say (0.5.1).
 #derive(Eq)
 pub struct DownloadItem {
   pub id : Int64
@@ -212,6 +213,7 @@ pub struct DownloadItem {
   pub percent : Int
   pub can_open : Bool
   pub is_paused : Bool
+  pub updated_ms : Int64
 }
 
 /// The host's `downloads`: how many run, their joint percent (-1 unknown) and the recent ones,
@@ -954,7 +956,7 @@ fn sj_parse_downloads(j : SnapJson) -> DownloadsState {
       if sj_begin_array(j) {
         while sj_next_elem(j) {
           if !sj_begin_object(j) { continue }
-          let mut it = DownloadItem::{ id: 0L, filename: "", state: "", received_bytes: 0L, total_bytes: -1L, percent: -1, can_open: false, is_paused: false }
+          let mut it = DownloadItem::{ id: 0L, filename: "", state: "", received_bytes: 0L, total_bytes: -1L, percent: -1, can_open: false, is_paused: false, updated_ms: 0L }
           while sj_next_key(j) {
             if sj_key_eq(j, "id") { it = DownloadItem::{ ..it, id: sj_read_int64(j, 0L) } }
             else if sj_key_eq(j, "filename") { it = DownloadItem::{ ..it, filename: sj_read_str(j, "") } }
@@ -964,6 +966,7 @@ fn sj_parse_downloads(j : SnapJson) -> DownloadsState {
             else if sj_key_eq(j, "percent") { it = DownloadItem::{ ..it, percent: sj_read_int(j, -1) } }
             else if sj_key_eq(j, "canOpen") { it = DownloadItem::{ ..it, can_open: sj_read_bool(j, false) } }
             else if sj_key_eq(j, "isPaused") { it = DownloadItem::{ ..it, is_paused: sj_read_bool(j, false) } }
+            else if sj_key_eq(j, "updatedMs") { it = DownloadItem::{ ..it, updated_ms: sj_read_int64(j, 0L) } }
             else { sj_skip(j) }
           }
           if it.id > 0L && items.length() < 12 { items.push(it) }

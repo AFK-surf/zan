@@ -9,7 +9,7 @@ import "view"
 
 fn fm_snapshot(space~ : String = "s0", profile~ : String = "Default", title~ : String = "Alpha", archived~ : Int = 0, active~ : Int = 1, folders~ : Int = 0) -> SidebarSnapshot {
   let spaces : Array[String] = []
-  for i in 0..<12 {
+  for i in 0..<16 {
     spaces.push("{\"id\":\"s\{i}\",\"name\":\"S\{i}\",\"profileId\":\"\{profile}\"}")
   }
   let arch = if archived > 0 {
@@ -265,7 +265,7 @@ test "menus: Move to Folder's list shows 1, 2 and 5 folders whole, and scrolls p
   })
 }
 
-test "downloads popover: the card ends 6pt above Downloads, empty or listing, through resizes" {
+test "downloads popover: the card ends 6pt above the Library that leads to it, empty or listing, through resizes" {
   with_zan_test_globals(fn() {
     for items in ["", "{\"activeCount\":0,\"aggregatePercent\":-1,\"items\":[{\"id\":1,\"filename\":\"a.pdf\",\"url\":\"https://dl.test/a\",\"state\":\"complete\",\"receivedBytes\":10,\"totalBytes\":10,\"percent\":100,\"canOpen\":true,\"isPaused\":false}]}"] {
       let store = SidebarStore::new(5407, fn(_, _) { () }, fn(_, _, _, _) { () })
@@ -273,14 +273,13 @@ test "downloads popover: the card ends 6pt above Downloads, empty or listing, th
       let base = fm_snapshot()
       store.apply_snapshot(if items == "" { base } else { SidebarSnapshot::{ ..base, downloads: parse_snapshot_json("{\"downloads\":" + items + "}").downloads } })
       t.draw()
-      t.click(view::Role::Button, label="Downloads")
-      t.draw()
+      fd_open(t)
       for size in [(240.0, 720.0), (200.0, 480.0), (320.0, 900.0)] {
         t.resize(size.0, size.1)
         t.draw()
         t.run_for(100.0)
         let (_, cy, _, ch) = t.get(view::Role::Region, label="Sidebar Context Menu").rect
-        let (_, by, _, _) = t.get(view::Role::Button, label="Downloads").rect
+        let (_, by, _, _) = t.get(view::Role::Button, label="Library").rect
         debug_assert((by - (cy + ch) - 6.0).abs() <= 0.5, "\{size.0}x\{size.1}: the card ends at \{cy + ch}, 6pt above the button at \{by}")
         t.assert_shadow_clip(sigma=2.5, include_viewport=true, label="downloads \{size.0}x\{size.1}")
       }

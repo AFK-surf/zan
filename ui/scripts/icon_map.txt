@@ -37,11 +37,13 @@ download            IconShareArrowDown            outlined
 external-link       IconSquareArrowTopRight       outlined
 eye                 IconEyeOpen                   outlined
 eye-off             IconEyeSlash                  outlined
+file                IconFileBendSmall             outlined
 file-code           IconCodeBrackets              outlined
 file-text           IconPageText                  outlined
 folder              IconFolder1                   outlined
 folder-plus         IconFolderAddRight            outlined
 globe               IconGlobe                     outlined
+image               IconImages1                   outlined
 info                IconCircleInfo                outlined
 layers              IconLayersTwo                 outlined
 layout-grid         IconLayoutGrid1               outlined
@@ -72,6 +74,7 @@ terminal            IconConsole                   outlined
 trash               IconTrashCan                  outlined
 undo                IconArrowUndoUp               outlined
 user                IconUser                      outlined
+video               IconVideo                     outlined
 volume              IconVolumeFull                outlined
 volume-mute         IconVolumeOff                 outlined
 zap                 IconZap                       outlined

@@ -39,6 +39,14 @@ fn fd_words(t : ui::Tester) -> String {
   out.to_string()
 }
 
+/// The recent downloads' card opened as a person does: the Library, then its Downloads.
+fn fd_open(t : ui::Tester) -> Unit {
+  t.click(view::Role::Button, label="Library")
+  t.draw()
+  t.click(view::Role::Button, label="Downloads")
+  t.draw()
+}
+
 fn fd_tester(store : SidebarStore, w : Double) -> ui::Tester {
   ui::Tester::tree(fn(root : view::View) -> Unit { build_sidebar_view(root, store) }, w=w, h=720.0, theme=lg::ui_theme, fanout_limit=64)
 }
@@ -59,7 +67,7 @@ fn fd_audit(t : ui::Tester, label : String) -> Unit {
 }
 
 test "downloads: the state line says each download's state and bytes" {
-  let it = DownloadItem::{ id: 42L, filename: "a", state: "in_progress", received_bytes: 68000000L, total_bytes: 164887776L, percent: 41, can_open: false, is_paused: false }
+  let it = DownloadItem::{ id: 42L, filename: "a", state: "in_progress", received_bytes: 68000000L, total_bytes: 164887776L, percent: 41, can_open: false, is_paused: false, updated_ms: 0L }
   debug_assert(zan_dl_status(it) == "41% · 64.8 MB / 157.2 MB", zan_dl_status(it))
   debug_assert(zan_dl_status(DownloadItem::{ ..it, is_paused: true }) == "Paused · 64.8 MB / 157.2 MB", "paused")
   debug_assert(zan_dl_status(it, compact=true) == "41% · 64.8/157.2 MB", "compact")
@@ -75,7 +83,7 @@ test "downloads: the state line says each download's state and bytes" {
   debug_assert(fd_snapshot().downloads == DownloadsState::empty(), "none sent: empty")
 }
 
-test "sidebar foot: Downloads sits beside the Library, whole and apart at 160/240/320pt, and shows progress only while downloading" {
+test "sidebar foot: the Library alone at its start carries the downloads' progress, whole and apart at 160/240/320pt, only while downloading" {
   let appearance = lg::dark_override()
   with_zan_test_globals(fn() {
     for w in [160.0, 240.0, 320.0] {
@@ -84,18 +92,19 @@ test "sidebar foot: Downloads sits beside the Library, whole and apart at 160/24
       store.apply_snapshot(fd_snapshot())
       let t = fd_tester(store, w)
       t.draw()
-      // Library, Downloads, the Spaces (as many as fit, else More Spaces), Create New: left to right, none over another.
-      let (lx, ly, lw, lh) = t.get(view::Role::Button, label="Library").rect
-      let (dx, dy, dw, dh) = t.get(view::Role::Button, label="Downloads").rect
+      // The Library, the Spaces (as many as fit, else More Spaces), Create New: left to right, none over another; no
+      // Downloads button of its own.
+      let (dx, dy, dw, dh) = t.get(view::Role::Button, label="Library").rect
       let (cx, _, cw, _) = t.get(view::Role::Button, label="Create New").rect
-      debug_assert(dw == 32.0 && dh == 32.0 && dy == ly && dh == lh, "\{w}pt: Downloads is the Library's 32pt square on its line (got \{dw}x\{dh} at y=\{dy})")
-      debug_assert(lx >= 0.0 && dx >= lx + lw && dx + dw <= cx && cx + cw <= w, "\{w}pt: Library, Downloads, Create New in order inside the foot")
+      debug_assert(dw == 32.0 && dh == 32.0, "\{w}pt: the Library is a 32pt square (got \{dw}x\{dh})")
+      debug_assert(dx >= 0.0 && dx + dw <= cx && cx + cw <= w, "\{w}pt: Library, Create New in order inside the foot")
+      debug_assert(t.query(view::Role::Button, label="Downloads") is None, "\{w}pt: no Downloads button beside it")
       let mut spaces = 0
       for lbl in ["Space Main", "Space Work", "Space Media", "More Spaces"] {
         match t.query(view::Role::Button, label=lbl) {
           Some(n) => {
             let (sx, _, sw, _) = n.rect
-            debug_assert(sx >= dx + dw && sx + sw <= cx && sw >= 10.0, "\{w}pt: '\{lbl}' sits between Downloads and Create New (x=\{sx}, w=\{sw})")
+            debug_assert(sx >= dx + dw && sx + sw <= cx && sw >= 10.0, "\{w}pt: '\{lbl}' sits between the Library and Create New (x=\{sx}, w=\{sw})")
             spaces += 1
           }
           None => ()
@@ -125,7 +134,7 @@ test "sidebar foot: Downloads sits beside the Library, whole and apart at 160/24
   debug_assert(lg::dark_override() == appearance, "the test must preserve the caller's appearance override")
 }
 
-test "downloads popover: empty, it says so; All Downloads opens the Downloads page; Escape, the scrim and a second press close it" {
+test "downloads popover: the Library's Downloads opens it; empty, it says so; All Downloads opens the Downloads page; Escape, the scrim and a second press on the Library close it" {
   let appearance = lg::dark_override()
   with_zan_test_globals(fn() {
     let calls : Array[String] = []
@@ -134,12 +143,15 @@ test "downloads popover: empty, it says so; All Downloads opens the Downloads pa
     let t = fd_tester(store, 240.0)
     t.draw()
     calls.clear()
+    t.click(view::Role::Button, label="Library")
+    t.draw()
+    debug_assert(store.context_menu_kind.get() == "library", "a press on the Library opens its menu")
     t.click(view::Role::Button, label="Downloads")
     t.draw()
     t.run_for(200.0)
-    debug_assert(store.context_menu_kind.get() == "downloads" && calls.length() == 0, "a press opens the popover and sends nothing: " + calls.join(","))
+    debug_assert(store.context_menu_kind.get() == "downloads" && calls.length() == 0, "its Downloads opens the popover and sends nothing: " + calls.join(","))
     debug_assert(fd_words(t).contains("|No recent downloads|"), "empty state: " + fd_words(t))
-    let (_, foot_y, _, _) = t.get(view::Role::Button, label="Downloads").rect
+    let (_, foot_y, _, _) = t.get(view::Role::Button, label="Library").rect
     let (_, ay, _, ah) = t.get(view::Role::Button, label="All Downloads").rect
     debug_assert(ay + ah <= foot_y - 6.0 && ay + ah >= foot_y - 40.0, "the card ends just above the button (All Downloads ends at \{ay + ah}, button at \{foot_y})")
     fd_audit(t, "popover empty")
@@ -148,18 +160,15 @@ test "downloads popover: empty, it says so; All Downloads opens the Downloads pa
     debug_assert(calls == ["executeCommand:{\"command\":\"openDownloads\"}"], "All Downloads: " + calls.join(","))
     debug_assert(store.context_menu_kind.get() == "", "All Downloads closes the popover")
 
-    t.click(view::Role::Button, label="Downloads")
+    fd_open(t)
+    t.click(view::Role::Button, label="Library")
     t.draw()
-    t.click(view::Role::Button, label="Downloads")
-    t.draw()
-    debug_assert(store.context_menu_kind.get() == "", "second press closes")
-    t.act(view::Role::Button, view::Action::Activate, label="Downloads")
-    t.draw()
+    debug_assert(store.context_menu_kind.get() == "", "a second press on the Library closes it")
+    fd_open(t)
     t.key(ui::key_escape)
     t.draw()
     debug_assert(store.context_menu_kind.get() == "", "Escape closes")
-    t.act(view::Role::Button, view::Action::Activate, label="Downloads")
-    t.draw()
+    fd_open(t)
     t.act(view::Role::Button, view::Action::Activate, label="Dismiss Context Menu")
     t.draw()
     debug_assert(store.context_menu_kind.get() == "", "the scrim closes")
@@ -177,8 +186,7 @@ test "downloads popover: each row's state and actions send the host's five calls
       store.apply_snapshot(fd_snapshot(downloads=fd_four()))
       let t = fd_tester(store, w)
       t.draw()
-      t.click(view::Role::Button, label="Downloads")
-      t.draw()
+      fd_open(t)
       t.run_for(200.0)
       let text = fd_words(t)
       let sizes = if w < 220.0 { "64.8/157.2 MB" } else { "64.8 MB / 157.2 MB" }
@@ -186,7 +194,7 @@ test "downloads popover: each row's state and actions send the host's five calls
         debug_assert(text.contains("|" + s + "|"), "\{w}pt: shows '\{s}': " + text)
       }
       // Every row's buttons lie whole inside the window, none over another, beside the row's text.
-      let (_, foot_y, _, _) = t.get(view::Role::Button, label="Downloads").rect
+      let (_, foot_y, _, _) = t.get(view::Role::Button, label="Library").rect
       let names = ["Pause Zan-Setup-0.4.8-win32-x64.exe", "Cancel Zan-Setup-0.4.8-win32-x64.exe", "Resume dataset-2026-q4.parquet", "Cancel dataset-2026-q4.parquet", "Show Quarterly Report.pdf in Folder", "Quarterly Report.pdf", "All Downloads"]
       for name in names {
         let (x, y, bw, bh) = t.get(view::Role::Button, label=name).rect
@@ -212,10 +220,7 @@ test "downloads popover: each row's state and actions send the host's five calls
 
       let press = fn(label : String) -> String {
         calls.clear()
-        if store.context_menu_kind.get() != "downloads" {
-          t.click(view::Role::Button, label="Downloads")
-          t.draw()
-        }
+        if store.context_menu_kind.get() != "downloads" { fd_open(t) }
         t.click(view::Role::Button, label=label)
         t.draw()
         calls.join(",")
@@ -229,8 +234,7 @@ test "downloads popover: each row's state and actions send the host's five calls
       debug_assert(press("Quarterly Report.pdf") == "openDownloadItem:{\"id\":40}", "\{w}pt open")
       debug_assert(store.context_menu_kind.get() == "", "\{w}pt: opening a download closes it")
       // By accessibility action too.
-      t.click(view::Role::Button, label="Downloads")
-      t.draw()
+      fd_open(t)
       calls.clear()
       t.act(view::Role::Button, view::Action::Activate, label="Cancel dataset-2026-q4.parquet")
       t.draw()
@@ -262,7 +266,7 @@ test "downloads popover: an id past 2^31 reaches the host whole, and a shorter w
     t.draw()
     let press = fn(label : String) -> String {
       calls.clear()
-      if store.context_menu_kind.get() != "downloads" { t.click(view::Role::Button, label="Downloads"); t.draw() }
+      if store.context_menu_kind.get() != "downloads" { fd_open(t) }
       t.click(view::Role::Button, label=label)
       t.draw()
       calls.join(",")
@@ -279,14 +283,14 @@ test "downloads popover: an id past 2^31 reaches the host whole, and a shorter w
     // Open with five rows at 240x720, then the window shrinks to 180x470 (and back): the card ends above the button.
     store.apply_snapshot(fd_snapshot(downloads=fd_four()))
     t.draw()
-    if store.context_menu_kind.get() != "downloads" { t.click(view::Role::Button, label="Downloads"); t.draw() }
+    if store.context_menu_kind.get() != "downloads" { fd_open(t) }
     for size in [(180.0, 470.0), (240.0, 360.0), (320.0, 720.0)] {
       let (w, h) = size
       t.resize(w, h)
       t.draw()
       t.run_for(200.0)
       debug_assert(store.context_menu_kind.get() == "downloads", "\{w}x\{h}: still open")
-      let (_, foot_y, _, _) = t.get(view::Role::Button, label="Downloads").rect
+      let (_, foot_y, _, _) = t.get(view::Role::Button, label="Library").rect
       let (_, ay, _, ah) = t.get(view::Role::Button, label="All Downloads").rect
       debug_assert(ay >= 8.0 && ay + ah <= foot_y - 6.0 && ay + ah >= foot_y - 40.0, "\{w}x\{h}: All Downloads (\{ay}..\{ay + ah}) just above the button at \{foot_y}")
       t.assert_shadow_clip(sigma=2.5, include_viewport=true, label="resized \{w}x\{h}")
@@ -303,12 +307,24 @@ test "downloads popover: keys open it on its first row, Tab moves along the acti
     store.apply_snapshot(fd_snapshot(downloads=fd_four()))
     let t = ui::Tester::tree(fn(root : view::View) -> Unit { build_sidebar_view(root, store) }, w=240.0, h=720.0, platform=3, keys=3, theme=lg::ui_theme, fanout_limit=64)
     t.draw()
-    t.act(view::Role::Button, view::Action::Focus, label="Downloads")
+    t.act(view::Role::Button, view::Action::Focus, label="Library")
     t.draw()
     t.key(ui::key_code_enter)
     t.draw()
     t.run_for(200.0)
-    debug_assert(store.context_menu_kind.get() == "downloads", "Enter opens it")
+    let on_menu = match t.focused() { Some(n) => n.label, None => "" }
+    debug_assert(store.context_menu_kind.get() == "library" && on_menu == zan_active_profile_display_name(store), "Enter opens the Library on its first row (the profile), got '\{on_menu}'")
+    // (its rows: the profile, Search Tabs, Downloads; the arrows move along them)
+    t.key(ui::key_code_down)
+    t.draw()
+    t.key(ui::key_code_down)
+    t.draw()
+    let on_dl = match t.focused() { Some(n) => n.label, None => "" }
+    debug_assert(on_dl == "Downloads", "the arrows reach Downloads, got '\{on_dl}'")
+    t.key(ui::key_code_enter)
+    t.draw()
+    t.run_for(200.0)
+    debug_assert(store.context_menu_kind.get() == "downloads", "Enter on the Library, then on its Downloads, opens it")
     let first = match t.focused() { Some(n) => n.label, None => "" }
     debug_assert(first == "Pause Zan-Setup-0.4.8-win32-x64.exe", "the focus is on the first row's first action, got '\{first}'")
     t.tab()
@@ -323,7 +339,10 @@ test "downloads popover: keys open it on its first row, Tab moves along the acti
     t.draw()
     debug_assert(store.context_menu_kind.get() == "", "Escape closes")
     let back = match t.focused() { Some(n) => n.label, None => "" }
-    debug_assert(back == "Downloads", "the focus is back on Downloads, got '\{back}'")
+    debug_assert(back == "Library", "the focus is back on the Library, got '\{back}'")
+    // (the focus back on the Library by Escape lifts no preview over the sidebar)
+    t.run_for(500.0)
+    debug_assert(t.query(view::Role::Group, label="Recent Downloads") is None, "Escape back to the Library: no preview")
     t.dispose()
   })
 }
