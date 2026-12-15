@@ -367,13 +367,15 @@ pub fn sk_ink_on(ground : Int64) -> Int64 {
   if (1.05 / (l + 0.05)) >= ((l + 0.05) / 0.0675) { 0xFFFFFFFFL } else { 0x1C1C1EFFL }
 }
 
-///| A round avatar `size` across: the first letter of `name_by` on `ground_by`. While `active_by` holds, an accent ring
+///| A round avatar `size` across: the first letter of `name_by` (or the icon `mark_by` gives, a Space's, where it has one)
+///| on `ground_by`. While `active_by` holds, an accent ring
 pub fn sk_avatar(
   parent : view::View,
   name_by : () -> String,
   ground_by : () -> Int64,
   active_by~ : () -> Bool = fn() { false },
   size~ : Double = SP_24 + SP_4,
+  mark_by? : () -> String,
 ) -> view::View {
   parent.box(fn(av : view::View) -> Unit {
     let _ = av
@@ -400,16 +402,25 @@ pub fn sk_avatar(
       .edge(view::Live::By(fn() { (1.5, lg::surface_in(badge).card) }))
       let _ = shell_icon(badge, ICON_CHECK, size=SP_8 + 1.0, color_by=fn() { 0xFFFFFFFFL }, weight=icons::IconWeight::Semibold)
     })
-    let _ = <ui::Text
-      in={av}
-      size={TX_FOOTNOTE + 1.0}
-      weight={600}
-      color_by=>{sk_ink_on(ground_by())}
-      text_by=>{
-        let n = name_by().trim()
-        sk_initial(n)
-      }
-    />
+    let initial = fn(at : view::View) {
+      let _ = <ui::Text
+        in={at}
+        size={TX_FOOTNOTE + 1.0}
+        weight={600}
+        color_by=>{sk_ink_on(ground_by())}
+        text_by=>{
+          let n = name_by().trim()
+          sk_initial(n)
+        }
+      />
+    }
+    match mark_by {
+      None => initial(av)
+      Some(mark) => av.pick(fn() { shell_space_icon_glyph(mark()) is None && (mark() == "" || mark().starts_with("icon:")) }, at_once=true,
+        fn(face : view::View, plain : Bool) -> Unit {
+          if plain { initial(face) } else { shell_space_icon_mark(face, mark, size=size * 0.55, color_by=fn() { sk_ink_on(ground_by()) }) }
+        })
+    }
   })
 }
 

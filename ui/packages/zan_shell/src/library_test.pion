@@ -97,7 +97,7 @@ test "Library: over the sidebar between its top row and its foot, its four secti
         let (rx, ry, rw, rh) = t.get(view::Role::Button, label=sec).rect
         debug_assert(rx >= 8.0 && rx + rw <= zan_lib_rail_w(w) && ry > last && rh >= 36.0, "\{w}: '\{sec}' on the rail in order (\{rx},\{ry} \{rw}x\{rh})")
         last = ry + rh
-        debug_assert(fd_words(t).contains("|" + sec + "|") == (w >= 280.0), "\{w}: '\{sec}' named on the rail only where there is room")
+        debug_assert(fd_words(t).contains("|" + sec + "|") == (w >= 300.0), "\{w}: '\{sec}' named on the rail only where there is room")
       }
       // (each name whole on its item, none cut short)
       for d in t.drawn_words_found() {

@@ -1,0 +1,197 @@
+// A Space's name and icon, changed where its row is: the Library's Spaces and Settings' Spaces. A press on its icon opens
+// the icon picker (Create a Space's own, create_space.pion) and what is picked is kept at once; its pen opens the row's
+// editor, the icon (the same picker) and the name: Enter or Save keeps them, Escape or Cancel leaves them. They go with
+// `updateSpace`, only what changed, one call at a time; what the host refuses is said under the row. Only the Spaces of
+// the Profile in use (the only ones the host writes), only where the host can (hostCaps.updateSpaceV1), never in a
+// private window.
+
+import "signals"
+import "ui"
+
+///| What a Space's editor is open as: its icon alone (the picker, from the icon) or the row's editor (icon and name).
+pub let SPACE_EDIT_ICON : Int = 1
+pub let SPACE_EDIT_ROW : Int = 2
+
+///| One Space's editor at a time, in one place ("library" or "settings").
+pub struct SpaceEditState {
+  ///| The Spaces that can be changed here, as the last snapshot says: the Profile in use's, where the host can
+  ///| (`updateSpaceV1`) and the window is not private. A row reads its own id alone.
+  pub editable : signals::Keyed[String]
+  ///| The row being edited, keyed "<place>:<Space id>" (a row reads its own key alone), and what that is.
+  pub at : signals::Keyed[String]
+  pub id : signals::Ref[String]
+  pub place : signals::Signal[String]
+  pub mode : signals::Signal[Int]
+  ///| The icon and name as edited, the picker's page open (0 none, 1 Emoji, 2 Icon), where it hangs, its search.
+  pub icon : signals::Signal[String]
+  pub name : ui::Field
+  pub picker : signals::Signal[Int]
+  pub menu_at : signals::Signal[(Double, Double, Bool)]
+  pub emoji_query : ui::Field
+  ///| What the host said no with; an `updateSpace` on its way (nothing more goes till it answers).
+  pub error : signals::Signal[String]
+  pub busy : signals::Signal[Bool]
+  ///| Which opening a reply belongs to: one for an editor since closed or opened again answers nothing.
+  epoch : signals::Ref[Int]
+}
+
+pub fn SpaceEditState::new() -> SpaceEditState {
+  SpaceEditState::{
+    editable: signals::keyed(),
+    at: signals::keyed(),
+    id: signals::ref_new(""),
+    place: signals::signal(""),
+    mode: signals::signal(0),
+    icon: signals::signal(""),
+    name: ui::Field::new(),
+    picker: signals::signal(0),
+    menu_at: signals::signal((0.0, 0.0, false)),
+    emoji_query: ui::Field::new(),
+    error: signals::signal(""),
+    busy: signals::signal(false),
+    epoch: signals::ref_new(1),
+  }
+}
+
+///| The Spaces the host lets this window change (`snap`): those of the Profile in use ("" counts as "Default"), none
+///| without `updateSpaceV1` or in a private window.
+pub fn zan_space_editable_ids(snap : SidebarSnapshot) -> Array[String] {
+  let out : Array[String] = []
+  if !snap.update_space_capable || snap.is_off_the_record { return out }
+  let active = if snap.active_profile_id != "" { snap.active_profile_id } else { "Default" }
+  for sp in snap.spaces {
+    if (if sp.profile_id != "" { sp.profile_id } else { "Default" }) == active { out.push(sp.id) }
+  }
+  out
+}
+
+///| Whether Space `sid` can be changed here.
+pub fn zan_space_can_edit(store : SidebarStore, sid : String) -> Bool {
+  store.space_edit.editable.has(sid)
+}
+
+///| Whether Space `sid`'s row in `place` is the one edited (`mode`: as that, 0 either way).
+pub fn zan_space_editing(store : SidebarStore, place : String, sid : String, mode~ : Int = 0) -> Bool {
+  let se = store.space_edit
+  se.at.has(place + ":" + sid) && (mode == 0 || se.mode.get() == mode)
+}
+
+///| Opens Space `sid`'s editor in `place` as `mode` (another one open closes): from what the Space is now.
+pub fn zan_space_edit_open(store : SidebarStore, place : String, sid : String, mode : Int) -> Unit {
+  let se = store.space_edit
+  if sid == "" || !zan_space_can_edit(store, sid) { return }
+  let sp = store.space_signal(sid).untracked()
+  se.epoch.v += 1
+  se.id.v = sid
+  se.place.set(place)
+  se.error.set("")
+  se.busy.set(false)
+  se.icon.set(sp.icon)
+  se.mode.set(mode)
+  se.name.set(if mode == SPACE_EDIT_ROW { sp.name } else { "" })
+  se.at.set([place + ":" + sid])
+  se.picker.set(if mode == SPACE_EDIT_ICON { 1 } else { 0 })
+  if mode == SPACE_EDIT_ROW {
+    se.name.focus()
+    se.name.set_selection(0, utf16_code_unit_len(sp.name))
+  }
+}
+
+///| Closes the editor (a reply still on its way answers nothing).
+pub fn zan_space_edit_close(store : SidebarStore) -> Unit {
+  let se = store.space_edit
+  if se.id.v == "" { return }
+  se.epoch.v += 1
+  se.id.v = ""
+  se.place.set("")
+  se.at.set([])
+  se.picker.set(0)
+  se.mode.set(0)
+  se.error.set("")
+  se.busy.set(false)
+  se.name.set("")
+}
+
+///| Closes the editor where it is open in `place` (that place gone).
+pub fn zan_space_edit_drop(store : SidebarStore, place : String) -> Unit {
+  if store.space_edit.place.untracked() == place { zan_space_edit_close(store) }
+}
+
+///| Sends what changed (a name left empty is said so, nothing sent; nothing changed just closes).
+pub fn zan_space_edit_submit(store : SidebarStore) -> Unit {
+  let se = store.space_edit
+  let sid = se.id.v
+  if sid == "" || se.busy.untracked() { return }
+  if !zan_space_can_edit(store, sid) { zan_space_edit_close(store); return }
+  let sp = store.space_signal(sid).untracked()
+  let row = se.mode.untracked() == SPACE_EDIT_ROW
+  let name = se.name.text().trim()
+  if row && name == "" {
+    se.error.set("Enter a space name")
+    se.name.focus()
+    return
+  }
+  let new_name = if row && name != sp.name { Some(name) } else { None }
+  let icon = se.icon.untracked()
+  let new_icon = if icon != sp.icon { Some(icon) } else { None }
+  if new_name is None && new_icon is None {
+    zan_space_edit_close(store)
+    return
+  }
+  se.busy.set(true)
+  se.error.set("")
+  (store.invoke)("updateSpace", json_obj_update_space(sid, new_name, new_icon))
+}
+
+///| An icon picked: kept at once where the picker came from the icon, else in the row's editor till it is saved.
+pub fn zan_space_edit_pick(store : SidebarStore, icon : String) -> Unit {
+  let se = store.space_edit
+  se.icon.set(icon)
+  se.picker.set(0)
+  // (the keys back in the name once the picker's modal layer has gone, which holds them till then)
+  if se.mode.untracked() == SPACE_EDIT_ICON { zan_space_edit_submit(store) } else { signals::after_flush(fn() { se.name.focus() }) }
+}
+
+///| The picker closed without a pick: the editor from the icon with it (unless its pick is on its way or was refused).
+pub fn zan_space_edit_picker_close(store : SidebarStore) -> Unit {
+  let se = store.space_edit
+  se.picker.set(0)
+  if se.mode.untracked() == SPACE_EDIT_ROW {
+    signals::after_flush(fn() { se.name.focus() })
+  } else if !se.busy.untracked() && se.error.untracked() == "" {
+    zan_space_edit_close(store)
+  }
+}
+
+///| Escape where the editor is open in `place`: an IME's preedit ends, then the picker closes, then the editor. True when
+///| taken.
+pub fn zan_space_edit_escape(store : SidebarStore, place : String) -> Bool {
+  let se = store.space_edit
+  if se.id.v == "" || se.place.untracked() != place { return false }
+  if se.name.composing() {
+    cs_end_preedit(se.name)
+  } else if se.emoji_query.composing() {
+    cs_end_preedit(se.emoji_query)
+  } else if se.picker.untracked() != 0 && se.mode.untracked() == SPACE_EDIT_ROW {
+    se.picker.set(0)
+    se.name.focus()
+  } else {
+    zan_space_edit_close(store)
+  }
+  true
+}
+
+///| The host's answer to the editor's `updateSpace` (`epoch`: the opening it was sent from): yes closes it, the next
+///| snapshot drawing what changed; no says why, the editor kept.
+pub fn zan_space_edit_reply(store : SidebarStore, epoch : Int, ok : Bool, payload_json : String) -> Unit {
+  let se = store.space_edit
+  if epoch != se.epoch.v || !se.busy.untracked() { return }
+  se.busy.set(false)
+  if ok {
+    zan_space_edit_close(store)
+  } else {
+    se.error.set(format_invoke_error("updateSpace", payload_json))
+    // (the row's editor keeps what was typed and picked; an icon picked alone goes back to the Space's own)
+    if se.mode.untracked() == SPACE_EDIT_ROW { se.name.focus() } else { se.icon.set(store.space_signal(se.id.v).untracked().icon) }
+  }
+}

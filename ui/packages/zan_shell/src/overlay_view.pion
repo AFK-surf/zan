@@ -1238,6 +1238,21 @@ fn ov_flat_settings_input(
   })
 }
 
+/// A Space's avatar as a button (its icon changed from it): `face` draws it, a ring of focus as round as it, the pointer's
+/// wash over it.
+fn ov_space_icon_btn(parent : view::View, label : () -> String, act : () -> Unit, face : (view::View) -> Unit) -> Unit {
+  let _ = headless::button(parent, label, fn(_v) { act() }, fn(b : view::View, btn : headless::Button) -> Unit {
+    let hover_t = shell_ui::shell_fade(b, fn() { btn.hovered() || btn.pressed() })
+    let _ = b.width(28.0).height(28.0).radius(14.0).rigid()
+    .focus_ring(fn() { let t = ui::tree_theme(); Some((t.focus_w, t.focus_gap, lg::surface_in(b).accent)) })
+    shell_ui::shell_press(b, fn() { btn.pressed() })
+    face(b)
+    let _ = b.box(fn(w : view::View) -> Unit {
+      let _ = w.over(true).radius(14.0).points(false).ground(fn() { lg::alpha(lg::surface_in(w).ink, 0.12 * hover_t()) })
+    })
+  })
+}
+
 // Single source of truth for General Settings group filter keywords (shared by group visibility
 // AND `build_settings_panel(general_has_match=...)` so empty-state never disagrees with groups).
 let ov_kw_appearance : String = "general appearance theme light dark system color mode"
@@ -1268,6 +1283,7 @@ fn ov_clear_settings_submodes(store : SidebarStore) -> Unit {
   store.confirm_delete_profile_id.set("")
   store.confirm_delete_space_id.set("")
   store.status_notice.set("")
+  zan_space_edit_drop(store, "settings")
 }
 
 fn build_zan_settings_extra_general(
@@ -1697,6 +1713,7 @@ fn build_zan_settings_extra_general(
         }
         first_own
       }, fn(sid : String) { in_use.set(if sid != "" { [sid] } else { [] }) })
+      g.owns(fn() { zan_space_edit_drop(store, "settings") }) |> ignore
       g.each(
         fn() { store.space_ids.get() },
         fn(sid : String) { sid },
@@ -1705,6 +1722,10 @@ fn build_zan_settings_extra_general(
           let sp_now = fn() { store.space_signal(sid_now()).get() }
           let is_active_space = fn() { in_use.has(sid_now()) }
           let can_delete = fn() { store.space_ids.get().length() > 1 }
+          // (its name and icon edited in place: the pen opens the row's editor, a press on its icon the picker alone)
+          let se = store.space_edit
+          let editing = fn() { zan_space_editing(store, "settings", sid_now()) }
+          let renaming = fn() { zan_space_editing(store, "settings", sid_now(), mode=SPACE_EDIT_ROW) }
           let _ = slot.box(fn(row : view::View) -> Unit {
             let _ = row
             .row(view::Live::Is(true))
@@ -1713,98 +1734,168 @@ fn build_zan_settings_extra_general(
             .min_height(view::Live::Is(Some(42.0)))
             .padding(view::Live::Is((12.0, 6.0, 12.0, 6.0)))
             .gap(view::Live::Is(8.0))
-            let _ = shell_ui::sk_avatar(
-              row,
-              fn() { sp_now().name },
-              fn() {
-                let ids = store.space_ids.get()
-                let mut i = 0
-                while i < ids.length() && ids[i] != sid_now() {
-                  i += 1
+            let ground = fn() {
+              let ids = store.space_ids.get()
+              let mut i = 0
+              while i < ids.length() && ids[i] != sid_now() {
+                i += 1
+              }
+              zan_space_accent_of(sp_now(), i)
+            }
+            row.pick(fn() { zan_space_can_edit(store, sid_now()) }, at_once=true, fn(lead : view::View, can : Bool) -> Unit {
+              if !can {
+                let _ = shell_ui::sk_avatar(lead, fn() { sp_now().name }, ground, active_by=is_active_space, mark_by=fn() { sp_now().icon })
+                return
+              }
+              // (as edited, the icon picked so far and the name typed so far; the icon alone, while its picker is open or
+              // its pick on its way: once refused, the Space's own again, and a press opens the picker anew)
+              ov_space_icon_btn(lead, fn() { if renaming() { "Space Icon" } else { "Change Icon of Space " + sp_now().name } }, fn() {
+                if renaming() {
+                  se.picker.set(if se.picker.get() == 0 { 1 } else { 0 })
+                } else if editing() && se.picker.get() != 0 {
+                  zan_space_edit_picker_close(store)
+                } else {
+                  ov_clear_settings_submodes(store)
+                  zan_space_edit_open(store, "settings", sid_sig.untracked(), SPACE_EDIT_ICON)
                 }
-                zan_space_accent_of(sp_now(), i)
-              },
-              active_by=is_active_space,
-            )
-            let _ = row.box(fn(lbl : view::View) -> Unit {
-              let _ = lbl
+              }, fn(face : view::View) -> Unit {
+                let _ = shell_ui::sk_avatar(face, fn() { if renaming() { se.name.text() } else { sp_now().name } }, ground,
+                  active_by=is_active_space, mark_by=fn() {
+                    if renaming() || editing() && (se.picker.get() != 0 || se.busy.get()) { se.icon.get() } else { sp_now().icon }
+                  })
+              })
+            })
+            row.show(renaming, at_once=true, fn(ed : view::View) -> Unit {
+              let _ = ed
+              .grow(view::Live::Is(1.0))
+              .basis(view::Live::Is(Some(0.0)))
               .row(view::Live::Is(true))
               .lines_up(view::Live::Is(Some(view::Along::Middle)))
+              .gap(view::Live::Is(6.0))
+              ov_flat_settings_input(ed, se.name, "Space name…", "Space Name", fn(_v : String) -> Unit { zan_space_edit_submit(store) })
+              let _ = shell_ui::shell_settings_primary(ed, fn() { "Save Space " + sp_now().name }, fn() { zan_space_edit_submit(store) }, text_by=fn() { "Save" })
+              let _ = shell_ui::shell_settings_action(ed, fn() { "Cancel Editing Space" }, fn() { zan_space_edit_close(store) }, text_by=fn() { "Cancel" })
+            })
+            row.show(fn() { !renaming() }, at_once=true, fn(lbl_wrap : view::View) -> Unit {
+              let _ = lbl_wrap
+              .row(view::Live::Is(true))
               .gap(view::Live::Is(8.0))
               .grow(view::Live::Is(1.0))
               .basis(view::Live::Is(Some(0.0)))
               .min_width(view::Live::Is(Some(0.0)))
-              let _ = <ui::Text
-                in={lbl}
-                size={13.0}
-                color_by=>{lg::surface_in(lbl).ink}
-                text_by=>{sp_now().name}
-              />.allow_ellipsis(view::Live::Is(true))
+              .lies_along(view::Live::Is(view::Lies::Between))
+              .lines_up(view::Live::Is(Some(view::Along::Middle)))
+              let _ = lbl_wrap.box(fn(lbl : view::View) -> Unit {
+                let _ = lbl
+                .row(view::Live::Is(true))
+                .lines_up(view::Live::Is(Some(view::Along::Middle)))
+                .gap(view::Live::Is(8.0))
+                .grow(view::Live::Is(1.0))
+                .basis(view::Live::Is(Some(0.0)))
+                .min_width(view::Live::Is(Some(0.0)))
+                let _ = <ui::Text
+                  in={lbl}
+                  size={13.0}
+                  color_by=>{lg::surface_in(lbl).ink}
+                  text_by=>{sp_now().name}
+                />.allow_ellipsis(view::Live::Is(true))
+              })
+              let _ = lbl_wrap.box(fn(acts : view::View) -> Unit {
+                let _ = acts.row(view::Live::Is(true)).gap(view::Live::Is(6.0)).rigid()
+                let is_confirming_space = fn() { store.confirm_delete_space_id.get() == sid_now() }
+                // (another Profile's Space: its pen's column kept, empty, the rows' actions in line)
+                acts.show(fn() { !zan_space_can_edit(store, sid_now()) && !is_confirming_space() }, at_once=true, fn(ed : view::View) -> Unit {
+                  shell_ui::shell_settings_action_gap(ed)
+                })
+                acts.show(fn() { zan_space_can_edit(store, sid_now()) && !is_confirming_space() }, at_once=true, fn(ed : view::View) -> Unit {
+                  let _ = shell_ui::shell_settings_icon_action(
+                    ed,
+                    fn() { "Edit Space " + sp_now().name },
+                    fn() {
+                      ov_clear_settings_submodes(store)
+                      zan_space_edit_open(store, "settings", sid_sig.untracked(), SPACE_EDIT_ROW)
+                    },
+                    "pen",
+                    "Edit name and icon",
+                  )
+                })
+                acts.show(fn() { is_active_space() && !is_confirming_space() && store.is_off_the_record.get() }, at_once=true, fn(sw : view::View) -> Unit {
+                  shell_ui::shell_settings_action_gap(sw)
+                })
+                acts.show(fn() { is_active_space() && !is_confirming_space() && !store.is_off_the_record.get() }, at_once=true, fn(sw : view::View) -> Unit {
+                  let _ = shell_ui::shell_settings_icon_action(
+                    sw,
+                    fn() { "Edit Theme of Space " + sp_now().name },
+                    fn() { zan_open_space_theme(store) },
+                    "palette",
+                    "Edit Theme",
+                  )
+                })
+                acts.show(fn() { !is_active_space() && !is_confirming_space() }, at_once=true, fn(sw : view::View) -> Unit {
+                  let _ = shell_ui::shell_settings_icon_action(
+                    sw,
+                    fn() { "Switch to Space " + sp_now().name },
+                    fn() {
+                      let sp = store.space_signal(sid_sig.untracked()).untracked()
+                      let pid = if sp.profile_id != "" { sp.profile_id } else { "Default" }
+                      (store.invoke)("showProfileInWindow", json_obj_space_switch(pid, sp.id))
+                    },
+                    "arrow-right",
+                    "Switch to this space",
+                  )
+                })
+                acts.show(fn() { !can_delete() && !is_confirming_space() }, at_once=true, fn(dl : view::View) -> Unit {
+                  shell_ui::shell_settings_action_gap(dl)
+                })
+                acts.show(fn() { can_delete() && !is_confirming_space() }, at_once=true, fn(dl : view::View) -> Unit {
+                  let _ = shell_ui::shell_settings_icon_action(
+                    dl,
+                    fn() { "Delete Space " + sp_now().name },
+                    fn() {
+                      ov_clear_settings_submodes(store)
+                      store.confirm_delete_space_id.set(sid_sig.untracked())
+                    },
+                    "trash",
+                    "Delete",
+                    danger=true,
+                  )
+                })
+                acts.show(is_confirming_space, at_once=true, fn(cf : view::View) -> Unit {
+                  let _ = cf.row(view::Live::Is(true)).gap(view::Live::Is(6.0))
+                  let _ = shell_ui::shell_settings_danger(
+                    cf,
+                    fn() { "Confirm Delete Space " + sp_now().name },
+                    fn() {
+                      let target = sid_sig.untracked()
+                      store.confirm_delete_space_id.set("")
+                      (store.invoke)("deleteSpace", json_obj_str("id", target))
+                    },
+                    text_by=fn() { "Delete" },
+                  )
+                  let _ = shell_ui::shell_settings_action(
+                    cf,
+                    fn() { "Cancel Delete Space" },
+                    fn() { store.confirm_delete_space_id.set("") },
+                    text_by=fn() { "Cancel" },
+                  )
+                })
+              })
             })
-            let _ = row.box(fn(acts : view::View) -> Unit {
-              let _ = acts.row(view::Live::Is(true)).gap(view::Live::Is(6.0)).rigid()
-              let is_confirming_space = fn() { store.confirm_delete_space_id.get() == sid_now() }
-              acts.show(fn() { is_active_space() && !is_confirming_space() && store.is_off_the_record.get() }, at_once=true, fn(sw : view::View) -> Unit {
-                shell_ui::shell_settings_action_gap(sw)
-              })
-              acts.show(fn() { is_active_space() && !is_confirming_space() && !store.is_off_the_record.get() }, at_once=true, fn(sw : view::View) -> Unit {
-                let _ = shell_ui::shell_settings_icon_action(
-                  sw,
-                  fn() { "Edit Theme of Space " + sp_now().name },
-                  fn() { zan_open_space_theme(store) },
-                  "palette",
-                  "Edit Theme",
-                )
-              })
-              acts.show(fn() { !is_active_space() && !is_confirming_space() }, at_once=true, fn(sw : view::View) -> Unit {
-                let _ = shell_ui::shell_settings_icon_action(
-                  sw,
-                  fn() { "Switch to Space " + sp_now().name },
-                  fn() {
-                    let sp = store.space_signal(sid_sig.untracked()).untracked()
-                    let pid = if sp.profile_id != "" { sp.profile_id } else { "Default" }
-                    (store.invoke)("showProfileInWindow", json_obj_space_switch(pid, sp.id))
-                  },
-                  "arrow-right",
-                  "Switch to this space",
-                )
-              })
-              acts.show(fn() { !can_delete() && !is_confirming_space() }, at_once=true, fn(dl : view::View) -> Unit {
-                shell_ui::shell_settings_action_gap(dl)
-              })
-              acts.show(fn() { can_delete() && !is_confirming_space() }, at_once=true, fn(dl : view::View) -> Unit {
-                let _ = shell_ui::shell_settings_icon_action(
-                  dl,
-                  fn() { "Delete Space " + sp_now().name },
-                  fn() {
-                    ov_clear_settings_submodes(store)
-                    store.confirm_delete_space_id.set(sid_sig.untracked())
-                  },
-                  "trash",
-                  "Delete",
-                  danger=true,
-                )
-              })
-              acts.show(is_confirming_space, at_once=true, fn(cf : view::View) -> Unit {
-                let _ = cf.row(view::Live::Is(true)).gap(view::Live::Is(6.0))
-                let _ = shell_ui::shell_settings_danger(
-                  cf,
-                  fn() { "Confirm Delete Space " + sp_now().name },
-                  fn() {
-                    let target = sid_sig.untracked()
-                    store.confirm_delete_space_id.set("")
-                    (store.invoke)("deleteSpace", json_obj_str("id", target))
-                  },
-                  text_by=fn() { "Delete" },
-                )
-                let _ = shell_ui::shell_settings_action(
-                  cf,
-                  fn() { "Cancel Delete Space" },
-                  fn() { store.confirm_delete_space_id.set("") },
-                  text_by=fn() { "Cancel" },
-                )
-              })
+          })
+          // The picker, under the row it changes; what the host said no with.
+          slot.show(fn() { editing() && se.picker.get() != 0 }, at_once=true, fn(pk : view::View) -> Unit {
+            let _ = pk.rigid().padding(view::Live::Is((12.0, 0.0, 12.0, 8.0)))
+            let _ = pk.box(fn(card : view::View) -> Unit {
+              let _ = card.width(208.0).rigid().padding((8.0, 8.0, 8.0, 8.0)).gap(6.0).radius(12.0)
+              .ground(fn() { lg::surface_in(card).card_secondary })
+              .edge(fn() { (lg::hairline_w, lg::surface_in(card).separator) })
+              .says(Some(view::said(view::Role::Group, label="Space Icon")))
+              cs_icon_pages(card, se.picker, se.emoji_query, fn() { se.icon.get() }, fn(icon : String) { zan_space_edit_pick(store, icon) })
             })
+          })
+          slot.show(fn() { editing() && se.error.get() != "" }, at_once=true, fn(note : view::View) -> Unit {
+            let _ = note.rigid().padding(view::Live::Is((52.0, 0.0, 12.0, 8.0))).says(view::Live::Is(Some(view::said(view::Role::Status, label="Edit Space"))))
+            let _ = <ui::Text in={note} size={12.0} wrap color_by=>{lg::surface_in(note).warning} text_by=>{se.error.get()} />
           })
           shell_ui::shell_settings_rule(slot)
         },
@@ -3121,6 +3212,10 @@ pub fn build_overlay_view(root : view::View, store : SidebarStore) -> Unit {
         }
       }
       if settings_tab.untracked() == shell_ui::SETTINGS_TAB_BOOSTS && boosts_escape(store, settings_filter.text()) {
+        return true
+      }
+      // (a Space's editor: its preedit, its picker, then itself)
+      if zan_space_edit_escape(store, "settings") {
         return true
       }
       if cancel_ime(store.rename_profile_field) ||

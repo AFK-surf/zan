@@ -53,7 +53,7 @@ pub struct CreateSpaceState {
   ///| The picker open (0 none, 1 Emoji, 2 Icon), the Profile menu open, and where either hangs in the view.
   pub picker : signals::Signal[Int]
   pub profiles_open : signals::Signal[Bool]
-  pub menu_at : signals::Signal[(Double, Double)]
+  pub menu_at : signals::Signal[(Double, Double, Bool)]
   pub emoji_query : ui::Field
   ///| What went with createSpace, and how far above the view's middle the drawing was: what the landing starts from.
   sent : signals::Ref[CreateSpaceLanding]
@@ -69,7 +69,7 @@ pub fn CreateSpaceState::new() -> CreateSpaceState {
     profile: signals::signal(""),
     picker: signals::signal(0),
     profiles_open: signals::signal(false),
-    menu_at: signals::signal((0.0, 0.0)),
+    menu_at: signals::signal((0.0, 0.0, false)),
     emoji_query: ui::Field::new(),
     sent: signals::ref_new(CreateSpaceLanding::{ id: "", profile_id: "", icon: "", glow: 0L }),
     rise: signals::ref_new(0.0),
@@ -242,11 +242,15 @@ fn cs_button(parent : view::View, label : () -> String, act : (view::View) -> Un
   })
 }
 
-///| Opens a menu of the view (`open`) hung below `from`, `x` along it.
-fn cs_hang(layer : view::View, from : view::View, cs : CreateSpaceState, open : () -> Unit) -> Unit {
-  let (lx, ly, _, _) = layer.placed_window_now()
+///| Opens a menu of the view (`open`) hung below `from`, `x` along it; one about `up_h` tall that has no room below it
+///| in the view but has above it hangs above `from` instead (`at`: its x, its top or, hung above, its bottom's distance
+///| from the view's bottom, and which).
+fn cs_hang(layer : view::View, from : view::View, at : signals::Signal[(Double, Double, Bool)], open : () -> Unit, up_h~ : Double = 0.0) -> Unit {
+  let (lx, ly, _, lh) = layer.placed_window_now()
   let (bx, by, _, bh) = from.placed_window_now()
-  cs.menu_at.set((bx - lx, by - ly + bh + 6.0))
+  let below = by - ly + bh + 6.0
+  let up = up_h > 0.0 && below + up_h > lh - 4.0 && by - ly - 6.0 - up_h >= 4.0
+  at.set((bx - lx, if up { lh - (by - ly) + 6.0 } else { below }, up))
   open()
 }
 
@@ -258,12 +262,12 @@ fn cs_room(layer : view::View, want : Double) -> Double {
 
 ///| A menu's card at `menu_at`, `w` wide, inside the view: a modal layer (Tab and the keys stay in it) over a scrim that
 ///| closes it, coming and going as every menu of the shell does (`shell_menu_show` / `shell_menu_reveal`).
-fn cs_menu_card(layer : view::View, cs : CreateSpaceState, on : () -> Bool, close : () -> Unit, w : () -> Double, body : (view::View) -> Unit) -> Unit {
+fn cs_menu_card(layer : view::View, at : signals::Signal[(Double, Double, Bool)], query : ui::Field, on : () -> Bool, close : () -> Unit, w : () -> Double, body : (view::View) -> Unit) -> Unit {
   shell_ui::shell_menu_show(layer, on, fn(m : view::View) -> Unit {
     // (the modal layer takes the keys: Escape closes it, or ends the search's preedit where one reaches it)
     let _ = m.over(true).modal(true).on_key(fn(k : view::Key) -> Bool {
       if k.mods != 0 || k.code != ui::key_escape { return false }
-      if cs.emoji_query.composing() { cs_end_preedit(cs.emoji_query) } else { view::transition(close) }
+      if query.composing() { cs_end_preedit(query) } else { view::transition(close) }
       true
     })
   }, fn(m : view::View) -> Unit {
@@ -272,105 +276,196 @@ fn cs_menu_card(layer : view::View, cs : CreateSpaceState, on : () -> Bool, clos
       .says(Some(view::said(view::Role::Button, label="Dismiss")))
     })
     let _ = m.box(fn(card : view::View) -> Unit {
+      // (inside the view, 4pt in from each side: a short view keeps the card whole on it, its top or bottom pulled in)
       let place = fn() {
-        let (x, y) = cs.menu_at.get()
-        let lw = match layer.laid_size_told() { Some((v, _)) => v; None => x + w() + 4.0 }
-        (x.min(lw - 4.0 - w()).max(4.0), y)
+        let (x, y, up) = at.get()
+        let (lw, lh) = match layer.laid_size_told() { Some(sz) => sz; None => (x + w() + 4.0, 0.0) }
+        let ch = match card.laid_size_told() { Some((_, h)) => h; None => 0.0 }
+        (x.min(lw - 4.0 - w()).max(4.0), if lh > 0.0 { y.min(lh - 4.0 - ch).max(4.0) } else { y }, up)
       }
-      let _ = card.over_at(fn() { let (x, y) = place(); (Some(x), Some(y), None, None) }).width(fn() { Some(w()) }).rigid()
+      let _ = card.over_at(fn() {
+        let (x, y, up) = place()
+        if up { (Some(x), None, None, Some(y)) } else { (Some(x), Some(y), None, None) }
+      }).width(fn() { Some(w()) }).rigid()
       .padding((8.0, 8.0, 8.0, 8.0)).radius(12.0)
       .ground(fn() { sidebar_menu_ground_for(lg::is_dark_in(card)) })
       .cursor(Some(view::Cursor::Arrow))
-      let (lx, ly, _, _) = layer.placed_window_now()
-      let _ = shell_ui::shell_float_rim(card, fn() { let (x, y) = place(); (lx + x, ly + y) })
+      let (lx, ly, _, lh) = layer.placed_window_now()
+      let _ = shell_ui::shell_float_rim(card, fn() {
+        let (x, y, up) = place()
+        let ch = match card.laid_size_told() { Some((_, h)) => h; None => 0.0 }
+        (lx + x, ly + (if up { lh - y - ch } else { y }))
+      })
       let inner = card.box(fn(b : view::View) -> Unit {
         let _ = b.gap(6.0)
         body(b)
       })
-      shell_ui::shell_menu_reveal(card, fn() { (0.0, 0.0) }, body=inner)
+      // (grown out of the corner that hangs on what opened it)
+      shell_ui::shell_menu_reveal(card, fn() { (0.0, if place().2 { 1.0 } else { 0.0 }) }, body=inner)
     })
   })
 }
 
-///| The Emoji / Icon picker under the icon button.
+///| The face of a Space's icon `icon_by` gives, `size` big: its glyph or emoji, or for none ("") a ring, struck through
+///| (No Icon) or with a `+` in it (`plus`: the button that adds one).
+fn cs_icon_face(parent : view::View, icon_by : () -> String, size~ : Double, plus~ : Bool = false) -> Unit {
+  parent.pick(fn() { icon_by() == "" }, fn(face : view::View, none : Bool) -> Unit {
+    if none {
+      let _ = face.width(size).height(size).radius(size / 2.0).center().rigid()
+      .edge(fn() { (1.0, shell_ui::shell_frame_ink_tertiary(lg::is_dark_in(face))) })
+      if plus {
+        let _ = shell_ui::shell_icon(face, shell_ui::ICON_PLUS, size=size * 0.625, color_by=fn() {
+          shell_ui::shell_frame_ink_secondary(lg::is_dark_in(face))
+        })
+      } else {
+        let _ = face.box(fn(bar : view::View) -> Unit {
+          let _ = bar.width(1.0).height(size - 2.0).rigid().turn(0.7853981633974483).points(false)
+          .ground(fn() { shell_ui::shell_frame_ink_tertiary(lg::is_dark_in(bar)) })
+        })
+      }
+    } else {
+      shell_ui::shell_space_icon_mark(face, icon_by, size=size, color_by=fn() { lg::surface_in(face).ink })
+    }
+  }, at_once=true)
+}
+
+///| A Space icon picker's pages in `card`: its Emoji and Icon tabs over the page open (`page`: 1 Emoji, 2 Icon, the
+///| shell's glyphs), each its search `query` over what it finds, led by No Icon (the Space's default); the one
+///| picked so far (`picked`) washed, and a cell pressed handed to `pick`. Create a Space's and a Space's own editor.
+fn cs_icon_pages(card : view::View, page : signals::Signal[Int], query : ui::Field, picked : () -> String, pick : (String) -> Unit) -> Unit {
+  // (the page last open, kept as the card goes: closing it leaves it whole as it fades, never collapsed in a frame)
+  let p0 = signals::untracked(fn() { page.get() })
+  let shown = signals::signal(if p0 != 0 { p0 } else { 1 })
+  card.reacts(fn() { page.get() }, fn(p : Int) -> Unit { if p != 0 { shown.set(p) } }, at_start=false)
+  let _ = card.box(fn(tabs : view::View) -> Unit {
+    let _ = tabs.row(true).rigid().gap(4.0)
+    for pg in [(1, "Emoji"), (2, "Icon")] {
+      let _ = cs_button(tabs, fn() { pg.1 }, fn(_v) { page.set(pg.0) }, fn(b, hover_t) {
+        let on = fn() { shown.get() == pg.0 }
+        let _ = b.height(24.0).padding((10.0, 0.0, 10.0, 0.0)).radius(12.0).center().rigid()
+        .ground(fn() {
+          // (the accent deepened, so the white label keeps 4.5:1 in either theme)
+          let d = lg::is_dark_in(b)
+          if on() { shell_ui::shell_mix(lg::surface_in(b).accent, 0x000000FFL, if d { 0.22 } else { 0.12 }) } else { lg::alpha(shell_ui::shell_wash_hover(d), hover_t()) }
+        })
+        let _ = <ui::Text in={b} size={12.0} weight={600} lines={1} color_by=>{
+          if on() { 0xFFFFFFFFL } else { lg::surface_in(b).ink_secondary }
+        } text={pg.1} />
+      })
+    }
+  })
+  let cell = fn(grid : view::View, label : String, icon : String) -> Unit {
+    let _ = cs_button(grid, fn() { label }, fn(_v) { pick(icon) }, fn(b, hover_t) {
+      let _ = b.width(CS_CELL).height(CS_CELL).radius(12.0).center().rigid()
+      .ground(fn() {
+        let d = lg::is_dark_in(b)
+        // (the one picked: a wash the eye finds on Light's pale card too)
+        if picked() == icon { if d { shell_ui::shell_wash_strong(d) } else { lg::alpha(lg::surface_in(b).ink, 0.10) } }
+        else { lg::alpha(shell_ui::shell_wash_hover(d), hover_t()) }
+      })
+      cs_icon_face(b, fn() { icon }, size=if icon == "" { 16.0 } else { 18.0 })
+    })
+  }
+  // Each page: its search (by the emoji's words, or the glyph's name and words) over its cells, five rows of them seen and
+  // the rest scrolled to; No Icon first while nothing is searched.
+  card.pick(fn() { shown.get() }, at_once=true, fn(pg : view::View, which : Int) -> Unit {
+    let _ = pg.gap(4.0)
+    let _ = pg.box(fn(fw : view::View) -> Unit {
+      cs_row_look(fw, strong=true)
+      // (8pt round inside the card's 12pt, 8pt in, as its cells line up under it)
+      let _ = fw.height(28.0).padding((8.0, 0.0, 8.0, 0.0)).radius(8.0)
+      let _ = shell_ui::shell_icon(fw, shell_ui::ICON_SEARCH, size=14.0, color_by=fn() { lg::surface_in(fw).ink_secondary })
+      let _ = ui::field(fw, query, placeholder="Search", font_size=12.0, max_lines=1, label=if which == 1 { "Search Emoji" } else { "Search Icons" },
+        colors_by=fn() { let s = lg::surface_in(fw); (s.ink, s.ink_secondary, s.accent) })
+      query.set("")
+      query.focus()
+    })
+    // (each cell: its key, what it is read out as, the icon it picks)
+    let found = fn() -> Array[(String, String, String)] {
+      let q = ov_ascii_lower(query.text().trim())
+      let out : Array[(String, String, String)] = []
+      if which == 1 {
+        for e in CS_EMOJI {
+          if q == "" || e.1.contains(q) { out.push((e.0, e.1.split(" ")[0], e.0)) }
+        }
+      } else {
+        for g in shell_ui::SHELL_SPACE_ICONS {
+          if q == "" || g.0.contains(q) || g.1.contains(q) { out.push((g.0, g.0, "icon:" + g.0)) }
+        }
+      }
+      out
+    }
+    let cells = fn() -> Array[(String, String, String)] {
+      let all : Array[(String, String, String)] = if query.text().trim() == "" { [("none", "No Icon", "")] } else { [] }
+      for e in found() { all.push(e) }
+      all
+    }
+    let _ = pg.box(fn(list : view::View) -> Unit {
+      let _ = list.height(CS_CELL * 5.0).clips(true).rigid()
+      list.show(fn() { cells().length() == 0 }, at_once=true, fn(none : view::View) -> Unit {
+        let _ = none.over(true).center().points(false)
+        let _ = <ui::Text in={none} size={12.0} lines={1} color_by=>{lg::surface_in(none).ink_secondary} text="No matches" />
+      })
+      // (rows of as many cells as its width holds, made only as they are scrolled to: each row known by its first cell)
+      let cols = fn() { match list.laid_size_told() { Some((lw, _)) => (lw / CS_CELL).floor().to_int().max(1); None => 6 } }
+      let rows = fn() -> Array[String] {
+        let all = cells()
+        let n = cols()
+        let out : Array[String] = []
+        let mut i = 0
+        while i < all.length() { out.push(all[i].0); i += n }
+        out
+      }
+      let _ = list.box(fn(vp : view::View) -> Unit {
+        let _ = vp.fill().scrolls_reused(view::Scroll::new(), rows, fn(row : view::View, first : () -> String) -> Unit {
+          let _ = row.row(true).height(CS_CELL).rigid()
+          row.each(fn() -> Array[(String, String, String)] {
+            let all = cells()
+            let n = cols()
+            let out : Array[(String, String, String)] = []
+            let mut at = -1
+            for i, e in all { if e.0 == first() { at = i } }
+            if at >= 0 {
+              let mut i = at
+              while i < all.length() && i < at + n { out.push(all[i]); i += 1 }
+            }
+            out
+          }, fn(e) { e.0 }, fn(slot : view::View, e : signals::Signal[(String, String, String)]) -> Unit {
+            let (_, label, icon) = e.untracked()
+            cell(slot, label, icon)
+          }, at_once=true)
+        }, est=CS_CELL, gap=0.0, slop=ui::touch_slop(), bar=ui::tree_scroll_bar()).fill()
+      })
+    })
+  })
+}
+
+///| How tall the icon picker's card stands: what a menu hung by `cs_hang(up_h=)` is placed by.
+let CS_PICKER_H : Double = 8.0 + 24.0 + 6.0 + 28.0 + 4.0 + CS_CELL * 5.0 + 8.0
+
+///| A Space icon picker hung in `layer` (a modal card, `at`) while `page` is open (and `on` holds): `cs_icon_pages` in it, `close` on
+///| Escape or a press beside it.
+fn cs_icon_picker(layer : view::View, at : signals::Signal[(Double, Double, Bool)], page : signals::Signal[Int], query : ui::Field, picked : () -> String, pick : (String) -> Unit, close : () -> Unit, on~ : () -> Bool = fn() { true }) -> Unit {
+  // (six cells a row, fewer in a narrow sidebar: the card as wide as its whole cells and its 8pt sides)
+  let w = fn() { 16.0 + CS_CELL * ((cs_room(layer, CS_PANEL_W) - 16.0) / CS_CELL).floor().max(4.0) }
+  cs_menu_card(layer, at, query, fn() { page.get() != 0 && on() }, close, w, fn(card : view::View) -> Unit {
+    let _ = card.says(Some(view::said(view::Role::Dialog, label="Space Icon")))
+    cs_icon_pages(card, page, query, picked, pick)
+  })
+}
+
+///| Create a Space's picker under its icon button.
 fn cs_picker(layer : view::View, store : SidebarStore) -> Unit {
   let cs = store.create_space
   let close = fn() { cs.picker.set(0); store.sidebar_new_space_field.focus() }
-  let pick = fn(icon : String) { cs.icon.set(icon); close() }
-  // (six cells a row, fewer in a narrow sidebar: the card as wide as its whole cells and its 8pt sides)
-  let w = fn() { 16.0 + CS_CELL * ((cs_room(layer, CS_PANEL_W) - 16.0) / CS_CELL).floor().max(4.0) }
-  cs_menu_card(layer, cs, fn() { cs.picker.get() != 0 }, close, w, fn(card : view::View) -> Unit {
-    let _ = card.says(Some(view::said(view::Role::Dialog, label="Space Icon")))
-    let _ = card.box(fn(tabs : view::View) -> Unit {
-      let _ = tabs.row(true).rigid().gap(4.0)
-      for page in [(1, "Emoji"), (2, "Icon")] {
-        let _ = cs_button(tabs, fn() { page.1 }, fn(_v) { cs.picker.set(page.0) }, fn(b, hover_t) {
-          let on = fn() { cs.picker.get() == page.0 }
-          let _ = b.height(24.0).padding((10.0, 0.0, 10.0, 0.0)).radius(12.0).center().rigid()
-          .ground(fn() {
-            if on() { lg::surface_in(b).accent } else { lg::alpha(shell_ui::shell_wash_hover(lg::is_dark_in(b)), hover_t()) }
-          })
-          let _ = <ui::Text in={b} size={12.0} weight={600} lines={1} color_by=>{
-            if on() { 0xFFFFFFFFL } else { lg::surface_in(b).ink_secondary }
-          } text={page.1} />
-        })
-      }
-    })
-    let cell = fn(grid : view::View, label : String, icon : String) -> Unit {
-      let _ = cs_button(grid, fn() { label }, fn(_v) { pick(icon) }, fn(b, hover_t) {
-        let _ = b.width(CS_CELL).height(CS_CELL).radius(12.0).center().rigid()
-        .ground(fn() {
-          let d = lg::is_dark_in(b)
-          if cs.icon.get() == icon { shell_ui::shell_wash_strong(d) } else { lg::alpha(shell_ui::shell_wash_hover(d), hover_t()) }
-        })
-        shell_ui::shell_space_icon_mark(b, fn() { icon }, size=18.0, color_by=fn() { lg::surface_in(b).ink })
-      })
-    }
-    card.show(fn() { cs.picker.get() == 1 }, at_once=true, fn(page : view::View) -> Unit {
-      let _ = page.gap(4.0)
-      let _ = page.box(fn(fw : view::View) -> Unit {
-        cs_row_look(fw, strong=true)
-        // (8pt round inside the card's 12pt, 8pt in, as its cells line up under it)
-        let _ = fw.height(28.0).padding((8.0, 0.0, 8.0, 0.0)).radius(8.0)
-        let _ = shell_ui::shell_icon(fw, shell_ui::ICON_SEARCH, size=14.0, color_by=fn() { lg::surface_in(fw).ink_secondary })
-        let _ = ui::field(fw, cs.emoji_query, placeholder="Search", font_size=12.0, max_lines=1, label="Search Emoji",
-          colors_by=fn() { let s = lg::surface_in(fw); (s.ink, s.ink_secondary, s.accent) })
-        cs.emoji_query.set("")
-        cs.emoji_query.focus()
-      })
-      let found = fn() -> Array[(String, String)] {
-        let q = ov_ascii_lower(cs.emoji_query.text().trim())
-        let out : Array[(String, String)] = []
-        for e in CS_EMOJI {
-          if q == "" || e.1.contains(q) { out.push(e) }
-        }
-        out
-      }
-      let _ = page.box(fn(list : view::View) -> Unit {
-        let _ = list.height(CS_CELL * 5.0).clips(true).rigid()
-        let _ = shell_ui::shell_scroll_box(list, fn(grid : view::View) -> Unit {
-          let _ = grid.row(true).wraps(Some(0.0))
-          grid.each(found, fn(e) { e.0 }, fn(slot : view::View, e : signals::Signal[(String, String)]) -> Unit {
-            let (emoji, words) = e.untracked()
-            cell(slot, words.split(" ")[0], emoji)
-          }, at_once=true)
-        })
-      })
-    })
-    card.show(fn() { cs.picker.get() == 2 }, at_once=true, fn(grid : view::View) -> Unit {
-      let _ = grid.row(true).wraps(Some(0.0))
-      for name in shell_ui::SHELL_SPACE_ICONS {
-        cell(grid, name, "icon:" + name)
-      }
-    })
-  })
+  cs_icon_picker(layer, cs.menu_at, cs.picker, cs.emoji_query, fn() { cs.icon.get() }, fn(icon : String) { cs.icon.set(icon); close() }, close)
 }
 
 ///| The Profile menu: every Profile as a row of the shell's menus (arrows move along them), the one picked checked.
 fn cs_profile_menu(layer : view::View, store : SidebarStore) -> Unit {
   let cs = store.create_space
   let close = fn() { cs.profiles_open.set(false); store.sidebar_new_space_field.focus() }
-  cs_menu_card(layer, cs, fn() { cs.profiles_open.get() }, close, fn() { cs_room(layer, 180.0) }, fn(card : view::View) -> Unit {
+  cs_menu_card(layer, cs.menu_at, cs.emoji_query, fn() { cs.profiles_open.get() }, close, fn() { cs_room(layer, 180.0) }, fn(card : view::View) -> Unit {
     let _ = card.gap(1.0).says(Some(view::said(view::Role::Menu, label="Profiles")))
     let arrows = sidebar_button_menu(card)
     for pid in store.profile_ids.untracked() {
@@ -480,22 +575,12 @@ pub fn build_create_space(layer : view::View, store : SidebarStore) -> Unit {
     let _ = form.box(fn(row : view::View) -> Unit {
       cs_row_look(row, strong=true)
       let _ = cs_button(row, fn() { "Space Icon" }, fn(_v) {
-        cs_hang(layer, row, cs, fn() { cs.profiles_open.set(false); cs.picker.set(if cs.picker.get() == 0 { 1 } else { 0 }) })
+        cs_hang(layer, row, cs.menu_at, fn() { cs.profiles_open.set(false); cs.picker.set(if cs.picker.get() == 0 { 1 } else { 0 }) })
       }, fn(b, hover_t) {
         // (a circle 4pt in from the row's 12pt corner: it follows it)
         let _ = b.width(24.0).height(24.0).radius(12.0).center().rigid()
         .ground(fn() { lg::alpha(shell_ui::shell_wash_hover(lg::is_dark_in(b)), hover_t()) })
-        b.pick(fn() { cs.icon.get() == "" }, fn(face : view::View, none : Bool) -> Unit {
-          if none {
-            let _ = face.width(16.0).height(16.0).radius(8.0).center()
-            .edge(fn() { (1.0, shell_ui::shell_frame_ink_tertiary(lg::is_dark_in(face))) })
-            let _ = shell_ui::shell_icon(face, shell_ui::ICON_PLUS, size=10.0, color_by=fn() {
-              shell_ui::shell_frame_ink_secondary(lg::is_dark_in(face))
-            })
-          } else {
-            shell_ui::shell_space_icon_mark(face, fn() { cs.icon.get() }, size=16.0, color_by=fn() { lg::surface_in(face).ink })
-          }
-        }, at_once=true)
+        cs_icon_face(b, fn() { cs.icon.get() }, size=16.0, plus=true)
       })
       let _ = row.box(fn(fw : view::View) -> Unit {
         let _ = fw.grow(1.0).basis(Some(0.0)).min_width(Some(0.0))
@@ -512,7 +597,7 @@ pub fn build_create_space(layer : view::View, store : SidebarStore) -> Unit {
       let _ = <ui::Text in={row} size={13.0} weight={500} lines={1} color_by=>{shell_ui::shell_frame_ink(lg::is_dark_in(row))} text="Profile" />
       let _ = row.box(fn(sp : view::View) -> Unit { let _ = sp.grow(1.0).basis(Some(0.0)) })
       let _ = cs_button(row, fn() { "Profile: " + cs_profile_name(store, cs.profile.get()) }, fn(v) {
-        cs_hang(layer, v, cs, fn() { cs.picker.set(0); cs.profiles_open.set(!cs.profiles_open.get()) })
+        cs_hang(layer, v, cs.menu_at, fn() { cs.picker.set(0); cs.profiles_open.set(!cs.profiles_open.get()) })
       }, fn(b, hover_t) {
         let _ = b.row(true).lines_up(Some(view::Along::Middle)).height(24.0).padding((10.0, 0.0, 8.0, 0.0)).gap(4.0).radius(12.0)
         .shrink(1.0).min_width(Some(0.0))
