@@ -69,7 +69,7 @@ index c5d86ed07676b4a91959662c14c6c4ce0cf7cc82..d949c4931f036ddb579191ecad92b094
      ":contents_container_view",
      ":contents_separator",
 diff --git a/chrome/browser/ui/views/frame/browser_view.cc b/chrome/browser/ui/views/frame/browser_view.cc
-index 12c6d09eab416c302c88c92a849fdfd3ae07145c..aa9503960cc4edbc631b0105cdfbb66ffca97eac 100644
+index 12c6d09eab416c302c88c92a849fdfd3ae07145c..840f081e3c1d0a82c6f32e5656d012604a4a0b18 100644
 --- a/chrome/browser/ui/views/frame/browser_view.cc
 +++ b/chrome/browser/ui/views/frame/browser_view.cc
 @@ -3,6 +3,13 @@
@@ -149,7 +149,46 @@ index 12c6d09eab416c302c88c92a849fdfd3ae07145c..aa9503960cc4edbc631b0105cdfbb66f
    if (!WindowFeatureController::From(browser_)->SupportsWindowFeature(
            WindowFeatureController::WindowFeature::kFeatureTabStrip)) {
      return false;
-@@ -2941,6 +2983,11 @@ void BrowserView::DisableTabStripEditingForTesting() {
+@@ -1401,6 +1443,7 @@ void BrowserView::OnVerticalTabStripModeChanged(
+   }
+ 
+   GetFrameView()->OnTabStripStateChanged();
++  UpdateLoadingAnimations(IsVisible() && !IsMinimized());
+ 
+   UpdateTabSearchBubbleHost();
+   InvalidateLayout();
+@@ -1734,10 +1777,27 @@ void BrowserView::OnBookmarkBarStateChanged(
+   }
+ }
+ 
++namespace {
++
++bool HasNativeTabConsumer(BrowserView* view,
++                          VerticalTabStripRegionView* vertical) {
++  return view->GetSupportsTabStrip() &&
++         (!vertical || view->tab_strip_view() != vertical ||
++          !vertical->ReplacesNativeTabs());
++}
++
++}  // namespace
++
+ void BrowserView::UpdateLoadingAnimations(bool is_visible) {
+-  const bool tabs_need_loading_ui =
+-      browser_->GetTabStripModel()->TabsNeedLoadingUI();
+-  const bool should_animate = is_visible && tabs_need_loading_ui;
++  auto* model = browser_->GetTabStripModel();
++  const bool animate_tabs =
++      is_visible &&
++      HasNativeTabConsumer(this, vertical_tab_strip_region_view_.get()) &&
++      model->TabsNeedLoadingUI();
++  auto* active = is_visible && ShouldShowWindowIcon()
++                     ? model->GetActiveWebContents()
++                     : nullptr;
++  const bool should_animate = animate_tabs || (active && active->IsLoading());
+ 
+   if (should_animate == IsLoadingAnimationRunning()) {
+     return;
+@@ -2941,6 +3001,11 @@ void BrowserView::DisableTabStripEditingForTesting() {
  }
  
  bool BrowserView::IsToolbarVisible() const {
@@ -161,7 +200,7 @@ index 12c6d09eab416c302c88c92a849fdfd3ae07145c..aa9503960cc4edbc631b0105cdfbb66f
  #if BUILDFLAG(IS_MAC)
    // Immersive full screen makes it possible to display the toolbar when
    // kShowFullscreenToolbar is not set.
-@@ -3141,6 +3188,73 @@ content::KeyboardEventProcessingResult BrowserView::PreHandleKeyboardEvent(
+@@ -3141,6 +3206,73 @@ content::KeyboardEventProcessingResult BrowserView::PreHandleKeyboardEvent(
    }
  #endif  // BUILDFLAG(IS_CHROMEOS)
  
@@ -235,7 +274,17 @@ index 12c6d09eab416c302c88c92a849fdfd3ae07145c..aa9503960cc4edbc631b0105cdfbb66f
    content::KeyboardEventProcessingResult result =
        browser_widget_->PreHandleKeyboardEvent(event);
    if (result != content::KeyboardEventProcessingResult::NOT_HANDLED) {
-@@ -3531,17 +3645,17 @@ bool BrowserView::GetAcceleratorForCommandId(
+@@ -3452,6 +3584,9 @@ void BrowserView::OnTabStripModelChanged(
+   // can change its preferred size. Re-lay-out the toolbar to reflect the
+   // possible change.
+   if (selection.active_tab_changed()) {
++    if (ShouldShowWindowIcon()) {
++      UpdateLoadingAnimations(IsVisible() && !IsMinimized());
++    }
+     toolbar_->InvalidateLayout();
+ 
+     // Update the accessible URL when the selected tab changes. This ensures
+@@ -3531,17 +3666,17 @@ bool BrowserView::GetAcceleratorForCommandId(
  // BrowserView, views::WidgetDelegate implementation:
  
  bool BrowserView::CanResize() const {
@@ -256,7 +305,7 @@ index 12c6d09eab416c302c88c92a849fdfd3ae07145c..aa9503960cc4edbc631b0105cdfbb66f
           GetWebApiWindowResizable().value_or(true);
  }
  
-@@ -4456,6 +4570,26 @@ bool BrowserView::ShouldDescendIntoChildForEventHandling(
+@@ -4456,6 +4591,26 @@ bool BrowserView::ShouldDescendIntoChildForEventHandling(
      }
    }
  
@@ -283,7 +332,7 @@ index 12c6d09eab416c302c88c92a849fdfd3ae07145c..aa9503960cc4edbc631b0105cdfbb66f
    return true;
  }
  
-@@ -4704,6 +4838,19 @@ int BrowserView::NonClientHitTest(const gfx::Point& point) {
+@@ -4704,6 +4859,19 @@ int BrowserView::NonClientHitTest(const gfx::Point& point) {
      }
    }
  
@@ -303,7 +352,7 @@ index 12c6d09eab416c302c88c92a849fdfd3ae07145c..aa9503960cc4edbc631b0105cdfbb66f
    // If the point's y coordinate is below the top of the topmost view and
    // otherwise within the bounds of this view, the point is considered to be
    // within the client area.
-@@ -4801,6 +4948,47 @@ void BrowserView::Layout(PassKey) {
+@@ -4801,6 +4969,47 @@ void BrowserView::Layout(PassKey) {
    }
  
    LayoutSuperclass<views::View>(this);
@@ -351,7 +400,7 @@ index 12c6d09eab416c302c88c92a849fdfd3ae07145c..aa9503960cc4edbc631b0105cdfbb66f
  
    // TODO(jamescook): Why was this in the middle of layout code?
    toolbar_->location_bar()->UpdateFocusBehavior(IsToolbarVisible());
-@@ -5019,9 +5207,42 @@ void BrowserView::AddedToWidget() {
+@@ -5019,9 +5228,42 @@ void BrowserView::AddedToWidget() {
    layout_views.top_container_separator = top_container_separator_;
    // LINT.ThenChange(//chrome/browser/ui/views/frame/layout/browser_view_layout.h:BrowserViewLayoutViews)
  
@@ -396,7 +445,7 @@ index 12c6d09eab416c302c88c92a849fdfd3ae07145c..aa9503960cc4edbc631b0105cdfbb66f
  
    EnsureFocusOrder();
  
-@@ -5163,6 +5384,32 @@ bool BrowserView::AcceleratorPressed(const ui::Accelerator& accelerator) {
+@@ -5163,6 +5405,32 @@ bool BrowserView::AcceleratorPressed(const ui::Accelerator& accelerator) {
    }
  #endif
  
@@ -429,7 +478,16 @@ index 12c6d09eab416c302c88c92a849fdfd3ae07145c..aa9503960cc4edbc631b0105cdfbb66f
    int command_id;
    // Though AcceleratorManager should not send unknown |accelerator| to us, it's
    // still possible the command cannot be executed now.
-@@ -5692,6 +5939,46 @@ void BrowserView::LoadAccelerators() {
+@@ -5217,7 +5485,7 @@ void BrowserView::LoadingAnimationCallback(base::TimeTicks timestamp) {
+     return;
+   }
+ 
+-  if (GetSupportsTabStrip()) {
++  if (HasNativeTabConsumer(this, vertical_tab_strip_region_view_.get())) {
+     // Loading animations are shown in the tab for tabbed windows. Update them
+     // even if the tabstrip isn't currently visible so they're in the right
+     // state when it returns.
+@@ -5692,6 +5960,46 @@ void BrowserView::LoadAccelerators() {
          accelerator, ui::AcceleratorManager::kNormalPriority, this);
    }
  
@@ -2407,7 +2465,7 @@ index fce93f3a13464e03f9848107e92dd27ed1609b3d..52d1a28963c087f9188631e4a817ed2a
  
  MultiContentsViewDropTargetController&
 diff --git a/chrome/browser/ui/views/frame/vertical_tab_strip_region_view.cc b/chrome/browser/ui/views/frame/vertical_tab_strip_region_view.cc
-index 26693c7a06986cd45fac06a51a15de1d3d23ee4c..9bad48e6afb91a9afa043730997da3b0ad9e3e95 100644
+index 26693c7a06986cd45fac06a51a15de1d3d23ee4c..0d712098702f81932fb81f563a77374ce518af03 100644
 --- a/chrome/browser/ui/views/frame/vertical_tab_strip_region_view.cc
 +++ b/chrome/browser/ui/views/frame/vertical_tab_strip_region_view.cc
 @@ -39,16 +39,24 @@
@@ -3125,21 +3183,30 @@ index 26693c7a06986cd45fac06a51a15de1d3d23ee4c..9bad48e6afb91a9afa043730997da3b0
    BaseTabStripRegionView::RemovedFromWidget();
  }
  
-@@ -581,57 +1122,182 @@ views::ProposedLayout VerticalTabStripRegionView::CalculateProposedLayout(
+@@ -576,62 +1117,191 @@ views::ProposedLayout VerticalTabStripRegionView::CalculateProposedLayout(
+         {.child_view = organizer_panel_view_.get(),
+          .visible = organizer_panel_show_percent_ > 0.0,
+          .bounds = organizer_bounds});
+   }
+ 
    return layout;
  }
  
++bool VerticalTabStripRegionView::ReplacesNativeTabs() const {
++  return zan::IsMemberBrowser(browser_view()->browser()) ||
++         GetViewByID(zan::kZanShellViewId);
++}
++
  void VerticalTabStripRegionView::Layout(PassKey) {
    LayoutSuperclass<BaseTabStripRegionView>(this);
  
    // Manually position the resize area as it overlaps views handled by the flex
    // layout.
 -  resize_area_->SetBoundsRect(gfx::Rect(bounds().right() - resize_area_width_,
-+  const bool member = zan::IsMemberBrowser(browser_view()->browser());
-+  if (member || GetViewByID(zan::kZanShellViewId)) {
++  if (ReplacesNativeTabs()) {
 +    top_button_container_->SetVisible(false);
 +    content_area_view_->SetVisible(false);
-+    if (member) {
++    if (zan::IsMemberBrowser(browser_view()->browser())) {
 +      resize_area_->SetVisible(false);
 +      return;
 +    }
@@ -3315,7 +3382,7 @@ index 26693c7a06986cd45fac06a51a15de1d3d23ee4c..9bad48e6afb91a9afa043730997da3b0
        resize_amount =
            base::i18n::IsRTL() ? kKeyboardResizeWidth : -kKeyboardResizeWidth;
      } else if (event.key_code() == ui::VKEY_RIGHT) {
-@@ -736,16 +1402,22 @@ bool VerticalTabStripRegionView::ShouldTrapFocusForOrganizerPanel() const {
+@@ -736,16 +1406,22 @@ bool VerticalTabStripRegionView::ShouldTrapFocusForOrganizerPanel() const {
      return false;
    }
    auto* const controller =
@@ -3338,7 +3405,7 @@ index 26693c7a06986cd45fac06a51a15de1d3d23ee4c..9bad48e6afb91a9afa043730997da3b0
    if (IsMouseHovered()) {
      mouse_exit_timer_.Start(
          FROM_HERE, kMouseExitDebounceTimer,
-@@ -844,16 +1516,40 @@ gfx::Point VerticalTabStripRegionView::GetLinkDropArrowPosition(
+@@ -844,16 +1520,40 @@ gfx::Point VerticalTabStripRegionView::GetLinkDropArrowPosition(
      target_x += GetBoundsInScreen().width();
    }
  
@@ -3379,7 +3446,7 @@ index 26693c7a06986cd45fac06a51a15de1d3d23ee4c..9bad48e6afb91a9afa043730997da3b0
    }
    bool previously_collapsed = target_collapse_state_.collapsed;
    const int proposed_width = starting_width_on_resize_.value() + resize_amount;
-@@ -926,16 +1622,19 @@ bool VerticalTabStripRegionView::IsCollapsing() {
+@@ -926,16 +1626,19 @@ bool VerticalTabStripRegionView::IsCollapsing() {
  void VerticalTabStripRegionView::RequestCollapse(bool collapse) {
    target_collapse_state_.collapsed = collapse;
    if (collapse) {
@@ -3399,7 +3466,7 @@ index 26693c7a06986cd45fac06a51a15de1d3d23ee4c..9bad48e6afb91a9afa043730997da3b0
    if (!tab_strip_view()) {
      return;
    }
-@@ -1081,16 +1780,27 @@ gfx::Rect VerticalTabStripRegionView::GetTabStripDraggableBounds() const {
+@@ -1081,16 +1784,27 @@ gfx::Rect VerticalTabStripRegionView::GetTabStripDraggableBounds() const {
        bottom_button_container_->GetMinimumSize().height() -
        GetLayoutConstant(
            LayoutConstant::kVerticalTabStripUncollapsedVerticalPadding) -
@@ -3427,7 +3494,7 @@ index 26693c7a06986cd45fac06a51a15de1d3d23ee4c..9bad48e6afb91a9afa043730997da3b0
    const bool collapsed = state_controller_->GetCollapseState() !=
                           tabs::VerticalTabStripCollapseState::kExpanded;
    return !collapsed || !state_controller_->IsExpandOnHoverEnabled() ||
-@@ -1117,17 +1827,17 @@ void VerticalTabStripRegionView::HandlePaintAsActiveChanged() {
+@@ -1117,17 +1831,17 @@ void VerticalTabStripRegionView::HandlePaintAsActiveChanged() {
    UpdateExpandOnHoverState(/*hovered=*/std::nullopt);
  }
  
@@ -3446,7 +3513,7 @@ index 26693c7a06986cd45fac06a51a15de1d3d23ee4c..9bad48e6afb91a9afa043730997da3b0
    if (suppress_expand_on_hover_ && !IsCollapseButtonHovered()) {
      suppress_expand_on_hover_ = false;
    }
-@@ -1136,17 +1846,18 @@ void VerticalTabStripRegionView::UpdateExpandOnHoverState(
+@@ -1136,17 +1850,18 @@ void VerticalTabStripRegionView::UpdateExpandOnHoverState(
    if (force_collapse_lock_count_ > 0) {
      if (is_expanded_on_hover_) {
        AnimateExpandOnHover(/*expand=*/false);
@@ -3466,7 +3533,7 @@ index 26693c7a06986cd45fac06a51a15de1d3d23ee4c..9bad48e6afb91a9afa043730997da3b0
    if (keep_expanded_lock_count_ > 0) {
      if (!is_expanded_on_hover_) {
        AnimateExpandOnHover(/*expand=*/true);
-@@ -1270,16 +1981,23 @@ void VerticalTabStripRegionView::ResetExpandOnHoverTimers() {
+@@ -1270,16 +1985,23 @@ void VerticalTabStripRegionView::ResetExpandOnHoverTimers() {
    time_at_expand_on_hover_timer_start_ = std::nullopt;
    point_at_expand_on_hover_timer_start_ = std::nullopt;
    expand_on_hover_heuristic_samples_ = 0;
@@ -3491,13 +3558,14 @@ index 26693c7a06986cd45fac06a51a15de1d3d23ee4c..9bad48e6afb91a9afa043730997da3b0
      if (expand_on_hover_start_time_.has_value()) {
        base::UmaHistogramLongTimes(
 diff --git a/chrome/browser/ui/views/frame/vertical_tab_strip_region_view.h b/chrome/browser/ui/views/frame/vertical_tab_strip_region_view.h
-index b59c97547753d133e0392b613034b009ebadcab1..5790f3c02b709e250c42c5453900476425324358 100644
+index b59c97547753d133e0392b613034b009ebadcab1..8cd3109a9c9a670a0d29935f9ae2efdbeed7c45e 100644
 --- a/chrome/browser/ui/views/frame/vertical_tab_strip_region_view.h
 +++ b/chrome/browser/ui/views/frame/vertical_tab_strip_region_view.h
-@@ -143,10 +143,17 @@ class VerticalTabStripRegionView final
+@@ -143,10 +143,18 @@ class VerticalTabStripRegionView final
    }
  
    bool is_expanded_on_hover() const { return is_expanded_on_hover_; }
++  bool ReplacesNativeTabs() const;
 +  void LayoutZanSidebar(int allocated_width);
    ShadowFrameView* shadow_frame() { return shadow_frame_; }
 -  int uncollapsed_width() const {
