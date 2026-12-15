@@ -3,8 +3,11 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstddef>
+#include <cstdint>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 namespace zan {
@@ -70,10 +73,30 @@ struct WebViewDragRect {
   }
 };
 
+// Eligibility refers to the visible host and its *current* profile. Never
+// switch a destination to an inactive profile merely because it has one.
+struct TearInWindowState {
+  bool self = false;
+  bool normal = false;
+  bool member = false;
+  bool closing = false;
+  bool visible = false;
+  // Even between two OTR windows, a pointer hover must not expose a
+  // private window's active title on another window's drag card.
+  bool off_the_record = false;
+  bool same_profile = false;
+};
+
+inline bool CanTearInto(const TearInWindowState& w) {
+  return !w.self && w.normal && !w.member && !w.closing && w.visible &&
+         !w.off_the_record && w.same_profile;
+}
+
 struct WebViewDragOtherWindow {
   std::string window_id;
   std::string title;
   WebViewDragRect bounds_screen;
+  WebViewDragRect sidebar_screen = {};
 };
 
 struct WebViewDragZoneInput {
@@ -86,6 +109,7 @@ struct WebViewDragZoneInput {
   // The dragged tab is already the active one: the middle has nothing to do.
   bool source_is_active = false;
   bool can_detach_to_new_window = false;
+  bool occluded_by_other_local_window = false;
   std::vector<WebViewDragOtherWindow> other_windows;
   double edge_hysteresis_dip = kWebViewSplitEdgeHysteresisDip;
   double tear_off_margin_dip = kTabTearOffMarginDip;
@@ -99,9 +123,22 @@ struct WebViewDragZoneResult {
 
 inline WebViewDragZoneResult PlanWebViewDragZone(const WebViewDragZoneInput& in) {
   WebViewDragZoneResult out;
-  if (!std::isfinite(in.cursor_screen.x) || !std::isfinite(in.cursor_screen.y)) {
+  if (in.occluded_by_other_local_window || !std::isfinite(in.cursor_screen.x) ||
+      !std::isfinite(in.cursor_screen.y)) {
     out.zone = WebViewDragZone::kCancel;
     return out;
+  }
+  // Native hit testing supplies unobscured candidates front to back. A
+  // foreground destination can overlap the source (including its sidebar).
+  for (const auto& win : in.other_windows) {
+    if (!win.window_id.empty() &&
+        (win.bounds_screen.Contains(in.cursor_screen) ||
+         win.sidebar_screen.Contains(in.cursor_screen))) {
+      out.zone = WebViewDragZone::kOtherWindow;
+      out.target_window_id = win.window_id;
+      out.target_window_title = win.title;
+      return out;
+    }
   }
   if (in.sidebar_screen.Contains(in.cursor_screen)) {
     out.zone = WebViewDragZone::kSidebar;
@@ -139,14 +176,6 @@ inline WebViewDragZoneResult PlanWebViewDragZone(const WebViewDragZoneInput& in)
   if (in.browser_client_screen.Contains(in.cursor_screen)) {
     out.zone = WebViewDragZone::kCancel;
     return out;
-  }
-  for (const auto& win : in.other_windows) {
-    if (!win.window_id.empty() && win.bounds_screen.Contains(in.cursor_screen)) {
-      out.zone = WebViewDragZone::kOtherWindow;
-      out.target_window_id = win.window_id;
-      out.target_window_title = win.title;
-      return out;
-    }
   }
   if (in.can_detach_to_new_window &&
       in.browser_client_screen.IsOutsideByAtLeast(
@@ -210,6 +239,48 @@ inline constexpr double kDragCardPortraitW = 135.0;
 inline constexpr double kDragCardPortraitH = 175.0;
 inline constexpr double kDragCardLandscapeW = 210.0;
 inline constexpr double kDragCardLandscapeH = 140.0;
+
+inline constexpr int kDragThumbnailWidth = 420;
+inline constexpr int kDragThumbnailHeight = 280;
+inline constexpr size_t kMaxDragThumbnailUrlBytes = 64 * 1024;
+inline constexpr std::string_view kDragThumbnailPrefix = "data:image/jpeg;base64,";
+
+struct DragThumbnail {
+  std::string data_url;
+  int width = 0;
+  int height = 0;
+
+  bool operator==(const DragThumbnail&) const = default;
+};
+
+// Keep the page aspect ratio. A hidden view can have a surface but no
+// usable bounds, in which case request the full box.
+inline std::pair<int, int> PlanDragThumbnailSize(int width, int height) {
+  if (width <= 0 || height <= 0) {
+    return {kDragThumbnailWidth, kDragThumbnailHeight};
+  }
+  const double scale = std::min(static_cast<double>(kDragThumbnailWidth) / width,
+                                static_cast<double>(kDragThumbnailHeight) / height);
+  return {std::max(1, static_cast<int>(std::lround(width * scale))),
+          std::max(1, static_cast<int>(std::lround(height * scale)))};
+}
+
+// Viz clips the selection to the available frame, including on fractional DPI.
+inline bool ValidDragThumbnailSize(int width, int height) {
+  return width > 0 && height > 0 && width <= kDragThumbnailWidth &&
+         height <= kDragThumbnailHeight;
+}
+
+// Reserve room for the prefix and padded base64 before allocating the URL.
+inline bool DragThumbnailFits(size_t jpeg_bytes) {
+  return jpeg_bytes > 0 &&
+         jpeg_bytes <= (kMaxDragThumbnailUrlBytes - kDragThumbnailPrefix.size()) / 4 * 3;
+}
+
+inline bool IsCurrentDragThumbnail(bool active, uint64_t current_seq,
+                                   int current_tab, uint64_t seq, int tab) {
+  return active && current_seq == seq && tab > 0 && current_tab == tab;
+}
 
 inline bool DragCardIsLandscape(WebViewDragZone zone) {
   return zone == WebViewDragZone::kDetachNewWindow ||

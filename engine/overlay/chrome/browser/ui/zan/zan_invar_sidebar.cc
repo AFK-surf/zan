@@ -9,6 +9,7 @@
 #include <set>
 #include <utility>
 
+#include "base/base64.h"
 #include "base/compiler_specific.h"
 #include "base/containers/span.h"
 #include "base/functional/bind.h"
@@ -19,6 +20,7 @@
 #include "base/strings/string_number_conversions.h"
 #include "base/strings/string_util.h"
 #include "base/strings/utf_string_conversions.h"
+#include "base/task/bind_post_task.h"
 #include "base/task/sequenced_task_runner.h"
 #include "base/task/thread_pool.h"
 #include "base/time/time.h"
@@ -93,13 +95,16 @@
 #include "components/split_tabs/split_tab_id.h"
 #include "components/split_tabs/split_tab_visual_data.h"
 #include "components/tabs/public/tab_interface.h"
+#include "components/viz/common/frame_sinks/copy_output_result.h"
 #include "components/zoom/zoom_controller.h"
 #include "components/zoom/zoom_observer.h"
 #include "content/public/browser/navigation_controller.h"
+#include "content/public/browser/render_widget_host_view.h"
 #include "content/public/browser/web_contents.h"
 #include "content/public/browser/web_contents_observer.h"
 #include "third_party/blink/public/common/page/page_zoom.h"
 #include "third_party/metrics_proto/omnibox_event.pb.h"
+#include "third_party/skia/include/core/SkBitmap.h"
 #include "third_party/skia/include/core/SkColor.h"
 #include "third_party/skia/include/core/SkRect.h"
 #include "third_party/skia/include/core/SkRegion.h"
@@ -110,6 +115,7 @@
 #include "ui/color/color_provider.h"
 #include "ui/display/display.h"
 #include "ui/display/screen.h"
+#include "ui/gfx/codec/jpeg_codec.h"
 #include "ui/gfx/geometry/size.h"
 #include "ui/views/controls/native/native_view_host.h"
 #include "ui/views/widget/widget.h"
@@ -5746,6 +5752,7 @@ base::DictValue ZanInvarSidebar::BuildSnapshot() const {
   // (batchTabs ops `space` and `split`)
   caps.Set("tabBatchV2", true);
   caps.Set("tabTearOffV1", true);
+  caps.Set("tabTearOffV2", true);
   caps.Set("webviewSplitDragV1", true);
   snap.Set("hostCaps", std::move(caps));
   snap.Set("windowId", window_id_);
@@ -6703,8 +6710,16 @@ bool ZanInvarSidebar::ToggleSplitAtIndex(TabStripModel* model, int target_idx) {
 }
 
 namespace {
-BrowserWindowInterface* FindBrowserForProfileOnHost(BrowserWindowInterface* host,
-                                                    Profile* profile);
+DragThumbnail EncodeDragThumbnail(const SkBitmap& bitmap) {
+  const auto jpeg = gfx::JPEGCodec::Encode(bitmap, 75);
+  if (!jpeg || !DragThumbnailFits(jpeg->size())) {
+    return {};
+  }
+  std::string url(kDragThumbnailPrefix);
+  base::Base64EncodeAppend(*jpeg, &url);
+  return {std::move(url), bitmap.width(), bitmap.height()};
+}
+
 bool IsBrowserClosing(BrowserWindowInterface* b);
 std::vector<zan::TabTearOffStripTab> BuildStripTabsForTearOff(TabStripModel* model);
 
@@ -6751,21 +6766,93 @@ void ZanInvarSidebar::ApplyPostedSplitDropTargetUpdate(
   zan::UpdateMultiContentsDropTarget(target, std::nullopt, suppress_animation);
 }
 
+bool ZanInvarSidebar::IsCurrentDragSource(uint64_t seq, int tab_id) const {
+  const auto& drag = active_drag_state_;
+  const auto& contents = drag.source;
+  if (!IsCurrentDragThumbnail(drag.active, drag.drag_session_seq, drag.tab_id,
+                              seq, tab_id) ||
+      !contents || contents->IsBeingDestroyed()) {
+    return false;
+  }
+  BrowserWindowInterface* browser = GetActiveBrowser();
+  TabStripModel* model = browser ? browser->GetTabStripModel() : nullptr;
+  const auto index = model ? FindTabIndexById(model, tab_id) : std::nullopt;
+  return index && model->GetWebContentsAt(*index) == contents.get() &&
+         !IsEmptyPlaceholderTab(contents.get()) && !IsTabDiscarded(contents.get());
+}
+
+void ZanInvarSidebar::CaptureDragThumbnail(content::WebContents* contents) {
+  if (!contents || contents->IsBeingDestroyed() ||
+      IsEmptyPlaceholderTab(contents) || IsTabDiscarded(contents)) {
+    return;
+  }
+  auto* view = contents->GetRenderWidgetHostView();
+  if (!view || !view->IsSurfaceAvailableForCopy()) {
+    return;
+  }
+
+  // CopyFromSurface may call back synchronously or on another sequence.
+  // Check the source on the UI sequence before queuing any encoding work.
+  auto copied = base::BindOnce(
+      [](base::WeakPtr<ZanInvarSidebar> self, uint64_t seq, int tab_id,
+         const content::CopyFromSurfaceResult& result) {
+        if (!self || !self->IsCurrentDragSource(seq, tab_id) ||
+            !result.has_value()) {
+          return;
+        }
+        const SkBitmap& bitmap = result->bitmap;
+        if (bitmap.drawsNothing() ||
+            !ValidDragThumbnailSize(bitmap.width(), bitmap.height())) {
+          return;
+        }
+        SkBitmap copy = bitmap;
+        copy.setImmutable();
+        base::ThreadPool::PostTaskAndReplyWithResult(
+            FROM_HERE, {base::TaskPriority::USER_VISIBLE,
+                        base::TaskShutdownBehavior::CONTINUE_ON_SHUTDOWN},
+            base::BindOnce(&EncodeDragThumbnail, std::move(copy)),
+            base::BindOnce(&ZanInvarSidebar::OnDragThumbnailEncoded, self, seq,
+                           tab_id));
+      },
+      weak_factory_.GetWeakPtr(), active_drag_state_.drag_session_seq,
+      active_drag_state_.tab_id);
+  const gfx::Rect bounds = view->GetViewBounds();
+  const auto [width, height] =
+      PlanDragThumbnailSize(bounds.width(), bounds.height());
+  view->CopyFromSurface(
+      gfx::Rect(), gfx::Size(width, height),
+      base::Milliseconds(500),
+      base::BindPostTaskToCurrentDefault(std::move(copied)));
+}
+
+void ZanInvarSidebar::OnDragThumbnailEncoded(
+    uint64_t seq,
+    int tab_id,
+    DragThumbnail thumbnail) {
+  if (thumbnail.data_url.empty() || !IsCurrentDragSource(seq, tab_id)) {
+    return;
+  }
+  active_drag_state_.thumbnail = std::move(thumbnail);
+  // The pointer may have stopped, or moved back over the sidebar meanwhile.
+  if (active_drag_state_.cursor) {
+    ApplyPostedDragCard(++drag_card_post_seq_);
+  }
+}
+
 void ZanInvarSidebar::PostDragCard(std::optional<gfx::Point> cursor,
                                    base::DictValue card) {
-  const uint64_t post_seq = ++drag_card_post_seq_;
+  active_drag_state_.cursor = cursor;
+  active_drag_state_.card = std::move(card);
   base::SequencedTaskRunner::GetCurrentDefault()->PostTask(
       FROM_HERE,
       base::BindOnce(&ZanInvarSidebar::ApplyPostedDragCard,
-                     weak_factory_.GetWeakPtr(), post_seq, cursor,
-                     std::move(card)));
+                     weak_factory_.GetWeakPtr(), ++drag_card_post_seq_));
 }
 
-void ZanInvarSidebar::ApplyPostedDragCard(uint64_t post_seq,
-                                          std::optional<gfx::Point> cursor,
-                                          base::DictValue card) {
+void ZanInvarSidebar::ApplyPostedDragCard(uint64_t post_seq) {
   if (post_seq != drag_card_post_seq_) return;
-  if (!cursor || !active_drag_state_.active) {
+  auto& drag = active_drag_state_;
+  if (!drag.cursor || !drag.active) {
     if (drag_card_) drag_card_->End();
     return;
   }
@@ -6774,7 +6861,7 @@ void ZanInvarSidebar::ApplyPostedDragCard(uint64_t post_seq,
     if (!w || !ZanDragCardWidget::IsAvailable()) return;
     drag_card_ = std::make_unique<ZanDragCardWidget>(w->GetTopLevelWidget());
   }
-  drag_card_->Show(*cursor, std::move(card));
+  drag_card_->Show(*drag.cursor, drag.card, drag.thumbnail);
 }
 
 void ZanInvarSidebar::CancelActiveTabDrag(bool immediate, bool async_hide) {
@@ -6783,6 +6870,8 @@ void ZanInvarSidebar::CancelActiveTabDrag(bool immediate, bool async_hide) {
       active_drag_state_.drop_target_browser
           ? active_drag_state_.drop_target_browser
           : GetActiveBrowser();
+  active_drag_state_.thumbnail = {};
+  active_drag_state_.source = {};
   active_drag_state_.active = false;
   active_drag_state_.tab_id = -1;
   active_drag_state_.last_zone = zan::WebViewDragZone::kSidebar;
@@ -6802,48 +6891,86 @@ void ZanInvarSidebar::CancelActiveTabDrag(bool immediate, bool async_hide) {
   }
 }
 
-std::vector<zan::WebViewDragOtherWindow>
-ZanInvarSidebar::CollectOtherWindowsForDrag() const {
-  std::vector<zan::WebViewDragOtherWindow> out;
-  BrowserWindowInterface* active_browser = GetActiveBrowser();
-  Profile* src_profile = active_browser ? active_browser->GetProfile() : nullptr;
-  auto* collection = GlobalBrowserCollection::GetInstance();
-  if (!src_profile || !collection) return out;
-  const auto& live_sidebars = LiveSidebarsByHost();
-  collection->ForEach(
-      [&](BrowserWindowInterface* b) {
-        if (!b || b == browser_ || b->GetType() != BrowserWindowInterface::TYPE_NORMAL ||
-            IsMemberBrowser(b)) {
-          return true;
-        }
-        auto sit = live_sidebars.find(b);
-        if (sit == live_sidebars.end() || !sit->second || sit->second == this) return true;
-        BrowserWindowInterface* pb = FindBrowserForProfileOnHost(b, src_profile);
-        if (!pb || IsBrowserClosing(b) || IsBrowserClosing(pb)) return true;
-        BrowserView* bv = BrowserView::GetBrowserViewForBrowser(b);
-        views::Widget* w = bv ? bv->GetWidget() : nullptr;
-        if (!w || w->IsClosed() || !w->IsVisible() || w->IsMinimized()) return true;
-        const gfx::Rect bounds = w->GetWindowBoundsInScreen();
-        if (bounds.IsEmpty()) return true;
-        std::string title;
-        if (TabStripModel* m = pb->GetTabStripModel()) {
-          if (content::WebContents* awc = m->GetActiveWebContents();
-              awc && !IsEmptyPlaceholderTab(awc)) {
-            title = base::UTF16ToUTF8(awc->GetTitle());
-          }
-          for (int i = 0; title.empty() && i < m->count(); ++i) {
-            if (content::WebContents* wc = m->GetWebContentsAt(i);
-                wc && !IsEmptyPlaceholderTab(wc)) {
-              title = base::UTF16ToUTF8(wc->GetTitle());
-            }
-          }
-        }
-        out.push_back({sit->second->window_id(), zan::NormalizeOtherWindowTitle(title),
-                       ToWebViewDragRect(bounds)});
-        return true;
-      },
-      BrowserCollection::Order::kActivation);
-  return out;
+void ZanInvarSidebar::CollectOtherWindowsForDrag(
+    const gfx::Point& cursor,
+    WebViewDragZoneInput& input) const {
+  auto* screen = display::Screen::Get();
+  if (!screen) return;
+
+  // Activation order is not stacking order. Ask the same native window
+  // finder used by Chromium tab dragging, excluding only our follow card.
+  std::set<gfx::NativeWindow> ignore;
+  if (drag_card_) {
+    if (auto popup = drag_card_->GetNativeWindow()) ignore.insert(popup);
+  }
+  const auto top = screen->GetLocalProcessWindowAtPoint(cursor, ignore);
+  if (!top) return;
+  BrowserWindowInterface* hit =
+      GlobalBrowserCollection::GetInstance()->FindBrowserWithWindow(top);
+  BrowserWindowInterface* source = GetActiveBrowser();
+  if (hit && (hit == browser_ || hit == source)) return;
+
+  // An unknown local popup, DevTools, or an ineligible destination blocks
+  // both a drop through to our page and a tear-off onto the desktop.
+  input.occluded_by_other_local_window = true;
+  if (!hit) return;
+  ZanInvarSidebar* dest = FindSidebarForBrowser(hit);
+  if (!dest) return;
+  if (dest == this) {
+    input.occluded_by_other_local_window = false;
+    return;
+  }
+
+  // Route D: on macOS the web page can be a child NSWindow belonging to
+  // the visible member. Use the host for geometry and the active profile
+  // for eligibility. A hidden or stale member is never a destination.
+  BrowserWindowInterface* host = dest->browser_;
+  BrowserWindowInterface* target = dest->GetActiveBrowser();
+  if (!host || !target || (hit != host && hit != target) ||
+      !source || !source->GetProfile() || !target->GetProfile() ||
+      !host->GetProfile() || !host->GetWindow()) {
+    return;
+  }
+  BrowserView* bv = BrowserView::GetBrowserViewForBrowser(host);
+  views::Widget* widget = bv ? bv->GetWidget() : nullptr;
+  if (!CanTearInto({
+          .self = host == browser_ || target == source,
+          .normal = host->GetType() == BrowserWindowInterface::TYPE_NORMAL,
+          .member = IsMemberBrowser(host),
+          .closing = IsBrowserClosing(host) || IsBrowserClosing(target),
+          .visible = widget && !widget->IsClosed() && widget->IsVisible() &&
+                     !widget->IsMinimized(),
+          .off_the_record = host->GetProfile()->IsOffTheRecord() ||
+                            target->GetProfile()->IsOffTheRecord(),
+          .same_profile = source->GetProfile() == target->GetProfile(),
+      })) {
+    return;
+  }
+  TabStripModel* model = target->GetTabStripModel();
+  if (!model) return;
+  std::string title;
+  if (auto* wc = model->GetActiveWebContents();
+      wc && !IsEmptyPlaceholderTab(wc)) {
+    title = base::UTF16ToUTF8(wc->GetTitle());
+  }
+  for (int i = 0; title.empty() && i < model->count(); ++i) {
+    if (auto* wc = model->GetWebContentsAt(i); wc && !IsEmptyPlaceholderTab(wc)) {
+      title = base::UTF16ToUTF8(wc->GetTitle());
+    }
+  }
+  const gfx::Rect sidebar = dest->host_view_ && dest->host_view_->IsDrawn()
+                                ? dest->host_view_->GetBoundsInScreen()
+                                : gfx::Rect();
+  const WebViewDragRect bounds = ToWebViewDragRect(host->GetWindow()->GetBounds());
+  const WebViewDragRect sidebar_bounds = ToWebViewDragRect(sidebar);
+  if (dest->window_id().empty() ||
+      (!bounds.Contains(input.cursor_screen) &&
+       !sidebar_bounds.Contains(input.cursor_screen))) {
+    return;
+  }
+  input.other_windows.push_back(
+      {dest->window_id(), NormalizeOtherWindowTitle(title), bounds, sidebar_bounds});
+  input.occluded_by_other_local_window = false;
 }
 
 void ZanInvarSidebar::HandleTabDragUpdate(TabStripModel* model,
@@ -6872,11 +6999,15 @@ void ZanInvarSidebar::HandleTabDragUpdate(TabStripModel* model,
   }
   const int tab_id = *tab_id_opt;
 
-  zan::WebViewDragPoint cursor_screen;
-  if (display::Screen* screen = display::Screen::Get()) {
-    const gfx::Point pt = screen->GetCursorScreenPoint();
-    cursor_screen = {static_cast<double>(pt.x()), static_cast<double>(pt.y())};
+  auto* screen = display::Screen::Get();
+  if (!screen) {
+    CancelActiveTabDrag(/*immediate=*/true, /*async_hide=*/true);
+    Reply(reply_surface_id, req_id, false, base::Value("no_screen"));
+    return;
   }
+  const gfx::Point cursor = screen->GetCursorScreenPoint();
+  const zan::WebViewDragPoint cursor_screen{static_cast<double>(cursor.x()),
+                                            static_cast<double>(cursor.y())};
 
   BrowserView* host_bv = browser_ ? BrowserView::GetBrowserViewForBrowser(browser_) : nullptr;
   views::Widget* host_w = host_view_ ? host_view_->GetWidget() : nullptr;
@@ -6933,7 +7064,7 @@ void ZanInvarSidebar::HandleTabDragUpdate(TabStripModel* model,
   zone_in.can_split_with_active = can_split;
   zone_in.source_is_active = tab_id == active_tab_id;
   zone_in.can_detach_to_new_window = can_detach;
-  zone_in.other_windows = CollectOtherWindowsForDrag();
+  CollectOtherWindowsForDrag(cursor, zone_in);
   const zan::WebViewDragZoneResult zone_res = zan::PlanWebViewDragZone(zone_in);
   const std::string zone_str(zan::WebViewDragZoneToString(zone_res.zone));
 
@@ -6982,11 +7113,25 @@ void ZanInvarSidebar::HandleTabDragUpdate(TabStripModel* model,
     return;
   }
 
-  if (!active_drag_state_.active || active_drag_state_.tab_id != tab_id) {
-    ++active_drag_state_.drag_session_seq;
+  content::WebContents* source =
+      model && source_state.exists && source_state.index >= 0 &&
+              source_state.index < model->count()
+          ? model->GetWebContentsAt(source_state.index)
+          : nullptr;
+  if (!source) {
+    CancelActiveTabDrag(/*immediate=*/true, /*async_hide=*/true);
+    Reply(reply_surface_id, req_id, false, base::Value("tab_not_found"));
+    return;
   }
-  active_drag_state_.active = true;
-  active_drag_state_.tab_id = tab_id;
+  if (!active_drag_state_.active || active_drag_state_.tab_id != tab_id ||
+      active_drag_state_.source.get() != source) {
+    ++active_drag_state_.drag_session_seq;
+    active_drag_state_.thumbnail = {};
+    active_drag_state_.active = true;
+    active_drag_state_.tab_id = tab_id;
+    active_drag_state_.source = source->GetWeakPtr();
+    CaptureDragThumbnail(source);
+  }
   active_drag_state_.last_zone = zone_res.zone;
   active_drag_state_.target_window_id = zone_res.target_window_id;
   active_drag_state_.target_window_title = zone_res.target_window_title;
@@ -7007,19 +7152,15 @@ void ZanInvarSidebar::HandleTabDragUpdate(TabStripModel* model,
     PostDragCard(std::nullopt, base::DictValue());
   } else {
     base::DictValue card;
-    if (model && source_state.exists && source_state.index >= 0 &&
-        source_state.index < model->count()) {
-      if (content::WebContents* wc = model->GetWebContentsAt(source_state.index)) {
-        card.Set("title", base::UTF16ToUTF8(wc->GetTitle()));
-        card.Set("url", wc->GetVisibleURL().spec());
-      }
-    }
+    card.Set("title", base::UTF16ToUTF8(source->GetTitle()));
+    card.Set("url", source->GetVisibleURL().spec());
+    card.Set("zone", zone_str);
+    card.Set("targetWindowId", zone_res.target_window_id);
+    card.Set("targetWindowTitle", zone_res.target_window_title);
     card.Set("iconScope", GetFaviconScopeKey());
     card.Set("dark", IsHostDark(host_bv));
     card.Set("sideways", zan::DragCardIsLandscape(zone_res.zone));
-    PostDragCard(gfx::Point(static_cast<int>(cursor_screen.x),
-                            static_cast<int>(cursor_screen.y)),
-                 std::move(card));
+    PostDragCard(cursor, std::move(card));
   }
 
   base::DictValue res;

@@ -3,11 +3,14 @@
 
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <string>
 
 #include "base/memory/raw_ptr.h"
 #include "base/values.h"
+#include "chrome/browser/ui/zan/zan_webview_drag_policy.h"
 #include "ui/gfx/geometry/point.h"
+#include "ui/gfx/native_ui_types.h"
 #include "ui/views/widget/widget_observer.h"
 
 namespace views {
@@ -37,7 +40,11 @@ class ZanDragCardWidget : public views::WidgetObserver {
   // Shows `card` (the `dragCard` object of the surface's wire JSON) centred on
   // `cursor` (screen DIP), attaching the surface first if it has none. False
   // when it cannot (no library, no id left, not mounted): no card is drawn.
-  bool Show(const gfx::Point& cursor, base::DictValue card);
+  bool Show(const gfx::Point& cursor,
+            const base::DictValue& card,
+            const DragThumbnail& thumbnail = {});
+  // Exclude the card itself from native window hit testing.
+  gfx::NativeWindow GetNativeWindow() const;
   // The drag is over: the popup hides (unless it is itself going) and the
   // surface is detached.
   void End(bool popup_going = false);
@@ -55,7 +62,8 @@ class ZanDragCardWidget : public views::WidgetObserver {
   raw_ptr<views::NativeViewHost> host_ = nullptr;
   int32_t surface_id_ = -1;
   uintptr_t view_ = 0;
-  std::string last_payload_;
+  std::optional<base::DictValue> last_card_;
+  DragThumbnail last_thumbnail_;
 };
 
 }  // namespace zan

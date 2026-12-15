@@ -136,6 +136,8 @@ def check_static_invariants() -> None:
         "ZanInvarSidebar must advertise webviewSplitDragV1",
     )
 
+    assert_true('caps.Set("tabTearOffV2", true);' in SIDEBAR_CC, "missing tabTearOffV2")
+
     # 4. HandleTabDragUpdate must be async-only (PostTask) and never accept screenX/screenY.
     handle_drag_body = extract_braced(SIDEBAR_CC, "void ZanInvarSidebar::HandleTabDragUpdate(")
     assert_true(
@@ -187,6 +189,11 @@ def build_host_cpp() -> str:
             "void ZanInvarSidebar::CancelActiveTabDrag(",
             "void ZanInvarSidebar::HandleOverlayInvokeJson(",
             "void ZanInvarSidebar::HandleTabDragUpdate(",
+            "DragThumbnail EncodeDragThumbnail(",
+            "bool ZanInvarSidebar::IsCurrentDragSource(",
+            "void ZanInvarSidebar::CaptureDragThumbnail(",
+            "void ZanInvarSidebar::OnDragThumbnailEncoded(",
+            "void ZanInvarSidebar::CollectOtherWindowsForDrag(",
             "void ZanInvarSidebar::PostDragCard(",
             "void ZanInvarSidebar::ApplyPostedDragCard(",
         )
@@ -203,6 +210,8 @@ def build_host_cpp() -> str:
 #include <map>
 #include <memory>
 #include <optional>
+#include <set>
+#include <span>
 #include <string>
 #include <utility>
 #include <variant>
@@ -286,6 +295,7 @@ template <typename T>
 struct WeakPtr {{
   T* ptr = nullptr;
   explicit operator bool() const {{ return ptr != nullptr; }}
+  T* get() const {{ return ptr; }}
   T* operator->() const {{ return ptr; }}
 }};
 template <typename T>
@@ -295,13 +305,14 @@ struct WeakPtrFactory {{
   WeakPtr<T> GetWeakPtr() {{ return {{ptr}}; }}
 }};
 
+template <typename Fn, typename... Args>
+auto BindOnce(Fn fn, Args... args) {{
+  return std::bind_front(fn, std::move(args)...);
+}}
 template <typename Fn, typename T, typename... Args>
-std::function<void()> BindOnce(Fn fn, WeakPtr<T> self, Args&&... args) {{
-  auto tup = std::make_shared<std::tuple<std::decay_t<Args>...>>(std::forward<Args>(args)...);
-  return [fn, self, tup]() {{
-    if (!self) return;
-    std::apply([&](auto&&... a) {{ (self.ptr->*fn)(std::move(a)...); }}, *tup);
-  }};
+  requires std::is_member_function_pointer_v<Fn>
+auto BindOnce(Fn fn, WeakPtr<T> self, Args... args) {{
+  return std::bind_front(fn, self.get(), std::move(args)...);
 }}
 template <typename Fn, typename T>
 RepeatingClosure BindRepeating(Fn fn, WeakPtr<T> self) {{
@@ -325,9 +336,62 @@ struct SequencedTaskRunner {{
     return &r;
   }}
 }};
+using TimeDelta = int;
+inline TimeDelta Milliseconds(int ms) {{ return ms; }}
+inline void Base64EncodeAppend(std::span<const uint8_t> bytes, std::string* out) {{
+  out->append((bytes.size() + 2) / 3 * 4, 'A');
+}}
+template <class F> auto BindPostTaskToCurrentDefault(F callback) {{
+  return [callback](const auto& result) {{
+    SequencedTaskRunner::GetCurrentDefault()->PostTask(0, [=] {{ callback(result); }});
+  }};
+}}
+enum class TaskPriority {{ USER_VISIBLE }};
+enum class TaskShutdownBehavior {{ CONTINUE_ON_SHUTDOWN }};
+struct TaskTraits {{ TaskPriority priority; TaskShutdownBehavior shutdown; }};
+struct ThreadPool {{
+  static inline std::function<void()> pending;
+  template <class F, class R>
+  static bool PostTaskAndReplyWithResult(int, const TaskTraits& traits,
+                                         F task, R reply) {{
+    Check(traits.priority == TaskPriority::USER_VISIBLE &&
+              traits.shutdown == TaskShutdownBehavior::CONTINUE_ON_SHUTDOWN,
+          "thumbnail encoding does not hold up shutdown");
+    pending = [=] {{ reply(task()); }};
+    return true;
+  }}
+}};
 }}  // namespace base
 
+struct SkBitmap {{
+  int w = 420, h = 280;
+  bool immutable = false;
+  void setImmutable() {{ immutable = true; }}
+  int width() const {{ return w; }}
+  int height() const {{ return h; }}
+  bool drawsNothing() const {{ return w <= 0 || h <= 0; }}
+}};
+
 namespace gfx {{
+struct Size {{ int w, h; }};
+struct JPEGCodec {{
+  static inline size_t bytes = 6;
+  static std::optional<std::vector<uint8_t>> Encode(const SkBitmap& bitmap, int) {{
+    Check(bitmap.immutable, "only immutable pixels reach the encoder");
+    if (!bytes) return std::nullopt;
+    return std::vector<uint8_t>(bytes);
+  }}
+}};
+#if TEST_MAC
+struct NativeWindow {{
+  void* window = nullptr;
+  explicit operator bool() const {{ return window; }}
+  bool operator<(NativeWindow rhs) const {{ return std::less<void*>{{}}(window, rhs.window); }}
+  bool operator==(const NativeWindow& rhs) const = default;
+}};
+#else
+using NativeWindow = void*;
+#endif
 struct Point {{
   int x_ = 0, y_ = 0;
   int x() const {{ return x_; }}
@@ -349,6 +413,12 @@ struct Rect {{
 namespace display {{
 struct Screen {{
   gfx::Point cursor{{500, 300}};
+  gfx::NativeWindow top{{}};
+  gfx::NativeWindow popup{{}};
+  gfx::NativeWindow GetLocalProcessWindowAtPoint(
+      const gfx::Point&, const std::set<gfx::NativeWindow>& ignore) {{
+    return popup && !ignore.contains(popup) ? popup : top;
+  }}
   gfx::Point GetCursorScreenPoint() const {{ return cursor; }}
   static Screen* Get() {{
     static Screen s;
@@ -359,6 +429,10 @@ struct Screen {{
 
 namespace ui {{
 enum ColorId {{ kColorDialogBackground }};
+struct BaseWindow {{
+  gfx::Rect bounds{{1400, 50, 800, 600}};
+  gfx::Rect GetBounds() const {{ return bounds; }}
+}};
 struct ColorProvider {{
   SkColor bg = 0xFF1E1E24u;
   SkColor GetColor(ColorId) const {{ return bg; }}
@@ -369,12 +443,16 @@ namespace views {{
 struct Widget {{
   gfx::Rect client_bounds{{100, 50, 1200, 800}};
   Widget* GetTopLevelWidget() {{ return this; }}
+  bool IsClosed() const {{ return false; }}
+  bool IsVisible() const {{ return true; }}
+  bool IsMinimized() const {{ return false; }}
   gfx::Rect GetClientAreaBoundsInScreen() const {{ return client_bounds; }}
 }};
 struct View {{
   gfx::Rect bounds;
   Widget* widget = nullptr;
   gfx::Rect GetBoundsInScreen() const {{ return bounds; }}
+  bool IsDrawn() const {{ return true; }}
   Widget* GetWidget() {{ return widget; }}
 }};
 }}  // namespace views
@@ -385,11 +463,34 @@ struct GURL {{
 }};
 
 namespace content {{
+struct BitmapWithMetadata {{ SkBitmap bitmap; }};
+using CopyFromSurfaceResult = std::optional<BitmapWithMetadata>;
+struct RenderWidgetHostView {{
+  bool available = true;
+  bool IsSurfaceAvailableForCopy() {{ return available; }}
+  int copies = 0;
+  gfx::Rect bounds{{0, 0, 1920, 1080}};
+  gfx::Rect GetViewBounds() {{ return bounds; }}
+  std::function<void(const CopyFromSurfaceResult&)> copied;
+  void CopyFromSurface(const gfx::Rect& rect, const gfx::Size& size,
+                       base::TimeDelta timeout,
+                       std::function<void(const CopyFromSurfaceResult&)> cb) {{
+    Check(rect.IsEmpty() && size.w == 420 && size.h == 236 && timeout > 0,
+          "one scaled full-surface copy with finite timeout");
+    ++copies;
+    copied = std::move(cb);
+  }}
+}};
 struct WebContents {{
+  bool IsBeingDestroyed() {{ return false; }}
+  base::WeakPtr<WebContents> GetWeakPtr() {{ return {{this}}; }}
+  RenderWidgetHostView* GetRenderWidgetHostView() {{ return view; }}
   int id = 0;
   std::string title;
   GURL url;
   bool placeholder = false;
+  bool discarded = false;
+  RenderWidgetHostView* view = nullptr;
   const std::string& GetTitle() const {{ return title; }}
   const GURL& GetVisibleURL() const {{ return url; }}
 }};
@@ -413,7 +514,32 @@ struct TabStripModel {{
   }}
 }};
 
-struct BrowserWindowInterface {{}};
+struct Profile {{
+  bool otr = false;
+  bool IsOffTheRecord() const {{ return otr; }}
+}};
+struct BrowserWindowInterface {{
+  enum Type {{ TYPE_NORMAL, TYPE_DEVTOOLS }};
+  Type type = TYPE_NORMAL;
+  bool member = false;
+  Type GetType() const {{ return type; }}
+  Profile* profile = nullptr;
+  TabStripModel* model = nullptr;
+  ui::BaseWindow window;
+  Profile* GetProfile() {{ return profile; }}
+  ui::BaseWindow* GetWindow() {{ return &window; }}
+  TabStripModel* GetTabStripModel() {{ return model; }}
+}};
+struct GlobalBrowserCollection {{
+  BrowserWindowInterface* target = nullptr;
+  static GlobalBrowserCollection* GetInstance() {{
+    static GlobalBrowserCollection collection;
+    return &collection;
+  }}
+  BrowserWindowInterface* FindBrowserWithWindow(gfx::NativeWindow w) {{
+    return w == gfx::NativeWindow(target) ? target : nullptr;
+  }}
+}};
 struct BrowserView {{
   views::Widget* widget = nullptr;
   views::View contents_view;
@@ -443,7 +569,12 @@ enum class SplitDropTargetSide {{
 
 // The drag card popup as the sidebar drives it: what it was last shown, and
 // whether it was ended since.
+inline bool IsTabDiscarded(content::WebContents* wc) {{ return wc->discarded; }}
+inline bool IsMemberBrowser(BrowserWindowInterface* b) {{ return b->member; }}
+inline bool IsBrowserClosing(BrowserWindowInterface*) {{ return false; }}
 struct ZanDragCardWidget {{
+  gfx::NativeWindow GetNativeWindow() const {{ return display::Screen::Get()->popup; }}
+  static inline DragThumbnail last_thumbnail;
   static inline bool available = true;
   static inline int shows = 0;
   static inline int ends = 0;
@@ -451,7 +582,8 @@ struct ZanDragCardWidget {{
   static inline base::DictValue last_card;
   static bool IsAvailable() {{ return available; }}
   explicit ZanDragCardWidget(views::Widget*) {{}}
-  bool Show(const gfx::Point& cursor, base::DictValue card) {{
+  bool Show(const gfx::Point& cursor, base::DictValue card, const DragThumbnail& thumbnail) {{
+    last_thumbnail = thumbnail;
     ++shows;
     last_cursor = cursor;
     last_card = std::move(card);
@@ -504,6 +636,10 @@ class ZanInvarSidebar {{
     std::string target_window_title;
     uint64_t seq = 0;
     uint64_t drag_session_seq = 0;
+    base::WeakPtr<content::WebContents> source;
+    std::optional<gfx::Point> cursor;
+    base::DictValue card;
+    DragThumbnail thumbnail;
     const BrowserWindowInterface* drop_target_browser = nullptr;
   }};
 
@@ -514,7 +650,9 @@ class ZanInvarSidebar {{
   uint64_t split_drop_target_post_seq_ = 0;
   std::unique_ptr<ZanDragCardWidget> drag_card_;
   uint64_t drag_card_post_seq_ = 0;
-  std::vector<zan::WebViewDragOtherWindow> mock_other_windows;
+  static inline ZanInvarSidebar* dest = nullptr;
+  std::string window_id() const {{ return "w2"; }}
+  static ZanInvarSidebar* FindSidebarForBrowser(BrowserWindowInterface*) {{ return dest; }}
   std::map<int, zan::SplitDragTabState> mock_split_states;
 
   int pair_calls = 0;
@@ -541,8 +679,10 @@ class ZanInvarSidebar {{
                                         bool suppress_animation);
   void CancelActiveTabDrag(bool immediate, bool async_hide = false);
   void PostDragCard(std::optional<gfx::Point> cursor, base::DictValue card);
-  void ApplyPostedDragCard(uint64_t post_seq, std::optional<gfx::Point> cursor,
-                           base::DictValue card);
+  void ApplyPostedDragCard(uint64_t post_seq);
+  bool IsCurrentDragSource(uint64_t, int) const;
+  void CaptureDragThumbnail(content::WebContents*);
+  void OnDragThumbnailEncoded(uint64_t, int, DragThumbnail);
   std::optional<int> FindTabIndexById(TabStripModel* m, int id) const {{
     for (int i = 0; m && i < m->count(); ++i) {{
       if (m->GetWebContentsAt(i)->id == id) return i;
@@ -556,7 +696,7 @@ class ZanInvarSidebar {{
                            int32_t reply_surface_id, uint64_t req_id);
   std::string GetActiveProfileId() const {{ return "Default"; }}
   std::string GetFaviconScopeKey() const {{ return "Default"; }}
-  std::vector<zan::WebViewDragOtherWindow> CollectOtherWindowsForDrag() const {{ return mock_other_windows; }}
+  void CollectOtherWindowsForDrag(const gfx::Point&, WebViewDragZoneInput&) const;
   zan::SplitDragTabState ReadSplitDragTabState(TabStripModel*, const std::string&, int id) const {{
     auto it = mock_split_states.find(id);
     return it == mock_split_states.end() ? zan::SplitDragTabState{{}} : it->second;
@@ -613,6 +753,9 @@ int main() {{
 
   zan::ZanInvarSidebar sb;
   sb.browser_ = &browser;
+  Profile profile;
+  browser.profile = &profile;
+  browser.model = &model;
   sb.host_view_ = &sidebar_view;
   auto make_tab = [](int id, int index) {{
     zan::SplitDragTabState s;
@@ -758,17 +901,98 @@ int main() {{
   sb.active_browser_override_ = nullptr;
 
   // 6. Drop on another window -> HandleMoveTabToWindow.
-  sb.mock_other_windows = {{{{.window_id = "w2", .title = "Second", .bounds_screen = {{1400, 50, 800, 600}}}}}};
-  display::Screen::Get()->cursor = {{1500, 200}};
+  BrowserWindowInterface other;
+  other.profile = &profile;
+  other.model = &model;
+  zan::ZanInvarSidebar dest;
+  dest.browser_ = &other;
+  sb.dest = &dest;
+  GlobalBrowserCollection::GetInstance()->target = &other;
+  auto* screen = display::Screen::Get();
+  screen->cursor = {{1500, 200}};
+  screen->top = gfx::NativeWindow(&other);
+  screen->popup = gfx::NativeWindow(&sb);
+  sb.HandleTabDragUpdate(&model, move_p, 1, 160);
+  runner->RunAll();
+  auto& card = zan::ZanDragCardWidget::last_card;
+  Check(*card.FindString("zone") == "other_window" &&
+            *card.FindString("targetWindowId") == "w2" &&
+            *card.FindString("targetWindowTitle") == model.GetActiveWebContents()->GetTitle(),
+        "native hit ignores popup and exposes target on card");
+  auto expect_blocked = [&](const char* why) {{
+    for (int x : {{420, 820, 1500}}) {{
+      screen->cursor = {{x, 200}};
+      sb.HandleTabDragUpdate(&model, move_p, 1, 162);
+      runner->RunAll();
+      Check(*card.FindString("zone") == "cancel" &&
+                card.FindString("targetWindowId")->empty() &&
+                card.FindString("targetWindowTitle")->empty(), why);
+      const int pairs = sb.pair_calls;
+      sb.HandleTabDragUpdate(&model, drop_p, 1, 163);
+      runner->RunAll();
+      Check(sb.pair_calls == pairs && !sb.move_win_calls && !sb.detach_calls &&
+                *sb.last_reply_val.GetIfDict()->FindString("action") == "none",
+            "occluded release never acts on an underlying page or desktop");
+    }}
+  }};
+  Profile different;
+  other.profile = &different;
+  expect_blocked("different active profile blocks drop");
+  other.profile = &profile;
+  profile.otr = true;
+  expect_blocked("same OTR profile cannot expose private window title");
+  profile.otr = false;
+  other.type = BrowserWindowInterface::TYPE_DEVTOOLS;
+  expect_blocked("DevTools blocks drop");
+  other.type = BrowserWindowInterface::TYPE_NORMAL;
+  screen->top = gfx::NativeWindow(&profile);
+  expect_blocked("unknown local popup blocks drop");
+
+  // The source's visible Route D member still belongs to the source.
+  auto hit = [&](BrowserWindowInterface* b) {{
+    GlobalBrowserCollection::GetInstance()->target = b;
+    screen->top = gfx::NativeWindow(b);
+  }};
+  member_browser.member = true;
+  member_browser.profile = &profile;
+  member_browser.model = &model;
+  sb.active_browser_override_ = &member_browser;
+  hit(&member_browser);
+  screen->cursor = {{420, 200}};
+  sb.HandleTabDragUpdate(&model, move_p, 1, 164);
+  runner->RunAll();
+  Check(*card.FindString("zone") == "webview_left", "own active member is not an occluder");
+  sb.active_browser_override_ = nullptr;
+  hit(&browser);
+  sb.HandleTabDragUpdate(&model, move_p, 1, 165);
+  runner->RunAll();
+  Check(*card.FindString("zone") == "webview_left", "own host is not an occluder");
+
+  // macOS Route D may hit the child NSWindow. Only the visible member
+  // resolves to its sidebar host, whose bounds contain the drop.
+  hit(&member_browser);
+  expect_blocked("inactive destination member cannot receive a tab");
+  dest.active_browser_override_ = &member_browser;
+  other.profile = &different;
+  member_browser.window.bounds = {{}};
+  screen->cursor = {{1500, 200}};
+  sb.HandleTabDragUpdate(&model, move_p, 1, 166);
+  runner->RunAll();
+  Check(*card.FindString("zone") == "other_window" &&
+            *card.FindString("targetWindowId") == "w2",
+        "Route D active member uses host bounds and active member profile");
   sb.HandleTabDragUpdate(&model, drop_p, 1, 16);
   Check(sb.move_win_calls == 1 && sb.last_move_win_id == "w2",
         "drop other_window delegates to HandleMoveTabToWindow");
   runner->RunAll();
 
   // 7. Drop outside by >= 28 DIP -> HandleDetachTabToNewWindow.
-  sb.mock_other_windows.clear();
+  sb.HandleTabDragUpdate(&model, move_p, 1, 161);
+  runner->RunAll();
+  screen->top = {{}};
+  screen->popup = {{}};
   sb.HandleTabDragUpdate(&model, drop_p, 1, 17);
-  Check(sb.detach_calls == 1 && sb.last_detach_drop_x == 1500,
+  Check(sb.move_win_calls == 1 && sb.detach_calls == 1 && sb.last_detach_drop_x == 1500,
         "drop detach_new_window delegates to HandleDetachTabToNewWindow at the drop point");
   runner->RunAll();
   // Out past the window the card turns on its side.
@@ -801,6 +1025,77 @@ int main() {{
   runner->RunAll();
   Check(zan::ZanDragCardWidget::ends == ends_before + 1, "card ends over the sidebar");
 
+  // Surface callback and encoding may finish in either drag generation.
+  auto start = [&] {{
+    sb.CancelActiveTabDrag(true);
+    screen->cursor = {{1500, 200}};
+    sb.HandleTabDragUpdate(&model, move_p, 1, 21);
+    runner->RunAll();
+  }};
+  content::RenderWidgetHostView view;
+  wc2.view = &view;
+  wc2.discarded = true;
+  start();
+  wc2.discarded = false;
+  wc2.placeholder = true;
+  start();
+  wc2.placeholder = false;
+  view.available = false;
+  start();
+  Check(!view.copies && zan::ZanDragCardWidget::last_thumbnail.data_url.empty(),
+        "discarded, placeholder, missing surface fall back to title");
+  view.available = true;
+  start();
+  sb.HandleTabDragUpdate(&model, move_p, 1, 22);
+  runner->RunAll();
+  Check(view.copies == 1 && *card.FindString("zone") == "detach_new_window" &&
+            card.FindString("targetWindowId")->empty(), "once per drag, target cleared");
+  view.copied(std::nullopt);
+  runner->RunAll();
+  Check(!base::ThreadPool::pending, "surface error falls back to title");
+  start();
+  view.copied(content::BitmapWithMetadata{{{{421, 280}}}});
+  runner->RunAll();
+  Check(!base::ThreadPool::pending, "oversize surface rejected before encode");
+  start();
+  auto copied = view.copied;
+  start();
+  copied(content::BitmapWithMetadata{{}});
+  runner->RunAll();
+  Check(!base::ThreadPool::pending, "stale copy never encoded");
+  view.copied(content::BitmapWithMetadata{{}});
+  runner->RunAll();
+  auto stale = std::exchange(base::ThreadPool::pending, {{}});
+  start();
+  stale();
+  Check(zan::ZanDragCardWidget::last_thumbnail.data_url.empty(), "old encode lost race to same tab");
+  view.copied(content::BitmapWithMetadata{{{{397, 219}}}});
+  runner->RunAll();
+  const int old_shows = zan::ZanDragCardWidget::shows;
+  base::ThreadPool::pending();
+  Check(zan::ZanDragCardWidget::shows == old_shows + 1 &&
+            zan::ZanDragCardWidget::last_thumbnail.data_url == "data:image/jpeg;base64,AAAAAAAA" &&
+            zan::ZanDragCardWidget::last_thumbnail.width == 397 &&
+            zan::ZanDragCardWidget::last_thumbnail.height == 219,
+        "encode refreshes stationary card");
+  content::WebContents replacement{{2, "Replacement", {{"https://new.example"}}, false}};
+  model.tabs[1] = &replacement;
+  sb.HandleTabDragUpdate(&model, move_p, 1, 23);
+  runner->RunAll();
+  Check(zan::ZanDragCardWidget::last_thumbnail.data_url.empty(),
+        "replaced contents with same tab id clear previous image");
+  model.tabs[1] = &wc2;
+  start();
+  Check(zan::ZanDragCardWidget::last_thumbnail.data_url.empty(), "new drag clears previous image");
+  view.copied(content::BitmapWithMetadata{{}});
+  runner->RunAll();
+  sb.CancelActiveTabDrag(true);
+  base::ThreadPool::pending();
+  Check(sb.active_drag_state_.thumbnail.data_url.empty(), "cancel rejects pending encode");
+  gfx::JPEGCodec::bytes = 0;
+  Check(zan::EncodeDragThumbnail({{420, 236, true}}).data_url.empty(), "JPEG failure");
+  gfx::JPEGCodec::bytes = 50000;
+  Check(zan::EncodeDragThumbnail({{420, 236, true}}).data_url.empty(), "oversize JPEG");
   std::cout << "WEBVIEW_DRAG_HOST_CPP_OK: " << g_checks << " checks passed\\n";
   return 0;
 }}
@@ -809,14 +1104,16 @@ int main() {{
 
 def main() -> int:
     check_static_invariants()
-    out = compile_and_run(
-        build_host_cpp(),
-        "webview_drag_host_test",
-        extra_flags=["-Wmissing-designated-field-initializers"],
-        unsafe_buffer_usage=True,
-        capture_output=True,
-    )
-    sys.stdout.write(out)
+    for mac in (True, False):
+        out = compile_and_run(
+            build_host_cpp(),
+            "webview_drag_host_test",
+            defines=[f"TEST_MAC={int(mac)}"],
+            extra_flags=["-Wmissing-designated-field-initializers"],
+            unsafe_buffer_usage=True,
+            capture_output=True,
+        )
+        sys.stdout.write(("macOS" if mac else "Windows") + " M160 mock " + out)
     print("WEBVIEW_DRAG_HOST_TESTS_OK")
     return 0
 
