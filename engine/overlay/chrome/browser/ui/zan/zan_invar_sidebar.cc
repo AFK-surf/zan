@@ -54,6 +54,8 @@
 #include "chrome/browser/ui/zan/zan_download_observer.h"
 #include "chrome/browser/ui/zan/zan_drag_card_widget.h"
 #include "chrome/browser/ui/zan/zan_edge_sidebar_controller.h"
+#include "chrome/browser/ui/zan/zan_frame_theme_policy.h"
+#include "chrome/browser/ui/zan/zan_frame_theme_view.h"
 #include "chrome/browser/ui/zan/zan_hooks.h"
 #include "chrome/browser/ui/zan/zan_extension_actions.h"
 #include "chrome/browser/ui/zan/zan_favicon_policy.h"
@@ -3568,8 +3570,29 @@ void ZanInvarSidebar::HandleInvokeJson(uint64_t req_id,
       const uint32_t rc = static_cast<uint32_t>(std::clamp(*r, 0, 255));
       const uint32_t gc = static_cast<uint32_t>(std::clamp(*g, 0, 255));
       const uint32_t bc = static_cast<uint32_t>(std::clamp(*b, 0, 255));
-      SetFrameColorForBrowser(browser_,
-                              0xFF000000u | (rc << 16) | (gc << 8) | bc);
+      const uint32_t solid_argb = 0xFF000000u | (rc << 16) | (gc << 8) | bc;
+      FrameThemeSpec spec = MakeSolidFrameTheme(solid_argb);
+      spec.paper = params.FindBool("paper").value_or(false);
+      spec.dark = params.FindBool("dark").value_or(false);
+      spec.grain =
+          std::clamp(params.FindDouble("grain").value_or(0.0), 0.0, 1.0);
+      if (const base::ListValue* stops = params.FindList("stops");
+          stops && !stops->empty()) {
+        uint8_t count = 0;
+        for (const base::Value& entry : *stops) {
+          if (count >= kMaxFrameThemeStops) {
+            break;
+          }
+          if (std::optional<int> rgb = entry.GetIfInt()) {
+            spec.stops[count++] =
+                0xFF000000u | (static_cast<uint32_t>(*rgb) & 0xFFFFFFu);
+          }
+        }
+        if (count > 0) {
+          spec.stop_count = count;
+        }
+      }
+      SetFrameThemeForBrowser(browser_, spec);
       Reply(reply_surface_id, req_id, true, base::Value(true));
       return;
     }
@@ -5643,6 +5666,15 @@ base::DictValue ZanInvarSidebar::BuildSnapshot() const {
   if (shell_view_) {
     snap.Set("sidebarPresentation",
              shell_view_->flyout_layout_active() ? "floating" : "pinned");
+    gfx::Point sidebar_origin;
+    gfx::Size window_size;
+    GetViewWindowCoordinates(shell_view_, &sidebar_origin, &window_size);
+    if (window_size.width() > 0 && window_size.height() > 0) {
+      snap.Set("windowWidth", window_size.width());
+      snap.Set("windowHeight", window_size.height());
+      snap.Set("sidebarOriginX", sidebar_origin.x());
+      snap.Set("sidebarOriginY", sidebar_origin.y());
+    }
   }
   const SidebarMode sidebar_mode = SidebarModeForBrowser(browser_);
   snap.Set("sidebarMode", std::string(SidebarModeName(sidebar_mode)));

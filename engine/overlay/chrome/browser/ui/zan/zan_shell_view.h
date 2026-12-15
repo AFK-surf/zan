@@ -9,10 +9,13 @@
 #include "base/functional/callback.h"
 #include "base/memory/raw_ptr.h"
 #include "base/memory/weak_ptr.h"
+#include "base/scoped_observation.h"
 #include "base/values.h"
 #include "third_party/skia/include/core/SkRegion.h"
 #include "ui/base/metadata/metadata_header_macros.h"
+#include "ui/gfx/geometry/size.h"
 #include "ui/views/view.h"
+#include "ui/views/view_observer.h"
 
 class BrowserWindowInterface;
 class ShadowFrameView;
@@ -49,7 +52,7 @@ class ZanWinTextureProbeHost;
 // Native GPU (Pion + Invar) sidebar container view. Also owns the window-scoped
 // native surfaces (floating Cmd+K / Settings overlay and Peek) so their
 // lifetime is bounded by this browser window's vertical tab strip region.
-class ZanShellView : public views::View {
+class ZanShellView : public views::View, public views::ViewObserver {
   METADATA_HEADER(ZanShellView, views::View)
 
  public:
@@ -115,6 +118,10 @@ class ZanShellView : public views::View {
   void RemovedFromWidget() override;
   void OnThemeChanged() override;
 
+  // views::ViewObserver:
+  void OnViewBoundsChanged(views::View* observed_view) override;
+  void OnViewIsDeleting(views::View* observed_view) override;
+
  private:
   void SyncInsets();
 #if BUILDFLAG(IS_WIN)
@@ -164,6 +171,11 @@ class ZanShellView : public views::View {
   std::unique_ptr<ZanWinTextureProbeHost> win_texture_probe_;
 #endif
   bool needs_fallback_toolbar_ = false;
+  base::ScopedObservation<views::View, views::ViewObserver>
+      root_view_observation_{this};
+  gfx::Size last_root_view_size_;
+  gfx::Point last_sidebar_origin_;
+  bool has_sidebar_origin_ = false;
   base::WeakPtrFactory<ZanShellView> weak_factory_{this};
 };
 

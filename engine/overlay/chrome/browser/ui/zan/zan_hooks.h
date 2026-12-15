@@ -8,6 +8,7 @@
 #include "base/functional/callback.h"
 #include "base/memory/stack_allocated.h"
 #include "chrome/browser/ui/zan/zan_empty_tab_policy.h"
+#include "chrome/browser/ui/zan/zan_frame_theme_policy.h"
 #include "chrome/browser/ui/zan/zan_sidebar_mode_policy.h"
 
 class BrowserWindowInterface;
@@ -113,12 +114,18 @@ void UnregisterMemberShellPromoter(const BrowserWindowInterface* browser);
 bool PromoteMemberShellForBrowser(const BrowserWindowInterface* browser);
 
 // Active Space frame/titlebar background color (0xAARRGGBB, matching SkColor)
-// synchronized from the native GPU sidebar surface to Chromium's frame chrome,
-// MultiContentsBackgroundView, resize strip, and Windows compact topbar.
+// and full-window Space theme (Paper gradient + grain or 1-3 stop gradient +
+// grain) synchronized from the native GPU sidebar surface to Chromium's frame
+// chrome, MultiContentsBackgroundView, resize strip, and Windows compact topbar.
 void SetFrameColorForBrowser(const BrowserWindowInterface* browser,
                              std::optional<uint32_t> argb);
 std::optional<uint32_t> GetFrameColorForBrowser(
     const BrowserWindowInterface* browser);
+void SetFrameThemeForBrowser(const BrowserWindowInterface* browser,
+                             std::optional<FrameThemeSpec> theme);
+std::optional<FrameThemeSpec> GetFrameThemeForBrowser(
+    const BrowserWindowInterface* browser);
+void NotifyFrameThemeBoundsChanged(const BrowserWindowInterface* browser);
 uint64_t RegisterFrameColorChangedCallback(const BrowserWindowInterface* browser,
                                            base::RepeatingClosure callback);
 void UnregisterFrameColorChangedCallback(const BrowserWindowInterface* browser,

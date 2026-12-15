@@ -4810,6 +4810,7 @@ pub fn build_embedded_sidebar(
   external_tab_drag~ : () -> Bool = fn() { false },
   external_tab_drag_commits~ : () -> Bool = fn() { false },
   rail~ : Option[ShellRail] = None,
+  window_frame~ : Option[() -> (Double, Double, Double, Double)] = None,
 ) -> Unit {
   let model = shell_model_with_space_mode(model)
   let windows_flyout = fn() { ui::platform() == 3 && !(model.dock)().sidebar_open }
@@ -4848,7 +4849,7 @@ pub fn build_embedded_sidebar(
   let _ = root.ground(view::Live::By(fn() { frame_stops()[0] })).fill()
   let paper = signals::computed(fn(_) -> Bool { shell_space_uses_sidebar_paper(model) })
   let sidebar_paper = fn() { paper.get() }
-  build_space_theme_ground(root, model, stops_by=frame_stops, sidebar_paper=sidebar_paper)
+  build_space_theme_ground(root, model, stops_by=frame_stops, sidebar_paper=sidebar_paper, window_frame=window_frame)
 
   let build_arc = fn(host : view::View) -> Unit {
     let tabs_scroll = view::Scroll::new()

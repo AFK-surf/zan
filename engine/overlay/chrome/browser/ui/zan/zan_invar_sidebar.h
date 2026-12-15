@@ -169,6 +169,7 @@ class ZanInvarSidebar : public TabStripModelObserver,
   std::optional<AddressAnchorRect> AddressAnchorInOverlay() const;
   void PushSnapshot();
   void PushSnapshotToEmptyNtp();
+  void ScheduleCoalescedSnapshot();
   bool HasPendingSnapshot() const {
     return snapshot_coalesce_timer_.IsRunning() ||
            snapshot_gate_.pending_coalesced || snapshot_batch_.due;
@@ -316,7 +317,6 @@ class ZanInvarSidebar : public TabStripModelObserver,
                               bool can_show_bubble);
   void OnSidebarCollapseChanged(bool now_collapsed_or_collapsing);
   void ShowToastIfActive(const std::string& message);
-  void ScheduleCoalescedSnapshot();
   bool TopToolbarPreferredVisible(BrowserWindowInterface* browser) const;
   void ApplyTopToolbarPreference();
   void OnTopToolbarPreferenceChanged();

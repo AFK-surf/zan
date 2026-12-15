@@ -28,6 +28,7 @@
 #include "chrome/browser/ui/zan/zan_extensions_policy.h"
 #include "chrome/browser/ui/zan/zan_frame_spacing.h"
 #include "chrome/browser/ui/zan/zan_heartbeat.h"
+#include "chrome/browser/ui/zan/zan_frame_theme_view.h"
 #include "chrome/browser/ui/zan/zan_hooks.h"
 #include "chrome/browser/ui/zan/zan_invar_loader.h"
 #include "chrome/browser/ui/zan/zan_invar_sidebar.h"
@@ -588,6 +589,16 @@ void ZanShellView::Layout(PassKey) {
 void ZanShellView::OnBoundsChanged(const gfx::Rect& /*previous_bounds*/) {
   if (invar_sidebar_) {
     invar_sidebar_->OnHostBoundsChanged();
+    gfx::Point origin;
+    gfx::Size win_size;
+    GetViewWindowCoordinates(this, &origin, &win_size);
+    if (win_size.width() > 0 &&
+        (!has_sidebar_origin_ || origin != last_sidebar_origin_)) {
+      last_sidebar_origin_ = origin;
+      has_sidebar_origin_ = true;
+      invar_sidebar_->ScheduleCoalescedSnapshot();
+      NotifyFrameThemeBoundsChanged(browser_);
+    }
   }
 }
 
@@ -604,6 +615,12 @@ void ZanShellView::VisibilityChanged(views::View* /*starting_from*/,
 void ZanShellView::AddedToWidget() {
   views::View::AddedToWidget();
   heartbeat_ = HeartbeatWindow::Observe(GetWidget());
+  root_view_observation_.Reset();
+  last_root_view_size_ = gfx::Size();
+  if (views::Widget* widget = GetWidget(); widget && widget->GetRootView()) {
+    root_view_observation_.Observe(widget->GetRootView());
+    last_root_view_size_ = widget->GetRootView()->size();
+  }
   if (invar_sidebar_) {
     if (!invar_sidebar_->OnAddedToWidget()) {
       if (overlay_) {
@@ -633,6 +650,10 @@ void ZanShellView::AddedToWidget() {
 }
 
 void ZanShellView::RemovedFromWidget() {
+  root_view_observation_.Reset();
+  last_root_view_size_ = gfx::Size();
+  last_sidebar_origin_ = gfx::Point();
+  has_sidebar_origin_ = false;
   heartbeat_.reset();
 #if BUILDFLAG(IS_WIN)
   win_texture_probe_.reset();
@@ -658,6 +679,22 @@ void ZanShellView::OnThemeChanged() {
   views::View::OnThemeChanged();
   if (invar_sidebar_) {
     invar_sidebar_->PushSnapshot();
+  }
+}
+
+void ZanShellView::OnViewBoundsChanged(views::View* observed_view) {
+  if (observed_view && observed_view->size() != last_root_view_size_) {
+    last_root_view_size_ = observed_view->size();
+    if (invar_sidebar_) {
+      invar_sidebar_->ScheduleCoalescedSnapshot();
+    }
+    NotifyFrameThemeBoundsChanged(browser_);
+  }
+}
+
+void ZanShellView::OnViewIsDeleting(views::View* observed_view) {
+  if (root_view_observation_.IsObservingSource(observed_view)) {
+    root_view_observation_.Reset();
   }
 }
 

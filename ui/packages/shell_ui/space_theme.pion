@@ -31,8 +31,8 @@ import "view"
 let ST_GRAIN_TILE : Double = 256.0 // SP_128 * 2
 let ST_GRAIN_KEY : String = "fv-space-theme-grain"
 let ST_PAPER_GRAIN_KEY : String = "zan-sidebar-paper-grain"
-let ST_PAPER_GRAIN_TILE : Double = 155.0
-let ST_PAPER_GRAIN_MAX_ALPHA : Int64 = 21L
+let ST_PAPER_GRAIN_TILE : Double = 128.0
+let ST_PAPER_GRAIN_MAX_ALPHA : Int64 = 13L
 ///| Strongest the grain layer is drawn (grain 1.0): a texture under the inks, never a pattern over them.
 let ST_GRAIN_MAX_ALPHA : Double = 0.5
 // ============================================================================
@@ -111,7 +111,7 @@ pub fn space_item_uses_paper(it : ShellSpaceItem) -> Bool {
   if it.theme.is_unset() { it.accent_rgba == st_paper_rgba() } else { space_theme_is_paper(it.theme) }
 }
 
-fn shell_space_uses_sidebar_paper(model : ShellModel) -> Bool {
+pub fn shell_space_uses_sidebar_paper(model : ShellModel) -> Bool {
   let sid = model.active_space_id()
   if st_live(sid) is Some(t) { return space_theme_is_paper(t) }
   if space_theme_draft.get() is Some(t) && !t.is_unset() { return space_theme_is_paper(t) }
@@ -350,14 +350,14 @@ fn st_grain_bytes() -> Bytes {
 ///| preserves the warm highlights while the per-pixel alpha gives the paper texture.
 fn st_paper_grain_bytes() -> Bytes {
   if st_paper_grain_png.v is Some(png) { return png }
-  let size = 232
+  let size = 256
   let rgba = FixedArray::make(size * size * 4, 0 as Byte)
   let mut state = 0x396F7A19L
   for i in 0..<(size * size) {
     state = state ^ ((state << 13) & 0xFFFFFFFFL)
     state = state ^ (state >> 17)
     state = state ^ ((state << 5) & 0xFFFFFFFFL)
-    if (state & 0xFFL) < 80L {
+    if (state & 0xFFL) < 48L {
       let alpha = ST_PAPER_GRAIN_MAX_ALPHA - ((state >> 8) & 0x3L)
       rgba[i * 4 + 3] = alpha.to_int().to_byte()
     }
@@ -377,6 +377,7 @@ fn st_grain_tiles(
   size : () -> (Double, Double),
   alpha : () -> Double,
   paper~ : Bool = false,
+  origin~ : () -> (Double, Double) = fn() { (0.0, 0.0) },
 ) -> Unit {
   let key = if paper { ST_PAPER_GRAIN_KEY } else { ST_GRAIN_KEY }
   let tile_size = if paper { ST_PAPER_GRAIN_TILE } else { ST_GRAIN_TILE }
@@ -393,21 +394,24 @@ fn st_grain_tiles(
   .points(view::Live::Is(false))
   .alpha(view::Live::By(alpha))
   gr.each(
-    fn() -> Array[(Int, Int)] {
+    fn() -> Array[(Int, Int, Double, Double)] {
       let (w, h) = size()
-      let cols = (w / tile_size).ceil().to_int()
-      let rows = (h / tile_size).ceil().to_int()
-      let out : Array[(Int, Int)] = []
+      let (ox, oy) = origin()
+      let px = ox - (ox / tile_size).floor() * tile_size
+      let py = oy - (oy / tile_size).floor() * tile_size
+      let cols = ((w + px) / tile_size).ceil().to_int()
+      let rows = ((h + py) / tile_size).ceil().to_int()
+      let out : Array[(Int, Int, Double, Double)] = []
       for row in 0..<rows {
-        for col in 0..<cols { out.push((col, row)) }
+        for col in 0..<cols { out.push((col, row, px, py)) }
       }
       out
     },
-    fn(at : (Int, Int)) -> String { "\{at.0}:\{at.1}" },
-    fn(tile : view::View, at : signals::Signal[(Int, Int)]) -> Unit {
-      let (col, row) = at.untracked()
+    fn(at : (Int, Int, Double, Double)) -> String { "\{at.0}:\{at.1}:\{at.2.round().to_int()}:\{at.3.round().to_int()}" },
+    fn(tile : view::View, at : signals::Signal[(Int, Int, Double, Double)]) -> Unit {
+      let (col, row, px, py) = at.untracked()
       let _ = tile
-      .over_xy(col.to_double() * tile_size, row.to_double() * tile_size)
+      .over_xy(col.to_double() * tile_size - px, row.to_double() * tile_size - py)
       .width(view::Live::Is(Some(tile_size)))
       .height(view::Live::Is(Some(tile_size)))
       .points(view::Live::Is(false))
@@ -432,15 +436,18 @@ fn sidebar_paper_png(dark : Bool) -> Bytes {
     let t = dmath::min(1.0, i.to_double() / (11.0 * 0.75))
     stops.push(color::mix_rgba_oklab(cool, t, warm))
   }
-  let w = 80
+  let w = 160
   let h = 160
   let rgba = FixedArray::make(w * h * 4, 255 as Byte)
   for y in 0..<h {
+    let ny = y.to_double() / (h - 1).to_double()
     for x in 0..<w {
-      // Project the 465 × 1056 crop into the reference 1630 × 1056 window's gradient span.
-      let t = dmath::max(0.0, x.to_double() / 79.0 * 0.24255 + y.to_double() / 159.0 * 0.23119 - 0.04071)
+      let nx = x.to_double() / (w - 1).to_double()
+      // Full-window gradient span (matching zan_frame_theme_policy.h):
+      // 465 / 1630 * 0.85023 = 0.24255 preserves the exact sidebar paper ramp.
+      let t = dmath::min(1.0, dmath::max(0.0, nx * 0.85023 + ny * 0.23119 - 0.04071))
       let stop = t * 11.0
-      let i = stop.to_int()
+      let i = if stop >= 11.0 { 10 } else { stop.to_int() }
       let rgb = shell_mix(stops[i], stops[i + 1], stop - i.to_double())
       let at = (y * w + x) * 4
       rgba[at] = ((rgb >> 24) & 255L).to_int().to_byte()
@@ -467,6 +474,7 @@ pub fn build_space_theme_ground(
   model : ShellModel,
   stops_by? : () -> Array[Int64],
   sidebar_paper~ : () -> Bool = fn() { false },
+  window_frame~ : Option[() -> (Double, Double, Double, Double)] = None,
 ) -> Unit {
   let stops = match stops_by {
     Some(f) => f
@@ -476,62 +484,98 @@ pub fn build_space_theme_ground(
     let _ = root.laid_size_told()
     root.laid_size()
   }
+  let full_frame = fn() -> (Double, Double, Double, Double) {
+    let (lw, lh) = size()
+    let fallback_w = if sidebar_paper() { lw * (1630.0 / 465.0) } else { lw }
+    match window_frame {
+      Some(f) => {
+        let (ox, oy, fw, fh) = f()
+        if fw > 0.0 && fh > 0.0 {
+          let w = if fw > lw { fw } else { lw }
+          let h = if fh > lh { fh } else { lh }
+          (ox, oy, w, h)
+        } else {
+          (0.0, 0.0, fallback_w, lh)
+        }
+      }
+      None => (0.0, 0.0, fallback_w, lh)
+    }
+  }
+  let full_origin = fn() -> (Double, Double) {
+    let (ox, oy, _, _) = full_frame()
+    (ox, oy)
+  }
+  let full_size = fn() -> (Double, Double) {
+    let (_, _, fw, fh) = full_frame()
+    (fw, fh)
+  }
   let _ = root.box(fn(layer : view::View) -> Unit {
     let _ = layer.over(view::Live::Is(true)).points(view::Live::Is(false)).clips(view::Live::Is(true))
-    // Two or more stops: the last one comes in from the right.
-    layer.show(fn() { stops().length() >= 2 }, fn(g : view::View) -> Unit {
-      let _ = g
+    let _ = layer.box(fn(canvas : view::View) -> Unit {
+      let _ = canvas
       .over(view::Live::Is(true))
       .points(view::Live::Is(false))
-      .fades(view::Live::By(fn() { (size().0, SP_0, SP_0, SP_0) }))
-      let _ = g.box(fn(solid : view::View) -> Unit {
-        let _ = solid
+      .width(view::Live::By(fn() { Some(full_size().0) }))
+      .height(view::Live::By(fn() { Some(full_size().1) }))
+      .shift(view::Live::By(fn() {
+        let (ox, oy) = full_origin()
+        (-ox, -oy)
+      }))
+      // Two or more stops: the last one comes in from the right.
+      canvas.show(fn() { stops().length() >= 2 }, fn(g : view::View) -> Unit {
+        let _ = g
         .over(view::Live::Is(true))
         .points(view::Live::Is(false))
-        .ground(view::Live::By(fn() {
-          let s = stops()
-          s[s.length() - 1]
-        }))
+        .fades(view::Live::By(fn() { (full_size().0, SP_0, SP_0, SP_0) }))
+        let _ = g.box(fn(solid : view::View) -> Unit {
+          let _ = solid
+          .over(view::Live::Is(true))
+          .points(view::Live::Is(false))
+          .ground(view::Live::By(fn() {
+            let s = stops()
+            s[s.length() - 1]
+          }))
+        })
       })
-    })
-    // Three stops: the middle one rises from the foot.
-    layer.show(fn() { stops().length() >= 3 }, fn(g : view::View) -> Unit {
-      let _ = g
-      .over(view::Live::Is(true))
-      .points(view::Live::Is(false))
-      .fades(view::Live::By(fn() { (SP_0, size().1, SP_0, SP_0) }))
-      let _ = g.box(fn(solid : view::View) -> Unit {
-        let _ = solid
+      // Three stops: the middle one rises from the foot.
+      canvas.show(fn() { stops().length() >= 3 }, fn(g : view::View) -> Unit {
+        let _ = g
         .over(view::Live::Is(true))
         .points(view::Live::Is(false))
-        .ground(view::Live::By(fn() {
-          let s = stops()
-          if s.length() >= 3 { s[1] } else { s[0] }
-        }))
+        .fades(view::Live::By(fn() { (SP_0, full_size().1, SP_0, SP_0) }))
+        let _ = g.box(fn(solid : view::View) -> Unit {
+          let _ = solid
+          .over(view::Live::Is(true))
+          .points(view::Live::Is(false))
+          .ground(view::Live::By(fn() {
+            let s = stops()
+            if s.length() >= 3 { s[1] } else { s[0] }
+          }))
+        })
+      })
+      canvas.show(sidebar_paper, at_once=true, fn(paper : view::View) -> Unit {
+        let key = fn(dark : Bool) { if dark { "zan-sidebar-paper-dark" } else { "zan-sidebar-paper-light" } }
+        let register = fn() {
+          let dark = model.dark()
+          let k = key(dark)
+          if !ui::has_image(k) { ui::add_image(k, sidebar_paper_png(dark)) }
+        }
+        paper.reacts(model.dark, fn(_dark : Bool) { register() })
+        let hook = ui::on_before_frame(register)
+        let _ = paper.owns(fn() { ui::remove_before_frame(hook) })
+        let _ = paper
+        .over(view::Live::Is(true))
+        .points(view::Live::Is(false))
+        .image(view::Live::By(fn() { Some((key(model.dark()), "", 0)) }))
       })
     })
-    layer.show(sidebar_paper, at_once=true, fn(paper : view::View) -> Unit {
-      let key = fn(dark : Bool) { if dark { "zan-sidebar-paper-dark" } else { "zan-sidebar-paper-light" } }
-      let register = fn() {
-        let dark = model.dark()
-        let k = key(dark)
-        if !ui::has_image(k) { ui::add_image(k, sidebar_paper_png(dark)) }
-      }
-      paper.reacts(model.dark, fn(_dark : Bool) { register() })
-      let hook = ui::on_before_frame(register)
-      let _ = paper.owns(fn() { ui::remove_before_frame(hook) })
-      let _ = paper
-      .over(view::Live::Is(true))
-      .points(view::Live::Is(false))
-      .image(view::Live::By(fn() { Some((key(model.dark()), "", 0)) }))
-      let _ = paper.box(fn(grain : view::View) {
-        st_grain_tiles(grain, size, fn() { 1.0 }, paper=true)
-      })
+    layer.show(sidebar_paper, at_once=true, fn(grain : view::View) {
+      st_grain_tiles(grain, size, fn() { 1.0 }, paper=true, origin=full_origin)
     })
     // The custom Space's own grain strength follows its settings.
     let grain_a = shell_follow(layer, fn() { shell_grain_alpha(shell_space_theme(model).grain) }, instant=fn() { shell_space_theme_editing(model) })
-    layer.show(fn() { grain_a() > 0.0 }, fn(gr : view::View) {
-      st_grain_tiles(gr, size, grain_a)
+    layer.show(fn() { !sidebar_paper() && grain_a() > 0.0 }, fn(gr : view::View) {
+      st_grain_tiles(gr, size, grain_a, origin=full_origin)
     })
   })
 }

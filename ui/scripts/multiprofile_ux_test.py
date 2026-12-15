@@ -66,6 +66,7 @@ HARNESS_CODE = (
 #include <utility>
 #include <vector>
 
+#include "chrome/browser/ui/zan/zan_frame_theme_policy.h"
 #include "chrome/browser/ui/zan/zan_sidebar_mode_policy.h"
 #include "chrome/browser/ui/zan/zan_toast_policy.h"
 
@@ -895,9 +896,18 @@ int main() {
              !TryHandleBrowserShortcut(&member, IDC_FOCUS_SEARCH),
          "1k: UnregisterMemberBrowser stops member->host routing");
   RegisterMemberBrowser(&member, &host);
+  FrameThemeSpec paper_theme = MakeSolidFrameTheme(0xFFECEAE4u);
+  paper_theme.paper = true;
+  SetFrameThemeForBrowser(&host, paper_theme);
+  Expect(GetFrameThemeForBrowser(&host).has_value() &&
+             GetFrameThemeForBrowser(&host)->paper,
+         "1l0: SetFrameThemeForBrowser stores textured Paper theme");
   ClearTopToolbarStateForBrowser(&host);
   Expect(GetHostForMemberBrowser(&member) == nullptr,
          "1l: ClearTopToolbarStateForBrowser(host) clears dangling member->host entries");
+  Expect(!GetFrameThemeForBrowser(&host).has_value() &&
+             !GetFrameColorForBrowser(&host).has_value(),
+         "1l1: ClearTopToolbarStateForBrowser(host) clears FrameThemeMap and FrameColorMap");
   UnregisterShortcutHandler(&host, tok);
   UnregisterMemberBrowser(&member);
 

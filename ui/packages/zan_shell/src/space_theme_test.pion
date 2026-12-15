@@ -68,14 +68,15 @@ test "space theme: the frame and setFrameColor follow the kept theme, and a live
     t.run_for(300.0)
     let kept = frames[frames.length() - 1]
     let want = shell_ui::shell_theme_tint(0x3A6FD8FFL, false, 0.8)
-    let rgb = "{\"r\":\{(want >> 24) & 0xFFL},\"g\":\{(want >> 16) & 0xFFL},\"b\":\{(want >> 8) & 0xFFL}}"
-    debug_assert(kept != before && kept == rgb, "frame color follows the kept theme: \{kept}, wanted \{rgb}")
+    let rgb = "{\"r\":\{(want >> 24) & 0xFFL},\"g\":\{(want >> 16) & 0xFFL},\"b\":\{(want >> 8) & 0xFFL},"
+    debug_assert(kept != before && kept.starts_with(rgb) && kept.contains("\"grain\":0.4") && kept.contains("\"stops\":["), "frame color follows the kept theme: \{kept}, wanted prefix \{rgb}")
     // A preview (the editor's drag) paints at once, with no ease.
     let live = proto::SpaceTheme::{ ..proto::space_theme_unset(), points: [proto::space_theme_point_at(0.33, 0.5)], intensity: 0.8 }
     shell_ui::space_theme_preview.set(Some(shell_ui::SpaceThemePreview::{ owner: -1, space_id: "spB", theme: live }))
     t.frames(1, ms=16.0)
     let w2 = shell_ui::shell_theme_tint(live.points[0].rgba, false, 0.8)
-    debug_assert(frames[frames.length() - 1] == "{\"r\":\{(w2 >> 24) & 0xFFL},\"g\":\{(w2 >> 16) & 0xFFL},\"b\":\{(w2 >> 8) & 0xFFL}}", "preview paints the frame at once")
+    let w2_prefix = "{\"r\":\{(w2 >> 24) & 0xFFL},\"g\":\{(w2 >> 16) & 0xFFL},\"b\":\{(w2 >> 8) & 0xFFL},"
+    debug_assert(frames[frames.length() - 1].starts_with(w2_prefix), "preview paints the frame at once")
     shell_ui::space_theme_preview.set(None)
     t.dispose()
   })
@@ -167,7 +168,7 @@ test "space theme: the overlay's editor keeps each change through updateSpaceThe
 test "space theme: a Space forced dark paints the host frame dark under a light system, and a private window takes no preview" {
   with_zan_test_globals(fn() {
     lg::set_dark(Some(false))
-    let tint_json = fn(c : Int64) -> String { "{\"r\":\{(c >> 24) & 0xFFL},\"g\":\{(c >> 16) & 0xFFL},\"b\":\{(c >> 8) & 0xFFL}}" }
+    let tint_prefix = fn(c : Int64) -> String { "{\"r\":\{(c >> 24) & 0xFFL},\"g\":\{(c >> 16) & 0xFFL},\"b\":\{(c >> 8) & 0xFFL}," }
     for otr in [false, true] {
       let frames : Array[String] = []
       let store = SidebarStore::new(7310, fn(m, p) { if m == "setFrameColor" { frames.push(p) } }, fn(_, _, _, _) { () })
@@ -176,17 +177,17 @@ test "space theme: a Space forced dark paints the host frame dark under a light 
       t.run_for(300.0)
       // The kept theme is forced dark: the frame takes the dark tint though the system is light.
       let kept = frames[frames.length() - 1]
-      debug_assert(kept == tint_json(shell_ui::shell_theme_tint(0x3A6FD8FFL, true, 0.8)), "forced dark frame: \{kept}")
+      debug_assert(kept.starts_with(tint_prefix(shell_ui::shell_theme_tint(0x3A6FD8FFL, true, 0.8))) && kept.contains("\"dark\":true"), "forced dark frame: \{kept}")
       // Another window's editor previews this Space: a regular window follows it, a private one keeps its own.
       let live = proto::SpaceTheme::{ ..proto::space_theme_unset(), points: [proto::space_theme_point_at(0.33, 0.5)], intensity: 0.8 }
       shell_ui::space_theme_preview.set(Some(shell_ui::SpaceThemePreview::{ owner: -1, space_id: "spB", theme: live }))
       t.frames(1, ms=16.0)
       let now = frames[frames.length() - 1]
-      let previewed = tint_json(shell_ui::shell_theme_tint(live.points[0].rgba, false, 0.8))
+      let previewed = tint_prefix(shell_ui::shell_theme_tint(live.points[0].rgba, false, 0.8))
       if otr {
         debug_assert(now == kept, "private window ignores the preview: \{now}")
       } else {
-        debug_assert(now == previewed, "regular window follows the preview (auto: the light system): \{now}")
+        debug_assert(now.starts_with(previewed) && now.contains("\"dark\":false"), "regular window follows the preview (auto: the light system): \{now}")
       }
       shell_ui::space_theme_preview.set(None)
       t.dispose()
