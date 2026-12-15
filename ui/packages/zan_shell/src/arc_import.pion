@@ -1,0 +1,177 @@
+// "Import from Arc" in Settings > General (the Command Bar's "Import from Arc…" opens it): one press finds Arc's data
+// (when it is not where Arc keeps it, Choose File… asks for its StorableSidebar.json), then a switch per kind with what
+// Arc holds, all on; Import brings over what stays on and says what came over. The host (`arcImportScan`, `arcImportPick`, `arcImportRun`) reads Arc and writes Zan;
+// nothing of it in private windows.
+
+import "json"
+import "lg"
+import "shell_ui"
+import "ui"
+import "view"
+
+pub let ARC_IDLE : Int = 0
+pub let ARC_SCANNING : Int = 1
+pub let ARC_FOUND : Int = 2
+pub let ARC_IMPORTING : Int = 3
+pub let ARC_DONE : Int = 4
+pub let ARC_MISSING : Int = 5
+
+///| Counts as the host gives them: what Arc holds (scan) or what came over (run).
+#derive(Eq)
+pub struct ArcCounts {
+  pub spaces : Int
+  pub pinned : Int
+  pub favorites : Int
+  pub archived : Int
+  pub bookmarks : Int
+  pub settings : Int
+}
+
+#derive(Eq)
+pub struct ArcImport {
+  pub phase : Int
+  pub counts : ArcCounts
+  pub error : String
+  ///| The kinds switched off ("spaces", "favorites", "bookmarks", "archive", "settings").
+  pub off : Array[String]
+}
+
+pub fn arc_import_idle() -> ArcImport {
+  ArcImport::{ phase: ARC_IDLE, counts: ArcCounts::{ spaces: 0, pinned: 0, favorites: 0, archived: 0, bookmarks: 0, settings: 0 }, error: "", off: [] }
+}
+
+let arc_kw : String = "general import from arc; import…; browser migrate move switch spaces pinned tabs bookmarks favorites archive preferences"
+
+pub fn arc_import_matches(store : SidebarStore, query : String) -> Bool {
+  !store.is_off_the_record.get() && shell_ui::shell_settings_matches_filter(query, arc_kw)
+}
+
+#derive(Json)
+struct ArcRunParams {
+  spaces : Bool
+  favorites : Bool
+  bookmarks : Bool
+  archive : Bool
+  settings : Bool
+}
+
+fn arc_set(store : SidebarStore, phase : Int, method : String, params : String, off : Array[String]) -> Unit {
+  store.arc_import.set(ArcImport::{ ..store.arc_import.get(), phase, off, error: "" })
+  (store.invoke)(method, params)
+}
+
+///| The row's press: import what stays switched on when Arc's data was found, ask for Arc's file when it was not where
+///| Arc keeps it, else look for it (each kind switched on again).
+pub fn arc_import_go(store : SidebarStore) -> Unit {
+  let a = store.arc_import.get()
+  if a.phase == ARC_SCANNING || a.phase == ARC_IMPORTING {
+    return
+  } else if a.phase == ARC_FOUND {
+    let on = fn(k : String) { !a.off.contains(k) }
+    arc_set(store, ARC_IMPORTING, "arcImportRun", json::to_string(ArcRunParams::{
+      spaces: on("spaces"), favorites: on("favorites"), bookmarks: on("bookmarks"), archive: on("archive"), settings: on("settings"),
+    }), a.off)
+  } else {
+    arc_set(store, ARC_SCANNING, if a.phase == ARC_MISSING { "arcImportPick" } else { "arcImportScan" }, "{}", [])
+  }
+}
+
+///| Whether a kind Arc holds is still switched on (else there is nothing to import).
+fn arc_any_on(a : ArcImport) -> Bool {
+  let c = a.counts
+  for p in [("spaces", c.spaces), ("favorites", c.favorites), ("bookmarks", c.bookmarks), ("archive", c.archived), ("settings", c.settings)] {
+    if p.1 > 0 && !a.off.contains(p.0) { return true }
+  }
+  false
+}
+
+fn arc_count(v : json::JsonValue, key : String) -> Int {
+  json::as_int(json::obj_get(v, key).unwrap_or(json::JsonValue::JNull)).unwrap_or(0L).to_int()
+}
+
+///| Counts in a line: "4 Spaces · 37 tabs · 8 Favorites · 5 settings" (what comes to none left out).
+pub fn arc_summary(c : ArcCounts) -> String {
+  let parts : Array[String] = []
+  for p in [(c.spaces, "Space"), (c.pinned, "tab"), (c.favorites, "Favorite"), (c.bookmarks, "bookmark"), (c.archived, "archived tab"), (c.settings, "setting")] {
+    if p.0 > 0 { parts.push(p.0.to_string() + " " + p.1 + (if p.0 == 1 { "" } else { "s" })) }
+  }
+  parts.join(" · ")
+}
+
+fn arc_plural(n : Int, one : String) -> String {
+  n.to_string() + " " + one + (if n == 1 { "" } else { "s" })
+}
+
+///| The host's answer to `arcImportScan` / `arcImportPick` / `arcImportRun`.
+pub fn arc_import_reply(store : SidebarStore, method : String, ok : Bool, payload : String) -> Unit {
+  let cur = store.arc_import.get()
+  let v = json::parse(payload).unwrap_or(json::JsonValue::JNull)
+  let code = json::as_str(v).unwrap_or("")
+  let counts = ArcCounts::{
+    spaces: arc_count(v, "spaces"), pinned: arc_count(v, "pinned"), favorites: arc_count(v, "favorites"),
+    archived: arc_count(v, "archived"), bookmarks: arc_count(v, "bookmarks"), settings: arc_count(v, "settings"),
+  }
+  let found = ok && arc_summary(counts) != ""
+  let said = json::as_str(json::obj_get(v, "error").unwrap_or(json::JsonValue::JNull)).unwrap_or("")
+  if method == "arcImportRun" {
+    let error = if ok { "" } else if code != "" { code } else if said != "" { said } else { "import_failed" }
+    store.arc_import.set(ArcImport::{ ..cur, phase: ARC_DONE, counts, error })
+  } else if !ok && code != "arc_not_found" && code != "pick_cancelled" {
+    // (not a look's answer: the picker already open, the Profile not ready; nothing held, the press can be made again)
+    store.arc_import.set(ArcImport::{ ..cur, phase: ARC_IDLE, error: if code == "busy" { "" } else { code } })
+  } else {
+    store.arc_import.set(ArcImport::{ ..cur, phase: if found { ARC_FOUND } else { ARC_MISSING }, counts, error: if ok && !found { "nothing to import" } else { "" } })
+  }
+}
+
+///| A kind's row: what it is, how much, and (until imported) its switch, on to begin with.
+fn arc_kind_row(g : view::View, store : SidebarStore, key : String, icon : String, label : String, value : (ArcCounts) -> String, count : (ArcCounts) -> Int) -> Unit {
+  let st = fn() { store.arc_import.get() }
+  g.show(fn() { (st().phase == ARC_FOUND || st().phase == ARC_IMPORTING || st().phase == ARC_DONE) && count(st().counts) > 0 }, at_once=true, fn(slot : view::View) -> Unit {
+    let _ = slot.gap(0.0)
+    shell_ui::shell_settings_rule(slot)
+    shell_ui::shell_settings_row(slot, icon, label, fn(tr : view::View) -> Unit {
+      let _ = <ui::Text in={tr} size={13.0} lines={1} color_by=>{lg::surface_in(tr).ink_secondary} text_by=>{value(st().counts)} />
+      tr.show(fn() { st().phase != ARC_DONE }, at_once=true, fn(sw : view::View) -> Unit {
+        let turn = fn(on : Bool) -> Unit {
+          let off : Array[String] = if on { [] } else { [key] }
+          for k in st().off { if k != key { off.push(k) } }
+          store.arc_import.set(ArcImport::{ ..st(), off })
+        }
+        let _ = shell_ui::shell_settings_toggle(sw, fn() { !st().off.contains(key) }, turn, fn() { "Import " + label + ": " + (if st().off.contains(key) { "Off" } else { "On" }) })
+      })
+    }, icon_by=fn() { if st().phase == ARC_DONE && st().error == "" { shell_ui::ICON_CHECK } else { icon } })
+  })
+}
+
+///| Settings > General: the row and its press; once Arc's data is found, a switch per kind; what it did said under it.
+pub fn build_arc_import(parent : view::View, store : SidebarStore, matches : (String) -> Bool) -> Unit {
+  let st = fn() { store.arc_import.get() }
+  let busy = fn() { st().phase == ARC_SCANNING || st().phase == ARC_IMPORTING }
+  shell_ui::shell_settings_group_dyn(parent, "Import", fn() {
+    let a = st()
+    if a.phase == ARC_DONE && a.error == "" { "Imported " + arc_summary(a.counts) + "." }
+    else if a.phase == ARC_DONE { "Not all of it came over (" + a.error + "). Importing again adds no copies." }
+    else if a.error != "" { "Arc’s data could not be read (" + a.error + ")." }
+    else if a.phase == ARC_MISSING { "Arc’s data wasn’t found here. Choose its StorableSidebar.json (in Arc’s User Data folder) to import it." }
+    else if a.phase == ARC_FOUND || a.phase == ARC_IMPORTING { "Passwords and cookies stay in Arc. Arc’s files are not changed, and importing again adds no copies." }
+    else { "Spaces, pinned tabs, Favorites, bookmarks and settings. Passwords and cookies stay in Arc." }
+  }, fn() { matches(arc_kw) && !store.is_off_the_record.get() }, fn(g : view::View) -> Unit {
+    shell_ui::shell_settings_row(g, shell_ui::ICON_DOWNLOAD, "Import from Arc", fn(tr : view::View) -> Unit {
+      let ready = fn() { st().phase == ARC_FOUND || st().phase == ARC_IMPORTING }
+      let _ = shell_ui::sk_button(tr, fn() { if ready() { "Import from Arc Now" } else if st().phase == ARC_MISSING { "Choose Arc’s File" } else { "Find Arc Data" } },
+        fn() { arc_import_go(store) }, kind=shell_ui::SkButton::Primary, small=true, min_w=72.0,
+        disabled=fn() { busy() || (st().phase == ARC_FOUND && !arc_any_on(st())) },
+        text_by=fn() {
+          let p = st().phase
+          if p == ARC_SCANNING { "Looking…" } else if p == ARC_IMPORTING { "Importing…" } else if ready() { "Import" }
+          else if p == ARC_MISSING { "Choose File…" } else { "Import…" }
+        })
+    })
+    arc_kind_row(g, store, "spaces", shell_ui::ICON_LAYERS, "Spaces & Pinned Tabs", fn(c) { arc_plural(c.spaces, "Space") + " · " + arc_plural(c.pinned, "tab") }, fn(c) { c.spaces + c.pinned })
+    arc_kind_row(g, store, "favorites", shell_ui::ICON_STAR, "Favorites", fn(c) { c.favorites.to_string() }, fn(c) { c.favorites })
+    arc_kind_row(g, store, "bookmarks", shell_ui::ICON_BOOKMARK, "Bookmarks", fn(c) { c.bookmarks.to_string() }, fn(c) { c.bookmarks })
+    arc_kind_row(g, store, "archive", shell_ui::ICON_ARCHIVE, "Today & Archived Tabs", fn(c) { arc_plural(c.archived, "tab") }, fn(c) { c.archived })
+    arc_kind_row(g, store, "settings", shell_ui::ICON_SETTINGS, "Settings & Preferences", fn(c) { arc_plural(c.settings, "setting") }, fn(c) { c.settings })
+  })
+}

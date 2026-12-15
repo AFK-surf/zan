@@ -69,6 +69,7 @@ class ZoomController;
 
 namespace zan {
 
+class ZanArcImport;
 class ZanBoostManager;
 class ZanDownloadObserver;
 class ZanDragCardWidget;
@@ -548,6 +549,7 @@ class ZanInvarSidebar : public TabStripModelObserver,
   std::string cached_favorites_profile_id_;
   base::ListValue cached_spaces_;
   base::ListValue cached_favorites_;
+  bool cached_arc_card_dismissed_ = false;
   base::ListValue cached_folders_;
   base::ListValue cached_archived_tabs_;
   base::DictValue cached_tab_meta_by_url_;
@@ -568,6 +570,7 @@ class ZanInvarSidebar : public TabStripModelObserver,
   std::unique_ptr<ZanExtensionsBridge> extensions_bridge_;
   std::unique_ptr<ZanDownloadObserver> download_observer_;
   std::unique_ptr<ZanBoostManager> boost_manager_;
+  std::unique_ptr<ZanArcImport> arc_import_;
   std::unique_ptr<ZanEdgeSidebarController> edge_sidebar_controller_;
   std::string cached_omnibox_profile_id_;
   uint64_t omnibox_session_generation_ = 1;

@@ -1595,6 +1595,7 @@ pub struct SidebarStore {
   ///| The batch menu's Move to Space list is open (one of it and Move to Folder at a time).
   pub context_menu_spaces_open : signals::Signal[Bool]
   pub status_notice : signals::Signal[String]
+  pub arc_import : signals::Signal[ArcImport]
   pub confirm_delete_profile_id : signals::Signal[String]
   pub confirm_delete_space_id : signals::Signal[String]
   pub rename_profile_id : signals::Signal[String]
@@ -1780,6 +1781,7 @@ pub fn SidebarStore::new(
     context_menu_folders_open: signals::signal(false),
     context_menu_spaces_open: signals::signal(false),
     status_notice: signals::signal(""),
+    arc_import: signals::signal(arc_import_idle()),
     confirm_delete_profile_id: signals::signal(""),
     confirm_delete_space_id: signals::signal(""),
     rename_profile_id: signals::signal(""),
@@ -2080,6 +2082,12 @@ pub fn SidebarStore::handle_invoke_reply(
   }
   if method.starts_with("popup") {
     self.popup_reply(method, origin_space_epoch, ok, payload_json)
+    return
+  }
+  if method.starts_with("arcImport") {
+    // (an answer from before a Profile switch is not this Profile's)
+    if origin_profile == "" || origin_profile == self.active_profile_id.untracked() { arc_import_reply(self, method, ok, payload_json) }
+    else { self.arc_import.set(arc_import_idle()) }
     return
   }
   // (the capsule told as the sidebar lays out: no notice of its own, cleared or set, nor one from a host before it)

@@ -163,6 +163,9 @@ source_set("zan") {
   ]
   sources = [
     "zan_address_anchor_policy.h",
+    "zan_arc_import.cc",
+    "zan_arc_import.h",
+    "zan_arc_import_policy.h",
     "zan_boost_manager.cc",
     "zan_boost_manager.h",
     "zan_boost_policy.h",
@@ -281,6 +284,7 @@ source_set("zan") {
     "//chrome/browser/ui/browser_window:create_browser_window",
     "//chrome/browser/ui/extensions",
     "//chrome/browser/ui/navigator",
+    "//chrome/browser/ui/select_file_policy",
     "//chrome/browser/ui/tabs",
     "//chrome/browser/ui/tabs:tab_enums",
     "//chrome/browser/ui/tabs:tab_strip",
@@ -349,6 +353,7 @@ source_set("zan") {
     "//ui/gfx/codec",
     "//ui/gfx/geometry",
     "//ui/menus",
+    "//ui/shell_dialogs",
     "//ui/views",
     "//url",
   ]
