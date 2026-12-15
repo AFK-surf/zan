@@ -231,6 +231,8 @@ test "page menu surface: a pointer aiming at the open submenu keeps it open over
       let calls = PmCalls::{ calls: [] }
       let t = pm_tree(state, calls)
       t.draw()
+      // (its way in over, its rows where they rest: shell_menu_reveal)
+      t.run_for(300.0)
       let (ox, oy) = pm_at(t, "1Password")
       t.move_to(ox, oy)
       t.frame()
@@ -422,7 +424,8 @@ test "page menu surface: empty state never measures and 236x32 window escapes fi
       t.draw()
       let (_, y_back) = pm_at(t, "Back")
       let (_, y_inspect) = pm_at(t, "Inspect")
-      pm_check(y_inspect - y_back >= 300.0, "all 13 items laid out after resize (dy=\{y_inspect - y_back})")
+      // (drawn on its way in, shell_menu_reveal: MO_MENU_SCALE of where its rows are laid out)
+      pm_check(y_inspect - y_back >= 300.0 * shell_ui::MO_MENU_SCALE, "all 13 items laid out after resize (dy=\{y_inspect - y_back})")
       pm_check(pm_measured_calls(calls).length() == 1, "resizing to reported height emits 0 redundant measures")
       t.dispose()
 
@@ -502,7 +505,8 @@ test "page menu surface: warm reopen from empty lays out full height and width o
       t.draw()
       let (_, y0_b) = pm_at(t, "Row 0")
       let (_, y7_b) = pm_at(t, "Row 7")
-      pm_check(y7_b - y0_b >= 210.0, "menu B lays out all 8 rows on frame 1 (dy=\{y7_b - y0_b})")
+      // (drawn at the start of its way in, shell_menu_reveal: MO_MENU_SCALE of the 217pt its rows are laid out apart)
+      pm_check(y7_b - y0_b >= 210.0 * shell_ui::MO_MENU_SCALE, "menu B lays out all 8 rows on frame 1 (dy=\{y7_b - y0_b})")
       let m2 = pm_measured_calls(calls)
       pm_check(m2.length() == 2, "menu B emits 1 new pageMenuMeasured (got \{m2.length()})")
       pm_check(
@@ -519,7 +523,7 @@ test "page menu surface: warm reopen from empty lays out full height and width o
       t.draw()
       let (_, y0_c) = pm_at(t, "Same 0")
       let (_, y7_c) = pm_at(t, "Same 7")
-      pm_check(y7_c - y0_c >= 210.0, "menu C (same size as B) lays out all 8 rows on frame 1 (dy=\{y7_c - y0_c})")
+      pm_check(y7_c - y0_c >= 210.0 * shell_ui::MO_MENU_SCALE, "menu C (same size as B) lays out all 8 rows on frame 1 (dy=\{y7_c - y0_c})")
       let m3 = pm_measured_calls(calls)
       pm_check(m3.length() == 3, "menu C emits 1 new pageMenuMeasured after park (got \{m3.length()})")
       pm_check(

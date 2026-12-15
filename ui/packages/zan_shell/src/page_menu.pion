@@ -771,6 +771,19 @@ fn build_page_menu_card_with(
     .shadow(view::Live::By(fn() { if dark() { (2.8, 1.0, 0x00000066L) } else { (2.8, 1.0, 0x00000026L) } }))
     .shadow_outside(true)
     .on_wheel(fn(_w) { () })
+    // Each opening unfolds from the pointer's corner (a submenu from its row's side) as the sidebar's menus do: the
+    // window is kept warm between menus, so its rows arriving is the opening, their going (the window parked, the host
+    // pushing it empty first) its end; a submenu's level shown for another parent row is another. Rows the host builds
+    // again while it is open (a new epoch, the same menu: RebuildMenu) are no new opening.
+    let shown = fn() -> Bool { state.get().epoch > 0 && page_menu_level_items(state.get(), level).length() > 0 }
+    let parent_rows = fn() -> String {
+      let path = state.get().path
+      let rows : Array[String] = []
+      for k in 0..<level.min(path.length()) { rows.push(path[k].to_string()) }
+      rows.join(",")
+    }
+    shell_ui::shell_menu_reveal(card, fn() { (0.0, 0.0) }, key_by=fn() { if shown() { "open:" + parent_rows() } else { "" } },
+      ready_by=fn() { shown() && (match card.laid_size_told() { Some(size) => size.1 > 0.0, None => false }) })
     // Anything that changes the menu but this card's own step drops what is pending, as the pointer leaving does.
     card.reacts(fn() { state.get() }, fn(st) {
       match own.v {
