@@ -85,9 +85,11 @@ play                IconPlay                      filled
 
 # Filled: states and selections
 alert-circle-filled IconExclamationCircle         filled
+archive-filled      IconArchive1                  filled
 bookmark-filled     IconBookmark                  filled
 check-circle-filled IconCircleCheck               filled
 command-filled      IconCmd                       filled
+download-filled     IconShareArrowDown            filled
 info-filled         IconCircleInfo                filled
 lock-filled         IconLock                      filled
 palette-filled      IconColorPalette              filled

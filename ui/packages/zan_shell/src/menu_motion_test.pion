@@ -28,7 +28,7 @@ fn mm_open(t : ui::Tester, kind : String) -> Unit {
     let (x, y, _, h) = t.get(view::Role::Button, label="Alpha").rect
     t.right_click(x + 4.0, y + h / 2.0)
   } else {
-    t.click(view::Role::Button, label=if kind == "library" { "Library" } else { "Zan Menu" })
+    t.click(view::Role::Button, label=if kind == "create" { "Create New" } else { "Zan Menu" })
   }
 }
 
@@ -59,7 +59,7 @@ fn mm_idle(t : ui::Tester, label : String) -> Unit {
 test "menus unfold from what opened them, fold back into it, take no press on the way out and rest at 0 Hz" {
   with_zan_test_globals(fn() {
     for dark in [false, true] {
-      for kind in ["library", "app", "tab"] {
+      for kind in ["create", "app", "tab"] {
         let label = kind + (if dark { " dark" } else { " light" })
         let calls : Array[String] = []
         let store = SidebarStore::new(5501, fn(m : String, p : String) { calls.push(m + ":" + p) }, fn(_, _, _, _) { () })
@@ -81,7 +81,7 @@ test "menus unfold from what opened them, fold back into it, take no press on th
           debug_assert(w - prev_w <= rw * 0.07 || prev_w == 0.0, "\{label}: no frame jumps (\{prev_w} -> \{w})")
           prev_w = w
           // (the point it was opened from stays where it is)
-          if kind == "library" {
+          if kind == "create" {
             debug_assert((y + h - (ry + rh)).abs() < 0.6, "\{label}: its foot stays on its button (\{y + h} vs \{ry + rh})")
           } else if kind == "app" {
             debug_assert((y - ry).abs() < 0.6, "\{label}: its top stays under its button (\{y} vs \{ry})")
@@ -130,7 +130,7 @@ test "menus: reduced motion keeps them their size, the host's popup taking one o
     store.apply_snapshot(fm_snapshot())
     t.run_for(300.0)
     t.set_reduce_motion(true)
-    mm_open(t, "library")
+    mm_open(t, "create")
     let frames = mm_frames(t, 300.0)
     let (_, _, rw, rh) = frames[frames.length() - 1]
     for r in frames {
@@ -189,18 +189,18 @@ test "menus: another menu opened as one leaves comes in on its own card, at its 
     let (tx, ty, tw, th, _) = mm_panel(t, false).unwrap_or((0.0, 0.0, 0.0, 0.0, 0.0))
     t.key(ui::key_escape)
     t.run_for(300.0)
-    // Library, then Escape, then a frame into its way out, the tab menu.
-    mm_open(t, "library")
+    // Create New, then Escape, then a frame into its way out, the tab menu.
+    mm_open(t, "create")
     t.run_for(300.0)
     t.key(ui::key_escape)
     t.frame(ms=1000.0 / 60.0)
     mm_open(t, "tab")
     let frames = mm_panel_frames(t, 300.0)
-    debug_assert(store.context_menu_kind.get() == "tab" && frames.length() > 4, "the tab menu opens as Library leaves")
+    debug_assert(store.context_menu_kind.get() == "tab" && frames.length() > 4, "the tab menu opens as Create New leaves")
     for r in frames {
       let (x, y, w, h, _) = r
       debug_assert(w <= tw + 0.5 && h <= th + 0.5 && h >= th * shell_ui::MO_MENU_SCALE - 0.5,
-        "every frame is the tab menu's own card, never Library's (\{w}x\{h} vs \{tw}x\{th})")
+        "every frame is the tab menu's own card, never Create New's (\{w}x\{h} vs \{tw}x\{th})")
       debug_assert((x - tx).abs() < 0.6 && (y - ty).abs() < 0.6, "every frame hangs where the tab menu rests, on the pointer (\{x},\{y} vs \{tx},\{ty})")
     }
     let (_, _, w1, h1, _) = frames[frames.length() - 1]
@@ -298,7 +298,7 @@ test "menus: reduced motion fades in within 150ms; the host's popup flipped abov
     store.apply_snapshot(fm_snapshot())
     t.run_for(300.0)
     t.set_reduce_motion(true)
-    mm_open(t, "library")
+    mm_open(t, "create")
     let frames = mm_panel_frames(t, 300.0)
     let mut whole_at = -1
     for i in 0..<frames.length() {

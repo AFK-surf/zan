@@ -1558,8 +1558,8 @@ pub struct SidebarStore {
   pub top_toolbar_requires_own_window : signals::Signal[Bool]
   pub sidebar_expand_on_hover : signals::Signal[Bool]
   pub split_active : signals::Signal[Bool]
-  pub archive_drawer_open : signals::Signal[Bool]
-  pub archive_page : signals::Signal[Int]
+  /// The Library over the sidebar (library_view.pion): its Downloads, Spaces, Boosts and Archived Tabs.
+  pub library_open : signals::Signal[Bool]
   pub archived_total_count : signals::Signal[Int]
   pub new_folder_open : signals::Signal[Bool]
   pub new_space_open : signals::Signal[Bool]
@@ -1654,7 +1654,6 @@ pub struct SidebarStore {
   pub favorite_ids : signals::Signal[Array[String]]
   pub folder_ids : signals::Signal[Array[String]]
   pub archived_ids : signals::Signal[Array[String]]
-  pub visible_archived_ids : signals::Signal[Array[String]]
   pub tabs_by_id : signals::Ref[Map[Int, TabItem]]
   pub live_tab_ids : signals::Keyed[Int]
   pub visible_tab_ids : signals::Keyed[Int]
@@ -1751,8 +1750,7 @@ pub fn SidebarStore::new(
     top_toolbar_requires_own_window: signals::signal(false),
     sidebar_expand_on_hover: signals::signal(false),
     split_active: signals::signal(false),
-    archive_drawer_open: signals::signal(false),
-    archive_page: signals::signal(0),
+    library_open: signals::signal(false),
     archived_total_count: signals::signal(0),
     new_folder_open: signals::signal(false),
     new_space_open: signals::signal(false),
@@ -1835,7 +1833,6 @@ pub fn SidebarStore::new(
     favorite_ids: signals::signal([]),
     folder_ids: signals::signal([]),
     archived_ids: signals::signal([]),
-    visible_archived_ids: signals::signal([]),
     tabs_by_id: signals::ref_new(Map::new()),
     live_tab_ids: signals::keyed(),
     visible_tab_ids: signals::keyed(),
@@ -2195,35 +2192,6 @@ pub fn SidebarStore::handle_invoke_reply(
   } else {
     self.status_notice.set(format_invoke_error(method, payload_json))
   }
-}
-
-pub fn SidebarStore::sync_visible_archived(self : SidebarStore, all_ids : Array[String], page : Int) -> Unit {
-  let page_size = 20
-  let total = all_ids.length()
-  let max_page = if total <= 0 { 0 } else { (total - 1) / page_size }
-  let clamped = if page < 0 { 0 } else if page > max_page { max_page } else { page }
-  if clamped != self.archive_page.get() {
-    self.archive_page.set(clamped)
-  }
-  let start = clamped * page_size
-  let end = if start + page_size < total { start + page_size } else { total }
-  let out : Array[String] = []
-  let mut i = start
-  while i < end {
-    out.push(all_ids[i])
-    i = i + 1
-  }
-  set_str_array_if_changed(self.visible_archived_ids, out)
-}
-
-pub fn SidebarStore::show_more_archived(self : SidebarStore) -> Unit {
-  let next_page = self.archive_page.get() + 1
-  self.sync_visible_archived(self.archived_ids.get(), next_page)
-}
-
-pub fn SidebarStore::show_prev_archived(self : SidebarStore) -> Unit {
-  let prev_page = self.archive_page.get() - 1
-  self.sync_visible_archived(self.archived_ids.get(), prev_page)
 }
 
 pub fn SidebarStore::archived_signal(self : SidebarStore, aid : String) -> signals::Signal[ArchivedTabItem] {
@@ -2887,17 +2855,11 @@ fn SidebarStore::apply_snapshot_inner(self : SidebarStore, snap : SidebarSnapsho
   let cur_spaces = self.space_ids.untracked()
   let cur_favs = self.favorite_ids.untracked()
   let cur_folders = self.folder_ids.untracked()
-  let cur_archived = self.archived_ids.untracked()
 
   let prev_profile = self.active_profile_id.untracked()
   let prev_space = self.active_space_id.untracked()
-  let mut archive_page_reset = false
   if prev_profile != "" && prev_profile != snap.active_profile_id {
-    self.archive_drawer_open.set(false)
-    if self.archive_page.untracked() != 0 {
-      self.archive_page.set(0)
-      archive_page_reset = true
-    }
+    self.library_open.set(false)
     self.new_folder_open.set(false)
     reset_field_clean(self.new_folder_field, "")
     self.new_space_open.set(false); self.new_space_in_flight.v = false; self.new_space_epoch.v += 1
@@ -2930,13 +2892,6 @@ fn SidebarStore::apply_snapshot_inner(self : SidebarStore, snap : SidebarSnapsho
     self.rename_profile_id.set("")
     set_field_if_changed(self.rename_profile_field, "")
   }
-  if cur_archived.length() == 0 && self.archive_drawer_open.untracked() {
-    self.archive_drawer_open.set(false)
-    if self.archive_page.untracked() != 0 {
-      self.archive_page.set(0)
-      archive_page_reset = true
-    }
-  }
 
   let ctx_kind = self.context_menu_kind.untracked()
   if ctx_kind != "" {
@@ -2957,10 +2912,10 @@ fn SidebarStore::apply_snapshot_inner(self : SidebarStore, snap : SidebarSnapsho
     } else if ctx_kind == "fitem" && ctx_id.starts_with("fitem:") {
       self.folder_item_signals.contains(ctx_id)
     } else {
-      // (the sidebar's own menus are for no one row: the recent downloads, the foot's Library and Create New, the More
-      // Spaces picker and the app menu stay open through every snapshot of the same Profile and Space: focus, a title,
-      // a favicon, a download's progress; a Profile, Space or tab switch closed them above)
-      ctx_kind == "downloads" || ctx_kind == "library" || ctx_kind == "create" || ctx_kind == "spaces" || ctx_kind == "app"
+      // (the sidebar's own menus are for no one row: the foot's Create New, the More Spaces picker and the app menu stay
+      // open through every snapshot of the same Profile and Space: focus, a title, a favicon, a download's progress; a
+      // Profile, Space or tab switch closed them above)
+      ctx_kind == "create" || ctx_kind == "spaces" || ctx_kind == "app"
     }
     if !still_exists {
       if self.popup.opening.v is Some(req) && req.submitted && req.profile == snap.active_profile_id {
@@ -3245,9 +3200,6 @@ fn SidebarStore::apply_snapshot_inner(self : SidebarStore, snap : SidebarSnapsho
     }
   }
   self.archived_total_count.set(snap.archived_total_count)
-  if !archived_same || archive_page_reset {
-    self.sync_visible_archived(cur_archived, self.archive_page.untracked())
-  }
 
   if snap.top_inset > 0 {
     self.top_inset.set(snap.top_inset)

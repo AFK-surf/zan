@@ -776,9 +776,9 @@ int main(int argc, const char **argv) {
     detach(sidFilter);
     [winFilter close];
 
-    // Gate 13: 6-Space 240pt sidebar keeps Zen's foot (Library, every Space, Create New) whole, Default & Archive (4)
-    // readable (>= 40pt) in the Library menu, exposes real AXPress-able Space Work 1, AND dragging Today Tab 3 before
-    // Tab 1 emits moveTab!
+    // Gate 13: 6-Space 240pt sidebar keeps Zen's foot (Library, every Space, Create New) whole, the Library's Archived
+    // Tabs and its archived tab readable (>= 40pt), exposes real AXPress-able Space Work 1, AND dragging Today Tab 3
+    // before Tab 1 emits moveTab!
     NSWindow *winR4 = [[NSWindow alloc] initWithContentRect:NSMakeRect(160, 160, 240, 720)
                                                   styleMask:NSWindowStyleMaskTitled
                                                     backing:NSBackingStoreBuffered
@@ -821,25 +821,31 @@ int main(int argc, const char **argv) {
               NSWidth(libF), NSWidth(newF));
       return 40;
     }
-    // The profile and Archive (4) live in the Library menu (Zen's): reachable and readable there, then closed again.
+    // The archive lives in the Library laid over the sidebar: its Archived Tabs reachable and readable there, then the
+    // Library closed again.
     BOOL libOk = [libBtnR4 accessibilityPerformPress];
-    pump(0.25);
+    pump(0.45);
     (void)[vR4 accessibilityChildren];
     pump(0.10);
-    id defBtnR4 = ax_find_button(vR4, @"Default");
-    id arcBtnR4 = ax_find_button(vR4, @"Archive (4)");
-    if (!libOk || !defBtnR4 || !arcBtnR4) {
-      fprintf(stderr, "FAIL: Gate 13 — Library menu missing Default/Archive (4) (press=%d)\n", libOk);
+    id arcBtnR4 = ax_find_button(vR4, @"Archived Tabs");
+    BOOL arcOk = arcBtnR4 != nil && [arcBtnR4 accessibilityPerformPress];
+    pump(0.35);
+    (void)[vR4 accessibilityChildren];
+    pump(0.10);
+    id resBtnR4 = ax_find_button(vR4, @"Restore C1");
+    if (!libOk || !arcOk || !resBtnR4) {
+      fprintf(stderr, "FAIL: Gate 13 — Library missing Archived Tabs/Restore C1 (press=%d archived=%d)\n", libOk, arcOk);
       return 40;
     }
-    NSRect defF = [defBtnR4 accessibilityFrame], arcF = [arcBtnR4 accessibilityFrame];
-    if (NSWidth(defF) < 40.0 || NSWidth(arcF) < 40.0) {
-      fprintf(stderr, "FAIL: Gate 13 — Library menu rows crushed (Default=%.1f Archive=%.1f)\n",
-              NSWidth(defF), NSWidth(arcF));
+    NSRect arcF = [arcBtnR4 accessibilityFrame], resF = [resBtnR4 accessibilityFrame];
+    // (at 240pt the rail carries its glyphs alone: a 36pt button; the row says its words)
+    if (NSWidth(arcF) < 32.0 || NSWidth(resF) < 40.0) {
+      fprintf(stderr, "FAIL: Gate 13 — Library crushed (Archived Tabs=%.1f Restore C1=%.1f)\n",
+              NSWidth(arcF), NSWidth(resF));
       return 40;
     }
     [libBtnR4 accessibilityPerformPress];
-    pump(0.25);
+    pump(0.45);
     (void)[vR4 accessibilityChildren];
     pump(0.10);
     g_last_profile_switch[0] = '\0';

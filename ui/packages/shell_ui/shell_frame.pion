@@ -3464,6 +3464,8 @@ fn build_sidebar_contents(
   windows_flyout~ : () -> Bool = fn() { false },
   external_tab_drag~ : () -> Bool = fn() { false },
   external_tab_drag_commits~ : () -> Bool = fn() { false },
+  covered~ : () -> Bool = fn() { false },
+  cover_slot~ : Option[(view::View) -> Unit] = None,
 ) -> Unit {
   // Tab drag state shared by every row of this sidebar. `edge`: the room between the window edge and the rows
   // that still takes their presses (the docked sidebar's inset; 0 in the drawer).
@@ -3487,6 +3489,15 @@ fn build_sidebar_contents(
       }
     }
     tab_drags.v = keep
+  })
+  // (all of it above the foot's bar, given up while something the host lays over it covers it (the Library): no
+  // press, no keyboard focus, nothing read out, none of it lit by the pointer under the cover)
+  let outer = sb
+  let sb = outer.box(fn(body : view::View) -> Unit {
+    let _ = body.fill().gap(view::Live::Is(SP_0))
+    .presses(view::Live::By(fn() { !covered() }))
+    .in_use(view::Live::By(fn() { !covered() }))
+    .hides(view::Live::By(covered))
   })
   // 1. Top row: traffic-light clearance + navigation (docked only), then the address field.
   if include_top_row {
@@ -4280,13 +4291,18 @@ fn build_sidebar_contents(
     Some(cb) => cb(sb)
     None => ()
   }
+  // (what the host lays over all of that: over it, under the foot's bar and the Spaces' tips)
+  match cover_slot {
+    Some(cb) => cb(outer)
+    None => ()
+  }
 
   // 5. Space bar: optional host leading pill(s), the Spaces as dots in the center (the active one the biggest), and
   //    trailing search/action icon(s) on the right — one clean 40pt row.
-  build_space_carousel_bar(sb, model, emit, leading_slot=bar_leading_slot, trailing_slot=bar_trailing_slot, reserved=bar_reserved, bar_inset=bar_inset)
+  build_space_carousel_bar(outer, model, emit, leading_slot=bar_leading_slot, trailing_slot=bar_trailing_slot, reserved=bar_reserved, bar_inset=bar_inset)
 
   // 6. The held tab row, drawn last over the whole sidebar (outside the tab list's clip).
-  build_tab_drag_ghost(sb, model, dr)
+  build_tab_drag_ghost(outer, model, dr)
 }
 
 ///| The sidebar's foot (Zen's `#zen-sidebar-foot-buttons`, 32pt, 4pt apart): the host's button at its start, every
@@ -4687,6 +4703,14 @@ pub fn build_omnibox_palette(
   })
 }
 
+///| What the host lays over the sidebar between its top row and its foot's bar (the Library): while `on`, all it covers
+///| takes no press, no keyboard focus and is read out by none; `build` makes it in its slot (as wide as the sidebar),
+///| told where the top row ends down from the sidebar's top.
+pub struct ShellCover {
+  pub on : () -> Bool
+  pub build : (view::View, () -> Double) -> Unit
+}
+
 ///| building a page column. Reuses the exact Space-tinted frame ground,
 ///| traffic-light inset, flat navigation buttons, non-glass `build_address_capsule`,
 ///| Favorites grid, Folders, Today divider, tab rows, and Space carousel bar.
@@ -4712,8 +4736,10 @@ pub fn build_embedded_sidebar(
   external_tab_drag_commits~ : () -> Bool = fn() { false },
   rail~ : Option[ShellRail] = None,
   window_frame~ : Option[() -> (Double, Double, Double, Double)] = None,
+  cover~ : Option[ShellCover] = None,
 ) -> Unit {
   let model = shell_model_with_space_mode(model)
+  let covered = match cover { Some(c) => c.on, None => fn() { false } }
   let windows_flyout = fn() { ui::platform() == 3 && !(model.dock)().sidebar_open }
   let toolbar_height = fn() { if windows_flyout() { 36.0 } else { SHELL_TOP_ROW_H } }
   let frame_built : signals::Ref[Bool] = ui::ref_new(false)
@@ -4880,16 +4906,27 @@ pub fn build_embedded_sidebar(
           bar_trailing_slot=bar_trailing_slot,
           bar_reserved=bar_reserved,
           bar_inset=fn() { eff_trailing_inset() - SHELL_DOCKED_TRAILING_INSET },
-          hovered=fn() { sb_hovered.get() },
+          hovered=fn() { sb_hovered.get() && !covered() },
           sidebar_paper=sidebar_paper,
           windows_flyout=windows_flyout,
+          covered=covered,
+          // (the cover reaches out over the sidebar's own edges, from where its top row ends down to the foot's bar)
+          cover_slot=match cover {
+            Some(c) => Some(fn(outer : view::View) -> Unit {
+              let _ = outer.box(fn(slot : view::View) -> Unit {
+                let _ = slot.over_at(view::Live::By(fn() { (Some(SP_0 - SP_8), Some(SP_0), Some(SP_0 - eff_trailing_inset()), Some(SP_32 + SP_4)) }))
+                (c.build)(slot, fn() { eff_top_inset() + toolbar_height() + lights_pad() + SP_4 })
+              })
+            })
+            None => None
+          },
           external_tab_drag=external_tab_drag,
           external_tab_drag_commits=external_tab_drag_commits,
           address=Some(fn(p : view::View) -> Unit {
             p.show(addr_visible, at_once=true, fn(row : view::View) -> Unit {
               let _ = row.row(view::Live::Is(true)).rigid().height(view::Live::Is(Some(SHELL_ADDRESS_H)))
               .margin(view::Live::By(fn() { (if windows_flyout() { 3.0 } else { SP_0 }, SP_0, SP_0, 1.0) }))
-              build_address_capsule(row, model, emit, hooks, revealed=fn() { sb_hovered.get() }, sidebar_paper=sidebar_paper, windows_flyout=windows_flyout)
+              build_address_capsule(row, model, emit, hooks, revealed=fn() { sb_hovered.get() && !covered() }, sidebar_paper=sidebar_paper, windows_flyout=windows_flyout)
             })
           }),
         )

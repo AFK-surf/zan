@@ -706,9 +706,14 @@ fn sp_strip_item(
   })
 }
 
-///| The search field: a recessed capsule that, focused, rises to the raised face with a hairline and its caret; the
-///| full focus ring only when the keyboard brought it there (Tab), as every other control here.
 fn sp_filter_bar(parent : view::View, ff : ui::Field) -> Unit {
+  shell_search_bar(parent, ff, fn() { "Find a setting" }, "Filter Settings")
+}
+
+///| The search field: a recessed capsule that, focused, rises to the raised face with a hairline and its caret; the
+///| full focus ring only when the keyboard brought it there (Tab), as every other control here. `on_field`
+///| takes the field's own node as it is made (the keys that move along the list it searches).
+pub fn shell_search_bar(parent : view::View, ff : ui::Field, placeholder_by : () -> String, label : String, on_field? : (view::View) -> Unit) -> Unit {
   let h = SK_CTRL_H + SP_2
   let _ = parent.box(fn(host : view::View) -> Unit {
     let typed_ref : signals::Ref[Option[view::View]] = ui::ref_new(None)
@@ -737,17 +742,19 @@ fn sp_filter_bar(parent : view::View, ff : ui::Field) -> Unit {
       let typed = ui::field(
         fwrap,
         ff,
-        placeholder="Find a setting",
+        placeholder_by=placeholder_by,
         font_size=TX_BODY,
         max_lines=1,
         enter_sends=true,
-        label="Filter Settings",
+        label=label,
         colors_by=fn() {
           let s = lg::surface_in(fwrap)
           (s.ink, sk_ink_soft(lg::is_dark_in(fwrap)), s.accent)
         },
       )
       typed_ref.v = Some(typed)
+      typed.owns(fn() { typed_ref.v = None }) |> ignore
+      if on_field is Some(f) { f(typed) }
     })
     // (after the field is made: what the ring reads is its focus)
     let _ = host.ring(view::Live::By(fn() {

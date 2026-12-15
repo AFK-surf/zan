@@ -112,20 +112,6 @@ pub fn zan_space_preset_at(idx : Int) -> (Int64, proto::SpaceTheme) {
   (accent, proto::SpaceTheme::{ points, mode: pr.theme.mode, grain: pr.theme.grain, intensity: pr.theme.intensity })
 }
 
-pub fn zan_active_profile_display_name(store : SidebarStore) -> String {
-  let pid = store.active_profile_id.get()
-  if pid == "" {
-    return "Default"
-  }
-  for pr_id in store.profile_ids.get() {
-    let pr = store.profile_signal(pr_id).get()
-    if pr.id == pid && pr.name != "" {
-      return pr.name
-    }
-  }
-  pid
-}
-
 pub fn zan_effective_space_id(snap : SidebarSnapshot) -> String {
   if snap.active_space_id != "" {
     return snap.active_space_id
@@ -1201,9 +1187,6 @@ fn ctx_sub_list_h(n : Int) -> Double {
 /// The space above and below a menu's dividers.
 let CTX_DIVIDER_SPACE : Double = 5.0
 
-/// What a divider takes up in a menu's column: its line and the space round it.
-let CTX_DIVIDER_H : Double = 1.0 + 2.0 * CTX_DIVIDER_SPACE
-
 /// The active Space's own color for the menus it opens (Arc's menus take it: the lit row's wash, the dividers, the
 /// shortcuts), None for Paper (no color of its own: the menus keep the neutral ink) or before a Space is known. The
 /// same color the frame takes (`zan_space_preset_at`: the n-th Space of the Profile, the first on Paper).
@@ -1441,45 +1424,18 @@ fn build_sidebar_context_menu(
     // 2-3. An Essential's menu and a folder's saved link's (shared with the host's popup: context_menu.pion)
     build_essential_menu_rows(body, store, kind_by, target_by, fn() { store.close_context_menu() })
 
-    // 4. The foot's Library (Zen's `zen-library-button`): the profile (its settings), the archive, Search Tabs,
-    //    Downloads (the recent downloads' card, 5a).
-    body.show(fn() { kind_by() == "library" }, at_once=true, fn(lm : view::View) -> Unit {
-      // (the arrows move along its rows; opened by the keys, they start on its first)
-      let arrows = sidebar_button_menu(lm)
-      let _ = lm.gap(view::Live::Is(1.0))
-      sidebar_ctx_row(lm, fn() { zan_active_profile_display_name(store) }, fn() { shell_ui::ICON_USER }, fn() {
-        store.close_context_menu()
-        (store.invoke)("openCommandOverlay", json_obj_overlay("settings", "all"))
-      })
-      lm.show(fn() { store.archived_total_count.get() > 0 }, at_once=true, fn(aw : view::View) -> Unit {
-        sidebar_ctx_row(aw, fn() { "Archive (\{store.archived_total_count.get()})" }, fn() { shell_ui::ICON_ARCHIVE }, fn() {
-          store.close_context_menu()
-          zan_close_inline_creators(store)
-          store.archive_drawer_open.set(!store.archive_drawer_open.untracked())
-        })
-      })
-      sidebar_ctx_divider(lm)
-      sidebar_ctx_row(lm, fn() { "Search Tabs" }, fn() { shell_ui::ICON_SEARCH }, fn() {
-        store.close_context_menu()
-        (store.invoke)("openCommandOverlay", json_obj_overlay("command", "tabs"))
-      })
-      // (the recent downloads, hung from the same button, with what can be done with each and All Downloads)
-      sidebar_ctx_row(lm, fn() { "Downloads" }, fn() { shell_ui::ICON_DOWNLOAD }, fn() { store.select_context_menu("downloads", "") })
-      sidebar_enter_menu(lm, root, store, menu_opener.v is Some((_, true)), fn() { arrows.focus_first(visible=true) })
-    })
-
     // 5. The foot's `+` (Zen's `zenCreateNewPopup`): New Space, New Folder, then New Tab.
     body.show(fn() { kind_by() == "create" }, at_once=true, fn(cm : view::View) -> Unit {
       let _ = cm.gap(view::Live::Is(1.0))
       cm.show(fn() { !store.is_off_the_record.get() }, at_once=true, fn(sw : view::View) -> Unit {
         sidebar_ctx_row(sw, fn() { "New Space" }, fn() { shell_ui::ICON_LAYERS }, fn() {
-          store.close_context_menu(); store.archive_drawer_open.set(false); zan_close_inline_creators(store)
+          store.close_context_menu(); store.library_open.set(false); zan_close_inline_creators(store)
           store.new_space_epoch.v += 1; store.new_space_in_flight.v = false; store.new_space_open.set(true); store.sidebar_new_space_field.focus()
         })
       })
       sidebar_ctx_row(cm, fn() { "New Folder" }, fn() { shell_ui::ICON_FOLDER }, fn() {
         store.close_context_menu()
-        store.archive_drawer_open.set(false)
+        store.library_open.set(false)
         zan_close_inline_creators(store)
         store.new_folder_open.set(true)
         store.new_folder_field.focus()
@@ -1490,9 +1446,6 @@ fn build_sidebar_context_menu(
         (store.invoke)("createTab", "{}")
       })
     })
-
-    // 5a. The foot's Downloads: the recent downloads and All Downloads.
-    zan_dl_popover(body, root, store, kind_by, fn() { menu_opener.v is Some((_, true)) })
 
     // 5b. App menu (Zen's `...`): the browser's own commands, each with the shortcut it really has.
     // A keyboard menu: the arrows move along its rows, Escape closes it, and so does the
@@ -1706,77 +1659,6 @@ fn build_sidebar_footer(sb : view::View, store : SidebarStore) -> Unit {
     />.allow_ellipsis(view::Live::Is(true))
   })
 
-  // Flat inline Archive tray when opened from the bottom bar.
-  sb.show(
-    fn() { store.archive_drawer_open.get() && store.archived_total_count.get() > 0 },
-    at_once=true,
-    fn(tray : view::View) -> Unit {
-      let _ = tray
-      .padding(view::Live::Is((0.0, 0.0, 0.0, 0.0)))
-      .margin(view::Live::Is((0.0, 4.0, 0.0, 4.0)))
-      .gap(view::Live::Is(2.0))
-      .radius(view::Live::Is(12.0))
-      .max_height(view::Live::Is(Some(160.0)))
-      .clips(view::Live::Is(true))
-      .rigid()
-      .ground(view::Live::By(fn() { shell_ui::shell_wash(lg::is_dark_in(tray)) }))
-      let _ = shell_ui::shell_scroll_box(tray, dark_by=fn() { lg::is_dark_in(tray) }, fn(sc : view::View) -> Unit {
-        let _ = sc.gap(view::Live::Is(2.0))
-        sc.each(
-          fn() { store.visible_archived_ids.get() },
-          fn(aid : String) { aid },
-          fn(row : view::View, aid_sig : signals::Signal[String]) -> Unit {
-            let _ = row
-            .row(view::Live::Is(true))
-            .lines_up(view::Live::Is(Some(view::Along::Middle)))
-            .gap(view::Live::Is(4.0))
-            .rigid()
-            let _ = headless::button(
-              row,
-              fn() {
-                let ar = store.archived_signal(aid_sig.get()).get()
-                "Restore " + ar.title
-              },
-              fn(_e) -> Unit {
-                (store.invoke)("restoreArchivedTab", json_obj_str("id", aid_sig.untracked()))
-              },
-              fn(b : view::View, btn : headless::Button) -> Unit {
-                let _ = b
-                .grow(view::Live::Is(1.0))
-                .basis(view::Live::Is(Some(0.0)))
-                .min_width(view::Live::Is(Some(0.0)))
-                .height(view::Live::Is(Some(36.0)))
-                .padding(view::Live::Is((10.0, 0.0, 10.0, 0.0)))
-                .radius(view::Live::Is(12.0))
-                .lines_up(view::Live::Is(Some(view::Along::Start)))
-                .lies_along(view::Live::Is(view::Lies::Middle))
-                .ground(view::Live::By(fn() {
-                  if btn.hovered() || btn.pressed() { shell_ui::shell_wash_hover(lg::is_dark_in(b)) } else { 0L }
-                }))
-                let _ = <ui::Text
-                  in={b}
-                  size={12.0}
-                  color_by=>{lg::surface_in(b).ink}
-                  text_by=>{store.archived_signal(aid_sig.get()).get().title}
-                />.allow_ellipsis(view::Live::Is(true))
-              },
-            )
-          },
-          at_once=true,
-        )
-      })
-      tray.show(fn() { store.archived_ids.get().length() > 20 }, at_once=true, fn(pager : view::View) -> Unit {
-        let _ = pager
-        .row(view::Live::Is(true))
-        .lies_along(view::Live::Is(view::Lies::Between))
-        .gap(view::Live::Is(4.0))
-        .rigid()
-        sidebar_flat_footer_btn(pager, fn() { "Prev" }, fn() { store.show_prev_archived() })
-        sidebar_flat_footer_btn(pager, fn() { "Next" }, fn() { store.show_more_archived() })
-      })
-    },
-  )
-
   // What plays in the background, right above the foot.
   build_media_bar(sb, store)
 }
@@ -1793,16 +1675,11 @@ fn zan_app_menu_fits(w : Double, ext : Double) -> Bool {
   w <= 0.0 || w - (8.0 + 32.0 + 98.0 + ext) >= zan_app_menu_btn_side() + 8.0
 }
 
-/// Whether the menu open now (`open`) is the one a foot button of `kind` opened: its own, or for the Library the recent
-/// downloads it leads to.
-fn zan_foot_menu_is(open : String, kind : String) -> Bool {
-  open == kind || (kind == "library" && open == "downloads")
-}
-
 /// A button of the sidebar's foot (Zen's `#zen-sidebar-foot-buttons`): a 32pt square with an 8pt corner, its 18pt
 /// glyph in the dimmed ink, the hover wash (kept while its menu is open). It opens its menu (`kind`) ending just above
 /// itself (the button's top kept as its distance from the window's foot, so a resize moves the menu with the button;
-/// `below`: under it, for a top button), or with `run` does that at once instead; `adorn` adds to its face.
+/// `below`: under it, for a top button), or with `run` does that at once instead (told whether the keys pressed it);
+/// `held`: what it opened is open (lit, its glyph filled); `adorn` adds to its face.
 fn zan_foot_btn(
   parent : view::View,
   store : SidebarStore,
@@ -1815,7 +1692,8 @@ fn zan_foot_btn(
   icon_size~ : Double = 18.0,
   below~ : Bool = false,
   opener~ : Option[signals::Ref[Option[(view::NodeId, Bool)]]] = None,
-  run~ : Option[() -> Unit] = None,
+  run~ : Option[(view::View, Bool) -> Unit] = None,
+  held~ : () -> Bool = fn() { false },
   adorn~ : Option[(view::View) -> Unit] = None,
 ) -> Unit {
   shell_ui::shell_menu_button(
@@ -1823,19 +1701,17 @@ fn zan_foot_btn(
     fn() { label },
     fn(v : view::View, by_keys : Bool) -> Unit {
       if run is Some(act) {
-        act()
+        act(v, by_keys)
         return
       }
-      if zan_foot_menu_is(store.context_menu_kind.untracked(), kind) {
+      if store.context_menu_kind.untracked() == kind {
         store.close_context_menu()
         return
       }
       store.extensions_menu_open.set(false)
-      // (as a tab's right-click does: no inline creator or drawer stays open under the menu)
+      // (as a tab's right-click does: no inline creator or the Library stays open under the menu)
       zan_close_inline_creators(store)
-      if below {
-        store.archive_drawer_open.set(false)
-      }
+      store.library_open.set(false)
       let (x, y, w, h) = v.placed_window_now()
       store.context_menu_folders_open.set(false)
       // (a top button's menu opens below it; a foot button's ends just above it, hung from the button's top measured up
@@ -1850,7 +1726,7 @@ fn zan_foot_btn(
       store.select_context_menu(kind, "")
     },
     fn(b : view::View, btn : headless::Button) -> Unit {
-      let hover_t = shell_ui::shell_fade(b, fn() { btn.hovered() || btn.pressed() || zan_foot_menu_is(store.context_menu_kind.get(), kind) })
+      let hover_t = shell_ui::shell_fade(b, fn() { btn.hovered() || btn.pressed() || store.context_menu_kind.get() == kind || held() })
       let _ = b
       .width(view::Live::Is(Some(side)))
       .height(view::Live::Is(Some(side)))
@@ -1860,7 +1736,9 @@ fn zan_foot_btn(
       .ground(view::Live::By(fn() { lg::alpha(shell_ui::shell_wash_hover(dark_by()), hover_t()) }))
       shell_ui::shell_press(b, fn() { btn.pressed() })
       shell_ui::shell_focus_ring(b, fn() { btn.focus_shown() }, radius, dark_by=dark_by)
-      let _ = shell_ui::shell_icon(b, icon, size=icon_size, color_by=fn() { shell_ui::shell_frame_ink_secondary(dark_by()) })
+      let _ = shell_ui::shell_icon_by(b, fn() { if held() { shell_ui::shell_icon_filled(icon) } else { icon } }, size=icon_size, color_by=fn() {
+        if held() { shell_ui::shell_frame_ink(dark_by()) } else { shell_ui::shell_frame_ink_secondary(dark_by()) }
+      })
       match adorn { Some(f) => f(b), None => () }
     },
   )
@@ -1968,7 +1846,7 @@ pub fn build_sidebar_view(root : view::View, store : SidebarStore) -> Unit {
   // frame, as the embedded sidebar draws it.
   let spaced = shell_ui::shell_model_with_space_mode(model)
   // Scope Invar's broadcast dark_ctx to this sidebar surface so all nested
-  // slots (Extensions tray, Archive drawer, inline creators, context menu)
+  // slots (Extensions tray, the Library, inline creators, context menu)
   // inherit this surface's effective theme without mutating global lg::set_dark().
   lg::provide_dark_by(root, fn() { Some((spaced.dark)()) })
   // Sync Space frame color + full-window theme spec (Paper/gradient + grain)
@@ -2056,7 +1934,7 @@ pub fn build_sidebar_view(root : view::View, store : SidebarStore) -> Unit {
         return
       }
       store.extensions_menu_open.set(false)
-      store.archive_drawer_open.set(false)
+      store.library_open.set(false)
       zan_close_inline_creators(store)
       store.context_menu_folders_open.set(false)
       // (on the Icon Rail an Essential's and a saved link's menus go to the host's popup too: the rail is too narrow
@@ -2084,7 +1962,7 @@ pub fn build_sidebar_view(root : view::View, store : SidebarStore) -> Unit {
         return
       }
       store.extensions_menu_open.set(false)
-      store.archive_drawer_open.set(false)
+      store.library_open.set(false)
       zan_close_inline_creators(store)
       store.context_menu_folders_open.set(false)
       store.context_menu_anchor_y.set(y)
@@ -2097,7 +1975,7 @@ pub fn build_sidebar_view(root : view::View, store : SidebarStore) -> Unit {
       }
       zan_close_inline_creators(store)
       store.extensions_menu_open.set(false)
-      store.archive_drawer_open.set(false)
+      store.library_open.set(false)
       store.context_menu_folders_open.set(false)
       menu_opener.v = Some((button.id(), by_keys))
       store.context_menu_anchor_x.set(m.wx)
@@ -2128,6 +2006,9 @@ pub fn build_sidebar_view(root : view::View, store : SidebarStore) -> Unit {
     }
   }
   let dl_peek = zan_dl_peek(root, store, spaced, sidebar_frame)
+  // (the Library laid over the sidebar by its button, the button kept to take the focus back: library_view.pion)
+  let library_opener : signals::Ref[Option[(view::NodeId, Bool)]] = ui::ref_new(None)
+  let trailing = fn() { if store.sidebar_pinned.get() { shell_ui::SHELL_DOCKED_TRAILING_INSET } else { shell_ui::SHELL_FLYOUT_TRAILING_INSET } }
   shell_ui::build_embedded_sidebar(
     root,
     model,
@@ -2135,7 +2016,7 @@ pub fn build_sidebar_view(root : view::View, store : SidebarStore) -> Unit {
     hooks=Some(hooks),
     leading_inset=Some(fn() { store.leading_inset.get().to_double() }),
     top_inset=Some(fn() { store.top_inset.get().to_double() }),
-    trailing_inset=Some(fn() { if store.sidebar_pinned.get() { shell_ui::SHELL_DOCKED_TRAILING_INSET } else { shell_ui::SHELL_FLYOUT_TRAILING_INSET } }),
+    trailing_inset=Some(trailing),
     show_address=Some(fn() { !store.top_toolbar_visible.get() }),
     on_drag_rect=Some(store.set_drag_rect),
     top_trailing_slot=Some(fn(top : view::View) -> Unit {
@@ -2163,10 +2044,13 @@ pub fn build_sidebar_view(root : view::View, store : SidebarStore) -> Unit {
     } else {
       Some(fn() { if zan_app_menu_fits(root.window_w(), 0.0) { zan_app_menu_btn_side() } else { 0.0 } })
     },
-    // (the Library at the foot's start, as one button: a press opens the Library menu, the pointer resting on it lifts the recent
-    // downloads over the sidebar (downloads_view.pion), and while anything downloads it carries the progress)
+    // (the Library at the foot's start, as one button: a press lays the Library over the sidebar (library_view.pion), the
+    // pointer resting on it lifts the recent downloads over it (downloads_view.pion), and while anything downloads it
+    // carries the progress)
     bar_leading_slot=Some(fn(bar : view::View) -> Unit {
-      zan_foot_btn(bar, store, "Library", shell_ui::ICON_ARCHIVE, "library", dark_by=spaced.dark, opener=Some(menu_opener), adorn=Some(fn(b) { zan_dl_foot_progress(b, store); dl_peek(b) }))
+      zan_foot_btn(bar, store, "Library", shell_ui::ICON_ARCHIVE, "library", dark_by=spaced.dark,
+        run=Some(fn(v, by_keys) { zan_library_toggle(store, library_opener, v, by_keys) }), held=fn() { store.library_open.get() },
+        adorn=Some(fn(b) { zan_dl_foot_progress(b, store); dl_peek(b) }))
     }),
     bar_trailing_slot=Some(fn(right : view::View) -> Unit { zan_foot_btn(right, store, "Create New", shell_ui::ICON_PLUS, "create", dark_by=spaced.dark, opener=Some(menu_opener)) }),
     bar_reserved=116.0,
@@ -2180,6 +2064,10 @@ pub fn build_sidebar_view(root : view::View, store : SidebarStore) -> Unit {
       expand: fn() { (store.invoke)("setSidebarMode", json_obj_str("mode", SIDEBAR_MODE_ARC)) },
     }),
     window_frame=Some(sidebar_frame),
+    cover=Some(shell_ui::ShellCover::{
+      on: fn() { store.library_open.get() },
+      build: fn(slot, top) { build_zan_library(slot, root, store, spaced, top, trailing, sidebar_frame, library_opener) },
+    }),
   )
   build_site_controls_panel(root, store, controls_opener, dark_by=model.dark)
   build_boost_panel(root, store, [address_cap, controls_opener], dark_by=model.dark)
@@ -2189,7 +2077,7 @@ pub fn build_sidebar_view(root : view::View, store : SidebarStore) -> Unit {
   // between it and the Icon Rail)
   root.reacts(fn() { store.sidebar_mode.get() }, fn(_) {
     store.extensions_menu_open.set(false)
-    store.archive_drawer_open.set(false)
+    store.library_open.set(false)
     zan_close_inline_creators(store)
     store.close_context_menu(at_once=true)
     boost_close(store)
@@ -2199,7 +2087,7 @@ pub fn build_sidebar_view(root : view::View, store : SidebarStore) -> Unit {
   let dismiss_context_menu = fn(escape : Bool) -> Unit {
     let kind = store.context_menu_kind.untracked()
     store.close_context_menu()
-    if escape && (kind == "app" || kind == "spaces" || kind == "tab" || kind == "tabs" || kind == "folder" || kind == "downloads" || kind == "library" || kind == "create") &&
+    if escape && (kind == "app" || kind == "spaces" || kind == "tab" || kind == "tabs" || kind == "folder" || kind == "create") &&
         menu_opener.v is Some((id, visible)) && root.tree.view_of(id) is Some(button) {
       button.ask_focus(visible=visible) |> ignore
     }
@@ -2234,8 +2122,8 @@ pub fn build_sidebar_view(root : view::View, store : SidebarStore) -> Unit {
         view::transition(fn() { boost_close(store) })
         return true
       }
-      if store.archive_drawer_open.untracked() {
-        store.archive_drawer_open.set(false)
+      if store.library_open.untracked() {
+        zan_library_close(store, root, library_opener)
         return true
       }
       if store.new_space_open.untracked() {

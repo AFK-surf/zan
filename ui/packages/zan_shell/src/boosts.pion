@@ -169,7 +169,7 @@ fn boost_zaps(store : SidebarStore, host : String, undo : Bool) -> Unit {
 /// Opens the panel on `tab`, putting Site Controls away.
 fn boost_open(store : SidebarStore, tab : String) -> Unit {
   store.extensions_menu_open.set(false)
-  store.archive_drawer_open.set(false)
+  store.library_open.set(false)
   zan_close_inline_creators(store)
   store.close_context_menu()
   if tab != "" { store.boost_tab.set(tab) }

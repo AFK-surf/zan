@@ -78,10 +78,10 @@ pub fn shell_icon_filled(name : String) -> String {
 ///| each one is in ui/scripts/icon_map.txt, so a Central build never falls back to an invar glyph (icons_test.pion).
 pub fn shell_icon_names() -> Array[String] {
   [
-    "alert-circle", "alert-circle-filled", "archive", "arrow-down", "arrow-left", "arrow-right", "bell", "bookmark",
+    "alert-circle", "alert-circle-filled", "archive", "archive-filled", "arrow-down", "arrow-left", "arrow-right", "bell", "bookmark",
     "bookmark-filled", "bug", "camera", "camera-filled", "check", "check-circle", "check-circle-filled",
     "chevron-down", "chevron-left", "chevron-right", "chevron-up", "chevrons-up-down", "clipboard-filled", "clock",
-    "clock-filled", "close", "code", "code-filled", "command", "command-filled", "copy", "download", "external-link",
+    "clock-filled", "close", "code", "code-filled", "command", "command-filled", "copy", "download", "download-filled", "external-link",
     "eye", "eye-off", "file", "file-code", "file-filled", "file-text", "folder", "folder-filled", "folder-plus", "globe",
     "globe-filled", "image", "inbox-filled", "info", "info-filled", "keyboard-filled", "layers", "layers-filled",
     "layout-grid", "link", "list", "lock", "lock-filled", "menu", "mic", "moon", "moon-filled", "more-horizontal",

@@ -1,7 +1,6 @@
 // The downloads in the sidebar's foot, on its Library button: a thin progress line on the button while anything
-// downloads; the recent downloads lifted over the sidebar while the pointer rests on it (the preview, below); and the
-// popover the Library's menu leads to (Zen's downloads panel), each download with its state, its bytes and what can be
-// done with it, and All Downloads at the end.
+// downloads; the recent downloads lifted over the sidebar while the pointer rests on it (the preview, below). The full
+// list, each download with what can be done with it, is the Library's own (library_view.pion).
 
 import "headless"
 import "lg"
@@ -10,8 +9,6 @@ import "shell_ui"
 import "signals"
 import "ui"
 import "view"
-
-let ZAN_DL_ROW_H : Double = 48.0
 
 /// A download's second line: `41% · 64.8 MB / 157.2 MB`, `Paused · …`, `Completed · 157.2 MB`, `Interrupted`;
 /// `compact` (a narrow sidebar) says the unit once when both sizes have it: `41% · 64.8/157.2 MB`.
@@ -38,18 +35,6 @@ pub fn zan_dl_status(it : DownloadItem, compact~ : Bool = false) -> String {
   } else {
     "Interrupted"
   }
-}
-
-/// The list's height under a card whose button's top is at `button_top`: every row while they fit, else as
-/// many as the space above the button holds (the list scrolls), never less than one row.
-pub fn zan_dl_list_h(store : SidebarStore, button_top : Double) -> Double {
-  let n = store.downloads.get().items.length()
-  if n == 0 { return 44.0 }
-  let all = n.to_double() * (ZAN_DL_ROW_H + 1.0) - 1.0
-  // (above the list: the 8pt edge, the card's 8pt padding; below it: the 1pt gaps either side of the divider, the
-  // divider, All Downloads, 8pt, 6pt to the button)
-  let room = button_top - 8.0 - 8.0 - 2.0 - CTX_DIVIDER_H - CTX_ROW_H - 8.0 - 6.0
-  all.min(room).max(ZAN_DL_ROW_H)
 }
 
 /// A thin line `percent` (0..100) full, or with -1 a short run going round and round.
@@ -134,112 +119,6 @@ fn zan_dl_acts_w(it : DownloadItem) -> Double {
   if it.state == "in_progress" { 4.0 + 24.0 + 2.0 + 24.0 + 4.0 } else if it.state == "complete" { 4.0 + 24.0 + 4.0 } else { 0.0 }
 }
 
-/// A download's name (clear of the buttons over its end), its state line under it the row's width, and while it
-/// runs its progress line.
-fn zan_dl_texts(col : view::View, item : signals::Signal[DownloadItem]) -> Unit {
-  let _ = col.fill().gap(view::Live::Is(2.0)).padding(view::Live::Is((10.0, 8.0, 8.0, 0.0))).points(view::Live::Is(false))
-  let _ = col.box(fn(nm : view::View) -> Unit {
-    let _ = nm.height(view::Live::Is(Some(16.0))).clips(view::Live::Is(true)).rigid()
-    .padding(view::Live::By(fn() { (0.0, 0.0, (zan_dl_acts_w(item.get()) - 8.0).max(0.0), 0.0) }))
-    let _ = <ui::Text in={nm} size={13.0} lines={1} color_by=>{lg::surface_in(nm).ink} text_by=>{item.get().filename} />.allow_ellipsis(view::Live::Is(true))
-  })
-  let _ = col.box(fn(st : view::View) -> Unit {
-    let _ = st.clips(view::Live::Is(true)).rigid()
-    let _ = <ui::Text in={st} size={11.0} lines={1} color_by=>{lg::surface_in(st).ink_secondary} text_by=>{zan_dl_status(item.get(), compact=st.window_w() < 220.0)} />.allow_ellipsis(view::Live::Is(true))
-  })
-  col.show(fn() { item.get().state == "in_progress" }, at_once=true, fn(bar : view::View) -> Unit {
-    let _ = bar.margin(view::Live::Is((0.0, 1.0, 0.0, 0.0))).rigid()
-    zan_dl_line(bar, fn() { item.get().percent }, fn() {
-      let s = lg::surface_in(bar)
-      if item.get().is_paused { lg::alpha(s.ink, 0.4) } else { s.accent }
-    })
-  })
-}
-
-/// One download: a press on a finished one opens it; Pause/Resume and Cancel over a running one's top right, Show
-/// in Folder over a finished one's.
-fn zan_dl_row(parent : view::View, store : SidebarStore, item : signals::Signal[DownloadItem]) -> Unit {
-  let lit = signals::signal(false)
-  let send = fn(method : String) -> Unit {
-    let id = item.get().id
-    if id > 0L { (store.invoke)(method, "{\"id\":\{id}}") }
-  }
-  let _ = parent.box(fn(row : view::View) -> Unit {
-    let hover_t = shell_ui::shell_fade(row, fn() { lit.get() })
-    let _ = row
-    .height(view::Live::Is(Some(ZAN_DL_ROW_H)))
-    .radius(view::Live::Is(12.0))
-    .rigid()
-    .ground(view::Live::By(fn() { zan_menu_row_ground(zan_menu_hue_ctx.get(row), lg::is_dark_in(row), hover_t()) }))
-    row.pick(fn() { let it = item.get(); it.state == "complete" && it.can_open }, at_once=true, fn(m : view::View, opens : Bool) -> Unit {
-      let _ = m.fill()
-      if !opens {
-        zan_dl_texts(m, item)
-        return
-      }
-      let _ = headless::button(m, fn() { item.get().filename }, fn(_v) {
-        send("openDownloadItem")
-        store.close_context_menu()
-      }, fn(b : view::View, btn : headless::Button) -> Unit {
-        let _ = b.fill().radius(view::Live::Is(12.0)).focus_ring(view::Live::By(fn() { Some((2.0, 0.0, lg::surface_in(b).accent)) })).ring_inset(true)
-        b.reacts(fn() { btn.hovered() || btn.pressed() }, fn(on) { lit.set(on) })
-        zan_dl_texts(b, item)
-      })
-    })
-    row.pick(fn() { item.get().state }, at_once=true, fn(acts : view::View, state : String) -> Unit {
-      let _ = acts.over(view::Live::Is(true), edges=(None, Some(4.0), Some(4.0), None)).row(view::Live::Is(true)).gap(view::Live::Is(2.0))
-      if state == "in_progress" {
-        zan_dl_icon_btn(
-          acts,
-          fn() { (if item.get().is_paused { "Resume " } else { "Pause " }) + item.get().filename },
-          fn() { if item.get().is_paused { shell_ui::ICON_PLAY } else { shell_ui::ICON_PAUSE } },
-          fn() { send(if item.get().is_paused { "resumeDownload" } else { "pauseDownload" }) },
-        )
-        zan_dl_icon_btn(acts, fn() { "Cancel " + item.get().filename }, fn() { shell_ui::ICON_CLOSE }, fn() { send("cancelDownload") })
-      } else if state == "complete" {
-        zan_dl_icon_btn(acts, fn() { "Show " + item.get().filename + " in Folder" }, fn() { shell_ui::ICON_FOLDER }, fn() {
-          send("showDownloadInFolder")
-          store.close_context_menu()
-        })
-      }
-    })
-  })
-}
-
-/// The popover's body: the recent downloads (or that there are none), then All Downloads.
-pub fn zan_dl_popover(body : view::View, root : view::View, store : SidebarStore, kind_by : () -> String, by_keys : () -> Bool) -> Unit {
-  body.show(fn() { kind_by() == "downloads" }, at_once=true, fn(dm : view::View) -> Unit {
-    let _ = dm.gap(view::Live::Is(1.0)).says(view::Live::Is(Some(view::said(view::Role::Group, label="Recent Downloads"))))
-    let none = fn() { store.downloads.get().items.length() == 0 }
-    let list_h = fn() {
-      let wh = dm.window_h()
-      zan_dl_list_h(store, (if wh > 0.0 { wh } else { 800.0 }) + store.context_menu_anchor_y.get())
-    }
-    dm.show(none, at_once=true, fn(empty : view::View) -> Unit {
-      let _ = empty.height(view::Live::Is(Some(44.0))).center().rigid().points(view::Live::Is(false))
-      let _ = <ui::Text in={empty} size={13.0} lines={1} color_by=>{lg::surface_in(empty).ink_secondary} text="No recent downloads" />
-    })
-    dm.show(fn() { !none() }, at_once=true, fn(list : view::View) -> Unit {
-      let _ = list.height(view::Live::By(fn() { Some(list_h()) })).clips(view::Live::Is(true)).rigid()
-      let _ = shell_ui::shell_scroll_box(list, dark_by=fn() { lg::is_dark_in(list) }, fn(rows : view::View) -> Unit {
-        let _ = rows.gap(view::Live::Is(1.0))
-        rows.each(fn() { store.downloads.get().items }, fn(it) { it.id }, fn(row_host, item) { zan_dl_row(row_host, store, item) }, at_once=true)
-      })
-    })
-    sidebar_ctx_divider(dm)
-    sidebar_ctx_row(dm, fn() { "All Downloads" }, fn() { shell_ui::ICON_DOWNLOAD }, fn() {
-      store.close_context_menu()
-      (store.invoke)("executeCommand", json_obj_str("command", "openDownloads"))
-    })
-    sidebar_enter_menu(dm, root, store, by_keys(), fn() {
-      match dm.tree.first_focusable_in(dm.id()) {
-        Some(id) => match dm.tree.view_of(id) { Some(v) => v.ask_focus(visible=true), None => false }
-        None => false
-      }
-    })
-  })
-}
-
 // ---- The Library button's hover preview of the downloads ----
 //
 // The pointer resting on the Library button lifts the recent downloads out of the sidebar above it: a wash of the
@@ -247,8 +126,8 @@ pub fn zan_dl_popover(body : view::View, root : view::View, store : SidebarStore
 // edge), and each download comes up as a row of its own, a tile for its kind of file, its name and when it came (or how
 // far it has got), the newest nearest the button, one after another from the button up. A press on a row opens the file
 // (shows one that cannot be opened in its folder, or opens All Downloads for one not finished); the pointer may cross
-// from the button onto the rows and stay. A press on the button opens the Library's menu instead (which leads to
-// `zan_dl_popover`), the preview going as it does.
+// from the button onto the rows and stay. A press on the button opens the Library instead (library_view.pion), the
+// preview going as it does.
 
 /// A row of the preview: its tile, its name over when it came, 8pt round them (a 56pt pitch).
 let ZAN_DLP_ROW_H : Double = 56.0
@@ -335,14 +214,14 @@ fn zan_dl_tile_ink(hue : Int64, dark : Bool) -> Int64 {
   toward
 }
 
-/// A download's tile: a soft card of its kind's hue, its glyph and (where it has one) its extension under it.
-fn zan_dl_tile(parent : view::View, item : signals::Signal[DownloadItem]) -> Unit {
-  let kind = fn() { zan_dl_kind(item.get().filename) }
+/// A download's tile, `size` square: a soft card of its kind's hue, its glyph and (where it has one) its extension under it.
+fn zan_dl_tile(parent : view::View, item : () -> DownloadItem, size~ : Double = ZAN_DLP_TILE) -> Unit {
+  let kind = fn() { zan_dl_kind(item().filename) }
   let _ = parent.box(fn(t : view::View) -> Unit {
     let _ = t
-    .width(view::Live::Is(Some(ZAN_DLP_TILE)))
-    .height(view::Live::Is(Some(ZAN_DLP_TILE)))
-    .radius(view::Live::Is(12.0))
+    .width(view::Live::Is(Some(size)))
+    .height(view::Live::Is(Some(size)))
+    .radius(view::Live::Is(shell_ui::shell_tile_radius(size)))
     .rigid()
     .center()
     .gap(view::Live::Is(1.0))
@@ -352,10 +231,10 @@ fn zan_dl_tile(parent : view::View, item : signals::Signal[DownloadItem]) -> Uni
     .shadow(view::Live::By(fn() { if lg::is_dark_in(t) { (2.0, 1.0, 0x00000059L) } else { (2.0, 1.0, 0x0000001FL) } }))
     .shadow_outside(view::Live::Is(true))
     let ink = fn() { zan_dl_tile_ink(kind().1, lg::is_dark_in(t)) }
-    let _ = shell_ui::shell_icon_by(t, fn() { kind().0 }, size=17.0, color_by=ink)
-    t.show(fn() { zan_dl_ext(item.get().filename) != "" }, at_once=true, fn(lb : view::View) -> Unit {
+    let _ = shell_ui::shell_icon_by(t, fn() { kind().0 }, size=(size * 0.42).round(), color_by=ink)
+    t.show(fn() { zan_dl_ext(item().filename) != "" }, at_once=true, fn(lb : view::View) -> Unit {
       let _ = lb.rigid().points(view::Live::Is(false))
-      let _ = <ui::Text in={lb} size={8.0} weight={700} lines={1} color_by=>{ink()} text_by=>{zan_dl_ext(item.get().filename, upper=true)} />
+      let _ = <ui::Text in={lb} size={if size < ZAN_DLP_TILE { 7.0 } else { 8.0 }} weight={700} lines={1} color_by=>{ink()} text_by=>{zan_dl_ext(item().filename, upper=true)} />
     })
   })
 }
@@ -399,7 +278,7 @@ fn zan_dlp_row(parent : view::View, store : SidebarStore, item : signals::Signal
       .focus_ring(view::Live::By(fn() { Some((2.0, 0.0, lg::surface_in(b).accent)) }))
       .ring_inset(true)
       shell_ui::shell_press(b, fn() { btn.pressed() })
-      zan_dl_tile(b, item)
+      zan_dl_tile(b, fn() { item.get() })
       let _ = b.box(fn(col : view::View) -> Unit {
         let _ = col.grow(view::Live::Is(1.0)).basis(view::Live::Is(Some(0.0))).min_width(view::Live::Is(Some(0.0)))
         .gap(view::Live::Is(2.0)).points(view::Live::Is(false))
@@ -420,6 +299,26 @@ fn zan_dlp_row(parent : view::View, store : SidebarStore, item : signals::Signal
         })
       })
     })
+  })
+}
+
+/// The part of the sidebar's own ground (the Space's colors, its paper and grain) a box laid over the sidebar `top` down
+/// from its top lies over, drawn over the whole of `parent`, so what it covers gives way to the same ground.
+/// (`window_frame`: the sidebar's place in the window, as its ground is drawn.)
+fn zan_sidebar_ground(parent : view::View, root : view::View, model : shell_ui::ShellModel, window_frame : () -> (Double, Double, Double, Double), top : () -> Double) -> Unit {
+  let _ = parent.box(fn(solid : view::View) -> Unit {
+    let _ = solid
+    .over(view::Live::Is(true))
+    .points(view::Live::Is(false))
+    .ground(view::Live::By(fn() {
+      let stops = shell_ui::shell_space_frame_stops(model)
+      (if stops.length() > 0 { stops[0] } else { 0xEDEDEFFFL }) | 0xFFL
+    }))
+    let paper = fn() { shell_ui::shell_space_uses_sidebar_paper(model) }
+    shell_ui::build_space_theme_ground(solid, model, sidebar_paper=paper, window_frame=Some(fn() {
+      let (fx, fy, fw, fh) = shell_ui::space_theme_full_frame(window_frame(), root.window_w(), root.window_h(), paper())
+      (fx, fy + top(), fw, fh)
+    }))
   })
 }
 
@@ -496,22 +395,7 @@ pub fn zan_dl_peek(root : view::View, store : SidebarStore, model : shell_ui::Sh
         .points(view::Live::Is(false))
         .alpha(view::Live::By(fn() { wash_a.shown(lv) }))
         .fades(view::Live::By(fn() { (0.0, ramp(), 0.0, 0.0) }))
-        let _ = wash.box(fn(solid : view::View) -> Unit {
-          let _ = solid
-          .over(view::Live::Is(true))
-          .points(view::Live::Is(false))
-          .ground(view::Live::By(fn() {
-            let stops = shell_ui::shell_space_frame_stops(model)
-            (if stops.length() > 0 { stops[0] } else { 0xEDEDEFFFL }) | 0xFFL
-          }))
-          // (the part of the sidebar's ground the wash lies over: the sidebar's whole ground, moved down to the wash's top)
-          let paper = fn() { shell_ui::shell_space_uses_sidebar_paper(model) }
-          shell_ui::build_space_theme_ground(solid, model, sidebar_paper=paper, window_frame=Some(fn() {
-            let (ww, wh) = (root.window_w(), root.window_h())
-            let (fx, fy, fw, fh) = shell_ui::space_theme_full_frame(window_frame(), ww, wh, paper())
-            (fx, fy + wh - foot.get() - 4.0 - (list_h() + 16.0 + ramp()), fw, fh)
-          }))
-        })
+        zan_sidebar_ground(wash, root, model, window_frame, fn() { root.window_h() - foot.get() - 4.0 - (list_h() + 16.0 + ramp()) })
       })
       let _ = hc.card(lv, fn() { "Recent Downloads" }, fn(card : view::View) -> Unit {
         let _ = card
@@ -539,12 +423,14 @@ pub fn zan_dl_peek(root : view::View, store : SidebarStore, model : shell_ui::Sh
     trigger.v = Some(b)
     b.owns(fn() { trigger.v = None }) |> ignore
     let near = fn() { b.pointer_within() || b.focused() }
-    b.reacts(fn() { store.context_menu_kind.get() != "" }, at_start=false, fn(_) { quiet.v = near() })
-    b.reacts(fn() { b.pointer_within() }, at_start=false, fn(within) { if within && store.context_menu_kind.get() == "" { quiet.v = false } })
-    b.reacts(fn() { b.focused() }, at_start=false, fn(on) { if !on && store.context_menu_kind.get() == "" { quiet.v = false } })
-    // (never over a menu, the archive, Site Controls or a Boost: what the pointer or the keys opened over the sidebar)
+    // (a menu, or the Library the button opens, over the sidebar)
+    let held = fn() { store.context_menu_kind.get() != "" || store.library_open.get() }
+    b.reacts(held, at_start=false, fn(_) { quiet.v = near() })
+    b.reacts(fn() { b.pointer_within() }, at_start=false, fn(within) { if within && !held() { quiet.v = false } })
+    b.reacts(fn() { b.focused() }, at_start=false, fn(on) { if !on && !held() { quiet.v = false } })
+    // (never over a menu, the Library, Site Controls or a Boost: what the pointer or the keys opened over the sidebar)
     hc.trigger(b, disabled=fn() {
-      store.downloads.get().items.length() == 0 || store.context_menu_kind.get() != "" || store.archive_drawer_open.get() ||
+      store.downloads.get().items.length() == 0 || store.context_menu_kind.get() != "" || store.library_open.get() ||
       store.extensions_menu_open.get() || store.boost_open.get()
     })
   }
