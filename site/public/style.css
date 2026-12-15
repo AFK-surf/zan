@@ -325,6 +325,77 @@ html:not(.os-known) .dl[data-platform="macos"]:hover { background: var(--btn-bg)
 .dl-meta a:hover { color: var(--ink); text-decoration-color: currentColor; }
 .dl-other { margin: 10px 0 0; font-size: 13px; color: var(--ink-2); }
 
+/* The two things Zan leaves out, said once at the point of download; the section below says why. */
+.vows-line { margin: 26px 0 0; font-size: 15px; font-weight: 620; letter-spacing: -0.01em; line-height: 1.4; }
+.vows-line a {
+  display: inline-flex;
+  flex-wrap: wrap;
+  gap: 4px 20px;
+  color: var(--ink);
+  text-decoration: none;
+}
+.vows-line span { display: inline-flex; align-items: center; gap: 9px; }
+.vows-line span::before {
+  content: "";
+  flex: none;
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--accent-text);
+  box-shadow: 0 0 0 3px var(--haze-1);
+}
+.vows-line a:hover span { text-decoration: underline; text-decoration-color: var(--line-2); text-underline-offset: 4px; }
+
+/* ── Vows: two words in the wordmark's own type, so they read as part of the name ── */
+
+.vows {
+  position: relative;
+  z-index: 1;
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 28px 72px;
+  padding: 72px max(var(--gutter), (100vw - var(--maxw)) / 2) 40px;
+  scroll-margin-top: 24px;
+}
+.vows-lead {
+  grid-column: 1 / -1;
+  margin: 0;
+  font-size: clamp(19px, 1.6vw, 22px);
+  letter-spacing: -0.01em;
+  color: var(--ink-2);
+}
+.vow-word {
+  margin: 0 0 0 -0.02em;
+  font: 400 clamp(56px, 6.6vw, 96px)/0.94 var(--display);
+  letter-spacing: 0.01em;
+  color: var(--word-fill);
+  -webkit-text-stroke: 0.06em var(--word-edge);
+  paint-order: stroke fill;
+  text-shadow:
+    0 0.014em 0 var(--word-depth-1),
+    0 0.028em 0 var(--word-depth-1),
+    0 0.042em 0 var(--word-depth-1),
+    0 0.056em 0 var(--word-depth-2),
+    0 0.07em 0 var(--word-depth-2);
+  padding-bottom: 0.08em;
+}
+.vow p {
+  margin: 18px 0 0;
+  max-width: 40ch;
+  font-size: 18px;
+  line-height: 1.5;
+  color: var(--ink-2);
+  text-wrap: pretty;
+}
+
+@media (max-width: 760px) {
+  .vows-line { margin-top: 22px; }
+  .vows { grid-template-columns: minmax(0, 1fr); gap: 20px; padding-top: 56px; padding-bottom: 16px; }
+  .vow + .vow { margin-top: 20px; }
+  .vow-word { font-size: clamp(52px, 16vw, 72px); }
+  .vow p { font-size: 17px; }
+}
+
 .hero-art {
   position: relative;
   z-index: 1;
