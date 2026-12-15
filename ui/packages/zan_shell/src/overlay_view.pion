@@ -319,6 +319,8 @@ fn ov_build_static_actions(mac : Bool, ready : Bool) -> Array[(String, String, S
     ("open_settings", "Settings", if mac { mod_k(",") } else { "" }),
     ("open_extensions", "Extensions", ""),
     ("reopen_tab", "Reopen Closed Tab", smod_k("T")),
+    ("new_window", "New Window", mod_k("N")),
+    ("new_incognito_window", "New Private Window", smod_k("N")),
     ("pin_tab", "Pin / Unpin Current Tab", ""),
     ("duplicate_tab", "Duplicate Current Tab", ""),
     ("toggle_mute_audio", "Mute / Unmute Current Tab", ""),
@@ -352,11 +354,17 @@ fn ov_builtin_actions(store : SidebarStore) -> Array[(String, String, String)] {
   if slot.v.length() == 0 {
     slot.v = ov_build_static_actions(mac, ready)
   }
-  // (a private window keeps no Space themes: the host refuses them there, so the bar offers none)
-  if !store.is_off_the_record.get() { return slot.v }
+  // (a private window keeps no Space themes and pins nothing: the bar offers neither; nor a window the host does not
+  // open: an older host, neither)
+  let otr = store.is_off_the_record.get()
+  let can_window = store.can_open_window.get()
+  let can_incognito = store.can_open_incognito.get()
+  if !otr && can_window && can_incognito { return slot.v }
   let out : Array[(String, String, String)] = []
   for a in slot.v {
-    if a.0 != "space_theme" && a.0 != "import_arc" { out.push(a) }
+    let off = (otr && (a.0 == "space_theme" || a.0 == "import_arc" || a.0 == "pin_tab")) ||
+      (!can_window && a.0 == "new_window") || (!can_incognito && a.0 == "new_incognito_window")
+    if !off { out.push(a) }
   }
   out
 }
@@ -378,6 +386,9 @@ fn ov_execute_action_id(store : SidebarStore, action_id : String) -> Unit {
     ov_close(store)
   } else if action_id == "reopen_tab" {
     (store.invoke)("executeCommand", json_obj_str("command", "restoreTab"))
+    ov_close(store)
+  } else if action_id == "new_window" || action_id == "new_incognito_window" {
+    zan_open_window(store, action_id == "new_incognito_window")
     ov_close(store)
   } else if action_id == "pin_tab" {
     if tid >= 0 {
@@ -2820,6 +2831,8 @@ pub fn build_overlay_view(root : view::View, store : SidebarStore) -> Unit {
     fn() { omni_sig.get() },
   )
   lg::provide_dark_by(root, fn() { Some((model.dark)()) })
+  // (a private window's panels take its look too: shell_ui::shell_private_window)
+  zan_follow_private(root, store)
 
   // (the page column beside the docked sidebar: after it, or before it when the rail is on the right)
   let col_side = fn() -> Double {

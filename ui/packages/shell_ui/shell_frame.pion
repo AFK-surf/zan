@@ -253,6 +253,33 @@ fn shell_space_name(model : ShellModel) -> String {
   "Work"
 }
 
+///| A private window's mark (Arc's Incognito chip, measured on Arc 1.170.0): `eye-off` and "Private" on #121316,
+///| 22pt tall with 8pt corners, 8pt in at its start and 9pt at its end.
+pub fn shell_private_chip(parent : view::View) -> Unit {
+  let _ = parent.box(fn(c : view::View) -> Unit {
+    let _ = c
+    .row(true)
+    .lines_up(Some(view::Along::Middle))
+    .rigid()
+    .height(Some(22.0))
+    .padding((SP_8, SP_0, 9.0, SP_0))
+    .gap(5.0)
+    .radius(SP_8)
+    .points(false)
+    .ground(SHELL_PRIVATE_CHIP)
+    .says(Some(view::said(view::Role::Text, label="Private Window")))
+    let _ = shell_icon(c, ICON_EYE_OFF, size=IC_SM, color_by=fn() { SHELL_PRIVATE_CHIP_INK })
+    let _ = <ui::Text in={c} size={11.5} weight={500} lines={1} color={SHELL_PRIVATE_CHIP_INK} text={"Private"} />
+  })
+}
+
+///| The row holding it, between the address and New Tab, the chip and Clear 3pt under its middle: Arc's 15pt above
+///| the chip and 11pt under it.
+pub let SHELL_PRIVATE_ROW_H : Double = 44.0
+///| The chip's ground and ink: #9DA0A6 on #121316 reads at 7.1:1.
+pub let SHELL_PRIVATE_CHIP : Int64 = 0x121316FFL
+pub let SHELL_PRIVATE_CHIP_INK : Int64 = 0x9DA0A6FFL
+
 /// Zen animates both folder faces independently of the timing of the child rows.
 let folder_icon_ease : (Double) -> Double = motion::cubic_bezier(0.42, 0.0, 0.0, 1.0)
 
@@ -834,7 +861,9 @@ fn build_today_clear(divider : view::View, model : ShellModel, emit : (ShellInte
     shell_go(fade_in, wrap, 1.0, 150.0)
     let armed_at_down : signals::Ref[Bool] = ui::ref_new(true)
     let _ = wrap
-    .over(view::Live::Is(true), edges=(None, Some(SP_0), Some(SP_6), Some(SP_0)))
+    .over(view::Live::Is(true))
+    .over_at(view::Live::By(fn() { (None, Some(if shell_private_on() { 3.0 } else { SP_0 }), Some(SP_6), Some(SP_0)) }))
+    .lies_along(view::Live::Is(view::Lies::Middle))
     .alpha(view::Live::By(fn() { fade_in.shown(wrap) }))
     let _ = headless::button(
       wrap,
@@ -855,7 +884,9 @@ fn build_today_clear(divider : view::View, model : ShellModel, emit : (ShellInte
           }
         }, at_start=false)
         let hover_t = shell_fade(b, fn() { btn.hovered() || btn.pressed() })
-        let ink = fn() { shell_mix(shell_frame_ink_secondary(model.dark()), shell_frame_ink(model.dark()), hover_t()) }
+        // (a private window's in the Private mark's quieter ink, as Arc's Incognito row)
+        let rest_ink = fn() { if shell_private_on() { SHELL_PRIVATE_CHIP_INK } else { shell_frame_ink_secondary(model.dark()) } }
+        let ink = fn() { shell_mix(rest_ink(), shell_frame_ink(model.dark()), hover_t()) }
         let _ = b
         .row(view::Live::Is(true))
         .lines_up(view::Live::Is(Some(view::Along::Middle)))
@@ -865,7 +896,10 @@ fn build_today_clear(divider : view::View, model : ShellModel, emit : (ShellInte
         .radius(view::Live::Is(SP_6))
         shell_press(b, fn() { btn.pressed() })
         shell_focus_ring(b, fn() { btn.focus_shown() }, SP_6)
-        let _ = shell_icon(b, ICON_ARROW_DOWN, size=10.0, color_by=ink)
+        // (Arc's Incognito row says Clear alone, beside the Private mark)
+        b.show(fn() { !shell_private_on() }, at_once=true, fn(arrow : view::View) -> Unit {
+          let _ = shell_icon(arrow, ICON_ARROW_DOWN, size=10.0, color_by=ink)
+        })
         let _ = <ui::Text in={b} size={10.0} weight={500} color_by=>{ink()} text="Clear" />
       },
     )
@@ -2332,7 +2366,10 @@ fn push_grouped_tab_keys(
 ///| that says what the list draws: the list is built from it and the selection is kept to it.
 fn sidebar_list_keys_of(model : ShellModel, folded : Bool, dragging : Bool, active_child : (String, String)) -> Array[String] {
   let out : Array[String] = []
-  if !folded {
+  // (a private window keeps no folders, and draws nothing over its Private mark: a tab the host still has pinned
+  // there goes among the others, under New Tab)
+  let private = shell_private_on()
+  if !folded && !private {
     for f in (model.folders)() {
       out.push("f:" + f.id)
       if f.collapsed {
@@ -2369,10 +2406,14 @@ fn sidebar_list_keys_of(model : ShellModel, folded : Bool, dragging : Bool, acti
     push_grouped_tab_keys(out, sidebar_pinned_tabs(model), "t:", "sp:")
   }
   let today_ids = (model.today_tab_ids)()
-  if model.folders().length() > 0 || sidebar_pinned_tabs(model).length() > 0 || dragging || today_ids.length() > 0 {
+  // (a private window's always: it carries the Private mark)
+  if model.folders().length() > 0 || sidebar_pinned_tabs(model).length() > 0 || dragging || today_ids.length() > 0 || private {
     out.push("__div__")
   }
   out.push("__newtab__")
+  if private {
+    push_grouped_tab_keys(out, sidebar_pinned_tabs(model), "t:", "sp:")
+  }
   let today_n = today_ids.length()
   let mut ti = 0
   while ti < today_n {
@@ -3560,7 +3601,8 @@ fn build_sidebar_contents(
 
   // 2. Essentials (Zen's `.zen-essentials-container`): the columns Zen's grid takes (`shell_essentials_cols`), each
   //    tile 46pt tall with 8pt corners, 8pt apart (Zen's 4pt gap and each tile's 2pt margin: here 4pt round each).
-  sb.show(fn() { model.favorites().length() > 0 }, fn(fav_grid : view::View) -> Unit {
+  // (none in a private window: Arc's Incognito keeps no Favorites)
+  sb.show(fn() { model.favorites().length() > 0 && !shell_private_on() }, fn(fav_grid : view::View) -> Unit {
     dr.favs.v = Some(fav_grid)
     let drop_t = shell_fade(fav_grid, fn() { dr.id.get() != "" && dr.target.get() == proto::TAB_DROP_FAVORITES }, duration_ms=MO_KEY_MS)
     let cols_c = signals::computed(fn(_prev) -> Int {
@@ -3761,73 +3803,76 @@ fn build_sidebar_contents(
   })
   match swipe {
     Some(sw) => sw.attach(pager, page, emit, fn() {
-      !covered() && !sidebar_taken_over(hooks) && dr.id.get() == "" && model.dock().sidebar_open &&
+      !covered() && !sidebar_taken_over(hooks) && dr.id.get() == "" && model.dock().sidebar_open && !shell_private_on() &&
       !(hooks is Some(h) && h.space_swipe_held is Some(held) && held())
     }, edge, match hooks { Some(h) => h.space_page, None => None })
     None => ()
   }
-  let _ = headless::button(
-    page,
-    fn() { (if pinned_folded.get() { "Show Pinned Tabs of " } else { "Hide Pinned Tabs of " }) + shell_space_name(model) },
-    fn(_e) -> Unit {
-      if pinned_folded.untracked() || signals::untracked(has_pinned) {
-        shell_tab_list_transition(fn() { pinned_folded.set(!pinned_folded.untracked()) })
-      }
-    },
-    fn(h : view::View, btn : headless::Button) -> Unit {
-      let hover_t = shell_fade(h, fn() { btn.hovered() || btn.pressed() })
-      let chev_t = shell_fade(h, fn() { pinned_folded.get() || btn.hovered() && has_pinned() }, duration_ms=MO_KEY_MS)
-      let _ = h
-      .row(view::Live::Is(true))
-      .lines_up(view::Live::Is(Some(view::Along::Middle)))
-      .height(view::Live::Is(Some(44.0)))
-      .rigid()
-      .padding(view::Live::By(fn() { (if windows_flyout() { SP_12 } else { 9.0 }, SP_0, SP_8, SP_0) }))
-      let _ = h.box(fn(wash : view::View) -> Unit {
-        let _ = wash
-        .over(view::Live::Is(true), edges=(Some(SP_0), Some(SP_4), Some(SP_0), Some(SP_4)))
-        .points(view::Live::Is(false))
-        .radius(view::Live::Is(SHELL_ROW_R))
-        .ground(view::Live::By(fn() { lg::alpha(shell_wash_hover(model.dark()), hover_t()) }))
-        shell_focus_ring(wash, fn() { btn.focus_shown() }, SHELL_ROW_R)
-      })
-      let _ = h.box(fn(chev : view::View) -> Unit {
-        let _ = chev.over(view::Live::Is(true), edges=(Some(9.0), Some(14.0), None, None)).offset(view::Live::By(fn() { (if windows_flyout() { 3.0 } else { SP_0 }, SP_0) })).alpha(view::Live::By(chev_t))
-        let _ = shell_icon_by(chev, fn() { if pinned_folded.get() { ICON_CHEVRON_RIGHT } else { ICON_CHEVRON_DOWN } }, size=IC_MD, color_by=fn() {
-          sidebar_dimmed_ink(model.dark(), sidebar_paper())
+  // (a private window has no Space: no name over its tabs, its Private mark in the divider below: Arc's Incognito)
+  page.show(fn() { !shell_private_on() }, at_once=true, fn(hs : view::View) -> Unit {
+    let _ = headless::button(
+      hs,
+      fn() { (if pinned_folded.get() { "Show Pinned Tabs of " } else { "Hide Pinned Tabs of " }) + shell_space_name(model) },
+      fn(_e) -> Unit {
+        if pinned_folded.untracked() || signals::untracked(has_pinned) {
+          shell_tab_list_transition(fn() { pinned_folded.set(!pinned_folded.untracked()) })
+        }
+      },
+      fn(h : view::View, btn : headless::Button) -> Unit {
+        let hover_t = shell_fade(h, fn() { btn.hovered() || btn.pressed() })
+        let chev_t = shell_fade(h, fn() { pinned_folded.get() || btn.hovered() && has_pinned() }, duration_ms=MO_KEY_MS)
+        let _ = h
+        .row(view::Live::Is(true))
+        .lines_up(view::Live::Is(Some(view::Along::Middle)))
+        .height(view::Live::Is(Some(44.0)))
+        .rigid()
+        .padding(view::Live::By(fn() { (if windows_flyout() { SP_12 } else { 9.0 }, SP_0, SP_8, SP_0) }))
+        let _ = h.box(fn(wash : view::View) -> Unit {
+          let _ = wash
+          .over(view::Live::Is(true), edges=(Some(SP_0), Some(SP_4), Some(SP_0), Some(SP_4)))
+          .points(view::Live::Is(false))
+          .radius(view::Live::Is(SHELL_ROW_R))
+          .ground(view::Live::By(fn() { lg::alpha(shell_wash_hover(model.dark()), hover_t()) }))
+          shell_focus_ring(wash, fn() { btn.focus_shown() }, SHELL_ROW_R)
         })
-      })
-      let _ = h.box(fn(nw : view::View) -> Unit {
-        let _ = nw.grow(view::Live::Is(1.0)).basis(view::Live::Is(Some(SP_0))).min_width(view::Live::Is(Some(SP_0))).cut()
-        let _ = nw.offset(view::Live::By(fn() { (25.0 * chev_t(), SP_0) }))
-        .row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(SP_6))
-        // (the Space's icon, when it has one, before its name, in the name's ink)
-        shell_space_icon_mark(nw, fn() { shell_space_icon(model) }, size=IC_MD, color_by=fn() {
-          sidebar_dimmed_ink(model.dark(), sidebar_paper())
+        let _ = h.box(fn(chev : view::View) -> Unit {
+          let _ = chev.over(view::Live::Is(true), edges=(Some(9.0), Some(14.0), None, None)).offset(view::Live::By(fn() { (if windows_flyout() { 3.0 } else { SP_0 }, SP_0) })).alpha(view::Live::By(chev_t))
+          let _ = shell_icon_by(chev, fn() { if pinned_folded.get() { ICON_CHEVRON_RIGHT } else { ICON_CHEVRON_DOWN } }, size=IC_MD, color_by=fn() {
+            sidebar_dimmed_ink(model.dark(), sidebar_paper())
+          })
         })
-        let _ = nw.box(fn(tw : view::View) -> Unit {
-          let _ = tw.grow(view::Live::Is(1.0)).basis(view::Live::Is(Some(SP_0))).min_width(view::Live::Is(Some(SP_0))).cut()
-          let _ = <ui::Text
-            in={tw}
-            size={TX_BODY}
-            weight={500}
-            lines={1}
-            color_by=>{sidebar_dimmed_ink(model.dark(), sidebar_paper())}
-            text_by=>{shell_space_name(model)}
-          />.allow_ellipsis(view::Live::Is(true))
+        let _ = h.box(fn(nw : view::View) -> Unit {
+          let _ = nw.grow(view::Live::Is(1.0)).basis(view::Live::Is(Some(SP_0))).min_width(view::Live::Is(Some(SP_0))).cut()
+          let _ = nw.offset(view::Live::By(fn() { (25.0 * chev_t(), SP_0) }))
+          .row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(SP_6))
+          // (the Space's icon, when it has one, before its name, in the name's ink)
+          shell_space_icon_mark(nw, fn() { shell_space_icon(model) }, size=IC_MD, color_by=fn() {
+            sidebar_dimmed_ink(model.dark(), sidebar_paper())
+          })
+          let _ = nw.box(fn(tw : view::View) -> Unit {
+            let _ = tw.grow(view::Live::Is(1.0)).basis(view::Live::Is(Some(SP_0))).min_width(view::Live::Is(Some(SP_0))).cut()
+            let _ = <ui::Text
+              in={tw}
+              size={TX_BODY}
+              weight={500}
+              lines={1}
+              color_by=>{sidebar_dimmed_ink(model.dark(), sidebar_paper())}
+              text_by=>{shell_space_name(model)}
+            />.allow_ellipsis(view::Live::Is(true))
+          })
         })
-      })
-      match hooks {
-        Some(hk) => match hk.on_space_header_click {
-          Some(cb) => {
-            let _ = h.on_menu(fn(_m : view::Menu) -> Unit { cb() })
+        match hooks {
+          Some(hk) => match hk.on_space_header_click {
+            Some(cb) => {
+              let _ = h.on_menu(fn(_m : view::Menu) -> Unit { cb() })
+            }
+            None => ()
           }
           None => ()
         }
-        None => ()
-      }
-    },
-  )
+      },
+    )
+  })
 
   // 3. Scrollable folders + Today tabs.
   let list_scroll = match tabs_scroll {
@@ -4257,13 +4302,18 @@ fn build_sidebar_contents(
               _ => ()
             }
           })
-          // (its 22pt said: Clear coming and going lays out only the divider, never the list)
+          // (its 22pt said: Clear coming and going lays out only the divider, never the list; a private window's
+          // carries its Private mark in place of the hairline, Arc's Incognito row: SHELL_PRIVATE_ROW_H)
           let _ = divider
           .rigid()
           .row(view::Live::Is(true))
           .lines_up(view::Live::Is(Some(view::Along::Middle)))
-          .height(view::Live::Is(Some(22.0)))
+          .height(view::Live::By(fn() { Some(if shell_private_on() { SHELL_PRIVATE_ROW_H } else { 22.0 }) }))
           .lays_out_alone()
+          divider.show(shell_private_on, at_once=true, fn(mark : view::View) -> Unit {
+            let _ = mark.rigid().margin((14.0, 3.0, SP_0, SP_0))
+            shell_private_chip(mark)
+          })
           let clear_c = signals::computed(fn(_prev) -> Bool {
             hovered() && dr.id.get() == "" && sidebar_today_clearable(model)
           })
@@ -4273,7 +4323,7 @@ fn build_sidebar_contents(
             .height(view::Live::Is(Some(1.0)))
             .margin(view::Live::By(fn() { (15.0, SP_0, if clear_c.get() { 56.0 } else { 3.0 }, SP_0) }))
             .ground(view::Live::By(fn() {
-              if !has_pinned() && !clear_c.get() && dr.id.get() == "" {
+              if shell_private_on() || !has_pinned() && !clear_c.get() && dr.id.get() == "" {
                 0x00000000L
               } else if model.dark() {
                 0xFFFFFF1AL

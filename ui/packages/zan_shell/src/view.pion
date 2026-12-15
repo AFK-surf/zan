@@ -578,7 +578,8 @@ pub fn zan_store_to_shell_model(
   }
   let dark_c = signals::computed(fn(_prev) -> Bool {
     let ov = store.theme_override.get()
-    if ov == "dark" {
+    // (a private window is always dark, whatever the system or the person's Theme: Arc's Incognito)
+    if store.is_off_the_record.get() || ov == "dark" {
       true
     } else if ov == "light" {
       false
@@ -1306,6 +1307,7 @@ fn sidebar_ctx_row_look(
   label_by : () -> String,
   icon_by : () -> String,
   trailing_by : Option[() -> String],
+  keys_by~ : Option[() -> String] = None,
 ) -> Unit {
     let hover_t = shell_ui::shell_fade(b, fn() { lit() })
     let _ = b
@@ -1347,6 +1349,18 @@ fn sidebar_ctx_row_look(
             color_by=>{zan_menu_key_ink(zan_menu_hue_ctx.get(tr), lg::is_dark_in(tr))}
             text_by=>{tr_fn()}
           />
+        })
+      }
+      None => ()
+    }
+    // (a shortcut as quiet keycaps, a cap a key: `Ctrl` `Shift` `N`, `⇧` `⌘` `N`)
+    match keys_by {
+      Some(k_fn) => {
+        b.show(fn() { k_fn() != "" }, at_once=true, fn(kr : view::View) -> Unit {
+          // (12pt in from the row's end, past its 12pt corner: the caps stand clear of its curve)
+          let _ = kr.rigid().points(view::Live::Is(false)).margin(view::Live::Is((0.0, 0.0, 2.0, 0.0)))
+          shell_ui::sk_keys(kr, shell_ui::shell_shortcut_caps(signals::untracked(k_fn)), compact=true,
+            ink_by=Some(fn(d) { zan_menu_key_ink(zan_menu_hue_ctx.get(kr), d) }))
         })
       }
       None => ()
@@ -1424,6 +1438,7 @@ fn sidebar_menu_item(
   icon_by : () -> String,
   on_press : () -> Unit,
   trailing_by~ : Option[() -> String] = None,
+  keys_by~ : Option[() -> String] = None,
   a11y_by~ : Option[() -> String] = None,
 ) -> Unit {
   let a11y_fn = match a11y_by {
@@ -1435,7 +1450,7 @@ fn sidebar_menu_item(
     a11y_fn,
     fn(_v) -> Unit { on_press() },
     fn(b : view::View, it : headless::MenuItem) -> Unit {
-      sidebar_ctx_row_look(b, fn() { it.hovered() || it.pressed() || it.focus_shown() }, label_by, icon_by, trailing_by)
+      sidebar_ctx_row_look(b, fn() { it.hovered() || it.pressed() || it.focus_shown() }, label_by, icon_by, trailing_by, keys_by~)
     },
   )
 }
@@ -1476,6 +1491,13 @@ fn build_sidebar_context_menu(
         store.close_context_menu()
         (store.invoke)("createTab", "{}")
       })
+      // (a private window beside it, where the host opens one)
+      cm.show(fn() { store.can_open_incognito.get() }, at_once=true, fn(pw : view::View) -> Unit {
+        sidebar_ctx_row(pw, fn() { "New Private Window" }, fn() { shell_ui::ICON_EYE_OFF }, fn() {
+          store.close_context_menu()
+          zan_open_window(store, true)
+        })
+      })
     })
 
     // 5a. The Space's menu, from the list's empty end (space_menu.pion).
@@ -1503,17 +1525,27 @@ fn build_sidebar_context_menu(
           (store.invoke)("openCommandOverlay", json_obj_overlay(intent, "all"))
         }
       }
-      // (a shortcut beside a row only where the sidebar is wide enough to keep its label whole)
-      let keys = fn(k : String) -> Option[() -> String] { Some(fn() { if am.window_w() >= 220.0 { k } else { "" } }) }
+      // (a shortcut beside a row only where the sidebar is wide enough to keep its label whole: a long label, wider)
+      let keys_from = fn(k : String, least : Double) -> Option[() -> String] { Some(fn() { if am.window_w() >= least { k } else { "" } }) }
+      let keys = fn(k : String) -> Option[() -> String] { keys_from(k, 220.0) }
       let _ = headless::menu(
         am,
         fn(panel : view::View, menu : headless::Menu) -> Unit {
           let _ = panel.gap(view::Live::Is(1.0))
-          sidebar_menu_item(menu, panel, fn() { "New Tab" }, fn() { shell_ui::ICON_PLUS }, open_overlay("newTab"), trailing_by=keys(proto::shortcut_mod_label(mac, "T")), a11y_by=Some(fn() { "Open a New Tab" }))
+          sidebar_menu_item(menu, panel, fn() { "New Tab" }, fn() { shell_ui::ICON_PLUS }, open_overlay("newTab"), keys_by=keys(proto::shortcut_mod_label(mac, "T")), a11y_by=Some(fn() { "Open a New Tab" }))
+          // (a window and a private one, where the host opens them: an older host shows neither)
+          let open_window = fn(incognito : Bool) -> () -> Unit { fn() { store.close_context_menu(); zan_open_window(store, incognito) } }
+          // (the two window rows show their shortcuts together, where the longer one keeps its label whole)
+          panel.show(fn() { store.can_open_window.get() }, at_once=true, fn(w : view::View) -> Unit {
+            sidebar_menu_item(menu, w, fn() { "New Window" }, fn() { shell_ui::ICON_TAB }, open_window(false), keys_by=keys_from(proto::shortcut_mod_label(mac, "N"), ZAN_WINDOW_KEYS_W))
+          })
+          panel.show(fn() { store.can_open_incognito.get() }, at_once=true, fn(w : view::View) -> Unit {
+            sidebar_menu_item(menu, w, fn() { "New Private Window" }, fn() { shell_ui::ICON_EYE_OFF }, open_window(true), keys_by=keys_from(proto::shortcut_shift_mod_label(mac, "N"), ZAN_WINDOW_KEYS_W))
+          })
           sidebar_menu_item(menu, panel, fn() { "Reopen Closed Tab" }, fn() { shell_ui::ICON_UNDO }, run("restoreTab"))
           sidebar_ctx_divider(panel)
-          sidebar_menu_item(menu, panel, fn() { "Find in Page" }, fn() { shell_ui::ICON_SEARCH }, run("find"), trailing_by=keys(proto::shortcut_mod_label(mac, "F")))
-          sidebar_menu_item(menu, panel, fn() { "Save Page As…" }, fn() { shell_ui::ICON_ARROW_DOWN }, run("savePage"), trailing_by=keys(proto::shortcut_mod_label(mac, "S")))
+          sidebar_menu_item(menu, panel, fn() { "Find in Page" }, fn() { shell_ui::ICON_SEARCH }, run("find"), keys_by=keys(proto::shortcut_mod_label(mac, "F")))
+          sidebar_menu_item(menu, panel, fn() { "Save Page As…" }, fn() { shell_ui::ICON_ARROW_DOWN }, run("savePage"), keys_by=keys(proto::shortcut_mod_label(mac, "S")))
           sidebar_ctx_divider(panel)
           sidebar_menu_item(menu, panel, fn() { "History" }, fn() { shell_ui::ICON_CLOCK }, run("openHistory"))
           sidebar_menu_item(menu, panel, fn() { "Downloads" }, fn() { shell_ui::ICON_DOWNLOAD }, run("openDownloads"))
@@ -1719,6 +1751,15 @@ fn zan_app_menu_fits(w : Double, ext : Double) -> Bool {
 /// itself (the button's top kept as its distance from the window's foot, so a resize moves the menu with the button;
 /// `below`: under it, for a top button), or with `run` does that at once instead (told whether the keys pressed it);
 /// `held`: what it opened is open (lit, its glyph filled); `adorn` adds to its face.
+///| Where the app menu's New Window and New Private Window show their keycaps (together): from where "New Private
+///| Window" keeps its whole label beside `Ctrl` `Shift` `N` as CoreText draws it (cut at 300pt, ~20pt to spare at
+///| 320pt for Segoe UI).
+let ZAN_WINDOW_KEYS_W : Double = 320.0
+
+///| The floating sidebar card's corners where the host rounds it itself (macOS): `kZanFlyoutMinCornerRadiusDip`, the
+///| radius `FlyoutCardRadii` gives a floating card (zan_win_layout_policy.h).
+let ZAN_FLYOUT_CARD_R : Double = 12.0
+
 fn zan_foot_btn(
   parent : view::View,
   store : SidebarStore,
@@ -1862,8 +1903,11 @@ pub fn build_sidebar_view(root : view::View, store : SidebarStore) -> Unit {
   let menu_opener : signals::Ref[Option[(view::NodeId, Bool)]] = ui::ref_new(None)
   // A transparent Windows flyout card rounds its own corners, antialiased over the page; drawn opaque (no
   // DirectComposition) it stays square inside the host's window region.
+  // (a private window's floating sidebar keeps a rim: where the host does not compose it (macOS) it rounds the
+  // sidebar's own layer by its flyout card's radius and tells this nothing, so the rim takes those corners itself)
+  let private_float = fn() { store.is_off_the_record.get() && !store.sidebar_pinned.get() }
   let card_radii = fn() -> (Double, Double) {
-    if store.composed.get() { store.flyout_radii.get() } else { (0.0, 0.0) }
+    if store.composed.get() { store.flyout_radii.get() } else if private_float() { (ZAN_FLYOUT_CARD_R, ZAN_FLYOUT_CARD_R) } else { (0.0, 0.0) }
   }
   root.corners(fn() {
     let (top, bottom) = card_radii()
@@ -1872,6 +1916,11 @@ pub fn build_sidebar_view(root : view::View, store : SidebarStore) -> Unit {
     let (top, bottom) = card_radii()
     top > 0.0 || bottom > 0.0
   })
+  // (Arc's Incognito 1pt #56575A, clear of any page under it; a composed sidebar once its host gives it corners)
+  root.edge(fn() {
+    let (top, bottom) = card_radii()
+    if private_float() && (top > 0.0 || bottom > 0.0) { (1.0, 0x56575AFFL) } else { (0.0, 0L) }
+  }) |> ignore
   let model = zan_store_to_shell_model(
     store,
     fn() { false },
@@ -1879,8 +1928,8 @@ pub fn build_sidebar_view(root : view::View, store : SidebarStore) -> Unit {
     store.url_field,
     fn() { proto::OmniSuggestState::empty() },
   )
-  // A private window takes no live Space theme preview (it keeps no themes of its own).
-  root.reacts(fn() { store.is_off_the_record.get() }, fn(otr) { shell_ui::space_theme_preview_off.set(otr) }, at_start=true)
+  // A private window keeps no Space theme and takes its own look (shell_ui::shell_private_window).
+  zan_follow_private(root, store)
   // (whose Create a Space draft this surface paints: its browser window's, dropped as the surface goes)
   root.reacts(fn() { store.snapshot.get().window_id }, fn(w) { shell_ui::space_theme_window.set(w) }, at_start=true)
   root.owns(fn() { shell_ui::space_theme_draft_put(store.snapshot.untracked().window_id, None) }) |> ignore
@@ -2106,7 +2155,16 @@ pub fn build_sidebar_view(root : view::View, store : SidebarStore) -> Unit {
         run=Some(fn(v, by_keys) { zan_library_toggle(store, library_opener, v, by_keys) }), held=fn() { store.library_open.get() },
         adorn=Some(fn(b) { zan_dl_foot_progress(b, store); dl_peek(b) }))
     }),
-    bar_trailing_slot=Some(fn(right : view::View) -> Unit { zan_foot_btn(right, store, "Create New", shell_ui::ICON_PLUS, "create", dark_by=spaced.dark, opener=Some(menu_opener)) }),
+    // (a private window has no Spaces or folders to make: its `+` opens a New Tab, as Arc's Incognito)
+    bar_trailing_slot=Some(fn(right : view::View) -> Unit {
+      right.show(fn() { !store.is_off_the_record.get() }, at_once=true, fn(slot : view::View) -> Unit {
+        zan_foot_btn(slot, store, "Create New", shell_ui::ICON_PLUS, "create", dark_by=spaced.dark, opener=Some(menu_opener))
+      })
+      right.show(fn() { store.is_off_the_record.get() }, at_once=true, fn(slot : view::View) -> Unit {
+        zan_foot_btn(slot, store, "New Tab", shell_ui::ICON_PLUS, "new_tab", dark_by=spaced.dark,
+          run=Some(fn(_v, _keys) { handle_sidebar_intent(store, shell_ui::ShellIntent::NewTab) }))
+      })
+    }),
     bar_reserved=116.0,
     external_tab_drag=fn() { store.snapshot.untracked().webview_split_drag_capable },
     external_tab_drag_commits=fn() {

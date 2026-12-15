@@ -188,7 +188,8 @@ fn space_dots(
   vertical~ : Bool = false,
   swipe~ : Option[ShellSpaceSwipe] = None,
 ) -> Unit {
-  let count = signals::computed(fn(_) -> Int { model.spaces().length() })
+  // (a private window has no Spaces to move between: Arc's Incognito foot)
+  let count = signals::computed(fn(_) -> Int { if shell_private_on() { 0 } else { model.spaces().length() } })
   let act_idx = signals::computed(fn(_) -> Int { space_active_index(model) })
   let vis = signals::computed(fn(_) -> Int {
     let c = cap()

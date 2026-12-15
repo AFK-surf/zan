@@ -61,12 +61,31 @@ pub let space_theme_preview : signals::Signal[Option[SpaceThemePreview]] = signa
   same=st_preview_same,
 )
 
-///| Set in a window that must take no live preview (a private window): its frame keeps the kept theme.
-pub let space_theme_preview_off : ui::WindowSlot[Bool] = ui::WindowSlot::new(fn() { false }, same=fn(a, b) { a == b })
+///| Set in a private window: it keeps no Space theme (no preview, no draft) and takes Arc's Incognito look, always
+///| dark, its frame one flat obsidian (`SHELL_PRIVATE_FRAME`), its page canvas `SHELL_PRIVATE_CANVAS`.
+pub let shell_private_window : ui::WindowSlot[Bool] = ui::WindowSlot::new(fn() { false }, same=fn(a, b) { a == b })
+
+///| Arc's Incognito frame (sidebar and window bezel) and page canvas, measured on Arc 1.170.0.
+pub let SHELL_PRIVATE_FRAME : Int64 = 0x0D0F13FFL
+pub let SHELL_PRIVATE_CANVAS : Int64 = 0x25262AFFL
+
+///| Whether this surface's window is a private one (shell_private_window).
+pub fn shell_private_on() -> Bool {
+  shell_private_window.get()
+}
+
+fn st_private_theme() -> proto::SpaceTheme {
+  proto::SpaceTheme::{
+    points: [proto::SpaceThemePoint::{ x: 0.5, y: 0.5, rgba: SHELL_PRIVATE_FRAME }],
+    mode: proto::SpaceThemeMode::Dark,
+    grain: 0.0,
+    intensity: 1.0,
+  }
+}
 
 ///| The live theme of Space `sid` in this window, if it is being edited.
 fn st_live(sid : String) -> Option[proto::SpaceTheme] {
-  if space_theme_preview_off.get() { return None }
+  if shell_private_window.get() { return None }
   match space_theme_preview.get() {
     Some(p) if p.space_id == sid && !p.theme.is_unset() => Some(p.theme)
     _ => None
@@ -120,7 +139,7 @@ pub fn space_theme_draft_pick(window : String, sid : String, t : proto::SpaceThe
 
 ///| The theme being created over Space `sid` in this surface's window, if one is picked.
 pub fn space_theme_draft_on(sid : String) -> Option[proto::SpaceTheme] {
-  if space_theme_preview_off.get() { return None }
+  if shell_private_window.get() { return None }
   match space_theme_draft_of(space_theme_window.get()) {
     Some(d) if d.space_id == sid && !d.theme.is_unset() => Some(d.theme)
     _ => None
@@ -154,6 +173,7 @@ pub fn space_item_uses_paper(it : ShellSpaceItem) -> Bool {
 }
 
 pub fn shell_space_uses_sidebar_paper(model : ShellModel) -> Bool {
+  if shell_private_on() { return false }
   let sid = model.active_space_id()
   if st_live(sid) is Some(t) { return space_theme_is_paper(t) }
   if space_theme_draft_on(sid) is Some(t) { return space_theme_is_paper(t) }
@@ -166,6 +186,7 @@ pub fn shell_space_uses_sidebar_paper(model : ShellModel) -> Bool {
 ///| The active Space's theme as drawn now: the preview while it is being edited, else its own (an accent-only
 ///| Space: one point of its accent).
 pub fn shell_space_theme(model : ShellModel) -> proto::SpaceTheme {
+  if shell_private_on() { return st_private_theme() }
   let sid = model.active_space_id()
   if st_live(sid) is Some(t) { return t }
   if space_theme_draft_on(sid) is Some(t) { return t }
@@ -242,6 +263,7 @@ pub fn shell_theme_tint(rgba : Int64, dark : Bool, intensity : Double) -> Int64 
 ///| The frame's color stops for the active Space, in point order: point 0 is the dominant color (the whole frame's
 ///| ground and the Space's accent), the last comes in from the right, a third rises from the foot.
 pub fn shell_space_frame_stops(model : ShellModel) -> Array[Int64] {
+  if shell_private_on() { return [SHELL_PRIVATE_FRAME] }
   st_stops_of(shell_space_theme(model), model.dark())
 }
 

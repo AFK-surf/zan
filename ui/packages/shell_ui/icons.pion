@@ -54,6 +54,8 @@ pub let ICON_LINK : String = "link"
 pub let ICON_ARCHIVE : String = "archive"
 pub let ICON_USER : String = "user"
 pub let ICON_TAB : String = "tab"
+///| A private window (New Private Window, and the badge a private window's sidebar carries).
+pub let ICON_EYE_OFF : String = "eye-off"
 ///| A downloaded file's kind (its tile in the sidebar's downloads).
 pub let ICON_FILE : String = "file"
 pub let ICON_FILE_TEXT : String = "file-text"

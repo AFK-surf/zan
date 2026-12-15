@@ -431,7 +431,7 @@ pub fn build_ntp_view(root : view::View, store : SidebarStore) -> Unit {
     at_start=false,
   )
   // A private window's canvas takes no live Space theme preview from another window's editor (as its sidebar).
-  root.reacts(fn() { store.is_off_the_record.get() }, fn(otr) { shell_ui::space_theme_preview_off.set(otr) }, at_start=true)
+  zan_follow_private(root, store)
 
   // Clear draft, Undo/Redo stack, and active host omnibox query when Profile, active
   // blank tab, or blank<->regular URL state changes (synchronous zero-frame OS IME

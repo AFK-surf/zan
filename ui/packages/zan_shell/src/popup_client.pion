@@ -40,9 +40,10 @@ fn PopupClient::new() -> PopupClient {
     presented:signals::signal(false), surface:signals::signal(None), sent_bounds:signals::ref_new(None)}
 }
 
-///| What the host says it can do: (popupV1, tabBatchV1, tabBatchV2, webviewSplitDragV1, updateSpaceV1, siteInfoV2).
-fn sj_host_caps(j : SnapJson) -> (Bool, Bool, Bool, Bool, Bool, Bool) {
-  if !sj_begin_object(j) { return (false, false, false, false, false, false) }
+///| What the host says it can do: (popupV1, tabBatchV1, tabBatchV2, webviewSplitDragV1, updateSpaceV1, siteInfoV2, privateWindowV1).
+fn sj_host_caps(j : SnapJson) -> (Bool, Bool, Bool, Bool, Bool, Bool, Bool) {
+  if !sj_begin_object(j) { return (false, false, false, false, false, false, false) }
+  let mut private_window = false
   let mut popup = false
   let mut batch = false
   let mut batch2 = false
@@ -56,9 +57,10 @@ fn sj_host_caps(j : SnapJson) -> (Bool, Bool, Bool, Bool, Bool, Bool) {
     else if sj_key_eq(j, "webviewSplitDragV1") { webview_split_drag = sj_read_bool(j, false) }
     else if sj_key_eq(j, "updateSpaceV1") { update_space = sj_read_bool(j, false) }
     else if sj_key_eq(j, "siteInfoV2") { site_info_v2 = sj_read_bool(j, false) }
+    else if sj_key_eq(j, "privateWindowV1") { private_window = sj_read_bool(j, false) }
     else { sj_skip(j) }
   }
-  (popup, batch, batch2, webview_split_drag, update_space, site_info_v2)
+  (popup, batch, batch2, webview_split_drag, update_space, site_info_v2, private_window)
 }
 
 fn popup_id(epoch : Int) -> String { "sidebar-" + epoch.to_string() }

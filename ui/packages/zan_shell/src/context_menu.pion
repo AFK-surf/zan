@@ -473,29 +473,32 @@ fn build_tab_folder_menu_body(
     sidebar_ctx_divider(tm)
 
     // Group 3: Pin/Unpin, Reset Pinned Tab, Unload Tab, Duplicate, Copy URL
-    sidebar_ctx_row(
-      tm,
-      fn() {
-        match get_tab() {
-          Some(t) if t.pinned => "Unpin Tab"
-          _ => "Pin Tab"
-        }
-      },
-      fn() { shell_ui::ICON_PIN },
-      fn() {
-        match parse_tab_id_str(signals::untracked(target_id_by)) {
-          Some(tid) => {
-            let next_pinned = match store.tab_by_id(tid) {
-              Some(t) => !t.pinned
-              None => true
-            }
-            (store.invoke)("setTabPinned", json_obj_int_bool(tid, "pinned", next_pinned))
+    // (a private window pins nothing: Unpin only for a tab the host still has pinned there)
+    tm.show(fn() { !store.is_off_the_record.get() || (get_tab() is Some(t) && t.pinned) }, at_once=true, fn(pr : view::View) -> Unit {
+      sidebar_ctx_row(
+        pr,
+        fn() {
+          match get_tab() {
+            Some(t) if t.pinned => "Unpin Tab"
+            _ => "Pin Tab"
           }
-          None => ()
-        }
-        close()
-      },
-    )
+        },
+        fn() { shell_ui::ICON_PIN },
+        fn() {
+          match parse_tab_id_str(signals::untracked(target_id_by)) {
+            Some(tid) => {
+              let next_pinned = match store.tab_by_id(tid) {
+                Some(t) => !t.pinned
+                None => true
+              }
+              (store.invoke)("setTabPinned", json_obj_int_bool(tid, "pinned", next_pinned))
+            }
+            None => ()
+          }
+          close()
+        },
+      )
+    })
     tm.show(
       fn() {
         match get_tab() {

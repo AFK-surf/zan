@@ -243,6 +243,10 @@ pub struct SidebarSnapshot {
   pub webview_split_drag_capable : Bool
   ///| The host changes a Space's name and icon (`updateSpace`, hostCaps.updateSpaceV1): what their editor waits for.
   pub update_space_capable : Bool
+  ///| The host opens a new window and a private one from the sidebar (`newWindow`, `newIncognitoWindow`): its
+  ///| `canOpenWindow` / `canOpenIncognito`, each counted only beside hostCaps.privateWindowV1 (an older host: neither).
+  pub can_open_window : Bool
+  pub can_open_incognito : Bool
   pub popup_surface : Option[PopupMenuState]
   pub popup_closed : Option[PopupCloseReceipt]
   pub window_id : String
@@ -313,6 +317,7 @@ pub struct SidebarSnapshot {
 pub fn SidebarSnapshot::empty() -> SidebarSnapshot {
   SidebarSnapshot::{
     popup_capable:false, tab_batch_capable:false, tab_batch_v2:false, webview_split_drag_capable:false, update_space_capable:false, popup_surface:None, popup_closed:None,
+    can_open_window: false, can_open_incognito: false,
     window_id: "",
     active_profile_id: "",
     active_space_id: "",
@@ -1069,6 +1074,9 @@ pub fn parse_snapshot_packet(raw : String) -> SnapshotPacket {
   let mut tab_batch_v2 = false
   let mut webview_split_drag_capable = false
   let mut update_space_capable = false
+  let mut private_window_v1 = false
+  let mut can_open_window = false
+  let mut can_open_incognito = false
   let mut popup_closed = None
   let mut popup_surface = None
   let mut is_ov_only = false
@@ -1137,6 +1145,8 @@ pub fn parse_snapshot_packet(raw : String) -> SnapshotPacket {
     else if sj_key_eq(j, "activeProfileId") { active_profile_id = sj_read_str(j, "") }
     else if sj_key_eq(j, "activeSpaceId") { active_space_id = sj_read_str(j, "") }
     else if sj_key_eq(j, "isOffTheRecord") { is_off_the_record = sj_read_bool(j, false) }
+    else if sj_key_eq(j, "canOpenWindow") { can_open_window = sj_read_bool(j, false) }
+    else if sj_key_eq(j, "canOpenIncognito") { can_open_incognito = sj_read_bool(j, false) }
     else if sj_key_eq(j, "faviconScope") { favicon_scope = sj_read_str(j, "") }
     else if sj_key_eq(j, "darkMode") {
       dark_mode = sj_read_bool(j, false)
@@ -1182,7 +1192,7 @@ pub fn parse_snapshot_packet(raw : String) -> SnapshotPacket {
       overlay = ov
       popup_surface = menu
     }
-    else if sj_key_eq(j, "hostCaps") { let (p, b, b2, wsd, us, si2) = sj_host_caps(j); popup_capable = p; tab_batch_capable = b; tab_batch_v2 = b2; webview_split_drag_capable = wsd; update_space_capable = us; site_info_v2 = si2 }
+    else if sj_key_eq(j, "hostCaps") { let (p, b, b2, wsd, us, si2, pw) = sj_host_caps(j); popup_capable = p; tab_batch_capable = b; tab_batch_v2 = b2; webview_split_drag_capable = wsd; update_space_capable = us; site_info_v2 = si2; private_window_v1 = pw }
     else if sj_key_eq(j, "popupClosed") { popup_closed = sj_popup_close(j) }
     else if sj_key_eq(j, "omnibox") {
       omnibox_seq = 0
@@ -1236,6 +1246,7 @@ pub fn parse_snapshot_packet(raw : String) -> SnapshotPacket {
   }
   SnapshotPacket::FullSnapshot(SidebarSnapshot::{
     popup_capable, tab_batch_capable, tab_batch_v2, webview_split_drag_capable, update_space_capable, popup_surface, popup_closed,
+    can_open_window: private_window_v1 && can_open_window, can_open_incognito: private_window_v1 && can_open_incognito,
     window_id, active_profile_id, active_space_id, is_off_the_record, favicon_scope,
     dark_mode, has_dark_mode, active_tab_id, active_url, active_is_placeholder, ntp_focus_seq, active_security_level,
     active_site_permissions, active_pwa_state, active_pwa_name, can_go_back, can_go_forward,
@@ -1645,6 +1656,13 @@ pub struct SidebarStore {
   pub active_profile_id : signals::Signal[String]
   pub active_space_id : signals::Signal[String]
   pub is_off_the_record : signals::Signal[Bool]
+  ///| The snapshot's `can_open_window` / `can_open_incognito`: where New Window and New Private Window are offered.
+  pub can_open_window : signals::Signal[Bool]
+  pub can_open_incognito : signals::Signal[Bool]
+  ///| Which window command the next `executeCommand` carries (`""`: none), and by request which one each sent
+  ///| carries: a refusal names that window, not the call.
+  pub pending_window_command : signals::Ref[String]
+  pub pending_window_commands : Map[Int64, String]
   pub favicon_scope : signals::Signal[String]
   pub can_go_back : signals::Signal[Bool]
   pub can_go_forward : signals::Signal[Bool]
@@ -1854,6 +1872,10 @@ pub fn SidebarStore::new(
     active_profile_id: signals::signal(""),
     active_space_id: signals::signal(""),
     is_off_the_record: signals::signal(false),
+    can_open_window: signals::signal(false),
+    can_open_incognito: signals::signal(false),
+    pending_window_command: signals::ref_new(""),
+    pending_window_commands: Map::new(),
     favicon_scope: signals::signal(""),
     can_go_back: signals::signal(false),
     can_go_forward: signals::signal(false),
@@ -2116,18 +2138,26 @@ pub fn SidebarStore::track_invoke(self : SidebarStore, req_id : Int64, method : 
     self.split_ahead_req.v = req_id
     self.split_ahead_calling.v = false
   }
+  if method == "executeCommand" && self.pending_window_command.v != "" {
+    self.pending_window_commands[req_id] = self.pending_window_command.v
+    self.pending_window_command.v = ""
+  }
   if method == "selectFavorite" && self.pending_select_fav_fid.v != "" {
     self.pending_select_favs[req_id] = self.pending_select_fav_fid.v
     self.pending_select_fav_fid.v = ""
   }
 }
 
-fn format_invoke_error(method : String, raw_payload : String) -> String {
+fn format_invoke_error(method : String, raw_payload : String, window_command~ : String = "") -> String {
   let code = match json::parse(raw_payload) {
     Ok(json::JsonValue::JStr(s)) => s
     _ => raw_payload
   }
-  if code == "favorites_full" {
+  if code == "command_disabled" {
+    if window_command == "newIncognitoWindow" { "Private windows are turned off on this computer" }
+    else if window_command == "newWindow" { "New windows are turned off on this computer" }
+    else { "That's turned off on this computer" }
+  } else if code == "favorites_full" {
     "Favorites limit reached (max 12)"
   } else if code == "profile_creation_disallowed" {
     "Profile creation disabled by policy"
@@ -2202,6 +2232,10 @@ pub fn SidebarStore::handle_invoke_reply(
   let (method, origin_profile, origin_overlay_seq, origin_space_epoch) = match self.pending_invokes.get(req_id) {
     Some(entry) => { self.pending_invokes.remove(req_id); entry }
     None => return
+  }
+  let window_command = match self.pending_window_commands.get(req_id) {
+    Some(c) => { self.pending_window_commands.remove(req_id); c }
+    None => ""
   }
   let select_fav_fid = match self.pending_select_favs.get(req_id) {
     Some(fid) => { self.pending_select_favs.remove(req_id); fid }
@@ -2343,8 +2377,25 @@ pub fn SidebarStore::handle_invoke_reply(
       (self.invoke)("overlayClose", "{}")
     }
   } else {
-    self.status_notice.set(format_invoke_error(method, payload_json))
+    self.status_notice.set(format_invoke_error(method, payload_json, window_command~))
   }
+}
+
+///| A surface of a private window takes its look (shell_ui::shell_private_window) as its host says it is one: every
+///| surface a window draws (sidebar, panels, blank page, Edge rail) calls this once.
+pub fn zan_follow_private(root : view::View, store : SidebarStore) -> Unit {
+  root.reacts(fn() { store.is_off_the_record.get() }, fn(otr) { shell_ui::shell_private_window.set(otr) }, at_start=true)
+}
+
+///| Opens a new browser window (`incognito`: a private one) through the host, where it says it can.
+pub fn zan_open_window(store : SidebarStore, incognito : Bool) -> Unit {
+  let can = if incognito { store.can_open_incognito.get() } else { store.can_open_window.get() }
+  if !can { return }
+  let command = if incognito { "newIncognitoWindow" } else { "newWindow" }
+  store.pending_window_command.v = command
+  (store.invoke)("executeCommand", json_obj_str("command", command))
+  // (a host that never tracks the call leaves no command behind for the next one)
+  store.pending_window_command.v = ""
 }
 
 pub fn SidebarStore::archived_signal(self : SidebarStore, aid : String) -> signals::Signal[ArchivedTabItem] {
@@ -3189,6 +3240,8 @@ fn SidebarStore::apply_snapshot_inner(self : SidebarStore, snap : SidebarSnapsho
   self.is_off_the_record.set(snap.is_off_the_record)
   self.arc_card.set(snap.arc_card)
   match snap.arc_progress { Some(p) => arc_import_progress(self, p); None => () }
+  self.can_open_window.set(snap.can_open_window)
+  self.can_open_incognito.set(snap.can_open_incognito)
   let next_scope = if snap.favicon_scope != "" {
     snap.favicon_scope
   } else if snap.is_off_the_record {
