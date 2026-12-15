@@ -633,6 +633,7 @@ pub fn build_space_theme_ground(
           let k = key(dark)
           if !ui::has_image(k) { ui::add_image(k, sidebar_paper_png(dark)) }
         }
+        register()
         paper.reacts(model.dark, fn(_dark : Bool) { register() })
         let hook = ui::on_before_frame(register)
         let _ = paper.owns(fn() { ui::remove_before_frame(hook) })
