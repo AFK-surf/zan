@@ -6523,8 +6523,16 @@ test "Arc Blank Page Part 2 host view: 3-state Evicted fail-closed across snapsh
     store_b.apply_snapshot(parse_snapshot_json("{\"windowId\":\"w-ntp2-b\",\"activeTabId\":101,\"darkMode\":true}"))
     debug_assert(!probe_m.dark() && probe_b.dark(), "two NTP stores must keep independent dark() states")
 
-    // 2. Explicit deselection via Up from Row 0 persists as `Cleared` across identical snapshots (Enter stays 0 RPC).
+    // 2. Zero-query starts with no row highlighted (sel=-1, no Open Settings CTA), so Enter emits 0 RPCs;
+    //    explicit deselection via Down -> Up persists as `Cleared` across identical snapshots.
+    debug_assert(t.query(view::Role::Button, label="Open Settings") is None, "zero-query NTP must not show Open Settings row")
     t.click(view::Role::TextField, label="Search or Enter URL")
+    calls.clear()
+    t.key(ui::key_code_enter)
+    t.draw()
+    debug_assert(calls.length() == 0, "zero-query default sel=-1 must emit 0 RPCs on Enter: " + calls.join(","))
+    t.key(ui::key_code_down)
+    t.draw()
     t.key(ui::key_code_up)
     t.draw()
     calls.clear()
@@ -6539,19 +6547,12 @@ test "Arc Blank Page Part 2 host view: 3-state Evicted fail-closed across snapsh
     t.key(ui::key_code_enter)
     t.draw()
     debug_assert(calls.length() == 0, "identical snapshot must preserve explicit Cleared state (no re-selection): " + calls.join(","))
-
-    // 2b. Open Settings emits real C++ RPC `openCommandOverlay`.
-    calls.clear()
-    t.click(view::Role::Button, label="Open Settings")
-    t.draw()
-    debug_assert(calls.contains("openCommandOverlay:{\"intent\":\"settings\",\"scope\":\"all\"}"), "Open Settings emits openCommandOverlay: " + calls.join(","))
-    // Restore Row 0 (Alpha) via Escape before proceeding to step 3 (Down -> Beta).
-    t.click(view::Role::TextField, label="Search or Enter URL")
     t.key(ui::key_escape)
     t.draw()
 
     // 3. Evicted fail-closed across MULTIPLE subsequent snapshots on empty query (Alpha stays unselected, Enter emits 0 RPCs!).
     t.click(view::Role::TextField, label="Search or Enter URL")
+    t.key(ui::key_code_down)
     t.key(ui::key_code_down)
     t.draw()
     // Close Beta (id=2), then push a SECOND identical snapshot (Astra R2 exact case!).
@@ -7883,6 +7884,79 @@ test "selectFavorite gracefully falls back on legacy host unknown_method without
     debug_assert(store.status_notice.get() == "", "cross-profile stale unknown_method must not show error notice")
     debug_assert(store.pending_select_favs.length() == 0, "all pending selectFavorite entries consumed cleanly")
 
+    t.dispose()
+  })
+}
+
+test "Empty placeholder NTP: activeIsPlaceholder mounts persistent right-view centered Cmd+T, survives Esc/outside-click, refocuses on ntpFocusSeq, drags background, and submits" {
+  with_zan_test_globals(fn() {
+    let calls : Array[String] = []
+    let store = SidebarStore::new(19101, fn(m, p) { calls.push(m + ":" + p) }, fn(_, _, _, _) { () })
+    // Right-hand view width = 1024pt (1280pt window - 240pt sidebar - 16pt inset gutters).
+    let t = ui::Tester::tree(fn(root : view::View) -> Unit { build_ntp_view(root, store) }, w=1024.0, h=784.0, theme=lg::ui_theme)
+    // Startup empty-placeholder snapshot: activeTabId == -1, activeUrl == "", activeIsPlaceholder == true.
+    store.apply_snapshot(parse_snapshot_json(
+      "{\"windowId\":\"w-empty-ntp\",\"activeProfileId\":\"Default\",\"activeSpaceId\":\"sp-work\",\"darkMode\":false,\"activeTabId\":-1,\"activeUrl\":\"\",\"activeIsPlaceholder\":true,\"ntpFocusSeq\":0,\"sidebarWidth\":240,\"spaces\":[{\"id\":\"sp-work\",\"name\":\"Work\",\"profileId\":\"Default\"}],\"tabs\":[]}",
+    ))
+    t.draw()
+    debug_assert(
+      t.query(view::Role::TextField, label="Search or Enter URL") is Some(_),
+      "activeIsPlaceholder=true with activeTabId=-1 must mount persistent NTP search box",
+    )
+    debug_assert(
+      t.query(view::Role::Button, label="Open Settings") is None,
+      "empty startup zero-query NTP must not show Open Settings row",
+    )
+    // Pressing Enter on empty startup must do nothing (never pop openCommandOverlay).
+    calls.clear()
+    t.key(ui::key_code_enter)
+    t.draw()
+    debug_assert(
+      calls.length() == 0,
+      "pressing Enter with empty query on startup must emit 0 RPCs: " + calls.join(","),
+    )
+    let (cx, _cy, cw, _ch) = t.get(view::Role::Region, label="Command Bar").rect
+    debug_assert(
+      (cx + cw * 0.5 - 512.0).abs() <= 1.0,
+      "persistent empty NTP command bar must be horizontally centered in right view",
+    )
+    // Typing queries real omnibox; Esc clears draft without unmounting the persistent card.
+    t.type_text("zan browser")
+    t.draw()
+    debug_assert(t.get(view::Role::TextField, label="Search or Enter URL").value == "zan browser", "typed query visible")
+    t.key(ui::key_escape)
+    t.draw()
+    debug_assert(
+      t.query(view::Role::TextField, label="Search or Enter URL") is Some(_),
+      "Esc must keep persistent empty NTP card mounted",
+    )
+    debug_assert(
+      t.get(view::Role::TextField, label="Search or Enter URL").value == "",
+      "Esc must clear input text",
+    )
+    // Clicking empty background triggers window_drag and does NOT unmount the card.
+    let drags0 = t.window_drags()
+    t.press_at(32.0, 32.0)
+    t.release(32.0, 32.0)
+    t.draw()
+    debug_assert(t.window_drags() == drags0 + 1, "empty background press must trigger window drag")
+    debug_assert(
+      t.query(view::Role::TextField, label="Search or Enter URL") is Some(_),
+      "outside click must keep persistent empty NTP card mounted",
+    )
+    // Host Cmd+T / Cmd+L refocus signal (`ntpFocusSeq` increment) focuses the field without duplicating overlay.
+    store.apply_snapshot(parse_snapshot_json(
+      "{\"windowId\":\"w-empty-ntp\",\"activeProfileId\":\"Default\",\"activeSpaceId\":\"sp-work\",\"darkMode\":false,\"activeTabId\":-1,\"activeUrl\":\"\",\"activeIsPlaceholder\":true,\"ntpFocusSeq\":1,\"sidebarWidth\":240,\"spaces\":[{\"id\":\"sp-work\",\"name\":\"Work\",\"profileId\":\"Default\"}],\"tabs\":[]}",
+    ))
+    t.draw()
+    calls.clear()
+    t.type_text("https://example.com/")
+    t.key(ui::key_code_enter)
+    t.draw()
+    debug_assert(
+      calls.contains("navigate:{\"url\":\"https://example.com/\"}"),
+      "submitting on persistent empty NTP must invoke navigate: " + calls.join(","),
+    )
     t.dispose()
   })
 }

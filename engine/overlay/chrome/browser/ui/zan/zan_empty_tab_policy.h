@@ -174,6 +174,17 @@ constexpr bool ShouldShowEmptyCanvasCard(
          in.active_is_placeholder;
 }
 
+// Single-source-of-truth decision for whether MultiContentsView should mount
+// and display the persistent native Invar `kind == "ntp"` empty-state search
+// surface in the right-hand content view. Unlike the inset canvas card, the
+// persistent search box remains available in fullscreen empty state too while
+// still yielding immediately to Route D member ownership and real tabs.
+constexpr bool ShouldShowEmptyNtpSurface(
+    const EmptyCanvasCardInput& in) noexcept {
+  return in.shell_enabled && in.is_normal_type && !in.is_in_split &&
+         !in.host_hidden_by_route_d && in.active_is_placeholder;
+}
+
 // Computes an opaque ARGB surface color for the empty-window inset canvas card
 // that separates cleanly from `frame_argb` across light, dark, pure-white, and
 // custom Space themes without harsh pure-white glare:

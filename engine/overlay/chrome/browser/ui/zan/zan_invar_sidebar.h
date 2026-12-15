@@ -168,6 +168,7 @@ class ZanInvarSidebar : public TabStripModelObserver,
   // the address popover to open from; none when the sidebar shows none.
   std::optional<AddressAnchorRect> AddressAnchorInOverlay() const;
   void PushSnapshot();
+  void PushSnapshotToEmptyNtp();
   bool HasPendingSnapshot() const {
     return snapshot_coalesce_timer_.IsRunning() ||
            snapshot_gate_.pending_coalesced || snapshot_batch_.due;

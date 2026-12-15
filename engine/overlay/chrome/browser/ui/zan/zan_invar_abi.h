@@ -42,6 +42,9 @@ extern "C" {
 // The library builds `kind = "drag_card"` surfaces (a dragged tab's card over the page);
 // asked before attaching one, as for the Peek rail.
 #define ZAN_INVAR_CAP_DRAG_CARD (1u << 8)
+// The library builds persistent empty-state `kind = "ntp"` surfaces (supports
+// `activeIsPlaceholder`, `ntpFocusSeq`, and empty-background `moves_window`).
+#define ZAN_INVAR_CAP_EMPTY_NTP (1u << 9)
 
 typedef struct ZanInvarRect {
   float x;

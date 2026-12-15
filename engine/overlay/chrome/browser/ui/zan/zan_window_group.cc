@@ -342,6 +342,10 @@ void ZanWindowGroup::SetHostContentVisible(bool visible) {
               container->GetViewByID(kZanEmptyCanvasViewId)) {
         empty_canvas->SetVisible(false);
       }
+      if (views::View* empty_ntp =
+              container->GetViewByID(kZanEmptyNtpHostViewId)) {
+        empty_ntp->SetVisible(false);
+      }
     }
     return;
   }

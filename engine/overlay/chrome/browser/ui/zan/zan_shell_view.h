@@ -36,6 +36,7 @@ namespace zan {
 bool IsHostShowingMember(BrowserWindowInterface* host);
 
 class HeartbeatWindow;
+class ZanEmptyNtpController;
 class ZanInvarSidebar;
 class ZanOverlayWidget;
 class ZanPeekWidget;
@@ -74,6 +75,7 @@ class ZanShellView : public views::View {
   void DismissToastIfActionTab(int tab_id);
   void CopyCurrentUrl(base::OnceCallback<void(bool)> done);
   bool IsOverlayShowing() const;
+  bool IsEmptyNtpShowing() const;
   void NotifyOverlaySnapshotUpdated(const base::DictValue& base_snapshot,
                                     bool omnibox_only = false);
 #if BUILDFLAG(IS_WIN)
@@ -91,6 +93,7 @@ class ZanShellView : public views::View {
                             int bottom_radius_dip,
                             ShadowFrameView* shadow);
   void BindEdgeSidebarHost(views::View* browser_view);
+  void BindEmptyNtpHost(views::View* multi_contents_view);
   std::optional<int> ResizeSidebarToWidth(int width);
   views::View* PrepareExtensionPopupAnchor(int x, int y, int w, int h);
   views::View* GetExtensionPopupAnchor() const;
@@ -146,6 +149,7 @@ class ZanShellView : public views::View {
   // so it is torn down before `~View()` deletes children.
   std::unique_ptr<ZanPeekWidget> peek_;
   std::unique_ptr<ZanOverlayWidget> overlay_;
+  std::unique_ptr<ZanEmptyNtpController> empty_ntp_;
   std::unique_ptr<ZanToastWidget> toast_;
   raw_ptr<views::NativeViewHost> invar_host_ = nullptr;
 #if BUILDFLAG(IS_WIN)

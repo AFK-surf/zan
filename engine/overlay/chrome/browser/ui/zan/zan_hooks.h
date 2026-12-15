@@ -174,6 +174,29 @@ void ClearEdgeSidebarReservedWidthCallback(const void* browser_view_key);
 int GetEdgeSidebarReservedWidthForView(const void* browser_view_key,
                                        int window_width_dip);
 
+// Full frame-border window drag (HTCAPTION) hit-test hook registered by
+// MultiContentsView and queried by BrowserView::NonClientHitTest.
+using MultiContentsCaptionHitTestCallback =
+    base::RepeatingCallback<bool(int point_x,
+                                 int point_y,
+                                 bool widget_owned_by_anchor_hit)>;
+void SetMultiContentsCaptionHitTestCallback(
+    const void* multi_contents_view_key,
+    MultiContentsCaptionHitTestCallback callback);
+void ClearMultiContentsCaptionHitTestCallback(
+    const void* multi_contents_view_key);
+bool IsMultiContentsPointInZanWindowCaption(const void* multi_contents_view_key,
+                                            int point_x,
+                                            int point_y,
+                                            bool widget_owned_by_anchor_hit);
+
+// Tracks whether ZanEmptyNtpController currently has a native Invar `ntp`
+// surface mounted in a MultiContentsView so frame-drag hit-testing knows
+// whether empty-canvas dragging is handled natively inside `start_card_rect`.
+void SetEmptyNtpMountedForView(const void* multi_contents_view_key,
+                               bool mounted);
+bool IsEmptyNtpMountedForView(const void* multi_contents_view_key);
+
 }  // namespace zan
 
 #endif  // CHROME_BROWSER_UI_ZAN_ZAN_HOOKS_H_

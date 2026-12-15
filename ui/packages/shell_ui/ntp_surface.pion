@@ -9,21 +9,26 @@ import "signals"
 import "ui"
 import "view"
 
-///| Smooth 3-stop Space-tinted blank-page canvas gradient matching Arc's frosted empty state in Light and Dark.
+///| Smooth 3-stop Space-harmonized empty-canvas gradient derived from the active Space's
+///| frame theme (`shell_space_frame_stops`) so the right-hand empty view matches the
+///| sidebar's warm Paper / Space palette in both Light and Dark with a gentle surface lift.
 fn ntp_canvas_stops(model : ShellModel) -> Array[Int64] {
   let dark = model.dark()
-  let accent = shell_space_accent(model)
+  let frame = shell_space_frame_stops(model)
+  let base0 = frame[0]
+  let base1 = if frame.length() >= 2 { frame[1] } else { base0 }
+  let base2 = if frame.length() >= 3 { frame[2] } else { base1 }
   if dark {
     [
-      shell_mix(0x16161BFFL, accent, 0.06),
-      shell_mix(0x13151DFFL, accent, 0.10),
-      shell_mix(0x1B1F2BFFL, accent, 0.14),
+      shell_mix(base0, 0xFFFFFFFFL, 0.045),
+      shell_mix(base1, 0xFFFFFFFFL, 0.065),
+      shell_mix(base2, 0xFFFFFFFFL, 0.085),
     ]
   } else {
     [
-      shell_mix(0xFAF9F7FFL, accent, 0.04),
-      shell_mix(0xF1F3F8FFL, accent, 0.08),
-      shell_mix(0xE8EFF9FFL, accent, 0.12),
+      shell_mix(base0, 0xFCFCFBFFL, 0.58),
+      shell_mix(base1, 0xFCFCFBFFL, 0.46),
+      shell_mix(base2, 0xFCFCFBFFL, 0.34),
     ]
   }
 }
@@ -58,6 +63,13 @@ pub fn build_ntp_surface(
   .says(view::Live::Is(Some(view::said(view::Role::Region, label="New Tab"))))
   build_space_theme_ground(root, model, stops_by=stops_fn)
 
+  // Empty ambient canvas outside the floating command bar drags the browser window natively.
+  let _ = root.box(fn(drag_bg : view::View) -> Unit {
+    let _ = drag_bg
+    .over(view::Live::Is(true), edges=(Some(SP_0), Some(SP_0), Some(SP_0), Some(SP_0)))
+    .moves_window(view::Live::Is(true))
+  })
+
   // Centered floating Arc command/URL card.
   let pal_w = fn() -> Double {
     let w = root.window_w()
@@ -87,7 +99,7 @@ pub fn build_ntp_surface(
       dark_by=model.dark,
       outer=fn(glass : view::View) -> Unit {
         let _ = glass
-        .points(view::Live::Is(true))
+        .moves_window(view::Live::Is(false))
         .says(view::Live::Is(Some(view::said(view::Role::Region, label="Command Bar"))))
       },
       fn(panel : view::View) -> Unit {

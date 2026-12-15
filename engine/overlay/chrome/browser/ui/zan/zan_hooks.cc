@@ -717,4 +717,73 @@ int GetEdgeSidebarReservedWidthForView(const void* browser_view_key, int window_
   return (it == map.end() || !it->second) ? 0 : std::max(0, it->second.Run(window_width_dip));
 }
 
+namespace {
+
+std::map<const void*, base::RepeatingCallback<bool(int, int, bool)>>&
+MultiContentsCaptionHitTestCallbacks() {
+  static base::NoDestructor<
+      std::map<const void*, base::RepeatingCallback<bool(int, int, bool)>>>
+      map;
+  return *map;
+}
+
+std::set<const void*>& EmptyNtpMountedViews() {
+  static base::NoDestructor<std::set<const void*>> views;
+  return *views;
+}
+
+}  // namespace
+
+void SetMultiContentsCaptionHitTestCallback(
+    const void* multi_contents_view_key,
+    base::RepeatingCallback<bool(int, int, bool)> callback) {
+  if (!multi_contents_view_key) {
+    return;
+  }
+  if (!callback) {
+    MultiContentsCaptionHitTestCallbacks().erase(multi_contents_view_key);
+    return;
+  }
+  MultiContentsCaptionHitTestCallbacks()[multi_contents_view_key] =
+      std::move(callback);
+}
+
+void ClearMultiContentsCaptionHitTestCallback(
+    const void* multi_contents_view_key) {
+  if (multi_contents_view_key) {
+    MultiContentsCaptionHitTestCallbacks().erase(multi_contents_view_key);
+    EmptyNtpMountedViews().erase(multi_contents_view_key);
+  }
+}
+
+bool IsMultiContentsPointInZanWindowCaption(const void* multi_contents_view_key,
+                                            int point_x,
+                                            int point_y,
+                                            bool widget_owned_by_anchor_hit) {
+  if (!multi_contents_view_key || !IsShellEnabled()) {
+    return false;
+  }
+  auto& map = MultiContentsCaptionHitTestCallbacks();
+  auto it = map.find(multi_contents_view_key);
+  return it != map.end() && it->second &&
+         it->second.Run(point_x, point_y, widget_owned_by_anchor_hit);
+}
+
+void SetEmptyNtpMountedForView(const void* multi_contents_view_key,
+                               bool mounted) {
+  if (!multi_contents_view_key) {
+    return;
+  }
+  if (mounted) {
+    EmptyNtpMountedViews().insert(multi_contents_view_key);
+  } else {
+    EmptyNtpMountedViews().erase(multi_contents_view_key);
+  }
+}
+
+bool IsEmptyNtpMountedForView(const void* multi_contents_view_key) {
+  return multi_contents_view_key &&
+         EmptyNtpMountedViews().contains(multi_contents_view_key);
+}
+
 }  // namespace zan

@@ -3647,7 +3647,8 @@ void ZanInvarSidebar::HandleInvokeJson(uint64_t req_id,
                   !ShouldDeliverOmniboxPostTask(
                       self->omnibox_session_generation_, expected_generation,
                       self->cached_omnibox_seq_, expected_seq,
-                      self->shell_view_->IsOverlayShowing())) {
+                      self->shell_view_->IsOverlayShowing() ||
+                          self->shell_view_->IsEmptyNtpShowing())) {
                 return;
               }
               self->shell_view_->NotifyOverlaySnapshotUpdated(
@@ -5418,7 +5419,8 @@ void ZanInvarSidebar::OnOmniboxResults(const std::string& profile_id,
   cached_omnibox_query_ = query;
   cached_omnibox_matches_ = std::move(matches);
   PrefetchFaviconsForMatchList(cached_omnibox_matches_);
-  if (shell_view_ && shell_view_->IsOverlayShowing()) {
+  if (shell_view_ && (shell_view_->IsOverlayShowing() ||
+                      shell_view_->IsEmptyNtpShowing())) {
     shell_view_->NotifyOverlaySnapshotUpdated(BuildSnapshot(),
                                               /*omnibox_only=*/true);
   }
@@ -5512,6 +5514,12 @@ void ZanInvarSidebar::BindEdgeSidebarHost(views::View* browser_view) {
   }
   if (surface_id_ > 0) {
     PushSnapshot();  // a rail mounted with the host is drawn at once
+  }
+}
+
+void ZanInvarSidebar::PushSnapshotToEmptyNtp() {
+  if (shell_view_ && shell_view_->IsEmptyNtpShowing()) {
+    shell_view_->NotifyOverlaySnapshotUpdated(BuildSnapshot());
   }
 }
 
@@ -5950,6 +5958,13 @@ base::DictValue ZanInvarSidebar::BuildSnapshot() const {
 
   snap.Set("activeTabId", active_tab_id);
   snap.Set("activeUrl", active_url);
+  {
+    BrowserWindowInterface* ph_browser = GetActiveBrowser();
+    TabStripModel* ph_model =
+        ph_browser ? ph_browser->GetTabStripModel() : nullptr;
+    snap.Set("activeIsPlaceholder",
+             ph_model && IsEmptyPlaceholderTab(ph_model->GetActiveWebContents()));
+  }
   snap.Set("activeSecurityLevel", active_security_level);
   snap.Set("activeSitePermissions", std::move(active_site_permissions));
   snap.Set("activePwaState", active_pwa_state);
