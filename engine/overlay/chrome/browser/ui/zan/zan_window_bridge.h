@@ -1,8 +1,10 @@
 #ifndef CHROME_BROWSER_UI_ZAN_ZAN_WINDOW_BRIDGE_H_
 #define CHROME_BROWSER_UI_ZAN_ZAN_WINDOW_BRIDGE_H_
 
+#include <optional>
 #include <string>
 
+#include "base/functional/callback.h"
 #include "base/values.h"
 #include "chrome/browser/ui/zan/zan_site_controls_policy.h"
 
@@ -17,10 +19,26 @@ namespace zan {
 struct SitePwaInfo {
   SitePwaState state = SitePwaState::kNone;
   std::string name;
+  std::string app_id;
+  bool can_uninstall = false;
 };
 
 bool SetTopToolbarVisible(BrowserWindowInterface* browser, bool visible);
-base::DictValue GetSiteSecurityInfo(content::WebContents* wc);
+base::DictValue GetSiteSecurityInfo(content::WebContents* wc,
+                                    std::string& legacy_level);
+bool OpenCertificateViewer(content::WebContents* wc);
+
+// An empty value means failure. Destructive operations require the target
+// returned by the snapshot or on-demand summary to still match.
+using SiteReply = base::OnceCallback<void(base::Value)>;
+bool IsCurrentSiteDocument(content::WebContents* wc);
+void RequestSiteData(content::WebContents* wc,
+                     std::optional<std::string> clear_origin,
+                     base::RepeatingCallback<bool()> still_active,
+                     SiteReply reply);
+void UninstallSitePwa(content::WebContents* wc,
+                      const std::string& app_id,
+                      SiteReply reply);
 base::ListValue GetSitePermissions(content::WebContents* wc);
 SitePwaInfo GetSitePwaState(content::WebContents* wc);
 bool SetSitePermission(content::WebContents* wc,

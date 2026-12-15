@@ -99,7 +99,9 @@
 #include "components/zoom/zoom_controller.h"
 #include "components/zoom/zoom_observer.h"
 #include "content/public/browser/navigation_controller.h"
+#include "content/public/browser/render_frame_host.h"
 #include "content/public/browser/render_widget_host_view.h"
+#include "content/public/browser/weak_document_ptr.h"
 #include "content/public/browser/web_contents.h"
 #include "content/public/browser/web_contents_observer.h"
 #include "third_party/blink/public/common/page/page_zoom.h"
@@ -3597,6 +3599,112 @@ void ZanInvarSidebar::HandleInvokeJson(uint64_t req_id,
     return;
   }
 
+  const auto* action_param =
+      method == "triggerPwaAction" ? params.FindString("action") : nullptr;
+  const auto pwa_action =
+      action_param ? ParseSitePwaAction(*action_param) : std::nullopt;
+  const bool uninstall = pwa_action == SitePwaAction::kUninstall;
+  if (method == "getSiteDataSummary" || method == "clearSiteData" ||
+      method == "openCertificateViewer" || uninstall) {
+    const PopupOrigin origin = CurrentPopupOrigin();
+    auto* overlay = shell_view_ ? shell_view_->overlay() : nullptr;
+    const PopupSurface texture =
+        shell_view_ ? shell_view_->FlyoutTextureSurface() : PopupSurface{};
+    const bool from_texture = reply_surface_id == texture.slot;
+    const bool sidebar = reply_surface_id == origin.surface.slot;
+    const PopupSurface surface = from_texture ? texture
+                                 : sidebar    ? origin.surface
+                                 : overlay    ? overlay->surface()
+                                              : PopupSurface{};
+    if (reply_surface_id <= 0 || surface.slot != reply_surface_id) {
+      if (reply_surface_id > 0) {
+        Reply(reply_surface_id, req_id, false, base::Value("invalid_surface"));
+      }
+      return;
+    }
+    auto* wc = model->GetActiveWebContents();
+    if (!parsed || !wc || IsEmptyPlaceholderTab(wc) || !IsSiteWindowActive() ||
+        !IsCurrentSiteDocument(wc)) {
+      Reply(reply_surface_id, req_id, false, base::Value("invalid_site"));
+      return;
+    }
+    auto live = base::BindRepeating(
+        [](base::WeakPtr<ZanInvarSidebar> self, PopupCaller caller,
+           bool texture) {
+          if (!self || !self->shell_view_) {
+            return false;
+          }
+          if (texture) {
+            return caller.surface == self->shell_view_->FlyoutTextureSurface();
+          }
+          auto* overlay = self->shell_view_->overlay();
+          return caller.IsLive(self->CurrentPopupOrigin().surface,
+                               overlay ? overlay->surface() : PopupSurface{});
+        },
+        weak_factory_.GetWeakPtr(), PopupCaller{surface, sidebar},
+        from_texture);
+    auto current = base::BindRepeating(
+        [](base::WeakPtr<ZanInvarSidebar> self, PopupOrigin origin,
+           base::WeakPtr<BrowserWindowInterface> browser,
+           base::WeakPtr<content::WebContents> tab,
+           content::WeakDocumentPtr document, bool require_focus,
+           base::RepeatingCallback<bool()> live) {
+          if (!self || !browser || !tab || !live.Run() ||
+              (require_focus && !self->IsSiteWindowActive()) ||
+              self->CurrentPopupOrigin() != origin ||
+              self->GetActiveBrowser() != browser.get()) {
+            return false;
+          }
+          auto* strip = browser->GetTabStripModel();
+          return strip && strip->GetActiveWebContents() == tab.get() &&
+                 IsCurrentSiteDocument(tab.get()) &&
+                 document.AsRenderFrameHostIfValid() ==
+                     tab->GetPrimaryMainFrame();
+        },
+        weak_factory_.GetWeakPtr(), origin, active_browser->GetWeakPtr(),
+        wc->GetWeakPtr(), wc->GetPrimaryMainFrame()->GetWeakDocumentPtr(),
+        method != "openCertificateViewer", live);
+    const bool clear = method == "clearSiteData";
+    SiteReply done = base::BindOnce(
+        [](base::WeakPtr<ZanInvarSidebar> self, int32_t surface, uint64_t id,
+           base::RepeatingCallback<bool()> live,
+           base::RepeatingCallback<bool()> current, bool refresh,
+           base::Value result) {
+          if (!self) {
+            return;
+          }
+          if (refresh) {
+            self->ScheduleCoalescedSnapshot();
+          }
+          if (!live.Run()) {
+            return;
+          }
+          if (!current.Run()) {
+            self->Reply(surface, id, false, base::Value("stale_site"));
+          } else {
+            self->Reply(surface, id, !result.is_none(), result);
+          }
+        },
+        weak_factory_.GetWeakPtr(), reply_surface_id, req_id, live, current,
+        clear || uninstall);
+    if (method == "openCertificateViewer") {
+      const bool opened = OpenCertificateViewer(wc);
+      std::move(done).Run(opened ? base::Value(true) : base::Value());
+    } else if (uninstall) {
+      const auto* id = params.FindString("appId");
+      UninstallSitePwa(wc, id ? *id : std::string(), std::move(done));
+    } else {
+      std::optional<std::string> confirmed;
+      if (clear) {
+        const auto* value = params.FindString("origin");
+        confirmed = value ? *value : std::string();
+      }
+      RequestSiteData(wc, std::move(confirmed), std::move(current),
+                      std::move(done));
+    }
+    return;
+  }
+
   if (method == "triggerPwaAction") {
     content::WebContents* active_wc =
         model ? model->GetActiveWebContents() : nullptr;
@@ -3604,21 +3712,18 @@ void ZanInvarSidebar::HandleInvokeJson(uint64_t req_id,
       Reply(reply_surface_id, req_id, false, base::Value("no_active_tab"));
       return;
     }
-    const std::string* action_str = params.FindString("action");
-    const std::optional<SitePwaAction> action =
-        action_str ? ParseSitePwaAction(*action_str) : std::nullopt;
-    if (!action.has_value()) {
+    if (!pwa_action) {
       Reply(reply_surface_id, req_id, false, base::Value("invalid_pwa_action"));
       return;
     }
     const SitePwaInfo pwa = GetSitePwaState(active_wc);
-    if (!CanTriggerSitePwaAction(pwa.state, *action)) {
+    if (!CanTriggerSitePwaAction(pwa.state, *pwa_action)) {
       Reply(reply_surface_id, req_id, false,
             base::Value("pwa_action_unavailable"));
       return;
     }
     base::WeakPtr<ZanInvarSidebar> self = weak_factory_.GetWeakPtr();
-    const bool ok = TriggerPwaAction(active_browser, *action);
+    const bool ok = TriggerPwaAction(active_browser, *pwa_action);
     if (self) {
       if (ok) {
         self->ScheduleCoalescedSnapshot();
@@ -5663,6 +5768,12 @@ void ZanInvarSidebar::PushSnapshotToEmptyNtp() {
   }
 }
 
+bool ZanInvarSidebar::IsSiteWindowActive() const {
+  auto* overlay = shell_view_ ? shell_view_->overlay() : nullptr;
+  return IsActiveHostWindow() ||
+         (overlay && overlay->IsShowing() && overlay->CanPresentPopup());
+}
+
 bool ZanInvarSidebar::IsActiveHostWindow() const {
   if (!shell_view_ || !browser_) return false;
   views::Widget* host_widget = shell_view_->GetWidget();
@@ -5752,6 +5863,7 @@ base::DictValue ZanInvarSidebar::BuildSnapshot() const {
   base::DictValue snap;
   const std::string active_profile_id = GetActiveProfileId();
   base::DictValue caps;
+  caps.Set("siteInfoV2", true);
   caps.Set("popupV1", true);
   caps.Set("tabBatchV1", true);
   // (batchTabs ops `space` and `split`)
@@ -6049,6 +6161,9 @@ base::DictValue ZanInvarSidebar::BuildSnapshot() const {
   base::ListValue active_site_permissions;
   std::string active_pwa_state = "none";
   std::string active_pwa_name;
+  std::string active_pwa_id;
+  bool active_pwa_can_uninstall = false;
+  base::DictValue active_site_security;
 
   if (BrowserWindowInterface* active_browser = GetActiveBrowser()) {
     if (TabStripModel* model = active_browser->GetTabStripModel()) {
@@ -6104,14 +6219,13 @@ base::DictValue ZanInvarSidebar::BuildSnapshot() const {
           split_active = in_split;
           can_go_back = chrome::CanGoBack(wc);
           can_go_forward = wc->GetController().CanGoForward();
-          base::DictValue sec = GetSiteSecurityInfo(wc);
-          if (const std::string* lvl = sec.FindString("securityLevel")) {
-            active_security_level = *lvl;
-          }
+          active_site_security = GetSiteSecurityInfo(wc, active_security_level);
           active_site_permissions = GetSitePermissions(wc);
           const SitePwaInfo pwa = GetSitePwaState(wc);
           active_pwa_state = std::string(SitePwaStateToString(pwa.state));
           active_pwa_name = pwa.name;
+          active_pwa_id = pwa.app_id;
+          active_pwa_can_uninstall = pwa.can_uninstall;
         }
         tabs.Append(std::move(entry));
       }
@@ -6127,6 +6241,12 @@ base::DictValue ZanInvarSidebar::BuildSnapshot() const {
     snap.Set("activeIsPlaceholder",
              ph_model && IsEmptyPlaceholderTab(ph_model->GetActiveWebContents()));
   }
+  if (active_site_security.empty()) {
+    active_site_security = GetSiteSecurityInfo(nullptr, active_security_level);
+  }
+  snap.Set("activeSiteSecurity", std::move(active_site_security));
+  snap.Set("activePwaAppId", active_pwa_id);
+  snap.Set("activePwaCanUninstall", active_pwa_can_uninstall);
   snap.Set("activeSecurityLevel", active_security_level);
   snap.Set("activeSitePermissions", std::move(active_site_permissions));
   snap.Set("activePwaState", active_pwa_state);

@@ -1,10 +1,13 @@
 #include "chrome/browser/ui/zan/zan_window_bridge.h"
 
-#include <memory>
+#include <utility>
 #include <string>
 
+#include "base/functional/bind.h"
 #include "base/strings/utf_string_conversions.h"
+#include "base/time/time.h"
 #include "chrome/app/chrome_command_ids.h"
+#include "chrome/browser/certificate_viewer.h"
 #include "chrome/browser/content_settings/host_content_settings_map_factory.h"
 #include "chrome/browser/profiles/profile.h"
 #include "chrome/browser/ssl/chrome_security_state_util.h"
@@ -13,6 +16,8 @@
 #include "chrome/browser/ui/views/frame/browser_view.h"
 #include "chrome/browser/ui/views/toolbar/toolbar_view.h"
 #include "chrome/browser/ui/zan/zan_hooks.h"
+#include "chrome/browser/web_applications/web_app_command_scheduler.h"
+#include "chrome/browser/web_applications/web_app_filter.h"
 #include "chrome/browser/web_applications/web_app_provider.h"
 #include "chrome/browser/web_applications/web_app_registrar.h"
 #include "chrome/browser/web_applications/web_app_tab_helper.h"
@@ -22,13 +27,23 @@
 #include "components/content_settings/core/common/content_settings_pattern.h"
 #include "components/content_settings/core/common/content_settings_types.h"
 #include "components/security_state/core/security_state.h"
+#include "components/web_modal/web_contents_modal_dialog_manager.h"
+#include "components/web_modal/web_contents_modal_dialog_manager_delegate.h"
 #include "components/webapps/browser/banners/app_banner_manager.h"
 #include "components/webapps/browser/banners/installable_web_app_check_result.h"
+#include "components/webapps/browser/installable/installable_metrics.h"
+#include "components/webapps/browser/uninstall_result_code.h"
+#include "content/public/browser/browser_context.h"
+#include "content/public/browser/navigation_controller.h"
+#include "content/public/browser/navigation_entry.h"
+#include "content/public/browser/render_frame_host.h"
+#include "content/public/browser/ssl_status.h"
 #include "content/public/browser/web_contents.h"
 #include "net/cert/x509_certificate.h"
 #include "ui/views/widget/widget.h"
 #include "ui/views/window/non_client_view.h"
 #include "url/gurl.h"
+#include "url/origin.h"
 
 namespace zan {
 
@@ -121,48 +136,82 @@ bool SetTopToolbarVisible(BrowserWindowInterface* browser, bool visible) {
   return true;
 }
 
-base::DictValue GetSiteSecurityInfo(content::WebContents* wc) {
+bool IsCurrentSiteDocument(content::WebContents* wc) {
+  if (!wc || !wc->GetPrimaryMainFrame()) {
+    return false;
+  }
+  const auto& committed = wc->GetLastCommittedURL();
+  const auto& visible = wc->GetVisibleURL();
+  auto& controller = wc->GetController();
+  const auto& origin = wc->GetPrimaryMainFrame()->GetLastCommittedOrigin();
+  return committed.is_valid() && committed.SchemeIsHTTPOrHTTPS() &&
+         committed.has_host() && visible.SchemeIsHTTPOrHTTPS() &&
+         controller.GetLastCommittedEntry() &&
+         controller.GetVisibleEntry() == controller.GetLastCommittedEntry() &&
+         origin == url::Origin::Create(committed) &&
+         (visible == committed || origin == url::Origin::Create(visible));
+}
+
+base::DictValue GetSiteSecurityInfo(content::WebContents* wc,
+                                    std::string& legacy_level) {
+  SiteSecurity info;
+  if (IsCurrentSiteDocument(wc)) {
+    legacy_level = SecurityLevelToString(
+        chrome_security_state::GetCommittedSecurityLevel(wc));
+    const auto& ssl = wc->GetController().GetLastCommittedEntry()->GetSSL();
+    const auto& cert = ssl.certificate;
+    const bool mixed =
+        ssl.content_status & (content::SSLStatus::DISPLAYED_INSECURE_CONTENT |
+                              content::SSLStatus::RAN_INSECURE_CONTENT);
+    const auto certificate_ms = [](base::Time time) {
+      return time.is_null() ? 0.0
+                            : time.InMillisecondsFSinceUnixEpochIgnoringNull();
+    };
+    info = DescribeSiteSecurity(
+        wc->GetLastCommittedURL().scheme(), legacy_level, mixed, !!cert,
+        cert ? base::UTF8ToUTF16(cert->issuer().GetDisplayName()) : u"",
+        cert ? base::UTF8ToUTF16(cert->subject().GetDisplayName()) : u"",
+        cert ? certificate_ms(cert->valid_start()) : 0.0,
+        cert ? certificate_ms(cert->valid_expiry()) : 0.0,
+        base::Time::Now().InMillisecondsFSinceUnixEpochIgnoringNull());
+  } else if (wc && wc->GetVisibleURL().SchemeIsHTTPOrHTTPS()) {
+    legacy_level =
+        SecurityLevelToString(chrome_security_state::GetSecurityLevel(wc));
+    info.state = "warning";
+    info.summary = "Connection not verified";
+  } else if (wc) {
+    legacy_level = wc->GetVisibleURL().SchemeIs("chrome") ||
+                           wc->GetVisibleURL().SchemeIs("chrome-extension")
+                       ? "internal"
+                       : "none";
+  }
   base::DictValue out;
-  if (!wc) {
-    return out;
-  }
-  std::unique_ptr<security_state::VisibleSecurityState> state =
-      chrome_security_state::GetVisibleSecurityState(wc);
-  if (!state) {
-    return out;
-  }
-  const GURL& url = state->url;
-  out.Set("url", url.spec());
-  out.Set("host", std::string(url.host()));
-  out.Set("scheme", std::string(url.scheme()));
-
-  if (url.SchemeIs("chrome") || url.SchemeIs("chrome-extension")) {
-    out.Set("secure", true);
-    out.Set("securityLevel", "internal");
-    return out;
-  }
-
-  const security_state::SecurityLevel level =
-      security_state::GetSecurityLevel(*state);
-  out.Set("secure", level == security_state::SECURE);
-  out.Set("securityLevel", SecurityLevelToString(level));
-
-  if (state->certificate) {
-    std::string subject = state->certificate->subject().GetDisplayName();
-    std::string issuer = state->certificate->issuer().GetDisplayName();
-    double expiry_ms =
-        state->certificate->valid_expiry().InMillisecondsFSinceUnixEpoch();
-    if (!subject.empty()) {
-      out.Set("certSubject", subject);
-    }
-    if (!issuer.empty()) {
-      out.Set("certIssuer", issuer);
-    }
-    if (expiry_ms > 0) {
-      out.Set("validExpiryMs", expiry_ms);
-    }
-  }
+  out.Set("state", info.state);
+  out.Set("summary", info.summary);
+  out.Set("issuer", std::u16string_view(info.issuer));
+  out.Set("subject", std::u16string_view(info.subject));
+  out.Set("validFromMs", info.valid_from_ms);
+  out.Set("validToMs", info.valid_to_ms);
+  out.Set("hasCertificate", info.has_certificate);
+  out.Set("isMixedContent", info.mixed);
   return out;
+}
+
+bool OpenCertificateViewer(content::WebContents* wc) {
+  if (!IsCurrentSiteDocument(wc)) {
+    return false;
+  }
+  auto cert = wc->GetController().GetLastCommittedEntry()->GetSSL().certificate;
+  auto parent = wc->GetTopLevelNativeWindow();
+  auto* manager = web_modal::WebContentsModalDialogManager::FromWebContents(wc);
+  auto* delegate = manager ? manager->delegate() : nullptr;
+  if (!cert || !parent || !delegate ||
+      !delegate->GetWebContentsModalDialogHost(wc)) {
+    return false;
+  }
+  ShowCertificateViewer(wc, parent, cert.get(),
+                        CertificateViewerEntrypoint::kPageInfo);
+  return true;
 }
 
 base::ListValue GetSitePermissions(content::WebContents* wc) {
@@ -207,44 +256,76 @@ base::ListValue GetSitePermissions(content::WebContents* wc) {
 
 SitePwaInfo GetSitePwaState(content::WebContents* wc) {
   SitePwaInfo info;
-  const GURL url = EffectiveSiteControlsUrl(wc);
-  if (!url.is_valid() || !IsSiteControlsOriginAllowed(url.spec())) {
+  if (!IsCurrentSiteDocument(wc) || wc->GetBrowserContext()->IsOffTheRecord()) {
     return info;
   }
-  if (web_app::WebAppTabHelper* tab_helper =
-          web_app::WebAppTabHelper::FromWebContents(wc)) {
-    if (tab_helper->is_in_app_window()) {
-      return info;
-    }
-    if (const std::optional<webapps::AppId>& app_id = tab_helper->app_id();
-        app_id.has_value()) {
-      info.state = SitePwaState::kInstalled;
-      Profile* profile = Profile::FromBrowserContext(wc->GetBrowserContext());
-      if (web_app::WebAppProvider* provider =
-              profile ? web_app::WebAppProvider::GetForWebApps(profile)
-                      : nullptr) {
-        info.name = provider->registrar_unsafe().GetAppShortName(*app_id);
-      }
-      return info;
-    }
+  auto* helper = web_app::WebAppTabHelper::FromWebContents(wc);
+  if (helper && helper->is_in_app_window()) {
+    return info;
   }
-  if (webapps::AppBannerManager* banner =
-          webapps::AppBannerManager::FromWebContents(wc)) {
-    const webapps::InstallableWebAppCheckResult result =
-        banner->GetInstallableWebAppCheckResult();
-    if (result == webapps::InstallableWebAppCheckResult::kYes_Promotable ||
-        result == webapps::InstallableWebAppCheckResult::kYes_ByUserRequest) {
+  auto* provider = web_app::WebAppProvider::GetForWebContents(wc);
+  if (!provider || !provider->is_registry_ready()) {
+    return info;
+  }
+  auto& registrar = provider->registrar_unsafe();
+  std::optional<webapps::AppId> id = helper ? helper->app_id() : std::nullopt;
+  if (!id) {
+    auto* banner = webapps::AppBannerManager::FromWebContents(wc);
+    if (!banner) {
+      return info;
+    }
+    using Result = webapps::InstallableWebAppCheckResult;
+    const auto result = banner->GetInstallableWebAppCheckResult();
+    if (result == Result::kYes_Promotable ||
+        result == Result::kYes_ByUserRequest) {
       info.state = SitePwaState::kInstallable;
       info.name = base::UTF16ToUTF8(
           webapps::AppBannerManager::GetInstallableWebAppName(wc));
-    } else if (result ==
-               webapps::InstallableWebAppCheckResult::kNo_AlreadyInstalled) {
-      info.state = SitePwaState::kInstalled;
-      info.name = base::UTF16ToUTF8(
-          webapps::AppBannerManager::GetInstallableWebAppName(wc));
+      return info;
+    }
+    if (result == Result::kNo_AlreadyInstalled) {
+      id = web_app::WebAppTabHelper::FindAppIdForUrl(registrar,
+                                                     wc->GetLastCommittedURL());
     }
   }
+  if (id &&
+      registrar.AppMatches(*id, web_app::WebAppFilter::InstalledInChrome())) {
+    info.state = SitePwaState::kInstalled;
+    info.app_id = *id;
+    info.name = registrar.GetAppShortName(*id);
+    info.can_uninstall = registrar.CanUserUninstallWebApp(*id) &&
+                         !registrar.IsInstalledByPolicy(*id);
+  }
   return info;
+}
+
+void UninstallSitePwa(content::WebContents* wc,
+                      const std::string& app_id,
+                      SiteReply reply) {
+  const SitePwaInfo info = GetSitePwaState(wc);
+  if (app_id.empty() || app_id != info.app_id ||
+      !CanTriggerSitePwaAction(info.state, SitePwaAction::kUninstall,
+                               info.can_uninstall)) {
+    std::move(reply).Run(base::Value());
+    return;
+  }
+  auto* provider = web_app::WebAppProvider::GetForWebContents(wc);
+  if (!provider ||
+      web_app::WebAppTabHelper::FindAppIdForUrl(
+          provider->registrar_unsafe(), wc->GetLastCommittedURL()) != app_id) {
+    std::move(reply).Run(base::Value());
+    return;
+  }
+  provider->scheduler().RemoveUserUninstallableManagements(
+      app_id, webapps::WebappUninstallSource::kAppMenu,
+      base::BindOnce(
+          [](SiteReply done, webapps::UninstallResultCode result) {
+            std::move(done).Run(
+                result == webapps::UninstallResultCode::kAppRemoved
+                    ? base::Value(true)
+                    : base::Value());
+          },
+          std::move(reply)));
 }
 
 bool SetSitePermission(content::WebContents* wc,
@@ -270,7 +351,7 @@ bool SetSitePermission(content::WebContents* wc,
 }
 
 bool TriggerPwaAction(BrowserWindowInterface* browser, SitePwaAction action) {
-  if (!browser) {
+  if (!browser || action == SitePwaAction::kUninstall) {
     return false;
   }
   const int cmd_id = (action == SitePwaAction::kInstall)

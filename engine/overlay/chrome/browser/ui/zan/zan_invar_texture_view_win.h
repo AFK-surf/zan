@@ -51,6 +51,7 @@ class ZanInvarTextureViewWin : public views::View,
   void SetFrameStateCallback(base::RepeatingClosure callback);
   void Detach();
   int32_t surface_id() const { return surface_id_; }
+  uint64_t surface_epoch() const { return recovery_.context_epoch; }
   bool is_attached() const { return surface_id_ > 0; }
   bool is_recovering() const { return recovery_.needs_rebind && !recovery_.halted; }
   bool has_committed_frame() const { return recovery_.has_active_layer_resource; }

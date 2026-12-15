@@ -38,6 +38,7 @@ namespace zan {
 // Whether the host viewport currently belongs to another Profile.
 bool IsHostShowingMember(BrowserWindowInterface* host);
 
+struct PopupSurface;
 class HeartbeatWindow;
 class ZanEmptyNtpController;
 class ZanInvarSidebar;
@@ -77,6 +78,7 @@ class ZanShellView : public views::View, public views::ViewObserver {
   void DismissActionToast();
   void DismissToastIfActionTab(int tab_id);
   void CopyCurrentUrl(base::OnceCallback<void(bool)> done);
+  PopupSurface FlyoutTextureSurface() const;
   bool IsOverlayShowing() const;
   bool IsEmptyNtpShowing() const;
   void NotifyOverlaySnapshotUpdated(const base::DictValue& base_snapshot,
