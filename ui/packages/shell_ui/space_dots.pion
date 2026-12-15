@@ -186,6 +186,7 @@ fn space_dots(
   pitch~ : () -> Double,
   cross~ : Double,
   vertical~ : Bool = false,
+  swipe~ : Option[ShellSpaceSwipe] = None,
 ) -> Unit {
   let count = signals::computed(fn(_) -> Int { model.spaces().length() })
   let act_idx = signals::computed(fn(_) -> Int { space_active_index(model) })
@@ -221,6 +222,13 @@ fn space_dots(
     let act = motion::NodeWay::new(signals::untracked(fn() { act_idx.get() }).to_double())
     track.reacts(fn() { (dots_now(), start.get(), act_idx.get()) }, fn(now : (Array[SpaceDot], Int, Int)) -> Unit {
       let (dots, s, i) = now
+      // (the active Space's dot brought in already by a sweep: there at once)
+      if swipe is Some(sw) && sw.snaps() {
+        shown.set(dots)
+        win.put(s.to_double())
+        act.put(i.to_double())
+        return
+      }
       view::transition(fn() {
         shown.set(dots)
         win.go(track, s.to_double(), shell_spec(SPACE_DOTS_MS, ease=shell_ease()))
@@ -245,7 +253,12 @@ fn space_dots(
           let w = win.shown(v)
           let i = dot_sig.get().at.to_double()
           let n = vis.get()
-          (i - w, i - act.shown(v), w, count.get().to_double() - n.to_double() - w)
+          // (leaning toward the Space a sweep brings in, as far as it has)
+          let a = match swipe {
+            Some(sw) => match sw.dots_at(v) { Some(at) => at, None => act.shown(v) }
+            None => act.shown(v)
+          }
+          (i - w, i - a, w, count.get().to_double() - n.to_double() - w)
         }
         let _ = headless::button(
           slot,

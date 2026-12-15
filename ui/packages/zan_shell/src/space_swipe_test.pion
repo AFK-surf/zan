@@ -1,0 +1,581 @@
+// Two fingers across the sidebar's Space page: the page follows them, the Space beside coming in with its own name
+// and tabs; let go far enough or flung, the window goes on to it, else springs back; toward no Space the page gives
+// little and comes back; the momentum after the lift never goes on to a second Space; up and down stays the list's.
+
+import "lg"
+import "shell_ui"
+import "ui"
+import "view"
+
+let ss_names : Array[String] = ["Work", "Home", "Play"]
+
+/// `n` Spaces (Work, Home, Play), the `active`-th shown, each with its own Pinned tab and `today` Today tabs.
+fn ss_snapshot(active : Int, n~ : Int = 3, dark~ : Bool = false, today~ : Int = 1, extra~ : String = "", icons~ : Bool = false) -> String {
+  let sps : Array[String] = []
+  let tabs : Array[String] = []
+  for k in 0..<n {
+    let name = ss_names[k]
+    let icon = if icons { ",\"icon\":\"icon:\{["star", "home", "globe"][k]}\"" } else { "" }
+    sps.push("{\"id\":\"s\{k}\",\"name\":\"\{name}\",\"profileId\":\"Default\"\{icon}}")
+    tabs.push("{\"id\":\{k * 100 + 1},\"title\":\"\{name} Pinned\",\"url\":\"https://p\{k}.example\",\"spaceId\":\"s\{k}\",\"pinned\":true}")
+    for j in 0..<today {
+      let title = if j == 0 { "\{name} Today" } else { "\{name} Tab \{j}" }
+      tabs.push("{\"id\":\{k * 100 + 2 + j},\"title\":\"\{title}\",\"url\":\"https://t\{k}-\{j}.example\",\"spaceId\":\"s\{k}\"}")
+    }
+  }
+  "{\"windowId\":\"w-swipe\",\"darkMode\":\{dark},\"activeProfileId\":\"Default\",\"activeSpaceId\":\"s\{active}\",\"activeTabId\":\{active * 100 + 2},\"sidebarWidth\":240\{extra},\"profiles\":[{\"id\":\"Default\",\"name\":\"Default\",\"active\":true}],\"spaces\":[" +
+  sps.join(",") +
+  "],\"tabs\":[" +
+  tabs.join(",") +
+  "]}"
+}
+
+struct SsRig {
+  t : ui::Tester
+  store : SidebarStore
+  calls : Array[String]
+}
+
+fn ss_rig(active : Int, n~ : Int = 3, dark~ : Bool = false, today~ : Int = 1, extra~ : String = "", icons~ : Bool = false) -> SsRig {
+  let calls : Array[String] = []
+  let store = SidebarStore::new(7801, fn(m, p) { calls.push(m + ":" + p) }, fn(_, _, _, _) { () })
+  store.apply_snapshot(parse_snapshot_json(ss_snapshot(active, n~, dark~, today~, extra~, icons~)))
+  let t = ui::Tester::tree(fn(root : view::View) -> Unit { build_sidebar_view(root, store) }, w=240.0, h=720.0, theme=lg::ui_theme, fanout_limit=64, transitions_only=true, platform=3, keys=3)
+  t.run_for(400.0)
+  SsRig::{ t, store, calls }
+}
+
+/// The Space switches asked of the host so far, by id.
+fn SsRig::switches(self : SsRig) -> Array[String] {
+  let out : Array[String] = []
+  for c in self.calls {
+    if c.starts_with("showProfileInWindow:") {
+      let at = c.index_of("\"spaceId\":\"")
+      out.push(c.slice(at + 11, c.length() - 2))
+    }
+  }
+  out
+}
+
+/// Fingers set down over the tab list and moved across by each of `dxs` (the wheel's way: above 0 toward the next
+/// Space), `dy` up or down with each, 8ms apart.
+fn SsRig::sweep(self : SsRig, dxs : Array[Double], dy~ : Double = 0.0) -> Unit {
+  self.t.advance(8.0)
+  self.t.wheel_phase(120.0, 300.0, 0.0, 5, dx=0.0)
+  self.drag_on(dxs, dy~)
+}
+
+/// The fingers moved on by each of `dxs`, 8ms apart.
+fn SsRig::drag_on(self : SsRig, dxs : Array[Double], dy~ : Double = 0.0) -> Unit {
+  for d in dxs {
+    self.t.advance(8.0)
+    self.t.wheel_phase(120.0, 300.0, dy, 1, dx=d)
+  }
+}
+
+/// The fingers lifted (after resting `rest` ms where they were: let go still), the momentum after them each of
+/// `momentum` across, 16ms apart.
+fn SsRig::lift(self : SsRig, rest~ : Double = 0.0, momentum~ : Array[Double] = []) -> Unit {
+  self.t.advance(8.0 + rest)
+  self.t.wheel_phase(120.0, 300.0, 0.0, 2, dx=0.0)
+  for d in momentum {
+    self.t.advance(16.0)
+    self.t.wheel_phase(120.0, 300.0, 0.0, 3, dx=d)
+  }
+}
+
+/// Where the words `s` are drawn (left, top), or none.
+fn SsRig::at(self : SsRig, s : String) -> Option[(Double, Double)] {
+  match self.t.rect_of(s) {
+    Some((x, y, _, _)) => Some((x, y))
+    None => None
+  }
+}
+
+fn SsRig::got(self : SsRig, s : String) -> (Double, Double) {
+  match self.at(s) {
+    Some(p) => p
+    None => (-9999.0, -9999.0)
+  }
+}
+
+fn ss_p(p : (Double, Double)) -> String {
+  "\{p.0},\{p.1}"
+}
+
+fn SsRig::x(self : SsRig, s : String) -> Double {
+  match self.at(s) {
+    Some((x, _)) => x
+    None => -9999.0
+  }
+}
+
+fn ss_n(n : Int, d : Double) -> Array[Double] {
+  let out : Array[Double] = []
+  for _ in 0..<n {
+    out.push(d)
+  }
+  out
+}
+
+/// The page at rest on Space `k`: its tabs where the list draws them, none of another Space's drawn.
+fn SsRig::at_rest(self : SsRig, k : Int, home_x : Double, tag : String) -> Unit {
+  for j in 0..<3 {
+    let seen = self.at("\{ss_names[j]} Today")
+    if j == k {
+      debug_assert(seen is Some((x, _)) && (x - home_x).abs() < 0.05, "\{tag}: \{ss_names[j]}'s page at rest (\{self.x(ss_names[j] + " Today")} vs \{home_x})")
+    } else {
+      debug_assert(seen is None, "\{tag}: no page of \{ss_names[j]} drawn (\{self.x(ss_names[j] + " Today")})")
+    }
+  }
+  debug_assert(self.t.contrast_faults().length() == 0, "\{tag}: contrast faults \{self.t.contrast_faults().join(" | ")}")
+  debug_assert(self.t.fanout_faults().length() == 0, "\{tag}: fan-out <= 64: \{self.t.fanout_faults().join(" | ")}")
+}
+
+/// The host showing Space `k` (its answer to showProfileInWindow).
+fn SsRig::host_shows(self : SsRig, k : Int) -> Unit {
+  self.store.apply_snapshot(parse_snapshot_json(ss_snapshot(k)))
+}
+
+test "space swipe: the page follows two fingers one to one, the Space beside coming in with its own name and tabs, beside it" {
+  with_zan_test_globals(fn() {
+    for dark in [false, true] {
+      let r = ss_rig(1, dark~)
+      let rest_x = r.x("Home Today")
+      let (_, home_y) = r.got("Home Today")
+      debug_assert(r.at("Play Today") is None && r.at("Work Today") is None, "at rest no other Space drawn")
+      // (toward the next Space: the page left by as far as the fingers went, Play's page right beside it)
+      r.sweep(ss_n(10, 6.0))
+      r.t.frame(ms=16.0)
+      debug_assert((r.x("Home Today") - (rest_x - 60.0)).abs() < 0.05, "dark=\{dark}: page 60pt left (\{r.x("Home Today")})")
+      let (px, py) = r.got("Play Today")
+      debug_assert((px - (rest_x - 60.0 + 240.0)).abs() < 0.05 && (py - home_y).abs() < 0.05, "dark=\{dark}: Play's page a page to the right, its rows as the list's (\{px},\{py})")
+      debug_assert(r.at("Play Pinned") is Some(_), "dark=\{dark}: Play's Pinned tab comes in")
+      debug_assert(r.at("Work Today") is None, "dark=\{dark}: the Space the other way not drawn")
+      debug_assert(r.t.contrast_faults().length() == 0, "dark=\{dark} mid-sweep contrast: \{r.t.contrast_faults().join(" | ")}")
+      debug_assert(r.t.fanout_faults().length() == 0, "dark=\{dark} mid-sweep fan-out <= 64: \{r.t.fanout_faults().join(" | ")}")
+      // (back the other way past where it began: Work comes in from the left)
+      r.drag_on(ss_n(20, -6.0))
+      r.t.frame(ms=16.0)
+      debug_assert((r.x("Home Today") - (rest_x + 60.0)).abs() < 0.05, "dark=\{dark}: page 60pt right (\{r.x("Home Today")})")
+      debug_assert((r.x("Work Today") - (rest_x + 60.0 - 240.0)).abs() < 0.05 && r.at("Play Today") is None, "dark=\{dark}: Work's page to the left (\{r.x("Work Today")})")
+      debug_assert(r.switches().length() == 0, "dark=\{dark}: nothing asked while the fingers are down")
+      // (short of a third, let go still: back, nothing switched)
+      r.lift(rest=60.0)
+      r.t.run_for(500.0)
+      r.at_rest(1, rest_x, "dark=\{dark} let go short")
+      debug_assert(r.switches().length() == 0, "dark=\{dark}: let go short switches nothing: \{r.switches().join(",")}")
+      r.t.dispose()
+    }
+  })
+}
+
+test "space swipe: let go past a third goes on to the Space beside, either way; the host's answer lands it without a jump" {
+  with_zan_test_globals(fn() {
+    for way in [1, -1] {
+      let r = ss_rig(1)
+      let rest_x = r.x("Home Today")
+      let target = 1 + way
+      let name = ss_names[target]
+      r.sweep(ss_n(15, 6.0 * way.to_double()))
+      // (let go still, 90pt over: far enough by itself)
+      r.lift(rest=60.0)
+      debug_assert(r.switches() == ["s\{target}"], "way \{way}: \{name} asked for once (\{r.switches().join(",")})")
+      let mut last = r.x(name + " Today")
+      for f in 0..<30 {
+        r.t.frame(ms=16.0)
+        let x = r.x(name + " Today")
+        // (coming in all the way, every frame nearer, never past its place)
+        debug_assert((x - rest_x) * (last - rest_x) >= 0.0 && (x - rest_x).abs() <= (last - rest_x).abs() + 0.01, "way \{way} frame \{f}: \{name} \{last} -> \{x}")
+        last = x
+      }
+      debug_assert((last - rest_x).abs() < 0.5, "way \{way}: \{name}'s page in place (\{last})")
+      // (the host shows it: the list is that Space's, where its page was drawn)
+      r.host_shows(target)
+      r.t.frame(ms=16.0)
+      debug_assert((r.x(name + " Today") - rest_x).abs() < 0.5, "way \{way}: \{name}'s list where its page was")
+      r.t.run_for(400.0)
+      r.at_rest(target, rest_x, "way \{way} landed")
+      debug_assert(r.switches().length() == 1, "way \{way}: one switch (\{r.switches().join(",")})")
+      r.t.dispose()
+    }
+  })
+}
+
+test "space swipe: the host's answer coming while the page still goes: the page coming in goes on, nothing jumps back" {
+  with_zan_test_globals(fn() {
+    let r = ss_rig(1)
+    let rest_x = r.x("Home Today")
+    r.sweep(ss_n(15, 6.0))
+    r.lift(rest=60.0)
+    r.t.frame(ms=16.0)
+    let mid = r.x("Play Today")
+    r.host_shows(2)
+    r.t.frame(ms=16.0)
+    // (one Play page drawn, still on its way in, the old page gone)
+    let x = r.x("Play Today")
+    debug_assert(x <= mid + 0.01 && x > rest_x + 0.5, "Play goes on in (\{mid} -> \{x})")
+    debug_assert(r.at("Home Today") is None, "Home's page gone at once (\{r.x("Home Today")})")
+    r.t.run_for(500.0)
+    r.at_rest(2, rest_x, "landed mid-way")
+    r.t.dispose()
+  })
+}
+
+test "space swipe: a quick flick goes on however short; the momentum after the lift never takes a second Space" {
+  with_zan_test_globals(fn() {
+    let r = ss_rig(0)
+    let rest_x = r.x("Work Today")
+    // (30pt in 40ms: 750pt a second, let go moving)
+    r.sweep(ss_n(5, 6.0))
+    r.lift(momentum=ss_n(30, 12.0))
+    debug_assert(r.switches() == ["s1"], "a flick goes on to Home, once (\{r.switches().join(",")})")
+    r.t.run_for(400.0)
+    r.host_shows(1)
+    // (more momentum of the same lift, after the host answered: nothing)
+    for _ in 0..<10 {
+      r.t.advance(16.0)
+      r.t.wheel_phase(120.0, 300.0, 0.0, 3, dx=8.0)
+    }
+    r.t.run_for(400.0)
+    r.at_rest(1, rest_x, "flicked")
+    debug_assert(r.switches() == ["s1"], "never a second Space (\{r.switches().join(",")})")
+    // (a flick back the other way goes back to Work)
+    r.sweep(ss_n(4, -7.0))
+    r.lift()
+    debug_assert(r.switches() == ["s1", "s0"], "flick back to Work (\{r.switches().join(",")})")
+    r.t.dispose()
+  })
+}
+
+test "space swipe: toward no Space the page gives less and less, at most a sixth of it, and comes back" {
+  with_zan_test_globals(fn() {
+    for k in [0, 2] {
+      let r = ss_rig(k)
+      let name = ss_names[k]
+      let rest_x = r.x(name + " Today")
+      let toward = if k == 0 { -1.0 } else { 1.0 }
+      r.sweep(ss_n(10, 6.0 * toward))
+      r.t.frame(ms=16.0)
+      let d60 = (r.x(name + " Today") - rest_x).abs()
+      r.drag_on(ss_n(40, 6.0 * toward))
+      r.t.frame(ms=16.0)
+      let d300 = (r.x(name + " Today") - rest_x).abs()
+      debug_assert(d60 > 8.0 && d60 < 60.0, "\{name}: gives some, less than the fingers (\{d60})")
+      debug_assert(d300 > d60 && d300 <= shell_ui::SPACE_SWIPE_STRETCH * 240.0 + 0.01, "\{name}: never past the stretch (\{d300})")
+      // (the page goes the way the fingers do)
+      debug_assert((r.x(name + " Today") - rest_x) * toward < 0.0, "\{name}: the page goes with the fingers")
+      debug_assert(r.at("Home Today") is None, "\{name}: no Space comes in")
+      r.lift(momentum=ss_n(10, 12.0 * toward))
+      r.t.run_for(500.0)
+      r.at_rest(k, rest_x, "\{name} stretched")
+      debug_assert(r.switches().length() == 0, "\{name}: nothing switched")
+      r.t.dispose()
+    }
+  })
+}
+
+test "space swipe: up and down stays the list's, and once across, the list holds still under a hand's drift" {
+  with_zan_test_globals(fn() {
+    let r = ss_rig(1, today=30)
+    let rest = r.got("Home Tab 5")
+    // (two fingers up the list: it scrolls, no page moves)
+    r.sweep(ss_n(8, 0.5), dy=12.0)
+    r.lift()
+    r.t.run_for(600.0)
+    let scrolled = r.got("Home Tab 5")
+    debug_assert(scrolled.1 < rest.1 - 40.0 && (scrolled.0 - rest.0).abs() < 0.05, "scrolled up: \{ss_p(rest)} -> \{ss_p(scrolled)}")
+    debug_assert(r.at("Play Today") is None && r.at("Work Today") is None && r.switches().length() == 0, "no Space swept by scrolling")
+    // (across with a drift up and down: the page moves, the list does not scroll)
+    r.sweep(ss_n(10, 6.0), dy=3.0)
+    r.t.frame(ms=16.0)
+    let swept = r.got("Home Tab 5")
+    debug_assert((swept.1 - scrolled.1).abs() < 0.05 && (swept.0 - (scrolled.0 - 60.0)).abs() < 0.05, "only across: \{ss_p(scrolled)} -> \{ss_p(swept)}")
+    r.lift(rest=60.0)
+    r.t.run_for(500.0)
+    let back = r.got("Home Tab 5")
+    debug_assert((back.1 - scrolled.1).abs() < 0.05 && (back.0 - rest.0).abs() < 0.05, "back where it was: \{ss_p(back)}")
+    r.t.dispose()
+  })
+}
+
+test "space swipe: called off, the host never answering, one Space, or something over the sidebar: back at rest, nothing switched" {
+  with_zan_test_globals(fn() {
+    // (the window going behind mid-sweep calls it off: back, nothing asked)
+    let r = ss_rig(1)
+    let rest_x = r.x("Home Today")
+    r.sweep(ss_n(20, 6.0))
+    r.t.app_state(true, false)
+    r.t.run_for(500.0)
+    r.t.app_state(true, true)
+    r.t.run_for(100.0)
+    r.at_rest(1, rest_x, "called off")
+    debug_assert(r.switches().length() == 0, "called off switches nothing")
+    // (the host never showing the Space let go onto: back to the one shown)
+    r.sweep(ss_n(20, 6.0))
+    r.lift(rest=60.0)
+    debug_assert(r.switches() == ["s2"], "asked for Play (\{r.switches().join(",")})")
+    r.t.run_for(1500.0)
+    r.at_rest(1, rest_x, "never answered")
+    // (and a sweep after it goes again)
+    r.sweep(ss_n(10, -6.0))
+    r.t.frame(ms=16.0)
+    debug_assert(r.at("Work Today") is Some(_), "sweeps again after a refused switch")
+    r.lift(rest=60.0)
+    r.t.run_for(500.0)
+    r.t.dispose()
+    // (one Space: nothing to sweep to, the page stays)
+    let one = ss_rig(0, n=1)
+    let one_x = one.x("Work Today")
+    one.sweep(ss_n(20, 6.0))
+    one.t.frame(ms=16.0)
+    debug_assert((one.x("Work Today") - one_x).abs() < 0.05, "one Space: the page stays (\{one.x("Work Today")})")
+    one.lift()
+    one.t.dispose()
+    // (the Icon Rail, the sidebar folded away: no sweep)
+    for extra in [",\"sidebarMode\":\"icon_rail\"", ",\"sidebarWidth\":0"] {
+      let r = ss_rig(1, extra~)
+      r.sweep(ss_n(20, 6.0))
+      r.t.frame(ms=16.0)
+      debug_assert(r.at("Play Today") is None && r.at("Play Pinned") is None, "\{extra}: no Space comes in")
+      r.lift(rest=60.0)
+      r.t.run_for(500.0)
+      debug_assert(r.switches().length() == 0, "\{extra}: nothing switched")
+      r.t.dispose()
+    }
+    // (the Library over the sidebar, Create a Space, a menu open: no sweep)
+    let held : Array[(String, (SidebarStore) -> Unit, (SidebarStore) -> Unit)] = [
+      ("Library", fn(s) { s.library_open.set(true) }, fn(s) { s.library_open.set(false) }),
+      ("Create a Space", fn(s) { s.new_space_open.set(true) }, fn(s) { s.new_space_open.set(false) }),
+      ("a menu", fn(s) { s.context_menu_kind.set("spaces") }, fn(s) { s.context_menu_kind.set("") }),
+      ("Site Controls", fn(s) { s.extensions_menu_open.set(true) }, fn(s) { s.extensions_menu_open.set(false) }),
+    ]
+    for h in held {
+      let (what, open, close) = h
+      let r = ss_rig(1)
+      let rest_x = r.x("Home Today")
+      open(r.store)
+      r.t.run_for(400.0)
+      r.sweep(ss_n(20, 6.0))
+      r.t.frame(ms=16.0)
+      debug_assert(r.at("Play Today") is None, "\{what}: no Space comes in")
+      r.lift(rest=60.0)
+      close(r.store)
+      r.t.run_for(500.0)
+      debug_assert(r.switches().length() == 0, "\{what}: nothing switched")
+      r.at_rest(1, rest_x, what + " closed")
+      r.t.dispose()
+    }
+  })
+}
+
+/// The dot drawn in Space `name`'s button at the foot: its diameter, 0 where none.
+fn SsRig::dot(self : SsRig, name : String) -> Double {
+  guard self.t.query(view::Role::Button, label="Space " + name) is Some(b) else { return 0.0 }
+  let (bx, by, bw, bh) = b.rect
+  let mut size = 0.0
+  for d in self.t.drawn() {
+    let cx = d.x + d.w / 2.0
+    let cy = d.y + d.h / 2.0
+    if d.w > 0.0 && d.w <= 10.0 && d.w == d.h && d.radius > 0.0 && (d.ground & 0xFFL) > 0L && cx >= bx && cx <= bx + bw && cy >= by && cy <= by + bh {
+      size = d.w
+    }
+  }
+  size
+}
+
+/// The window's ground as drawn now (the sidebar's whole first layer).
+fn SsRig::ground(self : SsRig) -> Int64 {
+  for d in self.t.drawn() {
+    if d.x == 0.0 && d.y == 0.0 && d.w == 240.0 && d.h == 720.0 && (d.ground & 0xFFL) == 0xFFL {
+      return d.ground
+    }
+  }
+  0L
+}
+
+/// How far color `c` is from `a` toward `b`, by its red, green and blue (0 at `a`, 1 at `b`).
+fn ss_between(a : Int64, b : Int64, c : Int64) -> Double {
+  let mut num = 0.0
+  let mut den = 0.0
+  for sh in [24, 16, 8] {
+    let ca = ((a >> sh) & 0xFFL).to_double()
+    let cb = ((b >> sh) & 0xFFL).to_double()
+    let cc = ((c >> sh) & 0xFFL).to_double()
+    num = num + (cc - ca) * (cb - ca)
+    den = den + (cb - ca) * (cb - ca)
+  }
+  if den <= 0.0 { 0.0 } else { num / den }
+}
+
+test "space swipe: the frame's color and the foot's dots go over to the Space beside as far as the page has, and land there" {
+  with_zan_test_globals(fn() {
+    let landed = ss_rig(2)
+    let play = landed.ground()
+    landed.t.dispose()
+    let r = ss_rig(1)
+    let home = r.ground()
+    let rest_home_dot = r.dot("Home")
+    let rest_play_dot = r.dot("Play")
+    debug_assert(home != play && rest_home_dot == 8.0 && rest_play_dot < 8.0, "Home and Play differ at rest (\{rest_home_dot} \{rest_play_dot})")
+    // (half a page over: the color half way, Home's dot smaller, Play's bigger)
+    r.sweep(ss_n(20, 6.0))
+    r.t.frame(ms=16.0)
+    let half = ss_between(home, play, r.ground())
+    debug_assert(half > 0.4 && half < 0.6, "the color half way to Play's (\{half})")
+    debug_assert(r.dot("Home") < rest_home_dot - 0.5 && r.dot("Play") > rest_play_dot + 0.5, "the dots lean to Play (\{r.dot("Home")} \{r.dot("Play")})")
+    debug_assert(r.t.fanout_faults().length() == 0, "fan-out <= 64: \{r.t.fanout_faults().join(" | ")}")
+    r.lift(rest=60.0)
+    r.t.run_for(400.0)
+    debug_assert(ss_between(home, play, r.ground()) > 0.98, "all Play's once it is in (\{ss_between(home, play, r.ground())})")
+    // (the host's answer: nothing moves back)
+    r.host_shows(2)
+    for f in 0..<10 {
+      r.t.frame(ms=16.0)
+      debug_assert(ss_between(home, play, r.ground()) > 0.98, "frame \{f} after the answer: Play's color held (\{ss_between(home, play, r.ground())})")
+      debug_assert((r.dot("Play") - 8.0).abs() < 0.01 && (r.dot("Home") - rest_play_dot).abs() < 0.01, "frame \{f}: dots in place at once (\{r.dot("Home")} \{r.dot("Play")})")
+    }
+    r.t.dispose()
+  })
+}
+
+test "space swipe: landed, then another Space shown by a dot or a key: that Space's page at rest at once, swept again at once" {
+  with_zan_test_globals(fn() {
+    let r = ss_rig(1)
+    let rest_x = r.x("Home Today")
+    r.sweep(ss_n(15, 6.0))
+    r.lift(rest=60.0)
+    r.t.advance(50.0)
+    r.host_shows(2)
+    r.t.run_for(600.0)
+    r.at_rest(2, rest_x, "landed on Play")
+    // (Work shown from elsewhere before the host's wait would have ended)
+    r.host_shows(0)
+    r.t.frame(ms=16.0)
+    r.at_rest(0, rest_x, "Work shown by a dot")
+    r.sweep(ss_n(10, 6.0))
+    r.t.frame(ms=16.0)
+    debug_assert((r.x("Home Today") - (rest_x - 60.0 + 240.0)).abs() < 0.05, "Work swept toward Home at once (\{r.x("Home Today")})")
+    r.lift(rest=60.0)
+    r.t.run_for(600.0)
+    r.at_rest(0, rest_x, "let go short")
+    // (a dot pressed while the page still goes onto a Space the host has not shown yet: that Space's page at rest)
+    r.sweep(ss_n(15, 6.0))
+    r.lift(rest=60.0)
+    r.t.frame(ms=16.0)
+    r.host_shows(2)
+    r.t.frame(ms=16.0)
+    r.at_rest(2, rest_x, "a third Space shown mid-way")
+    r.t.run_for(1200.0)
+    r.at_rest(2, rest_x, "nothing comes back for it")
+    r.t.dispose()
+  })
+}
+
+test "space swipe: three quick sweeps there and back: the first one's wait never sends the third back" {
+  with_zan_test_globals(fn() {
+    let r = ss_rig(0)
+    let rest_x = r.x("Work Today")
+    r.sweep(ss_n(15, 6.0))
+    r.lift(rest=60.0)
+    r.host_shows(1)
+    r.t.run_for(100.0)
+    r.sweep(ss_n(15, -6.0))
+    r.lift(rest=60.0)
+    r.host_shows(0)
+    r.t.run_for(100.0)
+    r.sweep(ss_n(15, 6.0))
+    r.lift(rest=60.0)
+    debug_assert(r.switches().join(",") == "s1,s0,s1", "three switches asked (\{r.switches().join(",")})")
+    // (past the first one's wait, short of the third's, the host not answering yet: Home still coming in)
+    r.t.run_for(450.0)
+    debug_assert((r.x("Home Today") - rest_x).abs() < 0.5, "Home's page in place (\{r.x("Home Today")})")
+    debug_assert((r.x("Work Today") - rest_x).abs() > 100.0, "Work's page not back (\{r.x("Work Today")})")
+    r.host_shows(1)
+    r.t.run_for(600.0)
+    r.at_rest(1, rest_x, "landed on Home")
+    r.t.dispose()
+  })
+}
+
+test "space swipe: the sidebar going to the Icon Rail mid-way leaves the frame's color the Space's shown" {
+  with_zan_test_globals(fn() {
+    let rail = ",\"sidebarMode\":\"icon_rail\""
+    let ref = ss_rig(1, extra=rail)
+    let home = ref.ground()
+    ref.t.dispose()
+    let r = ss_rig(1)
+    r.sweep(ss_n(15, 6.0))
+    r.lift(rest=60.0)
+    r.t.frame(ms=16.0)
+    r.store.apply_snapshot(parse_snapshot_json(ss_snapshot(1, extra=rail)))
+    r.t.run_for(1200.0)
+    debug_assert(r.ground() == home, "Home's color on the rail (\{r.ground()} vs \{home})")
+    r.t.dispose()
+  })
+}
+
+test "space swipe: a Space with an icon comes in with it, its name where it lands; a Space taken away under the fingers is not asked for" {
+  with_zan_test_globals(fn() {
+    let landed = ss_rig(2, icons=true)
+    let name_x = landed.t.locate("=Play")
+    landed.t.dispose()
+    let r = ss_rig(1, icons=true)
+    let rest_x = r.x("Home Today")
+    r.sweep(ss_n(15, 6.0))
+    r.lift(rest=60.0)
+    r.t.run_for(500.0)
+    let seen = r.t.locate("=Play")
+    debug_assert(seen.length() == 1 && name_x.length() == 1 && (seen[0].0 - name_x[0].0).abs() < 0.05, "Play's name where it lands, after its icon")
+    r.host_shows(2)
+    r.t.run_for(400.0)
+    r.at_rest(2, rest_x, "landed")
+    r.t.dispose()
+    // (Play deleted while the fingers are down: let go, nothing asked)
+    let d = ss_rig(1)
+    d.sweep(ss_n(15, 6.0))
+    d.store.apply_snapshot(parse_snapshot_json(ss_snapshot(1, n=2)))
+    d.lift(rest=60.0)
+    d.t.run_for(600.0)
+    debug_assert(d.switches().length() == 0, "nothing asked for a Space gone (\{d.switches().join(",")})")
+    d.at_rest(1, rest_x, "Play gone")
+    d.t.dispose()
+  })
+}
+
+test "space swipe: a Space of a hundred tabs comes in with only the rows its page shows" {
+  with_zan_test_globals(fn() {
+    let r = ss_rig(1, today=100)
+    r.sweep(ss_n(10, 6.0))
+    r.t.frame(ms=16.0)
+    debug_assert(r.at("Play Tab 5") is Some(_), "its first rows come in")
+    debug_assert(r.at("Play Tab 40") is None && r.at("Play Tab 99") is None, "none far past its page made")
+    debug_assert(r.t.fanout_faults().length() == 0, "fan-out <= 64: \{r.t.fanout_faults().join(" | ")}")
+    r.lift(rest=60.0)
+    r.t.run_for(500.0)
+    r.t.dispose()
+  })
+}
+
+test "space swipe: back to the Space it began on while the page still goes onto the next: that page at rest at once" {
+  with_zan_test_globals(fn() {
+    let r = ss_rig(1)
+    let rest_x = r.x("Home Today")
+    r.sweep(ss_n(15, 6.0))
+    r.lift(rest=60.0)
+    r.t.advance(50.0)
+    r.host_shows(2)
+    r.t.frame(ms=16.0)
+    r.t.advance(80.0)
+    r.host_shows(1)
+    r.t.frame(ms=16.0)
+    r.at_rest(1, rest_x, "back to Home mid-way")
+    r.sweep(ss_n(10, -6.0))
+    r.t.frame(ms=16.0)
+    debug_assert((r.x("Work Today") - (rest_x + 60.0 - 240.0)).abs() < 0.05, "swept again at once (\{r.x("Work Today")})")
+    r.lift(rest=60.0)
+    r.t.run_for(600.0)
+    r.at_rest(1, rest_x, "let go short")
+    r.t.dispose()
+  })
+}
