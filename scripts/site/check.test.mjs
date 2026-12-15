@@ -116,7 +116,7 @@ for (const [name, rel, change, message] of [
   ["index.html: the fragment and its marker lines said twice", "site/public/index.html", (s) => s.replace(/(    <!-- downloads: [\s\S]*<!-- \/downloads -->\n)/, "$1$1"), /index\.html: the downloads fragment's two marker lines are not there, once each/],
   // Outside the fragment nothing addresses a release's file, whatever the element or the attribute.
   ["index.html: a second Windows button on another release, after the fragment", "site/public/index.html", (s) => s.replace("</footer>", `<a class="dl" data-platform="windows" href="${OLD_EXE}">old</a></footer>`), OUTSIDE],
-  ["index.html: a second macOS button in capitals with bare values, before the fragment", "site/public/index.html", (s) => s.replace('<h1 class="mark">', `<A CLASS=dl DATA-PLATFORM=macos HREF=${OLD_DMG}>old</A><h1 class="mark">`), OUTSIDE],
+  ["index.html: a second macOS button in capitals with bare values, before the fragment", "site/public/index.html", (s) => s.replace('<h1 id="hero-title" class="wordmark">', `<A CLASS=dl DATA-PLATFORM=macos HREF=${OLD_DMG}>old</A><h1 id="hero-title" class="wordmark">`), OUTSIDE],
   ["index.html: a second Windows button, its platform written with a character reference", "site/public/index.html", (s) => s.replace("</footer>", `<a class="dl" data-platform="win&#100;ows" href="${OLD_EXE}">old</a></footer>`), OUTSIDE],
   ["index.html: an ordinary download button with no data-platform", "site/public/index.html", (s) => s.replace("</footer>", `<a class="dl" href="${OLD_EXE}">Download for Windows</a></footer>`), OUTSIDE],
   ["index.html: an image map's area on an old installer", "site/public/index.html", (s) => s.replace("</footer>", `<map name="m"><area shape="rect" coords="0,0,9,9" href="${OLD_EXE}"></map></footer>`), OUTSIDE],
@@ -176,6 +176,7 @@ test("render-downloads.mjs leaves the repository's home page as it is, and write
     assert.equal(render().status, 0);
     edit("site/public/index.html", (s) => {
       assert.match(s, /<span class="dl-sub" data-label>x64 &amp; &lt;ARM&gt;, &quot;Setup&quot;<\/span>/);
+      assert.match(s, new RegExp(`<span class="version">Version ${re(now)}</span>`));
       return s + "\n";
     });
   });
