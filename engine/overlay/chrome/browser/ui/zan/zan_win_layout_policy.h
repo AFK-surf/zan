@@ -44,6 +44,17 @@ inline ScaledPixelRect ComputeScaledChildRect(int dip_x,
 // no truncated rail or stray click surface remains.
 inline constexpr int kZanMinVisibleSidebarWidthDip = 80;
 
+// A placeholder may hold the overlay open, never change the pin preference.
+constexpr bool ShouldHoldEmptyTabFloatingSidebarLock(bool shell_enabled,
+                                                    bool normal_window,
+                                                    bool member_window,
+                                                    bool fullscreen,
+                                                    bool collapsed,
+                                                    bool empty_placeholder) {
+  return shell_enabled && normal_window && !member_window && !fullscreen &&
+         collapsed && empty_placeholder;
+}
+
 // The normal and maximized reveal strip ends at the page's leading edge.
 // Fullscreen has no page inset and uses a narrow in-page strip instead.
 inline constexpr int kZanLeftEdgeHoverTriggerWidthFullscreenDip = 4;

@@ -442,38 +442,42 @@ debug_assert(flat, "the blank page is Arc's #25262A canvas")
   })
 }
 
-test "private window look: a floating private sidebar keeps Arc's 1pt #56575A rim on its rounded card, a docked one none" {
+test "sidebar rim follows the floating card and its window's effective appearance" {
   with_zan_test_globals(fn() {
-    // Windows, composed: docked (its host gives no corners) none; floating with the host's corners, the rim.
-    let store = SidebarStore::new(9129, fn(_, _) { () }, fn(_, _, _, _) { () })
-    let t = pw_sidebar(store)
-    store.composed.set(true)
-    store.apply_snapshot(pw_snapshot(otr=true, presentation="pinned"))
-    t.draw()
-    debug_assert(!pw_rimmed(t), "Windows docked (composed, no corners): no rim")
-    store.flyout_radii.set((12.0, 12.0))
-    store.apply_snapshot(pw_snapshot(otr=true, presentation="floating"))
-    t.draw()
-    debug_assert(pw_rimmed(t), "Windows floating: the 1pt rim")
+    let win = SidebarStore::new(9129, fn(_, _) { () }, fn(_, _, _, _) { () })
+    let tw = pw_sidebar(win)
+    win.composed.set(true)
+    pw_check_rims(tw, win, 3)
+    tw.dispose()
+    let store = SidebarStore::new(9131, fn(_, _) { () }, fn(_, _, _, _) { () })
+    let t = ui::Tester::tree(fn(root : view::View) -> Unit { build_sidebar_view(root, store) },
+      w=240.0, h=720.0, platform=0, theme=lg::ui_theme, fanout_limit=64)
+    pw_check_rims(t, store, 0)
     t.dispose()
-    // macOS, never composed: floating, the rim on the card's own 12pt corners (the host rounds its layer by them).
-    let mac = SidebarStore::new(9131, fn(_, _) { () }, fn(_, _, _, _) { () })
-    let tm = ui::Tester::tree(fn(root : view::View) -> Unit { build_sidebar_view(root, mac) }, w=240.0, h=720.0, platform=0, theme=lg::ui_theme, fanout_limit=64)
-    mac.apply_snapshot(pw_snapshot(otr=true, presentation="pinned"))
-    tm.draw()
-    debug_assert(!pw_rimmed(tm), "macOS docked: no rim")
-    mac.apply_snapshot(pw_snapshot(otr=true, presentation="floating"))
-    tm.draw()
-    debug_assert(pw_rimmed(tm), "macOS floating: the 1pt rim")
-    let mut rounded = false
-    for d in tm.drawn() { if d.edge == (1.0, 0x56575AFFL) && d.corners == Some((12.0, 12.0, 12.0, 12.0)) { rounded = true } }
-    debug_assert(rounded, "macOS floating: the rim on 12pt corners")
-    // A floating sidebar that is not private keeps none.
-    mac.apply_snapshot(pw_snapshot(otr=false, presentation="floating"))
-    tm.draw()
-    debug_assert(!pw_rimmed(tm), "macOS floating, not private: no rim")
-    tm.dispose()
   })
+}
+
+fn pw_check_rims(t : ui::Tester, store : SidebarStore, platform : Int) -> Unit {
+  for appearance in [(false, false, 0xFFFFFF73L), (false, true, 0xFFFFFF4DL), (true, false, 0x56575AFFL)] {
+    let (private_window, dark, ink) = appearance
+    let label = "platform=\{platform} private=\{private_window} dark=\{dark}"
+    // SetFlyoutLayoutActive clears the host radii before publishing the pinned snapshot.
+    store.flyout_radii.set((0.0, 0.0))
+    store.apply_snapshot(pw_snapshot(otr=private_window, presentation="pinned", more=",\"sidebarWidth\":240"))
+    t.draw()
+    debug_assert(pw_rim(t) == 0L, label + " docked")
+    store.apply_snapshot(pw_snapshot(otr=private_window, presentation="floating", more=",\"sidebarWidth\":0"))
+    store.has_host_dark_mode.set(true)
+    store.dark_mode.set(dark)
+    if platform == 3 {
+      t.draw()
+      debug_assert(pw_rim(t) == 0L, label + " waiting for host corners")
+      store.flyout_radii.set((12.0, 12.0))
+    }
+    t.draw()
+    debug_assert(pw_rim(t) == ink, label + " rounded 1pt rim")
+    t.assert_shadow_clip(label=label)
+  }
 }
 
 test "private window look: no Pin in a private window's menus or bar, and a tab the host still pins there lists under New Tab" {
@@ -561,7 +565,12 @@ test "private window entries: every built-in command in the address panel carrie
   })
 }
 
-fn pw_rimmed(t : ui::Tester) -> Bool {
-  for d in t.drawn() { if d.edge == (1.0, 0x56575AFFL) { return true } }
-  false
+fn pw_rim(t : ui::Tester) -> Int64 {
+  for d in t.drawn() {
+    if d.w == 240.0 && d.h == 720.0 && d.edge.0 > 0.0 {
+      debug_assert(d.edge.0 == 1.0 && d.corners == Some((12.0, 12.0, 12.0, 12.0)), "rim follows the card")
+      return d.edge.1
+    }
+  }
+  0L
 }

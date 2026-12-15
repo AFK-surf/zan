@@ -535,7 +535,7 @@ index 12c6d09eab416c302c88c92a849fdfd3ae07145c..840f081e3c1d0a82c6f32e5656d01260
    // Register the Esc accelerators (both press and release) to ensure they are
    // sent to the ExclusiveAccessManager for press-and-hold fullscreen exit.
 diff --git a/chrome/browser/ui/views/frame/layout/browser_view_tabbed_layout_impl.cc b/chrome/browser/ui/views/frame/layout/browser_view_tabbed_layout_impl.cc
-index 9a3cbaabc1fc2dc165101dd58b86b833459377e5..2dfbe3165fa897a806023947e87477889ec45d76 100644
+index 9a3cbaabc1fc2dc165101dd58b86b833459377e5..3dfcc6ae7fe02ad1fd571a85b7fc1f233b545427 100644
 --- a/chrome/browser/ui/views/frame/layout/browser_view_tabbed_layout_impl.cc
 +++ b/chrome/browser/ui/views/frame/layout/browser_view_tabbed_layout_impl.cc
 @@ -5,6 +5,7 @@
@@ -1289,10 +1289,15 @@ index 9a3cbaabc1fc2dc165101dd58b86b833459377e5..2dfbe3165fa897a806023947e8747788
            vertical_tabs_bottom_corner_size;
      }
  
-@@ -1695,7 +2160,13 @@ void BrowserViewTabbedLayoutImpl::DoPostLayoutVisualAdjustments(
+@@ -1695,7 +2160,17 @@ void BrowserViewTabbedLayoutImpl::DoPostLayoutVisualAdjustments(
      auto* const shadow_frame =
          views().vertical_tab_strip_region_view->shadow_frame();
-     if (vertical_tabs_bottom_corner_amount > 0.0) {
+-    if (vertical_tabs_bottom_corner_amount > 0.0) {
++    const bool floating =
++        views().vertical_tab_strip_region_view->is_expanded_on_hover() ||
++        animation.current_motion == TabStripAnimations::kCollapseOnHover;
++    if (vertical_tabs_bottom_corner_amount > 0.0 &&
++        (!zan::IsShellEnabled() || floating)) {
 -      shadow_frame->SetShadowCornerRadius(vertical_tabs_bottom_corner_size);
 +#if BUILDFLAG(IS_WIN)
 +      // ZanShellView sets both radii after this frame's layout has resolved.
@@ -1304,7 +1309,7 @@ index 9a3cbaabc1fc2dc165101dd58b86b833459377e5..2dfbe3165fa897a806023947e8747788
        shadow_frame->SetShadowOpacity(vertical_tabs_bottom_corner_amount);
        shadow_frame->SetShadowVisible(true);
      } else {
-@@ -1709,8 +2180,9 @@ void BrowserViewTabbedLayoutImpl::DoPostLayoutVisualAdjustments(
+@@ -1709,8 +2184,9 @@ void BrowserViewTabbedLayoutImpl::DoPostLayoutVisualAdjustments(
              static_cast<float>(1.0f - kVerticalTabStripOutlineFadeOnHover *
                                            vertical_tabs_bottom_corner_amount),
      };
@@ -1316,7 +1321,7 @@ index 9a3cbaabc1fc2dc165101dd58b86b833459377e5..2dfbe3165fa897a806023947e8747788
      // Top edge is drawn when the tabstrip is not flush with the edge of the
      // screen, or with a visual element that provides a natural border.
      if (animation.expand_on_hover_width > 0.0 || top_corner < 0.0 ||
-@@ -1887,7 +2359,9 @@ void BrowserViewTabbedLayoutImpl::DoPostLayoutVisualAdjustments(
+@@ -1887,7 +2363,9 @@ void BrowserViewTabbedLayoutImpl::DoPostLayoutVisualAdjustments(
        // browser.
        if (layout_data_->window_state == WindowState::kNormal &&
            IsParentedTo(views().top_container, views().browser_view) &&
@@ -2465,7 +2470,7 @@ index fce93f3a13464e03f9848107e92dd27ed1609b3d..52d1a28963c087f9188631e4a817ed2a
  
  MultiContentsViewDropTargetController&
 diff --git a/chrome/browser/ui/views/frame/vertical_tab_strip_region_view.cc b/chrome/browser/ui/views/frame/vertical_tab_strip_region_view.cc
-index 26693c7a06986cd45fac06a51a15de1d3d23ee4c..0d712098702f81932fb81f563a77374ce518af03 100644
+index 26693c7a06986cd45fac06a51a15de1d3d23ee4c..2175a70f1e86f355bfc20bb5627d983775ac1ace 100644
 --- a/chrome/browser/ui/views/frame/vertical_tab_strip_region_view.cc
 +++ b/chrome/browser/ui/views/frame/vertical_tab_strip_region_view.cc
 @@ -39,16 +39,24 @@
@@ -2524,7 +2529,7 @@ index 26693c7a06986cd45fac06a51a15de1d3d23ee4c..0d712098702f81932fb81f563a77374c
  #include "ui/views/focus/focus_search.h"
  #include "ui/views/interaction/element_tracker_views.h"
  #include "ui/views/layout/delegating_layout_manager.h"
-@@ -86,26 +104,396 @@
+@@ -86,26 +104,395 @@
  #include "ui/views/view.h"
  #include "ui/views/view_class_properties.h"
  #include "ui/views/view_utils.h"
@@ -2904,15 +2909,14 @@ index 26693c7a06986cd45fac06a51a15de1d3d23ee4c..0d712098702f81932fb81f563a77374c
       .light_ambient = 0.0,
       .dark_key = 0.6,
       .dark_ambient = 0.0});
-+// Zen-calibrated floating card shadow (--zen-big-shadow parity); leaves
-+// Chromium's upstream kExpandOnHoverShadowElevation = 4 untouched for
-+// --disable-zan-shell.
-+constexpr int kZanExpandOnHoverShadowElevation = 12;
++// Keep most of the weight in the centered MD ambient lobe (sigma 3.68
++// DIP). A faint key adds depth without darkening the narrow bottom inset.
++constexpr int kZanExpandOnHoverShadowElevation = 11;
 +constexpr ShadowFrameView::ShadowAlpha kZanExpandOnHoverShadowAlpha(
-+    {.light_key = 0.22,
-+     .light_ambient = 0.10,
-+     .dark_key = 0.55,
-+     .dark_ambient = 0.22});
++    {.light_key = 0.02,
++     .light_ambient = 0.153,
++     .dark_key = 0.02,
++     .dark_ambient = 0.153});
  
  // This is the minimum time before EOH can be triggered.
  constexpr base::TimeDelta kVerticalTabsExpandOnHoverVelocityHeuristicDelay =
@@ -2921,7 +2925,7 @@ index 26693c7a06986cd45fac06a51a15de1d3d23ee4c..0d712098702f81932fb81f563a77374c
  constexpr int kVerticalTabsExpandOnHoverVelocityHeuristicMinSamples = 3;
  // The interval with which to sample the mouse position to supplement mouse move
  // events.
-@@ -268,17 +656,29 @@ VerticalTabStripRegionView::VerticalTabStripRegionView(
+@@ -268,17 +655,29 @@ VerticalTabStripRegionView::VerticalTabStripRegionView(
            region_horizontal_padding, 0, region_horizontal_padding));
  
    gemini_button_ =
@@ -2952,7 +2956,7 @@ index 26693c7a06986cd45fac06a51a15de1d3d23ee4c..0d712098702f81932fb81f563a77374c
    resize_area_->GetViewAccessibility().SetRole(ax::mojom::Role::kSlider);
  
    state_controller_->SetDelegate(this);
-@@ -291,29 +691,74 @@ VerticalTabStripRegionView::VerticalTabStripRegionView(
+@@ -291,29 +690,77 @@ VerticalTabStripRegionView::VerticalTabStripRegionView(
  
    SetProperty(views::kElementIdentifierKey, kTabStripRegionElementId);
  
@@ -3015,6 +3019,9 @@ index 26693c7a06986cd45fac06a51a15de1d3d23ee4c..0d712098702f81932fb81f563a77374c
 +                                SidebarWindowMode mode) {
 +  if (auto it = ZanVtsHelpers().find(region); it != ZanVtsHelpers().end()) {
 +    it->second->SyncFullscreenMode(mode);
++    // Recheck after fullscreen resets the motion, including on initial layout
++    // and when navigation promotes the placeholder in place.
++    region->SyncZanEmptyTabLock();
 +  }
 +}
 +
@@ -3028,7 +3035,7 @@ index 26693c7a06986cd45fac06a51a15de1d3d23ee4c..0d712098702f81932fb81f563a77374c
    // Prevent dangling pointer.
    state_controller_->SetDelegate(nullptr);
  }
-@@ -386,16 +831,30 @@ void VerticalTabStripRegionView::OnAnimationProgressed(
+@@ -386,16 +833,30 @@ void VerticalTabStripRegionView::OnAnimationProgressed(
  bool VerticalTabStripRegionView::IsPositionInWindowCaption(
      const gfx::Point& point) {
    // Check the resize area first, it should always take precedence over other
@@ -3059,7 +3066,7 @@ index 26693c7a06986cd45fac06a51a15de1d3d23ee4c..0d712098702f81932fb81f563a77374c
    }
  
    if (content_area_view_->GetVisible() &&
-@@ -436,21 +895,29 @@ bool VerticalTabStripRegionView::IsPositionInWindowCaption(
+@@ -436,21 +897,29 @@ bool VerticalTabStripRegionView::IsPositionInWindowCaption(
    }
  
    // If the click doesn't fall under any view,then it counts as window caption.
@@ -3089,7 +3096,7 @@ index 26693c7a06986cd45fac06a51a15de1d3d23ee4c..0d712098702f81932fb81f563a77374c
        is_exiting_expand_on_hover);
  }
  
-@@ -479,19 +946,93 @@ void VerticalTabStripRegionView::AddedToWidget() {
+@@ -479,19 +948,93 @@ void VerticalTabStripRegionView::AddedToWidget() {
    BaseTabStripRegionView::AddedToWidget();
    paint_as_active_subscription_ =
        GetWidget()->RegisterPaintAsActiveChangedCallback(base::BindRepeating(
@@ -3183,7 +3190,7 @@ index 26693c7a06986cd45fac06a51a15de1d3d23ee4c..0d712098702f81932fb81f563a77374c
    BaseTabStripRegionView::RemovedFromWidget();
  }
  
-@@ -576,62 +1117,191 @@ views::ProposedLayout VerticalTabStripRegionView::CalculateProposedLayout(
+@@ -576,62 +1119,191 @@ views::ProposedLayout VerticalTabStripRegionView::CalculateProposedLayout(
          {.child_view = organizer_panel_view_.get(),
           .visible = organizer_panel_show_percent_ > 0.0,
           .bounds = organizer_bounds});
@@ -3382,7 +3389,7 @@ index 26693c7a06986cd45fac06a51a15de1d3d23ee4c..0d712098702f81932fb81f563a77374c
        resize_amount =
            base::i18n::IsRTL() ? kKeyboardResizeWidth : -kKeyboardResizeWidth;
      } else if (event.key_code() == ui::VKEY_RIGHT) {
-@@ -736,16 +1406,22 @@ bool VerticalTabStripRegionView::ShouldTrapFocusForOrganizerPanel() const {
+@@ -736,16 +1408,22 @@ bool VerticalTabStripRegionView::ShouldTrapFocusForOrganizerPanel() const {
      return false;
    }
    auto* const controller =
@@ -3405,7 +3412,7 @@ index 26693c7a06986cd45fac06a51a15de1d3d23ee4c..0d712098702f81932fb81f563a77374c
    if (IsMouseHovered()) {
      mouse_exit_timer_.Start(
          FROM_HERE, kMouseExitDebounceTimer,
-@@ -844,16 +1520,40 @@ gfx::Point VerticalTabStripRegionView::GetLinkDropArrowPosition(
+@@ -844,16 +1522,40 @@ gfx::Point VerticalTabStripRegionView::GetLinkDropArrowPosition(
      target_x += GetBoundsInScreen().width();
    }
  
@@ -3446,7 +3453,57 @@ index 26693c7a06986cd45fac06a51a15de1d3d23ee4c..0d712098702f81932fb81f563a77374c
    }
    bool previously_collapsed = target_collapse_state_.collapsed;
    const int proposed_width = starting_width_on_resize_.value() + resize_amount;
-@@ -926,16 +1626,19 @@ bool VerticalTabStripRegionView::IsCollapsing() {
+@@ -918,32 +1620,89 @@ void VerticalTabStripRegionView::SetCollapsedStateUpdatedCallback(
+ }
+
+ bool VerticalTabStripRegionView::IsCollapsing() {
+   return BrowserAnimationController::From(browser_view()->browser())
+              ->GetCurrentMotion(TabStripAnimations::kVerticalTabStrip) ==
+          TabStripAnimations::kCollapse;
+ }
+
++bool VerticalTabStripRegionView::ShouldHoldZanEmptyTabLock(bool collapsed) {
++  if (!collapsed || !tab_strip_view() || !GetWidget() ||
++      GetWidget()->IsClosed() || !state_controller_->ShouldDisplayVerticalTabs() ||
++      tab_strip_model()->closing_all()) {
++    return false;
++  }
++  auto* browser = browser_view()->browser();
++  return !zan::IsHostShowingMember(browser) &&
++         zan::ShouldHoldEmptyTabFloatingSidebarLock(
++             zan::IsShellEnabled(), browser_view()->GetIsNormalType(),
++             zan::IsMemberBrowser(browser),
++             GetWidget()->IsFullscreen(), collapsed,
++             zan::IsEmptyPlaceholderTab(
++                 tab_strip_model()->GetActiveWebContents()));
++}
++
++void VerticalTabStripRegionView::SyncZanEmptyTabLock() {
++  if (!zan::IsShellEnabled()) {
++    return;
++  }
++  const bool hold = ShouldHoldZanEmptyTabLock(state_controller_->IsCollapsed());
++  if (hold == static_cast<bool>(empty_tab_expand_lock_)) {
++    return;
++  }
++  if (hold) {
++    empty_tab_expand_lock_ =
++        GetExpandOnHoverLock(ExpandOnHoverLockType::kKeepExpanded);
++  } else {
++    // Unregistering immediately reevaluates the native hover and focus state.
++    empty_tab_expand_lock_.reset();
++  }
++  // Pointer exit cannot dismiss a held card. Resume tracking only when a
++  // real tab takes over and focus or the pointer is still inside.
++  if (auto it = ZanVtsHelpers().find(this); it != ZanVtsHelpers().end()) {
++    if (hold) {
++      it->second->StopFlyoutExitPoll();
++    } else if (is_expanded_on_hover_) {
++      it->second->StartFlyoutExitPoll();
++    }
++  }
++}
++
  void VerticalTabStripRegionView::RequestCollapse(bool collapse) {
    target_collapse_state_.collapsed = collapse;
    if (collapse) {
@@ -3466,7 +3523,65 @@ index 26693c7a06986cd45fac06a51a15de1d3d23ee4c..0d712098702f81932fb81f563a77374c
    if (!tab_strip_view()) {
      return;
    }
-@@ -1081,16 +1784,27 @@ gfx::Rect VerticalTabStripRegionView::GetTabStripDraggableBounds() const {
++  // Unpin an empty window directly into the floating endpoint. A normal
++  // collapse would first take the sidebar all the way to zero, then reopen it.
++  if (collapse && zan::IsShellEnabled() &&
++      ShouldHoldZanEmptyTabLock(/*collapsed=*/true) &&
++      !force_collapse_lock_count_ && !keep_current_state_lock_count_) {
++    update_state_controller_collapsed_callback_.Run(true);
++    SyncZanEmptyTabLock();
++    BrowserAnimationController::From(browser_view()->browser())
++        ->Reset(TabStripAnimations::kVerticalTabStrip,
++                TabStripAnimations::kExpandOnHover);
++    return;
++  }
+   const auto motion =
+       collapse ? TabStripAnimations::kCollapse : TabStripAnimations::kExpand;
+   BrowserAnimationController::From(browser_view()->browser())
+       ->Start(TabStripAnimations::kVerticalTabStrip, motion);
+ }
+
+ void VerticalTabStripRegionView::SetOrganizerPanelShowPercent(double percent) {
+   if (organizer_panel_show_percent_ == percent) {
+@@ -1014,16 +1773,17 @@ void VerticalTabStripRegionView::AddTabStripView(
+               &VerticalTabStripRegionView::OnExpandOnHoverEnabledChanged,
+               base::Unretained(this)));
+
+   OnCollapseStateChanged(state_controller_->GetCollapseState());
+ }
+
+ std::unique_ptr<views::View> VerticalTabStripRegionView::RemoveTabStripView(
+     views::View* view) {
++  empty_tab_expand_lock_.reset();
+   on_animation_update_subscription_.reset();
+   expand_on_hover_enabled_changed_subscription_.reset();
+   omnibox_tab_helper_observation_.Reset();
+   ResetExpandOnHoverTimers();
+   is_expanded_on_hover_ = false;
+   return BaseTabStripRegionView::RemoveTabStripView(view);
+ }
+
+@@ -1053,16 +1813,19 @@ void VerticalTabStripRegionView::OnCollapseStateChanged(
+       if (views::LabelButton* label_button =
+               top_button_container_->GetCollapseButton()) {
+         static_cast<TopContainerButton*>(label_button)
+             ->SetDelayIconUpdates(true);
+       }
+     }
+   }
+
++  if (state == tabs::VerticalTabStripCollapseState::kExpanded) {
++    empty_tab_expand_lock_.reset();
++  }
+   if (state == tabs::VerticalTabStripCollapseState::kExpanded ||
+       state == tabs::VerticalTabStripCollapseState::kCollapsed) {
+     UpdateExpandOnHoverState();
+   }
+ }
+
+ bool VerticalTabStripRegionView::IsCollapseButtonHovered() const {
+   return SafeInvoke(top_button_container_.get())
+@@ -1081,16 +1844,27 @@ gfx::Rect VerticalTabStripRegionView::GetTabStripDraggableBounds() const {
        bottom_button_container_->GetMinimumSize().height() -
        GetLayoutConstant(
            LayoutConstant::kVerticalTabStripUncollapsedVerticalPadding) -
@@ -3494,7 +3609,8 @@ index 26693c7a06986cd45fac06a51a15de1d3d23ee4c..0d712098702f81932fb81f563a77374c
    const bool collapsed = state_controller_->GetCollapseState() !=
                           tabs::VerticalTabStripCollapseState::kExpanded;
    return !collapsed || !state_controller_->IsExpandOnHoverEnabled() ||
-@@ -1117,17 +1831,17 @@ void VerticalTabStripRegionView::HandlePaintAsActiveChanged() {
+@@ -1116,18 +1890,19 @@ void VerticalTabStripRegionView::HandlePaintAsActiveChanged() {
+   paint_as_active_timer_.Stop();
    UpdateExpandOnHoverState(/*hovered=*/std::nullopt);
  }
  
@@ -3502,8 +3618,10 @@ index 26693c7a06986cd45fac06a51a15de1d3d23ee4c..0d712098702f81932fb81f563a77374c
      std::optional<bool> hovered) {
    // If not collapsed, then we shouldn't be in or entering the expand on hover
    // state.
-   if (!state_controller_->ShouldDisplayVerticalTabs() ||
+-  if (!state_controller_->ShouldDisplayVerticalTabs() ||
 -      !state_controller_->IsCollapsed()) {
++  if ((zan::IsShellEnabled() && !tab_strip_view()) ||
++      !state_controller_->ShouldDisplayVerticalTabs() ||
 +      !ZanSidebarCanFloat(browser_view(), state_controller_)) {
      ResetExpandOnHoverTimers();
      is_expanded_on_hover_ = false;
@@ -3513,7 +3631,7 @@ index 26693c7a06986cd45fac06a51a15de1d3d23ee4c..0d712098702f81932fb81f563a77374c
    if (suppress_expand_on_hover_ && !IsCollapseButtonHovered()) {
      suppress_expand_on_hover_ = false;
    }
-@@ -1136,17 +1850,18 @@ void VerticalTabStripRegionView::UpdateExpandOnHoverState(
+@@ -1136,17 +1911,18 @@ void VerticalTabStripRegionView::UpdateExpandOnHoverState(
    if (force_collapse_lock_count_ > 0) {
      if (is_expanded_on_hover_) {
        AnimateExpandOnHover(/*expand=*/false);
@@ -3533,7 +3651,32 @@ index 26693c7a06986cd45fac06a51a15de1d3d23ee4c..0d712098702f81932fb81f563a77374c
    if (keep_expanded_lock_count_ > 0) {
      if (!is_expanded_on_hover_) {
        AnimateExpandOnHover(/*expand=*/true);
-@@ -1270,16 +1985,23 @@ void VerticalTabStripRegionView::ResetExpandOnHoverTimers() {
+@@ -1162,16 +1938,24 @@ void VerticalTabStripRegionView::UpdateExpandOnHoverState(
+     if (is_expanded_on_hover_ && !paint_as_active_timer_.IsRunning()) {
+       AnimateExpandOnHover(/*expand=*/false);
+     } else {
+       ResetExpandOnHoverTimers();
+     }
+     return;
+   }
+
++  // A native sidebar child can own the pointer without a Views enter event.
++  if (!hovered.has_value() && is_expanded_on_hover_ && zan::IsShellEnabled()) {
++    if (auto* card = GetViewByID(zan::kZanShellViewId);
++        card && card->GetVisible() && card->GetBoundsInScreen().Contains(
++            display::Screen::Get()->GetCursorScreenPoint())) {
++      hovered = true;
++    }
++  }
+   const bool should_expand =
+       !suppress_expand_on_hover_ &&
+       state_controller_->IsExpandOnHoverEnabled() &&
+       (hovered.value_or(IsMouseHovered()) ||
+        (GetFocusManager() && Contains(GetFocusManager()->GetFocusedView())));
+
+   if (!should_expand) {
+     if (is_expanded_on_hover_ && keep_current_state_lock_count_ == 0) {
+@@ -1270,16 +2054,23 @@ void VerticalTabStripRegionView::ResetExpandOnHoverTimers() {
    time_at_expand_on_hover_timer_start_ = std::nullopt;
    point_at_expand_on_hover_timer_start_ = std::nullopt;
    expand_on_hover_heuristic_samples_ = 0;
@@ -3543,7 +3686,7 @@ index 26693c7a06986cd45fac06a51a15de1d3d23ee4c..0d712098702f81932fb81f563a77374c
    is_expanded_on_hover_ = expand;
    ResetExpandOnHoverTimers();
 +  if (auto it = ZanVtsHelpers().find(this); it != ZanVtsHelpers().end()) {
-+    if (expand) {
++    if (expand && !empty_tab_expand_lock_) {
 +      it->second->StartFlyoutExitPoll();
 +    } else {
 +      it->second->StopFlyoutExitPoll();
@@ -3557,16 +3700,35 @@ index 26693c7a06986cd45fac06a51a15de1d3d23ee4c..0d712098702f81932fb81f563a77374c
    } else {
      if (expand_on_hover_start_time_.has_value()) {
        base::UmaHistogramLongTimes(
+@@ -1362,16 +2153,17 @@ void VerticalTabStripRegionView::OnOmniboxPopupVisibilityChanged(bool is_open) {
+   }
+ }
+
+ void VerticalTabStripRegionView::OnActiveTabChanged(
+     const tabs::TabInterface* active_tab) {
+   BaseTabStripRegionView::OnActiveTabChanged(active_tab);
+   omnibox_tab_helper_observation_.Reset();
+   OnOmniboxPopupVisibilityChanged(false);
++  SyncZanEmptyTabLock();
+
+   if (active_tab) {
+     OmniboxTabHelper* const tab_helper =
+         OmniboxTabHelper::FromWebContents(active_tab->GetContents());
+     if (tab_helper) {
+       omnibox_tab_helper_observation_.Observe(tab_helper);
+     }
+   }
 diff --git a/chrome/browser/ui/views/frame/vertical_tab_strip_region_view.h b/chrome/browser/ui/views/frame/vertical_tab_strip_region_view.h
-index b59c97547753d133e0392b613034b009ebadcab1..8cd3109a9c9a670a0d29935f9ae2efdbeed7c45e 100644
+index b59c97547753d133e0392b613034b009ebadcab1..f908310a4542c285540a9e75a8686e00dbcf7a05 100644
 --- a/chrome/browser/ui/views/frame/vertical_tab_strip_region_view.h
 +++ b/chrome/browser/ui/views/frame/vertical_tab_strip_region_view.h
-@@ -143,10 +143,18 @@ class VerticalTabStripRegionView final
+@@ -143,10 +143,19 @@ class VerticalTabStripRegionView final
    }
  
    bool is_expanded_on_hover() const { return is_expanded_on_hover_; }
 +  bool ReplacesNativeTabs() const;
 +  void LayoutZanSidebar(int allocated_width);
++  void SyncZanEmptyTabLock();
    ShadowFrameView* shadow_frame() { return shadow_frame_; }
 -  int uncollapsed_width() const {
 -    return target_collapse_state_.uncollapsed_width;
@@ -3583,6 +3745,22 @@ index b59c97547753d133e0392b613034b009ebadcab1..8cd3109a9c9a670a0d29935f9ae2efdb
  
    views::ResizeArea* resize_area_for_testing() { return resize_area_; }
    tabs::VerticalTabStripState target_collapse_state_for_testing() {
+@@ -210,6 +219,7 @@ class VerticalTabStripRegionView final
+
+   // Returns whether the resize area should be visible.
+   bool ShouldShowResizeArea() const;
++  bool ShouldHoldZanEmptyTabLock(bool collapsed);
+
+   void OnExpandOnHoverEnabledChanged(bool enabled);
+   void HandlePaintAsActiveChanged();
+@@ -285,6 +295,7 @@ class VerticalTabStripRegionView final
+   int keep_expanded_lock_count_ = 0;
+   std::unique_ptr<ExpandOnHoverLock> omnibox_open_lock_;
+   std::unique_ptr<ExpandOnHoverLock> link_drag_lock_;
++  std::unique_ptr<ExpandOnHoverLock> empty_tab_expand_lock_;
+   base::flat_set<raw_ptr<VerticalTabStripExpandOnHoverLock>> hover_locks_;
+
+   std::unique_ptr<TabHoverCardController::ScopedHideHoverCardLock>
 diff --git a/content/browser/renderer_host/legacy_render_widget_host_win.cc b/content/browser/renderer_host/legacy_render_widget_host_win.cc
 index 493e342e714296ed4114e3354242fb4444cd4b99..a642766a3e52dca3b0ade550bb9bed5d58e9a090 100644
 --- a/content/browser/renderer_host/legacy_render_widget_host_win.cc

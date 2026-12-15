@@ -160,6 +160,17 @@ void TestSidebarThreeStateAndOccupiedWidth() {
   assert(rtl_zero.top == 0 && rtl_zero.bottom == 0);
 }
 
+void TestEmptyTabFloatingSidebarLock() {
+  using zan::ShouldHoldEmptyTabFloatingSidebarLock;
+  // The only eligible combination is a collapsed top-level shell on its
+  // placeholder. Check every exclusion alone and in combination.
+  for (unsigned bits = 0; bits < 64; ++bits) {
+    const bool hold = ShouldHoldEmptyTabFloatingSidebarLock(
+        bits & 1, bits & 2, bits & 4, bits & 8, bits & 16, bits & 32);
+    assert(hold == (bits == (1 | 2 | 16 | 32)));
+  }
+}
+
 void TestLeftEdgeFlyoutTrigger() {
   // Zen compact-mode parity: 0ms instant dwell on leading-edge touch (button-down
   // drags remain rejected); both window modes use the page inset.
@@ -1125,6 +1136,7 @@ void TestWinZeroVblankPopupAndFlyoutPolicy() {
 int main() {
   TestEndpointRoundingZeroSeam();
   TestSidebarThreeStateAndOccupiedWidth();
+  TestEmptyTabFloatingSidebarLock();
   TestLeftEdgeFlyoutTrigger();
   TestCompactHeaderContrast();
   TestSnapshotCoalesceAndDedupe();
