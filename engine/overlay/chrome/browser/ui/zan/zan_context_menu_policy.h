@@ -360,6 +360,12 @@ struct PageMenuRect {
   double h = 0;
 };
 
+struct PageMenuPoint {
+  double x = 0;
+  double y = 0;
+  bool operator==(const PageMenuPoint&) const = default;
+};
+
 // The visible card inside a level's window (excluding the transparent shadow
 // pad around all four edges). Width and height clamp to >= 0 for tiny windows.
 inline PageMenuRect PageMenuCardRectInScreen(const PageMenuRect& window_bounds) {
@@ -367,6 +373,21 @@ inline PageMenuRect PageMenuCardRectInScreen(const PageMenuRect& window_bounds) 
   const double h = std::max(0.0, window_bounds.h - 2.0 * kPageMenuShadowPad);
   return {window_bounds.x + kPageMenuShadowPad,
           window_bounds.y + kPageMenuShadowPad, w, h};
+}
+
+// The screen anchor as fractions of the visible card, after flip and clamp.
+inline PageMenuPoint PageMenuPivot(double anchor_x,
+                                   double anchor_y,
+                                   const PageMenuRect& window_bounds) {
+  const PageMenuRect card = PageMenuCardRectInScreen(window_bounds);
+  auto share = [](double point, double origin, double size) {
+    if (size <= 0 || !std::isfinite(size) || !std::isfinite(point) ||
+        !std::isfinite(origin)) {
+      return 0.0;
+    }
+    return std::clamp((point - origin) / size, 0.0, 1.0);
+  };
+  return {share(anchor_x, card.x, card.w), share(anchor_y, card.y, card.h)};
 }
 
 // Half-open [x, x + w) x [y, y + h), matching gfx::Rect::Contains(gfx::Point).
@@ -426,6 +447,21 @@ inline PageMenuRect PlaceSubPageMenu(const PageMenuRect& parent_window,
   const double pad = kPageMenuCardPad + kPageMenuShadowPad;
   return PlacePageMenu(card_right - inset, parent_window.y + row.y - pad, w, h,
                        work, card_left + inset, row.h + 2.0 * pad);
+}
+
+// Anchor at the facing edge of the parent row. A bottom-aligned submenu
+// unfolds from its foot. When clamped, keep the row's center as the anchor.
+inline PageMenuPoint PageMenuSubAnchor(const PageMenuRect& parent_window,
+                                       const PageMenuRect& row,
+                                       const PageMenuRect& sub_window) {
+  const double left = parent_window.x + row.x;
+  const double top = parent_window.y + row.y;
+  const double pad = kPageMenuCardPad + kPageMenuShadowPad;
+  const bool opens_right = sub_window.x + kPageMenuShadowPad >= left + row.w;
+  const bool opens_up = sub_window.y < top - pad &&
+                        sub_window.y + sub_window.h <= top + row.h + pad;
+  return {opens_right ? left + row.w : left,
+          opens_up ? top + row.h + pad : top + row.h / 2.0};
 }
 
 // The open submenu's card in its parent window's coordinates (`subRect`).

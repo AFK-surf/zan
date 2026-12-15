@@ -132,6 +132,7 @@ struct ZanContextMenuWidget::Level {
   bool visual_cleared = true;
   double w = 0;  // Window size wanted, shadow room included.
   double h = 0;
+  PageMenuPoint pivot;  // Fractions of the visible card, excluding the shadow.
   int lit_row = -1;  // Lit row and its rect in this window (`pageMenuRow`).
   PageMenuRect row;
 };
@@ -312,7 +313,7 @@ void ZanContextMenuWidget::PushEmptySnapshot(int32_t surface_id) {
   // Non-positive epoch resets page_menu.pion to PageMenuState::empty(),
   // clearing rows and pending timers before the surface is hidden and reused.
   static constexpr std::string_view kEmptySnapshot =
-      R"({"pageMenuOnly":true,"menu":{"epoch":0,"level":0,"items":[],"path":[],"subRect":[0,0,0,0],"iconScope":""}})";
+      R"({"pageMenuOnly":true,"menu":{"epoch":0,"level":0,"pivotX":0.0,"pivotY":0.0,"items":[],"path":[],"subRect":[0,0,0,0],"iconScope":""}})";
   loader->push_snapshot()(surface_id, kEmptySnapshot.data(),
                           static_cast<uint32_t>(kEmptySnapshot.size()));
 }
@@ -372,6 +373,7 @@ bool ZanContextMenuWidget::Show(views::Widget* parent,
     root->owner = weak_factory_.GetWeakPtr();
     root->w = 0;
     root->h = 0;
+    root->pivot = {};
     root->lit_row = -1;
     root->row = PageMenuRect();
     root->widget->AddObserver(this);
@@ -385,6 +387,8 @@ bool ZanContextMenuWidget::Show(views::Widget* parent,
       parent_ = nullptr;
       return false;
     }
+    root->pivot =
+        PageMenuPivot(anchor_.x(), anchor_.y(), ToPageRect(pre_bounds));
   }
   levels_.push_back(std::move(root));
   shown_ = open_ = true;
@@ -422,6 +426,9 @@ bool ZanContextMenuWidget::Show(views::Widget* parent,
   const gfx::Rect final_bounds = EstimateLevelBounds(0, &est_w, &est_h);
   levels_[0]->w = est_w;
   levels_[0]->h = est_h;
+  // A warm window still has the previous menu's bounds at the first push.
+  levels_[0]->pivot =
+      PageMenuPivot(anchor_.x(), anchor_.y(), ToPageRect(final_bounds));
   Push(0);
   if (final_bounds != levels_[0]->widget->GetWindowBoundsInScreen()) {
     levels_[0]->widget->SetBounds(final_bounds);
@@ -437,6 +444,13 @@ bool ZanContextMenuWidget::Show(views::Widget* parent,
     return true;
   }
 
+  const auto placed_pivot = PageMenuPivot(
+      anchor_.x(), anchor_.y(),
+      ToPageRect(levels_[0]->widget->GetWindowBoundsInScreen()));
+  if (placed_pivot != levels_[0]->pivot) {
+    levels_[0]->pivot = placed_pivot;
+    Push(0);
+  }
   StartWatchingInput();
   if (views::Widget* top = parent_->GetTopLevelWidget()) {
     paint_as_active_lock_ = top->LockPaintAsActive();
@@ -1064,6 +1078,8 @@ bool ZanContextMenuWidget::PlaceLevel(size_t k) {
   }
   const double w = std::min(lv.w, work.w);
   const double h = std::min(lv.h, work.h);
+  PageMenuPoint anchor{static_cast<double>(anchor_.x()),
+                       static_cast<double>(anchor_.y())};
   PageMenuRect r;
   if (k == 0) {
     r = PlaceRootPageMenu(anchor_.x(), anchor_.y(), w, h, work);
@@ -1080,8 +1096,10 @@ bool ZanContextMenuWidget::PlaceLevel(size_t k) {
       row = {inset, PageMenuRowTop(parent_node->kinds, static_cast<size_t>(lit)),
              parent.w - 2.0 * inset, kPageMenuRowH};
     }
-    r = PlaceSubPageMenu(
-        ToPageRect(parent.widget->GetWindowBoundsInScreen()), row, w, h, work);
+    const PageMenuRect parent_window =
+        ToPageRect(parent.widget->GetWindowBoundsInScreen());
+    r = PlaceSubPageMenu(parent_window, row, w, h, work);
+    anchor = PageMenuSubAnchor(parent_window, row, r);
   }
   const gfx::Rect bounds =
       gfx::ToEnclosingRect(gfx::RectF(r.x, r.y, r.w, r.h));
@@ -1089,11 +1107,15 @@ bool ZanContextMenuWidget::PlaceLevel(size_t k) {
   if (bounds_changed) {
     lv.widget->SetBounds(bounds);
   }
+  const PageMenuPoint pivot = PageMenuPivot(
+      anchor.x, anchor.y, ToPageRect(lv.widget->GetWindowBoundsInScreen()));
+  const bool pivot_changed = pivot != lv.pivot;
+  lv.pivot = pivot;
   lv.widget->LayoutRootViewIfNecessary();
   if (void* nv = lv.native_view(); nv && lv.attached) {
     SyncInvarNativeViewBoundsPlatform(lv.host, nv);
   }
-  return bounds_changed;
+  return bounds_changed || pivot_changed;
 }
 
 bool ZanContextMenuWidget::TryPresentNow(size_t k, bool no_dwm_flush) {
@@ -1163,6 +1185,8 @@ void ZanContextMenuWidget::Push(size_t k) {
   base::DictValue menu;
   menu.Set("epoch", epoch_);
   menu.Set("level", static_cast<int>(k));
+  menu.Set("pivotX", levels_[k]->pivot.x);
+  menu.Set("pivotY", levels_[k]->pivot.y);
   menu.Set("items", items_.Clone());
   menu.Set("path", std::move(path));
   menu.Set("subRect", std::move(sub_rect));

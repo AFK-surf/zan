@@ -24,6 +24,11 @@ def check_show_push_ordering():
     show_end = source.index("bool ZanContextMenuWidget::IsOpen()", show_start)
     show_body = source[show_start:show_end]
     push_pos = show_body.index("Push(0);")
+    estimate = show_body.index("EstimateLevelBounds(0,")
+    pivot = show_body.index("levels_[0]->pivot =", estimate)
+    assert pivot < show_body.index("ToPageRect(final_bounds)", pivot) < push_pos, (
+        "the first snapshot must use this opening's pivot even on a warm window"
+    )
     assert "#if BUILDFLAG(IS_WIN)" not in show_body[push_pos:], (
         "Show() reveal must use unified cross-platform present-before-ShowInactive ordering (no IS_WIN inversion)"
     )
@@ -46,6 +51,9 @@ def check_show_push_ordering():
     in_present_pos = measured_body.index("if (in_present_now_)")
     pending_assign_pos = measured_body.index("pending_place_level_ = level;", in_present_pos)
     place_from_pos = measured_body.index("PlaceFrom(level)")
+    assert place_from_pos < measured_body.index("TryPresentNow(level)"), (
+        "measured placement and snapshot must precede synchronous presentation"
+    )
     assert in_present_pos < pending_assign_pos < place_from_pos, (
         "HandleInvoke(pageMenuMeasured) must defer PlaceFrom(level) via pending_place_level_ while in_present_now_ is true"
     )
@@ -53,6 +61,13 @@ def check_show_push_ordering():
     place_start = source.index("bool ZanContextMenuWidget::PlaceLevel(")
     place_end = source.index("bool ZanContextMenuWidget::TryPresentNow(", place_start)
     place_body = source[place_start:place_end]
+    assert place_body.index("PageMenuSubAnchor(") < place_body.index("PageMenuPivot(") < place_body.index("lv.pivot = pivot;")
+    place_from = source[source.index("bool ZanContextMenuWidget::PlaceFrom("):source.index("gfx::Rect ZanContextMenuWidget::GetRootBoundsInScreen(")]
+    assert place_from.index("PlaceLevel(k)") < place_from.index("PushAll();")
+    push = source[source.index("void ZanContextMenuWidget::Push("):source.index("void ZanContextMenuWidget::PushAll(")]
+    for axis in ("X", "Y"):
+        field = f'menu.Set("pivot{axis}", levels_[k]->pivot.{axis.lower()});'
+        assert push.index(field) < push.index('root.Set("menu",') < push.index("base::WriteJson(root)")
     assert place_body.index("SetBounds(bounds);") < place_body.index("LayoutRootViewIfNecessary();") < place_body.index("SyncInvarNativeViewBoundsPlatform("), (
         "PlaceLevel() must call LayoutRootViewIfNecessary() before SyncInvarNativeViewBoundsPlatform"
     )
@@ -61,6 +76,7 @@ def check_show_push_ordering():
     sync_open_end = source.index("void ZanContextMenuWidget::RetireLevelsFrom(", sync_open_start)
     sync_open_body = source[sync_open_start:sync_open_end]
     sub_show = sync_open_body.index("ShowInactive();")
+    assert sync_open_body.index("PlaceLevel(k);") < sync_open_body.index("Push(k);") < sub_show
     assert sub_show < sync_open_body.index("LayoutRootViewIfNecessary();", sub_show) < sync_open_body.index("SyncInvarNativeViewBoundsPlatform(", sub_show), (
         "SyncOpenLevels() must LayoutRootViewIfNecessary() + SyncInvarNativeViewBoundsPlatform after submenu ShowInactive()"
     )
