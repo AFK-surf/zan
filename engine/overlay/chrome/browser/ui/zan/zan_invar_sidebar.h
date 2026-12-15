@@ -119,6 +119,10 @@ void UnmountPeekRailViewPlatform(views::NativeViewHost* host, void* view);
 void FocusInvarNativeViewPlatform(views::NativeViewHost* host,
                                   void* native_view);
 #if BUILDFLAG(IS_WIN)
+void SyncEmptyNtpBoundsPlatform(views::NativeViewHost* host,
+                                void* native_view,
+                                int radius_dip,
+                                int topbar_bottom_dip);
 struct WinFlyoutPresentProbeState {
   bool host_drawn_and_non_empty = false;
   bool parent_visible_and_not_iconic = false;

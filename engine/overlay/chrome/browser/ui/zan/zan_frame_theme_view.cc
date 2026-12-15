@@ -165,7 +165,17 @@ void GetViewWindowCoordinates(const views::View* view,
     return;
   }
   gfx::Point origin;
-  views::View::ConvertPointToTarget(view, root, &origin);
+  // Textures are rasterized once and then moved by the compositor. Sample
+  // their resting position, never a transient slide transform on any layer.
+  for (const views::View* cur = view; cur != root; cur = cur->parent()) {
+    if (!cur->parent()) {
+      // The view can be detached from the root during widget teardown.
+      *out_origin_in_window = gfx::Point();
+      *out_window_size = view->size();
+      return;
+    }
+    origin.Offset(cur->GetMirroredX(), cur->y());
+  }
   *out_origin_in_window = origin;
   *out_window_size = root->size();
 }

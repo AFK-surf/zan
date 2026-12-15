@@ -6,6 +6,7 @@
 #include <string>
 
 #include "base/functional/callback.h"
+#include "base/functional/callback_helpers.h"
 #include "base/memory/raw_ptr.h"
 #include "base/memory/weak_ptr.h"
 #include "base/scoped_observation.h"
@@ -86,6 +87,9 @@ class ZanEmptyNtpController : public views::ViewObserver {
   std::optional<base::DictValue> cached_snapshot_;
   std::string last_pushed_;
 #if BUILDFLAG(IS_WIN)
+  void ObserveTopbar();
+  base::ScopedClosureRunner topbar_observation_;
+  int topbar_bottom_ = 0;
   bool pending_initial_focus_ = false;
   bool preparing_reveal_ = false;
 #endif

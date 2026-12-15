@@ -1,7 +1,27 @@
 #ifndef CHROME_BROWSER_UI_ZAN_ZAN_COMPACT_HEADER_POLICY_H_
 #define CHROME_BROWSER_UI_ZAN_ZAN_COMPACT_HEADER_POLICY_H_
 
+#include <cmath>
+
 namespace zan {
+
+// ScreenWin::DIPToClientRect encloses the DIP rect. Round the two edges
+// separately so a fractional child origin cannot leave a hit-testable row.
+inline int ComputeEmptyNtpTopClipPx(int ntp_top_in_window_dip,
+                                    int compact_topbar_bottom_dip,
+                                    float scale_factor,
+                                    int hwnd_height_px) {
+  if (compact_topbar_bottom_dip <= 0 ||
+      compact_topbar_bottom_dip <= ntp_top_in_window_dip ||
+      hwnd_height_px <= 0 || !std::isfinite(scale_factor) || scale_factor <= 0) {
+    return 0;
+  }
+  const double scale = scale_factor;
+  const double rows = std::ceil(compact_topbar_bottom_dip * scale) -
+                      std::floor(ntp_top_in_window_dip * scale);
+  return rows >= hwnd_height_px ? hwnd_height_px : static_cast<int>(rows);
+}
+
 
 // Pure header-only geometry & interaction policy for Windows Compact Header
 // (auto-reveal topbar, cursor-exit watchdog, Win11 Snap Layouts keep-open zone,

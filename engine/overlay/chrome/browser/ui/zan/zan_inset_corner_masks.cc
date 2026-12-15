@@ -640,6 +640,7 @@ void ZanBarCardCutout::Place() {
                             specs[i].radius);
     piece->SetFrameTheme(effective_theme);
     piece->SetVisible(specs[i].visible);
+    piece->SchedulePaintIfTextured();
   }
 
   // Pin every piece to the card's pixel frame (see BarPieceOriginPx).

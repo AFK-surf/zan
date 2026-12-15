@@ -131,6 +131,16 @@ uint64_t RegisterFrameColorChangedCallback(const BrowserWindowInterface* browser
 void UnregisterFrameColorChangedCallback(const BrowserWindowInterface* browser,
                                          uint64_t token);
 
+// Bottom edge in widget DIPs while the compact bar is visible, including
+// slide-out. A newly mounted empty page also needs the current edge.
+void SetCompactTopbarBottom(const BrowserWindowInterface* browser, int bottom);
+uint64_t RegisterCompactTopbarObserver(
+    const BrowserWindowInterface* browser,
+    int* current_bottom,
+    base::RepeatingCallback<void(int)> callback);
+
+void UnregisterCompactTopbarObserver(uint64_t token);
+
 // Native MultiContentsView::drop_target_view_ driver for Zen-parity sidebar
 // drag-to-split preview (replaces ZanDragOverlayWidget). kCenter: no split
 // preview, an accent frame around the whole page (Arc: let go activates).
