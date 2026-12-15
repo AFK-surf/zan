@@ -112,6 +112,11 @@ pub fn zan_library_toggle(store : SidebarStore, opener : signals::Ref[Option[(vi
     view::transition(fn() { store.library_open.set(false) })
     return
   }
+  zan_library_open(store)
+}
+
+/// Opens the Library over the sidebar on the section it shows (`library_section`); nothing else stays open under it.
+pub fn zan_library_open(store : SidebarStore) -> Unit {
   store.close_context_menu()
   store.extensions_menu_open.set(false)
   zan_close_inline_creators(store)
@@ -368,7 +373,7 @@ pub fn build_zan_library(
   opener : signals::Ref[Option[(view::NodeId, Bool)]],
 ) -> Unit {
   // (kept while the sidebar lives: the section last shown; each opening and each section starts its search empty)
-  let shown = signals::signal("downloads")
+  let shown = store.library_section
   let ff = ui::Field::new()
   let open = fn() { store.library_open.get() }
   let _ = slot.presses(view::Live::By(open))

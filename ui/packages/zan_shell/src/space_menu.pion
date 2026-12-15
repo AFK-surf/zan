@@ -1,0 +1,95 @@
+// The Space's menu: a secondary press on the sidebar's empty end, under its last tab (shell_ui's `on_list_blank_menu`),
+// opens it where it was pressed. It holds what the Space already has, grouped as the reference menu groups them:
+// Edit Theme Color… | New Folder | Manage Spaces… | Delete Space (while another Space is left to go to, asked again
+// before it goes).
+
+import "lg"
+import "shell_ui"
+import "signals"
+import "ui"
+import "view"
+
+///| Opens the Space's menu at (`x`, `y`) in the window, for the Space the window shows: never in a private window, over
+///| the Library or Create a Space, or on the Icon Rail. Nothing else stays open over the sidebar under it. True if it opened.
+pub fn zan_open_space_menu(store : SidebarStore, x : Double, y : Double) -> Bool {
+  let sid = zan_effective_space_id(store.snapshot.untracked())
+  if sid == "" || store.is_off_the_record.untracked() || store.library_open.untracked() ||
+      store.sidebar_mode.untracked() == SIDEBAR_MODE_ICON_RAIL || signals::untracked(fn() { zan_create_space_on(store) }) {
+    return false
+  }
+  store.extensions_menu_open.set(false)
+  zan_close_inline_creators(store)
+  store.context_menu_anchor_x.set(x)
+  store.context_menu_anchor_y.set(y)
+  store.select_context_menu("space", sid)
+  true
+}
+
+///| The Space's menu's rows (kind "space", `target_by` the Space).
+fn build_space_menu_rows(
+  body : view::View, root : view::View, store : SidebarStore,
+  kind_by : () -> String, target_by : () -> String, keys_by : () -> Bool, manage_spaces : () -> Unit,
+) -> Unit {
+  body.show(fn() { kind_by() == "space" }, at_once=true, fn(sm : view::View) -> Unit {
+    let arrows = sidebar_button_menu(sm)
+    let close = fn() { store.close_context_menu() }
+    // Delete Space asks again in place: the rows above it give way to what goes and the press that deletes it, kept as
+    // tall as they were, and the row itself turns to Cancel. The card neither grows nor moves, so a second click where
+    // the first was lands on Cancel, wherever the card was pushed in from the window's edge.
+    let confirming = signals::signal(false)
+    let upper_h = signals::signal(0.0)
+    let name = fn() { store.space_signal(target_by()).get().name }
+    // (asked only while another Space is left: a snapshot leaving one puts the rows back)
+    let asking = fn() { confirming.get() && store.space_ids.get().length() > 1 }
+    let _ = sm.gap(1.0)
+    let upper = sm.box(fn(up : view::View) -> Unit {
+      let _ = up.gap(1.0).rigid().height(fn() { if asking() && upper_h.get() > 0.0 { Some(upper_h.get()) } else { None } })
+    })
+    upper.pick(asking, at_once=true, fn(g : view::View, now_asking : Bool) -> Unit {
+      let _ = g.gap(1.0).fill()
+      if now_asking {
+        let _ = g.box(fn(warning : view::View) {
+          // (its words in the middle of the room the rows left)
+          let _ = warning.fill().clips(true).lies_along(view::Lies::Middle).padding((10.0, 0.0, 10.0, 0.0))
+          let _ = <ui::Text in={warning} size={13.0} lines={4} color_by=>{lg::surface_in(warning).ink}
+            text_by=>{"“" + name() + "” will be deleted. Its tabs move to another Space."} />.allow_ellipsis(true)
+        })
+        sidebar_ctx_row(g, fn() { "Delete Space" }, fn() { "trash" }, fn() {
+          let sid = target_by()
+          if sid != "" && asking() {
+            (store.invoke)("deleteSpace", json_obj_str("id", sid))
+          }
+          close()
+        }, a11y_by=Some(fn() { "Delete " + name() }))
+        return
+      }
+      sidebar_ctx_row(g, fn() { "Edit Theme Color…" }, fn() { "palette" }, fn() {
+        close()
+        zan_open_space_theme(store)
+      })
+      sidebar_ctx_divider(g)
+      sidebar_ctx_row(g, fn() { "New Folder" }, fn() { shell_ui::ICON_FOLDER }, fn() {
+        close()
+        zan_open_new_folder(store)
+      })
+      sidebar_ctx_divider(g)
+      sidebar_ctx_row(g, fn() { "Manage Spaces…" }, fn() { shell_ui::ICON_LAYERS }, manage_spaces)
+    })
+    // (the last Space is never deleted: the row and its divider are not there)
+    sm.show(fn() { store.space_ids.get().length() > 1 }, at_once=true, fn(dw : view::View) -> Unit {
+      let _ = dw.gap(1.0)
+      sidebar_ctx_divider(dw)
+      sidebar_ctx_row(dw, fn() { if asking() { "Cancel" } else { "Delete Space" } }, fn() {
+        if asking() { shell_ui::ICON_CLOSE } else { "trash" }
+      }, fn() {
+        if asking() {
+          close()
+        } else {
+          upper_h.set(upper.laid_size().1)
+          confirming.set(true)
+        }
+      })
+    })
+    sidebar_enter_menu(sm, root, store, keys_by(), fn() { arrows.focus_first(visible=true) })
+  })
+}

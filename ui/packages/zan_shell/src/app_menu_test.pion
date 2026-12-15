@@ -344,7 +344,7 @@ test "app menu: macOS keeps its menu bar, no button in the top row" {
   })
 }
 
-test "app menu: rows and group rules share an inset, and keyboard focus stays inside the scroll clip" {
+test "app menu: rows keep their inset, group rules run edge to edge, and keyboard focus stays inside the scroll clip" {
   with_zan_test_globals(fn() {
     let store = SidebarStore::new(5106, fn(_, _) { () }, fn(_, _, _, _) { () })
     let t = ui::Tester::tree(fn(root) { build_sidebar_view(root, store) }, w=232.0, h=452.0, platform=3, keys=3, theme=lg::ui_theme)
@@ -368,9 +368,9 @@ test "app menu: rows and group rules share an inset, and keyboard focus stays in
       let (_, below, _, _) = item(pair.1)
       let mut rules = 0
       for d in t.drawn() {
-        if d.y >= above + height && d.y + d.h <= below && d.h == 1.0 && d.ground == 0x00000026L {
+        if d.y >= above + height && d.y + d.h <= below && d.h == 1.0 && d.ground == zan_menu_divider(false) {
           rules += 1
-          debug_assert(d.x == x && d.w == w, "divider aligns with row edges above " + pair.1)
+          debug_assert(d.x == cx && d.w == cw, "divider runs edge to edge across the card above " + pair.1 + ": \{d.x} \{d.w} vs \{cx} \{cw}")
           debug_assert(d.y - above - height == CTX_DIVIDER_SPACE + 1.0 && below - d.y - d.h == CTX_DIVIDER_SPACE + 1.0, "divider has equal breathing room above " + pair.1)
         }
       }
