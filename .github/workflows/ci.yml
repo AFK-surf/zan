@@ -227,9 +227,27 @@ jobs:
     runs-on: windows-latest
     timeout-minutes: 10
     steps:
-      - name: Record job start
+      - name: Record job start & turn off Defender real-time scan
         shell: pwsh
-        run: '"JOB_START_EPOCH=$([DateTimeOffset]::UtcNow.ToUnixTimeSeconds())" >> $env:GITHUB_ENV'
+        run: |
+          "JOB_START_EPOCH=$([DateTimeOffset]::UtcNow.ToUnixTimeSeconds())" >> $env:GITHUB_ENV
+          $sw = [Diagnostics.Stopwatch]::StartNew()
+          # Registered before checkout and cache restore create them, so no existence check.
+          $paths = @(
+            $env:GITHUB_WORKSPACE, $env:RUNNER_TEMP, $env:RUNNER_TOOL_CACHE,
+            (Join-Path $env:USERPROFILE ".cache"), (Join-Path $env:USERPROFILE "go"), $env:LOCALAPPDATA,
+            "C:\msys64", "C:\Program Files\Go", "C:\Program Files\LLVM",
+            "C:\Program Files\Microsoft Visual Studio", "C:\Program Files (x86)\Windows Kits",
+            "C:\Program Files\Zan"
+          ) | Where-Object { $_ }
+          # Each cmdlet on its own: a runner whose Defender service is stopped (0x800106ba) or locks one setting still
+          # gets the other.
+          try { Add-MpPreference -ExclusionPath $paths -ErrorAction Stop; $ex = "excluded $($paths.Count) dirs" }
+          catch { $ex = "exclusions skipped: $($_.Exception.Message)" }
+          try { Set-MpPreference -DisableRealtimeMonitoring $true -ErrorAction Stop } catch { $err = " ($($_.Exception.Message))" }
+          try { $rtp = if ((Get-MpComputerStatus).RealTimeProtectionEnabled) { "enabled$err" } else { "disabled" } }
+          catch { $rtp = "unknown: $($_.Exception.Message)" }
+          Write-Host "Defender rtp=$rtp; $ex; configured in $($sw.ElapsedMilliseconds) ms"
 
       - uses: actions/checkout@v4
 
@@ -306,9 +324,27 @@ jobs:
     runs-on: windows-latest
     timeout-minutes: 20
     steps:
-      - name: Record job start
+      - name: Record job start & turn off Defender real-time scan
         shell: pwsh
-        run: '"JOB_START_EPOCH=$([DateTimeOffset]::UtcNow.ToUnixTimeSeconds())" >> $env:GITHUB_ENV'
+        run: |
+          "JOB_START_EPOCH=$([DateTimeOffset]::UtcNow.ToUnixTimeSeconds())" >> $env:GITHUB_ENV
+          $sw = [Diagnostics.Stopwatch]::StartNew()
+          # Registered before checkout and cache restore create them, so no existence check.
+          $paths = @(
+            $env:GITHUB_WORKSPACE, $env:RUNNER_TEMP, $env:RUNNER_TOOL_CACHE,
+            (Join-Path $env:USERPROFILE ".cache"), (Join-Path $env:USERPROFILE "go"), $env:LOCALAPPDATA,
+            "C:\msys64", "C:\Program Files\Go", "C:\Program Files\LLVM",
+            "C:\Program Files\Microsoft Visual Studio", "C:\Program Files (x86)\Windows Kits",
+            "C:\Program Files\Zan"
+          ) | Where-Object { $_ }
+          # Each cmdlet on its own: a runner whose Defender service is stopped (0x800106ba) or locks one setting still
+          # gets the other.
+          try { Add-MpPreference -ExclusionPath $paths -ErrorAction Stop; $ex = "excluded $($paths.Count) dirs" }
+          catch { $ex = "exclusions skipped: $($_.Exception.Message)" }
+          try { Set-MpPreference -DisableRealtimeMonitoring $true -ErrorAction Stop } catch { $err = " ($($_.Exception.Message))" }
+          try { $rtp = if ((Get-MpComputerStatus).RealTimeProtectionEnabled) { "enabled$err" } else { "disabled" } }
+          catch { $rtp = "unknown: $($_.Exception.Message)" }
+          Write-Host "Defender rtp=$rtp; $ex; configured in $($sw.ElapsedMilliseconds) ms"
 
       - uses: actions/checkout@v4
 
@@ -360,9 +396,27 @@ jobs:
       contents: read
       actions: write # ci-prune-caches.sh deletes superseded main CAS caches
     steps:
-      - name: Record job start
+      - name: Record job start & turn off Defender real-time scan
         shell: pwsh
-        run: '"JOB_START_EPOCH=$([DateTimeOffset]::UtcNow.ToUnixTimeSeconds())" >> $env:GITHUB_ENV'
+        run: |
+          "JOB_START_EPOCH=$([DateTimeOffset]::UtcNow.ToUnixTimeSeconds())" >> $env:GITHUB_ENV
+          $sw = [Diagnostics.Stopwatch]::StartNew()
+          # Registered before checkout and cache restore create them, so no existence check.
+          $paths = @(
+            $env:GITHUB_WORKSPACE, $env:RUNNER_TEMP, $env:RUNNER_TOOL_CACHE,
+            (Join-Path $env:USERPROFILE ".cache"), (Join-Path $env:USERPROFILE "go"), $env:LOCALAPPDATA,
+            "C:\msys64", "C:\Program Files\Go", "C:\Program Files\LLVM",
+            "C:\Program Files\Microsoft Visual Studio", "C:\Program Files (x86)\Windows Kits",
+            "C:\Program Files\Zan"
+          ) | Where-Object { $_ }
+          # Each cmdlet on its own: a runner whose Defender service is stopped (0x800106ba) or locks one setting still
+          # gets the other.
+          try { Add-MpPreference -ExclusionPath $paths -ErrorAction Stop; $ex = "excluded $($paths.Count) dirs" }
+          catch { $ex = "exclusions skipped: $($_.Exception.Message)" }
+          try { Set-MpPreference -DisableRealtimeMonitoring $true -ErrorAction Stop } catch { $err = " ($($_.Exception.Message))" }
+          try { $rtp = if ((Get-MpComputerStatus).RealTimeProtectionEnabled) { "enabled$err" } else { "disabled" } }
+          catch { $rtp = "unknown: $($_.Exception.Message)" }
+          Write-Host "Defender rtp=$rtp; $ex; configured in $($sw.ElapsedMilliseconds) ms"
 
       - name: Configure Git LF
         shell: bash
