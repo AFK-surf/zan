@@ -5585,7 +5585,7 @@ test "PR #148 R2 Astra probes: ShouldCopyTabUrl NTP parity, fade-in first-frame 
     ts.assert_shadow_clip(sigma=2.5, include_viewport=true, label="pr148-r2-short-240x320-menu")
     ts.dispose()
 
-    // 4. 16-Space and 32-Space 240pt sidebar stay under default fanout_limit=64, never clip foot buttons, and switch S0 & last Space!
+    // 4. 16-Space and 32-Space 240pt sidebar stay under default fanout_limit=64, never clip foot buttons, and switch Spaces from the dots
     for total_spaces in [16, 32] {
       let sp_calls : Array[String] = []
       let sp_store = SidebarStore::new(14810 + total_spaces, fn(m, p) { sp_calls.push(m + ":" + p) }, fn(_, _, _, _) { () })
@@ -5603,25 +5603,13 @@ test "PR #148 R2 Astra probes: ShouldCopyTabUrl NTP parity, fade-in first-frame 
       let (lx, _, lw, _) = tsp.get(view::Role::Button, label="Library").rect
       let (rx, _, _, _) = tsp.get(view::Role::Button, label="Create New").rect
       let (s0x, _, s0w, _) = tsp.get(view::Role::Button, label="Space S0").rect
-      let (mx, _, mw, _) = tsp.get(view::Role::Button, label="More Spaces").rect
-      debug_assert(s0x >= lx + lw && s0x + s0w <= rx, "\{total_spaces} Spaces: Space S0 stays inside foot strip (x=\{s0x}, w=\{s0w}, strip=\{lx + lw}..\{rx})")
-      debug_assert(mx >= lx + lw && mx + mw <= rx, "\{total_spaces} Spaces: More Spaces stays inside foot strip (x=\{mx}, w=\{mw}, strip=\{lx + lw}..\{rx})")
-      tsp.click(view::Role::Button, label="More Spaces")
-      tsp.run_for(250.0)
-      tsp.assert_shadow_clip(sigma=2.5, include_viewport=true, label="pr148-r2-more-spaces-\{total_spaces}")
-      // Click an overflowed Space (S7 is not in the bottom bar S0..S6), then scroll to the last Space (S15/S31) and click it!
-      tsp.click(view::Role::Button, label="Space S7")
-      debug_assert(sp_calls.contains("showProfileInWindow:{\"id\":\"Default\",\"spaceId\":\"s7\"}"), "\{total_spaces} Spaces: More Spaces picker switches overflow Space S7")
-      let last_idx = total_spaces - 1
-      tsp.click(view::Role::Button, label="More Spaces")
-      tsp.run_for(250.0)
-      let (mx_c, my_c, mw_c, mh_c) = tsp.get(view::Role::Region, label="Sidebar Context Menu").rect
-      for _ in 0..<20 {
-        tsp.wheel(mx_c + mw_c / 2.0, my_c + mh_c / 2.0, 240.0)
-        tsp.draw()
-      }
-      tsp.click(view::Role::Button, label="Space S\{last_idx}")
-      debug_assert(sp_calls.contains("showProfileInWindow:{\"id\":\"Default\",\"spaceId\":\"s\{last_idx}\"}"), "\{total_spaces} Spaces: scrolling More Spaces picker reaches & switches last Space S\{last_idx}")
+      // (five dots and no More Spaces: the smallest at the end says more lie beyond; the last one shown moves the
+      // window on)
+      debug_assert(tsp.query(view::Role::Button, label="More Spaces") is None, "\{total_spaces} Spaces: no More Spaces button")
+      let (s4x, _, s4w, _) = tsp.get(view::Role::Button, label="Space S4").rect
+      debug_assert(s4x >= lx + lw && s4x + s4w <= rx && tsp.query(view::Role::Button, label="Space S5") is None, "\{total_spaces} Spaces: Space S0..S4 inside the foot strip")
+      tsp.click(view::Role::Button, label="Space S4")
+      debug_assert(sp_calls.contains("showProfileInWindow:{\"id\":\"Default\",\"spaceId\":\"s4\"}"), "\{total_spaces} Spaces: the last dot shown switches to Space S4")
       tsp.dispose()
     }
 

@@ -127,33 +127,6 @@ fn rail_tab_of(model : ShellModel, id : String) -> ShellTabItem {
   }
 }
 
-///| The Spaces the foot shows: at most five, the active one always among them.
-fn rail_spaces(model : ShellModel) -> Array[ShellSpaceItem] {
-  let all = model.spaces()
-  if all.length() <= 5 {
-    return all
-  }
-  let active = model.active_space_id()
-  let out : Array[ShellSpaceItem] = []
-  for i in 0..<5 {
-    out.push(all[i])
-  }
-  let mut shown = false
-  for s in out {
-    if s.id == active {
-      shown = true
-    }
-  }
-  if !shown {
-    for s in all {
-      if s.id == active {
-        out[4] = s
-      }
-    }
-  }
-  out
-}
-
 ///| One site tile of the rail: the 16pt icon (a spinner while it loads) centred on a 40 × 36 face. `rest` is its wash at
 ///| rest (an Essential's), the selected card while `active`, `hover` washed in over either. In a Split View's card
 ///| (`paired`) the card is the selected one: the tile in focus takes the focused pane's wash instead, with no lift, and
@@ -509,44 +482,9 @@ pub fn build_icon_rail(
     let _ = rb.box(fn(foot : view::View) -> Unit {
       let _ = foot.rigid().lines_up(view::Live::Is(Some(view::Along::Middle))).padding(view::Live::Is((SP_0, SP_4, SP_0, SP_0)))
       let _ = shell_frame_icon_btn(foot, model, "New Tab", ICON_PLUS, fn() { emit(ShellIntent::NewTab) })
-      foot.each(
-        fn() { rail_spaces(model) },
-        fn(sp : ShellSpaceItem) -> String { sp.id },
-        fn(slot : view::View, sp : signals::Signal[ShellSpaceItem]) -> Unit {
-          let id = sp.untracked().id
-          let _ = headless::button(
-            slot,
-            fn() { "Space " + sp.get().name },
-            fn(_e) -> Unit { emit(ShellIntent::SelectSpace(sp.untracked().id)) },
-            fn(b : view::View, btn : headless::Button) -> Unit {
-              let hover_t = shell_fade_asym(b, fn() { btn.hovered() || btn.pressed() })
-              let act_t = shell_fade(b, fn() { model.active_space_id() == id }, duration_ms=200.0)
-              let _ = b
-              .width(view::Live::Is(Some(SP_32)))
-              .height(view::Live::Is(Some(SP_24)))
-              .radius(view::Live::Is(SP_6))
-              .center()
-              .ground(view::Live::By(fn() { lg::alpha(shell_wash(model.dark()), hover_t()) }))
-              shell_press(b, fn() { btn.pressed() })
-              shell_focus_ring(b, fn() { btn.focus_shown() }, SP_6)
-              let _ = b.box(fn(dot : view::View) -> Unit {
-                let _ = dot
-                .width(view::Live::Is(Some(SP_8)))
-                .height(view::Live::Is(Some(SP_8)))
-                .radius(view::Live::Is(SP_4))
-                .points(view::Live::Is(false))
-                .ground(view::Live::By(fn() {
-                  let a = act_t()
-                  let h = hover_t()
-                  // (the active Space plainly lit, as its name is not shown: 0.82 against the others' 0.28)
-                  lg::alpha(if model.dark() { 0xFFFFFFFFL } else { 0x000000FFL }, 0.28 + 0.54 * a + 0.14 * h * (1.0 - a))
-                }))
-              })
-            },
-          )
-        },
-        at_once=true,
-      )
+      // (at most five Spaces as dots, a column of 32 x SPACE_DOT_RAIL_PITCH buttons; no tips, as the rail has none:
+      // the page is beside it, where the sidebar draws nothing)
+      space_dots(foot, model, emit, pitch=fn() { SPACE_DOT_RAIL_PITCH }, cross=SP_32, vertical=true)
     })
   })
 }

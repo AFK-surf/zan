@@ -1,0 +1,62 @@
+test "space dots: the window keeps the active Space in it, in the middle where the ends allow" {
+  debug_assert(space_dots_start(1, 0, 5) == 0 && space_dots_start(3, 2, 5) == 0 && space_dots_start(5, 4, 5) == 0, "all shown")
+  let want = [0, 0, 0, 1, 2, 3, 3, 3]
+  for a in 0..<8 {
+    debug_assert(space_dots_start(8, a, 5) == want[a], "8 Spaces, Space \{a} active: first \{want[a]}")
+  }
+  for n in [1, 3, 5, 8, 16] {
+    for a in 0..<n {
+      let vis = if n < 5 { n } else { 5 }
+      let s = space_dots_start(n, a, vis)
+      debug_assert(s >= 0 && s + vis <= n && a >= s && a < s + vis, "\{n} Spaces, Space \{a} active: inside the window")
+    }
+  }
+  debug_assert(space_dots_start(16, -1, 5) == 0, "none active: from the first")
+}
+
+test "space dots: the active one the biggest, smaller away from it, the ends with more beyond them the smallest" {
+  for n in [1, 3, 5, 8, 16] {
+    for a in [0, n / 2, n - 1] {
+      let vis = if n < 5 { n } else { 5 }
+      let s = space_dots_start(n, a, vis)
+      let before = if s > 0 { 1.0 } else { 0.0 }
+      let after = if s + vis < n { 1.0 } else { 0.0 }
+      let size = fn(i : Int) -> Double { space_dot_size((i - s).to_double(), (i - a).to_double(), vis, before, after) }
+      debug_assert(size(a) == 8.0 && space_dot_ink(0.0) == 0.85, "\{n}/\{a}: the active dot 8pt, 0.85 ink")
+      for i in s..<(s + vis) {
+        if i != a {
+          let nearer = if i < a { i + 1 } else { i - 1 }
+          debug_assert(size(i) < size(nearer) && size(i) >= SPACE_DOT_EDGE, "\{n}/\{a}: Space \{i} smaller than Space \{nearer}")
+          debug_assert(space_dot_ink((i - a).to_double()) < space_dot_ink((nearer - a).to_double()) || space_dot_ink((i - a).to_double()) == 0.24, "\{n}/\{a}: Space \{i} softer")
+        }
+      }
+      if before > 0.0 && a != s {
+        debug_assert(size(s) == SPACE_DOT_EDGE, "\{n}/\{a}: more before: the first the smallest")
+      }
+      if after > 0.0 && a != s + vis - 1 {
+        debug_assert(size(s + vis - 1) == SPACE_DOT_EDGE, "\{n}/\{a}: more after: the last the smallest")
+      }
+    }
+  }
+}
+
+test "space dots: sizes and presence change smoothly as the window slides and the active one moves" {
+  // (8 Spaces, Space 2 -> 3 active: the window 0 -> 1, sampled at 1/64 steps of the way)
+  let n = 8
+  for i in 0..<n {
+    let mut last = -1.0
+    for k in 0..=64 {
+      let f = k.to_double() / 64.0
+      let w = f
+      let p = i.to_double() - w
+      let d = i.to_double() - (2.0 + f)
+      let v = space_dot_size(p, d, 5, if w < 1.0 { w } else { 1.0 }, n.to_double() - 5.0 - w)
+      if last >= 0.0 {
+        debug_assert((v - last).abs() <= 0.5, "Space \{i}: no jump at \{f} (\{last} -> \{v})")
+      }
+      last = v
+    }
+  }
+  debug_assert(space_dot_presence(-1.0, 5) == 0.0 && space_dot_presence(5.0, 5) == 0.0, "gone one slot past either end")
+  debug_assert(space_dot_presence(0.0, 5) == 1.0 && space_dot_presence(4.0, 5) == 1.0, "whole inside")
+}

@@ -1,4 +1,4 @@
-// The sidebar's own menus (the foot's Library and Create New, the More Spaces picker, the app menu): a snapshot from
+// The sidebar's own menus (the foot's Library and Create New, the app menu): a snapshot from
 // the host for the same Profile and Space (focus, a title, a favicon, a heartbeat) leaves them open, a Profile or Space
 // switch closes them; the foot's menus end just above their button, however tall they are and however the window
 // is resized, and Escape gives the focus back to it.
@@ -29,7 +29,7 @@ fn fm_snapshot(space~ : String = "s0", profile~ : String = "Default", title~ : S
 }
 
 fn fm_open(t : ui::Tester, store : SidebarStore, kind : String) -> Unit {
-  let button = if kind == "library" { "Library" } else if kind == "create" { "Create New" } else if kind == "app" { "Zan Menu" } else { "More Spaces" }
+  let button = if kind == "library" { "Library" } else if kind == "create" { "Create New" } else { "Zan Menu" }
   t.click(view::Role::Button, label=button)
   t.draw()
   t.run_for(200.0)
@@ -40,9 +40,9 @@ fn fm_first_row(kind : String) -> (view::Role, String) {
   if kind == "library" { (view::Role::Button, "Search Tabs") } else if kind == "create" { (view::Role::Button, "New Tab") } else if kind == "app" { (view::Role::MenuItem, "Reopen Closed Tab") } else { (view::Role::Button, "Space S1") }
 }
 
-test "foot menus: host snapshots for the same Profile and Space keep Library, Create New, More Spaces and the app menu open" {
+test "foot menus: host snapshots for the same Profile and Space keep Library, Create New and the app menu open" {
   with_zan_test_globals(fn() {
-    for kind in ["library", "create", "spaces", "app"] {
+    for kind in ["library", "create", "app"] {
       let calls : Array[String] = []
       let store = SidebarStore::new(5401, fn(m : String, p : String) { if m != "setFrameColor" { calls.push(m + ":" + p) } }, fn(_, _, _, _) { () })
       let t = ui::Tester::tree(fn(root : view::View) -> Unit { build_sidebar_view(root, store) }, w=240.0, h=720.0, platform=3, keys=3, theme=lg::ui_theme)
@@ -79,7 +79,7 @@ test "foot menus: host snapshots for the same Profile and Space keep Library, Cr
 }
 
 fn fm_button(kind : String) -> String {
-  if kind == "library" { "Library" } else if kind == "create" { "Create New" } else { "More Spaces" }
+  if kind == "library" { "Library" } else { "Create New" }
 }
 
 /// The open menu's card and the top of the button it hangs from.
@@ -89,9 +89,9 @@ fn fm_gap(t : ui::Tester, kind : String) -> (Double, Double, Double) {
   (cy, cy + ch, by)
 }
 
-test "foot menus: Library, Create New and More Spaces end 6pt above their button, empty archive or not, through resizes" {
+test "foot menus: Library and Create New end 6pt above their button, empty archive or not, through resizes" {
   with_zan_test_globals(fn() {
-    for kind in ["library", "create", "spaces"] {
+    for kind in ["library", "create"] {
       for archived in [0, 3] {
         let store = SidebarStore::new(5402, fn(_, _) { () }, fn(_, _, _, _) { () })
         let t = ui::Tester::tree(fn(root : view::View) -> Unit { build_sidebar_view(root, store) }, w=240.0, h=720.0, theme=lg::ui_theme, fanout_limit=64)
@@ -223,7 +223,7 @@ test "foot menus: a shortcut in the Space color reads 4.5:1 on its row at rest a
 
 test "foot menus: another tab shown closes them, as a Space or Profile switch does" {
   with_zan_test_globals(fn() {
-    for kind in ["library", "create", "spaces"] {
+    for kind in ["library", "create"] {
       let store = SidebarStore::new(5405, fn(_, _) { () }, fn(_, _, _, _) { () })
       let t = ui::Tester::tree(fn(root : view::View) -> Unit { build_sidebar_view(root, store) }, w=240.0, h=720.0, theme=lg::ui_theme)
       store.apply_snapshot(fm_snapshot())
