@@ -1,0 +1,208 @@
+// The Space theme editor end to end on the mock host: the theme the host keeps (`zan_space_theme_policy.h`) read from a
+// snapshot, drawn on the frame and its `setFrameColor`, previewed live, opened from the sidebar, the Command Bar and
+// Settings, and kept through `updateSpaceTheme`.
+
+import "lg"
+import "proto"
+import "shell_ui"
+import "ui"
+import "view"
+
+let ste_theme_json : String = "{\"points\":[{\"x\":0.6,\"y\":0.3,\"color\":\"#3a6fd8\"},{\"x\":0.92,\"y\":0.22,\"color\":\"#E58FC0\"}],\"mode\":\"dark\",\"grain\":0.4,\"intensity\":0.8}"
+
+fn ste_snapshot(theme~ : String = "", overlay~ : String = "", otr~ : Bool = false) -> String {
+  let t = if theme == "" { "" } else { ",\"theme\":" + theme }
+  let ov = if overlay == "" { "" } else { ",\"overlay\":" + overlay }
+  "{\"windowId\":\"w1\",\"isOffTheRecord\":\{otr},\"activeProfileId\":\"Default\",\"activeSpaceId\":\"spB\",\"activeTabId\":1,\"spaces\":[{\"id\":\"spA\",\"name\":\"Home\",\"profileId\":\"Default\"},{\"id\":\"spB\",\"name\":\"Work\",\"profileId\":\"Default\"" + t + "}],\"tabs\":[{\"id\":1,\"title\":\"Alpha\",\"url\":\"https://example.com/\",\"spaceId\":\"spB\"}]" + ov + "}"
+}
+
+fn ste_space(snap : SidebarSnapshot, id : String) -> SpaceItem {
+  for sp in snap.spaces {
+    if sp.id == id { return sp }
+  }
+  panic("no Space " + id)
+}
+
+test "space theme: a snapshot's kept theme is read as the host keeps it, and a bad one never breaks the snapshot" {
+  with_zan_test_globals(fn() {
+    let snap = parse_snapshot_json(ste_snapshot(theme=ste_theme_json))
+    let t = ste_space(snap, "spB").theme
+    debug_assert(t.points.length() == 2, "two points")
+    debug_assert(t.points[0].rgba == 0x3A6FD8FFL && t.points[1].rgba == 0xE58FC0FFL, "colors kept exactly, either case")
+    debug_assert((t.points[0].x - 0.6).abs() < 0.0005 && (t.points[1].y - 0.22).abs() < 0.0005, "places kept")
+    debug_assert(t.mode.same(proto::SpaceThemeMode::Dark) && (t.grain - 0.4).abs() < 0.0005 && (t.intensity - 0.8).abs() < 0.0005, "settings kept")
+    debug_assert(ste_space(snap, "spA").theme.is_unset(), "a Space without one stays unset")
+    // A color it cannot read leaves that point out; more than three are cut; a theme that is no object is unset;
+    // and the rest of the snapshot is read either way.
+    let bad = "{\"points\":[{\"x\":0.1,\"y\":0.1,\"color\":\"red\"},{\"x\":0.2,\"y\":0.2,\"color\":\"#010203\"},{\"x\":0.3,\"y\":0.3,\"color\":\"#040506\"},{\"x\":0.4,\"y\":0.4,\"color\":\"#070809\"},{\"x\":0.5,\"y\":0.5,\"color\":\"#0A0B0C\"}],\"mode\":\"sepia\",\"grain\":7}"
+    let b = ste_space(parse_snapshot_json(ste_snapshot(theme=bad)), "spB").theme
+    debug_assert(b.points.length() == 3 && b.points[0].rgba == 0x010203FFL, "unreadable color dropped, three at most")
+    debug_assert(b.mode.same(proto::SpaceThemeMode::Auto) && b.grain == 1.0, "unknown mode is auto, grain held to 0..1")
+    let odd = parse_snapshot_json(ste_snapshot(theme="\"#123456\""))
+    debug_assert(ste_space(odd, "spB").theme.is_unset() && odd.active_tab_id == 1, "a string theme is unset, the snapshot whole")
+  })
+}
+
+test "space theme: updateSpaceTheme's payload is what the snapshot reads back" {
+  with_zan_test_globals(fn() {
+    let t = ste_space(parse_snapshot_json(ste_snapshot(theme=ste_theme_json)), "spB").theme
+    let payload = json_obj_space_theme("spB", t)
+    debug_assert(payload.starts_with("{\"id\":\"spB\",\"theme\":{\"points\":[{\"x\":0.6,\"y\":0.3,\"color\":\"#3A6FD8\"}"), "payload: " + payload)
+    let head = "{\"id\":\"spB\",\"theme\":"
+    let theme_json = payload.slice(head.length(), payload.length() - 1)
+    let back = ste_space(parse_snapshot_json(ste_snapshot(theme=theme_json)), "spB").theme
+    debug_assert(back.same(t), "round trip: " + theme_json)
+  })
+}
+
+test "space theme: the frame and setFrameColor follow the kept theme, and a live preview at once" {
+  with_zan_test_globals(fn() {
+    let frames : Array[String] = []
+    let store = SidebarStore::new(7301, fn(m, p) { if m == "setFrameColor" { frames.push(p) } }, fn(_, _, _, _) { () })
+    let t = ui::Tester::tree(fn(root) { build_sidebar_view(root, store) }, w=260.0, h=720.0, theme=lg::ui_theme)
+    lg::set_dark(Some(false))
+    store.apply_snapshot(parse_snapshot_json(ste_snapshot()))
+    t.run_for(300.0)
+    let before = frames[frames.length() - 1]
+    store.apply_snapshot(parse_snapshot_json(ste_snapshot(theme=ste_theme_json.replace("\"dark\"", "\"auto\""))))
+    t.run_for(300.0)
+    let kept = frames[frames.length() - 1]
+    let want = shell_ui::shell_theme_tint(0x3A6FD8FFL, false, 0.8)
+    let rgb = "{\"r\":\{(want >> 24) & 0xFFL},\"g\":\{(want >> 16) & 0xFFL},\"b\":\{(want >> 8) & 0xFFL}}"
+    debug_assert(kept != before && kept == rgb, "frame color follows the kept theme: \{kept}, wanted \{rgb}")
+    // A preview (the editor's drag) paints at once, with no ease.
+    let live = proto::SpaceTheme::{ ..proto::space_theme_unset(), points: [proto::space_theme_point_at(0.33, 0.5)], intensity: 0.8 }
+    shell_ui::space_theme_preview.set(Some(shell_ui::SpaceThemePreview::{ owner: -1, space_id: "spB", theme: live }))
+    t.frames(1, ms=16.0)
+    let w2 = shell_ui::shell_theme_tint(live.points[0].rgba, false, 0.8)
+    debug_assert(frames[frames.length() - 1] == "{\"r\":\{(w2 >> 24) & 0xFFL},\"g\":\{(w2 >> 16) & 0xFFL},\"b\":\{(w2 >> 8) & 0xFFL}}", "preview paints the frame at once")
+    shell_ui::space_theme_preview.set(None)
+    t.dispose()
+  })
+}
+
+test "space theme: Edit Theme… in the Spaces menu, the Command Bar and Settings open the editor; none in a private window" {
+  with_zan_test_globals(fn() {
+    for otr in [false, true] {
+      let calls : Array[String] = []
+      let store = SidebarStore::new(7302, fn(m, p) { if m != "setFrameColor" { calls.push(m + ":" + p) } }, fn(_, _, _, _) { () })
+      let t = ui::Tester::tree(fn(root) { build_sidebar_view(root, store) }, w=240.0, h=720.0, platform=3, keys=3, theme=lg::ui_theme)
+      store.apply_snapshot(parse_snapshot_json(ste_snapshot(otr~)))
+      t.draw()
+      store.select_context_menu("spaces", "")
+      t.run_for(200.0)
+      let row = t.query(view::Role::Button, label="Edit Theme…")
+      if otr {
+        debug_assert(row is None, "no theme in a private window")
+      } else {
+        calls.clear()
+        t.click(view::Role::Button, label="Edit Theme…")
+        t.run_for(200.0)
+        debug_assert(calls == ["openCommandOverlay:{\"intent\":\"spaceTheme\",\"scope\":\"all\"}"], "Edit Theme…: \{calls.join(" | ")}")
+        debug_assert(store.context_menu_kind.get() == "", "the menu closes")
+      }
+      t.dispose()
+    }
+    let calls : Array[String] = []
+    let store = SidebarStore::new(7303, fn(m, p) { calls.push(m + ":" + p) }, fn(_, _, _, _) { () })
+    store.apply_snapshot(parse_snapshot_json(ste_snapshot()))
+    let mut listed = false
+    for a in ov_builtin_actions(store) {
+      if a.0 == "space_theme" && a.1 == "Edit Space Theme…" { listed = true }
+    }
+    debug_assert(listed, "the Command Bar lists Edit Space Theme…")
+    ov_execute_action_id(store, "space_theme")
+    debug_assert(calls == ["openCommandOverlay:{\"intent\":\"spaceTheme\",\"scope\":\"all\"}"], "Command Bar: \{calls.join(" | ")}")
+    // Settings: on the Space in use only.
+    let set_calls : Array[String] = []
+    let settings = SidebarStore::new(7305, fn(m, p) { set_calls.push(m + ":" + p) }, fn(_, _, _, _) { () })
+    let st = ui::Tester::tree(fn(root) { build_overlay_view(root, settings) }, w=1200.0, h=800.0, theme=lg::ui_theme)
+    st.draw()
+    settings.apply_snapshot(parse_snapshot_json(ste_snapshot(overlay="{\"open\":true,\"seq\":1,\"intent\":\"settings\",\"scope\":\"all\"}")))
+    st.run_for(400.0)
+    st.act(view::Role::TextField, view::Action::SetText("Spaces"), label="Filter Settings")
+    st.run_for(300.0)
+    debug_assert(st.query(view::Role::Button, label="Edit Theme of Space Home") is None, "not on another Space")
+    set_calls.clear()
+    st.click(view::Role::Button, label="Edit Theme of Space Work")
+    st.run_for(100.0)
+    debug_assert(set_calls.contains("openCommandOverlay:{\"intent\":\"spaceTheme\",\"scope\":\"all\"}"), "Settings: \{set_calls.join(" | ")}")
+    st.dispose()
+  })
+}
+
+test "space theme: the overlay's editor keeps each change through updateSpaceTheme, beside the sidebar, and closes with Escape" {
+  with_zan_test_globals(fn() {
+    for dark in [false, true] {
+      lg::set_dark(Some(dark))
+      let calls : Array[String] = []
+      let store = SidebarStore::new(7304, fn(m, p) { calls.push(m + ":" + p) }, fn(_, _, _, _) { () })
+      let t = ui::Tester::tree(fn(root) { build_overlay_view(root, store) }, w=1200.0, h=800.0, theme=lg::ui_theme)
+      t.draw()
+      let overlay = "{\"open\":true,\"seq\":1,\"intent\":\"spaceTheme\",\"scope\":\"all\",\"anchor\":{\"x\":10,\"y\":60,\"w\":220,\"h\":36}}"
+      store.apply_snapshot(parse_snapshot_json(ste_snapshot(theme=ste_theme_json, overlay~)))
+      t.run_for(400.0)
+      let panel = t.get(view::Role::Dialog, label="Space Theme")
+      debug_assert(panel.rect.0 == 242.0 && panel.rect.1 == 60.0, "beside the sidebar's capsule: \{panel.rect.0},\{panel.rect.1}")
+      debug_assert(t.get(view::Role::Radio, label="Dark Appearance", selected=true).rect.2 == 32.0, "opens on the kept theme")
+      debug_assert(t.contrast_faults().length() == 0, "contrast: " + t.contrast_faults().join(" | "))
+      calls.clear()
+      t.click(view::Role::Radio, label="Light Appearance")
+      t.run_for(100.0)
+      debug_assert(calls.length() == 1 && calls[0].starts_with("updateSpaceTheme:{\"id\":\"spB\",\"theme\":{\"points\":[") && calls[0].contains("\"mode\":\"light\""), "kept: \{calls.join(" | ")}")
+      calls.clear()
+      t.key(ui::key_escape)
+      t.run_for(200.0)
+      debug_assert(calls.contains("overlayClose:{}"), "Escape closes the overlay: \{calls.join(" | ")}")
+      // The host closes it: the preview of a change it has not sent back yet goes with the panel.
+      store.apply_snapshot(parse_snapshot_json(ste_snapshot(theme=ste_theme_json, overlay="{\"open\":false,\"seq\":1,\"intent\":\"spaceTheme\"}")))
+      t.run_for(300.0)
+      debug_assert(shell_ui::space_theme_preview.get() is None, "no preview outlives the panel")
+      debug_assert(t.query(view::Role::Dialog, label="Space Theme") is None, "closed")
+      t.dispose()
+    }
+  })
+}
+
+test "space theme: a Space forced dark paints the host frame dark under a light system, and a private window takes no preview" {
+  with_zan_test_globals(fn() {
+    lg::set_dark(Some(false))
+    let tint_json = fn(c : Int64) -> String { "{\"r\":\{(c >> 24) & 0xFFL},\"g\":\{(c >> 16) & 0xFFL},\"b\":\{(c >> 8) & 0xFFL}}" }
+    for otr in [false, true] {
+      let frames : Array[String] = []
+      let store = SidebarStore::new(7310, fn(m, p) { if m == "setFrameColor" { frames.push(p) } }, fn(_, _, _, _) { () })
+      let t = ui::Tester::tree(fn(root) { build_sidebar_view(root, store) }, w=260.0, h=720.0, theme=lg::ui_theme)
+      store.apply_snapshot(parse_snapshot_json(ste_snapshot(theme=ste_theme_json, otr~)))
+      t.run_for(300.0)
+      // The kept theme is forced dark: the frame takes the dark tint though the system is light.
+      let kept = frames[frames.length() - 1]
+      debug_assert(kept == tint_json(shell_ui::shell_theme_tint(0x3A6FD8FFL, true, 0.8)), "forced dark frame: \{kept}")
+      // Another window's editor previews this Space: a regular window follows it, a private one keeps its own.
+      let live = proto::SpaceTheme::{ ..proto::space_theme_unset(), points: [proto::space_theme_point_at(0.33, 0.5)], intensity: 0.8 }
+      shell_ui::space_theme_preview.set(Some(shell_ui::SpaceThemePreview::{ owner: -1, space_id: "spB", theme: live }))
+      t.frames(1, ms=16.0)
+      let now = frames[frames.length() - 1]
+      let previewed = tint_json(shell_ui::shell_theme_tint(live.points[0].rgba, false, 0.8))
+      if otr {
+        debug_assert(now == kept, "private window ignores the preview: \{now}")
+      } else {
+        debug_assert(now == previewed, "regular window follows the preview (auto: the light system): \{now}")
+      }
+      shell_ui::space_theme_preview.set(None)
+      t.dispose()
+    }
+  })
+}
+
+test "space theme: a private window's Command Bar offers no Space theme, and the action only closes there" {
+  with_zan_test_globals(fn() {
+    let calls : Array[String] = []
+    let store = SidebarStore::new(7311, fn(m, p) { calls.push(m + ":" + p) }, fn(_, _, _, _) { () })
+    store.apply_snapshot(parse_snapshot_json(ste_snapshot(otr=true)))
+    for a in ov_builtin_actions(store) {
+      debug_assert(a.0 != "space_theme", "no Edit Space Theme… in a private window")
+    }
+    ov_execute_action_id(store, "space_theme")
+    debug_assert(calls == ["overlayClose:{}"], "only closes: \{calls.join(" | ")}")
+  })
+}

@@ -66,6 +66,29 @@ pub fn zan_space_accent_at(idx : Int) -> Int64 {
   }
 }
 
+///| A Space's one color: its kept theme's first, else the preset its place in the list gives.
+pub fn zan_space_accent_of(sp : SpaceItem, idx : Int) -> Int64 {
+  if sp.theme.is_unset() { zan_space_accent_at(idx) } else { sp.theme.points[0].rgba }
+}
+
+///| The theme the editor starts from for the Space `sid`: its kept one, else the preset its place in the list gives.
+pub fn zan_space_theme_of(store : SidebarStore, sid : String) -> proto::SpaceTheme {
+  for idx, id in store.space_ids.get() {
+    if id == sid {
+      let sp = store.space_signal(id).get()
+      return if sp.theme.is_unset() { zan_space_preset_at(idx).1 } else { sp.theme }
+    }
+  }
+  zan_space_preset_at(0).1
+}
+
+///| Opens the theme editor on the window's Space (the host's overlay, intent `spaceTheme`).
+pub fn zan_open_space_theme(store : SidebarStore) -> Unit {
+  if !store.is_off_the_record.untracked() {
+    (store.invoke)("openCommandOverlay", json_obj_overlay("spaceTheme", "all"))
+  }
+}
+
 pub fn zan_space_preset_at(idx : Int) -> (Int64, proto::SpaceTheme) {
   if zan_space_presets_cache.v.length() == 0 {
     zan_space_presets_cache.v = proto::space_theme_presets()
@@ -193,13 +216,13 @@ pub fn zan_store_to_shell_model(
     let mut idx = 0
     for sid in store.space_ids.get() {
       let sp = store.space_signal(sid).get()
-      let (accent, theme) = zan_space_preset_at(idx)
+      let (_, theme) = zan_space_preset_at(idx)
       out.push(shell_ui::ShellSpaceItem::{
         id: sp.id,
         name: sp.name,
-        accent_rgba: accent,
-        // An empty set of points marks the automatic Paper appearance.
-        theme: if idx == 0 { proto::SpaceTheme::{ ..theme, points: [] } } else { theme },
+        accent_rgba: zan_space_accent_of(sp, idx),
+        // A theme a person kept wins; else an empty set of points marks the automatic Paper appearance.
+        theme: if !sp.theme.is_unset() { sp.theme } else if idx == 0 { proto::SpaceTheme::{ ..theme, points: [] } } else { theme },
       })
       idx = idx + 1
     }
@@ -1612,6 +1635,13 @@ fn build_sidebar_context_menu(
       })
       sidebar_enter_menu(sm, root, store, menu_opener.v is Some((_, true)), fn() { focus_space(0) })
     })
+    body.show(fn() { store.context_menu_kind.get() == "spaces" && !store.is_off_the_record.get() }, at_once=true, fn(tm : view::View) -> Unit {
+      sidebar_ctx_divider(tm)
+      sidebar_ctx_row(tm, fn() { "Edit Theme…" }, fn() { "palette" }, fn() {
+        store.close_context_menu()
+        zan_open_space_theme(store)
+      })
+    })
 
   }))
 }
@@ -1923,17 +1953,22 @@ pub fn build_sidebar_view(root : view::View, store : SidebarStore) -> Unit {
     store.url_field,
     fn() { proto::OmniSuggestState::empty() },
   )
+  // A private window takes no live Space theme preview (it keeps no themes of its own).
+  root.reacts(fn() { store.is_off_the_record.get() }, fn(otr) { shell_ui::space_theme_preview_off.set(otr) }, at_start=true)
+  // The active Space's appearance (Light / Dark forced by its theme, Auto: the app's) for this surface and the host
+  // frame, as the embedded sidebar draws it.
+  let spaced = shell_ui::shell_model_with_space_mode(model)
   // Scope Invar's broadcast dark_ctx to this sidebar surface so all nested
   // slots (Extensions tray, Archive drawer, inline creators, context menu)
   // inherit this surface's effective theme without mutating global lg::set_dark().
-  lg::provide_dark_by(root, fn() { Some((model.dark)()) })
+  lg::provide_dark_by(root, fn() { Some((spaced.dark)()) })
   // Sync Space frame color (stop 0, packed 0xRRGGBBAA) to Chromium host frame
   // surfaces so MultiContentsBackgroundView, sidebar resize seam, and Windows
   // titlebar match the active Space ground with zero default-blue seams.
   let last_frame_color : signals::Ref[Int64] = signals::ref_new(-1L)
   root.reacts(
     fn() -> Int64 {
-      let stops = shell_ui::shell_space_frame_stops(model)
+      let stops = shell_ui::shell_space_frame_stops(spaced)
       if stops.length() > 0 { stops[0] } else { 0xEDEDEFFFL }
     },
     fn(rgba : Int64) -> Unit {

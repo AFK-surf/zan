@@ -39,19 +39,39 @@ let ST_GRAIN_MAX_ALPHA : Double = 0.5
 // Live preview (what the frame paints while the editor changes a theme)
 // ============================================================================
 
-fn st_preview_same(a : Option[(String, proto::SpaceTheme)], b : Option[(String, proto::SpaceTheme)]) -> Bool {
+///| A theme being edited live: by which editor (`owner`, one per editor built), on which Space.
+pub struct SpaceThemePreview {
+  pub owner : Int
+  pub space_id : String
+  pub theme : proto::SpaceTheme
+}
+
+fn st_preview_same(a : Option[SpaceThemePreview], b : Option[SpaceThemePreview]) -> Bool {
   match (a, b) {
     (None, None) => true
-    (Some((sa, ta)), Some((sb, tb))) => sa == sb && ta.same(tb)
+    (Some(pa), Some(pb)) => pa.owner == pb.owner && pa.space_id == pb.space_id && pa.theme.same(pb.theme)
     _ => false
   }
 }
 
-///| The theme being edited (Space id, theme) before the app has it back; the frame paints it for that Space.
-pub let space_theme_preview : signals::Signal[Option[(String, proto::SpaceTheme)]] = signals::signal_by(
+///| The theme being edited before the app has it back: every frame showing that Space paints it. Only the editor
+///| that wrote it (its `owner`) changes or drops it, so another window's editor never cuts into a drag.
+pub let space_theme_preview : signals::Signal[Option[SpaceThemePreview]] = signals::signal_by(
   None,
   same=st_preview_same,
 )
+
+///| Set in a window that must take no live preview (a private window): its frame keeps the kept theme.
+pub let space_theme_preview_off : ui::WindowSlot[Bool] = ui::WindowSlot::new(fn() { false }, same=fn(a, b) { a == b })
+
+///| The live theme of Space `sid` in this window, if it is being edited.
+fn st_live(sid : String) -> Option[proto::SpaceTheme] {
+  if space_theme_preview_off.get() { return None }
+  match space_theme_preview.get() {
+    Some(p) if p.space_id == sid && !p.theme.is_unset() => Some(p.theme)
+    _ => None
+  }
+}
 
 fn st_draft_same(a : Option[proto::SpaceTheme], b : Option[proto::SpaceTheme]) -> Bool {
   match (a, b) {
@@ -74,17 +94,29 @@ fn st_theme_of_item(it : ShellSpaceItem) -> proto::SpaceTheme {
   }
 }
 
-///| Paper without explicit theme points uses the default sidebar material.
+fn st_paper_rgba() -> Int64 {
+  let (x, y) = proto::paper_theme_spot
+  proto::space_theme_point_at(x, y).rgba
+}
+
+///| Whether a theme is the Paper preset as kept (its one Paper color, no grain of its own): drawn with the default
+///| sidebar material, so picking Paper again, or keeping it, never swaps the material for a flat tint.
+pub fn space_theme_is_paper(t : proto::SpaceTheme) -> Bool {
+  t.points.length() == 1 && t.points[0].rgba == st_paper_rgba() && t.grain <= 0.0
+}
+
+///| Whether a Space is drawn with the default sidebar material: an accent-only Space of the Paper color, or one
+///| whose kept theme is the Paper preset.
+pub fn space_item_uses_paper(it : ShellSpaceItem) -> Bool {
+  if it.theme.is_unset() { it.accent_rgba == st_paper_rgba() } else { space_theme_is_paper(it.theme) }
+}
+
 fn shell_space_uses_sidebar_paper(model : ShellModel) -> Bool {
   let sid = model.active_space_id()
-  if space_theme_preview.get() is Some((psid, t)) && psid == sid && !t.is_unset() {
-    return false
-  }
-  if space_theme_draft.get() is Some(t) && !t.is_unset() { return false }
-  let (x, y) = proto::paper_theme_spot
-  let paper = proto::space_theme_point_at(x, y).rgba
+  if st_live(sid) is Some(t) { return space_theme_is_paper(t) }
+  if space_theme_draft.get() is Some(t) && !t.is_unset() { return space_theme_is_paper(t) }
   for item in model.spaces() {
-    if item.id == sid { return item.theme.is_unset() && item.accent_rgba == paper }
+    if item.id == sid { return space_item_uses_paper(item) }
   }
   false
 }
@@ -93,29 +125,21 @@ fn shell_space_uses_sidebar_paper(model : ShellModel) -> Bool {
 ///| Space: one point of its accent).
 pub fn shell_space_theme(model : ShellModel) -> proto::SpaceTheme {
   let sid = model.active_space_id()
-  match space_theme_preview.get() {
-    Some((psid, t)) if psid == sid && !t.is_unset() => return t
-    _ => ()
-  }
+  if st_live(sid) is Some(t) { return t }
   match space_theme_draft.get() {
     Some(t) if !t.is_unset() => return t
     _ => ()
   }
-  let list = model.spaces()
-  let mut i = 0
-  while i < list.length() {
-    if list[i].id == sid {
-      return st_theme_of_item(list[i])
-    }
-    i += 1
+  for item in model.spaces() {
+    if item.id == sid { return st_theme_of_item(item) }
   }
   st_theme_of_item(ShellSpaceItem::{ id: "", name: "", accent_rgba: 0x007AFFFFL, theme: proto::space_theme_unset() })
 }
 
-///| Whether a theme is being edited live (a drag, arrow keys, a slider): a frame color change then is direct
-///| manipulation and must not be eased (a Space-switch tint crossfade should snap while this holds).
-pub fn shell_space_theme_editing() -> Bool {
-  space_theme_preview.get().is_some()
+///| Whether the active Space's theme is being edited live (a drag, arrow keys, a slider): a frame color change then
+///| is direct manipulation and must not be eased (a Space-switch tint crossfade should snap while this holds).
+pub fn shell_space_theme_editing(model : ShellModel) -> Bool {
+  st_live(model.active_space_id()) is Some(_)
 }
 
 ///| Dark or light as the active Space says: its mode when forced, else the app's (`base`).
@@ -254,7 +278,7 @@ pub fn shell_frame_stops_shown(root : view::View, model : ShellModel, built : ()
     last_draft.v = d
     // Snap immediately when crossing Light <-> Dark so foreground inks and frame ground never mismatch mid-fade;
     // keep smooth MO_KEY_MS interpolation for same-appearance Space switches.
-    if !built() || dark_flipped || signals::untracked(shell_space_theme_editing) {
+    if !built() || dark_flipped || signals::untracked(fn() { shell_space_theme_editing(model) }) {
       from.v = now
       to.v = now
       way.put(1.0)
@@ -505,9 +529,581 @@ pub fn build_space_theme_ground(
       })
     })
     // The custom Space's own grain strength follows its settings.
-    let grain_a = shell_follow(layer, fn() { shell_grain_alpha(shell_space_theme(model).grain) }, instant=shell_space_theme_editing)
+    let grain_a = shell_follow(layer, fn() { shell_grain_alpha(shell_space_theme(model).grain) }, instant=fn() { shell_space_theme_editing(model) })
     layer.show(fn() { grain_a() > 0.0 }, fn(gr : view::View) {
       st_grain_tiles(gr, size, grain_a)
     })
   })
+}
+
+// ============================================================================
+// Editor: a floating panel over the window (the overlay's `spaceTheme`)
+// ============================================================================
+//
+// Laid out on a 356 x 508 panel: a 340pt dotted canvas 8pt in (the appearance buttons 24pt from its top, − / +
+// 24pt from its foot, 1-3 handles), a row of preset swatches paged by chevrons, then the wavy grain slider and the
+// intensity dial. The panel's own ground is the theme itself (its colors mixed into the paper as the frame mixes
+// them, held to the frame inks' 4.5:1), so every control on it reads in both appearances.
+
+let ST_PANEL_W : Double = 356.0
+let ST_PANEL_H : Double = 508.0
+let ST_INSET : Double = 8.0
+let ST_CANVAS : Double = 340.0 // ST_PANEL_W - 2 * ST_INSET
+let ST_CANVAS_R : Double = 12.0
+let ST_PANEL_R : Double = 20.0 // ST_CANVAS_R + ST_INSET: concentric
+let ST_EDGE : Double = 24.0 // how far a handle's middle keeps from the canvas's edge
+let ST_HANDLE : Double = 26.0
+let ST_HANDLE_BIG : Double = 44.0
+let ST_HIT : Double = 26.0 // how near a press takes a handle
+let ST_BTN : Double = 32.0
+let ST_PER_PAGE : Int = 9
+let ST_SWATCH_SLOT : Double = 29.5
+let ST_SWATCH : Double = 24.0
+let ST_ROW_H : Double = 64.0
+let ST_WAVE_W : Double = 224.0
+let ST_THUMB_W : Double = 23.0
+let ST_THUMB_H : Double = 56.0
+let ST_DIAL : Double = 72.0
+let ST_DIAL_R : Double = 31.0
+let ST_DIAL_TICKS : Int = 24
+let ST_DIAL_SWEEP : Double = 5.759586531581287 // 330 degrees
+let ST_KEY_STEP : Double = 0.02
+let st_editor_seq : signals::Ref[Int] = signals::ref_new(0)
+
+pub struct SpaceThemeEditorProps {
+  pub open : () -> Bool
+  ///| The Space being themed (the window's active one: the frame previews it).
+  pub space_id : () -> String
+  ///| Its theme as the app keeps it, with one point at least (an unset Space: the one its accent gives).
+  pub theme : () -> proto::SpaceTheme
+  pub dark : () -> Bool
+  ///| The sidebar's address capsule in the window (x, y, w, h): the panel opens beside the sidebar from there; None
+  ///| (no sidebar shown): in the middle of the window.
+  pub anchor : () -> Option[(Double, Double, Double, Double)]
+  ///| A change to keep: on release of a drag, after an arrow key, and on every discrete change.
+  pub on_change : (String, proto::SpaceTheme) -> Unit
+  pub on_close : () -> Unit
+}
+
+fn st_pct(v : Double) -> String {
+  (v * 100.0 + 0.5).floor().to_int().to_string() + "%"
+}
+
+fn st_clamp(v : Double, lo : Double, hi : Double) -> Double {
+  if hi < lo { lo } else if v < lo { lo } else if v > hi { hi } else { v }
+}
+
+///| Where the panel goes in a `vw` x `vh` window: beside the sidebar at the capsule's height, else in the middle;
+///| kept 8pt inside the window.
+pub fn space_theme_editor_place(
+  vw : Double,
+  vh : Double,
+  anchor : Option[(Double, Double, Double, Double)],
+) -> (Double, Double) {
+  let (x, y) = match anchor {
+    Some((ax, ay, aw, _)) if aw > 0.0 => (ax + aw + 12.0, ay)
+    _ => ((vw - ST_PANEL_W) / 2.0, (vh - ST_PANEL_H) / 2.0)
+  }
+  (st_clamp(x, SP_8, vw - ST_PANEL_W - SP_8), st_clamp(y, SP_8, vh - ST_PANEL_H - SP_8))
+}
+
+///| A theme's colors as the panel paints them: the frame's tint at full intensity, held to the inks' 4.5:1.
+fn st_panel_stops(t : proto::SpaceTheme, dark : Bool) -> Array[Int64] {
+  let out : Array[Int64] = []
+  for p in t.points {
+    out.push(shell_theme_tint(p.rgba, dark, 1.0))
+  }
+  if out.length() == 0 {
+    out.push(st_paper(dark))
+  }
+  out
+}
+
+///| `stops` over a `w` x `h` box as the frame lays them: the first its ground, the last in from the right, a third
+///| rising from the foot.
+fn st_mesh(v : view::View, w : Double, h : Double, stops : () -> Array[Int64]) -> Unit {
+  let _ = v.ground(fn() { stops()[0] })
+  v.show(fn() { stops().length() >= 2 }, at_once=true, fn(g : view::View) -> Unit {
+    let _ = g.over(true).points(false).fades(view::Live::Is((w, SP_0, SP_0, SP_0)))
+    let _ = g.box(fn(s : view::View) -> Unit {
+      let _ = s.over(true).points(false).ground(fn() { let c = stops(); c[c.length() - 1] })
+    })
+  })
+  v.show(fn() { stops().length() >= 3 }, at_once=true, fn(g : view::View) -> Unit {
+    let _ = g.over(true).points(false).fades(view::Live::Is((SP_0, h, SP_0, SP_0)))
+    let _ = g.box(fn(s : view::View) -> Unit {
+      let _ = s.over(true).points(false).ground(fn() { let c = stops(); if c.length() >= 3 { c[1] } else { c[0] } })
+    })
+  })
+}
+
+///| A 32pt flat icon button (a wash on hover, dimmed while it cannot act).
+fn st_icon_btn(
+  parent : view::View,
+  label : String,
+  icon : String,
+  dark : () -> Bool,
+  on_press : () -> Unit,
+  disabled~ : () -> Bool = fn() { false },
+) -> Unit {
+  let _ = headless::button(
+    parent,
+    fn() { label },
+    fn(_e) -> Unit { if !disabled() { on_press() } },
+    fn(b : view::View, btn : headless::Button) -> Unit {
+      let hover_t = shell_fade(b, fn() { (btn.hovered() || btn.pressed()) && !disabled() })
+      let _ = b.width(ST_BTN).height(ST_BTN).rigid().radius(SP_8).center()
+      .focus_ring(fn() { Some((2.0, 0.0, lg::surface_for(dark()).accent)) }).ring_inset(true)
+      .ground(fn() { lg::alpha(shell_wash_hover(dark()), hover_t()) })
+      shell_press(b, fn() { btn.pressed() && !disabled() })
+      let _ = shell_icon(b, icon, size=IC_MD, color_by=fn() {
+        if disabled() { lg::alpha(shell_frame_ink_tertiary(dark()), if dark() { 0.6 } else { 0.45 }) } else { shell_frame_ink_secondary(dark()) }
+      })
+    },
+    disabled~,
+  )
+}
+
+///| One of the three appearance buttons (a radio): the chosen one sits on a wash.
+fn st_mode_btn(parent : view::View, label : String, icon : String, dark : () -> Bool, chosen : () -> Bool, pick : () -> Unit) -> view::View {
+  parent.box(fn(b : view::View) -> Unit {
+    let hover_t = shell_fade(b, fn() { b.pointed() && !chosen() })
+    let chosen_t = shell_fade(b, chosen)
+    shell_press(b, fn() { b.pressed() })
+    let _ = b.width(ST_BTN).height(ST_BTN).rigid().radius(SP_8).center()
+    .presses(true).focusable(true).on_press(pick)
+    .focus_ring(fn() { Some((2.0, 0.0, lg::surface_for(dark()).accent)) }).ring_inset(true)
+    .says(fn() { Some(view::said(view::Role::Radio, label~, selected=chosen())) })
+    .ground(fn() {
+      let wash = if dark() { 0xFFFFFF00L } else { 0x00000000L }
+      lg::over(lg::alpha(shell_wash_hover(dark()), hover_t() * (1.0 - chosen_t())), lg::alpha(wash | 0x14L, chosen_t()))
+    })
+    let _ = shell_icon(b, icon, size=IC_LG - 2.0, color_by=fn() {
+      shell_mix(shell_frame_ink_secondary(dark()), shell_frame_ink(dark()), chosen_t())
+    })
+  })
+}
+
+///| The grain slider's wave: `periods` sine periods across `w`, `amp` either side of the row's middle.
+fn st_wave_points(w : Double, h : Double, amp : Double, periods : Double) -> Array[(Double, Double)] {
+  let pts : Array[(Double, Double)] = []
+  let steps = 120
+  for i in 0..=steps {
+    let f = i.to_double() / steps.to_double()
+    pts.push((SP_8 + (w - SP_16) * f, h / 2.0 - amp * dmath::sin(f * periods * 2.0 * 3.141592653589793)))
+  }
+  pts
+}
+
+///| Grain: a wave on a soft track, inked up to a tall white thumb.
+fn st_grain_slider(parent : view::View, dark : () -> Bool, value : () -> Double, change : (Double) -> Unit, commit : (Double) -> Unit) -> Unit {
+  let wave = st_wave_points(ST_WAVE_W, ST_ROW_H, 12.0, 5.8)
+  let _ = headless::slider(parent, fn() { "Grain" }, value, min=0.0, max=1.0, step=0.01, change, fn(v : view::View, s : headless::Slider) -> Unit {
+    let _ = v.width(ST_WAVE_W).height(ST_ROW_H).rigid().radius(SP_8)
+    .focus_ring(fn() { Some((2.0, 0.0, lg::surface_for(dark()).accent)) })
+    let _ = v.box(fn(track : view::View) -> Unit {
+      let _ = track.over(true, edges=(Some(SP_0), Some((ST_ROW_H - SP_16) / 2.0), Some(SP_0), None)).height(SP_16)
+      .points(false).radius(SP_8).ground(fn() { if dark() { 0xFFFFFF0AL } else { 0xFFFFFF2EL } })
+    })
+    let _ = v.box(fn(w : view::View) -> Unit {
+      let _ = w.over(true).points(false).lines(fn() {
+        // (opaque inks: an alpha stroke beads where its segments overlap)
+        let cut = ST_THUMB_W / 2.0 + s.part() * (ST_WAVE_W - ST_THUMB_W)
+        let before : Array[(Double, Double)] = []
+        let after : Array[(Double, Double)] = []
+        for pt in wave {
+          if pt.0 <= cut {
+            before.push(pt)
+          } else {
+            if after.length() == 0 && before.length() > 0 { after.push(before[before.length() - 1]) }
+            after.push(pt)
+          }
+        }
+        let d = dark()
+        let out : Array[paint::Line] = []
+        if after.length() > 1 { out.push(paint::line(after, width=3.5, color=if d { 0x5C5C62FFL } else { 0xB4B4BBFFL })) }
+        if before.length() > 1 { out.push(paint::line(before, width=3.5, color=shell_frame_ink_secondary(d))) }
+        out
+      })
+    })
+    let _ = v.box(fn(th : view::View) -> Unit {
+      let _ = th.over(true, edges=(Some(SP_0), Some((ST_ROW_H - ST_THUMB_H) / 2.0), None, None)).points(false)
+      .width(ST_THUMB_W).height(ST_THUMB_H).radius(ST_THUMB_W / 2.0)
+      .ground(fn() { if dark() { 0xE5E5EAFFL } else { 0xFFFFFFFFL } })
+      .shadow(view::Live::Is((SP_4, SP_2, 0x00000038L))).shadow_outside(true)
+      .offset(fn() { (s.part() * (ST_WAVE_W - ST_THUMB_W), SP_0) })
+    })
+  }, thumb_room=ST_THUMB_W, value_text=st_pct, on_commit=commit)
+}
+
+///| Intensity: a dial of dots round a quiet ring, its white knob turned to the value (330 degrees, the foot open).
+fn st_dial(parent : view::View, dark : () -> Bool, value : () -> Double, change : (Double) -> Unit, commit : (Double) -> Unit) -> Unit {
+  let c = ST_DIAL / 2.0
+  let angle_of = fn(v : Double) -> Double { -ST_DIAL_SWEEP / 2.0 + ST_DIAL_SWEEP * v }
+  let _ = headless::slider(parent, fn() { "Intensity" }, value, min=0.0, max=1.0, step=0.01, change, fn(v : view::View, s : headless::Slider) -> Unit {
+    let _ = v.width(ST_DIAL).height(ST_DIAL).rigid().radius(c)
+    .focus_ring(fn() { Some((2.0, 0.0, lg::surface_for(dark()).accent)) })
+    let _ = v.box(fn(ring : view::View) -> Unit {
+      let _ = ring.over(true).points(false).rects(fn() {
+        let col = if dark() { 0xFFFFFF47L } else { 0x0000002EL }
+        let out : Array[paint::Rect] = []
+        for i in 0..<ST_DIAL_TICKS {
+          let a = i.to_double() * 2.0 * 3.141592653589793 / ST_DIAL_TICKS.to_double()
+          let x = c + ST_DIAL_R * dmath::sin(a)
+          let y = c - ST_DIAL_R * dmath::cos(a)
+          out.push(paint::rect(x - 2.25, y - 2.25, 4.5, 4.5, color=col, corners=(2.25, 2.25, 2.25, 2.25)))
+        }
+        out
+      })
+    })
+    let _ = v.box(fn(inner : view::View) -> Unit {
+      let _ = inner.over(true, edges=(Some(SP_16), Some(SP_16), Some(SP_16), Some(SP_16))).points(false).radius(c - SP_16)
+      .edge(fn() { (1.0, if dark() { 0xFFFFFF33L } else { 0x00000026L }) })
+    })
+    let _ = v.box(fn(knob : view::View) -> Unit {
+      let _ = knob.over(true, edges=(Some(SP_0), Some(SP_0), None, None)).points(false).width(SP_8).height(SP_16).radius(SP_4)
+      .ground(fn() { if dark() { 0xE5E5EAFFL } else { 0xFFFFFFFFL } })
+      .shadow(view::Live::Is((SP_2, 1.0, 0x00000040L))).shadow_outside(true)
+      .offset(fn() {
+        let a = angle_of(s.part())
+        (c + ST_DIAL_R * dmath::sin(a) - SP_4, c - ST_DIAL_R * dmath::cos(a) - SP_8)
+      })
+      .turn(fn() { angle_of(s.part()) })
+    })
+  }, value_text=st_pct, on_commit=commit, drag=fn(d : view::Drag) -> Unit {
+    match d.kind {
+      Down | Moved => {
+        let dx = d.x - d.w / 2.0
+        let dy = d.y - d.h / 2.0
+        if dx * dx + dy * dy > 4.0 {
+          change(st_dial_value(dmath::atan2(dx, -dy), signals::untracked(value)))
+        }
+      }
+      // (let go: the slider keeps it once, on_commit)
+      _ => ()
+    }
+  })
+}
+
+///| The dial's value for a pointer at angle `a` (radians from 12 o'clock, clockwise): in the open foot it holds to the
+///| end nearer the value it had, so a drag through 6 o'clock never jumps from 100% to 0%.
+fn st_dial_value(a : Double, was : Double) -> Double {
+  let f = (a + ST_DIAL_SWEEP / 2.0) / ST_DIAL_SWEEP
+  if f < 0.0 || f > 1.0 { if was >= 0.5 { 1.0 } else { 0.0 } } else { f }
+}
+
+fn st_same_points(a : Array[proto::SpaceThemePoint], b : Array[proto::SpaceThemePoint]) -> Bool {
+  if a.length() != b.length() { return false }
+  for i, p in a {
+    if p.rgba != b[i].rgba || (p.x - b[i].x).abs() > 0.0005 || (p.y - b[i].y).abs() > 0.0005 { return false }
+  }
+  true
+}
+
+///| A handle's middle on the canvas for a point at (x, y).
+fn st_handle_at(x : Double, y : Double) -> (Double, Double) {
+  (ST_EDGE + x * (ST_CANVAS - 2.0 * ST_EDGE), ST_EDGE + y * (ST_CANVAS - 2.0 * ST_EDGE))
+}
+
+///| Builds the Space theme editor (a modal dialog "Space Theme"). Every change previews at once on every frame
+///| (`space_theme_preview`); `on_change` keeps it on release, after a key, and on each discrete change. Closing sends
+///| what is still pending and drops the preview, so it never outlives the panel.
+pub fn build_space_theme_editor(root : view::View, props : SpaceThemeEditorProps) -> Unit {
+  let sid = props.space_id
+  // This editor's own preview: only it changes or drops it (another window's editor never cuts into its drag).
+  st_editor_seq.v += 1
+  let me = st_editor_seq.v
+  let mine = fn(p : SpaceThemePreview) -> Bool { p.owner == me }
+  // The theme shown, read by every control of the panel: one broadcast (a drag moves the whole panel's look).
+  let cur_c = signals::computed(fn(_prev) -> proto::SpaceTheme {
+    match space_theme_preview.get() {
+      Some(p) if mine(p) && p.space_id == sid() && !p.theme.is_unset() => p.theme
+      _ => props.theme()
+    }
+  })
+  cur_c.set_broadcast(true)
+  let cur = fn() -> proto::SpaceTheme { cur_c.get() }
+  let cur_now = fn() -> proto::SpaceTheme { signals::untracked(cur) }
+  // The panel takes the appearance it sets, as the frame behind it does (Light / Dark forced, Auto: the app's).
+  let dark = fn() -> Bool {
+    match cur().mode {
+      proto::SpaceThemeMode::Light => false
+      proto::SpaceThemeMode::Dark => true
+      proto::SpaceThemeMode::Auto => (props.dark)()
+    }
+  }
+  // Set by a live change not yet kept (a drag in progress, a slider moved).
+  let dirty : signals::Ref[Bool] = ui::ref_new(false)
+  let show = fn(t : proto::SpaceTheme) -> Unit {
+    space_theme_preview.set(Some(SpaceThemePreview::{ owner: me, space_id: signals::untracked(sid), theme: t }))
+  }
+  let live = fn(t : proto::SpaceTheme) -> Unit {
+    show(t)
+    dirty.v = true
+  }
+  let commit = fn(t : proto::SpaceTheme) -> Unit {
+    show(t)
+    dirty.v = false
+    (props.on_change)(signals::untracked(sid), t)
+  }
+  // (a slider let go, or stepped, keeps only what it moved)
+  let commit_moved = fn(t : proto::SpaceTheme) -> Unit { if dirty.v { commit(t) } }
+  let drop_mine = fn() -> Unit {
+    if space_theme_preview.untracked() is Some(p) && mine(p) { space_theme_preview.set(None) }
+    dirty.v = false
+  }
+  // This editor's preview steps aside once the app's theme is the previewed one (or anything else while nothing is
+  // pending), and at once when the Space changes.
+  root.reacts(fn() { (sid(), props.theme()) }, fn(pair : (String, proto::SpaceTheme)) -> Unit {
+    match space_theme_preview.untracked() {
+      Some(p) if mine(p) && (p.space_id != pair.0 || p.theme.same(pair.1) || !dirty.v) => drop_mine()
+      _ => ()
+    }
+  })
+  root.reacts(props.open, fn(open : Bool) -> Unit {
+    if !open {
+      match space_theme_preview.untracked() {
+        Some(p) if mine(p) => {
+          if dirty.v { (props.on_change)(p.space_id, p.theme) }
+          drop_mine()
+        }
+        _ => ()
+      }
+    }
+  }, at_start=false)
+  root.owns(fn() { drop_mine() })
+  let dragging : signals::Signal[Int] = signals::signal(-1)
+  // The handle last taken (drawn large): what − removes and a press on the open canvas moves.
+  let picked : signals::Signal[Int] = signals::signal(0)
+  // (a page turned redraws the whole swatch row: a broadcast)
+  let page : signals::Signal[Int] = signals::signal(0)
+  page.set_broadcast(true)
+  let presets = proto::space_theme_presets()
+  let pages = (presets.length() + ST_PER_PAGE - 1) / ST_PER_PAGE
+  let picked_now = fn() -> Int {
+    let n = cur_now().points.length()
+    let k = picked.untracked()
+    if k >= 0 && k < n { k } else { n - 1 }
+  }
+  let built : signals::Ref[Bool] = ui::ref_new(false)
+  root.show(props.open, leave=MO_POP_OUT_MS, fn(layer : view::View) -> Unit {
+    let close_now = shell_closes(layer, props.on_close)
+    let reveal = shell_popover_reveal(layer, built.v)
+    shell_grain_prepare()
+    lg::provide_dark_by(layer, fn() { Some(dark()) })
+    let _ = layer.over(true)
+    let place = fn() { space_theme_editor_place(layer.window_w(), layer.window_h(), (props.anchor)()) }
+    let _ = headless::dialog(layer, fn() { "Space Theme" }, props.open, close_now, fn(panel : view::View, _d : headless::Dialog) -> Unit {
+      let (ox, oy) = signals::untracked(fn() { if (props.anchor)() is Some(_) { (0.0, 0.0) } else { (0.5, 0.5) } })
+      reveal.grows(panel, ox~, oy~)
+      let _ = panel.over_at(fn() { let (x, y) = place(); (Some(x), Some(y), None, None) })
+      .width(ST_PANEL_W).height(ST_PANEL_H).rigid().radius(ST_PANEL_R).clips(true)
+      .cursor(view::Live::Is(Some(view::Cursor::Arrow)))
+      let _ = shell_float_rim(panel, place, dark_by=dark)
+      st_mesh(panel, ST_PANEL_W, ST_PANEL_H, fn() { st_panel_stops(cur(), dark()) })
+      // The grain as the frame will take it, under every control.
+      let grain_a = fn() { shell_grain_alpha(cur().grain) }
+      panel.show(fn() { grain_a() > 0.0 }, at_once=true, fn(gr : view::View) -> Unit {
+        st_grain_tiles(gr, fn() { (ST_PANEL_W, ST_PANEL_H) }, grain_a)
+      })
+      // 1. The canvas: dots, the appearance, − / +, and the handles.
+      let _ = panel.box(fn(cv : view::View) -> Unit {
+        let _ = cv.over(true, edges=(Some(ST_INSET), Some(ST_INSET), None, None)).width(ST_CANVAS).height(ST_CANVAS)
+        .radius(ST_CANVAS_R).clips(true).ground(fn() { if dark() { 0xFFFFFF0DL } else { 0xFFFFFF47L } })
+        let _ = shell_dot_grid(cv, fn() { (ST_CANVAS, ST_CANVAS) }, step=6.5, dot=1.0, color_by=fn() {
+          if dark() { 0xFFFFFF29L } else { 0x0000001FL }
+        })
+        // The field takes every press the buttons over it do not: one near a handle takes that handle, one on the
+        // open canvas brings the picked handle there; a drag moves it, previewing at once, kept on release.
+        let _ = cv.box(fn(field : view::View) -> Unit {
+          let _ = field.over(true).presses(true).on_drag(fn(d : view::Drag) -> Unit {
+            let at = fn() -> (Double, Double) {
+              (st_clamp((d.x - ST_EDGE) / (ST_CANVAS - 2.0 * ST_EDGE), 0.0, 1.0), st_clamp((d.y - ST_EDGE) / (ST_CANVAS - 2.0 * ST_EDGE), 0.0, 1.0))
+            }
+            match d.kind {
+              Down => {
+                let t = cur_now()
+                let mut best = -1
+                let mut best_d = ST_HIT * ST_HIT
+                for i, p in t.points {
+                  let (hx, hy) = st_handle_at(p.x, p.y)
+                  let dd = (hx - d.x) * (hx - d.x) + (hy - d.y) * (hy - d.y)
+                  if dd <= best_d { best = i; best_d = dd }
+                }
+                let idx = if best >= 0 { best } else { picked_now() }
+                picked.set(idx)
+                dragging.set(idx)
+                if best < 0 {
+                  let (x, y) = at()
+                  live(proto::space_theme_move_point(t, idx, x, y))
+                }
+              }
+              Moved => {
+                let idx = dragging.untracked()
+                if idx >= 0 {
+                  let (x, y) = at()
+                  live(proto::space_theme_move_point(cur_now(), idx, x, y))
+                }
+              }
+              _ => {
+                dragging.set(-1)
+                if dirty.v { commit(cur_now()) }
+              }
+            }
+          }, captures=true)
+        })
+        let _ = cv.box(fn(modes : view::View) -> Unit {
+          let _ = modes.over(true, edges=(Some(SP_0), Some(SP_24), Some(SP_0), None)).row(true)
+          .lies_along(view::Lies::Middle).gap(SP_8)
+          .says(Some(view::said(view::Role::RadioGroup, label="Appearance")))
+          let all = [proto::SpaceThemeMode::Auto, proto::SpaceThemeMode::Light, proto::SpaceThemeMode::Dark]
+          let names = [("Automatic Appearance", "sparkles-filled"), ("Light Appearance", "sun-filled"), ("Dark Appearance", "moon-filled")]
+          let pick = fn(m : proto::SpaceThemeMode) -> Unit {
+            if !cur_now().mode.same(m) { commit(proto::space_theme_with_mode(cur_now(), m)) }
+          }
+          let btns : Array[view::View] = []
+          for i, m in all {
+            let mode = m
+            btns.push(st_mode_btn(modes, names[i].0, names[i].1, dark, fn() { cur().mode.same(mode) }, fn() { pick(mode) }))
+          }
+          // A radio group: the arrows choose the one before or after (round), the focus going with it.
+          for i, b in btns {
+            let at = i
+            b.on_focused_key(fn(k : view::Key) -> Bool {
+              if k.mods != 0 { return false }
+              let step = if k.code == ui::key_code_left || k.code == ui::key_code_up { -1 }
+                else if k.code == ui::key_code_right || k.code == ui::key_code_down { 1 } else { return false }
+              let next = (at + step + all.length()) % all.length()
+              pick(all[next])
+              btns[next].ask_focus(visible=true) |> ignore
+              true
+            }) |> ignore
+          }
+        })
+        let _ = cv.box(fn(pm : view::View) -> Unit {
+          let _ = pm.over(true, edges=(Some(SP_0), None, Some(SP_0), Some(SP_16))).row(true).lies_along(view::Lies::Middle).gap(SP_8)
+          st_icon_btn(pm, "Remove Color", "minus", dark, fn() {
+            let t = cur_now()
+            let k = picked_now()
+            commit(proto::space_theme_remove_point(t, k))
+            picked.set(if k > 0 { k - 1 } else { 0 })
+          }, disabled=fn() { cur().points.length() <= 1 })
+          st_icon_btn(pm, "Add Color", ICON_PLUS, dark, fn() {
+            let t = cur_now()
+            picked.set(t.points.length())
+            commit(proto::space_theme_add_point(t))
+          }, disabled=fn() { cur().points.length() >= proto::SPACE_THEME_MAX_POINTS })
+        })
+        // Handles: one slot per possible point, shown while the theme has it; the picked one large.
+        let handle_views : Array[Option[view::View]] = [None, None, None]
+        for slot in 0..<proto::SPACE_THEME_MAX_POINTS {
+          let idx = slot
+          cv.show(fn() { cur().points.length() > idx }, at_once=true, fn(h : view::View) -> Unit {
+            handle_views[idx] = Some(h)
+            h.on_leaving(fn() { handle_views[idx] = None }) |> ignore
+            let pt = fn() -> proto::SpaceThemePoint {
+              let ps = cur().points
+              if idx < ps.length() { ps[idx] } else { ps[ps.length() - 1] }
+            }
+            let big = fn() -> Bool { picked.get() == idx || (picked.get() >= cur().points.length() && idx == cur().points.length() - 1) }
+            let side = shell_follow(h, fn() { if big() { ST_HANDLE_BIG } else { ST_HANDLE } }, instant=fn() { dragging.get() >= 0 })
+            let step = fn(dx : Double, dy : Double) -> Unit {
+              let p = pt()
+              picked.set(idx)
+              commit(proto::space_theme_move_point(cur_now(), idx, p.x + dx, p.y + dy))
+            }
+            let _ = h.over(true, edges=(Some(SP_0), Some(SP_0), None, None)).points(false)
+            .width(fn() { Some(side()) }).height(fn() { Some(side()) }).radius(fn() { side() / 2.0 })
+            .offset(fn() {
+              let p = pt()
+              let (x, y) = st_handle_at(p.x, p.y)
+              (x - side() / 2.0, y - side() / 2.0)
+            })
+            .ground(fn() { pt().rgba })
+            .edge(fn() { (if big() { 5.0 } else { 3.5 }, 0xFFFFFFFFL) })
+            .shadow(view::Live::Is((SP_4, 1.0, 0x0000002EL))).shadow_outside(true)
+            .focusable(true, keys=0)
+            .focus_ring(fn() { Some((2.0, 2.0, lg::surface_for(dark()).accent)) })
+            .says(fn() {
+              let p = pt()
+              Some(view::said(view::Role::Slider, label="Color \{idx + 1}", value="Hue \{st_pct(p.x)}, depth \{st_pct(p.y)}"))
+            })
+            let _ = h.on_focused_key(fn(k : view::Key) -> Bool {
+              if k.mods != 0 { return false }
+              if k.code == ui::key_code_left { step(-ST_KEY_STEP, 0.0) }
+              else if k.code == ui::key_code_right { step(ST_KEY_STEP, 0.0) }
+              else if k.code == ui::key_code_up { step(0.0, -ST_KEY_STEP) }
+              else if k.code == ui::key_code_down { step(0.0, ST_KEY_STEP) }
+              else if (k.code == ui::key_code_backspace || k.code == ui::key_code_delete) && cur_now().points.length() > 1 {
+                let to = if idx > 0 { idx - 1 } else { 0 }
+                commit(proto::space_theme_remove_point(cur_now(), idx))
+                picked.set(to)
+                // (the focus goes to the color before it, never lost with the handle that went)
+                if handle_views[to] is Some(v) { v.ask_focus(visible=true) |> ignore }
+              } else { return false }
+              true
+            })
+          })
+        }
+      })
+      // 2. Presets, a page at a time: a preset is a choice of colors, the appearance, grain and intensity kept.
+      let _ = panel.box(fn(row : view::View) -> Unit {
+        let _ = row.over(true, edges=(Some(SP_0), Some(ST_INSET + ST_CANVAS + SP_8), Some(SP_0), None)).height(SP_48)
+        .row(true).lines_up(Some(view::Along::Middle)).lies_along(view::Lies::Middle).gap(SP_6)
+        st_icon_btn(row, "Previous Themes", ICON_BACK, dark, fn() { page.set(page.untracked() - 1) }, disabled=fn() { page.get() <= 0 })
+        let _ = row.box(fn(sw : view::View) -> Unit {
+          let _ = sw.row(true).lines_up(Some(view::Along::Middle))
+          for k in 0..<ST_PER_PAGE {
+            let slot_k = k
+            let preset_at = fn() -> Option[proto::SpaceThemePreset] {
+              let i = page.get() * ST_PER_PAGE + slot_k
+              if i < presets.length() { Some(presets[i]) } else { None }
+            }
+            let stops = fn() -> Array[Int64] {
+              let out : Array[Int64] = []
+              if preset_at() is Some(p) { for q in p.theme.points { out.push(q.rgba) } }
+              if out.length() == 0 { out.push(0L) }
+              out
+            }
+            // (a slot past the last preset holds its place, empty: no control there)
+            let _ = sw.box(fn(slot_v : view::View) -> Unit {
+             let _ = slot_v.width(ST_SWATCH_SLOT).height(ST_BTN).rigid()
+             slot_v.show(fn() { preset_at().is_some() }, at_once=true, fn(host : view::View) -> Unit {
+              let _ = host.over(true)
+            let _ = headless::button(host, fn() { match preset_at() { Some(p) => "Theme " + p.label; None => "" } }, fn(_e) -> Unit {
+              if preset_at() is Some(p) && !st_same_points(cur_now().points, p.theme.points) {
+                commit(proto::SpaceTheme::{ ..cur_now(), points: p.theme.points })
+              }
+            }, fn(b : view::View, _btn : headless::Button) -> Unit {
+              let chosen = fn() { match preset_at() { Some(p) => st_same_points(cur().points, p.theme.points); None => false } }
+              let _ = b.width(ST_SWATCH_SLOT).height(ST_BTN).rigid().center()
+              .focus_ring(fn() { Some((2.0, 1.0, lg::surface_for(dark()).accent)) })
+              let _ = b.box(fn(ring : view::View) -> Unit {
+                let _ = ring.width(ST_SWATCH + SP_4).height(ST_SWATCH + SP_4).radius(ST_SWATCH / 2.0 + SP_2).center()
+                .edge(fn() { if chosen() { (1.5, shell_frame_ink_secondary(dark())) } else { (SP_0, 0L) } })
+                let _ = ring.box(fn(dot : view::View) -> Unit {
+                  let _ = dot.width(ST_SWATCH).height(ST_SWATCH).radius(ST_SWATCH / 2.0).clips(true).points(false)
+                  .edge(view::Live::Is((1.0, 0x0000001AL)))
+                  st_mesh(dot, ST_SWATCH, ST_SWATCH, stops)
+                })
+              })
+            })
+             })
+            })
+          }
+        })
+        st_icon_btn(row, "More Themes", ICON_FORWARD, dark, fn() { page.set(page.untracked() + 1) }, disabled=fn() { page.get() >= pages - 1 })
+      })
+      // 3. Grain (the wave) and intensity (the dial).
+      let _ = panel.box(fn(row : view::View) -> Unit {
+        let _ = row.over(true, edges=(Some(18.0), Some(ST_INSET + ST_CANVAS + SP_8 + SP_48 + SP_16), Some(22.0), None)).height(ST_ROW_H)
+        .row(true).lines_up(Some(view::Along::Middle)).lies_along(view::Lies::Between)
+        st_grain_slider(row, dark, fn() { cur().grain }, fn(v) { live(proto::space_theme_with_grain(cur_now(), v)) },
+          fn(v) { commit_moved(proto::space_theme_with_grain(cur_now(), v)) })
+        st_dial(row, dark, fn() { cur().intensity }, fn(v) { live(proto::space_theme_with_intensity(cur_now(), v)) },
+          fn(v) { commit_moved(proto::space_theme_with_intensity(cur_now(), v)) })
+      })
+    }, modal=true, close_on_escape=true, close_on_outside=true)
+  })
+  built.v = true
 }
