@@ -168,6 +168,9 @@ source_set("zan") {
     "zan_arc_import_extra.cc",
     "zan_arc_import_extra.h",
     "zan_arc_import_extra_policy.h",
+    "zan_arc_import_passwords.cc",
+    "zan_arc_import_passwords.h",
+    "zan_arc_import_passwords_policy.h",
     "zan_arc_import_policy.h",
     "zan_boost_manager.cc",
     "zan_boost_manager.h",
@@ -273,6 +276,7 @@ source_set("zan") {
     "//chrome/browser/favicon",
     "//chrome/browser/history",
     "//chrome/browser/media/webrtc",
+    "//chrome/browser/password_manager/factories",
     "//chrome/browser/picture_in_picture",
     "//chrome/browser/profiles",
     "//chrome/browser/profiles:profile",
@@ -320,6 +324,9 @@ source_set("zan") {
     "//components/javascript_dialogs",
     "//components/keyed_service/core",
     "//components/omnibox/browser",
+    "//components/password_manager/core/browser:password_form",
+    "//components/password_manager/core/browser:password_string",
+    "//components/password_manager/core/browser/password_store:password_store_interface",
     "//components/prefs",
     "//components/renderer_context_menu",
     "//components/search_engines",
@@ -347,6 +354,7 @@ source_set("zan") {
     "//sql",
     "//third_party/blink/public/common:headers",
     "//third_party/blink/public/mojom:mojom_platform",
+    "//third_party/boringssl",
     "//third_party/metrics_proto",
     "//ui/base",
     "//ui/base/clipboard",
@@ -375,6 +383,7 @@ source_set("zan") {
     frameworks = [
       "Cocoa.framework",
       "QuartzCore.framework",
+      "Security.framework",
     ]
   } else if (is_win) {
     sources += [
@@ -396,6 +405,7 @@ source_set("zan") {
     ]
     libs = [
       "comctl32.lib",
+      "crypt32.lib",
       "dwmapi.lib",
     ]
   } else {
