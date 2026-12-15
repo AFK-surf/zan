@@ -176,6 +176,22 @@ class ZanVsyncPumpPolicy {
     return res;
   }
 
+  VsyncPumpPlan OnFrameDemand(bool needs_frame, int64_t now_ms) {
+    // One tick services every surface. Leaving a sibling lease behind would
+    // immediately reattach it when the current leader stops.
+    for (size_t i = 0; i < slot_count_; ++i) {
+      Slot& slot = slots_.at(i);
+      if (!needs_frame) {
+        slot.burst_until_ms = 0;
+      } else if (slot.visible && slot.burst_until_ms > now_ms &&
+                 slot.burst_until_ms - now_ms <= kZanVsyncBurstDurationMs / 2) {
+        // A later kick on a slower display must not mask the leader's expiry.
+        slot.burst_until_ms = now_ms + kZanVsyncBurstDurationMs;
+      }
+    }
+    return Reconcile(now_ms);
+  }
+
   VsyncPumpPlan OnDeadmanTimeout(int64_t now_ms) {
     if (active_leader_ != 0) {
       const uintptr_t stalled = active_leader_;

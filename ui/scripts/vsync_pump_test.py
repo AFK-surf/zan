@@ -232,6 +232,25 @@ int main() {
           "Wall-clock burst expiry stops pump cleanly with 0% idle CPU");
   }
 
+  {
+    ZanVsyncPumpPolicy policy;
+    policy.RegisterWindow(1, 1, true, 60);
+    policy.RegisterWindow(2, 2, true, 240);
+    policy.KickBurst(1, 0);
+    policy.KickBurst(2, 0);
+    for (int i = 1; i <= 240; ++i) {
+      const int64_t us = i * 1000000LL / 240;
+      const auto step = policy.OnLeaderAnimationStep(2, us / 1000, us);
+      Check(step.should_tick && step.plan.host_pump_active, "continuous 240 Hz demand");
+      policy.OnFrameDemand(true, us / 1000);
+    }
+    auto next = policy.OnDeadmanTimeout(1050);
+    Check(next.leader_compositor_key == 1 && !next.host_pump_active,
+          "50 ms timeout yields to live sibling without holding its timer");
+    policy.OnLeaderAnimationStep(1, 1067, 1067000);
+    Check(policy.OnFrameDemand(false, 1067) == VsyncPumpPlan{}, "idle drops all leases");
+    Check(policy.Reconcile(1070) == VsyncPumpPlan{}, "no sibling revives an idle lease");
+  }
   std::printf("VSYNC_PUMP_POLICY_PASS checks=%d\n", g_checks);
   return 0;
 }
@@ -500,6 +519,8 @@ class ZanInvarLoader {
   uint32_t caps = ZAN_INVAR_CAP_OVERLAY_DELTA | ZAN_INVAR_CAP_HOST_PUMP;
   zan_invar_tick_fn tick_fn = nullptr;
   zan_invar_set_host_pump_fn set_host_pump_fn = nullptr;
+  zan_invar_needs_frame_fn needs_frame_fn = nullptr;
+  zan_invar_needs_frame_fn needs_frame() const { return needs_frame_fn; }
   bool is_loaded() const { return loaded; }
   bool HasCapability(uint32_t cap) const { return (caps & cap) == cap; }
   zan_invar_tick_fn tick() const { return tick_fn; }
@@ -523,7 +544,13 @@ RUNTIME_TEST = r'''
 static int g_ticks = 0;
 static std::vector<int> g_host_pump_events;
 
-static void MockTick() { ++g_ticks; }
+static int g_demand = 0;
+static int g_kick = 0;
+static void MockTick() {
+  ++g_ticks;
+  if (g_kick) zan::ZanWinVsyncPump::Get()->Kick(g_kick);
+}
+static int32_t MockNeedsFrame() { return g_demand; }
 static void MockSetHostPump(int active) { g_host_pump_events.push_back(active); }
 
 int main() {
@@ -632,6 +659,57 @@ int main() {
   base::TimeTicks::g_now_ms += 4;
   comp_b.Step(base::TimeTicks::Now());
   assert(g_host_pump_events.back() == 1);
+
+  auto step_b = [&] {
+    base::TimeTicks::g_now_ms += 4;
+    comp_b.Step(base::TimeTicks::Now());
+  };
+  loader->needs_frame_fn = &MockNeedsFrame;
+  step_b();
+  assert(comp_b.observers.size() == 1);
+  loader->caps |= ZAN_INVAR_CAP_FRAME_DEMAND;
+  loader->needs_frame_fn = nullptr;
+  step_b();
+  assert(comp_b.observers.size() == 1);
+  loader->needs_frame_fn = &MockNeedsFrame;
+  g_kick = 2;
+  step_b();
+  assert(comp_b.observers.size() == 1 && g_host_pump_events.back() == 1);
+  g_kick = 0;
+  step_b();
+  assert(comp_b.observers.empty() && comp_a.observers.empty());
+  assert(g_host_pump_events.back() == 0);
+  w_a.SetVisible(false);
+  w_a.SetVisible(true);
+  assert(comp_a.observers.empty());
+
+  g_demand = 1;
+  pump->Kick(2);
+  const int start_ticks = g_ticks;
+  const int starts = base::OneShotTimer::g_start_count;
+  for (int i = 0; i < 250; ++i) {
+    if (i % 45 == 35) pump->Kick(1);
+    step_b();
+  }
+  assert(g_ticks == start_ticks + 250 && g_host_pump_events.back() == 1);
+  assert(base::OneShotTimer::g_start_count - starts < 15);
+  g_demand = 0;
+  comp_a.refresh_rate_ = 240.0f;
+  comp_b.refresh_rate_ = 60.0f;
+  g_kick = 1;
+  step_b();
+  g_kick = 0;
+  assert(comp_b.observers.empty() && comp_a.observers.size() == 1);
+  assert(g_host_pump_events.back() == 0);
+  base::TimeTicks::g_now_ms += 4;
+  comp_a.Step(base::TimeTicks::Now());
+  assert(comp_a.observers.empty() && comp_b.observers.empty());
+  g_demand = 1;
+  comp_a.refresh_rate_ = 60.0f;
+  comp_b.refresh_rate_ = 240.0f;
+  pump->Kick(1);
+  pump->Kick(2);
+  step_b();
 
   // 7) Destroying active leader widget B MUST NOT crash/delete-this UB!
   w_b.Destroy();

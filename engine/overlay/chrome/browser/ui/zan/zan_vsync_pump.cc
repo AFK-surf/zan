@@ -208,6 +208,7 @@ void ZanWinVsyncPump::Kick(uint64_t surface_key) {
                                IsWidgetAndWindowVisible(w),
                                RefreshRateForCompositor(c));
   }
+  ++generation_;
   const VsyncPumpPlan plan = policy_.KickBurst(surface_key, now_ms);
   ApplyPlan(plan, now_ms);
 }
@@ -257,7 +258,24 @@ void ZanWinVsyncPump::OnAnimationStep(base::TimeTicks timestamp) {
   if (step.should_tick) {
     ZanInvarLoader* loader = ZanInvarLoader::Get();
     if (loader->is_loaded() && loader->tick()) {
+      const uint64_t generation = generation_;
       loader->tick()();
+      // A synchronous input or window callback can renew even the same
+      // compositor at the same timestamp. Its kick owns the next frame.
+      auto needs_frame_fn = loader->needs_frame();
+      if (generation != generation_ || !host_pump_active_ || !needs_frame_fn ||
+          !loader->HasCapability(ZAN_INVAR_CAP_FRAME_DEMAND)) {
+        return;
+      }
+      const bool needs_frame = needs_frame_fn() != 0;
+      if (generation != generation_) {
+        return;
+      }
+      const int64_t after_ms = NowMs();
+      const auto next = policy_.OnFrameDemand(needs_frame, after_ms);
+      if (next != plan) {
+        ApplyPlan(next, after_ms);
+      }
     }
   }
 }
@@ -268,6 +286,7 @@ void ZanWinVsyncPump::OnCompositingShuttingDown(ui::Compositor* compositor) {
   }
   const uintptr_t comp_key = reinterpret_cast<uintptr_t>(compositor);
   if (attached_leader_ == compositor) {
+    ++generation_;
     compositor->RemoveAnimationObserver(this);
     attached_leader_ = nullptr;
   }
@@ -362,6 +381,7 @@ void ZanWinVsyncPump::SetHostPumpActive(bool active) {
 
 void ZanWinVsyncPump::DetachLeaderObserver() {
   if (attached_leader_) {
+    ++generation_;
     attached_leader_->RemoveAnimationObserver(this);
     attached_leader_ = nullptr;
   }

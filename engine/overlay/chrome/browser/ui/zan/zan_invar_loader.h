@@ -59,6 +59,7 @@ class ZanInvarLoader {
   }
   zan_invar_set_bounds_fn set_bounds() const { return set_bounds_; }
   zan_invar_set_host_pump_fn set_host_pump() const { return set_host_pump_; }
+  zan_invar_needs_frame_fn needs_frame() const { return needs_frame_; }
   zan_invar_put_site_icon_fn put_site_icon() const { return put_site_icon_; }
   zan_invar_set_presented_callback_fn set_presented_callback() const {
     return set_presented_callback_;
@@ -132,6 +133,7 @@ class ZanInvarLoader {
   zan_invar_set_root_cloaked_fn set_root_cloaked_ = nullptr;
   zan_invar_set_bounds_fn set_bounds_ = nullptr;
   zan_invar_set_host_pump_fn set_host_pump_ = nullptr;
+  zan_invar_needs_frame_fn needs_frame_ = nullptr;
   zan_invar_set_presented_callback_fn set_presented_callback_ = nullptr;
   zan_invar_request_presented_fn request_presented_ = nullptr;
   zan_invar_cancel_presented_fn cancel_presented_ = nullptr;

@@ -19,6 +19,7 @@
 #include <imm.h>
 #define ZAN_INVAR_EXPORT __declspec(dllexport)
 extern void* mb_embed_view(int32_t wid);
+extern int mb_embed_needs_frame(void);
 extern void* mb_render_device_acquire(uint64_t* gen_out);
 extern int mb_render_is_software_fallback(void);
 typedef void (*zan_mb_tex_ready_fn)(int32_t, int32_t, void*, uint64_t, int32_t,
@@ -548,6 +549,12 @@ ZAN_INVAR_EXPORT void zan_invar_set_host_pump(int32_t active) {
   zan_pion_set_host_pump(active);
 }
 
+#if defined(_WIN32)
+ZAN_INVAR_EXPORT int32_t zan_invar_needs_frame(void) {
+  return mb_embed_needs_frame();
+}
+#endif
+
 ZAN_INVAR_EXPORT uint32_t zan_invar_capabilities(void) {
   return ZAN_INVAR_CAP_OVERLAY_DELTA | ZAN_INVAR_CAP_HOST_PUMP |
          ZAN_INVAR_CAP_SITE_ICON | ZAN_INVAR_CAP_PEEK_RAIL | ZAN_INVAR_CAP_EDGE_RAIL |
@@ -556,7 +563,7 @@ ZAN_INVAR_EXPORT uint32_t zan_invar_capabilities(void) {
          | ZAN_INVAR_CAP_PRESENTED | ZAN_INVAR_CAP_PRESENT_NOW
 #endif
 #if defined(_WIN32)
-         | ZAN_INVAR_CAP_TEXTURE_SURFACE
+         | ZAN_INVAR_CAP_TEXTURE_SURFACE | ZAN_INVAR_CAP_FRAME_DEMAND
 #endif
       ;
 }
