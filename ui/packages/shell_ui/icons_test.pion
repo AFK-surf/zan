@@ -1,4 +1,5 @@
 import "icon_pack"
+import "icons"
 
 test "every icon Zan draws comes from this build's icon pack and has outlines" {
   let pack = icon_pack::pack_names()
@@ -21,4 +22,17 @@ test "a filled variant the pack lacks draws its outlined glyph" {
   let outlined = shell_icon_shapes("undo", 16.0, 0x01010100L)
   let filled = shell_icon_shapes("undo-filled", 16.0, 0x01010100L)
   debug_assert(outlined.length() > 0 && filled.length() == outlined.length(), "undo-filled falls back to undo")
+}
+
+test "a Space's glyphs: 72 to 96 of them, each once, each found by its name and words, each with a stand-in invar draws" {
+  debug_assert(SHELL_SPACE_ICONS.length() >= 72 && SHELL_SPACE_ICONS.length() <= 96, "\{SHELL_SPACE_ICONS.length()} glyphs")
+  let seen : Array[String] = []
+  for g in SHELL_SPACE_ICONS {
+    debug_assert(!seen.contains(g.0) && g.1 != "", "\{g.0}: once, with words")
+    seen.push(g.0)
+    debug_assert(shell_space_icon_glyph("icon:" + g.0) == Some(g.0 + "-filled"), "\{g.0}: its glyph")
+    // (where invar has no glyph of the name, the one it draws in its place is its own)
+    let own = icons::icon_shapes(g.0, 16.0, 0x01010100L).length() > 0
+    debug_assert(own || g.2 != "" && icons::icon_shapes(g.2, 16.0, 0x01010100L).length() > 0, "\{g.0}: invar draws it or its stand-in \{g.2}")
+  }
 }

@@ -97,13 +97,13 @@ pub fn zan_dl_foot_progress(b : view::View, store : SidebarStore) -> Unit {
 }
 
 /// A 24pt round button of a download row: its 14pt glyph in the dimmed ink, the hover wash.
-fn zan_dl_icon_btn(parent : view::View, label_by : () -> String, icon_by : () -> String, act : () -> Unit) -> Unit {
+fn zan_dl_icon_btn(parent : view::View, label_by : () -> String, icon_by : () -> String, act : () -> Unit, size~ : Double = 24.0) -> Unit {
   let _ = headless::button(parent, label_by, fn(_v) { act() }, fn(b : view::View, btn : headless::Button) -> Unit {
     let hover_t = shell_ui::shell_fade(b, fn() { btn.hovered() || btn.pressed() })
     let _ = b
-    .width(view::Live::Is(Some(24.0)))
-    .height(view::Live::Is(Some(24.0)))
-    .radius(view::Live::Is(12.0))
+    .width(view::Live::Is(Some(size)))
+    .height(view::Live::Is(Some(size)))
+    .radius(view::Live::Is(size / 2.0))
     .rigid()
     .center()
     .ground(view::Live::By(fn() { lg::alpha(lg::surface_in(b).ink, 0.1 * hover_t()) }))

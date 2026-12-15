@@ -1,0 +1,475 @@
+// A Space's name and icon edited in the Library's Spaces and Settings' Spaces on the mock host (space_edit.pion): its
+// pen opens the row's editor (icon and name, Enter or Save keeps them, Escape or Cancel leaves them), a press on its
+// icon the picker alone (a pick kept at once); `updateSpace` carries only what changed, one at a time; refusals are
+// said under it; none of it without hostCaps.updateSpaceV1 or in a private window.
+
+import "lg"
+import "signals"
+import "ui"
+import "view"
+
+/// Two Spaces of the Profile in use ("Home" with an icon) and one of another, with or without `updateSpaceV1`.
+fn sex_json(caps~ : Bool = true, otr~ : Bool = false, overlay~ : Bool = false, dark~ : Bool = false) -> String {
+  "{\"windowId\":\"w-se\",\"darkMode\":\{dark},\"isOffTheRecord\":\{otr},\"activeProfileId\":\"Default\",\"activeSpaceId\":\"sp-a\",\"activeTabId\":1," +
+  (if caps { "\"hostCaps\":{\"popupV1\":true,\"updateSpaceV1\":true}," } else { "\"hostCaps\":{\"popupV1\":true}," }) +
+  (if overlay { "\"overlay\":{\"open\":true,\"seq\":1,\"intent\":\"settings\",\"scope\":\"all\",\"initialQuery\":\"\"}," } else { "" }) +
+  "\"profiles\":[{\"id\":\"Default\",\"name\":\"Personal\",\"active\":true},{\"id\":\"p2\",\"name\":\"Studio\"}]," +
+  "\"spaces\":[{\"id\":\"sp-a\",\"name\":\"Home\",\"profileId\":\"Default\",\"icon\":\"icon:star\",\"theme\":{\"points\":[{\"x\":0.6,\"y\":0.3,\"color\":\"#e8a33d\"}],\"mode\":\"auto\",\"grain\":0,\"intensity\":0.8}}," +
+  "{\"id\":\"sp-b\",\"name\":\"Work\",\"profileId\":\"Default\"},{\"id\":\"sp-c\",\"name\":\"Reading\",\"profileId\":\"p2\"}]," +
+  "\"tabs\":[{\"id\":1,\"title\":\"Alpha\",\"url\":\"https://alpha.test/\",\"spaceId\":\"sp-a\"}]}"
+}
+
+/// A store whose calls are kept and tracked as the host's requests (ids from 700; `rid` the last updateSpace's).
+fn sex_store(calls : Array[String], rid : signals::Ref[Int64], json~ : String = sex_json()) -> SidebarStore {
+  let next : signals::Ref[Int64] = signals::ref_new(700L)
+  let me : signals::Ref[Option[SidebarStore]] = signals::ref_new(None)
+  let store = SidebarStore::new(15300, fn(m, p) {
+    if m == "setFrameColor" { return }
+    calls.push(m + ":" + p)
+    if me.v is Some(st) { st.track_invoke(next.v, m) }
+    if m == "updateSpace" { rid.v = next.v }
+    next.v = next.v + 1L
+  }, fn(_, _, _, _) { () })
+  me.v = Some(store)
+  store.apply_snapshot(parse_snapshot_json(json))
+  store
+}
+
+fn sex_updates(calls : Array[String]) -> Array[String] {
+  let out : Array[String] = []
+  for c in calls { if c.starts_with("updateSpace:") { out.push(c.slice(12, c.length())) } }
+  out
+}
+
+fn sex_library(store : SidebarStore, w : Double) -> ui::Tester {
+  let t = ui::Tester::tree(fn(root : view::View) -> Unit { build_sidebar_view(root, store) }, w=w, h=720.0, theme=lg::ui_theme, fanout_limit=64)
+  t.draw()
+  t.click(view::Role::Button, label="Library")
+  t.run_for(400.0)
+  t.click(view::Role::Button, label="Spaces")
+  t.run_for(300.0)
+  t
+}
+
+/// Light and dark: every word readable, no shadow cut, the shell's craft whole, no signal feeding more than 64.
+fn sex_audit(t : ui::Tester, label : String, overlay~ : Bool = false) -> Unit {
+  for dark in [false, true] {
+    lg::set_dark(Some(dark))
+    t.draw()
+    t.run_for(200.0)
+    let tag = label + (if dark { " dark" } else { " light" })
+    debug_assert(t.contrast_faults().length() == 0, tag + " contrast: " + t.contrast_faults().join("; "))
+    t.assert_shadow_clip(sigma=2.5, include_viewport=true, label=tag)
+    lg::assert_apple_ui(t, label=tag, allow_large_overlay=overlay)
+  }
+  lg::set_dark(Some(false))
+  t.draw()
+  debug_assert(t.fanout_faults().length() == 0, label + ": no signal feeds more than 64: " + t.fanout_faults().join("; "))
+}
+
+test "updateSpace: only what changed, an icon of \"\" for the default, and hostCaps.updateSpaceV1 read" {
+  debug_assert(json_obj_update_space("sp-a", Some("Work"), None) == "{\"id\":\"sp-a\",\"name\":\"Work\"}", "name")
+  debug_assert(json_obj_update_space("sp-a", None, Some("🚀")) == "{\"id\":\"sp-a\",\"icon\":\"🚀\"}", "emoji")
+  debug_assert(json_obj_update_space("sp-a", None, Some("")) == "{\"id\":\"sp-a\",\"icon\":\"\"}", "default icon")
+  debug_assert(json_obj_update_space("sp-\"a", Some("A \"B\""), Some("icon:heart")) == "{\"id\":\"sp-\\\"a\",\"name\":\"A \\\"B\\\"\",\"icon\":\"icon:heart\"}", "escaped, both")
+  debug_assert(parse_snapshot_json(sex_json()).update_space_capable && !parse_snapshot_json(sex_json(caps=false)).update_space_capable, "hostCaps")
+}
+
+test "Library Spaces: the pen opens the row's editor; icon and name go with one updateSpace, once; a reply closes it" {
+  with_zan_test_globals(fn() {
+    let calls : Array[String] = []
+    let rid : signals::Ref[Int64] = signals::ref_new(0L)
+    let store = sex_store(calls, rid)
+    let t = sex_library(store, 280.0)
+    // (each Space's icon on its tile; the pen and the icon's own button beside the theme's)
+    debug_assert(t.query(view::Role::Button, label="Edit Space Work") is Some(_) && t.query(view::Role::Button, label="Change Icon of Space Home") is Some(_), "entries")
+    sex_audit(t, "library spaces")
+    t.click(view::Role::Button, label="Edit Space Work")
+    t.run_for(200.0)
+    debug_assert(t.query(view::Role::Group, label="Edit Space Work") is Some(_) && store.space_edit.name.text() == "Work", "the editor, the name in it")
+    debug_assert(t.focused() is Some(f) && f.label == "Space Name", "the keys in the name")
+    // The icon, from the same picker Create a Space has: a glyph.
+    t.click(view::Role::Button, label="Space Icon")
+    t.run_for(250.0)
+    debug_assert(t.query(view::Role::Dialog, label="Space Icon") is Some(_), "the picker")
+    sex_audit(t, "library space icon picker")
+    t.click(view::Role::Button, label="Icon")
+    t.click(view::Role::Button, label="heart")
+    t.run_for(200.0)
+    debug_assert(store.space_edit.icon.get() == "icon:heart" && store.space_edit.picker.get() == 0 && sex_updates(calls).length() == 0, "picked, not yet sent")
+    debug_assert(t.focused() is Some(f) && f.label == "Space Name", "the keys back in the name: \{match t.focused() { Some(f) => f.label; None => "none" }}")
+    t.act(view::Role::TextField, view::Action::SetText("Garden"), label="Space Name")
+    t.key(ui::key_enter)
+    t.key(ui::key_enter)
+    t.click(view::Role::Button, label="Save Space")
+    debug_assert(sex_updates(calls) == ["{\"id\":\"sp-b\",\"name\":\"Garden\",\"icon\":\"icon:heart\"}"], "one updateSpace: " + calls.join(","))
+    store.handle_invoke_reply(rid.v, true, "true")
+    t.run_for(200.0)
+    debug_assert(store.space_edit.id.v == "" && t.query(view::Role::Group, label="Edit Space Work") is None, "a yes closes it")
+    // A stale reply (an editor since closed) answers nothing.
+    store.handle_invoke_reply(rid.v, false, "\"space_not_found\"")
+    debug_assert(store.space_edit.error.get() == "", "stale")
+    t.dispose()
+  })
+}
+
+test "Library Spaces: a press on a Space's icon opens the picker alone, a pick kept at once; No Icon restores the default" {
+  with_zan_test_globals(fn() {
+    let calls : Array[String] = []
+    let rid : signals::Ref[Int64] = signals::ref_new(0L)
+    let store = sex_store(calls, rid)
+    let t = sex_library(store, 320.0)
+    t.click(view::Role::Button, label="Change Icon of Space Work")
+    t.run_for(250.0)
+    debug_assert(t.query(view::Role::Dialog, label="Space Icon") is Some(_) && t.query(view::Role::Group, label="Edit Space Work") is None, "the picker, no editor")
+    t.type_text("rock")
+    t.run_for(50.0)
+    t.click(view::Role::Button, label="rocket")
+    t.run_for(250.0)
+    debug_assert(sex_updates(calls) == ["{\"id\":\"sp-b\",\"icon\":\"🚀\"}"], "an emoji kept at once: " + calls.join(","))
+    store.handle_invoke_reply(rid.v, true, "true")
+    // The default back: No Icon on a Space that has one.
+    calls.clear()
+    t.click(view::Role::Button, label="Change Icon of Space Home")
+    t.run_for(250.0)
+    debug_assert(store.space_edit.icon.get() == "icon:star", "the picker starts from its icon")
+    t.click(view::Role::Button, label="No Icon")
+    t.run_for(250.0)
+    debug_assert(sex_updates(calls) == ["{\"id\":\"sp-a\",\"icon\":\"\"}"], "No Icon: " + calls.join(","))
+    store.handle_invoke_reply(rid.v, true, "true")
+    // Escape closes the picker and with it the editor, nothing sent; the Library stays.
+    calls.clear()
+    t.click(view::Role::Button, label="Change Icon of Space Work")
+    t.run_for(250.0)
+    t.key(ui::key_escape)
+    t.run_for(250.0)
+    debug_assert(store.space_edit.id.v == "" && store.space_edit.picker.get() == 0 && store.library_open.get() && sex_updates(calls).length() == 0, "Escape: nothing")
+    t.dispose()
+  })
+}
+
+test "Library Spaces: an empty name is not sent, Escape leaves the editor, a refusal is said, the host's snapshot closes it with the Space" {
+  with_zan_test_globals(fn() {
+    let calls : Array[String] = []
+    let rid : signals::Ref[Int64] = signals::ref_new(0L)
+    let store = sex_store(calls, rid)
+    let t = sex_library(store, 280.0)
+    t.click(view::Role::Button, label="Edit Space Work")
+    t.run_for(200.0)
+    t.act(view::Role::TextField, view::Action::SetText("   "), label="Space Name")
+    t.key(ui::key_enter)
+    t.run_for(100.0)
+    debug_assert(sex_updates(calls).length() == 0 && store.space_edit.error.get() == "Enter a space name", "empty: nothing sent")
+    debug_assert(t.query(view::Role::Status, label="Edit Space") is Some(_), "said under the list")
+    // (nothing changed: nothing sent, the editor closes)
+    t.act(view::Role::TextField, view::Action::SetText("Work"), label="Space Name")
+    t.key(ui::key_enter)
+    debug_assert(sex_updates(calls).length() == 0 && store.space_edit.id.v == "", "unchanged: closed, nothing sent")
+    // Escape leaves it, the Library kept.
+    t.click(view::Role::Button, label="Edit Space Work")
+    t.run_for(200.0)
+    t.act(view::Role::TextField, view::Action::SetText("Errands"), label="Space Name")
+    t.key(ui::key_escape)
+    t.run_for(200.0)
+    debug_assert(store.space_edit.id.v == "" && store.library_open.get() && sex_updates(calls).length() == 0, "Escape: left")
+    // Refused: said, the editor and what was typed kept.
+    t.click(view::Role::Button, label="Edit Space Work")
+    t.run_for(200.0)
+    t.act(view::Role::TextField, view::Action::SetText("A very long name"), label="Space Name")
+    t.key(ui::key_enter)
+    store.handle_invoke_reply(rid.v, false, "\"name_too_long\"")
+    t.run_for(100.0)
+    debug_assert(store.space_edit.error.get() == "Space names can be up to 128 characters" && store.space_edit.name.text() == "A very long name", "refused: " + store.space_edit.error.get())
+    sex_audit(t, "library space editor refused")
+    // The Space gone from the host's snapshot: its editor with it.
+    store.apply_snapshot(parse_snapshot_json(sex_json().replace(",{\"id\":\"sp-b\",\"name\":\"Work\",\"profileId\":\"Default\"}", "")))
+    t.run_for(200.0)
+    debug_assert(store.space_edit.id.v == "", "gone with the Space")
+    t.dispose()
+  })
+}
+
+test "Library Spaces: the editor and its picker fit a narrow sidebar; nothing to edit without updateSpaceV1 or in a private window" {
+  with_zan_test_globals(fn() {
+    for w in [180.0, 240.0] {
+      let store = sex_store([], signals::ref_new(0L))
+      let t = sex_library(store, w)
+      t.click(view::Role::Button, label="Edit Space Work")
+      t.run_for(200.0)
+      let (fx, _, fw, _) = t.get(view::Role::TextField, label="Space Name").rect
+      debug_assert(fw >= 48.0 && fx + fw <= w, "\{w}: the name has room: \{fx}+\{fw}")
+      debug_assert((t.query(view::Role::Button, label="Save Space") is Some(_)) == (w >= 240.0), "\{w}: Save where there is room")
+      t.click(view::Role::Button, label="Space Icon")
+      t.run_for(300.0)
+      let (x, _, cw, _) = t.get(view::Role::Dialog, label="Space Icon").rect
+      debug_assert(x >= 0.0 && x + cw <= w, "\{w}: the picker inside: \{x}+\{cw}")
+      sex_audit(t, "library space editor \{w}")
+      t.dispose()
+    }
+    for json in [sex_json(caps=false), sex_json(otr=true)] {
+      let store = sex_store([], signals::ref_new(0L), json~)
+      let t = sex_library(store, 280.0)
+      debug_assert(t.query(view::Role::Button, label="Edit Space Work") is None && t.query(view::Role::Button, label="Change Icon of Space Work") is None, "no entry")
+      zan_space_edit_open(store, "library", "sp-b", SPACE_EDIT_ROW)
+      debug_assert(store.space_edit.id.v == "", "nor opened")
+      t.dispose()
+    }
+    // A host that stops offering it closes an editor open.
+    let store = sex_store([], signals::ref_new(0L))
+    zan_space_edit_open(store, "library", "sp-b", SPACE_EDIT_ROW)
+    store.apply_snapshot(parse_snapshot_json(sex_json(caps=false)))
+    debug_assert(store.space_edit.id.v == "", "closed with the host's leave")
+  })
+}
+
+test "Settings Spaces: the pen edits the name, the avatar the icon under the row; Escape and Cancel leave it; none without updateSpaceV1" {
+  with_zan_test_globals(fn() {
+    let calls : Array[String] = []
+    let rid : signals::Ref[Int64] = signals::ref_new(0L)
+    let store = sex_store(calls, rid, json=sex_json(overlay=true))
+    let t = ui::Tester::tree(fn(root : view::View) -> Unit { build_overlay_view(root, store) }, w=940.0, h=1400.0, theme=lg::ui_theme, fanout_limit=64)
+    t.run_for(300.0)
+    // (pressed as the keys or a reader would: the dialog's rows lie past what its scroll shows)
+    let press = fn(label : String) { t.act(view::Role::Button, view::Action::Activate, label=label); t.draw() }
+    sex_audit(t, "settings spaces", overlay=true)
+    // The name: the pen, the row's field, Enter.
+    press("Edit Space Work")
+    t.run_for(200.0)
+    debug_assert(store.space_edit.name.text() == "Work" && t.query(view::Role::Button, label="Save Space Work") is Some(_), "the row's editor")
+    t.act(view::Role::TextField, view::Action::SetText("Errands"), label="Space Name")
+    t.key(ui::key_enter)
+    debug_assert(sex_updates(calls) == ["{\"id\":\"sp-b\",\"name\":\"Errands\"}"], "the name alone: " + calls.join(","))
+    store.handle_invoke_reply(rid.v, true, "true")
+    t.run_for(200.0)
+    debug_assert(store.space_edit.id.v == "", "closed")
+    // Name and icon together: the pen, then the avatar opens the picker under the row.
+    calls.clear()
+    press("Edit Space Work")
+    t.run_for(200.0)
+    press("Space Icon")
+    t.run_for(200.0)
+    debug_assert(t.query(view::Role::Group, label="Space Icon") is Some(_), "the picker under the row")
+    sex_audit(t, "settings space editor picker", overlay=true)
+    press("rocket")
+    t.act(view::Role::TextField, view::Action::SetText("Trips"), label="Space Name")
+    press("Save Space Work")
+    debug_assert(sex_updates(calls) == ["{\"id\":\"sp-b\",\"name\":\"Trips\",\"icon\":\"🚀\"}"], "both: " + calls.join(","))
+    store.handle_invoke_reply(rid.v, false, "\"global_store_unavailable\"")
+    t.run_for(100.0)
+    debug_assert(t.query(view::Role::Status, label="Edit Space") is Some(_) && store.space_edit.error.get() == "Spaces can't be changed in this window", "refused, said under the row")
+    sex_audit(t, "settings space editor refused", overlay=true)
+    press("Cancel Editing Space")
+    t.run_for(100.0)
+    debug_assert(store.space_edit.id.v == "", "Cancel")
+    // The icon alone, from the avatar: kept at once; Escape before a pick leaves it, Settings open.
+    calls.clear()
+    press("Change Icon of Space Home")
+    t.run_for(200.0)
+    press("Icon")
+    press("No Icon")
+    debug_assert(sex_updates(calls) == ["{\"id\":\"sp-a\",\"icon\":\"\"}"], "No Icon: " + calls.join(","))
+    store.handle_invoke_reply(rid.v, true, "true")
+    press("Change Icon of Space Work")
+    t.run_for(200.0)
+    t.key(ui::key_escape)
+    t.run_for(100.0)
+    debug_assert(store.space_edit.id.v == "" && store.overlay_open.get(), "Escape: the picker gone, Settings kept")
+    // Without the host's leave: the avatars are only avatars, no pen.
+    store.apply_snapshot(parse_snapshot_json(sex_json(caps=false, overlay=true)))
+    t.run_for(200.0)
+    debug_assert(t.query(view::Role::Button, label="Edit Space Work") is None && t.query(view::Role::Button, label="Change Icon of Space Home") is None, "none")
+    t.dispose()
+  })
+}
+
+test "Library Spaces: the current Space's line stays whole beside its two buttons at 260/280pt; another Profile's Space has no editor" {
+  with_zan_test_globals(fn() {
+    for w in [260.0, 280.0, 300.0, 320.0] {
+      let store = sex_store([], signals::ref_new(0L))
+      let t = sex_library(store, w)
+      let pen = t.get(view::Role::Button, label="Edit Space Home").rect
+      let line = t.lines_of("Current · ")
+      let r = t.rect_of("Current · Person").unwrap_or((0.0, 0.0, 0.0, 0.0))
+      debug_assert(line == ["Current · Personal"], "\{w}: the line whole, not cut: \{line.join("|")} at \{r.0}+\{r.2}, the pen at \{pen.0}")
+      match t.rect_of("Current · Personal") {
+        Some((x, _, lw, _)) => debug_assert(x + lw <= pen.0, "\{w}: the line \{x}+\{lw} before the pen at \{pen.0}")
+        None => debug_assert(false, "\{w}: no Current · Personal")
+      }
+      // (Reading is Studio's: the host writes only the Profile in use's Spaces)
+      debug_assert(t.query(view::Role::Button, label="Edit Space Reading") is None && t.query(view::Role::Button, label="Change Icon of Space Reading") is None, "\{w}: another Profile's")
+      zan_space_edit_open(store, "library", "sp-c", SPACE_EDIT_ROW)
+      debug_assert(store.space_edit.id.v == "", "nor opened")
+      t.dispose()
+    }
+    // (the Profile in use switched: its Spaces, and an editor open on the other's closed)
+    let store = sex_store([], signals::ref_new(0L))
+    zan_space_edit_open(store, "library", "sp-b", SPACE_EDIT_ROW)
+    store.apply_snapshot(parse_snapshot_json(sex_json().replace("\"activeProfileId\":\"Default\"", "\"activeProfileId\":\"p2\"")))
+    debug_assert(store.space_edit.id.v == "" && zan_space_can_edit(store, "sp-c") && !zan_space_can_edit(store, "sp-b"), "Studio's now")
+    // ("" is Default's)
+    let bare = sex_store([], signals::ref_new(0L), json=sex_json().replace(",\"profileId\":\"Default\"}", "}"))
+    debug_assert(zan_space_can_edit(bare, "sp-b"), "no profileId: Default's")
+  })
+}
+
+test "Space icon pickers stay whole in a narrow or short sidebar, the Icon page scrolled in its own list; the Library leaving takes its picker at once" {
+  with_zan_test_globals(fn() {
+    for size in [(180.0, 720.0), (240.0, 380.0)] {
+      let (w, h) = size
+      let store = sex_store([], signals::ref_new(0L))
+      let t = ui::Tester::tree(fn(root : view::View) -> Unit { build_sidebar_view(root, store) }, w=w, h=h, theme=lg::ui_theme, fanout_limit=64)
+      t.draw()
+      t.click(view::Role::Button, label="Library")
+      t.run_for(400.0)
+      t.click(view::Role::Button, label="Spaces")
+      t.run_for(300.0)
+      t.click(view::Role::Button, label="Change Icon of Space Work")
+      t.run_for(300.0)
+      for page in ["Emoji", "Icon"] {
+        t.click(view::Role::Button, label=page)
+        t.run_for(300.0)
+        let (x, y, cw, ch) = t.get(view::Role::Dialog, label="Space Icon").rect
+        debug_assert(x >= 0.0 && x + cw <= w && y >= 0.0 && y + ch <= h, "\{w}x\{h} \{page}: \{x},\{y} \{cw}x\{ch} inside")
+        t.assert_shadow_clip(sigma=2.5, include_viewport=true, label="space icon picker \{w}x\{h} \{page}")
+      }
+      debug_assert(t.scroll_faults().length() == 0, "\{w}x\{h}: scrolls")
+      // The Library closed under it: the picker gone at once.
+      store.library_open.set(false)
+      t.draw()
+      debug_assert(t.query(view::Role::Dialog, label="Space Icon") is None && store.space_edit.id.v == "", "\{w}x\{h}: gone with the Library")
+      t.dispose()
+    }
+  })
+}
+
+test "Space edits move between places: Settings taking it closes the Library's picker; an icon refused in Settings goes back, its avatar opens the picker again" {
+  with_zan_test_globals(fn() {
+    let calls : Array[String] = []
+    let rid : signals::Ref[Int64] = signals::ref_new(0L)
+    let store = sex_store(calls, rid)
+    let t = sex_library(store, 280.0)
+    t.click(view::Role::Button, label="Change Icon of Space Work")
+    t.run_for(300.0)
+    debug_assert(t.query(view::Role::Dialog, label="Space Icon") is Some(_), "the Library's picker")
+    zan_space_edit_open(store, "settings", "sp-a", SPACE_EDIT_ICON)
+    t.run_for(300.0)
+    debug_assert(t.query(view::Role::Dialog, label="Space Icon") is None && store.space_edit.place.get() == "settings", "the Library's picker gone, Settings' now")
+    t.dispose()
+    zan_space_edit_close(store)
+    // Settings: an icon picked alone, refused.
+    store.apply_snapshot(parse_snapshot_json(sex_json(overlay=true)))
+    let s = ui::Tester::tree(fn(root : view::View) -> Unit { build_overlay_view(root, store) }, w=940.0, h=1400.0, theme=lg::ui_theme, fanout_limit=64)
+    s.run_for(300.0)
+    let press = fn(label : String) { s.act(view::Role::Button, view::Action::Activate, label=label); s.draw() }
+    calls.clear()
+    press("Change Icon of Space Work")
+    press("rocket")
+    debug_assert(sex_updates(calls) == ["{\"id\":\"sp-b\",\"icon\":\"🚀\"}"], calls.join(","))
+    store.handle_invoke_reply(rid.v, false, "\"invalid_icon\"")
+    s.run_for(100.0)
+    debug_assert(store.space_edit.icon.get() == "" && store.space_edit.error.get() != "", "the Space's own icon back, the refusal said")
+    debug_assert(s.query(view::Role::Status, label="Edit Space") is Some(_), "said")
+    press("Change Icon of Space Work")
+    debug_assert(store.space_edit.picker.get() == 1 && store.space_edit.error.get() == "", "the avatar opens the picker anew")
+    press("grinning")
+    debug_assert(sex_updates(calls).length() == 2, "and a pick goes: " + calls.join(","))
+    // (another Profile's row: no pen, its column kept)
+    debug_assert(s.query(view::Role::Button, label="Edit Space Reading") is None && s.query(view::Role::Button, label="Change Icon of Space Reading") is None, "Studio's Space")
+    let (_, _, _, _) = s.get(view::Role::Button, label="Delete Space Reading").rect
+    debug_assert(s.get(view::Role::Button, label="Delete Space Reading").rect.0 == s.get(view::Role::Button, label="Delete Space Home").rect.0, "Delete in one column")
+    s.dispose()
+  })
+}
+
+test "Space icon picker: the Icon page searches its glyphs by name and words, and scrolls through all of them a row at a time" {
+  with_zan_test_globals(fn() {
+    let calls : Array[String] = []
+    let rid : signals::Ref[Int64] = signals::ref_new(0L)
+    let store = sex_store(calls, rid)
+    let t = sex_library(store, 280.0)
+    t.click(view::Role::Button, label="Change Icon of Space Work")
+    t.run_for(300.0)
+    t.click(view::Role::Button, label="Icon")
+    t.run_for(300.0)
+    debug_assert(t.focused() is Some(f) && f.label == "Search Icons", "the keys in its search")
+    let shown = fn() -> Int {
+      let mut n = 0
+      for b in t.all(view::Role::Button, within=t.get(view::Role::Dialog, label="Space Icon")) {
+        if b.label != "Emoji" && b.label != "Icon" { n += 1 }
+      }
+      n
+    }
+    // (made only as far as it is scrolled: five rows of six and the one coming)
+    debug_assert(shown() <= 42 && t.query(view::Role::Button, label="No Icon") is Some(_), "rows made as they are seen: \{shown()}")
+    t.type_text("travel")
+    t.run_for(100.0)
+    for n in ["plane", "suitcase"] { debug_assert(t.query(view::Role::Button, label=n) is Some(_), "travel finds \{n}") }
+    debug_assert(t.query(view::Role::Button, label="No Icon") is None && t.query(view::Role::Button, label="heart") is None, "only what it finds")
+    t.act(view::Role::TextField, view::Action::SetText("brai"), label="Search Icons")
+    t.run_for(100.0)
+    t.click(view::Role::Button, label="brain")
+    t.run_for(300.0)
+    debug_assert(sex_updates(calls) == ["{\"id\":\"sp-b\",\"icon\":\"icon:brain\"}"], "a glyph found by its name: " + calls.join(","))
+    store.handle_invoke_reply(rid.v, true, "true")
+    // Scrolled to its end: its last glyph there, whole, the card's shadow unclipped.
+    t.click(view::Role::Button, label="Change Icon of Space Work")
+    t.run_for(300.0)
+    t.click(view::Role::Button, label="Icon")
+    t.run_for(300.0)
+    let _ = t.scroll_all_to_end()
+    t.run_for(300.0)
+    let last = shell_ui::SHELL_SPACE_ICONS[shell_ui::SHELL_SPACE_ICONS.length() - 1].0
+    let (_, cy, _, ch) = t.get(view::Role::Dialog, label="Space Icon").rect
+    let (_, ly, _, lh) = t.get(view::Role::Button, label=last).rect
+    debug_assert(ly >= cy && ly + lh <= cy + ch, "\{last} scrolled to, inside the card")
+    debug_assert(t.scroll_faults().length() == 0, "scrolls")
+    sex_audit(t, "space icon page scrolled")
+    t.dispose()
+  })
+}
+
+test "Space icon picker: closed by Escape it keeps its page and its height as it goes, steady to the last frame; a search finding nothing says so" {
+  with_zan_test_globals(fn() {
+    let store = sex_store([], signals::ref_new(0L))
+    let t = sex_library(store, 280.0)
+    for page in ["Icon", "Emoji"] {
+      t.click(view::Role::Button, label="Change Icon of Space Work")
+      t.run_for(300.0)
+      t.click(view::Role::Button, label=page)
+      t.run_for(300.0)
+      t.key(ui::key_escape)
+      // (frame by frame on its way out: the page it showed whole as it fades, never a frame of it collapsed: sizes_steady)
+      for _ in 0..<4 { t.frame(ms=1000.0 / 60.0) }
+      t.run_for(300.0)
+      debug_assert(t.query(view::Role::Dialog, label="Space Icon") is None && store.space_edit.id.v == "", "\{page}: gone")
+    }
+    t.dispose()
+    // (Create a Space's, closed by a press beside it)
+    let cs = sex_store([], signals::ref_new(0L))
+    let c = ui::Tester::tree(fn(root : view::View) -> Unit { build_sidebar_view(root, cs) }, w=280.0, h=720.0, theme=lg::ui_theme, fanout_limit=64)
+    c.draw()
+    zan_open_create_space(cs)
+    c.run_for(300.0)
+    for page in ["Icon", "Emoji"] {
+      c.click(view::Role::Button, label="Space Icon")
+      c.run_for(300.0)
+      c.click(view::Role::Button, label=page)
+      c.run_for(300.0)
+      c.tap(270.0, 640.0)
+      for _ in 0..<4 { c.frame(ms=1000.0 / 60.0) }
+      c.run_for(300.0)
+      debug_assert(c.query(view::Role::Dialog, label="Space Icon") is None, "Create a Space's \{page}: gone")
+    }
+    c.dispose()
+    let t = sex_library(sex_store([], signals::ref_new(0L)), 280.0)
+    t.click(view::Role::Button, label="Change Icon of Space Work")
+    t.run_for(300.0)
+    t.click(view::Role::Button, label="Icon")
+    t.run_for(300.0)
+    t.type_text("zzzzz")
+    t.run_for(100.0)
+    debug_assert(t.find("No matches") is Some(_), "nothing found, said")
+    sex_audit(t, "space icon picker no matches")
+    t.dispose()
+  })
+}

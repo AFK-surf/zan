@@ -241,6 +241,8 @@ pub struct SidebarSnapshot {
   pub tab_batch_v2 : Bool
   ///| The host supports dragging a sidebar tab out over the WebView / other windows (`tabDragUpdate`: webviewSplitDragV1).
   pub webview_split_drag_capable : Bool
+  ///| The host changes a Space's name and icon (`updateSpace`, hostCaps.updateSpaceV1): what their editor waits for.
+  pub update_space_capable : Bool
   pub popup_surface : Option[PopupMenuState]
   pub popup_closed : Option[PopupCloseReceipt]
   pub window_id : String
@@ -308,7 +310,7 @@ pub struct SidebarSnapshot {
 
 pub fn SidebarSnapshot::empty() -> SidebarSnapshot {
   SidebarSnapshot::{
-    popup_capable:false, tab_batch_capable:false, tab_batch_v2:false, webview_split_drag_capable:false, popup_surface:None, popup_closed:None,
+    popup_capable:false, tab_batch_capable:false, tab_batch_v2:false, webview_split_drag_capable:false, update_space_capable:false, popup_surface:None, popup_closed:None,
     window_id: "",
     active_profile_id: "",
     active_space_id: "",
@@ -1063,6 +1065,7 @@ pub fn parse_snapshot_packet(raw : String) -> SnapshotPacket {
   let mut tab_batch_capable = false
   let mut tab_batch_v2 = false
   let mut webview_split_drag_capable = false
+  let mut update_space_capable = false
   let mut popup_closed = None
   let mut popup_surface = None
   let mut is_ov_only = false
@@ -1169,7 +1172,7 @@ pub fn parse_snapshot_packet(raw : String) -> SnapshotPacket {
       overlay = ov
       popup_surface = menu
     }
-    else if sj_key_eq(j, "hostCaps") { let (p, b, b2, wsd) = sj_host_caps(j); popup_capable = p; tab_batch_capable = b; tab_batch_v2 = b2; webview_split_drag_capable = wsd }
+    else if sj_key_eq(j, "hostCaps") { let (p, b, b2, wsd, us) = sj_host_caps(j); popup_capable = p; tab_batch_capable = b; tab_batch_v2 = b2; webview_split_drag_capable = wsd; update_space_capable = us }
     else if sj_key_eq(j, "popupClosed") { popup_closed = sj_popup_close(j) }
     else if sj_key_eq(j, "omnibox") {
       omnibox_seq = 0
@@ -1222,7 +1225,7 @@ pub fn parse_snapshot_packet(raw : String) -> SnapshotPacket {
     }
   }
   SnapshotPacket::FullSnapshot(SidebarSnapshot::{
-    popup_capable, tab_batch_capable, tab_batch_v2, webview_split_drag_capable, popup_surface, popup_closed,
+    popup_capable, tab_batch_capable, tab_batch_v2, webview_split_drag_capable, update_space_capable, popup_surface, popup_closed,
     window_id, active_profile_id, active_space_id, is_off_the_record, favicon_scope,
     dark_mode, has_dark_mode, active_tab_id, active_url, active_is_placeholder, ntp_focus_seq, active_security_level,
     active_site_permissions, active_pwa_state, active_pwa_name, can_go_back, can_go_forward,
@@ -1386,6 +1389,23 @@ fn space_theme_params(t : proto::SpaceTheme) -> SpaceThemeParams {
     points.push(SpaceThemePointParams::{ x: p.x, y: p.y, color: proto::space_theme_hex(p.rgba) })
   }
   SpaceThemeParams::{ points, mode: t.mode.name(), grain: t.grain, intensity: t.intensity }
+}
+
+/// Encodes `{"id", "name", "icon"}` for `updateSpace`: only what changed (`name` / `icon` None left out; an icon of ""
+/// gives the Space its default back).
+pub fn json_obj_update_space(id : String, name : Option[String], icon : Option[String]) -> String {
+  let sb = StringBuilder()
+  jw_key(sb, "id")
+  json::write(sb, id)
+  if name is Some(n) {
+    jw_key(sb, "name")
+    json::write(sb, n)
+  }
+  if icon is Some(i) {
+    jw_key(sb, "icon")
+    json::write(sb, i)
+  }
+  jw_end(sb)
 }
 
 /// Encodes `{"name", "profileId", "icon", "theme"}` for `createSpace` (`profileId` and `icon` left out when "", `theme`
@@ -1702,6 +1722,8 @@ pub struct SidebarStore {
   pub sidebar_new_space_field : ui::Field
   ///| Create a Space in the sidebar: its icon, Profile, pickers and the landing of the Space it made (create_space.pion).
   pub create_space : CreateSpaceState
+  ///| A Space's name and icon edited in the Library or Settings (space_edit.pion).
+  pub space_edit : SpaceEditState
   pub new_folder_field : ui::Field
   pub pending_invokes : Map[Int64, (String, String, Int, Int)]
   pub pending_select_fav_fid : signals::Ref[String]
@@ -1894,6 +1916,7 @@ pub fn SidebarStore::new(
     new_space_field: ui::Field::new(),
     sidebar_new_space_field: ui::Field::new(),
     create_space: CreateSpaceState::new(),
+    space_edit: SpaceEditState::new(),
     new_folder_field: ui::Field::new(),
     pending_invokes: Map::new(),
     pending_select_fav_fid: signals::ref_new(""),
@@ -2069,7 +2092,7 @@ pub fn SidebarStore::folder_tabs_signal(self : SidebarStore, fid : String) -> si
 }
 
 pub fn SidebarStore::track_invoke(self : SidebarStore, req_id : Int64, method : String) -> Unit {
-  let sp_epoch = if method == "createSpace" && self.new_space_in_flight.v { self.new_space_epoch.v } else if method == "popupClose" && self.popup.closing.v is Some(old) { old.epoch } else if method.starts_with("popup") { self.popup.epoch.v } else if method == "tabDragUpdate" { self.external_drag_epoch.v } else { 0 }
+  let sp_epoch = if method == "createSpace" && self.new_space_in_flight.v { self.new_space_epoch.v } else if method == "updateSpace" { self.space_edit.epoch.v } else if method == "popupClose" && self.popup.closing.v is Some(old) { old.epoch } else if method.starts_with("popup") { self.popup.epoch.v } else if method == "tabDragUpdate" { self.external_drag_epoch.v } else { 0 }
   self.pending_invokes[req_id] = (method, self.active_profile_id.get(), self.last_overlay_seq.v, sp_epoch)
   if self.split_ahead_calling.v {
     self.split_ahead_req.v = req_id
@@ -2128,6 +2151,14 @@ fn format_invoke_error(method : String, raw_payload : String) -> String {
     "Select both tabs of a split view to move it"
   } else if code == "space_not_found" {
     "That space is no longer available"
+  } else if code == "missing_name" {
+    "Enter a space name"
+  } else if code == "name_too_long" {
+    "Space names can be up to 128 characters"
+  } else if code == "invalid_icon" || code == "invalid_name" {
+    "That can't be used for a space"
+  } else if code == "global_store_unavailable" {
+    "Spaces can't be changed in this window"
   } else if method == "copyCurrentUrl" {
     "Could not copy the current URL"
   } else if code != "" && code != "null" {
@@ -2262,6 +2293,10 @@ pub fn SidebarStore::handle_invoke_reply(
       }
       self.status_notice.set(""); self.new_space_open.set(false); self.new_space_epoch.v += 1
     } else { self.status_notice.set(format_invoke_error(method, payload_json)) }
+    return
+  }
+  if method == "updateSpace" {
+    zan_space_edit_reply(self, origin_space_epoch, ok, payload_json)
     return
   }
   if origin_overlay_seq != self.last_overlay_seq.v {
@@ -2471,6 +2506,7 @@ pub fn SidebarStore::apply_overlay_only(self : SidebarStore, ov : OverlayState) 
       self.confirm_delete_profile_id.set("")
       self.confirm_delete_space_id.set("")
       self.rename_profile_id.set("")
+      zan_space_edit_drop(self, "settings")
       reset_field_clean(self.rename_profile_field, "")
       self.omnibox_active.v = false
       self.omnibox_result_seq.set(0)
@@ -2499,6 +2535,7 @@ pub fn SidebarStore::apply_overlay_only(self : SidebarStore, ov : OverlayState) 
       self.confirm_delete_profile_id.set("")
       self.confirm_delete_space_id.set("")
       self.rename_profile_id.set("")
+      zan_space_edit_drop(self, "settings")
       set_field_if_changed(self.rename_profile_field, "")
       self.omnibox_active.v = false
       self.omnibox_result_seq.set(0)
@@ -2953,6 +2990,7 @@ fn SidebarStore::apply_snapshot_inner(self : SidebarStore, snap : SidebarSnapsho
   let prev_space = self.active_space_id.untracked()
   if prev_profile != "" && prev_profile != snap.active_profile_id {
     self.library_open.set(false)
+    zan_space_edit_close(self)
     self.new_folder_open.set(false)
     reset_field_clean(self.new_folder_field, "")
     // (Create a Space left, its draft and pickers with it; a Space landing goes on: its own move to another Profile)
@@ -2980,6 +3018,13 @@ fn SidebarStore::apply_snapshot_inner(self : SidebarStore, snap : SidebarSnapsho
   let confirm_space = self.confirm_delete_space_id.untracked()
   if confirm_space != "" && (cur_spaces.length() <= 1 || !has_str_id(cur_spaces, confirm_space)) {
     self.confirm_delete_space_id.set("")
+  }
+  // (a Space's editor goes with the Space, with the host's leave to change it: the Profile in use's alone, never in a
+  // private window)
+  self.space_edit.editable.set(zan_space_editable_ids(snap))
+  let editing = self.space_edit.id.v
+  if editing != "" && !self.space_edit.editable.has(editing) {
+    zan_space_edit_close(self)
   }
   let rename_target = self.rename_profile_id.untracked()
   if rename_target != "" && (snap.is_off_the_record || !has_str_id(cur_profiles, rename_target)) {
@@ -3202,6 +3247,7 @@ fn SidebarStore::apply_snapshot_inner(self : SidebarStore, snap : SidebarSnapsho
     self.confirm_delete_profile_id.set("")
     self.confirm_delete_space_id.set("")
     self.rename_profile_id.set("")
+    zan_space_edit_drop(self, "settings")
     reset_field_clean(self.rename_profile_field, "")
     self.overlay_seq.set(snap.overlay.seq)
     if snap.overlay.intent != "settings" {
@@ -3226,6 +3272,7 @@ fn SidebarStore::apply_snapshot_inner(self : SidebarStore, snap : SidebarSnapsho
     self.confirm_delete_profile_id.set("")
     self.confirm_delete_space_id.set("")
     self.rename_profile_id.set("")
+    zan_space_edit_drop(self, "settings")
     reset_field_clean(self.rename_profile_field, "")
     self.overlay_selected_index.set(
       default_overlay_selected_index(self.overlay_intent.untracked(), self.overlay_scope.untracked()),
@@ -3243,6 +3290,7 @@ fn SidebarStore::apply_snapshot_inner(self : SidebarStore, snap : SidebarSnapsho
     self.confirm_delete_profile_id.set("")
     self.confirm_delete_space_id.set("")
     self.rename_profile_id.set("")
+    zan_space_edit_drop(self, "settings")
     set_field_if_changed(self.rename_profile_field, "")
   }
   // Sync Chromium AutocompleteController results AFTER overlay_open /

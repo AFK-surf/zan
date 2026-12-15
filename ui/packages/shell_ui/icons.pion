@@ -77,7 +77,7 @@ pub fn shell_icon_filled(name : String) -> String {
 ///| Every icon name Zan draws, its host's page-menu glyphs (`GlyphForContextMenuCommand`) and the Setup's included:
 ///| each one is in ui/scripts/icon_map.txt, so a Central build never falls back to an invar glyph (icons_test.pion).
 pub fn shell_icon_names() -> Array[String] {
-  [
+  let names = [
     "alert-circle", "alert-circle-filled", "archive", "archive-filled", "arrow-down", "arrow-left", "arrow-right", "bell", "bookmark",
     "bookmark-filled", "bug", "camera", "camera-filled", "check", "check-circle", "check-circle-filled",
     "chevron-down", "chevron-left", "chevron-right", "chevron-up", "chevrons-up-down", "clipboard-filled", "clock",
@@ -93,6 +93,12 @@ pub fn shell_icon_names() -> Array[String] {
     "calendar-filled", "server-filled", "key-filled", "tag-filled", "users-filled", "video-filled", "image-filled",
     "mic-filled", "terminal-filled", "send-filled",
   ]
+  // (and every Space's glyph)
+  for g in SHELL_SPACE_ICONS {
+    let f = shell_icon_filled(g.0)
+    if !names.contains(f) { names.push(f) }
+  }
+  names
 }
 
 ///| The name of the icon pack this build draws: "central" or "invar".
@@ -126,10 +132,16 @@ pub fn shell_icon_shapes(
     None => ()
   }
   let shapes = icons::icon_shapes(name, size, ink, weight=weight)
-  // (a `<name>-filled` neither has, invar's few filled glyphs among them, draws as its outlined `<name>`)
-  if shapes.length() == 0 && name.ends_with("-filled") {
+  // (a `<name>-filled` neither has, invar's few filled glyphs among them, draws as its outlined `<name>`; a Space's
+  // glyph invar has not at all, as the open one standing in for it)
+  if shapes.length() > 0 {
+    shapes
+  } else if name.ends_with("-filled") {
     shell_icon_shapes(name.slice(0, name.length() - 7), size, ink, weight=weight)
   } else {
+    for g in SHELL_SPACE_ICONS {
+      if g.0 == name && g.2 != "" { return shell_icon_shapes(g.2, size, ink, weight=weight) }
+    }
     shapes
   }
 }
@@ -174,12 +186,100 @@ pub fn shell_icon_by(
   })
 }
 
-///| The glyphs a Space can carry as its icon ("icon:<name>"), in the order Create a Space's Icon page shows them;
-///| each drawn filled (`<name>-filled`, ui/scripts/icon_map.txt).
-pub let SHELL_SPACE_ICONS : Array[String] = [
-  "heart", "star", "zap", "bell", "home", "bookmark", "folder", "globe", "moon", "sun", "code", "camera", "layers",
-  "sparkles", "inbox", "clock", "mail", "chat", "calendar", "server", "key", "tag", "users", "video", "image", "mic",
-  "terminal", "palette", "send", "lock",
+///| The glyphs a Space can carry as its icon ("icon:<name>"), in the order its Icon page shows them (Create a Space's
+///| and a Space's editor's), grouped as a person looks for them: each one's name (drawn filled, `<name>-filled`:
+///| ui/scripts/icon_map.txt), the words its search finds it by, and the open glyph a build without Central Icons
+///| draws in its place where invar has none of that name ("" its own).
+pub let SHELL_SPACE_ICONS : Array[(String, String, String)] = [
+  ("heart", "love favorite like", ""),
+  ("star", "favorite star important", ""),
+  ("sparkles", "magic new ai", ""),
+  ("zap", "fast energy power", ""),
+  ("fire", "fire hot trending", "zap"),
+  ("lightbulb", "idea think inspiration", "sparkles"),
+  ("rocket", "launch startup ship", "send"),
+  ("target", "goal focus aim", "circle"),
+  ("flag", "flag milestone mark", "bookmark"),
+  ("trophy", "award win prize", "star"),
+  ("crown", "crown vip king", "star"),
+  ("bell", "alerts notifications reminder", ""),
+  ("briefcase", "work job office business", "folder"),
+  ("clipboard", "tasks clipboard project", "file-text"),
+  ("checklist", "todo tasks list check", "list"),
+  ("calendar", "calendar schedule plan", ""),
+  ("clock", "time schedule hours", ""),
+  ("note", "notes memo writing", "file-text"),
+  ("pencil", "write draft edit", "pen"),
+  ("chart", "stats analytics data report", "layout-grid"),
+  ("inbox", "inbox mail todo", ""),
+  ("mail", "mail email letters", ""),
+  ("folder", "files folder documents", ""),
+  ("bookmark", "saved bookmark read later", ""),
+  ("tag", "label tag category", ""),
+  ("layers", "layers stack projects", ""),
+  ("code", "code dev programming", ""),
+  ("terminal", "terminal shell console", ""),
+  ("bug", "bug debug issue qa", ""),
+  ("server", "server hosting backend", ""),
+  ("database", "database storage data", ""),
+  ("cpu", "chip hardware processor", "server"),
+  ("cloud", "cloud online sync", "globe"),
+  ("git", "git branch version", "git-branch"),
+  ("robot", "ai bot robot automation", "sparkles"),
+  ("laptop", "laptop computer mac", "terminal"),
+  ("phone", "phone call mobile", ""),
+  ("puzzle", "puzzle extension plugin", "layout-grid"),
+  ("key", "key password access", ""),
+  ("lock", "private lock secret", ""),
+  ("shield", "security privacy shield", ""),
+  ("fingerprint", "identity fingerprint login", "lock"),
+  ("vault", "vault safe secure", "lock"),
+  ("palette", "design color art", ""),
+  ("brush", "paint art brush design", "palette"),
+  ("camera", "photo camera pictures", ""),
+  ("image", "images gallery pictures", ""),
+  ("video", "video clips recording", ""),
+  ("film", "film movie cinema", "video"),
+  ("mic", "podcast voice microphone", ""),
+  ("headphones", "music audio listen", "volume"),
+  ("megaphone", "announce marketing news", "volume"),
+  ("gamepad", "games play controller", "command"),
+  ("chat", "chat messages talk", ""),
+  ("users", "team people family", ""),
+  ("handshake", "deal partners clients", "users"),
+  ("send", "send share outreach", ""),
+  ("wallet", "wallet money finance", "tag"),
+  ("card", "card credit payments", "square"),
+  ("bank", "bank finance savings", "home"),
+  ("bag", "shopping bag store", "tag"),
+  ("gift", "gift present birthday", "heart"),
+  ("globe", "world web internet", ""),
+  ("plane", "travel flight trip", "send"),
+  ("car", "car drive commute", "arrow-right"),
+  ("map", "map route places", "globe"),
+  ("location", "place location pin", "pin"),
+  ("suitcase", "travel luggage vacation", "archive"),
+  ("bike", "bike cycling ride", "arrow-right"),
+  ("home", "home house family", ""),
+  ("bed", "sleep bed rest", "moon"),
+  ("coffee", "coffee cafe tea", "circle"),
+  ("food", "food dinner recipes eat", "circle"),
+  ("cake", "cake birthday party", "heart"),
+  ("pets", "pets dog cat paw", "heart"),
+  ("tree", "tree nature outdoors", "sparkles"),
+  ("flower", "flower garden blossom", "sun"),
+  ("umbrella", "beach umbrella summer", "shield"),
+  ("dumbbell", "gym fitness workout", "zap"),
+  ("soccer", "soccer football sport", "circle"),
+  ("sun", "sun day summer weather", ""),
+  ("moon", "night moon evening", ""),
+  ("book", "book reading study", "bookmark"),
+  ("books", "library books study", "bookmark"),
+  ("graduation", "school graduation education", "star"),
+  ("school", "school class campus", "home"),
+  ("flask", "lab science experiment", "sparkles"),
+  ("brain", "brain think learn", "sparkles"),
+  ("newspaper", "news newspaper articles", "file-text"),
 ]
 
 ///| The filled glyph of a Space's icon "icon:<name>" when `<name>` is one of SHELL_SPACE_ICONS, else None (an emoji,
@@ -188,7 +288,7 @@ pub fn shell_space_icon_glyph(icon : String) -> Option[String] {
   if !icon.starts_with("icon:") { return None }
   let name = icon.slice(5, icon.length())
   for g in SHELL_SPACE_ICONS {
-    if g == name { return Some(shell_icon_filled(name)) }
+    if g.0 == name { return Some(shell_icon_filled(name)) }
   }
   None
 }
@@ -205,7 +305,8 @@ pub fn shell_space_icon_mark(parent : view::View, icon_by : () -> String, size~ 
           let _ = shell_icon(face, g, size=size, color_by=color_by)
         }
         None => {
-          let _ = <ui::Text in={face} size={size * 0.86} lines={1} center text={icon} />
+          // (an emoji draws its own colors: the ink is what a reader of its contrast is told)
+          let _ = <ui::Text in={face} size={size * 0.86} lines={1} center color_by=>{color_by()} text={icon} />
         }
       }
     }, at_once=true, contents=true)
