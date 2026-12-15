@@ -167,7 +167,7 @@ pub fn build_installer_view(
         label="Close Installer"
         on_press=>{close_window()}
       >
-        <lg::Icon kind={.Close} size={14.0} />
+        <SetupIcon name="close" size={14.0} />
       </lg::Button>
     </ui::Row>
 
@@ -318,7 +318,7 @@ pub fn build_installer_view(
                   <ui::Col in={slot} gap={14.0}>
                     <lg::SurfaceCard radius={16.0} pad={18.0} gap={12.0} label="Install Complete">
                       <ui::Row align={.Middle} gap={10.0} rigid>
-                        <lg::Icon kind={.Check} size={18.0} color_by=>{lg::surface_in(root).positive} />
+                        <SetupIcon name="check-circle-filled" size={18.0} color_by=>{lg::surface_in(root).positive} />
                         <ui::Text
                           text="Zan is installed and ready"
                           size={15.0}
@@ -351,7 +351,7 @@ pub fn build_installer_view(
                   <ui::Col in={slot} gap={14.0}>
                     <lg::SurfaceCard radius={16.0} pad={16.0} gap={10.0} label="Install Error">
                       <ui::Row align={.Middle} gap={8.0} rigid>
-                        <lg::Icon kind={.Info} size={16.0} color_by=>{lg::surface_in(root).danger} />
+                        <SetupIcon name="alert-circle-filled" size={16.0} color_by=>{lg::surface_in(root).danger} />
                         <ui::Text
                           text_by=>{if launch_failed.get() { "Could not launch Zan" } else { "Installation did not complete" }}
                           size={15.0}

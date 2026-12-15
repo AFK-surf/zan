@@ -25,12 +25,15 @@ INPUTS = ("ui/deps.env", "installer/deps.env", "go.mod", "go.sum", "updater/go.m
 # Push reuse checks shared pins. Scheduled refreshes also compare each group's own
 # inputs, so unrelated commits do not invalidate every cache on main.
 GO_PATHS = ("go.mod", "go.sum", "updater/")
+ICON_PACK_PATHS = ("ui/scripts/deps-icons.sh", "ui/scripts/gen_icon_pack.py", "ui/scripts/icon_map.txt",
+                   "ui/scripts/icon_pack_empty/")
 GROUP_PATHS = {
     "updater": GO_PATHS,
     "updater_win": GO_PATHS,
     # The installer builds the launcher from updater/ and the installer UI from
-    # installer/ui with the Invar revision in ui/deps.env, independently of ui/packages.
-    "installer": (*GO_PATHS, "ui/deps.env", "installer/", "scripts/release/"),
+    # installer/ui with the Invar revision in ui/deps.env and the icon pack deps-icons.sh
+    # writes, independently of ui/packages.
+    "installer": (*GO_PATHS, "ui/deps.env", "installer/", "scripts/release/", *ICON_PACK_PATHS),
     "ui": ("ui/deps.env", "ui/packages/", "ui/native/", "ui/scripts/", "engine/overlay/",
            "installer/deps.env", "updater/go.mod", "updater/go.sum"),
     "sidebar_cold": ("engine/VERSION", "engine-manifest.json", "engine/patches/manifest.json"),

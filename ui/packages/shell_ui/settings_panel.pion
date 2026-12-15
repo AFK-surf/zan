@@ -95,6 +95,7 @@ fn sp_filled_tile(
   group : Int,
   size~ : Double = SP_24,
   ink? : () -> Int64,
+  filled_by? : () -> Bool,
 ) -> view::View {
   let _ = group
   parent.box(fn(col : view::View) -> Unit {
@@ -103,7 +104,15 @@ fn sp_filled_tile(
       Some(f) => f
       None => fn() { sk_ink_soft(lg::is_dark_in(col)) }
     }
-    let _ = shell_icon(col, icon_name, size=IC_MD, color_by=color)
+    match filled_by {
+      // (the selected page's glyph is drawn filled, as its row's ink deepens)
+      Some(f) => {
+        let _ = shell_icon_by(col, fn() { if f() { shell_icon_filled(icon_name) } else { icon_name } }, size=IC_MD, color_by=color)
+      }
+      None => {
+        let _ = shell_icon(col, icon_name, size=IC_MD, color_by=color)
+      }
+    }
   })
 }
 
@@ -617,7 +626,7 @@ fn sp_nav_item(
       }))
       // (hover is half the sidebar's hover wash: always well under the selected face, never a second selection)
       .ground(view::Live::By(fn() { lg::alpha(shell_wash_hover(lg::is_dark_in(b)), 0.5 * hov_t()) }))
-      let _ = sp_filled_tile(b, cat.icon, cat.group, size=SP_24, ink=fn() {
+      let _ = sp_filled_tile(b, cat.icon, cat.group, size=SP_24, filled_by=is_act, ink=fn() {
         let d = lg::is_dark_in(b)
         shell_mix(sk_ink_soft(d), lg::surface_for(d).ink, sel_t())
       })

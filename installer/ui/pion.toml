@@ -14,6 +14,9 @@ signals = { path = "../deps/invar/packages/signals" }
 view = { path = "../deps/invar/packages/view" }
 ui = { path = "../deps/invar/packages/ui" }
 lg = { path = "../deps/invar/packages/lg" }
+icons = { path = "../deps/invar/packages/icons" }
+paint = { path = "../deps/invar/packages/paint" }
+icon_pack = { path = "../deps/icon_pack" }
 
 [link.macos]
 frameworks = [

@@ -1,0 +1,22 @@
+// Copied from ui/scripts/icon_pack_empty/pack.pion.in by ui/scripts/deps-icons.sh (ZAN_ICONS=invar). Do not edit.
+
+// The empty pack: shell_ui and the Setup draw invar's own open icons (packages/icons).
+import "paint"
+
+pub fn pack_name() -> String {
+  "invar"
+}
+
+/// Grid units of stroke per unit of invar's weight width (unused: the empty pack draws nothing).
+pub fn pack_stroke_ratio() -> Double {
+  1.0
+}
+
+pub fn pack_names() -> Array[String] {
+  []
+}
+
+pub fn pack_shapes(name : String, scale : Double, ink : Int64, width : Double) -> Option[Array[paint::Shape]] {
+  let _ = (name, scale, ink, width)
+  None
+}

@@ -3,7 +3,7 @@
 # zero-symlink layout that works identically on macOS, Linux, and Windows (Git Bash):
 # `AFK-surf/invar` in full, and only the `std/` of `AFK-surf/pion` (the standard
 # library `{ std = true }` dependencies resolve in through `PION_SRC=ui/deps/pion`),
-# both at the revisions `ui/deps.env` pins.
+# both at the revisions `ui/deps.env` pins, and the icon pack `ui/scripts/deps-icons.sh` writes.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
@@ -77,3 +77,5 @@ checkout_pinned() {
 
 checkout_pinned "${INVAR_REPO_URL:-https://github.com/AFK-surf/invar.git}" "$INVAR_REV" "$ROOT/ui/deps/invar"
 checkout_pinned "${PION_REPO_URL:-https://github.com/AFK-surf/pion.git}" "$PION_REV" "$ROOT/ui/deps/pion" std
+# The icon pack shell_ui and installer/ui draw (Central Icons; ZAN_ICONS=invar for invar's own): see deps-icons.sh.
+bash "$ROOT/ui/scripts/deps-icons.sh"

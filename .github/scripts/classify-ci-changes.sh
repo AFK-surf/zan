@@ -141,6 +141,14 @@ while IFS= read -r -d '' p; do
       updater_win=true
       installer=true
       ;;
+    ui/scripts/deps-icons.sh|ui/scripts/gen_icon_pack.py|ui/scripts/icon_map.txt|ui/scripts/icon_pack_empty/*)
+      # the icon pack both native interfaces draw (the shell's and the Setup's); the Linux updater job's
+      # packaging.test.mjs runs deps-icons.sh through fetch-deps.sh
+      updater=true
+      installer=true
+      ui=true
+      browser=true
+      ;;
     ui/scripts/verify-native-ui.sh)
       # a ui/* path, and what answers leak_long below: updater runs test-classify-ci-changes.sh, which holds it to its list
       updater=true

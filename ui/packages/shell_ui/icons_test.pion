@@ -1,0 +1,24 @@
+import "icon_pack"
+
+test "every icon Zan draws comes from this build's icon pack and has outlines" {
+  let pack = icon_pack::pack_names()
+  for name in shell_icon_names() {
+    debug_assert(shell_icon_shapes(name, 16.0, 0x01010100L).length() > 0, "no outlines for \{name}")
+    if shell_icon_pack() == "central" {
+      let mut found = false
+      for p in pack {
+        if p == name {
+          found = true
+        }
+      }
+      debug_assert(found, "\{name} is missing from ui/scripts/icon_map.txt: a Central build would draw invar's glyph")
+    }
+  }
+  debug_assert(shell_icon_filled("star") == "star-filled" && shell_icon_filled("star-filled") == "star-filled", "filled")
+}
+
+test "a filled variant the pack lacks draws its outlined glyph" {
+  let outlined = shell_icon_shapes("undo", 16.0, 0x01010100L)
+  let filled = shell_icon_shapes("undo-filled", 16.0, 0x01010100L)
+  debug_assert(outlined.length() > 0 && filled.length() == outlined.length(), "undo-filled falls back to undo")
+}

@@ -2152,7 +2152,7 @@ fn build_tab_row_by(
             shell_focus_ring(face, fn() { btn.focus_shown() }, SP_6)
             let _ = shell_icon_by(
               face,
-              fn() { if item_by().muted { ICON_VOLUME_MUTE } else { ICON_VOLUME } },
+              fn() { if item_by().muted { ICON_VOLUME_MUTE_FILLED } else { ICON_VOLUME_FILLED } },
               size=IC_SM,
               color_by=fn() { shell_mix(shell_frame_ink_secondary(model.dark()), lg::surface_for(model.dark()).ink, face_t()) },
             )
@@ -3262,7 +3262,7 @@ fn build_address_capsule(
                   ICON_SEARCH
                 } else {
                   match sec_c.get() {
-                    OmniboxSecurity::InsecureHttp => ICON_SHIELD
+                    OmniboxSecurity::InsecureHttp => ICON_SHIELD_FILLED
                     OmniboxSecurity::EditingSearch => ICON_SEARCH
                     _ => ICON_GLOBE
                   }
@@ -3689,7 +3689,7 @@ fn build_sidebar_contents(
                   fn(slot : view::View, is_muted : Bool) -> Unit {
                     let _ = shell_icon(
                       slot,
-                      if is_muted { ICON_VOLUME_MUTE } else { ICON_VOLUME },
+                      if is_muted { ICON_VOLUME_MUTE_FILLED } else { ICON_VOLUME_FILLED },
                       size=9.0,
                       color_by=fn() { if model.dark() { 0xF2F2F7FFL } else { 0x1C1C1EFFL } },
                     )
