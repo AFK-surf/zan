@@ -1,6 +1,7 @@
 #include "chrome/browser/ui/zan/zan_shared_store.h"
 
 #include <algorithm>
+#include <map>
 #include <optional>
 #include <set>
 #include <utility>
@@ -177,6 +178,11 @@ std::string ApplyCollectionOps(base::DictValue& candidate,
       continue;
     }
 
+    if (op->contains("insert")) {
+      if ((field != "boosts" && field != "atcRules") || !op->FindList("insert") || op->size() != 1)
+        return "invalid_insert";
+      continue;  // Resolve these against the final Spaces below, regardless of key order.
+    }
     std::set<std::string> removed_keys;
     if (const base::ListValue* removes = op->FindList("remove")) {
       for (const auto& k : *removes) {
@@ -292,6 +298,58 @@ std::string ApplyCollectionOps(base::DictValue& candidate,
     effective_patch.Set(field, merged.Clone());
     candidate.Set(field, std::move(merged));
   }
+  // Only the FIFO writer can decide that a host is still free or a target
+  // still exists. Return inserted keys to the caller, never persist receipts.
+  for (const std::string field : {"boosts", "atcRules"}) {
+    const auto* op = ops.FindDict(field);
+    const auto* insert = op ? op->FindList("insert") : nullptr;
+    if (!insert) continue;
+    const auto* cur = candidate.FindList(field);
+    if (!cur && candidate.contains(field)) return "invalid_collection";
+    const char* key = CollectionKeyField(field);
+    base::ListValue merged = cur ? cur->Clone() : base::ListValue();
+    std::set<std::string> seen;
+    for (const auto& item : merged) {
+      const auto* dict = item.GetIfDict();
+      if (const auto* k = dict ? dict->FindString(key) : nullptr) seen.insert(*k);
+    }
+    std::map<std::string, std::string> owners;
+    if (field == "atcRules") {
+      if (const auto* spaces = candidate.FindList("spaces")) {
+        for (const auto& item : *spaces) {
+          const auto* space = item.GetIfDict();
+          const auto* id = space ? space->FindString("id") : nullptr;
+          const auto* pid = space ? space->FindString("profileId") : nullptr;
+          if (id && !id->empty()) owners.emplace(*id, pid && !pid->empty() ? *pid : "Default");
+        }
+      }
+    }
+    base::ListValue inserted, skipped;
+    for (const auto& item : *insert) {
+      const auto* dict = item.GetIfDict();
+      const auto* k = dict ? dict->FindString(key) : nullptr;
+      if (!k || k->empty()) continue;
+      if (seen.contains(*k)) {
+        skipped.Append(*k);
+        continue;
+      }
+      auto row = dict->Clone();
+      if (field == "atcRules") {
+        const auto* target = row.FindString("targetSpaceId");
+        if (!target || !owners.contains(*target)) continue;
+        row.Set("targetProfileId", owners.at(*target));
+      }
+      seen.insert(*k);
+      inserted.Append(*k);
+      merged.Append(std::move(row));
+    }
+    if (!inserted.empty()) {
+      effective_patch.Set(field, merged.Clone());
+      candidate.Set(field, std::move(merged));
+    }
+    effective_patch.Set("__inserted_" + field, std::move(inserted));
+    if (!skipped.empty()) effective_patch.Set("__skipped_" + field, std::move(skipped));
+  }
   return std::string();
 }
 
@@ -338,6 +396,17 @@ void NormalizeProfileCollections(base::DictValue& candidate,
       effective_patch.Set("favorites", list->Clone());
     }
   }
+}
+
+// Only receipts remain when every insert was skipped. The caller still
+// needs its counts, but there is no new state to write, version or publish.
+bool OnlyInsertReceipts(const base::DictValue& patch) {
+  if (patch.empty()) return false;
+  for (const auto [key, value] : patch) {
+    if (key != "__inserted_boosts" && key != "__skipped_boosts" &&
+        key != "__inserted_atcRules" && key != "__skipped_atcRules") return false;
+  }
+  return true;
 }
 
 }  // namespace
@@ -542,6 +611,11 @@ ZanSharedStore::IoWriteResult ZanSharedStore::WriteGlobalOnIo(
       out.error = std::move(op_err);
       return out;
     }
+    if (OnlyInsertReceipts(effective)) {
+      out.ok = true;
+      out.effective_patch = std::move(effective);
+      return out;
+    }
   }
 
   auto json = base::WriteJson(candidate);
@@ -599,6 +673,11 @@ ZanSharedStore::IoWriteResult ZanSharedStore::WriteProfileOnIo(
     std::string op_err = ApplyCollectionOps(candidate, *ops, effective);
     if (!op_err.empty()) {
       out.error = std::move(op_err);
+      return out;
+    }
+    if (OnlyInsertReceipts(effective)) {
+      out.ok = true;
+      out.effective_patch = std::move(effective);
       return out;
     }
   }
@@ -1119,6 +1198,18 @@ ZanSharedStore::IoWriteResult ZanSharedStore::DeleteSpaceOnIo(
   // Step 2: Commit updated global.json; roll back owner Profile on failure.
   base::DictValue global_candidate = io_global_.Clone();
   global_candidate.Set("spaces", remaining.Clone());
+  if (const auto* rules = io_global_.FindList("atcRules")) {
+    base::ListValue keep;
+    for (const auto& rule : *rules) {
+      const auto* dict = rule.GetIfDict();
+      const auto* target = dict ? dict->FindString("targetSpaceId") : nullptr;
+      if (!target || *target != space_id) keep.Append(rule.Clone());
+    }
+    if (keep.size() != rules->size()) {
+      global_candidate.Set("atcRules", keep.Clone());
+      out.updated_global_patch.Set("atcRules", std::move(keep));
+    }
+  }
   auto gjson = base::WriteJson(global_candidate);
   if (!gjson || gjson->size() > kMaxStateFileBytes ||
       !WriteJsonAtomicallyOnIo(root.AppendASCII("global.json"),
@@ -1216,6 +1307,10 @@ void ZanSharedStore::WriteGlobal(base::DictValue patch,
                                 base::DictValue());
               return;
             }
+            if (OnlyInsertReceipts(res.effective_patch)) {
+              std::move(cb).Run(true, self->version_, std::string(), std::move(res.effective_patch));
+              return;
+            }
             const uint64_t ver = ++self->version_;
             base::DictValue applied = res.effective_patch.Clone();
             base::DictValue ev;
@@ -1254,6 +1349,10 @@ void ZanSharedStore::WriteProfile(const std::string& profile_id,
             if (!res.ok) {
               std::move(cb).Run(false, self->version_, std::move(res.error),
                                 base::DictValue());
+              return;
+            }
+            if (OnlyInsertReceipts(res.effective_patch)) {
+              std::move(cb).Run(true, self->version_, std::string(), std::move(res.effective_patch));
               return;
             }
             const uint64_t ver = ++self->version_;

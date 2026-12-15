@@ -157,6 +157,15 @@ struct DictValue : std::map<string, Value> {
     const Value* v = Find(k);
     return v ? v->GetIfDouble() : std::nullopt;
   }
+  // Mutable iteration for DeleteSpaceOnIo's tabMetaByUrl rehoming.
+  struct Iter {
+    std::map<string, Value>::iterator it;
+    bool operator!=(const Iter& o) const { return it != o.it; }
+    Iter& operator++() { ++it; return *this; }
+    std::pair<const string&, Value&> operator*() const { return {it->first, it->second}; }
+  };
+  Iter begin() { return Iter{std::map<string, Value>::begin()}; }
+  Iter end() { return Iter{std::map<string, Value>::end()}; }
   struct ConstIter {
     std::map<string, Value>::const_iterator it;
     bool operator!=(const ConstIter& o) const { return it != o.it; }
@@ -787,12 +796,35 @@ struct ZanSharedStore {
   IoWriteResult WriteProfileOnIo(base::FilePath root,
                                  string profile_id,
                                  base::DictValue patch);
+  IoWriteResult DeleteSpaceOnIo(base::FilePath root, string space_id);
   IoWriteResult DeleteProfileOnIo(base::FilePath root,
                                   string profile_id,
                                   string fallback_profile_id);
   IoWriteResult ReconcileOrphanedProfilesOnIo(base::FilePath root,
                                               std::set<string> live_profile_ids,
                                               string fallback_profile_id);
+
+  std::shared_ptr<CallbackRecord> DispatchWriteReply(string pid, IoWriteResult res) {
+    auto global = """
+    + take(
+        STORE_SRC[STORE_SRC.index("void ZanSharedStore::WriteGlobal(") :],
+        "          [](ZanSharedStore* self, uintptr_t origin, WriteCallback cb,",
+        "          base::Unretained(this), origin_id, std::move(callback)));",
+    ).rstrip().rstrip(",")
+    + r""";
+    auto profile = """
+    + take(
+        STORE_SRC[STORE_SRC.index("void ZanSharedStore::WriteProfile(") :],
+        "          [](ZanSharedStore* self, std::string pid, uintptr_t origin,",
+        "          base::Unretained(this), profile_id, origin_id, std::move(callback)));",
+    ).rstrip().rstrip(",")
+    + r""";
+    WriteCallback cb;
+    auto rec = cb.rec;
+    if (pid.empty()) global(this, 1, std::move(cb), std::move(res));
+    else profile(this, std::move(pid), 1, std::move(cb), std::move(res));
+    return rec;
+  }
 
   std::shared_ptr<CallbackRecord> DispatchDeleteReply(string pid,
                                                       uintptr_t origin,
@@ -829,7 +861,7 @@ struct ZanSharedStore {
 """
     + take(STORE_SRC, "bool ZanSharedStore::IsSafeProfileId(", "const char* ZanSharedStore::StatusToString")
     + take(STORE_SRC, "void ZanSharedStore::EnsureGlobalLoadedOnIo(", "ZanSharedStore::IoReadResult ZanSharedStore::ReadOnIo(")
-    + take(STORE_SRC, "ZanSharedStore::IoWriteResult ZanSharedStore::WriteGlobalOnIo(", "ZanSharedStore::IoWriteResult ZanSharedStore::DeleteSpaceOnIo(")
+    + take(STORE_SRC, "ZanSharedStore::IoWriteResult ZanSharedStore::WriteGlobalOnIo(", "void ZanSharedStore::ReadState(")
     + r"""
 }  // namespace zan
 
@@ -915,6 +947,74 @@ int main() {
   std::error_code ec;
   std::filesystem::remove_all(base_tmp, ec);
   std::filesystem::create_directories(base_tmp);
+
+  // Insert-only imports run after other deltas on the FIFO writer. A skipped
+  // insert returns a receipt without creating a file or invalidating readers.
+  {
+    auto dir = base_tmp / "arc_assets";
+    base::FilePath root(dir);
+    Store store;
+    auto profile = [&](D op) {
+      D patch{{"__ops", D{{"boosts", std::move(op)}}}};
+      return store.DispatchWriteReply("Default", store.WriteProfileOnIo(root, "Default", std::move(patch)));
+    };
+    auto global = [&](D ops) {
+      return store.DispatchWriteReply("", store.WriteGlobalOnIo(root, D{{"__ops", std::move(ops)}}));
+    };
+    const D invalid{{"id", "gone"}, {"targetSpaceId", "missing"}};
+    auto ignored = global(D{{"atcRules", D{{"insert", L{invalid}}}}});
+    auto empty = profile(D{{"insert", L{}}});
+    Expect(ignored->called && ignored->ok && ignored->applied.FindList("__inserted_atcRules")->empty(),
+           "orphan ATC skipped with a zero receipt");
+    Expect(empty->called && empty->ok && empty->applied.FindList("__inserted_boosts")->empty(),
+           "empty Boost insert acknowledged");
+    Expect(!std::filesystem::exists(dir / "global.json") &&
+           !std::filesystem::exists(dir / "profiles" / "Default.json"), "no empty files");
+    Expect(store.version_ == 0 && store.change_callbacks_.events.empty(), "no empty notifications");
+
+    const D mine{{"host", "keep.example"}, {"customCss", "mine"}};
+    const D clash{{"host", "keep.example"}, {"customCss", "arc"}};
+    const D fresh{{"host", "new.example"}, {"customCss", "new"}};
+    Expect(profile(D{{"upsert", L{mine}}})->ok, "seed user Boost");
+    auto mixed = profile(D{{"insert", L{fresh}}, {"remove", L{"keep.example"}}});
+    Expect(!mixed->ok && mixed->error == "invalid_insert", "reject ambiguous operation atomically");
+    const D batch{{"insert", L{clash, fresh}}};
+    auto wrote = profile(batch);
+    Expect(wrote->ok && *wrote->applied.FindList("__inserted_boosts")->at(0).GetIfString() == "new.example" &&
+           *wrote->applied.FindList("__skipped_boosts")->at(0).GetIfString() == "keep.example",
+           "report inserted and skipped hosts separately");
+    const auto* boosts = store.io_profiles_["Default"].FindList("boosts");
+    Expect(boosts && boosts->size() == 2 &&
+           *boosts->front().GetIfDict()->FindString("customCss") == "mine", "never overwrite existing Boost");
+    auto again = profile(batch);
+    Expect(again->ok && again->applied.FindList("__inserted_boosts")->empty() &&
+           again->applied.FindList("__skipped_boosts")->size() == 2 &&
+           store.version_ == 2 && store.change_callbacks_.events.size() == 2, "retry adds no version or event");
+    Expect(ReadFileText(dir / "profiles" / "Default.json").find("__skipped") == string::npos,
+           "receipts stay off disk");
+
+    L spaces{D{{"id", "arc-a"}, {"profileId", "Profile 1"}},
+             D{{"id", "arc-b"}, {"profileId", "Profile 1"}}};
+    const D a{{"id", "arc-atc-first"}, {"targetSpaceId", "arc-a"}, {"targetProfileId", "Wrong"}};
+    const D b{{"id", "arc-atc-keep"}, {"targetSpaceId", "arc-b"}};
+    D routes{{"insert", L{a, invalid, b}}};
+    auto added = global(D{{"atcRules", routes}, {"spaces", D{{"upsert", spaces}}}});
+    Expect(added->ok && added->applied.FindList("__inserted_atcRules")->size() == 2,
+           "resolve against same-write Spaces, skipping missing targets");
+    const auto* rules = store.io_global_.FindList("atcRules");
+    Expect(rules && rules->size() == 2 &&
+           *rules->front().GetIfDict()->FindString("targetProfileId") == "Profile 1", "take actual owner");
+    auto replay = global(D{{"atcRules", routes}});
+    Expect(replay->ok && replay->applied.FindList("__inserted_atcRules")->empty() &&
+           store.version_ == 3 && store.change_callbacks_.events.size() == 3, "no duplicate rules or event");
+    auto removed = store.DeleteSpaceOnIo(root, "arc-a");
+    const auto* kept = removed.updated_global_patch.FindList("atcRules");
+    Expect(removed.ok && kept && kept->size() == 1 &&
+           *kept->front().GetIfDict()->FindString("id") == "arc-atc-keep", "cascade only deleted Space routes");
+    const string disk = ReadFileText(dir / "global.json");
+    Expect(disk.find("arc-atc-first") == string::npos && disk.find("arc-atc-keep") != string::npos &&
+           disk.find("__inserted") == string::npos, "persist exact remaining routes");
+  }
 
   // 1. Real POSIX permission-recovery chain (Astra R2 P1 #1):
   //    Cold Zan/ chmod 000 MUST cache FileStatus::kError (NOT kNotFound!),

@@ -433,9 +433,10 @@ inline std::vector<Pref> ParsePreferences(const Json& root) {
   return out;
 }
 
-// The kinds an import takes: all unless some were switched off.
+// Preserve the five original defaults. New categories require an explicit opt-in.
 struct Kinds {
   bool spaces = true, favorites = true, bookmarks = true, archive = true, settings = true;
+  bool boosts = false, atc_rules = false, search_engines = false;
 };
 
 // Keeps only the kinds asked for. Today tabs go with the archive (to Zan's Archive); without Spaces no Space or folder

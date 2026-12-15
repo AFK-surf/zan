@@ -174,7 +174,8 @@ struct Selection {
 template <class FindBool>
 Selection Select(FindBool get) {
   return {{get("spaces").value_or(true), get("favorites").value_or(true), get("bookmarks").value_or(true),
-           get("archive").value_or(true), get("settings").value_or(true)},
+           get("archive").value_or(true), get("settings").value_or(true), get("boosts").value_or(false),
+           get("atcRules").value_or(false), get("searchEngines").value_or(false)},
           get("history").value_or(false),
           get("passwords").value_or(false)};
 }
