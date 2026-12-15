@@ -414,7 +414,8 @@ test "Site Controls: live site permissions toggle/reset and PWA install/open row
         let calls : Array[String] = []
         let store = SidebarStore::new(6140, fn(m, p) { calls.push(m + ":" + p) }, fn(_, _, _, _) { () })
         lg::set_dark(Some(dark))
-        let t = ui::Tester::tree(fn(root) { build_sidebar_view(root, store) }, w=width.to_double(), h=620.0, platform=3, keys=3, dark=dark, theme=lg::ui_theme, fanout_limit=64)
+        // (a 160pt sidebar's panel puts each row's controls under its words, whole: taller, so in a taller window)
+        let t = ui::Tester::tree(fn(root) { build_sidebar_view(root, store) }, w=width.to_double(), h=if width < 222 { 900.0 } else { 620.0 }, platform=3, keys=3, dark=dark, theme=lg::ui_theme, fanout_limit=64)
         store.apply_snapshot(SidebarSnapshot::{ ..rich, dark_mode: dark, has_dark_mode: true })
         t.run_for(250.0)
         site_controls_open_by_pointer(t)

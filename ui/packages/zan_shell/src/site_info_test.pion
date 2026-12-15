@@ -1,0 +1,569 @@
+// Site Info V2 in Site Controls on the mock host (site_info.pion): the connection and its certificate, the site's data
+// asked as the panel opens and cleared after a confirmation in place, and Uninstall App… beside an installed app.
+
+import "lg"
+import "signals"
+import "ui"
+import "view"
+
+// (as the host says them: zan_site_controls_policy.h DescribeSiteSecurity)
+let si_secure : String = "{\"state\":\"secure\",\"summary\":\"Connection is secure\",\"issuer\":\"Example Trust CA\",\"subject\":\"a.test\",\"validFromMs\":1767225600000,\"validToMs\":1811980800000,\"hasCertificate\":true,\"isMixedContent\":false}"
+let si_mixed : String = "{\"state\":\"warning\",\"summary\":\"Mixed content\",\"issuer\":\"Example Trust CA\",\"subject\":\"a.test\",\"validFromMs\":1767225600000.0,\"validToMs\":1.8119808e12,\"hasCertificate\":true,\"isMixedContent\":true}"
+let si_expired : String = "{\"state\":\"warning\",\"summary\":\"Certificate expired\",\"issuer\":\"Old Root CA\",\"subject\":\"a.test\",\"validFromMs\":1640995200000,\"validToMs\":1735689600000,\"hasCertificate\":true,\"isMixedContent\":false}"
+let si_dangerous : String = "{\"state\":\"warning\",\"summary\":\"Dangerous connection\",\"issuer\":\"Unknown CA\",\"subject\":\"a.test\",\"validFromMs\":1767225600000,\"validToMs\":1811980800000,\"hasCertificate\":true,\"isMixedContent\":false}"
+let si_plain : String = "{\"state\":\"insecure\",\"summary\":\"Connection is not secure\",\"hasCertificate\":false,\"isMixedContent\":false}"
+let si_internal : String = "{\"state\":\"internal\",\"summary\":\"Internal page\",\"hasCertificate\":false,\"isMixedContent\":false}"
+let si_summary : String = "{\"ok\":true,\"origin\":\"https://a.test:8443\",\"host\":\"a.test\",\"cookieCount\":3,\"hasSiteData\":true}"
+
+/// A snapshot of one tab at `url`: a host with Site Info V2 (`v2`) saying `security`, and an app `pwa`.
+fn si_snapshot(url : String, security~ : String = si_secure, v2~ : Bool = true, pwa~ : String = "installed", app_id~ : String = "app-mail", can_uninstall~ : Bool = true, dark~ : Bool = false) -> SidebarSnapshot {
+  let caps = if v2 { "\"hostCaps\":{\"siteInfoV2\":true}," } else { "" }
+  let level = if security.contains("\"secure\"") { "secure" } else if security.contains("Dangerous") { "dangerous" } else if security.contains("internal") { "none" } else { "warning" }
+  parse_snapshot_json("{" + caps + "\"darkMode\":\{dark},\"activeProfileId\":\"Default\",\"activeSpaceId\":\"s0\",\"activeTabId\":1,\"activeUrl\":\"" + url +
+    "\",\"activeSecurityLevel\":\"" + level + "\",\"activeSiteSecurity\":" + security + ",\"activePwaState\":\"" + pwa + "\",\"activePwaName\":\"Example Mail\",\"activePwaAppId\":\"" + app_id +
+    "\",\"activePwaCanUninstall\":\{can_uninstall},\"spaces\":[{\"id\":\"s0\",\"name\":\"S0\",\"profileId\":\"Default\"}],\"tabs\":[{\"id\":1,\"title\":\"Mail\",\"url\":\"" + url + "\",\"spaceId\":\"s0\"}]}")
+}
+
+/// A store whose calls are kept as `method:params`, each tracked as the bridge tracks it (ids from 7000, logged).
+fn si_store(id : Int, calls : Array[String], ids : Array[(String, Int64)]) -> SidebarStore {
+  let rid : signals::Ref[Int64] = signals::ref_new(7000L)
+  let me : signals::Ref[Option[SidebarStore]] = signals::ref_new(None)
+  let store = SidebarStore::new(id, fn(m, p) {
+    calls.push(m + ":" + p)
+    if me.v is Some(st) { st.track_invoke(rid.v, m) }
+    ids.push((m, rid.v))
+    rid.v = rid.v + 1L
+  }, fn(_, _, _, _) { () })
+  me.v = Some(store)
+  store
+}
+
+fn si_count(calls : Array[String], method : String) -> Int {
+  let mut n = 0
+  for c in calls { if c.starts_with(method + ":") { n += 1 } }
+  n
+}
+
+fn si_last_id(ids : Array[(String, Int64)], method : String) -> Int64 {
+  let mut out = -1L
+  for e in ids { if e.0 == method { out = e.1 } }
+  out
+}
+
+fn si_open(t : ui::Tester) -> Unit {
+  t.move_to(60.0, 300.0)
+  t.run_for(250.0)
+  t.click(.Button, label="Site Controls")
+  t.run_for(250.0)
+}
+
+fn si_close(t : ui::Tester) -> Unit {
+  t.key(ui::key_escape)
+  t.run_for(250.0)
+}
+
+/// Whether words containing `s` are drawn inside the Site Controls panel.
+fn si_shows(t : ui::Tester, s : String) -> Bool {
+  match t.query(.Dialog, label="Site Controls") {
+    Some(panel) => {
+      let r = panel.rect
+      for w in t.words() {
+        if w.0.contains(s) && w.1 >= r.0 - 0.5 && w.2 >= r.1 - 0.5 && w.1 <= r.0 + r.2 && w.2 <= r.1 + r.3 && w.5 > 0.5 { return true }
+      }
+      false
+    }
+    None => false
+  }
+}
+
+fn si_focus(t : ui::Tester, label : String) -> Unit {
+  guard ui::view_tree() is Some(tree) else { panic("missing view") }
+  for n in tree.said_order() {
+    if n.said is Some(s) && s.label == label { tree.focus_to(Some(n.id), visible=true) |> ignore; break }
+  }
+  t.draw()
+}
+
+fn si_audit(t : ui::Tester, tag : String) -> Unit {
+  let panel = t.get(.Dialog, label="Site Controls")
+  let pr = panel.rect
+  for b in t.all(.Button, within=panel) {
+    let r = b.rect
+    // (across, every control whole inside the panel; down, whole where the panel shows it, the rest a scroll away)
+    debug_assert(r.0 >= pr.0 - 0.01 && r.0 + r.2 <= pr.0 + pr.2 + 0.01, tag + ": " + b.label + " fits across the panel")
+    let (l, top, right, bottom) = t.seen_bounds_of(b)
+    if bottom > top { debug_assert(l <= r.0 + 0.01 && right >= r.0 + r.2 - 0.01, tag + ": " + b.label + " never cut across") }
+  }
+  t.assert_shadow_clip(sigma=2.5, include_viewport=true, label=tag)
+  let cf = t.contrast_faults()
+  debug_assert(cf.length() == 0, tag + ": contrast: " + cf.join(" | "))
+  debug_assert(t.fanout_faults().length() == 0, tag + ": fan-out: " + t.fanout_faults().join(" | "))
+  lg::assert_apple_ui(t, label=tag)
+}
+
+test "Site Info V2 snapshot: the connection, the app's id and whether it may go; an older host says none of it" {
+  let snap = si_snapshot("https://a.test:8443/inbox")
+  let i = snap.site_info
+  debug_assert(i.v2 && i.security.state == "secure" && i.security.issuer == "Example Trust CA" && i.security.has_certificate, "the connection read: " + i.security.state)
+  debug_assert(i.security.valid_to_ms == 1811980800000L && i.pwa_app_id == "app-mail" && i.pwa_can_uninstall, "dates, app id and uninstall read")
+  debug_assert(snap.active_security_level == "secure", "the older word stays beside it")
+  let legacy = si_snapshot("https://a.test/", v2=false)
+  debug_assert(legacy.site_info == SiteInfo::none(), "without siteInfoV2 none of it is taken")
+  let odd = si_snapshot("https://a.test/", security="{\"state\":\"bogus\",\"issuer\":\"X\",\"validFromMs\":-5,\"validToMs\":0,\"hasCertificate\":false}")
+  debug_assert(odd.site_info.security.state == "" && odd.site_info.security.issuer == "" && odd.site_info.security.valid_from_ms == 0L, "an unknown state, and an issuer without a certificate, are not taken")
+  let neg = si_snapshot("https://a.test/", security="{\"state\":\"secure\",\"issuer\":\"X\",\"validFromMs\":-5,\"validToMs\":0,\"hasCertificate\":true}")
+  debug_assert(neg.site_info.security.valid_from_ms == 0L && neg.site_info.security.valid_to_ms == 0L, "a date at or before 1970 is no date")
+  let installable = si_snapshot("https://a.test/", pwa="installable")
+  debug_assert(installable.site_info.pwa_app_id == "" && !installable.site_info.pwa_can_uninstall, "only an installed app has an id to uninstall")
+  debug_assert(si_snapshot("https://a.test/", can_uninstall=false).site_info.pwa_app_id == "app-mail" && !si_snapshot("https://a.test/", can_uninstall=false).site_info.pwa_can_uninstall, "the host's no is kept")
+  debug_assert(site_cert_date(1811980800000L) == "Jun 3, 2027" && site_cert_date(1735689600000L) == "Jan 1, 2025", "dates read as days: " + site_cert_date(1811980800000L))
+}
+
+test "Site Info V2: Connection says secure, not fully secure, not secure; mixed content and an expired certificate are named; View Certificate…" {
+  with_zan_test_globals(fn() {
+    for dark in [false, true] {
+      let calls : Array[String] = []
+      let ids : Array[(String, Int64)] = []
+      let store = si_store(6301, calls, ids)
+      lg::set_dark(Some(dark))
+      let t = ui::Tester::tree(fn(root) { build_sidebar_view(root, store) }, w=260.0, h=900.0, platform=3, keys=3, dark=dark, theme=lg::ui_theme, fanout_limit=64)
+      // (headline, a line said, another, View Certificate…, the host's summary left out as said already)
+      let cases = [
+        (si_secure, "Secure connection", "Issued by Example Trust CA", "Valid until Jun 3, 2027", true, "not secure"),
+        (si_mixed, "Not fully secure", "Parts of this page are not secure", "Issued by Example Trust CA", true, "Mixed content"),
+        (si_expired, "Not fully secure", "Certificate expired Jan 1, 2025", "Issued by Old Root CA", true, "Valid until"),
+        (si_dangerous, "Not secure", "Dangerous connection", "Issued by Unknown CA", true, "Not fully"),
+        (si_plain, "Not secure", "Not secure", "", false, "Issued by"),
+      ]
+      for c in cases {
+        let tag = c.1 + (if dark { " dark" } else { " light" })
+        store.apply_snapshot(SidebarSnapshot::{ ..si_snapshot("https://a.test:8443/inbox", security=c.0), dark_mode: dark, has_dark_mode: true })
+        t.run_for(120.0)
+        si_open(t)
+        debug_assert(si_shows(t, "Privacy & Security") && si_shows(t, c.1) && si_shows(t, c.2), tag + ": the connection's words")
+        debug_assert(t.query(.Button, label="Site Data and Permissions") is Some(_) && t.query(.Button, label="Clear Site Data…") is Some(_), tag + ": the site's data beside it")
+        debug_assert(t.query(.Button, label="Site Information: Secure") is None && t.query(.Button, label="Site Information: Not Secure") is None, tag + ": the security said once, the foot gone")
+        debug_assert(c.3 == "" || si_shows(t, c.3), tag + ": " + c.3)
+        debug_assert(!si_shows(t, c.5), tag + ": not said: " + c.5)
+        debug_assert((t.query(.Button, label="View Certificate…") is Some(_)) == c.4, tag + ": View Certificate… only with a certificate")
+        si_audit(t, "site_info_connection_" + tag)
+        si_close(t)
+      }
+      // The foot follows the connection's state over the older level.
+      store.apply_snapshot(SidebarSnapshot::{ ..si_snapshot("https://a.test/", security=si_mixed), active_security_level: "secure", dark_mode: dark, has_dark_mode: true })
+      t.run_for(120.0)
+      si_open(t)
+      debug_assert(si_shows(t, "Not fully secure") && t.query(.Button, label="Site Information: Not Secure") is None && t.query(.Button, label="Site Information: Secure") is None, "warning: the row says it, no foot says it again")
+      si_close(t)
+      // The browser's own page: no Connection section, the foot still says Internal.
+      store.apply_snapshot(SidebarSnapshot::{ ..si_snapshot("chrome://settings/", security=si_internal, pwa="none"), active_security_level: "internal", dark_mode: dark, has_dark_mode: true })
+      t.run_for(120.0)
+      si_open(t)
+      debug_assert(!si_shows(t, "Privacy & Security") && t.query(.Button, label="Site Information: Internal") is Some(_), "internal: only the foot speaks of it")
+      debug_assert(t.query(.Button, label="Clear Site Data…") is None, "no site data on the browser's own page")
+      si_close(t)
+      // View Certificate… puts the panel away and asks the host to show it.
+      store.apply_snapshot(SidebarSnapshot::{ ..si_snapshot("https://a.test:8443/inbox"), dark_mode: dark, has_dark_mode: true })
+      t.run_for(120.0)
+      si_open(t)
+      calls.clear()
+      t.click(.Button, label="View Certificate…")
+      t.run_for(250.0)
+      debug_assert(calls.contains("openCertificateViewer:{}") && !store.extensions_menu_open.get(), "View Certificate… opens the viewer and closes the panel: " + calls.join(","))
+      t.dispose()
+    }
+  })
+}
+
+test "Site Data: asked once as the panel opens on a site; counts, none, a failure; answers from another opening or site dropped" {
+  with_zan_test_globals(fn() {
+    let calls : Array[String] = []
+    let ids : Array[(String, Int64)] = []
+    let store = si_store(6302, calls, ids)
+    let t = ui::Tester::tree(fn(root) { build_sidebar_view(root, store) }, w=260.0, h=900.0, platform=3, keys=3, theme=lg::ui_theme, fanout_limit=64)
+    store.apply_snapshot(si_snapshot("https://reader@a.test:8443/inbox"))
+    t.run_for(200.0)
+    debug_assert(si_count(calls, "getSiteDataSummary") == 0, "nothing asked before the panel opens")
+    si_open(t)
+    debug_assert(si_count(calls, "getSiteDataSummary") == 1 && si_shows(t, "Checking site data"), "one ask as it opens")
+    debug_assert(t.get(.Button, label="Clear Site Data…").disabled, "nothing to clear until the answer")
+    // A snapshot of the same page, or of another page of the same site, asks nothing more.
+    store.apply_snapshot(si_snapshot("https://reader@a.test:8443/inbox"))
+    store.apply_snapshot(si_snapshot("https://a.test:8443/sent"))
+    t.run_for(100.0)
+    debug_assert(si_count(calls, "getSiteDataSummary") == 1, "no second ask while one is out for the site")
+    store.handle_invoke_reply(si_last_id(ids, "getSiteDataSummary"), true, si_summary)
+    t.run_for(100.0)
+    debug_assert(si_shows(t, "3 cookies") && !t.get(.Button, label="Clear Site Data…").disabled, "the count, and Clear Site Data… ready")
+    si_audit(t, "site_data_ready")
+    si_close(t)
+    debug_assert(store.site.data.get() == SiteData::idle(), "closed, what was known is let go")
+    // An answer to the ask of an opening that has closed is dropped.
+    si_open(t)
+    let old = si_last_id(ids, "getSiteDataSummary")
+    debug_assert(si_count(calls, "getSiteDataSummary") == 2, "each opening asks once")
+    si_close(t)
+    si_open(t)
+    store.handle_invoke_reply(old, true, si_summary)
+    t.run_for(100.0)
+    debug_assert(si_shows(t, "Checking site data") && !si_shows(t, "3 cookies"), "an answer from the opening before is dropped")
+    // The page going to another site asks for it, and drops the answer for the one it left.
+    let before = si_last_id(ids, "getSiteDataSummary")
+    store.apply_snapshot(si_snapshot("https://b.test/"))
+    t.run_for(100.0)
+    debug_assert(si_count(calls, "getSiteDataSummary") == 4 && store.extensions_menu_open.get(), "another site, asked anew")
+    store.handle_invoke_reply(before, true, si_summary)
+    t.run_for(50.0)
+    debug_assert(!si_shows(t, "3 cookies"), "the old site's answer is dropped")
+    store.handle_invoke_reply(si_last_id(ids, "getSiteDataSummary"), true, "{\"ok\":true,\"origin\":\"https://b.test\",\"host\":\"b.test\",\"cookieCount\":0,\"hasSiteData\":false}")
+    t.run_for(100.0)
+    debug_assert(si_shows(t, "No cookies or site data"), "nothing stored")
+    store.handle_invoke_reply(si_last_id(ids, "getSiteDataSummary"), true, si_summary)
+    t.run_for(50.0)
+    debug_assert(si_shows(t, "No cookies or site data"), "an answer told twice is told once")
+    // A failure, said by the host or in the answer.
+    for bad in [(false, "\"busy\""), (true, "{\"ok\":false}"), (true, "{\"ok\":true,\"origin\":\"\"}"), (true, "not json")] {
+      si_close(t)
+      si_open(t)
+      store.handle_invoke_reply(si_last_id(ids, "getSiteDataSummary"), bad.0, bad.1)
+      t.run_for(100.0)
+      debug_assert(si_shows(t, "Couldn’t read site data") && t.get(.Button, label="Clear Site Data…").disabled, "a failure is said, and nothing can be cleared: " + bad.1)
+      debug_assert(store.status_notice.get() == "", "the panel says it, not the sidebar's notice")
+    }
+    si_close(t)
+    // Not for a page with no site, nor an older host.
+    let n = si_count(calls, "getSiteDataSummary")
+    store.apply_snapshot(si_snapshot("file:///tmp/a.html", security=si_plain))
+    t.run_for(100.0)
+    si_open(t)
+    debug_assert(si_count(calls, "getSiteDataSummary") == n && t.query(.Button, label="Clear Site Data…") is None, "no site, no ask")
+    si_close(t)
+    store.apply_snapshot(si_snapshot("https://a.test/", v2=false))
+    t.run_for(100.0)
+    si_open(t)
+    debug_assert(si_count(calls, "getSiteDataSummary") == n && t.query(.Button, label="Clear Site Data…") is None && !si_shows(t, "Privacy & Security"), "an older host: the panel as before")
+    debug_assert(t.query(.Button, label="Uninstall Example Mail…") is None && t.query(.Button, label="Open in Example Mail") is Some(_), "an older host: no Uninstall")
+    si_close(t)
+    t.dispose()
+  })
+}
+
+test "Clear Site Data…: asks in place; Cancel and Escape keep the panel; Clear hands back the host's origin and counts again" {
+  with_zan_test_globals(fn() {
+    for dark in [false, true] {
+      let calls : Array[String] = []
+      let ids : Array[(String, Int64)] = []
+      let store = si_store(6303, calls, ids)
+      lg::set_dark(Some(dark))
+      let t = ui::Tester::tree(fn(root) { build_sidebar_view(root, store) }, w=240.0, h=900.0, platform=3, keys=3, dark=dark, theme=lg::ui_theme, fanout_limit=64)
+      store.apply_snapshot(SidebarSnapshot::{ ..si_snapshot("https://reader@A.test:8443/inbox?x=1"), dark_mode: dark, has_dark_mode: true })
+      t.run_for(200.0)
+      let ready = fn() {
+        si_open(t)
+        store.handle_invoke_reply(si_last_id(ids, "getSiteDataSummary"), true, si_summary)
+        t.run_for(100.0)
+      }
+      ready()
+      // Cancel
+      t.click(.Button, label="Clear Site Data…")
+      t.run_for(150.0)
+      debug_assert(t.query(.Group, label="Clear Site Data") is Some(_) && si_shows(t, "Sign-in cookies"), "the confirmation under its button")
+      debug_assert(t.get(.Button, label="Clear Site Data…").rect.1 < t.get(.Group, label="Clear Site Data").rect.1, "the button stays, the confirmation under it")
+      debug_assert(t.query(.Button, label="Clear Site Data for a.test") is Some(_) && t.query(.Button, label="Cancel") is Some(_), "Cancel beside the named action")
+      si_audit(t, "site_data_confirm_" + dark.to_string())
+      let cancel = t.get(.Button, label="Cancel").rect
+      let go = t.get(.Button, label="Clear Site Data for a.test").rect
+      debug_assert(cancel.0 + cancel.2 <= go.0 && go.0 - (cancel.0 + cancel.2) >= 7.99, "the destructive action apart from Cancel, after it")
+      t.click(.Button, label="Cancel")
+      t.run_for(150.0)
+      debug_assert(t.query(.Group, label="Clear Site Data") is None && store.extensions_menu_open.get() && si_count(calls, "clearSiteData") == 0, "Cancel: nothing cleared, the panel stays")
+      // Escape (asked from the keys: Cancel takes them)
+      si_focus(t, "Clear Site Data…")
+      t.key(ui::key_enter)
+      t.run_for(150.0)
+      debug_assert(t.get(.Button, label="Cancel").focused, "the keys land on Cancel")
+      t.key(ui::key_escape)
+      t.run_for(150.0)
+      debug_assert(t.query(.Group, label="Clear Site Data") is None && store.extensions_menu_open.get() && si_count(calls, "clearSiteData") == 0, "Escape: the confirmation goes, the panel stays")
+      debug_assert(t.get(.Button, label="Clear Site Data…").focused, "the keys back on Clear Site Data…")
+      t.key(ui::key_enter)
+      t.run_for(150.0)
+      debug_assert(t.get(.Button, label="Cancel").focused, "asked again from the keys, on Cancel")
+      t.key(ui::key_enter)
+      t.run_for(150.0)
+      debug_assert(si_count(calls, "clearSiteData") == 0 && t.query(.Group, label="Clear Site Data") is None && t.get(.Button, label="Clear Site Data…").focused, "Enter on Cancel: back on the button")
+      t.click(.Button, label="Clear Site Data…")
+      t.run_for(100.0)
+      t.click(.Button, label="Clear Site Data…")
+      t.run_for(100.0)
+      debug_assert(t.query(.Group, label="Clear Site Data") is None, "the button pressed again takes the confirmation back")
+      t.key(ui::key_escape)
+      t.run_for(250.0)
+      debug_assert(!store.extensions_menu_open.get(), "a second Escape closes the panel")
+      // A confirmation never outlives its opening.
+      ready()
+      t.click(.Button, label="Clear Site Data…")
+      t.run_for(100.0)
+      si_close(t)
+      si_close(t)
+      ready()
+      debug_assert(t.query(.Group, label="Clear Site Data") is None, "opened again, no confirmation left open")
+      // Confirm
+      calls.clear()
+      t.click(.Button, label="Clear Site Data…")
+      t.run_for(100.0)
+      t.click(.Button, label="Clear Site Data for a.test")
+      t.run_for(150.0)
+      debug_assert(calls == ["clearSiteData:{\"origin\":\"https://a.test:8443\"}"], "the host's own origin handed back: " + calls.join(","))
+      debug_assert(si_shows(t, "Clearing") && store.extensions_menu_open.get() && t.get(.Button, label="Clear Site Data…").disabled, "clearing, in the open panel")
+      store.handle_invoke_reply(si_last_id(ids, "clearSiteData"), true, "true")
+      t.run_for(100.0)
+      debug_assert(si_count(calls, "getSiteDataSummary") == 1, "cleared, the count asked again")
+      store.handle_invoke_reply(si_last_id(ids, "getSiteDataSummary"), true, "{\"ok\":true,\"origin\":\"https://a.test:8443\",\"host\":\"a.test\",\"cookieCount\":0,\"hasSiteData\":false}")
+      t.run_for(100.0)
+      debug_assert(si_shows(t, "No cookies or site data") && si_shows(t, "Site data cleared"), "the new count, and that it was cleared")
+      // A refusal is said in the panel, and what was known stays.
+      t.click(.Button, label="Clear Site Data…")
+      t.run_for(100.0)
+      t.click(.Button, label="Clear Site Data for a.test")
+      t.run_for(100.0)
+      store.handle_invoke_reply(si_last_id(ids, "clearSiteData"), false, "\"clear_failed\"")
+      t.run_for(100.0)
+      debug_assert(si_shows(t, "Couldn’t clear all site data") && !t.get(.Button, label="Clear Site Data…").disabled && store.status_notice.get() == "", "a failure said in place, Clear Site Data… again")
+      si_audit(t, "site_data_failed_" + dark.to_string())
+      // An answer to a clear made before the panel closed is dropped.
+      t.click(.Button, label="Clear Site Data…")
+      t.run_for(100.0)
+      t.click(.Button, label="Clear Site Data for a.test")
+      t.run_for(100.0)
+      let pending = si_last_id(ids, "clearSiteData")
+      si_close(t)
+      let asked = si_count(calls, "getSiteDataSummary")
+      store.handle_invoke_reply(pending, true, "true")
+      t.run_for(100.0)
+      debug_assert(si_count(calls, "getSiteDataSummary") == asked, "a late answer to a clear asks nothing")
+      t.dispose()
+    }
+  })
+}
+
+test "Uninstall App…: beside an installed app the host lets go; asks in place; Cancel, Escape, Uninstall hands the app's id" {
+  with_zan_test_globals(fn() {
+    for dark in [false, true] {
+      for width in [160.0, 260.0] {
+        let calls : Array[String] = []
+        let ids : Array[(String, Int64)] = []
+        let store = si_store(6304, calls, ids)
+        lg::set_dark(Some(dark))
+        let t = ui::Tester::tree(fn(root) { build_sidebar_view(root, store) }, w=width, h=900.0, platform=3, keys=3, dark=dark, theme=lg::ui_theme, fanout_limit=64)
+        let tag = "uninstall_\{width}_\{dark}"
+        store.apply_snapshot(SidebarSnapshot::{ ..si_snapshot("https://mail.example/"), dark_mode: dark, has_dark_mode: true })
+        t.run_for(200.0)
+        si_open(t)
+        debug_assert(t.query(.Button, label="Uninstall Example Mail…") is Some(_) && t.query(.Button, label="Open in Example Mail") is Some(_), tag + ": Uninstall beside Open")
+        t.click(.Button, label="Uninstall Example Mail…")
+        t.run_for(150.0)
+        debug_assert(t.query(.Group, label="Uninstall App") is Some(_) && si_shows(t, "Remove Example Mail"), tag + ": asked in place")
+        let cancel = t.get(.Button, label="Cancel").rect
+        let go = t.get(.Button, label="Uninstall Example Mail").rect
+        if width < 222.0 { debug_assert(cancel.1 + cancel.3 <= go.1 && go.2 == cancel.2, tag + ": narrow, Uninstall under Cancel, as wide") }
+        else { debug_assert(cancel.0 + cancel.2 <= go.0 && go.1 == cancel.1, tag + ": Uninstall beside Cancel, after it") }
+        si_audit(t, tag)
+        t.click(.Button, label="Cancel")
+        t.run_for(150.0)
+        debug_assert(t.query(.Group, label="Uninstall App") is None && store.extensions_menu_open.get() && si_count(calls, "triggerPwaAction") == 0, tag + ": Cancel")
+        si_focus(t, "Uninstall Example Mail…")
+        t.key(ui::key_enter)
+        t.run_for(150.0)
+        debug_assert(t.get(.Button, label="Cancel").focused, tag + ": the keys land on Cancel")
+        t.key(ui::key_escape)
+        t.run_for(150.0)
+        debug_assert(t.query(.Group, label="Uninstall App") is None && store.extensions_menu_open.get() && si_count(calls, "triggerPwaAction") == 0, tag + ": Escape")
+        debug_assert(t.get(.Button, label="Uninstall Example Mail…").focused, tag + ": the keys back on Uninstall")
+        t.click(.Button, label="Uninstall Example Mail…")
+        t.run_for(150.0)
+        si_close(t)
+        si_close(t)
+        si_open(t)
+        debug_assert(t.query(.Group, label="Uninstall App") is None, tag + ": opened again, no confirmation left open")
+        t.click(.Button, label="Uninstall Example Mail…")
+        t.run_for(150.0)
+        // The app the host says changes under the confirmation: it goes, and asks of nothing.
+        store.apply_snapshot(SidebarSnapshot::{ ..si_snapshot("https://mail.example/", app_id="app-other"), dark_mode: dark, has_dark_mode: true })
+        t.run_for(150.0)
+        debug_assert(t.query(.Group, label="Uninstall App") is None, tag + ": a confirmation for another app is gone")
+        t.click(.Button, label="Uninstall Example Mail…")
+        t.run_for(150.0)
+        t.click(.Button, label="Uninstall Example Mail")
+        t.run_for(250.0)
+        debug_assert(calls.contains("triggerPwaAction:{\"action\":\"uninstall\",\"appId\":\"app-other\"}") && !store.extensions_menu_open.get(), tag + ": Uninstall hands the app's id and closes: " + calls.join(","))
+        // Hidden where the host says no, where the app is not installed, or no id.
+        for snap in [si_snapshot("https://mail.example/", can_uninstall=false), si_snapshot("https://mail.example/", app_id=""), si_snapshot("https://mail.example/", pwa="installable")] {
+          store.apply_snapshot(SidebarSnapshot::{ ..snap, dark_mode: dark, has_dark_mode: true })
+          t.run_for(120.0)
+          si_open(t)
+          debug_assert(t.query(.Button, label="Uninstall Example Mail…") is None, tag + ": no Uninstall")
+          si_close(t)
+        }
+        t.dispose()
+      }
+    }
+  })
+}
+
+test "Site Controls with Site Info V2 never outgrows its window: what lies between its actions and its foot scrolls" {
+  with_zan_test_globals(fn() {
+    for dark in [false, true] {
+      for size in [(160.0, 560.0), (260.0, 560.0), (160.0, 900.0)] {
+        let calls : Array[String] = []
+        let ids : Array[(String, Int64)] = []
+        let store = si_store(6305, calls, ids)
+        lg::set_dark(Some(dark))
+        let t = ui::Tester::tree(fn(root) { build_sidebar_view(root, store) }, w=size.0, h=size.1, platform=3, keys=3, dark=dark, theme=lg::ui_theme, fanout_limit=64)
+        let tag = "fits_\{size.0}x\{size.1}_\{dark}"
+        store.apply_snapshot(SidebarSnapshot::{ ..si_snapshot("https://mail.example/", security=si_mixed), active_site_permissions: [SitePermissionItem::{ key: "camera", state: "allow", in_use: true }], dark_mode: dark, has_dark_mode: true })
+        t.run_for(200.0)
+        si_open(t)
+        store.handle_invoke_reply(si_last_id(ids, "getSiteDataSummary"), true, si_summary)
+        t.run_for(100.0)
+        for step in ["open", "clear", "uninstall"] {
+          if step == "clear" { si_focus(t, "Clear Site Data…"); t.key(ui::key_enter); t.run_for(300.0) }
+          if step == "uninstall" { si_focus(t, "Uninstall Example Mail…"); t.key(ui::key_enter); t.run_for(300.0) }
+          debug_assert(t.query(.Dialog, label="Site Controls") is Some(_), tag + "/" + step + ": the panel stays open")
+          let panel = t.get(.Dialog, label="Site Controls").rect
+          debug_assert(panel.1 + panel.3 <= size.1 - 7.99, tag + "/" + step + ": the panel ends inside the window: " + (panel.1 + panel.3).to_string())
+          debug_assert(seen_whole(t, t.get(.Button, label="Add Favorite")), tag + "/" + step + ": its actions always in view")
+          if step != "open" { debug_assert(seen_whole(t, t.get(.Button, label="Cancel")), tag + "/" + step + ": the confirmation's Cancel brought into view") }
+          t.assert_shadow_clip(sigma=2.5, include_viewport=true, label=tag)
+          debug_assert(t.contrast_faults().length() == 0, tag + "/" + step + ": contrast " + t.contrast_faults().join(" | "))
+        }
+        t.dispose()
+      }
+    }
+  })
+}
+
+test "Site Info V2 R2: a confirmation whose app or site is gone is let go at once; one Escape then closes the panel" {
+  with_zan_test_globals(fn() {
+    let calls : Array[String] = []
+    let ids : Array[(String, Int64)] = []
+    let store = si_store(6306, calls, ids)
+    let t = ui::Tester::tree(fn(root) { build_sidebar_view(root, store) }, w=260.0, h=900.0, platform=3, keys=3, theme=lg::ui_theme, fanout_limit=64)
+    let gone = [si_snapshot("https://mail.example/", can_uninstall=false), si_snapshot("https://mail.example/", pwa="installable"), si_snapshot("https://mail.example/", app_id="app-other"), si_snapshot("https://other.example/")]
+    for i in 0..<gone.length() {
+      let tag = "uninstall gone \{i}"
+      store.apply_snapshot(si_snapshot("https://mail.example/"))
+      t.run_for(150.0)
+      si_open(t)
+      t.click(.Button, label="Uninstall Example Mail…")
+      t.run_for(150.0)
+      debug_assert(t.query(.Group, label="Uninstall App") is Some(_), tag + ": asked")
+      store.apply_snapshot(gone[i])
+      t.run_for(150.0)
+      debug_assert(store.extensions_menu_open.get() && store.site.confirm.get() == "" && store.site.asked_from.v is None, tag + ": the confirmation is let go: '" + store.site.confirm.get() + "'")
+      store.apply_snapshot(si_snapshot(if i == 3 { "https://other.example/" } else { "https://mail.example/" }))
+      t.run_for(150.0)
+      debug_assert(t.query(.Group, label="Uninstall App") is None, tag + ": and never comes back by itself")
+      t.key(ui::key_escape)
+      t.run_for(250.0)
+      debug_assert(!store.extensions_menu_open.get(), tag + ": one Escape closes the panel")
+    }
+    // Clear Site Data's, as the page goes to another site in the same tab.
+    store.apply_snapshot(si_snapshot("https://a.test:8443/inbox"))
+    t.run_for(150.0)
+    si_open(t)
+    store.handle_invoke_reply(si_last_id(ids, "getSiteDataSummary"), true, si_summary)
+    t.run_for(100.0)
+    t.click(.Button, label="Clear Site Data…")
+    t.run_for(150.0)
+    store.apply_snapshot(si_snapshot("https://b.test/"))
+    t.run_for(150.0)
+    debug_assert(store.site.confirm.get() == "" && store.site.asked_from.v is None && site_info_room(store, 260.0) < 200.0, "another site: the confirmation and its room let go")
+    t.key(ui::key_escape)
+    t.run_for(250.0)
+    debug_assert(!store.extensions_menu_open.get(), "one Escape closes the panel")
+    t.dispose()
+  })
+}
+
+test "Site Info V2 R2: refusals said in words, a stale answer said not at all" {
+  with_zan_test_globals(fn() {
+    let store = SidebarStore::new(6307, fn(_, _) { () }, fn(_, _, _, _) { () })
+    store.apply_snapshot(si_snapshot("https://mail.example/"))
+    store.track_invoke(8100L, "openCertificateViewer")
+    store.handle_invoke_reply(8100L, false, "null")
+    debug_assert(store.status_notice.get() == "Could not show the certificate", "the viewer refused: " + store.status_notice.get())
+    for m in ["triggerPwaAction", "openCertificateViewer"] {
+      store.status_notice.set("")
+      store.track_invoke(8101L, m)
+      store.handle_invoke_reply(8101L, false, "\"stale_site\"")
+      debug_assert(store.status_notice.get() == "", m + ": an answer for a page left says nothing on the next")
+    }
+    store.track_invoke(8102L, "triggerPwaAction")
+    store.handle_invoke_reply(8102L, false, "\"pwa_action_unavailable\"")
+    debug_assert(store.status_notice.get() == "Could not finish the app action", "any other refusal is said")
+  })
+}
+
+test "Site Info V2 R2: a long site's confirmation says all of itself in a 160pt sidebar" {
+  with_zan_test_globals(fn() {
+    let calls : Array[String] = []
+    let ids : Array[(String, Int64)] = []
+    let store = si_store(6308, calls, ids)
+    let t = ui::Tester::tree(fn(root) { build_sidebar_view(root, store) }, w=160.0, h=900.0, platform=3, keys=3, theme=lg::ui_theme, fanout_limit=64)
+    store.apply_snapshot(si_snapshot("https://accounts.enterprise.example.com/", security=si_plain, pwa="none"))
+    t.run_for(150.0)
+    si_open(t)
+    store.handle_invoke_reply(si_last_id(ids, "getSiteDataSummary"), true, "{\"ok\":true,\"origin\":\"https://accounts.enterprise.example.com\",\"host\":\"accounts.enterprise.example.com\",\"cookieCount\":12,\"hasSiteData\":true}")
+    t.run_for(100.0)
+    si_focus(t, "Clear Site Data…")
+    t.key(ui::key_enter)
+    t.run_for(300.0)
+    let group = t.get(.Group, label="Clear Site Data")
+    let cancel = t.get(.Button, label="Cancel")
+    let mut said = false
+    for w in t.words() {
+      if w.0.contains("so you may be signed out.") {
+        // (the whole sentence laid out above Cancel, more than the eight 16pt lines it was once cut at)
+        said = w.2 >= group.rect.1 && w.2 + w.4 <= cancel.rect.1 && w.4 > 8.0 * 16.0 + 2.0
+      }
+    }
+    debug_assert(said, "the warning's last words are laid out")
+    t.dispose()
+  })
+}
+
+test "Site Info V2 R2: a failed ask is asked again once the page it was for has committed, a few times at most" {
+  with_zan_test_globals(fn() {
+    let calls : Array[String] = []
+    let ids : Array[(String, Int64)] = []
+    let store = si_store(6309, calls, ids)
+    let t = ui::Tester::tree(fn(root) { build_sidebar_view(root, store) }, w=260.0, h=900.0, platform=3, keys=3, theme=lg::ui_theme, fanout_limit=64)
+    store.apply_snapshot(si_snapshot("https://a.test:8443/inbox", security="{}"))
+    t.run_for(150.0)
+    si_open(t)
+    store.handle_invoke_reply(si_last_id(ids, "getSiteDataSummary"), false, "\"invalid_site\"")
+    t.run_for(100.0)
+    debug_assert(si_shows(t, "Couldn’t read site data") && si_count(calls, "getSiteDataSummary") == 1, "not yet committed: a failure")
+    store.apply_snapshot(si_snapshot("https://a.test:8443/inbox", security="{}"))
+    t.run_for(100.0)
+    debug_assert(si_count(calls, "getSiteDataSummary") == 1, "the same page told again: not asked again")
+    store.apply_snapshot(si_snapshot("https://a.test:8443/inbox"))
+    t.run_for(100.0)
+    debug_assert(si_count(calls, "getSiteDataSummary") == 2 && si_shows(t, "Checking site data"), "committed, its connection told: asked again")
+    store.handle_invoke_reply(si_last_id(ids, "getSiteDataSummary"), true, si_summary)
+    t.run_for(100.0)
+    debug_assert(si_shows(t, "3 cookies"), "and answered")
+    // A page that fails on and on is asked only a few times.
+    si_close(t)
+    si_open(t)
+    let states = [si_secure, si_mixed, si_secure, si_mixed, si_secure, si_mixed]
+    for s in states {
+      store.handle_invoke_reply(si_last_id(ids, "getSiteDataSummary"), false, "\"stale_site\"")
+      store.apply_snapshot(si_snapshot("https://a.test:8443/inbox", security=s))
+      t.run_for(60.0)
+    }
+    debug_assert(si_count(calls, "getSiteDataSummary") <= 3 + 3, "at most three asks for one opening: \{si_count(calls, "getSiteDataSummary")}")
+    t.dispose()
+  })
+}

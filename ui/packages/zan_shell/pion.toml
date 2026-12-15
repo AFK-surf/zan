@@ -13,6 +13,7 @@ json = { std = true }
 strs = { git = "https://github.com/AFK-surf/pion-packages.git", tag = "strs-v0.1.0", subdir = "packages/strs" }
 collections = { path = "../../deps/invar/packages/collections" }
 headless = { path = "../../deps/invar/packages/headless" }
+headless_core = { path = "../../deps/invar/packages/headless_core" }
 host = { path = "../../deps/invar/packages/host" }
 hostapi = { path = "../../deps/invar/packages/hostapi" }
 icons = { path = "../../deps/invar/packages/icons" }

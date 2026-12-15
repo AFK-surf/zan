@@ -1,0 +1,555 @@
+import "headless"
+import "headless_core"
+import "json"
+import "lg"
+import "shell_ui"
+import "signals"
+import "ui"
+import "view"
+
+/// The page's connection as a host with Site Info V2 tells it (`activeSiteSecurity`): `state` is "secure", "warning"
+/// (secure, with something amiss: content loaded without TLS, a certificate outside its dates), "insecure",
+/// "internal" (the browser's own pages) or "" where the host says nothing of it; the certificate's issuer, subject and
+/// dates (ms since 1970, 0 where unknown) only where `has_certificate`.
+#derive(Eq)
+pub struct SiteSecurity {
+  pub state : String
+  pub summary : String
+  pub issuer : String
+  pub subject : String
+  pub valid_from_ms : Int64
+  pub valid_to_ms : Int64
+  pub has_certificate : Bool
+  pub is_mixed_content : Bool
+}
+
+pub fn SiteSecurity::none() -> SiteSecurity {
+  SiteSecurity::{ state: "", summary: "", issuer: "", subject: "", valid_from_ms: 0L, valid_to_ms: 0L, has_certificate: false, is_mixed_content: false }
+}
+
+/// What a host with Site Info V2 (hostCaps.siteInfoV2) says of the page beyond the panel's first rows: its connection,
+/// and the installed app's id and whether the person may uninstall it. An older host (`v2` false) says none of it,
+/// and the panel shows only what it showed before.
+#derive(Eq)
+pub struct SiteInfo {
+  pub v2 : Bool
+  pub security : SiteSecurity
+  pub pwa_app_id : String
+  pub pwa_can_uninstall : Bool
+}
+
+pub fn SiteInfo::none() -> SiteInfo {
+  SiteInfo::{ v2: false, security: SiteSecurity::none(), pwa_app_id: "", pwa_can_uninstall: false }
+}
+
+let SITE_DATA_IDLE : String = "idle"
+let SITE_DATA_LOADING : String = "loading"
+let SITE_DATA_READY : String = "ready"
+let SITE_DATA_FAILED : String = "failed"
+let SITE_DATA_CLEARING : String = "clearing"
+
+/// What the panel knows of the site's stored data (`getSiteDataSummary`), asked once as it opens on a site: `key` is
+/// the origin the page's address says (what the answer is for), `origin` the host's own word for it (what
+/// `clearSiteData` is handed back as it was said), `note` what the last clearing came to ("cleared", "clear_failed"),
+/// `page` the page as the snapshot said it when last asked (its address and connection) and `asks` how many times it
+/// was asked in this opening (a failed ask is asked again only for a page told anew, a few times at most).
+#derive(Eq)
+pub struct SiteData {
+  pub phase : String
+  pub key : String
+  pub page : String
+  pub asks : Int
+  pub origin : String
+  pub host : String
+  pub cookie_count : Int
+  pub has_site_data : Bool
+  pub note : String
+}
+
+pub fn SiteData::idle() -> SiteData {
+  SiteData::{ phase: SITE_DATA_IDLE, key: "", page: "", asks: 0, origin: "", host: "", cookie_count: 0, has_site_data: false, note: "" }
+}
+
+/// Site Info V2 in a window: the host's word, the site data asked for, the ask's epoch (an answer to an ask made
+/// under another, for another opening or site, is dropped) and the one confirmation open in place
+/// ("clear:<origin>", "uninstall:<appId>", "" none): each says what it was asked of, so it never outlives it.
+pub struct SiteInfoState {
+  pub info : signals::Signal[SiteInfo]
+  pub data : signals::Signal[SiteData]
+  pub epoch : signals::Ref[Int]
+  pub confirm : signals::Signal[String]
+  ///| the button the open confirmation was asked from, and whether the keys showed there: where they go back to
+  pub asked_from : signals::Ref[Option[(view::NodeId, Bool)]]
+}
+
+pub fn SiteInfoState::new() -> SiteInfoState {
+  SiteInfoState::{ info: signals::signal(SiteInfo::none()), data: signals::signal(SiteData::idle()), epoch: signals::ref_new(0), confirm: signals::signal(""), asked_from: signals::ref_new(None) }
+}
+
+fn sj_parse_site_security(j : SnapJson) -> SiteSecurity {
+  if !sj_begin_object(j) { return SiteSecurity::none() }
+  let mut state = ""
+  let mut summary = ""
+  let mut issuer = ""
+  let mut subject = ""
+  let mut from = 0L
+  let mut to = 0L
+  let mut has_cert = false
+  let mut mixed = false
+  while sj_next_key(j) {
+    if sj_key_eq(j, "state") {
+      let raw = sj_read_str(j, "")
+      state = if raw == "secure" || raw == "warning" || raw == "insecure" || raw == "internal" { raw } else { "" }
+    }
+    else if sj_key_eq(j, "summary") { summary = sj_read_str(j, "") }
+    else if sj_key_eq(j, "issuer") { issuer = sj_read_str(j, "") }
+    else if sj_key_eq(j, "subject") { subject = sj_read_str(j, "") }
+    else if sj_key_eq(j, "validFromMs") { from = sj_read_int64(j, 0L) }
+    else if sj_key_eq(j, "validToMs") { to = sj_read_int64(j, 0L) }
+    else if sj_key_eq(j, "hasCertificate") { has_cert = sj_read_bool(j, false) }
+    else if sj_key_eq(j, "isMixedContent") { mixed = sj_read_bool(j, false) }
+    else { sj_skip(j) }
+  }
+  // (a date the host does not know is 0; only a certificate has an issuer and dates)
+  SiteSecurity::{
+    state, summary, is_mixed_content: mixed, has_certificate: has_cert,
+    issuer: if has_cert { issuer } else { "" },
+    subject: if has_cert { subject } else { "" },
+    valid_from_ms: if has_cert && from > 0L { from } else { 0L },
+    valid_to_ms: if has_cert && to > 0L { to } else { 0L },
+  }
+}
+
+/// The origin a page's address names (`scheme://host[:port]`), "" for any page that is not HTTP(S): what the site's data
+/// is asked for.
+fn site_data_key(url : String) -> String {
+  match zan_site_of(url) {
+    Some((scheme, host, port)) => if port == "" { scheme + "://" + host } else { scheme + "://" + host + ":" + port }
+    None => ""
+  }
+}
+
+let SITE_DATA_MAX_ASKS : Int = 3
+
+/// Site Controls open (or not) on `url` (`page`: that address and its connection as the snapshot tells them): the
+/// site's data asked once for each opening and site, at most one ask at a time; a failed ask asked again only once the
+/// page is told anew (a navigation committed, its connection known), SITE_DATA_MAX_ASKS times at most; closed, on
+/// another site or on a page with no site data, what was asked is let go and its answer dropped.
+fn site_data_follow(store : SidebarStore, open : Bool, v2 : Bool, url : String, page : String) -> Unit {
+  let st = store.site
+  let key = if open && v2 { site_data_key(url) } else { "" }
+  let cur = st.data.untracked()
+  // (no confirmation outlives the opening or the site it was asked on)
+  if !open || key != cur.key { site_confirm_drop(store) }
+  if key != "" && key == cur.key {
+    if cur.phase != SITE_DATA_FAILED || cur.page == page || cur.asks >= SITE_DATA_MAX_ASKS { return }
+    st.epoch.v += 1
+    st.data.set(SiteData::{ ..cur, phase: SITE_DATA_LOADING, page, asks: cur.asks + 1 })
+    (store.invoke)("getSiteDataSummary", "{}")
+    return
+  }
+  if key == "" && cur.phase == SITE_DATA_IDLE && cur.key == "" { return }
+  st.epoch.v += 1
+  if key == "" {
+    st.data.set(SiteData::idle())
+    return
+  }
+  st.data.set(SiteData::{ ..SiteData::idle(), phase: SITE_DATA_LOADING, key, page, asks: 1 })
+  (store.invoke)("getSiteDataSummary", "{}")
+}
+
+/// Whether the confirmation asked for is still one the panel shows: Clear Site Data for the site's data as known
+/// now, Uninstall for the app the host says may go now.
+fn site_confirm_shown(store : SidebarStore) -> Bool {
+  let c = store.site.confirm.get()
+  if c == "" { return false }
+  if c.starts_with("uninstall:") { return site_pwa_uninstall_asking(store) }
+  let d = store.site.data.get()
+  store.site.info.get().v2 && d.origin != "" && c == "clear:" + d.origin && site_data_key(store.active_url.get()) == d.key
+}
+
+/// A confirmation let go without a word: what it was asked of is gone (the app, the site, the opening).
+fn site_confirm_drop(store : SidebarStore) -> Unit {
+  if store.site.confirm.untracked() != "" { store.site.confirm.set("") }
+  store.site.asked_from.v = None
+}
+
+/// A confirmation opens in the panel for `what`, asked from the button `v`.
+fn site_confirm_open(store : SidebarStore, v : view::View, what : String) -> Unit {
+  store.site.asked_from.v = Some((v.id(), site_keys_shown(v)))
+  store.site.confirm.set(what)
+}
+
+/// The open confirmation closes, and the keys go back to the button it was asked from, shown as they were there.
+fn site_confirm_close(store : SidebarStore, tree : view::Tree) -> Unit {
+  store.site.confirm.set("")
+  if store.site.asked_from.v is Some((id, keys)) && tree.view_of(id) is Some(button) {
+    button.ask_focus(visible=keys) |> ignore
+  }
+  store.site.asked_from.v = None
+}
+
+/// Clears the site's data as the confirmation asked of it: the origin the host said, handed back as it was said.
+fn site_data_clear(store : SidebarStore, tree : view::Tree) -> Unit {
+  let st = store.site
+  let cur = st.data.untracked()
+  site_confirm_close(store, tree)
+  if cur.phase != SITE_DATA_READY || cur.origin == "" { return }
+  st.data.set(SiteData::{ ..cur, phase: SITE_DATA_CLEARING, note: "" })
+  (store.invoke)("clearSiteData", json_obj_str("origin", cur.origin))
+}
+
+/// The epoch an ask of Site Info V2 is made under (track_invoke); -1 for any other call.
+fn site_info_epoch_of(store : SidebarStore, method : String) -> Int {
+  if method == "getSiteDataSummary" || method == "clearSiteData" { store.site.epoch.v } else { -1 }
+}
+
+/// An answer to one of Site Info V2's own asks, told here and nowhere else (true); an answer to an ask made under
+/// another epoch (another opening, site or Profile) or one the panel no longer waits for is dropped.
+fn site_info_reply(store : SidebarStore, method : String, epoch : Int, ok : Bool, payload : String) -> Bool {
+  if method != "getSiteDataSummary" && method != "clearSiteData" { return false }
+  let st = store.site
+  if epoch != st.epoch.v { return true }
+  let cur = st.data.untracked()
+  let v = if ok { json::parse(payload).unwrap_or(json::JsonValue::JNull) } else { json::JsonValue::JNull }
+  let field = fn(key : String) -> json::JsonValue { json::obj_get(v, key).unwrap_or(json::JsonValue::JNull) }
+  if method == "getSiteDataSummary" {
+    if cur.phase != SITE_DATA_LOADING { return true }
+    let origin = json::as_str(field("origin")).unwrap_or("")
+    if !ok || !json::as_bool(field("ok")).unwrap_or(false) || origin == "" {
+      st.data.set(SiteData::{ ..cur, phase: SITE_DATA_FAILED })
+      return true
+    }
+    let count = json::as_int(field("cookieCount")).unwrap_or(0L)
+    st.data.set(SiteData::{
+      ..cur, phase: SITE_DATA_READY, origin, host: json::as_str(field("host")).unwrap_or(""),
+      cookie_count: if count < 0L { 0 } else if count > 999999L { 999999 } else { count.to_int() },
+      has_site_data: json::as_bool(field("hasSiteData")).unwrap_or(false),
+    })
+    return true
+  }
+  if cur.phase != SITE_DATA_CLEARING { return true }
+  let cleared = ok && (json::as_bool(v).unwrap_or(false) || json::as_bool(field("ok")).unwrap_or(false))
+  if !cleared {
+    st.data.set(SiteData::{ ..cur, phase: SITE_DATA_READY, note: "clear_failed" })
+    return true
+  }
+  // (cleared: asked again, under the same epoch, for what the site holds now)
+  st.data.set(SiteData::{ ..cur, phase: SITE_DATA_LOADING, note: "cleared" })
+  (store.invoke)("getSiteDataSummary", "{}")
+  true
+}
+
+/// Escape while a confirmation is shown in the panel: it closes, and the panel stays (true); one no longer shown is
+/// let go, and the Escape is the panel's.
+fn site_info_escape(store : SidebarStore, tree : view::Tree) -> Bool {
+  if !site_confirm_shown(store) {
+    site_confirm_drop(store)
+    return false
+  }
+  site_confirm_close(store, tree)
+  true
+}
+
+/// A refusal the person is not told of: an answer for a page already left (the host's `stale_site`), said on none.
+fn site_info_quiet_refusal(method : String, ok : Bool, payload : String) -> Bool {
+  !ok && (method == "triggerPwaAction" || method == "openCertificateViewer") && payload == "\"stale_site\""
+}
+
+let site_months : Array[String] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
+
+/// A certificate's date (ms since 1970) as the day it is where the person is: "Jun 3, 2027".
+fn site_cert_date(ms : Int64) -> String {
+  let local = ms.to_double() + ui::utc_offset_min(ms.to_double()).to_double() * 60000.0
+  let days = (local / 86400000.0).floor().to_int()
+  let d = headless_core::CalDate::from_epoch_days(days)
+  site_months[(d.month - 1).max(0).min(11)] + " " + d.day.to_string() + ", " + d.year.to_string()
+}
+
+/// What is amiss with the connection that its state alone does not say ("" nothing): content loaded without TLS, a
+/// certificate past its last day or before its first, as of `now`.
+fn site_connection_flag(sec : SiteSecurity, now : Double) -> String {
+  if sec.has_certificate && sec.valid_to_ms > 0L && sec.valid_to_ms.to_double() < now {
+    "Certificate expired " + site_cert_date(sec.valid_to_ms)
+  } else if sec.has_certificate && sec.valid_from_ms > 0L && sec.valid_from_ms.to_double() > now {
+    "Certificate not valid until " + site_cert_date(sec.valid_from_ms)
+  } else if sec.is_mixed_content {
+    "Parts of this page are not secure"
+  } else {
+    ""
+  }
+}
+
+/// The connection's state as the panel tells it: a page Chromium calls dangerous (a certificate error let through,
+/// which the host's summary says) is not secure, whatever else it is.
+fn site_connection_state(state : String, level : String) -> String {
+  if state == "warning" && level == "dangerous" { "insecure" } else { state }
+}
+
+/// The host's own words on the connection where they add to what the panel says: not where they repeat its headline
+/// ("Connection is secure") or name what the panel already says more of ("Mixed content", "Certificate expired").
+fn site_connection_summary(sec : SiteSecurity, state : String, now : Double) -> String {
+  if site_connection_flag(sec, now) != "" || sec.summary == "Connection is secure" || sec.summary == "Connection is not secure" || sec.summary == site_connection_headline(state) { "" } else { sec.summary }
+}
+
+fn site_connection_headline(state : String) -> String {
+  if state == "secure" { "Secure connection" }
+  else if state == "warning" { "Not fully secure" }
+  else { "Not secure" }
+}
+
+fn site_connection_icon(state : String) -> String {
+  if state == "secure" { shell_ui::ICON_LOCK_FILLED }
+  else if state == "warning" { "alert-circle-filled" }
+  else { shell_ui::ICON_SHIELD_FILLED }
+}
+
+fn site_connection_color(dark : Bool, state : String) -> Int64 {
+  if state == "secure" { shell_ui::shell_frame_ink(dark) }
+  else if state == "warning" { lg::surface_for(dark).warning }
+  else { site_permission_state_color(dark, "block") }
+}
+
+/// What the site's data row says: a count, its absence, or why there is none to say.
+fn site_data_words(d : SiteData) -> String {
+  if d.phase == SITE_DATA_LOADING || d.phase == SITE_DATA_IDLE { return "Checking site data…" }
+  if d.phase == SITE_DATA_FAILED { return "Couldn’t read site data" }
+  if d.phase == SITE_DATA_CLEARING { return "Clearing…" }
+  if d.cookie_count == 1 { "1 cookie" }
+  else if d.cookie_count > 1 { d.cookie_count.to_string() + " cookies" }
+  else if d.has_site_data { "Stored data, no cookies" }
+  else { "No cookies or site data" }
+}
+
+fn site_data_note_words(d : SiteData) -> String {
+  if d.note == "clear_failed" { "Couldn’t clear all site data. Try again." }
+  else if d.note == "cleared" && d.phase == SITE_DATA_READY { "Site data cleared" }
+  else { "" }
+}
+
+fn site_danger_fill(dark : Bool, hover : Double) -> Int64 {
+  lg::over(if dark { 0xC41E1EFFL } else { 0xB91C1CFFL }, lg::alpha(0x000000FFL, 0.12 * hover))
+}
+
+/// Whether the panel is wide enough for two actions side by side, each with its words whole (a sidebar of 222pt
+/// and up: a 206pt panel).
+fn site_wide(v : view::View) -> Bool { v.window_w() >= 222.0 }
+
+/// One of a confirmation's two actions: 28pt high, its words centered, sharing the width with the other where the
+/// panel is wide, full width where it is not; the destructive one red (`danger`).
+fn site_confirm_action(parent : view::View, label : () -> String, words : String, run : () -> Unit, wide : () -> Bool, dark_by~ : () -> Bool, danger~ : Bool = false) -> view::View {
+  headless::button(parent, label, fn(_) { run() }, fn(b : view::View, btn : headless::Button) -> Unit {
+    let hover_t = shell_ui::shell_fade(b, fn() { btn.hovered() || btn.pressed() })
+    let _ = b.grow(fn() { if wide() { 1.0 } else { 0.0 } }).basis(fn() { if wide() { Some(0.0) } else { None } })
+    .min_width(0.0).height(28.0).padding((8.0, 0.0, 8.0, 0.0)).radius(4.0).center()
+    .focus_ring(fn() { Some((2.0, if danger { 1.0 } else { 0.0 }, lg::surface_in(b).accent)) }).ring_inset(!danger)
+    .ground(fn() {
+      let d = dark_by()
+      if danger { site_danger_fill(d, hover_t()) } else { lg::over(sidebar_menu_ground_for(d), lg::alpha(shell_ui::shell_wash_hover(d), 0.7 + 0.3 * hover_t())) }
+    })
+    let _ = b.box(fn(inner : view::View) -> Unit {
+      let _ = inner.min_width(0.0).points(false).center()
+      shell_ui::shell_press(inner, fn() { btn.pressed() })
+      let _ = <ui::Text in={inner} text={words} size={12.0} weight={if danger { 600 } else { 500 }} color_by=>{
+        if danger { 0xFFFFFFFFL } else { shell_ui::shell_frame_ink(dark_by()) }
+      } />.allow_ellipsis(true)
+    })
+  })
+}
+
+/// The confirmation a destructive action asks for, under its row: what it does, then Cancel (where the keys land) and
+/// the action itself, in red, apart from it. Escape is Cancel (site_info_escape).
+fn site_confirm_block(
+  parent : view::View,
+  says : String,
+  what : () -> String,
+  go_label : () -> String,
+  go_words : String,
+  go : () -> Unit,
+  store : SidebarStore,
+  dark_by~ : () -> Bool,
+) -> Unit {
+  let keys = match store.site.asked_from.v { Some((_, k)) => k; None => false }
+  let _ = parent.box(fn(cf : view::View) -> Unit {
+    let _ = cf.gap(10.0).padding((10.0, 10.0, 10.0, 10.0)).margin((0.0, 2.0, 0.0, 4.0)).radius(site_tile_r).rigid()
+    .ground(fn() { shell_ui::shell_wash(dark_by()) })
+    .says(Some(view::said(.Group, label=says)))
+    // (all of it, however long the site's name: the panel scrolls where it must)
+    let _ = <ui::Text in={cf} size={11.5} wrap={true} color_by=>{shell_ui::shell_frame_ink(dark_by())} text_by=>{what()} />
+    let _ = cf.box(fn(acts : view::View) -> Unit {
+      // (side by side where both keep their words whole, else one over the other, Cancel first)
+      let wide = fn() -> Bool { site_wide(acts) }
+      let _ = acts.row(wide).gap(8.0).rigid()
+      let back = site_confirm_action(acts, fn() { "Cancel" }, "Cancel", fn() { site_confirm_close(store, acts.tree) }, wide, dark_by=dark_by)
+      let _ = site_confirm_action(acts, go_label, go_words, go, wide, dark_by=dark_by, danger=true)
+      // (the keys go to Cancel: a confirmation is never one key away from what it asks about)
+      back.ask_focus(visible=keys) |> ignore
+    })
+  })
+}
+
+/// Whether the keys were showing as a press was made (a confirmation it opens shows them where it puts them).
+fn site_keys_shown(v : view::View) -> Bool {
+  let (id, visible) = v.tree.focused_now()
+  visible && id is Some(_)
+}
+
+/// Whether the Connection row shows: a host with Site Info V2 on a page it tells a connection of (not the browser's own).
+fn site_connection_shown(store : SidebarStore) -> Bool {
+  let i = store.site.info.get()
+  i.v2 && i.security.state != "" && i.security.state != "internal"
+}
+
+/// Whether the Site Data row shows: a host with Site Info V2 on an HTTP(S) page.
+fn site_data_shown(store : SidebarStore) -> Bool {
+  store.site.info.get().v2 && site_data_key(store.active_url.get()) != ""
+}
+
+/// Whether Privacy & Security shows (and the foot, which would say the page's security again, does not).
+fn site_privacy_shown(store : SidebarStore) -> Bool {
+  site_connection_shown(store) || site_data_shown(store)
+}
+
+/// The Connection row's two lines under its headline: what is amiss (or the host's word), then who issued the
+/// certificate; or, where nothing is amiss, who issued it and its last day.
+fn site_connection_lines(sec : SiteSecurity, state : String, now : Double) -> (String, String, Bool) {
+  let flag = site_connection_flag(sec, now)
+  let said = if flag != "" { flag } else { site_connection_summary(sec, state, now) }
+  let issuer = if sec.has_certificate && sec.issuer != "" { "Issued by " + sec.issuer } else { "" }
+  let until = if sec.has_certificate && sec.valid_to_ms > 0L && sec.valid_to_ms.to_double() >= now { "Valid until " + site_cert_date(sec.valid_to_ms) } else { "" }
+  if said != "" { (said, issuer, flag != "") }
+  else if issuer != "" { (issuer, until, false) }
+  else { (until, "", false) }
+}
+
+/// Privacy & Security: the page's connection (pressed, its certificate) and the site's data, with Clear Site Data…,
+/// which asks once more in place. Only on a host with Site Info V2, for a page with something to say of either.
+fn site_privacy_section(body : view::View, store : SidebarStore, close : () -> Unit, dark_by~ : () -> Bool) -> Unit {
+  let st = store.site
+  let sec = fn() -> SiteSecurity { st.info.get().security }
+  let state = fn() -> String { site_connection_state(sec().state, store.active_security_level.get()) }
+  let lines = fn() -> (String, String, Bool) { site_connection_lines(sec(), state(), ui::wall_ms()) }
+  let data = fn() -> SiteData { st.data.get() }
+  body.show(fn() { site_privacy_shown(store) }, at_once=true, fn(slot : view::View) -> Unit {
+    site_section(slot, "Privacy & Security", fn(section : view::View) -> Unit {
+      section.show(fn() { site_connection_shown(store) }, at_once=true, fn(conn : view::View) -> Unit {
+        let lead = fn(b : view::View, lit_t : () -> Double, pressed : () -> Bool, goes : Bool) -> Unit {
+          site_row_disc(b, fn() { site_connection_icon(state()) }, dark_by=dark_by, lit=lit_t, pressed=pressed, ink=fn() { site_connection_color(dark_by(), state()) })
+          site_row_words(b, fn() { site_connection_headline(state()) }, [
+            (fn() { lines().0 }, fn() { if lines().2 { lg::surface_for(dark_by()).warning } else { shell_ui::shell_frame_ink_secondary(dark_by()) } }),
+            (fn() { lines().1 }, site_line_ink(dark_by)),
+          ], dark_by=dark_by, chevron=goes)
+        }
+        // (with a certificate, the whole row shows it)
+        conn.pick(fn() { sec().has_certificate }, at_once=true, fn(r : view::View, has : Bool) -> Unit {
+          site_row(r, fn(row : view::View) -> Unit {
+            if has {
+              let _ = site_row_button(row, fn() { "View Certificate…" }, fn(_) {
+                close()
+                (store.invoke)("openCertificateViewer", "{}")
+              }, fn(b, lit_t, pressed) { lead(b, lit_t, pressed, true) }, dark_by=dark_by)
+            } else {
+              let _ = row.box(fn(b : view::View) -> Unit {
+                site_row_main_grows(b, fn() { site_wide(row) })
+                let _ = b.row(true).gap(site_row_gap).lines_up(Some(view::Along::Middle))
+                lead(b, fn() { 0.0 }, fn() { false }, false)
+              })
+            }
+          })
+        })
+      })
+      section.show(fn() { site_data_shown(store) }, at_once=true, fn(dslot : view::View) -> Unit {
+        let _ = dslot.rigid()
+        let asking = fn() -> Bool {
+          let d = data()
+          d.origin != "" && st.confirm.get() == "clear:" + d.origin
+        }
+        let url = fn() -> String { store.active_url.get() }
+        site_row(dslot, fn(row : view::View) -> Unit {
+          let _ = site_row_button(row, fn() { "Site Data and Permissions" }, fn(_) {
+            close()
+            (store.invoke)("createTab", json_obj_str("url", zan_site_data_url(signals::untracked(url))))
+          }, fn(b, lit_t, pressed) {
+            site_row_disc(b, fn() { shell_ui::ICON_LAYERS }, dark_by=dark_by, lit=lit_t, pressed=pressed)
+            site_row_words(b, fn() { "Site Data" }, [
+              (fn() { site_data_words(data()) }, site_line_ink(dark_by)),
+              (fn() { site_data_note_words(data()) }, fn() {
+                let d = dark_by()
+                if data().note == "clear_failed" { site_permission_state_color(d, "block") } else { shell_ui::shell_frame_ink_secondary(d) }
+              }),
+            ], dark_by=dark_by)
+          }, dark_by=dark_by)
+          site_row_ctls(row, fn(ctls : view::View) -> Unit {
+            let _ = site_ctl_pill(ctls, fn() { "Clear Site Data…" }, fn() { "Clear…" }, fn(v : view::View) {
+              let d = st.data.untracked()
+              if asking() { site_confirm_close(store, v.tree) }
+              else if d.phase == SITE_DATA_READY && d.origin != "" { site_confirm_open(store, v, "clear:" + d.origin) }
+            }, dark_by=dark_by, disabled=fn() { data().phase != SITE_DATA_READY }, lit=asking)
+          })
+        })
+        dslot.show(asking, at_once=true, fn(cslot : view::View) -> Unit {
+          let site = fn() -> String {
+            let d = data()
+            if d.host != "" { d.host } else { "this site" }
+          }
+          site_confirm_block(cslot, "Clear Site Data", fn() {
+            "Clear cookies, storage and cache for " + site() + "? Sign-in cookies it shares with related sites go too, so you may be signed out."
+          }, fn() { "Clear Site Data for " + site() }, "Clear", fn() { site_data_clear(store, cslot.tree) }, store, dark_by=dark_by)
+        })
+      })
+    }, dark_by=dark_by)
+  })
+}
+
+/// The room Privacy & Security takes in the panel, as far as the extension grid must leave it.
+fn site_info_room(store : SidebarStore, root_w : Double) -> Double {
+  if !site_privacy_shown(store) { return 0.0 }
+  let wide = root_w >= 222.0
+  let conn = if site_connection_shown(store) { 52.0 } else { 0.0 }
+  let data = if site_data_shown(store) { 38.0 } else { 0.0 }
+  // (a confirmation open takes its room too: the grid gives rows back for it)
+  let asking = if !site_confirm_shown(store) { 0.0 } else if wide { 120.0 } else { 170.0 }
+  // (its divider, title and padding; less the foot it stands in for)
+  34.0 + conn + data + asking - 45.0
+}
+
+/// Uninstall App… beside an installed app's row, where the host says the person may: it asks once more in place,
+/// then hands the host the app it was asked about.
+fn site_pwa_can_uninstall(store : SidebarStore) -> Bool {
+  let i = store.site.info.get()
+  i.v2 && store.active_pwa_state.get() == "installed" && i.pwa_can_uninstall && i.pwa_app_id != ""
+}
+
+fn site_pwa_uninstall_asking(store : SidebarStore) -> Bool {
+  site_pwa_can_uninstall(store) && store.site.confirm.get() == "uninstall:" + store.site.info.get().pwa_app_id
+}
+
+fn site_pwa_uninstall_label(name : String) -> String {
+  if name != "" { "Uninstall " + name + "…" } else { "Uninstall App…" }
+}
+
+fn site_pwa_uninstall_button(slot : view::View, store : SidebarStore, dark_by~ : () -> Bool) -> Unit {
+  let _ = site_ctl_icon(slot, fn() { site_pwa_uninstall_label(store.active_pwa_name.get()) }, "trash", fn(v : view::View) {
+    if site_pwa_uninstall_asking(store) { site_confirm_close(store, v.tree) }
+    else { site_confirm_open(store, v, "uninstall:" + store.site.info.get().pwa_app_id) }
+  }, dark_by=dark_by, lit=fn() { site_pwa_uninstall_asking(store) })
+}
+
+fn site_pwa_uninstall_confirm(section : view::View, store : SidebarStore, close : () -> Unit, dark_by~ : () -> Bool) -> Unit {
+  section.show(fn() { site_pwa_uninstall_asking(store) }, at_once=true, fn(slot : view::View) -> Unit {
+    let name = fn() -> String {
+      let n = store.active_pwa_name.get()
+      if n != "" { n } else { "this app" }
+    }
+    site_confirm_block(slot, "Uninstall App", fn() {
+      "Remove " + name() + " from this device? Its window and shortcuts go; the site and its data stay."
+    }, fn() { "Uninstall " + name() }, "Uninstall", fn() {
+      let app_id = store.site.info.untracked().pwa_app_id
+      store.site.confirm.set("")
+      store.site.asked_from.v = None
+      if app_id == "" { return }
+      close()
+      (store.invoke)("triggerPwaAction", json_obj_str2("action", "uninstall", "appId", app_id))
+    }, store, dark_by=dark_by)
+  })
+}
