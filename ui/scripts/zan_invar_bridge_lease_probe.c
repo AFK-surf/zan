@@ -112,6 +112,8 @@ int32_t mb_embed_set_bounds(int32_t wid, int32_t x, int32_t y, int32_t w, int32_
 static void Presented(int32_t wid, uint64_t ticket) { (void)wid; (void)ticket; }
 #endif
 #if defined(_WIN32)
+static int g_frame_demand;
+int mb_embed_needs_frame(void) { return g_frame_demand; }
 void* mb_render_device_acquire(uint64_t* gen_out) { (void)gen_out; return 0; }
 int mb_render_is_software_fallback(void) { return 0; }
 void mb_embed_resize_texture(int32_t wid, int32_t pw, int32_t ph, double scale) {
@@ -261,6 +263,16 @@ int main(void) {
   zan_bridge_surface_closed(5, 0, 0, 0, 0);
   Check(!g_hosts[5].active && !g_hosts[5].on_texture_ready && g_invokes == invokes_before,
         "a non-rail's close: nothing told, nothing of it kept");
+
+#if defined(_WIN32)
+  Check((zan_invar_capabilities() & ZAN_INVAR_CAP_FRAME_DEMAND) != 0, "frame demand capability advertised");
+  g_frame_demand = 1;
+  Check(zan_invar_needs_frame() == 1, "pending frame forwarded");
+  g_frame_demand = 0;
+  Check(zan_invar_needs_frame() == 0, "idle state forwarded");
+#else
+  Check((zan_invar_capabilities() & ZAN_INVAR_CAP_FRAME_DEMAND) == 0, "no frame demand without the query");
+#endif
 
 #if defined(_WIN32) || defined(__APPLE__)
   // Invar's receipt of a frame presented: asked only of an id attached here, as Invar's own; its callback and its

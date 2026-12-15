@@ -45,6 +45,7 @@ extern "C" {
 // The library builds persistent empty-state `kind = "ntp"` surfaces (supports
 // `activeIsPlaceholder`, `ntpFocusSeq`, and empty-background `moves_window`).
 #define ZAN_INVAR_CAP_EMPTY_NTP (1u << 9)
+#define ZAN_INVAR_CAP_FRAME_DEMAND (1u << 10)
 
 typedef struct ZanInvarRect {
   float x;
@@ -182,6 +183,7 @@ typedef int32_t (*zan_invar_set_bounds_fn)(int32_t surface_id,
                                            int32_t w,
                                            int32_t h);
 typedef void (*zan_invar_set_host_pump_fn)(int32_t active);
+typedef int32_t (*zan_invar_needs_frame_fn)(void);
 typedef uint32_t (*zan_invar_capabilities_fn)(void);
 // Invar's receipt of a surface's next frame presented (ZAN_INVAR_CAP_PRESENTED):
 // a ticket asked (nonzero, unique in the process; 0: none, no such surface),

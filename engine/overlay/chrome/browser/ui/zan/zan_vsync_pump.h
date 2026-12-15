@@ -71,6 +71,7 @@ class ZanWinVsyncPump : public ui::CompositorAnimationObserver {
   std::map<uint64_t, std::unique_ptr<WindowTracker>> trackers_;
   raw_ptr<ui::Compositor> attached_leader_ = nullptr;
   bool host_pump_active_ = false;
+  uint64_t generation_ = 0;
   int64_t leader_attached_ms_ = 0;
   int64_t last_step_ms_ = -1;
   int64_t scheduled_burst_until_ms_ = 0;
