@@ -237,6 +237,16 @@ std::string ApplyCollectionOps(base::DictValue& candidate,
           continue;
         }
         if (k && patch_by_key.contains(*k)) {
+          if (field == "spaces") {
+            // Profile deletion may have rebound this same id since dispatch.
+            const auto* expected = op->FindString("expectedProfileId");
+            const auto* owner = dict->FindString("profileId");
+            const std::string owner_id =
+                owner && !owner->empty() ? *owner : "Default";
+            if (!expected || *expected != owner_id) {
+              return "space_not_found";
+            }
+          }
           base::DictValue updated = dict->Clone();
           if (const base::DictValue* pdict = patch_by_key.FindDict(*k)) {
             for (const auto [pk, pv] : *pdict) {
@@ -258,6 +268,9 @@ std::string ApplyCollectionOps(base::DictValue& candidate,
     }
     for (const std::string& k : patch_order) {
       if (!patched_keys.contains(k)) {
+        if (field == "spaces") {
+          return "space_not_found";
+        }
         return field == "folders" ? "folder_not_found" : "item_not_found";
       }
     }

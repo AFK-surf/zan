@@ -399,6 +399,33 @@ int main() {
            "deleted folder is never resurrected");
   }
 
+  // Space edits must still match the owner on the FIFO runner, even if the
+  // window saw the old owner before a concurrent Profile deletion.
+  {
+    D state, eff;
+    const D patch = MakeCollectionItemPatch(
+        "spaces", "work", D{{"name", "Edited"}, {"icon", ""}}, "Default");
+    auto apply = [&] { return ApplyCollectionOps(state, *patch.FindDict("__ops"), eff); };
+    Expect(apply() == "space_not_found" && !state.Find("spaces"),
+           "stale edit cannot resurrect a deleted Space");
+    D space{{"id", "work"}, {"name", "Work"}, {"icon", "icon:heart"},
+            {"profileId", "Profile 1"}, {"theme", D{{"mode", "dark"}}},
+            {"accentColor", "#ABCDEF"}};
+    state.Set("spaces", L{space});
+    Expect(apply() == "space_not_found" && eff.empty() &&
+               *state.FindList("spaces")->front().dict->FindString("name") == "Work",
+           "same id rebound to another Profile rejects stale edits");
+    space.Remove("profileId");
+    state.Set("spaces", L{space});
+    Expect(apply().empty(), "legacy Spaces belong to Default");
+    const auto& edited = *state.FindList("spaces")->front().dict;
+    Expect(*edited.FindString("name") == "Edited" && edited.FindString("icon")->empty() &&
+               *edited.FindDict("theme")->FindString("mode") == "dark" &&
+               *edited.FindString("accentColor") == "#ABCDEF" &&
+               !edited.Find("profileId") && !edited.Find("expectedProfileId"),
+           "name and icon share one patch and preserve the latest theme");
+  }
+
   // 5. Two concurrent windows racing for the 12th favorite slot: 13th fails
   //    atomically with favorites_full instead of silently truncating.
   {
