@@ -98,15 +98,15 @@ struct SpaceOwner {
   std::string profile_id;
 };
 
-// Whether a window may write the theme of `space_id`: only a regular (not
+// Whether a window may edit `space_id`: only a regular (not
 // off-the-record, not Guest) window, and only a Space of the Profile it shows.
 // A Space deleted meanwhile (by another window) is not found; one deleted after
 // this check stays deleted, as the write patches the item and never upserts it.
 // Returns "" when allowed, else the error code.
-inline std::string SpaceThemeWriteRefusal(bool regular_profile,
-                                          std::string_view space_id,
-                                          std::string_view active_profile_id,
-                                          const std::vector<SpaceOwner>& spaces) {
+inline std::string SpaceWriteRefusal(bool regular_profile,
+                                     std::string_view space_id,
+                                     std::string_view active_profile_id,
+                                     const std::vector<SpaceOwner>& spaces) {
   if (!regular_profile) {
     return "global_store_unavailable";
   }
@@ -127,7 +127,7 @@ inline std::string SpaceThemeAccent(const SpaceTheme& theme) {
   return theme.points.empty() ? std::string() : theme.points.front().color;
 }
 
-// A Space's icon (`createSpace`'s optional `icon`), as the shell draws it
+// A Space's icon, as the shell draws it
 // beside the Space's name: "icon:<name>" (a glyph of the shell's own set:
 // lower-case letters and digits, single inner dashes), or one emoji sequence
 // (UTF-8, at most kMaxSpaceIconCodePoints code points): emoji joined by U+200D,
@@ -274,6 +274,40 @@ inline std::string NormalizeSpaceIcon(std::string_view raw) {
     }
   }
   return std::string(raw);
+}
+
+// Count Unicode scalars after trimming the same ASCII whitespace as creation.
+inline constexpr size_t kMaxSpaceNameCodePoints = 128;
+
+inline std::string ValidateSpaceName(std::string& name) {
+  constexpr std::string_view kWhitespace = " \t\n\v\f\r";
+  const size_t first = name.find_first_not_of(kWhitespace);
+  if (first == std::string::npos) {
+    return "missing_name";
+  }
+  name.erase(name.find_last_not_of(kWhitespace) + 1);
+  name.erase(0, first);
+  size_t count = 0;
+  for (size_t i = 0; i < name.size();) {
+    if (space_theme_detail::NextCodePoint(name, &i) < 0) {
+      return "invalid_name";
+    }
+    if (++count > kMaxSpaceNameCodePoints) {
+      return "name_too_long";
+    }
+  }
+  return {};
+}
+
+// Absent fields stay unchanged. Only an explicit empty icon restores the default.
+inline std::string ValidateSpaceEdit(std::string* name, const std::string* icon) {
+  if (!name && !icon) {
+    return "missing_fields";
+  }
+  if (icon && !icon->empty() && NormalizeSpaceIcon(*icon).empty()) {
+    return "invalid_icon";
+  }
+  return name ? ValidateSpaceName(*name) : std::string();
 }
 
 }  // namespace zan

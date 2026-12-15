@@ -259,15 +259,6 @@ auto BindOnce(Fn fn, Bound&&... bound) {
   };
 }
 
-enum TrimPositions { TRIM_ALL };
-void TrimWhitespaceASCII(const string& in, TrimPositions, string* out) {
-  size_t s = 0;
-  while (s < in.size() && (in[s] == ' ' || in[s] == '\t' || in[s] == '\n')) ++s;
-  size_t e = in.size();
-  while (e > s && (in[e - 1] == ' ' || in[e - 1] == '\t' || in[e - 1] == '\n')) --e;
-  *out = in.substr(s, e - s);
-}
-
 string UTF16ToUTF8(const std::u16string& s) {
   string out;
   for (char16_t c : s) out.push_back(static_cast<char>(c));
@@ -1323,6 +1314,11 @@ int main() {
              store->write_global_spaces.empty(),
          "9d: createSpace rejects unregistered profile");
   base::DictValue cs_omitted_pid;
+  cs_omitted_pid.Set("name", string(kMaxSpaceNameCodePoints + 1, 'x'));
+  sb_a.InvokeCreateSpace(cs_omitted_pid);
+  Expect(!sb_a.last_reply_ok && sb_a.last_reply_err == "name_too_long" &&
+             store->write_global_spaces.empty(),
+         "createSpace shares the edit name limit");
   cs_omitted_pid.Set("name", "DefaultOwner");
   sb_a.InvokeCreateSpace(cs_omitted_pid);
   Expect(sb_a.last_reply_ok && store->write_global_spaces.size() == 1,

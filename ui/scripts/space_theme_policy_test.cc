@@ -15,7 +15,9 @@ using zan::SpaceOwner;
 using zan::SpaceTheme;
 using zan::SpaceThemeAccent;
 using zan::SpaceThemePoint;
-using zan::SpaceThemeWriteRefusal;
+using zan::SpaceWriteRefusal;
+using zan::ValidateSpaceEdit;
+using zan::ValidateSpaceName;
 using zan::ValidateSpaceTheme;
 
 SpaceTheme Valid() {
@@ -102,20 +104,48 @@ void TestRefusedThemes() {
 void TestWriteRefusal() {
   const std::vector<SpaceOwner> spaces = {{"sp-a", "Default"},
                                           {"sp-b", "Profile 1"}};
-  assert(SpaceThemeWriteRefusal(true, "sp-a", "Default", spaces).empty());
+  assert(SpaceWriteRefusal(true, "sp-a", "Default", spaces).empty());
   // Off the record and Guest windows keep no Spaces.
-  assert(SpaceThemeWriteRefusal(false, "sp-a", "Default", spaces) ==
+  assert(SpaceWriteRefusal(false, "sp-a", "Default", spaces) ==
          "global_store_unavailable");
-  assert(SpaceThemeWriteRefusal(true, "", "Default", spaces) == "missing_id");
+  assert(SpaceWriteRefusal(true, "", "Default", spaces) == "missing_id");
   // Another Profile's Space is not this window's to theme.
-  assert(SpaceThemeWriteRefusal(true, "sp-b", "Default", spaces) ==
+  assert(SpaceWriteRefusal(true, "sp-b", "Default", spaces) ==
          "space_not_found");
   // A Space another window deleted before the write is gone.
   const std::vector<SpaceOwner> after_delete = {{"sp-b", "Profile 1"}};
-  assert(SpaceThemeWriteRefusal(true, "sp-a", "Default", after_delete) ==
+  assert(SpaceWriteRefusal(true, "sp-a", "Default", after_delete) ==
          "space_not_found");
-  assert(SpaceThemeWriteRefusal(true, "sp-a", "Default", {}) ==
+  assert(SpaceWriteRefusal(true, "sp-a", "Default", {}) ==
          "space_not_found");
+}
+
+void TestSpaceEdit() {
+  std::string name = "\t\r Work Space \v\f\n";
+  const std::string glyph = "icon:heart";
+  const std::string clear;
+  const std::string bad = "icon:Bad";
+  assert(ValidateSpaceEdit(nullptr, nullptr) == "missing_fields");
+  assert(ValidateSpaceEdit(nullptr, &glyph).empty());
+  assert(ValidateSpaceEdit(nullptr, &clear).empty());
+  assert(ValidateSpaceEdit(&name, &bad) == "invalid_icon");
+  assert(ValidateSpaceEdit(&name, &glyph).empty());
+  assert(name == "Work Space");
+  name = " \r\n\t";
+  assert(ValidateSpaceEdit(&name, &clear) == "missing_name");
+  name.clear();
+  assert(ValidateSpaceName(name) == "missing_name");
+  name = "\xC0\xAF";
+  assert(ValidateSpaceName(name) == "invalid_name");
+
+  std::string limit;
+  for (size_t i = 0; i < zan::kMaxSpaceNameCodePoints; ++i) {
+    limit += "\xF0\x9F\x9A\x80";
+  }
+  name = " " + limit + "\t";
+  assert(ValidateSpaceEdit(&name, nullptr).empty() && name == limit);
+  name += 'a';
+  assert(ValidateSpaceName(name) == "name_too_long");
 }
 
 void TestIcons() {
@@ -191,6 +221,7 @@ int main() {
   TestValidTheme();
   TestRefusedThemes();
   TestWriteRefusal();
+  TestSpaceEdit();
   TestIcons();
   std::cout << "SPACE_THEME_POLICY_TEST_OK\n";
   return 0;

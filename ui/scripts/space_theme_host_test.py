@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""Production C++20 test of the sidebar's `updateSpaceTheme`.
+"""Production C++20 test of the sidebar's Space and theme edits.
 
-Extracts and runs the REAL `updateSpaceTheme` branch of `ZanInvarSidebar`'s invoke handler and
+Extracts and runs the REAL `updateSpace` / `updateSpaceTheme` branch of `ZanInvarSidebar`'s invoke handler and
 `MakeCollectionItemPatch` from `zan_invar_sidebar.cc` against a fake `base::Value`, Profile and store, with
 ASan/UBSan where available:
   a) a valid theme is written as a patch of the Space's `theme` and `accentColor` only (never an upsert, so a Space
@@ -23,7 +23,8 @@ OVERLAY_CC = (ZAN_DIR / "zan_overlay_widget.cc").read_text(encoding="utf-8")
 
 ITEM_PATCH = extract_braced(SIDEBAR_CC, "base::DictValue MakeCollectionItemPatch(")
 READ_THEME = extract_braced(SIDEBAR_CC, "std::string ReadSpaceThemeFields(")
-BRANCH = extract_braced(SIDEBAR_CC, '  if (method == "updateSpaceTheme")')
+READ_EDIT = extract_braced(SIDEBAR_CC, "std::string ReadSpaceEditFields(")
+BRANCH = extract_braced(SIDEBAR_CC, '  if (method == "updateSpaceTheme" || method == "updateSpace")')
 
 HARNESS = r"""
 #include <cassert>
@@ -163,6 +164,9 @@ struct WeakFactory {
 class ZanInvarSidebar {
  public:
   Browser* browser_ = nullptr;
+  Browser* active_browser = nullptr;
+  int snapshots = 0;
+  void ScheduleCoalescedSnapshot() { ++snapshots; }
   base::ListValue cached_spaces_;
   std::string active_pid = "Default";
   std::vector<Reply> replies;
@@ -223,14 +227,14 @@ struct Case {
   ZanInvarSidebar sb;
   Case() {
     browser.profile = &profile;
-    sb.browser_ = &browser;
+    sb.browser_ = sb.active_browser = &browser;
     sb.cached_spaces_.Append(Space("spA", "Default"));
     sb.cached_spaces_.Append(Space("spB", "Profile 1"));
     ZanSharedStore::Instance() = &store;
   }
-  std::string Run(base::DictValue params) {
+  std::string Run(base::DictValue params, const char* method = "updateSpaceTheme") {
     const size_t before = sb.replies.size();
-    sb.Invoke("updateSpaceTheme", params, 7, 42);
+    sb.Invoke(method, params, 7, 42);
     if (sb.replies.size() == before) return "<pending>";
     const Reply& r = sb.replies.back();
     if (r.ok) return "ok";
@@ -246,7 +250,82 @@ void Check(bool cond, const char* what) {
   }
 }
 
+void CheckEdit(const char* name, const char* icon) {
+  Case c;
+  auto p = Params("spA", Theme());
+  p.Set("profileId", "Profile 1");
+  p.Set("accentColor", "red");
+  if (name) p.Set("name", name);
+  if (icon) p.Set("icon", icon);
+  Check(c.Run(p, "updateSpace") == "<pending>" && c.store.writes.size() == 1 &&
+        !c.sb.snapshots, "one edit waits for commit");
+  const auto* op = c.store.writes.front().FindDict("__ops")->FindDict("spaces");
+  Check(op && op->m.size() == 2 && *op->FindString("expectedProfileId") == "Default",
+        "only a patch and the active Profile guard");
+  const auto* patches = op->FindList("patch");
+  Check(patches && patches->size() == 1, "one Space");
+  const auto* item = patches->begin()->GetIfDict();
+  Check(item && *item->FindString("id") == "spA" &&
+        item->m.size() == 1u + !!name + !!icon, "no theme, accent or owner in edit");
+  if (name) Check(*item->FindString("name") == "Work", "name trimmed");
+  if (icon) Check(*item->FindString("icon") == icon, "icon kept or cleared");
+  base::ListValue spaces;
+  spaces.Append(*item);
+  base::DictValue applied;
+  applied.Set("spaces", std::move(spaces));
+  c.store.pending.front()(true, 1, "", std::move(applied));
+  Check(c.sb.snapshots == 1 && c.sb.cached_spaces_.size() == 1 &&
+        c.sb.replies.size() == 1 && c.sb.replies.front().ok &&
+        std::get<bool>(c.sb.replies.front().value.v), "committed list, snapshot and reply");
+}
+
 int main() {
+  CheckEdit(nullptr, "icon:heart");
+  CheckEdit(nullptr, "");
+  CheckEdit(" Work\t", nullptr);
+  CheckEdit(" Work ", "\xF0\x9F\x9A\x80");
+  {
+    Case c;
+    auto edit = [&](base::DictValue p) { return c.Run(std::move(p), "updateSpace"); };
+    auto p = Params("spA", std::nullopt);
+    Check(edit(p) == "missing_fields", "no fields");
+    p.Set("name", "Work");
+    p.Set("icon", "bad");
+    Check(edit(p) == "invalid_icon", "invalid icon rejects both fields");
+    p.Set("icon", base::Value());
+    Check(edit(p) == "invalid_icon", "null cannot clear icon");
+    p.Set("icon", 1);
+    Check(edit(p) == "invalid_icon", "numeric icon");
+    p.Set("icon", "icon:heart");
+    p.Set("name", false);
+    Check(edit(p) == "invalid_name", "wrong name type");
+    p.Set("name", " \t");
+    Check(edit(p) == "missing_name", "empty name rejects both fields");
+    p.Set("name", std::string(kMaxSpaceNameCodePoints + 1, 'x'));
+    Check(edit(p) == "name_too_long", "long name");
+    p.Set("name", "Valid");
+    p.m.erase("id");
+    Check(edit(p) == "missing_id", "no Space id");
+    p.Set("id", "gone");
+    Check(edit(p) == "space_not_found", "unknown Space");
+    p.Set("id", "spB");
+    p.Set("profileId", "Profile 1");
+    Check(edit(p) == "space_not_found", "cannot select a different Profile");
+    p.Set("id", "spA");
+    c.profile.otr = true;
+    Check(edit(p) == "global_store_unavailable", "OTR");
+    c.profile.otr = false;
+    c.profile.guest = true;
+    Check(edit(p) == "global_store_unavailable", "Guest");
+    c.profile.guest = false;
+    Check(c.store.writes.empty() && !c.sb.snapshots, "no rejected edit writes or refreshes");
+    Check(edit(p) == "<pending>", "valid request");
+    c.store.pending.front()(false, 0, "space_not_found", {});
+    Check(!c.sb.snapshots && !c.sb.replies.back().ok &&
+          std::get<std::string>(c.sb.replies.back().value.v) == "space_not_found",
+          "store refusal returned without refreshing");
+  }
+
   // a) a valid theme: one patch of theme + accentColor, replied once the store answers.
   {
     Case c;
@@ -354,6 +433,7 @@ int main() {
 
 def main() -> None:
     # The shell reads the Space's theme from the snapshot, and opens the editor through the overlay.
+    assert 'caps.Set("updateSpaceV1", true);' in extract_braced(SIDEBAR_CC, "base::DictValue ZanInvarSidebar::BuildSnapshot() const")
     snapshot = extract_braced(SIDEBAR_CC, "base::ListValue spaces_out;\n  for (const base::Value& item : cached_spaces_)")
     assert 'out.Set("theme", theme->Clone());' in snapshot, "BuildSnapshot must pass the Space's theme through"
     assert '!NormalizeSpaceIcon(*icon).empty()) {\n        out.Set("icon", *icon);' in snapshot, "BuildSnapshot passes a valid icon"
@@ -367,7 +447,7 @@ def main() -> None:
     assert 'HideHostIntent(\n                               "spaceThemeDraft")' in close, "closeSpaceThemeDraft hides only the draft editor"
     hide = extract_braced(OVERLAY_CC, "bool ZanOverlayWidget::HideHostIntent(")
     assert 'last_overlay_request_.FindString("intent")' in hide and "*shown == intent && Hide()" in hide, "HideHostIntent checks the intent shown"
-    code = HARNESS.replace("ITEM_PATCH_SLOT", READ_THEME + "\n" + ITEM_PATCH).replace("BRANCH_SLOT", BRANCH)
+    code = HARNESS.replace("ITEM_PATCH_SLOT", "\n".join((READ_EDIT, READ_THEME, ITEM_PATCH))).replace("BRANCH_SLOT", BRANCH)
     compile_and_run(code, "space_theme_host_test")
     print("SPACE_THEME_HOST_TEST_OK")
 

@@ -247,15 +247,20 @@ base::DictValue MakeCollectionRemovePatch(const std::string& field,
 // Update-only partial item patch: mutates ONLY the given fields on an existing
 // item on disk (never resurrects a deleted item or clobbers concurrent updates
 // to sibling fields such as DeleteSpace re-homing).
-base::DictValue MakeCollectionItemPatch(const std::string& field,
-                                        const std::string& id,
-                                        base::DictValue props) {
+base::DictValue MakeCollectionItemPatch(
+    const std::string& field,
+    const std::string& id,
+    base::DictValue props,
+    const std::string& expected_profile_id = std::string()) {
   base::DictValue item_patch = std::move(props);
   item_patch.Set("id", id);
   base::ListValue patches;
   patches.Append(std::move(item_patch));
   base::DictValue op;
   op.Set("patch", std::move(patches));
+  if (field == "spaces") {
+    op.Set("expectedProfileId", expected_profile_id);
+  }
   base::DictValue ops;
   ops.Set(field, std::move(op));
   base::DictValue patch;
@@ -396,6 +401,30 @@ std::pair<content::WebContents*, BrowserWindowInterface*> ReopenUrlInProfile(
     }
   }
   return {nullptr, nullptr};
+}
+
+std::string ReadSpaceEditFields(const base::DictValue& params,
+                                base::DictValue* fields) {
+  const std::string* raw_name = params.FindString("name");
+  const std::string* icon = params.FindString("icon");
+  if (!raw_name && params.Find("name")) {
+    return "invalid_name";
+  }
+  if (!icon && params.Find("icon")) {
+    return "invalid_icon";
+  }
+  std::string name = raw_name ? *raw_name : std::string();
+  if (std::string err = ValidateSpaceEdit(raw_name ? &name : nullptr, icon);
+      !err.empty()) {
+    return err;
+  }
+  if (raw_name) {
+    fields->Set("name", std::move(name));
+  }
+  if (icon) {
+    fields->Set("icon", *icon);
+  }
+  return {};
 }
 
 // Reads a Space theme as the shell sends it (`updateSpaceTheme`,
@@ -5077,9 +5106,8 @@ void ZanInvarSidebar::HandleInvokeJson(uint64_t req_id,
     if (method == "createSpace") {
       const std::string* raw_name = params.FindString("name");
       std::string name = raw_name ? *raw_name : std::string();
-      base::TrimWhitespaceASCII(name, base::TRIM_ALL, &name);
-      if (name.empty()) {
-        Reply(reply_surface_id, req_id, false, base::Value("missing_name"));
+      if (std::string err = ValidateSpaceName(name); !err.empty()) {
+        Reply(reply_surface_id, req_id, false, base::Value(std::move(err)));
         return;
       }
       std::string target_pid;
@@ -5194,11 +5222,12 @@ void ZanInvarSidebar::HandleInvokeJson(uint64_t req_id,
     return;
   }
 
-  if (method == "updateSpaceTheme") {
-    // A Space's theme (the shell's theme editor): validated here, then only the
-    // Space's `theme` and `accentColor` are patched on the store's FIFO runner,
-    // so a Space another window deleted meanwhile is never brought back.
+  if (method == "updateSpaceTheme" || method == "updateSpace") {
+    // Only patch the requested fields on the FIFO runner. A deleted Space
+    // stays deleted, and a concurrent theme or name change is preserved.
     Profile* host_profile = browser_->GetProfile();
+    Profile* active_profile = active_browser->GetProfile();
+    const std::string active_pid = GetActiveProfileId();
     auto* store = ZanSharedStore::GetInstance();
     const std::string* id = params.FindString("id");
     std::vector<SpaceOwner> owners;
@@ -5209,29 +5238,41 @@ void ZanInvarSidebar::HandleInvokeJson(uint64_t req_id,
         owners.push_back(SpaceOwner{*sid, EffectiveSpaceProfileId(*sp)});
       }
     }
-    std::string refusal = SpaceThemeWriteRefusal(
+    std::string refusal = SpaceWriteRefusal(
         host_profile && !host_profile->IsOffTheRecord() &&
-            !host_profile->IsGuestSession() && store,
-        id ? *id : std::string(), GetActiveProfileId(), owners);
+            !host_profile->IsGuestSession() && active_profile &&
+            !active_profile->IsOffTheRecord() &&
+            !active_profile->IsGuestSession() && store,
+        id ? *id : std::string(), active_pid, owners);
     if (!refusal.empty()) {
       Reply(reply_surface_id, req_id, false, base::Value(std::move(refusal)));
       return;
     }
     base::DictValue fields;
     if (std::string err =
-            ReadSpaceThemeFields(params.FindDict("theme"), &fields);
+            method == "updateSpace"
+                ? ReadSpaceEditFields(params, &fields)
+                : ReadSpaceThemeFields(params.FindDict("theme"), &fields);
         !err.empty()) {
       Reply(reply_surface_id, req_id, false, base::Value(std::move(err)));
       return;
     }
     store->WriteGlobal(
-        MakeCollectionItemPatch("spaces", *id, std::move(fields)),
+        MakeCollectionItemPatch("spaces", *id, std::move(fields), active_pid),
         reinterpret_cast<uintptr_t>(this),
         base::BindOnce(
             [](base::WeakPtr<ZanInvarSidebar> self, int32_t sid, uint64_t rid,
                bool ok, uint64_t /*ver*/, std::string err,
-               base::DictValue /*applied*/) {
+               base::DictValue applied) {
               if (self) {
+                // WriteGlobal already notified all windows to refresh. Use the
+                // committed list locally without waiting for the async read.
+                if (ok) {
+                  if (auto* spaces = applied.FindList("spaces")) {
+                    self->cached_spaces_ = std::move(*spaces);
+                  }
+                  self->ScheduleCoalescedSnapshot();
+                }
                 self->Reply(sid, rid, ok,
                             ok ? base::Value(true)
                                : base::Value(std::move(err)));
@@ -5871,6 +5912,7 @@ base::DictValue ZanInvarSidebar::BuildSnapshot() const {
   caps.Set("tabTearOffV1", true);
   caps.Set("tabTearOffV2", true);
   caps.Set("webviewSplitDragV1", true);
+  caps.Set("updateSpaceV1", true);
   snap.Set("hostCaps", std::move(caps));
   snap.Set("windowId", window_id_);
   snap.Set("otherWindows", BuildOtherWindowsList());
