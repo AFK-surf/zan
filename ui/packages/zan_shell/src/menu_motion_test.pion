@@ -1,0 +1,352 @@
+// Every menu comes and goes one way (shell_ui::shell_menu_reveal): it unfolds out of what opened it (a foot button: the
+// card's foot stays put; the app menu's button: its top; a right-click: the corner on the pointer), frame by frame with
+// no jump and no flash of its rest size, folds back into it as a person closes it, takes no press on its way out, and
+// rests at 0 Hz. Reduced motion: no scale. The host's popup taking a menu over leaves no trail of the sidebar's own.
+
+import "lg"
+import "signals"
+import "ui"
+import "view"
+
+fn mm_card(t : ui::Tester) -> Option[(Double, Double, Double, Double)] {
+  match t.query(view::Role::Region, label="Sidebar Context Menu") {
+    Some(n) => Some(n.rect)
+    None => None
+  }
+}
+
+/// The card as drawn (it leaves the semantics tree as it starts leaving: what is drawn is what a person sees go).
+fn mm_drawn(t : ui::Tester, dark : Bool) -> Option[(Double, Double, Double, Double)] {
+  for d in t.drawn() {
+    if d.radius >= 18.0 && d.ground == sidebar_menu_ground_for(dark) { return Some((d.x, d.y, d.w, d.h)) }
+  }
+  None
+}
+
+fn mm_open(t : ui::Tester, kind : String) -> Unit {
+  if kind == "tab" {
+    let (x, y, _, h) = t.get(view::Role::Button, label="Alpha").rect
+    t.right_click(x + 4.0, y + h / 2.0)
+  } else {
+    t.click(view::Role::Button, label=if kind == "library" { "Library" } else { "Zan Menu" })
+  }
+}
+
+/// The card's rect each 60 Hz frame for `ms`.
+fn mm_frames(t : ui::Tester, ms : Double, dark? : Bool) -> Array[(Double, Double, Double, Double)] {
+  let out : Array[(Double, Double, Double, Double)] = []
+  let mut at = 0.0
+  while at < ms {
+    t.frame(ms=1000.0 / 60.0)
+    at += 1000.0 / 60.0
+    let r = match dark { Some(d) => mm_drawn(t, d); None => mm_card(t) }
+    match r { Some(r) => out.push(r); None => () }
+  }
+  out
+}
+
+fn mm_idle(t : ui::Tester, label : String) -> Unit {
+  let mut unwanted = 0
+  for _ in 0..<60 {
+    if t.wanted_after().is_finite() || t.frames_paced() > 0.0 || !t.cycles().is_empty() {
+      unwanted += 1
+      t.frame(ms=1000.0 / 60.0)
+    }
+  }
+  debug_assert(unwanted == 0 && !t.wanted_after().is_finite(), "\{label}: rests at 0 Hz (unwanted=\{unwanted}, why=\{t.wanted_why()})")
+}
+
+test "menus unfold from what opened them, fold back into it, take no press on the way out and rest at 0 Hz" {
+  with_zan_test_globals(fn() {
+    for dark in [false, true] {
+      for kind in ["library", "app", "tab"] {
+        let label = kind + (if dark { " dark" } else { " light" })
+        let calls : Array[String] = []
+        let store = SidebarStore::new(5501, fn(m : String, p : String) { calls.push(m + ":" + p) }, fn(_, _, _, _) { () })
+        zan_theme_override.set(if dark { "dark" } else { "light" })
+        let t = ui::Tester::tree(fn(root : view::View) -> Unit { build_sidebar_view(root, store) }, w=240.0, h=720.0, platform=3, keys=3, theme=lg::ui_theme)
+        store.apply_snapshot(fm_snapshot())
+        t.run_for(300.0)
+        mm_open(t, kind)
+        let way_in = mm_frames(t, 300.0)
+        debug_assert(store.context_menu_kind.get() == kind && way_in.length() > 4, "\{label}: opens")
+        let (rx, ry, rw, rh) = way_in[way_in.length() - 1]
+        // (no frame of it at its rest size before its way: the first one it is drawn in is smaller)
+        let (_, _, w0, _) = way_in[0]
+        debug_assert(w0 < rw * 0.995, "\{label}: its first frame is on its way in (\{w0} of \{rw})")
+        let mut prev_w = 0.0
+        for r in way_in {
+          let (x, y, w, h) = r
+          debug_assert(w >= prev_w - 0.01, "\{label}: grows only (\{prev_w} -> \{w})")
+          debug_assert(w - prev_w <= rw * 0.07 || prev_w == 0.0, "\{label}: no frame jumps (\{prev_w} -> \{w})")
+          prev_w = w
+          // (the point it was opened from stays where it is)
+          if kind == "library" {
+            debug_assert((y + h - (ry + rh)).abs() < 0.6, "\{label}: its foot stays on its button (\{y + h} vs \{ry + rh})")
+          } else if kind == "app" {
+            debug_assert((y - ry).abs() < 0.6, "\{label}: its top stays under its button (\{y} vs \{ry})")
+          } else {
+            debug_assert((x - rx).abs() < 0.6 && (y - ry).abs() < 0.6, "\{label}: its corner stays on the pointer")
+          }
+        }
+        mm_idle(t, label + " open")
+        debug_assert(t.contrast_faults().length() == 0, "\{label} contrast: " + t.contrast_faults().join("; "))
+        debug_assert(t.fanout_faults().length() == 0, "\{label} fanout: " + t.fanout_faults().join("; "))
+        t.assert_shadow_clip(sigma=2.5, include_viewport=true, label=label)
+
+        // Escape: it folds back over MO_MENU_OUT_MS, the focus back on what opened it at once.
+        t.key(ui::key_escape)
+        debug_assert(store.context_menu_kind.get() == "", "\{label}: Escape closes")
+        let way_out = mm_frames(t, 300.0, dark=dark)
+        debug_assert(way_out.length() >= 2 && way_out.length() <= 9, "\{label}: folds away over \{shell_ui::MO_MENU_OUT_MS}ms (\{way_out.length()} frames)")
+        let (_, _, wo, _) = way_out[0]
+        debug_assert(wo <= rw + 0.01, "\{label}: never grows on its way out")
+        debug_assert(mm_drawn(t, dark) is None, "\{label}: gone after its way out")
+        mm_idle(t, label + " closed")
+
+        // On its way out it takes no press: a tab pressed through it is activated.
+        mm_open(t, kind)
+        t.run_for(300.0)
+        t.key(ui::key_escape)
+        t.frame(ms=1000.0 / 60.0)
+        debug_assert(mm_drawn(t, dark) is Some(_), "\{label}: still on its way out")
+        calls.clear()
+        t.click(view::Role::Button, label="Beta")
+        t.draw()
+        let mut activated = false
+        for c in calls { if c.starts_with("activateTab") { activated = true } }
+        debug_assert(activated,
+          "\{label}: a press under it on its way out reaches the tab (\{calls.join(",")})")
+        t.dispose()
+      }
+    }
+  })
+}
+
+test "menus: reduced motion keeps them their size, the host's popup taking one over leaves no trail" {
+  with_zan_test_globals(fn() {
+    let store = SidebarStore::new(5502, fn(_, _) { () }, fn(_, _, _, _) { () })
+    let t = ui::Tester::tree(fn(root : view::View) -> Unit { build_sidebar_view(root, store) }, w=240.0, h=720.0, platform=3, keys=3, theme=lg::ui_theme)
+    store.apply_snapshot(fm_snapshot())
+    t.run_for(300.0)
+    t.set_reduce_motion(true)
+    mm_open(t, "library")
+    let frames = mm_frames(t, 300.0)
+    let (_, _, rw, rh) = frames[frames.length() - 1]
+    for r in frames {
+      let (_, _, w, h) = r
+      debug_assert(w == rw && h == rh, "reduced motion: drawn at its size from its first frame (\{w}x\{h} vs \{rw}x\{rh})")
+    }
+    t.set_reduce_motion(false)
+    t.key(ui::key_escape)
+    t.run_for(300.0)
+
+    // A tab's menu the host's popup takes over: the sidebar's own goes at once, no way out under the popup.
+    mm_open(t, "tab")
+    t.run_for(300.0)
+    debug_assert(mm_card(t) is Some(_), "the tab menu opens in the sidebar")
+    store.popup.presented.set(true)
+    t.frame(ms=1000.0 / 60.0)
+    debug_assert(mm_card(t) is None && mm_drawn(t, false) is None, "handed to the host's popup, the sidebar's own menu is gone at once")
+    t.dispose()
+  })
+}
+
+/// The largest card drawn on the menus' ground (the sidebar's menus, Site Controls, Boosts): its rect and opacity.
+fn mm_panel(t : ui::Tester, dark : Bool) -> Option[(Double, Double, Double, Double, Double)] {
+  let mut best : Option[(Double, Double, Double, Double, Double)] = None
+  for d in t.drawn() {
+    if d.ground == sidebar_menu_ground_for(dark) && d.w >= 120.0 && d.h >= 60.0 {
+      match best {
+        Some((_, _, w, h, _)) if w * h >= d.w * d.h => ()
+        _ => best = Some((d.x, d.y, d.w, d.h, d.alpha))
+      }
+    }
+  }
+  best
+}
+
+fn mm_panel_frames(t : ui::Tester, ms : Double, dark~ : Bool = false) -> Array[(Double, Double, Double, Double, Double)] {
+  let out : Array[(Double, Double, Double, Double, Double)] = []
+  let mut at = 0.0
+  while at < ms {
+    t.frame(ms=1000.0 / 60.0)
+    at += 1000.0 / 60.0
+    match mm_panel(t, dark) { Some(r) => out.push(r); None => () }
+  }
+  out
+}
+
+test "menus: another menu opened as one leaves comes in on its own card, at its own size, sizes steady" {
+  with_zan_test_globals(fn() {
+    let store = SidebarStore::new(5503, fn(_, _) { () }, fn(_, _, _, _) { () })
+    let t = ui::Tester::tree(fn(root : view::View) -> Unit { build_sidebar_view(root, store) }, w=240.0, h=720.0, platform=3, keys=3, theme=lg::ui_theme)
+    store.apply_snapshot(fm_snapshot())
+    t.run_for(300.0)
+    // The tab menu's own size at rest.
+    mm_open(t, "tab")
+    t.run_for(300.0)
+    let (tx, ty, tw, th, _) = mm_panel(t, false).unwrap_or((0.0, 0.0, 0.0, 0.0, 0.0))
+    t.key(ui::key_escape)
+    t.run_for(300.0)
+    // Library, then Escape, then a frame into its way out, the tab menu.
+    mm_open(t, "library")
+    t.run_for(300.0)
+    t.key(ui::key_escape)
+    t.frame(ms=1000.0 / 60.0)
+    mm_open(t, "tab")
+    let frames = mm_panel_frames(t, 300.0)
+    debug_assert(store.context_menu_kind.get() == "tab" && frames.length() > 4, "the tab menu opens as Library leaves")
+    for r in frames {
+      let (x, y, w, h, _) = r
+      debug_assert(w <= tw + 0.5 && h <= th + 0.5 && h >= th * shell_ui::MO_MENU_SCALE - 0.5,
+        "every frame is the tab menu's own card, never Library's (\{w}x\{h} vs \{tw}x\{th})")
+      debug_assert((x - tx).abs() < 0.6 && (y - ty).abs() < 0.6, "every frame hangs where the tab menu rests, on the pointer (\{x},\{y} vs \{tx},\{ty})")
+    }
+    let (_, _, w1, h1, _) = frames[frames.length() - 1]
+    debug_assert(w1 == tw && h1 == th, "it rests at its own size")
+    t.dispose()
+  })
+}
+
+test "menus: More Spaces folds away whole, its last rows kept to the end" {
+  with_zan_test_globals(fn() {
+    let store = SidebarStore::new(5504, fn(_, _) { () }, fn(_, _, _, _) { () })
+    let t = ui::Tester::tree(fn(root : view::View) -> Unit { build_sidebar_view(root, store) }, w=240.0, h=720.0, platform=3, keys=3, theme=lg::ui_theme)
+    store.apply_snapshot(fm_snapshot())
+    t.run_for(300.0)
+    // (the picker no foot button opens any more, hung where the foot's menus hang: above the Library button)
+    let (lx, ly, lw, _) = t.get(view::Role::Button, label="Library").rect
+    store.context_menu_anchor_x.set(lx + lw / 2.0)
+    store.context_menu_anchor_y.set(ly - 720.0)
+    store.select_context_menu("spaces", "")
+    t.run_for(300.0)
+    debug_assert(store.context_menu_kind.get() == "spaces", "More Spaces opens")
+    let (_, _, rw, rh, _) = mm_panel(t, false).unwrap_or((0.0, 0.0, 0.0, 0.0, 0.0))
+    t.key(ui::key_escape)
+    let out = mm_panel_frames(t, 300.0)
+    debug_assert(out.length() >= 2, "it folds away over frames (\{out.length()})")
+    for r in out {
+      let (_, _, w, h, _) = r
+      debug_assert(h >= rh * shell_ui::MO_MENU_SCALE - 0.5 && w >= rw * shell_ui::MO_MENU_SCALE - 0.5,
+        "no frame of its way out cut short (\{w}x\{h} of \{rw}x\{rh})")
+    }
+    t.dispose()
+  })
+}
+
+test "Site Controls and Boost unfold from their button's corner, fold back as a person closes them, open again clean" {
+  with_zan_test_globals(fn() {
+    let store = SidebarStore::new(5505, fn(_, _) { () }, fn(_, _, _, _) { () })
+    let t = ui::Tester::tree(fn(root : view::View) -> Unit { build_sidebar_view(root, store) }, w=240.0, h=600.0, platform=3, keys=3, theme=lg::ui_theme)
+    store.apply_snapshot(extension_fixture(3, 1, 0))
+    t.run_for(300.0)
+    // (the pointer on the sidebar, as a person's is: extensions_test's site_controls_open_by_pointer)
+    t.move_to(60.0, 300.0)
+    t.run_for(250.0)
+    t.click(.Button, label="Site Controls")
+    let way_in = mm_panel_frames(t, 300.0)
+    debug_assert(store.extensions_menu_open.get() && way_in.length() > 4, "Site Controls opens")
+    let (rx, ry, rw, _, _) = way_in[way_in.length() - 1]
+    let (_, _, w0, _, _) = way_in[0]
+    debug_assert(w0 < rw * 0.995, "Site Controls: its first frame is on its way in")
+    for r in way_in {
+      let (x, y, w, _, _) = r
+      debug_assert((x + w - (rx + rw)).abs() < 0.6 && (y - ry).abs() < 0.6, "Site Controls: its top right stays under its button")
+    }
+    t.key(ui::key_escape)
+    debug_assert(!store.extensions_menu_open.get(), "Escape closes Site Controls")
+    let way_out = mm_panel_frames(t, 300.0)
+    debug_assert(way_out.length() >= 2 && way_out.length() <= 9, "Site Controls folds away over frames (\{way_out.length()})")
+    // Opened again as it leaves: one panel, made anew, the keys in it as a pointer's opening leaves them.
+    t.click(.Button, label="Site Controls")
+    t.run_for(300.0)
+    t.key(ui::key_escape)
+    t.frame(ms=1000.0 / 60.0)
+    t.click(.Button, label="Site Controls")
+    t.run_for(300.0)
+    debug_assert(store.extensions_menu_open.get() && t.all(.Dialog, label="Site Controls").length() == 1, "opened again as it leaves: one panel")
+    t.key(ui::key_tab)
+    t.run_for(100.0)
+    debug_assert(store.extensions_menu_open.get(), "opened again, its keys start clean: Tab moves within it, it stays open")
+    t.key(ui::key_escape)
+    t.run_for(300.0)
+
+    // Boost: in from its corner, out as its Close is pressed.
+    boost_open(store, "main")
+    let b_in = mm_panel_frames(t, 300.0)
+    debug_assert(store.boost_open.get() && b_in.length() > 4, "Boost opens")
+    let (bx, by, bw, _, _) = b_in[b_in.length() - 1]
+    let (_, _, bw0, _, _) = b_in[0]
+    debug_assert(bw0 < bw * 0.995, "Boost: its first frame is on its way in")
+    for r in b_in {
+      let (x, y, w, _, _) = r
+      debug_assert((x + w - (bx + bw)).abs() < 0.6 && (y - by).abs() < 0.6, "Boost: its top right stays put")
+    }
+    t.click(.Button, label="Close Boost")
+    debug_assert(!store.boost_open.get(), "Close puts Boost away")
+    let b_out = mm_panel_frames(t, 300.0)
+    debug_assert(b_out.length() >= 2 && b_out.length() <= 9, "Boost folds away over frames (\{b_out.length()})")
+    t.dispose()
+  })
+}
+
+test "menus: reduced motion fades in within 150ms; the host's popup flipped above its anchor unfolds from its foot" {
+  with_zan_test_globals(fn() {
+    let store = SidebarStore::new(5506, fn(_, _) { () }, fn(_, _, _, _) { () })
+    let t = ui::Tester::tree(fn(root : view::View) -> Unit { build_sidebar_view(root, store) }, w=240.0, h=720.0, platform=3, keys=3, theme=lg::ui_theme)
+    store.apply_snapshot(fm_snapshot())
+    t.run_for(300.0)
+    t.set_reduce_motion(true)
+    mm_open(t, "library")
+    let frames = mm_panel_frames(t, 300.0)
+    let mut whole_at = -1
+    for i in 0..<frames.length() {
+      let (_, _, _, _, a) = frames[i]
+      if whole_at < 0 && a >= 0.999 { whole_at = i }
+    }
+    debug_assert(whole_at >= 0 && (whole_at + 1).to_double() * 1000.0 / 60.0 <= shell_ui::MO_REDUCED_MS + 1000.0 / 60.0,
+      "reduced motion: whole by \{shell_ui::MO_REDUCED_MS}ms (frame \{whole_at})")
+    t.dispose()
+  })
+  // The point a card hangs on, as shares of it: under the pointer its top, above it (flipped) its foot.
+  debug_assert(shell_ui::shell_menu_pivot(218.0, 130.0, 218.0, 138.0, 196.0, 300.0) == (0.0, 0.0), "a card under its anchor: its top left")
+  debug_assert(shell_ui::shell_menu_pivot(218.0, 620.0, 218.0, 130.0, 196.0, 476.0) == (0.0, 1.0), "a card flipped above its anchor: its foot")
+  debug_assert(shell_ui::shell_menu_pivot(420.0, 620.0, 218.0, 130.0, 196.0, 476.0) == (1.0, 1.0), "flipped left and above: its bottom right")
+}
+
+test "page menu: each opening unfolds from the pointer's corner; rows built again while open are no new opening" {
+  with_zan_test_signal_checks(fn() {
+    with_zan_test_globals(fn() {
+      let state = signals::signal(PageMenuState::empty())
+      let calls = PmCalls::{ calls: [] }
+      let t = pm_tree(state, calls, w=300.0, h=260.0)
+      t.draw()
+      state.set(PageMenuState::of(pm_test_items(), epoch=1))
+      let way_in = mm_panel_frames(t, 300.0)
+      debug_assert(way_in.length() > 4, "the page menu is drawn")
+      let (rx, ry, rw, _, _) = way_in[way_in.length() - 1]
+      let (_, _, w0, _, _) = way_in[0]
+      debug_assert(w0 < rw * 0.995, "page menu: its first frame is on its way in")
+      for r in way_in {
+        let (x, y, _, _, _) = r
+        debug_assert((x - rx).abs() < 0.6 && (y - ry).abs() < 0.6, "page menu: its top left stays on the pointer")
+      }
+      // RebuildMenu: a new epoch, the same opening.
+      state.set(PageMenuState::of(pm_test_items(), epoch=2))
+      let again = mm_panel_frames(t, 100.0)
+      for r in again {
+        let (_, _, w, _, _) = r
+        debug_assert(w == rw, "rows built again while open: no new way in (\{w} vs \{rw})")
+      }
+      // Parked, then the next menu: a new opening.
+      state.set(PageMenuState::empty())
+      t.draw()
+      state.set(PageMenuState::of(pm_test_items(), epoch=3))
+      let next = mm_panel_frames(t, 300.0)
+      let (_, _, n0, _, _) = next[0]
+      debug_assert(n0 < rw * 0.995, "the next menu after a park unfolds anew")
+      t.dispose()
+    })
+  })
+}

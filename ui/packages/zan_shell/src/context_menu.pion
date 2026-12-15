@@ -22,15 +22,31 @@ pub fn build_context_menu_surface(
   outside~ : Option[() -> Unit] = None,
   keys_by~ : () -> Bool = fn() { false },
   height_limit~ : Option[() -> Double] = None,
-  extra_rows~ : Option[(view::View, () -> Double) -> Unit] = None,
+  extra_rows~ : Option[(view::View, () -> Double, () -> String, () -> String) -> Unit] = None,
   anchors_all~ : Bool = false,
+  pivot_by~ : Option[() -> (Double, Double)] = None,
 ) -> Unit {
   let is_open = fn() -> Bool { kind_by() != "" }
+  // (what the card shows and where it hangs are the menu's last one's while it leaves: it folds away whole, in place)
+  let held_kind = signals::ref_new("")
+  let held_target = signals::ref_new("")
+  let open_kind = kind_by
+  let kind_by = fn() -> String {
+    let k = open_kind()
+    if k != "" { held_kind.v = k }
+    held_kind.v
+  }
+  let open_target = target_id_by
+  let target_id_by = fn() -> String {
+    if open_kind() != "" { held_target.v = open_target() }
+    held_target.v
+  }
   let _ = root.box(fn(ctx_host : view::View) -> Unit {
     let _ = ctx_host
     .over(view::Live::Is(true), edges=(Some(0.0), Some(0.0), Some(0.0), Some(0.0)))
     .presses(view::Live::By(is_open))
-    ctx_host.show(is_open, at_once=true, fn(layer : view::View) -> Unit {
+    // (each opening, or another menu, made anew in the layer: shell_menu_show)
+    shell_ui::shell_menu_show(ctx_host, is_open, key_by=fn() { kind_by() + "|" + target_id_by() }, fn(layer : view::View) -> Unit {
       let _ = layer
       .over(view::Live::Is(true), edges=(Some(0.0), Some(0.0), None, None))
       .width(view::Live::By(fn() {
@@ -45,6 +61,7 @@ pub fn build_context_menu_surface(
         context_menu_escape(store, kind_by(), target_id_by(), dismiss)
         true
       })
+    }, fn(layer : view::View) -> Unit {
       let _ = layer.box(fn(scrim : view::View) -> Unit {
         let _ = scrim
         .over(view::Live::Is(true), edges=(Some(0.0), Some(0.0), Some(0.0), Some(0.0)))
@@ -126,6 +143,24 @@ pub fn build_context_menu_surface(
           .shadow_outside(view::Live::Is(true))
           // (one reader of the Space for every row: their washes, dividers and shortcuts take its color)
           zan_menu_hue_ctx.provide_by(card, fn() { zan_menu_hue(store) })
+          // It unfolds from what opened it: a foot button (the card's foot), the app menu's button (its top), the
+          // pointer or a row (where the card hangs on it), else the host's popup's own anchor (`pivot_by`).
+          let card_h = fn() -> Double { match card.laid_size_told() { Some(size) => size.1, None => 0.0 } }
+          let reveal = fn(words : view::View) { shell_ui::shell_menu_reveal(card, body=words, fn() -> (Double, Double) {
+            if pivot_by is Some(f) { return f() }
+            let (w, h) = area_by()
+            let kind = kind_by()
+            let (ax, ay) = anchor_by()
+            if hung(kind) { return shell_ui::shell_menu_pivot(ax, h, 8.0, 0.0, w - 16.0, h) }
+            if !anchored() {
+              let x = if kind == "app" || kind == "fitem" { ax } else { w / 2.0 }
+              return shell_ui::shell_menu_pivot(x, ay, 8.0, top_pad(), w - 16.0, card_h())
+            }
+            let menu_w = (w - 16.0).max(0.0).min(196.0)
+            let x = ax.min(w - menu_w - 8.0).max(8.0)
+            let y = ay.min(h - card_h() - 8.0).max(8.0)
+            shell_ui::shell_menu_pivot(ax, ay, x, y, menu_w, card_h())
+          }, ready_by=fn() { card_h() > 0.0 }) }
 
           if measured is Some(report) {
             card.reacts(fn() { (kind_by(), target_id_by(), card.laid_size_told()) }, fn(state) {
@@ -140,11 +175,12 @@ pub fn build_context_menu_surface(
             .max_height(view::Live::By(fn() { Some(list_max_h()) }))
             .clips(view::Live::Is(true))
             .rigid()
+            reveal(sc_wrap)
             let _ = shell_ui::shell_scroll_box(sc_wrap, dark_by=fn() { lg::is_dark_in(card) }, fn(body : view::View) -> Unit {
               let _ = body.gap(view::Live::Is(1.0))
 
               build_tab_folder_menu_body(body, root, store, kind_by, target_id_by, fn() { dismiss(false) }, keys_by)
-              match extra_rows { Some(add_rows) => add_rows(body, list_max_h), None => () }
+              match extra_rows { Some(add_rows) => add_rows(body, list_max_h, kind_by, target_id_by), None => () }
             })
           })
         })

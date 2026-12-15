@@ -35,8 +35,10 @@ fn site_controls_toggle(store : SidebarStore, opener : signals::Ref[Option[(view
     zan_close_inline_creators(store)
     store.close_context_menu()
     boost_close(store)
+    store.extensions_menu_open.set(true)
+  } else {
+    view::transition(fn() { store.extensions_menu_open.set(false) })
   }
-  store.extensions_menu_open.set(next)
 }
 
 /// Site Controls in the top row, where the address (and its own button) lives in the native toolbar.
@@ -435,12 +437,13 @@ fn build_site_controls_card(card : view::View, root : view::View, store : Sideba
 /// The panel hung under the button that opened it, inside the sidebar's own window: it never takes part in the
 /// sidebar's layout, and its content (`build_site_controls_card`) knows nothing of where it hangs.
 fn build_site_controls_panel(root : view::View, store : SidebarStore, opener : signals::Ref[Option[(view::NodeId, Bool)]], dark_by~ : () -> Bool) -> Unit {
-  let close = fn() -> Unit { store.extensions_menu_open.set(false) }
-  root.show(fn() { store.extensions_menu_open.get() }, fn(layer) {
-    let (id, keys) = match opener.v { Some(pair) => pair; None => return }
-    let reveal = shell_ui::shell_popover_reveal(layer, true)
+  // (a person's close: it folds back into its button; each opening made anew, as what opened it says: shell_menu_show)
+  let close = shell_ui::shell_menu_closes(fn() { store.extensions_menu_open.set(false) })
+  shell_ui::shell_menu_show(root, fn() { store.extensions_menu_open.get() }, fn(layer) {
     let _ = layer.over(true, edges=(Some(0.0), Some(0.0), Some(0.0), Some(0.0))).stacked(52)
     .presses(fn() { store.extensions_menu_open.get() })
+  }, fn(layer) {
+    let (id, keys) = match opener.v { Some(pair) => pair; None => return }
     let _ = layer.box(fn(outside) {
       let _ = outside.over(true, edges=(Some(0.0), Some(0.0), Some(0.0), Some(0.0)))
       .ground(0x00000001L).says(Some(view::said(.Button, label="Dismiss Site Controls")))
@@ -458,8 +461,12 @@ fn build_site_controls_panel(root : view::View, store : SidebarStore, opener : s
       .edge(fn() { (0.5, if dark_by() { 0xFFFFFF26L } else { 0x00000024L }) })
       .shadow(fn() { (2.8, 1.0, if dark_by() { 0x00000066L } else { 0x00000026L }) })
       .shadow_outside(true)
-      reveal.grows_only(card, ox=1.0, oy=0.0)
-      build_site_controls_card(card, root, store, close, dark_by=dark_by)
+      // (hung under its button, along its end: it unfolds from the card's top right; its words in a node of their own
+      // go before its ground thins)
+      let _ = card.box(fn(words : view::View) -> Unit {
+        shell_ui::shell_menu_reveal(card, body=words, fn() { (1.0, 0.0) }, ready_by=fn() { card.laid_size_told() is Some(_) })
+        build_site_controls_card(words, root, store, close, dark_by=dark_by)
+      })
       let first = fn() -> Bool {
         if card.tree.first_focusable_in(card.id()) is Some(fid) && card.tree.view_of(fid) is Some(button) {
           return button.ask_focus(visible=true)
@@ -483,5 +490,5 @@ fn build_site_controls_panel(root : view::View, store : SidebarStore, opener : s
         if !active { close() }
       }, at_start=false)
     })
-  }, leave=100.0, at_once=true)
+  })
 }

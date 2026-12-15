@@ -207,8 +207,8 @@ fn zan_dl_row(parent : view::View, store : SidebarStore, item : signals::Signal[
 }
 
 /// The popover's body: the recent downloads (or that there are none), then All Downloads.
-pub fn zan_dl_popover(body : view::View, root : view::View, store : SidebarStore, by_keys : () -> Bool) -> Unit {
-  body.show(fn() { store.context_menu_kind.get() == "downloads" }, at_once=true, fn(dm : view::View) -> Unit {
+pub fn zan_dl_popover(body : view::View, root : view::View, store : SidebarStore, kind_by : () -> String, by_keys : () -> Bool) -> Unit {
+  body.show(fn() { kind_by() == "downloads" }, at_once=true, fn(dm : view::View) -> Unit {
     let _ = dm.gap(view::Live::Is(1.0)).says(view::Live::Is(Some(view::said(view::Role::Group, label="Recent Downloads"))))
     let none = fn() { store.downloads.get().items.length() == 0 }
     let list_h = fn() {

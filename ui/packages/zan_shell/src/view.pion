@@ -1437,13 +1437,13 @@ fn build_sidebar_context_menu(
       let w = root.window_w()
       let h = root.window_h()
       (if w > 0.0 { w } else { 240.0 }, if h > 0.0 { h } else { 800.0 })
-    }, dismiss, measured=Some(fn(h) { store.measure_popup_opener(h) }), extra_rows=Some(fn(body : view::View, list_max_h : () -> Double) {
+    }, dismiss, measured=Some(fn(h) { store.measure_popup_opener(h) }), extra_rows=Some(fn(body : view::View, list_max_h : () -> Double, kind_by : () -> String, target_by : () -> String) {
     // 2-3. An Essential's menu and a folder's saved link's (shared with the host's popup: context_menu.pion)
-    build_essential_menu_rows(body, store, fn() { store.context_menu_kind.get() }, fn() { store.context_menu_target_id.get() }, fn() { store.close_context_menu() })
+    build_essential_menu_rows(body, store, kind_by, target_by, fn() { store.close_context_menu() })
 
     // 4. The foot's Library (Zen's `zen-library-button`): the profile (its settings), the archive, Search Tabs,
     //    Downloads (the recent downloads' card, 5a).
-    body.show(fn() { store.context_menu_kind.get() == "library" }, at_once=true, fn(lm : view::View) -> Unit {
+    body.show(fn() { kind_by() == "library" }, at_once=true, fn(lm : view::View) -> Unit {
       // (the arrows move along its rows; opened by the keys, they start on its first)
       let arrows = sidebar_button_menu(lm)
       let _ = lm.gap(view::Live::Is(1.0))
@@ -1469,7 +1469,7 @@ fn build_sidebar_context_menu(
     })
 
     // 5. The foot's `+` (Zen's `zenCreateNewPopup`): New Space, New Folder, then New Tab.
-    body.show(fn() { store.context_menu_kind.get() == "create" }, at_once=true, fn(cm : view::View) -> Unit {
+    body.show(fn() { kind_by() == "create" }, at_once=true, fn(cm : view::View) -> Unit {
       let _ = cm.gap(view::Live::Is(1.0))
       cm.show(fn() { !store.is_off_the_record.get() }, at_once=true, fn(sw : view::View) -> Unit {
         sidebar_ctx_row(sw, fn() { "New Space" }, fn() { shell_ui::ICON_LAYERS }, fn() {
@@ -1492,12 +1492,12 @@ fn build_sidebar_context_menu(
     })
 
     // 5a. The foot's Downloads: the recent downloads and All Downloads.
-    zan_dl_popover(body, root, store, fn() { menu_opener.v is Some((_, true)) })
+    zan_dl_popover(body, root, store, kind_by, fn() { menu_opener.v is Some((_, true)) })
 
     // 5b. App menu (Zen's `...`): the browser's own commands, each with the shortcut it really has.
     // A keyboard menu: the arrows move along its rows, Escape closes it, and so does the
     // focus moving on (Tab).
-    body.show(fn() { store.context_menu_kind.get() == "app" }, at_once=true, fn(am : view::View) -> Unit {
+    body.show(fn() { kind_by() == "app" }, at_once=true, fn(am : view::View) -> Unit {
       let mac = proto::keys_are_macos(ui::platform())
       let run = fn(command : String) -> () -> Unit {
         fn() {
@@ -1538,7 +1538,7 @@ fn build_sidebar_context_menu(
     })
 
     // 6. All-Spaces Overflow Picker (virtualized via scrolls_reused so 16/32+ Spaces stay bounded < 64 fan-out).
-    body.show(fn() { store.context_menu_kind.get() == "spaces" }, at_once=true, fn(sm : view::View) -> Unit {
+    body.show(fn() { kind_by() == "spaces" }, at_once=true, fn(sm : view::View) -> Unit {
       let sp_scroll = view::Scroll::new()
       let active_sp_keyed : signals::Keyed[String] = signals::keyed()
       sm.reacts(fn() { store.active_space_id.get() }, fn(cur_sp : String) -> Unit {
@@ -1636,7 +1636,7 @@ fn build_sidebar_context_menu(
       })
       sidebar_enter_menu(sm, root, store, menu_opener.v is Some((_, true)), fn() { focus_space(0) })
     })
-    body.show(fn() { store.context_menu_kind.get() == "spaces" && !store.is_off_the_record.get() }, at_once=true, fn(tm : view::View) -> Unit {
+    body.show(fn() { kind_by() == "spaces" && !store.is_off_the_record.get() }, at_once=true, fn(tm : view::View) -> Unit {
       sidebar_ctx_divider(tm)
       sidebar_ctx_row(tm, fn() { "Edit Theme…" }, fn() { "palette" }, fn() {
         store.close_context_menu()
@@ -1836,10 +1836,12 @@ fn zan_foot_btn(
       if below {
         store.archive_drawer_open.set(false)
       }
-      let (_, y, _, h) = v.placed_window_now()
+      let (x, y, w, h) = v.placed_window_now()
       store.context_menu_folders_open.set(false)
       // (a top button's menu opens below it; a foot button's ends just above it, hung from the button's top measured up
-      // from the window's foot, so the card follows the foot as the window is resized: context_menu.pion)
+      // from the window's foot, so the card follows the foot as the window is resized: context_menu.pion; it unfolds
+      // from the button's middle)
+      store.context_menu_anchor_x.set(x + w / 2.0)
       store.context_menu_anchor_y.set(if below { y + h + 4.0 } else { y - v.window_h() })
       match opener {
         Some(r) => r.v = Some((v.id(), by_keys))
@@ -2189,7 +2191,7 @@ pub fn build_sidebar_view(root : view::View, store : SidebarStore) -> Unit {
     store.extensions_menu_open.set(false)
     store.archive_drawer_open.set(false)
     zan_close_inline_creators(store)
-    store.close_context_menu()
+    store.close_context_menu(at_once=true)
     boost_close(store)
     store.tab_selection.clear() |> ignore
     shell_ui::shell_tab_drag_cancel() |> ignore
@@ -2206,7 +2208,7 @@ pub fn build_sidebar_view(root : view::View, store : SidebarStore) -> Unit {
   // A batch menu is for the selection it was opened on: when that changes (a click, a tab gone), it closes.
   root.reacts(fn() { store.tab_selection.ids().join(",") }, fn(now : String) -> Unit {
     if store.context_menu_kind.untracked() == "tabs" && batch_target_ids(store.context_menu_target_id.untracked()) != now {
-      store.close_context_menu()
+      store.close_context_menu(at_once=true)
     }
   }, at_start=false)
   // Root Escape dismissal hierarchy for floating context menu and inline
@@ -2221,7 +2223,7 @@ pub fn build_sidebar_view(root : view::View, store : SidebarStore) -> Unit {
         return true
       }
       if store.extensions_menu_open.untracked() {
-        store.extensions_menu_open.set(false)
+        view::transition(fn() { store.extensions_menu_open.set(false) })
         if controls_opener.v is Some((id, keys)) && root.tree.view_of(id) is Some(button) {
           button.ask_focus(visible=keys) |> ignore
         }
@@ -2229,7 +2231,7 @@ pub fn build_sidebar_view(root : view::View, store : SidebarStore) -> Unit {
       }
       if store.boost_open.untracked() {
         if store.boost_css.composing() { let c = store.boost_css.caret(); store.boost_css.set(store.boost_css.text()); store.boost_css.set_selection(c, c); return true }
-        boost_close(store)
+        view::transition(fn() { boost_close(store) })
         return true
       }
       if store.archive_drawer_open.untracked() {

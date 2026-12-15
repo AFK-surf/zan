@@ -14,6 +14,8 @@ fn pm_edge_tree(f : (ui::Tester, signals::Signal[PageMenuState], PmCalls) -> Uni
       let calls = PmCalls::{calls: []}
       let t = pm_tree(state, calls)
       t.draw()
+      // (its way in over, its rows where they rest: shell_menu_reveal)
+      t.run_for(300.0)
       f(t, state, calls)
     })
   })
@@ -259,6 +261,8 @@ test "page menu edge: new icon scope must not reuse old subscription" {
     let items = [page_menu_cmd(1,"Sample",icon="img:demo")]
     state.set(PageMenuState::{ ..PageMenuState::of(items,epoch=6),icon_scope:"probe-old" })
     t.draw()
+    // (its way in over: shell_menu_reveal)
+    t.run_for(200.0)
     state.set(PageMenuState::{ ..state.get(),icon_scope:"probe-new" })
     t.draw()
     let n0 = t.drawn_images().length()

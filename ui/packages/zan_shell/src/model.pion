@@ -9,6 +9,7 @@ import "proto"
 import "shell_ui"
 import "signals"
 import "ui"
+import "view"
 
 #derive(Eq)
 pub struct TabItem {
@@ -1898,14 +1899,20 @@ pub fn parse_tab_id_str(raw : String) -> Option[Int] {
   Some(acc)
 }
 
-pub fn SidebarStore::close_context_menu(self : SidebarStore) -> Unit {
+///| Closes the open menu as a person's act does (a row, the scrim, Escape, its button again): it folds away whole, as
+///| it was (its Move to lists open or not; the next menu opens them shut). `at_once`: as the host's answer or another
+///| change of the sidebar closes it, gone with no way out.
+pub fn SidebarStore::close_context_menu(self : SidebarStore, at_once~ : Bool = false) -> Unit {
   self.cancel_popup_request()
-  if self.context_menu_kind.untracked() != "" {
-    self.context_menu_kind.set("")
-    self.context_menu_target_id.set("")
-    self.context_menu_folders_open.set(false)
-    self.context_menu_spaces_open.set(false)
+  if self.context_menu_kind.untracked() == "" { return }
+  if !at_once {
+    view::transition(fn() { self.context_menu_kind.set("") })
+    return
   }
+  self.context_menu_kind.set("")
+  self.context_menu_target_id.set("")
+  self.context_menu_folders_open.set(false)
+  self.context_menu_spaces_open.set(false)
 }
 
 pub fn SidebarStore::tab_by_id(self : SidebarStore, tab_id : Int) -> Option[TabItem] {
@@ -2895,7 +2902,7 @@ fn SidebarStore::apply_snapshot_inner(self : SidebarStore, snap : SidebarSnapsho
     reset_field_clean(self.new_folder_field, "")
     self.new_space_open.set(false); self.new_space_in_flight.v = false; self.new_space_epoch.v += 1
     reset_field_clean(self.sidebar_new_space_field, "")
-    self.close_context_menu()
+    self.close_context_menu(at_once=true)
     self.status_notice.set("")
     self.confirm_delete_profile_id.set("")
     self.confirm_delete_space_id.set("")
@@ -2906,7 +2913,7 @@ fn SidebarStore::apply_snapshot_inner(self : SidebarStore, snap : SidebarSnapsho
              prev_eff_space != eff_space_id ||
              prev_profile != snap.active_profile_id ||
              (prev.active_tab_id > 0 && prev.active_tab_id != snap.active_tab_id)) {
-    self.close_context_menu()
+    self.close_context_menu(at_once=true)
   }
   self.has_applied_snapshot.v = true
   self.last_effective_space_id.v = eff_space_id
@@ -2959,7 +2966,7 @@ fn SidebarStore::apply_snapshot_inner(self : SidebarStore, snap : SidebarSnapsho
       if self.popup.opening.v is Some(req) && req.submitted && req.profile == snap.active_profile_id {
         self.popup.deleted_opener.v = Some(req)
       }
-      self.close_context_menu()
+      self.close_context_menu(at_once=true)
     } else if ctx_kind == "tab" && self.context_menu_folders_open.untracked() {
       let submenu_valid = if snap.is_off_the_record {
         false

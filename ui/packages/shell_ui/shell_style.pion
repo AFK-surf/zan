@@ -960,6 +960,124 @@ pub fn shell_popover_reveal(v : view::View, animate : Bool) -> ShellReveal {
   shell_reveal(v, animate, enter_ms=MO_POP_MS, exit_ms=MO_POP_OUT_MS, from_scale=MO_POP_SCALE, fade_ms=100.0, spring=true)
 }
 
+///| Every menu of the shell (the sidebar's, its foot's, the app menu, the host's popup, the page's right-click menu and
+///| its submenus, Site Controls, Boosts) comes and goes one way: Firefox's panel motion as Zen ships it (in 140-150ms,
+///| out 110-120ms, grown out of the corner that hangs on its anchor, the emphasized curve). It unfolds from 0.92 about
+///| the point it was opened from (`pivot_by`: shares of the card's own box, the button's or the pointer's point of it,
+///| told as the card is placed) over MO_MENU_IN_MS on `shell_ease_menu`, its opacity there first (MO_MENU_FADE_MS),
+///| and folds back to that point over MO_MENU_OUT_MS as it (or what holds it) leaves, faster than it came. It fades as
+///| one (`View::group_alpha`), its ground first: where its words lie in `body` (a node of the card's), they come in
+///| once the ground is whole and go before it thins, so they are never seen over what lies under the card. `key_by`:
+///| which menu a card kept between menus shows (the page menu's warm window); another comes in anew from its own point.
+///| `ready_by`: the card's size is laid out (its point of it known); its way in waits for it, drawn clear till then, so
+///| no frame shows it grown about another point or at another's size. Reduced motion: no scale, the fade kept
+///| (MO_REDUCED_MS at most). Mount it with `shell_menu_show`, or close what holds it within `view::transition` for
+///| its way out; what goes as an answer or a handoff goes at once.
+pub let MO_MENU_IN_MS : Double = 180.0
+pub let MO_MENU_FADE_MS : Double = 100.0
+pub let MO_MENU_OUT_MS : Double = 120.0
+pub let MO_MENU_SCALE : Double = 0.92
+
+///| Firefox's `--motion-easing-emphasized` (cubic-bezier(0.2, 0, 0, 1)): a soft first frame, the bulk early, a long
+///| settle, for a menu's way in.
+pub fn shell_ease_menu() -> (Double) -> Double {
+  motion::cubic_bezier(0.2, 0.0, 0.0, 1.0)
+}
+
+pub fn shell_menu_reveal(
+  card : view::View,
+  pivot_by : () -> (Double, Double),
+  body? : view::View,
+  key_by~ : () -> String = fn() { "" },
+  ready_by~ : () -> Bool = fn() { true },
+) -> Unit {
+  let way = motion::NodeWay::new(0.0)
+  let fade = motion::NodeWay::new(0.0)
+  let key_was = signals::ref_new(signals::untracked(key_by))
+  card.reacts(fn() { (card.leaving(), key_by(), ready_by()) }, fn(state : (Bool, String, Bool)) -> Unit {
+    let (going, key, ready) = state
+    if going {
+      way.go(card, 0.0, shell_spec(MO_MENU_OUT_MS))
+      shell_go(fade, card, 0.0, MO_MENU_OUT_MS)
+      return
+    }
+    // (another menu in the same card: from its own point, anew)
+    if key != key_was.v {
+      key_was.v = key
+      way.put(0.0)
+      fade.put(0.0)
+    }
+    if !ready { return }
+    if ui::reduced_motion() { way.put(1.0) } else { way.go(card, 1.0, shell_spec(MO_MENU_IN_MS, ease=shell_ease_menu())) }
+    shell_go(fade, card, 1.0, MO_MENU_FADE_MS)
+  })
+  card.carries_until(fn() { way.ends_at() }) |> ignore
+  let scale = fn() -> Double {
+    let p = way.shown(card)
+    if ui::reduced_motion() || p >= MO_SCALE_LANDS { 1.0 } else { MO_MENU_SCALE + (1.0 - MO_MENU_SCALE) * p }
+  }
+  match body {
+    Some(words) => {
+      card.group_alpha(view::Live::By(fn() { (2.0 * fade.shown(card)).min(1.0) })) |> ignore
+      words.alpha(view::Live::By(fn() { (2.0 * fade.shown(words) - 1.0).max(0.0) })) |> ignore
+    }
+    None => card.group_alpha(view::Live::By(fn() { fade.shown(card) })) |> ignore
+  }
+  // (the pivot is the scale's binding's own: said anew as the card's point of what opened it moves)
+  card.reacts(pivot_by, fn(p : (Double, Double)) -> Unit {
+    card.scale(view::Live::By(scale), about=view::Pivot::At(p.0.max(0.0).min(1.0), p.1.max(0.0).min(1.0))) |> ignore
+  })
+}
+
+///| A menu's layer over `parent` while `open` holds: `layer` says the layer's own (its place, its stacking, its keys),
+///| `make` what it shows, in a node over the whole layer made anew for each opening, so every opening starts clean (where
+///| the keys went, what was entered, what opened it, the card's size): another menu (`key_by`, held while it leaves) or
+///| the same one opened again as it leaves lets the one before go at once. It leaves over MO_MENU_OUT_MS where it is
+///| closed within `view::transition` (`shell_closes`, a person's act), at once where an answer or a handoff closes it,
+///| and takes no press from its first frame out.
+pub fn shell_menu_show(
+  parent : view::View,
+  open : () -> Bool,
+  layer : (view::View) -> Unit,
+  make : (view::View) -> Unit,
+  key_by~ : () -> String = fn() { "" },
+) -> Unit {
+  let again = signals::signal(0)
+  let made = signals::ref_new(0)
+  parent.show(open, leave=MO_MENU_OUT_MS, at_once=true, fn(l : view::View) -> Unit {
+    made.v += 1
+    layer(l)
+    l.pick(fn() { (key_by(), again.get()) }, at_once=true, fn(fresh : view::View, _ : (String, Int)) -> Unit {
+      let _ = fresh.over(view::Live::Is(true), edges=(Some(0.0), Some(0.0), Some(0.0), Some(0.0)))
+      make(fresh)
+    })
+  })
+  // (told after the show: an opening that found the same menu still leaving, its layer come back rather than made,
+  // makes what it shows anew; another menu is made anew by its key)
+  let seen = signals::ref_new(-1)
+  let seen_key = signals::ref_new("")
+  parent.reacts(open, fn(on : Bool) -> Unit {
+    if !on { return }
+    let key = key_by()
+    if made.v == seen.v && key == seen_key.v { again.set(again.untracked() + 1) }
+    seen.v = made.v
+    seen_key.v = key
+  })
+}
+
+///| `close` told as a person's act within a menu (`view::transition`): it folds away (shell_menu_show).
+pub fn shell_menu_closes(close : () -> Unit) -> () -> Unit {
+  fn() { view::transition(close) }
+}
+
+///| The point of a card (`cx, cy, cw, ch`) nearest `(px, py)` as shares of its box (0.5 where it has no size yet).
+pub fn shell_menu_pivot(px : Double, py : Double, cx : Double, cy : Double, cw : Double, ch : Double) -> (Double, Double) {
+  let share = fn(p : Double, at : Double, len : Double) -> Double {
+    if len <= 0.0 { 0.5 } else { ((p - at) / len).max(0.0).min(1.0) }
+  }
+  (share(px, cx, cw), share(py, cy, ch))
+}
+
 ///| Keyboard focus ring on a button's visible face (the rounded rect a person sees, not its larger hit box):
 ///| a 2pt accent ring 3pt outside the face, concentric with its `radius`, while `shown` holds. Reading
 ///| `Button::focus_shown` inside `shown` also tells the tree that this stop shows its focus (`Tree::focus_blind`).
