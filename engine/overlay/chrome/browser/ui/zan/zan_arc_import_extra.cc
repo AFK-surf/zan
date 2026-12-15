@@ -1,0 +1,457 @@
+#include "chrome/browser/ui/zan/zan_arc_import_extra.h"
+
+#include <algorithm>
+#include <cstdint>
+#include <set>
+#include <string>
+#include <utility>
+#include <vector>
+
+#include "base/files/file.h"
+#include "base/files/file_util.h"
+#include "base/files/scoped_temp_dir.h"
+#include "base/functional/bind.h"
+#include "base/functional/callback_helpers.h"
+#include "base/functional/function_ref.h"
+#include "base/memory/ref_counted.h"
+#include "base/strings/cstring_view.h"
+#include "base/strings/utf_string_conversions.h"
+#include "base/task/bind_post_task.h"
+#include "base/task/thread_pool.h"
+#include "base/time/time.h"
+#include "build/build_config.h"
+#include "chrome/browser/browser_process.h"
+#include "chrome/browser/extensions/updater/extension_updater.h"
+#include "chrome/browser/history/history_service_factory.h"
+#include "chrome/browser/profiles/profile.h"
+#include "chrome/browser/shell_integration.h"
+#include "chrome/browser/ui/zan/zan_arc_import.h"
+#include "chrome/browser/ui/zan/zan_arc_import_extra_policy.h"
+#include "chrome/browser/ui/zan/zan_shared_store.h"
+#include "components/history/core/browser/history_backend.h"
+#include "components/history/core/browser/history_service.h"
+#include "components/history/core/browser/history_types.h"
+#include "components/history/core/browser/url_row.h"
+#include "components/keyed_service/core/service_access_type.h"
+#include "extensions/browser/extension_registry.h"
+#include "extensions/browser/extension_system.h"
+#include "extensions/browser/pending_extension_manager.h"
+#include "extensions/browser/updater/extension_downloader_types.h"
+#include "extensions/common/extension.h"
+#include "extensions/common/extension_urls.h"
+#include "extensions/common/mojom/manifest.mojom-shared.h"
+#include "sql/database.h"
+#include "sql/statement.h"
+#include "url/gurl.h"
+
+namespace zan {
+
+// What a worker read off Arc's files for one category, handed to the UI thread to store.
+struct ZanArcImport::Read {
+  history::URLRows rows;
+  std::string error;
+};
+
+namespace {
+
+using RowFn = base::FunctionRef<bool(sql::Statement&)>;  // false: no more rows wanted
+
+#if BUILDFLAG(IS_MAC)
+constexpr char kPlatform[] = "macos";
+#elif BUILDFLAG(IS_WIN)
+constexpr char kPlatform[] = "windows";
+#else
+constexpr char kPlatform[] = "other";
+#endif
+
+// Progress order, and each core category's key in the import's answer.
+constexpr std::pair<const char*, const char*> kCategories[] = {
+    {"spaces", "spaces"},   {"pinned", "pinned"},       {"favorites", "favorites"}, {"bookmarks", "bookmarks"},
+    {"history", "history"}, {"passwords", "passwords"}, {"archive", "archived"},    {"settings", "settings"}};
+
+constexpr base::cstring_view kHistorySql =
+    "SELECT url, title, visit_count, typed_count, last_visit_time FROM urls WHERE hidden = 0 AND "
+    "last_visit_time >= ? ORDER BY last_visit_time DESC";
+constexpr base::cstring_view kHistoryCountSql =
+    "SELECT COUNT(*) FROM urls WHERE hidden = 0 AND last_visit_time >= ? AND "
+    "(url LIKE 'http://%' OR url LIKE 'https://%')";
+int64_t NowUs() {
+  return base::Time::Now().ToDeltaSinceWindowsEpoch().InMicroseconds();
+}
+
+base::Time TimeOf(int64_t us) {
+  return base::Time::FromDeltaSinceWindowsEpoch(base::Microseconds(us));
+}
+
+arc::QueryResult RunQuery(const base::FilePath& path, base::cstring_view query, int64_t since, RowFn row, bool copy) {
+  auto code = base::MakeRefCounted<base::RefCountedData<int>>(0);
+  sql::Database db(sql::DatabaseOptions().set_read_only(!copy).set_exclusive_locking(false).set_mmap_enabled(false),
+                   "History");
+  db.set_error_callback(base::BindRepeating(
+      [](scoped_refptr<base::RefCountedData<int>> last, int error, sql::Statement*) { last->data = error; }, code));
+  if (!db.Open(path)) return {false, 0, code->data};
+  sql::Statement s(db.GetUniqueStatement(query));
+  if (!s.is_valid()) return {false, 0, code->data};
+  s.BindInt64(0, since);
+  size_t rows = 0;
+  while (s.Step()) {
+    ++rows;
+    if (!row(s)) return {true, rows, 0};
+  }
+  return {s.Succeeded(), rows, code->data};
+}
+
+// Reject an incomplete or changing file set. Only the temporary copy may recover a hot journal.
+bool CopyHistory(const base::FilePath& file, const base::FilePath& copy) {
+  using Snapshot = std::map<base::FilePath::StringType, std::pair<int64_t, base::Time>>;
+  auto inspect = [&]() -> std::optional<Snapshot> {
+    Snapshot files;
+    for (const auto* suffix : {FILE_PATH_LITERAL(""), FILE_PATH_LITERAL("-journal"), FILE_PATH_LITERAL("-wal")}) {
+      const base::FilePath path(file.value() + suffix);
+      if (base::IsLink(path)) return std::nullopt;
+      if (*suffix && !base::PathExists(path)) continue;
+      base::File::Info info;
+      if (!base::GetFileInfo(path, &info) || info.is_directory) return std::nullopt;
+      files.emplace(suffix, std::pair(info.size, info.last_modified));
+    }
+    return files;
+  };
+  const auto before = inspect();
+  if (!before) return false;
+  for (const auto& [suffix, stamp] : *before) {
+    const base::FilePath target(copy.value() + suffix);
+    if (!base::CopyFile(base::FilePath(file.value() + suffix), target) || base::GetFileSize(target) != stamp.first)
+      return false;
+  }
+  return before == inspect();
+}
+
+bool Query(const base::FilePath& file, base::cstring_view query, int64_t since, RowFn row) {
+  if (base::IsLink(file) || !base::PathExists(file)) return false;
+  base::ScopedTempDir dir;
+  base::FilePath copy;
+  return arc::ReadWithFallback([&](bool retry) { return RunQuery(retry ? copy : file, query, since, row, retry); },
+                               [&] {
+                                 if (!dir.CreateUniqueTempDir()) return false;
+                                 copy = dir.GetPath().Append(FILE_PATH_LITERAL("db"));
+                                 return CopyHistory(file, copy);
+                               });
+}
+
+std::vector<std::string> Profiles(const base::FilePath& user_data) {
+  const std::optional<arc::Json> state = ReadArcJson(user_data.Append(FILE_PATH_LITERAL("Local State")));
+  return arc::ProfileDirs(state ? &*state : nullptr);
+}
+
+// The extensions of one Arc profile, a `__MSG_` name read from the extension's own manifest and default locale.
+void AddProfileExtensions(const base::FilePath& profile, std::vector<arc::Extension>& out) {
+  if (out.size() >= arc::kMaxExtensions) return;
+  std::vector<arc::Extension> found;
+  for (const auto* file : {FILE_PATH_LITERAL("Secure Preferences"), FILE_PATH_LITERAL("Preferences")}) {
+    if (const std::optional<arc::Json> prefs = ReadArcJson(profile.Append(file))) arc::AddExtensions(*prefs, found);
+  }
+  arc::AppendUnique(found, out, [&](arc::Extension& e) {
+    const base::FilePath rel = base::FilePath::FromUTF8Unsafe(e.path);
+    if (rel.IsAbsolute() || rel.ReferencesParent()) return;
+    const base::FilePath dir = profile.Append(FILE_PATH_LITERAL("Extensions")).Append(rel);
+    const std::optional<arc::Json> manifest = ReadArcJson(dir.Append(FILE_PATH_LITERAL("manifest.json")));
+    const std::string locale = manifest ? arc::StrOr(&*manifest, {"default_locale"}) : std::string();
+    const std::optional<arc::Json> messages = arc::IsLocaleDir(locale)
+                                                  ? ReadArcJson(dir.Append(FILE_PATH_LITERAL("_locales"))
+                                                                    .AppendASCII(locale)
+                                                                    .Append(FILE_PATH_LITERAL("messages.json")))
+                                                  : std::nullopt;
+    if (manifest) e.name = arc::LocalizedName(*manifest, messages ? &*messages : nullptr);
+  });
+}
+
+// Blocking: Arc's most recent visits (every profile's, each URL once) as history rows.
+std::unique_ptr<ZanArcImport::Read> ReadHistory(base::FilePath root) {
+  auto read = std::make_unique<ZanArcImport::Read>();
+  const base::FilePath user_data = root.Append(FILE_PATH_LITERAL("User Data"));
+  const int64_t now = NowUs();
+  std::vector<arc::Visit> visits;
+  for (const std::string& dir : Profiles(user_data)) {
+    size_t kept = 0, seen = 0;
+    const bool ok =
+        Query(user_data.AppendASCII(dir).Append(FILE_PATH_LITERAL("History")), kHistorySql,
+              now - arc::kHistoryDays * arc::kDayUs, [&](sql::Statement& s) {
+                const std::string url = s.ColumnString(0), title = s.ColumnString(1);
+                if (auto v = arc::TakeVisit(url, title, s.ColumnInt64(2), s.ColumnInt64(3), s.ColumnInt64(4), now)) {
+                  visits.push_back(std::move(*v));
+                  ++kept;
+                }
+                return kept < arc::kMaxHistory && ++seen < arc::kMaxHistoryRowsRead;
+              });
+    if (!ok) read->error = "history_read_failed";
+  }
+  std::stable_sort(visits.begin(), visits.end(),
+                   [](const arc::Visit& a, const arc::Visit& b) { return a.time_us > b.time_us; });
+  std::set<std::string> urls;
+  for (const arc::Visit& v : visits) {
+    const GURL url(v.url);
+    if (!url.is_valid() || !urls.insert(url.spec()).second) continue;
+    history::URLRow row(url);
+    row.set_title(base::UTF8ToUTF16(v.title));
+    row.set_visit_count(v.visits);
+    row.set_typed_count(v.typed);
+    row.set_last_visit(TimeOf(v.time_us));
+    read->rows.push_back(std::move(row));
+    if (read->rows.size() == arc::kMaxHistory) break;
+  }
+  return read;
+}
+
+// One serialized task per import. The visits table (not urls.last_visit_time,
+// which AddPagesWithDetails leaves unchanged for existing URLs) is authoritative.
+void WriteHistory(std::unique_ptr<ZanArcImport::Read> read,
+                  base::ScopedClosureRunner on_drop,
+                  base::OnceCallback<void(int, std::string)> done,
+                  history::HistoryBackend* backend,
+                  history::URLDatabase* db) {
+  on_drop.ReplaceClosure({});  // The task started. Only done can now post a result.
+  if (!db || !backend) {
+    std::move(done).Run(0, "history_unavailable");
+    return;
+  }
+  auto latest = [backend](const history::URLRow& row) -> std::optional<base::Time> {
+    auto result = backend->GetMostRecentVisitsForGurl(row.url(), 1, history::VisitQuery404sPolicy::kInclude404s);
+    if (!result.success) {
+      history::URLRow existing;
+      if (backend->GetURL(row.url(), &existing)) return std::nullopt;
+      return base::Time();
+    }
+    return result.visits.empty() ? base::Time() : result.visits.front().visit_time;
+  };
+  const int count = arc::ImportVisits(
+      read->rows, latest,
+      [backend](const history::URLRows& fresh) {
+        backend->AddPagesWithDetails(fresh, history::SOURCE_OS_MIGRATION_IMPORTED);
+      },
+      read->error);
+  std::move(done).Run(count, std::move(read->error));
+}
+
+}  // namespace
+
+base::DictValue ReadArcExtras(const base::FilePath& root) {
+  const base::FilePath user_data = root.Append(FILE_PATH_LITERAL("User Data"));
+  const std::vector<std::string> profiles = Profiles(user_data);
+  int64_t history = 0;
+  bool complete = true;
+  std::vector<arc::Extension> found;
+  for (const std::string& dir : profiles) {
+    const base::FilePath profile = user_data.AppendASCII(dir);
+    complete &= Query(profile.Append(FILE_PATH_LITERAL("History")), kHistoryCountSql,
+                      NowUs() - arc::kHistoryDays * arc::kDayUs, [&history](sql::Statement& s) {
+                        history += std::max<int64_t>(s.ColumnInt64(0), 0);
+                        return true;
+                      });
+    AddProfileExtensions(profile, found);
+  }
+  base::ListValue extensions;
+  for (const arc::Extension& e : arc::FinishExtensions(std::move(found))) {
+    extensions.Append(base::DictValue().Set("id", e.id).Set("name", e.name));
+  }
+  base::DictValue result;
+  if (!complete) result.Set("historyError", "history_read_failed");
+  // This preview counts source rows before URL normalization and destination filtering.
+  result.Set("historyEstimated", true);
+  result.Set("history", static_cast<int>(std::min<int64_t>(history, arc::kMaxHistory)));
+  result.Set("passwords", 0);
+  result.Set("passwordsAvailable", false);
+  result.Set("extensions", std::move(extensions));
+  result.Set("platform", kPlatform);
+  result.Set("isDefaultBrowser", shell_integration::GetDefaultBrowser() == shell_integration::IS_DEFAULT);
+  return result;
+}
+
+std::optional<base::ListValue> ZanArcImport::Progress(const std::string& profile_id) const {
+  if (profile_id != run_id_ || progress_.empty() ||
+      !arc::CanReply(true, active_profile_.get(), source_profile_.get(), run_profile_.get())) {
+    return std::nullopt;
+  }
+  return Categories();
+}
+
+base::ListValue ZanArcImport::Categories() const {
+  base::ListValue list;
+  for (const auto& item : kCategories) {
+    if (const auto it = progress_.find(item.first); it != progress_.end()) list.Append(it->second.Clone());
+  }
+  return list;
+}
+
+void ZanArcImport::SetProgress(const std::string& category, const char* status, int count, const std::string& error) {
+  base::DictValue entry = base::DictValue().Set("category", category).Set("status", status).Set("count", count);
+  if (!error.empty()) entry.Set("error", error);
+  progress_[category] = std::move(entry);
+  if (on_progress_) on_progress_.Run();  // (posts the snapshot: nothing here runs inside it)
+}
+
+void ZanArcImport::Begin(const arc::Kinds& kinds, bool history, bool passwords) {
+  progress_.clear();
+  history_ = history;
+  const std::pair<const char*, bool> on[] = {{"spaces", kinds.spaces},       {"pinned", kinds.spaces},
+                                             {"favorites", kinds.favorites}, {"bookmarks", kinds.bookmarks},
+                                             {"archive", kinds.archive},     {"settings", kinds.settings}};
+  for (const auto& [category, wanted] : on) SetProgress(category, wanted ? "running" : "skipped");
+  if (!history) SetProgress("history", "skipped");
+  SetProgress("passwords", passwords ? "error" : "skipped", 0, passwords ? "passwords_unavailable" : "");
+}
+
+void ZanArcImport::AfterCore(ReplyCallback reply, bool ok, const base::Value& result) {
+  run_reply_ = std::move(reply);
+  run_result_ = result.is_dict() ? result.GetDict().Clone() : base::DictValue();
+  const auto failed = run_result_.Extract("failed");
+  const auto* errors = run_result_.FindDict("errors");
+  const std::string* reason = run_result_.FindString("error");
+  const std::string error = result.is_string()           ? result.GetString()
+                            : reason && !reason->empty() ? *reason
+                                                         : "import_failed";
+  for (const auto& [category, key] : kCategories) {
+    if (!progress_.contains(category) || *progress_.at(category).FindString("status") != "running") continue;
+    const bool bad = !ok && (!failed || !failed->is_list() || failed->GetList().contains(key));
+    const auto* detail = errors ? errors->FindString(key) : nullptr;
+    SetProgress(category, bad ? "error" : "done", run_result_.FindInt(key).value_or(0),
+                bad ? (detail ? *detail : error) : "");
+  }
+  if (!history_) return FinishRun();
+  if (!result.is_dict()) return Stored(0, error);
+  if (!run_profile_ || run_profile_->ShutdownStarted()) return Stored(0, "profile_not_ready");
+  SetProgress("history", "running");
+  if (!base::ThreadPool::PostTaskAndReplyWithResult(
+          FROM_HERE, {base::MayBlock(), base::TaskPriority::USER_VISIBLE, base::TaskShutdownBehavior::SKIP_ON_SHUTDOWN},
+          base::BindOnce(&ReadHistory, run_root_), base::BindOnce(&ZanArcImport::Store, weak_factory_.GetWeakPtr()))) {
+    Stored(0, "history_unavailable");
+  }
+}
+
+void ZanArcImport::Store(std::unique_ptr<Read> read) {
+  if (!run_profile_ || run_profile_->ShutdownStarted()) return Stored(0, "profile_not_ready");
+  if (read->rows.empty()) return Stored(0, read->error);
+  auto* service = HistoryServiceFactory::GetForProfile(run_profile_.get(), ServiceAccessType::EXPLICIT_ACCESS);
+  if (!service) return Stored(0, "history_unavailable");
+  service->EnsureBackendInitScheduled();
+  // The backend can destroy the queued task without running it. Both paths
+  // post to the UI sequence and the window's WeakPtr cancels either callback.
+  base::ScopedClosureRunner on_drop(base::BindPostTaskToCurrentDefault(
+      base::BindOnce(&ZanArcImport::Stored, weak_factory_.GetWeakPtr(), 0, std::string("history_unavailable"))));
+  service->ScheduleDBTaskForUI(base::BindOnce(
+      &WriteHistory, std::move(read), std::move(on_drop),
+      base::BindPostTaskToCurrentDefault(base::BindOnce(&ZanArcImport::Stored, weak_factory_.GetWeakPtr()))));
+}
+
+void ZanArcImport::Stored(int count, std::string error) {
+  SetProgress("history", error.empty() ? "done" : "error", count, error);
+  FinishRun();
+}
+
+void ZanArcImport::FinishRun() {
+  arc::Outcome outcome;
+  base::DictValue result;
+  for (const auto& [category, key] : kCategories) {
+    const auto& entry = progress_.at(category);
+    const int count = entry.FindInt("count").value_or(0);
+    result.Set(key, count);
+    outcome.Record(*entry.FindString("status"), count);
+    if (const auto* error = entry.FindString("error")) {
+      result.EnsureList("failed")->Append(category);
+      if (!result.contains("error")) result.Set("error", *error);
+    }
+  }
+  result.Set("passwordsDenied", false);
+  result.Set("passwordsSkipped", 0);
+  result.Set("categories", Categories());
+  result.Set("partial", outcome.Partial());
+  result.Set("ok", !outcome.failed);
+  run_result_ = std::move(result);
+  auto* store = ZanSharedStore::GetInstance();
+  if (!outcome.Dismiss() || !store || !run_profile_ || run_profile_->ShutdownStarted()) {
+    Respond(false, 0, {}, {});
+    return;
+  }
+  store->WriteProfile(run_id_, base::DictValue().Set("arcImportCardDismissed", true), reinterpret_cast<uintptr_t>(this),
+                      base::BindOnce(&ZanArcImport::Respond, weak_factory_.GetWeakPtr()));
+}
+
+void ZanArcImport::Respond(bool dismissed, uint64_t, std::string, base::DictValue) {
+  run_result_.Set("cardDismissed", dismissed);
+  const bool ok = run_result_.FindBool("ok").value_or(false);
+  std::move(run_reply_).Run(ok, base::Value(std::move(run_result_)));
+}
+
+void ZanArcImport::QueueExtensions(const base::DictValue& params, Profile* profile, ReplyCallback reply) {
+  const base::ListValue* list = params.FindList("ids");
+  std::vector<std::string> ids;
+  bool strings = list != nullptr;
+  for (size_t i = 0; list && i < list->size(); ++i) {
+    strings = strings && (*list)[i].is_string();
+    if ((*list)[i].is_string()) ids.push_back((*list)[i].GetString());
+  }
+  std::string error = strings ? arc::CheckInstallIds(ids) : "invalid_extension_id";
+  if (error.empty() && profile->lifecycle_state() != Profile::LifecycleState::kRegistered) error = "profile_not_ready";
+  if (error.empty() && !arc::Offered(preview_, ids)) error = "extension_not_offered";
+  if (!error.empty()) {
+    std::move(reply).Run(false, base::Value(error));
+    return;
+  }
+  // ExtensionService starts the enabled updater before signalling readiness.
+  auto* system = extensions::ExtensionSystem::Get(profile);
+  extensions::PendingExtensionManager* pending = extensions::PendingExtensionManager::Get(profile);
+  extensions::ExtensionUpdater* updater = extensions::ExtensionUpdater::Get(profile);
+  extensions::ExtensionRegistry* registry = extensions::ExtensionRegistry::Get(profile);
+  if (!system || !system->is_ready() || !pending || !updater || !updater->enabled() || !registry) {
+    std::move(reply).Run(false, base::Value("extensions_unavailable"));
+    return;
+  }
+  // From the Chrome Web Store's update URL, as an acknowledged external install (so it stays on), then fetched now.
+  extensions::ExtensionUpdater::CheckParams check;
+  check.install_immediately = true;
+  check.fetch_priority = extensions::DownloadFetchPriority::kForeground;
+  for (const std::string& id : ids) {
+    if (!registry->GetExtensionById(id, extensions::ExtensionRegistry::EVERYTHING) && !pending->IsIdPending(id) &&
+        pending->AddFromExternalUpdateUrl(id, std::string(), extension_urls::GetWebstoreUpdateUrl(),
+                                          extensions::mojom::ManifestLocation::kExternalPrefDownload,
+                                          extensions::Extension::FROM_WEBSTORE, /*mark_acknowledged=*/true)) {
+      check.ids.push_back(id);
+    }
+  }
+  const int queued = static_cast<int>(check.ids.size());
+  if (queued > 0) {
+    // Consume submitted choices before calling into the updater. A second click
+    // cannot enqueue them again, even if CheckNow finishes synchronously.
+    for (const auto& id : check.ids) preview_.erase(id);
+    if (source_profile_.get() == profile && !profile->ShutdownStarted() &&
+        profile->lifecycle_state() == Profile::LifecycleState::kRegistered && g_browser_process &&
+        !g_browser_process->IsShuttingDown() && system->is_ready() && updater->enabled()) {
+      updating_extensions_ = true;
+      // Also release the guard if the updater drops its callback during shutdown.
+      base::ScopedClosureRunner reset(base::BindOnce(
+          [](base::WeakPtr<ZanArcImport> self) {
+            if (self) self->updating_extensions_ = false;
+          },
+          weak_factory_.GetWeakPtr()));
+      check.callback = base::BindOnce([](base::ScopedClosureRunner) {}, std::move(reset));
+      updater->CheckNow(std::move(check));
+    }
+  }
+  std::move(reply).Run(true, base::Value(base::DictValue().Set("queued", queued)));
+}
+
+void ZanArcImport::SetDefaultBrowser(ReplyCallback reply) {
+  // (Windows 10+ opens its Default apps settings: the answer is the state once that returns)
+  base::MakeRefCounted<shell_integration::DefaultBrowserWorker>()->StartSetAsDefault(base::BindOnce(
+      [](ReplyCallback reply, shell_integration::DefaultWebClientState state) {
+        const bool known = state == shell_integration::IS_DEFAULT || state == shell_integration::NOT_DEFAULT ||
+                           state == shell_integration::OTHER_MODE_IS_DEFAULT;
+        base::DictValue result;
+        result.Set("ok", known);
+        result.Set("isDefault", state == shell_integration::IS_DEFAULT);
+        if (!known) result.Set("error", "default_browser_unknown");
+        std::move(reply).Run(known, base::Value(std::move(result)));
+      },
+      std::move(reply)));
+}
+
+}  // namespace zan

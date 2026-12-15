@@ -1480,6 +1480,7 @@ void ZanInvarSidebar::OnActiveProfileChanged(BrowserWindowInterface* host,
   CancelActiveTabDrag(/*immediate=*/true);
   ResetPopupPointerPlatform(NativePopupOpenerView(false));
   ++profile_revision_;
+  if (arc_import_) arc_import_->ProfileChanged(active_profile);
   RebindActiveTabStripObserver();
   // Clear cached per-Profile collections from previous Profile immediately
   // until the new Profile's ZanSharedStore read resolves, preventing bleed.
@@ -3137,7 +3138,8 @@ void ZanInvarSidebar::HandleInvokeJson(uint64_t req_id,
   }
 
   if (method == "arcImportScan" || method == "arcImportPick" ||
-      method == "arcImportRun" || method == "arcImportDismiss") {
+      method == "arcImportRun" || method == "arcImportDismiss" ||
+      method == "arcImportExtensions" || method == "setDefaultBrowser") {
     // Looking only reads Arc; importing and putting away need the store read.
     Profile* prof = active_browser->GetProfile();
     const std::string pid = ProfileIdFor(prof);
@@ -3152,7 +3154,10 @@ void ZanInvarSidebar::HandleInvokeJson(uint64_t req_id,
       return;
     }
     if (!arc_import_) {
-      arc_import_ = std::make_unique<ZanArcImport>();
+      // (progress reaches the sidebar, overlay and empty tab by snapshot)
+      arc_import_ = std::make_unique<ZanArcImport>(
+          base::BindRepeating(&ZanInvarSidebar::ScheduleCoalescedSnapshot,
+                              weak_factory_.GetWeakPtr()));
     }
     arc_import_->Handle(method, params, prof, pid, cached_favorites_,
                         browser_->GetWindow()
@@ -5960,6 +5965,10 @@ base::DictValue ZanInvarSidebar::BuildSnapshot() const {
   // (known once this Profile's store was read: the empty tab's import card)
   if (cached_favorites_profile_id_ == active_profile_id) {
     snap.Set("arcImportCardDismissed", cached_arc_card_dismissed_);
+  }
+  if (std::optional<base::ListValue> progress =
+          arc_import_ ? arc_import_->Progress(active_profile_id) : std::nullopt) {
+    snap.Set("arcImportProgress", std::move(*progress));
   }
 
   base::ListValue folders_out;
