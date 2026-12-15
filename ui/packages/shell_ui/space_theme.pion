@@ -517,7 +517,7 @@ pub fn build_space_theme_ground(
       .points(view::Live::Is(false))
       .width(view::Live::By(fn() { Some(full_size().0) }))
       .height(view::Live::By(fn() { Some(full_size().1) }))
-      .shift(view::Live::By(fn() {
+      .offset(view::Live::By(fn() {
         let (ox, oy) = full_origin()
         (-ox, -oy)
       }))
