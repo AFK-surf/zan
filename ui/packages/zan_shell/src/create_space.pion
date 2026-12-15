@@ -1,0 +1,580 @@
+// Create a Space: New Space (the foot's `+`) takes the sidebar over under its top row (shell_ui's takeover): a drawing,
+// the title, the name with its icon (Emoji / Icon picker), its Profile, Choose a Theme (the theme editor on this
+// window's draft, `shell_ui::space_theme_drafts`) and Create Space / Cancel. Once made it lands over CS_LAND_MS: the form
+// fades, a card with its icon flies from the drawing to the middle growing from 0.6 and glows once; halfway the window
+// moves to it, and the tabs come back on it. Reduced motion: the card only fades.
+
+import "headless"
+import "lg"
+import "motion"
+import "proto"
+import "shell_ui"
+import "signals"
+import "ui"
+import "view"
+
+let CS_FIELD_H : Double = 32.0
+let CS_CELL : Double = 32.0
+let CS_PANEL_W : Double = 208.0 // six cells and 8pt each side
+let CS_CARD : Double = 48.0
+let CS_LAND_MS : Double = 1400.0
+let CS_LAND_REDUCED_MS : Double = 600.0
+
+///| The emoji the Emoji page offers, each with the words a search finds it by.
+let CS_EMOJI : Array[(String, String)] = [
+  ("😀", "grinning smile happy"), ("😎", "cool sunglasses"), ("🤓", "nerd study"), ("🥳", "party celebrate"),
+  ("😍", "love heart eyes"), ("🤔", "thinking idea"), ("🚀", "rocket launch startup"), ("💼", "briefcase work job"),
+  ("🏠", "home house"), ("📚", "books study read"), ("🎓", "graduation school"), ("💡", "idea light bulb"),
+  ("🎨", "art palette design"), ("🎵", "music note song"), ("🎮", "game controller play"), ("📷", "camera photo"),
+  ("✈️", "plane travel trip"), ("🌍", "globe world earth"), ("🌱", "plant seedling growth"), ("🌸", "flower blossom"),
+  ("☕", "coffee cafe"), ("🍕", "pizza food"), ("💪", "muscle fitness gym"), ("⚽", "soccer sport ball"),
+  ("🛒", "cart shopping"), ("💰", "money bag finance"), ("📈", "chart growth stocks"), ("🧪", "lab test science"),
+  ("🔬", "microscope research"), ("🛠️", "tools build fix"), ("💻", "laptop computer code"), ("📝", "memo notes writing"),
+  ("📅", "calendar plan"), ("⭐", "star favorite"), ("🔥", "fire hot"), ("❤️", "heart love"), ("💬", "chat speech talk"),
+  ("📦", "package box ship"), ("🔒", "lock private secure"), ("🧠", "brain think learn"), ("🐶", "dog pet puppy"),
+  ("🐱", "cat pet kitten"), ("🌙", "moon night"), ("☀️", "sun day weather"), ("🎯", "target goal focus"),
+  ("🏖️", "beach vacation holiday"), ("🎉", "party popper tada"), ("👶", "baby family kids"),
+]
+
+///| The Space just made, while it lands: its id and Profile (where the window goes), its icon and color (0: accent).
+#derive(Eq)
+pub struct CreateSpaceLanding {
+  pub id : String
+  pub profile_id : String
+  pub icon : String
+  pub glow : Int64
+}
+
+///| Create a Space's own state (the name, open and in flight are the store's `new_space_*`).
+pub struct CreateSpaceState {
+  ///| The icon picked ("" none) and the Profile the Space goes to ("" the window's).
+  pub icon : signals::Signal[String]
+  pub profile : signals::Signal[String]
+  ///| The picker open (0 none, 1 Emoji, 2 Icon), the Profile menu open, and where either hangs in the view.
+  pub picker : signals::Signal[Int]
+  pub profiles_open : signals::Signal[Bool]
+  pub menu_at : signals::Signal[(Double, Double)]
+  pub emoji_query : ui::Field
+  ///| What went with createSpace, and how far above the view's middle the drawing was: what the landing starts from.
+  sent : signals::Ref[CreateSpaceLanding]
+  rise : signals::Ref[Double]
+  ///| Which landing its moments belong to: one called off (zan_create_space_abort) leaves its moments nothing to do.
+  gen : signals::Ref[Int]
+  pub landing : signals::Signal[Option[CreateSpaceLanding]]
+}
+
+pub fn CreateSpaceState::new() -> CreateSpaceState {
+  CreateSpaceState::{
+    icon: signals::signal(""),
+    profile: signals::signal(""),
+    picker: signals::signal(0),
+    profiles_open: signals::signal(false),
+    menu_at: signals::signal((0.0, 0.0)),
+    emoji_query: ui::Field::new(),
+    sent: signals::ref_new(CreateSpaceLanding::{ id: "", profile_id: "", icon: "", glow: 0L }),
+    rise: signals::ref_new(0.0),
+    gen: signals::ref_new(0),
+    landing: signals::signal(None),
+  }
+}
+
+///| The host made Space `id`: it lands with what was sent for it.
+pub fn CreateSpaceState::land(self : CreateSpaceState, id : String) -> Unit {
+  self.picker.set(0)
+  self.profiles_open.set(false)
+  self.landing.set(Some(CreateSpaceLanding::{ ..self.sent.v, id }))
+}
+
+///| Whether Create a Space holds the sidebar: open (never in a private window), or a Space landing.
+pub fn zan_create_space_on(store : SidebarStore) -> Bool {
+  store.new_space_open.get() && !store.is_off_the_record.get() || store.create_space.landing.get() is Some(_)
+}
+
+///| The theme the editor starts from: the one picked, else the one the next place in the list gives (zan_space_preset_at).
+pub fn zan_create_space_theme(store : SidebarStore) -> proto::SpaceTheme {
+  match shell_ui::space_theme_draft_of(store.snapshot.get().window_id) {
+    Some(d) if !d.theme.is_unset() => d.theme
+    _ => zan_space_preset_at(store.space_ids.get().length()).1
+  }
+}
+
+///| Leaves this window's draft (its frames paint its Space's own theme again) and the theme editor open on it.
+fn cs_drop_draft(store : SidebarStore) -> Unit {
+  let win = store.snapshot.untracked().window_id
+  if signals::untracked(fn() { shell_ui::space_theme_draft_of(win) }) is Some(_) {
+    shell_ui::space_theme_draft_put(win, None)
+    (store.invoke)("closeSpaceThemeDraft", "{}")
+  }
+}
+
+///| Calls a landing off at once (another Space or panel picked, the view gone): the window stays, the draft goes.
+pub fn zan_create_space_abort(store : SidebarStore) -> Unit {
+  let cs = store.create_space
+  if cs.landing.untracked() is None { return }
+  cs.gen.v += 1
+  cs.landing.set(None)
+  store.sidebar_new_space_field.set("")
+  cs_drop_draft(store)
+}
+
+pub fn zan_open_create_space(store : SidebarStore) -> Unit {
+  if store.is_off_the_record.untracked() || store.create_space.landing.untracked() is Some(_) { return }
+  let cs = store.create_space
+  let snap = store.snapshot.untracked()
+  // (a draft of this window over the Space it shows: what the theme editor's picks are kept in)
+  shell_ui::space_theme_draft_put(snap.window_id, Some(shell_ui::SpaceThemeDraft::{
+    window: snap.window_id, space_id: zan_effective_space_id(snap), theme: proto::space_theme_unset() }))
+  cs.icon.set("")
+  cs.profile.set(store.active_profile_id.untracked())
+  cs.picker.set(0)
+  cs.profiles_open.set(false)
+  store.new_space_epoch.v += 1
+  store.new_space_in_flight.v = false
+  store.sidebar_new_space_field.set("")
+  store.status_notice.set("")
+  store.library_open.set(false)
+  store.new_space_open.set(true)
+  store.sidebar_new_space_field.focus()
+}
+
+fn zan_close_new_space(store : SidebarStore) -> Unit {
+  store.new_space_open.set(false); store.new_space_in_flight.v = false; store.new_space_epoch.v += 1
+  store.sidebar_new_space_field.set(""); store.status_notice.set("")
+  store.create_space.picker.set(0)
+  store.create_space.profiles_open.set(false)
+  cs_drop_draft(store)
+}
+
+///| Escape in Create a Space: a picker closes first, then the view (an IME's preedit is the field's own). True when taken.
+pub fn zan_create_space_escape(store : SidebarStore) -> Bool {
+  let cs = store.create_space
+  if cs.landing.untracked() is Some(_) { return true }
+  if !store.new_space_open.untracked() { return false }
+  let f = store.sidebar_new_space_field
+  if f.composing() || cs.emoji_query.composing() {
+    cs_end_preedit(if f.composing() { f } else { cs.emoji_query })
+  } else if cs.picker.untracked() != 0 || cs.profiles_open.untracked() {
+    cs.picker.set(0)
+    cs.profiles_open.set(false)
+    f.focus()
+  } else {
+    zan_close_new_space(store)
+  }
+  true
+}
+
+fn cs_end_preedit(f : ui::Field) -> Unit {
+  let c = f.caret()
+  f.set(f.text())
+  f.set_selection(c, c)
+}
+
+fn zan_submit_new_space(store : SidebarStore, raw : String) -> Unit {
+  let cs = store.create_space
+  if store.is_off_the_record.untracked() || store.new_space_in_flight.v || cs.landing.untracked() is Some(_) { return }
+  let trimmed = raw.trim()
+  if trimmed == "" { store.status_notice.set("Enter a space name"); store.sidebar_new_space_field.focus(); return }
+  store.new_space_in_flight.v = true
+  store.status_notice.set("")
+  let theme = match shell_ui::space_theme_draft_of(store.snapshot.untracked().window_id) {
+    Some(d) if !d.theme.is_unset() => Some(d.theme)
+    _ => None
+  }
+  let pid = cs.profile.untracked()
+  let glow = match theme {
+    Some(t) if t.points.length() > 0 => t.points[0].rgba
+    _ => 0L
+  }
+  cs.sent.v = CreateSpaceLanding::{ id: "", profile_id: if pid != "" { pid } else { store.active_profile_id.untracked() }, icon: cs.icon.untracked(), glow }
+  (store.invoke)("createSpace", json_obj_create_space(trimmed, pid, cs.icon.untracked(), theme))
+}
+
+fn cs_profile_name(store : SidebarStore, raw : String) -> String {
+  let pid = if raw != "" { raw } else if store.active_profile_id.get() != "" { store.active_profile_id.get() } else { "Default" }
+  for id in store.profile_ids.get() {
+    let pr = store.profile_signal(id).get()
+    if pr.id == pid && pr.name != "" { return pr.name }
+  }
+  pid
+}
+
+///| The drawing over the title: three tab cards fanned out, the front one's band in the color picked so far.
+fn cs_art(parent : view::View, accent : () -> Int64) -> view::View {
+  parent.box(fn(art : view::View) -> Unit {
+    let _ = art.width(80.0).height(48.0).rigid().hides(true).points(false)
+    for c in [(8.0, -0.17, false), (40.0, 0.17, false), (24.0, 0.0, true)] {
+      let (x, turn, front) = c
+      let _ = art.box(fn(c : view::View) -> Unit {
+        let _ = c.over_at((Some(x), Some(if front { 2.0 } else { 6.0 }), None, None)).width(32.0).height(40.0).radius(6.0)
+        .turn(turn).clips(true).gap(4.0).ground(fn() { lg::surface_in(c).card })
+        .edge(fn() { (lg::hairline_w, lg::surface_in(c).separator) })
+        .shadow(fn() { shell_ui::shell_row_lift(lg::is_dark_in(c)) }).shadow_outside(true)
+        for w in [0.0, 20.0, 16.0, 12.0] {
+          let _ = c.box(fn(ln : view::View) -> Unit {
+            // (its band, the front card's in the color picked; then three lines)
+            let _ = ln.width(if w > 0.0 { Some(w) } else { None }).height(if w > 0.0 { 2.0 } else { 8.0 }).rigid()
+            .margin((if w > 0.0 { 6.0 } else { 0.0 }, 0.0, 0.0, 0.0)).radius(if w > 0.0 { 1.0 } else { 0.0 })
+            .ground(fn() { if w == 0.0 && front { accent() } else { lg::alpha(lg::surface_in(ln).ink_tertiary, if w > 0.0 { 0.45 } else { 0.35 }) } })
+          })
+        }
+      })
+    }
+  })
+}
+
+///| A row of the form: 32pt, the ladder's least corner (12pt), the frame's wash (`strong`: the name's whiter field).
+fn cs_row_look(r : view::View, strong~ : Bool = false) -> Unit {
+  let _ = r.row(true).rigid().lines_up(Some(view::Along::Middle)).height(CS_FIELD_H).padding((4.0, 0.0, 8.0, 0.0))
+  .gap(8.0).radius(12.0)
+  .ground(fn() {
+    let d = lg::is_dark_in(r)
+    if strong { shell_ui::shell_wash_strong(d) } else { shell_ui::shell_wash(d) }
+  })
+}
+
+///| A small button of the form: `look` builds its face; the hover wash over it, its focus ring as round as it (`ring`).
+fn cs_button(parent : view::View, label : () -> String, act : (view::View) -> Unit, look : (view::View, () -> Double) -> Unit, ring~ : Double = 12.0) -> view::View {
+  headless::button(parent, label, act, fn(b : view::View, btn : headless::Button) -> Unit {
+    let hover_t = shell_ui::shell_fade(b, fn() { btn.hovered() || btn.pressed() })
+    shell_ui::shell_focus_ring(b, fn() { btn.focus_shown() }, ring)
+    shell_ui::shell_press(b, fn() { btn.pressed() })
+    look(b, hover_t)
+  })
+}
+
+///| Opens a menu of the view (`open`) hung below `from`, `x` along it.
+fn cs_hang(layer : view::View, from : view::View, cs : CreateSpaceState, open : () -> Unit) -> Unit {
+  let (lx, ly, _, _) = layer.placed_window_now()
+  let (bx, by, _, bh) = from.placed_window_now()
+  cs.menu_at.set((bx - lx, by - ly + bh + 6.0))
+  open()
+}
+
+///| The width a menu of the view has in a view `lw` wide: `want`, or what is left with 4pt either side.
+fn cs_room(layer : view::View, want : Double) -> Double {
+  let lw = match layer.laid_size_told() { Some((w, _)) => w; None => want + 8.0 }
+  want.min(lw - 8.0)
+}
+
+///| A menu's card at `menu_at`, `w` wide, inside the view: a modal layer (Tab and the keys stay in it) over a scrim that
+///| closes it, coming and going as every menu of the shell does (`shell_menu_show` / `shell_menu_reveal`).
+fn cs_menu_card(layer : view::View, cs : CreateSpaceState, on : () -> Bool, close : () -> Unit, w : () -> Double, body : (view::View) -> Unit) -> Unit {
+  shell_ui::shell_menu_show(layer, on, fn(m : view::View) -> Unit {
+    // (the modal layer takes the keys: Escape closes it, or ends the search's preedit where one reaches it)
+    let _ = m.over(true).modal(true).on_key(fn(k : view::Key) -> Bool {
+      if k.mods != 0 || k.code != ui::key_escape { return false }
+      if cs.emoji_query.composing() { cs_end_preedit(cs.emoji_query) } else { view::transition(close) }
+      true
+    })
+  }, fn(m : view::View) -> Unit {
+    let _ = m.box(fn(scrim : view::View) -> Unit {
+      let _ = scrim.over(true).on_press(fn() { view::transition(close) }).hides(true)
+      .says(Some(view::said(view::Role::Button, label="Dismiss")))
+    })
+    let _ = m.box(fn(card : view::View) -> Unit {
+      let place = fn() {
+        let (x, y) = cs.menu_at.get()
+        let lw = match layer.laid_size_told() { Some((v, _)) => v; None => x + w() + 4.0 }
+        (x.min(lw - 4.0 - w()).max(4.0), y)
+      }
+      let _ = card.over_at(fn() { let (x, y) = place(); (Some(x), Some(y), None, None) }).width(fn() { Some(w()) }).rigid()
+      .padding((8.0, 8.0, 8.0, 8.0)).radius(12.0)
+      .ground(fn() { sidebar_menu_ground_for(lg::is_dark_in(card)) })
+      .cursor(Some(view::Cursor::Arrow))
+      let (lx, ly, _, _) = layer.placed_window_now()
+      let _ = shell_ui::shell_float_rim(card, fn() { let (x, y) = place(); (lx + x, ly + y) })
+      let inner = card.box(fn(b : view::View) -> Unit {
+        let _ = b.gap(6.0)
+        body(b)
+      })
+      shell_ui::shell_menu_reveal(card, fn() { (0.0, 0.0) }, body=inner)
+    })
+  })
+}
+
+///| The Emoji / Icon picker under the icon button.
+fn cs_picker(layer : view::View, store : SidebarStore) -> Unit {
+  let cs = store.create_space
+  let close = fn() { cs.picker.set(0); store.sidebar_new_space_field.focus() }
+  let pick = fn(icon : String) { cs.icon.set(icon); close() }
+  // (six cells a row, fewer in a narrow sidebar: the card as wide as its whole cells and its 8pt sides)
+  let w = fn() { 16.0 + CS_CELL * ((cs_room(layer, CS_PANEL_W) - 16.0) / CS_CELL).floor().max(4.0) }
+  cs_menu_card(layer, cs, fn() { cs.picker.get() != 0 }, close, w, fn(card : view::View) -> Unit {
+    let _ = card.says(Some(view::said(view::Role::Dialog, label="Space Icon")))
+    let _ = card.box(fn(tabs : view::View) -> Unit {
+      let _ = tabs.row(true).rigid().gap(4.0)
+      for page in [(1, "Emoji"), (2, "Icon")] {
+        let _ = cs_button(tabs, fn() { page.1 }, fn(_v) { cs.picker.set(page.0) }, fn(b, hover_t) {
+          let on = fn() { cs.picker.get() == page.0 }
+          let _ = b.height(24.0).padding((10.0, 0.0, 10.0, 0.0)).radius(12.0).center().rigid()
+          .ground(fn() {
+            if on() { lg::surface_in(b).accent } else { lg::alpha(shell_ui::shell_wash_hover(lg::is_dark_in(b)), hover_t()) }
+          })
+          let _ = <ui::Text in={b} size={12.0} weight={600} lines={1} color_by=>{
+            if on() { 0xFFFFFFFFL } else { lg::surface_in(b).ink_secondary }
+          } text={page.1} />
+        })
+      }
+    })
+    let cell = fn(grid : view::View, label : String, icon : String) -> Unit {
+      let _ = cs_button(grid, fn() { label }, fn(_v) { pick(icon) }, fn(b, hover_t) {
+        let _ = b.width(CS_CELL).height(CS_CELL).radius(12.0).center().rigid()
+        .ground(fn() {
+          let d = lg::is_dark_in(b)
+          if cs.icon.get() == icon { shell_ui::shell_wash_strong(d) } else { lg::alpha(shell_ui::shell_wash_hover(d), hover_t()) }
+        })
+        shell_ui::shell_space_icon_mark(b, fn() { icon }, size=18.0, color_by=fn() { lg::surface_in(b).ink })
+      })
+    }
+    card.show(fn() { cs.picker.get() == 1 }, at_once=true, fn(page : view::View) -> Unit {
+      let _ = page.gap(4.0)
+      let _ = page.box(fn(fw : view::View) -> Unit {
+        cs_row_look(fw, strong=true)
+        // (8pt round inside the card's 12pt, 8pt in, as its cells line up under it)
+        let _ = fw.height(28.0).padding((8.0, 0.0, 8.0, 0.0)).radius(8.0)
+        let _ = shell_ui::shell_icon(fw, shell_ui::ICON_SEARCH, size=14.0, color_by=fn() { lg::surface_in(fw).ink_secondary })
+        let _ = ui::field(fw, cs.emoji_query, placeholder="Search", font_size=12.0, max_lines=1, label="Search Emoji",
+          colors_by=fn() { let s = lg::surface_in(fw); (s.ink, s.ink_secondary, s.accent) })
+        cs.emoji_query.set("")
+        cs.emoji_query.focus()
+      })
+      let found = fn() -> Array[(String, String)] {
+        let q = ov_ascii_lower(cs.emoji_query.text().trim())
+        let out : Array[(String, String)] = []
+        for e in CS_EMOJI {
+          if q == "" || e.1.contains(q) { out.push(e) }
+        }
+        out
+      }
+      let _ = page.box(fn(list : view::View) -> Unit {
+        let _ = list.height(CS_CELL * 5.0).clips(true).rigid()
+        let _ = shell_ui::shell_scroll_box(list, fn(grid : view::View) -> Unit {
+          let _ = grid.row(true).wraps(Some(0.0))
+          grid.each(found, fn(e) { e.0 }, fn(slot : view::View, e : signals::Signal[(String, String)]) -> Unit {
+            let (emoji, words) = e.untracked()
+            cell(slot, words.split(" ")[0], emoji)
+          }, at_once=true)
+        })
+      })
+    })
+    card.show(fn() { cs.picker.get() == 2 }, at_once=true, fn(grid : view::View) -> Unit {
+      let _ = grid.row(true).wraps(Some(0.0))
+      for name in shell_ui::SHELL_SPACE_ICONS {
+        cell(grid, name, "icon:" + name)
+      }
+    })
+  })
+}
+
+///| The Profile menu: every Profile as a row of the shell's menus (arrows move along them), the one picked checked.
+fn cs_profile_menu(layer : view::View, store : SidebarStore) -> Unit {
+  let cs = store.create_space
+  let close = fn() { cs.profiles_open.set(false); store.sidebar_new_space_field.focus() }
+  cs_menu_card(layer, cs, fn() { cs.profiles_open.get() }, close, fn() { cs_room(layer, 180.0) }, fn(card : view::View) -> Unit {
+    let _ = card.gap(1.0).says(Some(view::said(view::Role::Menu, label="Profiles")))
+    let arrows = sidebar_button_menu(card)
+    for pid in store.profile_ids.untracked() {
+      sidebar_ctx_row(card, fn() { cs_profile_name(store, pid) }, fn() {
+        if cs.profile.get() == pid { shell_ui::ICON_CHECK } else { shell_ui::ICON_USER }
+      }, fn() { cs.profile.set(pid); close() })
+    }
+    signals::untracked(fn() { arrows.focus_first(visible=false) }) |> ignore
+  })
+}
+
+///| The card that lands: the Space's icon on a raised square, flying from the drawing to the middle and glowing once.
+fn cs_landing(layer : view::View, store : SidebarStore, p : () -> Double) -> Unit {
+  let cs = store.create_space
+  let seg = fn(a : Double, b : Double) -> Double { ((p() - a) / (b - a)).max(0.0).min(1.0) }
+  let ease = shell_ui::shell_ease_out()
+  layer.show(fn() { cs.landing.get() is Some(_) }, at_once=true, fn(stage : view::View) -> Unit {
+    let _ = stage.over(true).center().points(false).hides(true)
+    let l = cs.landing.untracked().unwrap_or(cs.sent.v)
+    let _ = stage.box(fn(card : view::View) -> Unit {
+      let fly = fn() { if ui::reduced_motion() { 1.0 } else { ease(seg(0.12, 0.5)) } }
+      let glow = fn() { (seg(0.45, 0.8) * 3.141592653589793).sin() }
+      let _ = card.width(CS_CARD).height(CS_CARD).radius(12.0).center().rigid()
+      .ground(fn() { if lg::is_dark_in(card) { 0x3A3A3CFFL } else { 0xFFFFFFFFL } })
+      // (in once the form is gone, never words over words)
+      .alpha(fn() { seg(0.15, 0.27) * (1.0 - seg(0.84, 1.0)) })
+      .offset(fn() { (0.0, cs.rise.v * (1.0 - fly())) })
+      .scale(fn() { 0.6 + 0.4 * fly() - 0.04 * seg(0.84, 1.0) })
+      .shadow(fn() {
+        let (b, y, c) = shell_ui::shell_row_lift(lg::is_dark_in(card))
+        let g = glow()
+        // (the Space's own color, or the accent where it took no theme)
+        let glow_c = if l.glow != 0L { l.glow } else { lg::surface_in(card).accent }
+        if g <= 0.0 { (b, y, c) } else { (b + 22.0 * g, 0.0, lg::alpha(glow_c, 0.75 * g)) }
+      }).shadow_outside(true)
+      if l.icon == "" {
+        let _ = shell_ui::shell_icon(card, shell_ui::ICON_LAYERS, size=24.0, color_by=fn() { lg::surface_in(card).ink })
+      } else {
+        shell_ui::shell_space_icon_mark(card, fn() { l.icon }, size=24.0, color_by=fn() { lg::surface_in(card).ink })
+      }
+    })
+  })
+}
+
+///| Create a Space, built into the sidebar's takeover `layer`.
+pub fn build_create_space(layer : view::View, store : SidebarStore) -> Unit {
+  let cs = store.create_space
+  let field = store.sidebar_new_space_field
+  let sid = fn() { zan_effective_space_id(store.snapshot.get()) }
+  let accent = fn() -> Int64 {
+    match shell_ui::space_theme_draft_on(sid()) {
+      Some(t) if t.points.length() > 0 => t.points[0].rgba
+      _ => lg::surface_in(layer).accent
+    }
+  }
+  // The landing's clock, 0 -> 1 over CS_LAND_MS: the window moves to the Space halfway, the view goes at the end.
+  let way = motion::NodeWay::new(0.0)
+  let p = fn() { way.shown(layer) }
+  layer.reacts(fn() { cs.landing.get() }, fn(l : Option[CreateSpaceLanding]) -> Unit {
+    guard l is Some(sp) else { return }
+    way.put(0.0)
+    let ms = if ui::reduced_motion() { CS_LAND_REDUCED_MS } else { CS_LAND_MS }
+    way.go(layer, 1.0, motion::tween_to(duration=ms, ease=fn(t) { t }))
+    let at = layer.cause_at()
+    let g = cs.gen.v
+    let _ = layer.at_moment(at + ms * 0.5, fn() {
+      if cs.gen.v == g { (store.invoke)("showProfileInWindow", json_obj_space_switch(sp.profile_id, sp.id)) }
+    })
+    let _ = layer.at_moment(at + ms, fn() {
+      if cs.gen.v == g {
+        cs.gen.v += 1
+        cs.landing.set(None)
+        store.sidebar_new_space_field.set("")
+        cs_drop_draft(store)
+      }
+    })
+  }, at_start=true)
+  // (another Space or Profile shown while the form is up: it is left; the view gone mid-landing: the landing is off; the
+  // form stays gone as the view goes after a landing, whole as it opens again)
+  layer.reacts(sid, fn(_s : String) -> Unit {
+    if cs.landing.untracked() is None && store.new_space_open.untracked() { zan_close_new_space(store) }
+  }, at_start=false)
+  layer.owns(fn() { zan_create_space_abort(store) }) |> ignore
+  layer.reacts(fn() { store.new_space_open.get() }, fn(open) { if open { way.put(0.0) } }, at_start=false)
+  let _ = layer.padding((4.0, 0.0, 4.0, 6.0)).says(Some(view::said(view::Role::Region, label="Create a Space")))
+  let _ = layer.box(fn(form : view::View) -> Unit {
+    let _ = form.fill().gap(8.0).alpha(fn() { 1.0 - (p() / 0.15).min(1.0) })
+    .presses(fn() { cs.landing.get() is None })
+    let _ = form.box(fn(head : view::View) -> Unit {
+      let _ = head.rigid().lines_up(Some(view::Along::Middle)).gap(8.0).padding((8.0, 12.0, 8.0, 8.0))
+      let art = cs_art(head, accent)
+      let _ = <ui::Text in={head} size={15.0} weight={600} center color_by=>{lg::surface_in(head).ink} text="Create a Space" />
+      let _ = head.box(fn(desc : view::View) -> Unit {
+        let _ = desc.max_width(Some(180.0)).rigid()
+        let _ = <ui::Text in={desc} size={12.0} wrap center color_by=>{shell_ui::shell_frame_ink_secondary(lg::is_dark_in(desc))}
+          text="Separate your tabs for life, work, projects, and more." />
+      })
+      // (where the landing card sets out from: the drawing, above the view's middle)
+      layer.reacts(fn() { cs.landing.get() is Some(_) }, fn(on : Bool) -> Unit {
+        if on {
+          let (_, ly, _, lh) = layer.placed_window_now()
+          let (_, ay, _, ah) = art.placed_window_now()
+          cs.rise.v = ay + ah / 2.0 - (ly + lh / 2.0)
+        }
+      }, at_start=false)
+    })
+    let _ = form.box(fn(row : view::View) -> Unit {
+      cs_row_look(row, strong=true)
+      let _ = cs_button(row, fn() { "Space Icon" }, fn(_v) {
+        cs_hang(layer, row, cs, fn() { cs.profiles_open.set(false); cs.picker.set(if cs.picker.get() == 0 { 1 } else { 0 }) })
+      }, fn(b, hover_t) {
+        // (a circle 4pt in from the row's 12pt corner: it follows it)
+        let _ = b.width(24.0).height(24.0).radius(12.0).center().rigid()
+        .ground(fn() { lg::alpha(shell_ui::shell_wash_hover(lg::is_dark_in(b)), hover_t()) })
+        b.pick(fn() { cs.icon.get() == "" }, fn(face : view::View, none : Bool) -> Unit {
+          if none {
+            let _ = face.width(16.0).height(16.0).radius(8.0).center()
+            .edge(fn() { (1.0, shell_ui::shell_frame_ink_tertiary(lg::is_dark_in(face))) })
+            let _ = shell_ui::shell_icon(face, shell_ui::ICON_PLUS, size=10.0, color_by=fn() {
+              shell_ui::shell_frame_ink_secondary(lg::is_dark_in(face))
+            })
+          } else {
+            shell_ui::shell_space_icon_mark(face, fn() { cs.icon.get() }, size=16.0, color_by=fn() { lg::surface_in(face).ink })
+          }
+        }, at_once=true)
+      })
+      let _ = row.box(fn(fw : view::View) -> Unit {
+        let _ = fw.grow(1.0).basis(Some(0.0)).min_width(Some(0.0))
+        let _ = ui::field(fw, field, placeholder="Space name…", font_size=13.0, max_lines=1, enter_sends=true, label="Space Name",
+          colors_by=fn() { let s = lg::surface_in(fw); (s.ink, shell_ui::shell_frame_ink_secondary(lg::is_dark_in(fw)), s.accent) },
+          submitted=fn(v : String) -> Unit { zan_submit_new_space(store, v) })
+      })
+    })
+    let _ = form.box(fn(row : view::View) -> Unit {
+      cs_row_look(row)
+      let _ = row.padding((8.0, 0.0, 4.0, 0.0))
+      let ink2 = fn() { shell_ui::shell_frame_ink_secondary(lg::is_dark_in(row)) }
+      let _ = shell_ui::shell_icon(row, shell_ui::ICON_USER, size=14.0, color_by=ink2)
+      let _ = <ui::Text in={row} size={13.0} weight={500} lines={1} color_by=>{shell_ui::shell_frame_ink(lg::is_dark_in(row))} text="Profile" />
+      let _ = row.box(fn(sp : view::View) -> Unit { let _ = sp.grow(1.0).basis(Some(0.0)) })
+      let _ = cs_button(row, fn() { "Profile: " + cs_profile_name(store, cs.profile.get()) }, fn(v) {
+        cs_hang(layer, v, cs, fn() { cs.picker.set(0); cs.profiles_open.set(!cs.profiles_open.get()) })
+      }, fn(b, hover_t) {
+        let _ = b.row(true).lines_up(Some(view::Along::Middle)).height(24.0).padding((10.0, 0.0, 8.0, 0.0)).gap(4.0).radius(12.0)
+        .shrink(1.0).min_width(Some(0.0))
+        .ground(fn() { let d = lg::is_dark_in(b); lg::over(shell_ui::shell_wash(d), lg::alpha(shell_ui::shell_wash_hover(d), hover_t())) })
+        let _ = b.box(fn(tw : view::View) -> Unit {
+          let _ = tw.shrink(1.0).min_width(Some(0.0)).clips(true).max_width(Some(110.0))
+          let _ = <ui::Text in={tw} size={12.0} weight={500} lines={1} color_by=>{shell_ui::shell_frame_ink(lg::is_dark_in(tw))}
+            text_by=>{cs_profile_name(store, cs.profile.get())} />.allow_ellipsis(true)
+        })
+        let _ = shell_ui::shell_icon(b, shell_ui::ICON_CHEVRON_DOWN, size=12.0, color_by=ink2)
+      })
+    })
+    // Choose a Theme: the theme editor on the draft, beside the sidebar; the swatch shows the theme picked.
+    let _ = cs_button(form, fn() { "Choose a Theme" }, fn(_v) {
+      cs.picker.set(0)
+      cs.profiles_open.set(false)
+      (store.invoke)("openCommandOverlay", json_obj_overlay("spaceThemeDraft", "all"))
+    }, fn(b, hover_t) {
+      cs_row_look(b)
+      let _ = b.padding((8.0, 0.0, 8.0, 0.0))
+      let _ = b.ground(fn() { let d = lg::is_dark_in(b); lg::over(shell_ui::shell_wash(d), lg::alpha(shell_ui::shell_wash_hover(d), hover_t())) })
+      let _ = shell_ui::shell_icon(b, "pen", size=14.0, color_by=fn() { shell_ui::shell_frame_ink_secondary(lg::is_dark_in(b)) })
+      let _ = b.box(fn(tw : view::View) -> Unit {
+        let _ = tw.grow(1.0).basis(Some(0.0)).min_width(Some(0.0)).clips(true)
+        let _ = <ui::Text in={tw} size={13.0} weight={500} lines={1} color_by=>{shell_ui::shell_frame_ink(lg::is_dark_in(tw))} text="Choose a Theme" />
+      })
+      b.show(fn() { shell_ui::space_theme_draft_on(sid()) is Some(_) }, at_once=true, fn(sw : view::View) -> Unit {
+        let _ = sw.width(12.0).height(12.0).radius(6.0).rigid().ground(accent)
+        .edge(fn() { (lg::hairline_w, lg::alpha(0xFFFFFFFFL, 0.8)) })
+      })
+    })
+    let _ = form.box(fn(room : view::View) -> Unit { let _ = room.grow(1.0).min_height(Some(0.0)) })
+    form.show(fn() { store.status_notice.get() != "" }, at_once=true, fn(note : view::View) -> Unit {
+      let _ = note.rigid().says(Some(view::said(view::Role::Status, label="Create a Space")))
+      let _ = <ui::Text in={note} size={12.0} wrap center color_by=>{shell_ui::shell_frame_ink_secondary(lg::is_dark_in(note))}
+        text_by=>{store.status_notice.get()} />
+    })
+    // Create Space (the accent once a name is typed, pale till then) and Cancel.
+    let empty = fn() { field.text().trim() == "" }
+    let _ = headless::button(form, fn() { "Create Space" }, fn(_v) { zan_submit_new_space(store, field.text()) }, disabled=empty,
+      fn(b : view::View, btn : headless::Button) -> Unit {
+        let hover_t = shell_ui::shell_fade(b, fn() { (btn.hovered() || btn.pressed()) && !empty() })
+        let _ = b.height(CS_FIELD_H).rigid().radius(8.0).center()
+        .ground(fn() {
+          // (Dark's brighter accent deepened, so the white label keeps 4.5:1)
+          let a = shell_ui::shell_mix(lg::surface_in(b).accent, 0x000000FFL, if lg::is_dark_in(b) { 0.22 } else { 0.0 })
+          if empty() { lg::alpha(a, 0.3) } else { shell_ui::shell_mix(a, 0x000000FFL, 0.1 * hover_t()) }
+        })
+        shell_ui::shell_focus_ring(b, fn() { btn.focus_shown() }, 8.0)
+        shell_ui::shell_press(b, fn() { btn.pressed() && !empty() })
+        let _ = <ui::Text in={b} size={13.0} weight={600} lines={1} color_by=>{
+          if empty() { lg::alpha(0xFFFFFFFFL, if lg::is_dark_in(b) { 0.45 } else { 0.85 }) } else { 0xFFFFFFFFL }
+        } text="Create Space" />
+      })
+    let _ = cs_button(form, fn() { "Cancel" }, fn(_v) { view::transition(fn() { zan_close_new_space(store) }, within=layer) }, ring=8.0, fn(b, hover_t) {
+      let _ = b.height(28.0).rigid().radius(8.0).center()
+      .ground(fn() { lg::alpha(shell_ui::shell_wash_hover(lg::is_dark_in(b)), hover_t()) })
+      let _ = <ui::Text in={b} size={12.0} weight={500} color_by=>{shell_ui::shell_frame_ink_secondary(lg::is_dark_in(b))} text="Cancel" />
+    })
+  })
+  cs_picker(layer, store)
+  cs_profile_menu(layer, store)
+  cs_landing(layer, store, p)
+  if !signals::untracked(fn() { cs.landing.get() is Some(_) }) { field.focus() }
+}

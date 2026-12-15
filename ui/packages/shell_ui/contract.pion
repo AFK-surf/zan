@@ -361,11 +361,14 @@ pub struct ShellSpaceItem {
   pub accent_rgba : Int64
   ///| The Space's theme; unset draws one point of `accent_rgba` (`shell_space_theme`).
   pub theme : proto::SpaceTheme
+  ///| The Space's icon beside its name: "icon:<name>" (one of `SHELL_SPACE_ICONS`) or an emoji; "" for none.
+  pub icon : String
 }
 
 pub impl Eq for ShellSpaceItem {
   fn equal(self : ShellSpaceItem, other : ShellSpaceItem) -> Bool {
-    self.id == other.id && self.name == other.name && self.accent_rgba == other.accent_rgba && self.theme.same(other.theme)
+    self.id == other.id && self.name == other.name && self.accent_rgba == other.accent_rgba && self.theme.same(other.theme) &&
+    self.icon == other.icon
   }
 }
 

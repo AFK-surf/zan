@@ -30,7 +30,8 @@ lifecycle and covering ALL Astra PR #59/#61 probes:
   8. Store DeleteProfile failure re-arms OrphanReconcileNeeded();
      MaybeReconcileOrphanedProfiles retains IsOmitted() & picks visible fallback
   9. createSpace rejects explicit invalid profileId="../bad" (Astra P2 #1),
-     plus deleting, in-flight, omitted, and unregistered owners
+     plus deleting, in-flight, omitted, and unregistered owners; keeps a checked
+     icon and theme (replying the new Space's id) and refuses bad ones
  10. Archive write failure & restoreArchivedTab rollback:
      - During cancellable beforeunload (kProfileDeletionProcess=1, NOT committed):
        failed archive write STILL reopens tab X and restore rollback STILL
@@ -45,7 +46,7 @@ lifecycle and covering ALL Astra PR #59/#61 probes:
 
 import sys
 
-from cpp_host_harness import ZAN_DIR, compile_and_run, extract_slice as take
+from cpp_host_harness import ZAN_DIR, compile_and_run, extract_braced, extract_slice as take
 
 GROUP_SRC = (ZAN_DIR / "zan_window_group.cc").read_text(encoding="utf-8")
 SIDEBAR_SRC = (ZAN_DIR / "zan_invar_sidebar.cc").read_text(encoding="utf-8")
@@ -54,6 +55,7 @@ SIDEBAR_SRC = (ZAN_DIR / "zan_invar_sidebar.cc").read_text(encoding="utf-8")
 HARNESS_CODE = (
     r"""
 #include "chrome/browser/ui/zan/zan_profile_gate.h"
+#include "chrome/browser/ui/zan/zan_space_theme_policy.h"
 
 #include <cstdint>
 #include <cstdlib>
@@ -217,6 +219,17 @@ struct DictValue : std::map<string, Value> {
   const ListValue* FindList(const string& k) const {
     auto it = find(k);
     return it == end() ? nullptr : it->second.GetIfList();
+  }
+  const DictValue* FindDict(const string& k) const {
+    auto it = find(k);
+    return it == end() ? nullptr : it->second.GetIfDict();
+  }
+  std::optional<double> FindDouble(const string& k) const {
+    auto it = find(k);
+    if (it == end()) return std::nullopt;
+    if (it->second.kind == Value::Kind::kDouble) return it->second.d;
+    if (it->second.kind == Value::Kind::kInt) return static_cast<double>(it->second.i);
+    return std::nullopt;
   }
   DictValue Clone() const { return *this; }
 };
@@ -579,6 +592,7 @@ struct ZanSharedStore {
   std::vector<ReconcileCall> reconcile_calls;
   std::vector<string> write_profile_pids;
   std::vector<string> write_global_spaces;
+  base::DictValue last_global_patch;
   bool next_delete_ok = true;
   bool next_write_profile_ok = true;
   bool next_reconcile_ok = true;
@@ -619,8 +633,9 @@ struct ZanSharedStore {
        base::DictValue());
   }
   template <class Cb>
-  void WriteGlobal(base::DictValue, uintptr_t, Cb cb) {
+  void WriteGlobal(base::DictValue patch, uintptr_t, Cb cb) {
     write_global_spaces.push_back("space");
+    last_global_patch = std::move(patch);
     cb(true, 1, "", base::DictValue());
   }
 };
@@ -770,6 +785,8 @@ namespace {
 """
     + take(SIDEBAR_SRC, "ProfileAttributesEntry* FindProfileEntryById(", "std::string EffectiveSpaceProfileId(")
     + take(SIDEBAR_SRC, "base::DictValue MakeCollectionUpsertPatch(", "base::DictValue MakeCollectionRemovePatch(")
+    + extract_braced(SIDEBAR_SRC, "std::string ReadSpaceThemeFields(")
+    + "\n"
     + take(SIDEBAR_SRC, "bool IsBlankOrInternalNewTab(", "// Deterministic FNV-1a")
     + take(SIDEBAR_SRC, "void OnDeleteProfileSurvivorLoaded(", "}  // namespace")
     + r"""
@@ -864,11 +881,6 @@ struct SidebarHarness : public ProfileManagerObserver,
     int32_t reply_surface_id = 1;
     uint64_t req_id = 1;
     auto* store = ZanSharedStore::GetInstance();
-    auto send_write_reply = [this, reply_surface_id, req_id](
-                                bool ok, uint64_t, string err, base::DictValue) {
-      Reply(reply_surface_id, req_id, ok,
-            ok ? base::Value(true) : base::Value(std::move(err)));
-    };
     const string method = "createSpace";
 """
     + take(
@@ -1315,6 +1327,55 @@ int main() {
   sb_a.InvokeCreateSpace(cs_omitted_pid);
   Expect(sb_a.last_reply_ok && store->write_global_spaces.size() == 1,
          "9e: createSpace with omitted profileId defaults to active visible profile");
+  // 9f-9h. Create a Space's optional icon and theme: kept as checked (the theme as updateSpaceTheme keeps one, with
+  //        its accent), the reply the new Space's id; a bad icon or theme is refused before anything is written.
+  auto with_theme = [](const char* color) {
+    base::DictValue theme;
+    base::ListValue points;
+    base::DictValue pt;
+    pt.Set("x", 0.25);
+    pt.Set("y", 0.5);
+    pt.Set("color", color);
+    points.Append(std::move(pt));
+    theme.Set("points", std::move(points));
+    theme.Set("mode", "auto");
+    theme.Set("grain", 0.2);
+    theme.Set("intensity", 1);
+    return theme;
+  };
+  base::DictValue cs_full;
+  cs_full.Set("name", "Garden");
+  cs_full.Set("icon", "icon:heart");
+  cs_full.Set("theme", with_theme("#aabbcc"));
+  sb_a.InvokeCreateSpace(cs_full);
+  const base::ListValue* ups = nullptr;
+  if (const base::DictValue* ops = store->last_global_patch.FindDict("__ops")) {
+    if (const base::DictValue* spaces = ops->FindDict("spaces")) {
+      ups = spaces->FindList("upsert");
+    }
+  }
+  const base::DictValue* made = ups && ups->size() == 1 ? ups->items[0].GetIfDict() : nullptr;
+  const base::DictValue* kept_theme = made ? made->FindDict("theme") : nullptr;
+  Expect(sb_a.last_reply_ok && made && made->FindString("icon") && *made->FindString("icon") == "icon:heart" &&
+             made->FindString("accentColor") && *made->FindString("accentColor") == "#AABBCC" && kept_theme &&
+             kept_theme->FindList("points") && kept_theme->FindList("points")->size() == 1 &&
+             made->FindString("id") && sb_a.last_reply_err == *made->FindString("id"),
+         "9f: createSpace keeps a checked icon and theme and replies the new Space's id");
+  const size_t writes_9 = store->write_global_spaces.size();
+  base::DictValue cs_bad_icon;
+  cs_bad_icon.Set("name", "Garden");
+  cs_bad_icon.Set("icon", "abc");
+  sb_a.InvokeCreateSpace(cs_bad_icon);
+  Expect(!sb_a.last_reply_ok && sb_a.last_reply_err == "invalid_space_icon" &&
+             store->write_global_spaces.size() == writes_9,
+         "9g: createSpace refuses an icon that is no glyph name or emoji");
+  base::DictValue cs_bad_theme;
+  cs_bad_theme.Set("name", "Garden");
+  cs_bad_theme.Set("theme", with_theme("red"));
+  sb_a.InvokeCreateSpace(cs_bad_theme);
+  Expect(!sb_a.last_reply_ok && sb_a.last_reply_err == "invalid_theme_color" &&
+             store->write_global_spaces.size() == writes_9,
+         "9h: createSpace refuses a theme updateSpaceTheme would refuse");
 
   // =========================================================================
   // 10. Astra P1 #2 probe: failed archive write & restore rollback during

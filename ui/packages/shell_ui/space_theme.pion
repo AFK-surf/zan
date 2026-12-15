@@ -81,9 +81,51 @@ fn st_draft_same(a : Option[proto::SpaceTheme], b : Option[proto::SpaceTheme]) -
   }
 }
 
-///| The theme of a Space being created (Create a Space in the sidebar): the frame paints it for the active Space
-///| while the Space is being made and until it arrives (`sidebar_modes.pion`). Below a live edit in the theme editor.
-pub let space_theme_draft : signals::Signal[Option[proto::SpaceTheme]] = signals::signal_by(None, same=st_draft_same)
+///| A Space being created in browser window `window`, over the Space `space_id` it shows; its theme (unset: none yet).
+pub struct SpaceThemeDraft {
+  pub window : String
+  pub space_id : String
+  pub theme : proto::SpaceTheme
+}
+
+///| The Spaces being created, one a window at most: that window's frames paint its theme over the Space it was opened
+///| on, until it is made or left. Below a live edit in the theme editor.
+pub let space_theme_drafts : signals::Signal[Array[SpaceThemeDraft]] = signals::signal_by([], same=fn(_a, _b) { false })
+
+///| The host's id of the browser window this surface belongs to: whose draft it paints.
+pub let space_theme_window : ui::WindowSlot[String] = ui::WindowSlot::new(fn() { "" }, same=fn(a, b) { a == b })
+
+///| Window `window`'s draft, if one is open.
+pub fn space_theme_draft_of(window : String) -> Option[SpaceThemeDraft] {
+  if window == "" { return None }
+  for d in space_theme_drafts.get() { if d.window == window { return Some(d) } }
+  None
+}
+
+///| Puts window `window`'s draft (replacing its one before), or drops it (None).
+pub fn space_theme_draft_put(window : String, d : Option[SpaceThemeDraft]) -> Unit {
+  let out : Array[SpaceThemeDraft] = []
+  for x in space_theme_drafts.untracked() { if x.window != window { out.push(x) } }
+  if d is Some(v) && window != "" { out.push(v) }
+  space_theme_drafts.set(out)
+}
+
+///| A theme picked for window `window`'s draft over Space `sid`: kept only while that draft is open.
+pub fn space_theme_draft_pick(window : String, sid : String, t : proto::SpaceTheme) -> Unit {
+  match signals::untracked(fn() { space_theme_draft_of(window) }) {
+    Some(d) if d.space_id == sid => space_theme_draft_put(window, Some(SpaceThemeDraft::{ ..d, theme: t }))
+    _ => ()
+  }
+}
+
+///| The theme being created over Space `sid` in this surface's window, if one is picked.
+pub fn space_theme_draft_on(sid : String) -> Option[proto::SpaceTheme] {
+  if space_theme_preview_off.get() { return None }
+  match space_theme_draft_of(space_theme_window.get()) {
+    Some(d) if d.space_id == sid && !d.theme.is_unset() => Some(d.theme)
+    _ => None
+  }
+}
 
 fn st_theme_of_item(it : ShellSpaceItem) -> proto::SpaceTheme {
   if it.theme.is_unset() {
@@ -114,7 +156,7 @@ pub fn space_item_uses_paper(it : ShellSpaceItem) -> Bool {
 pub fn shell_space_uses_sidebar_paper(model : ShellModel) -> Bool {
   let sid = model.active_space_id()
   if st_live(sid) is Some(t) { return space_theme_is_paper(t) }
-  if space_theme_draft.get() is Some(t) && !t.is_unset() { return space_theme_is_paper(t) }
+  if space_theme_draft_on(sid) is Some(t) { return space_theme_is_paper(t) }
   for item in model.spaces() {
     if item.id == sid { return space_item_uses_paper(item) }
   }
@@ -126,14 +168,11 @@ pub fn shell_space_uses_sidebar_paper(model : ShellModel) -> Bool {
 pub fn shell_space_theme(model : ShellModel) -> proto::SpaceTheme {
   let sid = model.active_space_id()
   if st_live(sid) is Some(t) { return t }
-  match space_theme_draft.get() {
-    Some(t) if !t.is_unset() => return t
-    _ => ()
-  }
+  if space_theme_draft_on(sid) is Some(t) { return t }
   for item in model.spaces() {
     if item.id == sid { return st_theme_of_item(item) }
   }
-  st_theme_of_item(ShellSpaceItem::{ id: "", name: "", accent_rgba: 0x007AFFFFL, theme: proto::space_theme_unset() })
+  st_theme_of_item(ShellSpaceItem::{ id: "", name: "", accent_rgba: 0x007AFFFFL, theme: proto::space_theme_unset(), icon: "" })
 }
 
 ///| Whether the active Space's theme is being edited live (a drag, arrow keys, a slider): a frame color change then
@@ -258,7 +297,7 @@ fn st_stops_key(s : Array[Int64]) -> String {
 
 ///| The frame's color stops as drawn now (`root`'s ground and `build_space_theme_ground`): they ease from what is
 ///| shown to the active Space's whenever those change. Over MO_DIALOG_MS on the strong ease-out when the change is a
-///| new Space's theme coming or going (`space_theme_draft`: Create a Space opening, cancelled, a Space made), at once
+///| new Space's theme coming or going (`space_theme_drafts`: Create a Space opening, cancelled, a Space made), at once
 ///| while the theme editor edits live (direct manipulation), else (a Space switch, the appearance) over MO_KEY_MS on
 ///| `shell_ease`. At once until `built`.
 pub fn shell_frame_stops_shown(root : view::View, model : ShellModel, built : () -> Bool) -> () -> Array[Int64] {
@@ -267,13 +306,14 @@ pub fn shell_frame_stops_shown(root : view::View, model : ShellModel, built : ()
   let to : signals::Ref[Array[Int64]] = signals::ref_new(start)
   let way = motion::NodeWay::new(1.0)
   let last_dark : signals::Ref[Bool] = signals::ref_new(signals::untracked(model.dark))
-  let last_draft : signals::Ref[Option[proto::SpaceTheme]] = signals::ref_new(signals::untracked(fn() { space_theme_draft.get() }))
+  let draft_now = fn() { signals::untracked(fn() { space_theme_draft_on(model.active_space_id()) }) }
+  let last_draft : signals::Ref[Option[proto::SpaceTheme]] = signals::ref_new(draft_now())
   root.reacts(fn() { st_stops_key(shell_space_frame_stops(model)) }, fn(_k : String) -> Unit {
     let now = signals::untracked(fn() { shell_space_frame_stops(model) })
     let cur_dark = signals::untracked(model.dark)
     let dark_flipped = cur_dark != last_dark.v
     last_dark.v = cur_dark
-    let d = signals::untracked(fn() { space_theme_draft.get() })
+    let d = draft_now()
     let draft_moved = !st_draft_same(d, last_draft.v) && (d.is_none() || last_draft.v.is_none())
     last_draft.v = d
     // Snap immediately when crossing Light <-> Dark so foreground inks and frame ground never mismatch mid-fade;

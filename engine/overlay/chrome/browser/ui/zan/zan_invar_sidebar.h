@@ -167,6 +167,8 @@ class ZanInvarSidebar : public TabStripModelObserver,
   // The address capsule in the command overlay's space (the client area), for
   // the address popover to open from; none when the sidebar shows none.
   std::optional<AddressAnchorRect> AddressAnchorInOverlay() const;
+  // The whole sidebar in that space, for the theme editor of Create a Space.
+  std::optional<AddressAnchorRect> SidebarAnchorInOverlay() const;
   void PushSnapshot();
   void PushSnapshotToEmptyNtp();
   void ScheduleCoalescedSnapshot();

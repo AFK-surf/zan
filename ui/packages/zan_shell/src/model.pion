@@ -103,6 +103,8 @@ pub struct SpaceItem {
   pub profile_id : String
   ///| The theme the host keeps for it (`updateSpaceTheme`); unset until a person picks one.
   pub theme : proto::SpaceTheme
+  ///| Its icon (`createSpace`): "icon:<name>" or an emoji; "" for none.
+  pub icon : String
 }
 
 #derive(Eq)
@@ -638,8 +640,10 @@ fn sj_parse_spaces(j : SnapJson) -> Array[SpaceItem] {
       let mut sname = ""
       let mut raw_pid = ""
       let mut theme = proto::space_theme_unset()
+      let mut icon = ""
       while sj_next_key(j) {
         if sj_key_eq(j, "id") { sid = sj_read_str(j, "") }
+        else if sj_key_eq(j, "icon") { icon = sj_read_str(j, "") }
         else if sj_key_eq(j, "name") { sname = sj_read_str(j, "") }
         else if sj_key_eq(j, "profileId") { raw_pid = sj_read_str(j, "") }
         else if sj_key_eq(j, "theme") { theme = sj_parse_space_theme(j) }
@@ -651,6 +655,7 @@ fn sj_parse_spaces(j : SnapJson) -> Array[SpaceItem] {
           name: if sname != "" { sname } else { sid },
           profile_id: if raw_pid != "" { raw_pid } else { "Default" },
           theme,
+          icon,
         })
       }
     }
@@ -1341,14 +1346,36 @@ struct UpdateSpaceThemeParams {
 
 /// Encodes `{"id": ..., "theme": {"points": [{"x","y","color"}], "mode", "grain", "intensity"}}` for `updateSpaceTheme`.
 pub fn json_obj_space_theme(space_id : String, t : proto::SpaceTheme) -> String {
+  json::to_string(UpdateSpaceThemeParams::{ id: space_id, theme: space_theme_params(t) })
+}
+
+fn space_theme_params(t : proto::SpaceTheme) -> SpaceThemeParams {
   let points : Array[SpaceThemePointParams] = []
   for p in t.points {
     points.push(SpaceThemePointParams::{ x: p.x, y: p.y, color: proto::space_theme_hex(p.rgba) })
   }
-  json::to_string(UpdateSpaceThemeParams::{
-    id: space_id,
-    theme: SpaceThemeParams::{ points, mode: t.mode.name(), grain: t.grain, intensity: t.intensity },
-  })
+  SpaceThemeParams::{ points, mode: t.mode.name(), grain: t.grain, intensity: t.intensity }
+}
+
+/// Encodes `{"name", "profileId", "icon", "theme"}` for `createSpace` (`profileId` and `icon` left out when "", `theme`
+/// when None: the host's defaults, the window's Profile and none).
+pub fn json_obj_create_space(name : String, profile_id : String, icon : String, theme : Option[proto::SpaceTheme]) -> String {
+  let sb = StringBuilder()
+  jw_key(sb, "name")
+  json::write(sb, name)
+  if profile_id != "" {
+    jw_key(sb, "profileId")
+    json::write(sb, profile_id)
+  }
+  if icon != "" {
+    jw_key(sb, "icon")
+    json::write(sb, icon)
+  }
+  if theme is Some(t) {
+    jw_key(sb, "theme")
+    sb.write_string(json::to_string(space_theme_params(t)))
+  }
+  jw_end(sb)
 }
 
 /// `openCommandOverlay`'s parameters without an initial query.
@@ -1632,6 +1659,8 @@ pub struct SidebarStore {
   pub rename_profile_field : ui::Field
   pub new_space_field : ui::Field
   pub sidebar_new_space_field : ui::Field
+  ///| Create a Space in the sidebar: its icon, Profile, pickers and the landing of the Space it made (create_space.pion).
+  pub create_space : CreateSpaceState
   pub new_folder_field : ui::Field
   pub pending_invokes : Map[Int64, (String, String, Int, Int)]
   pub pending_select_fav_fid : signals::Ref[String]
@@ -1721,6 +1750,8 @@ pub fn SidebarStore::new(
   zan_settings_boosts_ask.set_broadcast(true)
   // (the theme editor, in the overlay, previews on every window's frame and sidebar as it is dragged)
   shell_ui::space_theme_preview.set_broadcast(true)
+  // (as does the theme it picks for a Space being created, on the sidebar's Create a Space)
+  shell_ui::space_theme_drafts.set_broadcast(true)
   SidebarStore::{
     popup:PopupClient::new(),
     tab_selection:shell_ui::ShellTabSelection::new(),
@@ -1815,6 +1846,7 @@ pub fn SidebarStore::new(
     rename_profile_field: ui::Field::new(),
     new_space_field: ui::Field::new(),
     sidebar_new_space_field: ui::Field::new(),
+    create_space: CreateSpaceState::new(),
     new_folder_field: ui::Field::new(),
     pending_invokes: Map::new(),
     pending_select_fav_fid: signals::ref_new(""),
@@ -1935,7 +1967,7 @@ pub fn SidebarStore::space_signal(self : SidebarStore, sid : String) -> signals:
   match self.space_signals.get(sid) {
     Some(sig) => sig
     None => {
-      let sig = signals::signal(SpaceItem::{ id: sid, name: sid, profile_id: "", theme: proto::space_theme_unset() })
+      let sig = signals::signal(SpaceItem::{ id: sid, name: sid, profile_id: "", theme: proto::space_theme_unset(), icon: "" })
       self.space_signals[sid] = sig
       sig
     }
@@ -2168,7 +2200,15 @@ pub fn SidebarStore::handle_invoke_reply(
   if method == "createSpace" && origin_space_epoch > 0 {
     if origin_space_epoch != self.new_space_epoch.v { return }
     self.new_space_in_flight.v = false
-    if ok { self.status_notice.set(""); self.sidebar_new_space_field.set(""); self.new_space_open.set(false); self.new_space_epoch.v += 1 } else { self.status_notice.set(format_invoke_error(method, payload_json)) }
+    if ok {
+      // (the reply is the new Space's id: it lands, and the window moves to it)
+      // (the name stays in view as the form fades out; it is let go of as the Space has landed)
+      match json::parse(payload_json) {
+        Ok(json::JsonValue::JStr(id)) if id != "" => self.create_space.land(id)
+        _ => { self.sidebar_new_space_field.set(""); cs_drop_draft(self) }
+      }
+      self.status_notice.set(""); self.new_space_open.set(false); self.new_space_epoch.v += 1
+    } else { self.status_notice.set(format_invoke_error(method, payload_json)) }
     return
   }
   if origin_overlay_seq != self.last_overlay_seq.v {
@@ -2862,7 +2902,8 @@ fn SidebarStore::apply_snapshot_inner(self : SidebarStore, snap : SidebarSnapsho
     self.library_open.set(false)
     self.new_folder_open.set(false)
     reset_field_clean(self.new_folder_field, "")
-    self.new_space_open.set(false); self.new_space_in_flight.v = false; self.new_space_epoch.v += 1
+    // (Create a Space left, its draft and pickers with it; a Space landing goes on: its own move to another Profile)
+    if self.create_space.landing.untracked() is None { zan_close_new_space(self) }
     reset_field_clean(self.sidebar_new_space_field, "")
     self.close_context_menu(at_once=true)
     self.status_notice.set("")

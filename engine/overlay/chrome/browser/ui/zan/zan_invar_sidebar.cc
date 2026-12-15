@@ -389,6 +389,56 @@ std::pair<content::WebContents*, BrowserWindowInterface*> ReopenUrlInProfile(
   return {nullptr, nullptr};
 }
 
+// Reads a Space theme as the shell sends it (`updateSpaceTheme`,
+// `createSpace`) and checks it (zan_space_theme_policy.h). Returns "" with
+// `fields` holding the Space's `theme` and `accentColor` to keep, else the
+// error code.
+std::string ReadSpaceThemeFields(const base::DictValue* raw,
+                                 base::DictValue* fields) {
+  const base::ListValue* raw_points = raw ? raw->FindList("points") : nullptr;
+  const std::string* mode = raw ? raw->FindString("mode") : nullptr;
+  std::optional<double> grain = raw ? raw->FindDouble("grain") : std::nullopt;
+  std::optional<double> intensity =
+      raw ? raw->FindDouble("intensity") : std::nullopt;
+  if (!raw_points || raw_points->size() > kMaxSpaceThemePoints || !mode ||
+      !grain || !intensity) {
+    return "invalid_theme";
+  }
+  SpaceTheme theme;
+  theme.mode = *mode;
+  theme.grain = *grain;
+  theme.intensity = *intensity;
+  for (const base::Value& raw_point : *raw_points) {
+    const base::DictValue* pd = raw_point.GetIfDict();
+    std::optional<double> x = pd ? pd->FindDouble("x") : std::nullopt;
+    std::optional<double> y = pd ? pd->FindDouble("y") : std::nullopt;
+    const std::string* color = pd ? pd->FindString("color") : nullptr;
+    if (!x || !y || !color) {
+      return "invalid_theme_point";
+    }
+    theme.points.push_back(SpaceThemePoint{*x, *y, *color});
+  }
+  if (std::string err = ValidateSpaceTheme(theme); !err.empty()) {
+    return err;
+  }
+  base::ListValue points_out;
+  for (const SpaceThemePoint& p : theme.points) {
+    base::DictValue pd;
+    pd.Set("x", p.x);
+    pd.Set("y", p.y);
+    pd.Set("color", p.color);
+    points_out.Append(std::move(pd));
+  }
+  base::DictValue theme_out;
+  theme_out.Set("points", std::move(points_out));
+  theme_out.Set("mode", theme.mode);
+  theme_out.Set("grain", theme.grain);
+  theme_out.Set("intensity", theme.intensity);
+  fields->Set("theme", std::move(theme_out));
+  fields->Set("accentColor", SpaceThemeAccent(theme));
+  return std::string();
+}
+
 std::optional<uint32_t> ParseDownloadIdParam(const base::DictValue& params) {
   const std::optional<double> raw = params.FindDouble("id");
   if (!raw || !std::isfinite(*raw) || *raw < 1.0 ||
@@ -2013,6 +2063,16 @@ std::optional<AddressAnchorRect> ZanInvarSidebar::AddressAnchorInOverlay()
                                      host_view_->height());
 }
 
+std::optional<AddressAnchorRect> ZanInvarSidebar::SidebarAnchorInOverlay()
+    const {
+  const gfx::Rect work = PopupWorkArea();
+  if (work.IsEmpty())
+    return std::nullopt;
+  return zan::SidebarAnchorInOverlay(host_view_->IsDrawn(), -work.x(),
+                                     -work.y(), host_view_->width(),
+                                     host_view_->height());
+}
+
 PopupOrigin ZanInvarSidebar::CurrentPopupOrigin() const {
   return {window_id_,
           GetActiveProfileId(),
@@ -3630,6 +3690,22 @@ void ZanInvarSidebar::HandleInvokeJson(uint64_t req_id,
     return;
   }
 
+  if (method == "closeSpaceThemeDraft") {
+    // Create a Space left: only the theme editor on its draft closes (posted).
+    base::SequencedTaskRunner::GetCurrentDefault()->PostTask(
+        FROM_HERE, base::BindOnce(
+                       [](base::WeakPtr<ZanInvarSidebar> self) {
+                         if (self && self->shell_view_ &&
+                             self->shell_view_->overlay()) {
+                           self->shell_view_->overlay()->HideHostIntent(
+                               "spaceThemeDraft");
+                         }
+                       },
+                       weak_factory_.GetWeakPtr()));
+    Reply(reply_surface_id, req_id, true, base::Value(true));
+    return;
+  }
+
   if (method == "omniboxQuery") {
     const std::string* raw_q = params.FindString("query");
     const std::string query = raw_q ? *raw_q : std::string();
@@ -4849,17 +4925,6 @@ void ZanInvarSidebar::HandleInvokeJson(uint64_t req_id,
             base::Value("global_store_unavailable"));
       return;
     }
-    auto send_write_reply = base::BindOnce(
-        [](base::WeakPtr<ZanInvarSidebar> self, int32_t sid, uint64_t rid,
-           bool ok, uint64_t /*ver*/, std::string err,
-           base::DictValue /*applied*/) {
-          if (!self) {
-            return;
-          }
-          self->Reply(sid, rid, ok,
-                      ok ? base::Value(true) : base::Value(std::move(err)));
-        },
-        weak_factory_.GetWeakPtr(), reply_surface_id, req_id);
     if (method == "createSpace") {
       const std::string* raw_name = params.FindString("name");
       std::string name = raw_name ? *raw_name : std::string();
@@ -4910,13 +4975,50 @@ void ZanInvarSidebar::HandleInvokeJson(uint64_t req_id,
               base::Value("profile_not_found"));
         return;
       }
+      // (Create a Space's optional icon and theme, checked as updateSpaceTheme
+      // checks a theme; the reply is the new Space's id, which the shell then
+      // switches the window to)
       base::DictValue sp;
-      sp.Set("id", base::Uuid::GenerateRandomV4().AsLowercaseString());
+      if (const base::Value* raw_icon = params.Find("icon");
+          raw_icon && !raw_icon->is_none()) {
+        std::string icon = raw_icon->is_string()
+                               ? NormalizeSpaceIcon(raw_icon->GetString())
+                               : std::string();
+        if (icon.empty()) {
+          Reply(reply_surface_id, req_id, false,
+                base::Value("invalid_space_icon"));
+          return;
+        }
+        sp.Set("icon", std::move(icon));
+      }
+      if (const base::Value* raw_theme = params.Find("theme");
+          raw_theme && !raw_theme->is_none()) {
+        if (std::string err =
+                ReadSpaceThemeFields(raw_theme->GetIfDict(), &sp);
+            !err.empty()) {
+          Reply(reply_surface_id, req_id, false, base::Value(std::move(err)));
+          return;
+        }
+      }
+      std::string new_id = base::Uuid::GenerateRandomV4().AsLowercaseString();
+      sp.Set("id", new_id);
       sp.Set("name", name);
       sp.Set("profileId", target_pid);
-      store->WriteGlobal(MakeCollectionUpsertPatch("spaces", std::move(sp)),
-                         reinterpret_cast<uintptr_t>(this),
-                         std::move(send_write_reply));
+      store->WriteGlobal(
+          MakeCollectionUpsertPatch("spaces", std::move(sp)),
+          reinterpret_cast<uintptr_t>(this),
+          base::BindOnce(
+              [](base::WeakPtr<ZanInvarSidebar> self, int32_t sid, uint64_t rid,
+                 std::string new_id, bool ok, uint64_t /*ver*/,
+                 std::string err, base::DictValue /*applied*/) {
+                if (self) {
+                  self->Reply(sid, rid, ok,
+                              base::Value(ok ? std::move(new_id)
+                                             : std::move(err)));
+                }
+              },
+              weak_factory_.GetWeakPtr(), reply_surface_id, req_id,
+              std::move(new_id)));
       return;
     }
     const std::string* id = params.FindString("id");
@@ -4924,6 +5026,17 @@ void ZanInvarSidebar::HandleInvokeJson(uint64_t req_id,
       Reply(reply_surface_id, req_id, false, base::Value("missing_id"));
       return;
     }
+    auto send_write_reply = base::BindOnce(
+        [](base::WeakPtr<ZanInvarSidebar> self, int32_t sid, uint64_t rid,
+           bool ok, uint64_t /*ver*/, std::string err,
+           base::DictValue /*applied*/) {
+          if (!self) {
+            return;
+          }
+          self->Reply(sid, rid, ok,
+                      ok ? base::Value(true) : base::Value(std::move(err)));
+        },
+        weak_factory_.GetWeakPtr(), reply_surface_id, req_id);
     // Delegate atomically to ZanSharedStore::DeleteSpace on the FIFO io_runner_
     // so concurrent windows cannot delete the last Space and re-homing always
     // updates the Space's ACTUAL owner Profile on disk.
@@ -4955,53 +5068,13 @@ void ZanInvarSidebar::HandleInvokeJson(uint64_t req_id,
       Reply(reply_surface_id, req_id, false, base::Value(std::move(refusal)));
       return;
     }
-    const base::DictValue* raw = params.FindDict("theme");
-    const base::ListValue* raw_points = raw ? raw->FindList("points") : nullptr;
-    const std::string* mode = raw ? raw->FindString("mode") : nullptr;
-    std::optional<double> grain = raw ? raw->FindDouble("grain") : std::nullopt;
-    std::optional<double> intensity =
-        raw ? raw->FindDouble("intensity") : std::nullopt;
-    if (!raw_points || raw_points->size() > kMaxSpaceThemePoints || !mode ||
-        !grain || !intensity) {
-      Reply(reply_surface_id, req_id, false, base::Value("invalid_theme"));
-      return;
-    }
-    SpaceTheme theme;
-    theme.mode = *mode;
-    theme.grain = *grain;
-    theme.intensity = *intensity;
-    for (const base::Value& raw_point : *raw_points) {
-      const base::DictValue* pd = raw_point.GetIfDict();
-      std::optional<double> x = pd ? pd->FindDouble("x") : std::nullopt;
-      std::optional<double> y = pd ? pd->FindDouble("y") : std::nullopt;
-      const std::string* color = pd ? pd->FindString("color") : nullptr;
-      if (!x || !y || !color) {
-        Reply(reply_surface_id, req_id, false,
-              base::Value("invalid_theme_point"));
-        return;
-      }
-      theme.points.push_back(SpaceThemePoint{*x, *y, *color});
-    }
-    if (std::string err = ValidateSpaceTheme(theme); !err.empty()) {
+    base::DictValue fields;
+    if (std::string err =
+            ReadSpaceThemeFields(params.FindDict("theme"), &fields);
+        !err.empty()) {
       Reply(reply_surface_id, req_id, false, base::Value(std::move(err)));
       return;
     }
-    base::ListValue points_out;
-    for (const SpaceThemePoint& p : theme.points) {
-      base::DictValue pd;
-      pd.Set("x", p.x);
-      pd.Set("y", p.y);
-      pd.Set("color", p.color);
-      points_out.Append(std::move(pd));
-    }
-    base::DictValue theme_out;
-    theme_out.Set("points", std::move(points_out));
-    theme_out.Set("mode", theme.mode);
-    theme_out.Set("grain", theme.grain);
-    theme_out.Set("intensity", theme.intensity);
-    base::DictValue fields;
-    fields.Set("theme", std::move(theme_out));
-    fields.Set("accentColor", SpaceThemeAccent(theme));
     store->WriteGlobal(
         MakeCollectionItemPatch("spaces", *id, std::move(fields)),
         reinterpret_cast<uintptr_t>(this),
@@ -5745,6 +5818,10 @@ base::DictValue ZanInvarSidebar::BuildSnapshot() const {
         out.Set("name", *name);
       }
       out.Set("profileId", EffectiveSpaceProfileId(*sp));
+      if (const std::string* icon = sp->FindString("icon");
+          icon && !NormalizeSpaceIcon(*icon).empty()) {
+        out.Set("icon", *icon);
+      }
       if (const base::DictValue* theme = sp->FindDict("theme")) {
         out.Set("theme", theme->Clone());
       }

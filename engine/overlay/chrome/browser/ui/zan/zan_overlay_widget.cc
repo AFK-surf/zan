@@ -744,8 +744,12 @@ bool ZanOverlayWidget::ShowFromHost(const std::string& intent,
                                     const std::string& initial_query) {
   base::DictValue request;
   request.Set("kind", "cmdk");
+  // (`spaceThemeDraft`: the theme editor on the theme of a Space being
+  // created in the sidebar, kept by the shell until the Space is made)
+  const bool space_theme =
+      intent == "spaceTheme" || intent == "spaceThemeDraft";
   request.Set("intent", (intent == "navigate" || intent == "newTab" ||
-                         intent == "settings" || intent == "spaceTheme")
+                         intent == "settings" || space_theme)
                             ? intent
                             : std::string("command"));
   request.Set("scope", (scope == "tabs" || scope == "about")
@@ -755,10 +759,13 @@ bool ZanOverlayWidget::ShowFromHost(const std::string& intent,
     request.Set("initialQuery", initial_query);
   }
   // The address bar (not a new tab) opens from the sidebar's capsule while the
-  // sidebar shows one, and the Space theme editor beside it; otherwise either
+  // sidebar shows one, and the Space theme editor beside it (on a draft: beside
+  // the whole sidebar, whose capsule Create a Space hides); otherwise either
   // stays centered.
-  if ((intent == "navigate" || intent == "spaceTheme") && invar_sidebar_) {
-    if (auto a = invar_sidebar_->AddressAnchorInOverlay()) {
+  if ((intent == "navigate" || space_theme) && invar_sidebar_) {
+    if (auto a = intent == "spaceThemeDraft"
+                     ? invar_sidebar_->SidebarAnchorInOverlay()
+                     : invar_sidebar_->AddressAnchorInOverlay()) {
       base::DictValue anchor;
       anchor.Set("x", a->x);
       anchor.Set("y", a->y);
@@ -769,6 +776,11 @@ bool ZanOverlayWidget::ShowFromHost(const std::string& intent,
   }
   request.Set("targetWindowId", window_id_);
   return Show(std::move(request));
+}
+
+bool ZanOverlayWidget::HideHostIntent(const std::string& intent) {
+  const std::string* shown = last_overlay_request_.FindString("intent");
+  return IsShowing() && shown && *shown == intent && Hide();
 }
 
 bool ZanOverlayWidget::Hide() {

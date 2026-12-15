@@ -5668,7 +5668,7 @@ test "PR #148 R2 Astra probes: ShouldCopyTabUrl NTP parity, fade-in first-frame 
     tns.click(view::Role::Button, label="Create Space")
     let mut rl_count = 0
     for c in ns_calls {
-      if c == "createSpace:{\"name\":\"Research Lab\"}" { rl_count += 1 }
+      if c == "createSpace:{\"name\":\"Research Lab\",\"profileId\":\"Default\"}" { rl_count += 1 }
     }
     debug_assert(rl_count == 1, "in-flight guard must emit exactly 1 createSpace RPC (got \{rl_count}): " + ns_calls.join(","))
     ns_store.handle_invoke_reply(req_rl, true, "true")

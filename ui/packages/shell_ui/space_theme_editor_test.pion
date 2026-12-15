@@ -302,7 +302,7 @@ test "Paper: the Paper preset kept (one Paper color, no grain) is drawn with the
   debug_assert(space_theme_is_paper(proto::SpaceTheme::{ ..paper, mode: proto::SpaceThemeMode::Dark }), "in any appearance")
   debug_assert(!space_theme_is_paper(proto::SpaceTheme::{ ..paper, grain: 0.3 }), "a grain of its own is a theme")
   debug_assert(!space_theme_is_paper(proto::space_theme_add_point(paper)), "a second color is a theme")
-  let item = ShellSpaceItem::{ id: "a", name: "A", accent_rgba: paper.points[0].rgba, theme: proto::space_theme_unset() }
+  let item = ShellSpaceItem::{ id: "a", name: "A", accent_rgba: paper.points[0].rgba, theme: proto::space_theme_unset(), icon: "" }
   debug_assert(space_item_uses_paper(item), "an unset Space of the Paper accent")
   debug_assert(space_item_uses_paper({ ..item, theme: paper }), "the same Space with Paper kept")
   debug_assert(!space_item_uses_paper({ ..item, theme: ste_theme(1) }), "another kept theme")

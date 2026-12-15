@@ -40,6 +40,24 @@ inline std::optional<AddressAnchorRect> AddressAnchorInOverlay(
                            c.y + sidebar_y_in_client, c.w, c.h};
 }
 
+// The whole sidebar in the overlay's space: what the theme editor of Create a
+// Space opens beside (the address capsule is hidden under Create a Space, and
+// reported as none). None when the sidebar is not drawn or has no size.
+inline std::optional<AddressAnchorRect> SidebarAnchorInOverlay(
+    bool sidebar_drawn,
+    double sidebar_x_in_client,
+    double sidebar_y_in_client,
+    double sidebar_w,
+    double sidebar_h) {
+  if (!sidebar_drawn || !std::isfinite(sidebar_x_in_client) ||
+      !std::isfinite(sidebar_y_in_client) || !std::isfinite(sidebar_w) ||
+      !std::isfinite(sidebar_h) || sidebar_w < 1 || sidebar_h < 1) {
+    return std::nullopt;
+  }
+  return AddressAnchorRect{sidebar_x_in_client, sidebar_y_in_client, sidebar_w,
+                           sidebar_h};
+}
+
 }  // namespace zan
 
 #endif  // CHROME_BROWSER_UI_ZAN_ZAN_ADDRESS_ANCHOR_POLICY_H_

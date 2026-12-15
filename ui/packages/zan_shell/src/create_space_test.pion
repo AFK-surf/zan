@@ -1,0 +1,302 @@
+// Create a Space in the sidebar on the mock host (create_space.pion): it takes the sidebar over under its top row, picks
+// an icon, a Profile and a theme, sends them with `createSpace`, and lands the Space it makes, moving the window to it.
+
+import "lg"
+import "proto"
+import "shell_ui"
+import "signals"
+import "ui"
+import "view"
+
+fn csx_snapshot(icon~ : String = "") -> String {
+  let ic = if icon == "" { "" } else { ",\"icon\":\"" + icon + "\"" }
+  "{\"windowId\":\"w-cs\",\"activeProfileId\":\"Default\",\"activeSpaceId\":\"sp-work\",\"activeTabId\":1,\"activeUrl\":\"https://example.org/\"," +
+  "\"profiles\":[{\"id\":\"Default\",\"name\":\"Personal\",\"active\":true},{\"id\":\"Profile 1\",\"name\":\"Work\"}]," +
+  "\"spaces\":[{\"id\":\"sp-work\",\"name\":\"Work\",\"profileId\":\"Default\"" + ic + "},{\"id\":\"sp-home\",\"name\":\"Home\",\"profileId\":\"Default\"}]," +
+  "\"tabs\":[{\"id\":1,\"title\":\"Alpha\",\"url\":\"https://example.org/\",\"spaceId\":\"sp-work\"}]}"
+}
+
+///| The host's request id of the last createSpace (csx_store's).
+let csx_create_rid : signals::Ref[Int64] = signals::ref_new(0L)
+
+///| A store whose calls are kept, and each tracked as the host's request (ids from 300).
+fn csx_store(calls : Array[String]) -> SidebarStore {
+  let rid : signals::Ref[Int64] = signals::ref_new(300L)
+  let me : signals::Ref[Option[SidebarStore]] = signals::ref_new(None)
+  let store = SidebarStore::new(15100, fn(m, p) {
+    calls.push(m + ":" + p)
+    if me.v is Some(st) { st.track_invoke(rid.v, m) }
+    if m == "createSpace" { csx_create_rid.v = rid.v }
+    rid.v = rid.v + 1L
+  }, fn(_, _, _, _) { () })
+  me.v = Some(store)
+  store.apply_snapshot(parse_snapshot_json(csx_snapshot()))
+  store
+}
+
+fn csx_last(calls : Array[String], method : String) -> String {
+  let mut out = ""
+  for c in calls {
+    if c.starts_with(method + ":") { out = c.slice(method.length() + 1, c.length()) }
+  }
+  out
+}
+
+test "Create a Space takes the sidebar over, picks an icon, a Profile and a theme, and sends them with createSpace" {
+  with_zan_test_globals(fn() {
+    let calls : Array[String] = []
+    let store = csx_store(calls)
+    let t = ui::Tester::tree(fn(root : view::View) -> Unit { build_sidebar_view(root, store) }, w=240.0, h=720.0, theme=lg::ui_theme)
+    t.draw()
+    t.click(view::Role::Button, label="Create New")
+    t.click(view::Role::Button, label="New Space")
+    t.run_for(300.0)
+    debug_assert(t.query(view::Role::Region, label="Create a Space") is Some(_), "the view is up")
+    // (under it the address and the tabs are kept but neither read out nor pressed; the foot stays)
+    debug_assert(t.query(view::Role::Button, label="Address Bar") is None && t.query(view::Role::Button, label="Alpha") is None, "tabs hidden")
+    debug_assert(t.query(view::Role::Button, label="Create New") is Some(_), "the foot stays")
+    debug_assert(t.get(view::Role::Button, label="Create Space").disabled, "Create Space waits for a name")
+    lg::assert_apple_ui(t, label="zan-create-space-light")
+    debug_assert(t.contrast_faults().length() == 0, "light contrast: " + t.contrast_faults().join("; "))
+    // The icon: an emoji from the Emoji page's search, then a glyph from the Icon page.
+    t.click(view::Role::Button, label="Space Icon")
+    t.run_for(200.0)
+    debug_assert(t.query(view::Role::Dialog, label="Space Icon") is Some(_), "the picker opens on the Emoji page")
+    t.assert_shadow_clip(sigma=2.5, include_viewport=true, label="create-space-picker")
+    t.type_text("rock")
+    t.run_for(50.0)
+    debug_assert(t.query(view::Role::Button, label="grinning") is None && t.query(view::Role::Button, label="rocket") is Some(_), "search narrows the emoji")
+    t.click(view::Role::Button, label="rocket")
+    t.run_for(200.0)
+    debug_assert(store.create_space.icon.get() == "🚀" && store.create_space.picker.get() == 0, "an emoji picked closes the picker")
+    t.click(view::Role::Button, label="Space Icon")
+    t.click(view::Role::Button, label="Icon")
+    t.click(view::Role::Button, label="heart")
+    debug_assert(store.create_space.icon.get() == "icon:heart", "a glyph picked")
+    // Escape during the search's IME preedit leaves the picker up; after it, Escape closes the picker, not the view.
+    t.click(view::Role::Button, label="Space Icon")
+    t.run_for(200.0)
+    t.compose("に")
+    t.key(ui::key_escape)
+    // (Invar f0f50e98 swallows Escape during composition, the preedit left to the IME: the picker stays, nothing lost)
+    debug_assert(store.create_space.picker.get() == 1 && store.create_space.emoji_query.composing(), "Escape during the search's preedit keeps the picker")
+    t.compose("")
+    t.key(ui::key_escape)
+    debug_assert(store.create_space.picker.get() == 0 && store.new_space_open.get(), "Escape closes the picker only")
+    // The Profile: a menu whose rows the arrows move along, the keys on the first as it opens.
+    t.click(view::Role::Button, label="Profile: Personal")
+    t.run_for(200.0)
+    debug_assert(t.focused() is Some(f) && f.label == "Personal", "the keys go to the first Profile")
+    t.key(ui::key_code_down)
+    debug_assert(t.focused() is Some(f) && f.label == "Work", "Down moves to the next")
+    t.key(ui::key_enter)
+    debug_assert(store.create_space.profile.get() == "Profile 1", "Profile picked")
+    // The theme: Choose a Theme opens the editor on the draft; what it keeps paints the frame and goes with createSpace.
+    t.click(view::Role::Button, label="Choose a Theme")
+    debug_assert(calls.contains("openCommandOverlay:{\"intent\":\"spaceThemeDraft\",\"scope\":\"all\"}"), "the draft editor opens")
+    let (_, theme) = zan_space_preset_at(3)
+    shell_ui::space_theme_draft_pick("w-cs", "sp-work", theme)
+    t.run_for(300.0)
+    debug_assert(shell_ui::shell_space_theme(zan_store_to_shell_model(store, fn() { false }, fn() { shell_ui::ExclusiveState::empty() },
+      store.url_field, fn() { proto::OmniSuggestState::empty() })).same(theme), "the draft paints the window's Space")
+    // A name, then Enter.
+    store.sidebar_new_space_field.focus()
+    t.type_text("Garden")
+    debug_assert(!t.get(view::Role::Button, label="Create Space").disabled, "a name enables Create Space")
+    t.key(ui::key_enter)
+    t.key(ui::key_enter)
+    let sent = csx_last(calls, "createSpace")
+    debug_assert(sent == json_obj_create_space("Garden", "Profile 1", "icon:heart", Some(theme)), "createSpace: " + sent)
+    debug_assert(sent.starts_with("{\"name\":\"Garden\",\"profileId\":\"Profile 1\",\"icon\":\"icon:heart\",\"theme\":{\"points\":["), sent)
+    let mut n = 0
+    for c in calls { if c.starts_with("createSpace:") { n += 1 } }
+    debug_assert(n == 1, "one createSpace while it is in flight")
+    lg::set_dark(Some(true))
+    t.draw()
+    lg::assert_apple_ui(t, label="zan-create-space-dark")
+    debug_assert(t.contrast_faults().length() == 0, "dark contrast: " + t.contrast_faults().join("; "))
+    lg::set_dark(Some(false))
+    t.dispose()
+  })
+}
+
+test "Create a Space lands the new Space: the window moves to it halfway, and the tabs come back without the draft" {
+  with_zan_test_globals(fn() {
+    let calls : Array[String] = []
+    let store = csx_store(calls)
+    let t = ui::Tester::tree(fn(root : view::View) -> Unit { build_sidebar_view(root, store) }, w=240.0, h=720.0, theme=lg::ui_theme)
+    t.draw()
+    zan_open_create_space(store)
+    t.run_for(300.0)
+    shell_ui::space_theme_draft_pick("w-cs", "sp-work", zan_space_preset_at(4).1)
+    t.type_text("Garden")
+    t.click(view::Role::Button, label="Create Space")
+    debug_assert(csx_last(calls, "createSpace").starts_with("{\"name\":\"Garden\",\"profileId\":\"Default\",\"theme\":"), csx_last(calls, "createSpace"))
+    store.handle_invoke_reply(csx_create_rid.v, true, "\"sp-new\"")
+    t.run_for(200.0)
+    debug_assert(!store.new_space_open.get() && store.create_space.landing.get() is Some(_) && zan_create_space_on(store), "it lands")
+    debug_assert(t.query(view::Role::Button, label="Alpha") is None && csx_last(calls, "showProfileInWindow") == "", "tabs still under it")
+    t.run_for(600.0)
+    debug_assert(csx_last(calls, "showProfileInWindow") == "{\"id\":\"Default\",\"spaceId\":\"sp-new\"}", "the window moves to it halfway")
+    // (just past its end, the view going: the form it faded out never comes back on the way out)
+    t.run_for(620.0)
+    let mut form_a = 0.0
+    for d in t.drawn() { if d.words == "Create a Space" && d.alpha > form_a { form_a = d.alpha } }
+    debug_assert(form_a < 0.01, "the form stays gone as the view goes (\{form_a})")
+    t.run_for(280.0)
+    debug_assert(store.create_space.landing.get() is None && !zan_create_space_on(store), "the view lets the sidebar go")
+    debug_assert(shell_ui::space_theme_draft_of("w-cs") is None && csx_last(calls, "closeSpaceThemeDraft") == "{}", "the draft and its editor go")
+    t.run_for(300.0)
+    debug_assert(t.query(view::Role::Button, label="Alpha") is Some(_), "the tabs come back")
+    // Opened again at once: the form is whole (no fade of the landing left on it).
+    zan_open_create_space(store)
+    t.run_for(400.0)
+    let mut seen = false
+    for d in t.drawn() { if d.words == "Create a Space" && d.alpha > 0.99 { seen = true } }
+    debug_assert(seen, "the form is seen again")
+    zan_close_new_space(store)
+    t.run_for(400.0)
+    // Called off mid-landing (another panel opened, another Space picked): the window is never moved to the one made.
+    for how in [0, 1] {
+      calls.clear()
+      zan_open_create_space(store)
+      t.run_for(300.0)
+      t.type_text("Pond")
+      t.key(ui::key_enter)
+      store.handle_invoke_reply(csx_create_rid.v, true, "\"sp-pond\"")
+      t.run_for(300.0)
+      if how == 0 { zan_close_inline_creators(store) } else { t.click(view::Role::Button, label="Space Home") }
+      t.run_for(1500.0)
+      debug_assert(store.create_space.landing.get() is None && !zan_create_space_on(store), "called off (\{how})")
+      debug_assert(!calls.contains("showProfileInWindow:{\"id\":\"Default\",\"spaceId\":\"sp-pond\"}"), "never moved there (\{how})")
+      debug_assert(shell_ui::space_theme_draft_of("w-cs") is None, "its draft goes (\{how})")
+    }
+    t.dispose()
+  })
+}
+
+test "Create a Space: Cancel and Escape drop the draft, a failure keeps the form, a private window has none" {
+  with_zan_test_globals(fn() {
+    let calls : Array[String] = []
+    let store = csx_store(calls)
+    let t = ui::Tester::tree(fn(root : view::View) -> Unit { build_sidebar_view(root, store) }, w=240.0, h=720.0, theme=lg::ui_theme)
+    t.draw()
+    let other = shell_ui::SpaceThemeDraft::{ window: "w-other", space_id: "sp-work", theme: zan_space_preset_at(5).1 }
+    let picked = fn() { shell_ui::space_theme_draft_pick("w-cs", "sp-work", zan_space_preset_at(2).1) }
+    let drafted = fn() { shell_ui::space_theme_draft_of("w-cs") is Some(d) && !d.theme.is_unset() }
+    // Every way out drops this window's draft and closes the editor on it; another window's draft on the same Space
+    // is never painted here nor dropped from here.
+    for way in ["cancel", "escape", "space", "profile", "old host"] {
+      calls.clear()
+      shell_ui::space_theme_draft_put("w-other", Some(other))
+      zan_open_create_space(store)
+      t.run_for(300.0)
+      picked()
+      debug_assert(drafted(), "\{way}: picked")
+      if way == "cancel" { t.click(view::Role::Button, label="Cancel") }
+      else if way == "escape" { t.key(ui::key_escape) }
+      else if way == "space" { store.apply_snapshot(parse_snapshot_json(csx_snapshot().replace("\"activeSpaceId\":\"sp-work\"", "\"activeSpaceId\":\"sp-home\""))) }
+      else if way == "profile" { store.apply_snapshot(parse_snapshot_json(csx_snapshot().replace("\"activeProfileId\":\"Default\"", "\"activeProfileId\":\"Profile 1\""))) }
+      else {
+        t.type_text("Garden")
+        t.key(ui::key_enter)
+        store.handle_invoke_reply(csx_create_rid.v, true, "true")
+      }
+      t.run_for(400.0)
+      debug_assert(!zan_create_space_on(store) && shell_ui::space_theme_draft_of("w-cs") is None, "\{way}: left, its draft dropped")
+      debug_assert(calls.contains("closeSpaceThemeDraft:{}"), "\{way}: the editor on it closes")
+      debug_assert(shell_ui::space_theme_draft_of("w-other") is Some(_), "\{way}: another window's draft stays")
+      // (a pick the editor sends after it was left is dropped: no draft comes back)
+      picked()
+      debug_assert(shell_ui::space_theme_draft_of("w-cs") is None, "\{way}: a late pick is dropped")
+      store.apply_snapshot(parse_snapshot_json(csx_snapshot()))
+    }
+    debug_assert(shell_ui::space_theme_draft_on("sp-work") is None, "another window's draft is not painted here")
+    shell_ui::space_theme_draft_put("w-other", None)
+    debug_assert(t.query(view::Role::Button, label="Alpha") is Some(_), "the tabs are back")
+    // A refused createSpace keeps the form and says why, inside the view.
+    zan_open_create_space(store)
+    t.run_for(300.0)
+    t.type_text("Garden")
+    t.key(ui::key_enter)
+    store.handle_invoke_reply(csx_create_rid.v, false, "\"invalid_space_icon\"")
+    t.run_for(100.0)
+    debug_assert(store.new_space_open.get() && store.sidebar_new_space_field.text() == "Garden" && store.status_notice.get() != "", "kept, with the reason")
+    debug_assert(t.query(view::Role::Status, label="Create a Space") is Some(_), "the reason shows in the view")
+    zan_close_new_space(store)
+    // The window's sidebar going drops its draft.
+    zan_open_create_space(store)
+    picked()
+    t.dispose()
+    debug_assert(shell_ui::space_theme_draft_of("w-cs") is None, "the sidebar gone, its draft goes")
+    // Private window: no New Space, and the view never opens.
+    let otr = csx_store([])
+    otr.apply_snapshot(parse_snapshot_json(csx_snapshot().replace("{\"windowId\"", "{\"isOffTheRecord\":true,\"windowId\"")))
+    zan_open_create_space(otr)
+    debug_assert(!zan_create_space_on(otr), "no Create a Space in a private window")
+  })
+}
+
+test "a Space's icon reaches the sidebar: read from the snapshot and drawn before its name" {
+  with_zan_test_globals(fn() {
+    let store = csx_store([])
+    store.apply_snapshot(parse_snapshot_json(csx_snapshot(icon="icon:heart")))
+    debug_assert(store.space_signal("sp-work").get().icon == "icon:heart" && store.space_signal("sp-home").get().icon == "", "icons read")
+    let t = ui::Tester::tree(fn(root : view::View) -> Unit { build_sidebar_view(root, store) }, w=240.0, h=720.0, theme=lg::ui_theme)
+    t.draw()
+    let (hx, hy, _, hh) = t.get(view::Role::Button, label="Hide Pinned Tabs of Work").rect
+    // (the name's words in the Space's header row)
+    let name_x = fn() -> Double {
+      for d in t.drawn() {
+        if d.words == "Work" && d.y >= hy && d.y < hy + hh { return d.x }
+      }
+      -1.0
+    }
+    let with_icon = name_x()
+    store.apply_snapshot(parse_snapshot_json(csx_snapshot()))
+    t.draw()
+    let without = name_x()
+    debug_assert(with_icon > without && without > hx, "the name moves over for the icon (\{with_icon} vs \{without})")
+    debug_assert(shell_ui::shell_space_icon_glyph("icon:heart") == Some("heart-filled") && shell_ui::shell_space_icon_glyph("icon:nope") is None, "glyphs")
+    t.dispose()
+  })
+}
+
+test "Create a Space fits a narrow sidebar: the pickers stay inside it, their shadows unclipped" {
+  with_zan_test_globals(fn() {
+    for w in [200.0, 220.0] {
+      let store = csx_store([])
+      let t = ui::Tester::tree(fn(root : view::View) -> Unit { build_sidebar_view(root, store) }, w=w, h=720.0, theme=lg::ui_theme)
+      zan_open_create_space(store)
+      t.run_for(300.0)
+      for which in ["Space Icon", "Profile: Personal"] {
+        t.click(view::Role::Button, label=which)
+        t.run_for(300.0)
+        let (x, _, cw, _) = t.get(if which == "Space Icon" { view::Role::Dialog } else { view::Role::Menu }, label=if which == "Space Icon" { "Space Icon" } else { "Profiles" }).rect
+        debug_assert(x >= 0.0 && x + cw <= w, "\{which} at \{w}: \{x}+\{cw} inside")
+        t.assert_shadow_clip(sigma=2.5, include_viewport=true, label="create-space-\{which}-\{w}")
+        t.key(ui::key_escape)
+        t.run_for(300.0)
+      }
+      t.dispose()
+    }
+  })
+}
+
+test "Create a Space and the Library never lie over the sidebar together" {
+  with_zan_test_globals(fn() {
+    let store = csx_store([])
+    let t = ui::Tester::tree(fn(root : view::View) -> Unit { build_sidebar_view(root, store) }, w=240.0, h=720.0, theme=lg::ui_theme)
+    t.draw()
+    zan_open_create_space(store)
+    t.run_for(300.0)
+    t.click(view::Role::Button, label="Library")
+    t.run_for(400.0)
+    debug_assert(store.library_open.get() && !zan_create_space_on(store) && shell_ui::space_theme_draft_of("w-cs") is None, "the Library closes Create a Space")
+    zan_open_create_space(store)
+    t.run_for(400.0)
+    debug_assert(!store.library_open.get() && zan_create_space_on(store), "Create a Space closes the Library")
+    zan_close_new_space(store)
+    t.dispose()
+  })
+}
