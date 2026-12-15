@@ -1,11 +1,19 @@
-// "Import from Arc" in Settings > General (the Command Bar's "Import from Arc…" opens it): one press finds Arc's data
-// (when it is not where Arc keeps it, Choose File… asks for its StorableSidebar.json), then a switch per kind with what
-// Arc holds, all on; Import brings over what stays on and says what came over. The host (`arcImportScan`, `arcImportPick`, `arcImportRun`) reads Arc and writes Zan;
-// nothing of it in private windows.
+// "Import from Arc": one window in Settings' place (`openCommandOverlay`, scope "import": the empty tab's card, the
+// Command Bar's "Import from Arc…", Settings > General's row) walks through it: what to bring over, the Mac's keychain
+// when passwords come, each kind as it comes over, Arc's extensions, and a last word. The host (`arcImportScan`,
+// `arcImportPick`, `arcImportRun`, `arcImportExtensions`, `setDefaultBrowser`) reads Arc and writes Zan; nothing of it
+// in private windows.
 
+import "dmath"
+import "headless"
+import "icons"
 import "json"
 import "lg"
+import "paint"
+import "pixels"
 import "shell_ui"
+import "signals"
+import "text"
 import "ui"
 import "view"
 
@@ -15,6 +23,15 @@ pub let ARC_FOUND : Int = 2
 pub let ARC_IMPORTING : Int = 3
 pub let ARC_DONE : Int = 4
 pub let ARC_MISSING : Int = 5
+///| The empty tab's card put away (its × or the window's last word).
+pub let ARC_HIDDEN : Int = 6
+
+///| The window's steps (`ArcImport.step`; 0: not open).
+pub let ARC_STEP_PICK : Int = 1
+pub let ARC_STEP_KEYCHAIN : Int = 2
+pub let ARC_STEP_IMPORT : Int = 3
+pub let ARC_STEP_EXTENSIONS : Int = 4
+pub let ARC_STEP_DONE : Int = 5
 
 ///| Counts as the host gives them: what Arc holds (scan) or what came over (run).
 #derive(Eq)
@@ -25,25 +42,143 @@ pub struct ArcCounts {
   pub archived : Int
   pub bookmarks : Int
   pub settings : Int
+  pub history : Int
+  pub passwords : Int
+  ///| Arc's own: Boosts, Air Traffic Control's rules, search engines (a host that reads them says).
+  pub boosts : Int
+  pub atc : Int
+  pub engines : Int
 }
 
 #derive(Eq)
 pub struct ArcImport {
   pub phase : Int
+  ///| What Arc holds (the look's answer), and what came over (the import's; the look's till then).
+  pub held : ArcCounts
   pub counts : ArcCounts
   pub error : String
-  ///| The kinds switched off ("spaces", "favorites", "bookmarks", "archive", "settings").
-  pub off : Array[String]
+  pub step : Int
+  ///| Arc's extensions (id, name).
+  pub extensions : Array[(String, String)]
+  pub platform : String
+  pub is_default : Bool
+  pub denied : Bool
+  ///| Passwords Arc holds that could not be read (Windows' app-bound ones).
+  pub pw_skipped : Int
+  ///| Set as the default browser: 0 not asked, 1 asking, 2 done, 3 Windows' settings opened for it, 4 not yet (a Mac's
+  ///| question said no to: it can be asked again).
+  pub made_default : Int
 }
+
+let arc_none : ArcCounts = ArcCounts::{ spaces: 0, pinned: 0, favorites: 0, archived: 0, bookmarks: 0, settings: 0, history: 0, passwords: 0, boosts: 0, atc: 0, engines: 0 }
 
 pub fn arc_import_idle() -> ArcImport {
-  ArcImport::{ phase: ARC_IDLE, counts: ArcCounts::{ spaces: 0, pinned: 0, favorites: 0, archived: 0, bookmarks: 0, settings: 0 }, error: "", off: [] }
+  ArcImport::{
+    phase: ARC_IDLE, held: arc_none, counts: arc_none, error: "", step: 0, extensions: [], platform: "",
+    is_default: false, denied: false, pw_skipped: 0, made_default: 0,
+  }
 }
 
-let arc_kw : String = "general import from arc; import…; browser migrate move switch spaces pinned tabs bookmarks favorites archive preferences"
+let arc_kw : String = "general import from arc; import…; browser migrate move switch spaces pinned tabs bookmarks favorites history passwords extensions archive preferences"
 
 pub fn arc_import_matches(store : SidebarStore, query : String) -> Bool {
   !store.is_off_the_record.get() && shell_ui::shell_settings_matches_filter(query, arc_kw)
+}
+
+///| The kinds as the window shows them: key, name, icon.
+let arc_kinds : Array[(String, String, String)] = [
+  ("spaces", "Spaces & Tabs", shell_ui::ICON_LAYERS), ("bookmarks", "Bookmarks", shell_ui::ICON_BOOKMARK),
+  ("history", "History", shell_ui::ICON_CLOCK), ("passwords", "Passwords", shell_ui::ICON_LOCK),
+  ("favorites", "Favorites", shell_ui::ICON_STAR), ("archive", "Archive & Settings", shell_ui::ICON_ARCHIVE),
+  ("extras", "Boosts & Rules", shell_ui::ICON_ZAP),
+]
+
+///| Each kind's word in an import, a signal of its own (the pill it is read by woken alone): "" waiting, "running",
+///| "done", "error", "skipped", "denied" (the keychain said no).
+pub fn arc_words_new() -> Map[String, signals::Signal[String]] {
+  let m : Map[String, signals::Signal[String]] = Map::new()
+  for k in arc_kinds { m.set(k.0, signals::signal("")) }
+  m
+}
+
+fn arc_word(store : SidebarStore, key : String) -> String {
+  match store.arc_words.get(key) { Some(w) => w.get(); None => "" }
+}
+
+fn arc_say(store : SidebarStore, key : String, word : String) -> Unit {
+  match store.arc_words.get(key) { Some(w) => if w.untracked() != word { w.set(word) }; None => () }
+}
+
+///| The kinds a look found worth a pill: all six, Arc's own extras only where it holds some.
+fn arc_kinds_for(c : ArcCounts) -> Array[(String, String, String)] {
+  let out : Array[(String, String, String)] = []
+  for k in arc_kinds { if k.0 != "extras" || arc_kind_count(c, k.0) > 0 { out.push(k) } }
+  out
+}
+
+fn arc_num(n : Int) -> String {
+  if n < 1000 { return n.to_string() }
+  let r = (n % 1000).to_string()
+  arc_num(n / 1000) + "," + "000".slice(0, 3 - r.length()) + r
+}
+
+fn arc_plural(n : Int, one : String) -> String {
+  arc_num(n) + " " + one + (if n == 1 { "" } else { "s" })
+}
+
+fn arc_kind_count(c : ArcCounts, key : String) -> Int {
+  if key == "spaces" { c.spaces + c.pinned } else if key == "bookmarks" { c.bookmarks } else if key == "history" { c.history }
+  else if key == "passwords" { c.passwords } else if key == "favorites" { c.favorites } else if key == "archive" { c.archived + c.settings }
+  else { c.boosts + c.atc + c.engines }
+}
+
+fn arc_kind_value(c : ArcCounts, key : String) -> String {
+  if key == "spaces" { arc_plural(c.spaces, "Space") + " · " + arc_plural(c.pinned, "tab") }
+  else if key == "archive" {
+    if c.archived > 0 && c.settings > 0 { arc_plural(c.archived, "tab") + " · " + arc_plural(c.settings, "setting") }
+    else if c.archived > 0 { arc_plural(c.archived, "archived tab") } else { arc_plural(c.settings, "setting") }
+  } else if key == "extras" {
+    let parts : Array[String] = []
+    for p in [(c.boosts, "Boost"), (c.atc, "rule"), (c.engines, "search engine")] { if p.0 > 0 { parts.push(arc_plural(p.0, p.1)) } }
+    parts.join(" · ")
+  } else { arc_num(arc_kind_count(c, key)) }
+}
+
+///| Counts in a line: "4 Spaces · 37 tabs · 8 Favorites" (what comes to none left out; past `most`, "and more").
+pub fn arc_summary(c : ArcCounts, most~ : Int = 9) -> String {
+  let parts : Array[String] = []
+  let mut more = false
+  for p in [(c.spaces, "Space"), (c.pinned, "tab"), (c.favorites, "Favorite"), (c.bookmarks, "bookmark"), (c.history, "history item"),
+      (c.passwords, "password"), (c.archived, "archived tab"), (c.settings, "setting"), (c.boosts, "Boost"), (c.atc, "Air Traffic Control rule"),
+      (c.engines, "search engine")] {
+    if p.0 > 0 && parts.length() == most { more = true }
+    if p.0 > 0 && parts.length() < most { parts.push(arc_plural(p.0, p.1)) }
+  }
+  parts.join(" · ") + (if more { " and more" } else { "" })
+}
+
+///| A kind Arc holds, not switched off (`arc_off`: each kind's switch read alone).
+fn arc_on(store : SidebarStore, a : ArcImport, key : String) -> Bool {
+  arc_kind_count(a.held, key) > 0 && !store.arc_off.has(key)
+}
+
+///| Whether a kind Arc holds is still switched on (else there is nothing to import).
+fn arc_any_on(store : SidebarStore, a : ArcImport) -> Bool {
+  for k in arc_kinds { if arc_on(store, a, k.0) { return true } }
+  false
+}
+
+///| The Mac asks for its keychain before Arc's passwords come over.
+fn arc_asks_keychain(store : SidebarStore, a : ArcImport) -> Bool {
+  a.platform == "macos" && arc_on(store, a, "passwords")
+}
+
+///| How an import ended: 0 all of it, 1 some of it (a kind refused or denied), 2 none of it.
+fn arc_outcome(store : SidebarStore, a : ArcImport) -> Int {
+  if arc_summary(a.counts) == "" { return 2 }
+  if a.error != "" { return 1 }
+  for k in arc_kinds { let w = arc_word(store, k.0); if w == "error" || w == "denied" { return 1 } }
+  0
 }
 
 #derive(Json)
@@ -51,127 +186,791 @@ struct ArcRunParams {
   spaces : Bool
   favorites : Bool
   bookmarks : Bool
+  history : Bool
+  passwords : Bool
   archive : Bool
   settings : Bool
+  boosts : Bool
+  #json(rename = "atcRules")
+  atc_rules : Bool
+  #json(rename = "searchEngines")
+  search_engines : Bool
 }
 
-fn arc_set(store : SidebarStore, phase : Int, method : String, params : String, off : Array[String]) -> Unit {
-  store.arc_import.set(ArcImport::{ ..store.arc_import.get(), phase, off, error: "" })
-  (store.invoke)(method, params)
-}
-
-///| The row's press: import what stays switched on when Arc's data was found, ask for Arc's file when it was not where
-///| Arc keeps it, else look for it (each kind switched on again).
-pub fn arc_import_go(store : SidebarStore) -> Unit {
-  let a = store.arc_import.get()
-  if a.phase == ARC_SCANNING || a.phase == ARC_IMPORTING {
-    return
-  } else if a.phase == ARC_FOUND {
-    let on = fn(k : String) { !a.off.contains(k) }
-    arc_set(store, ARC_IMPORTING, "arcImportRun", json::to_string(ArcRunParams::{
-      spaces: on("spaces"), favorites: on("favorites"), bookmarks: on("bookmarks"), archive: on("archive"), settings: on("settings"),
-    }), a.off)
-  } else {
-    arc_set(store, ARC_SCANNING, if a.phase == ARC_MISSING { "arcImportPick" } else { "arcImportScan" }, "{}", [])
-  }
-}
-
-///| Whether a kind Arc holds is still switched on (else there is nothing to import).
-fn arc_any_on(a : ArcImport) -> Bool {
-  let c = a.counts
-  for p in [("spaces", c.spaces), ("favorites", c.favorites), ("bookmarks", c.bookmarks), ("archive", c.archived), ("settings", c.settings)] {
-    if p.1 > 0 && !a.off.contains(p.0) { return true }
-  }
-  false
+#derive(Json)
+struct ArcExtensionParams {
+  ids : Array[String]
 }
 
 fn arc_count(v : json::JsonValue, key : String) -> Int {
   json::as_int(json::obj_get(v, key).unwrap_or(json::JsonValue::JNull)).unwrap_or(0L).to_int()
 }
 
-///| Counts in a line: "4 Spaces · 37 tabs · 8 Favorites · 5 settings" (what comes to none left out).
-pub fn arc_summary(c : ArcCounts) -> String {
-  let parts : Array[String] = []
-  for p in [(c.spaces, "Space"), (c.pinned, "tab"), (c.favorites, "Favorite"), (c.bookmarks, "bookmark"), (c.archived, "archived tab"), (c.settings, "setting")] {
-    if p.0 > 0 { parts.push(p.0.to_string() + " " + p.1 + (if p.0 == 1 { "" } else { "s" })) }
+fn arc_set(store : SidebarStore, a : ArcImport, method : String, params : String) -> Unit {
+  store.arc_import.set(a)
+  (store.invoke)(method, params)
+}
+
+///| The window's way in: a fresh look at Arc's data (or the import still under way).
+pub fn arc_import_open(store : SidebarStore) -> Unit {
+  let a = store.arc_import.get()
+  if a.phase == ARC_IMPORTING {
+    store.arc_import.set(ArcImport::{ ..a, step: ARC_STEP_IMPORT })
+  } else {
+    store.arc_off.set([])
+    arc_set(store, ArcImport::{ ..arc_import_idle(), step: ARC_STEP_PICK, phase: ARC_SCANNING }, "arcImportScan", "{}")
   }
-  parts.join(" · ")
 }
 
-fn arc_plural(n : Int, one : String) -> String {
-  n.to_string() + " " + one + (if n == 1 { "" } else { "s" })
+///| Arc's data from another folder (its StorableSidebar.json asked for).
+pub fn arc_import_pick(store : SidebarStore) -> Unit {
+  let a = store.arc_import.get()
+  if a.phase != ARC_SCANNING && a.phase != ARC_IMPORTING {
+    arc_set(store, ArcImport::{ ..a, phase: ARC_SCANNING, error: "" }, "arcImportPick", "{}")
+  }
 }
 
-///| The host's answer to `arcImportScan` / `arcImportPick` / `arcImportRun`.
+///| The import of what stays on (passwords too, unless skipped); with nothing left on, back to the pick.
+fn arc_run(store : SidebarStore, skip_passwords : Bool) -> Unit {
+  let a = store.arc_import.get()
+  if skip_passwords { store.arc_off.add("passwords") }
+  if !arc_any_on(store, a) {
+    store.arc_import.set(ArcImport::{ ..a, step: ARC_STEP_PICK })
+    return
+  }
+  let on = fn(k : String) { arc_on(store, a, k) }
+  for k in arc_kinds { arc_say(store, k.0, "") }
+  arc_set(store, ArcImport::{ ..a, phase: ARC_IMPORTING, step: ARC_STEP_IMPORT, error: "", denied: false, pw_skipped: 0 },
+    "arcImportRun", json::to_string(ArcRunParams::{
+      spaces: on("spaces"), favorites: on("favorites"), bookmarks: on("bookmarks"), history: on("history"),
+      passwords: on("passwords"), archive: on("archive") && a.held.archived > 0, settings: on("archive") && a.held.settings > 0,
+      boosts: on("extras") && a.held.boosts > 0, atc_rules: on("extras") && a.held.atc > 0, search_engines: on("extras") && a.held.engines > 0,
+    }))
+}
+
+///| Arc's own: put away for good (the empty tab's card with it).
+fn arc_put_away(store : SidebarStore) -> Unit {
+  store.arc_import.set(ArcImport::{ ..arc_import_idle(), phase: ARC_HIDDEN })
+  (store.invoke)("arcImportDismiss", "{}")
+}
+
+///| The window's main button (and Return): on to the next step.
+pub fn arc_import_next(store : SidebarStore, close : () -> Unit) -> Unit {
+  let a = store.arc_import.get()
+  if a.step == ARC_STEP_PICK {
+    if a.phase == ARC_FOUND && arc_any_on(store, a) {
+      if arc_asks_keychain(store, a) { store.arc_import.set(ArcImport::{ ..a, step: ARC_STEP_KEYCHAIN }) } else { arc_run(store, false) }
+    } else if a.phase == ARC_MISSING { arc_import_pick(store) }
+    else if a.phase == ARC_IDLE { arc_import_open(store) }
+  } else if a.step == ARC_STEP_KEYCHAIN {
+    arc_run(store, false)
+  } else if a.step == ARC_STEP_IMPORT && a.phase == ARC_DONE && arc_outcome(store, a) == 2 {
+    arc_run(store, false)
+  } else if a.step == ARC_STEP_IMPORT && a.phase == ARC_DONE {
+    store.arc_import.set(ArcImport::{ ..a, step: if a.extensions.length() > 0 { ARC_STEP_EXTENSIONS } else { ARC_STEP_DONE } })
+  } else if a.step == ARC_STEP_EXTENSIONS {
+    let ids : Array[String] = []
+    for e in a.extensions { if !store.arc_ext_off.peek(e.0) && ids.length() < 50 { ids.push(e.0) } }
+    if ids.length() > 0 {
+      arc_set(store, ArcImport::{ ..a, step: ARC_STEP_DONE }, "arcImportExtensions", json::to_string(ArcExtensionParams::{ ids, }))
+    }
+  } else if a.step == ARC_STEP_DONE {
+    arc_put_away(store)
+    close()
+  }
+}
+
+///| The host's answer to `arcImportScan` / `arcImportPick` / `arcImportRun` / `setDefaultBrowser`.
 pub fn arc_import_reply(store : SidebarStore, method : String, ok : Bool, payload : String) -> Unit {
   let cur = store.arc_import.get()
+  if method == "arcImportDismiss" || method == "arcImportExtensions" || cur.phase == ARC_HIDDEN {
+    return
+  }
+  if method == "setDefaultBrowser" {
+    let set = json::as_bool(json::obj_get(json::parse(payload).unwrap_or(json::JsonValue::JNull), "isDefault").unwrap_or(json::JsonValue::JNull)).unwrap_or(ok)
+    store.arc_import.set(ArcImport::{ ..cur, made_default: if !ok { 0 } else if set { 2 } else if cur.platform == "windows" { 3 } else { 4 } })
+    return
+  }
   let v = json::parse(payload).unwrap_or(json::JsonValue::JNull)
   let code = json::as_str(v).unwrap_or("")
   let counts = ArcCounts::{
     spaces: arc_count(v, "spaces"), pinned: arc_count(v, "pinned"), favorites: arc_count(v, "favorites"),
     archived: arc_count(v, "archived"), bookmarks: arc_count(v, "bookmarks"), settings: arc_count(v, "settings"),
+    history: arc_count(v, "history"),
+    // (a look's passwords that cannot come over, `passwordsAvailable` false, count as none)
+    passwords: if method != "arcImportRun" && json::as_bool(json::obj_get(v, "passwordsAvailable").unwrap_or(json::JsonValue::JNull)) == Some(false) { 0 }
+      else { arc_count(v, "passwords") },
+    boosts: arc_count(v, "boosts"), atc: arc_count(v, "atcRules"), engines: arc_count(v, "searchEngines"),
   }
   let found = ok && arc_summary(counts) != ""
-  let said = json::as_str(json::obj_get(v, "error").unwrap_or(json::JsonValue::JNull)).unwrap_or("")
+  let said = fn(key : String) { json::as_str(json::obj_get(v, key).unwrap_or(json::JsonValue::JNull)).unwrap_or("") }
   if method == "arcImportRun" {
-    let error = if ok { "" } else if code != "" { code } else if said != "" { said } else { "import_failed" }
-    store.arc_import.set(ArcImport::{ ..cur, phase: ARC_DONE, counts, error })
-  } else if !ok && code != "arc_not_found" && code != "pick_cancelled" {
-    // (not a look's answer: the picker already open, the Profile not ready; nothing held, the press can be made again)
+    let error = if ok { "" } else if code != "" { code } else if said("error") != "" { said("error") } else { "import_failed" }
+    let denied = json::as_bool(json::obj_get(v, "passwordsDenied").unwrap_or(json::JsonValue::JNull)).unwrap_or(false)
+    // (each kind's last word: what the host said, else as the answer says; what came to none of a refused import refused)
+    for k in arc_kinds {
+      let w = arc_word(store, k.0)
+      if arc_on(store, cur, k.0) && (w == "" || w == "running") {
+        arc_say(store, k.0, if k.0 == "passwords" && denied { "denied" } else if !ok && arc_kind_count(counts, k.0) == 0 { "error" } else { "done" })
+      }
+    }
+    store.arc_import.set(ArcImport::{ ..cur, phase: ARC_DONE, counts, error, denied, pw_skipped: arc_count(v, "passwordsSkipped") })
+  } else if !ok && code == "pick_cancelled" {
+    store.arc_import.set(ArcImport::{ ..cur, phase: if arc_summary(cur.held) != "" { ARC_FOUND } else { ARC_MISSING } })
+  } else if !ok && code != "arc_not_found" {
+    // (the picker already open, the Profile not ready: nothing held, the press can be made again)
     store.arc_import.set(ArcImport::{ ..cur, phase: ARC_IDLE, error: if code == "busy" { "" } else { code } })
   } else {
-    store.arc_import.set(ArcImport::{ ..cur, phase: if found { ARC_FOUND } else { ARC_MISSING }, counts, error: if ok && !found { "nothing to import" } else { "" } })
+    let exts : Array[(String, String)] = []
+    for e in json::as_arr(json::obj_get(v, "extensions").unwrap_or(json::JsonValue::JNull)).unwrap_or([]) {
+      let id = json::as_str(json::obj_get(e, "id").unwrap_or(json::JsonValue::JNull)).unwrap_or("")
+      let name = json::as_str(json::obj_get(e, "name").unwrap_or(json::JsonValue::JNull)).unwrap_or("")
+      if id != "" { exts.push((id, if name != "" { name } else { id })) }
+    }
+    store.arc_off.set([])
+    store.arc_ext_off.set([])
+    store.arc_import.set(ArcImport::{
+      ..cur, phase: if found { ARC_FOUND } else { ARC_MISSING }, held: counts, counts, error: if ok && !found { "nothing to import" } else { "" },
+      extensions: exts, platform: said("platform"),
+      is_default: json::as_bool(json::obj_get(v, "isDefaultBrowser").unwrap_or(json::JsonValue::JNull)).unwrap_or(false),
+    })
   }
 }
 
-///| A kind's row: what it is, how much, and (until imported) its switch, on to begin with.
-fn arc_kind_row(g : view::View, store : SidebarStore, key : String, icon : String, label : String, value : (ArcCounts) -> String, count : (ArcCounts) -> Int) -> Unit {
-  let st = fn() { store.arc_import.get() }
-  g.show(fn() { (st().phase == ARC_FOUND || st().phase == ARC_IMPORTING || st().phase == ARC_DONE) && count(st().counts) > 0 }, at_once=true, fn(slot : view::View) -> Unit {
-    let _ = slot.gap(0.0)
-    shell_ui::shell_settings_rule(slot)
-    shell_ui::shell_settings_row(slot, icon, label, fn(tr : view::View) -> Unit {
-      let _ = <ui::Text in={tr} size={13.0} lines={1} color_by=>{lg::surface_in(tr).ink_secondary} text_by=>{value(st().counts)} />
-      tr.show(fn() { st().phase != ARC_DONE }, at_once=true, fn(sw : view::View) -> Unit {
-        let turn = fn(on : Bool) -> Unit {
-          let off : Array[String] = if on { [] } else { [key] }
-          for k in st().off { if k != key { off.push(k) } }
-          store.arc_import.set(ArcImport::{ ..st(), off })
-        }
-        let _ = shell_ui::shell_settings_toggle(sw, fn() { !st().off.contains(key) }, turn, fn() { "Import " + label + ": " + (if st().off.contains(key) { "Off" } else { "On" }) })
-      })
-    }, icon_by=fn() { if st().phase == ARC_DONE && st().error == "" { shell_ui::ICON_CHECK } else { icon } })
+///| The snapshot's `arcImportProgress` (the whole list each time, a kind missing from it still waiting), taken in
+///| while an import is under way: two of Arc's kinds share a pill ("pinned" Spaces', "settings" the archive's), a
+///| skipped one never hiding the other's word.
+pub fn arc_import_progress(store : SidebarStore, words : Array[(String, String, Int)]) -> Unit {
+  let a = store.arc_import.untracked()
+  if a.phase != ARC_IMPORTING && a.phase != ARC_DONE { return }
+  let next : Array[(String, String)] = []
+  for w in words {
+    let key = if w.0 == "pinned" { "spaces" } else if w.0 == "settings" { "archive" }
+      else if w.0 == "boosts" || w.0 == "atcRules" || w.0 == "searchEngines" { "extras" } else { w.0 }
+    let mut at = -1
+    for i in 0..<next.length() { if next[i].0 == key { at = i } }
+    if at < 0 { next.push((key, w.1)) } else if w.1 != "skipped" && (next[at].1 == "skipped" || next[at].1 == "done") { next[at] = (key, w.1) }
+  }
+  signals::batch(fn() { for w in next { arc_say(store, w.0, w.1) } })
+}
+
+// What the window is made of.
+
+fn arc_text(p : view::View, size : Double, s : () -> String, ink : (lg::SurfacePalette) -> Int64, weight~ : Int = 400, lines~ : Int = 1) -> Unit {
+  let _ = <ui::Text in={p} size={size} weight={weight} lines={lines} wrap={lines != 1} color_by=>{ink(lg::surface_in(p))} text_by=>{s()} />
+}
+
+///| A step's title, set as Dia sets one: a serif face, large, close.
+fn arc_title(p : view::View, s : () -> String) -> Unit {
+  let _ = p.box(fn(t : view::View) -> Unit {
+    let _ = t.words_runs(view::Live::By(fn() { [text::span(s(), weight=600, serif=true)] }), look=view::WordsLook::of(26.0, weight=600, wrap=true))
+    let _ = t.ink(view::Live::By(fn() { lg::surface_in(t).ink }))
   })
 }
 
-///| Settings > General: the row and its press; once Arc's data is found, a switch per kind; what it did said under it.
-pub fn build_arc_import(parent : view::View, store : SidebarStore, matches : (String) -> Bool) -> Unit {
+///| A box on, ink filled with a tick in the ground's colour; off, an outline.
+fn arc_check(p : view::View, on : () -> Bool) -> Unit {
+  let _ = p.box(fn(b : view::View) -> Unit {
+    let _ = b.width(18.0).height(18.0).radius(5.0).center().shrink(0.0).points(false)
+    .ground(view::Live::By(fn() { if on() { lg::surface_in(b).ink } else { 0L } }))
+    .edge(view::Live::By(fn() { if on() { (0.0, 0L) } else { (1.5, lg::surface_in(b).ink_tertiary) } }))
+    b.show(on, at_once=true, fn(k : view::View) -> Unit {
+      let _ = shell_ui::shell_icon(k, shell_ui::ICON_CHECK, size=13.0, color_by=fn() { lg::surface_in(k).card }, weight=icons::IconWeight::Semibold)
+    })
+  })
+}
+
+///| A pill: rounded, a hairline round it (darker while it is the one that counts), muted while it does not.
+///| What it holds (`body`) in the middle of it, an icon or a box beside two lines on the first.
+fn arc_pill_look(p : view::View, lit : () -> Bool, hovered : () -> Bool, h : Double, body : (view::View) -> Unit) -> Unit {
+  let _ = p.box(fn(i : view::View) -> Unit {
+    let _ = i.fill().row(true).lines_up(Some(view::Along::Middle)).lines_up_first_line(true).gap(10.0)
+    body(i)
+  })
+  let _ = p.row(true).lines_up(Some(view::Along::Middle)).height(h).padding((14.0, 0.0, 14.0, 0.0)).radius(12.0)
+  .ground(view::Live::By(fn() {
+    let s = lg::surface_in(p)
+    let g = if lit() { s.card } else { shell_ui::shell_mix(s.card, s.card_secondary, 0.6) }
+    if hovered() { shell_ui::shell_mix(g, s.card_secondary, 0.5) } else { g }
+  }))
+  .edge(view::Live::By(fn() { (1.0, if lit() { lg::alpha(lg::surface_in(p).ink, 0.22) } else { lg::surface_in(p).separator }) }))
+}
+
+fn arc_two_lines(p : view::View, top : () -> String, under : () -> String, under_ink : (lg::SurfacePalette) -> Int64, dim : () -> Bool) -> Unit {
+  let _ = p.box(fn(col : view::View) -> Unit {
+    let _ = col.fill().gap(2.0)
+    arc_text(col, 13.0, top, fn(s) { if dim() { s.ink_tertiary } else { s.ink } }, weight=500)
+    col.show(fn() { under() != "" }, at_once=true, fn(u : view::View) -> Unit { arc_text(u, 12.0, under, under_ink) })
+  })
+}
+
+///| A pill that is a checkbox: what it is (an icon, its name, how much) and the box.
+fn arc_check_pill(g : view::View, icon : String, label : String, under : () -> String, on : () -> Bool, turn : (Bool) -> Unit, disabled~ : () -> Bool = fn() { false }, h~ : Double = 54.0) -> Unit {
+  let _ = headless::toggle(g, headless::ToggleKind::Checkbox, fn() { label }, on, turn, disabled=disabled, fn(p : view::View, tg : headless::Toggle) -> Unit {
+    let _ = p.focus_ring(view::Live::By(fn() { let t = ui::tree_theme(); Some((t.focus_w, t.focus_gap, lg::surface_in(p).accent)) }))
+    arc_pill_look(p, on, fn() { tg.hovered() && !disabled() }, h, fn(i : view::View) -> Unit {
+      if icon == "" { arc_check(i, on) } else {
+        let _ = shell_ui::shell_icon(i, icon, size=17.0, color_by=fn() { if disabled() { lg::surface_in(i).ink_tertiary } else { lg::surface_in(i).ink } })
+      }
+      arc_two_lines(i, fn() { label }, under, fn(s) { s.ink_secondary }, disabled)
+      if icon != "" { arc_check(i, on) }
+    })
+  })
+}
+
+///| A ring with a dot going round it once a second (still under reduced motion).
+fn arc_spinner(p : view::View) -> Unit {
+  let _ = p.box(fn(ring : view::View) -> Unit {
+    let _ = ring.width(14.0).height(14.0).radius(7.0).shrink(0.0).points(false)
+    .edge(view::Live::By(fn() { (1.75, lg::alpha(lg::surface_in(ring).ink_tertiary, 0.5)) }))
+    .says(view::said(view::Role::Status, label="Importing"))
+    let _ = ring.box(fn(dot : view::View) -> Unit {
+      let _ = dot.over(true, edges=(Some(5.0), Some(5.0), None, None)).width(4.0).height(4.0).radius(2.0)
+      .ground(view::Live::By(fn() { lg::surface_in(dot).ink_secondary }))
+      .offset(view::Live::By(fn() {
+        let a = (if ui::reduced_motion() { 0.125 } else { dot.cycle(1000.0) }) * 2.0 * 3.141592653589793
+        (5.0 * dmath::sin(a), 0.0 - 5.0 * dmath::cos(a))
+      }))
+    })
+  })
+}
+
+///| The window's buttons: the main one dark and wide with Return's mark, the other quiet.
+fn arc_button(p : view::View, label : () -> String, press : () -> Unit, main~ : Bool = true, disabled~ : () -> Bool = fn() { false }, w~ : Double = 0.0, keeps~ : Option[view::View] = None) -> Unit {
+  let _ = headless::button(p, label, fn(_) { if !disabled() { press() } }, disabled=disabled, fn(b : view::View, btn : headless::Button) -> Unit {
+    let _ = b.row(true).center().lines_up(Some(view::Along::Middle)).gap(8.0).height(42.0).radius(12.0).padding((18.0, 0.0, 18.0, 0.0))
+    .focus_ring(view::Live::By(fn() { let t = ui::tree_theme(); Some((t.focus_w, t.focus_gap, lg::surface_in(b).accent)) }))
+    .ground(view::Live::By(fn() {
+      let d = lg::is_dark_in(b)
+      let s = lg::surface_in(b)
+      let base = if main { if d { 0xF5F5F7FFL } else { 0x1C1C1EFFL } } else { shell_ui::shell_mix(s.card, s.card_secondary, 0.85) }
+      let lit = if btn.hovered() && !disabled() { shell_ui::shell_mix(base, if main { if d { 0x000000FFL } else { 0xFFFFFFFFL } } else { s.ink }, if main { 0.12 } else { 0.06 }) } else { base }
+      if disabled() { shell_ui::shell_mix(lit, s.card_secondary, 0.75) } else { lit }
+    }))
+    if w > 0.0 { let _ = b.width(w).shrink(0.0) } else { let _ = b.fill() }
+    let ink = fn(s : lg::SurfacePalette) -> Int64 {
+      if disabled() { s.ink_tertiary } else if main { if lg::is_dark_in(b) { 0x1C1C1EFFL } else { 0xFFFFFFFFL } } else { s.ink_secondary }
+    }
+    arc_text(b, 14.0, label, ink, weight=600)
+    // (the step's way on takes the focus as it comes to be pressed, unless one of the step's own has it: Return
+    // presses it, Tab goes on from it)
+    if main {
+      b.reacts(fn() { (disabled(), label()) }, fn(now : (Bool, String)) {
+        if !now.0 { signals::after_flush(fn() { if b.alive() && !(match keeps { Some(k) => k.has_focus_within(); None => false }) { let _ = b.ask_focus() } }) }
+      })
+    }
+    if main { let _ = <ui::Text in={b} size={14.0} weight={500} color_by=>{lg::alpha(ink(lg::surface_in(b)), 0.72)} text={"↵"} /> }
+  })
+}
+
+///| A quiet link under the buttons.
+fn arc_link(p : view::View, label : () -> String, press : () -> Unit) -> Unit {
+  let _ = headless::button(p, label, fn(_) { press() }, fn(b : view::View, btn : headless::Button) -> Unit {
+    let _ = b.padding((6.0, 3.0, 6.0, 3.0)).radius(6.0)
+    .focus_ring(view::Live::By(fn() { let t = ui::tree_theme(); Some((t.focus_w, t.focus_gap, lg::surface_in(b).accent)) }))
+    arc_text(b, 12.5, label, fn(s) { if btn.hovered() { s.ink } else { s.ink_secondary } }, weight=500)
+  })
+}
+
+///| A step: its title, a line under it, what it holds (growing), its buttons along the foot.
+fn arc_page(left : view::View, when : () -> Bool, title : () -> String, line : () -> String, body : (view::View) -> Unit, foot : (view::View) -> Unit) -> Unit {
+  left.show(when, at_once=true, fn(page : view::View) -> Unit {
+    let _ = page.fill()
+    arc_title(page, title)
+    let _ = page.box(fn(l : view::View) -> Unit {
+      let _ = l.padding((0.0, 10.0, 0.0, 0.0)).row(true).gap(8.0).lines_up(Some(view::Along::Middle))
+      arc_text(l, 14.0, line, fn(s) { s.ink_secondary }, lines=3)
+    })
+    let _ = page.box(fn(b : view::View) -> Unit {
+      let _ = b.fill().padding((0.0, 20.0, 0.0, 14.0))
+      body(b)
+    })
+    let _ = page.box(fn(f : view::View) -> Unit {
+      let _ = f.row(true).gap(10.0).lines_up(Some(view::Along::Middle))
+      foot(f)
+    })
+  })
+}
+
+// The pictures on the right: a soft wash in the Space's way, and what the step is about drawn over it.
+
+fn arc_disc(cx : Double, cy : Double, r : Double) -> (Array[Double], Bool) {
+  let pts : Array[Double] = []
+  for i in 0..<48 {
+    let a = i.to_double() / 48.0 * 2.0 * 3.141592653589793
+    pts.push(cx + r * dmath::cos(a))
+    pts.push(cy + r * dmath::sin(a))
+  }
+  (pts, true)
+}
+
+///| Zan's mark (`site/public/favicon.svg`): a rounded square with a Z, `k` times 44pt across, about (cx, cy).
+fn arc_zan_mark(cx : Double, cy : Double, k : Double, ink : Int64) -> Array[paint::Line] {
+  let pi = 3.141592653589793
+  let sq : Array[(Double, Double)] = []
+  for c in [(11.0, -11.0, -0.5), (11.0, 11.0, 0.0), (-11.0, 11.0, 0.5), (-11.0, -11.0, 1.0)] {
+    for p in paint::arc(cx + c.0 * k, cy + c.1 * k, 11.0 * k, from=c.2 * pi, sweep=pi / 2.0) { sq.push(p) }
+  }
+  sq.push(sq[0])
+  [paint::line(sq, width=1.8 * k, color=ink),
+   paint::line([(cx - 8.25 * k, cy - 7.6 * k), (cx + 8.25 * k, cy - 7.6 * k), (cx - 8.25 * k, cy + 7.6 * k), (cx + 8.25 * k, cy + 7.6 * k)], width=2.2 * k, color=ink)]
+}
+
+///| Arc's mark (Simple Icons, CC0; 24 by 24): filled even-odd, it draws as the outline of Arc's ribbon `A`.
+let arc_mark : String = "M23.9371 8.5089c.1471-.7147.0367-1.4661-.3364-2.0967-.4203-.7094-1.1035-1.1876-1.9075-1.3506a2.9178 2.9178 0 0 0-.5623-.0578h-.0105c-1.3768 0-2.5329.988-2.8061 2.3385-.1629.7935-.4782 1.5607-.9196 2.2701a.263.263 0 0 1-.2363.1205.2627.2627 0 0 1-.2209-.1468l-2.8587-5.9906c-.3626-.762-1.0142-1.361-1.8235-1.5975-1.3873-.4099-2.8166.2838-3.4052 1.524L5.897 9.7333c-.0788.1629-.31.1576-.3784-.0053v-.0052a2.8597 2.8597 0 0 0-2.6642-1.7972c-.3784 0-.7515.0736-1.1088.2207-1.4714.6148-2.1283 2.349-1.5187 3.8203.557 1.3295 1.4714 2.5855 2.659 3.668.084.0788.1103.1997.063.3048l-.9563 2.0074c-.6727 1.4188-.1314 3.1477 1.2664 3.8571.4099.2049.846.31 1.298.31 1.1035 0 2.123-.6411 2.5959-1.6395l.825-1.7289a.254.254 0 0 1 .3048-.1366c1.0037.2732 2.0127.4204 3.0058.4204 1.1193 0 2.2229-.1682 3.2896-.4782a.2626.2626 0 0 1 .3101.1366l.8145 1.7131c.4834 1.0195 1.4924 1.7131 2.6169 1.7184.4572 0 .8986-.0999 1.3138-.3101 1.403-.7094 1.939-2.4435 1.2664-3.8676L19.875 15.787c-.0473-.1051-.0263-.226.0578-.3048 1.9864-1.8497 3.4525-4.2723 4.0043-6.9733ZM6.2121 20.0172a1.835 1.835 0 0 1-.6764.7622 1.8352 1.8352 0 0 1-.9788.2835c-.2733 0-.5518-.063-.8093-.1891-.9038-.4467-1.2454-1.5713-.8093-2.4804l.7935-1.6658c.0684-.1471.2575-.1997.3837-.1051.1681.1209.3415.2365.5202.3521.6989.4467 1.4293.825 2.1808 1.1351.1419.0578.205.2154.1419.352l-.7462 1.5555Zm5.0763-2.0442c-4.2092 0-8.6548-2.8534-10.1262-6.4951a1.8286 1.8286 0 0 1 1.009-2.3805c.2259-.0893.4571-.1366.683-.1366.7252 0 1.4084.431 1.6974 1.1456.9196 2.2806 4.0043 4.2092 6.7368 4.2092.4204 0 .8408-.042 1.256-.1156a.2643.2643 0 0 1 .2837.1419l1.3768 2.9007c.0683.1471-.0105.3205-.1629.3626-.8986.2365-1.8182.3678-2.7536.3678Zm-.599-4.9291.6358-1.3348c.0526-.1051.205-.1051.2575 0l.6201 1.3033c.042.0841-.0158.1891-.1051.2049-.268.0368-.536.0578-.7988.0578a5.0634 5.0634 0 0 1-.4887-.0263c-.1103-.0157-.1629-.1208-.1208-.2049Zm8.4604 7.8246a1.831 1.831 0 0 1-2.0329-.2788 1.8292 1.8292 0 0 1-.4316-.5778l-4.987-10.4836c-.0998-.2102-.3994-.2102-.4939 0l-1.545 3.2529a.2623.2623 0 0 1-.3205.1366c-1.051-.3626-2.0495-.9774-2.7904-1.7184a.2552.2552 0 0 1-.0473-.2943l3.3421-7.031c.1156-.247.2943-.4677.5203-.6201 1.051-.6884 2.2806-.2575 2.7378.7041l6.8577 14.4248c.4309.9144.0946 2.0389-.8093 2.4856Zm-1.4451-9.6481a.258.258 0 0 1 .0315-.2732c.783-1.0037 1.3558-2.1756 1.6028-3.421.1734-.867.9354-1.4714 1.7919-1.4714.1472 0 .2943.0158.4467.0526.9722.2417 1.5344 1.2507 1.3295 2.2333-.4835 2.3017-1.6816 4.3879-3.3159 6.0222-.1313.1314-.3468.0946-.4256-.0683l-1.4609-3.0742Z"
+
+///| Arc's mark `size` across, its top left at (x, y).
+fn arc_mark_shapes(ink : Int64, x : Double, y : Double, size : Double) -> Array[paint::Shape] {
+  let outlines = pixels::svg_path(arc_mark, 4.0)
+  for sub in outlines { for i in 0..<sub.0.length() { sub.0[i] = (if i % 2 == 0 { x } else { y }) + sub.0[i] * size / 24.0 } }
+  [paint::shape_of(outlines, fill=ink, even_odd=true)]
+}
+
+let arc_card_w : Double = 256.0
+let arc_art_h : Double = 112.0
+let arc_card_h : Double = 236.0
+
+///| The card's art in one ink (faint lines mixed into the ground: an alpha line beads where its pieces meet): a grid, a
+///| dashed centre line, guide circles, chevrons, and Zan's mark, 44pt across as Arc's.
+fn arc_art(ink : Int64, ground : Int64) -> Array[paint::Line] {
+  let pi = 3.141592653589793
+  let faint = fn(t : Double) { shell_ui::shell_mix(ground, ink, t) }
+  let out : Array[paint::Line] = []
+  for i in 1..<8 { out.push(paint::line([(i.to_double() * 32.0, 0.0), (i.to_double() * 32.0, arc_art_h)], width=0.5, color=faint(0.12))) }
+  for i in 1..<4 { out.push(paint::line([(0.0, i.to_double() * 28.0), (arc_card_w, i.to_double() * 28.0)], width=0.5, color=faint(0.12))) }
+  for i in 0..<32 { out.push(paint::line([(i.to_double() * 8.0, 56.0), (i.to_double() * 8.0 + 4.0, 56.0)], width=0.75, color=faint(0.3))) }
+  for cx in [60.0, 174.0] { out.push(paint::line(paint::arc(cx, 56.0, 36.0, from=0.0, sweep=2.0 * pi), width=0.75, color=faint(0.16))) }
+  for x in [105.0, 114.0, 123.0] { out.push(paint::line([(x, 48.0), (x + 6.0, 56.0), (x, 64.0)], width=1.5, color=faint((x - 93.0) / 30.0))) }
+  for l in arc_zan_mark(174.0, 56.0, 1.0, ink) { out.push(l) }
+  out
+}
+
+///| The blueprint (Arc's outline, then Zan's): the card's top, and the window's first picture.
+fn arc_blueprint(p : view::View) -> Unit {
+  let _ = p.height(arc_art_h).width(arc_card_w).lines(fn() { arc_art(lg::surface_in(p).ink_secondary, lg::surface_in(p).card) })
+  let _ = p.box(fn(m : view::View) -> Unit {
+    let _ = m.over(true).points(false).shapes(fn() { arc_mark_shapes(lg::surface_in(m).ink_secondary, 38.0, 34.0, 44.0) })
+  })
+}
+
+///| The wash: soft discs blurred into each other, light or dark as the window is.
+fn arc_wash(art : view::View, step : () -> Int) -> Unit {
+  let _ = art.box(fn(w : view::View) -> Unit {
+    let _ = w.over(true).points(false).blur(36.0).shapes(fn() {
+      let s = lg::surface_in(w)
+      let d = lg::is_dark_in(w)
+      let warm = step() == ARC_STEP_IMPORT
+      let blush = step() == ARC_STEP_DONE
+      let tone = fn(c : Int64, t : Double) -> Int64 { shell_ui::shell_mix(s.card, c, if d { t * 0.45 } else { t }) }
+      let c1 = if warm { 0xF6C98AFFL } else if blush { 0xE9B7A6FFL } else { 0xB9CDE0FFL }
+      let c2 = if warm { 0x9DBDEBFFL } else if blush { 0xD98F7AFFL } else { 0x8FAFCFFFL }
+      let c3 = if blush { 0xF4DCD2FFL } else { 0xDCE6EFFFL }
+      [paint::shape_of([arc_disc(330.0, 70.0, 120.0)], fill=tone(c1, 0.9)), paint::shape_of([arc_disc(400.0, 330.0, 150.0)], fill=tone(c2, 0.8)),
+       paint::shape_of([arc_disc(250.0, 250.0, 110.0)], fill=tone(c3, 0.9))]
+    })
+  })
+}
+
+///| A disc floating on the wash with an icon in it (the things that come over).
+fn arc_bubble(art : view::View, x : Double, y : Double, r : Double, icon : String) -> Unit {
+  let _ = art.box(fn(b : view::View) -> Unit {
+    let _ = b.over(true, edges=(Some(x - r), Some(y - r), None, None)).width(2.0 * r).height(2.0 * r).radius(r).center().points(false)
+    .ground(view::Live::By(fn() { lg::surface_in(b).card }))
+    .edge(view::Live::By(fn() { (1.0, lg::surface_in(b).separator) }))
+    .shadow(view::Live::By(fn() { (6.0, 2.0, if lg::is_dark_in(b) { 0x00000055L } else { 0x0000001AL }) }))
+    let _ = shell_ui::shell_icon(b, icon, size=r * 0.8, color_by=fn() { lg::surface_in(b).accent })
+  })
+}
+
+///| A card floating on the wash (the step's picture is drawn in it).
+fn arc_float(art : view::View, x : Double, y : Double, w : Double, h : Double, r : Double, body : (view::View) -> Unit) -> Unit {
+  let _ = art.box(fn(c : view::View) -> Unit {
+    let _ = c.over(true, edges=(Some(x), Some(y), None, None)).width(w).height(h).radius(r).clips(true)
+    .ground(view::Live::By(fn() { lg::surface_in(c).card }))
+    .edge(view::Live::By(fn() { (1.0, lg::surface_in(c).separator) }))
+    .shadow(view::Live::By(fn() { (10.0, 4.0, if lg::is_dark_in(c) { 0x00000066L } else { 0x0000001FL }) }))
+    body(c)
+  })
+}
+
+///| The keychain's question as the Mac asks it, its Always Allow marked.
+fn arc_keychain_sketch(c : view::View) -> Unit {
+  let _ = c.padding((18.0, 16.0, 18.0, 16.0)).gap(8.0)
+  arc_text(c, 11.5, fn() { "Zan wants to use your confidential information stored in “Arc Safe Storage” in your keychain." }, fn(s) { s.ink }, weight=600, lines=3)
+  arc_text(c, 10.5, fn() { "To allow this, enter the “login” keychain password." }, fn(s) { s.ink_secondary }, lines=2)
+  let _ = c.box(fn(f : view::View) -> Unit {
+    let _ = f.height(22.0).radius(5.0).ground(view::Live::By(fn() { lg::surface_in(f).card }))
+    .edge(view::Live::By(fn() { (2.0, lg::alpha(lg::surface_in(f).accent, 0.55)) }))
+  })
+  let _ = c.box(fn(row : view::View) -> Unit {
+    let _ = row.row(true).gap(6.0).padding((0.0, 6.0, 0.0, 0.0))
+    for k in [("Always Allow", true), ("Deny", false), ("Allow", false)] {
+      let _ = row.box(fn(b : view::View) -> Unit {
+        let _ = b.padding((10.0, 4.0, 10.0, 4.0)).radius(6.0)
+        .ground(view::Live::By(fn() { lg::surface_in(b).card_secondary }))
+        .edge(view::Live::By(fn() { if k.1 { (2.0, lg::surface_in(b).accent) } else { (0.0, 0L) } }))
+        arc_text(b, 10.5, fn() { k.0 }, fn(s) { s.ink }, weight=500)
+      })
+      if k.1 { let _ = row.box(fn(gap : view::View) -> Unit { let _ = gap.fill() }) }
+    }
+  })
+}
+
+///| A toolbar with the extensions' place in it.
+fn arc_toolbar_sketch(c : view::View) -> Unit {
+  let _ = c.padding((16.0, 16.0, 16.0, 16.0)).gap(14.0)
+  let _ = c.box(fn(bar : view::View) -> Unit {
+    let _ = bar.row(true).gap(8.0).lines_up(Some(view::Along::Middle))
+    let _ = bar.box(fn(a : view::View) -> Unit {
+      let _ = a.fill().height(26.0).radius(13.0).row(true).gap(6.0).padding((10.0, 0.0, 10.0, 0.0)).lines_up(Some(view::Along::Middle))
+      .ground(view::Live::By(fn() { lg::surface_in(a).card_secondary }))
+      let _ = shell_ui::shell_icon(a, shell_ui::ICON_GLOBE, size=12.0, color_by=fn() { lg::surface_in(a).ink_secondary })
+      arc_text(a, 11.0, fn() { "example.com" }, fn(s) { s.ink_secondary })
+    })
+    for k in [(shell_ui::ICON_LOCK, false), (shell_ui::ICON_GRID, true)] {
+      let _ = bar.box(fn(b : view::View) -> Unit {
+        let _ = b.width(26.0).height(26.0).radius(8.0).center()
+        .ground(view::Live::By(fn() { if k.1 { lg::surface_in(b).accent_tint } else { lg::surface_in(b).card_secondary } }))
+        let _ = shell_ui::shell_icon(b, k.0, size=13.0, color_by=fn() { if k.1 { lg::surface_in(b).accent } else { lg::surface_in(b).ink_secondary } })
+      })
+    }
+  })
+  for w in [0.82, 0.64, 0.74] {
+    let _ = c.box(fn(l : view::View) -> Unit {
+      let _ = l.height(8.0).width(220.0 * w).radius(4.0).ground(view::Live::By(fn() { lg::surface_in(l).card_secondary }))
+    })
+  }
+}
+
+///| The right half: the wash, then the step's picture (`aw` wide, `h` high).
+fn arc_art_side(art : view::View, store : SidebarStore, aw : () -> Double, h : () -> Double) -> Unit {
   let st = fn() { store.arc_import.get() }
-  let busy = fn() { st().phase == ARC_SCANNING || st().phase == ARC_IMPORTING }
-  shell_ui::shell_settings_group_dyn(parent, "Import", fn() {
+  let step = fn() { st().step }
+  arc_wash(art, step)
+  // (the wash thins into the window's ground towards the left: no line between the halves)
+  let _ = art.box(fn(f : view::View) -> Unit {
+    let _ = f.over(true, edges=(Some(0.0), Some(0.0), None, Some(0.0))).width(160.0).points(false)
+    .gradient(view::Live::By(fn() { let c = lg::surface_in(f).card; Some(paint::linear_gradient(from=c, to=c & 0xFFFFFF00L, angle=90.0)) }))
+  })
+  let cx = fn() { 40.0 + (aw() - 40.0) / 2.0 }
+  let cy = fn() { h() * 0.5 }
+  art.show(fn() { step() == ARC_STEP_PICK }, at_once=true, fn(p : view::View) -> Unit {
+    let _ = p.over(true).points(false)
+    let (x, y) = signals::untracked(fn() { (cx(), cy()) })
+    for b in [(-84.0, -116.0, 24.0, shell_ui::ICON_LOCK), (60.0, -138.0, 30.0, shell_ui::ICON_BOOKMARK), (116.0, -84.0, 20.0, shell_ui::ICON_CLOCK),
+        (-104.0, 108.0, 22.0, shell_ui::ICON_STAR), (70.0, 126.0, 28.0, shell_ui::ICON_FOLDER)] {
+      arc_bubble(p, x + b.0, y + b.1, b.2, b.3)
+    }
+    arc_float(p, x - arc_card_w / 2.0, y - arc_art_h / 2.0, arc_card_w, arc_art_h, 16.0, arc_blueprint)
+  })
+  art.show(fn() { step() == ARC_STEP_KEYCHAIN }, at_once=true, fn(p : view::View) -> Unit {
+    let _ = p.over(true).points(false)
+    let (x, y) = signals::untracked(fn() { (cx(), cy()) })
+    arc_float(p, x - 132.0, y - 94.0, 264.0, 188.0, 14.0, arc_keychain_sketch)
+  })
+  art.show(fn() { step() == ARC_STEP_IMPORT }, at_once=true, fn(p : view::View) -> Unit {
+    let _ = p.over(true).points(false)
+    let (x, y) = signals::untracked(fn() { (cx(), cy()) })
+    let _ = p.box(fn(m : view::View) -> Unit {
+      let _ = m.over(true).points(false).shapes(fn() { arc_mark_shapes(lg::surface_in(m).ink_secondary, x - 64.0, y - 8.0, 128.0) })
+    })
+    for i in 0..<4 {
+      let _ = p.box(fn(d : view::View) -> Unit {
+        let _ = d.over(true, edges=(Some(x - 4.0), Some(y - 40.0 - i.to_double() * 30.0), None, None)).width(8.0).height(8.0).radius(4.0)
+        .ground(view::Live::By(fn() { if lg::is_dark_in(d) { lg::alpha(lg::surface_in(d).ink, 0.6) } else { lg::surface_in(d).card } }))
+        .alpha(view::Live::By(fn() {
+          let busy = st().phase == ARC_IMPORTING && !ui::reduced_motion()
+          let t = if busy { d.cycle(1400.0) } else { 0.0 }
+          let k = (i.to_double() / 4.0 + t) - (i.to_double() / 4.0 + t).floor()
+          if busy { 0.35 + 0.65 * k } else { 1.0 - i.to_double() * 0.18 }
+        }))
+      })
+    }
+  })
+  art.show(fn() { step() == ARC_STEP_EXTENSIONS }, at_once=true, fn(p : view::View) -> Unit {
+    let _ = p.over(true).points(false)
+    let (x, y) = signals::untracked(fn() { (cx(), cy()) })
+    arc_float(p, x - 132.0, y - 72.0, 264.0, 144.0, 16.0, arc_toolbar_sketch)
+  })
+  art.show(fn() { step() == ARC_STEP_DONE }, at_once=true, fn(p : view::View) -> Unit {
+    let _ = p.over(true).points(false)
+    let (x, y) = signals::untracked(fn() { (cx(), cy()) })
+    for gx in [-124.0, 124.0] {
+      let _ = p.box(fn(g : view::View) -> Unit {
+        let _ = g.over(true, edges=(Some(x + gx - 40.0), Some(y - 40.0), None, None)).width(80.0).height(80.0).radius(20.0)
+        .ground(view::Live::By(fn() { lg::alpha(lg::surface_in(g).card, 0.45) }))
+      })
+    }
+    arc_float(p, x - 64.0, y - 64.0, 128.0, 128.0, 30.0, fn(c : view::View) -> Unit {
+      let _ = c.lines(fn() { arc_zan_mark(64.0, 64.0, 1.7, lg::surface_in(c).ink) })
+    })
+    let _ = p.box(fn(d : view::View) -> Unit {
+      let _ = d.over(true, edges=(Some(x - 3.0), Some(y + 84.0), None, None)).width(6.0).height(6.0).radius(3.0)
+      .ground(view::Live::By(fn() { lg::surface_in(d).ink_secondary }))
+    })
+  })
+}
+
+///| The window: in the middle of its own (Settings' place), 800 by 460 at most, the left for the step, the right its
+///| picture; ×, Escape or the scrim close it, Return goes on.
+pub fn build_arc_import_modal(root : view::View, store : SidebarStore, open : () -> Bool, dark : () -> Bool, close : () -> Unit) -> Unit {
+  let st = fn() { store.arc_import.get() }
+  let step = fn() { st().step }
+  root.show(open, leave=shell_ui::MO_DIALOG_OUT_MS, fn(wrap : view::View) -> Unit {
+    lg::provide_dark_by(wrap, fn() { Some(dark()) })
+    let rev = shell_ui::shell_dialog_reveal(wrap, true)
+    let close_now = shell_ui::shell_closes(wrap, close)
+    let _ = wrap.over(true).center()
+    let _ = wrap.box(fn(scrim : view::View) -> Unit {
+      let _ = scrim.over(true).ground(view::Live::By(fn() { lg::alpha(if lg::is_dark_in(scrim) { 0x00000066L } else { 0x0000002EL }, rev.shown_on(scrim)) }))
+    })
+    let body = wrap.box(fn(b : view::View) -> Unit { let _ = b.over(true).center() })
+    let w = fn() { (root.window_w() - 48.0).min(800.0) }
+    let h = fn() { (root.window_h() - 48.0).min(460.0) }
+    let wide = fn() { w() >= 720.0 }
+    let lw = fn() { if wide() { (w() * 0.6).floor() } else { w() } }
+    // (while it writes, the scrim and Escape close nothing, and there is no ×: no slip taken for a cancel)
+    let busy = fn() { st().phase == ARC_IMPORTING }
+    let _ = headless::dialog(body, fn() { "Import from Arc" }, open, fn() { if !signals::untracked(busy) { close_now() } }, fn(dlg : view::View, _d : headless::Dialog) -> Unit {
+      rev.grows(dlg)
+      let _ = dlg.width(view::Live::By(fn() { Some(w()) })).height(view::Live::By(fn() { Some(h()) }))
+      let card = lg::surface_card_node(dlg, fn(c : view::View) -> Unit {
+        c.show(wide, at_once=true, fn(art : view::View) -> Unit {
+          let _ = art.over(true, edges=(Some(lw() - 40.0), Some(0.0), Some(0.0), Some(0.0))).points(false)
+          arc_art_side(art, store, fn() { w() - lw() + 40.0 }, h)
+        })
+        let _ = c.box(fn(left : view::View) -> Unit {
+          let _ = left.width(view::Live::By(fn() { Some(lw()) })).shrink(0.0).padding((36.0, 44.0, 36.0, 26.0))
+          arc_steps(left, store, close_now)
+        })
+        c.show(fn() { !busy() }, at_once=true, fn(x : view::View) -> Unit {
+          let _ = x.over(true, edges=(None, Some(20.0), Some(20.0), None))
+          let _ = shell_ui::sk_icon_button(x, fn() { "Close Import from Arc" }, "", shell_ui::ICON_CLOSE, close_now)
+        })
+      }, radius=20.0, pad=0.0, elevated=true, label=fn() { "Import from Arc" })
+      let _ = shell_ui::shell_card_rim(card).fill().row(true).clips(true)
+    })
+  })
+}
+
+///| The five steps (each shown only when it has something to say).
+fn arc_steps(left : view::View, store : SidebarStore, close : () -> Unit) -> Unit {
+  let st = fn() { store.arc_import.get() }
+  let step = fn() { st().step }
+  let next = fn() { arc_import_next(store, close) }
+  // 1. What to bring over.
+  arc_page(left, fn() { step() == ARC_STEP_PICK }, fn() { "Import from Arc" }, fn() {
     let a = st()
-    if a.phase == ARC_DONE && a.error == "" { "Imported " + arc_summary(a.counts) + "." }
-    else if a.phase == ARC_DONE { "Not all of it came over (" + a.error + "). Importing again adds no copies." }
-    else if a.error != "" { "Arc’s data could not be read (" + a.error + ")." }
-    else if a.phase == ARC_MISSING { "Arc’s data wasn’t found here. Choose its StorableSidebar.json (in Arc’s User Data folder) to import it." }
-    else if a.phase == ARC_FOUND || a.phase == ARC_IMPORTING { "Passwords and cookies stay in Arc. Arc’s files are not changed, and importing again adds no copies." }
-    else { "Spaces, pinned tabs, Favorites, bookmarks and settings. Passwords and cookies stay in Arc." }
+    if a.phase == ARC_MISSING { "Arc’s data wasn’t found here. Choose its StorableSidebar.json, in Arc’s User Data folder." }
+    else if a.phase == ARC_IDLE && a.error != "" { "Arc’s data could not be read (" + a.error + ")." }
+    else { "Pick what to bring over. Your files in Arc stay untouched." }
+  }, fn(b : view::View) -> Unit {
+    b.show(fn() { st().phase == ARC_SCANNING }, at_once=true, fn(r : view::View) -> Unit {
+      let _ = r.row(true).gap(8.0).lines_up(Some(view::Along::Middle))
+      arc_spinner(r)
+      arc_text(r, 13.0, fn() { "Looking for Arc’s data…" }, fn(s) { s.ink_secondary })
+    })
+    b.show(fn() { st().phase == ARC_FOUND }, at_once=true, fn(g0 : view::View) -> Unit {
+      let _ = g0.fill()
+      let kinds = signals::untracked(fn() { arc_kinds_for(st().held) })
+      let _ = ui::scroll_box(g0, fn(g : view::View) -> Unit {
+      let _ = g.grid(fn() { kinds.length() }, min_col_w=150.0, gap=8.0, max_cols=2, fn(cell : view::View, i : Int) -> Unit {
+        let k = kinds[i]
+        // (what Arc holds stays as found while it shows; the pill reads its own switch alone)
+        let c = signals::untracked(fn() { st().held })
+        let none = arc_kind_count(c, k.0) == 0
+        let under = if none { "None found" } else { arc_kind_value(c, k.0) }
+        arc_check_pill(cell, k.2, k.1, fn() { under }, fn() { !none && !store.arc_off.has(k.0) }, fn(on : Bool) -> Unit {
+            if on { store.arc_off.remove(k.0) } else { store.arc_off.add(k.0) }
+          }, disabled=fn() { none }, h=50.0)
+      })
+      })
+    })
+  }, fn(f : view::View) -> Unit {
+    arc_button(f, fn() {
+      let a = st()
+      if a.phase == ARC_MISSING { "Choose StorableSidebar.json…" } else if a.phase == ARC_IDLE { "Try Again" }
+      else if a.phase == ARC_SCANNING { "Looking…" } else if arc_asks_keychain(store, a) { "Continue" } else { "Import" }
+    }, next, keeps=Some(left), disabled=fn() { st().phase == ARC_SCANNING || (st().phase == ARC_FOUND && !arc_any_on(store, st())) })
+  })
+  left.show(fn() { step() == ARC_STEP_PICK && st().phase == ARC_FOUND }, at_once=true, fn(l : view::View) -> Unit {
+    let _ = l.row(true).padding((0.0, 8.0, 0.0, 0.0)).center()
+    arc_link(l, fn() { "Choose another folder…" }, fn() { arc_import_pick(store) })
+  })
+  // 2. The Mac's keychain.
+  arc_page(left, fn() { step() == ARC_STEP_KEYCHAIN }, fn() { "Allow access to Arc passwords" },
+    fn() { "Your Mac asks next for the password you log in with. Enter it, then click Always Allow. Passwords stay on this Mac." },
+    fn(_b) { () }, fn(f : view::View) -> Unit {
+    arc_button(f, fn() { "Skip passwords" }, fn() { arc_run(store, true) }, main=false, w=150.0)
+    arc_button(f, fn() { "Continue" }, next, keeps=Some(left))
+  })
+  // 3. Each kind as it comes over.
+  // (how it ended, once it has: 0 all of it, 1 some of it, 2 none of it)
+  let ended = fn() { if st().phase == ARC_DONE { arc_outcome(store, st()) } else { -1 } }
+  arc_page(left, fn() { step() == ARC_STEP_IMPORT }, fn() {
+    let e = ended()
+    if e < 0 { "Importing from Arc" } else if e == 0 { "Import complete" } else if e == 1 { "Some of it didn’t come over" } else { "Nothing came over" }
+  }, fn() {
+    let e = ended()
+    let why = if st().error != "" { " (" + st().error + ")" } else { "" }
+    if e < 0 { "Hold on while your data comes over." } else if e == 0 { "Everything you picked is in Zan now." }
+    else if e == 1 { "What came over is in Zan; the kinds marked were not brought over" + why + ". Importing again adds no copies." }
+    else { "Arc’s data could not be brought over" + why + ". Nothing in Zan was changed." }
+  }, fn(b : view::View) -> Unit {
+    let picked : Array[(String, String, String)] = []
+    for k in arc_kinds { if signals::untracked(fn() { arc_on(store, st(), k.0) }) { picked.push(k) } }
+    let _ = ui::scroll_box(b, fn(sc : view::View) -> Unit {
+    let _ = sc.grid(fn() { picked.length() }, min_col_w=150.0, gap=8.0, max_cols=2, fn(cell : view::View, i : Int) -> Unit {
+      let k = picked[i]
+      let status = fn() { arc_word(store, k.0) }
+      let value = fn() { arc_kind_value(st().counts, k.0) }
+      let _ = cell.box(fn(p : view::View) -> Unit {
+        let _ = p.says(view::Live::By(fn() { Some(view::said(view::Role::Group, label=k.1 + ": " + (if status() == "" { "waiting" } else { status() }))) }))
+        arc_pill_look(p, fn() { status() == "running" }, fn() { false }, 54.0, fn(p : view::View) -> Unit {
+        let _ = shell_ui::shell_icon(p, k.2, size=17.0, color_by=fn() { lg::surface_in(p).ink })
+        arc_two_lines(p, fn() { k.1 }, fn() {
+          let s = status()
+          if s == "denied" { "Skipped (Keychain denied)" } else if s == "skipped" { "Skipped" } else if s == "error" { "Not brought over" }
+          else if s == "done" && k.0 == "passwords" && st().pw_skipped > 0 { value() + " · " + arc_num(st().pw_skipped) + " skipped" }
+          else if s == "done" { value() } else { "" }
+        }, fn(s) { if status() == "denied" { s.warning } else if status() == "error" { s.danger } else { s.ink_secondary } }, fn() { false })
+        p.show(fn() { status() == "running" }, at_once=true, fn(r : view::View) -> Unit { arc_spinner(r) })
+        p.show(fn() { status() == "done" }, at_once=true, fn(r : view::View) -> Unit {
+          let _ = shell_ui::shell_icon(r, shell_ui::ICON_CHECK, size=16.0, color_by=fn() { lg::surface_in(r).positive }, weight=icons::IconWeight::Semibold)
+        })
+        })
+      })
+    })
+    })
+  }, fn(f : view::View) -> Unit {
+    // (none of it: back to the pick, or again; never on to the last word, the card kept)
+    f.show(fn() { ended() == 2 }, at_once=true, fn(r : view::View) -> Unit {
+      let _ = r.fill().row(true).gap(10.0)
+      arc_button(r, fn() { "Back" }, fn() { arc_import_open(store) }, main=false, w=110.0)
+      arc_button(r, fn() { "Try Again" }, next, keeps=Some(left))
+    })
+    f.show(fn() { ended() == 0 || ended() == 1 }, at_once=true, fn(r : view::View) -> Unit {
+      let _ = r.fill().row(true)
+      arc_button(r, fn() { "Continue" }, next, keeps=Some(left))
+    })
+  })
+  // 4. Arc's extensions.
+  arc_page(left, fn() { step() == ARC_STEP_EXTENSIONS }, fn() { "Bring your extensions with you" },
+    fn() { "Pick your essentials. You can always add more extensions later." }, fn(b : view::View) -> Unit {
+    let exts = signals::untracked(fn() { st().extensions })
+    let all_on = fn() { store.arc_ext_off.count() == 0 }
+    let _ = b.box(fn(top : view::View) -> Unit {
+      let _ = top.row(true).padding((0.0, 0.0, 0.0, 6.0))
+      let _ = top.box(fn(sp : view::View) -> Unit { let _ = sp.fill() })
+      arc_link(top, fn() { if all_on() { "Clear" } else { "Select all" } }, fn() {
+        let off : Array[String] = []
+        if all_on() { for e in exts { off.push(e.0) } }
+        store.arc_ext_off.set(off)
+      })
+    })
+    let _ = ui::scroll_box(b, fn(sc : view::View) -> Unit {
+      let _ = sc.grid(fn() { exts.length() }, min_col_w=150.0, gap=8.0, max_cols=2, fn(cell : view::View, i : Int) -> Unit {
+        let e = exts[i]
+        arc_check_pill(cell, "", e.1, fn() { "" }, fn() { !store.arc_ext_off.has(e.0) }, fn(on : Bool) -> Unit {
+          if on { store.arc_ext_off.remove(e.0) } else { store.arc_ext_off.add(e.0) }
+        }, h=44.0)
+      })
+    })
+  }, fn(f : view::View) -> Unit {
+    arc_button(f, fn() { "Skip" }, fn() { store.arc_import.set(ArcImport::{ ..st(), step: ARC_STEP_DONE }) }, main=false, w=110.0)
+    arc_button(f, fn() { "Install extensions" }, next, keeps=Some(left), disabled=fn() { store.arc_ext_off.count() >= st().extensions.length() })
+  })
+  // 5. The last word.
+  arc_page(left, fn() { step() == ARC_STEP_DONE }, fn() { "You’re all set" }, fn() {
+    let a = st()
+    let denied = arc_word(store, "passwords") == "denied"
+    // (passwords said once: in the line, or on their own where some were skipped)
+    let s = arc_summary(if denied || a.pw_skipped > 0 { ArcCounts::{ ..a.counts, passwords: 0 } } else { a.counts }, most=5)
+    let pw = if denied { " Passwords skipped (Keychain denied)." }
+      else if a.pw_skipped > 0 { " " + arc_plural(a.counts.passwords, "password") + " imported · " + arc_num(a.pw_skipped) + " skipped (system-protected)." } else { "" }
+    let head = if s != "" { "Imported " + s + "." } else if pw == "" { "Zan is ready when you are." } else { "" }
+    (head + pw).trim()
+  }, fn(b : view::View) -> Unit {
+    b.show(fn() { !st().is_default }, at_once=true, fn(r : view::View) -> Unit {
+      let set = fn() { st().made_default == 2 }
+      let _ = headless::button(r, fn() { if set() { "Zan is your default browser" } else { "Set Zan as default browser" } }, fn(_) {
+        if st().made_default == 0 || st().made_default == 4 {
+          store.arc_import.set(ArcImport::{ ..st(), made_default: 1 })
+          (store.invoke)("setDefaultBrowser", "{}")
+        }
+      }, disabled=fn() { st().made_default != 0 && st().made_default != 4 }, fn(p : view::View, btn : headless::Button) -> Unit {
+        let _ = p.focus_ring(view::Live::By(fn() { let t = ui::tree_theme(); Some((t.focus_w, t.focus_gap, lg::surface_in(p).accent)) }))
+        let free = fn() { st().made_default == 0 || st().made_default == 4 }
+        arc_pill_look(p, free, fn() { btn.hovered() && free() }, 60.0, fn(p : view::View) -> Unit {
+        let _ = shell_ui::shell_icon(p, shell_ui::ICON_GLOBE, size=17.0, color_by=fn() { if st().made_default == 3 { lg::surface_in(p).ink_tertiary } else { lg::surface_in(p).ink } })
+        arc_two_lines(p, fn() { if set() { "Zan is your default browser" } else { "Set Zan as default browser" } },
+          fn() { let m = st().made_default; if m == 3 { "Opened System Settings: choose Zan there" } else if m == 4 { "Zan isn’t your default browser yet" } else { "Open links and web pages in Zan by default" } },
+          fn(s) { s.ink_secondary }, fn() { st().made_default == 3 })
+        p.show(set, at_once=true, fn(k : view::View) -> Unit {
+          let _ = shell_ui::shell_icon(k, shell_ui::ICON_CHECK, size=16.0, color_by=fn() { lg::surface_in(k).positive }, weight=icons::IconWeight::Semibold)
+        })
+        p.show(free, at_once=true, fn(k : view::View) -> Unit {
+          let _ = shell_ui::shell_icon(k, shell_ui::ICON_CHEVRON_RIGHT, size=14.0, color_by=fn() { lg::surface_in(k).ink_tertiary })
+        })
+        })
+      })
+    })
+  }, fn(f : view::View) -> Unit {
+    arc_button(f, fn() { "Get started" }, next, keeps=Some(left))
+  })
+}
+
+///| Settings > General: one row; its button opens the window in Settings' place.
+pub fn build_arc_import(parent : view::View, store : SidebarStore, matches : (String) -> Bool) -> Unit {
+  shell_ui::shell_settings_group_dyn(parent, "Import", fn() {
+    "Spaces, tabs, bookmarks, history, passwords and extensions. Arc’s files are not changed, and importing again adds no copies."
   }, fn() { matches(arc_kw) && !store.is_off_the_record.get() }, fn(g : view::View) -> Unit {
     shell_ui::shell_settings_row(g, shell_ui::ICON_DOWNLOAD, "Import from Arc", fn(tr : view::View) -> Unit {
-      let ready = fn() { st().phase == ARC_FOUND || st().phase == ARC_IMPORTING }
-      let _ = shell_ui::sk_button(tr, fn() { if ready() { "Import from Arc Now" } else if st().phase == ARC_MISSING { "Choose Arc’s File" } else { "Find Arc Data" } },
-        fn() { arc_import_go(store) }, kind=shell_ui::SkButton::Primary, small=true, min_w=72.0,
-        disabled=fn() { busy() || (st().phase == ARC_FOUND && !arc_any_on(st())) },
-        text_by=fn() {
-          let p = st().phase
-          if p == ARC_SCANNING { "Looking…" } else if p == ARC_IMPORTING { "Importing…" } else if ready() { "Import" }
-          else if p == ARC_MISSING { "Choose File…" } else { "Import…" }
-        })
+      let _ = shell_ui::sk_button(tr, fn() { "Import from Arc…" }, fn() { arc_import_open(store) }, kind=shell_ui::SkButton::Primary,
+        small=true, min_w=72.0, text_by=fn() { "Import…" })
     })
-    arc_kind_row(g, store, "spaces", shell_ui::ICON_LAYERS, "Spaces & Pinned Tabs", fn(c) { arc_plural(c.spaces, "Space") + " · " + arc_plural(c.pinned, "tab") }, fn(c) { c.spaces + c.pinned })
-    arc_kind_row(g, store, "favorites", shell_ui::ICON_STAR, "Favorites", fn(c) { c.favorites.to_string() }, fn(c) { c.favorites })
-    arc_kind_row(g, store, "bookmarks", shell_ui::ICON_BOOKMARK, "Bookmarks", fn(c) { c.bookmarks.to_string() }, fn(c) { c.bookmarks })
-    arc_kind_row(g, store, "archive", shell_ui::ICON_ARCHIVE, "Today & Archived Tabs", fn(c) { arc_plural(c.archived, "tab") }, fn(c) { c.archived })
-    arc_kind_row(g, store, "settings", shell_ui::ICON_SETTINGS, "Settings & Preferences", fn(c) { arc_plural(c.settings, "setting") }, fn(c) { c.settings })
+  })
+}
+
+///| At the empty tab's bottom right once a quiet look found Arc's data, until used or put away: its Import opens the
+///| window. Only where it clears the centred ⌘T bar with its hints and rows (48pt each): a narrow or low window, none.
+pub fn build_arc_import_card(root : view::View, store : SidebarStore, rows : () -> Int) -> Unit {
+  let st = fn() { store.arc_import.get() }
+  let profile : signals::Ref[String] = ui::ref_new("")
+  // A quiet look once this Profile's card is known to be open (its store read); a Profile switch starts over.
+  root.reacts(fn() { (store.active_profile_id.get(), store.arc_card.get() == 0 && !store.is_off_the_record.get()) }, fn(now : (String, Bool)) {
+    if now.0 != profile.v {
+      profile.v = now.0
+      store.arc_import.set(arc_import_idle())
+    }
+    if now.1 && store.arc_import.get().phase == ARC_IDLE { arc_set(store, ArcImport::{ ..arc_import_idle(), phase: ARC_SCANNING }, "arcImportScan", "{}") }
+  })
+  let clear = fn() {
+    let (w, h) = (root.window_w(), root.window_h())
+    let bar_right = shell_ui::shell_palette_left(0.0, w) + shell_ui::shell_palette_w(w)
+    let bar_bottom = shell_ui::shell_ntp_panel_top(h) + 62.0 + 56.0 + 48.0 * rows().to_double() + 16.0
+    w >= arc_card_w + 48.0 && h >= arc_card_h + 48.0 && (w - 24.0 - arc_card_w >= bar_right + 16.0 || h - 24.0 - arc_card_h >= bar_bottom)
+  }
+  root.show(fn() { store.arc_card.get() == 0 && !store.is_off_the_record.get() && st().phase == ARC_FOUND && clear() }, at_once=true, fn(slot : view::View) -> Unit {
+    let _ = slot.over(true, edges=(None, None, Some(24.0), Some(24.0))).width(arc_card_w).moves_window(false)
+    let _ = shell_ui::shell_card_rim(lg::surface_card_node(slot, fn(c : view::View) -> Unit {
+      let _ = c.box(fn(art : view::View) -> Unit {
+        arc_blueprint(art)
+        let _ = art.box(fn(x : view::View) -> Unit {
+          let _ = x.over(true, edges=(None, Some(14.0), Some(14.0), None))
+          let _ = shell_ui::sk_icon_button(x, fn() { "Close Import from Arc" }, "", shell_ui::ICON_CLOSE, fn() { arc_put_away(store) })
+        })
+      })
+      let _ = c.box(fn(body : view::View) -> Unit {
+        let _ = body.padding((20.0, 4.0, 20.0, 20.0)).gap(4.0)
+        arc_text(body, 13.0, fn() { "Import from Arc" }, fn(s) { s.ink }, weight=600)
+        arc_text(body, 12.0, fn() { "Bring over " + arc_summary(st().held, most=2) + "." }, fn(s) { s.ink_secondary }, lines=2)
+        let _ = body.box(fn(bar : view::View) -> Unit {
+          let _ = bar.padding((0.0, 8.0, 0.0, 0.0)).row(true)
+          let _ = shell_ui::sk_button(bar, fn() { "Import from Arc Now" }, fn() { (store.invoke)("openCommandOverlay", json_obj_overlay("settings", "import")) },
+            kind=shell_ui::SkButton::Primary, small=true, min_w=72.0, text_by=fn() { "Import" })
+        })
+      })
+    }, radius=14.0, pad=0.0, elevated=true, label=fn() { "Import from Arc" })).clips(true)
   })
 }

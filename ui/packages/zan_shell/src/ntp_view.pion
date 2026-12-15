@@ -746,5 +746,6 @@ pub fn build_ntp_view(root : view::View, store : SidebarStore) -> Unit {
       },
     )
     signals::untracked(fn() -> Unit { ntp_field.focus() })
+    build_arc_import_card(host, store, fn() { ntp_sig.get().items.length() })
   })
 }
