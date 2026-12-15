@@ -9,20 +9,6 @@ import "signals"
 import "ui"
 import "view"
 
-///| A command row's own glyph where the blank page offers it (its starter commands), else the palette's.
-fn ntp_row_icon(row : ShellOmniboxRow) -> String {
-  if row.kind is proto::OmniSuggestCategory::Action {
-    if row.url == "action:open_settings" {
-      return ICON_SETTINGS
-    } else if row.url == "action:open_extensions" {
-      return ICON_ZAP
-    } else if row.url == "action:open_history" {
-      return ICON_CLOCK
-    }
-  }
-  row.icon_name
-}
-
 ///| Golden vertical anchor for the floating command bar on a blank page: centered horizontally and
 ///| lifted slightly above vertical midpoint so the list breathes naturally below.
 pub fn shell_ntp_panel_top(window_h : Double) -> Double {
@@ -50,7 +36,9 @@ pub fn build_ntp_surface(
 ) -> Unit {
   let model = shell_model_with_space_mode(model)
   let built : signals::Ref[Bool] = signals::ref_new(false)
-  let stops_fn = shell_frame_stops_shown(root, model, fn() { built.v })
+  let frame_stops = shell_frame_stops_shown(root, model, fn() { built.v })
+  // (a private window's page is Arc's Incognito canvas, flat and a step above its obsidian frame)
+  let stops_fn = fn() { if shell_private_on() { [SHELL_PRIVATE_CANVAS] } else { frame_stops() } }
   let _ = root
   .fill()
   .clips(view::Live::Is(true))
@@ -189,7 +177,7 @@ pub fn build_ntp_surface(
                     model.omnibox_suggest().selected == row_sig.get().idx
                   })
                   let is_sel = fn() -> Bool { row_sel.get() }
-                  let icon = fn() -> String { ntp_row_icon(row_sig.get()) }
+                  let icon = fn() -> String { row_sig.get().icon_name }
                   let kind = fn() -> proto::OmniSuggestCategory { row_sig.get().kind }
                   let is_tab = fn() -> Bool { kind() is proto::OmniSuggestCategory::SwitchTab }
                   let is_glyph = fn() -> Bool { !omnibox_row_shows_site(row_sig.get(), ns=(model.favicon_scope)()) }

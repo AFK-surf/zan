@@ -156,6 +156,13 @@ pub fn shell_selection_ring(model : ShellModel) -> Int64 {
   lg::alpha(shell_selection_hue(model), if model.dark() { 0.70 } else { 0.55 })
 }
 
+///| A private window's washes over its obsidian frame (Arc's Incognito, measured): the address field #313337, a
+///| hovered row #25272B, the selected tab and the raised New Tab #3C3E43; translucent white so they hold over any
+///| ground the window lays them on.
+pub let SHELL_PRIVATE_CONTROL : Int64 = 0xFFFFFF26L
+pub let SHELL_PRIVATE_HOVER : Int64 = 0xFFFFFF19L
+pub let SHELL_PRIVATE_SELECTED : Int64 = 0xFFFFFF32L
+
 ///| Wash for the selected sidebar row and raised surfaces: Zen's `--tab-background-color-selected` (measured on
 ///| Zen 1.25.1b: rgba(249, 252, 255, 0.80) light, rgba(198, 207, 216, 0.22) dark).
 pub fn shell_wash_strong(dark : Bool) -> Int64 {
@@ -164,6 +171,7 @@ pub fn shell_wash_strong(dark : Bool) -> Int64 {
 
 ///| The selected tab's card: `shell_wash_strong` taking Zen's 2% (light) / 5% (dark) of the Space's color.
 pub fn shell_tab_selected(model : ShellModel) -> Int64 {
+  if shell_private_on() { return SHELL_PRIVATE_SELECTED }
   let d = model.dark()
   let base = shell_wash_strong(d)
   (shell_mix(base, shell_space_accent(model), if d { 0.05 } else { 0.02 }) & 0xFFFFFF00L) | (base & 0xFFL)
@@ -177,6 +185,7 @@ pub fn shell_wash(dark : Bool) -> Int64 {
 
 ///| The default Paper sidebar's 7% tinted ink wash leaves the paper texture visible.
 fn sidebar_control_wash(dark : Bool, paper : Bool) -> Int64 {
+  if shell_private_on() { return SHELL_PRIVATE_CONTROL }
   if paper && !dark { 0x221D1712L } else { shell_wash(dark) }
 }
 
@@ -195,6 +204,7 @@ pub fn shell_frame_ink(dark : Bool) -> Int64 {
 ///| Hover wash for rows and icon buttons on the frame: Zen's `--toolbarbutton-background-color-hover`, 7% of
 ///| #101010 (light) or #E2E2E2 (dark).
 pub fn shell_wash_hover(dark : Bool) -> Int64 {
+  if shell_private_on() { return SHELL_PRIVATE_HOVER }
   if dark { 0xE2E2E212L } else { 0x10101012L }
 }
 

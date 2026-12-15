@@ -289,21 +289,59 @@ pub fn sk_switch(parent : view::View, on : () -> Bool, turn : (Bool) -> Unit, la
   shell_desktop_toggle(parent, on, turn, label, on_color=fn() { lg::surface_in(parent).accent })
 }
 
-///| A key chord as quiet keycaps: one cap per key, no outlines.
-pub fn sk_keys(parent : view::View, caps : Array[String]) -> Unit {
+///| One shortcut's keys, a cap each: `Ctrl+Shift+N` gives Ctrl, Shift, N; `⇧⌘N` gives ⇧, ⌘, N.
+pub fn shell_shortcut_caps(c : String) -> Array[String] {
+  let caps : Array[String] = []
+  if c.contains("+") && c.length() > 1 {
+    for part in c.split("+") {
+      if part != "" {
+        caps.push(part)
+      }
+    }
+    if c.ends_with("+") {
+      caps.push("+")
+    }
+  } else {
+    let mods = ["⌘", "⇧", "⌥", "⌃"]
+    let mut rest = c
+    let mut more = true
+    while more && rest != "" {
+      more = false
+      for m in mods {
+        if rest.starts_with(m) {
+          caps.push(m)
+          rest = rest.slice(m.length(), rest.length())
+          more = true
+          break
+        }
+      }
+    }
+    if rest != "" {
+      caps.push(rest)
+    }
+  }
+  caps
+}
+
+///| A key chord as quiet keycaps: one cap per key, no outlines. `compact`: a menu row's, 18pt caps 2.5pt apart in
+///| 10.5pt words with a 0.5pt rim; `ink_by`: their words' ink where the row gives its own.
+pub fn sk_keys(parent : view::View, caps : Array[String], compact~ : Bool = false, ink_by~ : Option[(Bool) -> Int64] = None) -> Unit {
+  let ink = match ink_by { Some(f) => f; None => sk_ink_soft }
   let _ = parent.box(fn(cb : view::View) -> Unit {
-    let _ = cb.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(SP_4)).shrink(view::Live::Is(0.0))
+    let _ = cb.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(if compact { 2.5 } else { SP_4 })).shrink(view::Live::Is(0.0))
     for cap in caps {
       let _ = cb.box(fn(k : view::View) -> Unit {
+        let h = if compact { 18.0 } else { SK_KEY_H + SP_2 }
         let _ = k
-        .height(view::Live::Is(Some(SK_KEY_H + SP_2)))
-        .min_width(view::Live::Is(Some(SK_KEY_H + SP_2)))
+        .height(view::Live::Is(Some(h)))
+        .min_width(view::Live::Is(Some(h)))
         .shrink(view::Live::Is(0.0))
-        .padding(view::Live::Is((SP_6, SP_0, SP_6, SP_0)))
+        .padding(view::Live::Is(if compact { (4.5, SP_0, 4.5, SP_0) } else { (SP_6, SP_0, SP_6, SP_0) }))
         .radius(view::Live::Is(SP_6 - 1.0))
         .center()
         .ground(view::Live::By(fn() { sk_fill(lg::is_dark_in(k)) }))
-        <ui::Text in={k} size={TX_FOOTNOTE} weight={500} color_by=>{sk_ink_soft(lg::is_dark_in(k))} text={cap} />
+        .edge(view::Live::By(fn() { if compact { (0.5, if lg::is_dark_in(k) { 0xFFFFFF1AL } else { 0x00000014L }) } else { (0.0, 0L) } }))
+        <ui::Text in={k} size={if compact { 10.5 } else { TX_FOOTNOTE }} weight={500} color_by=>{ink(lg::is_dark_in(k))} text={cap} />
       })
     }
   })

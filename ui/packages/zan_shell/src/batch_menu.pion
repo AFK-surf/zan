@@ -278,27 +278,30 @@ fn build_batch_menu_body(
   // Pinned: any not pinned are pinned (in the sidebar's order, each after the last); all pinned, all let go (from the
   // last up, as each goes to the top of Today, so they keep their order).
   let any_unpinned = fn() { ids_of(tabs(), fn(t) { !t.pinned }).length() > 0 }
-  sidebar_ctx_row(
-    bm,
-    fn() { if any_unpinned() { "Pin Tabs" } else { "Unpin Tabs" } },
-    fn() { shell_ui::ICON_PIN },
-    fn() {
-      batch(fn(l) { if ids_of(l, fn(t) { !t.pinned }).length() > 0 { "pin" } else { "unpin" } }, None, fn(list) {
-        let to_pin = ids_of(list, fn(t) { !t.pinned })
-        if to_pin.length() > 0 {
-          invoke_each("setTabPinned", to_pin, fn(tid) { json_obj_int_bool(tid, "pinned", true) })
-        } else {
-          let back : Array[Int] = []
-          let mut i = list.length() - 1
-          while i >= 0 {
-            back.push(list[i].id)
-            i -= 1
+  // (a private window pins nothing: Unpin only, where the host still has them pinned there)
+  bm.show(fn() { !store.is_off_the_record.get() || !any_unpinned() }, at_once=true, fn(pr : view::View) -> Unit {
+    sidebar_ctx_row(
+      pr,
+      fn() { if any_unpinned() { "Pin Tabs" } else { "Unpin Tabs" } },
+      fn() { shell_ui::ICON_PIN },
+      fn() {
+        batch(fn(l) { if ids_of(l, fn(t) { !t.pinned }).length() > 0 { "pin" } else { "unpin" } }, None, fn(list) {
+          let to_pin = ids_of(list, fn(t) { !t.pinned })
+          if to_pin.length() > 0 {
+            invoke_each("setTabPinned", to_pin, fn(tid) { json_obj_int_bool(tid, "pinned", true) })
+          } else {
+            let back : Array[Int] = []
+            let mut i = list.length() - 1
+            while i >= 0 {
+              back.push(list[i].id)
+              i -= 1
+            }
+            invoke_each("setTabPinned", back, fn(tid) { json_obj_int_bool(tid, "pinned", false) })
           }
-          invoke_each("setTabPinned", back, fn(tid) { json_obj_int_bool(tid, "pinned", false) })
-        }
-      })
-    },
-  )
+        })
+      },
+    )
+  })
 
   // Two tabs side by side, shown as Zen shows them, and a move to another Space of this Profile: a host
   // with tabBatchV2 only, the whole selection in one call. An older host is never asked to do either tab by tab (a

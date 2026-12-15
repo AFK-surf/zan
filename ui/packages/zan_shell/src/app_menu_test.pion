@@ -79,7 +79,8 @@ test "app menu: Windows top row opens it below the button, every row reaches the
     let mut menu_top = -1.0
     for w in t.drawn_words_found() {
       let (d, _, _, txt, _) = w
-      if txt == "Ctrl+T" { saw_new_tab_keys = true }
+      // (as keycaps, a cap a key: `Ctrl` `T`)
+      if txt == "T" { saw_new_tab_keys = true }
       if txt == "Reopen Closed Tab" && menu_top < 0.0 { menu_top = d.y }
       // No row's label is cut to an ellipsis beside its shortcut at 240pt.
       for name in ["New Tab", "Reopen Closed Tab", "Find in Page", "Save Page As…", "History", "Downloads", "Bookmarks", "Extensions", "Developer Tools", "Settings"] {

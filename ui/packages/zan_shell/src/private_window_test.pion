@@ -1,0 +1,567 @@
+// New Window and New Private Window: in the app menu, the foot's Create New and the address panel's commands, each
+// only where the host says it opens one (hostCaps.privateWindowV1 with canOpenWindow / canOpenIncognito: an older
+// host, none); a refusal named in words; and the Private badge a private window's sidebar carries.
+
+import "lg"
+import "proto"
+import "signals"
+import "ui"
+import "view"
+
+fn pw_snapshot(v1~ : Bool = true, window~ : Bool = true, incognito~ : Bool = true, otr~ : Bool = false, overlay~ : String = "", presentation~ : String = "", more~ : String = "") -> SidebarSnapshot {
+  let b = fn(x : Bool) -> String { if x { "true" } else { "false" } }
+  let caps = if v1 { "\"hostCaps\":{\"popupV1\":false,\"privateWindowV1\":true}," } else { "" }
+  let ov = (if overlay != "" { ",\"overlay\":" + overlay } else { "" }) + (if presentation != "" { ",\"sidebarPresentation\":\"" + presentation + "\"" } else { "" }) + more
+  parse_snapshot_json(
+    "{" + caps + "\"canOpenWindow\":\{b(window)},\"canOpenIncognito\":\{b(incognito)},\"isOffTheRecord\":\{b(otr)}," +
+    "\"activeProfileId\":\"Default\",\"activeSpaceId\":\"sp-1\",\"activeTabId\":1,\"spaces\":[{\"id\":\"sp-1\",\"name\":\"Work\",\"profileId\":\"Default\"}]," +
+    "\"tabs\":[{\"id\":1,\"title\":\"Alpha\",\"url\":\"https://alpha.test/\",\"active\":true,\"spaceId\":\"sp-1\"}]" + ov + "}",
+  )
+}
+
+fn pw_sidebar(store : SidebarStore, w~ : Double = 240.0) -> ui::Tester {
+  ui::Tester::tree(fn(root : view::View) -> Unit { build_sidebar_view(root, store) }, w=w, h=720.0, platform=3, keys=3, theme=lg::ui_theme, fanout_limit=64)
+}
+
+fn pw_open(t : ui::Tester, store : SidebarStore, button : String, kind : String) -> Unit {
+  t.click(view::Role::Button, label=button)
+  t.draw()
+  t.run_for(200.0)
+  debug_assert(store.context_menu_kind.get() == kind, button + " opens its menu (got '\{store.context_menu_kind.get()}')")
+}
+
+fn pw_action_ids(store : SidebarStore) -> Array[String] {
+  let ids : Array[String] = []
+  for a in ov_builtin_actions(store) { ids.push(a.0) }
+  ids
+}
+
+fn pw_omni_titles(store : SidebarStore, q : String) -> Array[String] {
+  let out : Array[String] = []
+  for it in ov_build_omnibox_base_for_query(store, q).0 {
+    if it.section_title == "Commands" { out.push(it.title + "|" + it.subtitle) }
+  }
+  out
+}
+
+test "private window entries: an older host (no privateWindowV1) shows none, whatever it says of canOpen*" {
+  with_zan_test_globals(fn() {
+    for snap in [pw_snapshot(v1=false), pw_snapshot(v1=false, window=false, incognito=false)] {
+      debug_assert(!snap.can_open_window && !snap.can_open_incognito, "caps count only beside privateWindowV1")
+      let calls : Array[String] = []
+      let store = SidebarStore::new(9101, fn(m, p) { calls.push(m + ":" + p) }, fn(_, _, _, _) { () })
+      let t = pw_sidebar(store)
+      store.apply_snapshot(snap)
+      t.draw()
+      pw_open(t, store, "Zan Menu", "app")
+      debug_assert(t.query(view::Role::MenuItem, label="Reopen Closed Tab") is Some(_), "the app menu is open")
+      debug_assert(t.query(view::Role::MenuItem, label="New Window") is None, "older host: no New Window")
+      debug_assert(t.query(view::Role::MenuItem, label="New Private Window") is None, "older host: no New Private Window")
+      t.key(ui::key_escape)
+      t.draw()
+      pw_open(t, store, "Create New", "create")
+      debug_assert(t.query(view::Role::Button, label="New Tab") is Some(_), "Create New is open")
+      debug_assert(t.query(view::Role::Button, label="New Private Window") is None, "older host: Create New has no New Private Window")
+      let ids = pw_action_ids(store)
+      debug_assert(!ids.contains("new_window") && !ids.contains("new_incognito_window"), "older host: no window commands (\{ids.join(",")})")
+      t.dispose()
+    }
+  })
+}
+
+test "private window entries: the app menu lists both with their shortcuts and each row sends its command" {
+  with_zan_test_globals(fn() {
+    let calls : Array[String] = []
+    let store = SidebarStore::new(9103, fn(m, p) { if m != "setFrameColor" { calls.push(m + ":" + p) } }, fn(_, _, _, _) { () })
+    let t = pw_sidebar(store)
+    store.apply_snapshot(pw_snapshot())
+    t.draw()
+    for row in [("New Window", "newWindow"), ("New Private Window", "newIncognitoWindow")] {
+      let (label, command) = row
+      pw_open(t, store, "Zan Menu", "app")
+      calls.clear()
+      t.click(view::Role::MenuItem, label=label)
+      t.draw()
+      debug_assert(calls.contains("executeCommand:{\"command\":\"\{command}\"}"), label + " sends \{command}: " + calls.join(","))
+      debug_assert(store.context_menu_kind.get() == "", label + " closes the menu")
+    }
+    // In order under New Tab, with the shortcuts the browser has, none cut; and the UI gates hold.
+    pw_open(t, store, "Zan Menu", "app")
+    let y_of = fn(label : String) -> Double { match t.query(view::Role::MenuItem, label=label) { Some(n) => n.rect.1; None => -1.0 } }
+    let y_tab = y_of("Open a New Tab")
+    let y_win = y_of("New Window")
+    let y_pw = y_of("New Private Window")
+    let y_reopen = y_of("Reopen Closed Tab")
+    debug_assert(y_tab >= 0.0 && y_tab < y_win && y_win < y_pw && y_pw < y_reopen, "rows in order (\{y_tab}, \{y_win}, \{y_pw}, \{y_reopen})")
+    debug_assert(y_win - y_tab == y_reopen - y_pw, "rows keep one pitch (\{y_win - y_tab} vs \{y_reopen - y_pw})")
+    // (shortcuts as keycaps, a cap a key; the two window rows show theirs together: below 320pt neither, so New Private
+    // Window keeps its whole label (10pt to spare over the Tester's measure, which runs short of CoreText's); Find and
+    // Save keep theirs from 240pt)
+    for width in [240.0, 319.0, 320.0, 340.0] {
+      if width != 240.0 {
+        t.key(ui::key_escape)
+        t.resize(width, 720.0)
+        t.draw()
+        pw_open(t, store, "Zan Menu", "app")
+      }
+      let caps : Array[String] = []
+      for w in t.drawn_words_found() {
+        let (d, _, _, txt, _) = w
+        if txt == "Ctrl" || txt == "Shift" || txt.length() == 1 { caps.push(txt) }
+        if txt == "New Window" || txt == "New Private Window" || txt == "Find in Page" {
+          let (ink_w, _) = ui::host_words_measure(txt, d.words_look, -1.0, 1.0)
+          let spare = if txt == "New Private Window" { 10.0 } else { 0.0 }
+          debug_assert(d.w >= ink_w + spare, "'" + txt + "' is cut at \{width}pt: allotted=\{d.w} full=\{ink_w}")
+        }
+      }
+      let count = fn(k : String) -> Int { let mut n = 0; for c in caps { if c == k { n += 1 } }; n }
+      let wide = width >= 320.0
+      // (T, F and S always; N twice and Shift once with the window rows, from 320pt)
+      debug_assert(count("T") == 1 && count("F") == 1 && count("S") == 1, "New Tab, Find and Save keep their caps at \{width}pt (\{caps.join(" ")})")
+      debug_assert(count("N") == (if wide { 2 } else { 0 }) && count("Shift") == (if wide { 1 } else { 0 }), "the window rows' caps together at \{width}pt (\{caps.join(" ")})")
+      debug_assert(count("Ctrl") == 3 + (if wide { 2 } else { 0 }), "one Ctrl cap a shortcut at \{width}pt (\{caps.join(" ")})")
+    }
+    debug_assert(t.contrast_faults().length() == 0, "app menu light: " + t.contrast_faults().join("; "))
+    t.assert_shadow_clip(sigma=2.5, include_viewport=true, label="app menu with windows light")
+    lg::assert_apple_ui(t, label="app menu with windows light")
+    debug_assert(t.fanout_faults().length() == 0, "fan-out: " + t.fanout_faults().join("; "))
+    store.has_host_dark_mode.set(true)
+    store.dark_mode.set(true)
+    t.draw()
+    t.run_for(200.0)
+    debug_assert(t.contrast_faults().length() == 0, "app menu dark: " + t.contrast_faults().join("; "))
+    lg::assert_apple_ui(t, label="app menu with windows dark")
+    t.key(ui::key_escape)
+    t.draw()
+    t.dispose()
+
+    // A host that opens windows but no private one (a policy): New Window alone.
+    let store2 = SidebarStore::new(9105, fn(_, _) { () }, fn(_, _, _, _) { () })
+    let t2 = pw_sidebar(store2)
+    store2.apply_snapshot(pw_snapshot(incognito=false))
+    t2.draw()
+    pw_open(t2, store2, "Zan Menu", "app")
+    debug_assert(t2.query(view::Role::MenuItem, label="New Window") is Some(_), "New Window stays")
+    debug_assert(t2.query(view::Role::MenuItem, label="New Private Window") is None, "no private window where the host opens none")
+    // ...and the host saying so later takes it away (and gives it back) while the menu is closed.
+    t2.key(ui::key_escape)
+    store2.apply_snapshot(pw_snapshot())
+    t2.draw()
+    pw_open(t2, store2, "Zan Menu", "app")
+    debug_assert(t2.query(view::Role::MenuItem, label="New Private Window") is Some(_), "a later snapshot gives it back")
+    t2.dispose()
+  })
+}
+
+test "private window entries: the foot's Create New opens a private window beside New Tab, where the host can" {
+  with_zan_test_globals(fn() {
+    let calls : Array[String] = []
+    let store = SidebarStore::new(9107, fn(m, p) { if m != "setFrameColor" { calls.push(m + ":" + p) } }, fn(_, _, _, _) { () })
+    let t = pw_sidebar(store)
+    store.apply_snapshot(pw_snapshot())
+    t.draw()
+    pw_open(t, store, "Create New", "create")
+    let y_tab = match t.query(view::Role::Button, label="New Tab") { Some(n) => n.rect.1; None => -1.0 }
+    let y_pw = match t.query(view::Role::Button, label="New Private Window") { Some(n) => n.rect.1; None => -1.0 }
+    debug_assert(y_tab >= 0.0 && y_pw > y_tab, "New Private Window under New Tab (\{y_tab}, \{y_pw})")
+    let (_, by, _, _) = match t.query(view::Role::Button, label="Create New") { Some(n) => n.rect; None => (0.0, 0.0, 0.0, 0.0) }
+    debug_assert(y_pw + 34.0 <= by, "the menu still ends above its button (row foot \{y_pw + 34.0}, button \{by})")
+    debug_assert(t.contrast_faults().length() == 0, "Create New light: " + t.contrast_faults().join("; "))
+    t.assert_shadow_clip(sigma=2.5, include_viewport=true, label="create with private window")
+    debug_assert(t.fanout_faults().length() == 0, "fan-out: " + t.fanout_faults().join("; "))
+    calls.clear()
+    t.click(view::Role::Button, label="New Private Window")
+    t.draw()
+    debug_assert(calls == ["executeCommand:{\"command\":\"newIncognitoWindow\"}"], "sends newIncognitoWindow: " + calls.join(","))
+    debug_assert(store.context_menu_kind.get() == "", "the menu closes")
+    // A host that opens no private window: Create New as it was.
+    store.apply_snapshot(pw_snapshot(incognito=false))
+    t.draw()
+    pw_open(t, store, "Create New", "create")
+    debug_assert(t.query(view::Role::Button, label="New Private Window") is None, "none where the host can't")
+    t.dispose()
+  })
+}
+
+test "private window entries: the address panel finds both by private, incognito and window, runs them and closes" {
+  with_zan_test_globals(fn() {
+    let calls : Array[String] = []
+    let store = SidebarStore::new(9109, fn(m, p) { calls.push(m + ":" + p) }, fn(_, _, _, _) { () })
+    let t = ui::Tester::tree(fn(root) { build_overlay_view(root, store) }, w=1100.0, h=640.0, theme=lg::ui_theme, fanout_limit=64)
+    t.draw()
+    store.apply_snapshot(pw_snapshot(overlay="{\"open\":true,\"seq\":1,\"intent\":\"newTab\",\"scope\":\"all\",\"initialQuery\":\"\"}"))
+    t.run_for(250.0)
+    let ids = pw_action_ids(store)
+    debug_assert(ids.contains("new_window") && ids.contains("new_incognito_window"), "listed: \{ids.join(",")}")
+    // (the empty Command Bar's first three stay New Tab, Reload, Toggle Sidebar)
+    debug_assert(ids[0] == "new_tab" && ids[1] == "reload" && ids[2] == "toggle_sidebar", "first three unchanged")
+    let mac = proto::keys_are_macos(ui::platform())
+    let pk = proto::shortcut_shift_mod_label(mac, "N")
+    let wk = proto::shortcut_mod_label(mac, "N")
+    debug_assert(pw_omni_titles(store, "private") == ["New Private Window|" + pk], "private: \{pw_omni_titles(store, "private").join(" ; ")}")
+    debug_assert(pw_omni_titles(store, "incognito") == ["New Private Window|" + pk], "incognito: \{pw_omni_titles(store, "incognito").join(" ; ")}")
+    let win = pw_omni_titles(store, "window")
+    debug_assert(win.contains("New Window|" + wk) && win.contains("New Private Window|" + pk), "window: \{win.join(" ; ")}")
+    // Typed and chosen as the person does (Enter alone opens what was typed): Down to the command, Enter runs it and
+    // the panel closes.
+    store.overlay_query_field.set("private")
+    t.draw()
+    t.run_for(100.0)
+    calls.clear()
+    t.key(ui::key_code_down)
+    t.draw()
+    t.key(ui::key_enter)
+    t.draw()
+    debug_assert(calls.contains("executeCommand:{\"command\":\"newIncognitoWindow\"}"), "Enter runs New Private Window: " + calls.join(","))
+    debug_assert(calls.contains("overlayClose:{}"), "and closes the panel: " + calls.join(","))
+    calls.clear()
+    ov_execute_action_id(store, "new_window")
+    debug_assert(calls == ["executeCommand:{\"command\":\"newWindow\"}", "overlayClose:{}"], "New Window: " + calls.join(","))
+    debug_assert(t.fanout_faults().length() == 0, "fan-out: " + t.fanout_faults().join("; "))
+    // An older host: neither, by any word.
+    store.apply_snapshot(pw_snapshot(v1=false, overlay="{\"open\":true,\"seq\":1,\"intent\":\"newTab\",\"scope\":\"all\",\"initialQuery\":\"\"}"))
+    t.draw()
+    debug_assert(pw_omni_titles(store, "private").length() == 0 && pw_omni_titles(store, "incognito").length() == 0, "older host: no private window command")
+    debug_assert(!pw_omni_titles(store, "window").contains("New Window|" + wk), "older host: no New Window command")
+    t.dispose()
+  })
+}
+
+test "private window entries: a refusal (command_disabled) says which window, in words" {
+  with_zan_test_globals(fn() {
+    let store = SidebarStore::new(9111, fn(_, _) { () }, fn(_, _, _, _) { () })
+    store.apply_snapshot(pw_snapshot())
+    let mut req = 500L
+    for c in [(true, "Private windows are turned off on this computer"), (false, "New windows are turned off on this computer")] {
+      let (incognito, want) = c
+      // (as zan_open_window sends it, the bridge tracking the call as it is made: SidebarStore::track_invoke)
+      store.pending_window_command.v = if incognito { "newIncognitoWindow" } else { "newWindow" }
+      store.track_invoke(req, "executeCommand")
+      store.pending_window_command.v = ""
+      store.handle_invoke_reply(req, false, "\"command_disabled\"")
+      debug_assert(store.status_notice.get() == want, "notice: '\{store.status_notice.get()}'")
+      debug_assert(!store.status_notice.get().contains("command_disabled") && !store.status_notice.get().contains("executeCommand"), "no raw code or method")
+      req += 1L
+    }
+    // Any other command refused the same way: words, never the code.
+    store.track_invoke(req, "executeCommand")
+    store.handle_invoke_reply(req, false, "\"command_disabled\"")
+    debug_assert(store.status_notice.get() == "That's turned off on this computer", "other: '\{store.status_notice.get()}'")
+    // zan_open_window leaves no command behind for the next executeCommand.
+    zan_open_window(store, true)
+    debug_assert(store.pending_window_command.v == "", "nothing left pending")
+  })
+}
+
+test "private window entries: keys reach both rows of the app menu, and each answer leaves no request behind" {
+  with_zan_test_globals(fn() {
+    let calls : Array[String] = []
+    let held : signals::Ref[Option[SidebarStore]] = signals::ref_new(None)
+    let next : signals::Ref[Int64] = signals::ref_new(700L)
+    let sent : Array[Int64] = []
+    let store = SidebarStore::new(9121, fn(m, p) {
+      // (as the bridge does: SidebarStore::track_invoke as the call is made)
+      if held.v is Some(s) { s.track_invoke(next.v, m); sent.push(next.v); next.v += 1L }
+      if m != "setFrameColor" { calls.push(m + ":" + p) }
+    }, fn(_, _, _, _) { () })
+    held.v = Some(store)
+    let t = pw_sidebar(store)
+    store.apply_snapshot(pw_snapshot())
+    t.draw()
+    for c in [(1, "newWindow"), (2, "newIncognitoWindow")] {
+      let (downs, command) = c
+      // (the menu opened by its keys: Tab to its button, Enter; then Down from New Tab, Enter)
+      t.key(ui::key_tab)
+      t.key(ui::key_code_enter)
+      t.draw()
+      t.run_for(200.0)
+      debug_assert(store.context_menu_kind.get() == "app", "the keys open the app menu")
+      for _i in 0..<downs { t.key(ui::key_code_down) }
+      t.draw()
+      calls.clear()
+      t.key(ui::key_code_enter)
+      t.draw()
+      debug_assert(calls.contains("executeCommand:{\"command\":\"\{command}\"}"), "\{downs}× Down, Enter: \{command}, got " + calls.join(","))
+      debug_assert(store.context_menu_kind.get() == "", "running it closes the menu")
+      t.key(ui::key_escape)
+      t.draw()
+    }
+    debug_assert(store.pending_window_commands.length() == 2, "two window requests in flight (\{store.pending_window_commands.length()})")
+    // The host answers every call (a refusal for one): nothing is left in the map.
+    for i, req in sent {
+      store.handle_invoke_reply(req, i != sent.length() - 1, if i == sent.length() - 1 { "\"command_disabled\"" } else { "true" })
+    }
+    debug_assert(store.pending_window_commands.length() == 0, "answered requests leave nothing (\{store.pending_window_commands.length()})")
+    debug_assert(store.pending_window_command.v == "", "and nothing pending for the next call")
+    t.dispose()
+  })
+}
+
+test "private window entries: the address panel shows the platform's shortcuts (macOS ⌘N / ⇧⌘N, Windows Ctrl+N / Ctrl+Shift+N)" {
+  with_zan_test_globals(fn() {
+    for p in [(0, "⌘N", "⇧⌘N"), (3, "Ctrl+N", "Ctrl+Shift+N")] {
+      let (platform, wk, pk) = p
+      let store = SidebarStore::new(9123, fn(_, _) { () }, fn(_, _, _, _) { () })
+      let t = ui::Tester::tree(fn(root) { build_overlay_view(root, store) }, w=900.0, h=520.0, platform=platform, theme=lg::ui_theme, fanout_limit=64)
+      t.draw()
+      store.apply_snapshot(pw_snapshot(overlay="{\"open\":true,\"seq\":1,\"intent\":\"newTab\",\"scope\":\"all\",\"initialQuery\":\"\"}"))
+      t.run_for(250.0)
+      store.overlay_query_field.set("window")
+      t.draw()
+      t.run_for(150.0)
+      let mut saw_w = false
+      let mut saw_p = false
+      for found in t.drawn_words_found() {
+        if found.3 == wk { saw_w = true }
+        if found.3 == pk { saw_p = true }
+      }
+      debug_assert(saw_w && saw_p, "platform \{platform}: '\{wk}' and '\{pk}' beside the commands (\{saw_w}, \{saw_p})")
+      debug_assert(t.contrast_faults().length() == 0, "platform \{platform}: " + t.contrast_faults().join("; "))
+      t.dispose()
+    }
+  })
+}
+
+fn pw_frame_payload(calls : Array[String]) -> String {
+  let mut last = ""
+  for c in calls { if c.starts_with("setFrameColor:") { last = c } }
+  last
+}
+
+test "private window look: Arc's Incognito sidebar at 180, 240 and 280pt, always dark, no Space, Favorites or dots" {
+  with_zan_test_globals(fn() {
+    for w in [180.0, 240.0, 280.0] {
+      for sys_dark in [false, true] {
+        let calls : Array[String] = []
+        let root_of : signals::Ref[Option[view::View]] = signals::ref_new(None)
+        let store = SidebarStore::new(9125, fn(m, p) { calls.push(m + ":" + p) }, fn(_, _, _, _) { () })
+        let t = ui::Tester::tree(fn(root : view::View) -> Unit { root_of.v = Some(root); build_sidebar_view(root, store) },
+          w=w, h=640.0, platform=0, dark=sys_dark, theme=lg::ui_theme, fanout_limit=64)
+        store.has_host_dark_mode.set(true)
+        store.dark_mode.set(sys_dark)
+        // (a Favorite and two Spaces the host might still name: none of them drawn in a private window)
+        let snap = parse_snapshot_json(
+          "{\"hostCaps\":{\"privateWindowV1\":true},\"canOpenWindow\":true,\"canOpenIncognito\":true,\"isOffTheRecord\":true,\"darkMode\":\{sys_dark}," +
+          "\"activeProfileId\":\"Default\",\"activeSpaceId\":\"sp-1\",\"activeTabId\":1,\"activeUrl\":\"https://alpha.test/\"," +
+          "\"favorites\":[{\"id\":\"fav-1\",\"title\":\"Mail\",\"url\":\"https://mail.test/\",\"profileId\":\"Default\"}]," +
+          "\"spaces\":[{\"id\":\"sp-1\",\"name\":\"Work\",\"profileId\":\"Default\"},{\"id\":\"sp-2\",\"name\":\"Home\",\"profileId\":\"Default\"}]," +
+          "\"tabs\":[{\"id\":1,\"title\":\"Alpha\",\"url\":\"https://alpha.test/\",\"active\":true,\"spaceId\":\"sp-1\"},{\"id\":2,\"title\":\"Beta\",\"url\":\"https://beta.test/\",\"spaceId\":\"sp-1\"},{\"id\":3,\"title\":\"Gamma\",\"url\":\"https://gamma.test/\",\"spaceId\":\"sp-1\"}]}",
+        )
+        store.apply_snapshot(snap)
+        t.draw()
+        t.run_for(300.0)
+        let label = "w=\{w} system dark=\{sys_dark}"
+        // Dark whatever the system says, and the host's frame told Arc's obsidian, flat.
+        guard root_of.v is Some(root) else { abort("no root") }
+        debug_assert(signals::untracked(fn() { lg::is_dark_in(root) }), label + ": a private window is dark")
+        let frame = pw_frame_payload(calls)
+        debug_assert(frame.contains("\"r\":13,\"g\":15,\"b\":19,\"paper\":false,\"dark\":true,\"grain\":0") && frame.contains("\"stops\":[855827]"), label + ": frame \{frame}")
+        // No Space name, no Favorites, no Space dots, no Create New: the `+` is New Tab.
+        let mut words : Array[String] = []
+        for found in t.drawn_words_found() { words.push(found.3) }
+        debug_assert(!words.contains("Work") && !words.contains("Mail"), label + ": no Space name or Favorite (\{words.join("|")})")
+        debug_assert(t.query(view::Role::Button, label="Space Work") is None && t.query(view::Role::Button, label="Space Home") is None, label + ": no Space dots")
+        debug_assert(t.query(view::Role::Button, label="Create New") is None, label + ": no Create New")
+        calls.clear()
+        // (the foot's `+`: the lower of the two New Tab buttons, the row being the other)
+        let foot = t.all(view::Role::Button, label="New Tab")
+        debug_assert(foot.length() == 2, label + ": the New Tab row and the foot's `+` (\{foot.length()})")
+        let plus = if foot[0].rect.1 > foot[1].rect.1 { foot[0] } else { foot[1] }
+        t.tap(plus.rect.0 + plus.rect.2 / 2.0, plus.rect.1 + plus.rect.3 / 2.0)
+        t.draw()
+        debug_assert(calls.contains("openCommandOverlay:{\"intent\":\"newTab\",\"scope\":\"all\"}") && store.context_menu_kind.get() == "", label + ": `+` opens a New Tab, no menu: " + calls.join(","))
+        // The Private chip under the address: 8pt in at its start (icon 12, gap 5 before the word), 9pt at its end.
+        guard t.query(view::Role::Text, label="Private Window") is Some(chip) else { abort(label + ": no Private chip") }
+        let (cx, cy, cw, ch) = chip.rect
+        debug_assert(ch == 22.0, label + ": chip 22pt tall (\{ch})")
+        let mut word : Option[(Double, Double, Double, Double)] = None
+        for found in t.drawn_words_found() {
+          let (d, _, _, txt, _) = found
+          if txt == "Private" {
+            let (ink_w, _) = ui::host_words_measure(txt, d.words_look, -1.0, 1.0)
+            debug_assert(d.w >= ink_w, label + ": 'Private' is cut")
+            word = Some((d.x, d.y, d.w, d.h))
+          }
+        }
+        guard word is Some((wx, wy, ww, wh)) else { abort(label + ": no 'Private'") }
+        debug_assert((wx - cx - (8.0 + 12.0 + 5.0)).abs() <= 0.5, label + ": 8pt in at the start (word at \{wx - cx})")
+        debug_assert(cx + cw - (wx + ww) >= 8.0, label + ": at least 8pt in at the end (\{cx + cw - (wx + ww)})")
+        debug_assert((wy + wh / 2.0 - (cy + ch / 2.0)).abs() <= 1.0, label + ": the word on the chip's middle")
+        // Under the address, over New Tab.
+        guard t.query(view::Role::Button, label="New Tab", within=t.get(view::Role::Group, label="Tabs")) is Some(nt) else { abort(label + ": no New Tab row") }
+        debug_assert(nt.rect.1 > cy + ch, label + ": New Tab under the chip")
+        // Hovered: Clear at the row's end, on the chip's line, clear of it; a hovered tab shows its close.
+        guard t.query(view::Role::Button, label="Beta") is Some(beta) else { abort(label + ": no Beta row") }
+        t.move_to(beta.rect.0 + beta.rect.2 / 2.0, beta.rect.1 + beta.rect.3 / 2.0)
+        t.draw()
+        t.run_for(300.0)
+        guard t.query(view::Role::Button, label="Clear Today tabs") is Some(clear) else { abort(label + ": no Clear on hover") }
+        let (lx, ly, lw, lh) = clear.rect
+        debug_assert(lx >= cx + cw + 8.0, label + ": Clear clear of the chip (\{lx} vs \{cx + cw})")
+        debug_assert(lx + lw <= w, label + ": Clear inside the sidebar")
+        debug_assert((ly + lh / 2.0 - (cy + ch / 2.0)).abs() <= 1.0, label + ": Clear on the chip's line (\{ly + lh / 2.0} vs \{cy + ch / 2.0})")
+        debug_assert(t.contrast_faults().length() == 0, label + ": " + t.contrast_faults().join("; "))
+        t.assert_shadow_clip(sigma=2.5, include_viewport=true, label=label)
+        debug_assert(t.fanout_faults().length() == 0, label + " fan-out: " + t.fanout_faults().join("; "))
+        t.dispose()
+      }
+    }
+  })
+}
+
+test "private window look: the address panel and the blank page stay dark under a light system, the page on Arc's canvas" {
+  with_zan_test_globals(fn() {
+    for kind in ["overlay", "ntp"] {
+      let root_of : signals::Ref[Option[view::View]] = signals::ref_new(None)
+      let store = SidebarStore::new(9127, fn(_, _) { () }, fn(_, _, _, _) { () })
+      let t = ui::Tester::tree(fn(root : view::View) -> Unit {
+        root_of.v = Some(root)
+        if kind == "overlay" { build_overlay_view(root, store) } else { build_ntp_view(root, store) }
+      }, w=1024.0, h=720.0, dark=false, theme=lg::ui_theme, fanout_limit=64)
+      t.draw()
+      store.has_host_dark_mode.set(true)
+      store.dark_mode.set(false)
+      let ov = if kind == "overlay" { ",\"overlay\":{\"open\":true,\"seq\":1,\"intent\":\"newTab\",\"scope\":\"all\",\"initialQuery\":\"\"}" } else { "" }
+      store.apply_snapshot(parse_snapshot_json(
+        "{\"isOffTheRecord\":true,\"darkMode\":false,\"activeProfileId\":\"Default\",\"activeSpaceId\":\"sp-1\",\"activeTabId\":-1,\"activeUrl\":\"\",\"activeIsPlaceholder\":true," +
+        "\"spaces\":[{\"id\":\"sp-1\",\"name\":\"Work\",\"profileId\":\"Default\"}],\"tabs\":[]" + ov + "}",
+      ))
+      t.run_for(400.0)
+      guard root_of.v is Some(root) else { abort("no root") }
+      debug_assert(signals::untracked(fn() { lg::is_dark_in(root) }), kind + ": dark under a light system")
+      if kind == "ntp" {
+        guard t.query(view::Role::Region, label="New Tab") is Some(page) else { abort("no blank page") }
+        let mut flat = false
+        for d in t.drawn() { if d.ground == shell_ui::SHELL_PRIVATE_CANVAS && d.w >= page.rect.2 - 1.0 && d.h >= page.rect.3 - 1.0 { flat = true } }
+debug_assert(flat, "the blank page is Arc's #25262A canvas")
+      }
+      debug_assert(t.contrast_faults().length() == 0, kind + ": " + t.contrast_faults().join("; "))
+      debug_assert(t.fanout_faults().length() == 0, kind + " fan-out: " + t.fanout_faults().join("; "))
+      t.dispose()
+    }
+  })
+}
+
+test "private window look: a floating private sidebar keeps Arc's 1pt #56575A rim on its rounded card, a docked one none" {
+  with_zan_test_globals(fn() {
+    // Windows, composed: docked (its host gives no corners) none; floating with the host's corners, the rim.
+    let store = SidebarStore::new(9129, fn(_, _) { () }, fn(_, _, _, _) { () })
+    let t = pw_sidebar(store)
+    store.composed.set(true)
+    store.apply_snapshot(pw_snapshot(otr=true, presentation="pinned"))
+    t.draw()
+    debug_assert(!pw_rimmed(t), "Windows docked (composed, no corners): no rim")
+    store.flyout_radii.set((12.0, 12.0))
+    store.apply_snapshot(pw_snapshot(otr=true, presentation="floating"))
+    t.draw()
+    debug_assert(pw_rimmed(t), "Windows floating: the 1pt rim")
+    t.dispose()
+    // macOS, never composed: floating, the rim on the card's own 12pt corners (the host rounds its layer by them).
+    let mac = SidebarStore::new(9131, fn(_, _) { () }, fn(_, _, _, _) { () })
+    let tm = ui::Tester::tree(fn(root : view::View) -> Unit { build_sidebar_view(root, mac) }, w=240.0, h=720.0, platform=0, theme=lg::ui_theme, fanout_limit=64)
+    mac.apply_snapshot(pw_snapshot(otr=true, presentation="pinned"))
+    tm.draw()
+    debug_assert(!pw_rimmed(tm), "macOS docked: no rim")
+    mac.apply_snapshot(pw_snapshot(otr=true, presentation="floating"))
+    tm.draw()
+    debug_assert(pw_rimmed(tm), "macOS floating: the 1pt rim")
+    let mut rounded = false
+    for d in tm.drawn() { if d.edge == (1.0, 0x56575AFFL) && d.corners == Some((12.0, 12.0, 12.0, 12.0)) { rounded = true } }
+    debug_assert(rounded, "macOS floating: the rim on 12pt corners")
+    // A floating sidebar that is not private keeps none.
+    mac.apply_snapshot(pw_snapshot(otr=false, presentation="floating"))
+    tm.draw()
+    debug_assert(!pw_rimmed(tm), "macOS floating, not private: no rim")
+    tm.dispose()
+  })
+}
+
+test "private window look: no Pin in a private window's menus or bar, and a tab the host still pins there lists under New Tab" {
+  with_zan_test_globals(fn() {
+    let calls : Array[String] = []
+    let store = SidebarStore::new(9133, fn(m, p) { calls.push(m + ":" + p) }, fn(_, _, _, _) { () })
+    let t = pw_sidebar(store)
+    // (Beta pinned by the host, a folder it still names: neither drawn over the Private mark)
+    store.apply_snapshot(parse_snapshot_json(
+      "{\"hostCaps\":{\"privateWindowV1\":true},\"isOffTheRecord\":true,\"activeProfileId\":\"Default\",\"activeSpaceId\":\"sp-1\",\"activeTabId\":1," +
+      "\"spaces\":[{\"id\":\"sp-1\",\"name\":\"Work\",\"profileId\":\"Default\"}],\"folders\":[{\"id\":\"fd\",\"name\":\"Old Folder\",\"spaceId\":\"sp-1\",\"items\":[]}]," +
+      "\"tabs\":[{\"id\":1,\"title\":\"Alpha\",\"url\":\"https://alpha.test/\",\"active\":true,\"spaceId\":\"sp-1\"},{\"id\":2,\"title\":\"Beta\",\"url\":\"https://beta.test/\",\"pinned\":true,\"spaceId\":\"sp-1\"}]}",
+    ))
+    t.draw()
+    t.run_for(300.0)
+    let mut words : Array[String] = []
+    for found in t.drawn_words_found() { words.push(found.3) }
+    debug_assert(!words.contains("Old Folder"), "no folder in a private window (\{words.join("|")})")
+    guard t.query(view::Role::Text, label="Private Window") is Some(chip) else { abort("no Private chip") }
+    guard t.query(view::Role::Button, label="Beta") is Some(beta) else { abort("the pinned tab is gone: \{words.join("|")}") }
+    let rows = t.all(view::Role::Button, label="New Tab")
+    let mut nt_y = 1.0e9
+    for r in rows { if r.rect.1 < nt_y { nt_y = r.rect.1 } }
+    debug_assert(beta.rect.1 > chip.rect.1 + chip.rect.3 && beta.rect.1 > nt_y, "the pinned tab lists under New Tab (Beta \{beta.rect.1}, New Tab \{nt_y}, chip \{chip.rect.1})")
+    // Its menu offers Unpin (it is pinned), an unpinned tab's offers no Pin.
+    for c in [("Beta", true), ("Alpha", false)] {
+      let (label, pinned) = c
+      let b = t.get(view::Role::Button, label=label).rect
+      t.right_click(b.0 + b.2 * 0.4, b.1 + b.3 * 0.5)
+      t.draw()
+      t.run_for(200.0)
+      debug_assert(t.query(view::Role::Button, label="Pin Tab") is None, label + ": no Pin Tab in a private window")
+      debug_assert((t.query(view::Role::Button, label="Unpin Tab") is Some(_)) == pinned, label + ": Unpin only for a pinned tab")
+      t.key(ui::key_escape)
+      t.draw()
+    }
+    // The bar offers no Pin either.
+    let ids = pw_action_ids(store)
+    debug_assert(!ids.contains("pin_tab"), "no pin_tab in a private window's bar")
+    t.dispose()
+  })
+}
+
+test "private window look: the Edge rail of a private window stands on its obsidian frame" {
+  with_zan_test_globals(fn() {
+    let store = SidebarStore::new(9135, fn(_, _) { () }, fn(_, _, _, _) { () })
+    let t = ui::Tester::tree(fn(root : view::View) -> Unit { build_edge_rail_view(root, store) }, w=EDGE_RAIL_W, h=640.0, dark=false, theme=lg::ui_theme, fanout_limit=64)
+    t.draw()
+    store.apply_snapshot(pw_snapshot(otr=true, more=",\"darkMode\":false,\"edgeSidebar\":{\"enabled\":true,\"activeAppId\":\"\",\"panelOpen\":false,\"panelWidth\":400,\"apps\":[{\"id\":\"mail\",\"url\":\"https://mail.example.com/\",\"title\":\"Mail\",\"faviconUrl\":\"\",\"unread\":false}]}"))
+    t.run_for(300.0)
+    let mut ground = false
+    for d in t.drawn() { if d.ground == shell_ui::SHELL_PRIVATE_FRAME && d.w >= EDGE_RAIL_W - 1.0 { ground = true } }
+    debug_assert(ground, "the Edge rail stands on #0D0F13")
+    debug_assert(t.contrast_faults().length() == 0, "Edge rail: " + t.contrast_faults().join("; "))
+    t.dispose()
+  })
+}
+
+test "private window entries: every built-in command in the address panel carries its own glyph, none the generic ⌘" {
+  with_zan_test_globals(fn() {
+    let names = shell_ui::shell_icon_names()
+    for mac in [true, false] {
+      for a in ov_build_static_actions(mac, true) {
+        let icon = shell_ui::shell_omnibox_action_icon("action:" + a.0)
+        debug_assert(icon != shell_ui::ICON_COMMAND, a.0 + " falls back to ⌘")
+        debug_assert(names.contains(icon), a.0 + ": '" + icon + "' is in no icon pack")
+      }
+    }
+    debug_assert(shell_ui::shell_omnibox_action_icon("action:new_window") == shell_ui::ICON_TAB, "New Window: the app menu's glyph")
+    debug_assert(shell_ui::shell_omnibox_action_icon("action:new_incognito_window") == shell_ui::ICON_EYE_OFF, "New Private Window: eye-off")
+    // Built into the address panel's rows as typed.
+    let store = SidebarStore::new(9137, fn(_, _) { () }, fn(_, _, _, _) { () })
+    store.apply_snapshot(pw_snapshot(overlay="{\"open\":true,\"seq\":1,\"intent\":\"newTab\",\"scope\":\"all\",\"initialQuery\":\"\"}"))
+    for q in ["window", "private", "reload", "settings", "boost", "split"] {
+      let rows = shell_ui::build_omnibox_rows(ov_build_omnibox_base_for_query(store, q).0)
+      let mut commands = 0
+      for r in rows {
+        if r.kind is proto::OmniSuggestCategory::Action {
+          commands += 1
+          debug_assert(r.icon_name != shell_ui::ICON_COMMAND, q + ": '" + r.title + "' shows the generic ⌘")
+        }
+      }
+      debug_assert(commands > 0, q + ": some command listed")
+    }
+  })
+}
+
+fn pw_rimmed(t : ui::Tester) -> Bool {
+  for d in t.drawn() { if d.edge == (1.0, 0x56575AFFL) { return true } }
+  false
+}

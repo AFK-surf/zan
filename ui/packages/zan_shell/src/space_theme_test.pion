@@ -177,7 +177,9 @@ test "space theme: a Space forced dark paints the host frame dark under a light 
       t.run_for(300.0)
       // The kept theme is forced dark: the frame takes the dark tint though the system is light.
       let kept = frames[frames.length() - 1]
-      debug_assert(kept.starts_with(tint_prefix(shell_ui::shell_theme_tint(0x3A6FD8FFL, true, 0.8))) && kept.contains("\"dark\":true"), "forced dark frame: \{kept}")
+      // (a private window: Arc's Incognito obsidian, whatever the Space's theme)
+      let want = if otr { tint_prefix(shell_ui::SHELL_PRIVATE_FRAME) } else { tint_prefix(shell_ui::shell_theme_tint(0x3A6FD8FFL, true, 0.8)) }
+      debug_assert(kept.starts_with(want) && kept.contains("\"dark\":true"), "forced dark frame: \{kept}")
       // Another window's editor previews this Space: a regular window follows it, a private one keeps its own.
       let live = proto::SpaceTheme::{ ..proto::space_theme_unset(), points: [proto::space_theme_point_at(0.33, 0.5)], intensity: 0.8 }
       shell_ui::space_theme_preview.set(Some(shell_ui::SpaceThemePreview::{ owner: -1, space_id: "spB", theme: live }))

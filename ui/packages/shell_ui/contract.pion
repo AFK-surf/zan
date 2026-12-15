@@ -420,6 +420,35 @@ pub impl Eq for ShellOmniboxRow {
   }
 }
 
+///| A built-in command's glyph in the address panel's rows (`action:<id>`), the one its menu row or button carries:
+///| the one place that says it, for the address panel and the blank page alike; an unknown command, `⌘`.
+pub fn shell_omnibox_action_icon(url : String) -> String {
+  let id = if url.starts_with("action:") { url.slice(7, url.length()) } else { url }
+  match id {
+    "new_tab" => ICON_PLUS
+    "new_window" => ICON_TAB
+    "new_incognito_window" => ICON_EYE_OFF
+    "reload" | "check_for_updates" | "restart_to_update" => ICON_RELOAD
+    "toggle_sidebar" => ICON_SIDEBAR
+    "open_settings" => ICON_SETTINGS
+    "open_extensions" | "boost_zap" => ICON_ZAP
+    "open_history" => ICON_CLOCK
+    "reopen_tab" => ICON_UNDO
+    "pin_tab" => ICON_PIN
+    "duplicate_tab" => ICON_COPY
+    "toggle_mute_audio" => ICON_VOLUME_MUTE
+    "toggle_split_view" => ICON_SPLIT
+    "swap_split_panes" => "chevrons-up-down"
+    "today_clear" => ICON_ARCHIVE
+    "favorite_tab" => ICON_STAR
+    "boost_edit" | "boost_toggle" | "manage_boosts" => ICON_DRAWER
+    "space_theme" => "palette"
+    "save_page" => ICON_ARROW_DOWN
+    "import_arc" => ICON_DOWNLOAD
+    _ => ICON_COMMAND
+  }
+}
+
 pub fn build_omnibox_rows(items : Array[proto::OmniSuggestItem]) -> Array[ShellOmniboxRow] {
   let out : Array[ShellOmniboxRow] = []
   let mut i = 0
@@ -438,7 +467,7 @@ pub fn build_omnibox_rows(items : Array[proto::OmniSuggestItem]) -> Array[ShellO
       proto::OmniSuggestCategory::DirectUrl => ICON_GLOBE
       proto::OmniSuggestCategory::Search => ICON_SEARCH
       proto::OmniSuggestCategory::SearchSuggest => ICON_SEARCH
-      proto::OmniSuggestCategory::Action => ICON_COMMAND
+      proto::OmniSuggestCategory::Action => shell_omnibox_action_icon(it.url)
     }
     let key = if it.tab_id != "" { "tab:" + it.tab_id } else { "url:" + it.url + ":" + i.to_string() }
     let tab_divider_before =

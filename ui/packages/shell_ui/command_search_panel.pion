@@ -107,6 +107,10 @@ pub fn command_bar_icon_name(item : proto::CommandBarItem) -> String {
       ICON_SPLIT
     } else if item.id == "swap_split_panes" {
       CMD_ICON_SWAP
+    } else if item.id == "new_window" {
+      "window-filled"
+    } else if item.id == "new_incognito_window" {
+      ICON_EYE_OFF
     } else if item.id == "toggle_peek" || item.id == "open_current_in_peek" {
       "window-filled"
     } else if item.id == "site_info" || item.id == "inspect_cookies" {

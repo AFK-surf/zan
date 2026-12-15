@@ -205,6 +205,7 @@ pub fn build_edge_rail_view(root : view::View, store : SidebarStore) -> Unit {
     fn() { proto::OmniSuggestState::empty() },
   )
   lg::provide_dark_by(root, fn() { Some((model.dark)()) })
+  zan_follow_private(root, store)
   let _ = root.fill().ground(fn() { edge_rail_ground(model) })
   let _ = root.box(fn(col : view::View) -> Unit {
     let _ = col.fill().padding((0.0, 0.0, 0.0, shell_ui::SP_8)).lines_up(Some(view::Along::Middle))

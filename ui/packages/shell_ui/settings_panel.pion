@@ -422,36 +422,7 @@ fn sp_shortcut_combos(keys : String) -> Array[Array[String]] {
     if c == "" {
       continue
     }
-    let caps : Array[String] = []
-    if c.contains("+") && c.length() > 1 {
-      for part in c.split("+") {
-        if part != "" {
-          caps.push(part)
-        }
-      }
-      if c.ends_with("+") {
-        caps.push("+")
-      }
-    } else {
-      let mods = ["⌘", "⇧", "⌥", "⌃"]
-      let mut rest = c
-      let mut more = true
-      while more && rest != "" {
-        more = false
-        for m in mods {
-          if rest.starts_with(m) {
-            caps.push(m)
-            rest = rest.slice(m.length(), rest.length())
-            more = true
-            break
-          }
-        }
-      }
-      if rest != "" {
-        caps.push(rest)
-      }
-    }
-    out.push(caps)
+    out.push(shell_shortcut_caps(c))
   }
   out
 }
