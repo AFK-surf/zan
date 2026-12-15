@@ -116,6 +116,7 @@ base::DictValue ZanDownloadObserver::BuildSnapshotDict() const {
     entry.Set("percent", item.percent);
     entry.Set("canOpen", item.can_open);
     entry.Set("isPaused", item.is_paused);
+    entry.Set("updatedMs", static_cast<double>(item.updated_ms));
     items_list.Append(std::move(entry));
   }
   out.Set("items", std::move(items_list));

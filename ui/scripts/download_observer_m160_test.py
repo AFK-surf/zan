@@ -472,6 +472,8 @@ int main() {
     Check(list_a.size() == 2 && list_a[0].FindInt("id") == 20 &&
               list_a[1].FindInt("id") == 10,
           "seeded history orders newer id 20 before older id 10");
+    Check(list_a[0].m.at("updatedMs").d == 5000.0 && list_a[1].m.at("updatedMs").d == 3000.0,
+          "snapshot exposes each item's end time as updatedMs (Unix ms)");
 
     // Case B: attached first, then delivered as newer (20) then older (10) via OnDownloadCreated.
     FakeDownloadManager mgr_b;
