@@ -122,7 +122,6 @@ gap:historical	virtual-top	Button/Space Work	0	activate	showProfileInWindow
 gap:historical	virtual-top	Button/Toggle Sidebar	0	activate	toggleSidebar
 local	app-menu	Button/Create New	0	activate	-
 local	app-menu	Button/Dismiss Context Menu	0	activate	-
-local	app-menu	Button/Downloads	0	activate	-
 local	app-menu	Button/Hide Pinned Tabs of Work	0	activate	-
 local	app-menu	Button/Library	0	activate	-
 local	app-menu	Button/Zan Menu	0	activate	-
@@ -171,13 +170,11 @@ local	settings-rename-secondary	TextField/New Profile Name	0	activate	-
 local	settings-rename-secondary	TextField/Rename Profile	0	activate	-
 local	sidebar	Button/Alpha	0	context-menu	-
 local	sidebar	Button/Create New	0	activate	-
-local	sidebar	Button/Downloads	0	activate	-
 local	sidebar	Button/Hide Pinned Tabs of Work	0	activate	-
 local	sidebar	Button/Library	0	activate	-
 local	sidebar	Button/Zan Menu	0	activate	-
 local	site-controls	Button/Create New	0	activate	-
 local	site-controls	Button/Dismiss Site Controls	0	activate	-
-local	site-controls	Button/Downloads	0	activate	-
 local	site-controls	Button/Hide Pinned Tabs of S0	0	activate	-
 local	site-controls	Button/Library	0	activate	-
 local	site-controls	Button/More Spaces	0	activate	-
@@ -186,18 +183,15 @@ local	site-controls	Button/Zan Menu	0	activate	-
 local	site-controls	Dialog/Site Controls	0	activate	-
 local	tab-menu	Button/Create New	0	activate	-
 local	tab-menu	Button/Dismiss Context Menu	0	activate	-
-local	tab-menu	Button/Downloads	0	activate	-
 local	tab-menu	Button/Hide Pinned Tabs of Work	0	activate	-
 local	tab-menu	Button/Library	0	activate	-
 local	tab-menu	Button/Zan Menu	0	activate	-
 local	tab-menu	Region/Sidebar Context Menu	0	activate	-
 local	virtual-bottom	Button/Create New	0	activate	-
-local	virtual-bottom	Button/Downloads	0	activate	-
 local	virtual-bottom	Button/Hide Pinned Tabs of Work	0	activate	-
 local	virtual-bottom	Button/Library	0	activate	-
 local	virtual-bottom	Button/Zan Menu	0	activate	-
 local	virtual-top	Button/Create New	0	activate	-
-local	virtual-top	Button/Downloads	0	activate	-
 local	virtual-top	Button/Hide Pinned Tabs of Work	0	activate	-
 local	virtual-top	Button/Library	0	activate	-
 local	virtual-top	Button/Zan Menu	0	activate	-

@@ -1442,8 +1442,10 @@ fn build_sidebar_context_menu(
     build_essential_menu_rows(body, store, fn() { store.context_menu_kind.get() }, fn() { store.context_menu_target_id.get() }, fn() { store.close_context_menu() })
 
     // 4. The foot's Library (Zen's `zen-library-button`): the profile (its settings), the archive, Search Tabs,
-    //    Downloads.
+    //    Downloads (the recent downloads' card, 5a).
     body.show(fn() { store.context_menu_kind.get() == "library" }, at_once=true, fn(lm : view::View) -> Unit {
+      // (the arrows move along its rows; opened by the keys, they start on its first)
+      let arrows = sidebar_button_menu(lm)
       let _ = lm.gap(view::Live::Is(1.0))
       sidebar_ctx_row(lm, fn() { zan_active_profile_display_name(store) }, fn() { shell_ui::ICON_USER }, fn() {
         store.close_context_menu()
@@ -1461,10 +1463,9 @@ fn build_sidebar_context_menu(
         store.close_context_menu()
         (store.invoke)("openCommandOverlay", json_obj_overlay("command", "tabs"))
       })
-      sidebar_ctx_row(lm, fn() { "Downloads" }, fn() { shell_ui::ICON_DOWNLOAD }, fn() {
-        store.close_context_menu()
-        (store.invoke)("executeCommand", json_obj_str("command", "openDownloads"))
-      })
+      // (the recent downloads, hung from the same button, with what can be done with each and All Downloads)
+      sidebar_ctx_row(lm, fn() { "Downloads" }, fn() { shell_ui::ICON_DOWNLOAD }, fn() { store.select_context_menu("downloads", "") })
+      sidebar_enter_menu(lm, root, store, menu_opener.v is Some((_, true)), fn() { arrows.focus_first(visible=true) })
     })
 
     // 5. The foot's `+` (Zen's `zenCreateNewPopup`): New Space, New Folder, then New Tab.
@@ -1792,6 +1793,12 @@ fn zan_app_menu_fits(w : Double, ext : Double) -> Bool {
   w <= 0.0 || w - (8.0 + 32.0 + 98.0 + ext) >= zan_app_menu_btn_side() + 8.0
 }
 
+/// Whether the menu open now (`open`) is the one a foot button of `kind` opened: its own, or for the Library the recent
+/// downloads it leads to.
+fn zan_foot_menu_is(open : String, kind : String) -> Bool {
+  open == kind || (kind == "library" && open == "downloads")
+}
+
 /// A button of the sidebar's foot (Zen's `#zen-sidebar-foot-buttons`): a 32pt square with an 8pt corner, its 18pt
 /// glyph in the dimmed ink, the hover wash (kept while its menu is open). It opens its menu (`kind`) ending just above
 /// itself (the button's top kept as its distance from the window's foot, so a resize moves the menu with the button;
@@ -1819,7 +1826,7 @@ fn zan_foot_btn(
         act()
         return
       }
-      if store.context_menu_kind.untracked() == kind {
+      if zan_foot_menu_is(store.context_menu_kind.untracked(), kind) {
         store.close_context_menu()
         return
       }
@@ -1841,7 +1848,7 @@ fn zan_foot_btn(
       store.select_context_menu(kind, "")
     },
     fn(b : view::View, btn : headless::Button) -> Unit {
-      let hover_t = shell_ui::shell_fade(b, fn() { btn.hovered() || btn.pressed() || store.context_menu_kind.get() == kind })
+      let hover_t = shell_ui::shell_fade(b, fn() { btn.hovered() || btn.pressed() || zan_foot_menu_is(store.context_menu_kind.get(), kind) })
       let _ = b
       .width(view::Live::Is(Some(side)))
       .height(view::Live::Is(Some(side)))
@@ -2112,6 +2119,22 @@ pub fn build_sidebar_view(root : view::View, store : SidebarStore) -> Unit {
       store.select_context_menu("spaces", "")
     }),
   }
+  // (the recent downloads lifted over the sidebar while the pointer rests on the foot's Library: downloads_view.pion; in
+  // the Space's own appearance, as the foot it lies over)
+  // (the sidebar's place in the window and the window's size, while it is pinned: its ground runs on across the window)
+  let sidebar_frame = fn() -> (Double, Double, Double, Double) {
+    if !store.sidebar_pinned.get() {
+      return (0.0, 0.0, 0.0, 0.0)
+    }
+    let ww = store.window_width.get()
+    let wh = store.window_height.get()
+    if ww > 0 && wh > 0 {
+      (store.sidebar_origin_x.get().to_double(), store.sidebar_origin_y.get().to_double(), ww.to_double(), wh.to_double())
+    } else {
+      (0.0, 0.0, 0.0, 0.0)
+    }
+  }
+  let dl_peek = zan_dl_peek(root, store, spaced, sidebar_frame)
   shell_ui::build_embedded_sidebar(
     root,
     model,
@@ -2127,7 +2150,7 @@ pub fn build_sidebar_view(root : view::View, store : SidebarStore) -> Unit {
     }),
     top_trailing_reserved=Some(fn() { extension_toolbar_reserved(store, root.window_w()) }),
     footer_slot=Some(fn(sb : view::View) -> Unit { build_sidebar_footer(sb, store) }),
-    // Zen's foot: the Library and Downloads at its start, the `+` (Create New) at its end, every Space between them.
+    // Zen's foot: the Library at its start, the `+` (Create New) at its end, every Space between them.
     // Zen's `...` app menu at the very start of the top row, where the system gives the window no
     // menu bar of its own (Windows, Linux): macOS keeps its menu bar and traffic lights there.
     top_leading_slot=if proto::keys_are_macos(ui::platform()) {
@@ -2147,12 +2170,12 @@ pub fn build_sidebar_view(root : view::View, store : SidebarStore) -> Unit {
     } else {
       Some(fn() { if zan_app_menu_fits(root.window_w(), 0.0) { zan_app_menu_btn_side() } else { 0.0 } })
     },
-    // (Zen's `downloads-button`: its progress while anything downloads, the recent downloads above it)
+    // (the Library at the foot's start, as one button: a press opens the Library menu, the pointer resting on it lifts the recent
+    // downloads over the sidebar (downloads_view.pion), and while anything downloads it carries the progress)
     bar_leading_slot=Some(fn(bar : view::View) -> Unit {
-      zan_foot_btn(bar, store, "Library", shell_ui::ICON_ARCHIVE, "library", dark_by=model.dark, opener=Some(menu_opener))
-      zan_foot_btn(bar, store, "Downloads", shell_ui::ICON_DOWNLOAD, "downloads", dark_by=model.dark, opener=Some(menu_opener), adorn=Some(fn(b) { zan_dl_foot_progress(b, store) }))
+      zan_foot_btn(bar, store, "Library", shell_ui::ICON_ARCHIVE, "library", dark_by=spaced.dark, opener=Some(menu_opener), adorn=Some(fn(b) { zan_dl_foot_progress(b, store); dl_peek(b) }))
     }),
-    bar_trailing_slot=Some(fn(right : view::View) -> Unit { zan_foot_btn(right, store, "Create New", shell_ui::ICON_PLUS, "create", dark_by=model.dark, opener=Some(menu_opener)) }),
+    bar_trailing_slot=Some(fn(right : view::View) -> Unit { zan_foot_btn(right, store, "Create New", shell_ui::ICON_PLUS, "create", dark_by=spaced.dark, opener=Some(menu_opener)) }),
     bar_reserved=116.0,
     external_tab_drag=fn() { store.snapshot.untracked().webview_split_drag_capable },
     external_tab_drag_commits=fn() {
@@ -2163,18 +2186,7 @@ pub fn build_sidebar_view(root : view::View, store : SidebarStore) -> Unit {
       on: fn() { store.sidebar_mode.get() == SIDEBAR_MODE_ICON_RAIL },
       expand: fn() { (store.invoke)("setSidebarMode", json_obj_str("mode", SIDEBAR_MODE_ARC)) },
     }),
-    window_frame=Some(fn() {
-      if !store.sidebar_pinned.get() {
-        return (0.0, 0.0, 0.0, 0.0)
-      }
-      let ww = store.window_width.get()
-      let wh = store.window_height.get()
-      if ww > 0 && wh > 0 {
-        (store.sidebar_origin_x.get().to_double(), store.sidebar_origin_y.get().to_double(), ww.to_double(), wh.to_double())
-      } else {
-        (0.0, 0.0, 0.0, 0.0)
-      }
-    }),
+    window_frame=Some(sidebar_frame),
   )
   build_site_controls_panel(root, store, controls_opener, dark_by=model.dark)
   build_boost_panel(root, store, [address_cap, controls_opener], dark_by=model.dark)

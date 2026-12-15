@@ -466,6 +466,18 @@ pub fn shell_grain_alpha(grain : Double) -> Double {
   g * ST_GRAIN_MAX_ALPHA
 }
 
+///| The whole ground a `lw`×`lh` box of the frame draws its part of, as (its place in it, its size): the window's,
+///| where `frame` says it (the box's place in the window and the window's size), else the box's own (none said: all
+///| zero), the sidebar paper as wide as its image is drawn for it.
+pub fn space_theme_full_frame(frame : (Double, Double, Double, Double), lw : Double, lh : Double, paper : Bool) -> (Double, Double, Double, Double) {
+  let (ox, oy, fw, fh) = frame
+  if fw > 0.0 && fh > 0.0 {
+    (ox, oy, if fw > lw { fw } else { lw }, if fh > lh { fh } else { lh })
+  } else {
+    (0.0, 0.0, if paper { lw * (1630.0 / 465.0) } else { lw }, lh)
+  }
+}
+
 ///| Mounts the theme's gradient and grain under everything else on the frame root (call it right after the root's
 ///| ground, before any other child): solid layers faded across the window paint the extra stops, and the grain is a
 ///| grid of noise tiles clipped to the frame. Both are placed once per window size; colors and strengths only repaint.
@@ -486,20 +498,7 @@ pub fn build_space_theme_ground(
   }
   let full_frame = fn() -> (Double, Double, Double, Double) {
     let (lw, lh) = size()
-    let fallback_w = if sidebar_paper() { lw * (1630.0 / 465.0) } else { lw }
-    match window_frame {
-      Some(f) => {
-        let (ox, oy, fw, fh) = f()
-        if fw > 0.0 && fh > 0.0 {
-          let w = if fw > lw { fw } else { lw }
-          let h = if fh > lh { fh } else { lh }
-          (ox, oy, w, h)
-        } else {
-          (0.0, 0.0, fallback_w, lh)
-        }
-      }
-      None => (0.0, 0.0, fallback_w, lh)
-    }
+    space_theme_full_frame(match window_frame { Some(f) => f(), None => (0.0, 0.0, 0.0, 0.0) }, lw, lh, sidebar_paper())
   }
   let full_origin = fn() -> (Double, Double) {
     let (ox, oy, _, _) = full_frame()

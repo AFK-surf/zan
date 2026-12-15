@@ -1,9 +1,11 @@
-// The foot's Downloads button and its popover of recent downloads (Zen's `downloads-button` and panel, Arc's
-// download list): the button carries a thin progress line while anything downloads, and a press opens the list
-// above it, each download with its state, its bytes and what can be done with it, and All Downloads at the end.
+// The downloads in the sidebar's foot, on its Library button: a thin progress line on the button while anything
+// downloads; the recent downloads lifted over the sidebar while the pointer rests on it (the preview, below); and the
+// popover the Library's menu leads to (Zen's downloads panel), each download with its state, its bytes and what can be
+// done with it, and All Downloads at the end.
 
 import "headless"
 import "lg"
+import "motion"
 import "shell_ui"
 import "signals"
 import "ui"
@@ -89,7 +91,7 @@ fn zan_dl_line(parent : view::View, percent : () -> Int, ink : () -> Int64, h~ :
   })
 }
 
-/// What the Downloads button carries while anything downloads: a short line under its glyph, the joint
+/// What the Library button carries while anything downloads: a short line under its glyph, the joint
 /// percent (or a run going round while a size is unknown), told to VoiceOver/UIA as a progress bar.
 pub fn zan_dl_foot_progress(b : view::View, store : SidebarStore) -> Unit {
   b.show(fn() { store.downloads.get().active_count > 0 }, at_once=true, fn(slot : view::View) -> Unit {
@@ -236,4 +238,314 @@ pub fn zan_dl_popover(body : view::View, root : view::View, store : SidebarStore
       }
     })
   })
+}
+
+// ---- The Library button's hover preview of the downloads ----
+//
+// The pointer resting on the Library button lifts the recent downloads out of the sidebar above it: a wash of the
+// Space's own ground rises behind them (fading out toward the top, so the tabs it covers recede rather than end at an
+// edge), and each download comes up as a row of its own, a tile for its kind of file, its name and when it came (or how
+// far it has got), the newest nearest the button, one after another from the button up. A press on a row opens the file
+// (shows one that cannot be opened in its folder, or opens All Downloads for one not finished); the pointer may cross
+// from the button onto the rows and stay. A press on the button opens the Library's menu instead (which leads to
+// `zan_dl_popover`), the preview going as it does.
+
+/// A row of the preview: its tile, its name over when it came, 8pt round them (a 56pt pitch).
+let ZAN_DLP_ROW_H : Double = 56.0
+let ZAN_DLP_TILE : Double = 40.0
+let ZAN_DLP_GAP : Double = 0.0
+/// How far above the rows the wash fades out over, and the most rows the preview holds.
+let ZAN_DLP_RAMP : Double = 88.0
+let ZAN_DLP_MAX : Int = 5
+
+/// How long ago `ms_ago` was, as a person says it: `Just now`, `5 minutes ago`, `23 hours ago`, `4 days ago`,
+/// `2 weeks ago`, `3 months ago`, `1 year ago`.
+pub fn zan_dl_ago(ms_ago : Double) -> String {
+  let s = (if ms_ago > 0.0 { ms_ago } else { 0.0 }) / 1000.0
+  let say = fn(n : Double, unit : String) -> String {
+    let k = n.floor().to_int()
+    if k <= 1 { "1 \{unit} ago" } else { "\{k} \{unit}s ago" }
+  }
+  if s < 60.0 { "Just now" }
+  else if s < 3600.0 { say(s / 60.0, "minute") }
+  else if s < 86400.0 { say(s / 3600.0, "hour") }
+  else if s < 7.0 * 86400.0 { say(s / 86400.0, "day") }
+  else if s < 30.0 * 86400.0 { say(s / (7.0 * 86400.0), "week") }
+  else if s < 365.0 * 86400.0 { say(s / (30.0 * 86400.0), "month") }
+  else { say(s / (365.0 * 86400.0), "year") }
+}
+
+/// A preview row's second line: how far a running one has got, when a finished one came (`now`: the time of day in ms
+/// since 1970; with no time from the host, its size), or that it stopped.
+pub fn zan_dl_peek_line(it : DownloadItem, now : Double) -> String {
+  if it.state == "in_progress" { return zan_dl_status(it, compact=true) }
+  if it.state == "cancelled" { return "Cancelled" }
+  if it.state != "complete" { return "Interrupted" }
+  if it.updated_ms > 0L { return zan_dl_ago(now - it.updated_ms.to_double()) }
+  let size = ov_format_update_bytes(if it.total_bytes > 0L { it.total_bytes } else { it.received_bytes })
+  if size == "" { "Completed" } else { size }
+}
+
+/// A file name's extension in lower case, or `upper` case ("" for none, or one longer than 5).
+fn zan_dl_ext(name : String, upper~ : Bool = false) -> String {
+  let mut i = name.length() - 1
+  while i > 0 && name.code_unit_at(i).to_int() != 0x2E { i -= 1 }
+  if i <= 0 || name.length() - i - 1 > 5 { return "" }
+  let (from, to, letters) = if upper { (0x61, 0x7A, "ABCDEFGHIJKLMNOPQRSTUVWXYZ") } else { (0x41, 0x5A, "abcdefghijklmnopqrstuvwxyz") }
+  let out = StringBuilder()
+  for k in (i + 1)..<name.length() {
+    let c = name.code_unit_at(k).to_int()
+    out.write_string(if c >= from && c <= to { letters.slice(c - from, c - from + 1) } else { name.slice(k, k + 1) })
+  }
+  out.to_string()
+}
+
+/// What kind of file a name is, by its extension: the glyph its tile carries and the tile's hue (the system palette).
+pub fn zan_dl_kind(name : String) -> (String, Int64) {
+  let ext = zan_dl_ext(name)
+  let any = fn(xs : Array[String]) -> Bool { xs.contains(ext) }
+  if any(["dmg", "pkg", "exe", "msi", "msix", "deb", "rpm", "apk", "appx", "iso", "img"]) { (shell_ui::ICON_DOWNLOAD, 0x007AFFFFL) }
+  else if any(["zip", "rar", "7z", "tar", "gz", "tgz", "bz2", "xz", "zst"]) { (shell_ui::ICON_ARCHIVE, 0xA2845EFFL) }
+  else if any(["mp4", "mov", "mkv", "webm", "avi", "m4v", "wmv"]) { (shell_ui::ICON_VIDEO, 0xAF52DEFFL) }
+  else if any(["mp3", "m4a", "wav", "flac", "aac", "ogg", "opus", "aiff"]) { (shell_ui::ICON_VOLUME, 0xFF2D55FFL) }
+  else if any(["png", "jpg", "jpeg", "gif", "webp", "heic", "svg", "bmp", "tiff", "avif", "ico"]) { (shell_ui::ICON_IMAGE, 0x30B0C7FFL) }
+  else if ext == "pdf" { (shell_ui::ICON_FILE_TEXT, 0xFF3B30FFL) }
+  else if any(["xls", "xlsx", "csv", "numbers", "ods", "tsv"]) { (shell_ui::ICON_GRID, 0x34C759FFL) }
+  else if any(["json", "js", "ts", "py", "html", "css", "c", "cc", "cpp", "h", "rs", "go", "sh", "pion", "xml", "yaml", "yml"]) { (shell_ui::ICON_FILE_CODE, 0xFF9500FFL) }
+  else if any(["doc", "docx", "txt", "md", "rtf", "pages", "odt", "key", "ppt", "pptx", "epub"]) { (shell_ui::ICON_FILE_TEXT, 0x5856D6FFL) }
+  else { (shell_ui::ICON_FILE, 0x8E8E93FFL) }
+}
+
+/// A tile's ground: a sheet of paper, raised a little off the sidebar (on dark, a card a step above it), barely tinted
+/// with its kind's `hue`.
+fn zan_dl_tile_ground(hue : Int64, dark : Bool) -> Int64 {
+  if dark { shell_ui::shell_mix(0x3A3A3CFFL, hue, 0.08) } else { shell_ui::shell_mix(0xFFFFFFFFL, hue, 0.03) }
+}
+
+/// A tile's glyph and label ink: `hue`, taken toward the ink until its label reads (4.5:1) on the tile.
+fn zan_dl_tile_ink(hue : Int64, dark : Bool) -> Int64 {
+  let ground = zan_dl_tile_ground(hue, dark)
+  let toward = if dark { 0xFFFFFFFFL } else { 0x000000FFL }
+  let mut k = 0
+  while k <= 20 {
+    let c = shell_ui::shell_mix(hue, toward, k.to_double() * 0.05)
+    if ui::contrast_ratio(c, ground) >= 4.6 { return c }
+    k += 1
+  }
+  toward
+}
+
+/// A download's tile: a soft card of its kind's hue, its glyph and (where it has one) its extension under it.
+fn zan_dl_tile(parent : view::View, item : signals::Signal[DownloadItem]) -> Unit {
+  let kind = fn() { zan_dl_kind(item.get().filename) }
+  let _ = parent.box(fn(t : view::View) -> Unit {
+    let _ = t
+    .width(view::Live::Is(Some(ZAN_DLP_TILE)))
+    .height(view::Live::Is(Some(ZAN_DLP_TILE)))
+    .radius(view::Live::Is(12.0))
+    .rigid()
+    .center()
+    .gap(view::Live::Is(1.0))
+    .points(view::Live::Is(false))
+    .ground(view::Live::By(fn() { zan_dl_tile_ground(kind().1, lg::is_dark_in(t)) }))
+    .edge(view::Live::By(fn() { (0.5, if lg::is_dark_in(t) { 0xFFFFFF1AL } else { 0x0000001AL }) }))
+    .shadow(view::Live::By(fn() { if lg::is_dark_in(t) { (2.0, 1.0, 0x00000059L) } else { (2.0, 1.0, 0x0000001FL) } }))
+    .shadow_outside(view::Live::Is(true))
+    let ink = fn() { zan_dl_tile_ink(kind().1, lg::is_dark_in(t)) }
+    let _ = shell_ui::shell_icon_by(t, fn() { kind().0 }, size=17.0, color_by=ink)
+    t.show(fn() { zan_dl_ext(item.get().filename) != "" }, at_once=true, fn(lb : view::View) -> Unit {
+      let _ = lb.rigid().points(view::Live::Is(false))
+      let _ = <ui::Text in={lb} size={8.0} weight={700} lines={1} color_by=>{ink()} text_by=>{zan_dl_ext(item.get().filename, upper=true)} />
+    })
+  })
+}
+
+/// One row of the preview: its tile, its name over its second line (a running one's progress line under them), lit as
+/// the pointer is on it. A press opens a finished file (shows one that cannot be opened in its folder), or All Downloads
+/// for any other. `nth()`: how far up from the button it is (the newest 0), which sets when it comes up.
+fn zan_dlp_row(parent : view::View, store : SidebarStore, item : signals::Signal[DownloadItem], nth : () -> Int, rows_a : () -> Double, close : () -> Unit) -> Unit {
+  let _ = parent.box(fn(slot : view::View) -> Unit {
+    // (it rises 16pt into place as it fades in, just after the wash starts up behind it, each row 10ms after the one
+    // below it: the list comes up near as one, most of the way in a tenth of a second, on a curve that slows into place)
+    // (reduced motion: it only fades, at once)
+    let way = motion::NodeWay::new(0.0)
+    let _ = slot
+    .height(view::Live::Is(Some(ZAN_DLP_ROW_H)))
+    .rigid()
+    .alpha(view::Live::By(fn() { way.shown(slot) * rows_a() }))
+    .offset(view::Live::By(fn() { (0.0, if ui::reduced_motion() { 0.0 } else { 16.0 * (1.0 - way.shown(slot)) }) }))
+    way.go(slot, 1.0, shell_ui::shell_spec(220.0, ease=shell_ui::shell_ease_emil()).delayed(30.0 + signals::untracked(nth).to_double() * 10.0), reduced_fade_ms=shell_ui::MO_REDUCED_MS)
+    let line = fn() { zan_dl_peek_line(item.get(), ui::wall_ms()) }
+    let _ = headless::button(slot, fn() { item.get().filename + ", " + line() }, fn(_v) {
+      let it = item.get()
+      if it.id <= 0L { return }
+      close()
+      if it.state == "complete" {
+        (store.invoke)(if it.can_open { "openDownloadItem" } else { "showDownloadInFolder" }, "{\"id\":\{it.id}}")
+      } else {
+        (store.invoke)("executeCommand", json_obj_str("command", "openDownloads"))
+      }
+    }, fn(b : view::View, btn : headless::Button) -> Unit {
+      let hover_t = shell_ui::shell_fade(b, fn() { btn.hovered() || btn.pressed() })
+      let _ = b
+      .fill()
+      .row(view::Live::Is(true))
+      .lines_up(view::Live::Is(Some(view::Along::Middle)))
+      .padding(view::Live::Is((8.0, 8.0, 16.0, 8.0)))
+      .gap(view::Live::Is(12.0))
+      // (the tile's 12pt corner 8pt in: concentric, on the theme's ladder)
+      .radius(view::Live::Is(20.0))
+      .ground(view::Live::By(fn() { lg::alpha(shell_ui::shell_wash_hover(lg::is_dark_in(b)), hover_t()) }))
+      .focus_ring(view::Live::By(fn() { Some((2.0, 0.0, lg::surface_in(b).accent)) }))
+      .ring_inset(true)
+      shell_ui::shell_press(b, fn() { btn.pressed() })
+      zan_dl_tile(b, item)
+      let _ = b.box(fn(col : view::View) -> Unit {
+        let _ = col.grow(view::Live::Is(1.0)).basis(view::Live::Is(Some(0.0))).min_width(view::Live::Is(Some(0.0)))
+        .gap(view::Live::Is(2.0)).points(view::Live::Is(false))
+        let _ = col.box(fn(nm : view::View) -> Unit {
+          let _ = nm.clips(view::Live::Is(true)).rigid()
+          let _ = <ui::Text in={nm} size={14.0} lines={1} color_by=>{shell_ui::shell_frame_ink(lg::is_dark_in(nm))} text_by=>{item.get().filename} />.allow_ellipsis(view::Live::Is(true))
+        })
+        let _ = col.box(fn(st : view::View) -> Unit {
+          let _ = st.clips(view::Live::Is(true)).rigid()
+          let _ = <ui::Text in={st} size={12.0} lines={1} color_by=>{shell_ui::shell_frame_ink_secondary(lg::is_dark_in(st))} text_by=>{line()} />.allow_ellipsis(view::Live::Is(true))
+        })
+        col.show(fn() { item.get().state == "in_progress" }, at_once=true, fn(bar : view::View) -> Unit {
+          let _ = bar.margin(view::Live::Is((0.0, 2.0, 0.0, 0.0))).rigid()
+          zan_dl_line(bar, fn() { item.get().percent }, fn() {
+            let s = lg::surface_in(bar)
+            if item.get().is_paused { lg::alpha(s.ink, 0.4) } else { s.accent }
+          })
+        })
+      })
+    })
+  })
+}
+
+/// The downloads' hover preview of the Library button, mounted over `root` (the sidebar's surface): what it gives back is hung on
+/// the button (its `adorn`), the trigger. The preview opens 150ms after the pointer comes onto the button and closes
+/// 240ms after it has left both the button and the rows (`headless::HoverCard`), never while a menu is open or with
+/// nothing downloaded. Its rows end just above the button, on a wash of the sidebar's own ground (`window_frame`: the
+/// sidebar's place in the window, as its ground is drawn).
+pub fn zan_dl_peek(root : view::View, store : SidebarStore, model : shell_ui::ShellModel, window_frame : () -> (Double, Double, Double, Double)) -> (view::View) -> Unit {
+  let open = signals::signal(false)
+  // (the button's top up from the window's foot, as it opened: the rows end above it, whatever the window's height)
+  let foot = signals::signal(48.0)
+  // (the button, while it is there: let go with it, so nothing outside the tree keeps the card or the tree)
+  let trigger : signals::Ref[Option[view::View]] = signals::ref_new(None)
+  // (the button just left by a menu it opened: see `quiet` below)
+  let quiet = signals::ref_new(false)
+  let hc = headless::HoverCard::new(fn() { open.get() }, fn(on : Bool) -> Unit {
+    if on && quiet.v { return }
+    if on && trigger.v is Some(b) {
+      let (_, y, _, _) = b.placed_window_now()
+      foot.set((b.window_h() - y).max(0.0))
+    }
+    view::transition(fn() { open.set(on) }, within=root)
+  }, open_delay_ms=150.0, close_delay_ms=240.0)
+  // How many rows: the newest, as many as fit under the window's top with the wash's fade over them, at most 5.
+  let rows_n = fn() -> Int {
+    let n = store.downloads.get().items.length()
+    let wh = root.window_h()
+    let room = (if wh > 0.0 { wh } else { 720.0 }) - foot.get() - 4.0 - 8.0 - ZAN_DLP_RAMP - 16.0
+    let fit = (room / (ZAN_DLP_ROW_H + ZAN_DLP_GAP)).floor().to_int()
+    n.min(ZAN_DLP_MAX).min(fit.max(1))
+  }
+  // (the newest last: nearest the button)
+  let shown = fn() -> Array[DownloadItem] {
+    let items = store.downloads.get().items
+    let k = rows_n()
+    let out : Array[DownloadItem] = []
+    let mut i = k - 1
+    while i >= 0 { out.push(items[i]); i -= 1 }
+    out
+  }
+  let list_h = fn() { rows_n().to_double() * (ZAN_DLP_ROW_H + ZAN_DLP_GAP) - ZAN_DLP_GAP }
+  // (the fade above the rows: shorter in a window too short for it, never above the window's top)
+  let ramp = fn() {
+    let wh = root.window_h()
+    ZAN_DLP_RAMP.min((if wh > 0.0 { wh } else { 720.0 }) - foot.get() - 4.0 - list_h() - 16.0).max(0.0)
+  }
+  let _ = root.box(fn(layer : view::View) -> Unit {
+    let _ = layer.over(view::Live::Is(true), edges=(Some(0.0), Some(0.0), Some(0.0), Some(0.0))).points(view::Live::Is(false)).stacked(view::Live::Is(48))
+    // (in: the wash over 160ms, the rows rising on it; out: the rows fade over 90ms, then the wash over 120ms. No words
+    // ever lie over the sidebar's through a wash that is not whole)
+    layer.show(fn() { open.get() }, leave=210.0, fn(lv : view::View) -> Unit {
+      let wash_a = motion::NodeWay::new(0.0)
+      let rows_a = motion::NodeWay::new(1.0)
+      lv.reacts(fn() { lv.leaving() }, fn(going : Bool) -> Unit {
+        if going {
+          shell_ui::shell_go(rows_a, lv, 0.0, 90.0)
+          wash_a.go(lv, 0.0, shell_ui::shell_spec(120.0).delayed(90.0), reduced_fade_ms=shell_ui::MO_REDUCED_MS)
+        } else {
+          shell_ui::shell_go(wash_a, lv, 1.0, 160.0)
+          shell_ui::shell_go(rows_a, lv, 1.0, 90.0)
+        }
+      })
+      let _ = lv
+      .over(view::Live::Is(true), edges=(Some(0.0), None, Some(0.0), Some(0.0)))
+      .margin(view::Live::By(fn() { (0.0, 0.0, 0.0, foot.get() + 4.0) }))
+      .height(view::Live::By(fn() { Some(list_h() + 16.0 + ramp()) }))
+      .points(view::Live::Is(false))
+      // The wash: the sidebar's own ground (the Space's colors, its paper and grain), whole behind the rows, fading out
+      // over the ramp above them.
+      let _ = lv.box(fn(wash : view::View) -> Unit {
+        let _ = wash
+        .over(view::Live::Is(true), edges=(Some(0.0), Some(0.0), Some(0.0), Some(0.0)))
+        .points(view::Live::Is(false))
+        .alpha(view::Live::By(fn() { wash_a.shown(lv) }))
+        .fades(view::Live::By(fn() { (0.0, ramp(), 0.0, 0.0) }))
+        let _ = wash.box(fn(solid : view::View) -> Unit {
+          let _ = solid
+          .over(view::Live::Is(true))
+          .points(view::Live::Is(false))
+          .ground(view::Live::By(fn() {
+            let stops = shell_ui::shell_space_frame_stops(model)
+            (if stops.length() > 0 { stops[0] } else { 0xEDEDEFFFL }) | 0xFFL
+          }))
+          // (the part of the sidebar's ground the wash lies over: the sidebar's whole ground, moved down to the wash's top)
+          let paper = fn() { shell_ui::shell_space_uses_sidebar_paper(model) }
+          shell_ui::build_space_theme_ground(solid, model, sidebar_paper=paper, window_frame=Some(fn() {
+            let (ww, wh) = (root.window_w(), root.window_h())
+            let (fx, fy, fw, fh) = shell_ui::space_theme_full_frame(window_frame(), ww, wh, paper())
+            (fx, fy + wh - foot.get() - 4.0 - (list_h() + 16.0 + ramp()), fw, fh)
+          }))
+        })
+      })
+      let _ = hc.card(lv, fn() { "Recent Downloads" }, fn(card : view::View) -> Unit {
+        let _ = card
+        .over(view::Live::Is(true), edges=(Some(0.0), None, Some(0.0), Some(0.0)))
+        .height(view::Live::By(fn() { Some(list_h() + 16.0) }))
+        .padding(view::Live::Is((8.0, 8.0, 8.0, 8.0)))
+        .gap(view::Live::Is(ZAN_DLP_GAP))
+        .cursor(view::Live::Is(Some(view::Cursor::Arrow)))
+        card.each(shown, fn(it) { it.id }, fn(row_host, item) {
+          zan_dlp_row(row_host, store, item, fn() {
+            let id = item.get().id
+            let s = shown()
+            let mut k = 0
+            while k < s.length() && s[s.length() - 1 - k].id != id { k += 1 }
+            k
+          }, fn() { rows_a.shown(lv) }, fn() { hc.close() })
+        }, at_once=true)
+      })
+    })
+  })
+  fn(b : view::View) -> Unit {
+    // (`quiet`: a menu opened from the button, closed with the pointer or the focus back on it (a second press, Escape),
+    // does not give way to the preview at once; the pointer coming onto the button again, or the focus leaving it,
+    // does. Read as the preview would open, so the order the pointer's and the menu's changes are told in is no matter)
+    trigger.v = Some(b)
+    b.owns(fn() { trigger.v = None }) |> ignore
+    let near = fn() { b.pointer_within() || b.focused() }
+    b.reacts(fn() { store.context_menu_kind.get() != "" }, at_start=false, fn(_) { quiet.v = near() })
+    b.reacts(fn() { b.pointer_within() }, at_start=false, fn(within) { if within && store.context_menu_kind.get() == "" { quiet.v = false } })
+    b.reacts(fn() { b.focused() }, at_start=false, fn(on) { if !on && store.context_menu_kind.get() == "" { quiet.v = false } })
+    // (never over a menu, the archive, Site Controls or a Boost: what the pointer or the keys opened over the sidebar)
+    hc.trigger(b, disabled=fn() {
+      store.downloads.get().items.length() == 0 || store.context_menu_kind.get() != "" || store.archive_drawer_open.get() ||
+      store.extensions_menu_open.get() || store.boost_open.get()
+    })
+  }
 }

@@ -54,6 +54,13 @@ pub let ICON_LINK : String = "link"
 pub let ICON_ARCHIVE : String = "archive"
 pub let ICON_USER : String = "user"
 pub let ICON_TAB : String = "tab"
+///| A downloaded file's kind (its tile in the sidebar's downloads).
+pub let ICON_FILE : String = "file"
+pub let ICON_FILE_TEXT : String = "file-text"
+pub let ICON_FILE_CODE : String = "file-code"
+pub let ICON_IMAGE : String = "image"
+pub let ICON_VIDEO : String = "video"
+pub let ICON_GRID : String = "layout-grid"
 
 ///| States and selections, drawn filled (beside each one's outlined action glyph above).
 pub let ICON_LOCK_FILLED : String = "lock-filled"
@@ -75,13 +82,13 @@ pub fn shell_icon_names() -> Array[String] {
     "bookmark-filled", "bug", "camera", "camera-filled", "check", "check-circle", "check-circle-filled",
     "chevron-down", "chevron-left", "chevron-right", "chevron-up", "chevrons-up-down", "clipboard-filled", "clock",
     "clock-filled", "close", "code", "code-filled", "command", "command-filled", "copy", "download", "external-link",
-    "eye", "eye-off", "file-code", "file-filled", "file-text", "folder", "folder-filled", "folder-plus", "globe",
-    "globe-filled", "inbox-filled", "info", "info-filled", "keyboard-filled", "layers", "layers-filled",
+    "eye", "eye-off", "file", "file-code", "file-filled", "file-text", "folder", "folder-filled", "folder-plus", "globe",
+    "globe-filled", "image", "inbox-filled", "info", "info-filled", "keyboard-filled", "layers", "layers-filled",
     "layout-grid", "link", "list", "lock", "lock-filled", "menu", "mic", "moon", "moon-filled", "more-horizontal",
     "palette", "palette-filled", "panel-left", "panel-right", "pause", "pen", "pin", "pin-filled", "play", "plus",
     "refresh", "search", "search-filled", "settings", "settings-filled", "shield", "shield-filled", "sidebar",
     "sidebar-filled", "sliders", "sparkles-filled", "square", "star", "star-filled", "sun", "tab", "terminal",
-    "trash", "undo", "user", "volume", "volume-filled", "volume-mute", "volume-mute-filled", "window-filled", "zap",
+    "trash", "undo", "user", "video", "volume", "volume-filled", "volume-mute", "volume-mute-filled", "window-filled", "zap",
     "zap-filled",
   ]
 }
