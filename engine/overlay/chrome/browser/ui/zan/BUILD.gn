@@ -132,10 +132,13 @@ source_set("zan_sidebar_resize") {
 
 source_set("zan_inset_corners") {
   public = [
+    "zan_frame_theme_policy.h",
+    "zan_frame_theme_view.h",
     "zan_inset_corner_masks.h",
     "zan_inset_corner_policy.h",
   ]
   sources = [
+    "zan_frame_theme_view.cc",
     "zan_inset_corner_masks.cc",
   ]
   public_deps = [

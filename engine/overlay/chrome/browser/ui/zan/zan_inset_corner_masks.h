@@ -3,9 +3,11 @@
 
 #include <array>
 #include <cstddef>
+#include <optional>
 
 #include "base/memory/raw_ptr.h"
 #include "base/scoped_observation.h"
+#include "chrome/browser/ui/zan/zan_frame_theme_policy.h"
 #include "chrome/browser/ui/zan/zan_inset_corner_policy.h"
 #include "third_party/skia/include/core/SkColor.h"
 #include "ui/base/metadata/metadata_header_macros.h"
@@ -106,6 +108,11 @@ class ZanInsetCornerMasks : public views::ViewObserver {
   // full layout pass.
   void SetColor(SkColor frame_color);
 
+  // Updates full-window Space theme (Paper/gradient + grain) so Aura corner
+  // masks paint seamlessly over textured frames without solid corner patches.
+  void SetFrameTheme(std::optional<FrameThemeSpec> theme);
+  void SchedulePaintIfTextured();
+
   // Clears raw child pointers before MultiContentsView destruction.
   void Detach();
 
@@ -148,7 +155,8 @@ class ZanBarCardCutout : public views::ViewObserver {
   void AttachToBar(views::View* bar);
 
   // Call after the bar's bounds or colour change. Card changes are observed.
-  void Sync(SkColor frame_color);
+  void Sync(SkColor frame_color,
+            std::optional<FrameThemeSpec> theme = std::nullopt);
 
   // views::ViewObserver:
   void OnViewBoundsChanged(views::View* observed_view) override;
@@ -170,6 +178,7 @@ class ZanBarCardCutout : public views::ViewObserver {
   std::array<raw_ptr<ZanCornerMaskView>, kPieceCount> pieces_{};
   std::array<raw_ptr<views::View>, kCardTileCount> card_tiles_{};
   SkColor color_ = SK_ColorTRANSPARENT;
+  std::optional<FrameThemeSpec> theme_;
 };
 
 }  // namespace zan

@@ -8,6 +8,7 @@
 #include "cc/paint/draw_looper.h"
 #include "cc/paint/paint_canvas.h"
 #include "cc/paint/paint_flags.h"
+#include "chrome/browser/ui/zan/zan_frame_theme_view.h"
 #include "third_party/skia/include/core/SkClipOp.h"
 #include "third_party/skia/include/core/SkPoint.h"
 #include "third_party/skia/include/core/SkRRect.h"
@@ -143,6 +144,39 @@ class ZanCornerMaskView : public views::View {
     }
   }
 
+  void SetFrameTheme(std::optional<FrameThemeSpec> theme) {
+    if (theme_ == theme) {
+      return;
+    }
+    theme_ = std::move(theme);
+    has_painted_theme_ = false;
+    if (GetVisible()) {
+      SchedulePaint();
+    }
+    if (cutout_) {
+      cutout_->OnCardContentChanged();
+    }
+  }
+
+  const std::optional<FrameThemeSpec>& theme() const { return theme_; }
+
+  void SchedulePaintIfTextured() {
+    if (!GetVisible() || !theme_.has_value() || !theme_->IsTextured()) {
+      return;
+    }
+    gfx::Point origin;
+    gfx::Size win_size;
+    GetViewWindowCoordinates(this, &origin, &win_size);
+    if (!has_painted_theme_ || origin != last_paint_origin_ ||
+        win_size != last_paint_window_size_) {
+      SchedulePaint();
+    }
+  }
+
+  void OnBoundsChanged(const gfx::Rect& /*previous_bounds*/) override {
+    SchedulePaintIfTextured();
+  }
+
   void OnPaint(gfx::Canvas* canvas) override {
     const int w = width();
     const int h = height();
@@ -183,7 +217,17 @@ class ZanCornerMaskView : public views::View {
     }
     sk_canvas->clipRRect(card, SkClipOp::kDifference, /*do_anti_alias=*/true);
     if (fills_frame_) {
-      canvas->DrawColor(color_);
+      if (theme_.has_value() && theme_->IsTextured()) {
+        gfx::Point origin;
+        gfx::Size win_size;
+        GetViewWindowCoordinates(this, &origin, &win_size);
+        last_paint_origin_ = origin;
+        last_paint_window_size_ = win_size;
+        has_painted_theme_ = true;
+        PaintZanFrameTheme(canvas, *theme_, origin, win_size, GetLocalBounds());
+      } else {
+        canvas->DrawColor(color_);
+      }
     }
 
     // A looper with only the shadow layer: the card shape itself is not drawn.
@@ -209,6 +253,10 @@ class ZanCornerMaskView : public views::View {
   int end_px_ = 0;
   raw_ptr<ZanBarCardCutout> cutout_ = nullptr;
   SkColor color_ = SK_ColorTRANSPARENT;
+  std::optional<FrameThemeSpec> theme_;
+  gfx::Point last_paint_origin_;
+  gfx::Size last_paint_window_size_;
+  bool has_painted_theme_ = false;
   InsetRect container_in_tile_{};
   float radius_ = 0.0f;
 };
@@ -403,6 +451,22 @@ void ZanInsetCornerMasks::SetColor(SkColor frame_color) {
   }
 }
 
+void ZanInsetCornerMasks::SetFrameTheme(std::optional<FrameThemeSpec> theme) {
+  for (size_t i = 0; i < kPieceCount; ++i) {
+    if (pieces_[i]) {
+      pieces_[i]->SetFrameTheme(theme);
+    }
+  }
+}
+
+void ZanInsetCornerMasks::SchedulePaintIfTextured() {
+  for (size_t i = 0; i < kPieceCount; ++i) {
+    if (pieces_[i]) {
+      pieces_[i]->SchedulePaintIfTextured();
+    }
+  }
+}
+
 void ZanInsetCornerMasks::OnViewVisibilityChanged(
     views::View* /*observed_view*/,
     views::View* /*starting_view*/,
@@ -462,11 +526,13 @@ void ZanBarCardCutout::AttachToBar(views::View* bar) {
   }
 }
 
-void ZanBarCardCutout::Sync(SkColor frame_color) {
+void ZanBarCardCutout::Sync(SkColor frame_color,
+                            std::optional<FrameThemeSpec> theme) {
   if (!bar_) {
     return;
   }
   color_ = frame_color;
+  theme_ = std::move(theme);
   views::Widget* widget = bar_->GetWidget();
   views::View* root = widget ? widget->GetRootView() : nullptr;
   Watch(root ? root->GetViewByID(kZanInsetTopLeftTileViewId) : nullptr,
@@ -563,11 +629,16 @@ void ZanBarCardCutout::Place() {
                                    card_tile->radius(), base::i18n::IsRTL(),
                                    /*enabled=*/true);
   }
+  const std::optional<FrameThemeSpec> effective_theme =
+      theme_.has_value()
+          ? theme_
+          : (card_tile ? card_tile->theme() : std::nullopt);
   for (size_t i = 0; i < kPieceCount; ++i) {
     ZanCornerMaskView* piece = pieces_[i];
     piece->SetBoundsRect(ToGfxRect(specs[i].bounds_in_host));
     piece->UpdatePaintState(color_, specs[i].container_in_tile,
                             specs[i].radius);
+    piece->SetFrameTheme(effective_theme);
     piece->SetVisible(specs[i].visible);
   }
 

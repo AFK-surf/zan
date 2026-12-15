@@ -1,0 +1,72 @@
+#ifndef CHROME_BROWSER_UI_ZAN_ZAN_FRAME_THEME_VIEW_H_
+#define CHROME_BROWSER_UI_ZAN_ZAN_FRAME_THEME_VIEW_H_
+
+#include <memory>
+
+#include "chrome/browser/ui/zan/zan_frame_theme_policy.h"
+#include "ui/base/metadata/metadata_header_macros.h"
+#include "ui/gfx/geometry/point.h"
+#include "ui/gfx/geometry/rect.h"
+#include "ui/gfx/geometry/size.h"
+#include "ui/views/background.h"
+#include "ui/views/view.h"
+
+namespace gfx {
+class Canvas;
+}  // namespace gfx
+
+namespace zan {
+
+// Computes a view's origin in its Widget root view coordinate space and the
+// Widget root view's logical DIP size. Falls back cleanly when unattached.
+void GetViewWindowCoordinates(const views::View* view,
+                              gfx::Point* out_origin_in_window,
+                              gfx::Size* out_window_size);
+
+// Paints the full-window Space background (gradient + phase-aligned grain)
+// clipped to `paint_rect` in the current canvas coordinate space, where
+// `origin_in_window` is the canvas origin in full-window DIP coordinates and
+// `window_size` is the full window DIP size.
+// Reuses cached immutable gradient/grain PaintImages, rebuilding only when
+// theme stops change.
+void PaintZanFrameTheme(gfx::Canvas* canvas,
+                        const FrameThemeSpec& spec,
+                        const gfx::Point& origin_in_window,
+                        const gfx::Size& window_size,
+                        const gfx::Rect& paint_rect);
+
+// Creates a lightweight views::Background that paints the given full-window
+// Space theme aligned to the Widget root view.
+std::unique_ptr<views::Background> CreateZanFrameThemeBackground(
+    const FrameThemeSpec& spec);
+
+// Click-through, a11y-invisible textured backdrop view placed inside
+// MultiContentsView behind the web panes. Shown only when the active Space
+// theme is textured (Paper, multi-stop gradient, or grain > 0); hidden for
+// plain solid themes so solid frames keep pure LAYER_SOLID_COLOR cost.
+class ZanFrameBackdropView : public views::View {
+  METADATA_HEADER(ZanFrameBackdropView, views::View)
+
+ public:
+  ZanFrameBackdropView();
+  ZanFrameBackdropView(const ZanFrameBackdropView&) = delete;
+  ZanFrameBackdropView& operator=(const ZanFrameBackdropView&) = delete;
+  ~ZanFrameBackdropView() override = default;
+
+  void SetTheme(const FrameThemeSpec& spec);
+  void SchedulePaintIfGeometryChanged();
+  const FrameThemeSpec& theme() const { return theme_; }
+
+  void OnPaint(gfx::Canvas* canvas) override;
+  void OnBoundsChanged(const gfx::Rect& previous_bounds) override;
+
+ private:
+  FrameThemeSpec theme_{};
+  gfx::Point last_paint_origin_;
+  gfx::Size last_paint_window_size_;
+  bool has_painted_ = false;
+};
+
+}  // namespace zan
+
+#endif  // CHROME_BROWSER_UI_ZAN_ZAN_FRAME_THEME_VIEW_H_

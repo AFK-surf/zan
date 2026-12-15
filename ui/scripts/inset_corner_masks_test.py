@@ -45,6 +45,7 @@ POLICY_HARNESS = r"""
 #include <iostream>
 
 #include "zan_empty_tab_policy.h"
+#include "zan_frame_theme_policy.h"
 #include "zan_inset_corner_policy.h"
 
 namespace {
@@ -996,6 +997,49 @@ class Vector2dF {
 };
 }
 """,
+    "ui/gfx/geometry/point.h": """
+#pragma once
+namespace gfx {
+class Point {
+ public:
+  constexpr Point() = default;
+  constexpr Point(int x, int y) : x_(x), y_(y) {}
+  constexpr int x() const { return x_; }
+  constexpr int y() const { return y_; }
+  constexpr bool operator==(const Point&) const = default;
+ private:
+  int x_ = 0, y_ = 0;
+};
+}
+""",
+    "ui/gfx/geometry/size.h": """
+#pragma once
+namespace gfx {
+class Size {
+ public:
+  constexpr Size() = default;
+  constexpr Size(int w, int h) : w_(w), h_(h) {}
+  constexpr int width() const { return w_; }
+  constexpr int height() const { return h_; }
+  constexpr bool IsEmpty() const { return w_ <= 0 || h_ <= 0; }
+  constexpr bool operator==(const Size&) const = default;
+ private:
+  int w_ = 0, h_ = 0;
+};
+}
+""",
+    "ui/views/background.h": """
+#pragma once
+namespace gfx { class Canvas; }
+namespace views {
+class View;
+class Background {
+ public:
+  virtual ~Background() = default;
+  virtual void Paint(gfx::Canvas* canvas, View* view) const = 0;
+};
+}
+""",
     "ui/gfx/geometry/rect.h": """
 #pragma once
 namespace gfx {
@@ -1214,9 +1258,12 @@ class View {
     for (ViewObserver* o : observers) o->OnViewVisibilityChanged(this, this, v);
   }
   bool GetVisible() const { return visible_; }
+  virtual void OnBoundsChanged(const gfx::Rect& /*previous_bounds*/) {}
   void SetBoundsRect(const gfx::Rect& r) {
     if (bounds_ == r) return;
+    const gfx::Rect prev = bounds_;
     bounds_ = r;
+    OnBoundsChanged(prev);
     const auto observers = observers_;
     for (ViewObserver* o : observers) o->OnViewBoundsChanged(this);
     NotifyLayerBoundsSet();
@@ -1236,6 +1283,7 @@ class View {
   int y() const { return bounds_.y(); }
   int width() const { return bounds_.width(); }
   int height() const { return bounds_.height(); }
+  gfx::Rect GetLocalBounds() const { return gfx::Rect(0, 0, bounds_.width(), bounds_.height()); }
   void SchedulePaint() { ++paint_count_; }
   ViewAccessibility& GetViewAccessibility() { return a11y_; }
   virtual void OnPaint(gfx::Canvas* /*canvas*/) {}
@@ -1316,6 +1364,32 @@ RUNTIME_HARNESS = r"""
 
 #include "base/i18n/rtl.h"
 #include "chrome/browser/ui/zan/zan_inset_corner_masks.h"
+#include "chrome/browser/ui/zan/zan_frame_theme_view.h"
+
+namespace zan {
+inline int g_paint_frame_theme_calls = 0;
+void GetViewWindowCoordinates(const views::View* view,
+                              gfx::Point* out_origin,
+                              gfx::Size* out_size) {
+  if (!view) {
+    *out_origin = gfx::Point();
+    *out_size = gfx::Size();
+    return;
+  }
+  *out_origin = gfx::Point(view->x(), view->y());
+  *out_size = gfx::Size(1280, 800);
+}
+void PaintZanFrameTheme(gfx::Canvas* canvas,
+                        const FrameThemeSpec& spec,
+                        const gfx::Point&,
+                        const gfx::Size&,
+                        const gfx::Rect&) {
+  ++g_paint_frame_theme_calls;
+  if (canvas) {
+    canvas->DrawColor(static_cast<SkColor>(spec.solid_argb));
+  }
+}
+}  // namespace zan
 #include "ui/gfx/canvas.h"
 #include "ui/views/layout/proposed_layout.h"
 #include "ui/views/view.h"
@@ -2245,6 +2319,7 @@ def run_mcv_v4_helper_probe(compiler: str, tmp_path: pathlib.Path):
 #include <vector>
 
 #include "zan_empty_tab_policy.h"
+#include "zan_frame_theme_policy.h"
 #include "zan_inset_corner_policy.h"
 
 using SkColor = uint32_t;
@@ -2460,6 +2535,7 @@ struct MultiContentsView : views::View {{
 namespace zan {{
 inline bool g_shell_enabled = true;
 inline std::optional<uint32_t> g_space_color = 0xFF123456u;
+inline std::optional<FrameThemeSpec> g_space_theme = std::nullopt;
 inline int g_unregister_calls = 0;
 inline const content::WebContents* g_empty_placeholder_wc = nullptr;
 inline bool g_host_hidden_by_route_d = false;
@@ -2473,11 +2549,26 @@ bool IsHostContentHiddenByRouteD(const BrowserWindowInterface*) {{
 std::optional<uint32_t> GetFrameColorForBrowser(const BrowserWindowInterface*) {{
   return g_space_color;
 }}
+std::optional<FrameThemeSpec> GetFrameThemeForBrowser(const BrowserWindowInterface*) {{
+  if (g_space_theme.has_value()) return g_space_theme;
+  if (g_space_color.has_value()) return MakeSolidFrameTheme(*g_space_color);
+  return std::nullopt;
+}}
 void UnregisterFrameColorChangedCallback(const BrowserWindowInterface*, uint64_t) {{
   ++g_unregister_calls;
 }}
 void UnregisterSplitDropTargetHandler(const BrowserWindowInterface*, uint64_t) {{}}
 void ClearMultiContentsCaptionHitTestCallback(const void*) {{}}
+struct ZanFrameBackdropView {{
+  bool visible = false;
+  int paint_calls = 0;
+  FrameThemeSpec theme{{}};
+  bool GetVisible() const {{ return visible; }}
+  void SetVisible(bool v) {{ visible = v; }}
+  void SetTheme(const FrameThemeSpec& t) {{ theme = t; }}
+  void SchedulePaint() {{ ++paint_calls; }}
+  void SchedulePaintIfGeometryChanged() {{ ++paint_calls; }}
+}};
 struct ZanEmptyCanvasView {{
   bool visible = false;
   SkColor surface_color = 0;
@@ -2500,8 +2591,12 @@ struct ZanEmptyCanvasView {{
 class SidebarResizeGrip;
 struct ZanInsetCornerMasks {{
   SkColor last_color = 0;
+  std::optional<FrameThemeSpec> last_theme;
+  int textured_paint_calls = 0;
   bool detached = false;
   void SetColor(SkColor c) {{ last_color = c; }}
+  void SetFrameTheme(std::optional<FrameThemeSpec> t) {{ last_theme = std::move(t); }}
+  void SchedulePaintIfTextured() {{ ++textured_paint_calls; }}
   void Detach() {{ detached = true; }}
 }};
 }}  // namespace zan
@@ -2528,10 +2623,12 @@ int main() {{
   ContentsContainerView c0, c1;
   std::array<ContentsContainerView*, 2> containers{{&c0, &c1}};
 
+  zan::ZanFrameBackdropView frame_backdrop_storage;
   zan::ZanEmptyCanvasView empty_canvas_storage;
   auto state = std::make_unique<ZanMcvState>();
   state->browser = bv.browser();
   state->frame_color_token = 42;
+  state->frame_backdrop = &frame_backdrop_storage;
   state->empty_canvas = &empty_canvas_storage;
   state->corner_masks = std::make_unique<zan::ZanInsetCornerMasks>();
   auto sync_now = [&](bool is_in_split, bool allow_inv, bool sync_obs = true) {{
@@ -2717,6 +2814,30 @@ int main() {{
             empty_canvas_storage.bounds_rect == gfx::Rect(0, 0, 1016, 816) &&
             empty_canvas_storage.card_in_view == (zan::InsetRect{{8, 8, 1000, 800}}),
         "Image theme expands empty_canvas into gutter for self-drawn shadow");
+  // 5f. P1 #5 (!has_solid Chrome image theme gating) & P1 #3 (textured repaint):
+  //     Paper/textured backdrop MUST stay hidden when MultiContentsBackgroundView
+  //     is LAYER_TEXTURED (!has_solid) so custom Chrome image themes are never
+  //     covered, and MUST show + schedule repaint when has_solid is true.
+  zan::FrameThemeSpec paper_theme = zan::MakeSolidFrameTheme(0xFFECEAE4u);
+  paper_theme.paper = true;
+  zan::g_space_theme = paper_theme;
+  zan::g_space_color = 0xFFECEAE4u;
+  bv.widget_storage.fullscreen = false;
+  bg.layer()->textured = true;
+  sync_now(false, true);
+  check(!frame_backdrop_storage.GetVisible(),
+        "Custom Chrome image theme (!has_solid) keeps ZanFrameBackdropView hidden");
+  bg.layer()->textured = false;
+  sync_now(false, true);
+  check(frame_backdrop_storage.GetVisible() && frame_backdrop_storage.theme.paper,
+        "Solid frame + Paper theme shows ZanFrameBackdropView");
+  const int paints_before = frame_backdrop_storage.paint_calls;
+  sync_now(false, true);
+  check(frame_backdrop_storage.paint_calls > paints_before,
+        "Textured ZanFrameBackdropView schedules repaint on layout/bounds sync");
+  zan::g_space_theme = std::nullopt;
+  bg.layer()->textured = true;
+
   // When both image theme and Space color are absent, fall back cleanly to light neutral:
   zan::g_space_color = std::nullopt;
   sync_now(false, true);

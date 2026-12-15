@@ -1962,24 +1962,36 @@ pub fn build_sidebar_view(root : view::View, store : SidebarStore) -> Unit {
   // slots (Extensions tray, Archive drawer, inline creators, context menu)
   // inherit this surface's effective theme without mutating global lg::set_dark().
   lg::provide_dark_by(root, fn() { Some((spaced.dark)()) })
-  // Sync Space frame color (stop 0, packed 0xRRGGBBAA) to Chromium host frame
-  // surfaces so MultiContentsBackgroundView, sidebar resize seam, and Windows
-  // titlebar match the active Space ground with zero default-blue seams.
-  let last_frame_color : signals::Ref[Int64] = signals::ref_new(-1L)
+  // Sync Space frame color + full-window theme spec (Paper/gradient + grain)
+  // to Chromium host frame surfaces so MultiContentsBackgroundView, resize
+  // seam, Windows corner masks, and titlebar match the active Space seamlessly.
+  let last_frame_theme_json : signals::Ref[String] = signals::ref_new("")
   root.reacts(
-    fn() -> Int64 {
+    fn() -> String {
       let stops = shell_ui::shell_space_frame_stops(spaced)
-      if stops.length() > 0 { stops[0] } else { 0xEDEDEFFFL }
-    },
-    fn(rgba : Int64) -> Unit {
-      if rgba == last_frame_color.v {
-        return
-      }
-      last_frame_color.v = rgba
+      let rgba = if stops.length() > 0 { stops[0] } else { 0xEDEDEFFFL }
       let r = ((rgba >> 24) & 0xFFL).to_int()
       let g = ((rgba >> 16) & 0xFFL).to_int()
       let b = ((rgba >> 8) & 0xFFL).to_int()
-      (store.invoke)("setFrameColor", "{\"r\":\{r},\"g\":\{g},\"b\":\{b}}")
+      let paper = shell_ui::shell_space_uses_sidebar_paper(spaced)
+      let dark = (spaced.dark)()
+      let theme = shell_ui::shell_space_theme(spaced)
+      let grain_q = (if theme.grain <= 0.0 { 0.0 } else if theme.grain >= 1.0 { 1.0 } else { theme.grain } * 1000.0).round() / 1000.0
+      let stop_parts : Array[String] = []
+      for s in stops {
+        stop_parts.push(((s >> 8) & 0xFFFFFFL).to_int().to_string())
+      }
+      let stops_json = stop_parts.join(",")
+      let paper_s = if paper { "true" } else { "false" }
+      let dark_s = if dark { "true" } else { "false" }
+      "{\"r\":\{r},\"g\":\{g},\"b\":\{b},\"paper\":\{paper_s},\"dark\":\{dark_s},\"grain\":\{grain_q},\"stops\":[\{stops_json}]}"
+    },
+    fn(payload : String) -> Unit {
+      if payload == last_frame_theme_json.v {
+        return
+      }
+      last_frame_theme_json.v = payload
+      (store.invoke)("setFrameColor", payload)
     },
     at_start=true,
   )
@@ -2150,6 +2162,18 @@ pub fn build_sidebar_view(root : view::View, store : SidebarStore) -> Unit {
     rail=Some(shell_ui::ShellRail::{
       on: fn() { store.sidebar_mode.get() == SIDEBAR_MODE_ICON_RAIL },
       expand: fn() { (store.invoke)("setSidebarMode", json_obj_str("mode", SIDEBAR_MODE_ARC)) },
+    }),
+    window_frame=Some(fn() {
+      if !store.sidebar_pinned.get() {
+        return (0.0, 0.0, 0.0, 0.0)
+      }
+      let ww = store.window_width.get()
+      let wh = store.window_height.get()
+      if ww > 0 && wh > 0 {
+        (store.sidebar_origin_x.get().to_double(), store.sidebar_origin_y.get().to_double(), ww.to_double(), wh.to_double())
+      } else {
+        (0.0, 0.0, 0.0, 0.0)
+      }
     }),
   )
   build_site_controls_panel(root, store, controls_opener, dark_by=model.dark)

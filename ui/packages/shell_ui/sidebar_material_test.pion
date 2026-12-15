@@ -1,3 +1,5 @@
+import "proto"
+import "signals"
 import "ui"
 import "view"
 
@@ -64,4 +66,52 @@ test "sidebar grain covers and clips partial tiles while resizing" {
       }
     }
   }
+}
+
+test "sidebar grain with right-rail window origin stays phase-aligned and clipped" {
+  let rail_w = 48.0
+  let rail_h = 700.0
+  let origin_x = 1280.0 - rail_w
+  let t = ui::Tester::tree(fn(root : view::View) {
+    let _ = root.box(fn(grain : view::View) {
+      st_grain_tiles(grain, fn() {
+        let _ = root.laid_size_told()
+        root.laid_size()
+      }, fn() { 1.0 }, paper=true, origin=fn() { (origin_x, 0.0) })
+    })
+  }, w=rail_w, h=rail_h, scale=1.0, fanout_limit=64)
+  t.draw()
+  let images = t.drawn_images()
+  let clips = t.drawn_image_clips()
+  for p in [(0.0, 100.0), (rail_w - 1.0, 100.0), (rail_w - 1.0, rail_h - 1.0)] {
+    let (x, y) = p
+    let mut count = 0
+    for i, image in images {
+      if image[0] <= x && x < image[0] + image[2] &&
+         image[1] <= y && y < image[1] + image[3] {
+        debug_assert(clips[i].0 == (0.0, 0.0, rail_w, rail_h), "right-rail grain clipped to rail")
+        count += 1
+      }
+    }
+    debug_assert(count == 1, "one phase-aligned tile covers right rail at (\{x}, \{y})")
+  }
+}
+
+test "floating/legacy Paper fallback preserves 465/1630 crop width instead of compressing to cool blue" {
+  let w = 240.0
+  let h = 700.0
+  let want_virtual_w = w * (1630.0 / 465.0)
+  let model = ntp_test_model(ui::Field::new(), signals::signal_by(proto::OmniSuggestState::empty(), same=fn(_, _) { true }))
+  let t = ui::Tester::tree(fn(root : view::View) {
+    build_space_theme_ground(root, model, sidebar_paper=fn() { true })
+  }, w=w, h=h, scale=1.0, fanout_limit=64)
+  t.draw()
+  let images = t.drawn_images()
+  let mut found_paper = false
+  for img in images {
+    if (img[2] - want_virtual_w).abs() < 1.0 && (img[3] - h).abs() < 1.0 {
+      found_paper = true
+    }
+  }
+  debug_assert(found_paper, "Paper without window_frame must draw at virtual width w * 1630/465")
 }

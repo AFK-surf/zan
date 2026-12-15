@@ -1,0 +1,167 @@
+#include "chrome/browser/ui/zan/zan_frame_theme_policy.h"
+
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <iostream>
+#include <vector>
+
+namespace {
+
+int g_checks = 0;
+
+void Check(bool cond, const char* msg) {
+  ++g_checks;
+  if (!cond) {
+    std::cerr << "FRAME_THEME_POLICY_FAIL: " << msg << "\n";
+    std::exit(1);
+  }
+}
+
+int MaxRgbDiff(uint32_t a, uint32_t b) {
+  const int dr = std::abs(static_cast<int>(zan::ArgbR(a)) - static_cast<int>(zan::ArgbR(b)));
+  const int dg = std::abs(static_cast<int>(zan::ArgbG(a)) - static_cast<int>(zan::ArgbG(b)));
+  const int db = std::abs(static_cast<int>(zan::ArgbB(a)) - static_cast<int>(zan::ArgbB(b)));
+  return std::max(dr, std::max(dg, db));
+}
+
+void CheckSeamContinuity(const zan::FrameThemeSpec& spec,
+                         int win_w,
+                         int win_h,
+                         int seam_x,
+                         const char* label) {
+  const auto paper_stops = zan::BuildPaperGradientStops(spec.dark);
+  const auto* stops_ptr = spec.paper ? &paper_stops : nullptr;
+  for (int y = 0; y < win_h; y += 7) {
+    const double ny = static_cast<double>(y) / static_cast<double>(win_h - 1);
+    const double nx_left = static_cast<double>(seam_x - 1) / static_cast<double>(win_w - 1);
+    const double nx_right = static_cast<double>(seam_x) / static_cast<double>(win_w - 1);
+    const uint32_t c_left =
+        zan::EvaluateFrameThemeGradientArgb(spec, nx_left, ny, stops_ptr);
+    const uint32_t c_right =
+        zan::EvaluateFrameThemeGradientArgb(spec, nx_right, ny, stops_ptr);
+    if (MaxRgbDiff(c_left, c_right) > 1) {
+      std::cerr << "Seam discontinuity > 1 RGB at " << label << " x=" << seam_x
+                << " y=" << y << " diff=" << MaxRgbDiff(c_left, c_right) << "\n";
+      std::exit(1);
+    }
+    ++g_checks;
+  }
+}
+
+}  // namespace
+
+int main() {
+  // 1. Solid theme classification.
+  const zan::FrameThemeSpec solid = zan::MakeSolidFrameTheme(0xFFECEAE4u);
+  Check(!solid.IsTextured(), "plain solid theme is not textured");
+  Check(!solid.HasGradient(), "plain solid theme has no gradient");
+  Check(!solid.HasCustomGrain(), "plain solid theme has no custom grain");
+
+  // 2. Paper light & dark endpoints and full-window seam continuity (left & right).
+  for (bool dark : {false, true}) {
+    zan::FrameThemeSpec paper = zan::MakeSolidFrameTheme(dark ? 0xFF191919u : 0xFFECEAE4u);
+    paper.paper = true;
+    paper.dark = dark;
+    Check(paper.IsTextured(), "paper theme is textured");
+    Check(paper.HasGradient(), "paper theme has gradient");
+    Check(!paper.HasCustomGrain(), "paper theme uses paper grain, not custom grain");
+
+    const auto stops = zan::BuildPaperGradientStops(dark);
+    const uint32_t top_left = zan::EvaluatePaperGradientArgb(stops, 0.0, 0.0);
+    const uint32_t bot_right = zan::EvaluatePaperGradientArgb(stops, 1.0, 1.0);
+    const uint32_t want_warm = dark ? zan::kPaperWarmDarkArgb : zan::kPaperWarmLightArgb;
+    const uint32_t want_cool = dark ? zan::kPaperCoolDarkArgb : zan::kPaperCoolLightArgb;
+    Check(MaxRgbDiff(top_left, want_warm) <= 1, "paper top-left matches warm endpoint");
+    Check(MaxRgbDiff(bot_right, want_cool) <= 1, "paper bottom-right matches cool endpoint");
+
+    // Left sidebar seam (240, 300, 465) and right icon rail seam (win_w - 48).
+    CheckSeamContinuity(paper, 1440, 900, 240, dark ? "paper_dark_240" : "paper_light_240");
+    CheckSeamContinuity(paper, 1440, 900, 300, dark ? "paper_dark_300" : "paper_light_300");
+    CheckSeamContinuity(paper, 1630, 1056, 465, dark ? "paper_dark_465" : "paper_light_465");
+    CheckSeamContinuity(paper, 1440, 900, 1440 - 48, dark ? "paper_dark_right" : "paper_light_right");
+  }
+
+  // 3. 2-stop custom Space gradient.
+  zan::FrameThemeSpec grad2 = zan::MakeSolidFrameTheme(0xFFE6D4F0u);
+  grad2.stops = {0xFFE6D4F0u, 0xFFC5E1F8u, 0u};
+  grad2.stop_count = 2;
+  grad2.grain = 0.65;
+  Check(grad2.IsTextured() && grad2.HasGradient() && grad2.HasCustomGrain(),
+        "2-stop with grain flags");
+  Check(zan::EvaluateFrameThemeGradientArgb(grad2, 0.0, 0.5) == 0xFFE6D4F0u,
+        "2-stop left edge equals stop 0");
+  Check(zan::EvaluateFrameThemeGradientArgb(grad2, 1.0, 0.5) == 0xFFC5E1F8u,
+        "2-stop right edge equals stop 1");
+  CheckSeamContinuity(grad2, 1440, 900, 240, "grad2_left");
+  CheckSeamContinuity(grad2, 1440, 900, 1440 - 48, "grad2_right");
+
+  // 4. 3-stop custom Space gradient with max grain.
+  zan::FrameThemeSpec grad3 = zan::MakeSolidFrameTheme(0xFFF6D9C6u);
+  grad3.stops = {0xFFF6D9C6u, 0xFFD0F0DCu, 0xFFC8DCF8u};
+  grad3.stop_count = 3;
+  grad3.grain = 1.0;
+  Check(grad3.IsTextured() && grad3.HasGradient() && grad3.HasCustomGrain(),
+        "3-stop with max grain flags");
+  Check(zan::EvaluateFrameThemeGradientArgb(grad3, 0.0, 0.0) == 0xFFF6D9C6u,
+        "3-stop top-left equals stop 0");
+  Check(zan::EvaluateFrameThemeGradientArgb(grad3, 1.0, 0.0) == 0xFFC8DCF8u,
+        "3-stop top-right equals stop 2");
+  Check(zan::EvaluateFrameThemeGradientArgb(grad3, 0.5, 1.0) == 0xFFD0F0DCu,
+        "3-stop bottom edge equals stop 1");
+  CheckSeamContinuity(grad3, 1440, 900, 240, "grad3_left");
+  CheckSeamContinuity(grad3, 1440, 900, 1440 - 48, "grad3_right");
+
+  // 5. LUT render dimensions and bounds safety.
+  const std::vector<uint32_t> lut = zan::RenderFrameThemeGradientArgb(grad3);
+  Check(lut.size() == static_cast<size_t>(zan::kFrameThemeGradientWidth) *
+                          static_cast<size_t>(zan::kFrameThemeGradientHeight),
+        "gradient LUT pixel count matches 160x160");
+
+  // 6. Grain tile determinism and full-window phase alignment (left & right sidebar).
+  const std::vector<uint32_t> paper_grain = zan::GeneratePaperGrainTileArgb();
+  Check(paper_grain.size() ==
+            static_cast<size_t>(zan::kPaperGrainPixels) * zan::kPaperGrainPixels,
+        "paper grain tile size is 256x256");
+  const std::vector<uint32_t> custom_grain = zan::GenerateCustomGrainTileArgb();
+  Check(custom_grain.size() ==
+            static_cast<size_t>(zan::kCustomGrainPixels) * zan::kCustomGrainPixels,
+        "custom grain tile size is 512x512");
+
+  // Verify phase periodicity: sampling at x and x + tile_dip yields identical pixel.
+  for (int x : {0, 47, 239, 240, 1391, 1392}) {
+    for (int y : {0, 17, 155, 450, 899}) {
+      const uint32_t p0 = zan::SampleWindowGrainTileArgb(
+          paper_grain, zan::kPaperGrainPixels, zan::kPaperGrainTileDip, x, y);
+      const uint32_t p1 = zan::SampleWindowGrainTileArgb(
+          paper_grain, zan::kPaperGrainPixels, zan::kPaperGrainTileDip,
+          static_cast<double>(x) + zan::kPaperGrainTileDip,
+          static_cast<double>(y) + zan::kPaperGrainTileDip);
+      Check(p0 == p1, "paper grain tile repeats with exact 128 DIP phase");
+
+      const uint32_t c0 = zan::SampleWindowGrainTileArgb(
+          custom_grain, zan::kCustomGrainPixels, zan::kCustomGrainTileDip, x, y);
+      const uint32_t c1 = zan::SampleWindowGrainTileArgb(
+          custom_grain, zan::kCustomGrainPixels, zan::kCustomGrainTileDip,
+          static_cast<double>(x) + zan::kCustomGrainTileDip,
+          static_cast<double>(y) + zan::kCustomGrainTileDip);
+      Check(c0 == c1, "custom grain tile repeats with exact 256 DIP phase");
+    }
+  }
+
+  // Verify sidebar local coordinates (x_local + origin_x) match window coordinates identically.
+  const double right_rail_origin_x = 1440.0 - 48.0;
+  for (int local_x = 0; local_x < 48; ++local_x) {
+    const double win_x = right_rail_origin_x + static_cast<double>(local_x);
+    const uint32_t from_sidebar = zan::SampleWindowGrainTileArgb(
+        paper_grain, zan::kPaperGrainPixels, zan::kPaperGrainTileDip, win_x, 312.0);
+    const uint32_t from_frame = zan::SampleWindowGrainTileArgb(
+        paper_grain, zan::kPaperGrainPixels, zan::kPaperGrainTileDip,
+        right_rail_origin_x + static_cast<double>(local_x), 312.0);
+    Check(from_sidebar == from_frame, "right-rail grain phase matches frame");
+  }
+
+  std::cout << "FRAME_THEME_POLICY_TEST_PASS checks=" << g_checks << "\n";
+  return 0;
+}

@@ -98,6 +98,13 @@ std::map<const BrowserWindowInterface*, uint32_t>& FrameColorMap() {
   return *map;
 }
 
+std::map<const BrowserWindowInterface*, FrameThemeSpec>& FrameThemeMap() {
+  static base::NoDestructor<
+      std::map<const BrowserWindowInterface*, FrameThemeSpec>>
+      map;
+  return *map;
+}
+
 using FrameColorCallbackEntry = std::pair<uint64_t, base::RepeatingClosure>;
 std::map<const BrowserWindowInterface*, std::vector<FrameColorCallbackEntry>>&
 FrameColorCallbacks() {
@@ -279,6 +286,7 @@ void ClearTopToolbarStateForBrowser(const BrowserWindowInterface* browser) {
   }
   MemberShellPromoters().erase(browser);
   FrameColorMap().erase(browser);
+  FrameThemeMap().erase(browser);
   FrameColorCallbacks().erase(browser);
 }
 
@@ -471,24 +479,7 @@ bool PromoteMemberShellForBrowser(const BrowserWindowInterface* browser) {
   return true;
 }
 
-void SetFrameColorForBrowser(const BrowserWindowInterface* browser,
-                             std::optional<uint32_t> argb) {
-  if (!browser) {
-    return;
-  }
-  auto& colors = FrameColorMap();
-  auto it = colors.find(browser);
-  if (argb.has_value()) {
-    if (it != colors.end() && it->second == *argb) {
-      return;
-    }
-    colors[browser] = *argb;
-  } else {
-    if (it == colors.end()) {
-      return;
-    }
-    colors.erase(it);
-  }
+void NotifyFrameColorChanged(const BrowserWindowInterface* browser) {
   auto cb_it = FrameColorCallbacks().find(browser);
   if (cb_it == FrameColorCallbacks().end()) {
     return;
@@ -504,6 +495,75 @@ void SetFrameColorForBrowser(const BrowserWindowInterface* browser,
       cb.Run();
     }
   }
+}
+
+void SetFrameThemeForBrowser(const BrowserWindowInterface* browser,
+                             std::optional<FrameThemeSpec> theme) {
+  if (!browser) {
+    return;
+  }
+  auto& colors = FrameColorMap();
+  auto& themes = FrameThemeMap();
+  auto color_it = colors.find(browser);
+  auto theme_it = themes.find(browser);
+  if (theme.has_value()) {
+    const bool same_theme =
+        theme_it != themes.end() && theme_it->second == *theme;
+    const bool same_color =
+        color_it != colors.end() && color_it->second == theme->solid_argb;
+    if (same_theme && same_color) {
+      return;
+    }
+    colors[browser] = theme->solid_argb;
+    themes[browser] = *theme;
+  } else {
+    if (color_it == colors.end() && theme_it == themes.end()) {
+      return;
+    }
+    if (color_it != colors.end()) {
+      colors.erase(color_it);
+    }
+    if (theme_it != themes.end()) {
+      themes.erase(theme_it);
+    }
+  }
+  NotifyFrameColorChanged(browser);
+}
+
+std::optional<FrameThemeSpec> GetFrameThemeForBrowser(
+    const BrowserWindowInterface* browser) {
+  if (!browser) {
+    return std::nullopt;
+  }
+  const auto& themes = FrameThemeMap();
+  if (auto it = themes.find(browser); it != themes.end()) {
+    return it->second;
+  }
+  const auto& colors = FrameColorMap();
+  if (auto it = colors.find(browser); it != colors.end()) {
+    return MakeSolidFrameTheme(it->second);
+  }
+  return std::nullopt;
+}
+
+void NotifyFrameThemeBoundsChanged(const BrowserWindowInterface* browser) {
+  if (!browser) {
+    return;
+  }
+  const auto& themes = FrameThemeMap();
+  if (auto it = themes.find(browser);
+      it != themes.end() && it->second.IsTextured()) {
+    NotifyFrameColorChanged(browser);
+  }
+}
+
+void SetFrameColorForBrowser(const BrowserWindowInterface* browser,
+                             std::optional<uint32_t> argb) {
+  if (!argb.has_value()) {
+    SetFrameThemeForBrowser(browser, std::nullopt);
+    return;
+  }
+  SetFrameThemeForBrowser(browser, MakeSolidFrameTheme(*argb));
 }
 
 std::optional<uint32_t> GetFrameColorForBrowser(
