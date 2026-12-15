@@ -9,28 +9,18 @@ import "signals"
 import "ui"
 import "view"
 
-///| Smooth 3-stop Space-harmonized empty-canvas gradient derived from the active Space's
-///| frame theme (`shell_space_frame_stops`) so the right-hand empty view matches the
-///| sidebar's warm Paper / Space palette in both Light and Dark with a gentle surface lift.
-fn ntp_canvas_stops(model : ShellModel) -> Array[Int64] {
-  let dark = model.dark()
-  let frame = shell_space_frame_stops(model)
-  let base0 = frame[0]
-  let base1 = if frame.length() >= 2 { frame[1] } else { base0 }
-  let base2 = if frame.length() >= 3 { frame[2] } else { base1 }
-  if dark {
-    [
-      shell_mix(base0, 0xFFFFFFFFL, 0.045),
-      shell_mix(base1, 0xFFFFFFFFL, 0.065),
-      shell_mix(base2, 0xFFFFFFFFL, 0.085),
-    ]
-  } else {
-    [
-      shell_mix(base0, 0xFCFCFBFFL, 0.58),
-      shell_mix(base1, 0xFCFCFBFFL, 0.46),
-      shell_mix(base2, 0xFCFCFBFFL, 0.34),
-    ]
+///| A command row's own glyph where the blank page offers it (its starter commands), else the palette's.
+fn ntp_row_icon(row : ShellOmniboxRow) -> String {
+  if row.kind is proto::OmniSuggestCategory::Action {
+    if row.url == "action:open_settings" {
+      return ICON_SETTINGS
+    } else if row.url == "action:open_extensions" {
+      return ICON_ZAP
+    } else if row.url == "action:open_history" {
+      return ICON_CLOCK
+    }
   }
+  row.icon_name
 }
 
 ///| Golden vertical anchor for the floating command bar on a blank page: centered horizontally and
@@ -49,19 +39,36 @@ pub fn shell_ntp_panel_top(window_h : Double) -> Double {
 }
 
 ///| Builds the full-canvas Arc-style Blank Page / New Tab Page surface.
+///| - `window_frame`: given this canvas's laid size, where it starts in the window and the window's size (left, top,
+///|   width, height), so the frame's full-window paper or Space gradient and grain run on under it as one surface
+///|   (`build_space_theme_ground`'s `window_frame`, as the sidebar and the host's frame strip draw them).
 pub fn build_ntp_surface(
   root : view::View,
   model : ShellModel,
   emit : (ShellIntent) -> Unit,
+  window_frame~ : (Double, Double) -> (Double, Double, Double, Double) = fn(w, h) { (SP_8, SP_8, w + SP_16, h + SP_16) },
 ) -> Unit {
   let model = shell_model_with_space_mode(model)
-  let stops_fn = fn() -> Array[Int64] { ntp_canvas_stops(model) }
+  let built : signals::Ref[Bool] = signals::ref_new(false)
+  let stops_fn = shell_frame_stops_shown(root, model, fn() { built.v })
   let _ = root
   .fill()
   .clips(view::Live::Is(true))
-  .ground(view::Live::By(fn() { stops_fn()[0] }))
   .says(view::Live::Is(Some(view::said(view::Role::Region, label="New Tab"))))
-  build_space_theme_ground(root, model, stops_by=stops_fn)
+  let _ = root.ground(view::Live::By(fn() { stops_fn()[0] }))
+  let paper = signals::computed(fn(_) -> Bool { shell_space_uses_sidebar_paper(model) })
+  build_space_theme_ground(
+    root,
+    model,
+    stops_by=stops_fn,
+    sidebar_paper=fn() { paper.get() },
+    window_frame=Some(fn() {
+      let _ = root.laid_size_told()
+      let (w, h) = root.laid_size()
+      window_frame(w, h)
+    }),
+  )
+  built.v = true
 
   // Empty ambient canvas outside the floating command bar drags the browser window natively.
   let _ = root.box(fn(drag_bg : view::View) -> Unit {
@@ -182,7 +189,7 @@ pub fn build_ntp_surface(
                     model.omnibox_suggest().selected == row_sig.get().idx
                   })
                   let is_sel = fn() -> Bool { row_sel.get() }
-                  let icon = fn() -> String { row_sig.get().icon_name }
+                  let icon = fn() -> String { ntp_row_icon(row_sig.get()) }
                   let kind = fn() -> proto::OmniSuggestCategory { row_sig.get().kind }
                   let is_tab = fn() -> Bool { kind() is proto::OmniSuggestCategory::SwitchTab }
                   let is_glyph = fn() -> Bool { !omnibox_row_shows_site(row_sig.get(), ns=(model.favicon_scope)()) }

@@ -112,15 +112,11 @@ test "Arc Blank Page design-system surface: 3-stop gradient, Light/Dark contrast
     lg::set_dark(Some(false))
     t.draw()
 
-    // 1. 3 distinct gradient stops + Light & Dark contrast == 0 + unclipped shadows.
-    let light_stops = ntp_canvas_stops(model)
-    debug_assert(light_stops.length() == 3 && light_stops[0] != light_stops[1] && light_stops[1] != light_stops[2], "Light NTP canvas must have 3 distinct gradient stops")
+    // 1. Light & Dark contrast == 0 + unclipped shadows over the window-continued frame ground.
     debug_assert(t.contrast_faults().length() == 0, "Light NTP surface contrast must be 0")
     t.assert_shadow_clip(sigma=2.5, include_viewport=true)
     lg::set_dark(Some(true))
     t.draw()
-    let dark_stops = ntp_canvas_stops(model)
-    debug_assert(dark_stops.length() == 3 && dark_stops[0] != dark_stops[1] && dark_stops[1] != dark_stops[2], "Dark NTP canvas must have 3 distinct gradient stops")
     debug_assert(t.contrast_faults().length() == 0, "Dark NTP surface contrast must be 0")
     t.assert_shadow_clip(sigma=2.5, include_viewport=true)
     lg::set_dark(Some(false))
@@ -690,5 +686,45 @@ test "ntp surface: empty background drags window while command bar card is cente
       "press inside Command Bar card must NOT trigger window_drag (got \{t.window_drags()})",
     )
     t.dispose()
+  })
+}
+
+test "ntp surface: a 2- and 3-point Space theme under a hidden, floating or right-hand sidebar keeps its whole sweep, light and dark" {
+  test_state::isolated(fn() {
+    let field = ui::Field::new()
+    let suggest = signals::signal_by(
+      proto::OmniSuggestState::{ open: false, query: "", items: [], selected: -1, touched: false },
+      same=fn(_a, _b) { false },
+    )
+    let base = ntp_test_model(field, suggest)
+    for n in [2, 3] {
+      let pts : Array[proto::SpaceThemePoint] = [
+        proto::SpaceThemePoint::{ x: 0.2, y: 0.3, rgba: 0x6B8CFFFFL },
+        proto::SpaceThemePoint::{ x: 0.8, y: 0.6, rgba: 0xFF8A65FFL },
+        proto::SpaceThemePoint::{ x: 0.5, y: 0.9, rgba: 0x4DB6ACFFL },
+      ]
+      let picked : Array[proto::SpaceThemePoint] = []
+      for i in 0..<n { picked.push(pts[i]) }
+      let theme = proto::SpaceTheme::{ points: picked, mode: proto::SpaceThemeMode::Auto, grain: 0.4, intensity: 0.8 }
+      let model = ShellModel::{
+        ..base,
+        spaces: fn() { [ShellSpaceItem::{ id: "sp-work", name: "Work", accent_rgba: 0x6B8CFFFFL, theme }] },
+      }
+      debug_assert(shell_space_frame_stops(model).length() == n, "theme gives \{n} stops")
+      let t = ui::Tester::tree(
+        fn(root : view::View) -> Unit { build_ntp_surface(root, model, fn(_i) { () }, window_frame=fn(w, h) { (SP_8, SP_8, w + SP_16, h + SP_16) }) },
+        w=1264.0,
+        h=784.0,
+        theme=lg::ui_theme,
+      )
+      for dark in [false, true] {
+        lg::set_dark(Some(dark))
+        t.draw()
+        debug_assert(t.contrast_faults().length() == 0, "\{n}-point theme over the whole window sweep: contrast (dark=\{dark})")
+        t.assert_shadow_clip(sigma=2.5, include_viewport=true)
+      }
+      lg::set_dark(Some(false))
+      t.dispose()
+    }
   })
 }

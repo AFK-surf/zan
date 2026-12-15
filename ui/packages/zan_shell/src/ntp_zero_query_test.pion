@@ -1,0 +1,263 @@
+// The blank page's command bar with nothing typed: the Space's tabs, the Profile's Favorites and its Most Visited
+// sites (`omniboxQuery("")`), or starter commands on a new Profile, never selected until the person moves onto one.
+
+import "lg"
+import "ui"
+import "view"
+
+fn ntp_zq_snap(dark : Bool, tabs : String, favorites : String, omnibox : String) -> String {
+  let d = if dark { "true" } else { "false" }
+  "{\"windowId\":\"w-zq\",\"activeProfileId\":\"Default\",\"activeSpaceId\":\"sp-work\",\"darkMode\":" + d +
+  ",\"activeTabId\":-1,\"activeUrl\":\"\",\"activeIsPlaceholder\":true,\"sidebarWidth\":240,\"spaces\":[{\"id\":\"sp-work\",\"name\":\"Work\",\"profileId\":\"Default\"}],\"tabs\":[" +
+  tabs + "],\"favorites\":[" + favorites + "]" + omnibox + "}"
+}
+
+fn ntp_zq_last_zero_req(calls : Array[String]) -> Int {
+  let mut seq = 0
+  for c in calls {
+    if c.starts_with("omniboxQuery:") && c.contains("\"query\":\"\"") && c.contains("\"newTab\":true") {
+      let at = c.index_of("\"seq\":")
+      if at >= 0 {
+        let rest = c.slice(at + 6, c.length())
+        let mut n = 0
+        let mut i = 0
+        while i < rest.length() {
+          let ch = rest.code_unit_at(i).to_int()
+          if ch < 48 || ch > 57 { break }
+          n = n * 10 + (ch - 48)
+          i += 1
+        }
+        seq = n
+      }
+    }
+  }
+  seq
+}
+
+let ntp_zq_tabs : String = "{\"id\":7,\"title\":\"Design Review\",\"url\":\"https://figma.example.com/file/1\",\"spaceId\":\"sp-work\"}"
+let ntp_zq_favs : String = "{\"id\":\"fav-gh\",\"title\":\"GitHub\",\"url\":\"https://github.example.com/\"},{\"id\":\"fav-dup\",\"title\":\"Figma\",\"url\":\"https://figma.example.com/file/1\"}"
+
+fn ntp_zq_sites(seq : Int) -> String {
+  ",\"omnibox\":{\"seq\":\{seq},\"query\":\"\",\"matches\":[" +
+  "{\"category\":\"history\",\"title\":\"Hacker News\",\"url\":\"https://news.example.org/\",\"subtitle\":\"news.example.org\",\"relevance\":1400}," +
+  "{\"category\":\"history\",\"title\":\"GitHub\",\"url\":\"https://github.example.com/\",\"subtitle\":\"github.example.com\",\"relevance\":1390}," +
+  "{\"category\":\"search\",\"title\":\"old search\",\"url\":\"https://search.example.org/?q=old\",\"subtitle\":\"Search\",\"relevance\":1380}," +
+  "{\"category\":\"history\",\"title\":\"Linear\",\"url\":\"https://linear.example.app/\",\"subtitle\":\"linear.example.app\",\"relevance\":1370}]}"
+}
+
+test "Blank page zero query: tabs, Favorites and Most Visited from omniboxQuery(\"\"), nothing selected, Enter inert, survives a typed query" {
+  with_zan_test_globals(fn() {
+    let calls : Array[String] = []
+    let store = SidebarStore::new(19201, fn(m, p) { calls.push(m + ":" + p) }, fn(_, _, _, _) { () })
+    let t = ui::Tester::tree(fn(root : view::View) -> Unit { build_ntp_view(root, store) }, w=1024.0, h=784.0, theme=lg::ui_theme)
+    store.apply_snapshot(parse_snapshot_json(ntp_zq_snap(false, ntp_zq_tabs, ntp_zq_favs, "")))
+    t.draw()
+    // 1. Mounting the blank page asks the host for the Profile's Most Visited, as Cmd+T's palette does.
+    let req = ntp_zq_last_zero_req(calls)
+    debug_assert(req > 0, "blank page must request zero-query sites on mount: " + calls.join(","))
+    // Before the host answers: the Space's tab and the Favorite not already open as that tab.
+    debug_assert(t.query(view::Role::Button, label="Design Review") is Some(_), "open tab listed")
+    debug_assert(t.query(view::Role::Button, label="GitHub") is Some(_), "Favorite listed")
+    debug_assert(t.query(view::Role::Button, label="Figma") is None, "Favorite already open as a tab is not listed twice")
+    debug_assert(t.query(view::Role::Button, label="Settings") is None, "no starter commands before the host answers")
+
+    // 2. The host's Most Visited arrive: sites only (no past search), the Favorite's site once.
+    store.apply_snapshot(parse_snapshot_json(ntp_zq_snap(false, ntp_zq_tabs, ntp_zq_favs, ntp_zq_sites(req))))
+    t.draw()
+    debug_assert(t.query(view::Role::Button, label="Hacker News") is Some(_) && t.query(view::Role::Button, label="Linear") is Some(_), "Most Visited sites listed")
+    debug_assert(t.query(view::Role::Button, label="old search") is None, "past searches are not offered with nothing typed")
+    let ghs = t.all(view::Role::Button, label="GitHub").length()
+    debug_assert(ghs == 1, "a Most Visited site that is a Favorite is listed once (got \{ghs})")
+    debug_assert(t.contrast_faults().length() == 0, "light zero-query list contrast")
+    debug_assert(t.fanout_faults().length() == 0, "light zero-query fan-out: " + t.fanout_faults().join(" | "))
+    t.assert_shadow_clip(sigma=2.5, include_viewport=true, label="zero-query light")
+
+    // 3. Nothing is selected: Enter on the empty field does nothing.
+    t.click(view::Role::TextField, label="Search or Enter URL")
+    calls.clear()
+    t.key(ui::key_code_enter)
+    t.draw()
+    debug_assert(calls.length() == 0, "zero-query Enter with nothing selected emits 0 RPCs: " + calls.join(","))
+
+    // 4. Down onto the tab, Down onto the Favorite: Enter opens it as the sidebar tile does.
+    t.key(ui::key_code_down)
+    t.key(ui::key_code_down)
+    t.draw()
+    calls.clear()
+    t.key(ui::key_code_enter)
+    t.draw()
+    debug_assert(calls.contains("selectFavorite:{\"id\":\"fav-gh\"}"), "Favorite row opens the Favorite: " + calls.join(","))
+
+    // 5. A Most Visited row clicked navigates this blank tab.
+    calls.clear()
+    t.click(view::Role::Button, label="Hacker News")
+    t.draw()
+    debug_assert(calls.contains("navigate:{\"url\":\"https://news.example.org/\"}"), "site row navigates: " + calls.join(","))
+
+    // 6. Typing replaces the list with the query's; clearing it asks again and shows the kept sites meanwhile.
+    t.key(ui::key_escape)
+    t.draw()
+    t.click(view::Role::TextField, label="Search or Enter URL")
+    t.type_text("zz")
+    t.draw()
+    debug_assert(t.query(view::Role::Button, label="Hacker News") is None, "typed query hides the zero-query sites")
+    calls.clear()
+    t.key(ui::key_code_backspace)
+    t.key(ui::key_code_backspace)
+    t.draw()
+    debug_assert(ntp_zq_last_zero_req(calls) > req, "clearing the field asks for the zero-query sites again: " + calls.join(","))
+    debug_assert(t.query(view::Role::Button, label="Hacker News") is Some(_), "kept sites show again at once, before the host answers")
+
+    // 7. Dark: same list, contrast 0.
+    store.apply_snapshot(parse_snapshot_json(ntp_zq_snap(true, ntp_zq_tabs, ntp_zq_favs, "")))
+    lg::set_dark(Some(true))
+    t.draw()
+    debug_assert(t.contrast_faults().length() == 0, "dark zero-query list contrast")
+    debug_assert(t.fanout_faults().length() == 0, "dark zero-query fan-out")
+    t.assert_shadow_clip(sigma=2.5, include_viewport=true, label="zero-query dark")
+    lg::set_dark(Some(false))
+    t.dispose()
+  })
+}
+
+test "Blank page zero query on a new Profile: starter commands once the host has no site, never selected, each runs its command" {
+  with_zan_test_globals(fn() {
+    let calls : Array[String] = []
+    let store = SidebarStore::new(19202, fn(m, p) { calls.push(m + ":" + p) }, fn(_, _, _, _) { () })
+    let t = ui::Tester::tree(fn(root : view::View) -> Unit { build_ntp_view(root, store) }, w=1024.0, h=784.0, theme=lg::ui_theme)
+    store.apply_snapshot(parse_snapshot_json(ntp_zq_snap(false, "", "", "")))
+    t.draw()
+    let req = ntp_zq_last_zero_req(calls)
+    debug_assert(req > 0, "new Profile blank page requests zero-query sites")
+    debug_assert(t.query(view::Role::Button, label="Settings") is None, "no starter rows before the host answers (no flash)")
+    store.apply_snapshot(parse_snapshot_json(ntp_zq_snap(false, "", "", ",\"omnibox\":{\"seq\":\{req},\"query\":\"\",\"matches\":[]}")))
+    t.draw()
+    debug_assert(
+      t.query(view::Role::Button, label="Settings") is Some(_) &&
+      t.query(view::Role::Button, label="Extensions") is Some(_) &&
+      t.query(view::Role::Button, label="History") is Some(_),
+      "new Profile shows the three starter commands",
+    )
+    debug_assert(t.query(view::Role::Button, label="Open Settings") is None, "never the lone Open Settings button")
+    debug_assert(t.contrast_faults().length() == 0, "starter rows contrast")
+    t.click(view::Role::TextField, label="Search or Enter URL")
+    calls.clear()
+    t.key(ui::key_code_enter)
+    t.draw()
+    debug_assert(calls.length() == 0, "starter rows are not selected: Enter emits 0 RPCs: " + calls.join(","))
+    calls.clear()
+    t.click(view::Role::Button, label="Extensions")
+    t.draw()
+    debug_assert(calls.contains("executeCommand:{\"command\":\"openExtensions\"}"), "Extensions row: " + calls.join(","))
+    calls.clear()
+    t.click(view::Role::Button, label="History")
+    t.draw()
+    debug_assert(calls.contains("executeCommand:{\"command\":\"openHistory\"}"), "History row: " + calls.join(","))
+    calls.clear()
+    t.click(view::Role::Button, label="Settings")
+    t.draw()
+    debug_assert(calls.contains("openCommandOverlay:{\"intent\":\"settings\",\"scope\":\"all\"}"), "Settings row: " + calls.join(","))
+    t.dispose()
+  })
+}
+
+test "Blank page zero query: one request while it is open (Escape, spaces), none in a private window, again for another Profile" {
+  with_zan_test_globals(fn() {
+    let calls : Array[String] = []
+    let store = SidebarStore::new(19203, fn(m, p) { calls.push(m + ":" + p) }, fn(_, _, _, _) { () })
+    let t = ui::Tester::tree(fn(root : view::View) -> Unit { build_ntp_view(root, store) }, w=1024.0, h=784.0, theme=lg::ui_theme)
+    // A Favorite without its trailing `/` and the same site from Most Visited with it: one row.
+    let favs = "{\"id\":\"fav-gh\",\"title\":\"GitHub\",\"url\":\"https://github.example.com\"}"
+    store.apply_snapshot(parse_snapshot_json(ntp_zq_snap(false, "", favs, "")))
+    t.draw()
+    let req = ntp_zq_last_zero_req(calls)
+    debug_assert(req > 0, "mount asks")
+    let mut mount_q = 0
+    let mut mount_stop = 0
+    for c in calls {
+      if c.starts_with("omniboxQuery:") { mount_q += 1 }
+      if c.starts_with("omniboxStop:") { mount_stop += 1 }
+    }
+    debug_assert(mount_q == 1 && mount_stop == 0, "mount asks exactly once and stops nothing: " + calls.join(","))
+    store.apply_snapshot(parse_snapshot_json(ntp_zq_snap(false, "", favs, ntp_zq_sites(req))))
+    t.draw()
+    debug_assert(t.all(view::Role::Button, label="GitHub").length() == 1, "bare host with and without its trailing slash is one row")
+    let count_zero = fn() -> Int {
+      let mut n = 0
+      for c in calls { if c.starts_with("omniboxQuery:") && c.contains("\"query\":\"\"") { n += 1 } }
+      n
+    }
+    t.click(view::Role::TextField, label="Search or Enter URL")
+    calls.clear()
+    t.key(ui::key_escape)
+    t.key(ui::key_escape)
+    t.draw()
+    t.type_text(" ")
+    t.type_text(" ")
+    t.draw()
+    t.key(ui::key_code_backspace)
+    t.key(ui::key_code_backspace)
+    t.draw()
+    debug_assert(count_zero() == 0, "Escape on an empty field and spaces typed or taken away ask nothing new: " + calls.join(","))
+    debug_assert(t.query(view::Role::Button, label="Hacker News") is Some(_), "the sites stay listed")
+
+    // Another Profile: what was kept is dropped and asked for again.
+    calls.clear()
+    store.apply_snapshot(parse_snapshot_json(ntp_zq_snap(false, "", "", "").replace("\"activeProfileId\":\"Default\"", "\"activeProfileId\":\"Profile 2\"")))
+    t.draw()
+    debug_assert(count_zero() == 1, "another Profile asks again exactly once: " + calls.join(","))
+    debug_assert(t.query(view::Role::Button, label="Hacker News") is None, "the other Profile's sites are dropped")
+
+    // A private window: no request, starters at once, no History (Chromium keeps none there).
+    calls.clear()
+    store.apply_snapshot(parse_snapshot_json(ntp_zq_snap(false, "", "", "").replace("\"activeProfileId\":\"Default\"", "\"activeProfileId\":\"OTR\",\"isOffTheRecord\":true")))
+    t.draw()
+    debug_assert(count_zero() == 0, "a private window asks for no Most Visited: " + calls.join(","))
+    debug_assert(t.query(view::Role::Button, label="Settings") is Some(_) && t.query(view::Role::Button, label="Extensions") is Some(_), "private window starters")
+    debug_assert(t.query(view::Role::Button, label="History") is None, "no History in a private window")
+    t.dispose()
+  })
+}
+
+test "Blank page canvas frame: placed in the host's window by its right and foot edges, whatever the sidebar does" {
+  with_zan_test_globals(fn() {
+    let store = SidebarStore::new(19204, fn(_, _) { () }, fn(_, _, _, _) { () })
+    let at = fn(extra : String, w : Double, h : Double) -> (Double, Double, Double, Double) {
+      store.apply_snapshot(parse_snapshot_json(ntp_zq_snap(false, "", "", extra)))
+      ntp_canvas_frame(store, w, h)
+    }
+    let win = ",\"windowWidth\":1280,\"windowHeight\":800"
+    debug_assert(at(win, 1024.0, 784.0) == (248.0, 8.0, 1280.0, 800.0), "wide sidebar on the left: card after it in the window")
+    debug_assert(at(win + ",\"sidebarMode\":\"icon_rail\",\"sidebarSide\":\"right\",\"sidebarWidth\":60", 1204.0, 784.0) == (8.0, 8.0, 1280.0, 800.0), "Icon Rail on the right: card at the window's left")
+    debug_assert(at(win + ",\"sidebarMode\":\"icon_rail\",\"sidebarSide\":\"left\",\"sidebarWidth\":60", 1204.0, 784.0) == (68.0, 8.0, 1280.0, 800.0), "Icon Rail on the left: card after it")
+    debug_assert(at(win + ",\"sidebarMode\":\"arc\",\"sidebarSide\":\"left\",\"sidebarWidth\":0", 1264.0, 784.0) == (8.0, 8.0, 1280.0, 800.0), "hidden sidebar: card across the window")
+    debug_assert(at(win + ",\"sidebarWidth\":240,\"sidebarPresentation\":\"floating\"", 1264.0, 784.0) == (8.0, 8.0, 1280.0, 800.0), "floating sidebar: card across the window")
+    // (a host that tells no window size: after a sidebar pinned on the left, the window ending 8pt past the card)
+    let fresh = SidebarStore::new(19206, fn(_, _) { () }, fn(_, _, _, _) { () })
+    fresh.apply_snapshot(parse_snapshot_json(ntp_zq_snap(false, "", "", "")))
+    debug_assert(ntp_canvas_frame(fresh, 1024.0, 784.0) == (248.0, 8.0, 1280.0, 800.0), "no window size: estimated after the sidebar")
+  })
+}
+
+test "Blank page typed query: an open tab on a bare host is not listed again by Chromium's match with its trailing slash" {
+  with_zan_test_globals(fn() {
+    let calls : Array[String] = []
+    let store = SidebarStore::new(19205, fn(m, p) { calls.push(m + ":" + p) }, fn(_, _, _, _) { () })
+    let t = ui::Tester::tree(fn(root : view::View) -> Unit { build_ntp_view(root, store) }, w=1024.0, h=784.0, theme=lg::ui_theme)
+    let tabs = "{\"id\":7,\"title\":\"Docs Home\",\"url\":\"https://docs.example.com\",\"spaceId\":\"sp-work\"}"
+    store.apply_snapshot(parse_snapshot_json(ntp_zq_snap(false, tabs, "", "")))
+    t.draw()
+    t.click(view::Role::TextField, label="Search or Enter URL")
+    t.type_text("docs")
+    t.draw()
+    let req = store.omnibox_req_seq.v
+    let omni = ",\"omnibox\":{\"seq\":\{req},\"query\":\"docs\",\"matches\":[" +
+      "{\"category\":\"history\",\"title\":\"Docs Home\",\"url\":\"https://docs.example.com/\",\"subtitle\":\"docs.example.com\",\"relevance\":1400}," +
+      "{\"category\":\"history\",\"title\":\"Docs Guide\",\"url\":\"https://docs.example.com/guide\",\"subtitle\":\"docs.example.com/guide\",\"relevance\":1300}]}"
+    store.apply_snapshot(parse_snapshot_json(ntp_zq_snap(false, tabs, "", omni)))
+    t.draw()
+    debug_assert(t.all(view::Role::Button, label="Docs Home").length() == 1, "open bare-host tab and Chromium's slash match are one row")
+    debug_assert(t.query(view::Role::Button, label="Docs Guide") is Some(_), "other matches still listed")
+    t.dispose()
+  })
+}
