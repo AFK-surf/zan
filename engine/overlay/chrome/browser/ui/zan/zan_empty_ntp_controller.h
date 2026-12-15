@@ -7,8 +7,10 @@
 
 #include "base/functional/callback.h"
 #include "base/memory/raw_ptr.h"
+#include "base/memory/weak_ptr.h"
 #include "base/scoped_observation.h"
 #include "base/values.h"
+#include "build/build_config.h"
 #include "ui/views/view.h"
 #include "ui/views/view_observer.h"
 
@@ -31,11 +33,11 @@ class ZanEmptyNtpController : public views::ViewObserver {
                                                  const std::string& method,
                                                  const std::string& params_json)>;
   using IsFullscreenGetter = base::RepeatingCallback<bool()>;
-  using RequestSnapshot = base::RepeatingClosure;
+  using MountChanged = base::RepeatingCallback<void(bool mounted)>;
 
   ZanEmptyNtpController(NtpInvoke on_invoke,
                         IsFullscreenGetter is_fullscreen,
-                        RequestSnapshot request_snapshot);
+                        MountChanged mount_changed);
   ZanEmptyNtpController(const ZanEmptyNtpController&) = delete;
   ZanEmptyNtpController& operator=(const ZanEmptyNtpController&) = delete;
   ~ZanEmptyNtpController() override;
@@ -58,9 +60,10 @@ class ZanEmptyNtpController : public views::ViewObserver {
   void OnViewIsDeleting(views::View* observed_view) override;
 
  private:
-  void UnbindHost(bool host_is_deleting);
+  // False if notifying the shell destroyed or rebound this controller.
+  bool UnbindHost(bool host_is_deleting);
   void SyncMount();
-  void Unmount(bool host_is_deleting = false);
+  bool Unmount(bool host_is_deleting = false);
   bool OwnsView() const;
   void SyncBounds();
   void PushCachedSnapshotLocked(bool force_push);
@@ -73,7 +76,7 @@ class ZanEmptyNtpController : public views::ViewObserver {
 
   NtpInvoke on_invoke_;
   IsFullscreenGetter is_fullscreen_;
-  RequestSnapshot request_snapshot_;
+  MountChanged mount_changed_;
   raw_ptr<views::View> multi_contents_view_ = nullptr;
   raw_ptr<views::NativeViewHost> host_ = nullptr;
   base::ScopedObservation<views::View, views::ViewObserver> host_observation_{this};
@@ -82,6 +85,11 @@ class ZanEmptyNtpController : public views::ViewObserver {
   int focus_seq_ = 0;
   std::optional<base::DictValue> cached_snapshot_;
   std::string last_pushed_;
+#if BUILDFLAG(IS_WIN)
+  bool pending_initial_focus_ = false;
+  bool preparing_reveal_ = false;
+#endif
+  base::WeakPtrFactory<ZanEmptyNtpController> weak_factory_{this};
 };
 
 }  // namespace zan

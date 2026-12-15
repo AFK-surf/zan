@@ -158,12 +158,19 @@ ZanShellView::ZanShellView(
           },
           base::Unretained(this)),
       base::BindRepeating(
-          [](ZanShellView* self) {
-            if (self->invar_sidebar_) {
+          [](base::WeakPtr<ZanShellView> self, bool mounted) {
+#if BUILDFLAG(IS_WIN)
+            // Switch before the first native page frame and switch back
+            // on detach, even when the sidebar receives no new layout.
+            if (self) {
+              self->SyncWinFlyoutTextureHost();
+            }
+#endif
+            if (mounted && self && self->invar_sidebar_) {
               self->invar_sidebar_->PushSnapshotToEmptyNtp();
             }
           },
-          base::Unretained(this)));
+          weak_factory_.GetWeakPtr()));
   }
 }
 
@@ -412,7 +419,7 @@ void ZanShellView::SyncWinFlyoutTextureHost(ShadowFrameView* shadow) {
         win_flyout_texture_fallback_, flyout_top_corner_radius_dip_,
         flyout_bottom_corner_radius_dip_, kZanFlyoutMinCornerRadiusDip,
         invar_texture_view_->has_committed_frame(),
-        invar_texture_view_->is_recovering());
+        invar_texture_view_->is_recovering(), IsEmptyNtpShowing());
   };
   FlyoutTexturePresentationPlan plan = compute_plan();
   if (plan.should_attach_texture && GetWidget()) {

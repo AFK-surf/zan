@@ -1,6 +1,7 @@
 #include "chrome/browser/ui/zan/zan_invar_sidebar.h"
 
 #include "chrome/browser/ui/zan/zan_invar_mount.h"
+#include "chrome/browser/ui/zan/zan_switches.h"
 #include "chrome/browser/ui/zan/zan_win_layout_policy.h"
 
 #include <windows.h>
@@ -138,6 +139,17 @@ void PositionChildHwnd(views::NativeViewHost* host,
                        bool force_raise = false,
                        bool coverage = false);
 
+// LegacyRenderWidgetHostHWND::SetBounds (0004) and the native empty page
+// must insert below the same sidebar, before Windows can compose the move.
+// A queued EVENT_OBJECT_REORDER can only repair the order after the fact.
+constexpr wchar_t kFlyoutProperty[] = L"Zan.FlyoutSidebar";
+
+void ClearFlyoutProperty(HWND parent, HWND child) {
+  if (parent && GetPropW(parent, kFlyoutProperty) == child) {
+    RemovePropW(parent, kFlyoutProperty);
+  }
+}
+
 struct DesiredChildPlacement {
   uintptr_t parent_key = 0;
   ChildHwndPlacement placement;
@@ -146,6 +158,7 @@ struct DesiredChildPlacement {
   bool is_rtl = false;
   bool force_raise = false;
   bool coverage = false;
+  bool empty_page = false;
 };
 
 struct ChildHwndSyncState {
@@ -521,6 +534,7 @@ void PositionChildHwnd(views::NativeViewHost* host,
   desired.is_rtl = base::i18n::IsRTL();
   desired.force_raise = force_raise;
   desired.coverage = coverage;
+  desired.empty_page = host->GetID() == kZanEmptyNtpHostViewId;
   if (host->IsDrawn() && !dip_bounds.IsEmpty()) {
     const UINT dpi = GetDpiForWindow(parent);
     const double scale = dpi > 0 ? static_cast<double>(dpi) / 96.0 : 1.0;
@@ -545,8 +559,9 @@ void PositionChildHwnd(views::NativeViewHost* host,
     }
     if (px.w > 0 && px.h > 0) {
       desired.placement.visible = true;
-      desired.placement.flyout = flyout_active || flyout_top_radius_dip > 0 ||
-                                 flyout_bottom_radius_dip > 0;
+      // The NTP uses the same rounded clip and DPI math as a flyout, but
+      // belongs to the page. Never include it in sidebar re-raises.
+      desired.placement.flyout = flyout_active && !desired.empty_page;
       desired.placement.x = px.x;
       desired.placement.y = px.y;
       desired.placement.w = px.w;
@@ -571,6 +586,8 @@ void PositionChildHwnd(views::NativeViewHost* host,
   auto& states = ChildHwndStates();
   auto& st = states[key];
   if (st.parent_key != parent_key) {
+    ClearFlyoutProperty(reinterpret_cast<HWND>(st.parent_key), child);
+    st.in_flight = false;
     st.parent_key = parent_key;
     st.has_applied = false;
     st.has_pending = false;
@@ -608,6 +625,7 @@ void PositionChildHwnd(views::NativeViewHost* host,
       return;
     }
     if (pass >= kMaxChildSyncPasses) {
+      ClearFlyoutProperty(parent, child);
       // Safety cap against pathological infinite re-entry: invalidate applied
       // placement and poison the region cache with a sentinel (instead of
       // erasing) so the next docked sync still unclips any native HRGN while
@@ -666,12 +684,21 @@ void PositionChildHwnd(views::NativeViewHost* host,
                          req.placement.w, req.placement.h,
                          SWP_NOACTIVATE | SWP_NOZORDER) != 0;
         break;
-      case ChildHwndMoveAction::kShowAndRaise:
+      case ChildHwndMoveAction::kShowAndRaise: {
+        HWND after = HWND_TOP;
+        if (req.empty_page) {
+          HWND flyout = static_cast<HWND>(GetPropW(parent, kFlyoutProperty));
+          if (flyout && flyout != child && GetParent(flyout) == parent &&
+              IsWindowVisible(flyout)) {
+            after = flyout;
+          }
+        }
         applied_ok =
-            SetWindowPos(child, HWND_TOP, req.placement.x, req.placement.y,
+            SetWindowPos(child, after, req.placement.x, req.placement.y,
                          req.placement.w, req.placement.h,
                          SWP_NOACTIVATE | SWP_SHOWWINDOW) != 0;
         break;
+      }
     }
 
     it = states.find(key);
@@ -690,6 +717,13 @@ void PositionChildHwnd(views::NativeViewHost* host,
     if (applied_ok) {
       it->second.applied = req.placement;
       it->second.has_applied = true;
+      if (req.placement.visible && req.placement.flyout) {
+        if (action == ChildHwndMoveAction::kShowAndRaise) {
+          SetPropW(parent, kFlyoutProperty, child);
+        }
+      } else {
+        ClearFlyoutProperty(parent, child);
+      }
     }
   }
 }
@@ -818,15 +852,23 @@ bool AttachInvarNativeViewPlatform(views::NativeViewHost* host,
       return false;
     }
   }
-  ChildHwndStates().erase(reinterpret_cast<uintptr_t>(child));
+  auto& states = ChildHwndStates();
+  if (auto it = states.find(child_key); it != states.end()) {
+    ClearFlyoutProperty(reinterpret_cast<HWND>(it->second.parent_key), child);
+    states.erase(it);
+  }
   // Mark any prior native clip region unknown/dirty so PositionChildHwnd ->
   // SyncChildFlyoutRegion owns clearing it (and retries on subsequent syncs
   // if SetWindowRgn(child, nullptr, TRUE) returns 0).
   ChildFlyoutRegions()[reinterpret_cast<uintptr_t>(child)] =
       FlyoutRgnState{-1, -1, -1, -1, false};
-  PositionChildHwnd(host, child, /*flyout_top_radius_dip=*/0,
-                    /*flyout_bottom_radius_dip=*/0, /*flyout_active=*/false,
-                    /*force_raise=*/true);
+  // The empty page is sized and presented by its controller after the
+  // initial snapshot. Do not expose the unpainted, unclipped child here.
+  if (host->GetID() != kZanEmptyNtpHostViewId) {
+    PositionChildHwnd(host, child, /*flyout_top_radius_dip=*/0,
+                      /*flyout_bottom_radius_dip=*/0, /*flyout_active=*/false,
+                      /*force_raise=*/true);
+  }
   return true;
 }
 
@@ -1008,6 +1050,7 @@ void DetachInvarNativeViewPlatform(views::NativeViewHost* /*host*/,
   if (auto it = states.find(reinterpret_cast<uintptr_t>(child));
       it != states.end()) {
     detached_parent = it->second.parent_key;
+    ClearFlyoutProperty(reinterpret_cast<HWND>(detached_parent), child);
     states.erase(it);
   }
   SyncFlyoutWinEventHook();

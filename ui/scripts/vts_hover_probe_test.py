@@ -1246,6 +1246,21 @@ int main() {
     compile_and_run(probe, "post_layout_radii_probe", tmp_dir=td)
 
 
+WIN_FLYOUT_PROPERTIES = r'''
+constexpr int kZanEmptyNtpHostViewId = 701;
+std::map<std::pair<HWND, std::wstring>, HWND> props;
+void SetPropW(HWND h, const wchar_t* name, HWND value) {
+  props[{h, name}] = value;
+}
+HWND GetPropW(HWND h, const wchar_t* name) {
+  assert(h);  // Never query a null parent.
+  auto it = props.find({h, name});
+  return it == props.end() ? nullptr : it->second;
+}
+void RemovePropW(HWND h, const wchar_t* name) { props.erase({h, name}); }
+'''
+
+
 def run_child_hwnd_serializer_probe(td: pathlib.Path) -> None:
     """Compile and execute production `SyncChildFlyoutRegion`, `PositionChildHwnd`,
     `NotifyMemberWindowRaisedPlatform`, and `DetachInvarNativeViewPlatform` from
@@ -1264,6 +1279,8 @@ def run_child_hwnd_serializer_probe(td: pathlib.Path) -> None:
     rgn_part = (ROOT / "engine/overlay/chrome/browser/ui/zan/zan_win_flyout_region.h").read_text(encoding="utf-8")
     rgn_part += win_src[win_src.index("struct FlyoutRgnState"):win_src.index("std::map<uintptr_t, ForwardedChildKeyTracker>")]
     pos_part = win_src[win_src.rindex("void PositionChildHwnd(views::NativeViewHost* host,"):win_src.index("void SyncInvarNativeViewBoundsPlatform")]
+    legacy = patch_source("content/browser/renderer_host/legacy_render_widget_host_win.cc")
+    renderer_move = upto(legacy, "  HWND parent = GetParent();", "  if (!ref)")
     detach_part = win_src[win_src.index("void DetachInvarNativeViewPlatform("):win_src.index("void FocusInvarNativeViewPlatform(")]
     probe = r'''
 #include <algorithm>
@@ -1274,6 +1291,7 @@ def run_child_hwnd_serializer_probe(td: pathlib.Path) -> None:
 #include <functional>
 #include <map>
 #include <optional>
+#include <string>
 #include <utility>
 #include <vector>
 
@@ -1355,6 +1373,7 @@ struct MockWin {
 };
 
 static std::map<HWND, MockWin> g_wins;
+''' + WIN_FLYOUT_PROPERTIES + r'''
 static std::map<HWND, std::vector<HWND>> g_zorder;
 using WINEVENTPROC = void (*)(HWINEVENTHOOK, DWORD, HWND, LONG, LONG, DWORD, DWORD);
 static WINEVENTPROC g_hook_proc = nullptr;
@@ -1386,6 +1405,8 @@ class NativeViewHost {
   Widget* widget = nullptr;
   bool drawn = true;
   gfx::Rect bounds;
+  int id = 0;
+  int GetID() const { return id; }
   Widget* GetWidget() const { return widget; }
   bool IsDrawn() const { return drawn; }
   gfx::Rect GetLocalBounds() const { return bounds; }
@@ -1513,6 +1534,14 @@ BOOL SetWindowPos(HWND h, HWND after, int x, int y, int w, int ht, UINT flags) {
   if (!(flags & SWP_NOMOVE)) { g_wins[h].x = x; g_wins[h].y = y; }
   if (!(flags & SWP_NOSIZE)) { g_wins[h].w = w; g_wins[h].h = ht; }
   if (flags & SWP_SHOWWINDOW) g_wins[h].visible = true;
+  if (!(flags & SWP_NOZORDER) && after != HWND_TOP) {
+    assert(flags & SWP_NOACTIVATE);
+    auto& order = g_zorder[GetParent(h)];
+    ZOrderRemove(GetParent(h), h);
+    auto pos = std::find(order.begin(), order.end(), after);
+    assert(pos != order.end());
+    order.insert(pos + 1, h);
+  }
   if (!(flags & SWP_NOZORDER) && after == HWND_TOP) {
     g_wins[h].raise_count++;
     ZOrderMoveTop(GetParent(h), h);
@@ -1523,6 +1552,16 @@ BOOL SetWindowPos(HWND h, HWND after, int x, int y, int w, int ht, UINT flags) {
   }
   return TRUE;
 }
+
+struct Renderer {
+  HWND child;
+  HWND hwnd() const { return child; }
+  HWND GetParent() const { return ::GetParent(child); }
+  void SetBounds(const gfx::Rect& bounds_in_pixel) {
+    constexpr UINT SWP_NOREDRAW = 8;
+''' + renderer_move + r'''
+  }
+};
 
 namespace zan {
 void NotifyMemberWindowRaisedPlatform(void* host_hwnd_ptr);
@@ -1627,6 +1666,8 @@ int main() {
 
   // Case 4b: Exceeding kMaxChildSyncPasses (16) poisons caches so next docked
   // sync still clears the native clip region AND next resize applies 340!
+  PositionChildHwnd(&hostA, childA, 12, 12, true, true);
+  assert(GetPropW(parent, kFlyoutProperty) == childA);
   int storm = 0;
   std::function<void(HWND, int)> storm_cb;
   storm_cb = [&](HWND h, int) {
@@ -1642,10 +1683,14 @@ int main() {
   PositionChildHwnd(&hostA, childA, 12, 12, true, false);
   g_on_set_window_pos = nullptr;
   assert(!ChildHwndStates()[reinterpret_cast<uintptr_t>(childA)].has_applied);
+  assert(!GetPropW(parent, kFlyoutProperty));
+  // Even a stale registration with no cached placement must be cleared.
+  SetPropW(parent, kFlyoutProperty, childA);
   // First docked sync after cap MUST clear the lingering native clip region:
   hostA.bounds = gfx::Rect(0, 0, 340, 600);
   PositionChildHwnd(&hostA, childA, 0, 0, false, false);
   assert(!g_wins[childA].has_rgn);
+  assert(!GetPropW(parent, kFlyoutProperty));
   assert(g_wins[childA].w == 340 && ChildHwndStates()[reinterpret_cast<uintptr_t>(childA)].applied.w == 340);
   // Re-expanding back to rounded flyout restores clip region cleanly:
   PositionChildHwnd(&hostA, childA, 12, 12, true, false);
@@ -1769,8 +1814,31 @@ int main() {
   PositionChildHwnd(&hostA, childA, 12, 12, true, false);
   assert(g_hook_proc != nullptr);  // flyout -> hook installed
   assert(GetWindow(childA, GW_HWNDPREV) == nullptr);  // childA on top of rwh
-  // Simulate late M159 LegacyRenderWidgetHostHWND::SetBounds placing rwh above childA
-  // 500ms after tab switch (with identical snapshot & zero sidebar calls):
+  // Exercise the actual M160 SetBounds before ANY queued WinEvent runs.
+  Renderer renderer{rwh};
+  const int prior_raises = g_wins[childA].raise_count;
+  renderer.SetBounds(gfx::Rect(12, 12, 1200, 800));
+  assert(g_wins[rwh].x == 12 && GetWindow(rwh, GW_HWNDPREV) == childA);
+  assert(g_wins[childA].raise_count == prior_raises);
+
+  // Same parent, newly attached NTP. No reveal on attach, and neither the
+  // first rounded show nor a later re-raise puts the page above the sidebar.
+  HWND page = reinterpret_cast<HWND>(0x4001);
+  g_wins[page] = MockWin{true, HWND_MESSAGE, false, 0, 0, 0, 0, false, 0};
+  views::NativeViewHost ntp{&w, true, gfx::Rect(8, 8, 900, 600), kZanEmptyNtpHostViewId};
+  assert(AttachInvarNativeViewPlatform(&ntp, page, true, 0));
+  assert(!g_wins[page].visible);
+  PositionChildHwnd(&ntp, page, 12, 12, true);
+  assert(g_wins[page].visible && g_wins[page].has_rgn);
+  assert(GetWindow(page, GW_HWNDPREV) == childA);
+  assert(!ChildHwndStates().at(reinterpret_cast<uintptr_t>(page)).applied.flyout);
+  RaiseFlyoutAboveSiblingsPlatform(&hostA);
+  assert(GetWindow(page, GW_HWNDPREV) == childA && g_wins[page].raise_count == 0);
+  PositionChildHwnd(&ntp, page, 0, 0, false, true);
+  assert(!g_wins[page].has_rgn && GetWindow(page, GW_HWNDPREV) == childA);
+  DetachInvarNativeViewPlatform(&ntp, page);
+
+  // An unrelated sibling can still reorder asynchronously and must recover.
   g_dispatch_reorder_on_raise = true;
   const int raises_before_late = g_wins[childA].raise_count;
   ZOrderMoveTop(parent, rwh);
@@ -1818,12 +1886,35 @@ int main() {
   // Docking tears down the WinEvent hook immediately:
   PositionChildHwnd(&hostA, childA, 0, 0, false, false);
   assert(g_hook_proc == nullptr);
+  assert(props.empty());
+  renderer.SetBounds(gfx::Rect(8, 8, 900, 600));
+  assert(GetWindow(rwh, GW_HWNDPREV) == nullptr);
+  SetParent(rwh, nullptr);
+  renderer.SetBounds(gfx::Rect(12, 12, 900, 600));
+  assert(g_wins[rwh].x == 12);
+  SetParent(rwh, parent);
+
+  // Changing widget without Detach, and re-attaching to the old widget,
+  // must both revoke the previous parent's property.
+  HWND other = reinterpret_cast<HWND>(0x5001);
+  g_wins[other] = g_wins[parent];
+  views::Widget other_widget{other};
+  PositionChildHwnd(&hostA, childA, 12, 12, true);
+  assert(GetPropW(parent, kFlyoutProperty) == childA);
+  SetParent(childA, other);
+  hostA.widget = &other_widget;
+  PositionChildHwnd(&hostA, childA, 12, 12, true);
+  assert(!GetPropW(parent, kFlyoutProperty));
+  assert(GetPropW(other, kFlyoutProperty) == childA);
+  hostA.widget = &w;
+  assert(AttachInvarNativeViewPlatform(&hostA, childA, true, 0));
+  assert(props.empty());
   // Re-expanding then detaching also tears down the hook cleanly:
   PositionChildHwnd(&hostA, childA, 12, 12, true, false);
   assert(g_hook_proc != nullptr);
   DetachInvarNativeViewPlatform(&hostA, childA);
   assert(g_hook_proc == nullptr);
-  assert(g_hook_installs == g_hook_uninstalls);
+  assert(g_hook_installs == g_hook_uninstalls && props.empty());
 
   DetachInvarNativeViewPlatform(&hostB, childB);
   assert(ChildHwndStates().empty() && HostMemberZEpochs().empty() && ChildInputConfigs().empty());
@@ -3107,6 +3198,13 @@ def run_flyout_present_now_probe(td: pathlib.Path) -> None:
     rgn_part = (ROOT / "engine/overlay/chrome/browser/ui/zan/zan_win_flyout_region.h").read_text(encoding="utf-8")
     rgn_part += win_src[win_src.index("struct FlyoutRgnState"):win_src.index("std::map<uintptr_t, ForwardedChildKeyTracker>")]
     pos_part = win_src[win_src.rindex("void PositionChildHwnd(views::NativeViewHost* host,"):win_src.index("bool MountPeekRailViewPlatform(")]
+    ntp_src = (ROOT / "engine/overlay/chrome/browser/ui/zan/zan_empty_ntp_controller.cc").read_text(encoding="utf-8")
+    sidebar_header = (ROOT / "engine/overlay/chrome/browser/ui/zan/zan_invar_sidebar.h").read_text(encoding="utf-8")
+    sync_decl = upto(sidebar_header, "bool AttachInvarNativeViewPlatform(", "void DetachInvarNativeViewPlatform(")
+    ntp_methods = upto(ntp_src, "void ZanEmptyNtpController::SyncMount()", "// static")
+    shell_src = (ROOT / "engine/overlay/chrome/browser/ui/zan/zan_shell_view.cc").read_text(encoding="utf-8")
+    mount_callback = upto(shell_src, "[](base::WeakPtr<ZanShellView> self, bool mounted)", ",\n          weak_factory_.GetWeakPtr()")
+    detach = upto(win_src, "void DetachInvarNativeViewPlatform(", "void FocusInvarNativeViewPlatform(")
     on_bounds = sidebar_src[sidebar_src.index("void ZanInvarSidebar::OnHostBoundsChanged()"):sidebar_src.index("void ZanInvarSidebar::SetFlyoutCornerRadii(")]
     on_composed = sidebar_src[sidebar_src.index("void ZanInvarSidebar::OnComposed(bool composed)"):sidebar_src.index("// static\nbase::DictValue ZanInvarSidebar::BuildOverlayPayloadDict(")]
 
@@ -3133,6 +3231,11 @@ using UINT32 = uint32_t;
 #include "chrome/browser/ui/zan/zan_win_layout_policy.h"
 
 namespace base {
+struct DictValue {
+  DictValue Clone() const { return {}; }
+  void Set(const char*, int) {}
+};
+std::optional<std::string> WriteJson(const DictValue&) { return "{}"; }
 template <typename T>
 class NoDestructor {
  public:
@@ -3160,6 +3263,7 @@ class WeakPtrFactory {
  public:
   explicit WeakPtrFactory(T* ptr) : alive_(std::make_shared<bool>(true)), ptr_(ptr) {}
   ~WeakPtrFactory() { *alive_ = false; }
+  void InvalidateWeakPtrs() { *alive_ = false; alive_ = std::make_shared<bool>(true); }
   WeakPtr<T> GetWeakPtr() { return WeakPtr<T>(alive_, ptr_); }
  private:
   std::shared_ptr<bool> alive_;
@@ -3210,6 +3314,7 @@ constexpr LONG OBJID_WINDOW = 0;
 constexpr LONG OBJID_CLIENT = -4;
 constexpr LONG CHILDID_SELF = 0;
 static HWND const HWND_TOP = reinterpret_cast<HWND>(0);
+static HWND const HWND_MESSAGE = reinterpret_cast<HWND>(0xDEAD);
 
 struct MockRgn { bool coverage = false; };
 using HRGN = MockRgn*;
@@ -3225,6 +3330,7 @@ struct MockWin {
 };
 
 static std::map<HWND, MockWin> g_wins;
+''' + WIN_FLYOUT_PROPERTIES + r'''
 static std::vector<std::string> g_events;
 static int g_set_window_pos_calls = 0;
 static std::function<void(HWND)> g_on_show_hide;
@@ -3237,6 +3343,8 @@ struct MockRoot {
 struct views_Widget {
   HWND hwnd = nullptr;
   MockRoot root{};
+  bool active = true;
+  bool IsActive() const { return active; }
   MockRoot* GetRootView() { return &root; }
 };
 struct RECT { int left, top, right, bottom; };
@@ -3250,6 +3358,9 @@ class NativeViewHost {
   Widget* widget = nullptr;
   bool drawn = true;
   gfx::Rect bounds;
+  int id = 0;
+  int GetID() const { return id; }
+  bool GetVisible() const { return drawn; }
   Widget* GetWidget() const { return widget; }
   bool IsDrawn() const { return drawn; }
   gfx::Rect GetLocalBounds() const { return bounds; }
@@ -3339,15 +3450,24 @@ struct WinFlyoutPresentProbeState {
 };
 void NotifyMemberWindowRaisedPlatform(void* host_hwnd_ptr);
 namespace {
-''' + rgn_part + '\n' + pos_part + r'''
+''' + rgn_part + '\n' + pos_part + sync_decl + detach + r'''
 
 struct ZanWinVsyncPump {
   int kicks = 0;
   static ZanWinVsyncPump* Get() { static ZanWinVsyncPump p; return &p; }
   void Kick(uint64_t) { ++kicks; }
+  void RegisterSurface(uint64_t, views::Widget*) {}
+  void UnregisterSurface(uint64_t) {}
 };
 
 struct ZanShellView {
+  struct Sidebar {
+    std::function<void()> snapshot;
+    void PushSnapshotToEmptyNtp() { if (snapshot) snapshot(); }
+  } sidebar;
+  Sidebar* invar_sidebar_ = &sidebar;
+  std::function<void()> sync;
+  void SyncWinFlyoutTextureHost() { sync(); }
   bool using_tex = false;
   bool IsUsingTextureHost() const { return using_tex; }
 };
@@ -3377,6 +3497,15 @@ struct ZanInvarLoader {
 
   static ZanInvarLoader* Get() { static ZanInvarLoader l; return &l; }
   bool is_loaded() const { return loaded; }
+  bool EnsureLoaded() const { return loaded; }
+  bool HasCapability(uint32_t cap) const { return cap == ZAN_INVAR_CAP_EMPTY_NTP; }
+  zan_invar_attach_fn attach() const {
+    return [](const char*, uint32_t, int32_t, const ZanInvarHostVtable*, void*) { return 2; };
+  }
+  zan_invar_detach_fn detach() const { return [](int32_t) {}; }
+  zan_invar_push_snapshot_fn push_snapshot() const {
+    return [](int32_t, const char*, uint32_t) {};
+  }
   static void* NativeViewImpl(int32_t) { return Get()->view; }
   static int32_t PresentNowImpl(int32_t sid) {
     auto* self = Get();
@@ -3477,7 +3606,42 @@ struct ZanInvarSidebar {
   void OnComposed(bool composed);
 };
 
-''' + on_bounds + '\n' + on_composed + r'''
+constexpr int kZanInsetCornerRadius = 12;
+bool IsInvarUiEnabled() { return true; }
+void SetEmptyNtpMountedForView(void*, bool) {}
+void FocusInvarNativeViewPlatform(views::NativeViewHost* host, void* view) {
+  assert(host->GetWidget()->IsActive() && IsWindowVisible(view));
+  g_events.push_back("focus");
+}
+struct ZanEmptyNtpController {
+  std::unique_ptr<views::NativeViewHost> host_;
+  uintptr_t native_view_ = 0;
+  int surface_id_ = -1;
+  int focus_seq_ = 0;
+  void* multi_contents_view_ = nullptr;
+  bool pending_initial_focus_ = false;
+  bool preparing_reveal_ = false;
+  std::optional<base::DictValue> cached_snapshot_;
+  struct Callback {
+    std::function<void(bool)> fn;
+    explicit operator bool() const { return !!fn; }
+    void Run(bool mounted) const { auto cb = fn; cb(mounted); }
+  } mount_changed_;
+  static void OnInvokeThunk(void*, uint64_t, const char*, uint32_t, const char*, uint32_t) {}
+  std::string last_pushed_;
+  struct Fullscreen {
+    explicit operator bool() const { return true; }
+    bool Run() const { return false; }
+  } is_fullscreen_;
+  base::WeakPtrFactory<ZanEmptyNtpController> weak_factory_{this};
+  bool OwnsView() const;
+  void SyncMount();
+  bool Unmount(bool host_is_deleting = false);
+  void PushCachedSnapshotLocked(bool force_push);
+  void SyncBounds();
+};
+
+''' + ntp_methods + '\n' + on_bounds + '\n' + on_composed + r'''
 }  // namespace zan
 
 int main() {
@@ -3781,6 +3945,98 @@ int main() {
   assert(g_wins[child].visible && g_wins[child].w == 232 && g_wins[child].h == 792);
   assert((g_events == std::vector<std::string>{"size_hidden", "present_now", "show"}));
   loader->export_set_bounds = true;
+
+  // Empty page: wait for data and final dimensions before the very first show.
+  HWND page = reinterpret_cast<HWND>(0x4001);
+  g_wins[page] = MockWin{true, HWND_MESSAGE, false, false, 0, 0, 0, 0, false, 0};
+  loader->view = page;
+  loader->export_present_now_ex = true;
+  auto ntp = std::make_unique<ZanEmptyNtpController>();
+  base::WeakPtrFactory<ZanShellView> weak_shell(&shell);
+  auto on_mount = ''' + mount_callback + r''';
+  std::vector<bool> mounts;
+  shell.sync = [&] {
+    // Run through the shell callback with no intervening layout.
+    assert((ntp->surface_id_ > 0) == (ntp->native_view_ != 0));
+    mounts.push_back(ntp->OwnsView());
+  };
+  ntp->mount_changed_.fn = [&](bool mounted) {
+    on_mount(weak_shell.GetWeakPtr(), mounted);
+  };
+  auto snapshot = [&] {
+    ntp->cached_snapshot_.emplace();
+    ntp->PushCachedSnapshotLocked(false);
+  };
+  shell.sidebar.snapshot = snapshot;
+  ntp->host_ = std::make_unique<views::NativeViewHost>();
+  ntp->host_->widget = &w;
+  ntp->host_->id = kZanEmptyNtpHostViewId;
+  g_events.clear();
+  ntp->SyncMount();  // snapshot now, bounds later
+  // No previous placement and empty bounds select kHide, never show/focus.
+  assert(g_events == std::vector<std::string>{"hide"});
+  assert(!g_wins[page].visible && ntp->pending_initial_focus_);
+  assert(mounts == std::vector<bool>{true});
+  loader->on_set_bounds = [&](int32_t, int32_t, int32_t, int32_t, int32_t) {
+    ntp->SyncBounds();
+    assert(g_events == std::vector<std::string>{"set_bounds"});
+  };
+  loader->on_present_now = [&](int32_t) {
+    ntp->SyncBounds();
+    assert(!g_wins[page].visible);
+    assert((g_events == std::vector<std::string>{"set_bounds", "present_now_ex"}));
+  };
+  ntp->host_->bounds = gfx::Rect(8, 8, 900, 600);
+  g_events.clear();
+  ntp->SyncBounds();
+  assert((g_events == std::vector<std::string>{"set_bounds", "present_now_ex", "show", "focus"}));
+  assert(loader->last_present_now_ex_flags == ZAN_INVAR_PRESENT_NO_DWM_FLUSH);
+  assert(g_wins[page].visible && g_wins[page].has_rgn && g_wins[page].w == 900);
+  g_events.clear();
+  ntp->SyncBounds();
+  assert(g_events.empty());
+  ntp->host_->drawn = false;
+  ntp->SyncMount();  // Unmount must synchronously notify the shell after clearing IDs.
+  assert(!g_wins[page].visible && (mounts == std::vector<bool>{true, false}));
+  ntp->Unmount();
+  assert(mounts.size() == 2);
+
+  ntp->host_->drawn = true;
+  shell.sidebar.snapshot = nullptr;  // bounds now, snapshot later
+  g_events.clear();
+  ntp->SyncMount();
+  ntp->SyncBounds();
+  assert(g_events.empty() && ntp->pending_initial_focus_);
+  snapshot();
+  ntp->SyncBounds();
+  assert((g_events == std::vector<std::string>{"set_bounds", "present_now_ex", "show", "focus"}));
+  ntp->Unmount();
+  assert((mounts == std::vector<bool>{true, false, true, false}));
+
+  // An inactive widget must not steal focus on a later resize.
+  ntp->SyncMount();
+  w.active = false;
+  g_events.clear();
+  snapshot();
+  w.active = true;
+  ntp->SyncBounds();
+  assert((g_events == std::vector<std::string>{"set_bounds", "present_now_ex", "show"}));
+  ntp->Unmount(true);
+  assert(mounts.size() == 5);  // no notification while host is deleting
+
+  // A nested Unmount invalidates the caller. Its next mount must still work.
+  ntp->SyncMount();
+  loader->on_present_now = [&](int32_t) { ntp->Unmount(); };
+  g_events.clear();
+  snapshot();
+  assert(!g_wins[page].visible && !ntp->preparing_reveal_ && !ntp->pending_initial_focus_);
+  assert((g_events == std::vector<std::string>{"set_bounds", "present_now_ex", "hide"}));
+  ntp->SyncMount();
+  loader->on_present_now = [&](int32_t) { ntp.reset(); };
+  g_events.clear();
+  snapshot();
+  assert(!ntp && !g_wins[page].visible);
+  assert((g_events == std::vector<std::string>{"set_bounds", "present_now_ex"}));
   return 0;
 }
 '''

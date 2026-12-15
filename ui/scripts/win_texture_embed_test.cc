@@ -1550,6 +1550,28 @@ void TestPrD8_VisibleRecoverySingleSnapshotPush() {
   std::puts("[PASS] TestPrD8_VisibleRecoverySingleSnapshotPush");
 }
 
+void TestNativeEmptyPageFlyout() {
+  auto plan = [](bool native_page, bool attached, bool frame, bool recovering) {
+    return ResolveFlyoutTexturePresentation(
+        true, true, true, attached, false, 14, 12, 8, frame, recovering,
+        native_page);
+  };
+  const auto web = plan(false, true, true, false);
+  assert(web.show_texture_view && !web.show_legacy_host);
+  for (bool attached : {false, true}) {
+    for (bool recovering : {false, true}) {
+      const auto empty = plan(true, attached, true, recovering);
+      assert(!empty.show_texture_view && empty.show_legacy_host);
+      assert(!empty.should_attach_texture && !empty.use_texture_view);
+      assert(empty.shadow_top_radius_dip == 14 && empty.shadow_bottom_radius_dip == 12);
+    }
+  }
+  const auto returning = plan(false, true, false, false);
+  assert(returning.show_texture_view && returning.show_legacy_host);
+  assert(!plan(false, true, true, false).show_legacy_host);
+  std::puts("[PASS] TestNativeEmptyPageFlyout");
+}
+
 void TestPrD9_AncestorHideShowDeferredReleaseNoBlankCard() {
   // Handed-off view: ancestor hides (ClearLayerTexture runs, Viz release still
   // deferred), then ancestor shows again with NO intervening Layout().
@@ -2128,6 +2150,7 @@ int main() {
   TestPrD6_RecoveryWindowLayoutDoesNotDoubleAttachOrLatchFallback();
   TestPrD7_FirstFrameHandoffFailureLateAndMissingFrame();
   TestPrD8_VisibleRecoverySingleSnapshotPush();
+  TestNativeEmptyPageFlyout();
   TestPrD9_AncestorHideShowDeferredReleaseNoBlankCard();
   TestPrD10_RemoveAndReaddDuringRecoveryRebindsAndIsolatesStaleCallbacks();
   TestPrE1_PointerHoverClickDragResizeAndCaptureLost();

@@ -383,14 +383,18 @@ inline FlyoutTexturePresentationPlan ResolveFlyoutTexturePresentation(
     int bottom_radius_dip,
     int min_flyout_radius_dip = 8,
     bool texture_has_frame = false,
-    bool texture_recovering = false) {
+    bool texture_recovering = false,
+    bool native_page_visible = false) {
   FlyoutTexturePresentationPlan plan;
   if (flyout_active) {
     const int min_r = std::max(0, min_flyout_radius_dip);
     plan.shadow_top_radius_dip = std::max(top_radius_dip, min_r);
     plan.shadow_bottom_radius_dip = std::max(bottom_radius_dip, min_r);
   }
-  if (!switch_enabled || !flyout_active || texture_fallback) {
+  // A Views texture cannot sit above the empty page's native input HWND.
+  // Keep the sidebar on its native sibling while that page is mounted.
+  if (!switch_enabled || !flyout_active || texture_fallback ||
+      native_page_visible) {
     return plan;
   }
   const bool has_lifecycle = texture_attached || texture_recovering;
