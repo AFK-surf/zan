@@ -186,9 +186,9 @@ void ZanEmptyNtpController::Unmount(bool host_is_deleting) {
   }
 #endif
   ZanInvarLoader* loader = ZanInvarLoader::Get();
-  if (owns && loader->clear_visual()) {
-    loader->clear_visual()(surface_id_);
-  }
+  // No clear_visual here: the surface is detached and destroyed right below
+  // (not warm-parked), and clear_visual's synchronous CA flush re-enters
+  // AppKit on a half-destroyed widget during OnViewIsDeleting.
   if (host_ && !host_is_deleting) {
     DetachInvarNativeViewPlatform(
         host_.get(), owns ? reinterpret_cast<void*>(native_view_) : nullptr);
