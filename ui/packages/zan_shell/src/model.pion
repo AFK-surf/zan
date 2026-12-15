@@ -2812,8 +2812,10 @@ fn SidebarStore::apply_snapshot_inner(self : SidebarStore, snap : SidebarSnapsho
     } else if ctx_kind == "fitem" && ctx_id.starts_with("fitem:") {
       self.folder_item_signals.contains(ctx_id)
     } else {
-      // (the recent downloads stay open while the host passes on each download's progress)
-      ctx_kind == "downloads"
+      // (the sidebar's own menus are for no one row: the recent downloads, the foot's Library and Create New, the More
+      // Spaces picker and the app menu stay open through every snapshot of the same Profile and Space: focus, a title,
+      // a favicon, a download's progress; a Profile, Space or tab switch closed them above)
+      ctx_kind == "downloads" || ctx_kind == "library" || ctx_kind == "create" || ctx_kind == "spaces" || ctx_kind == "app"
     }
     if !still_exists {
       if self.popup.opening.v is Some(req) && req.submitted && req.profile == snap.active_profile_id {
