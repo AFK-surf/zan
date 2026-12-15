@@ -181,19 +181,24 @@ struct TabStripModel {
 
 bool IsEmptyPlaceholderTab(content::WebContents*) { return false; }
 void PopulateTabMeta(content::WebContents*, base::DictValue&) {}
-base::DictValue GetSiteSecurityInfo(content::WebContents*) {
+base::DictValue GetSiteSecurityInfo(content::WebContents*, std::string& level) {
+  level = "secure";
   base::DictValue d;
-  d.Set("securityLevel", "secure");
+  d.Set("state", level);
   return d;
 }
 enum class SitePwaState { kNone, kInstallable, kInstalled };
 struct SitePwaInfo {
   SitePwaState state = SitePwaState::kNone;
   std::string name;
+  std::string app_id;
+  bool can_uninstall = false;
 };
 std::string_view SitePwaStateToString(SitePwaState) { return "none"; }
 base::ListValue GetSitePermissions(content::WebContents*) { return {}; }
-SitePwaInfo GetSitePwaState(content::WebContents*) { return {}; }
+SitePwaInfo GetSitePwaState(content::WebContents* wc) {
+  return {SitePwaState::kInstalled, "Demo", std::to_string(wc->id), true};
+}
 
 struct Placement {
   std::string space_id;
@@ -221,6 +226,9 @@ int main() {
   base::ListValue active_site_permissions;
   std::string active_pwa_state;
   std::string active_pwa_name;
+  std::string active_pwa_id;
+  bool active_pwa_can_uninstall = false;
+  base::DictValue active_site_security;
   std::string active_profile_id = "Default";
   std::string active_space_id_ = "sp-work";
   std::map<std::string, std::map<int, Placement>> tab_placements_by_profile_;
@@ -234,7 +242,10 @@ int main() {
   (void)can_go_back;
   (void)can_go_forward;
   (void)active_url;
-  (void)active_security_level;
+  assert(active_security_level == "secure");
+  assert(*active_site_security.FindString("state") == "secure");
+  assert(active_pwa_id == "101");
+  assert(active_pwa_can_uninstall);
   (void)active_site_permissions;
   (void)active_pwa_state;
   (void)active_pwa_name;

@@ -101,7 +101,15 @@ void TestPwaStatesAndActions() {
   assert(ParseSitePwaAction("install") == SitePwaAction::kInstall);
   assert(ParseSitePwaAction("open") == SitePwaAction::kOpen);
   assert(!ParseSitePwaAction("").has_value());
-  assert(!ParseSitePwaAction("uninstall").has_value());
+  assert(ParseSitePwaAction("uninstall") == SitePwaAction::kUninstall);
+  assert(!ParseSitePwaAction("UNINSTALL"));
+  assert(!ParseSitePwaAction("remove"));
+  for (auto state : {SitePwaState::kNone, SitePwaState::kInstallable,
+                     SitePwaState::kInstalled}) {
+    assert(!CanTriggerSitePwaAction(state, SitePwaAction::kUninstall));
+    assert(CanTriggerSitePwaAction(state, SitePwaAction::kUninstall, true) ==
+           (state == SitePwaState::kInstalled));
+  }
 
   assert(CanTriggerSitePwaAction(SitePwaState::kInstallable,
                                  SitePwaAction::kInstall));
@@ -115,6 +123,80 @@ void TestPwaStatesAndActions() {
                                   SitePwaAction::kInstall));
   assert(!CanTriggerSitePwaAction(SitePwaState::kNone,
                                   SitePwaAction::kOpen));
+}
+
+void TestSiteSecurity() {
+  using zan::DescribeSiteSecurity;
+  const auto secure =
+      DescribeSiteSecurity("https", "secure", false, true, u"  Issuer\r\nCA  ",
+                           u"\u202eExample\u2066 Site ", 100, 200, 150);
+  assert(secure.state == "secure" && secure.has_certificate && !secure.mixed);
+  assert(secure.issuer == u"Issuer CA" && secure.subject == u"Example Site");
+  assert(secure.valid_from_ms == 100 && secure.valid_to_ms == 200);
+  const auto internal = DescribeSiteSecurity("chrome", "secure", true, true,
+                                             u"leak", u"leak", 100, 200, 150);
+  assert(internal.state == "internal" && !internal.has_certificate);
+  assert(internal.issuer.empty() && internal.subject.empty() &&
+         !internal.mixed);
+  assert(internal.valid_from_ms == 0 && internal.valid_to_ms == 0);
+  const auto plain = DescribeSiteSecurity("http", "none", false, false, u"leak",
+                                          u"leak", 100, 200, 150);
+  assert(plain.state == "insecure" && !plain.has_certificate &&
+         plain.issuer.empty());
+  const auto tls = [](double now, bool mixed,
+                      std::string_view level = "secure") {
+    return DescribeSiteSecurity("https", level, mixed, true, u"", u"", 100, 200,
+                                now);
+  };
+  assert(
+      DescribeSiteSecurity("https", "secure", false, true, u"", u"", 0, 0, 150)
+          .state == "secure");
+  assert(DescribeSiteSecurity("https", "secure", false, true, u"", u"", -1, -1,
+                              150)
+             .state == "secure");
+  assert(tls(99, false).state == "warning");
+  assert(tls(100, false).state == "secure");
+  assert(tls(200, false).state == "secure");
+  assert(tls(201, false).summary == "Certificate expired");
+  assert(tls(150, true).mixed && tls(150, true).state == "warning");
+  assert(tls(150, false, "dangerous").state == "warning");
+  assert(tls(150, false, "warning").state == "warning");
+  assert(zan::SiteCertificateName(std::u16string(300, u'x')).size() == 128);
+  assert(zan::SiteCertificateName(std::u16string(127, u'x') + u"🌐").size() ==
+         127);
+  assert(zan::SiteCertificateName(std::u16string(126, u'x') + u"🌐").size() ==
+         128);
+  assert(zan::SiteCertificateName(std::u16string{0xd800, u'x', 0xdc00}) ==
+         u"x");
+}
+
+void TestClearIsolation() {
+  using zan::MatchesSiteDataOrigin;
+  constexpr auto target = "https://a.example.test:8443";
+  assert(MatchesSiteDataOrigin(target, target));
+  for (auto other :
+       {"", "https://a.example.test", "https://example.test:8443",
+        "http://a.example.test:8443", "https://b.example.test:8443",
+        "https://a.example.test:8443/other", "https://a.example.test:8444"}) {
+    assert(!MatchesSiteDataOrigin(target, other));
+  }
+  for (auto invalid : {"", "about:blank", "chrome://settings", "file:///tmp",
+                       "https://", "https://:443", "https://user@/"}) {
+    assert(!MatchesSiteDataOrigin(invalid, invalid));
+  }
+  using zan::MatchesSiteCookie;
+  constexpr auto host = "a.example.test";
+  assert(MatchesSiteCookie(host, host, true));
+  assert(MatchesSiteCookie(host, ".a.example.test", true));
+  assert(MatchesSiteCookie(host, ".example.test", true));
+  assert(!MatchesSiteCookie(host, "example.test", true));
+  assert(!MatchesSiteCookie(host, ".b.example.test", true));
+  assert(!MatchesSiteCookie(host, "b.example.test", true));
+  assert(!MatchesSiteCookie(host, ".ample.test", true));
+  assert(!MatchesSiteCookie(host, ".example.test", false));
+  assert(!MatchesSiteCookie(host, host, false));
+  assert(!MatchesSiteCookie(host, "", true));
+  assert(!MatchesSiteCookie("", ".", true));
 }
 
 void TestOriginValidation() {
@@ -152,6 +234,8 @@ int main() {
   TestPermissionExposureFilter();
   TestPwaStatesAndActions();
   TestOriginValidation();
+  TestSiteSecurity();
+  TestClearIsolation();
   std::cout << "SITE_CONTROLS_POLICY_TEST_OK\n";
   return 0;
 }

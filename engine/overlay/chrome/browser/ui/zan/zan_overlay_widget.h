@@ -75,6 +75,7 @@ class ZanOverlayWidget : public views::WidgetObserver {
   void DismissPopup();
 
   bool IsShowing() const;
+  bool CanPresentPopup() const;
   static bool ReclaimOneHiddenOverlay();
   void SetInvarSidebar(ZanInvarSidebar* sidebar);
   void OnSidebarSnapshotUpdated(
@@ -137,7 +138,6 @@ class ZanOverlayWidget : public views::WidgetObserver {
   PopupOwner popup_owner_;
   void InvalidatePopupSurface();
   void ReleasePopupKeyboard(bool to_sidebar);
-  bool CanPresentPopup() const;
   uint64_t surface_instance_ = 1;
 #if BUILDFLAG(IS_MAC)
   std::vector<std::unique_ptr<tabs::ScopedAcceptMouseEventsWhileWindowInactive>>

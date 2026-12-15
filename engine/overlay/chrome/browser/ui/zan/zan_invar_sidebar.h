@@ -345,6 +345,7 @@ class ZanInvarSidebar : public TabStripModelObserver,
   void OnEdgeSidebarChanged();
   void ActivateTabById(int tab_id);
   bool IsActiveHostWindow() const;
+  bool IsSiteWindowActive() const;
 
   void HandleInvokeJson(uint64_t req_id,
                         int32_t reply_surface_id,

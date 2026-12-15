@@ -4,12 +4,13 @@
 #include <array>
 #include <cstddef>
 #include <optional>
+#include <string>
 #include <string_view>
 
 namespace zan {
 
 // Pure C++20 policy for Site Controls real-time site permissions and PWA
-// install/open actions. Zero Chromium header dependencies so offline
+// install/open/uninstall actions. Zero Chromium header dependencies so offline
 // ASan/UBSan + `-Wunsafe-buffer-usage -Werror` tests exercise exact logic.
 
 inline constexpr size_t kMaxSiteControlsUrlBytes = 4096;
@@ -154,12 +155,16 @@ constexpr std::string_view SitePwaStateToString(SitePwaState state) noexcept {
 enum class SitePwaAction {
   kInstall,
   kOpen,
+  kUninstall,
 };
 
 constexpr std::optional<SitePwaAction> ParseSitePwaAction(
     std::string_view raw) noexcept {
   if (raw == "install") {
     return SitePwaAction::kInstall;
+  }
+  if (raw == "uninstall") {
+    return SitePwaAction::kUninstall;
   }
   if (raw == "open") {
     return SitePwaAction::kOpen;
@@ -168,10 +173,13 @@ constexpr std::optional<SitePwaAction> ParseSitePwaAction(
 }
 
 constexpr bool CanTriggerSitePwaAction(SitePwaState state,
-                                       SitePwaAction action) noexcept {
+                                       SitePwaAction action,
+                                       bool can_uninstall = false) noexcept {
   switch (action) {
     case SitePwaAction::kInstall:
       return state == SitePwaState::kInstallable;
+    case SitePwaAction::kUninstall:
+      return state == SitePwaState::kInstalled && can_uninstall;
     case SitePwaAction::kOpen:
       return state == SitePwaState::kInstalled;
   }
@@ -259,6 +267,115 @@ constexpr bool IsSiteControlsOriginAllowed(std::string_view raw_url) noexcept {
     }
   }
   return true;
+}
+
+// Both inputs are serialized origins. Never compare by suffix, strip ports,
+// or let an empty/missing confirmation authorize deletion.
+constexpr bool MatchesSiteDataOrigin(std::string_view committed,
+                                     std::string_view confirmed) noexcept {
+  return IsSiteControlsOriginAllowed(committed) && committed == confirmed;
+}
+
+// The network service canonicalizes Domain cookies with a leading dot.
+// Match CookieBase::IsDomainMatch, including the label boundary. Cookies
+// follow domain and partition rules, even if source metadata is missing.
+constexpr bool MatchesSiteCookie(std::string_view host,
+                                 std::string_view domain,
+                                 bool same_partition) noexcept {
+  if (!same_partition || host.empty() || domain.empty()) {
+    return false;
+  }
+  return host == domain ||
+         (domain.starts_with('.') && domain.size() > 1 &&
+          (host == domain.substr(1) || host.ends_with(domain)));
+}
+
+// Input is decoded UTF-16 from Chromium. Remove controls, bidi overrides and
+// line breaks, and never truncate between surrogate halves.
+inline std::u16string SiteCertificateName(std::u16string_view name) {
+  constexpr size_t kLimit = 128;
+  std::u16string out;
+  bool space = false;
+  for (size_t i = 0; i < name.size() && out.size() < kLimit; ++i) {
+    const char16_t c = name[i];
+    if (c <= u' ' || (c >= 0x7f && c <= 0xa0) || c == 0x061c ||
+        (c >= 0x200b && c <= 0x200f) || (c >= 0x2028 && c <= 0x202e) ||
+        (c >= 0x2060 && c <= 0x206f) || c == 0xfeff) {
+      space = !out.empty();
+      continue;
+    }
+    const bool pair = c >= 0xd800 && c <= 0xdbff;
+    if ((c >= 0xdc00 && c <= 0xdfff) ||
+        (pair && (i + 1 == name.size() || name[i + 1] < 0xdc00 ||
+                  name[i + 1] > 0xdfff))) {
+      continue;
+    }
+    if (out.size() + space + 1 + pair > kLimit) {
+      break;
+    }
+    if (space) {
+      out.push_back(u' ');
+      space = false;
+    }
+    out.push_back(c);
+    if (pair) {
+      out.push_back(name[++i]);
+    }
+  }
+  return out;
+}
+
+struct SiteSecurity {
+  std::string_view state = "internal";
+  std::string_view summary = "Internal page";
+  std::u16string issuer;
+  std::u16string subject;
+  double valid_from_ms = 0;
+  double valid_to_ms = 0;
+  bool has_certificate = false;
+  bool mixed = false;
+};
+
+inline SiteSecurity DescribeSiteSecurity(std::string_view scheme,
+                                         std::string_view level,
+                                         bool mixed,
+                                         bool has_certificate,
+                                         std::u16string_view issuer,
+                                         std::u16string_view subject,
+                                         double from_ms,
+                                         double to_ms,
+                                         double now_ms) {
+  SiteSecurity info;
+  if (scheme != "https" && scheme != "http") {
+    return info;
+  }
+  info.mixed = mixed;
+  if (has_certificate) {
+    info.has_certificate = true;
+    info.issuer = SiteCertificateName(issuer);
+    info.subject = SiteCertificateName(subject);
+    info.valid_from_ms = from_ms;
+    info.valid_to_ms = to_ms;
+  }
+  info.state = "warning";
+  if (level == "dangerous") {
+    info.summary = "Dangerous connection";
+  } else if (mixed) {
+    info.summary = "Mixed content";
+  } else if (has_certificate && to_ms > 0 && now_ms > to_ms) {
+    info.summary = "Certificate expired";
+  } else if (has_certificate && from_ms > 0 && now_ms < from_ms) {
+    info.summary = "Certificate not yet valid";
+  } else if (level == "warning") {
+    info.summary = "Connection warning";
+  } else if (scheme == "https" && level == "secure" && has_certificate) {
+    info.state = "secure";
+    info.summary = "Connection is secure";
+  } else {
+    info.state = "insecure";
+    info.summary = "Connection is not secure";
+  }
+  return info;
 }
 
 }  // namespace zan

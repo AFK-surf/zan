@@ -33,6 +33,7 @@
 #include "chrome/browser/ui/zan/zan_invar_loader.h"
 #include "chrome/browser/ui/zan/zan_invar_sidebar.h"
 #include "chrome/browser/ui/zan/zan_overlay_widget.h"
+#include "chrome/browser/ui/zan/zan_popup.h"
 #include "chrome/browser/ui/zan/zan_peek_widget.h"
 #include "chrome/browser/ui/zan/zan_switches.h"
 #include "chrome/browser/ui/zan/zan_toast_policy.h"
@@ -329,6 +330,17 @@ bool ZanShellView::ShowCommandOverlay(const std::string& intent,
   if (intent == "settings" || intent == "command")
     ZanInvarLoader::Get()->MarkAction(intent == "settings" ? 6 : 7);
   return overlay_ && overlay_->ShowFromHost(intent, scope, initial_query);
+}
+
+PopupSurface ZanShellView::FlyoutTextureSurface() const {
+#if BUILDFLAG(IS_WIN)
+  if (IsUsingTextureHost() && invar_texture_view_ &&
+      invar_texture_view_->is_attached()) {
+    return {invar_texture_view_->surface_id(),
+            invar_texture_view_->surface_epoch()};
+  }
+#endif
+  return {};
 }
 
 bool ZanShellView::IsOverlayShowing() const {
