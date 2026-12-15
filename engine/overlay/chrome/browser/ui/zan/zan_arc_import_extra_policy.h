@@ -193,7 +193,10 @@ struct QueryResult {
   int code;
   bool Retry() const {
     const int primary = code & 0xff;
-    return !complete && rows == 0 && (primary == 5 || primary == 6);  // SQLITE_BUSY / SQLITE_LOCKED
+    // SQLITE_BUSY / SQLITE_LOCKED, or a read-only open that cannot recover, lock or roll back Arc's live journal
+    // (SQLITE_READONLY_RECOVERY / _CANTLOCK / _ROLLBACK / _CANTINIT).
+    return !complete && rows == 0 &&
+           (primary == 5 || primary == 6 || code == 264 || code == 520 || code == 776 || code == 1288);
   }
 };
 

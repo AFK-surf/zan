@@ -6,12 +6,18 @@
 #include <optional>
 #include <set>
 #include <string>
+#include <vector>
 
 #include "base/files/file_path.h"
 #include "base/functional/callback.h"
+#include "base/memory/scoped_refptr.h"
 #include "base/memory/weak_ptr.h"
+#include "base/scoped_observation.h"
 #include "base/values.h"
+#include "chrome/browser/profiles/profile_observer.h"
 #include "chrome/browser/ui/zan/zan_arc_import_policy.h"
+#include "components/password_manager/core/browser/password_store/password_store_consumer.h"
+#include "components/password_manager/core/browser/password_store/password_store_interface.h"
 #include "ui/shell_dialogs/select_file_dialog.h"
 
 class Profile;
@@ -24,12 +30,16 @@ namespace zan {
 
 // "Import from Arc" for one window (`arcImportScan` / `Pick` / `Run` / `Dismiss` / `Extensions`, `setDefaultBrowser`).
 // Arc's files are only read; what came from Arc keeps ids made from Arc's, so importing again refreshes it and adds no
-// second copy. History, extensions and progress: zan_arc_import_extra.cc.
-class ZanArcImport : public ui::SelectFileDialog::Listener {
+// second copy. History, extensions and progress: zan_arc_import_extra.cc; saved passwords:
+// zan_arc_import_passwords.cc.
+class ZanArcImport : public ui::SelectFileDialog::Listener,
+                     public password_manager::PasswordStoreConsumer,
+                     public ProfileObserver {
  public:
   using ReplyCallback = base::OnceCallback<void(bool ok, const base::Value& result)>;
   struct Scan;
   struct Read;
+  struct Logins;
 
   // `on_progress`: the import's progress changed (the snapshot's `arcImportProgress`); must not run it in place.
   explicit ZanArcImport(base::RepeatingClosure on_progress = base::RepeatingClosure());
@@ -62,6 +72,19 @@ class ZanArcImport : public ui::SelectFileDialog::Listener {
   void Respond(bool dismissed, uint64_t, std::string, base::DictValue);
   void Store(std::unique_ptr<Read> read);
   void Stored(int count, std::string error);
+  // Arc's saved logins, last and only when asked for: the Keychain / DPAPI is read off the UI thread, the logins
+  // are added to the run's own Profile's password store.
+  void Passwords();
+  void PasswordsRead(std::unique_ptr<Logins> read);
+  void PasswordsDone(std::string status, int count, std::string error);
+  // What the run's password store already holds, so that nothing there is replaced.
+  void OnGetPasswordStoreResultsOrErrorFrom(
+      password_manager::PasswordStoreInterface* store,
+      base::expected<std::vector<password_manager::StoredCredential>, password_manager::PasswordStoreBackendError>
+          existing) override;
+  // The run's Profile goes while its store is asked what it holds: the store drops that question as it shuts down
+  // (after this), so the run answers now and lets go of the opened logins.
+  void OnProfileWillBeDestroyed(Profile* profile) override;
   void QueueExtensions(const base::DictValue& params, Profile* profile, ReplyCallback reply);
   static void SetDefaultBrowser(ReplyCallback reply);
 
@@ -76,7 +99,13 @@ class ZanArcImport : public ui::SelectFileDialog::Listener {
   base::RepeatingClosure on_progress_;
   std::map<std::string, base::DictValue> progress_;
   base::FilePath run_root_;
-  bool history_ = false;
+  bool history_ = false, passwords_ = false;
+  std::string core_error_;            // why the core import read nothing (then neither do history and passwords)
+  base::DictValue passwords_result_;  // passwordsDenied / Skipped / SkippedAppBound / Existing / Hint, for the answer
+  scoped_refptr<password_manager::PasswordStoreInterface> pending_store_;  // asked what it holds
+  std::vector<password_manager::StoredCredential> pending_logins_;         // Arc's, opened, to add after
+  std::string pending_status_, pending_error_;
+  base::ScopedObservation<Profile, ProfileObserver> pending_profile_obs_{this};  // while the store is asked
   base::DictValue run_result_;
   ReplyCallback run_reply_;
   base::WeakPtrFactory<ZanArcImport> weak_factory_{this};

@@ -1,0 +1,362 @@
+#include "chrome/browser/ui/zan/zan_arc_import_passwords.h"
+
+#include <algorithm>
+#include <array>
+#include <cstdint>
+#include <memory>
+#include <optional>
+#include <span>
+#include <string>
+#include <string_view>
+#include <utility>
+#include <vector>
+
+#include "base/files/file_util.h"
+#include "base/functional/bind.h"
+#include "base/functional/callback_helpers.h"
+#include "base/memory/scoped_refptr.h"
+#include "base/strings/cstring_view.h"
+#include "base/strings/string_util.h"
+#include "base/strings/utf_string_conversions.h"
+#include "base/task/bind_post_task.h"
+#include "base/task/thread_pool.h"
+#include "base/time/time.h"
+#include "build/build_config.h"
+#include "chrome/browser/password_manager/factories/profile_password_store_factory.h"
+#include "chrome/browser/profiles/profile.h"
+#include "chrome/browser/ui/zan/zan_arc_import.h"
+#include "chrome/browser/ui/zan/zan_arc_import_extra.h"
+#include "chrome/browser/ui/zan/zan_arc_import_passwords_policy.h"
+#include "components/keyed_service/core/service_access_type.h"
+#include "components/password_manager/core/browser/password_form.h"
+#include "components/password_manager/core/browser/password_store/password_store_interface.h"
+#include "components/password_manager/core/browser/password_store/stored_credential.h"
+#include "components/password_manager/core/browser/password_store/actionable_error.h"
+#include "components/password_manager/core/browser/password_string.h"
+#include "sql/statement.h"
+#include "third_party/boringssl/src/include/openssl/aead.h"
+#include "third_party/boringssl/src/include/openssl/aes.h"
+#include "third_party/boringssl/src/include/openssl/evp.h"
+#include "third_party/boringssl/src/include/openssl/mem.h"
+#include "url/gurl.h"
+
+#if BUILDFLAG(IS_MAC)
+#include <CoreFoundation/CoreFoundation.h>
+#include <Security/Security.h>
+
+#include "base/apple/foundation_util.h"
+#include "base/apple/scoped_cftyperef.h"
+#include "base/containers/span.h"
+#elif BUILDFLAG(IS_WIN)
+#include <windows.h>
+
+#include <wincrypt.h>
+
+#include "base/base64.h"
+#include "base/compiler_specific.h"
+#include "base/containers/span.h"
+#endif
+
+namespace zan {
+
+// What a worker opened of Arc's saved logins, handed to the UI thread to store.
+struct ZanArcImport::Logins {
+  std::vector<password_manager::StoredCredential> logins;
+  arc::Tally tally;
+  arc::KeyStatus key = arc::KeyStatus::kOk;
+  bool complete = true;
+};
+
+namespace {
+
+#if BUILDFLAG(IS_MAC)
+constexpr arc::Os kOs = arc::Os::kMac;
+#elif BUILDFLAG(IS_WIN)
+constexpr arc::Os kOs = arc::Os::kWin;
+#else
+constexpr arc::Os kOs = arc::Os::kOther;
+#endif
+
+constexpr base::cstring_view kLoginQuery = arc::kLoginSql;
+constexpr base::cstring_view kLoginCountQuery = arc::kLoginCountSql;
+
+// BoringSSL's ciphers for arc::Open.
+struct Bssl {
+  static const uint8_t* In(std::string_view s) { return reinterpret_cast<const uint8_t*>(s.data()); }
+  static uint8_t* Out(std::span<char> s) { return reinterpret_cast<uint8_t*>(s.data()); }
+
+  bool Pbkdf2Sha1(std::string_view secret, std::string_view salt, uint32_t iterations, std::span<char> out) {
+    return PKCS5_PBKDF2_HMAC_SHA1(secret.data(), secret.size(), In(salt), salt.size(), iterations, out.size(),
+                                  Out(out)) == 1;
+  }
+  bool AesCbcDecrypt(std::string_view key, std::string_view iv, std::string_view in, std::span<char> out) {
+    AES_KEY aes;
+    std::array<uint8_t, arc::kBlockBytes> chain;
+    if (iv.size() != chain.size() || out.size() != in.size() ||
+        AES_set_decrypt_key(In(key), static_cast<unsigned>(key.size() * 8), &aes) != 0) {
+      return false;
+    }
+    std::ranges::copy(iv, chain.begin());
+    AES_cbc_encrypt(In(in), Out(out), in.size(), &aes, chain.data(), AES_DECRYPT);
+    OPENSSL_cleanse(&aes, sizeof(aes));
+    return true;
+  }
+  bool AesGcmOpen(std::string_view key, std::string_view nonce, std::string_view sealed, std::span<char> out) {
+    bssl::ScopedEVP_AEAD_CTX ctx;  // (its cleanup wipes the key schedule)
+    size_t len = 0;
+    return EVP_AEAD_CTX_init(ctx.get(), EVP_aead_aes_256_gcm(), In(key), key.size(), EVP_AEAD_DEFAULT_TAG_LENGTH,
+                             nullptr) == 1 &&
+           EVP_AEAD_CTX_open(ctx.get(), Out(out), &len, out.size(), In(nonce), nonce.size(), In(sealed),
+                             sealed.size(), nullptr, 0) == 1 &&
+           len == out.size();
+  }
+};
+
+// Arc's key into `key`. macOS asks the person first to let Zan read Arc's "Arc Safe Storage" Keychain item (the
+// query crypto::apple::KeychainV2::FindGenericPassword makes for Chromium's own, which only Objective-C++ can
+// include); Windows opens Local State's DPAPI-sealed key as this Windows user.
+arc::KeyStatus ArcKey([[maybe_unused]] const base::FilePath& user_data,
+                      [[maybe_unused]] Bssl& c,
+                      [[maybe_unused]] arc::Secret& key) {
+#if BUILDFLAG(IS_MAC)
+  std::array<const void*, 5> keys = {kSecClass, kSecAttrService, kSecAttrAccount, kSecReturnData, kSecMatchLimit};
+  std::array<const void*, 5> values = {kSecClassGenericPassword, CFSTR("Arc Safe Storage"), CFSTR("Arc"),
+                                       kCFBooleanTrue, kSecMatchLimitOne};
+  static_assert(arc::kMacService == "Arc Safe Storage" && arc::kMacAccount == "Arc");
+  const base::apple::ScopedCFTypeRef<CFDictionaryRef> query(
+      CFDictionaryCreate(kCFAllocatorDefault, keys.data(), values.data(), static_cast<CFIndex>(keys.size()),
+                         &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks));
+  base::apple::ScopedCFTypeRef<CFTypeRef> found;
+  const OSStatus status = query ? SecItemCopyMatching(query.get(), found.InitializeInto()) : errSecAllocate;
+  if (status == errSecUserCanceled || status == errSecAuthFailed) return arc::KeyStatus::kDenied;
+  if (status == errSecItemNotFound) return arc::KeyStatus::kNotFound;
+  const CFDataRef data = status == errSecSuccess ? base::apple::CFCast<CFDataRef>(found.get()) : nullptr;
+  if (!data) return arc::KeyStatus::kFailed;
+  const base::span<const uint8_t> bytes = base::apple::CFDataToSpan(data);
+  arc::Secret secret(&OPENSSL_cleanse);
+  std::ranges::copy(bytes, secret.Resize(bytes.size()).begin());
+  return arc::MacKey(secret.view(), c, key) ? arc::KeyStatus::kOk : arc::KeyStatus::kFailed;
+#elif BUILDFLAG(IS_WIN)
+  const base::FilePath local_state = user_data.Append(FILE_PATH_LITERAL("Local State"));
+  if (base::IsLink(user_data) || base::IsLink(local_state)) return arc::KeyStatus::kNotFound;
+  const std::optional<arc::Json> state = ReadArcJson(local_state);
+  std::string decoded;
+  const std::optional<std::string_view> blob =
+      state && base::Base64Decode(arc::StrOr(&*state, {"os_crypt", "encrypted_key"}), &decoded)
+          ? arc::DpapiBlob(decoded)
+          : std::nullopt;
+  if (!blob) return arc::KeyStatus::kNotFound;
+  DATA_BLOB in{static_cast<DWORD>(blob->size()), reinterpret_cast<BYTE*>(const_cast<char*>(blob->data()))};
+  DATA_BLOB out{};
+  if (!::CryptUnprotectData(&in, nullptr, nullptr, nullptr, nullptr, CRYPTPROTECT_UI_FORBIDDEN, &out) || !out.pbData) {
+    return arc::KeyStatus::kFailed;
+  }
+  // SAFETY: CryptUnprotectData returned `cbData` bytes at `pbData`.
+  const base::span<const uint8_t> plain = UNSAFE_BUFFERS(base::span(out.pbData, out.cbData));
+  if (plain.size() == arc::kWinKeyBytes) std::ranges::copy(plain, key.Resize(plain.size()).begin());
+  OPENSSL_cleanse(out.pbData, out.cbData);
+  ::LocalFree(out.pbData);
+  return key.view().size() == arc::kWinKeyBytes ? arc::KeyStatus::kOk : arc::KeyStatus::kFailed;
+#else
+  return arc::KeyStatus::kFailed;
+#endif
+}
+
+// `l.url` as Chromium keeps a form's page and `l.realm` its signon realm (the origin); false unless valid http(s).
+bool Canonical(arc::Login& l) {
+  GURL::Replacements page;
+  page.ClearUsername();
+  page.ClearPassword();
+  page.ClearQuery();
+  page.ClearRef();
+  const GURL url = GURL(arc::SafeUrl(l.url)).ReplaceComponents(page);
+  if (!url.is_valid() || !url.SchemeIsHTTPOrHTTPS()) return false;
+  GURL::Replacements origin = page;
+  origin.ClearPath();
+  l.url = url.spec();
+  l.realm = url.ReplaceComponents(origin).spec();
+  const GURL action = arc::SafeUrl(l.action).empty() ? GURL() : GURL(l.action).ReplaceComponents(page);
+  l.action = action.is_valid() ? action.spec() : std::string();
+  return true;
+}
+
+// Every profile's saved logins, one per (realm, username, page); false if a Login Data there could not be read.
+bool ReadLogins(const base::FilePath& user_data, std::vector<arc::Login>& out) {
+  bool complete = true;
+  std::vector<arc::Login> rows;
+  for (const std::string& dir : ArcProfiles(user_data)) {
+    const base::FilePath file = user_data.AppendASCII(dir).Append(FILE_PATH_LITERAL("Login Data"));
+    if (!base::PathExists(file)) continue;  // (a profile that never saved one)
+    complete &= QueryArc(file, "Passwords", kLoginQuery, std::nullopt, [&rows](sql::Statement& s) {
+      arc::Login l{.url = s.ColumnString(0),
+                   .realm = {},
+                   .action = s.ColumnString(1),
+                   .user_element = s.ColumnString(2),
+                   .user = s.ColumnString(3),
+                   .password_element = s.ColumnString(4),
+                   .blob = s.ColumnBlobAsString(5),
+                   .created = s.ColumnInt64(6),
+                   .used = s.ColumnInt64(7)};
+      if (arc::LoginRowOk(l.url, l.blob) && Canonical(l)) rows.push_back(std::move(l));
+      return rows.size() < arc::kMaxLoginRowsRead;
+    });
+  }
+  out = arc::KeepNewest(std::move(rows), base::Time::Now().ToDeltaSinceWindowsEpoch().InMicroseconds());
+  return complete;
+}
+
+base::Time TimeOf(int64_t us) {
+  return base::Time::FromDeltaSinceWindowsEpoch(base::Microseconds(us));
+}
+
+password_manager::StoredCredential Credential(const arc::Login& l, std::u16string password, int64_t now) {
+  password_manager::StoredCredential c;
+  c.scheme = password_manager::PasswordForm::Scheme::kHtml;
+  c.url = GURL(l.url);
+  c.signon_realm = l.realm;
+  if (!l.action.empty()) c.action = GURL(l.action);
+  c.username_element = base::UTF8ToUTF16(l.user_element);
+  c.username_value = base::UTF8ToUTF16(l.user);
+  c.password_element = base::UTF8ToUTF16(l.password_element);
+  c.password_value = password_manager::PasswordString(std::move(password));
+  const int64_t created = arc::LoginTime(l.created, now), used = arc::LoginTime(l.used, now);
+  c.date_created = c.date_password_modified = TimeOf(created ? created : now);
+  if (used) c.date_last_used = TimeOf(used);
+  c.type = password_manager::PasswordForm::Type::kImported;
+  c.in_store = password_manager::PasswordForm::Store::kProfileStore;
+  return c;
+}
+
+// Blocking: Arc's saved logins, opened with Arc's key, which is asked for only when there are some.
+std::unique_ptr<ZanArcImport::Logins> ReadArcLogins(base::FilePath root) {
+  auto read = std::make_unique<ZanArcImport::Logins>();
+  const base::FilePath user_data = root.Append(FILE_PATH_LITERAL("User Data"));
+  std::vector<arc::Login> logins;
+  read->complete = ReadLogins(user_data, logins);
+  Bssl c;
+  const int64_t now = base::Time::Now().ToDeltaSinceWindowsEpoch().InMicroseconds();
+  read->key = arc::OpenAll(
+      kOs, logins, &OPENSSL_cleanse, [&](arc::Secret& key) { return ArcKey(user_data, c, key); }, c,
+      [&](const arc::Login& l, std::string_view plain) {
+        if (!base::IsStringUTF8(plain)) return false;
+        read->logins.push_back(Credential(l, base::UTF8ToUTF16(plain), now));
+        return true;
+      },
+      read->tally);
+  return read;
+}
+
+}  // namespace
+
+int CountArcPasswords(const base::FilePath& user_data, const std::vector<std::string>& profiles) {
+  int64_t count = 0;
+  for (const std::string& dir : profiles) {
+    QueryArc(user_data.AppendASCII(dir).Append(FILE_PATH_LITERAL("Login Data")), "Passwords", kLoginCountQuery,
+             std::nullopt, [&count](sql::Statement& s) {
+               count += std::max<int64_t>(s.ColumnInt64(0), 0);
+               return true;
+             });
+  }
+  return static_cast<int>(std::min<int64_t>(count, arc::kMaxPasswords));
+}
+
+void ZanArcImport::Passwords() {
+  if (!passwords_) return FinishRun();
+  if (!core_error_.empty()) return PasswordsDone("error", 0, core_error_);
+  // Never an Incognito window's: its password store is its regular Profile's.
+  if (!run_profile_ || run_profile_->ShutdownStarted() || run_profile_->IsOffTheRecord()) {
+    return PasswordsDone("error", 0, "profile_not_ready");
+  }
+  SetProgress("passwords", "running");
+  if (!base::ThreadPool::PostTaskAndReplyWithResult(
+          FROM_HERE, {base::MayBlock(), base::TaskPriority::USER_VISIBLE, base::TaskShutdownBehavior::SKIP_ON_SHUTDOWN},
+          base::BindOnce(&ReadArcLogins, run_root_),
+          base::BindOnce(&ZanArcImport::PasswordsRead, weak_factory_.GetWeakPtr()))) {
+    PasswordsDone("error", 0, "passwords_unavailable");
+  }
+}
+
+void ZanArcImport::PasswordsRead(std::unique_ptr<Logins> read) {
+  const arc::PasswordsResult result = arc::Summarize(read->complete, read->key, read->tally);
+  passwords_result_.Set("passwordsDenied", read->key == arc::KeyStatus::kDenied);
+  passwords_result_.Set("passwordsSkipped", read->tally.Skipped());
+  passwords_result_.Set("passwordsSkippedAppBound", read->tally.app_bound);
+  if (!result.hint.empty()) passwords_result_.Set("passwordsHint", result.hint);
+  // The run's own Profile, resolved now: never the window's current one.
+  Profile* profile = run_profile_.get();
+  if (!profile || profile->ShutdownStarted()) return PasswordsDone("error", 0, "profile_not_ready");
+  if (read->logins.empty()) return PasswordsDone(result.status, 0, result.error);
+  pending_store_ = ProfilePasswordStoreFactory::GetForProfile(profile, ServiceAccessType::EXPLICIT_ACCESS);
+  if (!pending_store_) return PasswordsDone("error", 0, "passwords_unavailable");
+  pending_logins_ = std::move(read->logins);
+  pending_status_ = result.status;
+  pending_error_ = result.error;
+  // The store drops this question unanswered once it shuts down, with the Profile: OnProfileWillBeDestroyed.
+  pending_profile_obs_.Observe(profile);
+  pending_store_->GetAllLogins(weak_factory_.GetWeakPtr());
+}
+
+void ZanArcImport::OnProfileWillBeDestroyed(Profile*) {
+  pending_profile_obs_.Reset();
+  pending_store_.reset();  // (a late answer is then not this run's)
+  pending_logins_.clear();
+  PasswordsDone("error", 0, "profile_not_ready");
+}
+
+void ZanArcImport::OnGetPasswordStoreResultsOrErrorFrom(
+    password_manager::PasswordStoreInterface* store,
+    base::expected<std::vector<password_manager::StoredCredential>, password_manager::PasswordStoreBackendError>
+        existing) {
+  if (!pending_store_ || store != pending_store_.get()) return;  // (not this run's question)
+  pending_profile_obs_.Reset();
+  scoped_refptr<password_manager::PasswordStoreInterface> target = std::move(pending_store_);
+  std::vector<password_manager::StoredCredential> logins = std::move(pending_logins_);
+  Profile* profile = run_profile_.get();
+  if (!profile || profile->ShutdownStarted()) return PasswordsDone("error", 0, "profile_not_ready");
+  if (!existing.has_value()) return PasswordsDone("error", 0, "passwords_unavailable");
+  auto key = [](const password_manager::StoredCredential& c) {
+    return arc::FormKey{c.signon_realm,
+                        c.url.spec(),
+                        base::UTF16ToUTF8(c.username_element),
+                        base::UTF16ToUTF8(c.username_value),
+                        base::UTF16ToUTF8(c.password_element),
+                        c.blocked_by_user};
+  };
+  std::vector<arc::FormKey> in, there;
+  for (const auto& c : logins) in.push_back(key(c));
+  for (const auto& c : *existing) there.push_back(key(c));
+  const std::vector<bool> addable = arc::Addable(in, there);
+  std::vector<password_manager::StoredCredential> fresh;
+  for (size_t i = 0; i < logins.size(); ++i) {
+    if (addable.at(i)) fresh.push_back(std::move(logins.at(i)));
+  }
+  passwords_result_.Set("passwordsExisting", static_cast<int>(logins.size() - fresh.size()));
+  if (fresh.empty()) return PasswordsDone(pending_status_, 0, pending_error_);
+  // Only what the store did not hold, so no row is replaced. The store runs the completion after a failed write too
+  // (its error then says so), or drops it unrun as its backend shuts down: each answers once.
+  const int count = static_cast<int>(fresh.size());
+  auto failed = [this] {
+    return base::BindOnce(&ZanArcImport::PasswordsDone, weak_factory_.GetWeakPtr(), std::string("error"), 0,
+                          std::string("passwords_unavailable"));
+  };
+  base::ScopedClosureRunner dropped(base::BindPostTaskToCurrentDefault(failed()));
+  target->AddLogins(
+      std::move(fresh),
+      base::BindOnce(
+          [](base::ScopedClosureRunner dropped, scoped_refptr<password_manager::PasswordStoreInterface> store,
+             base::OnceClosure done, base::OnceClosure failed) {
+            dropped.ReplaceClosure({});
+            std::move(store->GetError() == password_manager::ActionableError::kNoError ? done : failed).Run();
+          },
+          std::move(dropped), target,
+          base::BindOnce(&ZanArcImport::PasswordsDone, weak_factory_.GetWeakPtr(), pending_status_, count,
+                         pending_error_),
+          failed()));
+}
+
+void ZanArcImport::PasswordsDone(std::string status, int count, std::string error) {
+  SetProgress("passwords", status.c_str(), count, error);
+  FinishRun();
+}
+
+}  // namespace zan

@@ -2,8 +2,10 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <optional>
 #include <set>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -27,6 +29,7 @@
 #include "chrome/browser/shell_integration.h"
 #include "chrome/browser/ui/zan/zan_arc_import.h"
 #include "chrome/browser/ui/zan/zan_arc_import_extra_policy.h"
+#include "chrome/browser/ui/zan/zan_arc_import_passwords.h"
 #include "chrome/browser/ui/zan/zan_shared_store.h"
 #include "components/history/core/browser/history_backend.h"
 #include "components/history/core/browser/history_service.h"
@@ -83,16 +86,21 @@ base::Time TimeOf(int64_t us) {
   return base::Time::FromDeltaSinceWindowsEpoch(base::Microseconds(us));
 }
 
-arc::QueryResult RunQuery(const base::FilePath& path, base::cstring_view query, int64_t since, RowFn row, bool copy) {
+arc::QueryResult RunQuery(const base::FilePath& path,
+                          sql::Database::Tag tag,
+                          base::cstring_view query,
+                          std::optional<int64_t> since,
+                          RowFn row,
+                          bool copy) {
   auto code = base::MakeRefCounted<base::RefCountedData<int>>(0);
   sql::Database db(sql::DatabaseOptions().set_read_only(!copy).set_exclusive_locking(false).set_mmap_enabled(false),
-                   "History");
+                   tag);
   db.set_error_callback(base::BindRepeating(
       [](scoped_refptr<base::RefCountedData<int>> last, int error, sql::Statement*) { last->data = error; }, code));
   if (!db.Open(path)) return {false, 0, code->data};
   sql::Statement s(db.GetUniqueStatement(query));
   if (!s.is_valid()) return {false, 0, code->data};
-  s.BindInt64(0, since);
+  if (since) s.BindInt64(0, *since);
   size_t rows = 0;
   while (s.Step()) {
     ++rows;
@@ -102,7 +110,7 @@ arc::QueryResult RunQuery(const base::FilePath& path, base::cstring_view query, 
 }
 
 // Reject an incomplete or changing file set. Only the temporary copy may recover a hot journal.
-bool CopyHistory(const base::FilePath& file, const base::FilePath& copy) {
+bool CopyDatabase(const base::FilePath& file, const base::FilePath& copy) {
   using Snapshot = std::map<base::FilePath::StringType, std::pair<int64_t, base::Time>>;
   auto inspect = [&]() -> std::optional<Snapshot> {
     Snapshot files;
@@ -122,25 +130,15 @@ bool CopyHistory(const base::FilePath& file, const base::FilePath& copy) {
     const base::FilePath target(copy.value() + suffix);
     if (!base::CopyFile(base::FilePath(file.value() + suffix), target) || base::GetFileSize(target) != stamp.first)
       return false;
+#if BUILDFLAG(IS_POSIX)
+    if (!base::SetPosixFilePermissions(target, 0600)) return false;  // (in a 0700 folder already)
+#endif
   }
   return before == inspect();
 }
 
 bool Query(const base::FilePath& file, base::cstring_view query, int64_t since, RowFn row) {
-  if (base::IsLink(file) || !base::PathExists(file)) return false;
-  base::ScopedTempDir dir;
-  base::FilePath copy;
-  return arc::ReadWithFallback([&](bool retry) { return RunQuery(retry ? copy : file, query, since, row, retry); },
-                               [&] {
-                                 if (!dir.CreateUniqueTempDir()) return false;
-                                 copy = dir.GetPath().Append(FILE_PATH_LITERAL("db"));
-                                 return CopyHistory(file, copy);
-                               });
-}
-
-std::vector<std::string> Profiles(const base::FilePath& user_data) {
-  const std::optional<arc::Json> state = ReadArcJson(user_data.Append(FILE_PATH_LITERAL("Local State")));
-  return arc::ProfileDirs(state ? &*state : nullptr);
+  return QueryArc(file, "History", query, since, row);
 }
 
 // The extensions of one Arc profile, a `__MSG_` name read from the extension's own manifest and default locale.
@@ -171,7 +169,7 @@ std::unique_ptr<ZanArcImport::Read> ReadHistory(base::FilePath root) {
   const base::FilePath user_data = root.Append(FILE_PATH_LITERAL("User Data"));
   const int64_t now = NowUs();
   std::vector<arc::Visit> visits;
-  for (const std::string& dir : Profiles(user_data)) {
+  for (const std::string& dir : ArcProfiles(user_data)) {
     size_t kept = 0, seen = 0;
     const bool ok =
         Query(user_data.AppendASCII(dir).Append(FILE_PATH_LITERAL("History")), kHistorySql,
@@ -234,9 +232,37 @@ void WriteHistory(std::unique_ptr<ZanArcImport::Read> read,
 
 }  // namespace
 
+bool QueryArc(const base::FilePath& file,
+              sql::Database::Tag tag,
+              base::cstring_view query,
+              std::optional<int64_t> since,
+              RowFn row) {
+  // Nothing reached through a link: the file, its journals, its profile folder or User Data.
+  for (const base::FilePath& path : {file, base::FilePath(file.value() + FILE_PATH_LITERAL("-journal")),
+                                     base::FilePath(file.value() + FILE_PATH_LITERAL("-wal")), file.DirName(),
+                                     file.DirName().DirName()}) {
+    if (base::IsLink(path)) return false;
+  }
+  if (!base::PathExists(file)) return false;
+  base::ScopedTempDir dir;  // (deleted with the copy as this returns)
+  base::FilePath copy;
+  return arc::ReadWithFallback(
+      [&](bool retry) { return RunQuery(retry ? copy : file, tag, query, since, row, retry); },
+      [&] {
+        if (!dir.CreateUniqueTempDir()) return false;
+        copy = dir.GetPath().Append(FILE_PATH_LITERAL("db"));
+        return CopyDatabase(file, copy);
+      });
+}
+
+std::vector<std::string> ArcProfiles(const base::FilePath& user_data) {
+  const std::optional<arc::Json> state = ReadArcJson(user_data.Append(FILE_PATH_LITERAL("Local State")));
+  return arc::ProfileDirs(state ? &*state : nullptr);
+}
+
 base::DictValue ReadArcExtras(const base::FilePath& root) {
   const base::FilePath user_data = root.Append(FILE_PATH_LITERAL("User Data"));
-  const std::vector<std::string> profiles = Profiles(user_data);
+  const std::vector<std::string> profiles = ArcProfiles(user_data);
   int64_t history = 0;
   bool complete = true;
   std::vector<arc::Extension> found;
@@ -258,8 +284,9 @@ base::DictValue ReadArcExtras(const base::FilePath& root) {
   // This preview counts source rows before URL normalization and destination filtering.
   result.Set("historyEstimated", true);
   result.Set("history", static_cast<int>(std::min<int64_t>(history, arc::kMaxHistory)));
-  result.Set("passwords", 0);
-  result.Set("passwordsAvailable", false);
+  const int passwords = CountArcPasswords(user_data, profiles);  // (no key is asked for)
+  result.Set("passwords", passwords);
+  result.Set("passwordsAvailable", passwords > 0 && std::string_view(kPlatform) != "other");
   result.Set("extensions", std::move(extensions));
   result.Set("platform", kPlatform);
   result.Set("isDefaultBrowser", shell_integration::GetDefaultBrowser() == shell_integration::IS_DEFAULT);
@@ -297,7 +324,13 @@ void ZanArcImport::Begin(const arc::Kinds& kinds, bool history, bool passwords) 
                                              {"archive", kinds.archive},     {"settings", kinds.settings}};
   for (const auto& [category, wanted] : on) SetProgress(category, wanted ? "running" : "skipped");
   if (!history) SetProgress("history", "skipped");
-  SetProgress("passwords", passwords ? "error" : "skipped", 0, passwords ? "passwords_unavailable" : "");
+  passwords_ = passwords;
+  pending_profile_obs_.Reset();
+  pending_store_.reset();
+  pending_logins_.clear();
+  passwords_result_ =
+      base::DictValue().Set("passwordsDenied", false).Set("passwordsSkipped", 0).Set("passwordsSkippedAppBound", 0);
+  if (!passwords) SetProgress("passwords", "skipped");  // (else shown when it starts, after history)
 }
 
 void ZanArcImport::AfterCore(ReplyCallback reply, bool ok, const base::Value& result) {
@@ -316,7 +349,8 @@ void ZanArcImport::AfterCore(ReplyCallback reply, bool ok, const base::Value& re
     SetProgress(category, bad ? "error" : "done", run_result_.FindInt(key).value_or(0),
                 bad ? (detail ? *detail : error) : "");
   }
-  if (!history_) return FinishRun();
+  core_error_ = result.is_dict() ? std::string() : error;  // (then nothing more is read)
+  if (!history_) return Passwords();
   if (!result.is_dict()) return Stored(0, error);
   if (!run_profile_ || run_profile_->ShutdownStarted()) return Stored(0, "profile_not_ready");
   SetProgress("history", "running");
@@ -344,7 +378,7 @@ void ZanArcImport::Store(std::unique_ptr<Read> read) {
 
 void ZanArcImport::Stored(int count, std::string error) {
   SetProgress("history", error.empty() ? "done" : "error", count, error);
-  FinishRun();
+  Passwords();
 }
 
 void ZanArcImport::FinishRun() {
@@ -355,13 +389,13 @@ void ZanArcImport::FinishRun() {
     const int count = entry.FindInt("count").value_or(0);
     result.Set(key, count);
     outcome.Record(*entry.FindString("status"), count);
-    if (const auto* error = entry.FindString("error")) {
+    // ("denied" keeps its error code in `categories` only: the person said no, nothing failed)
+    if (const auto* error = entry.FindString("error"); error && *entry.FindString("status") == "error") {
       result.EnsureList("failed")->Append(category);
       if (!result.contains("error")) result.Set("error", *error);
     }
   }
-  result.Set("passwordsDenied", false);
-  result.Set("passwordsSkipped", 0);
+  result.Merge(passwords_result_.Clone());
   result.Set("categories", Categories());
   result.Set("partial", outcome.Partial());
   result.Set("ok", !outcome.failed);
