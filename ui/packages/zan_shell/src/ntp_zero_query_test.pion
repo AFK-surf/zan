@@ -2,6 +2,7 @@
 // sites (`omniboxQuery("")`), or starter commands on a new Profile, never selected until the person moves onto one.
 
 import "lg"
+import "signals"
 import "ui"
 import "view"
 
@@ -259,5 +260,335 @@ test "Blank page typed query: an open tab on a bare host is not listed again by 
     debug_assert(t.all(view::Role::Button, label="Docs Home").length() == 1, "open bare-host tab and Chromium's slash match are one row")
     debug_assert(t.query(view::Role::Button, label="Docs Guide") is Some(_), "other matches still listed")
     t.dispose()
+  })
+}
+
+test "Blank page hides floating command card on overlay_open false->true->false (light, dark, private) with IME/focus cleanup and zero geometry drift" {
+  with_zan_test_globals(fn() {
+    for mode in [0, 1, 2] {
+      let dark = mode == 1
+      let otr = mode == 2
+      let calls : Array[String] = []
+      let store = SidebarStore::new(19210 + mode, fn(m, p) { calls.push(m + ":" + p) }, fn(_, _, _, _) { () })
+      let t = ui::Tester::tree(fn(root : view::View) -> Unit { build_ntp_view(root, store) }, w=1024.0, h=784.0, theme=lg::ui_theme)
+      let make_snap = fn(ov_json : String, omni_json : String) -> String {
+        let base = ntp_zq_snap(dark, "", "", ov_json + omni_json)
+        if otr {
+          base.replace("\"activeProfileId\":\"Default\"", "\"activeProfileId\":\"OTR\",\"isOffTheRecord\":true")
+        } else {
+          base
+        }
+      }
+      store.apply_snapshot(parse_snapshot_json(make_snap("", "")))
+      t.draw()
+      let req = ntp_zq_last_zero_req(calls)
+      if !otr {
+        store.apply_snapshot(parse_snapshot_json(make_snap("", ntp_zq_sites(req))))
+        t.draw()
+      }
+      let before_rect = t.get(view::Role::Region, label="Command Bar").rect
+      t.click(view::Role::TextField, label="Search or Enter URL")
+      t.compose("に")
+      t.draw()
+
+      // 1. Opening any overlay (newTab / settings / spaceTheme) hides the floating NTP card & releases focus/IME,
+      //    while keeping the full-window background canvas mounted.
+      for intent in ["newTab", "settings", "spaceTheme"] {
+        let ov_open = ",\"overlay\":{\"open\":true,\"seq\":1,\"intent\":\"" + intent + "\",\"scope\":\"all\",\"initialQuery\":\"\"}"
+        store.apply_snapshot(parse_snapshot_json(make_snap(ov_open, "")))
+        t.draw()
+        debug_assert(t.query(view::Role::Region, label="Command Bar") is None, "mode=\{mode} intent=\{intent}: NTP card must hide while overlay is open")
+        debug_assert(t.query(view::Role::TextField, label="Search or Enter URL") is None, "mode=\{mode} intent=\{intent}: NTP field must unmount while overlay is open")
+        debug_assert(t.query(view::Role::Region, label="New Tab") is Some(_), "mode=\{mode} intent=\{intent}: NTP background canvas must remain mounted")
+        debug_assert(t.drags_window_at(512.0, 260.0), "mode=\{mode} intent=\{intent}: background stays draggable")
+        debug_assert(t.contrast_faults().length() == 0, "mode=\{mode} intent=\{intent}: hidden card contrast=0")
+      }
+
+      // 2. Closing the overlay while still on blank NTP restores the card at exact geometry and restores focus cleanly.
+      store.apply_snapshot(parse_snapshot_json(make_snap(",\"overlay\":{\"open\":false,\"seq\":1,\"intent\":\"newTab\",\"scope\":\"all\",\"initialQuery\":\"\"}", "")))
+      t.draw()
+      let after_rect = t.get(view::Role::Region, label="Command Bar").rect
+      debug_assert(
+        (after_rect.0 - before_rect.0).abs() < 0.5 &&
+        (after_rect.1 - before_rect.1).abs() < 0.5 &&
+        (after_rect.2 - before_rect.2).abs() < 0.5 &&
+        (after_rect.3 - before_rect.3).abs() < 0.5,
+        "mode=\{mode}: restored NTP card geometry must match before (before=(\{before_rect.0},\{before_rect.1},\{before_rect.2},\{before_rect.3}), after=(\{after_rect.0},\{after_rect.1},\{after_rect.2},\{after_rect.3}))",
+      )
+      debug_assert(t.query(view::Role::TextField, label="Search or Enter URL") is Some(_), "mode=\{mode}: NTP field restored")
+      // Typing immediately after overlay close works with zero leftover IME composition.
+      t.type_text("ok")
+      t.draw()
+      debug_assert(t.get(view::Role::TextField, label="Search or Enter URL").value == "ok", "mode=\{mode}: restored focus accepts clean text")
+      debug_assert(t.contrast_faults().length() == 0, "mode=\{mode}: restored NTP contrast=0")
+      debug_assert(t.fanout_faults().length() == 0, "mode=\{mode}: restored NTP fanout=0")
+      t.dispose()
+    }
+  })
+}
+
+test "Cross-surface overlay in same window hides empty NTP card (without host overlay field in NTP snapshot), isolates other windows, and recovers on detach" {
+  with_zan_test_globals(fn() {
+    let ntp_calls : Array[String] = []
+    let ov_calls : Array[String] = []
+    let ntp_store = SidebarStore::new(19220, fn(m, p) { ntp_calls.push(m + ":" + p) }, fn(_, _, _, _) { () })
+    let ov_store = SidebarStore::new(19221, fn(m, p) { ov_calls.push(m + ":" + p) }, fn(_, _, _, _) { () })
+    let other_store = SidebarStore::new(19222, fn(_, _) { () }, fn(_, _, _, _) { () })
+    let mount_ov = signals::signal(true)
+
+    let t = ui::Tester::tree(fn(root : view::View) -> Unit {
+      let _ = root.box(fn(ntp_host : view::View) -> Unit {
+        let _ = ntp_host.over(true, edges=(Some(0.0), Some(0.0), Some(0.0), Some(0.0)))
+        build_ntp_view(ntp_host, ntp_store)
+      })
+      root.show(fn() { mount_ov.get() }, at_once=true, fn(ov_host : view::View) -> Unit {
+        let _ = ov_host.over(true, edges=(Some(0.0), Some(0.0), Some(0.0), Some(0.0)))
+        build_overlay_view(ov_host, ov_store)
+      })
+    }, w=1280.0, h=800.0, theme=lg::ui_theme)
+
+    // Real Chromium pushes base snapshot WITHOUT `"overlay"` to NTP surfaces.
+    ntp_store.apply_snapshot(parse_snapshot_json(ntp_zq_snap(false, "", "", "")))
+    other_store.apply_snapshot(parse_snapshot_json(ntp_zq_snap(false, "", "", "").replace("\"w-zq\"", "\"w-other\"")))
+    t.draw()
+    debug_assert(t.all(view::Role::Region, label="Command Bar").length() == 1, "initially exactly 1 Command Bar (NTP)")
+    debug_assert(!zan_window_has_open_overlay(ntp_store) && !zan_window_has_open_overlay(other_store), "no window overlay open initially")
+
+    // Overlay surface opens in `"w-zq"`: same-window NTP card hides immediately (still only 1 Command Bar: overlay's!);
+    // other window `"w-other"` stays unaffected!
+    ov_store.apply_snapshot(parse_snapshot_json(
+      ntp_zq_snap(false, "", "", ",\"overlay\":{\"open\":true,\"seq\":1,\"intent\":\"newTab\",\"scope\":\"all\",\"initialQuery\":\"\"}"),
+    ))
+    t.draw()
+    debug_assert(!ntp_store.overlay_open.untracked(), "NTP store itself still has overlay_open=false (matching real C++ BuildSnapshot)")
+    debug_assert(zan_window_has_open_overlay(ntp_store), "same-window NTP sees open overlay")
+    debug_assert(!zan_window_has_open_overlay(other_store), "other-window NTP must NOT see `" + "w-zq` overlay")
+    debug_assert(t.all(view::Role::TextField, label="Search or Enter URL").length() == 0, "NTP search field unmounted while overlay is open (zero double search box)")
+    debug_assert(t.query(view::Role::Region, label="New Tab") is Some(_), "same-window NTP background stays mounted")
+
+    // Overlay closes via overlay-only delta (matching ZanOverlayWidget::HideInternal): NTP card returns!
+    ov_store.apply_overlay_only(OverlayState::{ open: false, seq: 1, intent: "", ov_scope: "all", initial_query: "", anchor: PopupRect::empty() })
+    t.draw()
+    debug_assert(!zan_window_has_open_overlay(ntp_store), "overlay close clears window overlay state")
+    debug_assert(t.all(view::Role::TextField, label="Search or Enter URL").length() == 1, "same-window NTP search field returns when overlay closes")
+
+    // Overlay opens Settings and is detached/unmounted without a close delta: root.owns cleanup restores NTP card!
+    ov_store.apply_overlay_only(OverlayState::{ open: true, seq: 2, intent: "settings", ov_scope: "all", initial_query: "", anchor: PopupRect::empty() })
+    t.draw()
+    debug_assert(t.query(view::Role::Region, label="Command Bar") is None, "NTP card hidden for Settings overlay")
+    mount_ov.set(false)
+    t.draw()
+    debug_assert(!zan_window_has_open_overlay(ntp_store), "unmounting overlay surface clears open-overlay state")
+    debug_assert(t.query(view::Role::Region, label="Command Bar") is Some(_), "NTP card restored after overlay surface teardown")
+
+    t.dispose()
+  })
+}
+
+test "Cold-start zero-query: snapshot-before-build, monotonic seq across overlay+NTP, recovery after overlay StopOmniboxSession & host reject, and profile hydration" {
+  with_zan_test_globals(fn() {
+    // 1. Real Chromium SyncMount order: apply_snapshot runs BEFORE build_ntp_view!
+    let calls1 : Array[String] = []
+    let ov_calls : Array[String] = []
+    let store1 = SidebarStore::new(19230, fn(m, p) { calls1.push(m + ":" + p) }, fn(_, _, _, _) { () })
+    let ov_store = SidebarStore::new(19231, fn(m, p) { ov_calls.push(m + ":" + p) }, fn(_, _, _, _) { () })
+    store1.apply_snapshot(parse_snapshot_json(ntp_zq_snap(false, "", "", "")))
+    let t1 = ui::Tester::tree(fn(root : view::View) -> Unit {
+      let _ = root.box(fn(ntp_host : view::View) -> Unit {
+        let _ = ntp_host.over(true, edges=(Some(0.0), Some(0.0), Some(0.0), Some(0.0)))
+        build_ntp_view(ntp_host, store1)
+      })
+      let _ = root.box(fn(ov_host : view::View) -> Unit {
+        let _ = ov_host.over(true, edges=(Some(0.0), Some(0.0), Some(0.0), Some(0.0)))
+        build_overlay_view(ov_host, ov_store)
+      })
+    }, w=1280.0, h=800.0, theme=lg::ui_theme)
+    t1.draw()
+    let seq1 = ntp_zq_last_zero_req(calls1)
+    debug_assert(seq1 > 0, "snapshot-before-build cold start must dispatch omniboxQuery(\"\"): " + calls1.join(","))
+
+    // 2. Overlay opens & closes before cold-start TopSites returned (C++ StopOmniboxSession cancels seq1):
+    //    overlay's seq strictly exceeds seq1 (no C++ seq < cached_omnibox_seq_ collision), and when overlay
+    //    closes NTP automatically re-requests zero-query with seq2 > ov_seq and renders all Most Visited sites!
+    ov_store.apply_snapshot(parse_snapshot_json(
+      ntp_zq_snap(false, "", "", ",\"overlay\":{\"open\":true,\"seq\":1,\"intent\":\"newTab\",\"scope\":\"all\",\"initialQuery\":\"\"}"),
+    ))
+    t1.draw()
+    let ov_seq = ntp_zq_last_zero_req(ov_calls)
+    debug_assert(ov_seq > seq1, "overlay omnibox seq (\{ov_seq}) must strictly exceed NTP seq (\{seq1}) to prevent C++ cached_omnibox_seq_ collision")
+    calls1.clear()
+    ov_store.apply_overlay_only(OverlayState::{ open: false, seq: 1, intent: "", ov_scope: "all", initial_query: "", anchor: PopupRect::empty() })
+    t1.draw()
+    let seq2 = ntp_zq_last_zero_req(calls1)
+    debug_assert(seq2 > ov_seq, "NTP must re-request zero-query after overlay closes while zero_ready=false (seq2=\{seq2}, ov_seq=\{ov_seq}): " + calls1.join(","))
+    store1.apply_snapshot(parse_snapshot_json(ntp_zq_snap(false, "", "", ntp_zq_sites(seq2))))
+    t1.draw()
+    debug_assert(t1.query(view::Role::Button, label="Hacker News") is Some(_) && t1.query(view::Role::Button, label="Linear") is Some(_), "recovered zero-query lists Most Visited sites")
+    t1.dispose()
+
+    // 3. Host rejects omniboxQuery (ok=false or payload="false"): NTP retries cleanly (bounded, never loops infinitely).
+    let calls3 : Array[String] = []
+    let store3 = SidebarStore::new(19232, fn(m, p) { calls3.push(m + ":" + p) }, fn(_, _, _, _) { () })
+    let t3 = ui::Tester::tree(fn(root : view::View) -> Unit { build_ntp_view(root, store3) }, w=1024.0, h=784.0, theme=lg::ui_theme)
+    store3.apply_snapshot(parse_snapshot_json(ntp_zq_snap(false, "", "", "")))
+    t3.draw()
+    let r1 = ntp_zq_last_zero_req(calls3)
+    debug_assert(r1 > 0, "initial request sent")
+    store3.track_invoke(901L, "omniboxQuery")
+    store3.handle_invoke_reply(901L, true, "false")
+    t3.draw()
+    let r2 = ntp_zq_last_zero_req(calls3)
+    debug_assert(r2 > r1, "rejected omniboxQuery must trigger a higher-seq retry (r1=\{r1}, r2=\{r2})")
+    store3.apply_snapshot(parse_snapshot_json(ntp_zq_snap(false, "", "", ntp_zq_sites(r2))))
+    t3.draw()
+    debug_assert(t3.query(view::Role::Button, label="Hacker News") is Some(_), "retried zero-query populates Most Visited")
+    t3.dispose()
+
+    // 4. Cold-start empty activeProfileId -> "Default" hydration re-requests instead of stranding zero_ready=false.
+    let calls4 : Array[String] = []
+    let store4 = SidebarStore::new(19233, fn(m, p) { calls4.push(m + ":" + p) }, fn(_, _, _, _) { () })
+    let t4 = ui::Tester::tree(fn(root : view::View) -> Unit { build_ntp_view(root, store4) }, w=1024.0, h=784.0, theme=lg::ui_theme)
+    store4.apply_snapshot(parse_snapshot_json(ntp_zq_snap(false, "", "", "").replace("\"activeProfileId\":\"Default\"", "\"activeProfileId\":\"\"")))
+    t4.draw()
+    let h1 = ntp_zq_last_zero_req(calls4)
+    calls4.clear()
+    store4.apply_snapshot(parse_snapshot_json(ntp_zq_snap(false, "", "", "")))
+    t4.draw()
+    let h2 = ntp_zq_last_zero_req(calls4)
+    debug_assert(h2 > h1, "hydrating activeProfileId \"\" -> \"Default\" must re-request zero-query (h1=\{h1}, h2=\{h2})")
+    t4.dispose()
+  })
+}
+
+test "Blank page R2 hardening: same-batch profile hydration + overlay close, host seq floor on remount, retry cap, zero-sentinel window isolation, and popup stop recovery" {
+  with_zan_test_globals(fn() {
+    // 1. [P1-2] Profile hydration ("" -> "Default") and overlay close in the SAME batch must leave
+    //    omnibox_active=true on the newly issued zero-query so the host's Most Visited reply is accepted.
+    let calls1 : Array[String] = []
+    let n1 = SidebarStore::new(19241, fn(m, p) { calls1.push(m + ":" + p) }, fn(_, _, _, _) { () })
+    let o1 = SidebarStore::new(19242, fn(_, _) { () }, fn(_, _, _, _) { () })
+    let t1 = ui::Tester::tree(fn(root : view::View) -> Unit {
+      let _ = root.box(fn(host : view::View) -> Unit {
+        let _ = host.over(true, edges=(Some(0.0), Some(0.0), Some(0.0), Some(0.0)))
+        build_ntp_view(host, n1)
+      })
+      let _ = root.box(fn(host : view::View) -> Unit {
+        let _ = host.over(true, edges=(Some(0.0), Some(0.0), Some(0.0), Some(0.0)))
+        build_overlay_view(host, o1)
+      })
+    }, w=1280.0, h=800.0, theme=lg::ui_theme)
+    n1.apply_snapshot(parse_snapshot_json(ntp_zq_snap(false, "", "", "").replace("\"activeProfileId\":\"Default\"", "\"activeProfileId\":\"\"")))
+    o1.apply_snapshot(parse_snapshot_json(ntp_zq_snap(false, "", "", ",\"overlay\":{\"open\":true,\"seq\":1,\"intent\":\"settings\"}")))
+    t1.draw()
+    debug_assert(zan_window_has_open_overlay(n1), "overlay hides NTP initially")
+    calls1.clear()
+    signals::batch(fn() {
+      o1.apply_overlay_only(OverlayState::{ open: false, seq: 1, intent: "", ov_scope: "all", initial_query: "", anchor: PopupRect::empty() })
+      n1.apply_snapshot(parse_snapshot_json(ntp_zq_snap(false, "", "", ",\"ntpFocusSeq\":9")))
+    })
+    t1.draw()
+    let seq1 = ntp_zq_last_zero_req(calls1)
+    debug_assert(seq1 > 0 && n1.omnibox_active.v, "same-batch hydration+close must keep omnibox_active=true for seq=\{seq1}")
+    n1.apply_snapshot(parse_snapshot_json(ntp_zq_snap(false, "", "", ntp_zq_sites(seq1) + ",\"ntpFocusSeq\":9")))
+    t1.draw()
+    debug_assert(t1.query(view::Role::Button, label="Hacker News") is Some(_), "Most Visited sites render after same-batch hydration+overlay close")
+    t1.dispose()
+
+    // 2. [P1-1] Remounting NTP when the host's first snapshot already carries live omnibox.seq=10:
+    //    first allocated request must floor above 10 (>= 11) so the host never rejects seq 1/2/3.
+    let calls2 : Array[String] = []
+    let live2 : Array[SidebarStore] = []
+    let n2 = SidebarStore::new(19243, fn(m, p) {
+      if m == "omniboxQuery" {
+        calls2.push(m + ":" + p)
+        if ntp_zq_last_zero_req(calls2) < 10 && calls2.length() < 8 {
+          live2[0].track_invoke(901L, m)
+          live2[0].handle_invoke_reply(901L, true, "false")
+        }
+      }
+    }, fn(_, _, _, _) { () })
+    live2.push(n2)
+    n2.apply_snapshot(parse_snapshot_json(ntp_zq_snap(false, "", "", ntp_zq_sites(10))))
+    let t2 = ui::Tester::tree(fn(root : view::View) -> Unit { build_ntp_view(root, n2) }, w=1280.0, h=800.0, theme=lg::ui_theme)
+    t2.draw()
+    debug_assert(ntp_zq_last_zero_req(calls2) > 10 && calls2.length() == 1, "remount with live host seq=10 must jump straight past 10 on first request: " + calls2.join(","))
+    t2.dispose()
+    live2.clear()
+
+    // 3. Retry cap (max 2 retries = 3 total queries) + early focus_seq + zero-leak refcount teardown.
+    let calls3 : Array[String] = []
+    let n3 = SidebarStore::new(19244, fn(m, p) { if m == "omniboxQuery" { calls3.push(m + ":" + p) } }, fn(_, _, _, _) { () })
+    let t3 = ui::Tester::tree(fn(root : view::View) -> Unit { build_ntp_view(root, n3) }, w=1280.0, h=800.0, theme=lg::ui_theme)
+    n3.apply_snapshot(parse_snapshot_json(ntp_zq_snap(false, "", "", ",\"ntpFocusSeq\":4")))
+    t3.draw()
+    for i in [1, 2, 3, 4] {
+      n3.track_invoke(901L, "omniboxQuery")
+      n3.handle_invoke_reply(901L, i == 1, "false")
+      t3.draw()
+      n3.apply_snapshot(parse_snapshot_json(ntp_zq_snap(false, "", "", ",\"ntpFocusSeq\":\{i + 4}")))
+      t3.draw()
+    }
+    debug_assert(calls3.length() == 3, "retry cap holds at 1 initial + 2 retries: " + calls3.join(","))
+    t3.dispose()
+    debug_assert(!zan_omnibox_refs_by_window.contains("w-zq") && !zan_omnibox_seq_by_window.contains("w-zq"), "disposed window leaks zero seq/ref entries")
+
+    // 4. [P2-2] Unassigned sentinel window ID `"0"` (as well as `""`) must never correlate across windows.
+    let n4 = SidebarStore::new(19245, fn(_, _) { () }, fn(_, _, _, _) { () })
+    n4.apply_snapshot(parse_snapshot_json(ntp_zq_snap(false, "", "", "").replace("\"w-zq\"", "\"0\"")))
+    zan_set_surface_overlay_open(19246, "0", true)
+    debug_assert(!zan_window_has_open_overlay(n4), "sentinel window ID \"0\" must never cross-hide another window")
+
+    // 5. Delayed window ID hydration + two live surfaces disposing cleanly.
+    let n5 = SidebarStore::new(19247, fn(_, _) { () }, fn(_, _, _, _) { () })
+    let o5 = SidebarStore::new(19248, fn(_, _) { () }, fn(_, _, _, _) { () })
+    let t5 = ui::Tester::tree(fn(root : view::View) -> Unit {
+      let _ = root.box(fn(host : view::View) -> Unit { build_ntp_view(host, n5) })
+      let _ = root.box(fn(host : view::View) -> Unit { build_overlay_view(host, o5) })
+    }, w=1280.0, h=800.0, theme=lg::ui_theme)
+    o5.apply_overlay_only(OverlayState::{ open: true, seq: 1, intent: "settings", ov_scope: "all", initial_query: "", anchor: PopupRect::empty() })
+    t5.draw()
+    debug_assert(!zan_window_has_open_overlay(n5), "unassigned overlay does not hide unassigned NTP")
+    n5.apply_snapshot(parse_snapshot_json(ntp_zq_snap(false, "", "", "")))
+    o5.apply_snapshot(parse_snapshot_json(ntp_zq_snap(false, "", "", ",\"overlay\":{\"open\":true,\"seq\":1,\"intent\":\"settings\"}")))
+    t5.draw()
+    debug_assert(zan_window_has_open_overlay(n5) && zan_omnibox_refs_by_window.get("w-zq") == Some(2), "two live surfaces tracked on w-zq")
+    t5.dispose()
+    debug_assert(!zan_window_has_open_overlay(n5) && !zan_omnibox_refs_by_window.contains("w-zq") && !zan_omnibox_seq_by_window.contains("w-zq"), "two-surface dispose leaves zero leaked entries")
+
+    // 6. [P2-1] Same-window context-menu popup must NOT hide NTP card, yet closing it recovers a pending zero-query
+    //    interrupted by C++ ZanOverlayWidget::HideInternal()->StopOmniboxSession().
+    let calls6 : Array[String] = []
+    let n6 = SidebarStore::new(19249, fn(m, p) { calls6.push(m + ":" + p) }, fn(_, _, _, _) { () })
+    let o6 = SidebarStore::new(19250, fn(_, _) { () }, fn(_, _, _, _) { () })
+    let t6 = ui::Tester::tree(fn(root : view::View) -> Unit {
+      let _ = root.box(fn(host : view::View) -> Unit {
+        let _ = host.over(true, edges=(Some(0.0), Some(0.0), Some(0.0), Some(0.0)))
+        build_ntp_view(host, n6)
+      })
+      let _ = root.box(fn(host : view::View) -> Unit { build_overlay_view(host, o6) })
+    }, w=1280.0, h=800.0, theme=lg::ui_theme)
+    let snap6 = ntp_zq_snap(false, "", "", "").replace("\"w-zq\"", "\"A\"")
+    n6.apply_snapshot(parse_snapshot_json(snap6))
+    t6.draw()
+    let req6 = ntp_zq_last_zero_req(calls6)
+    debug_assert(req6 > 0, "initial zero-query sent on window A")
+    calls6.clear()
+    let r = PopupRect::{ x: 0, y: 0, w: 212, h: 430 }
+    let open_p = popup_open_json("x", "x", "tab", "1", false, r, r)
+    let packet = open_p.slice(0, open_p.length() - 1) + ",\"windowId\":\"A\",\"generation\":8,\"workAreaLocalDip\":{\"x\":0,\"y\":0,\"w\":920,\"h\":720}}"
+    let ov_popup = ",\"overlay\":{\"intent\":\"popup\",\"open\":true,\"seq\":8,\"popup\":" + packet + "}"
+    o6.apply_snapshot(parse_snapshot_json(popup_fixture("A", false, ov_popup)))
+    t6.draw()
+    debug_assert(o6.popup.surface.untracked() is Some(_) && !zan_window_has_open_overlay(n6), "context-menu popup must NOT hide NTP card")
+    debug_assert(t6.query(view::Role::Region, label="Command Bar") is Some(_), "NTP card stays visible while popup is open")
+    o6.apply_overlay_only(OverlayState::{ open: false, seq: 8, intent: "", ov_scope: "all", initial_query: "", anchor: PopupRect::empty() })
+    n6.apply_snapshot(parse_snapshot_json(snap6))
+    t6.draw()
+    let rec6 = ntp_zq_last_zero_req(calls6)
+    debug_assert(rec6 > req6, "closing popup must recover pending zero-query with higher seq (req6=\{req6}, rec6=\{rec6}): " + calls6.join(","))
+    n6.apply_snapshot(parse_snapshot_json(ntp_zq_snap(false, "", "", ntp_zq_sites(rec6)).replace("\"w-zq\"", "\"A\"")))
+    t6.draw()
+    debug_assert(t6.query(view::Role::Button, label="Hacker News") is Some(_), "recovered zero-query after popup close populates Most Visited")
+    t6.dispose()
   })
 }

@@ -356,12 +356,30 @@ pub fn build_ntp_view(root : view::View, store : SidebarStore) -> Unit {
   let last_reset_epoch : signals::Ref[Int] = ui::ref_new(store.ntp_reset_epoch.untracked())
   let last_focus_seq : signals::Ref[Int] = ui::ref_new(store.ntp_focus_seq.untracked())
   let did_initial_focus : signals::Ref[Bool] = ui::ref_new(false)
+  let last_overlay_hidden : signals::Ref[Bool] = ui::ref_new(false)
+  let last_zero_profile : signals::Ref[(String, Bool)] = ui::ref_new((
+    store.active_profile_id.untracked(),
+    store.is_off_the_record.untracked(),
+  ))
+  let last_reject_epoch : signals::Ref[Int] = ui::ref_new(store.omnibox_reject_epoch.untracked())
+  let last_popup_stop : signals::Ref[Int] = ui::ref_new(0)
+  let zero_reject_retries : signals::Ref[Int] = ui::ref_new(0)
   // The zero-query list's sites (Chromium's Most Visited for this Profile), kept apart from the store's live matches
   // so a query typed here or in Cmd+T's palette never empties it; `zero_req` is the request they answer.
   let zero_req : signals::Ref[Int] = ui::ref_new(0)
   let zero_sites : signals::Signal[Array[OmniMatchItem]] = signals::signal([])
   let zero_ready : signals::Signal[Bool] = signals::signal(false)
   let zero_rev : signals::Signal[Int] = signals::signal(0)
+
+  let overlay_hides_ntp = fn() -> Bool {
+    zan_window_has_open_overlay(store)
+  }
+
+  let popup_stop_for_window = fn() -> Int {
+    let wid = store.snapshot.get().window_id
+    let (pw, seq) = zan_window_popup_stop.get()
+    if zan_valid_window_id(wid) && pw == wid { seq } else { 0 }
+  }
 
   let is_ntp_active = fn() -> Bool {
     ntp_target_is_blank(
@@ -375,7 +393,7 @@ pub fn build_ntp_view(root : view::View, store : SidebarStore) -> Unit {
     let need_stop = had_query.v || store.omnibox_active.v
     had_query.v = false
     store.omnibox_active.v = false
-    store.omnibox_req_seq.v = store.omnibox_req_seq.v + 1
+    let _ = store.next_omnibox_req_seq()
     store.omnibox_result_seq.set(0)
     store.omnibox_result_query.set("")
     if store.omnibox_matches.untracked().length() > 0 {
@@ -397,8 +415,7 @@ pub fn build_ntp_view(root : view::View, store : SidebarStore) -> Unit {
     if zero_req.v > 0 && zero_req.v == store.omnibox_req_seq.v && store.omnibox_active.v {
       return
     }
-    let req = store.omnibox_req_seq.v + 1
-    store.omnibox_req_seq.v = req
+    let req = store.next_omnibox_req_seq()
     store.omnibox_active.v = true
     had_query.v = true
     zero_req.v = req
@@ -411,31 +428,31 @@ pub fn build_ntp_view(root : view::View, store : SidebarStore) -> Unit {
     sel_sig.set(-1)
     stop_ntp_omnibox()
     zero_req.v = 0
+    zero_reject_retries.v = 0
     zero_sites.set([])
     zero_ready.set(false)
     zero_rev.set(zero_rev.untracked() + 1)
   }
 
-  // Another Profile (or a private window's) has other sites: what was kept is dropped. The new request goes out with
-  // the session reset that change brings (`ntp_reset_epoch`, below), once, whichever of the two runs first: the
-  // request it names (`zero_req`) is left alone here.
-  root.reacts(
-    fn() { (store.active_profile_id.get(), store.is_off_the_record.get()) },
-    fn(_p : (String, Bool)) -> Unit {
-      signals::untracked(fn() -> Unit {
-        zero_sites.set([])
-        zero_ready.set(false)
-        zero_rev.set(zero_rev.untracked() + 1)
-      })
-    },
-    at_start=false,
-  )
+  let release_ntp_focus = fn() -> Unit {
+    if ntp_field.composing() {
+      let caret = ntp_field.caret()
+      ntp_field.set(ntp_field.text())
+      ntp_field.set_selection(caret, caret)
+    }
+    if ntp_field.focused() {
+      ntp_field.let_go()
+    }
+  }
+
   // A private window's canvas takes no live Space theme preview from another window's editor (as its sidebar).
   zan_follow_private(root, store)
+  zan_track_window_omnibox_surface(root, store)
 
-  // Clear draft, Undo/Redo stack, and active host omnibox query when Profile, active
-  // blank tab, or blank<->regular URL state changes (synchronous zero-frame OS IME
-  // discard already ran inside `SidebarStore::apply_snapshot` before push_snapshot returned).
+  // Reconcile NTP session lifecycle, Profile/OTR transitions, overlay visibility handoff, focus,
+  // and zero-query Most Visited requests in one unified reaction so cross-surface overlay opens
+  // hide the floating card cleanly without losing the background canvas, and closing the overlay
+  // restores focus and recovers any zero-query cancelled by the host's `StopOmniboxSession()`.
   root.reacts(
     fn() {
       (
@@ -444,46 +461,118 @@ pub fn build_ntp_view(root : view::View, store : SidebarStore) -> Unit {
         store.active_url.get(),
         store.active_is_placeholder.get(),
         store.ntp_focus_seq.get(),
+        store.active_profile_id.get(),
+        store.is_off_the_record.get(),
+        overlay_hides_ntp(),
+        store.omnibox_reject_epoch.get(),
+        popup_stop_for_window(),
       )
     },
-    fn(st : (Int, Int, String, Bool, Int)) -> Unit {
-      let (epoch, tid, url, is_ph, focus_seq) = st
+    fn(st : (Int, Int, String, Bool, Int, String, Bool, Bool, Int, Int)) -> Unit {
+      let (epoch, tid, url, is_ph, focus_seq, pid, otr, ov_hidden, rej_epoch, popup_stop) = st
       let cur_blank = ntp_target_is_blank(tid, url, is_placeholder=is_ph)
+      let prev_ov_hidden = last_overlay_hidden.v
+      let prev_profile = last_zero_profile.v
+      let prev_rej = last_reject_epoch.v
+      let popup_stopped = popup_stop > 0 && popup_stop != last_popup_stop.v
+      last_overlay_hidden.v = ov_hidden
+      last_zero_profile.v = (pid, otr)
+      last_reject_epoch.v = rej_epoch
+      if popup_stop > 0 {
+        last_popup_stop.v = popup_stop
+      }
       if epoch != last_reset_epoch.v {
         last_reset_epoch.v = epoch
         last_focus_seq.v = focus_seq
         signals::untracked(fn() -> Unit {
           reset_ntp_session()
-          if cur_blank {
+          if cur_blank && !ov_hidden {
             ntp_field.focus()
             did_initial_focus.v = true
             request_zero()
           } else {
-            ntp_field.let_go()
+            did_initial_focus.v = false
+            release_ntp_focus()
           }
         })
       } else if !cur_blank {
         last_focus_seq.v = focus_seq
         signals::untracked(fn() -> Unit {
-          if ntp_field.focused() {
-            ntp_field.let_go()
-          }
+          release_ntp_focus()
         })
-      } else if focus_seq != last_focus_seq.v {
+      } else if ov_hidden {
         last_focus_seq.v = focus_seq
-        did_initial_focus.v = true
         signals::untracked(fn() -> Unit {
-          ntp_field.focus()
-          let cur_txt = ntp_field.text()
-          if cur_txt != "" {
-            ntp_field.set_selection(0, utf16_code_unit_len(cur_txt))
+          if !prev_ov_hidden {
+            zan_discard_surface_ime(store.surface_id)
+          }
+          release_ntp_focus()
+          if prev_profile != (pid, otr) {
+            zero_req.v = 0
+            zero_reject_retries.v = 0
+            zero_sites.set([])
+            zero_ready.set(false)
+            zero_rev.set(zero_rev.untracked() + 1)
           }
         })
-      } else if !did_initial_focus.v {
-        did_initial_focus.v = true
+      } else {
         signals::untracked(fn() -> Unit {
-          ntp_field.focus()
-          if ntp_field.text().trim() == "" {
+          // Phase 1: apply ALL state invalidations & focus restoration BEFORE issuing any new request_zero(),
+          // so simultaneous transitions in one batch (e.g. profile hydration + overlay close) never clear
+          // `omnibox_active` on a request that was just dispatched.
+          let mut need_zero = false
+          if prev_profile != (pid, otr) {
+            zero_req.v = 0
+            zero_reject_retries.v = 0
+            zero_sites.set([])
+            zero_ready.set(false)
+            zero_rev.set(zero_rev.untracked() + 1)
+            need_zero = true
+          }
+          if prev_ov_hidden {
+            last_focus_seq.v = focus_seq
+            did_initial_focus.v = true
+            ntp_field.focus()
+            store.omnibox_active.v = false
+            if !zero_ready.untracked() || zero_sites.untracked().length() == 0 {
+              zero_req.v = 0
+              need_zero = true
+            }
+          }
+          if popup_stopped {
+            store.omnibox_active.v = false
+            if zero_req.v > 0 && !zero_ready.untracked() {
+              zero_req.v = 0
+              need_zero = true
+            }
+          }
+          if !need_zero && rej_epoch != prev_rej {
+            if zero_req.v > 0 && !zero_ready.untracked() && !otr &&
+               ntp_field.text().trim() == "" && zero_reject_retries.v < 2 {
+              zero_reject_retries.v = zero_reject_retries.v + 1
+              zero_req.v = 0
+              need_zero = true
+            }
+          }
+          if focus_seq != last_focus_seq.v {
+            last_focus_seq.v = focus_seq
+            let was_unfocused = !did_initial_focus.v
+            did_initial_focus.v = true
+            ntp_field.focus()
+            let cur_txt = ntp_field.text()
+            if cur_txt != "" {
+              ntp_field.set_selection(0, utf16_code_unit_len(cur_txt))
+            }
+            if was_unfocused || (zero_req.v == 0 && !zero_ready.untracked()) {
+              need_zero = true
+            }
+          } else if !did_initial_focus.v {
+            did_initial_focus.v = true
+            ntp_field.focus()
+            need_zero = true
+          }
+          // Phase 2: issue at most one zero-query request after all invalidations have settled.
+          if need_zero && !otr && ntp_field.text().trim() == "" {
             request_zero()
           }
         })
@@ -589,7 +678,7 @@ pub fn build_ntp_view(root : view::View, store : SidebarStore) -> Unit {
   // keys inert for its component contract; clear `Evicted -> Default` here so Down/Up still
   // unblocks Enter navigation on the user's visible query.
   let _ = root.on_key(fn(k : view::Key) -> Bool {
-    if !is_ntp_active() || ntp_field.composing() || !ntp_field.focused() {
+    if !is_ntp_active() || overlay_hides_ntp() || ntp_field.composing() || !ntp_field.focused() {
       return false
     }
     if (k.code == proto::KEY_DOWN || k.code == proto::KEY_UP) && k.mods == 0 &&
@@ -620,8 +709,9 @@ pub fn build_ntp_view(root : view::View, store : SidebarStore) -> Unit {
       host,
       model,
       window_frame=fn(w, h) { ntp_canvas_frame(store, w, h) },
+      card_hidden=overlay_hides_ntp,
       fn(intent : shell_ui::ShellIntent) -> Unit {
-        if !is_ntp_active() {
+        if !is_ntp_active() || overlay_hides_ntp() {
           return
         }
         match intent {
@@ -642,8 +732,7 @@ pub fn build_ntp_view(root : view::View, store : SidebarStore) -> Unit {
             if q.trim() == "" {
               request_zero()
             } else {
-              let req = store.omnibox_req_seq.v + 1
-              store.omnibox_req_seq.v = req
+              let req = store.next_omnibox_req_seq()
               store.omnibox_active.v = true
               had_query.v = true
               (store.invoke)("omniboxQuery", json_obj_omnibox_query(q, req, true))
@@ -745,7 +834,11 @@ pub fn build_ntp_view(root : view::View, store : SidebarStore) -> Unit {
         }
       },
     )
-    signals::untracked(fn() -> Unit { ntp_field.focus() })
+    signals::untracked(fn() -> Unit {
+      if !overlay_hides_ntp() {
+        ntp_field.focus()
+      }
+    })
     build_arc_import_card(host, store, fn() { ntp_sig.get().items.length() })
   })
 }

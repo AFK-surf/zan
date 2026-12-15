@@ -10,11 +10,31 @@ fn with_zan_test_globals(run : () -> Unit, favicon_scopes~ : Array[String] = [])
   let appearance = zan_theme_override.untracked()
   let boost_ask = zan_boost_ask.untracked()
   let boosts_page_ask = zan_settings_boosts_ask.untracked()
+  let open_overlays = zan_open_overlay_windows.untracked()
+  let popup_stop = zan_window_popup_stop.untracked()
+  let saved_omni_seqs : Array[(String, Int)] = []
+  for k in zan_omnibox_seq_by_window.keys() {
+    saved_omni_seqs.push((k, zan_omnibox_seq_by_window.get(k).unwrap_or(0)))
+  }
+  let saved_omni_refs : Array[(String, Int)] = []
+  for k in zan_omnibox_refs_by_window.keys() {
+    saved_omni_refs.push((k, zan_omnibox_refs_by_window.get(k).unwrap_or(0)))
+  }
   test_state::isolated(run, restore=fn() {
     for ns in favicon_scopes { shell_ui::shell_site_icons_clear_scope(ns) }
     zan_theme_override.set(appearance)
     zan_boost_ask.set(boost_ask)
     zan_settings_boosts_ask.set(boosts_page_ask)
+    zan_open_overlay_windows.set(open_overlays)
+    zan_window_popup_stop.set(popup_stop)
+    let drop_keys : Array[String] = []
+    for k in zan_omnibox_seq_by_window.keys() { drop_keys.push(k) }
+    for k in drop_keys { zan_omnibox_seq_by_window.remove(k) }
+    for p in saved_omni_seqs { zan_omnibox_seq_by_window[p.0] = p.1 }
+    let drop_ref_keys : Array[String] = []
+    for k in zan_omnibox_refs_by_window.keys() { drop_ref_keys.push(k) }
+    for k in drop_ref_keys { zan_omnibox_refs_by_window.remove(k) }
+    for p in saved_omni_refs { zan_omnibox_refs_by_window[p.0] = p.1 }
     shell_ui::space_theme_preview.set(None)
     shell_ui::space_theme_drafts.set([])
   })

@@ -28,11 +28,14 @@ pub fn shell_ntp_panel_top(window_h : Double) -> Double {
 ///| - `window_frame`: given this canvas's laid size, where it starts in the window and the window's size (left, top,
 ///|   width, height), so the frame's full-window paper or Space gradient and grain run on under it as one surface
 ///|   (`build_space_theme_ground`'s `window_frame`, as the sidebar and the host's frame strip draw them).
+///| - `card_hidden`: when true (e.g. a window modal overlay is open above this blank page), unmounts the floating
+///|   command card (`anchor_wrap`) immediately while keeping the full-window Paper/Space/Obsidian canvas mounted.
 pub fn build_ntp_surface(
   root : view::View,
   model : ShellModel,
   emit : (ShellIntent) -> Unit,
   window_frame~ : (Double, Double) -> (Double, Double, Double, Double) = fn(w, h) { (SP_8, SP_8, w + SP_16, h + SP_16) },
+  card_hidden~ : () -> Bool = fn() { false },
 ) -> Unit {
   let model = shell_model_with_space_mode(model)
   let built : signals::Ref[Bool] = signals::ref_new(false)
@@ -81,7 +84,7 @@ pub fn build_ntp_surface(
   }
   let hints_open = signals::signal(false)
 
-  let _ = root.box(fn(anchor_wrap : view::View) -> Unit {
+  root.show(fn() { !card_hidden() }, at_once=true, fn(anchor_wrap : view::View) -> Unit {
     let _ = anchor_wrap
     .over(view::Live::Is(true), edges=(Some(SP_0), Some(SP_0), None, None))
     .margin(view::Live::By(fn() { (pal_left(), pal_top(), SP_0, SP_0) }))

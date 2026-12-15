@@ -951,7 +951,7 @@ pub fn build_arc_import_card(root : view::View, store : SidebarStore, rows : () 
     let bar_bottom = shell_ui::shell_ntp_panel_top(h) + 62.0 + 56.0 + 48.0 * rows().to_double() + 16.0
     w >= arc_card_w + 48.0 && h >= arc_card_h + 48.0 && (w - 24.0 - arc_card_w >= bar_right + 16.0 || h - 24.0 - arc_card_h >= bar_bottom)
   }
-  root.show(fn() { store.arc_card.get() == 0 && !store.is_off_the_record.get() && st().phase == ARC_FOUND && clear() }, at_once=true, fn(slot : view::View) -> Unit {
+  root.show(fn() { !zan_window_has_open_overlay(store) && store.arc_card.get() == 0 && !store.is_off_the_record.get() && st().phase == ARC_FOUND && clear() }, at_once=true, fn(slot : view::View) -> Unit {
     let _ = slot.over(true, edges=(None, None, Some(24.0), Some(24.0))).width(arc_card_w).moves_window(false)
     let _ = shell_ui::shell_card_rim(lg::surface_card_node(slot, fn(c : view::View) -> Unit {
       let _ = c.box(fn(art : view::View) -> Unit {
