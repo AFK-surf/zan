@@ -170,12 +170,23 @@ ResolvedNav ResolveNavUrl(Profile* profile, const std::string& raw) {
           ui::PAGE_TRANSITION_GENERATED};
 }
 
+// A Space may dispatch into a different profile. Both profiles must allow
+// the command, in the snapshot and again when the user invokes it.
+bool IsWindowCommandEnabled(BrowserWindowInterface* host,
+                            BrowserWindowInterface* active,
+                            int id) {
+  return chrome::IsCommandEnabled(host, id) &&
+         (!active || active == host || chrome::IsCommandEnabled(active, id));
+}
+
 int ResolveCommandId(const std::string& command) {
   if (command == "back") return IDC_BACK;
   if (command == "forward") return IDC_FORWARD;
   if (command == "reload") return IDC_RELOAD;
   if (command == "stop") return IDC_STOP;
   if (command == "newTab") return IDC_NEW_TAB;
+  if (command == "newWindow") return IDC_NEW_WINDOW;
+  if (command == "newIncognitoWindow") return IDC_NEW_INCOGNITO_WINDOW;
   if (command == "closeTab") return IDC_CLOSE_TAB;
   if (command == "restoreTab") return IDC_RESTORE_TAB;
   if (command == "toggleDevTools") return IDC_DEV_TOOLS;
@@ -3546,6 +3557,15 @@ void ZanInvarSidebar::HandleInvokeJson(uint64_t req_id,
       Reply(reply_surface_id, req_id, false, base::Value("unknown_command"));
       return;
     }
+    // Chromium silently consumes commands without a selected tab.
+    // An empty placeholder is still a selected tab.
+    if ((cmd_id == IDC_NEW_WINDOW || cmd_id == IDC_NEW_INCOGNITO_WINDOW) &&
+        (!browser_ || !active_browser || !model ||
+         model->active_index() == TabStripModel::kNoTab ||
+         !IsWindowCommandEnabled(browser_, active_browser, cmd_id))) {
+      Reply(reply_surface_id, req_id, false, base::Value("command_disabled"));
+      return;
+    }
     content::WebContents* active_wc = model ? model->GetActiveWebContents() : nullptr;
     bool has_other_real_tabs = false;
     if (model && IsEmptyPlaceholderTab(active_wc)) {
@@ -5913,7 +5933,14 @@ base::DictValue ZanInvarSidebar::BuildSnapshot() const {
   caps.Set("tabTearOffV2", true);
   caps.Set("webviewSplitDragV1", true);
   caps.Set("updateSpaceV1", true);
+  caps.Set("privateWindowV1", true);
   snap.Set("hostCaps", std::move(caps));
+  BrowserWindowInterface* active = GetActiveBrowser();
+  snap.Set("canOpenIncognito",
+           browser_ && IsWindowCommandEnabled(browser_, active,
+                                              IDC_NEW_INCOGNITO_WINDOW));
+  snap.Set("canOpenWindow",
+           browser_ && IsWindowCommandEnabled(browser_, active, IDC_NEW_WINDOW));
   snap.Set("windowId", window_id_);
   snap.Set("otherWindows", BuildOtherWindowsList());
   snap.Set("activeProfileId", active_profile_id);

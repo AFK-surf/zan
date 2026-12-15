@@ -153,7 +153,54 @@ constexpr size_t kMaxFavoritesPerProfile = 12;
     + take(SIDEBAR_SRC, "base::DictValue MakeCollectionUpsertPatch(", "bool IsBlankOrInternalNewTab(")
     + r"""
 struct Profile {};
-struct BrowserWindowInterface {};
+constexpr int IDC_NEW_WINDOW = 34000;
+constexpr int IDC_NEW_INCOGNITO_WINDOW = 34001;
+struct BrowserWindowInterface {
+  int disabled_command = 0;
+};
+namespace chrome {
+bool IsCommandEnabled(BrowserWindowInterface* browser, int command) {
+  return command != browser->disabled_command;
+}
+}  // namespace chrome
+
+"""
+    + take(SIDEBAR_SRC, "bool IsWindowCommandEnabled(", "int ResolveCommandId(")
+    + r"""
+D WindowCapabilities(BrowserWindowInterface* browser_,
+                     BrowserWindowInterface* current) {
+  auto GetActiveBrowser = [current] { return current; };
+  D snap, caps;
+"""
+    + take(SIDEBAR_SRC, '  caps.Set("privateWindowV1"', '  snap.Set("windowId"')
+    + r"""
+  return snap;
+}
+
+struct TabStripModel {
+  static constexpr int kNoTab = -1;
+  int selected = 0;
+  int active_index() const { return selected; }
+};
+struct WindowCommandProbe {
+  BrowserWindowInterface* browser_;
+  int dispatched = 0;
+  int replies = 0;
+  void Reply(int surface, uint64_t request, bool ok, const base::Value& value) {
+    ++replies;
+    Expect(surface == 3 && request == 7 && !ok && value.str == "command_disabled",
+           "disabled command replies to its caller");
+  }
+  void Dispatch(BrowserWindowInterface* active_browser, TabStripModel* model,
+                int cmd_id) {
+    constexpr int reply_surface_id = 3, req_id = 7;
+"""
+    + take(SIDEBAR_SRC, '    if ((cmd_id == IDC_NEW_WINDOW', '    content::WebContents* active_wc')
+    + r"""
+    ++dispatched;
+  }
+};
+
 void ResetPopupPointerPlatform(void* p) { ++*static_cast<int*>(p); }
 struct ZanInvarSidebar {
   struct ShellView { void DismissActionToast() {} };
@@ -345,6 +392,54 @@ struct SidebarRpcDispatchProbe {
 };
 
 int main() {
+  {
+    BrowserWindowInterface host, member;
+    TabStripModel model;
+    D absent = WindowCapabilities(nullptr, &member);
+    Expect(absent.FindBool("canOpenWindow") == false &&
+               absent.FindBool("canOpenIncognito") == false,
+           "absent browser cannot open either window");
+    for (int id : {IDC_NEW_WINDOW, IDC_NEW_INCOGNITO_WINDOW}) {
+      host.disabled_command = id;
+      D snap = WindowCapabilities(&host, &member);
+      const D* caps = snap.FindDict("hostCaps");
+      Expect(caps && caps->FindBool("privateWindowV1") == true &&
+                 snap.FindBool("canOpenWindow") == (id != IDC_NEW_WINDOW) &&
+                 snap.FindBool("canOpenIncognito") == (id != IDC_NEW_INCOGNITO_WINDOW),
+             "host advertises support independently of each command's policy");
+      WindowCommandProbe probe{&host};
+      probe.Dispatch(&member, &model, id);
+      host.disabled_command = 0;
+      member.disabled_command = id;
+      D restricted = WindowCapabilities(&host, &member);
+      Expect(restricted.FindBool("canOpenWindow") == (id != IDC_NEW_WINDOW) &&
+                 restricted.FindBool("canOpenIncognito") == (id != IDC_NEW_INCOGNITO_WINDOW),
+             "a stricter active Space disables only its restricted command");
+      for (auto* current : {&host, static_cast<BrowserWindowInterface*>(nullptr)}) {
+        D regular = WindowCapabilities(&host, current);
+        Expect(regular.FindBool("canOpenWindow") == true &&
+                   regular.FindBool("canOpenIncognito") == true,
+               "switching back to the host clears member restrictions");
+      }
+      probe.Dispatch(&member, &model, id);
+      member.disabled_command = 0;
+      probe.Dispatch(nullptr, &model, id);
+      probe.Dispatch(&host, nullptr, id);
+      probe.browser_ = nullptr;
+      probe.Dispatch(&host, &model, id);
+      probe.browser_ = &host;
+      model.selected = TabStripModel::kNoTab;
+      probe.Dispatch(&host, &model, id);
+      Expect(probe.replies == 6 && probe.dispatched == 0,
+             "disabled policies, missing browsers, strip or selection block dispatch");
+      model.selected = 0;
+      probe.Dispatch(&host, &model, id);
+      probe.Dispatch(&member, &model, id);
+      Expect(probe.replies == 6 && probe.dispatched == 2,
+             "enabled commands reach Chromium on host and member");
+    }
+  }
+
   // 1. Corrupt global.json + healthy profile.json MUST remain non-writable.
   {
     zan::ProfileMigrationGate gate;

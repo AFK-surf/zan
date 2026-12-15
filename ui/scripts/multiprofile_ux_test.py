@@ -88,6 +88,8 @@ void Expect(bool cond, const char* msg) {
 // Minimal Chromium command IDs matching chrome/app/chrome_command_ids.h.
 constexpr int IDC_FOCUS_LOCATION = 39000;
 constexpr int IDC_FOCUS_SEARCH = 39001;
+constexpr int IDC_NEW_WINDOW = 34000;
+constexpr int IDC_NEW_INCOGNITO_WINDOW = 34001;
 constexpr int IDC_NEW_TAB = 34014;
 constexpr int IDC_SAVE_PAGE = 35004;
 constexpr int IDC_TAB_SEARCH = 40275;
@@ -876,6 +878,14 @@ int main() {
   Expect(!TryHandleBrowserShortcut(&host, IDC_SAVE_PAGE) &&
              !TryHandleBrowserShortcut(&member, IDC_SAVE_PAGE),
          "1f2: IDC_SAVE_PAGE is NEVER hijacked (preserves Windows/macOS Save Page menu & disabled-save state)");
+  Expect(ResolveCommandId("newWindow") == IDC_NEW_WINDOW &&
+             ResolveCommandId("newIncognitoWindow") == IDC_NEW_INCOGNITO_WINDOW,
+         "Window commands resolve to Chromium's regular and private actions");
+  for (int id : {IDC_NEW_WINDOW, IDC_NEW_INCOGNITO_WINDOW}) {
+    Expect(!TryHandleBrowserShortcut(&host, id) &&
+               !TryHandleBrowserShortcut(&member, id),
+           "Window shortcuts reach Chromium on both host and member");
+  }
   Expect(TryHandleBrowserShortcut(&member, IDC_OPTIONS),
          "1g: Cmd+, (IDC_OPTIONS) on focused member routes to open_settings");
   Expect(handled == std::vector<string>({"command_palette", "focus_location",
