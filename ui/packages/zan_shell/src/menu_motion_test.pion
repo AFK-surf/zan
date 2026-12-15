@@ -350,3 +350,66 @@ test "page menu: each opening unfolds from the pointer's corner; rows built agai
     })
   })
 }
+
+/// The page menu opened from `(px, py)` (shares of its card), drawn each 60 Hz frame of its way in, and its rest.
+fn mm_page_way_in(t : ui::Tester, state : signals::Signal[PageMenuState], px : Double, py : Double, epoch : Int) -> Array[(Double, Double, Double, Double, Double)] {
+  state.set(PageMenuState::empty())
+  t.draw()
+  state.set(PageMenuState::{ ..PageMenuState::of(pm_test_items(), epoch~), pivot_x: px, pivot_y: py })
+  mm_panel_frames(t, 300.0)
+}
+
+test "page menu: it unfolds about the host's point, held still there, its far side growing; a moved point is no new opening" {
+  with_zan_test_signal_checks(fn() {
+    with_zan_test_globals(fn() {
+      let state = signals::signal(PageMenuState::empty())
+      let calls = PmCalls::{ calls: [] }
+      let t = pm_tree(state, calls, w=300.0, h=260.0)
+      t.draw()
+      let mut epoch = 1
+      for p in [(0.0, 0.0), (1.0, 0.0), (0.0, 1.0), (1.0, 1.0), (0.0, 0.65), (0.4, 0.3)] {
+        let (px, py) = p
+        let label = "pivot (\{px}, \{py})"
+        let way_in = mm_page_way_in(t, state, px, py, epoch)
+        epoch += 1
+        debug_assert(way_in.length() > 4, "\{label}: drawn")
+        let (rx, ry, rw, rh, _) = way_in[way_in.length() - 1]
+        let (_, _, w0, h0, _) = way_in[0]
+        debug_assert(rw - w0 > 2.0 && rh - h0 > 1.0, "\{label}: its first frame is on its way in (\{w0}x\{h0} of \{rw}x\{rh})")
+        // The far corner from the point (the side it grows toward on each axis).
+        let fx = if px < 0.5 { 1.0 } else { 0.0 }
+        let fy = if py < 0.5 { 1.0 } else { 0.0 }
+        let mut prev_w = 0.0
+        let mut far_moved = 0.0
+        for r in way_in {
+          let (x, y, w, h, _) = r
+          debug_assert(w >= prev_w - 0.01, "\{label}: grows only (\{prev_w} -> \{w})")
+          debug_assert(w - prev_w <= rw * 0.07 || prev_w == 0.0, "\{label}: no frame jumps (\{prev_w} -> \{w})")
+          prev_w = w
+          // (scaled about the point: it stays where it rests, every other point of the card closes on it)
+          let (ax, ay) = (x + px * w, y + py * h)
+          debug_assert((ax - (rx + px * rw)).abs() < 0.6 && (ay - (ry + py * rh)).abs() < 0.6,
+            "\{label}: the point stays put (\{ax},\{ay} vs \{rx + px * rw},\{ry + py * rh})")
+          let (cx, cy) = (x + fx * w, y + fy * h)
+          let (cx_rest, cy_rest) = (rx + fx * rw, ry + fy * rh)
+          debug_assert(((cx - cx_rest).abs() - (fx - px).abs() * (rw - w)).abs() < 0.6 &&
+            ((cy - cy_rest).abs() - (fy - py).abs() * (rh - h)).abs() < 0.6,
+            "\{label}: the far corner closes on the point by the scale (\{cx},\{cy} vs \{cx_rest},\{cy_rest})")
+          far_moved = far_moved.max((cx - cx_rest).abs()).max((cy - cy_rest).abs())
+        }
+        debug_assert(far_moved > 1.0, "\{label}: the far corner grows out (\{far_moved}pt)")
+        mm_idle(t, label + " open")
+      }
+      // The host telling another point for the menu that is open (its window placed again): no new way in.
+      let open = mm_page_way_in(t, state, 0.0, 0.0, epoch)
+      let (_, _, rw, rh, _) = open[open.length() - 1]
+      state.set(PageMenuState::{ ..state.untracked(), pivot_x: 1.0, pivot_y: 1.0 })
+      for r in mm_panel_frames(t, 100.0) {
+        let (_, _, w, h, _) = r
+        debug_assert(w == rw && h == rh, "a moved point while open: no new way in (\{w}x\{h} vs \{rw}x\{rh})")
+      }
+      mm_idle(t, "moved point")
+      t.dispose()
+    })
+  })
+}

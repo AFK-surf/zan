@@ -115,6 +115,37 @@ test "page menu: the host's snapshot parses into rows, a level, a path and the s
   pm_check(parse_page_menu_json("{\"toastOnly\":true}") is None, "a toast's snapshot is not the menu's")
 }
 
+test "page menu: the point it unfolds from parses as shares of the card, held to [0, 1], 0.0 where none holds" {
+  let rows = "\"items\":[{\"type\":\"command\",\"id\":1,\"label\":\"Back\"}]"
+  let at = fn(fields : String) -> (Double, Double) {
+    let st = pm_parse("{\"epoch\":1," + fields + rows + "}")
+    pm_check(st.items.length() == 1, "the pivot never empties the menu (\{fields})")
+    (st.pivot_x, st.pivot_y)
+  }
+  pm_check(at("") == (0.0, 0.0), "an older host gives none: its top left")
+  pm_check(at("\"pivotX\":0,\"pivotY\":0,") == (0.0, 0.0), "opened down and right: its top left")
+  pm_check(at("\"pivotX\":1,\"pivotY\":0,") == (1.0, 0.0), "flipped left at the right edge: its top right")
+  pm_check(at("\"pivotX\":0.0,\"pivotY\":1.0,") == (0.0, 1.0), "flipped up at the bottom: its foot")
+  pm_check(at("\"pivotX\":1.0,\"pivotY\":1.0,") == (1.0, 1.0), "flipped both ways: its bottom right")
+  pm_check(at("\"pivotX\":0.0,\"pivotY\":0.65,") == (0.0, 0.65), "held to the work area: the pointer's share of it")
+  pm_check(at("\"pivotX\":0.25,") == (0.25, 0.0), "one axis given, the other 0.0")
+  pm_check(at("\"pivotX\":-0.5,\"pivotY\":1.75,") == (0.0, 1.0), "out of range: held to [0, 1]")
+  pm_check(at("\"pivotX\":-3,\"pivotY\":9,") == (0.0, 1.0), "whole numbers out of range: held to [0, 1]")
+  // (JSON carries no NaN or infinity, but a value that is not finite still never reaches the scale)
+  let num = fn(d : Double) -> Double {
+    page_menu_pivot_of(json::JsonValue::JObj([json::JsonField::{ key: "pivotX", value: json::JsonValue::JFloat(d) }]), "pivotX")
+  }
+  pm_check(num(0.0 / 0.0) == 0.0 && num(1.0 / 0.0) == 0.0 && num(-1.0 / 0.0) == 0.0, "not finite: 0.0")
+  pm_check(at("\"pivotX\":\"0.5\",\"pivotY\":null,") == (0.0, 0.0), "not a number: 0.0")
+  pm_check(at("\"pivotX\":true,\"pivotY\":[1],") == (0.0, 0.0), "not a number: 0.0")
+  // The point is the state's: a new one is a new state for the card (its scale said anew), the same opening.
+  let a = PageMenuState::of(pm_test_items(), epoch=3)
+  let b = PageMenuState::{ ..a, pivot_x: 1.0, pivot_y: 1.0 }
+  pm_check(!(a == b) && !(b == PageMenuState::{ ..a, pivot_x: 1.0 }), "the point is part of the state")
+  pm_check(b == PageMenuState::{ ..a, pivot_x: 1.0, pivot_y: 1.0 }, "the same point, the same state")
+  pm_check(PageMenuState::empty().pivot_x == 0.0 && PageMenuState::empty().pivot_y == 0.0, "parked: no point")
+}
+
 fn pm_parse(menu : String) -> PageMenuState {
   match parse_page_menu_json("{\"pageMenuOnly\":true,\"menu\":" + menu + "}") {
     Some(st) => st
@@ -251,6 +282,59 @@ test "page menu surface: a pointer aiming at the open submenu keeps it open over
       t.move_to(ix - 40.0, iy)
       t.frame()
       pm_check(state.get().path == [4], "moving away from the submenu lights the row at once")
+    })
+  })
+}
+
+test "page menu surface: a new point from the host (its window placed again) drops no pending open or aim" {
+  with_zan_test_signal_checks(fn() {
+    with_zan_test_globals(fn() {
+      let moved = fn(state : signals::Signal[PageMenuState], x : Double) -> Unit {
+        state.set(PageMenuState::{ ..state.untracked(), pivot_x: x, pivot_y: 1.0 - x })
+      }
+      // The open delay: the point moves while the pointer waits on a submenu's row.
+      let state = signals::signal(pm_state([]))
+      let calls = PmCalls::{ calls: [] }
+      let t = pm_tree(state, calls)
+      t.draw()
+      t.run_for(300.0)
+      let (ox, oy) = pm_at(t, "1Password")
+      t.move_to(ox, oy)
+      t.frame()
+      pm_check(state.get().path == [3], "hover lights the submenu row")
+      t.run_for(PAGE_MENU_OPEN_MS / 2.0)
+      moved(state, 0.75)
+      t.frame()
+      t.run_for(PAGE_MENU_OPEN_MS)
+      pm_check(state.get().path == [3, -1], "a new point alone keeps the submenu's open delay")
+      // The aim: the point moves while a pointer heading for the open submenu crosses a row.
+      state.set(PageMenuState::{ ..state.get(), sub_rect: (276.0, oy - 20.0, 230.0, 120.0) })
+      let (_, iy) = pm_at(t, "Inspect")
+      t.move_to(ox + 60.0, iy)
+      t.frame()
+      pm_check(state.get().path == [3, -1], "heading for the submenu across Inspect keeps it open")
+      t.run_for(PAGE_MENU_AIM_MS / 2.0)
+      moved(state, 0.25)
+      t.frame()
+      t.run_for(PAGE_MENU_AIM_MS)
+      pm_check(state.get().path == [4], "a new point alone keeps the aim: resting on Inspect lights it")
+      t.dispose()
+      // A host answering the card's own step at once with a new point: still the card's own step.
+      let st2 = signals::signal(pm_state([]))
+      let t2 = ui::Tester::tree(fn(r : view::View) -> Unit {
+        build_page_menu_level(r, st2, fn(m : String, _p : String) {
+          if m == "pageMenuPath" { moved(st2, if st2.untracked().pivot_x == 0.5 { 0.0 } else { 0.5 }) }
+        })
+      }, w=280.0, h=200.0, theme=lg::ui_theme)
+      t2.draw()
+      t2.run_for(300.0)
+      let (px, py) = pm_at(t2, "1Password")
+      t2.move_to(px, py)
+      t2.frame()
+      pm_check(st2.get().path == [3] && st2.get().pivot_x == 0.5, "the host answered the hover with a new point")
+      t2.run_for(PAGE_MENU_OPEN_MS + 50.0)
+      pm_check(st2.get().path == [3, -1], "the open delay runs after a step the host answered with a new point")
+      t2.dispose()
     })
   })
 }
