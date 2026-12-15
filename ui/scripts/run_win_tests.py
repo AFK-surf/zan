@@ -13,8 +13,15 @@ EXTRA_CC_SRCS = {
     "peek_motion_policy_test.cc": ["engine/overlay/chrome/browser/ui/zan/zan_peek_motion_policy.cc"],
 }
 WORKERS = 4
-# Builds the real updater with Go: a minute or more where no Go build cache was restored, so it never starts last.
-RUN_FIRST = ("updater_wire_parity_test.py",)
+# The slowest harnesses, slowest first (measured on windows-2022: 36s, 30s, 24s, 21s, 12s). They are small Python
+# files, so file size alone would start them late and one would run on alone after the others are done.
+RUN_FIRST = (
+    "updater_wire_parity_test.py",  # builds the real updater with Go: longer still where no Go build cache was restored
+    "vts_hover_probe_test.py",
+    "multiprofile_ux_test.py",
+    "inset_corner_masks_test.py",
+    "tab_batch_host_test.py",
+)
 
 
 def run_cmds(cmds: list[list[str]]) -> tuple[int, str, float]:
@@ -51,8 +58,9 @@ def main() -> int:
 
     # Started longest first as far as that can be told (RUN_FIRST, then the largest source: the long harnesses are the
     # big files), since one left for last runs on alone after the others are done; reported in the order discovered.
-    def start_order(task: tuple[str, str, list[list[str]]]) -> tuple[bool, int]:
-        return os.path.basename(task[1]) not in RUN_FIRST, -os.path.getsize(task[1])
+    def start_order(task: tuple[str, str, list[list[str]]]) -> tuple[int, int]:
+        base = os.path.basename(task[1])
+        return (RUN_FIRST.index(base) if base in RUN_FIRST else len(RUN_FIRST)), -os.path.getsize(task[1])
 
     with concurrent.futures.ThreadPoolExecutor(max_workers=WORKERS) as executor:
         futures = {name: executor.submit(run_cmds, cmds) for name, _, cmds in sorted(tasks, key=start_order)}
