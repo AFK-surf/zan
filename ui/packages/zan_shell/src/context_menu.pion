@@ -76,10 +76,10 @@ pub fn build_context_menu_surface(
         // (the host's popup hangs every menu it shows on its anchor: an Essential's or a saved link's too)
         anchors_all || kind == "tab" || kind == "tabs" || kind == "folder"
       }
-      // The menus of the sidebar's foot (Library, Downloads, Create New, More Spaces) hang from their button: the card ends
-      // `CTX_FOOT_GAP` above the button's top, which the anchor holds as its distance up from the window's foot, so
-      // the card follows the foot through a resize and is as tall as what it holds (an empty archive or not).
-      let hung = fn(kind : String) -> Bool { kind == "library" || kind == "downloads" || kind == "create" || kind == "spaces" }
+      // The menus of the sidebar's foot (Create New, More Spaces) hang from their button: the card ends `CTX_FOOT_GAP`
+      // above the button's top, which the anchor holds as its distance up from the window's foot, so the card follows
+      // the foot through a resize and is as tall as what it holds.
+      let hung = fn(kind : String) -> Bool { kind == "create" || kind == "spaces" }
       let hung_bottom = fn() -> Double { area_by().1 + anchor_by().1 - CTX_FOOT_GAP }
       let top_pad = fn() -> Double {
         let h = area_by().1

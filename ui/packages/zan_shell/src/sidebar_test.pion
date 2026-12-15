@@ -147,12 +147,9 @@ test "sidebar Light & Dark at 240x800 reuse Farview shell_ui, pass Apple UI gate
     t.tap_text("Pinned Mail")
     debug_assert(calls.contains("activateTab:{\"id\":101}"), "activateTab 101")
 
-    // Create tab & Search Tabs (Zen: New Tab heads the unpinned tabs; Search Tabs is in the foot's Library)
+    // Create tab (Zen: New Tab heads the unpinned tabs)
     t.click(view::Role::Button, label="New Tab")
     debug_assert(calls.contains("openCommandOverlay:{\"intent\":\"newTab\",\"scope\":\"all\"}"), "New Tab opens the address panel")
-    t.click(view::Role::Button, label="Library")
-    t.click(view::Role::Button, label="Search Tabs")
-    debug_assert(calls.contains("openCommandOverlay:{\"intent\":\"command\",\"scope\":\"tabs\"}"), "Search Tabs opens tab search overlay")
 
     // Back & Reload & Toggle Sidebar
     t.click(view::Role::Button, label="Back")
@@ -447,26 +444,27 @@ test "Stage 3A parity: folders, favorites star/remove, mute, archive drawer rest
       "folder header toggles collapsed",
     )
 
-    // Open Archive Drawer (from the foot's Library, Zen's) and restore archived tab
+    // The Library's Archived Tabs (the foot's Library) restore an archived tab
     t.click(view::Role::Button, label="Library")
-    t.tap_text("Archive (1)")
-    t.draw()
+    t.run_for(400.0)
+    t.click(view::Role::Button, label="Archived Tabs")
+    t.run_for(300.0)
     lg::assert_apple_ui(t, label="zan-sidebar-3a-archive-light")
     t.tap_text("Old Spec")
     debug_assert(calls.contains("restoreArchivedTab:{\"id\":\"ar-1\"}"), "archive row invokes restoreArchivedTab")
 
-    // Dark mode gate with Archive drawer open
+    // Dark mode gate with the Library open
     lg::set_dark(Some(true))
     t.draw()
     lg::assert_apple_ui(t, label="zan-sidebar-3a-dark")
     lg::set_dark(Some(false))
     t.dispose()
 
-    // Switching Profile auto-closes archive drawer and evicts old Profile's folders/archived caches
+    // Switching Profile closes the Library and evicts old Profile's folders/archived caches
     let other_prof =
       "{\"windowId\":\"win-3a\",\"activeProfileId\":\"Profile 1\",\"activeSpaceId\":\"\",\"activeTabId\":201,\"activeUrl\":\"https://personal.example\",\"tabs\":[{\"id\":201,\"title\":\"Personal\",\"url\":\"https://personal.example\"}]}"
     store.apply_snapshot(parse_snapshot_json(other_prof))
-    debug_assert(!store.archive_drawer_open.get(), "profile switch auto-closes archive drawer")
+    debug_assert(!store.library_open.get(), "profile switch closes the Library")
     debug_assert(store.folder_signals.length() == 0, "stale folder signals evicted on profile switch")
     debug_assert(store.archived_signals.length() == 0, "stale archived signals evicted on profile switch")
 
@@ -557,14 +555,16 @@ test "Stage 3A R2 probes: same-profile Space/Folder scoping, 240x480 8-favorites
       theme=lg::ui_theme,
     )
     t_short.draw()
-    // (Zen's foot: the Library, whose menu holds the Profile/Settings entry, stays inside the short window)
-    let prof_btn = t_short.get(view::Role::Button, label="Library")
-    let (_, sy, _, sh) = prof_btn.rect
-    debug_assert(sy >= 0.0 && sy + sh <= 480.0, "Library (Profile/Settings) button must stay visible inside 240x480 with 8 favorites")
+    // (Zen's foot: the Library stays inside the short window, and so does what it opens)
+    let lib_btn = t_short.get(view::Role::Button, label="Library")
+    let (_, sy, _, sh) = lib_btn.rect
+    debug_assert(sy >= 0.0 && sy + sh <= 480.0, "Library button must stay visible inside 240x480 with 8 favorites")
     t_short.click(view::Role::Button, label="Library")
-    let (_, py, _, ph) = t_short.get(view::Role::Button, label="Default").rect
-    debug_assert(py >= 0.0 && py + ph <= 480.0, "Library menu's Profile/Settings row stays inside 240x480")
+    t_short.run_for(400.0)
+    let (_, py, _, ph) = t_short.get(view::Role::Button, label="All Downloads").rect
+    debug_assert(py >= 0.0 && py + ph <= sy, "the Library's All Downloads stays inside 240x480, above the foot")
     t_short.key(ui::key_escape)
+    t_short.run_for(400.0)
 
     // 3. Clicking an Essential tile dispatches selectFavorite with its ID!
     t_short.click(view::Role::Button, label="Fav 1")
@@ -622,7 +622,7 @@ test "Stage 3A R2 probes: same-profile Space/Folder scoping, 240x480 8-favorites
     debug_assert(sp_calls.contains("deleteSpace:{\"id\":\"sp-des\"}") && sp_calls.length() == 1, "Confirm Delete Space emits deleteSpace strictly once")
     t_sp.dispose()
 
-    // 6. 200 archived items: true count=200, windowed 20/page (NEVER > 20 live rows), all 10 pages reachable + Apple UI audit!
+    // 6. 200 archived items: true count=200, a list making only the rows seen, its whole length reachable + Apple UI audit!
     let mut arch200 = "["
     let mut ai = 1
     while ai <= 200 {
@@ -645,22 +645,21 @@ test "Stage 3A R2 probes: same-profile Space/Folder scoping, 240x480 8-favorites
     )
     t_arch.draw()
     t_arch.click(view::Role::Button, label="Library")
-    t_arch.tap_text("Archive (200)")
-    t_arch.draw()
+    t_arch.run_for(400.0)
+    t_arch.click(view::Role::Button, label="Archived Tabs")
+    t_arch.run_for(300.0)
     debug_assert(arch_store.archived_total_count.get() == 200, "archivedTotalCount preserves 200")
-    debug_assert(arch_store.visible_archived_ids.get().length() == 20, "archive page 1 shows 20")
-    let mut pg = 0
-    while pg < 9 {
-      arch_store.show_more_archived()
-      t_arch.draw()
-      debug_assert(arch_store.visible_archived_ids.get().length() == 20, "every archive page keeps strictly 20 live rows")
-      pg = pg + 1
+    // (the newest first, as many rows made as are seen: the list scrolls to the oldest, item 1)
+    debug_assert(t_arch.query(view::Role::Button, label="Restore Archived 200") is Some(_), "the newest heads the list")
+    debug_assert(t_arch.query(view::Role::Button, label="Restore Archived 1") is None, "the oldest is not made till scrolled to")
+    let (ax, ay, aw, ah) = t_arch.get(view::Role::Button, label="Restore Archived 200").rect
+    for _ in 0..<40 {
+      t_arch.wheel(ax + aw / 2.0, ay + ah / 2.0, 400.0)
+      t_arch.run_for(50.0)
     }
-    debug_assert(arch_store.visible_archived_ids.get()[19] == "a-200", "page 10 reaches item 200")
-    lg::assert_apple_ui(t_arch, label="zan-archive-page10-light")
-    arch_store.show_prev_archived()
-    t_arch.draw()
-    debug_assert(arch_store.visible_archived_ids.get()[0] == "a-161", "show_prev_archived navigates back to page 9")
+    debug_assert(t_arch.query(view::Role::Button, label="Restore Archived 1") is Some(_), "scrolled to its end: the oldest, item 1")
+    debug_assert(t_arch.scroll_faults().length() == 0, t_arch.scroll_faults().join("; "))
+    lg::assert_apple_ui(t_arch, label="zan-archive-200-light")
   })
 }
 
@@ -873,14 +872,17 @@ test "Stage 3B-2b multi-profile UX: footer display name, Switch closes overlay, 
       theme=lg::ui_theme,
     )
     sb_store.apply_snapshot(parse_snapshot_json(
-      "{\"activeProfileId\":\"Profile 1\",\"activeUrl\":\"https://very-long-domain.example.com/path/to/probe?who=WORK_ISO\",\"profiles\":[{\"id\":\"Default\",\"name\":\"Personal\",\"active\":false},{\"id\":\"Profile 1\",\"name\":\"WorkQA\",\"active\":true}],\"tabs\":[{\"id\":1,\"title\":\"Probe\",\"url\":\"https://very-long-domain.example.com/path/to/probe?who=WORK_ISO\",\"pinned\":false}]}",
+      "{\"activeProfileId\":\"Profile 1\",\"activeSpaceId\":\"w1\",\"spaces\":[{\"id\":\"w1\",\"name\":\"Work\",\"profileId\":\"Profile 1\"}],\"activeUrl\":\"https://very-long-domain.example.com/path/to/probe?who=WORK_ISO\",\"profiles\":[{\"id\":\"Default\",\"name\":\"Personal\",\"active\":false},{\"id\":\"Profile 1\",\"name\":\"WorkQA\",\"active\":true}],\"tabs\":[{\"id\":1,\"title\":\"Probe\",\"url\":\"https://very-long-domain.example.com/path/to/probe?who=WORK_ISO\",\"pinned\":false}]}",
     ))
     t_sb.draw()
-    // (Zen's foot: the Profile is the first row of its Library)
+    // (the Library's Spaces say the Profile each is in)
     t_sb.click(view::Role::Button, label="Library")
+    t_sb.run_for(400.0)
+    t_sb.click(view::Role::Button, label="Spaces")
+    t_sb.run_for(300.0)
     debug_assert(
-      t_sb.find("WorkQA") is Some(_) && t_sb.find("Profile 1") is None,
-      "sidebar footer renders Profile display name 'WorkQA' rather than directory ID 'Profile 1'",
+      t_sb.find("Current · WorkQA") is Some(_) && t_sb.find("Profile 1") is None,
+      "the Library's Spaces render the Profile display name 'WorkQA' rather than directory ID 'Profile 1'",
     )
 
     // 2. Settings Switch to Profile ONLY closes overlay after successful reply;
@@ -1270,7 +1272,7 @@ test "PR #63 R3 Astra probes: 240pt long-profile bottom bar bounds, drag-out-of-
       theme=lg::ui_theme,
     )
     tbar.draw()
-    // (Zen's foot: Library, the Spaces, Create New; the Profile, Archive and Search Tabs are the Library's rows)
+    // (Zen's foot: Library, the Spaces, Create New; the archive is the Library's)
     for lbl in ["Library", "Space Main", "Space Work", "Create New"] {
       let node = tbar.get(view::Role::Button, label=lbl)
       let (bx, _, bw, _) = node.rect
@@ -1280,11 +1282,14 @@ test "PR #63 R3 Astra probes: 240pt long-profile bottom bar bounds, drag-out-of-
       )
     }
     tbar.click(view::Role::Button, label="Library")
-    for lbl in ["Research and Development", "Archive (4)", "Search Tabs"] {
+    tbar.run_for(400.0)
+    tbar.click(view::Role::Button, label="Archived Tabs")
+    tbar.run_for(300.0)
+    for lbl in ["Restore A1", "Restore A4", "Archived Tabs", "Spaces"] {
       let (bx, _, bw, _) = tbar.get(view::Role::Button, label=lbl).rect
       debug_assert(
         bx >= 0.0 && bx + bw <= 240.0 && bw > 0.0,
-        "240pt Library menu row '\{lbl}' must stay strictly inside [0, 240) (got x=\{bx}, w=\{bw})",
+        "240pt Library '\{lbl}' must stay strictly inside [0, 240) (got x=\{bx}, w=\{bw})",
       )
     }
     tbar.dispose()
@@ -2268,7 +2273,7 @@ test "Computer Use Click-Graph C1-C5: sidebar inline Escape, mutual exclusion, d
     debug_assert(sb_store.context_menu_kind.get() != "folder", "Escape dismisses Folder Context Menu")
     debug_assert(tsb.query(view::Role::Button, label="Add Tab to Docs") is None, "Folder context menu unmounted after Escape")
 
-    // Mutual exclusion: opening New Folder closes Folder Context Menu; opening Archive closes New Folder; Escape closes Archive.
+    // Mutual exclusion: opening New Folder closes Folder Context Menu; opening the Library closes New Folder; Escape closes the Library.
     sb_store.context_menu_target_id.set("fl-1")
     sb_store.context_menu_kind.set("folder")
     tsb.draw()
@@ -2278,14 +2283,14 @@ test "Computer Use Click-Graph C1-C5: sidebar inline Escape, mutual exclusion, d
     tsb.draw()
     debug_assert(sb_store.new_folder_open.get() && sb_store.context_menu_kind.get() != "folder", "New Folder closes active folder menu")
     tsb.act(view::Role::Button, view::Action::Activate, label="Library")
-    tsb.draw()
-    tsb.act(view::Role::Button, view::Action::Activate, label="Archive (1)")
-    tsb.draw()
-    debug_assert(sb_store.archive_drawer_open.get() && !sb_store.new_folder_open.get(), "Archive tray closes New Folder")
-    debug_assert(tsb.query(view::Role::Button, label="Restore Old Tab") is Some(_), "Archive tray radiates Restore button")
+    tsb.run_for(400.0)
+    tsb.act(view::Role::Button, view::Action::Activate, label="Archived Tabs")
+    tsb.run_for(300.0)
+    debug_assert(sb_store.library_open.get() && !sb_store.new_folder_open.get(), "the Library closes New Folder")
+    debug_assert(tsb.query(view::Role::Button, label="Restore Old Tab") is Some(_), "the Library's Archived Tabs offer its Restore")
     tsb.key(ui::key_escape)
-    tsb.draw()
-    debug_assert(!sb_store.archive_drawer_open.get(), "Escape closes Archive tray")
+    tsb.run_for(400.0)
+    debug_assert(!sb_store.library_open.get(), "Escape closes the Library")
 
     // Zombie strip guard: if active folder is deleted by snapshot, menu auto-closes.
     sb_store.context_menu_target_id.set("fl-1")

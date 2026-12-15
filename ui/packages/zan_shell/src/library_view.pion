@@ -1,0 +1,552 @@
+// The Library, laid over the sidebar by a press on the foot's Library button: everything between the sidebar's top row
+// and its foot gives way to a rail of its sections (Downloads, Spaces, Boosts, Archived Tabs) beside the shown one's
+// list, a search over the list at its top, all on the sidebar's own ground (the Space's colors, paper and grain), so the
+// sidebar reads as turned over rather than covered by a card. The foot stays: the Library button, lit, closes it again,
+// as Escape does (the focus back on the button). It lists only what the host already says and offers only what the host
+// already does: the recent downloads and what can be done with each, the Spaces (a press goes to one; the current one's
+// theme), the Boosts (each turned on or off; Settings' Boosts page), the archived tabs (a press restores one).
+
+import "headless"
+import "lg"
+import "motion"
+import "shell_ui"
+import "signals"
+import "ui"
+import "view"
+
+/// A row of the lists: a 32pt tile, its name over its second line (a download's: a 52pt row, its progress line under them
+/// and its buttons beside its name alone, so what it says of its bytes has the row's width).
+let ZAN_LIB_ROW_H : Double = 44.0
+let ZAN_LIB_DL_ROW_H : Double = 52.0
+let ZAN_LIB_GAP : Double = 2.0
+let ZAN_LIB_TILE : Double = 32.0
+
+/// The sections, in the rail's order: (id, name, glyph; drawn filled while it is the one shown).
+fn zan_lib_sections() -> Array[(String, String, String)] {
+  [
+    ("downloads", "Downloads", shell_ui::ICON_DOWNLOAD),
+    ("spaces", "Spaces", shell_ui::ICON_LAYERS),
+    ("boosts", "Boosts", "palette"),
+    ("archive", "Archived Tabs", shell_ui::ICON_ARCHIVE),
+  ]
+}
+
+/// The rail's width: each glyph over its name where the sidebar is wide enough for both columns, else the glyphs alone.
+pub fn zan_lib_rail_w(sidebar_w : Double) -> Double {
+  if sidebar_w <= 0.0 || sidebar_w >= 280.0 { 88.0 } else { 48.0 }
+}
+
+/// Section `sec` (the first, for an unknown one).
+fn zan_lib_section(sec : String) -> (String, String, String) {
+  let all = zan_lib_sections()
+  for s in all { if s.0 == sec { return s } }
+  all[0]
+}
+
+/// The keys of what section `sec` lists, as the search `q` leaves them: the downloads (newest first, as the host sends
+/// them) by name, the Spaces by name, the Boosts by site or what they change, the archived tabs (the newest first) by
+/// title or address.
+pub fn zan_lib_keys(store : SidebarStore, sec : String, q : String) -> Array[String] {
+  let hit = fn(s : String) { q == "" || shell_ui::shell_settings_matches_filter(q, s) }
+  let out : Array[String] = []
+  if sec == "downloads" {
+    for it in store.downloads.get().items { if hit(it.filename) { out.push(it.id.to_string()) } }
+  } else if sec == "spaces" {
+    // (by its name or its Profile's)
+    for sid in store.space_ids.get() {
+      let sp = store.space_signal(sid).get()
+      if hit(sp.name) || hit(store.profile_signal(sp.profile_id).get().name) { out.push(sid) }
+    }
+  } else if sec == "boosts" {
+    for b in store.boosts.get() { if q == "" || boost_found(b, q) { out.push(b.host) } }
+  } else {
+    let ids = store.archived_ids.get()
+    let mut i = ids.length() - 1
+    while i >= 0 {
+      let ar = store.archived_signal(ids[i]).get()
+      if hit(ar.title) || hit(ar.url) { out.push(ids[i]) }
+      i -= 1
+    }
+  }
+  out
+}
+
+/// How tall section `sec`'s rows are.
+fn zan_lib_row_h(sec : String) -> Double {
+  if sec == "downloads" { ZAN_LIB_DL_ROW_H } else { ZAN_LIB_ROW_H }
+}
+
+/// The download a row's key names (an empty one once it is gone).
+fn zan_lib_download(store : SidebarStore, key : String) -> DownloadItem {
+  for it in store.downloads.get().items { if it.id.to_string() == key { return it } }
+  DownloadItem::{ id: 0L, filename: "", state: "", received_bytes: 0L, total_bytes: -1L, percent: -1, can_open: false, is_paused: false, updated_ms: 0L }
+}
+
+/// A press on (or Enter at) a row: opens a finished download (shows one that cannot be opened in its folder; All
+/// Downloads for any other), goes to a Space (the Library closing on it), opens Settings' Boosts page, restores a tab.
+fn zan_lib_act(store : SidebarStore, sec : String, key : String) -> Unit {
+  if key == "" { return }
+  if sec == "downloads" {
+    let it = zan_lib_download(store, key)
+    if it.id <= 0L { return }
+    if it.state == "complete" {
+      (store.invoke)(if it.can_open { "openDownloadItem" } else { "showDownloadInFolder" }, "{\"id\":\{it.id}}")
+    } else {
+      (store.invoke)("executeCommand", json_obj_str("command", "openDownloads"))
+    }
+  } else if sec == "spaces" {
+    store.library_open.set(false)
+    handle_sidebar_intent(store, shell_ui::ShellIntent::SelectSpace(key))
+  } else if sec == "boosts" {
+    boosts_manage_open(store)
+  } else {
+    (store.invoke)("restoreArchivedTab", json_obj_str("id", key))
+  }
+}
+
+/// Opens the Library (or closes it, open), from its button `v` (`keys`: pressed by the keys); nothing else stays open
+/// over the sidebar under it.
+pub fn zan_library_toggle(store : SidebarStore, opener : signals::Ref[Option[(view::NodeId, Bool)]], v : view::View, keys : Bool) -> Unit {
+  opener.v = Some((v.id(), keys))
+  if store.library_open.untracked() {
+    view::transition(fn() { store.library_open.set(false) })
+    return
+  }
+  store.close_context_menu()
+  store.extensions_menu_open.set(false)
+  zan_close_inline_creators(store)
+  boost_close(store)
+  view::transition(fn() { store.library_open.set(true) })
+}
+
+/// Closes the Library, the focus back on the button that opened it (shown as the keys left it).
+pub fn zan_library_close(store : SidebarStore, root : view::View, opener : signals::Ref[Option[(view::NodeId, Bool)]]) -> Unit {
+  view::transition(fn() { store.library_open.set(false) })
+  if opener.v is Some((id, keys)) && root.tree.view_of(id) is Some(button) {
+    button.ask_focus(visible=keys) |> ignore
+  }
+}
+
+/// A rail item: its glyph over its name (the glyph alone in a narrow sidebar), on the selected tab's card and drawn
+/// filled while its section is the one shown.
+fn zan_lib_rail_item(rail : view::View, root : view::View, model : shell_ui::ShellModel, sec : (String, String, String), shown : signals::Signal[String], pick : (String) -> Unit) -> Unit {
+  let (id, name, glyph) = sec
+  let on = fn() { shown.get() == id }
+  let wide = fn() { zan_lib_rail_w(root.window_w()) > 60.0 }
+  let _ = headless::button(rail, fn() { name }, fn(_v) { pick(id) }, value=fn() { if on() { "Selected" } else { "" } }, fn(b : view::View, btn : headless::Button) -> Unit {
+    let hover_t = shell_ui::shell_fade(b, fn() { btn.hovered() || btn.pressed() })
+    let on_t = shell_ui::shell_fade(b, on)
+    let _ = b
+    .width(view::Live::By(fn() { Some(zan_lib_rail_w(root.window_w()) - 12.0) }))
+    .height(view::Live::By(fn() { Some(if wide() { 50.0 } else { 36.0 }) }))
+    .radius(view::Live::Is(12.0))
+    .rigid()
+    .center()
+    .gap(view::Live::Is(3.0))
+    .ground(view::Live::By(fn() {
+      let d = lg::is_dark_in(b)
+      lg::over(lg::alpha(shell_ui::shell_wash_hover(d), hover_t() * (1.0 - on_t())), lg::alpha(shell_ui::shell_tab_selected(model), on_t()))
+    }))
+    .focus_ring(view::Live::By(fn() { Some((2.0, 0.0, lg::surface_in(b).accent)) }))
+    .ring_inset(true)
+    shell_ui::shell_press(b, fn() { btn.pressed() })
+    let ink = fn() { if on() { shell_ui::shell_frame_ink(lg::is_dark_in(b)) } else { shell_ui::shell_frame_ink_secondary(lg::is_dark_in(b)) } }
+    let _ = shell_ui::shell_icon_by(b, fn() { if on() { shell_ui::shell_icon_filled(glyph) } else { glyph } }, size=18.0, color_by=ink)
+    b.show(wide, at_once=true, fn(lb : view::View) -> Unit {
+      let _ = lb.rigid().points(view::Live::Is(false))
+      let _ = <ui::Text in={lb} size={9.0} weight={600} lines={1} color_by=>{ink()} text={name} />
+    })
+  })
+}
+
+/// A row of a list, `h` tall: its tile, its name over its second line (`extra` under them: a running download's progress
+/// line), what can be done with it over its end (`acts`, `acts_w` wide; `by_name`: beside the name alone), lit while the
+/// pointer is on it, it is pressed or the arrows are on it (`lit`).
+fn zan_lib_row(
+  parent : view::View,
+  key_by : () -> String,
+  lit : signals::Keyed[String],
+  label : () -> String,
+  press : () -> Unit,
+  tile : (view::View) -> Unit,
+  name : () -> String,
+  line : () -> String,
+  h~ : Double = ZAN_LIB_ROW_H,
+  acts_w~ : () -> Double = fn() { 0.0 },
+  by_name~ : Bool = false,
+  acts? : (view::View) -> Unit,
+  extra? : (view::View) -> Unit,
+) -> Unit {
+  // (the room the buttons take at the end of the row, or of its name: its words end 6pt clear of them)
+  let room = fn() { let w = acts_w(); if w > 0.0 { w + 12.0 } else { 10.0 } }
+  let _ = parent.box(fn(slot : view::View) -> Unit {
+    let _ = slot.height(view::Live::Is(Some(h))).rigid()
+    let _ = headless::button(slot, label, fn(_v) { press() }, fn(b : view::View, btn : headless::Button) -> Unit {
+      let hover_t = shell_ui::shell_fade(b, fn() { btn.hovered() || btn.pressed() || lit.has(key_by()) })
+      let _ = b
+      .fill()
+      .row(view::Live::Is(true))
+      .lines_up(view::Live::Is(Some(view::Along::Middle)))
+      .padding(view::Live::By(fn() { (12.0, 6.0, if by_name { 10.0 } else { room() }, 6.0) }))
+      .gap(view::Live::By(fn() { if b.window_w() < 220.0 { 8.0 } else { 10.0 } }))
+      // (the tile as far in from its side as the row's corner is round: it stands beside the corner, not in it)
+      .radius(view::Live::Is(12.0))
+      .ground(view::Live::By(fn() { lg::alpha(shell_ui::shell_wash_hover(lg::is_dark_in(b)), hover_t()) }))
+      .focus_ring(view::Live::By(fn() { Some((2.0, 0.0, lg::surface_in(b).accent)) }))
+      .ring_inset(true)
+      shell_ui::shell_press(b, fn() { btn.pressed() })
+      tile(b)
+      let _ = b.box(fn(col : view::View) -> Unit {
+        let _ = col.grow(view::Live::Is(1.0)).basis(view::Live::Is(Some(0.0))).min_width(view::Live::Is(Some(0.0)))
+        .gap(view::Live::Is(1.0)).points(view::Live::Is(false))
+        let _ = col.box(fn(nm : view::View) -> Unit {
+          let _ = nm.clips(view::Live::Is(true)).rigid().padding(view::Live::By(fn() { (0.0, 0.0, if by_name { room() - 10.0 } else { 0.0 }, 0.0) }))
+          let _ = <ui::Text in={nm} size={13.0} lines={1} color_by=>{shell_ui::shell_frame_ink(lg::is_dark_in(nm))} text_by=>{name()} />.allow_ellipsis(view::Live::Is(true))
+        })
+        col.show(fn() { line() != "" }, at_once=true, fn(st : view::View) -> Unit {
+          let _ = st.clips(view::Live::Is(true)).rigid()
+          let _ = <ui::Text in={st} size={11.0} lines={1} color_by=>{shell_ui::shell_frame_ink_secondary(lg::is_dark_in(st))} text_by=>{line()} />.allow_ellipsis(view::Live::Is(true))
+        })
+        match extra { Some(f) => f(col), None => () }
+      })
+    })
+    match acts {
+      Some(f) => {
+        let _ = slot.box(fn(a : view::View) -> Unit {
+          let _ = a.over(view::Live::Is(true), edges=(None, Some(if by_name { 6.0 } else { 0.0 }), Some(6.0), if by_name { None } else { Some(0.0) })).row(view::Live::Is(true))
+          .lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(2.0))
+          f(a)
+        })
+      }
+      None => ()
+    }
+  })
+}
+
+/// A Space's tile: its theme's first color (one without a theme: the preset its place gives, as the frame draws it)
+/// under its glyph.
+fn zan_lib_space_tile(parent : view::View, theme : () -> proto::SpaceTheme) -> Unit {
+  let fill = fn() -> Option[Int64] { let th = theme(); if th.points.length() > 0 { Some(th.points[0].rgba | 0xFFL) } else { None } }
+  let _ = parent.box(fn(t : view::View) -> Unit {
+    let _ = t
+    .width(view::Live::Is(Some(ZAN_LIB_TILE)))
+    .height(view::Live::Is(Some(ZAN_LIB_TILE)))
+    .radius(view::Live::Is(shell_ui::shell_tile_radius(ZAN_LIB_TILE)))
+    .rigid()
+    .center()
+    .points(view::Live::Is(false))
+    .ground(view::Live::By(fn() { match fill() { Some(c) => c, None => shell_ui::shell_wash(lg::is_dark_in(t)) } }))
+    .edge(view::Live::By(fn() { (0.5, if lg::is_dark_in(t) { 0xFFFFFF1AL } else { 0x0000001AL }) }))
+    let _ = shell_ui::shell_icon(t, shell_ui::ICON_LAYERS, size=15.0, color_by=fn() {
+      match fill() {
+        Some(c) => if ui::contrast_ratio(0xFFFFFFFFL, c) >= ui::contrast_ratio(0x1C1C1EFFL, c) { 0xFFFFFFFFL } else { 0x1C1C1EFFL }
+        None => shell_ui::shell_frame_ink_secondary(lg::is_dark_in(t))
+      }
+    })
+  })
+}
+
+/// The row of section `sec` for the key `key_by` names (a reused row: the key changes under it).
+fn zan_lib_row_for(host : view::View, store : SidebarStore, sec : String, key_by : () -> String, lit : signals::Keyed[String]) -> Unit {
+  let act = fn() { zan_lib_act(store, sec, signals::untracked(key_by)) }
+  if sec == "downloads" {
+    // (one reader of the downloads per row: what the row draws reads its own download)
+    let item = signals::signal(signals::untracked(fn() { zan_lib_download(store, key_by()) }))
+    host.reacts(fn() { zan_lib_download(store, key_by()) }, fn(v) { item.set(v) }, at_start=false)
+    let it = fn() { item.get() }
+    let line = fn() { zan_dl_peek_line(it(), ui::wall_ms()) }
+    let send = fn(method : String) { let id = it().id; if id > 0L { (store.invoke)(method, "{\"id\":\{id}}") } }
+    zan_lib_row(host, key_by, lit, fn() { it().filename + ", " + line() }, act, fn(b) { zan_dl_tile(b, it, size=ZAN_LIB_TILE) }, fn() { it().filename }, line,
+      h=ZAN_LIB_DL_ROW_H, acts_w=fn() { (zan_dl_acts_w(it()) - 8.0).max(0.0) }, by_name=true,
+      acts=fn(a) {
+        a.pick(fn() { it().state }, at_once=true, fn(acts : view::View, state : String) -> Unit {
+          let _ = acts.row(view::Live::Is(true)).gap(view::Live::Is(2.0))
+          if state == "in_progress" {
+            zan_dl_icon_btn(acts, fn() { (if it().is_paused { "Resume " } else { "Pause " }) + it().filename },
+              fn() { if it().is_paused { shell_ui::ICON_PLAY } else { shell_ui::ICON_PAUSE } },
+              fn() { send(if it().is_paused { "resumeDownload" } else { "pauseDownload" }) })
+            zan_dl_icon_btn(acts, fn() { "Cancel " + it().filename }, fn() { shell_ui::ICON_CLOSE }, fn() { send("cancelDownload") })
+          } else if state == "complete" {
+            zan_dl_icon_btn(acts, fn() { "Show " + it().filename + " in Folder" }, fn() { shell_ui::ICON_FOLDER }, fn() { send("showDownloadInFolder") })
+          }
+        })
+      },
+      extra=fn(col) {
+        col.show(fn() { it().state == "in_progress" }, at_once=true, fn(bar : view::View) -> Unit {
+          let _ = bar.margin(view::Live::Is((0.0, 2.0, 0.0, 0.0))).rigid()
+          zan_dl_line(bar, fn() { it().percent }, fn() { let s = lg::surface_in(bar); if it().is_paused { lg::alpha(s.ink, 0.4) } else { s.accent } })
+        })
+      },
+    )
+  } else if sec == "spaces" {
+    let sp = fn() { store.space_signal(key_by()).get() }
+    let current = fn() { store.active_space_id.get() == key_by() }
+    // (the Profile it is in, by the name the person gave it)
+    let line = fn() {
+      let pid = sp().profile_id
+      let pr = store.profile_signal(pid).get()
+      let profile = if pr.name != "" { pr.name } else { pid }
+      if current() { "Current · " + profile } else { profile }
+    }
+    zan_lib_row(host, key_by, lit, fn() { "Space " + sp().name }, act, fn(b) { zan_lib_space_tile(b, fn() { zan_space_theme_of(store, key_by()) }) }, fn() { sp().name }, line,
+      acts_w=fn() { if current() && !store.is_off_the_record.get() { 24.0 } else { 0.0 } },
+      acts=fn(a) {
+        a.show(fn() { current() && !store.is_off_the_record.get() }, at_once=true, fn(e : view::View) -> Unit {
+          zan_dl_icon_btn(e, fn() { "Edit Theme of Space " + sp().name }, fn() { "palette" }, fn() { zan_open_space_theme(store) })
+        })
+      },
+    )
+  } else if sec == "boosts" {
+    let find = fn() { boost_find(store, key_by()).unwrap_or(BoostItem::blank(key_by())) }
+    let boost = signals::signal(signals::untracked(find))
+    host.reacts(find, fn(v) { boost.set(v) }, at_start=false)
+    let bo = fn() { boost.get() }
+    let line = fn() { let b = bo(); if b.enabled { boost_summary(b) } else { "Off · " + boost_summary(b) } }
+    zan_lib_row(host, key_by, lit, fn() { key_by() + ", " + line() }, act,
+      fn(b) { let _ = shell_ui::shell_favicon_tile(b, key_by, size=ZAN_LIB_TILE, awaits_cached=true, scope_by=fn() { store.favicon_scope.get() }) },
+      key_by, line, acts_w=fn() { 38.0 },
+      acts=fn(a) { let _ = shell_ui::sk_switch(a, fn() { bo().enabled }, fn(on) { boost_turn(store, signals::untracked(key_by), on) }, fn() { "Boost " + key_by() }) },
+    )
+  } else {
+    let ar = fn() { store.archived_signal(key_by()).get() }
+    zan_lib_row(host, key_by, lit, fn() { "Restore " + ar().title }, act,
+      fn(b) { let _ = shell_ui::shell_favicon_tile(b, fn() { ar().url }, size=ZAN_LIB_TILE, awaits_cached=true, scope_by=fn() { store.favicon_scope.get() }) },
+      fn() { ar().title }, fn() { shell_ui::shell_url_parts(ar().url).0 },
+    )
+  }
+}
+
+/// What a section with nothing to list (or nothing the search finds) says: its glyph over a short line.
+fn zan_lib_empty(page : view::View, sec : String, glyph : String, q : () -> String) -> Unit {
+  let _ = page.fill().center().gap(view::Live::Is(8.0)).points(view::Live::Is(false)).padding(view::Live::Is((8.0, 0.0, 8.0, 48.0)))
+  let _ = shell_ui::shell_icon(page, glyph, size=22.0, color_by=fn() { shell_ui::shell_frame_ink_secondary(lg::is_dark_in(page)) })
+  let _ = <ui::Text in={page} size={12.0} lines={2} color_by=>{shell_ui::shell_frame_ink_secondary(lg::is_dark_in(page))} text_by=>{
+    let s = q()
+    if s != "" { "No results for “" + s + "”" }
+    else if sec == "downloads" { "No downloads yet" }
+    else if sec == "boosts" { "No Boosts yet" }
+    else if sec == "archive" { "No archived tabs" }
+    else { "No Spaces" }
+  } />
+}
+
+/// A quiet button under a list (All Downloads, Manage Boosts): its glyph and its words in the dimmed ink, the hover wash.
+fn zan_lib_foot_btn(parent : view::View, words : String, glyph : String, act : () -> Unit) -> Unit {
+  let _ = headless::button(parent, fn() { words }, fn(_v) { act() }, fn(b : view::View, btn : headless::Button) -> Unit {
+    let hover_t = shell_ui::shell_fade(b, fn() { btn.hovered() || btn.pressed() })
+    let _ = b
+    .row(view::Live::Is(true))
+    .lines_up(view::Live::Is(Some(view::Along::Middle)))
+    .height(view::Live::Is(Some(32.0)))
+    .padding(view::Live::Is((10.0, 0.0, 10.0, 0.0)))
+    .gap(view::Live::Is(8.0))
+    .radius(view::Live::Is(12.0))
+    .rigid()
+    .ground(view::Live::By(fn() { lg::alpha(shell_ui::shell_wash_hover(lg::is_dark_in(b)), hover_t()) }))
+    .focus_ring(view::Live::By(fn() { Some((2.0, 0.0, lg::surface_in(b).accent)) }))
+    .ring_inset(true)
+    shell_ui::shell_press(b, fn() { btn.pressed() })
+    let ink = fn() { shell_ui::shell_frame_ink_secondary(lg::is_dark_in(b)) }
+    let _ = shell_ui::shell_icon(b, glyph, size=15.0, color_by=ink)
+    let _ = <ui::Text in={b} size={12.0} weight={500} lines={1} color_by=>{ink()} text={words} />
+  })
+}
+
+/// The Library in the sidebar's cover `slot` (from its top row's end, `top` down from the sidebar's top, to just above
+/// its foot's bar; as wide as the sidebar): its rail at the sidebar's start and the shown section's search and list
+/// beside it, `trailing` in from its end as the tab rows are; taking the presses on it while it is open, what it covers
+/// taking none (shell_ui's ShellCover). It comes in as Arc's does: the sidebar's ground first (over 120ms), the list gliding in from
+/// the right on it, the rail just after from the left; it goes the other way, the words first. Reduced motion: it fades.
+pub fn build_zan_library(
+  slot : view::View,
+  root : view::View,
+  store : SidebarStore,
+  model : shell_ui::ShellModel,
+  top : () -> Double,
+  trailing : () -> Double,
+  window_frame : () -> (Double, Double, Double, Double),
+  opener : signals::Ref[Option[(view::NodeId, Bool)]],
+) -> Unit {
+  // (kept while the sidebar lives: the section last shown; each opening and each section starts its search empty)
+  let shown = signals::signal("downloads")
+  let ff = ui::Field::new()
+  let open = fn() { store.library_open.get() }
+  let _ = slot.presses(view::Live::By(open))
+  slot.show(open, leave=200.0, fn(lv : view::View) -> Unit {
+    // (the search field, as it is made)
+    let field_v : signals::Ref[Option[view::View]] = signals::ref_new(None)
+    // Each opening (a press again while it is on its way out too) starts its search empty and gives it the keys:
+    // opened by the keys, to the search; by the pointer, to the Library (no caret till the search is pressed).
+    let arrive = fn() {
+      if signals::untracked(fn() { ff.text() }) != "" { ff.set("") }
+      if opener.v is Some((_, true)) && field_v.v is Some(f) {
+        f.ask_focus(visible=true) |> ignore
+      } else {
+        lv.ask_focus(visible=false) |> ignore
+      }
+    }
+    let was_leaving = signals::ref_new(false)
+    let ground_a = motion::NodeWay::new(0.0)
+    let list_a = motion::NodeWay::new(0.0)
+    let rail_a = motion::NodeWay::new(0.0)
+    let glide = fn(way : motion::NodeWay, ms : Double, delay : Double) {
+      way.go(lv, 1.0, shell_ui::shell_spec(ms, ease=shell_ui::shell_ease_emil()).delayed(delay), reduced_fade_ms=shell_ui::MO_REDUCED_MS)
+    }
+    lv.reacts(fn() { lv.leaving() }, fn(going : Bool) -> Unit {
+      if going {
+        was_leaving.v = true
+        shell_ui::shell_go(list_a, lv, 0.0, 110.0)
+        shell_ui::shell_go(rail_a, lv, 0.0, 110.0)
+        ground_a.go(lv, 0.0, shell_ui::shell_spec(120.0).delayed(70.0), reduced_fade_ms=shell_ui::MO_REDUCED_MS)
+      } else {
+        shell_ui::shell_go(ground_a, lv, 1.0, 120.0)
+        glide(list_a, 260.0, 40.0)
+        glide(rail_a, 260.0, 90.0)
+        if was_leaving.v {
+          was_leaving.v = false
+          arrive()
+        }
+      }
+    })
+    let moves = fn() { !ui::reduced_motion() }
+    let _ = lv
+    .over(view::Live::Is(true))
+    .row(view::Live::Is(true))
+    .padding(view::Live::By(fn() { (0.0, 0.0, trailing(), 0.0) }))
+    .cursor(view::Live::Is(Some(view::Cursor::Arrow)))
+    .on_press(fn() -> Unit { () })
+    .says(view::Live::Is(Some(view::said(view::Role::Group, label="Library"))))
+    let _ = lv.box(fn(g : view::View) -> Unit {
+      let _ = g.over(view::Live::Is(true)).points(view::Live::Is(false)).alpha(view::Live::By(fn() { ground_a.shown(lv) }))
+      zan_sidebar_ground(g, root, model, window_frame, top)
+    })
+
+    // What the list shows: the section's keys as the search leaves them; the row the arrows are on.
+    let keys = signals::computed(fn(_) -> Array[String] { zan_lib_keys(store, shown.get(), ff.text().trim()) })
+    let lit : signals::Keyed[String] = signals::keyed()
+    let lit_key : signals::Ref[String] = signals::ref_new("")
+    let set_lit = fn(k : String) { lit_key.v = k; lit.set(if k == "" { [] } else { [k] }) }
+    lv.reacts(fn() { (shown.get(), ff.text()) }, fn(_) { set_lit("") }, at_start=false)
+    // (a row gone from the list, restored, finished or deleted, is no longer the one the arrows are on)
+    lv.reacts(fn() { keys.get() }, fn(ks) { if lit_key.v != "" && !ks.contains(lit_key.v) { set_lit("") } }, at_start=false)
+    // (the list shown now, to bring the row the arrows reach into view)
+    let list_now : signals::Ref[Option[(view::Scroll, view::View)]] = signals::ref_new(None)
+    let step = fn(by : Int) -> Bool {
+      let ks = keys.get()
+      if ks.length() == 0 { return false }
+      let mut i = -1
+      for j, k in ks { if k == lit_key.v { i = j } }
+      let n = if i < 0 { if by > 0 { 0 } else { ks.length() - 1 } } else { (i + by).max(0).min(ks.length() - 1) }
+      set_lit(ks[n])
+      if list_now.v is Some((sc, vp)) {
+        let (_, _, _, h) = vp.placed_now()
+        let rh = zan_lib_row_h(shown.get())
+        let y = n.to_double() * (rh + ZAN_LIB_GAP)
+        let at = sc.drawn_now()
+        if y < at { sc.put(y) } else if y + rh > at + h { sc.put(y + rh - h) }
+      }
+      true
+    }
+    // ↑ ↓ along the list, Enter on the row they are on (with none, the first the search found), Escape clears the
+    // search, then closes the Library.
+    let on_key = fn(k : view::Key) -> Bool {
+      if k.mods != 0 || ff.composing() { return false }
+      if k.code == ui::key_code_down { return step(1) }
+      if k.code == ui::key_code_up { return step(-1) }
+      if k.code == ui::key_code_enter {
+        let ks = keys.get()
+        let key = if lit_key.v != "" { lit_key.v } else if ff.text().trim() != "" && ks.length() > 0 { ks[0] } else { "" }
+        if key == "" || !ks.contains(key) { return false }
+        zan_lib_act(store, shown.get(), key)
+        return true
+      }
+      if k.code == ui::key_escape {
+        if ff.text() != "" { ff.set("") } else { zan_library_close(store, root, opener) }
+        return true
+      }
+      false
+    }
+    lv.focusable(true, keys=0) |> ignore
+    lv.on_focused_key(on_key) |> ignore
+    let pick = fn(id : String) {
+      if shown.get() != id {
+        ff.set("")
+        shown.set(id)
+      }
+    }
+
+    // The rail: the sections, at the middle of its height.
+    let _ = lv.box(fn(rail : view::View) -> Unit {
+      let _ = rail
+      .width(view::Live::By(fn() { Some(zan_lib_rail_w(root.window_w())) }))
+      .rigid()
+      .lies_along(view::Live::Is(view::Lies::Middle))
+      .lines_up(view::Live::Is(Some(view::Along::Middle)))
+      .padding(view::Live::Is((8.0, 0.0, 4.0, 0.0)))
+      .gap(view::Live::Is(4.0))
+      .alpha(view::Live::By(fn() { rail_a.shown(lv) }))
+      .offset(view::Live::By(fn() { (if moves() { -12.0 * (1.0 - rail_a.shown(lv)) } else { 0.0 }, 0.0) }))
+      for sec in zan_lib_sections() { zan_lib_rail_item(rail, root, model, sec, shown, pick) }
+    })
+
+    // The shown section: its search, its list (or what it has none of), what leads on from it.
+    let _ = lv.box(fn(col : view::View) -> Unit {
+      let _ = col
+      .grow(view::Live::Is(1.0))
+      .basis(view::Live::Is(Some(0.0)))
+      .min_width(view::Live::Is(Some(0.0)))
+      .min_height(view::Live::Is(Some(0.0)))
+      .gap(view::Live::Is(6.0))
+      .alpha(view::Live::By(fn() { list_a.shown(lv) * ground_a.shown(lv) }))
+      .offset(view::Live::By(fn() { (if moves() { 24.0 * (1.0 - list_a.shown(lv)) } else { 0.0 }, 0.0) }))
+      shell_ui::shell_search_bar(col, ff, fn() { "Search " + zan_lib_section(shown.get()).1 + "…" }, "Search Library", on_field=fn(f : view::View) {
+        field_v.v = Some(f)
+        f.on_focused_key_first(on_key) |> ignore
+      })
+      let first = signals::ref_new(true)
+      let _ = col.box(fn(area : view::View) -> Unit {
+        let _ = area.grow(view::Live::Is(1.0)).basis(view::Live::Is(Some(0.0))).min_height(view::Live::Is(Some(0.0))).clips(view::Live::Is(true))
+        area.pick(fn() { shown.get() }, at_once=true, fn(page : view::View, sec : String) -> Unit {
+          // (a section switched to rises 6pt into place as it fades in over 160ms; the first comes with the Library)
+          let way = motion::NodeWay::new(if first.v { 1.0 } else { 0.0 })
+          first.v = false
+          shell_ui::shell_go(way, page, 1.0, 160.0, ease=shell_ui::shell_ease_emil())
+          let _ = page.fill()
+          .alpha(view::Live::By(fn() { way.shown(page) }))
+          .offset(view::Live::By(fn() { (0.0, if moves() { 6.0 * (1.0 - way.shown(page)) } else { 0.0 }) }))
+          .says(view::Live::Is(Some(view::said(view::Role::Group, label=zan_lib_section(sec).1))))
+          let glyph = zan_lib_section(sec).2
+          page.show(fn() { keys.get().length() == 0 }, at_once=true, fn(e : view::View) -> Unit {
+            zan_lib_empty(e, sec, glyph, fn() { ff.text().trim() })
+          })
+          page.show(fn() { keys.get().length() > 0 }, at_once=true, fn(lst : view::View) -> Unit {
+            let sc = view::Scroll::new()
+            let _ = lst.fill().box(fn(vp : view::View) -> Unit {
+              list_now.v = Some((sc, vp))
+              vp.owns(fn() { if list_now.v is Some((_, v)) && v.id() == vp.id() { list_now.v = None } }) |> ignore
+              let _ = vp.scrolls_reused(sc, fn() { keys.get() }, fn(row_host : view::View, key_by : () -> String) -> Unit {
+                zan_lib_row_for(row_host, store, sec, key_by, lit)
+              }, est=zan_lib_row_h(sec), gap=ZAN_LIB_GAP, slop=ui::touch_slop(), bar=ui::tree_scroll_bar()).fill()
+            })
+          })
+        })
+      })
+      col.pick(fn() { shown.get() }, at_once=true, fn(ft : view::View, sec : String) -> Unit {
+        let _ = ft.rigid().padding(view::Live::Is((0.0, 0.0, 0.0, 2.0)))
+        if sec == "downloads" {
+          zan_lib_foot_btn(ft, "All Downloads", shell_ui::ICON_DOWNLOAD, fn() { (store.invoke)("executeCommand", json_obj_str("command", "openDownloads")) })
+        } else if sec == "spaces" {
+          // (the Profiles and every setting: Settings' own page)
+          ft.show(fn() { !store.is_off_the_record.get() }, at_once=true, fn(st : view::View) -> Unit {
+            zan_lib_foot_btn(st, "Settings", shell_ui::ICON_SETTINGS, fn() { (store.invoke)("openCommandOverlay", json_obj_overlay("settings", "all")) })
+          })
+        } else if sec == "boosts" {
+          ft.show(fn() { !store.is_off_the_record.get() }, at_once=true, fn(mb : view::View) -> Unit {
+            zan_lib_foot_btn(mb, "Manage Boosts", shell_ui::ICON_SETTINGS, fn() { boosts_manage_open(store) })
+          })
+        }
+      })
+    })
+    arrive()
+  })
+}

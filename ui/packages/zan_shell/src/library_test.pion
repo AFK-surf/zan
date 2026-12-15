@@ -1,0 +1,381 @@
+// The Library over the sidebar: a press on the foot's Library lays it over everything between the top row and the
+// foot, its rail of Downloads, Spaces, Boosts and Archived Tabs beside the shown one's search and list; each row does
+// what the host already does for it; the keys move along it, Enter acts, Escape clears the search and then closes it,
+// the focus back on the Library. It never lies under the downloads' preview, and it rests at 0 Hz.
+
+import "lg"
+import "ui"
+import "view"
+
+/// A sidebar with something in every section: three Spaces (two themed, one in another Profile), four downloads (one
+/// running), three Boosts (one off) and five archived tabs, the oldest first as the host sends them.
+fn lib_snapshot(downloads~ : Bool = true, extra~ : String = "") -> SidebarSnapshot {
+  let theme = fn(c : String) { ",\"theme\":{\"points\":[{\"x\":0.6,\"y\":0.3,\"color\":\"" + c + "\"}],\"mode\":\"auto\",\"grain\":0,\"intensity\":0.8}" }
+  let spaces = "[{\"id\":\"sp-a\",\"name\":\"Home\",\"profileId\":\"Default\"" + theme("#e8a33d") + "},{\"id\":\"sp-b\",\"name\":\"Work\",\"profileId\":\"Default\"" + theme("#3a6fd8") +
+    "},{\"id\":\"sp-c\",\"name\":\"Reading\",\"profileId\":\"p2\"}]"
+  let dl = if downloads {
+    ",\"downloads\":{\"activeCount\":1,\"aggregatePercent\":41,\"items\":[" + [
+      dp_item(60, "Zan-0.5.2-arm64.dmg", "in_progress", 68000000L, 41, 0.0, can_open=false),
+      dp_item(59, "Quarterly Report.pdf", "complete", 164887776L, 100, 23.0 * 3600000.0),
+      dp_item(58, "sky-preview.mp4", "complete", 164887776L, 100, 98.0 * 3600000.0),
+      dp_item(57, "photos-2026.zip", "complete", 164887776L, 100, 340.0 * 3600000.0, can_open=false),
+    ].join(",") + "]}"
+  } else { "" }
+  let boosts = ",\"boosts\":[{\"host\":\"docs.example.com\",\"enabled\":true,\"colorHex\":\"#3a6fd8\",\"zappedSelectors\":[\".ad\",\".banner\"]},{\"host\":\"news.example.com\",\"enabled\":false,\"fontFamily\":\"mono\"},{\"host\":\"mail.example.com\",\"enabled\":true,\"invert\":true}]"
+  let archived : Array[String] = []
+  for i, t in ["Old Spec", "Design Review Notes", "Flight Booking", "Recipe: Lemon Tart", "Weekly Metrics"] {
+    archived.push("{\"id\":\"ar-\{i}\",\"title\":\"" + t + "\",\"url\":\"https://site\{i}.example.com/page\"}")
+  }
+  parse_snapshot_json(
+    "{\"activeProfileId\":\"Default\",\"activeSpaceId\":\"sp-a\",\"activeTabId\":1,\"profiles\":[{\"id\":\"Default\",\"name\":\"Personal\",\"active\":true},{\"id\":\"p2\",\"name\":\"Studio\"}],\"spaces\":" + spaces +
+    ",\"tabs\":[{\"id\":1,\"title\":\"Alpha\",\"url\":\"https://alpha.test/\",\"spaceId\":\"sp-a\"},{\"id\":2,\"title\":\"Beta\",\"url\":\"https://beta.test/\",\"spaceId\":\"sp-a\"}]" +
+    dl + boosts + ",\"archivedTabs\":[" + archived.join(",") + "]" + extra + "}",
+  )
+}
+
+fn lib_tester(store : SidebarStore, w : Double, keys~ : Bool = false) -> ui::Tester {
+  if keys {
+    ui::Tester::tree(fn(root : view::View) -> Unit { build_sidebar_view(root, store) }, w=w, h=720.0, platform=3, keys=3, theme=lg::ui_theme, fanout_limit=64)
+  } else {
+    ui::Tester::tree(fn(root : view::View) -> Unit { build_sidebar_view(root, store) }, w=w, h=720.0, theme=lg::ui_theme, fanout_limit=64)
+  }
+}
+
+fn lib_store(id : Int, calls : Array[String], downloads~ : Bool = true) -> SidebarStore {
+  let store = SidebarStore::new(id, fn(m : String, p : String) { if m != "setFrameColor" { calls.push(m + ":" + p) } }, fn(_, _, _, _) { () })
+  store.apply_snapshot(lib_snapshot(downloads=downloads))
+  store
+}
+
+fn lib_open(t : ui::Tester, section~ : String = "") -> Unit {
+  t.click(view::Role::Button, label="Library")
+  t.run_for(400.0)
+  if section != "" {
+    t.click(view::Role::Button, label=section)
+    t.run_for(300.0)
+  }
+}
+
+/// The labels of the list's rows, top to bottom.
+fn lib_rows(t : ui::Tester, prefix : String) -> Array[String] {
+  let out : Array[(Double, String)] = []
+  for n in t.all(view::Role::Button, within=t.get(view::Role::Group, label="Library")) {
+    if n.label.starts_with(prefix) { out.push((n.rect.1, n.label)) }
+  }
+  let labels : Array[String] = []
+  while out.length() > 0 {
+    let mut k = 0
+    for i, e in out { if e.0 < out[k].0 { k = i } }
+    labels.push(out[k].1)
+    let _ = out.remove(k)
+  }
+  labels
+}
+
+test "Library: over the sidebar between its top row and its foot, its four sections on the rail, each listing what the host says, whole light and dark at 320/280/240/180pt" {
+  let appearance = lg::dark_override()
+  with_zan_test_globals(fn() {
+    for w in [320.0, 280.0, 240.0, 180.0] {
+      let calls : Array[String] = []
+      let store = lib_store(5601, calls)
+      let t = lib_tester(store, w)
+      t.draw()
+      let (_, top_y, _, top_h) = t.get(view::Role::Button, label="Toggle Sidebar").rect
+      lib_open(t)
+      debug_assert(store.library_open.get(), "\{w}: a press on the Library opens it")
+      let (lx, ly, lw, lh) = t.get(view::Role::Group, label="Library").rect
+      let (_, fy, _, _) = t.get(view::Role::Button, label="Library").rect
+      debug_assert(lx == 0.0 && lw == w && ly >= top_y + top_h && ly + lh <= fy - 4.0, "\{w}: under the top row, across the sidebar, above the foot (\{lx},\{ly} \{lw}x\{lh})")
+      // (the top row and the foot stay: the window still moves by its strip, the Library button closes it)
+      for lbl in ["Toggle Sidebar", "Back", "Library", "Create New"] {
+        debug_assert(t.query(view::Role::Button, label=lbl) is Some(_), "\{w}: '\{lbl}' stays")
+      }
+      // The rail: its sections down its middle, apart, the shown one first; their names only where the sidebar has
+      // room for them.
+      let mut last = 0.0
+      for sec in ["Downloads", "Spaces", "Boosts", "Archived Tabs"] {
+        let (rx, ry, rw, rh) = t.get(view::Role::Button, label=sec).rect
+        debug_assert(rx >= 8.0 && rx + rw <= zan_lib_rail_w(w) && ry > last && rh >= 36.0, "\{w}: '\{sec}' on the rail in order (\{rx},\{ry} \{rw}x\{rh})")
+        last = ry + rh
+        debug_assert(fd_words(t).contains("|" + sec + "|") == (w >= 280.0), "\{w}: '\{sec}' named on the rail only where there is room")
+      }
+      // (each name whole on its item, none cut short)
+      for d in t.drawn_words_found() {
+        let (r, _, _, txt, _) = d
+        if txt == "Archived Tabs" || txt == "Downloads" {
+          let (ink_w, _) = ui::host_words_measure(txt, r.words_look, -1.0, 1.0)
+          debug_assert(r.w >= ink_w, "\{w}: '\{txt}' whole on the rail (allotted=\{r.w} full=\{ink_w})")
+        }
+      }
+      debug_assert(t.get(view::Role::Button, label="Downloads").value == "Selected", "\{w}: Downloads, the first, shown")
+      debug_assert(t.query(view::Role::Group, label="Downloads") is Some(_), "\{w}: the Downloads list")
+      debug_assert(lib_rows(t, "Zan-0.5.2").length() == 1 && t.query(view::Role::Button, label="Quarterly Report.pdf, 23 hours ago") is Some(_), "\{w}: the downloads, as the preview says them")
+      fd_audit(t, "library downloads \{w}")
+
+      t.click(view::Role::Button, label="Spaces")
+      t.run_for(300.0)
+      debug_assert(t.get(view::Role::Button, label="Spaces").value == "Selected" && t.get(view::Role::Button, label="Downloads").value == "", "\{w}: Spaces shown")
+      debug_assert(lib_rows(t, "Space ") == ["Space Home", "Space Work", "Space Reading"], "\{w}: every Space in order: " + lib_rows(t, "Space ").join(","))
+      if w >= 240.0 {
+        for txt in ["Current · Personal", "Personal", "Studio"] { debug_assert(t.find(txt) is Some(_), "\{w}: '\{txt}' said under its Space") }
+      }
+      debug_assert(t.query(view::Role::Button, label="Edit Theme of Space Home") is Some(_) && t.query(view::Role::Button, label="Edit Theme of Space Work") is None, "\{w}: the current Space's theme, on its row alone")
+      fd_audit(t, "library spaces \{w}")
+
+      t.click(view::Role::Button, label="Boosts")
+      t.run_for(300.0)
+      debug_assert(lib_rows(t, "docs.example.com").length() == 1 && lib_rows(t, "news.example.com, Off") .length() == 1, "\{w}: the Boosts, one off")
+      debug_assert(t.query(view::Role::Switch, label="Boost docs.example.com", checked=view::Check::On) is Some(_) && t.query(view::Role::Switch, label="Boost news.example.com", checked=view::Check::Off) is Some(_), "\{w}: their switches say which are on")
+      fd_audit(t, "library boosts \{w}")
+
+      t.click(view::Role::Button, label="Archived Tabs")
+      t.run_for(300.0)
+      debug_assert(lib_rows(t, "Restore ") == ["Restore Weekly Metrics", "Restore Recipe: Lemon Tart", "Restore Flight Booking", "Restore Design Review Notes", "Restore Old Spec"], "\{w}: the archived tabs, the newest first: " + lib_rows(t, "Restore ").join(","))
+      fd_audit(t, "library archive \{w}")
+      let sent : Array[String] = []
+      for c in calls { if !c.starts_with("setAddressAnchor") { sent.push(c) } }
+      debug_assert(sent.length() == 0, "\{w}: looking sends nothing: " + sent.join(","))
+      t.dispose()
+    }
+  })
+  debug_assert(lg::dark_override() == appearance, "the test must preserve the caller's appearance override")
+}
+
+test "Library: each row does what the host already does: a Space goes to it and the Library closes, its theme, a Boost turned off, Settings' Boosts, a tab restored" {
+  with_zan_test_globals(fn() {
+    let calls : Array[String] = []
+    let store = lib_store(5602, calls)
+    let t = lib_tester(store, 280.0)
+    t.draw()
+    lib_open(t, section="Spaces")
+    calls.clear()
+    t.click(view::Role::Button, label="Edit Theme of Space Home")
+    t.draw()
+    debug_assert(calls.contains("openCommandOverlay:" + json_obj_overlay("spaceTheme", "all")), "Edit Theme: " + calls.join(","))
+    calls.clear()
+    t.click(view::Role::Button, label="Space Reading", within=t.get(view::Role::Group, label="Library"))
+    t.run_for(400.0)
+    debug_assert(calls == ["showProfileInWindow:" + json_obj_space_switch("p2", "sp-c")] && !store.library_open.get(), "a Space: switched to, the Library closed: " + calls.join(","))
+    lib_open(t, section="Boosts")
+    calls.clear()
+    t.click(view::Role::Switch, label="Boost docs.example.com")
+    t.draw()
+    debug_assert(calls == ["toggleBoost:{\"host\":\"docs.example.com\",\"enabled\":false}"], "a Boost turned off: " + calls.join(","))
+    debug_assert(lib_rows(t, "docs.example.com, Off").length() == 1, "and says so at once")
+    calls.clear()
+    t.click(view::Role::Button, label="Manage Boosts")
+    t.draw()
+    debug_assert(calls == ["openCommandOverlay:" + json_obj_overlay("settings", "all")] && zan_settings_boosts_ask.get().2, "Manage Boosts asks Settings for its Boosts page: " + calls.join(","))
+    calls.clear()
+    t.click(view::Role::Button, label="news.example.com, Off · Mono")
+    t.draw()
+    debug_assert(calls == ["openCommandOverlay:" + json_obj_overlay("settings", "all")], "a Boost's row: Settings' Boosts: " + calls.join(","))
+    t.click(view::Role::Button, label="Archived Tabs")
+    t.run_for(300.0)
+    calls.clear()
+    t.click(view::Role::Button, label="Restore Flight Booking")
+    t.draw()
+    debug_assert(calls == ["restoreArchivedTab:{\"id\":\"ar-2\"}"] && store.library_open.get(), "a tab restored, the Library open: " + calls.join(","))
+    t.dispose()
+  })
+}
+
+test "Library: the search finds in the shown section, says when it finds nothing; the arrows light a row, Enter does it, Escape clears it and then closes, the focus back on the button" {
+  with_zan_test_globals(fn() {
+    let calls : Array[String] = []
+    let store = lib_store(5603, calls)
+    let t = lib_tester(store, 280.0, keys=true)
+    t.draw()
+    lib_open(t, section="Archived Tabs")
+    t.click(view::Role::TextField, label="Search Library")
+    t.type_text("re")
+    t.run_for(200.0)
+    debug_assert(lib_rows(t, "Restore ") == ["Restore Recipe: Lemon Tart", "Restore Design Review Notes"], "by title: " + lib_rows(t, "Restore ").join(","))
+    t.type_text("zz")
+    t.run_for(200.0)
+    debug_assert(lib_rows(t, "Restore ").length() == 0 && t.find("No results for “rezz”") is Some(_), "nothing found, said so")
+    fd_audit(t, "library no results")
+    for _ in 0..<4 { t.key(ui::key_code_backspace) }
+    t.type_text("site3")
+    t.run_for(200.0)
+    debug_assert(lib_rows(t, "Restore ") == ["Restore Recipe: Lemon Tart"], "by address: " + lib_rows(t, "Restore ").join(","))
+    // Enter with no row lit: the first found.
+    calls.clear()
+    t.key(ui::key_code_enter)
+    t.draw()
+    debug_assert(calls == ["restoreArchivedTab:{\"id\":\"ar-3\"}"], "Enter: the first found: " + calls.join(","))
+    // Escape clears the search, the list whole again; the arrows light the rows down and up, Enter does the lit one.
+    t.key(ui::key_escape)
+    t.run_for(200.0)
+    debug_assert(store.library_open.get() && lib_rows(t, "Restore ").length() == 5, "Escape clears the search first")
+    t.key(ui::key_code_down)
+    t.key(ui::key_code_down)
+    t.key(ui::key_code_down)
+    t.key(ui::key_code_up)
+    t.draw()
+    calls.clear()
+    t.key(ui::key_code_enter)
+    t.draw()
+    debug_assert(calls == ["restoreArchivedTab:{\"id\":\"ar-3\"}"], "the second row lit: " + calls.join(","))
+    // Another section starts its search empty.
+    t.type_text("work")
+    t.click(view::Role::Button, label="Spaces")
+    t.run_for(300.0)
+    debug_assert(t.get(view::Role::TextField, label="Search Library").value == "" && lib_rows(t, "Space ").length() == 3, "a section switched to: its search empty ('\{t.get(view::Role::TextField, label="Search Library").value}', \{lib_rows(t, "Space ").length()})")
+    t.click(view::Role::TextField, label="Search Library")
+    t.type_text("work")
+    t.run_for(200.0)
+    debug_assert(lib_rows(t, "Space ") == ["Space Work"], "Spaces by name: " + lib_rows(t, "Space ").join(","))
+    t.key(ui::key_escape)
+    t.key(ui::key_escape)
+    t.run_for(400.0)
+    debug_assert(!store.library_open.get(), "a second Escape closes the Library")
+    let on = match t.focused() { Some(n) => n.label, None => "" }
+    debug_assert(on == "Library", "the focus back on the Library, got '\{on}'")
+    t.dispose()
+  })
+}
+
+test "Library: it covers the tabs under it (no hover, no press through it), never with the downloads' preview, glides in and out and rests at 0 Hz" {
+  with_zan_test_globals(fn() {
+    let calls : Array[String] = []
+    let store = lib_store(5604, calls)
+    let t = lib_tester(store, 280.0)
+    t.draw()
+    t.run_for(300.0)
+    let (_, by, _, bh) = t.get(view::Role::Button, label="Beta").rect
+    // The preview lifted by resting on the Library goes as it opens.
+    dp_rest_on(t, "Library")
+    t.run_for(600.0)
+    debug_assert(t.query(view::Role::Group, label="Recent Downloads") is Some(_), "the preview first")
+    t.click(view::Role::Button, label="Library")
+    // (its first frames: on its way in, the list not yet where it rests)
+    t.frame(ms=1000.0 / 60.0)
+    t.frame(ms=1000.0 / 60.0)
+    let (x0, _, _, _) = t.get(view::Role::TextField, label="Search Library").rect
+    t.run_for(500.0)
+    let (x1, _, _, _) = t.get(view::Role::TextField, label="Search Library").rect
+    debug_assert(x0 > x1 + 4.0, "the list glides in from the right (\{x0} -> \{x1})")
+    debug_assert(store.library_open.get() && t.query(view::Role::Group, label="Recent Downloads") is None, "the Library, the preview gone")
+    ifg_assert_strict_zero_hz(t, "library open, at rest")
+    // Over a tab under it (beside the rail's sections): no press reaches the tab.
+    calls.clear()
+    t.move_to(24.0, by + bh / 2.0)
+    t.button_down(24.0, by + bh / 2.0, 0)
+    t.button_up(24.0, by + bh / 2.0, 0)
+    t.draw()
+    debug_assert(calls.length() == 0, "a press on the Library over a tab reaches no tab: " + calls.join(","))
+    // Resting on the Library button while it is open lifts nothing.
+    dp_rest_on(t, "Library")
+    t.run_for(600.0)
+    debug_assert(t.query(view::Role::Group, label="Recent Downloads") is None, "no preview over the Library")
+    t.click(view::Role::Button, label="Library")
+    t.frame(ms=1000.0 / 60.0)
+    debug_assert(t.find("All Downloads") is Some(_), "on its way out")
+    t.run_for(400.0)
+    debug_assert(t.query(view::Role::Group, label="Library") is None && t.query(view::Role::Button, label="Beta") is Some(_), "gone, the tabs back")
+    ifg_assert_strict_zero_hz(t, "library closed, at rest")
+    // Reduced motion: it only fades.
+    t.set_reduce_motion(true)
+    t.move_to(140.0, 100.0)
+    t.click(view::Role::Button, label="Library")
+    t.frame(ms=1000.0 / 60.0)
+    let (r0, _, _, _) = t.get(view::Role::TextField, label="Search Library").rect
+    t.run_for(400.0)
+    let (r1, _, _, _) = t.get(view::Role::TextField, label="Search Library").rect
+    debug_assert(r0 == r1, "reduced motion: no glide (\{r0} vs \{r1})")
+    t.dispose()
+  })
+}
+
+test "Library: the Icon Rail has no room for it; switching to the rail closes it" {
+  with_zan_test_globals(fn() {
+    let calls : Array[String] = []
+    let store = lib_store(5605, calls)
+    let t = lib_tester(store, 280.0)
+    t.draw()
+    lib_open(t)
+    store.sidebar_mode.set(SIDEBAR_MODE_ICON_RAIL)
+    t.run_for(400.0)
+    debug_assert(!store.library_open.get() && t.query(view::Role::Group, label="Library") is None, "the Icon Rail: closed")
+    t.dispose()
+  })
+}
+
+test "Library: what it covers is out of reach (no press, no Tab, nothing read out); a foot menu over it closes it and works" {
+  with_zan_test_globals(fn() {
+    let calls : Array[String] = []
+    let store = lib_store(5606, calls)
+    let t = lib_tester(store, 280.0, keys=true)
+    t.draw()
+    debug_assert(t.query(view::Role::Button, label="Alpha") is Some(_) && t.query(view::Role::Button, label="New Tab") is Some(_), "the tabs, before")
+    lib_open(t)
+    for lbl in ["Alpha", "Beta", "New Tab"] {
+      debug_assert(t.query(view::Role::Button, label=lbl) is None, "'\{lbl}' under the Library is read out by none")
+    }
+    debug_assert(t.query(view::Role::Region, label="Address Bar Host") is None, "nor the address")
+    // (Tab goes round the Library, the top row and the foot, never into what it covers)
+    for i in 0..<24 {
+      t.tab()
+      t.draw()
+      let on = match t.focused() { Some(n) => n.label, None => "" }
+      debug_assert(on != "Alpha" && on != "Beta" && on != "New Tab" && !on.starts_with("Hide Pinned Tabs"), "Tab \{i}: '\{on}' is not under the Library")
+    }
+    // Create New's menu: the Library goes, the menu's rows work.
+    calls.clear()
+    t.click(view::Role::Button, label="Create New")
+    t.run_for(300.0)
+    debug_assert(!store.library_open.get() && store.context_menu_kind.get() == "create", "Create New's menu, the Library closed")
+    t.click(view::Role::Button, label="New Tab", within=t.get(view::Role::Region, label="Sidebar Context Menu"))
+    t.draw()
+    debug_assert(calls.contains("createTab:{}"), "its New Tab makes a tab: " + calls.join(","))
+    t.dispose()
+  })
+}
+
+test "Library: a row gone from the list is lit no longer; Spaces found by their Profile; Settings from the Spaces; open again on its way out starts afresh" {
+  with_zan_test_globals(fn() {
+    let calls : Array[String] = []
+    let store = lib_store(5607, calls)
+    let t = lib_tester(store, 280.0, keys=true)
+    t.draw()
+    lib_open(t, section="Archived Tabs")
+    t.click(view::Role::TextField, label="Search Library")
+    t.key(ui::key_code_down)
+    calls.clear()
+    t.key(ui::key_code_enter)
+    t.draw()
+    debug_assert(calls == ["restoreArchivedTab:{\"id\":\"ar-4\"}"], "the first restored: " + calls.join(","))
+    // (the host takes it out of the archive: Enter again restores nothing twice)
+    let left : Array[String] = []
+    for i, ti in ["Old Spec", "Design Review Notes", "Flight Booking", "Recipe: Lemon Tart"] {
+      left.push("{\"id\":\"ar-\{i}\",\"title\":\"" + ti + "\",\"url\":\"https://site\{i}.example.com/page\"}")
+    }
+    store.apply_snapshot(lib_snapshot(extra=",\"archivedTabs\":[" + left.join(",") + "]"))
+    t.draw()
+    calls.clear()
+    t.key(ui::key_code_enter)
+    t.draw()
+    debug_assert(calls.length() == 0, "a gone row is not restored again: " + calls.join(","))
+    // Spaces, by their Profile's name; Settings at their foot.
+    t.click(view::Role::Button, label="Spaces")
+    t.run_for(300.0)
+    t.click(view::Role::TextField, label="Search Library")
+    t.type_text("studio")
+    t.run_for(200.0)
+    debug_assert(lib_rows(t, "Space ") == ["Space Reading"], "by its Profile: " + lib_rows(t, "Space ").join(","))
+    calls.clear()
+    t.click(view::Role::Button, label="Settings")
+    t.draw()
+    debug_assert(calls == ["openCommandOverlay:" + json_obj_overlay("settings", "all")], "Settings: " + calls.join(","))
+    // Closed, and opened again before it has gone: its search empty, the keys its own.
+    t.click(view::Role::Button, label="Library")
+    t.frame(ms=1000.0 / 60.0)
+    t.frame(ms=1000.0 / 60.0)
+    t.click(view::Role::Button, label="Library")
+    t.run_for(400.0)
+    debug_assert(store.library_open.get() && t.get(view::Role::TextField, label="Search Library").value == "", "afresh: '\{t.get(view::Role::TextField, label="Search Library").value}'")
+    debug_assert(lib_rows(t, "Space ").length() == 3, "every Space again")
+    t.dispose()
+  })
+}

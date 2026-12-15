@@ -1,6 +1,6 @@
 // The Library button's hover preview of the downloads: the pointer resting on the button lifts the recent downloads over the
 // sidebar, the newest nearest the button, each saying when it came (or, from a host that does not say, its size); the
-// pointer may cross onto the rows and press one; leaving closes it, a press on the button gives the full list instead,
+// pointer may cross onto the rows and press one; leaving closes it, a press on the button opens the Library instead,
 // and nothing downloaded opens nothing. At rest, open or closed, it asks for no frames.
 
 import "lg"
@@ -111,16 +111,16 @@ test "downloads peek: resting on the Library lifts the five newest over the side
     debug_assert(t.query(view::Role::Button, label=rows[4]) is None, "leaving: gone after it")
     ifg_assert_strict_zero_hz(t, "peek closed, at rest")
 
-    // A press on the button opens the Library's menu, the preview gone (never both).
+    // A press on the button opens the Library, the preview gone (never both).
     dp_rest_on(t, "Library")
     t.run_for(400.0)
     debug_assert(t.query(view::Role::Button, label=rows[4]) is Some(_), "open again")
     t.click(view::Role::Button, label="Library")
     t.run_for(400.0)
-    debug_assert(store.context_menu_kind.get() == "library" && t.query(view::Role::Button, label=rows[4]) is None, "the menu, not the preview")
+    debug_assert(store.library_open.get() && t.query(view::Role::Group, label="Recent Downloads") is None, "the Library, not the preview")
     t.click(view::Role::Button, label="Library")
     t.run_for(400.0)
-    debug_assert(store.context_menu_kind.get() == "" && t.query(view::Role::Button, label=rows[4]) is None, "a second press closes it, the preview not back till the pointer comes again")
+    debug_assert(!store.library_open.get() && t.query(view::Role::Group, label="Recent Downloads") is None, "a second press closes it, the preview not back till the pointer comes again")
     t.move_to(140.0, 100.0)
     t.run_for(300.0)
     dp_rest_on(t, "Library")
@@ -169,36 +169,34 @@ test "downloads peek: nothing downloaded opens nothing; a running one says its p
   debug_assert(lg::dark_override() == appearance, "the test must preserve the caller's appearance override")
 }
 
-test "downloads peek: never over the Library's menus or the archive, nor back as the Library closes its own downloads card" {
+test "downloads peek: never over the Library or a menu, nor back as the Library closes" {
   with_zan_test_globals(fn() {
     let store = SidebarStore::new(5313, fn(_, _) { () }, fn(_, _, _, _) { () })
     store.apply_snapshot(fd_snapshot(downloads=dp_downloads()))
     let t = fd_tester(store, 280.0)
     t.draw()
     let newest = "Comma-Staging-247-arm64-mac.dmg, 23 hours ago"
-    // The Library, its Downloads, the Library again (the card closed, the pointer on the button): no preview.
+    // The Library, then the Library again (closed, the pointer on the button): no preview, open or closed.
     t.click(view::Role::Button, label="Library")
-    t.run_for(200.0)
-    t.click(view::Role::Button, label="Downloads")
-    t.run_for(200.0)
-    debug_assert(store.context_menu_kind.get() == "downloads" && t.query(view::Role::Button, label=newest) is None, "the card, no preview")
+    t.run_for(500.0)
+    debug_assert(store.library_open.get() && t.query(view::Role::Group, label="Recent Downloads") is None, "the Library, no preview")
     t.click(view::Role::Button, label="Library")
-    t.run_for(400.0)
-    debug_assert(store.context_menu_kind.get() == "" && t.query(view::Role::Button, label=newest) is None, "closed by the Library: no preview")
-    // The archive open over the sidebar: resting on the Library lifts nothing.
+    t.run_for(500.0)
+    debug_assert(!store.library_open.get() && t.query(view::Role::Group, label="Recent Downloads") is None, "closed by the Library: no preview")
+    // Create New's menu open: resting on the Library lifts nothing.
     t.move_to(140.0, 100.0)
     t.run_for(300.0)
-    store.archive_drawer_open.set(true)
-    t.draw()
+    t.click(view::Role::Button, label="Create New")
+    t.run_for(200.0)
     dp_rest_on(t, "Library")
     t.run_for(500.0)
-    debug_assert(t.query(view::Role::Button, label=newest) is None, "with the archive open: no preview")
-    store.archive_drawer_open.set(false)
+    debug_assert(t.query(view::Role::Button, label=newest) is None, "with a menu open: no preview")
+    store.close_context_menu(at_once=true)
     t.move_to(140.0, 100.0)
     t.run_for(300.0)
     dp_rest_on(t, "Library")
     t.run_for(500.0)
-    debug_assert(t.query(view::Role::Button, label=newest) is Some(_), "the archive closed: the preview again")
+    debug_assert(t.query(view::Role::Button, label=newest) is Some(_), "the menu closed: the preview again")
     t.dispose()
   })
 }

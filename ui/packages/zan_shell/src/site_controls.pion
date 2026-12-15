@@ -31,7 +31,7 @@ fn site_controls_toggle(store : SidebarStore, opener : signals::Ref[Option[(view
   opener.v = Some((button.id(), keys))
   let next = !store.extensions_menu_open.untracked()
   if next {
-    store.archive_drawer_open.set(false)
+    store.library_open.set(false)
     zan_close_inline_creators(store)
     store.close_context_menu()
     boost_close(store)
