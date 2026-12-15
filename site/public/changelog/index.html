@@ -19,6 +19,22 @@
   </header>
 
   <main class="cl-list">
+    <article class="cl-entry" id="v0.5.1">
+      <div class="cl-meta">
+        <span class="cl-ver">v0.5.1</span>
+        <time class="cl-date" datetime="2026-12-15">December 15, 2026</time>
+        <span class="cl-chip">Chromium 160</span>
+      </div>
+      <h2 class="cl-summary">Idle CPU/GPU/VRAM cuts, in-place Peek dismissal with link-anchored motion, deferred split-drag activation, and Pion/Invar runtime upgrades</h2>
+      <ul class="cl-items">
+        <li><strong>Idle CPU, GPU, and memory reduction (#488, #492, #494)</strong>: Switched tab and Peek loading indicators to <code>ShouldShowLoadingUI()</code> so idle tabs stay at 0 Hz instead of continuously repainting; disabled speculative background renderer preloading by default and backed off idle watchdog/process probes with immediate action wake-ups; enabled on-demand Windows D3D11 glyph atlas growth (<code>-60 MiB</code> startup VRAM), hidden-surface GPU memory reclamation (<code>clear_visual</code>) on macOS/Windows, per-window macOS frame pacing, and bounded Apple font caches.</li>
+        <li><strong>Peek dismissal, motion, and Windows rail sync (#491)</strong>: Dismiss Peek pages with <code>beforeunload</code> prompts in place without promoting to a full tab; added an opaque themed rounded card backing on the first frame, link-anchored <code>0.40×</code> open/close motion with softer <code>0.68</code> backdrop dimming, zero-jump closing from the Confirm pill, deferred <code>beforeunload</code> promotion guards, and Windows VSync-pumped Peek rail rendering.</li>
+        <li><strong>Split View drag activation (#490)</strong>: Deferred sidebar tab activation until a pointer press resolves to a click so dragging an inactive tab into Split View keeps the current active page undisturbed.</li>
+        <li><strong>Native JSON &amp; infrastructure cleanup (#484, #485, #486, #487, #489, #493)</strong>: Migrated all native UI JSON serialization and snapshot parsing to Pion <code>std/json</code> (removing the hand-written <code>SnapJson</code> parser and <code>invar/codec</code> dependency) and retired Windows flyout <code>SetWindowPos</code> and <code>ReleaseCapture</code> host workarounds onto first-class Invar embed primitives.</li>
+        <li><strong>Engine</strong>: Rebuilt <code>darwin-arm64</code> and <code>win32-x64</code> hosts on Chromium <code>160.0.8195.19</code> (<code>7e302bb1</code>) with Pion <code>c5b127c0</code> (<code>pion_rt_trim</code>, SIMD <code>std/json</code> scan, inline <code>Bytes</code>, parallel compile speedups) and Invar <code>9130fe4d</code> (compact 192B/128B node slabs, interned <code>Look</code>/<code>flex::Style</code>, off-thread text shaping across macOS/Windows/Linux, and deferred reveal snapshot release), with <code>0.5.0 → 0.5.1</code> <code>.zdelta</code> patches (<code>9.3 MiB</code> macOS / <code>17.9 MiB</code> Windows).</li>
+      </ul>
+    </article>
+
     <article class="cl-entry" id="v0.5.0">
       <div class="cl-meta">
         <span class="cl-ver">v0.5.0</span>
