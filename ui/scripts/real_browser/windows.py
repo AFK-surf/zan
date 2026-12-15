@@ -20,6 +20,14 @@ MOUSE_FLAGS = {"left": (0x0002, 0x0004), "right": (0x0008, 0x0010), "middle": (0
 CLOSED_WINDOW_HRESULTS = (-2147220991, -2147024809)
 
 
+def _is_transient_uia_error(error):
+    """An element vanished mid-enumeration: UIA_E_ELEMENTNOTAVAILABLE, or pywinauto's
+    find_wrapper looking up the None control_type of an element already gone."""
+    if isinstance(error, COMError):
+        return error.hresult == -2147220991
+    return isinstance(error, KeyError) and error.args == (None,)
+
+
 # Win64 ABI layouts (winuser.h): MOUSEINPUT is 32 bytes, INPUT is 40.
 class MOUSEINPUT(Structure):
     _fields_ = [("dx", c_int32), ("dy", c_int32), ("mouseData", c_uint32),
@@ -125,8 +133,8 @@ class DesktopInput:
                 value = self.field_value(fields[0])
                 if win32gui.GetForegroundWindow() == window and fields[0].element_info.element.CurrentHasKeyboardFocus:
                     return window, value
-        except COMError as error:
-            if error.hresult != -2147220991:
+        except (COMError, KeyError) as error:
+            if not _is_transient_uia_error(error):
                 raise
 
     def settings_panel(self, roles):
@@ -153,8 +161,8 @@ class DesktopInput:
                     value = self.field_value(el)
             if win32gui.GetForegroundWindow() == window:
                 return window, items, focus, value
-        except COMError as error:
-            if error.hresult != -2147220991:
+        except (COMError, KeyError) as error:
+            if not _is_transient_uia_error(error):
                 raise
 
     def find(self, label, *, within=None, buttons_only=False):
@@ -166,8 +174,8 @@ class DesktopInput:
                 return [el for root in roots for el in root.descendants(title=label)
                         if (not buttons_only or el.element_info.control_type == "Button")
                         and el.is_visible() and el.rectangle().width() > 0 and el.rectangle().height() > 0]
-            except COMError as error:
-                if error.hresult != -2147220991 or attempt == 2:
+            except (COMError, KeyError) as error:
+                if not _is_transient_uia_error(error) or attempt == 2:
                     raise
                 time.sleep(.05)
 
