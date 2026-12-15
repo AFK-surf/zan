@@ -7,6 +7,7 @@
 
 namespace zan {
 void SetChildMonitoringActive(bool active);
+void WakeChildMonitoring();
 // One observer per browser window. All active windows share a single probe.
 class HeartbeatWindow : public views::WidgetObserver {
  public:

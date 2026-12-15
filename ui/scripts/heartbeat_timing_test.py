@@ -58,20 +58,21 @@ cpp+=r'''
 int main(){
  static uint32_t action=0;
  Probe idle; idle.action_=[](){return action;};now_us=100;idle.Start();idle.worker.run();
- assert(idle.worker.delay.us==200000);
- now_us+=200000;idle.worker.run();assert(rows.empty());
- now_us+=60000;idle.ui.run();action=4;now_us+=140000;idle.worker.run();
- assert(rows.size()==1 && rows.back().e.duration_us==260000);
+ assert(idle.worker.delay.us==2000000);
+ now_us+=2000000;idle.worker.run();assert(rows.empty());
+ assert(idle.worker.delay.us==32000);
+ now_us+=60000;idle.ui.run();action=4;now_us+=32000;idle.worker.run();
+ assert(rows.size()==1 && rows.back().e.duration_us==2060000);
  assert(idle.worker.delay.us==32000);
  idle.ui.run();action=0;now_us+=32000;idle.worker.run();
- assert(idle.worker.delay.us==200000);
+ assert(idle.worker.delay.us==2000000);
  rows.clear();
  Probe first;
  first.action_=[](){return action;};
  first.Start();
  first.worker.run();
  first.ui.run();
- assert(first.worker.delay.us==200000);
+ assert(first.worker.delay.us==2000000);
  now_us+=50000;
  action=4;
  auto stale=std::move(first.worker.next);
