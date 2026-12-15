@@ -177,15 +177,13 @@ static int pred_toolbar_toggled(void* ctx) {
   return g_toolbar_toggle_count >= *(const int*)ctx + 1;
 }
 
-static void pump_ms(DWORD min_quiet_ms) {
+static void pump_ms_until(DWORD min_quiet_ms, DWORD hard_end) {
   // Pure Win32 message loop — NO manual host tick polling (proves WM_APP /
   // WM_TIMER drive embedded frames autonomously!). Extend the quiet window if
   // a single DispatchMessageW stalls >= 30ms (e.g. WARP software present, given
-  // GetTickCount()'s 15.6ms resolution), up to a hard 2500ms cap. Check bounds
+  // GetTickCount()'s 15.6ms resolution), up to the caller's deadline. Check bounds
   // before every dispatch so a steady message stream cannot overrun the deadline.
-  DWORD start = GetTickCount();
-  DWORD hard_end = start + (min_quiet_ms > 2500 ? min_quiet_ms : 2500);
-  DWORD quiet_end = start + min_quiet_ms;
+  DWORD quiet_end = GetTickCount() + min_quiet_ms;
   for (;;) {
     DWORD now = GetTickCount();
     if ((int32_t)(now - quiet_end) >= 0 || (int32_t)(now - hard_end) >= 0) {
@@ -204,6 +202,10 @@ static void pump_ms(DWORD min_quiet_ms) {
       Sleep(8);
     }
   }
+}
+
+static void pump_ms(DWORD min_quiet_ms) {
+  pump_ms_until(min_quiet_ms, GetTickCount() + (min_quiet_ms > 2500 ? min_quiet_ms : 2500));
 }
 
 static int pump_until(smoke_pred_fn pred, void* ctx, DWORD max_ms) {
@@ -443,6 +445,45 @@ static int capture_rect_colorrefs(HDC screen, int x0, int y0, int r, COLORREF* o
   return ok;
 }
 
+// The first opaque surface has no composed callback. Its ground can stay at
+// RGB(237, 234, 229) while WIC decodes "zan-sidebar-paper-light" asynchronously.
+// Wait for the paper to appear and settle before measuring over both backgrounds.
+static void wait_card_settled(HWND parent, int r, zan_invar_tick_fn tick, DWORD max_ms) {
+  if (r <= 0) return;
+  const DWORD start = GetTickCount();
+  HBRUSH brush = CreateSolidBrush(kParentColors[0]);
+  if (!brush) {
+    fprintf(stderr, "[corner] before: could not create background brush\n");
+    return;
+  }
+  LONG_PTR previous = SetClassLongPtrW(parent, GCLP_HBRBACKGROUND, (LONG_PTR)brush);
+  RedrawWindow(parent, NULL, NULL, RDW_INVALIDATE | RDW_ERASE | RDW_UPDATENOW);
+  if (r > 64) r = 64;  // Match sample_corner's capture bounds.
+  COLORREF prev = CLR_INVALID;
+  int matches = 0;
+  while (GetTickCount() - start < max_ms) {
+    tick();
+    pump_ms_until(40, start + max_ms);
+    if (GetTickCount() - start >= max_ms) break;
+    POINT inner = {r - 1, r - 1};
+    COLORREF c;
+    HDC screen = GetDC(NULL);
+    if (!screen || !ClientToScreen(g_card, &inner) || !capture_rect_colorrefs(screen, inner.x, inner.y, 1, &c))
+      c = CLR_INVALID;
+    if (screen) ReleaseDC(NULL, screen);
+    const int card = c != CLR_INVALID && GetRValue(c) + GetGValue(c) + GetBValue(c) > 120 &&
+                     !near_color(c, kParentColors[0]) && !near_color(c, kParentColors[1]) &&
+                     !near_color(c, RGB(237, 234, 229));
+    matches = card && c == prev ? matches + 1 : 0;
+    prev = c;
+    if (matches == 3) break;
+  }
+  SetClassLongPtrW(parent, GCLP_HBRBACKGROUND, previous);
+  DeleteObject(brush);
+  printf("[corner] before %s after %lums (%06lx)\n", matches == 3 ? "settled" : "timed out",
+         (unsigned long)(GetTickCount() - start), (unsigned long)prev);
+}
+
 // The r x r top-left corner over each parent color: how much of the parent shows through each pixel (percent).
 static CornerLook sample_corner(const char* label, HWND parent, int r, zan_invar_tick_fn tick) {
   static COLORREF px[2][64 * 64];
@@ -559,6 +600,7 @@ static int run_sidebar_corners(HMODULE dll, const ZanInvarHostVtable* vt, zan_in
   if (!g_card) return 0;
   push(sid, kCardSnapshot, (uint32_t)strlen(kCardSnapshot));
   card_region(g_card, r, 0);
+  wait_card_settled(parent, r, tick, 3000);
   CornerLook before = sample_corner("before", parent, r, tick);
   park_card(g_card, sid, detach);
 
