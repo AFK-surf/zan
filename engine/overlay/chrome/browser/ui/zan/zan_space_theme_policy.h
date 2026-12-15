@@ -127,6 +127,155 @@ inline std::string SpaceThemeAccent(const SpaceTheme& theme) {
   return theme.points.empty() ? std::string() : theme.points.front().color;
 }
 
+// A Space's icon (`createSpace`'s optional `icon`), as the shell draws it
+// beside the Space's name: "icon:<name>" (a glyph of the shell's own set:
+// lower-case letters and digits, single inner dashes), or one emoji sequence
+// (UTF-8, at most kMaxSpaceIconCodePoints code points): emoji joined by U+200D,
+// each a pictograph with an optional U+FE0F and skin tone, a keycap
+// ([0-9#*] U+FE0F? U+20E3), a pair of regional indicators (a flag), or a black
+// flag and its tag letters. Anything else (words, controls, spaces, bidi or
+// other invisible marks, a lone joiner or selector) is refused.
+inline constexpr size_t kMaxSpaceIconBytes = 64;
+inline constexpr size_t kMaxSpaceIconGlyphName = 40;
+inline constexpr size_t kMaxSpaceIconCodePoints = 16;
+
+namespace space_theme_detail {
+
+// The code point starting at `s[*i]` (advancing `*i`), or -1 where the bytes
+// are not shortest-form UTF-8 of a scalar value.
+constexpr long NextCodePoint(std::string_view s, size_t* i) noexcept {
+  const auto b = static_cast<unsigned char>(s[*i]);
+  size_t n = b < 0x80 ? 0 : (b & 0xE0) == 0xC0 ? 1 : (b & 0xF0) == 0xE0 ? 2
+             : (b & 0xF8) == 0xF0 ? 3 : 4;
+  // (its continuation bytes must all be there: `*i` is before the end)
+  if (n == 4 || n >= s.size() - *i) {
+    return -1;
+  }
+  long cp = n == 0 ? b : b & (0x3F >> n);
+  for (size_t k = 1; k <= n; ++k) {
+    const auto c = static_cast<unsigned char>(s[*i + k]);
+    if ((c & 0xC0) != 0x80) {
+      return -1;
+    }
+    cp = (cp << 6) | (c & 0x3F);
+  }
+  const long least = n == 0 ? 0 : n == 1 ? 0x80 : n == 2 ? 0x800 : 0x10000;
+  if (cp < least || cp > 0x10FFFF || (cp >= 0xD800 && cp <= 0xDFFF)) {
+    return -1;
+  }
+  *i += n + 1;
+  return cp;
+}
+
+constexpr bool In(long cp, long lo, long hi) { return cp >= lo && cp <= hi; }
+constexpr bool IsRegional(long cp) { return In(cp, 0x1F1E6, 0x1F1FF); }
+constexpr bool IsSkinTone(long cp) { return In(cp, 0x1F3FB, 0x1F3FF); }
+constexpr bool IsTagLetter(long cp) { return In(cp, 0xE0020, 0xE007E); }
+constexpr bool IsKeycapBase(long cp) {
+  return In(cp, '0', '9') || cp == '#' || cp == '*';
+}
+
+// A pictograph an emoji element starts with (Unicode's emoji blocks and the
+// symbols outside them that are emoji), not a modifier or flag part.
+constexpr bool IsPictograph(long cp) noexcept {
+  return cp == 0xA9 || cp == 0xAE || cp == 0x203C || cp == 0x2049 ||
+         cp == 0x2122 || cp == 0x2139 || In(cp, 0x2194, 0x2199) ||
+         In(cp, 0x21A9, 0x21AA) || In(cp, 0x231A, 0x231B) || cp == 0x2328 ||
+         cp == 0x23CF || In(cp, 0x23E9, 0x23F3) || In(cp, 0x23F8, 0x23FA) ||
+         cp == 0x24C2 || In(cp, 0x25AA, 0x25AB) || cp == 0x25B6 ||
+         cp == 0x25C0 || In(cp, 0x25FB, 0x25FE) || In(cp, 0x2600, 0x27BF) ||
+         In(cp, 0x2934, 0x2935) || In(cp, 0x2B05, 0x2B07) ||
+         In(cp, 0x2B1B, 0x2B1C) || cp == 0x2B50 || cp == 0x2B55 ||
+         cp == 0x3030 || cp == 0x303D || cp == 0x3297 || cp == 0x3299 ||
+         (In(cp, 0x1F000, 0x1FAFF) && !IsRegional(cp) && !IsSkinTone(cp));
+}
+
+// Reads one emoji element of `cps` from `*i` (advancing it); false if none.
+inline bool EmojiElement(const std::vector<long>& cps, size_t* i) {
+  const size_t n = cps.size();
+  const auto at = [&](size_t k) { return k < n ? cps[k] : -1L; };
+  const long c = at(*i);
+  if (IsKeycapBase(c)) {
+    size_t k = *i + 1 + (at(*i + 1) == 0xFE0F ? 1 : 0);
+    if (at(k) != 0x20E3) {
+      return false;
+    }
+    *i = k + 1;
+    return true;
+  }
+  if (IsRegional(c)) {
+    if (!IsRegional(at(*i + 1))) {
+      return false;
+    }
+    *i += 2;
+    return true;
+  }
+  if (c == 0x1F3F4 && IsTagLetter(at(*i + 1))) {
+    size_t k = *i + 1;
+    while (IsTagLetter(at(k))) {
+      ++k;
+    }
+    if (at(k) != 0xE007F) {
+      return false;
+    }
+    *i = k + 1;
+    return true;
+  }
+  if (!IsPictograph(c)) {
+    return false;
+  }
+  *i += 1 + (at(*i + 1) == 0xFE0F ? 1 : 0);
+  *i += IsSkinTone(at(*i)) ? 1 : 0;
+  return true;
+}
+
+}  // namespace space_theme_detail
+
+// `raw` as the Space keeps it, or "" when it is not an icon to keep.
+inline std::string NormalizeSpaceIcon(std::string_view raw) {
+  if (raw.empty() || raw.size() > kMaxSpaceIconBytes) {
+    return std::string();
+  }
+  constexpr std::string_view kGlyph = "icon:";
+  if (raw.starts_with(kGlyph)) {
+    const std::string_view name = raw.substr(kGlyph.size());
+    if (name.empty() || name.size() > kMaxSpaceIconGlyphName ||
+        name.front() == '-' || name.back() == '-' ||
+        name.find("--") != std::string_view::npos) {
+      return std::string();
+    }
+    for (char c : name) {
+      if (!((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-')) {
+        return std::string();
+      }
+    }
+    return std::string(raw);
+  }
+  std::vector<long> cps;
+  for (size_t i = 0; i < raw.size();) {
+    const long cp = space_theme_detail::NextCodePoint(raw, &i);
+    if (cp < 0 || cps.size() == kMaxSpaceIconCodePoints) {
+      return std::string();
+    }
+    cps.push_back(cp);
+  }
+  // Elements joined by U+200D, a joiner never first, last or doubled.
+  size_t i = 0;
+  if (!space_theme_detail::EmojiElement(cps, &i)) {
+    return std::string();
+  }
+  while (i < cps.size()) {
+    if (cps[i] != 0x200D) {
+      return std::string();
+    }
+    ++i;
+    if (!space_theme_detail::EmojiElement(cps, &i)) {
+      return std::string();
+    }
+  }
+  return std::string(raw);
+}
+
 }  // namespace zan
 
 #endif  // CHROME_BROWSER_UI_ZAN_ZAN_SPACE_THEME_POLICY_H_

@@ -58,6 +58,10 @@ class ZanOverlayWidget : public views::WidgetObserver {
                     const std::string& scope,
                     const std::string& initial_query = std::string());
   bool Hide();
+  // Hides the overlay only while it shows what the host asked for with
+  // `intent` (the sidebar leaving Create a Space closes the theme editor on its
+  // draft, never another surface opened since).
+  bool HideHostIntent(const std::string& intent);
   uint64_t root_revision() const { return root_revision_; }
   PopupSurface surface() const {
     return {invar_surface_id_, surface_instance_};

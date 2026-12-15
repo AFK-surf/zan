@@ -89,7 +89,9 @@ pub fn shell_icon_names() -> Array[String] {
     "refresh", "search", "search-filled", "settings", "settings-filled", "shield", "shield-filled", "sidebar",
     "sidebar-filled", "sliders", "sparkles-filled", "square", "star", "star-filled", "sun", "tab", "terminal",
     "trash", "undo", "user", "video", "volume", "volume-filled", "volume-mute", "volume-mute-filled", "window-filled", "zap",
-    "zap-filled",
+    "zap-filled", "heart-filled", "bell-filled", "home-filled", "sun-filled", "mail-filled", "chat-filled",
+    "calendar-filled", "server-filled", "key-filled", "tag-filled", "users-filled", "video-filled", "image-filled",
+    "mic-filled", "terminal-filled", "send-filled",
   ]
 }
 
@@ -169,5 +171,43 @@ pub fn shell_icon_by(
     .points(view::Live::Is(false))
     .shapes(view::Live::By(fn() { shell_icon_shapes(name_by(), size, 0x01010100L, weight=weight) }))
     .tint(view::Live::By(color_by), loc=loc)
+  })
+}
+
+///| The glyphs a Space can carry as its icon ("icon:<name>"), in the order Create a Space's Icon page shows them;
+///| each drawn filled (`<name>-filled`, ui/scripts/icon_map.txt).
+pub let SHELL_SPACE_ICONS : Array[String] = [
+  "heart", "star", "zap", "bell", "home", "bookmark", "folder", "globe", "moon", "sun", "code", "camera", "layers",
+  "sparkles", "inbox", "clock", "mail", "chat", "calendar", "server", "key", "tag", "users", "video", "image", "mic",
+  "terminal", "palette", "send", "lock",
+]
+
+///| The filled glyph of a Space's icon "icon:<name>" when `<name>` is one of SHELL_SPACE_ICONS, else None (an emoji,
+///| none, or a name this build does not know: drawn as no icon).
+pub fn shell_space_icon_glyph(icon : String) -> Option[String] {
+  if !icon.starts_with("icon:") { return None }
+  let name = icon.slice(5, icon.length())
+  for g in SHELL_SPACE_ICONS {
+    if g == name { return Some(shell_icon_filled(name)) }
+  }
+  None
+}
+
+///| A Space's icon in a `size` square: its glyph in `color_by`, or its emoji; nothing at all (no room taken) for none.
+pub fn shell_space_icon_mark(parent : view::View, icon_by : () -> String, size~ : Double, color_by~ : () -> Int64) -> Unit {
+  let shown = fn(icon : String) { shell_space_icon_glyph(icon) is Some(_) || icon != "" && !icon.starts_with("icon:") }
+  parent.show(fn() { shown(icon_by()) }, at_once=true, fn(slot : view::View) -> Unit {
+    // (an emoji's words never drawn past its square)
+    let _ = slot.width(size).height(size).shrink(0.0).center().points(false).clips(true)
+    slot.pick(icon_by, fn(face : view::View, icon : String) -> Unit {
+      match shell_space_icon_glyph(icon) {
+        Some(g) => {
+          let _ = shell_icon(face, g, size=size, color_by=color_by)
+        }
+        None => {
+          let _ = <ui::Text in={face} size={size * 0.86} lines={1} center text={icon} />
+        }
+      }
+    }, at_once=true, contents=true)
   })
 }

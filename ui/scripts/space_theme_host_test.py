@@ -11,8 +11,8 @@ ASan/UBSan where available:
   d) a theme that is missing or not an object, has no / four points, a point without x / y / color, a value out of
      0..1, a color that is no #RRGGBB, or an unknown mode is refused with its own code, and nothing is written;
   e) the sidebar gone before the store answers: no reply.
-It also checks the wiring the shell relies on: BuildSnapshot passes the Space's `theme` through, and the overlay
-accepts the `spaceTheme` intent with the sidebar's anchor.
+It also checks the wiring the shell relies on: BuildSnapshot passes the Space's `theme` and a valid `icon` through, and
+the overlay accepts the `spaceTheme` and `spaceThemeDraft` (Create a Space) intents with the sidebar's anchor.
 Evidence tier: Mock host (production code over a fake store and Profile).
 """
 
@@ -22,6 +22,7 @@ SIDEBAR_CC = (ZAN_DIR / "zan_invar_sidebar.cc").read_text(encoding="utf-8")
 OVERLAY_CC = (ZAN_DIR / "zan_overlay_widget.cc").read_text(encoding="utf-8")
 
 ITEM_PATCH = extract_braced(SIDEBAR_CC, "base::DictValue MakeCollectionItemPatch(")
+READ_THEME = extract_braced(SIDEBAR_CC, "std::string ReadSpaceThemeFields(")
 BRANCH = extract_braced(SIDEBAR_CC, '  if (method == "updateSpaceTheme")')
 
 HARNESS = r"""
@@ -355,10 +356,18 @@ def main() -> None:
     # The shell reads the Space's theme from the snapshot, and opens the editor through the overlay.
     snapshot = extract_braced(SIDEBAR_CC, "base::ListValue spaces_out;\n  for (const base::Value& item : cached_spaces_)")
     assert 'out.Set("theme", theme->Clone());' in snapshot, "BuildSnapshot must pass the Space's theme through"
+    assert '!NormalizeSpaceIcon(*icon).empty()) {\n        out.Set("icon", *icon);' in snapshot, "BuildSnapshot passes a valid icon"
     show = extract_braced(OVERLAY_CC, "bool ZanOverlayWidget::ShowFromHost(")
-    assert 'intent == "spaceTheme")' in show, "the overlay must accept the spaceTheme intent"
-    assert '(intent == "navigate" || intent == "spaceTheme") && invar_sidebar_' in show, "spaceTheme opens by the sidebar"
-    code = HARNESS.replace("ITEM_PATCH_SLOT", ITEM_PATCH).replace("BRANCH_SLOT", BRANCH)
+    assert 'intent == "spaceTheme" || intent == "spaceThemeDraft"' in show, "the overlay must accept both theme intents"
+    assert "settings\" || space_theme)" in show, "the overlay must keep the theme intents it accepts"
+    assert '(intent == "navigate" || space_theme) && invar_sidebar_' in show, "the theme editor opens by the sidebar"
+    # Create a Space's editor opens beside the whole sidebar (its capsule hidden), and only it is closed as it is left.
+    assert 'intent == "spaceThemeDraft"\n                     ? invar_sidebar_->SidebarAnchorInOverlay()' in show, "draft editor anchors on the sidebar"
+    close = extract_braced(SIDEBAR_CC, '  if (method == "closeSpaceThemeDraft")')
+    assert 'HideHostIntent(\n                               "spaceThemeDraft")' in close, "closeSpaceThemeDraft hides only the draft editor"
+    hide = extract_braced(OVERLAY_CC, "bool ZanOverlayWidget::HideHostIntent(")
+    assert 'last_overlay_request_.FindString("intent")' in hide and "*shown == intent && Hide()" in hide, "HideHostIntent checks the intent shown"
+    code = HARNESS.replace("ITEM_PATCH_SLOT", READ_THEME + "\n" + ITEM_PATCH).replace("BRANCH_SLOT", BRANCH)
     compile_and_run(code, "space_theme_host_test")
     print("SPACE_THEME_HOST_TEST_OK")
 

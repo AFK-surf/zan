@@ -16,6 +16,7 @@ fn with_zan_test_globals(run : () -> Unit, favicon_scopes~ : Array[String] = [])
     zan_boost_ask.set(boost_ask)
     zan_settings_boosts_ask.set(boosts_page_ask)
     shell_ui::space_theme_preview.set(None)
+    shell_ui::space_theme_drafts.set([])
   })
 }
 

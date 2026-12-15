@@ -209,6 +209,7 @@ pub fn zan_store_to_shell_model(
         accent_rgba: zan_space_accent_of(sp, idx),
         // A theme a person kept wins; else an empty set of points marks the automatic Paper appearance.
         theme: if !sp.theme.is_unset() { sp.theme } else if idx == 0 { proto::SpaceTheme::{ ..theme, points: [] } } else { theme },
+        icon: sp.icon,
       })
       idx = idx + 1
     }
@@ -219,6 +220,7 @@ pub fn zan_store_to_shell_model(
         name: "Default",
         accent_rgba: accent,
         theme: proto::SpaceTheme::{ ..theme, points: [] },
+        icon: "",
       })
     }
     out
@@ -686,6 +688,8 @@ fn handle_sidebar_intent(store : SidebarStore, intent : shell_ui::ShellIntent) -
       }
     }
     shell_ui::ShellIntent::SelectSpace(sid) => {
+      // (a Space picked while one lands: that one goes where the person asked, not to the one made)
+      zan_create_space_abort(store)
       let sp = store.space_signal(sid).untracked()
       let target_pid = if sp.profile_id != "" { sp.profile_id } else { "Default" }
       (store.invoke)("showProfileInWindow", json_obj_space_switch(target_pid, sid))
@@ -1037,23 +1041,10 @@ fn zan_submit_new_folder(store : SidebarStore, raw : String) -> Unit {
   }
 }
 
-fn zan_submit_new_space(store : SidebarStore, raw : String) -> Unit {
-  if store.is_off_the_record.untracked() || store.new_space_in_flight.v { return }
-  let trimmed = raw.trim()
-  if trimmed == "" { store.status_notice.set("Enter a space name"); store.sidebar_new_space_field.focus(); return }
-  store.new_space_in_flight.v = true
-  store.status_notice.set("")
-  (store.invoke)("createSpace", json_obj_str("name", trimmed))
-}
-
-fn zan_close_new_space(store : SidebarStore) -> Unit {
-  store.new_space_open.set(false); store.new_space_in_flight.v = false; store.new_space_epoch.v += 1
-  store.sidebar_new_space_field.set(""); store.status_notice.set("")
-}
-
 fn zan_close_inline_creators(store : SidebarStore) -> Unit {
   if store.new_folder_open.untracked() { store.new_folder_open.set(false); store.new_folder_field.set(""); store.status_notice.set("") }
   if store.new_space_open.untracked() { zan_close_new_space(store) }
+  zan_create_space_abort(store)
 }
 
 fn build_sidebar_folder_slots(sb : view::View, store : SidebarStore) -> Unit {
@@ -1134,30 +1125,6 @@ fn build_sidebar_folder_slots(sb : view::View, store : SidebarStore) -> Unit {
       )
     })
   })
-  // Inline Space creator opened by `Create New -> New Space` (submits `createSpace` directly to host).
-  sb.show(fn() { store.new_space_open.get() && !store.is_off_the_record.get() }, at_once=true, fn(box : view::View) -> Unit {
-    let close_sp = fn() { zan_close_new_space(store) }
-    let _ = box.margin(view::Live::Is((0.0, 6.0, 0.0, 2.0))).gap(view::Live::Is(6.0)).padding(view::Live::Is((6.0, 6.0, 6.0, 6.0))).radius(view::Live::Is(12.0)).rigid().ground(view::Live::By(fn() { shell_ui::shell_wash(lg::is_dark_in(box)) })).on_key(fn(k : view::Key) -> Bool {
-      if k.mods == 0 && k.code == ui::key_escape {
-        if store.sidebar_new_space_field.composing() { let c = store.sidebar_new_space_field.caret(); store.sidebar_new_space_field.set(store.sidebar_new_space_field.text()); store.sidebar_new_space_field.set_selection(c, c); return true }
-        close_sp(); true
-      } else { false }
-    })
-    let _ = box.box(fn(fw : view::View) -> Unit {
-      let _ = fw.height(view::Live::Is(Some(28.0))).padding(view::Live::Is((8.0, 4.0, 8.0, 4.0))).radius(view::Live::Is(12.0)).clips(view::Live::Is(true)).ground(view::Live::By(fn() { lg::surface_in(fw).card_secondary })).edge(view::Live::By(fn() { (lg::hairline_w, lg::surface_in(fw).separator) }))
-      let _ = ui::field(fw, store.sidebar_new_space_field, placeholder="Space name…", font_size=12.0, max_lines=1, enter_sends=true, label="New Space Name", colors_by=fn() {
-        let s = lg::surface_in(fw)
-        (s.ink, shell_ui::shell_frame_ink_secondary(lg::is_dark_in(fw)), s.accent)
-      }, submitted=fn(v : String) -> Unit { zan_submit_new_space(store, v) })
-    })
-    let _ = box.box(fn(acts : view::View) -> Unit {
-      let _ = acts.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::End)).gap(view::Live::Is(6.0)).rigid()
-      sidebar_flat_footer_btn(acts, fn() { "Cancel" }, close_sp)
-      sidebar_flat_footer_btn(acts, fn() { "Create Space" }, fn() { zan_submit_new_space(store, store.sidebar_new_space_field.text()) })
-    })
-  })
-
-
 }
 
 fn sidebar_url_is_copyable(url : String) -> Bool {
@@ -1430,7 +1397,7 @@ fn build_sidebar_context_menu(
       cm.show(fn() { !store.is_off_the_record.get() }, at_once=true, fn(sw : view::View) -> Unit {
         sidebar_ctx_row(sw, fn() { "New Space" }, fn() { shell_ui::ICON_LAYERS }, fn() {
           store.close_context_menu(); store.library_open.set(false); zan_close_inline_creators(store)
-          store.new_space_epoch.v += 1; store.new_space_in_flight.v = false; store.new_space_open.set(true); store.sidebar_new_space_field.focus()
+          zan_open_create_space(store)
         })
       })
       sidebar_ctx_row(cm, fn() { "New Folder" }, fn() { shell_ui::ICON_FOLDER }, fn() {
@@ -1842,6 +1809,9 @@ pub fn build_sidebar_view(root : view::View, store : SidebarStore) -> Unit {
   )
   // A private window takes no live Space theme preview (it keeps no themes of its own).
   root.reacts(fn() { store.is_off_the_record.get() }, fn(otr) { shell_ui::space_theme_preview_off.set(otr) }, at_start=true)
+  // (whose Create a Space draft this surface paints: its browser window's, dropped as the surface goes)
+  root.reacts(fn() { store.snapshot.get().window_id }, fn(w) { shell_ui::space_theme_window.set(w) }, at_start=true)
+  root.owns(fn() { shell_ui::space_theme_draft_put(store.snapshot.untracked().window_id, None) }) |> ignore
   // The active Space's appearance (Light / Dark forced by its theme, Auto: the app's) for this surface and the host
   // frame, as the embedded sidebar draws it.
   let spaced = shell_ui::shell_model_with_space_mode(model)
@@ -1906,6 +1876,10 @@ pub fn build_sidebar_view(root : view::View, store : SidebarStore) -> Unit {
     site_info_open: Some(fn() { store.extensions_menu_open.get() }),
     sidebar_folder_create_slot: Some(fn(sb : view::View) -> Unit {
       build_sidebar_folder_slots(sb, store)
+    }),
+    sidebar_takeover: Some(shell_ui::ShellSidebarTakeover::{
+      on: fn() { zan_create_space_on(store) },
+      body: fn(layer : view::View) -> Unit { build_create_space(layer, store) },
     }),
     on_tab_context: Some(fn(raw_id : String, button : view::View, m : view::Menu, by_keys : Bool) -> Unit {
       let mut next_kind = if raw_id.starts_with("fitem:") {
@@ -2126,9 +2100,8 @@ pub fn build_sidebar_view(root : view::View, store : SidebarStore) -> Unit {
         zan_library_close(store, root, library_opener)
         return true
       }
-      if store.new_space_open.untracked() {
-        if store.sidebar_new_space_field.composing() { let c = store.sidebar_new_space_field.caret(); store.sidebar_new_space_field.set(store.sidebar_new_space_field.text()); store.sidebar_new_space_field.set_selection(c, c); return true }
-        zan_close_new_space(store); return true
+      if zan_create_space_escape(store) {
+        return true
       }
       if store.new_folder_open.untracked() {
         if store.new_folder_field.composing() {

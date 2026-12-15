@@ -44,10 +44,22 @@ void TestStaleOrBadReportsCenter() {
   assert(AddressAnchorInOverlay({8, 52, 232.4, 36}, true, 0, 0, 240, 800));
 }
 
+void TestWholeSidebar() {
+  // The theme editor of Create a Space opens beside the whole sidebar, at once
+  // and after the capsule went (reported as none): the same rectangle.
+  const auto a = zan::SidebarAnchorInOverlay(true, 0, 38, 240, 762);
+  assert(a && a->x == 0 && a->y == 38 && a->w == 240 && a->h == 762);
+  assert(!zan::SidebarAnchorInOverlay(false, 0, 38, 240, 762));
+  assert(!zan::SidebarAnchorInOverlay(true, 0, 38, 0, 762));
+  assert(!zan::SidebarAnchorInOverlay(
+      true, std::numeric_limits<double>::quiet_NaN(), 38, 240, 762));
+}
+
 }  // namespace
 
 int main() {
   TestMovesIntoOverlaySpace();
+  TestWholeSidebar();
   TestNoCapsuleCenters();
   TestStaleOrBadReportsCenter();
   std::cout << "address_anchor_policy_test: OK\n";

@@ -80,6 +80,14 @@ pub struct ShellHostHooks {
   ///| The window's multi-selection of tab rows (Cmd/Ctrl and Shift clicks). Without it a click with them shows the
   ///| tab as a plain one does.
   pub tab_selection : Option[ShellTabSelection]
+  ///| What takes the sidebar over under its top row while `on` holds (Create a Space): the address, Essentials,
+  ///| the Space's name and its tabs fade out and take no input, kept as they are; the foot stays.
+  pub sidebar_takeover : Option[ShellSidebarTakeover]
+}
+
+pub struct ShellSidebarTakeover {
+  pub on : () -> Bool
+  pub body : (view::View) -> Unit
 }
 
 ///| What the sidebar's download row shows.
@@ -126,6 +134,7 @@ pub fn ShellHostHooks::empty() -> ShellHostHooks {
     pane_loading: None,
     active_tab_snap_id: None,
     tab_selection: None,
+    sidebar_takeover: None,
   }
 }
 
@@ -209,6 +218,15 @@ pub fn shell_traffic_light_inset(model : ShellModel) -> Double {
     Some(px) => if px > 0.0 { px } else { 0.0 }
     None => if ui::window_inset_now() { SHELL_TRAFFIC_LIGHT_INSET } else { 0.0 }
   }
+}
+
+///| The active Space's icon ("" for none).
+pub fn shell_space_icon(model : ShellModel) -> String {
+  let sid = model.active_space_id()
+  for sp in model.spaces() {
+    if sp.id == sid { return sp.icon }
+  }
+  ""
 }
 
 fn shell_space_name(model : ShellModel) -> String {
@@ -3499,6 +3517,8 @@ fn build_sidebar_contents(
     .in_use(view::Live::By(fn() { !covered() }))
     .hides(view::Live::By(covered))
   })
+  // (everything from here to the foot goes into what a takeover holds, when the host has one)
+  let sb = sidebar_takeover_host(sb, hooks)
   // 1. Top row: traffic-light clearance + navigation (docked only), then the address field.
   if include_top_row {
     match nav_row {
@@ -3753,14 +3773,22 @@ fn build_sidebar_contents(
       let _ = h.box(fn(nw : view::View) -> Unit {
         let _ = nw.grow(view::Live::Is(1.0)).basis(view::Live::Is(Some(SP_0))).min_width(view::Live::Is(Some(SP_0))).cut()
         let _ = nw.offset(view::Live::By(fn() { (25.0 * chev_t(), SP_0) }))
-        let _ = <ui::Text
-          in={nw}
-          size={TX_BODY}
-          weight={500}
-          lines={1}
-          color_by=>{sidebar_dimmed_ink(model.dark(), sidebar_paper())}
-          text_by=>{shell_space_name(model)}
-        />.allow_ellipsis(view::Live::Is(true))
+        .row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(SP_6))
+        // (the Space's icon, when it has one, before its name, in the name's ink)
+        shell_space_icon_mark(nw, fn() { shell_space_icon(model) }, size=IC_MD, color_by=fn() {
+          sidebar_dimmed_ink(model.dark(), sidebar_paper())
+        })
+        let _ = nw.box(fn(tw : view::View) -> Unit {
+          let _ = tw.grow(view::Live::Is(1.0)).basis(view::Live::Is(Some(SP_0))).min_width(view::Live::Is(Some(SP_0))).cut()
+          let _ = <ui::Text
+            in={tw}
+            size={TX_BODY}
+            weight={500}
+            lines={1}
+            color_by=>{sidebar_dimmed_ink(model.dark(), sidebar_paper())}
+            text_by=>{shell_space_name(model)}
+          />.allow_ellipsis(view::Live::Is(true))
+        })
       })
       match hooks {
         Some(hk) => match hk.on_space_header_click {
@@ -4303,6 +4331,62 @@ fn build_sidebar_contents(
 
   // 6. The held tab row, drawn last over the whole sidebar (outside the tab list's clip).
   build_tab_drag_ghost(outer, model, dr)
+}
+
+///| Whether the host's takeover holds the sidebar: what hovering reveals among the tabs (address actions, Clear) stays.
+fn sidebar_taken_over(hooks : Option[ShellHostHooks]) -> Bool {
+  hooks is Some(h) && h.sidebar_takeover is Some(t) && (t.on)()
+}
+
+///| The sidebar under its top row, and the host's takeover over it while on; returns the column the tabs go into. The
+///| tabs fade out over MO_DIALOG_OUT_MS, then the takeover comes in with an 8pt rise over MO_DIALOG_MS (back the other
+///| way round; never words over words). Under it the tabs stay built (scroll, folders, drags) but take no input, are
+///| not read out and, once faded, are laid out nowhere.
+fn sidebar_takeover_host(outer : view::View, hooks : Option[ShellHostHooks]) -> view::View {
+  guard hooks is Some(h) && h.sidebar_takeover is Some(t) else { return outer }
+  let host = outer.box(fn(h : view::View) -> Unit {
+    let _ = h.fill().min_height(view::Live::Is(Some(SP_0)))
+  })
+  let way = motion::NodeWay::new(if signals::untracked(t.on) { 1.0 } else { 0.0 })
+  // (the tabs laid out nowhere from the moment they have faded out, back as the takeover goes)
+  let gone = signals::signal(signals::untracked(t.on))
+  host.reacts(t.on, fn(on : Bool) -> Unit {
+    shell_go(way, host, if on { 1.0 } else { 0.0 }, MO_DIALOG_OUT_MS + MO_DIALOG_MS, ease=fn(x) { x })
+    if on {
+      let _ = host.at_moment(way.end(), fn() { if signals::untracked(t.on) { gone.set(true) } })
+    } else {
+      gone.set(false)
+    }
+  }, at_start=false)
+  let split = MO_DIALOG_OUT_MS / (MO_DIALOG_OUT_MS + MO_DIALOG_MS)
+  let tabs_t = fn() { dmath::min(1.0, way.shown(host) / split) }
+  let ease = shell_ease_out()
+  let over_t = fn() { ease(dmath::max(0.0, (way.shown(host) - split) / (1.0 - split))) }
+  let body = host.box(fn(b : view::View) -> Unit {
+    let _ = b
+    .fill()
+    .min_height(view::Live::Is(Some(SP_0)))
+    .gap(view::Live::Is(SP_0))
+    .alpha(view::Live::By(fn() { 1.0 - tabs_t() }))
+    .presses(view::Live::By(fn() { !(t.on)() }))
+    .hides(view::Live::By(t.on))
+    // (once faded out, laid out nowhere: nothing in it moves or is drawn unseen, the same nodes back as it returns)
+    .laid_nowhere(view::Live::By(fn() { gone.get() }))
+  })
+  host.show(fn() { (t.on)() || way.shown(host) > 0.0 }, fn(layer : view::View) -> Unit {
+    let _ = layer
+    .over(view::Live::Is(true), edges=(Some(SP_0), Some(SP_0), Some(SP_0), Some(SP_0)))
+    .alpha(view::Live::By(over_t))
+    .offset(view::Live::By(fn() {
+      let p = over_t()
+      if ui::reduced_motion() || p >= 1.0 { (SP_0, SP_0) } else { (SP_0, SP_8 * (1.0 - p)) }
+    }))
+    .presses(view::Live::By(t.on))
+    // (it takes the pointer over all of it: nothing of the tabs under it is hovered, a row's preview never set off)
+    .points(view::Live::By(t.on))
+    (t.body)(layer)
+  })
+  body
 }
 
 ///| The sidebar's foot (Zen's `#zen-sidebar-foot-buttons`, 32pt, 4pt apart): the host's button at its start, every
@@ -4906,7 +4990,7 @@ pub fn build_embedded_sidebar(
           bar_trailing_slot=bar_trailing_slot,
           bar_reserved=bar_reserved,
           bar_inset=fn() { eff_trailing_inset() - SHELL_DOCKED_TRAILING_INSET },
-          hovered=fn() { sb_hovered.get() && !covered() },
+          hovered=fn() { sb_hovered.get() && !covered() && !sidebar_taken_over(hooks) },
           sidebar_paper=sidebar_paper,
           windows_flyout=windows_flyout,
           covered=covered,
@@ -4926,7 +5010,7 @@ pub fn build_embedded_sidebar(
             p.show(addr_visible, at_once=true, fn(row : view::View) -> Unit {
               let _ = row.row(view::Live::Is(true)).rigid().height(view::Live::Is(Some(SHELL_ADDRESS_H)))
               .margin(view::Live::By(fn() { (if windows_flyout() { 3.0 } else { SP_0 }, SP_0, SP_0, 1.0) }))
-              build_address_capsule(row, model, emit, hooks, revealed=fn() { sb_hovered.get() && !covered() }, sidebar_paper=sidebar_paper, windows_flyout=windows_flyout)
+              build_address_capsule(row, model, emit, hooks, revealed=fn() { sb_hovered.get() && !covered() && !sidebar_taken_over(hooks) }, sidebar_paper=sidebar_paper, windows_flyout=windows_flyout)
             })
           }),
         )
