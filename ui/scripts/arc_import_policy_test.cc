@@ -6,7 +6,7 @@
 #include <cmath>
 #include <limits>
 #include <cstdio>
-#include <cstdlib>
+#include <sstream>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -191,7 +191,8 @@ class Reader {
       return std::nullopt;
     }
     j.type = Json::Type::kNumber;
-    j.number = std::strtod(std::string(s_.substr(start, pos_ - start)).c_str(), nullptr);
+    std::istringstream number(std::string(s_.substr(start, pos_ - start)));
+    if (!(number >> j.number) || !number.eof()) return std::nullopt;
     return j;
   }
 
@@ -277,7 +278,13 @@ constexpr char kArchive[] = R"JSON({"items": [
   "A2", {"id": "A2", "archivedAt": 787000001, "source": {"littleBrowser": {}},
          "sidebarItem": {"data": {"tab": {"savedURL": "https://little.example.com/"}}}},
   "A3", {"id": "A3", "archivedAt": 787000002, "source": {"space": {"_0": "S2"}},
-         "sidebarItem": {"data": {"tab": {"savedURL": "javascript:void(0)"}}}}]})JSON";
+         "sidebarItem": {"data": {"tab": {"savedURL": "javascript:void(0)"}}}},
+  "A4", {"id": "A4", "archivedAt": 787000003, "source": {"littleArc": {}},
+         "sidebarItem": {"data": {"tab": {"savedURL": "https://little-arc.example.com/", "savedTitle": "Little"}}}},
+  "A5", {"id": "A5", "archivedAt": -1, "source": {"littleArc": {}},
+         "sidebarItem": {"data": {"tab": {"savedURL": "https://no-time.example.com/"}}}},
+  "A6", {"id": "A6", "archivedAt": 787000004, "source": {"littleArc": {}},
+         "sidebarItem": {"data": {"tab": {"savedURL": "file:///etc/hosts"}}}}]})JSON";
 
 constexpr char kBookmarks[] = R"JSON({"checksum": "x", "version": 1, "roots": {
   "bookmark_bar": {"type": "folder", "name": "Bookmarks bar", "children": [
@@ -388,11 +395,15 @@ int main() {
   // 5. Archive: only spaces that were imported, safe URLs, Cocoa time to ms.
   Plan with_archive = plan;
   AddArchive(Parse(kArchive), with_archive);
-  assert(with_archive.archived.size() == 1);
+  assert(with_archive.archived.size() == 2);
   const Tab& old = with_archive.archived.at(0);
   assert(old.url == "https://old.example.com/" && old.title == "Old" && old.space_id == "arc-S2");
   assert(old.at_ms == (787000000.5 + kCocoaEpochSeconds) * 1000.0);
   assert(old.id.rfind("arc-a-", 0) == 0 && old.id.size() == 22);
+  // Little Arc's archive (in no Space); its time and URL held to the same checks.
+  const Tab& little = with_archive.archived.at(1);
+  assert(little.url == "https://little-arc.example.com/" && little.title == "Little" && little.space_id.empty());
+  assert(little.at_ms == (787000003 + kCocoaEpochSeconds) * 1000.0);
 
   // 6. Bookmarks from two Arc profiles: folders kept, URLs deduplicated.
   std::set<std::string> seen;
@@ -481,7 +492,7 @@ int main() {
     std::vector<Pref> some = ParsePreferences(Parse(kPreferences));
     KeepOnly(Kinds{false, true, false, true, true}, arch, none_marks, some);
     assert(arch.spaces.empty() && none_marks.empty() && arch.favorites.size() == 3 && some.size() == 7);
-    assert(arch.archived.size() == 2);  // Arc's archive and the Today tab, under no Space
+    assert(arch.archived.size() == 3);  // Arc's archive, Little Arc's and the Today tab, under no Space
     for (const Tab& t : arch.archived) assert(t.space_id.empty());
     Plan all = ParseSidebar(Parse(kMacSidebar));
     std::vector<Bookmark> m2 = marks;

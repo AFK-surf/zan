@@ -311,18 +311,19 @@ inline Plan ParseSidebar(const Json& root) {
   return plan;
 }
 
-// StorableArchiveItems.json: tabs Arc archived out of the spaces in `plan`.
+// StorableArchiveItems.json: tabs Arc archived out of the spaces in `plan`, and out of Little Arc (in no Space).
 inline void AddArchive(const Json& root, Plan& plan) {
   std::map<std::string, std::string> spaces;
   for (const Space& s : plan.spaces) spaces.emplace(s.arc_id, s.id);
   for (const Json* item : Objects(root.Get("items"))) {
     const auto s = spaces.find(StrOr(item, {"source", "space", "_0"}));
+    const bool little = item->Path({"source", "littleArc"}) != nullptr;  // Little Arc's: in no Space
     const double ms = CocoaMs(item->Get("archivedAt"));
     const Json* tab = item->Path({"sidebarItem", "data", "tab"});
     const std::string url = SafeUrl(StrOr(tab, {"savedURL"}));
-    if (s == spaces.end() || ms <= 0 || url.empty() || plan.archived.size() >= kMaxImportedUrls) continue;
+    if ((s == spaces.end() && !little) || ms <= 0 || url.empty() || plan.archived.size() >= kMaxImportedUrls) continue;
     plan.archived.push_back(Tab{StableId("arc-a-", url + "\n" + std::to_string(ms)), url,
-                                TitleOf(item->Get("sidebarItem"), tab, url), ms, s->second});
+                                TitleOf(item->Get("sidebarItem"), tab, url), ms, s == spaces.end() ? "" : s->second});
   }
 }
 

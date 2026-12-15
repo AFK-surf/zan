@@ -179,6 +179,12 @@ struct ZanInvarSidebar {
   base::flat_map<string, base::flat_map<int, std::pair<string, string>>>
       tab_placements_by_profile_;
 
+  struct MockArcImport {
+    std::vector<Profile*> changes;
+    void ProfileChanged(Profile* profile) { changes.push_back(profile); }
+  };
+  std::unique_ptr<MockArcImport> arc_import_ = std::make_unique<MockArcImport>();
+
   struct MockOmniboxSession {
     int reset_count = 0;
     void Reset() { ++reset_count; }
@@ -349,6 +355,7 @@ int main() {
 
   // 3. Same-window A -> B -> A Profile roundtrip keeps still-open tab placements.
   {
+    Profile a, b;
     ZanInvarSidebar sb;
     sb.active = sb.cached_favorites_profile_id_ = "Default";
     sb.cached_omnibox_profile_id_ = "Default";
@@ -357,7 +364,7 @@ int main() {
     sb.cached_omnibox_matches_ = {1, 2};
     sb.tab_placements_by_profile_["Default"][42] = {"life", "reading"};
     sb.active = "Profile 1";
-    sb.OnActiveProfileChanged(nullptr, nullptr);
+    sb.OnActiveProfileChanged(nullptr, &b);
     Expect(sb.omnibox_session_->reset_count == 1 &&
                sb.omnibox_session_generation_ == 2u &&
                sb.extensions_sync_count == 1 &&
@@ -370,7 +377,9 @@ int main() {
            "profile switch resets omnibox session and cached matches");
     sb.cached_favorites_profile_id_ = "Profile 1";
     sb.active = "Default";
-    sb.OnActiveProfileChanged(nullptr, nullptr);
+    sb.OnActiveProfileChanged(nullptr, &a);
+    Expect(sb.arc_import_->changes == std::vector<Profile*>{&b, &a},
+           "Arc import receives each active Profile once, in switch order");
     Expect(sb.pointer_resets == 2 && sb.profile_revision_ == 2 &&
                sb.omnibox_session_generation_ == 3u &&
                sb.tab_placements_by_profile_["Default"].contains(42) &&
