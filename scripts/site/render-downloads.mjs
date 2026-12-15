@@ -16,7 +16,8 @@ export const END = "    <!-- /downloads -->\n";
 
 const esc = (s) => String(s).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
 
-// The fragment for a downloads.json (its two urls, two labels and checksums, each a string: check.mjs sees to that).
+// The fragment for a downloads.json (its version, two urls, two labels and checksums, each a string: check.mjs sees to
+// that). The version is written in too, so that the page says which release its links are before any script runs.
 export function fragment(cfg) {
   return `    <div class="downloads" role="group" aria-label="Download Zan">
       <a class="dl" data-platform="macos" href="${esc(cfg.macos.url)}">
@@ -28,12 +29,10 @@ export function fragment(cfg) {
         <span class="dl-sub" data-label>${esc(cfg.windows.label)}</span>
       </a>
     </div>
-    <p class="version" hidden></p>
-  </main>
-  <footer class="foot">
-    <a href="/changelog">Changelog</a>
-    <span aria-hidden="true">·</span>
-    <a data-checksums href="${esc(cfg.checksums)}">Checksums</a>
+    <p class="dl-meta">
+      <span class="version"${cfg.version ? "" : " hidden"}>Version ${esc(cfg.version)}</span>
+      <a data-checksums href="${esc(cfg.checksums)}">SHA-256 checksums</a>
+    </p>
 `;
 }
 

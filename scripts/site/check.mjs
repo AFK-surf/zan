@@ -147,7 +147,7 @@ if (errors.length === 0) {
   if (!parts) {
     errors.push(`index.html: the downloads fragment's two marker lines are not there, once each (${BEGIN.trim()} ... ${END.trim()})`);
   } else {
-    const strings = cfg && [cfg.macos && cfg.macos.url, cfg.macos && cfg.macos.label, cfg.windows && cfg.windows.url, cfg.windows && cfg.windows.label, cfg.checksums];
+    const strings = cfg && [cfg.version, cfg.macos && cfg.macos.url, cfg.macos && cfg.macos.label, cfg.windows && cfg.windows.url, cfg.windows && cfg.windows.label, cfg.checksums];
     if (strings && strings.every((x) => typeof x === "string") && parts.inside !== fragment(cfg)) {
       const made = fragment(cfg).split("\n");
       const held = parts.inside.split("\n");
