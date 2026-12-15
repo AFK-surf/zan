@@ -5,7 +5,9 @@ import "json"
 import "shell_ui"
 
 /// Decodes `{"dragCardOnly":true,"dragCard":{...}}` pushed by the host's drag card popup; None for anything else (a
-/// page title merely saying the word is not one).
+/// page title merely saying the word is not one). A host with `hostCaps.tabTearOffV2` adds where the card is (`zone`),
+/// the title of the window it joins (`targetWindowTitle`) and the page's still (`thumbnailDataUrl`, `thumbnailWidth`,
+/// `thumbnailHeight`); an older host's card has none of them, and is drawn as before.
 pub fn parse_drag_card_json(raw : String) -> Option[shell_ui::DragCardState] {
   if !raw.contains("\"dragCardOnly\"") {
     return None
@@ -20,6 +22,11 @@ pub fn parse_drag_card_json(raw : String) -> Option[shell_ui::DragCardState] {
             icon_scope: jv_str(m, "iconScope", ""),
             dark: jv_bool(m, "dark", false),
             sideways: jv_bool(m, "sideways", false),
+            zone: jv_str(m, "zone", ""),
+            target_window_title: jv_str(m, "targetWindowTitle", ""),
+            thumbnail_url: jv_str(m, "thumbnailDataUrl", ""),
+            thumbnail_w: jv_int(m, "thumbnailWidth", 0),
+            thumbnail_h: jv_int(m, "thumbnailHeight", 0),
           })
         _ => Some(shell_ui::DragCardState::empty())
       }
