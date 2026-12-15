@@ -224,10 +224,10 @@ fn ov_close(store : SidebarStore) -> Unit {
 }
 
 fn ov_request_omnibox(store : SidebarStore, query : String) -> Unit {
-  store.omnibox_req_seq.v = store.omnibox_req_seq.v + 1
+  let req = store.next_omnibox_req_seq()
   store.omnibox_active.v = true
   let is_new_tab = store.overlay_intent.untracked() == "newTab"
-  (store.invoke)("omniboxQuery", json_obj_omnibox_query(query, store.omnibox_req_seq.v, is_new_tab))
+  (store.invoke)("omniboxQuery", json_obj_omnibox_query(query, req, is_new_tab))
 }
 
 fn ov_omni_category_from_wire(raw : String) -> proto::OmniSuggestCategory {
@@ -2833,6 +2833,23 @@ pub fn build_overlay_view(root : view::View, store : SidebarStore) -> Unit {
   lg::provide_dark_by(root, fn() { Some((model.dark)()) })
   // (a private window's panels take its look too: shell_ui::shell_private_window)
   zan_follow_private(root, store)
+  zan_track_window_omnibox_surface(root, store)
+  // Publish this window's live overlay visibility so any empty NTP surface in the same window hides its
+  // floating search card while the overlay is open and clears cleanly if this overlay surface detaches.
+  root.reacts(
+    fn() { (store.overlay_open.get(), store.snapshot.get().window_id) },
+    fn(st : (Bool, String)) -> Unit {
+      zan_set_surface_overlay_open(store.surface_id, st.1, st.0)
+    },
+    at_start=true,
+  )
+  let _ = root.owns(fn() -> Unit {
+    zan_set_surface_overlay_open(store.surface_id, "", false)
+    if store.popup.surface.untracked() is Some(old) {
+      let wid = if zan_valid_window_id(old.window_id) { old.window_id } else { store.snapshot.untracked().window_id }
+      zan_notify_window_popup_stopped(wid)
+    }
+  })
 
   // (the page column beside the docked sidebar: after it, or before it when the rail is on the right)
   let col_side = fn() -> Double {

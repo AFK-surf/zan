@@ -1740,6 +1740,7 @@ pub struct SidebarStore {
   pub omnibox_matches : signals::Signal[Array[OmniMatchItem]]
   pub omnibox_req_seq : signals::Ref[Int]
   pub omnibox_active : signals::Ref[Bool]
+  pub omnibox_reject_epoch : signals::Signal[Int]
   pub ntp_surface_active : signals::Ref[Bool]
   pub ntp_reset_epoch : signals::Signal[Int]
   pub active_is_placeholder : signals::Signal[Bool]
@@ -1834,6 +1835,161 @@ pub fn SidebarStore::sidebar_on_right(self : SidebarStore) -> Bool {
   self.sidebar_mode.get() == SIDEBAR_MODE_ICON_RAIL && self.sidebar_side.get() == SIDEBAR_SIDE_RIGHT
 }
 
+///| Surfaces currently displaying a modal overlay (`newTab` / `navigate` / `command` / `settings` / `spaceTheme`),
+///| stored as `(surface_id, window_id)` pairs. Broadcast so an empty NTP surface in the same window hides its own
+///| floating command card immediately while the overlay is open (the host attaches `"overlay"` only to the overlay
+///| surface, never to `BuildSnapshot()`).
+pub let zan_open_overlay_windows : signals::Signal[Array[(Int, String)]] = signals::signal([])
+
+///| Broadcast epoch bumped as `(window_id, seq)` whenever a same-window context-menu popup closes (which triggers
+///| C++ `ZanOverlayWidget::HideInternal()` -> `StopOmniboxSession()`). Popups never hide the blank-page card; NTP
+///| watches this separately to recover any pending zero-query (`zero_req > 0 && !zero_ready`) cancelled by the host.
+pub let zan_window_popup_stop : signals::Signal[(String, Int)] = signals::signal(("", 0))
+
+///| Both `""` and `"0"` are unassigned sentinel window IDs (e.g. legacy snapshots or uninitialized hosts) and must
+///| never be correlated across separate surfaces/windows.
+pub fn zan_valid_window_id(wid : String) -> Bool {
+  wid != "" && wid != "0"
+}
+
+pub fn zan_notify_window_popup_stopped(wid : String) -> Unit {
+  if !zan_valid_window_id(wid) {
+    return
+  }
+  let (_, n) = zan_window_popup_stop.untracked()
+  zan_window_popup_stop.set((wid, n + 1))
+}
+
+///| Per-window monotonic `omniboxQuery` sequence counter shared across all surfaces (`overlay` and `ntp`)
+///| of the same Chromium window (`windowId`), matching C++ `ZanInvarSidebar::cached_omnibox_seq_` ownership
+///| so one surface's request is never rejected as older than another surface's in the same window.
+///| Entries are reference-counted by live `overlay`/`ntp` surfaces so closed windows leave zero retained state.
+let zan_omnibox_seq_by_window : Map[String, Int] = Map::new()
+let zan_omnibox_refs_by_window : Map[String, Int] = Map::new()
+
+fn zan_observe_window_omnibox_seq(wid : String, seq : Int) -> Unit {
+  if seq <= 0 || !zan_valid_window_id(wid) || !zan_omnibox_refs_by_window.contains(wid) {
+    return
+  }
+  if seq > zan_omnibox_seq_by_window.get(wid).unwrap_or(0) {
+    zan_omnibox_seq_by_window[wid] = seq
+  }
+}
+
+fn zan_omnibox_window_retain(wid : String) -> Unit {
+  if !zan_valid_window_id(wid) { return }
+  zan_omnibox_refs_by_window[wid] = zan_omnibox_refs_by_window.get(wid).unwrap_or(0) + 1
+}
+
+fn zan_omnibox_window_release(wid : String) -> Unit {
+  if !zan_valid_window_id(wid) { return }
+  let n = zan_omnibox_refs_by_window.get(wid).unwrap_or(0) - 1
+  if n <= 0 {
+    zan_omnibox_refs_by_window.remove(wid)
+    zan_omnibox_seq_by_window.remove(wid)
+  } else {
+    zan_omnibox_refs_by_window[wid] = n
+  }
+}
+
+///| Retains a window's shared omnibox sequence entry while `root` is mounted and releases it on dispose.
+pub fn zan_track_window_omnibox_surface(root : view::View, store : SidebarStore) -> Unit {
+  let held_wid : signals::Ref[String] = ui::ref_new("")
+  root.reacts(
+    fn() { store.snapshot.get().window_id },
+    fn(wid : String) -> Unit {
+      if wid != held_wid.v {
+        zan_omnibox_window_release(held_wid.v)
+        held_wid.v = wid
+        zan_omnibox_window_retain(wid)
+        let snap = store.snapshot.untracked()
+        zan_observe_window_omnibox_seq(wid, snap.omnibox_seq)
+        zan_observe_window_omnibox_seq(wid, store.omnibox_result_seq.untracked())
+      }
+    },
+    at_start=true,
+  )
+  let _ = root.owns(fn() -> Unit {
+    zan_omnibox_window_release(held_wid.v)
+    held_wid.v = ""
+  })
+}
+
+pub fn zan_set_surface_overlay_open(surface_id : Int, window_id : String, open : Bool) -> Unit {
+  let eff_open = open && zan_valid_window_id(window_id)
+  let cur = zan_open_overlay_windows.untracked()
+  let mut found = false
+  let mut same = false
+  for p in cur {
+    if p.0 == surface_id {
+      found = true
+      if eff_open && p.1 == window_id {
+        same = true
+      }
+      break
+    }
+  }
+  if (!eff_open && !found) || (eff_open && same) {
+    return
+  }
+  let next : Array[(Int, String)] = []
+  for p in cur {
+    if p.0 != surface_id {
+      next.push(p)
+    }
+  }
+  if eff_open {
+    next.push((surface_id, window_id))
+  }
+  zan_open_overlay_windows.set(next)
+}
+
+pub fn zan_window_has_open_overlay(store : SidebarStore) -> Bool {
+  if store.overlay_open.get() {
+    return true
+  }
+  let wid = store.snapshot.get().window_id
+  if !zan_valid_window_id(wid) {
+    return false
+  }
+  for p in zan_open_overlay_windows.get() {
+    if p.1 == wid {
+      return true
+    }
+  }
+  false
+}
+
+///| Allocates the next strictly increasing `omniboxQuery` sequence for this window's shared C++ omnibox session,
+///| floored by any live host `omnibox.seq` already observed in this store's snapshot or same-window surfaces.
+pub fn SidebarStore::next_omnibox_req_seq(self : SidebarStore) -> Int {
+  let snap = self.snapshot.untracked()
+  let wid = snap.window_id
+  let valid_wid = zan_valid_window_id(wid)
+  let mut base = self.omnibox_req_seq.v
+  if valid_wid || self.ntp_surface_active.v {
+    if snap.omnibox_seq > base {
+      base = snap.omnibox_seq
+    }
+    let res_seq = self.omnibox_result_seq.untracked()
+    if res_seq > base {
+      base = res_seq
+    }
+  }
+  if valid_wid {
+    let win_cur = zan_omnibox_seq_by_window.get(wid).unwrap_or(0)
+    if win_cur > base {
+      base = win_cur
+    }
+  }
+  let next = base + 1
+  if valid_wid && zan_omnibox_refs_by_window.contains(wid) {
+    zan_omnibox_seq_by_window[wid] = next
+  }
+  self.omnibox_req_seq.v = next
+  next
+}
+
 pub fn SidebarStore::new(
   surface_id : Int,
   invoke : (String, String) -> Unit,
@@ -1846,6 +2002,8 @@ pub fn SidebarStore::new(
   zan_theme_override.set_broadcast(true)
   zan_boost_ask.set_broadcast(true)
   zan_settings_boosts_ask.set_broadcast(true)
+  zan_open_overlay_windows.set_broadcast(true)
+  zan_window_popup_stop.set_broadcast(true)
   // (the theme editor, in the overlay, previews on every window's frame and sidebar as it is dragged)
   shell_ui::space_theme_preview.set_broadcast(true)
   // (as does the theme it picks for a Space being created, on the sidebar's Create a Space)
@@ -1940,6 +2098,7 @@ pub fn SidebarStore::new(
     omnibox_matches: signals::signal([]),
     omnibox_req_seq: signals::ref_new(0),
     omnibox_active: signals::ref_new(false),
+    omnibox_reject_epoch: signals::signal(0),
     ntp_surface_active: signals::ref_new(false),
     ntp_reset_epoch: signals::signal(0),
     active_is_placeholder: signals::signal(false),
@@ -2282,6 +2441,13 @@ pub fn SidebarStore::handle_invoke_reply(
     self.boost_zap_active.set(snap.boost_zap_active)
   }
   // (a batch whose tabs changed under it is refused whole, as it must be, and its menu has closed: nothing to tell)
+  if method == "omniboxQuery" {
+    if !ok || payload_json == "false" {
+      self.omnibox_active.v = false
+      self.omnibox_reject_epoch.set(self.omnibox_reject_epoch.untracked() + 1)
+    }
+    return
+  }
   if method == "batchTabs" && !ok && payload_json == "\"batch_stale\"" {
     return
   }
@@ -3377,6 +3543,9 @@ fn SidebarStore::apply_snapshot_inner(self : SidebarStore, snap : SidebarSnapsho
   // results and profile switches / closes / overlay re-opens always clear stale
   // matches. Reject stale/out-of-order seq snapshots before touching store so
   // an older response with identical query text can NEVER overwrite newer rows.
+  if snap.omnibox_seq > 0 {
+    zan_observe_window_omnibox_seq(snap.window_id, snap.omnibox_seq)
+  }
   let ntp_on_blank = self.ntp_surface_active.v && cur_ntp_active
   let reopened_or_switched = if snap.overlay.open {
     !was_open || snap.overlay.seq != prev_overlay_seq || profile_switched_while_open

@@ -729,3 +729,79 @@ test "ntp surface: a 2- and 3-point Space theme under a hidden, floating or righ
     }
   })
 }
+
+test "ntp surface: card_hidden unmounts floating command card while preserving full-window canvas and drag hit-target" {
+  test_state::isolated(fn() {
+    let hidden = signals::signal(false)
+    let field = ui::Field::new()
+    let suggest = signals::signal_by(
+      proto::OmniSuggestState::{
+        open: true,
+        query: "",
+        items: [
+          proto::OmniSuggestItem::{
+            category: proto::OmniSuggestCategory::History,
+            title: "Hacker News",
+            url: "https://news.example.org/",
+            subtitle: "news.example.org",
+            badge_label: "",
+            section_title: "Most Visited",
+            tab_id: "",
+            visits: 0,
+            score: 1400.0,
+          },
+        ],
+        selected: -1,
+        touched: false,
+      },
+      same=fn(_a, _b) { false },
+    )
+    let base = ntp_test_model(field, suggest)
+    let dark_sig = signals::signal(false)
+    let model = ShellModel::{ ..base, dark: fn() { dark_sig.get() } }
+    let t = ui::Tester::tree(
+      fn(root : view::View) -> Unit {
+        build_ntp_surface(root, model, fn(_i) { () }, card_hidden=fn() { hidden.get() })
+      },
+      w=1024.0,
+      h=784.0,
+      theme=lg::ui_theme,
+    )
+    for is_dark in [false, true] {
+      dark_sig.set(is_dark)
+      lg::set_dark(Some(is_dark))
+      hidden.set(false)
+      t.draw()
+      let before_rect = t.get(view::Role::Region, label="Command Bar").rect
+      debug_assert(t.query(view::Role::TextField, label="Search or Enter URL") is Some(_), "visible before hide (dark=\{is_dark})")
+      debug_assert(t.query(view::Role::Button, label="Hacker News") is Some(_), "rows visible before hide")
+
+      // Hide card: floating command card unmounts cleanly while New Tab canvas & drag remain live.
+      hidden.set(true)
+      t.draw()
+      debug_assert(t.query(view::Role::Region, label="Command Bar") is None, "Command Bar must unmount when card_hidden=true")
+      debug_assert(t.query(view::Role::TextField, label="Search or Enter URL") is None, "TextField must unmount when card_hidden=true")
+      debug_assert(t.query(view::Role::Button, label="Hacker News") is None, "rows must unmount when card_hidden=true")
+      debug_assert(t.query(view::Role::Region, label="New Tab") is Some(_), "ambient canvas must stay mounted")
+      debug_assert(t.drags_window_at(512.0, 260.0), "full canvas stays draggable while card is hidden")
+      debug_assert(t.contrast_faults().length() == 0, "hidden card contrast=0 (dark=\{is_dark})")
+
+      // Unhide card: remounts at the exact same centered rect with 0 contrast/shadow faults.
+      hidden.set(false)
+      t.draw()
+      let after_rect = t.get(view::Role::Region, label="Command Bar").rect
+      debug_assert(
+        (after_rect.0 - before_rect.0).abs() < 0.5 &&
+        (after_rect.1 - before_rect.1).abs() < 0.5 &&
+        (after_rect.2 - before_rect.2).abs() < 0.5 &&
+        (after_rect.3 - before_rect.3).abs() < 0.5,
+        "Command Bar must remount at identical geometry (before=(\{before_rect.0},\{before_rect.1},\{before_rect.2},\{before_rect.3}), after=(\{after_rect.0},\{after_rect.1},\{after_rect.2},\{after_rect.3}))",
+      )
+      debug_assert(t.query(view::Role::Button, label="Hacker News") is Some(_), "rows return on unhide")
+      debug_assert(t.contrast_faults().length() == 0, "restored card contrast=0 (dark=\{is_dark})")
+      t.assert_shadow_clip(sigma=2.5, include_viewport=true)
+    }
+    lg::set_dark(Some(false))
+    t.dispose()
+  })
+}

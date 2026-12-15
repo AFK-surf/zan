@@ -232,6 +232,10 @@ fn SidebarStore::set_popup_surface(self : SidebarStore, menu : Option[PopupMenuS
     self.popup.sent_bounds.v = None
   }
   self.popup.surface.set(menu)
+  if prev is Some(old) && menu is None {
+    let wid = if zan_valid_window_id(old.window_id) { old.window_id } else { self.snapshot.untracked().window_id }
+    zan_notify_window_popup_stopped(wid)
+  }
 }
 
 fn build_popup_menu(root : view::View, store : SidebarStore) -> Unit {
