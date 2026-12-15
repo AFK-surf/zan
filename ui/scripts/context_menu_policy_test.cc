@@ -10,6 +10,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <iostream>
+#include <limits>
 #include <memory>
 #include <string>
 #include <vector>
@@ -187,6 +188,55 @@ void TestPlacement() {
   Check(Near(sub.x, 232) && Near(sub.y, 52) && Near(sub.w, 220) &&
             Near(sub.h, 184),
         "subRect is the sub card in the parent window");
+}
+
+void TestPageMenuPivot() {
+  using zan::PageMenuPivot;
+  using zan::PageMenuPoint;
+  using zan::PageMenuRect;
+  const PageMenuRect work{0, 0, 1000, 800};
+  auto root = [&](double x, double y, double w = 236, double h = 300) {
+    return PageMenuPivot(x, y, zan::PlaceRootPageMenu(x, y, w, h, work));
+  };
+  Check(root(100, 100) == PageMenuPoint{0, 0}, "root opens down and right");
+  Check(root(100, 700) == PageMenuPoint{0, 1}, "root flips up");
+  Check(root(900, 100) == PageMenuPoint{1, 0}, "root flips left");
+  Check(root(900, 700) == PageMenuPoint{1, 1}, "root flips on both axes");
+  Check(root(800, 100).x == 1 && root(800, 100, 200).x == 0,
+        "measuring a narrower window changes the estimated pivot");
+  Check(root(408, 308, 816, 616) == PageMenuPoint{0.5, 0.5},
+        "clamped on both axes, excluding shadow padding");
+  Check(root(208, 100, 816, 300) == PageMenuPoint{0.25, 0},
+        "horizontal clamp preserves click fraction");
+  Check(root(100, 458, 236, 616) == PageMenuPoint{0, 0.75},
+        "vertical clamp preserves click fraction");
+  Check(PageMenuPivot(-50, -100, {-278, -392, 236, 300}) ==
+            PageMenuPoint{1, 1},
+        "negative screen coordinates");
+  Check(PageMenuPivot(0, 400, {0, 0, 236, 300}) == PageMenuPoint{0, 1},
+        "anchors outside the card clamp to the nearest corner");
+
+  const PageMenuRect row{16, 60, 204, 30};
+  auto sub = [&](double x, double y, double h = 200) {
+    const PageMenuRect parent{x, y, 236, 300};
+    const auto win = zan::PlaceSubPageMenu(parent, row, 236, h, work);
+    const auto a = zan::PageMenuSubAnchor(parent, row, win);
+    return PageMenuPivot(a.x, a.y, win);
+  };
+  Check(sub(100, 100) == PageMenuPoint{0, 23.0 / 184}, "submenu right");
+  Check(sub(700, 100) == PageMenuPoint{1, 23.0 / 184}, "submenu left");
+  Check(sub(100, 500, 400) == PageMenuPoint{0, 1}, "submenu up");
+  Check(sub(700, 500, 400) == PageMenuPoint{1, 1}, "submenu up and left");
+  Check(sub(100, 300, 700) == PageMenuPoint{0, 367.0 / 684},
+        "clamped submenu unfolds from the parent row center");
+
+  const double nan = std::numeric_limits<double>::quiet_NaN();
+  Check(PageMenuPivot(50, 50, {0, 0, 16, 10}) == PageMenuPoint{},
+        "zero and negative card sizes fall back to zero");
+  Check(PageMenuPivot(nan, 100, {0, 0, 236, 200}) == PageMenuPoint{0, 0.5},
+        "NaN anchor affects only its own axis");
+  Check(PageMenuPivot(100, 100, {nan, 0, 236, nan}) == PageMenuPoint{},
+        "non-finite geometry never reaches the snapshot");
 }
 
 void TestKeys() {
@@ -643,6 +693,7 @@ int main() {
   TestSeparators();
   TestPaths();
   TestPlacement();
+  TestPageMenuPivot();
   TestKeys();
   TestDeferredActivationAndHooks();
   TestCardHitTest();
