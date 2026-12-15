@@ -1,33 +1,25 @@
 #include "chrome/browser/ui/zan/zan_peek_entry_points.h"
 
 #include <optional>
-#include <utility>
 
-#include "base/functional/bind.h"
-#include "base/location.h"
-#include "base/memory/weak_ptr.h"
-#include "base/task/sequenced_task_runner.h"
 #include "base/time/time.h"
 #include "chrome/browser/ui/browser_window/public/browser_window_interface.h"
+#include "chrome/browser/ui/navigator/browser_navigator_params.h"
 #include "chrome/browser/ui/tabs/tab_strip_model.h"
 #include "chrome/browser/ui/zan/zan_peek_policy.h"
 #include "chrome/browser/ui/zan/zan_peek_widget.h"
 #include "chrome/browser/ui/zan/zan_switches.h"
-#include "components/download/public/common/download_source.h"
-#include "components/download/public/common/download_url_parameters.h"
 #include "components/tabs/public/tab_interface.h"
-#include "content/public/browser/render_frame_host.h"
 #include "content/public/browser/render_widget_host_view.h"
 #include "content/public/browser/web_contents.h"
 #include "content/public/browser/web_contents_observer.h"
 #include "content/public/browser/web_contents_user_data.h"
 #include "content/public/common/referrer.h"
-#include "net/url_request/referrer_policy.h"
-#include "services/network/public/mojom/referrer_policy.mojom-shared.h"
-#include "services/network/public/mojom/url_request.mojom-shared.h"
 #include "third_party/blink/public/common/input/web_input_event.h"
 #include "third_party/blink/public/common/input/web_keyboard_event.h"
 #include "third_party/blink/public/common/input/web_mouse_event.h"
+#include "ui/base/mojom/window_open_disposition.mojom-shared.h"
+#include "ui/base/page_transition_types.h"
 #include "ui/events/keycodes/keyboard_codes.h"
 #include "ui/gfx/geometry/point.h"
 #include "ui/gfx/geometry/point_conversions.h"
@@ -37,32 +29,6 @@
 namespace zan {
 
 namespace {
-
-// Maps the URLRequest referrer policy carried by `DownloadUrlParameters` back
-// to the policy the renderer used, so Peek re-sends exactly the referrer Blink
-// computed for the link (it already honors rel=noreferrer / referrerpolicy).
-network::mojom::ReferrerPolicy ToMojoReferrerPolicy(net::ReferrerPolicy policy) {
-  using Mojo = network::mojom::ReferrerPolicy;
-  switch (policy) {
-    case net::ReferrerPolicy::CLEAR_ON_TRANSITION_FROM_SECURE_TO_INSECURE:
-      return Mojo::kNoReferrerWhenDowngrade;
-    case net::ReferrerPolicy::REDUCE_GRANULARITY_ON_TRANSITION_CROSS_ORIGIN:
-      return Mojo::kStrictOriginWhenCrossOrigin;
-    case net::ReferrerPolicy::ORIGIN_ONLY_ON_TRANSITION_CROSS_ORIGIN:
-      return Mojo::kOriginWhenCrossOrigin;
-    case net::ReferrerPolicy::NEVER_CLEAR:
-      return Mojo::kAlways;
-    case net::ReferrerPolicy::ORIGIN:
-      return Mojo::kOrigin;
-    case net::ReferrerPolicy::CLEAR_ON_TRANSITION_CROSS_ORIGIN:
-      return Mojo::kSameOrigin;
-    case net::ReferrerPolicy::ORIGIN_CLEAR_ON_TRANSITION_FROM_SECURE_TO_INSECURE:
-      return Mojo::kStrictOrigin;
-    case net::ReferrerPolicy::NO_REFERRER:
-      return Mojo::kNever;
-  }
-  return Mojo::kNever;
-}
 
 PeekInputEvent ToPeekInputEvent(const blink::WebInputEvent& event) {
   PeekInputEvent out;
@@ -135,20 +101,6 @@ int64_t ToUs(base::TimeTicks time) {
   return (time - base::TimeTicks()).InMicroseconds();
 }
 
-struct PendingPeek {
-  GURL url;
-  content::Referrer referrer;
-  std::optional<url::Origin> initiator_origin;
-  // kPeek: open Peek (if still current) and deny; kSwallow: deny only.
-  PeekClaimKind kind = PeekClaimKind::kNone;
-  // PeekIntentTracker generation a kPeek claim is bound to.
-  uint64_t token = 0;
-  // Where the arming Alt+press was, in screen DIP (none for Alt+Return).
-  std::optional<gfx::Point> anchor_in_screen;
-};
-
-// Per-source (tab or Peek page) record of the last trusted Alt-only
-// activation and of the download request it was matched with.
 class PeekLinkArm : public content::WebContentsObserver,
                     public content::WebContentsUserData<PeekLinkArm> {
  public:
@@ -156,55 +108,27 @@ class PeekLinkArm : public content::WebContentsObserver,
   PeekLinkArm& operator=(const PeekLinkArm&) = delete;
   ~PeekLinkArm() override = default;
 
-  // Consumes the arm for one download request; see PeekIntentTracker::Claim.
-  PeekClaim Claim(base::TimeTicks input_start, bool source_active) {
-    return tracker_.Claim(ToUs(input_start), ToUs(base::TimeTicks::Now()),
-                          source_active);
+  bool Claim(const PeekNavigation& nav, bool active) {
+    return tracker_.Claim(nav, ToUs(base::TimeTicks::Now()), active);
   }
 
-  bool IsCurrent(uint64_t token, bool source_active) const {
-    return tracker_.IsCurrent(token, source_active);
-  }
-
-  // Tab switched away, Peek closed or handed off, or a new primary page: a
-  // live arm becomes a swallow-only intent and a posted open dies.
   void Invalidate() {
     tracker_.Invalidate();
-    claim_.reset();
+    arm_point_.reset();
   }
 
-  void SetClaim(PendingPeek claim) { claim_ = std::move(claim); }
-
-  std::optional<PendingPeek> TakeClaim(const GURL& url) {
-    std::optional<PendingPeek> claim = std::move(claim_);
-    claim_.reset();
-    if (!claim || claim->url != url) {
-      return std::nullopt;
-    }
-    return claim;
-  }
-
-  base::WeakPtr<PeekLinkArm> GetWeakPtr() { return weak_factory_.GetWeakPtr(); }
-
-  // content::WebContentsObserver:
-  // Fires for mouse-down and raw-key-down events routed to any widget of the
-  // primary frame tree (OOPIFs included). Script-dispatched DOM events never
-  // get here.
+  // Browser input only. Screen DIP covers cross-process frames as well;
+  // the Peek root subtracts its content-area origin at the start of motion.
   void DidGetUserInteraction(const blink::WebInputEvent& event) override {
-    // Other key presses are not recorded: holding Alt auto-repeats raw key
-    // downs while Blink delays the navigation.
-    const bool alt_arming = IsPeekArmingInput(ToPeekInputEvent(event));
-    if (alt_arming ||
-        event.GetType() == blink::WebInputEvent::Type::kMouseDown) {
-      tracker_.OnInput(ToUs(event.TimeStamp()), alt_arming);
-      // The press itself, not the pointer when Peek opens (Blink follows an
-      // Alt+click link 500 ms later): Peek grows out of where it was.
-      arm_point_.reset();
-      if (alt_arming &&
-          event.GetType() == blink::WebInputEvent::Type::kMouseDown) {
-        arm_point_ = gfx::ToRoundedPoint(
-            static_cast<const blink::WebMouseEvent&>(event).PositionInScreen());
-      }
+    const auto input = ToPeekInputEvent(event);
+    if (input.kind == PeekInputKind::kOther) {
+      return;
+    }
+    tracker_.OnInput(ToUs(base::TimeTicks::Now()), input);
+    arm_point_.reset();
+    if (input.kind == PeekInputKind::kMouseDown && IsPeekArmingInput(input)) {
+      arm_point_ = gfx::ToRoundedPoint(
+          static_cast<const blink::WebMouseEvent&>(event).PositionInScreen());
     }
   }
 
@@ -222,26 +146,10 @@ class PeekLinkArm : public content::WebContentsObserver,
 
   PeekIntentTracker tracker_;
   std::optional<gfx::Point> arm_point_;
-  std::optional<PendingPeek> claim_;
-  base::WeakPtrFactory<PeekLinkArm> weak_factory_{this};
-
   WEB_CONTENTS_USER_DATA_KEY_DECL();
 };
 
 WEB_CONTENTS_USER_DATA_KEY_IMPL(PeekLinkArm);
-
-// Runs after the download manager unwound; a stale intent opens nothing.
-void OpenPendingPeek(base::WeakPtr<PeekLinkArm> arm,
-                     base::WeakPtr<ZanPeekWidget> peek,
-                     PendingPeek pending) {
-  if (!arm || !peek || !IsShellEnabled() ||
-      !arm->IsCurrent(pending.token,
-                      IsSourceActive(arm->web_contents(), peek.get()))) {
-    return;
-  }
-  peek->Open(pending.url, pending.referrer, pending.initiator_origin,
-             pending.anchor_in_screen);
-}
 
 }  // namespace
 
@@ -271,76 +179,33 @@ bool OpenLinkInPeek(content::WebContents* source,
   return peek->Open(url, referrer, initiator_origin, anchor);
 }
 
-void ClaimDownloadForPeek(const download::DownloadUrlParameters& params) {
-  if (!IsShellEnabled()) {
-    return;
+bool MaybeOpenShiftLinkInPeek(const NavigateParams& params) {
+  content::WebContents* source = params.source_contents;
+  if (!source || !IsShellEnabled()) {
+    return false;
   }
-  const PeekDownloadRequest request{
-      .scheme = params.url().scheme(),
-      .method = params.method(),
-      .content_initiated = params.content_initiated(),
-      .from_renderer =
-          params.download_source() == download::DownloadSource::FROM_RENDERER,
-      .follows_cross_origin_redirects =
-          params.cross_origin_redirects() ==
-          network::mojom::RedirectMode::kFollow,
-      .has_suggested_name = !params.suggested_name().empty(),
-      .is_hyperlink_navigation = params.is_hyperlink_navigation(),
+  PeekLinkArm* arm = PeekLinkArm::FromWebContents(source);
+  if (!arm) {
+    return false;
+  }
+  const PeekNavigation nav{
+      .scheme = params.url.scheme(),
+      .new_window = params.disposition ==
+                    ui::mojom::WindowOpenDisposition::kNewWindow,
+      .user_gesture = params.user_gesture && params.original_user_gesture,
+      .renderer_link = params.is_renderer_initiated &&
+                       ui::PageTransitionCoreTypeIs(params.transition,
+                                                    ui::PAGE_TRANSITION_LINK),
+      .context_menu = params.started_from_context_menu,
+      .inserting_contents = params.contents_to_insert || params.opener ||
+                            params.opened_by_another_window,
+      .post = params.post_data != nullptr,
+      .service_worker = params.is_service_worker_open_window,
   };
-  if (!IsPeekCandidateDownload(request)) {
-    return;
-  }
-  content::RenderFrameHost* rfh = content::RenderFrameHost::FromID(
-      params.render_process_host_id(), params.render_frame_host_routing_id());
-  content::WebContents* contents =
-      rfh ? content::WebContents::FromRenderFrameHost(rfh) : nullptr;
-  PeekLinkArm* arm = contents ? PeekLinkArm::FromWebContents(contents) : nullptr;
-  if (!arm) {
-    return;
-  }
-  // A Peek page that was just closed has no Peek any more; its in-flight
-  // Alt+click is still swallowed.
-  ZanPeekWidget* peek = PeekForSource(contents);
-  const PeekClaim claim =
-      arm->Claim(params.input_start(), IsSourceActive(contents, peek));
-  if (claim.kind == PeekClaimKind::kNone) {
-    return;
-  }
-  arm->SetClaim(PendingPeek{
-      .url = params.url(),
-      .referrer = content::Referrer::SanitizeForRequest(
-          params.url(),
-          content::Referrer(params.referrer(),
-                            ToMojoReferrerPolicy(params.referrer_policy()))),
-      .initiator_origin = params.initiator(),
-      .kind = claim.kind,
-      .token = claim.token,
-      .anchor_in_screen = arm->arm_point(),
-  });
-}
-
-bool TakeDownloadForPeek(content::WebContents* web_contents, const GURL& url) {
-  PeekLinkArm* arm =
-      web_contents ? PeekLinkArm::FromWebContents(web_contents) : nullptr;
-  if (!arm) {
-    return false;
-  }
-  std::optional<PendingPeek> pending = arm->TakeClaim(url);
-  if (!pending) {
-    return false;
-  }
-  // Denied whatever happens next: the user asked for Peek, never for a file.
-  // Swallowed (stale) intents and intents that turn stale open nothing.
-  ZanPeekWidget* peek = PeekForSource(web_contents);
-  if (pending->kind == PeekClaimKind::kPeek && peek && IsShellEnabled() &&
-      arm->IsCurrent(pending->token, IsSourceActive(web_contents, peek))) {
-    // Open after unwinding the download manager's call stack; re-checked
-    // there.
-    base::SequencedTaskRunner::GetCurrentDefault()->PostTask(
-        FROM_HERE, base::BindOnce(&OpenPendingPeek, arm->GetWeakPtr(),
-                                  peek->GetWeakPtr(), std::move(*pending)));
-  }
-  return true;
+  ZanPeekWidget* peek = PeekForSource(source);
+  return arm->Claim(nav, IsSourceActive(source, peek)) &&
+         peek->Open(params.url, params.referrer, params.initiator_origin,
+                    arm->arm_point());
 }
 
 void AttachPeekLinkArming(content::WebContents* contents) {
@@ -377,7 +242,7 @@ void ZanPeekTabArming::OnTabStripModelChanged(
     AttachPeekLinkArming(change.GetReplace()->new_contents);
   }
   // Switching away from a tab (split pane focus included) ends any
-  // Alt+click intent it still had in flight.
+  // Shift+click intent it still had in flight.
   if (selection.active_tab_changed() && selection.old_contents) {
     InvalidatePeekLinkArming(selection.old_contents);
   }

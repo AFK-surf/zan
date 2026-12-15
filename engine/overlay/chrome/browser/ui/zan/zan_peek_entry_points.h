@@ -6,16 +6,13 @@
 #include "chrome/browser/ui/tabs/tab_strip_model_observer.h"
 
 class GURL;
+struct NavigateParams;
 class TabStripModel;
 
 namespace content {
 struct Referrer;
 class WebContents;
 }  // namespace content
-
-namespace download {
-class DownloadUrlParameters;
-}  // namespace download
 
 namespace gfx {
 class Point;
@@ -30,7 +27,7 @@ namespace zan {
 // Entry points that open a link in the window's `ZanPeekWidget`.
 //
 // The upstream callers (render_view_context_menu.cc and
-// chrome_download_manager_delegate.cc, patched by apply-patches.mjs) declare
+// browser_navigator.cc) declare
 // these functions themselves instead of including this header, so their
 // upstream BUILD.gn targets stay untouched. Keep both declarations in sync.
 
@@ -49,29 +46,13 @@ bool OpenLinkInPeek(content::WebContents* source,
                     const std::optional<url::Origin>& initiator_origin,
                     const gfx::Point& anchor_in_source);
 
-// Alt/Option+click on a link reaches the browser as a renderer download
-// (Blink's DOWNLOAD navigation policy). Called from
-// `SanitizeDownloadParameters()`, synchronously before
-// `CheckDownloadAllowed()`: claims an Alt+clicked http(s) link download for
-// its own trusted Alt press (see PeekIntentTracker), with the renderer's
-// referrer and initiator, for `TakeDownloadForPeek()`.
-void ClaimDownloadForPeek(const download::DownloadUrlParameters& params);
+// Called by NavigateImpl before choosing a window. True consumes the link.
+bool MaybeOpenShiftLinkInPeek(const NavigateParams& params);
 
-// Called from `ChromeDownloadManagerDelegate::CheckDownloadAllowed()` for
-// content-initiated downloads, before any network request is made. Returns
-// true when the download was claimed for Peek: the caller must deny it. Peek
-// opens on `url` asynchronously only if the source is still the active tab
-// (or open Peek page) on the same document; a stale claim stays denied.
-bool TakeDownloadForPeek(content::WebContents* web_contents, const GURL& url);
-
-// Attaches the per-tab Alt/Option+click arming observer to `contents`.
 void AttachPeekLinkArming(content::WebContents* contents);
-
-// Tab switched away from, or Peek closed or handed off: its Alt+click intents
-// may only deny their downloads from now on.
 void InvalidatePeekLinkArming(content::WebContents* contents);
 
-// Keeps every tab of one window's tab strip armed for Alt/Option+click.
+// Keeps every tab of one window's tab strip armed for Shift+click.
 // Owned by that window's `ZanPeekWidget`.
 class ZanPeekTabArming : public TabStripModelObserver {
  public:

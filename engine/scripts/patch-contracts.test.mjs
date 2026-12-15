@@ -62,14 +62,14 @@ const inOrder = (source, first, then) => {
 
 test("inOrder fails when either text is missing or out of order", () => {
   inOrder("a b", "a", "b");
-  for (const [first, then] of [["zan::ClaimDownloadForPeek(*params);", "b"], ["a", "missing"], ["b", "a"]]) {
+  for (const [first, then] of [["zan::MaybeOpenShiftLinkInPeek(*params)", "b"], ["a", "missing"], ["b", "a"]]) {
     assert.throws(() => inOrder("a b", first, then), assert.AssertionError);
   }
 });
 
-test("Peek entry points: link context menu item and Alt+click download claim (#376)", () => {
+test("Peek entry points: link context menu item and synchronous Shift navigation", () => {
   const menu = postImage("chrome/browser/renderer_context_menu/render_view_context_menu.cc");
-  const download = postImage("chrome/browser/download/chrome_download_manager_delegate.cc");
+  const navigator = postImage("chrome/browser/ui/navigator/browser_navigator.cc");
   // the command id literal is the one the overlay policy owns; the declarations match the overlay and sit before the
   // anonymous namespace
   assert.equal(menu.match(/kZanOpenLinkInPeekCommandId = (\d+);/)[1], overlay("zan_peek_policy.h").match(/kZanOpenLinkInPeekCommandId = (\d+);/)[1]);
@@ -78,9 +78,8 @@ test("Peek entry points: link context menu item and Alt+click download claim (#3
   for (const [source, decls] of [[menu, [
     "bool ShouldOfferPeekForLink(content::WebContents* source, const GURL& link_url);",
     "bool OpenLinkInPeek(content::WebContents* source, const GURL& url, const content::Referrer& referrer, const std::optional<url::Origin>& initiator_origin, const gfx::Point& anchor_in_source);",
-  ]], [download, [
-    "void ClaimDownloadForPeek(const download::DownloadUrlParameters& params);",
-    "bool TakeDownloadForPeek(content::WebContents* web_contents, const GURL& url);",
+  ]], [navigator, [
+    "bool MaybeOpenShiftLinkInPeek(const NavigateParams& params);",
   ]]]) {
     for (const decl of decls) {
       assert.ok(squash(source).includes(decl), decl);
@@ -98,42 +97,27 @@ test("Peek entry points: link context menu item and Alt+click download claim (#3
   assert.match(exec, /CreateReferrer\(params_\.link_url, params_\),\n\s+params_\.frame_origin, gfx::Point\(params_\.x, params_\.y\)\);/);
   const shown = after(menu, "void RenderViewContextMenu::RecordShownItem(int id, bool is_submenu) {");
   inOrder(shown, "kZanOpenLinkInPeekCommandId", "if (is_submenu)");
-  // claim at the end of SanitizeDownloadParameters (after the SafeSearch URL rewrite), deny at the top of
-  // CheckDownloadAllowed
-  const sanitize = after(download, "      params->set_url(std::move(safe_url));");
-  inOrder(sanitize, "zan::ClaimDownloadForPeek(*params);", "::OpenDownloadUsingPlatformHandler(");
-  assert.match(after(download, "content::CheckDownloadAllowedCallback check_download_allowed_cb) {"),
-    /CHECK_CURRENTLY_ON\(BrowserThread::UI, base::NotFatalUntil::M161\);\n  if \(content_initiated &&\n      zan::TakeDownloadForPeek\(web_contents_getter\.Run\(\), url\)\) \{\n    OnCheckDownloadAllowedFailed\(std::move\(check_download_allowed_cb\)\);\n    return;\n  \}/);
+  inOrder(navigator, "zan::MaybeOpenShiftLinkInPeek(*params)", "if (!params->source_contents && params->browser)");
+  assert.match(navigator, /kNewWindow &&\s+zan::MaybeOpenShiftLinkInPeek\(\*params\)\) \{\s+return nullptr;/);
+  const impl = overlay("zan_peek_entry_points.cc");
+  inOrder(impl, "arm->Claim(nav,", "peek->Open(params.url,");
+  assert.doesNotMatch(impl, /PostTask|DownloadUrlParameters/);
 });
 
-test("download hyperlink signal: mojom -> blink -> content -> DownloadUrlParameters (#376)", () => {
-  // the last fields of DownloadURLParams (the hunk's header names the struct)
-  assert.match(fs.readFileSync(path.join(root, "engine/patches/0007-peek-entry-points.patch"), "utf8"), /^@@ [^@]+ @@ struct DownloadURLParams \{$/m);
-  assert.match(postImage("third_party/blink/public/mojom/frame/frame.mojom"),
-    /  bool has_user_gesture = false;\n\n  \/\/ ZAN_DOWNLOAD_HYPERLINK_SIGNAL_V1[^]*  bool is_hyperlink_navigation = false;\n  mojo_base\.mojom\.TimeTicks input_start;\n\};\n/);
-  // the click's input start rides FrameLoadRequest -> ResourceRequest
-  const resource = postImage("third_party/blink/renderer/platform/loader/fetch/resource_request.h");
-  assert.match(resource, /base::TimeTicks ZanInputStartTime\(\) const \{ return zan_input_start_time_; \}/);
-  assert.match(resource, /  bool has_text_fragment_token_ : 1;\n  base::TimeTicks zan_input_start_time_;\n/);
-  assert.match(postImage("third_party/blink/renderer/core/loader/frame_loader.cc"),
-    /resource_request\.SetHasTextFragmentToken\(text_fragment_token\);\n  \/\/ ZAN_DOWNLOAD_HYPERLINK_SIGNAL_V1\n  resource_request\.SetZanInputStartTime\(request\.GetInputStartTime\(\)\);/);
-  // only LocalFrame::DownloadURL sends the signal (image saves stay non-hyperlink)
-  const frame = postImage("third_party/blink/renderer/core/frame/local_frame.cc");
-  assert.equal(frame.split("is_hyperlink_navigation").length - 1, 1);
-  assert.match(frame, /params->has_user_gesture = request\.HasUserGesture\(\);\n  \/\/ ZAN_DOWNLOAD_HYPERLINK_SIGNAL_V1\n  params->is_hyperlink_navigation =\n      request\.GetRequestContext\(\) ==\n      mojom::blink::RequestContextType::HYPERLINK;\n  params->input_start = request\.ZanInputStartTime\(\);\n\n  GetLocalFrameHostRemote\(\)\.DownloadURL/);
-  const rfh = postImage("content/browser/renderer_host/render_frame_host_impl.cc");
-  inOrder(rfh, "HasTransientUserActivation());", "parameters->set_is_hyperlink_navigation(");
-  assert.match(rfh, /parameters->set_is_hyperlink_navigation\(\n      blink_parameters->is_hyperlink_navigation\);\n  parameters->set_input_start\(blink_parameters->input_start\);/);
-  const params = postImage("components/download/public/common/download_url_parameters.h");
-  assert.match(params, /void set_is_hyperlink_navigation\(bool is_hyperlink_navigation\) \{\n    is_hyperlink_navigation_ = is_hyperlink_navigation;\n  \}/);
-  assert.match(params, /bool is_hyperlink_navigation\(\) const \{ return is_hyperlink_navigation_; \}/);
-  assert.match(params, /  bool has_user_gesture_;\n  bool is_hyperlink_navigation_ = false;\n  base::TimeTicks input_start_;\n/);
-  assert.match(params, /#include "base\/functional\/callback.h"\n#include "base\/time\/time.h"\n/);
-  assert.match(params, /base::TimeTicks input_start\(\) const \{ return input_start_; \}/);
-  // the overlay reads exactly these getters
-  const entry = overlay("zan_peek_entry_points.cc");
-  assert.ok(entry.includes(".is_hyperlink_navigation = params.is_hyperlink_navigation(),"));
-  assert.ok(entry.includes("arm->Claim(params.input_start(),"));
+test("Peek leaves native downloads and renderer IPC unchanged", () => {
+  const patch = fs.readFileSync(path.join(root, "engine/patches/0007-peek-entry-points.patch"), "utf8");
+  assert.equal(patch.match(/^diff --git /gm).length, 1);
+  for (const target of [
+    "chrome/browser/download/chrome_download_manager_delegate.cc",
+    "components/download/public/common/download_url_parameters.h",
+    "content/browser/renderer_host/render_frame_host_impl.cc",
+    "third_party/blink/public/mojom/frame/frame.mojom",
+    "third_party/blink/renderer/core/frame/local_frame.cc",
+    "third_party/blink/renderer/core/loader/frame_loader.cc",
+    "third_party/blink/renderer/platform/loader/fetch/resource_request.h",
+  ]) {
+    assert.ok(!manifest.upstreamPatches.includes(target), target);
+  }
 });
 
 // The page context menu (G27c): the Invar seam and Google-only filter in the Views menu, the filter in the Cocoa one.

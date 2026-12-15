@@ -36,13 +36,13 @@ zan_peek_motion_policy.h:
  12. No compositor, the compositor going, reduced motion: an opening lands
      at once, a close ends at once; a close cannot start before the arc or
      without a compositor; a full open and close step to the end, landing and
-     finishing once; dropping the motion puts the pages behind back.
+     finishing once; the scrim alone dims the pages behind.
 Evidence tier: Mock host (source taken from production, Chromium mocked).
 """
 
 import sys
 
-from cpp_host_harness import ZAN_DIR, compile_and_run, extract_slice
+from cpp_host_harness import ZAN_DIR, compile_and_run, extract_braced, extract_slice
 
 SRC = (ZAN_DIR / "zan_peek_widget.cc").read_text(encoding="utf-8")
 
@@ -105,6 +105,9 @@ struct Rect {
   int height() const { return h_; }
   Size size() const { return {w_, h_}; }
   Vector2d OffsetFromOrigin() const { return {x_, y_}; }
+  bool Contains(Point p) const {
+    return p.x() >= x_ && p.x() < x_ + w_ && p.y() >= y_ && p.y() < y_ + h_;
+  }
   bool IsEmpty() const { return w_ <= 0 || h_ <= 0; }
 };
 struct Animation { static bool PrefersReducedMotion() { return g_reduced; } };
@@ -176,8 +179,6 @@ struct WebView {
   void RequestFocus() { ++focus_requests; }
 };
 }  // namespace views
-static views::WebView* FindWebView(views::View*, content::WebContents*) { return nullptr; }
-static ui::Layer* PageLayer(views::WebView*) { return nullptr; }
 // The root's motion as far as Peek's life sees it.
 struct ZanPeekRootView {
   std::string name;
@@ -202,19 +203,22 @@ struct ZanPeekRootView {
     int x() const { return left; }
     void SetX(int x) { left = x; }
   } card, *card_ = &card;
-  std::optional<int> closing_card_x_;
+  bool split_enabled_ = true;
+  double pill_from_ = 0;
+  double PillProgress() const { return extra; }
   double extra = 0;
-  const double room_ = pm::RightRoom(44);
   void StopAnimating() {}
   void CancelConfirmationInput() { ++confirmations_cleared; }
   void SyncRail() { card_->SetX(CurrentLayout(extra).card.x); }
+  @FINAL_CARD@
+  @AWAITING_FRAME@
   @CURRENT_LAYOUT@
   @FREEZE_CONFIRMATION@
   void SetCanProcessEventsWithinSubtree(bool can) { takes_events = can; }
   views::WebView* web_view() { return &view; }
   bool can_animate_close() const { return moves; }
   bool BeginClose(uint64_t generation) { closing_for = generation; extra = 0; SyncRail(); return close_starts; }
-  void BeginOpen(const std::vector<ui::Layer*>&, bool, int, bool reduced) {
+  void BeginOpen(bool reduced) {
     if (reduced || lands_at_once) landed_cb();
   }
   void Settle() { ++settled; if (landed_cb) landed_cb(); }
@@ -319,7 +323,8 @@ static void Check(bool ok, const char* what) {
 }
 
 // What Open() and EnsureWidget() do around DidOpen().
-static content::WebContents* Open(ZanPeekWidget& p, ZanPeekRootView& root, const char* name, bool moves = false) {
+static content::WebContents* Open(ZanPeekWidget& p, ZanPeekRootView& root, const char* name,
+                                  bool moves = false, gfx::Point anchor = {110, 60}) {
   const bool shown = p.widget_ != nullptr;
   p.EndMotionsBeforeOpen(shown);
   g_log.push_back(std::string("open ") + name);
@@ -343,7 +348,7 @@ static content::WebContents* Open(ZanPeekWidget& p, ZanPeekRootView& root, const
   }
   content::WebContents* page = p.contents_.get();
   p.web_view_->SetWebContents(page);
-  p.DidOpen(shown, gfx::Point{10, 10});
+  p.DidOpen(shown, anchor);
   return page;
 }
 
@@ -371,6 +376,12 @@ int main() {
   }
   {  // 1. an opening: at once without motion; with motion, when it lands or by its deadline
     ZanPeekWidget p; ZanPeekRootView root;
+    const auto frame = root.AwaitingFrame();
+    const auto card = pm::FinalCard(root.width(), root.height());
+    Check(frame.card.x == card.x && frame.card.y == card.y && frame.card.scale == 1 &&
+          frame.card_opacity == 0 && frame.content_opacity == 0 && frame.scrim_opacity == 0 &&
+          !frame.at_rest && !frame.settled && !frame.finished,
+          "before opening: hidden at the final position, no scrim or input");
     content::WebContents* page = Open(p, root, "A");
     Check(p.open_generation_ == 1 && p.landing_generation_ == 1 && !p.opening_ && page->ignoring() == 0 &&
           !p.landing_deadline_.started && page->focused && root.view.focus_requests == 1 && root.arc_starts == 0,
@@ -384,7 +395,7 @@ int main() {
     ZanPeekWidget q; ZanPeekRootView r;
     content::WebContents* page_q = Open(q, r, "Q", /*moves=*/true);
     Check(q.opening_ && page_q->ignoring() == 1 && q.landing_deadline_.started && r.arc_starts == 1 &&
-          r.arc_anchor && r.arc_anchor->x() == -90 && r.arc_anchor->y() == -40 && !page_q->focused,
+          r.arc_anchor && r.arc_anchor->x() == 10 && r.arc_anchor->y() == 10 && !page_q->focused,
           "moving: 0ms immediate StartArc with widget-local anchor, page locked till it lands");
     q.OnLandingDeadline(q.landing_generation_ - 1);
     Check(q.opening_ && r.settled == 0 && r.view.layouts == 0, "a stale deadline does nothing");
@@ -393,6 +404,21 @@ int main() {
     Check(r.view.layouts == 1, "landing relayouts the native page once at the final transform");
     Check(!q.opening_ && r.settled == 1 && page_q->ignoring() == 0 && page_q->focused && !q.landing_deadline_.started,
           "the deadline: the card settles, the page unlocked and focused");
+  }
+  struct AnchorCase { gfx::Point point; bool inside; };
+  constexpr AnchorCase edges[] = {{{100, 50}, true}, {{1099, 749}, true},
+                                  {{99, 50}, false}, {{100, 49}, false},
+                                  {{1100, 50}, false}, {{100, 750}, false}};
+  for (auto [point, inside] : edges) {
+    ZanPeekWidget p; ZanPeekRootView root;
+    Open(p, root, "edge", true, point);
+    Check(root.arc_starts == 1 && root.arc_anchor.has_value() == inside,
+          "outside the viewport: use the card center");
+    if (inside) {
+      Check(root.arc_anchor->x() == point.x() - 100 && root.arc_anchor->y() == point.y() - 50,
+            "inside the viewport: preserve the exact local anchor");
+    }
+    p.OnLanded(p.landing_generation_);
   }
   {  // 1b. closed while being shown (re-entrantly): no opening left behind
     ZanPeekWidget p; ZanPeekRootView root;
@@ -409,7 +435,7 @@ int main() {
     root.extra = pm::ConfirmPill(1, 44, 800).extra();
     root.SyncRail();
     const int before = root.card_->x();
-    Check(before < 80, "800 DIP Confirm has shifted the card left");
+    Check(before == 83, "800 DIP Confirm preserves centering");
     Check(p.Close(), "closes");
     Check(root.card_->x() == before, "800 DIP Confirm close keeps the last painted x");
     Check(!p.widget_ && !p.contents_ && !p.root_view_ && p.closing_ && root.closing_for == p.closing_generation_ &&
@@ -627,7 +653,6 @@ MOTION = r"""
 
 template <class T> using raw_ptr = T*;
 namespace pm = zan::peek_motion;
-constexpr float kCardRadius = 10;
 static double g_now = 0;
 namespace base {
 struct TimeDelta { double ms; double InMillisecondsF() const { return ms; } };
@@ -764,8 +789,8 @@ struct Run {
 };
 
 @AFTERGLOW@
-static std::unique_ptr<PeekMotion> Make(Run& run, std::vector<ui::Layer*> behind) {
-  return std::make_unique<PeekMotion>(pm::Rect{0, 0, 1000, 700}, 800, 56, behind, true, run.callbacks());
+static std::unique_ptr<PeekMotion> Make(Run& run) {
+  return std::make_unique<PeekMotion>(pm::Rect{0, 0, 1000, 700}, run.callbacks());
 }
 
 int main() {
@@ -775,45 +800,45 @@ int main() {
     page.radii = gfx::RoundedCornersF(3);
     {
       PeekLayerTouch a(&page);
-      a.Set(0.97, 0.3, true);
-      a.Set(0.97, 0.3, true);
-      Check(std::abs(page.t.s - 0.97) < 1e-6 && std::abs(page.o - 0.24f) < 1e-6 && page.radii.r == kCardRadius,
-            "set twice: once (0.97, of what it was found as), corners rounded");
-      a.Set(1, 1, false);
+      a.Set(0.97, 0.3);
+      a.Set(0.97, 0.3);
+      Check(std::abs(page.t.s - 0.97) < 1e-6 && std::abs(page.o - 0.24f) < 1e-6 && page.radii.r == 3,
+            "set twice: once (0.97, of what it was found as), corners unchanged");
+      a.Set(1, 1);
       Check(page.radii.r == 3, "unrounded: its own corners");
     }
     Check(page.t.s == 1 && page.o == 0.8f && page.radii.r == 3, "A gone: the page as found");
     {
       PeekLayerTouch flat(&page);
       page.radii = gfx::RoundedCornersF(5);  // its own corners changed by others meanwhile
-      flat.Set(0.9, 0.5, false);
+      flat.Set(0.9, 0.5);
       Check(page.radii.r == 5, "never rounded: its corners never written");
     }
     Check(page.radii.r == 5, "never rounded: its corners not put back either");
     page.radii = gfx::RoundedCornersF(3);
     {
       PeekLayerTouch b(&page);
-      b.Set(0.97, 0.3, true);
+      b.Set(0.97, 0.3);
       Check(std::abs(page.t.s - 0.97) < 1e-6, "B reads the page's own values (no 0.97 x 0.97)");
     }
     Check(page.t.s == 1 && page.o == 0.8f, "B gone: as found");
     auto gone = std::make_unique<ui::Layer>();
     auto orphan = std::make_unique<PeekLayerTouch>(gone.get());
     gone.reset();
-    orphan->Set(0.5, 0.5, true);
+    orphan->Set(0.5, 0.5);
     orphan.reset();  // nothing touched, nothing freed twice (ASan)
   }
   {  // 12a. no compositor: lands at once; reduced motion: lands at once without a frame loop
     ui::Layer page;
     Run run;
-    auto m = Make(run, {&page});
+    auto m = Make(run);
     g_now = 1000;
     m->BeginOpen(nullptr, false);
     Check(run.landed == 1 && m->landed(), "no compositor: landed at once");
     Check(!m->BeginClose(nullptr), "no compositor: a close cannot move");
     ui::Compositor c;
     Run r2;
-    auto m2 = Make(r2, {});
+    auto m2 = Make(r2);
     m2->BeginOpen(&c, true);
     Check(r2.landed == 1 && c.obs.empty(), "reduced motion: landed at once, nothing stepping");
     m.reset();
@@ -823,7 +848,7 @@ int main() {
     ui::Layer page;
     ui::Compositor c;
     Run run;
-    auto m = Make(run, {&page});
+    auto m = Make(run);
     g_now = 0;
     m->BeginOpen(&c, false);
     Check(!m->BeginClose(&c), "before the arc: a close cannot move (nothing shown)");
@@ -831,7 +856,7 @@ int main() {
     m->StartArc(&c, pm::Rect{100, 100, 736, 644});
     for (double t = 0; t <= 2000; t += 16) c.Frame(t);
     Check(run.landed == 1 && c.obs.empty(), "landed once, settled, stepping no more");
-    Check(std::abs(page.t.s - pm::kBackgroundScale) < 1e-6, "the page behind shrunk at rest");
+    Check(page.t.s == 1 && page.o == 1 && run.last.scrim_opacity == 1, "scrim only at rest");
     Check(m->BeginClose(&c), "a close moves back");
     for (double t = 2000; t <= 4000; t += 16) c.Frame(t);
     Check(run.finished == 1 && c.obs.empty() && run.last.finished, "finished once, stepping no more");
@@ -843,7 +868,7 @@ int main() {
     for (int phase = 0; phase < 3; ++phase) {
       ui::Compositor c;
       Run run;
-      auto m = Make(run, {});
+      auto m = Make(run);
       g_now = 0;
       m->BeginOpen(&c, false);
       if (phase >= 1) m->StartArc(&c, pm::Rect{100, 100, 736, 644});
@@ -860,13 +885,13 @@ int main() {
   {  // 12d. resized mid-close: it ends; a stale compositor never stepped
     ui::Compositor c;
     Run run;
-    auto m = Make(run, {});
+    auto m = Make(run);
     g_now = 0;
     m->BeginOpen(&c, false);
     m->StartArc(&c, pm::Rect{100, 100, 736, 644});
     for (double t = 0; t <= 2000; t += 16) c.Frame(t);
     m->BeginClose(&c);
-    m->Resize(&c, pm::Rect{0, 0, 800, 600}, 700);
+    m->Resize(&c, pm::Rect{0, 0, 800, 600});
     Check(run.finished == 1 && c.obs.empty(), "resized mid-close: ended");
   }
   {  // 12e. its landing closing it at once (the owner let go inside the callback): nothing touched after
@@ -879,7 +904,7 @@ int main() {
       cb.apply.f = [](const pm::Frame&) {};
       cb.landed.f = [&] { ++landed; m.reset(); };
       cb.finished.f = [] {};
-      m = std::make_unique<PeekMotion>(pm::Rect{0, 0, 1000, 700}, 800, 56, std::vector<ui::Layer*>{&page}, true, cb);
+      m = std::make_unique<PeekMotion>(pm::Rect{0, 0, 1000, 700}, cb);
       g_now = 0;
       m->BeginOpen(&c, reduced);
       if (m) {
@@ -895,7 +920,7 @@ int main() {
     cb.apply.f = [](const pm::Frame&) {};
     cb.landed.f = [] {};
     cb.finished.f = [&] { m.reset(); };
-    m = std::make_unique<PeekMotion>(pm::Rect{0, 0, 1000, 700}, 800, 56, std::vector<ui::Layer*>{}, true, cb);
+    m = std::make_unique<PeekMotion>(pm::Rect{0, 0, 1000, 700}, cb);
     g_now = 0;
     m->BeginOpen(&c, false);
     m->StartArc(&c, pm::Rect{100, 100, 736, 644});
@@ -982,8 +1007,11 @@ def main() -> int:
     request = take("bool ZanPeekWidget::RequestClose() {")
     assert "PromoteToTab" not in request and "CloseWebContentsAt" not in request, \
         "dismissal must not activate a tab or add it to recently closed"
+    root = SRC[SRC.index("class ZanPeekRootView :"):]
     life = (
         LIFE.replace("@CURRENT_LAYOUT@", take("  pm::RailLayout CurrentLayout(", "\n  }"))
+        .replace("@FINAL_CARD@", extract_braced(root, "pm::Rect Final() const"))
+        .replace("@AWAITING_FRAME@", extract_braced(root, "pm::Frame AwaitingFrame() const"))
         .replace("@FREEZE_CONFIRMATION@", take("  void FreezeCloseConfirmation() {", "\n  }"))
         + take("struct ZanPeekWidget::Opening {", "\n};\n")
         + take("struct ZanPeekWidget::Closing {", "\n};\n")

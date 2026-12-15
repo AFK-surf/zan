@@ -46,6 +46,8 @@ extern "C" {
 // `activeIsPlaceholder`, `ntpFocusSeq`, and empty-background `moves_window`).
 #define ZAN_INVAR_CAP_EMPTY_NTP (1u << 9)
 #define ZAN_INVAR_CAP_FRAME_DEMAND (1u << 10)
+// The peek_rail surface supports the horizontal header layout.
+#define ZAN_INVAR_CAP_PEEK_HEADER (1u << 11)
 
 typedef struct ZanInvarRect {
   float x;

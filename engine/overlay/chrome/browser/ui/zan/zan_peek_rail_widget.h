@@ -20,7 +20,7 @@ class Widget;
 
 namespace zan {
 
-// Peek's side buttons as drawn by Pion + Invar (`kind = "peek_rail"`): a
+// Peek's header as drawn by Pion + Invar (`kind = "peek_rail"`): a
 // click-through, non-activating popup over the Peek widget that only shows
 // them. Each attach holds the surface on a lease (PeekRailLease), its token
 // handed to the library as the surface's host context, so that every write is
@@ -49,6 +49,7 @@ class ZanPeekRailWidget : public views::WidgetObserver {
   bool Attach();
   // Whether the surface is still the rail's and mounted where it put it.
   bool drawing() const;
+  // Restores a hidden popup without activation, even at unchanged bounds.
   void SetBoundsInScreen(const gfx::Rect& bounds);
   void SetOpacity(float opacity);
   // Hides the popup immediately (on Windows, SetOpacity only fades Aura's

@@ -2,16 +2,39 @@
 
 namespace zan::peek_motion {
 
-Motion::Motion(double panel_w,
-               double panel_h,
-               double viewport_h,
-               double right_room)
-    : w_(panel_w), h_(panel_h), viewport_h_(viewport_h), room_(right_room) {}
-
-Motion::Motion(const Motion&) = default;
-
-Motion& Motion::operator=(const Motion&) = default;
-
-Motion::~Motion() = default;
+Frame Motion::At(double now) const {
+  Frame f;
+  const auto card = FinalCard(w_, h_);
+  f.card = {card.x, card.y, 1};
+  if (phase_ == Phase::kAwaiting || phase_ == Phase::kClosed) {
+    f.finished = f.settled = phase_ == Phase::kClosed;
+    return f;
+  }
+  const double t = std::max(0.0, now - start_);
+  const Frame::Transform origin{origin_.x, origin_.y, kCardStartScale};
+  Frame::Transform from = origin;
+  Frame::Transform to = f.card;
+  double p;
+  if (closing()) {
+    from = from_.card;
+    to = origin;
+    p = EaseOut(t / kCloseDurationMs);
+    f.scrim_opacity = from_.scrim_opacity * (1 - p);
+    f.card_opacity = from_.card_opacity * (1 - p);
+    f.content_opacity = from_.content_opacity;
+    f.finished = f.settled = t >= kCloseDurationMs;
+  } else {
+    // Critically damped step response normalized to land exactly at 240 ms.
+    const double u = 8 * Clamp01(t / kDurationMs);
+    p = (1 - (1 + u) * std::exp(-u)) / (1 - 9 * std::exp(-8.0));
+    f.scrim_opacity = p;
+    f.card_opacity = EaseOut(t / 85);
+    f.content_opacity = EaseOut(t / 120);
+    f.at_rest = f.settled = t >= kDurationMs;
+  }
+  f.card = {std::lerp(from.x, to.x, p), std::lerp(from.y, to.y, p),
+            std::lerp(from.scale, to.scale, p)};
+  return f;
+}
 
 }  // namespace zan::peek_motion

@@ -6,7 +6,7 @@ pushed or told, and in what order."""
 
 import sys
 
-from cpp_host_harness import ZAN_DIR, compile_and_run
+from cpp_host_harness import ZAN_DIR, compile_and_run, extract_braced, extract_slice
 
 MOCKS = {
     "chrome/browser/ui/zan/zan_vsync_pump.h": r"""#pragma once
@@ -364,7 +364,7 @@ void UnmountPeekRailViewPlatform(views::NativeViewHost*, void* view) {
   if (view) g_mounted[(uintptr_t)view] = false;
 }
 void SyncInvarNativeViewBoundsPlatform(views::NativeViewHost*, void*, int, int, bool) {
-  g_log.push_back("sync bounds");
+  g_log.push_back(views::g_last_popup->shown ? "sync bounds" : "sync while hidden");
 }
 
 }  // namespace zan
@@ -379,7 +379,7 @@ static int Count(const std::string& s) {
   for (auto& l : zan::g_log) n += l == s;
   return n;
 }
-static base::DictValue State(int shown) { base::DictValue d; d.Set("shown", shown); return d; }
+static base::DictValue State(int back) { base::DictValue d; d.Set("barHeight", 41); d.Set("back", back); return d; }
 
 struct Peek {
   views::Widget parent;
@@ -393,12 +393,23 @@ struct Peek {
 
 int main() {
   auto* pump = zan::ZanWinVsyncPump::Get();
+  {
+    static_assert(ZAN_INVAR_CAP_PEEK_HEADER == (1u << 11));
+    auto* loader = zan::ZanInvarLoader::Get();
+    Peek p;
+    for (auto cap : {ZAN_INVAR_CAP_PEEK_RAIL, ZAN_INVAR_CAP_PEEK_HEADER}) {
+      loader->caps = cap;
+      Check(!p.rail->Attach() && !views::g_last_popup, "both header and rail support required");
+    }
+    loader->caps = ZAN_INVAR_CAP_PEEK_RAIL | ZAN_INVAR_CAP_PEEK_HEADER;
+  }
   {  // 1. its first frame: asked once its buttons are pushed, told once, checked on a posted task
     zan::g_log.clear();
     Peek p;
     Check(p.rail->Attach() && p.rail->drawing() && views::g_popups_shown == 1, "attached, mounted, shown at once");
     Check(zan::g_last_attach_flags == (ZAN_INVAR_EMBED_NON_ACTIVATING | ZAN_INVAR_EMBED_CLICK_THROUGH),
           "peek_rail attaches with Order #1 NON_ACTIVATING | CLICK_THROUGH flags");
+    Check(views::g_last_popup->opacity == 0, "hidden before header receipt");
     p.rail->Push(State(0), false);
     Check(Count("ask") == 0, "no button laid out: nothing asked");
     Check(pump->key == reinterpret_cast<uint64_t>(p.rail.get()), "live Win32 rail registered");
@@ -406,7 +417,7 @@ int main() {
     p.rail->Push(State(3), true);
     p.rail->Push(State(3), true);
     Check(pump->kicks == before + 1, "first visible payload kicks once, duplicate stays idle");
-    Check(Count("ask") == 1 && Count("push peek_rail {\"peekRailOnly\":true,\"peekRail\":{\"shown\":3,\"lease\":1}}") == 1,
+    Check(Count("ask") == 1 && Count("push peek_rail {\"peekRailOnly\":true,\"peekRail\":{\"barHeight\":41,\"back\":3,\"lease\":1}}") == 1,
           "asked once; the same payload pushed once, with its lease");
     zan::Present(5);
     Check(p.drawn == 0, "told: not in Invar's call");
@@ -574,16 +585,35 @@ int main() {
     zan::g_log.clear();
     Peek p;
     Check(p.rail->Attach(), "attached");
-    p.rail->SetBoundsInScreen({100, 120, 44, 152});
-    Check(views::g_last_popup->GetWindowBoundsInScreen() == (gfx::Rect{100, 120, 44, 152}) &&
+    p.rail->SetBoundsInScreen({100, 120, 1014, 41});
+    Check(views::g_last_popup->GetWindowBoundsInScreen() == (gfx::Rect{100, 120, 1014, 41}) &&
           Count("sync bounds") == 1, "initial bounds synced");
-    p.rail->SetBoundsInScreen({100, 120, 44, 152});
+    p.rail->SetBoundsInScreen({100, 120, 1014, 41});
     Check(Count("sync bounds") == 1, "identical bounds: no-op");
-    p.rail->SetBoundsInScreen({260, 210, 44, 152});
-    Check(views::g_last_popup->GetWindowBoundsInScreen() == (gfx::Rect{260, 210, 44, 152}) &&
+    p.rail->SetBoundsInScreen({260, 210, 1014, 41});
+    Check(views::g_last_popup->GetWindowBoundsInScreen() == (gfx::Rect{260, 210, 1014, 41}) &&
           Count("sync bounds") == 2, "pure translation updates screen bounds and syncs native child");
-    p.rail->Hide();
+    auto* rail_ = p.rail.get();
+    auto PushRail = [&](gfx::Rect bounds, int) { rail_->SetBoundsInScreen(bounds); };
+    auto sync = [&](bool present, gfx::Rect layout, bool invar) {
+      const int pill = 0;
+      @SYNC_POPUP@
+    };
+    const int shows = views::g_popups_shown;
+    const gfx::Rect same{260, 210, 1014, 41};
+    sync(false, same, false);
     Check(!views::g_last_popup->shown && views::g_last_popup->opacity == 0.0f, "Hide() hides popup and zeroes opacity");
+    sync(true, same, true);
+    sync(true, same, true);
+    Check(views::g_last_popup->shown && views::g_last_popup->opacity == 1 &&
+          views::g_popups_shown == shows + 1 && Count("sync bounds") == 3,
+          "unchanged bounds: show before syncing the native child, exactly once");
+    sync(false, same, false);
+    const gfx::Rect moved{300, 220, 800, 41};
+    sync(true, moved, false);
+    Check(views::g_last_popup->shown && views::g_last_popup->bounds == moved &&
+          views::g_last_popup->opacity == 0 && Count("sync bounds") == 4,
+          "restore at the new bounds while waiting for a first frame");
   }
   std::printf("peek_rail_widget_test: PASS\n");
   return 0;
@@ -592,12 +622,24 @@ int main() {
 
 
 def main() -> int:
+    # The drag card imports MOCKS and supplies its own visibility method.
+    mocks = dict(MOCKS)
+    widget = "ui/views/widget/widget.h"
+    mocks[widget] = mocks[widget].replace(
+        "  bool IsClosed()", "  bool IsVisible() const { return shown; }\n  bool IsClosed()")
+    loader = "chrome/browser/ui/zan/zan_invar_loader.h"
+    mocks[loader] = mocks[loader].replace(
+        "  bool HasCapability(uint32_t) const { return true; }",
+        "  uint32_t caps = 0;\n  bool HasCapability(uint32_t bit) const { return (caps & bit) == bit; }")
+    src = (ZAN_DIR / "zan_peek_widget.cc").read_text(encoding="utf-8")
+    sync = extract_braced(src, "void SyncRail(const pm::Frame& frame)")
+    popup = extract_slice(sync, "if (!present)", "rail_->SetOpacity(invar ? 1.0f : 0.0f);", include_end=True)
     compile_and_run(
-        MAIN,
+        MAIN.replace("@SYNC_POPUP@", popup),
         "peek_rail_widget_test",
         extra_flags=["-Wno-unused-parameter"],
         extra_sources=[ZAN_DIR / "zan_peek_rail_widget.cc"],
-        mock_headers=MOCKS,
+        mock_headers=mocks,
     )
     return 0
 
