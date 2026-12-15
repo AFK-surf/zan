@@ -12,6 +12,7 @@ signals = { path = "../../deps/invar/packages/signals" }
 headless = { path = "../../deps/invar/packages/headless" }
 lg = { path = "../../deps/invar/packages/lg" }
 icons = { path = "../../deps/invar/packages/icons" }
+icon_pack = { path = "../../deps/icon_pack" }
 motion = { path = "../../deps/invar/packages/motion" }
 dmath = { path = "../../deps/invar/packages/dmath" }
 paint = { path = "../../deps/invar/packages/paint" }

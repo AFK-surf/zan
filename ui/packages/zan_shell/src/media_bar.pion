@@ -382,7 +382,7 @@ fn build_media_bar(sb : view::View, store : SidebarStore) -> Unit {
       fn(b : view::View) -> Unit {
         let _ = shell_ui::shell_icon_by(
           b,
-          fn() { if cur().tab.muted { shell_ui::ICON_VOLUME_MUTE } else { shell_ui::ICON_VOLUME } },
+          fn() { if cur().tab.muted { shell_ui::ICON_VOLUME_MUTE_FILLED } else { shell_ui::ICON_VOLUME_FILLED } },
           size=shell_ui::IC_MD,
           color_by=fn() { shell_ui::shell_frame_ink(dark()) },
         )

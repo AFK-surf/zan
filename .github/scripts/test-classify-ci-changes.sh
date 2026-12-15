@@ -162,6 +162,10 @@ HEAD="$(commit_paths installer/deps.env)"
 assert_case "pr-installer-deps-env" pull_request "${BASE_SHA}" "" "${HEAD}" false true true true
 assert_case "push-main-installer-deps-env" push "" "${BASE_SHA}" "${HEAD}" false true true true
 
+# 3b. the icon pack scripts -> installer + ui + browser, and the Linux updater (packaging.test.mjs runs them)
+HEAD="$(commit_paths ui/scripts/icon_map.txt ui/scripts/icon_pack_empty/pack.pion.in)"
+assert_case "pr-icon-pack" pull_request "${BASE_SHA}" "" "${HEAD}" linux true true true
+
 # 4. ui/* -> ui + browser (all packages & scripts, including non-ASCII UTF-8 and newline paths);
 #    verify-native-ui.sh -> the Linux updater too (it answers leak_long, which the checks of section 11 it runs hold)
 HEAD="$(commit_paths ui/packages/zan_shell/src/sidebar.pion)"

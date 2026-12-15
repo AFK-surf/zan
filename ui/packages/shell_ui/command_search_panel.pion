@@ -511,11 +511,11 @@ fn cmd_state_icon_label(item : Option[proto::TabSearchItem]) -> (String, String)
   match item {
     Some(it) => {
       let icon = if it.is_playing_audio {
-        ICON_VOLUME
+        ICON_VOLUME_FILLED
       } else if it.is_favorite {
-        ICON_STAR
+        ICON_STAR_FILLED
       } else if it.is_pinned {
-        ICON_PIN
+        ICON_PIN_FILLED
       } else {
         ""
       }

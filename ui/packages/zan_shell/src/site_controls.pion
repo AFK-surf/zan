@@ -115,7 +115,7 @@ fn site_extension_tile(slot : view::View, store : SidebarStore, ext_by : () -> E
       })
       b.show(fn() { ext_by().pinned }, at_once=true, fn(mark : view::View) -> Unit {
         let _ = mark.over(true, edges=(None, Some(3.0), Some(3.0), None)).points(false)
-        let _ = shell_ui::shell_icon(mark, shell_ui::ICON_PIN, size=9.0, color_by=fn() { zan_extension_active_icon_color(dark_by=dark_by) })
+        let _ = shell_ui::shell_icon(mark, shell_ui::ICON_PIN_FILLED, size=9.0, color_by=fn() { zan_extension_active_icon_color(dark_by=dark_by) })
       })
     },
     disabled=fn() { !ext_by().enabled },
@@ -413,7 +413,7 @@ fn build_site_controls_card(card : view::View, root : view::View, store : Sideba
         .ground(fn() { site_tile_ground(dark_by(), hover_t()) })
         let _ = shell_ui::shell_icon_by(b, fn() {
           let words = state()
-          if words == "Secure" { shell_ui::ICON_LOCK } else if words == "Not Secure" { shell_ui::ICON_SHIELD } else if words == "Internal" { shell_ui::ICON_GLOBE } else { shell_ui::ICON_INFO }
+          if words == "Secure" { shell_ui::ICON_LOCK_FILLED } else if words == "Not Secure" { shell_ui::ICON_SHIELD_FILLED } else if words == "Internal" { shell_ui::ICON_GLOBE } else { shell_ui::ICON_INFO }
         }, size=14.0, color_by=fn() {
           let d = dark_by()
           if state() == "Not Secure" { lg::surface_for(d).warning } else { shell_ui::shell_frame_ink(d) }

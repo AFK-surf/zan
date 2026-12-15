@@ -1,8 +1,11 @@
 ///| Vector icon catalog for Zan's native GPU shell UI (adapted from Farview shell_ui, MIT).
-///| Every icon is drawn through `shell_icon_shapes` from filled glyph paths or Invar's open `packages/icons`.
+///| Every icon is drawn through `shell_icon_shapes`: from the icon pack `ui/deps/icon_pack` (Central Icons by
+///| Iconists in Zan's own builds, `bash ui/scripts/deps-icons.sh`), else from invar's open `packages/icons` by the
+///| same name. Outlined is the default; a `<name>-filled` marks a state or a selection (ui/scripts/icon_map.txt).
 ///| Never call `icons::icon_node` / `icons::Icon` / `icons::icon_shapes` directly in shell_ui.
 
 import "dmath"
+import "icon_pack"
 import "icons"
 import "ui"
 import "paint"
@@ -52,6 +55,42 @@ pub let ICON_ARCHIVE : String = "archive"
 pub let ICON_USER : String = "user"
 pub let ICON_TAB : String = "tab"
 
+///| States and selections, drawn filled (beside each one's outlined action glyph above).
+pub let ICON_LOCK_FILLED : String = "lock-filled"
+pub let ICON_SHIELD_FILLED : String = "shield-filled"
+pub let ICON_PIN_FILLED : String = "pin-filled"
+pub let ICON_VOLUME_FILLED : String = "volume-filled"
+pub let ICON_VOLUME_MUTE_FILLED : String = "volume-mute-filled"
+
+///| The filled variant of icon `name` (`star` -> `star-filled`), for a selection drawn solid.
+pub fn shell_icon_filled(name : String) -> String {
+  if name.ends_with("-filled") { name } else { name + "-filled" }
+}
+
+///| Every icon name Zan draws, its host's page-menu glyphs (`GlyphForContextMenuCommand`) and the Setup's included:
+///| each one is in ui/scripts/icon_map.txt, so a Central build never falls back to an invar glyph (icons_test.pion).
+pub fn shell_icon_names() -> Array[String] {
+  [
+    "alert-circle", "alert-circle-filled", "archive", "arrow-down", "arrow-left", "arrow-right", "bell", "bookmark",
+    "bookmark-filled", "bug", "camera", "camera-filled", "check", "check-circle", "check-circle-filled",
+    "chevron-down", "chevron-left", "chevron-right", "chevron-up", "chevrons-up-down", "clipboard-filled", "clock",
+    "clock-filled", "close", "code", "code-filled", "command", "command-filled", "copy", "download", "external-link",
+    "eye", "eye-off", "file-code", "file-filled", "file-text", "folder", "folder-filled", "folder-plus", "globe",
+    "globe-filled", "inbox-filled", "info", "info-filled", "keyboard-filled", "layers", "layers-filled",
+    "layout-grid", "link", "list", "lock", "lock-filled", "menu", "mic", "moon", "moon-filled", "more-horizontal",
+    "palette", "palette-filled", "panel-left", "panel-right", "pause", "pen", "pin", "pin-filled", "play", "plus",
+    "refresh", "search", "search-filled", "settings", "settings-filled", "shield", "shield-filled", "sidebar",
+    "sidebar-filled", "sliders", "sparkles-filled", "square", "star", "star-filled", "sun", "tab", "terminal",
+    "trash", "undo", "user", "volume", "volume-filled", "volume-mute", "volume-mute-filled", "window-filled", "zap",
+    "zap-filled",
+  ]
+}
+
+///| The name of the icon pack this build draws: "central" or "invar".
+pub fn shell_icon_pack() -> String {
+  icon_pack::pack_name()
+}
+
 ///| The outlines of icon `name` in a `size`-point square: the icon pack's when it has the name, else invar's.
 pub fn shell_icon_shapes(
   name : String,
@@ -62,12 +101,28 @@ pub fn shell_icon_shapes(
   if !(size > 0.0) {
     return []
   }
+  let w = match weight {
+    Thin => 1.35
+    Regular => 1.75
+    Medium => 2.0
+    Semibold => 2.25
+  }
   let scale = size / 24.0
+  match icon_pack::pack_shapes(name, scale, ink, ui::dmax(1.0, w * icon_pack::pack_stroke_ratio() * scale)) {
+    Some(shapes) => return shapes
+    None => ()
+  }
   match shell_filled_icon_shapes(name, scale, ink) {
     Some(shapes) => return shapes
     None => ()
   }
-  icons::icon_shapes(name, size, ink, weight=weight)
+  let shapes = icons::icon_shapes(name, size, ink, weight=weight)
+  // (a `<name>-filled` neither has, invar's few filled glyphs among them, draws as its outlined `<name>`)
+  if shapes.length() == 0 && name.ends_with("-filled") {
+    shell_icon_shapes(name.slice(0, name.length() - 7), size, ink, weight=weight)
+  } else {
+    shapes
+  }
 }
 
 ///| Renders a crisp vector icon with reactive color.

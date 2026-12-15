@@ -1,0 +1,50 @@
+///| The Setup's icons, drawn as the shell's (ui/packages/shell_ui/icons.pion): from the icon pack
+///| `installer/deps/icon_pack` (Central Icons by Iconists in Zan's own builds, `bash ui/scripts/deps-icons.sh`), else
+///| from invar's open `packages/icons` by the same name (a `<name>-filled` neither has drawn as its outlined `<name>`).
+
+import "icon_pack"
+import "icons"
+import "lg"
+import "paint"
+import "ui"
+import "view"
+
+fn setup_icon_shapes(name : String, size : Double, ink : Int64) -> Array[paint::Shape] {
+  if !(size > 0.0) {
+    return []
+  }
+  let scale = size / 24.0
+  let shapes = match icon_pack::pack_shapes(name, scale, ink, ui::dmax(1.0, 1.75 * icon_pack::pack_stroke_ratio() * scale)) {
+    Some(shapes) => shapes
+    None => icons::icon_shapes(name, size, ink)
+  }
+  if shapes.length() == 0 && name.ends_with("-filled") {
+    setup_icon_shapes(name.slice(0, name.length() - 7), size, ink)
+  } else {
+    shapes
+  }
+}
+
+///| `<SetupIcon name="close" size={14.0} />`: a decorative vector icon, in the content ink of where it sits unless
+///| `color_by` says otherwise.
+pub fn SetupIcon(
+  parent : view::View,
+  name~ : String,
+  size~ : Double = 16.0,
+  color_by? : () -> Int64,
+  loc~ : String = "",
+) -> view::View {
+  let ink = match color_by {
+    Some(f) => f
+    None => fn() -> Int64 { lg::colors_in(parent).content }
+  }
+  parent.box(loc=loc, fn(node : view::View) -> Unit {
+    let _ = node
+    .width(Some(size))
+    .height(Some(size))
+    .shrink(0.0)
+    .points(false)
+    .shapes(setup_icon_shapes(name, size, 0x01010100L))
+    .tint(fn() { ink() }, loc=loc)
+  })
+}

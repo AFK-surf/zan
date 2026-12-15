@@ -250,7 +250,7 @@ fn rail_tile(
         ab.pick(fn() { let (_, _, muted, _) = audio(); muted }, fn(slot : view::View, is_muted : Bool) -> Unit {
           let _ = shell_icon(
             slot,
-            if is_muted { ICON_VOLUME_MUTE } else { ICON_VOLUME },
+            if is_muted { ICON_VOLUME_MUTE_FILLED } else { ICON_VOLUME_FILLED },
             size=9.0,
             color_by=fn() { if model.dark() { 0xF2F2F7FFL } else { 0x1C1C1EFFL } },
           )

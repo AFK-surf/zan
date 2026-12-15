@@ -29,7 +29,8 @@ Prerequisites: **Clang / C++20**, **Go 1.25+**, **Node.js 24 LTS**, and the pinn
 git clone https://github.com/AFK-surf/zan.git
 cd zan
 
-# Fetch pinned Invar dependency
+# Fetch pinned Invar dependency and the icon pack (Central Icons by Iconists, licensed to AFK and never
+# committed; ZAN_ICONS=invar draws Invar's own MIT icons instead, with no network)
 bash ui/scripts/fetch-deps.sh
 
 # Run native UI unit tests and build the shared library

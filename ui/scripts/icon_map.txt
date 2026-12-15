@@ -1,0 +1,114 @@
+# Zan icon name -> Central Icons (Iconists) component, used by ui/scripts/deps-icons.sh when ZAN_ICONS=central.
+# Only the names listed here are taken from the licensed set (the license allows at most 300 per style and product;
+# gen_icon_pack.py refuses more). Every name shell_ui::shell_icon_names() lists must be here (icons_test.pion).
+# Columns: zan-name  CentralComponent  style (outlined | filled)
+#
+# Outlined is the default: actions, navigation and every row of a menu or settings page.
+# Filled marks a state or a selection, never an action:
+#   - something that is (a secure connection, a tab playing or muted, a Favorite, a pinned extension),
+#   - the selected page of a navigation list (Settings), each `<name>-filled` beside its outlined `<name>`,
+#   - media transport (play, pause: solid in every player),
+#   - the Command Bar's command tiles (one solid glyph per kind, read at a glance in a long list),
+#   - status badges (installed, failed).
+
+# Outlined
+alert-circle        IconExclamationCircle         outlined
+archive             IconArchive1                  outlined
+arrow-down          IconArrowDown                 outlined
+arrow-left          IconArrowLeft                 outlined
+arrow-right         IconArrowRight                outlined
+bell                IconBell                      outlined
+bookmark            IconBookmark                  outlined
+bug                 IconBug                       outlined
+camera              IconCamera1                   outlined
+check               IconCheckmark1                outlined
+check-circle        IconCircleCheck               outlined
+chevron-down        IconChevronBottom             outlined
+chevron-left        IconChevronLeft               outlined
+chevron-right       IconChevronRight              outlined
+chevron-up          IconChevronTop                outlined
+chevrons-up-down    IconChevronGrabberVertical    outlined
+clock               IconClock                     outlined
+close               IconCrossMedium               outlined
+code                IconCode                      outlined
+command             IconCmd                       outlined
+copy                IconSquareBehindSquare1       outlined
+download            IconShareArrowDown            outlined
+external-link       IconSquareArrowTopRight       outlined
+eye                 IconEyeOpen                   outlined
+eye-off             IconEyeSlash                  outlined
+file-code           IconCodeBrackets              outlined
+file-text           IconPageText                  outlined
+folder              IconFolder1                   outlined
+folder-plus         IconFolderAddRight            outlined
+globe               IconGlobe                     outlined
+info                IconCircleInfo                outlined
+layers              IconLayersTwo                 outlined
+layout-grid         IconLayoutGrid1               outlined
+link                IconChainLink1                outlined
+list                IconListBullets               outlined
+lock                IconLock                      outlined
+menu                IconBarsThree                 outlined
+mic                 IconMicrophone                outlined
+moon                IconMoon                      outlined
+more-horizontal     IconDotGrid1x3Horizontal      outlined
+palette             IconColorPalette              outlined
+panel-left          IconSidebarSimpleLeftWide     outlined
+panel-right         IconSidebarSimpleRightWide    outlined
+pen                 IconPencilLine                outlined
+pin                 IconPin                       outlined
+plus                IconPlusMedium                outlined
+refresh             IconArrowRotateClockwise      outlined
+search              IconMagnifyingGlass           outlined
+settings            IconSettingsGear1             outlined
+shield              IconShield                    outlined
+sidebar             IconSidebar                   outlined
+sliders             IconSettingsSliderHor         outlined
+square              IconFormSquare                outlined
+star                IconStar                      outlined
+sun                 IconSun                       outlined
+tab                 IconBrowserTabs               outlined
+terminal            IconConsole                   outlined
+trash               IconTrashCan                  outlined
+undo                IconArrowUndoUp               outlined
+user                IconUser                      outlined
+volume              IconVolumeFull                outlined
+volume-mute         IconVolumeOff                 outlined
+zap                 IconZap                       outlined
+
+# Filled: media transport, always solid
+pause               IconPause                     filled
+play                IconPlay                      filled
+
+# Filled: states and selections
+alert-circle-filled IconExclamationCircle         filled
+bookmark-filled     IconBookmark                  filled
+check-circle-filled IconCircleCheck               filled
+command-filled      IconCmd                       filled
+info-filled         IconCircleInfo                filled
+lock-filled         IconLock                      filled
+palette-filled      IconColorPalette              filled
+pin-filled          IconPin                       filled
+settings-filled     IconSettingsGear1             filled
+shield-filled       IconShield                    filled
+star-filled         IconStar                      filled
+volume-filled       IconVolumeFull                filled
+volume-mute-filled  IconVolumeOff                 filled
+
+# Filled: Command Bar command tiles
+camera-filled       IconCamera1                   filled
+clipboard-filled    IconClipboard                 filled
+clock-filled        IconClock                     filled
+code-filled         IconCode                      filled
+file-filled         IconPageText                  filled
+folder-filled       IconFolder1                   filled
+globe-filled        IconGlobe                     filled
+inbox-filled        IconInboxEmpty                filled
+keyboard-filled     IconKeyboard                  filled
+layers-filled       IconLayersTwo                 filled
+moon-filled         IconMoon                      filled
+search-filled       IconMagnifyingGlass           filled
+sidebar-filled      IconSidebarSimpleLeftWide     filled
+sparkles-filled     IconSparklesTwo               filled
+window-filled       IconWindow                    filled
+zap-filled          IconZap                       filled

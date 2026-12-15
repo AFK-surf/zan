@@ -534,12 +534,17 @@ test("pr-redlines.yml runs unconditionally with zero paths filter and check-pr-b
   execFileSync("git", ["config", "uploadpack.allowAnySHA1InWant", "true"], { cwd: pionOrigin });
   const pionSha = pionCommit("0.1.0");
   const pionShaV2 = pionCommit("0.2.0");
+  const fetchEnv = { ...process.env, INVAR_REPO_URL: `file://${invarOrigin}`, PION_REPO_URL: `file://${pionOrigin}`, ZAN_ICONS: "invar" };
   try {
     fs.mkdirSync(path.join(tmpRepo, "ui/scripts"), { recursive: true });
     fs.mkdirSync(path.join(tmpRepo, "engine/scripts"), { recursive: true });
     fs.copyFileSync(path.join(rootDir, "ui/scripts/check-pr-budget.sh"), path.join(tmpRepo, "ui/scripts/check-pr-budget.sh"));
     fs.copyFileSync(path.join(rootDir, "ui/scripts/check_win_sdk_headers.py"), path.join(tmpRepo, "ui/scripts/check_win_sdk_headers.py"));
     fs.copyFileSync(path.join(rootDir, "ui/scripts/fetch-deps.sh"), path.join(tmpRepo, "ui/scripts/fetch-deps.sh"));
+    // fetch-deps.sh ends with deps-icons.sh: the offline empty pack here (ZAN_ICONS=invar), Central needs npm.
+    for (const rel of ["ui/scripts/deps-icons.sh", "ui/scripts/gen_icon_pack.py", "ui/scripts/icon_map.txt", "ui/scripts/icon_pack_empty"]) {
+      fs.cpSync(path.join(rootDir, rel), path.join(tmpRepo, rel), { recursive: true });
+    }
     for (const rel of ["engine/scripts/patch-manifest.mjs", "engine/scripts/patch-manifest.test.mjs",
       "engine/scripts/verify-child-probe-binding.mjs", "engine/patches", "engine/overlay"]) {
       fs.cpSync(path.join(rootDir, rel), path.join(tmpRepo, rel), { recursive: true });
@@ -621,7 +626,7 @@ test("pr-redlines.yml runs unconditionally with zero paths filter and check-pr-b
     fs.writeFileSync(path.join(tmpRepo, "ui/deps.env"), `PION_REV=${pionSha}\nINVAR_REV=${invarShaV2}\n`);
     const fetchDirtyRes = spawnSync("bash", [path.join(tmpRepo, "ui/scripts/fetch-deps.sh")], {
       encoding: "utf8",
-      env: { ...process.env, INVAR_REPO_URL: `file://${invarOrigin}`, PION_REPO_URL: `file://${pionOrigin}` },
+      env: fetchEnv,
     });
     assert.notEqual(fetchDirtyRes.status, 0);
     assert.match(`${fetchDirtyRes.stdout}\n${fetchDirtyRes.stderr}`, /uncommitted changes; refusing to overwrite or delete/);
@@ -633,7 +638,7 @@ test("pr-redlines.yml runs unconditionally with zero paths filter and check-pr-b
     fs.writeFileSync(ignoredLocal, "local work\n");
     const fetchIgnoreRes = spawnSync("bash", [path.join(tmpRepo, "ui/scripts/fetch-deps.sh")], {
       encoding: "utf8",
-      env: { ...process.env, INVAR_REPO_URL: `file://${invarOrigin}`, PION_REPO_URL: `file://${pionOrigin}` },
+      env: fetchEnv,
     });
     assert.notEqual(fetchIgnoreRes.status, 0, "checkout colliding with ignored local file must fail");
     assert.equal(fs.readFileSync(ignoredLocal, "utf8"), "local work\n");
@@ -645,7 +650,7 @@ test("pr-redlines.yml runs unconditionally with zero paths filter and check-pr-b
     fs.writeFileSync(path.join(tmpRepo, "ui/deps.env"), `PION_REV=${pionSha}\nINVAR_REV=0000000000000000000000000000000000000000\n`);
     const badFresh = spawnSync("bash", [path.join(tmpRepo, "ui/scripts/fetch-deps.sh")], {
       encoding: "utf8",
-      env: { ...process.env, INVAR_REPO_URL: `file://${invarOrigin}`, PION_REPO_URL: `file://${pionOrigin}` },
+      env: fetchEnv,
     });
     assert.notEqual(badFresh.status, 0);
     assert.equal(fs.existsSync(invarDir), false, "failed fresh clone must not leave partial ui/deps/invar behind");
@@ -656,17 +661,28 @@ test("pr-redlines.yml runs unconditionally with zero paths filter and check-pr-b
     fs.writeFileSync(path.join(tmpRepo, "ui/deps.env"), `PION_REV=${pionSha}\nINVAR_REV=${invarSha}\n`);
     const retryV1 = spawnSync("bash", [path.join(tmpRepo, "ui/scripts/fetch-deps.sh")], {
       encoding: "utf8",
-      env: { ...process.env, INVAR_REPO_URL: `file://${invarOrigin}`, PION_REPO_URL: `file://${pionOrigin}` },
+      env: fetchEnv,
     });
     assert.equal(retryV1.status, 0, `${retryV1.stdout}\n${retryV1.stderr}`);
     assert.equal(fs.readFileSync(path.join(invarDir, "README.md"), "utf8"), "v1\n");
+    // The icon pack: the empty one (invar's own icons) in both packages' deps/, and an unknown ZAN_ICONS fails loud.
+    for (const dir of ["ui/deps/icon_pack", "installer/deps/icon_pack"]) {
+      assert.match(fs.readFileSync(path.join(tmpRepo, dir, "src/pack.pion"), "utf8"), /"invar"/);
+      assert.match(fs.readFileSync(path.join(tmpRepo, dir, "pion.toml"), "utf8"), /license = "MIT"/);
+    }
+    const badIcons = spawnSync("bash", [path.join(tmpRepo, "ui/scripts/deps-icons.sh")], {
+      encoding: "utf8",
+      env: { ...fetchEnv, ZAN_ICONS: "nope" },
+    });
+    assert.notEqual(badIcons.status, 0);
+    assert.match(`${badIcons.stdout}\n${badIcons.stderr}`, /ZAN_ICONS must be central or invar/);
 
     // Clean fresh clone with rev == remote HEAD (invarShaV2 = v2) -> succeeds with v2 files checked out
     fs.rmSync(invarDir, { recursive: true, force: true });
     fs.writeFileSync(path.join(tmpRepo, "ui/deps.env"), `PION_REV=${pionSha}\nINVAR_REV=${invarShaV2}\n`);
     const retryV2 = spawnSync("bash", [path.join(tmpRepo, "ui/scripts/fetch-deps.sh")], {
       encoding: "utf8",
-      env: { ...process.env, INVAR_REPO_URL: `file://${invarOrigin}`, PION_REPO_URL: `file://${pionOrigin}` },
+      env: fetchEnv,
     });
     assert.equal(retryV2.status, 0, `${retryV2.stdout}\n${retryV2.stderr}`);
     assert.equal(fs.readFileSync(path.join(invarDir, "README.md"), "utf8"), "v2\n");
@@ -680,7 +696,7 @@ test("pr-redlines.yml runs unconditionally with zero paths filter and check-pr-b
       const runAsync = () =>
         new Promise((resolve) => {
           const child = spawn("bash", [path.join(tmpRepo, "ui/scripts/fetch-deps.sh")], {
-            env: { ...process.env, INVAR_REPO_URL: `file://${invarOrigin}`, PION_REPO_URL: `file://${pionOrigin}` },
+            env: fetchEnv,
             stdio: ["ignore", "pipe", "pipe"],
           });
           let out = "";
@@ -694,13 +710,13 @@ test("pr-redlines.yml runs unconditionally with zero paths filter and check-pr-b
       assert.equal(fs.existsSync(path.join(invarDir, "repo")), false, "concurrent fetch must not nest repo/ inside dest");
       assert.equal(execFileSync("git", ["rev-parse", "HEAD"], { cwd: invarDir, encoding: "utf8" }).trim(), invarSha);
       assert.equal(execFileSync("git", ["status", "--porcelain"], { cwd: invarDir, encoding: "utf8" }).trim(), "");
-      const stagesAfter = fs.readdirSync(path.join(tmpRepo, "ui/deps")).filter((n) => n.startsWith(".fetch-invar."));
+      const stagesAfter = fs.readdirSync(path.join(tmpRepo, "ui/deps")).filter((n) => n.startsWith(".fetch-invar.") || n.startsWith(".icon_pack.") || n.startsWith("icon_pack."));
       assert.deepEqual(stagesAfter, []);
       // Next upgrade to v2 must succeed cleanly.
       fs.writeFileSync(path.join(tmpRepo, "ui/deps.env"), `PION_REV=${pionSha}\nINVAR_REV=${invarShaV2}\n`);
       const upRes = spawnSync("bash", [path.join(tmpRepo, "ui/scripts/fetch-deps.sh")], {
         encoding: "utf8",
-        env: { ...process.env, INVAR_REPO_URL: `file://${invarOrigin}`, PION_REPO_URL: `file://${pionOrigin}` },
+        env: fetchEnv,
       });
       assert.equal(upRes.status, 0, `upgrade after concurrent fetch failed (round ${round}): ${upRes.stdout}\n${upRes.stderr}`);
       assert.equal(execFileSync("git", ["rev-parse", "HEAD"], { cwd: invarDir, encoding: "utf8" }).trim(), invarShaV2);
@@ -716,7 +732,7 @@ test("pr-redlines.yml runs unconditionally with zero paths filter and check-pr-b
     fs.writeFileSync(path.join(tmpRepo, "ui/deps.env"), `PION_REV=${pionShaV2}\nINVAR_REV=${invarShaV2}\n`);
     const pionUp = spawnSync("bash", [path.join(tmpRepo, "ui/scripts/fetch-deps.sh")], {
       encoding: "utf8",
-      env: { ...process.env, INVAR_REPO_URL: `file://${invarOrigin}`, PION_REPO_URL: `file://${pionOrigin}` },
+      env: fetchEnv,
     });
     assert.equal(pionUp.status, 0, `${pionUp.stdout}\n${pionUp.stderr}`);
     assert.equal(pionHead(), pionShaV2);
