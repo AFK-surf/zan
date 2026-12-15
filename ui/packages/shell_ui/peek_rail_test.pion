@@ -228,3 +228,375 @@ test "Peek's Confirm words show whole in a narrow surface (107pt), however the h
     t.dispose()
   })
 }
+
+fn peek_header_state(
+  dark~ : Bool = false,
+  width~ : Double = 1014.0,
+  host~ : String = "en.wikipedia.org",
+  path~ : String = "/wiki/Website",
+  url~ : String = "https://en.wikipedia.org/wiki/Website",
+) -> PeekRailState {
+  {
+    ..PeekRailState::empty(),
+    mode: "header",
+    dark,
+    width,
+    bar_height: PEEK_HEADER_HEIGHT,
+    host,
+    path,
+    url,
+  }
+}
+
+fn peek_header_buttons(t : ui::Tester) -> Array[(Double, Double, Double, Double, Int64)] {
+  let out : Array[(Double, Double, Double, Double, Int64)] = []
+  for r in t.drawn_rects() {
+    if r.3 >= 27.5 && r.3 <= 28.5 && r.2 >= 27.5 && r.4 != 0L {
+      out.push(r)
+    }
+  }
+  out
+}
+
+fn approx(a : Double, b : Double) -> Bool {
+  let d = a - b
+  (if d < 0.0 { -d } else { d }) <= 0.1
+}
+
+test "Peek header mode: 41pt bar with 12pt top corners, 1pt divider, exact 6-button 0.0pt hit-target geometry" {
+  test_state::isolated(fn() {
+    let base = peek_header_state(width=1014.0)
+    // Hover all 6 buttons so every button emits its filled 28x28 rect for exact coordinate verification.
+    let state = signals::signal({
+      ..base,
+      back: PEEK_HOVER,
+      forward: PEEK_HOVER,
+      reload: PEEK_HOVER,
+      expand: PEEK_HOVER,
+      split: PEEK_HOVER,
+      close: PEEK_HOVER,
+    })
+    let t = ui::Tester::tree(fn(r : view::View) -> Unit { build_peek_rail(r, state) }, w=1014.0, h=41.0, theme=lg::ui_theme, corners_held=false)
+    t.draw()
+    t.frames(10, ms=16.0)
+
+    // Verify header background (1014x41, top corners 12pt, bottom corners 0pt) and 1pt bottom divider at y=40.
+    let mut saw_bar = false
+    let mut saw_div = false
+    for r in t.drawn_rects() {
+      if approx(r.0, 0.0) && approx(r.1, 0.0) && approx(r.2, 1014.0) && approx(r.3, 41.0) && r.4 == PEEK_HEADER_LIGHT_BG {
+        saw_bar = true
+      }
+      if approx(r.0, 0.0) && approx(r.1, 40.0) && approx(r.2, 1014.0) && approx(r.3, 1.0) && r.4 == PEEK_HEADER_LIGHT_DIVIDER {
+        saw_div = true
+      }
+    }
+    if !saw_bar || !saw_div {
+      panic("expected 1014x41 light bar and 1pt divider at y=40 (saw_bar=\{saw_bar}, saw_div=\{saw_div})")
+    }
+    let mut saw_top_corners = false
+    for c in t.drawn_rect_corners() {
+      if approx(c.0, 0.0) && approx(c.1, 0.0) && approx(c.2, 1014.0) && approx(c.3, 41.0) {
+        let k = c.5
+        if approx(k.0, 12.0) && approx(k.1, 12.0) && approx(k.2, 0.0) && approx(k.3, 0.0) {
+          saw_top_corners = true
+        }
+      }
+    }
+    if !saw_top_corners {
+      panic("header bar must have 12pt top corners and 0pt bottom corners")
+    }
+
+    // Verify all 6 buttons match host hit-targets to 0.0pt:
+    // back=10, forward=42, reload=74; expand=908, split=942, close=976; all y=6, 28x28, radius=7.
+    let btns = peek_header_buttons(t)
+    if btns.length() != 6 {
+      panic("expected 6 hovered 28x28 buttons, got \{btns.length()}")
+    }
+    let want_x = [10.0, 42.0, 74.0, 908.0, 942.0, 976.0]
+    for i, wx in want_x {
+      let b = btns[i]
+      if !approx(b.0, wx) || !approx(b.1, 6.0) || !approx(b.2, 28.0) || !approx(b.3, 28.0) || b.4 != PEEK_HEADER_LIGHT_HOVER {
+        panic("button \{i} expected at (\{wx}, 6, 28, 28) hover fill, got (\{b.0}, \{b.1}, \{b.2}, \{b.3}, \{b.4})")
+      }
+    }
+    let mut btn_radius_ok = 0
+    for c in t.drawn_rect_corners() {
+      if approx(c.1, 6.0) && approx(c.2, 28.0) && approx(c.3, 28.0) {
+        let k = c.5
+        if approx(k.0, 7.0) && approx(k.1, 7.0) && approx(k.2, 7.0) && approx(k.3, 7.0) {
+          btn_radius_ok += 1
+        }
+      }
+    }
+    if btn_radius_ok != 6 {
+      panic("all 6 header buttons must have 7pt corner radius, got \{btn_radius_ok}")
+    }
+
+    // When show_split is false, split disappears and expand shifts right to x=942.
+    state.set({ ..state.get(), show_split: false })
+    t.frames(2, ms=16.0)
+    let btns_nosplit = peek_header_buttons(t)
+    if btns_nosplit.length() != 5 {
+      panic("expected 5 buttons with show_split=false, got \{btns_nosplit.length()}")
+    }
+    if !approx(btns_nosplit[3].0, 942.0) || !approx(btns_nosplit[4].0, 976.0) {
+      panic("without split: expand at 942, close at 976; got \{btns_nosplit[3].0}, \{btns_nosplit[4].0}")
+    }
+
+    // Verify Confirm label is hidden when not confirming.
+    if t.find("Confirm") is Some(_) {
+      panic("Confirm label must not render when confirming=false")
+    }
+    t.dispose()
+  })
+}
+
+test "Peek header mode: light and dark contrast_faults == 0, assert_shadow_clip, state fills, disabled ink, focus ring, loading glyph" {
+  test_state::isolated(fn() {
+    let light = peek_header_state(dark=false)
+    let dark = peek_header_state(dark=true)
+    if peek_header_fill(light, 0, false) != 0L ||
+      peek_header_fill(light, PEEK_HOVER, false) != PEEK_HEADER_LIGHT_HOVER ||
+      peek_header_fill(light, PEEK_PRESS | PEEK_HOVER, false) != PEEK_HEADER_LIGHT_PRESS ||
+      peek_header_fill(light, PEEK_HOVER | PEEK_OFF, false) != 0L ||
+      peek_header_fill(dark, 0, false) != 0L ||
+      peek_header_fill(dark, PEEK_HOVER, false) != PEEK_HEADER_DARK_HOVER ||
+      peek_header_fill(dark, PEEK_PRESS, false) != PEEK_HEADER_DARK_PRESS ||
+      peek_header_fill(dark, PEEK_PRESS | PEEK_OFF, false) != 0L ||
+      peek_header_fill(light, 0, true) != PEEK_CONFIRM_RED ||
+      peek_header_fill(dark, PEEK_HOVER, true) != PEEK_CONFIRM_RED_HOVER ||
+      peek_header_fill(light, PEEK_PRESS, true) != PEEK_CONFIRM_RED_PRESS {
+      panic("header button fill states mismatch")
+    }
+    if peek_header_ink(light, PEEK_OFF, false) != lg::alpha(PEEK_HEADER_LIGHT_ICON, 0.34) ||
+      peek_header_ink(dark, PEEK_OFF, false) != lg::alpha(PEEK_HEADER_DARK_ICON, 0.34) ||
+      peek_header_ink(dark, 0, true) != 0xFFFFFFFFL {
+      panic("header ink: 34% disabled, white on Confirm pill")
+    }
+    if peek_header_edge(light, PEEK_FOCUS) != (2.0, 0x0A84FFFFL) || peek_header_edge(light, PEEK_HOVER) != (0.0, 0L) {
+      panic("header focus ring must be 2pt accent only when PEEK_FOCUS is set")
+    }
+
+    // Light & dark contrast_faults == 0 across resting, hover/press/focus, loading, and Confirm pill.
+    let state = signals::signal(light)
+    let t = ui::Tester::tree(fn(r : view::View) -> Unit { build_peek_rail(r, state) }, w=1014.0, h=41.0, theme=lg::ui_theme, corners_held=false)
+    t.draw()
+    t.frames(10, ms=16.0)
+    t.assert_shadow_clip(sigma=2.5, include_viewport=true, label="peek header light")
+    let lf = t.contrast_faults()
+    if lf.length() != 0 {
+      panic("peek header light contrast_faults != 0: " + lf.join(" | "))
+    }
+
+    // Loading state swaps reload glyph to close and remains contrast-clean.
+    state.set({ ..light, loading: true, reload: PEEK_HOVER, expand: PEEK_FOCUS })
+    t.frames(10, ms=16.0)
+    let lhf = t.contrast_faults()
+    if lhf.length() != 0 {
+      panic("peek header light hover/loading/focus contrast_faults != 0: " + lhf.join(" | "))
+    }
+
+    // Dark mode resting, hovered, and dark divider check.
+    state.set({ ..dark, back: PEEK_HOVER, close: PEEK_PRESS })
+    t.frames(10, ms=16.0)
+    let mut saw_dark_bg = false
+    let mut saw_dark_div = false
+    for r in t.drawn_rects() {
+      if approx(r.2, 1014.0) && approx(r.3, 41.0) && r.4 == PEEK_HEADER_DARK_BG { saw_dark_bg = true }
+      if approx(r.1, 40.0) && approx(r.2, 1014.0) && approx(r.3, 1.0) && r.4 == PEEK_HEADER_DARK_DIVIDER { saw_dark_div = true }
+    }
+    if !saw_dark_bg || !saw_dark_div {
+      panic("expected dark header bg #1B1D1F and divider #2A2C2F")
+    }
+    t.assert_shadow_clip(sigma=2.5, include_viewport=true, label="peek header dark")
+    let df = t.contrast_faults()
+    if df.length() != 0 {
+      panic("peek header dark contrast_faults != 0: " + df.join(" | "))
+    }
+    t.dispose()
+  })
+}
+
+test "Peek header mode: two-tone URL fallback, narrow 480pt truncation with zero collision, leftward Confirm pill" {
+  test_state::isolated(fn() {
+    // Two-tone runs vs fallback when host is empty.
+    let s_split = peek_header_state(host="en.wikipedia.org", path="/wiki/Website")
+    let runs_split = peek_header_url_runs(s_split)
+    if runs_split.length() != 2 || runs_split[0].text != "en.wikipedia.org" || runs_split[1].text != "/wiki/Website" {
+      panic("two-tone URL must emit host + path runs")
+    }
+    let s_fallback = peek_header_state(host="", path="", url="about:blank")
+    let runs_fb = peek_header_url_runs(s_fallback)
+    if runs_fb.length() != 1 || runs_fb[0].text != "about:blank" {
+      panic("empty host must fall back to full url")
+    }
+
+    // Narrow 480pt window with long URL: URL starts at x=114, single line, never touches expand (x=374 - 12 = 362).
+    let long_path = "/wiki/Very_Long_Article_Path_That_Must_Truncate_Cleanly_Without_Touching_Right_Buttons_1234567890"
+    let narrow = peek_header_state(width=480.0, host="en.wikipedia.org", path=long_path)
+    let state = signals::signal({ ..narrow, expand: PEEK_HOVER, split: PEEK_HOVER, close: PEEK_HOVER })
+    let t = ui::Tester::tree(fn(r : view::View) -> Unit { build_peek_rail(r, state) }, w=480.0, h=41.0, theme=lg::ui_theme, corners_held=false)
+    t.draw()
+    t.frames(10, ms=16.0)
+
+    let btns = peek_header_buttons(t)
+    if btns.length() != 3 || !approx(btns[0].0, 374.0) || !approx(btns[1].0, 408.0) || !approx(btns[2].0, 442.0) {
+      panic("480pt right buttons must sit at 374, 408, 442")
+    }
+    match t.rect_of("en.wikipedia.org") {
+      Some((ux, uy, uw, uh)) => {
+        if !approx(ux, 114.0) || ux + uw > 374.0 - 12.0 + 0.5 || uh > 24.0 || uy < 0.0 || uy + uh > 40.0 {
+          panic("narrow URL rect (\{ux}, \{uy}, \{uw}, \{uh}) must start at x=114, stay single-line, and stop 12pt before expand (362)")
+        }
+      }
+      None => panic("URL text must render in narrow header")
+    }
+    let nf = t.contrast_faults()
+    if nf.length() != 0 {
+      panic("narrow header contrast_faults != 0: " + nf.join(" | "))
+    }
+
+    // Confirm pill expands leftward: close_w = 28 + 8 + 50 = 86 -> close_x = 480 - 10 - 86 = 384,
+    // split_x = 384 - 6 - 28 = 350, expand_x = 350 - 6 - 28 = 316.
+    state.set({
+      ..state.get(),
+      confirming: true,
+      pill_gap: 8.0,
+      pill_label: 50.0,
+      pill_words: 50.0,
+    })
+    t.frames(10, ms=16.0)
+    let btns_confirm = peek_header_buttons(t)
+    if btns_confirm.length() != 3 {
+      panic("expected 3 right buttons during Confirm, got \{btns_confirm.length()}")
+    }
+    let exp_b = btns_confirm[0]
+    let spl_b = btns_confirm[1]
+    let cls_b = btns_confirm[2]
+    if !approx(cls_b.0, 384.0) || !approx(cls_b.2, 86.0) || cls_b.4 != PEEK_CONFIRM_RED_HOVER {
+      panic("Confirm pill must expand leftward to x=384, w=86, red hover fill; got (\{cls_b.0}, \{cls_b.2}, \{cls_b.4})")
+    }
+    if !approx(spl_b.0, 350.0) || !approx(exp_b.0, 316.0) {
+      panic("split/expand must shift left with 6pt gaps (350, 316), got (\{spl_b.0}, \{exp_b.0})")
+    }
+    match t.rect_of("en.wikipedia.org") {
+      Some((ux, _, uw, _)) =>
+        if ux + uw > 316.0 - 12.0 + 0.5 {
+          panic("URL (\{ux}+\{uw}) must shrink clear of shifted expand button (316 - 12 = 304)")
+        }
+      None => panic("URL stays visible during Confirm")
+    }
+    if t.find("Confirm") is None {
+      panic("Confirm label must render inside expanded Confirm pill")
+    }
+    let cf = t.contrast_faults()
+    if cf.length() != 0 {
+      panic("Confirm pill contrast_faults != 0: " + cf.join(" | "))
+    }
+
+    // Release Confirm -> returns cleanly to 28pt close at x=442 and hides Confirm label.
+    state.set({ ..state.get(), confirming: false, pill_gap: 0.0, pill_label: 0.0, pill_words: 0.0 })
+    t.frames(10, ms=16.0)
+    let btns_back = peek_header_buttons(t)
+    if !approx(btns_back[2].0, 442.0) || !approx(btns_back[2].2, 28.0) || t.find("Confirm") is Some(_) {
+      panic("Confirm release must restore 28pt close at x=442 and remove Confirm label")
+    }
+    t.dispose()
+  })
+}
+
+test "Peek surface seamlessly switches between legacy rail and header mode" {
+  test_state::isolated(fn() {
+    let state = signals::signal(PeekRailState::empty())
+    let t = ui::Tester::tree(fn(r : view::View) -> Unit { build_peek_rail(r, state) }, w=600.0, h=152.0, theme=lg::ui_theme, corners_held=false)
+    t.draw()
+    t.frames(2, ms=16.0)
+    if peek_circles(t).length() != 3 {
+      panic("default empty mode must render 3 legacy vertical discs")
+    }
+
+    // Switch to header mode (width=0 fills surface width 600pt).
+    state.set({ ..peek_header_state(width=0.0), close: PEEK_HOVER })
+    t.frames(10, ms=16.0)
+    if peek_circles(t).length() != 0 {
+      panic("header mode must unmount legacy 32pt discs")
+    }
+    let hbtns = peek_header_buttons(t)
+    if hbtns.length() != 1 || !approx(hbtns[0].0, 600.0 - 10.0 - 28.0) {
+      panic("width=0 header must fill 600pt surface with close at 562, got \{hbtns.length()}")
+    }
+
+    // Switch back to legacy mode.
+    state.set(PeekRailState::empty())
+    t.frames(4, ms=16.0)
+    if peek_circles(t).length() != 3 {
+      panic("clearing mode must cleanly restore 3 legacy discs")
+    }
+    t.dispose()
+  })
+}
+
+test "Peek header mode: exact 0.0pt parity on narrow boundaries and fractional Confirm frames" {
+  test_state::isolated(fn() {
+    // Verify half-away-from-zero rounding helper matches host std::lround(pillGap + pillLabel).
+    let base = peek_header_state(width=480.0)
+    if peek_header_pill_extra({ ..base, pill_gap: 0.0, pill_label: 0.0 }) != 0.0 ||
+      peek_header_pill_extra({ ..base, pill_gap: 2.25, pill_label: 18.0 }) != 20.0 ||
+      peek_header_pill_extra({ ..base, pill_gap: 8.0, pill_label: 46.5 }) != 55.0 ||
+      peek_header_pill_extra({ ..base, pill_gap: 8.0, pill_label: 50.0 }) != 58.0 ||
+      peek_header_close_width({ ..base, pill_gap: 2.25, pill_label: 18.0 }) != 48.0 ||
+      peek_header_close_width({ ..base, pill_gap: 8.0, pill_label: 46.5 }) != 83.0 {
+      panic("Confirm pill rounding helper must match half-away-from-zero lround(pillGap + pillLabel)")
+    }
+
+    // Exact 0.0pt verification against host LayOutRail across narrow boundaries and fractional animation frames:
+    // (width, show_split, pill_gap, pill_label, expected [(x, w), ...])
+    let cases : Array[(Double, Bool, Double, Double, Array[(Double, Double)])] = [
+      (220.0, true, 0.0, 0.0, [(10.0, 28.0), (42.0, 28.0), (74.0, 28.0), (114.0, 28.0), (148.0, 28.0), (182.0, 28.0)]),
+      (231.0, true, 0.0, 0.0, [(10.0, 28.0), (42.0, 28.0), (74.0, 28.0), (125.0, 28.0), (159.0, 28.0), (193.0, 28.0)]),
+      (232.0, true, 0.0, 0.0, [(10.0, 28.0), (42.0, 28.0), (74.0, 28.0), (126.0, 28.0), (160.0, 28.0), (194.0, 28.0)]),
+      (219.0, false, 0.0, 0.0, [(10.0, 28.0), (42.0, 28.0), (74.0, 28.0), (147.0, 28.0), (181.0, 28.0)]),
+      (186.0, false, 0.0, 0.0, [(10.0, 28.0), (42.0, 28.0), (74.0, 28.0), (114.0, 28.0), (148.0, 28.0)]),
+      (278.0, true, 8.0, 50.0, [(10.0, 28.0), (42.0, 28.0), (74.0, 28.0), (114.0, 28.0), (148.0, 28.0), (182.0, 86.0)]),
+      (480.0, true, 2.25, 18.0, [(10.0, 28.0), (42.0, 28.0), (74.0, 28.0), (354.0, 28.0), (388.0, 28.0), (422.0, 48.0)]),
+      (480.0, true, 8.0, 46.5, [(10.0, 28.0), (42.0, 28.0), (74.0, 28.0), (319.0, 28.0), (353.0, 28.0), (387.0, 83.0)]),
+      (480.0, true, 8.0, 50.0, [(10.0, 28.0), (42.0, 28.0), (74.0, 28.0), (316.0, 28.0), (350.0, 28.0), (384.0, 86.0)]),
+    ]
+    for c in cases {
+      let (w, show_split, gap, label, want) = c
+      let state = signals::signal({
+        ..peek_header_state(width=w),
+        back: PEEK_HOVER,
+        forward: PEEK_HOVER,
+        reload: PEEK_HOVER,
+        expand: PEEK_HOVER,
+        split: PEEK_HOVER,
+        close: PEEK_HOVER,
+        show_split,
+        confirming: gap > 0.0 || label > 0.0,
+        pill_gap: gap,
+        pill_label: label,
+        pill_words: 50.0,
+      })
+      let t = ui::Tester::tree(fn(r : view::View) -> Unit { build_peek_rail(r, state) }, w=w, h=41.0, theme=lg::ui_theme, corners_held=false)
+      t.draw()
+      t.frames(10, ms=16.0)
+      let btns = peek_header_buttons(t)
+      if btns.length() != want.length() {
+        panic("W=\{w} show_split=\{show_split} gap=\{gap} label=\{label}: expected \{want.length()} buttons, got \{btns.length()}")
+      }
+      for i, exp in want {
+        let b = btns[i]
+        if b.0 != exp.0 || b.1 != 6.0 || b.2 != exp.1 || b.3 != 28.0 {
+          panic("W=\{w} gap=\{gap} label=\{label} btn[\{i}]: expected (\{exp.0}, 6, \{exp.1}, 28), got (\{b.0}, \{b.1}, \{b.2}, \{b.3})")
+        }
+      }
+      let cf = t.contrast_faults()
+      if cf.length() != 0 {
+        panic("W=\{w} gap=\{gap} label=\{label}: contrast_faults != 0: " + cf.join(" | "))
+      }
+      t.dispose()
+    }
+  })
+}

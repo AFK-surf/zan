@@ -47,9 +47,18 @@ pub fn peek_rail_from_root(root : json::JsonValue) -> shell_ui::PeekRailState {
   match json::obj_get(root, "peekRail") {
     Some(m) if m is json::JsonValue::JObj(_) =>
       shell_ui::PeekRailState::{
+        mode: jv_str(m, "mode", empty.mode),
         close: jv_int(m, "close", 0),
         expand: jv_int(m, "expand", 0),
         split: jv_int(m, "split", 0),
+        back: jv_int(m, "back", 0),
+        forward: jv_int(m, "forward", 0),
+        reload: jv_int(m, "reload", 0),
+        url: jv_str(m, "url", empty.url),
+        host: jv_str(m, "host", empty.host),
+        path: jv_str(m, "path", empty.path),
+        loading: jv_bool(m, "loading", false),
+        show_split: jv_bool(m, "showSplit", empty.show_split),
         confirming: jv_bool(m, "confirming", false),
         dark: jv_bool(m, "dark", false),
         accent: jv_int64(m, "accent", empty.accent),
@@ -57,7 +66,9 @@ pub fn peek_rail_from_root(root : json::JsonValue) -> shell_ui::PeekRailState {
         pill_gap: jv_double(m, "pillGap"),
         pill_label: jv_double(m, "pillLabel"),
         pill_words: jv_double(m, "pillWords"),
-        // An older host says nothing of where the buttons go: Zen's place for all three.
+        bar_height: jv_pos_double_or(m, "barHeight", empty.bar_height),
+        width: jv_double(m, "width"),
+        // An older host says nothing of where the buttons go: the legacy rail's place for all three.
         inset_left: jv_double_or(m, "left", empty.inset_left),
         inset_top: jv_double_or(m, "top", empty.inset_top),
         spacing: jv_double_or(m, "gap", empty.spacing),
@@ -75,6 +86,14 @@ fn jv_double_or(m : json::JsonValue, key : String, fallback : Double) -> Double 
   match json::obj_get(m, key) {
     Some(json::JsonValue::JInt(n)) => if n > 0L { n.to_double() } else { 0.0 }
     Some(json::JsonValue::JFloat(n)) => if n > 0.0 { n } else { 0.0 }
+    _ => fallback
+  }
+}
+
+fn jv_pos_double_or(m : json::JsonValue, key : String, fallback : Double) -> Double {
+  match json::obj_get(m, key) {
+    Some(json::JsonValue::JInt(n)) => if n > 0L { n.to_double() } else { fallback }
+    Some(json::JsonValue::JFloat(n)) => if n > 0.0 { n } else { fallback }
     _ => fallback
   }
 }
