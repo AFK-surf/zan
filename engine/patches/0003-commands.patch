@@ -12,7 +12,7 @@ index 4e41528d09564f6b11c0d691565568c36aa25dc3..0289246a21cddf94046149bc73647470
      // clang-format on
  
 diff --git a/chrome/browser/ui/BUILD.gn b/chrome/browser/ui/BUILD.gn
-index 3dacee3a721f7ea5be4066512a77c91a52cdec2b..6b887c3da7e93da3c7e40b6dd53543e5359b5cdb 100644
+index 3dacee3a721f7ea5be4066512a77c91a52cdec2b..30a15eeebbc0565d3e15ac781ef81c2519e42ec4 100644
 --- a/chrome/browser/ui/BUILD.gn
 +++ b/chrome/browser/ui/BUILD.gn
 @@ -467,6 +467,7 @@ if (!is_android) {
@@ -44,6 +44,14 @@ index 3dacee3a721f7ea5be4066512a77c91a52cdec2b..6b887c3da7e93da3c7e40b6dd53543e5
        ":accelerator_utils_headers",
        ":browser_command_controller",
        ":browser_element_identifiers",
+@@ -1518,6 +1522,7 @@ source_set("ui_features") {
+     "//extensions/buildflags",
+   ]
+   deps = [
++    "//chrome/browser/ui/zan:zan_switches",
+     "//chrome/common:chrome_features",
+     "//components/search",
+     "//components/webui/flags",
 diff --git a/chrome/browser/ui/browser_command_controller.cc b/chrome/browser/ui/browser_command_controller.cc
 index d9c2776a57968cffbb0c73a3412f603fe8dab504..9d4681ff28633aeb6cb54f83514662dffc33fe44 100644
 --- a/chrome/browser/ui/browser_command_controller.cc
