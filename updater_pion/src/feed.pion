@@ -1,0 +1,253 @@
+// Same updater and crypto packages as Invar. Its versionCode envelope and
+// canonical JCS signature cannot authenticate Zan's base64 raw JSON.
+import "base64"
+import "crypto"
+import "json"
+import "strs"
+import "time"
+import "updater"
+
+fn checked[T, E](value : Result[T, E], message : String) -> Result[T, String] {
+  match value {
+    Ok(x) => Ok(x)
+    Err(_) => Err(message)
+  }
+}
+
+fn decode[T : json::FromJson](data : Bytes) -> Result[T, String] {
+  let _ = updater::parse_strict_json_bytes(data)?
+  checked(json::from_str(data.to_string()), "invalid release JSON")
+}
+
+#derive(Json)
+struct Signature {
+  keyId : String
+  sig : String
+}
+
+#derive(Json)
+struct Envelope {
+  schemaVersion : Int
+  signed : String
+  sigs : Array[Signature]
+}
+
+#derive(Json)
+struct Artifact {
+  url : String
+  sha256 : String
+  #json(default = 0L)
+  size : Int64
+  label : Option[String]
+  engineVersion : Option[String]
+}
+
+#derive(Json)
+struct Patch {
+  fromVersion : String
+  fromTreeSha256 : String
+  url : String
+  sha256 : String
+  size : Int64
+  format : String
+}
+
+#derive(Json)
+struct Platform {
+  installer : Artifact
+  archive : Artifact
+  treeSha256 : String
+  #json(default = [])
+  deltas : Array[Patch]
+}
+
+#derive(Json)
+struct Feed {
+  schemaVersion : Int
+  channel : String
+  version : String
+  engineVersion : String
+  minBinaryVersion : String
+  publishedAt : String
+  expiresAt : String
+  paused : Option[Bool]
+  #json(default = 0)
+  rolloutPercent : Int
+  shellUpdatesPaused : Option[Bool]
+  shellDenylist : Option[Array[String]]
+  #json(default = [])
+  revokedKeyIds : Array[String]
+  shell : Option[Artifact]
+  platforms : Map[String, Platform]
+}
+
+#derive(Eq)
+struct Pin {
+  id : String
+  root : Bool
+  key : Bytes
+}
+
+struct Watermark {
+  version : String
+  published : Option[time::Timestamp]
+  revoked : Array[String]
+}
+
+struct Verified {
+  feed : Feed
+  raw : Bytes
+  signer : Pin
+  watermark : Watermark
+}
+
+// Zan accepts v, ignores +metadata and compares numeric prerelease parts
+// like Go's strconv.Atoi (including zero-padded numbers).
+struct Version {
+  core : Array[Int64]
+  pre : Array[String]
+}
+
+fn version(s : String) -> Result[Version, String] {
+  let v = strs::trim_prefix(strs::trim_space(s), "v").split("+")[0]
+  let parts = strs::split_n(v, "-", 2)
+  let nums = parts[0].split(".")
+  if nums.length() != 3 || (parts.length() == 2 && parts[1] == "") {
+    return Err("invalid version")
+  }
+  let core : Array[Int64] = []
+  for part in nums {
+    let n = checked(strs::parse_int64(part, 10), "version number")?
+    if n < 0L { return Err("negative version") }
+    core.push(n)
+  }
+  Ok(Version::{ core, pre: if parts.length() == 2 { parts[1].split(".") } else { [] } })
+}
+
+fn older(a : Version, b : Version) -> Bool {
+  for i in 0..<3 {
+    if a.core[i] != b.core[i] { return a.core[i] < b.core[i] }
+  }
+  if a.pre.length() == 0 { return false }
+  if b.pre.length() == 0 { return true }
+  for i in 0..<a.pre.length() {
+    if i >= b.pre.length() { return false }
+    let x = a.pre[i]
+    let y = b.pre[i]
+    if x != y {
+      match (strs::parse_int64(x, 10), strs::parse_int64(y, 10)) {
+        (Ok(m), Ok(n)) => return m < n
+        (Ok(_), _) => return true
+        (_, Ok(_)) => return false
+        _ => return x < y
+      }
+    }
+  }
+  a.pre.length() < b.pre.length()
+}
+
+fn asset(url : String, hash : String) -> Bool {
+  if !updater::is_sha256_hex(hash) || url.length() < 10 || url.slice(0, 9) != "releases/" ||
+  url.contains("..") || url.contains("//") || url.split("/").contains(".") ||
+  url.code_unit_at(url.length() - 1) == 47 { return false }
+  for i in 9..<url.length() {
+    let c = url.code_unit_at(i)
+    if !(c >= 65 && c <= 90 || c >= 97 && c <= 122 || c >= 48 && c <= 57 ||
+      c == 95 || c >= 45 && c <= 47) { return false }
+  }
+  true
+}
+
+fn date(s : String) -> Result[time::Timestamp, String] {
+  checked(time::Timestamp::parse_rfc3339(s), "invalid timestamp")
+}
+
+fn parse_feed(raw : Bytes) -> Result[Feed, String] {
+  let f : Feed = decode(raw)?
+  if f.schemaVersion != 1 || f.channel != "stable" || f.engineVersion == "" ||
+  f.rolloutPercent < 0 || f.rolloutPercent > 100 || f.platforms.length() == 0 {
+    return Err("invalid manifest")
+  }
+  let _ = version(f.version)?
+  let _ = version(f.minBinaryVersion)?
+  let _ = date(f.publishedAt)?
+  let _ = date(f.expiresAt)?
+  match f.shell {
+    Some(s) => if s.engineVersion.unwrap_or("") == "" || !asset(s.url, s.sha256) || s.size <= 0L {
+      return Err("invalid shell")
+    }
+    None => ()
+  }
+  for k in f.platforms.keys() {
+    let p = match f.platforms.get(k) {
+      Some(x) => x
+      None => return Err("platform")
+    }
+    if !asset(p.installer.url, p.installer.sha256) || !asset(p.archive.url, p.archive.sha256) ||
+    p.archive.size <= 0L || !updater::is_sha256_hex(p.treeSha256) { return Err("invalid platform") }
+    for d in p.deltas {
+      let _ = version(d.fromVersion)?
+      if !asset(d.url, d.sha256) || d.size <= 0L || d.format != "zdelta-v1" ||
+      !updater::is_sha256_hex(d.fromTreeSha256) { return Err("invalid delta") }
+    }
+  }
+  Ok(f)
+}
+
+fn message(raw : Bytes) -> Bytes {
+  let domain = "zan-update-manifest-v1\n".to_bytes()
+  let out = Bytes::new(domain.length() + raw.length())
+  domain.blit_to(out, 0, 0, domain.length())
+  raw.blit_to(out, 0, domain.length(), raw.length())
+  out
+}
+
+fn sign(raw : Bytes, id : String, private_key : Bytes) -> Result[String, String] {
+  let _ = parse_feed(raw)?
+  if private_key.length() != 32 && private_key.length() != 64 { return Err("bad key size") }
+  let seed = private_key.slice(0, 32)
+  let pk = checked(crypto::ed25519_public_key(seed), "bad seed")?
+  if private_key.length() == 64 && private_key.slice(32, 64) != pk { return Err("bad key pair") }
+  let sig = checked(crypto::ed25519_sign(seed, message(raw)), "sign failed")?
+  let s = Signature::{ keyId: id, sig: base64::encode(sig) }
+  Ok(json::to_string(Envelope::{ schemaVersion: 1, signed: base64::encode(raw), sigs: [s] }))
+}
+
+fn verify(data : Bytes, pins : Array[Pin], wm : Watermark, now : time::Timestamp) -> Result[Verified, String] {
+  let env : Envelope = decode(data)?
+  if env.schemaVersion != 1 { return Err("envelope version") }
+  let raw = checked(base64::decode(env.signed), "invalid payload")?
+  let f = parse_feed(raw)?
+  let msg = message(raw)
+  let mut valid : Option[Pin] = None
+  for s in env.sigs {
+    if wm.revoked.contains(s.keyId) || f.revokedKeyIds.contains(s.keyId) { continue }
+    for pin in pins {
+      if pin.id != s.keyId || pin.key.length() != 32 { continue }
+      match base64::decode(s.sig) {
+        Ok(b) => if b.length() == 64 && crypto::ed25519_verify(pin.key, msg, b) {
+          if pin.root || valid == None { valid = Some(pin) }
+        }
+        Err(_) => ()
+      }
+    }
+  }
+  let signer = match valid {
+    Some(x) => x
+    None => return Err("untrusted signature")
+  }
+  if !signer.root && f.revokedKeyIds.length() > 0 { return Err("root signature required") }
+  let start = date(f.publishedAt)?
+  let end = date(f.expiresAt)?
+  if end.cmp(start) <= 0 || end.cmp(time::Timestamp::{ ..start, secs: start.secs + 5184000L }) > 0 ||
+  start.cmp(time::Timestamp::{ ..now, secs: now.secs + 600L }) > 0 || now.cmp(end) > 0 {
+    return Err("manifest outside validity period")
+  }
+  if wm.version != "" && older(version(f.version)?, version(wm.version)?) ||
+  start.cmp(wm.published.unwrap_or(start)) < 0 { return Err("rollback") }
+  let revoked : Array[String] = []
+  for r in wm.revoked { revoked.push(r) }
+  for r in f.revokedKeyIds { if !revoked.contains(r) { revoked.push(r) } }
+  let watermark = Watermark::{ version: f.version, published: Some(start), revoked }
+  Ok(Verified::{ feed: f, raw, signer, watermark })
+}
