@@ -1,0 +1,404 @@
+///| Two fingers swept across the sidebar's Space page (the Space's name over its folders and tabs; the top row, the
+///| Essentials and the foot stay where they are) take it to the Space beside, as a pager's page: the page follows the
+///| fingers one to one, the Space it goes toward coming in beside it with its own name and tabs (`ShellSpacePage`,
+///| from the host), the frame's color going over to that Space's and the foot's dots leaning toward its dot as it
+///| goes. Let go past SPACE_SWIPE_COMMIT of the page, or flung toward it (SPACE_SWIPE_FLING), it goes on to that Space
+///| and the host is asked for it (ShellIntent::SelectSpace); short of that it springs back. Toward no Space (before the
+///| first, past the last) the page gives less and less (SPACE_SWIPE_STRETCH) and springs back. The burst is Invar's
+///| (View::on_wheel_sweep): the tab list scrolling up and down is asked first, and once the burst is the sweep's all of
+///| it is, a hand's drift up and down too, and the momentum after the fingers lift is spent on nothing, so one sweep
+///| goes one Space.
+
+import "dmath"
+import "motion"
+import "signals"
+import "ui"
+import "view"
+
+///| How much of the page's width a sweep let go must have gone to go on to the Space beside.
+pub let SPACE_SWIPE_COMMIT : Double = 0.32
+
+///| How fast (points a second) fingers let go toward the Space beside take it there, however short the sweep.
+pub let SPACE_SWIPE_FLING : Double = 320.0
+
+///| How far the page gives toward no Space at most, a share of its width: it never comes to that.
+pub let SPACE_SWIPE_STRETCH : Double = 0.16
+
+///| How far (points) fingers go across, more than up or down, before the burst is a sweep's.
+pub let SPACE_SWIPE_SLOP : Double = 12.0
+
+///| How long (ms) the host has to show the Space let go onto before the page goes back to the Space it is on.
+pub let SPACE_SWIPE_WAIT_MS : Double = 900.0
+
+///| The page's way after the fingers: on to the Space beside, or back (critically damped: never past where it goes).
+let space_swipe_spring : motion::Spec = motion::spring(ratio=1.0, stiffness=520.0)
+
+///| What a Space's page holds, as the sidebar draws it: its folders (each with the tabs it holds, drawn while it is
+///| open), its Pinned tabs and its Today tabs, in order.
+pub struct ShellSpacePage {
+  pub folders : Array[(ShellFolderItem, Array[ShellTabItem])]
+  pub pinned : Array[ShellTabItem]
+  pub today : Array[ShellTabItem]
+}
+
+///| A sidebar's sweep between Spaces: where its page is, which Space it began on, which comes in beside it.
+pub struct ShellSpaceSwipe {
+  priv model : ShellModel
+  // (how far the page is moved: points, below 0 to the left, toward the next Space)
+  priv way : motion::NodeWay
+  priv from : signals::Signal[String]
+  // (the Space coming in and the side it comes from: 1 the next, on the right; -1 the one before; "" none that way)
+  priv peek : signals::Signal[(String, Int)]
+  // (the Space let go onto, till it is shown and the page back at rest; and when)
+  priv landed : signals::Signal[String]
+  priv mut landed_at : Double
+  // (the Space whose colors the frame takes at once as it comes: the one let go onto, kept till another is shown)
+  priv mut snap_to : String
+  // (calls off what waits on the Space let go onto: its way's end, the host's answer)
+  priv mut wait_cancel : () -> Unit
+  // (how far the fingers went across, the wheel's own way: above 0 toward the next Space)
+  priv mut raw : Double
+  priv mut width : Double
+}
+
+///| A sweep of `model`'s Spaces, at rest.
+pub fn ShellSpaceSwipe::new(model : ShellModel) -> ShellSpaceSwipe {
+  ShellSpaceSwipe::{
+    model,
+    way: motion::NodeWay::new(0.0),
+    from: signals::signal(""),
+    peek: signals::signal(("", 0)),
+    landed: signals::signal(""),
+    landed_at: 0.0,
+    snap_to: "",
+    wait_cancel: space_swipe_never,
+    raw: 0.0,
+    width: 0.0,
+  }
+}
+
+fn space_swipe_never() -> Unit {
+  ()
+}
+
+///| The Space `step` places from Space `sid` in `model`'s order, "" where there is none.
+fn space_swipe_beside(model : ShellModel, sid : String, step : Int) -> String {
+  let all = model.spaces()
+  for i in 0..<all.length() {
+    if all[i].id == sid {
+      let j = i + step
+      return if j >= 0 && j < all.length() { all[j].id } else { "" }
+    }
+  }
+  ""
+}
+
+///| The index of Space `sid` among `model`'s, -1 where it is none of them.
+fn space_swipe_index(model : ShellModel, sid : String) -> Int {
+  let all = model.spaces()
+  for i in 0..<all.length() {
+    if all[i].id == sid { return i }
+  }
+  -1
+}
+
+///| How far the page is moved for fingers gone `raw` across a page `w` wide (the wheel's way: the page goes the other):
+///| one to one up to the Space beside (`beside`), less and less past it, and toward no Space less and less from the
+///| first point, never past SPACE_SWIPE_STRETCH of the page.
+pub fn space_swipe_follow(raw : Double, beside : Bool, w : Double) -> Double {
+  let a = raw.abs()
+  let m = w * SPACE_SWIPE_STRETCH
+  let give = fn(x : Double) -> Double { if m <= 0.0 { 0.0 } else { m * (1.0 - dmath::exp(0.0 - x / m)) } }
+  let d = if !beside { give(a) } else if a <= w { a } else { w + give(a - w) }
+  if raw > 0.0 { 0.0 - d } else { d }
+}
+
+///| Whether fingers let go `raw` across a page `w` wide, going `v` points a second (the wheel's way), take it on to the
+///| Space beside: far enough and not flung back, or flung toward it.
+pub fn space_swipe_commits(raw : Double, v : Double, w : Double) -> Bool {
+  let toward = if raw > 0.0 { v } else if raw < 0.0 { 0.0 - v } else { 0.0 }
+  (raw.abs() >= SPACE_SWIPE_COMMIT * w && toward > 0.0 - SPACE_SWIPE_FLING) || (raw != 0.0 && toward >= SPACE_SWIPE_FLING)
+}
+
+///| Whether the Space let go onto is the one shown now.
+fn ShellSpaceSwipe::arrived(self : ShellSpaceSwipe) -> Bool {
+  let l = self.landed.get()
+  l != "" && self.model.active_space_id() == l
+}
+
+///| How far the page is moved as `n` draws it: none once the Space let go onto is shown and the page there (the page
+///| is that Space's then).
+pub fn ShellSpaceSwipe::shift(self : ShellSpaceSwipe, n : view::View) -> Double {
+  let x = self.way.shown(n)
+  if x != 0.0 && self.arrived() && !self.way.goes(n) { 0.0 } else { x }
+}
+
+///| How far over to the Space beside the page is as `n` draws it, 0 to 1.
+fn ShellSpaceSwipe::progress(self : ShellSpaceSwipe, n : view::View) -> Double {
+  let x = self.shift(n)
+  if x == 0.0 || self.width <= 0.0 { 0.0 } else { dmath::clamp(x.abs() / self.width, 0.0, 1.0) }
+}
+
+///| Whether the frame takes the active Space's colors at once as it changes: the sweep brought them in already.
+pub fn ShellSpaceSwipe::snaps(self : ShellSpaceSwipe) -> Bool {
+  self.snap_to != "" && signals::untracked(self.model.active_space_id) == self.snap_to
+}
+
+///| The frame's color stops as `n` draws them: `base`'s at rest, and while the page is moved the Space it began on's
+///| going over to the Space beside's as far as the page has.
+pub fn ShellSpaceSwipe::stops(self : ShellSpaceSwipe, n : view::View, base : () -> Array[Int64]) -> () -> Array[Int64] {
+  fn() -> Array[Int64] {
+    let x = self.shift(n)
+    if x == 0.0 { return base() }
+    let (pid, _) = self.peek.get()
+    if pid == "" { return base() }
+    let from = self.from.get()
+    let a = if from == self.model.active_space_id() { base() } else { st_space_stops(self.model, from) }
+    st_mix_stops(a, st_space_stops(self.model, pid), self.progress(n))
+  }
+}
+
+///| Where the foot's dots take the active Space to be as `n` draws them (its index, fractional), while the page is
+///| moved: the Space it began on, leaning toward the Space beside as far as the page has.
+pub fn ShellSpaceSwipe::dots_at(self : ShellSpaceSwipe, n : view::View) -> Option[Double] {
+  let x = self.shift(n)
+  if x == 0.0 { return None }
+  let i = space_swipe_index(self.model, self.from.get())
+  if i < 0 { return None }
+  let (pid, step) = self.peek.get()
+  Some(i.to_double() + (if pid == "" { 0.0 } else { step.to_double() * self.progress(n) }))
+}
+
+///| Back at rest at once, nothing let go onto.
+fn ShellSpaceSwipe::rest(self : ShellSpaceSwipe) -> Unit {
+  (self.wait_cancel)()
+  self.wait_cancel = space_swipe_never
+  self.way.put(0.0)
+  self.raw = 0.0
+  self.landed.set("")
+  self.peek.set(("", 0))
+}
+
+///| Two fingers across `pager` sweep its Spaces: `page` (what `pager` holds of the Space shown) moved by them, the
+///| Space beside drawn in `pager` (its page `page_of` it, `edge` in from the window edge). `allowed`: whether a sweep
+///| may begin now.
+fn ShellSpaceSwipe::attach(
+  self : ShellSpaceSwipe,
+  pager : view::View,
+  page : view::View,
+  emit : (ShellIntent) -> Unit,
+  allowed : () -> Bool,
+  edge : Double,
+  page_of : Option[(String) -> ShellSpacePage],
+) -> Unit {
+  let model = self.model
+  // (the page gone (the Icon Rail, the sidebar rebuilt): nothing of it left moved, waited on, or painting the frame)
+  let _ = pager.owns(fn() {
+    self.rest()
+    self.snap_to = ""
+  })
+  // (the Space shown changing: the one let go onto there once its way has ended; another (a dot, a key, a Space
+  // deleted, or back to the one it began on) shown while one was let go onto: back at rest at once, the page that
+  // Space's)
+  pager.reacts(model.active_space_id, fn(now : String) -> Unit {
+    if self.snap_to != "" && now != self.snap_to {
+      self.snap_to = ""
+    } else if self.snap_to != "" {
+      // (the frame and the dots take it at once as it comes, in this change; after it, as ever: a theme coming later
+      // eases in)
+      let _ = pager.at_moment(pager.cause_at(), fn() { if self.snap_to == now { self.snap_to = "" } })
+    }
+    let l = self.landed.get()
+    if l == "" {
+      return
+    }
+    if now != l || !self.way.goes(pager) {
+      self.rest()
+    }
+  }, at_start=false)
+  // (the page cut at the sidebar's edges while it is moved, the Space beside drawn only then)
+  let _ = pager.clips(view::Live::By(fn() { self.shift(pager) != 0.0 }))
+  let _ = page
+  .offset(view::Live::By(fn() { (self.shift(page), 0.0) }))
+  .alpha(view::Live::By(fn() {
+    // (the Space let go onto shown while the page still goes: the page is that Space's now, the one coming in
+    // drawn for it till it is there)
+    if self.way.shown(page) != 0.0 && self.arrived() && self.way.goes(page) { 0.0 } else { 1.0 }
+  }))
+  pager.switch_by(
+    fn() -> String { if self.shift(pager) == 0.0 { "" } else { self.peek.get().0 } },
+    fn(slot : view::View, sid : String) -> Unit {
+      if sid == "" { return }
+      let _ = slot
+      .over(true, edges=(Some(SP_0), Some(SP_0), Some(SP_0), Some(SP_0)))
+      .points(false)
+      .offset(view::Live::By(fn() { (self.shift(slot) + self.peek.get().1.to_double() * self.width, 0.0) }))
+      let name = signals::untracked(fn() {
+        let all = model.spaces()
+        let mut s = ""
+        for it in all {
+          if it.id == sid { s = it.name }
+        }
+        s
+      })
+      let content = match page_of {
+        Some(f) => f(sid)
+        None => ShellSpacePage::{ folders: [], pinned: [], today: [] }
+      }
+      // (in that Space's own inks: its folders' color, its Paper or not)
+      let (_, _, _, h) = pager.laid_window_now()
+      build_space_page_drawn(slot, ShellModel::{ ..model, active_space_id: fn() { sid } }, name, content, edge, h)
+    },
+  )
+  let _ = pager.on_wheel_sweep(
+    across=true,
+    slop=SPACE_SWIPE_SLOP,
+    fn(_d : Double) -> Bool {
+      if self.landed.get() != "" {
+        // (still on its way to the Space let go onto: not swept again till it is there, or the host never shows it)
+        if !self.arrived() && pager.cause_at() - self.landed_at < SPACE_SWIPE_WAIT_MS { return false }
+        self.rest()
+      }
+      let from = model.active_space_id()
+      let (_, _, w, _) = pager.laid_window_now()
+      guard allowed() && from != "" && model.spaces().length() > 1 && w > 0.0 else { return false }
+      self.width = w
+      self.snap_to = ""
+      self.from.set(from)
+      // (caught as it springs back: from where it is)
+      let x = self.way.value_at(pager.cause_at())
+      self.raw = if x.abs() < w { 0.0 - x } else { 0.0 }
+      true
+    },
+    fn(d : Double, _t : Double) -> Unit {
+      self.raw = self.raw + d
+      let step = if self.raw > 0.0 { 1 } else if self.raw < 0.0 { -1 } else { 0 }
+      let pid = if step == 0 { "" } else { space_swipe_beside(model, self.from.get(), step) }
+      self.peek.set((pid, step))
+      self.way.put(space_swipe_follow(self.raw, pid != "", self.width))
+    },
+    fn(v : Double, lifted : Bool) -> Unit {
+      let raw = self.raw
+      let (pid, step) = self.peek.get()
+      self.raw = 0.0
+      let from = self.from.get()
+      // (the Space beside still there and still beside it, the Space it began on still the one shown)
+      let ok = pid != "" && model.active_space_id() == from && space_swipe_beside(model, from, step) == pid
+      if lifted && ok && space_swipe_commits(raw, v, self.width) {
+        // (on to the Space beside at the speed the fingers let go, the host asked for it at once)
+        (self.wait_cancel)()
+        self.landed.set(pid)
+        self.snap_to = pid
+        self.landed_at = pager.cause_at()
+        let toward = if step > 0 { v } else { 0.0 - v }
+        self.way.go(pager, 0.0 - step.to_double() * self.width, space_swipe_spring, velocity=if toward > 0.0 { 0.0 - v } else { 0.0 })
+        // (there, and shown: at rest; the host never showing it: back to the Space shown)
+        let there = pager.at_moment(self.way.end(), fn() { if self.arrived() { self.rest() } })
+        let given_up = pager.at_moment(self.landed_at + SPACE_SWIPE_WAIT_MS, fn() {
+          if self.landed.get() != pid {
+            return
+          }
+          if self.arrived() {
+            self.rest()
+          } else {
+            self.wait_cancel = space_swipe_never
+            self.landed.set("")
+            self.snap_to = ""
+            self.way.go(pager, 0.0, space_swipe_spring)
+          }
+        })
+        self.wait_cancel = fn() {
+          there()
+          given_up()
+        }
+        // (asked last: a host answering at once finds all of it ready)
+        emit(ShellIntent::SelectSpace(pid))
+      } else {
+        // (back, helped by fingers let go going back)
+        let back = lifted && pid != "" && (if step > 0 { v < 0.0 } else { v > 0.0 })
+        self.way.go(pager, 0.0, space_swipe_spring, velocity=if back { 0.0 - v } else { 0.0 })
+      }
+    },
+  )
+}
+
+///| A Space's page drawn as the sidebar draws the Space shown (its name, its folders and tabs, the divider and New Tab),
+///| to be seen as it comes in, none of it to press.
+fn build_space_page_drawn(
+  slot : view::View,
+  model : ShellModel,
+  name : String,
+  content : ShellSpacePage,
+  edge : Double,
+  high : Double,
+) -> Unit {
+  let dimmed = fn() { sidebar_dimmed_ink(model.dark(), shell_space_uses_sidebar_paper(model)) }
+  let _ = slot.box(fn(h : view::View) -> Unit {
+    let _ = h.row(true).lines_up(Some(view::Along::Middle)).height(Some(44.0)).rigid().margin((edge, SP_0, SP_2, SP_0)).padding((9.0, SP_0, SP_8, SP_0)).gap(SP_6)
+    shell_space_icon_mark(h, fn() { shell_space_icon(model) }, size=IC_MD, color_by=dimmed)
+    let _ = h.box(fn(tw : view::View) -> Unit {
+      let _ = tw.grow(1.0).basis(Some(SP_0)).min_width(Some(SP_0)).cut()
+      let _ = <ui::Text in={tw} size={TX_BODY} weight={500} lines={1} color_by=>{dimmed()} text_by=>{name} />.allow_ellipsis(true)
+    })
+  })
+  // (as many rows as the page shows, a couple more: never hundreds unseen)
+  let most = dmath::max(12.0, (high / SHELL_ROW_SLOT_H).ceil() + 2.0).to_int()
+  let made = signals::ref_new(0)
+  let _ = slot.box(fn(list : view::View) -> Unit {
+    let _ = list.fill().clips(true)
+    let row = fn(lead : (view::View) -> Unit, title : String, ink : () -> Int64, inset : Double, gap : Double, weight : Int) -> Unit {
+      if made.v >= most { return }
+      made.v = made.v + 1
+      let _ = list.box(fn(r : view::View) -> Unit {
+        let _ = r.row(true).lines_up(Some(view::Along::Middle)).height(Some(SHELL_ROW_SLOT_H)).rigid().padding((inset, SP_0, SP_8 + SP_2, SP_0)).gap(gap)
+        lead(r)
+        let _ = r.box(fn(tw : view::View) -> Unit {
+          let _ = tw.grow(1.0).basis(Some(SP_0)).min_width(Some(SP_0)).cut()
+          let _ = <ui::Text in={tw} size={TX_ROW} weight={weight} lines={1} color_by=>{ink()} text_by=>{title} />.allow_ellipsis(true)
+        })
+      })
+    }
+    let tab = fn(t : ShellTabItem, indent : Double) -> Unit {
+      row(fn(r) {
+        let _ = r.box(fn(tile : view::View) -> Unit {
+          let _ = tile.width(Some(SP_16)).height(Some(SP_16)).rigid().alpha(if t.discarded { 0.55 } else { 1.0 })
+          let _ = shell_favicon_tile(tile, fn() { t.url }, size=SP_16, scope_by=model.favicon_scope, alone=false, dark_by=model.dark)
+        })
+      }, t.title, fn() { if t.unloaded || t.discarded { dimmed() } else { shell_frame_ink(model.dark()) } }, edge + indent + SP_8 + 4.0 / 3.0, SP_10, 400)
+    }
+    for f in content.folders {
+      let (folder, tabs) = f
+      row(fn(r) {
+        let _ = shell_folder_icon(r, fn() { shell_sidebar_accent(model) }, model.dark, fn(_n) { if folder.collapsed { 0.0 } else { 1.0 } })
+      }, folder.name, fn() { shell_frame_ink(model.dark()) }, edge + SP_2, SP_4, 600)
+      if !folder.collapsed {
+        for t in tabs {
+          tab(t, SHELL_FOLDER_INDENT)
+        }
+      }
+    }
+    for t in content.pinned {
+      tab(t, SP_0)
+    }
+    let above = content.folders.length() > 0 || content.pinned.length() > 0
+    if above || content.today.length() > 0 {
+      let _ = list.box(fn(divider : view::View) -> Unit {
+        let _ = divider.row(true).lines_up(Some(view::Along::Middle)).height(Some(22.0)).rigid()
+        let _ = divider.box(fn(line : view::View) -> Unit {
+          let _ = line.fill().height(Some(1.0)).margin((15.0, SP_0, 3.0 + SP_2, SP_0)).ground(view::Live::By(fn() {
+            if !above { 0x00000000L } else if model.dark() { 0xFFFFFF1AL } else { 0x0000001AL }
+          }))
+        })
+      })
+    }
+    row(fn(r) {
+      let _ = r.box(fn(lead : view::View) -> Unit {
+        let _ = lead.width(Some(SP_16)).height(Some(SP_16)).rigid().center()
+        let _ = shell_icon(lead, ICON_PLUS, size=IC_MD, color_by=dimmed)
+      })
+    }, "New Tab", dimmed, edge + SP_10, 9.0, 400)
+    for t in content.today {
+      tab(t, SP_0)
+    }
+  })
+}

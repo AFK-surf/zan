@@ -83,6 +83,11 @@ pub struct ShellHostHooks {
   ///| What takes the sidebar over under its top row while `on` holds (Create a Space): the address, Essentials,
   ///| the Space's name and its tabs fade out and take no input, kept as they are; the foot stays.
   pub sidebar_takeover : Option[ShellSidebarTakeover]
+  ///| What Space `id`'s page holds: drawn beside the page as two fingers sweep it toward that Space (space_swipe.pion).
+  ///| Without it the Space's name alone comes in.
+  pub space_page : Option[(String) -> ShellSpacePage]
+  ///| While it holds, two fingers across the sidebar sweep no Space (a menu or a panel of the host's over it).
+  pub space_swipe_held : Option[() -> Bool]
 }
 
 pub struct ShellSidebarTakeover {
@@ -135,6 +140,8 @@ pub fn ShellHostHooks::empty() -> ShellHostHooks {
     active_tab_snap_id: None,
     tab_selection: None,
     sidebar_takeover: None,
+    space_page: None,
+    space_swipe_held: None,
   }
 }
 
@@ -3484,6 +3491,7 @@ fn build_sidebar_contents(
   external_tab_drag_commits~ : () -> Bool = fn() { false },
   covered~ : () -> Bool = fn() { false },
   cover_slot~ : Option[(view::View) -> Unit] = None,
+  swipe~ : Option[ShellSpaceSwipe] = None,
 ) -> Unit {
   // Tab drag state shared by every row of this sidebar. `edge`: the room between the window edge and the rows
   // that still takes their presses (the docked sidebar's inset; 0 in the drawer).
@@ -3739,8 +3747,23 @@ fn build_sidebar_contents(
   //     right-click opens the Space's settings.
   let pinned_folded = signals::signal(false)
   let has_pinned = fn() -> Bool { model.folders().length() > 0 || sidebar_pinned_tabs(model).length() > 0 }
+  // (the Space's page, its name over its tabs: what two fingers across it sweep to the Space beside, reaching out to
+  // the window edge and the sidebar's own edge as the list does, the page in it back in from them)
+  let pager = sb.box(fn(p : view::View) -> Unit {
+    let _ = p.fill().gap(SP_0).margin((SP_0 - edge, SP_0, SP_0 - SP_2, SP_0))
+  })
+  let page = pager.box(fn(p : view::View) -> Unit {
+    let _ = p.fill().gap(SP_0).padding((edge, SP_0, SP_2, SP_0))
+  })
+  match swipe {
+    Some(sw) => sw.attach(pager, page, emit, fn() {
+      !covered() && !sidebar_taken_over(hooks) && dr.id.get() == "" && model.dock().sidebar_open &&
+      !(hooks is Some(h) && h.space_swipe_held is Some(held) && held())
+    }, edge, match hooks { Some(h) => h.space_page, None => None })
+    None => ()
+  }
   let _ = headless::button(
-    sb,
+    page,
     fn() { (if pinned_folded.get() { "Show Pinned Tabs of " } else { "Hide Pinned Tabs of " }) + shell_space_name(model) },
     fn(_e) -> Unit {
       if pinned_folded.untracked() || signals::untracked(has_pinned) {
@@ -3810,7 +3833,7 @@ fn build_sidebar_contents(
   let list_vp : signals::Ref[Option[view::View]] = ui::ref_new(None)
   let list_built : signals::Ref[Bool] = ui::ref_new(false)
   let in_sight = Some((list_scroll, list_vp, list_built))
-  let _ = sb.box(fn(scroll_host : view::View) -> Unit {
+  let _ = page.box(fn(scroll_host : view::View) -> Unit {
     // (reaching back over the sidebar's inset to the window edge on the left, and over its 2pt on the right to the
     // sidebar's own edge, never past it: the selected row's 0.75 sigma shadow keeps its 2pt there, unclipped)
     let _ = scroll_host
@@ -4327,7 +4350,7 @@ fn build_sidebar_contents(
 
   // 5. Space bar: optional host leading pill(s), the Spaces as dots in the center (the active one the biggest), and
   //    trailing search/action icon(s) on the right — one clean 40pt row.
-  build_space_carousel_bar(outer, model, emit, leading_slot=bar_leading_slot, trailing_slot=bar_trailing_slot, reserved=bar_reserved, bar_inset=bar_inset)
+  build_space_carousel_bar(outer, model, emit, leading_slot=bar_leading_slot, trailing_slot=bar_trailing_slot, reserved=bar_reserved, bar_inset=bar_inset, swipe~)
 
   // 6. The held tab row, drawn last over the whole sidebar (outside the tab list's clip).
   build_tab_drag_ghost(outer, model, dr)
@@ -4402,6 +4425,7 @@ fn build_space_carousel_bar(
   trailing_slot~ : Option[(view::View) -> Unit] = None,
   reserved~ : Double = 80.0,
   bar_inset~ : () -> Double = fn() { SP_0 },
+  swipe~ : Option[ShellSpaceSwipe] = None,
 ) -> Unit {
   let tips = space_tips_new()
   let _ = sb.box(fn(bar : view::View) -> Unit {
@@ -4435,7 +4459,7 @@ fn build_space_carousel_bar(
         let c = (room / SPACE_DOT_PITCH).floor().to_int()
         if c > SPACE_DOTS_MAX { SPACE_DOTS_MAX } else if c < 1 { 1 } else { c }
       }
-      space_dots(strip, model, emit, tips=tips, cap=dots_cap, pitch=fn() { SPACE_DOT_PITCH }, cross=SP_32)
+      space_dots(strip, model, emit, tips=tips, cap=dots_cap, pitch=fn() { SPACE_DOT_PITCH }, cross=SP_32, swipe~)
     })
     let _ = bar.box(fn(right : view::View) -> Unit {
       let _ = right.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(SP_0)).rigid()
@@ -4856,7 +4880,8 @@ pub fn build_embedded_sidebar(
 
   lg::provide_dark_by(root, fn() { Some((model.dark)()) })
 
-  let frame_stops = shell_frame_stops_shown(root, model, fn() { frame_built.v })
+  let swipe = ShellSpaceSwipe::new(model)
+  let frame_stops = swipe.stops(root, shell_frame_stops_shown(root, model, fn() { frame_built.v }, snap=fn() { swipe.snaps() }))
   let _ = root.ground(view::Live::By(fn() { frame_stops()[0] })).fill()
   let paper = signals::computed(fn(_) -> Bool { shell_space_uses_sidebar_paper(model) })
   let sidebar_paper = fn() { paper.get() }
@@ -5006,6 +5031,7 @@ pub fn build_embedded_sidebar(
           },
           external_tab_drag=external_tab_drag,
           external_tab_drag_commits=external_tab_drag_commits,
+          swipe=Some(swipe),
           address=Some(fn(p : view::View) -> Unit {
             p.show(addr_visible, at_once=true, fn(row : view::View) -> Unit {
               let _ = row.row(view::Live::Is(true)).rigid().height(view::Live::Is(Some(SHELL_ADDRESS_H)))

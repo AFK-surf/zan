@@ -128,6 +128,62 @@ pub fn zan_effective_space_id(snap : SidebarSnapshot) -> String {
   }
 }
 
+///| What Space `sid`'s page holds in the snapshot as the sidebar would draw it were it shown (scoped as
+///| SidebarStore::apply_snapshot scopes the Space shown): its folders with the tabs and saved links in each, its Pinned
+///| and its Today tabs. Drawn beside the page as two fingers sweep it toward that Space (shell_ui's space_swipe.pion).
+pub fn zan_space_page(store : SidebarStore, sid : String) -> shell_ui::ShellSpacePage {
+  let snap = store.snapshot.untracked()
+  let valid : Map[String, Bool] = Map::new()
+  for sp in snap.spaces {
+    if snap.active_profile_id == "" || sp.profile_id == "" || sp.profile_id == snap.active_profile_id {
+      valid[sp.id] = true
+    }
+  }
+  let mine = fn(space_id : String) { space_id == "" || !valid.contains(space_id) || space_id == sid }
+  let item = fn(t : TabItem, folder_id : String) -> shell_ui::ShellTabItem {
+    shell_ui::ShellTabItem::{
+      id: t.id.to_string(), title: tab_display_title(t), url: t.url, folder_id, space_id: sid, pinned: t.pinned,
+      favorite: false, active: false, playing_audio: t.audible, muted: t.muted, loading: false, split_id: t.split_id,
+      unloaded: false, discarded: t.discarded,
+    }
+  }
+  let folders : Array[(shell_ui::ShellFolderItem, Array[shell_ui::ShellTabItem])] = []
+  let held : Map[String, Array[shell_ui::ShellTabItem]] = Map::new()
+  for fl in snap.folders {
+    if mine(fl.space_id) {
+      let tabs : Array[shell_ui::ShellTabItem] = []
+      held[fl.id] = tabs
+      folders.push((shell_ui::ShellFolderItem::{ id: fl.id, name: fl.name, collapsed: fl.collapsed }, tabs))
+    }
+  }
+  let pinned : Array[shell_ui::ShellTabItem] = []
+  let today : Array[shell_ui::ShellTabItem] = []
+  for t in snap.tabs {
+    if t.essential_id != "" || !mine(t.space_id) { continue }
+    match held.get(t.folder_id) {
+      Some(tabs) if t.folder_id != "" => tabs.push(item(t, t.folder_id))
+      _ => if t.pinned { pinned.push(item(t, "")) } else { today.push(item(t, "")) }
+    }
+  }
+  // (a folder's saved links not open after its open tabs, as the sidebar lists them)
+  for fl in snap.folders {
+    if held.get(fl.id) is Some(tabs) {
+      let open : Map[String, Bool] = Map::new()
+      for t in tabs { open[t.url] = true }
+      for ci in fl.items {
+        if !open.contains(ci.url) {
+          tabs.push(shell_ui::ShellTabItem::{
+            id: zan_folder_item_id(fl.id, ci.id), title: if ci.title != "" { ci.title } else { ci.url }, url: ci.url,
+            folder_id: fl.id, space_id: sid, pinned: true, favorite: false, active: false, playing_audio: false,
+            muted: false, loading: false, split_id: "", unloaded: true, discarded: false,
+          })
+        }
+      }
+    }
+  }
+  shell_ui::ShellSpacePage::{ folders, pinned, today }
+}
+
 ///| Maps Chromium's live `activeSecurityLevel` snapshot field (`secure` / `warning` / `dangerous` /
 ///| `internal` / `none`) to `OmniboxSecurity`, falling back to URL-scheme classification only when
 ///| the host omits `activeSecurityLevel`.
@@ -1857,6 +1913,11 @@ pub fn build_sidebar_view(root : view::View, store : SidebarStore) -> Unit {
   let base_hooks = shell_ui::ShellHostHooks::empty()
   let hooks = shell_ui::ShellHostHooks::{
     ..base_hooks,
+    space_page: Some(fn(sid) { zan_space_page(store, sid) }),
+    // (what the host lays over the sidebar or opens from it holds it still: two fingers sweep no Space under it)
+    space_swipe_held: Some(fn() {
+      store.library_open.get() || store.context_menu_kind.get() != "" || store.boost_open.get() || store.extensions_menu_open.get()
+    }),
     tab_selection: Some(store.tab_selection),
     active_tab_snap_id: Some(fn() {
       let id = store.snap_active_tab_id.v

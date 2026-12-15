@@ -242,8 +242,19 @@ pub fn shell_theme_tint(rgba : Int64, dark : Bool, intensity : Double) -> Int64 
 ///| The frame's color stops for the active Space, in point order: point 0 is the dominant color (the whole frame's
 ///| ground and the Space's accent), the last comes in from the right, a third rises from the foot.
 pub fn shell_space_frame_stops(model : ShellModel) -> Array[Int64] {
-  let t = shell_space_theme(model)
-  let dark = model.dark()
+  st_stops_of(shell_space_theme(model), model.dark())
+}
+
+///| The frame's color stops for Space `sid` of `model`'s as kept (no live edit or draft): a Space swept to beside the
+///| active one (space_swipe.pion).
+fn st_space_stops(model : ShellModel, sid : String) -> Array[Int64] {
+  for item in model.spaces() {
+    if item.id == sid { return st_stops_of(st_theme_of_item(item), model.dark()) }
+  }
+  shell_space_frame_stops(model)
+}
+
+fn st_stops_of(t : proto::SpaceTheme, dark : Bool) -> Array[Int64] {
   let out : Array[Int64] = []
   for p in t.points {
     out.push(shell_theme_tint(p.rgba, dark, t.intensity))
@@ -300,7 +311,7 @@ fn st_stops_key(s : Array[Int64]) -> String {
 ///| new Space's theme coming or going (`space_theme_drafts`: Create a Space opening, cancelled, a Space made), at once
 ///| while the theme editor edits live (direct manipulation), else (a Space switch, the appearance) over MO_KEY_MS on
 ///| `shell_ease`. At once until `built`.
-pub fn shell_frame_stops_shown(root : view::View, model : ShellModel, built : () -> Bool) -> () -> Array[Int64] {
+pub fn shell_frame_stops_shown(root : view::View, model : ShellModel, built : () -> Bool, snap~ : () -> Bool = fn() { false }) -> () -> Array[Int64] {
   let start = signals::untracked(fn() { shell_space_frame_stops(model) })
   let from : signals::Ref[Array[Int64]] = signals::ref_new(start)
   let to : signals::Ref[Array[Int64]] = signals::ref_new(start)
@@ -318,7 +329,8 @@ pub fn shell_frame_stops_shown(root : view::View, model : ShellModel, built : ()
     last_draft.v = d
     // Snap immediately when crossing Light <-> Dark so foreground inks and frame ground never mismatch mid-fade;
     // keep smooth MO_KEY_MS interpolation for same-appearance Space switches.
-    if !built() || dark_flipped || signals::untracked(fn() { shell_space_theme_editing(model) }) {
+    // (and at once onto a Space a sweep has already brought in: space_swipe.pion painted its way there)
+    if !built() || dark_flipped || snap() || signals::untracked(fn() { shell_space_theme_editing(model) }) {
       from.v = now
       to.v = now
       way.put(1.0)
