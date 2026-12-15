@@ -3515,3 +3515,29 @@ index b59c97547753d133e0392b613034b009ebadcab1..5790f3c02b709e250c42c54539004764
  
    views::ResizeArea* resize_area_for_testing() { return resize_area_; }
    tabs::VerticalTabStripState target_collapse_state_for_testing() {
+diff --git a/content/browser/renderer_host/legacy_render_widget_host_win.cc b/content/browser/renderer_host/legacy_render_widget_host_win.cc
+index 493e342e714296ed4114e3354242fb4444cd4b99..a642766a3e52dca3b0ade550bb9bed5d58e9a090 100644
+--- a/content/browser/renderer_host/legacy_render_widget_host_win.cc
++++ b/content/browser/renderer_host/legacy_render_widget_host_win.cc
+@@ -218,9 +218,19 @@ void LegacyRenderWidgetHostHWND::SetBounds(const gfx::Rect& bounds) {
+   // potentially destroy `this`.
+   base::WeakPtr<LegacyRenderWidgetHostHWND> ref(
+       msg_handler_weak_factory_.GetWeakPtr());
+-  ::SetWindowPos(hwnd(), nullptr, bounds_in_pixel.x(), bounds_in_pixel.y(),
++  // Keep the renderer below the visible Zan sidebar in the same move.
++  // Outside a flyout the upstream insertion point remains HWND_TOP.
++  HWND parent = GetParent();
++  HWND after = parent ? static_cast<HWND>(
++                            ::GetPropW(parent, L"Zan.FlyoutSidebar"))
++                      : nullptr;
++  if (!after || after == hwnd() || ::GetParent(after) != parent ||
++      !::IsWindowVisible(after)) {
++    after = HWND_TOP;
++  }
++  ::SetWindowPos(hwnd(), after, bounds_in_pixel.x(), bounds_in_pixel.y(),
+                  bounds_in_pixel.width(), bounds_in_pixel.height(),
+-                 SWP_NOREDRAW);
++                 after ? SWP_NOREDRAW | SWP_NOACTIVATE : SWP_NOREDRAW);
+   if (!ref) {
+     return;
+   }

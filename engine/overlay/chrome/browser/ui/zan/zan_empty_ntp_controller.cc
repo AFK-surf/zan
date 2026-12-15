@@ -21,12 +21,13 @@ namespace zan {
 
 ZanEmptyNtpController::ZanEmptyNtpController(NtpInvoke on_invoke,
                                              IsFullscreenGetter is_fullscreen,
-                                             RequestSnapshot request_snapshot)
+                                             MountChanged mount_changed)
     : on_invoke_(std::move(on_invoke)),
       is_fullscreen_(std::move(is_fullscreen)),
-      request_snapshot_(std::move(request_snapshot)) {}
+      mount_changed_(std::move(mount_changed)) {}
 
 ZanEmptyNtpController::~ZanEmptyNtpController() {
+  mount_changed_.Reset();
   UnbindHost(/*host_is_deleting=*/false);
 }
 
@@ -36,7 +37,9 @@ void ZanEmptyNtpController::BindMultiContentsView(
     SyncMount();
     return;
   }
-  UnbindHost(/*host_is_deleting=*/false);
+  if (!UnbindHost(/*host_is_deleting=*/false)) {
+    return;
+  }
   multi_contents_view_ = multi_contents_view;
   if (!multi_contents_view_) {
     return;
@@ -52,7 +55,6 @@ void ZanEmptyNtpController::BindMultiContentsView(
 
 void ZanEmptyNtpController::Reset() {
   UnbindHost(/*host_is_deleting=*/false);
-  cached_snapshot_.reset();
 }
 
 bool ZanEmptyNtpController::IsShowing() const {
@@ -64,9 +66,12 @@ bool ZanEmptyNtpController::FocusFromShortcut() {
     return false;
   }
   ++focus_seq_;
+  auto mount = weak_factory_.GetWeakPtr();
   PushCachedSnapshotLocked(/*force_push=*/true);
-  FocusInvarNativeViewPlatform(host_.get(),
-                               reinterpret_cast<void*>(native_view_));
+  if (mount) {
+    FocusInvarNativeViewPlatform(host_.get(),
+                                 reinterpret_cast<void*>(native_view_));
+  }
   return true;
 }
 
@@ -112,11 +117,14 @@ void ZanEmptyNtpController::OnViewIsDeleting(views::View* observed_view) {
   }
 }
 
-void ZanEmptyNtpController::UnbindHost(bool host_is_deleting) {
-  Unmount(host_is_deleting);
+bool ZanEmptyNtpController::UnbindHost(bool host_is_deleting) {
+  if (!Unmount(host_is_deleting)) {
+    return false;
+  }
   host_observation_.Reset();
   host_ = nullptr;
   multi_contents_view_ = nullptr;
+  return true;
 }
 
 void ZanEmptyNtpController::SyncMount() {
@@ -128,7 +136,9 @@ void ZanEmptyNtpController::SyncMount() {
     SyncBounds();
     return;
   }
-  Unmount();
+  if (!Unmount()) {
+    return;
+  }
   ZanInvarLoader* loader = ZanInvarLoader::Get();
   if (!IsInvarUiEnabled() || !loader->EnsureLoaded() || !loader->is_loaded() ||
       !loader->HasCapability(ZAN_INVAR_CAP_EMPTY_NTP)) {
@@ -160,22 +170,34 @@ void ZanEmptyNtpController::SyncMount() {
     SetEmptyNtpMountedForView(multi_contents_view_, true);
   }
 #if BUILDFLAG(IS_WIN)
+  // Either the snapshot or the first non-empty layout can arrive last.
+  pending_initial_focus_ = host_->GetWidget()->IsActive();
   ZanWinVsyncPump::Get()->RegisterSurface(reinterpret_cast<uint64_t>(this),
                                           host_->GetWidget());
   ZanWinVsyncPump::Get()->Kick(reinterpret_cast<uint64_t>(this));
-#endif
+#else
   SyncBounds();
-  if (request_snapshot_) {
-    request_snapshot_.Run();
+  auto mount = weak_factory_.GetWeakPtr();
+#endif
+  if (mount_changed_) {
+    mount_changed_.Run(/*mounted=*/true);
   } else {
     PushCachedSnapshotLocked(/*force_push=*/true);
   }
-  if (host_->GetWidget() && host_->GetWidget()->IsActive()) {
+#if !BUILDFLAG(IS_WIN)
+  if (mount && host_->GetWidget() && host_->GetWidget()->IsActive()) {
     FocusInvarNativeViewPlatform(host_.get(), nv);
   }
+#endif
 }
 
-void ZanEmptyNtpController::Unmount(bool host_is_deleting) {
+bool ZanEmptyNtpController::Unmount(bool host_is_deleting) {
+  weak_factory_.InvalidateWeakPtrs();
+#if BUILDFLAG(IS_WIN)
+  pending_initial_focus_ = false;
+  preparing_reveal_ = false;
+  const bool notify_shell = surface_id_ > 0 && !host_is_deleting;
+#endif
   const bool owns = OwnsView();
   if (multi_contents_view_) {
     SetEmptyNtpMountedForView(multi_contents_view_, false);
@@ -203,6 +225,14 @@ void ZanEmptyNtpController::Unmount(bool host_is_deleting) {
   native_view_ = 0;
   cached_snapshot_.reset();
   last_pushed_.clear();
+#if BUILDFLAG(IS_WIN)
+  if (notify_shell && mount_changed_) {
+    auto alive = weak_factory_.GetWeakPtr();
+    mount_changed_.Run(/*mounted=*/false);
+    return !!alive;
+  }
+#endif
+  return true;
 }
 
 bool ZanEmptyNtpController::OwnsView() const {
@@ -219,9 +249,46 @@ void ZanEmptyNtpController::SyncBounds() {
   const bool fullscreen = is_fullscreen_ && is_fullscreen_.Run();
   const int radius =
       fullscreen ? 0 : static_cast<int>(kZanInsetCornerRadius);
-  SyncInvarNativeViewBoundsPlatform(host_.get(),
-                                    reinterpret_cast<void*>(native_view_),
-                                    radius, radius, radius > 0);
+  void* native = reinterpret_cast<void*>(native_view_);
+#if BUILDFLAG(IS_WIN)
+  // Keep the native edit/IME path. A new child is still hidden here, even
+  // when its first non-empty layout arrives after the mount. Use Invar's
+  // hidden-size and present APIs, then show it with its final clip and order.
+  if (last_pushed_.empty() || preparing_reveal_) {
+    return;
+  }
+  // Sizing and presenting can both deliver a nested layout. Only the outer
+  // layout may reveal the child, using the latest bounds after presentation.
+  preparing_reveal_ = true;
+  auto* loader = ZanInvarLoader::Get();
+  auto mount = weak_factory_.GetWeakPtr();
+  if (loader->present_now_ex() && loader->set_bounds() &&
+      PrepareHiddenFlyoutChildHwndPlatform(host_.get(), native, surface_id_,
+                                           loader->set_bounds()) &&
+      mount) {
+    loader->present_now_ex()(surface_id_, ZAN_INVAR_PRESENT_NO_DWM_FLUSH);
+  }
+  if (!mount) {
+    return;
+  }
+  preparing_reveal_ = false;
+#endif
+  SyncInvarNativeViewBoundsPlatform(host_.get(), native, radius, radius,
+                                    radius > 0);
+#if BUILDFLAG(IS_WIN)
+  if (!mount || !pending_initial_focus_) {
+    return;
+  }
+  const auto state = QueryWinFlyoutPresentStatePlatform(host_.get(), native);
+  if (state.hwnd_sync_in_flight || !state.host_drawn_and_non_empty ||
+      !state.child_currently_visible) {
+    return;
+  }
+  pending_initial_focus_ = false;
+  if (host_->GetWidget() && host_->GetWidget()->IsActive()) {
+    FocusInvarNativeViewPlatform(host_.get(), native);
+  }
+#endif
 }
 
 void ZanEmptyNtpController::PushCachedSnapshotLocked(bool force_push) {
@@ -237,12 +304,21 @@ void ZanEmptyNtpController::PushCachedSnapshotLocked(bool force_push) {
   if (!force_push && *encoded == last_pushed_) {
     return;
   }
+#if BUILDFLAG(IS_WIN)
+  const bool first_snapshot = last_pushed_.empty();
+  auto mount = weak_factory_.GetWeakPtr();
+#endif
   last_pushed_ = *encoded;
   ZanInvarLoader::Get()->push_snapshot()(
       surface_id_, last_pushed_.data(),
       static_cast<uint32_t>(last_pushed_.size()));
 #if BUILDFLAG(IS_WIN)
-  ZanWinVsyncPump::Get()->Kick(reinterpret_cast<uint64_t>(this));
+  if (mount) {
+    ZanWinVsyncPump::Get()->Kick(reinterpret_cast<uint64_t>(this));
+    if (first_snapshot) {
+      SyncBounds();
+    }
+  }
 #endif
 }
 
