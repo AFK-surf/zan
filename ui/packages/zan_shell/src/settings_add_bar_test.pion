@@ -75,8 +75,12 @@ test "settings add bars line up with their rows and give up by Enter" {
       for b in ["Add Profile", "Add Space", "Add Folder"] {
         debug_assert(t.query(view::Role::Button, label=b) is None, "\{tag}: \{b} button is gone")
       }
-      // (Favorites is the last card: scrolled into the dialog's sight, where a pointer reaches it)
+      // (Favorites, near the end: scrolled into the dialog's sight, where a pointer reaches it; the Import card below
+      // it taken back up out of the way)
       let _ = t.scroll_all_to_end()
+      t.run_for(300.0)
+      let close = t.get(view::Role::Button, label="Close Settings").rect
+      t.wheel(close.0 - 200.0, close.1 + 300.0, -150.0)
       t.run_for(300.0)
       t.draw()
       let fav = t.get(view::Role::Button, label="Favorite Current Tab")

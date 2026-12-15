@@ -333,6 +333,7 @@ fn ov_build_static_actions(mac : Bool, ready : Bool) -> Array[(String, String, S
     ("space_theme", "Edit Space Theme…", ""),
     ("save_page", "Save Page…", mod_k("S")),
     ("check_for_updates", "Check for Updates", ""),
+    ("import_arc", "Import from Arc…", ""),
   ]
   if ready {
     actions.push(("restart_to_update", "Restart to Update Zan", ""))
@@ -355,7 +356,7 @@ fn ov_builtin_actions(store : SidebarStore) -> Array[(String, String, String)] {
   if !store.is_off_the_record.get() { return slot.v }
   let out : Array[(String, String, String)] = []
   for a in slot.v {
-    if a.0 != "space_theme" { out.push(a) }
+    if a.0 != "space_theme" && a.0 != "import_arc" { out.push(a) }
   }
   out
 }
@@ -426,6 +427,8 @@ fn ov_execute_action_id(store : SidebarStore, action_id : String) -> Unit {
   } else if action_id == "save_page" {
     (store.invoke)("executeCommand", json_obj_str("command", "savePage"))
     ov_close(store)
+  } else if action_id == "import_arc" {
+    (store.invoke)("openCommandOverlay", json_obj_overlay("settings", "import"))
   } else if action_id == "check_for_updates" {
     (store.invoke)("checkForUpdates", "{}")
     (store.invoke)("openCommandOverlay", json_obj_overlay("settings", "about"))
@@ -1251,7 +1254,7 @@ fn ov_general_has_match(store : SidebarStore, query : String) -> Bool {
   if m(ov_kw_appearance) || m(ov_kw_chrome) || m(ov_kw_profiles) || m(ov_kw_spaces) || m(ov_kw_chromium) || m(ov_kw_extensions) {
     return true
   }
-  if !store.is_off_the_record.get() && (m(ov_kw_folders) || m(ov_kw_favorites)) {
+  if !store.is_off_the_record.get() && (m(ov_kw_folders) || m(ov_kw_favorites) || arc_import_matches(store, query)) {
     return true
   }
   false
@@ -2081,6 +2084,9 @@ fn build_zan_settings_extra_general(
       page_row("Open Passwords & Privacy in Chromium Settings", shell_ui::ICON_SHIELD, "Passwords & Privacy", "openSettings")
     },
   )
+
+  // 7. Import from Arc (arc_import.pion).
+  build_arc_import(parent, store, matches)
 }
 
 fn ov_format_update_bytes(bytes : Int64) -> String {
@@ -2990,7 +2996,12 @@ pub fn build_overlay_view(root : view::View, store : SidebarStore) -> Unit {
       }
       if store.overlay_intent.untracked() == "settings" {
         signals::untracked(fn() -> Unit {
-          reset_field_clean(settings_filter, "")
+          // (the Command Bar's "Import from Arc…": Settings filtered to the Import row)
+          let to_import = store.overlay_scope.untracked() == "import" && !store.is_off_the_record.untracked()
+          reset_field_clean(settings_filter, if to_import { "Import from Arc" } else { "" })
+          if store.arc_import.untracked().phase == ARC_DONE || store.arc_import.untracked().phase == ARC_MISSING {
+            store.arc_import.set(arc_import_idle())
+          }
           let want_tab = if store.overlay_scope.untracked() == "about" {
             shell_ui::SETTINGS_TAB_ABOUT
           } else if boosts_ask_take(store) || (boosts_ask_echo.v != "" && boosts_ask_echo.v == pid) {

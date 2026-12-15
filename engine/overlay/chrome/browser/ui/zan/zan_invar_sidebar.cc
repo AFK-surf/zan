@@ -50,6 +50,7 @@
 #include "chrome/browser/ui/tabs/vertical_tab_strip_state_controller.h"
 #include "chrome/browser/ui/unload_controller.h"
 #include "chrome/browser/ui/views/frame/browser_view.h"
+#include "chrome/browser/ui/zan/zan_arc_import.h"
 #include "chrome/browser/ui/zan/zan_boost_manager.h"
 #include "chrome/browser/ui/zan/zan_download_observer.h"
 #include "chrome/browser/ui/zan/zan_drag_card_widget.h"
@@ -1053,6 +1054,9 @@ void ZanInvarSidebar::OnSharedStoreRead(uint64_t seq,
   // Profile so switching Profiles never flashes stale items from the old Profile.
   if (profile_id == GetActiveProfileId()) {
     cached_favorites_profile_id_ = profile_id;
+    const base::DictValue* own = state.FindDict("profile");
+    cached_arc_card_dismissed_ =
+        own && own->FindBool("arcImportCardDismissed").value_or(false);
     if (const base::DictValue* prof = state.FindDict("profile")) {
       if (const base::ListValue* favs = prof->FindList("favorites")) {
         cached_favorites_ = favs->Clone();
@@ -3123,6 +3127,35 @@ void ZanInvarSidebar::HandleInvokeJson(uint64_t req_id,
             },
             weak_factory_.GetWeakPtr(), overlay->root_revision(), origin,
             caller, req_id, method, std::move(*parsed)));
+    return;
+  }
+
+  if (method == "arcImportScan" || method == "arcImportPick" ||
+      method == "arcImportRun" || method == "arcImportDismiss") {
+    // Looking only reads Arc; importing and putting away need the store read.
+    Profile* prof = active_browser->GetProfile();
+    const std::string pid = ProfileIdFor(prof);
+    const bool writes = method == "arcImportRun" || method == "arcImportDismiss";
+    std::string err;
+    if (!prof || prof->IsOffTheRecord() || prof->IsGuestSession() ||
+        !ZanSharedStore::IsSafeProfileId(pid) ||
+        (writes && (!ProfileStoreWritable(prof, pid, &err) ||
+                    cached_favorites_profile_id_ != pid))) {
+      Reply(reply_surface_id, req_id, false,
+            base::Value(err.empty() ? "profile_not_ready" : err));
+      return;
+    }
+    if (!arc_import_) {
+      arc_import_ = std::make_unique<ZanArcImport>();
+    }
+    arc_import_->Handle(method, params, prof, pid, cached_favorites_,
+                        browser_->GetWindow()
+                            ? browser_->GetWindow()->GetNativeWindow()
+                            : gfx::NativeWindow(),
+                        model->GetActiveWebContents(),
+                        base::BindOnce(&ZanInvarSidebar::Reply,
+                                       weak_factory_.GetWeakPtr(),
+                                       reply_surface_id, req_id));
     return;
   }
 
@@ -5917,6 +5950,10 @@ base::DictValue ZanInvarSidebar::BuildSnapshot() const {
     }
   }
   snap.Set("favorites", std::move(favorites_out));
+  // (known once this Profile's store was read: the empty tab's import card)
+  if (cached_favorites_profile_id_ == active_profile_id) {
+    snap.Set("arcImportCardDismissed", cached_arc_card_dismissed_);
+  }
 
   base::ListValue folders_out;
   base::ListValue archived_out;

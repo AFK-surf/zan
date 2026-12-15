@@ -1,0 +1,155 @@
+import "lg"
+import "ui"
+import "view"
+
+let ai_found : String = "{\"source\":\"/Users/lin/Library/Application Support/Arc\",\"spaces\":4,\"pinned\":37,\"favorites\":8,\"archived\":20,\"bookmarks\":214,\"settings\":7}"
+let ai_receipt : String = "{\"spaces\":4,\"pinned\":37,\"favorites\":8,\"archived\":20,\"bookmarks\":214,\"settings\":5}"
+let ai_all_on : String = "{\"spaces\":true,\"favorites\":true,\"bookmarks\":true,\"archive\":true,\"settings\":true}"
+
+fn ai_settings_snap(dark : Bool, otr~ : Bool = false) -> SidebarSnapshot {
+  parse_snapshot_json("{\"activeProfileId\":\"Default\",\"isOffTheRecord\":\{otr},\"darkMode\":\{dark},\"spaces\":[{\"id\":\"w\",\"name\":\"Work\",\"profileId\":\"Default\"}],\"overlay\":{\"open\":true,\"seq\":1,\"intent\":\"settings\",\"scope\":\"import\",\"initialQuery\":\"\"}}")
+}
+
+fn ai_calls(calls : Array[(String, String)], method : String) -> Array[String] {
+  let out : Array[String] = []
+  for c in calls { if c.0 == method { out.push(c.1) } }
+  out
+}
+
+/// The host answers a call (tracked as the bridge tracks each one).
+fn ai_answer(store : SidebarStore, method : String, ok : Bool, payload : String) -> Unit {
+  store.track_invoke(4242L, method)
+  store.handle_invoke_reply(4242L, ok, payload)
+}
+
+fn ai_audit(t : ui::Tester, tag : String) -> Unit {
+  lg::assert_apple_ui(t, label=tag, allow_large_overlay=true)
+  t.assert_shadow_clip(sigma=2.5, include_viewport=true, label=tag)
+  let cf = t.contrast_faults()
+  debug_assert(cf.length() == 0, tag + ": contrast: " + cf.join(" ; "))
+}
+
+fn ai_open(id : Int, dark : Bool, calls : Array[(String, String)], w~ : Double = 940.0) -> (SidebarStore, ui::Tester) {
+  let store = SidebarStore::new(id, fn(m, p) { calls.push((m, p)) }, fn(_, _, _, _) { () })
+  let t = ui::Tester::tree(fn(root) { build_overlay_view(root, store) }, w=w, h=760.0, theme=lg::ui_theme, fanout_limit=64)
+  t.draw()
+  store.apply_snapshot(ai_settings_snap(dark))
+  t.run_for(400.0)
+  (store, t)
+}
+
+let ai_kinds : Array[String] = ["Spaces & Pinned Tabs", "Favorites", "Bookmarks", "Today & Archived Tabs", "Settings & Preferences"]
+
+test "Import from Arc in Settings: a look, five kinds all switched on with what Arc holds, Import brings over what stays on" {
+  with_zan_test_globals(fn() {
+    let mut id = 20800
+    for dark in [false, true] {
+      id += 1
+      let tag = "arc-settings-" + (if dark { "dark" } else { "light" })
+      let calls : Array[(String, String)] = []
+      let store = SidebarStore::new(id, fn(m, p) { calls.push((m, p)) }, fn(_, _, _, _) { () })
+      let t = ui::Tester::tree(fn(root) { build_overlay_view(root, store) }, w=940.0, h=760.0, theme=lg::ui_theme, fanout_limit=64)
+      t.draw()
+      ov_execute_action_id(store, "import_arc")
+      debug_assert(ai_calls(calls, "openCommandOverlay") == ["{\"intent\":\"settings\",\"scope\":\"import\"}"], tag + ": the command asks for Settings on Import")
+      store.apply_snapshot(ai_settings_snap(dark))
+      t.run_for(400.0)
+      debug_assert(t.query(.Switch, label="Theme: System") is None && t.query(.Button, label="Find Arc Data") is Some(_), tag + ": filtered to the row")
+      debug_assert(t.query(.Switch, label="Import Favorites: On") is None, tag + ": no switches before the look")
+      t.click(.Button, label="Find Arc Data")
+      t.run_for(100.0)
+      debug_assert(ai_calls(calls, "arcImportScan") == ["{}"] && t.get(.Button, label="Find Arc Data").disabled, tag + ": looks first")
+      ai_answer(store, "arcImportScan", true, ai_found)
+      t.run_for(300.0)
+      for k in ai_kinds { debug_assert(t.query(.Switch, label="Import " + k + ": On") is Some(_), tag + ": " + k + " on") }
+      debug_assert(t.find_last("4 Spaces · 37 tabs") is Some(_) && t.find_last("214") is Some(_) && t.find_last("7 settings") is Some(_), tag + ": what Arc holds")
+      ai_audit(t, tag + "-found")
+      t.click(.Button, label="Import from Arc Now")
+      t.run_for(100.0)
+      debug_assert(ai_calls(calls, "arcImportRun") == [ai_all_on] && t.get(.Button, label="Import from Arc Now").disabled, tag + ": all of it, at once")
+      ai_answer(store, "arcImportRun", true, ai_receipt)
+      t.run_for(300.0)
+      debug_assert(t.find_last("Imported 4 Spaces · 37 tabs · 8 Favorites · 214 bookmarks · 20 archived tabs · 5 settings.") is Some(_), tag + ": what came over, in full")
+      debug_assert(t.query(.Switch, label="Import Favorites: On") is None, tag + ": imported: no switches")
+      ai_audit(t, tag + "-done")
+      t.dispose()
+    }
+    // Switched off: only what stays on is asked for; all off, nothing to import.
+    let calls : Array[(String, String)] = []
+    let (store, t) = ai_open(20810, false, calls)
+    arc_import_go(store)
+    ai_answer(store, "arcImportScan", true, ai_found)
+    t.run_for(300.0)
+    t.click(.Switch, label="Import Bookmarks: On")
+    t.click(.Switch, label="Import Settings & Preferences: On")
+    t.run_for(200.0)
+    debug_assert(t.query(.Switch, label="Import Bookmarks: Off") is Some(_), "switched off")
+    t.click(.Button, label="Import from Arc Now")
+    debug_assert(ai_calls(calls, "arcImportRun") == ["{\"spaces\":true,\"favorites\":true,\"bookmarks\":false,\"archive\":true,\"settings\":false}"], "only the kinds still on: " + ai_calls(calls, "arcImportRun").join(" | "))
+    ai_answer(store, "arcImportRun", true, "{\"spaces\":4,\"pinned\":37,\"favorites\":8,\"archived\":20}")
+    t.run_for(200.0)
+    debug_assert(t.find_last("Imported 4 Spaces · 37 tabs · 8 Favorites · 20 archived tabs.") is Some(_), "what came over, the rest left")
+    // Another look switches each kind on again.
+    arc_import_go(store)
+    ai_answer(store, "arcImportScan", true, ai_found)
+    t.run_for(200.0)
+    debug_assert(store.arc_import.get().off.length() == 0, "on again")
+    store.arc_import.set(ArcImport::{ ..store.arc_import.get(), off: ["spaces", "favorites", "bookmarks", "archive", "settings"] })
+    t.run_for(100.0)
+    debug_assert(t.get(.Button, label="Import from Arc Now").disabled, "all off: nothing to import")
+    t.dispose()
+  })
+}
+
+test "Import from Arc in Settings: not found asks for the file; refusals, narrow windows and private windows" {
+  with_zan_test_globals(fn() {
+    let calls : Array[(String, String)] = []
+    let (store, t) = ai_open(20820, false, calls, w=600.0)
+    arc_import_go(store)
+    ai_answer(store, "arcImportScan", false, "\"arc_not_found\"")
+    t.run_for(200.0)
+    debug_assert(ai_calls(calls, "arcImportPick").length() == 0 && t.query(.Button, label="Choose Arc’s File") is Some(_), "not found: Choose File… offered")
+    debug_assert(t.find_last("Arc’s data wasn’t found here. Choose its StorableSidebar.json (in Arc’s User Data folder) to import it.") is Some(_), "said, whole")
+    ai_audit(t, "arc-settings-missing-narrow")
+    t.click(.Button, label="Choose Arc’s File")
+    debug_assert(ai_calls(calls, "arcImportPick") == ["{}"], "asks for the file")
+    ai_answer(store, "arcImportPick", false, "\"pick_cancelled\"")
+    debug_assert(store.arc_import.get().phase == ARC_MISSING, "cancelled: still not found")
+    arc_import_go(store)
+    ai_answer(store, "arcImportPick", true, ai_found)
+    t.run_for(300.0)
+    debug_assert(store.arc_import.get().phase == ARC_FOUND && t.query(.Switch, label="Import Favorites: On") is Some(_), "picked: the switches")
+    ai_audit(t, "arc-settings-found-narrow")
+    // Not ready, or the picker open in another view: the press is free again; one press at a time.
+    store.arc_import.set(arc_import_idle())
+    for code in ["profile_not_ready", "busy"] {
+      arc_import_go(store)
+      arc_import_go(store)
+      debug_assert(ai_calls(calls, "arcImportScan").length() == (if code == "busy" { 3 } else { 2 }), "one look per press while looking")
+      ai_answer(store, "arcImportScan", false, "\"" + code + "\"")
+      debug_assert(store.arc_import.get().phase == ARC_IDLE && !t.get(.Button, label="Find Arc Data").disabled, code + ": free again")
+    }
+    arc_import_go(store)
+    ai_answer(store, "arcImportScan", true, ai_found)
+    arc_import_go(store)
+    ai_answer(store, "arcImportRun", false, "{\"spaces\":4,\"pinned\":37,\"favorites\":0,\"error\":\"favorites_full\"}")
+    t.run_for(200.0)
+    debug_assert(t.find_last("Not all of it came over (favorites_full). Importing again adds no copies.") is Some(_), "the refusal told")
+    arc_import_go(store)
+    ai_answer(store, "arcImportScan", true, ai_found)
+    arc_import_go(store)
+    ai_answer(store, "arcImportRun", false, "{}")
+    debug_assert(store.arc_import.get().error == "import_failed", "a refusal without its reason: no tick")
+    t.dispose()
+    // Private windows: no row, no match, no command.
+    let store2 = SidebarStore::new(20821, fn(_, _) { () }, fn(_, _, _, _) { () })
+    let t2 = ui::Tester::tree(fn(root) { build_overlay_view(root, store2) }, w=940.0, h=760.0, theme=lg::ui_theme)
+    store2.apply_snapshot(ai_settings_snap(false, otr=true))
+    t2.run_for(300.0)
+    debug_assert(t2.query(.Button, label="Find Arc Data") is None && !arc_import_matches(store2, "arc"), "private: nothing")
+    let ids : Array[String] = []
+    for a in ov_builtin_actions(store2) { ids.push(a.0) }
+    debug_assert(!ids.contains("import_arc"), "private: the Command Bar has no Import from Arc…")
+    t2.dispose()
+  })
+}

@@ -752,7 +752,8 @@ bool ZanOverlayWidget::ShowFromHost(const std::string& intent,
                          intent == "settings" || space_theme)
                             ? intent
                             : std::string("command"));
-  request.Set("scope", (scope == "tabs" || scope == "about")
+  request.Set("scope", (scope == "tabs" || scope == "about" ||
+                        scope == "import")
                            ? scope
                            : std::string("all"));
   if (!initial_query.empty()) {
