@@ -1,4 +1,5 @@
 #include "chrome/browser/ui/zan/zan_shell_view.h"
+#include "chrome/browser/ui/zan/zan_empty_ntp_controller.h"
 
 #include <algorithm>
 #include <optional>
@@ -135,13 +136,37 @@ ZanShellView::ZanShellView(
     needs_fallback_toolbar_ = true;
     SetTopToolbarVisible(browser_, true);
   } else {
-    if (overlay_) {
-      overlay_->SetInvarSidebar(invar_sidebar_.get());
-    }
+  if (overlay_) {
+    overlay_->SetInvarSidebar(invar_sidebar_.get());
+  }
+  empty_ntp_ = std::make_unique<ZanEmptyNtpController>(
+      base::BindRepeating(
+          [](ZanShellView* self, uint64_t req_id, int32_t surface_id,
+             const std::string& method, const std::string& params_json) {
+            if (self->invar_sidebar_) {
+              self->invar_sidebar_->HandleOverlayInvokeJson(
+                  req_id, surface_id, method, params_json);
+            }
+          },
+          base::Unretained(this)),
+      base::BindRepeating(
+          [](ZanShellView* self) -> bool {
+            views::Widget* w = self->GetWidget();
+            return w && w->IsFullscreen();
+          },
+          base::Unretained(this)),
+      base::BindRepeating(
+          [](ZanShellView* self) {
+            if (self->invar_sidebar_) {
+              self->invar_sidebar_->PushSnapshotToEmptyNtp();
+            }
+          },
+          base::Unretained(this)));
   }
 }
 
 ZanShellView::~ZanShellView() {
+  empty_ntp_.reset();
   if (overlay_) {
     overlay_->SetInvarSidebar(nullptr);
   }
@@ -309,6 +334,10 @@ bool ZanShellView::IsOverlayShowing() const {
   return overlay_ && overlay_->IsShowing();
 }
 
+bool ZanShellView::IsEmptyNtpShowing() const {
+  return empty_ntp_ && empty_ntp_->IsShowing();
+}
+
 void ZanShellView::NotifyOverlaySnapshotUpdated(
     const base::DictValue& base_snapshot,
     bool omnibox_only) {
@@ -316,6 +345,9 @@ void ZanShellView::NotifyOverlaySnapshotUpdated(
     overlay_->OnSidebarSnapshotUpdated(
         base_snapshot, omnibox_only ? OverlaySnapshotUpdateKind::kOmniboxOnly
                                     : OverlaySnapshotUpdateKind::kBaseState);
+  }
+  if (empty_ntp_) {
+    empty_ntp_->PushSnapshot(base_snapshot);
   }
 }
 
@@ -531,6 +563,12 @@ void ZanShellView::BindEdgeSidebarHost(views::View* browser_view) {
   }
 }
 
+void ZanShellView::BindEmptyNtpHost(views::View* multi_contents_view) {
+  if (empty_ntp_) {
+    empty_ntp_->BindMultiContentsView(multi_contents_view);
+  }
+}
+
 void ZanShellView::Layout(PassKey) {
   LayoutSuperclass<views::View>(this);
   if (invar_host_) {
@@ -713,6 +751,10 @@ bool ZanShellView::HandleBrowserShortcut(const std::string& action) {
     return false;
   }
   if (action == "focus_location") {
+    if (IsEmptyPlaceholderTab(active_wc) && empty_ntp_ &&
+        empty_ntp_->FocusFromShortcut()) {
+      return true;
+    }
     std::string initial;
     if (active_wc && !IsEmptyPlaceholderTab(active_wc)) {
       const GURL& url = active_wc->GetLastCommittedURL();
@@ -727,6 +769,10 @@ bool ZanShellView::HandleBrowserShortcut(const std::string& action) {
     return overlay_->ShowFromHost("command", "all");
   }
   if (action == "new_tab") {
+    if (IsEmptyPlaceholderTab(active_wc) && empty_ntp_ &&
+        empty_ntp_->FocusFromShortcut()) {
+      return true;
+    }
     return overlay_->ShowFromHost("newTab", "all");
   }
   if (action == "search_tabs") {

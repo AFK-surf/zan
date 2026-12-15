@@ -2390,7 +2390,11 @@ class View {{
   gfx::RoundedCornersF bg_radii;
   const gfx::RoundedCornersF& GetRoundedCorners() const {{ return bg_radii; }}
   void SetRoundedCorners(const gfx::RoundedCornersF& r) {{ bg_radii = r; }}
+  bool visible_ = false;
+  void SetVisible(bool v) {{ visible_ = v; }}
+  void SetBoundsRect(const gfx::Rect&) {{}}
 }};
+class NativeViewHost : public View {{}};
 }}  // namespace views
 
 struct BrowserWindowInterface {{}};
@@ -2473,6 +2477,7 @@ void UnregisterFrameColorChangedCallback(const BrowserWindowInterface*, uint64_t
   ++g_unregister_calls;
 }}
 void UnregisterSplitDropTargetHandler(const BrowserWindowInterface*, uint64_t) {{}}
+void ClearMultiContentsCaptionHitTestCallback(const void*) {{}}
 struct ZanEmptyCanvasView {{
   bool visible = false;
   SkColor surface_color = 0;

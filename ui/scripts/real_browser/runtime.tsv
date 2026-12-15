@@ -19,7 +19,6 @@ gap:historical	app-menu	MenuItem/Open a New Tab	0	activate	openCommandOverlay
 gap:historical	app-menu	MenuItem/Reopen Closed Tab	0	activate	executeCommand
 gap:historical	app-menu	MenuItem/Save Page As…	0	activate	executeCommand
 gap:historical	app-menu	MenuItem/Settings	0	activate	openCommandOverlay
-gap:historical	new-tab-page	Button/Open Settings	0	activate	openCommandOverlay
 gap:historical	new-tab-page	Button/Sibling	0	activate	activateTab
 gap:historical	page-menu	Button/Back	0	activate	pageMenuActivate
 gap:historical	page-menu	Button/Inspect	0	activate	pageMenuActivate

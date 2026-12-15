@@ -636,3 +636,59 @@ test "shell_ui zero-global-theme: Settings pane+shadow, sidebar mount isolation,
     )
   })
 }
+
+test "ntp surface: empty background drags window while command bar card is centered in right view and does not drag" {
+  test_state::isolated(fn() {
+    let field = ui::Field::new()
+    let suggest = signals::signal_by(
+      proto::OmniSuggestState::{ open: false, query: "", items: [], selected: -1, touched: false },
+      same=fn(_a, _b) { false },
+    )
+    let model = ntp_test_model(field, suggest)
+    // Right-hand view inside a 1280x800 window with 240pt sidebar (minus 8pt inset borders = 1024x784).
+    let t = ui::Tester::tree(
+      fn(root : view::View) -> Unit { build_ntp_surface(root, model, fn(_i) { () }) },
+      w=1024.0,
+      h=784.0,
+      theme=lg::ui_theme,
+    )
+    t.draw()
+    let (cx, cy, cw, ch) = t.get(view::Role::Region, label="Command Bar").rect
+    // Centered strictly in the right-hand view (1024 / 2 = 512.0).
+    let center_x = cx + cw * 0.5
+    debug_assert(
+      (center_x - 512.0).abs() <= 1.0,
+      "command bar must be centered in right view (got center_x=\{center_x}, rect=(\{cx},\{cy},\{cw},\{ch}))",
+    )
+    // Pressing on the empty ambient canvas outside the command bar triggers window drag.
+    debug_assert(t.drags_window_at(24.0, 24.0), "top-left empty NTP background must drag window")
+    debug_assert(t.drags_window_at(980.0, 720.0), "bottom-right empty NTP background must drag window")
+    debug_assert(!t.drags_window_at(cx + 8.0, cy + 8.0), "inside Command Bar card must NOT drag window")
+    let drags0 = t.window_drags()
+    t.press_at(24.0, 24.0)
+    t.release(24.0, 24.0)
+    t.draw()
+    debug_assert(
+      t.window_drags() == drags0 + 1,
+      "press on empty NTP background must trigger window_drag (got \{t.window_drags()})",
+    )
+    // Pressing on the right/bottom empty ambient canvas also triggers window drag.
+    t.press_at(980.0, 720.0)
+    t.release(980.0, 720.0)
+    t.draw()
+    debug_assert(
+      t.window_drags() == drags0 + 2,
+      "press on bottom-right empty NTP background must trigger window_drag (got \{t.window_drags()})",
+    )
+    // Pressing inside the command bar card must NOT trigger window drag.
+    let drags_before_card = t.window_drags()
+    t.press_at(cx + 8.0, cy + 8.0)
+    t.release(cx + 8.0, cy + 8.0)
+    t.draw()
+    debug_assert(
+      t.window_drags() == drags_before_card,
+      "press inside Command Bar card must NOT trigger window_drag (got \{t.window_drags()})",
+    )
+    t.dispose()
+  })
+}
