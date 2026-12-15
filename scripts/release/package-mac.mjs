@@ -149,6 +149,7 @@ const invarLibPath = path.resolve(
   rootDir,
   readFlag("--invar-lib", process.env.ZAN_INVAR_LIB || "ui/out/libzan_invar_shell.dylib"),
 );
+const gpuLibPath = path.resolve(rootDir, readFlag("--invar-gpu-lib", "ui/out/libzan_invar_gpu.dylib"));
 const chromiumAppArg = readFlag("--chromium-app", process.env.ZAN_CHROMIUM_APP || "");
 const engineVersionOverride = readFlag("--engine-version", process.env.ZAN_ENGINE_VERSION || "");
 const skipBuild = args.includes("--skip-build");
@@ -317,8 +318,11 @@ if (!skipBuild) {
     env.PION_SRC = path.join(rootDir, "ui/deps/pion");
   }
   run(pionc, ["build", "--no-main", "--emit-cdylib", invarLibPath, "ui/packages/zan_shell"], { cwd: rootDir, env });
+  run("bash", ["ui/scripts/build-mac-gpu.sh", gpuLibPath], { cwd: rootDir });
 }
 assertNativeInvarLib(invarLibPath, "darwin");
+const gpuExports = execFileSync("nm", ["-gjU", gpuLibPath], { encoding: "utf8" }).trim();
+if (gpuExports !== "_zan_gpu_v1") throw new Error(`Invalid GPU library at ${gpuLibPath}`);
 
 // 2. Locate Chromium host (.app via explicit --chromium-app or synced engine-manifest.json)
 let hostAppSrc = "";
@@ -361,6 +365,9 @@ try {
   fs.mkdirSync(path.dirname(invarDylibOut), { recursive: true });
   fs.copyFileSync(invarLibPath, invarDylibOut);
   fs.chmodSync(invarDylibOut, 0o755);
+  const gpuDylibOut = path.join(appPath, "Contents", "Frameworks", "libzan_invar_gpu.dylib");
+  fs.copyFileSync(gpuLibPath, gpuDylibOut);
+  fs.chmodSync(gpuDylibOut, 0o755);
   fs.writeFileSync(
     path.join(appPath, "Contents", "Resources", "zan-version.json"),
     `${JSON.stringify({ version, engineVersion: resolvedEngineVersion, hostSource: chromiumAppArg ? "override" : "manifest", platform: "darwin-arm64", engineBuild: chromiumAppArg ? null : (manifest.artifacts?.["darwin-arm64"]?.build ?? null) }, null, 2)}\n`,
@@ -528,6 +535,7 @@ try {
 
   // Sign the embedded Pion + Invar native GPU UI dylib inside-out before sealing Zan.app
   // so macOS Hardened Runtime + Apple Notarization accept the Mach-O library in Contents/Resources.
+  codesignTarget(gpuDylibOut, { withJitEntitlements: false, hardenedRuntime: true });
   codesignTarget(invarDylibOut, { withJitEntitlements: false, hardenedRuntime: true });
 
   // P1-11: Sign zan-updater with the same AFK TeamID + Hardened Runtime (no JIT entitlements)
@@ -593,6 +601,15 @@ try {
     if (!dr.includes('identifier "surf.afk.zan"') || !teamOuRe.test(dr) || /\bcdhash\b/.test(dr)) {
       throw new Error(`Unstable Designated Requirement on Zan.app (expected surf.afk.zan + ${expectedTeam}):\n${dr}`);
     }
+  }
+  if (isDeveloperId) {
+    const team = (file) => execFileSync("sh", ["-c", 'codesign -dvv "$1" 2>&1', "--", file],
+      { encoding: "utf8" }).match(/^TeamIdentifier=([A-Z0-9]{10})$/m)?.[1];
+    const appTeam = team(appPath);
+    if (!appTeam || team(gpuDylibOut) !== appTeam) throw new Error("GPU signing team mismatch");
+    const ent = execFileSync("codesign", ["-d", "--entitlements", "-", "--xml", gpuDylibOut],
+      { encoding: "utf8" });
+    if (ent.includes("allow-jit")) throw new Error("Unexpected JIT entitlement on GPU library");
   }
   console.log("Verified Zan.app signature (--deep --strict).");
 

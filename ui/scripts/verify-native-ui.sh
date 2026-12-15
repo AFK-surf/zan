@@ -203,6 +203,11 @@ if [ "$(uname -s)" != Darwin ]; then
 else
   mkdir -p "$ROOT/ui/out"
   DYLIB="$ROOT/ui/out/libzan_invar_shell.dylib"
+  bash "$ROOT/ui/scripts/build-mac-gpu.sh"
+  GPU="$ROOT/ui/out/libzan_invar_gpu.dylib"
+  exports="$(nm -gjU "$GPU")"
+  [[ "$exports" == _zan_gpu_v1 ]] || { echo "Unexpected GPU exports: $exports" >&2; exit 1; }
+  bash "$ROOT/ui/scripts/mac_gpu_test.sh" "$GPU"
   TMP_BIN="$(mktemp -t zan_appkit_smoke.XXXXXX)"
   LEAK_BIN="$(mktemp -t zan_appkit_leak_gate.XXXXXX)"
   # The two harnesses build beside the cdylib (they only link it at run time); each compile's exit is checked.
