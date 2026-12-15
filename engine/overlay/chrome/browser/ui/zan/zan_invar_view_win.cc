@@ -1,5 +1,6 @@
 #include "chrome/browser/ui/zan/zan_invar_sidebar.h"
 
+#include "chrome/browser/ui/zan/zan_compact_header_policy.h"
 #include "chrome/browser/ui/zan/zan_invar_mount.h"
 #include "chrome/browser/ui/zan/zan_switches.h"
 #include "chrome/browser/ui/zan/zan_win_layout_policy.h"
@@ -67,6 +68,7 @@ struct FlyoutRgnState {
   int bottom_radius_px = 0;
   bool is_rtl = false;
   bool coverage = false;
+  int clip_top_px = 0;
   bool operator==(const FlyoutRgnState&) const = default;
 };
 
@@ -81,14 +83,15 @@ void SyncChildFlyoutRegion(HWND child,
                            int top_radius_px,
                            int bottom_radius_px,
                            bool is_rtl,
-                           bool coverage) {
+                           bool coverage,
+                           int clip_top_px = 0) {
   const int mid_y = px_h / 2;
   const int tr = std::clamp(top_radius_px, 0, std::min(px_w / 2, mid_y));
   const int br = std::clamp(bottom_radius_px, 0, std::min(px_w / 2, px_h - mid_y));
   const uintptr_t key = reinterpret_cast<uintptr_t>(child);
   auto& regions = ChildFlyoutRegions();
 
-  if (tr <= 0 && br <= 0) {
+  if (tr <= 0 && br <= 0 && !clip_top_px) {
     if (regions.contains(key)) {
       if (SetWindowRgn(child, nullptr, TRUE) != 0) {
         regions.erase(key);
@@ -97,7 +100,7 @@ void SyncChildFlyoutRegion(HWND child,
     return;
   }
 
-  const FlyoutRgnState next{px_w, px_h, tr, br, is_rtl, coverage};
+  const FlyoutRgnState next{px_w, px_h, tr, br, is_rtl, coverage, clip_top_px};
   if (auto it = regions.find(key); it != regions.end() && it->second == next) {
     return;
   }
@@ -124,6 +127,20 @@ void SyncChildFlyoutRegion(HWND child,
     DeleteObject(top_half);
     return;
   }
+  // One HWND has one region. Intersect the original rounded card so its
+  // bottom corners survive and hiding the bar restores all four corners.
+  if (clip_top_px > 0) {
+    HRGN clip = CreateRectRgn(0, clip_top_px, px_w, px_h);
+    const bool ok =
+        clip && CombineRgn(top_half, top_half, clip, RGN_AND) != ERROR;
+    if (clip) {
+      DeleteObject(clip);
+    }
+    if (!ok) {
+      DeleteObject(top_half);
+      return;
+    }
+  }
   if (!SetWindowRgn(child, top_half, TRUE)) {
     DeleteObject(top_half);
     return;
@@ -137,7 +154,8 @@ void PositionChildHwnd(views::NativeViewHost* host,
                        int flyout_bottom_radius_dip,
                        bool flyout_active = false,
                        bool force_raise = false,
-                       bool coverage = false);
+                       bool coverage = false,
+                       int topbar_bottom_dip = 0);
 
 // LegacyRenderWidgetHostHWND::SetBounds (0004) and the native empty page
 // must insert below the same sidebar, before Windows can compose the move.
@@ -159,6 +177,7 @@ struct DesiredChildPlacement {
   bool force_raise = false;
   bool coverage = false;
   bool empty_page = false;
+  int clip_top_px = 0;
 };
 
 struct ChildHwndSyncState {
@@ -511,7 +530,8 @@ void PositionChildHwnd(views::NativeViewHost* host,
                        int flyout_bottom_radius_dip,
                        bool flyout_active,
                        bool force_raise,
-                       bool coverage) {
+                       bool coverage,
+                       int topbar_bottom_dip) {
   if (!host || !child || !IsWindow(child)) {
     return;
   }
@@ -576,6 +596,11 @@ void PositionChildHwnd(views::NativeViewHost* host,
       };
       desired.top_r_px = radius_px(flyout_top_radius_dip);
       desired.bottom_r_px = radius_px(flyout_bottom_radius_dip);
+      if (desired.empty_page && topbar_bottom_dip > 0) {
+        desired.clip_top_px = ComputeEmptyNtpTopClipPx(
+            dip_bounds.y(), topbar_bottom_dip,
+            display::win::GetScreenWin()->GetScaleFactorForHWND(parent), px.h);
+      }
     }
   }
 
@@ -646,7 +671,7 @@ void PositionChildHwnd(views::NativeViewHost* host,
     if (req.placement.visible) {
       SyncChildFlyoutRegion(child, req.placement.w, req.placement.h,
                             req.top_r_px, req.bottom_r_px, req.is_rtl,
-                            req.coverage);
+                            req.coverage, req.clip_top_px);
       it = states.find(key);
       if (it == states.end() || it->second.parent_key != parent_key ||
           !IsWindow(child) || GetParent(child) != parent) {
@@ -884,6 +909,16 @@ void SyncInvarNativeViewBoundsPlatform(views::NativeViewHost* host,
   PositionChildHwnd(host, static_cast<HWND>(native_view),
                     flyout_top_radius_dip, flyout_bottom_radius_dip,
                     flyout_active, /*force_raise=*/false, composited_corners);
+}
+
+void SyncEmptyNtpBoundsPlatform(views::NativeViewHost* host,
+                                void* native_view,
+                                int radius_dip,
+                                int topbar_bottom_dip) {
+  PositionChildHwnd(host, static_cast<HWND>(native_view), radius_dip,
+                    radius_dip, /*flyout_active=*/radius_dip > 0,
+                    /*force_raise=*/false, /*coverage=*/false,
+                    topbar_bottom_dip);
 }
 
 WinFlyoutPresentProbeState QueryWinFlyoutPresentStatePlatform(

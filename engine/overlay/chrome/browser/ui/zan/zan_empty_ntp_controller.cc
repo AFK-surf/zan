@@ -14,6 +14,8 @@
 #include "ui/views/view_utils.h"
 #include "ui/views/widget/widget.h"
 #if BUILDFLAG(IS_WIN)
+#include "base/functional/bind.h"
+#include "chrome/browser/ui/views/frame/browser_view.h"
 #include "chrome/browser/ui/zan/zan_vsync_pump.h"
 #endif
 
@@ -127,6 +129,27 @@ bool ZanEmptyNtpController::UnbindHost(bool host_is_deleting) {
   return true;
 }
 
+#if BUILDFLAG(IS_WIN)
+void ZanEmptyNtpController::ObserveTopbar() {
+  auto* view = BrowserView::GetBrowserViewForNativeWindow(
+      host_->GetWidget()->GetNativeWindow());
+  if (view && view->browser()) {
+    const uint64_t token = RegisterCompactTopbarObserver(
+        view->browser(), &topbar_bottom_,
+        base::BindRepeating(
+            [](base::WeakPtr<ZanEmptyNtpController> self, int bottom) {
+              if (self) {
+                self->topbar_bottom_ = bottom;
+                self->SyncBounds();
+              }
+            },
+            weak_factory_.GetWeakPtr()));
+    topbar_observation_ = base::ScopedClosureRunner(
+        base::BindOnce(&UnregisterCompactTopbarObserver, token));
+  }
+}
+#endif
+
 void ZanEmptyNtpController::SyncMount() {
   if (!host_ || !host_->GetVisible() || !host_->GetWidget()) {
     Unmount();
@@ -170,6 +193,7 @@ void ZanEmptyNtpController::SyncMount() {
     SetEmptyNtpMountedForView(multi_contents_view_, true);
   }
 #if BUILDFLAG(IS_WIN)
+  ObserveTopbar();
   // Either the snapshot or the first non-empty layout can arrive last.
   pending_initial_focus_ = host_->GetWidget()->IsActive();
   ZanWinVsyncPump::Get()->RegisterSurface(reinterpret_cast<uint64_t>(this),
@@ -194,6 +218,8 @@ void ZanEmptyNtpController::SyncMount() {
 bool ZanEmptyNtpController::Unmount(bool host_is_deleting) {
   weak_factory_.InvalidateWeakPtrs();
 #if BUILDFLAG(IS_WIN)
+  topbar_observation_.RunAndReset();
+  topbar_bottom_ = 0;
   pending_initial_focus_ = false;
   preparing_reveal_ = false;
   const bool notify_shell = surface_id_ > 0 && !host_is_deleting;
@@ -272,10 +298,8 @@ void ZanEmptyNtpController::SyncBounds() {
     return;
   }
   preparing_reveal_ = false;
-#endif
-  SyncInvarNativeViewBoundsPlatform(host_.get(), native, radius, radius,
-                                    radius > 0);
-#if BUILDFLAG(IS_WIN)
+  SyncEmptyNtpBoundsPlatform(host_.get(), native, radius,
+                             fullscreen ? 0 : topbar_bottom_);
   if (!mount || !pending_initial_focus_) {
     return;
   }
@@ -288,6 +312,9 @@ void ZanEmptyNtpController::SyncBounds() {
   if (host_->GetWidget() && host_->GetWidget()->IsActive()) {
     FocusInvarNativeViewPlatform(host_.get(), native);
   }
+#else
+  SyncInvarNativeViewBoundsPlatform(host_.get(), native, radius, radius,
+                                    radius > 0);
 #endif
 }
 

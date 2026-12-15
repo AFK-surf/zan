@@ -41,6 +41,7 @@
     "chrome/browser/ui/views/frame/browser_caption_button_container_win.cc",
     "chrome/browser/ui/views/frame/browser_frame_view_win.h",
     "chrome/browser/ui/views/frame/browser_frame_view_win.cc",
+    "chrome/browser/ui/views/frame/windows_caption_button.cc",
     "chrome/browser/webauthn/chrome_web_authentication_delegate.cc",
     "components/os_crypt/common/keychain_password_mac.mm",
     "chrome/app/chrome_exe_main_mac.c",

@@ -105,6 +105,20 @@ std::map<const BrowserWindowInterface*, FrameThemeSpec>& FrameThemeMap() {
   return *map;
 }
 
+// Each browser has one empty page. Copy the callback before invoking it:
+// updating a child HWND can synchronously detach the page or close the browser.
+struct CompactTopbarState {
+  int bottom = 0;
+  uint64_t token = 0;
+  base::RepeatingCallback<void(int)> on_change;
+};
+
+auto& CompactTopbars() {
+  static base::NoDestructor<
+      std::map<const BrowserWindowInterface*, CompactTopbarState>> states;
+  return *states;
+}
+
 using FrameColorCallbackEntry = std::pair<uint64_t, base::RepeatingClosure>;
 std::map<const BrowserWindowInterface*, std::vector<FrameColorCallbackEntry>>&
 FrameColorCallbacks() {
@@ -288,6 +302,7 @@ void ClearTopToolbarStateForBrowser(const BrowserWindowInterface* browser) {
   FrameColorMap().erase(browser);
   FrameThemeMap().erase(browser);
   FrameColorCallbacks().erase(browser);
+  CompactTopbars().erase(browser);
 }
 
 uint64_t RegisterShortcutHandler(const BrowserWindowInterface* browser,
@@ -477,6 +492,48 @@ bool PromoteMemberShellForBrowser(const BrowserWindowInterface* browser) {
   }
   std::move(promoter).Run();
   return true;
+}
+
+void SetCompactTopbarBottom(const BrowserWindowInterface* browser, int bottom) {
+  auto& states = CompactTopbars();
+  if (!browser || (!bottom && !states.contains(browser))) {
+    return;
+  }
+  auto& state = states[browser];
+  if (state.bottom == bottom) {
+    return;
+  }
+  state.bottom = bottom;
+  auto notify = state.on_change;
+  if (notify) {
+    notify.Run(bottom);
+  }
+}
+
+uint64_t RegisterCompactTopbarObserver(
+    const BrowserWindowInterface* browser,
+    int* current_bottom,
+    base::RepeatingCallback<void(int)> callback) {
+  if (!browser) {
+    return 0;
+  }
+  static uint64_t next_token = 0;
+  auto& state = CompactTopbars()[browser];
+  if (current_bottom) {
+    *current_bottom = state.bottom;
+  }
+  state.on_change = std::move(callback);
+  state.token = ++next_token;
+  return state.token;
+}
+
+void UnregisterCompactTopbarObserver(uint64_t token) {
+  for (auto& entry : CompactTopbars()) {
+    if (entry.second.token == token) {
+      entry.second.on_change = {};
+      return;
+    }
+  }
 }
 
 void NotifyFrameColorChanged(const BrowserWindowInterface* browser) {

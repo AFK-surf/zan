@@ -78,6 +78,20 @@ static void check(bool cond, const char* msg) {
 
 int main() {
   using namespace zan;
+  check(ComputeEmptyNtpTopClipPx(8, 0, 1, 600) == 0, "hidden or fullscreen");
+  check(ComputeEmptyNtpTopClipPx(-8, 0, 1, 600) == 0, "hidden with negative origin");
+  check(ComputeEmptyNtpTopClipPx(32, 32, 1, 600) == 0, "touching edges");
+  check(ComputeEmptyNtpTopClipPx(40, 32, 1, 600) == 0, "no overlap");
+  check(ComputeEmptyNtpTopClipPx(8, 32, 1, 600) == 24, "100%");
+  check(ComputeEmptyNtpTopClipPx(8, 32, 1.25f, 600) == 30, "125%");
+  check(ComputeEmptyNtpTopClipPx(8, 32, 1.5f, 600) == 36, "150%");
+  check(ComputeEmptyNtpTopClipPx(8, 32, 2, 600) == 48, "200%");
+  check(ComputeEmptyNtpTopClipPx(8, 40, 1.5f, 600) == 48, "maximized offset");
+  check(ComputeEmptyNtpTopClipPx(9, 33, 1.25f, 600) == 31, "enclosing edges");
+  check(ComputeEmptyNtpTopClipPx(8, 32, 2, 10) == 10, "tiny window");
+  check(ComputeEmptyNtpTopClipPx(8, 32, 1, 0) == 0, "empty height");
+  check(ComputeEmptyNtpTopClipPx(8, 32, 1, -1) == 0, "negative height");
+  check(ComputeEmptyNtpTopClipPx(8, 32, 0, 600) == 0, "invalid scale");
   const CompactHeaderRect bar{240, 0, 1040, 38};
   const CompactHeaderRect cap_btns{1142, 0, 138, 38};
 
@@ -261,7 +275,10 @@ static HWND g_win32_self_hwnd = reinterpret_cast<HWND>(0x1000);
 
 static bool GetCursorPos(POINT* p) {{ *p = g_win32_cursor; return true; }}
 static HWND WindowFromPoint(POINT) {{ return g_win32_over_hwnd; }}
-static HWND GetAncestor(HWND h, int) {{ return h; }}
+static HWND g_ntp_child = reinterpret_cast<HWND>(0x2000);
+static HWND GetAncestor(HWND h, int flag) {{
+  return h == g_ntp_child && flag == GA_ROOT ? g_win32_self_hwnd : h;
+}}
 
 namespace zan {{
 inline bool g_shell_enabled = true;
@@ -308,7 +325,8 @@ struct OneShotTimer {{
   std::function<void()> cb;
   bool IsRunning() const {{ return running; }}
   void Stop() {{ running = false; cb = nullptr; }}
-  void Start(int, TimeDelta, std::function<void()> f) {{ running = true; cb = std::move(f); }}
+  int delay = 0;
+  void Start(int, TimeDelta t, std::function<void()> f) {{ delay = t.ms; running = true; cb = std::move(f); }}
   void Fire() {{
     if (!running) return;
     running = false;
@@ -381,7 +399,7 @@ static zan::CompactHeaderRect ToCompactRect(const gfx::Rect& r) {{
 }}
 
 namespace ui {{
-enum class EventType {{ kMouseMoved, kMousePressed, kTouchPressed, kTouchMoved, kKeyPressed }};
+enum class EventType {{ kMouseExited, kMouseMoved, kMousePressed, kTouchPressed, kTouchMoved, kKeyPressed }};
 enum {{ VKEY_Y = 89, VKEY_ESCAPE = 27 }};
 struct EventTarget {{ virtual ~EventTarget() = default; }};
 struct KeyEvent;
@@ -573,9 +591,7 @@ std::unique_ptr<WindowTargeter> Window::SetEventTargeter(std::unique_ptr<WindowT
 }}
 }}  // namespace aura
 
-constexpr base::TimeDelta kZanCompactHideDelay = base::Milliseconds(220);
-constexpr int kZanCompactRevealTriggerHeight = 4;
-constexpr int kZanCompactHideHysteresis = 8;
+{js[js.index("constexpr int kZanCompactRevealTriggerHeight"):js.index(";", js.index("constexpr base::TimeDelta kZanCompactHideDelay"))+1]}
 
 struct BrowserFrameViewWin : public views::View {{
   int id = 0;
@@ -838,7 +854,13 @@ int main() {{
     ui::LocatedEvent exact_bottom(ui::EventType::kMouseMoved, {{1210, frame.bar_bounds.bottom()}});
     mon.OnEvent(exact_bottom);
 
-    // Step 2: Pointer crosses bottom hysteresis inside browser window (y=42) -> arms 220ms hide_timer_
+    check(mon.hide_timer_.IsRunning() && mon.hide_timer_.delay == 140,
+          "Start the 140ms timer at the visual edge");
+    display::Screen::Get()->cursor = {{1210, 40}};
+    mon.hide_timer_.Fire();
+    check(frame.zan_compact_revealed_, "Hysteresis protects the first eight DIP");
+
+    // Step 2: Pointer crosses bottom hysteresis inside browser window (y=42) -> arms 140ms hide_timer_
     ui::LocatedEvent move_below(ui::EventType::kMouseMoved, {{1210, 42}});
     mon.OnEvent(move_below);
     check(frame.zan_compact_revealed_, "Header still revealed immediately after y=42");
@@ -886,16 +908,36 @@ int main() {{
     check(frame.zan_compact_revealed_ && frame.hide_calls == 0,
           "Header stays revealed in Snap zone");
 
-    // 3c. Cursor moves UPWARD above window (y=-30, external desktop) -> watchdog hides after 220ms!
+    // No Aura moves inside the NTP child. The live cursor lies in the Snap
+    // rectangle but has our own root, even after hovering Maximize.
+    g_win32_over_hwnd = g_ntp_child;
+    mon.OnEvent(ui::LocatedEvent(ui::EventType::kMouseExited, {1210, 60}));
+    check(mon.hide_timer_.IsRunning() && mon.hide_timer_.delay == 140,
+          "Native child exit arms the shared deadline");
+    mon.hide_timer_.Fire();
+    check(!frame.zan_compact_revealed_, "NTP child is not a Snap flyout");
+    for (int y : {0, 5}) {
+      frame.zan_compact_revealed_ = false;
+      mon.OnEvent(ui::LocatedEvent(ui::EventType::kMouseMoved, {600, y}));
+      display::Screen::Get()->cursor = {600, y};
+      check(frame.zan_compact_revealed_ && mon.EvaluateLiveCursorShouldKeepOpen(),
+            "Return to the exposed top edge reveals and keeps the bar");
+    }
+    frame.hide_calls = 0;
+    g_win32_over_hwnd = reinterpret_cast<HWND>(0x9999);
+
+    // 3c. Cursor moves UPWARD above window (y=-30, external desktop) -> watchdog hides after 140ms!
     g_win32_cursor = {1210, -30};
     display::Screen::Get()->cursor = {1210, -30};
     base::g_now_ms = 200;
     mon.CheckCompactExit();
-    check(frame.zan_compact_revealed_, "First outside tick starts 220ms grace window");
-    base::g_now_ms = 420;
-    mon.CheckCompactExit();
+    check(frame.zan_compact_revealed_, "First outside tick starts 140ms grace window");
+    check(mon.hide_timer_.IsRunning() && mon.hide_timer_.delay == 140,
+          "Watchdog starts the same deadline when there was no exit event");
+    base::g_now_ms = 340;
+    mon.hide_timer_.Fire();
     check(!frame.zan_compact_revealed_ && frame.hide_calls == 1,
-          "Upward exit above window hides compact header after 220ms");
+          "Upward exit above window hides compact header after 140ms");
 
     // 3d (Astra R1 P2-2): Keyboard Alt+Shift+Y and top-edge Touch reveal MUST NOT
     // be auto-dismissed at 400ms by a stationary mouse cursor sitting on the page!
@@ -915,6 +957,12 @@ int main() {{
       check(fnm.zan_compact_revealed_, "Keyboard/Touch reveals compact header");
       mnm.StartExitPoll();
       check(!mnm.exit_poll_timer_.IsRunning(), "Keyboard/Touch reveal does not arm mouse exit poll");
+      mnm.OnEvent(ui::LocatedEvent(ui::EventType::kMouseExited, {600, 400}));
+      check(mnm.reveal_source_ == (touch ? zan::CompactRevealSource::kTouch
+                                        : zan::CompactRevealSource::kKeyboard),
+            "Mouse exit preserves the non-hover reveal source");
+      check(!mnm.hide_timer_.IsRunning() && !mnm.exit_poll_timer_.IsRunning(),
+            "Mouse exit cannot arm a keyboard or touch dismissal");
       display::Screen::Get()->cursor = {600, 400};
       g_win32_cursor = {600, 400};
       g_win32_over_hwnd = g_win32_self_hwnd;
@@ -978,7 +1026,15 @@ def verify_v9_patch_contracts() -> None:
     # sets its own bounds, so GetZanCompactTopbarBounds() stays the only source of the
     # hit-test, hover and slide rect.
     assert "card_cutout_.AttachToBar(this);" in cls_body, "Topbar must own the card cutout tiles"
-    assert "card_cutout_.Sync(bg_color);" in cls_body, "Topbar must sync the cutout with its colour"
+    assert "card_cutout_.Sync(bg_color_, theme_);" in cls_body
+    assert "zan::GetViewWindowCoordinates(this, &origin, &win_size);" in cls_body
+    assert "zan::PaintZanFrameTheme(canvas, *theme_, origin, win_size, GetLocalBounds());" in cls_body
+    reveal = cpp_method(src, "void BrowserFrameViewWin::SetZanCompactTopbarRevealed(")
+    hide = cpp_method(src, "void BrowserFrameViewWin::HideCompactTopbarAfterAnimation(")
+    assert "SetCompactTopbarBottom(GetBrowserView()->browser(), bar_bounds.bottom())" in reveal
+    assert "SetCompactTopbarBottom(GetBrowserView()->browser(), 0)" not in reveal
+    assert hide.index("zan_compact_topbar_->SetVisible(false)") < hide.index("SetCompactTopbarBottom(")
+    assert "keep_visible ? zan_compact_topbar_->bounds().bottom() : 0" in src
     assert "SetBounds" not in cls_body, "Topbar must not grow its own bounds for the cutout"
     assert "compact_header->GetLocalBounds().Contains(pt_in_header)" in src, "Descent guard must test the bar's own bounds"
     assert "static_assert(zan::kZanCompactTopbarHeight % zan::kZanInsetPieceGrid == 0);" in src, "Bar height must sit on the tile pixel grid"
@@ -1127,6 +1183,124 @@ int main() {
     assert "COMPACT_HEADER_CAPTION_FILL_PASS" in out
 
 
+def run_caption_contrast_probe(compiler: str, tmp_path: pathlib.Path) -> None:
+    src = patch_source(FRAME_WIN_CC)
+    method = cpp_method(src, "std::optional<SkColor> BrowserFrameViewWin::GetZanCompactCaptionBackground(")
+    coordinates = cpp_method((ZAN_DIR / "zan_frame_theme_view.cc").read_text(encoding="utf-8"),
+                             "void GetViewWindowCoordinates(")
+    button = patch_source("chrome/browser/ui/views/frame/windows_caption_button.cc")
+    assert "frame_view_->GetZanCompactCaptionBackground(this)" in button
+    assert "return color_utils::GetColorWithMaxContrast(*bg);" in button
+    probe = r"""
+#include <cassert>
+#include <optional>
+#include "zan_frame_theme_policy.h"
+using SkColor = uint32_t;
+namespace gfx {
+struct Point {
+  int px = 0, py = 0;
+  void Offset(int dx, int dy) { px += dx; py += dy; }
+  int x() const { return px; }
+  int y() const { return py; }
+};
+struct Size {
+  int w = 0, h = 0;
+  bool IsEmpty() const { return w <= 0 || h <= 0; }
+  int width() const { return w; }
+  int height() const { return h; }
+};
+}
+namespace views {
+struct View;
+struct Widget {
+  const View* root = nullptr;
+  const View* GetRootView() const { return root; }
+};
+struct View {
+  const Widget* widget;
+  const View* owner;
+  int left, top, w, h, slide_y;
+  bool rtl;
+  const Widget* GetWidget() const { return widget; }
+  const View* parent() const { return owner; }
+  int GetMirroredX() const { return rtl ? owner->w - left - w : left; }
+  int y() const { return top; }
+  int width() const { return w; }
+  int height() const { return h; }
+  gfx::Size size() const { return {w, h}; }
+  // Model M160's visual conversion including the current layer translations.
+  static void ConvertPointToTarget(const View* v, const View* root, gfx::Point* pt) {
+    for (; v && v != root; v = v->parent())
+      pt->Offset(v->GetMirroredX(), v->y() + v->slide_y);
+  }
+};
+}
+namespace zan {
+std::optional<FrameThemeSpec> theme;
+auto GetFrameThemeForBrowser(int) { return theme; }
+""" + coordinates + r"""
+}
+struct BrowserFrameViewWin {
+  bool compact = true;
+  bool IsZanCompactTopbarMode() const { return compact; }
+  const BrowserFrameViewWin* GetBrowserView() const { return this; }
+  int browser() const { return 1; }
+  std::optional<SkColor> GetZanCompactCaptionBackground(const views::View*) const;
+};
+""" + method + r"""
+int main() {
+  BrowserFrameViewWin frame;
+  views::Widget widget;
+  views::View root{&widget, nullptr, 100, 100, 1000, 800, 0, false};
+  widget.root = &root;
+  views::View bar{&widget, &root, 200, 8, 800, 32, -60, false};
+  views::View button{&widget, &bar, 20, 0, 40, 32, -4, true};
+  gfx::Point origin, visual;
+  gfx::Size size;
+  views::View::ConvertPointToTarget(&button, &root, &visual);
+  assert(visual.x() == 940 && visual.y() == -56);
+  for (int offset : {-60, -28, 0}) {
+    bar.slide_y = offset;
+    zan::GetViewWindowCoordinates(&button, &origin, &size);
+    assert(origin.x() == 940 && origin.y() == 8);
+    assert(size.width() == 1000 && size.height() == 800);
+  }
+  views::View detached{nullptr, nullptr, 20, 8, 40, 32, -60, false};
+  zan::GetViewWindowCoordinates(&detached, &origin, &size);
+  assert(origin.x() == 0 && origin.y() == 0 && size.width() == 40);
+  zan::GetViewWindowCoordinates(nullptr, &origin, &size);
+  assert(origin.x() == 0 && origin.y() == 0 && size.IsEmpty());
+  auto sample = [&] { return frame.GetZanCompactCaptionBackground(&button); };
+  assert(!sample());
+  zan::theme = zan::MakeSolidFrameTheme(0xff0d0f13u);
+  assert(sample() == 0xff0d0f13u);
+  // A light OS toolbar would supply a dark glyph. Compare white and dark
+  // endpoints on the actual Space sample passed to Chromium's contrast API.
+  auto white_contrast = [](SkColor bg) {
+    const auto linear = [](int c) { return zan::detail::SrgbToLinear(c / 255.0); };
+    double y = 0.2126 * linear(zan::ArgbR(bg)) + 0.7152 * linear(zan::ArgbG(bg)) +
+               0.0722 * linear(zan::ArgbB(bg));
+    return 1.05 / (y + 0.05);
+  };
+  assert(white_contrast(*sample()) > 18);
+  zan::theme->paper = true;
+  zan::theme->dark = true;
+  assert(white_contrast(*sample()) > 12);
+  zan::theme->dark = false;
+  assert(white_contrast(*sample()) < 2);
+  zan::theme = zan::MakeSolidFrameTheme(0xffffffffu);
+  zan::theme->stop_count = 2;
+  zan::theme->stops[1] = 0xff000000u;
+  assert(white_contrast(*sample()) > 18);  // right end, not solid_argb
+  frame.compact = false;
+  assert(!sample());
+}
+"""
+    _compile_and_run(probe, "caption_contrast", tmp_dir=tmp_path,
+                     include_dirs=[ZAN_DIR], cxx=compiler)
+    print("COMPACT_CAPTION_CONTRAST_PASS")
+
+
 def main() -> None:
     compiler = cxx_compiler()
     with tempfile.TemporaryDirectory(prefix="zan_compact_hdr_") as td:
@@ -1134,6 +1308,7 @@ def main() -> None:
         run_policy_probe(compiler, td_path)
         run_extracted_descent_and_snap_probes(compiler, td_path)
         run_caption_fill_probe(compiler, td_path)
+        run_caption_contrast_probe(compiler, td_path)
     verify_v9_patch_contracts()
     print("COMPACT_HEADER_POLICY_TEST_PASS")
 

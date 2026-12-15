@@ -621,6 +621,8 @@ static std::vector<MockRgn*> g_rgns;
 static int g_next_id = 1;
 static int g_set_rgn_calls = 0;
 static int g_fail_next_unclip = 0;
+static bool g_fail_next_set = false;
+static bool g_fail_intersection = false;
 static HRGN g_window_rgn = nullptr;
 static std::vector<std::pair<int, int>> g_round_radii;
 static std::vector<MockRgn> g_rects;
@@ -642,12 +644,23 @@ BOOL DeleteObject(HRGN g) {
   g->deleted = true;
   return TRUE;
 }
-int CombineRgn(HRGN dst, HRGN s1, HRGN s2, int /*mode*/) {
+int CombineRgn(HRGN dst, HRGN s1, HRGN s2, int mode) {
   assert(dst && s1 && s2 && !dst->deleted && !s1->deleted && !s2->deleted);
+  if (mode == RGN_AND) {
+    if (g_fail_intersection && s2->t == 24) return ERROR;
+    dst->t = std::max(s1->t, s2->t);
+    dst->b = std::min(s1->b, s2->b);
+  } else {
+    dst->b = std::max(s1->b, s2->b);
+  }
   return 1;
 }
 int SetWindowRgn(HWND /*child*/, HRGN rgn, BOOL /*redraw*/) {
   ++g_set_rgn_calls;
+  if (rgn && g_fail_next_set) {
+    g_fail_next_set = false;
+    return 0;
+  }
   if (rgn == nullptr && g_fail_next_unclip > 0) {
     --g_fail_next_unclip;
     return 0;
@@ -733,6 +746,34 @@ int main() {
   assert(g_set_rgn_calls == calls_before + 3);
   SyncChildFlyoutRegion(child, 360, 1000, 0, 0, /*is_rtl=*/false, /*coverage=*/true);
   assert(g_set_rgn_calls == calls_before + 4 && g_window_rgn == nullptr);
+
+  // Intersect the rounded empty page, including failure/retry and resize.
+  const int before = g_set_rgn_calls;
+  auto page = [&](int w, int h, int clip, int radius = 12) {
+    SyncChildFlyoutRegion(child, w, h, radius, radius, false, false, clip);
+  };
+  page(900, 600, 0);
+  g_fail_intersection = true;
+  page(900, 600, 24);
+  g_fail_intersection = false;
+  assert(g_set_rgn_calls == before + 1 && g_window_rgn->t == 0);
+  g_fail_next_set = true;
+  page(900, 600, 24);
+  assert(g_set_rgn_calls == before + 2 && g_window_rgn->t == 0);
+  page(900, 600, 24);
+  page(900, 600, 24);
+  assert(g_set_rgn_calls == before + 3 && g_window_rgn->t == 24);
+  page(920, 600, 24);
+  page(920, 610, 24);
+  assert(g_set_rgn_calls == before + 5 && g_window_rgn->b == 610);
+  assert(g_rects.back().r == 920 && g_round_radii.back().first == 12);
+  page(920, 610, 0);
+  assert(g_set_rgn_calls == before + 6 && g_window_rgn->t == 0);
+  assert(g_window_rgn->kind == 2 && g_window_rgn->b == 610);
+  page(920, 610, 24, 0);
+  page(920, 610, 0, 0);
+  page(920, 610, 0, 0);
+  assert(g_set_rgn_calls == before + 8 && !g_window_rgn);
 
   // Every allocated HRGN must be cleanly deleted (zero GDI leaks).
   for (MockRgn* g : g_rgns) {
@@ -1298,6 +1339,7 @@ def run_child_hwnd_serializer_probe(td: pathlib.Path) -> None:
 #include "chrome/browser/ui/zan/zan_invar_abi.h"
 #include "chrome/browser/ui/zan/zan_popup.h"
 using UINT32 = uint32_t;
+#include "chrome/browser/ui/zan/zan_compact_header_policy.h"
 #include "chrome/browser/ui/zan/zan_win_layout_policy.h"
 
 namespace base {
@@ -1469,6 +1511,7 @@ UINT mock_dpi = 96;
 UINT GetDpiForWindow(HWND) { return mock_dpi; }
 namespace display::win {
 struct ScreenWin {
+  float GetScaleFactorForHWND(HWND h) { return GetDpiForWindow(h) / 96.0f; }
   gfx::Rect DIPToClientRect(HWND, const gfx::Rect& rect) {
     const double scale = mock_dpi / 96.0;
     const int x = std::floor(rect.x() * scale);
@@ -3228,6 +3271,7 @@ def run_flyout_present_now_probe(td: pathlib.Path) -> None:
 #include "chrome/browser/ui/zan/zan_invar_abi.h"
 #include "chrome/browser/ui/zan/zan_popup.h"
 using UINT32 = uint32_t;
+#include "chrome/browser/ui/zan/zan_compact_header_policy.h"
 #include "chrome/browser/ui/zan/zan_win_layout_policy.h"
 
 namespace base {
@@ -3386,6 +3430,7 @@ BOOL UnhookWinEvent(HWINEVENTHOOK) { return TRUE; }
 UINT GetDpiForWindow(HWND) { return 96; }
 namespace display::win {
 struct ScreenWin {
+  float GetScaleFactorForHWND(HWND h) { return GetDpiForWindow(h) / 96.0f; }
   gfx::Rect DIPToClientRect(HWND, const gfx::Rect& rect) { return rect; }
 };
 ScreenWin* GetScreenWin() { static ScreenWin s; return &s; }
@@ -3614,6 +3659,9 @@ void FocusInvarNativeViewPlatform(views::NativeViewHost* host, void* view) {
   g_events.push_back("focus");
 }
 struct ZanEmptyNtpController {
+  int topbar_bottom_ = 0;
+  struct Observation { void RunAndReset() {} } topbar_observation_;
+  void ObserveTopbar() { topbar_bottom_ = 32; }
   std::unique_ptr<views::NativeViewHost> host_;
   uintptr_t native_view_ = 0;
   int surface_id_ = -1;
@@ -3995,11 +4043,18 @@ int main() {
   g_events.clear();
   ntp->SyncBounds();
   assert(g_events.empty());
+  const auto page_key = reinterpret_cast<uintptr_t>(page);
+  assert(ChildFlyoutRegions().at(page_key).clip_top_px == 24);
+  ntp->topbar_bottom_ = 0;
+  ntp->SyncBounds();
+  assert(ChildFlyoutRegions().at(page_key).clip_top_px == 0);
+  assert(g_wins[page].has_rgn && g_wins[page].y == 8 && g_wins[page].h == 600);
   ntp->host_->drawn = false;
   ntp->SyncMount();  // Unmount must synchronously notify the shell after clearing IDs.
   assert(!g_wins[page].visible && (mounts == std::vector<bool>{true, false}));
   ntp->Unmount();
   assert(mounts.size() == 2);
+  assert(!g_wins[page].has_rgn && !ChildFlyoutRegions().contains(page_key));
 
   ntp->host_->drawn = true;
   shell.sidebar.snapshot = nullptr;  // bounds now, snapshot later
