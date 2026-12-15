@@ -607,7 +607,7 @@ pub fn zan_store_to_shell_model(
     dock: fn() {
       let d = shell_ui::DockState::default()
       let sw = store.sidebar_width.get()
-      shell_ui::DockState::{ ..d, sidebar_open: sw > 0, sidebar_width: sw.to_double() }
+      shell_ui::DockState::{ ..d, sidebar_open: store.sidebar_pinned.get(), sidebar_width: sw.to_double() }
     },
     page: fn() {
       let base = shell_ui::PageLayoutState::default()
@@ -1768,7 +1768,7 @@ fn zan_foot_btn(
   kind : String,
   dark_by~ : () -> Bool,
   side~ : Double = 32.0,
-  radius~ : Double = 8.0,
+  radius~ : Double = 12.0,
   icon_size~ : Double = 18.0,
   below~ : Bool = false,
   opener~ : Option[signals::Ref[Option[(view::NodeId, Bool)]]] = None,
@@ -1901,13 +1901,9 @@ fn zan_site_data_url(url : String) -> String {
 pub fn build_sidebar_view(root : view::View, store : SidebarStore) -> Unit {
   // Escape returns to the live trigger, with the focus visibility of its opening input.
   let menu_opener : signals::Ref[Option[(view::NodeId, Bool)]] = ui::ref_new(None)
-  // A transparent Windows flyout card rounds its own corners, antialiased over the page; drawn opaque (no
-  // DirectComposition) it stays square inside the host's window region.
-  // (a private window's floating sidebar keeps a rim: where the host does not compose it (macOS) it rounds the
-  // sidebar's own layer by its flyout card's radius and tells this nothing, so the rim takes those corners itself)
-  let private_float = fn() { store.is_off_the_record.get() && !store.sidebar_pinned.get() }
+  // Only a composed Windows surface clips its children to host-supplied radii.
   let card_radii = fn() -> (Double, Double) {
-    if store.composed.get() { store.flyout_radii.get() } else if private_float() { (ZAN_FLYOUT_CARD_R, ZAN_FLYOUT_CARD_R) } else { (0.0, 0.0) }
+    if store.composed.get() { store.flyout_radii.get() } else { (0.0, 0.0) }
   }
   root.corners(fn() {
     let (top, bottom) = card_radii()
@@ -1916,11 +1912,6 @@ pub fn build_sidebar_view(root : view::View, store : SidebarStore) -> Unit {
     let (top, bottom) = card_radii()
     top > 0.0 || bottom > 0.0
   })
-  // (Arc's Incognito 1pt #56575A, clear of any page under it; a composed sidebar once its host gives it corners)
-  root.edge(fn() {
-    let (top, bottom) = card_radii()
-    if private_float() && (top > 0.0 || bottom > 0.0) { (1.0, 0x56575AFFL) } else { (0.0, 0L) }
-  }) |> ignore
   let model = zan_store_to_shell_model(
     store,
     fn() { false },
@@ -2157,6 +2148,10 @@ pub fn build_sidebar_view(root : view::View, store : SidebarStore) -> Unit {
     }),
     // (a private window has no Spaces or folders to make: its `+` opens a New Tab, as Arc's Incognito)
     bar_trailing_slot=Some(fn(right : view::View) -> Unit {
+      // Mirror the leading button's 6pt clearance without moving the Space dots.
+      let _ = right.margin(fn() {
+        if store.sidebar_pinned.get() { (0.0, 0.0, 0.0, 0.0) } else { (2.0, 0.0, -2.0, 0.0) }
+      })
       right.show(fn() { !store.is_off_the_record.get() }, at_once=true, fn(slot : view::View) -> Unit {
         zan_foot_btn(slot, store, "Create New", shell_ui::ICON_PLUS, "create", dark_by=spaced.dark, opener=Some(menu_opener))
       })
@@ -2205,6 +2200,25 @@ pub fn build_sidebar_view(root : view::View, store : SidebarStore) -> Unit {
     }
   }
   build_sidebar_context_menu(root, store, menu_opener, dismiss_context_menu, library_opener)
+  // Draw above the rows without changing their clipping or hit targets. On
+  // macOS the host rounds its own layer and sends no radii to the sidebar.
+  let rim_radii = fn() -> (Double, Double) {
+    if store.sidebar_pinned.get() { (0.0, 0.0) }
+    else if store.composed.get() { store.flyout_radii.get() }
+    else { (ZAN_FLYOUT_CARD_R, ZAN_FLYOUT_CARD_R) }
+  }
+  let _ = root.box(fn(rim : view::View) -> Unit {
+    let _ = rim.over(true).points(false).corners(fn() {
+      let (top, bottom) = rim_radii()
+      if top > 0.0 || bottom > 0.0 { Some((top, top, bottom, bottom)) } else { None }
+    }).edge(fn() {
+      let (top, bottom) = rim_radii()
+      if top <= 0.0 && bottom <= 0.0 { (0.0, 0L) }
+      else if store.is_off_the_record.get() { (1.0, 0x56575AFFL) }
+      else if (spaced.dark)() { (1.0, 0xFFFFFF4DL) }
+      else { (1.0, 0xFFFFFF73L) }
+    })
+  })
   // A batch menu is for the selection it was opened on: when that changes (a click, a tab gone), it closes.
   root.reacts(fn() { store.tab_selection.ids().join(",") }, fn(now : String) -> Unit {
     if store.context_menu_kind.untracked() == "tabs" && batch_target_ids(store.context_menu_target_id.untracked()) != now {
