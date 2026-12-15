@@ -59,6 +59,9 @@ pub struct ShellHostHooks {
   pub on_tab_hover : Option[(String, Double, Bool) -> Unit]
   pub on_folder_context : Option[(String, view::View, view::Menu, Bool) -> Unit]
   pub on_space_header_click : Option[() -> Unit]
+  ///| A secondary press on the tab list's empty end, under its last row (never on a row or a button: each row's menu
+  ///| is its own, or none): the host's menu for the Space there, from the list and where it was pressed.
+  pub on_list_blank_menu : Option[(view::View, view::Menu) -> Unit]
   pub on_tab_count_click : Option[() -> Unit]
   pub hide_demo_export_pdf : Bool
   pub peek_can_back : Option[() -> Bool]
@@ -126,6 +129,7 @@ pub fn ShellHostHooks::empty() -> ShellHostHooks {
     on_tab_hover: None,
     on_folder_context: None,
     on_space_header_click: None,
+    on_list_blank_menu: None,
     on_tab_count_click: None,
     hide_demo_export_pdf: false,
     peek_can_back: None,
@@ -3841,6 +3845,12 @@ fn build_sidebar_contents(
     .lays_out_alone()
     .margin(view::Live::Is((SP_0 - edge, SP_0, SP_0 - SP_2, SP_0)))
     .says(view::Live::Is(Some(view::said(view::Role::Group, label="Tabs"))))
+    if hooks is Some(h) && h.on_list_blank_menu is Some(open) {
+      // (none over a tab in hand or still landing)
+      scroll_host.on_menu(fn(m : view::Menu) -> Unit {
+        if dr.id.untracked() == "" && dr.landing.untracked() == "" { open(scroll_host, m) }
+      }) |> ignore
+    }
     list_vp.v = Some(scroll_host)
     dr.list_vp.v = Some(scroll_host)
     tab_list_views.v.push(scroll_host)
@@ -4035,8 +4045,11 @@ fn build_sidebar_contents(
     let same_folder_item = fn(a : ShellFolderItem, b : ShellFolderItem) -> Bool {
       a.id == b.id && a.name == b.name && a.collapsed == b.collapsed
     }
+    let blank_menu = match hooks { Some(h) => h.on_list_blank_menu, None => None }
     let make_sidebar_row = fn(row_host : view::View, key_by : () -> String) -> Unit {
       let _ = row_host.padding(view::Live::Is((SP_0, SP_0, SP_2, SP_0)))
+      // (a row's menu is its own, or none: only the list's empty end opens the host's)
+      if blank_menu is Some(_) { row_host.on_menu(fn(_m : view::Menu) -> Unit { () }) |> ignore }
       let shape = sidebar_row_shape(signals::untracked(key_by))
       if shape == 0 || shape == 1 || shape == 2 {
         let prefix_len = if shape == 0 { 2 } else { 3 }

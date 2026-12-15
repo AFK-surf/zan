@@ -1097,6 +1097,14 @@ fn zan_submit_new_folder(store : SidebarStore, raw : String) -> Unit {
   }
 }
 
+///| The inline New Folder field at the top of the tabs, its keys given to it; the Library and the other creators shut.
+fn zan_open_new_folder(store : SidebarStore) -> Unit {
+  store.library_open.set(false)
+  zan_close_inline_creators(store)
+  store.new_folder_open.set(true)
+  store.new_folder_field.focus()
+}
+
 fn zan_close_inline_creators(store : SidebarStore) -> Unit {
   if store.new_folder_open.untracked() { store.new_folder_open.set(false); store.new_folder_field.set(""); store.status_notice.set("") }
   if store.new_space_open.untracked() { zan_close_new_space(store) }
@@ -1210,8 +1218,11 @@ fn ctx_sub_list_h(n : Int) -> Double {
 /// The space above and below a menu's dividers.
 let CTX_DIVIDER_SPACE : Double = 5.0
 
-/// The active Space's own color for the menus it opens (Arc's menus take it: the lit row's wash, the dividers, the
-/// shortcuts), None for Paper (no color of its own: the menus keep the neutral ink) or before a Space is known. The
+/// The menu card's inset round its rows: its list reaches out over it at either side, its rows back in by it, so a
+/// divider runs from the card's one edge to the other.
+let CTX_CARD_PAD : Double = 8.0
+
+/// The active Space's own color for the menus it opens (the lit row's wash and the shortcuts; the dividers stay neutral), None for Paper (no color of its own: the menus keep the neutral ink) or before a Space is known. The
 /// same color the frame takes (`zan_space_preset_at`: the n-th Space of the Profile, the first on Paper).
 fn zan_menu_hue(store : SidebarStore) -> Option[Int64] {
   let sid = store.active_space_id.get()
@@ -1244,12 +1255,10 @@ fn zan_menu_row_ground(hue : Option[Int64], dark : Bool, lit : Double) -> Int64 
   }
 }
 
-/// A divider's line: the Space color, soft, or the neutral line.
-fn zan_menu_divider(hue : Option[Int64], dark : Bool) -> Int64 {
-  match hue {
-    Some(h) => lg::alpha(zan_menu_hue_on(h, dark), if dark { 0.40 } else { 0.34 })
-    None => if dark { 0xFFFFFF26L } else { 0x00000026L }
-  }
+/// A divider's line: the neutral separator of the light or dark surface (8% ink / 10% white), never the Space's color,
+/// as quiet as the system's own menus draw theirs.
+fn zan_menu_divider(dark : Bool) -> Int64 {
+  lg::surface_for(dark).separator
 }
 
 /// A shortcut's words in the Space color, taken toward the ink until they read (4.5:1) on the row at rest and lit;
@@ -1278,8 +1287,9 @@ fn sidebar_ctx_divider(parent : view::View) -> Unit {
     let _ = sep
     .height(view::Live::Is(Some(1.0)))
     .rigid()
-    .margin(view::Live::Is((0.0, CTX_DIVIDER_SPACE, 0.0, CTX_DIVIDER_SPACE)))
-    .ground(view::Live::By(fn() { zan_menu_divider(zan_menu_hue_ctx.get(sep), lg::is_dark_in(sep)) }))
+    // (edge to edge across the card: out over the rows' inset)
+    .margin(view::Live::Is((0.0 - CTX_CARD_PAD, CTX_DIVIDER_SPACE, 0.0 - CTX_CARD_PAD, CTX_DIVIDER_SPACE)))
+    .ground(view::Live::By(fn() { zan_menu_divider(lg::is_dark_in(sep)) }))
   })
 }
 
@@ -1435,6 +1445,7 @@ fn build_sidebar_context_menu(
   store : SidebarStore,
   menu_opener : signals::Ref[Option[(view::NodeId, Bool)]],
   dismiss : (Bool) -> Unit,
+  library_opener : signals::Ref[Option[(view::NodeId, Bool)]],
 ) -> Unit {
   build_context_menu_surface(root, store,
     fn() { if store.popup.presented.get() { "" } else { store.context_menu_kind.get() } }, fn() { store.context_menu_target_id.get() },
@@ -1458,16 +1469,21 @@ fn build_sidebar_context_menu(
       })
       sidebar_ctx_row(cm, fn() { "New Folder" }, fn() { shell_ui::ICON_FOLDER }, fn() {
         store.close_context_menu()
-        store.library_open.set(false)
-        zan_close_inline_creators(store)
-        store.new_folder_open.set(true)
-        store.new_folder_field.focus()
+        zan_open_new_folder(store)
       })
       sidebar_ctx_divider(cm)
       sidebar_ctx_row(cm, fn() { "New Tab" }, fn() { shell_ui::ICON_PLUS }, fn() {
         store.close_context_menu()
         (store.invoke)("createTab", "{}")
       })
+    })
+
+    // 5a. The Space's menu, from the list's empty end (space_menu.pion).
+    build_space_menu_rows(body, root, store, kind_by, target_by, fn() { menu_opener.v is Some((_, true)) }, fn() {
+      // (opened by the pointer: the Library takes the keys itself, its search no ring, Escape gives them back to no button)
+      library_opener.v = None
+      store.library_section.set("spaces")
+      zan_library_open(store)
     })
 
     // 5b. App menu (Zen's `...`): the browser's own commands, each with the shortcut it really has.
@@ -2021,6 +2037,9 @@ pub fn build_sidebar_view(root : view::View, store : SidebarStore) -> Unit {
     on_tab_count_click: Some(fn() {
       (store.invoke)("openCommandOverlay", json_obj_overlay("command", "tabs"))
     }),
+    on_list_blank_menu: Some(fn(list : view::View, m : view::Menu) -> Unit {
+      if zan_open_space_menu(store, m.wx, m.wy) { menu_opener.v = Some((list.id(), false)) }
+    }),
     on_space_header_click: Some(fn() {
       (store.invoke)("openCommandOverlay", json_obj_overlay("settings", "all"))
     }),
@@ -2127,7 +2146,7 @@ pub fn build_sidebar_view(root : view::View, store : SidebarStore) -> Unit {
       button.ask_focus(visible=visible) |> ignore
     }
   }
-  build_sidebar_context_menu(root, store, menu_opener, dismiss_context_menu)
+  build_sidebar_context_menu(root, store, menu_opener, dismiss_context_menu, library_opener)
   // A batch menu is for the selection it was opened on: when that changes (a click, a tab gone), it closes.
   root.reacts(fn() { store.tab_selection.ids().join(",") }, fn(now : String) -> Unit {
     if store.context_menu_kind.untracked() == "tabs" && batch_target_ids(store.context_menu_target_id.untracked()) != now {

@@ -1587,6 +1587,8 @@ pub struct SidebarStore {
   pub split_active : signals::Signal[Bool]
   /// The Library over the sidebar (library_view.pion): its Downloads, Spaces, Boosts and Archived Tabs.
   pub library_open : signals::Signal[Bool]
+  ///| The Library's section shown (kept while the sidebar lives): "downloads", "spaces", "boosts" or "archive".
+  pub library_section : signals::Signal[String]
   pub archived_total_count : signals::Signal[Int]
   pub new_folder_open : signals::Signal[Bool]
   pub new_space_open : signals::Signal[Bool]
@@ -1783,6 +1785,7 @@ pub fn SidebarStore::new(
     sidebar_expand_on_hover: signals::signal(false),
     split_active: signals::signal(false),
     library_open: signals::signal(false),
+    library_section: signals::signal("downloads"),
     archived_total_count: signals::signal(0),
     new_folder_open: signals::signal(false),
     new_space_open: signals::signal(false),
@@ -2964,7 +2967,9 @@ fn SidebarStore::apply_snapshot_inner(self : SidebarStore, snap : SidebarSnapsho
       // (the sidebar's own menus are for no one row: the foot's Create New, the More Spaces picker and the app menu stay
       // open through every snapshot of the same Profile and Space: focus, a title, a favicon, a download's progress; a
       // Profile, Space or tab switch closed them above)
-      ctx_kind == "create" || ctx_kind == "spaces" || ctx_kind == "app"
+      ctx_kind == "create" || ctx_kind == "spaces" || ctx_kind == "app" ||
+      // (the Space's menu is for the Space the window shows)
+      ctx_kind == "space" && ctx_id == zan_effective_space_id(snap)
     }
     if !still_exists {
       if self.popup.opening.v is Some(req) && req.submitted && req.profile == snap.active_profile_id {

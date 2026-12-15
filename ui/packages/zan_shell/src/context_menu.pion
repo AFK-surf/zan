@@ -74,7 +74,7 @@ pub fn build_context_menu_surface(
       let anchored = fn() -> Bool {
         let kind = kind_by()
         // (the host's popup hangs every menu it shows on its anchor: an Essential's or a saved link's too)
-        anchors_all || kind == "tab" || kind == "tabs" || kind == "folder"
+        anchors_all || kind == "tab" || kind == "tabs" || kind == "folder" || kind == "space"
       }
       // The menus of the sidebar's foot (Create New, More Spaces) hang from their button: the card ends `CTX_FOOT_GAP`
       // above the button's top, which the anchor holds as its distance up from the window's foot, so the card follows
@@ -171,13 +171,16 @@ pub fn build_context_menu_surface(
             }, at_start=true)
           }
           let _ = card.box(fn(sc_wrap : view::View) -> Unit {
+            // (the list reaches out over the card's side inset, its rows back in by it: a divider runs edge to edge,
+            // clipped by the card's own edge, never by the list's)
             let _ = sc_wrap
+            .margin(view::Live::Is((0.0 - CTX_CARD_PAD, 0.0, 0.0 - CTX_CARD_PAD, 0.0)))
             .max_height(view::Live::By(fn() { Some(list_max_h()) }))
             .clips(view::Live::Is(true))
             .rigid()
             reveal(sc_wrap)
             let _ = shell_ui::shell_scroll_box(sc_wrap, dark_by=fn() { lg::is_dark_in(card) }, fn(body : view::View) -> Unit {
-              let _ = body.gap(view::Live::Is(1.0))
+              let _ = body.gap(view::Live::Is(1.0)).padding(view::Live::Is((CTX_CARD_PAD, 0.0, CTX_CARD_PAD, 0.0)))
 
               build_tab_folder_menu_body(body, root, store, kind_by, target_id_by, fn() { dismiss(false) }, keys_by)
               match extra_rows { Some(add_rows) => add_rows(body, list_max_h, kind_by, target_id_by), None => () }

@@ -1,0 +1,280 @@
+// The Space's menu (space_menu.pion) on the mock host: a secondary press on the sidebar's empty end under the tabs opens
+// it where it was pressed; a row's own press (a tab's, a folder's, New Tab's) never does; each row runs what the Space
+// already has.
+
+import "lg"
+import "ui"
+import "view"
+
+fn smx_snapshot(spaces~ : Int = 2, otr~ : Bool = false) -> SidebarSnapshot {
+  let sp : Array[String] = []
+  for i in 0..<spaces { sp.push("{\"id\":\"s\{i}\",\"name\":\"\{if i == 0 { "Work" } else { "Home \{i}" }}\",\"profileId\":\"Default\"}") }
+  parse_snapshot_json(
+    "{\"activeProfileId\":\"Default\",\"activeSpaceId\":\"s0\",\"activeTabId\":1,\"isOffTheRecord\":\{otr},\"spaces\":[" + sp.join(",") + "]," +
+    "\"profiles\":[{\"id\":\"Default\",\"name\":\"Personal\",\"active\":true}]," +
+    "\"folders\":[{\"id\":\"f\",\"name\":\"Reading\",\"spaceId\":\"s0\",\"items\":[]}]," +
+    "\"tabs\":[{\"id\":1,\"title\":\"Alpha\",\"url\":\"https://alpha.test/\",\"spaceId\":\"s0\"},{\"id\":2,\"title\":\"Beta\",\"url\":\"https://beta.test/\",\"spaceId\":\"s0\"}]}",
+  )
+}
+
+fn smx_store(calls : Array[String], spaces~ : Int = 2, otr~ : Bool = false) -> SidebarStore {
+  let store = SidebarStore::new(5601, fn(m : String, p : String) { if m != "setFrameColor" && m != "setAddressAnchor" { calls.push(m + ":" + p) } }, fn(_, _, _, _) { () })
+  store.apply_snapshot(smx_snapshot(spaces~, otr~))
+  store
+}
+
+///| A point on the list's empty end: under its last row, 40pt above the list's foot.
+fn smx_blank(t : ui::Tester) -> (Double, Double) {
+  let (x, y, _, h) = t.get(view::Role::Group, label="Tabs").rect
+  (x + 40.0, y + h - 40.0)
+}
+
+fn smx_r(r : (Double, Double, Double, Double)) -> String { "(\{r.0}, \{r.1}, \{r.2}, \{r.3})" }
+
+fn smx_open(t : ui::Tester, store : SidebarStore) -> (Double, Double) {
+  let (bx, by) = smx_blank(t)
+  t.right_click(bx, by)
+  t.run_for(250.0)
+  debug_assert(store.context_menu_kind.get() == "space" && store.context_menu_target_id.get() == "s0", "the empty end opens the Space's menu (got '\{store.context_menu_kind.get()}')")
+  (bx, by)
+}
+
+test "space menu: a secondary press on the list's empty end opens the Space's menu where it was pressed, in both appearances" {
+  with_zan_test_globals(fn() {
+    for w in [240.0, 200.0] {
+      let calls : Array[String] = []
+      let store = smx_store(calls)
+      let t = ui::Tester::tree(fn(root : view::View) -> Unit { build_sidebar_view(root, store) }, w=w, h=720.0, theme=lg::ui_theme, fanout_limit=64)
+      t.draw()
+      let (bx, by) = smx_open(t, store)
+      for row in ["Edit Theme Color…", "New Folder", "Manage Spaces…", "Delete Space"] {
+        debug_assert(t.query(view::Role::Button, label=row) is Some(_), "row " + row)
+      }
+      // (anchored at the pointer, inside the sidebar with its 8pt margin, as wide as the sidebar lets it be)
+      let (px, py, pw, ph) = t.get(view::Role::Region, label="Sidebar Context Menu").rect
+      debug_assert(px >= 8.0 && px + pw <= w - 8.0 + 0.01 && py >= 8.0 && py + ph <= 720.0 - 8.0 + 0.01, "inside the sidebar at \{w}: \{px},\{py} \{pw}x\{ph}")
+      debug_assert(pw == (w - 16.0).min(196.0), "menu width \{pw}")
+      debug_assert(py == by.min(720.0 - ph - 8.0) && px == bx.min(w - pw - 8.0), "at the pointer: \{px},\{py} for \{bx},\{by}")
+      // (its dividers run edge to edge across the card: no inset at either end)
+      let mut rules = 0
+      for d in t.drawn() {
+        if d.h == 1.0 && d.y > py && d.y < py + ph && d.w > pw / 2.0 {
+          rules += 1
+          debug_assert(d.x == px && d.w == pw, "divider edge to edge: \{d.x} \{d.w} vs \{px} \{pw}")
+        }
+      }
+      debug_assert(rules == 3, "three dividers, got \{rules}")
+      t.assert_shadow_clip(sigma=2.5, include_viewport=true, label="space-menu-\{w}")
+      debug_assert(t.contrast_faults().length() == 0, "light contrast: " + t.contrast_faults().join("; "))
+      lg::set_dark(Some(true))
+      t.draw()
+      debug_assert(t.contrast_faults().length() == 0, "dark contrast: " + t.contrast_faults().join("; "))
+      lg::set_dark(Some(false))
+      debug_assert(t.fanout_faults().length() == 0, "no signal feeds more than 64: " + t.fanout_faults().join("; "))
+      // Escape closes it, nothing sent.
+      t.key(ui::key_escape)
+      t.run_for(250.0)
+      debug_assert(store.context_menu_kind.get() == "" && t.query(view::Role::Region, label="Sidebar Context Menu") is None, "Escape closes it")
+      debug_assert(calls.length() == 0, "nothing sent: " + calls.join(","))
+      t.dispose()
+    }
+  })
+}
+
+test "space menu: a row's own secondary press never opens the Space's menu" {
+  with_zan_test_globals(fn() {
+    let store = smx_store([])
+    let t = ui::Tester::tree(fn(root : view::View) -> Unit { build_sidebar_view(root, store) }, w=240.0, h=720.0, theme=lg::ui_theme)
+    t.draw()
+    for item in [("Alpha", "tab"), ("Reading", "folder"), ("New Tab", "")] {
+      let (row, kind) = item
+      let (x, y, _, h) = t.get(view::Role::Button, label=row).rect
+      t.right_click(x + 30.0, y + h / 2.0)
+      t.run_for(250.0)
+      debug_assert(store.context_menu_kind.get() == kind, row + " opens '\{kind}' (got '\{store.context_menu_kind.get()}')")
+      store.close_context_menu(at_once=true)
+      t.run_for(250.0)
+    }
+    // (the Space's name keeps its own right-click)
+    let (hx, hy, _, hh) = t.get(view::Role::Button, label="Hide Pinned Tabs of Work").rect
+    t.right_click(hx + 30.0, hy + hh / 2.0)
+    t.run_for(250.0)
+    debug_assert(store.context_menu_kind.get() == "", "the header opens no Space menu")
+    t.dispose()
+  })
+}
+
+test "space menu: never while a tab is dragged" {
+  with_zan_test_globals(fn() {
+    let store = smx_store([])
+    let t = ui::Tester::tree(fn(root : view::View) -> Unit { build_sidebar_view(root, store) }, w=240.0, h=720.0, theme=lg::ui_theme)
+    t.draw()
+    let (bx, by) = smx_blank(t)
+    let (x, y, _, h) = t.get(view::Role::Button, label="Beta").rect
+    t.move_to(x + 40.0, y + h / 2.0)
+    t.press_at(x + 40.0, y + h / 2.0)
+    t.hold_move(x + 40.0, y + h / 2.0 + 30.0)
+    t.draw()
+    t.hold_move(bx, by - 20.0)
+    t.draw()
+    t.right_click(bx, by)
+    t.run_for(250.0)
+    debug_assert(store.context_menu_kind.get() != "space", "no Space menu over a tab in hand")
+    t.release(bx, by - 20.0)
+    t.run_for(400.0)
+    t.dispose()
+  })
+}
+
+test "space menu: never over the Library, Create a Space, the Icon Rail or in a private window" {
+  with_zan_test_globals(fn() {
+    for case in ["library", "create", "otr"] {
+      let calls : Array[String] = []
+      let store = smx_store(calls, otr=case == "otr")
+      let t = ui::Tester::tree(fn(root : view::View) -> Unit { build_sidebar_view(root, store) }, w=240.0, h=720.0, theme=lg::ui_theme)
+      t.draw()
+      let (bx, by) = smx_blank(t)
+      if case == "library" { t.click(view::Role::Button, label="Library") } else if case == "create" { zan_open_create_space(store) }
+      t.run_for(400.0)
+      t.right_click(bx, by)
+      t.run_for(250.0)
+      debug_assert(store.context_menu_kind.get() != "space", case + ": no Space menu")
+      // (and asked for directly, it refuses the same)
+      debug_assert(!zan_open_space_menu(store, bx, by), case + ": refused")
+      t.dispose()
+    }
+    let store = smx_store([])
+    store.sidebar_mode.set(SIDEBAR_MODE_ICON_RAIL)
+    debug_assert(!zan_open_space_menu(store, 40.0, 600.0), "icon rail: refused")
+  })
+}
+
+test "space menu: each row runs what the Space already has" {
+  with_zan_test_globals(fn() {
+    let calls : Array[String] = []
+    let store = smx_store(calls)
+    let t = ui::Tester::tree(fn(root : view::View) -> Unit { build_sidebar_view(root, store) }, w=240.0, h=720.0, theme=lg::ui_theme)
+    t.draw()
+    // Edit Theme Color…: the theme editor on the window's Space.
+    let _ = smx_open(t, store)
+    t.click(view::Role::Button, label="Edit Theme Color…")
+    t.run_for(250.0)
+    debug_assert(calls.join(",") == "openCommandOverlay:{\"intent\":\"spaceTheme\",\"scope\":\"all\"}", "theme editor: " + calls.join(","))
+    debug_assert(store.context_menu_kind.get() == "", "the menu closes")
+    // New Folder: the inline field, given the keys.
+    calls.clear()
+    let _ = smx_open(t, store)
+    t.click(view::Role::Button, label="New Folder")
+    t.run_for(250.0)
+    debug_assert(store.new_folder_open.get() && store.new_folder_field.focused() && calls.length() == 0, "New Folder opens its field")
+    // Manage Spaces…: the Library on its Spaces section (another section shown last); the New Folder field goes.
+    store.library_section.set("boosts")
+    let _ = smx_open(t, store)
+    debug_assert(!store.new_folder_open.get(), "opening the menu shuts the inline field")
+    t.click(view::Role::Button, label="Manage Spaces…")
+    t.run_for(400.0)
+    debug_assert(store.library_open.get() && store.library_section.get() == "spaces" && store.context_menu_kind.get() == "", "Library on Spaces")
+    debug_assert(t.query(view::Role::Group, label="Spaces") is Some(_), "the Spaces section shown")
+    t.key(ui::key_escape)
+    t.run_for(400.0)
+    debug_assert(!store.library_open.get(), "Escape closes the Library")
+    t.dispose()
+  })
+}
+
+test "space menu: Manage Spaces… opened by the pointer leaves the Library's search unfocused, though the keys opened it last" {
+  with_zan_test_globals(fn() {
+    let store = smx_store([])
+    let t = ui::Tester::tree(fn(root : view::View) -> Unit { build_sidebar_view(root, store) }, w=240.0, h=720.0, platform=3, keys=3, theme=lg::ui_theme)
+    t.draw()
+    // The keys open the Library (its search takes them), Escape closes it.
+    t.click(view::Role::Button, label="Library")
+    t.run_for(400.0)
+    t.key(ui::key_escape)
+    t.run_for(400.0)
+    debug_assert(t.focused() is Some(f) && f.label == "Library", "on the Library")
+    t.key(ui::key_enter)
+    t.run_for(400.0)
+    debug_assert(store.library_open.get() && t.focused() is Some(f) && f.label == "Search Library", "the keys open it on its search")
+    t.key(ui::key_escape)
+    t.run_for(400.0)
+    debug_assert(!store.library_open.get(), "closed")
+    let _ = smx_open(t, store)
+    t.click(view::Role::Button, label="Manage Spaces…")
+    t.run_for(400.0)
+    let on = match t.focused() { Some(n) => n.label, None => "" }
+    debug_assert(store.library_open.get() && on != "Search Library", "the pointer's Library: its search not focused, got '\{on}'")
+    t.dispose()
+  })
+}
+
+test "space menu: Delete Space asks again, and the last Space has no Delete" {
+  with_zan_test_globals(fn() {
+    for action in ["Cancel", "Escape", "Delete Space"] {
+      let calls : Array[String] = []
+      let store = smx_store(calls)
+      let t = ui::Tester::tree(fn(root : view::View) -> Unit { build_sidebar_view(root, store) }, w=240.0, h=720.0, theme=lg::ui_theme)
+      t.draw()
+      let _ = smx_open(t, store)
+      let card = t.get(view::Role::Region, label="Sidebar Context Menu").rect
+      let row = t.get(view::Role::Button, label="Delete Space").rect
+      t.click(view::Role::Button, label="Delete Space")
+      t.run_for(250.0)
+      debug_assert(calls.length() == 0 && store.context_menu_kind.get() == "space", "a first press only asks")
+      // (the card neither grows nor moves: a second click where the first was lands on Cancel)
+      debug_assert(t.get(view::Role::Region, label="Sidebar Context Menu").rect == card && t.get(view::Role::Button, label="Cancel").rect == row, "Cancel under the first press: card " + smx_r(card) + " -> " + smx_r(t.get(view::Role::Region, label="Sidebar Context Menu").rect) + ", row " + smx_r(row) + " -> " + smx_r(t.get(view::Role::Button, label="Cancel").rect))
+      let _ = t.get(view::Role::Button, label="Delete Work")
+      t.assert_shadow_clip(sigma=2.5, include_viewport=true, label="space-delete")
+      debug_assert(t.contrast_faults().length() == 0, "confirm contrast: " + t.contrast_faults().join("; "))
+      if action == "Escape" { t.key(ui::key_escape) } else if action == "Cancel" { t.click(view::Role::Button, label="Cancel") } else { t.click(view::Role::Button, label="Delete Work") }
+      t.run_for(250.0)
+      let expected = if action == "Delete Space" { "deleteSpace:{\"id\":\"s0\"}" } else { "" }
+      debug_assert(calls.join(",") == expected, action + ": " + calls.join(","))
+      debug_assert(store.context_menu_kind.get() == "", action + " closes the menu")
+      // (each opening starts unasked)
+      let _ = smx_open(t, store)
+      debug_assert(t.query(view::Role::Button, label="Delete Space") is Some(_) && t.query(view::Role::Button, label="Cancel") is None, "asked anew")
+      t.dispose()
+    }
+    // Opened high in the list (the card not pushed in from the window's foot), Cancel takes the row's place too.
+    let store = smx_store([])
+    let t = ui::Tester::tree(fn(root : view::View) -> Unit { build_sidebar_view(root, store) }, w=200.0, h=720.0, theme=lg::ui_theme)
+    t.draw()
+    debug_assert(zan_open_space_menu(store, 40.0, 120.0), "opens high")
+    t.run_for(250.0)
+    let card = t.get(view::Role::Region, label="Sidebar Context Menu").rect
+    let row = t.get(view::Role::Button, label="Delete Space").rect
+    t.click(view::Role::Button, label="Delete Space")
+    t.run_for(250.0)
+    debug_assert(t.get(view::Role::Region, label="Sidebar Context Menu").rect == card && t.get(view::Role::Button, label="Cancel").rect == row, "Cancel under the first press, high")
+    let (_, wy, _, wh) = t.get(view::Role::Button, label="Delete Work").rect
+    debug_assert(wy + wh <= row.1, "the press that deletes lies above Cancel")
+    t.assert_shadow_clip(sigma=2.5, include_viewport=true, label="space-delete-narrow")
+    debug_assert(t.contrast_faults().length() == 0, "narrow confirm contrast: " + t.contrast_faults().join("; "))
+    t.dispose()
+    // One Space: neither the row nor its divider.
+    let store = smx_store([], spaces=1)
+    let t = ui::Tester::tree(fn(root : view::View) -> Unit { build_sidebar_view(root, store) }, w=240.0, h=720.0, theme=lg::ui_theme)
+    t.draw()
+    let _ = smx_open(t, store)
+    debug_assert(t.query(view::Role::Button, label="Delete Space") is None && t.query(view::Role::Button, label="Manage Spaces…") is Some(_), "no Delete Space for the last Space")
+    t.dispose()
+  })
+}
+
+test "space menu: a switch to another Space closes it" {
+  with_zan_test_globals(fn() {
+    let store = smx_store([])
+    let t = ui::Tester::tree(fn(root : view::View) -> Unit { build_sidebar_view(root, store) }, w=240.0, h=720.0, theme=lg::ui_theme)
+    t.draw()
+    let _ = smx_open(t, store)
+    store.apply_snapshot(smx_snapshot())
+    t.run_for(100.0)
+    debug_assert(store.context_menu_kind.get() == "space", "the same Space keeps it open")
+    let other = smx_snapshot()
+    store.apply_snapshot(SidebarSnapshot::{ ..other, active_space_id: "s1" })
+    t.run_for(250.0)
+    debug_assert(store.context_menu_kind.get() == "", "another Space closes it")
+    t.dispose()
+  })
+}

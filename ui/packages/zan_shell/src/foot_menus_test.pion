@@ -184,11 +184,11 @@ test "foot menus: in a colored Space the lit row, the dividers and the shortcuts
           if colored {
             let neutral = zan_menu_row_ground(None, dark, 1.0)
             debug_assert(lit != neutral, "\{kind}: a colored Space tints the lit row")
-            let mut tinted_rule = false
+            let mut neutral_rule = false
             for d in t.drawn() {
-              if d.h == 1.0 && d.ground == zan_menu_divider(Some(blossom), dark) { tinted_rule = true }
+              if d.h == 1.0 && d.ground == zan_menu_divider(dark) { neutral_rule = true }
             }
-            debug_assert(tinted_rule, "\{kind}: the divider takes the Space color")
+            debug_assert(neutral_rule, "\{kind}: the divider stays the neutral separator in a colored Space")
           }
           debug_assert(t.contrast_faults().length() == 0, "\{space} dark=\{dark} \{kind}: contrast: " + t.contrast_faults().join("; "))
           t.assert_shadow_clip(sigma=2.5, include_viewport=true, label="\{space} dark=\{dark} \{kind}")
