@@ -2,12 +2,16 @@ import "lg"
 import "ui"
 import "view"
 
-let ai_found : String = "{\"source\":\"/Users/lin/Library/Application Support/Arc\",\"spaces\":4,\"pinned\":37,\"favorites\":8,\"archived\":20,\"bookmarks\":214,\"settings\":7}"
-let ai_receipt : String = "{\"spaces\":4,\"pinned\":37,\"favorites\":8,\"archived\":20,\"bookmarks\":214,\"settings\":5}"
-let ai_all_on : String = "{\"spaces\":true,\"favorites\":true,\"bookmarks\":true,\"archive\":true,\"settings\":true}"
+let ai_found : String = "{\"source\":\"/Users/lin/Library/Application Support/Arc\",\"spaces\":4,\"pinned\":37,\"favorites\":8,\"archived\":20,\"bookmarks\":214,\"settings\":7,\"history\":1240,\"passwords\":64,\"platform\":\"macos\",\"isDefaultBrowser\":false,\"extensions\":[{\"id\":\"aaaa\",\"name\":\"1Password – Password Manager\"},{\"id\":\"bbbb\",\"name\":\"Claude\"},{\"id\":\"cccc\",\"name\":\"uBlock Origin Lite\"}]}"
+let ai_receipt : String = "{\"spaces\":4,\"pinned\":37,\"favorites\":8,\"archived\":20,\"settings\":7,\"history\":1240,\"passwords\":0,\"passwordsDenied\":true}"
+let ai_kinds : Array[String] = ["Spaces & Tabs", "Bookmarks", "History", "Passwords", "Favorites", "Archive & Settings"]
 
-fn ai_settings_snap(dark : Bool, otr~ : Bool = false) -> SidebarSnapshot {
-  parse_snapshot_json("{\"activeProfileId\":\"Default\",\"isOffTheRecord\":\{otr},\"darkMode\":\{dark},\"spaces\":[{\"id\":\"w\",\"name\":\"Work\",\"profileId\":\"Default\"}],\"overlay\":{\"open\":true,\"seq\":1,\"intent\":\"settings\",\"scope\":\"import\",\"initialQuery\":\"\"}}")
+fn ai_snap(dark : Bool, sc~ : String = "import", otr~ : Bool = false, extra~ : String = "") -> SidebarSnapshot {
+  parse_snapshot_json("{\"activeProfileId\":\"Default\",\"isOffTheRecord\":\{otr},\"darkMode\":\{dark},\"spaces\":[{\"id\":\"w\",\"name\":\"Work\",\"profileId\":\"Default\"}],\"overlay\":{\"open\":true,\"seq\":1,\"intent\":\"settings\",\"scope\":\"" + sc + "\",\"initialQuery\":\"\"}" + extra + "}")
+}
+
+fn ai_ntp_snap(dark : Bool, otr~ : Bool = false, card~ : String = ",\"arcImportCardDismissed\":false", profile~ : String = "Default") -> SidebarSnapshot {
+  parse_snapshot_json("{\"activeProfileId\":\"" + profile + "\",\"isOffTheRecord\":\{otr},\"darkMode\":\{dark},\"activeTabId\":1,\"activeUrl\":\"about:blank\",\"tabs\":[{\"id\":1,\"title\":\"New Tab\",\"url\":\"about:blank\"}]" + card + "}")
 }
 
 fn ai_calls(calls : Array[(String, String)], method : String) -> Array[String] {
@@ -29,127 +33,344 @@ fn ai_audit(t : ui::Tester, tag : String) -> Unit {
   debug_assert(cf.length() == 0, tag + ": contrast: " + cf.join(" ; "))
 }
 
-fn ai_open(id : Int, dark : Bool, calls : Array[(String, String)], w~ : Double = 940.0) -> (SidebarStore, ui::Tester) {
+/// Import from Arc's window, asked for (scope "import") and looked at; the host's answer to the look given.
+fn ai_modal(id : Int, dark : Bool, calls : Array[(String, String)], found~ : String = ai_found, w~ : Double = 1100.0, h~ : Double = 720.0) -> (SidebarStore, ui::Tester) {
   let store = SidebarStore::new(id, fn(m, p) { calls.push((m, p)) }, fn(_, _, _, _) { () })
-  let t = ui::Tester::tree(fn(root) { build_overlay_view(root, store) }, w=w, h=760.0, theme=lg::ui_theme, fanout_limit=64)
+  let t = ui::Tester::tree(fn(root) { build_overlay_view(root, store) }, w=w, h=h, theme=lg::ui_theme, fanout_limit=64)
   t.draw()
-  store.apply_snapshot(ai_settings_snap(dark))
-  t.run_for(400.0)
+  store.apply_snapshot(ai_snap(dark))
+  t.run_for(300.0)
+  if found != "" {
+    ai_answer(store, "arcImportScan", true, found)
+    t.run_for(300.0)
+  }
   (store, t)
 }
 
-let ai_kinds : Array[String] = ["Spaces & Pinned Tabs", "Favorites", "Bookmarks", "Today & Archived Tabs", "Settings & Preferences"]
-
-test "Import from Arc in Settings: a look, five kinds all switched on with what Arc holds, Import brings over what stays on" {
+test "Import from Arc's window: pick, the keychain, each kind as it comes over, extensions, a last word" {
   with_zan_test_globals(fn() {
     let mut id = 20800
     for dark in [false, true] {
       id += 1
-      let tag = "arc-settings-" + (if dark { "dark" } else { "light" })
+      let tag = "arc-modal-" + (if dark { "dark" } else { "light" })
       let calls : Array[(String, String)] = []
       let store = SidebarStore::new(id, fn(m, p) { calls.push((m, p)) }, fn(_, _, _, _) { () })
-      let t = ui::Tester::tree(fn(root) { build_overlay_view(root, store) }, w=940.0, h=760.0, theme=lg::ui_theme, fanout_limit=64)
+      let t = ui::Tester::tree(fn(root) { build_overlay_view(root, store) }, w=1100.0, h=720.0, theme=lg::ui_theme, fanout_limit=64)
       t.draw()
       ov_execute_action_id(store, "import_arc")
-      debug_assert(ai_calls(calls, "openCommandOverlay") == ["{\"intent\":\"settings\",\"scope\":\"import\"}"], tag + ": the command asks for Settings on Import")
-      store.apply_snapshot(ai_settings_snap(dark))
-      t.run_for(400.0)
-      debug_assert(t.query(.Switch, label="Theme: System") is None && t.query(.Button, label="Find Arc Data") is Some(_), tag + ": filtered to the row")
-      debug_assert(t.query(.Switch, label="Import Favorites: On") is None, tag + ": no switches before the look")
-      t.click(.Button, label="Find Arc Data")
-      t.run_for(100.0)
-      debug_assert(ai_calls(calls, "arcImportScan") == ["{}"] && t.get(.Button, label="Find Arc Data").disabled, tag + ": looks first")
+      debug_assert(ai_calls(calls, "openCommandOverlay") == ["{\"intent\":\"settings\",\"scope\":\"import\"}"], tag + ": the command asks for the window")
+      store.apply_snapshot(ai_snap(dark))
+      t.run_for(300.0)
+      debug_assert(ai_calls(calls, "arcImportScan") == ["{}"] && t.query(.Switch, label="Theme: System") is None, tag + ": the window in Settings' place, looking")
+      debug_assert(t.find_last("Looking for Arc’s data…") is Some(_) && t.get(.Button, label="Looking…").disabled, tag + ": looking")
       ai_answer(store, "arcImportScan", true, ai_found)
       t.run_for(300.0)
-      for k in ai_kinds { debug_assert(t.query(.Switch, label="Import " + k + ": On") is Some(_), tag + ": " + k + " on") }
-      debug_assert(t.find_last("4 Spaces · 37 tabs") is Some(_) && t.find_last("214") is Some(_) && t.find_last("7 settings") is Some(_), tag + ": what Arc holds")
-      ai_audit(t, tag + "-found")
-      t.click(.Button, label="Import from Arc Now")
+      // 1. Each kind on, with what Arc holds; the window 800 by 460 in the middle.
+      let card = t.get(.Dialog, label="Import from Arc").rect
+      debug_assert((card.2 - 800.0).abs() < 1.0 && (card.3 - 460.0).abs() < 1.0 && (card.0 - 150.0).abs() < 1.0, tag + ": 800 by 460, centred: \{card.0},\{card.1},\{card.2},\{card.3}")
+      for k in ai_kinds { debug_assert(t.get(.Checkbox, label=k).check == Some(view::Check::On), tag + ": " + k + " on") }
+      debug_assert(t.find_last("4 Spaces · 37 tabs") is Some(_) && t.find_last("1,240") is Some(_) && t.find_last("20 tabs · 7 settings") is Some(_), tag + ": what Arc holds")
+      ai_audit(t, tag + "-pick")
+      t.click(.Checkbox, label="Bookmarks")
       t.run_for(100.0)
-      debug_assert(ai_calls(calls, "arcImportRun") == [ai_all_on] && t.get(.Button, label="Import from Arc Now").disabled, tag + ": all of it, at once")
+      debug_assert(t.get(.Checkbox, label="Bookmarks").check == Some(view::Check::Off), tag + ": switched off")
+      t.click(.Button, label="Continue")
+      t.run_for(300.0)
+      // 2. The keychain (a Mac, passwords on): Return goes on.
+      debug_assert(t.find_last("Allow access to Arc passwords") is Some(_) && ai_calls(calls, "arcImportRun").length() == 0, tag + ": the keychain first")
+      ai_audit(t, tag + "-keychain")
+      t.enter()
+      t.run_for(300.0)
+      debug_assert(ai_calls(calls, "arcImportRun") == ["{\"spaces\":true,\"favorites\":true,\"bookmarks\":false,\"history\":true,\"passwords\":true,\"archive\":true,\"settings\":true,\"boosts\":false,\"atcRules\":false,\"searchEngines\":false}"],
+        tag + ": what stays on: " + ai_calls(calls, "arcImportRun").join(" | "))
+      // 3. Each kind's word as the host says it; the keychain refused, passwords skipped, the rest goes on.
+      store.apply_snapshot(ai_snap(dark, extra=",\"arcImportProgress\":[{\"category\":\"spaces\",\"status\":\"done\",\"count\":4},{\"category\":\"pinned\",\"status\":\"done\",\"count\":37},{\"category\":\"favorites\",\"status\":\"done\",\"count\":8},{\"category\":\"bookmarks\",\"status\":\"skipped\",\"count\":0},{\"category\":\"history\",\"status\":\"running\",\"count\":0}]"))
+      t.run_for(300.0)
+      debug_assert(t.query(.Group, label="Spaces & Tabs: done") is Some(_) && t.query(.Group, label="History: running") is Some(_) && t.query(.Group, label="Passwords: waiting") is Some(_), tag + ": each kind's word")
+      debug_assert(t.query(.Group, label="Bookmarks: waiting") is None && t.query(.Button, label="Continue") is None, tag + ": only what was picked; no way on yet")
+      ai_audit(t, tag + "-importing")
+      store.apply_snapshot(ai_snap(dark, extra=",\"arcImportProgress\":[{\"category\":\"history\",\"status\":\"done\",\"count\":1240},{\"category\":\"passwords\",\"status\":\"denied\",\"count\":0,\"error\":\"passwords_keychain_denied\"}]"))
       ai_answer(store, "arcImportRun", true, ai_receipt)
       t.run_for(300.0)
-      debug_assert(t.find_last("Imported 4 Spaces · 37 tabs · 8 Favorites · 214 bookmarks · 20 archived tabs · 5 settings.") is Some(_), tag + ": what came over, in full")
-      debug_assert(t.query(.Switch, label="Import Favorites: On") is None, tag + ": imported: no switches")
+      debug_assert(t.find_last("Some of it didn’t come over") is Some(_) && t.find_last("Skipped (Keychain denied)") is Some(_) && t.query(.Group, label="Archive & Settings: done") is Some(_), tag + ": complete, passwords skipped")
+      t.click(.Button, label="Continue")
+      t.run_for(300.0)
+      // 4. Arc's extensions, all on: one off, the rest asked for.
+      debug_assert(t.find_last("Bring your extensions with you") is Some(_) && t.get(.Checkbox, label="Claude").check == Some(view::Check::On), tag + ": extensions")
+      ai_audit(t, tag + "-extensions")
+      t.click(.Checkbox, label="Claude")
+      t.click(.Button, label="Install extensions")
+      t.run_for(300.0)
+      debug_assert(ai_calls(calls, "arcImportExtensions") == ["{\"ids\":[\"aaaa\",\"cccc\"]}"], tag + ": " + ai_calls(calls, "arcImportExtensions").join(" | "))
+      // 5. The last word: what came over, Zan as the default browser, Get started puts it all away.
+      debug_assert(t.find_last("You’re all set") is Some(_) && t.find_last("Imported 4 Spaces · 37 tabs · 8 Favorites · 1,240 history items · 20 archived tabs and more. Passwords skipped (Keychain denied).") is Some(_), tag + ": the last word")
       ai_audit(t, tag + "-done")
+      t.click(.Button, label="Set Zan as default browser")
+      debug_assert(ai_calls(calls, "setDefaultBrowser") == ["{}"], tag + ": asks to be the default")
+      ai_answer(store, "setDefaultBrowser", true, "{\"ok\":true,\"isDefault\":true}")
+      t.run_for(200.0)
+      debug_assert(t.query(.Button, label="Zan is your default browser") is Some(_), tag + ": the default now")
+      t.click(.Button, label="Get started")
+      t.run_for(300.0)
+      debug_assert(ai_calls(calls, "arcImportDismiss") == ["{}"] && ai_calls(calls, "overlayClose").length() == 1, tag + ": put away, closed")
       t.dispose()
     }
-    // Switched off: only what stays on is asked for; all off, nothing to import.
-    let calls : Array[(String, String)] = []
-    let (store, t) = ai_open(20810, false, calls)
-    arc_import_go(store)
-    ai_answer(store, "arcImportScan", true, ai_found)
-    t.run_for(300.0)
-    t.click(.Switch, label="Import Bookmarks: On")
-    t.click(.Switch, label="Import Settings & Preferences: On")
-    t.run_for(200.0)
-    debug_assert(t.query(.Switch, label="Import Bookmarks: Off") is Some(_), "switched off")
-    t.click(.Button, label="Import from Arc Now")
-    debug_assert(ai_calls(calls, "arcImportRun") == ["{\"spaces\":true,\"favorites\":true,\"bookmarks\":false,\"archive\":true,\"settings\":false}"], "only the kinds still on: " + ai_calls(calls, "arcImportRun").join(" | "))
-    ai_answer(store, "arcImportRun", true, "{\"spaces\":4,\"pinned\":37,\"favorites\":8,\"archived\":20}")
-    t.run_for(200.0)
-    debug_assert(t.find_last("Imported 4 Spaces · 37 tabs · 8 Favorites · 20 archived tabs.") is Some(_), "what came over, the rest left")
-    // Another look switches each kind on again.
-    arc_import_go(store)
-    ai_answer(store, "arcImportScan", true, ai_found)
-    t.run_for(200.0)
-    debug_assert(store.arc_import.get().off.length() == 0, "on again")
-    store.arc_import.set(ArcImport::{ ..store.arc_import.get(), off: ["spaces", "favorites", "bookmarks", "archive", "settings"] })
-    t.run_for(100.0)
-    debug_assert(t.get(.Button, label="Import from Arc Now").disabled, "all off: nothing to import")
-    t.dispose()
   })
 }
 
-test "Import from Arc in Settings: not found asks for the file; refusals, narrow windows and private windows" {
+test "Import from Arc's window: skips what has nothing to say, Arc not found, refusals, Settings' row, private windows" {
   with_zan_test_globals(fn() {
+    // Windows, no passwords or extensions, an older host (no words as it goes): no keychain, straight to the last word.
     let calls : Array[(String, String)] = []
-    let (store, t) = ai_open(20820, false, calls, w=600.0)
-    arc_import_go(store)
-    ai_answer(store, "arcImportScan", false, "\"arc_not_found\"")
+    let (store, t) = ai_modal(20810, false, calls, found="{\"spaces\":2,\"pinned\":5,\"passwords\":3,\"boosts\":2,\"searchEngines\":1,\"platform\":\"windows\"}")
+    debug_assert(t.get(.Checkbox, label="History").disabled && t.get(.Checkbox, label="History").check == Some(view::Check::Off) && t.find_last("None found") is Some(_), "none found: off, greyed")
+    debug_assert(t.query(.Button, label="Import") is Some(_), "no keychain: Import")
+    debug_assert(t.get(.Checkbox, label="Boosts & Rules").check == Some(view::Check::On) && t.find_last("2 Boosts · 1 search engine") is Some(_), "Arc's own, where it holds some")
+    t.click(.Checkbox, label="Boosts & Rules")
+    t.click(.Checkbox, label="Spaces & Tabs")
+    t.click(.Checkbox, label="Passwords")
+    t.run_for(100.0)
+    debug_assert(t.get(.Button, label="Import").disabled, "all off: nothing to import")
+    t.click(.Checkbox, label="Passwords")
+    t.click(.Button, label="Import")
+    debug_assert(ai_calls(calls, "arcImportRun") == ["{\"spaces\":false,\"favorites\":false,\"bookmarks\":false,\"history\":false,\"passwords\":true,\"archive\":false,\"settings\":false,\"boosts\":false,\"atcRules\":false,\"searchEngines\":false}"], ai_calls(calls, "arcImportRun").join(" | "))
+    ai_answer(store, "arcImportRun", true, "{\"passwords\":2,\"passwordsSkipped\":1}")
     t.run_for(200.0)
-    debug_assert(ai_calls(calls, "arcImportPick").length() == 0 && t.query(.Button, label="Choose Arc’s File") is Some(_), "not found: Choose File… offered")
-    debug_assert(t.find_last("Arc’s data wasn’t found here. Choose its StorableSidebar.json (in Arc’s User Data folder) to import it.") is Some(_), "said, whole")
-    ai_audit(t, "arc-settings-missing-narrow")
-    t.click(.Button, label="Choose Arc’s File")
-    debug_assert(ai_calls(calls, "arcImportPick") == ["{}"], "asks for the file")
-    ai_answer(store, "arcImportPick", false, "\"pick_cancelled\"")
-    debug_assert(store.arc_import.get().phase == ARC_MISSING, "cancelled: still not found")
-    arc_import_go(store)
-    ai_answer(store, "arcImportPick", true, ai_found)
-    t.run_for(300.0)
-    debug_assert(store.arc_import.get().phase == ARC_FOUND && t.query(.Switch, label="Import Favorites: On") is Some(_), "picked: the switches")
-    ai_audit(t, "arc-settings-found-narrow")
-    // Not ready, or the picker open in another view: the press is free again; one press at a time.
-    store.arc_import.set(arc_import_idle())
-    for code in ["profile_not_ready", "busy"] {
-      arc_import_go(store)
-      arc_import_go(store)
-      debug_assert(ai_calls(calls, "arcImportScan").length() == (if code == "busy" { 3 } else { 2 }), "one look per press while looking")
-      ai_answer(store, "arcImportScan", false, "\"" + code + "\"")
-      debug_assert(store.arc_import.get().phase == ARC_IDLE && !t.get(.Button, label="Find Arc Data").disabled, code + ": free again")
-    }
-    arc_import_go(store)
-    ai_answer(store, "arcImportScan", true, ai_found)
-    arc_import_go(store)
-    ai_answer(store, "arcImportRun", false, "{\"spaces\":4,\"pinned\":37,\"favorites\":0,\"error\":\"favorites_full\"}")
+    debug_assert(t.query(.Group, label="Passwords: done") is Some(_), "an older host: done once answered")
+    t.enter()
     t.run_for(200.0)
-    debug_assert(t.find_last("Not all of it came over (favorites_full). Importing again adds no copies.") is Some(_), "the refusal told")
-    arc_import_go(store)
-    ai_answer(store, "arcImportScan", true, ai_found)
-    arc_import_go(store)
-    ai_answer(store, "arcImportRun", false, "{}")
-    debug_assert(store.arc_import.get().error == "import_failed", "a refusal without its reason: no tick")
+    debug_assert(t.find_last("2 passwords imported · 1 skipped (system-protected).") is Some(_), "no extensions: the last word, what was not read said")
+    t.click(.Button, label="Set Zan as default browser")
+    ai_answer(store, "setDefaultBrowser", true, "{\"ok\":true,\"isDefault\":false}")
+    t.run_for(200.0)
+    debug_assert(t.find_last("Opened System Settings: choose Zan there") is Some(_), "the system's settings opened")
     t.dispose()
-    // Private windows: no row, no match, no command.
-    let store2 = SidebarStore::new(20821, fn(_, _) { () }, fn(_, _, _, _) { () })
-    let t2 = ui::Tester::tree(fn(root) { build_overlay_view(root, store2) }, w=940.0, h=760.0, theme=lg::ui_theme)
-    store2.apply_snapshot(ai_settings_snap(false, otr=true))
+    // Not found: the file is asked for; cancelled, still not found; found there: picked.
+    let c2 : Array[(String, String)] = []
+    let (s2, t2) = ai_modal(20811, false, c2, found="", w=700.0, h=520.0)
+    ai_answer(s2, "arcImportScan", false, "\"arc_not_found\"")
     t2.run_for(300.0)
-    debug_assert(t2.query(.Button, label="Find Arc Data") is None && !arc_import_matches(store2, "arc"), "private: nothing")
-    let ids : Array[String] = []
-    for a in ov_builtin_actions(store2) { ids.push(a.0) }
-    debug_assert(!ids.contains("import_arc"), "private: the Command Bar has no Import from Arc…")
+    debug_assert(t2.find_last("Arc’s data wasn’t found here. Choose its StorableSidebar.json, in Arc’s User Data folder.") is Some(_), "said, whole")
+    ai_audit(t2, "arc-modal-missing-narrow")
+    t2.click(.Button, label="Choose StorableSidebar.json…")
+    ai_answer(s2, "arcImportPick", false, "\"pick_cancelled\"")
+    debug_assert(ai_calls(c2, "arcImportPick") == ["{}"] && s2.arc_import.get().phase == ARC_MISSING, "cancelled: still not found")
+    t2.enter()
+    ai_answer(s2, "arcImportPick", true, ai_found)
+    t2.run_for(300.0)
+    debug_assert(s2.arc_import.get().phase == ARC_FOUND && t2.query(.Checkbox, label="Favorites") is Some(_), "picked")
+    ai_audit(t2, "arc-modal-found-narrow")
+    // Another folder cancelled: what was found stays.
+    t2.click(.Button, label="Choose another folder…")
+    ai_answer(s2, "arcImportPick", false, "\"pick_cancelled\"")
+    debug_assert(s2.arc_import.get().phase == ARC_FOUND, "cancelled: still found")
+    // Not ready, or the picker open elsewhere: the press is free again.
+    for code in ["profile_not_ready", "busy"] {
+      arc_import_open(s2)
+      ai_answer(s2, "arcImportScan", false, "\"" + code + "\"")
+      t2.run_for(100.0)
+      debug_assert(s2.arc_import.get().phase == ARC_IDLE && !t2.get(.Button, label="Try Again").disabled, code + ": free again")
+    }
+    // A refusal: told, no tick.
+    arc_import_open(s2)
+    ai_answer(s2, "arcImportScan", true, ai_found)
+    s2.arc_import.set(ArcImport::{ ..s2.arc_import.get(), platform: "" })
+    t2.enter()
+    ai_answer(s2, "arcImportRun", false, "{\"spaces\":4,\"pinned\":37,\"error\":\"favorites_full\"}")
+    t2.run_for(200.0)
+    debug_assert(t2.find_last("Some of it didn’t come over") is Some(_) && t2.query(.Group, label="Favorites: error") is Some(_), "the refusal told")
+    // While it writes: no ×, Escape closes nothing; the window closed from elsewhere, the import goes on.
+    arc_import_open(s2)
+    ai_answer(s2, "arcImportScan", true, ai_found)
+    s2.arc_import.set(ArcImport::{ ..s2.arc_import.get(), platform: "" })
+    t2.enter()
+    t2.run_for(200.0)
+    t2.key(ui::key_escape)
+    t2.run_for(200.0)
+    debug_assert(t2.query(.Button, label="Close Import from Arc") is None && ai_calls(c2, "overlayClose").length() == 0 && t2.query(.Dialog, label="Import from Arc") is Some(_), "importing: kept open")
+    s2.apply_snapshot(parse_snapshot_json("{\"activeProfileId\":\"Default\",\"overlay\":{\"open\":false,\"seq\":1}}"))
+    debug_assert(s2.arc_import.get().phase == ARC_IMPORTING && s2.arc_import.get().step == 0, "closed: the import goes on")
     t2.dispose()
+    // Settings' one row opens the window in place.
+    let c3 : Array[(String, String)] = []
+    let s3 = SidebarStore::new(20812, fn(m, p) { c3.push((m, p)) }, fn(_, _, _, _) { () })
+    let t3 = ui::Tester::tree(fn(root) { build_overlay_view(root, s3) }, w=940.0, h=760.0, theme=lg::ui_theme, fanout_limit=64)
+    s3.apply_snapshot(ai_snap(false, sc="all"))
+    t3.run_for(300.0)
+    debug_assert(ai_calls(c3, "arcImportScan").length() == 0 && t3.query(.Checkbox, label="History") is None, "Settings: no look, no switches")
+    t3.type_text("Import from Arc")
+    t3.run_for(300.0)
+    ai_audit(t3, "arc-settings-row")
+    t3.click(.Button, label="Import from Arc…")
+    t3.run_for(300.0)
+    debug_assert(ai_calls(c3, "arcImportScan") == ["{}"] && t3.query(.Dialog, label="Import from Arc") is Some(_), "the row opens the window")
+    // Closed (×, or Escape): back to Settings, the overlay kept.
+    ai_answer(s3, "arcImportScan", true, ai_found)
+    t3.run_for(300.0)
+    t3.click(.Button, label="Close Import from Arc")
+    t3.run_for(400.0)
+    debug_assert(t3.query(.Dialog, label="Import from Arc") is None && t3.query(.Button, label="Import from Arc…") is Some(_) && ai_calls(c3, "overlayClose").length() == 0, "closed: back in Settings")
+    t3.click(.Button, label="Import from Arc…")
+    t3.run_for(300.0)
+    t3.key(ui::key_escape)
+    t3.run_for(400.0)
+    debug_assert(t3.query(.Dialog, label="Import from Arc") is None && ai_calls(c3, "overlayClose").length() == 0, "Escape: back in Settings")
+    t3.dispose()
+    // Private windows: no row, no match, no command, no window.
+    let s4 = SidebarStore::new(20813, fn(_, _) { () }, fn(_, _, _, _) { () })
+    let t4 = ui::Tester::tree(fn(root) { build_overlay_view(root, s4) }, w=940.0, h=760.0, theme=lg::ui_theme)
+    s4.apply_snapshot(ai_snap(false, otr=true))
+    t4.run_for(300.0)
+    debug_assert(t4.query(.Button, label="Import from Arc…") is None && t4.query(.Dialog, label="Import from Arc") is None && !arc_import_matches(s4, "arc"), "private: nothing")
+    let ids : Array[String] = []
+    for a in ov_builtin_actions(s4) { ids.push(a.0) }
+    debug_assert(!ids.contains("import_arc"), "private: the Command Bar has no Import from Arc…")
+    t4.dispose()
   })
+}
+
+fn ai_ntp(id : Int, dark : Bool, calls : Array[(String, String)], otr~ : Bool = false, card~ : String = ",\"arcImportCardDismissed\":false", w~ : Double = 1000.0, h~ : Double = 700.0) -> (SidebarStore, ui::Tester) {
+  let store = SidebarStore::new(id, fn(m, p) { calls.push((m, p)) }, fn(_, _, _, _) { () })
+  let t = ui::Tester::tree(fn(root) { build_ntp_view(root, store) }, w=w, h=h, theme=lg::ui_theme)
+  store.apply_snapshot(ai_ntp_snap(dark, otr=otr, card=card))
+  t.run_for(300.0)
+  (store, t)
+}
+
+test "Import from Arc card: at the empty tab's bottom right once Arc is found; Import opens the window, × puts it away" {
+  with_zan_test_globals(fn() {
+    for dark in [false, true] {
+      let tag = "arc-card-" + (if dark { "dark" } else { "light" })
+      let calls : Array[(String, String)] = []
+      let (store, t) = ai_ntp(20700, dark, calls)
+      debug_assert(ai_calls(calls, "arcImportScan") == ["{}"] && t.query(.Group, label="Import from Arc") is None, tag + ": a quiet look, nothing shown yet")
+      ai_answer(store, "arcImportScan", true, ai_found)
+      t.run_for(300.0)
+      let card = t.get(.Group, label="Import from Arc").rect
+      debug_assert((1000.0 - (card.0 + card.2) - 24.0).abs() < 1.0 && (700.0 - (card.1 + card.3) - 24.0).abs() < 1.0 && card.2 == 256.0, tag + ": 24pt in from the bottom right, 256 wide: \{card.0},\{card.1},\{card.2},\{card.3}")
+      debug_assert(t.find_last("Bring over 4 Spaces · 37 tabs and more.") is Some(_), tag + ": what Arc holds")
+      ai_audit(t, tag)
+      t.click(.Button, label="Import from Arc Now")
+      debug_assert(ai_calls(calls, "openCommandOverlay") == ["{\"intent\":\"settings\",\"scope\":\"import\"}"], tag + ": Import opens the window")
+      t.click(.Button, label="Close Import from Arc")
+      t.run_for(300.0)
+      debug_assert(ai_calls(calls, "arcImportDismiss") == ["{}"] && t.query(.Group, label="Import from Arc") is None, tag + ": put away")
+      t.dispose()
+    }
+    for answer in [(false, "\"arc_not_found\""), (true, "{\"spaces\":0}"), (false, "\"profile_not_ready\"")] {
+      let c2 : Array[(String, String)] = []
+      let (s2, t2) = ai_ntp(20711, false, c2)
+      ai_answer(s2, "arcImportScan", answer.0, answer.1)
+      t2.run_for(300.0)
+      debug_assert(t2.query(.Group, label="Import from Arc") is None, "no card: " + answer.1)
+      t2.dispose()
+    }
+    // Not known yet (a cold start) or put away before: no look; known later: the look.
+    for card in ["", ",\"arcImportCardDismissed\":true"] {
+      let c4 : Array[(String, String)] = []
+      let (s4, t4) = ai_ntp(20713, false, c4, card=card)
+      debug_assert(ai_calls(c4, "arcImportScan").length() == 0, "no look: " + card)
+      if card == "" {
+        s4.apply_snapshot(ai_ntp_snap(false))
+        t4.run_for(100.0)
+        debug_assert(ai_calls(c4, "arcImportScan") == ["{}"], "the look once the store is read")
+      }
+      t4.dispose()
+    }
+    // Imported in the window (the snapshot says it is put away): gone; a Profile switch looks again.
+    let c5 : Array[(String, String)] = []
+    let (s5, t5) = ai_ntp(20714, false, c5)
+    ai_answer(s5, "arcImportScan", true, ai_found)
+    t5.run_for(300.0)
+    s5.apply_snapshot(ai_ntp_snap(false, card=",\"arcImportCardDismissed\":true"))
+    t5.run_for(300.0)
+    debug_assert(t5.query(.Group, label="Import from Arc") is None, "put away elsewhere: gone")
+    s5.apply_snapshot(ai_ntp_snap(false, profile="Profile 1"))
+    t5.run_for(100.0)
+    debug_assert(ai_calls(c5, "arcImportScan").length() == 2, "another Profile: looked at again")
+    t5.dispose()
+    // Never over the ⌘T bar or past the window's edge: a narrow or low window, none.
+    for size in [(700.0, 440.0), (1000.0, 330.0), (290.0, 700.0)] {
+      let c6 : Array[(String, String)] = []
+      let (s6, t6) = ai_ntp(20715, false, c6, w=size.0, h=size.1)
+      ai_answer(s6, "arcImportScan", true, ai_found)
+      t6.run_for(300.0)
+      debug_assert(t6.query(.Group, label="Import from Arc") is None, "no room: \{size.0}x\{size.1}")
+      t6.dispose()
+    }
+    // Private windows: no look at all.
+    let c3 : Array[(String, String)] = []
+    let (_, t3) = ai_ntp(20712, false, c3, otr=true)
+    debug_assert(ai_calls(c3, "arcImportScan").length() == 0, "private: no look")
+    t3.dispose()
+  })
+}
+
+test "Import from Arc's window: skipping the only kind goes back; none came over goes back or again; partial said; seven kinds fit a small window" {
+  with_zan_test_globals(fn() {
+    // A Mac, passwords alone on: Skip passwords leaves nothing to import, so back to the pick, no import asked.
+    let calls : Array[(String, String)] = []
+    let (store, t) = ai_modal(20820, false, calls)
+    for k in ["Spaces & Tabs", "Bookmarks", "History", "Favorites", "Archive & Settings"] { t.click(.Checkbox, label=k) }
+    t.click(.Button, label="Continue")
+    t.run_for(300.0)
+    t.click(.Button, label="Skip passwords")
+    t.run_for(300.0)
+    debug_assert(ai_calls(calls, "arcImportRun").length() == 0 && store.arc_import.get().step == ARC_STEP_PICK && t.get(.Checkbox, label="Passwords").check == Some(view::Check::Off), "nothing left: back to the pick")
+    debug_assert(t.get(.Button, label="Import").disabled, "nothing on: no import")
+    // None of it came over: Try Again asks again, Back looks again; never the last word, the card never put away.
+    t.click(.Checkbox, label="History")
+    t.click(.Button, label="Import")
+    ai_answer(store, "arcImportRun", false, "\"import_failed\"")
+    t.run_for(300.0)
+    debug_assert(t.find_last("Nothing came over") is Some(_) && t.query(.Group, label="History: error") is Some(_), "none of it: said")
+    ai_audit(t, "arc-modal-failed")
+    t.click(.Button, label="Try Again")
+    debug_assert(ai_calls(calls, "arcImportRun").length() == 2, "again")
+    ai_answer(store, "arcImportRun", false, "{}")
+    t.run_for(200.0)
+    t.click(.Button, label="Back")
+    t.run_for(200.0)
+    debug_assert(ai_calls(calls, "arcImportScan").length() == 2 && store.arc_import.get().step == ARC_STEP_PICK && ai_calls(calls, "arcImportDismiss").length() == 0, "back: a new look, the card kept")
+    // History refused, the rest in: partly said, then on.
+    ai_answer(store, "arcImportScan", true, ai_found)
+    t.run_for(200.0)
+    s_platform_off(store)
+    t.click(.Button, label="Import")
+    store.apply_snapshot(ai_snap(false, extra=",\"arcImportProgress\":[{\"category\":\"spaces\",\"status\":\"done\",\"count\":4},{\"category\":\"history\",\"status\":\"error\",\"count\":0,\"error\":\"history_locked\"}]"))
+    ai_answer(store, "arcImportRun", true, "{\"spaces\":4,\"pinned\":37,\"favorites\":8,\"bookmarks\":214,\"passwords\":64}")
+    t.run_for(300.0)
+    debug_assert(t.find_last("Some of it didn’t come over") is Some(_) && t.find_last("Everything you picked is in Zan now.") is None && t.query(.Group, label="History: error") is Some(_), "partly: said")
+    t.dispose()
+    // Seven kinds (Arc's own extras too) in a 640 by 500 window: each step whole, scrolled where it must.
+    let c2 : Array[(String, String)] = []
+    let (s2, t2) = ai_modal(20821, true, c2, found="{\"spaces\":4,\"pinned\":37,\"favorites\":8,\"archived\":20,\"bookmarks\":214,\"settings\":7,\"history\":1240,\"passwords\":64,\"boosts\":3,\"atcRules\":2,\"platform\":\"windows\"}", w=640.0, h=500.0)
+    debug_assert(t2.query(.Checkbox, label="Boosts & Rules") is Some(_), "seven kinds")
+    ai_audit(t2, "arc-modal-seven-small-pick")
+    t2.click(.Button, label="Import")
+    t2.run_for(300.0)
+    ai_audit(t2, "arc-modal-seven-small-importing")
+    t2.dispose()
+    // Passwords Arc holds that cannot come over here (`passwordsAvailable` false): none, greyed.
+    let c3 : Array[(String, String)] = []
+    let (_, t3) = ai_modal(20822, false, c3, found="{\"spaces\":1,\"pinned\":2,\"passwords\":9,\"passwordsAvailable\":false,\"platform\":\"other\"}")
+    debug_assert(t3.get(.Checkbox, label="Passwords").disabled && t3.get(.Checkbox, label="Passwords").check == Some(view::Check::Off), "unavailable passwords: none")
+    t3.dispose()
+    // A Mac's question said no to: not the default yet, and it can be asked again.
+    let c4 : Array[(String, String)] = []
+    let (s4, t4) = ai_modal(20823, false, c4)
+    s4.arc_import.set(ArcImport::{ ..s4.arc_import.get(), phase: ARC_DONE, step: ARC_STEP_DONE })
+    t4.run_for(300.0)
+    t4.click(.Button, label="Set Zan as default browser")
+    ai_answer(s4, "setDefaultBrowser", true, "{\"ok\":true,\"isDefault\":false}")
+    t4.run_for(200.0)
+    debug_assert(t4.find_last("Zan isn’t your default browser yet") is Some(_) && !t4.get(.Button, label="Set Zan as default browser").disabled, "a Mac: not yet, again")
+    t4.click(.Button, label="Set Zan as default browser")
+    debug_assert(ai_calls(c4, "setDefaultBrowser").length() == 2, "asked again")
+    t4.dispose()
+  })
+}
+
+fn s_platform_off(store : SidebarStore) -> Unit {
+  store.arc_import.set(ArcImport::{ ..store.arc_import.get(), platform: "" })
 }

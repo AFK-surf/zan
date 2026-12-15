@@ -2991,17 +2991,18 @@ pub fn build_overlay_view(root : view::View, store : SidebarStore) -> Unit {
           boosts_ask_echo.v = ""
           reset_field_clean(settings_filter, "")
           boosts_reset(store)
+          // (Import from Arc's window goes with it; an import under way goes on, found again on the way back in)
+          let a = store.arc_import.untracked()
+          if a.step != 0 { store.arc_import.set(if a.phase == ARC_IMPORTING { ArcImport::{ ..a, step: 0 } } else { arc_import_idle() }) }
         })
         return
       }
       if store.overlay_intent.untracked() == "settings" {
         signals::untracked(fn() -> Unit {
-          // (the Command Bar's "Import from Arc…": Settings filtered to the Import row)
-          let to_import = store.overlay_scope.untracked() == "import" && !store.is_off_the_record.untracked()
-          reset_field_clean(settings_filter, if to_import { "Import from Arc" } else { "" })
-          if store.arc_import.untracked().phase == ARC_DONE || store.arc_import.untracked().phase == ARC_MISSING {
-            store.arc_import.set(arc_import_idle())
-          }
+          // (scope "import": the empty tab's card or the Command Bar's "Import from Arc…" asks for Import from Arc's window)
+          reset_field_clean(settings_filter, "")
+          if store.overlay_scope.untracked() == "import" && !store.is_off_the_record.untracked() { arc_import_open(store) }
+          else if store.arc_import.untracked().step != 0 { store.arc_import.set(ArcImport::{ ..store.arc_import.untracked(), step: 0 }) }
           let want_tab = if store.overlay_scope.untracked() == "about" {
             shell_ui::SETTINGS_TAB_ABOUT
           } else if boosts_ask_take(store) || (boosts_ask_echo.v != "" && boosts_ask_echo.v == pid) {
@@ -3070,7 +3071,7 @@ pub fn build_overlay_view(root : view::View, store : SidebarStore) -> Unit {
   shell_ui::build_settings_panel(
     root,
     shell_ui::SettingsPanelProps::{
-      open: fn() { ov_is_settings(store) },
+      open: fn() { ov_is_settings(store) && store.arc_import.get().step == 0 },
       dark: model.dark,
       active_tab: settings_tab,
       filter_field: Some(settings_filter),
@@ -3205,6 +3206,13 @@ pub fn build_overlay_view(root : view::View, store : SidebarStore) -> Unit {
       shell_ui::space_theme_draft_pick(store.snapshot.untracked().window_id, sid, t)
     },
     on_close: fn() -> Unit { ov_close(store) },
+  })
+  // 7. Import from Arc's window, in Settings' place (over it, its keys first).
+  // (asked for by itself, scope "import", it closes the overlay; opened from Settings, it goes back there)
+  build_arc_import_modal(root, store, fn() { ov_is_settings(store) && store.arc_import.get().step != 0 }, model.dark, fn() {
+    let a = store.arc_import.untracked()
+    if store.overlay_scope.untracked() == "import" { ov_close(store) }
+    else { store.arc_import.set(if a.phase == ARC_IMPORTING { ArcImport::{ ..a, step: 0 } } else { arc_import_idle() }) }
   })
   build_popup_menu(root, store)
 }

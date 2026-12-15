@@ -300,6 +300,10 @@ pub struct SidebarSnapshot {
   pub archived_total_count : Int
   pub archived_tabs : Array[ArchivedTabItem]
   pub tabs : Array[TabItem]
+  ///| The empty tab's Import from Arc card: -1 not known yet (the Profile's store unread), 0 open, 1 put away.
+  pub arc_card : Int
+  ///| How far an import from Arc has got, kind by kind (`arcImportProgress`: category, status, count), when a host says.
+  pub arc_progress : Option[Array[(String, String, Int)]]
 }
 
 pub fn SidebarSnapshot::empty() -> SidebarSnapshot {
@@ -356,6 +360,8 @@ pub fn SidebarSnapshot::empty() -> SidebarSnapshot {
     archived_total_count: 0,
     archived_tabs: [],
     tabs: [],
+    arc_card: -1,
+    arc_progress: None,
   }
 }
 
@@ -906,6 +912,27 @@ fn sj_parse_site_permissions(j : SnapJson) -> Array[SitePermissionItem] {
   out
 }
 
+/// `arcImportProgress`: the list of each kind's word (one alone taken as well).
+fn sj_parse_arc_progress(j : SnapJson) -> Array[(String, String, Int)] {
+  let out : Array[(String, String, Int)] = []
+  let one = fn() {
+    let mut cat = ""
+    let mut status = ""
+    let mut count = 0
+    while sj_next_key(j) {
+      if sj_key_eq(j, "category") { cat = sj_read_str(j, "") }
+      else if sj_key_eq(j, "status") { status = sj_read_str(j, "") }
+      else if sj_key_eq(j, "count") { count = sj_read_int(j, 0) }
+      else { sj_skip(j) }
+    }
+    if cat != "" { out.push((cat, status, count)) }
+  }
+  if j.r.peek() is Ok(json::ValueKind::Array) {
+    if sj_begin_array(j) { while sj_next_elem(j) { if sj_begin_object(j) { one() } } }
+  } else if sj_begin_object(j) { one() }
+  out
+}
+
 fn sj_parse_extensions(j : SnapJson) -> Array[ExtensionItem] {
   let out : Array[ExtensionItem] = []
   if !sj_begin_array(j) { return out }
@@ -1091,6 +1118,8 @@ pub fn parse_snapshot_packet(raw : String) -> SnapshotPacket {
   let mut has_archived_total = false
   let mut archived_tabs : Array[ArchivedTabItem] = []
   let mut tabs : Array[TabItem] = []
+  let mut arc_card = -1
+  let mut arc_progress : Option[Array[(String, String, Int)]] = None
   while sj_next_key(j) {
     if sj_key_eq(j, "overlayOnly") { is_ov_only = sj_read_bool(j, false) }
     else if sj_key_eq(j, "tabs") { tabs = sj_parse_tabs(j) }
@@ -1167,6 +1196,8 @@ pub fn parse_snapshot_packet(raw : String) -> SnapshotPacket {
       has_archived_total = j.got_val
     }
     else if sj_key_eq(j, "archivedTabs") { archived_tabs = sj_parse_archived_tabs(j) }
+    else if sj_key_eq(j, "arcImportCardDismissed") { arc_card = if sj_read_bool(j, false) { 1 } else { 0 } }
+    else if sj_key_eq(j, "arcImportProgress") { arc_progress = Some(sj_parse_arc_progress(j)) }
     else { sj_skip(j) }
   }
   if j.failed || json::finish(j.r, Ok(())) is Err(_) { return SnapshotPacket::Invalid }
@@ -1203,7 +1234,7 @@ pub fn parse_snapshot_packet(raw : String) -> SnapshotPacket {
     top_inset, leading_inset, overlay, omnibox_seq, omnibox_query, omnibox_matches,
     extensions, update_status, downloads, profiles, spaces, favorites, folders,
     archived_total_count: if has_archived_total { archived_total } else { archived_tabs.length() },
-    archived_tabs, tabs,
+    archived_tabs, tabs, arc_card, arc_progress,
   })
 }
 
@@ -1625,6 +1656,13 @@ pub struct SidebarStore {
   pub context_menu_spaces_open : signals::Signal[Bool]
   pub status_notice : signals::Signal[String]
   pub arc_import : signals::Signal[ArcImport]
+  ///| Import from Arc's switches: the kinds and the extensions switched off (each pill reads its own key alone), and
+  ///| each kind's word as it comes over.
+  pub arc_off : signals::Keyed[String]
+  pub arc_ext_off : signals::Keyed[String]
+  pub arc_words : Map[String, signals::Signal[String]]
+  ///| The snapshot's `arc_card` (-1 not known yet, 0 open, 1 put away).
+  pub arc_card : signals::Signal[Int]
   pub confirm_delete_profile_id : signals::Signal[String]
   pub confirm_delete_space_id : signals::Signal[String]
   pub rename_profile_id : signals::Signal[String]
@@ -1814,6 +1852,10 @@ pub fn SidebarStore::new(
     context_menu_spaces_open: signals::signal(false),
     status_notice: signals::signal(""),
     arc_import: signals::signal(arc_import_idle()),
+    arc_off: signals::keyed(),
+    arc_ext_off: signals::keyed(),
+    arc_words: arc_words_new(),
+    arc_card: signals::signal(-1),
     confirm_delete_profile_id: signals::signal(""),
     confirm_delete_space_id: signals::signal(""),
     rename_profile_id: signals::signal(""),
@@ -2116,7 +2158,7 @@ pub fn SidebarStore::handle_invoke_reply(
     self.popup_reply(method, origin_space_epoch, ok, payload_json)
     return
   }
-  if method.starts_with("arcImport") {
+  if method.starts_with("arcImport") || method == "setDefaultBrowser" {
     // (an answer from before a Profile switch is not this Profile's)
     if origin_profile == "" || origin_profile == self.active_profile_id.untracked() { arc_import_reply(self, method, ok, payload_json) }
     else { self.arc_import.set(arc_import_idle()) }
@@ -3074,6 +3116,8 @@ fn SidebarStore::apply_snapshot_inner(self : SidebarStore, snap : SidebarSnapsho
   }
   self.active_space_id.set(snap.active_space_id)
   self.is_off_the_record.set(snap.is_off_the_record)
+  self.arc_card.set(snap.arc_card)
+  match snap.arc_progress { Some(p) => arc_import_progress(self, p); None => () }
   let next_scope = if snap.favicon_scope != "" {
     snap.favicon_scope
   } else if snap.is_off_the_record {
