@@ -4,7 +4,7 @@
 // path the host resolves with `MenuModel::ActivatedAt`.
 //
 // Host contract (all JSON):
-// - push `{"pageMenuOnly":true,"menu":{"epoch","level","items","path","subRect","iconScope","darkMode"}}` to every
+// - push `{"pageMenuOnly":true,"menu":{"epoch","level","items","path","subRect","iconScope","darkMode","pivotX","pivotY"}}` to every
 //   level's surface. `epoch` is a positive integer the host bumps whenever the rows change (RebuildMenu); `subRect`
 //   is the open submenu's card in this level's window coordinates (for the aim triangle). A packet that does not
 //   hold (not JSON, no positive integer epoch, a level below 0 or past what the path reaches, a path entry that is not
@@ -67,6 +67,10 @@ pub struct PageMenuState {
   /// toolbar's icons: `FormatWindowExtensionIconKey`).
   pub icon_scope : String
   pub dark_mode : Option[Bool]
+  /// The point the card unfolds from (the pointer for the first level, the parent row's side for a submenu), as
+  /// shares of the card from its top left (`menu.pivotX`, `menu.pivotY`; 0.0 from a host that gives none).
+  pub pivot_x : Double
+  pub pivot_y : Double
 }
 
 /// The rows are the host's to change, and it bumps `epoch` whenever it does (their count stands in for a model given
@@ -75,16 +79,22 @@ pub impl Eq for PageMenuState {
   fn equal(self : PageMenuState, other : PageMenuState) -> Bool {
     self.epoch == other.epoch && self.items.length() == other.items.length() && self.level == other.level &&
     self.path == other.path && self.sub_rect == other.sub_rect && self.icon_scope == other.icon_scope &&
-    self.dark_mode == other.dark_mode
+    self.dark_mode == other.dark_mode && self.pivot_x == other.pivot_x && self.pivot_y == other.pivot_y
   }
 }
 
+/// The state with its point (`pivot_x`, `pivot_y`) left out: the host placing the open menu's window again tells
+/// another point for the same menu, which moves only its way in, never a step pending on its rows.
+fn page_menu_without_pivot(st : PageMenuState) -> PageMenuState {
+  PageMenuState::{ ..st, pivot_x: 0.0, pivot_y: 0.0 }
+}
+
 pub fn PageMenuState::empty() -> PageMenuState {
-  PageMenuState::{ epoch: -1, level: 0, items: [], path: [], sub_rect: (0.0, 0.0, 0.0, 0.0), icon_scope: "", dark_mode: None }
+  PageMenuState::{ epoch: -1, level: 0, items: [], path: [], sub_rect: (0.0, 0.0, 0.0, 0.0), icon_scope: "", dark_mode: None, pivot_x: 0.0, pivot_y: 0.0 }
 }
 
 pub fn PageMenuState::of(items : Array[PageMenuItem], path~ : Array[Int] = [], level~ : Int = 0, epoch~ : Int = 1) -> PageMenuState {
-  PageMenuState::{ epoch, level, items, path, sub_rect: (0.0, 0.0, 0.0, 0.0), icon_scope: "", dark_mode: None }
+  PageMenuState::{ epoch, level, items, path, sub_rect: (0.0, 0.0, 0.0, 0.0), icon_scope: "", dark_mode: None, pivot_x: 0.0, pivot_y: 0.0 }
 }
 
 pub let PAGE_MENU_PAD : Double = 8.0
@@ -431,6 +441,17 @@ pub fn parse_page_menu_json(raw : String) -> Option[PageMenuState] {
   Some(page_menu_state_of(mm).unwrap_or(PageMenuState::empty()))
 }
 
+/// One axis of the point the menu unfolds from (`menu.pivotX` / `menu.pivotY`), held to [0, 1]: 0.0 where the host
+/// gives none (an older host) or nothing finite. It only moves the motion's point, so it never empties the menu.
+fn page_menu_pivot_of(mm : json::JsonValue, key : String) -> Double {
+  let d = match json::obj_get(mm, key) {
+    Some(json::JsonValue::JInt(n)) => n.to_double()
+    Some(json::JsonValue::JFloat(f)) => f
+    _ => 0.0
+  }
+  if d.is_finite() { d.max(0.0).min(1.0) } else { 0.0 }
+}
+
 fn page_menu_state_of(mm : json::JsonValue) -> Option[PageMenuState] {
   guard json::obj_get(mm, "epoch") is Some(ej) else { return None }
   guard page_menu_int_of(ej, 1) is Some(epoch) else { return None }
@@ -481,7 +502,9 @@ fn page_menu_state_of(mm : json::JsonValue) -> Option[PageMenuState] {
     _ => None
   }
   // A level the path does not reach (past its open depth, or through a row that opens nothing) is no level of this model.
-  let st = PageMenuState::{ epoch, level, items, path, sub_rect, icon_scope, dark_mode }
+  let pivot_x = page_menu_pivot_of(mm, "pivotX")
+  let pivot_y = page_menu_pivot_of(mm, "pivotY")
+  let st = PageMenuState::{ epoch, level, items, path, sub_rect, icon_scope, dark_mode, pivot_x, pivot_y }
   if level > 0 && page_menu_level_items(st, level).length() == 0 { return None }
   Some(st)
 }
@@ -694,10 +717,10 @@ fn build_page_menu_card_with(
     let st = state.get()
     if path == st.path { return true }
     let next = PageMenuState::{ ..st, path }
-    own.v = Some(next)
+    own.v = Some(page_menu_without_pivot(next))
     state.set(next)
     invoke("pageMenuPath", page_menu_path_json(next.epoch, path))
-    state.get() == next
+    page_menu_without_pivot(state.get()) == page_menu_without_pivot(next)
   }
   parent.box(fn(card : view::View) -> Unit {
     let dark_c = signals::computed(fn(_prev) -> Bool { page_menu_dark(state.get(), lg::is_dark_in(card)) })
@@ -717,10 +740,10 @@ fn build_page_menu_card_with(
     let later = fn(ms : Double, f : () -> Unit) -> Unit {
       (stop_pending.v)()
       let ticket = drops.v
-      let st = state.get()
+      let st = page_menu_without_pivot(state.get())
       stop_pending.v = ui::after(card, ms, fn() {
         stop_pending.v = fn() { () }
-        if drops.v == ticket && state.get() == st { f() }
+        if drops.v == ticket && page_menu_without_pivot(state.get()) == st { f() }
       })
     }
     let light_row = fn(i : Int) -> Unit {
@@ -771,7 +794,8 @@ fn build_page_menu_card_with(
     .shadow(view::Live::By(fn() { if dark() { (2.8, 1.0, 0x00000066L) } else { (2.8, 1.0, 0x00000026L) } }))
     .shadow_outside(true)
     .on_wheel(fn(_w) { () })
-    // Each opening unfolds from the pointer's corner (a submenu from its row's side) as the sidebar's menus do: the
+    // Each opening unfolds from the point the host opened it from (`pivot_x`, `pivot_y`: the pointer, a submenu its
+    // parent row's side, wherever the card flipped or was held to the work area) as the sidebar's menus do: the
     // window is kept warm between menus, so its rows arriving is the opening, their going (the window parked, the host
     // pushing it empty first) its end; a submenu's level shown for another parent row is another. Rows the host builds
     // again while it is open (a new epoch, the same menu: RebuildMenu) are no new opening.
@@ -782,10 +806,11 @@ fn build_page_menu_card_with(
       for k in 0..<level.min(path.length()) { rows.push(path[k].to_string()) }
       rows.join(",")
     }
-    shell_ui::shell_menu_reveal(card, fn() { (0.0, 0.0) }, key_by=fn() { if shown() { "open:" + parent_rows() } else { "" } },
+    shell_ui::shell_menu_reveal(card, fn() { let st = state.get(); (st.pivot_x, st.pivot_y) }, key_by=fn() { if shown() { "open:" + parent_rows() } else { "" } },
       ready_by=fn() { shown() && (match card.laid_size_told() { Some(size) => size.1 > 0.0, None => false }) })
-    // Anything that changes the menu but this card's own step drops what is pending, as the pointer leaving does.
-    card.reacts(fn() { state.get() }, fn(st) {
+    // Anything that changes the menu but this card's own step drops what is pending, as the pointer leaving does (its
+    // point alone moving is no change of the menu).
+    card.reacts(fn() { page_menu_without_pivot(state.get()) }, fn(st) {
       match own.v {
         Some(mine) if mine == st => ()
         _ => drop_pending()
@@ -822,7 +847,7 @@ fn build_page_menu_card_with(
             if measured != last_measured.v {
               last_measured.v = measured
               invoke("pageMenuMeasured", measured)
-              if !card.alive() || state.untracked() != st { return }
+              if !card.alive() || page_menu_without_pivot(state.untracked()) != page_menu_without_pivot(st) { return }
             }
           }
         }
@@ -859,7 +884,7 @@ fn build_page_menu_card_with(
         reported.v = said
         invoke("pageMenuRow", said)
         // The host may answer at once with another menu: what was read before is not this one's.
-        if !card.alive() || state.untracked() != st { return }
+        if !card.alive() || page_menu_without_pivot(state.untracked()) != page_menu_without_pivot(st) { return }
       }
       if !shown && st.path.length() > level + 1 {
         let _ = set_path(page_menu_prefix(st.path, level + 1))
