@@ -1,10 +1,22 @@
 ///| The card a sidebar tab becomes once it is dragged out over the page (Arc 1.170, `kind = "drag_card"`): upright,
 ///| 135 x 175pt, while it is over this window (its edges split, its middle activates); 210 x 140pt on its side once it
-///| is out past the window (let go there, the tab opens in a new window). A 12pt-cornered plate (white on a light
-///| frame, #0D0D0F on a dark one) with a soft drop shadow, the site's 24pt icon in its middle and the title under it
-///| (two lines at most); on its side the site's name under the title too. Nothing else: no hint words, no badges.
-///| It eases between the two shapes over 180ms. Display only: the host's popup follows the pointer and takes no input.
+///| is out past the window (let go there, the tab opens in a new window, or joins the window it is over). A 20pt-cornered
+///| plate (white on a light frame, #0D0D0F on a dark one) with a soft drop shadow, the site's 24pt icon in its middle and
+///| the title under it (two lines at most); on its side the site's name under the title too. It eases between the two
+///| shapes over 180ms. Display only: the host's popup follows the pointer and takes no input.
+///|
+///| On its side, once the host has a still of the page (`thumbnailDataUrl`, a JPEG of at most 420 x 280 px), the
+///| card is that page, as Arc's is: the still fills the plate 8pt in from its edge (corners 20 - 8), covering it from
+///| its top left, where a page starts (a wide page cut at its right, a narrow one at its foot, never stretched), and it
+///| fades in over the icon and title in 180ms. Without a still (none yet, none to be had, a broken one) the card stays
+///| icon and title.
+///|
+///| Over another of the app's windows (`zone = "other_window"`) a dark capsule at the card's foot names the window the
+///| tab joins on release (`Move to “<title>”`, cut at its end with an ellipsis): two windows can lie one over another,
+///| and nothing else says which one takes the tab. Out over the desktop (`zone = "detach_new_window"`) the card on its
+///| side is all Arc shows, no words and no badge, and so is it here.
 
+import "codec"
 import "lg"
 import "motion"
 import "proto"
@@ -16,7 +28,7 @@ pub let DRAG_CARD_UPRIGHT_W : Double = 135.0
 pub let DRAG_CARD_UPRIGHT_H : Double = 175.0
 pub let DRAG_CARD_SIDEWAYS_W : Double = 210.0
 pub let DRAG_CARD_SIDEWAYS_H : Double = 140.0
-pub let DRAG_CARD_RADIUS : Double = 12.0
+pub let DRAG_CARD_RADIUS : Double = 20.0
 ///| Room round the widest and tallest card for its shadow: the host's popup is 210 + 2 x 18 by 175 + 2 x 18 (3 sigma of
 ///| the shadow below its 2pt drop).
 pub let DRAG_CARD_ROOM : Double = 18.0
@@ -24,6 +36,31 @@ pub let DRAG_CARD_LIGHT : Int64 = 0xFFFFFFFFL
 pub let DRAG_CARD_DARK : Int64 = 0x0D0D0FFFL
 pub let DRAG_CARD_LIGHT_INK : Int64 = 0x1D1D1FFFL
 pub let DRAG_CARD_DARK_INK : Int64 = 0xECECEFFFL
+
+///| The page's still on the plate: 8pt in from its edge, its corners concentric with the plate's (20 - 8 = 12). Both on the
+///| theme's corner ladder [28, 20, 12], as the corner rule holds a plate with something in its corners to it, and 12 is
+///| its floor for a box following a corner.
+pub let DRAG_CARD_INSET : Double = 8.0
+pub let DRAG_CARD_STILL_RADIUS : Double = DRAG_CARD_RADIUS - DRAG_CARD_INSET
+///| The largest still the host sends (px) and the longest data URL it makes of one (prefix and padding included).
+pub let DRAG_CARD_THUMB_MAX_W : Int = 420
+pub let DRAG_CARD_THUMB_MAX_H : Int = 280
+pub let DRAG_CARD_THUMB_URL_MAX : Int = 65536
+///| What the host's stills are: a JPEG, base64 in a data URL.
+pub let DRAG_CARD_THUMB_PREFIX : String = "data:image/jpeg;base64,"
+
+///| Where the card is: over another of the app's windows (released, the tab joins it), out over the desktop (released,
+///| the tab opens in a new window); anything else is over this window.
+pub let DRAG_CARD_ZONE_OTHER_WINDOW : String = "other_window"
+pub let DRAG_CARD_ZONE_NEW_WINDOW : String = "detach_new_window"
+
+///| The capsule naming the window the tab joins: 22pt tall, 10pt (8 + 2) in from the plate's foot and sides,
+///| near-black on light and dark.
+pub let DRAG_CARD_TARGET_H : Double = 22.0
+pub let DRAG_CARD_TARGET_GAP : Double = 8.0
+pub let DRAG_CARD_TARGET_FILL : Int64 = 0x1C1C1EEBL
+pub let DRAG_CARD_TARGET_DARK_FILL : Int64 = 0x2C2C2EF2L
+pub let DRAG_CARD_TARGET_INK : Int64 = 0xFFFFFFFFL
 
 #derive(Eq)
 pub struct DragCardState {
@@ -34,10 +71,29 @@ pub struct DragCardState {
   pub dark : Bool
   ///| Out past the window: the card on its side.
   pub sideways : Bool
+  ///| DRAG_CARD_ZONE_OTHER_WINDOW, DRAG_CARD_ZONE_NEW_WINDOW, or another (over this window).
+  pub zone : String
+  ///| The title of the window the tab joins over `other_window` ("" otherwise).
+  pub target_window_title : String
+  ///| The page's still (`data:image/jpeg;base64,...`, "" none) and its size in px (0 x 0 none).
+  pub thumbnail_url : String
+  pub thumbnail_w : Int
+  pub thumbnail_h : Int
 }
 
 pub fn DragCardState::empty() -> DragCardState {
-  DragCardState::{ title: "", url: "", icon_scope: "", dark: false, sideways: false }
+  DragCardState::{
+    title: "",
+    url: "",
+    icon_scope: "",
+    dark: false,
+    sideways: false,
+    zone: "",
+    target_window_title: "",
+    thumbnail_url: "",
+    thumbnail_w: 0,
+    thumbnail_h: 0,
+  }
 }
 
 pub fn drag_card_fill(s : DragCardState) -> Int64 {
@@ -58,6 +114,61 @@ pub fn drag_card_shadow(s : DragCardState) -> (Double, Double, Int64) {
   if s.dark { (5.0, 2.0, 0x00000080L) } else { (5.0, 2.0, 0x0000002EL) }
 }
 
+///| What lies under the still till it is decoded, and the hairline round it on a light plate (a white page on the white
+///| plate keeps its edge); none on a dark plate, where a light ring would stand between the page and the plate.
+pub fn drag_card_thumb_matte(s : DragCardState) -> Int64 {
+  if s.dark { 0x1C1C1EFFL } else { 0xF2F2F4FFL }
+}
+
+pub fn drag_card_thumb_edge(s : DragCardState) -> (Double, Int64) {
+  if s.dark { (0.0, 0L) } else { (1.0, 0x00000012L) }
+}
+
+///| Over another of the app's windows: the capsule names it.
+pub fn drag_card_joins_window(s : DragCardState) -> Bool {
+  s.zone == DRAG_CARD_ZONE_OTHER_WINDOW
+}
+
+///| The title of the window the tab joins ("" when it has none).
+pub fn drag_card_target_name(s : DragCardState) -> String {
+  s.target_window_title.trim()
+}
+
+///| What the capsule says: `Move to “<title>”` (`Move to Other Window` for a window with no title), cut at its end with
+///| an ellipsis where the card is too narrow for it.
+pub fn drag_card_target_words(s : DragCardState) -> String {
+  let name = drag_card_target_name(s)
+  if name == "" { "Move to Other Window" } else { "Move to \u{201C}" + name + "\u{201D}" }
+}
+
+pub fn drag_card_target_fill(s : DragCardState) -> Int64 {
+  if s.dark { DRAG_CARD_TARGET_DARK_FILL } else { DRAG_CARD_TARGET_FILL }
+}
+
+pub fn drag_card_target_edge(s : DragCardState) -> (Double, Int64) {
+  if s.dark { (1.0, 0xFFFFFF1FL) } else { (0.0, 0L) }
+}
+
+///| The JPEG of a still the host sent, when it is one: a `data:image/jpeg;base64,` URL no longer than the host makes,
+///| standard base64 that decodes to a JPEG (FF D8 FF), of a size the host sends (0 < w <= 420, 0 < h <= 280). None for
+///| anything else (no still, a broken or foreign one): the card then stays icon and title.
+pub fn drag_card_thumbnail_bytes(url : String, w : Int, h : Int) -> Option[Bytes] {
+  if w <= 0 || h <= 0 || w > DRAG_CARD_THUMB_MAX_W || h > DRAG_CARD_THUMB_MAX_H {
+    return None
+  }
+  let n = DRAG_CARD_THUMB_PREFIX.length()
+  if url.length() <= n || url.length() > DRAG_CARD_THUMB_URL_MAX || !url.starts_with(DRAG_CARD_THUMB_PREFIX) {
+    return None
+  }
+  match codec::from_base64_exact(url.slice(n, url.length())) {
+    Some(b) if b.length() >= 4 && b[0] == 0xFF.to_byte() && b[1] == 0xD8.to_byte() && b[2] == 0xFF.to_byte() => Some(b)
+    _ => None
+  }
+}
+
+// Each still handed over under a key of its own, so a new one never shows the one before while it is decoded.
+let drag_card_thumb_seq : signals::Ref[Int] = ui::ref_new(0)
+
 fn drag_card_lerp(a : Double, b : Double, t : Double) -> Double {
   a + (b - a) * t
 }
@@ -72,6 +183,11 @@ pub fn build_drag_card(root : view::View, state : signals::Signal[DragCardState]
   // 0 upright, 1 on its side; the first shape is shown at once.
   let turn = motion::NodeWay::new(0.0)
   let turned = signals::ref_new(false)
+  // 0 icon and title, 1 the page's still; the first is shown at once.
+  let face = motion::NodeWay::new(0.0)
+  let faced = signals::ref_new(false)
+  // The image key the still is handed over as ("" none).
+  let thumb_key : signals::Signal[String] = signals::signal("")
   let _ = root.box(fn(card : view::View) -> Unit {
     card.reacts(fn() { if state.get().sideways { 1.0 } else { 0.0 } }, fn(to : Double) -> Unit {
       if turned.v {
@@ -81,46 +197,159 @@ pub fn build_drag_card(root : view::View, state : signals::Signal[DragCardState]
         turned.v = true
       }
     }, at_start=true)
+    card.reacts(fn() {
+      let s = state.get()
+      (s.thumbnail_url, s.thumbnail_w, s.thumbnail_h)
+    }, fn(still : (String, Int, Int)) -> Unit {
+      let before = thumb_key.untracked()
+      match drag_card_thumbnail_bytes(still.0, still.1, still.2) {
+        Some(jpeg) => {
+          drag_card_thumb_seq.v = drag_card_thumb_seq.v + 1
+          // (`mem:`: a key only bytes handed over show, never looked for as a file or an address)
+          let key = "mem:dragcard-still:\{drag_card_thumb_seq.v}"
+          ui::add_image(key, jpeg)
+          thumb_key.set(key)
+        }
+        None => thumb_key.set("")
+      }
+      if before != "" {
+        ui::forget_image(before)
+      }
+    }, at_start=true)
+    let _ = card.owns(fn() {
+      let k = thumb_key.untracked()
+      if k != "" {
+        ui::forget_image(k)
+      }
+    })
+    let still_shown = fn() -> Bool { state.get().sideways && thumb_key.get() != "" }
+    card.reacts(fn() { if still_shown() { 1.0 } else { 0.0 } }, fn(to : Double) -> Unit {
+      if faced.v {
+        face.go(card, to, shell_spec(180.0, ease=shell_ease()))
+      } else {
+        face.put(to)
+        faced.v = true
+      }
+    }, at_start=true)
     let t = fn() -> Double { if ui::reduced_motion() { turn.target() } else { turn.shown(card) } }
+    let f = fn() -> Double { if ui::reduced_motion() { face.target() } else { face.shown(card) } }
+    let joins = fn() -> Bool { drag_card_joins_window(state.get()) }
     let _ = card
     .width(view::Live::By(fn() { Some(drag_card_lerp(DRAG_CARD_UPRIGHT_W, DRAG_CARD_SIDEWAYS_W, t())) }))
     .height(view::Live::By(fn() { Some(drag_card_lerp(DRAG_CARD_UPRIGHT_H, DRAG_CARD_SIDEWAYS_H, t())) }))
     .shrink(view::Live::Is(0.0))
     .radius(view::Live::Is(DRAG_CARD_RADIUS))
     .clips(view::Live::Is(true))
-    .padding(view::Live::Is((14.0, 14.0, 14.0, 14.0)))
-    .gap(view::Live::Is(8.0))
-    .center()
     .points(view::Live::Is(false))
     .ground(view::Live::By(fn() { drag_card_fill(state.get()) }))
     .edge(view::Live::By(fn() { drag_card_edge(state.get()) }))
     .shadow(view::Live::By(fn() { drag_card_shadow(state.get()) }))
     .shadow_outside(view::Live::Is(true))
-    let _ = shell_favicon_tile(
-      card,
-      fn() { state.get().url },
-      size=SP_24,
-      scope_by=fn() { state.get().icon_scope },
-      dark_by=fn() { state.get().dark },
-    )
-    let _ = <ui::Text
-      in={card}
-      size={12.0}
-      weight={500}
-      lines={2}
-      center={true}
-      color_by=>{drag_card_ink(state.get())}
-      text_by=>{state.get().title}
-    />
-    card.show(fn() { state.get().sideways && proto::favicon_host_key(state.get().url) != "" }, contents=true, fn(site : view::View) -> Unit {
+    // Icon and title (and the site's name on its side), room kept at their foot for the capsule: laid out at once at
+    // the size of the shape the card turns to, in its middle (the plate cuts what is past it while it grows), so no
+    // word slides or wraps again as it turns and none stops dead where the turn ends (an ellipsis let go of bit by bit).
+    let _ = card.box(fn(info : view::View) -> Unit {
+      let _ = info
+      .over_at(view::Live::By(fn() {
+        let side = state.get().sideways
+        let dx = (drag_card_lerp(DRAG_CARD_UPRIGHT_W, DRAG_CARD_SIDEWAYS_W, t()) -
+          (if side { DRAG_CARD_SIDEWAYS_W } else { DRAG_CARD_UPRIGHT_W })) / 2.0
+        let dy = (drag_card_lerp(DRAG_CARD_UPRIGHT_H, DRAG_CARD_SIDEWAYS_H, t()) -
+          (if side { DRAG_CARD_SIDEWAYS_H } else { DRAG_CARD_UPRIGHT_H })) / 2.0
+        (Some(dx), Some(dy), Some(dx), Some(dy))
+      }))
+      .padding(view::Live::By(fn() {
+        let foot = if joins() { DRAG_CARD_TARGET_H + DRAG_CARD_TARGET_GAP * 2.0 } else { 14.0 }
+        (14.0, 14.0, 14.0, foot)
+      }))
+      .gap(view::Live::Is(8.0))
+      .center()
+      .points(view::Live::Is(false))
+      .alpha(view::Live::By(fn() { 1.0 - f() }))
+      let _ = shell_favicon_tile(
+        info,
+        fn() { state.get().url },
+        size=SP_24,
+        scope_by=fn() { state.get().icon_scope },
+        dark_by=fn() { state.get().dark },
+      )
       let _ = <ui::Text
-        in={site}
-        size={11.0}
-        lines={1}
+        in={info}
+        size={12.0}
+        weight={500}
+        lines={2}
         center={true}
-        color_by=>{lg::alpha(drag_card_ink(state.get()), 0.66)}
-        text_by=>{proto::favicon_host_key(state.get().url)}
+        color_by=>{drag_card_ink(state.get())}
+        text_by=>{state.get().title}
       />
+      info.show(fn() {
+        let s = state.get()
+        s.sideways && !drag_card_joins_window(s) && proto::favicon_host_key(s.url) != ""
+      }, contents=true, fn(site : view::View) -> Unit {
+        let _ = <ui::Text
+          in={site}
+          size={11.0}
+          lines={1}
+          center={true}
+          color_by=>{lg::alpha(drag_card_ink(state.get()), 0.66)}
+          text_by=>{proto::favicon_host_key(state.get().url)}
+        />
+      })
+    })
+    // The page's still, 8pt in from the plate's edge, covering its room from its top left.
+    card.show(fn() { thumb_key.get() != "" }, at_once=true, fn(still : view::View) -> Unit {
+      let _ = still
+      .over(view::Live::Is(true), edges=(
+        Some(DRAG_CARD_INSET),
+        Some(DRAG_CARD_INSET),
+        Some(DRAG_CARD_INSET),
+        Some(DRAG_CARD_INSET),
+      ))
+      .radius(view::Live::Is(DRAG_CARD_STILL_RADIUS))
+      .points(view::Live::Is(false))
+      .ground(view::Live::By(fn() { drag_card_thumb_matte(state.get()) }))
+      .edge(view::Live::By(fn() { drag_card_thumb_edge(state.get()) }))
+      .alpha(view::Live::By(f))
+      .image(view::Live::By(fn() -> Option[(String, String, Int)] {
+        let k = thumb_key.get()
+        if k == "" { None } else { Some((k, "", 0)) }
+      }))
+      .image_covers_at(view::Live::Is(Some((0.0, 0.0))))
+      .image_fades(view::Live::Is(true))
+    })
+    // Over another window: the capsule naming it, centred at the plate's foot.
+    card.show(joins, at_once=true, fn(foot : view::View) -> Unit {
+      let _ = foot
+      .over(view::Live::Is(true), edges=(
+        Some(DRAG_CARD_TARGET_GAP + 2.0),
+        None,
+        Some(DRAG_CARD_TARGET_GAP + 2.0),
+        Some(DRAG_CARD_TARGET_GAP + 2.0),
+      ))
+      .row(view::Live::Is(true))
+      .center()
+      .points(view::Live::Is(false))
+      let _ = foot.box(fn(cap : view::View) -> Unit {
+        let _ = cap
+        .row(view::Live::Is(true))
+        .height(view::Live::Is(Some(DRAG_CARD_TARGET_H)))
+        .shrink(view::Live::Is(1.0))
+        .min_width(view::Live::Is(Some(0.0)))
+        .padding(view::Live::Is((9.0, 0.0, 9.0, 0.0)))
+        .radius(view::Live::Is(DRAG_CARD_TARGET_H / 2.0))
+        .center()
+        .points(view::Live::Is(false))
+        .ground(view::Live::By(fn() { drag_card_target_fill(state.get()) }))
+        .edge(view::Live::By(fn() { drag_card_target_edge(state.get()) }))
+        let _ = <ui::Text
+          in={cap}
+          size={11.0}
+          weight={600}
+          lines={1}
+          color={DRAG_CARD_TARGET_INK}
+          text_by=>{drag_card_target_words(state.get())}
+        />
+      })
     })
   })
 }

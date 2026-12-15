@@ -118,3 +118,338 @@ test "Drag card: neutral ink that reads on its plate, never hint words" {
     panic("Arc's plates: pure white, matte #0D0D0F")
   }
 }
+
+// A 24 x 16 JPEG (an orange bar over a pale page), as the host sends a page's still.
+let STILL_JPEG_B64 : String = "/9j/4AAQSkZJRgABAgAAAQABAAD//gAPTGF2YzYzLjEuMTAyAP/bAEMACBAQExATFhYWFhYWGhgaGxsbGhoaGhsbGx0dHSIiIh0dHRsbHR0gICIiJSYlIyMiIyYmKCgoMDAuLjg4OkVFU//EAFsAAQEBAAAAAAAAAAAAAAAAAAAGBwEBAQAAAAAAAAAAAAAAAAAAAAUQAAIDAQEAAAAAAAAAAAAAAAADAhXSUpERAAEEAwEAAAAAAAAAAAAAAACiAhQEUtLRU//AABEIABAAGAMBIgACEQADEQD/2gAMAwEAAhEDEQA/ANIqkdN9jkVSOm+xyUwJ8Kvgp3SlOs+iW6kzVI6b7HIqkdN9jkpgIVfBTuidZ9Et1P/Z"
+
+fn still_url() -> String {
+  DRAG_CARD_THUMB_PREFIX + STILL_JPEG_B64
+}
+
+fn with_still(s : DragCardState, w : Int, h : Int) -> DragCardState {
+  { ..s, thumbnail_url: still_url(), thumbnail_w: w, thumbnail_h: h }
+}
+
+// The still as drawn (x, y, w, h, fill): the matte under it, the one filled rect the plate's inset leaves.
+fn still_rect(t : ui::Tester, plate : (Double, Double, Double, Double, Int64)) -> Option[(Double, Double, Double, Double, Int64)] {
+  for r in t.drawn_rects() {
+    if (r.2 - (plate.2 - 2.0 * DRAG_CARD_INSET)).abs() <= 0.5 && (r.3 - (plate.3 - 2.0 * DRAG_CARD_INSET)).abs() <= 0.5 {
+      return Some(r)
+    }
+  }
+  None
+}
+
+// How opaque the words drawn as  are (-1 none drawn).
+fn word_alpha(t : ui::Tester, s : String) -> Double {
+  for w in t.words() {
+    if w.0 == s {
+      return w.5
+    }
+  }
+  -1.0
+}
+
+fn has_words_starting(t : ui::Tester, s : String) -> Bool {
+  for w in t.words() {
+    if w.0.starts_with(s) && w.5 > 0.01 {
+      return true
+    }
+  }
+  false
+}
+
+fn still_key_ready() -> Bool {
+  for i in 1..<4097 {
+    if ui::image_bytes_for("mem:dragcard-still:\{i}") is Some(_) {
+      return true
+    }
+  }
+  false
+}
+
+test "Drag card still: only a JPEG data URL of a size the host sends is taken, anything else is no still" {
+  let url = still_url()
+  match drag_card_thumbnail_bytes(url, 420, 280) {
+    Some(b) => if b.length() != 282 || b[0] != 0xFF.to_byte() || b[1] != 0xD8.to_byte() { panic("the JPEG's own bytes") }
+    None => panic("a JPEG data URL of 420 x 280 is a still")
+  }
+  let none = fn(u : String, w : Int, h : Int, why : String) {
+    if drag_card_thumbnail_bytes(u, w, h) is Some(_) {
+      panic("no still: " + why)
+    }
+  }
+  none("", 0, 0, "none sent")
+  none(url, 0, 0, "no size")
+  none(url, 420, 0, "no height")
+  none(url, 421, 280, "wider than the host sends")
+  none(url, 420, 281, "taller than the host sends")
+  none(url, -3, 120, "a negative size")
+  none(DRAG_CARD_THUMB_PREFIX, 200, 120, "a prefix with nothing after it")
+  none("data:image/png;base64," + STILL_JPEG_B64, 200, 120, "not the host's JPEG")
+  none("https://example.com/still.jpg", 200, 120, "not a data URL")
+  none(DRAG_CARD_THUMB_PREFIX + "%%%not*base64%%%", 200, 120, "broken base64")
+  none(DRAG_CARD_THUMB_PREFIX + "iVBORw0KGgoAAAANSUhEUg==", 200, 120, "a PNG's bytes under a JPEG's name")
+  let mut long = DRAG_CARD_THUMB_PREFIX + STILL_JPEG_B64
+  while long.length() <= DRAG_CARD_THUMB_URL_MAX {
+    long = long + "AAAA"
+  }
+  none(long, 200, 120, "longer than the host ever makes")
+}
+
+test "Drag card still: on its side the page's still fills the plate 8pt in and fades in over icon and title, light and dark" {
+  test_state::isolated(fn() {
+    let state = signals::signal({ ..DragCardState::empty(), title: "Hacker News", url: "https://news.ycombinator.com/", sideways: true })
+    let t = card_case(state)
+    t.draw()
+    t.frames(2, ms=16.0)
+    let plate = card_plate(t)
+    if still_rect(t, plate) is Some(_) || word_alpha(t, "Hacker News") < 0.99 {
+      panic("no still yet: icon and title, at full strength")
+    }
+    // The still comes (the host's first move): it fades in over 180ms, not at once.
+    state.set(with_still(state.get(), 420, 280))
+    t.frames(3, ms=16.0)
+    let a = word_alpha(t, "Hacker News")
+    if !(a > 0.05 && a < 0.95) {
+      panic("the title fades as the still comes in: \{a} three frames in")
+    }
+    t.frames(20, ms=16.0)
+    check_card(t, DRAG_CARD_SIDEWAYS_W, DRAG_CARD_SIDEWAYS_H, DRAG_CARD_LIGHT, "drag card still light")
+    let p = card_plate(t)
+    match still_rect(t, p) {
+      Some(r) => {
+        if (r.0 - (p.0 + DRAG_CARD_INSET)).abs() > 0.5 || (r.1 - (p.1 + DRAG_CARD_INSET)).abs() > 0.5 {
+          panic("the still lies 8pt in from the plate: \{r.0},\{r.1} in \{p.0},\{p.1}")
+        }
+        if r.4 != drag_card_thumb_matte(state.get()) {
+          panic("a matte under the still till it is decoded")
+        }
+        // Concentric with the plate: the still's corners are the plate's less the inset.
+        let mut seen = 0
+        for c in t.drawn_rect_corners() {
+          if (c.2 - r.2).abs() <= 0.5 && (c.3 - r.3).abs() <= 0.5 {
+            seen = seen + 1
+            let k = c.5
+            if (k.0 - (DRAG_CARD_RADIUS - DRAG_CARD_INSET)).abs() > 0.01 || k.0 != k.1 || k.1 != k.2 || k.2 != k.3 {
+              panic("the still's corners follow the plate's: \{k.0},\{k.1},\{k.2},\{k.3}")
+            }
+          }
+          if (c.2 - p.2).abs() <= 0.5 && (c.3 - p.3).abs() <= 0.5 {
+            seen = seen + 1
+            if (c.5.0 - DRAG_CARD_RADIUS).abs() > 0.01 {
+              panic("the plate is \{DRAG_CARD_RADIUS} round: \{c.5.0}")
+            }
+          }
+        }
+        if seen < 2 {
+          panic("the plate and the still drawn rounded: \{seen}")
+        }
+      }
+      None => panic("the still is drawn on its side")
+    }
+    if word_alpha(t, "Hacker News") > 0.01 {
+      panic("the still covers the title once in")
+    }
+    if !still_key_ready() {
+      panic("the still's JPEG handed over to be drawn")
+    }
+    state.set({ ..state.get(), dark: true })
+    t.frames(2, ms=16.0)
+    check_card(t, DRAG_CARD_SIDEWAYS_W, DRAG_CARD_SIDEWAYS_H, DRAG_CARD_DARK, "drag card still dark")
+    t.dispose()
+  })
+}
+
+test "Drag card still: wide, 3:2 and narrow (split) stills all fill the same room, upright shows none, as Arc's" {
+  test_state::isolated(fn() {
+    let state = signals::signal({ ..DragCardState::empty(), title: "MDN Web Docs", url: "https://developer.mozilla.org/" })
+    let t = card_case(state)
+    t.draw()
+    t.frames(2, ms=16.0)
+    // Upright over this window: icon and title, the still kept for when it turns.
+    state.set(with_still(state.get(), 420, 280))
+    t.frames(20, ms=16.0)
+    check_card(t, DRAG_CARD_UPRIGHT_W, DRAG_CARD_UPRIGHT_H, DRAG_CARD_LIGHT, "drag card still upright")
+    if word_alpha(t, "MDN Web Docs") < 0.99 {
+      panic("upright the card is icon and title")
+    }
+    for size in [(420, 280), (420, 236), (186, 280), (397, 219)] {
+      state.set({ ..with_still(state.get(), size.0, size.1), sideways: true })
+      t.frames(20, ms=16.0)
+      let label = "drag card still \{size.0}x\{size.1}"
+      check_card(t, DRAG_CARD_SIDEWAYS_W, DRAG_CARD_SIDEWAYS_H, DRAG_CARD_LIGHT, label)
+      match still_rect(t, card_plate(t)) {
+        Some(_) => ()
+        None => panic(label + ": the still covers the room 8pt in, whatever its proportions")
+      }
+      state.set({ ..state.get(), sideways: false })
+      t.frames(20, ms=16.0)
+      if word_alpha(t, "MDN Web Docs") < 0.99 {
+        panic(label + ": back upright, icon and title again")
+      }
+    }
+    t.dispose()
+  })
+}
+
+test "Drag card still: a broken still is no still, and a still let go of is forgotten" {
+  test_state::isolated(fn() {
+    let state = signals::signal({
+      ..DragCardState::empty(),
+      title: "Example Domain",
+      url: "https://example.com/",
+      sideways: true,
+      thumbnail_url: DRAG_CARD_THUMB_PREFIX + "%%%",
+      thumbnail_w: 200,
+      thumbnail_h: 120,
+    })
+    let t = card_case(state)
+    t.draw()
+    t.frames(20, ms=16.0)
+    check_card(t, DRAG_CARD_SIDEWAYS_W, DRAG_CARD_SIDEWAYS_H, DRAG_CARD_LIGHT, "drag card broken still")
+    if still_rect(t, card_plate(t)) is Some(_) || word_alpha(t, "Example Domain") < 0.99 || still_key_ready() {
+      panic("a broken still: icon, title and site, nothing handed over")
+    }
+    state.set(with_still(state.get(), 200, 120))
+    t.frames(20, ms=16.0)
+    if !still_key_ready() {
+      panic("a good one after it is taken")
+    }
+    // The drag over: the host's next card has no still, and the last one's JPEG is let go of.
+    state.set({ ..state.get(), thumbnail_url: "", thumbnail_w: 0, thumbnail_h: 0 })
+    t.frames(20, ms=16.0)
+    if still_key_ready() || word_alpha(t, "Example Domain") < 0.99 {
+      panic("no still: forgotten, icon and title back")
+    }
+    state.set(with_still(state.get(), 200, 120))
+    t.frames(2, ms=16.0)
+    t.dispose()
+    if still_key_ready() {
+      panic("the card gone: its still forgotten")
+    }
+  })
+}
+
+test "Drag card over another window: a capsule at its foot names the window, cut inside the card, light and dark" {
+  test_state::isolated(fn() {
+    let state = signals::signal({
+      ..DragCardState::empty(),
+      title: "Hacker News",
+      url: "https://news.ycombinator.com/",
+      sideways: true,
+      zone: DRAG_CARD_ZONE_OTHER_WINDOW,
+      target_window_title: "Research",
+    })
+    let t = card_case(state)
+    t.draw()
+    t.frames(20, ms=16.0)
+    check_card(t, DRAG_CARD_SIDEWAYS_W, DRAG_CARD_SIDEWAYS_H, DRAG_CARD_LIGHT, "drag card joins light")
+    if word_alpha(t, "Move to \u{201C}Research\u{201D}") < 0.99 {
+      panic("the capsule names the window the tab joins")
+    }
+    if word_alpha(t, "news.ycombinator.com") > 0.0 {
+      panic("the capsule takes the site name's place")
+    }
+    // With the page's still, and with a title far past the card.
+    state.set({
+      ..with_still(state.get(), 420, 236),
+      target_window_title: "A Window Whose Title Runs On Well Past Anything A Card This Size Could Hold",
+    })
+    t.frames(20, ms=16.0)
+    for dark in [false, true] {
+      state.set({ ..state.get(), dark: dark })
+      t.frames(2, ms=16.0)
+      let label = if dark { "drag card joins long dark" } else { "drag card joins long light" }
+      check_card(t, DRAG_CARD_SIDEWAYS_W, DRAG_CARD_SIDEWAYS_H, if dark { DRAG_CARD_DARK } else { DRAG_CARD_LIGHT }, label)
+      let p = card_plate(t)
+      let mut found = false
+      for w in t.words() {
+        if w.5 > 0.01 && w.0.starts_with("Move to") {
+          found = true
+          if w.1 < p.0 + DRAG_CARD_INSET - 0.5 || w.1 + w.3 > p.0 + p.2 - DRAG_CARD_INSET + 0.5 || w.2 + w.4 > p.1 + p.3 - DRAG_CARD_INSET + 0.5 {
+            panic(label + ": \"\{w.0}\" at \{w.1},\{w.2} \{w.3}x\{w.4} leaves the card \{p.0},\{p.1} \{p.2}x\{p.3}")
+          }
+        }
+      }
+      if !found {
+        panic(label + ": the capsule drawn over the still")
+      }
+    }
+    t.dispose()
+  })
+}
+
+test "Drag card out over the desktop: on its side and nothing more, no hint words, no badge (as Arc's)" {
+  test_state::isolated(fn() {
+    let state = signals::signal({
+      ..DragCardState::empty(),
+      title: "Hacker News",
+      url: "https://news.ycombinator.com/",
+      sideways: true,
+      zone: DRAG_CARD_ZONE_NEW_WINDOW,
+    })
+    let t = card_case(state)
+    t.draw()
+    t.frames(20, ms=16.0)
+    check_card(t, DRAG_CARD_SIDEWAYS_W, DRAG_CARD_SIDEWAYS_H, DRAG_CARD_LIGHT, "drag card new window")
+    for w in t.words() {
+      // (the site's letter tile while it has no icon: one letter)
+      if w.5 > 0.01 && w.0 != "Hacker News" && w.0 != "news.ycombinator.com" && w.0.length() > 1 {
+        panic("only the title and the site out over the desktop, not \"\{w.0}\"")
+      }
+    }
+    // A window with no title: named for what it is, no quotes round nothing.
+    state.set({ ..state.get(), zone: DRAG_CARD_ZONE_OTHER_WINDOW, target_window_title: "  " })
+    t.frames(2, ms=16.0)
+    if word_alpha(t, "Move to Other Window") < 0.99 {
+      panic("an untitled window: Move to Other Window")
+    }
+    // Back over a window that takes it: the capsule comes; out again: it goes.
+    state.set({ ..state.get(), zone: DRAG_CARD_ZONE_OTHER_WINDOW, target_window_title: "Inbox" })
+    t.frames(2, ms=16.0)
+    if !has_words_starting(t, "Move to") {
+      panic("over another window the capsule says so")
+    }
+    state.set({ ..state.get(), zone: DRAG_CARD_ZONE_NEW_WINDOW, target_window_title: "" })
+    t.frames(2, ms=16.0)
+    if has_words_starting(t, "Move to") {
+      panic("out over the desktop the capsule is gone")
+    }
+    t.dispose()
+  })
+}
+
+test "Drag card: as it turns no word slides or wraps again, so none stops dead where the turn ends" {
+  test_state::isolated(fn() {
+    let state = signals::signal({
+      ..DragCardState::empty(),
+      title: "Show HN: A logic puzzle game where you guide lasers with mirrors and portals",
+      url: "https://news.ycombinator.com/",
+    })
+    let t = card_case(state)
+    t.draw()
+    t.frames(2, ms=16.0)
+    for side in [true, false] {
+      state.set({ ..state.get(), sideways: side })
+      t.frame()
+      let first : Map[String, (Double, Double)] = Map::new()
+      for w in t.words() {
+        first[w.0] = (w.1, w.3)
+      }
+      for _ in 0..<14 {
+        t.frames(1, ms=16.0)
+        for w in t.words() {
+          match first.get(w.0) {
+            Some(at) =>
+            if (at.0 - w.1).abs() > 0.5 || (at.1 - w.3).abs() > 0.5 {
+              panic("\"\{w.0}\" moved from \{at.0} (\{at.1} wide) to \{w.1} (\{w.3} wide) as the card turned")
+            }
+            None => panic("\"\{w.0}\" came in the middle of the turn")
+          }
+        }
+      }
+    }
+    t.dispose()
+  })
+}

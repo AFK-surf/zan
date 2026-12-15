@@ -23,6 +23,34 @@ test "Drag card wire JSON decodes the host's card; other payloads are not its" {
   })
 }
 
+test "Drag card wire JSON: a tear-off V2 host's zone, target window and page still; an older host's card has none" {
+  with_zan_test_signal_checks(fn() {
+    let raw = "{\"dragCardOnly\":true,\"dragCard\":{\"title\":\"Hacker News\",\"url\":\"https://news.ycombinator.com/\",\"sideways\":true,\"zone\":\"other_window\",\"targetWindowId\":\"w7\",\"targetWindowTitle\":\"Research\",\"thumbnailDataUrl\":\"data:image/jpeg;base64,/9j/4AAQ\",\"thumbnailWidth\":397,\"thumbnailHeight\":219}}"
+    match parse_drag_card_json(raw) {
+      Some(s) =>
+        if s.zone != shell_ui::DRAG_CARD_ZONE_OTHER_WINDOW || s.target_window_title != "Research" ||
+          s.thumbnail_url != "data:image/jpeg;base64,/9j/4AAQ" || s.thumbnail_w != 397 || s.thumbnail_h != 219 {
+          panic("tear-off V2 fields mismatch")
+        }
+      None => panic("parse_drag_card_json must decode the V2 host's payload")
+    }
+    let old = "{\"dragCardOnly\":true,\"dragCard\":{\"title\":\"MDN Web Docs\",\"sideways\":true}}"
+    match parse_drag_card_json(old) {
+      Some(s) =>
+        if s.zone != "" || s.target_window_title != "" || s.thumbnail_url != "" || s.thumbnail_w != 0 || s.thumbnail_h != 0 {
+          panic("an older host's card: no zone, no target, no still")
+        }
+      None => panic("an older host's card still decodes")
+    }
+    // Wrong types are none of them (a host's bug never shows as a broken card).
+    let odd = "{\"dragCardOnly\":true,\"dragCard\":{\"zone\":7,\"targetWindowTitle\":null,\"thumbnailDataUrl\":false,\"thumbnailWidth\":\"420\"}}"
+    match parse_drag_card_json(odd) {
+      Some(s) => if s != shell_ui::DragCardState::empty() { panic("mistyped fields fall back to none") }
+      None => panic("a card payload with mistyped fields is still the card's")
+    }
+  })
+}
+
 test "Drag card surface: attached as drag_card, its pushes reach its card and nothing else's" {
   with_zan_test_globals(fn() {
     install_surface_hooks()
