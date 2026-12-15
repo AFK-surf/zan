@@ -1,0 +1,310 @@
+import "lg"
+import "proto"
+import "signals"
+import "ui"
+import "view"
+import "test_state"
+
+fn ste_theme(n : Int) -> proto::SpaceTheme {
+  let spots = [(0.18, 0.10), (0.92, 0.30), (0.10, 0.62)]
+  let points : Array[proto::SpaceThemePoint] = []
+  for i in 0..<n {
+    points.push(proto::space_theme_point_at(spots[i].0, spots[i].1))
+  }
+  proto::SpaceTheme::{ ..proto::space_theme_unset(), points, grain: 0.6, intensity: 0.5 }
+}
+
+struct SteCase {
+  t : ui::Tester
+  open : signals::Signal[Bool]
+  kept : signals::Signal[proto::SpaceTheme]
+  changes : Array[(String, proto::SpaceTheme)]
+  closes : signals::Ref[Int]
+}
+
+fn ste_case(theme : proto::SpaceTheme, dark : Bool, anchor~ : Option[(Double, Double, Double, Double)] = None) -> SteCase {
+  lg::set_dark(Some(dark))
+  let open = signals::signal(true)
+  let kept = signals::signal_by(theme, same=fn(a : proto::SpaceTheme, b : proto::SpaceTheme) { a.same(b) })
+  let changes : Array[(String, proto::SpaceTheme)] = []
+  let closes : signals::Ref[Int] = ui::ref_new(0)
+  let t = ui::Tester::tree(fn(root : view::View) -> Unit {
+    let _ = root.fill()
+    build_space_theme_editor(root, SpaceThemeEditorProps::{
+      open: fn() { open.get() },
+      space_id: fn() { "sp-a" },
+      theme: fn() { kept.get() },
+      dark: fn() { dark },
+      anchor: fn() { anchor },
+      on_change: fn(sid, t) { changes.push((sid, t)) },
+      on_close: fn() {
+        closes.v += 1
+        open.set(false)
+      },
+    })
+  }, w=960.0, h=640.0, theme=lg::ui_theme)
+  t.draw()
+  t.frames(30, ms=16.0)
+  SteCase::{ t, open, kept, changes, closes }
+}
+
+fn ste_look(c : SteCase, label : String) -> Unit {
+  lg::assert_apple_ui(c.t, label~)
+  c.t.assert_shadow_clip(sigma=2.5, include_viewport=true, label~)
+  let faults = c.t.contrast_faults()
+  if faults.length() != 0 {
+    panic(label + ": " + faults.join(" | "))
+  }
+}
+
+test "Space theme editor: the theme panel in light and dark, every control named and readable" {
+  test_state::isolated(fn() {
+    for dark in [false, true] {
+      let c = ste_case(ste_theme(3), dark)
+      let t = c.t
+      let panel = t.get(view::Role::Dialog, label="Space Theme")
+      debug_assert((panel.rect.2 - 356.0).abs() < 0.5 && (panel.rect.3 - 508.0).abs() < 0.5, "a 356 x 508 panel")
+      // No sidebar: in the middle of the window.
+      debug_assert((panel.rect.0 - 302.0).abs() < 0.5 && (panel.rect.1 - 66.0).abs() < 0.5, "centered without an anchor")
+      debug_assert(t.get(view::Role::Radio, label="Automatic Appearance", selected=true).rect.2 == 32.0, "auto chosen")
+      let _ = t.get(view::Role::Radio, label="Light Appearance", selected=false)
+      let _ = t.get(view::Role::Radio, label="Dark Appearance", selected=false)
+      debug_assert(t.get(view::Role::Button, label="Add Color").disabled, "+ stops at three colors")
+      debug_assert(!t.get(view::Role::Button, label="Remove Color").disabled, "− with three colors")
+      debug_assert(t.get(view::Role::Button, label="Previous Themes").disabled, "first page")
+      let _ = t.get(view::Role::Button, label="Theme Paper")
+      let _ = t.get(view::Role::Slider, label="Color 3")
+      let _ = t.get(view::Role::Slider, label="Grain")
+      let _ = t.get(view::Role::Slider, label="Intensity")
+      ste_look(c, if dark { "space theme editor dark" } else { "space theme editor light" })
+      t.dispose()
+    }
+  })
+}
+
+test "Space theme editor: beside the sidebar's capsule, kept inside the window" {
+  debug_assert(space_theme_editor_place(1200.0, 800.0, Some((10.0, 60.0, 220.0, 36.0))) == (242.0, 60.0), "beside the capsule")
+  debug_assert(space_theme_editor_place(1200.0, 800.0, None) == (422.0, 146.0), "middle")
+  // A short window: the panel's foot stays 8pt in; a narrow one: its right edge does.
+  debug_assert(space_theme_editor_place(1200.0, 520.0, Some((10.0, 300.0, 220.0, 36.0))) == (242.0, 8.0), "held in from the foot")
+  debug_assert(space_theme_editor_place(560.0, 800.0, Some((10.0, 60.0, 220.0, 36.0))) == (196.0, 60.0), "held in from the right")
+}
+
+test "Space theme editor: a handle dragged previews at once and is kept once, on release" {
+  test_state::isolated(fn() {
+    let c = ste_case(ste_theme(2), false)
+    let t = c.t
+    let canvas_x = 302.0 + 8.0
+    let canvas_y = 66.0 + 8.0
+    // Handle 2 (0.92, 0.30) on the 340pt canvas, its middle 24pt in from each edge.
+    let hx = canvas_x + 24.0 + 0.92 * 292.0
+    let hy = canvas_y + 24.0 + 0.30 * 292.0
+    t.drag(hx, hy, canvas_x + 24.0 + 0.5 * 292.0, canvas_y + 24.0 + 0.75 * 292.0, steps=8)
+    t.frames(4, ms=16.0)
+    debug_assert(c.changes.length() == 1, "one change kept for the drag, got \{c.changes.length()}")
+    let (sid, kept) = c.changes[0]
+    debug_assert(sid == "sp-a" && kept.points.length() == 2, "the Space's two points")
+    debug_assert((kept.points[1].x - 0.5).abs() < 0.01 && (kept.points[1].y - 0.75).abs() < 0.01, "point 2 moved where it was let go")
+    debug_assert(kept.points[1].rgba == proto::space_theme_color_at(kept.points[1].x, kept.points[1].y), "its color follows the canvas")
+    debug_assert((kept.points[0].x - 0.18).abs() < 0.0005, "point 1 untouched")
+    // The frame previews it until the app has it back, then the preview steps aside.
+    debug_assert(space_theme_preview.get() is Some(p) && p.theme.same(kept) && p.space_id == "sp-a", "previewed")
+    c.kept.set(kept)
+    t.frames(2, ms=16.0)
+    debug_assert(space_theme_preview.get() is None, "preview dropped once kept")
+    debug_assert(t.get(view::Role::Slider, label="Color 2").value == "Hue 50%, depth 75%", "the handle reads its place")
+    t.dispose()
+  })
+}
+
+test "Space theme editor: − / + keep one to three colors; appearance and presets are kept at once" {
+  test_state::isolated(fn() {
+    let c = ste_case(ste_theme(1), false)
+    let t = c.t
+    debug_assert(t.get(view::Role::Button, label="Remove Color").disabled, "one color cannot go")
+    t.click(view::Role::Button, label="Add Color")
+    t.frames(2, ms=16.0)
+    debug_assert(c.changes.length() == 1 && c.changes[0].1.points.length() == 2, "+ adds a second color")
+    c.kept.set(c.changes[0].1)
+    t.frames(2, ms=16.0)
+    t.click(view::Role::Button, label="Add Color")
+    t.frames(2, ms=16.0)
+    c.kept.set(c.changes[1].1)
+    t.frames(2, ms=16.0)
+    debug_assert(c.kept.get().points.length() == 3 && t.get(view::Role::Button, label="Add Color").disabled, "three at most")
+    t.click(view::Role::Button, label="Remove Color")
+    t.frames(2, ms=16.0)
+    debug_assert(c.changes[2].1.points.length() == 2, "− removes one")
+    c.kept.set(c.changes[2].1)
+    t.frames(2, ms=16.0)
+    t.click(view::Role::Radio, label="Dark Appearance")
+    t.frames(2, ms=16.0)
+    debug_assert(c.changes[3].1.mode.same(proto::SpaceThemeMode::Dark), "the appearance is kept at once")
+    c.kept.set(c.changes[3].1)
+    t.frames(2, ms=16.0)
+    t.click(view::Role::Button, label="Theme Mint")
+    t.frames(2, ms=16.0)
+    let mint = c.changes[4].1
+    debug_assert(mint.points.length() == 1 && mint.mode.same(proto::SpaceThemeMode::Dark) && (mint.grain - 0.6).abs() < 0.0005, "a preset sets the colors, the rest kept")
+    c.kept.set(mint)
+    t.frames(2, ms=16.0)
+    t.click(view::Role::Button, label="More Themes")
+    t.frames(2, ms=16.0)
+    let _ = t.get(view::Role::Button, label="Theme Sunset")
+    debug_assert(t.get(view::Role::Button, label="More Themes").disabled, "last page")
+    t.dispose()
+  })
+}
+
+test "Space theme editor: Escape and a press outside close it and leave no preview" {
+  test_state::isolated(fn() {
+    let c = ste_case(ste_theme(2), true, anchor=Some((10.0, 60.0, 220.0, 36.0)))
+    let t = c.t
+    t.act(view::Role::Slider, view::Action::Increment, label="Intensity")
+    t.frames(2, ms=16.0)
+    debug_assert(space_theme_preview.get() is Some(_), "a step previews")
+    t.key(ui::key_escape)
+    t.frames(20, ms=16.0)
+    debug_assert(c.closes.v == 1 && !c.open.get(), "Escape closes")
+    debug_assert(space_theme_preview.get() is None, "no preview left after close")
+    let last = c.changes[c.changes.length() - 1].1
+    debug_assert((last.intensity - 0.51).abs() < 0.0005, "the step was kept")
+    c.open.set(true)
+    t.frames(30, ms=16.0)
+    t.tap(900.0, 600.0)
+    t.frames(20, ms=16.0)
+    debug_assert(c.closes.v == 2, "a press outside closes")
+    t.dispose()
+  })
+}
+
+test "Space theme editor: another window's editor never touches this one's preview" {
+  test_state::isolated(fn() {
+    lg::set_dark(Some(false))
+    let theme = ste_theme(2)
+    let kept_a = signals::signal_by(theme, same=fn(a : proto::SpaceTheme, b : proto::SpaceTheme) { a.same(b) })
+    let kept_b = signals::signal_by(theme, same=fn(a : proto::SpaceTheme, b : proto::SpaceTheme) { a.same(b) })
+    let open_b = signals::signal(false)
+    let changes : Array[String] = []
+    let t = ui::Tester::tree(fn(root : view::View) -> Unit {
+      let _ = root.fill()
+      for w in [0, 1] {
+        build_space_theme_editor(root, SpaceThemeEditorProps::{
+          open: fn() { if w == 0 { true } else { open_b.get() } },
+          space_id: fn() { "sp-a" },
+          theme: fn() { if w == 0 { kept_a.get() } else { kept_b.get() } },
+          dark: fn() { false },
+          anchor: fn() { None },
+          on_change: fn(_, _) { changes.push("w\{w}") },
+          on_close: fn() { () },
+        })
+      }
+    }, w=960.0, h=640.0, theme=lg::ui_theme)
+    t.draw()
+    t.frames(30, ms=16.0)
+    // Editor A moves handle 2 and keeps it; until the app has it back, A's preview stands.
+    let (cx, cy) = (310.0, 74.0)
+    t.drag(cx + 24.0 + 0.92 * 292.0, cy + 24.0 + 0.30 * 292.0, cx + 24.0 + 0.4 * 292.0, cy + 24.0 + 0.8 * 292.0, steps=6)
+    t.frames(2, ms=16.0)
+    guard space_theme_preview.get() is Some(mine) else { panic("A previews") }
+    // The other window's (closed) editor hears its own app's theme change, opens and closes: A's preview is not its.
+    kept_b.set(ste_theme(1))
+    t.frames(2, ms=16.0)
+    open_b.set(true)
+    t.frames(10, ms=16.0)
+    open_b.set(false)
+    t.frames(10, ms=16.0)
+    debug_assert(space_theme_preview.get() is Some(p) && p.owner == mine.owner && p.theme.same(mine.theme), "A's preview untouched by B")
+    debug_assert(changes == ["w0"], "only A kept anything: \{changes.join(",")}")
+    // A's own app answers: its preview steps aside.
+    kept_a.set(mine.theme)
+    t.frames(2, ms=16.0)
+    debug_assert(space_theme_preview.get() is None, "A drops its own preview once kept")
+    t.dispose()
+  })
+}
+
+test "Space theme editor: a Space forced dark or light sets the panel's own appearance" {
+  test_state::isolated(fn() {
+    for forced in [proto::SpaceThemeMode::Dark, proto::SpaceThemeMode::Light] {
+      let dark = forced.same(proto::SpaceThemeMode::Dark)
+      let theme = proto::SpaceTheme::{ ..ste_theme(1), mode: forced }
+      let c = ste_case(theme, !dark)
+      let want = shell_theme_tint(theme.points[0].rgba, dark, 1.0)
+      let mut found = false
+      for d in c.t.drawn() {
+        if d.w == 356.0 && d.h == 508.0 && d.ground == want { found = true }
+      }
+      debug_assert(found, "panel ground in the forced appearance (dark=\{dark})")
+      ste_look(c, "space theme editor forced " + forced.name())
+      c.t.dispose()
+    }
+  })
+}
+
+test "Space theme editor: the dial is kept once per drag, a press that moves nothing keeps nothing, the foot never jumps" {
+  test_state::isolated(fn() {
+    let c = ste_case(ste_theme(2), false)
+    let t = c.t
+    // The dial's middle: the panel at (302, 66), its row 18 / 22pt in and 420pt down, the 72pt dial at the right.
+    let (dx, dy) = (302.0 + 356.0 - 22.0 - 36.0, 66.0 + 420.0 + 32.0)
+    t.drag(dx, dy - 31.0, dx + 31.0, dy, steps=6)
+    t.frames(2, ms=16.0)
+    debug_assert(c.changes.length() == 1, "one change kept for the drag, got \{c.changes.length()}")
+    debug_assert((c.changes[0].1.intensity - 0.773).abs() < 0.01, "a quarter turn right of 50%: \{c.changes[0].1.intensity}")
+    c.kept.set(c.changes[0].1)
+    t.frames(2, ms=16.0)
+    t.tap(dx, dy)
+    t.frames(2, ms=16.0)
+    debug_assert(c.changes.length() == 1, "a press in its middle keeps nothing")
+    t.dispose()
+  })
+  // In the open foot the dial holds to the end nearer the value it had.
+  debug_assert(st_dial_value(3.141592653589793, 0.95) == 1.0 && st_dial_value(-3.141592653589793, 0.05) == 0.0, "foot held")
+  debug_assert(st_dial_value(3.141592653589793, 0.2) == 0.0, "foot held to 0% from below")
+  debug_assert((st_dial_value(0.0, 0.0) - 0.5).abs() < 0.0001, "12 o'clock is 50%")
+}
+
+test "Space theme editor: arrows move along the appearance radios; deleting the last color keeps the focus; empty preset slots are no controls" {
+  test_state::isolated(fn() {
+    let c = ste_case(ste_theme(3), false)
+    let t = c.t
+    t.act(view::Role::Radio, view::Action::Focus, label="Automatic Appearance")
+    t.key(ui::key_code_right)
+    t.frames(2, ms=16.0)
+    debug_assert(c.changes.length() == 1 && c.changes[0].1.mode.same(proto::SpaceThemeMode::Light), "→ picks Light")
+    debug_assert(t.get(view::Role::Radio, label="Light Appearance").focused, "focus follows the pick")
+    t.key(ui::key_code_left)
+    t.key(ui::key_code_left)
+    t.frames(2, ms=16.0)
+    debug_assert(c.changes[c.changes.length() - 1].1.mode.same(proto::SpaceThemeMode::Dark), "← wraps round to Dark")
+    t.act(view::Role::Slider, view::Action::Focus, label="Color 3")
+    t.key(ui::key_code_backspace)
+    t.frames(4, ms=16.0)
+    debug_assert(c.changes[c.changes.length() - 1].1.points.length() == 2, "the color is removed")
+    debug_assert(t.query(view::Role::Slider, label="Color 3") is None && t.get(view::Role::Slider, label="Color 2").focused, "focus on the color before")
+    t.click(view::Role::Button, label="More Themes")
+    t.frames(2, ms=16.0)
+    let mut themes = 0
+    for n in t.semantics() {
+      if n.role == view::Role::Button && n.label.starts_with("Theme ") { themes += 1 }
+      debug_assert(!(n.role == view::Role::Button && n.label == ""), "no unnamed control")
+    }
+    debug_assert(themes == 5, "page 2: the five presets left, got \{themes}")
+    t.dispose()
+  })
+}
+
+test "Paper: the Paper preset kept (one Paper color, no grain) is drawn with the default material" {
+  let (x, y) = proto::paper_theme_spot
+  let paper = proto::SpaceTheme::{ ..proto::space_theme_unset(), points: [proto::space_theme_point_at(x, y)], intensity: 0.4 }
+  debug_assert(space_theme_is_paper(paper), "the Paper preset")
+  debug_assert(space_theme_is_paper(proto::SpaceTheme::{ ..paper, mode: proto::SpaceThemeMode::Dark }), "in any appearance")
+  debug_assert(!space_theme_is_paper(proto::SpaceTheme::{ ..paper, grain: 0.3 }), "a grain of its own is a theme")
+  debug_assert(!space_theme_is_paper(proto::space_theme_add_point(paper)), "a second color is a theme")
+  let item = ShellSpaceItem::{ id: "a", name: "A", accent_rgba: paper.points[0].rgba, theme: proto::space_theme_unset() }
+  debug_assert(space_item_uses_paper(item), "an unset Space of the Paper accent")
+  debug_assert(space_item_uses_paper({ ..item, theme: paper }), "the same Space with Paper kept")
+  debug_assert(!space_item_uses_paper({ ..item, theme: ste_theme(1) }), "another kept theme")
+  debug_assert(!space_item_uses_paper({ ..item, accent_rgba: 0x3A6FD8FFL }), "another accent")
+}

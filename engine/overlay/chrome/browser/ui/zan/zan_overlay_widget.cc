@@ -745,7 +745,7 @@ bool ZanOverlayWidget::ShowFromHost(const std::string& intent,
   base::DictValue request;
   request.Set("kind", "cmdk");
   request.Set("intent", (intent == "navigate" || intent == "newTab" ||
-                         intent == "settings")
+                         intent == "settings" || intent == "spaceTheme")
                             ? intent
                             : std::string("command"));
   request.Set("scope", (scope == "tabs" || scope == "about")
@@ -755,8 +755,9 @@ bool ZanOverlayWidget::ShowFromHost(const std::string& intent,
     request.Set("initialQuery", initial_query);
   }
   // The address bar (not a new tab) opens from the sidebar's capsule while the
-  // sidebar shows one; otherwise the palette stays centered.
-  if (intent == "navigate" && invar_sidebar_) {
+  // sidebar shows one, and the Space theme editor beside it; otherwise either
+  // stays centered.
+  if ((intent == "navigate" || intent == "spaceTheme") && invar_sidebar_) {
     if (auto a = invar_sidebar_->AddressAnchorInOverlay()) {
       base::DictValue anchor;
       anchor.Set("x", a->x);

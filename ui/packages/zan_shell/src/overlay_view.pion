@@ -330,6 +330,7 @@ fn ov_build_static_actions(mac : Bool, ready : Bool) -> Array[(String, String, S
     ("boost_toggle", "Turn Boost On / Off", ""),
     ("boost_zap", "Zap Elements on This Page", ""),
     ("manage_boosts", "Manage Boosts…", ""),
+    ("space_theme", "Edit Space Theme…", ""),
     ("save_page", "Save Page…", mod_k("S")),
     ("check_for_updates", "Check for Updates", ""),
   ]
@@ -350,7 +351,13 @@ fn ov_builtin_actions(store : SidebarStore) -> Array[(String, String, String)] {
   if slot.v.length() == 0 {
     slot.v = ov_build_static_actions(mac, ready)
   }
-  slot.v
+  // (a private window keeps no Space themes: the host refuses them there, so the bar offers none)
+  if !store.is_off_the_record.get() { return slot.v }
+  let out : Array[(String, String, String)] = []
+  for a in slot.v {
+    if a.0 != "space_theme" { out.push(a) }
+  }
+  out
 }
 
 fn ov_execute_action_id(store : SidebarStore, action_id : String) -> Unit {
@@ -409,6 +416,8 @@ fn ov_execute_action_id(store : SidebarStore, action_id : String) -> Unit {
     }
   } else if action_id == "favorite_tab" {
     (store.invoke)("addFavorite", "{}")
+  } else if action_id == "space_theme" {
+    if store.is_off_the_record.untracked() { ov_close(store) } else { zan_open_space_theme(store) }
   } else if action_id == "manage_boosts" {
     boosts_manage_open(store)
   } else if action_id.starts_with("boost_") {
@@ -904,7 +913,7 @@ fn ov_build_command_bar_items(store : SidebarStore) -> Array[proto::CommandBarIt
       if ql != "" &&
         (ql == "spaces" || ov_contains_ci(sp.name, ql) || ov_contains_ci("switch space " + sp.name, ql)) &&
         out.length() < non_action_limit {
-        let accent = zan_space_accent_at(sp_idx)
+        let accent = zan_space_accent_of(sp, sp_idx)
         out.push(proto::CommandBarItem::{
           kind: proto::CommandKind::SwitchSpace,
           id: "space:" + sp.id,
@@ -1051,7 +1060,7 @@ fn ov_lookup_space_meta(spaces : Array[SpaceItem], space_id : String) -> (String
   while idx < spaces.length() {
     let sp = spaces[idx]
     if sp.id == space_id {
-      return (sp.name, zan_space_accent_at(idx))
+      return (sp.name, zan_space_accent_of(sp, idx))
     }
     idx = idx + 1
   }
@@ -1710,7 +1719,7 @@ fn build_zan_settings_extra_general(
                 while i < ids.length() && ids[i] != sid_now() {
                   i += 1
                 }
-                zan_space_accent_at(i)
+                zan_space_accent_of(sp_now(), i)
               },
               active_by=is_active_space,
             )
@@ -1732,8 +1741,17 @@ fn build_zan_settings_extra_general(
             let _ = row.box(fn(acts : view::View) -> Unit {
               let _ = acts.row(view::Live::Is(true)).gap(view::Live::Is(6.0)).rigid()
               let is_confirming_space = fn() { store.confirm_delete_space_id.get() == sid_now() }
-              acts.show(fn() { is_active_space() && !is_confirming_space() }, at_once=true, fn(sw : view::View) -> Unit {
+              acts.show(fn() { is_active_space() && !is_confirming_space() && store.is_off_the_record.get() }, at_once=true, fn(sw : view::View) -> Unit {
                 shell_ui::shell_settings_action_gap(sw)
+              })
+              acts.show(fn() { is_active_space() && !is_confirming_space() && !store.is_off_the_record.get() }, at_once=true, fn(sw : view::View) -> Unit {
+                let _ = shell_ui::shell_settings_icon_action(
+                  sw,
+                  fn() { "Edit Theme of Space " + sp_now().name },
+                  fn() { zan_open_space_theme(store) },
+                  "palette",
+                  "Edit Theme",
+                )
               })
               acts.show(fn() { !is_active_space() && !is_confirming_space() }, at_once=true, fn(sw : view::View) -> Unit {
                 let _ = shell_ui::shell_settings_icon_action(
@@ -3129,7 +3147,7 @@ pub fn build_overlay_view(root : view::View, store : SidebarStore) -> Unit {
     fn() { (store.overlay_open.get(), store.overlay_seq.get(), store.active_profile_id.get()) },
     fn(triple : (Bool, Int, String)) -> Unit {
       let (open, _seq, _pid) = triple
-      if !open || store.overlay_intent.untracked() == "settings" {
+      if !open || store.overlay_intent.untracked() == "settings" || store.overlay_intent.untracked() == "spaceTheme" {
         return
       }
       signals::untracked(fn() -> Unit {
@@ -3149,5 +3167,18 @@ pub fn build_overlay_view(root : view::View, store : SidebarStore) -> Unit {
     },
     at_start=true,
   )
+  // 5. The Space theme editor (`intent == "spaceTheme"`), on the window's Space, beside the sidebar.
+  shell_ui::build_space_theme_editor(root, shell_ui::SpaceThemeEditorProps::{
+    open: fn() { store.overlay_open.get() && store.overlay_intent.get() == "spaceTheme" && !store.is_off_the_record.get() },
+    space_id: model.active_space_id,
+    theme: fn() { zan_space_theme_of(store, (model.active_space_id)()) },
+    dark: model.dark,
+    anchor: fn() {
+      let a = store.overlay_anchor.get()
+      if a.w > 0 { Some((a.x.to_double(), a.y.to_double(), a.w.to_double(), a.h.to_double())) } else { None }
+    },
+    on_change: fn(sid : String, t : proto::SpaceTheme) -> Unit { (store.invoke)("updateSpaceTheme", json_obj_space_theme(sid, t)) },
+    on_close: fn() -> Unit { ov_close(store) },
+  })
   build_popup_menu(root, store)
 }

@@ -5,6 +5,7 @@
 // fan-out strictly O(1) even with hundreds of open tabs.
 
 import "json"
+import "proto"
 import "shell_ui"
 import "signals"
 import "ui"
@@ -99,6 +100,8 @@ pub struct SpaceItem {
   pub id : String
   pub name : String
   pub profile_id : String
+  ///| The theme the host keeps for it (`updateSpaceTheme`); unset until a person picks one.
+  pub theme : proto::SpaceTheme
 }
 
 #derive(Eq)
@@ -555,6 +558,62 @@ fn sj_parse_overlay(j : SnapJson) -> (OverlayState, Option[PopupMenuState]) {
   (OverlayState::{ open, seq, intent, ov_scope, initial_query, anchor }, popup)
 }
 
+fn sj_read_double(j : SnapJson, fallback : Double) -> Double {
+  j.got_val = false
+  if j.failed { return fallback }
+  match j.r.read_double() {
+    Ok(d) => { j.got_val = true; d }
+    Err(e) => {
+      match e.kind {
+        json::DecodeErrorKind::Type => sj_skip(j)
+        _ => j.failed = true
+      }
+      fallback
+    }
+  }
+}
+
+/// A Space's `theme` as the host keeps it (`zan_space_theme_policy.h`):
+/// `{"points":[{"x","y","color":"#RRGGBB"}],"mode","grain","intensity"}`. A point
+/// without a color it can read is left out; no points leaves the theme unset.
+fn sj_parse_space_theme(j : SnapJson) -> proto::SpaceTheme {
+  let unset = proto::space_theme_unset()
+  if !sj_begin_object(j) { return unset }
+  let points : Array[proto::SpaceThemePoint] = []
+  let mut mode = proto::SpaceThemeMode::Auto
+  let mut grain = unset.grain
+  let mut intensity = unset.intensity
+  while sj_next_key(j) {
+    if sj_key_eq(j, "points") {
+      if sj_begin_array(j) {
+        while sj_next_elem(j) {
+          if sj_begin_object(j) {
+            let mut x = 0.5
+            let mut y = 0.5
+            let mut rgba : Option[Int64] = None
+            while sj_next_key(j) {
+              if sj_key_eq(j, "x") { x = sj_read_double(j, 0.5) }
+              else if sj_key_eq(j, "y") { y = sj_read_double(j, 0.5) }
+              else if sj_key_eq(j, "color") { rgba = proto::space_theme_parse_hex(sj_read_str(j, "")) }
+              else { sj_skip(j) }
+            }
+            if rgba is Some(c) && points.length() < proto::SPACE_THEME_MAX_POINTS {
+              let p = proto::space_theme_point_at(x, y)
+              points.push(proto::SpaceThemePoint::{ ..p, rgba: c })
+            }
+          }
+        }
+      }
+    }
+    else if sj_key_eq(j, "mode") { mode = proto::space_theme_mode_parse(sj_read_str(j, "auto")) }
+    else if sj_key_eq(j, "grain") { grain = sj_read_double(j, grain) }
+    else if sj_key_eq(j, "intensity") { intensity = sj_read_double(j, intensity) }
+    else { sj_skip(j) }
+  }
+  let t = proto::SpaceTheme::{ points, mode, grain: 0.0, intensity: 0.0 }
+  proto::space_theme_with_intensity(proto::space_theme_with_grain(t, grain), intensity)
+}
+
 fn sj_parse_spaces(j : SnapJson) -> Array[SpaceItem] {
   let out : Array[SpaceItem] = []
   if !sj_begin_array(j) { return out }
@@ -563,10 +622,12 @@ fn sj_parse_spaces(j : SnapJson) -> Array[SpaceItem] {
       let mut sid = ""
       let mut sname = ""
       let mut raw_pid = ""
+      let mut theme = proto::space_theme_unset()
       while sj_next_key(j) {
         if sj_key_eq(j, "id") { sid = sj_read_str(j, "") }
         else if sj_key_eq(j, "name") { sname = sj_read_str(j, "") }
         else if sj_key_eq(j, "profileId") { raw_pid = sj_read_str(j, "") }
+        else if sj_key_eq(j, "theme") { theme = sj_parse_space_theme(j) }
         else { sj_skip(j) }
       }
       if sid != "" || sname != "" {
@@ -574,6 +635,7 @@ fn sj_parse_spaces(j : SnapJson) -> Array[SpaceItem] {
           id: sid,
           name: if sname != "" { sname } else { sid },
           profile_id: if raw_pid != "" { raw_pid } else { "Default" },
+          theme,
         })
       }
     }
@@ -1226,6 +1288,40 @@ pub fn json_obj_extension_pin(id : String, pinned : Bool) -> String {
   json::to_string(ExtensionPinParams::{ id, pinned })
 }
 
+/// `updateSpaceTheme`'s parameters (`zan_space_theme_policy.h`).
+#derive(Json)
+struct SpaceThemePointParams {
+  x : Double
+  y : Double
+  color : String
+}
+
+#derive(Json)
+struct SpaceThemeParams {
+  points : Array[SpaceThemePointParams]
+  mode : String
+  grain : Double
+  intensity : Double
+}
+
+#derive(Json)
+struct UpdateSpaceThemeParams {
+  id : String
+  theme : SpaceThemeParams
+}
+
+/// Encodes `{"id": ..., "theme": {"points": [{"x","y","color"}], "mode", "grain", "intensity"}}` for `updateSpaceTheme`.
+pub fn json_obj_space_theme(space_id : String, t : proto::SpaceTheme) -> String {
+  let points : Array[SpaceThemePointParams] = []
+  for p in t.points {
+    points.push(SpaceThemePointParams::{ x: p.x, y: p.y, color: proto::space_theme_hex(p.rgba) })
+  }
+  json::to_string(UpdateSpaceThemeParams::{
+    id: space_id,
+    theme: SpaceThemeParams::{ points, mode: t.mode.name(), grain: t.grain, intensity: t.intensity },
+  })
+}
+
 /// `openCommandOverlay`'s parameters without an initial query.
 #derive(Json)
 struct OverlayParams {
@@ -1589,6 +1685,8 @@ pub fn SidebarStore::new(
   zan_theme_override.set_broadcast(true)
   zan_boost_ask.set_broadcast(true)
   zan_settings_boosts_ask.set_broadcast(true)
+  // (the theme editor, in the overlay, previews on every window's frame and sidebar as it is dragged)
+  shell_ui::space_theme_preview.set_broadcast(true)
   SidebarStore::{
     popup:PopupClient::new(),
     tab_selection:shell_ui::ShellTabSelection::new(),
@@ -1793,7 +1891,7 @@ pub fn SidebarStore::space_signal(self : SidebarStore, sid : String) -> signals:
   match self.space_signals.get(sid) {
     Some(sig) => sig
     None => {
-      let sig = signals::signal(SpaceItem::{ id: sid, name: sid, profile_id: "" })
+      let sig = signals::signal(SpaceItem::{ id: sid, name: sid, profile_id: "", theme: proto::space_theme_unset() })
       self.space_signals[sid] = sig
       sig
     }

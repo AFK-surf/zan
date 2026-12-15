@@ -66,6 +66,7 @@
 #include "chrome/browser/ui/zan/zan_shared_store.h"
 #include "chrome/browser/ui/zan/zan_shell_view.h"
 #include "chrome/browser/ui/zan/zan_site_controls_policy.h"
+#include "chrome/browser/ui/zan/zan_space_theme_policy.h"
 #include "chrome/browser/ui/zan/zan_switches.h"
 #include "chrome/browser/ui/zan/zan_tab_meta.h"
 #include "chrome/browser/ui/zan/zan_toast_policy.h"
@@ -232,16 +233,14 @@ base::DictValue MakeCollectionRemovePatch(const std::string& field,
   return patch;
 }
 
-// Update-only partial field patch: mutates ONLY the given field on an existing
+// Update-only partial item patch: mutates ONLY the given fields on an existing
 // item on disk (never resurrects a deleted item or clobbers concurrent updates
 // to sibling fields such as DeleteSpace re-homing).
-base::DictValue MakeCollectionFieldPatch(const std::string& field,
-                                         const std::string& id,
-                                         const std::string& prop_name,
-                                         base::Value prop_value) {
-  base::DictValue item_patch;
+base::DictValue MakeCollectionItemPatch(const std::string& field,
+                                        const std::string& id,
+                                        base::DictValue props) {
+  base::DictValue item_patch = std::move(props);
   item_patch.Set("id", id);
-  item_patch.Set(prop_name, std::move(prop_value));
   base::ListValue patches;
   patches.Append(std::move(item_patch));
   base::DictValue op;
@@ -251,6 +250,15 @@ base::DictValue MakeCollectionFieldPatch(const std::string& field,
   base::DictValue patch;
   patch.Set("__ops", std::move(ops));
   return patch;
+}
+
+base::DictValue MakeCollectionFieldPatch(const std::string& field,
+                                         const std::string& id,
+                                         const std::string& prop_name,
+                                         base::Value prop_value) {
+  base::DictValue props;
+  props.Set(prop_name, std::move(prop_value));
+  return MakeCollectionItemPatch(field, id, std::move(props));
 }
 
 bool IsBlankOrInternalNewTab(const std::string& url) {
@@ -4900,6 +4908,93 @@ void ZanInvarSidebar::HandleInvokeJson(uint64_t req_id,
     return;
   }
 
+  if (method == "updateSpaceTheme") {
+    // A Space's theme (the shell's theme editor): validated here, then only the
+    // Space's `theme` and `accentColor` are patched on the store's FIFO runner,
+    // so a Space another window deleted meanwhile is never brought back.
+    Profile* host_profile = browser_->GetProfile();
+    auto* store = ZanSharedStore::GetInstance();
+    const std::string* id = params.FindString("id");
+    std::vector<SpaceOwner> owners;
+    for (const base::Value& item : cached_spaces_) {
+      const base::DictValue* sp = item.GetIfDict();
+      const std::string* sid = sp ? sp->FindString("id") : nullptr;
+      if (sid) {
+        owners.push_back(SpaceOwner{*sid, EffectiveSpaceProfileId(*sp)});
+      }
+    }
+    std::string refusal = SpaceThemeWriteRefusal(
+        host_profile && !host_profile->IsOffTheRecord() &&
+            !host_profile->IsGuestSession() && store,
+        id ? *id : std::string(), GetActiveProfileId(), owners);
+    if (!refusal.empty()) {
+      Reply(reply_surface_id, req_id, false, base::Value(std::move(refusal)));
+      return;
+    }
+    const base::DictValue* raw = params.FindDict("theme");
+    const base::ListValue* raw_points = raw ? raw->FindList("points") : nullptr;
+    const std::string* mode = raw ? raw->FindString("mode") : nullptr;
+    std::optional<double> grain = raw ? raw->FindDouble("grain") : std::nullopt;
+    std::optional<double> intensity =
+        raw ? raw->FindDouble("intensity") : std::nullopt;
+    if (!raw_points || raw_points->size() > kMaxSpaceThemePoints || !mode ||
+        !grain || !intensity) {
+      Reply(reply_surface_id, req_id, false, base::Value("invalid_theme"));
+      return;
+    }
+    SpaceTheme theme;
+    theme.mode = *mode;
+    theme.grain = *grain;
+    theme.intensity = *intensity;
+    for (const base::Value& raw_point : *raw_points) {
+      const base::DictValue* pd = raw_point.GetIfDict();
+      std::optional<double> x = pd ? pd->FindDouble("x") : std::nullopt;
+      std::optional<double> y = pd ? pd->FindDouble("y") : std::nullopt;
+      const std::string* color = pd ? pd->FindString("color") : nullptr;
+      if (!x || !y || !color) {
+        Reply(reply_surface_id, req_id, false,
+              base::Value("invalid_theme_point"));
+        return;
+      }
+      theme.points.push_back(SpaceThemePoint{*x, *y, *color});
+    }
+    if (std::string err = ValidateSpaceTheme(theme); !err.empty()) {
+      Reply(reply_surface_id, req_id, false, base::Value(std::move(err)));
+      return;
+    }
+    base::ListValue points_out;
+    for (const SpaceThemePoint& p : theme.points) {
+      base::DictValue pd;
+      pd.Set("x", p.x);
+      pd.Set("y", p.y);
+      pd.Set("color", p.color);
+      points_out.Append(std::move(pd));
+    }
+    base::DictValue theme_out;
+    theme_out.Set("points", std::move(points_out));
+    theme_out.Set("mode", theme.mode);
+    theme_out.Set("grain", theme.grain);
+    theme_out.Set("intensity", theme.intensity);
+    base::DictValue fields;
+    fields.Set("theme", std::move(theme_out));
+    fields.Set("accentColor", SpaceThemeAccent(theme));
+    store->WriteGlobal(
+        MakeCollectionItemPatch("spaces", *id, std::move(fields)),
+        reinterpret_cast<uintptr_t>(this),
+        base::BindOnce(
+            [](base::WeakPtr<ZanInvarSidebar> self, int32_t sid, uint64_t rid,
+               bool ok, uint64_t /*ver*/, std::string err,
+               base::DictValue /*applied*/) {
+              if (self) {
+                self->Reply(sid, rid, ok,
+                            ok ? base::Value(true)
+                               : base::Value(std::move(err)));
+              }
+            },
+            weak_factory_.GetWeakPtr(), reply_surface_id, req_id));
+    return;
+  }
+
   if (method == "saveBoost" || method == "toggleBoost" ||
       method == "deleteBoost" || method == "startBoostZap" ||
       method == "stopBoostZap" || method == "undoBoostZap" ||
@@ -5610,6 +5705,9 @@ base::DictValue ZanInvarSidebar::BuildSnapshot() const {
         out.Set("name", *name);
       }
       out.Set("profileId", EffectiveSpaceProfileId(*sp));
+      if (const base::DictValue* theme = sp->FindDict("theme")) {
+        out.Set("theme", theme->Clone());
+      }
       spaces_out.Append(std::move(out));
     }
   }
