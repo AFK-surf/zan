@@ -6,6 +6,17 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.5.1] - 2026-12-15
+
+### Fixed & Improved
+- **Idle CPU, GPU, and memory reduction (#488, #492, #494)**: Switched tab and Peek loading indicators to `ShouldShowLoadingUI()` so idle tabs stay at 0 Hz instead of continuously repainting; disabled speculative background renderer preloading by default and backed off idle watchdog/process probes with immediate action wake-ups; enabled on-demand Windows D3D11 glyph atlas growth (`-60 MiB` startup VRAM), hidden-surface GPU memory reclamation (`clear_visual`) on macOS/Windows, per-window macOS frame pacing, and bounded Apple font caches.
+- **Peek dismissal, motion, and Windows rail sync (#491)**: Dismiss Peek pages with `beforeunload` prompts in place without promoting to a full tab; added an opaque themed rounded card backing on the first frame, link-anchored `0.40×` open/close motion with softer `0.68` backdrop dimming, zero-jump closing from the Confirm pill, deferred `beforeunload` promotion guards, and Windows VSync-pumped Peek rail rendering.
+- **Split View drag activation (#490)**: Deferred sidebar tab activation until a pointer press resolves to a click so dragging an inactive tab into Split View keeps the current active page undisturbed.
+- **Native JSON & infrastructure cleanup (#484, #485, #486, #487, #489, #493)**: Migrated all native UI JSON serialization and snapshot parsing to Pion `std/json` (removing the hand-written `SnapJson` parser and `invar/codec` dependency) and retired Windows flyout `SetWindowPos` and `ReleaseCapture` host workarounds onto first-class Invar embed primitives.
+
+### Engine
+- Rebuilt `darwin-arm64` and `win32-x64` hosts on Chromium `160.0.8195.19` (`7e302bb1`) with Pion `c5b127c0` (`pion_rt_trim`, SIMD `std/json` scan, inline `Bytes`, parallel compile speedups) and Invar `9130fe4d` (compact 192B/128B node slabs, interned `Look`/`flex::Style`, off-thread text shaping across macOS/Windows/Linux, and deferred reveal snapshot release), with `0.5.0 → 0.5.1` `.zdelta` patches (`9.3 MiB` macOS / `17.9 MiB` Windows).
+
 ## [0.5.0] - 2026-12-14
 
 ### Added
