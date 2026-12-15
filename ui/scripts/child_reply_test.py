@@ -82,6 +82,7 @@ struct ZanInvarLoader {
 struct Peer {
   base::Process process_;
   std::shared_ptr<std::atomic_bool> visible_ = std::make_shared<std::atomic_bool>(true);
+  std::shared_ptr<std::atomic_bool> pending_ = std::make_shared<std::atomic_bool>(false);
   Pipe query_;
   ZanDiagEvent event_{};
   base::TimeTicks start_{};
@@ -95,6 +96,7 @@ cpp += r'''};
 namespace content {struct RenderProcessHost{}; struct RenderWidgetHost{}; struct ChildProcessTerminationInfo {bool running;};}
 struct Target {
   std::shared_ptr<std::atomic_bool> visible_ = std::make_shared<std::atomic_bool>(true);
+  std::shared_ptr<std::atomic_bool> pending_ = std::make_shared<std::atomic_bool>(false);
   struct Handle {
     std::unique_ptr<Peer> p = std::make_unique<Peer>();
     bool delay_reset = false;
@@ -102,7 +104,8 @@ struct Target {
     void Reset() { if (!delay_reset) p.reset(); }
   } peer_;
   struct Obs { void Reset(){}; } widget_, process_;
-  Target() { peer_.p->visible_ = visible_; }
+  bool visited_once_ = false;
+  Target() { peer_.p->visible_ = visible_; peer_.p->pending_ = pending_; }
 '''
 cpp += section('  void RenderWidgetHostVisibilityChanged', '\n\n private:').replace(' override', '')
 loader = (overlay / "zan_invar_loader.cc").read_text()
@@ -139,8 +142,8 @@ int main() {
   ProbeCadence cadence;
   auto idle = []() -> uint32_t { return 0; };
   auto active = []() -> uint32_t { return 4; };
-  for (int tick=1; tick<=12; ++tick)
-    assert(cadence.Due(idle) == (tick==1 || tick==2 || tick==7 || tick==12));
+  for (int tick=1; tick<=22; ++tick)
+    assert(cadence.Due(idle) == (tick==1 || tick==2 || tick==12 || tick==22));
   assert(!cadence.Due(idle) && cadence.Due(active) && cadence.Due(active));
   assert(!cadence.Due(idle) && cadence.Due(nullptr));
   cadence = {};

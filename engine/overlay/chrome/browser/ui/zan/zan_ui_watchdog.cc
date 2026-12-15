@@ -17,7 +17,7 @@
 namespace zan {
 namespace {
 constexpr auto kPeriod = base::Milliseconds(32);
-constexpr auto kIdlePeriod = base::Milliseconds(200);
+constexpr auto kIdlePeriod = base::Milliseconds(2000);
 constexpr auto kThreshold = base::Milliseconds(250);
 
 // The worker owns the interval and the event. UI acknowledges tasks,
@@ -50,11 +50,11 @@ class Probe : public base::RefCountedThreadSafe<Probe> {
     if (hook_)
       hook_(point, ticket_);
   }
-  void Later() {
+  void Later(bool retry = false) {
     idle_ = action_ && !action_();
     worker_->PostDelayedTask(FROM_HERE,
                              base::BindOnce(&Probe::Tick, this, ++generation_),
-                             idle_ ? kIdlePeriod : kPeriod);
+                             (idle_ && !retry) ? kIdlePeriod : kPeriod);
   }
   void Wake() {
     // Finish the acknowledged interval before replacing its delayed tick.
@@ -113,7 +113,7 @@ class Probe : public base::RefCountedThreadSafe<Probe> {
         discarded_ = false;
         Ping();
       } else {
-        Later();
+        Later(/*retry=*/true);
       }
       return;
     }
@@ -126,7 +126,7 @@ class Probe : public base::RefCountedThreadSafe<Probe> {
       Checkpoint(HeartbeatPoint::kThresholdReached);
     }
     if (ack.is_null()) {
-      Later();
+      Later(/*retry=*/true);
       return;
     }
     if (event_.sequence && duration >= kThreshold && !cancelled_.load()) {

@@ -48,6 +48,7 @@ struct Monitor : public base::PowerSuspendObserver,
     base::CurrentThread::Get().RemoveDestructionObserver(this);
   }
   base::OnceClosure cancel;
+  base::RepeatingClosure ui_wake;
   int active = 0;
   void Change(bool foreground) {
     active += foreground ? 1 : -1;
@@ -56,20 +57,30 @@ struct Monitor : public base::PowerSuspendObserver,
   void Sync() {
     const bool foreground = active && !nested && !suspended && !closing;
     auto* loader = ZanInvarLoader::Get();
+    const bool child_on = foreground && loader->child_event();
     if (loader->child_event()) SetChildMonitoringActive(foreground);
-    if (!foreground || !loader->heartbeat() || base::CommandLine::ForCurrentProcess()->HasSwitch(
-                           "zan-disable-ui-heartbeat")) {
+    if (!foreground || !loader->heartbeat() ||
+        base::CommandLine::ForCurrentProcess()->HasSwitch(
+            "zan-disable-ui-heartbeat")) {
       if (cancel) {
-        loader->heartbeat_wake().Reset();
+        ui_wake.Reset();
         std::move(cancel).Run();
       }
-      return;
+    } else if (!cancel) {
+      cancel = StartUiHeartbeat(loader->heartbeat(),
+                                loader->diagnostic_action(), nullptr, nullptr,
+                                &ui_wake);
     }
-    if (cancel)
-      return;
-    cancel = StartUiHeartbeat(loader->heartbeat(),
-                              loader->diagnostic_action(), nullptr, nullptr,
-                              &loader->heartbeat_wake());
+    if (ui_wake || child_on) {
+      loader->heartbeat_wake() = base::BindRepeating(
+          [](base::RepeatingClosure wake, bool wake_child) {
+            if (wake) wake.Run();
+            if (wake_child) WakeChildMonitoring();
+          },
+          ui_wake, child_on);
+    } else {
+      loader->heartbeat_wake().Reset();
+    }
   }
 };
 Monitor& GetMonitor() {
