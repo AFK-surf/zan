@@ -122,7 +122,15 @@ bool ZanDragCardWidget::Attach() {
   return true;
 }
 
-bool ZanDragCardWidget::Show(const gfx::Point& cursor, base::DictValue card) {
+gfx::NativeWindow ZanDragCardWidget::GetNativeWindow() const {
+  return widget_ && !widget_->IsClosed() && widget_->IsVisible()
+             ? widget_->GetNativeWindow()
+             : gfx::NativeWindow();
+}
+
+bool ZanDragCardWidget::Show(const gfx::Point& cursor,
+                             const base::DictValue& card,
+                             const DragThumbnail& thumbnail) {
   if (surface_id_ <= 0 && !Attach()) {
     return false;
   }
@@ -151,12 +159,20 @@ bool ZanDragCardWidget::Show(const gfx::Point& cursor, base::DictValue card) {
     ZanWinVsyncPump::Get()->Kick(reinterpret_cast<uint64_t>(this));
 #endif
   }
+  // Pointer motion alone must not reserialize a 64 KiB data URL.
+  if (last_card_ && *last_card_ == card && last_thumbnail_ == thumbnail) {
+    return true;
+  }
+  base::DictValue snapshot = card.Clone();
+  snapshot.Set("thumbnailDataUrl", thumbnail.data_url);
+  snapshot.Set("thumbnailWidth", thumbnail.data_url.empty() ? 0 : thumbnail.width);
+  snapshot.Set("thumbnailHeight", thumbnail.data_url.empty() ? 0 : thumbnail.height);
   base::DictValue root;
   root.Set("dragCardOnly", true);
-  root.Set("dragCard", std::move(card));
-  std::optional<std::string> payload = base::WriteJson(root);
-  if (payload && *payload != last_payload_) {
-    last_payload_ = *payload;
+  root.Set("dragCard", std::move(snapshot));
+  if (std::optional<std::string> payload = base::WriteJson(root)) {
+    last_card_ = card.Clone();
+    last_thumbnail_ = thumbnail;
     ZanInvarLoader::Get()->push_snapshot()(
         surface_id_, payload->data(), static_cast<uint32_t>(payload->size()));
 #if BUILDFLAG(IS_WIN)
@@ -184,7 +200,8 @@ void ZanDragCardWidget::End(bool popup_going) {
   }
   surface_id_ = -1;
   view_ = 0;
-  last_payload_.clear();
+  last_card_.reset();
+  last_thumbnail_ = {};
 }
 
 void ZanDragCardWidget::OnWidgetDestroying(views::Widget* widget) {

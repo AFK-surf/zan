@@ -397,14 +397,18 @@ class ZanInvarSidebar : public TabStripModelObserver,
                           BrowserWindowCreateParams* create_params) const;
   // The dragged tab's card over the page, centred on `cursor`; none: hidden.
   void PostDragCard(std::optional<gfx::Point> cursor, base::DictValue card);
-  void ApplyPostedDragCard(uint64_t post_seq,
-                           std::optional<gfx::Point> cursor,
-                           base::DictValue card);
+  void ApplyPostedDragCard(uint64_t post_seq);
+  void CaptureDragThumbnail(content::WebContents* contents);
+  bool IsCurrentDragSource(uint64_t seq, int tab_id) const;
+  void OnDragThumbnailEncoded(uint64_t seq,
+                              int tab_id,
+                              DragThumbnail thumbnail);
   void ApplyPostedSplitDropTargetUpdate(
       uint64_t post_seq,
       std::optional<zan::SplitDropTargetSide> side,
       bool suppress_animation);
-  std::vector<zan::WebViewDragOtherWindow> CollectOtherWindowsForDrag() const;
+  void CollectOtherWindowsForDrag(const gfx::Point& cursor,
+                                  WebViewDragZoneInput& input) const;
   void NotifyOtherSidebarsWindowListChanged(Profile* profile,
                                             bool exclude_self = true);
   zan::TabBatchView BuildTabBatchView(TabStripModel* model) const;
@@ -535,6 +539,10 @@ class ZanInvarSidebar : public TabStripModelObserver,
     std::string target_window_title;
     uint64_t seq = 0;
     uint64_t drag_session_seq = 0;
+    base::WeakPtr<content::WebContents> source;
+    std::optional<gfx::Point> cursor;
+    base::DictValue card;
+    DragThumbnail thumbnail;
     // Opaque registry key for whichever Browser's MultiContentsView currently
     // shows drop_target_view_ (never dereferenced; safe across Profile switch).
     RAW_PTR_EXCLUSION const BrowserWindowInterface* drop_target_browser =

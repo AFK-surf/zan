@@ -25,6 +25,12 @@ MOCKS["base/values.h"] = RAIL_MOCKS["base/values.h"].replace(
     '  void Set(const std::string& k, int v) { Add(k, std::to_string(v)); }\n'
     '  void Set(const std::string& k, const char* v) { Add(k, "\\"" + std::string(v) + "\\""); }',
 )
+MOCKS["ui/gfx/native_ui_types.h"] = "#pragma once\nnamespace gfx { using NativeWindow = void*; }"
+MOCKS["base/values.h"] = MOCKS["base/values.h"].replace(
+    "  std::string body;", r'''  std::string body;
+  bool operator==(const DictValue&) const = default;
+  DictValue Clone() const { return *this; }
+  void Set(const std::string& k, const std::string& v) { Add(k, "\"" + v + "\""); }''')
 MOCKS["ui/views/widget/widget.h"] = (
     RAIL_MOCKS["ui/views/widget/widget.h"]
     .replace("inline int g_popups_shown = 0, g_popups_closed = 0;",
@@ -32,6 +38,7 @@ MOCKS["ui/views/widget/widget.h"] = (
     .replace("  void Init(InitParams) { g_last_popup = this; }",
              "  void Init(InitParams) { ++g_popups_inited; g_last_popup = this; }")
     .replace("    std::string name;\n", "    std::string name;\n    gfx::Rect bounds;\n")
+    .replace("  void* GetNativeView()", "  void* GetNativeWindow() { return this; }\n  void* GetNativeView()")
     .replace("  void Hide() { shown = false; }", "  void Hide() { shown = false; }\n  bool IsVisible() const { return shown; }")
 )
 MOCKS["chrome/browser/ui/zan/zan_invar_sidebar.h"] = RAIL_MOCKS["chrome/browser/ui/zan/zan_invar_sidebar.h"]
@@ -39,6 +46,7 @@ MOCKS["chrome/browser/ui/zan/zan_invar_sidebar.h"] = RAIL_MOCKS["chrome/browser/
 MAIN = r'''
 #include <cstdio>
 #include <cstdlib>
+#include <iostream>
 #include <map>
 #include <string>
 #include <vector>
@@ -103,7 +111,7 @@ void SyncInvarNativeViewBoundsPlatform(views::NativeViewHost*, void*, int, int, 
 }  // namespace zan
 
 static void Check(bool ok, const char* what) {
-  if (!ok) { std::fprintf(stderr, "DRAG_CARD_WIDGET_FAIL: %s\n", what); std::exit(1); }
+  if (!ok) { std::cerr << "DRAG_CARD_WIDGET_FAIL: " << what << "\n"; std::exit(1); }
 }
 static int Count(const std::string& s) {
   int n = 0;
@@ -131,7 +139,7 @@ int main() {
           "popup the largest card plus 18pt (3 sigma) room, centred on the pointer");
     Check(Count("sync shown") == 1 && Count("sync hidden") == 0,
           "Invar's view placed only once the popup is shown (never left hidden)");
-    Check(Count("push drag_card {\"dragCardOnly\":true,\"dragCard\":{\"title\":\"Hacker News\",\"sideways\":false}}") == 1,
+    Check(Count("push drag_card {\"dragCardOnly\":true,\"dragCard\":{\"title\":\"Hacker News\",\"sideways\":false,\"thumbnailDataUrl\":\"\",\"thumbnailWidth\":0,\"thumbnailHeight\":0}}") == 1,
           "pushed as a dragCardOnly payload");
     const size_t pushes = zan::g_log.size();
     Check(card.Show({810, 402}, Card(false)), "moved");
@@ -140,7 +148,23 @@ int main() {
           "the same card is not pushed again; the popup follows and its view with it");
     Check(card.Show({1500, 400}, Card(true)), "out past the window");
     Check(zan::g_log.back().find("\"sideways\":true") != std::string::npos, "sideways pushed");
+    Check(card.GetNativeWindow() == popup, "exclude only visible popup from hits");
+    const zan::DragThumbnail jpeg{"data:image/jpeg;base64,AAAA", 399, 213};
+    Check(card.Show({1500, 400}, Card(true), jpeg) &&
+              zan::g_log.back().find(jpeg.data_url) != std::string::npos &&
+              zan::g_log.back().find("\"thumbnailWidth\":399,\"thumbnailHeight\":213") != std::string::npos,
+          "stationary cursor receives thumbnail");
+    const auto n = zan::g_log.size();
+    Check(card.Show({1500, 400}, Card(true), jpeg) && n == zan::g_log.size(),
+          "unchanged thumbnail is not pushed again");
+    Check(card.Show({1500, 400}, Card(true), {jpeg.data_url, 220, 101}) &&
+              zan::g_log.back().find("\"thumbnailWidth\":220,\"thumbnailHeight\":101") != std::string::npos,
+          "dimensions participate in snapshot deduplication");
+    Check(card.Show({1500, 400}, Card(true)) &&
+              zan::g_log.back().find("\"thumbnailWidth\":0,\"thumbnailHeight\":0") != std::string::npos,
+          "title fallback clears real dimensions");
     card.End();
+    Check(!card.GetNativeWindow(), "hidden popup no longer excluded");
     Check(!popup->shown && Count("unmount view") == 1 && Count("detach drag_card") == 1,
           "the drag ends: hidden, unmounted, its id given back");
     Check(card.Show({500, 300}, Card(false)) && Count("attach drag_card") == 2,
@@ -195,13 +219,19 @@ int main() {
 
 
 def main() -> int:
-    compile_and_run(
-        MAIN,
-        "drag_card_widget_test",
-        extra_flags=["-Wno-unused-parameter"],
-        extra_sources=[ZAN_DIR / "zan_drag_card_widget.cc"],
-        mock_headers=MOCKS,
-    )
+    for win in (False, True):
+        mocks = dict(MOCKS)
+        mocks["build/build_config.h"] = (
+            "#pragma once\n#define BUILDFLAG(x) BUILDFLAG_##x\n"
+            f"#define BUILDFLAG_IS_WIN {int(win)}\n#define BUILDFLAG_IS_MAC {int(not win)}\n"
+        )
+        compile_and_run(
+            MAIN,
+            "drag_card_widget_test",
+            unsafe_buffer_usage=True,
+            extra_sources=[ZAN_DIR / "zan_drag_card_widget.cc"],
+            mock_headers=mocks,
+        )
     return 0
 
 

@@ -299,6 +299,66 @@ void TestOtherWindowsAndTearOffDeadZone() {
         "empty browser_client does not detach");
 }
 
+void TestTearInAndThumbnails() {
+  zan::TearInWindowState eligible{
+      .normal = true, .visible = true, .same_profile = true};
+  Check(zan::CanTearInto(eligible), "visible matching profile");
+  for (auto flag : {&zan::TearInWindowState::self, &zan::TearInWindowState::normal,
+                    &zan::TearInWindowState::member, &zan::TearInWindowState::closing,
+                    &zan::TearInWindowState::visible, &zan::TearInWindowState::off_the_record,
+                    &zan::TearInWindowState::same_profile}) {
+    auto bad = eligible;
+    bad.*flag = !(eligible.*flag);
+    Check(!zan::CanTearInto(bad), "ineligible tear-in destination");
+  }
+  auto in = MakeBaseInput();
+  in.other_windows = {{"front", "One", {440, 50, 800, 600}, {240, 50, 200, 600}},
+                      {"back", "Two", {100, 50, 1400, 800}}};
+  for (double x : {240., 440., 1200.}) {
+    in.cursor_screen = {x, 300};
+    Check(zan::PlanWebViewDragZone(in).target_window_id == "front",
+          "top sidebar and body outrank both source and background");
+  }
+  in.cursor_screen = {1240, 300};
+  Check(zan::PlanWebViewDragZone(in).target_window_id == "back",
+        "right edge is exclusive");
+  in.occluded_by_other_local_window = true;
+  for (double x : {110., 450., 810., 1160., 1600.}) {
+    in.cursor_screen = {x, 300};
+    const auto zone = zan::PlanWebViewDragZone(in);
+    Check(zone.zone == zan::WebViewDragZone::kCancel &&
+              zone.target_window_id.empty() && zone.target_window_title.empty(),
+          "local occluder blocks sidebar, split, center, tear-in and desktop");
+  }
+  Check(zan::PlanDragThumbnailSize(1920, 1080) == std::pair{420, 236} &&
+            zan::PlanDragThumbnailSize(600, 1200) == std::pair{140, 280} &&
+            zan::PlanDragThumbnailSize(300, 300) == std::pair{280, 280},
+        "wide, portrait and square pages keep aspect ratio");
+  Check(zan::PlanDragThumbnailSize(0, 500) == std::pair{420, 280} &&
+            zan::PlanDragThumbnailSize(100, -1) == std::pair{420, 280} &&
+            zan::PlanDragThumbnailSize(std::numeric_limits<int>::max(), 1) ==
+                std::pair{420, 1},
+        "missing bounds and extreme aspect ratios");
+  Check(zan::ValidDragThumbnailSize(420, 280) &&
+            zan::ValidDragThumbnailSize(419, 279) &&
+            zan::ValidDragThumbnailSize(1, 1) &&
+            !zan::ValidDragThumbnailSize(0, 280) &&
+            !zan::ValidDragThumbnailSize(420, -1) &&
+            !zan::ValidDragThumbnailSize(0, 0) &&
+            !zan::ValidDragThumbnailSize(420, 281) &&
+            !zan::ValidDragThumbnailSize(421, 280),
+        "size cap and empty bitmap");
+  Check(!zan::DragThumbnailFits(0) && zan::DragThumbnailFits(49134) &&
+            !zan::DragThumbnailFits(49135) &&
+            !zan::DragThumbnailFits(std::numeric_limits<size_t>::max()),
+        "64 KiB includes prefix and base64 padding");
+  Check(zan::IsCurrentDragThumbnail(true, 9, 2, 9, 2) &&
+            !zan::IsCurrentDragThumbnail(false, 9, 2, 9, 2) &&
+            !zan::IsCurrentDragThumbnail(true, 10, 2, 9, 2) &&
+            !zan::IsCurrentDragThumbnail(true, 9, 3, 9, 2),
+        "reject ended, superseded and wrong-tab captures");
+}
+
 void TestDropActionAndOverlayVisibility() {
   auto a_left = zan::PlanWebViewDragDropAction(
       zan::WebViewDragZone::kWebViewLeft, 42, 7, "");
@@ -500,6 +560,7 @@ int main() {
   TestWebViewBlockedAndSplitPolicyIntegration();
   TestMultiMonitorNegativeCoords();
   TestOtherWindowsAndTearOffDeadZone();
+  TestTearInAndThumbnails();
   TestDropActionAndOverlayVisibility();
   TestNonFiniteCoordinates();
   TestDragCardAndTearOffBounds();
