@@ -1,0 +1,311 @@
+///| The Spaces as a row (or the Icon Rail's column) of dots, as a photo carousel's page dots: at most five shown, the
+///| active Space's the biggest and darkest, the others smaller and softer the farther they are from it, and the one at
+///| an end with more Spaces hidden beyond it the smallest. The five shown are a window round the active Space (in the
+///| middle where the ends allow); as the active Space changes, the window slides and every dot moves and resizes over
+///| one way (SPACE_DOTS_MS), the ones coming in growing out of nothing at the end they come from, the ones going
+///| shrinking into it. Each dot is a whole button of its slot, whatever its dot's size, its Space's name its tip.
+
+import "dmath"
+import "headless"
+import "lg"
+import "motion"
+import "signals"
+import "ui"
+import "view"
+
+///| The most dots shown at once.
+pub let SPACE_DOTS_MAX : Int = 5
+
+///| How far apart the dots are along the sidebar's foot, each its button's width (a pointer's: a compact row of
+///| dots, as page dots are), and down the Icon Rail.
+pub let SPACE_DOT_PITCH : Double = 14.0
+pub let SPACE_DOT_RAIL_PITCH : Double = 18.0
+
+///| How long the dots take to slide and resize as the active Space changes (on the shell's gentle ease, so the
+///| first frame moves them only a little).
+pub let SPACE_DOTS_MS : Double = 260.0
+
+///| A dot's diameter at rest by how far it is from the active Space (0, 1, 2, 3, 4 or more).
+let space_dot_steps : Array[Double] = [8.0, 6.0, 4.75, 3.75, 3.0]
+
+///| The diameter of a dot at an end of the window with more Spaces hidden beyond it.
+pub let SPACE_DOT_EDGE : Double = 3.0
+
+///| The first Space of `n` shown in a window of at most `cap` dots round the active one (`active`, its index; -1 for
+///| none): the active one in the middle where the ends allow.
+pub fn space_dots_start(n : Int, active : Int, cap : Int) -> Int {
+  let vis = if n < cap { n } else { cap }
+  if vis <= 0 || active < 0 {
+    return 0
+  }
+  let mut s = active - (vis - 1) / 2
+  if s > n - vis {
+    s = n - vis
+  }
+  if s < 0 { 0 } else { s }
+}
+
+///| How much of a dot shows (0 to 1) at `p` slots from the window's first (fractional as it slides) of `vis`: whole
+///| inside it, less over the slot beyond each end, none past that.
+pub fn space_dot_presence(p : Double, vis : Int) -> Double {
+  space_clamp01(1.0 + p) * space_clamp01(vis.to_double() - p)
+}
+
+///| A dot's diameter: `d` Spaces from the active one (fractional as the active one changes), at `p` slots from the
+///| window's first of `vis`, `before` and `after` (0 to 1 as they come and go) whether more Spaces are hidden beyond
+///| the window's first and last ends. The active one is never made an end's.
+pub fn space_dot_size(p : Double, d : Double, vis : Int, before : Double, after : Double) -> Double {
+  let dd = if d < 0.0 { -d } else { d }
+  let k = if dd >= 4.0 { 4 } else { dd.floor().to_int() }
+  let s = if k >= 4 { space_dot_steps[4] } else {
+    let f = dd - k.to_double()
+    space_dot_steps[k] + (space_dot_steps[k + 1] - space_dot_steps[k]) * f
+  }
+  let lead = space_clamp01(1.0 - p) * space_clamp01(before)
+  let tail = space_clamp01(p - (vis - 2).to_double()) * space_clamp01(after)
+  let e = (if lead > tail { lead } else { tail }) * space_clamp01(dd)
+  let edged = if s > SPACE_DOT_EDGE { s + (SPACE_DOT_EDGE - s) * e } else { s }
+  edged * space_dot_presence(p, vis)
+}
+
+///| A dot's ink, the share of the frame's ink it takes: 0.85 for the active one, 0.36 next to it, softer farther
+///| away (0.24 at least).
+pub fn space_dot_ink(d : Double) -> Double {
+  let dd = if d < 0.0 { -d } else { d }
+  if dd < 1.0 {
+    0.85 + (0.36 - 0.85) * dd
+  } else {
+    let a = 0.36 - 0.04 * (dd - 1.0)
+    if a < 0.24 { 0.24 } else { a }
+  }
+}
+
+fn space_clamp01(x : Double) -> Double {
+  if x < 0.0 { 0.0 } else if x > 1.0 { 1.0 } else { x }
+}
+
+///| A Space shown as a dot: its index among all the Spaces, and the Space.
+struct SpaceDot {
+  at : Int
+  item : ShellSpaceItem
+}
+
+impl Eq for SpaceDot {
+  fn equal(self : SpaceDot, other : SpaceDot) -> Bool {
+    self.at == other.at && self.item == other.item
+  }
+}
+
+///| The index of the active Space among `model`'s Spaces, -1 where it is none of them.
+fn space_active_index(model : ShellModel) -> Int {
+  let all = model.spaces()
+  let id = model.active_space_id()
+  for i in 0..<all.length() {
+    if all[i].id == id {
+      return i
+    }
+  }
+  -1
+}
+
+///| The Spaces' tips: one at a time, beside the dot the pointer rests on (or the keyboard is on), its Space's name.
+struct SpaceTips {
+  group : headless::TooltipGroup[String]
+  shown : signals::Signal[Option[String]]
+  anchors : signals::Ref[Array[(String, view::View)]]
+}
+
+fn space_tips_new() -> SpaceTips {
+  let shown : signals::Signal[Option[String]] = signals::signal(None)
+  SpaceTips::{
+    group: headless::TooltipGroup::new(fn() { shown.get() }, fn(k) { shown.set(k) }),
+    shown,
+    anchors: signals::ref_new([]),
+  }
+}
+
+///| `node` shows the name of the Space `id` as its tip.
+fn SpaceTips::add(self : SpaceTips, node : view::View, id : String) -> Unit {
+  let kept : Array[(String, view::View)] = []
+  for a in self.anchors.v {
+    if a.1.alive() && a.0 != id {
+      kept.push(a)
+    }
+  }
+  kept.push((id, node))
+  self.anchors.v = kept
+  self.group.trigger(node, id)
+  // (Escape closes a tip the keyboard opened)
+  node.on_focused_key(fn(k) {
+    if k.mods != 0 || k.code != ui::key_escape || self.shown.get() != Some(id) { return false }
+    self.group.dismiss()
+    true
+  }) |> ignore
+}
+
+///| The layer the tip shows in (`parent` all over, drawn over what comes before it), on `side` of its dot.
+fn SpaceTips::layer(self : SpaceTips, parent : view::View, model : ShellModel, side : view::Side) -> Unit {
+  let _ = parent.box(fn(layer : view::View) -> Unit {
+    let _ = layer.over(view::Live::Is(true)).points(view::Live::Is(false))
+    layer.switch_by(fn() { self.shown.get() }, fn(v : view::View, k : Option[String]) -> Unit {
+      guard k is Some(id) else { return }
+      for a in self.anchors.v {
+        if a.0 == id && a.1.alive() {
+          let anchor = a.1.id()
+          let name = fn() -> String {
+            for s in model.spaces() {
+              if s.id == id {
+                return s.name
+              }
+            }
+            ""
+          }
+          let _ = headless::tooltip_bubble(v, name, fn(b : view::View) -> Unit {
+            let _ = b.beside(anchor, side=side, along=view::Along::Middle, offset=SP_6, padding=SP_8).points(view::Live::Is(false))
+            // (inside the sidebar, whatever its width and the name's: as wide as it leaves, its shadow the menus'
+            // tight one, drawn whole in the 8pt round it)
+            let _ = lg::liquid_tooltip_bubble_node(b, name)
+            .max_width(view::Live::By(fn() { Some(dmath::clamp(b.window_w() - SP_16, SP_32, 240.0)) }))
+            .shadow(view::Live::By(fn() { if model.dark() { (2.8, 1.0, 0x00000066L) } else { (2.8, 1.0, 0x00000026L) } }))
+          })
+          return
+        }
+      }
+    })
+  })
+}
+
+///| The Spaces' dots in `parent`: at most `cap()` (and SPACE_DOTS_MAX) of them, each a `pitch()` by `cross` button
+///| (`vertical`: a column of them, `pitch()` tall), their tips in `tips` where it is given.
+fn space_dots(
+  parent : view::View,
+  model : ShellModel,
+  emit : (ShellIntent) -> Unit,
+  tips? : SpaceTips,
+  cap~ : () -> Int = fn() { SPACE_DOTS_MAX },
+  pitch~ : () -> Double,
+  cross~ : Double,
+  vertical~ : Bool = false,
+) -> Unit {
+  let count = signals::computed(fn(_) -> Int { model.spaces().length() })
+  let act_idx = signals::computed(fn(_) -> Int { space_active_index(model) })
+  let vis = signals::computed(fn(_) -> Int {
+    let c = cap()
+    let c = if c > SPACE_DOTS_MAX { SPACE_DOTS_MAX } else if c < 1 { 1 } else { c }
+    let n = count.get()
+    if n < c { n } else { c }
+  })
+  let start = signals::computed(fn(_) -> Int { space_dots_start(count.get(), act_idx.get(), vis.get()) })
+  let dots_now = fn() -> Array[SpaceDot] {
+    let all = model.spaces()
+    let s = start.get()
+    let out : Array[SpaceDot] = []
+    for i in s..<(s + vis.get()) {
+      out.push(SpaceDot::{ at: i, item: all[i] })
+    }
+    out
+  }
+  let _ = parent.box(fn(track : view::View) -> Unit {
+    let along = fn() -> Option[Double] { Some(vis.get().to_double() * pitch()) }
+    // (what slides in or out is cut at the dots' own ends: never drawn over the buttons beside them)
+    let _ = track.rigid().clips(view::Live::Is(true))
+    if vertical {
+      let _ = track.width(view::Live::Is(Some(cross))).height(view::Live::By(along))
+    } else {
+      let _ = track.height(view::Live::Is(Some(cross))).width(view::Live::By(along))
+    }
+    // (the dots shown, where the window starts and which Space is active, all changed in one transition of the
+    // track's as the active Space changes: the dots going out stay till they are gone, as the ones coming in grow)
+    let shown : signals::Signal[Array[SpaceDot]] = signals::signal(signals::untracked(dots_now))
+    let win = motion::NodeWay::new(signals::untracked(fn() { start.get() }).to_double())
+    let act = motion::NodeWay::new(signals::untracked(fn() { act_idx.get() }).to_double())
+    track.reacts(fn() { (dots_now(), start.get(), act_idx.get()) }, fn(now : (Array[SpaceDot], Int, Int)) -> Unit {
+      let (dots, s, i) = now
+      view::transition(fn() {
+        shown.set(dots)
+        win.go(track, s.to_double(), shell_spec(SPACE_DOTS_MS, ease=shell_ease()))
+        act.go(track, i.to_double(), shell_spec(SPACE_DOTS_MS, ease=shell_ease()))
+      }, within=track)
+    }, at_start=false)
+    track.each(
+      fn() { shown.get() },
+      fn(d : SpaceDot) -> String { d.item.id },
+      fn(slot : view::View, dot_sig : signals::Signal[SpaceDot]) -> Unit {
+        let id = dot_sig.untracked().item.id
+        let _ = slot
+        .over(view::Live::Is(true), edges=(Some(SP_0), Some(SP_0), None, None))
+        .width(view::Live::By(fn() { Some(if vertical { cross } else { pitch() }) }))
+        .height(view::Live::By(fn() { Some(if vertical { pitch() } else { cross }) }))
+        .offset(view::Live::By(fn() {
+          let at = (dot_sig.get().at.to_double() - win.shown(slot)) * pitch()
+          if vertical { (SP_0, at) } else { (at, SP_0) }
+        }))
+        // (where it is: its slot from the window's first, how far from the active Space, what is hidden beyond)
+        let place = fn(v : view::View) -> (Double, Double, Double, Double) {
+          let w = win.shown(v)
+          let i = dot_sig.get().at.to_double()
+          let n = vis.get()
+          (i - w, i - act.shown(v), w, count.get().to_double() - n.to_double() - w)
+        }
+        let _ = headless::button(
+          slot,
+          fn() { "Space " + dot_sig.get().item.name },
+          fn(_e) -> Unit { emit(ShellIntent::SelectSpace(dot_sig.untracked().item.id)) },
+          fn(b : view::View, btn : headless::Button) -> Unit {
+            let hover_t = shell_fade_asym(b, fn() { btn.hovered() || btn.pressed() || btn.focus_shown() })
+            // (the whole slot pressed; its wash a round halo as wide as the slot, the focus ring round a face 3pt
+            // inside that, so on the halo's edge and never cut by the track)
+            let side = fn() -> Double { let a = pitch(); if a < cross { a } else { cross } }
+            let _ = b
+            .width(view::Live::By(fn() { Some(if vertical { cross } else { pitch() }) }))
+            .height(view::Live::By(fn() { Some(if vertical { pitch() } else { cross }) }))
+            .center()
+            if tips is Some(tt) {
+              tt.add(b, id)
+            }
+            let _ = b.box(fn(halo : view::View) -> Unit {
+              let _ = halo
+              .width(view::Live::By(fn() { Some(side()) }))
+              .height(view::Live::By(fn() { Some(side()) }))
+              .radius(view::Live::By(fn() { side() / 2.0 }))
+              .center()
+              .ground(view::Live::By(fn() { lg::alpha(shell_wash(model.dark()), hover_t()) }))
+              shell_press(halo, fn() { btn.pressed() })
+              let _ = halo.box(fn(face : view::View) -> Unit {
+                let _ = face
+                .width(view::Live::By(fn() { Some(side() - 6.0) }))
+                .height(view::Live::By(fn() { Some(side() - 6.0) }))
+                .radius(view::Live::By(fn() { side() / 2.0 - 3.0 }))
+                .center()
+                shell_focus_ring(face, fn() { btn.focus_shown() }, side() / 2.0 - 3.0)
+                let _ = face.box(fn(dot : view::View) -> Unit {
+                  let _ = dot
+                  .width(view::Live::Is(Some(SP_8)))
+                  .height(view::Live::Is(Some(SP_8)))
+                  .radius(view::Live::Is(SP_4))
+                  .points(view::Live::Is(false))
+                  // (its size a scale of the 8pt dot: drawn, never laid out again, as it slides)
+                  .scale(view::Live::By(fn() {
+                    let (p, d, before, after) = place(dot)
+                    let s = space_dot_size(p, d, vis.get(), before, after)
+                    let h = hover_t()
+                    let grown = if s < 6.0 * space_dot_presence(p, vis.get()) { 6.0 * space_dot_presence(p, vis.get()) } else { s }
+                    (s + (grown - s) * h) / SP_8
+                  }))
+                  .ground(view::Live::By(fn() {
+                    let (p, d, _, _) = place(dot)
+                    let a = space_dot_ink(d)
+                    let lit = a + ((if a < 0.62 { 0.62 } else { a }) - a) * hover_t()
+                    lg::alpha(if model.dark() { 0xFFFFFFFFL } else { 0x000000FFL }, lit * space_dot_presence(p, vis.get()))
+                  }))
+                })
+              })
+            })
+          },
+        )
+      },
+      leave=SPACE_DOTS_MS,
+      at_once=true,
+    )
+  })
+}

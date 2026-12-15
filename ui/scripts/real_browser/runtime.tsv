@@ -55,8 +55,6 @@ gap:historical	site-controls	Button/Space S1	0	activate	showProfileInWindow
 gap:historical	site-controls	Button/Space S2	0	activate	showProfileInWindow
 gap:historical	site-controls	Button/Space S3	0	activate	showProfileInWindow
 gap:historical	site-controls	Button/Space S4	0	activate	showProfileInWindow
-gap:historical	site-controls	Button/Space S5	0	activate	showProfileInWindow
-gap:historical	site-controls	Button/Space S6	0	activate	showProfileInWindow
 gap:historical	site-controls	Button/Toggle Sidebar	0	activate	toggleSidebar
 gap:historical	site-controls	Button/Tool 0	0	activate	triggerExtensionAction
 gap:historical	tab-menu	Button/1Password	0	activate	triggerExtensionAction
@@ -180,7 +178,6 @@ local	site-controls	Button/Dismiss Site Controls	0	activate	-
 local	site-controls	Button/Downloads	0	activate	-
 local	site-controls	Button/Hide Pinned Tabs of S0	0	activate	-
 local	site-controls	Button/Library	0	activate	-
-local	site-controls	Button/More Spaces	0	activate	-
 local	site-controls	Button/Site Controls	0	activate	-
 local	site-controls	Button/Zan Menu	0	activate	-
 local	site-controls	Dialog/Site Controls	0	activate	-

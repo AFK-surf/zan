@@ -59,8 +59,6 @@ pub struct ShellHostHooks {
   pub on_tab_hover : Option[(String, Double, Bool) -> Unit]
   pub on_folder_context : Option[(String, view::View, view::Menu, Bool) -> Unit]
   pub on_space_header_click : Option[() -> Unit]
-  ///| Overflow picker when the sidebar's foot has more Spaces than fit comfortably between Library and Create New.
-  pub on_more_spaces : Option[(view::View, Bool) -> Unit]
   pub on_tab_count_click : Option[() -> Unit]
   pub hide_demo_export_pdf : Bool
   pub peek_can_back : Option[() -> Bool]
@@ -115,7 +113,6 @@ pub fn ShellHostHooks::empty() -> ShellHostHooks {
     on_tab_hover: None,
     on_folder_context: None,
     on_space_header_click: None,
-    on_more_spaces: None,
     on_tab_count_click: None,
     hide_demo_export_pdf: false,
     peek_can_back: None,
@@ -3459,6 +3456,7 @@ fn build_sidebar_contents(
   bar_leading_slot~ : Option[(view::View) -> Unit] = None,
   bar_trailing_slot~ : Option[(view::View) -> Unit] = None,
   bar_reserved~ : Double = 80.0,
+  bar_inset~ : () -> Double = fn() { SP_0 },
   top_trailing_slot~ : Option[(view::View) -> Unit] = None,
   top_trailing_reserved~ : Option[() -> Double] = None,
   hovered~ : () -> Bool = fn() { false },
@@ -4283,29 +4281,29 @@ fn build_sidebar_contents(
     None => ()
   }
 
-  // 5. Space bar (Arc style): optional host leading pill(s), remaining (inactive) Spaces as GPU-animated
-  //    monochrome dots in the center, and trailing search/action icon(s) on the right — one clean 40pt row.
-  build_space_carousel_bar(sb, model, emit, hooks, leading_slot=bar_leading_slot, trailing_slot=bar_trailing_slot, reserved=bar_reserved)
+  // 5. Space bar: optional host leading pill(s), the Spaces as dots in the center (the active one the biggest), and
+  //    trailing search/action icon(s) on the right — one clean 40pt row.
+  build_space_carousel_bar(sb, model, emit, leading_slot=bar_leading_slot, trailing_slot=bar_trailing_slot, reserved=bar_reserved, bar_inset=bar_inset)
 
   // 6. The held tab row, drawn last over the whole sidebar (outside the tab list's clip).
   build_tab_drag_ghost(sb, model, dr)
 }
 
 ///| The sidebar's foot (Zen's `#zen-sidebar-foot-buttons`, 32pt, 4pt apart): the host's button at its start, every
-///| Space in the middle (Zen's `#zen-workspaces-button`), the host's buttons at its end. When all Spaces fit within
-///| the strip at >=17pt each (up to 8 at 240pt), every Space sits centered inside the strip; when more Spaces exist
-///| (16/32+), a centered window around the active Space plus a "More Spaces" overflow button keep every button
-///| strictly inside the strip and signal fan-out bounded well below 64. `reserved`: the width the host's buttons
-///| and the foot's margins take beside the strip (80 for one button at each end, 36 more for each other).
+///| Space in the middle (Zen's `#zen-workspaces-button`) as at most five dots round the active one (space_dots.pion),
+///| as many as the strip holds, the host's buttons at its end. `reserved`: the width the host's buttons and the foot's
+///| margins take beside the strip (80 for one button at each end, 36 more for each other) as docked; `bar_inset`,
+///| what the sidebar's side insets take beyond that now (a floating sidebar's wider one).
 fn build_space_carousel_bar(
   sb : view::View,
   model : ShellModel,
   emit : (ShellIntent) -> Unit,
-  hooks : Option[ShellHostHooks],
   leading_slot~ : Option[(view::View) -> Unit] = None,
   trailing_slot~ : Option[(view::View) -> Unit] = None,
   reserved~ : Double = 80.0,
+  bar_inset~ : () -> Double = fn() { SP_0 },
 ) -> Unit {
+  let tips = space_tips_new()
   let _ = sb.box(fn(bar : view::View) -> Unit {
     let _ = bar
     .row(view::Live::Is(true))
@@ -4330,112 +4328,14 @@ fn build_space_carousel_bar(
       .lies_along(view::Live::Is(view::Lies::Middle))
       .gap(view::Live::Is(3.0))
       .cut()
-      let strip_cap = fn() -> (Double, Int) {
+      // (as many dots as the strip holds, five at most: the smallest at an end says more Spaces lie beyond it)
+      let dots_cap = fn() -> Int {
         let ww = strip.window_w()
-        let room = dmath::max(SP_32, (if ww > 0.0 { ww } else { SHELL_SIDEBAR_W_WIDE }) - reserved)
-        let cap = dmath::max(1.0, ((room + 3.0) / 20.0).floor()).to_int()
-        (room, cap)
+        let room = dmath::max(SP_32, (if ww > 0.0 { ww } else { SHELL_SIDEBAR_W_WIDE }) - reserved - bar_inset())
+        let c = (room / SPACE_DOT_PITCH).floor().to_int()
+        if c > SPACE_DOTS_MAX { SPACE_DOTS_MAX } else if c < 1 { 1 } else { c }
       }
-      let vis_spaces = signals::computed(fn(_prev) -> Array[ShellSpaceItem] {
-        let all = model.spaces(); let n = all.length(); let (_, cap) = strip_cap()
-        if n <= cap { return all }
-        let keep = if cap > 1 { cap - 1 } else { 1 }
-        let active_id = model.active_space_id()
-        let mut act_idx = 0
-        for i in 0..<n { if all[i].id == active_id { act_idx = i; break } }
-        let mut start = act_idx - keep / 2
-        if start < 0 { start = 0 }
-        if start + keep > n { start = n - keep }
-        let out : Array[ShellSpaceItem] = []
-        for i in start..<(start + keep) { out.push(all[i]) }
-        out
-      })
-      let has_more = signals::computed(fn(_prev) -> Bool {
-        let (_, cap) = strip_cap(); model.spaces().length() > cap
-      })
-      let btn_w = signals::computed(fn(_prev) -> Double {
-        let (room, _) = strip_cap()
-        let count = vis_spaces.get().length() + (if has_more.get() { 1 } else { 0 })
-        if count <= 0 { SP_32 } else { dmath::clamp((room - 3.0 * (count - 1).to_double()) / count.to_double(), 17.0, SP_32) }
-      })
-      strip.each(
-        fn() { vis_spaces.get() },
-        fn(sp : ShellSpaceItem) -> String { sp.id },
-        fn(slot : view::View, sp_sig : signals::Signal[ShellSpaceItem]) -> Unit {
-          let id = sp_sig.untracked().id
-          let _ = headless::button(
-            slot,
-            fn() { "Space " + sp_sig.get().name },
-            fn(_e) -> Unit { emit(ShellIntent::SelectSpace(sp_sig.untracked().id)) },
-            fn(b : view::View, btn : headless::Button) -> Unit {
-              let hover_t = shell_fade_asym(b, fn() { btn.hovered() || btn.pressed() })
-              let act_t = shell_fade(b, fn() { model.active_space_id() == id }, duration_ms=200.0)
-              let _ = b
-              .width(view::Live::By(fn() { Some(btn_w.get()) }))
-              .height(view::Live::Is(Some(SP_32)))
-              .radius(view::Live::Is(SP_6))
-              .center()
-              .ground(view::Live::By(fn() { lg::alpha(shell_wash(model.dark()), hover_t()) }))
-              shell_press(b, fn() { btn.pressed() })
-              shell_focus_ring(b, fn() { btn.focus_shown() }, SP_6)
-              let _ = b.box(fn(dot : view::View) -> Unit {
-                let _ = dot
-                .width(view::Live::Is(Some(SP_8)))
-                .height(view::Live::Is(Some(SP_8)))
-                .radius(view::Live::Is(SP_4))
-                .points(view::Live::Is(false))
-                .ground(view::Live::By(fn() {
-                  let a = act_t()
-                  let h = hover_t()
-                  let lit = if a > h { a } else { h }
-                  lg::alpha(if model.dark() { 0xFFFFFFFFL } else { 0x000000FFL }, 0.4 * (0.7 + 0.3 * lit))
-                }))
-              })
-            },
-          )
-        },
-        at_once=true,
-      )
-      strip.show(fn() { has_more.get() }, at_once=true, fn(more_slot : view::View) -> Unit {
-        shell_menu_button(
-          more_slot,
-          fn() { "More Spaces" },
-          fn(button, by_keys) -> Unit {
-            match hooks {
-              Some(h) => match h.on_more_spaces {
-                Some(cb) => cb(button, by_keys)
-                None => {
-                  let all = model.spaces()
-                  if all.length() > 1 {
-                    let cur = model.active_space_id()
-                    let mut idx = 0
-                    for i in 0..<all.length() {
-                      if all[i].id == cur {
-                        idx = i
-                        break
-                      }
-                    }
-                    emit(ShellIntent::SelectSpace(all[(idx + 1) % all.length()].id))
-                  }
-                }
-              }
-              None => ()
-            }
-          },
-          fn(b : view::View, btn : headless::Button) -> Unit {
-            let hover_t = shell_fade_asym(b, fn() { btn.hovered() || btn.pressed() })
-            let _ = b
-            .width(view::Live::By(fn() { Some(btn_w.get()) }))
-            .height(view::Live::Is(Some(SP_32)))
-            .radius(view::Live::Is(SP_6))
-            .center()
-            .ground(view::Live::By(fn() { lg::alpha(shell_wash(model.dark()), hover_t()) }))
-            shell_press(b, fn() { btn.pressed() })
-            shell_focus_ring(b, fn() { btn.focus_shown() }, SP_6)
-            let _ = shell_icon(b, ICON_MORE, size=IC_SM, color_by=fn() { shell_frame_ink_secondary(model.dark()) })
-          },
-        )
-      })
+      space_dots(strip, model, emit, tips=tips, cap=dots_cap, pitch=fn() { SPACE_DOT_PITCH }, cross=SP_32)
     })
     let _ = bar.box(fn(right : view::View) -> Unit {
       let _ = right.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(SP_0)).rigid()
@@ -4445,6 +4345,7 @@ fn build_space_carousel_bar(
       }
     })
   })
+  tips.layer(sb, model, view::Side::Top)
 }
 
 ///| Whether a palette row names a site (an open tab, a history entry, a bookmark, or a typed address whose site
@@ -4978,6 +4879,7 @@ pub fn build_embedded_sidebar(
           bar_leading_slot=bar_leading_slot,
           bar_trailing_slot=bar_trailing_slot,
           bar_reserved=bar_reserved,
+          bar_inset=fn() { eff_trailing_inset() - SHELL_DOCKED_TRAILING_INSET },
           hovered=fn() { sb_hovered.get() },
           sidebar_paper=sidebar_paper,
           windows_flyout=windows_flyout,

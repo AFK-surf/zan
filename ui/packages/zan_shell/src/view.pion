@@ -2102,15 +2102,6 @@ pub fn build_sidebar_view(root : view::View, store : SidebarStore) -> Unit {
     on_space_header_click: Some(fn() {
       (store.invoke)("openCommandOverlay", json_obj_overlay("settings", "all"))
     }),
-    on_more_spaces: Some(fn(button, by_keys) {
-      if store.context_menu_kind.untracked() == "spaces" { store.close_context_menu(); return }
-      menu_opener.v = Some((button.id(), by_keys))
-      store.extensions_menu_open.set(false); store.context_menu_folders_open.set(false)
-      // (the picker ends just above the button, as the foot's other menus do: context_menu.pion)
-      let (_, by, _, _) = button.placed_window_now()
-      store.context_menu_anchor_y.set(by - button.window_h())
-      store.select_context_menu("spaces", "")
-    }),
   }
   shell_ui::build_embedded_sidebar(
     root,

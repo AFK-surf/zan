@@ -417,13 +417,13 @@ fn sidebar_menu_test_snapshot() -> SidebarSnapshot {
 test "sidebar menus: pointer opens with no selection, keyboard navigation shows the active row" {
   with_zan_test_globals(fn() {
     let snap = sidebar_menu_test_snapshot()
-    for kind in ["app", "tab", "spaces"] {
+    for kind in ["app", "tab"] {
       let calls : Array[String] = []
       let store = SidebarStore::new(5107, fn(m, p) { calls.push(m + ":" + p) }, fn(_, _, _, _) { () })
       let t = ui::Tester::tree(fn(root) { build_sidebar_view(root, store) }, w=240.0, h=720.0, platform=3, keys=3, theme=lg::ui_theme)
       store.apply_snapshot(snap)
       t.draw()
-      let button = if kind == "app" { "Zan Menu" } else { "More Spaces" }
+      let button = "Zan Menu"
       let open_pointer = fn() {
         if kind == "tab" {
           let (x,y,_,h) = t.get(view::Role::Button, label="Alpha").rect
@@ -523,20 +523,6 @@ test "sidebar menus: pointer opens with no selection, keyboard navigation shows 
       }
       t.run_for(200.0)
       check(true, true, "keyboard open or first arrow")
-      if kind == "spaces" {
-        for i in 1..<12 {
-          t.key(ui::key_code_down)
-          t.run_for(100.0)
-          let entry = t.get(role, label="Space S\{i}", within=t.get(view::Role::Region, label="Sidebar Context Menu"))
-          debug_assert(entry.focused, "Down reaches Space S\{i}")
-        }
-        t.key(ui::key_code_down)
-        t.run_for(200.0)
-        check(true, true, "wrap from last Space")
-        t.key(ui::key_escape)
-        t.draw()
-        debug_assert(t.get(view::Role::Button, label=button).focused, "Escape returns to More Spaces")
-      }
       t.dispose()
     }
   })
@@ -544,11 +530,11 @@ test "sidebar menus: pointer opens with no selection, keyboard navigation shows 
 
 test "sidebar menus: exit destinations and the next Enter match the baseline" {
   with_zan_test_globals(fn() {
-    for kind in ["app", "tab", "spaces"] {
+    for kind in ["app", "tab"] {
       let (trigger, first, first_command) = match kind {
         "app" => ("Zan Menu", "Open a New Tab", "openCommandOverlay:{\"intent\":\"newTab\",\"scope\":\"all\"}")
         "tab" => ("Alpha", "New Tab", "createTab:{}")
-        _ => ("More Spaces", "Space S0", "showProfileInWindow:{\"id\":\"Default\",\"spaceId\":\"s0\"}")
+        _ => ("Alpha", "New Tab", "createTab:{}")
       }
       // 095695d closes the app menu on focus handoff. Tab and Space menus stay
       // mounted until another command dismisses or replaces them.
