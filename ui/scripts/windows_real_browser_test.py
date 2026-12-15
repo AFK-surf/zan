@@ -244,5 +244,35 @@ class WindowLookupTest(unittest.TestCase):
             desktop.native_address_visible()
 
 
+class TransientUiaTest(unittest.TestCase):
+    def setUp(self):
+        self.gui = mock.patch.object(windows, "win32gui").start()
+        mock.patch.object(windows.time, "sleep").start()
+        self.addCleanup(mock.patch.stopall)
+        self.root = mock.Mock(handle=1)
+        self.desktop = make_desktop()
+        self.desktop.roots = mock.Mock(return_value=[self.root])
+        self.gui.GetForegroundWindow.return_value = 1
+
+    def test_vanished_element_is_retried_or_skipped(self):
+        button = mock.Mock(element_info=SimpleNamespace(control_type="Button"))
+        button.rectangle.return_value = rect(0, 0, 10, 10)
+        self.root.descendants.side_effect = [KeyError(None), FakeCOMError(-2147220991), [button]]
+        self.assertEqual(self.desktop.find("Settings"), [button])
+        self.root.descendants.side_effect = KeyError(None)
+        with self.assertRaises(KeyError):
+            self.desktop.find("Settings")
+        self.assertIsNone(self.desktop.settings_panel({}))
+        self.assertIsNone(self.desktop.focused_address())
+
+    def test_other_key_errors_propagate(self):
+        self.root.descendants.side_effect = KeyError("unexpected")
+        for call in (lambda: self.desktop.find("Settings"), lambda: self.desktop.settings_panel({}),
+                     self.desktop.focused_address):
+            with self.subTest(call=call), self.assertRaises(KeyError):
+                call()
+        self.assertEqual(self.root.descendants.call_count, 3)
+
+
 if __name__ == "__main__":
     unittest.main()
