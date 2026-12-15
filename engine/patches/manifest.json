@@ -11,7 +11,8 @@
       "engine/patches/0006-mac-identity-and-branding.patch",
       "engine/patches/0007-peek-entry-points.patch",
       "engine/patches/0008-page-context-menu.patch",
-      "engine/patches/0009-native-toast-routing.patch"
+      "engine/patches/0009-native-toast-routing.patch",
+      "engine/patches/0010-toolbar-webui.patch"
     ]
   },
   "upstreamPatches": [
@@ -68,7 +69,10 @@
     "chrome/browser/ui/toasts/toast_controller.cc",
     "chrome/install_static/chromium_install_modes.h",
     "chrome/browser/ui/views/frame/browser_window_property_manager_win.cc",
-    "components/embedder_support/user_agent_utils.cc"
+    "components/embedder_support/user_agent_utils.cc",
+    "chrome/browser/ui/ui_features.cc",
+    "chrome/browser/ui/views/omnibox/BUILD.gn",
+    "chrome/browser/ui/views/omnibox/omnibox_popup_presenter_base.cc"
   ],
   "upstreamReadOnly": [
     "content/gpu/gpu_child_thread.cc",

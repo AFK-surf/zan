@@ -1,0 +1,236 @@
+diff --git a/chrome/browser/ui/ui_features.cc b/chrome/browser/ui/ui_features.cc
+index 02afcf24ad5e6a63f4023c95b61c1fea04e7dd29..5a148fde98ca7e784bbf6d131cca661c103109da 100644
+--- a/chrome/browser/ui/ui_features.cc
++++ b/chrome/browser/ui/ui_features.cc
+@@ -2,20 +2,21 @@
+ // Use of this source code is governed by a BSD-style license that can be
+ // found in the LICENSE file.
+ 
+ #include "chrome/browser/ui/ui_features.h"
+ 
+ #include "base/feature_list.h"
+ #include "base/metrics/field_trial_params.h"
+ #include "base/time/time.h"
+ #include "build/build_config.h"
+ #include "chrome/browser/browser_process.h"
++#include "chrome/browser/ui/zan/zan_switches.h"
+ #include "chrome/common/chrome_features.h"
+ #include "components/search/ntp_features.h"
+ #include "components/variations/service/variations_service.h"
+ #include "components/webui/flags/feature_entry.h"
+ #include "content/public/common/content_features.h"
+ #include "extensions/buildflags/buildflags.h"
+ #include "ui/base/ui_base_features.h"
+ 
+ namespace features {
+ 
+@@ -462,118 +463,129 @@ BASE_FEATURE_PARAM(bool,
+                    "continue_session",
+                    false);
+ #endif
+ 
+ #if !BUILDFLAG(IS_ANDROID)
+ 
+ BASE_FEATURE(kWebUIAvatarButton, base::FEATURE_DISABLED_BY_DEFAULT);
+ BASE_FEATURE(kWebUIMediaButton, base::FEATURE_DISABLED_BY_DEFAULT);
+ BASE_FEATURE(kWebUIGlicButton, base::FEATURE_DISABLED_BY_DEFAULT);
+ 
+-bool IsWebUIReloadButtonEnabled() {
++namespace {
++
++// The profile spare and every toolbar control must agree even before the
++// first window exists. Revealing Zan's toolbar later keeps its Views controls.
++bool UsesInitialWebUIForToolbar() {
+   return base::FeatureList::IsEnabled(features::kInitialWebUI) &&
++         !zan::IsTopToolbarHiddenByDefault();
++}
++
++}  // namespace
++
++bool IsWebUIReloadButtonEnabled() {
++  return UsesInitialWebUIForToolbar() &&
+          (base::FeatureList::IsEnabled(features::kWebUIToolbar) ||
+           base::FeatureList::IsEnabled(features::kWebUIReloadButton));
+ }
+ 
+ bool IsWebUIHomeButtonEnabled() {
+-  return base::FeatureList::IsEnabled(features::kInitialWebUI) &&
++  return UsesInitialWebUIForToolbar() &&
+          (base::FeatureList::IsEnabled(features::kWebUIToolbar) ||
+           base::FeatureList::IsEnabled(features::kWebUIHomeButton));
+ }
+ 
+ bool IsWebUIBatterySaverButtonEnabled() {
+-  return base::FeatureList::IsEnabled(features::kInitialWebUI) &&
++  return UsesInitialWebUIForToolbar() &&
+          (base::FeatureList::IsEnabled(features::kWebUIToolbar) ||
+           base::FeatureList::IsEnabled(features::kWebUIBatterySaverButton));
+ }
+ 
+ bool IsWebUIAppMenuButtonEnabled() {
+-  return base::FeatureList::IsEnabled(features::kInitialWebUI) &&
++  return UsesInitialWebUIForToolbar() &&
+          (base::FeatureList::IsEnabled(features::kWebUIToolbar) ||
+           base::FeatureList::IsEnabled(features::kWebUIAppMenuButton));
+ }
+ 
+ bool IsWebUIBackForwardButtonEnabled() {
+-  return base::FeatureList::IsEnabled(features::kInitialWebUI) &&
++  return UsesInitialWebUIForToolbar() &&
+          (base::FeatureList::IsEnabled(features::kWebUIToolbar) ||
+           base::FeatureList::IsEnabled(features::kWebUIBackForwardButton));
+ }
+ 
+ bool IsWebUIPinnedToolbarActionsEnabled() {
+-  return base::FeatureList::IsEnabled(features::kInitialWebUI) &&
++  return UsesInitialWebUIForToolbar() &&
+          (base::FeatureList::IsEnabled(features::kWebUIToolbar) ||
+           base::FeatureList::IsEnabled(features::kWebUIPinnedToolbarActions));
+ }
+ 
+ bool IsWebUIExtensionsContainerEnabled() {
+-  return base::FeatureList::IsEnabled(features::kInitialWebUI) &&
++  return UsesInitialWebUIForToolbar() &&
+          (base::FeatureList::IsEnabled(features::kWebUIToolbar) ||
+           base::FeatureList::IsEnabled(features::kWebUIExtensionsContainer));
+ }
+ 
+ bool IsWebUISplitTabsButtonEnabled() {
+-  return base::FeatureList::IsEnabled(features::kInitialWebUI) &&
++  return UsesInitialWebUIForToolbar() &&
+          (base::FeatureList::IsEnabled(features::kWebUIToolbar) ||
+           base::FeatureList::IsEnabled(features::kWebUISplitTabsButton));
+ }
+ 
+ bool IsWebUIAvatarButtonEnabled() {
+-  return base::FeatureList::IsEnabled(features::kInitialWebUI) &&
++  return UsesInitialWebUIForToolbar() &&
+          (base::FeatureList::IsEnabled(features::kWebUIToolbar) ||
+           base::FeatureList::IsEnabled(features::kWebUIAvatarButton));
+ }
+ 
+ bool IsWebUIMediaButtonEnabled() {
+-  return base::FeatureList::IsEnabled(features::kInitialWebUI) &&
++  return UsesInitialWebUIForToolbar() &&
+          (base::FeatureList::IsEnabled(features::kWebUIToolbar) ||
+           base::FeatureList::IsEnabled(features::kWebUIMediaButton));
+ }
+ 
+ bool IsWebUIGlicButtonEnabled() {
+-  return base::FeatureList::IsEnabled(features::kInitialWebUI) &&
++  return UsesInitialWebUIForToolbar() &&
+          (base::FeatureList::IsEnabled(features::kWebUIToolbar) ||
+           base::FeatureList::IsEnabled(features::kWebUIGlicButton));
+ }
+ 
+ bool IsWebUIPerformanceInterventionButtonEnabled() {
+-  return base::FeatureList::IsEnabled(features::kInitialWebUI) &&
++  return UsesInitialWebUIForToolbar() &&
+          (base::FeatureList::IsEnabled(features::kWebUIToolbar) ||
+           base::FeatureList::IsEnabled(
+               features::kWebUIPerformanceInterventionButton));
+ }
+ 
+ bool IsWebUILocationBarEnabled() {
+-  return base::FeatureList::IsEnabled(features::kInitialWebUI) &&
++  return UsesInitialWebUIForToolbar() &&
+          (base::FeatureList::IsEnabled(features::kWebUIToolbar) ||
+           base::FeatureList::IsEnabled(features::kWebUILocationBar));
+ }
+ 
+ bool IsWebUIToolbarEnabled() {
+-  // Checking features::kInitialWebUI first is a minor optimization, since all
++  // Checking the toolbar policy first is a minor optimization, since all
+   // other methods return false if it is disabled.
+-  return base::FeatureList::IsEnabled(features::kInitialWebUI) &&
++  return UsesInitialWebUIForToolbar() &&
+          (IsWebUIReloadButtonEnabled() || IsWebUISplitTabsButtonEnabled() ||
+           IsWebUIHomeButtonEnabled() || IsWebUILocationBarEnabled() ||
+           IsWebUIBackForwardButtonEnabled() ||
+           IsWebUIPinnedToolbarActionsEnabled() ||
+           IsWebUIExtensionsContainerEnabled() || IsWebUIAvatarButtonEnabled() ||
+           IsWebUIMediaButtonEnabled() || IsWebUIAppMenuButtonEnabled() ||
+           IsWebUIBatterySaverButtonEnabled() ||
+           IsWebUIPerformanceInterventionButtonEnabled() ||
+           IsWebUIGlicButtonEnabled());
+ }
+ 
+ bool IsWebUIToolbarFullyEnabled() {
+   // The first block is an optimization, and is not needed for correctness.
+   return (base::FeatureList::IsEnabled(features::kWebUIToolbar) &&
+-          base::FeatureList::IsEnabled(features::kInitialWebUI)) ||
++          UsesInitialWebUIForToolbar()) ||
+          (IsWebUIReloadButtonEnabled() && IsWebUISplitTabsButtonEnabled() &&
+           IsWebUIHomeButtonEnabled() && IsWebUILocationBarEnabled() &&
+           IsWebUIBackForwardButtonEnabled() &&
+           IsWebUIPinnedToolbarActionsEnabled() &&
+           IsWebUIExtensionsContainerEnabled() && IsWebUIAvatarButtonEnabled() &&
+           IsWebUIMediaButtonEnabled() && IsWebUIAppMenuButtonEnabled() &&
+           IsWebUIBatterySaverButtonEnabled() &&
+           IsWebUIPerformanceInterventionButtonEnabled() &&
+           IsWebUIGlicButtonEnabled());
+ }
+diff --git a/chrome/browser/ui/views/omnibox/BUILD.gn b/chrome/browser/ui/views/omnibox/BUILD.gn
+index 711ea22906dce445e37fac93e44def11c1af3026..c4888c58d60b9e804e6a4fe5c0b18b33da604805 100644
+--- a/chrome/browser/ui/views/omnibox/BUILD.gn
++++ b/chrome/browser/ui/views/omnibox/BUILD.gn
+@@ -170,6 +170,7 @@ source_set("impl") {
+     "//chrome/browser/ui/views/tab_contents",
+     "//chrome/browser/ui/views/tabs/organizer",
+     "//chrome/browser/ui/views/toolbar",
++    "//chrome/browser/ui/zan:zan_hooks",
+     "//chrome/browser/ui/webui:webui_util",
+     "//chrome/browser/ui/webui/omnibox_popup",
+     "//chrome/browser/ui/webui/searchbox",
+diff --git a/chrome/browser/ui/views/omnibox/omnibox_popup_presenter_base.cc b/chrome/browser/ui/views/omnibox/omnibox_popup_presenter_base.cc
+index 1861314950d450af5cc81aecd0d11398390fe577..5cbff8467b1545c1f49547ac14223800d2242771 100644
+--- a/chrome/browser/ui/views/omnibox/omnibox_popup_presenter_base.cc
++++ b/chrome/browser/ui/views/omnibox/omnibox_popup_presenter_base.cc
+@@ -29,20 +29,21 @@
+ #include "chrome/browser/ui/views/omnibox/omnibox_popup_presenter_delegate.h"
+ #include "chrome/browser/ui/views/omnibox/omnibox_popup_webui_base_content.h"
+ #include "chrome/browser/ui/views/omnibox/omnibox_popup_webui_content.h"
+ #include "chrome/browser/ui/views/omnibox/omnibox_popup_webui_pool_client.h"
+ #include "chrome/browser/ui/views/omnibox/rounded_omnibox_results_frame.h"
+ #include "chrome/browser/ui/views/theme_copying_widget.h"
+ #include "chrome/browser/ui/webui/omnibox_popup/omnibox_popup_ui.h"
+ #include "chrome/browser/ui/webui/omnibox_popup/omnibox_popup_web_contents_helper.h"
+ #include "chrome/browser/ui/webui/top_chrome/top_chrome_webui_user_profile.h"
+ #include "chrome/browser/ui/webui/top_chrome/webui_contents_wrapper.h"
++#include "chrome/browser/ui/zan/zan_hooks.h"
+ #include "components/omnibox/common/omnibox_features.h"
+ #include "components/omnibox/common/omnibox_metrics_utils.h"
+ #include "components/viz/common/frame_timing_details.h"
+ #include "content/public/browser/render_frame_host.h"
+ #include "content/public/browser/web_contents.h"
+ #include "ui/compositor/compositor.h"
+ #include "ui/gfx/geometry/rect.h"
+ #include "ui/views/metadata/view_factory.h"
+ #include "ui/views/view_class_properties.h"
+ #include "ui/views/view_utils.h"
+@@ -584,20 +585,25 @@ OmniboxPopupPresenterBase::GetWebUIContentCreationStrategy(
+   return WebUIContentCreationStrategy::kEager;
+ }
+ 
+ OmniboxPopupPresenterBase::WebUIContentCreationStrategy
+ OmniboxPopupPresenterBase::GetDeferredWebUIContentCreationStrategy() const {
+   return WebUIContentCreationStrategy::kAfterWindowPresentation;
+ }
+ 
+ void OmniboxPopupPresenterBase::ApplyWebUIContentCreationStrategy(
+     const base::Feature& defer_creation_feature) {
++  if (location_bar_ &&
++      zan::IsTopToolbarHiddenForBrowser(location_bar_->GetBrowser())) {
++    ApplyWebUIContentCreationStrategy(WebUIContentCreationStrategy::kOnDemand);
++    return;
++  }
+   WebUIContentCreationStrategy strategy =
+       GetWebUIContentCreationStrategy(defer_creation_feature);
+   if (strategy == WebUIContentCreationStrategy::kAfterWindowPresentation) {
+     strategy = GetDeferredWebUIContentCreationStrategy();
+   }
+   ApplyWebUIContentCreationStrategy(strategy);
+ }
+ 
+ void OmniboxPopupPresenterBase::ApplyWebUIContentCreationStrategy(
+     WebUIContentCreationStrategy strategy) {
