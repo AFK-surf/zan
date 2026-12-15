@@ -2,7 +2,17 @@ import "lg"
 import "ui"
 import "view"
 
-test "Address panel follows the window while command and tab search follow the page column" {
+/// Zen's floating URL bar width on a column `w` wide: min(2/3, 750pt), at least min(90%, 682pt).
+fn ag_palette_w(w : Double) -> Double {
+  (w / 1.5).min(750.0).max((0.9 * w).min(682.0))
+}
+
+/// The page column beside a 240pt sidebar (the whole window where it is too narrow to keep it).
+fn ag_column(width : Double, side : Double) -> (Double, Double) {
+  if width > side + 540.0 { (side, width - side) } else { (0.0, width) }
+}
+
+test "Address panel, command and tab search all center on the page column" {
   with_zan_test_globals(fn() {
     for mode in ["navigate", "newTab", "command", "tabs"] {
       // (viewport, address width, search width and left edge measured on main).
@@ -21,8 +31,11 @@ test "Address panel follows the window while command and tab search follow the p
         store.apply_overlay_only(OverlayState::{ open: true, seq: 1, intent: intent, ov_scope: search_scope, initial_query: "", anchor: PopupRect::empty() })
         let t = ui::Tester::tree(fn(root) { build_overlay_view(root, store) }, w=width, h=840.0, theme=lg::ui_theme)
         t.run_for(250.0)
-        let expected = if address { address_width } else { size.2 }
-        let left = if address { (width - expected) / 2.0 } else { size.3 }
+        let _ = address_width
+        let (cl, cw) = ag_column(width, 240.0)
+        let expected = if address { ag_palette_w(cw) } else { size.2 }
+        let left = if address { cl + (cw - expected) / 2.0 } else { size.3 }
+        debug_assert(address || (left + expected / 2.0 - (cl + cw / 2.0)).abs() < 0.1, "\{mode} at \{width}: the search shares the column's center")
         let radius = if address { 15.0 } else { 12.0 }
         let mut found = false
         for card in t.drawn() {
@@ -33,6 +46,42 @@ test "Address panel follows the window while command and tab search follow the p
         }
         debug_assert(found, "palette was drawn for " + mode)
         t.assert_shadow_clip(sigma=2.5, include_viewport=true, label=mode)
+        t.dispose()
+      }
+    }
+  })
+}
+
+test "Cmd+T palette: its center is the page column's beside a left sidebar, a right icon rail, none, and in a narrow window" {
+  with_zan_test_globals(fn() {
+    // (window, snapshot, column left, column width)
+    let cases = [
+      (1280.0, "\"sidebarWidth\":240", 240.0, 1040.0),
+      (960.0, "\"sidebarWidth\":240", 240.0, 720.0),
+      (1280.0, "\"sidebarWidth\":60,\"sidebarMode\":\"icon_rail\",\"sidebarSide\":\"right\"", 0.0, 1220.0),
+      (1280.0, "\"sidebarWidth\":60,\"sidebarMode\":\"icon_rail\",\"sidebarSide\":\"left\"", 60.0, 1220.0),
+      (1280.0, "\"sidebarWidth\":0", 0.0, 1280.0),
+      (700.0, "\"sidebarWidth\":240", 0.0, 700.0),
+    ]
+    for c in cases {
+      let (width, snap, cl, cw) = c
+      for intent in ["newTab", "navigate"] {
+        let store = SidebarStore::new(93, fn(_,_) { () }, fn(_,_,_,_) { () })
+        store.apply_snapshot(parse_snapshot_json("{\"windowId\":\"cmdt\"," + snap + "}"))
+        store.apply_overlay_only(OverlayState::{ open: true, seq: 1, intent: intent, ov_scope: "all", initial_query: "", anchor: PopupRect::empty() })
+        let t = ui::Tester::tree(fn(root) { build_overlay_view(root, store) }, w=width, h=840.0, theme=lg::ui_theme)
+        t.run_for(250.0)
+        let mut found = false
+        for card in t.drawn() {
+          if card.ground == 0xFFFFFFFFL && card.w > 100.0 {
+            let center = card.x + card.w / 2.0
+            debug_assert((center - (cl + cw / 2.0)).abs() < 0.1, "\{intent} \{width} {\{snap}}: palette center \{center}, column center \{cl + cw / 2.0}")
+            debug_assert((card.w - ag_palette_w(cw)).abs() < 0.1 && card.x >= cl && card.x + card.w <= cl + cw, "\{intent} \{width} {\{snap}}: inside the column (x=\{card.x} w=\{card.w})")
+            found = true
+          }
+        }
+        debug_assert(found, "palette drawn: \{intent} \{width}")
+        t.assert_shadow_clip(sigma=2.5, include_viewport=true, label="cmdt \{width}")
         t.dispose()
       }
     }

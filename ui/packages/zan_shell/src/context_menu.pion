@@ -4,6 +4,9 @@ import "signals"
 import "ui"
 import "view"
 
+/// How far above its button a menu of the sidebar's foot ends (Arc and Zen hang theirs 6-8pt above the button).
+let CTX_FOOT_GAP : Double = 6.0
+
 /// Mount the menu in the caller's surface. The anchor is in DIP relative to
 /// the available area's origin. An empty kind hides the surface. Only Escape
 /// requests focus restoration; the caller owns the originating node or surface.
@@ -56,19 +59,22 @@ pub fn build_context_menu_surface(
         // (the host's popup hangs every menu it shows on its anchor: an Essential's or a saved link's too)
         anchors_all || kind == "tab" || kind == "tabs" || kind == "folder"
       }
+      // The menus of the sidebar's foot (Library, Downloads, Create New, More Spaces) hang from their button: the card ends
+      // `CTX_FOOT_GAP` above the button's top, which the anchor holds as its distance up from the window's foot, so
+      // the card follows the foot through a resize and is as tall as what it holds (an empty archive or not).
+      let hung = fn(kind : String) -> Bool { kind == "library" || kind == "downloads" || kind == "create" || kind == "spaces" }
+      let hung_bottom = fn() -> Double { area_by().1 + anchor_by().1 - CTX_FOOT_GAP }
       let top_pad = fn() -> Double {
         let h = area_by().1
         let kind = kind_by()
-        let est_h = if kind == "tab" || kind == "tabs" { 400.0 } else if kind == "app" { 372.0 } else if kind == "spaces" { 240.0 } else if kind == "library" || kind == "create" { 148.0 } else { 124.0 }
+        // (a foot menu's box runs from the window's top margin down to its card's foot: the card lies at its end)
+        if hung(kind) { return 8.0 }
+        let est_h = if kind == "tab" || kind == "tabs" { 400.0 } else if kind == "app" { 372.0 } else { 124.0 }
         let raw_y = anchor_by().1
         // (the app menu hangs under its button and scrolls in a short window: moved up it would
         // lie over the button, a second click on which must close it, not run its first row)
         if kind == "app" {
           return if raw_y < 8.0 { 8.0 } else { raw_y }
-        }
-        // (the recent downloads end just above the button, whose top is the anchor up from the window's foot)
-        if kind == "downloads" {
-          return zan_dl_card_top(store, h + raw_y)
         }
         let max_top = if h - est_h - 8.0 > 8.0 { h - est_h - 8.0 } else { 8.0 }
         if raw_y < 8.0 { 8.0 } else if raw_y > max_top { max_top } else { raw_y }
@@ -77,6 +83,8 @@ pub fn build_context_menu_surface(
         let h = area_by().1
         // Card uses symmetric 8pt padding (16pt vertical) + top_pad (>=8pt) + 8pt bottom shadow room (2.5*2.8+1=8pt).
         if height_limit is Some(limit) { return (limit() - 32.0).max(0.0) }
+        // (a foot menu's list takes what lies between the window's top margin and its card's foot)
+        if hung(kind_by()) { return (hung_bottom() - 8.0 - 16.0).max(64.0) }
         let avail = if anchored() { h - 32.0 } else { h - top_pad() - 24.0 }
         if avail > 64.0 { avail } else { 64.0 }
       }
@@ -93,6 +101,10 @@ pub fn build_context_menu_surface(
           (x, y, (w - x - menu_w).max(8.0), 0.0)
         }))
         .points(view::Live::Is(false))
+        // (a foot menu's card lies at the end of a box that ends where the card must: no frame of it waits for the
+        // card's own height to be known)
+        .height(view::Live::By(fn() { if hung(kind_by()) { Some((hung_bottom() - 8.0).max(0.0)) } else { None } }))
+        .lies_along(view::Live::By(fn() { if hung(kind_by()) { view::Lies::End } else { view::Lies::Start } }))
 
         // Symmetric 8pt padding around 12pt rows inside a 20pt (ladder) card satisfies corners.pion in both static & scrolling states (20-8=12).
         let _ = pos.box(fn(card : view::View) -> Unit {
@@ -112,6 +124,8 @@ pub fn build_context_menu_surface(
             if lg::is_dark_in(card) { (2.8, 1.0, 0x00000066L) } else { (2.8, 1.0, 0x00000026L) }
           }))
           .shadow_outside(view::Live::Is(true))
+          // (one reader of the Space for every row: their washes, dividers and shortcuts take its color)
+          zan_menu_hue_ctx.provide_by(card, fn() { zan_menu_hue(store) })
 
           if measured is Some(report) {
             card.reacts(fn() { (kind_by(), target_id_by(), card.laid_size_told()) }, fn(state) {
@@ -644,9 +658,7 @@ fn build_folder_pick_list(sub : view::View, store : SidebarStore, checked : (Str
   sub.show(fn() { store.folder_ids.get().length() > 0 }, at_once=true, fn(flist_wrap : view::View) -> Unit {
     let sub_scroll = view::Scroll::new()
     let list_h = fn() -> Double {
-      let n = store.folder_ids.get().length()
-      let raw = n.to_double() * 29.0
-      if raw > 148.0 { 148.0 } else if raw < 28.0 { 28.0 } else { raw }
+      ctx_sub_list_h(store.folder_ids.get().length())
     }
     let _ = flist_wrap
     .height(view::Live::By(fn() { Some(list_h()) }))
@@ -679,7 +691,7 @@ fn build_folder_pick_list(sub : view::View, store : SidebarStore, checked : (Str
             }),
           )
         },
-        est=28.0,
+        est=CTX_ROW_H,
         gap=1.0,
         slop=ui::touch_slop(),
       )

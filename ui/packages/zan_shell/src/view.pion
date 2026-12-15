@@ -1165,13 +1165,92 @@ fn sidebar_find_fitem(store : SidebarStore, raw_id : String) -> Option[(String, 
   }
 }
 
+/// The sidebar's menus' row: Arc's and Zen's menus give each row room (Arc's at about 34-36pt at the sidebar's
+/// type size), the icon and the words in the ink, a 12pt corner inside the card's 20pt.
+let CTX_ROW_H : Double = 34.0
+
+/// The height of a menu's short list of rows 1pt apart (Move to Folder, Move to Space): every row while there are five
+/// or fewer, else five and it scrolls; never less than one row.
+fn ctx_sub_list_h(n : Int) -> Double {
+  (n.to_double() * (CTX_ROW_H + 1.0) - 1.0).min(5.0 * (CTX_ROW_H + 1.0) - 1.0).max(CTX_ROW_H)
+}
+
+/// The space above and below a menu's dividers.
+let CTX_DIVIDER_SPACE : Double = 5.0
+
+/// What a divider takes up in a menu's column: its line and the space round it.
+let CTX_DIVIDER_H : Double = 1.0 + 2.0 * CTX_DIVIDER_SPACE
+
+/// The active Space's own color for the menus it opens (Arc's menus take it: the lit row's wash, the dividers, the
+/// shortcuts), None for Paper (no color of its own: the menus keep the neutral ink) or before a Space is known. The
+/// same color the frame takes (`zan_space_preset_at`: the n-th Space of the Profile, the first on Paper).
+fn zan_menu_hue(store : SidebarStore) -> Option[Int64] {
+  let sid = store.active_space_id.get()
+  if sid == "" { return None }
+  for i, id in store.space_ids.get() {
+    if id == sid {
+      // (every Space whose preset is Paper: the first, and each that comes round to it again)
+      if i % zan_space_preset_order.length() == 0 { return None }
+      let (accent, _) = zan_space_preset_at(i)
+      return Some((accent & 0xFFFFFF00L) | 0xFFL)
+    }
+  }
+  None
+}
+
+/// The Space color a menu's rows take, provided once per menu card (a single reader of the Space for all its rows).
+let zan_menu_hue_ctx : ui::Context[Option[Int64]] = ui::Context::new(fn() { None }, same=fn(a, b) { a == b }, broadcast=true)
+
+/// `hue` as it reads on a dark menu (lifted toward white: a deep Space color stays a color there).
+fn zan_menu_hue_on(hue : Int64, dark : Bool) -> Int64 {
+  if dark { shell_ui::shell_mix(hue, 0xFFFFFFFFL, 0.25) } else { hue }
+}
+
+/// A lit row's ground: the Space color's soft wash (Arc), or the ink's 9% where the Space has none.
+fn zan_menu_row_ground(hue : Option[Int64], dark : Bool, lit : Double) -> Int64 {
+  let ground = sidebar_menu_ground_for(dark)
+  match hue {
+    Some(h) => lg::over(ground, lg::alpha(zan_menu_hue_on(h, dark), (if dark { 0.26 } else { 0.18 }) * lit))
+    None => lg::over(ground, lg::alpha(lg::surface_for(dark).ink, 0.09 * lit))
+  }
+}
+
+/// A divider's line: the Space color, soft, or the neutral line.
+fn zan_menu_divider(hue : Option[Int64], dark : Bool) -> Int64 {
+  match hue {
+    Some(h) => lg::alpha(zan_menu_hue_on(h, dark), if dark { 0.40 } else { 0.34 })
+    None => if dark { 0xFFFFFF26L } else { 0x00000026L }
+  }
+}
+
+/// A shortcut's words in the Space color, taken toward the ink until they read (4.5:1) on the row at rest and lit;
+/// the secondary ink where the Space has no color.
+fn zan_menu_key_ink(hue : Option[Int64], dark : Bool) -> Int64 {
+  match hue {
+    None => lg::surface_for(dark).ink_secondary
+    Some(h) => {
+      let start = zan_menu_hue_on(h, dark)
+      let toward = if dark { 0xFFFFFFFFL } else { 0x000000FFL }
+      let rest = zan_menu_row_ground(hue, dark, 0.0)
+      let lit = zan_menu_row_ground(hue, dark, 1.0)
+      let mut k = 0
+      while k <= 20 {
+        let c = shell_ui::shell_mix(start, toward, k.to_double() * 0.05)
+        if ui::contrast_ratio(c, rest) >= 4.6 && ui::contrast_ratio(c, lit) >= 4.6 { return c }
+        k += 1
+      }
+      toward
+    }
+  }
+}
+
 fn sidebar_ctx_divider(parent : view::View) -> Unit {
   let _ = parent.box(fn(sep : view::View) -> Unit {
     let _ = sep
     .height(view::Live::Is(Some(1.0)))
     .rigid()
-    .margin(view::Live::Is((0.0, 3.0, 0.0, 3.0)))
-    .ground(view::Live::By(fn() { if lg::is_dark_in(sep) { 0xFFFFFF26L } else { 0x00000026L } }))
+    .margin(view::Live::Is((0.0, CTX_DIVIDER_SPACE, 0.0, CTX_DIVIDER_SPACE)))
+    .ground(view::Live::By(fn() { zan_menu_divider(zan_menu_hue_ctx.get(sep), lg::is_dark_in(sep)) }))
   })
 }
 
@@ -1193,26 +1272,25 @@ fn sidebar_ctx_row_look(
     let _ = b
     .row(view::Live::Is(true))
     .lines_up(view::Live::Is(Some(view::Along::Middle)))
-    .height(view::Live::Is(Some(30.0)))
+    .height(view::Live::Is(Some(CTX_ROW_H)))
     .padding(view::Live::Is((10.0, 0.0, 10.0, 0.0)))
     .gap(view::Live::Is(10.0))
     .radius(view::Live::Is(12.0))
     .rigid()
-    .ground(view::Live::By(fn() {
-      lg::over(sidebar_menu_ground_for(lg::is_dark_in(b)), lg::alpha(lg::surface_in(b).ink, 0.09 * hover_t()))
-    }))
+    .ground(view::Live::By(fn() { zan_menu_row_ground(zan_menu_hue_ctx.get(b), lg::is_dark_in(b), hover_t()) }))
     // The scroller clips at the row edges. Paint keyboard focus inside the row's own rounded face.
     .focus_ring(view::Live::By(fn() { Some((2.0, 0.0, lg::surface_in(b).accent)) }))
     .ring_inset(true)
     let _ = b.box(fn(ic : view::View) -> Unit {
-      let _ = ic.width(view::Live::Is(Some(16.0))).height(view::Live::Is(Some(16.0))).rigid().center().points(view::Live::Is(false))
-      let _ = shell_ui::shell_icon_by(ic, icon_by, size=14.0, color_by=fn() { lg::surface_in(ic).ink_secondary })
+      let _ = ic.width(view::Live::Is(Some(18.0))).height(view::Live::Is(Some(18.0))).rigid().center().points(view::Live::Is(false))
+      let _ = shell_ui::shell_icon_by(ic, icon_by, size=16.0, color_by=fn() { lg::surface_in(ic).ink })
     })
     let _ = b.box(fn(lbl : view::View) -> Unit {
       let _ = lbl.grow(view::Live::Is(1.0)).basis(view::Live::Is(Some(0.0))).min_width(view::Live::Is(Some(0.0))).clips(view::Live::Is(true)).points(view::Live::Is(false))
       let _ = <ui::Text
         in={lbl}
         size={13.0}
+        weight={500}
         lines={1}
         color_by=>{lg::surface_in(lbl).ink}
         text_by=>{label_by()}
@@ -1227,7 +1305,7 @@ fn sidebar_ctx_row_look(
             size={11.0}
             weight={500}
             lines={1}
-            color_by=>{lg::surface_in(tr).ink_secondary}
+            color_by=>{zan_menu_key_ink(zan_menu_hue_ctx.get(tr), lg::is_dark_in(tr))}
             text_by=>{tr_fn()}
           />
         })
@@ -1448,22 +1526,23 @@ fn build_sidebar_context_menu(
       })
       let sp_list_h = fn() -> Double {
         let n = store.space_ids.get().length()
-        let raw = n.to_double() * 31.0
+        // (rows 1pt apart: no gap after the last)
+        let raw = n.to_double() * (CTX_ROW_H + 1.0) - 1.0
         let cap = list_max_h()
-        if raw > cap { cap } else if raw < 30.0 { 30.0 } else { raw }
+        if raw > cap { cap } else if raw < CTX_ROW_H { CTX_ROW_H } else { raw }
       }
       // Move by Space ID, including rows the virtual list has not mounted yet.
       let requested : signals::Keyed[String] = signals::keyed()
       let focus_space = fn(index : Int) -> Bool {
         let ids = store.space_ids.untracked()
         if index < 0 || index >= ids.length() { return false }
-        let y = index.to_double() * 31.0
+        let y = index.to_double() * (CTX_ROW_H + 1.0)
         let top = sp_scroll.drawn_now()
         let height = sp_list_h()
         if y < top {
           sp_scroll.put(y)
-        } else if y + 30.0 > top + height {
-          sp_scroll.put(y + 30.0 - height)
+        } else if y + CTX_ROW_H > top + height {
+          sp_scroll.put(y + CTX_ROW_H - height)
         }
         requested.set([ids[index]])
         true
@@ -1525,7 +1604,7 @@ fn build_sidebar_context_menu(
               false
             }) |> ignore
           },
-          est=30.0,
+          est=CTX_ROW_H,
           gap=1.0,
           slop=ui::touch_slop(),
         )
@@ -1684,10 +1763,9 @@ fn zan_app_menu_fits(w : Double, ext : Double) -> Bool {
 }
 
 /// A button of the sidebar's foot (Zen's `#zen-sidebar-foot-buttons`): a 32pt square with an 8pt corner, its 18pt
-/// glyph in the dimmed ink, the hover wash (kept while its menu is open). It opens its menu (`kind`) above itself
-/// (`rises`: the menu's own height above the button's top, kept as its distance from the window's foot so a resize
-/// moves the menu with the button), or with `run` does that at once instead; `adorn` adds
-/// to its face.
+/// glyph in the dimmed ink, the hover wash (kept while its menu is open). It opens its menu (`kind`) ending just above
+/// itself (the button's top kept as its distance from the window's foot, so a resize moves the menu with the button;
+/// `below`: under it, for a top button), or with `run` does that at once instead; `adorn` adds to its face.
 fn zan_foot_btn(
   parent : view::View,
   store : SidebarStore,
@@ -1701,7 +1779,6 @@ fn zan_foot_btn(
   below~ : Bool = false,
   opener~ : Option[signals::Ref[Option[(view::NodeId, Bool)]]] = None,
   run~ : Option[() -> Unit] = None,
-  rises~ : Bool = false,
   adorn~ : Option[(view::View) -> Unit] = None,
 ) -> Unit {
   shell_ui::shell_menu_button(
@@ -1724,8 +1801,9 @@ fn zan_foot_btn(
       }
       let (_, y, _, h) = v.placed_window_now()
       store.context_menu_folders_open.set(false)
-      // (a foot button's menu opens above it, a top button's below it)
-      store.context_menu_anchor_y.set(if below { y + h + 4.0 } else if rises { y - v.window_h() } else { y - 152.0 })
+      // (a top button's menu opens below it; a foot button's ends just above it, hung from the button's top measured up
+      // from the window's foot, so the card follows the foot as the window is resized: context_menu.pion)
+      store.context_menu_anchor_y.set(if below { y + h + 4.0 } else { y - v.window_h() })
       match opener {
         Some(r) => r.v = Some((v.id(), by_keys))
         None => ()
@@ -1981,8 +2059,9 @@ pub fn build_sidebar_view(root : view::View, store : SidebarStore) -> Unit {
       if store.context_menu_kind.untracked() == "spaces" { store.close_context_menu(); return }
       menu_opener.v = Some((button.id(), by_keys))
       store.extensions_menu_open.set(false); store.context_menu_folders_open.set(false)
-      let wh = root.window_h()
-      store.context_menu_anchor_y.set((if wh > 0.0 { wh } else { 800.0 }) - 260.0)
+      // (the picker ends just above the button, as the foot's other menus do: context_menu.pion)
+      let (_, by, _, _) = button.placed_window_now()
+      store.context_menu_anchor_y.set(by - button.window_h())
       store.select_context_menu("spaces", "")
     }),
   }
@@ -2023,10 +2102,10 @@ pub fn build_sidebar_view(root : view::View, store : SidebarStore) -> Unit {
     },
     // (Zen's `downloads-button`: its progress while anything downloads, the recent downloads above it)
     bar_leading_slot=Some(fn(bar : view::View) -> Unit {
-      zan_foot_btn(bar, store, "Library", shell_ui::ICON_ARCHIVE, "library", dark_by=model.dark)
-      zan_foot_btn(bar, store, "Downloads", shell_ui::ICON_DOWNLOAD, "downloads", dark_by=model.dark, rises=true, opener=Some(menu_opener), adorn=Some(fn(b) { zan_dl_foot_progress(b, store) }))
+      zan_foot_btn(bar, store, "Library", shell_ui::ICON_ARCHIVE, "library", dark_by=model.dark, opener=Some(menu_opener))
+      zan_foot_btn(bar, store, "Downloads", shell_ui::ICON_DOWNLOAD, "downloads", dark_by=model.dark, opener=Some(menu_opener), adorn=Some(fn(b) { zan_dl_foot_progress(b, store) }))
     }),
-    bar_trailing_slot=Some(fn(right : view::View) -> Unit { zan_foot_btn(right, store, "Create New", shell_ui::ICON_PLUS, "create", dark_by=model.dark) }),
+    bar_trailing_slot=Some(fn(right : view::View) -> Unit { zan_foot_btn(right, store, "Create New", shell_ui::ICON_PLUS, "create", dark_by=model.dark, opener=Some(menu_opener)) }),
     bar_reserved=116.0,
     external_tab_drag=fn() { store.snapshot.untracked().webview_split_drag_capable },
     external_tab_drag_commits=fn() {
@@ -2056,7 +2135,7 @@ pub fn build_sidebar_view(root : view::View, store : SidebarStore) -> Unit {
   let dismiss_context_menu = fn(escape : Bool) -> Unit {
     let kind = store.context_menu_kind.untracked()
     store.close_context_menu()
-    if escape && (kind == "app" || kind == "spaces" || kind == "tab" || kind == "tabs" || kind == "folder" || kind == "downloads") &&
+    if escape && (kind == "app" || kind == "spaces" || kind == "tab" || kind == "tabs" || kind == "folder" || kind == "downloads" || kind == "library" || kind == "create") &&
         menu_opener.v is Some((id, visible)) && root.tree.view_of(id) is Some(button) {
       button.ask_focus(visible=visible) |> ignore
     }

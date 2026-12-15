@@ -1,0 +1,290 @@
+// The sidebar's own menus (the foot's Library and Create New, the More Spaces picker, the app menu): a snapshot from
+// the host for the same Profile and Space (focus, a title, a favicon, a heartbeat) leaves them open, a Profile or Space
+// switch closes them; the foot's menus end just above their button, however tall they are and however the window
+// is resized, and Escape gives the focus back to it.
+
+import "lg"
+import "ui"
+import "view"
+
+fn fm_snapshot(space~ : String = "s0", profile~ : String = "Default", title~ : String = "Alpha", archived~ : Int = 0, active~ : Int = 1, folders~ : Int = 0) -> SidebarSnapshot {
+  let spaces : Array[String] = []
+  for i in 0..<12 {
+    spaces.push("{\"id\":\"s\{i}\",\"name\":\"S\{i}\",\"profileId\":\"\{profile}\"}")
+  }
+  let arch = if archived > 0 {
+    let items : Array[String] = []
+    for i in 0..<archived { items.push("{\"id\":\"a\{i}\",\"title\":\"Old \{i}\",\"url\":\"https://old\{i}.test/\"}") }
+    ",\"archivedTabs\":[" + items.join(",") + "],\"archivedTotalCount\":\{archived}"
+  } else {
+    ""
+  }
+  let fs : Array[String] = []
+  for i in 0..<folders { fs.push("{\"id\":\"f\{i}\",\"name\":\"F\{i}\",\"spaceId\":\"\{space}\",\"items\":[]}") }
+  let fold = if folders > 0 { ",\"folders\":[" + fs.join(",") + "]" } else { "" }
+  parse_snapshot_json(
+    "{\"activeProfileId\":\"\{profile}\",\"profiles\":[{\"id\":\"Default\",\"name\":\"Default\"},{\"id\":\"Work\",\"name\":\"Work\"}],\"activeSpaceId\":\"\{space}\",\"activeTabId\":\{active},\"spaces\":[" + spaces.join(",") +
+    "],\"tabs\":[{\"id\":1,\"title\":\"\{title}\",\"url\":\"https://alpha.test/\",\"spaceId\":\"\{space}\"},{\"id\":2,\"title\":\"Beta\",\"url\":\"https://beta.test/\",\"spaceId\":\"\{space}\"}]" + arch + fold + "}",
+  )
+}
+
+fn fm_open(t : ui::Tester, store : SidebarStore, kind : String) -> Unit {
+  let button = if kind == "library" { "Library" } else if kind == "create" { "Create New" } else if kind == "app" { "Zan Menu" } else { "More Spaces" }
+  t.click(view::Role::Button, label=button)
+  t.draw()
+  t.run_for(200.0)
+  debug_assert(store.context_menu_kind.get() == kind, "a press opens " + kind + " (got '\{store.context_menu_kind.get()}')")
+}
+
+fn fm_first_row(kind : String) -> (view::Role, String) {
+  if kind == "library" { (view::Role::Button, "Search Tabs") } else if kind == "create" { (view::Role::Button, "New Tab") } else if kind == "app" { (view::Role::MenuItem, "Reopen Closed Tab") } else { (view::Role::Button, "Space S1") }
+}
+
+test "foot menus: host snapshots for the same Profile and Space keep Library, Create New, More Spaces and the app menu open" {
+  with_zan_test_globals(fn() {
+    for kind in ["library", "create", "spaces", "app"] {
+      let calls : Array[String] = []
+      let store = SidebarStore::new(5401, fn(m : String, p : String) { if m != "setFrameColor" { calls.push(m + ":" + p) } }, fn(_, _, _, _) { () })
+      let t = ui::Tester::tree(fn(root : view::View) -> Unit { build_sidebar_view(root, store) }, w=240.0, h=720.0, platform=3, keys=3, theme=lg::ui_theme)
+      store.apply_snapshot(fm_snapshot())
+      t.draw()
+      fm_open(t, store, kind)
+      // Focus, a new title, a heartbeat: every one a snapshot of the same Profile and Space.
+      for i in 0..<4 {
+        store.apply_snapshot(fm_snapshot(title="Alpha \{i}"))
+        t.draw()
+        t.run_for(50.0)
+        debug_assert(store.context_menu_kind.get() == kind, kind + ": snapshot \{i} of the same Space keeps the menu open")
+      }
+      // And its rows still work.
+      let (role, row) = fm_first_row(kind)
+      calls.clear()
+      t.click(role, label=row, within=t.get(view::Role::Region, label="Sidebar Context Menu"))
+      t.draw()
+      debug_assert(calls.length() > 0, kind + ": '\{row}' still runs after the snapshots")
+
+      // Another Space closes it.
+      fm_open(t, store, kind)
+      store.apply_snapshot(fm_snapshot(space="s1"))
+      t.draw()
+      debug_assert(store.context_menu_kind.get() == "", kind + ": a Space switch closes the menu")
+      // So does another Profile.
+      fm_open(t, store, kind)
+      store.apply_snapshot(fm_snapshot(space="s1", profile="Work"))
+      t.draw()
+      debug_assert(store.context_menu_kind.get() == "", kind + ": a Profile switch closes the menu")
+      t.dispose()
+    }
+  })
+}
+
+fn fm_button(kind : String) -> String {
+  if kind == "library" { "Library" } else if kind == "create" { "Create New" } else { "More Spaces" }
+}
+
+/// The open menu's card and the top of the button it hangs from.
+fn fm_gap(t : ui::Tester, kind : String) -> (Double, Double, Double) {
+  let (_, cy, _, ch) = t.get(view::Role::Region, label="Sidebar Context Menu").rect
+  let (_, by, _, _) = t.get(view::Role::Button, label=fm_button(kind)).rect
+  (cy, cy + ch, by)
+}
+
+test "foot menus: Library, Create New and More Spaces end 6pt above their button, empty archive or not, through resizes" {
+  with_zan_test_globals(fn() {
+    for kind in ["library", "create", "spaces"] {
+      for archived in [0, 3] {
+        let store = SidebarStore::new(5402, fn(_, _) { () }, fn(_, _, _, _) { () })
+        let t = ui::Tester::tree(fn(root : view::View) -> Unit { build_sidebar_view(root, store) }, w=240.0, h=720.0, theme=lg::ui_theme, fanout_limit=64)
+        store.apply_snapshot(fm_snapshot(archived=archived))
+        t.draw()
+        t.click(view::Role::Button, label=fm_button(kind))
+        t.draw()
+        let (top0, bottom0, button0) = fm_gap(t, kind)
+        debug_assert((button0 - bottom0 - 6.0).abs() <= 0.5, "\{kind} archived=\{archived}: the first frame already ends 6pt above the button (card \{top0}..\{bottom0}, button at \{button0})")
+        t.run_for(200.0)
+        debug_assert(store.context_menu_kind.get() == kind, "\{kind}: open")
+        if kind == "library" {
+          debug_assert((t.query(view::Role::Button, label="Archive (3)") is Some(_)) == (archived > 0), "library: the Archive row only with an archive")
+        }
+        for size in [(240.0, 720.0), (240.0, 520.0), (320.0, 900.0), (180.0, 600.0)] {
+          let (w, h) = size
+          t.resize(w, h)
+          t.draw()
+          t.run_for(100.0)
+          debug_assert(store.context_menu_kind.get() == kind, "\{kind} \{w}x\{h}: still open")
+          let (top, bottom, button) = fm_gap(t, kind)
+          debug_assert((button - bottom - 6.0).abs() <= 0.5, "\{kind} archived=\{archived} \{w}x\{h}: card \{top}..\{bottom} ends 6pt above the button at \{button}")
+          debug_assert(top >= 8.0, "\{kind} \{w}x\{h}: inside the window (top \{top})")
+          t.assert_shadow_clip(sigma=2.5, include_viewport=true, label="\{kind} \{w}x\{h}")
+          debug_assert(t.scroll_faults().length() == 0, "\{kind} \{w}x\{h}: " + t.scroll_faults().join("; "))
+        }
+        debug_assert(t.contrast_faults().length() == 0, "\{kind}: light contrast: " + t.contrast_faults().join("; "))
+        lg::assert_apple_ui(t, label="\{kind} light")
+        // A second press on the button closes it, and so does the scrim.
+        t.click(view::Role::Button, label=fm_button(kind))
+        t.draw()
+        debug_assert(store.context_menu_kind.get() == "", "\{kind}: a second press closes it")
+        t.click(view::Role::Button, label=fm_button(kind))
+        t.draw()
+        t.act(view::Role::Button, view::Action::Activate, label="Dismiss Context Menu")
+        t.draw()
+        debug_assert(store.context_menu_kind.get() == "", "\{kind}: the scrim closes it")
+        t.dispose()
+      }
+    }
+  })
+}
+
+test "foot menus: Escape closes Library and Create New and gives the focus back to their button" {
+  with_zan_test_globals(fn() {
+    for kind in ["library", "create"] {
+      let store = SidebarStore::new(5403, fn(_, _) { () }, fn(_, _, _, _) { () })
+      let t = ui::Tester::tree(fn(root : view::View) -> Unit { build_sidebar_view(root, store) }, w=240.0, h=720.0, platform=3, keys=3, theme=lg::ui_theme)
+      store.apply_snapshot(fm_snapshot())
+      t.draw()
+      t.act(view::Role::Button, view::Action::Focus, label=fm_button(kind))
+      t.draw()
+      t.key(ui::key_code_enter)
+      t.draw()
+      t.run_for(200.0)
+      debug_assert(store.context_menu_kind.get() == kind, "\{kind}: Enter opens it")
+      t.key(ui::key_escape)
+      t.draw()
+      debug_assert(store.context_menu_kind.get() == "", "\{kind}: Escape closes it")
+      let back = match t.focused() { Some(n) => n.label, None => "" }
+      debug_assert(back == fm_button(kind), "\{kind}: the focus is back on its button, got '\{back}'")
+      t.dispose()
+    }
+  })
+}
+
+test "foot menus: in a colored Space the lit row, the dividers and the shortcuts take its color and still read, light and dark" {
+  with_zan_test_globals(fn() {
+    // The fourth Space of a Profile takes Blossom (pink); the first is Paper, which keeps the neutral menus.
+    let blossom = (zan_space_preset_at(3).0 & 0xFFFFFF00L) | 0xFFL
+    for space in ["s0", "s3"] {
+      for dark in [false, true] {
+        let store = SidebarStore::new(5404, fn(_, _) { () }, fn(_, _, _, _) { () })
+        let t = ui::Tester::tree(fn(root : view::View) -> Unit { build_sidebar_view(root, store) }, w=240.0, h=720.0, platform=3, keys=3, theme=lg::ui_theme, fanout_limit=64)
+        store.apply_snapshot(fm_snapshot(space=space, archived=2))
+        store.has_host_dark_mode.set(true)
+        store.dark_mode.set(dark)
+        t.draw()
+        let colored = space == "s3"
+        debug_assert(zan_menu_hue(store) is Some(_) == colored, "\{space}: a Space color only off Paper")
+        for kind in ["library", "create", "app"] {
+          fm_open(t, store, kind)
+          let region = t.get(view::Role::Region, label="Sidebar Context Menu")
+          let (role, row) = if kind == "create" { (view::Role::Button, "New Folder") } else { fm_first_row(kind) }
+          let (rx, ry, rw, rh) = t.get(role, label=row, within=region).rect
+          debug_assert(rh == CTX_ROW_H, "\{kind}: rows are \{CTX_ROW_H}pt (got \{rh})")
+          t.move_to(rx + rw / 2.0, ry + rh / 2.0)
+          t.draw()
+          t.run_for(300.0)
+          let lit = match t.drawn_by_name(row, role=role) { Some(d) => d.ground, None => 0L }
+          let want = zan_menu_row_ground(if colored { Some(blossom) } else { None }, dark, 1.0)
+          debug_assert(lit == want, "\{space} dark=\{dark} \{kind}: the lit row's wash \{lit} is \{want}")
+          if colored {
+            let neutral = zan_menu_row_ground(None, dark, 1.0)
+            debug_assert(lit != neutral, "\{kind}: a colored Space tints the lit row")
+            let mut tinted_rule = false
+            for d in t.drawn() {
+              if d.h == 1.0 && d.ground == zan_menu_divider(Some(blossom), dark) { tinted_rule = true }
+            }
+            debug_assert(tinted_rule, "\{kind}: the divider takes the Space color")
+          }
+          debug_assert(t.contrast_faults().length() == 0, "\{space} dark=\{dark} \{kind}: contrast: " + t.contrast_faults().join("; "))
+          t.assert_shadow_clip(sigma=2.5, include_viewport=true, label="\{space} dark=\{dark} \{kind}")
+          lg::assert_apple_ui(t, label="\{space} dark=\{dark} \{kind}")
+          t.key(ui::key_escape)
+          t.draw()
+          t.move_to(4.0, 4.0)
+          t.draw()
+        }
+        debug_assert(t.fanout_faults().length() == 0, "no signal feeds more than 64: " + t.fanout_faults().join("; "))
+        t.dispose()
+      }
+    }
+  })
+}
+
+test "foot menus: a shortcut in the Space color reads 4.5:1 on its row at rest and lit, for every Space color" {
+  for i in 1..<11 {
+    let hue = (zan_space_preset_at(i).0 & 0xFFFFFF00L) | 0xFFL
+    for dark in [false, true] {
+      let ink = zan_menu_key_ink(Some(hue), dark)
+      for lit in [0.0, 1.0] {
+        let r = ui::contrast_ratio(ink, zan_menu_row_ground(Some(hue), dark, lit))
+        debug_assert(r >= 4.5, "Space \{i} dark=\{dark} lit=\{lit}: \{r}")
+      }
+    }
+  }
+}
+
+test "foot menus: another tab shown closes them, as a Space or Profile switch does" {
+  with_zan_test_globals(fn() {
+    for kind in ["library", "create", "spaces"] {
+      let store = SidebarStore::new(5405, fn(_, _) { () }, fn(_, _, _, _) { () })
+      let t = ui::Tester::tree(fn(root : view::View) -> Unit { build_sidebar_view(root, store) }, w=240.0, h=720.0, theme=lg::ui_theme)
+      store.apply_snapshot(fm_snapshot())
+      t.draw()
+      fm_open(t, store, kind)
+      store.apply_snapshot(fm_snapshot(active=2))
+      t.draw()
+      debug_assert(store.context_menu_kind.get() == "", kind + ": another tab shown closes the menu")
+      t.dispose()
+    }
+  })
+}
+
+test "menus: Move to Folder's list shows 1, 2 and 5 folders whole, and scrolls past five" {
+  with_zan_test_globals(fn() {
+    for n in [1, 2, 5, 7] {
+      let store = SidebarStore::new(5406, fn(_, _) { () }, fn(_, _, _, _) { () })
+      let t = ui::Tester::tree(fn(root : view::View) -> Unit { build_sidebar_view(root, store) }, w=260.0, h=900.0, theme=lg::ui_theme)
+      store.apply_snapshot(fm_snapshot(folders=n))
+      t.draw()
+      let (x, y, _, h) = t.get(view::Role::Button, label="Beta").rect
+      t.right_click(x + 30.0, y + h / 2.0)
+      t.run_for(150.0)
+      t.click(view::Role::Button, label="Move to Folder")
+      t.run_for(150.0)
+      let shown = if n > 5 { 5 } else { n }
+      for i in 0..<shown {
+        let (rx, ry, rw, rh) = t.get(view::Role::Button, label="Move to Folder F\{i}").rect
+        debug_assert(rh == CTX_ROW_H, "\{n} folders: row \{i} is \{CTX_ROW_H}pt (got \{rh})")
+        let mut whole = false
+        for a in t.drawn_instances() {
+          if a[0] == rx && a[1] == ry && a[2] == rw && a[3] == rh && a[16] <= rx && a[17] <= ry && a[18] >= rx + rw && a[19] >= ry + rh { whole = true }
+        }
+        debug_assert(whole, "\{n} folders: row \{i} (\{ry}..\{ry + rh}) drawn whole inside the list's clip")
+      }
+      debug_assert(ctx_sub_list_h(n) == (if n > 5 { 5 } else { n }).to_double() * (CTX_ROW_H + 1.0) - 1.0, "\{n}: the list is as tall as its rows, five at most")
+      t.dispose()
+    }
+  })
+}
+
+test "downloads popover: the card ends 6pt above Downloads, empty or listing, through resizes" {
+  with_zan_test_globals(fn() {
+    for items in ["", "{\"activeCount\":0,\"aggregatePercent\":-1,\"items\":[{\"id\":1,\"filename\":\"a.pdf\",\"url\":\"https://dl.test/a\",\"state\":\"complete\",\"receivedBytes\":10,\"totalBytes\":10,\"percent\":100,\"canOpen\":true,\"isPaused\":false}]}"] {
+      let store = SidebarStore::new(5407, fn(_, _) { () }, fn(_, _, _, _) { () })
+      let t = ui::Tester::tree(fn(root : view::View) -> Unit { build_sidebar_view(root, store) }, w=240.0, h=720.0, theme=lg::ui_theme)
+      let base = fm_snapshot()
+      store.apply_snapshot(if items == "" { base } else { SidebarSnapshot::{ ..base, downloads: parse_snapshot_json("{\"downloads\":" + items + "}").downloads } })
+      t.draw()
+      t.click(view::Role::Button, label="Downloads")
+      t.draw()
+      for size in [(240.0, 720.0), (200.0, 480.0), (320.0, 900.0)] {
+        t.resize(size.0, size.1)
+        t.draw()
+        t.run_for(100.0)
+        let (_, cy, _, ch) = t.get(view::Role::Region, label="Sidebar Context Menu").rect
+        let (_, by, _, _) = t.get(view::Role::Button, label="Downloads").rect
+        debug_assert((by - (cy + ch) - 6.0).abs() <= 0.5, "\{size.0}x\{size.1}: the card ends at \{cy + ch}, 6pt above the button at \{by}")
+        t.assert_shadow_clip(sigma=2.5, include_viewport=true, label="downloads \{size.0}x\{size.1}")
+      }
+      t.dispose()
+    }
+  })
+}

@@ -5728,7 +5728,7 @@ test "PR #148 R2 Astra probes: ShouldCopyTabUrl NTP parity, fade-in first-frame 
   })
 }
 
-test "Zen CMD+T foundation: full-window centering, decoupled hover, same-len match hash, live-tab URL check, and cross-Profile Undo/Redo isolation" {
+test "Zen CMD+T foundation: page-column centering, decoupled hover, same-len match hash, live-tab URL check, and cross-Profile Undo/Redo isolation" {
   with_zan_test_globals(fn() {
     let calls : Array[String] = []
     let store = SidebarStore::new(15001, fn(m, p) { calls.push(m + ":" + p) }, fn(_, _, _, _) { () })
@@ -5739,10 +5739,10 @@ test "Zen CMD+T foundation: full-window centering, decoupled hover, same-len mat
     ))
     t.run_for(250.0)
 
-    // 1. Full-window horizontal centering (958pt window -> center 479pt, independent of 230pt sidebar).
+    // 1. Centered on the page column (958pt window, 230pt sidebar -> the column's center at 230 + 728 / 2 = 594pt).
     let (fx, _fy, fw, _fh) = t.get(view::Role::TextField, label="Address Bar").rect
     let f_center = fx + fw / 2.0
-    debug_assert((f_center - 479.0).abs() < 30.0, "CMD+T card must center on full 958pt window (got center=\{f_center})")
+    debug_assert((f_center - 594.0).abs() < 30.0, "CMD+T card must center on the page column (got center=\{f_center})")
 
     // 2. Type "git" -> inline autocomplete proposes "github.com/" (Row 0 Visit); ArrowDown x1 previews
     //    Switch-to-tab GitHub (Row 1 + Switch to tab pill), ArrowDown x2 previews history Row 2; passive mouse hover over "ready" does NOT steal keyboard selection.

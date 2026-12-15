@@ -371,7 +371,7 @@ test "app menu: rows and group rules share an inset, and keyboard focus stays in
         if d.y >= above + height && d.y + d.h <= below && d.h == 1.0 && d.ground == 0x00000026L {
           rules += 1
           debug_assert(d.x == x && d.w == w, "divider aligns with row edges above " + pair.1)
-          debug_assert(d.y - above - height == 4.0 && below - d.y - d.h == 4.0, "divider has equal breathing room above " + pair.1)
+          debug_assert(d.y - above - height == CTX_DIVIDER_SPACE + 1.0 && below - d.y - d.h == CTX_DIVIDER_SPACE + 1.0, "divider has equal breathing room above " + pair.1)
         }
       }
       debug_assert(rules == 1, "one divider above " + pair.1)

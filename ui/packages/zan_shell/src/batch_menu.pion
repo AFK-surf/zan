@@ -460,8 +460,7 @@ fn build_space_pick_list(sub : view::View, spaces_by : () -> Array[(String, Stri
   }
   let sub_scroll = view::Scroll::new()
   let list_h = fn() -> Double {
-    let raw = ids_by().length().to_double() * 29.0
-    if raw > 148.0 { 148.0 } else if raw < 28.0 { 28.0 } else { raw }
+    ctx_sub_list_h(ids_by().length())
   }
   let _ = sub.box(fn(slist_wrap : view::View) -> Unit {
     let _ = slist_wrap
@@ -485,7 +484,7 @@ fn build_space_pick_list(sub : view::View, spaces_by : () -> Array[(String, Stri
             a11y_by=Some(fn() { "Move to Space " + name_of(sid_by()) }),
           )
         },
-        est=28.0,
+        est=CTX_ROW_H,
         gap=1.0,
         slop=ui::touch_slop(),
       )

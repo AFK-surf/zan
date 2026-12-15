@@ -44,14 +44,10 @@ pub fn zan_dl_list_h(store : SidebarStore, button_top : Double) -> Double {
   let n = store.downloads.get().items.length()
   if n == 0 { return 44.0 }
   let all = n.to_double() * (ZAN_DL_ROW_H + 1.0) - 1.0
-  // (above the list: the 8pt edge, the card's 8pt padding; below it: the divider, All Downloads, 8pt, 6pt to the button)
-  let room = button_top - 8.0 - 8.0 - 7.0 - 30.0 - 8.0 - 6.0
+  // (above the list: the 8pt edge, the card's 8pt padding; below it: the 1pt gaps either side of the divider, the
+  // divider, All Downloads, 8pt, 6pt to the button)
+  let room = button_top - 8.0 - 8.0 - 2.0 - CTX_DIVIDER_H - CTX_ROW_H - 8.0 - 6.0
   all.min(room).max(ZAN_DL_ROW_H)
-}
-
-/// Where the card's top goes so that it ends 6pt above the button.
-pub fn zan_dl_card_top(store : SidebarStore, button_top : Double) -> Double {
-  (button_top - 6.0 - (8.0 + zan_dl_list_h(store, button_top) + 7.0 + 30.0 + 8.0)).max(8.0)
 }
 
 /// A thin line `percent` (0..100) full, or with -1 a short run going round and round.
@@ -172,9 +168,7 @@ fn zan_dl_row(parent : view::View, store : SidebarStore, item : signals::Signal[
     .height(view::Live::Is(Some(ZAN_DL_ROW_H)))
     .radius(view::Live::Is(12.0))
     .rigid()
-    .ground(view::Live::By(fn() {
-      lg::over(sidebar_menu_ground_for(lg::is_dark_in(row)), lg::alpha(lg::surface_in(row).ink, 0.09 * hover_t()))
-    }))
+    .ground(view::Live::By(fn() { zan_menu_row_ground(zan_menu_hue_ctx.get(row), lg::is_dark_in(row), hover_t()) }))
     row.pick(fn() { let it = item.get(); it.state == "complete" && it.can_open }, at_once=true, fn(m : view::View, opens : Bool) -> Unit {
       let _ = m.fill()
       if !opens {

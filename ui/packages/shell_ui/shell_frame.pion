@@ -189,6 +189,19 @@ pub fn shell_live_traffic_light_inset() -> Double {
   if ui::window_inset_now() && !shell_platform_owns_window_keys() { SHELL_TRAFFIC_LIGHT_INSET } else { 0.0 }
 }
 
+///| Chromium's macOS caption, in whose middle it puts the traffic lights (a real Zan window's capture: their middle
+///| 23pt below the window's top, 2.9pt below the 40pt top row's).
+pub let SHELL_MAC_CAPTION_H : Double = 46.0
+
+///| How far the sidebar's top row moves its buttons down so that their middle is the traffic lights' (macOS, the
+///| lights on that row: a leading inset from the host and no native strip above, `native_top` 0); 0 elsewhere.
+pub fn shell_traffic_light_row_pad(leading_inset : Double, native_top : Double) -> Double {
+  if shell_platform_owns_window_keys() || leading_inset <= 0.0 || native_top > 0.0 {
+    return 0.0
+  }
+  (SHELL_MAC_CAPTION_H - SHELL_TOP_ROW_H) / 2.0
+}
+
 ///| Computes dynamic macOS traffic-light clearance (supports deterministic test/shot override).
 ///| Always 0 on Windows and Linux, where window controls sit at the top-right instead.
 pub fn shell_traffic_light_inset(model : ShellModel) -> Double {
@@ -4820,6 +4833,14 @@ pub fn build_embedded_sidebar(
     let minimum = if windows_flyout() { SP_8 } else { SP_0 }
     if native > minimum { native } else { minimum }
   }
+  // (macOS: the traffic lights share the top row, and Chromium centers them in its 46pt caption, 23pt down: the row's
+  // buttons take the same middle. None where a native toolbar strip above holds the lights, or on Windows / Linux.)
+  let lights_pad = fn() -> Double {
+    // (a floating flyout is already moved down by the host's flyout inset, the lights not on its row)
+    if !(model.dock)().sidebar_open { return SP_0 }
+    let native = match top_inset { Some(f) => f(); None => SP_0 }
+    shell_traffic_light_row_pad(eff_leading_inset(), native)
+  }
 
   lg::provide_dark_by(root, fn() { Some((model.dark)()) })
 
@@ -4848,13 +4869,13 @@ pub fn build_embedded_sidebar(
       let _ = sb.box(fn(top : view::View) -> Unit {
         let _ = top
         .row(view::Live::Is(true))
-        .height(view::Live::By(fn() { Some(toolbar_height()) }))
+        .height(view::Live::By(fn() { Some(toolbar_height() + lights_pad()) }))
         .margin(view::Live::Is((SP_0, SP_0, SP_0, SP_4)))
         .shrink(view::Live::Is(0.0))
         .lines_up(view::Live::Is(Some(view::Along::Middle)))
         .padding(view::Live::By(fn() {
           let inset = eff_leading_inset()
-          ((if inset > SP_8 { inset - SP_8 } else { SP_0 }), SP_0, SP_0, SP_0)
+          ((if inset > SP_8 { inset - SP_8 } else { SP_0 }), lights_pad(), SP_0, SP_0)
         }))
         .moves_window(view::Live::Is(true))
         .says(view::Live::Is(Some(view::said(view::Role::Toolbar, label="Browser Toolbar"))))
@@ -4890,7 +4911,7 @@ pub fn build_embedded_sidebar(
               spacer.reacts(fn() {
                 let buttons = extra_right()
                 let trailing = eff_trailing_inset() + (if buttons > 0.0 { buttons } else { 0.0 })
-                ((root.window_w(), eff_leading_inset(), eff_top_inset(), trailing), extra_left(), toolbar_height())
+                ((root.window_w(), eff_leading_inset(), eff_top_inset(), trailing), extra_left(), toolbar_height() + lights_pad())
               }, fn(state : ((Double, Double, Double, Double), Double, Double)) -> Unit {
                 let (quad, ext_l, row_h) = state
                 let (ww, inset, top_y, ext_r) = quad

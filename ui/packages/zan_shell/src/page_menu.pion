@@ -571,7 +571,7 @@ fn page_menu_icon_cell(parent : view::View, icon : String, label : String, icon_
   })
 }
 
-/// One row, the sidebar menus' look (`sidebar_ctx_row_look`): 30pt, 12pt corners, the ink's 9% wash while lit. The
+/// One row, after the sidebar menus' look (`sidebar_ctx_row_look`) at 30pt: 12pt corners, the ink's 9% wash while lit. The
 /// icon, the accelerator and the chevron keep their width; the words take what is left and are cut short.
 fn page_menu_row(
   parent : view::View,
