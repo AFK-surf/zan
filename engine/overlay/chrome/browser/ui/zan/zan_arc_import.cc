@@ -23,6 +23,7 @@
 #include "chrome/browser/ui/zan/zan_arc_import_extra.h"
 #include "chrome/browser/ui/zan/zan_arc_import_extra_policy.h"
 #include "chrome/browser/ui/zan/zan_arc_import_policy.h"
+#include "chrome/browser/ui/zan/zan_arc_import_proprietary.h"
 #include "chrome/browser/ui/zan/zan_essentials_policy.h"
 #include "chrome/browser/ui/zan/zan_shared_store.h"
 #include "components/bookmarks/browser/bookmark_model.h"
@@ -41,6 +42,7 @@ namespace zan {
 struct ZanArcImport::Scan {
   base::FilePath root;
   arc::Plan plan;
+  arc::assets::Assets assets;
   std::vector<arc::Bookmark> bookmarks;
   std::vector<arc::Pref> prefs;
   base::DictValue extras;  // history, extensions and platform capabilities
@@ -76,18 +78,20 @@ bool ToJson(const base::Value& in, arc::Json& out, size_t& budget) {
   return true;
 }
 
-}  // namespace
-
-std::optional<arc::Json> ReadArcJson(const base::FilePath& path) {
-  std::string text;
-  std::optional<base::Value> value;
-  if (base::ReadFileToStringWithMaxSize(path, &text, arc::kMaxSourceBytes)) {
-    value = base::JSONReader::Read(text, base::JSON_PARSE_RFC, arc::kMaxJsonDepth);
-  }
+std::optional<arc::Json> Decode(std::string_view text) {
+  if (text.empty()) return std::nullopt;
+  auto value = base::JSONReader::Read(text, base::JSON_PARSE_RFC, arc::kMaxJsonDepth);
   arc::Json out;
   size_t budget = arc::kMaxJsonNodes;
   return value && ToJson(*value, out, budget) ? std::optional<arc::Json>(std::move(out))
                                                : std::nullopt;
+}
+
+}  // namespace
+
+std::optional<arc::Json> ReadArcJson(const base::FilePath& path) {
+  std::string text;
+  return base::ReadFileToStringWithMaxSize(path, &text, arc::kMaxSourceBytes) ? Decode(text) : std::nullopt;
 }
 
 namespace {
@@ -113,7 +117,7 @@ base::FilePath DefaultArcRoot() {
 }
 
 // Blocking: reads Arc's files under `root` (Arc's own place when empty).
-std::unique_ptr<ZanArcImport::Scan> ReadScan(base::FilePath root, bool extras) {
+std::unique_ptr<ZanArcImport::Scan> ReadScan(base::FilePath root, bool extras, arc::Kinds kinds) {
   root = root.empty() ? DefaultArcRoot() : root;
   std::optional<arc::Json> sidebar;
   if (!root.empty()) sidebar = ReadArcJson(root.Append(FILE_PATH_LITERAL("StorableSidebar.json")));
@@ -121,6 +125,7 @@ std::unique_ptr<ZanArcImport::Scan> ReadScan(base::FilePath root, bool extras) {
   auto scan = std::make_unique<ZanArcImport::Scan>();
   scan->root = root;
   scan->plan = arc::ParseSidebar(*sidebar);
+  scan->assets = arc::assets::Read(root, *sidebar, kinds, Decode);
   if (auto archive = ReadArcJson(root.Append(FILE_PATH_LITERAL("StorableArchiveItems.json")))) {
     arc::AddArchive(*archive, scan->plan);
   }
@@ -150,6 +155,17 @@ std::unique_ptr<ZanArcImport::Scan> ReadScan(base::FilePath root, bool extras) {
   }
   if (extras) scan->extras = ReadArcExtras(root);
   return scan;
+}
+
+void LookFor(base::FilePath root, bool extras, arc::Kinds kinds,
+             base::OnceCallback<void(std::unique_ptr<ZanArcImport::Scan>)> then) {
+  auto [posted, rejected] = base::SplitOnceCallback(std::move(then));
+  if (!base::ThreadPool::PostTaskAndReplyWithResult(
+      FROM_HERE,
+      {base::MayBlock(), base::TaskPriority::USER_VISIBLE, base::TaskShutdownBehavior::SKIP_ON_SHUTDOWN},
+      base::BindOnce(&ReadScan, std::move(root), extras, kinds), std::move(posted))) {
+    std::move(rejected).Run(nullptr);
+  }
 }
 
 base::Value PrefValue(const arc::Json& j) {
@@ -209,6 +225,7 @@ void Answer(ZanArcImport::ReplyCallback reply, std::unique_ptr<ZanArcImport::Sca
                    .Set("archived", n(plan.today + plan.archived.size()))
                    .Set("bookmarks", n(scan->bookmarks.size()))
                    .Set("settings", n(scan->prefs.size())));
+  scan->assets.Count(counts);
   std::move(reply).Run(true, base::Value(std::move(counts)));
 }
 
@@ -226,7 +243,8 @@ void Failed(base::DictValue& receipt, const std::string& key, const std::string&
 }
 
 void Written(scoped_refptr<Receipt> state, base::RepeatingClosure done, std::vector<std::string> counts, bool ok,
-             uint64_t, std::string error, base::DictValue) {
+             uint64_t, std::string error, base::DictValue applied) {
+  if (ok) arc::assets::RecordInserted(applied, state->data);
   if (!ok) {
     for (const auto& key : counts) Failed(state->data, key, error);
   }
@@ -236,24 +254,26 @@ void Written(scoped_refptr<Receipt> state, base::RepeatingClosure done, std::vec
 // After the Spaces: folders + archive, Favorites apart (a full row holds back nothing); none if Spaces were refused.
 void WriteRest(base::WeakPtr<Profile> profile, uintptr_t origin, std::string profile_id,
                base::DictValue own, base::DictValue favs, bool has_favs, scoped_refptr<Receipt> state,
-               ZanArcImport::ReplyCallback reply, bool ok, uint64_t, std::string error, base::DictValue) {
+               ZanArcImport::ReplyCallback reply, bool ok, uint64_t, std::string error, base::DictValue applied) {
+  if (ok) arc::assets::RecordInserted(applied, state->data);
   ZanSharedStore* store = ZanSharedStore::GetInstance();
   if (!ok || !store || !profile || profile->ShutdownStarted()) {
-    for (const char* key : {"spaces", "pinned", "favorites", "archived"}) {
-      if (ok && std::string_view(key) == "spaces") continue;
+    for (const char* key : {"spaces", "pinned", "favorites", "archived", "boosts", "atcRules"}) {
+      if (ok && (std::string_view(key) == "spaces" || std::string_view(key) == "atcRules")) continue;
       Failed(state->data, key, ok ? (store ? "profile_not_ready" : "store_unavailable") : error);
     }
     Finish(state, std::move(reply));
     return;
   }
   const auto* ops = own.FindDict("__ops");
-  const bool has_own = ops && (ops->contains("folders") || ops->contains("archivedTabs"));
+  const bool has_own = ops && !ops->empty();
   if (!has_own && !has_favs) return Finish(state, std::move(reply));
   base::RepeatingClosure done =
       base::BarrierClosure(static_cast<size_t>(has_favs) + has_own, base::BindOnce(&Finish, state, std::move(reply)));
   if (has_own) {
     std::vector<std::string> keys;
     if (ops->contains("folders")) keys.emplace_back("pinned");
+    if (ops->contains("boosts")) keys.emplace_back("boosts");
     if (ops->contains("archivedTabs")) keys.emplace_back("archived");
     store->WriteProfile(profile_id, std::move(own), origin, base::BindOnce(&Written, state, done, std::move(keys)));
   }
@@ -337,9 +357,12 @@ void ZanArcImport::Handle(const std::string& method, const base::DictValue& para
     run_id_ = profile_id;
     run_profile_ = profile->GetWeakPtr();
     Begin(selection.core, selection.history, selection.passwords);
-    Look(base::BindOnce(&ZanArcImport::Run, weak_factory_.GetWeakPtr(), selection.core, profile_id,
-                        favorites.Clone(),
-                        base::BindOnce(&ZanArcImport::AfterCore, weak_factory_.GetWeakPtr(), std::move(reply))));
+    auto run = base::BindOnce(&ZanArcImport::Run, weak_factory_.GetWeakPtr(), selection.core, profile_id,
+                              favorites.Clone(),
+                              base::BindOnce(&ZanArcImport::AfterCore, weak_factory_.GetWeakPtr(), std::move(reply)));
+    auto start = base::BindOnce(&LookFor, root_, false, selection.core, std::move(run));
+    if (selection.core.search_engines) arc::assets::WithSearchLoaded(profile, std::move(start));
+    else std::move(start).Run();
   } else if (method == "arcImportExtensions") {
     QueueExtensions(params, profile, std::move(reply));
   } else if (method == "setDefaultBrowser") {
@@ -379,13 +402,9 @@ void ZanArcImport::FileSelectionCanceled() {
 }
 
 void ZanArcImport::Look(base::OnceCallback<void(std::unique_ptr<Scan>)> then, bool extras) {
-  auto [posted, rejected] = base::SplitOnceCallback(std::move(then));
-  if (!base::ThreadPool::PostTaskAndReplyWithResult(
-      FROM_HERE,
-      {base::MayBlock(), base::TaskPriority::USER_VISIBLE, base::TaskShutdownBehavior::SKIP_ON_SHUTDOWN},
-      base::BindOnce(&ReadScan, root_, extras), std::move(posted))) {
-    std::move(rejected).Run(nullptr);
-  }
+  arc::Kinds preview;
+  preview.boosts = preview.atc_rules = preview.search_engines = true;
+  LookFor(root_, extras, preview, std::move(then));
 }
 
 void ZanArcImport::Run(arc::Kinds kinds, std::string profile_id,
@@ -416,6 +435,7 @@ void ZanArcImport::Run(arc::Kinds kinds, std::string profile_id,
                           .Set("grain", space.theme.grain).Set("intensity", space.theme.intensity));
       sp.Set("accentColor", SpaceThemeAccent(space.theme));
     }
+    scan->assets.SetIcon(space, sp);
     spaces.Append(std::move(sp));
     for (const arc::Folder& f : space.folders) {
       base::ListValue items;
@@ -458,6 +478,9 @@ void ZanArcImport::Run(arc::Kinds kinds, std::string profile_id,
                                                  .Set("favorites", n(favs.size())).Set("archived", n(archived.size()))
                                                  .Set("bookmarks", std::max(marks, 0)).Set("settings", applied));
   base::DictValue own = Upserts("folders", std::move(folders), "archivedTabs", std::move(archived));
+  auto global = Upserts("spaces", std::move(spaces));
+  if (!scan->assets.Apply(profile, global, own, state->data))
+    Failed(state->data, "searchEngines", "search_not_ready");
   if (marks < 0) {
     Failed(state->data, "bookmarks", "bookmarks_not_ready");
   }
@@ -466,10 +489,10 @@ void ZanArcImport::Run(arc::Kinds kinds, std::string profile_id,
   ZanSharedStore::WriteCallback rest =
       base::BindOnce(&WriteRest, run_profile_, origin, profile_id, std::move(own), Upserts("favorites", std::move(favs)),
                      has_favs, state, std::move(reply));
-  if (spaces.empty()) {
+  if (global.FindDict("__ops")->empty()) {
     std::move(rest).Run(true, 0, std::string(), base::DictValue());
   } else {
-    store->WriteGlobal(Upserts("spaces", std::move(spaces)), origin, std::move(rest));
+    store->WriteGlobal(std::move(global), origin, std::move(rest));
   }
 }
 

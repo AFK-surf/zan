@@ -70,7 +70,8 @@ constexpr char kPlatform[] = "other";
 // Progress order, and each core category's key in the import's answer.
 constexpr std::pair<const char*, const char*> kCategories[] = {
     {"spaces", "spaces"},   {"pinned", "pinned"},       {"favorites", "favorites"}, {"bookmarks", "bookmarks"},
-    {"history", "history"}, {"passwords", "passwords"}, {"archive", "archived"},    {"settings", "settings"}};
+    {"history", "history"}, {"passwords", "passwords"}, {"archive", "archived"},    {"settings", "settings"},
+    {"boosts", "boosts"},   {"atcRules", "atcRules"},   {"searchEngines", "searchEngines"}};
 
 constexpr base::cstring_view kHistorySql =
     "SELECT url, title, visit_count, typed_count, last_visit_time FROM urls WHERE hidden = 0 AND "
@@ -321,7 +322,9 @@ void ZanArcImport::Begin(const arc::Kinds& kinds, bool history, bool passwords) 
   history_ = history;
   const std::pair<const char*, bool> on[] = {{"spaces", kinds.spaces},       {"pinned", kinds.spaces},
                                              {"favorites", kinds.favorites}, {"bookmarks", kinds.bookmarks},
-                                             {"archive", kinds.archive},     {"settings", kinds.settings}};
+                                             {"archive", kinds.archive},     {"settings", kinds.settings},
+                                             {"boosts", kinds.boosts},       {"atcRules", kinds.atc_rules},
+                                             {"searchEngines", kinds.search_engines}};
   for (const auto& [category, wanted] : on) SetProgress(category, wanted ? "running" : "skipped");
   if (!history) SetProgress("history", "skipped");
   passwords_ = passwords;
@@ -395,6 +398,7 @@ void ZanArcImport::FinishRun() {
       if (!result.contains("error")) result.Set("error", *error);
     }
   }
+  result.Set("boostsSkipped", run_result_.FindInt("boostsSkipped").value_or(0));
   result.Merge(passwords_result_.Clone());
   result.Set("categories", Categories());
   result.Set("partial", outcome.Partial());
