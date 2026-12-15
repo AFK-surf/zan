@@ -1,0 +1,136 @@
+import "crypto"
+import "fs"
+import "strs"
+
+fn windows(platform : String) -> Bool {
+  let p = strs::to_ascii_lower(strs::trim_space(platform))
+  strs::trim_prefix(p, "win32") != p || strs::trim_prefix(p, "windows") != p
+}
+
+fn reserved(s : String) -> Bool {
+  let n = strs::to_lower(strs::trim_end_chars(s.split(".")[0], " "))
+  if ["con", "prn", "aux", "nul"].contains(n) { return true }
+  let tail = strs::trim_prefix(n, "com")
+  let d = if tail != n { tail } else { strs::trim_prefix(n, "lpt") }
+  d != n && ["1","2","3","4","5","6","7","8","9","¹","²","³"].contains(d)
+}
+
+fn safe(path : String, link : Bool) -> Bool {
+  if path == "" || path.contains("\\") || path.contains(":") { return false }
+  for i in 0..<path.length() {
+    if path.code_unit_at(i) < 32 { return false }
+  }
+  for s in path.split("/") {
+    if s == "" || s == ".." || (!link && s == ".") || reserved(s) { return false }
+  }
+  true
+}
+
+fn safe_link(name : String, target : String) -> Bool {
+  if !safe(target, true) { return false }
+  if name.contains("/") { return true }
+  for s in target.split("/") { if s != "." { return true } }
+  false
+}
+
+// Only operate on private offline fixtures. The pinned std/fs has no nlink
+// for detecting aliases outside the tree. Never use this scanner for install.
+struct Node {
+  kind : String
+  exec : Bool
+  target : String
+  size : Int64
+  hash : String
+}
+
+struct Tree {
+  root : String
+  names : Array[String]
+  nodes : Map[String, Node]
+  hash : String
+}
+
+fn field(s : String) -> String {
+  s.to_bytes().length().to_string() + ":" + s
+}
+
+fn record(name : String, n : Node) -> String {
+  let prefix = n.kind + "\t" + field(name)
+  match n.kind {
+    "D" => prefix + "\n"
+    "L" => prefix + "\t" + field(n.target) + "\n"
+    _ => prefix + (if n.exec { "\t1\t" } else { "\t0\t" }) + n.size.to_string() + "\t" + n.hash + "\n"
+  }
+}
+
+fn walk(w : World, root : String, prefix : String, win : Bool, nodes : Map[String, Node],
+  seen : Map[String, Bool], files : Map[String, Bool]) -> Result[Unit, String] {
+  let entries = checked(fs::read_dir(w, root + "/" + prefix), "read directory " + prefix)?
+  for e in entries {
+    let name = prefix + e.name
+    let path = root + "/" + name
+    let lower = strs::to_lower(name)
+    if !safe(name, false) || seen.contains(lower) { return Err("invalid or duplicate path " + name) }
+    seen.set(lower, true)
+    let st = checked(fs::lstat(w, path), "stat " + name)?
+    let dir = Node::{ kind: "D", exec: false, target: "", size: 0L, hash: "" }
+    match st.kind {
+      Dir => {
+        nodes.set(name, dir)
+        walk(w, root, name + "/", win, nodes, seen, files)?
+      }
+      Symlink => {
+        let target = checked(fs::read_link(w, path), "read link " + name)?
+        if !safe_link(name, target) { return Err("invalid symlink " + name) }
+        nodes.set(name, Node::{ ..dir, kind: "L", target })
+      }
+      File => {
+        let id = st.dev.to_string() + ":" + st.ino.to_string()
+        if st.ino != 0L && files.contains(id) { return Err("hard link " + name) }
+        files.set(id, true)
+        let data = read_regular(w, path, st.size)?
+        nodes.set(name, Node::{ ..dir, kind: "F", exec: !win && st.is_exec,
+          size: st.size, hash: crypto::sha256_hex(data) })
+      }
+      Other => return Err("unsupported node " + name)
+    }
+  }
+  Ok(())
+}
+
+fn read_regular(w : World, path : String, size : Int64) -> Result[Bytes, String] {
+  if size < 0L || size > 536870912L { return Err("file exceeds offline limit") }
+  fs_read_range_nofollow(w, path, 0L, size.to_int(), size)
+}
+
+fn scan(w : World, root : String, platform : String) -> Result[Tree, String] {
+  let st = checked(fs::lstat(w, root), "stat bundle")?
+  match st.kind {
+    Dir => ()
+    _ => return Err("expected directory")
+  }
+  let nodes : Map[String, Node] = Map::new()
+  walk(w, root, "", windows(platform), nodes, Map::new(), Map::new())?
+  let names = nodes.keys()
+  names.sort()
+  let sb = StringBuilder::new()
+  for name in names {
+    match nodes.get(name) {
+      Some(n) => sb.write_string(record(name, n))
+      None => return Err("missing node")
+    }
+  }
+  Ok(Tree::{ root, names, nodes, hash: crypto::sha256_hex(sb.to_string().to_bytes()) })
+}
+
+fn contents(w : World, tree : Tree, name : String, hash : String) -> Result[Bytes, String] {
+  match tree.nodes.get(name) {
+    Some(n) => {
+      if n.kind != "F" || hash != n.hash { return Err("wrong base file " + name) }
+      let b = read_regular(w, tree.root + "/" + name, n.size)?
+      if crypto::sha256_hex(b) != hash { return Err("changed file " + name) }
+      Ok(b)
+    }
+    None => Err("missing file " + name)
+  }
+}

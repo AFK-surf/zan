@@ -1,0 +1,109 @@
+// Offline compatibility driver. Test pins are supplied explicitly, never
+// read from the feed. There is no production trust store or install command.
+import "base64"
+import "crypto"
+import "fs"
+import "json"
+import "rand"
+import "strs"
+import "time"
+
+fn write(w : World, path : String, data : Bytes) -> Result[Unit, String] {
+  checked(fs::write_atomic(w, path, data), "write " + path)
+}
+
+fn generate(w : World, id : String, path : String) -> Result[String, String] {
+  let seed = checked(rand::random_bytes(w, 32), "random seed")?
+  let public_key = checked(crypto::ed25519_public_key(seed), "keygen")?
+  let key = Bytes::new(64)
+  seed.blit_to(key, 0, 0, 32)
+  public_key.blit_to(key, 0, 32, 32)
+  let opts = fs::OpenOptions::{ ..fs::open_options(), read: false, write: true, create_new: true, mode: 384 }
+  let f = checked(fs::open(w, path, opts), "create private key")?
+  let written = fs::write_str(w, f, base64::encode(key) + "\n")
+  let closed = fs::close(w, f)
+  checked(written, "write key")?
+  checked(closed, "close key")?
+  Ok(json::stringify(json::JObj([json::field("keyId", json::JStr(id)),
+    json::field("publicKey", json::JStr(base64::encode(public_key)))])))
+}
+
+fn fresh() -> Watermark {
+  Watermark::{ version: "", published: None, revoked: [] }
+}
+
+fn run(w : World, a : Array[String]) -> Result[String, String] {
+  if a.length() < 2 { return Err("expected offline command") }
+  let cmd = a[1]
+  let flags : Map[String, String] = Map::new()
+  let needed = match cmd {
+    "keygen" => ["--key-id", "--out-priv"]
+    "sign" => ["--in", "--key-id", "--priv-key-file", "--out"]
+    "verify-envelope" => ["--in", "--key-id", "--public-key"]
+    "tree-hash" => ["--dir", "--platform"]
+    "delta" => ["--old-dir","--new-dir","--platform","--from-version","--to-version","--out"]
+    "apply-delta" => ["--old-dir","--delta","--platform","--expected-tree-sha256","--out-dir"]
+    _ => return Err("unknown command")
+  }
+  if a.length() != 2 + 2 * needed.length() { return Err("incorrect flag count") }
+  for i in 0..<needed.length() {
+    let key = a[2 + i * 2]
+    let value = a[3 + i * 2]
+    if !needed.contains(key) || flags.contains(key) || value == "" { return Err("invalid option " + key) }
+    flags.set(key, value)
+  }
+  let get = fn(k : String) -> String { flags.get("--" + k).unwrap_or("") }
+  let id = get("key-id")
+  let platform = get("platform")
+  match cmd {
+    "keygen" => generate(w, id, get("out-priv"))
+    "sign" => {
+      let b64 = checked(fs::read_to_string(w, get("priv-key-file")), "read key")?
+      let key = checked(base64::decode(strs::trim_space(b64)), "invalid private key")?
+      let raw = checked(fs::read_file(w, get("in")), "read manifest")?
+      let signed = sign(raw, id, key)?
+      write(w, get("out"), (signed + "\n").to_bytes())?
+      Ok("")
+    }
+    "verify-envelope" => {
+      let key = checked(base64::decode(get("public-key")), "invalid public key")?
+      let pins = [Pin::{ id, key, root: false }]
+      let now = checked(time::Timestamp::from_millisecond(clock_now_ms(w)), "clock")?
+      let data = checked(fs::read_file(w, get("in")), "read envelope")?
+      let result = verify(data, pins, fresh(), now)?
+      Ok(result.raw.to_string())
+    }
+    "tree-hash" => {
+      let tree = scan(w, get("dir"), platform)?
+      Ok(tree.hash)
+    }
+    "delta" => {
+      let old = scan(w, get("old-dir"), platform)?
+      let next = scan(w, get("new-dir"), platform)?
+      let b = build_delta(w, old, next, platform, get("from-version"), get("to-version"))?
+      write(w, get("out"), b)?
+      Ok(next.hash)
+    }
+    _ => {
+      let old = scan(w, get("old-dir"), platform)?
+      let path = get("delta")
+      let data = read_regular(w, path, fs_size(w, path))?
+      let expected = get("expected-tree-sha256")
+      apply_delta(w, old, data, platform, expected, get("out-dir"))?
+      Ok(expected)
+    }
+  }
+}
+
+pub fn main(w : World) -> Int {
+  match run(w, world_args(w)) {
+    Ok(line) => {
+      if line != "" { io_println(w, line) }
+      0
+    }
+    Err(e) => {
+      io_eprintln(w, e)
+      1
+    }
+  }
+}
