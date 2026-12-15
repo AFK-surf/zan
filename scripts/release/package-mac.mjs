@@ -38,30 +38,52 @@ const SEMVER_RE = /^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$/;
 const scriptDir = path.dirname(fileURLToPath(import.meta.url));
 const rootDir = path.resolve(scriptDir, "..", "..");
 export const MAC_APP_ICON_PATH = path.join(scriptDir, "zan.icns");
+export const MAC_APP_ICON_ASSETS_PATH = path.join(scriptDir, "Assets.car");
+export const MAC_APP_ICON_BUNDLE_PATH = path.join(scriptDir, "Zan.icon");
+export const MAC_APP_ICON_NAME = "Zan";
 
 function run(cmd, cmdArgs, opts = {}) {
   execFileSync(cmd, cmdArgs, { stdio: "inherit", ...opts });
 }
 
-/**
- * Install Zan's native macOS .icns into `<appPath>/Contents/Resources/app.icns`,
- * set `CFBundleIconFile` to `"app.icns"`, remove upstream `CFBundleIconName`
- * (which causes macOS 11+ to load Chromium's blue AppIcon from Assets.car instead
- * of app.icns), and validate `Info.plist` with `plutil -lint` on macOS.
- */
-export function installMacAppIcon(appPath, { iconSrcPath = MAC_APP_ICON_PATH } = {}) {
-  if (!fs.existsSync(iconSrcPath)) {
-    throw new Error(`Missing macOS app icon at ${iconSrcPath}`);
-  }
-  const iconHeader = Buffer.alloc(4);
-  const fd = fs.openSync(iconSrcPath, "r");
+function readHeaderAscii(filePath, len) {
+  const buf = Buffer.alloc(len);
+  const fd = fs.openSync(filePath, "r");
   try {
-    fs.readSync(fd, iconHeader, 0, 4, 0);
+    fs.readSync(fd, buf, 0, len, 0);
   } finally {
     fs.closeSync(fd);
   }
-  if (iconHeader.toString("ascii") !== "icns") {
+  return buf.toString("ascii");
+}
+
+/**
+ * Install Zan's native macOS icons into `<appPath>/Contents/Resources/`:
+ * - `app.icns` (`CFBundleIconFile = "app.icns"`) for macOS 15 and earlier,
+ * - `Assets.car` (`CFBundleIconName = "Zan"`, compiled from `Zan.icon`) for
+ *   macOS 26+ Liquid Glass Default / Dark / Clear / Tinted appearances (also
+ *   replacing Chromium's upstream blue `Assets.car`),
+ * and validate `Info.plist` with `plutil -lint` on macOS.
+ */
+export function installMacAppIcon(
+  appPath,
+  {
+    iconSrcPath = MAC_APP_ICON_PATH,
+    assetsCarSrcPath = MAC_APP_ICON_ASSETS_PATH,
+    iconName = MAC_APP_ICON_NAME,
+  } = {},
+) {
+  if (!fs.existsSync(iconSrcPath)) {
+    throw new Error(`Missing macOS app icon at ${iconSrcPath}`);
+  }
+  if (readHeaderAscii(iconSrcPath, 4) !== "icns") {
     throw new Error(`Invalid macOS .icns header in ${iconSrcPath} (expected "icns")`);
+  }
+  if (!fs.existsSync(assetsCarSrcPath)) {
+    throw new Error(`Missing macOS Assets.car at ${assetsCarSrcPath}`);
+  }
+  if (readHeaderAscii(assetsCarSrcPath, 8) !== "BOMStore") {
+    throw new Error(`Invalid macOS Assets.car header in ${assetsCarSrcPath} (expected "BOMStore")`);
   }
 
   const plistPath = path.join(appPath, "Contents", "Info.plist");
@@ -75,24 +97,29 @@ export function installMacAppIcon(appPath, { iconSrcPath = MAC_APP_ICON_PATH } =
   fs.copyFileSync(iconSrcPath, iconDestPath);
   fs.chmodSync(iconDestPath, 0o644);
 
+  const assetsCarDestPath = path.join(resourcesDir, "Assets.car");
+  fs.copyFileSync(assetsCarSrcPath, assetsCarDestPath);
+  fs.chmodSync(assetsCarDestPath, 0o644);
+
   run("python3", [
     "-c",
     `
 import plistlib, sys
-p = sys.argv[1]
+p, icon_name = sys.argv[1], sys.argv[2]
 with open(p, "rb") as f:
     data = plistlib.load(f)
 data["CFBundleIconFile"] = "app.icns"
-data.pop("CFBundleIconName", None)
+data["CFBundleIconName"] = icon_name
 with open(p, "wb") as f:
     plistlib.dump(data, f, fmt=plistlib.FMT_XML)
 `,
     plistPath,
+    iconName,
   ]);
   if (process.platform === "darwin") {
     run("/usr/bin/plutil", ["-lint", plistPath], { stdio: "ignore" });
   }
-  return { iconDestPath, plistPath };
+  return { iconDestPath, assetsCarDestPath, plistPath };
 }
 
 async function main() {
