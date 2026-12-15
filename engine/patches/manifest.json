@@ -13,7 +13,8 @@
       "engine/patches/0008-page-context-menu.patch",
       "engine/patches/0009-native-toast-routing.patch",
       "engine/patches/0010-toolbar-webui.patch",
-      "engine/patches/0011-internal-page-first-paint.patch"
+      "engine/patches/0011-internal-page-first-paint.patch",
+      "engine/patches/0012-mac-gpu.patch"
     ]
   },
   "upstreamPatches": [
@@ -76,7 +77,22 @@
     "chrome/browser/ui/cocoa/BUILD.gn",
     "chrome/browser/ui/cocoa/accelerators_cocoa.mm",
     "chrome/browser/ui/cocoa/chrome_command_dispatcher_delegate.mm",
-    "chrome/browser/ui/views/frame/browser_native_widget_mac.mm"
+    "chrome/browser/ui/views/frame/browser_native_widget_mac.mm",
+    "gpu/ipc/client/gpu_channel_host.cc",
+    "gpu/ipc/client/gpu_channel_host.h",
+    "gpu/ipc/client/shared_image_interface_proxy.cc",
+    "gpu/ipc/client/shared_image_interface_proxy.h",
+    "gpu/ipc/common/gpu_channel.mojom",
+    "gpu/command_buffer/service/BUILD.gn",
+    "gpu/command_buffer/service/shared_image/compound_image_backing.h",
+    "gpu/command_buffer/service/shared_image/iosurface_image_backing.h",
+    "gpu/command_buffer/service/shared_image/shared_image_factory.cc",
+    "gpu/command_buffer/service/shared_image/shared_image_factory.h",
+    "gpu/command_buffer/service/shared_image/shared_image_manager.cc",
+    "gpu/command_buffer/service/shared_image/shared_image_manager.h",
+    "gpu/ipc/service/BUILD.gn",
+    "gpu/ipc/service/shared_image_stub.cc",
+    "gpu/ipc/service/shared_image_stub.h"
   ],
   "upstreamReadOnly": [
     "content/gpu/gpu_child_thread.cc",
@@ -93,7 +109,9 @@
     "root": "engine/overlay",
     "zanOwnedDirs": [
       "chrome/app/theme/zan/",
-      "chrome/browser/ui/zan/"
+      "chrome/browser/ui/zan/",
+      "gpu/command_buffer/service/shared_image/zan/",
+      "gpu/ipc/service/zan/"
     ],
     "upstreamOverwrites": [
       "chrome/app/theme/chromium/win/chromium.ico"

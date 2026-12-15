@@ -1,0 +1,121 @@
+#import <Foundation/Foundation.h>
+#import <IOSurface/IOSurface.h>
+#import <Metal/Metal.h>
+#include <cassert>
+#include <dlfcn.h>
+#include "gpu/command_buffer/service/shared_image/zan/zan_target.h"
+#include "gpu/ipc/service/zan/zan_gpu_api.h"
+#include "iv_wire.h"
+
+static void Run(const ZanGpuApi* api, id<MTLDevice> device, uint64_t epoch) {
+  auto queue = [device newCommandQueue];
+  auto reader = [device newCommandQueue];
+  auto fence = [device newSharedEvent];
+  auto gpu = api->create((__bridge void*)device, (__bridge void*)queue, epoch);
+  assert(gpu && reader && fence);
+  NSDictionary* info = @{(id)kIOSurfaceWidth: @64, (id)kIOSurfaceHeight: @64,
+                         (id)kIOSurfaceBytesPerElement: @4, (id)kIOSurfacePixelFormat: @(0x42475241u)};
+  auto surface = IOSurfaceCreate((__bridge CFDictionaryRef)info);
+  auto target = gpu::ZanTarget(device, surface);
+  auto sample = gpu::ZanTarget(device, surface);
+  assert(target && sample && target.iosurface == sample.iosurface);
+  CFRelease(surface);
+  NSString* source = @"#include <metal_stdlib>\nusing namespace metal;\n"
+      @"kernel void check(texture2d<float, access::read> t [[texture(0)]], "
+      @"device uchar4* dst [[buffer(0)]], uint2 p [[thread_position_in_grid]]) {"
+      @"dst[p.y * 64 + p.x] = uchar4(round(t.read(p) * 255));}";
+  NSError* error = nil;
+  auto lib = [device newLibraryWithSource:source options:nil error:&error];
+  auto pipe = [device newComputePipelineStateWithFunction:[lib newFunctionWithName:@"check"] error:&error];
+  assert(pipe);
+  auto oracle = [device newBufferWithLength:64 * 64 * 4 options:MTLResourceStorageModeShared];
+  for (unsigned n = 0; n < 4; ++n) {
+    iv_frame f = {};
+    f.struct_size = sizeof(f);
+    f.abi_version = IV_WIRE_V1;
+    f.flags = n < 2 ? IV_FULL_FRAME | IV_FULL_RESOURCES : IV_FULL_FRAME;
+    f.epoch = epoch;
+    f.surface = n % 2 + 1;
+    f.generation = 3;
+    f.serial = n + 1;
+    f.slot = n % 3;
+    f.width = f.logical_width = f.height = f.logical_height = 64;
+    f.scale = f.atlas_generation = 1;
+    f.clear[n % 2] = f.clear[3] = 1;
+    const uint8_t bgra[4] = {255, 0, static_cast<uint8_t>(n < 2 ? 0 : 255), 255};
+    f.update_count = f.instance_count = 1;
+    f.updates[0] = {42, IV_BGRA8_PREMUL, {0, 0, 1, 1}, 4, bgra};
+    float quad[IV_INSTANCE_FLOATS] = {0, 0, 32, 64, 0, 4, 0, 0, 1, 1, 1, 1};
+    quad[14] = quad[15] = 1;
+    quad[18] = quad[19] = 64;
+    quad[20] = 42;
+    uint8_t packet[1024];
+    size_t length;
+    assert(iv_wire_encode(&f, quad, IV_INSTANCE_FLOATS, packet, sizeof(packet), &length) == IV_OK);
+    ZanLease key{epoch, 3, f.serial, f.surface, f.slot};
+    auto encode = [&](id<MTLCommandBuffer> cb, size_t bytes) {
+      return api->encode(gpu, key, (__bridge void*)cb, (__bridge void*)target, packet, bytes);
+    };
+    assert(!encode([queue commandBuffer], ZAN_MAX_FRAME + 1));
+    assert(!encode([queue commandBuffer], length - 1));
+    packet[0] ^= 1;
+    assert(!encode([queue commandBuffer], length));
+    packet[0] ^= 1;
+    auto cb = [queue commandBuffer];
+    __block bool scheduled = false;
+    [cb addScheduledHandler:^(id<MTLCommandBuffer>) { scheduled = true; }];
+    if (n)
+      [cb encodeWaitForEvent:fence value:n*2];
+    assert(encode(cb, length));
+    [cb encodeSignalEvent:fence value:n*2+1];
+    [cb commit];
+    auto read = [reader commandBuffer];
+    [read encodeWaitForEvent:fence value:n*2+1];
+    auto c = [read computeCommandEncoder];
+    [c setComputePipelineState:pipe];
+    [c setTexture:sample atIndex:0];
+    [c setBuffer:oracle offset:0 atIndex:0];
+    [c dispatchThreadgroups:MTLSizeMake(8,8,1) threadsPerThreadgroup:MTLSizeMake(8,8,1)];
+    [c endEncoding];
+    [read encodeSignalEvent:fence value:n*2+2];
+    [read commit];
+    [cb waitUntilCompleted];
+    [read waitUntilCompleted];
+    assert(scheduled && cb.status == MTLCommandBufferStatusCompleted &&
+           read.status == MTLCommandBufferStatusCompleted && fence.signaledValue == n*2+2);
+    auto pixels = static_cast<const uint32_t*>(oracle.contents);
+    const uint32_t image = n < 2 ? 0xffff0000u : 0xffff00ffu;
+    const uint32_t clear = n % 2 ? 0xff00ff00u : 0xff0000ffu;
+    for (int j = 0; j < 4096; ++j)
+      assert(pixels[j] == (j % 64 < 32 ? image : clear));
+    ZanLease stale = key;
+    ++stale.serial;
+    assert(!api->retire(gpu, stale));
+    assert(api->retire(gpu, key) && !api->retire(gpu, key));
+    if (n >= 2)
+      assert(api->unbind(gpu, key));
+  }
+  assert(api->destroy(gpu));
+  printf("epoch=%llu surfaces=2 frames=4 same IOSurface, scheduled, bidirectional waits, "
+         "full + incremental image, 16384 pixels exact, corrupt/truncated/oversize/stale rejected, retired\n", epoch);
+}
+
+int main(int argc, char** argv) {
+  @autoreleasepool {
+    assert(argc == 2);
+    auto handle = dlopen(argv[1], RTLD_LOCAL | RTLD_NOW);
+    if (!handle) fprintf(stderr, "%s\n", dlerror());
+    assert(handle);
+    auto api = reinterpret_cast<const ZanGpuApi* (*)()>(dlsym(handle, "zan_gpu_v1"));
+    assert(api);
+    auto device = MTLCreateSystemDefaultDevice();
+    if (!device) {
+      puts("No Metal device, checked GPU library load only");
+      return 77;
+    }
+    printf("%s loaded %s\n", device.name.UTF8String, argv[1]);
+    Run(api(), device, 1);
+    Run(api(), device, 2);
+  }
+  return 0;
+}
