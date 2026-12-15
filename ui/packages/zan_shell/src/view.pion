@@ -2165,6 +2165,8 @@ pub fn build_sidebar_view(root : view::View, store : SidebarStore) -> Unit {
         return true
       }
       if store.extensions_menu_open.untracked() {
+        // (a confirmation open in the panel is put away first, and the panel stays)
+        if site_info_escape(store, root.tree) { return true }
         view::transition(fn() { store.extensions_menu_open.set(false) })
         if controls_opener.v is Some((id, keys)) && root.tree.view_of(id) is Some(button) {
           button.ask_focus(visible=keys) |> ignore

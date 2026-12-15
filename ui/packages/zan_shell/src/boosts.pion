@@ -944,35 +944,25 @@ fn build_boost_panel(root : view::View, store : SidebarStore, anchors : Array[si
 fn site_boost_row(section : view::View, store : SidebarStore, close : () -> Unit, dark_by~ : () -> Bool) -> Unit {
   let host = fn() { store.active_boost_host.get() }
   section.show(fn() { host() != "" && !store.is_off_the_record.get() }, at_once=true, fn(slot : view::View) -> Unit {
-    let _ = slot.row(true).gap(site_gap).rigid().lines_up(Some(view::Along::Middle))
     let found = fn() { boost_find(store, host()) }
-    let _ = headless::button(slot, fn() { if found() is Some(_) { "Edit Boost" } else { "Boost This Site" } }, fn(_) {
-      close()
-      boost_open(store, "main")
-    }, fn(b : view::View, btn : headless::Button) -> Unit {
-      let lit_t = shell_ui::shell_fade(b, fn() { btn.hovered() || btn.pressed() })
-      let _ = b.row(true).gap(site_gap).height(34.0).radius(site_tile_r).grow(1.0).basis(0.0).min_width(0.0).lines_up(Some(view::Along::Middle))
-      .focus_ring(fn() { Some((2.0, 0.0, lg::surface_in(b).accent)) }).ring_inset(true)
-      let tint = fn() -> Int64 { match found() { Some(f) if f.enabled && f.color_hex != "" => boost_hex_rgba(f.color_hex); _ => 0L } }
-      let _ = b.box(fn(mark : view::View) -> Unit {
-        let _ = mark.width(34.0).height(34.0).rigid().center().points(false)
-        let _ = mark.box(fn(disc : view::View) -> Unit {
-          let _ = disc.width(32.0).height(32.0).radius(16.0).center().ground(fn() { if tint() != 0L { tint() } else { site_tile_ground(dark_by(), lit_t()) } })
-          shell_ui::shell_press(disc, fn() { btn.pressed() })
-          let _ = shell_ui::shell_icon(disc, "palette", size=15.0, color_by=fn() { if tint() != 0L { shell_ui::sk_ink_on(tint()) } else { shell_ui::shell_frame_ink(dark_by()) } })
+    site_row(slot, fn(row : view::View) -> Unit {
+      let _ = site_row_button(row, fn() { if found() is Some(_) { "Edit Boost" } else { "Boost This Site" } }, fn(_) {
+        close()
+        boost_open(store, "main")
+      }, fn(b, lit_t, pressed) {
+        let tint = fn() -> Int64 { match found() { Some(f) if f.enabled && f.color_hex != "" => boost_hex_rgba(f.color_hex); _ => 0L } }
+        site_row_disc(b, fn() { "palette" }, dark_by=dark_by, lit=lit_t, pressed=pressed, ground=tint, ink=fn() {
+          if tint() != 0L { shell_ui::sk_ink_on(tint()) } else { shell_ui::shell_frame_ink(dark_by()) }
+        })
+        site_row_words(b, fn() { if found() is Some(_) { "Boost" } else { "Boost This Site" } }, [(fn() {
+          match found() { Some(f) => if f.enabled { "On" } else { "Off" }; None => "Restyle " + host() }
+        }, site_line_ink(dark_by))], dark_by=dark_by)
+      }, dark_by=dark_by)
+      row.show(fn() { found() is Some(_) }, at_once=true, fn(end : view::View) -> Unit {
+        site_row_ctls(end, fn(sw : view::View) -> Unit {
+          let _ = shell_ui::sk_switch(sw, fn() { match found() { Some(f) => f.enabled; None => false } }, fn(on) { boost_turn(store, host(), on) }, fn() { "Boost " + host() })
         })
       })
-      let _ = b.box(fn(words : view::View) -> Unit {
-        let _ = words.grow(1.0).basis(0.0).min_width(0.0).gap(1.0).points(false)
-        let _ = boost_text(words, fn() { if found() is Some(_) { "Boost" } else { "Boost This Site" } }, weight=500, dark_by=dark_by)
-        let _ = boost_text(words, fn() {
-          match found() { Some(f) => if f.enabled { "On" } else { "Off" }; None => "Restyle " + host() }
-        }, size=10.0, ink=shell_ui::shell_frame_ink_secondary, dark_by=dark_by)
-      })
-    })
-    slot.show(fn() { found() is Some(_) }, at_once=true, fn(sw : view::View) -> Unit {
-      let _ = sw.rigid()
-      let _ = shell_ui::sk_switch(sw, fn() { match found() { Some(f) => f.enabled; None => false } }, fn(on) { boost_turn(store, host(), on) }, fn() { "Boost " + host() })
     })
   })
 }

@@ -260,6 +260,8 @@ pub struct SidebarSnapshot {
   pub active_site_permissions : Array[SitePermissionItem]
   pub active_pwa_state : String
   pub active_pwa_name : String
+  ///| What a host with Site Info V2 says of the page's connection and installed app (site_info.pion).
+  pub site_info : SiteInfo
   ///| The person's Boosts and the page's host for one (`""`: a page no Boost applies to); `boosts_known` once a host
   ///| says them (an older host never does: what the panel changed stays as it was changed).
   pub boosts : Array[BoostItem]
@@ -326,6 +328,7 @@ pub fn SidebarSnapshot::empty() -> SidebarSnapshot {
     active_site_permissions: [],
     active_pwa_state: "none",
     active_pwa_name: "",
+    site_info: SiteInfo::none(),
     boosts: [],
     boosts_known: false,
     active_boost_host: "",
@@ -1084,6 +1087,10 @@ pub fn parse_snapshot_packet(raw : String) -> SnapshotPacket {
   let mut active_site_permissions : Array[SitePermissionItem] = []
   let mut active_pwa_state = "none"
   let mut active_pwa_name = ""
+  let mut site_info_v2 = false
+  let mut active_site_security = SiteSecurity::none()
+  let mut active_pwa_app_id = ""
+  let mut active_pwa_can_uninstall = false
   let mut boosts : Array[BoostItem] = []
   let mut boosts_known = false
   let mut active_boost_host : Option[String] = None
@@ -1146,6 +1153,9 @@ pub fn parse_snapshot_packet(raw : String) -> SnapshotPacket {
       active_pwa_state = if raw == "installable" || raw == "installed" { raw } else { "none" }
     }
     else if sj_key_eq(j, "activePwaName") { active_pwa_name = sj_read_str(j, "") }
+    else if sj_key_eq(j, "activeSiteSecurity") { active_site_security = sj_parse_site_security(j) }
+    else if sj_key_eq(j, "activePwaAppId") { active_pwa_app_id = sj_read_str(j, "") }
+    else if sj_key_eq(j, "activePwaCanUninstall") { active_pwa_can_uninstall = sj_read_bool(j, false) }
     else if sj_key_eq(j, "boosts") { boosts = sj_parse_boosts(j); boosts_known = true }
     else if sj_key_eq(j, "activeBoostHost") { active_boost_host = Some(sj_read_str(j, "")) }
     else if sj_key_eq(j, "boostZapActive") { boost_zap_active = sj_read_bool(j, false) }
@@ -1172,7 +1182,7 @@ pub fn parse_snapshot_packet(raw : String) -> SnapshotPacket {
       overlay = ov
       popup_surface = menu
     }
-    else if sj_key_eq(j, "hostCaps") { let (p, b, b2, wsd, us) = sj_host_caps(j); popup_capable = p; tab_batch_capable = b; tab_batch_v2 = b2; webview_split_drag_capable = wsd; update_space_capable = us }
+    else if sj_key_eq(j, "hostCaps") { let (p, b, b2, wsd, us, si2) = sj_host_caps(j); popup_capable = p; tab_batch_capable = b; tab_batch_v2 = b2; webview_split_drag_capable = wsd; update_space_capable = us; site_info_v2 = si2 }
     else if sj_key_eq(j, "popupClosed") { popup_closed = sj_popup_close(j) }
     else if sj_key_eq(j, "omnibox") {
       omnibox_seq = 0
@@ -1229,6 +1239,11 @@ pub fn parse_snapshot_packet(raw : String) -> SnapshotPacket {
     window_id, active_profile_id, active_space_id, is_off_the_record, favicon_scope,
     dark_mode, has_dark_mode, active_tab_id, active_url, active_is_placeholder, ntp_focus_seq, active_security_level,
     active_site_permissions, active_pwa_state, active_pwa_name, can_go_back, can_go_forward,
+    site_info: SiteInfo::{
+      v2: site_info_v2, security: if site_info_v2 { active_site_security } else { SiteSecurity::none() },
+      pwa_app_id: if site_info_v2 && active_pwa_state == "installed" { active_pwa_app_id } else { "" },
+      pwa_can_uninstall: site_info_v2 && active_pwa_state == "installed" && active_pwa_can_uninstall,
+    },
     boosts, boosts_known, boost_zap_active, edge_rail,
     active_boost_host: match active_boost_host { Some(h) => h; None => boost_host_of_url(active_url) },
     top_toolbar_visible, sidebar_expand_on_hover, split_active, sidebar_width, sidebar_presentation, sidebar_mode, sidebar_side,
@@ -1623,6 +1638,8 @@ pub struct SidebarStore {
   pub active_site_permissions : signals::Signal[Array[SitePermissionItem]]
   pub active_pwa_state : signals::Signal[String]
   pub active_pwa_name : signals::Signal[String]
+  ///| Site Info V2: the host's word, the site's data and the panel's confirmations (site_info.pion).
+  pub site : SiteInfoState
   pub active_favorite_id : signals::Signal[String]
   pub active_favorite_url : signals::Signal[String]
   pub active_profile_id : signals::Signal[String]
@@ -1831,6 +1848,7 @@ pub fn SidebarStore::new(
     active_site_permissions: signals::signal([]),
     active_pwa_state: signals::signal("none"),
     active_pwa_name: signals::signal(""),
+    site: SiteInfoState::new(),
     active_favorite_id: signals::signal(""),
     active_favorite_url: signals::signal(""),
     active_profile_id: signals::signal(""),
@@ -2092,7 +2110,7 @@ pub fn SidebarStore::folder_tabs_signal(self : SidebarStore, fid : String) -> si
 }
 
 pub fn SidebarStore::track_invoke(self : SidebarStore, req_id : Int64, method : String) -> Unit {
-  let sp_epoch = if method == "createSpace" && self.new_space_in_flight.v { self.new_space_epoch.v } else if method == "updateSpace" { self.space_edit.epoch.v } else if method == "popupClose" && self.popup.closing.v is Some(old) { old.epoch } else if method.starts_with("popup") { self.popup.epoch.v } else if method == "tabDragUpdate" { self.external_drag_epoch.v } else { 0 }
+  let sp_epoch = if method == "createSpace" && self.new_space_in_flight.v { self.new_space_epoch.v } else if method == "updateSpace" { self.space_edit.epoch.v } else if method == "popupClose" && self.popup.closing.v is Some(old) { old.epoch } else if method.starts_with("popup") { self.popup.epoch.v } else if method == "tabDragUpdate" { self.external_drag_epoch.v } else if site_info_epoch_of(self, method) >= 0 { site_info_epoch_of(self, method) } else { 0 }
   self.pending_invokes[req_id] = (method, self.active_profile_id.get(), self.last_overlay_seq.v, sp_epoch)
   if self.split_ahead_calling.v {
     self.split_ahead_req.v = req_id
@@ -2161,6 +2179,10 @@ fn format_invoke_error(method : String, raw_payload : String) -> String {
     "Spaces can't be changed in this window"
   } else if method == "copyCurrentUrl" {
     "Could not copy the current URL"
+  } else if method == "triggerPwaAction" {
+    "Could not finish the app action"
+  } else if method == "openCertificateViewer" {
+    "Could not show the certificate"
   } else if code != "" && code != "null" {
     "\{method} failed: \{code}"
   } else {
@@ -2187,6 +2209,9 @@ pub fn SidebarStore::handle_invoke_reply(
   }
   if method.starts_with("popup") {
     self.popup_reply(method, origin_space_epoch, ok, payload_json)
+    return
+  }
+  if site_info_reply(self, method, origin_space_epoch, ok, payload_json) || site_info_quiet_refusal(method, ok, payload_json) {
     return
   }
   if method.starts_with("arcImport") || method == "setDefaultBrowser" {
@@ -3105,6 +3130,7 @@ fn SidebarStore::apply_snapshot_inner(self : SidebarStore, snap : SidebarSnapsho
   self.active_site_permissions.set(snap.active_site_permissions)
   self.active_pwa_state.set(snap.active_pwa_state)
   self.active_pwa_name.set(snap.active_pwa_name)
+  self.site.info.set(snap.site_info)
   self.active_boost_host.set(snap.active_boost_host)
   if self.edge_rail.untracked() != snap.edge_rail {
     self.edge_rail.set(snap.edge_rail)

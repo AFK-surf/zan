@@ -17,6 +17,9 @@ let site_gap : Double = 8.0
 let site_pad : Double = 9.0
 let site_columns : Int = 4
 let site_title_h : Double = 19.0
+// What of the window the panel's own chrome takes, besides what scrolls in it: where it hangs under its button, its
+// actions and its foot, and the window's edge below it.
+let site_panel_chrome_h : Double = 200.0
 
 fn site_panel_width(root : view::View) -> Double {
   let avail = root.window_w() - 16.0
@@ -135,7 +138,7 @@ fn site_extension_grid(section : view::View, root : view::View, store : SidebarS
   }
   let _ = section.box(fn(grid : view::View) -> Unit {
     let seen = fn() -> Int {
-      let fit = ((root.window_h() - store.top_inset.get().to_double() - 340.0) / step).to_int()
+      let fit = ((root.window_h() - store.top_inset.get().to_double() - 340.0 - site_info_room(store, root.window_w())) / step).to_int()
       rows().min(fit.min(3).max(1))
     }
     // (2pt of the section's own room above and below the rows: a lone row keeps 36pt to be pressed in)
@@ -166,10 +169,160 @@ fn site_extension_grid(section : view::View, root : view::View, store : SidebarS
   })
 }
 
+// The panel's grid, Zen's site data panel held to one rail: everything starts at the card's 9pt inset and ends 9pt
+// short of its far edge. A row is a 28pt disc, 8pt, a 12.5pt title over an 11pt line, and what acts on the row at its
+// end, 24pt high, its last control on the far rail; a section is an 11pt title over its rows, parted from the one
+// before it by a divider across the card's whole width.
+let site_disc : Double = 28.0
+let site_ctl_h : Double = 24.0
+let site_row_gap : Double = 8.0
+
 fn site_section_title(section : view::View, text : String, dark_by~ : () -> Bool) -> Unit {
   let _ = section.box(fn(title : view::View) -> Unit {
-    let _ = title.row(true).height(site_title_h).rigid().lines_up(Some(view::Along::Middle))
-    let _ = <ui::Text in={title} text={text} size={13.0} weight={500} color_by=>{shell_ui::shell_frame_ink(dark_by())} />
+    let _ = title.row(true).height(16.0).margin((0.0, 0.0, 0.0, 2.0)).rigid().lines_up(Some(view::Along::Middle))
+    let _ = <ui::Text in={title} text={text} size={11.0} weight={500} color_by=>{shell_ui::shell_frame_ink_secondary(dark_by())} />.allow_ellipsis(true)
+  })
+}
+
+/// A section of the panel: its divider across the card's whole width, then its title ("" none) and its rows.
+fn site_section(parent : view::View, title : String, rows : (view::View) -> Unit, dark_by~ : () -> Bool) -> Unit {
+  let _ = parent.box(fn(sec : view::View) -> Unit {
+    let _ = sec.rigid()
+    let _ = sec.box(fn(line : view::View) -> Unit {
+      let _ = line.height(1.0).rigid().ground(fn() { zan_menu_divider(dark_by()) })
+    })
+    let _ = sec.box(fn(body : view::View) -> Unit {
+      let _ = body.padding((site_pad, 8.0, site_pad, 8.0)).gap(2.0).rigid()
+      if title != "" { site_section_title(body, title, dark_by=dark_by) }
+      rows(body)
+    })
+  })
+}
+
+/// A row on the rail: its main part (site_row_button), then its controls (site_row_ctls) at its end; where the panel
+/// is narrow, the controls go under the words, at their start, so neither is cut short.
+fn site_row(parent : view::View, build : (view::View) -> Unit) -> Unit {
+  let _ = parent.box(fn(row : view::View) -> Unit {
+    let wide = fn() -> Bool { site_wide(row) }
+    let _ = row.row(wide).gap(4.0).min_height(site_disc + 8.0).rigid().lines_up(fn() { if wide() { Some(view::Along::Middle) } else { None } })
+    build(row)
+  })
+}
+
+/// A row's controls, side by side: at the row's end, or under its words where the panel is narrow.
+fn site_row_ctls(row : view::View, build : (view::View) -> Unit) -> Unit {
+  let _ = row.box(fn(ctls : view::View) -> Unit {
+    let wide = fn() -> Bool { site_wide(ctls) }
+    let _ = ctls.row(true).gap(4.0).rigid().lines_up(Some(view::Along::Middle))
+    .margin(fn() { if wide() { (0.0, 0.0, 0.0, 0.0) } else { (site_disc + site_row_gap, 0.0, 0.0, 6.0) } })
+    build(ctls)
+  })
+}
+
+/// The row's main part grows to its controls where they stand beside it, and is the row's whole width over them.
+fn site_row_main_grows(b : view::View, wide : () -> Bool) -> Unit {
+  let _ = b.grow(fn() { if wide() { 1.0 } else { 0.0 } }).basis(fn() { if wide() { Some(0.0) } else { None } }).min_width(0.0)
+}
+
+/// A row's disc: its icon on the panel's quiet wash (or `ground`, where it says one), lit as the row is pointed at.
+fn site_row_disc(
+  parent : view::View,
+  icon : () -> String,
+  dark_by~ : () -> Bool,
+  lit~ : () -> Double = fn() { 0.0 },
+  pressed~ : () -> Bool = fn() { false },
+  ground~ : () -> Int64 = fn() { 0L },
+  ink? : () -> Int64,
+) -> Unit {
+  let _ = parent.box(fn(disc : view::View) -> Unit {
+    let _ = disc.width(site_disc).height(site_disc).radius(site_disc / 2.0).rigid().center().points(false)
+    .ground(fn() { let g = ground(); if g != 0L { g } else { site_tile_ground(dark_by(), lit()) } })
+    shell_ui::shell_press(disc, pressed)
+    let _ = shell_ui::shell_icon_by(disc, icon, size=14.0, color_by=fn() {
+      match ink { Some(f) => f(); None => shell_ui::shell_frame_ink(dark_by()) }
+    })
+  })
+}
+
+/// A row's words: its title, and under it its lines ("" none), each in the secondary ink unless it says its own.
+fn site_row_words(parent : view::View, title : () -> String, lines : Array[(() -> String, () -> Int64)], dark_by~ : () -> Bool, chevron~ : Bool = false) -> Unit {
+  let _ = parent.box(fn(words : view::View) -> Unit {
+    let _ = words.grow(1.0).basis(0.0).min_width(0.0).padding((0.0, 3.0, 0.0, 3.0)).points(false)
+    // (a row that goes somewhere says so at the end of its title, on its line)
+    let _ = words.box(fn(head : view::View) -> Unit {
+      let _ = head.row(true).gap(4.0).rigid().lines_up(Some(view::Along::Middle))
+      let _ = head.box(fn(t : view::View) -> Unit {
+        let _ = t.grow(1.0).basis(0.0).min_width(0.0).points(false)
+        let _ = <ui::Text in={t} size={12.5} weight={500} lines={2} color_by=>{shell_ui::shell_frame_ink(dark_by())} text_by=>{title()} />
+      })
+      if chevron {
+        let _ = shell_ui::shell_icon(head, shell_ui::ICON_CHEVRON_RIGHT, size=12.0, color_by=fn() { shell_ui::shell_frame_ink_secondary(dark_by()) })
+      }
+    })
+    for l in lines {
+      let (said, ink) = l
+      words.show(fn() { said() != "" }, at_once=true, fn(s : view::View) -> Unit {
+        let _ = <ui::Text in={s} size={11.0} lines={2} color_by=>{ink()} text_by=>{said()} />
+      })
+    }
+  })
+}
+
+/// The secondary ink of a row's line.
+fn site_line_ink(dark_by : () -> Bool) -> () -> Int64 {
+  fn() { shell_ui::shell_frame_ink_secondary(dark_by()) }
+}
+
+/// A row's main press: its disc and words (`lead`), growing to its controls.
+fn site_row_button(
+  row : view::View,
+  label : () -> String,
+  run : (view::View) -> Unit,
+  lead : (view::View, () -> Double, () -> Bool) -> Unit,
+  dark_by~ : () -> Bool,
+) -> view::View {
+  headless::button(row, label, fn(v : view::View) { run(v) }, fn(b : view::View, btn : headless::Button) -> Unit {
+    let lit_t = shell_ui::shell_fade(b, fn() { btn.hovered() || btn.pressed() })
+    site_row_main_grows(b, fn() { site_wide(row) })
+    let _ = b.row(true).gap(site_row_gap).radius(site_tile_r).lines_up(Some(view::Along::Middle))
+    .focus_ring(fn() { Some((2.0, 0.0, lg::surface_in(b).accent)) }).ring_inset(true)
+    lead(b, lit_t, fn() { btn.pressed() })
+  })
+}
+
+/// A row's control with words: 24pt high on the tiles' ground, its words in `ink` (the ink where none is said).
+fn site_ctl_pill(
+  row : view::View,
+  label : () -> String,
+  words : () -> String,
+  run : (view::View) -> Unit,
+  dark_by~ : () -> Bool,
+  ink? : () -> Int64,
+  disabled~ : () -> Bool = fn() { false },
+  lit~ : () -> Bool = fn() { false },
+) -> view::View {
+  headless::button(row, label, fn(v : view::View) { run(v) }, fn(b : view::View, btn : headless::Button) -> Unit {
+    let hover_t = shell_ui::shell_fade(b, fn() { !btn.disabled() && (btn.hovered() || btn.pressed() || lit()) })
+    let _ = b.height(site_ctl_h).min_width(0.0).shrink(1.0).padding((8.0, 0.0, 8.0, 0.0)).radius(site_tile_r).center()
+    .focus_ring(fn() { Some((2.0, 0.0, lg::surface_in(b).accent)) }).ring_inset(true)
+    .ground(fn() { site_tile_ground(dark_by(), hover_t()) })
+    shell_ui::shell_press(b, fn() { btn.pressed() && !btn.disabled() })
+    let _ = <ui::Text in={b} size={11.0} weight={500} color_by=>{
+      let d = dark_by()
+      if btn.disabled() { shell_ui::shell_frame_ink_secondary(d) } else { match ink { Some(f) => f(); None => shell_ui::shell_frame_ink(d) } }
+    } text_by=>{words()} />.allow_ellipsis(true)
+  }, disabled=disabled)
+}
+
+/// A row's control with an icon: a 24pt square on the tiles' ground.
+fn site_ctl_icon(row : view::View, label : () -> String, icon : String, run : (view::View) -> Unit, dark_by~ : () -> Bool, lit~ : () -> Bool = fn() { false }) -> view::View {
+  headless::button(row, label, fn(v : view::View) { run(v) }, fn(b : view::View, btn : headless::Button) -> Unit {
+    let hover_t = shell_ui::shell_fade(b, fn() { btn.hovered() || btn.pressed() || lit() })
+    let _ = b.width(site_ctl_h).height(site_ctl_h).radius(site_tile_r).rigid().center()
+    .focus_ring(fn() { Some((2.0, 0.0, lg::surface_in(b).accent)) }).ring_inset(true)
+    .ground(fn() { site_tile_ground(dark_by(), hover_t()) })
+    shell_ui::shell_press(b, fn() { btn.pressed() })
+    let _ = shell_ui::shell_icon(b, icon, size=13.0, color_by=fn() { shell_ui::shell_frame_ink_secondary(dark_by()) })
   })
 }
 
@@ -215,59 +368,39 @@ fn site_permission_state_color(dark : Bool, state : String) -> Int64 {
   }
 }
 
-fn site_permission_row(row : view::View, store : SidebarStore, perm_by : () -> SitePermissionItem, dark_by~ : () -> Bool) -> Unit {
-  let _ = row.row(true).height(28.0).gap(6.0).rigid().lines_up(Some(view::Along::Middle))
-  let _ = row.box(fn(ic : view::View) -> Unit {
-    let _ = ic.width(18.0).height(18.0).rigid().center().points(false)
-    let _ = shell_ui::shell_icon_by(ic, fn() { site_permission_icon(perm_by().key) }, size=14.0, color_by=fn() {
-      let d = dark_by()
-      let p = perm_by()
-      if p.in_use && p.state == "allow" { site_permission_state_color(d, "allow") }
-      else { shell_ui::shell_frame_ink_secondary(d) }
+/// A permission's row: its disc (in the allowed color while the page uses it), its name, its state as a control that
+/// turns it, and Reset where it is not Ask (its place kept where it is, so every row's state ends on one line).
+fn site_permission_row(slot : view::View, store : SidebarStore, perm_by : () -> SitePermissionItem, dark_by~ : () -> Bool) -> Unit {
+  site_row(slot, fn(row : view::View) -> Unit {
+    let _ = row.box(fn(lead : view::View) -> Unit {
+      site_row_main_grows(lead, fn() { site_wide(row) })
+      let _ = lead.row(true).gap(site_row_gap).lines_up(Some(view::Along::Middle))
+      site_row_disc(lead, fn() { site_permission_icon(perm_by().key) }, dark_by=dark_by, ink=fn() {
+        let d = dark_by()
+        let p = perm_by()
+        if p.in_use && p.state == "allow" { site_permission_state_color(d, "allow") } else { shell_ui::shell_frame_ink(d) }
+      })
+      site_row_words(lead, fn() { site_permission_label(perm_by().key) }, [], dark_by=dark_by)
     })
-  })
-  let _ = row.box(fn(label_box : view::View) -> Unit {
-    let _ = label_box.grow(1.0).basis(0.0).min_width(0.0).points(false)
-    let _ = <ui::Text in={label_box} size={12.0} weight={400} color_by=>{shell_ui::shell_frame_ink(dark_by())} text_by=>{site_permission_label(perm_by().key)} />.allow_ellipsis(true)
-  })
-  let _ = headless::button(
-    row,
-    fn() {
-      let p = perm_by()
-      site_permission_label(p.key) + ": " + site_permission_state_words(p.state)
-    },
-    fn(_) {
-      let p = signals::untracked(perm_by)
-      let next = if p.state == "allow" { "block" } else { "allow" }
-      (store.invoke)("setSitePermission", json_obj_str2("key", p.key, "state", next))
-    },
-    fn(b : view::View, btn : headless::Button) -> Unit {
-      let hover_t = shell_ui::shell_fade(b, fn() { btn.hovered() || btn.pressed() })
-      let _ = b.height(22.0).padding((7.0, 0.0, 7.0, 0.0)).radius(site_tile_r).rigid().center()
-      .focus_ring(fn() { Some((2.0, 0.0, lg::surface_in(b).accent)) }).ring_inset(true)
-      .ground(fn() { site_tile_ground(dark_by(), hover_t()) })
-      let _ = <ui::Text in={b} size={11.0} weight={500} color_by=>{
-        site_permission_state_color(dark_by(), perm_by().state)
-      } text_by=>{site_permission_state_words(perm_by().state)} />
-    },
-  )
-  row.show(fn() { perm_by().state != "ask" }, at_once=true, fn(slot : view::View) -> Unit {
-    let _ = slot.rigid()
-    let _ = headless::button(
-      slot,
-      fn() { "Reset " + site_permission_label(perm_by().key) },
-      fn(_) {
+    site_row_ctls(row, fn(ctls : view::View) -> Unit {
+      let _ = site_ctl_pill(ctls, fn() {
+        let p = perm_by()
+        site_permission_label(p.key) + ": " + site_permission_state_words(p.state)
+      }, fn() { site_permission_state_words(perm_by().state) }, fn(_) {
         let p = signals::untracked(perm_by)
-        (store.invoke)("setSitePermission", json_obj_str2("key", p.key, "state", "ask"))
-      },
-      fn(b : view::View, btn : headless::Button) -> Unit {
-        let hover_t = shell_ui::shell_fade(b, fn() { btn.hovered() || btn.pressed() })
-        let _ = b.width(22.0).height(22.0).radius(site_tile_r).rigid().center()
-        .focus_ring(fn() { Some((2.0, 0.0, lg::surface_in(b).accent)) }).ring_inset(true)
-        .ground(fn() { site_tile_ground(dark_by(), hover_t()) })
-        let _ = shell_ui::shell_icon(b, shell_ui::ICON_UNDO, size=12.0, color_by=fn() { shell_ui::shell_frame_ink_secondary(dark_by()) })
-      },
-    )
+        let next = if p.state == "allow" { "block" } else { "allow" }
+        (store.invoke)("setSitePermission", json_obj_str2("key", p.key, "state", next))
+      }, dark_by=dark_by, ink=fn() { site_permission_state_color(dark_by(), perm_by().state) })
+      let _ = ctls.box(fn(rs : view::View) -> Unit {
+        let _ = rs.width(site_ctl_h).height(site_ctl_h).rigid()
+        rs.show(fn() { perm_by().state != "ask" }, at_once=true, fn(reset : view::View) -> Unit {
+          let _ = site_ctl_icon(reset, fn() { "Reset " + site_permission_label(perm_by().key) }, shell_ui::ICON_UNDO, fn(_) {
+            let p = signals::untracked(perm_by)
+            (store.invoke)("setSitePermission", json_obj_str2("key", p.key, "state", "ask"))
+          }, dark_by=dark_by)
+        })
+      })
+    })
   })
 }
 
@@ -279,6 +412,16 @@ fn site_security_words(url : String, level : String) -> String {
     shell_ui::OmniboxSecurity::InsecureHttp => "Not Secure"
     _ => if url == "" || url.starts_with("chrome:") || url.starts_with("chrome-") || url.starts_with("about:") || url.starts_with("zan:") || url.starts_with("devtools:") { "Internal" } else { "Site Info" }
   }
+}
+
+/// The foot's word on a host with Site Info V2: its connection's state over the older level (a page whose content
+/// is not all secure is Not Secure, as Chromium's address field says it); else as site_security_words.
+fn site_foot_words(url : String, level : String, info : SiteInfo) -> String {
+  let state = if info.v2 { site_connection_state(info.security.state, level) } else { "" }
+  if state == "secure" { "Secure" }
+  else if state == "warning" || state == "insecure" { "Not Secure" }
+  else if state == "internal" { "Internal" }
+  else { site_security_words(url, level) }
 }
 
 /// The panel's content, apart from where it hangs: `close` puts the panel away.
@@ -316,119 +459,104 @@ fn build_site_controls_card(card : view::View, root : view::View, store : Sideba
     site_action_tile(head, fn() { "Developer Tools" }, fn() { shell_ui::ICON_TERMINAL }, run("toggleDevTools"), dark_by=dark_by)
   })
 
-  let _ = card.box(fn(section : view::View) -> Unit {
-    let _ = section.padding((site_pad, site_pad, site_pad, 6.0)).gap(8.0).rigid()
-    site_section_title(section, "Extensions", dark_by=dark_by)
-    site_extension_grid(section, root, store, dark_by=dark_by)
-  })
+  // (all between the actions and the foot scrolls where the panel would outgrow its window: the actions and the foot
+  // always in view)
+  let _ = card.box(fn(mid : view::View) -> Unit {
+    let _ = mid.max_height(fn() { Some((root.window_h() - store.top_inset.get().to_double() - site_panel_chrome_h).max(site_tile_h * 3.0)) }).clips(true).rigid()
+    let _ = shell_ui::shell_scroll_box(mid, dark_by=dark_by, fn(body : view::View) -> Unit {
+      site_section(body, "Extensions", fn(section : view::View) -> Unit {
+        site_extension_grid(section, root, store, dark_by=dark_by)
+      }, dark_by=dark_by)
 
-  card.show(fn() { store.active_site_permissions.get().length() > 0 }, at_once=true, fn(section : view::View) -> Unit {
-    let _ = section.padding((site_pad, site_pad, site_pad, 6.0)).gap(4.0).rigid()
-    site_section_title(section, "Permissions", dark_by=dark_by)
-    section.each(fn() { store.active_site_permissions.get() }, fn(p) { p.key }, fn(row, perm) {
-      site_permission_row(row, store, fn() { perm.get() }, dark_by=dark_by)
-    }, at_once=true)
-  })
-
-  let _ = card.box(fn(section : view::View) -> Unit {
-    let _ = section.padding((site_pad, site_pad, site_pad, 12.0)).gap(6.0).rigid()
-    site_section_title(section, "Settings", dark_by=dark_by)
-    site_boost_row(section, store, close, dark_by=dark_by)
-    let _ = headless::button(section, fn() { "Site Settings" }, fn(_) { open_url(zan_site_settings_url(signals::untracked(url))) }, fn(b : view::View, btn : headless::Button) -> Unit {
-      let lit_t = shell_ui::shell_fade(b, fn() { btn.hovered() || btn.pressed() })
-      let _ = b.row(true).gap(site_gap).height(34.0).radius(site_tile_r).rigid().lines_up(Some(view::Along::Middle))
-      .focus_ring(fn() { Some((2.0, 0.0, lg::surface_in(b).accent)) }).ring_inset(true)
-      let _ = b.box(fn(mark : view::View) -> Unit {
-        let _ = mark.width(34.0).height(34.0).rigid().center().points(false)
-        let _ = mark.box(fn(disc : view::View) -> Unit {
-          let _ = disc.width(32.0).height(32.0).radius(16.0).center().ground(fn() {
-            let d = dark_by()
-            lg::alpha(lg::prominent_accent_fill(lg::surface_for(d).accent, high_contrast=true, dark=d), 0.88 + 0.12 * lit_t())
-          })
-          shell_ui::shell_press(disc, fn() { btn.pressed() })
-          let _ = shell_ui::shell_icon(disc, shell_ui::ICON_DRAWER, size=16.0, color_by=fn() { 0xFFFFFFFFL })
-        })
+      body.show(fn() { store.active_site_permissions.get().length() > 0 }, at_once=true, fn(slot : view::View) -> Unit {
+        site_section(slot, "Permissions", fn(section : view::View) -> Unit {
+          section.each(fn() { store.active_site_permissions.get() }, fn(p) { p.key }, fn(row, perm) {
+            site_permission_row(row, store, fn() { perm.get() }, dark_by=dark_by)
+          }, at_once=true)
+        }, dark_by=dark_by)
       })
-      let _ = b.box(fn(words : view::View) -> Unit {
-        let _ = words.grow(1.0).basis(0.0).min_width(0.0).gap(1.0).points(false)
-        let _ = <ui::Text in={words} text="Site Settings" size={12.0} weight={500} color_by=>{shell_ui::shell_frame_ink(dark_by())} />.allow_ellipsis(true)
-        let _ = <ui::Text in={words} size={10.0} color_by=>{shell_ui::shell_frame_ink_secondary(dark_by())} text_by=>{
-          match zan_site_of(url()) {
-            Some((_, host, port)) => if port == "" { host } else { host + ":" + port }
-            None => "All sites"
+
+      site_section(body, "Settings", fn(section : view::View) -> Unit {
+        site_boost_row(section, store, close, dark_by=dark_by)
+        site_row(section, fn(row : view::View) -> Unit {
+          let _ = site_row_button(row, fn() { "Site Settings" }, fn(_) { open_url(zan_site_settings_url(signals::untracked(url))) }, fn(b, lit_t, pressed) {
+            site_row_disc(b, fn() { shell_ui::ICON_DRAWER }, dark_by=dark_by, lit=lit_t, pressed=pressed)
+            site_row_words(b, fn() { "Site Settings" }, [(fn() {
+              match zan_site_of(url()) {
+                Some((_, host, port)) => if port == "" { host } else { host + ":" + port }
+                None => "All sites"
+              }
+            }, site_line_ink(dark_by))], dark_by=dark_by)
+          }, dark_by=dark_by)
+        })
+        section.show(fn() {
+          let st = store.active_pwa_state.get()
+          st == "installable" || st == "installed"
+        }, at_once=true, fn(pwa_slot : view::View) -> Unit {
+          let _ = pwa_slot.gap(4.0).rigid()
+          let pwa_title = fn() -> String {
+            site_pwa_action_title(store.active_pwa_state.get(), store.active_pwa_name.get())
           }
-        } />.allow_ellipsis(true)
-      })
-    })
-    section.show(fn() {
-      let st = store.active_pwa_state.get()
-      st == "installable" || st == "installed"
-    }, at_once=true, fn(pwa_slot : view::View) -> Unit {
-      let _ = pwa_slot.rigid()
-      let pwa_title = fn() -> String {
-        site_pwa_action_title(store.active_pwa_state.get(), store.active_pwa_name.get())
-      }
-      let _ = headless::button(pwa_slot, pwa_title, fn(_) {
-        let st = store.active_pwa_state.untracked()
-        let act = if st == "installed" { "open" } else { "install" }
-        close()
-        (store.invoke)("triggerPwaAction", json_obj_str("action", act))
-      }, fn(b : view::View, btn : headless::Button) -> Unit {
-        let lit_t = shell_ui::shell_fade(b, fn() { btn.hovered() || btn.pressed() })
-        let _ = b.row(true).gap(site_gap).height(34.0).radius(site_tile_r).rigid().lines_up(Some(view::Along::Middle))
-        .focus_ring(fn() { Some((2.0, 0.0, lg::surface_in(b).accent)) }).ring_inset(true)
-        let _ = b.box(fn(mark : view::View) -> Unit {
-          let _ = mark.width(34.0).height(34.0).rigid().center().points(false)
-          let _ = mark.box(fn(disc : view::View) -> Unit {
-            let _ = disc.width(32.0).height(32.0).radius(16.0).center().ground(fn() {
-              site_tile_ground(dark_by(), lit_t())
+          site_row(pwa_slot, fn(row : view::View) -> Unit {
+            let _ = site_row_button(row, pwa_title, fn(_) {
+              let st = store.active_pwa_state.untracked()
+              let act = if st == "installed" { "open" } else { "install" }
+              close()
+              (store.invoke)("triggerPwaAction", json_obj_str("action", act))
+            }, fn(b, lit_t, pressed) {
+              site_row_disc(b, fn() {
+                if store.active_pwa_state.get() == "installed" { shell_ui::ICON_EXTERNAL } else { shell_ui::ICON_DOWNLOAD }
+              }, dark_by=dark_by, lit=lit_t, pressed=pressed)
+              site_row_words(b, pwa_title, [(fn() {
+                if store.active_pwa_state.get() == "installed" { "Installed app" } else { "Web app" }
+              }, site_line_ink(dark_by))], dark_by=dark_by)
+            }, dark_by=dark_by)
+            row.show(fn() { site_pwa_can_uninstall(store) }, at_once=true, fn(end : view::View) -> Unit {
+              site_row_ctls(end, fn(ctls : view::View) -> Unit { site_pwa_uninstall_button(ctls, store, dark_by=dark_by) })
             })
-            shell_ui::shell_press(disc, fn() { btn.pressed() })
-            let _ = shell_ui::shell_icon_by(disc, fn() {
-              if store.active_pwa_state.get() == "installed" { shell_ui::ICON_EXTERNAL } else { shell_ui::ICON_DOWNLOAD }
-            }, size=15.0, color_by=fn() { shell_ui::shell_frame_ink(dark_by()) })
           })
+          site_pwa_uninstall_confirm(pwa_slot, store, close, dark_by=dark_by)
         })
-        let _ = b.box(fn(words : view::View) -> Unit {
-          let _ = words.grow(1.0).basis(0.0).min_width(0.0).gap(1.0).points(false)
-          let _ = <ui::Text in={words} size={12.0} weight={500} color_by=>{shell_ui::shell_frame_ink(dark_by())} text_by=>{pwa_title()} />.allow_ellipsis(true)
-          let _ = <ui::Text in={words} size={10.0} color_by=>{shell_ui::shell_frame_ink_secondary(dark_by())} text_by=>{
-            if store.active_pwa_state.get() == "installed" { "Installed app" } else { "Web app" }
-          } />.allow_ellipsis(true)
-        })
-      })
+      }, dark_by=dark_by)
+
+      site_privacy_section(body, store, close, dark_by=dark_by)
     })
   })
 
-  let _ = card.box(fn(foot : view::View) -> Unit {
-    let _ = foot.margin((8.0, 2.0, 8.0, 8.0)).gap(8.0).rigid()
-    let _ = foot.box(fn(line : view::View) -> Unit {
-      let _ = line.height(1.0).rigid().ground(fn() { shell_ui::shell_wash_hover(dark_by()) })
+  // (the foot says the page's security where no Connection row says it: an older host, the browser's own pages)
+  card.show(fn() { !site_privacy_shown(store) }, at_once=true, fn(foot_slot : view::View) -> Unit {
+    let _ = foot_slot.rigid()
+    // (the menus' divider: the card's whole width, edge to edge, in the neutral separator)
+    let _ = foot_slot.box(fn(line : view::View) -> Unit {
+      let _ = line.height(1.0).rigid().ground(fn() { zan_menu_divider(dark_by()) })
     })
-    let _ = foot.box(fn(bar : view::View) -> Unit {
-      let _ = bar.row(true).rigid().lines_up(Some(view::Along::Middle))
-      let state = fn() -> String { site_security_words(url(), store.active_security_level.get()) }
-      let _ = headless::button(bar, fn() { let words = state(); if words == "Site Info" { "Site Information" } else { "Site Information: " + words } }, fn(_) { open_url(zan_site_settings_url(signals::untracked(url))) }, fn(b : view::View, btn : headless::Button) -> Unit {
-        let hover_t = shell_ui::shell_fade(b, fn() { btn.hovered() || btn.pressed() })
-        let _ = b.row(true).height(30.0).padding((8.0, 0.0, 10.0, 0.0)).gap(6.0).radius(site_tile_r).rigid().lines_up(Some(view::Along::Middle))
-        .focus_ring(fn() { Some((2.0, 0.0, lg::surface_in(b).accent)) }).ring_inset(true)
-        .ground(fn() { site_tile_ground(dark_by(), hover_t()) })
-        let _ = shell_ui::shell_icon_by(b, fn() {
-          let words = state()
-          if words == "Secure" { shell_ui::ICON_LOCK_FILLED } else if words == "Not Secure" { shell_ui::ICON_SHIELD_FILLED } else if words == "Internal" { shell_ui::ICON_GLOBE } else { shell_ui::ICON_INFO }
-        }, size=14.0, color_by=fn() {
-          let d = dark_by()
-          if state() == "Not Secure" { lg::surface_for(d).warning } else { shell_ui::shell_frame_ink(d) }
+    let _ = foot_slot.box(fn(foot : view::View) -> Unit {
+      let _ = foot.padding((site_pad, 8.0, site_pad, site_pad)).rigid()
+      let _ = foot.box(fn(bar : view::View) -> Unit {
+        let _ = bar.row(true).rigid().lines_up(Some(view::Along::Middle))
+        let state = fn() -> String { site_foot_words(url(), store.active_security_level.get(), store.site.info.get()) }
+        let _ = headless::button(bar, fn() { let words = state(); if words == "Site Info" { "Site Information" } else { "Site Information: " + words } }, fn(_) { open_url(zan_site_settings_url(signals::untracked(url))) }, fn(b : view::View, btn : headless::Button) -> Unit {
+          let hover_t = shell_ui::shell_fade(b, fn() { btn.hovered() || btn.pressed() })
+          let _ = b.row(true).height(28.0).padding((8.0, 0.0, 10.0, 0.0)).gap(6.0).radius(site_tile_r).rigid().lines_up(Some(view::Along::Middle))
+          .focus_ring(fn() { Some((2.0, 0.0, lg::surface_in(b).accent)) }).ring_inset(true)
+          .ground(fn() { site_tile_ground(dark_by(), hover_t()) })
+          let _ = shell_ui::shell_icon_by(b, fn() {
+            let words = state()
+            if words == "Secure" { shell_ui::ICON_LOCK_FILLED } else if words == "Not Secure" { shell_ui::ICON_SHIELD_FILLED } else if words == "Internal" { shell_ui::ICON_GLOBE } else { shell_ui::ICON_INFO }
+          }, size=14.0, color_by=fn() {
+            let d = dark_by()
+            if state() == "Not Secure" { lg::surface_for(d).warning } else { shell_ui::shell_frame_ink(d) }
+          })
+          let _ = <ui::Text in={b} size={12.5} weight={500} color_by=>{shell_ui::shell_frame_ink(dark_by())} text_by=>{state()} />
         })
-        let _ = <ui::Text in={b} size={13.0} weight={500} color_by=>{shell_ui::shell_frame_ink(dark_by())} text_by=>{state()} />
-      })
-      let _ = bar.box(fn(space : view::View) -> Unit { let _ = space.grow(1.0).basis(0.0).min_width(0.0) })
-      let _ = headless::button(bar, fn() { "Site Data and Permissions" }, fn(_) { open_url(zan_site_data_url(signals::untracked(url))) }, fn(b : view::View, btn : headless::Button) -> Unit {
-        let hover_t = shell_ui::shell_fade(b, fn() { btn.hovered() || btn.pressed() })
-        let _ = b.width(30.0).height(30.0).radius(site_tile_r).rigid().center()
-        .focus_ring(fn() { Some((2.0, 0.0, lg::surface_in(b).accent)) }).ring_inset(true)
-        .ground(fn() { site_tile_ground(dark_by(), hover_t()) })
-        let _ = shell_ui::shell_icon(b, shell_ui::ICON_MORE, size=16.0, color_by=fn() { shell_ui::shell_frame_ink(dark_by()) })
+        let _ = bar.box(fn(space : view::View) -> Unit { let _ = space.grow(1.0).basis(0.0).min_width(0.0) })
+        let _ = headless::button(bar, fn() { "Site Data and Permissions" }, fn(_) { open_url(zan_site_data_url(signals::untracked(url))) }, fn(b : view::View, btn : headless::Button) -> Unit {
+          let hover_t = shell_ui::shell_fade(b, fn() { btn.hovered() || btn.pressed() })
+          let _ = b.width(28.0).height(28.0).radius(site_tile_r).rigid().center()
+          .focus_ring(fn() { Some((2.0, 0.0, lg::surface_in(b).accent)) }).ring_inset(true)
+          .ground(fn() { site_tile_ground(dark_by(), hover_t()) })
+          let _ = shell_ui::shell_icon(b, shell_ui::ICON_MORE, size=16.0, color_by=fn() { shell_ui::shell_frame_ink(dark_by()) })
+        })
       })
     })
   })
@@ -439,6 +567,18 @@ fn build_site_controls_card(card : view::View, root : view::View, store : Sideba
 fn build_site_controls_panel(root : view::View, store : SidebarStore, opener : signals::Ref[Option[(view::NodeId, Bool)]], dark_by~ : () -> Bool) -> Unit {
   // (a person's close: it folds back into its button; each opening made anew, as what opened it says: shell_menu_show)
   let close = shell_ui::shell_menu_closes(fn() { store.extensions_menu_open.set(false) })
+  // (the site's data is asked as the panel opens on a site, and let go as it closes or the page leaves the site)
+  root.reacts(fn() {
+    let i = store.site.info.get()
+    let url = store.active_url.get()
+    (store.extensions_menu_open.get(), i.v2, url, url + " " + i.security.state + " " + store.active_security_level.get())
+  }, fn(now : (Bool, Bool, String, String)) -> Unit {
+    site_data_follow(store, now.0, now.1, now.2, now.3)
+  }, at_start=true)
+  // (a confirmation whose app or site is gone while the panel stays open is let go, never to come back by itself)
+  root.reacts(fn() { store.site.confirm.get() != "" && !site_confirm_shown(store) }, fn(gone : Bool) -> Unit {
+    if gone { site_confirm_drop(store) }
+  }, at_start=false)
   shell_ui::shell_menu_show(root, fn() { store.extensions_menu_open.get() }, fn(layer) {
     let _ = layer.over(true, edges=(Some(0.0), Some(0.0), Some(0.0), Some(0.0))).stacked(52)
     .presses(fn() { store.extensions_menu_open.get() })
