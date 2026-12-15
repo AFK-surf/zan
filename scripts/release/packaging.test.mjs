@@ -16,7 +16,13 @@ import {
   readMachOLoadDylibs,
   resolveHostEngineVersion,
 } from "./native-host-check.mjs";
-import { MAC_APP_ICON_PATH, installMacAppIcon } from "./package-mac.mjs";
+import {
+  MAC_APP_ICON_ASSETS_PATH,
+  MAC_APP_ICON_BUNDLE_PATH,
+  MAC_APP_ICON_NAME,
+  MAC_APP_ICON_PATH,
+  installMacAppIcon,
+} from "./package-mac.mjs";
 import { CdpClient } from "../../engine/scripts/e2e-cdp-client.mjs";
 import { ensureMacAxHelper, selectSingleNativeWindow } from "../../engine/scripts/e2e-ax-helper.mjs";
 import {
@@ -395,9 +401,20 @@ test("Windows packaging links the Zan icon + version resource into every Go exec
   assert.ok(pkgWin.includes('`-DVERSION_NUM=${version.split("-")[0]}.0`'));
 });
 
-test("macOS packaging ships HIG zan.icns with all Retina icon chunks, installs app.icns before codesign, and strips CFBundleIconName", () => {
+test("macOS packaging ships layered Zan.icon + Assets.car + HIG zan.icns, installs before codesign, and sets CFBundleIconName", () => {
   assert.equal(MAC_APP_ICON_PATH, path.join(scriptDir, "zan.icns"));
+  assert.equal(MAC_APP_ICON_ASSETS_PATH, path.join(scriptDir, "Assets.car"));
+  assert.equal(MAC_APP_ICON_BUNDLE_PATH, path.join(scriptDir, "Zan.icon"));
   assert.equal(fs.existsSync(MAC_APP_ICON_PATH), true, "scripts/release/zan.icns must exist");
+  assert.equal(fs.existsSync(MAC_APP_ICON_ASSETS_PATH), true, "scripts/release/Assets.car must exist");
+  assert.equal(fs.existsSync(path.join(MAC_APP_ICON_BUNDLE_PATH, "icon.json")), true, "scripts/release/Zan.icon/icon.json must exist");
+
+  const iconManifest = JSON.parse(fs.readFileSync(path.join(MAC_APP_ICON_BUNDLE_PATH, "icon.json"), "utf8"));
+  assert.ok(Array.isArray(iconManifest.groups) && iconManifest.groups.length >= 1 && iconManifest.groups.length <= 4,
+    "Zan.icon must stay within Apple Icon Composer's 4-group limit");
+
+  const assetsBuf = fs.readFileSync(MAC_APP_ICON_ASSETS_PATH);
+  assert.equal(assetsBuf.subarray(0, 8).toString("ascii"), "BOMStore", "Assets.car must have a valid BOMStore header");
 
   // 1. Validate ICNS binary header and required high-resolution PNG chunks.
   const icnsBuf = fs.readFileSync(MAC_APP_ICON_PATH);
@@ -440,6 +457,7 @@ test("macOS packaging ships HIG zan.icns with all Retina icon chunks, installs a
     const resourcesDir = path.join(contentsDir, "Resources");
     fs.mkdirSync(resourcesDir, { recursive: true });
     fs.writeFileSync(path.join(resourcesDir, "app.icns"), Buffer.from("upstream-chromium-icon"));
+    fs.writeFileSync(path.join(resourcesDir, "Assets.car"), Buffer.from("upstream-chromium-car"));
 
     const plistPath = path.join(contentsDir, "Info.plist");
     fs.writeFileSync(
@@ -461,10 +479,13 @@ test("macOS packaging ships HIG zan.icns with all Retina icon chunks, installs a
 
     const res = installMacAppIcon(appPath);
     assert.equal(res.iconDestPath, path.join(resourcesDir, "app.icns"));
+    assert.equal(res.assetsCarDestPath, path.join(resourcesDir, "Assets.car"));
     assert.equal(res.plistPath, plistPath);
 
     const installedIcon = fs.readFileSync(res.iconDestPath);
     assert.equal(installedIcon.equals(icnsBuf), true, "Contents/Resources/app.icns must be byte-identical to zan.icns");
+    const installedAssets = fs.readFileSync(res.assetsCarDestPath);
+    assert.equal(installedAssets.equals(assetsBuf), true, "Contents/Resources/Assets.car must be byte-identical to scripts/release/Assets.car");
 
     const parsedPlist = JSON.parse(
       execFileSync(
@@ -474,17 +495,20 @@ test("macOS packaging ships HIG zan.icns with all Retina icon chunks, installs a
       ),
     );
     assert.equal(parsedPlist.CFBundleIconFile, "app.icns");
-    assert.equal("CFBundleIconName" in parsedPlist, false, "CFBundleIconName must be deleted so Assets.car does not override app.icns");
+    assert.equal(parsedPlist.CFBundleIconName, MAC_APP_ICON_NAME);
     assert.equal(parsedPlist.CFBundleIdentifier, "surf.afk.zan");
 
     if (process.platform === "darwin") {
       execFileSync("/usr/bin/plutil", ["-lint", plistPath], { stdio: "pipe" });
     }
 
-    // Negative control: refuse non-icns file.
+    // Negative controls: refuse non-icns and non-car files.
     const badIcon = path.join(tmp, "bad.icns");
     fs.writeFileSync(badIcon, Buffer.from("not-an-icns"));
     assert.throws(() => installMacAppIcon(appPath, { iconSrcPath: badIcon }), /Invalid macOS \.icns header/);
+    const badCar = path.join(tmp, "bad.car");
+    fs.writeFileSync(badCar, Buffer.from("not-a-car-file"));
+    assert.throws(() => installMacAppIcon(appPath, { assetsCarSrcPath: badCar }), /Invalid macOS Assets\.car header/);
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }

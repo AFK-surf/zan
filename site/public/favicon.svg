@@ -1,1 +1,35 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32"><style>rect{fill:#1c1c1e}path{stroke:#fff}@media (prefers-color-scheme:dark){rect{fill:#f2f2f4}path{stroke:#111214}}</style><rect width="32" height="32" rx="8"/><path d="M10 10.5h12L10 21.5h12" fill="none" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"/></svg>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024">
+  <defs>
+    <clipPath id="sq">
+      <rect width="1024" height="1024" rx="228"/>
+    </clipPath>
+    <linearGradient id="sky" x1="0.46" y1="0" x2="0.54" y2="0.78">
+      <stop offset="0%" stop-color="#010164"/>
+      <stop offset="32%" stop-color="#190484"/>
+      <stop offset="68%" stop-color="#8B1E84"/>
+      <stop offset="92%" stop-color="#F55B4A"/>
+      <stop offset="100%" stop-color="#FC9614"/>
+    </linearGradient>
+    <radialGradient id="eye" cx="38%" cy="36%" r="68%">
+      <stop offset="0%" stop-color="#FFFCE8"/>
+      <stop offset="70%" stop-color="#FCEBB9"/>
+      <stop offset="100%" stop-color="#F1C984"/>
+    </radialGradient>
+    <linearGradient id="hill" x1="50%" y1="0%" x2="50%" y2="100%">
+      <stop offset="0%" stop-color="#FE8406"/>
+      <stop offset="36%" stop-color="#F04C01"/>
+      <stop offset="100%" stop-color="#DA2903"/>
+    </linearGradient>
+  </defs>
+  <g clip-path="url(#sq)">
+    <rect width="1024" height="1024" fill="url(#sky)"/>
+    <path d="M 703,205 Q 708,281 780,288 Q 708,295 703,368 Q 698,295 623,288 Q 698,281 703,205 Z" fill="#FFF3B8"/>
+    <path d="M 206,740 C 200,684 202,638 214,616 C 182,570 166,496 172,448 C 178,412 204,406 238,420 C 276,436 308,454 338,472 C 374,452 414,434 452,418 C 478,364 508,308 534,290 C 556,274 580,294 598,334 C 618,378 628,420 638,450 C 682,482 710,540 708,640 L 206,740 Z" fill="#161018" stroke="#FFA02E" stroke-width="10" stroke-linejoin="round"/>
+    <ellipse cx="403" cy="588" rx="90" ry="84" transform="rotate(-14 403 588)" fill="url(#eye)"/>
+    <ellipse cx="565" cy="521" rx="82" ry="80" transform="rotate(-14 565 521)" fill="url(#eye)"/>
+    <circle cx="436" cy="554" r="38" fill="#140E17"/>
+    <circle cx="587" cy="486" r="37" fill="#140E17"/>
+    <path d="M 0,798 C 330,656 720,572 1024,626 L 1024,1024 L 0,1024 Z" fill="url(#hill)"/>
+    <path d="M 0,798 C 330,656 720,572 1024,626" fill="none" stroke="#FFE266" stroke-width="10" stroke-linecap="round"/>
+  </g>
+</svg>

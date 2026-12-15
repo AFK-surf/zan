@@ -1,198 +1,106 @@
 #!/usr/bin/env swift
-// Deterministic generator for scripts/release/zan.icns (macOS HIG 1024x1024 squircle + Zan Z).
+// Deterministic generator for scripts/release/Assets.car (macOS 26+ Liquid Glass)
+// and scripts/release/zan.icns (macOS HIG 1024x1024 fallback) from scripts/release/Zan.icon.
 // Usage: swift scripts/release/generate-mac-icon.swift [output.icns]
 import AppKit
 import CoreGraphics
 import Foundation
 
-/// Builds an Apple-style continuous-curvature squircle (superellipse) inside `rect`.
-/// Exponent n = 5 closely matches Apple's macOS Big Sur+ continuous rounded-rect icon mask.
-func makeSquirclePath(in rect: CGRect, n: CGFloat = 5.0, steps: Int = 512) -> CGPath {
-  let path = CGMutablePath()
-  let cx = rect.midX
-  let cy = rect.midY
-  let rx = rect.width * 0.5
-  let ry = rect.height * 0.5
-  let exp = 2.0 / n
-
-  for i in 0...steps {
-    let t = (CGFloat(i) / CGFloat(steps)) * 2.0 * .pi
-    let ct = cos(t)
-    let st = sin(t)
-    let x = cx + rx * (ct >= 0 ? 1 : -1) * pow(abs(ct), exp)
-    let y = cy + ry * (st >= 0 ? 1 : -1) * pow(abs(st), exp)
-    if i == 0 {
-      path.move(to: CGPoint(x: x, y: y))
-    } else {
-      path.addLine(to: CGPoint(x: x, y: y))
-    }
+func run(_ executable: String, _ args: [String]) {
+  let proc = Process()
+  proc.executableURL = URL(fileURLWithPath: executable)
+  proc.arguments = args
+  do {
+    try proc.run()
+    proc.waitUntilExit()
+  } catch {
+    fputs("Failed to launch \(executable): \(error)\n", stderr)
+    exit(1)
   }
-  path.closeSubpath()
-  return path
-}
-
-func renderIconPNG(size px: Int, to url: URL) throws {
-  let s = CGFloat(px)
-  let colorSpace = CGColorSpace(name: CGColorSpace.sRGB)!
-  let bitmapInfo = CGImageAlphaInfo.premultipliedLast.rawValue
-  guard
-    let ctx = CGContext(
-      data: nil,
-      width: px,
-      height: px,
-      bitsPerComponent: 8,
-      bytesPerRow: 0,
-      space: colorSpace,
-      bitmapInfo: bitmapInfo
-    )
-  else {
-    fatalError("Failed to create CGContext for \(px)x\(px)")
+  if proc.terminationStatus != 0 {
+    fputs("\(executable) failed with exit code \(proc.terminationStatus)\n", stderr)
+    exit(proc.terminationStatus)
   }
-
-  ctx.setAllowsAntialiasing(true)
-  ctx.setShouldAntialias(true)
-  ctx.interpolationQuality = .high
-  ctx.clear(CGRect(x: 0, y: 0, width: s, height: s))
-
-  // Apple macOS HIG icon grid: 824x824 centered in 1024x1024 (100px margin).
-  // Optical pixel-grid snap at 16px and 32px keeps small Dock/Finder icons crisp.
-  let boxSize: CGFloat
-  if px == 16 {
-    boxSize = 14.0
-  } else if px == 32 {
-    boxSize = 26.0
-  } else {
-    boxSize = s * (824.0 / 1024.0)
-  }
-  let margin = (s - boxSize) * 0.5
-  let boxRect = CGRect(x: margin, y: margin, width: boxSize, height: boxSize)
-  let squircle = makeSquirclePath(in: boxRect)
-
-  // 1. Subtle HIG drop shadow (disabled at 16px to avoid muddy 1px fringe).
-  ctx.saveGState()
-  if px >= 32 {
-    let blur = max(1.0, s * (24.0 / 1024.0))
-    let yOff = -max(0.5, s * (12.0 / 1024.0))
-    let shadowColor = CGColor(colorSpace: colorSpace, components: [0, 0, 0, 0.28])!
-    ctx.setShadow(offset: CGSize(width: 0, height: yOff), blur: blur, color: shadowColor)
-  }
-  ctx.addPath(squircle)
-  ctx.setFillColor(CGColor(colorSpace: colorSpace, components: [0x1c / 255.0, 0x1c / 255.0, 0x1e / 255.0, 1.0])!)
-  ctx.fillPath()
-  ctx.restoreGState()
-
-  // 2. Clipped surface gradient centered on brand #1c1c1e.
-  ctx.saveGState()
-  ctx.addPath(squircle)
-  ctx.clip()
-
-  let topColor = CGColor(colorSpace: colorSpace, components: [0x26 / 255.0, 0x26 / 255.0, 0x29 / 255.0, 1.0])!
-  let midColor = CGColor(colorSpace: colorSpace, components: [0x1c / 255.0, 0x1c / 255.0, 0x1e / 255.0, 1.0])!
-  let botColor = CGColor(colorSpace: colorSpace, components: [0x14 / 255.0, 0x14 / 255.0, 0x16 / 255.0, 1.0])!
-  let bgGrad = CGGradient(
-    colorsSpace: colorSpace,
-    colors: [topColor, midColor, botColor] as CFArray,
-    locations: [0.0, 0.48, 1.0]
-  )!
-  ctx.drawLinearGradient(
-    bgGrad,
-    start: CGPoint(x: s * 0.5, y: boxRect.maxY),
-    end: CGPoint(x: s * 0.5, y: boxRect.minY),
-    options: []
-  )
-
-  // 3. Restrained top-weighted inner rim highlight so dark Dock backgrounds never swallow the icon.
-  if px >= 32 {
-    let rimWidth = max(1.0, s * (3.0 / 1024.0))
-    let rimRect = boxRect.insetBy(dx: rimWidth * 0.5, dy: rimWidth * 0.5)
-    let rimPath = makeSquirclePath(in: rimRect)
-    ctx.saveGState()
-    ctx.addPath(rimPath)
-    ctx.setLineWidth(rimWidth)
-    ctx.replacePathWithStrokedPath()
-    ctx.clip()
-    let rimTop = CGColor(colorSpace: colorSpace, components: [1, 1, 1, 0.18])!
-    let rimMid = CGColor(colorSpace: colorSpace, components: [1, 1, 1, 0.06])!
-    let rimBot = CGColor(colorSpace: colorSpace, components: [1, 1, 1, 0.03])!
-    let rimGrad = CGGradient(
-      colorsSpace: colorSpace,
-      colors: [rimTop, rimMid, rimBot] as CFArray,
-      locations: [0.0, 0.35, 1.0]
-    )!
-    ctx.drawLinearGradient(
-      rimGrad,
-      start: CGPoint(x: s * 0.5, y: boxRect.maxY),
-      end: CGPoint(x: s * 0.5, y: boxRect.minY),
-      options: []
-    )
-    ctx.restoreGState()
-  }
-
-  // 4. White geometric Z matching site/public/favicon.svg (viewBox 32x32: M10 10.5 H22 L10 21.5 H22, sw=2.6).
-  // CoreGraphics origin is bottom-left, so SVG y=10.5 maps to maxY - 10.5*u, y=21.5 maps to maxY - 21.5*u.
-  let u = boxSize / 32.0
-  let xLeft = boxRect.minX + 10.0 * u
-  let xRight = boxRect.minX + 22.0 * u
-  let yTop = boxRect.maxY - 10.5 * u
-  let yBot = boxRect.maxY - 21.5 * u
-
-  let strokeWidth: CGFloat
-  if px == 16 {
-    strokeWidth = 1.45
-  } else if px == 32 {
-    strokeWidth = 2.45
-  } else {
-    strokeWidth = 2.6 * u
-  }
-
-  let zPath = CGMutablePath()
-  zPath.move(to: CGPoint(x: xLeft, y: yTop))
-  zPath.addLine(to: CGPoint(x: xRight, y: yTop))
-  zPath.addLine(to: CGPoint(x: xLeft, y: yBot))
-  zPath.addLine(to: CGPoint(x: xRight, y: yBot))
-
-  ctx.saveGState()
-  if px >= 64 {
-    let zShadow = CGColor(colorSpace: colorSpace, components: [0, 0, 0, 0.25])!
-    ctx.setShadow(
-      offset: CGSize(width: 0, height: -max(0.5, s * (3.0 / 1024.0))),
-      blur: max(1.0, s * (6.0 / 1024.0)),
-      color: zShadow
-    )
-  }
-  ctx.addPath(zPath)
-  ctx.setStrokeColor(CGColor(colorSpace: colorSpace, components: [1, 1, 1, 1])!)
-  ctx.setLineWidth(strokeWidth)
-  ctx.setLineCap(.round)
-  ctx.setLineJoin(.round)
-  ctx.strokePath()
-  ctx.restoreGState()
-
-  ctx.restoreGState() // end squircle clip
-
-  guard let cgImage = ctx.makeImage() else {
-    fatalError("Failed to create CGImage for \(px)x\(px)")
-  }
-  let rep = NSBitmapImageRep(cgImage: cgImage)
-  rep.size = NSSize(width: px, height: px)
-  guard let pngData = rep.representation(using: .png, properties: [:]) else {
-    fatalError("Failed to encode PNG for \(px)x\(px)")
-  }
-  try pngData.write(to: url)
 }
 
 let scriptUrl = URL(fileURLWithPath: CommandLine.arguments[0]).standardizedFileURL
-let outPath = CommandLine.arguments.count > 1
+let releaseDir = scriptUrl.deletingLastPathComponent()
+let iconBundleUrl = releaseDir.appendingPathComponent("Zan.icon")
+let outIcnsPath = CommandLine.arguments.count > 1
   ? CommandLine.arguments[1]
-  : scriptUrl.deletingLastPathComponent().appendingPathComponent("zan.icns").path
+  : releaseDir.appendingPathComponent("zan.icns").path
+let outAssetsCarPath = releaseDir.appendingPathComponent("Assets.car").path
 
 let fm = FileManager.default
-let tmpDir = fm.temporaryDirectory.appendingPathComponent("zan-icns-\(ProcessInfo.processInfo.processIdentifier)")
+guard fm.fileExists(atPath: iconBundleUrl.appendingPathComponent("icon.json").path) else {
+  fputs("Missing Icon Composer bundle at \(iconBundleUrl.path)\n", stderr)
+  exit(1)
+}
+
+let devDirProc = Process()
+devDirProc.executableURL = URL(fileURLWithPath: "/usr/bin/xcode-select")
+devDirProc.arguments = ["-p"]
+let pipe = Pipe()
+devDirProc.standardOutput = pipe
+try devDirProc.run()
+devDirProc.waitUntilExit()
+let devDir = String(data: pipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8)!
+  .trimmingCharacters(in: .whitespacesAndNewlines)
+let ictoolPath = URL(fileURLWithPath: devDir)
+  .deletingLastPathComponent()
+  .appendingPathComponent("Applications/Icon Composer.app/Contents/Executables/ictool").path
+guard fm.isExecutableFile(atPath: ictoolPath) else {
+  fputs("Icon Composer ictool not found at \(ictoolPath) (requires Xcode 26+)\n", stderr)
+  exit(1)
+}
+
+let tmpDir = fm.temporaryDirectory.appendingPathComponent("zan-icon-build-\(ProcessInfo.processInfo.processIdentifier)")
 let iconsetDir = tmpDir.appendingPathComponent("zan.iconset")
+let actoolDir = tmpDir.appendingPathComponent("actool")
 try? fm.removeItem(at: tmpDir)
 try fm.createDirectory(at: iconsetDir, withIntermediateDirectories: true)
+try fm.createDirectory(at: actoolDir, withIntermediateDirectories: true)
 defer { try? fm.removeItem(at: tmpDir) }
 
+// 1. Export Default 1024x1024 rendition via ictool.
+let defaultPng = tmpDir.appendingPathComponent("Default.png")
+run(ictoolPath, [
+  iconBundleUrl.path,
+  "--export-image",
+  "--output-file", defaultPng.path,
+  "--platform", "macOS",
+  "--rendition", "Default",
+  "--width", "512",
+  "--height", "512",
+  "--scale", "2",
+])
+
+// 2. Compile Assets.car via actool for macOS 26+ Liquid Glass modes.
+run("/usr/bin/xcrun", [
+  "actool", iconBundleUrl.path,
+  "--compile", actoolDir.path,
+  "--output-format", "human-readable-text",
+  "--notices", "--warnings", "--errors",
+  "--output-partial-info-plist", actoolDir.appendingPathComponent("partial.plist").path,
+  "--app-icon", "Zan",
+  "--include-all-app-icons",
+  "--enable-on-demand-resources", "NO",
+  "--development-region", "en",
+  "--target-device", "mac",
+  "--minimum-deployment-target", "26.0",
+  "--platform", "macosx",
+])
+let builtCar = actoolDir.appendingPathComponent("Assets.car")
+if fm.fileExists(atPath: outAssetsCarPath) {
+  try fm.removeItem(atPath: outAssetsCarPath)
+}
+try fm.copyItem(at: builtCar, to: URL(fileURLWithPath: outAssetsCarPath))
+
+// 3. Build HIG zan.icns (824x824 centered in 1024x1024 with subtle HIG drop shadow) for macOS <= 15 fallback.
+guard let srcImg = NSImage(contentsOf: defaultPng),
+      let cgSrc = srcImg.cgImage(forProposedRect: nil, context: nil, hints: nil) else {
+  fatalError("Failed to load rendered Default.png")
+}
 let slots: [(String, Int)] = [
   ("icon_16x16.png", 16),
   ("icon_16x16@2x.png", 32),
@@ -205,18 +113,40 @@ let slots: [(String, Int)] = [
   ("icon_512x512.png", 512),
   ("icon_512x512@2x.png", 1024),
 ]
-
+let cs = CGColorSpace(name: CGColorSpace.sRGB)!
 for (name, px) in slots {
-  try renderIconPNG(size: px, to: iconsetDir.appendingPathComponent(name))
+  let s = CGFloat(px)
+  guard let ctx = CGContext(
+    data: nil, width: px, height: px,
+    bitsPerComponent: 8, bytesPerRow: 0,
+    space: cs, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+  ) else { fatalError("Failed to create CGContext") }
+  ctx.setAllowsAntialiasing(true)
+  ctx.setShouldAntialias(true)
+  ctx.interpolationQuality = .high
+  ctx.clear(CGRect(x: 0, y: 0, width: s, height: s))
+
+  let box: CGFloat = (px == 16) ? 14.0 : (px == 32 ? 26.0 : s * (824.0 / 1024.0))
+  let margin = (s - box) * 0.5
+  let rect = CGRect(x: margin, y: margin, width: box, height: box)
+
+  ctx.saveGState()
+  if px >= 32 {
+    let blur = max(1.0, s * (24.0 / 1024.0))
+    let yOff = -max(0.5, s * (12.0 / 1024.0))
+    ctx.setShadow(
+      offset: CGSize(width: 0, height: yOff),
+      blur: blur,
+      color: CGColor(colorSpace: cs, components: [0, 0, 0, 0.28])!
+    )
+  }
+  ctx.draw(cgSrc, in: rect)
+  ctx.restoreGState()
+
+  let rep = NSBitmapImageRep(cgImage: ctx.makeImage()!)
+  rep.size = NSSize(width: px, height: px)
+  try rep.representation(using: .png, properties: [:])!.write(to: iconsetDir.appendingPathComponent(name))
 }
 
-let proc = Process()
-proc.executableURL = URL(fileURLWithPath: "/usr/bin/iconutil")
-proc.arguments = ["-c", "icns", "-o", outPath, iconsetDir.path]
-try proc.run()
-proc.waitUntilExit()
-if proc.terminationStatus != 0 {
-  fputs("iconutil failed with exit code \(proc.terminationStatus)\n", stderr)
-  exit(proc.terminationStatus)
-}
-print("Generated \(outPath)")
+run("/usr/bin/iconutil", ["-c", "icns", "-o", outIcnsPath, iconsetDir.path])
+print("Generated \(outAssetsCarPath) and \(outIcnsPath)")
