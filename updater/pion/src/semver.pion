@@ -1,0 +1,132 @@
+///| Semantic versioning and installer version validation, parity-matched to
+///| Go `updater/internal/manifest` (`ParseSemver` / `CompareSemver`) and
+///| `updater/internal/installer` (`ValidateVersion`).
+
+pub struct Semver {
+  pub major : Int64
+  pub minor : Int64
+  pub patch : Int64
+  pub prerelease : String
+}
+
+/// Trims all 25 Unicode `unicode.IsSpace` codepoints matching Go `strings.TrimSpace`.
+pub fn trim_go_space(s : String) -> String {
+  s.trim(" \t\n\r\u{000b}\u{000c}\u{0085}\u{00a0}\u{1680}\u{2000}\u{2001}\u{2002}\u{2003}\u{2004}\u{2005}\u{2006}\u{2007}\u{2008}\u{2009}\u{200a}\u{2028}\u{2029}\u{202f}\u{205f}\u{3000}")
+}
+
+pub fn eq_ignore_ascii_case(a : String, b : String) -> Bool {
+  if a.length() != b.length() { return false }
+  let mut i = 0
+  while i < a.length() {
+    let ca = a.code_unit_at(i); let cb = b.code_unit_at(i)
+    if (if ca >= 65 && ca <= 90 { ca + 32 } else { ca }) != (if cb >= 65 && cb <= 90 { cb + 32 } else { cb }) { return false }
+    i = i + 1
+  }
+  true
+}
+
+/// Parses a base-10 signed 64-bit integer matching Go `strconv.Atoi` on 64-bit.
+pub fn parse_go_atoi(s : String) -> Option[Int64] {
+  let n = s.length()
+  if n == 0 { return None }
+  let first = s.code_unit_at(0)
+  let neg = first == 45
+  let mut i = if neg || first == 43 { 1 } else { 0 }
+  if i >= n { return None }
+  let limit : UInt64 = if neg { 9223372036854775808UL } else { 9223372036854775807UL }
+  let mut acc : UInt64 = 0UL
+  while i < n {
+    let c = s.code_unit_at(i)
+    if c < 48 || c > 57 { return None }
+    let d = (c - 48).to_int64().reinterpret_as_uint64()
+    if acc > (limit - d) / 10UL { return None }
+    acc = acc * 10UL + d; i = i + 1
+  }
+  Some(if neg { if acc == 9223372036854775808UL { -9223372036854775807L - 1L } else { 0L - acc.reinterpret_as_int64() } } else { acc.reinterpret_as_int64() })
+}
+
+pub fn parse_semver(raw : String) -> Result[Semver, String] {
+  let t = trim_go_space(raw)
+  let mut s = if t.length() > 0 && t.code_unit_at(0) == 118 { t.slice(1, t.length()) } else { t }
+  if s.length() == 0 { return Err("empty semver") }
+  let plus = s.index_of("+")
+  if plus >= 0 { s = s.slice(0, plus) }
+  let mut pre = ""
+  let dash = s.index_of("-")
+  if dash >= 0 {
+    pre = s.slice(dash + 1, s.length()); s = s.slice(0, dash)
+    if pre.length() == 0 { return Err("empty prerelease") }
+  }
+  let parts = s.split(".")
+  if parts.length() != 3 { return Err("invalid semver") }
+  let maj = match parse_go_atoi(parts[0]) { Some(v) if v >= 0L => v, _ => return Err("invalid major") }
+  let min = match parse_go_atoi(parts[1]) { Some(v) if v >= 0L => v, _ => return Err("invalid minor") }
+  let pat = match parse_go_atoi(parts[2]) { Some(v) if v >= 0L => v, _ => return Err("invalid patch") }
+  Ok(Semver::{ major: maj, minor: min, patch: pat, prerelease: pre })
+}
+
+fn cmp_i64(a : Int64, b : Int64) -> Int { if a < b { -1 } else if a > b { 1 } else { 0 } }
+
+pub fn cmp_str_bytes(a : String, b : String) -> Int {
+  let lim = if a.length() < b.length() { a.length() } else { b.length() }
+  let mut i = 0
+  while i < lim {
+    let ca = a.code_unit_at(i); let cb = b.code_unit_at(i)
+    if ca != cb { return if ca < cb { -1 } else { 1 } }
+    i = i + 1
+  }
+  cmp_i64(a.length().to_int64(), b.length().to_int64())
+}
+
+pub fn compare_semver(a : String, b : String) -> Result[Int, String] {
+  let sa = parse_semver(a)?; let sb = parse_semver(b)?
+  if sa.major != sb.major { return Ok(cmp_i64(sa.major, sb.major)) }
+  if sa.minor != sb.minor { return Ok(cmp_i64(sa.minor, sb.minor)) }
+  if sa.patch != sb.patch { return Ok(cmp_i64(sa.patch, sb.patch)) }
+  if sa.prerelease == sb.prerelease { return Ok(0) }
+  if sa.prerelease.length() == 0 { return Ok(1) }
+  if sb.prerelease.length() == 0 { return Ok(-1) }
+  let ap = sa.prerelease.split("."); let bp = sb.prerelease.split(".")
+  let lim = if ap.length() < bp.length() { ap.length() } else { bp.length() }
+  let mut i = 0
+  while i < lim {
+    if ap[i] != bp[i] {
+      return Ok(match (parse_go_atoi(ap[i]), parse_go_atoi(bp[i])) {
+        (Some(ai), Some(bi)) => cmp_i64(ai, bi)
+        (Some(_), None) => -1
+        (None, Some(_)) => 1
+        (None, None) => cmp_str_bytes(ap[i], bp[i])
+      })
+    }
+    i = i + 1
+  }
+  Ok(cmp_i64(ap.length().to_int64(), bp.length().to_int64()))
+}
+
+pub fn validate_installer_version(version : String) -> Result[Unit, String] {
+  let n = version.length()
+  if n == 0 || n > 32 || version.contains("..") { return Err("invalid version") }
+  let last = version.code_unit_at(n - 1)
+  if last == 46 || last == 32 { return Err("invalid version: trailing dot or space") }
+  let mut i = 0
+  while i < n {
+    let c = version.code_unit_at(i)
+    let alnum = (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122)
+    if (i == 0 && !alnum) || (!alnum && c != 46 && c != 45 && c != 95) { return Err("invalid version: illegal byte") }
+    i = i + 1
+  }
+  let dot = version.index_of(".")
+  let base = if dot >= 0 { version.slice(0, dot) } else { version }
+  let sb = StringBuilder()
+  let mut j = 0
+  while j < base.length() {
+    let c = base.code_unit_at(j)
+    sb.write_byte((if c >= 97 && c <= 122 { c - 32 } else { c }).to_byte()); j = j + 1
+  }
+  let u = sb.to_string()
+  if u == "CON" || u == "PRN" || u == "AUX" || u == "NUL" ||
+  (u.length() == 4 && (u.slice(0, 3) == "COM" || u.slice(0, 3) == "LPT") && u.code_unit_at(3) >= 49 && u.code_unit_at(3) <= 57) {
+    return Err("invalid version: reserved Windows name")
+  }
+  Ok(())
+}

@@ -1,0 +1,127 @@
+///| Unit tests for `resolve.pion` (POSIX vs Windows explicit path semantics
+///| plus Go `updater/cmd/zan-launcher/resolve_test.go` parity scenarios).
+
+import "fs"
+
+fn write_fake(w : World, path : String, content : String) -> Unit {
+  let dir = path_dir(path)
+  let _ = fs::create_dir_all(w, dir)
+  match fs::write_file(w, path, content.to_bytes()) {
+    Ok(_) => ()
+    Err(e) => panic("write_fake failed: " + e.message)
+  }
+}
+
+fn mk_tmp(w : World, tag : String) -> String {
+  match fs::create_temp_dir(w, fs::temp_dir(w), "zan-resolve-" + tag + "-*") {
+    Ok(d) => d
+    Err(e) => panic("mk_tmp failed: " + e.message)
+  }
+}
+
+test "POSIX path semantics treat backslash literally and match Go filepathlite" {
+  debug_assert(path_join_for(".", "app-0.3.4", false) == "app-0.3.4", "POSIX dot join")
+  debug_assert(path_join_for("./", "chrome.exe", false) == "chrome.exe", "POSIX dot-slash join")
+  debug_assert(clean_path_for("\\\\server\\share", false) == "\\\\server\\share", "POSIX backslash is literal")
+  debug_assert(path_dir_for("\\\\server\\share", false) == ".", "POSIX backslash dir is .")
+  debug_assert(path_base_for("\\\\server\\share", false) == "\\\\server\\share", "POSIX backslash base is full name")
+  debug_assert(path_join_for("/tmp", "\\\\server\\share", false) == "/tmp/\\\\server\\share", "POSIX join keeps literal backslash")
+  debug_assert(clean_path_for("/a/b/../c", false) == "/a/c", "POSIX parent collapse")
+  debug_assert(path_dir_for("/a", false) == "/", "POSIX root dir")
+  debug_assert(path_dir_for("x/", false) == "x", "POSIX Dir(x/) == x")
+  debug_assert(path_dir_for("a/b/..", false) == "a/b", "POSIX Dir(a/b/..) == a/b")
+  debug_assert(path_base_for("x/", false) == "x", "POSIX Base(x/) == x")
+}
+
+test "Windows path semantics match Go filepathlite for UNC and drive-relative C:foo" {
+  debug_assert(clean_path_for("\\\\server\\share", true) == "\\\\server\\share", "bare UNC stays bare")
+  debug_assert(clean_path_for("\\\\server\\share\\", true) == "\\\\server\\share\\", "UNC trailing backslash kept")
+  debug_assert(clean_path_for("//server/share", true) == "\\\\server\\share", "bare forward-slash UNC")
+  debug_assert(clean_path_for("//server/share/", true) == "\\\\server\\share\\", "forward-slash UNC trailing slash kept")
+  debug_assert(clean_path_for("//server/share/Zan/Application/", true) == "\\\\server\\share\\Zan\\Application", "UNC child cleaned")
+  debug_assert(clean_path_for("\\\\server\\share\\a\\..\\..", true) == "\\\\server\\share\\", "UNC parent stops at share root with trailing backslash")
+  debug_assert(path_join_for("\\\\server\\share\\Zan", "Application", true) == "\\\\server\\share\\Zan\\Application", "UNC join")
+  debug_assert(path_join_for("\\\\server\\share\\", "Application", true) == "\\\\server\\share\\Application", "UNC root join")
+  debug_assert(path_dir_for("\\\\server\\share\\Application", true) == "\\\\server\\share\\", "UNC child dir keeps trailing backslash")
+  debug_assert(path_dir_for("\\\\server\\share", true) == "\\\\server\\share", "bare UNC dir stays bare")
+  debug_assert(path_base_for("\\\\server\\share\\Application", true) == "Application", "UNC base")
+  debug_assert(path_base_for("\\\\server\\share", true) == "\\", "bare UNC base is backslash")
+  debug_assert(path_base_for("\\\\server\\share\\", true) == "\\", "trailing UNC base is backslash")
+
+  // Drive-relative paths (`C:foo`) must NOT be turned into rooted `C:\foo`.
+  debug_assert(clean_path_for("C:foo", true) == "C:foo", "drive-relative preserved")
+  debug_assert(clean_path_for("C:", true) == "C:.", "bare drive cleans to C:.")
+  debug_assert(clean_path_for("C:foo\\..\\bar", true) == "C:bar", "drive-relative dotdot")
+  debug_assert(clean_path_for("C:..\\foo", true) == "C:..\\foo", "drive-relative keeps leading ..")
+  debug_assert(path_join_for("C:", "foo", true) == "C:foo", "Join(C:, foo) stays drive-relative")
+  debug_assert(path_join_for("C:", "\\foo", true) == "C:\\foo", "Join(C:, \\foo) becomes rooted")
+  debug_assert(path_join_for("C:foo", "bar", true) == "C:foo\\bar", "Join(C:foo, bar)")
+  debug_assert(path_dir_for("C:foo", true) == "C:.", "Dir(C:foo) is C:.")
+  debug_assert(path_dir_for("C:\\foo", true) == "C:\\", "Dir(C:\\foo) is C:\\")
+  debug_assert(path_base_for("C:foo", true) == "foo", "Base(C:foo)")
+  debug_assert(path_base_for("C:", true) == "\\", "Base(C:) is backslash per Go filepathlite")
+  debug_assert(path_base_for("C:\\", true) == "\\", "Base(C:\\) is backslash")
+}
+
+test "resolve machine Application layout and never fallback on corruption" (w : World) {
+  let root = mk_tmp(w, "machine")
+  write_fake(w, path_join(path_join(root, "Application"), "chrome.exe"), "engine-0.4.6")
+  write_fake(w, path_join(path_join(root, "Application"), "zan-version.json"), "\u{FEFF}{\"version\":\"0.4.6\"}")
+  write_fake(w, path_join(path_join(root, "app-9.9.9"), "chrome.exe"), "decoy")
+
+  let r = must_ok(resolve_active_app_dir(w, root, false))
+  debug_assert(r.is_machine && r.active == "Application" && r.dir == path_join(root, "Application"), "machine root")
+  let r2 = must_ok(resolve_active_app_dir(w, path_join(root, "Application"), false))
+  debug_assert(r2.is_machine && r2.active == "Application" && r2.dir == path_join(root, "Application"), "from Application subdir")
+
+  write_fake(w, path_join(path_join(root, "Application"), "zan-version.json"), "{corrupt")
+  write_fake(w, path_join(path_join(root, "Application.old"), "chrome.exe"), "old")
+  debug_assert(resolve_active_app_dir(w, root, false) is Err(_), "corrupt version fails")
+  debug_assert(resolve_active_app_dir(w, path_join(root, "Application.old"), false) is Err(_), "Application.old rejected")
+  let _ = fs::remove_all(w, root)
+}
+
+test "resolve interrupted swap refuses stale current.json and temp dirs" (w : World) {
+  let root = mk_tmp(w, "interrupted")
+  write_fake(w, path_join(root, ".zan-installed"), "zan=0.4.6\r\nlayout=machine-application-v1\r\n")
+  write_fake(w, path_join(path_join(root, "Application.old"), "chrome.exe"), "old")
+  write_fake(w, path_join(path_join(root, "Application.staging"), "chrome.exe"), "new")
+  write_fake(w, path_join(path_join(root, "app-0.4.5"), "chrome.exe"), "legacy")
+  write_fake(w, path_join(root, "current.json"), "{\"version\":\"0.4.5\",\"appDir\":\"app-0.4.5\"}")
+  debug_assert(resolve_active_app_dir(w, root, false) is Err(_), "interrupted swap fails")
+  debug_assert(resolve_active_app_dir(w, path_join(root, "Application.staging"), false) is Err(_), "staging rejected")
+  let _ = fs::remove_all(w, root)
+}
+
+test "resolve legacy SFX strict vs fallback and portable flat layout" (w : World) {
+  let root = mk_tmp(w, "sfx")
+  write_fake(w, path_join(path_join(root, "app-0.3.3"), "chrome.exe"), "old")
+  let _ = fs::create_dir_all(w, path_join(root, "app-0.3.4"))
+  write_fake(w, path_join(root, "current.json"), "{\"version\":\"0.3.4\",\"appDir\":\"app-0.3.4\"}")
+  debug_assert(resolve_active_app_dir(w, root, true) is Err(_), "strict rejects missing chrome.exe")
+  let fb = must_ok(resolve_active_app_dir(w, root, false))
+  debug_assert(!fb.is_machine && fb.active == "app-0.3.3", "fallback picks app-0.3.3")
+
+  write_fake(w, path_join(root, "current.json"), "{\"version\":\"0.3.4\",\"appDir\":\"../app-0.3.3\"}")
+  debug_assert(resolve_active_app_dir(w, root, true) is Err(_), "strict rejects traversal")
+  write_fake(w, path_join(root, "current.json"), "{\"version\":\"0.3.4\",\"appDir\":\"app-0.3.3\"}")
+  debug_assert(resolve_active_app_dir(w, root, true) is Err(_), "strict rejects mismatch")
+  let _ = fs::remove_all(w, root)
+
+  let port = mk_tmp(w, "portable")
+  write_fake(w, path_join(port, "chrome.exe"), "portable")
+  let pr = must_ok(resolve_active_app_dir(w, port, false))
+  debug_assert(!pr.is_machine && pr.active == "" && pr.dir == port, "portable flat")
+  let _ = fs::remove_all(w, port)
+}
+
+test "resolve_updater_exe never climbs to parent dir" (w : World) {
+  let root = mk_tmp(w, "upd")
+  let app = path_join(root, "Application")
+  write_fake(w, path_join(root, "zan-updater.exe"), "root-upd")
+  write_fake(w, path_join(app, "zan-updater.exe"), "app-upd")
+  debug_assert(resolve_updater_exe(w, root, app, true) == path_join(root, "zan-updater.exe"), "root picks sibling")
+  let _ = fs::remove_file(w, path_join(app, "zan-updater.exe"))
+  debug_assert(resolve_updater_exe(w, app, app, true) == path_join(app, "zan-updater.exe"), "portable Application never climbs")
+  let _ = fs::remove_all(w, root)
+}

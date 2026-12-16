@@ -1,0 +1,224 @@
+///| Launcher app directory and updater executable resolution, parity-matched to
+///| Go `updater/cmd/zan-launcher/resolve.go` and
+///| `updater/internal/platform/machine_layout.go`.
+
+import "fs"
+
+pub let MACHINE_APP_DIR_NAME : String = "Application"
+pub let MACHINE_LAYOUT_MARKER_LINE : String = "layout=machine-application-v1"
+
+pub struct ResolvedAppDir {
+  pub dir : String
+  pub active : String
+  pub is_machine : Bool
+}
+
+fn is_ascii_alpha(c : Int) -> Bool { (c >= 65 && c <= 90) || (c >= 97 && c <= 122) }
+fn is_sep(c : Int, is_win : Bool) -> Bool { c == 47 || (is_win && c == 92) }
+
+/// Returns Windows volume prefix length (`C:`, `\\server\share`, `//server/share`);
+/// always 0 when `is_win == false` (POSIX treats `\` as an ordinary filename char).
+fn win_volume_len(p : String, is_win : Bool) -> Int {
+  if !is_win || p.length() < 2 { return 0 }
+  if is_ascii_alpha(p.code_unit_at(0)) && p.code_unit_at(1) == 58 { return 2 }
+  let n = p.length()
+  if n >= 5 && is_sep(p.code_unit_at(0), true) && is_sep(p.code_unit_at(1), true) && !is_sep(p.code_unit_at(2), true) {
+    let mut i = 2
+    while i < n && !is_sep(p.code_unit_at(i), true) { i = i + 1 }
+    if i >= n { return 0 }
+    let sep = i
+    i = i + 1
+    while i < n && !is_sep(p.code_unit_at(i), true) { i = i + 1 }
+    if i > sep + 1 { return i }
+  }
+  0
+}
+
+/// Lexical path clean matching Go `internal/filepathlite.Clean` for explicit `is_win` semantics.
+pub fn clean_path_for(p : String, is_win : Bool) -> String {
+  let vol_len = win_volume_len(p, is_win)
+  let sep_str = if is_win { "\\" } else { "/" }
+  let vol = if vol_len > 0 { if is_win { p.slice(0, vol_len).replace("/", "\\") } else { p.slice(0, vol_len) } } else { "" }
+  let rest = p.slice(vol_len, p.length())
+  if rest.length() == 0 {
+    if vol_len > 1 && is_sep(p.code_unit_at(0), is_win) && is_sep(p.code_unit_at(1), is_win) { return vol }
+    return vol + "."
+  }
+  let rooted = is_sep(rest.code_unit_at(0), is_win)
+  let parts : Array[String] = []
+  let mut i = 0
+  while i < rest.length() {
+    while i < rest.length() && is_sep(rest.code_unit_at(i), is_win) { i = i + 1 }
+    let start = i
+    while i < rest.length() && !is_sep(rest.code_unit_at(i), is_win) { i = i + 1 }
+    if i == start { break }
+    let seg = rest.slice(start, i)
+    if seg == "." { continue }
+    else if seg == ".." {
+      if parts.length() > 0 && parts[parts.length() - 1] != ".." { let _ = parts.pop() }
+      else if !rooted { parts.push("..") }
+    } else { parts.push(seg) }
+  }
+  if parts.length() == 0 { return vol + (if rooted { sep_str } else { "." }) }
+  vol + (if rooted { sep_str } else { "" }) + parts.join(sep_str)
+}
+
+/// Joins two path components matching Go `filepath.Join` for explicit `is_win` semantics:
+/// preserves drive-relative `C:foo`, UNC `\\server\share` / `//server/share`, and never prepends `./`.
+pub fn path_join_for(a : String, b : String, is_win : Bool) -> String {
+  if a.length() == 0 { return if b.length() == 0 { "" } else { clean_path_for(b, is_win) } }
+  if b.length() == 0 { return clean_path_for(a, is_win) }
+  if !is_win { return clean_path_for(a + "/" + b, false) }
+  let last = a.code_unit_at(a.length() - 1)
+  if last == 58 { return clean_path_for(a + b, true) }
+  if is_sep(last, true) {
+    let mut k = 0
+    while k < b.length() && is_sep(b.code_unit_at(k), true) { k = k + 1 }
+    return clean_path_for(a + b.slice(k, b.length()), true)
+  }
+  clean_path_for(a + "\\" + b, true)
+}
+
+/// Returns the last element of path matching Go `internal/filepathlite.Base`.
+pub fn path_base_for(p : String, is_win : Bool) -> String {
+  if p.length() == 0 { return "." }
+  let mut end = p.length()
+  while end > 0 && is_sep(p.code_unit_at(end - 1), is_win) { end = end - 1 }
+  let trimmed = p.slice(0, end)
+  let vol_len = win_volume_len(trimmed, is_win)
+  let rest = trimmed.slice(vol_len, trimmed.length())
+  let mut i = rest.length() - 1
+  while i >= 0 && !is_sep(rest.code_unit_at(i), is_win) { i = i - 1 }
+  let base = if i >= 0 { rest.slice(i + 1, rest.length()) } else { rest }
+  if base.length() == 0 { if is_win { "\\" } else { "/" } } else { base }
+}
+
+/// Returns all but the last element of path matching Go `internal/filepathlite.Dir`.
+pub fn path_dir_for(p : String, is_win : Bool) -> String {
+  let vol_len = win_volume_len(p, is_win)
+  let vol = if vol_len > 0 { if is_win { p.slice(0, vol_len).replace("/", "\\") } else { p.slice(0, vol_len) } } else { "" }
+  let mut i = p.length() - 1
+  while i >= vol_len && !is_sep(p.code_unit_at(i), is_win) { i = i - 1 }
+  let dir = clean_path_for(p.slice(vol_len, i + 1), is_win)
+  if dir == "." && vol_len > 2 { return vol }
+  vol + dir
+}
+
+pub fn clean_path(p : String) -> String { clean_path_for(p, fs::is_windows()) }
+pub fn path_join(a : String, b : String) -> String { path_join_for(a, b, fs::is_windows()) }
+pub fn path_base(p : String) -> String { path_base_for(p, fs::is_windows()) }
+pub fn path_dir(p : String) -> String { path_dir_for(p, fs::is_windows()) }
+
+pub fn is_safe_child_app_dir(name : String) -> Bool {
+  if name.length() == 0 || name == "." || name == ".." { return false }
+  let mut i = 0
+  while i < name.length() {
+    let c = name.code_unit_at(i)
+    if c == 47 || c == 92 || c == 58 { return false }
+    i = i + 1
+  }
+  path_base_for(name, false) == name && path_base_for(name, true) == name
+}
+
+pub fn is_temp_machine_app_dir(dir : String) -> Bool {
+  if dir.length() == 0 { return false }
+  let base = path_base(clean_path(dir))
+  eq_ignore_ascii_case(base, "Application.old") || eq_ignore_ascii_case(base, "Application.staging")
+}
+
+fn is_non_dir_file(w : World, path : String) -> Bool {
+  match fs::stat(w, path) { Ok(m) => !(m.kind is fs::FileKind::Dir), Err(_) => false }
+}
+
+fn has_machine_marker(w : World, path : String) -> Bool {
+  match fs::read_to_string(w, path) {
+    Ok(txt) => {
+      for line in txt.split("\n") { if trim_go_space(line) == MACHINE_LAYOUT_MARKER_LINE { return true } }
+      false
+    }
+    Err(_) => false
+  }
+}
+
+pub fn machine_app_layout_root(w : World, dir : String) -> Option[String] {
+  if dir.length() == 0 { return None }
+  let clean = clean_path(dir)
+  let root = if eq_ignore_ascii_case(path_base(clean), MACHINE_APP_DIR_NAME) || is_temp_machine_app_dir(clean) {
+    path_dir(clean)
+  } else { clean }
+  if has_machine_marker(w, path_join(root, ".zan-installed")) || has_machine_marker(w, path_join(root, ".zan-staging")) ||
+  is_non_dir_file(w, path_join(path_join(root, MACHINE_APP_DIR_NAME), "zan-version.json")) {
+    Some(root)
+  } else { None }
+}
+
+pub fn read_bundle_version(w : World, path : String) -> Result[BundleVersion, String] {
+  let raw = match fs::read_to_string(w, path) { Ok(s) => s, Err(e) => return Err("read " + path + ": " + e.message) }
+  let bv = parse_bundle_version(strip_utf8_bom(raw))?
+  if trim_go_space(bv.version).length() == 0 { return Err("empty version") }
+  validate_installer_version(bv.version)?
+  Ok(bv)
+}
+
+pub fn resolve_active_app_dir(w : World, inst_dir : String, strict_current : Bool) -> Result[ResolvedAppDir, String] {
+  if is_temp_machine_app_dir(inst_dir) { return Err("refusing to launch from temporary directory") }
+  match machine_app_layout_root(w, inst_dir) {
+    Some(root) => {
+      let app_dir = path_join(root, MACHINE_APP_DIR_NAME)
+      let _ = read_bundle_version(w, path_join(app_dir, "zan-version.json"))?
+      if !is_non_dir_file(w, path_join(app_dir, "chrome.exe")) { return Err("machine install chrome.exe missing") }
+      return Ok(ResolvedAppDir::{ dir: app_dir, active: MACHINE_APP_DIR_NAME, is_machine: true })
+    }
+    None => ()
+  }
+  let ptr_path = path_join(inst_dir, "current.json")
+  if fs::stat(w, ptr_path) is Ok(_) {
+    let read_res = match fs::read_to_string(w, ptr_path) {
+      Ok(s) => parse_windows_current_pointer(s)
+      Err(e) => Err(e.message)
+    }
+    match read_res {
+      Ok(ptr) if is_safe_child_app_dir(ptr.app_dir) => {
+        if strict_current {
+          validate_installer_version(ptr.version)?
+          if ptr.app_dir != "app-" + ptr.version { return Err("strict current launch: appDir mismatch") }
+        }
+        let cand = path_join(inst_dir, ptr.app_dir)
+        if is_non_dir_file(w, path_join(cand, "chrome.exe")) { return Ok(ResolvedAppDir::{ dir: cand, active: ptr.app_dir, is_machine: false }) }
+        if strict_current { return Err("strict current launch: chrome.exe missing") }
+      }
+      Err(e) => if strict_current { return Err("strict current launch: " + e) }
+      Ok(_) => if strict_current { return Err("strict current launch: invalid appDir") }
+    }
+    match fs::read_dir(w, inst_dir) {
+      Ok(entries) => {
+        let mut best_name = ""
+        let mut best_ver = ""
+        for de in entries {
+          if de.kind is fs::FileKind::Dir && de.name.length() > 4 && de.name.slice(0, 4) == "app-" {
+            let ver = de.name.slice(4, de.name.length())
+            if parse_semver(ver) is Ok(_) && is_non_dir_file(w, path_join(path_join(inst_dir, de.name), "chrome.exe")) {
+              let better = best_name.length() == 0 || match compare_semver(ver, best_ver) {
+                Ok(c) if c > 0 => true
+                Ok(0) => cmp_str_bytes(de.name, best_name) < 0
+                _ => false
+              }
+              if better { best_name = de.name; best_ver = ver }
+            }
+          }
+        }
+        if best_name.length() > 0 { return Ok(ResolvedAppDir::{ dir: path_join(inst_dir, best_name), active: best_name, is_machine: false }) }
+      }
+      Err(_) => ()
+    }
+  }
+  if !strict_current && is_non_dir_file(w, path_join(inst_dir, "chrome.exe")) {
+    return Ok(ResolvedAppDir::{ dir: inst_dir, active: "", is_machine: false })
+  }
+  Err("Zan installation is incomplete (Application/zan-version.json missing); please re-run Zan Setup")
+}
+
+pub fn resolve_updater_exe(w : World, exe_dir : String, app_dir : String, is_machine : Bool) -> String {
+  if is_machine && is_non_dir_file(w, path_join(exe_dir, "zan-updater.exe")) { return path_join(exe_dir, "zan-updater.exe") }
+  path_join(app_dir, "zan-updater.exe")
+}

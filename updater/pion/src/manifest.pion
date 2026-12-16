@@ -1,0 +1,355 @@
+///| Signed release manifest & envelope codec (100% `std/json`, RFC 8259 UTF-8),
+///| schema validation, canonical signing payload, and anti-rollback/anti-freeze
+///| policy checks, aligned with Go `updater/internal/manifest/manifest.go`.
+
+import "json"
+
+pub let SCHEMA_VERSION : Int64 = 1L
+pub let CHANNEL_STABLE : String = "stable"
+pub let SIGNATURE_DOMAIN_SEP : String = "zan-update-manifest-v1\n"
+
+pub struct Signature { pub key_id : String; pub sig : String }
+pub struct Envelope { pub schema_version : Int64; pub signed : String; pub sigs : Option[Array[Signature]] }
+pub struct ShellArtifact { pub url : String; pub sha256 : String; pub size : Int64; pub engine_version : String }
+pub struct FileArtifact { pub url : String; pub sha256 : String; pub size : Int64; pub label : String }
+pub struct DeltaArtifact { pub from_version : String; pub from_tree_sha256 : String; pub url : String; pub sha256 : String; pub size : Int64; pub format : String }
+pub struct PlatformArtifact { pub installer : FileArtifact; pub archive : FileArtifact; pub tree_sha256 : String; pub deltas : Array[DeltaArtifact] }
+pub struct Watermark { pub high_water_version : String; pub high_water_published_at : String; pub revoked_key_ids : Array[String] }
+pub struct Timestamp { pub secs : Int64; pub nanos : Int }
+pub struct Manifest {
+  pub schema_version : Int64; pub channel : String; pub version : String; pub engine_version : String
+  pub min_binary_version : String; pub published_at : String; pub expires_at : String
+  pub paused : Bool; pub rollout_percent : Int64; pub shell_updates_paused : Bool
+  pub shell_denylist : Array[String]; pub revoked_key_ids : Array[String]
+  pub shell : Option[ShellArtifact]; pub platforms : Map[String, PlatformArtifact]
+}
+
+pub fn strip_utf8_bom(s : String) -> String {
+  let bom = "\u{FEFF}"
+  if s.starts_with(bom) { s.slice(bom.length(), s.length()) } else { s }
+}
+
+pub fn parse_json_obj(raw : String) -> Result[Array[json::JsonField], String] {
+  match json::parse(raw) {
+    Ok(json::JsonValue::JObj(fs)) => Ok(fs)
+    Ok(json::JsonValue::JNull) => Ok([])
+    Ok(_) => Err("expected JSON object")
+    Err(e) => Err("invalid json: " + e)
+  }
+}
+
+pub fn obj_str(fs : Array[json::JsonField], k : String) -> Result[String, String] {
+  let mut cur = ""
+  for f in fs { if f.key == k { match f.value { json::JsonValue::JNull => (), json::JsonValue::JStr(s) => cur = s, _ => return Err("expected string") } } }
+  Ok(cur)
+}
+
+pub fn obj_i64(fs : Array[json::JsonField], k : String) -> Result[Int64, String] {
+  let mut cur = 0L
+  for f in fs { if f.key == k { match f.value { json::JsonValue::JNull => (), json::JsonValue::JInt(n) => cur = n, _ => return Err("expected int64") } } }
+  Ok(cur)
+}
+
+pub fn obj_bool(fs : Array[json::JsonField], k : String) -> Result[Bool, String] {
+  let mut cur = false
+  for f in fs { if f.key == k { match f.value { json::JsonValue::JNull => (), json::JsonValue::JBool(b) => cur = b, _ => return Err("expected bool") } } }
+  Ok(cur)
+}
+
+pub fn obj_str_arr(fs : Array[json::JsonField], k : String) -> Result[Array[String], String] {
+  let mut cur : Array[String] = []
+  for f in fs {
+    if f.key == k {
+      match f.value {
+        json::JsonValue::JNull => cur = []
+        json::JsonValue::JArr(xs) => {
+          let out : Array[String] = []
+          for x in xs { match x { json::JsonValue::JNull => out.push(""), json::JsonValue::JStr(s) => out.push(s), _ => return Err("expected string") } }
+          cur = out
+        }
+        _ => return Err("expected array")
+      }
+    }
+  }
+  Ok(cur)
+}
+
+pub fn jf_s(fs : Array[json::JsonField], k : String, v : String) -> Unit { fs.push(json::field(k, json::JsonValue::JStr(v))) }
+pub fn jf_s_opt(fs : Array[json::JsonField], k : String, v : String) -> Unit { if v.length() > 0 { jf_s(fs, k, v) } }
+pub fn jf_i(fs : Array[json::JsonField], k : String, v : Int64) -> Unit { fs.push(json::field(k, json::JsonValue::JInt(v))) }
+pub fn jf_i_opt(fs : Array[json::JsonField], k : String, v : Int64) -> Unit { if v != 0L { jf_i(fs, k, v) } }
+pub fn jf_b_opt(fs : Array[json::JsonField], k : String, v : Bool) -> Unit { if v { fs.push(json::field(k, json::JsonValue::JBool(true))) } }
+pub fn jf_arr_opt(fs : Array[json::JsonField], k : String, xs : Array[String]) -> Unit {
+  if xs.length() > 0 {
+    let out : Array[json::JsonValue] = []
+    for x in xs { out.push(json::JsonValue::JStr(x)) }
+    fs.push(json::field(k, json::JsonValue::JArr(out)))
+  }
+}
+
+fn decode_file_art(v : json::JsonValue, cur : FileArtifact) -> Result[FileArtifact, String] {
+  match v {
+    json::JsonValue::JNull => Ok(cur)
+    json::JsonValue::JObj(fs) => Ok(FileArtifact::{ url: obj_str(fs, "url")?, sha256: obj_str(fs, "sha256")?, size: obj_i64(fs, "size")?, label: obj_str(fs, "label")? })
+    _ => Err("expected FileArtifact object")
+  }
+}
+
+fn decode_platform_art(v : json::JsonValue) -> Result[PlatformArtifact, String] {
+  let empty = FileArtifact::{ url: "", sha256: "", size: 0L, label: "" }
+  match v {
+    json::JsonValue::JNull => Ok(PlatformArtifact::{ installer: empty, archive: empty, tree_sha256: "", deltas: [] })
+    json::JsonValue::JObj(fs) => {
+      let mut inst = empty; let mut arch = empty; let mut deltas : Array[DeltaArtifact] = []
+      for f in fs {
+        if f.key == "installer" { inst = decode_file_art(f.value, inst)? }
+        else if f.key == "archive" { arch = decode_file_art(f.value, arch)? }
+        else if f.key == "deltas" {
+          match f.value {
+            json::JsonValue::JNull => deltas = []
+            json::JsonValue::JArr(xs) => {
+              let ds : Array[DeltaArtifact] = []
+              for x in xs {
+                match x {
+                  json::JsonValue::JNull => ds.push(DeltaArtifact::{ from_version: "", from_tree_sha256: "", url: "", sha256: "", size: 0L, format: "" })
+                  json::JsonValue::JObj(dfs) => ds.push(DeltaArtifact::{ from_version: obj_str(dfs, "fromVersion")?, from_tree_sha256: obj_str(dfs, "fromTreeSha256")?, url: obj_str(dfs, "url")?, sha256: obj_str(dfs, "sha256")?, size: obj_i64(dfs, "size")?, format: obj_str(dfs, "format")? })
+                  _ => return Err("expected DeltaArtifact")
+                }
+              }
+              deltas = ds
+            }
+            _ => return Err("expected deltas array")
+          }
+        }
+      }
+      Ok(PlatformArtifact::{ installer: inst, archive: arch, tree_sha256: obj_str(fs, "treeSha256")?, deltas })
+    }
+    _ => Err("expected PlatformArtifact")
+  }
+}
+
+pub fn parse_manifest(raw : String) -> Result[Manifest, String] {
+  let fs = parse_json_obj(raw)?
+  let mut shell : Option[ShellArtifact] = None; let mut plats : Map[String, PlatformArtifact] = Map()
+  for f in fs {
+    if f.key == "shell" {
+      shell = match f.value {
+        json::JsonValue::JNull => None
+        json::JsonValue::JObj(sfs) => Some(ShellArtifact::{ url: obj_str(sfs, "url")?, sha256: obj_str(sfs, "sha256")?, size: obj_i64(sfs, "size")?, engine_version: obj_str(sfs, "engineVersion")? })
+        _ => return Err("expected ShellArtifact")
+      }
+    } else if f.key == "platforms" {
+      match f.value {
+        json::JsonValue::JNull => plats = Map()
+        json::JsonValue::JObj(pfs) => {
+          for pf in pfs { plats[pf.key] = decode_platform_art(pf.value)? }
+        }
+        _ => return Err("expected platforms object")
+      }
+    }
+  }
+  Ok(Manifest::{
+    schema_version: obj_i64(fs, "schemaVersion")?, channel: obj_str(fs, "channel")?, version: obj_str(fs, "version")?,
+    engine_version: obj_str(fs, "engineVersion")?, min_binary_version: obj_str(fs, "minBinaryVersion")?,
+    published_at: obj_str(fs, "publishedAt")?, expires_at: obj_str(fs, "expiresAt")?, paused: obj_bool(fs, "paused")?,
+    rollout_percent: obj_i64(fs, "rolloutPercent")?, shell_updates_paused: obj_bool(fs, "shellUpdatesPaused")?,
+    shell_denylist: obj_str_arr(fs, "shellDenylist")?, revoked_key_ids: obj_str_arr(fs, "revokedKeyIds")?,
+    shell, platforms: plats,
+  })
+}
+
+pub fn parse_envelope(raw : String) -> Result[Envelope, String] {
+  let fs = parse_json_obj(raw)?
+  let mut sigs : Option[Array[Signature]] = None
+  for f in fs {
+    if f.key == "sigs" {
+      match f.value {
+        json::JsonValue::JNull => sigs = None
+        json::JsonValue::JArr(xs) => {
+          let out : Array[Signature] = []
+          for x in xs {
+            match x {
+              json::JsonValue::JNull => out.push(Signature::{ key_id: "", sig: "" })
+              json::JsonValue::JObj(sfs) => out.push(Signature::{ key_id: obj_str(sfs, "keyId")?, sig: obj_str(sfs, "sig")? })
+              _ => return Err("expected Signature")
+            }
+          }
+          sigs = Some(out)
+        }
+        _ => return Err("expected sigs array")
+      }
+    }
+  }
+  Ok(Envelope::{ schema_version: obj_i64(fs, "schemaVersion")?, signed: obj_str(fs, "signed")?, sigs })
+}
+
+fn file_art_jv(a : FileArtifact) -> json::JsonValue {
+  let fs : Array[json::JsonField] = []
+  jf_s(fs, "url", a.url); jf_s(fs, "sha256", a.sha256); jf_i(fs, "size", a.size); jf_s_opt(fs, "label", a.label)
+  json::JsonValue::JObj(fs)
+}
+
+pub fn manifest_to_jv(m : Manifest) -> json::JsonValue {
+  let fs : Array[json::JsonField] = []
+  jf_i(fs, "schemaVersion", m.schema_version); jf_s(fs, "channel", m.channel); jf_s(fs, "version", m.version)
+  jf_s(fs, "engineVersion", m.engine_version); jf_s(fs, "minBinaryVersion", m.min_binary_version)
+  jf_s(fs, "publishedAt", m.published_at); jf_s(fs, "expiresAt", m.expires_at); jf_b_opt(fs, "paused", m.paused)
+  jf_i(fs, "rolloutPercent", m.rollout_percent); jf_b_opt(fs, "shellUpdatesPaused", m.shell_updates_paused)
+  jf_arr_opt(fs, "shellDenylist", m.shell_denylist); jf_arr_opt(fs, "revokedKeyIds", m.revoked_key_ids)
+  match m.shell {
+    Some(sh) => {
+      let sf : Array[json::JsonField] = []
+      jf_s(sf, "url", sh.url); jf_s(sf, "sha256", sh.sha256); jf_i(sf, "size", sh.size); jf_s(sf, "engineVersion", sh.engine_version)
+      fs.push(json::field("shell", json::JsonValue::JObj(sf)))
+    }
+    None => ()
+  }
+  let pfs : Array[json::JsonField] = []
+  for pk in json::sorted_keys(m.platforms) {
+    match m.platforms.get(pk) {
+      Some(pa) => {
+        let pf : Array[json::JsonField] = [json::field("installer", file_art_jv(pa.installer)), json::field("archive", file_art_jv(pa.archive)), json::field("treeSha256", json::JsonValue::JStr(pa.tree_sha256))]
+        if pa.deltas.length() > 0 {
+          let ds : Array[json::JsonValue] = []
+          for d in pa.deltas {
+            let df : Array[json::JsonField] = []
+            jf_s(df, "fromVersion", d.from_version); jf_s(df, "fromTreeSha256", d.from_tree_sha256); jf_s(df, "url", d.url)
+            jf_s(df, "sha256", d.sha256); jf_i(df, "size", d.size); jf_s(df, "format", d.format)
+            ds.push(json::JsonValue::JObj(df))
+          }
+          pf.push(json::field("deltas", json::JsonValue::JArr(ds)))
+        }
+        pfs.push(json::field(pk, json::JsonValue::JObj(pf)))
+      }
+      None => ()
+    }
+  }
+  fs.push(json::field("platforms", json::JsonValue::JObj(pfs)))
+  json::JsonValue::JObj(fs)
+}
+
+pub fn envelope_to_jv(env : Envelope) -> json::JsonValue {
+  let fs : Array[json::JsonField] = []
+  jf_i(fs, "schemaVersion", env.schema_version); jf_s(fs, "signed", env.signed)
+  match env.sigs {
+    Some(xs) => {
+      let sarr : Array[json::JsonValue] = []
+      for s in xs { let sf : Array[json::JsonField] = []; jf_s(sf, "keyId", s.key_id); jf_s(sf, "sig", s.sig); sarr.push(json::JsonValue::JObj(sf)) }
+      fs.push(json::field("sigs", json::JsonValue::JArr(sarr)))
+    }
+    None => fs.push(json::field("sigs", json::JsonValue::JNull))
+  }
+  json::JsonValue::JObj(fs)
+}
+
+pub fn marshal_manifest(m : Manifest) -> String { json::stringify(manifest_to_jv(m)) }
+pub fn marshal_envelope(env : Envelope) -> String { json::stringify(envelope_to_jv(env)) }
+pub fn canonical_signing_payload(m : Manifest) -> Result[String, String] { validate_schema(m)?; Ok(SIGNATURE_DOMAIN_SEP + marshal_manifest(m)) }
+
+pub fn validate_sha256(h : String) -> Result[Unit, String] {
+  if h.length() != 64 { return Err("invalid sha256") }
+  let mut i = 0
+  while i < 64 { let c = h.code_unit_at(i); if !((c >= 48 && c <= 57) || (c >= 97 && c <= 102)) { return Err("invalid sha256") }; i = i + 1 }
+  Ok(())
+}
+
+pub fn validate_relative_url(u : String) -> Result[Unit, String] {
+  let n = u.length()
+  if n <= 9 || u.slice(0, 9) != "releases/" || u.contains("..") || u.contains("//") { return Err("unsafe release path") }
+  let mut i = 9
+  while i < n {
+    let c = u.code_unit_at(i)
+    if !((c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 46 || c == 95 || c == 47 || c == 45) { return Err("unsafe release path") }
+    i = i + 1
+  }
+  for seg in u.split("/") { if seg.length() == 0 || seg == "." || seg == ".." { return Err("unsafe path segment") } }
+  Ok(())
+}
+
+fn d_at(s : String, off : Int, len : Int) -> Result[Int, String] {
+  if off + len > s.length() { return Err("short rfc3339") }
+  let mut acc = 0; let mut i = 0
+  while i < len { let c = s.code_unit_at(off + i); if c < 48 || c > 57 { return Err("non-digit") }; acc = acc * 10 + (c - 48); i = i + 1 }
+  Ok(acc)
+}
+
+/// Parses RFC 3339 timestamps matching Go `time.Parse(time.RFC3339, s)`.
+pub fn parse_rfc3339(s : String) -> Result[Timestamp, String] {
+  let n = s.length()
+  if n < 19 || s.code_unit_at(4) != 45 || s.code_unit_at(7) != 45 || s.code_unit_at(10) != 84 { return Err("invalid rfc3339") }
+  let y = d_at(s, 0, 4)?; let mo = d_at(s, 5, 2)?; let d = d_at(s, 8, 2)?
+  let hlen = if 12 < n && s.code_unit_at(12) == 58 { 1 } else { 2 }
+  let h = d_at(s, 11, hlen)?; let moff = 11 + hlen
+  if moff + 6 > n || s.code_unit_at(moff) != 58 || s.code_unit_at(moff + 3) != 58 { return Err("invalid rfc3339 time") }
+  let mi = d_at(s, moff + 1, 2)?; let sc = d_at(s, moff + 4, 2)?
+  let dim = if mo == 2 { if (y % 4 == 0 && y % 100 != 0) || (y % 400 == 0) { 29 } else { 28 } } else if mo == 4 || mo == 6 || mo == 9 || mo == 11 { 30 } else { 31 }
+  if mo < 1 || mo > 12 || d < 1 || d > dim || h > 23 || mi > 59 || sc > 59 { return Err("out-of-range rfc3339") }
+  let mut pos = moff + 6; let mut nanos = 0
+  if pos < n && (s.code_unit_at(pos) == 46 || s.code_unit_at(pos) == 44) {
+    pos = pos + 1; let mut digits = 0; let mut mul = 100000000
+    while pos < n && s.code_unit_at(pos) >= 48 && s.code_unit_at(pos) <= 57 {
+      if digits < 9 { nanos = nanos + (s.code_unit_at(pos) - 48) * mul; mul = mul / 10 }
+      digits = digits + 1; pos = pos + 1
+    }
+    if digits == 0 { return Err("empty fractional seconds") }
+  }
+  let tz_off = if pos == n - 1 && s.code_unit_at(pos) == 90 { 0L }
+  else if pos + 6 == n && (s.code_unit_at(pos) == 43 || s.code_unit_at(pos) == 45) && s.code_unit_at(pos + 3) == 58 {
+    let tzh = d_at(s, pos + 1, 2)?; let tzm = d_at(s, pos + 4, 2)?
+    if tzh > 24 || tzm > 60 { return Err("invalid tz offset") }
+    (if s.code_unit_at(pos) == 43 { 1L } else { -1L }) * (tzh.to_int64() * 3600L + tzm.to_int64() * 60L)
+  } else { return Err("invalid rfc3339 tz") }
+  let y1 = if mo <= 2 { y - 1 } else { y }
+  let era = (if y1 >= 0 { y1 } else { y1 - 399 }) / 400; let yoe = y1 - era * 400
+  let doy = (153 * (if mo > 2 { mo - 3 } else { mo + 9 }) + 2) / 5 + d - 1
+  let days = era.to_int64() * 146097L + (yoe * 365 + yoe / 4 - yoe / 100 + doy).to_int64() - 719468L
+  Ok(Timestamp::{ secs: days * 86400L + h.to_int64() * 3600L + mi.to_int64() * 60L + sc.to_int64() - tz_off, nanos })
+}
+
+fn cmp_ts(a : Timestamp, b : Timestamp) -> Int {
+  if a.secs != b.secs { if a.secs < b.secs { -1 } else { 1 } } else if a.nanos != b.nanos { if a.nanos < b.nanos { -1 } else { 1 } } else { 0 }
+}
+
+pub fn validate_schema(m : Manifest) -> Result[Unit, String] {
+  if m.schema_version != SCHEMA_VERSION || m.channel != CHANNEL_STABLE || m.engine_version.length() == 0 || m.rollout_percent < 0L || m.rollout_percent > 100L { return Err("invalid manifest header") }
+  let _ = parse_semver(m.version)?; let _ = parse_semver(m.min_binary_version)?; let _ = parse_rfc3339(m.published_at)?; let _ = parse_rfc3339(m.expires_at)?
+  match m.shell {
+    Some(sh) => { validate_relative_url(sh.url)?; validate_sha256(sh.sha256)?; if sh.size <= 0L || sh.engine_version.length() == 0 { return Err("invalid shell") } }
+    None => ()
+  }
+  let pkeys = json::sorted_keys(m.platforms)
+  if pkeys.length() == 0 { return Err("no platforms defined") }
+  for pk in pkeys {
+    match m.platforms.get(pk) {
+      Some(pa) => {
+        validate_relative_url(pa.installer.url)?; validate_sha256(pa.installer.sha256)?
+        validate_relative_url(pa.archive.url)?; validate_sha256(pa.archive.sha256)?
+        if pa.archive.size <= 0L { return Err("archive.size must be positive") }
+        validate_sha256(pa.tree_sha256)?
+        for d in pa.deltas {
+          let _ = parse_semver(d.from_version)?; validate_sha256(d.from_tree_sha256)?; validate_relative_url(d.url)?; validate_sha256(d.sha256)?
+          if d.size <= 0L || d.format != "zdelta-v1" { return Err("invalid delta") }
+        }
+      }
+      None => return Err("missing platform")
+    }
+  }
+  Ok(())
+}
+
+/// Evaluates manifest policy rules given a pre-verified signer role (Phase 1);
+/// cryptographic Ed25519 verification is handled in Phase 2 (`pion-packages/crypto`).
+pub fn check_manifest_policy(m : Manifest, wm : Watermark, now_secs : Int64, allow_expired : Bool, verified_root : Bool) -> Result[Array[String], String] {
+  validate_schema(m)?
+  if m.revoked_key_ids.length() > 0 && !verified_root { return Err("ERR_REVOCATION_DENIED") }
+  let pub_at = parse_rfc3339(m.published_at)?; let exp_at = parse_rfc3339(m.expires_at)?
+  if cmp_ts(exp_at, pub_at) <= 0 || cmp_ts(exp_at, Timestamp::{ secs: pub_at.secs + 60L * 86400L, nanos: pub_at.nanos }) > 0 { return Err("ERR_INVALID_MANIFEST: invalid TTL") }
+  if cmp_ts(pub_at, Timestamp::{ secs: now_secs + 600L, nanos: 0 }) > 0 { return Err("ERR_INVALID_MANIFEST: future publishedAt") }
+  if !allow_expired && cmp_ts(Timestamp::{ secs: now_secs, nanos: 0 }, exp_at) > 0 { return Err("ERR_MANIFEST_EXPIRED") }
+  if wm.high_water_version.length() > 0 && compare_semver(m.version, wm.high_water_version)? < 0 { return Err("ERR_ROLLBACK_REJECTED: version") }
+  if wm.high_water_published_at.length() > 0 && cmp_ts(pub_at, parse_rfc3339(wm.high_water_published_at)?) < 0 { return Err("ERR_ROLLBACK_REJECTED: publishedAt") }
+  let merged : Map[String, Bool] = Map()
+  for id in wm.revoked_key_ids { merged[id] = true }
+  if verified_root { for id in m.revoked_key_ids { merged[id] = true } }
+  Ok(json::sorted_keys(merged))
+}
