@@ -28,7 +28,7 @@ static iv_base base;
 static iv_frame frame;
 static float instances[IV_MAX_INSTANCES * IV_INSTANCE_FLOATS];
 static unsigned wakes, images, glyphs;
-static int many;
+static int many, overlay, closed;
 static unsigned counts[3];
 static ZanRemoteLease seen[3][16];
 
@@ -44,7 +44,7 @@ static void graphics(void) {
 static void launch(const char *exe, const char *lib) {
   task = [NSTask new];
   task.executableURL = [NSURL fileURLWithPath:@(exe)];
-  task.arguments = @[@(lib)];
+  task.arguments = overlay ? @[@(lib), @"overlay"] : @[@(lib)];
   task.standardInput = requests = [NSPipe pipe];
   task.standardOutput = answers = [NSPipe pipe];
   assert([task launchAndReturnError:nil]);
@@ -68,17 +68,17 @@ static int enqueue(void *ctx, ZanRemoteLease key, void *bytes, uint32_t flags) {
   return 1;
 }
 
-static NSData *draw(const char *why) {
+static NSData *draw_at(const char *why, double ms) {
   api->invalidate(1);
   assert(wakes);
-  assert(api->tick(NSProcessInfo.processInfo.systemUptime * 1000));
+  assert(api->tick(ms));
   assert(packet);
   if (base.epoch != lease.epoch)
     base = (iv_base){lease.epoch, lease.generation, 0, lease.surface};
   frame.struct_size = sizeof(frame);
   assert(iv_wire_decode(packet.bytes, packet.length, &base, &frame, instances,
                         sizeof(instances) / sizeof(float)) == IV_OK);
-  assert(frame.width == 240 && frame.height == 640 && frame.instance_count);
+  assert(frame.width == (overlay ? 960 : 240) && frame.height == (overlay ? 720 : 640) && frame.instance_count);
   if (!base.serial) assert(frame.flags == 3);
   base.serial = frame.serial;
   base.atlas_generation = frame.atlas_generation;
@@ -101,6 +101,10 @@ static NSData *draw(const char *why) {
   api->retire(lease, 0);
   packet = nil;
   return digest;
+}
+
+static NSData *draw(const char *why) {
+  return draw_at(why, NSProcessInfo.processInfo.systemUptime * 1000);
 }
 
 static void push(NSString *title) {
@@ -163,6 +167,78 @@ static void multiple(const ZanInvarHostVtable *host) {
   puts("REMOTE_HOST_OK sidebar+toast, blocked peer, stale lease, capacity and reuse");
 }
 
+static void invoke(void *ctx, uint64_t req, const char *method, uint32_t len,
+                   const char *params, uint32_t size) {
+  if (len == 12 && !memcmp(method, "overlayClose", 12)) ++closed;
+}
+
+static void show(NSString *intent, unsigned seq, BOOL delta) {
+  NSMutableDictionary *data = [@{@"overlay":@{@"open":@YES, @"seq":@(seq),
+    @"intent":intent, @"scope":@"all", @"initialQuery":@""}} mutableCopy];
+  if (delta) data[@"overlayOnly"] = @YES;
+  else [data addEntriesFromDictionary:@{@"windowId":@"A", @"activeProfileId":@"Default",
+       @"activeTabId":@11, @"tabs":@[@{@"id":@11, @"title":@"First", @"url":@"https://test.invalid"}]}];
+  NSData *bytes = [NSJSONSerialization dataWithJSONObject:data options:0 error:nil];
+  api->snapshot(1, bytes.bytes, (uint32_t)bytes.length);
+}
+
+static void test_overlay(const char *exe, const char *lib) {
+  many = 0;
+  overlay = 1;
+  ZanInvarHostVtable host = {.struct_size = sizeof(host), .invoke_json = invoke};
+  assert(api->attach("overlay", 7, 1, &host, NULL) == 1);
+  NSView *box = (__bridge NSView *)api->view(1);
+  box.frame = NSMakeRect(0, 0, 960, 720);
+  assert(api->resize(1,960,720,1));
+  NSView<NSTextInputClient> *v = (id)box.subviews.lastObject;
+  assert(v.acceptsFirstResponder && v.trackingAreas.count && !v.isOpaque);
+  launch(exe,lib);
+  show(@"navigate",1,NO);
+  NSData *first = draw("navigate");
+  assert(frame.clear[3] == 0);
+  NSRange replace = NSMakeRange(NSNotFound,0);
+  [v setMarkedText:@"zhong" selectedRange:NSMakeRange(5,0) replacementRange:replace];
+  assert(v.hasMarkedText);
+  [v insertText:@"中文" replacementRange:replace];
+  assert(!v.hasMarkedText);
+  assert(![first isEqual:draw("ime")]);
+  [v keyDown:[NSEvent keyEventWithType:NSEventTypeKeyDown location:NSZeroPoint
+      modifierFlags:0 timestamp:NSProcessInfo.processInfo.systemUptime windowNumber:0
+      context:nil characters:@"\033" charactersIgnoringModifiers:@"\033"
+      isARepeat:NO keyCode:53]];
+  assert(closed == 1);
+  const char hide[] = "{\"overlayOnly\":true,\"overlay\":{\"open\":false,\"seq\":1}}";
+  api->snapshot(1,hide,sizeof(hide)-1);
+  show(@"settings",2,YES);
+  (void)v.accessibilityChildren;
+  double opened = NSProcessInfo.processInfo.systemUptime * 1000;
+  draw_at("settings-open", opened);
+  // Compare the same animation and caret phase across GPU process startup.
+  draw_at("settings-motion", opened + 400);
+  double sample = opened + 800;
+  NSData *settings = draw_at("settings-settle", sample);
+  BOOL stable = NO;
+  for (int i = 0; i < 8 && !stable; ++i) {
+    sample += 16;
+    NSData *next = draw_at("settings", sample);
+    stable = [settings isEqual:next];
+    settings = next;
+  }
+  assert(stable);
+  assert(v.accessibilityChildren.count && ![first isEqual:settings]);
+  [requests.fileHandleForWriting closeFile];
+  [task waitUntilExit];
+  assert(task.terminationStatus == 0 && api->restart(4));
+  launch(exe,lib);
+  NSData *replayed = draw_at("settings-replay", sample);
+  assert([settings isEqual:replayed]);
+  assert(frame.flags == 3 && lease.serial == 1 && v.accessibilityChildren.count);
+  [requests.fileHandleForWriting closeFile];
+  [task waitUntilExit];
+  assert(task.terminationStatus == 0);
+  api->detach(1);
+}
+
 int main(int argc, char **argv) {
   @autoreleasepool {
     setbuf(stdout, NULL);
@@ -172,7 +248,7 @@ int main(int argc, char **argv) {
     const ZanRemoteApi *(*get)(void) = dlsym(lib, "zan_remote_v1");
     assert(get);
     api = get();
-    assert(api->start(NULL, wake, enqueue, 1, ZAN_REMOTE_SIDEBAR | ZAN_REMOTE_TOAST));
+    assert(api->start(NULL, wake, enqueue, 1, ZAN_REMOTE_SIDEBAR | ZAN_REMOTE_TOAST | ZAN_REMOTE_OVERLAY));
     ZanInvarHostVtable host = {.struct_size = sizeof(host)};
     assert(api->attach("sidebar", 7, 0, &host, NULL) == 1);
     NSView *box = (__bridge NSView *)api->view(1);
@@ -218,6 +294,7 @@ int main(int argc, char **argv) {
     assert(task.terminationStatus == 0);
     multiple(&host);
     api->detach(1);
+    test_overlay(argv[2],argv[3]);
     graphics();
   }
 }

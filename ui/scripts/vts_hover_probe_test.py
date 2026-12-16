@@ -846,7 +846,8 @@ int32_t MockLoader::Attach(const char*, uint32_t, int32_t clear_bg, const ZanInv
   return rc;
 }
 struct ZanOverlayWidget {
-  static bool ReclaimOneHiddenOverlay() {
+  static bool ReclaimHiddenFor(MockLoader* loader) {
+    assert(loader == g);
     g->calls.push_back("reclaim");
     return g->reclaims-- > 0;
   }

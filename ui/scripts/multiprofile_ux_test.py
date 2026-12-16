@@ -1577,7 +1577,7 @@ def run_overlay_focus_subclass_probe(cxx: str) -> None:
     hide_internal_body = take(
         src.split("bool ZanOverlayWidget::HideInternal(", 1)[1],
         "  const bool showing = IsShowing();",
-        "    // Keep up to kMaxWarmHiddenOverlays",
+        "    RegisterHiddenWarm();",
     ) + "  }\n"
     overlay_close_branch = take(
         src.split("void ZanOverlayWidget::HandleInvarInvoke(", 1)[1],
@@ -1982,6 +1982,7 @@ struct ZanInvarLoader {
 };
 
 """
+        + take(src, "ZanInvarLoader* OverlayLoader()", "constexpr base::TimeDelta kDeactivationSettleDelay")
         + cloak_cls_block
         + r"""
 static int g_sync_native_bounds_calls = 0;
@@ -2979,6 +2980,7 @@ struct ZanInvarLoader {
     };
   }
 };
+ZanInvarLoader* OverlayLoader() { return ZanInvarLoader::Get(); }
 namespace base { struct SequencedTaskRunner {
   static SequencedTaskRunner* GetCurrentDefault() { static SequencedTaskRunner self; return &self; }
   void DeleteSoon(int, std::unique_ptr<views::Widget>) {}

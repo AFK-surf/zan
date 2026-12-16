@@ -183,6 +183,7 @@ struct ZanInvarLoader {
   auto native_view() { return [](int) -> void* { return &native; }; }
   auto push_snapshot() { return [](int, const char*, size_t) { ++delivered; }; }
 };
+ZanInvarLoader* OverlayLoader() { return ZanInvarLoader::Get(); }
 bool FinishPopupPointerPlatform(void*, bool) { return true; }
 bool PointerStartedInSidebarPlatform(void* native, bool keyboard) {
   return keyboard || (native && ZanInvarLoader::focused);
@@ -284,8 +285,14 @@ struct ZanOverlayWidget {
     return true;
   }
   int hidden_cleanups=0;
+  int releases=0;
+  void SyncRemoteLayer(ZanInvarLoader* loader, int id, void* parent, int radius) {
+    assert(loader == OverlayLoader() && id == invar_surface_id_ && !parent && !radius);
+    ++releases;
+  }
   bool HideInternal(bool, bool externally_hidden) {
 #include "native_hide.inc"
+    assert(releases == hidden_cleanups + 1);
     ++hidden_cleanups;
     draft.clear();
     composing=false;
@@ -300,6 +307,15 @@ struct ZanOverlayWidget {
 #include "visibility.inc"
 
 void Run() {
+  static_assert(!OverlayAddress::IsOverlay(1));
+  static_assert(OverlayAddress::ForInstance(0) == -1);
+  static_assert(OverlayAddress::ForInstance(1u << 30) == -1);
+  PopupSurface sidebar{1,1};
+  PopupCaller overlay{{OverlayAddress::ForInstance(1),1},false};
+  assert(OverlayAddress::IsOverlay(overlay.surface.slot));
+  assert(overlay.surface.slot != sidebar.slot);
+  assert(overlay.IsLive(sidebar,overlay.surface));
+  assert(!overlay.IsLive(sidebar,{OverlayAddress::ForInstance(2),2}));
   for (auto kind : {"tab","folder"}) for (auto source : {"pointer","keyboard"}) {
     ZanOverlayWidget w, other;
     other.window_id_=other.sidebar.origin.window="two";
