@@ -223,6 +223,47 @@ class FullscreenExitTest(unittest.TestCase):
 
 
 class LayoutTest(unittest.TestCase):
+    def test_mac_native_address_requires_matching_role_label_and_visible_size(self):
+        desktop = object.__new__(mac.DesktopInput)
+        desktop.app = "app"
+        tree = {"app": dict(AXWindows=["window"]), "window": dict(AXChildren=["control"])}
+        toolbar, field = "Top Address Toolbar", "Address and search bar"
+        with mock.patch.object(mac, "attr", lambda node, key: tree[node].get(key)), \
+                mock.patch.object(mac.AX, "AXValueGetValue", lambda size, *_: (True, size)):
+            for role, label, expected in (
+                    ("AXToolbar", toolbar, True), ("AXTextField", field, True), ("AXComboBox", field, True),
+                    ("AXButton", toolbar + ": Shown", False), ("AXButton", toolbar + ": Hidden", False),
+                    ("AXStaticText", toolbar, False), ("AXToolbar", toolbar + ": Shown", False),
+                    ("AXButton", "Address Bar", False), ("AXTextField", toolbar, False)):
+                with self.subTest(role=role, label=label):
+                    key = "AXDescription" if role == "AXToolbar" else "AXTitle"
+                    control = tree["control"] = dict(AXRole=role, AXSize=mock.Mock(width=100, height=32))
+                    control[key] = label
+                    self.assertIs(desktop.native_address_visible(), expected)
+                    if expected:
+                        for change in (dict(AXHidden=True), dict(AXSize=None), dict(AXSize=mock.Mock(width=0, height=32)),
+                                       dict(AXSize=mock.Mock(width=100, height=0))):
+                            with mock.patch.dict(control, change):
+                                self.assertFalse(desktop.native_address_visible())
+
+    def test_hidden_toolbar_waits_for_settings_to_close_and_sidebar_address_to_return(self):
+        browser = mock.Mock()
+        labels = {"Address Bar Host", "Close Settings"}
+        browser.desktop.find.side_effect = lambda label: [1] if label in labels else []
+        browser.desktop.sidebar_buttons.return_value = []  # A member window has focus.
+        browser.desktop.native_address_visible.return_value = False
+        with mock.patch.object(layout, "wait_stable") as stable:
+            layout.native_toolbar(browser, until, False)
+        observe = stable.call_args.args[-1]
+        self.assertIsNone(observe())
+        labels = {"Address Bar"}  # The GPU toolbar can supply this label on its own.
+        self.assertIsNone(observe())
+        labels.add("Address Bar Host")
+        self.assertTrue(observe())
+        browser.desktop.sidebar_buttons.assert_not_called()
+        browser.desktop.native_address_visible.return_value = True
+        self.assertIsNone(observe())
+
     def test_filter_only_the_requested_settings_section(self):
         browser = mock.Mock()
         profiles.Browser.settings(browser)

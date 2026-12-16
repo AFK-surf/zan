@@ -219,13 +219,46 @@ class WindowLookupTest(unittest.TestCase):
             desktop.roots()
         desktop.desktop.window.assert_not_called()
 
+    def test_native_toolbar_requires_visible_owned_invar_control(self):
+        desktop = make_desktop()
+        self.gui.EnumWindows.side_effect = lambda fn, extra: fn(2, extra)
+        self.gui.EnumChildWindows.side_effect = lambda parent, fn, extra: fn(1, extra)
+        root, chrome = mock.Mock(), mock.Mock()
+        self.wrapper.side_effect = lambda info: root if info[1] == 1 else chrome
+        chrome.descendants.return_value = []
+        toolbar = mock.Mock()
+        root.descendants.side_effect = lambda title: [toolbar] if title == toolbar.element_info.name else []
+        name = "Top Address Toolbar"
+        for label, role, visible, width, height, expected in (
+                (name, "ToolBar", True, 100, 32, True),
+                (name + ": Shown", "Button", True, 100, 32, False),
+                (name + ": Hidden", "Button", True, 100, 32, False),
+                (name + ": Shown", "ToolBar", True, 100, 32, False),
+                (name, "Text", True, 100, 32, False),
+                (name, "ToolBar", False, 100, 32, False),
+                (name, "ToolBar", True, 0, 32, False),
+                (name, "ToolBar", True, 100, 0, False)):
+            with self.subTest(label=label, role=role, visible=visible, width=width, height=height):
+                toolbar.element_info = SimpleNamespace(name=label, control_type=role)
+                toolbar.is_visible.return_value = visible
+                toolbar.rectangle.return_value = rect(0, 0, width, height)
+                self.assertIs(desktop.native_address_visible(), expected)
+                if expected:
+                    with mock.patch.dict(self.owner, {1: 9}):
+                        self.assertFalse(desktop.native_address_visible())
+
     def test_native_address_uses_own_chrome_windows(self):
         field = mock.Mock()
+        field.is_visible.return_value = True
         field.rectangle.return_value = rect(0, 0, 10, 10)
         window = mock.Mock()
         window.descendants.return_value = [field]
+        root = mock.Mock()
+        root.descendants.return_value = []
 
         def wrap(info):
+            if info[1] == 1:
+                return root
             if info[1] == 2:
                 raise FakeCOMError(-2147220991)
             return window
@@ -236,9 +269,16 @@ class WindowLookupTest(unittest.TestCase):
         hit.__eq__ = lambda self, other: other is field
         desktop.desktop.from_point.return_value = hit
         self.assertTrue(desktop.native_address_visible())
-        self.assertEqual([c.args[0] for c in self.info.call_args_list], [2, 4])
+        self.assertEqual([c.args[0] for c in self.info.call_args_list], [1, 2, 4])
+        root.descendants.assert_called_once_with(title="Top Address Toolbar")
         window.descendants.assert_called_once_with(title="Address and search bar", control_type="Edit")
         desktop.desktop.windows.assert_not_called()
+        for visible, width, height, pid in ((False, 10, 10, 7), (True, 0, 10, 7), (True, 10, 0, 7), (True, 10, 10, 9)):
+            with self.subTest(visible=visible, width=width, height=height, pid=pid):
+                field.is_visible.return_value = visible
+                field.rectangle.return_value = rect(0, 0, width, height)
+                hit.process_id.return_value = pid
+                self.assertFalse(desktop.native_address_visible())
         self.wrapper.side_effect = lambda info: (_ for _ in ()).throw(FakeCOMError(-5))
         with self.assertRaises(FakeCOMError):
             desktop.native_address_visible()

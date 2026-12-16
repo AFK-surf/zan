@@ -147,8 +147,12 @@ class DesktopInput:
             Q.CGEventPostToPid(self.pid, event)
 
     def native_address_visible(self):
-        for node in self.find("Address and search bar"):
-            if attr(node, "AXRole") not in ("AXTextField", "AXComboBox") or attr(node, "AXHidden"):
+        labels = {"AXToolbar": "Top Address Toolbar",
+                  "AXTextField": "Address and search bar", "AXComboBox": "Address and search bar"}
+        for node, role in self.nodes(attr(self.app, "AXWindows") or []):
+            if role not in labels or labels[role] not in (attr(node, "AXTitle"), attr(node, "AXDescription")):
+                continue
+            if attr(node, "AXHidden"):
                 continue
             size = attr(node, "AXSize")
             if size is not None:

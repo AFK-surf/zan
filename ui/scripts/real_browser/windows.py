@@ -218,6 +218,11 @@ class DesktopInput:
     right_click = context_menu
 
     def native_address_visible(self):
+        # find scopes the exact title to visible, nonempty controls in Zan's Invar windows.
+        if any(el.element_info.control_type == "ToolBar" for el in self.find("Top Address Toolbar")):
+            return True
+
+        # Older hosts expose the Views omnibox in the Chromium window.
         handles = []
 
         def collect(hwnd, _):
@@ -229,6 +234,8 @@ class DesktopInput:
         win32gui.EnumWindows(collect, None)
         for window in filter(None, map(_wrap_hwnd, handles)):
             for field in window.descendants(title="Address and search bar", control_type="Edit"):
+                if not field.is_visible():
+                    continue
                 bounds = field.rectangle()
                 if bounds.width() <= 0 or bounds.height() <= 0:
                     continue
