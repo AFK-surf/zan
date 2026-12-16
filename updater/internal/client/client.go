@@ -7,10 +7,12 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"net/url"
 	"os"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strings"
 	"time"
@@ -95,6 +97,7 @@ func CheckAndStage(ctx context.Context, cfg Config) (res *CheckResult, err error
 	httpClient := cfg.HTTPClient
 	if httpClient == nil {
 		httpClient = newSafeHTTPClient(cfg.AllowInsecureTestHTTP)
+		defer httpClient.CloseIdleConnections()
 	}
 
 	clientSt, err := state.LoadClientState(cfg.Paths)
@@ -1017,7 +1020,7 @@ func findEligibleDeltaForSize(plat manifest.PlatformArtifact, fromBundleVersion 
 
 func newSafeHTTPClient(allowInsecureTestHTTP bool) *http.Client {
 	return &http.Client{
-		Timeout: 10 * time.Minute,
+		Transport: updateTransport(),
 		CheckRedirect: func(req *http.Request, via []*http.Request) error {
 			if len(via) >= 3 {
 				return errors.New("too many redirects")
@@ -1038,19 +1041,26 @@ func fetchLatestEnvelope(ctx context.Context, httpClient *http.Client, baseURLs 
 	var lastErr error
 	for _, rawBase := range baseURLs {
 		base := strings.TrimRight(rawBase, "/")
-		resp, err := getReleaseFile(ctx, httpClient, base, "latest.json", allowInsecure)
-		if err != nil {
-			lastErr = err
-			continue
-		}
-		body, readErr := io.ReadAll(io.LimitReader(resp.Body, maxManifestHTTPBytes+1))
-		resp.Body.Close()
-		if readErr != nil {
-			lastErr = errors.New("read latest.json response failed")
-			continue
-		}
-		if len(body) > maxManifestHTTPBytes {
-			lastErr = errors.New("latest.json exceeds maximum allowed size")
+		var body []byte
+		lastErr = retryTransfer(ctx, func() error {
+			resp, err := getReleaseFile(ctx, httpClient, base, "latest.json", allowInsecure, 0, "")
+			if err != nil {
+				return err
+			}
+			defer resp.Body.Close()
+			body, err = io.ReadAll(io.LimitReader(resp.Body, maxManifestHTTPBytes+1))
+			if err != nil {
+				return transferError("read", "latest.json", err)
+			}
+			if len(body) > maxManifestHTTPBytes {
+				return errors.New("latest.json exceeds maximum allowed size")
+			}
+			return nil
+		})
+		if lastErr != nil {
+			if ctx.Err() != nil {
+				break
+			}
 			continue
 		}
 		return body, base, nil
@@ -1072,14 +1082,18 @@ const progressInterval = 250 * time.Millisecond
 // progressWriter counts bytes as they are written and reports the running total, at most once
 // per progressInterval.
 type progressWriter struct {
-	done   int64
-	last   time.Time
-	report func(done int64)
+	done, reported, total int64
+	last                  time.Time
+	report                func(done int64)
 }
 
 func (p *progressWriter) Write(b []byte) (int, error) {
 	p.done += int64(len(b))
+	if p.report == nil || p.done <= p.reported || p.done > p.total {
+		return len(b), nil
+	}
 	if now := time.Now(); now.Sub(p.last) >= progressInterval {
+		p.reported = p.done
 		p.last = now
 		p.report(p.done)
 	}
@@ -1096,15 +1110,16 @@ func downloadStatus(writeStat func(state.UpdateStatus), ver, layer string, total
 	return report
 }
 
+// RFC 9110 entity-tag without the weak prefix, as required by If-Range.
+var strongETag = regexp.MustCompile(`^"[!#-~\x80-\xff]*"$`)
+
 func downloadVerified(ctx context.Context, httpClient *http.Client, baseURL, relPath, expectedSHA string, expectedSize int64, allowInsecure bool, onProgress func(done int64)) (string, error) {
 	if err := manifest.ValidateRelativeURL(relPath); err != nil {
-		return "", err
+		return "", errors.New("invalid release path")
 	}
-	resp, err := getReleaseFile(ctx, httpClient, baseURL, relPath, allowInsecure)
-	if err != nil {
-		return "", err
+	if expectedSize < 0 || expectedSize == math.MaxInt64 {
+		return "", errors.New("invalid download size")
 	}
-	defer resp.Body.Close()
 
 	tmp, err := os.CreateTemp("", "zan-dl-*")
 	if err != nil {
@@ -1120,16 +1135,62 @@ func downloadVerified(ctx context.Context, httpClient *http.Client, baseURL, rel
 	}()
 
 	h := sha256.New()
-	sinks := []io.Writer{tmp, h}
-	if onProgress != nil {
-		sinks = append(sinks, &progressWriter{last: time.Now(), report: onProgress})
-	}
-	n, err := io.Copy(io.MultiWriter(sinks...), io.LimitReader(resp.Body, expectedSize+1))
+	progress := &progressWriter{last: time.Now(), report: onProgress, total: expectedSize}
+	var etag string
+	err = retryTransfer(ctx, func() error {
+		resp, err := getReleaseFile(ctx, httpClient, baseURL, relPath, allowInsecure, progress.done, etag)
+		if err != nil {
+			return err
+		}
+		defer resp.Body.Close()
+		if resp.StatusCode == http.StatusPartialContent {
+			// We always request the entire remaining suffix. Reject ambiguous,
+			// shifted or wrong-sized responses before appending a single byte.
+			want := fmt.Sprintf("bytes %d-%d/%d", progress.done, expectedSize-1, expectedSize)
+			if ranges := resp.Header.Values("Content-Range"); len(ranges) != 1 || ranges[0] != want {
+				return fmt.Errorf("invalid Content-Range for %s", relPath)
+			}
+		} else {
+			if progress.done != 0 {
+				// Range ignored or If-Range no longer matches. Keep the last
+				// reported high-water mark while replaying the prefix.
+				if err := tmp.Truncate(0); err != nil {
+					return err
+				}
+				if _, err := tmp.Seek(0, io.SeekStart); err != nil {
+					return err
+				}
+				h.Reset()
+				progress.done = 0
+			}
+			etag = resp.Header.Get("ETag")
+			if !strongETag.MatchString(etag) {
+				etag = ""
+			}
+		}
+
+		remaining := expectedSize - progress.done
+		_, err = io.Copy(io.MultiWriter(tmp, h, progress), io.LimitReader(resp.Body, remaining+1))
+		if progress.done > expectedSize {
+			return fmt.Errorf("download size mismatch for %s: got %d want %d", relPath, progress.done, expectedSize)
+		}
+		if err != nil {
+			var disk *os.PathError
+			if errors.As(err, &disk) || errors.Is(err, io.ErrShortWrite) {
+				return fmt.Errorf("write %s failed", relPath)
+			}
+			if progress.done == expectedSize {
+				return fmt.Errorf("transfer %s: %s", relPath, classifyTransportError(err))
+			}
+			return transferError("transfer", relPath, err)
+		}
+		if progress.done != expectedSize {
+			return transient{fmt.Errorf("download size mismatch for %s: got %d want %d", relPath, progress.done, expectedSize)}
+		}
+		return nil
+	})
 	if err != nil {
-		return "", fmt.Errorf("transfer %s failed", relPath)
-	}
-	if n != expectedSize {
-		return "", fmt.Errorf("download size mismatch for %s: got %d want %d", relPath, n, expectedSize)
+		return "", err
 	}
 	gotSHA := hex.EncodeToString(h.Sum(nil))
 	if gotSHA != expectedSHA {
@@ -1140,36 +1201,6 @@ func downloadVerified(ctx context.Context, httpClient *http.Client, baseURL, rel
 	}
 	cleanup = false
 	return tmpPath, nil
-}
-
-// Request errors reach status files and fallback logs. Keep mirror URLs and transport
-// error strings (which can themselves contain URLs) out of those diagnostics.
-func getReleaseFile(ctx context.Context, client *http.Client, baseURL, relPath string, allowInsecure bool) (*http.Response, error) {
-	if err := validateBaseURL(baseURL, allowInsecure); err != nil {
-		return nil, err
-	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, strings.TrimRight(baseURL, "/")+"/"+relPath, nil)
-	if err != nil {
-		return nil, fmt.Errorf("GET %s: invalid request", relPath)
-	}
-	if relPath == "latest.json" {
-		req.Header.Set("Cache-Control", "no-cache")
-	}
-	resp, err := client.Do(req)
-	if err != nil {
-		if errors.Is(err, context.DeadlineExceeded) {
-			return nil, fmt.Errorf("GET %s: %w", relPath, context.DeadlineExceeded)
-		}
-		if errors.Is(err, context.Canceled) {
-			return nil, fmt.Errorf("GET %s: %w", relPath, context.Canceled)
-		}
-		return nil, fmt.Errorf("GET %s: request failed", relPath)
-	}
-	if resp.StatusCode != http.StatusOK {
-		resp.Body.Close()
-		return nil, fmt.Errorf("GET %s: HTTP %d", relPath, resp.StatusCode)
-	}
-	return resp, nil
 }
 
 func validateBaseURL(raw string, allowInsecure bool) error {
