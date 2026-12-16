@@ -1,5 +1,6 @@
 import "headless"
 import "lg"
+import "json"
 import "shell_ui"
 import "signals"
 import "ui"
@@ -96,6 +97,9 @@ fn site_action_tile(
   }, disabled=disabled)
 }
 
+#derive(Json)
+struct ToolbarPanelExtension { id : String; topToolbar : Bool }
+
 fn site_extension_tile(slot : view::View, store : SidebarStore, ext_by : () -> ExtensionItem, width : () -> Double, dark_by~ : () -> Bool) -> Unit {
   let _ = slot.rigid()
   let button = headless::button(
@@ -105,8 +109,15 @@ fn site_extension_tile(slot : view::View, store : SidebarStore, ext_by : () -> E
       let e = signals::untracked(ext_by)
       if !e.enabled { return }
       let (x, y, w, h) = v.rect()
-      store.extensions_menu_open.set(false)
-      (store.invoke)("triggerExtensionAction", json_obj_extension_trigger(e.id, x.to_int(), y.to_int(), w.to_int(), h.to_int()))
+      let params = if store.overlay_intent.untracked() == "siteControls" {
+        // Finish restoring overlay focus before the extension bubble opens.
+        ov_close(store)
+        json::to_string(ToolbarPanelExtension::{ id: e.id, topToolbar: true })
+      } else {
+        store.extensions_menu_open.set(false)
+        json_obj_extension_trigger(e.id, x.to_int(), y.to_int(), w.to_int(), h.to_int())
+      }
+      (store.invoke)("triggerExtensionAction", params)
     },
     fn(b : view::View, btn : headless::Button) -> Unit {
       let hover_t = shell_ui::shell_fade(b, fn() { !btn.disabled() && (btn.hovered() || btn.pressed()) })

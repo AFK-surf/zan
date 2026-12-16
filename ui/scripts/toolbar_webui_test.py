@@ -22,7 +22,9 @@ assert len(buttons) == 13
 controls = [f"bool IsWebUI{name}Enabled()" for name in buttons + ["Toolbar", "ToolbarFully"]]
 policy = extract_braced(src, "bool UsesInitialWebUIForToolbar()")
 hooks = (ZAN_DIR / "zan_hooks.cc").read_text()
-hidden = extract_braced(hooks, "bool IsTopToolbarHiddenForBrowser(")
+hidden = "".join(extract_braced(hooks, "bool " + name + "(") for name in (
+    "IsTopToolbarHiddenForBrowser", "IsNativeTopToolbarActiveForBrowser",
+    "IsViewsToolbarHiddenForBrowser"))
 suppress = extract_braced(presenter, "bool OmniboxPopupPresenterBase::ShouldSuppressZanPopup()")
 aim_feature = extract_braced(omnibox, "bool IsAimPopupFeatureEnabled()")
 apply = extract_braced(presenter, "void OmniboxPopupPresenterBase::ApplyWebUIContentCreationStrategy(")
@@ -36,6 +38,10 @@ struct BrowserWindowInterface {
   bool member = false;
 };
 namespace zan {
+auto& NativeTopToolbars() {
+  static std::map<const BrowserWindowInterface*, bool> active;
+  return active;
+}
 bool shell = true, show = false;
 bool IsShellEnabled() { return shell; }
 bool IsTopToolbarHiddenByDefault() { return shell && !show; }
@@ -104,7 +110,8 @@ int main() {
       for (auto kind : {OmniboxPopupState::kClassic, OmniboxPopupState::kFull,
                         OmniboxPopupState::kAim}) {
         presenter.kind = kind;
-        bool blocked = kind == OmniboxPopupState::kAim ? zan::shell : on_demand;
+        const bool blocked = on_demand ||
+            (kind == OmniboxPopupState::kAim && zan::shell);
         assert(presenter.ShouldSuppressZanPopup() == blocked);
         presenter.ApplyWebUIContentCreationStrategy(false);
         assert(presenter.selected == (blocked ? Strategy::kOnDemand : Strategy::kEager));
@@ -114,7 +121,17 @@ int main() {
     };
     check(replaced);
     zan::ToolbarHiddenMap()[&normal] = false;
+    assert(!zan::IsNativeTopToolbarActiveForBrowser(&normal));
+    check(false);  // Visible Views fallback.
+    zan::NativeTopToolbars()[&normal] = true;
+    assert(!zan::IsTopToolbarHiddenForBrowser(&normal));
+    assert(zan::IsNativeTopToolbarActiveForBrowser(&normal));
+    check(true);  // Same visible row, all popup kinds suppressed.
+    bar.browser = &popup;
     check(false);
+    bar.browser = &normal;
+    zan::NativeTopToolbars().clear();
+    check(false);  // Detached, Views can open Classic and Full again.
     assert(UsesInitialWebUIForToolbar() == allowed);
     normal.member = true;
     check(zan::shell);

@@ -2,7 +2,6 @@
 
 #include "chrome/browser/ui/zan/zan_compact_header_policy.h"
 #include "chrome/browser/ui/zan/zan_invar_mount.h"
-#include "chrome/browser/ui/zan/zan_little_zan_policy.h"
 #include "chrome/browser/ui/zan/zan_switches.h"
 #include "chrome/browser/ui/zan/zan_win_layout_policy.h"
 
@@ -138,7 +137,9 @@ void SyncChildFlyoutRegion(HWND child,
   // Keep the DWM caption controls outside the child even with the menu up.
   if (clip_top_px > 0 || caption_width) {
     HRGN clip = caption_width
-                    ? CreateRectRgn(px_w - caption_width, 0, px_w, caption_height)
+                    ? CreateRectRgn(caption_width < 0 ? 0 : px_w - caption_width, 0,
+                                    caption_width < 0 ? -caption_width : px_w,
+                                    caption_height)
                     : CreateRectRgn(0, clip_top_px, px_w, px_h);
     const bool ok = clip && CombineRgn(top_half, top_half, clip,
                                        caption_width ? RGN_DIFF : RGN_AND) != ERROR;
@@ -619,7 +620,9 @@ void PositionChildHwnd(views::NativeViewHost* host,
                                                     : std::lround(px));
       };
       if (caption_width_dip) {
-        desired.caption_width = radius_px(caption_width_dip);
+        desired.caption_width = caption_width_dip < 0
+                                    ? -radius_px(-caption_width_dip)
+                                    : radius_px(caption_width_dip);
         desired.caption_height = radius_px(topbar_bottom_dip);
       }
       desired.top_r_px = radius_px(flyout_top_radius_dip);
@@ -939,14 +942,15 @@ void SyncInvarNativeViewBoundsPlatform(views::NativeViewHost* host,
                                        bool flyout_active,
                                        bool composited_corners,
                                        bool force_raise,
-                                       int caption_width_dip) {
+                                       int caption_width_dip,
+                                       int caption_height_dip) {
   if (!host || !native_view) {
     return;
   }
   PositionChildHwnd(host, static_cast<HWND>(native_view),
                     flyout_top_radius_dip, flyout_bottom_radius_dip,
                     flyout_active, force_raise, composited_corners,
-                    caption_width_dip ? kLittleZanBarHeight : 0, caption_width_dip);
+                    caption_height_dip, caption_width_dip);
 }
 
 void SyncEmptyNtpBoundsPlatform(views::NativeViewHost* host,

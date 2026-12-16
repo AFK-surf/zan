@@ -62,6 +62,8 @@
 #include "chrome/browser/ui/zan/zan_favicon_fetcher.h"
 #include "chrome/browser/ui/zan/zan_favicon_policy.h"
 #include "chrome/browser/ui/zan/zan_invar_loader.h"
+#include "chrome/browser/ui/zan/zan_invar_top_toolbar.h"
+#include "chrome/browser/ui/zan/zan_top_toolbar_host_policy.h"
 #include "chrome/browser/ui/zan/zan_little_zan_policy.h"
 #if BUILDFLAG(IS_MAC)
 #include "chrome/browser/ui/zan/zan_remote_gpu_mac.h"
@@ -2363,6 +2365,7 @@ base::DictValue ZanInvarSidebar::FlushAndBuildOverlaySnapshot(
   snapshot_coalesce_timer_.Stop();
   snapshot_gate_.ClearPending();
   base::DictValue snap = BuildSnapshot();
+  SyncTopToolbar(snap);
   if (surface_id_ > 0 && ZanInvarLoader::ForSidebar()->is_loaded()) {
     std::optional<std::string> encoded = base::WriteJson(snap);
     if (encoded) {
@@ -2425,6 +2428,79 @@ void ZanInvarSidebar::SetInsets(int top_inset, int leading_inset) {
   }
 }
 
+void ZanInvarSidebar::SyncTopToolbar(const base::DictValue& snapshot) {
+  if (IsAttached())
+    UpdateTopToolbar(browser_, weak_factory_.GetWeakPtr(), snapshot);
+}
+
+void ZanInvarSidebar::CloseTopToolbarPopups(views::View* anchor) {
+  auto weak = weak_factory_.GetWeakPtr();
+  if (extensions_bridge_)
+    extensions_bridge_->CloseActivePopup(anchor);
+  if (weak && shell_view_ && shell_view_->overlay())
+    shell_view_->overlay()->HideHostIntent("siteControls");
+}
+
+bool ZanInvarSidebar::RunTopToolbarIntent(ToolbarIntent intent,
+                                          const std::string& id,
+                                          views::View* anchor,
+                                          const gfx::Rect& overlay_rect) {
+  using enum ToolbarIntent;
+  auto* browser = GetActiveBrowser();
+  if (!shell_view_ || !browser || browser != browser_)
+    return false;
+  auto* model = browser->GetTabStripModel();
+  if (!model)
+    return false;
+  switch (intent) {
+    case kSidebar:
+      return shell_view_->HandleBrowserShortcut("toggle_sidebar");
+    case kBack:
+    case kForward:
+    case kReload:
+    case kStop: {
+      base::DictValue args;
+      args.Set("command", intent == kBack      ? "back"
+                          : intent == kForward ? "forward"
+                          : intent == kReload  ? "reload"
+                                               : "stop");
+      HandleInvokeJson(0, 0, "executeCommand", base::WriteJson(args).value());
+      return true;
+    }
+    case kCopy:
+      shell_view_->CopyCurrentUrl(base::NullCallback());
+      return true;
+    case kSplit:
+      return ToggleSplitAtIndex(model, model->active_index());
+    case kExtension:
+      return extensions_bridge_ &&
+             extensions_bridge_->TriggerAction(browser, id, anchor);
+    case kAddress:
+    case kSite:
+    case kExtensions: {
+      if (!shell_view_->overlay())
+        return false;
+      base::DictValue request;
+      request.Set("kind", "cmdk");
+      request.Set("scope", "all");
+      request.Set("targetWindowId", window_id_);
+      request.Set("intent", intent == kAddress ? "navigate" : "siteControls");
+      if (intent == kAddress) {
+        auto* wc = model->GetActiveWebContents();
+        if (wc && !IsEmptyPlaceholderTab(wc))
+          request.Set("initialQuery", wc->GetVisibleURL().spec());
+      }
+      base::DictValue bounds;
+      bounds.Set("x", overlay_rect.x());
+      bounds.Set("y", overlay_rect.y());
+      bounds.Set("w", overlay_rect.width());
+      bounds.Set("h", overlay_rect.height());
+      request.Set("anchor", std::move(bounds));
+      return shell_view_->overlay()->Show(std::move(request));
+    }
+  }
+}
+
 void ZanInvarSidebar::PushSnapshot() {
   snapshot_coalesce_timer_.Stop();
   snapshot_gate_.ClearPending();
@@ -2438,6 +2514,7 @@ void ZanInvarSidebar::PushSnapshot() {
   }
   ++snapshot_counters_.push_builds;
   base::DictValue snap = BuildSnapshot();
+  SyncTopToolbar(snap);
   std::optional<std::string> encoded = base::WriteJson(snap);
   if (!encoded) {
     return;
@@ -4092,11 +4169,20 @@ void ZanInvarSidebar::HandleInvokeJson(uint64_t req_id,
     const int y = params.FindInt("y").value_or(0);
     const int w = params.FindInt("w").value_or(28);
     const int h = params.FindInt("h").value_or(28);
-    views::View* anchor = shell_view_->PrepareExtensionPopupAnchor(x, y, w, h);
-    const bool ok =
-        extensions_bridge_->TriggerAction(active_browser, *ext_id, anchor);
-    Reply(reply_surface_id, req_id, ok,
-          ok ? base::Value(true) : base::Value("extension_action_failed"));
+    auto weak = weak_factory_.GetWeakPtr();
+    const bool toolbar = params.FindBool("topToolbar").value_or(false);
+    if (toolbar && shell_view_->overlay())
+      shell_view_->overlay()->HideHostIntent("siteControls");
+    if (!weak)
+      return;
+    views::View* anchor = toolbar ? TopToolbarPopupAnchor(browser_)
+                                  : shell_view_->PrepareExtensionPopupAnchor(x, y, w, h);
+    const bool ok = anchor && extensions_bridge_ &&
+                    active_browser == GetActiveBrowser() &&
+                    extensions_bridge_->TriggerAction(active_browser, *ext_id, anchor);
+    if (weak)
+      Reply(reply_surface_id, req_id, ok,
+            ok ? base::Value(true) : base::Value("extension_action_failed"));
     return;
   }
 

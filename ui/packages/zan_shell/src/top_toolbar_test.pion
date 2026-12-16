@@ -407,7 +407,7 @@ test "top_toolbar dynamic contrast == 0 across gradients, hover/press washes, ex
     cases.push(("private", shell_ui::TopToolbarState::{ ..base_dark, is_private: true, is_paper: false }))
 
     // P1-5: Light red-to-blue 2-stop gradient, worst-case mid-grays (#777777, #929292), extreme black/white frameBg,
-    // and wild white-to-black gradient (uses uniform full-bar veil so ALL icons & text share one physical ground).
+    // and wild white-to-black gradient (uses the same contrast veil behind all controls).
     let red_blue = proto::SpaceTheme::{
       points: [
         proto::SpaceThemePoint::{ x: 0.1, y: 0.5, rgba: 0xFF3B30FFL },
@@ -466,6 +466,13 @@ test "top_toolbar dynamic contrast == 0 across gradients, hover/press washes, ex
       // Verify mathematical true-alpha contrast >= 4.5:1 for BOTH primary & secondary inks (covering vector nav
       // icons Back/Reload as well as text & extension monograms) on every stop + hover/monogram wash + bar_veil.
       let (_, bd, pi, si, ci, bv, _) = shell_ui::top_toolbar_compute_palette(state)
+      if bv != 0L {
+        for layer in t.drawn() {
+          if layer.ground == bv {
+            debug_assert(layer.y > 0.0 && layer.y + layer.h < 40.0, "contrast veil must stay off the frame edges")
+          }
+        }
+      }
       let hw = if state.is_private { shell_ui::SHELL_PRIVATE_HOVER } else { shell_ui::shell_wash_hover(bd) }
       let mw = shell_ui::shell_wash(bd)
       for raw_stop in shell_ui::top_toolbar_frame_stops(state) {
@@ -790,5 +797,58 @@ test "top_toolbar real zan_pion_detach clears routes & diagnostics and same-wid 
     debug_assert(!top_toolbars_by_wid.contains(wid) && !diagnostic_surfaces.contains(wid), "final zan_pion_detach cleans routes & diagnostics")
     t.dispose()
     surface_closed_tell.v = keep_closed
+  })
+}
+
+test "top_toolbar opens Site Controls below the client anchor and closes on Escape" {
+  with_zan_test_globals(fn() {
+    for dark in [false, true] {
+      let (t, store) = ap_open("siteControls", "{\"x\":912,\"y\":4,\"w\":32,\"h\":32}", 1040.0, dark~)
+      let panel = t.get(.Dialog, label="Site Controls")
+      debug_assert(panel.rect.1 >= 36.0 && (panel.rect.0 + panel.rect.2 - 944.0).abs() < 1.0, "panel hangs below the toolbar button")
+      debug_assert(store.extensions_menu_open.untracked(), "extension grid is open")
+      t.key(ui::key_escape)
+      t.run_for(250.0)
+      debug_assert(!store.extensions_menu_open.untracked(), "Escape dismisses the panel")
+      t.dispose()
+    }
+  })
+}
+
+test "top_toolbar live frame follows unmodified gradient stops, Paper and grain across previews" {
+  with_zan_test_globals(fn() {
+    let gradient = tt_must_parse("{\"frameResolved\":true,\"darkMode\":false,\"isPaper\":false,\"paperNoise\":true,\"spaceTheme\":{\"grain\":0.375,\"points\":[{\"color\":\"#123456\"},{\"color\":\"#789ABC\"},{\"color\":\"#DEFF00\"}]}}")
+    debug_assert(shell_ui::top_toolbar_frame_stops(gradient) == [0x123456FFL, 0x789ABCFFL, 0xDEFF00FFL], "resolved stops must not be tinted twice")
+    debug_assert(!shell_ui::top_toolbar_uses_paper(gradient) && gradient.space_theme.grain == 0.375 && gradient.paper_noise, "custom preview grain")
+    let sig = signals::signal(gradient)
+    let t = ui::Tester::tree(fn(root) { build_top_toolbar_surface(root, sig, fn(_, _) { () }) }, w=1000.0, h=40.0, theme=lg::ui_theme)
+    t.draw()
+    let paper = tt_must_parse("{\"frameResolved\":true,\"darkMode\":true,\"isPaper\":true,\"paperNoise\":true,\"accentHex\":\"#ff0000\",\"spaceTheme\":{\"mode\":\"dark\",\"grain\":0.0,\"points\":[{\"color\":\"#191919\"}]}}")
+    sig.set(paper)
+    t.draw()
+    debug_assert(shell_ui::top_toolbar_uses_paper(paper) && shell_ui::top_toolbar_effective_dark(paper), "live Paper overrides saved color points")
+    debug_assert(shell_ui::top_toolbar_frame_stops(paper) == [0x191919FFL] && paper.paper_noise && paper.space_theme.grain == 0.0, "old gradient and grain cleared")
+    let solid = tt_must_parse("{\"frameResolved\":true,\"frameBg\":\"#aa5500\",\"isPaper\":false,\"paperNoise\":false}")
+    sig.set(solid)
+    t.draw()
+    debug_assert(!shell_ui::top_toolbar_uses_paper(solid) && !solid.paper_noise && shell_ui::top_toolbar_frame_stops(solid) == [0xAA5500FFL], "solid clears Paper noise")
+    t.dispose()
+  })
+}
+
+test "top_toolbar closes the site overlay before opening the extension bubble" {
+  with_zan_test_globals(fn() {
+    let calls : Array[String] = []
+    let store = SidebarStore::new(92, fn(m,p) {
+      if m == "overlayClose" || m == "triggerExtensionAction" { calls.push(m) }
+    }, fn(_,_,_,_) { () })
+    let snap = parse_snapshot_json(ap_overlay_json("siteControls", "{\"x\":912,\"y\":0,\"w\":32,\"h\":40}"))
+    store.apply_snapshot(SidebarSnapshot::{ ..snap, extensions: extension_fixture(1,0,0).extensions })
+    let t = ui::Tester::tree(fn(root) { build_overlay_view(root, store) }, w=1040.0, h=840.0, platform=3, keys=3, theme=lg::ui_theme)
+    t.run_for(250.0)
+    t.click(.Button, label="Tool 0")
+    t.run_for(120.0)
+    debug_assert(calls == ["overlayClose", "triggerExtensionAction"], "focus restored before opening bubble: " + calls.join(","))
+    t.dispose()
   })
 }

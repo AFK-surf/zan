@@ -219,6 +219,20 @@ void SetTopToolbarHiddenForBrowser(const BrowserWindowInterface* browser,
   ToolbarHiddenMap()[browser] = hidden;
 }
 
+namespace {
+auto& NativeTopToolbars() {
+  static base::NoDestructor<std::set<const BrowserWindowInterface*>> active;
+  return *active;
+}
+}  // namespace
+
+void SetNativeTopToolbar(const BrowserWindowInterface* browser, bool active) {
+  if (active)
+    NativeTopToolbars().insert(browser);
+  else
+    NativeTopToolbars().erase(browser);
+}
+
 bool IsTopToolbarHiddenForBrowser(const BrowserWindowInterface* browser) {
   if (!browser || !IsShellEnabled() ||
       browser->GetType() != BrowserWindowInterface::TYPE_NORMAL) {
@@ -232,6 +246,15 @@ bool IsTopToolbarHiddenForBrowser(const BrowserWindowInterface* browser) {
     return it->second;
   }
   return IsTopToolbarHiddenByDefault();
+}
+
+bool IsNativeTopToolbarActiveForBrowser(const BrowserWindowInterface* browser) {
+  return NativeTopToolbars().contains(browser);
+}
+
+bool IsViewsToolbarHiddenForBrowser(const BrowserWindowInterface* browser) {
+  return IsTopToolbarHiddenForBrowser(browser) ||
+         IsNativeTopToolbarActiveForBrowser(browser);
 }
 
 void SetSidebarModeForBrowser(const BrowserWindowInterface* browser,
@@ -280,6 +303,7 @@ void ClearTopToolbarStateForBrowser(const BrowserWindowInterface* browser) {
   if (!browser) {
     return;
   }
+  NativeTopToolbars().erase(browser);
   ToolbarHiddenMap().erase(browser);
   SidebarModeMap().erase(browser);
   SidebarSideMap().erase(browser);
@@ -329,7 +353,7 @@ bool TryHandleBrowserShortcut(const BrowserWindowInterface* browser,
   const bool block_fallback =
       (command_id == IDC_FOCUS_SEARCH || command_id == IDC_FOCUS_LOCATION ||
        command_id == IDC_FOCUS_TOOLBAR || command_id == IDC_NEW_TAB) &&
-      IsTopToolbarHiddenForBrowser(browser);
+      IsViewsToolbarHiddenForBrowser(browser);
   const char* action = command_id == IDC_FOCUS_TOOLBAR && block_fallback
                            ? "focus_location"
                            : MapCommandIdToAction(command_id);

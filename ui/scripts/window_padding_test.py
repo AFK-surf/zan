@@ -7,7 +7,7 @@ import sys
 import tempfile
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from cpp_host_harness import cxx_command  # noqa: E402
+from cpp_host_harness import cxx_command, extract_braced  # noqa: E402
 from patch_sources import patch_source  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -22,10 +22,27 @@ def region_block(chromium):
 def generate(chromium):
     template = Path(__file__).with_suffix('.cc.in').read_text()
     source = (chromium / FRAME).read_text() if chromium else patch_source(FRAME.as_posix())
-    start = source.index('  const bool page_frame_owns_top_edge =')
-    end = source.index('!page_frame_owns_top_edge);', start) + len('!page_frame_owns_top_edge);')
-    return template.replace('/* REGION_LAYOUT */', region_block(chromium)).replace(
-        '/* SEPARATOR_LAYOUT */', source[start:end])
+    def statement(text, begin, after=None):
+        start = text.index(begin)
+        end = text.index(after, start) if after else start
+        return text[start:text.index(';', end) + 1]
+
+    contents = FRAME.parent.parent / 'multi_contents_view.cc'
+    mcv = (chromium / contents).read_text() if chromium else patch_source(contents.as_posix())
+    hooks = (ROOT / 'engine/overlay/chrome/browser/ui/zan/zan_hooks.cc').read_text()
+    start = source.index('    if (native) {', source.index('auto* native = zan::PrepareTopToolbar('))
+    blocks = {
+        'REGION_LAYOUT': region_block(chromium),
+        'SEPARATOR_LAYOUT': statement(source, '  const bool page_frame_owns_top_edge =',
+                                      'SetShouldShowTopSeparator('),
+        'NATIVE_LAYOUT': source[start:source.index(' else if (toolbar_visible)', start)],
+        'TOP_SEPARATOR': statement(source, '    const bool show_separator = layout_data_->separator_info.'),
+        'PAGE_INSET': statement(mcv, '  const int zan_top_inset ='),
+        'VIEWS_HIDDEN': extract_braced(hooks, 'bool IsViewsToolbarHiddenForBrowser('),
+    }
+    for key, block in blocks.items():
+        template = template.replace('/* ' + key + ' */', block)
+    return template
 
 if __name__ == '__main__':
     parser = argparse.ArgumentParser()

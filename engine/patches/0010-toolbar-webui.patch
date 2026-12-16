@@ -183,7 +183,7 @@ index 711ea22906dce445e37fac93e44def11c1af3026..c4888c58d60b9e804e6a4fe5c0b18b33
      "//chrome/browser/ui/webui/omnibox_popup",
      "//chrome/browser/ui/webui/searchbox",
 diff --git a/chrome/browser/ui/views/omnibox/omnibox_popup_presenter_base.cc b/chrome/browser/ui/views/omnibox/omnibox_popup_presenter_base.cc
-index 1861314950d450af5cc81aecd0d11398390fe577..ef9d11651b581f1d88168442f93e33554264768c 100644
+index 1861314950d450af5cc81aecd0d11398390fe577..23ebf3e7f11d354f32a206cb3043ced402420173 100644
 --- a/chrome/browser/ui/views/omnibox/omnibox_popup_presenter_base.cc
 +++ b/chrome/browser/ui/views/omnibox/omnibox_popup_presenter_base.cc
 @@ -29,20 +29,22 @@
@@ -224,7 +224,7 @@ index 1861314950d450af5cc81aecd0d11398390fe577..ef9d11651b581f1d88168442f93e3355
 +  return (GetSharedPopupKind() == OmniboxPopupState::kAim &&
 +          zan::IsShellEnabled()) ||
 +         (location_bar_ &&
-+          zan::IsTopToolbarHiddenForBrowser(location_bar_->GetBrowser()));
++          zan::IsViewsToolbarHiddenForBrowser(location_bar_->GetBrowser()));
 +}
 +
  void OmniboxPopupPresenterBase::Show() {
@@ -430,7 +430,7 @@ index 3868c81ddb6935097ff47f663cfb9534fc4c3e48..ca329a7d3b632cf568b8837bc987e361
  
    if (toolkit_views) {
 diff --git a/chrome/browser/ui/views/location_bar/location_bar_view.cc b/chrome/browser/ui/views/location_bar/location_bar_view.cc
-index 0bf5b0e521edb4bf56e6eacac405eca784589206..e1679942fde83ef3575669b3a6cc44c4f98ececf 100644
+index 0bf5b0e521edb4bf56e6eacac405eca784589206..fe208ddd9f07d95ad1465d6240e8b3a14ac6447c 100644
 --- a/chrome/browser/ui/views/location_bar/location_bar_view.cc
 +++ b/chrome/browser/ui/views/location_bar/location_bar_view.cc
 @@ -3,6 +3,8 @@
@@ -446,7 +446,7 @@ index 0bf5b0e521edb4bf56e6eacac405eca784589206..e1679942fde83ef3575669b3a6cc44c4
  
  void LocationBarView::FocusLocation(bool is_user_initiated,
                                      bool clear_focus_if_failed) {
-+  if (zan::IsTopToolbarHiddenForBrowser(browser_)) {
++  if (zan::IsViewsToolbarHiddenForBrowser(browser_)) {
 +    return;
 +  }
    if (is_full_webui_omnibox_) {
@@ -457,7 +457,7 @@ index 0bf5b0e521edb4bf56e6eacac405eca784589206..e1679942fde83ef3575669b3a6cc44c4
  
  bool LocationBarView::IsDrawn() const {
 -  return View::IsDrawn();
-+  return !zan::IsTopToolbarHiddenForBrowser(browser_) && View::IsDrawn();
++  return !zan::IsViewsToolbarHiddenForBrowser(browser_) && View::IsDrawn();
  }
  
  bool LocationBarView::IsFullscreen() const {
@@ -465,7 +465,7 @@ index 0bf5b0e521edb4bf56e6eacac405eca784589206..e1679942fde83ef3575669b3a6cc44c4
  }
  
  void LocationBarView::FocusSearch() {
-+  if (zan::IsTopToolbarHiddenForBrowser(browser_)) {
++  if (zan::IsViewsToolbarHiddenForBrowser(browser_)) {
 +    return;
 +  }
    // This is called by keyboard accelerator, so it's user-initiated.
@@ -475,7 +475,7 @@ index 0bf5b0e521edb4bf56e6eacac405eca784589206..e1679942fde83ef3575669b3a6cc44c4
  
  void LocationBarView::ShowContextMenu(const gfx::Point& p,
                                        ui::mojom::MenuSourceType source_type) {
-+  if (zan::IsTopToolbarHiddenForBrowser(browser_)) {
++  if (zan::IsViewsToolbarHiddenForBrowser(browser_)) {
 +    return;
 +  }
    omnibox_view_->ShowContextMenu(p, source_type);
@@ -522,7 +522,7 @@ index 0bf5b0e521edb4bf56e6eacac405eca784589206..e1679942fde83ef3575669b3a6cc44c4
 +  // notifying observers of the rejected transition back to kNone.
 +  if ((new_state == OmniboxPopupState::kAim && zan::IsShellEnabled()) ||
 +      (new_state != OmniboxPopupState::kNone &&
-+       zan::IsTopToolbarHiddenForBrowser(browser_))) {
++       zan::IsViewsToolbarHiddenForBrowser(browser_))) {
 +    GetOmniboxController()->popup_state_manager()->RejectPopupState(new_state);
 +    return;
 +  }
@@ -557,7 +557,7 @@ index 0bf5b0e521edb4bf56e6eacac405eca784589206..e1679942fde83ef3575669b3a6cc44c4
  }
  
  bool LocationBarView::OpenContextMenu() {
-+  if (zan::IsTopToolbarHiddenForBrowser(browser_)) {
++  if (zan::IsViewsToolbarHiddenForBrowser(browser_)) {
 +    return false;
 +  }
    if (browser_ && ShouldShowAddContextButton()) {
@@ -610,7 +610,7 @@ index 18b9744563ea9522aba8df9586b4d537232936e4..b8407f003a984d0d24faebc64c578cf0
        /*content_delegate=*/this, /*sizer=*/this, /*config=*/config(),
        location_bar(), controller(), std::move(contents));
 diff --git a/chrome/browser/ui/views/omnibox/omnibox_popup_view_webui.cc b/chrome/browser/ui/views/omnibox/omnibox_popup_view_webui.cc
-index e2406ab8041f4898535df2bd2528798efcb26fdd..c64a1e53e0bed0afdf4da4b20ebdf76a84b8ef40 100644
+index e2406ab8041f4898535df2bd2528798efcb26fdd..28ac18a3827fe3a02e4624fdfcd10dcc10bbb042 100644
 --- a/chrome/browser/ui/views/omnibox/omnibox_popup_view_webui.cc
 +++ b/chrome/browser/ui/views/omnibox/omnibox_popup_view_webui.cc
 @@ -3,6 +3,7 @@
@@ -625,7 +625,7 @@ index e2406ab8041f4898535df2bd2528798efcb26fdd..c64a1e53e0bed0afdf4da4b20ebdf76a
    const bool has_results_or_chips =
        has_results || (contextual_chips_feature_enabled && has_contextual_chips);
    const bool should_be_visible =
-+      !(location_bar_ && zan::IsTopToolbarHiddenForBrowser(
++      !(location_bar_ && zan::IsViewsToolbarHiddenForBrowser(
 +                            location_bar_->GetBrowser())) &&
        controller()->popup_state_manager()->popup_state() !=
            OmniboxPopupState::kAim &&
@@ -641,7 +641,7 @@ index e2406ab8041f4898535df2bd2528798efcb26fdd..c64a1e53e0bed0afdf4da4b20ebdf76a
        // Set the request time to now when the popup is first shown. This ensures
        // that latency is measured from the user interaction to show, even if the
 diff --git a/chrome/browser/ui/views/omnibox/omnibox_popup_view_views.cc b/chrome/browser/ui/views/omnibox/omnibox_popup_view_views.cc
-index 9068bee343264ff56fccbc38fed819813fa034b1..5cbc71342aca2b57917936eff91f55fbd367cee5 100644
+index 9068bee343264ff56fccbc38fed819813fa034b1..f8e96cc7a37307c6d145662d78c5e24568f1108e 100644
 --- a/chrome/browser/ui/views/omnibox/omnibox_popup_view_views.cc
 +++ b/chrome/browser/ui/views/omnibox/omnibox_popup_view_views.cc
 @@ -25,6 +25,7 @@
@@ -657,7 +657,7 @@ index 9068bee343264ff56fccbc38fed819813fa034b1..5cbc71342aca2b57917936eff91f55fb
    const auto* autocomplete_controller = controller()->autocomplete_controller();
    const bool should_be_open =
 +      (!location_bar_view_ ||
-+       !zan::IsTopToolbarHiddenForBrowser(location_bar_view_->GetBrowser())) &&
++       !zan::IsViewsToolbarHiddenForBrowser(location_bar_view_->GetBrowser())) &&
        controller()->popup_state_manager()->popup_state() !=
            OmniboxPopupState::kAim &&
        !autocomplete_controller->result().empty() &&

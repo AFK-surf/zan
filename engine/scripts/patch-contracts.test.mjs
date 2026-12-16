@@ -180,18 +180,18 @@ test("native toast routing: intercepts non-actionable toasts before currently_sh
   const decls = toast.slice(toast.indexOf("namespace zan {"), toast.indexOf("}  // namespace zan"));
   for (const [decl, file] of [
     ["bool IsShellEnabled();", "zan_switches.h"],
-    ["bool IsTopToolbarHiddenForBrowser(const BrowserWindowInterface* browser);", "zan_hooks.h"],
+    ["bool IsViewsToolbarHiddenForBrowser(const BrowserWindowInterface* browser);", "zan_hooks.h"],
     ["bool MaybeShowZanToastForBrowser(const BrowserWindowInterface* browser, const std::string& message);", "zan_hooks.h"],
   ]) {
     assert.ok(squash(decls).includes(decl), decl);
     assert.ok(squash(overlay(file)).includes(decl), `${file}: ${decl}`);
   }
 
-  // Fallback actionable toasts render over web contents whenever the native top toolbar is hidden.
+  // Fallback actionable toasts render over web contents whenever the Views toolbar is hidden.
   const over = after(toast, "bool ToastController::ShouldRenderToastOverWebContents() {");
   inOrder(
     over,
-    "if (zan::IsShellEnabled() && browser_window_interface_ &&\n      zan::IsTopToolbarHiddenForBrowser(browser_window_interface_.get())) {\n    return true;\n  }",
+    "if (zan::IsShellEnabled() && browser_window_interface_ &&\n      zan::IsViewsToolbarHiddenForBrowser(browser_window_interface_.get())) {\n    return true;\n  }",
     "BrowserWindowFullscreenController::From(",
   );
 
@@ -230,7 +230,7 @@ test("Zan shuts off AIM and rejects suppressed WebUI before creation or display"
   const aim = postImage(views + "omnibox_popup_aim_presenter.cc");
   const bar = postImage(ui + "views/location_bar/location_bar_view.cc");
   assert.match(postImage(views + "omnibox_popup_view_views.cc"),
-    /const bool should_be_open =\s+\(!location_bar_view_ \|\|\s+!zan::IsTopToolbarHiddenForBrowser\(location_bar_view_->GetBrowser\(\)\)\) &&/);
+    /const bool should_be_open =\s+\(!location_bar_view_ \|\|\s+!zan::IsViewsToolbarHiddenForBrowser\(location_bar_view_->GetBrowser\(\)\)\) &&/);
   assert.match(postImage(ui + "omnibox/omnibox_next_features.cc"),
     /IsAimPopupFeatureEnabled\(\) \{\s+return !zan::IsShellEnabled\(\) &&/);
   assert.match(bar, /CreateOmniboxPopupAimPresenterIfEligible\(\) \{\s+if \(zan::IsShellEnabled\(\)\) \{\s+return false;/);
@@ -257,7 +257,7 @@ test("Zan shuts off AIM and rejects suppressed WebUI before creation or display"
     /popup_host_->Show\(\);\s+if \(!popup_host_->GetWebUIContent\(\)\) \{\s+return;/);
   for (const method of ["FocusLocation", "FocusSearch", "ShowContextMenu", "OpenContextMenu"]) {
     const body = bar.split("LocationBarView::" + method + "(")[1];
-    assert.match(body, /^[^{]*\{\s+if \(zan::IsTopToolbarHiddenForBrowser\(browser_\)\)/);
+    assert.match(body, /^[^{]*\{\s+if \(zan::IsViewsToolbarHiddenForBrowser\(browser_\)\)/);
   }
 });
 

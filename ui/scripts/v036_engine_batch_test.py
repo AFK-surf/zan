@@ -133,6 +133,7 @@ class ZanInvarSidebar : public TabStripModelObserver {
  public:
   std::array<tabs::TabInterface, 3> tabs{};
   int builds = 0;
+  void SyncTopToolbar(const base::DictValue&) {}
   base::DictValue BuildSnapshot() {
     ++builds;
     std::string rows;

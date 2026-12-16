@@ -1,5 +1,6 @@
 // Mock host with the production region layout spliced in at build time.
 #include "chrome/browser/ui/zan/zan_win_layout_policy.h"
+#include "chrome/browser/ui/zan/zan_top_toolbar_host_policy.h"
 #include <cassert>
 #include <cstdio>
 #include <cstdlib>
@@ -12,6 +13,7 @@ struct Rect {
   int x() const { return l; }
   int y() const { return t; }
   int width() const { return w; }
+  void set_height(int value) { h = value; }
   int bottom() const { return t + h; }
   int right() const { return l + w; }
   bool operator==(const Rect&) const = default;
@@ -61,6 +63,7 @@ struct Contents {
 struct Views {
   Ref browser_view, vertical_tab_strip_region_view, bookmark_bar;
   Contents* multi_contents_view;
+  views::View* top_container = nullptr;
 };
 enum class WindowState { kNormal, kMaximized, kFullscreen };
 enum class TabStripType { kNone, kVertical };
@@ -72,13 +75,30 @@ struct HorizontalLayout {
 struct Proposed { gfx::Rect bounds; };
 struct Layout {
   std::map<views::View*, Proposed> children;
+  void AddChild(views::View* view, gfx::Rect bounds, bool visible) {
+    assert(visible);
+    children[view] = {bounds};
+  }
   std::optional<gfx::Rect> GetBoundsFor(views::View* v, views::View*) const {
     return v->rect;
   }
 };
-namespace zan { constexpr int kZanShellViewId = 1; }
+struct BrowserWindowInterface {
+  bool hidden, native;
+  const BrowserWindowInterface* browser() const { return this; }
+};
+namespace zan {
+constexpr int kZanShellViewId = 1;
+int TopToolbarHeight(views::View* active, int fallback) {
+  return active ? kTopToolbarHeight : fallback;
+}
+bool IsTopToolbarHiddenForBrowser(const BrowserWindowInterface* b) { return b->hidden; }
+bool IsNativeTopToolbarActiveForBrowser(const BrowserWindowInterface* b) { return b->native; }
+/* VIEWS_HIDDEN */
+}  // namespace zan
 enum class TabStripAnimations { kCollapseOnHover };
 struct Data {
+  struct { bool top_container_separator = true; } separator_info;
   WindowState window_state = WindowState::kNormal;
   TabStripType tab_strip_type = TabStripType::kVertical;
   struct { std::optional<TabStripAnimations> current_motion; } vertical_tab_strip_animation;
@@ -101,6 +121,24 @@ struct Harness {
   void ApplySeparator(HorizontalLayout horizontal_layout, bool infobar_visible, bool upstream) {
     struct { bool multi_contents_separator; } separator_info{upstream};
 /* SEPARATOR_LAYOUT */
+  }
+  int PageInset(bool zan_inset) {
+    BrowserWindowInterface state{!toolbar, refs.top_container != nullptr};
+    auto* browser_view_ = &state;
+/* PAGE_INSET */
+    return zan_top_inset;
+  }
+  int NativeLayout(views::View* native) {
+    struct {
+      gfx::Rect visual_client_area{0, 0, 1000, 810};
+      void SetTop(int top) { visual_client_area.t = top; }
+    } params;
+    bool needs_exclusion = true;
+    gfx::Rect toolbar_bounds;
+/* NATIVE_LAYOUT */
+/* TOP_SEPARATOR */
+    assert(!needs_exclusion && !show_separator);
+    return params.visual_client_area.y();
   }
   void Apply(std::optional<gfx::Rect> toolbar_bounds) {
 /* REGION_LAYOUT */
@@ -156,6 +194,31 @@ int main(int argc, char** argv) {
       }
     }
   }
+  for (bool rtl : {false, true}) for (bool closing : {false, true}) {
+    Harness h;
+    h.widget.root.rect = {0, 0, 1000, 810};
+    h.browser = {{0, 0, 1000, 810}, nullptr, &h.widget, false, true, rtl};
+    h.region = {{0, 0, 240, 810}, &h.browser, &h.widget, true, !closing};
+    if (closing) h.data.vertical_tab_strip_animation.current_motion = TabStripAnimations::kCollapseOnHover;
+    h.layout.children[&h.region] = {h.region.rect};
+    assert(h.PageInset(true) == 8);
+    h.toolbar = true;
+    assert(h.PageInset(true) == 0);
+    views::View native;
+    h.refs.top_container = &native;
+    const int top = h.NativeLayout(&native);
+    const auto bar = h.layout.children.at(&native).bounds;
+    assert(bar.y() == 0 && bar.bottom() == 40 && top == 40);
+    h.ApplySeparator({}, false, true);
+    assert(!h.contents.show_separator && h.PageInset(false) == 0);
+    assert(top + h.PageInset(true) == 48);
+    for (int q = 4; q <= 7; ++q)
+      assert((top + h.PageInset(true)) * q / 4 - bar.bottom() * q / 4 == 2 * q);
+    h.Apply(bar);
+    const auto region = h.layout.children.at(&h.region).bounds;
+    assert(region.y() == 40 - 2 * zan::FlyoutWindowInset(false, false));
+  }
+  std::puts("Native toolbar: y=40, no separators, 8 DIP page inset, RTL and flyout passed");
   int count = 0;
   for (bool rtl : {false,true}) for (int origin : {0,7})
   for (bool fs : {false,true}) for (int bars : {0,1,2}) for (int width : {30,240,243})

@@ -65,6 +65,7 @@ class ZoomController;
 
 namespace zan {
 
+enum class ToolbarIntent;
 class ZanArcImport;
 class ZanBoostManager;
 class ZanDownloadObserver;
@@ -104,7 +105,8 @@ void SyncInvarNativeViewBoundsPlatform(views::NativeViewHost* host,
                                        bool flyout_active = false,
                                        bool composited_corners = false,
                                        bool force_raise = false,
-                                       int caption_width_dip = 0);
+                                       int caption_width_dip = 0,
+                                       int caption_height_dip = 0);
 void DetachInvarNativeViewPlatform(views::NativeViewHost* host,
                                    void* native_view);
 // Peek's rail: Invar's `view` mounted in the rail's own place under `host`
@@ -181,6 +183,12 @@ class ZanInvarSidebar : public TabStripModelObserver,
   static BrowserWindowInterface* PrepareLittleZanTarget(
       Profile* profile, const std::string& space_id,
       base::WeakPtr<BrowserWindowInterface>* window);
+  base::DictValue InitialToolbarSnapshot() const { return BuildSnapshot(); }
+  void CloseTopToolbarPopups(views::View* anchor);
+  bool RunTopToolbarIntent(ToolbarIntent intent,
+                           const std::string& id,
+                           views::View* anchor,
+                           const gfx::Rect& overlay_rect);
   void PushSnapshot();
   void PushSnapshotToEmptyNtp();
   void ScheduleCoalescedSnapshot();
@@ -366,6 +374,7 @@ class ZanInvarSidebar : public TabStripModelObserver,
              uint64_t req_id,
              bool ok,
              const base::Value& value);
+  void SyncTopToolbar(const base::DictValue& snapshot);
   base::DictValue BuildSnapshot() const;
   std::optional<int> FindTabIndexById(TabStripModel* model, int tab_id) const;
   // The sidebar's batch actions (`batchTabs`): the whole target checked once

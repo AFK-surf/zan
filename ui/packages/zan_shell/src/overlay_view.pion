@@ -2701,6 +2701,10 @@ pub fn build_overlay_view(root : view::View, store : SidebarStore) -> Unit {
   // history, while preserving full `OmniDraft` (including `accepted_url`) & selection.
   let _ = root.on_key_first(fn(k : view::Key) -> Bool {
     if store.popup_key(k) { return true }
+    if k.code == proto::KEY_ESCAPE && store.overlay_open.untracked() && store.overlay_intent.untracked() == "siteControls" {
+      store.extensions_menu_open.set(false)
+      return true
+    }
     omni_cut_pending.v = false
     if !ov_is_omnibox(store) || !store.overlay_query_field.focused() || store.overlay_query_field.composing() {
       return false
@@ -3254,7 +3258,7 @@ pub fn build_overlay_view(root : view::View, store : SidebarStore) -> Unit {
     fn(triple : (Bool, Int, String)) -> Unit {
       let (open, _seq, _pid) = triple
       let intent = store.overlay_intent.untracked()
-      if !open || intent == "settings" || intent == "spaceTheme" || intent == "spaceThemeDraft" {
+      if !open || intent == "siteControls" || intent == "settings" || intent == "spaceTheme" || intent == "spaceThemeDraft" {
         return
       }
       signals::untracked(fn() -> Unit {
@@ -3274,6 +3278,28 @@ pub fn build_overlay_view(root : view::View, store : SidebarStore) -> Unit {
     },
     at_start=true,
   )
+  // Both toolbar triggers open the same Site Controls card, including its
+  // complete extension grid. Its opener lives in another surface. Represent
+  // its measured client rect here so the panel uses the usual placement.
+  let toolbar_panel = fn() { store.overlay_open.get() && store.overlay_intent.get() == "siteControls" }
+  root.show(toolbar_panel, at_once=true, fn(layer : view::View) -> Unit {
+    let _ = layer.over(true, edges=(Some(0.0), Some(0.0), Some(0.0), Some(0.0)))
+    let opener : signals::Ref[Option[(view::NodeId, Bool)]] = ui::ref_new(None)
+    let _ = layer.box(fn(anchor : view::View) -> Unit {
+      opener.v = Some((anchor.id(), false))
+      let _ = anchor.over(true, edges=(Some(0.0), Some(0.0), None, None)).points(false)
+      .width(fn() { Some(store.overlay_anchor.get().w.to_double()) })
+      .height(fn() { Some(store.overlay_anchor.get().h.to_double()) })
+      .offset(fn() { let a = store.overlay_anchor.get(); (a.x.to_double(), a.y.to_double()) })
+    })
+    store.extensions_menu_open.set(true)
+    build_site_controls_panel(layer, store, opener, dark_by=model.dark)
+    layer.reacts(fn() { store.extensions_menu_open.get() }, fn(open : Bool) -> Unit {
+      if !open && signals::untracked(toolbar_panel) { ov_close(store) }
+    }, at_start=false)
+    let _ = layer.owns(fn() { store.extensions_menu_open.set(false) })
+  })
+
   // 5. The Space theme editor (`intent == "spaceTheme"`), on the window's Space, beside the sidebar.
   shell_ui::build_space_theme_editor(root, shell_ui::SpaceThemeEditorProps::{
     open: fn() { store.overlay_open.get() && store.overlay_intent.get() == "spaceTheme" && !store.is_off_the_record.get() },

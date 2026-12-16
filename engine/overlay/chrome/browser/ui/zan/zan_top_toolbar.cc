@@ -5,6 +5,7 @@
 #include "chrome/browser/ui/views/toolbar/toolbar_view.h"
 #include "chrome/browser/ui/zan/zan_frame_theme_view.h"
 #include "chrome/browser/ui/zan/zan_hooks.h"
+#include "chrome/browser/ui/zan/zan_invar_top_toolbar.h"
 #include "chrome/browser/ui/zan/zan_switches.h"
 #include "chrome/browser/ui/zan/zan_top_toolbar_policy.h"
 #include "third_party/skia/include/core/SkPath.h"
@@ -95,7 +96,8 @@ bool PaintTopToolbarBackground(gfx::Canvas* canvas,
 
 void ScheduleTopToolbarPaint(BrowserView* browser_view) {
   auto* toolbar = browser_view->toolbar();
-  if (toolbar && toolbar->GetVisible()) {
+  RefreshTopToolbar(browser_view->browser());
+  if (toolbar && browser_view->IsToolbarVisible()) {
     toolbar->SchedulePaint();
     if (toolbar->parent()) {
       toolbar->parent()->SchedulePaint();
