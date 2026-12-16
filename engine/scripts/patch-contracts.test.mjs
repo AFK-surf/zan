@@ -206,3 +206,19 @@ test("native toast routing: intercepts non-actionable toasts before currently_sh
   inOrder(show, "params.toast_close_callback.RunAndReset();", "return;");
   inOrder(show, "return;", "currently_showing_toast_id_ = params.toast_id;");
 });
+
+for (const page of ["settings", "extensions", "history", "downloads"]) {
+  test(`chrome://${page} reload waits for its entry module before painting`, () => {
+    // Blink stops registering render blockers once the body exists. A module
+    // in the head still runs after parsing, with its custom element present.
+    const html = postImage(`chrome/browser/resources/${page}/${page}.html`);
+    const modules = (html.match(/<script\b[^>]*>/g) ?? []).filter(tag => tag.includes(`src="${page}.js"`));
+    assert.equal(modules.length, 1);
+    const [entry] = modules;
+    assert.match(entry, /\stype="module"/);
+    assert.match(entry, /\sblocking="render"/);
+    assert.doesNotMatch(entry, /\sasync\b/);
+    inOrder(html, entry, "</head>");
+    inOrder(html, "</head>", "<body");
+  });
+}

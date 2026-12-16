@@ -12,7 +12,8 @@
       "engine/patches/0007-peek-entry-points.patch",
       "engine/patches/0008-page-context-menu.patch",
       "engine/patches/0009-native-toast-routing.patch",
-      "engine/patches/0010-toolbar-webui.patch"
+      "engine/patches/0010-toolbar-webui.patch",
+      "engine/patches/0011-internal-page-first-paint.patch"
     ]
   },
   "upstreamPatches": [
@@ -67,7 +68,11 @@
     "components/embedder_support/user_agent_utils.cc",
     "chrome/browser/ui/ui_features.cc",
     "chrome/browser/ui/views/omnibox/BUILD.gn",
-    "chrome/browser/ui/views/omnibox/omnibox_popup_presenter_base.cc"
+    "chrome/browser/ui/views/omnibox/omnibox_popup_presenter_base.cc",
+    "chrome/browser/resources/downloads/downloads.html",
+    "chrome/browser/resources/extensions/extensions.html",
+    "chrome/browser/resources/history/history.html",
+    "chrome/browser/resources/settings/settings.html"
   ],
   "upstreamReadOnly": [
     "content/gpu/gpu_child_thread.cc",
