@@ -1750,7 +1750,8 @@ fn zan_app_menu_fits(w : Double, ext : Double) -> Bool {
 /// glyph in the dimmed ink, the hover wash (kept while its menu is open). It opens its menu (`kind`) ending just above
 /// itself (the button's top kept as its distance from the window's foot, so a resize moves the menu with the button;
 /// `below`: under it, for a top button), or with `run` does that at once instead (told whether the keys pressed it);
-/// `held`: what it opened is open (lit, its glyph filled); `adorn` adds to its face.
+/// `held`: what it opened is open (lit, its glyph filled); `adorn` adds to its face; `turns`: its glyph turns an eighth
+/// while its menu is out (`shell_turns_open`: Create New's `+` to an `x`).
 ///| Where the app menu's New Window and New Private Window show their keycaps (together): from where "New Private
 ///| Window" keeps its whole label beside `Ctrl` `Shift` `N` as CoreText draws it (cut at 300pt, ~20pt to spare at
 ///| 320pt for Segoe UI).
@@ -1775,6 +1776,7 @@ fn zan_foot_btn(
   run~ : Option[(view::View, Bool) -> Unit] = None,
   held~ : () -> Bool = fn() { false },
   adorn~ : Option[(view::View) -> Unit] = None,
+  turns~ : Bool = false,
 ) -> Unit {
   shell_ui::shell_menu_button(
     parent,
@@ -1816,9 +1818,11 @@ fn zan_foot_btn(
       .ground(view::Live::By(fn() { lg::alpha(shell_ui::shell_wash_hover(dark_by()), hover_t()) }))
       shell_ui::shell_press(b, fn() { btn.pressed() })
       shell_ui::shell_focus_ring(b, fn() { btn.focus_shown() }, radius, dark_by=dark_by)
-      let _ = shell_ui::shell_icon_by(b, fn() { if held() { shell_ui::shell_icon_filled(icon) } else { icon } }, size=icon_size, color_by=fn() {
+      let glyph = shell_ui::shell_icon_by(b, fn() { if held() { shell_ui::shell_icon_filled(icon) } else { icon } }, size=icon_size, color_by=fn() {
         if held() { shell_ui::shell_frame_ink(dark_by()) } else { shell_ui::shell_frame_ink_secondary(dark_by()) }
       })
+      // (Arc's Create New: its `+` turns to an `x` while its menu is out, and back)
+      if turns { shell_ui::shell_turns_open(glyph, fn() { store.context_menu_kind.get() == kind }) }
       match adorn { Some(f) => f(b), None => () }
     },
   )
@@ -2153,7 +2157,7 @@ pub fn build_sidebar_view(root : view::View, store : SidebarStore) -> Unit {
         if store.sidebar_pinned.get() { (0.0, 0.0, 0.0, 0.0) } else { (2.0, 0.0, -2.0, 0.0) }
       })
       right.show(fn() { !store.is_off_the_record.get() }, at_once=true, fn(slot : view::View) -> Unit {
-        zan_foot_btn(slot, store, "Create New", shell_ui::ICON_PLUS, "create", dark_by=spaced.dark, opener=Some(menu_opener))
+        zan_foot_btn(slot, store, "Create New", shell_ui::ICON_PLUS, "create", dark_by=spaced.dark, opener=Some(menu_opener), turns=true)
       })
       right.show(fn() { store.is_off_the_record.get() }, at_once=true, fn(slot : view::View) -> Unit {
         zan_foot_btn(slot, store, "New Tab", shell_ui::ICON_PLUS, "new_tab", dark_by=spaced.dark,
