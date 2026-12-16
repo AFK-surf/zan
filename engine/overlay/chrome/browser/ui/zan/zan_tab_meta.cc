@@ -47,12 +47,13 @@ struct FaviconPushCache {
 FaviconPushCache& GetFaviconPushCache() {
   static base::NoDestructor<FaviconPushCache> cache;
 #if BUILDFLAG(IS_MAC)
-  // A shell loaded after the first push has no copy of those icons.
-  static bool shared = false;
-  if (!shared && ZanInvarLoader::Get()->is_loaded() &&
-      ZanInvarLoader::ForSidebar() != ZanInvarLoader::Get()) {
+  // A cache hit is valid only for the set of shells that received the icon.
+  static unsigned recipients = 0;
+  unsigned current = (ZanInvarLoader::Get()->is_loaded() ? 1u : 0u) |
+                     (ZanInvarLoader::RemoteIfLoaded() ? 2u : 0u);
+  if (recipients != current) {
     *cache = FaviconPushCache();
-    shared = true;
+    recipients = current;
   }
 #endif
   return *cache;
@@ -108,9 +109,13 @@ bool PushFaviconBitmapIfChanged(const std::string& scope,
     return false;
   }
   ZanInvarLoader* loader = ZanInvarLoader::Get();
-  ZanInvarLoader* sidebar = ZanInvarLoader::ForSidebar();
+#if BUILDFLAG(IS_MAC)
+  ZanInvarLoader* remote = ZanInvarLoader::RemoteIfLoaded();
+#else
+  ZanInvarLoader* remote = nullptr;
+#endif
   if ((!loader->is_loaded() || !loader->put_site_icon()) &&
-      (!sidebar->is_loaded() || !sidebar->put_site_icon())) {
+      (!remote || !remote->put_site_icon())) {
     return false;
   }
 
@@ -152,7 +157,7 @@ bool PushFaviconBitmapIfChanged(const std::string& scope,
                                         overwrite_existing)) {
     return false;
   }
-  for (auto* target : {loader, sidebar == loader ? nullptr : sidebar}) {
+  for (auto* target : {loader, remote}) {
     if (!target || !target->is_loaded() || !target->put_site_icon())
       continue;
     target->put_site_icon()(cache_key.data(),
@@ -214,8 +219,12 @@ void ForgetFaviconScope(const std::string& scope) {
     }
   }
   ZanInvarLoader* loader = ZanInvarLoader::Get();
-  ZanInvarLoader* sidebar = ZanInvarLoader::ForSidebar();
-  for (auto* target : {loader, sidebar == loader ? nullptr : sidebar}) {
+#if BUILDFLAG(IS_MAC)
+  ZanInvarLoader* remote = ZanInvarLoader::RemoteIfLoaded();
+#else
+  ZanInvarLoader* remote = nullptr;
+#endif
+  for (auto* target : {loader, remote}) {
     if (!target || !target->is_loaded() || !target->put_site_icon())
       continue;
     const std::string clear_key = prefix + "*";

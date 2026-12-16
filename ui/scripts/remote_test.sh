@@ -4,7 +4,7 @@ cd "$(dirname "$0")/../.."
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 export LC_ALL=C
-lib="$PWD/ui/out/libzan_sidebar.dylib"
+lib="$PWD/ui/out/libzan_remote.dylib"
 nm "$lib" >"$tmp/names"
 nm ui/out/libzan_invar_shell.dylib >"$tmp/local"
 otool -L "$lib" >"$tmp/links"
@@ -29,16 +29,16 @@ for f in local names; do
 done
 comm -12 "$tmp/names.classes" "$tmp/local.classes" >"$tmp/conflicts"
 test ! -s "$tmp/conflicts" || { cat "$tmp/conflicts"; exit 1; }
-echo "Sidebar: no Metal imports, selectors or duplicate Objective-C classes"
+echo "Remote: no Metal imports, selectors or duplicate Objective-C classes"
 host=ui/deps/invar/packages/host
 flags=(-fobjc-arc -Wall -Werror -Iengine/overlay -Iengine/overlay/chrome/browser/ui/zan)
-clang "${flags[@]}" -I"$host/remote" ui/scripts/sidebar_host_test.m "$host/wire/iv_wire.c" \
+clang "${flags[@]}" -I"$host/remote" ui/scripts/remote_host_test.m "$host/wire/iv_wire.c" \
   -framework AppKit -framework Foundation -o "$tmp/host"
-clang "${flags[@]}" ui/scripts/sidebar_gpu_test.m -framework Foundation -framework Metal -o "$tmp/gpu"
+clang "${flags[@]}" ui/scripts/remote_gpu_test.m -framework Foundation -framework Metal -o "$tmp/gpu"
 rc=0
 "$tmp/gpu" || rc=$?
 if [[ $rc == 77 && ${GITHUB_ACTIONS:-} == true ]]; then
-  echo 'No Metal device, skipped sidebar GPU replay'
+  echo 'No Metal device, skipped remote GPU replay'
   exit 0
 fi
 test "$rc" == 0

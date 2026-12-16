@@ -1,6 +1,8 @@
 #ifndef CHROME_BROWSER_UI_ZAN_ZAN_INVAR_LOADER_H_
 #define CHROME_BROWSER_UI_ZAN_ZAN_INVAR_LOADER_H_
 
+#include <string_view>
+
 #include "base/functional/callback.h"
 #include "base/memory/raw_ptr_exclusion.h"
 #include "base/no_destructor.h"
@@ -18,7 +20,9 @@ class ZanInvarLoader {
  public:
   static ZanInvarLoader* Get();
 #if BUILDFLAG(IS_MAC)
-  static ZanInvarLoader* ForSidebar();
+  static ZanInvarLoader* ForSurface(std::string_view kind);
+  static ZanInvarLoader* ForSidebar() { return ForSurface("sidebar"); }
+  static ZanInvarLoader* RemoteIfLoaded();
 #else
   static ZanInvarLoader* ForSidebar() { return Get(); }
 #endif
@@ -123,6 +127,7 @@ class ZanInvarLoader {
   ZanInvarLoader();
   ~ZanInvarLoader();
 
+  static ZanInvarLoader* Remote();
   bool attempted_ = false;
   bool loaded_ = false;
   RAW_PTR_EXCLUSION void* lib_handle_ = nullptr;

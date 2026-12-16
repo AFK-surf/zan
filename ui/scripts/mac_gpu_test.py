@@ -11,7 +11,11 @@ SLOTS = (GPU / "ipc/service/zan/zan_submissions.h").read_text(encoding="utf-8")
 
 class MacGpuContract(unittest.TestCase):
     def test_browser_only(self):
-        self.assertIn('"ZanSidebarGPU", base::FEATURE_DISABLED_BY_DEFAULT', PATCH)
+        features = (GPU / "ipc/common/zan/zan_ui_features.cc").read_text(encoding="utf-8")
+        for name in ("ZanSidebarGPU", "ZanInvarGPU"):
+            self.assertIn(f'"{name}", base::FEATURE_DISABLED_BY_DEFAULT', features)
+        self.assertEqual(PATCH.count("ZanUIEnabled()"), 2)
+        self.assertIn("debug_label == kZanUISharedImage", PATCH)
         branch = PATCH.split("Tag::kZanFrame:")[1].split("break;")[0]
         self.assertLess(branch.index("!ZanAllowed(channel_->client_type()"), branch.index("OnError();"))
         self.assertLess(branch.index("return;"), branch.index("zan_->Submit"))
@@ -41,7 +45,7 @@ class MacGpuContract(unittest.TestCase):
         pack = (ROOT / "scripts/release/package-mac.mjs").read_text(encoding="utf-8")
         release = (ROOT / ".github/workflows/release.yml").read_text(encoding="utf-8")
         self.assertIn('assertNativeInvarLib(gpuLibPath, "darwin")', pack)
-        self.assertIn('assertNativeInvarLib(sidebarLibPath, "darwin")', pack)
+        self.assertIn('assertNativeInvarLib(remoteLibPath, "darwin")', pack)
         self.assertIn("Contents/Frameworks/libzan_invar_gpu.dylib", SERVICE)
         self.assertNotIn("zan-invar-lib", SERVICE)
         self.assertIn('"Contents", "Frameworks", "libzan_invar_gpu.dylib"', pack)

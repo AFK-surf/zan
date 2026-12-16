@@ -150,7 +150,7 @@ const invarLibPath = path.resolve(
   readFlag("--invar-lib", process.env.ZAN_INVAR_LIB || "ui/out/libzan_invar_shell.dylib"),
 );
 const gpuLibPath = path.resolve(rootDir, readFlag("--invar-gpu-lib", "ui/out/libzan_invar_gpu.dylib"));
-const sidebarLibPath = path.resolve(rootDir, readFlag("--sidebar-lib", "ui/out/libzan_sidebar.dylib"));
+const remoteLibPath = path.resolve(rootDir, readFlag("--remote-lib", "ui/out/libzan_remote.dylib"));
 const chromiumAppArg = readFlag("--chromium-app", process.env.ZAN_CHROMIUM_APP || "");
 const engineVersionOverride = readFlag("--engine-version", process.env.ZAN_ENGINE_VERSION || "");
 const skipBuild = args.includes("--skip-build");
@@ -320,13 +320,13 @@ if (!skipBuild) {
   }
   run(pionc, ["build", "--no-main", "--emit-cdylib", invarLibPath, "ui/packages/zan_shell"], { cwd: rootDir, env });
   run("bash", ["ui/scripts/build-mac-gpu.sh", gpuLibPath], { cwd: rootDir });
-  run("bash", ["ui/scripts/build-mac-sidebar.sh", sidebarLibPath], { cwd: rootDir, env: { ...env, PIONC: pionc } });
+  run("bash", ["ui/scripts/build-mac-remote.sh", remoteLibPath], { cwd: rootDir, env: { ...env, PIONC: pionc } });
 }
 assertNativeInvarLib(invarLibPath, "darwin");
 assertNativeInvarLib(gpuLibPath, "darwin");
-assertNativeInvarLib(sidebarLibPath, "darwin");
-const sidebarExports = execFileSync("nm", ["-gjU", sidebarLibPath], { encoding: "utf8" }).trim();
-if (sidebarExports !== "_zan_sidebar_v1") throw new Error(`Invalid sidebar library at ${sidebarLibPath}`);
+assertNativeInvarLib(remoteLibPath, "darwin");
+const remoteExports = execFileSync("nm", ["-gjU", remoteLibPath], { encoding: "utf8" }).trim();
+if (remoteExports !== "_zan_remote_v1") throw new Error(`Invalid remote library at ${remoteLibPath}`);
 const gpuExports = execFileSync("nm", ["-gjU", gpuLibPath], { encoding: "utf8" }).trim();
 if (gpuExports !== "_zan_gpu_v1") throw new Error(`Invalid GPU library at ${gpuLibPath}`);
 
@@ -374,9 +374,9 @@ try {
   const gpuDylibOut = path.join(appPath, "Contents", "Frameworks", "libzan_invar_gpu.dylib");
   fs.copyFileSync(gpuLibPath, gpuDylibOut);
   fs.chmodSync(gpuDylibOut, 0o755);
-  const sidebarOut = path.join(appPath, "Contents", "Frameworks", "libzan_sidebar.dylib");
-  fs.copyFileSync(sidebarLibPath, sidebarOut);
-  fs.chmodSync(sidebarOut, 0o755);
+  const remoteOut = path.join(appPath, "Contents", "Frameworks", "libzan_remote.dylib");
+  fs.copyFileSync(remoteLibPath, remoteOut);
+  fs.chmodSync(remoteOut, 0o755);
   fs.writeFileSync(
     path.join(appPath, "Contents", "Resources", "zan-version.json"),
     `${JSON.stringify({ version, engineVersion: resolvedEngineVersion, hostSource: chromiumAppArg ? "override" : "manifest", platform: "darwin-arm64", engineBuild: chromiumAppArg ? null : (manifest.artifacts?.["darwin-arm64"]?.build ?? null) }, null, 2)}\n`,
@@ -544,7 +544,7 @@ try {
 
   // Sign the embedded Pion + Invar native GPU UI dylib inside-out before sealing Zan.app
   // so macOS Hardened Runtime + Apple Notarization accept the Mach-O library in Contents/Resources.
-  codesignTarget(sidebarOut, { withJitEntitlements: false, hardenedRuntime: true });
+  codesignTarget(remoteOut, { withJitEntitlements: false, hardenedRuntime: true });
   codesignTarget(gpuDylibOut, { withJitEntitlements: false, hardenedRuntime: true });
   codesignTarget(invarDylibOut, { withJitEntitlements: false, hardenedRuntime: true });
 
@@ -616,10 +616,10 @@ try {
     const team = (file) => execFileSync("sh", ["-c", 'codesign -dvv "$1" 2>&1', "--", file],
       { encoding: "utf8" }).match(/^TeamIdentifier=([A-Z0-9]{10})$/m)?.[1];
     const appTeam = team(appPath);
-    if (team(sidebarOut) !== appTeam) throw new Error("Sidebar signing team mismatch");
-    const sidebarEnt = execFileSync("codesign", ["-d", "--entitlements", "-", "--xml", sidebarOut],
+    if (team(remoteOut) !== appTeam) throw new Error("Remote signing team mismatch");
+    const remoteEnt = execFileSync("codesign", ["-d", "--entitlements", "-", "--xml", remoteOut],
       { encoding: "utf8" });
-    if (sidebarEnt.trim()) throw new Error("Unexpected entitlements on sidebar library");
+    if (remoteEnt.trim()) throw new Error("Unexpected entitlements on remote library");
     if (!appTeam || team(gpuDylibOut) !== appTeam) throw new Error("GPU signing team mismatch");
     const ent = execFileSync("codesign", ["-d", "--entitlements", "-", "--xml", gpuDylibOut],
       { encoding: "utf8" });
