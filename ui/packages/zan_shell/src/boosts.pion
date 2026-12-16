@@ -490,7 +490,7 @@ fn boost_canvas(page : view::View, cur : () -> BoostItem, put : (BoostItem) -> U
       })
       .ground(fn() { boost_hex_rgba(shown()) })
       .edge(fn() { (2.5, 0xFFFFFFFFL) })
-      .shadow(fn() { (4.0, 1.5, 0x00000047L) }).shadow_outside(true)
+      .shadow(fn() { shell_ui::shell_popover_shadow(dark_by(), room=8.0) }).shadow_outside(true)
     })
   })
 }
@@ -847,8 +847,8 @@ fn build_boost_panel(root : view::View, store : SidebarStore, anchors : Array[si
       .cursor(view::Live::Is(Some(view::Cursor::Arrow)))
       .on_press(fn() { () })
       .ground(fn() { sidebar_menu_ground_for(dark_by()) })
-      .edge(fn() { (0.5, if dark_by() { 0xFFFFFF26L } else { 0x00000024L }) })
-      .shadow(fn() { (2.8, 1.0, if dark_by() { 0x00000066L } else { 0x00000026L }) })
+      .edge(fn() { (0.5, shell_ui::shell_popover_edge_color(dark_by())) })
+      .shadow(fn() { shell_ui::shell_popover_shadow(dark_by(), room=8.0) })
       .shadow_outside(true)
       // (hung under its button along its end, or in the window's top right: it unfolds from the card's top right; its
       // words in a node of their own go before its ground thins)

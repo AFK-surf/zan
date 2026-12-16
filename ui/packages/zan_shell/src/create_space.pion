@@ -15,7 +15,8 @@ import "view"
 
 let CS_FIELD_H : Double = 32.0
 let CS_CELL : Double = 32.0
-let CS_PANEL_W : Double = 208.0 // six cells and 8pt each side
+let CS_GRID_GAP : Double = 4.0
+let CS_PANEL_W : Double = 16.0 + CS_CELL * 6.0 + CS_GRID_GAP * 5.0 // six cells, 4pt gaps, and 8pt each side (228pt)
 let CS_CARD : Double = 48.0
 let CS_LAND_MS : Double = 1400.0
 let CS_LAND_REDUCED_MS : Double = 600.0
@@ -291,7 +292,7 @@ fn cs_menu_card(layer : view::View, at : signals::Signal[(Double, Double, Bool)]
       .ground(fn() { sidebar_menu_ground_for(lg::is_dark_in(card)) })
       .cursor(Some(view::Cursor::Arrow))
       let (lx, ly, _, lh) = layer.placed_window_now()
-      let _ = shell_ui::shell_float_rim(card, fn() {
+      let _ = shell_ui::shell_popover_rim(card, fn() {
         let (x, y, up) = place()
         let ch = match card.laid_size_told() { Some((_, h)) => h; None => 0.0 }
         (lx + x, ly + (if up { lh - y - ch } else { y }))
@@ -356,7 +357,7 @@ fn cs_icon_pages(card : view::View, page : signals::Signal[Int], query : ui::Fie
   })
   let cell = fn(grid : view::View, label : String, icon : String) -> Unit {
     let _ = cs_button(grid, fn() { label }, fn(_v) { pick(icon) }, fn(b, hover_t) {
-      let _ = b.width(CS_CELL).height(CS_CELL).radius(12.0).center().rigid()
+      let _ = b.width(CS_CELL).height(CS_CELL).radius(8.0).center().rigid()
       .ground(fn() {
         let d = lg::is_dark_in(b)
         // (the one picked: a wash the eye finds on Light's pale card too)
@@ -364,7 +365,7 @@ fn cs_icon_pages(card : view::View, page : signals::Signal[Int], query : ui::Fie
         else { lg::alpha(shell_ui::shell_wash_hover(d), hover_t()) }
       })
       cs_icon_face(b, fn() { icon }, size=shell_ui::IC_MD)
-    })
+    }, ring=8.0)
   }
   // Each page: its search (by the emoji's words, or the glyph's name and words) over its cells, five rows of them seen and
   // the rest scrolled to; No Icon first while nothing is searched.
@@ -401,13 +402,13 @@ fn cs_icon_pages(card : view::View, page : signals::Signal[Int], query : ui::Fie
       all
     }
     let _ = pg.box(fn(list : view::View) -> Unit {
-      let _ = list.height(CS_CELL * 5.0).clips(true).rigid()
+      let _ = list.height(CS_CELL * 5.0 + CS_GRID_GAP * 4.0).clips(true).rigid()
       list.show(fn() { cells().length() == 0 }, at_once=true, fn(none : view::View) -> Unit {
         let _ = none.over(true).center().points(false)
         let _ = <ui::Text in={none} size={12.0} lines={1} color_by=>{lg::surface_in(none).ink_secondary} text="No matches" />
       })
       // (rows of as many cells as its width holds, made only as they are scrolled to: each row known by its first cell)
-      let cols = fn() { match list.laid_size_told() { Some((lw, _)) => (lw / CS_CELL).floor().to_int().max(1); None => 6 } }
+      let cols = fn() { match list.laid_size_told() { Some((lw, _)) => ((lw + CS_GRID_GAP) / (CS_CELL + CS_GRID_GAP)).floor().to_int().max(1); None => 6 } }
       let rows = fn() -> Array[String] {
         let all = cells()
         let n = cols()
@@ -418,7 +419,7 @@ fn cs_icon_pages(card : view::View, page : signals::Signal[Int], query : ui::Fie
       }
       let _ = list.box(fn(vp : view::View) -> Unit {
         let _ = vp.fill().scrolls_reused(view::Scroll::new(), rows, fn(row : view::View, first : () -> String) -> Unit {
-          let _ = row.row(true).height(CS_CELL).rigid()
+          let _ = row.row(true).height(CS_CELL).gap(CS_GRID_GAP).rigid()
           row.each(fn() -> Array[(String, String, String)] {
             let all = cells()
             let n = cols()
@@ -434,20 +435,23 @@ fn cs_icon_pages(card : view::View, page : signals::Signal[Int], query : ui::Fie
             let (_, label, icon) = e.untracked()
             cell(slot, label, icon)
           }, at_once=true)
-        }, est=CS_CELL, gap=0.0, slop=ui::touch_slop(), bar=ui::tree_scroll_bar()).fill()
+        }, est=CS_CELL, gap=CS_GRID_GAP, slop=ui::touch_slop(), bar=ui::tree_scroll_bar()).fill()
       })
     })
   })
 }
 
 ///| How tall the icon picker's card stands: what a menu hung by `cs_hang(up_h=)` is placed by.
-let CS_PICKER_H : Double = 8.0 + 24.0 + 6.0 + 28.0 + 4.0 + CS_CELL * 5.0 + 8.0
+let CS_PICKER_H : Double = 8.0 + 24.0 + 6.0 + 28.0 + 4.0 + (CS_CELL * 5.0 + CS_GRID_GAP * 4.0) + 8.0
 
 ///| A Space icon picker hung in `layer` (a modal card, `at`) while `page` is open (and `on` holds): `cs_icon_pages` in it, `close` on
 ///| Escape or a press beside it.
 fn cs_icon_picker(layer : view::View, at : signals::Signal[(Double, Double, Bool)], page : signals::Signal[Int], query : ui::Field, picked : () -> String, pick : (String) -> Unit, close : () -> Unit, on~ : () -> Bool = fn() { true }) -> Unit {
-  // (six cells a row, fewer in a narrow sidebar: the card as wide as its whole cells and its 8pt sides)
-  let w = fn() { 16.0 + CS_CELL * ((cs_room(layer, CS_PANEL_W) - 16.0) / CS_CELL).floor().max(4.0) }
+  // (six cells a row, fewer in a narrow sidebar: the card as wide as its whole cells, their gaps and its 8pt sides)
+  let w = fn() {
+    let n = ((cs_room(layer, CS_PANEL_W) - 16.0 + CS_GRID_GAP) / (CS_CELL + CS_GRID_GAP)).floor().max(4.0)
+    16.0 + n * CS_CELL + (n - 1.0) * CS_GRID_GAP
+  }
   cs_menu_card(layer, at, query, fn() { page.get() != 0 && on() }, close, w, fn(card : view::View) -> Unit {
     let _ = card.says(Some(view::said(view::Role::Dialog, label="Space Icon")))
     cs_icon_pages(card, page, query, picked, pick)

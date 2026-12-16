@@ -7,6 +7,7 @@
 // its window moved without resizing kept the room of the layout before, 4.6 for 8.6 at 800 -> 780pt.)
 
 import "lg"
+import "shell_ui"
 import "ui"
 import "view"
 
@@ -24,26 +25,31 @@ fn rim_open(id : Int, w : Double, h : Double, dark : Bool, intent : String, ov_s
   (t, store)
 }
 
-/// The rim's shadow in the last frame, the one cast in the rim's ink (x, y, w, h, sigma), and the sigma its room in
-/// the `w` by `h` window asks: 2.5 sigma clear of every edge, its 6pt fall counted, 12 at most.
+/// The rim's shadow in the last frame (the dialog's largest shadow: x, y, w, h, sigma), and the sigma its room in
+/// the `w` by `h` window asks under `shell_float_shadow` (2.5 sigma + dy clear of every edge, 12 at most).
 fn rim_cast(t : ui::Tester, w : Double, h : Double, dark : Bool, what : String) -> ((Double, Double, Double, Double, Double), Double) {
-  let ink = if dark { 0x0000008CL } else { 0x00000040L }
-  let cast : Array[(Double, Double, Double, Double, Double)] = []
+  let mut best : Option[(Double, Double, Double, Double, Double, Int64)] = None
   for sh in t.drawn_shadows() {
-    if sh.6 == ink {
-      cast.push((sh.0, sh.1, sh.2, sh.3, sh.5))
+    if sh.2 * sh.3 > 40000.0 {
+      match best {
+        Some(prev) if prev.2 * prev.3 >= sh.2 * sh.3 => ()
+        _ => best = Some((sh.0, sh.1, sh.2, sh.3, sh.5, sh.6))
+      }
     }
   }
-  debug_assert(cast.length() == 1, "\{what}: one shadow in the rim's ink, got \{cast.length()}")
-  let (x, y, bw, bh, _) = cast[0]
-  let top = y - 6.0
+  guard best is Some((x, y, bw, bh, sigma, ink)) else {
+    debug_assert(false, "\{what}: no dialog rim shadow drawn")
+    return ((0.0, 0.0, 0.0, 0.0, 0.0), 0.0)
+  }
+  let dy = sigma / 3.0
+  let top = y - dy
   let side = if x < w - x - bw { x } else { w - x - bw }
-  let above = top + 6.0
-  let below = h - top - bh - 6.0
-  let up = if above < below { above } else { below }
+  let below = h - top - bh
+  let up = if top < below { top } else { below }
   let room = if side < up { side } else { up }
-  let asked = (room - 0.5) / 2.5
-  (cast[0], if asked < 0.0 { 0.0 } else if asked > 12.0 { 12.0 } else { asked })
+  let (asked_sigma, _, asked_ink) = shell_ui::shell_float_shadow(dark, room=room)
+  debug_assert(ink == asked_ink, "\{what}: rim shadow ink \{ink} != expected \{asked_ink} at room=\{room}")
+  ((x, y, bw, bh, sigma), asked_sigma)
 }
 
 fn rim_near(a : Double, b : Double) -> Bool {
@@ -85,10 +91,11 @@ test "a floating surface just opened casts the shadow its room where it rests as
         t.dispose()
       }
     }
-    // (the room a narrow Settings has under it: 16pt less the 6pt fall)
+    // (the room a narrow Settings has on each side: 16pt, scaled proportionally across 2.5*12 + 4 = 34pt)
     let (t, _) = rim_open(19790, 639.0, 800.0, false, "settings", "all")
     let (cast, _) = rim_cast(t, 639.0, 800.0, false, "Settings 639x800")
-    debug_assert(rim_near(cast.4, 3.8), "Settings just opened at 639x800pt casts sigma 3.8, got \{cast.4}")
+    let want_639 = 12.0 * (16.0 - 0.5) / 34.0
+    debug_assert(rim_near(cast.4, want_639), "Settings just opened at 639x800pt casts sigma \{want_639}, got \{cast.4}")
     t.dispose()
   })
 }

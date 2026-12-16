@@ -791,8 +791,8 @@ fn build_page_menu_card_with(
     .max_width(Some(PAGE_MENU_MAX_W))
     .says(Some(view::said(view::Role::Menu, label="Page Context Menu")))
     .ground(view::Live::By(fn() { sidebar_menu_ground_for(dark()) }))
-    .edge(view::Live::By(fn() { (0.5, if dark() { 0xFFFFFF26L } else { 0x00000024L }) }))
-    .shadow(view::Live::By(fn() { if dark() { (2.8, 1.0, 0x00000066L) } else { (2.8, 1.0, 0x00000026L) } }))
+    .edge(view::Live::By(fn() { (0.5, shell_ui::shell_popover_edge_color(dark())) }))
+    .shadow(view::Live::By(fn() { shell_ui::shell_popover_shadow(dark(), room=8.0) }))
     .shadow_outside(true)
     .on_wheel(fn(_w) { () })
     // Each opening unfolds from the point the host opened it from (`pivot_x`, `pivot_y`: the pointer, a submenu its

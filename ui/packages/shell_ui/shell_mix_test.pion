@@ -72,3 +72,45 @@ test "shell_mix_rgba mixes premultiplied, as CSS transitions do: a wash easing i
     }
   }
 }
+
+test "unified shadows: shell_popover_shadow and shell_float_shadow scale sigma, dy, and alpha together at tight room=4pt without dark bars" {
+  let near = fn(a : Double, b : Double) -> Bool { (a - b).abs() < 0.001 }
+  // 1. Full room baselines (airy light, crisp dark; dark float preserves 0x8C).
+  let (ps_l, pdy_l, pc_l) = shell_popover_shadow(false)
+  let (ps_d, pdy_d, pc_d) = shell_popover_shadow(true)
+  debug_assert(near(ps_l, 4.0) && near(pdy_l, 1.5) && pc_l == 0x0000001AL, "light popover full: (\{ps_l}, \{pdy_l}, \{pc_l})")
+  debug_assert(near(ps_d, 4.0) && near(pdy_d, 1.5) && pc_d == 0x00000055L, "dark popover full: (\{ps_d}, \{pdy_d}, \{pc_d})")
+  let (fs_l, fdy_l, fc_l) = shell_float_shadow(false)
+  let (fs_d, fdy_d, fc_d) = shell_float_shadow(true)
+  debug_assert(near(fs_l, 12.0) && near(fdy_l, 4.0) && fc_l == 0x00000026L, "light float full: (\{fs_l}, \{fdy_l}, \{fc_l})")
+  debug_assert(near(fs_d, 12.0) && near(fdy_d, 4.0) && fc_d == 0x0000008CL, "dark float full: (\{fs_d}, \{fdy_d}, \{fc_d})")
+
+  // 2. Tight room=4pt (edge-hugging Space Icon Picker): dy <= 1.0 and light alpha <= 0x18, never a hard dark bar.
+  let (p4_s, p4_dy, p4_c) = shell_popover_shadow(false, room=4.0)
+  debug_assert(p4_dy <= 1.0 && (p4_c & 0xFFL) <= 0x18L && 2.5 * p4_s + p4_dy <= 4.0,
+    "popover at room=4pt must stay delicate: sigma=\{p4_s}, dy=\{p4_dy}, alpha=\{p4_c & 0xFFL}")
+  let (f4_s, f4_dy, f4_c) = shell_float_shadow(false, room=4.0)
+  debug_assert(f4_dy <= 1.0 && (f4_c & 0xFFL) <= 0x18L && 2.5 * f4_s + f4_dy <= 4.0,
+    "float at room=4pt must stay delicate: sigma=\{f4_s}, dy=\{f4_dy}, alpha=\{f4_c & 0xFFL}")
+
+  // 3. Standard 8pt popover margin clears 2.5*sigma + dy <= 8pt with 0.5pt safety margin.
+  for dark in [false, true] {
+    let (p8_s, p8_dy, _) = shell_popover_shadow(dark, room=8.0)
+    debug_assert(2.5 * p8_s + p8_dy <= 7.51 && p8_s > 2.0 && p8_dy < 1.5,
+      "popover at room=8pt (dark=\{dark}): sigma=\{p8_s}, dy=\{p8_dy}")
+  }
+
+  // 4. Every room >= 0 satisfies strict non-clipping envelope `2.5 * sigma + dy <= room` (and zero at <= 0.5).
+  for dark in [false, true] {
+    for r in [0.0, 0.5, 2.0, 4.0, 8.0, 12.0, 20.0, 40.0] {
+      let (ps, pdy, _) = shell_popover_shadow(dark, room=r)
+      let (fs, fdy, _) = shell_float_shadow(dark, room=r)
+      if r <= 0.5 {
+        debug_assert(ps == 0.0 && pdy == 0.0 && fs == 0.0 && fdy == 0.0, "room=\{r} zeros shadow")
+      } else {
+        debug_assert(2.5 * ps + pdy <= r - 0.49, "popover clips at room=\{r}: \{2.5 * ps + pdy}")
+        debug_assert(2.5 * fs + fdy <= r - 0.49, "float clips at room=\{r}: \{2.5 * fs + fdy}")
+      }
+    }
+  }
+}

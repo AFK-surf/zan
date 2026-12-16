@@ -1868,7 +1868,7 @@ fn build_zan_settings_extra_general(
           slot.show(fn() { editing() && se.picker.get() != 0 }, at_once=true, fn(pk : view::View) -> Unit {
             let _ = pk.rigid().padding(view::Live::Is((12.0, 0.0, 12.0, 8.0)))
             let _ = pk.box(fn(card : view::View) -> Unit {
-              let _ = card.width(208.0).rigid().padding((8.0, 8.0, 8.0, 8.0)).gap(6.0).radius(12.0)
+              let _ = card.width(CS_PANEL_W).rigid().padding((8.0, 8.0, 8.0, 8.0)).gap(6.0).radius(12.0)
               .ground(fn() { lg::surface_in(card).card_secondary })
               .edge(fn() { (lg::hairline_w, lg::surface_in(card).separator) })
               .says(Some(view::said(view::Role::Group, label="Space Icon")))

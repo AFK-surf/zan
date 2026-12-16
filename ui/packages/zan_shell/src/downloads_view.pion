@@ -228,7 +228,7 @@ fn zan_dl_tile(parent : view::View, item : () -> DownloadItem, size~ : Double = 
     .points(view::Live::Is(false))
     .ground(view::Live::By(fn() { zan_dl_tile_ground(kind().1, lg::is_dark_in(t)) }))
     .edge(view::Live::By(fn() { (0.5, if lg::is_dark_in(t) { 0xFFFFFF1AL } else { 0x0000001AL }) }))
-    .shadow(view::Live::By(fn() { if lg::is_dark_in(t) { (2.0, 1.0, 0x00000059L) } else { (2.0, 1.0, 0x0000001FL) } }))
+    .shadow(view::Live::By(fn() { shell_ui::shell_popover_shadow(lg::is_dark_in(t), room=6.0) }))
     .shadow_outside(view::Live::Is(true))
     let ink = fn() { zan_dl_tile_ink(kind().1, lg::is_dark_in(t)) }
     let _ = shell_ui::shell_icon_by(t, fn() { kind().0 }, size=(size * 0.42).round(), color_by=ink)
