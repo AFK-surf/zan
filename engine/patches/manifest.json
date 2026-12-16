@@ -14,10 +14,12 @@
       "engine/patches/0009-native-toast-routing.patch",
       "engine/patches/0010-toolbar-webui.patch",
       "engine/patches/0011-internal-page-first-paint.patch",
-      "engine/patches/0012-mac-gpu.patch"
+      "engine/patches/0012-mac-gpu.patch",
+      "engine/patches/0013-mac-frame-receipt.patch"
     ]
   },
   "upstreamPatches": [
+    "cc/trees/layer_tree_host_impl.cc",
     "base/check.cc",
     "chrome/browser/ui/tabs/tab_strip_prefs.cc",
     "chrome/browser/ui/startup/BUILD.gn",
@@ -131,6 +133,7 @@
       "chrome/app/theme/chromium/win/chromium.ico"
     ],
     "upstreamDirAdditions": [
+      "cc/trees/zan_frame_observer.h",
       "chrome/browser/ui/tabs/zan_tab_lifecycle.cc",
       "chrome/browser/ui/tabs/zan_tab_lifecycle.h"
     ]

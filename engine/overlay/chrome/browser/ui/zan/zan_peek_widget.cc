@@ -830,8 +830,8 @@ class ZanPeekRootView : public views::View,
           GetWidget(),
           base::BindOnce(&ZanPeekRootView::SyncRailNow,
                          weak_factory_.GetWeakPtr()),
-          base::BindOnce(&ZanPeekRootView::OnRailDrawn,
-                         weak_factory_.GetWeakPtr()));
+          base::BindRepeating(&ZanPeekRootView::OnRailDrawn,
+                              weak_factory_.GetWeakPtr()));
       if (rail_->Attach()) {
         mode_.OnAttached();
         // Its view can go or move while the popup stays: looked at on every
@@ -884,6 +884,8 @@ class ZanPeekRootView : public views::View,
     const pm::RailLayout layout = CurrentLayout(pill.extra());
     const bool present = frame.at_rest && layout.full && !close_generation_;
     bool lost = false;
+    if (rail_ && rail_->remote())
+      mode_.SetRemotePresented(rail_->remote_presented());
     const bool invar = mode_.Sync(RailDrawing(), &lost, present);
     if (lost) {
       OnRailLost();
@@ -1044,7 +1046,8 @@ class ZanPeekRootView : public views::View,
 
   void SyncRailNow() { SyncRail(); }
   void OnRailDrawn() {
-    mode_.OnDrawn();
+    if (rail_ && !rail_->remote())
+      mode_.OnDrawn();
     SyncRail();
   }
   void WatchRail() {

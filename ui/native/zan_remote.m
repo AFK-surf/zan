@@ -65,7 +65,7 @@ static int start(void *ctx, void (*wake)(void *), ZanRemotePacket send, uint64_t
   if (!kinds || !send || iv_remote_configure(&sink, epoch) != IV_OK) return 0;
   submit = send;
   allowed = kinds;
-  return zan_invar_init(ZAN_INVAR_ABI_VERSION);
+  return zan_invar_init(ZAN_INVAR_ABI_VERSION) > 0 ? ZAN_REMOTE_WITH_RECEIPTS : 0;
 }
 
 static int permits(const char *kind, uint32_t len) {
@@ -135,11 +135,18 @@ static void retire(ZanRemoteLease k, int canceled) {
   iv_remote_retire(&l, canceled ? IV_CANCELED : IV_RELEASED);
 }
 
+static uint64_t presented(ZanRemoteLease k) {
+  iv_gpu_lease l = {k.epoch, k.generation, k.serial, k.surface, k.slot};
+  iv_remote_presented(&l);
+  return iv_remote_take(k.surface);
+}
+
 __attribute__((visibility("default"))) const ZanRemoteApi *zan_remote_v1(void) {
   static const ZanRemoteApi api = {
     start, attach, attach_ex, view, zan_invar_push_snapshot, zan_invar_invoke_reply,
     zan_invar_set_insets, zan_invar_put_site_icon, detach, resize, tick, restart,
-    iv_remote_invalidate, retire, region, resize_region
+    iv_remote_invalidate, retire, region, resize_region,
+    iv_remote_request, iv_remote_cancel, presented
   };
   return &api;
 }

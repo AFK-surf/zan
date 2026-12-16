@@ -400,6 +400,7 @@ source_set("zan") {
       "zan_little_zan_mac.mm",
       "zan_remote_api.h",
       "zan_remote_flow.h",
+      "zan_remote_receipt.h",
       "zan_remote_gpu_mac.h",
       "zan_remote_gpu_mac.mm",
       "zan_mac_sidebar_policy.h",
@@ -407,6 +408,7 @@ source_set("zan") {
       "zan_window_group_mac.mm",
     ]
     deps += [
+      "//cc",
       "//components/remote_cocoa/app_shim",
       "//components/remote_cocoa/common:mojo",
       "//gpu/command_buffer/client",

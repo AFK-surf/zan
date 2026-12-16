@@ -19,6 +19,9 @@
 #include "chrome/browser/ui/zan/zan_switches.h"
 #include "ui/views/controls/native/native_view_host.h"
 #include "ui/views/widget/widget.h"
+#if BUILDFLAG(IS_MAC)
+#include "chrome/browser/ui/zan/zan_remote_gpu_mac.h"
+#endif
 #if BUILDFLAG(IS_WIN)
 #include "chrome/browser/ui/zan/zan_vsync_pump.h"
 #endif
@@ -28,6 +31,22 @@ namespace zan {
 namespace {
 
 constexpr char kKind[] = "peek_rail";
+
+ZanInvarLoader* RailLoader() {
+#if BUILDFLAG(IS_MAC)
+  return ZanInvarLoader::ForSurface("peek_rail");
+#else
+  return ZanInvarLoader::Get();
+#endif
+}
+
+bool IsRemoteRail(ZanInvarLoader* loader) {
+#if BUILDFLAG(IS_MAC)
+  return loader == ZanInvarLoader::RemoteIfLoaded();
+#else
+  return false;
+#endif
+}
 
 PeekRailTokens& Tokens() {
   static PeekRailTokens tokens;
@@ -59,16 +78,19 @@ std::optional<int> LeaseOf(std::string_view params) {
 
 // static
 bool ZanPeekRailWidget::IsAvailable() {
-  ZanInvarLoader* loader = ZanInvarLoader::Get();
-  return IsInvarUiEnabled() && loader->EnsureLoaded() && loader->is_loaded() &&
+  if (!IsInvarUiEnabled())
+    return false;
+  ZanInvarLoader* loader = RailLoader();
+  return loader->EnsureLoaded() && loader->is_loaded() &&
          loader->HasCapability(ZAN_INVAR_CAP_PEEK_RAIL) &&
          loader->HasCapability(ZAN_INVAR_CAP_PEEK_HEADER) &&
-         loader->HasPresentedReceipts() && loader->attach_ex() != nullptr;
+         (IsRemoteRail(loader) || loader->HasPresentedReceipts()) &&
+         loader->attach_ex() != nullptr;
 }
 
 ZanPeekRailWidget::ZanPeekRailWidget(views::Widget* parent,
                                      base::OnceClosure lost,
-                                     base::OnceClosure drawn)
+                                     base::RepeatingClosure drawn)
     : parent_(parent), lost_(std::move(lost)), drawn_(std::move(drawn)) {}
 
 ZanPeekRailWidget::~ZanPeekRailWidget() {
@@ -100,7 +122,7 @@ bool ZanPeekRailWidget::Attach() {
     parent_->AddObserver(this);
     observing_parent_ = true;
   }
-  ZanInvarLoader* loader = ZanInvarLoader::Get();
+  ZanInvarLoader* loader = RailLoader();
   if (!widget_) {
     widget_ = std::make_unique<views::Widget>();
     views::Widget::InitParams params(
@@ -130,8 +152,7 @@ bool ZanPeekRailWidget::Attach() {
       ZAN_INVAR_EMBED_NON_ACTIVATING | ZAN_INVAR_EMBED_CLICK_THROUGH;
   surface_id_ = loader->attach_ex()(kKind, kind_len, /*clear_bg=*/1,
                                     embed_flags, &vtable, host_ctx);
-  while (surface_id_ <= 0 &&
-         ZanOverlayWidget::ReclaimOneHiddenOverlay()) {
+  while (surface_id_ <= 0 && ZanOverlayWidget::ReclaimHiddenFor(loader)) {
     surface_id_ = loader->attach_ex()(kKind, kind_len, /*clear_bg=*/1,
                                       embed_flags, &vtable, host_ctx);
   }
@@ -146,7 +167,8 @@ bool ZanPeekRailWidget::Attach() {
   }
   lease_.Begin(token, reinterpret_cast<uintptr_t>(nv));
   Leases()[token] = weak_factory_.GetWeakPtr();
-  loader->set_presented_callback()(&ZanPeekRailWidget::OnPresented);
+  if (!IsRemoteRail(loader))
+    loader->set_presented_callback()(&ZanPeekRailWidget::OnPresented);
   // Shown at once (nothing drawn in it yet): a hidden popup may never present
   // a frame, and so never tell one.
 #if BUILDFLAG(IS_WIN)
@@ -159,7 +181,7 @@ bool ZanPeekRailWidget::Attach() {
 }
 
 void* ZanPeekRailWidget::ViewOfId() const {
-  ZanInvarLoader* loader = ZanInvarLoader::Get();
+  ZanInvarLoader* loader = RailLoader();
   return surface_id_ > 0 && loader->is_loaded()
              ? loader->native_view()(surface_id_)
              : nullptr;
@@ -169,6 +191,19 @@ bool ZanPeekRailWidget::drawing() const {
   void* nv = ViewOfId();
   return lease_.Owns(reinterpret_cast<uintptr_t>(nv)) &&
          PeekRailViewMountedPlatform(host_, nv);
+}
+
+bool ZanPeekRailWidget::remote() const {
+  return IsRemoteRail(RailLoader());
+}
+
+bool ZanPeekRailWidget::remote_presented() const {
+#if BUILDFLAG(IS_MAC)
+  return watching_ && drawing() &&
+         RemoteLayerPresented(RailLoader(), surface_id_);
+#else
+  return false;
+#endif
 }
 
 void ZanPeekRailWidget::SetBoundsInScreen(const gfx::Rect& bounds) {
@@ -187,6 +222,12 @@ void ZanPeekRailWidget::SetBoundsInScreen(const gfx::Rect& bounds) {
   if (!drawing()) {
     return;
   }
+#if BUILDFLAG(IS_MAC)
+  if (remote()) {
+    widget_->LayoutRootViewIfNecessary();
+    SyncRemoteLayer(RailLoader(), surface_id_, host_, 0);
+  }
+#endif
   SyncInvarNativeViewBoundsPlatform(host_, ViewOfId());
 #if BUILDFLAG(IS_WIN)
   ZanWinVsyncPump::Get()->Kick(reinterpret_cast<uint64_t>(this));
@@ -195,11 +236,16 @@ void ZanPeekRailWidget::SetBoundsInScreen(const gfx::Rect& bounds) {
 
 void ZanPeekRailWidget::SetOpacity(float opacity) {
   if (widget_) {
-    widget_->SetOpacity(opacity);  // the popup is the rail's whatever its lease
+    // An alpha-zero NSWindow can be occluded before the compositor submits.
+    // The remote popup is transparent until its texture arrives. The stock
+    // buttons underneath keep painting until Viz confirms that exact frame.
+    widget_->SetOpacity(watching_ ? 1.0f : opacity);
   }
 }
 
 void ZanPeekRailWidget::Hide() {
+  if (watching_)
+    Cancel();
   if (widget_ && !widget_->IsClosed() && widget_->IsVisible()) {
     widget_->SetOpacity(0);
     widget_->Hide();
@@ -215,13 +261,25 @@ void ZanPeekRailWidget::Push(base::DictValue state, bool shown) {
   root.Set("peekRailOnly", true);
   root.Set("peekRail", std::move(state));
   std::optional<std::string> payload = base::WriteJson(root);
-  ZanInvarLoader* loader = ZanInvarLoader::Get();
+  ZanInvarLoader* loader = RailLoader();
   const bool changed = payload && *payload != last_payload_;
   if (changed) {
     last_payload_ = *payload;
     loader->push_snapshot()(surface_id_, payload->data(),
                             static_cast<uint32_t>(payload->size()));
   }
+#if BUILDFLAG(IS_MAC)
+  if (IsRemoteRail(loader)) {
+    if (!shown || !payload) {
+      Cancel();
+    } else if (!watching_ || (changed && !remote_presented())) {
+      SyncRemoteLayer(loader, surface_id_, host_, 0);
+      WatchRemotePresentation(loader, surface_id_, drawn_);
+      watching_ = true;
+    }
+    return;
+  }
+#endif
   if (!shown) {
     Cancel();  // a frame of no button is no first frame
   } else if (!lease_.drawn() && !lease_.ticket()) {
@@ -239,11 +297,18 @@ void ZanPeekRailWidget::Push(base::DictValue state, bool shown) {
 }
 
 void ZanPeekRailWidget::Cancel() {
+#if BUILDFLAG(IS_MAC)
+  if (watching_) {
+    watching_ = false;
+    if (lease_.Owns(reinterpret_cast<uintptr_t>(ViewOfId())))
+      SyncRemoteLayer(RailLoader(), surface_id_, nullptr, 0);
+  }
+#endif
   if (const uint64_t ticket = lease_.ticket()) {
     Receipts().erase(ticket);
     lease_.Asked(0);
     if (surface_id_ > 0) {
-      ZanInvarLoader::Get()->cancel_presented()(surface_id_, ticket);
+      RailLoader()->cancel_presented()(surface_id_, ticket);
     }
   }
 }
@@ -262,8 +327,11 @@ void ZanPeekRailWidget::EndLease() {
   const bool mounted = PeekRailViewMountedPlatform(host_, nv);
   switch (lease_.EndLease(reinterpret_cast<uintptr_t>(nv), mounted)) {
     case PeekRailLease::End::kDetach:
+#if BUILDFLAG(IS_MAC)
+      SyncRemoteLayer(RailLoader(), surface_id_, nullptr, 0);
+#endif
       UnmountPeekRailViewPlatform(host_, nv);
-      ZanInvarLoader::Get()->detach()(surface_id_);
+      RailLoader()->detach()(surface_id_);
       break;
     case PeekRailLease::End::kHostOnly:
       UnmountPeekRailViewPlatform(host_, nullptr);
@@ -319,6 +387,7 @@ void ZanPeekRailWidget::OnInvoke(void* host_ctx,
   ZanPeekRailWidget* rail = it->second.get();
   Leases().erase(it);
   if (rail->lease_.OnGone(token)) {
+    rail->watching_ = false;
     Receipts().erase(rail->lease_.ticket());
     rail->lease_.Asked(0);
     rail->PostLost();
@@ -326,9 +395,10 @@ void ZanPeekRailWidget::OnInvoke(void* host_ctx,
 }
 
 // static
-void ZanPeekRailWidget::OnPresented(int32_t /*surface_id*/, uint64_t ticket) {
+void ZanPeekRailWidget::OnPresented(int32_t surface_id, uint64_t ticket) {
   auto it = Receipts().find(ticket);
-  if (it == Receipts().end()) {
+  if (it == Receipts().end() || !it->second ||
+      it->second->surface_id_ != surface_id || it->second->remote()) {
     return;  // withdrawn, or another host's
   }
   base::WeakPtr<ZanPeekRailWidget> rail = it->second;
@@ -343,7 +413,7 @@ void ZanPeekRailWidget::CheckPresented(uint64_t ticket) {
   if (lease_.OnPresented(ticket, reinterpret_cast<uintptr_t>(nv),
                          PeekRailViewMountedPlatform(host_, nv)) &&
       drawn_) {
-    std::move(drawn_).Run();
+    drawn_.Run();
   }
 }
 

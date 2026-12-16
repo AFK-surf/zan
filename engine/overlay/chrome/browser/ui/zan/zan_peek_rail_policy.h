@@ -20,6 +20,7 @@ class PeekRailMode {
   void OnAttached() { attached_ = true; }
   // Its first frame's receipt (valid for this lease): the caller syncs next.
   void OnDrawn() { drawn_ = true; }
+  void SetRemotePresented(bool presented) { drawn_ = presented; }
 
   // On every sync, given whether the surface draws now: whether the buttons
   // are transparent. True in `lost` the once it is found no longer drawing:

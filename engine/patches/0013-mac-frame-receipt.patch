@@ -1,0 +1,37 @@
+diff --git a/cc/trees/layer_tree_host_impl.cc b/cc/trees/layer_tree_host_impl.cc
+index f0b107030affb7dad4ff7cfb553523145bbe570a..bab62a8fc88f82382298a747317d6e2b4cf1c850 100644
+--- a/cc/trees/layer_tree_host_impl.cc
++++ b/cc/trees/layer_tree_host_impl.cc
+@@ -166,6 +166,20 @@
+ #include "ui/gfx/skia_span_util.h"
+ #include "ui/latency/latency_info.h"
+
++#if BUILDFLAG(IS_MAC)
++#include "cc/trees/zan_frame_observer.h"
++
++namespace cc {
++namespace {
++thread_local ZanFrameObserver g_zan_frame_observer = nullptr;
++}
++
++void SetZanFrameObserver(ZanFrameObserver observer) {
++  g_zan_frame_observer = observer;
++}
++}  // namespace cc
++#endif
++
+ namespace cc {
+ namespace {
+
+@@ -3008,6 +3022,11 @@ std::optional<SubmitInfo> LayerTreeHostImpl::DrawLayers(FrameData* frame) {
+       compositor_frame.metadata.trees_in_viz_timing_details
+           .submit_compositor_frame = submit_time;
+     }
++#if BUILDFLAG(IS_MAC)
++    if (settings_.is_layer_tree_for_ui && g_zan_frame_observer)
++      g_zan_frame_observer(active_tree()->local_surface_id_from_parent(),
++                           compositor_frame);
++#endif
+     layer_tree_frame_sink_->SubmitCompositorFrame(
+         std::move(compositor_frame),
+         /*hit_test_data_changed=*/false);

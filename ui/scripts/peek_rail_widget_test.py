@@ -30,6 +30,12 @@ struct ZanWinVsyncPump {
 #include <functional>
 #include <utility>
 namespace base {
+struct RepeatingClosure {
+  std::function<void()> f;
+  explicit operator bool() const { return !!f; }
+  void Run() const { f(); }
+  void Reset() { f = nullptr; }
+};
 struct OnceClosure {  // moved from: null, as base's
   std::function<void()> f;
   OnceClosure() = default;
@@ -216,7 +222,18 @@ class Widget {
 ''',
     "chrome/browser/ui/zan/zan_switches.h": "#pragma once\nnamespace zan { inline bool IsInvarUiEnabled() { return true; } }\n",
     "chrome/browser/ui/zan/zan_overlay_widget.h": r'''#pragma once
-namespace zan { struct ZanOverlayWidget { static bool ReclaimOneHiddenOverlay() { return false; } }; }
+namespace zan {
+class ZanInvarLoader;
+struct ZanOverlayWidget {
+  static bool ReclaimOneHiddenOverlay() { return false; }
+  static inline ZanInvarLoader* hidden = nullptr;
+  static bool ReclaimHiddenFor(ZanInvarLoader* loader) {
+    if (hidden != loader) return false;
+    hidden = nullptr;
+    return true;
+  }
+};
+}
 ''',
     "chrome/browser/ui/zan/zan_invar_sidebar.h": r'''#pragma once
 namespace views { class NativeViewHost; }
@@ -264,6 +281,7 @@ MAIN = r'''
 #error Expected only the Windows rail
 #endif
 #include "chrome/browser/ui/zan/zan_peek_rail_widget.h"
+#include "chrome/browser/ui/zan/zan_overlay_widget.h"
 #include "chrome/browser/ui/zan/zan_vsync_pump.h"
 #include "base/task/sequenced_task_runner.h"
 #include "chrome/browser/ui/zan/zan_invar_loader.h"
@@ -339,6 +357,7 @@ void Close(int32_t id) {
 
 int32_t g_last_attach_flags = 0;
 int32_t AttachEx(const char* kind, uint32_t n, int32_t clear_bg, int32_t flags, const ZanInvarHostVtable* vt, void* ctx) {
+  if (ZanOverlayWidget::hidden) return -1;
   g_last_attach_flags = flags;
   return Attach(kind, n, clear_bg, vt, ctx);
 }
@@ -387,7 +406,7 @@ struct Peek {
   std::unique_ptr<ZanPeekRailWidget> rail;
   Peek() {
     rail = std::make_unique<ZanPeekRailWidget>(&parent, base::OnceClosure([this] { ++lost; }),
-                                               base::OnceClosure([this] { ++drawn; }));
+                                               base::RepeatingClosure{[this] { ++drawn; }});
   }
 };
 
@@ -621,7 +640,111 @@ int main() {
 '''
 
 
+MAC_MAIN = r'''
+namespace zan {
+static int remote_sync, watches;
+static bool painted;
+static base::RepeatingClosure notify;
+void SyncRemoteLayer(ZanInvarLoader* loader, int id, views::NativeViewHost* host, int) {
+  if (loader != ZanInvarLoader::RemoteIfLoaded()) return;
+  Check(g_slots.count(id), "sync before detach");
+  ++remote_sync;
+  if (!host) {
+    painted = false;
+    notify.Reset();
+  }
+}
+void WatchRemotePresentation(ZanInvarLoader* loader, int id, base::RepeatingClosure changed) {
+  Check(loader == ZanInvarLoader::RemoteIfLoaded() && g_slots.count(id), "owned subscription");
+  ++watches;
+  notify = changed;
+}
+bool RemoteLayerPresented(ZanInvarLoader* loader, int id) {
+  return loader == ZanInvarLoader::RemoteIfLoaded() && g_slots.count(id) && painted;
+}
+}
+
+int main() {
+  using namespace zan;
+  int id;
+  {
+    // A sidebar has already loaded the remote library. The rail still uses
+    // its local callback and must never clear the remote layer of the same id.
+    Peek p;
+    ZanOverlayWidget::hidden = ZanInvarLoader::RemoteIfLoaded();
+    Check(!p.rail->Attach() && ZanOverlayWidget::hidden, "leave remote slot alone");
+    ZanOverlayWidget::hidden = ZanInvarLoader::Get();
+    Check(p.rail->Attach() && !p.rail->remote() && !ZanOverlayWidget::hidden,
+          "retry after reclaiming local slot");
+    id = g_slots.rbegin()->first;
+    p.rail->SetBoundsInScreen({0, 0, 720, 41});
+    p.rail->Push(State(1), true);
+    g_presented(id + 1, g_asked[id]);
+    base::RunPosted();
+    Check(p.drawn == 0 && !remote_sync && !watches, "wrong id ignored");
+    Present(id);
+    base::RunPosted();
+    Check(p.drawn == 1 && !remote_sync && !watches, "local ticket");
+  }
+  Check(!remote_sync, "mixed mode detach isolated");
+  ZanInvarLoader::all = true;
+  g_presented = nullptr;
+  {
+    Peek p;
+    ZanOverlayWidget::hidden = ZanInvarLoader::Get();
+    Check(!p.rail->Attach() && ZanOverlayWidget::hidden, "leave local slot alone");
+    ZanOverlayWidget::hidden = ZanInvarLoader::RemoteIfLoaded();
+    Check(p.rail->Attach() && p.rail->remote() && g_slots.count(id) && !ZanOverlayWidget::hidden,
+          "retry after reclaiming remote slot, same id");
+    p.rail->SetBoundsInScreen({0, 0, 720, 41});
+    p.rail->Push(State(1), true);
+    p.rail->Push(State(1), true);
+    Check(!g_presented && !g_asked.count(id) && remote_sync && watches == 1 &&
+          !p.rail->remote_presented(), "no local ticket or early switch");
+    p.rail->Push(State(2), true);
+    Check(watches == 2, "replace unpresented layout");
+    painted = true;
+    notify.Run();
+    Check(p.rail->remote_presented(), "presented");
+    p.rail->Hide();
+    Check(!notify && !p.rail->remote_presented(), "hide cancels");
+    p.rail->SetBoundsInScreen({0, 0, 720, 41});
+    p.rail->Push(State(2), true);
+    Check(watches == 3 && !p.rail->remote_presented(), "same size rearmed");
+  }
+  Check(!notify && g_slots.empty(), "unsubscribed before detach");
+  puts("peek_rail_mac_test: PASS same-loader reclaim, mixed loader, same id, hide, rearm and detach");
+  return 0;
+}
+'''
+
+
+def run_mac() -> None:
+    mocks = dict(MOCKS)
+    mocks["build/build_config.h"] = mocks["build/build_config.h"].replace(
+        "BUILDFLAG_IS_WIN 1", "BUILDFLAG_IS_WIN 0\n#define BUILDFLAG_IS_MAC 1")
+    mocks["base/functional/callback_forward.h"] = '#include "base/functional/callback.h"\n'
+    widget = "ui/views/widget/widget.h"
+    mocks[widget] = mocks[widget].replace(
+        "  bool IsClosed()", "  void LayoutRootViewIfNecessary() {}\n"
+        "  bool IsVisible() const { return shown; }\n  bool IsClosed()")
+    loader = "chrome/browser/ui/zan/zan_invar_loader.h"
+    mocks[loader] = mocks[loader].replace("  bool EnsureLoaded()", """
+  static inline bool all = false;
+  static ZanInvarLoader* RemoteIfLoaded() { static ZanInvarLoader r; return &r; }
+  static ZanInvarLoader* ForSurface(const char* kind) {
+    return all && std::string(kind) == "peek_rail" ? RemoteIfLoaded() : Get();
+  }
+  bool EnsureLoaded()""")
+    mac = MAIN[:MAIN.index("int main()")].replace(
+        "#if !BUILDFLAG(IS_WIN) || BUILDFLAG(IS_MAC)", "#if !BUILDFLAG(IS_MAC)")
+    compile_and_run(mac + MAC_MAIN, "peek_rail_mac_test",
+                    extra_flags=["-Wno-unused-parameter", "-Wno-unused-function"],
+                    extra_sources=[ZAN_DIR / "zan_peek_rail_widget.cc"], mock_headers=mocks)
+
+
 def main() -> int:
+    run_mac()
     # The drag card imports MOCKS and supplies its own visibility method.
     mocks = dict(MOCKS)
     widget = "ui/views/widget/widget.h"
