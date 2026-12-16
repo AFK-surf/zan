@@ -64,10 +64,10 @@ static void Run(const ZanGpuApi* api, id<MTLDevice> device, uint64_t epoch) {
     iv_frame f = {};
     f.struct_size = sizeof(f);
     f.abi_version = IV_WIRE_V1;
-    f.flags = n < 2 ? IV_FULL_FRAME | IV_FULL_RESOURCES : IV_FULL_FRAME;
+    f.flags = n < 3 ? IV_FULL_FRAME | IV_FULL_RESOURCES : IV_FULL_FRAME;
     f.epoch = epoch;
     f.surface = n % 2 + 1;
-    f.generation = 3;
+    f.generation = n == 2 ? 4 : 3;
     f.serial = n + 1;
     f.slot = n % 3;
     f.width = f.logical_width = f.height = f.logical_height = 64;
@@ -83,7 +83,7 @@ static void Run(const ZanGpuApi* api, id<MTLDevice> device, uint64_t epoch) {
     uint8_t packet[1024];
     size_t length;
     assert(iv_wire_encode(&f, quad, IV_INSTANCE_FLOATS, packet, sizeof(packet), &length) == IV_OK);
-    ZanLease key{epoch, 3, f.serial, f.surface, f.slot};
+    ZanLease key{epoch, f.generation, f.serial, f.surface, f.slot};
     auto encode = [&](id<MTLCommandBuffer> cb, size_t bytes) {
       return api->encode(gpu, key, (__bridge void*)cb, (__bridge void*)target, packet, bytes);
     };
@@ -109,13 +109,13 @@ static void Run(const ZanGpuApi* api, id<MTLDevice> device, uint64_t epoch) {
     assert(!slots.Available(n));
     ZanLease stale = key;
     ++stale.serial;
-    assert(!slots.Release(n, stale, retire));
+    assert(!slots.Release(n, stale));
     [cb commit];
     if (n == 1) {
-      assert(slots.Release(n, key, retire));
-      assert(!slots.Release(n, key, retire));
+      assert(slots.Release(n, key));
+      assert(slots.Release(n, key));
     }
-    if (n == 2) assert(slots.Forget(n, retire));
+    if (n == 2) slots.Forget(n);
     assert(ended == -1 && !retires && cb.status != MTLCommandBufferStatusCompleted);
     gate.signaledValue = n+1;
     if (n == 3) {
@@ -145,12 +145,18 @@ static void Run(const ZanGpuApi* api, id<MTLDevice> device, uint64_t epoch) {
       assert(slots.Finish(n, retire, [](uint32_t) { return false; }));
       assert(ended == (n != 2) && reply == (n == 0));
       if (!n) {
-        assert(!retires && slots.Release(n, key, retire));
+        // The consumer is still sampling this mailbox. A new generation may
+        // bind without reusing the old mailbox or waiting for its release.
+        assert(retires == 1 && !slots.Available(n));
+        assert(api->unbind(gpu, key));
+        assert(!slots.Release(n, stale));
+        assert(slots.Release(n, key));
+        assert(slots.Release(n, key));
       }
       assert(slots.Available(n) == (n < 2));
     }
     assert(retires == 1 && !api->retire(gpu, key));
-    assert(!slots.Release(n, key, retire));
+    assert(slots.Release(n, key) == (n < 2));
     if (n >= 2)
       assert(api->unbind(gpu, key));
   }

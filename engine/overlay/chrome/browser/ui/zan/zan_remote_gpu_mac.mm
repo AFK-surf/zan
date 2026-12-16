@@ -204,7 +204,7 @@ class RailPresentation final : public ui::CompositorObserver {
   base::OneShotTimer timeout_;
 };
 
-struct Surface {
+struct Surface final : public ui::CompositorObserver {
   ui::LayerWithExternalTexture layer;
   gfx::Size layout;
   gfx::Rect target;
@@ -215,26 +215,92 @@ struct Surface {
   bool unbinding = false;
   Lease binding = {};
   RemoteFlow<base::ReadOnlySharedMemoryRegion> flow;
-  int outstanding = 0;
+
+  // Sync can run again while the single active draw awaits Done. Only a
+  // resize may keep that draw usable; detach, loss and hiding invalidate it.
+  bool resizing = false;
+  gfx::Rect frame_target;
+  gfx::Size frame_layout;
+
   std::array<Slot, 3> slots;
   std::unique_ptr<RailPresentation> watch;
+
+  base::RepeatingClosure wake;
+  base::ScopedObservation<ui::Compositor, ui::CompositorObserver> visibility{this};
+
+  void ObserveVisibility() {
+    auto* compositor = layer.GetCompositor();
+    if (visibility.GetSource() == compositor)
+      return;
+    visibility.Reset();
+    if (compositor)
+      visibility.Observe(compositor);
+    dirty = true;
+  }
+
+  bool Showing() {
+    auto* compositor = layer.GetCompositor();
+    return layer.parent() && !layout.IsEmpty() && compositor &&
+           compositor->IsVisible() && layer.IsVisible();
+  }
+
+  void OnCompositorVisibilityChanged(ui::Compositor*, bool) override {
+    dirty = true;
+    wake.Run();
+  }
+
+  void OnCompositingShuttingDown(ui::Compositor*) override {
+    visibility.Reset();
+    dirty = true;
+    wake.Run();
+  }
+
+  void Resize(gfx::Size size) {
+    if (size == layout)
+      return;
+    layout = size;
+    target = gfx::Rect(size);
+    resizing = true;
+    if (size.IsEmpty())
+      dirty = true;
+  }
+
+  bool NeedsBind() const { return dirty || resizing; }
+
+  bool Accepts(Lease key) const {
+    return !unbinding && binding.epoch == key.epoch &&
+           binding.generation == key.generation;
+  }
 
   void Clear() {
     surround = {};
     layer.ClearTexture();
   }
 
+  void ResetWatch() {
+    if (!watch)
+      return;
+    const auto ticket = watch->ticket();
+    watch->Reset();
+    if (watch->ticket() != ticket) {
+      dirty = true;
+      Clear();
+    }
+  }
+
   void Shade(uint8_t alpha) {
-    if (!alpha || target == gfx::Rect(layout)) {
+    if (!layer.parent() || !alpha || frame_target == gfx::Rect(frame_layout)) {
       surround = {};
       return;
     }
     // The texture already contains the dimmer behind its glass.
+    const auto& r = frame_target;
+    const int w = frame_layout.width(), h = frame_layout.height();
     const std::array<gfx::Rect, 4> bands = {
-        gfx::Rect(0, 0, layout.width(), target.y()),
-        gfx::Rect(0, target.bottom(), layout.width(), layout.height() - target.bottom()),
-        gfx::Rect(0, target.y(), target.x(), target.height()),
-        gfx::Rect(target.right(), target.y(), layout.width() - target.right(), target.height())};
+        gfx::Rect(0, 0, w, r.y()),
+        gfx::Rect(0, r.bottom(), w, h - r.bottom()),
+        gfx::Rect(0, r.y(), r.x(), r.height()),
+        gfx::Rect(r.right(), r.y(), w - r.right(), r.height())};
     for (size_t i = 0; i < bands.size(); ++i) {
       auto& band = surround[i];
       if (!band) {
@@ -291,6 +357,8 @@ class RemoteHost final : public gpu::mojom::ZanFrameClient,
     auto& s = it->second;
     if (s.watch) {
       s.watch.reset();
+      s.dirty = true;
+      // Viz may not have taken the last ticket's texture yet.
       s.Clear();
     }
     if (changed && s.layer.parent()) {
@@ -304,7 +372,7 @@ class RemoteHost final : public gpu::mojom::ZanFrameClient,
 
   bool Presented(int id) const {
     auto it = surfaces_.find(id);
-    return it != surfaces_.end() && !it->second.dirty && it->second.watch &&
+    return it != surfaces_.end() && !it->second.NeedsBind() && it->second.watch &&
            it->second.watch->presented();
   }
 
@@ -312,6 +380,8 @@ class RemoteHost final : public gpu::mojom::ZanFrameClient,
     if (!api_ || id <= 0)
       return;
     auto& s = surfaces_[id];
+    if (!s.wake)
+      s.wake = base::BindRepeating(&RemoteHost::Schedule, base::Unretained(this), 0);
     if (!host)
       s.watch.reset();
     auto* parent = host ? host->layer() : nullptr;
@@ -328,23 +398,20 @@ class RemoteHost final : public gpu::mojom::ZanFrameClient,
       s.dirty = true;
     }
     gfx::Size size = host ? host->size() : gfx::Size();
-    if (size != s.layout) {
-      s.layout = size;
-      s.target = gfx::Rect(size);
-      s.dirty = true;
-    }
-    if (s.dirty && s.watch)
-      s.watch->Reset();
+    s.ObserveVisibility();
+    s.Resize(size);
+    if (s.NeedsBind())
+      s.ResetWatch();
     s.layer.SetRoundedCornerRadius(gfx::RoundedCornersF(std::max(0, radius)));
-    if (s.dirty || s.visible != s.layer.IsVisible())
-      Schedule();
+    if (s.NeedsBind() || s.visible != s.Showing())
+      Schedule(0);
   }
 
  private:
   static void Submitted(const viz::LocalSurfaceId& source,
                         const viz::CompositorFrame& frame) {
     for (auto& [id, s] : Get().surfaces_) {
-      if (!s.dirty && s.watch)
+      if (!s.NeedsBind() && s.watch)
         s.watch->Submitted(source, frame);
     }
   }
@@ -358,6 +425,29 @@ class RemoteHost final : public gpu::mojom::ZanFrameClient,
       timer_.Start(FROM_HERE, base::Milliseconds(delay), this, &RemoteHost::Tick);
   }
 
+  void Rebind(Surface& s, int id, bool show) {
+    s.ResetWatch();
+    s.flow.DiscardPending([this](Lease key) { api_->retire(key, 1); });
+    // Viz may hold the last mailbox until another swap. Keep it displayed
+    // at its original bounds while a fresh generation draws into new images.
+    if (!show)
+      s.Clear();
+    if (s.flow.busy() || s.unbinding)
+      return;
+    if (s.binding.serial) {
+      s.unbinding = true;
+      Send(s, Action::kUnbind, s.binding, {});
+    } else if (show) {
+      s.scale = s.layer.device_scale_factor();
+      s.resizing = false;
+      const auto& t = s.target;
+      s.dirty = t == gfx::Rect(s.layout)
+                    ? !api_->resize(id, t.width(), t.height(), s.scale)
+                    : !api_->resize_region(id, s.layout.width(), s.layout.height(),
+                                           s.scale, {t.x(), t.y(), t.width(), t.height(), 0});
+    }
+  }
+
   void Tick() {
     if (channel_ && channel_->IsLost()) {
       Lost();
@@ -368,7 +458,8 @@ class RemoteHost final : public gpu::mojom::ZanFrameClient,
       auto& [id, s] = *it;
       auto* compositor = s.layer.GetCompositor();
       bool mounted = s.layer.parent() && !s.layout.IsEmpty();
-      bool show = mounted && compositor && s.layer.IsVisible();
+      s.ObserveVisibility();
+      bool show = s.Showing();
 
       if (show != s.visible) {
         s.visible = show;
@@ -381,37 +472,16 @@ class RemoteHost final : public gpu::mojom::ZanFrameClient,
       }
       if (s.scale != s.layer.device_scale_factor() || !mounted)
         s.dirty = true;
-      if (s.dirty) {
-        if (s.watch)
-          s.watch->Reset();
-        s.flow.DiscardPending([this](Lease key) { api_->retire(key, 1); });
-        // Without damage Viz can retain the last image until the window closes.
-        if (show && s.layer.HasTransferableResource())
-          compositor->ScheduleFullRedraw();
-        s.Clear();
-        if (s.outstanding || s.unbinding) {
-          ++it;
-          continue;
-        }
-        if (s.binding.serial) {
-          s.unbinding = true;
-          Send(s, Action::kUnbind, s.binding, {});
-        } else if (!s.layer.parent()) {
+      if (s.NeedsBind()) {
+        Rebind(s, id, show);
+        if (!s.layer.parent() && !s.binding.serial) {
           it = surfaces_.erase(it);
           continue;
-        } else if (show) {
-          s.scale = s.layer.device_scale_factor();
-          s.layer.SetBounds(s.target);
-          const auto& t = s.target;
-          s.dirty = t == gfx::Rect(s.layout)
-                        ? !api_->resize(id, t.width(), t.height(), s.scale)
-                        : !api_->resize_region(id, s.layout.width(), s.layout.height(),
-                                               s.scale, {t.x(), t.y(), t.width(), t.height(), 0});
         }
       }
-      if (s.watch && !s.dirty && show)
+      if (s.watch && !s.NeedsBind() && show)
         SubmitNext(s);
-      can_tick |= show && !s.dirty && !s.flow.busy();
+      can_tick |= show && !s.NeedsBind() && !s.flow.busy();
       ++it;
     }
     if (!can_tick)
@@ -463,13 +533,12 @@ class RemoteHost final : public gpu::mojom::ZanFrameClient,
     replies_.Clear();
     connecting_ = false;
     for (auto& [id, s] : surfaces_) {
-      if (s.watch)
-        s.watch->Reset();
+      s.ResetWatch();
       s.Clear();
       s.binding = {};
       s.slots = {};
       s.flow = {};
-      s.outstanding = 0;
+      s.resizing = false;
       s.dirty = true;
       s.unbinding = false;
     }
@@ -485,9 +554,9 @@ class RemoteHost final : public gpu::mojom::ZanFrameClient,
     size_t size = bytes.length;
     auto& self = *static_cast<RemoteHost*>(context);
     auto it = self.surfaces_.find(key.surface);
-    if (it == self.surfaces_.end() || it->second.dirty ||
-        !it->second.visible || !it->second.layer.IsVisible()) {
-      if (it != self.surfaces_.end())
+    if (it == self.surfaces_.end() || it->second.NeedsBind() ||
+        !it->second.visible || !it->second.Showing()) {
+      if (it != self.surfaces_.end() && !it->second.Showing())
         it->second.dirty = true;
       self.skipped_.push_back(key);
       return 1;
@@ -547,11 +616,12 @@ class RemoteHost final : public gpu::mojom::ZanFrameClient,
   }
 
   void SubmitNext(Surface& s) {
-    if (s.dirty || !s.flow.ready() || (s.watch && s.watch->waiting()))
+    if (s.NeedsBind() || !s.flow.ready() || (s.watch && s.watch->waiting()))
       return;
     auto frame = s.flow.Start();
     s.binding = frame.key;
-    ++s.outstanding;
+    s.frame_target = s.target;
+    s.frame_layout = s.layout;
     Send(s, Action::kDraw, frame.key, std::move(frame.packet));
   }
 
@@ -569,17 +639,35 @@ class RemoteHost final : public gpu::mojom::ZanFrameClient,
     f->packet = std::move(packet);
     replies_.Add(this, f->client.InitWithNewPipeAndPassReceiver(), Reply{key, action});
     std::vector<gpu::SyncToken> deps;
+    if (action == Action::kUnbind) {
+      // Unbind only touches encoder state, never a consumer's mailbox.
+      channel_->SubmitZanFrame(std::move(f), {});
+      return;
+    }
     if (slot.token.HasData())
       deps.push_back(slot.token);
     slot.token = channel_->SubmitZanFrame(std::move(f), std::move(deps));
     slot.image->UpdateDestructionSyncToken(slot.token);
   }
 
+  Surface* ForReply(Reply reply) {
+    const auto key = reply.key;
+    auto it = surfaces_.find(key.surface);
+    if (key.epoch != epoch_ || it == surfaces_.end() ||
+        it->second.binding.generation != key.generation ||
+        it->second.unbinding != (reply.action == Action::kUnbind))
+      return nullptr;
+    return &it->second;
+  }
+
   void Done(bool success, bool settling) override {
     Reply reply = replies_.current_context();
     replies_.Remove(replies_.current_receiver());
     auto key = reply.key;
-    auto token = surfaces_.at(key.surface).slots[key.slot].token;
+    auto* surface = ForReply(reply);
+    if (!surface)
+      return;
+    auto token = surface->slots[key.slot].token;
     if (success && reply.action == Action::kDraw && !token.verified_flush()) {
       // Verification may issue synchronous IPC. Never block the UI on it.
       base::ThreadPool::PostTaskAndReplyWithResult(
@@ -604,10 +692,10 @@ class RemoteHost final : public gpu::mojom::ZanFrameClient,
       Lost();
       return;
     }
-    auto it = surfaces_.find(key.surface);
-    if (it == surfaces_.end() || it->second.binding.generation != key.generation)
+    auto* surface = ForReply(reply);
+    if (!surface)
       return;
-    auto& s = it->second;
+    auto& s = *surface;
     if (action == Action::kDraw && !s.flow.Finish(key))
       return;
     auto& slot = s.slots[key.slot];
@@ -617,20 +705,18 @@ class RemoteHost final : public gpu::mojom::ZanFrameClient,
       s.binding = {};
       s.slots = {};
     } else if (action == Action::kRelease) {
-      --s.outstanding;
       if (!success)
         s.dirty = true;
-      if (s.dirty && s.watch)
-        s.watch->Reset();
+      if (s.dirty)
+        s.ResetWatch();
       if (!s.watch || !s.watch->DeferRelease(key))
         api_->retire(key, !success);
     } else {
       if (!success) {
         LOG(ERROR) << "RemoteHost draw rejected epoch=" << epoch_;
-        --s.outstanding;
         s.dirty = true;
         api_->retire(key, 1);
-      } else if (s.dirty || !s.layer.IsVisible() || !token.verified_flush()) {
+      } else if (s.dirty || !s.visible || !s.Showing() || !token.verified_flush()) {
         s.dirty = true;
         Send(s, Action::kRelease, key, {});
       } else if (s.watch && s.watch->ticket() &&
@@ -643,22 +729,24 @@ class RemoteHost final : public gpu::mojom::ZanFrameClient,
             slot.image, viz::TransferableResource::ResourceSource::kUI, slot.token);
         res.synchronization_type =
             viz::TransferableResource::SynchronizationType::kGpuCommandsCompleted;
+        s.layer.SetBounds(s.frame_target);
         s.layer.SetTransferableResource(
             res, base::BindOnce(&RemoteHost::Release, base::Unretained(this), key,
-                                slot.image), s.target.size());
+                                slot.image), s.frame_target.size());
         s.Shade(slot.shade);
-        if (s.watch)
+        if (s.watch && !s.NeedsBind())
           s.watch->Begin(key, s.layer, slot);
-        s.layer.SchedulePaint(gfx::Rect(s.target.size()));
+        s.layer.SchedulePaint(gfx::Rect(s.frame_target.size()));
         VLOG(1) << "RemoteHost queued frame epoch=" << epoch_
                 << " generation=" << key.generation << " serial=" << key.serial
-                << " surface=" << key.surface << " slot=" << key.slot;
+                << " surface=" << key.surface << " slot=" << key.slot
+                << " target=" << s.frame_target.ToString();
         if (settling)
           api_->invalidate(key.surface);
       }
       SubmitNext(s);
     }
-    Schedule(s.dirty ? 0 : 8);
+    Schedule(s.NeedsBind() ? 0 : 8);
   }
 
   void Release(Lease key, Image image, const gpu::SyncToken& token, bool lost) {
@@ -667,13 +755,12 @@ class RemoteHost final : public gpu::mojom::ZanFrameClient,
     if (key.epoch != epoch_)
       return;
     auto it = surfaces_.find(key.surface);
-    if (it == surfaces_.end() || it->second.binding.generation != key.generation)
+    if (it == surfaces_.end() || !it->second.Accepts(key))
       return;
     auto& s = it->second;
     if (lost) {
       s.dirty = true;
-      if (s.watch)
-        s.watch->Reset();
+      s.ResetWatch();
     }
     s.slots[key.slot].token = token;
     Send(s, Action::kRelease, key, {});

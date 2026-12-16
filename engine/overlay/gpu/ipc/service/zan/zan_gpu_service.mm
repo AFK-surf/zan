@@ -86,7 +86,7 @@ class Service final : public ZanGpuService,
   void Register(const Mailbox& box) override { slots_.Register(box); }
 
   void Forget(const Mailbox& box) override {
-    CHECK(slots_.Forget(box, Retire()));
+    slots_.Forget(box);
   }
 
   void Submit(mojom::ZanFramePtr f) override {
@@ -101,7 +101,7 @@ class Service final : public ZanGpuService,
         client->Done(gpu_ && api_->unbind(gpu_, key), false);
         return;
       case mojom::ZanFrameAction::kRelease:
-        client->Done(slots_.Release(f->mailbox, key, Retire()), false);
+        client->Done(slots_.Release(f->mailbox, key), false);
         return;
       case mojom::ZanFrameAction::kDraw:
         if (!Draw(*f, key, client))
