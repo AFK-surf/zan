@@ -321,6 +321,27 @@ static void TestDragRects(void) {
   zan_bridge_set_drag_around_rect(sid, 100, 80, 0, 0, 100, 80);
   Check(drag_count == 0, "full exclusion");
   zan_invar_detach(sid);
+
+  // Top toolbar capability bit (1u << 14), reserved bit 7 clear, and 2-rect drag forwarding.
+  Check((zan_invar_capabilities() & ZAN_INVAR_CAP_TOP_TOOLBAR) != 0,
+        "top_toolbar capability advertised");
+  Check((zan_invar_capabilities() & (1u << 7)) == 0,
+        "bit 7 stays reserved after edge_rail removal");
+  const int tb_sid = zan_invar_attach("top_toolbar", 11, 0, &vt, drag_rects);
+  Check(tb_sid == 5, "top_toolbar attaches cleanly");
+  zan_bridge_set_drag_rects2(tb_sid, 206, 0, 6, 40, 420, 0, 560, 40);
+  Check(drag_count == 2 &&
+            drag_rects[0].x == 206 && drag_rects[0].w == 6 && drag_rects[0].h == 40 &&
+            drag_rects[1].x == 420 && drag_rects[1].w == 560 && drag_rects[1].h == 40,
+        "set_drag_rects2 delivers both gap and spacer rects");
+  zan_bridge_set_drag_rects2(tb_sid, 0, 0, 0, 0, 452, 0, 560, 40);
+  Check(drag_count == 1 && drag_rects[0].x == 452 && drag_rects[0].w == 560,
+        "set_drag_rects2 filters empty rect");
+  zan_bridge_set_drag_rects2(tb_sid, NAN, 0, 6, 40, 0, 0, 0, 0);
+  Check(drag_count == 0, "set_drag_rects2 clears on invalid/empty rects");
+  zan_invar_detach(tb_sid);
+  zan_bridge_set_drag_rects2(tb_sid, 206, 0, 6, 40, 420, 0, 560, 40);
+  Check(drag_count == 0, "detached top_toolbar ignores late set_drag_rects2");
 }
 
 int main(void) {

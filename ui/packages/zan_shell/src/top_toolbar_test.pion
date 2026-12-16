@@ -1,0 +1,794 @@
+// Comprehensive unit tests for the Arc-style native GPU Top Address Toolbar (`kind = "top_toolbar"`).
+// Covers flat JSON decoding, `set_insets` preservation, all 11 RPC intents with exact anchor rects,
+// Reload ShellSpin + activeTabId same-URL switch + mid-spin reduced_motion, Copy Link 1.4s feedback
+// & double-click reset & pending-timer dispose, dynamic contrast across gradients/hover/press/extreme
+// frameBg, 420/600/1200pt dual-inset safe zones, symmetric inset drag-rect updates, badge capping,
+// dynamic 80-extension fanout < 64, and real entry.pion attach/detach/wid-reuse lifecycle.
+
+import "json"
+import "lg"
+import "proto"
+import "shell_ui"
+import "signals"
+import "ui"
+import "view"
+
+fn tt_assert_zero_hz(t : ui::Tester, label : String) -> Unit {
+  let mut unwanted = 0
+  for _ in 0..<30 {
+    if t.wanted_after().is_finite() || t.frames_paced() > 0.0 || !t.cycles().is_empty() {
+      unwanted += 1
+      t.frame(ms=16.6667)
+    }
+  }
+  debug_assert(
+    unwanted == 0 && !t.wanted_after().is_finite() && t.frames_paced() == 0.0 && t.cycles().is_empty(),
+    "\{label}: expected strict 0 Hz idle, got unwanted=\{unwanted} wanted_after=\{t.wanted_after()} paced=\{t.frames_paced()} why=\{t.wanted_why()} cycles=\{t.cycles().join(",")}",
+  )
+}
+
+fn tt_rects_overlap(a : (Double, Double, Double, Double), b : (Double, Double, Double, Double)) -> Bool {
+  let ax1 = a.0 + a.2
+  let ay1 = a.1 + a.3
+  let bx1 = b.0 + b.2
+  let by1 = b.1 + b.3
+  a.0 < bx1 - 0.5 && b.0 < ax1 - 0.5 && a.1 < by1 - 0.5 && b.1 < ay1 - 0.5
+}
+
+fn tt_must_parse(raw : String) -> shell_ui::TopToolbarState {
+  match parse_top_toolbar_json(raw) {
+    Some(st) => st
+    None => {
+      debug_assert(false, "expected valid top_toolbar JSON: " + raw)
+      shell_ui::TopToolbarState::empty()
+    }
+  }
+}
+
+fn tt_assert_anchor_matches(params_json : String, expected : (Double, Double, Double, Double), label : String) -> Unit {
+  match json::parse(params_json) {
+    Ok(v) if v is json::JsonValue::JObj(_) => {
+      let x = jv_int(v, "x", -9999).to_double()
+      let y = jv_int(v, "y", -9999).to_double()
+      let w = jv_int(v, "w", -9999).to_double()
+      let h = jv_int(v, "h", -9999).to_double()
+      debug_assert(
+        (x - expected.0).abs() <= 1.5 && (y - expected.1).abs() <= 1.5 &&
+        (w - expected.2).abs() <= 1.5 && (h - expected.3).abs() <= 1.5,
+        "\{label}: anchor (\{x},\{y},\{w},\{h}) != rect (\{expected.0},\{expected.1},\{expected.2},\{expected.3})",
+      )
+    }
+    _ => debug_assert(false, "\{label}: invalid anchor JSON: \{params_json}")
+  }
+}
+
+fn tt_assert_no_overlap_in_bounds(t : ui::Tester, w : Double, h : Double, label : String) -> Unit {
+  let buttons = t.all(view::Role::Button)
+  debug_assert(buttons.length() >= 4, "\{label}: expected core toolbar buttons, got \{buttons.length()}")
+  for i in 0..<buttons.length() {
+    let r = buttons[i].rect
+    debug_assert(r.2 > 0.0 && r.3 > 0.0, "\{label}: zero-size button \{buttons[i].label}")
+    debug_assert(
+      r.0 >= -0.5 && r.1 >= -0.5 && r.0 + r.2 <= w + 0.5 && r.1 + r.3 <= h + 0.5,
+      "\{label}: button \{buttons[i].label} out of viewport (\{r.0},\{r.1},\{r.2},\{r.3}) vs \{w}x\{h}",
+    )
+    for j in (i + 1)..<buttons.length() {
+      let o = buttons[j].rect
+      debug_assert(
+        !tt_rects_overlap(r, o),
+        "\{label}: buttons \{buttons[i].label} (\{r.0},\{r.1},\{r.2},\{r.3}) and \{buttons[j].label} (\{o.0},\{o.1},\{o.2},\{o.3}) overlap",
+      )
+    }
+  }
+}
+
+fn tt_sample_snapshot(
+  dark : Bool,
+  sidebar_visible : Bool,
+  lead : Int,
+  trail : Int,
+  extra : String,
+) -> String {
+  "{\"activeTabId\":\"tab-1\",\"url\":\"https://github.com/AFK-surf/zan\",\"title\":\"AFK-surf/zan\",\"canGoBack\":true,\"canGoForward\":true,\"loading\":false,\"isSecure\":true,\"sidebarVisible\":\{sidebar_visible},\"dark\":\{dark},\"isMac\":true,\"leadingCaptionInset\":\{lead},\"trailingCaptionInset\":\{trail},\"extensions\":[{\"id\":\"ext-1p\",\"name\":\"1Password\",\"iconPng\":\"\",\"badgeText\":\"3\",\"active\":true},{\"id\":\"ext-rc\",\"name\":\"Raycast\",\"iconPng\":\"\",\"badgeText\":\"\",\"active\":false},{\"id\":\"ext-ub\",\"name\":\"uBlock\",\"iconPng\":\"\",\"badgeText\":\"12\",\"active\":true}]\{extra}}"
+}
+
+fn tt_btn_turn(t : ui::Tester, label : String) -> Option[Double] {
+  let (bx, by, bw, bh) = t.get(view::Role::Button, label=label).rect
+  for d in t.drawn() {
+    if d.shapes.length() > 0 && d.x >= bx - 0.5 && d.y >= by - 0.5 && d.x + d.w <= bx + bw + 0.5 && d.y + d.h <= by + bh + 0.5 {
+      return Some(d.turn)
+    }
+  }
+  None
+}
+
+test "top_toolbar flat JSON parsing, activeTabId, URL split, SpaceTheme & set_insets preservation" {
+  let ok = parse_top_toolbar_json(tt_sample_snapshot(true, false, 78, 138, ",\"accentHex\":\"#E07A5F\",\"splitActive\":true,\"splitCount\":2"))
+  guard ok is Some(st) else {
+    debug_assert(false, "valid flat top_toolbar JSON must parse")
+    return
+  }
+  debug_assert(st.active_tab_id == "tab-1" && st.url == "https://github.com/AFK-surf/zan", "tab/url")
+  debug_assert(st.can_go_back && st.can_go_forward && !st.loading && st.is_secure, "nav flags")
+  debug_assert(!st.sidebar_visible && st.dark && st.is_mac, "visibility/theme flags")
+  debug_assert(st.leading_caption_inset == 78.0 && st.trailing_caption_inset == 138.0, "caption insets")
+  debug_assert(st.split_active && st.split_count == 2, "split state")
+  debug_assert(st.extensions.length() == 3 && st.extensions[0].id == "ext-1p" && st.extensions[0].badge_text == "3" && st.extensions[0].active, "extensions")
+  debug_assert(!st.space_theme.is_unset(), "accentHex populates space_theme")
+  let (host, path, is_ph) = shell_ui::top_toolbar_url_display(st)
+  debug_assert(host == "github.com" && path == "/AFK-surf/zan" && !is_ph, "url split: \{host} | \{path}")
+
+  let explicit = parse_top_toolbar_json("{\"url\":\"https://example.org/a/b\",\"host\":\"example.org\",\"path\":\"/custom\",\"darkMode\":true}")
+  guard explicit is Some(ex) else {
+    debug_assert(false, "explicit host/path must parse")
+    return
+  }
+  let (eh, ep, eph) = shell_ui::top_toolbar_url_display(ex)
+  debug_assert(eh == "example.org" && ep == "/custom" && !eph && ex.dark, "explicit host/path & darkMode fallback")
+  debug_assert(parse_top_toolbar_json("{not valid") is None, "malformed JSON rejected")
+  debug_assert(parse_top_toolbar_json("[]") is None, "non-object root rejected")
+
+  // P2-1: set_insets vs omitted-inset snapshots in both orders (using valid bridge slot ids < 32).
+  with_zan_test_globals(fn() {
+    let wid1 = 7
+    register_attached_surface(wid1, "top_toolbar")
+    // Order A: set_insets(78) first, then snapshot omitting inset fields preserves 78; explicit 0 clears.
+    zan_pion_set_insets(wid1, 0, 78)
+    route_snapshot(wid1, "{\"activeTabId\":1,\"url\":\"https://a.example\",\"sidebarVisible\":false}")
+    let s1 = top_toolbars_by_wid[wid1].untracked()
+    debug_assert(s1.active_tab_id == "1" && s1.leading_caption_inset == 78.0 && s1.url == "https://a.example", "JInt activeTabId & omitted inset preserved, got tab=\{s1.active_tab_id} lead=\{s1.leading_caption_inset}")
+    route_snapshot(wid1, "{\"activeTabId\":\"tab-str\",\"url\":\"https://a.example\",\"leadingCaptionInset\":0}")
+    let s1b = top_toolbars_by_wid[wid1].untracked()
+    debug_assert(s1b.active_tab_id == "tab-str" && s1b.leading_caption_inset == 0.0, "JStr activeTabId & explicit leadingCaptionInset:0")
+    forget_surface(wid1)
+
+    // Order B: snapshot sets both insets (64/138), then set_insets(78) updates leading while preserving trailing,
+    // then subsequent snapshot omitting insets preserves BOTH (78/138).
+    let wid2 = 8
+    register_attached_surface(wid2, "top_toolbar")
+    route_snapshot(wid2, "{\"url\":\"https://b.example\",\"leadingCaptionInset\":64,\"trailingCaptionInset\":138}")
+    zan_pion_set_insets(wid2, 0, 78)
+    let mid = top_toolbars_by_wid[wid2].untracked()
+    debug_assert(mid.leading_caption_inset == 78.0 && mid.trailing_caption_inset == 138.0, "set_insets updates leading & keeps trailing")
+    route_snapshot(wid2, "{\"url\":\"https://c.example\"}")
+    let after = top_toolbars_by_wid[wid2].untracked()
+    debug_assert(after.leading_caption_inset == 78.0 && after.trailing_caption_inset == 138.0 && after.url == "https://c.example", "omitted inset preserves both 78/138")
+    route_snapshot(wid2, "{\"url\":\"https://c.example\",\"trailingCaptionInset\":0}")
+    debug_assert(top_toolbars_by_wid[wid2].untracked().trailing_caption_inset == 0.0, "explicit trailingCaptionInset:0 clears")
+    forget_surface(wid2)
+  })
+}
+
+test "top_toolbar dispatches all 11 RPC intents with exact anchor rects and respects disabled nav" {
+  with_zan_test_globals(fn() {
+    let calls : Array[(String, String)] = []
+    let st = tt_must_parse(tt_sample_snapshot(false, false, 78, 0, ""))
+    let sig = signals::signal(st)
+    let t = ui::Tester::tree(
+      fn(root : view::View) -> Unit {
+        build_top_toolbar_surface(root, sig, fn(m : String, p : String) -> Unit {
+          calls.push((m, p))
+        })
+      },
+      w=1200.0,
+      h=40.0,
+      theme=lg::ui_theme,
+      fanout_limit=64,
+    )
+    t.draw()
+
+    let last_params = fn(method : String) -> String {
+      let mut out = ""
+      for c in calls { if c.0 == method { out = c.1 } }
+      out
+    }
+
+    t.act(view::Role::Button, view::Action::Activate, label="Toggle Sidebar")
+    debug_assert(last_params("toggleSidebar") == "{}", "toggleSidebar")
+
+    t.act(view::Role::Button, view::Action::Activate, label="Back")
+    t.act(view::Role::Button, view::Action::Activate, label="Forward")
+    debug_assert(last_params("goBack") == "{}" && last_params("goForward") == "{}", "goBack/goForward")
+
+    t.act(view::Role::Button, view::Action::Activate, label="Reload")
+    debug_assert(last_params("reload") == "{}", "reload")
+
+    t.run_for(600.0)
+    sig.set(shell_ui::TopToolbarState::{ ..sig.untracked(), loading: true })
+    t.draw()
+    t.act(view::Role::Button, view::Action::Activate, label="Stop Loading")
+    debug_assert(last_params("stopLoading") == "{}", "stopLoading")
+    sig.set(shell_ui::TopToolbarState::{ ..sig.untracked(), loading: false })
+    t.draw()
+
+    // Exact anchor x/y/w/h checks for focusAddressBar, openSiteControls, activateExtension, openExtensionsMenu.
+    let addr_r = t.get(view::Role::Button, label="Address Bar").rect
+    t.act(view::Role::Button, view::Action::Activate, label="Address Bar")
+    tt_assert_anchor_matches(last_params("focusAddressBar"), addr_r, "focusAddressBar")
+
+    t.act(view::Role::Button, view::Action::Activate, label="Copy Link")
+    debug_assert(last_params("copyUrl") == "{}", "copyUrl")
+
+    t.act(view::Role::Button, view::Action::Activate, label="Split View")
+    debug_assert(last_params("toggleSplitView") == "{}", "toggleSplitView")
+
+    let site_r = t.get(view::Role::Button, label="Site Controls").rect
+    t.act(view::Role::Button, view::Action::Activate, label="Site Controls")
+    tt_assert_anchor_matches(last_params("openSiteControls"), site_r, "openSiteControls")
+
+    let ext_r = t.get(view::Role::Button, label="1Password").rect
+    t.act(view::Role::Button, view::Action::Activate, label="1Password")
+    let ext_p = last_params("activateExtension")
+    debug_assert(ext_p.contains("\"id\":\"ext-1p\""), "activateExtension id: \{ext_p}")
+    tt_assert_anchor_matches(ext_p, ext_r, "activateExtension")
+
+    let more_r = t.get(view::Role::Button, label="Extensions").rect
+    t.act(view::Role::Button, view::Action::Activate, label="Extensions")
+    tt_assert_anchor_matches(last_params("openExtensionsMenu"), more_r, "openExtensionsMenu")
+
+    // Disabled Back/Forward emit zero RPCs; sidebarVisible=true hides Toggle Sidebar.
+    let before = calls.length()
+    sig.set(shell_ui::TopToolbarState::{
+      ..sig.untracked(),
+      sidebar_visible: true,
+      can_go_back: false,
+      can_go_forward: false,
+    })
+    t.draw()
+    debug_assert(t.query(view::Role::Button, label="Toggle Sidebar") is None, "sidebarVisible=true hides Toggle Sidebar")
+    debug_assert(t.get(view::Role::Button, label="Back").disabled, "Back disabled")
+    debug_assert(t.get(view::Role::Button, label="Forward").disabled, "Forward disabled")
+    let br = t.get(view::Role::Button, label="Back").rect
+    t.tap(br.0 + br.2 / 2.0, br.1 + br.3 / 2.0)
+    t.draw()
+    debug_assert(calls.length() == before, "disabled Back emits 0 RPCs")
+    t.dispose()
+  })
+}
+
+test "top_toolbar Reload ShellSpin, integer activeTabId route_snapshot switch, abort & mid-spin reduced_motion" {
+  with_zan_test_globals(fn() {
+    let calls : Array[String] = []
+    let wid = 9
+    register_attached_surface(wid, "top_toolbar")
+    let snap_int = fn(tab_id : Int, loading : Bool) -> String {
+      "{\"activeTabId\":\{tab_id},\"url\":\"https://github.com/AFK-surf/zan\",\"canGoBack\":true,\"canGoForward\":true,\"loading\":\{loading},\"sidebarVisible\":true}"
+    }
+    route_snapshot(wid, snap_int(1, false))
+    let sig = top_toolbars_by_wid[wid]
+    let t = ui::Tester::tree(
+      fn(root : view::View) -> Unit {
+        build_top_toolbar_surface(root, sig, fn(m, _p) { calls.push(m) })
+      },
+      w=1200.0,
+      h=40.0,
+      theme=lg::ui_theme,
+      fanout_limit=64,
+    )
+    t.draw()
+    tt_assert_zero_hz(t, "reload-initial-idle")
+
+    // Normal spin settles cleanly to 0 Hz.
+    t.act(view::Role::Button, view::Action::Activate, label="Reload")
+    t.frame(ms=16.0)
+    debug_assert(t.wanted_after().is_finite(), "Reload spin must request animation frames")
+    t.run_for(600.0)
+    tt_assert_zero_hz(t, "reload-after-spin")
+
+    // P1-4: Real Chromium integer activeTabId:1 -> activeTabId:2 (SAME URL, loading=true) via route_snapshot.
+    // On frame 1: upright Stop Loading (turn == 0), Copy Link cleared, click emits stopLoading (not reload).
+    calls.clear()
+    t.act(view::Role::Button, view::Action::Activate, label="Reload")
+    t.act(view::Role::Button, view::Action::Activate, label="Copy Link")
+    t.run_for(80.0)
+    debug_assert(t.query(view::Role::Button, label="Copied Link") is Some(_), "Tab 1 Copied active")
+    route_snapshot(wid, snap_int(2, true))
+    t.frame(ms=16.6667)
+    debug_assert(t.query(view::Role::Button, label="Stop Loading") is Some(_), "Tab 2 loading shows Stop on frame 1")
+    debug_assert(t.query(view::Role::Button, label="Reload") is None, "Tab 2 must not show Reload on frame 1")
+    debug_assert(tt_btn_turn(t, "Stop Loading") == Some(0.0), "Tab 2 Stop glyph must be upright on frame 1")
+    debug_assert(t.query(view::Role::Button, label="Copy Link") is Some(_), "integer activeTabId switch clears Copied immediately")
+    calls.clear()
+    t.act(view::Role::Button, view::Action::Activate, label="Stop Loading")
+    debug_assert(calls.contains("stopLoading") && !calls.contains("reload"), "Tab 2 click emits stopLoading, got \{calls.join(",")}")
+
+    // Loading abort (loading: true -> false) returns to Reload at 0 Hz.
+    route_snapshot(wid, snap_int(2, false))
+    t.run_for(200.0)
+    debug_assert(t.query(view::Role::Button, label="Reload") is Some(_), "loading abort restores Reload")
+    tt_assert_zero_hz(t, "after-loading-abort")
+
+    // Switching back to integer Tab 1 does NOT revive Tab 1's old spin.
+    route_snapshot(wid, snap_int(1, false))
+    t.frame(ms=16.6667)
+    debug_assert(tt_btn_turn(t, "Reload") == Some(0.0), "Tab 1 old spin must not revive")
+    tt_assert_zero_hz(t, "back-on-tab-1")
+
+    // Mid-spin reduced_motion toggle ON snaps upright immediately to 0 Hz.
+    t.act(view::Role::Button, view::Action::Activate, label="Reload")
+    t.run_for(80.0)
+    debug_assert(t.wanted_after().is_finite(), "mid-spin active before reduced_motion")
+    t.set_reduce_motion(true)
+    t.frame(ms=16.6667)
+    debug_assert(tt_btn_turn(t, "Reload") == Some(0.0), "mid-spin reduced_motion snaps upright")
+    tt_assert_zero_hz(t, "mid-spin-reduced-motion")
+
+    // Reload under reduced_motion stays upright at 0 Hz.
+    t.act(view::Role::Button, view::Action::Activate, label="Reload")
+    t.draw()
+    tt_assert_zero_hz(t, "reload-under-reduced-motion")
+
+    // Fallback when activeTabId is omitted: URL change still cancels spin.
+    t.set_reduce_motion(false)
+    route_snapshot(wid, "{\"url\":\"https://github.com/AFK-surf/zan\",\"sidebarVisible\":true}")
+    t.draw()
+    t.act(view::Role::Button, view::Action::Activate, label="Reload")
+    t.frame(ms=16.0)
+    route_snapshot(wid, "{\"url\":\"https://webkit.org/blog\",\"sidebarVisible\":true}")
+    t.draw()
+    tt_assert_zero_hz(t, "fallback-url-change-cancels-spin")
+    t.dispose()
+    forget_surface(wid)
+  })
+}
+
+test "top_toolbar Copy Link 1.4s feedback, rapid double-click reset, cancel, disable & pending-timer dispose" {
+  with_zan_test_globals(fn() {
+    let st = tt_must_parse(tt_sample_snapshot(false, true, 0, 0, ""))
+    let sig = signals::signal(st)
+    let t = ui::Tester::tree(
+      fn(root : view::View) -> Unit { build_top_toolbar_surface(root, sig, fn(_, _) { () }) },
+      w=1200.0,
+      h=40.0,
+      theme=lg::ui_theme,
+      fanout_limit=64,
+    )
+    t.draw()
+
+    // Rapid double-click resets the 1.4s timer: click at t=0, click again at t=900ms -> still Copied at t=1700ms,
+    // then reverts after t=2400ms and settles to 0 Hz.
+    t.act(view::Role::Button, view::Action::Activate, label="Copy Link")
+    t.frame(ms=120.0)
+    debug_assert(t.query(view::Role::Button, label="Copied Link") is Some(_), "Copy Link enters Copied state")
+    let cf = t.contrast_faults()
+    debug_assert(cf.length() == 0, "Copied state contrast_faults: " + cf.join(" | "))
+    t.run_for(780.0)
+    t.act(view::Role::Button, view::Action::Activate, label="Copied Link")
+    t.run_for(800.0)
+    debug_assert(t.query(view::Role::Button, label="Copied Link") is Some(_), "second click extended timer past first 1.4s deadline")
+    t.run_for(800.0)
+    debug_assert(t.query(view::Role::Button, label="Copy Link") is Some(_), "reverts to Copy Link after extended 1.4s")
+    tt_assert_zero_hz(t, "copy-after-double-click-revert")
+
+    // URL change cancels active Copied state immediately.
+    t.act(view::Role::Button, view::Action::Activate, label="Copy Link")
+    t.frame(ms=16.0)
+    sig.set(shell_ui::TopToolbarState::{ ..sig.untracked(), url: "https://example.org/next" })
+    t.draw()
+    t.run_for(150.0)
+    debug_assert(t.query(view::Role::Button, label="Copy Link") is Some(_), "URL change cancels Copied immediately")
+    tt_assert_zero_hz(t, "copy-after-cancel")
+
+    // Blank page disables Copy Link.
+    sig.set(shell_ui::TopToolbarState::{ ..sig.untracked(), url: "about:blank", title: "New Tab" })
+    t.draw()
+    debug_assert(t.get(view::Role::Button, label="Copy Link").disabled, "about:blank disables Copy Link")
+
+    // P2-3: Unmount Copy Link button inside a LIVE Tester while timer is pending, advance clock past 1.4s ->
+    // zero callbacks, zero extra frame requests, and clean remount as "Copy Link".
+    sig.set(shell_ui::TopToolbarState::{ ..st, leading_caption_inset: 78.0, trailing_caption_inset: 138.0 })
+    t.draw()
+    t.act(view::Role::Button, view::Action::Activate, label="Copy Link")
+    t.frame(ms=16.0)
+    debug_assert(t.query(view::Role::Button, label="Copied Link") is Some(_), "pending timer active before unmount")
+    t.resize(420.0, 40.0)
+    t.draw()
+    debug_assert(t.query(view::Role::Button, label="Copied Link") is None && t.query(view::Role::Button, label="Copy Link") is None, "Copy Link unmounted at 420pt dual inset")
+    // Immediately after unmount, timer must already be cancelled -> strict 0 Hz across 1.6s!
+    tt_assert_zero_hz(t, "copy-unmounted-live-tester-zero-hz")
+    t.run_for(1600.0)
+    tt_assert_zero_hz(t, "copy-unmounted-after-1600ms")
+    t.resize(1200.0, 40.0)
+    t.draw()
+    debug_assert(t.query(view::Role::Button, label="Copy Link") is Some(_), "Copy Link remounts fresh (not Copied)")
+    tt_assert_zero_hz(t, "copy-remounted-idle")
+    t.dispose()
+  })
+}
+
+test "top_toolbar dynamic contrast == 0 across gradients, hover/press washes, extreme frameBg & themes" {
+  with_zan_test_globals(fn() {
+    let presets = proto::space_theme_presets()
+    let cases : Array[(String, shell_ui::TopToolbarState)] = []
+    let base_light = tt_must_parse(tt_sample_snapshot(false, false, 78, 0, ""))
+    let base_dark = tt_must_parse(tt_sample_snapshot(true, false, 78, 0, ""))
+    cases.push(("light-paper", base_light))
+    cases.push(("dark-paper", base_dark))
+    cases.push(("private", shell_ui::TopToolbarState::{ ..base_dark, is_private: true, is_paper: false }))
+
+    // P1-5: Light red-to-blue 2-stop gradient, worst-case mid-grays (#777777, #929292), extreme black/white frameBg,
+    // and wild white-to-black gradient (uses uniform full-bar veil so ALL icons & text share one physical ground).
+    let red_blue = proto::SpaceTheme::{
+      points: [
+        proto::SpaceThemePoint::{ x: 0.1, y: 0.5, rgba: 0xFF3B30FFL },
+        proto::SpaceThemePoint::{ x: 0.9, y: 0.5, rgba: 0x007AFFFFL },
+      ],
+      mode: proto::SpaceThemeMode::Light,
+      grain: 0.25,
+      intensity: 1.0,
+    }
+    cases.push(("light-red-blue-grad", shell_ui::TopToolbarState::{ ..base_light, space_theme: red_blue, is_paper: false }))
+    cases.push(("midgray-777777", shell_ui::TopToolbarState::{ ..base_light, frame_bg: 0x777777FFL, paper_noise: false, is_paper: false, can_go_back: true }))
+    cases.push(("midgray-929292", shell_ui::TopToolbarState::{ ..base_light, frame_bg: 0x929292FFL, paper_noise: false, is_paper: false, can_go_back: true }))
+    cases.push(("light-extreme-black-bg", shell_ui::TopToolbarState::{ ..base_light, frame_bg: 0x000000FFL, is_paper: false }))
+    cases.push(("dark-extreme-white-bg", shell_ui::TopToolbarState::{ ..base_dark, frame_bg: 0xFFFFFFFFL, is_paper: false }))
+    let extreme_grad = proto::SpaceTheme::{
+      points: [
+        proto::SpaceThemePoint::{ x: 0.0, y: 0.5, rgba: 0xFFFFFFFFL },
+        proto::SpaceThemePoint::{ x: 1.0, y: 0.5, rgba: 0x000000FFL },
+      ],
+      mode: proto::SpaceThemeMode::Light,
+      grain: 0.0,
+      intensity: 1.0,
+    }
+    cases.push(("light-white-black-grad", shell_ui::TopToolbarState::{ ..base_light, space_theme: extreme_grad, is_paper: false }))
+
+    for p in presets {
+      if p.key == "blossom" || p.key == "sky" || p.key == "sunset" || p.key == "dusk" || p.key == "midnight" {
+        let themed = proto::space_theme_with_grain(p.theme, 0.35)
+        cases.push(("tinted-light-" + p.key, shell_ui::TopToolbarState::{
+          ..base_light, space_theme: themed, is_paper: false, split_active: true, split_count: 2,
+        }))
+        cases.push(("tinted-dark-" + p.key, shell_ui::TopToolbarState::{
+          ..base_dark, space_theme: themed, is_paper: false, split_active: true, split_count: 2,
+        }))
+      }
+    }
+    for item in cases {
+      let (tag, state) = item
+      let sig = signals::signal(state)
+      let t = ui::Tester::tree(
+        fn(root : view::View) -> Unit { build_top_toolbar_surface(root, sig, fn(_, _) { () }) },
+        w=1200.0,
+        h=40.0,
+        dark=shell_ui::top_toolbar_effective_dark(state),
+        theme=lg::ui_theme,
+        fanout_limit=64,
+      )
+      t.draw()
+      tt_assert_zero_hz(t, tag)
+      lg::assert_apple_ui(t, label=tag)
+      t.assert_shadow_clip()
+      let cf = t.contrast_faults()
+      debug_assert(cf.length() == 0, "\{tag} rest contrast_faults: " + cf.join(" | "))
+      tt_assert_no_overlap_in_bounds(t, 1200.0, 40.0, tag)
+
+      // Verify mathematical true-alpha contrast >= 4.5:1 for BOTH primary & secondary inks (covering vector nav
+      // icons Back/Reload as well as text & extension monograms) on every stop + hover/monogram wash + bar_veil.
+      let (_, bd, pi, si, ci, bv, _) = shell_ui::top_toolbar_compute_palette(state)
+      let hw = if state.is_private { shell_ui::SHELL_PRIVATE_HOVER } else { shell_ui::shell_wash_hover(bd) }
+      let mw = shell_ui::shell_wash(bd)
+      for raw_stop in shell_ui::top_toolbar_frame_stops(state) {
+        let base = if bv == 0L { raw_stop | 0xFFL } else { lg::over(raw_stop | 0xFFL, bv) }
+        for eff_bg in [base, lg::over(base, hw), lg::over(base, mw), lg::over(lg::over(base, hw), mw)] {
+          let rp = shell_ui::top_toolbar_eff_contrast(pi, eff_bg)
+          let rs = shell_ui::top_toolbar_eff_contrast(si, eff_bg)
+          debug_assert(rp >= 4.5 && rs >= 4.5, "\{tag}: true-alpha contrast < 4.5 (primary=\{rp}, secondary=\{rs})")
+        }
+        debug_assert(shell_ui::top_toolbar_eff_contrast(ci, base) >= 4.5, "\{tag}: copied ink contrast < 4.5")
+      }
+
+      // Check hovered & pressed states on Back/Reload icons, Address Bar, Copy Link (and Copied), and extension monogram.
+      if tag == "light-red-blue-grad" || tag == "midgray-777777" || tag == "midgray-929292" || tag == "light-extreme-black-bg" || tag == "dark-extreme-white-bg" || tag == "light-white-black-grad" || tag == "tinted-light-blossom" {
+        let bk = t.get(view::Role::Button, label="Back").rect
+        t.move_to(bk.0 + bk.2 / 2.0, bk.1 + bk.3 / 2.0)
+        t.run_for(120.0)
+        t.button_down(bk.0 + bk.2 / 2.0, bk.1 + bk.3 / 2.0, 0)
+        t.run_for(60.0)
+        debug_assert(t.contrast_faults().length() == 0, "\{tag} back-press contrast_faults")
+        t.button_up(bk.0 + bk.2 / 2.0, bk.1 + bk.3 / 2.0, 0)
+        let ar = t.get(view::Role::Button, label="Address Bar").rect
+        t.move_to(ar.0 + ar.2 / 2.0, ar.1 + ar.3 / 2.0)
+        t.run_for(150.0)
+        let cf_h = t.contrast_faults()
+        debug_assert(cf_h.length() == 0, "\{tag} addr-hover contrast_faults: " + cf_h.join(" | "))
+        t.button_down(ar.0 + ar.2 / 2.0, ar.1 + ar.3 / 2.0, 0)
+        t.run_for(80.0)
+        let cf_p = t.contrast_faults()
+        debug_assert(cf_p.length() == 0, "\{tag} addr-press contrast_faults: " + cf_p.join(" | "))
+        t.button_up(ar.0 + ar.2 / 2.0, ar.1 + ar.3 / 2.0, 0)
+        let er = t.get(view::Role::Button, label="uBlock").rect
+        t.move_to(er.0 + er.2 / 2.0, er.1 + er.3 / 2.0)
+        t.run_for(150.0)
+        let cf_e = t.contrast_faults()
+        debug_assert(cf_e.length() == 0, "\{tag} ext-hover contrast_faults: " + cf_e.join(" | "))
+        t.act(view::Role::Button, view::Action::Activate, label="Copy Link")
+        t.run_for(120.0)
+        let cf_c = t.contrast_faults()
+        debug_assert(cf_c.length() == 0, "\{tag} copied contrast_faults: " + cf_c.join(" | "))
+      }
+      t.dispose()
+    }
+  })
+}
+
+test "top_toolbar 420/600/1200pt dual-inset safe zones (sb false/true) & symmetric inset drag-rect updates" {
+  with_zan_test_globals(fn() {
+    let widths : Array[Double] = [420.0, 600.0, 1200.0]
+    let inset_pairs : Array[(Int, Int, Bool)] = [
+      (0, 0, true),
+      (78, 0, false),
+      (0, 138, true),
+      (78, 138, true),
+      (78, 138, false),
+    ]
+    for w in widths {
+      for pair in inset_pairs {
+        let (lead, trail, sb_vis) = pair
+        let tag = "w=\{w.to_int()}-l=\{lead}-r=\{trail}-sb=\{sb_vis}"
+        let st = tt_must_parse(tt_sample_snapshot(false, sb_vis, lead, trail, ""))
+        let sig = signals::signal(st)
+        let drag_reports : Array[Array[(Double, Double, Double, Double)]] = []
+        let t = ui::Tester::tree(
+          fn(root : view::View) -> Unit {
+            build_top_toolbar_surface(root, sig, fn(_, _) { () }, on_drag_rects=Some(fn(rs) {
+              drag_reports.push(rs)
+            }))
+          },
+          w=w,
+          h=40.0,
+          theme=lg::ui_theme,
+          fanout_limit=64,
+        )
+        t.draw()
+        tt_assert_no_overlap_in_bounds(t, w, 40.0, tag)
+        lg::assert_apple_ui(t, label=tag)
+        let cf = t.contrast_faults()
+        debug_assert(cf.length() == 0, "\{tag} contrast_faults: " + cf.join(" | "))
+        // Core navigation, Address Bar, and Site Controls must always remain visible.
+        if !sb_vis {
+          debug_assert(t.query(view::Role::Button, label="Toggle Sidebar") is Some(_), "\{tag}: Toggle Sidebar missing")
+        }
+        debug_assert(t.query(view::Role::Button, label="Back") is Some(_), "\{tag}: Back missing")
+        debug_assert(t.query(view::Role::Button, label="Forward") is Some(_), "\{tag}: Forward missing")
+        debug_assert(t.query(view::Role::Button, label="Reload") is Some(_), "\{tag}: Reload missing")
+        debug_assert(t.query(view::Role::Button, label="Address Bar") is Some(_), "\{tag}: Address Bar missing")
+        debug_assert(t.query(view::Role::Button, label="Site Controls") is Some(_), "\{tag}: Site Controls missing")
+        // Verify leading and trailing caption insets are strictly respected.
+        let buttons = t.all(view::Role::Button)
+        let mut min_left = w
+        let mut max_right = 0.0
+        for b in buttons {
+          if b.rect.0 < min_left { min_left = b.rect.0 }
+          let r = b.rect.0 + b.rect.2
+          if r > max_right { max_right = r }
+          debug_assert(
+            !t.drags_window_at(b.rect.0 + b.rect.2 / 2.0, b.rect.1 + b.rect.3 / 2.0),
+            "\{tag}: interactive button \{b.label} must not drag window",
+          )
+        }
+        if lead > 0 {
+          debug_assert(min_left >= lead.to_double() - 0.5, "\{tag}: left edge (\{min_left}) intruded into leading inset \{lead}")
+        }
+        if trail > 0 {
+          debug_assert(max_right <= w - trail.to_double() + 0.5, "\{tag}: right edge (\{max_right}) intruded into trailing inset \{trail}")
+        }
+        if w >= 1200.0 {
+          debug_assert(drag_reports.length() > 0, "\{tag}: expected on_drag_rects callback")
+          let latest = drag_reports[drag_reports.length() - 1]
+          debug_assert(latest.length() == 2, "\{tag}: expected [gap_l, spacer] drag rects, got \{latest.length()}")
+          let gap_r = latest[0]
+          let sp_r = latest[1]
+          debug_assert(gap_r.2 >= 5.5 && sp_r.2 > 200.0 && sp_r.3 >= 38.0, "\{tag}: drag rect sizes gap=\{gap_r.2} sp=\{sp_r.2}")
+          debug_assert(t.drags_window_at(gap_r.0 + gap_r.2 / 2.0, gap_r.1 + gap_r.3 / 2.0), "\{tag}: 6pt gap_l must drag window")
+          debug_assert(t.drags_window_at(sp_r.0 + sp_r.2 / 2.0, sp_r.1 + sp_r.3 / 2.0), "\{tag}: middle spacer must drag window")
+        }
+        t.dispose()
+      }
+    }
+
+    // P1-3: Symmetric inset shift (78/138 -> 110/106) keeps spacer width identical while translating +32pt right.
+    let shift_st = tt_must_parse(tt_sample_snapshot(false, true, 78, 138, ""))
+    let shift_sig = signals::signal(shift_st)
+    let shift_reports : Array[Array[(Double, Double, Double, Double)]] = []
+    let ts = ui::Tester::tree(
+      fn(root : view::View) -> Unit {
+        build_top_toolbar_surface(root, shift_sig, fn(_, _) { () }, on_drag_rects=Some(fn(rs) {
+          shift_reports.push(rs)
+        }))
+      },
+      w=1200.0,
+      h=40.0,
+      theme=lg::ui_theme,
+      fanout_limit=64,
+    )
+    ts.draw()
+    debug_assert(shift_reports.length() > 0, "initial drag rects reported")
+    let before_rs = shift_reports[shift_reports.length() - 1]
+    debug_assert(before_rs.length() == 2, "expected 2 drag rects before shift")
+    let before_gap = before_rs[0]
+    let before_sp = before_rs[1]
+    let before_cnt = shift_reports.length()
+
+    shift_sig.set(shell_ui::TopToolbarState::{
+      ..shift_sig.untracked(),
+      leading_caption_inset: 110.0,
+      trailing_caption_inset: 106.0,
+    })
+    ts.draw()
+    debug_assert(shift_reports.length() > before_cnt, "symmetric inset shift must emit updated drag rects")
+    let after_rs = shift_reports[shift_reports.length() - 1]
+    debug_assert(after_rs.length() == 2, "expected 2 drag rects after shift")
+    let after_gap = after_rs[0]
+    let after_sp = after_rs[1]
+    let addr_after = ts.get(view::Role::Button, label="Address Bar").rect
+    let copy_after = ts.get(view::Role::Button, label="Copy Link").rect
+    debug_assert(((after_gap.0 - before_gap.0) - 32.0).abs() <= 0.5, "gap_l shifted +32pt: \{before_gap.0} -> \{after_gap.0}")
+    debug_assert(((after_sp.0 - before_sp.0) - 32.0).abs() <= 0.5, "spacer shifted +32pt: \{before_sp.0} -> \{after_sp.0}")
+    debug_assert((after_sp.2 - before_sp.2).abs() <= 0.5, "spacer width preserved: \{before_sp.2} -> \{after_sp.2}")
+    debug_assert(after_sp.0 >= addr_after.0 + addr_after.2 - 0.5, "spacer must not cover Address Bar end")
+    debug_assert(after_sp.0 + after_sp.2 <= copy_after.0 + 0.5, "spacer must not cover right cluster")
+    tt_assert_zero_hz(ts, "after-symmetric-inset-shift")
+    ts.dispose()
+
+    // Disabled Back/Forward must ALSO return drags_window_at == false.
+    let dis_st = tt_must_parse("{\"url\":\"https://github.com/AFK-surf/zan\",\"canGoBack\":false,\"canGoForward\":false,\"sidebarVisible\":true}")
+    let dis_sig = signals::signal(dis_st)
+    let td = ui::Tester::tree(
+      fn(root : view::View) -> Unit { build_top_toolbar_surface(root, dis_sig, fn(_, _) { () }) },
+      w=1200.0,
+      h=40.0,
+      theme=lg::ui_theme,
+      fanout_limit=64,
+    )
+    td.draw()
+    let bk = td.get(view::Role::Button, label="Back").rect
+    let fw = td.get(view::Role::Button, label="Forward").rect
+    debug_assert(!td.drags_window_at(bk.0 + bk.2 / 2.0, bk.1 + bk.3 / 2.0), "disabled Back must not drag window")
+    debug_assert(!td.drags_window_at(fw.0 + fw.2 / 2.0, fw.1 + fw.3 / 2.0), "disabled Forward must not drag window")
+    td.dispose()
+  })
+}
+
+test "top_toolbar extension badge capping (1/2/3+ chars) and non-overlap craft gate" {
+  debug_assert(shell_ui::top_toolbar_badge_label("") == "", "empty badge")
+  debug_assert(shell_ui::top_toolbar_badge_label("3") == "3", "1-digit badge")
+  debug_assert(shell_ui::top_toolbar_badge_label("12") == "12", "2-digit badge")
+  debug_assert(shell_ui::top_toolbar_badge_label("99") == "99", "99 stays 99")
+  debug_assert(shell_ui::top_toolbar_badge_label("100") == "99+", "100 caps to 99+")
+  debug_assert(shell_ui::top_toolbar_badge_label("9999") == "99+", "9999 caps to 99+")
+  debug_assert(shell_ui::top_toolbar_badge_label("NEW") == "NEW", "3-char text stays NEW")
+  debug_assert(shell_ui::top_toolbar_badge_label("BETA") == "BET", "4-char text caps to 3 chars")
+
+  with_zan_test_globals(fn() {
+    let raw = "{\"url\":\"https://github.com/AFK-surf/zan\",\"sidebarVisible\":true,\"extensions\":[{\"id\":\"e1\",\"name\":\"One\",\"badgeText\":\"3\",\"active\":true},{\"id\":\"e2\",\"name\":\"uBlock\",\"badgeText\":\"12\",\"active\":true},{\"id\":\"e3\",\"name\":\"Counter\",\"badgeText\":\"1024\",\"active\":true},{\"id\":\"e4\",\"name\":\"BetaExt\",\"badgeText\":\"BETA\",\"active\":true}]}"
+    let sig = signals::signal(tt_must_parse(raw))
+    let t = ui::Tester::tree(
+      fn(root : view::View) -> Unit { build_top_toolbar_surface(root, sig, fn(_, _) { () }) },
+      w=1200.0,
+      h=40.0,
+      theme=lg::ui_theme,
+      fanout_limit=64,
+    )
+    t.draw()
+    lg::assert_apple_ui(t, label="ext-badges")
+    let cf = t.contrast_faults()
+    debug_assert(cf.length() == 0, "ext-badges contrast_faults: " + cf.join(" | "))
+    tt_assert_no_overlap_in_bounds(t, 1200.0, 40.0, "ext-badges")
+    tt_assert_zero_hz(t, "ext-badges")
+    t.dispose()
+  })
+}
+
+test "top_toolbar dynamic 80-extension fanout < 64 and entry.pion attach/detach/wid-reuse lifecycle" {
+  with_zan_test_globals(fn() {
+    let make_exts = fn(n : Int, prefix : String) -> Array[shell_ui::TopToolbarExtension] {
+      let arr : Array[shell_ui::TopToolbarExtension] = []
+      for i in 0..<n {
+        arr.push(shell_ui::TopToolbarExtension::{
+          id: "\{prefix}-\{i}", name: "Ext \{i}", icon_png: "", badge_text: "\{i}", active: true, enabled: true,
+        })
+      }
+      arr
+    }
+    let st = shell_ui::TopToolbarState::{
+      ..tt_must_parse(tt_sample_snapshot(false, true, 0, 0, "")),
+      extensions: make_exts(80, "ext"),
+    }
+    let sig = signals::signal(st)
+    let t = ui::Tester::tree(
+      fn(root : view::View) -> Unit { build_top_toolbar_surface(root, sig, fn(_, _) { () }) },
+      w=1200.0,
+      h=40.0,
+      theme=lg::ui_theme,
+      fanout_limit=64,
+    )
+    t.draw()
+    debug_assert(t.query(view::Role::Button, label="Extensions (74 more)") is Some(_), "overflow count accurate for 80 extensions")
+    tt_assert_zero_hz(t, "80-ext-idle")
+
+    // Dynamic mutations under fanout_limit=64: theme toggle, width resize, and extension list update.
+    sig.set(shell_ui::TopToolbarState::{ ..sig.untracked(), dark: true })
+    t.draw()
+    t.resize(600.0, 40.0)
+    t.draw()
+    t.resize(420.0, 40.0)
+    t.draw()
+    t.resize(1200.0, 40.0)
+    t.draw()
+    sig.set(shell_ui::TopToolbarState::{ ..sig.untracked(), dark: false, extensions: make_exts(82, "new") })
+    t.draw()
+    debug_assert(t.query(view::Role::Button, label="Extensions (76 more)") is Some(_), "82 extensions updated under fanout_limit=64")
+    tt_assert_zero_hz(t, "80-ext-after-mutations")
+    t.dispose()
+
+    // Real entry.pion attach -> snapshot -> resolve builder -> mount -> detach -> wid reuse lifecycle (valid slot < 32).
+    let wid = 11
+    register_attached_surface(wid, "top_toolbar")
+    debug_assert(top_toolbars_by_wid.contains(wid), "top_toolbar registered")
+    route_snapshot(wid, tt_sample_snapshot(true, false, 78, 0, ""))
+    let builder1 = resolve_surface_builder(wid, "top_toolbar")
+    let t1 = ui::Tester::tree(builder1, w=1200.0, h=40.0, dark=true, theme=lg::ui_theme, fanout_limit=64)
+    t1.draw()
+    debug_assert(t1.query(view::Role::Button, label="Toggle Sidebar") is Some(_), "mounted builder1 reflects routed snapshot")
+    t1.dispose()
+    forget_surface(wid)
+    debug_assert(!top_toolbars_by_wid.contains(wid), "forget_surface cleaned wid")
+
+    // Reuse same wid for a fresh top_toolbar surface: zero bleed from previous snapshot/insets.
+    register_attached_surface(wid, "top_toolbar")
+    let fresh = top_toolbars_by_wid[wid].untracked()
+    debug_assert(fresh.url == "" && fresh.leading_caption_inset == 0.0 && fresh.sidebar_visible, "reused wid starts clean")
+    route_snapshot(wid, "{\"url\":\"https://reused.example\",\"sidebarVisible\":true}")
+    let builder2 = resolve_surface_builder(wid, "top_toolbar")
+    let t2 = ui::Tester::tree(builder2, w=1200.0, h=40.0, theme=lg::ui_theme, fanout_limit=64)
+    t2.draw()
+    debug_assert(t2.query(view::Role::Button, label="Toggle Sidebar") is None, "reused wid has fresh sidebarVisible=true")
+    debug_assert(top_toolbars_by_wid[wid].untracked().leading_caption_inset == 0.0, "reused wid does not inherit old inset 78")
+    t2.dispose()
+    forget_surface(wid)
+  })
+}
+
+test "top_toolbar real zan_pion_detach clears routes & diagnostics and same-wid reuse survives close" {
+  with_zan_test_globals(fn() {
+    let closed : Array[(Int, String)] = []
+    let keep_closed = surface_closed_tell.v
+    surface_closed_tell.v = fn(wid : Int, method : String, _params : String) -> Unit {
+      closed.push((wid, method))
+    }
+    install_surface_hooks()
+    let t = ui::Tester::new(fn(_c : ui::Ctx) -> Unit { () }, w=1200.0, h=40.0, windows_beside=true)
+    ui::set_window_tree(fn(wid : Int, what : String) { resolve_surface_builder(wid, what) })
+
+    // Open a real Invar window slot, register, route snapshot + insets, and draw a frame.
+    let wid = ui::window_open_here("top_toolbar")
+    register_attached_surface(wid, "top_toolbar")
+    zan_pion_set_insets(wid, 0, 78)
+    route_snapshot(wid, tt_sample_snapshot(true, false, 78, 0, ""))
+    let _ = ui::window_frame(wid, 1200.0, 40.0, 2.0, 0.0)
+    debug_assert(top_toolbars_by_wid.contains(wid) && diagnostic_surfaces.contains(wid), "top_toolbar registered & in diagnostics")
+
+    // Real zan_pion_detach(wid) must immediately clear BOTH top_toolbars_by_wid and diagnostic_surfaces.
+    zan_pion_detach(wid)
+    debug_assert(!top_toolbars_by_wid.contains(wid), "zan_pion_detach must clear top_toolbars_by_wid")
+    debug_assert(!diagnostic_surfaces.contains(wid), "zan_pion_detach must clear diagnostic_surfaces")
+
+    // Re-register the same wid before the next frame: stale close must not wipe the new entry or leak old state.
+    register_attached_surface(wid, "top_toolbar")
+    let fresh = top_toolbars_by_wid[wid].untracked()
+    debug_assert(fresh.url == "" && fresh.leading_caption_inset == 0.0 && fresh.sidebar_visible, "reused wid starts clean")
+    t.frame()
+    debug_assert(closed.length() == 1 && closed[0] == (wid, ""), "explicit detach fires one empty close tell")
+    debug_assert(top_toolbars_by_wid.contains(wid) && diagnostic_surfaces.contains(wid), "old close must not delete reused top_toolbar entry")
+    route_snapshot(wid, "{\"url\":\"https://reused-after-detach.example\",\"sidebarVisible\":true}")
+    let s2 = top_toolbars_by_wid[wid].untracked()
+    debug_assert(s2.url == "https://reused-after-detach.example" && s2.leading_caption_inset == 0.0 && s2.sidebar_visible, "reused wid routes cleanly without old inset 78")
+
+    zan_pion_detach(wid)
+    t.frame()
+    debug_assert(!top_toolbars_by_wid.contains(wid) && !diagnostic_surfaces.contains(wid), "final zan_pion_detach cleans routes & diagnostics")
+    t.dispose()
+    surface_closed_tell.v = keep_closed
+  })
+}

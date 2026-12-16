@@ -35,6 +35,18 @@ extern "C" fn c_zan_bridge_set_drag_rect(
   h : Double,
 ) -> Unit = "zan_bridge_set_drag_rect"
 
+extern "C" fn c_zan_bridge_set_drag_rects2(
+  surface_id : Int,
+  x0 : Double,
+  y0 : Double,
+  w0 : Double,
+  h0 : Double,
+  x1 : Double,
+  y1 : Double,
+  w1 : Double,
+  h1 : Double,
+) -> Unit = "zan_bridge_set_drag_rects2"
+
 extern "C" fn c_zan_bridge_set_drag_around_rects(
   surface_id : Int,
   vw : Double,
@@ -66,6 +78,7 @@ let peek_rails_by_wid : Map[Int, signals::Signal[shell_ui::PeekRailState]] = Map
 let tex_probes_by_wid : Map[Int, signals::Signal[String]] = Map::new()
 let drag_cards_by_wid : Map[Int, signals::Signal[shell_ui::DragCardState]] = Map::new()
 let little_zan_bars_by_wid : Map[Int, signals::Signal[shell_ui::LittleZanState]] = Map::new()
+let top_toolbars_by_wid : Map[Int, signals::Signal[shell_ui::TopToolbarState]] = Map::new()
 let composed_hooks_by_wid : Map[Int, Int] = Map::new()
 // A Peek rail's lease, per id: its host's token (1 to 2147483647), bound as it is attached (every push must carry
 // it). Its first frame its host learns from Invar itself (zan_invar_request_presented).
@@ -88,6 +101,7 @@ fn forget_surface(wid : Int) -> Unit {
   tex_probes_by_wid.remove(wid)
   drag_cards_by_wid.remove(wid)
   little_zan_bars_by_wid.remove(wid)
+  top_toolbars_by_wid.remove(wid)
   rail_leases_by_wid.remove(wid)
 }
 
@@ -287,6 +301,31 @@ fn resolve_surface_builder(wid : Int, kind : String) -> (view::View) -> Unit {
       })
     }
   }
+  if kind == "top_toolbar" {
+    let tb_sig = match top_toolbars_by_wid.get(wid) {
+      Some(existing) => existing
+      None => {
+        let created = signals::signal(shell_ui::TopToolbarState::empty())
+        top_toolbars_by_wid[wid] = created
+        created
+      }
+    }
+    return fn(root : view::View) -> Unit {
+      diagnostic_root(wid, root, kind)
+      build_top_toolbar_surface(
+        root,
+        tb_sig,
+        fn(method : String, params : String) -> Unit {
+          invoke_host(wid, method, params)
+        },
+        on_drag_rects=Some(fn(rects : Array[(Double, Double, Double, Double)]) -> Unit {
+          let r0 = if rects.length() > 0 { rects[0] } else { (0.0, 0.0, 0.0, 0.0) }
+          let r1 = if rects.length() > 1 { rects[1] } else { (0.0, 0.0, 0.0, 0.0) }
+          c_zan_bridge_set_drag_rects2(wid, r0.0, r0.1, r0.2, r0.3, r1.0, r1.1, r1.2, r1.3)
+        }),
+      )
+    }
+  }
   if kind == "context_menu" {
     let menu_sig = match page_menus_by_wid.get(wid) {
       Some(existing) => existing
@@ -397,6 +436,12 @@ fn register_attached_surface(wid : Int, kind : String, lease~ : Int = 0) -> Unit
   if kind == "little_zan_bar" {
     if !little_zan_bars_by_wid.contains(wid) {
       little_zan_bars_by_wid[wid] = signals::signal(shell_ui::LittleZanState::empty())
+    }
+    return
+  }
+  if kind == "top_toolbar" {
+    if !top_toolbars_by_wid.contains(wid) {
+      top_toolbars_by_wid[wid] = signals::signal(shell_ui::TopToolbarState::empty())
     }
     return
   }
@@ -547,6 +592,16 @@ fn route_snapshot(surface_id : Int, raw : String) -> Unit {
     }
     None => ()
   }
+  match top_toolbars_by_wid.get(surface_id) {
+    Some(tb_sig) => {
+      match parse_top_toolbar_json_preserving(raw, tb_sig.untracked()) {
+        Some(ts) => ui::in_window(surface_id, fn() -> Unit { tb_sig.set(ts) })
+        None => ()
+      }
+      return
+    }
+    None => ()
+  }
   match page_menus_by_wid.get(surface_id) {
     Some(menu_sig) => {
       // Anything else pushed to a menu's surface empties it: nothing of the menu it showed stays clickable.
@@ -600,6 +655,17 @@ pub extern "C" fn zan_pion_set_insets(
   top_inset : Int,
   leading_inset : Int,
 ) -> Unit {
+  match top_toolbars_by_wid.get(surface_id) {
+    Some(tb_sig) => {
+      let lead = if leading_inset > 0 { leading_inset.to_double() } else { 0.0 }
+      ui::in_window(surface_id, fn() -> Unit {
+        let cur = tb_sig.untracked()
+        tb_sig.set(shell_ui::TopToolbarState::{ ..cur, leading_caption_inset: lead })
+      })
+      return
+    }
+    None => ()
+  }
   match stores_by_wid.get(surface_id) {
     Some(store) =>
       ui::in_window(surface_id, fn() -> Unit {
