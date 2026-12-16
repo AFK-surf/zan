@@ -12,9 +12,17 @@ const { SCENARIO, TMPDIR } = process.env;
 const assets = process.argv[process.argv.indexOf("--assets-dir") + 1];
 const version = process.argv[process.argv.indexOf("--version") + 1];
 const wranglerLimit = 300 * 1024 * 1024;
+// Cross two 1 MiB reads plus a final partial block. Only routing sees the
+// logical size. The manifest, hashing and GET stream all see the real bytes.
+const payloadSize = 2 * 1024 * 1024 + 1;
+function routingSize(size) {
+  if (size !== payloadSize) return size;
+  record(`map ${size} to ${wranglerLimit + 1}`);
+  return wranglerLimit + 1;
+}
+const exceedsWranglerLimit = (size) => routingSize(size) > wranglerLimit;
 const readbackFault = SCENARIO === "exhaust-get" || SCENARIO === "bad-readback";
-// Only the routing cases need the real size boundary. Readback faults use a small S3 object.
-const zipSize = readbackFault ? 16 * 1024 : wranglerLimit + 1;
+const zipSize = readbackFault ? 16 * 1024 : payloadSize;
 const zip = `Zan-${version}-win32-x64.zip`;
 const files = [
   zip,
@@ -34,12 +42,17 @@ if (SCENARIO === "large-shell") {
   fs.truncateSync(path.join(assets, zip), zipSize);
 }
 
-if (readbackFault || SCENARIO === "wrong-channel") {
+if (readbackFault || ["wrong-channel", "ok", "preflight", "large-shell"].includes(SCENARIO)) {
   // Inject the old route only for the wrong-channel case.
   const s3 = await import("../r2-s3.mjs");
-  const shouldUploadViaS3 = readbackFault
-    ? (size) => s3.shouldUploadViaS3(size, zipSize)
-    : () => false;
+  function shouldUploadViaS3(size) {
+    if (SCENARIO === "wrong-channel") return false;
+    if (readbackFault) return s3.shouldUploadViaS3(size, zipSize);
+    return s3.shouldUploadViaS3(routingSize(size));
+  }
+  assert.equal(exceedsWranglerLimit(wranglerLimit - 1), false);
+  assert.equal(exceedsWranglerLimit(wranglerLimit), false);
+  assert.equal(exceedsWranglerLimit(wranglerLimit + 1), true);
   mock.module("../r2-s3.mjs", { exports: { ...s3, shouldUploadViaS3 } });
 }
 if (SCENARIO === "exhaust-get" || SCENARIO === "exhaust-probe") {
@@ -98,7 +111,7 @@ cp.execFileSync = (cmd, args, options) => {
     assert.ok(args.includes("--remote") && !args.includes("--local"), "expected a remote Wrangler PUT");
     const key = parts.join("/");
     record(`wrangler ${key}`);
-    if (fs.statSync(arg("--file")).size > wranglerLimit) throw new Error("fixture: Wrangler upload exceeds 300 MiB");
+    if (exceedsWranglerLimit(fs.statSync(arg("--file")).size)) throw new Error("fixture: Wrangler upload exceeds 300 MiB");
     if (SCENARIO === "renew-failure") throw new Error("fixture: renewal PUT denied");
     if (key === "latest.json" || key === `releases/${version}/manifest.json`) {
       // Snapshot the actual upload body before the publisher removes its work directory.
@@ -115,8 +128,8 @@ cp.execFileSync = (cmd, args, options) => {
     case "build-manifest": return fs.copyFileSync(arg("--in"), arg("--out"));
     case "shell-pack":
       fs.writeFileSync(arg("--out"), "");
-      fs.truncateSync(arg("--out"), wranglerLimit + 1);
-      return JSON.stringify({ size: wranglerLimit + 1, sha256: "fixture" });
+      fs.truncateSync(arg("--out"), payloadSize);
+      return JSON.stringify({ size: payloadSize, sha256: digest(fs.readFileSync(arg("--out"))) });
     case "delta":
       record(`delta ${arg("--platform")} ${arg("--from-version")}`);
       fs.writeFileSync(arg("--out"), "x");
