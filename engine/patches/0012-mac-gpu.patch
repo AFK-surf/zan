@@ -290,10 +290,10 @@ index f826d21e53b54bc74e038890258b71155dd22d1c..e8ea0541ba87bf4ffcd8f1eed7e379d5
 
  // Asynchronously synchronize the put and get offsets of both processes.
 diff --git a/gpu/ipc/service/BUILD.gn b/gpu/ipc/service/BUILD.gn
-index a283079f181f2d1a621c3b4092134c44a3d34b53..2a31d3d2b9f2b9e33fc8f9e5336b15d2458b7d54 100644
+index a283079f181f2d1a621c3b4092134c44a3d34b53..0710e4cac4dd073c7a0954e522f2a61470d4f606 100644
 --- a/gpu/ipc/service/BUILD.gn
 +++ b/gpu/ipc/service/BUILD.gn
-@@ -121,7 +121,12 @@
+@@ -121,7 +121,13 @@
      ]
      deps += [ "//ui/accelerated_widget_mac" ]
      if (is_mac) {
@@ -303,11 +303,12 @@ index a283079f181f2d1a621c3b4092134c44a3d34b53..2a31d3d2b9f2b9e33fc8f9e5336b15d2
 +        "zan/zan_gpu_api.h",
 +        "zan/zan_gpu_service.h",
 +        "zan/zan_gpu_service.mm",
++        "zan/zan_submissions.h",
 +      ]
        deps += [
          "//ui/display",
          "//ui/display/types",
-@@ -130,6 +135,7 @@
+@@ -130,6 +136,7 @@
        frameworks = [
          "CoreGraphics.framework",
          "IOSurface.framework",
@@ -316,7 +317,7 @@ index a283079f181f2d1a621c3b4092134c44a3d34b53..2a31d3d2b9f2b9e33fc8f9e5336b15d2
          "QuartzCore.framework",
        ]
 diff --git a/gpu/ipc/service/shared_image_stub.cc b/gpu/ipc/service/shared_image_stub.cc
-index 8d07e4d989a53b2bd4330b16afac0a158a896dea..74e791802d39aafa76268d5dbfe830eb859d715b 100644
+index 8d07e4d989a53b2bd4330b16afac0a158a896dea..74337305dee6f5ab0d760fe94fe89ad9029203dc 100644
 --- a/gpu/ipc/service/shared_image_stub.cc
 +++ b/gpu/ipc/service/shared_image_stub.cc
 @@ -36,7 +36,16 @@
@@ -324,9 +325,9 @@ index 8d07e4d989a53b2bd4330b16afac0a158a896dea..74e791802d39aafa76268d5dbfe830eb
  #endif
 
 +#if BUILDFLAG(IS_MAC)
-+#include "base/feature_list.h"
 +#include "gpu/ipc/service/zan/zan_gpu_api.h"
 +#include "gpu/ipc/service/zan/zan_gpu_service.h"
++#include "mojo/public/cpp/bindings/remote.h"
 +#endif
 +
  namespace {
@@ -346,18 +347,24 @@ index 8d07e4d989a53b2bd4330b16afac0a158a896dea..74e791802d39aafa76268d5dbfe830eb
    channel_->scheduler()->DestroySequence(sequence_);
    if (factory_ && factory_->HasImages()) {
      // Some of the backings might require a current GL context to be destroyed.
-@@ -239,6 +251,18 @@
+@@ -239,6 +251,24 @@
            std::move(request->get_create_shared_image_pool()));
        break;
 
 +#if BUILDFLAG(IS_MAC)
 +    case mojom::DeferredSharedImageRequest::Tag::kZanFrame: {
 +      if (!ZanAllowed(channel_->client_type(),
-+                      base::FeatureList::IsEnabled(kZanSidebarGPU)) || !zan_) {
++                      base::FeatureList::IsEnabled(kZanSidebarGPU))) {
 +        OnError();
 +        return;
 +      }
-+      zan_->Submit(std::move(request->get_zan_frame()));
++      auto frame = std::move(request->get_zan_frame());
++      if (!zan_) {
++        mojo::Remote<mojom::ZanFrameClient> client(std::move(frame->client));
++        client->Done(false, false);
++        return;
++      }
++      zan_->Submit(std::move(frame));
 +      break;
 +    }
 +#endif
@@ -365,7 +372,7 @@ index 8d07e4d989a53b2bd4330b16afac0a158a896dea..74e791802d39aafa76268d5dbfe830eb
      case mojom::DeferredSharedImageRequest::Tag::kDestroySharedImagePool:
        OnDestroySharedImagePool(
            std::move(request->get_destroy_shared_image_pool()));
-@@ -315,6 +339,15 @@
+@@ -315,6 +345,15 @@
      OnError();
      return;
    }
@@ -381,7 +388,7 @@ index 8d07e4d989a53b2bd4330b16afac0a158a896dea..74e791802d39aafa76268d5dbfe830eb
  }
 
  void SharedImageStub::OnCreateSharedImageWithData(
-@@ -470,6 +503,10 @@
+@@ -470,6 +509,10 @@
  }
 
  void SharedImageStub::OnDestroySharedImage(const Mailbox& mailbox) {

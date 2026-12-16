@@ -283,6 +283,7 @@ std::string EffectiveSpaceProfileId(const base::DictValue& sp) {
 struct ZanInvarLoader {
   int pushes = 0;
   std::function<void()> on_push;  // what taking a snapshot across the ABI can do
+  static ZanInvarLoader* ForSidebar() { return Get(); }
   static ZanInvarLoader* Get() { static ZanInvarLoader l; return &l; }
   bool is_loaded() { return true; }
   auto push_snapshot() {

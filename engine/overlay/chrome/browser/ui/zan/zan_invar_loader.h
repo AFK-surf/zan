@@ -4,6 +4,7 @@
 #include "base/functional/callback.h"
 #include "base/memory/raw_ptr_exclusion.h"
 #include "base/no_destructor.h"
+#include "build/build_config.h"
 #include "chrome/browser/ui/zan/zan_diag_abi.h"
 #include "chrome/browser/ui/zan/zan_invar_abi.h"
 #include "chrome/browser/ui/zan/zan_texture_embed_policy.h"
@@ -16,6 +17,11 @@ namespace zan {
 class ZanInvarLoader {
  public:
   static ZanInvarLoader* Get();
+#if BUILDFLAG(IS_MAC)
+  static ZanInvarLoader* ForSidebar();
+#else
+  static ZanInvarLoader* ForSidebar() { return Get(); }
+#endif
 
   ZanInvarLoader(const ZanInvarLoader&) = delete;
   ZanInvarLoader& operator=(const ZanInvarLoader&) = delete;

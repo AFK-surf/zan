@@ -246,6 +246,7 @@ else
   exports="$(nm -gjU "$GPU")"
   [[ "$exports" == _zan_gpu_v1 ]] || { echo "Unexpected GPU exports: $exports" >&2; exit 1; }
   bash "$ROOT/ui/scripts/mac_gpu_test.sh" "$GPU"
+  PIONC="$PIONC" bash "$ROOT/ui/scripts/build-mac-sidebar.sh"
   TMP_BIN="$(mktemp -t zan_appkit_smoke.XXXXXX)"
   LEAK_BIN="$(mktemp -t zan_appkit_leak_gate.XXXXXX)"
   # The two harnesses build beside the cdylib (they only link it at run time); each compile's exit is checked.
@@ -267,6 +268,7 @@ else
     echo "ERROR: build failed (cdylib exit $CDYLIB_RC, appkit_smoke.m exit $SMOKE_CC_RC, appkit_leak_gate.m exit $LEAK_CC_RC)" >&2
     exit 1
   fi
+  bash "$ROOT/ui/scripts/sidebar_test.sh"
 
   # 4. Leak gate: a surface attached and detached gives its memory back (appkit_leak_gate.m says how it is judged).
   #    The long form (stretches of 400 rounds against 3 KB a round) runs after the short one when this branch

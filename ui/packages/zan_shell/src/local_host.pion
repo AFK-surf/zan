@@ -1,0 +1,4 @@
+import "host"
+
+fn install_shell_host() -> Unit { host::install() }
+fn shell_parent() -> Ptr { ptr_null() }

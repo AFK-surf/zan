@@ -63,6 +63,9 @@
 #include "chrome/browser/ui/zan/zan_favicon_policy.h"
 #include "chrome/browser/ui/zan/zan_invar_loader.h"
 #include "chrome/browser/ui/zan/zan_little_zan_policy.h"
+#if BUILDFLAG(IS_MAC)
+#include "chrome/browser/ui/zan/zan_sidebar_gpu_mac.h"
+#endif
 #include "chrome/browser/ui/zan/zan_omnibox_policy.h"
 #include "chrome/browser/ui/zan/zan_omnibox_session.h"
 #include "chrome/browser/ui/zan/zan_overlay_widget.h"
@@ -1664,7 +1667,7 @@ void ZanInvarSidebar::OnActiveProfileChanged(BrowserWindowInterface* host,
 }
 
 bool ZanInvarSidebar::Init() {
-  ZanInvarLoader* loader = ZanInvarLoader::Get();
+  ZanInvarLoader* loader = ZanInvarLoader::ForSidebar();
   if (!loader->EnsureLoaded()) {
     return false;
   }
@@ -1695,7 +1698,7 @@ bool ZanInvarSidebar::Init() {
                             &GetHostVtable(), this);
   };
   surface_id_ = attach_sidebar();
-  while (surface_id_ <= 0 &&
+  while (surface_id_ <= 0 && loader == ZanInvarLoader::Get() &&
          (ZanOverlayWidget::ReclaimOneHiddenOverlay() ||
           ZanToastWidget::ReclaimOneToast())) {
     surface_id_ = attach_sidebar();
@@ -1861,7 +1864,7 @@ bool ZanInvarSidebar::OnAddedToWidget() {
   if (attached_to_host_view_) {
     return true;
   }
-  ZanInvarLoader* loader = ZanInvarLoader::Get();
+  ZanInvarLoader* loader = ZanInvarLoader::ForSidebar();
   if (!loader->is_loaded()) {
     return false;
   }
@@ -1922,9 +1925,12 @@ void ZanInvarSidebar::OnRemovedFromWidget() {
 #endif
   if (attached_to_host_view_ && host_view_) {
     void* native_view =
-        (surface_id_ > 0 && ZanInvarLoader::Get()->is_loaded())
-            ? ZanInvarLoader::Get()->native_view()(surface_id_)
+        (surface_id_ > 0 && ZanInvarLoader::ForSidebar()->is_loaded())
+            ? ZanInvarLoader::ForSidebar()->native_view()(surface_id_)
             : nullptr;
+#if BUILDFLAG(IS_MAC)
+    SyncSidebarLayer(surface_id_, nullptr, 0);
+#endif
     DetachInvarNativeViewPlatform(host_view_, native_view);
     attached_to_host_view_ = false;
   }
@@ -1932,7 +1938,7 @@ void ZanInvarSidebar::OnRemovedFromWidget() {
 
 void ZanInvarSidebar::OnHostBoundsChanged() {
   if (!attached_to_host_view_ || !host_view_ || surface_id_ <= 0 ||
-      !ZanInvarLoader::Get()->is_loaded()) {
+      !ZanInvarLoader::ForSidebar()->is_loaded()) {
     return;
   }
 #if BUILDFLAG(IS_WIN)
@@ -1946,7 +1952,7 @@ void ZanInvarSidebar::OnHostBoundsChanged() {
     return;
   }
 #endif
-  ZanInvarLoader* loader = ZanInvarLoader::Get();
+  ZanInvarLoader* loader = ZanInvarLoader::ForSidebar();
   void* native_view = loader->native_view()(surface_id_);
   if (native_view) {
     auto weak = weak_factory_.GetWeakPtr();
@@ -2056,6 +2062,12 @@ void ZanInvarSidebar::OnHostBoundsChanged() {
                                       flyout_top_corner_radius_dip_,
                                       flyout_bottom_corner_radius_dip_,
                                       FlyoutActive(), composed_);
+#if BUILDFLAG(IS_MAC)
+    if (weak && attached_to_host_view_) {
+      SyncSidebarLayer(surface_id_, host_view_, FlyoutActive() ?
+          std::max(flyout_top_corner_radius_dip_, flyout_bottom_corner_radius_dip_) : 0);
+    }
+#endif
     if (!weak) {
       return;
     }
@@ -2110,8 +2122,8 @@ void ZanInvarSidebar::SetFlyoutCornerRadii(int top_radius_dip,
   flyout_top_corner_radius_dip_ = clamped_top;
   flyout_bottom_corner_radius_dip_ = clamped_bottom;
   if (composited_corners_ && surface_id_ > 0 &&
-      ZanInvarLoader::Get()->is_loaded()) {
-    ZanInvarLoader::Get()->set_sidebar_corners()(surface_id_, clamped_top,
+      ZanInvarLoader::ForSidebar()->is_loaded()) {
+    ZanInvarLoader::ForSidebar()->set_sidebar_corners()(surface_id_, clamped_top,
                                                  clamped_bottom);
   }
   OnHostBoundsChanged();
@@ -2140,7 +2152,7 @@ void ZanInvarSidebar::OnComposed(bool composed) {
   // Only the region: no snapshot or other call back into the DLL mid-frame.
   void* native_view =
       attached_to_host_view_ && host_view_ && surface_id_ > 0
-          ? ZanInvarLoader::Get()->native_view()(surface_id_)
+          ? ZanInvarLoader::ForSidebar()->native_view()(surface_id_)
           : nullptr;
   if (native_view) {
     auto weak = weak_factory_.GetWeakPtr();
@@ -2239,7 +2251,7 @@ PopupOrigin ZanInvarSidebar::CurrentPopupOrigin() const {
 }
 
 void* ZanInvarSidebar::NativePopupOpenerView(bool require_drawn) const {
-  auto* loader = ZanInvarLoader::Get();
+  auto* loader = ZanInvarLoader::ForSidebar();
   return attached_to_host_view_ && host_view_ && (!require_drawn || host_view_->IsDrawn()) &&
                  surface_id_ > 0 && loader->is_loaded()
              ? loader->native_view()(surface_id_)
@@ -2280,7 +2292,7 @@ void ZanInvarSidebar::PopupClosed(const PopupOrigin& origin,
   };
   if (!is_current())
     return;
-  auto* loader = ZanInvarLoader::Get();
+  auto* loader = ZanInvarLoader::ForSidebar();
   const auto owns_window = [&] {
     auto* widget = shell_view_->GetWidget();
     return widget && CanFocusPopupWindowPlatform(widget->GetTopLevelWidget());
@@ -2350,7 +2362,7 @@ base::DictValue ZanInvarSidebar::FlushAndBuildOverlaySnapshot(
   snapshot_coalesce_timer_.Stop();
   snapshot_gate_.ClearPending();
   base::DictValue snap = BuildSnapshot();
-  if (surface_id_ > 0 && ZanInvarLoader::Get()->is_loaded()) {
+  if (surface_id_ > 0 && ZanInvarLoader::ForSidebar()->is_loaded()) {
     std::optional<std::string> encoded = base::WriteJson(snap);
     if (encoded) {
       ++snapshot_counters_.encodes;
@@ -2363,14 +2375,14 @@ base::DictValue ZanInvarSidebar::FlushAndBuildOverlaySnapshot(
         shell_view_->OnSidebarSnapshotEncoded(*encoded);
       } else {
         legacy_snapshot_dirty_ = false;
-        ZanInvarLoader::Get()->push_snapshot()(
+        ZanInvarLoader::ForSidebar()->push_snapshot()(
             surface_id_, encoded->data(), static_cast<uint32_t>(encoded->size()));
         if (shell_view_) {
           shell_view_->OnSidebarSnapshotEncoded(*encoded);
         }
       }
 #else
-      ZanInvarLoader::Get()->push_snapshot()(
+      ZanInvarLoader::ForSidebar()->push_snapshot()(
           surface_id_, encoded->data(), static_cast<uint32_t>(encoded->size()));
 #endif
     }
@@ -2406,8 +2418,8 @@ void ZanInvarSidebar::HandleTextureSetDragRects(const ZanInvarRect* rects,
 void ZanInvarSidebar::SetInsets(int top_inset, int leading_inset) {
   top_inset_ = top_inset;
   leading_inset_ = leading_inset;
-  if (surface_id_ > 0 && ZanInvarLoader::Get()->is_loaded()) {
-    ZanInvarLoader::Get()->set_insets()(surface_id_, top_inset_,
+  if (surface_id_ > 0 && ZanInvarLoader::ForSidebar()->is_loaded()) {
+    ZanInvarLoader::ForSidebar()->set_insets()(surface_id_, top_inset_,
                                         leading_inset_);
   }
 }
@@ -2420,7 +2432,7 @@ void ZanInvarSidebar::PushSnapshot() {
     ++snapshot_counters_.held;
     return;
   }
-  if (surface_id_ <= 0 || !ZanInvarLoader::Get()->is_loaded()) {
+  if (surface_id_ <= 0 || !ZanInvarLoader::ForSidebar()->is_loaded()) {
     return;
   }
   ++snapshot_counters_.push_builds;
@@ -2448,7 +2460,7 @@ void ZanInvarSidebar::PushSnapshot() {
     }
   } else {
     legacy_snapshot_dirty_ = false;
-    ZanInvarLoader::Get()->push_snapshot()(
+    ZanInvarLoader::ForSidebar()->push_snapshot()(
         surface_id_, encoded->data(), static_cast<uint32_t>(encoded->size()));
     if (!weak) {
       return;
@@ -2462,7 +2474,7 @@ void ZanInvarSidebar::PushSnapshot() {
     ZanWinVsyncPump::Get()->Kick(reinterpret_cast<uint64_t>(this));
   }
 #else
-  ZanInvarLoader::Get()->push_snapshot()(
+  ZanInvarLoader::ForSidebar()->push_snapshot()(
       surface_id_, encoded->data(), static_cast<uint32_t>(encoded->size()));
   if (!weak) {
     return;
@@ -2497,8 +2509,8 @@ std::string ZanInvarSidebar::GetFaviconScopeKey() const {
 }
 
 void ZanInvarSidebar::SyncAllOpenTabFavicons() {
-  if (surface_id_ <= 0 || !ZanInvarLoader::Get()->is_loaded() ||
-      !ZanInvarLoader::Get()->put_site_icon()) {
+  if (surface_id_ <= 0 || !ZanInvarLoader::ForSidebar()->is_loaded() ||
+      !ZanInvarLoader::ForSidebar()->put_site_icon()) {
     return;
   }
   BrowserWindowInterface* active = GetActiveBrowser();
@@ -2531,7 +2543,7 @@ void ZanInvarSidebar::PrefetchStoredFavicons() {
   if (!profile || profile->IsOffTheRecord() || profile->IsGuestSession()) {
     return;
   }
-  ZanInvarLoader* loader = ZanInvarLoader::Get();
+  ZanInvarLoader* loader = ZanInvarLoader::ForSidebar();
   if (!loader->is_loaded() || !loader->put_site_icon()) {
     return;
   }
@@ -2602,7 +2614,7 @@ void ZanInvarSidebar::PrefetchFaviconsForMatchList(
   if (!profile || profile->IsOffTheRecord() || profile->IsGuestSession()) {
     return;
   }
-  ZanInvarLoader* loader = ZanInvarLoader::Get();
+  ZanInvarLoader* loader = ZanInvarLoader::ForSidebar();
   if (!loader->is_loaded() || !loader->put_site_icon()) {
     return;
   }
@@ -5939,12 +5951,12 @@ void ZanInvarSidebar::Reply(int32_t target_surface_id,
                             bool ok,
                             const base::Value& value) {
   if (req_id == 0 || target_surface_id <= 0 ||
-      !ZanInvarLoader::Get()->is_loaded()) {
+      !ZanInvarLoader::ForSidebar()->is_loaded()) {
     return;
   }
   std::optional<std::string> encoded = base::WriteJson(value);
   const std::string payload = encoded ? *encoded : std::string("null");
-  ZanInvarLoader::Get()->invoke_reply()(
+  ZanInvarLoader::ForSidebar()->invoke_reply()(
       target_surface_id, req_id, ok ? 1 : 0, payload.data(),
       static_cast<uint32_t>(payload.size()));
 }
@@ -6464,15 +6476,18 @@ void ZanInvarSidebar::DetachSurface() {
   snapshot_gate_.Reset();
   if (attached_to_host_view_ && host_view_) {
     void* native_view =
-        (surface_id_ > 0 && ZanInvarLoader::Get()->is_loaded())
-            ? ZanInvarLoader::Get()->native_view()(surface_id_)
+        (surface_id_ > 0 && ZanInvarLoader::ForSidebar()->is_loaded())
+            ? ZanInvarLoader::ForSidebar()->native_view()(surface_id_)
             : nullptr;
+#if BUILDFLAG(IS_MAC)
+    SyncSidebarLayer(surface_id_, nullptr, 0);
+#endif
     DetachInvarNativeViewPlatform(host_view_, native_view);
     attached_to_host_view_ = false;
   }
   if (surface_id_ > 0) {
-    if (ZanInvarLoader::Get()->is_loaded()) {
-      ZanInvarLoader::Get()->detach()(surface_id_);
+    if (ZanInvarLoader::ForSidebar()->is_loaded()) {
+      ZanInvarLoader::ForSidebar()->detach()(surface_id_);
     }
     surface_id_ = -1;
   }

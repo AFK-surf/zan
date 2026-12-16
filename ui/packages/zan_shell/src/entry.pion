@@ -1,7 +1,6 @@
 // C ABI guest entry points exported into `libzan_invar_shell.dylib`
 // (`--no-main --emit-cdylib`), bridged by `src/zan_invar_bridge.c`.
 
-import "host"
 import "hostapi"
 import "json"
 import "lg"
@@ -349,7 +348,7 @@ fn ensure_embed_started() -> Unit {
     return
   }
   embed_started.v = true
-  host::install()
+  install_shell_host()
   zan_apply_desktop_press_rules()
   ui::embed_start(resolve_surface_builder, theme=lg::ui_theme)
   install_surface_hooks()
@@ -443,7 +442,7 @@ fn watch_composed(wid : Int) -> Unit {
 pub extern "C" fn zan_pion_attach(kind_cstr : Ptr, clear_bg : Int, lease : Int) -> Int {
   ensure_embed_started()
   let kind = cstr_to_str(kind_cstr)
-  let wid = ui::embed_attach(ptr_null(), kind, clear_bg=clear_bg != 0, opaque_fallback=clear_bg == 2)
+  let wid = ui::embed_attach(shell_parent(), kind, clear_bg=clear_bg != 0, opaque_fallback=clear_bg == 2)
   if wid <= 0 {
     return -1
   }

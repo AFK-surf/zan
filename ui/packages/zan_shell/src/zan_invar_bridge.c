@@ -162,7 +162,7 @@ static char* copy_n_cstr(const char* ptr, uint32_t len) {
   return buf;
 }
 
-#if defined(__APPLE__)
+#if defined(__APPLE__) && !defined(ZAN_REMOTE)
 static void zan_bridge_on_invar_unhandled_key(int32_t wid,
                                               int32_t keycode,
                                               int32_t mods) {
@@ -182,7 +182,7 @@ ZAN_INVAR_EXPORT int32_t zan_invar_init(uint32_t abi_version) {
   }
   memset(g_hosts, 0, sizeof(g_hosts));
   int32_t ok = zan_pion_init();
-#if defined(__APPLE__)
+#if defined(__APPLE__) && !defined(ZAN_REMOTE)
   if (ok > 0) {
     mb_embed_set_unhandled_key(zan_bridge_on_invar_unhandled_key);
   }
@@ -292,7 +292,11 @@ ZAN_INVAR_EXPORT int32_t zan_invar_attach_ex(const char* surface_kind,
 #endif
 #if defined(_WIN32) || defined(__APPLE__)
   if (effective_flags != 0) {
+#ifdef ZAN_REMOTE
+    iv_remote_flags(sid, effective_flags);
+#else
     mb_embed_set_flags(sid, effective_flags);
+#endif
   }
 #else
   (void)effective_flags;
@@ -535,6 +539,7 @@ ZAN_INVAR_EXPORT void zan_invar_detach(int32_t surface_id) {
   zan_pion_detach(surface_id);
 }
 
+#ifndef ZAN_REMOTE
 // The receipt of a surface's next frame presented, Invar's own (a surface
 // id is its window id): asked only of a surface attached here, told through
 // the one callback set (the ticket is unique in the process).
@@ -673,6 +678,8 @@ ZAN_INVAR_EXPORT uint32_t zan_invar_capabilities(void) {
 #endif
       ;
 }
+
+#endif
 
 ZAN_INVAR_EXPORT void zan_invar_put_site_icon(const char* key_utf8,
                                               uint32_t key_len,
@@ -861,7 +868,11 @@ void zan_bridge_discard_ime(int32_t surface_id) {
     return;
   }
 #if defined(__APPLE__)
+#ifdef ZAN_REMOTE
+  id v = (__bridge id)iv_remote_view(surface_id);
+#else
   id v = (id)mb_embed_view(surface_id);
+#endif
   if (!v) {
     return;
   }

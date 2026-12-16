@@ -1,0 +1,421 @@
+#include "chrome/browser/ui/zan/zan_sidebar_gpu_mac.h"
+
+#import <Foundation/Foundation.h>
+#include <dlfcn.h>
+
+#include <array>
+#include <map>
+#include <utility>
+
+#include "base/apple/bundle_locations.h"
+#include "base/feature_list.h"
+#include "base/logging.h"
+#include "base/memory/read_only_shared_memory_region.h"
+#include "base/task/single_thread_task_runner.h"
+#include "base/task/thread_pool.h"
+#include "base/timer/timer.h"
+#include "chrome/browser/ui/zan/zan_invar_loader.h"
+#include "chrome/browser/ui/zan/zan_sidebar_api.h"
+#include "components/viz/common/gpu/context_lost_observer.h"
+#include "components/viz/common/gpu/raster_context_provider.h"
+#include "components/viz/common/resources/transferable_resource.h"
+#include "content/public/browser/gpu_utils.h"
+#include "gpu/command_buffer/client/client_shared_image.h"
+#include "gpu/command_buffer/client/shared_image_interface.h"
+#include "gpu/ipc/client/gpu_channel_host.h"
+#include "gpu/ipc/common/gpu_channel.mojom.h"
+#include "mojo/public/cpp/bindings/receiver_set.h"
+#include "ui/compositor/compositor.h"
+#include "ui/compositor/layer_with_external_texture.h"
+#include "ui/gfx/geometry/size_conversions.h"
+#include "ui/views/controls/native/native_view_host.h"
+
+namespace zan {
+namespace {
+BASE_FEATURE(kZanSidebarGPU, "ZanSidebarGPU", base::FEATURE_DISABLED_BY_DEFAULT);
+
+using Action = gpu::mojom::ZanFrameAction;
+using Lease = ZanSidebarLease;
+using Image = scoped_refptr<gpu::ClientSharedImage>;
+
+struct Reply {
+  Lease key;
+  Action action;
+};
+
+struct Slot {
+  Image image;
+  gpu::SyncToken token;
+};
+
+struct Surface {
+  ui::LayerWithExternalTexture layer;
+  gfx::Size size;
+  float scale = 0;
+  bool dirty = true;
+  bool visible = false;
+  bool unbinding = false;
+  Lease binding = {};
+  int outstanding = 0;
+  std::array<Slot, 3> slots;
+};
+
+class Sidebar final : public gpu::mojom::ZanFrameClient,
+                      public gpu::GpuChannelLostObserver,
+                      public viz::ContextLostObserver {
+ public:
+  static Sidebar& Get() {
+    static base::NoDestructor<Sidebar> instance;
+    return *instance;
+  }
+
+  const ZanSidebarApi* Start() {
+    auto path = base::apple::OuterBundlePath().AppendASCII(
+        "Contents/Frameworks/libzan_sidebar.dylib");
+    void* library = dlopen(path.value().c_str(), RTLD_NOW | RTLD_LOCAL);
+    if (!library) {
+      LOG(ERROR) << "Sidebar library: " << dlerror();
+      return nullptr;
+    }
+    auto get = reinterpret_cast<const ZanSidebarApi* (*)()>(
+        dlsym(library, "zan_sidebar_v1"));
+    auto* api = get ? get() : nullptr;
+    if (!api || !api->start(this, Wake, Packet, epoch_))
+      return nullptr;
+    api_ = api;
+    replies_.set_disconnect_handler(
+        base::BindRepeating(&Sidebar::Lost, base::Unretained(this)));
+    return api;
+  }
+
+  void Sync(int id, views::NativeViewHost* host, int radius) {
+    if (!api_ || id <= 0)
+      return;
+    auto& s = surfaces_[id];
+    auto* parent = host ? host->layer() : nullptr;
+    if (parent != s.layer.parent()) {
+      if (auto* old = s.layer.parent())
+        old->Remove(&s.layer);
+      if (parent) {
+        parent->Add(&s.layer);
+        s.layer.SetFillsBoundsOpaquely(false);
+      }
+      s.dirty = true;
+    }
+    gfx::Size size = host ? host->size() : gfx::Size();
+    if (size != s.layer.bounds().size()) {
+      s.layer.SetBounds(gfx::Rect(size));
+      s.dirty = true;
+    }
+    s.layer.SetRoundedCornerRadius(gfx::RoundedCornersF(std::max(0, radius)));
+    if (s.dirty || s.visible != s.layer.IsVisible())
+      Schedule();
+  }
+
+ private:
+  static void Wake(void* context) {
+    static_cast<Sidebar*>(context)->Schedule();
+  }
+
+  void Schedule(int delay = 8) {
+    if (!timer_.IsRunning())
+      timer_.Start(FROM_HERE, base::Milliseconds(delay), this, &Sidebar::Tick);
+  }
+
+  void Tick() {
+    bool visible = false;
+    for (auto it = surfaces_.begin(); it != surfaces_.end();) {
+      auto& [id, s] = *it;
+      auto* compositor = s.layer.GetCompositor();
+      bool mounted = s.layer.parent() && !s.layer.bounds().IsEmpty();
+      bool show = mounted && compositor && s.layer.IsVisible();
+
+      if (show != s.visible) {
+        s.visible = show;
+        s.dirty = true;
+      }
+      if (show && !provider_) {
+        provider_ = compositor->context_factory()->SharedMainThreadRasterContextProvider();
+        if (provider_)
+          provider_->AddObserver(this);
+      }
+      if (s.scale != s.layer.device_scale_factor() || !mounted)
+        s.dirty = true;
+      if (s.dirty) {
+        s.layer.ClearTexture();
+        if (s.outstanding || s.unbinding) {
+          ++it;
+          continue;
+        }
+        if (s.binding.serial) {
+          s.unbinding = true;
+          Send(s, Action::kUnbind, s.binding, {});
+        } else if (!s.layer.parent()) {
+          it = surfaces_.erase(it);
+          continue;
+        } else if (show) {
+          s.size = s.layer.bounds().size();
+          s.scale = s.layer.device_scale_factor();
+          s.dirty = !api_->resize(id, s.size.width(), s.size.height(), s.scale);
+        }
+      }
+      visible |= show && !s.dirty;
+      ++it;
+    }
+    if (!visible)
+      return;
+    if (!channel_) {
+      if (!connecting_) {
+        connecting_ = true;
+        content::GetGpuChannelEstablishFactory()->EstablishGpuChannel(
+            base::BindOnce(&Sidebar::Connected, base::Unretained(this), epoch_));
+      }
+      return;
+    }
+    if (channel_->IsLost()) {
+      Lost();
+      return;
+    }
+    // Wait for the full snapshot acknowledgement before admitting deltas.
+    if (!draws_) {
+      api_->tick(NSProcessInfo.processInfo.systemUptime * 1000);
+      for (auto key : std::exchange(skipped_, {}))
+        api_->retire(key, 0);
+    }
+  }
+
+  void Connected(uint64_t epoch, scoped_refptr<gpu::GpuChannelHost> channel) {
+    if (epoch != epoch_)
+      return;
+    connecting_ = false;
+    if (!channel || !channel->AddObserverIfNotAlreadyLost(this)) {
+      Schedule(200);
+      return;
+    }
+    channel_ = std::move(channel);
+    images_ = channel_->CreateClientSharedImageInterface();
+    Schedule();
+  }
+
+  void OnGpuChannelLost() override {
+    ui_->PostTask(FROM_HERE, base::BindOnce([] {
+      auto& host = Get();
+      if (host.channel_ && host.channel_->IsLost())
+        host.Lost();
+    }));
+  }
+
+  void OnContextLost() override { Lost(); }
+
+  void Lost() {
+    ++epoch_;
+    if (provider_) {
+      provider_->RemoveObserver(this);
+      provider_.reset();
+    }
+    if (channel_)
+      channel_->RemoveObserver(this);
+    replies_.Clear();
+    draws_ = 0;
+    connecting_ = false;
+    for (auto& [id, s] : surfaces_) {
+      s.layer.ClearTexture();
+      s.binding = {};
+      s.slots = {};
+      s.outstanding = 0;
+      s.dirty = true;
+      s.unbinding = false;
+    }
+    images_.reset();
+    channel_.reset();
+    CHECK(api_->restart(epoch_));
+    VLOG(1) << "Sidebar channel lost. Replay epoch=" << epoch_;
+    Schedule(100);
+  }
+
+  static int Packet(void* context, Lease key, void* data, uint32_t flags) {
+    NSData* bytes = (__bridge NSData*)data;
+    size_t size = bytes.length;
+    auto& self = *static_cast<Sidebar*>(context);
+    auto it = self.surfaces_.find(key.surface);
+    if (it == self.surfaces_.end() || it->second.dirty ||
+        !it->second.layer.IsVisible()) {
+      if (it != self.surfaces_.end())
+        it->second.dirty = true;
+      self.skipped_.push_back(key);
+      return 1;
+    }
+    auto& s = it->second;
+    if (key.epoch != self.epoch_ || key.slot >= s.slots.size() ||
+        !bytes || !size || size > 8 * 1024 * 1024)
+      return 0;
+    auto packet = base::ReadOnlySharedMemoryRegion::Create(size);
+    if (!packet.IsValid())
+      return 0;
+    if (!s.binding.serial && flags != 3)
+      return 0;
+    [bytes getBytes:packet.mapping.data() length:size];
+    auto& slot = s.slots[key.slot];
+    if (!slot.image) {
+      gpu::SharedImageInfo info(viz::SinglePlaneFormat::kBGRA_8888,
+          gfx::ScaleToCeiledSize(s.size, s.scale), gfx::ColorSpace::CreateSRGB(),
+          kTopLeft_GrSurfaceOrigin, kPremul_SkAlphaType,
+          gpu::SHARED_IMAGE_USAGE_DISPLAY_READ | gpu::SHARED_IMAGE_USAGE_WEBGPU_WRITE,
+          "ZanSidebar");
+      slot.image = self.images_->CreateSharedImage(info, gpu::kNullSurfaceHandle);
+      if (!slot.image)
+        return 0;
+      slot.token = slot.image->creation_sync_token();
+    }
+    VLOG(1) << "Sidebar packet epoch=" << key.epoch << " flags=" << flags
+            << " bytes=" << size << " scale=" << s.scale;
+    s.binding = key;
+    ++s.outstanding;
+    ++self.draws_;
+    self.Send(s, Action::kDraw, key, std::move(packet.region));
+    return 1;
+  }
+
+  void Send(Surface& s, Action action, Lease key,
+            base::ReadOnlySharedMemoryRegion packet) {
+    auto& slot = s.slots[key.slot];
+    auto f = gpu::mojom::ZanFrame::New();
+    f->action = action;
+    f->mailbox = slot.image->mailbox();
+    f->epoch = key.epoch;
+    f->generation = key.generation;
+    f->serial = key.serial;
+    f->surface = key.surface;
+    f->slot = key.slot;
+    f->packet = std::move(packet);
+    replies_.Add(this, f->client.InitWithNewPipeAndPassReceiver(), Reply{key, action});
+    std::vector<gpu::SyncToken> deps;
+    if (slot.token.HasData())
+      deps.push_back(slot.token);
+    slot.token = channel_->SubmitZanFrame(std::move(f), std::move(deps));
+    slot.image->UpdateDestructionSyncToken(slot.token);
+  }
+
+  void Done(bool success, bool settling) override {
+    Reply reply = replies_.current_context();
+    replies_.Remove(replies_.current_receiver());
+    auto key = reply.key;
+    auto token = surfaces_.at(key.surface).slots[key.slot].token;
+    if (success && reply.action == Action::kDraw && !token.verified_flush()) {
+      // Verification may issue synchronous IPC. Never block the UI on it.
+      base::ThreadPool::PostTaskAndReplyWithResult(
+          FROM_HERE, {base::MayBlock(), base::TaskPriority::USER_BLOCKING},
+          base::BindOnce([](scoped_refptr<gpu::SharedImageInterface> images,
+                            gpu::SyncToken sync) {
+            images->VerifySyncToken(sync);
+            return sync;
+          }, images_, token),
+          base::BindOnce(&Sidebar::Resolve, base::Unretained(this), reply,
+                         true, settling));
+      return;
+    }
+    Resolve(reply, success, settling, token);
+  }
+
+  void Resolve(Reply reply, bool success, bool settling, gpu::SyncToken token) {
+    auto [key, action] = reply;
+    if (key.epoch != epoch_)
+      return;
+    if (channel_->IsLost()) {
+      Lost();
+      return;
+    }
+    auto& s = surfaces_.at(key.surface);
+    auto& slot = s.slots[key.slot];
+    slot.token = token;
+    if (action == Action::kUnbind) {
+      s.unbinding = false;
+      s.binding = {};
+      s.slots = {};
+    } else if (action == Action::kRelease) {
+      --s.outstanding;
+      api_->retire(key, !success);
+      if (!success)
+        s.dirty = true;
+    } else {
+      --draws_;
+      if (!success) {
+        LOG(ERROR) << "Sidebar draw rejected epoch=" << epoch_;
+        --s.outstanding;
+        s.dirty = true;
+        api_->retire(key, 1);
+      } else if (s.dirty || !token.verified_flush()) {
+        Send(s, Action::kRelease, key, {});
+      } else {
+        auto res = viz::TransferableResource::Make(
+            slot.image, viz::TransferableResource::ResourceSource::kUI, slot.token);
+        res.synchronization_type =
+            viz::TransferableResource::SynchronizationType::kGpuCommandsCompleted;
+        s.layer.SetTransferableResource(
+            res, base::BindOnce(&Sidebar::Release, base::Unretained(this), key,
+                                slot.image), s.size);
+        s.layer.SchedulePaint(gfx::Rect(s.size));
+        VLOG(1) << "Sidebar queued frame epoch=" << epoch_
+                << " generation=" << key.generation << " serial=" << key.serial
+                << " surface=" << key.surface << " slot=" << key.slot;
+        if (settling)
+          api_->invalidate(key.surface);
+      }
+    }
+    Schedule();
+  }
+
+  void Release(Lease key, Image image, const gpu::SyncToken& token, bool lost) {
+    if (token.HasData())
+      image->UpdateDestructionSyncToken(token);
+    if (key.epoch != epoch_)
+      return;
+    auto& s = surfaces_.at(key.surface);
+    if (lost)
+      s.dirty = true;
+    s.slots[key.slot].token = token;
+    Send(s, Action::kRelease, key, {});
+  }
+
+  const scoped_refptr<base::SingleThreadTaskRunner> ui_ =
+      base::SingleThreadTaskRunner::GetCurrentDefault();
+  raw_ptr<const ZanSidebarApi> api_ = nullptr;
+  scoped_refptr<viz::RasterContextProvider> provider_;
+  scoped_refptr<gpu::GpuChannelHost> channel_;
+  scoped_refptr<gpu::SharedImageInterface> images_;
+  mojo::ReceiverSet<gpu::mojom::ZanFrameClient, Reply> replies_;
+  std::map<int, Surface> surfaces_;
+  std::vector<Lease> skipped_;
+  uint64_t epoch_ = 1;
+  int draws_ = 0;
+  bool connecting_ = false;
+  base::OneShotTimer timer_;
+};
+}  // namespace
+
+ZanInvarLoader* ZanInvarLoader::ForSidebar() {
+  if (!base::FeatureList::IsEnabled(kZanSidebarGPU))
+    return Get();
+  static base::NoDestructor<ZanInvarLoader> loader;
+  if (!loader->attempted_) {
+    loader->attempted_ = true;
+    if (auto* api = Sidebar::Get().Start()) {
+      loader->attach_ = api->attach;
+      loader->native_view_ = api->view;
+      loader->push_snapshot_ = api->snapshot;
+      loader->invoke_reply_ = api->reply;
+      loader->set_insets_ = api->insets;
+      loader->put_site_icon_ = api->icon;
+      loader->detach_ = api->detach;
+      loader->loaded_ = true;
+    }
+  }
+  return loader.get();
+}
+
+void SyncSidebarLayer(int id, views::NativeViewHost* host, int radius) {
+  if (base::FeatureList::IsEnabled(kZanSidebarGPU))
+    Sidebar::Get().Sync(id, host, radius);
+}
+
+}  // namespace zan

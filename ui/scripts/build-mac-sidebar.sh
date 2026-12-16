@@ -1,0 +1,34 @@
+#!/usr/bin/env bash
+set -euo pipefail
+cd "$(dirname "$0")/../.."
+out="${1:-ui/out/libzan_sidebar.dylib}"
+mkdir -p "$(dirname "$out")"
+# Keep the package at the same depth so every dependency, including the icon pack,
+# resolves identically. Only the host provider and native entry point differ.
+pkg=$(mktemp -d ui/packages/.sidebar.XXXXXX)
+trap 'rm -rf "$pkg"' EXIT
+mkdir "$pkg/src"
+for src in ui/packages/zan_shell/src/*.pion; do
+  case "$src" in */local_host.pion|*_test.pion) continue ;; esac
+  ln -s "$PWD/$src" "$pkg/src/"
+done
+ln -s "$PWD/ui/native/sidebar_host.pion" "$pkg/src/"
+sed -n '/^\[package\]/,/^\[link\]/{ /^\[link\]/!p; }
+  /^\[dependencies\]/,/^\[dev-dependencies\]/{
+    /^\[dev-dependencies\]/!{ s/^host = .*$/host_remote = { path = "..\/..\/deps\/invar\/packages\/host_remote" }/; p; }
+  }' ui/packages/zan_shell/pion.toml >"$pkg/pion.toml"
+cat >>"$pkg/pion.toml" <<'TOML'
+[link.macos]
+c_sources = ["../../native/zan_sidebar.m"]
+cc_flags = ["-O2", "-fobjc-arc", "-fno-autolink", "-I../../../engine/overlay", "-I../../../engine/overlay/chrome/browser/ui/zan", "-I../../deps/invar/packages/host_remote/native"]
+flags = ["-Wl,-install_name,@rpath/libzan_sidebar.dylib", "-Wl,-exported_symbol,_zan_sidebar_v1"]
+TOML
+# RTLD_LOCAL isolates C exports, but Objective-C class names are process-wide.
+cat >"$pkg/sidebar-cc" <<'CC'
+#!/bin/sh
+exec clang -DMBAhead=ZanSidebarAhead -DMBDrawn=ZanSidebarDrawn "$@"
+CC
+chmod +x "$pkg/sidebar-cc"
+CC="$PWD/$pkg/sidebar-cc" "${PIONC:-pionc}" build --jobs 2 --no-main --emit-cdylib "$out" "$pkg"
+symbols=$(nm -gjU "$out")
+[[ $symbols == _zan_sidebar_v1 ]] || { echo "unexpected sidebar exports" >&2; exit 1; }

@@ -2,15 +2,45 @@
 #import <IOSurface/IOSurface.h>
 #import <Metal/Metal.h>
 #include <cassert>
+#include <memory>
 #include <dlfcn.h>
 #include "gpu/command_buffer/service/shared_image/zan/zan_target.h"
 #include "gpu/ipc/service/zan/zan_gpu_api.h"
+#include "gpu/ipc/service/zan/zan_submissions.h"
 #include "iv_wire.h"
+
+struct TestWrite {
+  int* outcome;
+  void End(bool ok) {
+    assert(*outcome == -1);
+    *outcome = ok;
+  }
+};
+
+struct TestClient {
+  int* reply;
+  bool is_connected() const { return true; }
+  TestClient* operator->() { return this; }
+  void Done(bool success, bool) {
+    assert(*reply == -1);
+    *reply = success;
+  }
+  void reset() { reply = nullptr; }
+};
+
+struct TestSlot {
+  ZanLease key;
+  std::unique_ptr<TestWrite> write;
+  id<MTLCommandBuffer> buffer;
+  TestClient client;
+  bool cancelled = false;
+};
 
 static void Run(const ZanGpuApi* api, id<MTLDevice> device, uint64_t epoch) {
   auto queue = [device newCommandQueue];
   auto reader = [device newCommandQueue];
   auto fence = [device newSharedEvent];
+  auto gate = [device newSharedEvent];
   auto gpu = api->create((__bridge void*)device, (__bridge void*)queue, epoch);
   assert(gpu && reader && fence);
   NSDictionary* info = @{(id)kIOSurfaceWidth: @64, (id)kIOSurfaceHeight: @64,
@@ -29,6 +59,7 @@ static void Run(const ZanGpuApi* api, id<MTLDevice> device, uint64_t epoch) {
   auto pipe = [device newComputePipelineStateWithFunction:[lib newFunctionWithName:@"check"] error:&error];
   assert(pipe);
   auto oracle = [device newBufferWithLength:64 * 64 * 4 options:MTLResourceStorageModeShared];
+  gpu::ZanSubmissions<int, TestSlot> slots;
   for (unsigned n = 0; n < 4; ++n) {
     iv_frame f = {};
     f.struct_size = sizeof(f);
@@ -62,13 +93,35 @@ static void Run(const ZanGpuApi* api, id<MTLDevice> device, uint64_t epoch) {
     assert(!encode([queue commandBuffer], length));
     packet[0] ^= 1;
     auto cb = [queue commandBuffer];
-    __block bool scheduled = false;
-    [cb addScheduledHandler:^(id<MTLCommandBuffer>) { scheduled = true; }];
+    int ended = -1, reply = -1, retires = 0;
+    auto retire = [&](ZanLease k) {
+      assert(k == key && ended != -1 && ++retires == 1);
+      return api->retire(gpu, k);
+    };
+    slots.Register(n);
+    assert(slots.Available(n));
+    [cb encodeWaitForEvent:gate value:n+1];
     if (n)
       [cb encodeWaitForEvent:fence value:n*2];
     assert(encode(cb, length));
     [cb encodeSignalEvent:fence value:n*2+1];
+    slots.Add(n, {key, std::make_unique<TestWrite>(&ended), cb, {&reply}});
+    assert(!slots.Available(n));
+    ZanLease stale = key;
+    ++stale.serial;
+    assert(!slots.Release(n, stale, retire));
     [cb commit];
+    if (n == 1) {
+      assert(slots.Release(n, key, retire));
+      assert(!slots.Release(n, key, retire));
+    }
+    if (n == 2) assert(slots.Forget(n, retire));
+    assert(ended == -1 && !retires && cb.status != MTLCommandBufferStatusCompleted);
+    gate.signaledValue = n+1;
+    if (n == 3) {
+      assert(slots.Drain(retire));
+      assert(ended == 0 && reply == -1 && retires == 1);
+    }
     auto read = [reader commandBuffer];
     [read encodeWaitForEvent:fence value:n*2+1];
     auto c = [read computeCommandEncoder];
@@ -81,23 +134,29 @@ static void Run(const ZanGpuApi* api, id<MTLDevice> device, uint64_t epoch) {
     [read commit];
     [cb waitUntilCompleted];
     [read waitUntilCompleted];
-    assert(scheduled && cb.status == MTLCommandBufferStatusCompleted &&
+    assert(cb.status == MTLCommandBufferStatusCompleted &&
            read.status == MTLCommandBufferStatusCompleted && fence.signaledValue == n*2+2);
     auto pixels = static_cast<const uint32_t*>(oracle.contents);
     const uint32_t image = n < 2 ? 0xffff0000u : 0xffff00ffu;
     const uint32_t clear = n % 2 ? 0xff00ff00u : 0xff0000ffu;
     for (int j = 0; j < 4096; ++j)
       assert(pixels[j] == (j % 64 < 32 ? image : clear));
-    ZanLease stale = key;
-    ++stale.serial;
-    assert(!api->retire(gpu, stale));
-    assert(api->retire(gpu, key) && !api->retire(gpu, key));
+    if (n < 3) {
+      assert(slots.Finish(n, retire, [](uint32_t) { return false; }));
+      assert(ended == (n != 2) && reply == (n == 0));
+      if (!n) {
+        assert(!retires && slots.Release(n, key, retire));
+      }
+      assert(slots.Available(n) == (n < 2));
+    }
+    assert(retires == 1 && !api->retire(gpu, key));
+    assert(!slots.Release(n, key, retire));
     if (n >= 2)
       assert(api->unbind(gpu, key));
   }
   assert(api->destroy(gpu));
   printf("epoch=%llu surfaces=2 frames=4 same IOSurface, scheduled, bidirectional waits, "
-         "full + incremental image, 16384 pixels exact, corrupt/truncated/oversize/stale rejected, retired\n", epoch);
+         "full + incremental image, 16384 pixels exact, corrupt/truncated/oversize/stale rejected, release/cancel/forget/context drain retired once\n", epoch);
 }
 
 int main(int argc, char** argv) {
