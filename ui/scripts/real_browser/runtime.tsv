@@ -191,6 +191,7 @@ local	virtual-bottom	Button/Zan Menu	0	activate	-
 local	virtual-top	Button/Create New	0	activate	-
 local	virtual-top	Button/Hide Pinned Tabs of Work	0	activate	-
 local	virtual-top	Button/Library	0	activate	-
+local	virtual-top	Button/Scroll to Bottom	0	activate	-
 local	virtual-top	Button/Zan Menu	0	activate	-
 local	settings-chromium	TextField/Filter Settings	0	activate	-
 local	settings-chromium	Button/Clear	0	activate	-
