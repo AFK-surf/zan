@@ -144,10 +144,16 @@ class ZanShellView : public views::View,
   void SyncInsets();
 #if BUILDFLAG(IS_MAC)
   struct MacWindowButtons;
-  struct RestoreMacWindowButtons {
+  struct MacWindowButtonsUpdate;
+  void OnWidgetClosing(views::Widget* widget) override;
+  bool HasLiveMacWindow() const;
+  void RestoreMacWindowButtons();
+  uint64_t mac_window_buttons_generation_ = 0;
+  bool detaching_mac_window_buttons_ = false;
+  struct DeleteMacWindowButtons {
     void operator()(MacWindowButtons* buttons) const;
   };
-  std::unique_ptr<MacWindowButtons, RestoreMacWindowButtons> mac_window_buttons_;
+  std::unique_ptr<MacWindowButtons, DeleteMacWindowButtons> mac_window_buttons_;
 #endif
   void ScheduleThemeBoundsNotification();
   bool theme_notification_pending_ = false;
