@@ -148,6 +148,7 @@ struct RepeatingCallback<R(Args...)> {
   RepeatingCallback() = default;
   template <class F>
   RepeatingCallback(F f) : fn(std::move(f)) {}
+  void Reset() { fn = nullptr; }
   explicit operator bool() const { return static_cast<bool>(fn); }
   R Run(Args... args) const { return fn(std::forward<Args>(args)...); }
 };
