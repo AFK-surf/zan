@@ -672,8 +672,7 @@ async function main() {
   let failures = [];
   const started = Date.now();
   const deadlineAt = started + deadlineMinutes * 60_000;
-  // The lease wait and the quota wait share one budget, inside the run's deadline.
-  const waitUntil = Math.min(started + leaseWaitMinutes * 60_000, deadlineAt);
+  let waitUntil = deadlineAt;
   try {
     for (const n of INPUT_OBJECTS) {
       await gcsUpload(pin, `${runId}/in/${n}`, path.join(out, n));
@@ -682,6 +681,9 @@ async function main() {
     const minutes = runPin.maxRunMinutes + 10;
     urls = { get: signUrls(pin, plan.run, INPUT_OBJECTS, "GET", minutes), put: signUrls(pin, plan.run, OUTPUT_OBJECTS, "PUT", minutes) };
     fs.writeFileSync(path.join(out, "urls.json"), JSON.stringify(urls));
+    // The lease wait and quota wait share a budget starting after input upload and signing.
+    // The run's deadline still includes that preparation.
+    waitUntil = Math.min(Date.now() + leaseWaitMinutes * 60_000, deadlineAt);
     leasePending = acquireLease(pin, runId, {
       ttlMinutes: runPin.maxRunMinutes + 10,
       until: waitUntil,

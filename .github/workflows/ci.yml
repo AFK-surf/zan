@@ -965,12 +965,14 @@ jobs:
           key: zan-pion-macos-arm64-${{ steps.deps.outputs.pion_rev }}
 
       # Merge groups restore only; main runs save.
-      - name: Restore pinned Invar cache (macOS arm64)
-        id: invar-cache
+      - name: Restore pinned Invar and Pion std
+        id: native-deps
         uses: actions/cache/restore@v4
         with:
-          path: ui/deps/invar
-          key: zan-invar-v1-${{ steps.deps.outputs.invar_rev }}
+          path: |
+            ui/deps/invar
+            ui/deps/pion
+          key: zan-native-deps-v1-${{ runner.os }}-${{ runner.arch }}-${{ steps.deps.outputs.invar_rev }}-${{ steps.deps.outputs.pion_rev }}
 
       - name: Checkout pinned Invar
         run: |
@@ -985,12 +987,15 @@ jobs:
           SDK_ID="$(xcrun --show-sdk-version 2>/dev/null || echo unknown)"
           echo "MACOS_TC_ID=${CLANG_ID}-sdk${SDK_ID}" >> "$GITHUB_ENV"
 
-      - name: Save pinned Invar cache (macOS arm64, main only)
-        if: github.ref == 'refs/heads/main' && steps.invar-cache.outputs.cache-hit != 'true'
+      - name: Save pinned Invar and Pion std (main only)
+        id: native-deps-save
+        if: github.ref == 'refs/heads/main' && steps.native-deps.outputs.cache-hit != 'true'
         uses: actions/cache/save@v4
         with:
-          path: ui/deps/invar
-          key: zan-invar-v1-${{ steps.deps.outputs.invar_rev }}
+          path: |
+            ui/deps/invar
+            ui/deps/pion
+          key: ${{ steps.native-deps.outputs.cache-primary-key }}
 
       # Merge groups restore only; main runs save (keeps PR runs from writing per-PR CAS snapshots).
       - name: Restore macOS Pion CAS
@@ -1009,13 +1014,11 @@ jobs:
           PION_QBE: ${{ github.workspace }}/.pion/out/qbe
           PION_RT_LIB: ${{ github.workspace }}/.pion/out/libpionrt.a
           PION_CACHE_DIR: ${{ runner.temp }}/pion-cas
+          ZAN_BUILD_TRACE: ${{ needs.changes.outputs.browser == 'true' && '1' || '0' }}
           ZAN_LEAK_LONG: ${{ needs.changes.outputs.leak_long == 'true' && '1' || '0' }}
         run: |
           chmod +x "$PIONC" "$PION_QBE"
           bash ui/scripts/verify-native-ui.sh --macos-only
-          if [[ "${{ needs.changes.outputs.browser }}" == true ]]; then
-            python3 -B ui/scripts/real_browser/build_trace.py
-          fi
 
       - name: Upload browser candidate
         id: candidate
@@ -1046,14 +1049,14 @@ jobs:
           key: ${{ steps.pion-cas.outputs.cache-primary-key }}
 
       # main keeps the newest 2 CAS snapshots of this toolchain; merge groups only list what main would delete.
-      - name: Prune superseded macOS UI Pion CAS (main keeps 2)
-        if: steps.pion-cas-save.outcome == 'success' || github.event_name == 'merge_group'
+      - name: Prune superseded macOS UI caches (main keeps 2 per prefix)
+        if: steps.native-deps-save.outcome == 'success' || steps.pion-cas-save.outcome == 'success' || github.event_name == 'merge_group'
         continue-on-error: true
         timeout-minutes: 1
         env:
           GH_TOKEN: ${{ github.token }}
           PRUNE_DRY_RUN: ${{ github.event_name == 'merge_group' && '1' || '0' }}
-        run: sh .github/scripts/ci-prune-caches.sh "$(( $(date +%s) + 50 ))" 2 "zan-macos-ui-pion-cas-v2-${MACOS_TC_ID}-"
+        run: sh .github/scripts/ci-prune-caches.sh "$(( $(date +%s) + 50 ))" 2 "zan-macos-ui-pion-cas-v2-${MACOS_TC_ID}-" "zan-native-deps-v1-${RUNNER_OS}-${RUNNER_ARCH}-"
 
       - name: Check 60s duration target
         if: always()
@@ -1188,12 +1191,36 @@ jobs:
         with:
           pion_rev: ${{ steps.deps.outputs.pion_rev }}
 
+      - name: Restore pinned Invar and Pion std
+        id: native-deps
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            ui/deps/invar
+            ui/deps/pion
+          key: zan-native-deps-v1-${{ runner.os }}-${{ runner.arch }}-${{ steps.deps.outputs.invar_rev }}-${{ steps.deps.outputs.pion_rev }}
+
       - name: Checkout pinned Invar
         shell: bash
         run: |
           set -euo pipefail
-          . .github/scripts/ensure-win-unzip.sh
           bash ui/scripts/fetch-deps.sh
+
+      - name: Save pinned Invar and Pion std (main only)
+        id: native-deps-save
+        if: github.ref == 'refs/heads/main' && steps.native-deps.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            ui/deps/invar
+            ui/deps/pion
+          key: ${{ steps.native-deps.outputs.cache-primary-key }}
+
+      - name: Fetch WebView2 and identify the Windows toolchain
+        shell: bash
+        run: |
+          set -euo pipefail
+          . .github/scripts/ensure-win-unzip.sh
           (cd ui/deps/invar && sh packages/host/tools/fetch-webview2.sh)
           # Stable Windows toolchain ABI id (clang + MSVC + Windows SDK) instead of the runner ImageVersion,
           # which rotates weekly and forced cold CAS writes on every image roll.
@@ -1244,12 +1271,16 @@ jobs:
           if errorlevel 1 exit /b 1
           "%PIONC%" test ui/packages/shell_ui
           if errorlevel 1 exit /b 1
+          set "INVENTORY=%RUNNER_TEMP%\zan-inventory-%GITHUB_RUN_ID%-%GITHUB_RUN_ATTEMPT%.tsv"
+          if exist "%INVENTORY%" exit /b 1
+          if "${{ needs.changes.outputs.browser }}"=="true" set "ZAN_RUNTIME_INVENTORY_OUT=%INVENTORY%"
           "%PIONC%" test ui/packages/zan_shell
           if errorlevel 1 exit /b 1
+          set "ZAN_RUNTIME_INVENTORY_OUT="
           "%PIONC%" build --no-main --emit-cdylib ui\out\zan_invar_shell.dll ui/packages/zan_shell
           if errorlevel 1 exit /b 1
           dir ui\out\zan_invar_shell.dll
-          if "${{ needs.changes.outputs.browser }}"=="true" python -B ui/scripts/real_browser/build_trace.py
+          if "${{ needs.changes.outputs.browser }}"=="true" python -B ui/scripts/real_browser/build_trace.py --inventory "%INVENTORY%"
           if errorlevel 1 exit /b 1
           "%CC%" -O2 -Iengine/overlay/chrome/browser/ui/zan ui/scripts/win_embed_smoke.c -lgdi32 -luser32 -lole32 -loleaut32 -luuid -Wl,/STACK:16777216 -o ui\out\win_embed_smoke.exe
           if errorlevel 1 exit /b 1
@@ -1311,15 +1342,15 @@ jobs:
           key: ${{ steps.pion-cas.outputs.cache-primary-key }}
 
       # main keeps the newest 2 CAS snapshots of this toolchain; merge groups only list what main would delete.
-      - name: Prune superseded Windows UI Pion CAS (main keeps 2)
-        if: steps.pion-cas-save.outcome == 'success' || github.event_name == 'merge_group'
+      - name: Prune superseded Windows UI caches (main keeps 2 per prefix)
+        if: steps.native-deps-save.outcome == 'success' || steps.pion-cas-save.outcome == 'success' || github.event_name == 'merge_group'
         continue-on-error: true
         timeout-minutes: 1
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
           PRUNE_DRY_RUN: ${{ github.event_name == 'merge_group' && '1' || '0' }}
-        run: sh .github/scripts/ci-prune-caches.sh "$(( $(date +%s) + 50 ))" 2 "zan-win-ui-pion-cas-v2-${WIN_TC_ID}-"
+        run: sh .github/scripts/ci-prune-caches.sh "$(( $(date +%s) + 50 ))" 2 "zan-win-ui-pion-cas-v2-${WIN_TC_ID}-" "zan-native-deps-v1-${RUNNER_OS}-${RUNNER_ARCH}-"
 
       - name: Check 60s duration target
         if: always()

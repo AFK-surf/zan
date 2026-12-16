@@ -375,7 +375,16 @@ def generate(out, outlined, filled):
 
 
 if __name__ == "__main__":
-    if len(sys.argv) == 4:
+    if len(sys.argv) == 3 and sys.argv[1] == "--module-lists":
+        rows = read_map()
+        for style in ("outlined", "filled"):
+            components = sorted({comp for _, comp, kind in rows if kind == style})
+            for comp in components:
+                if not re.fullmatch(r"[a-zA-Z0-9_-]+", comp):
+                    raise SystemExit(f"Invalid icon component: {comp}")
+            write_lf(Path(sys.argv[2]) / (style + ".list"),
+                     "".join(f"package/{comp}/index.mjs\n" for comp in components))
+    elif len(sys.argv) == 4:
         generate(Path(sys.argv[1]), Path(sys.argv[2]), Path(sys.argv[3]))
     else:
         raise SystemExit(__doc__)

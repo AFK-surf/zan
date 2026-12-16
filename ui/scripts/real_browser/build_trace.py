@@ -1,4 +1,5 @@
 """Build a separate test UI library and verify the runtime tree on this platform."""
+import argparse
 import os
 from pathlib import Path
 import shutil
@@ -8,6 +9,9 @@ import tempfile
 
 from runtime_inventory import TABLE, check_tree, table
 
+parser = argparse.ArgumentParser(description=__doc__)
+parser.add_argument("--inventory", type=Path, help="inventory written by the full zan_shell test run")
+args = parser.parse_args()
 root = Path.cwd()
 package = root / "ui/packages/zan_shell"
 pion = os.environ["PIONC"]
@@ -17,14 +21,16 @@ if not os.environ.get("PION_SRC") and (root / "ui/deps/pion/std/os/pion.toml").i
     os.environ["PION_SRC"] = str(root / "ui/deps/pion")
 reviewed = table(TABLE.read_text(encoding="utf8").splitlines())
 with tempfile.TemporaryDirectory(prefix=".inventory-out-") as inv_dir:
-    inv_out = Path(inv_dir) / "inventory.tsv"
-    env = os.environ.copy()
-    env["ZAN_RUNTIME_INVENTORY_OUT"] = str(inv_out)
-    run = subprocess.run([pion, "test", str(package), "--filter", "runtime native host entry inventory"],
-                         stdout=subprocess.PIPE, stderr=subprocess.STDOUT, encoding="utf8", errors="replace",
-                         env=env)
-    if run.returncode:
-        sys.exit(run.stdout)
+    inv_out = args.inventory
+    if inv_out is None:
+        inv_out = Path(inv_dir) / "inventory.tsv"
+        env = os.environ.copy()
+        env["ZAN_RUNTIME_INVENTORY_OUT"] = str(inv_out)
+        run = subprocess.run([pion, "test", str(package), "--filter", "runtime native host entry inventory"],
+                             stdout=subprocess.PIPE, stderr=subprocess.STDOUT, encoding="utf8", errors="replace",
+                             env=env)
+        if run.returncode:
+            sys.exit(run.stdout)
     if not inv_out.is_file():
         raise RuntimeError(f"Expected runtime inventory output file: {inv_out}")
     inv_text = inv_out.read_text(encoding="utf8")

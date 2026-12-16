@@ -184,14 +184,23 @@ if [ "$STEPS" = offline ]; then
   exit 0
 fi
 
-# 2. Run Pion + Invar headless ui::Tester & lg::assert_apple_ui unit tests.
-(cd "$ROOT" && "$PIONC" test ui/packages/shell_ui)
-(cd "$ROOT" && "$PIONC" test ui/packages/zan_shell)
+# Only this branch writes to the Pion cache once the production library is ready.
+run_pion_tests() {
+  (cd "$ROOT" && "$PIONC" test ui/packages/shell_ui)
+  if [ "${ZAN_BUILD_TRACE:-0}" = 1 ]; then
+    (cd "$ROOT" && ZAN_RUNTIME_INVENTORY_OUT="$SELF_DIR/inventory.tsv" "$PIONC" test ui/packages/zan_shell)
+  else
+    (cd "$ROOT" && "$PIONC" test ui/packages/zan_shell)
+  fi
+  python3 -I "$ROOT/ui/scripts/tests/legacy-045/replay.py"
+  if [ "${ZAN_BUILD_TRACE:-0}" = 1 ]; then
+    (cd "$ROOT" && python3 -B ui/scripts/real_browser/build_trace.py --inventory "$SELF_DIR/inventory.tsv")
+  fi
+}
 
-python3 -I "$ROOT/ui/scripts/tests/legacy-045/replay.py"
-
-# 3. Build macOS cdylib and run the real AppKit ABI/IME/Return/Draft/DragRect/AX smoke test.
-if [ "$(uname -s)" = "Darwin" ]; then
+if [ "$(uname -s)" != Darwin ]; then
+  ZAN_BUILD_TRACE=0 run_pion_tests
+else
   mkdir -p "$ROOT/ui/out"
   DYLIB="$ROOT/ui/out/libzan_invar_shell.dylib"
   TMP_BIN="$(mktemp -t zan_appkit_smoke.XXXXXX)"
@@ -215,7 +224,6 @@ if [ "$(uname -s)" = "Darwin" ]; then
     echo "ERROR: build failed (cdylib exit $CDYLIB_RC, appkit_smoke.m exit $SMOKE_CC_RC, appkit_leak_gate.m exit $LEAK_CC_RC)" >&2
     exit 1
   fi
-  "$TMP_BIN" "$DYLIB"
 
   # 4. Leak gate: a surface attached and detached gives its memory back (appkit_leak_gate.m says how it is judged).
   #    The long form (stretches of 400 rounds against 3 KB a round) runs after the short one when this branch
@@ -241,7 +249,12 @@ if [ "$(uname -s)" = "Darwin" ]; then
   #    The ten are independent short runs, so they run side by side, each into a log of its own, and are judged one
   #    by one once all have ended.
   SELF_DIR="$(mktemp -d -t zan_leak_self_check.XXXXXX)"
-  trap 'rm -rf "$GATE_DIR" "$TMP_BIN" "$LEAK_BIN" "$SELF_DIR"' EXIT
+  # Drain the Pion branch and any outstanding self-checks even on a foreground failure.
+  trap 'wait; rm -rf "$GATE_DIR" "$TMP_BIN" "$LEAK_BIN" "$SELF_DIR"' EXIT
+  run_pion_tests &
+  PION_TEST_PID=$!
+  "$TMP_BIN" "$DYLIB"
+
   SELF_CHECKS=()
   leak_gate_fails() { # <exit code> <what its one FAIL line must hold> <settings...>
     local n="${#SELF_CHECKS[@]}"
@@ -286,6 +299,8 @@ if [ "$(uname -s)" = "Darwin" ]; then
     exit 1
   fi
   echo "LEAK_GATE_SELF_CHECK_OK: 10/10 failed as they must"
+  # A failed test or trace build must fail this gate. No compiler may overlap the measurements.
+  wait "$PION_TEST_PID"
   #    Then the real measurement, each surface in a process of its own, side by side: phys_footprint is the process's
   #    own, so one surface's rounds are not in another's readings. Once all three have ended, each one's JSON line
   #    (and any FAIL line) is printed in turn, and any one that did not exit 0 fails this script with its exit code.
