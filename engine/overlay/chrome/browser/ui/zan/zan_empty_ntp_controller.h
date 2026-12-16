@@ -21,6 +21,8 @@ class NativeViewHost;
 
 namespace zan {
 
+class ZanInvarLoader;
+
 #if BUILDFLAG(IS_WIN)
 class ZanInvarTextureViewWin;
 #endif
@@ -51,6 +53,12 @@ class ZanEmptyNtpController : public views::ViewObserver {
   void BindMultiContentsView(views::View* multi_contents_view);
   void Reset();
 
+#if BUILDFLAG(IS_MAC)
+  static constexpr int32_t kFirstReplyId = 1 << 29;
+  static constexpr int32_t kReplyLimit = 1 << 30;
+  void Reply(int32_t target, uint64_t request, bool ok,
+             const std::string& payload);
+#endif
   bool IsShowing() const;
 #if BUILDFLAG(IS_WIN)
   bool IsShowingLegacyHwnd() const;
@@ -89,6 +97,10 @@ class ZanEmptyNtpController : public views::ViewObserver {
   raw_ptr<views::View> multi_contents_view_ = nullptr;
   raw_ptr<views::NativeViewHost> host_ = nullptr;
   base::ScopedObservation<views::View, views::ViewObserver> host_observation_{this};
+  raw_ptr<ZanInvarLoader> owner_ = nullptr;
+#if BUILDFLAG(IS_MAC)
+  int32_t reply_id_ = -1;
+#endif
   int32_t surface_id_ = -1;
   uintptr_t native_view_ = 0;
   int focus_seq_ = 0;

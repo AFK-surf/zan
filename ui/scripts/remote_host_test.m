@@ -44,7 +44,7 @@ static void graphics(void) {
 static void launch(const char *exe, const char *lib) {
   task = [NSTask new];
   task.executableURL = [NSURL fileURLWithPath:@(exe)];
-  task.arguments = overlay ? @[@(lib), @"overlay"] : @[@(lib)];
+  task.arguments = @[@(lib)];
   task.standardInput = requests = [NSPipe pipe];
   task.standardOutput = answers = [NSPipe pipe];
   assert([task launchAndReturnError:nil]);
@@ -68,17 +68,17 @@ static int enqueue(void *ctx, ZanRemoteLease key, void *bytes, uint32_t flags) {
   return 1;
 }
 
-static NSData *draw_at(const char *why, double ms) {
+static NSData *drawSizeAt(const char *why, unsigned width, unsigned height, double ms) {
   api->invalidate(1);
   assert(wakes);
   assert(api->tick(ms));
   assert(packet);
-  if (base.epoch != lease.epoch)
+  if (base.epoch != lease.epoch || base.generation != lease.generation)
     base = (iv_base){lease.epoch, lease.generation, 0, lease.surface};
   frame.struct_size = sizeof(frame);
   assert(iv_wire_decode(packet.bytes, packet.length, &base, &frame, instances,
                         sizeof(instances) / sizeof(float)) == IV_OK);
-  assert(frame.width == (overlay ? 960 : 240) && frame.height == (overlay ? 720 : 640) && frame.instance_count);
+  assert(frame.width == width && frame.height == height && frame.instance_count);
   if (!base.serial) assert(frame.flags == 3);
   base.serial = frame.serial;
   base.atlas_generation = frame.atlas_generation;
@@ -90,6 +90,8 @@ static NSData *draw_at(const char *why, double ms) {
   uint32_t size = (uint32_t)packet.length;
   NSFileHandle *out = requests.fileHandleForWriting;
   [out writeData:[NSData dataWithBytes:&lease length:sizeof(lease)]];
+  uint32_t dimensions[] = {width, height};
+  [out writeData:[NSData dataWithBytes:dimensions length:sizeof(dimensions)]];
   [out writeData:[NSData dataWithBytes:&size length:sizeof(size)]];
   [out writeData:packet];
   NSData *digest = [answers.fileHandleForReading readDataOfLength:32];
@@ -101,6 +103,14 @@ static NSData *draw_at(const char *why, double ms) {
   api->retire(lease, 0);
   packet = nil;
   return digest;
+}
+
+static NSData *drawSize(const char *why, unsigned width, unsigned height) {
+  return drawSizeAt(why, width, height, NSProcessInfo.processInfo.systemUptime * 1000);
+}
+
+static NSData *draw_at(const char *why, double ms) {
+  return drawSizeAt(why, overlay ? 960 : 240, overlay ? 720 : 640, ms);
 }
 
 static NSData *draw(const char *why) {
@@ -292,6 +302,78 @@ static void test_overlay(const char *exe, const char *lib) {
   api->detach(1);
 }
 
+static id findField(NSArray *children) {
+  for (id child in children) {
+    if ([[child accessibilityRole] isEqual:NSAccessibilityTextFieldRole]) return child;
+    id field = findField([child accessibilityChildren]);
+    if (field) return field;
+  }
+  return nil;
+}
+
+static void blank(NSString *profile, int tab) {
+  NSData *snapshot = [NSJSONSerialization dataWithJSONObject:@{
+    @"windowId":@"N", @"activeTabId":@(tab), @"activeUrl":@"about:blank",
+    @"activeProfileId":profile, @"arcImportCardDismissed":@YES,
+    @"tabs":@[@{@"id":@1, @"title":@"Alpha", @"url":@"https://ntp.test/"}]
+  } options:0 error:nil];
+  api->snapshot(1, snapshot.bytes, (uint32_t)snapshot.length);
+}
+
+static void ntp(const ZanInvarHostVtable *host, NSData *png) {
+  many = 0;
+  assert(api->start(NULL, wake, enqueue, 5, ZAN_REMOTE_NTP));
+  assert(api->attach("ntp", 3, 0, host, NULL) == 1);
+  NSView *box = (__bridge NSView *)api->view(1);
+  box.frame = NSMakeRect(0, 0, 900, 600);
+  assert(api->resize(1, 900, 600, 1));
+  NSView<NSTextInputClient> *v = (id)box.subviews.lastObject;
+  assert(v.acceptsFirstResponder && [v becomeFirstResponder]);
+  (void)v.accessibilityChildren;
+  blank(@"A", 100);
+  drawSize("ntp", 900, 600);
+  assert(findField(v.accessibilityChildren) && frame.clear[3] == 1);
+  const char key[] = "p:A\037ntp.test";
+  api->icon(key, sizeof(key) - 1, "red", 3, png.bytes, (uint32_t)png.length);
+  for (int i = 0; i < 12; ++i) {
+    [[NSRunLoop currentRunLoop] runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.02]];
+    drawSize("ntp-icon", 900, 600);
+    if (images) break;
+  }
+  assert(images);
+  NSRange none = NSMakeRange(NSNotFound, 0);
+  [v setMarkedText:@"中" selectedRange:NSMakeRange(1, 0) replacementRange:none];
+  blank(@"A", 100);
+  assert(v.hasMarkedText);
+  blank(@"B", 100);
+  assert(!v.hasMarkedText);
+  [v unmarkText];
+  drawSize("ntp-profile", 900, 600);
+  [v setMarkedText:@"文" selectedRange:NSMakeRange(1, 0) replacementRange:none];
+  assert(v.hasMarkedText);
+  blank(@"B", 101);
+  assert(!v.hasMarkedText);
+  [v insertText:@"中文" replacementRange:none];
+  ZanRemoteLease before = lease;
+  assert(api->resize(1, 900, 600, 2));
+  drawSize("ntp-retina", 1800, 1200);
+  assert(frame.scale == 2 && lease.generation > before.generation);
+  assert([[[v attributedSubstringForProposedRange:NSMakeRange(0, 2)
+                                       actualRange:NULL] string] isEqual:@"中文"]);
+  api->detach(1);
+  assert(!api->view(1) && !v.accessibilityChildren.count);
+  api->invalidate(1);
+  assert(api->tick(NSProcessInfo.processInfo.systemUptime * 1000) && !packet);
+  assert(api->attach("ntp", 3, 0, host, NULL) == 1);
+  assert(api->resize(1, 720, 540, 1));
+  blank(@"A", 100);
+  api->retire(before, 1);
+  drawSize("ntp-restore", 720, 540);
+  assert(images && lease.generation > before.generation);
+  api->detach(1);
+  puts("REMOTE_NTP_OK AX, Chinese IME, profile, tab, DPI, detach and restore");
+}
+
 int main(int argc, char **argv) {
   @autoreleasepool {
     setbuf(stdout, NULL);
@@ -348,6 +430,11 @@ int main(int argc, char **argv) {
     multiple(&host);
     api->detach(1);
     test_overlay(argv[2],argv[3]);
+    launch(argv[2], argv[3]);
+    ntp(&host, png);
+    [requests.fileHandleForWriting closeFile];
+    [task waitUntilExit];
+    assert(task.terminationStatus == 0);
     graphics();
   }
 }

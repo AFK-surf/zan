@@ -64,6 +64,7 @@
 #include "chrome/browser/ui/zan/zan_invar_loader.h"
 #include "chrome/browser/ui/zan/zan_little_zan_policy.h"
 #if BUILDFLAG(IS_MAC)
+#include "chrome/browser/ui/zan/zan_empty_ntp_controller.h"
 #include "chrome/browser/ui/zan/zan_remote_gpu_mac.h"
 #endif
 #include "chrome/browser/ui/zan/zan_omnibox_policy.h"
@@ -5927,6 +5928,13 @@ void ZanInvarSidebar::Reply(int32_t target_surface_id,
   std::optional<std::string> encoded = base::WriteJson(value);
   const std::string payload = encoded ? *encoded : std::string("null");
 #if BUILDFLAG(IS_MAC)
+  if (target_surface_id >= ZanEmptyNtpController::kFirstReplyId &&
+      target_surface_id < ZanEmptyNtpController::kReplyLimit) {
+    if (shell_view_ && shell_view_->empty_ntp()) {
+      shell_view_->empty_ntp()->Reply(target_surface_id, req_id, ok, payload);
+    }
+    return;
+  }
   if (OverlayAddress::IsOverlay(target_surface_id)) {
     if (auto* overlay = shell_view_ ? shell_view_->overlay() : nullptr)
       overlay->ReplyToOverlay(target_surface_id, req_id, ok, payload);

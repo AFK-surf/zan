@@ -41,7 +41,8 @@ uint32_t EnabledKinds() {
     return 0;
   // Add a kind here only when its Views host has migrated.
   constexpr uint32_t kMigrated =
-      ZAN_REMOTE_SIDEBAR | ZAN_REMOTE_OVERLAY | ZAN_REMOTE_LITTLE_ZAN;
+      ZAN_REMOTE_SIDEBAR | ZAN_REMOTE_OVERLAY | ZAN_REMOTE_LITTLE_ZAN |
+      ZAN_REMOTE_NTP;
   return gpu::ZanAllSurfacesEnabled() ? kMigrated : ZAN_REMOTE_SIDEBAR;
 }
 
