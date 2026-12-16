@@ -160,6 +160,7 @@ source_set("zan_inset_corners") {
 source_set("zan") {
   public = [
     "zan_shell_view.h",
+    "zan_top_toolbar.h",
   ]
   sources = [
     "zan_address_anchor_policy.h",
@@ -245,6 +246,8 @@ source_set("zan") {
     "zan_updater_bridge.h",
     "zan_updater_policy.h",
     "zan_webview_drag_policy.h",
+    "zan_top_toolbar.cc",
+    "zan_top_toolbar_policy.h",
     "zan_window_bridge.cc",
     "zan_window_bridge.h",
     "zan_window_group.cc",
@@ -296,6 +299,7 @@ source_set("zan") {
     "//chrome/browser/ui:unload_controller",
     "//chrome/browser/ui/browser_window",
     "//chrome/browser/ui/browser_window:create_browser_window",
+    "//chrome/browser/ui/color:color_headers",
     "//chrome/browser/ui/extensions",
     "//chrome/browser/ui/navigator",
     "//chrome/browser/ui/select_file_policy",

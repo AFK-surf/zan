@@ -53,6 +53,17 @@ constexpr int SidebarMinExpandedWidthDip(int uncollapsed_min_dip,
   return std::min(uncollapsed_min_dip, layout_width_dip);
 }
 
+// The wide sidebar has its own top row beside the toolbar. Only the narrow
+// rail needs to move below caption buttons on its edge. The layout supplies
+// zero leading clearance for Windows, the right rail and a separate strip.
+constexpr int SidebarCaptionHeight(SidebarMode mode,
+                                   int toolbar_height,
+                                   int leading_caption_width) {
+  return mode == SidebarMode::kIconRail && leading_caption_width > 0
+             ? std::max(0, toolbar_height)
+             : 0;
+}
+
 // Only the Arc sidebar is resized at its edge: the rail has one width.
 constexpr bool SidebarResizable(SidebarMode mode) {
   return mode == SidebarMode::kArc;

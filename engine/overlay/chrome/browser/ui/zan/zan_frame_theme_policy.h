@@ -34,6 +34,7 @@ inline constexpr int kCustomGrainPixels = 512;
 inline constexpr double kCustomGrainTileDip = 256.0;
 inline constexpr uint32_t kCustomGrainSeed = 0x2F6B3A1Du;
 inline constexpr double kCustomGrainMaxAlpha = 0.5;
+inline constexpr uint8_t kCustomGrainPeakAlpha = 44;
 
 struct FrameThemeSpec {
   uint32_t solid_argb = 0xFFECEAE4u;
@@ -231,7 +232,7 @@ inline std::vector<uint32_t> GenerateCustomGrainTileArgb() {
     state = detail::Xorshift32(state);
     const uint32_t r = state & 0xFFu, a = (state >> 8) & 0xFFu;
     if (r < 110u) {
-      const uint8_t alpha = static_cast<uint8_t>(16u + (a * 28u) / 255u);
+      const uint8_t alpha = static_cast<uint8_t>(16u + (a * (kCustomGrainPeakAlpha - 16u)) / 255u);
       const uint8_t rgb = r < 40u ? alpha : 0u;
       pixels[i] = PackArgb(alpha, rgb, rgb, rgb);
     }
