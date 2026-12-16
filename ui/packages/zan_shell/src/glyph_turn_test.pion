@@ -1,0 +1,291 @@
+// The foot's Create New `+` turns to an `x` while its menu is out and back as it closes (shell_turns_open, Arc's), from
+// where it is when told again mid-way; Reload's glyph turns once on a press and the Stop it turns into waits for it to
+// land (ShellSpin). Both rest at 0 Hz, upright exactly; reduced motion: no turn.
+
+import "lg"
+import "ui"
+import "view"
+
+let GT_EIGHTH : Double = 0.7853981633974483
+let GT_WHOLE : Double = 6.283185307179586
+
+/// The turn of the glyph drawn in the button `label` (its own node's), None when none is drawn there.
+fn gt_turn(t : ui::Tester, label : String) -> Option[Double] {
+  let (bx, by, bw, bh) = t.get(view::Role::Button, label=label).rect
+  for d in t.drawn() {
+    if d.shapes.length() > 0 && d.x >= bx - 0.5 && d.y >= by - 0.5 && d.x + d.w <= bx + bw + 0.5 && d.y + d.h <= by + bh + 0.5 {
+      return Some(d.turn)
+    }
+  }
+  None
+}
+
+/// The glyph's turn each 60 Hz frame for `ms`.
+fn gt_frames(t : ui::Tester, label : () -> String, ms : Double) -> Array[Double] {
+  let out : Array[Double] = []
+  let mut at = 0.0
+  while at < ms {
+    t.frame(ms=1000.0 / 60.0)
+    at += 1000.0 / 60.0
+    match gt_turn(t, label()) {
+      Some(r) => out.push(r)
+      None => debug_assert(false, "\{label()}: its glyph is drawn on every frame (none at \{at}ms)")
+    }
+  }
+  out
+}
+
+/// Alpha (1) and Beta (2), `active` shown, each loading as said.
+fn gt_snapshot(loading : Bool, active~ : Int = 1, beta_loading~ : Bool = false) -> SidebarSnapshot {
+  parse_snapshot_json(
+    "{\"activeProfileId\":\"Default\",\"activeSpaceId\":\"s0\",\"activeTabId\":\{active},\"spaces\":[{\"id\":\"s0\",\"name\":\"S0\",\"profileId\":\"Default\"}],\"tabs\":[{\"id\":1,\"title\":\"Alpha\",\"url\":\"https://alpha.test/\",\"spaceId\":\"s0\",\"loading\":\{loading}},{\"id\":2,\"title\":\"Beta\",\"url\":\"https://beta.test/\",\"spaceId\":\"s0\",\"loading\":\{beta_loading}}]}",
+  )
+}
+
+/// How far each frame turned it on from the one before (clockwise, unwound: in [0, 2pi)).
+fn gt_steps(prev : Double, turns : Array[Double]) -> Array[Double] {
+  let out : Array[Double] = []
+  let mut p = prev
+  for r in turns {
+    let mut d = r - p
+    while d < 0.0 { d += GT_WHOLE }
+    out.push(d)
+    p = r
+  }
+  out
+}
+
+test "Create New's + turns to an x as its menu comes out, back as it goes, from where it is, and rests at 0 Hz" {
+  with_zan_test_globals(fn() {
+    for dark in [false, true] {
+      let label = if dark { "dark" } else { "light" }
+      let store = SidebarStore::new(5601, fn(_, _) { () }, fn(_, _, _, _) { () })
+      zan_theme_override.set(if dark { "dark" } else { "light" })
+      let t = ui::Tester::tree(fn(root : view::View) -> Unit { build_sidebar_view(root, store) }, w=240.0, h=720.0, platform=3, keys=3, theme=lg::ui_theme)
+      store.apply_snapshot(fm_snapshot())
+      t.run_for(300.0)
+      let cn = fn() { "Create New" }
+      debug_assert(gt_turn(t, "Create New") == Some(0.0), "\{label}: upright at rest")
+      // Out: on its way from the first frame, there within ~100ms, a whisker past at most, landed exactly.
+      t.click(view::Role::Button, label="Create New")
+      let way_in = gt_frames(t, cn, 400.0)
+      debug_assert(store.context_menu_kind.get() == "create", "\{label}: the menu opens")
+      debug_assert(way_in[0] > 0.0 && way_in[0] < GT_EIGHTH * 0.5, "\{label}: its first frame is on its way (\{way_in[0]})")
+      debug_assert(way_in[5] >= GT_EIGHTH * 0.98, "\{label}: there within six frames (\{way_in[5]})")
+      let mut prev = 0.0
+      for r in way_in {
+        debug_assert(r <= GT_EIGHTH * 1.12, "\{label}: never more than a whisker past an eighth (\{r})")
+        debug_assert((r - prev).abs() <= GT_EIGHTH * 0.4, "\{label}: no frame jumps (\{prev} -> \{r})")
+        prev = r
+      }
+      debug_assert(way_in[way_in.length() - 1] == GT_EIGHTH, "\{label}: lands on an x exactly (\{prev})")
+      mm_idle(t, label + " + turned")
+      debug_assert(t.contrast_faults().length() == 0, "\{label} contrast: " + t.contrast_faults().join("; "))
+      debug_assert(t.fanout_faults().length() == 0, "\{label} fanout: " + t.fanout_faults().join("; "))
+
+      // Back: as a person closes the menu, the same spring back to upright.
+      t.key(ui::key_escape)
+      let way_back = gt_frames(t, cn, 400.0)
+      debug_assert(way_back[0] < GT_EIGHTH && way_back[0] > 0.0, "\{label}: turns back from its first frame (\{way_back[0]})")
+      for r in way_back { debug_assert(r >= 0.0 - GT_EIGHTH * 0.12, "\{label}: never more than a whisker past upright (\{r})") }
+      debug_assert(way_back[way_back.length() - 1] == 0.0, "\{label}: upright exactly again")
+      mm_idle(t, label + " + upright")
+
+      // Closed 1-5 frames into its way out (menu and glyph caught mid-way): both turn back from where they are, no jump,
+      // sizes steady.
+      for k in 1..<6 {
+        t.click(view::Role::Button, label="Create New")
+        let first = gt_frames(t, cn, k.to_double() * 1000.0 / 60.0 - 1.0)
+        t.click(view::Role::Button, label="Create New")
+        debug_assert(store.context_menu_kind.get() == "", "\{label}: a second press closes it (\{k})")
+        let rest = gt_frames(t, cn, 400.0)
+        let mid = first[first.length() - 1]
+        debug_assert(mid > 0.0 && mid < GT_EIGHTH * 1.12, "\{label}: caught on its way (\{k}: \{mid})")
+        debug_assert((rest[0] - mid).abs() <= GT_EIGHTH * 0.4, "\{label}: turned back from where it was (\{k}: \{mid} -> \{rest[0]})")
+        debug_assert(rest[rest.length() - 1] == 0.0, "\{label}: upright exactly after the interrupted turn (\{k})")
+        debug_assert(mm_drawn(t, dark) is None, "\{label}: the menu gone after its interrupted way (\{k})")
+        mm_idle(t, label + " + interrupted \{k}")
+      }
+
+      // Motion reduced as it turns: an x at once, nothing played again as motion comes back; its close turns as ever.
+      t.click(view::Role::Button, label="Create New")
+      let caught = gt_frames(t, cn, 30.0)
+      debug_assert(caught[caught.length() - 1] < GT_EIGHTH, "\{label}: caught on its way out")
+      t.set_reduce_motion(true)
+      t.frame(ms=1000.0 / 60.0)
+      debug_assert(gt_turn(t, "Create New") == Some(GT_EIGHTH), "\{label}: lands on an x as motion is reduced")
+      t.set_reduce_motion(false)
+      for r in gt_frames(t, cn, 300.0) { debug_assert(r == GT_EIGHTH, "\{label}: nothing played again (\{r})") }
+      mm_idle(t, label + " + reduced mid-way")
+      t.key(ui::key_escape)
+      let undone = gt_frames(t, cn, 400.0)
+      debug_assert(undone[0] > 0.0 && undone[0] < GT_EIGHTH && undone[undone.length() - 1] == 0.0, "\{label}: turns back as ever")
+      mm_idle(t, label + " + back after reduced")
+
+      // Reduced motion: an x the frame the menu opens, upright the frame it closes.
+      t.set_reduce_motion(true)
+      t.click(view::Role::Button, label="Create New")
+      t.frame(ms=1000.0 / 60.0)
+      debug_assert(gt_turn(t, "Create New") == Some(GT_EIGHTH), "\{label}: reduced motion turns it at once")
+      t.key(ui::key_escape)
+      t.frame(ms=1000.0 / 60.0)
+      debug_assert(gt_turn(t, "Create New") == Some(0.0), "\{label}: reduced motion turns it back at once")
+      t.set_reduce_motion(false)
+      t.run_for(300.0)
+      // (the app menu's `...` stays as it is)
+      t.click(view::Role::Button, label="Zan Menu")
+      t.run_for(300.0)
+      debug_assert(gt_turn(t, "Zan Menu") == Some(0.0) && gt_turn(t, "Create New") == Some(0.0), "\{label}: only Create New turns")
+      t.dispose()
+    }
+  })
+}
+
+test "Reload's glyph turns once on a press, Stop waits for it to land, a press mid-way reloads again, rests at 0 Hz" {
+  with_zan_test_globals(fn() {
+    let calls : Array[String] = []
+    let store = SidebarStore::new(5602, fn(m : String, p : String) { calls.push(m + ":" + p) }, fn(_, _, _, _) { () })
+    zan_theme_override.set("light")
+    let t = ui::Tester::tree(fn(root : view::View) -> Unit { build_sidebar_view(root, store) }, w=240.0, h=720.0, platform=3, keys=3, theme=lg::ui_theme)
+    store.apply_snapshot(gt_snapshot(false))
+    t.run_for(300.0)
+    debug_assert(gt_turn(t, "Reload") == Some(0.0), "upright at rest")
+    let shown = fn() { if t.query(view::Role::Button, label="Reload") is Some(_) { "Reload" } else { "Stop Loading" } }
+    // A press on a page that does not start loading: one turn, upright again, nothing asked for after.
+    t.click(view::Role::Button, label="Reload")
+    let once = gt_frames(t, fn() { "Reload" }, 700.0)
+    debug_assert(once[0] > 0.0 && once[once.length() - 1] == 0.0, "one whole turn, upright again (\{once[0]} .. \{once[once.length() - 1]})")
+    mm_idle(t, "reload landed")
+    calls.clear()
+    t.click(view::Role::Button, label="Reload")
+    debug_assert(calls.contains("executeCommand:{\"command\":\"reload\"}"), "a press reloads")
+    // The page starts loading at once: Reload keeps its glyph and its name while it turns.
+    store.apply_snapshot(gt_snapshot(true))
+    let turns = gt_frames(t, fn() { "Reload" }, 150.0)
+    debug_assert(turns[0] > 0.0 && turns[0] < GT_WHOLE * 0.1, "on its way from its first frame (\{turns[0]})")
+    let mut prev = 0.0
+    for r in turns {
+      debug_assert(r >= prev && r - prev <= GT_WHOLE * 0.15, "turns on, no frame jumps (\{prev} -> \{r})")
+      prev = r
+    }
+    debug_assert(shown() == "Reload", "still Reload while it turns, though the page loads")
+    // A press mid-way does what it shows: reloads again, on to the next whole turn from where it is (no jump back).
+    calls.clear()
+    t.click(view::Role::Button, label="Reload")
+    debug_assert(calls.contains("executeCommand:{\"command\":\"reload\"}") && !calls.contains("executeCommand:{\"command\":\"stop\"}"),
+      "a press mid-way reloads, never stops (\{calls.join(",")})")
+    let more = gt_frames(t, shown, 1200.0)
+    debug_assert((more[0] - prev).abs() <= GT_WHOLE * 0.15, "goes on from where it was (\{prev} -> \{more[0]})")
+    debug_assert(more[more.length() - 1] == 0.0, "lands upright exactly")
+    debug_assert(shown() == "Stop Loading", "Stop once the turn lands, the page still loading")
+    // Stop turns nothing.
+    calls.clear()
+    t.click(view::Role::Button, label="Stop Loading")
+    debug_assert(calls.contains("executeCommand:{\"command\":\"stop\"}"), "Stop stops")
+    t.frame(ms=1000.0 / 60.0)
+    debug_assert(gt_turn(t, "Stop Loading") == Some(0.0), "Stop does not turn")
+    store.apply_snapshot(gt_snapshot(false))
+    t.run_for(300.0)
+    mm_idle(t, "stopped")
+    // Reduced motion: no turn, Stop at once.
+    t.set_reduce_motion(true)
+    t.click(view::Role::Button, label="Reload")
+    store.apply_snapshot(gt_snapshot(true))
+    t.frame(ms=1000.0 / 60.0)
+    debug_assert(shown() == "Stop Loading" && gt_turn(t, "Stop Loading") == Some(0.0), "reduced motion: no turn, Stop at once")
+    t.set_reduce_motion(false)
+    store.apply_snapshot(gt_snapshot(false))
+    t.run_for(300.0)
+    mm_idle(t, "reduced")
+    debug_assert(t.contrast_faults().length() == 0, "contrast: " + t.contrast_faults().join("; "))
+    t.dispose()
+  })
+}
+
+test "Reload's turn is its tab's own, lands at once as motion is reduced, and presses however fast never spin it faster or longer" {
+  with_zan_test_globals(fn() {
+    let calls : Array[String] = []
+    let store = SidebarStore::new(5603, fn(m : String, p : String) { calls.push(m + ":" + p) }, fn(_, _, _, _) { () })
+    zan_theme_override.set("light")
+    let t = ui::Tester::tree(fn(root : view::View) -> Unit { build_sidebar_view(root, store) }, w=240.0, h=720.0, platform=3, keys=3, theme=lg::ui_theme)
+    store.apply_snapshot(gt_snapshot(false, beta_loading=true))
+    t.run_for(300.0)
+    let shown = fn() { if t.query(view::Role::Button, label="Reload") is Some(_) { "Reload" } else { "Stop Loading" } }
+    let reload = "executeCommand:{\"command\":\"reload\"}"
+    let stop = "executeCommand:{\"command\":\"stop\"}"
+
+    // Alpha's Reload pressed, Beta (loading) shown 100ms on: Stop at once, upright, a press stops it.
+    t.click(view::Role::Button, label="Reload")
+    let a = gt_frames(t, fn() { "Reload" }, 100.0)
+    debug_assert(a[a.length() - 1] > 0.0, "Alpha's glyph on its way")
+    store.apply_snapshot(gt_snapshot(false, active=2, beta_loading=true))
+    t.frame(ms=1000.0 / 60.0)
+    debug_assert(shown() == "Stop Loading", "Beta loading: Stop the frame it is shown")
+    debug_assert(gt_turn(t, "Stop Loading") == Some(0.0), "Beta's Stop upright the frame it is shown")
+    calls.clear()
+    t.click(view::Role::Button, label="Stop Loading")
+    debug_assert(calls.contains(stop) && !calls.contains(reload), "a press on Beta's Stop stops (\{calls.join(",")})")
+    // Back on Alpha: its old turn does not come back.
+    store.apply_snapshot(gt_snapshot(false, active=1))
+    for r in gt_frames(t, fn() { "Reload" }, 400.0) { debug_assert(r == 0.0, "Alpha upright, its old turn gone (\{r})") }
+    mm_idle(t, "back on Alpha")
+    // No tab shown at all mid-turn: upright at once.
+    t.click(view::Role::Button, label="Reload")
+    let _ = gt_frames(t, fn() { "Reload" }, 100.0)
+    store.apply_snapshot(gt_snapshot(false, active=-1))
+    t.frame(ms=1000.0 / 60.0)
+    debug_assert(gt_turn(t, "Reload") == Some(0.0), "no tab shown: upright at once")
+    store.apply_snapshot(gt_snapshot(false))
+    t.run_for(300.0)
+    mm_idle(t, "no tab")
+
+    // Motion reduced mid-turn, the page loading: upright and Stop at once; nothing played again as it comes back.
+    t.click(view::Role::Button, label="Reload")
+    store.apply_snapshot(gt_snapshot(true))
+    let b = gt_frames(t, fn() { "Reload" }, 50.0)
+    debug_assert(shown() == "Reload" && b[b.length() - 1] > 0.0, "on its way, Reload held")
+    t.set_reduce_motion(true)
+    t.frame(ms=1000.0 / 60.0)
+    debug_assert(shown() == "Stop Loading" && gt_turn(t, "Stop Loading") == Some(0.0), "motion reduced: upright, Stop at once")
+    t.set_reduce_motion(false)
+    for r in gt_frames(t, fn() { "Stop Loading" }, 300.0) { debug_assert(r == 0.0, "nothing played again (\{r})") }
+    store.apply_snapshot(gt_snapshot(false))
+    t.run_for(300.0)
+    mm_idle(t, "reduced mid-turn")
+
+    // 3, 5 and 7 presses 50ms apart: every press reloads; each frame turns it on by at most 0.75 rad (well short of the
+    // half turn a wheel seems to go back at), never back; it lands upright on a whole turn within a turn and a half of
+    // MO_SPIN_MS after the last press.
+    let frame = 1000.0 / 60.0
+    for n in [3, 5, 7] {
+      calls.clear()
+      let all : Array[Double] = []
+      let mut last_press = 0.0
+      for k in 0..<n {
+        last_press = all.length().to_double() * frame
+        t.click(view::Role::Button, label="Reload")
+        for r in gt_frames(t, fn() { "Reload" }, 50.0) { all.push(r) }
+        let _ = k
+      }
+      for r in gt_frames(t, fn() { "Reload" }, 1500.0) { all.push(r) }
+      let mut reloads = 0
+      for c in calls { if c == reload { reloads += 1 } }
+      debug_assert(reloads == n, "\{n} presses: \{n} reloads (\{reloads})")
+      let steps = gt_steps(0.0, all)
+      let mut total = 0.0
+      let mut landed = -1
+      for i in 0..<steps.length() {
+        debug_assert(steps[i] <= 0.75, "\{n} presses: frame \{i} turns \{steps[i]} rad")
+        total += steps[i]
+        if all[i] != 0.0 { landed = i + 1 }
+      }
+      let turns = total / GT_WHOLE
+      debug_assert((turns - turns.round()).abs() < 0.000001 && turns >= 1.0 && turns <= n.to_double(), "\{n} presses: whole turns (\{turns})")
+      debug_assert(all[all.length() - 1] == 0.0, "\{n} presses: lands upright")
+      let ends = landed.to_double() * frame - last_press
+      debug_assert(ends <= 1.5 * shell_ui::MO_SPIN_MS + 2.0 * frame, "\{n} presses: still \{ends}ms after the last")
+      mm_idle(t, "\{n} presses")
+    }
+    t.dispose()
+  })
+}

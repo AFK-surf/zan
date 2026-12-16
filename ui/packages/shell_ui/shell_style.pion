@@ -409,8 +409,10 @@ pub fn shell_frame_icon_btn(
   capture_ref? : signals::Ref[Option[view::View]],
   label_by? : () -> String,
   icon_by? : () -> String,
+  spin? : ShellSpin,
 ) -> view::View {
-  // (a button that changes what it does in place, Reload / Stop: the same hit target, its glyph swapped at once)
+  // (a button that changes what it does in place, Reload / Stop: the same hit target, its glyph swapped at once;
+  // `spin`: its glyph turns once on a press, ShellSpin)
   let label_now : () -> String = match label_by {
     Some(f) => f
     None => fn() { label }
@@ -444,7 +446,7 @@ pub fn shell_frame_icon_btn(
         .ground(view::Live::By(fn() { shell_state_wash(model.dark(), hover_t(), act_t()) }))
         shell_press(face, fn() { btn.pressed() && !disabled() })
         shell_focus_ring(face, fn() { btn.focus_shown() }, SP_6)
-        let _ = shell_icon_by(
+        let glyph = shell_icon_by(
           face,
           icon_now,
           size=IC_MD,
@@ -457,6 +459,10 @@ pub fn shell_frame_icon_btn(
             }
           },
         )
+        match spin {
+          Some(sp) => sp.on(glyph)
+          None => ()
+        }
       })
     },
   )
@@ -971,27 +977,27 @@ pub fn shell_popover_reveal(v : view::View, animate : Bool) -> ShellReveal {
 }
 
 ///| Every menu of the shell (the sidebar's, its foot's, the app menu, the host's popup, the page's right-click menu and
-///| its submenus, Site Controls, Boosts) comes and goes one way: Firefox's panel motion as Zen ships it (in 140-150ms,
-///| out 110-120ms, grown out of the corner that hangs on its anchor, the emphasized curve). It unfolds from 0.92 about
-///| the point it was opened from (`pivot_by`: shares of the card's own box, the button's or the pointer's point of it,
-///| told as the card is placed) over MO_MENU_IN_MS on `shell_ease_menu`, its opacity there first (MO_MENU_FADE_MS),
-///| and folds back to that point over MO_MENU_OUT_MS as it (or what holds it) leaves, faster than it came. It fades as
-///| one (`View::group_alpha`), its ground first: where its words lie in `body` (a node of the card's), they come in
-///| once the ground is whole and go before it thins, so they are never seen over what lies under the card. `key_by`:
-///| which menu a card kept between menus shows (the page menu's warm window); another comes in anew from its own point.
-///| `ready_by`: the card's size is laid out (its point of it known); its way in waits for it, drawn clear till then, so
-///| no frame shows it grown about another point or at another's size. Reduced motion: no scale, the fade kept
-///| (MO_REDUCED_MS at most). Mount it with `shell_menu_show`, or close what holds it within `view::transition` for
+///| its submenus, Site Controls, Boosts) comes and goes one way: Arc's, as its Create New menu is filmed at 60fps (in
+///| ~110-120ms from 0.95, out ~85ms back to 0.95, both on an ease-out cubic, no overshoot, about the corner that hangs on
+///| its button). It unfolds from MO_MENU_SCALE about the point it was opened from (`pivot_by`: shares of the card's own
+///| box, the button's or the pointer's point of it, told as the card is placed) over MO_MENU_IN_MS on `shell_ease_menu`,
+///| its opacity there first (MO_MENU_FADE_MS), and folds back to that point over MO_MENU_OUT_MS on the same curve as it
+///| (or what holds it) leaves, faster than it came. It fades as one (`View::group_alpha`), its ground first: where its
+///| words lie in `body` (a node of the card's), they come in once the ground is whole and go before it thins, so they
+///| are never seen over what lies under the card. `key_by`: which menu a card kept between menus shows (the page menu's
+///| warm window); another comes in anew from its own point. `ready_by`: the card's size is laid out (its point of it
+///| known); its way in waits for it, drawn clear till then, so no frame shows it grown about another point or at
+///| another's size. Reduced motion: no scale, the fade kept (MO_REDUCED_MS at most). Mount it with `shell_menu_show`, or close what holds it within `view::transition` for
 ///| its way out; what goes as an answer or a handoff goes at once.
-pub let MO_MENU_IN_MS : Double = 180.0
-pub let MO_MENU_FADE_MS : Double = 100.0
-pub let MO_MENU_OUT_MS : Double = 120.0
-pub let MO_MENU_SCALE : Double = 0.92
+pub let MO_MENU_IN_MS : Double = 120.0
+pub let MO_MENU_FADE_MS : Double = 70.0
+pub let MO_MENU_OUT_MS : Double = 90.0
+pub let MO_MENU_SCALE : Double = 0.95
 
-///| Firefox's `--motion-easing-emphasized` (cubic-bezier(0.2, 0, 0, 1)): a soft first frame, the bulk early, a long
-///| settle, for a menu's way in.
+///| The ease-out cubic (cubic-bezier(0.33, 1, 0.68, 1)) Arc's menus come and go on: the bulk in the first frames, no
+///| overshoot, for a menu's ways in and out.
 pub fn shell_ease_menu() -> (Double) -> Double {
-  motion::cubic_bezier(0.2, 0.0, 0.0, 1.0)
+  motion::cubic_bezier(0.33, 1.0, 0.68, 1.0)
 }
 
 pub fn shell_menu_reveal(
@@ -1007,8 +1013,8 @@ pub fn shell_menu_reveal(
   card.reacts(fn() { (card.leaving(), key_by(), ready_by()) }, fn(state : (Bool, String, Bool)) -> Unit {
     let (going, key, ready) = state
     if going {
-      way.go(card, 0.0, shell_spec(MO_MENU_OUT_MS))
-      shell_go(fade, card, 0.0, MO_MENU_OUT_MS)
+      way.go(card, 0.0, shell_spec(MO_MENU_OUT_MS, ease=shell_ease_menu()))
+      shell_go(fade, card, 0.0, MO_MENU_OUT_MS, ease=shell_ease_menu())
       return
     }
     // (another menu in the same card: from its own point, anew)
@@ -1019,7 +1025,7 @@ pub fn shell_menu_reveal(
     }
     if !ready { return }
     if ui::reduced_motion() { way.put(1.0) } else { way.go(card, 1.0, shell_spec(MO_MENU_IN_MS, ease=shell_ease_menu())) }
-    shell_go(fade, card, 1.0, MO_MENU_FADE_MS)
+    shell_go(fade, card, 1.0, MO_MENU_FADE_MS, ease=shell_ease_menu())
   })
   card.carries_until(fn() { way.ends_at() }) |> ignore
   let scale = fn() -> Double {
@@ -1086,6 +1092,89 @@ pub fn shell_menu_pivot(px : Double, py : Double, cx : Double, cy : Double, cw :
     if len <= 0.0 { 0.5 } else { ((p - at) / len).max(0.0).min(1.0) }
   }
   (share(px, cx, cw), share(py, cy, ch))
+}
+
+///| How far a menu button's glyph turns while its menu is out (an eighth, clockwise): Arc's Create New `+` reads as `x`.
+pub let MO_TURN_OPEN : Double = 0.7853981633974483
+
+///| The spring a menu button's glyph turns on, as Arc's `+` is filmed at 60fps: there in ~85ms, a whisker past (~4 deg
+///| of 45) and settled by ~200ms, both ways.
+pub fn shell_spring_turn() -> motion::Spec {
+  motion::spring(ratio=0.6, stiffness=1300.0, threshold=0.004)
+}
+
+///| Turns `glyph` MO_TURN_OPEN clockwise about its middle while `open` holds (its menu is out) and back as it closes,
+///| on `shell_spring_turn`, from where it is if told again mid-way; already open when built, turned at once. Reduced
+///| motion: turned at once, and a turn on its way lands at once as motion is reduced (nothing played again as it is
+///| not). Its own node's turn: never the face's scale (`shell_press`) or the menu's.
+pub fn shell_turns_open(glyph : view::View, open : () -> Bool) -> Unit {
+  let way = motion::NodeWay::new(if signals::untracked(open) { 1.0 } else { 0.0 })
+  glyph.reacts(open, fn(on : Bool) -> Unit {
+    let to = if on { 1.0 } else { 0.0 }
+    if ui::reduced_motion() { way.put(to) } else { way.go(glyph, to, shell_spring_turn()) }
+  }, at_start=false)
+  glyph.reacts(ui::reduced_motion, fn(reduced : Bool) -> Unit {
+    if reduced { way.put(if signals::untracked(open) { 1.0 } else { 0.0 }) }
+  }, at_start=false)
+  glyph.turn(view::Live::By(fn() { MO_TURN_OPEN * way.shown(glyph) })) |> ignore
+}
+
+///| How long a pressed Reload's glyph takes for its one turn, and the curve it turns on (under way within a frame or two
+///| of the press, the bulk in the middle, a long settle: cubic-bezier(0.3, 0, 0.2, 1)).
+pub let MO_SPIN_MS : Double = 450.0
+
+pub fn shell_ease_spin() -> (Double) -> Double {
+  motion::cubic_bezier(0.3, 0.0, 0.2, 1.0)
+}
+
+///| A glyph that turns once clockwise as its button is pressed (Reload), still once it lands: the frame asks for nothing
+///| at rest. A press mid-way sets it on to the next whole turn at least half a turn on (at most a turn and a half), over
+///| MO_SPIN_MS a turn: presses as fast as a person makes them never turn it faster than one press does, nor keep it
+///| going more than a turn and a half past the last. `turning` (followed): it is on its way, so a button that changes
+///| what it does in place (Reload / Stop) can keep what it showed till the turn lands; `cancel`: upright and still at
+///| once (what it turned for is no longer shown: another tab). Reduced motion: no turn, and one on its way lands at once.
+pub struct ShellSpin {
+  priv way : motion::NodeWay
+  priv mut glyph : Option[view::View]
+}
+
+pub fn ShellSpin::new() -> ShellSpin {
+  ShellSpin::{ way: motion::NodeWay::new(0.0), glyph: None }
+}
+
+///| Turns `glyph` with it (by what is left of its last whole turn: upright, exactly, at rest).
+pub fn ShellSpin::on(self : ShellSpin, glyph : view::View) -> Unit {
+  self.glyph = Some(glyph)
+  glyph.reacts(ui::reduced_motion, fn(reduced : Bool) -> Unit { if reduced { self.cancel() } }, at_start=false)
+  glyph.turn(view::Live::By(fn() {
+    let v = self.way.shown(glyph)
+    6.283185307179586 * (v - v.floor())
+  })) |> ignore
+}
+
+///| On to the next whole turn at least half a turn from where it is.
+pub fn ShellSpin::spin(self : ShellSpin) -> Unit {
+  match self.glyph {
+    Some(g) if g.alive() && !ui::reduced_motion() => {
+      let now = self.way.value_at(g.cause_at())
+      let to = (now + 0.5).floor() + 1.0
+      self.way.go(g, to, shell_spec(MO_SPIN_MS * (to - now), ease=shell_ease_spin()))
+    }
+    _ => ()
+  }
+}
+
+///| Upright and still at once.
+pub fn ShellSpin::cancel(self : ShellSpin) -> Unit {
+  self.way.put(0.0)
+}
+
+///| Whether its glyph is on its way round (followed: told as a turn is said and as it lands).
+pub fn ShellSpin::turning(self : ShellSpin) -> Bool {
+  match self.glyph {
+    Some(g) => self.way.goes(g)
+    None => false
+  }
 }
 
 ///| Keyboard focus ring on a button's visible face (the rounded rect a person sees, not its larger hit box):

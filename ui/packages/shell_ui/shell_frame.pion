@@ -5184,15 +5184,29 @@ pub fn build_embedded_sidebar(
           fn() { emit(ShellIntent::GoForward) },
           disabled=fn() { !model.can_forward() },
         ).shrink(1.0)
+        // (a press on Reload turns its glyph once; the Stop it turns into as the page starts loading waits for the turn
+        // to land, and till then a press does what it shows: Reload, and another turn. Another tab shown, or none, the
+        // turn is that tab's no more: upright, and what this one is doing shown at once)
+        let reload_spin = ShellSpin::new()
+        let stops = fn() { model.loading() && !reload_spin.turning() }
+        top.reacts(model.active_tab_id, fn(_ : String) -> Unit { reload_spin.cancel() }, at_start=false)
         let _ = shell_frame_icon_btn(
           top,
           model,
           "Reload",
           ICON_RELOAD,
-          fn() { emit(if signals::untracked(model.loading) { ShellIntent::StopLoading } else { ShellIntent::Reload }) },
-          label_by=fn() { if model.loading() { "Stop Loading" } else { "Reload" } },
-          icon_by=fn() { if model.loading() { ICON_CLOSE } else { ICON_RELOAD } },
+          fn() {
+            if signals::untracked(stops) {
+              emit(ShellIntent::StopLoading)
+            } else {
+              reload_spin.spin()
+              emit(ShellIntent::Reload)
+            }
+          },
+          label_by=fn() { if stops() { "Stop Loading" } else { "Reload" } },
+          icon_by=fn() { if stops() { ICON_CLOSE } else { ICON_RELOAD } },
           disabled=fn() { model.active_tab_id() == "" },
+          spin=reload_spin,
         ).shrink(1.0)
         match top_trailing_slot {
           Some(build_trailing) => build_trailing(top)
