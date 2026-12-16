@@ -522,7 +522,8 @@ class RemoteHost final : public gpu::mojom::ZanFrameClient,
       gpu::SharedImageInfo info(viz::SinglePlaneFormat::kBGRA_8888,
           gfx::ScaleToCeiledSize(s.target.size(), s.scale), gfx::ColorSpace::CreateSRGB(),
           kTopLeft_GrSurfaceOrigin, kPremul_SkAlphaType,
-          gpu::SHARED_IMAGE_USAGE_DISPLAY_READ | gpu::SHARED_IMAGE_USAGE_WEBGPU_WRITE,
+          gpu::SHARED_IMAGE_USAGE_DISPLAY_READ | gpu::SHARED_IMAGE_USAGE_WEBGPU_WRITE |
+              gpu::SHARED_IMAGE_USAGE_SCANOUT,
           gpu::kZanUISharedImage);
       slot.image = self.images_->CreateSharedImage(info, gpu::kNullSurfaceHandle);
       if (!slot.image)

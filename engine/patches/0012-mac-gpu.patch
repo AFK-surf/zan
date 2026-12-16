@@ -94,7 +94,7 @@ index 859582f36a3f5eb1e9e43fad209ce1ecabe874f7..21044250f3deb5ddd42af062f06a5dac
 
    SharedContextState* shared_context_state() { return context_state_.get(); }
 diff --git a/gpu/command_buffer/service/shared_image/shared_image_manager.cc b/gpu/command_buffer/service/shared_image/shared_image_manager.cc
-index 6402c74b950bd6b727f962bfafaeb58f1f33dac2..738d5dd7c86b3b0baf23ce4cc85658354f76fc0e 100644
+index 6402c74b950bd6b727f962bfafaeb58f1f33dac2..6be0b2c79cf9b8a73ba6cadca2914c7fb4bf94e2 100644
 --- a/gpu/command_buffer/service/shared_image/shared_image_manager.cc
 +++ b/gpu/command_buffer/service/shared_image/shared_image_manager.cc
 @@ -52,6 +52,10 @@
@@ -108,7 +108,7 @@ index 6402c74b950bd6b727f962bfafaeb58f1f33dac2..738d5dd7c86b3b0baf23ce4cc8565835
  namespace gpu {
 
  namespace {
-@@ -733,4 +737,23 @@
+@@ -733,4 +737,24 @@
  #endif
  }
 
@@ -124,7 +124,8 @@ index 6402c74b950bd6b727f962bfafaeb58f1f33dac2..738d5dd7c86b3b0baf23ce4cc8565835
 +      backing->alpha_type() != kPremul_SkAlphaType ||
 +      backing->surface_origin() != kTopLeft_GrSurfaceOrigin ||
 +      backing->usage() != (SHARED_IMAGE_USAGE_DISPLAY_READ |
-+                           SHARED_IMAGE_USAGE_WEBGPU_WRITE)) {
++                           SHARED_IMAGE_USAGE_WEBGPU_WRITE |
++                           SHARED_IMAGE_USAGE_SCANOUT)) {
 +    return nullptr;
 +  }
 +  return std::make_unique<ZanMetalWrite>(this, backing, tracker);
