@@ -7,6 +7,8 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"runtime"
+	"strings"
 	"time"
 )
 
@@ -43,9 +45,11 @@ type PendingAppUpdate struct {
 	DeltaFromVersion string `json:"deltaFromVersion,omitempty"`
 	EngineVersion    string `json:"engineVersion"`
 	TreeSHA256       string `json:"treeSha256"`
-	StagedPath       string `json:"stagedPath"`
-	InstallPath      string `json:"installPath"`
-	Method           string `json:"method"` // "delta", "full", or "installer"
+	StagedPath        string   `json:"stagedPath"`
+	InstallPath       string   `json:"installPath"`
+	RunningBundlePath string   `json:"runningBundlePath,omitempty"`
+	ExtraRunningPaths []string `json:"-"`
+	Method            string   `json:"method"` // "delta", "full", or "installer"
 	InstallerSHA256  string `json:"installerSha256,omitempty"`
 	EnvelopePath     string `json:"envelopePath,omitempty"`
 	DownloadedBytes  int64  `json:"downloadedBytes"`
@@ -130,6 +134,31 @@ func randomBucket() int {
 		return int(time.Now().UnixNano() % 100)
 	}
 	return int(binary.LittleEndian.Uint32(b[:]) % 100)
+}
+
+// SamePath reports whether two filesystem paths refer to the same location after
+// resolving symlinks (falling back to lexical Clean when a path does not yet exist).
+// Empty paths never match.
+func SamePath(a, b string) bool {
+	if a == "" || b == "" {
+		return false
+	}
+	norm := func(p string) string {
+		if resolved, err := filepath.EvalSymlinks(p); err == nil {
+			p = resolved
+		} else {
+			p = filepath.Clean(p)
+		}
+		if len(p) > 1 {
+			p = strings.TrimRight(p, string(filepath.Separator))
+		}
+		return p
+	}
+	na, nb := norm(a), norm(b)
+	if runtime.GOOS == "windows" {
+		return strings.EqualFold(na, nb)
+	}
+	return na == nb
 }
 
 // ReadJSON decodes JSON from filePath.

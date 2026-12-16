@@ -369,10 +369,30 @@ struct ResolvedUpdaterPaths {
   std::string updater_exe;
   std::string bundle_dir;
   std::string install_root;
+  std::string running_bundle_dir;
   std::string version_file;
   std::string relaunch_target;
   bool is_machine_install = false;
 };
+
+inline bool IsMacReadOnlyOrTranslocatedPath(std::string_view path_raw) {
+  const std::string_view path = TrimTrailingSeparators(path_raw);
+  if (path.empty()) {
+    return false;
+  }
+  if (path == "/Volumes" || path.starts_with("/Volumes/")) {
+    return true;
+  }
+  return path.find("/AppTranslocation/") != std::string_view::npos;
+}
+
+inline bool IsUsableMacOriginalBundle(std::string_view candidate_raw) {
+  const std::string_view path = TrimTrailingSeparators(candidate_raw);
+  if (path.size() <= 5 || path.front() != '/' || !path.ends_with(".app")) {
+    return false;
+  }
+  return !IsMacReadOnlyOrTranslocatedPath(path);
+}
 
 inline bool EqualsIgnoreAsciiCase(std::string_view a, std::string_view b) {
   if (a.size() != b.size()) {
@@ -441,7 +461,8 @@ inline bool HasMachineLayoutMarker(std::string_view raw) {
 inline ResolvedUpdaterPaths ResolveUpdaterPaths(
     std::string_view exe_dir_raw,
     bool is_macos,
-    std::string_view confirmed_machine_root_raw = "") {
+    std::string_view confirmed_machine_root_raw = "",
+    std::string_view macos_original_app_bundle_raw = "") {
   ResolvedUpdaterPaths out;
   const std::string_view exe_dir = TrimTrailingSeparators(exe_dir_raw);
   if (exe_dir.empty()) {
@@ -452,11 +473,18 @@ inline ResolvedUpdaterPaths ResolveUpdaterPaths(
     const std::string_view contents_dir = PathParent(exe_dir);
     const std::string_view app_bundle = PathParent(contents_dir);
     if (!app_bundle.empty() && PathBasename(contents_dir) == "Contents") {
-      out.bundle_dir = std::string(app_bundle);
-      out.install_root = std::string(app_bundle);
+      out.running_bundle_dir = std::string(app_bundle);
+      std::string effective_bundle(app_bundle);
+      if (IsMacReadOnlyOrTranslocatedPath(app_bundle) &&
+          IsUsableMacOriginalBundle(macos_original_app_bundle_raw)) {
+        effective_bundle =
+            std::string(TrimTrailingSeparators(macos_original_app_bundle_raw));
+      }
+      out.bundle_dir = effective_bundle;
+      out.install_root = effective_bundle;
       out.version_file = JoinPath(JoinPath(contents_dir, "Resources", '/'),
                                   "zan-version.json", '/');
-      out.relaunch_target = std::string(app_bundle);
+      out.relaunch_target = effective_bundle;
     }
     return out;
   }

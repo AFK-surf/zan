@@ -38,6 +38,7 @@ type Config struct {
 	Bundle                state.BundleVersion
 	BundleDir             string // macOS: .../Zan.app; Windows: INSTDIR\app-<ver>
 	InstallRoot           string // macOS: .../Zan.app; Windows: INSTDIR
+	RunningBundleDir      string // macOS: active running .app (may be AppTranslocation path)
 	BaseURLs              []string
 	PinnedKeys            []keys.PinnedKey
 	AllowInsecureTestHTTP bool // unit tests only (httptest.NewServer)
@@ -723,12 +724,27 @@ func stageLayerB(
 	writeStat func(state.UpdateStatus),
 	now time.Time,
 ) (*CheckResult, error) {
-	// Skip if already staged for this exact version and treeSha256.
+	runningBundlePath := ""
+	if cfg.RunningBundleDir != "" && !state.SamePath(cfg.RunningBundleDir, cfg.InstallRoot) {
+		runningBundlePath = cfg.RunningBundleDir
+	}
+
+	// Skip if already staged for this exact version, treeSha256, and installation root.
 	var existing state.PendingAppUpdate
 	if err := state.ReadJSON(cfg.Paths.PendingFile, &existing); err == nil &&
 		existing.Version == m.Version &&
-		existing.TreeSHA256 == plat.TreeSHA256 {
+		existing.TreeSHA256 == plat.TreeSHA256 &&
+		state.SamePath(existing.InstallPath, cfg.InstallRoot) {
 		if _, err := os.Stat(existing.StagedPath); err == nil {
+			if existing.RunningBundlePath != runningBundlePath {
+				if existing.RunningBundlePath != "" && !state.SamePath(existing.RunningBundlePath, runningBundlePath) {
+					existing.ExtraRunningPaths = append(existing.ExtraRunningPaths, existing.RunningBundlePath)
+				}
+				existing.RunningBundlePath = runningBundlePath
+				if err := state.WriteJSONAtomic(cfg.Paths.PendingFile, existing); err != nil {
+					return nil, err
+				}
+			}
 			st := state.UpdateStatus{
 				State:            "staged_app",
 				AvailableVersion: m.Version,
@@ -933,16 +949,17 @@ func stageLayerB(
 	keepStaged = true
 
 	pending := state.PendingAppUpdate{
-		Version:          m.Version,
-		FromVersion:      cfg.Bundle.Version,
-		EngineVersion:    m.EngineVersion,
-		TreeSHA256:       plat.TreeSHA256,
-		StagedPath:       finalStage,
-		InstallPath:      cfg.InstallRoot,
-		Method:           usedMethod,
-		DownloadedBytes:  downloadedBytes,
-		FullArchiveBytes: plat.Archive.Size,
-		ReadyAt:          now.Format(time.RFC3339),
+		Version:           m.Version,
+		FromVersion:       cfg.Bundle.Version,
+		EngineVersion:     m.EngineVersion,
+		TreeSHA256:        plat.TreeSHA256,
+		StagedPath:        finalStage,
+		InstallPath:       cfg.InstallRoot,
+		RunningBundlePath: runningBundlePath,
+		Method:            usedMethod,
+		DownloadedBytes:   downloadedBytes,
+		FullArchiveBytes:  plat.Archive.Size,
+		ReadyAt:           now.Format(time.RFC3339),
 	}
 	if err := state.WriteJSONAtomic(cfg.Paths.PendingFile, pending); err != nil {
 		return nil, err

@@ -108,6 +108,72 @@ int main() {
           "settled states are left as read however old");
   }
 
+  // macOS App Translocation path resolution policy:
+  // 1. Translocated bundle with a resolved real /Applications/Zan.app uses the
+  //    real install root/relaunch target while keeping running_bundle_dir.
+  const std::string trans_app =
+      "/private/var/folders/4x/abc/T/AppTranslocation/UUID-1/d/Zan.app";
+  const std::string trans_exe = trans_app + "/Contents/MacOS";
+  Check(zan::IsMacReadOnlyOrTranslocatedPath(trans_app),
+        "AppTranslocation path is detected");
+  Check(zan::IsMacReadOnlyOrTranslocatedPath("/Volumes/Zan 0.5.3/Zan.app"),
+        "/Volumes path is detected");
+  Check(!zan::IsMacReadOnlyOrTranslocatedPath("/Applications/Zan.app"),
+        "/Applications/Zan.app is writable location");
+
+  Check(zan::IsUsableMacOriginalBundle("/Applications/Zan.app"),
+        "/Applications/Zan.app is usable original bundle");
+  Check(!zan::IsUsableMacOriginalBundle("/Volumes/Zan 0.5.3/Zan.app"),
+        "/Volumes original bundle is rejected");
+  Check(!zan::IsUsableMacOriginalBundle(trans_app),
+        "nested AppTranslocation original bundle is rejected");
+  Check(!zan::IsUsableMacOriginalBundle("/Applications/Zan"),
+        "non-.app original bundle is rejected");
+  Check(!zan::IsUsableMacOriginalBundle("/.app"),
+        "root .app is rejected");
+
+  {
+    const zan::ResolvedUpdaterPaths p = zan::ResolveUpdaterPaths(
+        trans_exe, /*is_macos=*/true, "", "/Applications/Zan.app");
+    Check(p.install_root == "/Applications/Zan.app",
+          "translocated bundle adopts resolved /Applications/Zan.app");
+    Check(p.bundle_dir == "/Applications/Zan.app",
+          "bundle_dir adopts resolved /Applications/Zan.app");
+    Check(p.relaunch_target == "/Applications/Zan.app",
+          "relaunch_target adopts resolved /Applications/Zan.app");
+    Check(p.running_bundle_dir == trans_app,
+          "running_bundle_dir preserves translocated bundle for process check");
+    Check(p.updater_exe == trans_exe + "/zan-updater",
+          "updater_exe stays inside running bundle");
+    Check(p.version_file == trans_app + "/Contents/Resources/zan-version.json",
+          "version_file stays inside running bundle");
+  }
+
+  // 2. Translocated bundle whose original path is on /Volumes/ (DMG) or empty
+  //    keeps the translocated path so zan-updater reports readonly_install.
+  for (const char* bad_orig :
+       {"", "/Volumes/Zan 0.5.3/Zan.app",
+        "/private/var/folders/4x/abc/T/AppTranslocation/UUID-2/d/Zan.app",
+        "/Applications/NotABundle"}) {
+    const zan::ResolvedUpdaterPaths p = zan::ResolveUpdaterPaths(
+        trans_exe, /*is_macos=*/true, "", bad_orig);
+    Check(p.install_root == trans_app && p.relaunch_target == trans_app,
+          "unusable original bundle falls back to translocated path");
+    Check(p.running_bundle_dir == trans_app,
+          "running_bundle_dir stays translocated path");
+  }
+
+  // 3. Normal non-translocated /Applications/Zan.app ignores any override.
+  {
+    const zan::ResolvedUpdaterPaths p = zan::ResolveUpdaterPaths(
+        "/Applications/Zan.app/Contents/MacOS", /*is_macos=*/true, "",
+        "/Users/test/Other.app");
+    Check(p.install_root == "/Applications/Zan.app" &&
+              p.relaunch_target == "/Applications/Zan.app" &&
+              p.running_bundle_dir == "/Applications/Zan.app",
+          "non-translocated bundle is never redirected");
+  }
+
   std::printf("UPDATER_PROGRESS_POLICY_PASS checks=%d\n", g_checks);
   return 0;
 }
