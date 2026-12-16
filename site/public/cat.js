@@ -377,19 +377,36 @@
     if (!canvas.parentElement.classList.contains("is-live")) delay += 280;
     resumeTimer = setTimeout(resume, delay);
   }
-  window.addEventListener("scroll", function () {
+  function pause() {
     if (!scrolling) {
       scrolling = true;
       if (active) sync();
     }
     // Also handles engines without scrollend and interrupted gestures.
     settle(180);
-  }, { passive: true });
-  document.addEventListener("scrollend", function () {
+  }
+  function end() {
     if (!scrolling) return;
     // Some wheels emit a separate end event for every notch.
     settle(90);
-  });
+  }
+  // On touch screens the visibility observer alone starts and stops the cat.
+  const tour = document.querySelector(".tour");
+  if (tour) {
+    const swipe = matchMedia(tour.dataset.swipe);
+    function bind() {
+      if (swipe.matches) {
+        window.removeEventListener("scroll", pause);
+        document.removeEventListener("scrollend", end);
+        resume();
+      } else {
+        window.addEventListener("scroll", pause, { passive: true });
+        document.addEventListener("scrollend", end);
+      }
+    }
+    swipe.addEventListener("change", bind);
+    bind();
+  }
   document.documentElement.addEventListener("pointerleave", rest);
   window.addEventListener("blur", rest);
   mouse.addEventListener("change", rest);

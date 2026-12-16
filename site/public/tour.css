@@ -378,8 +378,8 @@ html:not(.js-tour) .guide { left: var(--rail); }
 html:not(.js-tour) .guide-name { left: 6%; }
 .river, .map svg { display: block; width: 100%; height: 100%; }
 .river { position: absolute; left: 50%; translate: -50%; min-width: 167.86cqh; }
-.river #city, .river .outline { transition: opacity .23s ease-out; }
-.river #city { opacity: var(--s); }
+.river .city, .river .outline { transition: opacity .23s ease-out; }
+.river .city { opacity: var(--s); }
 .river .outline {
   --outline: #81647c;
   --wash: #fff5dc;
@@ -392,10 +392,11 @@ html:not(.js-tour) .guide-name { left: 6%; }
   top: 5%;
   color: color-mix(in srgb, #fff5c6 var(--on), transparent);
   -webkit-text-stroke: 1.5px color-mix(in srgb, transparent var(--on), var(--stroke));
-  font: italic 700 clamp(48px, min(8vw, 12svh), 150px)/.98 Georgia, serif;
+  --title-size: clamp(48px, min(8vw, 12svh), 150px);
+  font: italic 700 min(var(--title-size), 26cqw, 15cqh)/.98 Georgia, serif;
   letter-spacing: -.07em;
 }
-.zw[data-step=split] .guide-name { font-size: min(6vw, 10svh); }
+.zw[data-step=split] .guide-name { --title-size: min(6vw, 10svh); }
 .zw-page .map {
   container-type: size;
   left: auto;
@@ -420,8 +421,8 @@ html:not(.js-tour) .guide-name { left: 6%; }
 .map .west { left: 15.8333%; top: 77.1429%; }
 .map .east { left: 83.125%; top: 35.5357%; }
 .map b { position: absolute; bottom: 100%; }
-.west b { left: 140%; }
-.east b { right: 0; margin-bottom: .6em; }
+.west b { left: 100%; top: 100%; bottom: auto; }
+.east b { right: 0; margin-bottom: max(.6em, 4cqh); }
 .map strong {
   position: absolute;
   left: 6%;
@@ -472,9 +473,9 @@ html:not(.js-tour) .guide-name { left: 6%; }
   padding: 0 6vw;
   gap: 4vw;
 }
-.guide-nav p { margin: 0 0 1em; font-size: clamp(17px, 1.55vw, 24px); line-height: 1.34; max-width: 56ch; text-wrap: pretty; }
-.js-tour .guide-nav p { margin: 0; }
-.guide-nav b { font-weight: 750; letter-spacing: -.03em; margin-right: .35em; }
+:is(.guide-nav, .slides) p { margin: 0 0 1em; font-size: clamp(17px, 1.55vw, 24px); line-height: 1.34; max-width: 56ch; text-wrap: pretty; }
+.js-tour :is(.guide-nav, .slides) p { margin: 0; }
+.guide-nav b, .slides p b { font-weight: 750; letter-spacing: -.03em; margin-right: .35em; }
 .guide-nav nav:not([hidden]), .stops { display: flex; align-items: center; }
 .guide-nav button {
   cursor: pointer;
@@ -506,13 +507,13 @@ html:not(.js-tour) .guide-name { left: 6%; }
   .zw-page .map { width: 46%; }
   .zw-lights { gap: 4px; padding-left: 3px; }
 
-  .guide-name { font-size: min(15vw, 64px); }
+  .guide-name { --title-size: min(15vw, 64px); }
   .guide-nav { flex-direction: column; justify-content: center; text-align: center; min-height: 172px; padding: 8px 5vw; gap: 8px; }
-  .guide-nav p { font-size: 16px; text-wrap: balance; }
+  :is(.guide-nav, .slides) p { font-size: 16px; text-wrap: balance; }
   .captions { min-height: 80px; display: grid; align-items: center; }
   .pal-act { display: none; }
   .pal-row { gap: 8px; }
-  .zw:is([data-step=split], [data-step=palette]) .guide-name { font-size: min(11vw, 68px); }
+  .zw:is([data-step=split], [data-step=palette]) .guide-name { --title-size: min(11vw, 68px); }
   .zw:is([data-step=spaces], [data-step=sidebar]) .guide-name { visibility: hidden; }
   .zw .map strong { left: 50%; transform: translateX(-50%); padding: .38em .55em; font-size: clamp(13px, 3.5vw, 16px); }
   .zw .cargo { width: 160px; }
@@ -547,7 +548,67 @@ html:not(.js-tour) .guide-name { left: 6%; }
   .pal-row { height: 34px; }
   .guide-nav { min-height: 108px; gap: 0; padding: 4px 3vw; }
   .captions { min-height: 0; }
-  .guide-nav p { font-size: 14px; }
+  :is(.guide-nav, .slides) p { font-size: 14px; }
+}
+
+/* Keep the desktop artwork close to its 940 × 560 viewBox. The
+   short, unpinned stage can scroll with the page. */
+.js-tour .tour-body > .tour-stage { min-height: 440px; }
+.js-tour .tour-body > .tour-stage .viewport {
+  width: auto;
+  aspect-ratio: 1.72;
+  max-width: min(90vw, 1340px);
+}
+
+/* Touch uses ordinary horizontal overflow. Each slide, including its
+   caption, snaps as one unit. The navigation stays outside the scroller. */
+.slides {
+  display: flex;
+  overflow-x: auto;
+  scroll-snap-type: x mandatory;
+  scrollbar-width: none;
+}
+.slides > div {
+  display: flex;
+  flex-direction: column;
+  min-height: clamp(533px, 100svh - 74px, 813px);
+  flex: 0 0 100%;
+  min-width: 0;
+  scroll-snap-align: start;
+  scroll-snap-stop: always;
+}
+.slides .tour-stage { height: clamp(435px, 100svh - 172px, 715px); }
+.js-tour .slides p {
+  text-align: center;
+  padding: 0 5vw;
+  align-self: center;
+  margin-block: auto;
+}
+.slides + .guide-nav { min-height: 74px; justify-content: center; padding: 0 0 20px; }
+.slides + .guide-nav .captions { display: none; }
+.slides .zw-page .guide { border-radius: 13px; }
+.slides .guide::after { content: none; }
+.slides .guide-sheet { border-radius: inherit; }
+.slides .guide-sheet::after { border-left: 1px solid var(--wf); }
+.slides .guide-name { left: 5%; }
+.slides :is([data-step=sidebar], [data-step=spaces]) .guide { left: var(--rail); }
+.slides .zw-page .map { width: 46%; transform: none; }
+.slides .route { stroke-dasharray: none; stroke-dashoffset: 0; }
+.slides :is([data-step=split], [data-step=palette]) .guide { right: calc(46% + var(--gap)); }
+.slides [data-step=palette] .map rect:nth-child(2) { fill: none; }
+@media (max-height: 619px) {
+  .slides .tour-stage { height: max(230px, 100svh - 108px); }
+  .slides > div { min-height: max(290px, 100svh - 48px); }
+  .slides + .guide-nav { min-height: 48px; padding: 0; }
+}
+
+@media (max-height: 359px) {
+  .slides > div { min-height: max(270px, 100svh - 44px); }
+  .slides + .guide-nav { min-height: 44px; }
+  .slides .zw .zw-palette { top: 3%; }
+  .slides .pal-field { height: 32px; }
+  .slides .pal-row { height: 28px; margin-top: 2px; }
+  .slides .zw .map strong { font-size: 13px; }
 }
 
 @media (prefers-color-scheme: dark) {

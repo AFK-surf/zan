@@ -85,22 +85,32 @@
     });
   }
 
+  var loading, effects, disabled = false;
+  function stopMotion() {
+    if (effects) effects.revert();
+    effects = null;
+    if (window.ScrollTrigger && !disabled) {
+      window.ScrollTrigger.disable();
+      disabled = true;
+    }
+  }
   function startMotion() {
     if (!window.Promise || !window.IntersectionObserver) return;
-    if (reduced.matches) {
-      reduced.addEventListener("change", startMotion, { once: true });
-      return;
-    }
+    if (swipe.matches || reduced.matches) return stopMotion();
     // Fetch in parallel. async=false preserves execution order.
-    Promise.all([
+    if (!loading) loading = Promise.all([
       load("/assets/vendor/gsap-3.15.1.min.js"),
       load("/assets/vendor/ScrollTrigger-3.15.1.min.js")
-    ]).then(motion).catch(function () {});
+    ]);
+    loading.then(motion).catch(function () {});
   }
 
   var tour = document.querySelector(".tour");
   if (!tour) return;
+  var swipe = window.matchMedia(tour.dataset.swipe);
   var stage = tour.querySelector(".tour-body");
+  var desktop = stage.querySelector(".tour-stage");
+  var track, observer, current = 0;
   var zw = tour.querySelector("[data-zw]");
   var pointer = zw.querySelector(".zw-pointer");
   var origin = zw.querySelector(".pin");
@@ -131,10 +141,77 @@
     nav.querySelector(".stops").append(button);
     return button;
   });
-  nav.firstElementChild.onclick = function () { select((scene(progress) + 4) % 5); };
-  nav.lastElementChild.onclick = function () { select((scene(progress) + 1) % 5); };
+  nav.firstElementChild.onclick = function () { select((current + labels.length - 1) % labels.length); };
+  nav.lastElementChild.onclick = function () { select((current + 1) % labels.length); };
   nav.hidden = false;
   root.classList.add("js-tour");
+
+  function mark(i) {
+    buttons[current].setAttribute("aria-pressed", "false");
+    buttons[i].setAttribute("aria-pressed", "true");
+    current = i;
+  }
+
+  // Each snap point carries its own picture and caption. Share the SVG
+  // definitions in the first slide, including the city used by both layers.
+  function slides() {
+    track = document.createElement("div");
+    track.className = "slides";
+    track.tabIndex = 0;
+    track.setAttribute("role", "group");
+    track.setAttribute("aria-label", nav.getAttribute("aria-label"));
+    var picture = desktop.cloneNode(true);
+    picture.querySelectorAll("[style]").forEach(function (el) { el.removeAttribute("style"); });
+    picture.querySelector(".cargo").remove();
+    picture.querySelector(".zw-pointer").remove();
+    picture.querySelector(".pal-q").firstChild.nodeValue = "sun";
+    labels.forEach(function (name, i) {
+      var slide = document.createElement("div");
+      var frame = picture.cloneNode(true);
+      if (i) frame.querySelector(".river defs").remove();
+      var win = frame.querySelector(".zw");
+      win.dataset.step = name;
+      win.dataset.space = i >= 2 ? "1" : "0";
+      if (i !== 0 && i !== 2) win.querySelector(".zw-side").remove();
+      if (i < 3) win.querySelector(".map").remove();
+      if (i !== 4) win.querySelector(".zw-palette").remove();
+      captions[i].hidden = false;
+      slide.append(frame, captions[i]);
+      track.append(slide);
+    });
+    desktop.replaceWith(track);
+    align();
+    if (size) size.observe(track);
+  }
+
+  // WebKit can retain a pixel offset across rotation. Restore the snap
+  // point before letting the new geometry choose the active scene.
+  var slideWidth;
+  function align() {
+    var width = track.clientWidth;
+    if (slideWidth === width) return;
+    slideWidth = width;
+    if (observer) observer.disconnect();
+    track.scrollLeft = current * width;
+    if (window.IntersectionObserver) {
+      var items = Array.from(track.children);
+      observer = new IntersectionObserver(function (entries, source) {
+        if (source !== observer || track.clientWidth !== width) return;
+        entries.forEach(function (entry) {
+          if (entry.intersectionRatio >= .5) mark(items.indexOf(entry.target));
+        });
+      }, { root: track, threshold: .5 });
+      items.forEach(function (slide) { observer.observe(slide); });
+    }
+  }
+
+  stage.addEventListener("keydown", function (event) {
+    if (!track || event.altKey || event.ctrlKey || event.metaKey) return;
+    var keys = { ArrowLeft: current - 1, ArrowRight: current + 1, Home: 0, End: labels.length - 1 };
+    if (!Object.hasOwn(keys, event.key)) return;
+    event.preventDefault();
+    select(Math.max(0, Math.min(labels.length - 1, keys[event.key])));
+  });
 
   function range(t, start, end) {
     return Math.max(0, Math.min(1, (t - start) / (end - start)));
@@ -152,6 +229,11 @@
     return t < 2.66 ? Math.min(2, Math.round(t)) : Math.round(t);
   }
   function select(i) {
+    if (track) {
+      track.scrollTo({ left: i * track.clientWidth, behavior: reduced.matches ? "instant" : "smooth" });
+      if (!observer) mark(i);
+      return;
+    }
     var p = (i + .5) / labels.length;
     if (layout.travel) {
       window.scrollTo({ top: layout.start + p * layout.travel, behavior: "smooth" });
@@ -163,6 +245,7 @@
   }
 
   function scroll() {
+    if (swipe.matches) return;
     layout.y = window.scrollY;
     if (layout.travel) show(range(layout.y, layout.start, layout.start + layout.travel));
   }
@@ -170,6 +253,7 @@
   // Classify the reading point against the PREVIOUS layout, before the
   // sticky spacer changes. The tail is relative to the next section.
   function measure() {
+    if (swipe.matches) return;
     var prev = layout;
     // A fragment jump can precede its scroll event. Use the previous
     // reading only if a shorter document has clamped it at the bottom.
@@ -217,15 +301,13 @@
     if (progress === p && !resized) return;
     if (resized) last = {};
     var index = scene(p);
-    var prev = scene(progress);
-    if (index !== prev) {
+    if (index !== current || zw.dataset.step !== labels[index]) {
       zw.dataset.step = labels[index];
       var space = index >= 2 ? "1" : "0";
       if (zw.dataset.space !== space) zw.dataset.space = space;
-      buttons[prev].setAttribute("aria-pressed", "false");
-      buttons[index].setAttribute("aria-pressed", "true");
-      captions[prev].hidden = true;
+      captions[current].hidden = true;
       captions[index].hidden = false;
+      if (index !== current) mark(index);
     }
     progress = p;
     var t = time(p);
@@ -276,14 +358,13 @@
 
   function motion() {
     var gsap = window.gsap;
+    if (effects || !gsap || !window.ScrollTrigger) return;
+    if (swipe.matches || reduced.matches) return stopMotion();
     gsap.registerPlugin(window.ScrollTrigger);
-    var effects;
-    function sync() {
-      if (effects) effects.revert();
-      effects = reduced.matches ? null : gsap.context(animate);
-    }
-    reduced.addEventListener("change", sync);
-    sync();
+    // Registration already enables ScrollTrigger on the first load.
+    if (disabled) window.ScrollTrigger.enable();
+    disabled = false;
+    effects = gsap.context(animate);
 
     function animate() {
       var entrance = gsap.timeline({ scrollTrigger: { trigger: tour, start: "top bottom", end: "top top", scrub: true } });
@@ -316,14 +397,52 @@
     }
   }
 
-  measure();
-  window.addEventListener("scroll", scroll, { passive: true });
-  reduced.addEventListener("change", measure);
-  window.addEventListener("resize", measure);
-  if (window.ResizeObserver) new ResizeObserver(function () {
+  var size = window.ResizeObserver && new ResizeObserver(function () {
+    if (track) return align();
     if (hero.offsetHeight === layout.hero) return;
     measure();
     if (!reduced.matches && window.ScrollTrigger) window.ScrollTrigger.refresh();
-  }).observe(hero);
-  startMotion();
+  });
+  function configure() {
+    if (swipe.matches) {
+      window.removeEventListener("scroll", scroll);
+      window.removeEventListener("resize", measure);
+      if (size) size.disconnect();
+      // Only a desktop → swipe change removes a spacer. Remember the
+      // reading point before that can clamp the document's scroll offset.
+      var y = window.scrollY;
+      root.classList.remove("scrolling");
+      startMotion();
+      slides();
+      if (layout && y >= layout.start - 1) {
+        var top = tour.offsetTop;
+        if (y > layout.start + layout.travel + 1) top += tour.offsetHeight + y - layout.end;
+        if (Math.abs(top - window.scrollY) > .5) window.scrollTo(0, top);
+      }
+      layout = null;
+    } else {
+      if (track) {
+        if (size) size.disconnect();
+        if (observer) observer.disconnect();
+        observer = slideWidth = null;
+        layout = { start: tour.offsetTop, end: tour.offsetTop + tour.offsetHeight, travel: 0 };
+        var box = stage.querySelector(".captions");
+        captions.forEach(function (p, i) { box.append(p); p.hidden = i !== current; });
+        track.replaceWith(desktop);
+        track = null;
+        progress = (current + .5) / labels.length;
+      }
+      measure();
+      window.addEventListener("scroll", scroll, { passive: true });
+      window.addEventListener("resize", measure);
+      if (size) size.observe(hero);
+      startMotion();
+    }
+  }
+  swipe.addEventListener("change", configure);
+  reduced.addEventListener("change", function () {
+    if (!track) measure();
+    startMotion();
+  });
+  configure();
 })();

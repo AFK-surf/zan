@@ -133,7 +133,7 @@
       </div>
     </section>
 
-    <section class="tour" aria-label="Explore Zan">
+    <section class="tour" aria-label="Explore Zan" data-swipe="(max-width: 760px), (pointer: coarse)">
       <div class="tour-body">
         <div class="tour-stage" aria-hidden="true">
           <div class="viewport">
@@ -157,7 +157,6 @@
                           <path d="M-12 13l25 33-27 33 28 34-28 34M12 13l-25 33 27 33-28 34 28 34" stroke-width="var(--weight, 3)"/>
                         </g>
                         <g id="house"><path fill="var(--wash, currentColor)" d="M0 0h128v250H0z"/><path d="M0 0h128v250H0z" fill="var(--wash, url(#windows))"/><path fill="var(--wash, #b13648)" d="M-6 0h140l-28-20H24Z"/></g>
-                      </defs>
                       <g id="city" stroke="var(--outline, none)" stroke-width="1.3">
                         <rect class="sky" width="940" height="560" fill="var(--wash, url(#dusk))"/>
                         <circle class="sun" cx="602" cy="303" r="139" fill="var(--wash, #fff7b6)"/>
@@ -179,6 +178,8 @@
                         </g>
                         <path d="M668 131q13 -5 21 3 5 -14 17 -15m24 -14q10 -5 14 1 4 -9 12 -11" stroke="var(--outline, #381848)" stroke-width="var(--weight, 3)" fill="none"/>
                       </g>
+                      </defs>
+                      <use class="city" href="#city"/>
                       <use class="outline" href="#city"/>
                     </svg>
                     <div class="guide-name">Lisbon</div>
