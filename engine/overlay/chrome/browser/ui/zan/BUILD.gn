@@ -409,6 +409,7 @@ source_set("zan") {
     ]
     deps += [
       "//cc",
+      "//chrome/browser/ui/views/frame:browser_frame_view",
       "//components/remote_cocoa/app_shim",
       "//components/remote_cocoa/common:mojo",
       "//gpu/command_buffer/client",

@@ -32,6 +32,7 @@
 #include "url/gurl.h"
 
 #if BUILDFLAG(IS_MAC)
+#include "chrome/browser/ui/views/frame/browser_frame_view.h"
 #include "chrome/browser/ui/zan/zan_overlay_widget.h"
 #include "chrome/browser/ui/zan/zan_remote_gpu_mac.h"
 #include "ui/compositor/layer.h"
@@ -181,7 +182,7 @@ class ZanInvarTopToolbar final : public views::View {
                ToolbarInsets insets) {
     if (!browser_ || !sidebar_ || !sidebar_->IsAttached() || !GetWidget() ||
         !UseToolbarFrame(vertical, visible, fullscreen)) {
-      Release();
+      Release(/*relayout=*/vertical && !fullscreen);
       return false;
     }
     const bool changed =
@@ -232,11 +233,8 @@ class ZanInvarTopToolbar final : public views::View {
 #elif BUILDFLAG(IS_WIN)
     ZanWinVsyncPump::Get()->RegisterSurface(Key(), GetWidget());
 #endif
-    // The first layout has already measured the Views toolbar. Remeasure
-    // the non-client frame after this pass, outside layout recursion.
+    ScheduleFrameRelayout();
     auto weak = weak_.GetWeakPtr();
-    base::SequencedTaskRunner::GetCurrentDefault()->PostTask(
-        FROM_HERE, base::BindOnce(&ZanInvarTopToolbar::RelayoutFrame, weak));
     state_ = ToolbarSnapshot(sidebar_->InitialToolbarSnapshot());
     Push();
     return weak && mounted();
@@ -284,12 +282,34 @@ class ZanInvarTopToolbar final : public views::View {
  private:
   uint64_t Key() const { return reinterpret_cast<uint64_t>(this); }
 
-  void RelayoutFrame() {
-    if (GetWidget() && GetWidget()->non_client_view())
-      GetWidget()->non_client_view()->InvalidateLayout();
+  // The current layout already measured the previous toolbar. AppKit can
+  // reenter layout, so remeasure only after the mount transition settles.
+  void ScheduleFrameRelayout() {
+    base::SequencedTaskRunner::GetCurrentDefault()->PostTask(
+        FROM_HERE, base::BindOnce(&ZanInvarTopToolbar::RelayoutFrame,
+                                  weak_.GetWeakPtr(), mounted()));
   }
 
-  void Release() {
+  void RelayoutFrame(bool expected_mounted) {
+    auto* widget = GetWidget();
+    if (mounted() != expected_mounted || !widget || !widget->non_client_view())
+      return;
+    widget->non_client_view()->InvalidateLayout();
+#if BUILDFLAG(IS_MAC)
+    if (!browser_ || widget->IsClosed() || widget->IsFullscreen() ||
+        IsMemberBrowser(browser_.get()))
+      return;
+    auto* view = BrowserView::GetBrowserViewForBrowser(browser_.get());
+    if (!view || view->browser_widget() != widget)
+      return;
+    // Chromium uses this hook to make AppKit reposition the caption buttons
+    // when the height reported by GetFrameElementInfo() changes.
+    if (auto* frame = view->browser_widget()->GetFrameView())
+      frame->OnTabStripStateChanged();
+#endif
+  }
+
+  void Release(bool relayout = false) {
     if (!mounted())
       return;
     const int id = std::exchange(surface_, -1);
@@ -298,6 +318,8 @@ class ZanInvarTopToolbar final : public views::View {
     last_.clear();
     if (browser_)
       SetNativeTopToolbar(browser_.get(), false);
+    if (BUILDFLAG(IS_MAC) && relayout)
+      ScheduleFrameRelayout();
 #if BUILDFLAG(IS_WIN)
     ZanWinVsyncPump::Get()->UnregisterSurface(Key());
 #elif BUILDFLAG(IS_MAC)
