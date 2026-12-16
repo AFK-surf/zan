@@ -1,7 +1,7 @@
 // Real Win32 host smoke test for Zan's Pion+Invar native GPU cdylib
 // (`zan_invar_shell.dll`). Mirrors Chromium's `zan_invar_view_win.cc`
 // `LoadLibraryA` + `SetParent` + `SetWindowPos` path AND tests:
-// 1. Strict transparent enforcement (`--expect-clear-fail` with MBUI_NO_DCOMP=1
+// 1. Strict transparent enforcement (`--expect-clear-fail` with INVAR_NO_DCOMP=1
 //    asserts `zan_invar_attach("overlay", 7, 1, ...)` fails with -1).
 // 2. Loads all 8 versioned C ABI symbols, attaches BOTH `sidebar` & `overlay`
 //    child HWNDs, verifies `GetParent`, pure Win32 message loop (NO manual tick!).
@@ -485,6 +485,18 @@ static void wait_card_settled(HWND parent, int r, zan_invar_tick_fn tick, DWORD 
 }
 
 // The r x r top-left corner over each parent color: how much of the parent shows through each pixel (percent).
+// Invar run switch `name` set (NULL: cleared) as INVAR_<name>, and under its old name too: the Invar ui/deps.env pins
+// may predate the rename and read only that one (TODO: drop the old name at the next Invar pin bump).
+static void set_switch(const wchar_t* name, const wchar_t* value) {
+  const wchar_t* prefixes[2] = {L"INVAR_", L"MBUI_"};
+  for (int i = 0; i < 2; i++) {
+    wchar_t key[64];
+    _snwprintf(key, 64, L"%ls%ls", prefixes[i], name);
+    key[63] = 0;
+    SetEnvironmentVariableW(key, value);
+  }
+}
+
 static CornerLook sample_corner(const char* label, HWND parent, int r, zan_invar_tick_fn tick) {
   static COLORREF px[2][64 * 64];
   CornerLook look = {0};
@@ -625,7 +637,7 @@ static int run_sidebar_corners(HMODULE dll, const ZanInvarHostVtable* vt, zan_in
   park_card(g_card, sid, detach);
 
   // DirectComposition unavailable as it is attached: opaque, square inside the hard region; then back.
-  SetEnvironmentVariableW(L"MBUI_NO_DCOMP", L"1");
+  set_switch(L"NO_DCOMP", L"1");
   g_composed_n = 0;
   sid = attach_composited("sidebar", 7, vt, NULL, on_card_composed);
   g_card = sid > 0 ? place_card(parent, (HWND)view(sid)) : NULL;
@@ -637,7 +649,7 @@ static int run_sidebar_corners(HMODULE dll, const ZanInvarHostVtable* vt, zan_in
   pump_until(pred_composed_said, &one, 3000);
   const int fallback_said = g_composed_n == 1 && g_composed_said[0] == 0;
   CornerLook fallback = sample_corner("fallback", parent, r, tick);
-  SetEnvironmentVariableW(L"MBUI_NO_DCOMP", NULL);
+  set_switch(L"NO_DCOMP", NULL);
   int two = 2;
   pump_until(pred_composed_said, &two, 5000);
   const int recovered_said = g_composed_n == 2 && g_composed_said[1] == 1;
@@ -1493,7 +1505,7 @@ int main(int argc, char** argv) {
   vt.on_unhandled_key = on_unhandled_key;
 
   if (expect_clear_fail) {
-    // With MBUI_NO_DCOMP=1 and NO MBUI_ALLOW_OPAQUE_CLEAR, clear_bg=1 MUST fail (-1)
+    // With INVAR_NO_DCOMP=1 and NO INVAR_ALLOW_OPAQUE_CLEAR, clear_bg=1 MUST fail (-1)
     // rather than silently degrading to an opaque HWND swap chain!
     int32_t sid_fail = fn_attach("overlay", 7, 1, &vt, (void*)9);
     // The transparent sidebar falls back to an opaque chain of its own instead.

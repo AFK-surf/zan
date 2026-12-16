@@ -4026,7 +4026,7 @@ int main() {
   assert(loader->clear_visual_calls == 1 && sidebar->flyout_visual_cleared_);
   assert((g_events == std::vector<std::string>{"hide", "clear_visual"}));
 
-  // 12) If clear_visual() returns 0 (e.g. MBUI_NO_DCOMP=1), flyout_visual_cleared_
+  // 12) If clear_visual() returns 0 (e.g. INVAR_NO_DCOMP=1), flyout_visual_cleared_
   //     becomes false and the next reveal falls back to legacy present_now().
   g_events.clear();
   host.drawn = true;
