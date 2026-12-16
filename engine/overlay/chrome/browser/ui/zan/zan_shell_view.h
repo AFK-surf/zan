@@ -102,9 +102,7 @@ class ZanShellView : public views::View, public views::ViewObserver {
   std::optional<int> ResizeSidebarToWidth(int width);
   views::View* PrepareExtensionPopupAnchor(int x, int y, int w, int h);
   views::View* GetExtensionPopupAnchor() const;
-  int reserved_top_caption_height() const {
-    return leading_caption_inset_ > 0 ? top_caption_inset_ : 0;
-  }
+  int reserved_top_caption_height() const;
 
   // Returns true if `point_in_shell_view` (in this view's DIP coordinates)
   // falls inside a drag strip reported by the native GPU sidebar surface.
@@ -143,7 +141,8 @@ class ZanShellView : public views::View, public views::ViewObserver {
   raw_ptr<BrowserWindowInterface> browser_;
   raw_ptr<tabs::VerticalTabStripStateController> state_controller_;
   base::RepeatingCallback<void(int)> set_user_width_;
-  int top_caption_inset_ = 0;
+  // The adjacent toolbar also anchors toasts. It is not sidebar padding.
+  int adjacent_toolbar_height_ = 0;
   int leading_caption_inset_ = 0;
   bool flyout_layout_active_ = false;
   int flyout_top_corner_radius_dip_ = 0;

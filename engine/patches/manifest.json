@@ -22,6 +22,7 @@
     "chrome/browser/ui/startup/infobar_utils.cc",
     "chrome/browser/ui/startup/startup_browser_creator_impl.cc",
     "chrome/browser/ui/views/frame/BUILD.gn",
+    "chrome/browser/ui/views/frame/themed_background.cc",
     "chrome/browser/ui/views/frame/vertical_tab_strip_region_view.h",
     "chrome/browser/ui/views/frame/layout/browser_view_tabbed_layout_impl.h",
     "chrome/browser/ui/views/frame/vertical_tab_strip_region_view.cc",

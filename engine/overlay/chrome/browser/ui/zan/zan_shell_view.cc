@@ -228,7 +228,7 @@ bool ZanShellView::ShowActionToast(const std::string& message,
   std::optional<int> tab_id =
       action_kind.empty() ? std::nullopt : std::optional<int>(action_tab_id);
   return toast_->Show(anchor, message, GetFrameColorForBrowser(browser_),
-                      top_caption_inset_, action_kind, tab_id,
+                      adjacent_toolbar_height_, action_kind, tab_id,
                       std::move(on_action));
 }
 
@@ -451,8 +451,14 @@ void ZanShellView::SyncWinFlyoutTextureHost(ShadowFrameView* shadow) {
 #endif
 
 void ZanShellView::SetToolbarHeightInset(int toolbar_height) {
-  top_caption_inset_ = toolbar_height;
-  SyncInsets();
+  adjacent_toolbar_height_ = toolbar_height;
+  // SetCaptionWidthInset follows in the same layout pass. Publish once, with
+  // both dimensions known, so a toggle never sends stale caption geometry.
+}
+
+int ZanShellView::reserved_top_caption_height() const {
+  return SidebarCaptionHeight(SidebarModeForBrowser(browser_),
+                              adjacent_toolbar_height_, leading_caption_inset_);
 }
 
 std::optional<int> ZanShellView::ResizeSidebarToWidth(int width) {
@@ -718,12 +724,15 @@ void ZanShellView::OnViewIsDeleting(views::View* observed_view) {
 }
 
 void ZanShellView::SyncInsets() {
+  // LayoutZanSidebar already moved a narrow rail below the traffic lights.
+  // A wide sidebar shares their row and needs only horizontal clearance.
+  const int leading = reserved_top_caption_height() ? 0 : leading_caption_inset_;
   if (invar_sidebar_) {
-    invar_sidebar_->SetInsets(top_caption_inset_, leading_caption_inset_);
+    invar_sidebar_->SetInsets(/*top_inset=*/0, leading);
   }
 #if BUILDFLAG(IS_WIN)
   if (invar_texture_view_) {
-    invar_texture_view_->SetInsets(top_caption_inset_, leading_caption_inset_);
+    invar_texture_view_->SetInsets(/*top_inset=*/0, leading);
   }
 #endif
 }
