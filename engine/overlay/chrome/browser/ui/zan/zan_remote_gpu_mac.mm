@@ -50,7 +50,7 @@ uint32_t EnabledKinds() {
   constexpr uint32_t kMigrated =
       ZAN_REMOTE_SIDEBAR | ZAN_REMOTE_OVERLAY | ZAN_REMOTE_LITTLE_ZAN |
       ZAN_REMOTE_NTP | ZAN_REMOTE_PEEK_RAIL | ZAN_REMOTE_TOAST |
-      ZAN_REMOTE_DRAG_CARD;
+      ZAN_REMOTE_DRAG_CARD | ZAN_REMOTE_TOP_TOOLBAR;
   return gpu::ZanAllSurfacesEnabled() ? kMigrated : ZAN_REMOTE_SIDEBAR;
 }
 
@@ -726,6 +726,8 @@ ZanInvarLoader* ZanInvarLoader::ForSurface(std::string_view kind) {
       if (RemoteHost::Get().receipts())
         loader->capabilities_ |=
             ZAN_INVAR_CAP_PEEK_RAIL | ZAN_INVAR_CAP_PEEK_HEADER;
+      if (mask & ZAN_REMOTE_TOP_TOOLBAR)
+        loader->capabilities_ |= ZAN_INVAR_CAP_TOP_TOOLBAR;
       loader->loaded_ = true;
     }
   }

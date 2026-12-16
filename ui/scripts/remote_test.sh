@@ -36,6 +36,7 @@ clang "${flags[@]}" -I"$host/remote" ui/scripts/remote_host_test.m "$host/wire/i
   -framework AppKit -framework Foundation -o "$tmp/host"
 clang "${flags[@]}" ui/scripts/remote_little_zan_test.m -framework AppKit -framework Foundation -o "$tmp/bar"
 "$tmp/bar" "$lib" bar
+"$tmp/bar" "$lib" toolbar
 clang "${flags[@]}" ui/scripts/remote_gpu_test.m -framework Foundation -framework Metal -o "$tmp/gpu"
 rc=0
 "$tmp/gpu" || rc=$?

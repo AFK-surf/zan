@@ -32,7 +32,9 @@
 #include "url/gurl.h"
 
 #if BUILDFLAG(IS_MAC)
+#include "chrome/browser/ui/zan/zan_overlay_widget.h"
 #include "chrome/browser/ui/zan/zan_remote_gpu_mac.h"
+#include "ui/compositor/layer.h"
 #elif BUILDFLAG(IS_WIN)
 #include "chrome/browser/ui/zan/zan_vsync_pump.h"
 #endif
@@ -191,8 +193,6 @@ class ZanInvarTopToolbar final : public views::View {
       return true;
     }
 #if BUILDFLAG(IS_MAC)
-    // Before enabling this kind in RemoteHost, mirror the guest's
-    // capabilities_ there so an older guest still selects Views.
     loader_ = ZanInvarLoader::ForSurface(kKind);
 #else
     loader_ = ZanInvarLoader::Get();
@@ -203,9 +203,16 @@ class ZanInvarTopToolbar final : public views::View {
       return false;
     static constexpr ZanInvarHostVtable kHost = {sizeof(ZanInvarHostVtable), 0,
                                                  &Invoke, &DragRects, nullptr};
-    const int id =
-        loader_->attach_ex()(kKind, sizeof(kKind) - 1,
-                             /*clear_bg=*/1, /*flags=*/0, &kHost, this);
+    const auto attach = [&] {
+      return loader_->attach_ex()(kKind, sizeof(kKind) - 1, /*clear_bg=*/1,
+                                  /*flags=*/0, &kHost, this);
+    };
+    int id = attach();
+#if BUILDFLAG(IS_MAC)
+    const bool remote = loader_ == ZanInvarLoader::RemoteIfLoaded();
+    while (id <= 0 && remote && ZanOverlayWidget::ReclaimHiddenFor(loader_))
+      id = attach();
+#endif
     if (id <= 0)
       return false;
     if (!AttachInvarNativeViewPlatform(host_, loader_->native_view()(id),
@@ -216,7 +223,13 @@ class ZanInvarTopToolbar final : public views::View {
     }
     surface_ = id;
     SetNativeTopToolbar(browser_.get(), true);
-#if BUILDFLAG(IS_WIN)
+#if BUILDFLAG(IS_MAC)
+    if (remote) {
+      if (!host_->layer())
+        host_->SetPaintToLayer();
+      host_->layer()->SetFillsBoundsOpaquely(false);
+    }
+#elif BUILDFLAG(IS_WIN)
     ZanWinVsyncPump::Get()->RegisterSurface(Key(), GetWidget());
 #endif
     // The first layout has already measured the Views toolbar. Remeasure
