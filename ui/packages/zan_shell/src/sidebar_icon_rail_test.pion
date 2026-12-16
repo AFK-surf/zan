@@ -1,14 +1,15 @@
-// The optional Icon Rail sidebar style (Zen's collapsed rail, `zan.sidebar_mode` = "icon_rail"): the Arc sidebar stays
-// the default and unchanged; the rail draws centred icons inside its 60pt, presses reach the host, and its top button
-// returns to the Arc sidebar.
+// Collapsed Icon Rail (`zan.sidebar_mode` = "icon_rail") is currently disabled:
+// the Arc wide sidebar is always drawn, snapshots carrying `"icon_rail"` fall
+// back silently to `"arc"` without overwriting Arc width or firing reentrant RPCs,
+// and Settings hides Sidebar Style / Sidebar Position controls and search terms.
 
 import "lg"
+import "shell_ui"
 import "ui"
 import "view"
 
-/// A window of `n` Today tabs (the first active and playing, the second and third one Split View unless `split` is
-/// false) beside two Essentials, a folder of one tab (closed when `folded`) and two Pinned tabs, the sidebar style
-/// `mode` ("" says none, as an older host does), `extra` more of the snapshot's fields.
+/// A window of `n` Today tabs beside two Essentials, a folder of one tab and
+/// two Pinned tabs, with `mode` (`""` omits `sidebarMode`) and `extra` fields.
 fn rail_snapshot(mode : String, width : Int, n~ : Int = 4, dark~ : Bool = false, split~ : Bool = true, folded~ : Bool = false, active~ : Int = 100, extra~ : String = "") -> String {
   let tabs : Array[String] = [
     "{\"id\":10,\"title\":\"Folder Spec\",\"url\":\"https://spec.example.com\",\"spaceId\":\"sp-work\",\"pinned\":true,\"folderId\":\"fl\"}",
@@ -38,320 +39,56 @@ fn rail_tester(store : SidebarStore, w : Double, h~ : Double = 720.0) -> ui::Tes
   )
 }
 
-test "Icon Rail: Arc stays the default, and an older host's snapshot draws it" {
+test "Icon Rail disabled: all sidebarMode values including icon_rail fall back to the Arc wide sidebar with zero RPCs" {
   with_zan_test_globals(fn() {
-    let store = SidebarStore::new(4301, fn(_, _) { () }, fn(_, _, _, _) { () })
-    for mode in ["", "arc", "Icon_Rail", "compact"] {
+    debug_assert(!COLLAPSED_SIDEBAR_ENABLED, "collapsed sidebar is disabled")
+    let calls : Array[String] = []
+    let store = SidebarStore::new(4301, fn(m, p) { calls.push("\{m}:\{p}") }, fn(_, _, _, _) { () })
+    for mode in ["", "arc", "Icon_Rail", "compact", SIDEBAR_MODE_ICON_RAIL] {
       store.apply_snapshot(parse_snapshot_json(rail_snapshot(mode, 240)))
-      debug_assert(store.sidebar_mode.get() == SIDEBAR_MODE_ARC, "sidebarMode \"\{mode}\" draws the Arc sidebar")
+      debug_assert(store.sidebar_mode.get() == SIDEBAR_MODE_ARC, "sidebarMode \"\{mode}\" resolves to Arc")
     }
+    store.apply_snapshot(parse_snapshot_json(rail_snapshot(SIDEBAR_MODE_ICON_RAIL, 60)))
+    debug_assert(store.sidebar_mode.get() == SIDEBAR_MODE_ARC, "icon_rail resolves to Arc")
+    debug_assert(store.sidebar_width.get() == 240, "narrow 60pt rail width does not overwrite Arc width")
+    debug_assert(calls.length() == 0, "apply_snapshot emits zero RPCs: \{calls.join(" | ")}")
     let t = rail_tester(store, 240.0)
     t.run_for(250.0)
-    debug_assert(t.query(view::Role::Button, label="Toggle Sidebar") is Some(_), "the Arc top row")
-    debug_assert(t.query(view::Role::Button, label="Expand Sidebar") is None, "no rail")
+    debug_assert(t.query(view::Role::Button, label="Toggle Sidebar") is Some(_), "the Arc top row shows")
+    debug_assert(t.query(view::Role::Button, label="Expand Sidebar") is None, "the Icon Rail does not render")
     debug_assert(t.find("Today 3") is Some(_), "Arc rows keep their titles")
     t.dispose()
   })
 }
 
-test "Icon Rail: centred icons inside 60pt, light and dark, no title, no clipped shadow, fan-out within 64" {
-  with_zan_test_globals(fn() {
-    for dark in [false, true] {
-      let store = SidebarStore::new(4302, fn(_, _) { () }, fn(_, _, _, _) { () })
-      store.apply_snapshot(parse_snapshot_json(rail_snapshot(SIDEBAR_MODE_ICON_RAIL, 60, n=70, dark=dark)))
-      debug_assert(store.sidebar_width.get() == 60, "the rail's width is taken from the host")
-      let t = rail_tester(store, 60.0, h=1400.0)
-      t.run_for(250.0)
-      let tag = if dark { "rail-dark" } else { "rail-light" }
-      lg::assert_apple_ui(t, label=tag)
-      t.assert_shadow_clip(sigma=2.5, include_viewport=true, label=tag)
-      debug_assert(t.contrast_faults().length() == 0, "\{tag} contrast faults: \{t.contrast_faults().join(" | ")}")
-      debug_assert(t.fanout_faults().length() == 0, "\{tag} fan-out <= 64: \{t.fanout_faults().join(" | ")}")
-      debug_assert(t.query(view::Role::Button, label="Toggle Sidebar") is None, "the Arc top row is gone")
-      for title in ["Pinned Mail", "Today 0", "Today 5"] {
-        debug_assert(t.find(title) is None, "\{title}: no title is drawn on the rail")
-      }
-      for label in ["Expand Sidebar", "Docs", "Calendar", "Folder Design Docs", "Folder Spec", "Pinned Mail", "Pinned Board", "Today 0", "Today 1", "Today 2", "Today 3", "New Tab", "Space Work"] {
-        let (x, _, w, _) = t.get(view::Role::Button, label=label).rect
-        debug_assert(x >= 0.0 && x + w <= 60.0, "\{label} stays inside the rail (x=\{x}, w=\{w})")
-        let c = x + w / 2.0
-        debug_assert((c - 60.0 / 2.0).abs() < 0.6, "\{label} is centred on the rail (\{c} vs 30)")
-      }
-      for label in ["Docs", "Pinned Mail", "Today 0"] {
-        let (_, _, w, h) = t.get(view::Role::Button, label=label).rect
-        debug_assert(w == 40.0 && h == 36.0, "\{label} is Zen's 40 x 36 collapsed tab (\{w} x \{h})")
-      }
-      // (a Split View's two tabs stacked in one 44 x 80 card centred on the rail, a 2pt rim round them and 4pt between)
-      let split = t.get(view::Role::Group, label="Split View").rect
-      let (x1, y1, _, _) = t.get(view::Role::Button, label="Today 1").rect
-      let (_, y2, _, h2) = t.get(view::Role::Button, label="Today 2").rect
-      debug_assert(split.1 <= y1 && y2 + h2 <= split.1 + split.3, "the Split View card holds both its tabs")
-      debug_assert(split.2 == 44.0 && split.3 == 80.0 && split.0 == 8.0, "Zen's 44 x 80 card centred on the rail: \{split.0},\{split.2}x\{split.3}")
-      debug_assert(x1 == split.0 + 2.0 && y1 == split.1 + 2.0 && y2 == y1 + 40.0, "a 2pt rim, 4pt between the tiles")
-      debug_assert(t.query(view::Role::Group, label="Split View") is Some(_), "one Split View card")
-      t.dispose()
-    }
-  })
-}
-
-test "Icon Rail: a Split View is one card, lit while either tab is shown with the focused pane washed inside it" {
+test "Settings: Sidebar Style and Sidebar Position are hidden and excluded from search" {
   with_zan_test_globals(fn() {
     for dark in [false, true] {
       let calls : Array[String] = []
-      let store = SidebarStore::new(4312, fn(m, p) { calls.push("\{m}:\{p}") }, fn(_, _, _, _) { () })
-      let card_of = fn(t : ui::Tester) -> (Int64, Int, Int) {
-        // (the card's ground, and how many of its tiles carry the focused pane's wash or the selected lift's card)
-        let (cx, cy, _, _) = t.get(view::Role::Group, label="Split View").rect
-        let mut ground = -1L
-        let mut washed = 0
-        let mut stray = 0
-        for d in t.drawn() {
-          if d.x == cx && d.y == cy && d.w == 44.0 && d.h == 80.0 && d.radius == shell_ui::SHELL_RAIL_SPLIT_R {
-            ground = d.ground
-          } else if d.w == 40.0 && d.h == 36.0 && d.x == cx + 2.0 && d.y >= cy && d.y + d.h <= cy + 80.0 && d.ground != 0L {
-            if d.ground == shell_ui::shell_split_slot_active_wash(dark) { washed = washed + 1 } else { stray = stray + 1 }
-          }
-        }
-        (ground, washed, stray)
+      let (t, store) = rows_open(if dark { 4306 } else { 4305 }, "all", calls=calls)
+      if dark {
+        lg::set_dark(Some(true))
+        t.draw()
       }
-      for active in [100, 101, 102] {
-        let tag = "split-\{dark}-\{active}"
-        store.apply_snapshot(parse_snapshot_json(rail_snapshot(SIDEBAR_MODE_ICON_RAIL, 60, dark=dark, active=active)))
-        let t = rail_tester(store, 60.0)
-        t.run_for(400.0)
-        lg::assert_apple_ui(t, label=tag)
-        t.assert_shadow_clip(sigma=2.5, include_viewport=true, label=tag)
-        debug_assert(t.contrast_faults().length() == 0, "\{tag} contrast faults: \{t.contrast_faults().join(" | ")}")
-        let (ground, washed, stray) = card_of(t)
-        debug_assert(ground != -1L, "\{tag}: the card is drawn")
-        let lit = active != 100
-        let alpha = ground & 0xFFL
-        let strong = shell_ui::shell_wash_strong(dark) & 0xFFL
-        debug_assert((alpha == strong) == lit, "\{tag}: the card is Zen's selected card only while one of its tabs is shown (alpha \{alpha})")
-        debug_assert(washed == (if lit { 1 } else { 0 }) && stray == 0, "\{tag}: only the focused pane is washed, no tile lifts on its own (\{washed}, \{stray})")
-        debug_assert(t.query(view::Role::Group, label="Split View") is Some(_) && t.find("Today 1") is None, "\{tag}: one card, no titles")
-        t.dispose()
-      }
-      // Each tab keeps its own press and menu.
-      let t = rail_tester(store, 60.0)
-      t.run_for(250.0)
-      for id in [101, 102] {
-        calls.clear()
-        t.click(view::Role::Button, label="Today \{id - 100}")
-        debug_assert(calls.contains("activateTab:{\"id\":\{id}}"), "Today \{id - 100} selects its own tab: \{calls.join(" | ")}")
-      }
+      debug_assert(store.sidebar_mode.get() == SIDEBAR_MODE_ARC, "Arc by default")
+      debug_assert(t.find("Sidebar Style") is None, "Sidebar Style row is hidden")
+      debug_assert(t.query(view::Role::Button, label="Sidebar Style: Expanded") is None, "Expanded button is hidden")
+      debug_assert(t.query(view::Role::Button, label="Sidebar Style: Collapsed") is None, "Collapsed button is hidden")
+      debug_assert(t.find("Sidebar Position") is None, "Sidebar Position row is hidden")
+      debug_assert(t.query(view::Role::Button, label="Sidebar Position: Left") is None, "Left button is hidden")
+      debug_assert(t.query(view::Role::Button, label="Sidebar Position: Right") is None, "Right button is hidden")
+      debug_assert(t.find("Top Address Toolbar") is Some(_), "Top Address Toolbar remains visible")
+      debug_assert(t.find("Expand Sidebar on Hover") is Some(_), "Expand Sidebar on Hover remains visible")
+      let tag = if dark { "settings-no-collapsed-dark" } else { "settings-no-collapsed-light" }
+      lg::assert_apple_ui(t, label=tag)
+      debug_assert(t.contrast_faults().length() == 0, "\{tag} contrast faults: \{t.contrast_faults().join(" | ")}")
       t.dispose()
-    }
-  })
-}
-
-test "Icon Rail: presses reach the host, and the top button returns to the Arc sidebar at its own width" {
-  with_zan_test_globals(fn() {
-    let calls : Array[String] = []
-    let store = SidebarStore::new(4303, fn(m, p) { calls.push("\{m}:\{p}") }, fn(_, _, _, _) { () })
-    store.apply_snapshot(parse_snapshot_json(rail_snapshot(SIDEBAR_MODE_ICON_RAIL, 60)))
-    let t = rail_tester(store, 60.0)
-    t.run_for(250.0)
-    t.click(view::Role::Button, label="Today 3")
-    debug_assert(calls.contains("activateTab:{\"id\":103}"), "a tab's icon selects it: \{calls.join(" | ")}")
-    t.click(view::Role::Button, label="New Tab")
-    debug_assert(calls.contains("openCommandOverlay:{\"intent\":\"newTab\",\"scope\":\"all\"}"), "New Tab opens the address panel: \{calls.join(" | ")}")
-    t.click(view::Role::Button, label="Space Reading")
-    debug_assert(calls.contains("showProfileInWindow:" + json_obj_space_switch("Default", "sp-read")), "a Space's dot switches to it: \{calls.join(" | ")}")
-    calls.clear()
-    t.click(view::Role::Button, label="Expand Sidebar")
-    debug_assert(calls == ["setSidebarMode:{\"mode\":\"arc\"}"], "the top button asks for the Arc sidebar: \{calls.join(" | ")}")
-    // The host answers with the Arc sidebar at the width the person chose for it.
-    store.apply_snapshot(parse_snapshot_json(rail_snapshot(SIDEBAR_MODE_ARC, 333)))
-    t.resize(333.0, 720.0)
-    t.run_for(250.0)
-    debug_assert(store.sidebar_width.get() == 333, "the Arc width comes back")
-    debug_assert(t.query(view::Role::Button, label="Expand Sidebar") is None, "the rail is gone")
-    debug_assert(t.query(view::Role::Button, label="Toggle Sidebar") is Some(_), "the Arc sidebar is back")
-    debug_assert(t.find("Today 3") is Some(_), "with its titles")
-    t.dispose()
-  })
-}
-
-test "Icon Rail: with no Split View the list spans the rail and a selected tile's lift is not cut; floating, the same" {
-  with_zan_test_globals(fn() {
-    for floating in [false, true] {
-      let extra = if floating { ",\"sidebarPresentation\":\"floating\"" } else { "" }
-      let w = if floating { 61 } else { 60 }
-      for active in [100, 11, 10] {
-        let store = SidebarStore::new(4306, fn(_, _) { () }, fn(_, _, _, _) { () })
-        store.apply_snapshot(parse_snapshot_json(rail_snapshot(SIDEBAR_MODE_ICON_RAIL, w, split=false, active=active, extra=extra)))
-        let t = rail_tester(store, w.to_double())
-        t.run_for(250.0)
-        let tag = "rail-no-split-\{floating}-\{active}"
-        t.assert_shadow_clip(sigma=2.5, include_viewport=true, label=tag)
-        debug_assert(t.query(view::Role::Group, label="Split View") is None, "\{tag}: no Split View")
-        for label in ["Expand Sidebar", "Docs", "Pinned Mail", "Today 1", "New Tab"] {
-          let (x, _, bw, _) = t.get(view::Role::Button, label=label).rect
-          debug_assert((x + bw / 2.0 - w.to_double() / 2.0).abs() < 0.6, "\{tag}: \{label} centred (x=\{x})")
-        }
-        t.dispose()
+      if dark {
+        lg::set_dark(None)
       }
     }
-  })
-}
-
-test "Icon Rail: the window moves from the band over the rail, the traffic lights' row on macOS, and nothing is counted twice" {
-  with_zan_test_globals(fn() {
-    for inset in [0, 78] {
-      let rects : Array[(Double, Double, Double, Double)] = []
-      let store = SidebarStore::new(4307, fn(_, _) { () }, fn(x, y, w, h) { rects.push((x, y, w, h)) })
-      store.apply_snapshot(parse_snapshot_json(rail_snapshot(SIDEBAR_MODE_ICON_RAIL, if inset > 0 { 80 } else { 60 }, extra=",\"leadingInset\":\{inset},\"topInset\":0")))
-      let w = if inset > 0 { 80.0 } else { 60.0 }
-      let t = ui::Tester::tree(fn(root : view::View) -> Unit { build_sidebar_view(root, store) }, w=w, h=720.0, theme=lg::ui_theme, platform=if inset > 0 { 0 } else { 3 })
-      t.run_for(250.0)
-      debug_assert(rects.length() > 0, "a drag area is reported")
-      let (dx, dy, dw, dh) = rects[rects.length() - 1]
-      let band = if inset > 0 { shell_ui::SHELL_TOP_ROW_H } else { 12.0 }
-      debug_assert(dx == 0.0 && dy == 0.0 && dw == w && dh == band, "inset \{inset}: the drag band spans the rail's top (\{dx},\{dy},\{dw},\{dh})")
-      let (_, by, _, _) = t.get(view::Role::Button, label="Expand Sidebar").rect
-      debug_assert(by >= dh && by < dh + 8.0, "inset \{inset}: Expand Sidebar sits right under the band, never under it (y=\{by})")
-      t.dispose()
+    for word in ["collapsed", "sidebar style", "sidebar position", "icon rail", "expanded", "left", "position"] {
+      debug_assert(!shell_ui::shell_settings_matches_filter(word, ov_kw_chrome), "\"\{word}\" must not match Sidebar & Toolbar")
     }
-  })
-}
-
-test "Icon Rail: an Essential's menu opens in the host's popup from a press or the keys, and lists the Essential's actions" {
-  with_zan_test_globals(fn() {
-    let calls : Array[(String, String)] = []
-    let store = SidebarStore::new(4308, fn(m, p) { calls.push((m, p)) }, fn(_, _, _, _) { () })
-    store.apply_snapshot(parse_snapshot_json(rail_snapshot(SIDEBAR_MODE_ICON_RAIL, 60, extra=",\"hostCaps\":{\"popupV1\":true}")))
-    let t = rail_tester(store, 60.0)
-    t.run_for(250.0)
-    let (x, y, w, h) = t.get(view::Role::Button, label="Docs").rect
-    t.right_click(x + w / 2.0, y + h / 2.0)
-    t.run_for(100.0)
-    debug_assert(store.context_menu_kind.untracked() == "favorite" && store.context_menu_target_id.untracked() == "f1", "the Essential's menu is asked for")
-    debug_assert(calls.length() > 0 && calls[calls.length() - 1].0 == "popupGeometry", "it goes to the host's popup, not into the rail")
-    debug_assert(t.query(view::Role::Region, label="Sidebar Context Menu") is None || store.popup.opening.v is Some(_), "the rail holds no menu of its own")
-    store.close_context_menu()
-    t.run_for(100.0)
-    // (from the keys: Shift+F10 on the focused tile)
-    calls.clear()
-    for _i in 0..<20 {
-      if t.get(view::Role::Button, label="Calendar").focused { break }
-      t.key(ui::key_tab)
-      t.draw()
-    }
-    debug_assert(t.get(view::Role::Button, label="Calendar").focused, "Tab reaches Calendar")
-    t.key(ui::key_code_f10, mods=ui::mod_shift_key)
-    t.run_for(100.0)
-    debug_assert(store.context_menu_target_id.untracked() == "f2" && calls.length() > 0 && calls[calls.length() - 1].0 == "popupGeometry", "Shift+F10 opens it too")
-    t.dispose()
-    // The popup draws the Essential's own actions, and they reach the host.
-    let pcalls : Array[(String, String)] = []
-    let pstore = SidebarStore::new(4309, fn(m, p) { pcalls.push((m, p)) }, fn(_, _, _, _) { () })
-    let anchor = PopupRect::{x:60, y:130, w:0, h:0}
-    let bounds = PopupRect::{x:60, y:122, w:212, h:300}
-    let raw = popup_open_json("item", "opener", "favorite", "f1", false, anchor, bounds)
-    let packet = raw.slice(0, raw.length() - 1) + ",\"windowId\":\"w-rail\",\"generation\":3,\"workAreaLocalDip\":{\"x\":0,\"y\":0,\"w\":920,\"h\":720}}"
-    pstore.apply_snapshot(parse_snapshot_json(rail_snapshot(SIDEBAR_MODE_ICON_RAIL, 60, extra=",\"overlay\":{\"intent\":\"popup\",\"open\":true,\"seq\":3,\"popup\":" + packet + "}")))
-    let tp = ui::Tester::tree(fn(root) { build_overlay_view(root, pstore) }, w=212.0, h=300.0, theme=lg::ui_theme)
-    tp.run_for(100.0)
-    pcalls.clear()
-    tp.click(view::Role::Button, label="Remove from Essentials")
-    tp.run_for(100.0)
-    let sent : Array[String] = []
-    for c in pcalls { if c.0 != "popupClose" && c.0 != "popupUpdate" { sent.push(c.0 + ":" + c.1) } }
-    debug_assert(sent.join(" | ") == "removeFavorite:{\"id\":\"f1\"}", "Remove from Essentials reaches the host: " + sent.join(" | "))
-    tp.dispose()
-  })
-}
-
-test "Icon Rail: a closed folder keeps the tab shown, an open one all its tabs, and its tile opens and closes it" {
-  with_zan_test_globals(fn() {
-    let calls : Array[String] = []
-    let store = SidebarStore::new(4310, fn(m, p) { calls.push("\{m}:\{p}") }, fn(_, _, _, _) { () })
-    store.apply_snapshot(parse_snapshot_json(rail_snapshot(SIDEBAR_MODE_ICON_RAIL, 60, folded=true)))
-    let t = rail_tester(store, 60.0)
-    t.run_for(250.0)
-    debug_assert(t.query(view::Role::Button, label="Folder Design Docs") is Some(_), "the folder's tile")
-    debug_assert(t.query(view::Role::Button, label="Folder Spec") is None, "closed: its tab not shown")
-    store.apply_snapshot(parse_snapshot_json(rail_snapshot(SIDEBAR_MODE_ICON_RAIL, 60, folded=true, active=10)))
-    t.run_for(250.0)
-    debug_assert(t.query(view::Role::Button, label="Folder Spec") is Some(_), "closed, the tab shown stays")
-    store.apply_snapshot(parse_snapshot_json(rail_snapshot(SIDEBAR_MODE_ICON_RAIL, 60)))
-    t.run_for(250.0)
-    debug_assert(t.query(view::Role::Button, label="Folder Spec") is Some(_), "open: its tabs under it")
-    calls.clear()
-    t.click(view::Role::Button, label="Folder Design Docs")
-    debug_assert(calls.length() > 0 && calls[calls.length() - 1].starts_with("toggleFolderCollapsed:"), "the tile opens and closes it: \{calls.join(" | ")}")
-    t.dispose()
-  })
-}
-
-test "Icon Rail: switching the tab shown, a title, loading and sound wakes no list past 64" {
-  with_zan_test_globals(fn() {
-    let store = SidebarStore::new(4311, fn(_, _) { () }, fn(_, _, _, _) { () })
-    store.apply_snapshot(parse_snapshot_json(rail_snapshot(SIDEBAR_MODE_ICON_RAIL, 60, n=70)))
-    let t = rail_tester(store, 60.0, h=1400.0)
-    t.run_for(250.0)
-    let changed = rail_snapshot(SIDEBAR_MODE_ICON_RAIL, 60, n=70, active=140)
-      .replace("\"title\":\"Today 5\"", "\"title\":\"Today Five\",\"loading\":true")
-      .replace("\"title\":\"Today 9\"", "\"title\":\"Today 9\",\"audible\":true")
-    store.apply_snapshot(parse_snapshot_json(changed))
-    t.run_for(250.0)
-    debug_assert(t.fanout_faults().length() == 0, "fan-out <= 64 after the changes: \{t.fanout_faults().join(" | ")}")
-    debug_assert(t.query(view::Role::Button, label="Today Five") is Some(_), "the retitled tile reads its tab")
-    t.dispose()
-  })
-}
-
-test "Icon Rail: switching styles closes the Arc sidebar's panels, menus and selection" {
-  with_zan_test_globals(fn() {
-    let store = SidebarStore::new(4312, fn(_, _) { () }, fn(_, _, _, _) { () })
-    store.apply_snapshot(parse_snapshot_json(rail_snapshot(SIDEBAR_MODE_ARC, 240, extra=",\"hostCaps\":{\"popupV1\":true,\"tabBatchV1\":true}")))
-    let t = rail_tester(store, 240.0)
-    t.run_for(250.0)
-    store.extensions_menu_open.set(true)
-    store.select_context_menu("app", "")
-    msel_click(t, "Today 0", ui::mod_cmd)
-    msel_click(t, "Today 3", ui::mod_cmd)
-    debug_assert(store.tab_selection.holds_many("103"), "two rows selected first")
-    store.apply_snapshot(parse_snapshot_json(rail_snapshot(SIDEBAR_MODE_ICON_RAIL, 60)))
-    t.resize(60.0, 720.0)
-    t.run_for(100.0)
-    debug_assert(!store.extensions_menu_open.untracked(), "the extensions menu closes")
-    debug_assert(store.context_menu_kind.untracked() == "", "the open menu closes")
-    debug_assert(!store.tab_selection.holds_many("103"), "the selection is let go")
-    t.dispose()
-  })
-}
-
-test "Icon Rail: reduced motion switches styles with no motion left running" {
-  with_zan_test_globals(fn() {
-    ui::set_reduced_motion(Some(true))
-    let store = SidebarStore::new(4304, fn(_, _) { () }, fn(_, _, _, _) { () })
-    store.apply_snapshot(parse_snapshot_json(rail_snapshot(SIDEBAR_MODE_ARC, 240)))
-    let t = rail_tester(store, 240.0)
-    t.run_for(50.0)
-    store.apply_snapshot(parse_snapshot_json(rail_snapshot(SIDEBAR_MODE_ICON_RAIL, 60)))
-    t.resize(60.0, 720.0)
-    t.run_for(16.0)
-    debug_assert(t.query(view::Role::Button, label="Expand Sidebar") is Some(_), "the rail shows on the next frame")
-    t.click(view::Role::Button, label="Today 2")
-    t.run_for(16.0)
-    t.dispose()
-    ui::set_reduced_motion(None)
-  })
-}
-
-test "Settings: Sidebar Style switches between Expanded and Collapsed" {
-  with_zan_test_globals(fn() {
-    let calls : Array[String] = []
-    let (t, store) = rows_open(4305, "all", calls=calls)
-    debug_assert(store.sidebar_mode.get() == SIDEBAR_MODE_ARC, "Arc by default")
-    calls.clear()
-    t.click(view::Role::Button, label="Sidebar Style: Collapsed")
-    debug_assert(calls.contains("setSidebarMode:{\"mode\":\"icon_rail\"}"), "Icon Rail is asked for: \{calls.join(" | ")}")
-    calls.clear()
-    t.click(view::Role::Button, label="Sidebar Style: Expanded")
-    debug_assert(calls.contains("setSidebarMode:{\"mode\":\"arc\"}"), "Arc is asked for: \{calls.join(" | ")}")
-    t.dispose()
   })
 }

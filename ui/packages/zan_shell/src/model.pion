@@ -1826,10 +1826,11 @@ pub struct SidebarStore {
 ///| The two sidebar styles a snapshot's `sidebarMode` names (`zan_sidebar_mode_policy.h`).
 pub let SIDEBAR_MODE_ARC : String = "arc"
 pub let SIDEBAR_MODE_ICON_RAIL : String = "icon_rail"
+pub let COLLAPSED_SIDEBAR_ENABLED : Bool = false
 
-///| A `sidebarMode` as the sidebar draws it: anything but the rail is the Arc default.
+///| A `sidebarMode` as the sidebar draws it: collapsed rail is currently disabled, so every value falls back to Arc.
 pub fn sidebar_mode_of(name : String) -> String {
-  if name == SIDEBAR_MODE_ICON_RAIL { SIDEBAR_MODE_ICON_RAIL } else { SIDEBAR_MODE_ARC }
+  if COLLAPSED_SIDEBAR_ENABLED && name == SIDEBAR_MODE_ICON_RAIL { SIDEBAR_MODE_ICON_RAIL } else { SIDEBAR_MODE_ARC }
 }
 
 ///| The two window edges a snapshot's `sidebarSide` names for the Icon Rail (`zan_sidebar_mode_policy.h`).
@@ -1843,7 +1844,7 @@ pub fn sidebar_side_of(name : String) -> String {
 
 ///| Whether the sidebar is on the window's right now: only the Icon Rail moves there (`EffectiveSidebarSide`).
 pub fn SidebarStore::sidebar_on_right(self : SidebarStore) -> Bool {
-  self.sidebar_mode.get() == SIDEBAR_MODE_ICON_RAIL && self.sidebar_side.get() == SIDEBAR_SIDE_RIGHT
+  COLLAPSED_SIDEBAR_ENABLED && self.sidebar_mode.get() == SIDEBAR_MODE_ICON_RAIL && self.sidebar_side.get() == SIDEBAR_SIDE_RIGHT
 }
 
 ///| Surfaces currently displaying a modal overlay (`newTab` / `navigate` / `command` / `settings` / `spaceTheme`),
@@ -3459,7 +3460,8 @@ fn SidebarStore::apply_snapshot_inner(self : SidebarStore, snap : SidebarSnapsho
     "floating" => self.sidebar_pinned.set(false)
     _ => if snap.sidebar_width >= 0 { self.sidebar_pinned.set(snap.sidebar_width > 0) }
   }
-  self.sidebar_mode.set(snap.sidebar_mode)
+  let effective_sidebar_mode = sidebar_mode_of(snap.sidebar_mode)
+  self.sidebar_mode.set(effective_sidebar_mode)
   self.sidebar_side.set(snap.sidebar_side)
   if snap.window_width > 0 && snap.window_height > 0 {
     self.window_width.set(snap.window_width)
@@ -3468,7 +3470,7 @@ fn SidebarStore::apply_snapshot_inner(self : SidebarStore, snap : SidebarSnapsho
     self.sidebar_origin_y.set(snap.sidebar_origin_y)
   }
   // (the rail's one width too: it is narrower than any width the Arc sidebar takes)
-  if snap.sidebar_width == 0 || snap.sidebar_width >= 160 || (snap.sidebar_mode == SIDEBAR_MODE_ICON_RAIL && snap.sidebar_width > 0) {
+  if snap.sidebar_width == 0 || snap.sidebar_width >= 160 || (effective_sidebar_mode == SIDEBAR_MODE_ICON_RAIL && snap.sidebar_width > 0) {
     self.sidebar_width.set(snap.sidebar_width)
   }
   let was_open = self.overlay_open.untracked()

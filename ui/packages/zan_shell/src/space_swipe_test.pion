@@ -332,8 +332,8 @@ test "space swipe: called off, the host never answering, one Space, or something
     debug_assert((one.x("Work Today") - one_x).abs() < 0.05, "one Space: the page stays (\{one.x("Work Today")})")
     one.lift()
     one.t.dispose()
-    // (the Icon Rail, the sidebar folded away: no sweep)
-    for extra in [",\"sidebarMode\":\"icon_rail\"", ",\"sidebarWidth\":0"] {
+    // (the sidebar folded away: no sweep)
+    for extra in [",\"sidebarWidth\":0"] {
       let r = ss_rig(1, extra~)
       r.sweep(ss_n(20, 6.0))
       r.t.frame(ms=16.0)

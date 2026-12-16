@@ -383,6 +383,9 @@ test "Space dots: a tip stays whole in the sidebar, its shadow uncut, light and 
 }
 
 test "Space dots: the Icon Rail shows five round the active Space, inside 60pt, the sliding dots never over New Tab or out of their track" {
+  if !COLLAPSED_SIDEBAR_ENABLED {
+    return
+  }
   with_zan_test_globals(fn() {
     for dark in [false, true] {
       for n in [3, 8] {
