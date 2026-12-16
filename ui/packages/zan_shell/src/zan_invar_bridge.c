@@ -12,6 +12,10 @@
 #define ZAN_INVAR_CAP_TOP_TOOLBAR (1u << 14)
 #endif
 
+#ifndef ZAN_INVAR_CAP_PEEK_ARC_RAIL
+#define ZAN_INVAR_CAP_PEEK_ARC_RAIL (1u << 15)
+#endif
+
 #ifdef ZAN_TEST_ACTION_TRACE
 #include <stdio.h>
 #endif
@@ -669,7 +673,7 @@ ZAN_INVAR_EXPORT int32_t zan_invar_needs_frame(void) {
 ZAN_INVAR_EXPORT uint32_t zan_invar_capabilities(void) {
   return ZAN_INVAR_CAP_OVERLAY_DELTA | ZAN_INVAR_CAP_HOST_PUMP |
          ZAN_INVAR_CAP_SITE_ICON | ZAN_INVAR_CAP_PEEK_RAIL |
-         ZAN_INVAR_CAP_PEEK_HEADER |
+         ZAN_INVAR_CAP_PEEK_HEADER | ZAN_INVAR_CAP_PEEK_ARC_RAIL |
          // (1u << 7) reserved (removed edge_rail)
          ZAN_INVAR_CAP_DRAG_CARD | ZAN_INVAR_CAP_EMPTY_NTP |
          ZAN_INVAR_CAP_LITTLE_ZAN_BAR | ZAN_INVAR_CAP_TOP_TOOLBAR

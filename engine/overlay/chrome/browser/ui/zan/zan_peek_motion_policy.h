@@ -13,13 +13,19 @@ namespace zan::peek_motion {
 inline constexpr double kDurationMs = 240;
 inline constexpr double kCloseDurationMs = 180;
 inline constexpr double kCardStartScale = 0.22;
-inline constexpr int kHeaderHeight = 41;
-inline constexpr int kRailButtonSize = 28;
+inline constexpr int kRailButtonSize = 34;
 inline constexpr int kRailIconSize = 16;
-inline constexpr double kConfirmWindowMs = 3000;
-inline constexpr double kConfirmLabelMs = 200;
-inline constexpr int kConfirmLabelMaxWidth = 64;
-inline constexpr int kConfirmLabelGap = 8;
+inline constexpr int kRailCardGap = 14;
+inline constexpr int kRailTopOffset = 8;
+inline constexpr int kRailGap = 10;
+inline constexpr int kRailMinGap = 6;
+// Popup surface shadow room on all 4 sides: 2.5 * sigma(4.0) + dy(1.5) + 0.5 =
+// 12.0 <= 12.0, and kRailCardGap (14) > kRailRoom (12) keeps the popup clear
+// of the card's right edge by 2 DIP.
+inline constexpr int kRailRoom = 12;
+inline constexpr int kRailMinRightRoom =
+    kRailCardGap + kRailButtonSize + kRailRoom;
+inline constexpr int kCardEdgeMargin = 12;
 // Open as Tab: the page, now the tab, pulses 1 -> 1.005 -> 1 (ease-in-out).
 inline constexpr double kExpandPulseMs = 250;
 inline constexpr double kExpandPulseScale = 1.005;
@@ -70,13 +76,25 @@ inline double SampleKeyframes(const std::vector<double>& v, double f) {
                         Number);
 }
 
-// Small windows give the minimum width precedence over the side margins.
+// Arc-style headerless card: strictly monotonic width across all panel widths;
+// centered on >= 600 DIP panels, while preserving kRailMinRightRoom (60 DIP,
+// including 12pt right shadow room) and at least 12 DIP on the left on narrow
+// panels so the floating right rail never overlaps or clips its shadow.
 inline Rect FinalCard(double panel_w, double panel_h) {
-  const double lo = std::clamp(panel_w - 24, 0.0, 360.0);
-  const double hi = std::max(lo, std::min(panel_w - 72, 1160.0));
-  const double w = std::clamp(std::round(panel_w * 0.792), lo, hi);
-  const double h = std::clamp(panel_h - 24, std::min(panel_h, 42.0), panel_h);
-  return {std::round((panel_w - w) / 2), std::round((panel_h - h) / 2), w, h};
+  const double pw = std::max(0.0, panel_w);
+  const double ph = std::max(0.0, panel_h);
+  const double h = std::clamp(ph - 24.0, std::min(ph, 42.0), ph);
+  const double y = std::round((ph - h) / 2.0);
+  if (pw < kCardEdgeMargin + kRailMinRightRoom) {
+    return {std::round(pw / 2.0), y, 0.0, h};
+  }
+  const double w = std::clamp(
+      std::round(pw * 0.80), 0.0,
+      std::min(pw - kCardEdgeMargin - kRailMinRightRoom, 1200.0));
+  const double x = std::clamp(std::round((pw - w) / 2.0),
+                              static_cast<double>(kCardEdgeMargin),
+                              pw - kRailMinRightRoom - w);
+  return {x, y, w, h};
 }
 
 // Keep even an edge click at the exact center of the first frame. The
@@ -156,56 +174,83 @@ inline IntRect Snap(const Rect& r) {
           static_cast<int>(std::lround(r.y + r.h)) - t};
 }
 
-struct Pill {
-  double gap = 0, label = 0;
-  double extra() const { return gap + label; }
-};
-inline Pill ConfirmPill(double progress, double label_width, double width) {
-  const double p = Clamp01(progress);
-  const double available = std::max(0.0, width - 48);
-  const double gap = std::min(kConfirmLabelGap * p, available);
-  return {gap, std::min({label_width, kConfirmLabelMaxWidth * p,
-                         available - gap})};
-}
-
-// Coordinates local to the header, except for the card itself.
-enum Button : size_t { kClose, kExpand, kSplit, kBack, kForward, kReload, kCount };
+// Floating right action rail in RootView coordinates (physical DIP).
+enum Button : size_t { kClose, kExpand, kSplit, kCount };
 struct RailLayout {
   IntRect card;
+  IntRect rail_surface;
   std::array<IntRect, kCount> buttons{};
-  IntRect address;
+  int inset_left = 0;
+  int inset_top = 0;
+  int gap = 0;
+  int shown = 0;
   bool show_split = false;
   bool full = false;
 };
 
-inline RailLayout LayOutRail(double panel_w, double panel_h, double close_extra,
+inline RailLayout LayOutRail(double panel_w, double panel_h,
                              bool split_enabled) {
   RailLayout l;
   l.card = Snap(FinalCard(panel_w, panel_h));
-  const int right = l.card.w - 10;
-  const int close_w = kRailButtonSize + static_cast<int>(std::lround(close_extra));
-  if (right < 10 + close_w || l.card.h < kHeaderHeight) {
+  const int pw = static_cast<int>(std::floor(std::max(0.0, panel_w)));
+  const int ph = static_cast<int>(std::floor(std::max(0.0, panel_h)));
+  const int rail_x = l.card.x + l.card.w + kRailCardGap;
+  if (pw < 104 || l.card.w <= 0 || rail_x + kRailButtonSize + kRailRoom > pw) {
     return l;
   }
-  int left = right - close_w;
-  l.buttons[kClose] = {left, 6, close_w, 28};
-  l.show_split = split_enabled && left >= 114 + 68;
-  if (l.show_split) {
-    left -= 34;
-    l.buttons[kSplit] = {left, 6, 28, 28};
-  }
-  if (left >= 44) {
-    left -= 34;
-    l.buttons[kExpand] = {left, 6, 28, 28};
-  }
-  for (size_t i = kBack; i <= kReload; ++i) {
-    const int x = 10 + 32 * static_cast<int>(i - kBack);
-    if (x + 28 + 6 <= left) {
-      l.buttons[i] = {x, 6, 28, 28};
+
+  const int max_buttons = split_enabled ? 3 : 2;
+  const int ideal_y = std::max(kRailRoom, l.card.y + kRailTopOffset);
+  int shown = 0;
+  int gap = kRailGap;
+  int rail_y = 0;
+  for (int n = max_buttons; n >= 1; --n) {
+    const int min_h =
+        n * kRailButtonSize + (n - 1) * kRailMinGap + 2 * kRailRoom;
+    if (ph < min_h) {
+      continue;
     }
+    shown = n;
+    if (n == 1) {
+      gap = kRailGap;
+      const int max_y = ph - kRailRoom - kRailButtonSize;
+      rail_y = ideal_y <= max_y
+                   ? ideal_y
+                   : std::max(kRailRoom, (ph - kRailButtonSize) / 2);
+    } else if (ideal_y + n * kRailButtonSize + (n - 1) * kRailGap + kRailRoom <=
+               ph) {
+      gap = kRailGap;
+      rail_y = ideal_y;
+    } else {
+      gap = std::clamp(
+          (ph - 2 * kRailRoom - n * kRailButtonSize) / (n - 1),
+          kRailMinGap, kRailGap);
+      const int stack_h = n * kRailButtonSize + (n - 1) * gap;
+      const int max_y = ph - kRailRoom - stack_h;
+      rail_y = std::clamp((ph - stack_h) / 2, kRailRoom, max_y);
+    }
+    break;
   }
-  l.address = {114, 0, std::max(0, left - 126), 40};
-  l.full = left >= 114;
+  if (shown == 0) {
+    return l;
+  }
+
+  l.shown = shown;
+  l.gap = gap;
+  l.show_split = split_enabled && shown == 3;
+  l.full = shown == max_buttons && (max_buttons <= 1 || gap == kRailGap);
+  for (int i = 0; i < shown; ++i) {
+    l.buttons[static_cast<size_t>(i)] = {
+        rail_x, rail_y + i * (kRailButtonSize + gap), kRailButtonSize,
+        kRailButtonSize};
+  }
+
+  const int stack_h = shown * kRailButtonSize + (shown - 1) * gap;
+  l.rail_surface = {rail_x - kRailRoom, rail_y - kRailRoom,
+                    kRailButtonSize + 2 * kRailRoom,
+                    stack_h + 2 * kRailRoom};
+  l.inset_left = kRailRoom;
+  l.inset_top = kRailRoom;
   return l;
 }
 

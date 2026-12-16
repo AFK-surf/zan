@@ -48,7 +48,8 @@ class ZanPeekTabArming;
 //
 // The card is a frameless translucent `views::Widget` parented to the browser
 // window that covers the content area with a dimmed veil (click to dismiss):
-// a centered card with a 41 DIP header above a real views::WebView.
+// a headerless 12 DIP rounded card containing a real views::WebView, with
+// floating circular action buttons outside its top-right edge.
 // The WebContents is
 // created in the browser window's Profile, so it shares cookies, storage,
 // logins and profile-wide extension content scripts with normal tabs. It is
@@ -230,9 +231,9 @@ class ZanPeekWidget : public content::WebContentsDelegate,
   // its delegate. Re-entrancy safe.
   void CancelPageDialogs();
   void CloseIfFocusMovedToBrowser();
-  // Esc: closes Peek, or first asks to confirm while a field has focus.
+  // Esc: closes Peek immediately.
   void OnEscape();
-  // Another document in the page's main frame: Esc asks anew.
+  // Another document in the page's main frame: cancels in-flight button gestures.
   void OnPrimaryPageChanged();
   // A JavaScript dialog of the Peek page closed: give Peek its focus back, as
   // the dialog hands activation to the browser window, which would otherwise

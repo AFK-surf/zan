@@ -398,7 +398,7 @@ static int Count(const std::string& s) {
   for (auto& l : zan::g_log) n += l == s;
   return n;
 }
-static base::DictValue State(int back) { base::DictValue d; d.Set("barHeight", 41); d.Set("back", back); return d; }
+static base::DictValue State(int shown) { base::DictValue d; d.Set("buttonSize", 34); d.Set("shown", shown); return d; }
 
 struct Peek {
   views::Widget parent;
@@ -414,13 +414,20 @@ int main() {
   auto* pump = zan::ZanWinVsyncPump::Get();
   {
     static_assert(ZAN_INVAR_CAP_PEEK_HEADER == (1u << 11));
+    static_assert(ZAN_INVAR_CAP_PEEK_ARC_RAIL == (1u << 15));
     auto* loader = zan::ZanInvarLoader::Get();
     Peek p;
-    for (auto cap : {ZAN_INVAR_CAP_PEEK_RAIL, ZAN_INVAR_CAP_PEEK_HEADER}) {
+    for (auto cap : {ZAN_INVAR_CAP_PEEK_HEADER,
+                     ZAN_INVAR_CAP_PEEK_RAIL,
+                     ZAN_INVAR_CAP_PEEK_RAIL | ZAN_INVAR_CAP_PEEK_HEADER,
+                     ZAN_INVAR_CAP_PEEK_ARC_RAIL}) {
       loader->caps = cap;
-      Check(!p.rail->Attach() && !views::g_last_popup, "both header and rail support required");
+      Check(!p.rail->Attach() && !views::g_last_popup,
+            "both PEEK_RAIL and PEEK_ARC_RAIL required (rejects mismatched v0.5.3 dylib)");
     }
-    loader->caps = ZAN_INVAR_CAP_PEEK_RAIL | ZAN_INVAR_CAP_PEEK_HEADER;
+    loader->caps = ZAN_INVAR_CAP_PEEK_RAIL | ZAN_INVAR_CAP_PEEK_ARC_RAIL;
+    Check(ZanPeekRailWidget::IsAvailable(),
+          "PEEK_RAIL + PEEK_ARC_RAIL enables Invar Arc rail without requiring PEEK_HEADER");
   }
   {  // 1. its first frame: asked once its buttons are pushed, told once, checked on a posted task
     zan::g_log.clear();
@@ -436,7 +443,7 @@ int main() {
     p.rail->Push(State(3), true);
     p.rail->Push(State(3), true);
     Check(pump->kicks == before + 1, "first visible payload kicks once, duplicate stays idle");
-    Check(Count("ask") == 1 && Count("push peek_rail {\"peekRailOnly\":true,\"peekRail\":{\"barHeight\":41,\"back\":3,\"lease\":1}}") == 1,
+    Check(Count("ask") == 1 && Count("push peek_rail {\"peekRailOnly\":true,\"peekRail\":{\"buttonSize\":34,\"shown\":3,\"lease\":1}}") == 1,
           "asked once; the same payload pushed once, with its lease");
     zan::Present(5);
     Check(p.drawn == 0, "told: not in Invar's call");
@@ -613,9 +620,8 @@ int main() {
     Check(views::g_last_popup->GetWindowBoundsInScreen() == (gfx::Rect{260, 210, 1014, 41}) &&
           Count("sync bounds") == 2, "pure translation updates screen bounds and syncs native child");
     auto* rail_ = p.rail.get();
-    auto PushRail = [&](gfx::Rect bounds, int) { rail_->SetBoundsInScreen(bounds); };
+    auto PushRail = [&](gfx::Rect bounds) { rail_->SetBoundsInScreen(bounds); };
     auto sync = [&](bool present, gfx::Rect layout, bool invar) {
-      const int pill = 0;
       @SYNC_POPUP@
     };
     const int shows = views::g_popups_shown;

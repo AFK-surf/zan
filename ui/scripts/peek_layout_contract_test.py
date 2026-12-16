@@ -24,29 +24,33 @@ def main() -> int:
     assert "GetMirroredRect" not in SRC, "no second transform"
     assert "RightRoom" not in SRC and "card_->SetX" not in SRC
     assert "kCardRadius = 12" in SRC
-    assert "ZanPeekRailButton::LabelFont()" in ctor
-    assert "label()->SetFontList(LabelFont());" in SRC
-    layout = body("  pm::RailLayout CurrentLayout(double close_extra) const {")
-    assert "pm::LayOutRail(width(), height(), close_extra, split_enabled_)" in layout
+    for removed in ("kConfirmColor", "kConfirmLabel", "ShowCloseConfirmation",
+                    "ClearCloseConfirmation", "FreezeCloseConfirmation",
+                    "IsConfirmingClose", "IsFocusedElementEditable",
+                    "SetConfirming", "LapseConfirmation", "PillProgress"):
+        assert removed not in SRC, f"close confirmation must be removed: {removed}"
+    assert "class ZanPeekRootView : public views::View, public PeekRailHost {" in SRC
+    layout = body("  pm::RailLayout CurrentLayout() const {")
+    assert "pm::LayOutRail(width(), height(), split_enabled_)" in layout
     assert SRC.count("pm::LayOutRail(") == 1
-    assert "card_->AddChildView" in ctor and "header_->AddChildView" in ctor
-    assert "header_->AddChildView(std::make_unique<ZanPeekRailButton>" in ctor
+    assert "card_->AddChildView" in ctor
+    assert "header_->" not in SRC and "divider_->" not in SRC and "host_->" not in SRC and "path_->" not in SRC and "kHeaderHeight" not in SRC
+    assert "NavigatePage" not in SRC and "PageCorners" not in SRC
+    assert "buttons_[i] = AddChildView(std::make_unique<ZanPeekRailButton>" in ctor
     assert ctor.index("scrim_ =") < ctor.index("card_ =") < ctor.index("shadow_ =") < ctor.index("backing_ =") < ctor.index("web_view_ =")
     assert "backing_->layer()->SetRoundedCornerRadius(gfx::RoundedCornersF(kCardRadius))" in ctor
-    assert "web_view_->layer()->SetRoundedCornerRadius(PageCorners())" in ctor
-    assert "SetNativeViewCornerRadii(PageCorners())" in SRC
-    assert "gfx::RoundedCornersF(0, 0, kCardRadius, kCardRadius)" in SRC
+    assert "web_view_->layer()->SetRoundedCornerRadius(\n        gfx::RoundedCornersF(kCardRadius))" in ctor
+    assert "SetNativeViewCornerRadii(\n        gfx::RoundedCornersF(kCardRadius))" in SRC
     assert "ui::VKEY_W, ui::EF_PLATFORM_ACCELERATOR" in ctor
     bounds = body("  void Layout(PassKey) override {")
     for text in ("CardBounds()", "scrim_->SetBoundsRect(GetLocalBounds())",
-                 "header_->SetBounds(0, 0, card.width(), bar)",
-                 "web_view_->SetBounds(0, bar, card.width(), card.height() - bar)",
+                 "web_view_->SetBoundsRect(gfx::Rect(card.size()))",
                  "outline_->SetBoundsRect(gfx::Rect(card.size()))"):
         assert text in bounds, text
     assert "!CardBounds().Contains(event.location())" in SRC
     color = body("  void UpdateCardColor() {")
     for text in ("0.45f", "0.24f", "0xD1, 0xD7, 0xDC", "0x1B, 0x1D, 0x1F",
-                 "0x2A, 0x2C, 0x2F", "0xF2, 0xF2, 0xF2", "CreateRoundedRectBorder"):
+                 "CreateRoundedRectBorder"):
         assert text in color, text
     assert "UpdateCardColor();" in body("  void SetFrameColor(SkColor frame_color) {")
     apply = body("  void ApplyFrame(const pm::Frame& frame) {")
@@ -57,28 +61,30 @@ def main() -> int:
     assert "void OnPaint(" not in SRC and "CopyFromSurface" not in SRC
     sync = body("  void SyncRail(const pm::Frame& frame) {")
     assert "buttons_[i]->SetBoundsRect(gfx::Rect(b.x, b.y, b.w, b.h));" in sync
-    assert "frame.at_rest && layout.full && !close_generation_" in sync
+    assert "const bool active = frame.at_rest && !close_generation_;" in sync
+    assert "const bool present = active && layout.shown > 0;" in sync
     assert "mode_.Sync(RailDrawing(), &lost, present)" in sync
     assert "rail_->SetOpacity(invar ? 1.0f : 0.0f)" in sync
-    assert "host_->SetVisible(!invar)" in sync and "path_->SetVisible(!invar)" in sync
-    assert "buttons_[i]->SetTransparent()" in sync and "buttons_[i]->SetLook(" in sync
-    push = body("  void PushRail(const pm::RailLayout& layout,")
-    assert "gfx::Rect(c.x, c.y, c.w, pm::kHeaderHeight)" in push
-    assert 'state.Set("mode", "header");' in push
-    for key in ("mode", "url", "host", "path", "loading", "dark", "accent",
-                "back", "forward", "reload", "expand", "split", "close",
-                "showSplit", "confirming", "label", "pillGap", "pillLabel",
-                "pillWords", "barHeight", "width"):
+    assert "buttons_[i]->SetVisible(visible);" in sync
+    assert "buttons_[i]->SetCanProcessEventsWithinSubtree(visible);" in sync
+    assert "SkColorSetARGB(0xD6, 0x1A, 0x1A, 0x1E)" in sync
+    assert "SkColorSetARGB(0xE0, 0x28, 0x28, 0x2C)" in sync
+    assert "SkColorSetARGB(0x1A, 0xFF, 0xFF, 0xFF)" in sync
+    assert "SkColorSetARGB(0x24, 0xFF, 0xFF, 0xFF)" in sync
+    assert "SkColorSetARGB(0xF5, 0xFF, 0xFF, 0xFF)" in sync
+    assert "SkColorSetRGB(0xF5, 0xF5, 0xF7)" in sync
+    assert "buttons_[i]->SetTransparent()" in sync and "buttons_[i]->SetLook(fill, rim, ink)" in sync
+    push = body("  void PushRail(const pm::RailLayout& layout) {")
+    assert "const auto& s = layout.rail_surface;" in push
+    assert "gfx::Rect(s.x, s.y, s.w, s.h)" in push
+    assert 'state.Set("mode", "rail");' in push
+    assert 'state.Set("confirming", false);' in push
+    for key in ("mode", "buttonSize", "left", "top", "gap", "shown",
+                "close", "expand", "split", "confirming", "dark", "accent"):
         assert f'state.Set("{key}",' in push, key
-    nav = body("  void NavigatePage(pm::Button button) {")
-    for action in ("CanGoBack()", "GoBack()", "CanGoForward()", "GoForward()",
-                   "page->Stop()", "controller.Reload("):
-        assert action in nav
-    update = body("  void UpdateHeader(content::WebContents& page,")
-    for field in ("url.host()", "url.port()", "url.PathForRequest()", "url.ref()",
-                  'path_text_ == "/"', "page.ShouldShowLoadingUI()"):
-        assert field in update
-    assert "url.spec()" not in update, "no user info in the displayed address"
+    for removed_key in ("pillGap", "pillLabel", "pillWords", "label"):
+        assert f'state.Set("{removed_key}",' not in push, removed_key
+    assert "SetSplitEnabled(CanPromoteToSplit())" in body("void ZanPeekWidget::UpdateControls() {")
     assert "ReleaseRail();" in body("  void ReleaseLayers() {")
     assert "ReleaseRail();" in body("  ~ZanPeekRootView() override {")
     assert "rail_->Hide();" in body("  void ReleaseRail() {"), "hides popup immediately before DeleteSoon"
@@ -104,54 +110,44 @@ def main() -> int:
             f"MountPeekRailViewPlatform must not call {forbidden} (Invar Order #1 handles embedded child natively)"
     assert "attach_ex()" in rail_src and "ZAN_INVAR_EMBED_NON_ACTIVATING" in rail_src and "ZAN_INVAR_EMBED_CLICK_THROUGH" in rail_src, \
         "ZanPeekRailWidget must attach with ZAN_INVAR_EMBED_NON_ACTIVATING | ZAN_INVAR_EMBED_CLICK_THROUGH"
+    assert "ZAN_INVAR_CAP_PEEK_RAIL" in rail_src and "ZAN_INVAR_CAP_PEEK_ARC_RAIL" in rail_src, \
+        "ZanPeekRailWidget must negotiate ZAN_INVAR_CAP_PEEK_ARC_RAIL to avoid mismatched old dylibs"
     bounds_changed = body("void ZanPeekWidget::OnWidgetBoundsChanged(views::Widget* widget,")
     assert "else if (widget == widget_.get() && root_view_)" in bounds_changed and \
         "root_view_->SyncRail();" in bounds_changed, "pure translation of Peek widget syncs the rail popup"
     assert "mode_.OnDrawn();" in body("  void OnRailDrawn() {"), "stock till Invar's receipt"
-    look = body("  void SetLook(SkColor fill, SkColor ink, bool confirming, int gap, bool words) {")
-    assert "SetText(words ? kConfirmLabel : u\"\");" in look and "kConfirmColor" in look
+    look = body("  void SetLook(SkColor fill, SkColor rim, SkColor ink) {")
+    assert "CreateRoundedRectBackground(" in look and "CreatePaddedBorder(" in look and "CreateRoundedRectBorder(" in look
+    trans = body("  void SetTransparent() {")
+    assert "CreateEmptyBorder(" in trans, "transparent mode clears stock 1pt rim"
     root = "class ZanPeekRootView"
     assert "ApplyFrame(motion_ ? motion_->Current() : AwaitingFrame());" in body("  void Layout(PassKey) override {")
     assert "SyncRail(frame);" in body("  void ApplyFrame(const pm::Frame& frame) {")
-    for caller in ("  void OnThemeChanged() override {", "  void SetConfirming(bool confirming) {",
-                   "  void OnAnimationStep(base::TimeTicks timestamp) override {"):
-        assert "SyncRail();" in body(caller, start_at=root), caller
-    assert "buttons_[i]->SetVisible(b.w > 0)" in sync
+    assert "SyncRail();" in body("  void OnThemeChanged() override {", start_at=root)
+    assert "buttons_[i]->SetVisible(visible);" in sync
 
-    # Esc's Confirm belongs to one page. Peek's root (and its timer) live on
-    # across pages, so another document in the main frame clears it at once:
-    # PrimaryPageChanged fires on every cross-document commit of the primary
-    # main frame however started (link, script, LoadURL of Peek opened again,
-    # reload, back/forward, bfcache restore, prerender activation) and never
-    # for a subframe's or a same-document (anchor, pushState) navigation
-    # (content/public/browser/web_contents_observer.h, M160).
+    # Page changes cancel in-flight button gestures; Esc closes immediately without confirmation.
     observer = body("class ZanPeekWidget::PageObserver : public content::WebContentsObserver {")
     assert "void PrimaryPageChanged(content::Page&) override { changed_.Run(); }" in observer
     for event in ("DidFinishNavigation", "DidStartNavigation"):
         method = body("  void " + event, start_at="class ZanPeekWidget::PageObserver")
         assert "IsInPrimaryMainFrame()" in method and "refresh_.Run()" in method
         assert "changed_.Run()" not in method
-    assert "ClearCloseConfirmation();" in body("void ZanPeekWidget::OnPrimaryPageChanged() {")
+    assert "CancelButtonGestures();" in body("void ZanPeekWidget::OnPrimaryPageChanged() {")
     opened = body("bool ZanPeekWidget::Open(const GURL& url,\n                         const content::Referrer& referrer,")
-    assert opened.index("ClearCloseConfirmation();") < opened.index("LoadURLWithParams(load_params);"), \
-        "Peek opened again on a link asks anew at once"
+    assert opened.index("CancelButtonGestures();") < opened.index("LoadURLWithParams(load_params);")
     assert opened.index("page_observer_ = std::make_unique<PageObserver>(") < opened.index("LoadURLWithParams")
     take = body("std::unique_ptr<content::WebContents> ZanPeekWidget::TakeContents(")
     assert take.index("page_observer_.reset();") < take.index("CancelPageDialogs();"), "a handed-off page is not watched"
     destroy = body("ZanPeekWidget::~ZanPeekWidget() {")
     assert destroy.index("page_observer_.reset();") < destroy.index("CancelPageDialogs();") < destroy.index("contents_.reset();")
-    clear = body("  void ClearCloseConfirmation() {")
-    assert "CancelConfirmationInput();" in clear and "SetConfirming(false);" in clear
-    cancel = body("  void CancelConfirmationInput() {")
-    for step in ("confirm_timer_.Stop();", "++confirm_generation_;", "button->CancelGesture();"):
-        assert step in cancel, step
+    cancel = body("  void CancelButtonGestures() {")
+    assert "button->CancelGesture();" in cancel
     assert "AsSolidColor()->SetColor(" in color
-    show = body("  void ShowCloseConfirmation() {")
-    assert "&ZanPeekRootView::LapseConfirmation" in show and "confirm_generation_" in show, "the lapse knows its page"
-    lapse = body("  void LapseConfirmation(uint64_t generation) {")
-    assert "if (generation == confirm_generation_) {" in lapse, "an older page's lapse is refused"
     esc = body("void ZanPeekWidget::OnEscape() {")
-    assert "!root_view_->IsConfirmingClose()" in esc and "IsFocusedElementEditable()" in esc
+    assert "RequestClose();" in esc
+    assert "Close();" not in esc.replace("RequestClose();", ""), "OnEscape must route through RequestClose(), not bypass beforeunload with Close()"
+    assert "Confirm" not in esc and "IsFocusedElementEditable" not in esc
 
     for fn in ("PromoteFromButton", "RunFileChooser", "EnumerateDirectory", "RequestMediaAccessPermission"):
         entry = body("void ZanPeekWidget::" + fn + "(")

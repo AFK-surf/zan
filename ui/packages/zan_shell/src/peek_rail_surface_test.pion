@@ -55,5 +55,32 @@ test "Peek header wire JSON decodes mode, navigation flags, URL parts, split tog
         }
       None => panic("defaults header payload must decode")
     }
+
+    // Arc floating rail payload (`mode: "rail"`, confirming=false): explicit buttonSize=34, defaults buttonSize=34
+    // when omitted, while legacy `mode: ""` without buttonSize retains 32pt compatibility.
+    let rail_raw = "{\"peekRailOnly\":true,\"peekRail\":{\"lease\":7,\"mode\":\"rail\",\"buttonSize\":34,\"left\":12,\"top\":12,\"gap\":10,\"shown\":3,\"close\":1,\"expand\":0,\"split\":8,\"confirming\":false,\"dark\":true,\"accent\":4288217855}}"
+    match parse_peek_rail_json(rail_raw) {
+      Some(s) =>
+        if s.mode != "rail" || s.button_size != 34.0 || s.inset_left != 12.0 || s.inset_top != 12.0 ||
+          s.spacing != 10.0 || s.shown != 3 || s.close != shell_ui::PEEK_HOVER || s.split != shell_ui::PEEK_OFF ||
+          s.confirming || !s.dark || s.pill_gap != 0.0 || s.pill_label != 0.0 || s.pill_words != 0.0 {
+          panic("Arc rail wire JSON fields mismatch")
+        }
+      None => panic("Arc rail payload must decode")
+    }
+    match parse_peek_rail_json("{\"peekRailOnly\":true,\"peekRail\":{\"mode\":\"rail\"}}") {
+      Some(s) =>
+        if s.button_size != 34.0 || s.inset_left != 12.0 || s.inset_top != 12.0 || s.spacing != 10.0 {
+          panic("mode=rail defaults must resolve to 34pt buttonSize, 12pt room, 10pt gap")
+        }
+      None => panic("minimal Arc rail payload must decode")
+    }
+    match parse_peek_rail_json("{\"peekRailOnly\":true,\"peekRail\":{\"shown\":3}}") {
+      Some(s) =>
+        if s.mode != "" || s.button_size != 32.0 {
+          panic("legacy empty mode without buttonSize must keep 32pt compatibility")
+        }
+      None => panic("legacy empty mode payload must decode")
+    }
   })
 }
