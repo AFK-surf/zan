@@ -239,7 +239,7 @@ void SetSidebarModeForBrowser(const BrowserWindowInterface* browser,
   if (!browser || browser->GetType() != BrowserWindowInterface::TYPE_NORMAL) {
     return;
   }
-  SidebarModeMap()[browser] = mode;
+  SidebarModeMap()[browser] = ResolveSidebarMode(mode);
 }
 
 SidebarMode SidebarModeForBrowser(const BrowserWindowInterface* browser) {
@@ -247,7 +247,8 @@ SidebarMode SidebarModeForBrowser(const BrowserWindowInterface* browser) {
     return SidebarMode::kArc;
   }
   auto it = SidebarModeMap().find(browser);
-  return it != SidebarModeMap().end() ? it->second : SidebarMode::kArc;
+  return it != SidebarModeMap().end() ? ResolveSidebarMode(it->second)
+                                      : SidebarMode::kArc;
 }
 
 void SetSidebarSideForBrowser(const BrowserWindowInterface* browser,

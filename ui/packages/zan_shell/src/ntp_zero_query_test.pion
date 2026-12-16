@@ -229,8 +229,8 @@ test "Blank page canvas frame: placed in the host's window by its right and foot
     }
     let win = ",\"windowWidth\":1280,\"windowHeight\":800"
     debug_assert(at(win, 1024.0, 784.0) == (248.0, 8.0, 1280.0, 800.0), "wide sidebar on the left: card after it in the window")
-    debug_assert(at(win + ",\"sidebarMode\":\"icon_rail\",\"sidebarSide\":\"right\",\"sidebarWidth\":60", 1204.0, 784.0) == (8.0, 8.0, 1280.0, 800.0), "Icon Rail on the right: card at the window's left")
-    debug_assert(at(win + ",\"sidebarMode\":\"icon_rail\",\"sidebarSide\":\"left\",\"sidebarWidth\":60", 1204.0, 784.0) == (68.0, 8.0, 1280.0, 800.0), "Icon Rail on the left: card after it")
+    debug_assert(at(win + ",\"sidebarMode\":\"icon_rail\",\"sidebarSide\":\"right\",\"sidebarWidth\":60", 1024.0, 784.0) == (248.0, 8.0, 1280.0, 800.0), "disabled Icon Rail falls back to wide sidebar on the left")
+    debug_assert(at(win + ",\"sidebarMode\":\"icon_rail\",\"sidebarSide\":\"left\",\"sidebarWidth\":60", 1024.0, 784.0) == (248.0, 8.0, 1280.0, 800.0), "disabled Icon Rail on the left falls back to wide sidebar")
     debug_assert(at(win + ",\"sidebarMode\":\"arc\",\"sidebarSide\":\"left\",\"sidebarWidth\":0", 1264.0, 784.0) == (8.0, 8.0, 1280.0, 800.0), "hidden sidebar: card across the window")
     debug_assert(at(win + ",\"sidebarWidth\":240,\"sidebarPresentation\":\"floating\"", 1264.0, 784.0) == (8.0, 8.0, 1280.0, 800.0), "floating sidebar: card across the window")
     // (a host that tells no window size: after a sidebar pinned on the left, the window ending 8pt past the card)

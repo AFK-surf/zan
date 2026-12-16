@@ -3265,11 +3265,12 @@ void ZanInvarSidebar::HandleInvokeJson(uint64_t req_id,
       Reply(reply_surface_id, req_id, false, base::Value("invalid_mode"));
       return;
     }
+    const SidebarMode mode = ParseSidebarMode(*name);
     if (PrefService* prefs = TopToolbarPrefsFor(browser_->GetProfile())) {
-      prefs->SetString(kSidebarModePref, *name);
-    } else if (ParseSidebarMode(*name) != SidebarModeForBrowser(browser_)) {
+      prefs->SetString(kSidebarModePref, SidebarModeName(mode));
+    } else if (mode != SidebarModeForBrowser(browser_)) {
       CancelActiveTabDrag(/*immediate=*/true);
-      SetSidebarModeForBrowser(browser_, ParseSidebarMode(*name));
+      SetSidebarModeForBrowser(browser_, mode);
       RelayoutForSidebarMode();
     }
     Reply(reply_surface_id, req_id, true, base::Value(true));

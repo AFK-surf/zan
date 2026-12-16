@@ -9,21 +9,29 @@ int main() {
   // Zen's collapsed toolbox: 48px tab between two 6px paddings.
   static_assert(kIconRailWidthDip == 60);
 
-  // Names: the two known ones round-trip; anything else (an old host, a
-  // hand-edited pref) is the Arc default.
+  // Collapsed Icon Rail is currently disabled: persisted or requested
+  // `"icon_rail"` resolves back to Arc so upgrading users recover to the wide
+  // sidebar on the left.
+  static_assert(!IsCollapsedSidebarEnabled());
+  static_assert(ResolveSidebarMode(SidebarMode::kArc) == SidebarMode::kArc);
+  static_assert(ResolveSidebarMode(SidebarMode::kIconRail) ==
+                SidebarMode::kArc);
   static_assert(IsSidebarModeName("arc"));
   static_assert(IsSidebarModeName("icon_rail"));
   static_assert(!IsSidebarModeName(""));
   static_assert(!IsSidebarModeName("Icon_Rail"));
   static_assert(!IsSidebarModeName("rail"));
-  static_assert(ParseSidebarMode("icon_rail") == SidebarMode::kIconRail);
+  static_assert(ParseSidebarMode("icon_rail") == SidebarMode::kArc);
   static_assert(ParseSidebarMode("arc") == SidebarMode::kArc);
   static_assert(ParseSidebarMode("") == SidebarMode::kArc);
   static_assert(ParseSidebarMode("compact") == SidebarMode::kArc);
   static_assert(SidebarModeName(SidebarMode::kArc) == "arc");
   static_assert(SidebarModeName(SidebarMode::kIconRail) == "icon_rail");
   static_assert(ParseSidebarMode(SidebarModeName(SidebarMode::kIconRail)) ==
-                SidebarMode::kIconRail);
+                SidebarMode::kArc);
+  static_assert(EffectiveSidebarSide(ParseSidebarMode("icon_rail"),
+                                     ParseSidebarSide("right")) ==
+                SidebarSide::kLeft);
 
   // The Arc sidebar keeps the person's width; the rail takes its own and
   // leaves that width as it was, so switching back restores it.

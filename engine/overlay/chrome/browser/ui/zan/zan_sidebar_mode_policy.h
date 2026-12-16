@@ -16,6 +16,18 @@ inline constexpr char kSidebarModePref[] = "zan.sidebar_mode";
 inline constexpr std::string_view kSidebarModeArc = "arc";
 inline constexpr std::string_view kSidebarModeIconRail = "icon_rail";
 
+// Collapsed Icon Rail is temporarily disabled; keep the enum and layout helpers
+// for future rework while resolving persisted/requested modes back to Arc.
+inline constexpr bool kCollapsedSidebarEnabled = false;
+
+constexpr bool IsCollapsedSidebarEnabled() {
+  return kCollapsedSidebarEnabled;
+}
+
+constexpr SidebarMode ResolveSidebarMode(SidebarMode mode) {
+  return kCollapsedSidebarEnabled ? mode : SidebarMode::kArc;
+}
+
 // Zen's collapsed toolbox (vertical-tabs.css, `:root:not([zen-sidebar-expanded])`):
 // `--tab-min-width: 48px` between two `--zen-toolbox-padding: 6px`, so
 // `--zen-toolbox-max-width` is 60px. The one width the rail is laid out at.
@@ -29,8 +41,9 @@ constexpr bool IsSidebarModeName(std::string_view name) {
 }
 
 constexpr SidebarMode ParseSidebarMode(std::string_view name) {
-  return name == kSidebarModeIconRail ? SidebarMode::kIconRail
-                                      : SidebarMode::kArc;
+  return ResolveSidebarMode(name == kSidebarModeIconRail
+                                ? SidebarMode::kIconRail
+                                : SidebarMode::kArc);
 }
 
 constexpr std::string_view SidebarModeName(SidebarMode mode) {

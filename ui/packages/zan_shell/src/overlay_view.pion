@@ -1267,7 +1267,7 @@ fn ov_space_icon_btn(parent : view::View, label : () -> String, act : () -> Unit
 // Single source of truth for General Settings group filter keywords (shared by group visibility
 // AND `build_settings_panel(general_has_match=...)` so empty-state never disagrees with groups).
 let ov_kw_appearance : String = "general appearance theme light dark system color mode"
-let ov_kw_chrome : String = "general chrome; sidebar & toolbar; sidebar style expanded collapsed icon rail compact; sidebar position side left right; top address toolbar; expand sidebar on hover"
+let ov_kw_chrome : String = "general chrome; sidebar & toolbar; top address toolbar; expand sidebar on hover"
 let ov_kw_profiles : String = "general profiles profile switch rename delete add account"
 let ov_kw_spaces : String = "general spaces space workspace switch create add delete"
 let ov_kw_folders : String = "general folders folder create add delete move tab"
@@ -1353,48 +1353,6 @@ fn build_zan_settings_extra_general(
     },
     fn() { matches(ov_kw_chrome) },
     fn(g : view::View) -> Unit {
-      // (Expanded: the wide sidebar; Collapsed: Zen's rail of icons. The host keeps the choice per Profile)
-      shell_ui::shell_settings_row(
-        g,
-        "panel-left",
-        "Sidebar Style",
-        fn(tr : view::View) -> Unit {
-          let _ = shell_ui::sk_segmented(
-            tr,
-            [(SIDEBAR_MODE_ARC, "Expanded"), (SIDEBAR_MODE_ICON_RAIL, "Collapsed")],
-            fn() { store.sidebar_mode.get() },
-            fn(key : String) -> Unit { (store.invoke)("setSidebarMode", json_obj_str("mode", key)) },
-            "Sidebar Style: ",
-            option_w=84.0,
-          )
-        },
-        group=0,
-      )
-      // (which edge the rail sits on, as Zen's `zen.tabs.vertical.right-side`: only the rail moves, so the row is
-      // there only while it shows; the choice is kept for it while the Arc sidebar shows)
-      g.show(fn() { store.sidebar_mode.get() == SIDEBAR_MODE_ICON_RAIL }, at_once=true, fn(side_wrap : view::View) -> Unit {
-        let _ = side_wrap.gap(view::Live::Is(0.0))
-        shell_ui::shell_settings_rule(side_wrap)
-        shell_ui::shell_settings_row(
-          side_wrap,
-          shell_ui::ICON_SIDEBAR,
-          "Sidebar Position",
-          fn(tr : view::View) -> Unit {
-            let _ = shell_ui::sk_segmented(
-              tr,
-              [(SIDEBAR_SIDE_LEFT, "Left"), (SIDEBAR_SIDE_RIGHT, "Right")],
-              fn() { store.sidebar_side.get() },
-              fn(key : String) -> Unit { (store.invoke)("setSidebarSide", json_obj_str("side", key)) },
-              "Sidebar Position: ",
-              option_w=84.0,
-            )
-          },
-          group=0,
-          // (the glyph shows the rail where it is: panel-left or panel-right)
-          icon_by=fn() { if store.sidebar_side.get() == SIDEBAR_SIDE_RIGHT { shell_ui::ICON_SPLIT } else { shell_ui::ICON_SIDEBAR } },
-        )
-      })
-      shell_ui::shell_settings_rule(g)
       shell_ui::shell_settings_row(
         g,
         "layout-grid",

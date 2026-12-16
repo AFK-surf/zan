@@ -2191,7 +2191,7 @@ pub fn build_sidebar_view(root : view::View, store : SidebarStore) -> Unit {
       z == "webview_left" || z == "webview_right" || z == "webview_center" || z == "other_window" || z == "detach_new_window"
     },
     rail=Some(shell_ui::ShellRail::{
-      on: fn() { store.sidebar_mode.get() == SIDEBAR_MODE_ICON_RAIL },
+      on: fn() { COLLAPSED_SIDEBAR_ENABLED && store.sidebar_mode.get() == SIDEBAR_MODE_ICON_RAIL },
       expand: fn() { (store.invoke)("setSidebarMode", json_obj_str("mode", SIDEBAR_MODE_ARC)) },
     }),
     window_frame=Some(sidebar_frame),
