@@ -298,10 +298,13 @@
       crossing.from(".hero-art", { yPercent: 72, ease: "power1.out" }, 0)
         .from(".horizon", { yPercent: 56 }, 0)
         .from(".vows h2", { xPercent: -24 }, 0);
-      gsap.utils.toArray(".feature").forEach(function (feature, i) {
-        gsap.from(feature.querySelector("h2"), { xPercent: i ? 27 : -27, ease: "power1.out",
-          scrollTrigger: { trigger: feature, start: "top 112%", end: "top 93%", scrub: true } });
+      // The headings of the evening slide in from their own side.
+      gsap.utils.toArray(".evening .say").forEach(function (say, i) {
+        gsap.from(say, { xPercent: i % 2 ? 18 : -18, ease: "power1.out",
+          scrollTrigger: { trigger: say, start: "top 112%", end: "top 80%", scrub: true } });
       });
+      gsap.from(".tramway .tram", { xPercent: -60, ease: "none",
+        scrollTrigger: { trigger: ".tramway", start: "top bottom", end: "bottom 40%", scrub: true } });
       gsap.from(".night .bill", { scale: .4, transformOrigin: "50% 100%", ease: "back.out",
         scrollTrigger: { trigger: ".night", start: "top bottom", end: "center 65%", scrub: true } });
       gsap.from(".night .rays", { rotation: -32, ease: "none",

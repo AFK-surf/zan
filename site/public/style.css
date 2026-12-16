@@ -453,24 +453,6 @@ img { max-width: 100%; height: auto; }
 }
 .vows .horizon { bottom: -2px; }
 .vows .horizon-rim { stroke: #ff9422; stroke-width: 6; }
-.facts {
-  position: relative;
-  margin-top: -2px;
-  background: #271345;
-  color: #fff2cb;
-  padding: 0 6vw 7vw;
-  overflow: clip;
-}
-.feature { display: flex; align-items: center; justify-content: space-between; gap: 5vw; }
-.feature + .feature { flex-direction: row-reverse; color: #ffa069; margin-block: 3vw; }
-.feature h2 {
-  margin: 0;
-  font: 400 14vw/1 var(--display);
-  text-transform: uppercase;
-  letter-spacing: -.025em;
-}
-.feature p { font-size: clamp(18px, 1.8vw, 32px); line-height: 1.32; max-width: 24ch; }
-.facts > p { margin: 4vw auto 0; text-align: center; font-size: clamp(15px, 1.2vw, 20px); text-wrap: balance; }
 .night {
   isolation: isolate;
   position: relative;
@@ -494,13 +476,6 @@ img { max-width: 100%; height: auto; }
   .vows h2 { width: 90vw; padding-right: 0; margin: 6vw auto 10vw; }
   .hero-art { width: 99vw; margin: -1vw auto calc(var(--hz) * -.41); }
   .hero-art::before { top: -6%; width: 148%; left: -20%; }
-  .facts { padding-block: 38px 50px; }
-  .feature, .feature + .feature { display: block; }
-  .feature + .feature { margin-block: 42px; text-align: right; }
-  .feature h2 { font-size: 21vw; }
-  .feature p { margin: 14px 0 0; max-width: 33ch; }
-  .feature + .feature p { margin-left: auto; }
-  .facts > p { text-align: left; }
   .night { padding: 45px 0 60px; }
   .night a { width: 94vw; }
   .night span { margin-top: 14px; }
@@ -558,3 +533,302 @@ img { max-width: 100%; height: auto; }
 }
 .horizon-ground { fill: var(--paper); }
 .horizon-rim { fill: none; stroke-width: 2; vector-effect: non-scaling-stroke; }
+
+/* After the cat: night in Lisbon, three things to try in place, then the facts.
+   Outlines are the surroundings; solid fills are what you touch. */
+.evening {
+  --night: #271345;
+  --cream: #fff2cb;
+  --wire: rgba(255, 242, 203, 0.3);
+  /* Peek's header (peek_rail.pion), light */
+  --pk-bg: #fff; --pk-div: #f2f2f2; --pk-host: #1d1f23; --pk-path: #71757d; --pk-icon: #33363c;
+  --pk-hover: rgba(0, 0, 0, 0.055);
+  /* the sidebar's paper under a Space theme */
+  --sb-paper: #f7f5f0; --sb-mix: 0.55;
+  position: relative;
+  margin-top: -2px;
+  padding: 0 6vw 7vw;
+  overflow: clip;
+  background: var(--night);
+  color: var(--cream);
+}
+@media (prefers-color-scheme: dark) {
+  .evening {
+    --pk-bg: #1b1d1f; --pk-div: #2a2c2f; --pk-host: #e5e7eb; --pk-path: #81858c; --pk-icon: #b8bcc4;
+    --pk-hover: rgba(255, 255, 255, 0.08);
+    --sb-paper: #1e1d24; --sb-mix: 0.42;
+  }
+}
+.evening :focus-visible { outline-color: #ffd681; }
+.evening .ic { width: 16px; height: 16px; flex: none; fill: none; stroke: currentColor; stroke-width: 1.5; stroke-linecap: round; stroke-linejoin: round; }
+
+/* The tram that brings you down from the horizon */
+.tramway { display: block; width: calc(100% + 12vw); height: clamp(150px, 17vw, 290px); margin: 0 -6vw 3vw; }
+.tramway .town { fill: #331a5c; }
+.tramway .wire { fill: none; stroke: var(--wire); stroke-width: 2.5; }
+.tramway .rail { stroke: #ffa069; stroke-width: 4; }
+.tramway .pole { stroke: #fff2cb; stroke-width: 2.5; }
+.tramway text { font: 400 19px/1 var(--display); fill: #271345; }
+
+.try {
+  display: grid;
+  grid-template: "say say" auto "copy demo" auto / minmax(0, 1fr) minmax(0, 1.5fr);
+  gap: 2.4vw 5vw;
+  margin-bottom: 10vw;
+}
+.say {
+  grid-area: say;
+  align-self: end;
+  width: fit-content;
+  margin: 0;
+  font: 400 clamp(64px, 15.6vw, 300px)/0.86 var(--display);
+  text-transform: uppercase;
+  letter-spacing: -0.02em;
+  white-space: nowrap;
+}
+.try-arc .say { color: #ffa069; }
+.try-copy { grid-area: copy; align-self: start; max-width: 24ch; margin: 0; font-size: clamp(18px, 1.6vw, 26px); line-height: 1.38; }
+.win, .studio, .arc { grid-area: demo; align-self: start; }
+
+/* Shift-click: a window in outline; the page and its links are solid */
+.win {
+  display: grid;
+  grid-template: 34px 1fr / clamp(70px, 9vw, 130px) 1fr;
+  padding: 0 10px 10px;
+  border-radius: 14px;
+  box-shadow: inset 0 0 0 1.5px var(--wire);
+}
+.win-bar { grid-column: 1 / -1; display: flex; align-items: center; gap: 6px; }
+.win-bar i { width: 10px; height: 10px; border-radius: 50%; box-shadow: inset 0 0 0 1.5px var(--wire); }
+.win-bar span { flex: 0 1 220px; height: 18px; margin-left: auto; margin-right: auto; border-radius: 9px; box-shadow: inset 0 0 0 1.5px var(--wire); }
+.win-side { display: flex; flex-direction: column; gap: 9px; padding: 8px 10px 0 2px; }
+.win-side i { height: 12px; border-radius: 6px; box-shadow: inset 0 0 0 1.5px var(--wire); }
+.win-side i:nth-child(2) { background: var(--wire); box-shadow: none; }
+.plan {
+  overflow: hidden;
+  border-radius: 10px;
+  background: var(--zw-card);
+  color: var(--zw-card-ink);
+  font-size: clamp(16px, 1.3vw, 21px);
+  line-height: 1.6;
+}
+.azulejo { display: block; width: 100%; height: clamp(54px, 6vw, 92px); }
+.plan h3 { margin: 18px 24px 8px; font-size: 1.3em; line-height: 1.2; letter-spacing: -0.01em; }
+.plan p { margin: 0 24px 18px; color: var(--zw-card-ink-2); }
+.plan-line { display: block; height: 0.5em; margin: 0 24px 0.7em; border-radius: 99px; background: var(--zw-card-rule); }
+.plan-line + .plan-line { width: 55%; margin-bottom: 24px; }
+.peek-link {
+  padding: 0;
+  border: 0;
+  background: none;
+  font: inherit;
+  font-weight: 650;
+  color: var(--accent-text);
+  text-decoration: underline 2px;
+  text-underline-offset: 0.2em;
+  cursor: pointer;
+}
+.peek-link:hover { text-decoration-thickness: 3px; }
+
+/* Peek: Zan's 41pt header. The controls a web page can't take are drawn in outline. */
+.peek {
+  width: 380px;
+  max-width: calc(100% - 32px);
+  max-height: calc(100% - 32px);
+  padding: 0;
+  border: 0;
+  border-radius: 12px;
+  overflow: auto;
+  overscroll-behavior: contain;
+  background: var(--zw-card);
+  color: var(--zw-card-ink);
+  font: 400 14px/1.45 var(--font);
+  box-shadow: 0 0 0 0.5px rgba(0, 0, 0, 0.14), 0 22px 60px rgba(16, 5, 38, 0.5);
+}
+.peek-js .peek { position: absolute; inset: auto; margin: 0; max-height: calc(100vh - 32px); max-height: calc(100dvh - 32px); transform-origin: var(--ox, 50%) var(--oy, 0); }
+.peek::backdrop { background: rgba(16, 5, 38, 0.32); }
+.peek header {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  height: 41px;
+  padding: 0 6px 1px 10px;
+  border-bottom: 1px solid var(--pk-div);
+  background: var(--pk-bg);
+  color: var(--pk-icon);
+}
+.pk-wire { display: flex; gap: 12px; padding: 0 6px; opacity: 0.38; }
+.pk-wire .ic { width: 15px; height: 15px; }
+.pk-url { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--pk-path); font-size: 13px; }
+.pk-url b { color: var(--pk-host); font-weight: 500; }
+.peek header button { display: grid; place-items: center; width: 28px; height: 28px; padding: 0; border: 0; border-radius: 7px; background: none; color: inherit; cursor: pointer; }
+.peek header button:hover { background: var(--pk-hover); }
+.peek header button .ic { width: 15px; height: 15px; }
+.peek > svg { display: block; width: 100%; height: auto; }
+.peek p { margin: 12px 14px 14px; color: var(--zw-card-ink-2); }
+.peek p b { color: var(--zw-card-ink); font-weight: 600; }
+@media (prefers-reduced-motion: no-preference) {
+  .peek:popover-open { animation: unfold 300ms var(--ease); }
+}
+@keyframes unfold { from { opacity: 0; scale: 0.4; } }
+
+/* Paint a Space (space_theme.pion): a dotted canvas with three handles; the panel, the sidebar
+   and the poster type all take the colors. Position becomes color in CSS alone. */
+.try-theme {
+  grid-template: "say demo" auto "copy demo" 1fr / minmax(0, 1fr) minmax(0, 1.25fr);
+  row-gap: 2vw;
+  --x1: 0.84; --y1: 0.62;
+  --x2: 0.02; --y2: 0.42;
+  --x3: 0.2; --y3: 0.12;
+  --c1: oklch(calc(0.93 - var(--y1) * 0.38) 0.15 calc(var(--x1) * 360));
+  --c2: oklch(calc(0.93 - var(--y2) * 0.38) 0.15 calc(var(--x2) * 360));
+  --c3: oklch(calc(0.93 - var(--y3) * 0.38) 0.15 calc(var(--x3) * 360));
+  /* the frame's mesh: the first color its ground, the last in from the right, the middle rising from the foot */
+  --mesh: linear-gradient(transparent, var(--c2)), linear-gradient(90deg, transparent, var(--c3)), var(--c1);
+}
+.try-theme .say { font-size: clamp(64px, 10vw, 190px); line-height: 0.96; white-space: normal; }
+@supports (color: oklch(0.5 0.1 10)) {
+  .try-theme .say { background: linear-gradient(100deg, var(--c1), var(--c2) 55%, var(--c3)); -webkit-background-clip: text; background-clip: text; color: transparent; }
+}
+.studio { position: relative; display: grid; grid-template-columns: minmax(0, 0.9fr) minmax(0, 1fr); align-self: center; }
+.sidebar {
+  position: relative;
+  isolation: isolate;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+  margin-right: -12%;
+  padding: 12px calc(12% + 10px) 40px 8px;
+  border-radius: 14px 0 0 14px;
+  background: var(--sb-paper);
+  color: var(--zw-ink);
+  font-size: 13.5px;
+}
+.sidebar::before { content: ""; position: absolute; inset: 0; z-index: -1; border-radius: inherit; background: var(--mesh); opacity: var(--sb-mix); }
+.sb-lights { display: flex; gap: 8px; padding: 2px 6px 14px; }
+.sb-lights i { width: 12px; height: 12px; border-radius: 50%; background: #ff5f57; }
+.sb-lights i + i { background: #febc2e; }
+.sb-lights i + i + i { background: #28c840; }
+.sb-space { padding: 0 8px 8px; font-weight: 650; }
+.sb-row { display: flex; align-items: center; gap: 9px; height: 34px; padding: 0 10px; border-radius: 11px; }
+.sb-row span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.sb-row.on { background: var(--zw-sel); box-shadow: var(--zw-lift); }
+.sb-row b { display: grid; place-items: center; flex: none; width: 16px; height: 16px; border-radius: 4px; color: #fff; font-size: 11px; font-weight: 600; }
+.c1 { background: #ff9500; } .c2 { background: #34c759; } .c3 { background: #5856d6; } .c4 { background: #007aff; } .c5 { background: #af52de; }
+.panel {
+  position: relative;
+  align-self: center;
+  margin: 12% 0;
+  padding: 8px;
+  border-radius: 20px;
+  background: var(--mesh);
+  box-shadow: 0 0 0 0.5px rgba(0, 0, 0, 0.12), 0 18px 48px rgba(16, 5, 38, 0.45);
+}
+.canvas {
+  --edge: 7.06%; /* a handle's middle keeps 24pt in on the 340pt canvas */
+  position: relative;
+  aspect-ratio: 1;
+  border-radius: 12px;
+  background: radial-gradient(circle, rgba(0, 0, 0, 0.13) 0.6px, transparent 1px) 0 0 / 6.5px 6.5px, rgba(255, 255, 255, 0.28);
+}
+@media (prefers-color-scheme: dark) {
+  .canvas { background: radial-gradient(circle, rgba(255, 255, 255, 0.16) 0.6px, transparent 1px) 0 0 / 6.5px 6.5px, rgba(255, 255, 255, 0.05); }
+}
+.handle {
+  position: absolute;
+  left: calc(var(--edge) + var(--x) * (100% - 2 * var(--edge)));
+  top: calc(var(--edge) + var(--y) * (100% - 2 * var(--edge)));
+  width: 26px;
+  height: 26px;
+  translate: -50% -50%;
+  border: 3.5px solid #fff;
+  border-radius: 50%;
+  background: var(--c);
+  box-shadow: 0 1px 4px rgba(0, 0, 0, 0.18);
+  transition: width 150ms var(--ease-ui), height 150ms var(--ease-ui), border-width 150ms var(--ease-ui);
+}
+.handle.is-picked { width: 44px; height: 44px; border-width: 5px; }
+.canvas.is-js .handle { cursor: grab; touch-action: none; }
+.canvas.is-dragging, .canvas.is-dragging .handle { cursor: grabbing; }
+.canvas.is-dragging .handle { transition: none; }
+.handle:nth-child(1) { --x: var(--x1); --y: var(--y1); --c: var(--c1); }
+.handle:nth-child(2) { --x: var(--x2); --y: var(--y2); --c: var(--c2); }
+.handle:nth-child(3) { --x: var(--x3); --y: var(--y3); --c: var(--c3); }
+
+/* Move in (arc_import.pion): pick, import, done. A demo: nothing is read. */
+.try-arc { grid-template: "demo say" auto "demo copy" 1fr / minmax(0, 1fr) auto; row-gap: 2vw; }
+.studio, .arc { min-width: 0; }
+.try-arc .say { font-size: clamp(64px, 12vw, 230px); }
+.arc {
+  padding: clamp(20px, 2.2vw, 30px);
+  border-radius: 20px;
+  background: var(--zw-card);
+  color: var(--zw-card-ink);
+  font-size: 15px;
+  line-height: 1.4;
+  box-shadow: 0 18px 48px rgba(16, 5, 38, 0.4);
+}
+.arc h3 { margin: 0; font-size: 19px; }
+.arc-sub { margin: 4px 0 14px; color: var(--zw-card-ink-2); }
+.arc ul { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 210px), 1fr)); gap: 6px 18px; margin: 0 0 18px; padding: 0; list-style: none; }
+.arc label { display: flex; align-items: center; gap: 10px; min-height: 40px; padding: 0 10px; border-radius: 10px; background: var(--zw-plate); cursor: pointer; }
+.arc label > span { flex: 1; min-width: 0; padding-block: 8px; font-weight: 550; }
+.arc-pw { margin: -6px 0 16px; color: var(--zw-card-ink-2); font-size: 13.5px; }
+.arc input { width: 16px; height: 16px; margin: 0; accent-color: #7c1f83; flex: none; }
+.arc label > i { position: relative; flex: none; width: 18px; height: 18px; }
+.arc-go {
+  width: 100%;
+  padding: 11px 20px;
+  border: 2px solid #251144;
+  border-radius: 12px;
+  box-shadow: 0 3px #251144;
+  background: #ffd681;
+  color: #251144;
+  font: 750 16px/1.3 var(--font);
+  cursor: pointer;
+}
+.arc-go:active:not(:disabled) { translate: 0 2px; box-shadow: 0 1px #251144; }
+.arc-go:disabled { opacity: 0.5; cursor: default; }
+.arc-note { margin: 12px 0 0; color: var(--zw-card-ink-2); font-size: 13px; text-align: center; }
+/* running: each picked kind spins, then lands; the rest are skipped */
+.arc:not([data-state="pick"]) input { display: none; }
+.arc:not([data-state="pick"]) label { cursor: default; }
+.arc:not([data-state="pick"]) li:has(input:not(:checked)) { opacity: 0.45; }
+.arc:not([data-state="pick"]) li:has(input:checked) label > i::before,
+.arc:not([data-state="pick"]) li:has(input:checked) label > i::after { content: ""; position: absolute; inset: 0; border-radius: 50%; }
+.arc:not([data-state="pick"]) li:has(input:checked) label > i::before { border: 2px solid var(--zw-card-rule); border-top-color: #7c1f83; opacity: 0; }
+.arc:not([data-state="pick"]) li:has(input:checked) label > i::after {
+  background: #34c759 url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 18 18'%3E%3Cpath d='m5 9.2 2.6 2.6L13 6.4' fill='none' stroke='%23fff' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E");
+}
+@media (prefers-reduced-motion: no-preference) {
+  .arc[data-state="run"] li:has(input:checked) label > i::before { animation: spin 700ms linear infinite, show 1ms both, hide 1ms calc(var(--i) * 420ms + 420ms) both; }
+  .arc[data-state="run"] li:has(input:checked) label > i::after { animation: land 250ms var(--ease-ui) calc(var(--i) * 420ms + 420ms) both; }
+}
+@keyframes spin { to { rotate: 1turn; } }
+@keyframes show { to { opacity: 1; } }
+@keyframes hide { to { opacity: 0; } }
+@keyframes land { from { opacity: 0; scale: 0.5; } }
+
+/* What it is underneath */
+.spec { display: grid; grid-template-columns: repeat(3, 1fr); gap: 4vw; margin: 0; }
+.spec dt { font-size: clamp(18px, 1.5vw, 24px); font-weight: 750; color: #ffa069; }
+.spec dd { margin: 8px 0 0; max-width: 32ch; color: rgba(255, 242, 203, 0.86); font-size: clamp(15px, 1.15vw, 18px); line-height: 1.5; }
+
+@media (max-width: 760px) {
+  .evening { padding: 0 20px 56px; }
+  .tramway { width: calc(100% + 40px); margin: 0 -20px 18px; }
+  .try, .try-theme, .try-arc { grid-template: "say" "copy" "demo" / minmax(0, 1fr); gap: 14px; margin-bottom: 72px; }
+  .say, .try-theme .say, .try-arc .say { font-size: 19vw; }
+  .tramway { height: 132px; }
+  .try-copy { margin-bottom: 10px; }
+  .win { grid-template-columns: 1fr; padding: 0 8px 8px; }
+  .win-side { display: none; }
+  .plan h3 { margin-inline: 18px; }
+  .plan p, .plan-line { margin-inline: 18px; }
+  .studio { grid-template-columns: minmax(0, 1fr) minmax(0, 0.9fr); }
+  .sidebar { font-size: 12.5px; padding-bottom: 24px; }
+  .sb-row { height: 30px; padding: 0 8px; gap: 7px; }
+  .panel { margin: 18% 0; }
+  .spec { grid-template-columns: 1fr; gap: 28px; }
+}

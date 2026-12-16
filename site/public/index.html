@@ -20,6 +20,7 @@
   <link rel="stylesheet" href="/tour.css">
   <script src="/app.js" defer></script>
   <script src="/cat.js" defer></script>
+  <script src="/evening.js" defer></script>
 </head>
 <body>
   <a class="skip" href="#download">Skip to download</a>
@@ -354,16 +355,130 @@
         <path class="horizon-rim" d="M0 200 C 360 120 820 52 1440 66" stroke="url(#horizon-rim)"/>
       </svg>
     </section>
-    <section class="facts" aria-label="Under the hood">
-      <div class="feature">
-        <h2>Chromium</h2>
-        <p>Use Chrome Web Store extensions, passkeys and autofill.</p>
+    <section class="evening" aria-label="Try Zan">
+      <svg class="tramway" viewBox="0 0 1440 240" preserveAspectRatio="xMinYMax slice" aria-hidden="true" focusable="false">
+        <path class="town" d="M0 240V150h60v-22h46v34h40v-56h18l14-16 14 16h18v40h70v-30h52v44h44v-64h30l18-22 18 22v50h66v-24h48v40h38v-72h22a34 34 0 0 1 68 0h22v60h56v-30h58v40h46v-54h34v30h62v-46h40l20-20 20 20v52h58v-28h50v36h40v-60h28v-16h20v16h28v58h54v-34h46v44h40V240Z"/>
+        <path class="wire" d="M-10 30Q360 50 720 34T1450 36M780 40V222M1260 37V222"/>
+        <path class="rail" d="M-10 220H1450"/>
+        <g class="tram" transform="translate(120 52) scale(1.32)">
+          <path class="pole" d="M300 -13 254 34"/>
+          <path fill="#ffc21a" d="M44 34h336q22 0 22 22v50H22V56q0-22 22-22z"/>
+          <path fill="#fff6db" d="M32 42h38v22H32z"/>
+          <path fill="#ffe9a6" d="M84 46h34v28H84zm48 0h34v28h-34zm48 0h34v28h-34zm48 0h34v28h-34zm48 0h34v28h-34zm48 0h22v28h-22z"/>
+          <path fill="#ac2159" d="M22 86h380v9H22z"/>
+          <text x="51" y="59">28</text>
+          <circle cx="94" cy="115" r="11" fill="#1b1119"/><circle cx="332" cy="115" r="11" fill="#1b1119"/>
+        </g>
+      </svg>
+
+      <div class="try try-peek">
+        <h2 class="say">Shift-click</h2>
+        <p class="try-copy">In Zan, Shift-click a link and it opens in Peek, over the page you’re on. Here, click or tap a link in tonight’s plan.</p>
+        <div class="win">
+          <div class="win-bar" aria-hidden="true"><i></i><i></i><i></i><span></span></div>
+          <div class="win-side" aria-hidden="true"><i></i><i></i><i></i><i></i><i></i></div>
+          <article class="plan">
+            <svg class="azulejo" aria-hidden="true" focusable="false"><rect width="100%" height="100%" fill="url(#tile)"/></svg>
+            <h3>Lisbon after sunset</h3>
+            <p>Watch the last light from <button class="peek-link" type="button" popovertarget="pk-view">Senhora do Monte</button>, ride <button class="peek-link" type="button" popovertarget="pk-tram">Tram 28</button> down through Alfama, then find a warm <button class="peek-link" type="button" popovertarget="pk-nata">pastel de nata</button>.</p>
+            <i class="plan-line"></i><i class="plan-line"></i>
+          </article>
+        </div>
+        <div class="peek" id="pk-view" popover>
+          <header>
+            <span class="pk-wire" aria-hidden="true"><svg class="ic"><use href="#i-back"/></svg><svg class="ic"><use href="#i-forward"/></svg><svg class="ic"><use href="#i-reload"/></svg></span>
+            <span class="pk-url"><b>lisbon.example</b>/miradouro</span>
+            <span class="pk-wire" aria-hidden="true"><svg class="ic"><use href="#e-split"/></svg><svg class="ic"><use href="#e-expand"/></svg></span>
+            <button type="button" popovertarget="pk-view" popovertargetaction="hide" aria-label="Close Peek"><svg class="ic"><use href="#e-close"/></svg></button>
+          </header>
+          <svg viewBox="0 0 320 150" aria-hidden="true"><path fill="#9158cc" d="M0 0h320v150H0z"/><circle cx="220" cy="92" r="46" fill="#ffd477"/><path fill="#ff896e" d="M0 104q90-26 170 6t150-6v46H0z"/><path fill="#4d204b" d="M0 150v-26h40v-14h22v-18h14v18h30v-22h12l10-12 10 12h12v34h50v-20h30v20h52v-12h38v40z"/></svg>
+          <p><b>Miradouro da Senhora do Monte.</b> The castle, the Baixa and the river from one bench.</p>
+        </div>
+        <div class="peek" id="pk-tram" popover>
+          <header>
+            <span class="pk-wire" aria-hidden="true"><svg class="ic"><use href="#i-back"/></svg><svg class="ic"><use href="#i-forward"/></svg><svg class="ic"><use href="#i-reload"/></svg></span>
+            <span class="pk-url"><b>lisbon.example</b>/tram-28</span>
+            <span class="pk-wire" aria-hidden="true"><svg class="ic"><use href="#e-split"/></svg><svg class="ic"><use href="#e-expand"/></svg></span>
+            <button type="button" popovertarget="pk-tram" popovertargetaction="hide" aria-label="Close Peek"><svg class="ic"><use href="#e-close"/></svg></button>
+          </header>
+          <svg viewBox="0 0 320 150" aria-hidden="true"><path fill="#8cc9d8" d="M0 0h320v150H0z"/><path stroke="#341836" stroke-width="3" d="M0 22h320M160 22l-24 32"/><path fill="#ffc21a" d="M74 56h176q14 0 14 14v46H60V70q0-14 14-14z"/><path fill="#fff6db" d="M74 66h24v22H74zm34 0h24v22h-24zm34 0h24v22h-24zm34 0h24v22h-24zm34 0h22v22h-22z"/><path fill="#ac2159" d="M60 100h204v8H60z"/><circle cx="104" cy="122" r="9" fill="#341836"/><circle cx="220" cy="122" r="9" fill="#341836"/><path stroke="#67327c" stroke-width="4" d="M0 132h320"/></svg>
+          <p><b>Tram 28.</b> Martim Moniz to Campo Ourique, through Graça, Alfama, Baixa and Estrela.</p>
+        </div>
+        <div class="peek" id="pk-nata" popover>
+          <header>
+            <span class="pk-wire" aria-hidden="true"><svg class="ic"><use href="#i-back"/></svg><svg class="ic"><use href="#i-forward"/></svg><svg class="ic"><use href="#i-reload"/></svg></span>
+            <span class="pk-url"><b>lisbon.example</b>/pastel-de-nata</span>
+            <span class="pk-wire" aria-hidden="true"><svg class="ic"><use href="#e-split"/></svg><svg class="ic"><use href="#e-expand"/></svg></span>
+            <button type="button" popovertarget="pk-nata" popovertargetaction="hide" aria-label="Close Peek"><svg class="ic"><use href="#e-close"/></svg></button>
+          </header>
+          <svg viewBox="0 0 320 150" aria-hidden="true"><path fill="#fff6db" d="M0 0h320v150H0z"/><ellipse cx="160" cy="84" rx="92" ry="48" fill="#d98b3a"/><ellipse cx="160" cy="78" rx="76" ry="36" fill="#ffd477"/><path fill="#8a4a1c" d="M130 70q10-8 18 0-8 8-18 0zm42-12q12-6 18 4-10 4-18-4zm8 30q10-6 16 2-8 6-16-2zm-60 6q8-4 12 2-6 4-12-2z"/></svg>
+          <p><b>Pastel de nata.</b> Custard in a crackling crust. Best warm, with a shake of cinnamon.</p>
+        </div>
       </div>
-      <div class="feature">
-        <h2>Native UI</h2>
-        <p>Drawn on the GPU with Metal on macOS and Direct3D 11 on Windows.</p>
+
+      <div class="try try-theme">
+        <h2 class="say">Paint<br>a Space</h2>
+        <p class="try-copy">Every Space keeps its own colors. Drag the three dots and the sidebar follows.</p>
+        <div class="studio">
+          <div class="sidebar" aria-hidden="true">
+            <span class="sb-lights"><i></i><i></i><i></i></span>
+            <span class="sb-space">Lisbon</span>
+            <span class="sb-row on"><b class="c1">L</b><span>Along the Tagus</span></span>
+            <span class="sb-row"><b class="c2">T</b><span>Train times</span></span>
+            <span class="sb-row"><b class="c3">S</b><span>Sunset times</span></span>
+            <span class="sb-row"><b class="c4">R</b><span>Riverside walk</span></span>
+            <span class="sb-row"><b class="c5">N</b><span>Trip notes</span></span>
+          </div>
+          <div class="panel">
+            <div class="canvas" role="group" aria-label="Space colors">
+              <span class="handle"></span><span class="handle"></span><span class="handle"></span>
+            </div>
+          </div>
+        </div>
       </div>
-      <p>Delta updates are signed with Ed25519 and verified with SHA-256.</p>
+
+      <div class="try try-arc">
+        <h2 class="say">Move in</h2>
+        <p class="try-copy">Coming from Arc? Start from a new tab and pick what to bring over.</p>
+        <div class="arc" data-state="pick">
+          <h3>Try Import from Arc</h3>
+          <p class="arc-sub" role="status" data-pick="Pick what to bring over. In Zan, your files in Arc stay untouched." data-run="Demo running: each kind comes over in turn." data-done="Demo complete. In Zan, importing again adds no copies.">Pick what to bring over. In Zan, your files in Arc stay untouched.</p>
+          <ul>
+            <li><label><input type="checkbox" checked><svg class="ic" aria-hidden="true"><use href="#k-spaces"/></svg><span>Spaces &amp; Tabs</span><i aria-hidden="true"></i></label></li>
+            <li><label><input type="checkbox" checked><svg class="ic" aria-hidden="true"><use href="#k-bookmark"/></svg><span>Bookmarks</span><i aria-hidden="true"></i></label></li>
+            <li><label><input type="checkbox" checked><svg class="ic" aria-hidden="true"><use href="#k-favorites"/></svg><span>Favorites</span><i aria-hidden="true"></i></label></li>
+            <li><label><input type="checkbox"><svg class="ic" aria-hidden="true"><use href="#k-history"/></svg><span>History</span><i aria-hidden="true"></i></label></li>
+            <li><label><input type="checkbox" checked><svg class="ic" aria-hidden="true"><use href="#k-lock"/></svg><span>Passwords</span><i aria-hidden="true"></i></label></li>
+            <li><label><input type="checkbox" checked><svg class="ic" aria-hidden="true"><use href="#k-archive"/></svg><span>Archive &amp; Settings</span><i aria-hidden="true"></i></label></li>
+            <li><label><input type="checkbox" checked><svg class="ic" aria-hidden="true"><use href="#k-zap"/></svg><span>Boosts &amp; Rules</span><i aria-hidden="true"></i></label></li>
+          </ul>
+          <p class="arc-pw">For passwords, your Mac asks you first, and they stay on this Mac.</p>
+          <button class="arc-go" type="button" data-pick="Run demo" data-run="Running…" data-done="Run again" hidden>Run demo</button>
+          <p class="arc-note">A demo that runs on this page. Nothing is read from your computer.</p>
+        </div>
+      </div>
+
+      <dl class="spec">
+        <div><dt>Chrome extensions</dt><dd>Zan is built on Chromium and supports extensions from the Chrome Web Store, passkeys and autofill.</dd></div>
+        <div><dt>Native controls</dt><dd>The sidebar, menus and Peek controls are native, drawn on the GPU.</dd></div>
+        <div><dt>Signed updates</dt><dd>Updates are signed and checked before they install. Delta updates download only what changed.</dd></div>
+      </dl>
+
+      <svg class="sprite" aria-hidden="true" focusable="false">
+        <defs>
+          <pattern id="tile" width="44" height="44" patternUnits="userSpaceOnUse"><path fill="#f4f0e6" d="M0 0h44v44H0z"/><path fill="#2c5aa0" d="M22 4 28 16 40 22 28 28 22 40 16 28 4 22 16 16Z"/><circle cx="22" cy="22" r="4" fill="#f4f0e6"/><path fill="#2c5aa0" d="M0 0h7L0 7zm44 0h-7l7 7zM0 44h7l-7-7zm44 0h-7l7-7z"/></pattern>
+        </defs>
+        <symbol id="e-split" viewBox="0 0 16 16"><rect x="2.25" y="3" width="11.5" height="10" rx="2"/><path d="M8 3v10"/></symbol>
+        <symbol id="e-expand" viewBox="0 0 16 16"><path d="M9.5 2.75h3.75V6.5M13.25 2.75 9 7M6.5 13.25H2.75V9.5M2.75 13.25 7 9"/></symbol>
+        <symbol id="e-close" viewBox="0 0 16 16"><path d="m4 4 8 8M12 4l-8 8"/></symbol>
+        <symbol id="k-spaces" viewBox="0 0 16 16"><path d="M8 2.25 14 5.25 8 8.25 2 5.25ZM2 8.25l6 3 6-3M2 11l6 3 6-3"/></symbol>
+        <symbol id="k-bookmark" viewBox="0 0 16 16"><path d="M4.5 2.5h7v11L8 11l-3.5 2.5Z"/></symbol>
+        <symbol id="k-favorites" viewBox="0 0 16 16"><path d="m8 2.3 1.8 3.6 4 .6-2.9 2.8.7 4L8 11.4l-3.6 1.9.7-4-2.9-2.8 4-.6Z"/></symbol>
+        <symbol id="k-history" viewBox="0 0 16 16"><circle cx="8" cy="8" r="5.75"/><path d="M8 5v3.25l2.25 1.5"/></symbol>
+        <symbol id="k-lock" viewBox="0 0 16 16"><rect x="3.25" y="7" width="9.5" height="6.75" rx="1.75"/><path d="M5.5 7V5.25a2.5 2.5 0 0 1 5 0V7"/></symbol>
+        <symbol id="k-archive" viewBox="0 0 16 16"><rect x="2.25" y="3" width="11.5" height="3" rx="1"/><path d="M3.25 6v6a1 1 0 0 0 1 1h7.5a1 1 0 0 0 1-1V6M6.5 8.75h3"/></symbol>
+        <symbol id="k-zap" viewBox="0 0 16 16"><path d="M9 1.75 3.5 9H8l-1 5.25L12.5 7H8Z"/></symbol>
+      </svg>
     </section>
     <section class="night" aria-label="Get Zan">
       <svg class="rays" viewBox="-500 -500 1000 1000" aria-hidden="true"><use href="#spokes"/><use href="#spokes" transform="rotate(30)"/><use href="#spokes" transform="rotate(60)"/></svg>
