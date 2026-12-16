@@ -180,6 +180,9 @@ ZanShellView::ZanShellView(
 }
 
 ZanShellView::~ZanShellView() {
+#if BUILDFLAG(IS_MAC)
+  mac_window_buttons_.reset();
+#endif
   ResetSidebarObservation();
   empty_ntp_.reset();
   if (overlay_) {
@@ -703,6 +706,10 @@ void ZanShellView::ResetSidebarObservation() {
 }
 
 void ZanShellView::OnWidgetDestroying(views::Widget*) {
+#if BUILDFLAG(IS_MAC)
+  // Drop frame observers before AppKit tears down the titlebar.
+  mac_window_buttons_.reset();
+#endif
   ResetSidebarObservation();
 }
 
@@ -767,10 +774,17 @@ void ZanShellView::AddedToWidget() {
 }
 
 void ZanShellView::RemovedFromWidget() {
-  ResetSidebarObservation();
 #if BUILDFLAG(IS_MAC)
-  mac_window_buttons_.reset();
+  // Restoring a live titlebar can synchronously request another layout.
+  auto weak = weak_factory_.GetWeakPtr();
+  detaching_mac_window_buttons_ = true;
+  RestoreMacWindowButtons();
+  if (!weak) {
+    return;
+  }
+  detaching_mac_window_buttons_ = false;
 #endif
+  ResetSidebarObservation();
   root_view_observation_.Reset();
   last_root_view_size_ = gfx::Size();
   last_sidebar_origin_ = gfx::Point();
