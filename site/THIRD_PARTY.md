@@ -50,3 +50,20 @@ All page content is from comma.surf and bridge.surf, captured 2026-12-16 (UTC) w
 | `comma-mark.svg` | https://comma.surf/blog (inline `#i-logo-mark`) | path copied | fill set to #111 |
 
 The blog text, thumbnails, GitHub mark and navigation come from comma.surf/blog. The tab titles are from the pages. The lower scenes use the 32 × 32 Comma favicon (`assets/comma.png`). The browser tour uses the 192 × 192 version (`assets/tour/fav/comma.png`). The Peek header follows Zan 1714df5 (peek_rail.pion and shell_style.pion).
+
+## Boost
+
+| File (`/assets/play/`) | Source | How | Change |
+|---|---|---|---|
+| `bridge-demo-d.webp` / `-m.webp` | https://bridge.surf/ | 1264×1100 / 390×1000 (mobile), DPR 2; the chat cards under the hero | cropped |
+| `bridge-logo.svg` | https://bridge.surf/bridgeBlack.svg | file copied | none |
+
+Bridge supplied the homepage text, navigation, prompt and waitlist field. The capture uses the same date and process as Peek. The Boost card follows Zan 1714df5 (boosts.pion).
+
+## Library
+
+| File | Source | Notes |
+|---|---|---|
+| `assets/lib/comma-download-952.webp` | https://comma.surf/download | Captured 2026-12-16 (UTC), headless Chromium, 952 × 584 window at device pixel ratio 2, run on to 900 tall, after the page's own motion settled; WebP quality 78. SHA-256 (first 16): c50d2fcfb781b64b |
+- Download names and sizes are the real files (HEAD, 2026-12-16): Comma-1.0.24.dmg 162,521,929 B (https://comma.surf/download/mac), Bridge-1.2.27.dmg 246,253,058 B (https://bridge.surf/download), comma-android-production-0.2.0-313-arm64-v8a.apk 26,748,025 B (https://comma.surf/download/android); shown as Zan's Library shows a finished download's size (MB to one decimal, 2^20 bytes).
+- Archived tab titles are the pages' own `<title>`: comma.surf/pricing, comma.surf/blog/comma-for-design, bridge.surf/pricing, bridge.surf/blog. Favicons are the shared `/assets/comma.png` and `/assets/bridge.png` (not in this delta).
