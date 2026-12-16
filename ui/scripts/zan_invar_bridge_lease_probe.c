@@ -112,6 +112,7 @@ int32_t mb_embed_set_bounds(int32_t wid, int32_t x, int32_t y, int32_t w, int32_
 static void Presented(int32_t wid, uint64_t ticket) { (void)wid; (void)ticket; }
 #endif
 #if defined(_WIN32)
+static int input_calls;
 static int g_frame_demand;
 int mb_embed_needs_frame(void) { return g_frame_demand; }
 void* mb_render_device_acquire(uint64_t* gen_out) { (void)gen_out; return 0; }
@@ -128,6 +129,50 @@ int32_t mb_embed_release_texture_slot(int32_t wid, int32_t slot_idx, uint64_t ge
                                       uint64_t frame_serial) {
   (void)wid; (void)slot_idx; (void)gen; (void)frame_serial;
   return 0;
+}
+void mb_embed_inject_key(int32_t sid,
+                         int32_t code,
+                         int32_t mods,
+                         int32_t is_up) {
+  (void)sid;
+  (void)code;
+  (void)mods;
+  (void)is_up;
+  ++input_calls;
+}
+void mb_embed_inject_text(int32_t sid,
+                          int32_t kind,
+                          const uint16_t* utf16,
+                          int32_t len,
+                          int32_t sel_start,
+                          int32_t sel_len) {
+  (void)sid;
+  (void)kind;
+  (void)utf16;
+  (void)len;
+  (void)sel_start;
+  (void)sel_len;
+  ++input_calls;
+}
+void mb_embed_inject_focus(int32_t sid, int32_t focused) {
+  (void)sid;
+  (void)focused;
+  ++input_calls;
+}
+int32_t mb_embed_get_ime_state(int32_t sid,
+                               int32_t* active,
+                               double* x,
+                               double* y,
+                               double* w,
+                               double* h) {
+  (void)sid;
+  (void)active;
+  (void)x;
+  (void)y;
+  (void)w;
+  (void)h;
+  ++input_calls;
+  return 1;
 }
 void mb_embed_inject_pointer(int32_t wid, int32_t kind, double x, double y, int32_t button) {
   (void)wid; (void)kind; (void)x; (void)y; (void)button;
@@ -265,6 +310,14 @@ int main(void) {
         "a non-rail's close: nothing told, nothing of it kept");
 
 #if defined(_WIN32)
+  Check((zan_invar_capabilities() & ZAN_INVAR_CAP_TEXTURE_TEXT_INPUT) != 0,
+        "texture text capability advertised");
+  zan_invar_inject_focus(0, 1);
+  zan_invar_inject_key(ZAN_MAX_SURFACES, 1, 0, 0);
+  zan_invar_inject_text(1, 1, NULL, 1, 0, 0);
+  Check(!zan_invar_get_ime_state(-1, NULL, NULL, NULL, NULL, NULL) &&
+            !input_calls,
+        "invalid texture input dropped");
   Check((zan_invar_capabilities() & ZAN_INVAR_CAP_FRAME_DEMAND) != 0, "frame demand capability advertised");
   g_frame_demand = 1;
   Check(zan_invar_needs_frame() == 1, "pending frame forwarded");

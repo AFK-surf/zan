@@ -31,6 +31,23 @@ extern void mb_embed_set_texture_ready_callback(zan_mb_tex_ready_fn fn);
 extern int32_t mb_embed_release_texture_slot(int32_t wid, int32_t slot_idx,
                                              uint64_t gen,
                                              uint64_t frame_serial);
+extern void mb_embed_inject_key(int32_t sid,
+                                int32_t code,
+                                int32_t mods,
+                                int32_t is_up);
+extern void mb_embed_inject_text(int32_t sid,
+                                 int32_t kind,
+                                 const uint16_t* utf16,
+                                 int32_t len,
+                                 int32_t sel_start,
+                                 int32_t sel_len);
+extern void mb_embed_inject_focus(int32_t sid, int32_t focused);
+extern int32_t mb_embed_get_ime_state(int32_t sid,
+                                      int32_t* active,
+                                      double* x,
+                                      double* y,
+                                      double* w,
+                                      double* h);
 extern void mb_embed_inject_pointer(int32_t wid, int32_t kind, double x,
                                     double y, int32_t button);
 extern void mb_embed_inject_wheel(int32_t wid, double x, double y, double dx,
@@ -330,6 +347,42 @@ ZAN_INVAR_EXPORT int32_t zan_invar_release_texture_slot(
   return mb_embed_release_texture_slot(sid, slot, gen, serial);
 }
 
+ZAN_INVAR_EXPORT void zan_invar_inject_key(int32_t sid,
+                                           int32_t code,
+                                           int32_t mods,
+                                           int32_t is_up) {
+  if (sid > 0 && sid < ZAN_MAX_SURFACES && g_hosts[sid].active)
+    mb_embed_inject_key(sid, code, mods, is_up);
+}
+
+ZAN_INVAR_EXPORT void zan_invar_inject_text(int32_t sid,
+                                            int32_t kind,
+                                            const uint16_t* utf16,
+                                            int32_t len,
+                                            int32_t sel_start,
+                                            int32_t sel_len) {
+  if (len < 0 || (len > 0 && !utf16))
+    return;
+  if (sid > 0 && sid < ZAN_MAX_SURFACES && g_hosts[sid].active)
+    mb_embed_inject_text(sid, kind, utf16, len, sel_start, sel_len);
+}
+
+ZAN_INVAR_EXPORT void zan_invar_inject_focus(int32_t sid, int32_t focused) {
+  if (sid > 0 && sid < ZAN_MAX_SURFACES && g_hosts[sid].active)
+    mb_embed_inject_focus(sid, focused);
+}
+
+ZAN_INVAR_EXPORT int32_t zan_invar_get_ime_state(int32_t sid,
+                                                 int32_t* active,
+                                                 double* x,
+                                                 double* y,
+                                                 double* w,
+                                                 double* h) {
+  if (sid > 0 && sid < ZAN_MAX_SURFACES && g_hosts[sid].active)
+    return mb_embed_get_ime_state(sid, active, x, y, w, h);
+  return 0;
+}
+
 ZAN_INVAR_EXPORT void zan_invar_inject_pointer(int32_t sid, int32_t kind,
                                                double x, double y,
                                                int32_t button) {
@@ -564,7 +617,8 @@ ZAN_INVAR_EXPORT uint32_t zan_invar_capabilities(void) {
          | ZAN_INVAR_CAP_PRESENTED | ZAN_INVAR_CAP_PRESENT_NOW
 #endif
 #if defined(_WIN32)
-         | ZAN_INVAR_CAP_TEXTURE_SURFACE | ZAN_INVAR_CAP_FRAME_DEMAND
+         | ZAN_INVAR_CAP_TEXTURE_SURFACE | ZAN_INVAR_CAP_FRAME_DEMAND |
+         ZAN_INVAR_CAP_TEXTURE_TEXT_INPUT
 #endif
       ;
 }

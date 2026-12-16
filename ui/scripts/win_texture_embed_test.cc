@@ -2125,9 +2125,150 @@ void TestLuid1_StartupPreferredAdapterDedupAndCrossAdapterFallback() {
       "[PASS] TestLuid1_StartupPreferredAdapterDedupAndCrossAdapterFallback");
 }
 
+void TestTextureInput() {
+  using namespace zan;
+  using R = TextureKeyRoute;
+  for (int mask = 0; mask < 64; ++mask) {
+    assert(TextureTextInputSupported(mask & 1, mask & 2, mask & 4, mask & 8,
+                                     mask & 16, mask & 32) == (mask == 63));
+  }
+  for (int m = 0; m < 16; ++m)
+    assert(TextureKeyMods(m & 1, m & 2, m & 4, m & 8) == m);
+  auto route = [](int vk, int mods = 0, bool editable = true) {
+    return RouteTextureKey(vk, mods, editable, false, false,
+                           vk >= 'A' && vk <= 'Z' ? vk : 0);
+  };
+  for (char vk : std::string("TLKWRFS"))
+    assert(route(vk, 2).route == R::kBrowser);
+  for (char vk : std::string("SCATIBN"))
+    assert(route(vk, 3).route == R::kBrowser);
+  assert(ShouldInsertTextureChar(false, false, false, false));
+  assert(ShouldInsertTextureChar(true, true, false, true));
+  assert(!ShouldInsertTextureChar(true, false, false, false));
+  assert(!ShouldInsertTextureChar(false, true, false, false));
+  assert(!ShouldInsertTextureChar(false, false, true, false));
+  assert(!ShouldInsertTextureChar(true, true, false, false));
+  assert(route('D', 4).route == R::kBrowser);
+  assert(route('T', 6).code == 1000 + 't');
+  assert(RouteTextureKey('T', 6, true, false, true, 'T').route ==
+         R::kCharacter);
+  assert(route(0x27, 4).code == 40 && route(0x27, 4).InjectionMods(4) == 0);
+  assert(route(0x25, 4).route == R::kBrowser);
+  assert(route(0x2d, 1).InjectionMods(1) == 2);
+  for (int vk : {0x26, 0x28, 0x08}) {
+    assert(route(vk, 4).route == R::kIgnore);
+    assert(!route(vk, 4).SkipDefault(true, false, false));
+  }
+  for (bool editable : {false, true}) {
+    auto skip = [&](int vk, int mods) {
+      return route(vk, mods, editable).SkipDefault(editable, false, false);
+    };
+    for (char vk : std::string("FEY0123456789 ")) {
+      const int mods = vk == 'Y' ? 5 : 4;
+      assert(RouteTextureKey(vk, mods, editable, false, false, vk).route ==
+             R::kIgnore);
+      assert(!skip(vk, mods));
+    }
+    assert(skip(9, 0) && skip(27, 0) && skip('C', 2) && skip('V', 2));
+    assert(!skip(0x21, 2) && !skip(0x22, 2) && !skip(0x73, 2));
+    assert(!skip(0x73, 4) && !skip('T', 2) && !skip(0x25, 4));
+    assert(skip(0x27, 4));
+    assert(route('T', 2).SkipDefault(editable, true, false));
+    assert(route('T', 2).SkipDefault(editable, false, true));
+  }
+  assert(RouteTextureKey('A', 2, true, false, true, 'A').route ==
+         R::kCharacter);
+  assert(route('A', 2).code == 12);
+  assert(route('C', 2).code == 13);
+  assert(route('X', 2).code == 14);
+  assert(route('V', 2).route == R::kPaste);
+  assert(route(0x2d, 1).route == R::kPaste);
+  assert(NormalizeTexturePaste(u"a\r\nb\rc") == u"a\nb\rc");
+  assert(route('Y', 2).code == 1000 + 'y');
+  assert(route('Z', 2).code == 1000 + 'z');
+  assert(route('A', 0, false).code == 1000 + 'a');
+  assert(route('A').route == R::kCharacter);
+  assert(route(0x10).route == R::kModifier);
+  constexpr std::array<int, 9> keys{8, 46, 37, 39, 38, 40, 13, 36, 35};
+  int code = 1;
+  for (int vk : keys) {
+    assert(route(vk).code == code++);
+    assert(RouteTextureKey(vk, 0, true, true, false, 0).route == R::kCharacter);
+  }
+  assert(route(33, 0, false).code == 15 && route(34, 0, false).code == 16);
+  assert(route(33).code == 0 && route(34).code == 0);
+  assert(route(27).code == 17 && route(9).code == 18);
+  assert(route(0x5d).code == 54);
+  for (int i = 0; i < 12; ++i)
+    assert(route(0x70 + i, 1).code == 42 + i);
+  assert(RouteTextureKey('T', 2, true, true, false, 'T').route ==
+         R::kCharacter);
+
+  TextureImeState ime;
+  const auto caret = TextureScreenCaret(-100, 50, 3.8, 2.1, -1, 16.7);
+  assert((caret == TextureCaret{-96, 52, 1, 17}));
+  assert((TextureScreenCaret(20, 10, NAN, INFINITY, NAN, -2) ==
+          TextureCaret{20, 10, 1, 1}));
+  assert(!ime.Update(true, caret).type);
+  assert(!ime.Begin(false, true) && !ime.Begin(true, false));
+  assert(ime.Begin(true, true) && !ime.Begin(true, true));
+  assert(!ime.ReportsTextInput());
+  auto changed = ime.Update(true, caret);
+  assert(changed.type && changed.bounds && ime.ReportsTextInput());
+  ime.Mark(u"pinyin", 6, 6);
+  changed = ime.Update(false, caret);
+  assert(changed.canceled_composition && changed.type && ime.marked.empty());
+  assert(!ime.Update(false, caret).canceled_composition &&
+         !ime.ReportsTextInput());
+  ime.Update(true, caret);
+  ime.Mark(u"ni", 2, 2);
+  assert(!ime.TakeComposition().empty());
+  assert(!ime.Update(false, caret).canceled_composition);
+  ime.Update(true, caret);
+  changed = ime.Update(true, caret);
+  assert(!changed.type && !changed.bounds);
+  changed = ime.Update(true, {5, 4, 1, 20});
+  assert(!changed.type && changed.bounds);
+  assert(ime.Character(13).empty() && ime.Character(127).empty());
+  assert(ime.Character('a') == u"a");
+  assert(ime.Character(0xd83d).empty());
+  assert(ime.Character(0xde00) == u"\U0001f600");
+  assert(ime.Character(0xde00).empty());
+  auto sel = ime.Mark(u"ni", 99, 1);
+  assert(sel.start == 1 && sel.length == 1);
+  ime.Mark(u"你好", 2, 2);
+  assert(ime.HasCompositionAnchor(0) && ime.HasCompositionAnchor(1));
+  assert(!ime.HasCompositionAnchor(2));
+  assert(ime.TakeComposition() == u"你好");
+  assert(!ime.HasCompositionAnchor(0));
+  assert(ime.TakeComposition().empty());
+  ime.Mark(u"qu", 2, 2);
+  ime.Mark({}, 0, 0);
+  assert(ime.marked.empty());
+  ime.Mark(u"a", 1, 1);
+  ime.held[8] = 1;
+  struct InputMethod {
+    int detaches = 0;
+    void DetachTextInputClient(TextureImeState* client) {
+      assert(!client->focused && client->TakeComposition().empty());
+      ++detaches;
+    }
+  } input;
+  assert(ime.Detach(&input, &ime));
+  assert(!ime.Detach(&input, &ime) && input.detaches == 1);
+  assert(!ime.active && ime.marked.empty() && !ime.held[8]);
+  assert(ime.Character('x').empty());
+  assert(ime.Begin(true, true) && !ime.Begin(true, true));
+  ime.Update(true, caret);
+  assert(ime.Character('x') == u"x");
+  std::puts(
+      "[Mock host] Texture key routing, focus, UTF-16 and IME state PASS");
+}
+
 }  // namespace
 
 int main() {
+  TestTextureInput();
   TestGate1_StaticSizeAlternatingPatterns();
   TestGate2_ResizeAndGenTurnoverCleanClose();
   TestStaticSurfaceZeroCommitsOver10sIdle();

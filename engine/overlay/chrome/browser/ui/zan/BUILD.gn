@@ -406,6 +406,7 @@ source_set("zan") {
       "//gpu/command_buffer/common",
       "//gpu/config",
       "//ui/aura",
+      "//ui/base/ime",
     ]
     libs = [
       "comctl32.lib",

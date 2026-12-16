@@ -29,8 +29,10 @@
 #include "gpu/config/gpu_info.h"
 #include "third_party/skia/include/core/SkImageInfo.h"
 #include "third_party/skia/include/gpu/ganesh/GrTypes.h"
+#include "ui/base/clipboard/clipboard.h"
 #include "ui/base/cursor/cursor.h"
 #include "ui/base/cursor/mojom/cursor_type.mojom-shared.h"
+#include "ui/base/ime/input_method.h"
 #include "ui/base/metadata/metadata_impl_macros.h"
 #include "ui/compositor/compositor.h"
 #include "ui/compositor/layer.h"
@@ -107,6 +109,7 @@ ZanInvarTextureViewWin::ZanInvarTextureViewWin(std::string surface_kind)
 }
 
 ZanInvarTextureViewWin::~ZanInvarTextureViewWin() {
+  blur_callback_.Reset();
   Detach();
   UnbindContextProvider();
 }
@@ -252,6 +255,7 @@ void ZanInvarTextureViewWin::NotifyFrameStateChanged() {
 }
 
 void ZanInvarTextureViewWin::DetachInvarSurfaceOnly() {
+  EndInput();
   last_backing_px_ = {0, 0};
   last_backing_scale_ = 0.0;
   if (surface_id_ > 0) {
@@ -262,6 +266,7 @@ void ZanInvarTextureViewWin::DetachInvarSurfaceOnly() {
 }
 
 void ZanInvarTextureViewWin::Detach() {
+  EndInput();
   CancelPointerCaptureAndLeave();
   StopRecoveryTimer();
   StopFirstFrameTimer();
@@ -273,11 +278,15 @@ void ZanInvarTextureViewWin::Detach() {
   SyncEventProcessingEnabled();
 }
 
-void ZanInvarTextureViewWin::OnBoundsChanged(const gfx::Rect&) { SyncTextureSize(); }
+void ZanInvarTextureViewWin::OnBoundsChanged(const gfx::Rect&) {
+  SyncTextureSize();
+  SyncImeState();
+}
 void ZanInvarTextureViewWin::OnDeviceScaleFactorChanged(float old_s, float new_s) {
   views::View::OnDeviceScaleFactorChanged(old_s, new_s);
   if (new_s > 0.0f) device_scale_factor_ = new_s;
   SyncTextureSize();
+  SyncImeState();
 }
 void ZanInvarTextureViewWin::SyncTextureSize() {
   auto* l = ZanInvarLoader::Get();
@@ -295,6 +304,8 @@ void ZanInvarTextureViewWin::SyncTextureSize() {
 void ZanInvarTextureViewWin::VisibilityChanged(views::View* starting_from,
                                                bool visible) {
   const bool drawn = visible && IsDrawn();
+  if (!drawn)
+    EndInput();
   const bool should_flush = visibility_gate_.OnVisibilityChanged(
       drawn, surface_id_ > 0, !last_snapshot_.empty());
   auto* l = ZanInvarLoader::Get();
@@ -317,6 +328,10 @@ void ZanInvarTextureViewWin::VisibilityChanged(views::View* starting_from,
   SyncTextureSize();
   ZanWinVsyncPump::Get()->Kick(reinterpret_cast<uint64_t>(this));
   StartFirstFrameTimerIfNeeded();
+  auto weak = weak_factory_.GetWeakPtr();
+  BeginInput();
+  if (!weak)
+    return;
   if (starting_from != this && !recovery_.has_active_layer_resource) {
     NotifyFrameStateChanged();
   }
@@ -332,9 +347,329 @@ bool ZanInvarTextureViewWin::IsAcceptingPointerInput() const {
          !recovery_.needs_rebind && !recovery_.halted && l->is_loaded() &&
          l->HasTexturePointerInputSupport();
 }
-void ZanInvarTextureViewWin::SyncEventProcessingEnabled() {
-  SetCanProcessEventsWithinSubtree(IsAcceptingPointerInput());
+bool ZanInvarTextureViewWin::IsAcceptingKeyboardInput() const {
+  return IsAcceptingPointerInput() && IsDrawn() &&
+         ZanInvarLoader::Get()->HasTextureTextInputSupport();
 }
+void ZanInvarTextureViewWin::SyncEventProcessingEnabled() {
+  auto weak = weak_factory_.GetWeakPtr();
+  const bool keyboard = IsAcceptingKeyboardInput();
+  if (!keyboard)
+    EndInput();
+  if (!weak)
+    return;
+  SetCanProcessEventsWithinSubtree(IsAcceptingPointerInput());
+  SetFocusBehavior(keyboard ? FocusBehavior::ALWAYS : FocusBehavior::NEVER);
+  if (weak && keyboard)
+    BeginInput();
+}
+void ZanInvarTextureViewWin::SetBlurCallback(base::RepeatingClosure callback) {
+  blur_callback_ = std::move(callback);
+}
+
+base::WeakPtr<ui::TextInputClient> ZanInvarTextureViewWin::AsWeakPtr() {
+  return weak_factory_.GetWeakPtr();
+}
+
+void ZanInvarTextureViewWin::OnFocus() {
+  views::View::OnFocus();
+  BeginInput();
+}
+
+void ZanInvarTextureViewWin::BeginInput() {
+  // Views can retain focus while an ancestor hides or the GPU rebinds.
+  if (ime_.focused || !ime_.Begin(IsAcceptingKeyboardInput(), HasFocus()))
+    return;
+  auto weak = weak_factory_.GetWeakPtr();
+  ZanInvarLoader::Get()->inject_focus()(surface_id_, 1);
+  if (!weak || !ime_.focused)
+    return;
+  RenewInputVsyncBurst();
+  if (auto* input = GetInputMethod())
+    input->SetFocusedTextInputClient(this);
+  if (weak)
+    SyncImeState();
+}
+
+void ZanInvarTextureViewWin::EndInput() {
+  if (!ime_.focused)
+    return;
+  auto weak = weak_factory_.GetWeakPtr();
+  const int32_t sid = surface_id_;
+  ++input_generation_;
+  ime_.Detach(GetInputMethod(), this);
+  if (!weak || surface_id_ != sid || ime_.focused)
+    return;
+  RenewInputVsyncBurst();
+  ZanInvarLoader::Get()->inject_focus()(surface_id_, 0);
+}
+
+void ZanInvarTextureViewWin::OnBlur() {
+  const bool notify = ime_.focused;
+  auto weak = weak_factory_.GetWeakPtr();
+  EndInput();
+  if (!weak)
+    return;
+  views::View::OnBlur();
+  if (notify && blur_callback_)
+    blur_callback_.Run();
+}
+
+void ZanInvarTextureViewWin::CancelMarkedText() {
+  // Both callers have cleared the local mark before either side can reenter.
+  auto weak = weak_factory_.GetWeakPtr();
+  const auto sid = surface_id_;
+  if (is_attached())
+    SendText(1, {});
+  if (!weak || !ime_.focused || surface_id_ != sid || HasCompositionText())
+    return;
+  if (auto* input = GetInputMethod();
+      input && input->GetTextInputClient() == this)
+    input->CancelComposition(this);
+}
+
+void ZanInvarTextureViewWin::SyncImeState() {
+  if (!ime_.focused)
+    return;
+  int32_t active = 0;
+  double x = 0, y = 0, w = 0, h = 0;
+  if (!ZanInvarLoader::Get()->get_ime_state()(surface_id_, &active, &x, &y, &w,
+                                              &h))
+    active = 0;
+  gfx::Point origin;
+  if (active)
+    views::View::ConvertPointToScreen(this, &origin);
+  const auto changes = ime_.Update(
+      active != 0, TextureScreenCaret(origin.x(), origin.y(), x, y, w, h));
+  if (changes.canceled_composition) {
+    auto weak = weak_factory_.GetWeakPtr();
+    CancelMarkedText();
+    if (!weak || !ime_.focused || ime_.active)
+      return;
+  }
+  if (!changes.type && !changes.bounds)
+    return;
+  if (changes.type)
+    ++input_generation_;
+  auto* input = GetInputMethod();
+  if (!input || input->GetTextInputClient() != this)
+    return;
+  auto weak = weak_factory_.GetWeakPtr();
+  if (changes.type)
+    input->OnTextInputTypeChanged(this);
+  if (weak && changes.bounds && ime_.focused && GetInputMethod() == input &&
+      input->GetTextInputClient() == this)
+    input->OnCaretBoundsChanged(this);
+}
+
+ui::TextInputType ZanInvarTextureViewWin::GetTextInputType() const {
+  // INFRA-WORKAROUND(invar): mb_embed_get_ime_state in invar@0c10e05c does not
+  // expose ime_action (numeric/password), so active fields report
+  // TEXT_INPUT_TYPE_TEXT; exit once invar exposes ime_action and Zan pins it.
+  return ime_.ReportsTextInput() ? ui::TEXT_INPUT_TYPE_TEXT
+                                 : ui::TEXT_INPUT_TYPE_NONE;
+}
+
+gfx::Rect ZanInvarTextureViewWin::GetCaretBounds() const {
+  const auto& r = ime_.caret;
+  return gfx::Rect(r.x, r.y, r.w, r.h);
+}
+
+bool ZanInvarTextureViewWin::GetCompositionCharacterBounds(
+    size_t index,
+    gfx::Rect* rect) const {
+  // TSF GetTextExt (including Pinyin's zero-length query) needs an anchor
+  // during preedit. Invar exposes one caret, not individual glyph advances.
+  if (!ime_.HasCompositionAnchor(index))
+    return false;
+  *rect = GetCaretBounds();
+  rect->set_width(0);
+  return true;
+}
+
+void ZanInvarTextureViewWin::GetActiveTextInputControlLayoutBounds(
+    std::optional<gfx::Rect>* control,
+    std::optional<gfx::Rect>* selection) {
+  control->reset();
+  selection->reset();
+  if (ime_.active) {
+    *control = GetBoundsInScreen();
+    *selection = GetCaretBounds();
+  }
+}
+
+bool ZanInvarTextureViewWin::GetTextRange(gfx::Range* range) const {
+  if (!ime_.active)
+    return false;
+  *range = gfx::Range(0, ime_.marked.size());
+  return true;
+}
+
+bool ZanInvarTextureViewWin::GetCompositionTextRange(gfx::Range* range) const {
+  return HasCompositionText() && GetTextRange(range);
+}
+
+bool ZanInvarTextureViewWin::GetEditableSelectionRange(
+    gfx::Range* range) const {
+  if (!ime_.active)
+    return false;
+  *range = HasCompositionText() ? composition_selection_ : gfx::Range(0);
+  return true;
+}
+
+bool ZanInvarTextureViewWin::GetTextFromRange(const gfx::Range& range,
+                                              std::u16string* text) const {
+  gfx::Range available;
+  if (!GetTextRange(&available) || !range.IsBoundedBy(available))
+    return false;
+  *text = ime_.marked.substr(range.GetMin(), range.length());
+  return true;
+}
+
+void ZanInvarTextureViewWin::SendText(int kind,
+                                      const std::u16string& text,
+                                      int start,
+                                      int length) {
+  if (!ime_.focused || text.size() > INT32_MAX)
+    return;
+  auto weak = weak_factory_.GetWeakPtr();
+  ZanInvarLoader::Get()->inject_text()(
+      surface_id_, kind, reinterpret_cast<const uint16_t*>(text.data()),
+      static_cast<int32_t>(text.size()), start, length);
+  if (!weak)
+    return;
+  RenewInputVsyncBurst();
+  SyncImeState();
+}
+
+void ZanInvarTextureViewWin::SetCompositionText(const ui::CompositionText& c) {
+  if (!ime_.active || c.text.size() > INT32_MAX)
+    return;
+  const auto sel = ime_.Mark(c.text, c.selection.start(), c.selection.end());
+  composition_selection_ = gfx::Range(sel.start, sel.start + sel.length);
+  SendText(1, c.text, sel.start, sel.length);
+}
+
+size_t ZanInvarTextureViewWin::ConfirmCompositionText(bool) {
+  auto text = ime_.TakeComposition();
+  if (!text.empty())
+    SendText(0, text);
+  return text.size();
+}
+
+void ZanInvarTextureViewWin::ClearCompositionText() {
+  // Invar's Win32 ime_compose(NULL, 0, 0) clears the mark without a commit.
+  if (!ime_.TakeComposition().empty())
+    SendText(1, {});
+}
+
+void ZanInvarTextureViewWin::InsertText(const std::u16string& text,
+                                        InsertTextCursorBehavior) {
+  if (!ime_.active)
+    return;
+  if (text.empty()) {
+    ClearCompositionText();
+    return;
+  }
+  ime_.TakeComposition();
+  SendText(0, text);
+}
+
+void ZanInvarTextureViewWin::InsertChar(const ui::KeyEvent& event) {
+  if (!ShouldInsertTextureChar(event.IsAltDown(), event.IsControlDown(),
+                               event.IsCommandDown(), event.IsAltGrDown()))
+    return;
+  auto text = ime_.Character(event.GetCharacter());
+  if (!text.empty())
+    InsertText(text, InsertTextCursorBehavior::kMoveCursorAfterText);
+}
+
+void ZanInvarTextureViewWin::PasteText(uint64_t generation,
+                                       std::u16string text) {
+  if (generation != input_generation_ || !ime_.focused || text.empty())
+    return;
+  SendText(8, NormalizeTexturePaste(std::move(text)));
+}
+
+namespace {
+int EventMods(const ui::KeyEvent& event) {
+  return TextureKeyMods(event.IsShiftDown(), event.IsControlDown(),
+                        event.IsAltDown(), event.IsCommandDown());
+}
+}  // namespace
+
+TextureKey ZanInvarTextureViewWin::KeyForEvent(
+    const ui::KeyEvent& event) const {
+  const auto vk = static_cast<unsigned>(event.key_code());
+  if (vk >= ime_.held.size() || event.is_char())
+    return {TextureKeyRoute::kIgnore};
+  return RouteTextureKey(vk, EventMods(event), ime_.active,
+                         HasCompositionText(), event.IsAltGrDown(),
+                         ::MapVirtualKeyW(vk, MAPVK_VK_TO_CHAR) & 0x7fff);
+}
+
+bool ZanInvarTextureViewWin::SkipDefaultKeyEventProcessing(
+    const ui::KeyEvent& event) {
+  return ime_.focused &&
+         (event.IsUnicodeKeyCode() ||
+          KeyForEvent(event).SkipDefault(ime_.active, HasCompositionText(),
+                                         event.IsAltGrDown()));
+}
+
+void ZanInvarTextureViewWin::OnKeyEvent(ui::KeyEvent* event) {
+  if (!ime_.focused || event->is_char() || event->IsUnicodeKeyCode())
+    return;
+  const auto vk = static_cast<unsigned>(event->key_code());
+  if (vk >= ime_.held.size())
+    return;
+  const bool up = event->type() == ui::EventType::kKeyReleased;
+  const auto key = KeyForEvent(*event);
+  using R = TextureKeyRoute;
+  int code = key.code;
+  if (up && key.route != R::kModifier) {
+    // Release the original code even if Ctrl or the editor lost focus first.
+    code = std::exchange(ime_.held[vk], 0);
+    if (!code)
+      return;
+  } else if (key.route == R::kBrowser || key.route == R::kIgnore ||
+             key.route == R::kCharacter) {
+    // InputMethodWinBase dispatches WM_CHAR after post-IME key dispatch.
+    if (key.route == R::kCharacter && HasCompositionText())
+      event->SetHandled();
+    return;
+  } else if (key.route == R::kPaste) {
+    event->SetHandled();
+    if (!::IsClipboardFormatAvailable(CF_HDROP) &&
+        !::IsClipboardFormatAvailable(::RegisterClipboardFormatW(L"PNG")) &&
+        !::IsClipboardFormatAvailable(CF_DIB) &&
+        !::IsClipboardFormatAvailable(CF_DIBV5) &&
+        !::IsClipboardFormatAvailable(CF_BITMAP)) {
+      auto* clipboard = ui::Clipboard::GetForCurrentThread();
+      if (!clipboard)
+        return;
+      clipboard->ReadText(
+          ui::ClipboardBuffer::kCopyPaste, std::nullopt,
+          base::BindOnce(&ZanInvarTextureViewWin::PasteText,
+                         weak_factory_.GetWeakPtr(), input_generation_));
+      return;
+    }
+    code = 1000 + 'v';
+  }
+  if (!up)
+    ime_.held[vk] = code;
+  event->SetHandled();
+  auto weak = weak_factory_.GetWeakPtr();
+  // Modifier changes use code 0 on both edges, never an outside key-up.
+  ZanInvarLoader::Get()->inject_key()(
+      surface_id_, code,
+      up ? EventMods(*event) : key.InjectionMods(EventMods(*event)),
+      up && code != 0);
+  if (!weak)
+    return;
+  RenewInputVsyncBurst();
+  SyncImeState();
+}
+
 void ZanInvarTextureViewWin::RenewInputVsyncBurst() {
   const int64_t now_ms =
       (base::TimeTicks::Now() - base::TimeTicks()).InMilliseconds();
@@ -346,8 +681,13 @@ void ZanInvarTextureViewWin::RenewInputVsyncBurst() {
 void ZanInvarTextureViewWin::InjectPointerEvent(const InvarPointerEvent& ev) {
   auto* l = ZanInvarLoader::Get();
   if (surface_id_ <= 0 || !l->is_loaded() || !l->inject_pointer()) return;
+  auto weak = weak_factory_.GetWeakPtr();
   l->inject_pointer()(surface_id_, ev.kind, ev.x, ev.y, ev.button);
+  if (!weak)
+    return;
   RenewInputVsyncBurst();
+  if (ev.kind == 0 || ev.kind == 2)
+    SyncImeState();
 }
 void ZanInvarTextureViewWin::CancelPointerCaptureAndLeave() {
   pointer_state_.CancelAllAndLeave([this](const InvarPointerEvent& ev) {
@@ -362,7 +702,18 @@ bool ZanInvarTextureViewWin::OnMousePressed(const ui::MouseEvent& event) {
   const int32_t btn = MapMouseEventButtonToInvar(event);
   InvarPointerEvent ev;
   if (!pointer_state_.OnDown(btn, event.x(), event.y(), &ev)) return false;
-  InjectPointerEvent(ev);
+  auto weak = weak_factory_.GetWeakPtr();
+  ++input_generation_;
+  if (IsFocusable())
+    RequestFocus();
+  if (weak)
+    BeginInput();
+  if (weak && HasCompositionText()) {
+    ime_.TakeComposition();
+    CancelMarkedText();
+  }
+  if (weak && IsAcceptingPointerInput())
+    InjectPointerEvent(ev);
   return true;
 }
 bool ZanInvarTextureViewWin::OnMouseDragged(const ui::MouseEvent& event) {
@@ -647,9 +998,17 @@ void ZanInvarTextureViewWin::OnInvarTextureReadyThunk(
     return;
   }
   self->StopFirstFrameTimer();
+  auto weak_view = self->weak_factory_.GetWeakPtr();
+  self->SyncImeState();
+  if (!weak_view || self->surface_id_ != sid)
+    return;
   if (!had_active_frame && self->recovery_.has_active_layer_resource) {
     self->SyncEventProcessingEnabled();
+    if (!weak_view || self->surface_id_ != sid)
+      return;
     self->NotifyFrameStateChanged();
+    if (!weak_view || self->surface_id_ != sid)
+      return;
   }
   if (ok) {
     const uint64_t pres_gen = self->recovery_.presentation_gen;
