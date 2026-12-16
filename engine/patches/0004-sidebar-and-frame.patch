@@ -87,7 +87,7 @@ index c5d86ed07676b4a91959662c14c6c4ce0cf7cc82..55919a2ba686fff199a90af6d8c12c26
      ":contents_container_view",
      ":contents_separator",
 diff --git a/chrome/browser/ui/views/frame/browser_view.cc b/chrome/browser/ui/views/frame/browser_view.cc
-index 12c6d09eab416c302c88c92a849fdfd3ae07145c..b978a5cb31092c28524bd736eed51dd9a50faeb0 100644
+index 12c6d09eab416c302c88c92a849fdfd3ae07145c..cd598b1118b817d0e22c616c57e416f71e65159e 100644
 --- a/chrome/browser/ui/views/frame/browser_view.cc
 +++ b/chrome/browser/ui/views/frame/browser_view.cc
 @@ -3,6 +3,14 @@
@@ -606,7 +606,21 @@ index 12c6d09eab416c302c88c92a849fdfd3ae07145c..b978a5cb31092c28524bd736eed51dd9
      // Loading animations are shown in the tab for tabbed windows. Update them
      // even if the tabstrip isn't currently visible so they're in the right
      // state when it returns.
-@@ -5692,6 +5993,46 @@ void BrowserView::LoadAccelerators() {
+@@ -5684,14 +5985,60 @@ void BrowserView::LoadAccelerators() {
+     }
+ #endif
+
++    // Leave F1 to the page. Skip both the browser table and FocusManager.
++    if (entry.command_id == IDC_HELP_PAGE_VIA_KEYBOARD &&
++        zan::IsShellEnabled()) {
++      continue;
++    }
++
+     ui::Accelerator accelerator(entry.keycode, entry.modifiers);
+     accelerator_table_[accelerator] = entry.command_id;
+
+     // Also register with the focus manager.
+     focus_manager->RegisterAccelerator(
          accelerator, ui::AcceleratorManager::kNormalPriority, this);
    }
  
