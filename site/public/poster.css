@@ -1091,8 +1091,7 @@
 }
 
 /* What it is underneath, as night falls: three facts a row each, set large, between lines drawn like the windows
-   above. Each has its mark in line; the updates' row draws the one measured Windows delta against the whole
-   download, to length (15.7 of 216 MB is 7.27%): the whole in line, what actually downloads solid. */
+   above. Each has its mark in line. */
 .spec {
   --wire: rgba(255, 242, 203, 0.32);
   position: relative;
@@ -1124,12 +1123,6 @@
 .spec dt { display: flex; align-items: center; gap: clamp(14px, 1.4vw, 22px); font-size: clamp(26px, 3vw, 48px); font-weight: 750; line-height: 1.05; letter-spacing: -0.015em; color: #ffa069; }
 .spec-ic { flex: none; width: 1.1em; height: 1.1em; fill: none; stroke: #fff2cb; stroke-width: 1.25; stroke-linecap: round; stroke-linejoin: round; opacity: 0.8; }
 .spec dd { margin: 0; max-width: 34ch; color: rgba(255, 242, 203, 0.88); font: 400 clamp(18px, 1.55vw, 24px)/1.45 var(--text); text-wrap: pretty; }
-.delta { display: grid; grid-template-columns: auto minmax(0, 1fr); align-items: end; gap: 10px 20px; margin-top: clamp(22px, 2.4vw, 36px); max-width: 640px; }
-.d-box { position: relative; grid-column: 1 / -1; grid-row: 2; display: block; height: clamp(44px, 4vw, 60px); border-radius: 10px; box-shadow: inset 0 0 0 1.5px var(--wire); }
-.d-box span { position: absolute; right: 14px; top: 50%; translate: 0 -50%; color: rgba(255, 242, 203, 0.7); font: 500 13px/1 var(--text); }
-.d-part { position: absolute; left: 0; top: 0; bottom: 0; width: 7.27%; min-width: 6px; border-radius: 10px 4px 4px 10px; background: #ffa069; }
-.d-say { grid-row: 1; grid-column: 1 / -1; display: grid; grid-template-columns: auto minmax(0, 24ch); align-items: end; gap: 4px 16px; font: 400 14px/1.4 var(--text); color: rgba(255, 242, 203, 0.75); }
-.d-say b { color: #ffa069; font: 400 clamp(40px, 4vw, 64px)/0.9 var(--display); }
 
 /* Mid widths: the sidebar goes compact where the page needs the room */
 @media (max-width: 1099px) {
