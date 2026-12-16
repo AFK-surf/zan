@@ -8,6 +8,10 @@
 #define ZAN_INVAR_CAP_LITTLE_ZAN_BAR (1u << 13)
 #endif
 
+#ifndef ZAN_INVAR_CAP_TOP_TOOLBAR
+#define ZAN_INVAR_CAP_TOP_TOOLBAR (1u << 14)
+#endif
+
 #ifdef ZAN_TEST_ACTION_TRACE
 #include <stdio.h>
 #endif
@@ -668,7 +672,7 @@ ZAN_INVAR_EXPORT uint32_t zan_invar_capabilities(void) {
          ZAN_INVAR_CAP_PEEK_HEADER |
          // (1u << 7) reserved (removed edge_rail)
          ZAN_INVAR_CAP_DRAG_CARD | ZAN_INVAR_CAP_EMPTY_NTP |
-         ZAN_INVAR_CAP_LITTLE_ZAN_BAR
+         ZAN_INVAR_CAP_LITTLE_ZAN_BAR | ZAN_INVAR_CAP_TOP_TOOLBAR
 #if defined(ZAN_HAS_PRESENTED)
          | ZAN_INVAR_CAP_PRESENTED | ZAN_INVAR_CAP_PRESENT_NOW
 #endif
@@ -787,6 +791,34 @@ void zan_bridge_set_drag_rect(int32_t surface_id,
   r.h = (float)h;
   g_hosts[surface_id].vtable.set_drag_rects(g_hosts[surface_id].host_ctx, &r,
                                             (w > 0.0 && h > 0.0) ? 1u : 0u);
+}
+
+void zan_bridge_set_drag_rects2(int32_t surface_id,
+                                double x0,
+                                double y0,
+                                double w0,
+                                double h0,
+                                double x1,
+                                double y1,
+                                double w1,
+                                double h1) {
+  if (surface_id <= 0 || surface_id >= ZAN_MAX_SURFACES ||
+      !g_hosts[surface_id].active ||
+      !g_hosts[surface_id].vtable.set_drag_rects) {
+    return;
+  }
+  ZanInvarRect rects[2] = {0};
+  uint32_t count = 0;
+  if (w0 > 0.0 && h0 > 0.0 && isfinite(x0) && isfinite(y0) && isfinite(w0) &&
+      isfinite(h0)) {
+    rects[count++] = (ZanInvarRect){(float)x0, (float)y0, (float)w0, (float)h0};
+  }
+  if (w1 > 0.0 && h1 > 0.0 && isfinite(x1) && isfinite(y1) && isfinite(w1) &&
+      isfinite(h1)) {
+    rects[count++] = (ZanInvarRect){(float)x1, (float)y1, (float)w1, (float)h1};
+  }
+  g_hosts[surface_id].vtable.set_drag_rects(g_hosts[surface_id].host_ctx, rects,
+                                            count);
 }
 
 // Clip each hole to each remaining strip. Only the middle band needs

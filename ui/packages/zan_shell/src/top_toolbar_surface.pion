@@ -1,0 +1,194 @@
+// Native GPU Arc-style Top Address Toolbar surface (`kind = "top_toolbar"`).
+// Decodes flat JSON snapshots via `std/json`, renders via `shell_ui::build_top_toolbar`,
+// and dispatches upward RPC intents through `invoke_host`.
+
+import "json"
+import "proto"
+import "shell_ui"
+import "signals"
+import "ui"
+import "view"
+
+#derive(Json)
+struct TopToolbarRectParams { x : Int; y : Int; w : Int; h : Int }
+
+#derive(Json)
+struct TopToolbarExtParams { id : String; x : Int; y : Int; w : Int; h : Int }
+
+fn tt_jv_double(m : json::JsonValue, key : String, fallback : Double) -> Double {
+  match json::obj_get(m, key) {
+    Some(json::JsonValue::JInt(n)) => n.to_double()
+    Some(json::JsonValue::JFloat(d)) => d
+    _ => fallback
+  }
+}
+
+fn tt_jv_nonneg_opt(m : json::JsonValue, key : String) -> Option[Double] {
+  match json::obj_get(m, key) {
+    Some(json::JsonValue::JInt(n)) => Some(if n > 0L { n.to_double() } else { 0.0 })
+    Some(json::JsonValue::JFloat(d)) => Some(if d > 0.0 { d } else { 0.0 })
+    _ => None
+  }
+}
+
+fn tt_jv_bool_opt(m : json::JsonValue, key : String) -> Option[Bool] {
+  match json::obj_get(m, key) { Some(json::JsonValue::JBool(b)) => Some(b); _ => None }
+}
+
+fn tt_jv_id_str(m : json::JsonValue, key : String) -> String {
+  match json::obj_get(m, key) {
+    Some(json::JsonValue::JInt(n)) => n.to_string()
+    Some(json::JsonValue::JStr(s)) => s
+    _ => ""
+  }
+}
+
+fn tt_parse_space_theme_val(v : json::JsonValue) -> proto::SpaceTheme {
+  let unset = proto::space_theme_unset()
+  guard v is json::JsonValue::JObj(_) else { return unset }
+  let pts : Array[proto::SpaceThemePoint] = []
+  match json::obj_get(v, "points") {
+    Some(json::JsonValue::JArr(arr)) => {
+      for item in arr {
+        if pts.length() >= proto::SPACE_THEME_MAX_POINTS { break }
+        if item is json::JsonValue::JObj(_) {
+          let p = proto::space_theme_point_at(tt_jv_double(item, "x", 0.5), tt_jv_double(item, "y", 0.5))
+          let rgba = proto::space_theme_parse_hex(jv_str(item, "color", "")).unwrap_or(p.rgba)
+          pts.push(proto::SpaceThemePoint::{ ..p, rgba })
+        }
+      }
+    }
+    _ => ()
+  }
+  let t = proto::SpaceTheme::{ points: pts, mode: proto::space_theme_mode_parse(jv_str(v, "mode", "auto")), grain: unset.grain, intensity: unset.intensity }
+  proto::space_theme_with_intensity(proto::space_theme_with_grain(t, tt_jv_double(v, "grain", unset.grain)), tt_jv_double(v, "intensity", unset.intensity))
+}
+
+fn tt_parse_frame_bg(m : json::JsonValue) -> Int64 {
+  match json::obj_get(m, "frameBg") {
+    Some(json::JsonValue::JStr(hex)) => proto::space_theme_parse_hex(hex).unwrap_or(0L)
+    Some(json::JsonValue::JInt(n)) if n > 0L => n | 0xFFL
+    _ => 0L
+  }
+}
+
+fn tt_parse_extensions(m : json::JsonValue) -> Array[shell_ui::TopToolbarExtension] {
+  let out : Array[shell_ui::TopToolbarExtension] = []
+  match json::obj_get(m, "extensions") {
+    Some(json::JsonValue::JArr(arr)) => {
+      for item in arr {
+        if item is json::JsonValue::JObj(_) {
+          let id = jv_str(item, "id", "")
+          if id == "" { continue }
+          let p = jv_str(item, "iconPng", "")
+          out.push(shell_ui::TopToolbarExtension::{
+            id, name: jv_str(item, "name", id),
+            icon_png: if p != "" { p } else { jv_str(item, "iconKey", "") },
+            badge_text: jv_str(item, "badgeText", ""),
+            active: jv_bool(item, "active", false), enabled: jv_bool(item, "enabled", true),
+          })
+        }
+      }
+    }
+    _ => ()
+  }
+  out
+}
+
+/// Decodes a flat JSON snapshot (or `{"topToolbar":{...}}`) for `kind = "top_toolbar"`,
+/// preserving prior caption insets when the snapshot omits inset fields (explicit 0 clears).
+pub fn parse_top_toolbar_json_preserving(
+  raw : String,
+  prev : shell_ui::TopToolbarState,
+) -> Option[shell_ui::TopToolbarState] {
+  match json::parse(raw) {
+    Ok(root) if root is json::JsonValue::JObj(_) => {
+      let m = match json::obj_get(root, "topToolbar") {
+        Some(sub) if sub is json::JsonValue::JObj(_) => sub
+        _ => root
+      }
+      let empty = shell_ui::TopToolbarState::empty()
+      let active_tab_id = {
+        let a = tt_jv_id_str(m, "activeTabId")
+        if a != "" { a } else { tt_jv_id_str(m, "tabId") }
+      }
+      let url = jv_str(m, "url", jv_str(m, "activeUrl", empty.url))
+      let sec_lvl = jv_str(m, "securityLevel", "")
+      let is_secure = tt_jv_bool_opt(m, "isSecure").unwrap_or(if sec_lvl != "" { sec_lvl == "secure" } else { !url.trim().starts_with("http://") })
+      let dark = tt_jv_bool_opt(m, "dark").unwrap_or(jv_bool(m, "darkMode", jv_bool(root, "darkMode", empty.dark)))
+      let is_mac = tt_jv_bool_opt(m, "isMac").unwrap_or(empty.is_mac)
+      let lead = tt_jv_nonneg_opt(m, "leadingCaptionInset").unwrap_or(tt_jv_nonneg_opt(m, "leadingInset").unwrap_or(prev.leading_caption_inset))
+      let trail = tt_jv_nonneg_opt(m, "trailingCaptionInset").unwrap_or(tt_jv_nonneg_opt(m, "trailingInset").unwrap_or(prev.trailing_caption_inset))
+      let mut space_theme = match json::obj_get(m, "spaceTheme") {
+        Some(st_v) => tt_parse_space_theme_val(st_v)
+        None => proto::space_theme_unset()
+      }
+      if space_theme.is_unset() {
+        match proto::space_theme_parse_hex(jv_str(m, "accentHex", "")) {
+          Some(rgba) => {
+            let (ax, ay) = proto::space_theme_position_of(rgba)
+            space_theme = proto::SpaceTheme::{
+              points: [proto::SpaceThemePoint::{ x: ax, y: ay, rgba }],
+              mode: proto::SpaceThemeMode::Auto, grain: 0.0, intensity: proto::SPACE_THEME_DEFAULT_INTENSITY,
+            }
+          }
+          None => ()
+        }
+      }
+      let frame_bg = tt_parse_frame_bg(m)
+      let is_paper = tt_jv_bool_opt(m, "isPaper").unwrap_or(space_theme.is_unset() && frame_bg == 0L)
+      let split_count = jv_int(m, "splitCount", 0)
+      Some(shell_ui::TopToolbarState::{
+        active_tab_id, url, host: jv_str(m, "host", ""), path: jv_str(m, "path", ""), title: jv_str(m, "title", ""),
+        can_go_back: jv_bool(m, "canGoBack", false), can_go_forward: jv_bool(m, "canGoForward", false),
+        loading: jv_bool(m, "loading", false), is_secure, sidebar_visible: jv_bool(m, "sidebarVisible", true),
+        dark, is_mac, leading_caption_inset: lead, trailing_caption_inset: trail,
+        space_theme, frame_bg, paper_noise: jv_bool(m, "paperNoise", true), is_paper,
+        is_private: jv_bool(m, "isPrivate", jv_bool(m, "isOffTheRecord", false)),
+        window_w: tt_jv_nonneg_opt(m, "windowWidth").unwrap_or(0.0),
+        window_h: tt_jv_nonneg_opt(m, "windowHeight").unwrap_or(0.0),
+        origin_x: tt_jv_double(m, "originX", 0.0), origin_y: tt_jv_double(m, "originY", 0.0),
+        favicon_scope: jv_str(m, "faviconScope", ""), extensions: tt_parse_extensions(m),
+        split_active: jv_bool(m, "splitActive", split_count > 1),
+        split_count: if split_count < 0 { 0 } else { split_count },
+      })
+    }
+    _ => None
+  }
+}
+
+pub fn parse_top_toolbar_json(raw : String) -> Option[shell_ui::TopToolbarState] {
+  parse_top_toolbar_json_preserving(raw, shell_ui::TopToolbarState::empty())
+}
+
+fn tt_rect_json(x : Double, y : Double, w : Double, h : Double) -> String {
+  json::to_string(TopToolbarRectParams::{ x: x.to_int(), y: y.to_int(), w: w.to_int(), h: h.to_int() })
+}
+
+fn tt_ext_json(id : String, x : Double, y : Double, w : Double, h : Double) -> String {
+  json::to_string(TopToolbarExtParams::{ id, x: x.to_int(), y: y.to_int(), w: w.to_int(), h: h.to_int() })
+}
+
+/// Mounts the `kind = "top_toolbar"` surface and forwards every user action to Chromium via `invoke`.
+pub fn build_top_toolbar_surface(
+  root : view::View,
+  state : signals::Signal[shell_ui::TopToolbarState],
+  invoke : (String, String) -> Unit,
+  on_drag_rects~ : Option[(Array[(Double, Double, Double, Double)]) -> Unit] = None,
+) -> Unit {
+  shell_ui::build_top_toolbar(root, state, fn(intent : shell_ui::TopToolbarIntent) -> Unit {
+    match intent {
+      shell_ui::TopToolbarIntent::ToggleSidebar => invoke("toggleSidebar", "{}")
+      shell_ui::TopToolbarIntent::GoBack => invoke("goBack", "{}")
+      shell_ui::TopToolbarIntent::GoForward => invoke("goForward", "{}")
+      shell_ui::TopToolbarIntent::Reload => invoke("reload", "{}")
+      shell_ui::TopToolbarIntent::StopLoading => invoke("stopLoading", "{}")
+      shell_ui::TopToolbarIntent::FocusAddressBar(x, y, w, h) => invoke("focusAddressBar", tt_rect_json(x, y, w, h))
+      shell_ui::TopToolbarIntent::CopyUrl => invoke("copyUrl", "{}")
+      shell_ui::TopToolbarIntent::ToggleSplitView => invoke("toggleSplitView", "{}")
+      shell_ui::TopToolbarIntent::OpenSiteControls(x, y, w, h) => invoke("openSiteControls", tt_rect_json(x, y, w, h))
+      shell_ui::TopToolbarIntent::ActivateExtension(id, x, y, w, h) => invoke("activateExtension", tt_ext_json(id, x, y, w, h))
+      shell_ui::TopToolbarIntent::OpenExtensionsMenu(x, y, w, h) => invoke("openExtensionsMenu", tt_rect_json(x, y, w, h))
+    }
+  }, on_drag_rects=on_drag_rects)
+}

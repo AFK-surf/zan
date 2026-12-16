@@ -1,0 +1,865 @@
+///| Arc-style Top Address Toolbar (`kind = "top_toolbar"`, `⇧⌘D` Show Toolbar):
+///| a compact 40pt frameless bar laid directly onto the active Space's continuous
+///| Paper / gradient + grain ground, with zero bottom divider and zero Chrome pill chrome.
+
+import "codec"
+import "dmath"
+import "headless"
+import "lg"
+import "proto"
+import "signals"
+import "text"
+import "ui"
+import "view"
+
+pub let TOP_TOOLBAR_H : Double = 40.0
+pub let TOP_TOOLBAR_BTN_W : Double = 32.0
+pub let TOP_TOOLBAR_BTN_FACE : Double = 28.0
+pub let TOP_TOOLBAR_BTN_R : Double = 6.0
+pub let TOP_TOOLBAR_URL_R : Double = 7.0
+pub let TOP_TOOLBAR_COPY_FEEDBACK_MS : Double = 1400.0
+pub let TOP_TOOLBAR_MAX_PINNED_EXT : Int = 6
+pub let TOP_TOOLBAR_URL_MIN_W : Double = 88.0
+pub let TOP_TOOLBAR_URL_MAX_W : Double = 520.0
+pub let TOP_TOOLBAR_DRAG_RESERVE_W : Double = 64.0
+let TOP_TOOLBAR_PNG_PREFIX : String = "data:image/png;base64,"
+let TOP_TOOLBAR_PNG_URL_MAX : Int = 65536
+let TOP_TOOLBAR_COPIED_INK_LIGHT : Int64 = 0x0F6B32FFL
+let TOP_TOOLBAR_COPIED_INK_DARK : Int64 = 0x5CE08CFFL
+let TOP_TOOLBAR_COPIED_WASH_LIGHT : Int64 = 0x16A34A1FL
+let TOP_TOOLBAR_COPIED_WASH_DARK : Int64 = 0x4ADE8024L
+
+#derive(Eq)
+pub struct TopToolbarExtension {
+  pub id : String
+  pub name : String
+  pub icon_png : String
+  pub badge_text : String
+  pub active : Bool
+  pub enabled : Bool
+}
+
+#derive(Eq)
+pub struct TopToolbarState {
+  pub active_tab_id : String
+  pub url : String
+  pub host : String
+  pub path : String
+  pub title : String
+  pub can_go_back : Bool
+  pub can_go_forward : Bool
+  pub loading : Bool
+  pub is_secure : Bool
+  pub sidebar_visible : Bool
+  pub dark : Bool
+  pub is_mac : Bool
+  pub leading_caption_inset : Double
+  pub trailing_caption_inset : Double
+  pub space_theme : proto::SpaceTheme
+  pub frame_bg : Int64
+  pub paper_noise : Bool
+  pub is_paper : Bool
+  pub is_private : Bool
+  pub window_w : Double
+  pub window_h : Double
+  pub origin_x : Double
+  pub origin_y : Double
+  pub favicon_scope : String
+  pub extensions : Array[TopToolbarExtension]
+  pub split_active : Bool
+  pub split_count : Int
+}
+
+pub fn TopToolbarState::empty() -> TopToolbarState {
+  TopToolbarState::{
+    active_tab_id: "", url: "", host: "", path: "", title: "",
+    can_go_back: false, can_go_forward: false, loading: false, is_secure: true,
+    sidebar_visible: true, dark: false, is_mac: proto::keys_are_macos(ui::platform()),
+    leading_caption_inset: 0.0, trailing_caption_inset: 0.0,
+    space_theme: proto::space_theme_unset(), frame_bg: 0L,
+    paper_noise: true, is_paper: true, is_private: false,
+    window_w: 0.0, window_h: 0.0, origin_x: 0.0, origin_y: 0.0,
+    favicon_scope: "", extensions: [], split_active: false, split_count: 0,
+  }
+}
+
+pub enum TopToolbarIntent {
+  ToggleSidebar
+  GoBack
+  GoForward
+  Reload
+  StopLoading
+  FocusAddressBar(Double, Double, Double, Double)
+  CopyUrl
+  ToggleSplitView
+  OpenSiteControls(Double, Double, Double, Double)
+  ActivateExtension(String, Double, Double, Double, Double)
+  OpenExtensionsMenu(Double, Double, Double, Double)
+}
+
+#derive(Eq)
+pub struct TopToolbarLayout {
+  pub lead : Double
+  pub trail : Double
+  pub btn_w : Double
+  pub gap_l : Double
+  pub spacer_min : Double
+  pub url_min_w : Double
+  pub show_addr : Bool
+  pub show_sidebar_toggle : Bool
+  pub show_copy : Bool
+  pub show_copy_word : Bool
+  pub show_split : Bool
+  pub show_more : Bool
+  pub visible_ext_count : Int
+  pub overflow_ext_count : Int
+  pub url_max_w : Double
+}
+
+pub fn top_toolbar_tab_key(s : TopToolbarState) -> String {
+  let tid = s.active_tab_id.trim()
+  if tid != "" { "tab:" + tid } else { "url:" + s.url }
+}
+
+pub fn top_toolbar_badge_label(raw : String) -> String {
+  let s = raw.trim()
+  let n = s.length()
+  if n == 0 { return "" }
+  let mut all_digits = true
+  for i in 0..<n {
+    let c = s.code_unit_at(i).to_int()
+    if c < 0x30 || c > 0x39 { all_digits = false; break }
+  }
+  if all_digits && n > 2 { return "99+" }
+  if n <= 3 { return s }
+  let mut cut = 3
+  let last = s.code_unit_at(cut - 1).to_int()
+  if last >= 0xD800 && last <= 0xDBFF { cut -= 1 }
+  if cut > 0 { s.slice(0, cut) } else { s.slice(0, 2) }
+}
+
+pub fn top_toolbar_effective_dark(s : TopToolbarState) -> Bool {
+  if s.is_private { return true }
+  match s.space_theme.mode {
+    proto::SpaceThemeMode::Light => false
+    proto::SpaceThemeMode::Dark => true
+    proto::SpaceThemeMode::Auto => s.dark
+  }
+}
+
+pub fn top_toolbar_uses_paper(s : TopToolbarState) -> Bool {
+  if s.is_private || s.frame_bg != 0L { return false }
+  if s.space_theme.is_unset() { s.is_paper } else { space_theme_is_paper(s.space_theme) }
+}
+
+pub fn top_toolbar_frame_stops(s : TopToolbarState) -> Array[Int64] {
+  if s.is_private { return [SHELL_PRIVATE_FRAME] }
+  let dark = top_toolbar_effective_dark(s)
+  if s.frame_bg != 0L { return [s.frame_bg | 0xFFL] }
+  if !s.space_theme.is_unset() { return st_stops_of(s.space_theme, dark) }
+  [st_paper(dark)]
+}
+
+pub fn top_toolbar_url_display(s : TopToolbarState) -> (String, String, Bool) {
+  let host_in = s.host.trim()
+  if host_in != "" {
+    let path_in = s.path.trim()
+    return (host_in, if path_in == "/" { "" } else { path_in }, false)
+  }
+  let raw = s.url.trim()
+  if raw == "" || raw == "about:blank" || raw == "chrome://newtab/" || raw == "chrome://newtab" {
+    let t = s.title.trim()
+    if t != "" && t != "New Tab" { return (t, "", true) }
+    return ("Search or enter URL", "", true)
+  }
+  let (h, p) = shell_url_parts(raw)
+  if h != "" { (h, p, false) } else if p != "" { (p, "", false) } else { (raw, "", false) }
+}
+
+pub fn top_toolbar_url_copyable(s : TopToolbarState) -> Bool {
+  let u = s.url.trim()
+  u != "" && u != "about:blank" && u != "chrome://newtab/" && u != "chrome://newtab"
+}
+
+fn top_toolbar_url_insecure(s : TopToolbarState) -> Bool {
+  !s.is_secure && s.url.trim().starts_with("http://")
+}
+
+///| Responsive width budget: prioritizes caption insets, nav, core domain, Site Controls,
+///| overflow `…` (when extensions exist), Copy Link, Split View, then pinned extensions.
+pub fn top_toolbar_layout(s : TopToolbarState, width : Double) -> TopToolbarLayout {
+  let w = if width > 0.0 { width } else { 1200.0 }
+  let lead = dmath::max(SP_8, if s.leading_caption_inset > 0.0 { s.leading_caption_inset } else { 0.0 })
+  let trail = dmath::max(SP_8, if s.trailing_caption_inset > 0.0 { s.trailing_caption_inset } else { 0.0 })
+  let show_sidebar_toggle = !s.sidebar_visible
+  let left_n = (if show_sidebar_toggle { 1 } else { 0 }) + 3
+  let inner = dmath::max(0.0, w - lead - trail)
+  let need_std = (left_n + 1).to_double() * TOP_TOOLBAR_BTN_W + SP_6 + SP_8 + 40.0
+  let compact = inner < need_std
+  let btn_w = if compact { TOP_TOOLBAR_BTN_FACE } else { TOP_TOOLBAR_BTN_W }
+  let mut gap_l = if compact { 2.0 } else { SP_6 }
+  let spacer_min = if compact { 0.0 } else { SP_8 }
+  let core_btns_w = (left_n + 1).to_double() * btn_w
+  let avail_for_addr = inner - core_btns_w - gap_l - spacer_min
+  let show_addr = avail_for_addr >= 24.0
+  if !show_addr { gap_l = 0.0 }
+  let url_min_w = if !show_addr { 0.0 } else { dmath::clamp(avail_for_addr, 24.0, 40.0) }
+  let mut rem = inner - core_btns_w - gap_l - spacer_min - TOP_TOOLBAR_URL_MIN_W
+  let ext_total = s.extensions.length()
+  let mut show_more = false
+  if ext_total > 0 && rem >= btn_w { show_more = true; rem -= btn_w }
+  let mut show_copy = false
+  if rem >= btn_w { show_copy = true; rem -= btn_w }
+  let mut show_split = false
+  if rem >= btn_w { show_split = true; rem -= btn_w }
+  if !show_more && rem >= btn_w { show_more = true; rem -= btn_w }
+  let mut visible_ext_count = 0
+  if ext_total > 0 && rem >= btn_w {
+    let cap = if ext_total < TOP_TOOLBAR_MAX_PINNED_EXT { ext_total } else { TOP_TOOLBAR_MAX_PINNED_EXT }
+    let fit = (rem / btn_w).to_int()
+    visible_ext_count = if fit < cap { fit } else { cap }
+    rem -= visible_ext_count.to_double() * btn_w
+  }
+  let show_copy_word = show_copy && rem >= 80.0
+  let right_btns = 1 + (if show_copy { 1 } else { 0 }) + (if show_split { 1 } else { 0 }) + (if show_more { 1 } else { 0 }) + visible_ext_count
+  let avail_mid = dmath::max(0.0, inner - (left_n + right_btns).to_double() * btn_w - gap_l - spacer_min)
+  let url_budget = if avail_mid >= TOP_TOOLBAR_URL_MIN_W + TOP_TOOLBAR_DRAG_RESERVE_W + 48.0 { avail_mid - TOP_TOOLBAR_DRAG_RESERVE_W } else { avail_mid }
+  let url_max_w = if !show_addr { 0.0 } else { dmath::clamp(url_budget, url_min_w, TOP_TOOLBAR_URL_MAX_W) }
+  TopToolbarLayout::{
+    lead, trail, btn_w, gap_l, spacer_min, url_min_w, show_addr,
+    show_sidebar_toggle, show_copy, show_copy_word, show_split, show_more,
+    visible_ext_count, overflow_ext_count: ext_total - visible_ext_count, url_max_w,
+  }
+}
+
+pub fn top_toolbar_png_bytes(src : String) -> Option[Bytes] {
+  let n = TOP_TOOLBAR_PNG_PREFIX.length()
+  if src.length() <= n || src.length() > TOP_TOOLBAR_PNG_URL_MAX || !src.starts_with(TOP_TOOLBAR_PNG_PREFIX) { return None }
+  match codec::from_base64_exact(src.slice(n, src.length())) {
+    Some(b) if b.length() >= 8 && b[0] == 0x89.to_byte() && b[1] == 0x50.to_byte() && b[2] == 0x4E.to_byte() && b[3] == 0x47.to_byte() => Some(b)
+    _ => None
+  }
+}
+
+let top_toolbar_ext_img_seq : signals::Ref[Int] = ui::ref_new(0)
+
+fn top_toolbar_base_bgs(stops : Array[Int64]) -> Array[Int64] {
+  let out : Array[Int64] = []
+  let n = stops.length()
+  for c in stops { out.push(c | 0xFFL) }
+  if n >= 2 {
+    let a = stops[0] | 0xFFL
+    let z = stops[n - 1] | 0xFFL
+    out.push(shell_mix(a, z, 0.5))
+    if n >= 3 {
+      let m = stops[1] | 0xFFL
+      out.push(shell_mix(a, m, 0.5))
+      out.push(shell_mix(m, z, 0.5))
+    }
+  }
+  out
+}
+
+fn top_toolbar_composite_bgs(bases : Array[Int64], washes : Array[Int64]) -> Array[Int64] {
+  let out : Array[Int64] = []
+  for b in bases {
+    for w in washes { out.push(if w == 0L { b } else { lg::over(b, w) }) }
+  }
+  out
+}
+
+pub fn top_toolbar_eff_contrast(fg : Int64, bg : Int64) -> Double {
+  let eff = if (fg & 0xFFL) == 0xFFL { fg } else { lg::over(bg, fg) }
+  ui::contrast_ratio(eff, bg)
+}
+
+fn top_toolbar_min_contrast(ink : Int64, bgs : Array[Int64]) -> Double {
+  let mut best = 21.0
+  for bg in bgs { let r = top_toolbar_eff_contrast(ink, bg); if r < best { best = r } }
+  best
+}
+
+fn top_toolbar_pick_ink(cands : Array[Int64], bgs : Array[Int64]) -> (Int64, Double) {
+  let mut best_c = cands[0]; let mut best_r = -1.0
+  for c in cands {
+    let r = top_toolbar_min_contrast(c, bgs)
+    if r >= 4.65 { return (c, r) }
+    if r > best_r { best_c = c; best_r = r }
+  }
+  (best_c, best_r)
+}
+
+fn top_toolbar_try_palette(s : TopToolbarState, bases : Array[Int64], bg_dark : Bool) -> (Bool, Int64, Int64, Int64) {
+  let h_w = if s.is_private { SHELL_PRIVATE_HOVER } else { shell_wash_hover(bg_dark) }
+  let a_w = if s.is_private { SHELL_PRIVATE_SELECTED } else if bg_dark { 0xFFFFFF26L } else { 0xFFFFFF8CL }
+  let m_w = shell_wash(bg_dark)
+  let c_w = if bg_dark { TOP_TOOLBAR_COPIED_WASH_DARK } else { TOP_TOOLBAR_COPIED_WASH_LIGHT }
+  let all_bgs = top_toolbar_composite_bgs(bases, [0L, h_w, a_w, m_w, lg::over(h_w, m_w)])
+  let copy_bgs = top_toolbar_composite_bgs(bases, [0L, c_w, h_w])
+  let p_cands = if bg_dark { [shell_frame_ink(true), 0xE8ECF2FFL, 0xFFFFFFFFL, 0x111822FFL, 0x000000FFL] } else { [shell_frame_ink(false), 0x111822FFL, 0x000000FFL, 0xE8ECF2FFL, 0xFFFFFFFFL] }
+  let s_cands = if bg_dark { [shell_frame_ink_secondary(true), 0xC8CED8FFL, 0xE8ECF2FFL, 0xFFFFFFFFL, 0x383C42FFL, 0x000000FFL] } else { [shell_frame_ink_secondary(false), 0x383C42FFL, 0x111822FFL, 0x000000FFL, 0xC8CED8FFL, 0xFFFFFFFFL] }
+  let c_cands = if bg_dark { [TOP_TOOLBAR_COPIED_INK_DARK, 0x86EFACFFL, 0xFFFFFFFFL, 0x000000FFL] } else { [TOP_TOOLBAR_COPIED_INK_LIGHT, 0x084F23FFL, 0x000000FFL, 0xFFFFFFFFL] }
+  let (pi, pr) = top_toolbar_pick_ink(p_cands, all_bgs)
+  let (si, sr) = top_toolbar_pick_ink(s_cands, all_bgs)
+  let (ci, cr) = top_toolbar_pick_ink(c_cands, copy_bgs)
+  (pr >= 4.65 && sr >= 4.65 && cr >= 4.65, pi, si, ci)
+}
+
+pub fn top_toolbar_compute_palette(s : TopToolbarState) -> (Bool, Bool, Int64, Int64, Int64, Int64, Int64) {
+  let dark = top_toolbar_effective_dark(s)
+  let bases = top_toolbar_base_bgs(top_toolbar_frame_stops(s))
+  let pref_dark = ui::contrast_ratio(0xFFFFFFFFL, bases[0]) > ui::contrast_ratio(0x000000FFL, bases[0])
+  let bg_pill = tt_badge_ground(dark)
+  let (ok0, pi0, si0, ci0) = top_toolbar_try_palette(s, bases, pref_dark)
+  if ok0 { return (dark, pref_dark, pi0, si0, ci0, 0L, bg_pill) }
+  let (ok1, pi1, si1, ci1) = top_toolbar_try_palette(s, bases, !pref_dark)
+  if ok1 { return (dark, !pref_dark, pi1, si1, ci1, 0L, bg_pill) }
+  let veils : Array[(Int64, Bool)] = if pref_dark { [(0x00000038L, true), (0xFFFFFF38L, false), (0x14161ADCL, true), (0xFFFFFFDCL, false)] } else { [(0xFFFFFF38L, false), (0x00000038L, true), (0xFFFFFFDCL, false), (0x14161ADCL, true)] }
+  for pair in veils {
+    let (v, vd) = pair
+    let (okv, piv, siv, civ) = top_toolbar_try_palette(s, top_toolbar_composite_bgs(bases, [v]), vd)
+    if okv { return (dark, vd, piv, siv, civ, v, bg_pill) }
+  }
+  let fallback_v = if pref_dark { 0x14161AE8L } else { 0xFFFFFFE8L }
+  let (_, pif, sif, cif) = top_toolbar_try_palette(s, top_toolbar_composite_bgs(bases, [fallback_v]), pref_dark)
+  (dark, pref_dark, pif, sif, cif, fallback_v, bg_pill)
+}
+
+fn top_toolbar_btn_wash(bg_dark : Bool, is_private : Bool, hover : Double, active : Double) -> Int64 {
+  let h_wash = if is_private { SHELL_PRIVATE_HOVER } else { shell_wash_hover(bg_dark) }
+  let a_wash = if is_private { SHELL_PRIVATE_SELECTED } else if bg_dark { 0xFFFFFF26L } else { 0xFFFFFF8CL }
+  lg::over(lg::alpha(h_wash, hover * (1.0 - active)), lg::alpha(a_wash, active))
+}
+
+fn top_toolbar_ext_initial(name : String) -> String {
+  let n = name.trim()
+  if n.length() == 0 { return "E" }
+  let c = n.code_unit_at(0).to_int()
+  if c >= 0x61 && c <= 0x7A { SHELL_MONOGRAM_UPPER[c - 0x61] } else { n.slice(0, 1) }
+}
+
+fn tt_badge_ground(dark : Bool) -> Int64 {
+  let c = lg::prominent_accent_fill(lg::surface_for(dark).accent, high_contrast=true, dark=dark)
+  if ui::contrast_ratio(0xFFFFFFFFL, c) >= 4.5 { c } else { 0x0052A3FFL }
+}
+
+///| Per-field reactive theme signals: only written when a field changes (keeps fan-out strictly O(1)).
+struct TopToolbarTheme {
+  dark : signals::Signal[Bool]
+  bg_dark : signals::Signal[Bool]
+  is_private : signals::Signal[Bool]
+  primary_ink : signals::Signal[Int64]
+  secondary_ink : signals::Signal[Int64]
+  copied_ink : signals::Signal[Int64]
+  bar_veil : signals::Signal[Int64]
+  badge_ground : signals::Signal[Int64]
+}
+
+fn TopToolbarTheme::new(s : TopToolbarState) -> TopToolbarTheme {
+  let (d, bd, pi, si, ci, bv, bg) = top_toolbar_compute_palette(s)
+  TopToolbarTheme::{
+    dark: signals::signal(d), bg_dark: signals::signal(bd), is_private: signals::signal(s.is_private),
+    primary_ink: signals::signal(pi), secondary_ink: signals::signal(si),
+    copied_ink: signals::signal(ci), bar_veil: signals::signal(bv), badge_ground: signals::signal(bg),
+  }
+}
+
+fn TopToolbarTheme::sync(self : TopToolbarTheme, s : TopToolbarState) -> Unit {
+  let (d, bd, pi, si, ci, bv, bg) = top_toolbar_compute_palette(s)
+  if self.dark.untracked() != d { self.dark.set(d) }
+  if self.bg_dark.untracked() != bd { self.bg_dark.set(bd) }
+  if self.is_private.untracked() != s.is_private { self.is_private.set(s.is_private) }
+  if self.primary_ink.untracked() != pi { self.primary_ink.set(pi) }
+  if self.secondary_ink.untracked() != si { self.secondary_ink.set(si) }
+  if self.copied_ink.untracked() != ci { self.copied_ink.set(ci) }
+  if self.bar_veil.untracked() != bv { self.bar_veil.set(bv) }
+  if self.badge_ground.untracked() != bg { self.badge_ground.set(bg) }
+}
+
+fn build_top_toolbar_ground(
+  root : view::View,
+  stops_s : signals::Signal[Array[Int64]],
+  paper_s : signals::Signal[Bool],
+  dark_s : signals::Signal[Bool],
+  paper_noise_s : signals::Signal[Bool],
+  grain_alpha_s : signals::Signal[Double],
+  frame_geom_s : signals::Signal[(Double, Double, Double, Double)],
+) -> Unit {
+  let stops = fn() -> Array[Int64] { stops_s.get() }
+  let paper = fn() -> Bool { paper_s.get() }
+  let dark = fn() -> Bool { dark_s.get() }
+  let size = fn() -> (Double, Double) { let _ = root.laid_size_told(); root.laid_size() }
+  let full_frame = fn() -> (Double, Double, Double, Double) {
+    let (ox, oy, sw, sh) = frame_geom_s.get()
+    let (lw, lh) = size()
+    space_theme_full_frame((ox, oy, if sw > 0.0 { sw } else { lw }, if sh > 0.0 { sh } else { dmath::max(lh, 720.0) }), lw, lh, paper())
+  }
+  let full_origin = fn() -> (Double, Double) { let (ox, oy, _, _) = full_frame(); (ox, oy) }
+  let full_size = fn() -> (Double, Double) { let (_, _, fw, fh) = full_frame(); (fw, fh) }
+  let _ = root.box(fn(layer : view::View) -> Unit {
+    let _ = layer.over(true).points(false).clips(true)
+    let _ = layer.box(fn(canvas : view::View) -> Unit {
+      let _ = canvas.over(true).points(false).width(fn() { Some(full_size().0) }).height(fn() { Some(full_size().1) })
+      .offset(fn() { let (ox, oy) = full_origin(); (-ox, -oy) })
+      canvas.show(fn() { stops().length() >= 2 }, at_once=true, fn(g : view::View) -> Unit {
+        let _ = g.over(true).points(false).fades(fn() { (full_size().0, SP_0, SP_0, SP_0) })
+        let _ = g.box(fn(solid : view::View) -> Unit {
+          let _ = solid.over(true).points(false).ground(fn() { let s = stops(); s[s.length() - 1] })
+        })
+      })
+      canvas.show(fn() { stops().length() >= 3 }, at_once=true, fn(g : view::View) -> Unit {
+        let _ = g.over(true).points(false).fades(fn() { (SP_0, full_size().1, SP_0, SP_0) })
+        let _ = g.box(fn(solid : view::View) -> Unit {
+          let _ = solid.over(true).points(false).ground(fn() { let s = stops(); if s.length() >= 3 { s[1] } else { s[0] } })
+        })
+      })
+      canvas.show(paper, at_once=true, fn(p : view::View) -> Unit {
+        let key = fn(d : Bool) { if d { "zan-sidebar-paper-dark" } else { "zan-sidebar-paper-light" } }
+        let register = fn() { let d = dark(); let k = key(d); if !ui::has_image(k) { ui::add_image(k, sidebar_paper_png(d)) } }
+        register()
+        p.reacts(dark, fn(_d : Bool) { register() }, at_start=false)
+        let hook = ui::on_before_frame(register)
+        let _ = p.owns(fn() { ui::remove_before_frame(hook) })
+        let _ = p.over(true).points(false).image(fn() { Some((key(dark()), "", 0)) })
+      })
+    })
+    layer.show(fn() { paper() && paper_noise_s.get() }, at_once=true, fn(grain : view::View) {
+      st_grain_tiles(grain, size, fn() { 1.0 }, paper=true, origin=full_origin)
+    })
+    layer.show(fn() { !paper() && paper_noise_s.get() && grain_alpha_s.get() > 0.0 }, at_once=true, fn(gr : view::View) {
+      st_grain_tiles(gr, size, fn() { grain_alpha_s.get() }, origin=full_origin)
+    })
+  })
+}
+
+fn top_toolbar_icon_btn(
+  parent : view::View,
+  th : TopToolbarTheme,
+  btn_w_c : signals::Computed[Double],
+  label_by : () -> String,
+  icon_by : () -> String,
+  on_press : (view::View) -> Unit,
+  active~ : () -> Bool = fn() { false },
+  disabled~ : () -> Bool = fn() { false },
+  spin? : ShellSpin,
+  icon_size~ : Double = IC_MD,
+) -> view::View {
+  let dark_by = fn() { th.bg_dark.get() }
+  headless::button(parent, label_by, fn(v : view::View) -> Unit { if !signals::untracked(disabled) { on_press(v) } }, disabled=disabled, fn(b : view::View, btn : headless::Button) -> Unit {
+    let hover_t = shell_fade_asym(b, fn() { (btn.hovered() || btn.pressed()) && !disabled() })
+    let act_t = shell_fade(b, active, duration_ms=MO_KEY_MS)
+    let _ = b.width(fn() { Some(btn_w_c.get()) }).height(TOP_TOOLBAR_H).rigid().center().moves_window(false)
+    let _ = b.box(fn(face : view::View) -> Unit {
+      let _ = face.width(TOP_TOOLBAR_BTN_FACE).height(TOP_TOOLBAR_BTN_FACE).radius(TOP_TOOLBAR_BTN_R).points(false).center()
+      .ground(fn() { top_toolbar_btn_wash(th.bg_dark.get(), th.is_private.get(), hover_t(), act_t()) })
+      shell_press(face, fn() { btn.pressed() && !disabled() })
+      shell_focus_ring(face, fn() { btn.focus_shown() }, TOP_TOOLBAR_BTN_R, dark_by=dark_by)
+      let glyph = shell_icon_by(face, icon_by, size=icon_size, color_by=fn() {
+        let sec = th.secondary_ink.get()
+        if disabled() { lg::alpha(sec, 0.36) } else { shell_mix(sec, th.primary_ink.get(), act_t()) }
+      })
+      match spin { Some(sp) => sp.on(glyph); None => () }
+    })
+  })
+}
+
+fn build_top_toolbar_address(
+  parent : view::View,
+  th : TopToolbarTheme,
+  url_disp_s : signals::Signal[(String, String, Bool)],
+  insecure_s : signals::Signal[Bool],
+  url_min_w_c : signals::Computed[Double],
+  url_max_w_c : signals::Computed[Double],
+  addr_ref : signals::Ref[Option[view::View]],
+  emit : (TopToolbarIntent) -> Unit,
+) -> Unit {
+  let dark_by = fn() { th.bg_dark.get() }
+  let _ = headless::button(parent, fn() { "Address Bar" }, fn(v : view::View) -> Unit {
+    let (x, y, w, h) = v.placed_window_now()
+    emit(TopToolbarIntent::FocusAddressBar(x, y, w, h))
+  }, fn(b : view::View, btn : headless::Button) -> Unit {
+    addr_ref.v = Some(b)
+    let _ = b.owns(fn() { addr_ref.v = None })
+    let hover_t = shell_fade_asym(b, fn() { btn.hovered() || btn.pressed() })
+    let _ = b.height(TOP_TOOLBAR_H).min_width(fn() { Some(url_min_w_c.get()) }).max_width(fn() { Some(url_max_w_c.get()) }).shrink(1.0)
+    .row(true).lines_up(Some(view::Along::Middle)).moves_window(false)
+    let _ = b.box(fn(face : view::View) -> Unit {
+      let _ = face.height(TOP_TOOLBAR_BTN_FACE).min_width(0.0).shrink(1.0).row(true).lines_up(Some(view::Along::Middle))
+      .padding(fn() { let h = if url_max_w_c.get() < 72.0 { SP_6 } else { SP_8 }; (h, SP_0, h, SP_0) })
+      .gap(5.0).radius(TOP_TOOLBAR_URL_R).clips(true).points(false)
+      .ground(fn() {
+        let wash = if th.is_private.get() { SHELL_PRIVATE_HOVER } else { shell_wash_hover(th.bg_dark.get()) }
+        lg::alpha(wash, hover_t())
+      })
+      shell_press(face, fn() { btn.pressed() }, sink=0.015)
+      shell_focus_ring(face, fn() { btn.focus_shown() }, TOP_TOOLBAR_URL_R, dark_by=dark_by)
+      face.show(fn() { insecure_s.get() }, at_once=true, fn(warn : view::View) -> Unit {
+        let _ = warn.rigid().center().points(false)
+        let _ = shell_icon(warn, ICON_SHIELD, size=13.0, color_by=fn() { th.secondary_ink.get() })
+      })
+      let _ = face.box(fn(tw : view::View) -> Unit {
+        let _ = tw.shrink(1.0).min_width(0.0).points(false)
+        .words_runs(fn() {
+          let (primary, secondary, is_placeholder) = url_disp_s.get()
+          let p_ink = if is_placeholder { th.secondary_ink.get() } else { th.primary_ink.get() }
+          let p_weight = if is_placeholder { 400 } else { 500 }
+          if secondary != "" {
+            [view::words_run(primary, weight=p_weight, ink=p_ink), view::words_run(secondary, weight=400, ink=th.secondary_ink.get())]
+          } else {
+            [view::words_run(primary, weight=p_weight, ink=p_ink)]
+          }
+        }, look=view::WordsLook::of(TX_BODY, weight=500, wrap=true, max_lines=1))
+        .ink(fn() {
+          let (_, sec, ph) = url_disp_s.get()
+          if ph || sec != "" { th.secondary_ink.get() } else { th.primary_ink.get() }
+        })
+        .allow_ellipsis(true)
+      })
+    })
+  })
+}
+
+fn build_top_toolbar_copy_btn(
+  parent : view::View,
+  th : TopToolbarTheme,
+  btn_w_c : signals::Computed[Double],
+  tab_key_s : signals::Signal[String],
+  url_s : signals::Signal[String],
+  copyable_s : signals::Signal[Bool],
+  show_copy_word_c : signals::Computed[Bool],
+  emit : (TopToolbarIntent) -> Unit,
+) -> Unit {
+  let dark_by = fn() { th.bg_dark.get() }
+  let copied = signals::signal(false)
+  let copy_gen = signals::ref_new(0)
+  let copy_cancel : signals::Ref[() -> Unit] = signals::ref_new(fn() { () })
+  let clear_copy = fn() -> Unit {
+    copy_gen.v += 1
+    let stop = copy_cancel.v
+    copy_cancel.v = fn() { () }
+    stop()
+    copied.set(false)
+  }
+  let disabled = fn() { !copyable_s.get() }
+  let _ = headless::button(parent, fn() { if copied.get() { "Copied Link" } else { "Copy Link" } }, fn(v : view::View) -> Unit {
+    if signals::untracked(disabled) { return }
+    (copy_cancel.v)()
+    copy_gen.v += 1
+    let gen = copy_gen.v
+    copied.set(true)
+    copy_cancel.v = v.at_moment(v.cause_at() + TOP_TOOLBAR_COPY_FEEDBACK_MS, fn() {
+      if copy_gen.v == gen { copy_cancel.v = fn() { () }; copied.set(false) }
+    })
+    emit(TopToolbarIntent::CopyUrl)
+  }, disabled=disabled, fn(b : view::View, btn : headless::Button) -> Unit {
+    let _ = b.owns(fn() { let stop = copy_cancel.v; copy_cancel.v = fn() { () }; stop() })
+    b.reacts(fn() { (tab_key_s.get(), url_s.get()) }, fn(_k : (String, String)) -> Unit { clear_copy() }, at_start=false)
+    let hover_t = shell_fade_asym(b, fn() { (btn.hovered() || btn.pressed()) && !disabled() })
+    let copied_t = shell_fade(b, fn() { copied.get() }, duration_ms=MO_KEY_MS)
+    let show_word = fn() { copied.get() && show_copy_word_c.get() }
+    let _ = b.min_width(fn() { Some(btn_w_c.get()) }).height(TOP_TOOLBAR_H)
+    .padding(fn() { if show_word() { (SP_2, SP_0, SP_2, SP_0) } else { (SP_0, SP_0, SP_0, SP_0) } })
+    .rigid().center().moves_window(false)
+    let _ = b.box(fn(face : view::View) -> Unit {
+      let _ = face.min_width(TOP_TOOLBAR_BTN_FACE).height(TOP_TOOLBAR_BTN_FACE)
+      .padding(fn() { if show_word() { (SP_8, SP_0, SP_8, SP_0) } else { (SP_0, SP_0, SP_0, SP_0) } })
+      .row(true).gap(fn() { if show_word() { SP_4 } else { SP_0 } }).radius(TOP_TOOLBAR_BTN_R).points(false).center()
+      .ground(fn() {
+        let d = th.bg_dark.get()
+        let rest_hover = if th.is_private.get() { SHELL_PRIVATE_HOVER } else { shell_wash_hover(d) }
+        let c_wash = if d { TOP_TOOLBAR_COPIED_WASH_DARK } else { TOP_TOOLBAR_COPIED_WASH_LIGHT }
+        lg::over(lg::alpha(rest_hover, hover_t() * (1.0 - copied_t())), lg::alpha(c_wash, copied_t()))
+      })
+      shell_press(face, fn() { btn.pressed() && !disabled() })
+      shell_focus_ring(face, fn() { btn.focus_shown() }, TOP_TOOLBAR_BTN_R, dark_by=dark_by)
+      let _ = shell_icon_by(face, fn() { if copied.get() { ICON_CHECK } else { ICON_LINK } }, size=15.0, color_by=fn() {
+        let sec = th.secondary_ink.get()
+        if disabled() { lg::alpha(sec, 0.36) } else { shell_mix(sec, th.copied_ink.get(), copied_t()) }
+      })
+      face.show(show_word, at_once=true, fn(word : view::View) -> Unit {
+        let _ = word.rigid().points(false)
+        let _ = <ui::Text in={word} size={11.5} weight={500} lines={1} color_by=>{th.copied_ink.get()} text={"Copied"} />
+      })
+    })
+  })
+}
+
+fn build_top_toolbar_ext_btn(
+  slot : view::View,
+  th : TopToolbarTheme,
+  btn_w_c : signals::Computed[Double],
+  favicon_scope_s : signals::Signal[String],
+  ext_sig : signals::Signal[TopToolbarExtension],
+  emit : (TopToolbarIntent) -> Unit,
+) -> Unit {
+  let dark_by = fn() { th.bg_dark.get() }
+  let inline_key : signals::Signal[String] = signals::signal("")
+  let _ = slot.rigid().moves_window(false)
+  slot.reacts(fn() { ext_sig.get().icon_png }, fn(src : String) -> Unit {
+    let prev = inline_key.untracked()
+    match top_toolbar_png_bytes(src) {
+      Some(png) => {
+        top_toolbar_ext_img_seq.v += 1
+        let k = "mem:ttb-ext:\{top_toolbar_ext_img_seq.v}"
+        ui::add_image(k, png)
+        inline_key.set(k)
+      }
+      None => inline_key.set("")
+    }
+    if prev != "" { ui::forget_image(prev) }
+  }, at_start=true)
+  let _ = slot.owns(fn() { let k = inline_key.untracked(); if k != "" { ui::forget_image(k) } })
+  let resolved_icon = fn() -> Option[String] {
+    let k = inline_key.get()
+    if k != "" { return Some(k) }
+    let src = ext_sig.get().icon_png
+    if src == "" { return None }
+    shell_site_icons_ensure_registered()
+    shell_site_icon_raw_scoped(favicon_scope_s.get(), src)
+  }
+  let badge_lbl = fn() { top_toolbar_badge_label(ext_sig.get().badge_text) }
+  let has_badge = fn() { badge_lbl() != "" }
+  let _ = headless::button(slot, fn() { let e = ext_sig.get(); if e.name != "" { e.name } else { e.id } }, fn(v : view::View) -> Unit {
+    let e = ext_sig.untracked()
+    if !e.enabled { return }
+    let (x, y, w, h) = v.placed_window_now()
+    emit(TopToolbarIntent::ActivateExtension(e.id, x, y, w, h))
+  }, disabled=fn() { !ext_sig.get().enabled }, fn(b : view::View, btn : headless::Button) -> Unit {
+    let hover_t = shell_fade_asym(b, fn() { !btn.disabled() && (btn.hovered() || btn.pressed()) })
+    let _ = b.width(fn() { Some(btn_w_c.get()) }).height(TOP_TOOLBAR_H).rigid().center().moves_window(false)
+    let _ = b.box(fn(face : view::View) -> Unit {
+      let _ = face.width(TOP_TOOLBAR_BTN_FACE).height(TOP_TOOLBAR_BTN_FACE).radius(TOP_TOOLBAR_BTN_R).points(false).center()
+      .ground(fn() { top_toolbar_btn_wash(th.bg_dark.get(), th.is_private.get(), hover_t(), 0.0) })
+      shell_press(face, fn() { btn.pressed() && !btn.disabled() })
+      shell_focus_ring(face, fn() { btn.focus_shown() }, TOP_TOOLBAR_BTN_R, dark_by=dark_by)
+      let _ = face.box(fn(mark : view::View) -> Unit {
+        let _ = mark.width(SP_16).height(SP_16).rigid().center().points(false)
+        .offset(fn() { if has_badge() { (0.0, -2.0) } else { (0.0, 0.0) } })
+        mark.show(fn() { resolved_icon().is_some() }, at_once=true, fn(img : view::View) -> Unit {
+          let _ = img.width(SP_16).height(SP_16).radius(3.0).clips(true).rigid().points(false)
+          .image(fn() { match resolved_icon() { Some(k) => Some((k, "", 0)); None => None } }).image_contains(true)
+        })
+        mark.show(fn() { resolved_icon().is_none() }, at_once=true, fn(mono : view::View) -> Unit {
+          let _ = mono.width(SP_16).height(SP_16).radius(4.5).rigid().center().points(false)
+          .ground(fn() { shell_wash(dark_by()) })
+          let _ = <ui::Text in={mono} size={9.5} weight={600} color_by=>{th.primary_ink.get()} text_by=>{top_toolbar_ext_initial(ext_sig.get().name)} />
+        })
+      })
+      face.show(has_badge, at_once=true, fn(badge : view::View) -> Unit {
+        let _ = badge.over(true, edges=(None, None, Some(1.5), Some(1.5))).height(9.0).max_width(24.0).clips(true)
+        .padding((2.5, SP_0, 2.5, SP_0)).radius(4.5).center().points(false)
+        .ground(fn() { th.badge_ground.get() })
+        let _ = <ui::Text in={badge} size={7.0} weight={700} lines={1} color={0xFFFFFFFFL} text_by=>{badge_lbl()} />
+      })
+      face.show(fn() { ext_sig.get().active && !has_badge() }, at_once=true, fn(dot : view::View) -> Unit {
+        let _ = dot.over(true, edges=(None, None, None, Some(1.5))).width(3.5).height(3.5).radius(1.75)
+        .rigid().points(false).ground(fn() { lg::surface_for(dark_by()).accent | 0xFFL })
+      })
+    })
+  })
+}
+
+fn tt_rects_same(
+  a : Array[(Double, Double, Double, Double)],
+  b : Array[(Double, Double, Double, Double)],
+) -> Bool {
+  if a.length() != b.length() { return false }
+  for i in 0..<a.length() {
+    let x = a[i]; let y = b[i]
+    if (x.0 - y.0).abs() > 0.01 || (x.1 - y.1).abs() > 0.01 || (x.2 - y.2).abs() > 0.01 || (x.3 - y.3).abs() > 0.01 {
+      return false
+    }
+  }
+  true
+}
+
+///| Mounts the Arc-style native GPU Top Address Toolbar (`kind = "top_toolbar"`).
+pub fn build_top_toolbar(
+  root : view::View,
+  state : signals::Signal[TopToolbarState],
+  emit : (TopToolbarIntent) -> Unit,
+  on_drag_rects~ : Option[(Array[(Double, Double, Double, Double)]) -> Unit] = None,
+) -> Unit {
+  let s0 = state.untracked()
+  let th = TopToolbarTheme::new(s0)
+  let stops_s = signals::signal(top_toolbar_frame_stops(s0))
+  let paper_s = signals::signal(top_toolbar_uses_paper(s0))
+  let paper_noise_s = signals::signal(s0.paper_noise)
+  let grain_alpha_s = signals::signal(shell_grain_alpha(s0.space_theme.grain))
+  let frame_geom_s = signals::signal((s0.origin_x, s0.origin_y, s0.window_w, s0.window_h))
+  let tab_key_s = signals::signal(top_toolbar_tab_key(s0))
+  let url_s = signals::signal(s0.url)
+  let url_disp_s = signals::signal(top_toolbar_url_display(s0))
+  let insecure_s = signals::signal(top_toolbar_url_insecure(s0))
+  let copyable_s = signals::signal(top_toolbar_url_copyable(s0))
+  let can_back_s = signals::signal(s0.can_go_back)
+  let can_forward_s = signals::signal(s0.can_go_forward)
+  let loading_s = signals::signal(s0.loading)
+  let split_s = signals::signal((s0.split_active || s0.split_count > 1, s0.split_count))
+  let favicon_scope_s = signals::signal(s0.favicon_scope)
+  let exts_s = signals::signal(s0.extensions)
+  let layout_inputs_s = signals::signal((s0.sidebar_visible, s0.leading_caption_inset, s0.trailing_caption_inset, s0.extensions.length()))
+
+  root.reacts(fn() { state.get() }, fn(s : TopToolbarState) -> Unit {
+    th.sync(s)
+    let st = top_toolbar_frame_stops(s); if stops_s.untracked() != st { stops_s.set(st) }
+    let pp = top_toolbar_uses_paper(s); if paper_s.untracked() != pp { paper_s.set(pp) }
+    if paper_noise_s.untracked() != s.paper_noise { paper_noise_s.set(s.paper_noise) }
+    let ga = shell_grain_alpha(s.space_theme.grain); if grain_alpha_s.untracked() != ga { grain_alpha_s.set(ga) }
+    let fg = (s.origin_x, s.origin_y, s.window_w, s.window_h); if frame_geom_s.untracked() != fg { frame_geom_s.set(fg) }
+    let tk = top_toolbar_tab_key(s); if tab_key_s.untracked() != tk { tab_key_s.set(tk) }
+    if url_s.untracked() != s.url { url_s.set(s.url) }
+    let ud = top_toolbar_url_display(s); if url_disp_s.untracked() != ud { url_disp_s.set(ud) }
+    let ins = top_toolbar_url_insecure(s); if insecure_s.untracked() != ins { insecure_s.set(ins) }
+    let cp = top_toolbar_url_copyable(s); if copyable_s.untracked() != cp { copyable_s.set(cp) }
+    if can_back_s.untracked() != s.can_go_back { can_back_s.set(s.can_go_back) }
+    if can_forward_s.untracked() != s.can_go_forward { can_forward_s.set(s.can_go_forward) }
+    if loading_s.untracked() != s.loading { loading_s.set(s.loading) }
+    let sp = (s.split_active || s.split_count > 1, s.split_count); if split_s.untracked() != sp { split_s.set(sp) }
+    if favicon_scope_s.untracked() != s.favicon_scope { favicon_scope_s.set(s.favicon_scope) }
+    if exts_s.untracked() != s.extensions { exts_s.set(s.extensions) }
+    let li = (s.sidebar_visible, s.leading_caption_inset, s.trailing_caption_inset, s.extensions.length())
+    if layout_inputs_s.untracked() != li { layout_inputs_s.set(li) }
+  }, at_start=false)
+
+  lg::provide_dark_by(root, fn() { Some(th.dark.get()) })
+  let _ = root.fill().ground(fn() { stops_s.get()[0] }).clips(true)
+  build_top_toolbar_ground(root, stops_s, paper_s, th.dark, paper_noise_s, grain_alpha_s, frame_geom_s)
+  root.show(fn() { th.bar_veil.get() != 0L }, at_once=true, fn(veil : view::View) -> Unit {
+    let _ = veil.over(true).points(false).ground(fn() { th.bar_veil.get() })
+  })
+
+  let layout_c = signals::computed(fn(_prev) -> TopToolbarLayout {
+    let (sb_vis, lead, trail, ext_len) = layout_inputs_s.get()
+    let probe = TopToolbarState::{
+      ..TopToolbarState::empty(),
+      sidebar_visible: sb_vis, leading_caption_inset: lead, trailing_caption_inset: trail,
+      extensions: if ext_len == 0 { [] } else { exts_s.untracked() },
+    }
+    top_toolbar_layout(probe, root.window_w())
+  })
+  let btn_w_c = signals::computed(fn(_) { layout_c.get().btn_w })
+  let url_min_w_c = signals::computed(fn(_) { layout_c.get().url_min_w })
+  let url_max_w_c = signals::computed(fn(_) { layout_c.get().url_max_w })
+  let show_copy_word_c = signals::computed(fn(_) { layout_c.get().show_copy_word })
+  let visible_exts_c = signals::computed(fn(_prev) -> Array[TopToolbarExtension] {
+    let items = exts_s.get()
+    let cap = layout_c.get().visible_ext_count
+    let out : Array[TopToolbarExtension] = []
+    let mut i = 0
+    while i < items.length() && i < cap { out.push(items[i]); i += 1 }
+    out
+  })
+
+  let reload_spin = ShellSpin::new()
+  let stops_loading = fn() { loading_s.get() && !reload_spin.turning() }
+  root.reacts(fn() { (tab_key_s.get(), url_s.get()) }, fn(_k : (String, String)) -> Unit { reload_spin.cancel() }, at_start=false)
+
+  let _ = root.box(fn(bar : view::View) -> Unit {
+    let _ = bar.fill().row(true).height(TOP_TOOLBAR_H)
+    .padding(fn() { let l = layout_c.get(); (l.lead, SP_0, l.trail, SP_0) })
+    .lines_up(Some(view::Along::Middle)).moves_window(true)
+    .says(Some(view::said(view::Role::Toolbar, label="Top Address Toolbar")))
+
+    let gap_l_ref : signals::Ref[Option[view::View]] = signals::ref_new(None)
+    let addr_ref : signals::Ref[Option[view::View]] = signals::ref_new(None)
+    let spacer_ref : signals::Ref[Option[view::View]] = signals::ref_new(None)
+    let right_ref : signals::Ref[Option[view::View]] = signals::ref_new(None)
+
+    let _ = bar.box(fn(nav : view::View) -> Unit {
+      let _ = nav.row(true).rigid().lines_up(Some(view::Along::Middle)).moves_window(false)
+      nav.show(fn() { layout_c.get().show_sidebar_toggle }, at_once=true, fn(slot : view::View) -> Unit {
+        let _ = slot.rigid().moves_window(false)
+        let _ = top_toolbar_icon_btn(slot, th, btn_w_c, fn() { "Toggle Sidebar" }, fn() { ICON_SIDEBAR }, fn(_v) { emit(TopToolbarIntent::ToggleSidebar) })
+      })
+      let _ = top_toolbar_icon_btn(nav, th, btn_w_c, fn() { "Back" }, fn() { ICON_BACK }, fn(_v) { emit(TopToolbarIntent::GoBack) }, disabled=fn() { !can_back_s.get() })
+      let _ = top_toolbar_icon_btn(nav, th, btn_w_c, fn() { "Forward" }, fn() { ICON_FORWARD }, fn(_v) { emit(TopToolbarIntent::GoForward) }, disabled=fn() { !can_forward_s.get() })
+      let _ = top_toolbar_icon_btn(nav, th, btn_w_c,
+        fn() { if stops_loading() { "Stop Loading" } else { "Reload" } },
+        fn() { if stops_loading() { ICON_CLOSE } else { ICON_RELOAD } },
+        fn(_v) {
+          if signals::untracked(stops_loading) { emit(TopToolbarIntent::StopLoading) } else { reload_spin.spin(); emit(TopToolbarIntent::Reload) }
+        },
+        spin=reload_spin,
+      )
+    })
+
+    let _ = bar.box(fn(gap_l : view::View) -> Unit {
+      gap_l_ref.v = Some(gap_l)
+      let _ = gap_l.width(fn() { Some(layout_c.get().gap_l) }).height(TOP_TOOLBAR_H).rigid().moves_window(true)
+    })
+
+    bar.show(fn() { layout_c.get().show_addr }, at_once=true, fn(slot : view::View) -> Unit {
+      let _ = slot.height(TOP_TOOLBAR_H).shrink(1.0).min_width(0.0).row(true).lines_up(Some(view::Along::Middle)).moves_window(false)
+      build_top_toolbar_address(slot, th, url_disp_s, insecure_s, url_min_w_c, url_max_w_c, addr_ref, emit)
+    })
+
+    let _ = bar.box(fn(spacer : view::View) -> Unit {
+      spacer_ref.v = Some(spacer)
+      let _ = spacer.grow(1.0).basis(fn() { Some(layout_c.get().spacer_min) }).min_width(fn() { Some(layout_c.get().spacer_min) })
+      .height(TOP_TOOLBAR_H).moves_window(true)
+    })
+
+    let _ = bar.box(fn(right : view::View) -> Unit {
+      right_ref.v = Some(right)
+      let _ = right.row(true).rigid().lines_up(Some(view::Along::Middle)).moves_window(false)
+      right.show(fn() { layout_c.get().show_copy }, at_once=true, fn(slot : view::View) -> Unit {
+        let _ = slot.rigid().moves_window(false)
+        build_top_toolbar_copy_btn(slot, th, btn_w_c, tab_key_s, url_s, copyable_s, show_copy_word_c, emit)
+      })
+      right.show(fn() { layout_c.get().show_split }, at_once=true, fn(slot : view::View) -> Unit {
+        let _ = slot.rigid().moves_window(false)
+        let _ = top_toolbar_icon_btn(slot, th, btn_w_c,
+          fn() { let (_, cnt) = split_s.get(); if cnt > 1 { "Split View (\{cnt} panes)" } else { "Split View" } },
+          fn() { ICON_SPLIT }, fn(_v) { emit(TopToolbarIntent::ToggleSplitView) }, active=fn() { split_s.get().0 })
+      })
+      let _ = top_toolbar_icon_btn(right, th, btn_w_c, fn() { "Site Controls" }, fn() { ICON_DRAWER }, fn(v) {
+        let (x, y, w, h) = v.placed_window_now()
+        emit(TopToolbarIntent::OpenSiteControls(x, y, w, h))
+      })
+      right.each(fn() { visible_exts_c.get() }, fn(e : TopToolbarExtension) { e.id }, fn(slot, ext_sig) {
+        build_top_toolbar_ext_btn(slot, th, btn_w_c, favicon_scope_s, ext_sig, emit)
+      }, at_once=true)
+      right.show(fn() { layout_c.get().show_more }, at_once=true, fn(slot : view::View) -> Unit {
+        let _ = slot.rigid().moves_window(false)
+        let _ = top_toolbar_icon_btn(slot, th, btn_w_c,
+          fn() { let n = layout_c.get().overflow_ext_count; if n > 0 { "Extensions (\{n} more)" } else { "Extensions" } },
+          fn() { ICON_MORE }, fn(v) {
+            let (x, y, w, h) = v.placed_window_now()
+            emit(TopToolbarIntent::OpenExtensionsMenu(x, y, w, h))
+          })
+      })
+    })
+
+    match on_drag_rects {
+      Some(report) => {
+        let last : signals::Ref[Array[(Double, Double, Double, Double)]] = signals::ref_new([])
+        let sent_once = signals::ref_new(false)
+        bar.reacts(fn() {
+          let _ = (root.window_w(), layout_c.get(), url_disp_s.get(), insecure_s.get())
+          let gs = match gap_l_ref.v { Some(v) => v.laid_size_told(); None => None }
+          let asz = match addr_ref.v { Some(v) => v.laid_size_told(); None => None }
+          let ss = match spacer_ref.v { Some(v) => v.laid_size_told(); None => None }
+          let rs = match right_ref.v { Some(v) => v.laid_size_told(); None => None }
+          (root.window_w(), layout_c.get(), gs, asz, ss, rs)
+        }, fn(_k) -> Unit {
+          let rects : Array[(Double, Double, Double, Double)] = []
+          match gap_l_ref.v {
+            Some(v) => { let r = v.laid_window_now(); if r.2 > 0.5 && r.3 > 0.5 { rects.push(r) } }
+            None => ()
+          }
+          match spacer_ref.v {
+            Some(v) => { let r = v.laid_window_now(); if r.2 > 0.5 && r.3 > 0.5 { rects.push(r) } }
+            None => ()
+          }
+          if !sent_once.v || !tt_rects_same(last.v, rects) {
+            sent_once.v = true
+            last.v = rects
+            report(rects)
+          }
+        })
+      }
+      None => ()
+    }
+  })
+}
