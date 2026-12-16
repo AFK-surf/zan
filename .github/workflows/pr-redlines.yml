@@ -78,6 +78,9 @@ jobs:
           esac
           bash ui/scripts/check-pr-budget.sh --require-base "${MODE_ARGS[@]}" "${BASE_REF}"
 
+      - name: Test prebuilt Pion installation
+        run: python3 -B .github/scripts/test_fetch_prebuilt_pion.py
+
       - name: Check 60s duration target
         if: always()
         shell: bash

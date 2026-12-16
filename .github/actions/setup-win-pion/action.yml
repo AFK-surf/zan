@@ -1,13 +1,16 @@
-name: Setup Bootstrapped Windows Pion Toolchain
-description: Restores or bootstraps the pinned Windows amd64_win pionc_win_s3.exe and qbe.exe toolchain.
+name: Setup Windows Pion Toolchain
+description: Restores, downloads or bootstraps the pinned Windows amd64_win pionc_win_s3.exe and qbe.exe toolchain.
 inputs:
   pion_rev:
     description: Pinned AFK-surf/pion commit SHA
     required: true
+  save_cache:
+    description: Allow main CI to warm the toolchain cache
+    default: 'true'
 runs:
   using: composite
   steps:
-    - name: Restore bootstrapped Windows pionc toolchain
+    - name: Restore pinned Windows pionc toolchain
       id: pion-cache
       uses: actions/cache/restore@v4
       with:
@@ -16,8 +19,21 @@ runs:
           .pion/out/qbe.exe
         key: zan-pion-windows-x64-${{ inputs.pion_rev }}
 
-    - name: Checkout pinned AFK-surf/pion (bootstrap only)
+    - name: Try official Windows Pion toolchain
+      id: prebuilt
       if: steps.pion-cache.outputs.cache-hit != 'true'
+      shell: bash
+      env:
+        PION_REV: ${{ inputs.pion_rev }}
+      run: |
+        if bash .github/scripts/fetch-prebuilt-pion.sh windows-x86_64; then
+          echo "installed=true" >> "$GITHUB_OUTPUT"
+        else
+          echo "::warning::Windows Pion package unavailable or invalid, bootstrapping from source"
+        fi
+
+    - name: Checkout pinned AFK-surf/pion (bootstrap only)
+      if: steps.pion-cache.outputs.cache-hit != 'true' && steps.prebuilt.outputs.installed != 'true'
       uses: actions/checkout@v4
       with:
         repository: AFK-surf/pion
@@ -37,7 +53,7 @@ runs:
         persist-credentials: false
 
     - name: Setup MSYS2 for pion bootstrap
-      if: steps.pion-cache.outputs.cache-hit != 'true'
+      if: steps.pion-cache.outputs.cache-hit != 'true' && steps.prebuilt.outputs.installed != 'true'
       uses: msys2/setup-msys2@v2
       with:
         msystem: UCRT64
@@ -49,7 +65,7 @@ runs:
           diffutils
 
     - name: Bootstrap pinned pionc_win_s3.exe (Windows amd64_win)
-      if: steps.pion-cache.outputs.cache-hit != 'true'
+      if: steps.pion-cache.outputs.cache-hit != 'true' && steps.prebuilt.outputs.installed != 'true'
       shell: msys2 {0}
       run: |
         set -eu
@@ -69,8 +85,8 @@ runs:
         gcc "$TMP_DIR/s3.o" "$OUT_DIR/libpionrt_cli.a" -lm -lws2_32 -Wl,--stack,16777216 -o "$OUT_DIR/pionc_win_s3.exe"
         "$OUT_DIR/pionc_win_s3.exe" --version
 
-    - name: Save bootstrapped Windows pionc toolchain (main only)
-      if: github.ref == 'refs/heads/main' && steps.pion-cache.outputs.cache-hit != 'true'
+    - name: Save pinned Windows pionc toolchain (main only)
+      if: github.ref == 'refs/heads/main' && steps.pion-cache.outputs.cache-hit != 'true' && inputs.save_cache == 'true'
       uses: actions/cache/save@v4
       with:
         path: |
