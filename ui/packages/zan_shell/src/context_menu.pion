@@ -135,10 +135,10 @@ pub fn build_context_menu_surface(
           .says(view::Live::Is(Some(view::said(view::Role::Region, label="Sidebar Context Menu"))))
           .ground(view::Live::By(fn() { sidebar_menu_ground_for(lg::is_dark_in(card)) }))
           .edge(view::Live::By(fn() {
-            (0.5, if lg::is_dark_in(card) { 0xFFFFFF26L } else { 0x00000024L })
+            (0.5, shell_ui::shell_popover_edge_color(lg::is_dark_in(card)))
           }))
           .shadow(view::Live::By(fn() {
-            if lg::is_dark_in(card) { (2.8, 1.0, 0x00000066L) } else { (2.8, 1.0, 0x00000026L) }
+            shell_ui::shell_popover_shadow(lg::is_dark_in(card), room=8.0)
           }))
           .shadow_outside(view::Live::Is(true))
           // (one reader of the Space for every row: their washes, dividers and shortcuts take its color)

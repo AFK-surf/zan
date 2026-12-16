@@ -307,8 +307,9 @@ pub fn shell_space_icon_mark(parent : view::View, icon_by : () -> String, size~ 
           let _ = shell_icon(face, g, size=size, color_by=color_by)
         }
         None => {
-          // (an emoji draws its own colors: the ink is what a reader of its contrast is told)
-          let _ = <ui::Text in={face} size={size * 0.86} lines={1} center color_by=>{color_by()} text={icon} />
+          // (an emoji draws its own colors: Apple Color Emoji's advance is ~1.25x font size, so 0.72x keeps every
+          // emoji's inked bounds optically aligned with 16pt Central Icons and strictly inside `size` with zero clipping)
+          let _ = <ui::Text in={face} size={size * 0.72} lines={1} center rigid color_by=>{color_by()} text={icon} />
         }
       }
     }, at_once=true, contents=true)

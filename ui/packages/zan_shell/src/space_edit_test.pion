@@ -3,7 +3,10 @@
 // icon the picker alone (a pick kept at once); `updateSpace` carries only what changed, one at a time; refusals are
 // said under it; none of it without hostCaps.updateSpaceV1 or in a private window.
 
+import "host"
+import "hostapi"
 import "lg"
+import "shell_ui"
 import "signals"
 import "ui"
 import "view"
@@ -471,5 +474,197 @@ test "Space icon picker: closed by Escape it keeps its page and its height as it
     debug_assert(t.find("No matches") is Some(_), "nothing found, said")
     sex_audit(t, "space icon picker no matches")
     t.dispose()
+  })
+}
+
+test "Space icon picker grid: 4pt column and row gaps on Emoji and Icon pages, and Settings card matches CS_PANEL_W (6 columns)" {
+  with_zan_test_globals(fn() {
+    let near = fn(a : Double, b : Double) -> Bool { (a - b).abs() < 0.01 }
+    // 1. Library picker at 280pt: 6 columns with exact CS_GRID_GAP (4pt) horizontally and vertically on both pages.
+    let store = sex_store([], signals::ref_new(0L))
+    let t = sex_library(store, 280.0)
+    t.click(view::Role::Button, label="Change Icon of Space Work")
+    t.run_for(300.0)
+    let (dcx, dcy, dcw, dch) = t.get(view::Role::Dialog, label="Space Icon").rect
+    debug_assert(near(dcw, 212.0), "library picker inner width \{dcw} != 212.0 (6 cols * 32 + 5 * 4) at x=\{dcx}")
+    // Picker card uses unified shell_popover_rim: at tight 4pt sidebar room, dy <= 1.0 and light alpha <= 0x18 (no dark bar).
+    let mut saw_picker_shadow = false
+    for sh in t.drawn_shadows() {
+      if (sh.2 - 228.0).abs() < 1.0 && (sh.3 - (dch + 16.0)).abs() < 2.0 {
+        let dy = sh.1 - (dcy - 8.0)
+        debug_assert(dy <= 1.0 && (sh.6 & 0xFFL) <= 0x18L,
+          "picker card shadow at tight edge must be soft: dy=\{dy}, alpha=\{sh.6 & 0xFFL}, sigma=\{sh.5}")
+        saw_picker_shadow = true
+      }
+    }
+    debug_assert(saw_picker_shadow, "picker card shadow must be drawn")
+    // Emoji page: row 0 = [No Icon, grinning, cool, nerd, party, love], row 1 = [thinking, ...]
+    let e0 = t.get(view::Role::Button, label="No Icon").rect
+    let e1 = t.get(view::Role::Button, label="grinning").rect
+    let e2 = t.get(view::Role::Button, label="cool").rect
+    let e6 = t.get(view::Role::Button, label="thinking").rect
+    debug_assert(near(e0.2, 32.0) && near(e0.3, 32.0), "emoji cell size \{e0.2}x\{e0.3} != 32x32")
+    debug_assert(near(e1.0 - (e0.0 + e0.2), 4.0), "emoji col gap 0->1: \{e1.0 - (e0.0 + e0.2)} != 4.0")
+    debug_assert(near(e2.0 - (e1.0 + e1.2), 4.0), "emoji col gap 1->2: \{e2.0 - (e1.0 + e1.2)} != 4.0")
+    debug_assert(near(e6.0, e0.0) && near(e6.1 - (e0.1 + e0.3), 4.0), "emoji 6-col wrap & row gap: x=\{e6.0} vs \{e0.0}, dy=\{e6.1 - (e0.1 + e0.3)} != 4.0")
+    // Icon page: row 0 = [No Icon, heart, star, sparkles, zap, fire], row 1 = [lightbulb, ...]
+    t.click(view::Role::Button, label="Icon")
+    t.run_for(250.0)
+    let i0 = t.get(view::Role::Button, label="No Icon").rect
+    let i1 = t.get(view::Role::Button, label="heart").rect
+    let i6 = t.get(view::Role::Button, label="lightbulb").rect
+    debug_assert(near(i1.0 - (i0.0 + i0.2), 4.0), "icon col gap 0->1: \{i1.0 - (i0.0 + i0.2)} != 4.0")
+    debug_assert(near(i6.0, i0.0) && near(i6.1 - (i0.1 + i0.3), 4.0), "icon 6-col wrap & row gap: x=\{i6.0} vs \{i0.0}, dy=\{i6.1 - (i0.1 + i0.3)} != 4.0")
+    t.dispose()
+
+    // 2. Settings embedded Space Icon card: width is 228pt (CS_PANEL_W) and keeps 6 columns + 4pt gaps.
+    let s_store = sex_store([], signals::ref_new(0L), json=sex_json(overlay=true))
+    let s = ui::Tester::tree(fn(root : view::View) -> Unit { build_overlay_view(root, s_store) }, w=940.0, h=1400.0, theme=lg::ui_theme, fanout_limit=64)
+    s.run_for(300.0)
+    s.act(view::Role::Button, view::Action::Activate, label="Change Icon of Space Work")
+    s.run_for(250.0)
+    let (_, _, sw, _) = s.get(view::Role::Group, label="Space Icon").rect
+    debug_assert(near(sw, 228.0) && near(sw, CS_PANEL_W), "Settings Space Icon card width \{sw} != 228.0 (CS_PANEL_W=\{CS_PANEL_W})")
+    let s0 = s.get(view::Role::Button, label="No Icon").rect
+    let s1 = s.get(view::Role::Button, label="grinning").rect
+    let s6 = s.get(view::Role::Button, label="thinking").rect
+    debug_assert(near(s1.0 - (s0.0 + s0.2), 4.0), "Settings emoji col gap: \{s1.0 - (s0.0 + s0.2)} != 4.0")
+    debug_assert(near(s6.0, s0.0) && near(s6.1 - (s0.1 + s0.3), 4.0), "Settings emoji 6-col wrap & row gap: x=\{s6.0} vs \{s0.0}, dy=\{s6.1 - (s0.1 + s0.3)} != 4.0")
+    s.dispose()
+  })
+}
+
+test "shell_space_icon_mark: all 48 CS_EMOJI render unclipped inside their slot at IC_MD and IC_COMPACT, and overlong strings stay bounded" {
+  with_zan_test_globals(fn() {
+    let native = host::native_host()
+    let use_native = (native.platform)() == 0
+    // 1. Overlong dirty string never expands layout past `size x size` and stays clipped to its slot.
+    let dt = ui::Tester::tree(fn(root : view::View) -> Unit {
+      let _ = root.center()
+      let _ = root.box(fn(wrap : view::View) -> Unit {
+        let _ = wrap.center().rigid().says(Some(view::said(view::Role::Group, label="DirtySlot")))
+        shell_ui::shell_space_icon_mark(wrap, fn() { "🎉🎉🎉🎉🎉🎉🎉🎉🎉🎉" }, size=shell_ui::IC_MD, color_by=fn() { 0x1C1C1EFFL })
+      })
+    }, w=160.0, h=80.0, theme=lg::ui_theme)
+    dt.draw()
+    let (dirty_x, dirty_y, dirty_w, dirty_h) = dt.get(view::Role::Group, label="DirtySlot").rect
+    debug_assert((dirty_w - 16.0).abs() < 0.01 && (dirty_h - 16.0).abs() < 0.01,
+      "overlong emoji string expanded slot to \{dirty_w}x\{dirty_h}")
+    let mut dirty_glyphs = 0
+    for dc in dt.drawn_cut() {
+      let (kind, _, _, _, _, clip) = dc
+      if kind == 1 || kind == 3 || kind == 7 {
+        dirty_glyphs += 1
+        let (cx0, cy0, cx1, cy1) = clip
+        debug_assert(
+          (cx1 - cx0 - 16.0).abs() < 0.01 &&
+          (cy1 - cy0 - 16.0).abs() < 0.01 &&
+          cx0 >= dirty_x - 0.01 &&
+          cy0 >= dirty_y - 0.01 &&
+          cx1 <= dirty_x + dirty_w + 0.01 &&
+          cy1 <= dirty_y + dirty_h + 0.01,
+          "overlong string clip [\{cx0}..\{cx1}, \{cy0}..\{cy1}] escaped DirtySlot [\{dirty_x}..\{dirty_x + dirty_w}, \{dirty_y}..\{dirty_y + dirty_h}]",
+        )
+      }
+    }
+    debug_assert(dirty_glyphs > 0, "overlong string drew at least one clipped glyph")
+    dt.dispose()
+
+    // 2. All 48 CS_EMOJI at IC_MD (16pt) and IC_COMPACT (14pt): verify glyph quad and (on macOS CoreText)
+    //    actual rasterized RGBA pixels stay strictly inside all four clip walls (zero right/left/top/bottom clip).
+    let scale = 2.0
+    for sz in [shell_ui::IC_MD, shell_ui::IC_COMPACT] {
+      for e in CS_EMOJI {
+        let emoji = e.0
+        let ink_insets : signals::Ref[Option[(Double, Double, Double, Double)]] = signals::ref_new(None)
+        let t = ui::Tester::tree(fn(root : view::View) -> Unit {
+          let _ = root.fill().center().ground(0xFFFFFFFFL)
+          shell_ui::shell_space_icon_mark(root, fn() { emoji }, size=sz, color_by=fn() { 0x1C1C1EFFL })
+        }, w=64.0, h=64.0, scale=scale, theme=lg::ui_theme, begun=fn() {
+          if !use_native { return }
+          let cur = hostapi::host()
+          cur.font_metrics = native.font_metrics
+          cur.font_metrics_base = native.font_metrics_base
+          cur.font_cap_height = native.font_cap_height
+          cur.shape = native.shape
+          cur.text_key = native.text_key
+          cur.glyph_picture = native.glyph_picture
+          cur.atlas_size = fn(_colour : Bool) -> Int { 2048 }
+          cur.atlas_generation = native.atlas_generation
+          cur.glyph = fn(key : Int, out : FixedArray[Double]) -> Unit {
+            (native.glyph)(key, out)
+            let gw = out[2]
+            let gh = out[3]
+            if gw > 0.0 && gh > 0.0 {
+              let pw = (gw * scale + 0.5).to_int()
+              let ph = (gh * scale + 0.5).to_int()
+              let buf = FixedArray::make(pw * ph * 4, (0).to_byte())
+              if (native.glyph_picture)(key, buf) {
+                let mut x0 = pw
+                let mut y0 = ph
+                let mut x1 = -1
+                let mut y1 = -1
+                let mut yy = 0
+                while yy < ph {
+                  let mut xx = 0
+                  while xx < pw {
+                    let a = buf[(yy * pw + xx) * 4 + 3].to_int()
+                    if a > 4 {
+                      if xx < x0 { x0 = xx }
+                      if xx > x1 { x1 = xx }
+                      if yy < y0 { y0 = yy }
+                      if yy > y1 { y1 = yy }
+                    }
+                    xx += 1
+                  }
+                  yy += 1
+                }
+                if x1 >= x0 && y1 >= y0 {
+                  ink_insets.v = Some((
+                    x0.to_double() / scale,
+                    y0.to_double() / scale,
+                    (x1 + 1).to_double() / scale,
+                    (y1 + 1).to_double() / scale,
+                  ))
+                }
+              }
+            }
+          }
+          hostapi::set_host(cur)
+        })
+        t.draw()
+        let clips : Array[(Double, Double, Double, Double, Double, Double, Double, Double)] = []
+        for dc in t.drawn_cut() {
+          let (kind, gx, gy, gw, gh, clip) = dc
+          if kind == 1 || kind == 3 || kind == 7 {
+            let (cx0, cy0, cx1, cy1) = clip
+            clips.push((gx, gy, gx + gw, gy + gh, cx0, cy0, cx1, cy1))
+          }
+        }
+        debug_assert(clips.length() == 1, "emoji \{emoji} at \{sz}pt drew \{clips.length()} glyphs")
+        let (gx0, gy0, gx1, gy1, cx0, cy0, cx1, cy1) = clips[0]
+        debug_assert((cx1 - cx0 - sz).abs() < 0.01 && (cy1 - cy0 - sz).abs() < 0.01,
+          "emoji \{emoji} at \{sz}pt slot clip size \{cx1 - cx0}x\{cy1 - cy0}")
+        if use_native {
+          match ink_insets.v {
+            Some((ix0, iy0, ix1, iy1)) => {
+              let px0 = gx0 + ix0
+              let py0 = gy0 + iy0
+              let px1 = gx0 + ix1
+              let py1 = gy0 + iy1
+              debug_assert(
+                px0 > cx0 && px1 < cx1 && py0 > cy0 && py1 < cy1,
+                "emoji \{emoji} (\{e.1}) at \{sz}pt clipped: ink=[\{px0}..\{px1}, \{py0}..\{py1}] vs clip=[\{cx0}..\{cx1}, \{cy0}..\{cy1}]",
+              )
+            }
+            None => debug_assert(false, "emoji \{emoji} at \{sz}pt produced no inked CoreText pixels")
+          }
+        } else {
+          debug_assert(gx0 >= cx0 - 0.5 && gx1 <= cx1 + 0.5 && gy0 >= cy0 - 0.5 && gy1 <= cy1 + 0.5,
+            "emoji \{emoji} at \{sz}pt quad=[\{gx0}..\{gx1}, \{gy0}..\{gy1}] vs clip=[\{cx0}..\{cx1}, \{cy0}..\{cy1}]")
+        }
+        t.dispose()
+      }
+    }
   })
 }

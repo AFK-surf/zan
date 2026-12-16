@@ -374,3 +374,42 @@ test "Import from Arc's window: skipping the only kind goes back; none came over
 fn s_platform_off(store : SidebarStore) -> Unit {
   store.arc_import.set(ArcImport::{ ..store.arc_import.get(), platform: "" })
 }
+
+test "Arc Import at 768x720 and resized from 1100x720 to 768x720 keeps all illustration shadows unclipped across steps" {
+  with_zan_test_globals(fn() {
+    let steps = [
+      ("pick", ARC_STEP_PICK),
+      ("keychain", ARC_STEP_KEYCHAIN),
+      ("extensions", ARC_STEP_EXTENSIONS),
+      ("done", ARC_STEP_DONE),
+    ]
+    // 1. Opened directly at 768x720 (card 720x460, art pane 328x460: tightest wide layout, clock bubble 8pt / cards 12pt from right clip).
+    for dark in [false, true] {
+      let tone = if dark { "dark" } else { "light" }
+      let (store, t) = ai_modal(20830 + (if dark { 1 } else { 0 }), dark, [], w=768.0, h=720.0)
+      for pair in steps {
+        let (name, step) = pair
+        store.arc_import.set(ArcImport::{ ..store.arc_import.get(), phase: ARC_FOUND, step })
+        t.run_for(250.0)
+        ai_audit(t, "arc-import-768-\{tone}-\{name}")
+      }
+      t.dispose()
+    }
+    // 2. Opened wide at 1100x720, then resized down to 768x720: art pane, bubbles, and float cards track reactively with zero shadow clip.
+    for dark in [false, true] {
+      let tone = if dark { "dark" } else { "light" }
+      let (store, t) = ai_modal(20835 + (if dark { 1 } else { 0 }), dark, [], w=1100.0, h=720.0)
+      for pair in steps {
+        let (name, step) = pair
+        store.arc_import.set(ArcImport::{ ..store.arc_import.get(), phase: ARC_FOUND, step })
+        t.resize(1100.0, 720.0)
+        t.run_for(200.0)
+        ai_audit(t, "arc-import-1100-\{tone}-\{name}")
+        t.resize(768.0, 720.0)
+        t.run_for(200.0)
+        ai_audit(t, "arc-import-resize768-\{tone}-\{name}")
+      }
+      t.dispose()
+    }
+  })
+}

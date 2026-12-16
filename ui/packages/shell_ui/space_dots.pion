@@ -166,7 +166,7 @@ fn SpaceTips::layer(self : SpaceTips, parent : view::View, model : ShellModel, s
             // tight one, drawn whole in the 8pt round it)
             let _ = lg::liquid_tooltip_bubble_node(b, name)
             .max_width(view::Live::By(fn() { Some(dmath::clamp(b.window_w() - SP_16, SP_32, 240.0)) }))
-            .shadow(view::Live::By(fn() { if model.dark() { (2.8, 1.0, 0x00000066L) } else { (2.8, 1.0, 0x00000026L) } }))
+            .shadow(view::Live::By(fn() { shell_popover_shadow(model.dark(), room=SP_8) }))
           })
           return
         }

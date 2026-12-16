@@ -769,8 +769,8 @@ pub fn build_little_zan_bar(
             .cursor(view::Cursor::Arrow).on_press(fn() -> Unit { focused_sid.v = "" })
             .says(Some(view::said(view::Role::Menu, label="Open in Space")))
             .ground(view::Live::By(fn() { little_zan_menu_bg(dark()) }))
-            .edge(view::Live::By(fn() { (0.5, if dark() { 0xFFFFFF26L } else { 0x00000024L }) }))
-            .shadow(view::Live::By(fn() { if dark() { (2.8, 1.0, 0x00000066L) } else { (2.8, 1.0, 0x00000026L) } }))
+            .edge(view::Live::By(fn() { (0.5, shell_popover_edge_color(dark())) }))
+            .shadow(view::Live::By(fn() { shell_popover_shadow(dark(), room=8.0) }))
             .shadow_outside(true)
 
           let _ = card.box(fn(list_wrap : view::View) -> Unit {

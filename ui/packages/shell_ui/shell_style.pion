@@ -1318,9 +1318,90 @@ pub fn shell_press(face : view::View, pressed : () -> Bool, sink~ : Double = MO_
   }))
 }
 
-///| The rim every floating surface draws (the palettes, panels): Zen's floating URL bar's 0.5pt outline (20% black,
-///| #4A4A4A dark) and a deep soft shadow (sigma up to 12, 6pt down), held to the room the surface has in its window
-///| where it rests (2.5 sigma clear of every edge), so no edge ever cuts it.
+///| Soft 0.5pt hairline border for all floating popovers, menus, pickers, and small overlays.
+pub fn shell_popover_edge_color(dark : Bool) -> Int64 {
+  if dark { 0xFFFFFF22L } else { 0x0000001CL }
+}
+
+///| Minimum clear distance from a box at (`x`, `y`), `w` by `h`, to any edge of its `ww` by `wh` window.
+fn shell_window_room(x : Double, y : Double, w : Double, h : Double, ww : Double, wh : Double) -> Double {
+  dmath::min(dmath::min(x, ww - x - w), dmath::min(y, wh - y - h))
+}
+
+///| Airy, unified shadow for all popovers, menus, pickers, and small floating cards.
+///| At full room: (sigma=4.0, dy=1.5, light=0x0000001A / dark=0x00000055).
+///| When `room` is tighter than `2.5 * sigma + dy + 0.5` (12pt), `sigma`, `dy`, and alpha scale down
+///| together by `t` so edge-hugging popovers keep a delicate contact shadow and never collapse into a dark bar.
+pub fn shell_popover_shadow(dark : Bool, room~ : Double = 100.0) -> (Double, Double, Int64) {
+  let target_sigma = SP_4
+  let target_dy = 1.5
+  let t = dmath::clamp((room - 0.5) / (2.5 * target_sigma + target_dy), 0.0, 1.0)
+  let base_alpha = if dark { 0x55 } else { 0x1A }
+  let a = if t >= 0.999 {
+    base_alpha
+  } else {
+    (base_alpha.to_double() * (0.45 + 0.55 * t) + 0.5).floor().to_int()
+  }
+  let clamped_a = if a < 0 { 0 } else if a > 255 { 255 } else { a }
+  (target_sigma * t, target_dy * t, clamped_a.to_int64())
+}
+
+///| Unified hairline border and room-aware soft shadow for floating popovers, menus, and pickers.
+pub fn shell_popover_rim(
+  v : view::View,
+  rests : () -> (Double, Double),
+  dark_by? : () -> Bool,
+  enters? : () -> (Double, Double, Double),
+) -> view::View {
+  let eff_dark = match dark_by {
+    Some(f) => f
+    None => fn() { lg::is_dark_in(v) }
+  }
+  v
+  .edge(view::Live::By(fn() { (0.5, shell_popover_edge_color(eff_dark())) }))
+  .shadow(view::Live::By(fn() {
+    let room = match v.laid_size_told() {
+      Some((w, h)) => {
+        let (x, y) = rests()
+        let (ww, wh) = (v.window_w(), v.window_h())
+        let rest = shell_window_room(x, y, w, h, ww, wh)
+        match enters {
+          Some(f) => {
+            let (dx, dy, s) = f()
+            let drawn = shell_window_room(x + dx + (1.0 - s) * w / 2.0, y + dy + (1.0 - s) * h / 2.0, w * s, h * s, ww, wh)
+            dmath::min(rest, drawn)
+          }
+          None => rest
+        }
+      }
+      None => 0.0
+    }
+    shell_popover_shadow(eff_dark(), room=room)
+  }))
+  .shadow_outside(view::Live::Is(true))
+}
+
+///| Unified shadow for large centered floating dialogs/palettes (`shell_float_rim`, Arc Import).
+///| At full room: (sigma=12.0, dy=4.0, light=0x00000026 / dark=0x0000008C).
+///| When `room` constrains `sigma < SP_12`, `dy` scales proportionally with `sigma / SP_12` and alpha softens
+///| so narrow windows never render a hard dark bar along the bottom edge.
+pub fn shell_float_shadow(dark : Bool, room~ : Double = 100.0) -> (Double, Double, Int64) {
+  let target_sigma = SP_12
+  let target_dy = SP_4
+  let t = dmath::clamp((room - 0.5) / (2.5 * target_sigma + target_dy), 0.0, 1.0)
+  let base_alpha = if dark { 0x8C } else { 0x26 }
+  let a = if t >= 0.999 {
+    base_alpha
+  } else {
+    (base_alpha.to_double() * (0.45 + 0.55 * t) + 0.5).floor().to_int()
+  }
+  let clamped_a = if a < 0 { 0 } else if a > 255 { 255 } else { a }
+  (target_sigma * t, target_dy * t, clamped_a.to_int64())
+}
+
+///| The rim every large floating dialog/palette draws (Settings, Command Bar, Tab Search, Space Theme):
+///| 0.5pt outline and a deep soft shadow (`shell_float_shadow`, sigma up to 12, 4pt down), held proportionally
+///| to the room the surface has in its window where it rests (2.5 sigma + dy clear of every edge).
 ///| `rests`: its top left in the window, said by the figures that put it there, so its shadow follows whatever moves
 ///| it (the window, the sidebar's width) in the frame that does. Never read back from where it was last placed: that
 ///| counts the way it comes in by, is a layout behind as the window changes, and is told to nothing when it moves.
@@ -1348,11 +1429,11 @@ pub fn shell_float_rim(
       Some((w, h)) => {
         let (x, y) = rests()
         let (ww, wh) = (v.window_w(), v.window_h())
-        let rest = shell_float_room(x, y, w, h, ww, wh)
+        let rest = shell_window_room(x, y, w, h, ww, wh)
         match enters {
           Some(f) => {
             let (dx, dy, s) = f()
-            let drawn = shell_float_room(x + dx + (1.0 - s) * w / 2.0, y + dy + (1.0 - s) * h / 2.0, w * s, h * s, ww, wh)
+            let drawn = shell_window_room(x + dx + (1.0 - s) * w / 2.0, y + dy + (1.0 - s) * h / 2.0, w * s, h * s, ww, wh)
             dmath::min(rest, drawn)
           }
           None => rest
@@ -1360,16 +1441,9 @@ pub fn shell_float_rim(
       }
       None => 0.0
     }
-    let sigma = dmath::clamp((room - 0.5) / 2.5, 0.0, SP_12)
-    (sigma, SP_6, if eff_dark() { 0x0000008CL } else { 0x00000040L })
+    shell_float_shadow(eff_dark(), room=room)
   }))
   .shadow_outside(view::Live::Is(true))
-}
-
-///| How far a box at (`x`, `y`), `w` by `h`, is from the nearest edge of its `ww` by `wh` window, a shadow's SP_6
-///| fall counted.
-fn shell_float_room(x : Double, y : Double, w : Double, h : Double, ww : Double, wh : Double) -> Double {
-  dmath::min(dmath::min(x, ww - x - w), dmath::min(y + SP_6, wh - y - h - SP_6))
 }
 
 ///| Crisp 1pt border for grouped content cards sitting inside popovers/panels so white cards stay sharp.
