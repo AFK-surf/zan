@@ -222,3 +222,56 @@ for (const page of ["settings", "extensions", "history", "downloads"]) {
     inOrder(html, "</head>", "<body");
   });
 }
+
+test("Zan shuts off AIM and rejects suppressed WebUI before creation or display", () => {
+  const ui = "chrome/browser/ui/";
+  const views = ui + "views/omnibox/";
+  const base = postImage(views + "omnibox_popup_presenter_base.cc");
+  const aim = postImage(views + "omnibox_popup_aim_presenter.cc");
+  const bar = postImage(ui + "views/location_bar/location_bar_view.cc");
+  assert.match(postImage(views + "omnibox_popup_view_views.cc"),
+    /const bool should_be_open =\s+\(!location_bar_view_ \|\|\s+!zan::IsTopToolbarHiddenForBrowser\(location_bar_view_->GetBrowser\(\)\)\) &&/);
+  assert.match(postImage(ui + "omnibox/omnibox_next_features.cc"),
+    /IsAimPopupFeatureEnabled\(\) \{\s+return !zan::IsShellEnabled\(\) &&/);
+  assert.match(bar, /CreateOmniboxPopupAimPresenterIfEligible\(\) \{\s+if \(zan::IsShellEnabled\(\)\) \{\s+return false;/);
+  assert.match(aim, /::CreateWebUIContent\([^)]*\) \{\s+if \(ShouldSuppressZanPopup\(\)\) \{\s+return nullptr;/);
+  assert.match(base, /::AdoptWebUIContents\([^)]*\) \{\s+if \(ShouldSuppressZanPopup\(\)\) \{\s+return nullptr;/);
+  const full = postImage(views + "omnibox_popup_full_presenter.cc");
+  for (const source of [base, aim, full]) {
+    assert.match(source, /::Show\(\) \{\s+if \(ShouldSuppressZanPopup\(\)\) \{\s+return;/);
+  }
+  assert.match(base, /::GetOrCreateWebUIContent\(CreationReason reason\) \{\s+if \(ShouldSuppressZanPopup\(\)\) \{\s+return nullptr;/);
+  const widget = after(base, "void OmniboxPopupPresenterBase::ShowWidget(");
+  inOrder(widget, "if (ShouldSuppressZanPopup())", "Hide();");
+  inOrder(widget, "Hide();", "if (weak_this && controller() &&");
+  inOrder(widget, "popup_state() == GetSharedPopupKind()", "SetPopupState(OmniboxPopupState::kNone)");
+  inOrder(widget, "SetPopupState(OmniboxPopupState::kNone)", "is_open_ = true;");
+  const closing = after(bar, "switch (old_state)");
+  for (const close of ["omnibox_popup_view_->UpdatePopupAppearance();",
+                       "popup_host()->Hide();", "omnibox_popup_aim_presenter_->Hide();"]) {
+    inOrder(closing, close, "RejectPopupState(new_state);");
+  }
+  inOrder(closing, "RejectPopupState(new_state);", "switch (new_state)");
+  assert.match(closing, /RejectPopupState\(new_state\);\s+return;/);
+  assert.match(postImage(views + "omnibox_popup_view_webui.cc"),
+    /popup_host_->Show\(\);\s+if \(!popup_host_->GetWebUIContent\(\)\) \{\s+return;/);
+  for (const method of ["FocusLocation", "FocusSearch", "ShowContextMenu", "OpenContextMenu"]) {
+    const body = bar.split("LocationBarView::" + method + "(")[1];
+    assert.match(body, /^[^{]*\{\s+if \(zan::IsTopToolbarHiddenForBrowser\(browser_\)\)/);
+  }
+});
+
+test("only internal and blank pages pre-handle search accelerators", () => {
+  const view = postImage("chrome/browser/ui/views/frame/browser_view.cc");
+  const pre = view.split("ZAN_WAVE5_PREHANDLE_KBD")[1].split("browser_widget_->PreHandleKeyboardEvent")[0];
+  assert.match(pre, /active_url\.SchemeIs\("chrome"\) \|\|\s+active_url\.spec\(\) == "about:blank"/);
+  assert.equal(pre.match(/zan_cmd = IDC_FOCUS_SEARCH;/g)?.length, 2);
+  inOrder(pre, "#if !BUILDFLAG(IS_MAC)", "ui::VKEY_E");
+  for (const key of ["VKEY_K", "VKEY_E"]) {
+    assert.ok(pre.includes("if (is_internal_or_blank && event.windows_key_code == ui::" + key));
+    assert.match(pre.split("ui::" + key)[1], /^[^{]+\{\s+zan_cmd = IDC_FOCUS_SEARCH;/);
+  }
+  assert.match(pre, /!keyboard_locked && !IsRunningInForcedAppMode\(\)/);
+  assert.match(pre, /zan::TryHandleBrowserShortcut\(browser_, zan_cmd\)/);
+  assert.match(view, /if \(include_toolbar\) \{\s+panes->push_back/);
+});

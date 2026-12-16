@@ -324,7 +324,15 @@ bool TryHandleBrowserShortcut(const BrowserWindowInterface* browser,
   if (!browser || !IsShellEnabled() || g_bypass_depth > 0) {
     return false;
   }
-  const char* action = MapCommandIdToAction(command_id);
+  // A missing or declining overlay must not hand focus to a hidden
+  // LocationBar. Compute this before dispatch, which can close the window.
+  const bool block_fallback =
+      (command_id == IDC_FOCUS_SEARCH || command_id == IDC_FOCUS_LOCATION ||
+       command_id == IDC_FOCUS_TOOLBAR || command_id == IDC_NEW_TAB) &&
+      IsTopToolbarHiddenForBrowser(browser);
+  const char* action = command_id == IDC_FOCUS_TOOLBAR && block_fallback
+                           ? "focus_location"
+                           : MapCommandIdToAction(command_id);
   if (!action) {
     return false;
   }
@@ -336,9 +344,10 @@ bool TryHandleBrowserShortcut(const BrowserWindowInterface* browser,
   }
   auto it = ShortcutHandlerMap().find(target);
   if (it == ShortcutHandlerMap().end() || !it->second.handler) {
-    return false;
+    return block_fallback;
   }
-  return it->second.handler.Run(action);
+  ShortcutHandler handler = it->second.handler;
+  return handler.Run(action) || block_fallback;
 }
 
 uint64_t RegisterToastHandler(const BrowserWindowInterface* browser,

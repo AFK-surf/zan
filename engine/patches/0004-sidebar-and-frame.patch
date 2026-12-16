@@ -84,7 +84,7 @@ index c5d86ed07676b4a91959662c14c6c4ce0cf7cc82..f8433fbb27b7cc16e3d3728e2990e33b
      ":contents_container_view",
      ":contents_separator",
 diff --git a/chrome/browser/ui/views/frame/browser_view.cc b/chrome/browser/ui/views/frame/browser_view.cc
-index 12c6d09eab416c302c88c92a849fdfd3ae07145c..60dd7b66402e5d797778d6544c4d12a8af24e976 100644
+index 12c6d09eab416c302c88c92a849fdfd3ae07145c..61655e2fffe519f040775b144464de0f578fd75c 100644
 --- a/chrome/browser/ui/views/frame/browser_view.cc
 +++ b/chrome/browser/ui/views/frame/browser_view.cc
 @@ -3,6 +3,13 @@
@@ -216,7 +216,17 @@ index 12c6d09eab416c302c88c92a849fdfd3ae07145c..60dd7b66402e5d797778d6544c4d12a8
      if (auto* const fullscreen_control_host =
              FullscreenControlHost::From(browser_.get())) {
        fullscreen_control_host->OnExitFullscreen();
-@@ -2941,6 +3007,11 @@ void BrowserView::DisableTabStripEditingForTesting() {
+@@ -2281,6 +2347,9 @@ void BrowserView::ResetToolbarTabState(content::WebContents* contents) {
+ }
+ 
+ void BrowserView::FocusToolbar() {
++  if (zan::IsTopToolbarHiddenForBrowser(browser_)) {
++    return;
++  }
+   // Temporarily reveal the top-of-window views (if not already revealed) so
+   // that the toolbar is visible and is considered focusable. If the
+   // toolbar gains focus, ImmersiveModeController will keep the top-of-window
+@@ -2941,6 +3010,11 @@ void BrowserView::DisableTabStripEditingForTesting() {
  }
  
  bool BrowserView::IsToolbarVisible() const {
@@ -228,7 +238,7 @@ index 12c6d09eab416c302c88c92a849fdfd3ae07145c..60dd7b66402e5d797778d6544c4d12a8
  #if BUILDFLAG(IS_MAC)
    // Immersive full screen makes it possible to display the toolbar when
    // kShowFullscreenToolbar is not set.
-@@ -3141,6 +3212,73 @@ content::KeyboardEventProcessingResult BrowserView::PreHandleKeyboardEvent(
+@@ -3141,6 +3215,76 @@ content::KeyboardEventProcessingResult BrowserView::PreHandleKeyboardEvent(
    }
  #endif  // BUILDFLAG(IS_CHROMEOS)
  
@@ -255,13 +265,6 @@ index 12c6d09eab416c302c88c92a849fdfd3ae07145c..60dd7b66402e5d797778d6544c4d12a8
 +#else
 +    constexpr int kZanExpectedModifier = blink::WebInputEvent::kControlKey;
 +#endif
-+    if (is_internal_or_blank && !keyboard_locked &&
-+        (modifiers & blink::WebInputEvent::kIsAutoRepeat) == 0 &&
-+        event.windows_key_code == ui::VKEY_K &&
-+        (modifiers & kZanShortcutMask) == kZanExpectedModifier &&
-+        zan::TryHandleBrowserShortcut(browser_, IDC_FOCUS_SEARCH)) {
-+      return content::KeyboardEventProcessingResult::HANDLED;
-+    }
 +    // ZAN_WIN_TOGGLE_SIDEBAR_PREHANDLE_V2: Give Zan's global shortcuts
 +    // (Ctrl/Cmd+Shift+C quick copy URL; Win/Linux Ctrl+Shift+S toggle sidebar,
 +    // Ctrl+, Settings) browser priority on normal Zan windows. Route D target
@@ -271,9 +274,19 @@ index 12c6d09eab416c302c88c92a849fdfd3ae07145c..60dd7b66402e5d797778d6544c4d12a8
 +    if (!keyboard_locked && !IsRunningInForcedAppMode() &&
 +        browser()->GetType() == BrowserWindowInterface::Type::TYPE_NORMAL) {
 +      int zan_cmd = 0;
-+      if (event.windows_key_code == ui::VKEY_C &&
-+          (modifiers & kZanShortcutMask) ==
-+              (kZanExpectedModifier | blink::WebInputEvent::kShiftKey)) {
++      // Let web apps handle search first. Unhandled keys still reach IDC_FOCUS_SEARCH.
++      if (is_internal_or_blank && event.windows_key_code == ui::VKEY_K &&
++          (modifiers & kZanShortcutMask) == kZanExpectedModifier) {
++        zan_cmd = IDC_FOCUS_SEARCH;
++#if !BUILDFLAG(IS_MAC)
++      } else if (is_internal_or_blank && event.windows_key_code == ui::VKEY_E &&
++                 (modifiers & kZanShortcutMask) ==
++                     blink::WebInputEvent::kControlKey) {
++        zan_cmd = IDC_FOCUS_SEARCH;
++#endif
++      } else if (event.windows_key_code == ui::VKEY_C &&
++                 (modifiers & kZanShortcutMask) ==
++                     (kZanExpectedModifier | blink::WebInputEvent::kShiftKey)) {
 +        zan_cmd = IDC_COPY_URL;
 +      }
 +#if !BUILDFLAG(IS_MAC)
@@ -302,7 +315,7 @@ index 12c6d09eab416c302c88c92a849fdfd3ae07145c..60dd7b66402e5d797778d6544c4d12a8
    content::KeyboardEventProcessingResult result =
        browser_widget_->PreHandleKeyboardEvent(event);
    if (result != content::KeyboardEventProcessingResult::NOT_HANDLED) {
-@@ -3452,6 +3590,9 @@ void BrowserView::OnTabStripModelChanged(
+@@ -3452,6 +3596,9 @@ void BrowserView::OnTabStripModelChanged(
    // can change its preferred size. Re-lay-out the toolbar to reflect the
    // possible change.
    if (selection.active_tab_changed()) {
@@ -312,7 +325,7 @@ index 12c6d09eab416c302c88c92a849fdfd3ae07145c..60dd7b66402e5d797778d6544c4d12a8
      toolbar_->InvalidateLayout();
  
      // Update the accessible URL when the selected tab changes. This ensures
-@@ -3531,17 +3672,17 @@ bool BrowserView::GetAcceleratorForCommandId(
+@@ -3531,17 +3678,17 @@ bool BrowserView::GetAcceleratorForCommandId(
  // BrowserView, views::WidgetDelegate implementation:
  
  bool BrowserView::CanResize() const {
@@ -333,7 +346,30 @@ index 12c6d09eab416c302c88c92a849fdfd3ae07145c..60dd7b66402e5d797778d6544c4d12a8
           GetWebApiWindowResizable().value_or(true);
  }
  
-@@ -4456,6 +4597,25 @@ bool BrowserView::ShouldDescendIntoChildForEventHandling(
+@@ -4386,7 +4533,8 @@ void BrowserView::GetAccessiblePanes(std::vector<views::View*>* panes) {
+   // If activity indicators or a permission request chip is visible, it must be
+   // in the first position in the pane traversal order to be easily accessible
+   // for keyboard users.
+-  if (toolbar_ && toolbar_->location_bar_view() &&
++  const bool include_toolbar = !zan::IsTopToolbarHiddenForBrowser(browser_);
++  if (include_toolbar && toolbar_ && toolbar_->location_bar_view() &&
+       toolbar_->location_bar_view()->permission_dashboard_view() &&
+       toolbar_->location_bar_view()
+           ->permission_dashboard_view()
+@@ -4395,8 +4543,10 @@ void BrowserView::GetAccessiblePanes(std::vector<views::View*>* panes) {
+         toolbar_->location_bar_view()->permission_dashboard_view());
+   }
+ 
+-  panes->push_back(
+-      ToolbarButtonProvider::From(browser_)->GetAsAccessiblePaneView());
++  if (include_toolbar) {
++    panes->push_back(
++        ToolbarButtonProvider::From(browser_)->GetAsAccessiblePaneView());
++  }
+   if (horizontal_tab_strip_region_view_) {
+     panes->push_back(horizontal_tab_strip_region_view_);
+   }
+@@ -4456,6 +4606,25 @@ bool BrowserView::ShouldDescendIntoChildForEventHandling(
      }
    }
  
@@ -359,7 +395,7 @@ index 12c6d09eab416c302c88c92a849fdfd3ae07145c..60dd7b66402e5d797778d6544c4d12a8
    return true;
  }
  
-@@ -4704,6 +4864,19 @@ int BrowserView::NonClientHitTest(const gfx::Point& point) {
+@@ -4704,6 +4873,19 @@ int BrowserView::NonClientHitTest(const gfx::Point& point) {
      }
    }
  
@@ -379,7 +415,7 @@ index 12c6d09eab416c302c88c92a849fdfd3ae07145c..60dd7b66402e5d797778d6544c4d12a8
    // If the point's y coordinate is below the top of the topmost view and
    // otherwise within the bounds of this view, the point is considered to be
    // within the client area.
-@@ -4801,6 +4974,50 @@ void BrowserView::Layout(PassKey) {
+@@ -4801,6 +4983,50 @@ void BrowserView::Layout(PassKey) {
    }
  
    LayoutSuperclass<views::View>(this);
@@ -430,7 +466,7 @@ index 12c6d09eab416c302c88c92a849fdfd3ae07145c..60dd7b66402e5d797778d6544c4d12a8
  
    // TODO(jamescook): Why was this in the middle of layout code?
    toolbar_->location_bar()->UpdateFocusBehavior(IsToolbarVisible());
-@@ -5019,9 +5236,41 @@ void BrowserView::AddedToWidget() {
+@@ -5019,9 +5245,41 @@ void BrowserView::AddedToWidget() {
    layout_views.top_container_separator = top_container_separator_;
    // LINT.ThenChange(//chrome/browser/ui/views/frame/layout/browser_view_layout.h:BrowserViewLayoutViews)
  
@@ -474,7 +510,7 @@ index 12c6d09eab416c302c88c92a849fdfd3ae07145c..60dd7b66402e5d797778d6544c4d12a8
  
    EnsureFocusOrder();
  
-@@ -5163,6 +5412,32 @@ bool BrowserView::AcceleratorPressed(const ui::Accelerator& accelerator) {
+@@ -5163,6 +5421,32 @@ bool BrowserView::AcceleratorPressed(const ui::Accelerator& accelerator) {
    }
  #endif
  
@@ -507,7 +543,7 @@ index 12c6d09eab416c302c88c92a849fdfd3ae07145c..60dd7b66402e5d797778d6544c4d12a8
    int command_id;
    // Though AcceleratorManager should not send unknown |accelerator| to us, it's
    // still possible the command cannot be executed now.
-@@ -5217,7 +5492,7 @@ void BrowserView::LoadingAnimationCallback(base::TimeTicks timestamp) {
+@@ -5217,7 +5501,7 @@ void BrowserView::LoadingAnimationCallback(base::TimeTicks timestamp) {
      return;
    }
  
@@ -516,7 +552,7 @@ index 12c6d09eab416c302c88c92a849fdfd3ae07145c..60dd7b66402e5d797778d6544c4d12a8
      // Loading animations are shown in the tab for tabbed windows. Update them
      // even if the tabstrip isn't currently visible so they're in the right
      // state when it returns.
-@@ -5692,6 +5967,46 @@ void BrowserView::LoadAccelerators() {
+@@ -5692,6 +5976,46 @@ void BrowserView::LoadAccelerators() {
          accelerator, ui::AcceleratorManager::kNormalPriority, this);
    }
  

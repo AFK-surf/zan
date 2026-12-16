@@ -52,9 +52,12 @@ int main() {
   cl.disabled = true;
   startup(true);
   assert(cl.args.empty());
+  const std::string blocked =
+      "WebUIOmniboxAimPopup,WebUIOmniboxPopup,AimEnabled,"
+      "AimServerEligibilityEnabled,AimServerRequestOnStartupEnabled,NtpComposebox";
   cl.disabled = false;
   startup(true);
-  assert(cl.args[1]=="PreloadTopChromeWebUI,Prewarm,TransientKeepAlivePolicy");
+  assert(cl.args[1]=="PreloadTopChromeWebUI,Prewarm,TransientKeepAlivePolicy," + blocked);
   assert(cl.args[0]=="BrowserInitiatedAutomaticPictureInPicture,OverlayScrollbar:mode/device");
   auto original = cl.args;
   startup(true);
@@ -62,12 +65,33 @@ int main() {
   cl.args[0]="Prewarm<Study,TransientKeepAlivePolicy:count/1,PreloadTopChromeWebUILessNavigations";
   cl.args[1]="Other,OverlayScrollbar";
   startup(true);
-  assert(cl.args[1]=="Other,OverlayScrollbar,PreloadTopChromeWebUI");
+  assert(cl.args[1]=="Other,OverlayScrollbar,PreloadTopChromeWebUI," + blocked);
   assert(cl.args[0].ends_with(",BrowserInitiatedAutomaticPictureInPicture"));
   cl.args[0]="PreloadTopChromeWebUI";
   cl.args[1]="Prewarm,TransientKeepAlivePolicy";
   startup(true);
-  assert(cl.args[1]=="Prewarm,TransientKeepAlivePolicy");
+  assert(cl.args[1]=="Prewarm,TransientKeepAlivePolicy," + blocked);
+  // Explicit enables and similarly named features cannot bypass the block.
+  cl.args[0] = blocked + ",Prewarm,TransientKeepAlivePolicy,PreloadTopChromeWebUI";
+  cl.args[1] = "NtpComposeboxExtra,WebUIOmniboxAimPopup<Study";
+  startup(true);
+  assert(cl.args[1] == "NtpComposeboxExtra,WebUIOmniboxAimPopup<Study,"
+                       "WebUIOmniboxPopup,AimEnabled,AimServerEligibilityEnabled,"
+                       "AimServerRequestOnStartupEnabled,NtpComposebox");
+  original = cl.args;
+  startup(true);
+  assert(original == cl.args);
+  cl.args[0] = "*Prewarm,*BrowserInitiatedAutomaticPictureInPicture";
+  cl.args[1] = "*PreloadTopChromeWebUI,*TransientKeepAlivePolicy,*AimEnabled,"
+               "*NtpComposebox<Study,*Unrelated";
+  startup(true);
+  assert(cl.args[0] == "*Prewarm,*BrowserInitiatedAutomaticPictureInPicture,OverlayScrollbar:mode/device");
+  assert(cl.args[1] == "*PreloadTopChromeWebUI,*TransientKeepAlivePolicy,AimEnabled,"
+                       "NtpComposebox<Study,*Unrelated,WebUIOmniboxAimPopup,WebUIOmniboxPopup,"
+                       "AimServerEligibilityEnabled,AimServerRequestOnStartupEnabled");
+  original = cl.args;
+  startup(true);
+  assert(original == cl.args);
 }
 '''
 with tempfile.TemporaryDirectory() as d:
