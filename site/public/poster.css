@@ -709,6 +709,230 @@
 }
 @keyframes unfold { from { opacity: 0; scale: 0.4; } }
 
+/* ── Boost: bridge.surf, set in HTML, and the 208pt Boost card (boosts.pion) ── */
+.zn-crop { display: block; height: clamp(560px, 80svh, 720px); padding: 8px; }
+/* the page fills the window's room by stretching in it, not by a percentage of a height its aspect ratio gives
+   (WebKit took that 100% from the frame, padding and all, and the page ran past the frame's foot) */
+@media (min-width: 761px) {
+  .zn-crop { display: grid; grid-template: minmax(0, 1fr) / minmax(0, 1fr); }
+}
+.br {
+  --br-bg: #fbfbfa; --br-ink: #0a0a0a; --br-ink-2: #3f3f46; --br-ink-3: #71717a; --br-chip: #ececec;
+  --br-field: #fff; --br-line: #e4e4e7; --br-blue: #006fe6; --br-on-blue: #fff;
+  height: 100%;
+  overflow: hidden;
+  container-type: inline-size;
+  background: var(--br-bg);
+  color: var(--br-ink);
+  zoom: calc(var(--pv, 1) * var(--sp-zoom, 1));
+  font: 400 16px/1.5 var(--sp-face, Inter, ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif);
+  text-transform: var(--sp-case, none);
+  overflow-wrap: anywhere;
+}
+.br-bar { display: flex; align-items: center; gap: 2.5em; height: 3.75em; padding: 0 2.5em; }
+.br-bar img { width: 2em; height: 2em; }
+.br-nav { display: flex; gap: 2.5em; margin: 0 auto; font-weight: 500; }
+/* the header is one line: nothing in it gives way or breaks (where it is short of room, its links go: evening.js) */
+.br-bar > *, .br-nav > * { flex: none; white-space: nowrap; }
+.br-btn { display: inline-grid; place-items: center; height: 2.125em; padding: 0 0.5em; border-radius: 6px; background: var(--br-blue); color: var(--br-on-blue); font-size: 0.94em; font-weight: 500; white-space: nowrap; }
+.br-hero { display: grid; grid-template-columns: minmax(0, 1fr); justify-items: center; padding: calc(3.4em * var(--sp, 1)) 1.5em calc(2em * var(--sp, 1)); font-size: calc(1em * var(--fit, 1)); text-align: center; overflow-wrap: normal; }
+.br-ask { position: relative; margin: 0 0 calc(1.6em * var(--sp, 1)); padding: 0.4em 0.9em; border-radius: 14px; background: var(--br-chip); color: #3f3f46; font-size: 0.94em; }
+.br-ask::after { content: ""; position: absolute; right: -4px; bottom: -3px; width: 14px; height: 12px; background: var(--br-chip); clip-path: path("M14 12C7 13 2 9 0 7L0 1C2 1.5 6 2 7.5 0C7.5 7 12.5 11 14 12Z"); }
+.br h3 { margin: 0; font-size: 4.6em; font-weight: 600; line-height: 1.04; letter-spacing: -0.045em; }
+.br h3 span { display: block; }
+.br-sub { margin: calc(0.9em * var(--sp, 1)) 0 0; color: var(--br-ink-2); font-size: 1.125em; line-height: 1.55; }
+/* the form keeps its address and button on one line while both fit; past that the button takes a line of its own,
+   the whole width (its grow is nothing beside the address's while they share one) */
+.br-join { display: flex; flex-wrap: wrap; align-items: center; gap: 0.3em 0; width: min(31.25em, 100%); min-width: 0; min-height: 2.9em; margin-top: calc(1.9em * var(--sp, 1)); padding: 0.3em 0.25em; border-radius: 10px; background: var(--br-field); box-shadow: inset 0 0 0 1px var(--br-line); }
+.br-mail { flex: 100000 1 auto; min-width: 0; padding-left: 1em; color: #71717a; text-align: left; white-space: nowrap; overflow: hidden; }
+.br-join .br-btn { flex: 1 0 auto; height: 2.3em; padding: 0 1em; border-radius: 7px; font-size: 1em; }
+.br-code { margin: calc(0.75em * var(--sp, 1)) 0 0; color: var(--br-ink-3); font-size: 0.875em; }
+.br-demo img { display: block; width: 100%; height: auto; margin-top: 1.5em; }
+@container (max-width: 640px) {
+  .br-bar { --br-bar-end: 1.25em; gap: 1em; padding: 0 1.25em; }
+  .br-nav { display: none; }
+  .br-bar .br-btn { margin-left: auto; }
+  .br-hero { padding-top: calc(2.2em * var(--sp, 1)); }
+  .br h3 { font-size: 2.9em; }
+  .br-sub { font-size: 1em; }
+}
+@container (max-width: 380px) {
+  .br h3 { font-size: 2.3em; }
+  .br-sub br { display: none; }
+}
+
+/* Zap: what the pointer is over is marked, and goes when it is pressed */
+.bst.zapping .junk { cursor: crosshair; }
+.bst.zapping .junk:hover, .bst.zapping .junk:focus-visible { outline: 2px solid #e0336c; outline-offset: 2px; border-radius: 6px; box-shadow: 0 0 0 999px rgba(224, 51, 108, 0.12) inset; }
+.bst:has(.bp-on input:checked) .junk.gone { display: none; }
+@media (prefers-reduced-motion: no-preference) {
+  .junk { transition: opacity 200ms var(--ease-ui), scale 200ms var(--ease-ui), display 200ms allow-discrete; }
+  .bst:has(.bp-on input:checked) .junk.gone { opacity: 0; scale: 0.94; }
+  .br { transition: background-color 250ms var(--ease-ui), color 250ms var(--ease-ui); }
+}
+
+/* What the Boost card says, the page does, only while the Boost is on: as Zan writes a Boost into a site
+   (zan_boost_policy.h, BuildBoostCss). The color is the page's ground and picks its ink (evening.js works both
+   out); contrast is a filter on a tinted page; Smart Dark turns the page over and its pictures back. */
+.bst.tinted:has(.bp-on input:checked) .br {
+  --br-bg: var(--tint-bg); --br-ink: var(--tint-fg);
+  /* the site's second inks are its words in the page's color: kept readable on any ground */
+  --br-ink-2: color-mix(in srgb, var(--tint-fg) 80%, var(--tint-bg)); --br-ink-3: color-mix(in srgb, var(--tint-fg) 66%, var(--tint-bg));
+  accent-color: var(--tint);
+  filter: var(--tint-ct, none);
+}
+.bst:has(.bp-on input:checked):has([name="dark"]:checked) .br { filter: invert(1) hue-rotate(180deg) var(--tint-ct, ); }
+.bst:has(.bp-on input:checked):has([name="dark"]:checked) .br img { filter: invert(1) hue-rotate(180deg); }
+.bst:has(.bp-on input:checked):has([value="sans"]:checked) .br { --sp-face: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif; }
+.bst:has(.bp-on input:checked):has([value="serif"]:checked) .br { --sp-face: Georgia, "Iowan Old Style", "Times New Roman", Times, serif; }
+.bst:has(.bp-on input:checked):has([value="mono"]:checked) .br { --sp-face: ui-monospace, "SFMono-Regular", Menlo, Consolas, "Liberation Mono", monospace; }
+.bst:has(.bp-on input:checked):has([value="rounded"]:checked) .br { --sp-face: ui-rounded, "SF Pro Rounded", "Hiragino Maru Gothic ProN", Quicksand, sans-serif; }
+.bst:has(.bp-on input:checked):has(#bc-1:checked) .br { --sp-case: uppercase; }
+.bst:has(.bp-on input:checked):has(#bc-2:checked) .br { --sp-case: lowercase; }
+/* Text Size is the page's zoom */
+.bst:has(.bp-on input:checked):has(#bs-75:checked) .br { --sp-zoom: 0.75; }
+.bst:has(.bp-on input:checked):has(#bs-80:checked) .br { --sp-zoom: 0.8; }
+.bst:has(.bp-on input:checked):has(#bs-90:checked) .br { --sp-zoom: 0.9; }
+.bst:has(.bp-on input:checked):has(#bs-110:checked) .br { --sp-zoom: 1.1; }
+.bst:has(.bp-on input:checked):has(#bs-125:checked) .br { --sp-zoom: 1.25; }
+.bst:has(.bp-on input:checked):has(#bs-150:checked) .br { --sp-zoom: 1.5; }
+
+/* The Boost card, hung in the window's top right. It is solid, not drawn in line: the wire scene's washes and lifts
+   on the window (.try .zn) are put back here to the shell's own. */
+.try .stage { --bp-wash: var(--zw-wash); --bp-lift: var(--zw-lift); }
+.try .bp { --zw-wash: var(--bp-wash); --zw-lift: var(--bp-lift); }
+.bp {
+  position: absolute;
+  top: 68px;
+  right: 16px;
+  z-index: 3;
+  display: grid;
+  gap: 8px;
+  width: 208px;
+  padding: 8px;
+  border-radius: 12px;
+  background: var(--zw-pal);
+  color: var(--zw-pal-ink);
+  font: 400 13px/1.25 var(--font);
+  box-shadow: 0 0 0 0.5px rgba(0, 0, 0, 0.14), 0 1px 2.8px rgba(0, 0, 0, 0.15), 0 12px 32px rgba(0, 0, 0, 0.12);
+  -webkit-backdrop-filter: blur(24px) saturate(1.6);
+  backdrop-filter: blur(24px) saturate(1.6);
+}
+.bp-main, .bp-zap { display: grid; gap: 8px; }
+.bp [hidden] { display: none !important; }
+.bp button { border: 0; font: inherit; color: inherit; cursor: pointer; }
+.bp button:disabled { cursor: default; }
+.bp input:not([type="range"]) { position: absolute; width: 1px; height: 1px; margin: 0; opacity: 0; pointer-events: none; }
+.bp label { position: relative; cursor: pointer; }
+.bp fieldset { min-width: 0; margin: 0; padding: 0; border: 0; }
+.bp label:has(input:focus-visible), .bp-pill:has(input:focus-visible) { outline: 2px solid var(--zn-accent); outline-offset: 1px; }
+.bp-head { position: relative; display: grid; place-items: center; height: 26px; }
+.bp-site { display: flex; align-items: center; gap: 6px; font-weight: 600; }
+.bp-site img { width: 16px; height: 16px; }
+.bp-back, .bp-wipe { position: absolute; top: 1px; display: grid; place-items: center; width: 24px; height: 24px; padding: 0; border-radius: 12px; background: var(--zw-wash); }
+.bp-back { left: 0; }
+.bp-wipe { right: 0; }
+.bp-back .ic, .bp-wipe .ic { width: 14px; height: 14px; }
+.bp-wipe:disabled { opacity: 0.4; }
+
+/* the color pad: a rainbow ring round a quiet square, as Arc's */
+.bp-pad {
+  position: relative;
+  aspect-ratio: 1;
+  border-radius: 20px;
+  background:
+    linear-gradient(90deg, hsl(230 100% 60%), hsl(320 100% 60%)) top / 100% 20px no-repeat,
+    linear-gradient(90deg, hsl(130 100% 60%), hsl(30 100% 60%)) bottom / 100% 20px no-repeat,
+    linear-gradient(hsl(230 100% 60%), hsl(130 100% 60%)) left / 20px 100% no-repeat,
+    linear-gradient(hsl(320 100% 60%), hsl(30 100% 60%)) right / 20px 100% no-repeat;
+  touch-action: none;
+}
+.bp-pad::before {
+  content: "";
+  position: absolute;
+  inset: 5px;
+  border-radius: 15px;
+  background: radial-gradient(circle, rgba(0, 0, 0, 0.1) 0.6px, transparent 1px) 0 0 / 6.5px 6.5px, color-mix(in srgb, var(--tint, #fbfbfb) 12%, #fbfbfb);
+}
+.bst:not(.is-js) .bp-pad { opacity: 0.55; }
+.bst.is-js .bp-pad { cursor: crosshair; }
+.bp-pad:focus-visible { outline: 2px solid var(--zn-accent); outline-offset: 2px; }
+.bp-dot {
+  position: absolute;
+  left: calc(20px + var(--a, 0.5) * (100% - 40px));
+  top: calc(20px + var(--d, 0.5) * (100% - 40px));
+  width: 24px;
+  height: 24px;
+  translate: -50% -50%;
+  border-radius: 50%;
+  background: var(--tint);
+  box-shadow: 0 0 0 2.5px #fff, 0 1.5px 4px rgba(0, 0, 0, 0.28);
+  pointer-events: none;
+}
+.bp-keys { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; }
+.bp-key { display: grid; place-items: center; height: 32px; border-radius: 8px; background: var(--zw-wash); color: var(--zw-pal-ink); transition: background-color 150ms var(--ease-ui), box-shadow 150ms var(--ease-ui); }
+.bp-key:hover:not(:disabled) { background: var(--aw-half); }
+.bp-key:has(input:checked) { background: var(--zw-card); color: var(--zn-accent-ink); box-shadow: var(--zw-lift), 0 1px 3px rgba(0, 0, 0, 0.08); }
+.bp-key:disabled { color: var(--zw-pal-quiet); opacity: 0.5; }
+.bp-tune { display: none; gap: 2px; }
+.bp:has([name="tune"]:checked) .bp-tune { display: grid; }
+.bp-tune label { display: flex; align-items: center; gap: 8px; height: 28px; padding: 0 4px; cursor: default; }
+.bp-tune .ic { width: 14px; height: 14px; color: var(--zw-pal-quiet); }
+.bp-tune input { flex: 1; width: 0; min-width: 0; height: 18px; margin: 0; accent-color: var(--zn-accent); }
+.bp-tune input:disabled { opacity: 0.4; }
+.bp-faces { display: grid; grid-template-columns: repeat(5, 1fr); gap: 2px; padding: 4px 4px 2px; border-radius: 10px; background: var(--zw-card); box-shadow: var(--zw-lift), 0 1px 3px rgba(0, 0, 0, 0.06); }
+.bp-faces label { display: grid; place-items: center; height: 30px; border-radius: 10px; color: var(--zw-card-ink-2); font-size: 14px; }
+.bp-faces label:hover { background: var(--zw-wash); }
+.bp-faces label:has(input:checked) { background: var(--aw-half); color: var(--zw-card-ink); }
+.f-orig { font-family: Inter, ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif; }
+.f-sans { font-weight: 600; }
+.f-sans { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif; }
+.f-serif { font-family: Georgia, "Iowan Old Style", "Times New Roman", Times, serif; }
+.f-mono { font-family: ui-monospace, "SFMono-Regular", Menlo, Consolas, "Liberation Mono", monospace; }
+.f-round { font-family: ui-rounded, "SF Pro Rounded", "Hiragino Maru Gothic ProN", Quicksand, sans-serif; font-weight: 500; }
+.bp-face-name { grid-column: 1 / -1; height: 16px; color: var(--zw-card-ink-2); font: normal 10px/16px var(--font); text-align: center; }
+.bp-face-name::after { content: "Original"; }
+.bp-faces:has([value="sans"]:checked) .bp-face-name::after { content: "Sans"; }
+.bp-faces:has([value="serif"]:checked) .bp-face-name::after { content: "Serif"; }
+.bp-faces:has([value="mono"]:checked) .bp-face-name::after { content: "Mono"; }
+.bp-faces:has([value="rounded"]:checked) .bp-face-name::after { content: "Rounded"; }
+/* the size and the case: a pill that names what is set and goes on to the next when pressed */
+.bp-pills { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
+.bp-pill { position: relative; height: 30px; border-radius: 8px; background: var(--zw-wash); }
+.bp-pill:hover { background: var(--aw-half); }
+.bp-pill label { position: absolute; inset: 0; display: none; place-items: center; border-radius: 8px; font-weight: 600; }
+.bp-pill label::before { content: attr(data-now); }
+.bp-size:has(#bs-75:checked) [for="bs-80"], .bp-size:has(#bs-80:checked) [for="bs-90"], .bp-size:has(#bs-90:checked) [for="bs-100"],
+.bp-size:has(#bs-100:checked) [for="bs-110"], .bp-size:has(#bs-110:checked) [for="bs-125"], .bp-size:has(#bs-125:checked) [for="bs-150"],
+.bp-size:has(#bs-150:checked) [for="bs-75"], .bp-case:has(#bc-0:checked) [for="bc-1"], .bp-case:has(#bc-1:checked) [for="bc-2"],
+.bp-case:has(#bc-2:checked) [for="bc-0"] { display: grid; }
+.bp-size:not(:has(#bs-100:checked)), .bp-case:not(:has(#bc-0:checked)) { background: var(--zn-accent); color: #fff; }
+.bp-bar { display: flex; align-items: center; justify-content: space-between; height: 34px; padding: 0 12px; border-radius: 8px; background: var(--zw-wash); font-weight: 500 !important; }
+.bp-bar:hover { background: var(--aw-half); }
+.bp-rule { display: block; height: 1px; margin: 2px -8px; background: var(--zw-pal-rule); }
+.bp-on { display: flex; align-items: center; gap: 8px; height: 36px; padding: 0 12px; border-radius: 12px; background: var(--zw-wash); font-weight: 600; transition: background-color 150ms var(--ease-ui), color 150ms var(--ease-ui); }
+.bp-on span { flex: 1; }
+.bp-on:has(input:checked) { background: var(--zn-accent); color: #fff; }
+.bp-on:has(input:checked) .off, .bp-on:not(:has(input:checked)) .on, .bp-on:not(:has(input:checked)) .ic { display: none; }
+/* Zap's page of the card */
+.bp-zap-card { display: flex; align-items: center; gap: 8px; height: 44px; padding: 0 6px 0 10px; border-radius: 10px; background: var(--zw-wash); }
+.bp-zap-card > span { display: grid; flex: 1; min-width: 0; }
+.bp-zap-card b { font-weight: 500; }
+.bp-zap-card small { color: var(--zw-pal-quiet); font-size: 10px; }
+.bst.zapping .bp-zap-card { background: color-mix(in srgb, var(--zn-accent) 14%, transparent); }
+.bst.zapping .bp-zap-card > .ic { color: var(--zn-accent-ink); }
+.bp-go { height: 26px; padding: 0 12px; border-radius: 99px; background: var(--zn-accent); color: #fff !important; font-weight: 600 !important; }
+.bp-go:disabled { opacity: 0.4; }
+.bp-zap-row { display: flex; align-items: center; gap: 4px; height: 28px; padding-left: 4px; }
+.bp-n { flex: 1; min-width: 0; color: var(--zw-pal-quiet); font-size: 11px; }
+.bp-undo, .bp-reset { display: grid; place-items: center; height: 24px; min-width: 24px; padding: 0 8px; border-radius: 7px; background: var(--zw-wash); font-size: 12px; }
+.bp-undo { padding: 0; }
+.bp-undo .ic { width: 14px; height: 14px; }
+.bp-undo:disabled, .bp-reset:disabled { opacity: 0.4; }
+.bp-gone { display: grid; gap: 4px; margin: 0; padding: 0; list-style: none; }
+.bp-gone li { height: 22px; padding: 0 8px; border-radius: 8px; background: var(--zw-wash); color: var(--zw-pal-quiet); font-size: 10.5px; line-height: 22px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.bp-gone:empty { display: none; }
+
 /* What it is underneath, as night falls: three facts a row each, set large, between lines drawn like the windows
    above. Each has its mark in line; the updates' row draws the one measured Windows delta against the whole
    download, to length (15.7 of 216 MB is 7.27%): the whole in line, what actually downloads solid. */
@@ -761,14 +985,186 @@
 @media (max-width: 760px) {
   .zn { height: auto; }
   .try-peek .zn-page { height: min(560px, 74svh); }
+  .zn-crop { height: auto; display: grid; grid-template-columns: minmax(0, 1fr); gap: 8px; }
+  .zn-crop > .zn-page { height: 300px; }
+  .br { --pv: 0.5; }
+  /* where the site sets its wide headline, its hero ends a hair above the page's foot: the demo's white top would
+     show there as a strip under a tinted or dark page, so it starts below the foot (Zap still brings it up) */
+  @container (min-width: 641px) {
+    .br-demo img { margin-top: 3em; }
+  }
+  .bp { position: relative; inset: auto; width: auto; padding: 8px; box-shadow: 0 0 0 0.5px rgba(0, 0, 0, 0.12); }
+  .bp-main { grid-template-columns: minmax(0, 0.82fr) minmax(0, 1fr); align-items: start; column-gap: 10px; }
+  .bp-pad { grid-row: 1 / span 4; }
+  .bp-keys, .bp-tune, .bp-faces, .bp-pills { grid-column: 2; }
+  .bp-bar, .bp-rule, .bp-on { grid-column: 1 / -1; }
+  .bp-faces label { font-size: 13px; }
   .spec > div { grid-template-columns: minmax(0, 1fr); row-gap: 14px; }
 }
 
+
+/* ── The Library: Zan's own sizes (library_view.pion; pt = CSS px) ── */
+
+/* A window with its sidebar turned over: 320 wide, so the rail names its sections (88; below 300 it is 48). */
+.zl {
+  --zl-frame: #ebebeb;
+  --zl-tile: #fff;
+  --zl-file: #f8fbff;
+  --zl-file-ink: #0062cc;
+  display: flex;
+  max-width: var(--ev-max, 1280px);
+  height: 600px;
+  margin-inline: auto;
+  border-radius: 20px;
+  overflow: hidden;
+  background: var(--zl-frame);
+  color: var(--zw-ink);
+  font: 400 13px/16px var(--font);
+  box-shadow: 0 0 0 .5px rgba(0, 0, 0, .18), 0 24px 48px -16px rgba(0, 0, 0, .5);
+}
+.zl .lg { width: 16px; height: 16px; flex: none; fill: none; stroke: currentColor; stroke-width: 1.5; stroke-linecap: round; stroke-linejoin: round; }
+.zl-side {
+  display: flex;
+  flex-direction: column;
+  flex: none;
+  width: 320px;
+  padding: 0 4px 0 6px;
+  box-sizing: border-box;
+  container-type: inline-size;
+}
+.zl-top { display: flex; align-items: center; height: 40px; flex: none; color: var(--zw-ink-2); }
+.zl-lights { display: flex; gap: 8px; padding: 3px 0 0 8px; }
+.zl-lights i { width: 12px; height: 12px; border-radius: 50%; background: #ff5f57; box-shadow: inset 0 0 0 .5px rgba(0, 0, 0, .18); }
+.zl-lights i:nth-child(2) { background: #febc2e; }
+.zl-lights i:nth-child(3) { background: #28c840; }
+.zl-nav { display: flex; margin-left: auto; padding-top: 3px; }
+.zl-nav .lg { box-sizing: content-box; padding: 8px; }
+.zl-foot { display: flex; align-items: center; justify-content: space-between; flex: none; height: 32px; margin: 2px 0 6px; padding: 0 2px; color: var(--zw-ink-2); }
+/* The Library button, lit while the Library is open. */
+.zl-libbtn { display: grid; place-items: center; width: 28px; height: 28px; border-radius: 6px; background: var(--zw-wash); color: var(--zw-ink); }
+.zl-dots { display: flex; gap: 6px; }
+.zl-dots i { width: 6px; height: 6px; border-radius: 50%; background: currentColor; opacity: .85; }
+.zl-dots i + i { opacity: .36; }
+.zl-page { flex: 1; min-width: 0; margin: 8px 8px 8px 0; border-radius: 12px; overflow: hidden; background: #fff; }
+.zl-page img { display: block; width: 952px; max-width: none; height: auto; }
+
+.lib { display: flex; flex: 1; min-height: 0; }
+.lib-rail { display: flex; flex-direction: column; align-items: center; flex: none; width: 88px; padding: 8px 0 4px; gap: 8px; box-sizing: border-box; }
+/* Back, as tall as the search beside it and recessed as it is. */
+.lib-back { display: flex; align-items: center; justify-content: center; gap: 4px; width: 76px; height: 30px; flex: none; border-radius: 12px; background: var(--zw-wash); font-weight: 500; font-size: 12px; }
+.lib-secs { display: flex; flex-direction: column; gap: 4px; margin-block: auto; }
+.lib-rail::after { content: ""; height: 30px; flex: none; }
+.lib-secs label {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 3px;
+  width: 76px;
+  height: 50px;
+  border-radius: 12px;
+  color: var(--zw-ink-2);
+  font: 600 9px/11px var(--font);
+  cursor: pointer;
+  transition: background-color 160ms;
+}
+.lib-secs input { position: absolute; inset: 0; margin: 0; opacity: 0; cursor: pointer; }
+.lib-secs label:hover { background: var(--zw-wash); }
+.lib-secs label:has(:checked) { background: var(--zw-sel); color: var(--zw-ink); box-shadow: var(--zw-lift); }
+.lib-secs label:has(:focus-visible) { outline: 2px solid #0a84ff; outline-offset: -2px; }
+
+.lib-main { display: flex; flex-direction: column; flex: 1; min-width: 0; gap: 6px; padding: 8px 0 4px; }
+.lib-find { align-items: center; gap: 6px; height: 30px; flex: none; padding: 0 6px 0 10px; border-radius: 12px; background: var(--zw-wash); color: var(--zw-ink-2); }
+.lib-find:not([hidden]) { display: flex; }
+.lib-find .lg { width: 14px; height: 14px; }
+.lib-find input { flex: 1; min-width: 0; padding: 0; border: 0; background: none; color: var(--zw-ink); font: 13px/16px var(--font); outline: none; }
+.lib-find input::placeholder { color: var(--zw-ink-2); }
+.lib-find:focus-within { box-shadow: inset 0 0 0 .5px rgba(0, 0, 0, .2); }
+
+/* The shown section's list; the others switch in on the rail, without script. */
+.lib-list { display: none; flex-direction: column; gap: 2px; margin: 0; padding: 0; list-style: none; min-height: 0; overflow: auto; }
+.lib:has([value=downloads]:checked) [data-sec=downloads],
+.lib:has([value=spaces]:checked) [data-sec=spaces],
+.lib:has([value=boosts]:checked) [data-sec=boosts],
+.lib:has([value=archive]:checked) [data-sec=archive] { display: flex; }
+.lib-list li {
+  position: relative;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  height: 44px;
+  flex: none;
+  padding: 6px 10px 6px 12px;
+  box-sizing: border-box;
+  border-radius: 12px;
+}
+.lib-list li[hidden] { display: none; }
+.lib-list .lib-dl { height: 52px; }
+.lib-t { display: flex; flex-direction: column; gap: 1px; flex: 1; min-width: 0; }
+.lib-t > * { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.lib-t > span { font-size: 13px; }
+.lib-t small { color: var(--zw-ink-2); font-size: 11px; line-height: 14px; }
+/* A download's buttons sit beside its name alone, so its size has the row's width. */
+.lib-dl .lib-t > span { padding-right: 26px; }
+.lib-act { position: absolute; top: 6px; right: 6px; display: grid; place-items: center; width: 24px; height: 24px; border-radius: 50%; color: var(--zw-card-ink-2); }
+.lib-act .lg { width: 14px; height: 14px; }
+
+/* 32pt tiles, corner 8: a file's kind; a Space's color; a site's favicon. */
+.lt { display: grid; place-items: center; flex: none; width: 32px; height: 32px; border-radius: 8px; }
+.lt-file { align-content: center; gap: 1px; background: var(--zl-file); color: var(--zl-file-ink); box-shadow: 0 0 0 .5px rgba(0, 0, 0, .1), 0 1px 2px rgba(0, 0, 0, .12); }
+.lt-file .lg { width: 13px; height: 13px; stroke-width: 1.75; }
+.lt-file b { font: 700 7px/7px var(--font); }
+.lt-space { color: #fff; box-shadow: 0 0 0 .5px rgba(0, 0, 0, .1); }
+.sp-a { background: #2a5bff; }
+.sp-b { background: #1c1c1e; }
+.lt-site { background: var(--zl-tile); box-shadow: 0 0 0 .5px rgba(0, 0, 0, .1); }
+.lt-site img { width: 16px; height: 16px; }
+/* A Boost's switch at the row's end. */
+.lib-sw {
+  appearance: none;
+  position: relative;
+  flex: none;
+  width: 32px;
+  height: 20px;
+  margin: 0 -4px 0 0;
+  border-radius: 10px;
+  background: rgba(120, 120, 128, .32);
+  cursor: pointer;
+  transition: background-color 160ms;
+}
+.lib-sw::before { content: ""; position: absolute; top: 2px; left: 2px; width: 16px; height: 16px; border-radius: 50%; background: #fff; box-shadow: 0 1px 2px rgba(0, 0, 0, .25); transition: transform 160ms; }
+.lib-sw:checked { background: #34c759; }
+.lib-sw:checked::before { transform: translateX(12px); }
+.lib-sw:focus-visible { outline: 2px solid #0a84ff; outline-offset: 2px; }
+/* A Boost switched off says so before what it changes. */
+.lib-list li:has(.lib-sw:not(:checked)) small::before { content: "Off · "; }
+.lib-none { margin: 0; padding: 48px 8px 8px; color: var(--zw-ink-2); font-size: 12px; text-align: center; }
+.lib-none:empty { display: none; }
+.lib-foot { display: none; align-items: center; gap: 8px; align-self: flex-start; height: 32px; margin-top: auto; padding: 0 10px; border-radius: 12px; color: var(--zw-ink-2); font-weight: 500; font-size: 12px; }
+.lib-foot .lg { width: 14px; height: 14px; }
+.lib:has([value=spaces]:checked) .lib-foot-spaces,
+.lib:has([value=boosts]:checked) .lib-foot-boosts { display: flex; }
+@container (max-width: 299px) {
+  .lib-rail { width: 48px; }
+  .lib-back { width: 36px; font-size: 0; }
+  .lib-secs label { width: 36px; height: 36px; font-size: 0; gap: 0; }
+}
+@media (max-width: 760px) {
+  .zl { height: 470px; }
+  .zl-side { width: 100%; }
+  .zl-page { display: none; }
+}
+@media (prefers-color-scheme: dark) {
+  .zl { --zl-frame: #1b1b1b; --zl-tile: #2c2c2e; --zl-file: #373b41; --zl-file-ink: #6cb4ff; }
+}
 
 /* ── The evening, staged: one scene a screen, the light going as you go ──────────────────────────────────────
    Each scene has its own ground, from the horizon's amber down to the violet of the night below; the next one rises
    over it on the horizon's curve. Zan's chrome is drawn in line on that ground and what you try is solid. */
 .try[data-scene=peek], .ev-run[data-on=peek] .ev-say { --g: #fb9719; --g2: #c45a00; --say: #251144; --rim: #ffc460; }
+.try[data-scene=boost], .ev-run[data-on=boost] .ev-say { --g: #e2431c; --g2: #9c2406; --say: #fff2cb; --rim: #fb9719; }
+.try[data-scene=lib], .ev-run[data-on=lib] .ev-say { --g: #7c1f83; --g2: #4a0a50; --say: #fff2cb; --rim: #cb3866; }
 /* One line color a scene: the ink mixed into the ground, opaque, so every stroke of a window drawn in line (its edge,
    lights, address field, tools) is the same color over the ground, a gradient or a shadow; the quieter words likewise. */
 .try[data-scene], .ev-run[data-on] .ev-say {
@@ -869,7 +1265,7 @@
   .try > .stage { max-width: 1480px; }
   /* every scene's window the same: from the same left edge, the same width and height, a browser's own 16 by 10 as
      the screen allows, and never so short that the Boost card or the Space Theme editor would hang out of it */
-  .try .zn {
+  .try .zn, .try .zn-crop, .try .zl {
     box-sizing: border-box;
     width: min(100%, calc(var(--win-h) * 1.6));
     height: auto;
@@ -879,6 +1275,8 @@
     aspect-ratio: 16 / 10;
     margin: 0 auto 0 0;
   }
+  /* the Boost card rides up in a short window, so they stay in it */
+  .try .zn-crop { container: win / size; }
   /* with script the words stay put while the scenes pass, and these become the screen reader's */
   .is-staged .try-head { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
   .is-staged .try > .stage { grid-column: 2; }
@@ -941,6 +1339,12 @@
   .ev-marks button::before { transition: none; }
 }
 
+/* ── The Library: the sidebar, turned over, is the solid thing; the page beside it is only there ─── */
+.try .zl { background: none; box-shadow: inset 0 0 0 1.5px var(--wire); overflow: visible; }
+.try .zl-side { border-radius: 20px; background: var(--zl-frame); box-shadow: 0 0 0 0.5px rgba(0, 0, 0, 0.3), 0 2px 6px rgba(20, 4, 40, 0.2), 0 40px 80px -24px rgba(20, 4, 40, 0.6); }
+.try .zl-page { position: relative; margin: 8px; background: none; box-shadow: inset 0 0 0 1.5px var(--wire); }
+.try .zl-page img { width: 100%; opacity: 0.3; filter: grayscale(1) contrast(1.2); mix-blend-mode: luminosity; }
+
 @media (max-width: 760px) {
   .try { padding-block: 48px 56px; gap: 20px; }
   .say { font-size: clamp(40px, 12vw, 56px); }
@@ -948,3 +1352,46 @@
   .try-copy { margin-top: 12px; }
   .try-how { margin-top: 8px; }
 }
+@container win (max-height: 599px) {
+  .bp { top: 16px; }
+}
+/* the Boost card never hangs out of its window: where it is short, the color pad gives up height first */
+@media (min-width: 761px) {
+  .bp { display: flex; flex-direction: column; max-height: calc(100% - 68px - 16px); }
+  .bp-main { display: flex; flex-direction: column; min-height: 0; }
+  .bp-main > *, .bp-zap { flex: none; }
+  .bp-pad { flex: 0 1 auto; min-height: 96px; }
+  @container win (max-height: 599px) {
+    .bp { max-height: calc(100% - 32px); }
+  }
+}
+/* Where the Boost card hangs over the page (not on phones, where it sits below), bridge.surf is set in the room the
+   card leaves: its words centered in the page beside the card, and sized so the whole first screen fits the page
+   the window has, as the site would at that size. (The card is 208 wide, 16 in from the right, 16 of air beside it;
+   lengths inside the page are divided by its zoom, which Text Size changes, so the room stays the card's.) */
+@media (min-width: 761px) {
+  .zn-crop.bst { container: win / size; }
+  /* (the hero's height in its own type is about 30.5; its widest line, "Bridge Intent", about 26, or 16.5 where the
+     page's own narrow layout sets the headline smaller; 100cqh is the window, 100cqw the page) */
+  .bst .br-hero {
+    font-size: calc(clamp(10px, min(calc((100cqh - 16px - 3.75rem) / 30.5), calc((100cqw - 288px / (var(--pv, 1) * var(--sp-zoom, 1))) / 26)), 1em) * var(--fit, 1));
+    padding-right: calc(1.5em + 240px / (var(--pv, 1) * var(--sp-zoom, 1)));
+  }
+  /* the header keeps out from under the card where its button reaches down to it: the card hangs 60 below the
+     page's top (68 in the window, less the page's 8), the button's foot is 2.875em down; then it ends where the
+     hero's words do, else it keeps its own end (2.5em, or 1.25em where the site is narrow) (the step is the clamp's: any reach at all is the whole room) */
+  .bst .br-bar { padding-right: max(var(--br-bar-end, 2.5em), min(240px / (var(--pv, 1) * var(--sp-zoom, 1)), (2.875em - 60px / (var(--pv, 1) * var(--sp-zoom, 1))) * 1000)); }
+  /* in a short window the card hangs 16 down, beside the header always */
+  @container win (max-height: 599px) {
+    .bst .br-bar { padding-right: max(var(--br-bar-end, 2.5em), 240px / (var(--pv, 1) * var(--sp-zoom, 1))); }
+  }
+  .bst .br-bar.br-tight .br-nav { display: none; }
+  .bst .br-bar.br-tight .br-btn { margin-left: auto; }
+}
+@media (min-width: 761px) {
+  @container (max-width: 640px) {
+    .bst .br-hero { font-size: calc(clamp(10px, min(calc((100cqh - 16px - 3.75rem) / 30.5), calc((100cqw - 288px / (var(--pv, 1) * var(--sp-zoom, 1))) / 16.5)), 1em) * var(--fit, 1)); }
+  }
+}
+/* the download page behind the Library ends softly, not on a cut */
+.try .zl-page img { -webkit-mask-image: linear-gradient(#000 70%, transparent 98%); mask-image: linear-gradient(#000 70%, transparent 98%); }
