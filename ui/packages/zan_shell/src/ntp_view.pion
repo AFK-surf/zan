@@ -341,7 +341,7 @@ fn ntp_commit_item(store : SidebarStore, it : proto::OmniSuggestItem) -> Unit {
 pub fn build_ntp_view(
   root : view::View,
   store : SidebarStore,
-  on_drag_around~ : Option[(Double, Double, Double, Double, Double, Double) -> Unit] = None,
+  on_drag_around~ : Option[(Double, Double, Double, Double, Double, Double, Double, Double, Double, Double) -> Unit] = None,
 ) -> Unit {
   store.ntp_surface_active.v = true
 
@@ -709,12 +709,24 @@ pub fn build_ntp_view(
     at_once=true,
     fn(host : view::View) -> Unit {
     let _ = host.fill()
+    // Keep only geometry for this mount. Either card can relayout independently.
+    let bar_region = signals::signal((0.0, 0.0, 0.0, 0.0, 0.0, 0.0))
+    let import_rect = signals::signal((0.0, 0.0, 0.0, 0.0))
+    if on_drag_around is Some(report) {
+      host.reacts(fn() { (bar_region.get(), import_rect.get()) }, fn(state) {
+        let (vw, vh, x, y, w, h) = state.0
+        let (ix, iy, iw, ih) = state.1
+        report(vw, vh, x, y, w, h, ix, iy, iw, ih)
+      })
+    }
     shell_ui::build_ntp_surface(
       host,
       model,
       window_frame=fn(w, h) { ntp_canvas_frame(store, w, h) },
       card_hidden=overlay_hides_ntp,
-      on_drag_around=on_drag_around,
+      on_drag_around=Some(fn(vw, vh, x, y, w, h) {
+        bar_region.set((vw, vh, x, y, w, h))
+      }),
       fn(intent : shell_ui::ShellIntent) -> Unit {
         if !is_ntp_active() || overlay_hides_ntp() {
           return
@@ -844,6 +856,7 @@ pub fn build_ntp_view(
         ntp_field.focus()
       }
     })
-    build_arc_import_card(host, store, fn() { ntp_sig.get().items.length() })
+    build_arc_import_card(host, store, fn() { ntp_sig.get().items.length() },
+      on_card_rect=Some(fn(rect) { import_rect.set(rect) }))
   })
 }

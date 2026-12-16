@@ -272,7 +272,7 @@ test "Blank page hides floating command card on overlay_open false->true->false 
       let store = SidebarStore::new(19210 + mode, fn(m, p) { calls.push(m + ":" + p) }, fn(_, _, _, _) { () })
       let hole = signals::ref_new((0.0, 0.0, 0.0, 0.0))
       let t = ui::Tester::tree(fn(root : view::View) -> Unit {
-        build_ntp_view(root, store, on_drag_around=Some(fn(vw, vh, x, y, w, h) {
+        build_ntp_view(root, store, on_drag_around=Some(fn(vw, vh, x, y, w, h, _, _, _, _) {
           if vw == 1024.0 && vh == 784.0 {
             hole.v = (x, y, w, h)
           }
@@ -600,5 +600,59 @@ test "Blank page R2 hardening: same-batch profile hydration + overlay close, hos
     t6.draw()
     debug_assert(t6.query(view::Role::Button, label="Hacker News") is Some(_), "recovered zero-query after popup close populates Most Visited")
     t6.dispose()
+  })
+}
+
+test "Blank page drag excludes both Command Bar and Arc import controls only while visible" {
+  with_zan_test_globals(fn() {
+    let calls : Array[(String, String)] = []
+    let store = SidebarStore::new(19220, fn(m, p) { calls.push((m, p)) }, fn(_, _, _, _) { () })
+    let empty = (0.0, 0.0, 0.0, 0.0)
+    let bar = signals::ref_new(empty)
+    let card = signals::ref_new(empty)
+    let t = ui::Tester::tree(fn(root) {
+      build_ntp_view(root, store, on_drag_around=Some(fn(_, _, x, y, w, h, ix, iy, iw, ih) {
+        bar.v = (x, y, w, h)
+        card.v = (ix, iy, iw, ih)
+      }))
+    }, w=1000.0, h=700.0, theme=lg::ui_theme)
+    let snapshot = fn(open : Bool) {
+      parse_snapshot_json(ntp_zq_snap(false, "", "",
+        ",\"arcImportCardDismissed\":false,\"overlay\":{\"open\":\{open},\"seq\":1,\"intent\":\"settings\",\"scope\":\"import\"}"))
+    }
+    store.apply_snapshot(snapshot(false))
+    t.draw()
+    ai_answer(store, "arcImportScan", true, ai_found)
+    t.draw()
+    let check_both = fn() {
+      debug_assert(bar.v == t.get(.Region, label="Command Bar").rect, "command bar excluded")
+      debug_assert(card.v == t.get(.Group, label="Import from Arc").rect, "Arc card excluded")
+      let (x, y, w, h) = card.v
+      for label in ["Import from Arc Now", "Close Import from Arc"] {
+        let (bx, by, bw, bh) = t.get(.Button, label=label).rect
+        debug_assert(bx >= x && by >= y && bx + bw <= x + w && by + bh <= y + h, label + " inside exclusion")
+        debug_assert(!t.drags_window_at(bx + bw / 2.0, by + bh / 2.0), label + " accepts clicks")
+      }
+      debug_assert(t.drags_window_at(12.0, 12.0), "blank background still drags")
+    }
+    check_both()
+    t.click(.Button, label="Import from Arc Now")
+    debug_assert(ai_calls(calls, "openCommandOverlay").length() == 1, "Import opens settings")
+    store.apply_snapshot(snapshot(true))
+    t.draw()
+    debug_assert(bar.v == empty && card.v == empty, "overlay releases both exclusions")
+    store.apply_snapshot(snapshot(false))
+    t.draw()
+    check_both()
+    t.resize(280.0, 700.0)
+    t.draw()
+    debug_assert(card.v == empty && t.query(.Group, label="Import from Arc") is None, "narrow window releases card")
+    t.resize(1000.0, 700.0)
+    t.draw()
+    check_both()
+    t.click(.Button, label="Close Import from Arc")
+    t.draw()
+    debug_assert(card.v == empty && bar.v != empty, "Close releases only the Arc card")
+    t.dispose()
   })
 }

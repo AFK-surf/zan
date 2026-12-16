@@ -934,7 +934,12 @@ pub fn build_arc_import(parent : view::View, store : SidebarStore, matches : (St
 
 ///| At the empty tab's bottom right once a quiet look found Arc's data, until used or put away: its Import opens the
 ///| window. Only where it clears the centred ⌘T bar with its hints and rows (48pt each): a narrow or low window, none.
-pub fn build_arc_import_card(root : view::View, store : SidebarStore, rows : () -> Int) -> Unit {
+pub fn build_arc_import_card(
+  root : view::View,
+  store : SidebarStore,
+  rows : () -> Int,
+  on_card_rect~ : Option[((Double, Double, Double, Double)) -> Unit] = None,
+) -> Unit {
   let st = fn() { store.arc_import.get() }
   let profile : signals::Ref[String] = ui::ref_new("")
   // A quiet look once this Profile's card is known to be open (its store read); a Profile switch starts over.
@@ -951,7 +956,19 @@ pub fn build_arc_import_card(root : view::View, store : SidebarStore, rows : () 
     let bar_bottom = shell_ui::shell_ntp_panel_top(h) + 62.0 + 56.0 + 48.0 * rows().to_double() + 16.0
     w >= arc_card_w + 48.0 && h >= arc_card_h + 48.0 && (w - 24.0 - arc_card_w >= bar_right + 16.0 || h - 24.0 - arc_card_h >= bar_bottom)
   }
-  root.show(fn() { !zan_window_has_open_overlay(store) && store.arc_card.get() == 0 && !store.is_off_the_record.get() && st().phase == ARC_FOUND && clear() }, at_once=true, fn(slot : view::View) -> Unit {
+  let card_shown = fn() -> Bool {
+    !zan_window_has_open_overlay(store) && store.arc_card.get() == 0 &&
+      !store.is_off_the_record.get() && st().phase == ARC_FOUND && clear()
+  }
+  if on_card_rect is Some(report) {
+    root.reacts(card_shown, fn(shown : Bool) {
+      if !shown { report((0.0, 0.0, 0.0, 0.0)) }
+    }, at_start=true)
+  }
+  root.show(card_shown, at_once=true, fn(slot : view::View) -> Unit {
+    if on_card_rect is Some(report) {
+      let _ = slot.on_layout(fn(x, y, w, h) { report((x, y, w, h)) })
+    }
     let _ = slot.over(true, edges=(None, None, Some(24.0), Some(24.0))).width(arc_card_w).moves_window(false)
     let _ = shell_ui::shell_card_rim(lg::surface_card_node(slot, fn(c : view::View) -> Unit {
       let _ = c.box(fn(art : view::View) -> Unit {
