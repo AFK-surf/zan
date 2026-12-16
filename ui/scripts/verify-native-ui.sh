@@ -87,12 +87,9 @@ if grep -rn --include='*.pion' "<lg::TextField\|<lg::Button" "$ROOT/ui/packages/
   echo "ERROR: unauthorized <lg::TextField>/<lg::Button> found in ui/packages/{zan_shell,shell_ui} (use flat controls)" >&2
   exit 1
 fi
-bash "$ROOT/ui/scripts/audit-surface-theme.sh"
-# A stacked PR is measured against its immediate base, as in pr-redlines.yml.
+PR_BUDGET_BASE=""
 if [ "${1:-}" = "--base" ]; then
-  bash "$ROOT/ui/scripts/check-pr-budget.sh" --require-base "${2:?expected PR base ref}"
-else
-  bash "$ROOT/ui/scripts/check-pr-budget.sh"
+  PR_BUDGET_BASE="${2:?expected PR base ref}"
 fi
 
 # 1a. Verify installer/deps.env stays in strict lockstep with ui/deps.env (R01 SSOT).
@@ -135,11 +132,11 @@ if [ -z "$GATE_DIR" ]; then
 fi
 GATE_TMP="$GATE_DIR/tmp"
 mkdir -p "$GATE_TMP"
-# Auto-discover and run all independent C++20 (*.cc) and Python (*_test.py) offline unit
-# tests in parallel (bounded by CPU count), scheduling longest harnesses first while
-# preserving deterministic discovery-order output.
+# Auto-discover and run all independent static shell gates, C++20 (*.cc) and Python (*_test.py)
+# offline unit tests in parallel (bounded by CPU count), scheduling longest harnesses first while
+# preserving deterministic output order (shell gates first, then auto-discovered tests).
 ROOT="$ROOT" CXX="$CXX_BIN" GATE_DIR="$GATE_DIR" TMPDIR="$GATE_TMP" \
-SANITIZE_FLAGS_STR="${SANITIZE_FLAGS[*]:-}" python3 - <<'PY'
+PR_BUDGET_BASE="$PR_BUDGET_BASE" SANITIZE_FLAGS_STR="${SANITIZE_FLAGS[*]:-}" python3 - <<'PY'
 import glob, os, subprocess, sys
 from concurrent.futures import ThreadPoolExecutor
 
@@ -147,15 +144,21 @@ root = os.environ["ROOT"]
 cxx = os.environ["CXX"]
 san = os.environ.get("SANITIZE_FLAGS_STR", "").split()
 gate_dir = os.environ["GATE_DIR"]
+pr_budget_base = os.environ.get("PR_BUDGET_BASE", "")
 
-base_cxx = [cxx, "-std=c++20", "-Wall", "-Wextra", "-Werror", *san, f"-I{root}/engine/overlay"]
+sys.path.insert(0, os.path.join(root, "ui", "scripts"))
+from cpp_host_harness import linker_flags
+
+base_cxx = [cxx, *linker_flags(cxx), "-std=c++20", "-Wall", "-Wextra", "-Werror", *san, f"-I{root}/engine/overlay"]
 extra_cc_srcs = {
     "profile_gate_test.cc": [f"{root}/engine/overlay/chrome/browser/ui/zan/zan_profile_gate.cc"],
     "peek_motion_policy_test.cc": [f"{root}/engine/overlay/chrome/browser/ui/zan/zan_peek_motion_policy.cc"],
 }
-# Start the slowest harnesses first (matching ui/scripts/run_win_tests.py) so they do not
-# tail-run alone on one core after shorter tests finish.
+# Start the static shell gates and slowest harnesses first (matching ui/scripts/run_win_tests.py)
+# so they do not tail-run alone on one core after shorter tests finish.
 RUN_FIRST = (
+    "check-pr-budget.sh",
+    "audit-surface-theme.sh",
     "updater_wire_parity_test.py",
     "vts_hover_probe_test.py",
     "multiprofile_ux_test.py",
@@ -165,22 +168,29 @@ RUN_FIRST = (
 cc_tests = sorted(glob.glob(f"{root}/ui/scripts/*_test.cc"))
 py_tests = sorted(glob.glob(f"{root}/ui/scripts/*_test.py"))
 
-tasks = []
+budget_cmd = ["bash", f"{root}/ui/scripts/check-pr-budget.sh"]
+if pr_budget_base:
+    budget_cmd.extend(["--require-base", pr_budget_base])
+
+tasks = [
+    ("audit-surface-theme", f"{root}/ui/scripts/audit-surface-theme.sh", [["bash", f"{root}/ui/scripts/audit-surface-theme.sh"]], False),
+    ("check-pr-budget", f"{root}/ui/scripts/check-pr-budget.sh", [budget_cmd], False),
+]
 for src in cc_tests:
     base = os.path.basename(src)
     name = base[:-3]
     out_bin = os.path.join(gate_dir, name)
     srcs = [*extra_cc_srcs.get(base, []), src]
-    tasks.append((name, src, [[*base_cxx, *srcs, "-o", out_bin], [out_bin]]))
+    tasks.append((name, src, [[*base_cxx, *srcs, "-o", out_bin], [out_bin]], True))
 for script in py_tests:
-    tasks.append((os.path.basename(script)[:-3], script, [[sys.executable, script]]))
+    tasks.append((os.path.basename(script)[:-3], script, [[sys.executable, script]], True))
 
 def start_order(item):
     base = os.path.basename(item[1])
     return (RUN_FIRST.index(base) if base in RUN_FIRST else len(RUN_FIRST)), -os.path.getsize(item[1])
 
 def run_task(item):
-    name, cmds = item
+    name, cmds, is_unit_test = item
     out_chunks = []
     for cmd in cmds:
         try:
@@ -188,34 +198,39 @@ def run_task(item):
         except subprocess.TimeoutExpired as exc:
             if exc.stdout:
                 out_chunks.append(exc.stdout if isinstance(exc.stdout, str) else exc.stdout.decode("utf-8", "replace"))
-            out_chunks.append(f"ERROR: C++20 unit test '{name}' timed out after 180s\n")
-            return (name, 124, "".join(out_chunks))
+            label = f"C++20 unit test '{name}'" if is_unit_test else f"offline gate '{name}'"
+            out_chunks.append(f"ERROR: {label} timed out after 180s\n")
+            return (name, 124, "".join(out_chunks), is_unit_test)
         if proc.stdout:
             out_chunks.append(proc.stdout)
         if proc.returncode != 0:
-            return (name, proc.returncode, "".join(out_chunks))
-    return (name, 0, "".join(out_chunks))
+            return (name, proc.returncode, "".join(out_chunks), is_unit_test)
+    return (name, 0, "".join(out_chunks), is_unit_test)
 
 workers = max(1, min(os.cpu_count() or 2, 4))
 indexed = list(enumerate(tasks))
 with ThreadPoolExecutor(max_workers=workers) as pool:
     futures = {
-        idx: pool.submit(run_task, (name, cmds))
-        for idx, (name, _, cmds) in sorted(indexed, key=lambda pair: start_order(pair[1]))
+        idx: pool.submit(run_task, (name, cmds, is_unit_test))
+        for idx, (name, _, cmds, is_unit_test) in sorted(indexed, key=lambda pair: start_order(pair[1]))
     }
     results = [futures[idx].result() for idx in range(len(tasks))]
 
 failed = False
-for name, rc, output in results:
+unit_count = 0
+for name, rc, output, is_unit_test in results:
+    if is_unit_test:
+        unit_count += 1
     if output:
         sys.stdout.write(output)
         sys.stdout.flush()
     if rc != 0:
-        sys.stderr.write(f"ERROR: C++20 unit test '{name}' failed with exit code {rc}\n")
+        label = f"C++20 unit test '{name}'" if is_unit_test else f"offline gate '{name}'"
+        sys.stderr.write(f"ERROR: {label} failed with exit code {rc}\n")
         failed = True
 if failed:
     sys.exit(1)
-print(f"CPP20_OFFLINE_TESTS_OK: {len(results)}/{len(results)} passed (auto-discovered, {workers}-way parallel)")
+print(f"CPP20_OFFLINE_TESTS_OK: {unit_count}/{unit_count} passed (auto-discovered, {workers}-way parallel)")
 PY
 fi
 if [ "$STEPS" = offline ]; then
@@ -241,15 +256,24 @@ if [ "$(uname -s)" != Darwin ]; then
 else
   mkdir -p "$ROOT/ui/out"
   DYLIB="$ROOT/ui/out/libzan_invar_shell.dylib"
-  bash "$ROOT/ui/scripts/build-mac-gpu.sh"
   GPU="$ROOT/ui/out/libzan_invar_gpu.dylib"
-  exports="$(nm -gjU "$GPU")"
-  [[ "$exports" == _zan_gpu_v1 ]] || { echo "Unexpected GPU exports: $exports" >&2; exit 1; }
-  bash "$ROOT/ui/scripts/mac_gpu_test.sh" "$GPU"
-  PIONC="$PIONC" bash "$ROOT/ui/scripts/build-mac-remote.sh"
   TMP_BIN="$(mktemp -t zan_appkit_smoke.XXXXXX)"
   LEAK_BIN="$(mktemp -t zan_appkit_leak_gate.XXXXXX)"
-  # The two harnesses build beside the cdylib (they only link it at run time); each compile's exit is checked.
+  SELF_DIR="$(mktemp -d -t zan_leak_self_check.XXXXXX)"
+  # Drain all background jobs before removing scratch dirs, even on early failure.
+  trap 'wait 2>/dev/null || true; rm -rf "$GATE_DIR" "$TMP_BIN" "$LEAK_BIN" "$SELF_DIR"' EXIT
+
+  # Build and verify libzan_invar_gpu.dylib alongside the independent remote/shell cdylibs and AppKit harnesses.
+  (
+    set -euo pipefail
+    bash "$ROOT/ui/scripts/build-mac-gpu.sh"
+    exports="$(nm -gjU "$GPU")"
+    [[ "$exports" == _zan_gpu_v1 ]] || { echo "Unexpected GPU exports: $exports" >&2; exit 1; }
+    bash "$ROOT/ui/scripts/mac_gpu_test.sh" "$GPU"
+  ) >"$SELF_DIR/mac-gpu.out" 2>&1 &
+  GPU_PID=$!
+
+  # The two harnesses build beside the cdylibs (they only link libzan_invar_shell.dylib at run time).
   clang -fobjc-arc -O2 -framework Cocoa \
     -I"$ROOT/engine/overlay/chrome/browser/ui/zan" \
     "$ROOT/ui/scripts/appkit_smoke.m" -o "$TMP_BIN" &
@@ -258,17 +282,22 @@ else
     -I"$ROOT/engine/overlay/chrome/browser/ui/zan" \
     "$ROOT/ui/scripts/appkit_leak_gate.m" -o "$LEAK_BIN" &
   LEAK_CC=$!
+
+  # Keep Pion builds strictly serial so PION_CACHE_DIR has a single writer.
+  REMOTE_RC=0
+  PIONC="$PIONC" bash "$ROOT/ui/scripts/build-mac-remote.sh" || REMOTE_RC=$?
   CDYLIB_RC=0
-  (cd "$ROOT" && "$PIONC" build --no-main --emit-cdylib "$DYLIB" ui/packages/zan_shell) || CDYLIB_RC=$?
+  if [ "$REMOTE_RC" = 0 ]; then
+    (cd "$ROOT" && "$PIONC" build --no-main --emit-cdylib "$DYLIB" ui/packages/zan_shell) || CDYLIB_RC=$?
+  fi
   SMOKE_CC_RC=0
   wait "$SMOKE_CC" || SMOKE_CC_RC=$?
   LEAK_CC_RC=0
   wait "$LEAK_CC" || LEAK_CC_RC=$?
-  if [ "$CDYLIB_RC" != 0 ] || [ "$SMOKE_CC_RC" != 0 ] || [ "$LEAK_CC_RC" != 0 ]; then
-    echo "ERROR: build failed (cdylib exit $CDYLIB_RC, appkit_smoke.m exit $SMOKE_CC_RC, appkit_leak_gate.m exit $LEAK_CC_RC)" >&2
+  if [ "$REMOTE_RC" != 0 ] || [ "$CDYLIB_RC" != 0 ] || [ "$SMOKE_CC_RC" != 0 ] || [ "$LEAK_CC_RC" != 0 ]; then
+    echo "ERROR: build failed (remote exit $REMOTE_RC, cdylib exit $CDYLIB_RC, appkit_smoke.m exit $SMOKE_CC_RC, appkit_leak_gate.m exit $LEAK_CC_RC)" >&2
     exit 1
   fi
-  bash "$ROOT/ui/scripts/remote_test.sh"
 
   # 4. Leak gate: a surface attached and detached gives its memory back (appkit_leak_gate.m says how it is judged).
   #    The long form (stretches of 400 rounds against 3 KB a round) runs after the short one when this branch
@@ -289,17 +318,18 @@ else
     echo "ERROR: ZAN_LEAK_LONG=$LEAK_LONG is not 0 or 1" >&2
     exit 1
   fi
+
+  # Overlap Pion tests, appkit_smoke (mostly waiting in pump()), and the 10 leak-gate self-checks,
+  # then drain every background job before entering the formal leak measurement below.
+  run_pion_tests >"$SELF_DIR/pion-tests.out" 2>&1 &
+  PION_TEST_PID=$!
+  "$TMP_BIN" "$DYLIB" >"$SELF_DIR/appkit-smoke.out" 2>&1 &
+  SMOKE_PID=$!
+
   #    First that the gate can fail, in a few rounds each: a setting that is not valid, a memory reading that fails
   #    (named by surface and stretch), and memory kept on one surface, which must fail that surface and no other.
-  #    The ten are independent short runs, so they run side by side, each into a log of its own, and are judged one
-  #    by one once all have ended.
-  SELF_DIR="$(mktemp -d -t zan_leak_self_check.XXXXXX)"
-  # Drain the Pion branch and any outstanding self-checks even on a foreground failure.
-  trap 'wait; rm -rf "$GATE_DIR" "$TMP_BIN" "$LEAK_BIN" "$SELF_DIR"' EXIT
-  run_pion_tests &
-  PION_TEST_PID=$!
-  "$TMP_BIN" "$DYLIB"
-
+  #    The 6 instant arg-validation checks run side by side; the 4 dlopen/Cocoa-window checks run in bounded pairs
+  #    (max 2 at a time) so they overlap with appkit_smoke without flooding a 3-core runner with Metal processes.
   SELF_CHECKS=()
   leak_gate_fails() { # <exit code> <what its one FAIL line must hold> <settings...>
     local n="${#SELF_CHECKS[@]}"
@@ -320,13 +350,29 @@ else
   #    sidebar often is, which would put the seventh reading in the sidebar's second measurement, not the overlay's first)
   leak_gate_fails 5 'overlay: the process'"'"'s memory could not be read after stretch 2 of measurement 1' \
     ZAN_LEAK_WARM=1 ZAN_LEAK_STRETCH=1 ZAN_LEAK_LIMIT_KB=1000000 ZAN_LEAK_SELFTEST_BLIND=7
-  for SURFACE in sidebar overlay toast; do
-    leak_gate_fails 80 "$SURFACE keeps at least" ZAN_LEAK_WARM=4 ZAN_LEAK_STRETCH=4 ZAN_LEAK_LIMIT_KB=1000 \
-      ZAN_LEAK_SELFTEST_KB=4096 ZAN_LEAK_SELFTEST_SURFACE="$SURFACE"
-  done
+  leak_gate_fails 80 "sidebar keeps at least" ZAN_LEAK_WARM=4 ZAN_LEAK_STRETCH=4 ZAN_LEAK_LIMIT_KB=1000 \
+    ZAN_LEAK_SELFTEST_KB=4096 ZAN_LEAK_SELFTEST_SURFACE="sidebar"
+  wait "${SELF_CHECKS[6]}" "${SELF_CHECKS[7]}" || true
+  SELF_CHECKS[6]=""
+  SELF_CHECKS[7]=""
+  leak_gate_fails 80 "overlay keeps at least" ZAN_LEAK_WARM=4 ZAN_LEAK_STRETCH=4 ZAN_LEAK_LIMIT_KB=1000 \
+    ZAN_LEAK_SELFTEST_KB=4096 ZAN_LEAK_SELFTEST_SURFACE="overlay"
+  leak_gate_fails 80 "toast keeps at least" ZAN_LEAK_WARM=4 ZAN_LEAK_STRETCH=4 ZAN_LEAK_LIMIT_KB=1000 \
+    ZAN_LEAK_SELFTEST_KB=4096 ZAN_LEAK_SELFTEST_SURFACE="toast"
+
+  # Ensure libzan_invar_gpu.dylib build + export check + mac_gpu_test.sh succeeded before remote_test.sh uses it.
+  GPU_RC=0
+  wait "$GPU_PID" || GPU_RC=$?
+  cat "$SELF_DIR/mac-gpu.out" 2>/dev/null || true
+  if [ "$GPU_RC" != 0 ]; then
+    echo "ERROR: mac GPU build/test failed (exit $GPU_RC)" >&2
+    exit "$GPU_RC"
+  fi
+  bash "$ROOT/ui/scripts/remote_test.sh"
+
   SELF_FAILED=0
   for n in "${!SELF_CHECKS[@]}"; do
-    wait "${SELF_CHECKS[$n]}" || true
+    [ -z "${SELF_CHECKS[$n]}" ] || wait "${SELF_CHECKS[$n]}" || true
     { read -r want; read -r text; read -r settings; } <"$SELF_DIR/$n.want"
     rc="$(cat "$SELF_DIR/$n.rc" 2>/dev/null || echo none)"
     out="$(cat "$SELF_DIR/$n.out" 2>/dev/null || true)"
@@ -344,8 +390,22 @@ else
     exit 1
   fi
   echo "LEAK_GATE_SELF_CHECK_OK: 10/10 failed as they must"
-  # A failed test or trace build must fail this gate. No compiler may overlap the measurements.
-  wait "$PION_TEST_PID"
+
+  # Drain appkit_smoke and Pion tests completely before formal leak measurements (0 background jobs allowed).
+  SMOKE_RC=0
+  wait "$SMOKE_PID" || SMOKE_RC=$?
+  cat "$SELF_DIR/appkit-smoke.out" 2>/dev/null || true
+  if [ "$SMOKE_RC" != 0 ]; then
+    echo "ERROR: appkit_smoke failed (exit $SMOKE_RC)" >&2
+    exit "$SMOKE_RC"
+  fi
+  PION_TEST_RC=0
+  wait "$PION_TEST_PID" || PION_TEST_RC=$?
+  cat "$SELF_DIR/pion-tests.out" 2>/dev/null || true
+  if [ "$PION_TEST_RC" != 0 ]; then
+    echo "ERROR: Pion tests failed (exit $PION_TEST_RC)" >&2
+    exit "$PION_TEST_RC"
+  fi
   #    Then the real measurement, each surface in a process of its own, side by side: phys_footprint is the process's
   #    own, so one surface's rounds are not in another's readings. Once all three have ended, each one's JSON line
   #    (and any FAIL line) is printed in turn, and any one that did not exit 0 fails this script with its exit code.

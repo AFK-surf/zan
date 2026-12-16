@@ -508,13 +508,16 @@ for label, ui, ev, draft, want in cases:
 m_off = re.search(r"(?m)^  native-ui-offline:\n(?P<body>(?:(?:    .*|)\n)+?)(?=^  [a-zA-Z0-9_-]+:|\Z)", text)
 if not m_off or "        run: bash ui/scripts/verify-native-ui.sh --offline-only\n" not in m_off.group("body"):
     sys.exit("ci.yml native-ui-offline must run bash ui/scripts/verify-native-ui.sh --offline-only")
-if "    runs-on: ubuntu-latest\n" not in m_off.group("body") or "continue-on-error" in m_off.group("body"):
+off_steps = re.split(r"(?m)^      - ", m_off.group("body"))[1:]
+if "    runs-on: ubuntu-latest\n" not in m_off.group("body") or any(
+    "continue-on-error" in step and "ci-prune-caches.sh" not in step for step in off_steps
+):
     sys.exit("ci.yml native-ui-offline must run on ubuntu-latest and stop on a failure")
 if "          bash ui/scripts/verify-native-ui.sh --macos-only\n" not in m_mac.group("body"):
     sys.exit("ci.yml native-ui must run bash ui/scripts/verify-native-ui.sh --macos-only")
 m_off_if = re.search(r"(?m)^    if:\s*(.+)$", m_off.group("body"))
-if not m_off_if or not m_off_if.group(1).strip().startswith(expr + " && "):
-    sys.exit(f"ci.yml native-ui-offline must run whenever native-ui does outside a schedule: {m_off_if and m_off_if.group(1)!r}")
+if not m_off_if or m_off_if.group(1).strip() != expr:
+    sys.exit(f"ci.yml native-ui-offline must run whenever native-ui does: {m_off_if and m_off_if.group(1)!r}")
 
 m_win = re.search(r"(?m)^  native-ui-win:\n(?P<body>(?:(?:    .*|)\n)+?)(?=^  [a-zA-Z0-9_-]+:|\Z)", text)
 if not m_win or "if: needs.changes.outputs.ui == 'true'" not in m_win.group("body"):
@@ -1263,7 +1266,7 @@ cases = [
     ("needs with a job the table does not know", {**needs(ALL), "new-job": {"result": "success", "outputs": {}}}, {}, 1),
 ]
 LINUX = {"updater", "sidebar-cold-inputs"}
-WARM = {"native-ui", "native-ui-win", "updater-win", "win-installer-smoke", "sidebar-cold-inputs"}
+WARM = {"native-ui", "native-ui-offline", "native-ui-win", "updater-win", "win-installer-smoke", "sidebar-cold-inputs"}
 for label, event, draft, outputs, due in (
     ("ready PR", "pull_request", "false", ALL, LINUX),
     ("draft PR", "pull_request", "true", ALL, LINUX),
@@ -1273,7 +1276,7 @@ for label, event, draft, outputs, due in (
     ("verified push with cold caches", "push", "", {**ALL, "browser": "false", "leak_long": "false"}, set(JOBS) - {"browser-mac", "browser-win"}),
     ("verified warm push", "push", "", FALSE, set()),
     ("scheduled warm", "schedule", "", {DUE[j]: "true" for j in WARM}, WARM),
-    ("scheduled UI only", "schedule", "", {"ui": "true"}, {"native-ui", "native-ui-win"}),
+    ("scheduled UI only", "schedule", "", {"ui": "true"}, {"native-ui", "native-ui-offline", "native-ui-win"}),
     ("idle schedule", "schedule", "", FALSE, set()),
     ("manual", "workflow_dispatch", "", ALL, set(JOBS)),
 ):
@@ -1366,9 +1369,10 @@ def run(event, age=1, **fields):
 
 group, warm = run("merge_group", head_branch="gh-readonly-queue/main/pr-1"), run("push")
 mac = "Native GPU UI (Pion+Invar macOS Tests & AppKit Smoke)"
+offline = "Native UI Offline Tests (C++20 Sanitizers & Python)"
 win = "Native GPU UI (Pion+Invar Windows DLL & Win32 Embed Smoke)"
 linux = "Go Updater Tests & Cross-Compile"
-writers = [mac, win, linux, "Go Updater Tests (Windows)", "Windows Single-File Pion+Invar SFX E2E Smoke",
+writers = [mac, offline, win, linux, "Go Updater Tests (Windows)", "Windows Single-File Pion+Invar SFX E2E Smoke",
            "Sidebar Review Cold Inputs"]
 verified = {"updater", "updater_win", "installer", "ui", "sidebar_cold"}
 full = verified | {"browser", "leak_long"}
@@ -1411,10 +1415,10 @@ elif mode == "window":
     check("unavailable commit", verified, recent=[run("push", head_sha="0" * 40)])
     check("Linux only", verified - {"updater"}, succeeded=[linux])
     check("macOS only", verified, succeeded=[mac])
-    check("both desktops", verified - {"ui"}, succeeded=[mac, win])
+    check("both desktops", verified - {"ui"}, succeeded=[mac, offline, win])
     history = [run("push", 2, id=3), warm]
-    check("separate UI runs", verified, recent=history, succeeded=[mac], older=[win])
-    check("independent windows", verified - {"ui", "updater"}, recent=history, succeeded=[linux], older=[mac, win])
+    check("separate UI runs", verified, recent=history, succeeded=[mac], older=[offline, win])
+    check("independent windows", verified - {"ui", "updater"}, recent=history, succeeded=[linux], older=[mac, offline, win])
     check("newest writer wins", verified, recent=[*history[:1], run("push", head_sha="0"*40)], older=writers)
 
     check("main list unavailable", verified, recent=None)
@@ -1442,7 +1446,7 @@ elif mode == "window":
 elif mode == "scheduled":
     same = [run("schedule", 23, head_sha=head)]
     check("same SHA", set(), event="schedule", recent=same)
-    check("partial", scheduled - {"ui"}, event="schedule", recent=same, succeeded=[mac, win])
+    check("partial", scheduled - {"ui"}, event="schedule", recent=same, succeeded=[mac, offline, win])
     check("partial UI", scheduled, event="schedule", recent=same, succeeded=[mac])
     check("unavailable base", scheduled, event="schedule", recent=[run("push", head_sha="0" * 40)])
     check("expired", scheduled, event="schedule", recent=[run("push", 24, head_sha=head)])

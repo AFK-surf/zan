@@ -16,6 +16,7 @@ GROUP_WRITERS = {
     "updater_win": {"Go Updater Tests (Windows)"},
     "installer": {"Windows Single-File Pion+Invar SFX E2E Smoke"},
     "ui": {"Native GPU UI (Pion+Invar macOS Tests & AppKit Smoke)",
+           "Native UI Offline Tests (C++20 Sanitizers & Python)",
            "Native GPU UI (Pion+Invar Windows DLL & Win32 Embed Smoke)"},
     "sidebar_cold": {"Sidebar Review Cold Inputs"},
 }

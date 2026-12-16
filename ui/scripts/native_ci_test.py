@@ -9,12 +9,17 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import threading
 import unittest
 from unittest import mock
 
-from run_win_tests import linker_flags
-
 SCRIPTS = Path(__file__).resolve().parent
+if str(SCRIPTS) not in sys.path:
+    sys.path.insert(0, str(SCRIPTS))
+
+import run_win_ci
+import run_win_tests
+from run_win_tests import linker_flags, resolve_workers
 
 
 class NativeCI(unittest.TestCase):
@@ -106,6 +111,226 @@ class NativeCI(unittest.TestCase):
         for path in ("pion.toml", "src/pack.pion"):
             self.assertEqual((self.root / "ui/deps/icon_pack" / path).read_bytes(),
                              (self.root / "installer/deps/icon_pack" / path).read_bytes())
+
+    def test_win_test_workers_validation(self):
+        self.assertEqual(resolve_workers({}), run_win_tests.WORKERS)
+        self.assertEqual(resolve_workers({"ZAN_WIN_TEST_WORKERS": ""}), run_win_tests.WORKERS)
+        self.assertEqual(resolve_workers({"ZAN_WIN_TEST_WORKERS": "3"}), 3)
+        self.assertEqual(resolve_workers({"ZAN_WIN_TEST_WORKERS": " 6 "}), 6)
+        for bad in ("0", "-1", "abc", "1.5"):
+            with self.assertRaises(ValueError):
+                resolve_workers({"ZAN_WIN_TEST_WORKERS": bad})
+        proc = subprocess.run(
+            [sys.executable, str(SCRIPTS / "run_win_tests.py")],
+            cwd=self.root,
+            env=dict(os.environ, ZAN_WIN_TEST_WORKERS="0"),
+            capture_output=True,
+            text=True,
+        )
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertIn("Invalid ZAN_WIN_TEST_WORKERS", proc.stderr)
+
+    def _base_win_ci_env(self, *, browser_changed: bool = True):
+        inv = self.root / "inventory.tsv"
+        cdb = self.root / "cdb.exe"
+        cdb.write_text("mock cdb", encoding="utf-8")
+        return {
+            "PIONC": "mock-pionc",
+            "CC": "mock-clang",
+            "ZAN_WIN_DUMPBIN": "mock-dumpbin",
+            "ZAN_WIN_CDB_PATH": str(cdb),
+            "ZAN_BROWSER_CHANGED": "true" if browser_changed else "false",
+            "INVENTORY": str(inv),
+            "ZAN_RUNTIME_INVENTORY_OUT": "stale-leaked-env",
+            "MBUI_NO_DCOMP": "stale",
+            "MBUI_ALLOW_OPAQUE_CLEAR": "stale",
+        }
+
+    def test_run_win_ci_parallel_and_serial_lane_a_order(self):
+        env = self._base_win_ci_env(browser_changed=True)
+        barrier = threading.Barrier(2, timeout=5.0)
+        lane_a_steps: list[tuple[list[str], dict[str, str]]] = []
+        lane_b_steps: list[tuple[list[str], dict[str, str]]] = []
+        lock = threading.Lock()
+        smoke_exec = str(self.root / "ui" / "out" / "win_embed_smoke.exe")
+
+        def fake_run(cmd, *, env: dict[str, str], cwd=None):
+            cmd_list = list(cmd)
+            if len(cmd_list) >= 2 and cmd_list[1] == "ui/scripts/run_win_tests.py":
+                barrier.wait()
+                with lock:
+                    lane_b_steps.append((cmd_list, dict(env)))
+                return 0, "WIN_OFFLINE_TESTS_OK\n"
+            if cmd_list[:3] == ["mock-pionc", "test", "ui/packages/shell_ui"]:
+                barrier.wait()
+            if cmd_list[:4] == ["mock-pionc", "build", "--no-main", "--emit-cdylib"]:
+                dll = self.root / cmd_list[4]
+                dll.parent.mkdir(parents=True, exist_ok=True)
+                dll.write_bytes(b"MZ" + b"\x00" * 100)
+            with lock:
+                lane_a_steps.append((cmd_list, dict(env)))
+            if cmd_list[0] == "mock-dumpbin":
+                return 0, "  1000 entry point\n  2 subsystem\n  2022 characteristics\n  ignored line\n"
+            return 0, f"ok {' '.join(cmd_list)}\n"
+
+        buf = io.StringIO()
+        with mock.patch.object(run_win_ci, "_run_step", side_effect=fake_run), \
+                mock.patch("sys.stdout", buf):
+            rc = run_win_ci.run_win_ci(env, cwd=str(self.root), python_exe="mock-py")
+        self.assertEqual(rc, 0)
+
+        # Lane B received ZAN_WIN_TEST_WORKERS=3 and cleaned Lane A env vars.
+        self.assertEqual(len(lane_b_steps), 1)
+        self.assertEqual(lane_b_steps[0][1].get("ZAN_WIN_TEST_WORKERS"), "3")
+        self.assertNotIn("ZAN_RUNTIME_INVENTORY_OUT", lane_b_steps[0][1])
+        self.assertNotIn("MBUI_NO_DCOMP", lane_b_steps[0][1])
+        self.assertNotIn("MBUI_ALLOW_OPAQUE_CLEAR", lane_b_steps[0][1])
+
+        # Lane A executed all 9 steps in strict serial order with exact env isolation.
+        cmds = [c for c, _ in lane_a_steps]
+        envs = [e for _, e in lane_a_steps]
+        self.assertEqual(len(cmds), 9)
+        self.assertEqual(cmds[0], ["mock-pionc", "test", "ui/packages/shell_ui"])
+        self.assertNotIn("ZAN_RUNTIME_INVENTORY_OUT", envs[0])
+        self.assertEqual(cmds[1], ["mock-pionc", "test", "ui/packages/zan_shell"])
+        self.assertEqual(envs[1].get("ZAN_RUNTIME_INVENTORY_OUT"), env["INVENTORY"])
+        self.assertEqual(cmds[2][:4], ["mock-pionc", "build", "--no-main", "--emit-cdylib"])
+        self.assertNotIn("ZAN_RUNTIME_INVENTORY_OUT", envs[2])
+        self.assertEqual(cmds[3], ["mock-py", "-B", "ui/scripts/real_browser/build_trace.py", "--inventory", env["INVENTORY"]])
+        self.assertEqual(cmds[4][0], "mock-clang")
+        self.assertIn("-Wl,/STACK:16777216", cmds[4])
+        self.assertEqual(cmds[5][0], "mock-dumpbin")
+        self.assertEqual(cmds[6], [smoke_exec, os.path.join("ui", "out", "zan_invar_shell.dll"), "--expect-clear-fail"])
+        self.assertEqual(envs[6].get("MBUI_NO_DCOMP"), "1")
+        self.assertNotIn("MBUI_ALLOW_OPAQUE_CLEAR", envs[6])
+        self.assertEqual(cmds[7], [smoke_exec, os.path.join("ui", "out", "zan_invar_shell.dll"), "--sidebar-corners", os.path.join("ui", "out", "corners")])
+        self.assertNotIn("MBUI_NO_DCOMP", envs[7])
+        self.assertNotIn("MBUI_ALLOW_OPAQUE_CLEAR", envs[7])
+        self.assertEqual(cmds[8], [smoke_exec, os.path.join("ui", "out", "zan_invar_shell.dll")])
+        self.assertNotIn("MBUI_NO_DCOMP", envs[8])
+        self.assertEqual(envs[8].get("MBUI_ALLOW_OPAQUE_CLEAR"), "1")
+
+        out = buf.getvalue()
+        self.assertIn("entry point", out)
+        self.assertNotIn("ignored line", out)
+        self.assertIn("WIN_CI_LANES:", out)
+
+    def test_run_win_ci_browser_false_skips_inventory_and_trace(self):
+        env = self._base_win_ci_env(browser_changed=False)
+        seen: list[tuple[list[str], dict[str, str]]] = []
+
+        def fake_run(cmd, *, env: dict[str, str], cwd=None):
+            seen.append((list(cmd), dict(env)))
+            return 0, ""
+
+        with mock.patch.object(run_win_ci, "_run_step", side_effect=fake_run), \
+                mock.patch("sys.stdout", io.StringIO()):
+            rc = run_win_ci.run_win_ci(env, cwd=str(self.root), python_exe="mock-py")
+        self.assertEqual(rc, 0)
+        for cmd, step_env in seen:
+            self.assertNotIn("ZAN_RUNTIME_INVENTORY_OUT", step_env)
+            self.assertNotIn("ui/scripts/real_browser/build_trace.py", cmd)
+
+    def test_run_win_ci_existing_inventory_fails_lane_a(self):
+        env = self._base_win_ci_env(browser_changed=True)
+        Path(env["INVENTORY"]).write_text("stale", encoding="utf-8")
+
+        def fake_run(cmd, *, env: dict[str, str], cwd=None):
+            return 0, ""
+
+        buf = io.StringIO()
+        with mock.patch.object(run_win_ci, "_run_step", side_effect=fake_run), \
+                mock.patch("sys.stdout", buf):
+            rc = run_win_ci.run_win_ci(env, cwd=str(self.root), python_exe="mock-py")
+        self.assertNotEqual(rc, 0)
+        self.assertIn("already exists", buf.getvalue())
+
+    def test_run_win_ci_propagates_lane_b_failure(self):
+        env = self._base_win_ci_env(browser_changed=False)
+
+        def fake_run(cmd, *, env: dict[str, str], cwd=None):
+            if len(cmd) >= 2 and cmd[1] == "ui/scripts/run_win_tests.py":
+                return 7, "lane b boom\n"
+            return 0, ""
+
+        with mock.patch.object(run_win_ci, "_run_step", side_effect=fake_run), \
+                mock.patch("sys.stdout", io.StringIO()):
+            rc = run_win_ci.run_win_ci(env, cwd=str(self.root), python_exe="mock-py")
+        self.assertEqual(rc, 7)
+
+    def test_run_win_ci_smoke_r3_failure_runs_cdb_fallback(self):
+        env = self._base_win_ci_env(browser_changed=False)
+        smoke_exec = str(self.root / "ui" / "out" / "win_embed_smoke.exe")
+        cdb_calls: list[list[str]] = []
+
+        def fake_run(cmd, *, env: dict[str, str], cwd=None):
+            cmd_list = list(cmd)
+            if cmd_list == [smoke_exec, os.path.join("ui", "out", "zan_invar_shell.dll")]:
+                return 42, "smoke crash\n"
+            if cmd_list[0] == env["ZAN_WIN_CDB_PATH"]:
+                cdb_calls.append(cmd_list)
+                return 0, "CDB_STACK_TRACE\n"
+            return 0, ""
+
+        buf = io.StringIO()
+        with mock.patch.object(run_win_ci, "_run_step", side_effect=fake_run), \
+                mock.patch("sys.stdout", buf):
+            rc = run_win_ci.run_win_ci(env, cwd=str(self.root), python_exe="mock-py")
+        self.assertEqual(rc, 42)
+        self.assertEqual(len(cdb_calls), 1)
+        self.assertEqual(
+            cdb_calls[0],
+            [env["ZAN_WIN_CDB_PATH"], "-g", "-c", "r; .exr -1; kp; q", smoke_exec, os.path.join("ui", "out", "zan_invar_shell.dll")],
+        )
+        out = buf.getvalue()
+        self.assertIn("win_embed_smoke failed with RC=42", out)
+        self.assertIn("CDB_STACK_TRACE", out)
+
+    def test_run_win_ci_reconfigures_cp1252_stdout_for_utf8_output(self):
+        env = self._base_win_ci_env(browser_changed=False)
+        lane_b_env: dict[str, str] = {}
+        sample = "minus=\u2212 cmd=\u2318 shift=\u21e7 cjk=\u4f60\u597dWin\n"
+
+        def fake_run(cmd, *, env: dict[str, str], cwd=None):
+            cmd_list = list(cmd)
+            if len(cmd_list) >= 2 and cmd_list[1] == "ui/scripts/run_win_tests.py":
+                lane_b_env.update(env)
+                return 0, f"lane-b {sample}"
+            return 0, f"lane-a {sample}"
+
+        raw_buf = io.BytesIO()
+        cp1252_out = io.TextIOWrapper(raw_buf, encoding="cp1252", errors="strict")
+        with mock.patch.object(run_win_ci, "_run_step", side_effect=fake_run), \
+                mock.patch("sys.stdout", cp1252_out):
+            rc = run_win_ci.run_win_ci(env, cwd=str(self.root), python_exe="mock-py")
+            cp1252_out.flush()
+            written = raw_buf.getvalue().decode("utf-8").replace("\r\n", "\n")
+        self.assertEqual(rc, 0)
+        self.assertEqual(lane_b_env.get("PYTHONUTF8"), "1")
+        self.assertIn(f"lane-a {sample}", written)
+        self.assertIn(f"lane-b {sample}", written)
+
+    def test_run_win_ci_normalizes_ntstatus_and_negative_exit_codes(self):
+        self.assertEqual(run_win_ci._normalize_exit_code(0), 0)
+        self.assertEqual(run_win_ci._normalize_exit_code(42), 42)
+        self.assertEqual(run_win_ci._normalize_exit_code(255), 255)
+        self.assertEqual(run_win_ci._normalize_exit_code(0xC0000005), 1)
+        self.assertEqual(run_win_ci._normalize_exit_code(-1073741819), 1)
+
+        for raw_rc in (0xC0000005, -1073741819):
+            env = self._base_win_ci_env(browser_changed=False)
+
+            def fake_run(cmd, *, env: dict[str, str], cwd=None, code=raw_rc):
+                if len(cmd) >= 2 and cmd[1] == "ui/scripts/run_win_tests.py":
+                    return code, "crash\n"
+                return 0, ""
+
+            buf = io.StringIO()
+            with mock.patch.object(run_win_ci, "_run_step", side_effect=fake_run), \
+                    mock.patch("sys.stdout", buf):
+                rc = run_win_ci.run_win_ci(env, cwd=str(self.root), python_exe="mock-py")
+            self.assertEqual(rc, 1)
+            self.assertIn(f"(rc={raw_rc})", buf.getvalue())
 
 
 if __name__ == "__main__":

@@ -1151,19 +1151,30 @@ jobs:
   native-ui-offline:
     # verify-native-ui.sh's steps that need neither the Pion toolchain nor a Mac (the material greps, the surface theme
     # audit, check-pr-budget.sh, the deps.env lockstep, and every ui/scripts/*_test.cc under ASan/UBSan and
-    # *_test.py), beside native-ui on Linux, which runs the rest (--macos-only). Same trigger as native-ui; it saves no
-    # cache, so it is no writer of main-ci-reuse.py's ui group, and a scheduled run (cache warming) leaves it off.
+    # *_test.py), beside native-ui on Linux, which runs the rest (--macos-only). Same trigger as native-ui; on main it
+    # saves the Linux pinned Invar + Pion std cache so merge groups skip cloning them.
     name: Native UI Offline Tests (C++20 Sanitizers & Python)
     needs: changes
-    if: needs.changes.outputs.ui == 'true' && github.event_name != 'pull_request' && github.event_name != 'schedule'
+    if: needs.changes.outputs.ui == 'true' && github.event_name != 'pull_request'
     runs-on: ubuntu-latest
     timeout-minutes: 8
+    permissions:
+      contents: read
+      actions: write # ci-prune-caches.sh deletes superseded main native-deps caches
     steps:
       - name: Record job start
         shell: bash
         run: echo "JOB_START_EPOCH=$(date +%s)" >> "$GITHUB_ENV"
 
       - uses: actions/checkout@v4
+
+      - name: Load pinned Pion & Invar revisions
+        id: deps
+        run: |
+          set -euo pipefail
+          source ui/deps.env
+          echo "pion_rev=${PION_REV}" >> "$GITHUB_OUTPUT"
+          echo "invar_rev=${INVAR_REV}" >> "$GITHUB_OUTPUT"
 
       - uses: actions/setup-node@v4
         with:
@@ -1174,12 +1185,39 @@ jobs:
       - name: Setup Go & restore cache
         uses: ./.github/actions/setup-go-cached
 
+      # Merge groups restore only; main runs save.
+      - name: Restore pinned Invar and Pion std
+        id: native-deps
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            ui/deps/invar
+            ui/deps/pion
+          key: zan-native-deps-v1-${{ runner.os }}-${{ runner.arch }}-${{ steps.deps.outputs.invar_rev }}-${{ steps.deps.outputs.pion_rev }}
+
       # Several offline tests read pinned Invar's host sources (win_ime.h and others), and check-pr-budget.sh holds
       # ui/deps/invar to INVAR_REV: the same checkout as native-ui's.
       - name: Checkout pinned Invar
         env:
           ZAN_ICONS: invar # no Pion build here: the empty icon pack, no npm
-        run: bash ui/scripts/fetch-deps.sh
+        run: |
+          set -euo pipefail
+          if [ -e ui/deps/invar/.git ] && [ -n "$(git -C ui/deps/invar status --porcelain 2>/dev/null || true)" ]; then
+            echo "Cached ui/deps/invar working tree was dirty; resetting to clean state" >&2
+            git -C ui/deps/invar reset --hard -q
+            git -C ui/deps/invar clean -fdq
+          fi
+          bash ui/scripts/fetch-deps.sh
+
+      - name: Save pinned Invar and Pion std (main only)
+        id: native-deps-save
+        if: github.ref == 'refs/heads/main' && steps.native-deps.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            ui/deps/invar
+            ui/deps/pion
+          key: ${{ steps.native-deps.outputs.cache-primary-key }}
 
       # The tests build under -fsanitize=address,undefined with clang and clang++: when the image's clang++ links no
       # sanitized program, install its version's runtime (the tests themselves never skip on a missing compiler).
@@ -1199,6 +1237,16 @@ jobs:
 
       - name: Run the offline native UI gates (verify-native-ui.sh --offline-only)
         run: bash ui/scripts/verify-native-ui.sh --offline-only
+
+      # main keeps the newest 2 native-deps snapshots; merge groups only list what main would delete.
+      - name: Prune superseded Linux native-deps caches (main keeps 2)
+        if: steps.native-deps-save.outcome == 'success' || github.event_name == 'merge_group'
+        continue-on-error: true
+        timeout-minutes: 1
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PRUNE_DRY_RUN: ${{ github.event_name == 'merge_group' && '1' || '0' }}
+        run: sh .github/scripts/ci-prune-caches.sh "$(( $(date +%s) + 50 ))" 2 "zan-native-deps-v1-${RUNNER_OS}-${RUNNER_ARCH}-"
 
       - name: Check 60s duration target
         if: always()
@@ -1276,23 +1324,18 @@ jobs:
           path: |
             ui/deps/invar
             ui/deps/pion
-          key: zan-native-deps-v1-${{ runner.os }}-${{ runner.arch }}-${{ steps.deps.outputs.invar_rev }}-${{ steps.deps.outputs.pion_rev }}
+          key: zan-native-deps-v2-${{ runner.os }}-${{ runner.arch }}-${{ steps.deps.outputs.invar_rev }}-${{ steps.deps.outputs.pion_rev }}
 
       - name: Checkout pinned Invar
         shell: bash
         run: |
           set -euo pipefail
+          if [ -e ui/deps/invar/.git ] && [ -n "$(git -C ui/deps/invar status --porcelain 2>/dev/null || true)" ]; then
+            echo "Cached ui/deps/invar working tree was dirty; resetting to clean state" >&2
+            git -C ui/deps/invar reset --hard -q
+            git -C ui/deps/invar clean -fdq
+          fi
           bash ui/scripts/fetch-deps.sh
-
-      - name: Save pinned Invar and Pion std (main only)
-        id: native-deps-save
-        if: github.ref == 'refs/heads/main' && steps.native-deps.outputs.cache-hit != 'true'
-        uses: actions/cache/save@v4
-        with:
-          path: |
-            ui/deps/invar
-            ui/deps/pion
-          key: ${{ steps.native-deps.outputs.cache-primary-key }}
 
       - name: Fetch WebView2 and identify the Windows toolchain
         shell: bash
@@ -1306,6 +1349,16 @@ jobs:
           MSVC_ID="$(ls "/c/Program Files/Microsoft Visual Studio/2022/Enterprise/VC/Tools/MSVC" 2>/dev/null | grep -E '^[0-9][0-9.]*$' | sort -V | tail -n 1 || true)"
           WINSDK_ID="$(ls "/c/Program Files (x86)/Windows Kits/10/Include" 2>/dev/null | grep -E '^[0-9][0-9.]*$' | sort -V | tail -n 1 || true)"
           echo "WIN_TC_ID=${CLANG_ID}-msvc${MSVC_ID:-unknown}-sdk${WINSDK_ID:-unknown}" >> "$GITHUB_ENV"
+
+      - name: Save pinned Invar and Pion std (main only)
+        id: native-deps-save
+        if: github.ref == 'refs/heads/main' && steps.native-deps.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            ui/deps/invar
+            ui/deps/pion
+          key: ${{ steps.native-deps.outputs.cache-primary-key }}
 
       # Merge groups restore only; main runs save (PR-scoped ~100 MB CAS writes were 70% of the 10 GB quota).
       - name: Restore Windows Pion CAS
@@ -1344,42 +1397,11 @@ jobs:
           set "CPATH=%CD%\.pion\runtime"
           set "PION_SRC=%CD%\ui\deps\pion"
           set "PION_CACHE_DIR=%RUNNER_TEMP%\pion-cas"
-          mkdir ui\out 2>nul
-          python ui/scripts/run_win_tests.py
-          if errorlevel 1 exit /b 1
-          "%PIONC%" test ui/packages/shell_ui
-          if errorlevel 1 exit /b 1
+          set "ZAN_BROWSER_CHANGED=${{ needs.changes.outputs.browser }}"
           set "INVENTORY=%RUNNER_TEMP%\zan-inventory-%GITHUB_RUN_ID%-%GITHUB_RUN_ATTEMPT%.tsv"
-          if exist "%INVENTORY%" exit /b 1
-          if "${{ needs.changes.outputs.browser }}"=="true" set "ZAN_RUNTIME_INVENTORY_OUT=%INVENTORY%"
-          "%PIONC%" test ui/packages/zan_shell
-          if errorlevel 1 exit /b 1
-          set "ZAN_RUNTIME_INVENTORY_OUT="
-          "%PIONC%" build --no-main --emit-cdylib ui\out\zan_invar_shell.dll ui/packages/zan_shell
-          if errorlevel 1 exit /b 1
-          dir ui\out\zan_invar_shell.dll
-          if "${{ needs.changes.outputs.browser }}"=="true" python -B ui/scripts/real_browser/build_trace.py --inventory "%INVENTORY%"
-          if errorlevel 1 exit /b 1
-          "%CC%" -O2 -Iengine/overlay/chrome/browser/ui/zan ui/scripts/win_embed_smoke.c -lgdi32 -luser32 -lole32 -loleaut32 -luuid -Wl,/STACK:16777216 -o ui\out\win_embed_smoke.exe
-          if errorlevel 1 exit /b 1
-          dumpbin /headers ui\out\zan_invar_shell.dll | findstr /I "entry point subsystem characteristics"
-          set "MBUI_NO_DCOMP=1"
-          set "MBUI_ALLOW_OPAQUE_CLEAR="
-          ui\out\win_embed_smoke.exe ui\out\zan_invar_shell.dll --expect-clear-fail
-          if errorlevel 1 exit /b 1
-          set "MBUI_NO_DCOMP="
-          ui\out\win_embed_smoke.exe ui\out\zan_invar_shell.dll --sidebar-corners ui\out\corners
-          if errorlevel 1 exit /b 1
-          set "MBUI_ALLOW_OPAQUE_CLEAR=1"
-          ui\out\win_embed_smoke.exe ui\out\zan_invar_shell.dll
-          set "RC=%ERRORLEVEL%"
-          if not "%RC%"=="0" (
-            echo win_embed_smoke failed with RC=%RC%
-            for %%D in ("C:\Program Files (x86)\Windows Kits\10\Debuggers\x64\cdb.exe") do if exist %%D (
-              %%D -g -c "r; .exr -1; kp; q" ui\out\win_embed_smoke.exe ui\out\zan_invar_shell.dll
-            )
-            exit /b %RC%
-          )
+          mkdir ui\out 2>nul
+          python -X utf8 ui/scripts/run_win_ci.py
+          if not "%ERRORLEVEL%"=="0" exit /b %ERRORLEVEL%
 
       # The sidebar card's corner stages (before/after/docked/fallback/recovered over red and blue), as the Win32
       # smoke's own window showed them on screen at the runner's 96 DPI. Only once that smoke has started writing them.
@@ -1428,7 +1450,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           PRUNE_DRY_RUN: ${{ github.event_name == 'merge_group' && '1' || '0' }}
-        run: sh .github/scripts/ci-prune-caches.sh "$(( $(date +%s) + 50 ))" 2 "zan-win-ui-pion-cas-v2-${WIN_TC_ID}-" "zan-native-deps-v1-${RUNNER_OS}-${RUNNER_ARCH}-"
+        run: sh .github/scripts/ci-prune-caches.sh "$(( $(date +%s) + 50 ))" 2 "zan-win-ui-pion-cas-v2-${WIN_TC_ID}-" "zan-native-deps-v2-${RUNNER_OS}-${RUNNER_ARCH}-"
 
       - name: Check 60s duration target
         if: always()
