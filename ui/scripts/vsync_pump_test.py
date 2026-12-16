@@ -14,6 +14,7 @@
 import pathlib
 import tempfile
 
+import chromium_test_stubs as stubs
 from cpp_host_harness import REPO_ROOT as ROOT, ZAN_DIR, compile_and_run
 
 INVAR_SCHED = ROOT / "ui/deps/invar/packages/host/native/win_embed_sched.h"
@@ -268,22 +269,7 @@ std::function<void()> BindOnce(Fn fn, Obj* obj) {
 }
 }
 ''',
-    "base/memory/raw_ptr.h": r'''
-#pragma once
-template <typename T>
-class raw_ptr {
- public:
-  raw_ptr() = default;
-  raw_ptr(T* p) : p_(p) {}
-  raw_ptr& operator=(T* p) { p_ = p; return *this; }
-  T* get() const { return p_; }
-  T* operator->() const { return p_; }
-  operator T*() const { return p_; }
-  explicit operator bool() const { return p_ != nullptr; }
- private:
-  T* p_ = nullptr;
-};
-''',
+    "base/memory/raw_ptr.h": "#pragma once\n" + stubs.RAW_PTR,
     "base/no_destructor.h": r'''
 #pragma once
 namespace base {
@@ -299,27 +285,7 @@ class NoDestructor {
     "base/scoped_observation.h": r'''
 #pragma once
 namespace base {
-template <typename Source, typename Observer>
-class ScopedObservation {
- public:
-  explicit ScopedObservation(Observer* obs) : obs_(obs) {}
-  ~ScopedObservation() { Reset(); }
-  void Observe(Source* src) {
-    Reset();
-    src_ = src;
-    if (src_) src_->AddObserver(obs_);
-  }
-  void Reset() {
-    if (src_) {
-      src_->RemoveObserver(obs_);
-      src_ = nullptr;
-    }
-  }
-  bool IsObservingSource(Source* src) const { return src_ == src; }
- private:
-  Observer* obs_ = nullptr;
-  Source* src_ = nullptr;
-};
+''' + stubs.BASE_SCOPED_OBSERVATION + r'''
 }
 ''',
     "base/timer/timer.h": r'''

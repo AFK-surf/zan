@@ -34,6 +34,7 @@ and Astra R1 probes:
 
 import sys
 
+import window_group_test_stubs as groups
 from cpp_host_harness import ZAN_DIR, compile_and_run, extract_slice as take
 from patch_sources import patch_source
 
@@ -48,39 +49,8 @@ SHELL_SRC = (ZAN_DIR / "zan_shell_view.cc").read_text(encoding="utf-8")
 
 
 HARNESS_CODE = (
-    r"""
-#include "chrome/browser/ui/zan/zan_profile_gate.h"
-
-#include <cstdint>
-#include <cstdlib>
-#include <functional>
-#include <iostream>
-#include <map>
-#include <memory>
-#include <set>
-#include <string>
-#include <utility>
-#include <vector>
-
-using std::string;
-
-namespace {
-int g_assertions = 0;
-void Expect(bool cond, const char* msg) {
-  ++g_assertions;
-  if (!cond) {
-    std::cerr << "FAIL: " << msg << "\n";
-    std::exit(1);
-  }
-}
-}  // namespace
-
-struct GURL {
-  string spec;
-  GURL() = default;
-  explicit GURL(string s) : spec(std::move(s)) {}
-};
-
+    groups.WINDOW_GROUP_PRELUDE
+    + r"""
 namespace base {
 template <class T> struct AutoReset {
   T* ptr;
@@ -88,168 +58,12 @@ template <class T> struct AutoReset {
   AutoReset(T* p, T value) : ptr(p), old(*p) { *ptr = value; }
   ~AutoReset() { *ptr = old; }
 };
-template <class K, class V>
-using flat_map = std::map<K, V>;
-
-template <class T>
-using raw_ptr = T*;
-
-template <class T>
-class NoDestructor {
- public:
-  T& operator*() { return val_; }
-  T* operator->() { return &val_; }
- private:
-  T val_{};
-};
-
-template <class Source, class Observer>
-class ScopedObservation {
- public:
-  explicit ScopedObservation(Observer* obs) : obs_(obs) {}
-  ~ScopedObservation() { Reset(); }
-  void Observe(Source* src) {
-    Reset();
-    src_ = src;
-    if (src_) src_->AddObserver(obs_);
-  }
-  void Reset() {
-    if (src_) {
-      src_->RemoveObserver(obs_);
-      src_ = nullptr;
-    }
-  }
-  bool IsObserving() const { return src_ != nullptr; }
-
- private:
-  Observer* obs_;
-  Source* src_ = nullptr;
-};
-
-struct FilePath {
-  string p;
-  FilePath() = default;
-  explicit FilePath(string s) : p(std::move(s)) {}
-  bool empty() const { return p.empty(); }
-  FilePath BaseName() const {
-    auto pos = p.find_last_of('/');
-    return FilePath(pos == string::npos ? p : p.substr(pos + 1));
-  }
-  string AsUTF8Unsafe() const { return p; }
-  bool operator==(const FilePath& o) const { return p == o.p; }
-  bool operator!=(const FilePath& o) const { return p != o.p; }
-  bool operator<(const FilePath& o) const { return p < o.p; }
-};
 
 template <class Fn>
 auto BindOnce(Fn fn) {
   return fn;
 }
-
-struct DictValue;
-struct Value {
-  string str;
-  bool has_str = false;
-  std::shared_ptr<DictValue> dict;
-  Value() = default;
-  explicit Value(string s) : str(std::move(s)), has_str(true) {}
-  explicit Value(const char* s) : str(s), has_str(true) {}
-  explicit Value(bool) {}
-  const DictValue* GetIfDict() const { return dict.get(); }
-  const string* GetIfString() const { return has_str ? &str : nullptr; }
-};
-
-struct DictValue : std::map<string, Value> {
-  using std::map<string, Value>::map;
-  void Set(string k, string v) { insert_or_assign(std::move(k), Value(std::move(v))); }
-  const string* FindString(const string& k) const {
-    auto it = find(k);
-    return it == end() ? nullptr : it->second.GetIfString();
-  }
-};
 }  // namespace base
-
-using base::raw_ptr;
-
-struct Profile {
-  string id;
-  bool otr = false;
-  bool guest = false;
-  Profile* original = nullptr;
-  bool vertical = true;
-  Profile* GetOriginalProfile() { return original ? original : this; }
-  const Profile* GetOriginalProfile() const { return original ? original : this; }
-  bool IsOffTheRecord() const { return otr; }
-  bool IsGuestSession() const { return guest; }
-  base::FilePath GetPath() const { return base::FilePath("/ud/" + id); }
-};
-
-namespace content {
-struct WebContents {
-  int tab_id = 0;
-  string url;
-};
-}  // namespace content
-
-namespace sessions {
-struct SessionID {
-  int v = 0;
-  int id() const { return v; }
-};
-struct SessionTabHelper {
-  static SessionID IdForTab(content::WebContents* wc) {
-    return SessionID{wc ? wc->tab_id : 0};
-  }
-};
-}  // namespace sessions
-
-enum class TabRemovedReason { kDeleted, kInsertedIntoOtherTabStrip };
-
-struct TabStripModel {
-  std::vector<content::WebContents*> tabs;
-  int count() const { return static_cast<int>(tabs.size()); }
-  bool empty() const { return tabs.empty(); }
-  content::WebContents* GetWebContentsAt(int i) const {
-    return (i >= 0 && i < count()) ? tabs[static_cast<size_t>(i)] : nullptr;
-  }
-};
-
-struct BaseWindowStub {
-  int show_calls = 0;
-  int activate_calls = 0;
-  void Show() { ++show_calls; }
-  void Activate() { ++activate_calls; }
-};
-
-struct UnloadController {
-  bool attempting_close = false;
-  bool is_attempting_to_close_browser() const { return attempting_close; }
-  static UnloadController* From(struct BrowserWindowInterface* b);
-};
-
-struct BrowserCollection {
-  enum class Order { kActivation };
-};
-
-struct BrowserWindowInterface {
-  enum Type { TYPE_NORMAL, TYPE_POPUP };
-  enum class CreationStatus { kOk, kErrorNoProcess };
-  Profile* prof = nullptr;
-  Type type = TYPE_NORMAL;
-  TabStripModel model;
-  UnloadController unload;
-  BaseWindowStub window;
-  Profile* GetProfile() { return prof; }
-  const Profile* GetProfile() const { return prof; }
-  Type GetType() const { return type; }
-  TabStripModel* GetTabStripModel() { return &model; }
-  const TabStripModel* GetTabStripModel() const { return &model; }
-  BaseWindowStub* GetWindow() { return &window; }
-};
-
-UnloadController* UnloadController::From(BrowserWindowInterface* b) {
-  return b ? &b->unload : nullptr;
-}
 
 struct BrowserWindowCreateParams {
   Profile* profile = nullptr;
@@ -366,13 +180,6 @@ struct ProfileAttributesStorage {
   }
 };
 
-struct ProfileManagerObserver {
-  virtual ~ProfileManagerObserver() = default;
-  virtual void OnProfileAdded(Profile*) {}
-  virtual void OnProfileMarkedForPermanentDeletion(Profile*) {}
-  virtual void OnProfileManagerDestroying() {}
-};
-
 struct ProfileManager {
   ProfileAttributesStorage storage;
   std::set<ProfileManagerObserver*> observers;
@@ -399,13 +206,7 @@ struct ProfileManager {
   }
 };
 
-struct BrowserProcess {
-  ProfileManager* pm = nullptr;
-  bool shutting_down = false;
-  ProfileManager* profile_manager() { return pm; }
-  bool IsShuttingDown() const { return shutting_down; }
-};
-BrowserProcess* g_browser_process = nullptr;
+""" + groups.BROWSER_PROCESS + r"""
 
 int g_widget_closes = 0;
 int g_non_empty_member_closes = 0;
@@ -829,14 +630,6 @@ struct ZanWindowGroupManager : public ProfileManagerObserver,
       it->second->SimulateRebindDrain(host->GetTabStripModel());
     }
   }
-  void EnsureProfileManagerObserved() {
-"""
-    + take(
-        GROUP_SRC,
-        "void ZanWindowGroupManager::EnsureProfileManagerObserved() {",
-        "ZanWindowGroup* ZanWindowGroupManager::GetGroupForHost(",
-    ).split("{\n", 1)[1]
-    + r"""
   ZanWindowGroup* GetGroupForHost(BrowserWindowInterface* host) const {
     auto it = groups_.find(host);
     return it != groups_.end() ? it->second.get() : nullptr;
@@ -852,72 +645,8 @@ struct ZanWindowGroupManager : public ProfileManagerObserver,
     groups_[host] = std::move(g);
     return raw;
   }
-  std::vector<ZanWindowGroup*> GetGroupsForHostProfile(Profile* host_profile) const {
 """
-    + take(
-        GROUP_SRC,
-        "  std::vector<ZanWindowGroup*> out;",
-        "bool ZanWindowGroupManager::HasActiveMembersForHostProfile(",
-    )
-    + r"""
-  bool HasActiveMembersForHostProfile(Profile* host_profile) const {
-"""
-    + take(
-        GROUP_SRC,
-        "  if (!host_profile) {\n    return false;\n  }",
-        "\n}\n\nvoid ZanWindowGroupManager::RescueSurvivingMembersForHostProfile(",
-    )
-    + r"""
-  }
-  void RescueSurvivingMembersForHostProfile(Profile* host_profile) {
-"""
-    + take(
-        GROUP_SRC,
-        "void ZanWindowGroupManager::RescueSurvivingMembersForHostProfile(",
-        "\n}\n\nbase::CallbackListSubscription",
-    ).split("{\n", 1)[1]
-    + r"""
-  }
-  void OnBrowserClosed(BrowserWindowInterface* browser) {
-"""
-    + take(
-        GROUP_SRC,
-        "void ZanWindowGroupManager::OnBrowserClosed(BrowserWindowInterface* browser) {",
-        "void ZanWindowGroupManager::OnProfileMarkedForPermanentDeletion(",
-    ).split("{\n", 1)[1]
-    + r"""
-  void OnProfileMarkedForPermanentDeletion(Profile* profile) override {
-"""
-    + take(
-        GROUP_SRC,
-        "void ZanWindowGroupManager::OnProfileMarkedForPermanentDeletion(",
-        "void ZanWindowGroupManager::OnProfileManagerDestroying(",
-    ).split("{\n", 1)[1]
-    + r"""
-  void OnProfileManagerDestroying() override {
-"""
-    + take(
-        GROUP_SRC,
-        "void ZanWindowGroupManager::OnProfileManagerDestroying() {",
-        "void ZanWindowGroupManager::OnProfileWillBeRemoved(",
-    ).split("{\n", 1)[1]
-    + r"""
-  void OnProfileWillBeRemoved(const base::FilePath& profile_path) override {
-"""
-    + take(
-        GROUP_SRC,
-        "void ZanWindowGroupManager::OnProfileWillBeRemoved(",
-        "void ZanWindowGroupManager::OnProfileAdded(",
-    ).split("{\n", 1)[1]
-    + r"""
-  using ProfileManagerObserver::OnProfileAdded;
-  void OnProfileAdded(const base::FilePath& profile_path) override {
-"""
-    + take(
-        GROUP_SRC,
-        "void ZanWindowGroupManager::OnProfileAdded(",
-        "}  // namespace zan",
-    ).split("{\n", 1)[1]
+    + groups.manager_methods(GROUP_SRC)
     + r"""
 };
 

@@ -9,6 +9,7 @@ for Chromium `base::Value` containers.
 
 import sys
 
+import chromium_test_stubs as stubs
 from cpp_host_harness import ZAN_DIR, compile_and_run, extract_slice as take
 
 SIDEBAR_SRC = (ZAN_DIR / "zan_invar_sidebar.cc").read_text(encoding="utf-8")
@@ -34,16 +35,7 @@ HARNESS_CODE = (
 using std::string;
 using zan::RemapLegacySpaceId;
 
-namespace {
-int g_assertions = 0;
-void Expect(bool cond, const char* msg) {
-  ++g_assertions;
-  if (!cond) {
-    std::cerr << "FAIL: " << msg << "\n";
-    std::exit(1);
-  }
-}
-}  // namespace
+""" + stubs.EXPECT + r"""
 
 namespace base {
 template <class K, class V>

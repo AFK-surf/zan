@@ -14,6 +14,7 @@ on Windows).
 import re
 import sys
 
+import chromium_test_stubs as stubs
 from cpp_host_harness import REPO_ROOT as ROOT, ZAN_DIR, compile_and_run, extract_slice as take
 
 STORE_SRC = (ZAN_DIR / "zan_shared_store.cc").read_text(encoding="utf-8")
@@ -67,16 +68,8 @@ HARNESS_CODE = (
 
 using std::string;
 
+""" + stubs.EXPECT + r"""
 namespace {
-int g_assertions = 0;
-void Expect(bool cond, const char* msg) {
-  ++g_assertions;
-  if (!cond) {
-    std::cerr << "FAIL: " << msg << "\n";
-    std::exit(1);
-  }
-}
-
 string ReadFileText(const std::filesystem::path& p) {
   std::ifstream f(p, std::ios::binary);
   if (!f) {
