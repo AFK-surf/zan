@@ -19,7 +19,7 @@ if str(SCRIPTS) not in sys.path:
 
 import run_win_ci
 import run_win_tests
-from run_win_tests import linker_flags, resolve_workers
+from run_win_tests import execute_tasks, linker_flags, resolve_boost_workers, resolve_workers
 
 
 class NativeCI(unittest.TestCase):
@@ -340,6 +340,105 @@ class NativeCI(unittest.TestCase):
                 rc = run_win_ci.run_win_ci(env, cwd=str(self.root), python_exe="mock-py")
             self.assertEqual(rc, 1)
             self.assertIn(f"(rc={raw_rc})", buf.getvalue())
+
+    def test_win_test_boost_workers_and_dynamic_expansion(self):
+        self.assertEqual(resolve_boost_workers({}, 3), 3)
+        self.assertEqual(resolve_boost_workers({"ZAN_WIN_TEST_BOOST_WORKERS": "4"}, 3), 4)
+        self.assertEqual(resolve_boost_workers({"ZAN_WIN_TEST_BOOST_WORKERS": "2"}, 3), 3)
+        for bad in ("0", "-2", "nope"):
+            with self.assertRaises(ValueError):
+                resolve_boost_workers({"ZAN_WIN_TEST_BOOST_WORKERS": bad}, 3)
+
+        boost_file = self.root / "lane_a_done"
+        lock = threading.Lock()
+        active = 0
+        max_active = 0
+        reached_three = threading.Event()
+        reached_four = threading.Event()
+        release = threading.Event()
+
+        def fake_runner(cmds):
+            nonlocal active, max_active
+            with lock:
+                active += 1
+                if active > max_active:
+                    max_active = active
+                if active == 3:
+                    reached_three.set()
+                if active == 4:
+                    reached_four.set()
+            release.wait(timeout=5.0)
+            with lock:
+                active -= 1
+            return 0, f"ok {cmds[0][0]}\n", 0.01
+
+        tasks = [(f"t{i}", f"t{i}.py", [[f"t{i}"]]) for i in range(6)]
+        result_box: dict[str, object] = {}
+
+        def run_pool():
+            result_box["out"] = execute_tasks(
+                tasks,
+                workers=3,
+                boost_workers=4,
+                boost_file=str(boost_file),
+                poll_interval=0.02,
+                runner=fake_runner,
+            )
+
+        t = threading.Thread(target=run_pool)
+        t.start()
+        self.assertTrue(reached_three.wait(timeout=5.0), "expected 3 initial concurrent workers")
+        self.assertFalse(reached_four.wait(timeout=0.08), "must stay capped at 3 before boost_file exists")
+        boost_file.write_bytes(b"")
+        self.assertTrue(reached_four.wait(timeout=5.0), "expected dynamic expansion to 4 workers once boost_file appears")
+        release.set()
+        t.join(timeout=5.0)
+        self.assertFalse(t.is_alive())
+        completed, boosted = result_box["out"]
+        self.assertTrue(boosted)
+        self.assertEqual(max_active, 4)
+        self.assertEqual(set(completed), {f"t{i}" for i in range(6)})
+
+    def test_run_win_ci_creates_boost_sentinel_when_lane_a_finishes(self):
+        env = self._base_win_ci_env(browser_changed=False)
+        lane_a_done = threading.Event()
+        lane_b_checked = threading.Event()
+        observed: dict[str, object] = {}
+
+        def fake_run(cmd, *, env: dict[str, str], cwd=None):
+            cmd_list = list(cmd)
+            if len(cmd_list) >= 2 and cmd_list[1] == "ui/scripts/run_win_tests.py":
+                boost_path = env.get("ZAN_WIN_TEST_BOOST_FILE", "")
+                observed["boost_workers"] = env.get("ZAN_WIN_TEST_BOOST_WORKERS")
+                observed["exists_before"] = os.path.exists(boost_path) if boost_path else None
+                lane_b_checked.set()
+                lane_a_done.wait(timeout=5.0)
+                # Poll briefly for Lane A's finally block to touch the sentinel.
+                for _ in range(50):
+                    if boost_path and os.path.exists(boost_path):
+                        break
+                    threading.Event().wait(0.01)
+                observed["exists_after"] = os.path.exists(boost_path) if boost_path else None
+                return 0, "WIN_OFFLINE_TESTS_OK\n"
+            return 0, ""
+
+        orig_lane_a = run_win_ci.run_lane_a
+
+        def wrapped_lane_a(*args, **kwargs):
+            try:
+                lane_b_checked.wait(timeout=5.0)
+                return orig_lane_a(*args, **kwargs)
+            finally:
+                lane_a_done.set()
+
+        with mock.patch.object(run_win_ci, "_run_step", side_effect=fake_run), \
+                mock.patch.object(run_win_ci, "run_lane_a", side_effect=wrapped_lane_a), \
+                mock.patch("sys.stdout", io.StringIO()):
+            rc = run_win_ci.run_win_ci(env, cwd=str(self.root), python_exe="mock-py")
+        self.assertEqual(rc, 0)
+        self.assertEqual(observed["boost_workers"], "4")
+        self.assertFalse(observed["exists_before"])
+        self.assertTrue(observed["exists_after"])
 
 
 if __name__ == "__main__":

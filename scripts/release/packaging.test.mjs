@@ -535,12 +535,33 @@ test("pr-redlines.yml runs unconditionally with zero paths filter and check-pr-b
   assert.notEqual(res.status, 0);
   assert.match(`${res.stdout}\n${res.stderr}`, /refusing to silently skip PR red-line diff checks/);
 
-  // Positive check: current tree prints both non_test_added and verifier_added
-  const okRes = spawnSync("bash", [path.join(rootDir, "ui/scripts/check-pr-budget.sh"), "--require-base", "HEAD"], {
-    encoding: "utf8",
-  });
-  assert.equal(okRes.status, 0, `${okRes.stdout}\n${okRes.stderr}`);
-  assert.match(okRes.stdout, /PR_BUDGET_STATS: non_test_added=\d+ \(target <= 1200\) verifier_added=\d+/);
+  // Positive check: current tree prints both non_test_added and verifier_added, and invokes
+  // every independent -Wunsafe-buffer-usage translation unit (real clang++ runs unconditionally in pr-redlines.yml).
+  const okCxxDir = fs.mkdtempSync(path.join(os.tmpdir(), "zan-budget-ok-cxx-"));
+  try {
+    const okCxx = path.join(okCxxDir, "record-cxx");
+    const okCalls = path.join(okCxxDir, "cxx.log");
+    fs.writeFileSync(okCxx, `#!/bin/sh
+if [ "$1" = --version ]; then echo clang; exit 0; fi
+printf '%s\\n' "$*" >> "$CXX_CALLS"
+`, { mode: 0o755 });
+    fs.writeFileSync(okCalls, "");
+    const okRes = spawnSync("bash", [path.join(rootDir, "ui/scripts/check-pr-budget.sh"), "--require-base", "HEAD"], {
+      encoding: "utf8",
+      env: { ...process.env, CXX: okCxx, CXX_CALLS: okCalls },
+    });
+    assert.equal(okRes.status, 0, `${okRes.stdout}\n${okRes.stderr}`);
+    assert.match(okRes.stdout, /PR_BUDGET_STATS: non_test_added=\d+ \(target <= 1200\) verifier_added=\d+/);
+    assert.match(okRes.stdout, /UNSAFE_BUFFER_CHECK_OK/);
+    const okRecorded = fs.readFileSync(okCalls, "utf8").trim().split("\n").filter(Boolean);
+    assert.ok(okRecorded.length >= 33, `expected >= 33 compiler invocations, got ${okRecorded.length}`);
+    for (const line of okRecorded) {
+      assert.match(line, /-std=c\+\+20 -Wunsafe-buffer-usage -Werror\b/);
+      assert.match(line, /(?:^|\s)-fsyntax-only(?:\s|$)/);
+    }
+  } finally {
+    fs.rmSync(okCxxDir, { recursive: true, force: true });
+  }
 
   // Synthetic repo checks:
   //   (1) verifier_added counts executable probe/e2e additions separately,

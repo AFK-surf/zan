@@ -37,6 +37,16 @@ BASE_SHA="$(git -C "${REPO}" rev-parse HEAD)"
 # holds): commit_paths makes its commits from git objects alone, and a fixture built by hand is built in a working
 # tree of its own (own_tree).
 FIXTURE="${REPO}"
+BASE_INDEX="${WORK}/base.index"
+GIT_INDEX_FILE="${BASE_INDEX}" git -C "${REPO}" read-tree "${BASE_SHA}"
+DUMMY_BLOB="$(printf 'change fixture\n' | git -C "${REPO}" hash-object -w --stdin)"
+STUB_CXX="${WORK}/stub-cxx"
+cat > "${STUB_CXX}" <<'EOF'
+#!/bin/sh
+if [ "$1" = --version ]; then echo clang; exit 0; fi
+exit 0
+EOF
+chmod +x "${STUB_CXX}"
 
 PASS_COUNT=0
 PART=main # the part running (each keeps its classifier outputs in a file of its own)
@@ -47,21 +57,33 @@ fail() {
 
 commit_paths() { # <path>...: print a commit on ${PARENT:-BASE_SHA} that adds a line to each path (no checkout)
   local parent="${PARENT:-${BASE_SHA}}" index rel entry mode blob tree
-  index="$(mktemp -d "${WORK}/index.XXXXXX")/index"
-  GIT_INDEX_FILE="${index}" git -C "${REPO}" read-tree "${parent}"
+  index="${WORK}/idx.${PART}.${BASHPID:-$$}"
+  if [[ "${parent}" == "${BASE_SHA}" ]]; then
+    cp "${BASE_INDEX}" "${index}"
+  else
+    rm -f "${index}"
+    GIT_INDEX_FILE="${index}" git -C "${REPO}" read-tree "${parent}"
+  fi
   for rel in "$@"; do
     # appended, so a file of the base commit changed here keeps what it had (verify-native-ui.sh still answers)
+    if [[ "${parent}" == "${BASE_SHA}" && "${rel}" != "README.md" && "${rel}" != "ui/scripts/verify-native-ui.sh" ]]; then
+      GIT_INDEX_FILE="${index}" git -C "${REPO}" update-index --add --cacheinfo "100644,${DUMMY_BLOB},${rel}"
+      continue
+    fi
     entry="$(GIT_INDEX_FILE="${index}" git -C "${REPO}" ls-files -s -- ":(literal)${rel}")"
     mode=100644 blob=""
     if [[ -n "${entry}" ]]; then
       read -r mode blob _ <<< "${entry}"
     fi
-    blob="$({ if [[ -n "${blob}" ]]; then git -C "${REPO}" cat-file blob "${blob}"; fi
-      printf 'change %s\n' "${rel}"; } | git -C "${REPO}" hash-object -w --stdin)"
+    if [[ -n "${blob}" ]]; then
+      blob="$({ git -C "${REPO}" cat-file blob "${blob}"; printf 'change %s\n' "${rel}"; } | git -C "${REPO}" hash-object -w --stdin)"
+    else
+      blob="${DUMMY_BLOB}"
+    fi
     GIT_INDEX_FILE="${index}" git -C "${REPO}" update-index --add --cacheinfo "${mode},${blob},${rel}"
   done
   tree="$(GIT_INDEX_FILE="${index}" git -C "${REPO}" write-tree)"
-  rm -rf "$(dirname -- "${index}")"
+  rm -f "${index}"
   git -C "${REPO}" commit-tree "${tree}" -p "${parent}" -m "change fixture"
 }
 
@@ -1173,7 +1195,7 @@ rb_case() { # <name> <want exit> <what its log must hold, or ""> <what it says w
     git -C "${rb}" add -- "${file}"
     git -C "${rb}" -c user.name="Peng Xiao" -c user.email=pengxiao@outlook.com commit -q -m "${message}"
   done
-  (cd "${rb}" && env -i PATH="${PATH}" HOME="${HOME}" EVENT_NAME=push PUSH_BEFORE_SHA="${base}" \
+  (cd "${rb}" && env -i PATH="${PATH}" HOME="${HOME}" CXX="${STUB_CXX}" EVENT_NAME=push PUSH_BEFORE_SHA="${base}" \
     bash -e "${WORK}/redlines-run.sh") > "${rb}.log" 2>&1 || rc=$?
   if [[ "${rc}" -ne "${want}" ]]; then
     fail "pr-redlines.yml with check-pr-budget.sh (${name}): exit ${rc}, want ${want}

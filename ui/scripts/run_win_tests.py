@@ -29,14 +29,39 @@ def resolve_workers(env: Mapping[str, str] | None = None) -> int:
     if value <= 0:
         raise ValueError(f"Invalid ZAN_WIN_TEST_WORKERS={raw!r}: expected a positive integer")
     return value
-# The slowest harnesses, slowest first (measured on windows-2022: 36s, 30s, 24s, 21s, 12s). They are small Python
+
+
+def resolve_boost_workers(env: Mapping[str, str] | None, base_workers: int) -> int:
+    raw = (os.environ if env is None else env).get("ZAN_WIN_TEST_BOOST_WORKERS")
+    if raw is None or raw == "":
+        return base_workers
+    try:
+        value = int(raw.strip())
+    except ValueError as exc:
+        raise ValueError(f"Invalid ZAN_WIN_TEST_BOOST_WORKERS={raw!r}: expected a positive integer") from exc
+    if value <= 0:
+        raise ValueError(f"Invalid ZAN_WIN_TEST_BOOST_WORKERS={raw!r}: expected a positive integer")
+    return max(base_workers, value)
+
+
+# The slowest harnesses, slowest first (measured on windows-2022: 30s down to 6s). Many are small Python
 # files, so file size alone would start them late and one would run on alone after the others are done.
 RUN_FIRST = (
     "updater_wire_parity_test.py",  # builds the real updater with Go: longer still where no Go build cache was restored
     "vts_hover_probe_test.py",
-    "multiprofile_ux_test.py",
-    "inset_corner_masks_test.py",
     "tab_batch_host_test.py",
+    "multiprofile_ux_test.py",
+    "compact_header_policy_test.py",
+    "delete_lifecycle_test.py",
+    "store_io_test.py",
+    "peek_lifecycle_test.py",
+    "member_rescue_test.py",
+    "webview_drag_host_test.py",
+    "v036_engine_batch_test.py",
+    "peek_rail_widget_test.py",
+    "inset_corner_masks_test.py",
+    "drag_card_widget_test.py",
+    "tab_tearoff_host_test.py",
 )
 
 
@@ -54,6 +79,52 @@ def run_cmds(cmds: list[list[str]]) -> tuple[int, str, float]:
     return rc, "".join(chunks), time.monotonic() - started
 
 
+def execute_tasks(
+    ordered_tasks: list[tuple[str, str, list[list[str]]]],
+    *,
+    workers: int,
+    boost_workers: int | None = None,
+    boost_file: str = "",
+    poll_interval: float = 0.25,
+    runner=run_cmds,
+) -> tuple[dict[str, tuple[int, str, float]], bool]:
+    """Run ordered_tasks with up to `workers` concurrent slots, expanding to `boost_workers` once `boost_file` appears."""
+    max_workers = max(workers, boost_workers or workers)
+    can_boost = bool(boost_file) and max_workers > workers
+    active_limit = workers
+    boosted = False
+    completed: dict[str, tuple[int, str, float]] = {}
+    pending = iter(ordered_tasks)
+    in_flight: dict[concurrent.futures.Future, str] = {}
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as executor:
+        def fill_slots() -> None:
+            while len(in_flight) < active_limit:
+                try:
+                    name, _, cmds = next(pending)
+                except StopIteration:
+                    break
+                in_flight[executor.submit(runner, cmds)] = name
+
+        fill_slots()
+        while in_flight:
+            timeout = poll_interval if (can_boost and not boosted) else None
+            done, _ = concurrent.futures.wait(
+                in_flight,
+                timeout=timeout,
+                return_when=concurrent.futures.FIRST_COMPLETED,
+            )
+            for fut in done:
+                name = in_flight.pop(fut)
+                completed[name] = fut.result()
+            if can_boost and not boosted and os.path.exists(boost_file):
+                active_limit = max_workers
+                boosted = True
+            fill_slots()
+
+    return completed, boosted
+
+
 def main() -> int:
     for stream in (sys.stdout, sys.stderr):
         if hasattr(stream, "reconfigure"):
@@ -61,9 +132,11 @@ def main() -> int:
     started = time.monotonic()
     try:
         workers = resolve_workers()
+        boost_workers = resolve_boost_workers(os.environ, workers)
     except ValueError as exc:
         print(f"ERROR: {exc}", file=sys.stderr, flush=True)
         return 2
+    boost_file = os.environ.get("ZAN_WIN_TEST_BOOST_FILE", "").strip()
     cxx = os.environ["CXX"]
     os.makedirs(os.path.join("ui", "out"), exist_ok=True)
     base_cxx = [cxx, *linker_flags(cxx), "-std=c++20", "-Wall", "-Wextra", "-Werror", "-Iengine/overlay"]
@@ -86,9 +159,13 @@ def main() -> int:
         base = os.path.basename(task[1])
         return (RUN_FIRST.index(base) if base in RUN_FIRST else len(RUN_FIRST)), -os.path.getsize(task[1])
 
-    with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as executor:
-        futures = {name: executor.submit(run_cmds, cmds) for name, _, cmds in sorted(tasks, key=start_order)}
-        results = [(name, futures[name].result()) for name, _, _ in tasks]
+    completed, boosted = execute_tasks(
+        sorted(tasks, key=start_order),
+        workers=workers,
+        boost_workers=boost_workers,
+        boost_file=boost_file,
+    )
+    results = [(name, completed[name]) for name, _, _ in tasks]
 
     failed = []
     for name, (rc, output, seconds) in results:
@@ -101,7 +178,8 @@ def main() -> int:
     slowest = ", ".join(
         f"{name} {seconds:.1f}s" for name, (_, _, seconds) in sorted(results, key=lambda r: -r[1][2])[:5]
     )
-    timing = f"{workers}-way parallel on {os.cpu_count()} CPUs, {time.monotonic() - started:.1f}s; slowest: {slowest}"
+    way = f"{workers}->{boost_workers}" if boosted else str(workers)
+    timing = f"{way}-way parallel on {os.cpu_count()} CPUs, {time.monotonic() - started:.1f}s; slowest: {slowest}"
     if failed:
         print(f"WIN_OFFLINE_TESTS_FAILED: {len(failed)}/{len(results)} failed: {', '.join(failed)} ({timing})", flush=True)
         return 1

@@ -45,6 +45,7 @@ jobs:
           PUSH_BEFORE_SHA: ${{ github.event.before }}
           MERGE_GROUP_BASE_SHA: ${{ github.event.merge_group.base_sha }}
           MERGE_GROUP_HEAD_SHA: ${{ github.event.merge_group.head_sha }}
+          RUN_PREBUILT_PION_TEST: "1"
         run: |
           set -euo pipefail
           MODE_ARGS=()
@@ -76,10 +77,24 @@ jobs:
               exit 1
               ;;
           esac
-          bash ui/scripts/check-pr-budget.sh --require-base "${MODE_ARGS[@]}" "${BASE_REF}"
-
-      - name: Test prebuilt Pion installation
-        run: python3 -B .github/scripts/test_fetch_prebuilt_pion.py
+          PION_TEST_PID=""
+          PION_TEST_LOG=""
+          if [ "${RUN_PREBUILT_PION_TEST:-0}" = "1" ]; then
+            PION_TEST_LOG="$(mktemp)"
+            trap 'rm -f "$PION_TEST_LOG"' EXIT
+            python3 -B .github/scripts/test_fetch_prebuilt_pion.py > "$PION_TEST_LOG" 2>&1 &
+            PION_TEST_PID=$!
+          fi
+          BUDGET_RC=0
+          bash ui/scripts/check-pr-budget.sh --require-base "${MODE_ARGS[@]}" "${BASE_REF}" || BUDGET_RC=$?
+          PION_TEST_RC=0
+          if [ -n "$PION_TEST_PID" ]; then
+            wait "$PION_TEST_PID" || PION_TEST_RC=$?
+            cat "$PION_TEST_LOG"
+          fi
+          if [ "$BUDGET_RC" -ne 0 ] || [ "$PION_TEST_RC" -ne 0 ]; then
+            exit 1
+          fi
 
       - name: Check 60s duration target
         if: always()
