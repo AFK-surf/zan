@@ -6,6 +6,23 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.5.3] - 2026-12-16
+
+### Added & Improved
+- **One-click Import from Arc (#505, #518, #524, #531, #532)**: Start from a new tab to bring over Spaces and their icons, pinned tabs, Favorites, bookmarks, settings, Boosts, routing rules, custom search engines and saved passwords. You can opt in to history, preview extensions and follow the import progress.
+- **Private windows & Site Controls (#521, #529, #533, #537)**: Open a regular window or a dark Private (Incognito) window from the sidebar when policy allows. Open Site Controls to inspect the connection and TLS certificate, clear data for just that site or uninstall its web app (PWA).
+- **Space editing & navigation (#522, #523, #528, #556)**: Rename a Space and choose from 89 icons in the sidebar, Library or Settings. Right-click below the tabs to edit the theme, create a folder, manage Spaces or delete the current Space. Hover over the Space header icon to reveal the collapse arrow, or use Scroll to Bottom to jump to the end of a long tab list.
+- **Peek & cross-window dragging (#520, #526, #544, #549)**: Shift-click a link to open Peek at the pointer with its controls in a single 41pt header. Drag a tab out to see a page thumbnail and the destination window’s name, then drop it into another window or back into the original one.
+- **Address bar, Library & menus (#527, #530, #558, #561, #566)**: Narrowed the address popover to 360pt and softened its shadow. Added Back beside Library search and removed All Downloads. Menus now follow Arc’s opening and closing timing, with page menus unfolding from the click point. Create New turns from + to × while open, and Reload spins once per press.
+- **Toolbar & macOS shortcuts (#562, #564)**: Aligned the sidebar with the Top Address Toolbar and extended the Space theme behind it. On macOS, the traffic lights hide and return with the sidebar. Press `⌘S` to toggle the sidebar and `⇧⌘S` to save the page.
+- **Page loading & empty windows (#534, #535, #540, #545, #563)**: Built-in pages wait for their modules before drawing to avoid a blank flash on refresh. The empty-window sidebar stays open and the search card hides under overlays. The address bar creates its suggestion popup on demand, and loading animations run only when a native tab or window icon needs them.
+- **Windows input & compact header (#536, #541, #548, #555, #557, #559)**: Move the pointer anywhere along the top edge to reveal the compact header. It keeps its theme on empty pages, and closing the last tab leaves the floating sidebar in front. Shared texture views now receive focus, keyboard events and IME input.
+- **Updater (#519, #552)**: Added a Pion updater core with signature verification and delta support. Updates now respect system proxies, resume interrupted downloads with HTTP Range requests and report network failures more clearly.
+- **Sunset cat & website (#539, #543, #546, #547)**: Introduced the sunset cat logo on macOS, Windows and the web. The new homepage offers an interactive browser tour and explains that Zan requires no account and includes no AI.
+
+### Engine
+- Rebuilt `darwin-arm64` and `win32-x64` hosts on Chromium `160.0.8195.19` (`6f4c77c9`) with Pion `7c524510`, Invar `0c10e05c` and `0.5.2 → 0.5.3` `.zdelta` patches (`11.7 MiB` macOS / `20.9 MiB` Windows).
+
 ## [0.5.2] - 2026-12-15
 
 ### Added & Improved
