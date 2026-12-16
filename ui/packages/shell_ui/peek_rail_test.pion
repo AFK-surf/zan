@@ -4,25 +4,135 @@ import "ui"
 import "view"
 import "test_state"
 
-// The buttons as drawn (x, y, w, h, fill): the filled rounded rects about 32pt high (a hovered one 2% bigger, a
+// The buttons as drawn (x, y, w, h, fill): the filled rounded rects about 32-34pt high (a hovered one 2% bigger, a
 // pressed one 2% smaller; a focus ring is drawn unfilled).
 fn peek_circles(t : ui::Tester) -> Array[(Double, Double, Double, Double, Int64)] {
   let out : Array[(Double, Double, Double, Double, Int64)] = []
   for r in t.drawn_rects() {
-    if r.3 >= 31.0 && r.3 <= 33.0 && r.2 >= 31.0 && r.4 != 0L {
+    if r.3 >= 31.0 && r.3 <= 35.5 && r.2 >= 31.0 && r.4 != 0L {
       out.push(r)
     }
   }
   out
 }
 
-fn peek_rail_case(state : signals::Signal[PeekRailState]) -> ui::Tester {
-  // The host's surface: 12pt + the widest pill (32 + 8 + 64) + 12pt, by 12 + 3 x 32 + 2 x 12 + 12, with 4pt of glow
-  // room round it.
-  ui::Tester::tree(fn(r : view::View) -> Unit { build_peek_rail(r, state) }, w=136.0, h=152.0, theme=lg::ui_theme)
+fn peek_arc_rail_state(dark~ : Bool = false) -> PeekRailState {
+  {
+    ..PeekRailState::empty(),
+    mode: "rail",
+    dark,
+    button_size: PEEK_RAIL_BUTTON,
+    inset_left: PEEK_RAIL_ROOM,
+    inset_top: PEEK_RAIL_ROOM,
+    spacing: PEEK_RAIL_GAP,
+    shown: 3,
+  }
 }
 
-test "Peek side buttons: 32pt circles 12pt in and 12pt apart, white discs on a light frame and graphite on a dark one" {
+fn peek_arc_rail_case(state : signals::Signal[PeekRailState]) -> ui::Tester {
+  // Exact production host surface: 34pt discs + 12pt shadow room on all 4 sides (w=58, h=146).
+  ui::Tester::tree(fn(r : view::View) -> Unit { build_peek_rail(r, state) }, w=58.0, h=146.0, theme=lg::ui_theme)
+}
+
+fn peek_rail_case(state : signals::Signal[PeekRailState]) -> ui::Tester {
+  // Legacy surface: 16pt inset around 32pt circles + 12pt gaps + Confirm pill.
+  ui::Tester::tree(fn(r : view::View) -> Unit { build_peek_rail(r, state) }, w=144.0, h=156.0, theme=lg::ui_theme)
+}
+
+test "Peek Arc rail: 34pt dark translucent circles on 58x146 surface, 4-side shadow room, contrast_faults == 0, clean split glyph" {
+  test_state::isolated(fn() {
+    // Lock exact Arc dark translucent disc palette and high-contrast white glyph inks.
+    if PEEK_RAIL_BUTTON != 34.0 || PEEK_RAIL_GAP != 10.0 || PEEK_RAIL_ROOM != 12.0 ||
+      PEEK_RAIL_LIGHT != 0x1A1A1ED6L || PEEK_RAIL_LIGHT_HOVER != 0x121216E8L ||
+      PEEK_RAIL_LIGHT_PRESS != 0x0B0B0FF2L || PEEK_RAIL_LIGHT_INK != 0xFFFFFFF5L ||
+      PEEK_RAIL_LIGHT_EDGE != 0xFFFFFF1AL ||
+      PEEK_RAIL_DARK != 0x28282CE0L || PEEK_RAIL_DARK_HOVER != 0x36363CEBL ||
+      PEEK_RAIL_DARK_PRESS != 0x44444BF2L || PEEK_RAIL_DARK_INK != 0xF5F5F7FFL ||
+      PEEK_RAIL_DARK_EDGE != 0xFFFFFF24L {
+      panic("Arc Peek rail tokens mismatch")
+    }
+    let state = signals::signal(peek_arc_rail_state(dark=false))
+    let t = peek_arc_rail_case(state)
+    t.draw()
+    t.frames(2, ms=16.0)
+    let circles = peek_circles(t)
+    if circles.length() != 3 {
+      panic("three 34pt Arc circles expected, got \{circles.length()}")
+    }
+    for i, c in circles {
+      if c.0 != 12.0 || c.1 != 12.0 + i.to_double() * 44.0 || c.2 != 34.0 || c.3 != 34.0 {
+        panic("Arc circle \{i} expected (12, \{12 + i * 44}, 34, 34), got (\{c.0}, \{c.1}, \{c.2}, \{c.3})")
+      }
+      if c.4 != PEEK_RAIL_LIGHT {
+        panic("light frame: dark translucent Arc disc expected, got \{c.4}")
+      }
+    }
+    if t.find("Confirm") is Some(_) {
+      panic("Confirm text must not be laid out at rest")
+    }
+    t.assert_shadow_clip(sigma=2.5, include_viewport=true, label="peek arc rail light 58x146")
+    let light_faults = t.contrast_faults()
+    if light_faults.length() != 0 {
+      panic("light Arc rail glyphs read on their discs: " + light_faults.join(" | "))
+    }
+
+    // Hover and press transitions ease alpha+RGB cleanly on 58x146 surface and pass shadow & contrast gates.
+    state.set({ ..state.get(), expand: PEEK_HOVER, split: PEEK_PRESS | PEEK_HOVER })
+    t.frames(10, ms=16.0)
+    let hovered = peek_circles(t)
+    if hovered[1].4 != PEEK_RAIL_LIGHT_HOVER || hovered[2].4 != PEEK_RAIL_LIGHT_PRESS {
+      panic("light hover/press fills must ease alpha+RGB to exact Arc stops")
+    }
+    t.assert_shadow_clip(sigma=2.5, include_viewport=true, label="peek arc rail light hover/press 58x146")
+    if t.contrast_faults().length() != 0 {
+      panic("light Arc rail hover/press contrast_faults != 0")
+    }
+
+    // Dark theme: 34pt discs at identical coordinates on 58x146 surface, zero shadow clip, zero contrast faults.
+    state.set({ ..peek_arc_rail_state(dark=true), close: PEEK_HOVER, split: PEEK_PRESS | PEEK_HOVER })
+    t.frames(10, ms=16.0)
+    let dark_btns = peek_circles(t)
+    if dark_btns[0].4 != PEEK_RAIL_DARK_HOVER || dark_btns[1].4 != PEEK_RAIL_DARK || dark_btns[2].4 != PEEK_RAIL_DARK_PRESS {
+      panic("dark Arc disc rest/hover/press mismatch")
+    }
+    t.assert_shadow_clip(sigma=2.5, include_viewport=true, label="peek arc rail dark 58x146")
+    let dark_faults = t.contrast_faults()
+    if dark_faults.length() != 0 {
+      panic("dark Arc rail glyphs read on their discs: " + dark_faults.join(" | "))
+    }
+
+    // Clean Arc split glyph: closed rounded rectangle + single vertical center divider (2 outlines, no plus sign).
+    let split_shapes = peek_rail_glyph("split", 16.0, 0xFFFFFFFFL)
+    if split_shapes.length() != 1 || split_shapes[0].outlines.length() != 2 ||
+      !split_shapes[0].outlines[0].1 || split_shapes[0].outlines[1].1 {
+      panic("split glyph must be a closed rounded rectangle plus an open center divider (no protruding plus)")
+    }
+    let div_pts = split_shapes[0].outlines[1].0
+    if div_pts.length() != 4 || !approx(div_pts[0], 8.0) || !approx(div_pts[2], 8.0) {
+      panic("split glyph center divider must bisect 16pt box at x=8.0")
+    }
+    if peek_rail_glyph("close", 16.0, 0xFFFFFFFFL).length() == 0 ||
+      peek_rail_glyph("expand", 16.0, 0xFFFFFFFFL).length() == 0 {
+      panic("close and expand glyphs must emit outlines")
+    }
+    t.dispose()
+
+    // Degraded low-window surfaces (58x102 for 2 buttons, 58x58 for 1 button) also pass 4-side shadow clip gate.
+    for low_case in [(2, 102.0), (1, 58.0)] {
+      let ls = signals::signal({ ..peek_arc_rail_state(dark=false), shown: low_case.0 })
+      let lt = ui::Tester::tree(fn(r : view::View) -> Unit { build_peek_rail(r, ls) }, w=58.0, h=low_case.1, theme=lg::ui_theme)
+      lt.draw()
+      lt.frames(2, ms=16.0)
+      if peek_circles(lt).length() != low_case.0 {
+        panic("low surface expected \{low_case.0} circles")
+      }
+      lt.assert_shadow_clip(sigma=2.5, include_viewport=true, label="peek arc rail low \{low_case.0}")
+      lt.dispose()
+    }
+  })
+}
+
+test "Peek legacy rail: 32pt default circles for mode == \"\" hosts with Arc dark discs and shadow/contrast gates" {
   test_state::isolated(fn() {
     let state = signals::signal(PeekRailState::empty())
     let t = peek_rail_case(state)
@@ -34,10 +144,10 @@ test "Peek side buttons: 32pt circles 12pt in and 12pt apart, white discs on a l
     }
     for i, c in circles {
       if c.0 != 16.0 || c.1 != 16.0 + i.to_double() * 44.0 || c.2 != 32.0 {
-        panic("circle \{i} at \{c.0},\{c.1} \{c.2}pt: Zen puts it 12pt into the rail, at 16,\{16 + i * 44} 32pt")
+        panic("circle \{i} at \{c.0},\{c.1} \{c.2}pt: legacy default puts it at 16,\{16 + i * 44} 32pt")
       }
       if c.4 != PEEK_RAIL_LIGHT {
-        panic("light frame: a white disc, got \{c.4}")
+        panic("light frame: dark translucent disc expected, got \{c.4}")
       }
     }
     t.assert_shadow_clip(sigma=2.5, include_viewport=true, label="peek rail light")
@@ -45,15 +155,11 @@ test "Peek side buttons: 32pt circles 12pt in and 12pt apart, white discs on a l
     if light_faults.length() != 0 {
       panic("light glyphs read on their discs: " + light_faults.join(" | "))
     }
-    // Dark; and the pill only grows right, the circles never move.
     state.set({ ..state.get(), dark: true })
-    t.frames(10, ms=16.0)  // the fill eases over 120ms
+    t.frames(10, ms=16.0)
     for c in peek_circles(t) {
-      if c.0 != 16.0 {
-        panic("circles stay 12pt into the rail, got x=\{c.0}")
-      }
-      if c.4 != PEEK_RAIL_DARK {
-        panic("dark frame: a graphite disc, got \{c.4}")
+      if c.0 != 16.0 || c.4 != PEEK_RAIL_DARK {
+        panic("dark frame disc mismatch: x=\{c.0} fill=\{c.4}")
       }
     }
     t.assert_shadow_clip(sigma=2.5, include_viewport=true, label="peek rail dark")
@@ -61,12 +167,11 @@ test "Peek side buttons: 32pt circles 12pt in and 12pt apart, white discs on a l
     if dark_faults.length() != 0 {
       panic("dark glyphs read on their discs: " + dark_faults.join(" | "))
     }
-    // The glyphs are neutral, never the accent (kept for the focus ring), and read well past WCAG's 4.5 on either.
     let light = PeekRailState::empty()
     let dark = { ..light, dark: true }
     if peek_rail_ink(light, 0, false) != PEEK_RAIL_LIGHT_INK || peek_rail_ink(dark, 0, false) != PEEK_RAIL_DARK_INK ||
       peek_rail_ink(dark, 0, true) != 0xFFFFFFFFL {
-      panic("neutral ink on the discs, white on the pill")
+      panic("white ink on the dark discs and on the pill")
     }
     t.dispose()
   })
@@ -93,10 +198,13 @@ test "Peek side buttons follow the host's states: hover and press fills and scal
     if peek_rail_ink(s, PEEK_OFF, false) != lg::alpha(PEEK_RAIL_LIGHT_INK, 0.4) {
       panic("a disabled glyph at 40%")
     }
-    // A hairline round each disc, the focus ring in its place, none on the red pill.
-    if peek_rail_edge(s, 0, false) != (1.0, 0x0000000FL) || peek_rail_edge(d, 0, false) != (1.0, 0xFFFFFF17L) ||
+    // A light hairline round each disc, the focus ring in its place, none on the red pill.
+    if peek_rail_edge(s, 0, false) != (1.0, PEEK_RAIL_LIGHT_EDGE) || peek_rail_edge(d, 0, false) != (1.0, PEEK_RAIL_DARK_EDGE) ||
       peek_rail_edge(s, PEEK_FOCUS, false) != (2.0, 0x0A84FFFFL) || peek_rail_edge(s, 0, true) != (0.0, 0L) {
       panic("hairline edges, the accent ring when focused, none on the pill")
+    }
+    if peek_rail_shadow(s) != (4.0, 1.5, 0x0000003DL) || peek_rail_shadow(d) != (4.0, 1.5, 0x00000059L) {
+      panic("rail shadows must stay within kRailRoom=12")
     }
     let state = signals::signal({ ..s, expand: PEEK_HOVER, split: PEEK_OFF, close: PEEK_FOCUS })
     let t = peek_rail_case(state)

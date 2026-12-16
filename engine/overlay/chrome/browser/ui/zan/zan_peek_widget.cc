@@ -73,21 +73,16 @@
 #include "ui/events/keycodes/keyboard_codes.h"
 #include "ui/gfx/animation/animation.h"
 #include "ui/gfx/color_utils.h"
-#include "ui/gfx/font.h"
-#include "ui/gfx/font_list.h"
 #include "ui/gfx/geometry/insets.h"
 #include "ui/gfx/geometry/rounded_corners_f.h"
 #include "ui/gfx/geometry/transform.h"
 #include "ui/gfx/geometry/transform_util.h"
-#include "ui/gfx/text_constants.h"
-#include "ui/gfx/text_utils.h"
 #include "ui/views/accessibility/view_accessibility.h"
 #include "ui/views/animation/ink_drop.h"
 #include "ui/views/animation/ink_drop_host.h"
 #include "ui/views/background.h"
 #include "ui/views/border.h"
 #include "ui/views/controls/button/label_button.h"
-#include "ui/views/controls/label.h"
 #include "ui/views/controls/highlight_path_generator.h"
 #include "ui/views/controls/native/native_view_host.h"
 #include "ui/views/controls/webview/webview.h"
@@ -104,16 +99,14 @@ namespace {
 namespace pm = peek_motion;
 
 constexpr float kCardRadius = 12;
-constexpr SkColor kConfirmColor = SkColorSetRGB(220, 53, 69);
 constexpr base::TimeDelta kDeactivationSettleDelay = base::Milliseconds(120);
 // The longest an opening or a close may take before it ends by itself (no
 // frame ever drawing its motion, the compositor gone).
 constexpr base::TimeDelta kMotionDeadline = base::Milliseconds(1000);
-constexpr char16_t kConfirmLabel[] = u"Confirm";
 constexpr char16_t kCloseTooltip[] = u"Close Peek (Esc)";
 constexpr char16_t kOpenAsTabTooltip[] = u"Open this page as a tab";
 constexpr char16_t kSplitTooltip[] = u"Open next to the current tab in Split View";
-// shell_ui PEEK_* flags of a header button's state.
+// shell_ui PEEK_* flags of a rail button's state.
 constexpr int kRailHover = 1, kRailPress = 2, kRailFocus = 4, kRailOff = 8;
 
 double ArgbToRgba(SkColor c) {
@@ -367,7 +360,7 @@ class PeekMotion : public ui::CompositorAnimationObserver {
   base::WeakPtrFactory<PeekMotion> weak_factory_{this};
 };
 
-// What Peek's header buttons are drawn as, for each of them.
+// What Peek's floating rail buttons are drawn as, for each of them.
 class PeekRailHost {
  public:
   virtual const PeekRailMode& RailMode() const = 0;
@@ -387,11 +380,10 @@ class PeekRailHost {
   base::WeakPtrFactory<PeekRailHost> rail_weak_factory_{this};
 };
 
-// A header button (Close, Open as Tab, Split View). Drawn by Invar
+// A floating action button (Close, Open as Tab, Split View). Drawn by Invar
 // (ZanPeekRailWidget), it is a transparent stand-in taking the pointer, the
-// keyboard and accessibility, and tells what it is doing; else a stock icon
-// button in Zen's colors, Close turning, while confirming, into a red pill
-// reading "Confirm" (its glyph, `gap`, then its words cut by its width). A
+// keyboard and accessibility, and tells what it is doing; else a stock dark
+// translucent circle with a 1pt light hairline rim and crisp white glyph. A
 // press acts only as PeekGesture says: on what showed all along.
 class ZanPeekRailButton : public views::LabelButton {
   METADATA_HEADER(ZanPeekRailButton, views::LabelButton)
@@ -407,25 +399,7 @@ class ZanPeekRailButton : public views::LabelButton {
     SetName(name);
     SetBorder(views::CreateEmptyBorder(
         gfx::Insets((pm::kRailButtonSize - pm::kRailIconSize) / 2)));
-    SetHorizontalAlignment(gfx::ALIGN_LEFT);
-    label()->SetFontList(LabelFont());
-    label()->SetElideBehavior(gfx::NO_ELIDE);
-    label()->SetAutoColorReadabilityEnabled(false);
     views::InstallPillHighlightPathGenerator(this);
-  }
-
-  // The words' font, and so the width measured for them.
-  static gfx::FontList LabelFont() {
-    const gfx::FontList base;
-    return base.Derive(12 - base.GetFontSize(), gfx::Font::NORMAL,
-                       gfx::Font::Weight::MEDIUM);
-  }
-
-  void SetIcon(const gfx::VectorIcon& icon) {
-    if (&*icon_ != &icon) {
-      icon_ = raw_ref<const gfx::VectorIcon>(icon);
-      look_.reset();
-    }
   }
 
   void SetName(std::u16string_view name) {
@@ -443,7 +417,8 @@ class ZanPeekRailButton : public views::LabelButton {
     SetImageModel(STATE_NORMAL, ui::ImageModel());
     SetImageModel(STATE_DISABLED, ui::ImageModel());
     SetBackground(nullptr);
-    SetText(u"");
+    SetBorder(views::CreateEmptyBorder(
+        gfx::Insets((pm::kRailButtonSize - pm::kRailIconSize) / 2)));
     SetInstallFocusRingOnFocus(false);
     if (auto* ink_drop = views::InkDrop::Get(this)) {
       ink_drop->SetMode(views::InkDropHost::InkDropMode::OFF);
@@ -546,9 +521,9 @@ class ZanPeekRailButton : public views::LabelButton {
     return true;
   }
 
-  void SetLook(SkColor fill, SkColor ink, bool confirming, int gap, bool words) {
+  void SetLook(SkColor fill, SkColor rim, SkColor ink) {
     // (every frame of a motion asks: only a change is made)
-    const Look look{fill, ink, confirming, gap, words};
+    const Look look{fill, rim, ink};
     if (look_ == look) {
       return;
     }
@@ -560,25 +535,21 @@ class ZanPeekRailButton : public views::LabelButton {
         ink_drop->SetMode(views::InkDropHost::InkDropMode::ON);
       }
     }
-    const SkColor glyph = confirming ? SK_ColorWHITE : ink;
     SetImageModel(STATE_NORMAL, ui::ImageModel::FromVectorIcon(
-                                    *icon_, glyph, pm::kRailIconSize));
+                                    *icon_, ink, pm::kRailIconSize));
     SetImageModel(STATE_DISABLED,
                   ui::ImageModel::FromVectorIcon(
-                      *icon_, SkColorSetA(glyph, 0x80), pm::kRailIconSize));
+                      *icon_, SkColorSetA(ink, 0x66), pm::kRailIconSize));
     SetBackground(views::CreateRoundedRectBackground(
-        confirming ? kConfirmColor : fill, pm::kRailButtonSize / 2.0f));
-    SetText(words ? kConfirmLabel : u"");
-    SetEnabledTextColors(glyph);
-    SetImageLabelSpacing(gap);
+        fill, pm::kRailButtonSize / 2.0f));
+    SetBorder(views::CreatePaddedBorder(
+        views::CreateRoundedRectBorder(1, pm::kRailButtonSize / 2.0f, rim),
+        gfx::Insets((pm::kRailButtonSize - pm::kRailIconSize) / 2 - 1)));
   }
 
  private:
   struct Look {
-    SkColor fill, ink;
-    bool confirming;
-    int gap;
-    bool words;
+    SkColor fill, rim, ink;
     bool operator==(const Look&) const = default;
   };
 
@@ -610,11 +581,9 @@ class ZanPeekRailButton : public views::LabelButton {
 BEGIN_METADATA(ZanPeekRailButton)
 END_METADATA
 
-// Header hit targets and the popup share physical coordinates in both
+// Floating action hit targets and the popup share physical coordinates in both
 // writing directions. Only the card and scrim animate during a preview.
-class ZanPeekRootView : public views::View,
-                        public ui::CompositorAnimationObserver,
-                        public PeekRailHost {
+class ZanPeekRootView : public views::View, public PeekRailHost {
   METADATA_HEADER(ZanPeekRootView, views::View)
 
  public:
@@ -626,9 +595,7 @@ class ZanPeekRootView : public views::View,
   };
 
   ZanPeekRootView(std::unique_ptr<views::WebView> web_view, Callbacks callbacks)
-      : callbacks_(std::move(callbacks)),
-        label_width_(gfx::GetStringWidthF(kConfirmLabel,
-                                          ZanPeekRailButton::LabelFont())) {
+      : callbacks_(std::move(callbacks)) {
     SetMirrored(false);
     GetViewAccessibility().SetRole(ax::mojom::Role::kDialog);
     SetTitle({});
@@ -653,49 +620,30 @@ class ZanPeekRootView : public views::View,
     web_view_ = content_->AddChildView(std::move(web_view));
     web_view_->SetPaintToLayer();
     web_view_->layer()->SetFillsBoundsOpaquely(false);
-    web_view_->layer()->SetRoundedCornerRadius(PageCorners());
-    header_ = card_->AddChildView(std::make_unique<views::View>());
-    header_->SetMirrored(false);
-    header_->SetPaintToLayer();
-    header_->layer()->SetFillsBoundsOpaquely(false);
-    divider_ = header_->AddChildView(std::make_unique<views::View>());
-    host_ = header_->AddChildView(std::make_unique<views::Label>());
-    path_ = header_->AddChildView(std::make_unique<views::Label>());
-    for (views::Label* label : {host_.get(), path_.get()}) {
-      label->SetHorizontalAlignment(gfx::ALIGN_LEFT);
-      label->SetFontList(ZanPeekRailButton::LabelFont());
-      label->SetAutoColorReadabilityEnabled(false);
-      label->SetElideBehavior(gfx::ELIDE_TAIL);
-    }
-    const std::array<std::u16string_view, pm::kCount> names = {
-        kCloseTooltip, kOpenAsTabTooltip, kSplitTooltip, u"Back", u"Forward",
-        u"Reload"};
-    const auto navigate = [this](pm::Button button) {
-      return base::BindRepeating(&ZanPeekRootView::NavigatePage,
-                                 weak_factory_.GetWeakPtr(), button);
-    };
-    const std::array<base::RepeatingClosure, pm::kCount> presses = {
-        callbacks_.close, callbacks_.open_as_tab, callbacks_.split,
-        navigate(pm::kBack), navigate(pm::kForward), navigate(pm::kReload)};
-    const std::array<const gfx::VectorIcon*, pm::kCount> icons = {
-        &vector_icons::kCloseIcon, &kOpenInFullIcon, &kSplitSceneIcon,
-        &vector_icons::kArrowBackIcon, &vector_icons::kArrowForwardIcon,
-        &vector_icons::kRefreshIcon};
-    for (size_t i = 0; i < buttons_.size(); ++i) {
-      buttons_[i] = header_->AddChildView(std::make_unique<ZanPeekRailButton>(
-          presses[i], *icons[i], names[i], GetRailWeakPtr()));
-    }
+    web_view_->layer()->SetRoundedCornerRadius(
+        gfx::RoundedCornersF(kCardRadius));
     outline_ = card_->AddChildView(std::make_unique<views::View>());
     outline_->SetCanProcessEventsWithinSubtree(false);
     outline_->SetPaintToLayer();
     outline_->layer()->SetFillsBoundsOpaquely(false);
+    const std::array<std::u16string_view, pm::kCount> names = {
+        kCloseTooltip, kOpenAsTabTooltip, kSplitTooltip};
+    const std::array<base::RepeatingClosure, pm::kCount> presses = {
+        callbacks_.close, callbacks_.open_as_tab, callbacks_.split};
+    const std::array<const gfx::VectorIcon*, pm::kCount> icons = {
+        &vector_icons::kCloseIcon, &kOpenInFullIcon, &kSplitSceneIcon};
+    for (size_t i = 0; i < buttons_.size(); ++i) {
+      buttons_[i] = AddChildView(std::make_unique<ZanPeekRailButton>(
+          presses[i], *icons[i], names[i], GetRailWeakPtr()));
+      buttons_[i]->SetVisible(false);
+      buttons_[i]->SetCanProcessEventsWithinSubtree(false);
+    }
     AddAccelerator(ui::Accelerator(ui::VKEY_W, ui::EF_PLATFORM_ACCELERATOR));
     AddAccelerator(ui::Accelerator(ui::VKEY_ESCAPE, ui::EF_NONE));
   }
   ZanPeekRootView(const ZanPeekRootView&) = delete;
   ZanPeekRootView& operator=(const ZanPeekRootView&) = delete;
   ~ZanPeekRootView() override {
-    StopAnimating();
     motion_.reset();
     ReleaseRail();
   }
@@ -761,66 +709,23 @@ class ZanPeekRootView : public views::View,
                                                  : std::u16string(title));
   }
 
-  void UpdateHeader(content::WebContents& page, bool split_enabled) {
+  void SetSplitEnabled(bool split_enabled) {
     split_enabled_ = split_enabled;
-    const auto& url = page.GetVisibleURL();
-    // Never expose credentials in the header snapshot.
-    host_text_ = std::string(url.host());
-    if (url.has_port()) {
-      host_text_ += ":" + std::string(url.port());
-    }
-    path_text_ = url.PathForRequest();
-    if (url.has_ref()) {
-      path_text_ += "#" + std::string(url.ref());
-    }
-    if (path_text_ == "/") {
-      path_text_.clear();
-    }
-    host_->SetText(base::UTF8ToUTF16(host_text_));
-    path_->SetText(base::UTF8ToUTF16(path_text_));
-    loading_ = page.ShouldShowLoadingUI();
-    buttons_[pm::kReload]->SetIcon(loading_ ? vector_icons::kCloseIcon
-                                          : vector_icons::kRefreshIcon);
-    buttons_[pm::kReload]->SetName(loading_ ? u"Stop" : u"Reload");
-    buttons_[pm::kBack]->SetEnabled(page.GetController().CanGoBack());
-    buttons_[pm::kForward]->SetEnabled(page.GetController().CanGoForward());
     buttons_[pm::kSplit]->SetEnabled(split_enabled);
     SyncRail();
-  }
-
-  void NavigatePage(pm::Button button) {
-    auto* page = web_view_->web_contents();
-    if (!page || close_generation_) {
-      return;
-    }
-    auto& controller = page->GetController();
-    if (button == pm::kBack && controller.CanGoBack()) {
-      controller.GoBack();
-    } else if (button == pm::kForward && controller.CanGoForward()) {
-      controller.GoForward();
-    } else if (button == pm::kReload) {
-      if (page->ShouldShowLoadingUI()) {
-        page->Stop();
-      } else {
-        controller.Reload(content::ReloadType::NORMAL, true);
-      }
-    }
-  }
-
-  static gfx::RoundedCornersF PageCorners() {
-    return gfx::RoundedCornersF(0, 0, kCardRadius, kCardRadius);
   }
 
   // NativeViewHost can only clip once its native view is attached to the
   // widget (before that SetNativeViewCornerRadii() returns false), so this is
   // called after the widget is shown with the WebContents attached.
   void ApplyWebViewCornerRadii() {
-    web_view_->holder()->SetNativeViewCornerRadii(PageCorners());
+    web_view_->holder()->SetNativeViewCornerRadii(
+        gfx::RoundedCornersF(kCardRadius));
   }
 
-  // Shown: the header buttons are drawn by Invar where the loaded library can
-  // (stock till its first frame is presented; stock again, till Peek hides,
-  // once its surface is lost).
+  // Shown: the floating rail buttons are drawn by Invar where the loaded
+  // library can (stock till its first frame is presented; stock again, till
+  // Peek hides, once its surface is lost).
   void SetFrameColor(SkColor frame_color) {
     dark_ = color_utils::IsDark(frame_color);
     UpdateCardColor();
@@ -855,34 +760,19 @@ class ZanPeekRootView : public views::View,
     }
   }
 
-  bool IsConfirmingClose() const { return confirming_; }
-  // Esc with a focused field: Close turns into "Confirm" for 3 s.
-  void ShowCloseConfirmation() {
-    SetConfirming(true);
-    confirm_timer_.Start(FROM_HERE, base::Milliseconds(pm::kConfirmWindowMs),
-                         base::BindOnce(&ZanPeekRootView::LapseConfirmation,
-                                        base::Unretained(this),
-                                        confirm_generation_));
-  }
-  void ClearCloseConfirmation() {
-    CancelConfirmationInput();
-    SetConfirming(false);
-  }
-
-  void FreezeCloseConfirmation() {
-    pill_from_ = PillProgress();
-    StopAnimating();
-    CancelConfirmationInput();
+  void CancelButtonGestures() {
+    for (ZanPeekRailButton* button : buttons_) {
+      button->CancelGesture();
+    }
   }
 
   void SyncRail() {
     SyncRail(motion_ ? motion_->Current() : AwaitingFrame());
   }
   void SyncRail(const pm::Frame& frame) {
-    const pm::Pill pill =
-        pm::ConfirmPill(PillProgress(), label_width_, card_->width());
-    const pm::RailLayout layout = CurrentLayout(pill.extra());
-    const bool present = frame.at_rest && layout.full && !close_generation_;
+    const pm::RailLayout layout = CurrentLayout();
+    const bool active = frame.at_rest && !close_generation_;
+    const bool present = active && layout.shown > 0;
     bool lost = false;
     if (rail_ && rail_->remote())
       mode_.SetRemotePresented(rail_->remote_presented());
@@ -890,26 +780,22 @@ class ZanPeekRootView : public views::View,
     if (lost) {
       OnRailLost();
     }
-    header_->SetCanProcessEventsWithinSubtree(frame.at_rest && !close_generation_);
-    const auto& a = layout.address;
-    const int host_w = std::min(a.w, host_->GetPreferredSize().width());
-    host_->SetBounds(a.x, a.y, host_w, a.h);
-    path_->SetBounds(a.x + host_w, a.y, a.w - host_w, a.h);
-    host_->SetVisible(!invar);
-    path_->SetVisible(!invar);
-    const SkColor ink = dark_ ? SkColorSetRGB(0xEC, 0xEC, 0xEF)
-                              : SkColorSetRGB(0x2E, 0x2E, 0x30);
+    const SkColor fill = dark_ ? SkColorSetARGB(0xE0, 0x28, 0x28, 0x2C)
+                               : SkColorSetARGB(0xD6, 0x1A, 0x1A, 0x1E);
+    const SkColor rim = dark_ ? SkColorSetARGB(0x24, 0xFF, 0xFF, 0xFF)
+                              : SkColorSetARGB(0x1A, 0xFF, 0xFF, 0xFF);
+    const SkColor ink = dark_ ? SkColorSetRGB(0xF5, 0xF5, 0xF7)
+                              : SkColorSetARGB(0xF5, 0xFF, 0xFF, 0xFF);
     for (size_t i = 0; i < buttons_.size(); ++i) {
       const pm::IntRect& b = layout.buttons[i];
+      const bool visible = active && b.w > 0;
       buttons_[i]->SetBoundsRect(gfx::Rect(b.x, b.y, b.w, b.h));
-      buttons_[i]->SetVisible(b.w > 0);
-      const bool close = i == pm::kClose;
+      buttons_[i]->SetVisible(visible);
+      buttons_[i]->SetCanProcessEventsWithinSubtree(visible);
       if (invar) {
         buttons_[i]->SetTransparent();
       } else {
-        buttons_[i]->SetLook(SK_ColorTRANSPARENT, ink, close && confirming_,
-                             close ? static_cast<int>(std::lround(pill.gap)) : 0,
-                             close && pill.label > 0);
+        buttons_[i]->SetLook(fill, rim, ink);
       }
     }
     if (rail_ && GetWidget() && !mode_.lost()) {
@@ -917,7 +803,7 @@ class ZanPeekRootView : public views::View,
         rail_->Hide();
         return;
       }
-      PushRail(layout, pill);
+      PushRail(layout);
       rail_->SetOpacity(invar ? 1.0f : 0.0f);
     }
   }
@@ -931,10 +817,7 @@ class ZanPeekRootView : public views::View,
     shadow_->SetBoundsRect(gfx::Rect(card.size()));
     backing_->SetBoundsRect(gfx::Rect(card.size()));
     outline_->SetBoundsRect(gfx::Rect(card.size()));
-    const int bar = std::min(pm::kHeaderHeight, card.height());
-    header_->SetBounds(0, 0, card.width(), bar);
-    divider_->SetBounds(0, std::max(0, bar - 1), card.width(), 1);
-    web_view_->SetBounds(0, bar, card.width(), card.height() - bar);
+    web_view_->SetBoundsRect(gfx::Rect(card.size()));
     if (motion_ && size() != motion_size_) {
       // A motion under way settles at the new size; a later close starts
       // from the new card.
@@ -973,19 +856,6 @@ class ZanPeekRootView : public views::View,
     SyncRail();
   }
 
-  // ui::CompositorAnimationObserver (the Confirm pill's slide):
-  void OnAnimationStep(base::TimeTicks timestamp) override {
-    SyncRail();
-    if (PillProgress(timestamp) == (confirming_ ? 1.0 : 0.0)) {
-      StopAnimating();
-    }
-  }
-  void OnCompositingShuttingDown(ui::Compositor* compositor) override {
-    StopAnimating();
-    pill_start_ = base::TimeTicks();  // no frames: the pill is where it goes
-    SyncRail();
-  }
-
  private:
   pm::Rect Panel() const {
     return {0, 0, static_cast<double>(width()), static_cast<double>(height())};
@@ -1003,7 +873,7 @@ class ZanPeekRootView : public views::View,
     return frame;
   }
 
-  // One frame of the motion on the card and the header buttons.
+  // One frame of the motion on the card and the floating rail buttons.
   void ApplyFrame(const pm::Frame& frame) {
     scrim_->layer()->SetOpacity(static_cast<float>(frame.scrim_opacity));
     card_->SetTransform(CardTransform(frame, card_->origin()));
@@ -1011,37 +881,27 @@ class ZanPeekRootView : public views::View,
     web_view_->layer()->SetOpacity(static_cast<float>(frame.content_opacity));
     SyncRail(frame);
   }
-  // Stock controls move with the card. The popup only draws at rest, after
+  // Stock controls appear once at rest. The popup only draws at rest, after
   // presenting its first frame for this lease.
-  void PushRail(const pm::RailLayout& layout, const pm::Pill& pill) {
-    const auto& c = layout.card;
+  void PushRail(const pm::RailLayout& layout) {
+    const auto& s = layout.rail_surface;
     rail_->SetBoundsInScreen(
-        gfx::Rect(c.x, c.y, c.w, pm::kHeaderHeight) +
+        gfx::Rect(s.x, s.y, s.w, s.h) +
         GetWidget()->GetWindowBoundsInScreen().OffsetFromOrigin());
     base::DictValue state;
-    state.Set("mode", "header");
-    state.Set("barHeight", static_cast<double>(pm::kHeaderHeight));
-    state.Set("width", static_cast<double>(c.w));
-    state.Set("host", host_text_);
-    state.Set("path", path_text_);
-    state.Set("url", host_text_ + path_text_);
-    state.Set("loading", loading_);
-    state.Set("back", buttons_[pm::kBack]->flags());
-    state.Set("forward", buttons_[pm::kForward]->flags());
-    state.Set("reload", buttons_[pm::kReload]->flags());
+    state.Set("mode", "rail");
+    state.Set("buttonSize", static_cast<double>(pm::kRailButtonSize));
+    state.Set("left", static_cast<double>(layout.inset_left));
+    state.Set("top", static_cast<double>(layout.inset_top));
+    state.Set("gap", static_cast<double>(layout.gap));
+    state.Set("shown", layout.shown);
     state.Set("close", buttons_[pm::kClose]->flags());
     state.Set("expand", buttons_[pm::kExpand]->flags());
     state.Set("split", buttons_[pm::kSplit]->flags());
-    state.Set("showSplit", layout.show_split);
-    state.Set("confirming", confirming_);
-    state.Set("pillGap", pill.gap);
-    state.Set("pillLabel", pill.label);
-    state.Set("pillWords",
-              std::min<double>(label_width_, pm::kConfirmLabelMaxWidth));
+    state.Set("confirming", false);
     state.Set("dark", dark_);
     state.Set("accent", ArgbToRgba(Accent()));
-    state.Set("label", kConfirmLabel);
-    rail_->Push(std::move(state), true);
+    rail_->Push(std::move(state), layout.shown > 0);
   }
 
   void SyncRailNow() { SyncRail(); }
@@ -1083,11 +943,11 @@ class ZanPeekRootView : public views::View,
 
   void OnMotionLanded() { callbacks_.landed.Run(); }
   void OnMotionFinished() { callbacks_.closed.Run(close_generation_); }
-  pm::RailLayout CurrentLayout(double close_extra) const {
-    return pm::LayOutRail(width(), height(), close_extra, split_enabled_);
+  pm::RailLayout CurrentLayout() const {
+    return pm::LayOutRail(width(), height(), split_enabled_);
   }
   gfx::Rect CardBounds() const {
-    const auto c = CurrentLayout(0).card;
+    const auto c = CurrentLayout().card;
     return gfx::Rect(c.x, c.y, c.w, c.h);
   }
 
@@ -1100,11 +960,6 @@ class ZanPeekRootView : public views::View,
     outline_->SetBorder(views::CreateRoundedRectBorder(
         1, kCardRadius, dark_ ? SkColorSetA(SK_ColorWHITE, 31)
                              : SkColorSetRGB(0xD1, 0xD7, 0xDC)));
-    divider_->SetBackground(views::CreateSolidBackground(
-        dark_ ? SkColorSetRGB(0x2A, 0x2C, 0x2F) : SkColorSetRGB(0xF2, 0xF2, 0xF2)));
-    host_->SetEnabledColor(dark_ ? SK_ColorWHITE : SK_ColorBLACK);
-    path_->SetEnabledColor(dark_ ? SkColorSetRGB(157, 159, 161)
-                                 : SkColorSetRGB(133, 135, 137));
   }
 
   SkColor Accent() const {
@@ -1112,68 +967,9 @@ class ZanPeekRootView : public views::View,
     return provider ? provider->GetColor(ui::kColorAccent) : SK_ColorBLUE;
   }
 
-  double PillProgress(base::TimeTicks at = base::TimeTicks::Now()) const {
-    if (close_generation_) {
-      return pill_from_;
-    }
-    const double target = confirming_ ? 1 : 0;
-    if (pill_start_.is_null()) {
-      return target;
-    }
-    const double t = (at - pill_start_).InMillisecondsF() / pm::kConfirmLabelMs;
-    return t >= 1 ? target : pill_from_ + (target - pill_from_) * pm::Ease(t);
-  }
-
-  void CancelConfirmationInput() {
-    confirm_timer_.Stop();
-    ++confirm_generation_;
-    for (ZanPeekRailButton* button : buttons_) {
-      button->CancelGesture();
-    }
-  }
-
-  void LapseConfirmation(uint64_t generation) {
-    if (generation == confirm_generation_) {
-      SetConfirming(false);
-    }
-  }
-
-  void SetConfirming(bool confirming) {
-    if (confirming == confirming_) {
-      return;
-    }
-    pill_from_ = PillProgress();
-    confirming_ = confirming;
-    pill_start_ = base::TimeTicks::Now();
-    buttons_[pm::kClose]->SetName(confirming ? kConfirmLabel : kCloseTooltip);
-    ui::Compositor* compositor =
-        GetWidget() ? GetWidget()->GetCompositor() : nullptr;
-    if (!compositor) {
-      pill_start_ = base::TimeTicks();
-    } else if (!compositor_) {
-      compositor_ = compositor;
-      compositor_->AddAnimationObserver(this);
-    }
-    SyncRail();
-  }
-
-  void StopAnimating() {
-    if (compositor_) {
-      compositor_->RemoveAnimationObserver(this);
-      compositor_ = nullptr;
-    }
-  }
-
   Callbacks callbacks_;
-  const double label_width_;
   raw_ptr<views::View> scrim_ = nullptr;
-  raw_ptr<views::View> header_ = nullptr;
-  raw_ptr<views::View> divider_ = nullptr;
   raw_ptr<views::View> outline_ = nullptr;
-  raw_ptr<views::Label> host_ = nullptr;
-  raw_ptr<views::Label> path_ = nullptr;
-  std::string host_text_, path_text_;
-  bool loading_ = false;
   bool split_enabled_ = false;
   raw_ptr<views::View> card_ = nullptr;
   raw_ptr<views::View> content_ = nullptr;
@@ -1185,13 +981,6 @@ class ZanPeekRootView : public views::View,
   gfx::Size motion_size_;
   uint64_t close_generation_ = 0;
   bool dark_ = false;
-  bool confirming_ = false;
-  base::OneShotTimer confirm_timer_;
-  // Bumped when a new page clears the confirmation: an older lapse is not its.
-  uint64_t confirm_generation_ = 0;
-  base::TimeTicks pill_start_;
-  double pill_from_ = 0;
-  raw_ptr<ui::Compositor> compositor_ = nullptr;
   std::unique_ptr<ZanPeekRailWidget> rail_;
   base::RepeatingTimer rail_watch_;
   PeekRailMode mode_;
@@ -1570,7 +1359,7 @@ bool ZanPeekWidget::Open(const GURL& url,
   load_params.referrer = referrer;
   load_params.initiator_origin = initiator_origin;
   if (root_view_) {
-    root_view_->ClearCloseConfirmation();
+    root_view_->CancelButtonGestures();
   }
   contents_->GetController().LoadURLWithParams(load_params);
   if (!widget_ || !contents_) {
@@ -1784,17 +1573,11 @@ void ZanPeekWidget::ShowAndFocus() {
 void ZanPeekWidget::OnPrimaryPageChanged() {
   beforeunload_pending_ = false;
   if (root_view_) {
-    root_view_->ClearCloseConfirmation();
+    root_view_->CancelButtonGestures();
   }
 }
 
 void ZanPeekWidget::OnEscape() {
-  // Esc while typing in the page asks once more before discarding Peek.
-  if (root_view_ && contents_ && !root_view_->IsConfirmingClose() &&
-      contents_->IsFocusedElementEditable()) {
-    root_view_->ShowCloseConfirmation();
-    return;
-  }
   RequestClose();
 }
 
@@ -1881,7 +1664,7 @@ bool ZanPeekWidget::CloseInternal(CloseKind kind) {
   closing->widget = std::move(widget_);
   closing->root = root_view_;
   if (closing->root) {
-    closing->root->FreezeCloseConfirmation();
+    closing->root->CancelButtonGestures();
     closing->root->SetCanProcessEventsWithinSubtree(false);
   }
   root_view_ = nullptr;
@@ -2156,8 +1939,8 @@ bool ZanPeekWidget::CanPromoteToSplit() const {
 }
 
 void ZanPeekWidget::UpdateControls() {
-  if (root_view_ && contents_) {
-    root_view_->UpdateHeader(*contents_, CanPromoteToSplit());
+  if (root_view_) {
+    root_view_->SetSplitEnabled(CanPromoteToSplit());
   }
 }
 

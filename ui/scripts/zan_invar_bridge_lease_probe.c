@@ -328,9 +328,13 @@ static void TestDragRects(void) {
   Check(drag_count == 0, "full exclusion");
   zan_invar_detach(sid);
 
-  // Top toolbar capability bit (1u << 14), reserved bit 7 clear, and 2-rect drag forwarding.
+  // Top toolbar capability bit (1u << 14), Arc Peek rail bit (1u << 15), reserved bit 7 clear.
   Check((zan_invar_capabilities() & ZAN_INVAR_CAP_TOP_TOOLBAR) != 0,
         "top_toolbar capability advertised");
+  Check((zan_invar_capabilities() & ZAN_INVAR_CAP_PEEK_ARC_RAIL) != 0,
+        "peek_arc_rail capability advertised");
+  Check((zan_invar_capabilities() & ZAN_INVAR_CAP_PEEK_HEADER) != 0,
+        "peek_header capability stays advertised for compatibility");
   Check((zan_invar_capabilities() & (1u << 7)) == 0,
         "bit 7 stays reserved after edge_rail removal");
   const int tb_sid = zan_invar_attach("top_toolbar", 11, 0, &vt, drag_rects);

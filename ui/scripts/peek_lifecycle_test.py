@@ -118,6 +118,8 @@ struct WebContents {
   std::string name;
   bool listener = false;
   int dispatches = 0;
+  bool editable_focused = false;
+  bool IsFocusedElementEditable() const { return editable_focused; }
   bool NeedToFireBeforeUnload() const { return listener; }
   void DispatchBeforeUnload(bool auto_cancel) {
     if (auto_cancel) std::abort();
@@ -204,20 +206,16 @@ struct ZanPeekRootView {
     void SetX(int x) { left = x; }
   } card, *card_ = &card;
   bool split_enabled_ = true;
-  double pill_from_ = 0;
-  double PillProgress() const { return extra; }
-  double extra = 0;
-  void StopAnimating() {}
-  void CancelConfirmationInput() { ++confirmations_cleared; }
-  void SyncRail() { card_->SetX(CurrentLayout(extra).card.x); }
+  int gestures_cancelled = 0;
+  void CancelButtonGestures() { ++gestures_cancelled; }
+  void SyncRail() { card_->SetX(CurrentLayout().card.x); }
   @FINAL_CARD@
   @AWAITING_FRAME@
   @CURRENT_LAYOUT@
-  @FREEZE_CONFIRMATION@
   void SetCanProcessEventsWithinSubtree(bool can) { takes_events = can; }
   views::WebView* web_view() { return &view; }
   bool can_animate_close() const { return moves; }
-  bool BeginClose(uint64_t generation) { closing_for = generation; extra = 0; SyncRail(); return close_starts; }
+  bool BeginClose(uint64_t generation) { closing_for = generation; SyncRail(); return close_starts; }
   void BeginOpen(bool reduced) {
     if (reduced || lands_at_once) landed_cb();
   }
@@ -250,6 +248,7 @@ class ZanPeekWidget {
   std::unique_ptr<content::WebContents> TakeContents(bool detach_view = true, bool cancel_dialogs = true);
   bool beforeunload_pending_ = false;
   bool RequestClose();
+  void OnEscape();
   void BeforeUnloadFired(content::WebContents*, bool, bool*);
   bool Close();
   bool CloseInternal(CloseKind kind);
@@ -427,21 +426,56 @@ int main() {
     Check(!p.widget_ && !p.opening_ && p.landing_generation_ == 0 && !p.landing_deadline_.started && page->ignoring() == 0,
           "nothing opening once closed in ShowAndFocus()");
   }
-  {  // 2. a close that moves back, ended by its motion (its generation)
+  {  // 2. a close that moves back, ended by its motion (its generation); Esc routes through RequestClose()
+    ZanPeekWidget esc_peek; ZanPeekRootView esc_root;
+    content::WebContents* esc_page = Open(esc_peek, esc_root, "EscEditable", /*moves=*/true);
+    esc_peek.OnLanded(esc_peek.landing_generation_);
+    esc_page->editable_focused = true;
+    esc_peek.OnEscape();
+    Check(!esc_peek.IsOpen() && esc_peek.closing_ && esc_root.gestures_cancelled == 1,
+          "Esc closes Peek immediately without listener even when an editable input has focus (no second confirmation)");
+
+    ZanPeekWidget esc_bu; ZanPeekRootView esc_bu_root;
+    content::WebContents* esc_bu_page = Open(esc_bu, esc_bu_root, "EscBeforeUnload", /*moves=*/true);
+    esc_bu.OnLanded(esc_bu.landing_generation_);
+    esc_bu_page->listener = true;
+    esc_bu_page->editable_focused = true;
+    esc_bu.OnEscape();
+    esc_bu.OnEscape();  // repeated Esc while prompt is pending must not re-dispatch
+    Check(esc_bu_page->dispatches == 1 && esc_bu.IsOpen() && esc_bu.beforeunload_pending_ &&
+          !esc_bu.closing_,
+          "Esc respects beforeunload with editable focus and deduplicates repeated presses");
+    bool esc_unload = true;
+    esc_bu.BeforeUnloadFired(esc_bu_page, false, &esc_unload);
+    Check(!esc_unload && esc_bu.IsOpen() && !esc_bu.beforeunload_pending_ &&
+          esc_bu.contents_.get() == esc_bu_page && !esc_bu.closing_,
+          "Esc beforeunload Stay preserves the original page and clears pending state");
+    esc_bu_page->editable_focused = false;
+    esc_bu.OnEscape();
+    esc_bu.OnEscape();
+    Check(esc_bu_page->dispatches == 2 && esc_bu.IsOpen() && esc_bu.beforeunload_pending_ &&
+          !esc_bu.closing_,
+          "Esc respects beforeunload without editable focus too and deduplicates repeated presses");
+    esc_unload = true;
+    esc_bu.BeforeUnloadFired(esc_bu_page, true, &esc_unload);
+    Check(!esc_unload && !esc_bu.IsOpen() && !esc_bu.beforeunload_pending_ &&
+          esc_bu.closing_ && esc_bu.closing_->contents.get() == esc_bu_page &&
+          esc_bu_root.gestures_cancelled == 1,
+          "Esc beforeunload Leave closes Peek cleanly with its moving close");
+
     ZanPeekWidget p; ZanPeekRootView root;
     content::WebContents* page = Open(p, root, "A", /*moves=*/true);
     p.OnLanded(p.landing_generation_);
     views::Widget* widget = p.widget_.get();
-    root.extra = pm::ConfirmPill(1, 44, 800).extra();
     root.SyncRail();
     const int before = root.card_->x();
-    Check(before == 83, "800 DIP Confirm preserves centering");
+    Check(before == 80, "800 DIP preserves centering");
     Check(p.Close(), "closes");
-    Check(root.card_->x() == before, "800 DIP Confirm close keeps the last painted x");
+    Check(root.card_->x() == before, "800 DIP close keeps the last painted x");
     Check(!p.widget_ && !p.contents_ && !p.root_view_ && p.closing_ && root.closing_for == p.closing_generation_ &&
           p.closing_deadline_.started, "closed at once, its card moving back, its deadline set");
     Check(root.view.shown == page && page->muted && page->ignoring() == 1 && !root.takes_events &&
-          root.confirmations_cleared == 1 && widget->IsVisible(), "the page shown, muted, locked; the root inert");
+          root.gestures_cancelled == 1 && widget->IsVisible(), "the page shown, muted, locked; the root inert");
     p.FinishClosing(p.closing_generation_ - 1);
     Check(p.closing_ != nullptr, "a stale end does nothing");
     g_log.clear();
@@ -1009,10 +1043,9 @@ def main() -> int:
         "dismissal must not activate a tab or add it to recently closed"
     root = SRC[SRC.index("class ZanPeekRootView :"):]
     life = (
-        LIFE.replace("@CURRENT_LAYOUT@", take("  pm::RailLayout CurrentLayout(", "\n  }"))
+        LIFE.replace("@CURRENT_LAYOUT@", take("  pm::RailLayout CurrentLayout() const {", "\n  }"))
         .replace("@FINAL_CARD@", extract_braced(root, "pm::Rect Final() const"))
         .replace("@AWAITING_FRAME@", extract_braced(root, "pm::Frame AwaitingFrame() const"))
-        .replace("@FREEZE_CONFIRMATION@", take("  void FreezeCloseConfirmation() {", "\n  }"))
         + take("struct ZanPeekWidget::Opening {", "\n};\n")
         + take("struct ZanPeekWidget::Closing {", "\n};\n")
         + take("void ZanPeekWidget::EndMotionsBeforeOpen(bool shown) {")
@@ -1022,6 +1055,7 @@ def main() -> int:
         + take("void ZanPeekWidget::OnLanded(uint64_t generation) {")
         + take("void ZanPeekWidget::CancelOpening() {")
         + take("std::unique_ptr<content::WebContents> ZanPeekWidget::TakeContents(")
+        + take("void ZanPeekWidget::OnEscape() {")
         + request
         + take("void ZanPeekWidget::BeforeUnloadFired(")
         + take("bool ZanPeekWidget::Close() {")

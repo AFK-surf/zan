@@ -74,7 +74,7 @@ struct ImageModel { static ImageModel FromVectorIcon(...) { return {}; } };
 }  // namespace ui
 namespace gfx {
 struct VectorIcon {};
-struct Size { int w = 28, h = 28; bool IsEmpty() const { return w <= 0 || h <= 0; } };
+struct Size { int w = 34, h = 34; bool IsEmpty() const { return w <= 0 || h <= 0; } };
 struct Insets { explicit Insets(int) {} };
 enum HorizontalAlignment { ALIGN_LEFT };
 enum ElideBehavior { NO_ELIDE };
@@ -94,9 +94,11 @@ struct InkDrop {
   static InkDropHost* Get(class View* v);
 };
 struct Background {};
-struct Border {};
-inline std::unique_ptr<Border> CreateEmptyBorder(gfx::Insets) { return nullptr; }
-inline std::unique_ptr<Background> CreateRoundedRectBackground(SkColor, float) { return nullptr; }
+struct Border { bool has_rim = false; };
+inline std::unique_ptr<Border> CreateEmptyBorder(gfx::Insets) { return std::make_unique<Border>(Border{false}); }
+inline std::unique_ptr<Border> CreateRoundedRectBorder(int, float, SkColor) { return std::make_unique<Border>(Border{true}); }
+inline std::unique_ptr<Border> CreatePaddedBorder(std::unique_ptr<Border> b, gfx::Insets) { return b; }
+inline std::unique_ptr<Background> CreateRoundedRectBackground(SkColor, float) { return std::make_unique<Background>(); }
 struct Label {
   void SetFontList(const gfx::FontList&) {}
   void SetElideBehavior(gfx::ElideBehavior) {}
@@ -187,7 +189,7 @@ class LabelButton : public View {
   void SetVisible(bool v) { if (v != visible_) { visible_ = v; VisibilityChanged(this, v); } }
   void SetEnabled(bool e) { if (e != enabled_) { enabled_ = e; OnEnabledChanged(); } }
   void SetName(std::u16string_view) {}
-  void SetBorder(std::unique_ptr<Border>) {}
+  void SetBorder(std::unique_ptr<Border> b) { border_ = std::move(b); }
   void SetHorizontalAlignment(gfx::HorizontalAlignment) {}
   Label* label() { return &label_; }
   void SetTooltipText(std::u16string) {}
@@ -200,15 +202,14 @@ class LabelButton : public View {
   PressedCallback cb_;
   ButtonState state_ = STATE_NORMAL;
   Label label_;
+  std::unique_ptr<Border> border_;
 };
 inline void InstallPillHighlightPathGenerator(View*) {}
 }  // namespace views
 namespace zan {
 namespace pm {
-constexpr int kRailButtonSize = 28, kRailIconSize = 16;
+constexpr int kRailButtonSize = 34, kRailIconSize = 16;
 }
-constexpr SkColor kConfirmColor = 0xFFDC3545;
-constexpr char16_t kConfirmLabel[] = u"Confirm";
 '''
 
 MAIN = r'''
@@ -339,23 +340,25 @@ int main() {
     b.OnMouseReleased(true);
     Check(acted == 0, "no root: nothing acts");
   }
-  {  // Reload becomes Stop while loading. Disabled navigation stays inert.
-    gfx::VectorIcon stop;
+  {  // Disabled split button stays inert and reports kRailOff.
     Rig r(false);
-    r.b->SetIcon(stop);
-    r.b->SetLook(0, 0xFF1F2328, false, 0, false);
+    r.b->SetLook(0xD61A1A1E, 0x1AFFFFFF, 0xF5FFFFFF);
     r.b->SetEnabled(false);
-    Check((r.b->flags() & kRailOff) != 0, "no history");
+    Check((r.b->flags() & kRailOff) != 0, "split disabled");
     r.Click();
     Check(!r.acted, "disabled button");
   }
-  {  // SetTransparent disables InkDrop; SetLook restores it
+  {  // SetTransparent disables InkDrop and clears stock rim; SetLook restores both
     Rig r(false);
     Check(views::InkDrop::Get(r.b.get())->mode == views::InkDropHost::InkDropMode::ON, "initial ink drop ON");
+    r.b->SetLook(0xD61A1A1E, 0x1AFFFFFF, 0xF5FFFFFF);
+    Check(r.b->border_ && r.b->border_->has_rim, "stock look installs 1pt hairline rim");
     r.b->SetTransparent();
-    Check(views::InkDrop::Get(r.b.get())->mode == views::InkDropHost::InkDropMode::OFF, "transparent disables ink drop");
-    r.b->SetLook(0xFFF5F5F7, 0xFF1F2328, false, 0, false);
-    Check(views::InkDrop::Get(r.b.get())->mode == views::InkDropHost::InkDropMode::ON, "stock look restores ink drop");
+    Check(views::InkDrop::Get(r.b.get())->mode == views::InkDropHost::InkDropMode::OFF &&
+          r.b->border_ && !r.b->border_->has_rim, "transparent disables ink drop and clears stock rim");
+    r.b->SetLook(0xE028282C, 0x24FFFFFF, 0xFFF5F5F7);
+    Check(views::InkDrop::Get(r.b.get())->mode == views::InkDropHost::InkDropMode::ON &&
+          r.b->border_ && r.b->border_->has_rim, "stock look restores ink drop and rim");
   }
   std::printf("peek_rail_button_test: PASS\n");
   return 0;

@@ -51,6 +51,8 @@ extern "C" {
 
 #define ZAN_INVAR_CAP_LITTLE_ZAN_BAR (1u << 13)
 #define ZAN_INVAR_CAP_TOP_TOOLBAR (1u << 14)
+// The peek_rail surface supports the 34pt Arc floating right action rail.
+#define ZAN_INVAR_CAP_PEEK_ARC_RAIL (1u << 15)
 
 typedef struct ZanInvarRect {
   float x;

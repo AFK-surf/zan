@@ -80,43 +80,137 @@ void TestSplitDropAndPulse() {
 }
 
 void TestLayout() {
-  const auto l = pm::LayOutRail(1280, 800, 0, true);
-  Check(l.card.x == 133 && l.card.y == 12 && l.card.w == 1014 &&
-            l.card.h == 776 && l.full, "1280x800 reference");
-  Check(l.buttons[pm::kBack].x == 10 && l.buttons[pm::kForward].x == 42 &&
-            l.buttons[pm::kReload].x == 74 && l.buttons[pm::kClose].x == 976 &&
-            l.buttons[pm::kSplit].x == 942 && l.buttons[pm::kExpand].x == 908 &&
-            l.address.x == 114 && l.address.w == 782, "header alignment");
-  Check(pm::FinalCard(400, 800).w == 360 && pm::FinalCard(300, 800).w == 276 &&
-            pm::FinalCard(2000, 800).w == 1160, "width clamps");
-  for (int w = 0; w <= 1800; ++w) {
-    for (int h : {0, 15, 40, 41, 42, 65, 66, 501, 800}) {
+  // 1280x800 reference: centered 1024x776 card, floating 34pt right rail at x=1166, y=20/64/108.
+  const auto l = pm::LayOutRail(1280, 800, true);
+  Check(l.card.x == 128 && l.card.y == 12 && l.card.w == 1024 &&
+            l.card.h == 776 && l.shown == 3 && l.show_split && l.full &&
+            l.gap == pm::kRailGap,
+        "1280x800 reference");
+  Check(l.buttons[pm::kClose].x == 1166 && l.buttons[pm::kClose].y == 20 &&
+            l.buttons[pm::kClose].w == 34 && l.buttons[pm::kClose].h == 34 &&
+            l.buttons[pm::kExpand].x == 1166 && l.buttons[pm::kExpand].y == 64 &&
+            l.buttons[pm::kSplit].x == 1166 && l.buttons[pm::kSplit].y == 108,
+        "1280x800 floating right rail positions");
+  Check(l.rail_surface.x == 1154 && l.rail_surface.y == 8 &&
+            l.rail_surface.w == 58 && l.rail_surface.h == 146 &&
+            l.inset_left == 12 && l.inset_top == 12,
+        "1280x800 popup surface is 58x146 with 12pt shadow room on all 4 sides");
+  Check(l.rail_surface.x == l.card.x + l.card.w + 2,
+        "popup left edge sits 2pt clear of card right edge");
+
+  // Strict monotonicity of FinalCard width across 0..2560 DIP (no 471->472 jump).
+  double prev_w = 0.0;
+  for (int w = 0; w <= 2560; ++w) {
+    const auto c = pm::FinalCard(w, 800);
+    Check(c.w >= prev_w, "FinalCard width strictly non-decreasing across 0..2560", w);
+    prev_w = c.w;
+  }
+  Check(pm::FinalCard(471, 800).w == 377 && pm::FinalCard(472, 800).w == 378 &&
+            pm::FinalCard(600, 800).w == 480 && pm::FinalCard(600, 800).x == 60 &&
+            pm::FinalCard(1440, 900).w == 1152 && pm::FinalCard(1440, 900).x == 144 &&
+            pm::FinalCard(2560, 800).w == 1200 && pm::FinalCard(2560, 800).x == 680,
+        "monotonic width checkpoints and 600..2560 centering");
+
+  // 360x800 narrow window (#610 minimum width): card 288pt at x=12, rail 314..348,
+  // all 4 shadow sides == 12pt, zero overlap or clip.
+  const auto n360 = pm::LayOutRail(360, 800, true);
+  Check(n360.card.x == 12 && n360.card.w == 288 && n360.shown == 3 &&
+            n360.show_split && n360.buttons[pm::kClose].x == 314 &&
+            n360.buttons[pm::kClose].x + n360.buttons[pm::kClose].w == 348 &&
+            n360.rail_surface.x == 302 && n360.rail_surface.w == 58 &&
+            n360.rail_surface.x >= n360.card.x + n360.card.w + 2 &&
+            360 - (n360.buttons[pm::kClose].x + 34) == pm::kRailRoom &&
+            n360.inset_left == pm::kRailRoom && n360.inset_top == pm::kRailRoom,
+        "360x800 preserves full 12pt shadow room on all 4 sides");
+
+  // 1280x142 low window: 3 buttons compressed to gap=8, top/bottom shadow pads == 12pt.
+  const auto low142 = pm::LayOutRail(1280, 142, true);
+  Check(low142.shown == 3 && low142.gap == 8 && low142.rail_surface.w == 58 &&
+            low142.rail_surface.y == 0 && low142.rail_surface.h == 142 &&
+            low142.buttons[pm::kClose].y == 12 &&
+            low142.buttons[pm::kSplit].y + 34 == 130 &&
+            142 - (low142.buttons[pm::kSplit].y + 34) == pm::kRailRoom,
+        "1280x142 keeps all 3 buttons with full 12pt top/bottom shadow room");
+
+  // 1280x120 low window: drops cleanly to 2 buttons with gap=10 and >=12pt shadow room on all 4 sides.
+  const auto low120 = pm::LayOutRail(1280, 120, true);
+  Check(low120.shown == 2 && !low120.show_split && low120.gap == 10 &&
+            low120.rail_surface.w == 58 && low120.rail_surface.h == 102 &&
+            low120.buttons[pm::kClose].y >= pm::kRailRoom &&
+            120 - (low120.buttons[pm::kExpand].y + 34) >= pm::kRailRoom,
+        "1280x120 degrades to 2 buttons with full 12pt shadow room on all 4 sides");
+
+  // Further vertical cutoffs: 138 (3 @ gap=6), 98 (2 @ gap=6), 97 (1), 58 (1), 57 (0).
+  Check(pm::LayOutRail(1280, 138, true).shown == 3 &&
+            pm::LayOutRail(1280, 138, true).gap == 6 &&
+            pm::LayOutRail(1280, 137, true).shown == 2 &&
+            pm::LayOutRail(1280, 98, true).shown == 2 &&
+            pm::LayOutRail(1280, 98, true).gap == 6 &&
+            pm::LayOutRail(1280, 97, true).shown == 1 &&
+            pm::LayOutRail(1280, 58, true).shown == 1 &&
+            pm::LayOutRail(1280, 57, true).shown == 0,
+        "vertical degradation thresholds preserve 12pt shadow room");
+
+  // Ultra-narrow (< 104 DIP) degrades cleanly to shown = 0 with no negative sizes.
+  const auto u103 = pm::LayOutRail(103, 800, true);
+  const auto u104 = pm::LayOutRail(104, 800, true);
+  Check(u103.shown == 0 && !u103.full && u103.rail_surface.w == 0 && u104.shown == 3,
+        "104 DIP rail cutoff");
+
+  // Exhaustive sweep across widths 0..2560, heights, and split availability.
+  for (int w = 0; w <= 2560; ++w) {
+    for (int h : {0, 15, 57, 58, 97, 98, 120, 137, 138, 142, 154, 501, 800}) {
       auto card = pm::FinalCard(w, h);
-      Check(card.w >= 0 && card.w <= w && card.h >= 0 && card.h <= h &&
-                std::abs(2 * card.x + card.w - w) <= 1 &&
-                std::abs(2 * card.y + card.h - h) <= 1, "centered");
-      for (double p : {0.0, 0.3, 1.0}) {
-        for (bool split : {true, false}) {
-          const auto pill = pm::ConfirmPill(p, 90, card.w);
-          const auto a = pm::LayOutRail(w, h, pill.extra(), split);
-          Check(a.card.x == card.x && a.card.w == card.w, "stationary card");
-          Check(!a.show_split || split, "split eligibility");
-          int right = 0;
-          for (auto i : {pm::kBack, pm::kForward, pm::kReload, pm::kExpand,
-                         pm::kSplit, pm::kClose}) {
-            const auto& b = a.buttons[i];
-            if (!b.w) continue;
-            Check(b.x >= right && b.y == 6 && b.h == 28 && b.w >= 28 &&
-                      b.x + b.w <= a.card.w - 10 && b.y + b.h <= a.card.h,
-                  "whole disjoint buttons");
-            right = b.x + b.w;
+      Check(card.w >= 0 && card.x >= 0 && card.x + card.w <= w &&
+                card.h >= 0 && card.y >= 0 && card.y + card.h <= h,
+            "card inside panel");
+      if (w >= 600) {
+        Check(std::abs(2 * card.x + card.w - w) <= 1, "centered on >= 600 DIP panels");
+      }
+      Check(std::abs(2 * card.y + card.h - h) <= 1, "vertically centered");
+      for (bool split : {true, false}) {
+        const auto a = pm::LayOutRail(w, h, split);
+        Check(a.card.x == card.x && a.card.w == card.w, "stationary card");
+        Check(!a.show_split || (split && a.shown == 3), "split eligibility");
+        Check(a.shown >= 0 && a.shown <= (split ? 3 : 2), "shown bounds");
+        if (w < 104 || h < pm::kRailButtonSize + 2 * pm::kRailRoom) {
+          Check(a.shown == 0, "no rail below cutoff");
+        }
+        if (a.shown == 0) {
+          Check(a.rail_surface.w == 0 && a.rail_surface.h == 0, "empty surface when hidden");
+          for (size_t i = 0; i < pm::kCount; ++i) {
+            Check(a.buttons[i].w == 0 && a.buttons[i].h == 0, "empty buttons when hidden");
           }
-          if (a.full) {
-            Check(a.buttons[pm::kClose].x + a.buttons[pm::kClose].w == a.card.w - 10,
-                  "confirm expands left");
-            Check(a.buttons[pm::kExpand].x == a.buttons[pm::kClose].x -
-                      (a.show_split ? 68 : 34), "expand follows split");
+          continue;
+        }
+        const int stack_h =
+            a.shown * pm::kRailButtonSize + (a.shown - 1) * a.gap;
+        Check(a.rail_surface.w == pm::kRailButtonSize + 2 * pm::kRailRoom &&
+                  a.rail_surface.h == stack_h + 2 * pm::kRailRoom &&
+                  a.inset_left == pm::kRailRoom &&
+                  a.inset_top == pm::kRailRoom &&
+                  a.rail_surface.x >= a.card.x + a.card.w + 2 &&
+                  a.rail_surface.x >= 0 && a.rail_surface.y >= 0 &&
+                  a.rail_surface.x + a.rail_surface.w <= w &&
+                  a.rail_surface.y + a.rail_surface.h <= h,
+              "unclipped popup surface with 12pt shadow room on all 4 sides");
+        int prev_bottom = 0;
+        for (size_t i = 0; i < pm::kCount; ++i) {
+          const auto& b = a.buttons[i];
+          if (static_cast<int>(i) >= a.shown) {
+            Check(b.w == 0 && b.h == 0, "unshown button empty");
+            continue;
           }
+          Check(b.x == a.rail_surface.x + a.inset_left &&
+                    b.y == a.rail_surface.y + a.inset_top +
+                               static_cast<int>(i) * (pm::kRailButtonSize + a.gap) &&
+                    b.w == pm::kRailButtonSize && b.h == pm::kRailButtonSize &&
+                    b.x >= a.card.x + a.card.w + pm::kRailCardGap &&
+                    w - (b.x + b.w) >= pm::kRailRoom &&
+                    b.y >= pm::kRailRoom && h - (b.y + b.h) >= pm::kRailRoom &&
+                    b.y >= prev_bottom,
+                "1:1 button and surface coordinates with >= 12pt 4-side shadow room");
+          prev_bottom = b.y + b.h;
         }
       }
     }
