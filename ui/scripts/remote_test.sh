@@ -34,6 +34,8 @@ host=ui/deps/invar/packages/host
 flags=(-fobjc-arc -Wall -Werror -Iengine/overlay -Iengine/overlay/chrome/browser/ui/zan)
 clang "${flags[@]}" -I"$host/remote" ui/scripts/remote_host_test.m "$host/wire/iv_wire.c" \
   -framework AppKit -framework Foundation -o "$tmp/host"
+clang "${flags[@]}" ui/scripts/remote_little_zan_test.m -framework AppKit -framework Foundation -o "$tmp/bar"
+"$tmp/bar" "$lib" bar
 clang "${flags[@]}" ui/scripts/remote_gpu_test.m -framework Foundation -framework Metal -o "$tmp/gpu"
 rc=0
 "$tmp/gpu" || rc=$?
@@ -42,4 +44,5 @@ if [[ $rc == 77 && ${GITHUB_ACTIONS:-} == true ]]; then
   exit 0
 fi
 test "$rc" == 0
+"$tmp/bar" "$lib" sidebar
 "$tmp/host" "$lib" "$tmp/gpu" "$PWD/ui/out/libzan_invar_gpu.dylib"

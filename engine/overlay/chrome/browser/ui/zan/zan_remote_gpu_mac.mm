@@ -38,7 +38,8 @@ uint32_t EnabledKinds() {
   if (!gpu::ZanUIEnabled())
     return 0;
   // Add a kind here only when its Views host has migrated.
-  constexpr uint32_t kMigrated = ZAN_REMOTE_SIDEBAR | ZAN_REMOTE_OVERLAY;
+  constexpr uint32_t kMigrated =
+      ZAN_REMOTE_SIDEBAR | ZAN_REMOTE_OVERLAY | ZAN_REMOTE_LITTLE_ZAN;
   return gpu::ZanAllSurfacesEnabled() ? kMigrated : ZAN_REMOTE_SIDEBAR;
 }
 
@@ -451,6 +452,8 @@ ZanInvarLoader* ZanInvarLoader::ForSurface(std::string_view kind) {
       loader->set_insets_ = api->insets;
       loader->put_site_icon_ = api->icon;
       loader->detach_ = api->detach;
+      if (mask & ZAN_REMOTE_LITTLE_ZAN)
+        loader->capabilities_ |= ZAN_INVAR_CAP_LITTLE_ZAN_BAR;
       loader->loaded_ = true;
     }
   }
