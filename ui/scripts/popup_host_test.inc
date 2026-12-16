@@ -177,6 +177,7 @@ struct ZanInvarLoader {
   static inline int delivered = 0;
   static inline bool focused = true;
   static inline int native = 1;
+  static ZanInvarLoader* ForSidebar() { return Get(); }
   static ZanInvarLoader* Get() { static ZanInvarLoader self; return &self; }
   bool is_loaded() const { return true; }
   auto native_view() { return [](int) -> void* { return &native; }; }

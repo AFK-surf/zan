@@ -46,6 +46,15 @@ struct FaviconPushCache {
 
 FaviconPushCache& GetFaviconPushCache() {
   static base::NoDestructor<FaviconPushCache> cache;
+#if BUILDFLAG(IS_MAC)
+  // A shell loaded after the first push has no copy of those icons.
+  static bool shared = false;
+  if (!shared && ZanInvarLoader::Get()->is_loaded() &&
+      ZanInvarLoader::ForSidebar() != ZanInvarLoader::Get()) {
+    *cache = FaviconPushCache();
+    shared = true;
+  }
+#endif
   return *cache;
 }
 
@@ -99,7 +108,9 @@ bool PushFaviconBitmapIfChanged(const std::string& scope,
     return false;
   }
   ZanInvarLoader* loader = ZanInvarLoader::Get();
-  if (!loader->is_loaded() || !loader->put_site_icon()) {
+  ZanInvarLoader* sidebar = ZanInvarLoader::ForSidebar();
+  if ((!loader->is_loaded() || !loader->put_site_icon()) &&
+      (!sidebar->is_loaded() || !sidebar->put_site_icon())) {
     return false;
   }
 
@@ -141,11 +152,15 @@ bool PushFaviconBitmapIfChanged(const std::string& scope,
                                         overwrite_existing)) {
     return false;
   }
-  loader->put_site_icon()(cache_key.data(),
+  for (auto* target : {loader, sidebar == loader ? nullptr : sidebar}) {
+    if (!target || !target->is_loaded() || !target->put_site_icon())
+      continue;
+    target->put_site_icon()(cache_key.data(),
                           static_cast<uint32_t>(cache_key.size()),
                           hash_hex.data(),
                           static_cast<uint32_t>(hash_hex.size()), png->data(),
                           static_cast<uint32_t>(png->size()));
+  }
   return true;
 }
 
@@ -199,9 +214,12 @@ void ForgetFaviconScope(const std::string& scope) {
     }
   }
   ZanInvarLoader* loader = ZanInvarLoader::Get();
-  if (loader->is_loaded() && loader->put_site_icon()) {
+  ZanInvarLoader* sidebar = ZanInvarLoader::ForSidebar();
+  for (auto* target : {loader, sidebar == loader ? nullptr : sidebar}) {
+    if (!target || !target->is_loaded() || !target->put_site_icon())
+      continue;
     const std::string clear_key = prefix + "*";
-    loader->put_site_icon()(clear_key.data(),
+    target->put_site_icon()(clear_key.data(),
                             static_cast<uint32_t>(clear_key.size()), "", 0u,
                             nullptr, 0u);
   }

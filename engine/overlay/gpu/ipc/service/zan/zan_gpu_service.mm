@@ -8,8 +8,6 @@
 #include <dlfcn.h>
 
 #include <atomic>
-#include <map>
-#include <set>
 
 #include "base/apple/bundle_locations.h"
 #include "base/memory/weak_ptr.h"
@@ -21,6 +19,7 @@
 #include "gpu/command_buffer/service/shared_image/shared_image_factory.h"
 #include "gpu/command_buffer/service/shared_image/zan/zan_metal.h"
 #include "gpu/ipc/service/zan/zan_gpu_api.h"
+#include "gpu/ipc/service/zan/zan_submissions.h"
 #include "mojo/public/cpp/bindings/remote.h"
 
 namespace gpu {
@@ -53,12 +52,15 @@ struct Slot {
   std::unique_ptr<ZanMetalWrite> write;
   id<MTLCommandBuffer> buffer;
   Client client;
-  std::shared_ptr<std::atomic_bool> scheduled;
   bool cancelled = false;
 };
 
 class Service final : public ZanGpuService,
                       public SharedContextState::ContextLostObserver {
+  auto Retire() {
+    return [this](ZanLease key) { return api_->retire(gpu_, key); };
+  }
+
  public:
   Service(SharedContextState* context, SharedImageFactory* factory)
       : context_(context), factory_(factory) {
@@ -73,15 +75,7 @@ class Service final : public ZanGpuService,
   void OnContextLost() override {
     weak_.InvalidateWeakPtrs();
     // Only drain on GPU sequence teardown, never on a browser thread.
-    for (auto& [box, slot] : slots_) {
-      if (slot.write) {
-        [slot.buffer waitUntilCompleted];
-        slot.write->End(false);
-      }
-      CHECK(api_->retire(gpu_, slot.key));
-    }
-    slots_.clear();
-    owned_.clear();
+    CHECK(slots_.Drain(Retire()));
     if (gpu_) {
       CHECK(api_->destroy(gpu_.ExtractAsDangling()));
       queue_ = nil;
@@ -89,13 +83,10 @@ class Service final : public ZanGpuService,
     }
   }
 
-  void Register(const Mailbox& box) override { owned_.insert(box); }
+  void Register(const Mailbox& box) override { slots_.Register(box); }
 
   void Forget(const Mailbox& box) override {
-    owned_.erase(box);
-    auto it = slots_.find(box);
-    if (it != slots_.end() && !it->second.write)
-      Release(box, it->second.key);
+    CHECK(slots_.Forget(box, Retire()));
   }
 
   void Submit(mojom::ZanFramePtr f) override {
@@ -110,7 +101,7 @@ class Service final : public ZanGpuService,
         client->Done(gpu_ && api_->unbind(gpu_, key), false);
         return;
       case mojom::ZanFrameAction::kRelease:
-        client->Done(Release(f->mailbox, key), false);
+        client->Done(slots_.Release(f->mailbox, key, Retire()), false);
         return;
       case mojom::ZanFrameAction::kDraw:
         if (!Draw(*f, key, client))
@@ -127,6 +118,8 @@ class Service final : public ZanGpuService,
     if (!context_->IsGraphiteDawnMetal() || !context_->dawn_context_provider())
       return false;
     auto* provider = context_->dawn_context_provider();
+    if (!provider->GetDevice())
+      return false;
     id<MTLDevice> device =
         dawn::native::metal::GetMTLDevice(provider->GetDevice().Get());
     api_ = LoadApi();
@@ -148,7 +141,7 @@ class Service final : public ZanGpuService,
 
   bool Draw(const mojom::ZanFrame& f, ZanLease key, Client& client) {
     const auto& box = f.mailbox;
-    if (!owned_.contains(box) || slots_.contains(box) || !f.packet.IsValid() ||
+    if (!slots_.Available(box) || !f.packet.IsValid() ||
         !f.packet.GetSize() || f.packet.GetSize() > ZAN_MAX_FRAME)
       return false;
     auto bytes = f.packet.Map();
@@ -160,14 +153,10 @@ class Service final : public ZanGpuService,
           return api_->encode(gpu_, key, (__bridge void*)cb, target,
                               bytes.GetMemoryAs<uint8_t>(), bytes.size());
         })) {
-      owned_.erase(box);
+      Forget(box);
       return false;
     }
-    auto scheduled = std::make_shared<std::atomic_bool>(false);
-    slots_.emplace(box, Slot{key, std::move(write), cb, std::move(client), scheduled});
-    [cb addScheduledHandler:^(id<MTLCommandBuffer>) {
-      scheduled->store(true);
-    }];
+    slots_.Add(box, Slot{key, std::move(write), cb, std::move(client)});
     __block auto done = base::BindPostTaskToCurrentDefault(
         base::BindOnce(&Service::Finish, weak_.GetWeakPtr(), box));
     [cb addCompletedHandler:^(id<MTLCommandBuffer>) {
@@ -180,40 +169,14 @@ class Service final : public ZanGpuService,
   // The deferred token orders submission only. Only Done(true) authorizes
   // sampling. Neither completion nor consumer release is a presentation.
   void Finish(Mailbox box) {
-    auto& slot = slots_.at(box);
-    bool ok = owned_.contains(box) && slot.scheduled->load() &&
-              slot.buffer.status == MTLCommandBufferStatusCompleted;
-    slot.write->End(ok);
-    slot.write.reset();
-    bool deliver = ok && !slot.cancelled && slot.client.is_connected();
-    slot.cancelled = false;
-    slot.client->Done(deliver, deliver && api_->settling(gpu_, slot.key.surface));
-    slot.client.reset();
-    if (!ok) {
-      Forget(box);
-    } else if (!deliver) {
-      Release(box, slot.key);
-    }
-  }
-
-  bool Release(const Mailbox& box, ZanLease key) {
-    auto it = slots_.find(box);
-    if (it == slots_.end() || it->second.key != key || it->second.cancelled)
-      return false;
-    if (it->second.write) {
-      it->second.cancelled = true;
-      return true;
-    }
-    if (!api_->retire(gpu_, key))
-      return false;
-    slots_.erase(it);
-    return true;
+    CHECK(slots_.Finish(box, Retire(), [this](uint32_t surface) {
+      return api_->settling(gpu_, surface);
+    }));
   }
 
   const raw_ptr<SharedContextState> context_;
   const raw_ptr<SharedImageFactory> factory_;
-  std::set<Mailbox> owned_;
-  std::map<Mailbox, Slot> slots_;
+  ZanSubmissions<Mailbox, Slot> slots_;
   uint64_t epoch_ = 0;
   raw_ptr<const ZanGpuApi> api_;
   raw_ptr<void> gpu_;

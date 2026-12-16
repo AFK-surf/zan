@@ -29,7 +29,7 @@ bool ZanMetalWrite::Begin(void* buffer, base::FunctionRef<bool(void*)> encode) {
   id<MTLCommandBuffer> cb = (__bridge id<MTLCommandBuffer>)buffer;
   {
     IOSurfaceImageBacking::AutoLock lock(inner);
-    if (inner->BeginAccess(false)) {
+    if (!inner->purgeable_ && inner->BeginAccess(false)) {
       surface_ = inner;
       inner->WaitForCommandsToBeScheduled(cb.device);
       for (auto& [event, value] : inner->exclusive_shared_events_)

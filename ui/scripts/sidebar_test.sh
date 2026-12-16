@@ -1,0 +1,45 @@
+#!/usr/bin/env bash
+set -euo pipefail
+cd "$(dirname "$0")/../.."
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+export LC_ALL=C
+lib="$PWD/ui/out/libzan_sidebar.dylib"
+nm "$lib" >"$tmp/names"
+nm ui/out/libzan_invar_shell.dylib >"$tmp/local"
+otool -L "$lib" >"$tmp/links"
+otool -l "$lib" >"$tmp/sections"
+otool -v -s __TEXT __objc_methname "$lib" >"$tmp/objc"
+strings -a "$lib" >"$tmp/strings"
+grep -q 'hitTest:' "$tmp/objc"
+grep -q 'hitTest:' "$tmp/strings"
+grep -q '_iv_host_encode' "$tmp/names"
+grep -q AppKit.framework "$tmp/links"
+grep -q __text "$tmp/sections"
+if grep -E 'MTL[A-Z]|CAMetalLayer|Metal(Kit)?\.framework|newCommandQueue|commandBuffer|newTextureWith|newBufferWithLength:options:|presentDrawable:|(render|compute|blit)CommandEncoder|_iv_gpu_' \
+    "$tmp"/{names,links,sections,objc,strings}; then
+  exit 1
+else
+  [[ $? == 1 ]] || exit 1
+fi
+# The runtime seeds its hash table on load. No graphics initializers.
+for f in local names; do
+  awk '/_OBJC_CLASS_\$_/ && NF == 3 {print $3}' "$tmp/$f" | sort -u >"$tmp/$f.classes"
+  test -s "$tmp/$f.classes"
+done
+comm -12 "$tmp/names.classes" "$tmp/local.classes" >"$tmp/conflicts"
+test ! -s "$tmp/conflicts" || { cat "$tmp/conflicts"; exit 1; }
+echo "Sidebar: no Metal imports, selectors or duplicate Objective-C classes"
+host=ui/deps/invar/packages/host
+flags=(-fobjc-arc -Wall -Werror -Iengine/overlay -Iengine/overlay/chrome/browser/ui/zan)
+clang "${flags[@]}" -I"$host/remote" ui/scripts/sidebar_host_test.m "$host/wire/iv_wire.c" \
+  -framework AppKit -framework Foundation -o "$tmp/host"
+clang "${flags[@]}" ui/scripts/sidebar_gpu_test.m -framework Foundation -framework Metal -o "$tmp/gpu"
+rc=0
+"$tmp/gpu" || rc=$?
+if [[ $rc == 77 && ${GITHUB_ACTIONS:-} == true ]]; then
+  echo 'No Metal device, skipped sidebar GPU replay'
+  exit 0
+fi
+test "$rc" == 0
+"$tmp/host" "$lib" "$tmp/gpu" "$PWD/ui/out/libzan_invar_gpu.dylib"

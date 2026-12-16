@@ -3,9 +3,10 @@ import unittest
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 GPU = ROOT / "engine/overlay/gpu"
-PATCH = (ROOT / "engine/patches/0012-mac-gpu.patch").read_text()
-SERVICE = (GPU / "ipc/service/zan/zan_gpu_service.mm").read_text()
-WRITE = (GPU / "command_buffer/service/shared_image/zan/zan_metal.mm").read_text()
+PATCH = (ROOT / "engine/patches/0012-mac-gpu.patch").read_text(encoding="utf-8")
+SERVICE = (GPU / "ipc/service/zan/zan_gpu_service.mm").read_text(encoding="utf-8")
+WRITE = (GPU / "command_buffer/service/shared_image/zan/zan_metal.mm").read_text(encoding="utf-8")
+SLOTS = (GPU / "ipc/service/zan/zan_submissions.h").read_text(encoding="utf-8")
 
 
 class MacGpuContract(unittest.TestCase):
@@ -14,6 +15,9 @@ class MacGpuContract(unittest.TestCase):
         branch = PATCH.split("Tag::kZanFrame:")[1].split("break;")[0]
         self.assertLess(branch.index("!ZanAllowed(channel_->client_type()"), branch.index("OnError();"))
         self.assertLess(branch.index("return;"), branch.index("zan_->Submit"))
+        self.assertLess(branch.index("return;"), branch.index("if (!zan_)"))
+        self.assertNotIn("OnError()", branch.split("if (!zan_)")[1])
+        self.assertNotIn("|| !zan_", branch)
         self.assertLess(SERVICE.index("GetSize() > ZAN_MAX_FRAME"), SERVICE.index("packet.Map()"))
         self.assertNotIn("GetIOSurface(", WRITE)
         self.assertIn("backing->usage() != (SHARED_IMAGE_USAGE_DISPLAY_READ |", PATCH)
@@ -24,14 +28,20 @@ class MacGpuContract(unittest.TestCase):
         self.assertLess(WRITE.rindex("encodeWaitForEvent:"), WRITE.index("!encode("))
         self.assertLess(WRITE.index("!encode("), WRITE.index("encodeSignalEvent:"))
         self.assertIn("if (completed)", WRITE)
-        self.assertLess(SERVICE.index("addScheduledHandler:"), SERVICE.index("[cb commit]"))
-        self.assertLess(SERVICE.index("slot.write->End(ok)"), SERVICE.index("slot.client->Done(deliver"))
+        self.assertIn("MTLCommandBufferStatusCompleted", SLOTS)
+        self.assertNotIn("addScheduledHandler:", SERVICE)
+        self.assertIn("!inner->purgeable_", WRITE)
+        self.assertIn("if (!provider->GetDevice())", SERVICE)
+        self.assertIn("client->Done(false, false)", PATCH)
+        self.assertLess(SLOTS.index("slot.write->End(ok)"), SLOTS.index("slot.client->Done(deliver"))
         self.assertEqual(SERVICE.count("newCommandQueue"), 1)
         self.assertNotIn("MTLCreateSystemDefaultDevice", SERVICE)
 
     def test_package(self):
-        pack = (ROOT / "scripts/release/package-mac.mjs").read_text()
-        release = (ROOT / ".github/workflows/release.yml").read_text()
+        pack = (ROOT / "scripts/release/package-mac.mjs").read_text(encoding="utf-8")
+        release = (ROOT / ".github/workflows/release.yml").read_text(encoding="utf-8")
+        self.assertIn('assertNativeInvarLib(gpuLibPath, "darwin")', pack)
+        self.assertIn('assertNativeInvarLib(sidebarLibPath, "darwin")', pack)
         self.assertIn("Contents/Frameworks/libzan_invar_gpu.dylib", SERVICE)
         self.assertNotIn("zan-invar-lib", SERVICE)
         self.assertIn('"Contents", "Frameworks", "libzan_invar_gpu.dylib"', pack)

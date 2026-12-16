@@ -320,6 +320,7 @@ jobs:
             node scripts/release/package-mac.mjs \
               --version "${ZAN_VERSION}" \
               --out-dir dist/darwin-arm64 \
+              --sidebar-lib ui/out/libzan_sidebar.dylib \
               --invar-gpu-lib ui/out/libzan_invar_gpu.dylib \
               --invar-lib ui/out/libzan_invar_shell.dylib \
               --skip-build \
@@ -331,6 +332,7 @@ jobs:
             node scripts/release/package-mac.mjs \
               --version "${ZAN_VERSION}" \
               --out-dir dist/darwin-arm64 \
+              --sidebar-lib ui/out/libzan_sidebar.dylib \
               --invar-gpu-lib ui/out/libzan_invar_gpu.dylib \
               --invar-lib ui/out/libzan_invar_shell.dylib \
               --skip-build

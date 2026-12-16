@@ -94,6 +94,7 @@ struct FakeTimer {
 
 struct ZanInvarLoader {
   std::vector<std::string> snapshots;
+  static ZanInvarLoader* ForSidebar() { return Get(); }
   static ZanInvarLoader* Get() { static ZanInvarLoader loader; return &loader; }
   bool is_loaded() { return true; }
   auto push_snapshot() {

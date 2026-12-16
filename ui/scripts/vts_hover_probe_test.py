@@ -832,6 +832,7 @@ struct MockLoader {
   auto attach() { return &Attach; }
 };
 static MockLoader* g;
+struct ZanInvarLoader { static MockLoader* Get() { return g; } };
 int32_t MockLoader::AttachComposited(const char*, uint32_t, const ZanInvarHostVtable*, void*, zan_invar_composed_fn fn) {
   assert(fn);
   g->calls.push_back("composited");
@@ -3609,6 +3610,7 @@ struct ZanInvarLoader {
   std::function<void(int32_t)> on_present_now;
   std::function<void(int32_t, int32_t, int32_t, int32_t, int32_t)> on_set_bounds;
 
+  static ZanInvarLoader* ForSidebar() { return Get(); }
   static ZanInvarLoader* Get() { static ZanInvarLoader l; return &l; }
   bool is_loaded() const { return loaded; }
   bool EnsureLoaded() const { return loaded; }

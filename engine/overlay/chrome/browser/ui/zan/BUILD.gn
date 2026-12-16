@@ -390,6 +390,9 @@ source_set("zan") {
     sources += [
       "zan_invar_view_mac.mm",
       "zan_little_zan_mac.mm",
+      "zan_sidebar_api.h",
+      "zan_sidebar_gpu_mac.h",
+      "zan_sidebar_gpu_mac.mm",
       "zan_mac_sidebar_policy.h",
       "zan_shell_view_mac.mm",
       "zan_window_group_mac.mm",
@@ -397,6 +400,10 @@ source_set("zan") {
     deps += [
       "//components/remote_cocoa/app_shim",
       "//components/remote_cocoa/common:mojo",
+      "//gpu/command_buffer/client",
+      "//gpu/command_buffer/common",
+      "//gpu/ipc/client",
+      "//gpu/ipc/common",
     ]
     frameworks = [
       "Cocoa.framework",
