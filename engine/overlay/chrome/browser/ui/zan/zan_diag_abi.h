@@ -30,4 +30,13 @@ typedef void (*zan_diag_event_fn)(const ZanDiagEvent* event);
 typedef void (*zan_diag_heartbeat_fn)(const ZanDiagEvent*, int64_t previous_ack_gap_us, int64_t previous_ack_utc_ms);
 // A single numeric scene hint, safe to query from any thread.
 typedef uint32_t (*zan_diag_action_fn)(void);
+
+typedef struct {
+  zan_diag_setup_fn setup;
+  zan_diag_event_fn event;
+  void (*mark)(uint32_t);
+  zan_diag_action_fn action;
+  zan_diag_heartbeat_fn heartbeat;
+  zan_diag_event_fn child;
+} ZanDiagApi;
 #endif

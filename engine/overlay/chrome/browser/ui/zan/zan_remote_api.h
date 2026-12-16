@@ -1,6 +1,9 @@
 #ifndef CHROME_BROWSER_UI_ZAN_ZAN_REMOTE_API_H_
 #define CHROME_BROWSER_UI_ZAN_ZAN_REMOTE_API_H_
 
+#include <math.h>
+
+#include "zan_diag_abi.h"
 #include "zan_invar_abi.h"
 
 enum {
@@ -40,12 +43,17 @@ typedef struct {
   uint8_t shade;
 } ZanRemoteRegion;
 
+// Match iv_layout_extent for both full and cropped textures. Rounding the
+// float product of size and scale can lose the last pixel (700 DIP at 1.08f).
+static inline int ZanRemotePixelExtent(double origin, double size, double scale) {
+  return (int)(ceil((origin + size) * scale) - floor(origin * scale));
+}
+
 // The NSData view is valid only until the callback returns.
 typedef int (*ZanRemotePacket)(void*, ZanRemoteLease, void* data, uint32_t flags);
 
-// start() returns this level when the receipt functions are available.
-// Keep the v1 prefix intact for shipped shells.
-enum { ZAN_REMOTE_WITH_RECEIPTS = 2 };
+// start() reports which appended fields are present. Keep the v1 prefix intact.
+enum { ZAN_REMOTE_WITH_RECEIPTS = 2, ZAN_REMOTE_WITH_DIAGNOSTICS = 3 };
 
 typedef struct {
   int (*start)(void*, void (*wake)(void*), ZanRemotePacket, uint64_t, uint32_t kinds);
@@ -67,6 +75,7 @@ typedef struct {
   uint64_t (*request)(int);
   void (*cancel)(int, uint64_t);
   uint64_t (*presented)(ZanRemoteLease);
+  ZanDiagApi diagnostics;  // Only at level >= ZAN_REMOTE_WITH_DIAGNOSTICS.
 } ZanRemoteApi;
 
 #endif

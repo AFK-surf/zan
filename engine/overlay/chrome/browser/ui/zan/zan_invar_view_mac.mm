@@ -10,6 +10,7 @@
 #include "content/public/browser/native_event_processor_mac.h"
 #include "content/public/browser/native_event_processor_observer_mac.h"
 
+#include "chrome/browser/ui/zan/zan_invar_clip_mac.h"
 #include "chrome/browser/ui/zan/zan_invar_mount.h"
 #include "chrome/browser/ui/zan/zan_invar_sidebar.h"
 #include "ui/gfx/native_ui_types.h"
@@ -229,11 +230,7 @@ void SyncInvarNativeViewBoundsPlatform(views::NativeViewHost* /*host*/,
                     ? std::max(0, std::max(flyout_top_radius_dip,
                                            flyout_bottom_radius_dip))
                     : 0;
-  ns_view.wantsLayer = YES;
-  if (ns_view.layer) {
-    ns_view.layer.cornerRadius = static_cast<CGFloat>(r);
-    ns_view.layer.masksToBounds = (r > 0);
-  }
+  ZanApplyNativeClip(ns_view, r);
 }
 
 namespace {

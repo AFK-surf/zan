@@ -31,6 +31,7 @@ class ZanInvarLoader {
   ZanInvarLoader& operator=(const ZanInvarLoader&) = delete;
 
   bool EnsureLoaded();
+  void BindDiagnostics(const ZanDiagApi& api);
   bool is_loaded() const { return loaded_; }
 
   zan_invar_attach_fn attach() const { return attach_; }
