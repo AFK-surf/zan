@@ -26,6 +26,12 @@
 #include <fcntl.h>
 #include <sys/file.h>
 #include <unistd.h>
+#if BUILDFLAG(IS_MAC)
+#include <CoreFoundation/CoreFoundation.h>
+#include <climits>
+#include <cstdlib>
+#include <dlfcn.h>
+#endif
 #endif
 #include "chrome/common/chrome_paths.h"
 #include "components/version_info/version_info.h"
@@ -44,6 +50,100 @@ bool IsMacPlatform() {
   return true;
 #else
   return false;
+#endif
+}
+
+std::string ResolveMacOriginalAppBundle(const base::FilePath& exe_dir) {
+#if BUILDFLAG(IS_MAC)
+  const std::string exe_dir_str = exe_dir.AsUTF8Unsafe();
+  const std::string_view contents_dir = PathParent(exe_dir_str);
+  const std::string_view app_bundle = PathParent(contents_dir);
+  if (app_bundle.empty() || PathBasename(contents_dir) != "Contents" ||
+      app_bundle.find("/AppTranslocation/") == std::string_view::npos) {
+    return std::string();
+  }
+
+  using CFURLCreateFromFSFn = CFURLRef (*)(
+      CFAllocatorRef, const UInt8*, CFIndex, Boolean);
+  using CFURLGetFSFn = Boolean (*)(CFURLRef, Boolean, UInt8*, CFIndex);
+  using CFReleaseFn = void (*)(CFTypeRef);
+  using SecIsTranslocatedFn = Boolean (*)(CFURLRef, bool*, CFErrorRef*);
+  using SecCreateOriginalFn = CFURLRef (*)(CFURLRef, CFErrorRef*);
+
+  void* cf_handle = ::dlopen(
+      "/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation",
+      RTLD_LAZY | RTLD_LOCAL);
+  if (!cf_handle) {
+    return std::string();
+  }
+  void* sec_handle = ::dlopen(
+      "/System/Library/Frameworks/Security.framework/Security",
+      RTLD_LAZY | RTLD_LOCAL);
+  if (!sec_handle) {
+    ::dlclose(cf_handle);
+    return std::string();
+  }
+
+  auto cf_create = reinterpret_cast<CFURLCreateFromFSFn>(
+      ::dlsym(cf_handle, "CFURLCreateFromFileSystemRepresentation"));
+  auto cf_get_fs = reinterpret_cast<CFURLGetFSFn>(
+      ::dlsym(cf_handle, "CFURLGetFileSystemRepresentation"));
+  auto cf_release = reinterpret_cast<CFReleaseFn>(
+      ::dlsym(cf_handle, "CFRelease"));
+  auto sec_is_trans = reinterpret_cast<SecIsTranslocatedFn>(
+      ::dlsym(sec_handle, "SecTranslocateIsTranslocatedURL"));
+  auto sec_create_orig = reinterpret_cast<SecCreateOriginalFn>(
+      ::dlsym(sec_handle, "SecTranslocateCreateOriginalPathForURL"));
+
+  std::string raw_orig;
+  if (cf_create && cf_get_fs && cf_release && sec_is_trans && sec_create_orig) {
+    CFURLRef trans_url = cf_create(
+        nullptr, reinterpret_cast<const UInt8*>(app_bundle.data()),
+        static_cast<CFIndex>(app_bundle.size()), true);
+    if (trans_url) {
+      bool is_translocated = false;
+      if (sec_is_trans(trans_url, &is_translocated, nullptr) &&
+          is_translocated) {
+        CFURLRef orig_url = sec_create_orig(trans_url, nullptr);
+        if (orig_url) {
+          char buf[PATH_MAX];
+          if (cf_get_fs(orig_url, true, reinterpret_cast<UInt8*>(buf),
+                        static_cast<CFIndex>(sizeof(buf))) &&
+              buf[0] == '/') {
+            raw_orig.assign(buf);
+          }
+          cf_release(orig_url);
+        }
+      }
+      cf_release(trans_url);
+    }
+  }
+  ::dlclose(sec_handle);
+  ::dlclose(cf_handle);
+  if (raw_orig.empty()) {
+    return std::string();
+  }
+
+  char canonical[PATH_MAX];
+  if (!::realpath(raw_orig.c_str(), canonical)) {
+    return std::string();
+  }
+  const std::string resolved(TrimTrailingSeparators(canonical));
+  if (!IsUsableMacOriginalBundle(resolved)) {
+    return std::string();
+  }
+  const base::FilePath orig_fp = base::FilePath::FromUTF8Unsafe(resolved);
+  if (!base::DirectoryExists(orig_fp)) {
+    return std::string();
+  }
+  const std::string parent(PathParent(resolved));
+  if (parent.empty() || ::access(parent.c_str(), W_OK | X_OK) != 0) {
+    return std::string();
+  }
+  return resolved;
+#else
+  (void)exe_dir;
+  return std::string();
 #endif
 }
 
@@ -173,7 +273,8 @@ UpdateStatusInfo ReadUpdateStatus(const base::FilePath& user_data_dir,
                                   bool updater_known_running) {
   UpdateStatusInfo info;
   const ResolvedUpdaterPaths paths = ResolveUpdaterPaths(
-      exe_dir.AsUTF8Unsafe(), IsMacPlatform(), ConfirmedWindowsMachineRoot());
+      exe_dir.AsUTF8Unsafe(), IsMacPlatform(), ConfirmedWindowsMachineRoot(),
+      ResolveMacOriginalAppBundle(exe_dir));
 
   std::string bundle_version;
   const base::FilePath version_path =
@@ -305,7 +406,8 @@ UpdateStatusInfo RunCheckForUpdatesBlocking(const base::FilePath& user_data_dir,
                                             const base::FilePath& exe_dir) {
   UpdateStatusInfo fallback = ReadUpdateStatusBlocking(user_data_dir, exe_dir);
   const ResolvedUpdaterPaths paths = ResolveUpdaterPaths(
-      exe_dir.AsUTF8Unsafe(), IsMacPlatform(), ConfirmedWindowsMachineRoot());
+      exe_dir.AsUTF8Unsafe(), IsMacPlatform(), ConfirmedWindowsMachineRoot(),
+      ResolveMacOriginalAppBundle(exe_dir));
   const base::FilePath updater_path =
       base::FilePath::FromUTF8Unsafe(paths.updater_exe);
   if (paths.updater_exe.empty() || !base::PathExists(updater_path)) {
@@ -329,6 +431,10 @@ UpdateStatusInfo RunCheckForUpdatesBlocking(const base::FilePath& user_data_dir,
   if (!paths.install_root.empty()) {
     cmd.AppendArg("--install-root");
     cmd.AppendArgPath(base::FilePath::FromUTF8Unsafe(paths.install_root));
+  }
+  if (!paths.running_bundle_dir.empty()) {
+    cmd.AppendArg("--running-bundle-dir");
+    cmd.AppendArgPath(base::FilePath::FromUTF8Unsafe(paths.running_bundle_dir));
   }
   if (!paths.version_file.empty()) {
     cmd.AppendArg("--version-file");
@@ -376,7 +482,8 @@ UpdateStatusInfo RunCheckForUpdatesBlocking(const base::FilePath& user_data_dir,
 bool LaunchUpdaterRelaunch(const base::FilePath& user_data_dir,
                            const base::FilePath& exe_dir) {
   const ResolvedUpdaterPaths paths = ResolveUpdaterPaths(
-      exe_dir.AsUTF8Unsafe(), IsMacPlatform(), ConfirmedWindowsMachineRoot());
+      exe_dir.AsUTF8Unsafe(), IsMacPlatform(), ConfirmedWindowsMachineRoot(),
+      ResolveMacOriginalAppBundle(exe_dir));
   const base::FilePath updater_path =
       base::FilePath::FromUTF8Unsafe(paths.updater_exe);
   const base::FilePath target_path =
@@ -396,6 +503,10 @@ bool LaunchUpdaterRelaunch(const base::FilePath& user_data_dir,
   }
   cmd.AppendArg("--target");
   cmd.AppendArgPath(target_path);
+  if (!paths.running_bundle_dir.empty()) {
+    cmd.AppendArg("--running-bundle-dir");
+    cmd.AppendArgPath(base::FilePath::FromUTF8Unsafe(paths.running_bundle_dir));
+  }
 
   base::LaunchOptions opts;
 #if BUILDFLAG(IS_WIN)

@@ -27,7 +27,7 @@ const (
 )
 
 var (
-	ErrReadOnlyInstall    = errors.New("app is running from a read-only or translocated location")
+	ErrReadOnlyInstall    = errors.New("Zan is running from a disk image or read-only location. Move Zan.app to Applications and reopen to update.")
 	ErrPermissionRequired = errors.New("parent directory is not writable by current user")
 	ErrBundleBusy         = errors.New("other processes are still running inside target app bundle")
 )
@@ -68,6 +68,12 @@ func isPIDAlive(pid int) bool {
 	return err == nil || errors.Is(err, syscall.EPERM)
 }
 
+func isReadOnlyOrTranslocatedPath(clean string) bool {
+	return clean == "/Volumes" ||
+		strings.HasPrefix(clean, "/Volumes/") ||
+		strings.Contains(clean, "/AppTranslocation/")
+}
+
 // CheckInstallWritable verifies Zan.app is not running from /Volumes, AppTranslocation,
 // or an unwritable parent directory.
 func CheckInstallWritable(appPath string) error {
@@ -75,8 +81,8 @@ func CheckInstallWritable(appPath string) error {
 	if err != nil {
 		clean = filepath.Clean(appPath)
 	}
-	if strings.HasPrefix(clean, "/Volumes/") || strings.Contains(clean, "/AppTranslocation/") {
-		return fmt.Errorf("%w: %s", ErrReadOnlyInstall, clean)
+	if isReadOnlyOrTranslocatedPath(clean) {
+		return ErrReadOnlyInstall
 	}
 	parent := filepath.Dir(clean)
 	probe, err := os.CreateTemp(parent, ".zan-write-probe-*")
@@ -125,17 +131,44 @@ func VerifyStagedApp(stagedAppPath, expectedTreeSHA string, requireTeamID bool) 
 // HasProcessesInsideBundle checks whether any process other than excludedPIDs has its
 // executable inside appPath (P1-9 + P2 self-exclusion).
 func HasProcessesInsideBundle(appPath string, excludePIDs map[int]bool) (bool, []int, error) {
-	resolved, err := filepath.EvalSymlinks(appPath)
-	if err != nil {
-		resolved = filepath.Clean(appPath)
+	return HasProcessesInsideBundles([]string{appPath}, excludePIDs)
+}
+
+// HasProcessesInsideBundles checks whether any process other than excludedPIDs has its
+// executable inside any of appPaths (covering both the real install bundle and an active
+// App Translocation mount path).
+func HasProcessesInsideBundles(appPaths []string, excludePIDs map[int]bool) (bool, []int, error) {
+	seen := make(map[string]bool, len(appPaths))
+	roots := make([]string, 0, len(appPaths))
+	for _, raw := range appPaths {
+		if raw == "" {
+			continue
+		}
+		resolved, err := filepath.EvalSymlinks(raw)
+		if err != nil {
+			resolved = filepath.Clean(raw)
+		}
+		resolved = strings.TrimSuffix(resolved, "/")
+		if resolved == "" || seen[resolved] {
+			continue
+		}
+		seen[resolved] = true
+		roots = append(roots, resolved)
 	}
-	prefix := strings.TrimSuffix(resolved, "/") + "/"
+	if len(roots) == 0 {
+		return false, nil, nil
+	}
 	out, err := exec.Command("/bin/ps", "-axo", "pid=,comm=").Output()
 	if err != nil {
 		return true, nil, fmt.Errorf("ps scan failed: %w", err)
 	}
+	found := findProcessesInsideRoots(string(out), roots, excludePIDs)
+	return len(found) > 0, found, nil
+}
+
+func findProcessesInsideRoots(psOutput string, roots []string, excludePIDs map[int]bool) []int {
 	var found []int
-	for _, line := range strings.Split(string(out), "\n") {
+	for _, line := range strings.Split(psOutput, "\n") {
 		line = strings.TrimSpace(line)
 		if line == "" {
 			continue
@@ -149,11 +182,32 @@ func HasProcessesInsideBundle(appPath string, excludePIDs map[int]bool) (bool, [
 			continue
 		}
 		comm := strings.TrimSpace(line[sp+1:])
-		if strings.HasPrefix(comm, prefix) || comm == resolved {
-			found = append(found, pid)
+		for _, root := range roots {
+			if strings.HasPrefix(comm, root+"/") || comm == root {
+				found = append(found, pid)
+				break
+			}
 		}
 	}
-	return len(found) > 0, found, nil
+	return found
+}
+
+func bundlePathsForPending(pending state.PendingAppUpdate) []string {
+	seen := make(map[string]bool, 2+len(pending.ExtraRunningPaths))
+	var paths []string
+	add := func(p string) {
+		if p == "" || seen[p] {
+			return
+		}
+		seen[p] = true
+		paths = append(paths, p)
+	}
+	add(pending.InstallPath)
+	add(pending.RunningBundlePath)
+	for _, extra := range pending.ExtraRunningPaths {
+		add(extra)
+	}
+	return paths
 }
 
 // RenameSwapAtomically executes macOS renameatx_np(AT_FDCWD, a, AT_FDCWD, b, RENAME_SWAP),
@@ -230,7 +284,8 @@ func ApplyStagedMacApp(p state.Paths, pending state.PendingAppUpdate, callerPID 
 	if callerPID > 0 {
 		exclude[callerPID] = true
 	}
-	busy, pids, err := HasProcessesInsideBundle(pending.InstallPath, exclude)
+	bundlePaths := bundlePathsForPending(pending)
+	busy, pids, err := HasProcessesInsideBundles(bundlePaths, exclude)
 	if err != nil {
 		return err
 	}
@@ -277,7 +332,7 @@ func ApplyStagedMacApp(p state.Paths, pending state.PendingAppUpdate, callerPID 
 
 	// P1-5: Re-check bundle-wide processes RIGHT before atomic RENAME_SWAP after codesign verify
 	// (prevents swapping out a bundle if another process started before apply.lock existed).
-	if busy2, pids2, err := HasProcessesInsideBundle(pending.InstallPath, exclude); err != nil || busy2 {
+	if busy2, pids2, err := HasProcessesInsideBundles(bundlePaths, exclude); err != nil || busy2 {
 		if sameVol {
 			_ = os.Rename(swapCandidate, pending.StagedPath)
 		} else {
@@ -366,7 +421,7 @@ func WaitForBundleIdleAndApply(p state.Paths, pending state.PendingAppUpdate, wa
 			if relaunchPID > 0 {
 				exclude[relaunchPID] = true
 			}
-			busy, _, err := HasProcessesInsideBundle(pending.InstallPath, exclude)
+			busy, _, err := HasProcessesInsideBundles(bundlePathsForPending(pending), exclude)
 			if err == nil && !busy {
 				return nil
 			}
@@ -374,7 +429,7 @@ func WaitForBundleIdleAndApply(p state.Paths, pending state.PendingAppUpdate, wa
 			continue
 		}
 		exclude := map[int]bool{os.Getpid(): true}
-		busy, _, err := HasProcessesInsideBundle(pending.InstallPath, exclude)
+		busy, _, err := HasProcessesInsideBundles(bundlePathsForPending(pending), exclude)
 		if err == nil && !busy {
 			if _, stillClaimed := relaunchHolderPID(p); stillClaimed {
 				return nil

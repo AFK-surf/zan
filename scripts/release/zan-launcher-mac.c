@@ -1,3 +1,5 @@
+#include <CoreFoundation/CoreFoundation.h>
+#include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
@@ -71,6 +73,101 @@ static const char* find_flag_value(int argc, char** argv, const char* prefix) {
 static bool file_exists(const char* path) {
   struct stat st;
   return stat(path, &st) == 0;
+}
+
+// Resolve a macOS App Translocation mount path back to its real on-disk .app
+// bundle via Security.framework + CoreFoundation (loaded dynamically with zero
+// private headers). Only accepts an existing, writable .app outside /Volumes/
+// and /AppTranslocation/.
+static bool resolve_translocated_app_path(
+    const char* app_dir, char* out_dir, size_t out_sz) {
+  if (!app_dir || !out_dir || out_sz == 0) return false;
+  if (strstr(app_dir, "/AppTranslocation/") == NULL) return false;
+
+  typedef CFURLRef (*cf_url_create_from_fs_fn)(
+      CFAllocatorRef, const UInt8*, CFIndex, Boolean);
+  typedef Boolean (*cf_url_get_fs_fn)(CFURLRef, Boolean, UInt8*, CFIndex);
+  typedef void (*cf_release_fn)(CFTypeRef);
+  typedef Boolean (*sec_is_translocated_fn)(CFURLRef, bool*, CFErrorRef*);
+  typedef CFURLRef (*sec_create_original_fn)(CFURLRef, CFErrorRef*);
+
+  void* cf_handle = dlopen(
+      "/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation",
+      RTLD_LAZY | RTLD_LOCAL);
+  if (!cf_handle) return false;
+
+  void* sec_handle = dlopen(
+      "/System/Library/Frameworks/Security.framework/Security",
+      RTLD_LAZY | RTLD_LOCAL);
+  if (!sec_handle) {
+    dlclose(cf_handle);
+    return false;
+  }
+
+  cf_url_create_from_fs_fn cf_create = (cf_url_create_from_fs_fn)dlsym(
+      cf_handle, "CFURLCreateFromFileSystemRepresentation");
+  cf_url_get_fs_fn cf_get_fs = (cf_url_get_fs_fn)dlsym(
+      cf_handle, "CFURLGetFileSystemRepresentation");
+  cf_release_fn cf_release = (cf_release_fn)dlsym(cf_handle, "CFRelease");
+  sec_is_translocated_fn sec_is_trans = (sec_is_translocated_fn)dlsym(
+      sec_handle, "SecTranslocateIsTranslocatedURL");
+  sec_create_original_fn sec_create_orig = (sec_create_original_fn)dlsym(
+      sec_handle, "SecTranslocateCreateOriginalPathForURL");
+
+  bool resolved_ok = false;
+  char raw_orig[PATH_MAX];
+  raw_orig[0] = '\0';
+
+  if (cf_create && cf_get_fs && cf_release && sec_is_trans && sec_create_orig) {
+    CFURLRef trans_url = cf_create(
+        NULL, (const UInt8*)app_dir, (CFIndex)strlen(app_dir), true);
+    if (trans_url) {
+      bool is_translocated = false;
+      if (sec_is_trans(trans_url, &is_translocated, NULL) && is_translocated) {
+        CFURLRef orig_url = sec_create_orig(trans_url, NULL);
+        if (orig_url) {
+          if (cf_get_fs(orig_url, true, (UInt8*)raw_orig,
+                        (CFIndex)sizeof(raw_orig)) &&
+              raw_orig[0] == '/') {
+            resolved_ok = true;
+          }
+          cf_release(orig_url);
+        }
+      }
+      cf_release(trans_url);
+    }
+  }
+
+  dlclose(sec_handle);
+  dlclose(cf_handle);
+  if (!resolved_ok) return false;
+
+  char canonical[PATH_MAX];
+  if (!realpath(raw_orig, canonical)) return false;
+
+  size_t clen = strlen(canonical);
+  while (clen > 1 && canonical[clen - 1] == '/') {
+    canonical[--clen] = '\0';
+  }
+  if (clen <= 5 || strcmp(canonical + clen - 4, ".app") != 0) return false;
+  if (strcmp(canonical, "/Volumes") == 0 ||
+      strncmp(canonical, "/Volumes/", 9) == 0) {
+    return false;
+  }
+  if (strstr(canonical, "/AppTranslocation/") != NULL) return false;
+
+  struct stat st;
+  if (stat(canonical, &st) != 0 || !S_ISDIR(st.st_mode)) return false;
+
+  char parent[PATH_MAX];
+  if (!parent_dir(canonical, parent, sizeof(parent)) ||
+      access(parent, W_OK | X_OK) != 0) {
+    return false;
+  }
+
+  if (clen >= out_sz) return false;
+  memcpy(out_dir, canonical, clen + 1);
+  return true;
 }
 
 static void spawn_detached(const char* bin, char* const argv[]) {
@@ -236,6 +333,12 @@ int main(int argc, char** argv) {
     return 1;
   }
 
+  char install_root[PATH_MAX];
+  if (!resolve_translocated_app_path(app_dir, install_root,
+                                     sizeof(install_root))) {
+    snprintf(install_root, sizeof(install_root), "%s", app_dir);
+  }
+
   char chromium_bin[PATH_MAX];
   snprintf(chromium_bin, sizeof(chromium_bin), "%s/Chromium", macos_dir);
 
@@ -268,18 +371,25 @@ int main(int argc, char** argv) {
   bool can_reexec = (!already_applied || strcmp(already_applied, "1") != 0);
 
   // 0. P1-5: If an exit-time swap is currently running, wait for apply.lock and re-exec new launcher.
-  if (can_reexec && wait_for_inflight_swap(user_data_dir, app_dir)) {
-    setenv("ZAN_UPDATE_APPLIED", "1", 1);
+  if (can_reexec && wait_for_inflight_swap(user_data_dir, install_root)) {
     char new_launcher[PATH_MAX];
-    snprintf(new_launcher, sizeof(new_launcher), "%s/Contents/MacOS/ZanLauncher", app_dir);
-    execv(new_launcher, argv);
+    int n = snprintf(new_launcher, sizeof(new_launcher),
+                     "%s/Contents/MacOS/ZanLauncher", install_root);
+    if (n > 0 && (size_t)n < sizeof(new_launcher)) {
+      setenv("ZAN_UPDATE_APPLIED", "1", 1);
+      execv(new_launcher, argv);
+    } else {
+      fprintf(stderr, "ZanLauncher: install root path too long for re-exec\n");
+    }
   }
 
   bool has_updater = (user_data_dir[0] != '\0') && file_exists(updater_bin);
   char self_pid_str[32];
   snprintf(self_pid_str, sizeof(self_pid_str), "%d", (int)getpid());
 
-  // 1. Cold-start fallback apply: pass --caller-pid so apply excludes waiting ZanLauncher (P1-4).
+  // 1. Cold-start fallback apply: pass --caller-pid so apply excludes waiting ZanLauncher (P1-4),
+  //    plus --install-root and --running-bundle-dir to bind apply to this installation and detect
+  //    processes running under a current App Translocation mount.
   if (has_updater && can_reexec) {
     char pending_file[PATH_MAX];
     snprintf(pending_file, sizeof(pending_file), "%s/updates/pending.json", user_data_dir);
@@ -291,13 +401,22 @@ int main(int argc, char** argv) {
           user_data_dir,
           (char*)"--caller-pid",
           self_pid_str,
+          (char*)"--install-root",
+          install_root,
+          (char*)"--running-bundle-dir",
+          app_dir,
           NULL,
       };
       if (run_sync_status(updater_bin, apply_argv) == 0) {
-        setenv("ZAN_UPDATE_APPLIED", "1", 1);
         char new_launcher[PATH_MAX];
-        snprintf(new_launcher, sizeof(new_launcher), "%s/Contents/MacOS/ZanLauncher", app_dir);
-        execv(new_launcher, argv);
+        int n = snprintf(new_launcher, sizeof(new_launcher),
+                         "%s/Contents/MacOS/ZanLauncher", install_root);
+        if (n > 0 && (size_t)n < sizeof(new_launcher)) {
+          setenv("ZAN_UPDATE_APPLIED", "1", 1);
+          execv(new_launcher, argv);
+        } else {
+          fprintf(stderr, "ZanLauncher: install root path too long for re-exec\n");
+        }
       }
     }
   }
@@ -344,8 +463,10 @@ int main(int argc, char** argv) {
         (char*)"--user-data-dir",
         user_data_dir,
         (char*)"--bundle-dir",
-        app_dir,
+        install_root,
         (char*)"--install-root",
+        install_root,
+        (char*)"--running-bundle-dir",
         app_dir,
         (char*)"--version-file",
         version_file,

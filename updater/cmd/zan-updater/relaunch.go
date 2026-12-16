@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
+	"strings"
 	"time"
 
 	"github.com/AFK-surf/zan/updater/internal/platform"
@@ -23,10 +25,11 @@ type relaunchDeps struct {
 }
 
 type relaunchOptions struct {
-	UserDataDir string
-	WaitPID     int
-	Target      string
-	Timeout     time.Duration
+	UserDataDir      string
+	WaitPID          int
+	Target           string
+	RunningBundleDir string
+	Timeout          time.Duration
 }
 
 type relaunchDoneRecord struct {
@@ -41,14 +44,16 @@ func runRelaunch(args []string) error {
 	userData := fs.String("user-data-dir", defaultUserDataDir(), "Zan User Data directory")
 	waitPID := fs.Int("wait-pid", 0, "Browser PID to wait for before applying pending update and relaunching")
 	target := fs.String("target", "", "Absolute path to Zan.app (macOS) or ZanLauncher.exe (Windows)")
+	runningBundleDir := fs.String("running-bundle-dir", "", "Currently running app bundle directory (macOS App Translocation)")
 	timeout := fs.Duration("timeout", 30*time.Second, "Maximum time to wait for browser exit")
 	_ = fs.Parse(args)
 
 	return executeRelaunch(relaunchOptions{
-		UserDataDir: *userData,
-		WaitPID:     *waitPID,
-		Target:      *target,
-		Timeout:     *timeout,
+		UserDataDir:      *userData,
+		WaitPID:          *waitPID,
+		Target:           *target,
+		RunningBundleDir: *runningBundleDir,
+		Timeout:          *timeout,
 	}, relaunchDeps{
 		probe:        platform.OSProbe{},
 		applyPending: applyPendingNow,
@@ -133,6 +138,7 @@ func executeRelaunch(opts relaunchOptions, deps relaunchDeps) error {
 		}
 	}
 
+	launchTarget := opts.Target
 	if opts.UserDataDir != "" && deps.applyPending != nil {
 		paths := state.NewPaths(opts.UserDataDir)
 		applyDeadline := deps.now().Add(deps.applyTimeout)
@@ -142,8 +148,21 @@ func executeRelaunch(opts relaunchOptions, deps relaunchDeps) error {
 				// No pending update (or already applied by an exiting watcher).
 				break
 			}
+			nextTarget := launchTarget
+			if runtime.GOOS == "darwin" {
+				allowApply, resolvedTarget := resolveDarwinPendingRelaunch(launchTarget, pending)
+				if !allowApply {
+					// Pending update belongs to a different installation sharing this User Data dir.
+					break
+				}
+				nextTarget = resolvedTarget
+				if opts.RunningBundleDir != "" && !state.SamePath(opts.RunningBundleDir, pending.InstallPath) {
+					pending.ExtraRunningPaths = append(pending.ExtraRunningPaths, opts.RunningBundleDir)
+				}
+			}
 			applyErr := deps.applyPending(paths, pending, 0)
 			if applyErr == nil {
+				launchTarget = nextTarget
 				break
 			}
 			if deps.now().Before(applyDeadline) && isRetryableApplyBusy(applyErr) {
@@ -159,7 +178,7 @@ func executeRelaunch(opts relaunchOptions, deps relaunchDeps) error {
 	if deps.launchTarget == nil {
 		return errors.New("relaunch launcher not configured")
 	}
-	if err := deps.launchTarget(opts.Target, opts.UserDataDir); err != nil {
+	if err := deps.launchTarget(launchTarget, opts.UserDataDir); err != nil {
 		return err
 	}
 	if donePath != "" && opts.WaitPID > 0 {
@@ -169,6 +188,30 @@ func executeRelaunch(opts relaunchOptions, deps relaunchDeps) error {
 		})
 	}
 	return nil
+}
+
+func resolveDarwinPendingRelaunch(target string, pending state.PendingAppUpdate) (bool, string) {
+	if strings.Contains(target, "/AppTranslocation/") {
+		if pending.RunningBundlePath == "" || !state.SamePath(pending.RunningBundlePath, target) {
+			return false, target
+		}
+		if pending.InstallPath == "" ||
+			!filepath.IsAbs(pending.InstallPath) ||
+			strings.Contains(pending.InstallPath, "/AppTranslocation/") ||
+			pending.InstallPath == "/Volumes" ||
+			strings.HasPrefix(pending.InstallPath, "/Volumes/") {
+			return false, target
+		}
+		st, err := os.Stat(pending.InstallPath)
+		if err != nil || !st.IsDir() {
+			return false, target
+		}
+		return true, pending.InstallPath
+	}
+	if pending.InstallPath != "" && !state.SamePath(pending.InstallPath, target) {
+		return false, target
+	}
+	return true, target
 }
 
 func isRetryableApplyBusy(err error) bool {

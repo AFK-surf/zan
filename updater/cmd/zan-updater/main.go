@@ -77,6 +77,7 @@ func runCheck(args []string) error {
 	userData := fs.String("user-data-dir", defaultUserDataDir(), "Zan User Data directory")
 	bundleDir := fs.String("bundle-dir", "", "Active app bundle directory")
 	installRoot := fs.String("install-root", "", "Install root directory (Zan.app on macOS, INSTDIR on Windows)")
+	runningBundleDir := fs.String("running-bundle-dir", "", "Currently running app bundle directory (may differ under macOS App Translocation)")
 	versionFile := fs.String("version-file", "", "Path to zan-version.json")
 	baseURL := fs.String("base-url", "", "Optional override base URL")
 	minInterval := fs.Duration("min-interval", 4*time.Hour, "Minimum interval between background checks")
@@ -128,11 +129,17 @@ func runCheck(args []string) error {
 	cleanupOldInstallArtifacts(paths, instRoot)
 	bv = committedBundleVersion(bv, instRoot, machine)
 
+	runBundleDir := *runningBundleDir
+	if runBundleDir == "" {
+		runBundleDir = bDir
+	}
+
 	cfg := client.Config{
 		Paths:                paths,
 		Bundle:               bv,
 		BundleDir:            bDir,
 		InstallRoot:          instRoot,
+		RunningBundleDir:     runBundleDir,
 		CheckInstallWritable: makeWritableChecker(instRoot),
 		VerifyStagedApp:      makeStagedVerifier(),
 		ActivateWindowsApp:   makeWindowsActivator(paths, instRoot),
@@ -228,6 +235,8 @@ func runApply(args []string) (int, error) {
 	fs := flag.NewFlagSet("apply", flag.ExitOnError)
 	userData := fs.String("user-data-dir", defaultUserDataDir(), "Zan User Data directory")
 	callerPID := fs.Int("caller-pid", 0, "Waiting ZanLauncher PID to exclude from bundle-busy check")
+	installRoot := fs.String("install-root", "", "Expected install root to match pending.json (prevents cross-install swap)")
+	runningBundleDir := fs.String("running-bundle-dir", "", "Currently running app bundle directory to include in bundle-busy check")
 	_ = fs.Parse(args)
 
 	paths := state.NewPaths(*userData)
@@ -237,6 +246,12 @@ func runApply(args []string) (int, error) {
 			return 2, nil
 		}
 		return 1, err
+	}
+	if *installRoot != "" && !state.SamePath(pending.InstallPath, *installRoot) {
+		return 1, fmt.Errorf("pending update targets %q, refusing to apply for %q", pending.InstallPath, *installRoot)
+	}
+	if *runningBundleDir != "" && !state.SamePath(*runningBundleDir, pending.InstallPath) {
+		pending.ExtraRunningPaths = append(pending.ExtraRunningPaths, *runningBundleDir)
 	}
 	if err := applyPendingNow(paths, pending, *callerPID); err != nil {
 		var ce interface{ ExitCode() int }
