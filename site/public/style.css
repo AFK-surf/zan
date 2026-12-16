@@ -242,7 +242,7 @@ img { max-width: 100%; height: auto; }
   pointer-events: none;
 }
 
-.hero-copy { position: relative; z-index: 3; padding-bottom: 24px; }
+.hero-copy { position: relative; z-index: 4; padding-bottom: 24px; }
 
 .wordmark {
   margin: 0 0 0 -0.02em;
@@ -398,7 +398,6 @@ html:not(.os-known) .dl[data-platform="macos"]:hover { background: var(--btn-bg)
 
 .hero-art {
   position: relative;
-  z-index: 1;
   align-self: end;
   justify-self: center;
   width: min(114%, 728px);
@@ -420,19 +419,28 @@ html:not(.os-known) .dl[data-platform="macos"]:hover { background: var(--btn-bg)
 
 .cat {
   position: absolute;
+  z-index: 1;
   inset: 0 0 auto;
   aspect-ratio: 8 / 7;
 }
+/* The canvas clips the face at the SVG rim, but toes can curl over it. */
+.cat.is-live { z-index: 3; }
+/* The art is click-through. Keep vertical scrolling and pinch zoom on
+   its containing section while horizontal strokes reach the cat. */
+.has-webgl-cat :is(.hero, .night) { touch-action: pan-y pinch-zoom; }
 .cat img, .cat canvas {
   position: absolute;
   width: 100%;
   height: 100%;
   inset: 0;
 }
-.cat.is-live img, .cat:not(.is-live) canvas { visibility: hidden; }
+.cat canvas { height: auto; }
+.cat.is-live img, .cat:not(.is-live) canvas,
+.has-webgl-cat .cat:not(.is-live) { visibility: hidden; }
 
 .cat-star {
   position: absolute;
+  z-index: 1;
   width: 19%;
   top: 1%;
   right: 4%;
@@ -441,19 +449,9 @@ html:not(.os-known) .dl[data-platform="macos"]:hover { background: var(--btn-bg)
 }
 
 @media (prefers-reduced-motion: no-preference) {
-  .cat { animation: peek 1100ms var(--ease) both, breathe 4s ease-in-out infinite paused; }
-  .hero-art.is-visible .cat { animation-play-state: running; }
-  .cat-star { animation: cat-star-float 4s ease-in-out infinite paused; }
-  .hero-art.is-visible .cat-star { animation-play-state: running; }
+  .is-visible > .cat-star { animation: cat-star-float 4s ease-in-out infinite; }
 }
 
-@keyframes peek {
-  from { transform: translateY(84%); }
-  to { transform: translateY(0); }
-}
-@keyframes breathe {
-  50% { translate: 0 -0.8%; }
-}
 @keyframes cat-star-float {
   0%, 100% { transform: translateY(4%) scale(0.93); }
   50% { transform: translateY(-4%); }
