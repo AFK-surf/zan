@@ -1,0 +1,879 @@
+///| Little Zan native GPU top bar (`kind = "little_zan_bar"`) and Space picker dropdown.
+///|
+///| Matches Arc's Little Arc minimal 41pt bar: physical leading/trailing window-control insets,
+///| subtle Profile capsule on the left, optically centered domain in the middle, copy-link icon
+///| button and split `[ Open in <Space>  ⌘O | ∨ ]` capsule on the right. Clicking the chevron
+///| opens the Space selector card using the shell's `shell_menu_show` / `shell_menu_reveal`
+///| (120/90ms Arc curve, reduced-motion safe) and notifies the host (`on_menu_open`) on mount
+///| and actual layer teardown so the transparent surface expands over the WebView while open.
+
+import "headless"
+import "lg"
+import "signals"
+import "ui"
+import "view"
+
+pub let LITTLE_ZAN_BAR_H : Double = 41.0
+pub let LITTLE_ZAN_CTRL_H : Double = 28.0
+pub let LITTLE_ZAN_CTRL_R : Double = 7.0
+pub let LITTLE_ZAN_PROFILE_H : Double = 24.0
+pub let LITTLE_ZAN_EDGE_PAD : Double = 10.0
+pub let LITTLE_ZAN_MENU_MIN_W : Double = 210.0
+pub let LITTLE_ZAN_MENU_MAX_W : Double = 260.0
+pub let LITTLE_ZAN_MENU_ROW_H : Double = 30.0
+pub let LITTLE_ZAN_MENU_ROW_GAP : Double = 1.0
+pub let LITTLE_ZAN_MENU_PAD : Double = 8.0
+pub let LITTLE_ZAN_MENU_SHADOW_PAD : Double = 8.0
+pub let LITTLE_ZAN_MENU_GAP : Double = 4.0
+pub let LITTLE_ZAN_MENU_MAX_LIST_H : Double = 248.0
+let LITTLE_ZAN_MENU_BOTTOM_MARGIN : Double = 12.0
+let LITTLE_ZAN_COPY_FEEDBACK_MS : Double = 1400.0
+
+#derive(Eq)
+pub struct LittleZanSpace {
+  pub id : String
+  pub name : String
+  pub icon : String
+  pub accent_rgba : Int64
+  pub active : Bool
+}
+
+#derive(Eq)
+pub struct LittleZanState {
+  pub url : String
+  pub host : String
+  pub title : String
+  pub loading : Bool
+  pub dark : Bool
+  pub is_mac : Bool
+  pub leading_caption_inset : Double
+  pub trailing_caption_inset : Double
+  pub profile_name : String
+  pub target_space_id : String
+  pub menu_close_seq : Int
+  pub spaces : Array[LittleZanSpace]
+}
+
+pub struct LittleZanCallbacks {
+  pub on_open_in_space : (String) -> Unit
+  pub on_copy_url : () -> Unit
+  pub on_close : () -> Unit
+  pub on_menu_open : (Bool, Int, Bool) -> Unit
+}
+
+#derive(Eq)
+struct LittleZanBarLayout {
+  show_profile : Bool
+  profile_max_w : Double
+  show_domain : Bool
+  show_prefix : Bool
+  show_kbd : Bool
+  space_max_w : Double
+  tight_chrome : Bool
+  avail_w : Double
+}
+
+pub fn LittleZanState::empty() -> LittleZanState {
+  LittleZanState::{
+    url: "", host: "", title: "", loading: false, dark: false, is_mac: true,
+    leading_caption_inset: 0.0, trailing_caption_inset: 0.0,
+    profile_name: "Default", target_space_id: "", menu_close_seq: 0, spaces: [],
+  }
+}
+
+pub fn little_zan_bar_bg(dark : Bool) -> Int64 { if dark { 0x1E1F23FFL } else { 0xF2F2F5FFL } }
+pub fn little_zan_bar_divider(dark : Bool) -> Int64 { if dark { 0xFFFFFF1AL } else { 0x00000018L } }
+pub fn little_zan_pill_bg(dark : Bool) -> Int64 { if dark { 0x2C2E33FFL } else { 0xFFFFFFFFL } }
+pub fn little_zan_menu_bg(dark : Bool) -> Int64 { if dark { 0x1F1F1FFFL } else { 0xF4F4F4FFL } }
+
+fn little_zan_pill_wash(dark : Bool, pressed : Bool) -> Int64 {
+  if pressed {
+    if dark { 0xFFFFFF1EL } else { 0x00000014L }
+  } else {
+    if dark { 0xFFFFFF12L } else { 0x0000000AL }
+  }
+}
+
+///| Display domain shown centered in the Little Zan bar: host if given, else parsed from URL.
+pub fn little_zan_display_host(s : LittleZanState) -> String {
+  let h = s.host.trim()
+  if h != "" { return h }
+  let (parsed_host, rest) = shell_url_parts(s.url)
+  let raw = if parsed_host != "" { parsed_host } else { rest }
+  if raw.starts_with("www.") && raw.length() > 4 { raw.slice(4, raw.length()) } else { raw }
+}
+
+///| Resolves the primary target Space for `[ Open in <Space> ]`.
+pub fn little_zan_target_space(s : LittleZanState) -> LittleZanSpace {
+  if s.target_space_id != "" {
+    for sp in s.spaces {
+      if sp.id == s.target_space_id { return sp }
+    }
+  }
+  for sp in s.spaces {
+    if sp.active { return sp }
+  }
+  if s.spaces.length() > 0 { return s.spaces[0] }
+  LittleZanSpace::{ id: "", name: "Zan", icon: "", accent_rgba: 0x0066CCFFL, active: true }
+}
+
+pub fn little_zan_shortcut_label(s : LittleZanState) -> String { if s.is_mac { "⌘O" } else { "Ctrl+O" } }
+
+///| Required height (DIP) below the 41pt bar to display the Space dropdown card and its outer shadow.
+pub fn little_zan_menu_height(space_count : Int) -> Int {
+  let n = if space_count < 1 { 1 } else { space_count }
+  let rows_h = n.to_double() * LITTLE_ZAN_MENU_ROW_H + (n - 1).to_double() * LITTLE_ZAN_MENU_ROW_GAP
+  let list_h = if rows_h > LITTLE_ZAN_MENU_MAX_LIST_H { LITTLE_ZAN_MENU_MAX_LIST_H } else { rows_h }
+  (LITTLE_ZAN_MENU_GAP + 2.0 * LITTLE_ZAN_MENU_PAD + list_h + 2.0 * LITTLE_ZAN_MENU_SHADOW_PAD).ceil().to_int()
+}
+
+///| Scroll viewport max height for the Space dropdown list, clamped to the actual host window height.
+pub fn little_zan_menu_list_max_h(win_h : Double) -> Double {
+  let min_expanded = LITTLE_ZAN_BAR_H + LITTLE_ZAN_MENU_GAP + 2.0 * LITTLE_ZAN_MENU_PAD + LITTLE_ZAN_MENU_ROW_H
+  if win_h <= min_expanded { return LITTLE_ZAN_MENU_MAX_LIST_H }
+  let avail = win_h - LITTLE_ZAN_BAR_H - LITTLE_ZAN_MENU_GAP - 2.0 * LITTLE_ZAN_MENU_PAD - LITTLE_ZAN_MENU_BOTTOM_MARGIN
+  let clamped = if avail < LITTLE_ZAN_MENU_ROW_H { LITTLE_ZAN_MENU_ROW_H } else { avail }
+  if clamped < LITTLE_ZAN_MENU_MAX_LIST_H { clamped } else { LITTLE_ZAN_MENU_MAX_LIST_H }
+}
+
+fn little_zan_menu_card_bounds(win_w : Double, trail_inset : Double) -> (Double, Double, Double) {
+  let raw_trail = ui::dmax(0.0, trail_inset) + LITTLE_ZAN_EDGE_PAD
+  if win_w <= 64.0 {
+    return (raw_trail, LITTLE_ZAN_MENU_MIN_W, LITTLE_ZAN_MENU_MAX_W)
+  }
+  let right_pad = ui::dmin(raw_trail, ui::dmax(LITTLE_ZAN_MENU_SHADOW_PAD, win_w - 136.0))
+  let avail = win_w - right_pad - LITTLE_ZAN_MENU_SHADOW_PAD - 4.0
+  let max_w = ui::dmin(LITTLE_ZAN_MENU_MAX_W, ui::dmax(120.0, avail))
+  let min_w = ui::dmin(LITTLE_ZAN_MENU_MIN_W, max_w)
+  (right_pad, min_w, max_w)
+}
+
+fn little_zan_bar_layout(bar_w : Double, s : LittleZanState) -> LittleZanBarLayout {
+  let has_profile = s.profile_name.trim() != ""
+  let eff_w = if bar_w > 1.0 { bar_w } else { 900.0 }
+  let lead_pad = ui::dmax(0.0, s.leading_caption_inset) + LITTLE_ZAN_EDGE_PAD
+  let trail_pad = ui::dmax(0.0, s.trailing_caption_inset) + LITTLE_ZAN_EDGE_PAD
+  let avail = ui::dmax(0.0, eff_w - lead_pad - trail_pad)
+  let kbd_w = if s.is_mac { 38.0 } else { 54.0 }
+  if avail >= 440.0 {
+    return LittleZanBarLayout::{
+      show_profile: has_profile, profile_max_w: 140.0, show_domain: true,
+      show_prefix: true, show_kbd: true, space_max_w: 128.0, tight_chrome: false, avail_w: avail,
+    }
+  }
+  if avail >= 360.0 {
+    let sp_w = ui::dmax(56.0, ui::dmin(104.0, avail - 260.0 - kbd_w))
+    return LittleZanBarLayout::{
+      show_profile: has_profile, profile_max_w: 100.0, show_domain: true,
+      show_prefix: true, show_kbd: true, space_max_w: sp_w, tight_chrome: false, avail_w: avail,
+    }
+  }
+  if avail >= 340.0 {
+    let sp_w = ui::dmax(52.0, ui::dmin(80.0, avail - 266.0))
+    let prof_w = ui::dmax(68.0, ui::dmin(92.0, avail - 256.0))
+    return LittleZanBarLayout::{
+      show_profile: has_profile, profile_max_w: prof_w, show_domain: true,
+      show_prefix: true, show_kbd: false, space_max_w: sp_w, tight_chrome: false, avail_w: avail,
+    }
+  }
+  if avail >= 210.0 {
+    let sp_w = ui::dmax(48.0, ui::dmin(82.0, avail - 210.0))
+    return LittleZanBarLayout::{
+      show_profile: false, profile_max_w: 0.0, show_domain: true,
+      show_prefix: true, show_kbd: false, space_max_w: sp_w, tight_chrome: false, avail_w: avail,
+    }
+  }
+  let show_prefix = avail >= 140.0
+  let tight = avail < 168.0
+  let fixed_r = if show_prefix { if tight { 120.0 } else { 126.0 } } else { 68.0 }
+  let sp_w = ui::dmax(18.0, ui::dmin(72.0, avail - fixed_r))
+  LittleZanBarLayout::{
+    show_profile: false, profile_max_w: 0.0, show_domain: false,
+    show_prefix, show_kbd: false, space_max_w: sp_w, tight_chrome: tight, avail_w: avail,
+  }
+}
+
+fn lz_srgb_lum(c : Int64) -> Double {
+  let ch = fn(v : Int64) -> Double {
+    let x = v.to_double() / 255.0
+    if x <= 0.03928 { x / 12.92 } else { ((x + 0.055) / 1.055).pow(2.4) }
+  }
+  0.2126 * ch((c >> 24) & 0xFFL) + 0.7152 * ch((c >> 16) & 0xFFL) + 0.0722 * ch((c >> 8) & 0xFFL)
+}
+
+fn lz_contrast_ratio(a : Int64, b : Int64) -> Double {
+  let la = lz_srgb_lum(a)
+  let lb = lz_srgb_lum(b)
+  if la > lb { (la + 0.05) / (lb + 0.05) } else { (lb + 0.05) / (la + 0.05) }
+}
+
+///| Space accent text/icon ink guaranteed to meet WCAG AA (>= 4.8:1) across rest, hover, and
+///| pressed backgrounds of both the split pill and the dropdown menu in Light and Dark themes.
+pub fn little_zan_space_ink(accent_rgba : Int64, dark : Bool) -> Int64 {
+  let base = if (accent_rgba & 0xFFFFFF00L) == 0L {
+    if dark { 0x64B5FFFFL } else { 0x0066CCFFL }
+  } else {
+    (accent_rgba & 0xFFFFFF00L) | 0xFFL
+  }
+  let bg_pill = little_zan_pill_bg(dark)
+  let bg_pill_hover = lg::over(bg_pill, little_zan_pill_wash(dark, false))
+  let bg_pill_press = lg::over(bg_pill, little_zan_pill_wash(dark, true))
+  let bg_menu = little_zan_menu_bg(dark)
+  let bg_menu_hover = lg::over(bg_menu, lg::alpha(lg::surface_for(dark).ink, 0.09))
+  let min_ratio = fn(c : Int64) -> Double {
+    let mut r = lz_contrast_ratio(c, bg_pill)
+    let r2 = lz_contrast_ratio(c, bg_pill_hover)
+    if r2 < r { r = r2 }
+    let r3 = lz_contrast_ratio(c, bg_pill_press)
+    if r3 < r { r = r3 }
+    let r4 = lz_contrast_ratio(c, bg_menu)
+    if r4 < r { r = r4 }
+    let r5 = lz_contrast_ratio(c, bg_menu_hover)
+    if r5 < r { r = r5 }
+    r
+  }
+  if min_ratio(base) >= 4.8 { return base }
+  let target = if dark { 0xFFFFFFFFL } else { 0x000000FFL }
+  let mut lo = 0.0
+  let mut hi = 1.0
+  let mut best = target
+  let mut iter = 0
+  while iter < 12 {
+    let mid = (lo + hi) * 0.5
+    let cand = shell_mix(base, target, mid)
+    if min_ratio(cand) >= 4.8 { best = cand; hi = mid } else { lo = mid }
+    iter += 1
+  }
+  best
+}
+
+fn lz_focus_ring(dark : () -> Bool) -> () -> Option[(Double, Double, Int64)] {
+  fn() {
+    let t = ui::tree_theme()
+    Some((t.focus_w, t.focus_gap, lg::surface_for(dark()).accent))
+  }
+}
+
+fn lz_space_key(sp : LittleZanSpace) -> String { if sp.id != "" { sp.id } else { sp.name } }
+
+fn lz_space_badge(parent : view::View, sp_by : () -> LittleZanSpace, dark : () -> Bool) -> Unit {
+  let ink = fn() -> Int64 { little_zan_space_ink(sp_by().accent_rgba, dark()) }
+  let _ = parent.box(fn(cell : view::View) -> Unit {
+    let _ = cell.width(16.0).height(16.0).rigid().center().points(false)
+    let has_mark = fn() -> Bool {
+      let icon = sp_by().icon
+      shell_space_icon_glyph(icon) is Some(_) || (icon != "" && !icon.starts_with("icon:"))
+    }
+    cell.pick(has_mark, at_once=true, fn(slot : view::View, glyph : Bool) -> Unit {
+      if glyph {
+        shell_space_icon_mark(slot, fn() { sp_by().icon }, size=14.0, color_by=ink)
+      } else {
+        let _ = slot.box(fn(dot : view::View) -> Unit {
+          let _ = dot.width(8.0).height(8.0).radius(4.0).rigid().points(false).ground(view::Live::By(ink))
+        })
+      }
+    })
+  })
+}
+
+///| Mounts the Little Zan 41pt native GPU top bar and its Space selector dropdown over `root`.
+pub fn build_little_zan_bar(
+  root : view::View,
+  state : signals::Signal[LittleZanState],
+  cb : LittleZanCallbacks,
+  menu_open_out~ : Option[signals::Signal[Bool]] = None,
+) -> Unit {
+  // Split theme and space list into memoized derived signals so routine `loading`/`title`/`url`
+  // snapshots wake zero dropdown rows and theme flips broadcast cleanly under `fanout_limit=64`.
+  let dark_c = signals::computed(fn(_prev : Option[Bool]) -> Bool { state.get().dark })
+  dark_c.set_broadcast(true)
+  let dark = fn() -> Bool { dark_c.get() }
+  let spaces_c = signals::computed(fn(_prev : Option[Array[LittleZanSpace]]) -> Array[LittleZanSpace] {
+    state.get().spaces
+  })
+  lg::provide_dark_by(root, fn() { Some(dark()) })
+
+  let target_keyed : signals::Keyed[String] = signals::keyed()
+  let sync_target = fn(tid : String) -> Unit {
+    if tid == "" { target_keyed.set([]) } else { target_keyed.set([tid]) }
+  }
+  sync_target(little_zan_target_space(state.untracked()).id)
+  root.reacts(fn() { little_zan_target_space(state.get()).id }, sync_target, at_start=false)
+
+  let space_sigs : Map[String, signals::Signal[LittleZanSpace]] = Map::new()
+  let space_ids : signals::Signal[Array[String]] = signals::signal([])
+  let fallback_sp = LittleZanSpace::{ id: "", name: "", icon: "", accent_rgba: 0x0066CCFFL, active: false }
+  let space_sig_of = fn(key : String) -> signals::Signal[LittleZanSpace] {
+    match space_sigs.get(key) {
+      Some(sig) => sig
+      None => {
+        let sig = signals::signal(fallback_sp)
+        space_sigs[key] = sig
+        sig
+      }
+    }
+  }
+  let sync_spaces = fn(list : Array[LittleZanSpace]) -> Unit {
+    let ids : Array[String] = []
+    for sp in list {
+      let key = lz_space_key(sp)
+      ids.push(key)
+      let sig = space_sig_of(key)
+      if sig.untracked() != sp { sig.set(sp) }
+    }
+    if space_ids.untracked() != ids { space_ids.set(ids) }
+  }
+  sync_spaces(state.untracked().spaces)
+  root.reacts(fn() { spaces_c.get() }, sync_spaces, at_start=false)
+
+  let menu_open = menu_open_out.unwrap_or(signals::signal(false))
+  let copied = signals::signal(false)
+  let cancel_copy_timer : signals::Ref[() -> Unit] = ui::ref_new(fn() { () })
+  let last_close_seq : signals::Ref[Int] = ui::ref_new(state.untracked().menu_close_seq)
+  let chevron_ref : signals::Ref[Option[view::View]] = ui::ref_new(None)
+  let host_menu_open : signals::Ref[Bool] = ui::ref_new(false)
+  let last_menu_h : signals::Ref[Int] = ui::ref_new(0)
+  let pending_keep_focus : signals::Ref[Bool] = ui::ref_new(false)
+  let opened_by_keys : signals::Ref[Bool] = ui::ref_new(false)
+  let disposed : signals::Ref[Bool] = ui::ref_new(false)
+  let right_w = signals::signal(0.0)
+  let left_w = signals::signal(0.0)
+  let win_size = signals::signal((0.0, 0.0))
+
+  let layout_c = signals::computed(fn(_prev : Option[LittleZanBarLayout]) -> LittleZanBarLayout {
+    little_zan_bar_layout(win_size.get().0, state.get())
+  })
+
+  root.owns(fn() {
+    disposed.v = true
+    (cancel_copy_timer.v)(); cancel_copy_timer.v = fn() { () }
+    chevron_ref.v = None
+    space_sigs.clear()
+  }) |> ignore
+
+  let notify_host_closed = fn(keep_bar_focus : Bool) -> Unit {
+    if !host_menu_open.v { return }
+    host_menu_open.v = false
+    last_menu_h.v = 0
+    pending_keep_focus.v = false
+    (cb.on_menu_open)(false, 0, keep_bar_focus)
+  }
+
+  let open_menu = fn(by_keys : Bool) -> Unit {
+    let s = state.untracked()
+    if s.spaces.length() == 0 { return }
+    opened_by_keys.v = by_keys
+    pending_keep_focus.v = false
+    let h = little_zan_menu_height(s.spaces.length())
+    menu_open.set(true)
+    host_menu_open.v = true
+    last_menu_h.v = h
+    (cb.on_menu_open)(true, h, false)
+  }
+
+  let close_menu_immediate = fn(keep_bar_focus : Bool) -> Unit {
+    let was_open = menu_open.untracked()
+    if !was_open && !host_menu_open.v { return }
+    if was_open { menu_open.set(false) }
+    notify_host_closed(keep_bar_focus)
+  }
+
+  let close_menu_animated = fn(restore_focus : Bool) -> Unit {
+    if !menu_open.untracked() { return }
+    pending_keep_focus.v = restore_focus
+    if restore_focus {
+      match chevron_ref.v {
+        Some(btn) if btn.alive() => btn.ask_focus(visible=true) |> ignore
+        _ => ()
+      }
+    }
+    if ui::reduced_motion() {
+      menu_open.set(false)
+      notify_host_closed(restore_focus)
+    } else {
+      view::transition(fn() { menu_open.set(false) })
+    }
+  }
+
+  // Host focus-loss / external dismiss settles immediately (even if already mid-exit) without stealing focus.
+  root.reacts(fn() { state.get().menu_close_seq }, fn(seq : Int) -> Unit {
+    if seq != last_close_seq.v {
+      last_close_seq.v = seq
+      close_menu_immediate(false)
+    }
+  }, at_start=false)
+
+  // Reduced-motion toggled on mid-exit immediately settles host overlay state.
+  root.reacts(fn() { ui::reduced_motion() }, fn(rm : Bool) -> Unit {
+    if rm && !menu_open.untracked() && host_menu_open.v {
+      notify_host_closed(pending_keep_focus.v)
+    }
+  }, at_start=false)
+
+  // Reactive Space count while open: empty closes immediately; non-empty updates requested host height if changed.
+  root.reacts(fn() { spaces_c.get().length() }, fn(n : Int) -> Unit {
+    if n == 0 {
+      close_menu_immediate(false)
+    } else if menu_open.untracked() && host_menu_open.v {
+      let h = little_zan_menu_height(n)
+      if h != last_menu_h.v {
+        last_menu_h.v = h
+        (cb.on_menu_open)(true, h, false)
+      }
+    }
+  }, at_start=false)
+
+  let _ = root.fill().ground(0L)
+    .on_key(fn(k : view::Key) -> Bool {
+      let s = state.untracked()
+      let primary_mod = if s.is_mac { ui::mod_cmd } else { ui::mod_ctrl }
+      if k.mods == primary_mod && k.code == ui::key_of_char('o') {
+        close_menu_immediate(false)
+        (cb.on_open_in_space)(little_zan_target_space(s).id)
+        return true
+      }
+      if k.mods == primary_mod && k.code == ui::key_of_char('w') {
+        close_menu_immediate(false)
+        (cb.on_close)()
+        return true
+      }
+      if k.mods == 0 && k.code == ui::key_escape {
+        if menu_open.untracked() { close_menu_animated(true) } else { (cb.on_close)() }
+        return true
+      }
+      false
+    })
+  let _ = root.on_layout(fn(_x, _y, w, h) {
+    let cur = win_size.untracked()
+    if (cur.0 - w).abs() > 0.5 || (cur.1 - h).abs() > 0.5 { win_size.set((w, h)) }
+  })
+
+  // Top 41pt opaque bar.
+  let _ = root.box(fn(bar : view::View) -> Unit {
+    let _ = bar.fills_across(true).height(LITTLE_ZAN_BAR_H).rigid()
+      .ground(view::Live::By(fn() { little_zan_bar_bg(dark()) }))
+      .moves_window(true)
+
+    let _ = bar.box(fn(strip : view::View) -> Unit {
+      let _ = strip.row(true).fills_across(true).height(LITTLE_ZAN_BAR_H - 1.0)
+        .padding(view::Live::By(fn() {
+          let s = state.get()
+          (ui::dmax(0.0, s.leading_caption_inset) + LITTLE_ZAN_EDGE_PAD, 0.0,
+           ui::dmax(0.0, s.trailing_caption_inset) + LITTLE_ZAN_EDGE_PAD, 0.0)
+        }))
+        .lines_up(view::Along::Middle)
+        .lies_along(view::Live::By(fn() { if layout_c.get().show_domain { view::Lies::Start } else { view::Lies::End } }))
+        .gap(SP_8).moves_window(true)
+
+      // Left cluster: lightweight Profile capsule (`Default`, etc.). Hidden cleanly on narrow bars.
+      strip.show(fn() { layout_c.get().show_profile }, at_once=true, fn(slot : view::View) -> Unit {
+        let _ = slot.row(true).rigid().lines_up(view::Along::Middle).points(false)
+          .owns(fn() { if left_w.untracked() != 0.0 { left_w.set(0.0) } })
+        let _ = slot.on_layout(fn(_x, _y, w, _h) { if (left_w.untracked() - w).abs() > 0.5 { left_w.set(w) } })
+        let _ = slot.box(fn(pill : view::View) -> Unit {
+          let _ = pill.row(true).lines_up(view::Along::Middle).height(LITTLE_ZAN_PROFILE_H)
+            .max_width(view::Live::By(fn() { Some(layout_c.get().profile_max_w) }))
+            .padding((SP_8, 0.0, SP_10, 0.0)).gap(5.0).radius(LITTLE_ZAN_PROFILE_H / 2.0)
+            .clips(true).rigid().points(false)
+            .ground(view::Live::By(fn() { if dark() { 0xFFFFFF14L } else { 0x0000000DL } }))
+          let _ = shell_icon(pill, ICON_USER, size=12.0, color_by=fn() { if dark() { 0xC2C5CCFFL } else { 0x4A4D55FFL } })
+          let _ = pill.box(fn(tw : view::View) -> Unit {
+            let _ = tw.shrink(1.0).min_width(0.0).clips(true).points(false)
+            let _ = <ui::Text in={tw} size={TX_FOOTNOTE} weight={500} lines={1}
+              color_by=>{if dark() { 0xE4E6EBFFL } else { 0x2A2C32FFL }}
+              text_by=>{state.get().profile_name.trim()} />.allow_ellipsis(true)
+          })
+        })
+      })
+
+      // Center domain slot: optically centered on wide bars, shrinking smoothly on narrow widths.
+      strip.show(fn() { layout_c.get().show_domain }, at_once=true, fn(center_wrap : view::View) -> Unit {
+        let _ = center_wrap.row(true).grow(1.0).shrink(1.0).basis(0.0).min_width(0.0)
+          .lines_up(view::Along::Middle).lies_along(view::Lies::Middle).clips(true).points(false)
+          .padding(view::Live::By(fn() {
+            let s = state.get()
+            let bw = win_size.get().0
+            let lay = layout_c.get()
+            let lw = ui::dmax(0.0, s.leading_caption_inset) + LITTLE_ZAN_EDGE_PAD + (if lay.show_profile { left_w.get() + SP_8 } else { 0.0 })
+            let rw = ui::dmax(0.0, s.trailing_caption_inset) + LITTLE_ZAN_EDGE_PAD + right_w.get() + SP_8
+            let slack = bw - lw - rw - ui::measure_text_width(little_zan_display_host(s), TX_BODY, weight=500) - SP_12
+            if slack <= 0.0 || bw <= 0.0 {
+              (0.0, 0.0, 0.0, 0.0)
+            } else {
+              let diff = rw - lw
+              if diff > 0.0 { (if diff < slack { diff } else { slack }, 0.0, 0.0, 0.0) }
+              else if diff < 0.0 { (0.0, 0.0, if -diff < slack { -diff } else { slack }, 0.0) }
+              else { (0.0, 0.0, 0.0, 0.0) }
+            }
+          }))
+        let _ = center_wrap.box(fn(dom : view::View) -> Unit {
+          let _ = dom.shrink(1.0).min_width(0.0).clips(true).points(false)
+          let _ = <ui::Text in={dom} size={TX_BODY} weight={500} lines={1}
+            color_by=>{if dark() { 0xEAECEFFFL } else { 0x1F2126FFL }}
+            text_by=>{little_zan_display_host(state.get())} />.allow_ellipsis(true)
+        })
+      })
+
+      // Right action cluster: Copy URL icon button + split `[ Open in <Space> ⌘O | ∨ ]` capsule.
+      let _ = strip.box(fn(right : view::View) -> Unit {
+        let _ = right.row(true).shrink(1.0).min_width(0.0)
+          .max_width(view::Live::By(fn() { Some(layout_c.get().avail_w) }))
+          .lines_up(view::Along::Middle)
+          .gap(view::Live::By(fn() { if layout_c.get().tight_chrome { 4.0 } else { SP_8 } }))
+          .moves_window(false)
+          .on_layout(fn(_x, _y, w, _h) { if (right_w.untracked() - w).abs() > 0.5 { right_w.set(w) } })
+
+        let _ = headless::button(
+          right,
+          fn() { if copied.get() { "Copied URL" } else { "Copy URL" } },
+          fn(_v : view::View) -> Unit {
+            (cb.on_copy_url)()
+            copied.set(true)
+            (cancel_copy_timer.v)()
+            cancel_copy_timer.v = ui::after(root, LITTLE_ZAN_COPY_FEEDBACK_MS, fn() {
+              cancel_copy_timer.v = fn() { () }
+              copied.set(false)
+            })
+          },
+          fn(b : view::View, btn : headless::Button) -> Unit {
+            let hover_t = sk_face(b, fn() { btn.hovered() }, fn() { btn.pressed() })
+            let _ = b.width(LITTLE_ZAN_CTRL_H).height(LITTLE_ZAN_CTRL_H).radius(LITTLE_ZAN_CTRL_R).rigid().center()
+              .focus_ring(view::Live::By(lz_focus_ring(dark)))
+              .ground(view::Live::By(fn() {
+                let d = dark()
+                let t = if btn.pressed() { if d { 0xFFFFFF22L } else { 0x00000018L } } else if d { 0xFFFFFF14L } else { 0x0000000EL }
+                lg::alpha(t, hover_t())
+              }))
+            let _ = shell_icon_by(b, fn() { if copied.get() { ICON_CHECK } else { ICON_LINK } }, size=14.0, color_by=fn() {
+              let d = dark()
+              if copied.get() { if d { 0x4ADE80FFL } else { 0x15803DFFL } } else if d { 0xC4C7CEFFL } else { 0x4A4D55FFL }
+            })
+          },
+        )
+
+        let _ = right.box(fn(pill : view::View) -> Unit {
+          let _ = pill.row(true).lines_up(view::Along::Middle).height(LITTLE_ZAN_CTRL_H).radius(LITTLE_ZAN_CTRL_R)
+            .shrink(1.0).min_width(0.0).clips(true)
+            .ground(view::Live::By(fn() { little_zan_pill_bg(dark()) }))
+            .edge(view::Live::By(fn() { (0.5, if dark() { 0xFFFFFF24L } else { 0x00000022L }) }))
+            .shadow(view::Live::By(fn() { if dark() { (0.0, 0.0, 0L) } else { (0.75, 0.5, 0x00000014L) } }))
+            .shadow_outside(true)
+
+          // Main left half: Open in <Space> ⌘O / Ctrl+O.
+          let _ = headless::button(
+            pill,
+            fn() { "Open in " + little_zan_target_space(state.get()).name },
+            fn(_v : view::View) -> Unit {
+              close_menu_immediate(false)
+              (cb.on_open_in_space)(little_zan_target_space(state.untracked()).id)
+            },
+            fn(b : view::View, btn : headless::Button) -> Unit {
+              let hover_t = shell_fade(b, fn() { btn.hovered() || btn.pressed() })
+              let _ = b.row(true).lines_up(view::Along::Middle).height(LITTLE_ZAN_CTRL_H)
+                .padding(view::Live::By(fn() {
+                  if layout_c.get().tight_chrome { (SP_6, 0.0, SP_6, 0.0) } else { (SP_10, 0.0, SP_8, 0.0) }
+                }))
+                .gap(SP_6).shrink(1.0).min_width(0.0).clips(true)
+                .focus_ring(view::Live::By(lz_focus_ring(dark)))
+                .ground(view::Live::By(fn() {
+                  lg::alpha(little_zan_pill_wash(dark(), btn.pressed()), hover_t())
+                }))
+              let _ = b.box(fn(lbl : view::View) -> Unit {
+                let _ = lbl.row(true).lines_up(view::Along::Middle).shrink(1.0).min_width(0.0).clips(true).points(false)
+                lbl.show(fn() { layout_c.get().show_prefix }, at_once=true, fn(pf : view::View) -> Unit {
+                  let _ = pf.rigid().points(false)
+                  let _ = <ui::Text in={pf} size={TX_FOOTNOTE} weight={500} lines={1}
+                    color_by=>{if dark() { 0xC2C6CEFFL } else { 0x4B4E56FFL }} text="Open in " />
+                })
+                let _ = lbl.box(fn(sp_w : view::View) -> Unit {
+                  let _ = sp_w.max_width(view::Live::By(fn() { Some(layout_c.get().space_max_w) }))
+                    .shrink(1.0).min_width(0.0).clips(true).points(false)
+                  let _ = <ui::Text in={sp_w} size={TX_FOOTNOTE} weight={600} lines={1}
+                    color_by=>{ little_zan_space_ink(little_zan_target_space(state.get()).accent_rgba, dark()) }
+                    text_by=>{little_zan_target_space(state.get()).name} />.allow_ellipsis(true)
+                })
+              })
+              b.show(fn() { layout_c.get().show_kbd }, at_once=true, fn(kbd_slot : view::View) -> Unit {
+                let _ = kbd_slot.height(18.0).padding((5.0, 0.0, 5.0, 0.0)).radius(4.0).rigid().center().points(false)
+                  .ground(view::Live::By(fn() { if dark() { 0xFFFFFF14L } else { 0x0000000BL } }))
+                let _ = <ui::Text in={kbd_slot} size={TX_CAPTION} weight={500} lines={1}
+                  color_by=>{if dark() { 0xD4D7DEFFL } else { 0x555860FFL }}
+                  text_by=>{little_zan_shortcut_label(state.get())} />
+              })
+            },
+          )
+
+          let _ = pill.box(fn(div : view::View) -> Unit {
+            let _ = div.width(1.0).height(LITTLE_ZAN_CTRL_H).rigid().points(false)
+              .ground(view::Live::By(fn() { if dark() { 0xFFFFFF1CL } else { 0x00000018L } }))
+          })
+
+          // Right chevron half: toggles Space selector dropdown (click, Enter/Space, or ArrowDown/ArrowUp).
+          let chev = headless::button(
+            pill,
+            fn() { "Choose Space" },
+            fn(v : view::View) -> Unit {
+              if menu_open.untracked() { close_menu_animated(v.focus_shown()) } else { open_menu(v.focus_shown()) }
+            },
+            disabled=fn() { spaces_c.get().length() == 0 },
+            fn(b : view::View, btn : headless::Button) -> Unit {
+              let hover_t = shell_fade(b, fn() { (btn.hovered() || btn.pressed() || menu_open.get()) && !btn.disabled() })
+              let _ = b.width(24.0).height(LITTLE_ZAN_CTRL_H).rigid().center()
+                .focus_ring(view::Live::By(lz_focus_ring(dark)))
+                .ground(view::Live::By(fn() {
+                  lg::alpha(little_zan_pill_wash(dark(), btn.pressed() || menu_open.get()), hover_t())
+                }))
+                .on_focused_key(fn(k : view::Key) -> Bool {
+                  if k.mods == 0 && (k.code == ui::key_code_down || k.code == ui::key_code_up) {
+                    if !menu_open.untracked() && state.untracked().spaces.length() > 0 {
+                      open_menu(true)
+                      return true
+                    }
+                  }
+                  false
+                })
+              let _ = shell_icon(b, ICON_CHEVRON_DOWN, size=12.0, color_by=fn() {
+                let d = dark()
+                if btn.disabled() { if d { 0x8E8E9388L } else { 0x6E6E7388L } } else if d { 0xC8CBD2FFL } else { 0x4B4E56FFL }
+              })
+            },
+          )
+          chevron_ref.v = Some(chev)
+        })
+      })
+    })
+
+    // Bottom 1pt divider (switches to target Space accent while page is loading).
+    let _ = bar.box(fn(sep : view::View) -> Unit {
+      let _ = sep.fills_across(true).height(1.0).rigid().points(false)
+        .ground(view::Live::By(fn() {
+          let s = state.get()
+          if s.loading { little_zan_space_ink(little_zan_target_space(s).accent_rgba, dark()) } else { little_zan_bar_divider(dark()) }
+        }))
+    })
+  })
+
+  // Space selector dropdown overlay (`shell_menu_show` + `shell_menu_reveal`, Arc 120/90ms timing).
+  // Host collapse is driven by the outer leaving layer's actual `owns` teardown (not a fixed timer).
+  let _ = root.box(fn(menu_host : view::View) -> Unit {
+    let _ = menu_host.over(true, edges=(Some(0.0), Some(0.0), Some(0.0), Some(0.0)))
+      .moves_window(false)
+      .presses(view::Live::By(fn() { menu_open.get() }))
+    shell_menu_show(menu_host, fn() { menu_open.get() }, fn(layer : view::View) -> Unit {
+      let _ = layer.over(true, edges=(Some(0.0), Some(0.0), Some(0.0), Some(0.0))).stacked(50)
+        .moves_window(false)
+        .owns(fn() {
+          if !disposed.v && root.alive() && !menu_open.untracked() && host_menu_open.v {
+            notify_host_closed(pending_keep_focus.v)
+          }
+        })
+        .on_key(fn(k : view::Key) -> Bool {
+          if k.mods == 0 && k.code == ui::key_escape { close_menu_animated(true); return true }
+          false
+        })
+    }, fn(layer : view::View) -> Unit {
+      let _ = layer.box(fn(scrim : view::View) -> Unit {
+        let _ = scrim.over(true, edges=(Some(0.0), Some(0.0), Some(0.0), Some(0.0))).ground(0x00000001L)
+          .moves_window(false)
+          .says(Some(view::said(view::Role::Button, label="Dismiss Space Menu")))
+          .cursor(view::Cursor::Arrow).on_press(fn() -> Unit { close_menu_animated(false) })
+      })
+
+      let _ = layer.box(fn(pos : view::View) -> Unit {
+        let _ = pos.over(true, edges=(None, Some(LITTLE_ZAN_BAR_H + LITTLE_ZAN_MENU_GAP), Some(0.0), None))
+          .padding(view::Live::By(fn() {
+            let (right_pad, _, _) = little_zan_menu_card_bounds(win_size.get().0, state.get().trailing_caption_inset)
+            (LITTLE_ZAN_MENU_SHADOW_PAD, 0.0, right_pad, LITTLE_ZAN_MENU_SHADOW_PAD)
+          })).points(false)
+
+        let _ = pos.box(fn(card : view::View) -> Unit {
+          let sp_scroll = view::Scroll::new()
+          let requested : signals::Keyed[String] = signals::keyed()
+          let focus_vis : signals::Ref[Bool] = ui::ref_new(opened_by_keys.v)
+          let focused_sid : signals::Ref[String] = ui::ref_new("")
+          let focused_idx : signals::Ref[Int] = ui::ref_new(-1)
+          let list_h = fn() -> Double {
+            let n = space_ids.get().length()
+            let count = if n < 1 { 1 } else { n }
+            let rows_h = count.to_double() * LITTLE_ZAN_MENU_ROW_H + (count - 1).to_double() * LITTLE_ZAN_MENU_ROW_GAP
+            let cap = little_zan_menu_list_max_h(win_size.get().1)
+            if rows_h < cap { rows_h } else { cap }
+          }
+          let focus_space = fn(index : Int, visible : Bool) -> Bool {
+            let ids = space_ids.untracked()
+            let n = ids.length()
+            if n == 0 { return false }
+            let idx = ((index % n) + n) % n
+            let stride = LITTLE_ZAN_MENU_ROW_H + LITTLE_ZAN_MENU_ROW_GAP
+            let y = idx.to_double() * stride
+            let top = sp_scroll.drawn_now()
+            let vh = signals::untracked(list_h)
+            if y < top {
+              sp_scroll.put(y)
+            } else if y + LITTLE_ZAN_MENU_ROW_H > top + vh {
+              sp_scroll.put(ui::dmax(0.0, y + LITTLE_ZAN_MENU_ROW_H - vh))
+            }
+            focus_vis.v = visible
+            focused_sid.v = ids[idx]
+            focused_idx.v = idx
+            requested.set([ids[idx]])
+            true
+          }
+          let focus_initial = fn(visible : Bool) -> Bool {
+            let ids = space_ids.untracked()
+            if ids.length() == 0 { return false }
+            let target_key = lz_space_key(little_zan_target_space(state.untracked()))
+            let mut idx = 0
+            for i, id in ids {
+              if id == target_key { idx = i; break }
+            }
+            focus_space(idx, visible)
+          }
+
+          // When menu is open but row focus was lost (e.g. clicking card padding), overlay catches
+          // navigation keys without stealing focus during close, exit animation, or external dismiss.
+          let _ = layer.on_key(fn(k : view::Key) -> Bool {
+            if k.mods != 0 || !menu_open.untracked() || !card.alive() || card.leaving() || card.focus_within() {
+              return false
+            }
+            let n = space_ids.untracked().length()
+            if n == 0 { return false }
+            if k.code == ui::key_code_home { return focus_space(0, true) }
+            if k.code == ui::key_code_end { return focus_space(n - 1, true) }
+            if k.code == ui::key_code_down { return focus_initial(true) }
+            if k.code == ui::key_code_up { return focus_space(n - 1, true) }
+            false
+          })
+
+          // Recover focus to the adjacent valid row if the focused Space is deleted while open.
+          card.reacts(fn() { space_ids.get() }, fn(ids : Array[String]) -> Unit {
+            let n = ids.length()
+            if n == 0 || !menu_open.untracked() || card.leaving() || focused_sid.v == "" { return }
+            for i, id in ids {
+              if id == focused_sid.v { focused_idx.v = i; return }
+            }
+            let next_idx = if focused_idx.v >= 0 && focused_idx.v < n { focused_idx.v } else { n - 1 }
+            let _ = focus_space(next_idx, true)
+          }, at_start=false)
+
+          let _ = card.padding((LITTLE_ZAN_MENU_PAD, LITTLE_ZAN_MENU_PAD, LITTLE_ZAN_MENU_PAD, LITTLE_ZAN_MENU_PAD))
+            .radius(SP_20).clips(true).rigid().moves_window(false)
+            .min_width(view::Live::By(fn() {
+              let (_, min_w, _) = little_zan_menu_card_bounds(win_size.get().0, state.get().trailing_caption_inset)
+              Some(min_w)
+            }))
+            .max_width(view::Live::By(fn() {
+              let (_, _, max_w) = little_zan_menu_card_bounds(win_size.get().0, state.get().trailing_caption_inset)
+              Some(max_w)
+            }))
+            .cursor(view::Cursor::Arrow).on_press(fn() -> Unit { focused_sid.v = "" })
+            .says(Some(view::said(view::Role::Menu, label="Open in Space")))
+            .ground(view::Live::By(fn() { little_zan_menu_bg(dark()) }))
+            .edge(view::Live::By(fn() { (0.5, if dark() { 0xFFFFFF26L } else { 0x00000024L }) }))
+            .shadow(view::Live::By(fn() { if dark() { (2.8, 1.0, 0x00000066L) } else { (2.8, 1.0, 0x00000026L) } }))
+            .shadow_outside(true)
+
+          let _ = card.box(fn(list_wrap : view::View) -> Unit {
+            let _ = list_wrap.fills_across(true).height(view::Live::By(fn() { Some(list_h()) })).clips(true).rigid()
+            shell_menu_reveal(card, fn() { (0.92, 0.0) }, body=list_wrap)
+
+            let _ = list_wrap.box(fn(vp : view::View) -> Unit {
+              let _ = vp.scrolls_reused(
+                sp_scroll,
+                fn() { space_ids.get() },
+                fn(row_host : view::View, sid_by : () -> String) -> Unit {
+                  let sp_by = fn() -> LittleZanSpace {
+                    let sid = sid_by()
+                    if sid == "" { fallback_sp } else { space_sig_of(sid).get() }
+                  }
+                  let row_node = headless::button(
+                    row_host,
+                    fn() { "Open in " + sp_by().name },
+                    fn(_v : view::View) -> Unit {
+                      let sid = signals::untracked(sid_by)
+                      if sid == "" { return }
+                      let id = space_sig_of(sid).untracked().id
+                      close_menu_immediate(false)
+                      (cb.on_open_in_space)(id)
+                    },
+                    fn(row : view::View, btn : headless::Button) -> Unit {
+                      let hover_t = shell_fade(row, fn() { btn.hovered() || btn.pressed() })
+                      let _ = row.fills_across(true).row(true).lines_up(view::Along::Middle).height(LITTLE_ZAN_MENU_ROW_H)
+                        .padding((SP_10, 0.0, SP_10, 0.0)).gap(SP_8).radius(SHELL_ROW_R).rigid().moves_window(false)
+                        .focus_ring(view::Live::By(lz_focus_ring(dark)))
+                        .ground(view::Live::By(fn() {
+                          let d = dark()
+                          lg::over(little_zan_menu_bg(d), lg::alpha(lg::surface_for(d).ink, 0.09 * hover_t()))
+                        }))
+                      lz_space_badge(row, sp_by, dark)
+                      let _ = row.box(fn(nm : view::View) -> Unit {
+                        let _ = nm.grow(1.0).shrink(1.0).basis(0.0).min_width(0.0).clips(true).points(false)
+                        let _ = <ui::Text in={nm} size={TX_BODY} weight={500} lines={1}
+                          color_by=>{lg::surface_for(dark()).ink} text_by=>{sp_by().name} />.allow_ellipsis(true)
+                      })
+                      row.show(fn() { let sid = sid_by(); sid != "" && target_keyed.has(space_sig_of(sid).get().id) }, at_once=true, fn(chk : view::View) -> Unit {
+                        let _ = chk.rigid().center().points(false)
+                        let _ = shell_icon(chk, ICON_CHECK, size=13.0, color_by=fn() {
+                          little_zan_space_ink(sp_by().accent_rgba, dark())
+                        })
+                      })
+                    },
+                  )
+                  row_host.reacts(fn() { let sid = sid_by(); sid != "" && requested.has(sid) }, fn(wanted : Bool) -> Unit {
+                    if wanted && row_node.alive() && row_node.ask_focus(visible=focus_vis.v) {
+                      let sid = signals::untracked(sid_by)
+                      focused_sid.v = sid
+                      requested.remove(sid)
+                    }
+                  }, at_start=true)
+                  row_host.reacts(fn() { row_node.focused() }, fn(f : Bool) -> Unit {
+                    if f {
+                      let sid = signals::untracked(sid_by)
+                      if sid != "" {
+                        focused_sid.v = sid
+                        for i, id in space_ids.untracked() { if id == sid { focused_idx.v = i; break } }
+                      }
+                    } else if root.focus_within() && !card.focus_within() {
+                      focused_sid.v = ""
+                    }
+                  }, at_start=false)
+                  let _ = row_host.on_focused_key(fn(k : view::Key) -> Bool {
+                    if k.mods != 0 { return false }
+                    if k.code == ui::key_escape { close_menu_animated(true); return true }
+                    let ids = space_ids.untracked()
+                    let n = ids.length()
+                    if n == 0 { return false }
+                    if k.code == ui::key_code_home { return focus_space(0, true) }
+                    if k.code == ui::key_code_end { return focus_space(n - 1, true) }
+                    if k.code != ui::key_code_down && k.code != ui::key_code_up { return false }
+                    let cur = signals::untracked(sid_by)
+                    for i, id in ids {
+                      if id == cur {
+                        let step = if k.code == ui::key_code_down { 1 } else { -1 }
+                        return focus_space(i + step, true)
+                      }
+                    }
+                    false
+                  })
+                },
+                est=LITTLE_ZAN_MENU_ROW_H,
+                gap=LITTLE_ZAN_MENU_ROW_GAP,
+                slop=ui::touch_slop(),
+              ).fill()
+            })
+          })
+
+          // Move focus into the target (or first live) Space row on open (`visible = opened_by_keys`).
+          let entered = ui::ref_new(false)
+          let try_enter_focus = fn() -> Unit {
+            if entered.v || !menu_open.untracked() || !card.alive() { return }
+            entered.v = true
+            let _ = focus_initial(opened_by_keys.v)
+          }
+          signals::after_flush(try_enter_focus)
+          let _ = card.on_layout(fn(_x, _y, _w, _h) { try_enter_focus() })
+        })
+      })
+    })
+  })
+}

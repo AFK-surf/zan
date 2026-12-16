@@ -173,7 +173,7 @@ fn sp_ascii_lower(s : String) -> String {
   sb.to_string()
 }
 
-let sp_kw_general : String = "general appearance theme light dark system chrome sidebar top address toolbar hover profiles rename delete spaces folders favorites chromium settings privacy search downloads"
+let sp_kw_general : String = "general appearance theme light dark system chrome sidebar top address toolbar hover little zan external links profiles rename delete spaces folders favorites chromium settings privacy search downloads"
 let sp_kw_about : String = "local diagnostics; preview export; diagnostics diagnostic export slow frames about zan browser chromium version license mit source github open-source notices credits report an issue bug feedback pion invar gpu software update updates check restart delta incremental changelog release notes what's new whats new"
 
 fn sp_kw_shortcuts() -> String {

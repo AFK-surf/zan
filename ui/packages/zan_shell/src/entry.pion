@@ -61,6 +61,7 @@ let page_menus_by_wid : Map[Int, signals::Signal[PageMenuState]] = Map::new()
 let peek_rails_by_wid : Map[Int, signals::Signal[shell_ui::PeekRailState]] = Map::new()
 let tex_probes_by_wid : Map[Int, signals::Signal[String]] = Map::new()
 let drag_cards_by_wid : Map[Int, signals::Signal[shell_ui::DragCardState]] = Map::new()
+let little_zan_bars_by_wid : Map[Int, signals::Signal[shell_ui::LittleZanState]] = Map::new()
 let composed_hooks_by_wid : Map[Int, Int] = Map::new()
 // A Peek rail's lease, per id: its host's token (1 to 2147483647), bound as it is attached (every push must carry
 // it). Its first frame its host learns from Invar itself (zan_invar_request_presented).
@@ -82,6 +83,7 @@ fn forget_surface(wid : Int) -> Unit {
   peek_rails_by_wid.remove(wid)
   tex_probes_by_wid.remove(wid)
   drag_cards_by_wid.remove(wid)
+  little_zan_bars_by_wid.remove(wid)
   rail_leases_by_wid.remove(wid)
 }
 
@@ -265,6 +267,22 @@ fn resolve_surface_builder(wid : Int, kind : String) -> (view::View) -> Unit {
       shell_ui::build_drag_card(root, card_sig)
     }
   }
+  if kind == "little_zan_bar" {
+    let lz_sig = match little_zan_bars_by_wid.get(wid) {
+      Some(existing) => existing
+      None => {
+        let created = signals::signal(shell_ui::LittleZanState::empty())
+        little_zan_bars_by_wid[wid] = created
+        created
+      }
+    }
+    return fn(root : view::View) -> Unit {
+      diagnostic_root(wid, root, kind)
+      build_host_little_zan_bar(root, lz_sig, fn(method, params) {
+        invoke_host(wid, method, params)
+      })
+    }
+  }
   if kind == "context_menu" {
     let menu_sig = match page_menus_by_wid.get(wid) {
       Some(existing) => existing
@@ -369,6 +387,12 @@ fn register_attached_surface(wid : Int, kind : String, lease~ : Int = 0) -> Unit
   if kind == "drag_card" {
     if !drag_cards_by_wid.contains(wid) {
       drag_cards_by_wid[wid] = signals::signal(shell_ui::DragCardState::empty())
+    }
+    return
+  }
+  if kind == "little_zan_bar" {
+    if !little_zan_bars_by_wid.contains(wid) {
+      little_zan_bars_by_wid[wid] = signals::signal(shell_ui::LittleZanState::empty())
     }
     return
   }
@@ -503,6 +527,16 @@ fn route_snapshot(surface_id : Int, raw : String) -> Unit {
     Some(card_sig) => {
       match parse_drag_card_json(raw) {
         Some(cs) => ui::in_window(surface_id, fn() -> Unit { card_sig.set(cs) })
+        None => ()
+      }
+      return
+    }
+    None => ()
+  }
+  match little_zan_bars_by_wid.get(surface_id) {
+    Some(lz_sig) => {
+      match parse_little_zan_json(raw) {
+        Some(ls) => ui::in_window(surface_id, fn() -> Unit { lz_sig.set(ls) })
         None => ()
       }
       return

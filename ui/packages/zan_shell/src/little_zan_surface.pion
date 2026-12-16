@@ -1,0 +1,170 @@
+// Native GPU top bar surface for Little Zan (`kind = "little_zan_bar"`), rendered by
+// `shell_ui::build_little_zan_bar`. Accepts either a flat root snapshot JSON object or a
+// `{"littleZanOnly":true,"littleZan":{...}}` wrapper from the Chromium host.
+
+import "json"
+import "proto"
+import "shell_ui"
+import "signals"
+import "ui"
+import "view"
+
+#derive(Json)
+#json(rename_all = "camelCase")
+struct LittleZanOpenInSpaceParams {
+  space_id : String
+}
+
+#derive(Json)
+struct LittleZanMenuOpenParams {
+  open : Bool
+  height : Int
+}
+
+#derive(Json)
+#json(rename_all = "camelCase")
+struct LittleZanMenuCloseKeepFocusParams {
+  open : Bool
+  height : Int
+  keep_bar_focus : Bool
+}
+
+pub fn json_obj_little_zan_open_in_space(space_id : String) -> String {
+  json::to_string(LittleZanOpenInSpaceParams::{ space_id })
+}
+
+pub fn json_obj_little_zan_menu_open(open : Bool, height : Int, keep_bar_focus~ : Bool = false) -> String {
+  if !open && keep_bar_focus {
+    json::to_string(LittleZanMenuCloseKeepFocusParams::{ open: false, height: 0, keep_bar_focus: true })
+  } else {
+    json::to_string(LittleZanMenuOpenParams::{ open, height })
+  }
+}
+
+fn lz_fallback_accent(idx : Int) -> Int64 {
+  let pal = shell_ui::shell_tile_palette()
+  if pal.length() == 0 {
+    0x007AFFFFL
+  } else {
+    pal[idx % pal.length()]
+  }
+}
+
+fn lz_parse_accent_hex(hex : String, idx : Int) -> Int64 {
+  let trimmed = hex.trim()
+  if trimmed == "" {
+    return lz_fallback_accent(idx)
+  }
+  match proto::space_theme_parse_hex(trimmed) {
+    Some(rgba) => rgba
+    None =>
+      if trimmed.length() == 6 {
+        match proto::space_theme_parse_hex("#" + trimmed) {
+          Some(rgba) => rgba
+          None => lz_fallback_accent(idx)
+        }
+      } else {
+        lz_fallback_accent(idx)
+      }
+  }
+}
+
+fn lz_parse_spaces(m : json::JsonValue) -> Array[shell_ui::LittleZanSpace] {
+  let out : Array[shell_ui::LittleZanSpace] = []
+  match json::obj_get(m, "spaces") {
+    Some(json::JsonValue::JArr(arr)) => {
+      let mut idx = 0
+      for item in arr {
+        if item is json::JsonValue::JObj(_) {
+          let id = jv_str(item, "id", "")
+          let name = jv_str(item, "name", "")
+          if id != "" || name != "" {
+            let icon = jv_str(item, "icon", "")
+            let accent_hex = jv_str(item, "accentHex", "")
+            let active = jv_bool(item, "active", false)
+            out.push(shell_ui::LittleZanSpace::{
+              id,
+              name: if name != "" { name } else { id },
+              icon,
+              accent_rgba: lz_parse_accent_hex(accent_hex, idx),
+              active,
+            })
+            idx += 1
+          }
+        }
+      }
+    }
+    _ => ()
+  }
+  out
+}
+
+fn lz_bool_opt(m : json::JsonValue, key : String) -> Option[Bool] {
+  match json::obj_get(m, key) {
+    Some(json::JsonValue::JBool(b)) => Some(b)
+    _ => None
+  }
+}
+
+/// Decodes a `little_zan_bar` snapshot JSON payload (either flat root object or
+/// `{"littleZanOnly":true,"littleZan":{...}}`). Returns `None` for non-JSON or non-object input.
+pub fn parse_little_zan_json(raw : String) -> Option[shell_ui::LittleZanState] {
+  match json::parse(raw) {
+    Ok(root) if root is json::JsonValue::JObj(_) => {
+      let body = match json::obj_get(root, "littleZan") {
+        Some(inner) if inner is json::JsonValue::JObj(_) && jv_bool(root, "littleZanOnly", false) => inner
+        _ => root
+      }
+      let default_mac = proto::keys_are_macos(ui::platform())
+      let dark = match lz_bool_opt(body, "dark") {
+        Some(d) => d
+        None => jv_bool(body, "darkMode", false)
+      }
+      let is_mac = match lz_bool_opt(body, "isMac") {
+        Some(m) => m
+        None => default_mac
+      }
+      let profile_raw = match json::obj_get(body, "profileName") {
+        Some(json::JsonValue::JStr(s)) => s
+        _ => "Default"
+      }
+      Some(shell_ui::LittleZanState::{
+        url: jv_str(body, "url", ""),
+        host: jv_str(body, "host", ""),
+        title: jv_str(body, "title", ""),
+        loading: jv_bool(body, "loading", false),
+        dark,
+        is_mac,
+        leading_caption_inset: jv_double_or(body, "leadingCaptionInset", 0.0),
+        trailing_caption_inset: jv_double_or(body, "trailingCaptionInset", 0.0),
+        profile_name: profile_raw,
+        target_space_id: jv_str(body, "targetSpaceId", ""),
+        menu_close_seq: jv_int(body, "menuCloseSeq", 0),
+        spaces: lz_parse_spaces(body),
+      })
+    }
+    _ => None
+  }
+}
+
+/// Mounts the host-wired `little_zan_bar` surface on `root`.
+pub fn build_host_little_zan_bar(
+  root : view::View,
+  state : signals::Signal[shell_ui::LittleZanState],
+  send : (String, String) -> Unit,
+) -> Unit {
+  shell_ui::build_little_zan_bar(
+    root,
+    state,
+    shell_ui::LittleZanCallbacks::{
+      on_open_in_space: fn(space_id : String) {
+        send("openInSpace", json_obj_little_zan_open_in_space(space_id))
+      },
+      on_copy_url: fn() { send("copyUrl", "{}") },
+      on_close: fn() { send("close", "{}") },
+      on_menu_open: fn(open : Bool, height : Int, keep_bar_focus : Bool) {
+        send("setSpaceMenuOpen", json_obj_little_zan_menu_open(open, height, keep_bar_focus=keep_bar_focus))
+      },
+    },
+  )
+}

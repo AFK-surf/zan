@@ -1,0 +1,669 @@
+import "lg"
+import "signals"
+import "ui"
+import "view"
+
+fn lz_sample_spaces() -> Array[LittleZanSpace] {
+  [
+    LittleZanSpace::{ id: "sp-personal", name: "Personal", icon: "icon:heart", accent_rgba: 0xD94A38FFL, active: true },
+    LittleZanSpace::{ id: "sp-work", name: "Work", icon: "icon:briefcase", accent_rgba: 0x2563EBFFL, active: false },
+    LittleZanSpace::{ id: "sp-research", name: "Research", icon: "icon:flask", accent_rgba: 0x059669FFL, active: false },
+    LittleZanSpace::{ id: "sp-reading", name: "Reading", icon: "", accent_rgba: 0xD97706FFL, active: false },
+  ]
+}
+
+fn lz_many_spaces(count : Int) -> Array[LittleZanSpace] {
+  let accents : Array[Int64] = [0xD94A38FFL, 0x2563EBFFL, 0x059669FFL, 0xD97706FFL, 0x7C3AEDFFL]
+  let out : Array[LittleZanSpace] = []
+  let mut i = 1
+  while i <= count {
+    out.push(LittleZanSpace::{
+      id: "sp-\{i}",
+      name: "Space \{i}",
+      icon: if i % 2 == 0 { "icon:briefcase" } else { "icon:heart" },
+      accent_rgba: accents[(i - 1) % accents.length()],
+      active: i == 1,
+    })
+    i += 1
+  }
+  out
+}
+
+fn lz_sample_state(dark : Bool, is_mac~ : Bool = true, lead~ : Double = 0.0, trail~ : Double = 0.0) -> LittleZanState {
+  LittleZanState::{
+    url: "https://github.com/AFK-surf/zan",
+    host: "github.com",
+    title: "AFK-surf/zan",
+    loading: false,
+    dark,
+    is_mac,
+    leading_caption_inset: lead,
+    trailing_caption_inset: trail,
+    profile_name: "Default",
+    target_space_id: "sp-personal",
+    menu_close_seq: 0,
+    spaces: lz_sample_spaces(),
+  }
+}
+
+fn lz_assert_zero_hz(t : ui::Tester, label : String) -> Unit {
+  debug_assert(
+    !t.wanted_after().is_finite() && t.frames_paced() == 0.0 && t.cycles().is_empty(),
+    "\{label}: expected 0 Hz idle, got wanted_after=\{t.wanted_after()} paced=\{t.frames_paced()} why=\{t.wanted_why()}",
+  )
+}
+
+fn lz_mount(
+  initial : LittleZanState,
+  w~ : Double = 860.0,
+  h~ : Double = 320.0,
+  calls~ : Array[String] = [],
+) -> (ui::Tester, signals::Signal[LittleZanState], signals::Signal[Bool]) {
+  let state = signals::signal(initial)
+  let menu_open = signals::signal(false)
+  let cb = LittleZanCallbacks::{
+    on_open_in_space: fn(sid : String) { calls.push("openInSpace:" + sid) },
+    on_copy_url: fn() { calls.push("copyUrl") },
+    on_close: fn() { calls.push("close") },
+    on_menu_open: fn(open : Bool, mh : Int, keep_focus : Bool) {
+      if open {
+        calls.push("menu:open:" + mh.to_string())
+      } else if keep_focus {
+        calls.push("menu:close:0:keepFocus")
+      } else {
+        calls.push("menu:close:0")
+      }
+    },
+  }
+  let t = ui::Tester::tree(
+    fn(root : view::View) -> Unit {
+      build_little_zan_bar(root, state, cb, menu_open_out=Some(menu_open))
+    },
+    w=w,
+    h=h,
+    theme=lg::ui_theme,
+  )
+  t.draw()
+  (t, state, menu_open)
+}
+
+fn lz_focused_label(t : ui::Tester) -> String {
+  match t.focused() {
+    Some(n) => n.label
+    None => ""
+  }
+}
+
+fn lz_node_rect(t : ui::Tester, role : view::Role, label : String) -> (Double, Double, Double, Double) {
+  match t.query(role, label=label) {
+    Some(n) => n.rect
+    None => {
+      debug_assert(false, "expected node \{label} to exist")
+      (0.0, 0.0, 0.0, 0.0)
+    }
+  }
+}
+
+fn lz_assert_rect_within(rect : (Double, Double, Double, Double), min_x : Double, max_x : Double, label : String) -> Unit {
+  let (x, y, w, h) = rect
+  debug_assert(w >= 16.0 && h >= 20.0, "\{label}: degenerate rect (\{x},\{y},\{w},\{h})")
+  debug_assert(x >= min_x - 0.5 && x + w <= max_x + 0.5, "\{label}: rect [\{x}, \{x + w}] exceeds safe [\{min_x}, \{max_x}]")
+}
+
+test "little_zan_bar: Light & Dark default + expanded Space dropdown pass contrast, shadow clip, craft, hover/press contrast, and 0Hz idle" {
+  for dark in [false, true] {
+    let tone = if dark { "dark" } else { "light" }
+    let calls : Array[String] = []
+    let (t, _st, _mo) = lz_mount(lz_sample_state(dark), calls=calls)
+    t.run_for(200.0)
+    t.draw()
+
+    debug_assert(t.find("Default") is Some(_), "\{tone}: Profile badge visible")
+    debug_assert(t.find("github.com") is Some(_), "\{tone}: domain visible")
+    debug_assert(t.find("Open in ") is Some(_), "\{tone}: Open in label visible")
+    debug_assert(t.find("Personal") is Some(_), "\{tone}: target Space name visible")
+    debug_assert(t.find("⌘O") is Some(_), "\{tone}: macOS shortcut visible")
+
+    // Optical centering on wide bar (860pt): center of github.com sits near 430pt.
+    let (dx, _, dw, _) = t.rect_of("github.com").unwrap_or((0.0, 0.0, 0.0, 0.0))
+    let mid = dx + dw / 2.0
+    debug_assert((mid - 430.0).abs() <= 16.0, "\{tone}: github.com should be optically centered near 430pt, got \{mid}")
+
+    // Rest contrast, shadow clip, craft, 0Hz idle.
+    let cf = t.contrast_faults()
+    debug_assert(cf.length() == 0, "\{tone} default contrast faults: \{cf.join("; ")}")
+    t.assert_shadow_clip()
+    t.assert_ui_craft()
+    lg::assert_no_nested_glass(t, label="little-zan-default-" + tone)
+    lz_assert_zero_hz(t, "\{tone} default")
+
+    // Dynamic hover & sustained press contrast on main split button.
+    let (mx, my, mw, mh) = lz_node_rect(t, view::Role::Button, "Open in Personal")
+    let (cx, cy) = (mx + mw * 0.5, my + mh * 0.5)
+    t.move_to(cx, cy)
+    t.run_for(220.0)
+    t.draw()
+    let cf_hover = t.contrast_faults()
+    debug_assert(cf_hover.length() == 0, "\{tone} main button hover contrast faults: \{cf_hover.join("; ")}")
+    t.press_at(cx, cy)
+    t.run_for(220.0)
+    t.draw()
+    let cf_press = t.contrast_faults()
+    debug_assert(cf_press.length() == 0, "\{tone} main button press contrast faults: \{cf_press.join("; ")}")
+    t.release(10.0, 200.0)
+    t.run_for(220.0)
+    t.draw()
+
+    // Window drag hit-testing (`drags_window_at`): blank bar + static profile capsule drag; interactive controls do not.
+    let copy_rect = lz_node_rect(t, view::Role::Button, "Copy URL")
+    let chev_rect = lz_node_rect(t, view::Role::Button, "Choose Space")
+    let (px, py, pw, ph) = t.rect_of("Default").unwrap_or((0.0, 0.0, 0.0, 0.0))
+    debug_assert(t.drags_window_at(240.0, 20.0), "\{tone}: blank bar drags window")
+    debug_assert(t.drags_window_at(px + pw * 0.5, py + ph * 0.5), "\{tone}: static profile pill drags window")
+    debug_assert(!t.drags_window_at(copy_rect.0 + copy_rect.2 * 0.5, copy_rect.1 + copy_rect.3 * 0.5), "\{tone}: Copy button never drags window")
+    debug_assert(!t.drags_window_at(cx, cy), "\{tone}: Main split button never drags window")
+    debug_assert(!t.drags_window_at(chev_rect.0 + chev_rect.2 * 0.5, chev_rect.1 + chev_rect.3 * 0.5), "\{tone}: Chevron never drags window")
+
+    // Open Space dropdown via chevron button; exact height for 4 items = 159.
+    calls.clear()
+    t.click(view::Role::Button, label="Choose Space")
+    t.run_for(220.0)
+    t.draw()
+    debug_assert(calls.length() == 1 && calls[0] == "menu:open:159", "\{tone}: 4-space menu height must be 159, got \{calls.join(", ")}")
+    debug_assert(t.find("Work") is Some(_), "\{tone}: Work Space visible in dropdown")
+    debug_assert(t.find("Research") is Some(_), "\{tone}: Research Space visible in dropdown")
+    debug_assert(t.find("Reading") is Some(_), "\{tone}: Reading Space visible in dropdown")
+    debug_assert(!t.drags_window_at(700.0, 110.0), "\{tone}: open menu area never drags window")
+    debug_assert(!t.drags_window_at(200.0, 150.0), "\{tone}: open menu scrim never drags window")
+
+    let cf_open = t.contrast_faults()
+    debug_assert(cf_open.length() == 0, "\{tone} dropdown contrast faults: \{cf_open.join("; ")}")
+    t.assert_shadow_clip()
+    t.assert_ui_craft()
+    lg::assert_no_nested_glass(t, label="little-zan-menu-" + tone)
+    lz_assert_zero_hz(t, "\{tone} open dropdown")
+
+    // Click another Space -> invokes openInSpace(sp-work) and notifies menu close immediately.
+    calls.clear()
+    t.click(view::Role::Button, label="Open in Work")
+    t.run_for(50.0)
+    t.draw()
+    debug_assert(calls.contains("openInSpace:sp-work"), "\{tone}: clicking Work invokes openInSpace: \{calls.join(", ")}")
+    debug_assert(calls.contains("menu:close:0"), "\{tone}: selecting Space notifies host menu closed")
+    debug_assert(t.find("Research") is None, "\{tone}: menu closes after picking Space")
+
+    t.dispose()
+  }
+}
+
+test "little_zan_bar: keyboard focus entry, Arrow/Home/End nav, single-fire Enter & Space, Escape focus restore vs menuCloseSeq" {
+  let calls : Array[String] = []
+  let init = LittleZanState::{ ..lz_sample_state(false), target_space_id: "sp-work" }
+  let (t, st, menu_open) = lz_mount(init, calls=calls)
+  t.run_for(120.0)
+
+  // Open via pointer click -> focus lands immediately on target Space ("Open in Work").
+  t.click(view::Role::Button, label="Choose Space")
+  t.run_for(200.0)
+  t.draw()
+  debug_assert(menu_open.untracked(), "menu open")
+  let f0 = lz_focused_label(t)
+  debug_assert(f0 == "Open in Work", "opening menu focuses target Space 'Open in Work', got '\{f0}'")
+
+  // ArrowDown -> Research; End -> Reading; Home -> Personal; ArrowUp wraps -> Reading.
+  t.key(ui::key_code_down)
+  t.draw()
+  debug_assert(lz_focused_label(t) == "Open in Research", "ArrowDown moves to Research")
+  t.key(ui::key_code_end)
+  t.draw()
+  debug_assert(lz_focused_label(t) == "Open in Reading", "End jumps to last Space Reading")
+  t.key(ui::key_code_home)
+  t.draw()
+  debug_assert(lz_focused_label(t) == "Open in Personal", "Home jumps to first Space Personal")
+  t.key(ui::key_code_up)
+  t.draw()
+  debug_assert(lz_focused_label(t) == "Open in Reading", "ArrowUp wraps to Reading")
+
+  // Local Escape closes menu, restores focus to Choose Space chevron, and notifies host with keepFocus.
+  calls.clear()
+  t.key(ui::key_escape)
+  t.run_for(200.0)
+  t.draw()
+  debug_assert(!menu_open.untracked(), "Escape closes menu")
+  debug_assert(lz_focused_label(t) == "Choose Space", "Escape restores focus to Choose Space chevron")
+  debug_assert(calls.length() == 1 && calls[0] == "menu:close:0:keepFocus", "Escape close carries keepFocus once: \{calls.join(", ")}")
+
+  // With focus on Choose Space chevron, ArrowDown opens menu by keyboard and focuses target Space.
+  calls.clear()
+  t.key(ui::key_code_down)
+  t.run_for(200.0)
+  t.draw()
+  debug_assert(menu_open.untracked(), "ArrowDown on chevron opens menu")
+  debug_assert(lz_focused_label(t) == "Open in Work", "keyboard open focuses target Space Work")
+
+  // Enter activates focused Space exactly ONCE.
+  calls.clear()
+  t.key(ui::key_code_down) // -> Research
+  t.key(ui::key_code_enter)
+  t.run_for(80.0)
+  t.draw()
+  let mut enter_hits = 0
+  for c in calls { if c == "openInSpace:sp-research" { enter_hits += 1 } }
+  debug_assert(enter_hits == 1, "Enter must trigger openInSpace:sp-research exactly once, got \{calls.join(", ")}")
+  debug_assert(!menu_open.untracked(), "Enter closes menu")
+
+  // Reopen via chevron click, press Space on focused item -> activates exactly ONCE.
+  t.click(view::Role::Button, label="Choose Space")
+  t.run_for(200.0)
+  t.draw()
+  calls.clear()
+  t.key(ui::key_space)
+  t.run_for(80.0)
+  t.draw()
+  let mut space_hits = 0
+  for c in calls { if c == "openInSpace:sp-work" { space_hits += 1 } }
+  debug_assert(space_hits == 1, "Space must trigger openInSpace:sp-work exactly once, got \{calls.join(", ")}")
+
+  // Host menuCloseSeq closes immediately WITHOUT stealing focus back to chevron or sending keepFocus.
+  t.click(view::Role::Button, label="Choose Space")
+  t.run_for(200.0)
+  t.draw()
+  calls.clear()
+  st.set(LittleZanState::{ ..st.untracked(), menu_close_seq: 1 })
+  t.draw()
+  debug_assert(!menu_open.untracked(), "menuCloseSeq closes menu")
+  debug_assert(calls.length() == 1 && calls[0] == "menu:close:0", "menuCloseSeq sends menu:close:0 without keepFocus: \{calls.join(", ")}")
+  debug_assert(lz_focused_label(t) != "Choose Space", "menuCloseSeq must not steal focus onto chevron")
+
+  t.dispose()
+}
+
+test "little_zan_bar: focus recovery after clicking card top padding or deleting focused Space row" {
+  // 1) Click card's 8pt top padding (losing row focus while menu stays open) -> ↓ / End + Enter / Space recover selection cleanly.
+  let calls : Array[String] = []
+  let init = LittleZanState::{ ..lz_sample_state(false), target_space_id: "sp-work" }
+  let (t, st, menu_open) = lz_mount(init, calls=calls)
+  t.click(view::Role::Button, label="Choose Space")
+  t.run_for(200.0)
+  t.draw()
+  let card = lz_node_rect(t, view::Role::Menu, "Open in Space")
+  let pad_x = card.0 + card.2 * 0.5
+  let pad_y = card.1 + 4.0
+  t.tap(pad_x, pad_y)
+  t.draw()
+  debug_assert(menu_open.untracked(), "clicking card top padding keeps menu open")
+  debug_assert(lz_focused_label(t) == "", "clicking card top padding clears row focus")
+
+  // ↓ restores focus to target Space ("Open in Work"), then Enter fires openInSpace:sp-work exactly once.
+  calls.clear()
+  t.key(ui::key_code_down)
+  t.draw()
+  debug_assert(lz_focused_label(t) == "Open in Work", "ArrowDown after padding click restores focus to Work, got '\{lz_focused_label(t)}'")
+  t.key(ui::key_code_enter)
+  t.run_for(60.0)
+  t.draw()
+  let mut hits = 0
+  for c in calls { if c == "openInSpace:sp-work" { hits += 1 } }
+  debug_assert(hits == 1, "Enter after padding click + ArrowDown fires sp-work once: \{calls.join(", ")}")
+
+  // Reopen, click top padding again -> End jumps to last Space ("Open in Reading"), Space fires sp-reading exactly once.
+  t.click(view::Role::Button, label="Choose Space")
+  t.run_for(200.0)
+  t.draw()
+  let card2 = lz_node_rect(t, view::Role::Menu, "Open in Space")
+  t.tap(card2.0 + card2.2 * 0.5, card2.1 + 4.0)
+  t.draw()
+  debug_assert(menu_open.untracked() && lz_focused_label(t) == "", "padding click clears focus again")
+  calls.clear()
+  t.key(ui::key_code_end)
+  t.draw()
+  debug_assert(lz_focused_label(t) == "Open in Reading", "End after padding click focuses Reading, got '\{lz_focused_label(t)}'")
+  t.key(ui::key_space)
+  t.run_for(60.0)
+  t.draw()
+  hits = 0
+  for c in calls { if c == "openInSpace:sp-reading" { hits += 1 } }
+  debug_assert(hits == 1, "Space after padding click + End fires sp-reading once: \{calls.join(", ")}")
+
+  // 2) Delete currently focused Space ("sp-work") while menu is open -> focus recovers to adjacent row ("Open in Research").
+  t.click(view::Role::Button, label="Choose Space")
+  t.run_for(200.0)
+  t.draw()
+  debug_assert(lz_focused_label(t) == "Open in Work", "focused on Work before deletion")
+  let without_work = [
+    LittleZanSpace::{ id: "sp-personal", name: "Personal", icon: "icon:heart", accent_rgba: 0xD94A38FFL, active: false },
+    LittleZanSpace::{ id: "sp-research", name: "Research", icon: "icon:flask", accent_rgba: 0x059669FFL, active: false },
+    LittleZanSpace::{ id: "sp-reading", name: "Reading", icon: "", accent_rgba: 0xD97706FFL, active: false },
+  ]
+  st.set(LittleZanState::{ ..st.untracked(), target_space_id: "sp-personal", spaces: without_work })
+  t.run_for(60.0)
+  t.draw()
+  debug_assert(lz_focused_label(t) == "Open in Research", "deleting focused Work moves focus to adjacent Research, got '\{lz_focused_label(t)}'")
+
+  // Verify ↓ -> Reading, Home -> Personal, End -> Reading, Space activates sp-reading once.
+  t.key(ui::key_code_down)
+  t.draw()
+  debug_assert(lz_focused_label(t) == "Open in Reading", "ArrowDown after deletion moves to Reading")
+  t.key(ui::key_code_home)
+  t.draw()
+  debug_assert(lz_focused_label(t) == "Open in Personal", "Home after deletion moves to Personal")
+  t.key(ui::key_code_end)
+  t.draw()
+  debug_assert(lz_focused_label(t) == "Open in Reading", "End after deletion moves to Reading")
+  calls.clear()
+  t.key(ui::key_space)
+  t.run_for(60.0)
+  t.draw()
+  hits = 0
+  for c in calls { if c == "openInSpace:sp-reading" { hits += 1 } }
+  debug_assert(hits == 1, "Space after focused-row deletion fires sp-reading once: \{calls.join(", ")}")
+
+  // 3) After padding click, Escape still restores focus to chevron; external menuCloseSeq still does NOT steal focus.
+  t.click(view::Role::Button, label="Choose Space")
+  t.run_for(200.0)
+  t.draw()
+  let card3 = lz_node_rect(t, view::Role::Menu, "Open in Space")
+  t.tap(card3.0 + card3.2 * 0.5, card3.1 + 4.0)
+  t.draw()
+  calls.clear()
+  t.key(ui::key_escape)
+  t.run_for(200.0)
+  t.draw()
+  debug_assert(lz_focused_label(t) == "Choose Space", "Escape after padding click still restores focus to chevron")
+  debug_assert(calls.length() == 1 && calls[0] == "menu:close:0:keepFocus", "Escape emits keepFocus once")
+
+  t.click(view::Role::Button, label="Choose Space")
+  t.run_for(200.0)
+  t.draw()
+  calls.clear()
+  st.set(LittleZanState::{ ..st.untracked(), menu_close_seq: 1 })
+  t.draw()
+  debug_assert(!menu_open.untracked() && calls.length() == 1 && calls[0] == "menu:close:0", "external menuCloseSeq closes without keepFocus")
+  debug_assert(lz_focused_label(t) != "Choose Space", "external menuCloseSeq never steals focus")
+  // Pressing arrows while closed/exiting must never steal focus into menu.
+  t.key(ui::key_code_down)
+  t.draw()
+  debug_assert(!menu_open.untracked() && lz_focused_label(t) == "", "ArrowDown after external close does not steal focus")
+
+  t.dispose()
+}
+
+test "little_zan_bar: narrow 420pt & 320pt with long fields and bidirectional insets keep right controls reachable; 240pt short window scrolls 10 spaces to bottom" {
+  // 1) 420pt macOS narrow window with leading inset 80 and long Profile/domain/Space.
+  let calls : Array[String] = []
+  let long_spaces = [
+    LittleZanSpace::{ id: "sp-eng", name: "Engineering Architecture & Infra", icon: "icon:briefcase", accent_rgba: 0x2563EBFFL, active: true },
+    LittleZanSpace::{ id: "sp-pers", name: "Personal Reading List", icon: "icon:heart", accent_rgba: 0xD94A38FFL, active: false },
+  ]
+  let narrow420 = LittleZanState::{
+    ..lz_sample_state(false, is_mac=true, lead=80.0, trail=0.0),
+    profile_name: "Enterprise Workspace Profile",
+    host: "very-long-enterprise-subdomain.documentation.example.org",
+    target_space_id: "sp-eng",
+    spaces: long_spaces,
+  }
+  let (t420, _, _) = lz_mount(narrow420, w=420.0, h=240.0, calls=calls)
+  t420.run_for(120.0)
+  t420.draw()
+  let c420 = lz_node_rect(t420, view::Role::Button, "Copy URL")
+  let m420 = lz_node_rect(t420, view::Role::Button, "Open in Engineering Architecture & Infra")
+  let v420 = lz_node_rect(t420, view::Role::Button, "Choose Space")
+  lz_assert_rect_within(c420, 90.0, 410.0, "420pt Copy URL")
+  lz_assert_rect_within(m420, 90.0, 410.0, "420pt Main")
+  lz_assert_rect_within(v420, 90.0, 410.0, "420pt Chevron")
+  debug_assert(t420.contrast_faults().length() == 0, "420pt narrow contrast faults")
+  t420.assert_ui_craft()
+  // Coordinate tap on chevron opens dropdown cleanly inside 420pt.
+  t420.tap(v420.0 + v420.2 * 0.5, v420.1 + v420.3 * 0.5)
+  t420.run_for(200.0)
+  t420.draw()
+  t420.assert_shadow_clip()
+  t420.dispose()
+
+  // 2) 320pt Windows narrow window with trailing caption inset 138 (and bidirectional inset update).
+  let calls320 : Array[String] = []
+  let narrow320 = LittleZanState::{
+    ..narrow420,
+    is_mac: false,
+    leading_caption_inset: 0.0,
+    trailing_caption_inset: 138.0,
+  }
+  let (t320, st320, _) = lz_mount(narrow320, w=320.0, h=240.0, calls=calls320)
+  t320.run_for(120.0)
+  t320.draw()
+  let c320 = lz_node_rect(t320, view::Role::Button, "Copy URL")
+  let m320 = lz_node_rect(t320, view::Role::Button, "Open in Engineering Architecture & Infra")
+  let v320 = lz_node_rect(t320, view::Role::Button, "Choose Space")
+  lz_assert_rect_within(c320, 10.0, 172.0, "320pt trail=138 Copy URL")
+  lz_assert_rect_within(m320, 10.0, 172.0, "320pt trail=138 Main")
+  lz_assert_rect_within(v320, 10.0, 172.0, "320pt trail=138 Chevron")
+  // Tap by real coordinates to prove controls are clickable without overlap.
+  calls320.clear()
+  t320.tap(c320.0 + c320.2 * 0.5, c320.1 + c320.3 * 0.5)
+  debug_assert(calls320.contains("copyUrl"), "320pt coordinate tap triggers copyUrl")
+  // Open menu on 320pt + trail=138: card stays clamped inside viewport with unclipped shadow.
+  t320.tap(v320.0 + v320.2 * 0.5, v320.1 + v320.3 * 0.5)
+  t320.run_for(200.0)
+  t320.draw()
+  t320.assert_shadow_clip()
+  let menu_rect = lz_node_rect(t320, view::Role::Menu, "Open in Space")
+  debug_assert(menu_rect.0 >= 4.0 && menu_rect.0 + menu_rect.2 <= 320.0 - 138.0, "320pt menu card stays inside viewport: x=\{menu_rect.0} w=\{menu_rect.2}")
+  // Bidirectional insets (lead=74 + trail=138 on 320pt): still keeps all 3 controls inside [84, 172].
+  st320.set(LittleZanState::{ ..st320.untracked(), menu_close_seq: 1, leading_caption_inset: 74.0, trailing_caption_inset: 138.0 })
+  t320.run_for(1500.0)
+  t320.draw()
+  lz_assert_rect_within(lz_node_rect(t320, view::Role::Button, "Copy URL"), 84.0, 172.0, "320pt bidir Copy URL")
+  lz_assert_rect_within(lz_node_rect(t320, view::Role::Button, "Open in Engineering Architecture & Infra"), 84.0, 172.0, "320pt bidir Main")
+  lz_assert_rect_within(lz_node_rect(t320, view::Role::Button, "Choose Space"), 84.0, 172.0, "320pt bidir Chevron")
+  t320.dispose()
+
+  // 3) 240pt short window with 10 Spaces: dropdown clamps below 240pt and scrolls to click 10th Space.
+  let calls240 : Array[String] = []
+  let short_state = LittleZanState::{ ..lz_sample_state(false), target_space_id: "sp-1", spaces: lz_many_spaces(10) }
+  let (t240, _, _) = lz_mount(short_state, w=640.0, h=240.0, calls=calls240)
+  t240.run_for(100.0)
+  calls240.clear()
+  t240.click(view::Role::Button, label="Choose Space")
+  t240.run_for(220.0)
+  t240.draw()
+  debug_assert(calls240.contains("menu:open:284"), "10-space menu requests capped height 284: \{calls240.join(", ")}")
+  let m240 = lz_node_rect(t240, view::Role::Menu, "Open in Space")
+  debug_assert(m240.1 + m240.3 <= 240.0 - 8.0, "240pt menu card bottom fits inside viewport: y=\{m240.1} h=\{m240.3}")
+  t240.assert_shadow_clip()
+  // Scroll down inside the dropdown card and click the 10th Space by coordinates.
+  let sx = m240.0 + m240.2 * 0.5
+  let sy = m240.1 + m240.3 * 0.5
+  t240.wheel(sx, sy, 400.0)
+  t240.run_for(300.0)
+  t240.draw()
+  let last_row = lz_node_rect(t240, view::Role::Button, "Open in Space 10")
+  debug_assert(last_row.1 + last_row.3 <= m240.1 + m240.3 + 1.0, "Space 10 scrolled into view: y=\{last_row.1} h=\{last_row.3}")
+  calls240.clear()
+  t240.tap(last_row.0 + last_row.2 * 0.5, last_row.1 + last_row.3 * 0.5)
+  t240.run_for(60.0)
+  debug_assert(calls240.contains("openInSpace:sp-10"), "clicking scrolled 10th Space fires openInSpace:sp-10, got \{calls240.join(", ")}")
+  t240.dispose()
+}
+
+test "little_zan_bar: reactive open Space list (rename/retarget/delete/empty) and 32/70-Space fanout_limit=64 stress" {
+  // 1) Reactive open menu: rename, retarget, delete, then empty auto-close.
+  let calls : Array[String] = []
+  let (t, st, menu_open) = lz_mount(lz_sample_state(false), calls=calls)
+  t.click(view::Role::Button, label="Choose Space")
+  t.run_for(200.0)
+  t.draw()
+  debug_assert(t.query(view::Role::Button, label="Open in Work") is Some(_), "Work initially present")
+
+  // Rename Work -> Studio and switch target to sp-work, delete Reading (now 3 spaces -> height 128).
+  let updated_spaces = [
+    LittleZanSpace::{ id: "sp-personal", name: "Personal", icon: "icon:heart", accent_rgba: 0xD94A38FFL, active: false },
+    LittleZanSpace::{ id: "sp-work", name: "Studio", icon: "icon:briefcase", accent_rgba: 0x2563EBFFL, active: true },
+    LittleZanSpace::{ id: "sp-research", name: "Research", icon: "icon:flask", accent_rgba: 0x059669FFL, active: false },
+  ]
+  calls.clear()
+  st.set(LittleZanState::{ ..st.untracked(), target_space_id: "sp-work", spaces: updated_spaces })
+  t.draw()
+  debug_assert(t.query(view::Role::Button, label="Open in Studio") is Some(_), "renamed Space visible while open")
+  debug_assert(t.query(view::Role::Button, label="Open in Reading") is None, "deleted Space removed while open")
+  debug_assert(calls.contains("menu:open:128"), "3-space update adjusts requested host height to 128: \{calls.join(", ")}")
+
+  // Empty spaces while open -> closes immediately and disables chevron.
+  calls.clear()
+  st.set(LittleZanState::{ ..st.untracked(), target_space_id: "", spaces: [] })
+  t.draw()
+  debug_assert(!menu_open.untracked(), "empty spaces closes open menu immediately")
+  debug_assert(calls.contains("menu:close:0"), "empty spaces notifies host menu closed")
+  debug_assert(t.query(view::Role::Button, label="Choose Space", disabled=true) is Some(_), "chevron disabled when spaces empty")
+  t.dispose()
+
+  // 2) 32 and 70 Spaces open: push loading/title/url/target/dark snapshots with default fanout_limit=64 intact.
+  for count in [32, 70] {
+    let stress_state = LittleZanState::{
+      ..lz_sample_state(false),
+      target_space_id: "sp-1",
+      spaces: lz_many_spaces(count),
+    }
+    let (ts, sts, _) = lz_mount(stress_state, w=860.0, h=400.0)
+    ts.click(view::Role::Button, label="Choose Space")
+    ts.run_for(200.0)
+    ts.draw()
+    // Routine navigation/loading snapshots must wake zero menu rows.
+    sts.set(LittleZanState::{ ..sts.untracked(), loading: true, title: "Loading...", url: "https://example.com/1" })
+    ts.draw()
+    sts.set(LittleZanState::{ ..sts.untracked(), loading: false, title: "Done", url: "https://example.com/2", target_space_id: "sp-2" })
+    ts.draw()
+    // Theme flip uses broadcast dark_c and stays clean under fanout_limit=64.
+    sts.set(LittleZanState::{ ..sts.untracked(), dark: true })
+    ts.draw()
+    sts.set(LittleZanState::{ ..sts.untracked(), dark: false })
+    ts.draw()
+    debug_assert(ts.contrast_faults().length() == 0, "\{count}-space stress contrast faults")
+    // On 70-Space virtualized list, End jumps to the last off-screen Space and focuses it.
+    if count == 70 {
+      ts.key(ui::key_code_end)
+      ts.run_for(60.0)
+      ts.draw()
+      debug_assert(lz_focused_label(ts) == "Open in Space 70", "End focuses virtualized Space 70, got '\{lz_focused_label(ts)}'")
+    }
+    ts.dispose()
+  }
+
+  // 3) Single-Space bar: exact height 66, chevron enabled, picking sole Space fires openInSpace.
+  let calls1 : Array[String] = []
+  let one_sp = LittleZanState::{
+    ..lz_sample_state(false),
+    target_space_id: "sp-only",
+    spaces: [LittleZanSpace::{ id: "sp-only", name: "Solo", icon: "icon:star", accent_rgba: 0x059669FFL, active: true }],
+  }
+  let (t1, _, _) = lz_mount(one_sp, calls=calls1)
+  t1.click(view::Role::Button, label="Choose Space")
+  t1.run_for(200.0)
+  t1.draw()
+  debug_assert(calls1.contains("menu:open:66"), "1-space menu height must be 66: \{calls1.join(", ")}")
+  t1.key(ui::key_code_enter)
+  t1.run_for(60.0)
+  debug_assert(calls1.contains("openInSpace:sp-only"), "Enter on sole Space fires openInSpace:sp-only")
+  t1.dispose()
+}
+
+test "little_zan_bar: Ctrl+O/Ctrl+W non-mac, copy feedback + early dispose, mid-exit reduced_motion, menuCloseSeq & rapid reopen" {
+  let calls : Array[String] = []
+  let (t, st, menu_open) = lz_mount(lz_sample_state(false, is_mac=false, lead=0.0, trail=138.0), w=600.0, h=300.0, calls=calls)
+  t.run_for(120.0)
+  t.draw()
+
+  debug_assert(t.find("Ctrl+O") is Some(_), "non-mac displays Ctrl+O")
+  debug_assert(t.find("⌘O") is None, "non-mac hides ⌘O")
+
+  // Real Ctrl+O and Ctrl+W keyboard shortcuts when is_mac=false.
+  calls.clear()
+  t.key(ui::key_of_char('o'), mods=ui::mod_ctrl)
+  debug_assert(calls.contains("openInSpace:sp-personal"), "Ctrl+O opens target Space on non-mac")
+  calls.clear()
+  t.key(ui::key_of_char('w'), mods=ui::mod_ctrl)
+  debug_assert(calls.contains("close"), "Ctrl+W closes Little Zan on non-mac")
+
+  // Copy URL feedback + 0Hz settle.
+  calls.clear()
+  t.click(view::Role::Button, label="Copy URL")
+  t.draw()
+  debug_assert(calls.contains("copyUrl") && t.query(view::Role::Button, label="Copied URL") is Some(_), "Copy URL feedback shown")
+  t.run_for(1600.0)
+  t.draw()
+  debug_assert(t.query(view::Role::Button, label="Copy URL") is Some(_), "Copy URL feedback resets")
+  lz_assert_zero_hz(t, "copy feedback")
+
+  // Scrim close settles on real layer unmount (NOT immediately at 16ms, YES after exit animation finishes).
+  t.click(view::Role::Button, label="Choose Space")
+  t.run_for(200.0)
+  calls.clear()
+  t.tap_once(20.0, 200.0)
+  t.frame(ms=16.0)
+  debug_assert(!calls.contains("menu:close:0"), "mid-exit should not prematurely collapse host surface: \{calls.join(", ")}")
+  t.run_for(180.0)
+  t.draw()
+  debug_assert(calls.length() == 1 && calls[0] == "menu:close:0", "real layer unmount notifies host exactly once: \{calls.join(", ")}")
+  lz_assert_zero_hz(t, "scrim unmount")
+
+  // Rapid close-then-reopen mid-exit must NEVER emit a stale close notification!
+  t.click(view::Role::Button, label="Choose Space")
+  t.run_for(200.0)
+  calls.clear()
+  t.tap_once(20.0, 200.0)
+  t.frame(ms=30.0)
+  t.click(view::Role::Button, label="Choose Space")
+  t.run_for(220.0)
+  t.draw()
+  debug_assert(menu_open.untracked(), "rapid reopen keeps menu open")
+  debug_assert(!calls.contains("menu:close:0"), "rapid reopen must not emit stale menu:close:0: \{calls.join(", ")}")
+
+  // Mid-exit reduced_motion toggle immediately settles host close once.
+  calls.clear()
+  t.tap_once(20.0, 200.0)
+  t.frame(ms=20.0)
+  debug_assert(!calls.contains("menu:close:0"), "still mid-exit before reduced_motion flips")
+  ui::set_reduced_motion(Some(true))
+  t.draw()
+  debug_assert(calls.length() == 1 && calls[0] == "menu:close:0", "mid-exit reduced_motion settles host close immediately: \{calls.join(", ")}")
+  t.run_for(180.0)
+  t.draw()
+  debug_assert(calls.length() == 1, "no duplicate close after reduced_motion settle: \{calls.join(", ")}")
+  ui::set_reduced_motion(None)
+
+  // Mid-exit menuCloseSeq settles immediately (canceling pending keepFocus) without double-emitting.
+  t.click(view::Role::Button, label="Choose Space")
+  t.run_for(200.0)
+  calls.clear()
+  t.key(ui::key_escape)
+  t.frame(ms=20.0)
+  debug_assert(calls.length() == 0, "Escape exit still animating before menuCloseSeq")
+  st.set(LittleZanState::{ ..st.untracked(), menu_close_seq: 2 })
+  t.draw()
+  debug_assert(calls.length() == 1 && calls[0] == "menu:close:0", "mid-exit menuCloseSeq settles without keepFocus: \{calls.join(", ")}")
+  t.run_for(180.0)
+  t.draw()
+  debug_assert(calls.length() == 1, "no duplicate close after mid-exit menuCloseSeq: \{calls.join(", ")}")
+
+  // Repeated copy clicks followed by immediate dispose must clean up timers without crash.
+  t.click(view::Role::Button, label="Copy URL")
+  t.click(view::Role::Button, label="Copied URL")
+  t.dispose()
+}
+
+test "little_zan_bar: WCAG AA space accent ink holds >= 4.8:1 across rest, hover, and press grounds in Light & Dark" {
+  let accents : Array[Int64] = [0xFFEE00FFL, 0x66EEFFFFL, 0x112244FFL, 0xD94A38FFL, 0x34C759FFL, 0xFF9500FFL, 0x000000FFL, 0xFFFFFFFFL]
+  for dark in [false, true] {
+    let pill = little_zan_pill_bg(dark)
+    let pill_h = lg::over(pill, little_zan_pill_wash(dark, false))
+    let pill_p = lg::over(pill, little_zan_pill_wash(dark, true))
+    let menu = little_zan_menu_bg(dark)
+    let menu_h = lg::over(menu, lg::alpha(lg::surface_for(dark).ink, 0.09))
+    for acc in accents {
+      let ink = little_zan_space_ink(acc, dark)
+      for g in [pill, pill_h, pill_p, menu, menu_h] {
+        let r = lz_contrast_ratio(ink, g)
+        debug_assert(r >= 4.8, "dark=\{dark} acc=\{acc} ground=\{g}: ink ratio must be >= 4.8, got \{r}")
+      }
+    }
+  }
+}
