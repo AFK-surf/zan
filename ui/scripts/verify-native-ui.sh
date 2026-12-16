@@ -115,10 +115,30 @@ SANITIZE_FLAGS=()
 if [ "$(uname -s)" = "Darwin" ] || [ "$(uname -s)" = "Linux" ]; then
   SANITIZE_FLAGS=(-fsanitize=address,undefined -fno-omit-frame-pointer)
 fi
-GATE_DIR="$(mktemp -d -t zan_cpp20_tests.XXXXXX)"
+GATE_DIR=""
+if [ "$(uname -s)" = "Linux" ] && [ -d /dev/shm ] && [ -w /dev/shm ]; then
+  SHM_AVAIL_KB="$(df -Pk /dev/shm 2>/dev/null | awk 'NR==2 { print $4 }')"
+  if [ "${SHM_AVAIL_KB:-0}" -ge 524288 ] 2>/dev/null; then
+    CANDIDATE_DIR="$(mktemp -d /dev/shm/zan_cpp20_tests.XXXXXX)"
+    printf '#!/bin/sh\nexit 0\n' > "$CANDIDATE_DIR/.exec_probe"
+    chmod +x "$CANDIDATE_DIR/.exec_probe"
+    if "$CANDIDATE_DIR/.exec_probe" 2>/dev/null; then
+      rm -f "$CANDIDATE_DIR/.exec_probe"
+      GATE_DIR="$CANDIDATE_DIR"
+    else
+      rm -rf "$CANDIDATE_DIR"
+    fi
+  fi
+fi
+if [ -z "$GATE_DIR" ]; then
+  GATE_DIR="$(mktemp -d -t zan_cpp20_tests.XXXXXX)"
+fi
+GATE_TMP="$GATE_DIR/tmp"
+mkdir -p "$GATE_TMP"
 # Auto-discover and run all independent C++20 (*.cc) and Python (*_test.py) offline unit
-# tests in parallel (bounded by CPU count), preserving deterministic output ordering.
-ROOT="$ROOT" CXX="$CXX_BIN" GATE_DIR="$GATE_DIR" \
+# tests in parallel (bounded by CPU count), scheduling longest harnesses first while
+# preserving deterministic discovery-order output.
+ROOT="$ROOT" CXX="$CXX_BIN" GATE_DIR="$GATE_DIR" TMPDIR="$GATE_TMP" \
 SANITIZE_FLAGS_STR="${SANITIZE_FLAGS[*]:-}" python3 - <<'PY'
 import glob, os, subprocess, sys
 from concurrent.futures import ThreadPoolExecutor
@@ -133,6 +153,15 @@ extra_cc_srcs = {
     "profile_gate_test.cc": [f"{root}/engine/overlay/chrome/browser/ui/zan/zan_profile_gate.cc"],
     "peek_motion_policy_test.cc": [f"{root}/engine/overlay/chrome/browser/ui/zan/zan_peek_motion_policy.cc"],
 }
+# Start the slowest harnesses first (matching ui/scripts/run_win_tests.py) so they do not
+# tail-run alone on one core after shorter tests finish.
+RUN_FIRST = (
+    "updater_wire_parity_test.py",
+    "vts_hover_probe_test.py",
+    "multiprofile_ux_test.py",
+    "inset_corner_masks_test.py",
+    "tab_batch_host_test.py",
+)
 cc_tests = sorted(glob.glob(f"{root}/ui/scripts/*_test.cc"))
 py_tests = sorted(glob.glob(f"{root}/ui/scripts/*_test.py"))
 
@@ -142,9 +171,13 @@ for src in cc_tests:
     name = base[:-3]
     out_bin = os.path.join(gate_dir, name)
     srcs = [*extra_cc_srcs.get(base, []), src]
-    tasks.append((name, [[*base_cxx, *srcs, "-o", out_bin], [out_bin]]))
+    tasks.append((name, src, [[*base_cxx, *srcs, "-o", out_bin], [out_bin]]))
 for script in py_tests:
-    tasks.append((os.path.basename(script)[:-3], [[sys.executable, script]]))
+    tasks.append((os.path.basename(script)[:-3], script, [[sys.executable, script]]))
+
+def start_order(item):
+    base = os.path.basename(item[1])
+    return (RUN_FIRST.index(base) if base in RUN_FIRST else len(RUN_FIRST)), -os.path.getsize(item[1])
 
 def run_task(item):
     name, cmds = item
@@ -164,8 +197,13 @@ def run_task(item):
     return (name, 0, "".join(out_chunks))
 
 workers = max(1, min(os.cpu_count() or 2, 4))
+indexed = list(enumerate(tasks))
 with ThreadPoolExecutor(max_workers=workers) as pool:
-    results = list(pool.map(run_task, tasks))
+    futures = {
+        idx: pool.submit(run_task, (name, cmds))
+        for idx, (name, _, cmds) in sorted(indexed, key=lambda pair: start_order(pair[1]))
+    }
+    results = [futures[idx].result() for idx in range(len(tasks))]
 
 failed = False
 for name, rc, output in results:
