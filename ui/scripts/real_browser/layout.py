@@ -142,11 +142,12 @@ def native_toolbar(browser, until, shown):
     def visible():
         if browser.desktop.find("Close Settings"):
             return None
-        if not shown and not browser.desktop.find("Address Bar"):
+        # Only the sidebar has an Address Bar Host. Search all windows because a member can take focus.
+        if not shown and not browser.desktop.find("Address Bar Host"):
             return None
         return True if browser.desktop.native_address_visible() == shown else None
 
-    wait_stable(browser, until, f"Chromium native address field visible={shown}", visible)
+    wait_stable(browser, until, f"native top address toolbar visible={shown}", visible)
 
 
 def set_toolbar(browser, until, shown):
