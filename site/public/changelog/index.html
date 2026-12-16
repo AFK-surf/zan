@@ -30,6 +30,28 @@
   </header>
 
   <main class="cl-list">
+    <article class="cl-entry" id="v0.5.4">
+      <div class="cl-meta">
+        <span class="cl-ver">v0.5.4</span>
+        <time class="cl-date" datetime="2026-12-16">December 16, 2026</time>
+        <span class="cl-chip">Chromium 160</span>
+      </div>
+      <h2 class="cl-summary">Little Zan, a native top address bar and smoother resizing on macOS</h2>
+      <ul class="cl-items">
+        <li><strong>Shared GPU on macOS (#613, #615, #617, #626, #631)</strong>: All seven native UI surfaces now share Chromium’s GPU process by default. Zan uses zero-copy CALayer compositing where available and keeps the last frame visible during resizing to prevent blank flashes. Removed the temporary GPU switches.</li>
+        <li><strong>Little Zan (#581, #583, #600)</strong>: Right-click a link and choose <code>Open with Little Zan</code> to open it in a separate small window. Choose a Space from the GPU-rendered top bar. To open links from other apps this way, turn on Little Zan in Settings. It’s off by default.</li>
+        <li><strong>Top Address Toolbar (#589, #601, #605)</strong>: The Arc-style address bar now sits in a frameless, GPU-rendered toolbar built into the browser window.</li>
+        <li><strong>Peek (#597, #620)</strong>: Peek opens without a header again. The card has 12pt corners and three round buttons floating along its right edge. Close it without a second confirmation.</li>
+        <li><strong>Spaces &amp; sidebar (#572, #575, #576, #580, #593, #609, #614)</strong>: Adjust saturation and grain against a background that follows light and dark mode. The icon grid gives emoji more room, and popovers share a consistent shadow. Hover over a Space heading to reveal its menu button or click outside a popover to dismiss it. Removed the right-hand Web App Sidebar and the collapsed icon rail.</li>
+        <li><strong>Windows &amp; shortcuts (#610, #612, #618, #619, #622)</strong>: Windows can shrink to 360 DIP with the sidebar hidden or 380 DIP with it visible, where content permits. On macOS, the traffic lights slide with the sidebar and return to position when you turn off the top toolbar. Fixed a crash when closing a window with the sidebar collapsed. Web pages now receive <code>F1</code> without opening Chrome Help.</li>
+        <li><strong>Windows compositing &amp; input (#565, #579, #584, #585, #595)</strong>: Chromium now composites sidebar and empty-page textures by default. Clicks reach the page as the compact header slides away, and clicking the Arc import card no longer drags the window. Updated Pion and Invar and retired the Win32 texture input workaround for IMEs.</li>
+        <li><strong>Favicons &amp; Chromium experiments (#582, #596, #633)</strong>: Zan can fetch icons by origin and display icons for <code>chrome://</code> pages and extensions. Disabled Chromium’s Canary field trial configuration at build time, along with <code>OmniboxEverywhere</code> and AIM.</li>
+        <li><strong>Updater (#578, #632)</strong>: Fixed update checks when macOS App Translocation launches Zan from a temporary location. Added the first pure Pion updater protocol package and tests against the Go implementation.</li>
+        <li><strong>3D cat &amp; website (#571, #588, #629)</strong>: The new 3D cat icon supports native macOS appearances. Try Peek, Boosts, Library, Space themes and Arc import in the interactive homepage tour. Download links now load from R2 before the page appears.</li>
+        <li><strong>Engine</strong>: Rebuilt <code>darwin-arm64</code> and <code>win32-x64</code> hosts on Chromium <code>160.0.8195.19</code> (<code>00a6dc52</code>) with Pion <code>434a5cd2</code>, Invar <code>c89e6f55</code> (#637) and <code>0.5.3 → 0.5.4</code> <code>.zdelta</code> patches (<code>12.0 MiB</code> macOS / <code>21.0 MiB</code> Windows).</li>
+      </ul>
+    </article>
+
     <article class="cl-entry" id="v0.5.3">
       <div class="cl-meta">
         <span class="cl-ver">v0.5.3</span>
