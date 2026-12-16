@@ -270,7 +270,14 @@ test "Blank page hides floating command card on overlay_open false->true->false 
       let otr = mode == 2
       let calls : Array[String] = []
       let store = SidebarStore::new(19210 + mode, fn(m, p) { calls.push(m + ":" + p) }, fn(_, _, _, _) { () })
-      let t = ui::Tester::tree(fn(root : view::View) -> Unit { build_ntp_view(root, store) }, w=1024.0, h=784.0, theme=lg::ui_theme)
+      let hole = signals::ref_new((0.0, 0.0, 0.0, 0.0))
+      let t = ui::Tester::tree(fn(root : view::View) -> Unit {
+        build_ntp_view(root, store, on_drag_around=Some(fn(vw, vh, x, y, w, h) {
+          if vw == 1024.0 && vh == 784.0 {
+            hole.v = (x, y, w, h)
+          }
+        }))
+      }, w=1024.0, h=784.0, theme=lg::ui_theme)
       let make_snap = fn(ov_json : String, omni_json : String) -> String {
         let base = ntp_zq_snap(dark, "", "", ov_json + omni_json)
         if otr {
@@ -287,6 +294,7 @@ test "Blank page hides floating command card on overlay_open false->true->false 
         t.draw()
       }
       let before_rect = t.get(view::Role::Region, label="Command Bar").rect
+      debug_assert(hole.v == before_rect, "drag exclusion follows the visible command bar")
       t.click(view::Role::TextField, label="Search or Enter URL")
       t.compose("に")
       t.draw()
@@ -300,6 +308,7 @@ test "Blank page hides floating command card on overlay_open false->true->false 
         debug_assert(t.query(view::Role::Region, label="Command Bar") is None, "mode=\{mode} intent=\{intent}: NTP card must hide while overlay is open")
         debug_assert(t.query(view::Role::TextField, label="Search or Enter URL") is None, "mode=\{mode} intent=\{intent}: NTP field must unmount while overlay is open")
         debug_assert(t.query(view::Role::Region, label="New Tab") is Some(_), "mode=\{mode} intent=\{intent}: NTP background canvas must remain mounted")
+        debug_assert(hole.v == (0.0, 0.0, 0.0, 0.0), "hidden card releases its drag exclusion")
         debug_assert(t.drags_window_at(512.0, 260.0), "mode=\{mode} intent=\{intent}: background stays draggable")
         debug_assert(t.contrast_faults().length() == 0, "mode=\{mode} intent=\{intent}: hidden card contrast=0")
       }
@@ -308,6 +317,7 @@ test "Blank page hides floating command card on overlay_open false->true->false 
       store.apply_snapshot(parse_snapshot_json(make_snap(",\"overlay\":{\"open\":false,\"seq\":1,\"intent\":\"newTab\",\"scope\":\"all\",\"initialQuery\":\"\"}", "")))
       t.draw()
       let after_rect = t.get(view::Role::Region, label="Command Bar").rect
+      debug_assert(hole.v == after_rect, "restored command bar is excluded again")
       debug_assert(
         (after_rect.0 - before_rect.0).abs() < 0.5 &&
         (after_rect.1 - before_rect.1).abs() < 0.5 &&

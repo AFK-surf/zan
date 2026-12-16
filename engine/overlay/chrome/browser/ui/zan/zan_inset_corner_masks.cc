@@ -297,6 +297,31 @@ void ZanEmptyCanvasView::SetCardRectInView(const InsetRect& card_in_view) {
   SchedulePaint();
 }
 
+void ZanEmptyCanvasView::SetFrameTheme(std::optional<FrameThemeSpec> theme) {
+  if (theme_ != theme) {
+    theme_ = std::move(theme);
+    has_painted_theme_ = false;
+    SchedulePaint();
+  }
+}
+
+void ZanEmptyCanvasView::SchedulePaintIfTextured() {
+  if (!GetVisible() || !theme_ || !theme_->IsTextured()) {
+    return;
+  }
+  gfx::Point origin;
+  gfx::Size win_size;
+  GetViewWindowCoordinates(this, &origin, &win_size);
+  if (!has_painted_theme_ || origin != last_paint_origin_ ||
+      win_size != last_paint_window_size_) {
+    SchedulePaint();
+  }
+}
+
+void ZanEmptyCanvasView::OnBoundsChanged(const gfx::Rect&) {
+  SchedulePaintIfTextured();
+}
+
 void ZanEmptyCanvasView::OnPaint(gfx::Canvas* canvas) {
   const int w = width();
   const int h = height();
@@ -343,6 +368,16 @@ void ZanEmptyCanvasView::OnPaint(gfx::Canvas* canvas) {
     shadow_flags.setColor(SK_ColorBLACK);
     shadow_flags.setLooper(looper.Detach());
     sk_canvas->drawRRect(card, shadow_flags);
+  }
+
+  if (theme_ && theme_->IsTextured()) {
+    gfx::ScopedCanvas scoped(canvas);
+    sk_canvas->clipRRect(card, SkClipOp::kIntersect, true);
+    GetViewWindowCoordinates(this, &last_paint_origin_, &last_paint_window_size_);
+    has_painted_theme_ = true;
+    PaintZanFrameTheme(canvas, *theme_, last_paint_origin_,
+                       last_paint_window_size_, GetLocalBounds());
+    return;
   }
 
   cc::PaintFlags flags;

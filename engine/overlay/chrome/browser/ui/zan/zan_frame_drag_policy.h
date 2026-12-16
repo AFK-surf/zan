@@ -30,6 +30,7 @@ struct FrameDragInput {
   bool widget_owned_by_anchor_hit = false;
   bool active_is_placeholder = false;
   bool empty_ntp_mounted = false;
+  bool empty_ntp_drag_hit = false;
   bool has_sidebar_resize_gap = false;
   bool is_in_split = false;
   bool has_split_resize_area = false;
@@ -51,6 +52,7 @@ struct FrameDragInput {
 // - All 8 DIP frame border gutters (top, right, bottom, left) around the
 //   active web card (or both split cards) return true.
 // - In empty placeholder state (`active_is_placeholder && !is_in_split`):
+//   - A texture reports its background strips, excluding the command bar.
 //   - When the native Invar `ntp` surface is mounted over `start_card_rect`,
 //     clicks inside `start_card_rect` stay `HTCLIENT` so the `ntp` surface
 //     handles its search input, suggestion rows, and `moves_window(true)`
@@ -79,7 +81,8 @@ constexpr bool ShouldTreatMultiContentsPointAsWindowCaption(
   }
   if (in.active_is_placeholder && !in.is_in_split) {
     return !in.empty_ntp_mounted ||
-           !in.start_card_rect.contains(in.point_x, in.point_y);
+           !in.start_card_rect.contains(in.point_x, in.point_y) ||
+           in.empty_ntp_drag_hit;
   }
   if (in.start_card_rect.contains(in.point_x, in.point_y)) {
     return false;

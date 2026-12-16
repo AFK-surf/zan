@@ -7,6 +7,7 @@
 #ifdef ZAN_TEST_ACTION_TRACE
 #include <stdio.h>
 #endif
+#include <math.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
@@ -729,6 +730,46 @@ void zan_bridge_set_drag_rect(int32_t surface_id,
   r.h = (float)h;
   g_hosts[surface_id].vtable.set_drag_rects(g_hosts[surface_id].host_ctx, &r,
                                             (w > 0.0 && h > 0.0) ? 1u : 0u);
+}
+
+// Publish disjoint strips in surface-local DIP. Invalid geometry clears
+// the previous regions so an interactive control never becomes a caption.
+void zan_bridge_set_drag_around_rect(int32_t surface_id,
+                                     double view_w, double view_h,
+                                     double x, double y, double w, double h) {
+  if (surface_id <= 0 || surface_id >= ZAN_MAX_SURFACES ||
+      !g_hosts[surface_id].active ||
+      !g_hosts[surface_id].vtable.set_drag_rects) {
+    return;
+  }
+  ZanInvarRect rects[4] = {0};
+  uint32_t count = 0;
+  if (view_w > 0 && view_h > 0 && view_w <= INT32_MAX && view_h <= INT32_MAX &&
+      isfinite(x) && isfinite(y) && isfinite(w) && isfinite(h) &&
+      isfinite(x + w) && isfinite(y + h)) {
+    const double left = x < 0 ? 0 : x;
+    const double top = y < 0 ? 0 : y;
+    const double right = x + w > view_w ? view_w : x + w;
+    const double bottom = y + h > view_h ? view_h : y + h;
+    if (right <= left || bottom <= top) {
+      rects[count++] = (ZanInvarRect){0, 0, (float)view_w, (float)view_h};
+    } else {
+      if (top > 0)
+        rects[count++] = (ZanInvarRect){0, 0, (float)view_w, (float)top};
+      if (bottom < view_h)
+        rects[count++] = (ZanInvarRect){0, (float)bottom, (float)view_w,
+                                        (float)(view_h - bottom)};
+      if (left > 0)
+        rects[count++] = (ZanInvarRect){0, (float)top, (float)left,
+                                        (float)(bottom - top)};
+      if (right < view_w)
+        rects[count++] = (ZanInvarRect){(float)right, (float)top,
+                                        (float)(view_w - right),
+                                        (float)(bottom - top)};
+    }
+  }
+  g_hosts[surface_id].vtable.set_drag_rects(g_hosts[surface_id].host_ctx,
+                                             rects, count);
 }
 
 // Synchronously discards active OS IME marked/composition text on an embedded

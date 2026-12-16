@@ -844,8 +844,10 @@ MultiContentsCaptionHitTestCallbacks() {
   return *map;
 }
 
-std::set<const void*>& EmptyNtpMountedViews() {
-  static base::NoDestructor<std::set<const void*>> views;
+using EmptyNtpViews = std::map<const void*, std::vector<FrameDragRect>>;
+
+EmptyNtpViews& EmptyNtpMountedViews() {
+  static base::NoDestructor<EmptyNtpViews> views;
   return *views;
 }
 
@@ -892,10 +894,27 @@ void SetEmptyNtpMountedForView(const void* multi_contents_view_key,
     return;
   }
   if (mounted) {
-    EmptyNtpMountedViews().insert(multi_contents_view_key);
+    EmptyNtpMountedViews().try_emplace(multi_contents_view_key);
   } else {
     EmptyNtpMountedViews().erase(multi_contents_view_key);
   }
+}
+
+void SetEmptyNtpDragRectsForView(const void* key,
+                                 std::vector<FrameDragRect> rects) {
+  auto& views = EmptyNtpMountedViews();
+  if (auto it = views.find(key); it != views.end()) {
+    it->second = std::move(rects);
+  }
+}
+
+bool IsPointInEmptyNtpDraggableRegion(const void* key, int x, int y) {
+  const auto& views = EmptyNtpMountedViews();
+  const auto it = views.find(key);
+  return it != views.end() &&
+         std::ranges::any_of(it->second, [x, y](const FrameDragRect& rect) {
+           return rect.contains(x, y);
+         });
 }
 
 bool IsEmptyNtpMountedForView(const void* multi_contents_view_key) {

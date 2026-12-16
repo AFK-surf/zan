@@ -31,7 +31,11 @@ bool IsTopToolbarHiddenByDefault() {
 
 bool IsWinTextureEmbedEnabled() {
   const auto* cmd = base::CommandLine::ForCurrentProcess();
+#if BUILDFLAG(IS_WIN)
+  return IsInvarUiEnabled() && !cmd->HasSwitch(kDisableZanWinTextureEmbedSwitch);
+#else
   return IsInvarUiEnabled() && cmd->HasSwitch(kZanWinTextureEmbedSwitch);
+#endif
 }
 
 bool IsWinTextureProbeEnabled() {

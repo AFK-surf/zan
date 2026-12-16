@@ -3267,7 +3267,10 @@ def run_flyout_present_now_probe(td: pathlib.Path) -> None:
     ntp_src = (ROOT / "engine/overlay/chrome/browser/ui/zan/zan_empty_ntp_controller.cc").read_text(encoding="utf-8")
     sidebar_header = (ROOT / "engine/overlay/chrome/browser/ui/zan/zan_invar_sidebar.h").read_text(encoding="utf-8")
     sync_decl = upto(sidebar_header, "bool AttachInvarNativeViewPlatform(", "void DetachInvarNativeViewPlatform(")
-    ntp_methods = upto(ntp_src, "void ZanEmptyNtpController::SyncMount()", "// static")
+    ntp_methods = upto(ntp_src, "bool ZanEmptyNtpController::IsShowing()", "void ZanEmptyNtpController::PushSnapshot(")
+    ntp_methods += upto(ntp_src, "bool ZanEmptyNtpController::IsShowingLegacyHwnd()", "void ZanEmptyNtpController::SyncTextureCornerRadii()")
+    ntp_methods += upto(ntp_src, "void ZanEmptyNtpController::OnTextureHalted()", "void ZanEmptyNtpController::ObserveTopbar()")
+    ntp_methods += upto(ntp_src, "void ZanEmptyNtpController::SyncMount()", "// static")
     shell_src = (ROOT / "engine/overlay/chrome/browser/ui/zan/zan_shell_view.cc").read_text(encoding="utf-8")
     mount_callback = upto(shell_src, "[](base::WeakPtr<ZanShellView> self, bool mounted)", ",\n          weak_factory_.GetWeakPtr()")
     detach = upto(win_src, "void DetachInvarNativeViewPlatform(", "void FocusInvarNativeViewPlatform(")
@@ -3296,6 +3299,7 @@ def run_flyout_present_now_probe(td: pathlib.Path) -> None:
 using UINT32 = uint32_t;
 #include "chrome/browser/ui/zan/zan_compact_header_policy.h"
 #include "chrome/browser/ui/zan/zan_win_layout_policy.h"
+#include "chrome/browser/ui/zan/zan_texture_embed_policy.h"
 
 namespace base {
 struct DictValue {
@@ -3542,6 +3546,8 @@ struct ZanShellView {
 
 struct ZanInvarLoader {
   bool loaded = true;
+  bool text_support = true;
+  bool HasTextureTextInputSupport() const { return text_support; }
   HWND view = nullptr;
   bool export_present_now = true;
   bool export_present_now_ex = false;
@@ -3681,7 +3687,34 @@ void FocusInvarNativeViewPlatform(views::NativeViewHost* host, void* view) {
   assert(host->GetWidget()->IsActive() && IsWindowVisible(view));
   g_events.push_back("focus");
 }
+bool IsWinTextureEmbedEnabled() { return true; }
 struct ZanEmptyNtpController {
+  struct Texture {
+    gfx::Rect bounds;
+    std::string snapshot;
+    bool frame = false;
+    int focus_count = 0;
+    bool has_committed_frame() const { return frame; }
+    void RequestFocus() { ++focus_count; }
+    bool recovering = false;
+    bool is_attached() const { return !recovering; }
+    bool is_recovering() const { return recovering; }
+    void SetBoundsRect(gfx::Rect rect) { bounds = rect; }
+    void PushSnapshot(const std::string& json) { snapshot = json; }
+  };
+  std::unique_ptr<Texture> texture_view_;
+  bool texture_fallback_ = false;
+  bool IsShowing() const;
+  bool IsShowingLegacyHwnd() const;
+  bool FocusFromShortcut();
+  void OnTextureHalted();
+  void OnTextureFrameChanged();
+  void SyncTextureCornerRadii() { assert(texture_view_); }
+  bool AttachTexture() {
+    texture_view_ = std::make_unique<Texture>();
+    return true;
+  }
+  void RemoveTexture(bool) { texture_view_.reset(); }
   int topbar_bottom_ = 0;
   struct Observation { void RunAndReset() {} } topbar_observation_;
   void ObserveTopbar() { topbar_bottom_ = 32; }
@@ -3706,6 +3739,7 @@ struct ZanEmptyNtpController {
   } is_fullscreen_;
   base::WeakPtrFactory<ZanEmptyNtpController> weak_factory_{this};
   bool OwnsView() const;
+  bool CanPushSnapshot() const;
   void SyncMount();
   bool Unmount(bool host_is_deleting = false);
   void PushCachedSnapshotLocked(bool force_push);
@@ -4043,6 +4077,36 @@ int main() {
   ntp->host_->widget = &w;
   ntp->host_->id = kZanEmptyNtpHostViewId;
   g_events.clear();
+  ntp->SyncMount();
+  assert(ntp->texture_view_ && !ntp->native_view_ && ntp->OwnsView());
+  assert(ntp->texture_view_->snapshot == "{}" && !ntp->topbar_bottom_);
+  ntp->host_->bounds = gfx::Rect(8, 8, 900, 600);
+  ntp->SyncBounds();
+  assert(ntp->texture_view_->bounds.width() == 900 && g_events.empty());
+  assert(!ntp->IsShowingLegacyHwnd() && ntp->FocusFromShortcut());
+  assert(ntp->focus_seq_ == 1 && ntp->pending_initial_focus_);
+  ntp->OnTextureFrameChanged();
+  assert(ntp->texture_view_->focus_count == 0);
+  ntp->texture_view_->frame = true;
+  ntp->OnTextureFrameChanged();
+  ntp->OnTextureFrameChanged();
+  assert(ntp->texture_view_->focus_count == 1 && !ntp->pending_initial_focus_);
+  ntp->texture_view_->recovering = true;
+  ntp->texture_view_->snapshot.clear();
+  ntp->SyncMount();
+  ntp->PushCachedSnapshotLocked(true);
+  assert(!ntp->OwnsView() && ntp->texture_view_->snapshot == "{}");
+  ntp->OnTextureHalted();
+  assert(!ntp->texture_view_ && ntp->texture_fallback_ && ntp->IsShowingLegacyHwnd());
+  assert((mounts == std::vector<bool>{true, false, true}));
+  ntp->OnTextureFrameChanged();
+  ntp->Unmount();
+  assert(!ntp->IsShowingLegacyHwnd());
+  mounts.clear();
+  g_events.clear();
+  ntp->texture_fallback_ = false;
+  ntp->host_->bounds = gfx::Rect();
+  loader->text_support = false;
   ntp->SyncMount();  // snapshot now, bounds later
   // No previous placement and empty bounds select kHide, never show/focus.
   assert(g_events == std::vector<std::string>{"hide"});

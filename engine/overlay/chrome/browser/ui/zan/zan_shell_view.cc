@@ -11,6 +11,7 @@
 #include "base/functional/callback_helpers.h"
 #include "base/strings/string_number_conversions.h"
 #include "base/strings/utf_string_conversions.h"
+#include "base/task/single_thread_task_runner.h"
 #include "build/build_config.h"
 #include "chrome/browser/ui/browser_commands.h"
 #if BUILDFLAG(IS_ANDROID) || BUILDFLAG(IS_CHROMEOS)
@@ -372,6 +373,10 @@ void ZanShellView::NotifyOverlaySnapshotUpdated(
 }
 
 #if BUILDFLAG(IS_WIN)
+bool ZanShellView::IsEmptyNtpShowingLegacyHwnd() const {
+  return empty_ntp_ && empty_ntp_->IsShowingLegacyHwnd();
+}
+
 void ZanShellView::OnSidebarSnapshotEncoded(const std::string& encoded_json) {
   if (invar_texture_view_) {
     invar_texture_view_->PushSnapshot(encoded_json);
@@ -419,10 +424,12 @@ void ZanShellView::SyncWinFlyoutTextureHost(ShadowFrameView* shadow) {
         win_flyout_texture_fallback_, flyout_top_corner_radius_dip_,
         flyout_bottom_corner_radius_dip_, kZanFlyoutMinCornerRadiusDip,
         invar_texture_view_->has_committed_frame(),
-        invar_texture_view_->is_recovering(), IsEmptyNtpShowing());
+        invar_texture_view_->is_recovering(), IsEmptyNtpShowingLegacyHwnd(),
+        /*allow_docked_texture=*/true,
+        ZanInvarLoader::Get()->HasTextureTextInputSupport());
   };
   FlyoutTexturePresentationPlan plan = compute_plan();
-  if (plan.should_attach_texture && GetWidget()) {
+  if (plan.should_attach_texture && invar_sidebar_ && GetWidget()) {
     invar_texture_view_->SetBoundsRect(content_bounds);
     if (!invar_texture_view_->AttachIfSupported()) {
       win_flyout_texture_fallback_ = true;
@@ -611,6 +618,24 @@ void ZanShellView::Layout(PassKey) {
   }
 }
 
+// Root resize and right-side movement can arrive in either order during
+// layout. Read the final coordinates once, including origin-only changes.
+void ZanShellView::ScheduleThemeBoundsNotification() {
+  if (theme_notification_pending_) {
+    return;
+  }
+  theme_notification_pending_ = true;
+  base::SingleThreadTaskRunner::GetCurrentDefault()->PostTask(
+      FROM_HERE, base::BindOnce([](base::WeakPtr<ZanShellView> self) {
+        if (self) {
+          self->theme_notification_pending_ = false;
+          if (self->GetWidget()) {
+            NotifyFrameThemeBoundsChanged(self->browser_);
+          }
+        }
+      }, weak_factory_.GetWeakPtr()));
+}
+
 void ZanShellView::OnBoundsChanged(const gfx::Rect& /*previous_bounds*/) {
   if (invar_sidebar_) {
     invar_sidebar_->OnHostBoundsChanged();
@@ -622,7 +647,7 @@ void ZanShellView::OnBoundsChanged(const gfx::Rect& /*previous_bounds*/) {
       last_sidebar_origin_ = origin;
       has_sidebar_origin_ = true;
       invar_sidebar_->ScheduleCoalescedSnapshot();
-      NotifyFrameThemeBoundsChanged(browser_);
+      ScheduleThemeBoundsNotification();
     }
   }
 }
@@ -716,7 +741,7 @@ void ZanShellView::OnViewBoundsChanged(views::View* observed_view) {
     if (invar_sidebar_) {
       invar_sidebar_->ScheduleCoalescedSnapshot();
     }
-    NotifyFrameThemeBoundsChanged(browser_);
+    ScheduleThemeBoundsNotification();
   }
 }
 

@@ -4,10 +4,12 @@
 #include <cstdint>
 #include <optional>
 #include <string>
+#include <vector>
 
 #include "base/functional/callback.h"
 #include "base/memory/stack_allocated.h"
 #include "chrome/browser/ui/zan/zan_empty_tab_policy.h"
+#include "chrome/browser/ui/zan/zan_frame_drag_policy.h"
 #include "chrome/browser/ui/zan/zan_frame_theme_policy.h"
 #include "chrome/browser/ui/zan/zan_sidebar_mode_policy.h"
 
@@ -212,6 +214,9 @@ bool IsMultiContentsPointInZanWindowCaption(const void* multi_contents_view_key,
 // whether empty-canvas dragging is handled natively inside `start_card_rect`.
 void SetEmptyNtpMountedForView(const void* multi_contents_view_key,
                                bool mounted);
+void SetEmptyNtpDragRectsForView(const void* key,
+                                 std::vector<FrameDragRect> rects);
+bool IsPointInEmptyNtpDraggableRegion(const void* key, int x, int y);
 bool IsEmptyNtpMountedForView(const void* multi_contents_view_key);
 
 }  // namespace zan
