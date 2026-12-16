@@ -20,6 +20,8 @@ import tempfile
 import zlib
 from pathlib import Path
 
+from cpp_host_harness import cxx_command
+
 ROOT = Path(__file__).resolve().parents[2]
 HEADER = ROOT / "engine" / "overlay" / "chrome" / "browser" / "ui" / "zan" / "zan_frame_theme_policy.h"
 
@@ -279,7 +281,7 @@ int main() {
         exe = Path(td) / "probe"
         src.write_text(probe_cpp, encoding="utf-8")
         subprocess.run(
-            [cxx, "-std=c++20", "-Wall", "-Wextra", "-Werror",
+            [*cxx_command(cxx), "-std=c++20", "-Wall", "-Wextra", "-Werror",
              f"-I{ROOT / 'engine' / 'overlay'}", str(src), "-o", str(exe)],
             check=True,
         )

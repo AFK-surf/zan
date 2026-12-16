@@ -5,6 +5,8 @@ import subprocess
 import sys
 import tempfile
 
+from cpp_host_harness import cxx_command
+
 root = pathlib.Path(__file__).resolve().parents[2]
 zan = root / "engine/overlay/chrome/browser/ui/zan"
 header = (zan / "zan_invar_sidebar.h").read_text()
@@ -23,7 +25,7 @@ with tempfile.TemporaryDirectory() as tmp:
                     'zan::FinishPopupPointerPlatform(nullptr,false); zan::ResetPopupPointerPlatform(nullptr); '
                     'return zan::PointerStartedInSidebarPlatform(nullptr,false); }')
     exe = work / "probe"
-    subprocess.run([cxx, "-std=c++20", "-I"+tmp, str(main),
+    subprocess.run([*cxx_command(cxx), "-std=c++20", "-I"+tmp, str(main),
                     str(zan / "zan_invar_view_stub.cc"), "-o", str(exe)], check=True)
     subprocess.run([str(exe)], check=True)
     if sys.platform == "darwin":
@@ -34,7 +36,7 @@ with tempfile.TemporaryDirectory() as tmp:
         for entry, end in [("mouseDown", "mouseDragged"), ("rightMouseDown", "rightMouseUp")]:
             pos = invar.index("- (void)"+entry+":(NSEvent *)e {")
             (work / (entry+".inc")).write_text(invar[pos:invar.index("- (void)"+end+":",pos)])
-        subprocess.run([cxx, "-std=c++20", "-fobjc-arc", "-Wall", "-Wextra", "-Werror",
+        subprocess.run([*cxx_command(cxx), "-std=c++20", "-fobjc-arc", "-Wall", "-Wextra", "-Werror",
                         "-I"+tmp, "-I"+str(root / "engine/overlay"), "-framework", "Cocoa",
                         "-x", "objective-c++", str(pathlib.Path(__file__).with_suffix(".inc")),
                         "-o", str(exe)], check=True)

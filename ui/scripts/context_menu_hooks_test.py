@@ -4,6 +4,8 @@ from pathlib import Path
 import subprocess
 import tempfile
 
+from cpp_host_harness import cxx_command
+
 ROOT = Path(__file__).resolve().parents[2]
 WIDGET = ROOT / "engine/overlay/chrome/browser/ui/zan/zan_context_menu_widget.cc"
 
@@ -88,6 +90,6 @@ if __name__ == "__main__":
         src = Path(work) / "context_menu_hooks.cc"
         exe = src.with_suffix("")
         src.write_text(generate())
-        subprocess.run([os.environ.get("CXX", "c++"), "-std=c++20", "-Wall", "-Wextra", "-Werror",
+        subprocess.run([*cxx_command(os.environ.get("CXX", "c++")), "-std=c++20", "-Wall", "-Wextra", "-Werror",
                         "-I" + str(ROOT / "engine/overlay"), str(src), "-o", str(exe)], check=True)
         subprocess.run([str(exe)], check=True)

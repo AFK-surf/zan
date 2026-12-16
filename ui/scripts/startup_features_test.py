@@ -4,6 +4,8 @@ from pathlib import Path
 import subprocess
 import tempfile
 
+from cpp_host_harness import cxx_command
+
 root = Path(__file__).resolve().parents[2]
 patch = (root / "engine/patches/0001-startup-and-crash.patch").read_text()
 start = patch.index("+  // ZAN_AUTO_PIP_FEATURE")
@@ -72,6 +74,6 @@ with tempfile.TemporaryDirectory() as d:
     path = Path(d) / "startup.cc"
     path.write_text(cpp)
     exe = path.with_suffix("")
-    subprocess.run([os.environ.get("CXX", "c++"), "-std=c++20", "-Wall", "-Wextra",
+    subprocess.run([*cxx_command(os.environ.get("CXX", "c++")), "-std=c++20", "-Wall", "-Wextra",
                     "-Werror", str(path), "-o", str(exe)], check=True)
     subprocess.run([str(exe)], check=True)

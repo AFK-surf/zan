@@ -3,7 +3,9 @@
 
 from __future__ import annotations
 
+from pathlib import Path
 import sys
+import tempfile
 from unittest import mock
 
 import cpp_host_harness as harness
@@ -70,9 +72,47 @@ def test_platform_helpers() -> None:
         assert harness.exe_name("probe") == "probe"
 
 
+def test_linker_flags() -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        compiler = str(Path(tmp) / "clang++")
+        linker = Path(tmp) / "ld.lld"
+        with mock.patch.object(sys, "platform", "linux"), mock.patch.object(
+            harness, "is_clang", return_value=True
+        ) as clang, mock.patch.object(harness.shutil, "which", return_value=None) as which:
+            assert harness.linker_flags(compiler + ".exe") == []
+            clang.assert_not_called()
+            assert harness.linker_flags(compiler) == []
+            linker.mkdir()
+            assert harness.linker_flags(compiler) == []
+            linker.rmdir()
+            linker.touch()
+            with mock.patch.object(harness.os, "access", return_value=False):
+                assert harness.linker_flags(compiler) == []
+            linker.chmod(0o755)
+            which.reset_mock()
+            assert harness.cxx_command(compiler) == [compiler, "-fuse-ld=lld"]
+            which.assert_not_called()
+            which.return_value = str(linker)
+            assert harness.linker_flags("clang++") == ["-fuse-ld=lld"]
+            which.assert_called_once_with("ld.lld")
+            clang.return_value = False
+            assert harness.linker_flags("g++") == []
+
+        with mock.patch.object(sys, "platform", "darwin"), mock.patch.object(harness, "is_clang") as clang:
+            (Path(tmp) / "lld-link.exe").touch()
+            assert harness.linker_flags(compiler) == []
+            assert harness.linker_flags(compiler + ".exe") == []
+            clang.assert_not_called()
+
+
 def test_compile_and_run() -> None:
     code = r'''
 #include <iostream>
+#if defined(__linux__) && defined(__clang__)
+#if !__has_feature(address_sanitizer) || !__has_feature(undefined_behavior_sanitizer)
+#error "Linux Clang host tests must enable ASan and UBSan"
+#endif
+#endif
 #include "mock_dep.h"
 
 int main(int argc, char**) {
@@ -96,8 +136,9 @@ def main() -> int:
     test_extract_slice()
     test_extract_braced()
     test_platform_helpers()
+    test_linker_flags()
     test_compile_and_run()
-    print("CPP_HOST_HARNESS_TEST_OK (4 suites passed)")
+    print("CPP_HOST_HARNESS_TEST_OK (5 suites passed)")
     return 0
 
 

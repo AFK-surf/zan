@@ -5,6 +5,8 @@ import subprocess
 import sys
 import tempfile
 
+from cpp_host_harness import cxx_command
+
 root = pathlib.Path(__file__).resolve().parents[2]
 src = (root / "engine/overlay/chrome/browser/ui/zan/zan_overlay_widget.cc").read_text()
 
@@ -60,7 +62,7 @@ with tempfile.TemporaryDirectory() as tmp:
         .split("  widget_->SetBounds(", 1)[1].split(");", 1)[0]
     )
     exe = path / "popup_host_test"
-    subprocess.run([os.environ.get("CXX", "clang++"), "-std=c++20", "-Wall", "-Wextra",
+    subprocess.run([*cxx_command(os.environ.get("CXX", "clang++")), "-std=c++20", "-Wall", "-Wextra",
                     "-Werror", "-I" + str(path), "-I" + str(root / "engine/overlay"),
                     "-x", "c++", str(pathlib.Path(__file__).with_suffix(".inc")),
                     "-o", str(exe)], check=True)
@@ -74,7 +76,7 @@ with tempfile.TemporaryDirectory() as tmp:
         (path / "dispatch.inc").write_text(
             mac[mac.index("namespace {"):mac.index("bool InvarNativeViewHasFocusPlatform")]
         )
-        subprocess.run([os.environ.get("CXX", "clang++"), "-std=c++20", "-fobjc-arc",
+        subprocess.run([*cxx_command(os.environ.get("CXX", "clang++")), "-std=c++20", "-fobjc-arc",
                         "-Wall", "-Wextra", "-Werror", "-I" + str(path), "-x", "objective-c++",
                         str(root / "ui/scripts/popup_mouse_dispatch_test.inc"),
                         "-framework", "Cocoa", "-o", str(exe)], check=True)

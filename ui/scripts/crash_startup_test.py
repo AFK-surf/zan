@@ -6,6 +6,7 @@ import subprocess
 import sys
 import tempfile
 
+from cpp_host_harness import cxx_command
 from patch_sources import patch_source
 from store_io_test import HARNESS_CODE
 
@@ -509,7 +510,7 @@ with tempfile.TemporaryDirectory() as tmp:
     cpp = Path(tmp) / "startup.cc"
     cpp.write_text(source)
     exe = Path(tmp) / "startup"
-    subprocess.run([os.environ.get("CXX", "clang++"), "-std=c++20", "-I", str(OVERLAY),
+    subprocess.run([*cxx_command(os.environ.get("CXX", "clang++")), "-std=c++20", "-I", str(OVERLAY),
                     str(cpp), "-o", str(exe)], check=True)
     subprocess.run([str(exe)], cwd=tmp, check=True)
 print("CRASH_STARTUP_HOST_PASS")

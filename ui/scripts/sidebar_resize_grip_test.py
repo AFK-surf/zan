@@ -5,6 +5,8 @@ import re
 import subprocess
 import tempfile
 
+from cpp_host_harness import cxx_command
+
 ROOT = Path(__file__).resolve().parents[2]
 ZAN = ROOT / "engine/overlay/chrome/browser/ui/zan"
 MOCK = "sidebar_resize_grip_mock.h"
@@ -27,6 +29,6 @@ if __name__ == "__main__":
         src = work / "sidebar_resize_grip_test.cc"
         exe = work / "sidebar_resize_grip_test"
         src.write_text(f'#include "{MOCK}"\n' + test, encoding="utf-8")
-        subprocess.run([os.environ.get("CXX", "c++"), "-std=c++20", "-I" + str(work),
+        subprocess.run([*cxx_command(os.environ.get("CXX", "c++")), "-std=c++20", "-I" + str(work),
                         "-I" + str(ROOT / "engine/overlay"), str(src), "-o", str(exe)], check=True)
         subprocess.run([str(exe)], check=True)

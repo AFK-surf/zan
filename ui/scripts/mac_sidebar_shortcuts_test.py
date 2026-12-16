@@ -4,6 +4,7 @@ from pathlib import Path
 import subprocess
 import tempfile
 
+from cpp_host_harness import cxx_command
 from patch_sources import patch_source
 
 
@@ -188,7 +189,7 @@ with tempfile.TemporaryDirectory() as tmp:
     src = Path(tmp) / "shortcuts.cc"
     exe = Path(tmp) / "shortcuts.exe"
     src.write_text(probe, encoding="utf-8")
-    subprocess.run([os.environ.get("CXX", "clang++"), "-std=c++20", "-Wall",
+    subprocess.run([*cxx_command(os.environ.get("CXX", "clang++")), "-std=c++20", "-Wall",
                     "-Wextra", "-Werror", str(src), "-o", str(exe)], check=True)
     subprocess.run([str(exe)], check=True)
 print("mac_sidebar_shortcuts_test: PASS (Cmd+S, Shift+Cmd+S, menus, Route D, dispatch, fallback)")
