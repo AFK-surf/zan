@@ -1,10 +1,4 @@
-// Progressive enhancement for the Zan site. Without this file every page is complete: the links are the downloads
-// fragment's, the tour shows its first step, and cat.js independently animates the hero.
-//   1. Downloads: the visitor's platform first; retry the same-origin R2 proxy only on a static page
-//      (/r/latest.json), falling back to /downloads.json.
-//   2. The tour: the step in the middle of the viewport is the one the window piece shows.
-//   3. Motion (only without prefers-reduced-motion): GSAP and ScrollTrigger, same-origin, loaded after the page,
-//      for the night parallax and the tour's small sequences. Everything pauses off screen.
+// Pages supplies live downloads when available. Retry on static pages only.
 (function () {
   "use strict";
 
@@ -59,39 +53,27 @@
     }).catch(function () {});
   }
 
-  // ── 2. The tour ─────────────────────────────────────────────────────
-  var zw = document.querySelector("[data-zw]");
-  var steps = Array.prototype.slice.call(document.querySelectorAll(".step[data-step]"));
   var reduced = window.matchMedia("(prefers-reduced-motion: reduce)");
-  var onStep = null; // set by the motion layer: told each step change
-
-  function setStep(name) {
-    if (!zw || zw.getAttribute("data-step") === name) return;
-    zw.setAttribute("data-step", name);
-    steps.forEach(function (s) { s.classList.toggle("is-current", s.getAttribute("data-step") === name); });
-    if (onStep) onStep(name);
+  var hero = document.querySelector(".hero");
+  if (hero) {
+    var invert = hero.querySelector(".invert");
+    var freeze = hero.querySelector(".freeze");
+    invert.hidden = false;
+    invert.onclick = function () {
+      invert.setAttribute("aria-pressed", hero.classList.toggle("inverted"));
+    };
+    if ("IntersectionObserver" in window) {
+      hero.classList.add("running");
+      new IntersectionObserver(function (entries) {
+        hero.classList.toggle("visible", entries[0].isIntersecting);
+      }).observe(hero);
+      freeze.onclick = function () { freeze.setAttribute("aria-pressed", hero.classList.toggle("paused")); };
+      freeze.hidden = reduced.matches;
+      reduced.addEventListener("change", function () { freeze.hidden = reduced.matches; });
+    }
   }
 
-  if (zw && steps.length && "IntersectionObserver" in window) {
-    root.classList.add("js-tour");
-    steps[0].classList.add("is-current");
-    var stepIo = new IntersectionObserver(function (entries) {
-      entries.forEach(function (e) {
-        if (e.isIntersecting) setStep(e.target.getAttribute("data-step"));
-      });
-    }, { rootMargin: "-50% 0px -50% 0px" });
-    steps.forEach(function (s) { stepIo.observe(s); });
-  }
-
-  // The night stars twinkle only while the night is on screen.
-  var night = document.querySelector(".night");
-  if (night && "IntersectionObserver" in window) {
-    new IntersectionObserver(function (entries) {
-      night.classList.toggle("is-live", entries[0].isIntersecting);
-    }).observe(night);
-  }
-
-  // ── 3. Motion ───────────────────────────────────────────────────────
+  // Motion is optional. The scene buttons work independently of GSAP.
   function load(src) {
     return new Promise(function (resolve, reject) {
       var s = document.createElement("script");
@@ -104,99 +86,241 @@
   }
 
   function startMotion() {
-    if (reduced.matches || !window.Promise) return;
-    load("/assets/vendor/gsap-3.15.1.min.js")
-      .then(function () { return load("/assets/vendor/ScrollTrigger-3.15.1.min.js"); })
-      .then(motion)
-      .catch(function () {});
+    if (!window.Promise || !window.IntersectionObserver) return;
+    if (reduced.matches) {
+      reduced.addEventListener("change", startMotion, { once: true });
+      return;
+    }
+    // Fetch in parallel. async=false preserves execution order.
+    Promise.all([
+      load("/assets/vendor/gsap-3.15.1.min.js"),
+      load("/assets/vendor/ScrollTrigger-3.15.1.min.js")
+    ]).then(motion).catch(function () {});
+  }
+
+  var tour = document.querySelector(".tour");
+  if (!tour) return;
+  var stage = tour.querySelector(".tour-body");
+  var zw = tour.querySelector("[data-zw]");
+  var pointer = zw.querySelector(".zw-pointer");
+  var origin = zw.querySelector(".pin");
+  var cargo = origin.cloneNode(true);
+  cargo.className = "row cargo";
+  zw.append(cargo);
+  var nav = tour.querySelector("nav");
+  var captions = Array.from(tour.querySelectorAll(".captions p"));
+  var query = zw.querySelector(".pal-q").firstChild;
+  var labels = ["sidebar", "compact", "spaces", "split", "palette"];
+  var spaces = zw.querySelector(".zw-spaces");
+  var icons = zw.querySelector(".zw-ess");
+  var side = zw.querySelector(".zw-side");
+  var pages = zw.querySelector(".zw-page");
+  var guide = zw.querySelector(".guide");
+  var sheet = guide.querySelector(".guide-sheet");
+  var river = guide.querySelector(".river");
+  var title = guide.querySelector(".guide-name");
+  var map = zw.querySelector(".map");
+  var routes = map.querySelectorAll(".route");
+  var layout, progress = .1;
+  var buttons = captions.map(function (text, i) {
+    var button = document.createElement("button");
+    button.setAttribute("aria-label", text.querySelector("b").textContent);
+    button.setAttribute("aria-pressed", i === 0);
+    text.hidden = i !== 0;
+    button.onclick = function () { select(i); };
+    nav.querySelector(".stops").append(button);
+    return button;
+  });
+  nav.firstElementChild.onclick = function () { select((scene(progress) + 4) % 5); };
+  nav.lastElementChild.onclick = function () { select((scene(progress) + 1) % 5); };
+  nav.hidden = false;
+  root.classList.add("js-tour");
+
+  function range(t, start, end) {
+    return Math.max(0, Math.min(1, (t - start) / (end - start)));
+  }
+
+  // Stops are centred at 10%, 30%, ... of the sticky travel.
+  function time(p) {
+    var t = Math.max(0, Math.min(4, p * 5 - .5));
+    if (Math.abs(t - Math.round(t)) < .003) return Math.round(t);
+    var u = t - Math.floor(t);
+    return Math.floor(t) + u * u * (3 - 2 * u);
+  }
+  function scene(p) {
+    var t = time(p);
+    return t < 2.66 ? Math.min(2, Math.round(t)) : Math.round(t);
+  }
+  function select(i) {
+    var p = (i + .5) / labels.length;
+    if (layout.travel) {
+      window.scrollTo({ top: layout.start + p * layout.travel, behavior: "smooth" });
+    } else {
+      window.scrollTo(0, layout.start);
+      layout.y = window.scrollY;
+      show(p);
+    }
+  }
+
+  function scroll() {
+    layout.y = window.scrollY;
+    if (layout.travel) show(range(layout.y, layout.start, layout.start + layout.travel));
+  }
+
+  // Classify the reading point against the PREVIOUS layout, before the
+  // sticky spacer changes. The tail is relative to the next section.
+  function measure() {
+    var prev = layout;
+    // A fragment jump can precede its scroll event. Use the previous
+    // reading only if a shorter document has clamped it at the bottom.
+    var y = window.scrollY;
+    if (prev && y < prev.y && y + innerHeight >= root.scrollHeight - 1) y = prev.y;
+    var tall = innerHeight >= 620;
+    root.classList.toggle("scrolling", tall && !reduced.matches);
+    var height = zw.clientHeight;
+    var top = icons.offsetTop;
+    var start = tour.offsetTop;
+    var end = start + tour.offsetHeight;
+    layout = {
+      hero: hero.offsetHeight, start: start, end: end, travel: end - start - stage.offsetHeight,
+      width: zw.clientWidth, height: height, rail: side.offsetWidth,
+      page: pages.clientWidth, divider: map.offsetWidth + pages.offsetLeft,
+      row: spaces.offsetTop + origin.offsetTop, left: side.clientLeft + spaces.offsetLeft,
+      phone: innerWidth <= 760,
+      zoom: tall && innerWidth > 760 ? (top - 8) / (height - top) : 0
+    };
+    var p = progress;
+    if (prev && (start !== prev.start || end !== prev.end || layout.travel !== prev.travel)) {
+      // Without a sticky spacer the whole stage represents the selected
+      // scene. Only the next section marks the end of that reading point.
+      var past = prev.travel ? y > prev.start + prev.travel + 1 : y >= prev.end - .5;
+      if (past) y += end - prev.end;
+      else if (y >= prev.start - 1) {
+        if (prev.travel) p = range(y, prev.start, prev.start + prev.travel);
+        if (!layout.travel) p = (scene(p) + .5) / labels.length;
+        y = start + layout.travel * p;
+      } else if (y > 0) y = Math.max(0, y + start - prev.start);
+      if (Math.abs(y - window.scrollY) > .5) window.scrollTo(0, y);
+    }
+    layout.y = window.scrollY;
+    show(layout.travel ? range(layout.y, start, start + layout.travel) : p, true);
+  }
+
+  function move(el, x, y) {
+    el.style.transform = "translate(" + x + "px," + y + "px)";
+  }
+
+  // Geometry is fixed between resizes. Move the viewport edges and
+  // pan the artwork inside the guide without resizing either SVG.
+  var last = {};
+  function show(p, resized) {
+    if (progress === p && !resized) return;
+    if (resized) last = {};
+    var index = scene(p);
+    var prev = scene(progress);
+    if (index !== prev) {
+      zw.dataset.step = labels[index];
+      var space = index >= 2 ? "1" : "0";
+      if (zw.dataset.space !== space) zw.dataset.space = space;
+      buttons[prev].setAttribute("aria-pressed", "false");
+      buttons[index].setAttribute("aria-pressed", "true");
+      captions[prev].hidden = true;
+      captions[index].hidden = false;
+    }
+    progress = p;
+    var t = time(p);
+    var read = range(t, .12, .82);
+    var group = range(t, 1.12, 1.85);
+    var split = range(t, 2.6, 2.9);
+    var rail = layout.rail * (1 - read + group - (layout.phone ? range(t, 2.14, 2.6) : 0));
+    var zoom = layout.zoom ? (1 - read) * .52 + (group - range(t, 2.1, 2.56)) * layout.zoom : 0;
+    var pan = -layout.height * group * zoom;
+    // Zoom the sidebar and the lifted tab together. The two pages keep
+    // their full height and share the same unscaled outer gutter.
+    function focus(el, x, y) {
+      el.style.transform = "translateY(" + pan + "px) scale(" + (1 + zoom) + ") translate(" + x + "px," + y + "px)";
+    }
+    if (rail !== last.rail || zoom !== last.zoom || pan !== last.pan) {
+      focus(side, rail - layout.rail, 0);
+      move(guide, rail * (1 + zoom), 0);
+    }
+    var crop = rail * (1 + zoom) + layout.divider * split;
+    var center = layout.phone ? .5 + split * (index === 4 ? .30 : .125) : .5;
+    if (crop !== last.crop) {
+      move(sheet, -crop, 0);
+      move(title, crop + (layout.page - crop) * (layout.phone ? .05 + .04 * split : .06), 0);
+    }
+    if (crop !== last.crop || center !== last.center) move(river, crop + center * (layout.page - crop) - layout.page / 2, 0);
+    if (split !== last.split) map.style.transform = split ? "translateX(" + (1 - split) * 110 + "%)" : "";
+    var dash = 1 - range(t, 2.78, 3);
+    if (dash !== last.dash) routes.forEach(function (path) {
+      path.style.strokeDashoffset = dash;
+      if (!dash || !last.dash) path.style.strokeDasharray = dash ? "" : "none";
+    });
+    var text = "sun".slice(0, Math.round(3 * range(t, 3.55, 3.94)));
+    if (query.nodeValue !== text) query.nodeValue = text;
+    var lift = range(t, 2, 2.12) - range(t, 2.64, 2.81);
+    if (lift !== last.lift) {
+      origin.style.opacity = 1 - lift;
+      pointer.style.opacity = cargo.style.opacity = lift;
+    }
+    last = { zoom, pan, rail, crop, center, split, dash, lift };
+    if (lift) {
+      var drag = range(t, 2.13, 2.63);
+      var x = layout.left + (layout.width - (layout.phone ? 44 : 90) - 122 - layout.left) * drag;
+      var y = layout.row + (layout.height * .48 - layout.row) * drag - Math.sin(drag * Math.PI) * 74;
+      focus(cargo, x, y);
+      focus(pointer, x + 122, y + 16);
+    }
   }
 
   function motion() {
     var gsap = window.gsap;
-    var ScrollTrigger = window.ScrollTrigger;
-    if (!gsap || !ScrollTrigger) return;
-    gsap.registerPlugin(ScrollTrigger);
-    var ease = "power3.out";
+    gsap.registerPlugin(window.ScrollTrigger);
+    var effects;
+    function sync() {
+      if (effects) effects.revert();
+      effects = reduced.matches ? null : gsap.context(animate);
+    }
+    reduced.addEventListener("change", sync);
+    sync();
 
-    // At the end of the page the lens peeks over the ground as the night comes into view.
-    var peek = document.querySelector(".night-peek img");
-    if (peek) {
-      gsap.fromTo(peek, { yPercent: 34 }, {
-        yPercent: 0,
-        ease: "none",
-        scrollTrigger: { trigger: ".night", start: "top 80%", end: "bottom bottom", scrub: 0.5 }
+    function animate() {
+      var entrance = gsap.timeline({ scrollTrigger: { trigger: tour, start: "top bottom", end: "top top", scrub: true } });
+      entrance.to(".wordmark", { yPercent: -24, scale: .82, ease: "power1.in", immediateRender: false }, 0)
+        .to(".orb", { scale: .55, yPercent: 15, ease: "power1.in" }, 0)
+        .from(".viewport", { scale: .88, ease: "power2.out" }, 0);
+      var observer = new IntersectionObserver(function (entries) {
+        stage.classList.toggle("in-view", entries[0].isIntersecting);
       });
-    }
-
-    if (!zw) return;
-
-    // The tour's small sequences, each played once as its step comes in, cut off when it goes.
-    var side = zw.querySelector(".zw-side");
-    var pointer = zw.querySelector(".zw-pointer");
-    var q = zw.querySelector(".pal-q");
-    var caret = zw.querySelector(".pal-caret");
-    var rows = zw.querySelectorAll(".pal-row");
-    var word = q ? q.firstChild.nodeValue : "";
-    var stageVisible = true;
-    var tl = null;
-    var spaceTimer = null;
-
-    function stopAll() {
-      if (tl) { tl.progress(1).kill(); tl = null; }
-      if (spaceTimer) { spaceTimer.kill(); spaceTimer = null; }
-      gsap.set([side, pointer], { clearProps: "transform,opacity" });
-      if (q) q.firstChild.nodeValue = word;
-      gsap.set(rows, { clearProps: "opacity,transform" });
-    }
-
-    // Spaces take turns while their step is shown and the window piece is on screen (on GSAP's clock).
-    function cycleSpaces(on) {
-      if (spaceTimer) { spaceTimer.kill(); spaceTimer = null; }
-      if (!on || !stageVisible) return;
-      spaceTimer = gsap.delayedCall(1.9, function next() {
-        var n = (parseInt(zw.getAttribute("data-space"), 10) + 1) % 3;
-        zw.setAttribute("data-space", String(n));
-        spaceTimer = gsap.delayedCall(1.9, next);
+      observer.observe(stage);
+      var crossing = gsap.timeline({ scrollTrigger: { trigger: ".vows", start: "top bottom", end: "center center", scrub: true } });
+      crossing.from(".hero-art", { yPercent: 72, ease: "power1.out" }, 0)
+        .from(".horizon", { yPercent: 56 }, 0)
+        .from(".vows h2", { xPercent: -24 }, 0);
+      gsap.utils.toArray(".feature").forEach(function (feature, i) {
+        gsap.from(feature.querySelector("h2"), { xPercent: i ? 27 : -27, ease: "power1.out",
+          scrollTrigger: { trigger: feature, start: "top 112%", end: "top 93%", scrub: true } });
       });
+      gsap.from(".night .bill", { scale: .4, transformOrigin: "50% 100%", ease: "back.out",
+        scrollTrigger: { trigger: ".night", start: "top bottom", end: "center 65%", scrub: true } });
+      gsap.from(".night .rays", { rotation: -32, ease: "none",
+        scrollTrigger: { trigger: ".night", start: "top bottom", end: "bottom bottom", scrub: true } });
+      return function () {
+        observer.disconnect();
+        stage.classList.remove("in-view");
+      };
     }
-
-    onStep = function (name) {
-      stopAll();
-      if (name !== "spaces") zw.setAttribute("data-space", "0");
-      if (name === "compact") {
-        tl = gsap.timeline();
-        tl.set(side, { xPercent: -112 })
-          .fromTo(pointer, { x: 0, y: 0, opacity: 0 }, { opacity: 1, duration: 0.15 })
-          .to(pointer, { x: -404, y: -40, duration: 0.7, ease: "power2.inOut" })
-          .to(side, { xPercent: 0, duration: 0.42, ease: "expo.out" }, "-=0.05")
-          .to(pointer, { opacity: 0, duration: 0.25 }, "+=0.5");
-      } else if (name === "spaces") {
-        zw.setAttribute("data-space", "1");
-        cycleSpaces(true);
-      } else if (name === "palette" && q) {
-        var o = { n: 0 };
-        tl = gsap.timeline({ delay: 0.15 });
-        tl.set(rows, { opacity: 0 })
-          .to(o, {
-            n: word.length,
-            duration: word.length * 0.07,
-            ease: "none",
-            onUpdate: function () { q.firstChild.nodeValue = word.slice(0, Math.round(o.n)); }
-          })
-          .fromTo(rows, { opacity: 0, y: 4 }, { opacity: 1, y: 0, duration: 0.25, stagger: 0.04, ease: ease });
-      }
-    };
-
-    // Off screen, the window piece rests.
-    new IntersectionObserver(function (entries) {
-      stageVisible = entries[0].isIntersecting;
-      if (zw.getAttribute("data-step") === "spaces") cycleSpaces(stageVisible);
-    }).observe(zw);
-
-    reduced.addEventListener && reduced.addEventListener("change", function () { if (reduced.matches) stopAll(); });
-    if (caret) caret.hidden = false;
   }
 
-  if (document.readyState === "complete") startMotion();
-  else window.addEventListener("load", startMotion);
+  measure();
+  window.addEventListener("scroll", scroll, { passive: true });
+  reduced.addEventListener("change", measure);
+  window.addEventListener("resize", measure);
+  if (window.ResizeObserver) new ResizeObserver(function () {
+    if (hero.offsetHeight === layout.hero) return;
+    measure();
+    if (!reduced.matches && window.ScrollTrigger) window.ScrollTrigger.refresh();
+  }).observe(hero);
+  startMotion();
 })();

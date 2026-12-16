@@ -6,8 +6,8 @@
   <title>Zan — an open-source browser with a native GPU interface</title>
   <meta name="description" content="Zan is an open-source desktop browser built on Chromium, with an interface drawn natively on the GPU. Download it for macOS (Apple Silicon) or Windows (x64).">
   <meta name="color-scheme" content="light dark">
-  <meta name="theme-color" content="#fdf8ef" media="(prefers-color-scheme: light)">
-  <meta name="theme-color" content="#0c0a1f" media="(prefers-color-scheme: dark)">
+  <meta name="theme-color" content="#bd9afa" media="(prefers-color-scheme: light)">
+  <meta name="theme-color" content="#100765" media="(prefers-color-scheme: dark)">
   <meta property="og:title" content="Zan">
   <meta property="og:description" content="An open-source browser built on Chromium, with a native GPU interface.">
   <meta property="og:image" content="https://zan-surf.pages.dev/og.jpg">
@@ -15,7 +15,7 @@
   <link rel="icon" href="/favicon.svg" type="image/svg+xml">
   <link rel="icon" href="/favicon-32.png" sizes="32x32" type="image/png">
   <link rel="apple-touch-icon" href="/apple-touch-icon.png">
-  <link rel="preload" href="/assets/fonts/bagel-fat-one-latin.woff2" as="font" type="font/woff2" crossorigin>
+  <link rel="preload" href="/assets/fonts/anton-latin.woff2" as="font" type="font/woff2" crossorigin>
   <link rel="stylesheet" href="/style.css">
   <link rel="stylesheet" href="/tour.css">
   <script src="/app.js" defer></script>
@@ -23,20 +23,95 @@
 </head>
 <body>
   <a class="skip" href="#download">Skip to download</a>
-  <header class="top">
-    <a class="brand" href="/"><img src="/assets/zan-logo-96.webp" width="28" height="28" alt=""><span>Zan</span></a>
-    <nav class="top-nav" aria-label="Site">
-      <a href="/changelog">Changelog</a>
-      <a href="https://github.com/AFK-surf/zan">GitHub</a>
-    </nav>
-  </header>
   <main class="stage">
     <section class="hero" aria-labelledby="hero-title">
-      <div class="hero-sky" aria-hidden="true"></div>
-      <div class="hero-copy">
-        <h1 id="hero-title" class="wordmark">Zan</h1>
-        <p class="lede">An open-source desktop browser built on Chromium, with an interface drawn natively on the GPU.</p>
-        <div class="get" id="download">
+      <nav class="masthead" aria-label="Site">
+        <a class="seal" href="/" aria-label="Zan home"><img src="/assets/zan-logo-96.webp" width="96" height="96" alt=""></a>
+        <a href="/changelog">Changelog</a>
+        <a href="https://github.com/AFK-surf/zan">GitHub</a>
+        <div class="controls">
+          <button class="invert" type="button" aria-label="Invert poster colors" aria-pressed="false" hidden>
+            <svg viewBox="0 0 40 40" aria-hidden="true"><circle cx="20" cy="20" r="16" fill="none" stroke="currentColor" stroke-width="3"/><path d="M20 4a16 16 0 0 0 0 32Z" fill="currentColor"/></svg>
+          </button>
+          <button class="freeze" type="button" aria-label="Pause rays" aria-pressed="false" hidden></button>
+        </div>
+      </nav>
+      <div class="poster">
+        <svg class="rays" viewBox="-500 -500 1000 1000" aria-hidden="true">
+          <g id="spokes">
+            <path id="axis" d="M0 -500V500M-500 0H500"/>
+            <use href="#axis" transform="rotate(10)"/>
+            <use href="#axis" transform="rotate(20)"/>
+          </g>
+          <use href="#spokes" transform="rotate(30)"/>
+          <use href="#spokes" transform="rotate(60)"/>
+        </svg>
+        <div class="orb" aria-hidden="true"></div>
+        <svg class="harbour" viewBox="0 0 1440 550" preserveAspectRatio="none" aria-hidden="true">
+          <defs>
+            <g id="pier" fill="none" stroke="currentColor">
+              <path d="M-14 0L-22 319M14 0L22 319M-14 15H14M-17 151H17M-20 256H20" stroke-width="9"/>
+              <path d="M-14 15L15 48 -16 82 17 116 -17 151 18 202 -20 256M14 15L-15 48 16 82 -17 116 17 151 -18 202 20 256" stroke-width="4"/>
+            </g>
+            <g id="shore">
+              <path d="M0 203Q77 179 165 235T398 264L610 340H0Z" fill="#d65b69"/>
+              <path d="M0 218Q56 194 210 273T529 302L550 351H0Z" fill="#833e77"/>
+              <use href="#pier" x="130" y="12"/>
+              <path d="M-10 158Q70 111 130 26Q242 211 720 211" fill="none" stroke="currentColor" stroke-width="6"/>
+              <path d="M12 144V242M41 121V242M70 96V242M99 65V242M160 65V242M189 92V242M218 112V242M247 129V242M276 143V242M305 155V242M334 164V242M363 173V242M392 180V242M421 186V242M450 191V242M479 196V242M508 199V242M537 202V242M566 205V242M595 207V242M624 208V242M653 210V242M682 210V242M711 210V242" fill="none" stroke="currentColor" stroke-width="3"/>
+              <path d="M0 235H721V249H0Z" fill="currentColor"/>
+            </g>
+          </defs>
+          <use href="#shore"/>
+          <use href="#shore" transform="translate(1440) scale(-1 1)"/>
+          <path d="M0 327H1440V550H0Z" fill="#65326e"/>
+          <path d="M0 334H1440M283 352H680M425 362H858M800 347H1358M657 381H1120M571 395H732M124 376H377M994 366H1254" stroke="#ff9f5f" stroke-width="6"/>
+          <path d="M0 270C324 308 337 415 751 413S1221 290 1440 305V550H0Z" fill="currentColor"/>
+        </svg>
+        <svg class="gleam" viewBox="0 0 100 100" aria-hidden="true"><path d="M50 0C54 40 60 46 100 50C60 54 54 60 50 100C46 60 40 54 0 50C40 46 46 40 50 0Z"/></svg>
+        <h1 id="hero-title" class="wordmark">
+          <span class="sr">Zan, an open-source browser</span>
+          <svg viewBox="0 0 900 590" aria-hidden="true" focusable="false">
+            <defs>
+              <linearGradient id="face" x1="0" x2="0" y1="0" y2="1">
+                <stop class="cap" offset="0"/>
+                <stop class="base" offset="1"/>
+              </linearGradient>
+            </defs>
+            <!-- Each silhouette projects to (450,394). The curved flanks end at
+                 the tangent to that point, including the last R's shoulder. -->
+            <g class="depth">
+              <path d="M450 394 75 371 185 250 30 166 135 120 39 75 307 17Z"/>
+              <path d="M450 394 310 285 352 12 548 12 589 285Z"/>
+              <path d="M450 394 593 17 658 47 713 147 770 40 861 92 825 371Z"/>
+              <path d="M450 394 189.273 577.848 146 572 131 524 113 430Z"/>
+              <path d="M450 394 294 585 268 527 243 585 210 556 208 439Z"/>
+              <path d="M450 394 385.36 562.724 343 581 315 552 313 449Z"/>
+              <path d="M450 394 531 430 514 585 470 585 460 515 450 585 406 585 389 430Z"/>
+              <path d="M450 394 601 439 603 542 577 582 533.516 567.139Z"/>
+              <path d="M450 394 696 430 653 451 653 552 696 585 620 585Z"/>
+              <path d="M450 394 752.181 430.523 766 459 752 505 777 551 749 585 709 554 698 585Z"/>
+            </g>
+            <g class="zan">
+              <path d="M8 68Q146 31 307 17L317 105 205 249 329 232 337 322Q209 335 75 371L55 281 168 136 30 166Z"/>
+              <path fill-rule="evenodd" d="M318 324 352 12Q450 4 548 12L582 324 478 318 475 269H425L422 318ZM433 192H467L454 88H446Z"/>
+              <path d="M565 322 593 17Q643 21 690 29L743 193 770 40 892 68 825 371 741 351 679 198 660 334Z"/>
+            </g>
+            <g class="browser" fill-rule="evenodd" transform="translate(113 430)">
+              <path d="M0 0H46Q88 0 88 39Q88 67 68 72Q91 76 91 112Q91 155 49 155H0ZM36 30V60H41Q51 60 51 45T41 30ZM36 90V125H42Q53 125 53 107T42 90Z"/>
+              <path id="r" transform="translate(92)" d="M0 0H45Q90 0 90 45Q90 76 70 80Q89 84 89 108V155H51V111Q51 97 38 97V155H0ZM38 31V67H41Q52 67 52 49T41 31Z"/>
+              <path transform="translate(184)" d="M0 45Q0 -2 46 -2T92 45V110Q92 157 46 157T0 110ZM38 41V114Q38 126 46 126T54 114V41Q54 29 46 29T38 41Z"/>
+              <path transform="translate(276)" d="M0 0H38L43 91 56 0H86L99 91 104 0H142L125 155H81L71 85 61 155H17Z"/>
+              <path transform="translate(416)" d="M88 49H52V40Q52 28 44 28T36 41C36 60 89 69 89 106Q89 157 44 157Q0 157 0 114V101H36V114Q36 127 44 127T52 114C52 94 0 89 0 45Q0 -2 44 -2T88 39Z"/>
+              <path transform="translate(507)" d="M0 0H76V33H38V60H72V92H38V122H76V155H0Z"/>
+              <use href="#r" x="493"/>
+            </g>
+          </svg>
+          <span class="strap" aria-hidden="true">Open source</span>
+        </h1>
+      </div>
+      <div class="get" id="download">
+        <a class="promise" href="#vows">No account <span>✦</span> No built-in AI</a>
     <!-- downloads: made from downloads.json by scripts/site/render-downloads.mjs, not edited by hand -->
     <div class="downloads" role="group" aria-label="Download Zan">
       <a class="dl" data-platform="macos" href="/r/releases/0.5.2/Zan-0.5.2-darwin-arm64.dmg">
@@ -53,13 +128,206 @@
       <a data-checksums href="/r/releases/0.5.2/SHA256SUMS.txt">SHA-256 checksums</a>
     </p>
     <!-- /downloads -->
-          <p class="dl-other" hidden>Zan runs on macOS with Apple Silicon and on Windows x64.</p>
-          <p class="vows-line"><a href="#vows"><span>No account to make.</span> <span>No AI built in.</span></a></p>
+        <p class="dl-other" hidden>Zan runs on macOS with Apple Silicon and on Windows x64.</p>
+      </div>
+    </section>
+
+    <section class="tour" aria-label="Explore Zan">
+      <div class="tour-body">
+        <div class="tour-stage" aria-hidden="true">
+          <div class="viewport">
+            <div class="zw" data-step="sidebar" data-space="0" data-zw>
+              <div class="zw-page">
+                <article class="guide" data-part="guide">
+                  <div class="guide-sheet">
+                    <svg class="river" viewBox="0 0 940 560" preserveAspectRatio="xMidYMid slice">
+                      <defs>
+                        <linearGradient id="dusk" x1="0" x2="0" y2="1">
+                          <stop stop-color="#9158cc"/><stop offset=".42" stop-color="#ff896e"/><stop offset=".77" stop-color="#ffcf66"/>
+                        </linearGradient>
+                        <pattern id="blocks" width="91" height="68" patternUnits="userSpaceOnUse" patternTransform="rotate(-23)">
+                          <path d="M2 2H60V20H2ZM2 24H60V64H2ZM64 2H88V64H64Z" fill="#f6d69e"/>
+                        </pattern>
+                        <pattern id="windows" width="32" height="42" patternUnits="userSpaceOnUse">
+                          <path d="M8 8h13v23H8z" fill="#4d204b"/><path d="M8 8h7v20H8z" fill="#ffd477"/>
+                        </pattern>
+                        <g id="mast" fill="none" stroke="var(--outline, currentColor)">
+                          <path d="M-12 0l-4 240M12 0l4 240M-12 13h24M-15 147h30" stroke-width="var(--weight, 7)"/>
+                          <path d="M-12 13l25 33-27 33 28 34-28 34M12 13l-25 33 27 33-28 34 28 34" stroke-width="var(--weight, 3)"/>
+                        </g>
+                        <g id="house"><path fill="var(--wash, currentColor)" d="M0 0h128v250H0z"/><path d="M0 0h128v250H0z" fill="var(--wash, url(#windows))"/><path fill="var(--wash, #b13648)" d="M-6 0h140l-28-20H24Z"/></g>
+                      </defs>
+                      <g id="city" stroke="var(--outline, none)" stroke-width="1.3">
+                        <rect class="sky" width="940" height="560" fill="var(--wash, url(#dusk))"/>
+                        <circle class="sun" cx="602" cy="303" r="139" fill="var(--wash, #fff7b6)"/>
+                        <path d="M0 332Q85 283 260 325T603 351Q780 276 940 305V560H0Z" fill="var(--wash, #c35a79)"/>
+                        <path d="M0 362Q233 308 390 356T690 362Q860 309 940 350V560H0Z" fill="var(--wash, #844777)"/>
+                        <path d="M0 372H940V560H0Z" fill="var(--wash, #67327c)"/>
+                        <path d="M0 372H940M302 382H680M431 396H756M598 403H810M340 411H645M540 428H734M473 447H611M607 457H680M575 472H605" fill="none" stroke="var(--outline, #ffb55a)" stroke-width="var(--weight, 6)"/>
+                        <g class="bridge" color="#341836">
+                          <use href="#mast" x="308" y="132"/><use href="#mast" x="824" y="132"/>
+                          <path d="M-20 251Q182 243 308 137Q566 366 824 137Q941 235 1010 225" stroke="var(--outline, currentColor)" stroke-width="var(--weight, 5)" fill="none"/>
+                          <path d="M0 281H940" stroke="var(--outline, currentColor)" stroke-width="var(--weight, 12)"/>
+                          <path d="M332 157V280M362 180V280M392 199V280M422 216V280M452 229V280M482 240V280M512 247V280M542 251V280M572 251V280M602 250V280M632 244V280M662 235V280M692 224V280M722 211V280M752 192V280M782 171V280" stroke="var(--outline, currentColor)" stroke-width="var(--weight, 2)"/>
+                        </g>
+                        <g class="town">
+                          <use href="#house" x="-32" y="294" color="#e57b54"/><use href="#house" x="96" y="336" color="#ffb449"/>
+                          <use href="#house" x="224" y="420" color="#ff7262"/><use href="#house" x="352" y="504" color="#ffae73"/>
+                          <use href="#house" x="800" y="420" color="#cd4663"/><use href="#house" x="864" y="378" color="#ffb449"/>
+                          <path d="M0 445Q90 436 183 490T530 560H0Z M657 560Q860 475 940 501V560Z" fill="var(--wash, #2d183c)"/>
+                        </g>
+                        <path d="M668 131q13 -5 21 3 5 -14 17 -15m24 -14q10 -5 14 1 4 -9 12 -11" stroke="var(--outline, #381848)" stroke-width="var(--weight, 3)" fill="none"/>
+                      </g>
+                      <use class="outline" href="#city"/>
+                    </svg>
+                    <div class="guide-name">Lisbon</div>
+                  </div>
+                </article>
+                <article class="map">
+                  <svg class="map-wide" viewBox="0 0 480 560" preserveAspectRatio="none">
+                    <rect width="480" height="560" fill="#fff6db"/><rect width="480" height="560" fill="url(#blocks)"/>
+                    <path d="M-20 105L132 285 439 142M91 0L181 223 234 342 499 280M303 0L222 168 478 478" fill="none" stroke="#fffbec" stroke-width="13"/>
+                    <path d="M-10 529L161 430 313 374 500 255V560H-10Z" fill="#8cc9d8"/>
+                    <path d="M-10 385L128 318 185 411 0 492M330 92L450 55 433 145 359 168Z" fill="#aec788"/>
+                    <path class="route" pathLength="1" d="M76 432L178 381 148 319 236 279 215 232 326 182 351 220 399 199" fill="none" stroke="#ac2159" stroke-width="9" stroke-linejoin="round"/>
+                  </svg>
+                  <svg class="map-narrow" viewBox="0 0 180 550" preserveAspectRatio="none">
+                    <rect width="180" height="550" fill="#fff6db"/><rect width="180" height="550" fill="url(#blocks)"/>
+                    <path d="M-30 95L58 210 172 136M0 323L111 271 60 196M22 0L90 145 157 313" fill="none" stroke="#fff9e6" stroke-width="9"/>
+                    <path d="M-20 526L55 474 102 366 122 340 158 233 194 207V560H-20Z" fill="#8cc9d8"/>
+                    <path d="M-5 277L33 265 50 308 0 332M120 314L150 236 167 256 145 323Z" fill="#aec788"/>
+                    <path class="route" pathLength="1" d="M38 424L75 357 58 330 100 311 66 230 98 216 79 177 123 156" fill="none" stroke="#ac2159" stroke-width="6" stroke-linejoin="round"/>
+                  </svg>
+                  <span class="west"><b>Belém</b></span><span class="east"><b>Alfama</b></span>
+                  <strong>Riverside walk</strong>
+                </article>
+              </div>
+              <aside class="zw-side" data-part="side">
+                <div class="zw-top">
+                  <span class="zw-lights"><i></i><i></i><i></i></span>
+                  <span class="zw-nav">
+                    <svg class="ic"><use href="#i-panel"/></svg>
+                    <svg class="ic"><use href="#i-back"/></svg>
+                    <svg class="ic"><use href="#i-forward"/></svg>
+                    <svg class="ic"><use href="#i-reload"/></svg>
+                  </span>
+                </div>
+                <div class="zw-addr">
+                  <span class="zw-host"><span class="tile c-orange">L</span><span class="t">Lisbon · Along the Tagus</span></span>
+                </div>
+                <div class="zw-ess">
+                  <span class="ess"><span class="tile tile-lg c-blue">M</span></span>
+                  <span class="ess is-on"><span class="tile tile-lg c-green">C</span></span>
+                  <span class="ess"><span class="tile tile-lg c-orange">P</span></span>
+                  <span class="ess"><span class="tile tile-lg c-purple">N</span></span>
+                </div>
+                <div class="zw-spaces">
+                  <div class="zw-list sp0">
+                    <span class="row"><span class="tile c-blue">M</span><span class="t">Mail</span></span>
+                    <span class="row"><span class="tile c-red">C</span><span class="t">Calendar</span></span>
+                    <span class="zw-div"></span>
+                    <span class="row row-new"><svg class="ic"><use href="#i-plus"/></svg><span class="t">New Tab</span></span>
+                    <span class="row is-active"><span class="tile c-orange">L</span><span class="t">Lisbon · Along the Tagus</span></span>
+                    <span class="row"><span class="tile c-green">T</span><span class="t">Train times</span></span>
+                    <span class="row"><span class="tile c-indigo">R</span><span class="t">Reading list</span></span>
+                  </div>
+                  <div class="zw-list sp1">
+                    <span class="row"><span class="tile c-purple">N</span><span class="t">Trip notes</span></span>
+                    <span class="zw-div"></span>
+                    <span class="row row-new"><svg class="ic"><use href="#i-plus"/></svg><span class="t">New Tab</span></span>
+                    <div class="tab-slot">
+                      <span class="row is-active single"><span class="tile c-orange">L</span><span class="t">Lisbon · Along the Tagus</span></span>
+                      <span class="row row-split is-active"><span class="half is-focus"><span class="tile c-orange">L</span><span class="t">Lisbon</span></span><span class="half"><span class="tile c-blue">M</span><span class="t">Map</span></span></span>
+                    </div>
+                    <span class="row pin"><span class="tile c-blue">M</span><span class="t">Riverside walk</span></span>
+                    <span class="row"><span class="tile c-indigo">S</span><span class="t">Sunset times</span></span>
+                  </div>
+                </div>
+                <div class="zw-foot">
+                  <svg class="ic"><use href="#i-archive"/></svg>
+                  <span class="zw-dots"><i></i><i></i><i></i></span>
+                  <svg class="ic"><use href="#i-plus"/></svg>
+                </div>
+              </aside>
+
+              <div class="zw-palette" data-part="palette">
+                <div class="pal-field">
+                  <svg class="ic"><use href="#i-search"/></svg>
+                  <span class="pal-q">sun<span class="pal-caret"></span></span>
+                  <span class="pal-info"><svg class="ic"><use href="#i-info"/></svg></span>
+                </div>
+                <span class="pal-rule"></span>
+                <span class="pal-row is-sel"><span class="tile tile-md c-indigo">S</span><span class="pal-t">Sunset times</span><span class="pal-act">Switch to Tab</span><span class="pal-pill"><svg class="ic"><use href="#i-arrow"/></svg></span></span>
+                <span class="pal-row"><span class="glyph"><svg class="ic"><use href="#i-search"/></svg></span><span class="pal-t">sunset in Lisbon</span></span>
+                <span class="pal-row"><span class="glyph"><svg class="ic"><use href="#i-search"/></svg></span><span class="pal-t">sunrise tomorrow</span></span>
+                <span class="pal-row"><span class="tile tile-md c-pink">S</span><span class="pal-t">Sunset photos</span><span class="pal-act">Switch to Tab</span><span class="pal-pill"><svg class="ic"><use href="#i-arrow"/></svg></span></span>
+              </div>
+              <svg class="zw-pointer" viewBox="0 0 16 22"><path d="M1.5 1.5v16.2l4.1-3.9 2.6 6 2.7-1.2-2.6-5.9h5.7z"/></svg>
+            </div>
+          </div>
+        </div>
+        <div class="guide-nav">
+          <div class="captions">
+            <p><b>Sidebar</b> Keep your tabs in sight as you plan a weekend in Lisbon.</p>
+            <p><b>Compact mode</b> Move away from the edge to give the view the whole window.</p>
+            <p><b>Spaces</b> Switch from your everyday tabs to the ones for your trip.</p>
+            <p><b>Split View</b> Drag the map to the right edge to see the route beside your guide.</p>
+            <p><b>Command Palette</b> Type “sun” to find the sunset times you left open.</p>
+          </div>
+          <nav aria-label="Browser tour" hidden>
+            <button aria-label="Previous scene">←</button>
+            <div class="stops"></div>
+            <button aria-label="Next scene">→</button>
+          </nav>
         </div>
       </div>
+    </section>
+    <section class="vows" id="vows" aria-labelledby="vow-title">
+      <h2 id="vow-title">
+        <span class="sr">No account. No built-in AI.</span>
+        <svg viewBox="-10 -10 920 239" aria-hidden="true" class="promise-type" fill-rule="evenodd">
+          <defs>
+            <path id="type-N" d="M0 100V0H34L61 49 58 0H91V100H58L30 51 33 100Z"/>
+            <path id="type-O" d="M48-2C79-2 96 15 96 50S79 102 48 102 0 85 0 50 17-2 48-2ZM48 25Q36 25 36 50T48 75 60 50 48 25Z"/>
+            <path id="type-A" d="M0 100L24 0H76L100 100H63L61 84H39L37 100ZM43 60H57L51 25H49Z"/>
+            <path id="type-C" d="M92 42L58 45Q57 25 47 25Q36 25 36 50T47 75Q58 75 58 54L92 58Q90 102 46 102Q0 102 0 50T46-2Q90-2 92 42Z"/>
+            <path id="type-U" d="M0 0H35V63Q35 75 45 75T55 63V0H90V61Q90 102 45 102T0 61Z"/>
+            <path id="type-T" d="M0 0H82V31H58V100H24V31H0Z"/>
+            <path id="type-B" d="M0 0H50Q84 0 84 26Q84 43 68 48Q88 52 88 72Q88 100 52 100H0ZM34 23V39H41Q50 39 50 31T41 23ZM34 60V77H43Q52 77 52 68T43 60Z"/>
+            <path id="type-I" d="M0 0H35V100H0Z"/>
+            <path id="type-L" d="M0 0H35V69H70V100H0Z"/>
+            <path id="type--" d="M0 39H45V65H0Z"/>
+          </defs>
+          <g transform="translate(0 0) scale(1.0033 1)">
+            <use href="#type-N" x="0"/>
+            <use href="#type-O" x="96"/>
+            <use href="#type-A" x="224"/>
+            <use href="#type-C" x="329"/>
+            <use href="#type-C" x="426"/>
+            <use href="#type-O" x="523"/>
+            <use href="#type-U" x="624"/>
+            <use href="#type-N" x="719"/>
+            <use href="#type-T" x="815"/>
+          </g>
+          <g transform="translate(0 119) scale(0.9307 1)">
+            <use href="#type-N" x="0"/>
+            <use href="#type-O" x="96"/>
+            <use href="#type-B" x="224"/>
+            <use href="#type-U" x="317"/>
+            <use href="#type-I" x="412"/>
+            <use href="#type-L" x="452"/>
+            <use href="#type-T" x="527"/>
+            <use href="#type--" x="614"/>
+            <use href="#type-I" x="664"/>
+            <use href="#type-N" x="704"/>
+            <use href="#type-A" x="827"/>
+            <use href="#type-I" x="932"/>
+          </g>
+        </svg>
+      </h2>
       <figure class="hero-art" role="img" aria-label="Zan’s black cat peeks over the horizon at a golden star.">
         <div class="cat">
-          <img src="/assets/zan-cat.webp" width="1280" height="1120" alt="" fetchpriority="high">
+          <img src="/assets/zan-cat.webp" width="1280" height="1120" fetchpriority="low" decoding="async" alt="">
           <canvas width="640" height="560" aria-hidden="true"></canvas>
         </div>
         <svg class="cat-star" viewBox="0 0 160 160" aria-hidden="true" focusable="false">
@@ -86,189 +354,29 @@
         <path class="horizon-rim" d="M0 200 C 360 120 820 52 1440 66" stroke="url(#horizon-rim)"/>
       </svg>
     </section>
-
-    <section class="vows" id="vows" aria-labelledby="vows-title">
-      <p class="vows-lead" id="vows-title">Two things Zan leaves out.</p>
-      <div class="vow">
-        <h2 class="vow-word">No account.</h2>
-        <p>Zan has no account of its own. You download it and use it without signing up or logging in to anything.</p>
+    <section class="facts" aria-label="Under the hood">
+      <div class="feature">
+        <h2>Chromium</h2>
+        <p>Use Chrome Web Store extensions, passkeys and autofill.</p>
       </div>
-      <div class="vow">
-        <h2 class="vow-word">No AI.</h2>
-        <p>Zan has no AI assistant built in and adds no AI features to your browsing. The Google-only items Chromium puts in a page’s right-click menu, such as Gemini, Lens and Ask Google, are hidden.</p>
+      <div class="feature">
+        <h2>Native UI</h2>
+        <p>Drawn on the GPU with Metal on macOS and Direct3D 11 on Windows.</p>
       </div>
+      <p>Delta updates are signed with Ed25519 and verified with SHA-256.</p>
     </section>
-
-    <section class="tour" aria-labelledby="tour-title">
-      <div class="tour-head">
-        <h2 id="tour-title" class="display">Drawn on the GPU.</h2>
-        <p class="tour-lede">Zan’s interface is native: views drawn with Metal on macOS and Direct3D 11 on Windows, no WebUI and no React. Underneath, it is Chromium.</p>
-      </div>
-      <div class="tour-body">
-        <ol class="tour-steps">
-          <li class="step" data-step="sidebar">
-            <h3>Tabs on the side</h3>
-            <p>Your address, favorites and tabs stack in a vertical sidebar, with room for long titles.</p>
-          </li>
-          <li class="step" data-step="compact">
-            <h3>Out of the way</h3>
-            <p>Compact mode hides the sidebar and slides it back in when your pointer reaches the edge.</p>
-          </li>
-          <li class="step" data-step="spaces">
-            <h3>A Space for each thing</h3>
-            <p>Spaces keep separate sets of tabs in one window. Each Space has its own color, and the window takes it on.</p>
-          </li>
-          <li class="step" data-step="split">
-            <h3>Two pages at once</h3>
-            <p>Split View puts two tabs side by side, and the sidebar keeps them together as one row.</p>
-          </li>
-          <li class="step" data-step="palette">
-            <h3>One field for everything</h3>
-            <p>The Command Palette finds open tabs, searches the web and opens addresses from the keyboard.</p>
-          </li>
-        </ol>
-
-        <div class="tour-stage" aria-hidden="true">
-          <div class="zw" data-step="sidebar" data-space="0" data-zw>
-            <div class="zw-frame" data-part="frame">
-              <span class="zw-tint zw-tint-0"></span>
-              <span class="zw-tint zw-tint-1"></span>
-              <span class="zw-tint zw-tint-2"></span>
-            </div>
-
-            <div class="zw-page" data-part="split">
-              <div class="zw-card zw-card-a">
-                <div class="pg-body">
-                  <span class="pg-h t">Changelog</span>
-                  <span class="pg-l t">Every release of Zan, newest first.</span>
-                  <span class="pg-rule"></span>
-                  <span class="pg-k t">v0.5.2</span>
-                  <span class="pg-h2 t">Spaces from the sidebar</span>
-                  <span class="pg-l t">Make a Space from the sidebar,</span>
-                  <span class="pg-l pg-l-s t">with an icon and a live preview.</span>
-                  <span class="pg-h2 pg-gap t">A quieter idle</span>
-                  <span class="pg-l pg-l-s t">Less GPU and CPU at rest.</span>
-                </div>
-              </div>
-              <span class="zw-seam"></span>
-              <div class="zw-card zw-card-b">
-                <div class="pg-body">
-                  <span class="pg-img"></span>
-                  <span class="pg-h2 t">Weekend in Lisbon</span>
-                  <span class="pg-l t">Trams at dawn, tiles at noon,</span>
-                  <span class="pg-l pg-l-s t">and the river at sunset.</span>
-                </div>
-              </div>
-            </div>
-
-            <aside class="zw-side" data-part="side">
-              <div class="zw-top">
-                <span class="zw-lights"><i></i><i></i><i></i></span>
-                <span class="zw-nav">
-                  <svg class="ic"><use href="#i-panel"/></svg>
-                  <svg class="ic"><use href="#i-back"/></svg>
-                  <svg class="ic"><use href="#i-forward"/></svg>
-                  <svg class="ic"><use href="#i-reload"/></svg>
-                </span>
-              </div>
-              <div class="zw-addr">
-                <span class="zw-host">
-                  <span class="hs sp0"><span class="tile tile-zan"></span><span class="t">zan-surf.pages.dev</span></span>
-                  <span class="hs sp1"><span class="tile c-gray">G</span><span class="t">github.com</span></span>
-                  <span class="hs sp2"><span class="tile tile-zan"></span><span class="t">zan-surf.pages.dev</span></span>
-                </span>
-              </div>
-              <div class="zw-ess">
-                <span class="ess"><span class="tile tile-lg c-blue">M</span></span>
-                <span class="ess is-on"><span class="tile tile-lg c-green">C</span></span>
-                <span class="ess"><span class="tile tile-lg c-orange">P</span></span>
-                <span class="ess"><span class="tile tile-lg c-purple">N</span></span>
-              </div>
-              <div class="zw-spaces">
-                <div class="zw-list sp0">
-                  <span class="row"><span class="tile c-blue">M</span><span class="t">Mail</span></span>
-                  <span class="row"><span class="tile c-red">C</span><span class="t">Calendar</span></span>
-                  <span class="zw-div"></span>
-                  <span class="row row-new"><svg class="ic"><use href="#i-plus"/></svg><span class="t">New Tab</span></span>
-                  <span class="row row-split is-active" data-part="side split">
-                    <span class="half is-focus"><span class="tile tile-zan"></span><span class="t">Changelog — Zan</span></span>
-                    <span class="half"><span class="tile c-teal">W</span><span class="t">Weekend in Lisbon</span></span>
-                  </span>
-                  <span class="row"><span class="tile c-indigo">N</span><span class="t">Night photography basics</span></span>
-                  <span class="row"><span class="tile c-orange">S</span><span class="t">Sourdough starter, day 4</span></span>
-                  <span class="row"><span class="tile c-pink">R</span><span class="t">Reading list</span></span>
-                </div>
-                <div class="zw-list sp1">
-                  <span class="row"><span class="tile c-blue">N</span><span class="t">Notes</span></span>
-                  <span class="zw-div"></span>
-                  <span class="row row-new"><svg class="ic"><use href="#i-plus"/></svg><span class="t">New Tab</span></span>
-                  <span class="row is-active"><span class="tile c-gray">G</span><span class="t">AFK-surf/zan</span></span>
-                  <span class="row"><span class="tile c-green">T</span><span class="t">Trip budget</span></span>
-                  <span class="row"><span class="tile c-red">P</span><span class="t">Packing list</span></span>
-                </div>
-                <div class="zw-list sp2">
-                  <span class="row"><span class="tile c-indigo">S</span><span class="t">Star chart</span></span>
-                  <span class="zw-div"></span>
-                  <span class="row row-new"><svg class="ic"><use href="#i-plus"/></svg><span class="t">New Tab</span></span>
-                  <span class="row is-active"><span class="tile tile-zan"></span><span class="t">Zan — Download</span></span>
-                  <span class="row"><span class="tile c-purple">M</span><span class="t">Moon phases, December</span></span>
-                </div>
-              </div>
-              <div class="zw-foot">
-                <svg class="ic"><use href="#i-archive"/></svg>
-                <span class="zw-dots"><i></i><i></i><i></i></span>
-                <svg class="ic"><use href="#i-plus"/></svg>
-              </div>
-            </aside>
-
-            <div class="zw-palette" data-part="palette">
-              <div class="pal-field">
-                <svg class="ic"><use href="#i-search"/></svg>
-                <span class="pal-q">night<span class="pal-caret"></span></span>
-                <span class="pal-info"><svg class="ic"><use href="#i-info"/></svg></span>
-              </div>
-              <span class="pal-rule"></span>
-              <span class="pal-row is-sel"><span class="tile tile-md c-indigo">N</span><span class="pal-t">Night photography basics</span><span class="pal-act">Switch to Tab</span><span class="pal-pill"><svg class="ic"><use href="#i-arrow"/></svg></span></span>
-              <span class="pal-row"><span class="glyph"><svg class="ic"><use href="#i-search"/></svg></span><span class="pal-t">night sky tonight</span></span>
-              <span class="pal-row"><span class="glyph"><svg class="ic"><use href="#i-search"/></svg></span><span class="pal-t">night mode</span></span>
-              <span class="pal-row"><span class="tile tile-md c-pink">R</span><span class="pal-t">Reading list</span><span class="pal-act">Switch to Tab</span><span class="pal-pill"><svg class="ic"><use href="#i-arrow"/></svg></span></span>
-            </div>
-            <svg class="zw-pointer" viewBox="0 0 16 22"><path d="M1.5 1.5v16.2l4.1-3.9 2.6 6 2.7-1.2-2.6-5.9h5.7z"/></svg>
-          </div>
-        </div>
-      </div>
-    </section>
-
-    <section class="facts" aria-label="What is inside">
-      <div class="facts-col">
-        <h2 class="display display-s">All of Chromium.</h2>
-        <dl class="facts-list">
-          <div><dt>Chrome Web Store</dt><dd>Install extensions from the store, Manifest V3 included.</dd></div>
-          <div><dt>Passkeys</dt><dd>Sign in with a passkey where a site offers one.</dd></div>
-          <div><dt>Autofill</dt><dd>Chromium’s autofill fills in forms for you.</dd></div>
-        </dl>
-      </div>
-      <div class="facts-col">
-        <h2 class="display display-s">Signed, and open.</h2>
-        <dl class="facts-list">
-          <div><dt>Delta updates</dt><dd>Each update is signed with Ed25519 and checked with SHA-256.</dd></div>
-          <div><dt>MIT licensed</dt><dd>The whole browser is on GitHub to read, build and change.</dd></div>
-          <div><dt>Two platforms</dt><dd>A signed, notarized DMG for Apple Silicon Macs, and an installer for Windows x64.</dd></div>
-        </dl>
-      </div>
-    </section>
-
-    <section class="night" aria-labelledby="night-title">
-      <span class="night-stars" aria-hidden="true"><i></i><i></i><i></i><i></i><i></i><i></i></span>
-      <h2 id="night-title" class="display night-title">Look up.</h2>
-      <p class="night-lede">Zan is free and open source.</p>
-      <p class="night-cta">
-        <a class="btn btn-cream" href="#download">Download Zan</a>
-        <a class="btn btn-ghost" href="https://github.com/AFK-surf/zan">View the source</a>
-      </p>
-      <div class="night-peek" aria-hidden="true">
-        <img src="/assets/zan-logo-512.webp" srcset="/assets/zan-logo-512.webp 512w, /assets/zan-logo-768.webp 768w" sizes="(max-width: 760px) 64vw, 380px" width="512" height="512" alt="" loading="lazy" decoding="async">
-      </div>
+    <section class="night" aria-label="Get Zan">
+      <svg class="rays" viewBox="-500 -500 1000 1000" aria-hidden="true"><use href="#spokes"/><use href="#spokes" transform="rotate(30)"/><use href="#spokes" transform="rotate(60)"/></svg>
+      <a href="#download">
+        <svg viewBox="0 0 960 310" aria-hidden="true" class="bill">
+          <defs>
+            <path id="final-line" d="M30 271Q480 172 930 271"/>
+          </defs>
+          <text><textPath href="#final-line" textLength="914" lengthAdjust="spacingAndGlyphs">GET ZAN</textPath></text>
+        </svg>
+        <span>Download Zan ↑</span>
+      </a>
+      <p>Free and open source for Apple Silicon Macs and Windows x64.</p>
     </section>
   </main>
   <footer class="foot">

@@ -330,11 +330,19 @@
     requestFrame();
   }
 
+  let scrolling = false, resumeTimer;
   function sync() {
     const play = visible && !document.hidden && !reduced.matches && !contextLost;
     art.classList.toggle("is-visible", play);
-    if (play === active) return;
-    if (play) {
+    // Keep the last composited frame during scroll. On first entry the
+    // static image stays in place until the first WebGL draw completes.
+    if (!play) {
+      rest();
+      canvas.parentElement.classList.remove("is-live");
+    }
+    const run = play && !scrolling;
+    if (run === active) return;
+    if (run) {
       if (!draw) {
         const gl = canvas.getContext("webgl2", { antialias: true, powerPreference: "low-power" });
         if (!gl) return;
@@ -349,8 +357,6 @@
       cancelAnimationFrame(frame);
       clearTimeout(timer);
       gesture = frame = last = 0;
-      rest();
-      canvas.parentElement.classList.remove("is-live");
     }
   }
 
@@ -359,7 +365,31 @@
     pointer = e;
     aim();
   }, { passive: true });
-  window.addEventListener("scroll", aim, { passive: true });
+  function resume() {
+    clearTimeout(resumeTimer);
+    scrolling = false;
+    sync();
+  }
+  function settle(delay) {
+    clearTimeout(resumeTimer);
+    // A brief stop during a reversal should not pay for a first frame.
+    // A cat already on screen can resume tracking immediately.
+    if (!canvas.parentElement.classList.contains("is-live")) delay += 280;
+    resumeTimer = setTimeout(resume, delay);
+  }
+  window.addEventListener("scroll", function () {
+    if (!scrolling) {
+      scrolling = true;
+      if (active) sync();
+    }
+    // Also handles engines without scrollend and interrupted gestures.
+    settle(180);
+  }, { passive: true });
+  document.addEventListener("scrollend", function () {
+    if (!scrolling) return;
+    // Some wheels emit a separate end event for every notch.
+    settle(90);
+  });
   document.documentElement.addEventListener("pointerleave", rest);
   window.addEventListener("blur", rest);
   mouse.addEventListener("change", rest);
