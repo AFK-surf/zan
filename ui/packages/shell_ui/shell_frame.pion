@@ -59,6 +59,10 @@ pub struct ShellHostHooks {
   pub on_tab_hover : Option[(String, Double, Bool) -> Unit]
   pub on_folder_context : Option[(String, view::View, view::Menu, Bool) -> Unit]
   pub on_space_header_click : Option[() -> Unit]
+  ///| The Space header's trailing `...` button (shown on hover, keyboard focus, or while `space_menu_open` holds):
+  ///| opens the host's Space menu from the button given it (`true` when the keys asked).
+  pub on_space_menu : Option[(view::View, Bool) -> Unit]
+  pub space_menu_open : Option[() -> Bool]
   ///| A secondary press on the tab list's empty end, under its last row (never on a row or a button: each row's menu
   ///| is its own, or none): the host's menu for the Space there, from the list and where it was pressed.
   pub on_list_blank_menu : Option[(view::View, view::Menu) -> Unit]
@@ -129,6 +133,8 @@ pub fn ShellHostHooks::empty() -> ShellHostHooks {
     on_tab_hover: None,
     on_folder_context: None,
     on_space_header_click: None,
+    on_space_menu: None,
+    space_menu_open: None,
     on_list_blank_menu: None,
     on_tab_count_click: None,
     hide_demo_export_pdf: false,
@@ -246,6 +252,11 @@ pub let SPACE_HEAD_SWAP_MS : Double = 150.0
 
 ///| The room between the Space's icon and its name: the name in the tab titles' column under it.
 pub let SPACE_HEAD_GAP : Double = 9.0
+
+///| The Space header's trailing `...` menu button (28pt square, concentric 8pt radius inside the 36pt / 12pt pill)
+///| and the trailing room reserved on the Space name while the button is mounted so long names truncate cleanly.
+pub let SPACE_HEAD_MORE_D : Double = 28.0
+pub let SPACE_HEAD_MORE_ROOM : Double = 28.0
 
 ///| The scale of the Space's icon or the chevron over its pinned tabs `t` of the way shown (0.75 gone, 1 there; 1
 ///| throughout under reduced motion).
@@ -1686,10 +1697,18 @@ pub fn shell_menu_button(
   label : () -> String,
   open : (view::View, Bool) -> Unit,
   look : (view::View, headless::Button) -> Unit,
+  disabled? : () -> Bool,
 ) -> Unit {
-  let button = headless::button(parent, label, fn(v) { open(v, false) }, look)
-  button.focusable(true, keys=0).on_focused_key(fn(k) {
-    if k.mods != 0 || (k.code != ui::key_enter && k.code != ui::key_space) { return false }
+  let button = match disabled {
+    Some(off) => headless::button(parent, label, fn(v) { open(v, false) }, look, disabled=off)
+    None => headless::button(parent, label, fn(v) { open(v, false) }, look)
+  }
+  let able = match disabled {
+    Some(off) => fn() -> Bool { !off() }
+    None => fn() -> Bool { true }
+  }
+  button.focusable(view::Live::By(able), keys=0).on_focused_key(fn(k) {
+    if !signals::untracked(able) || k.mods != 0 || (k.code != ui::key_enter && k.code != ui::key_space) { return false }
     open(button, true)
     true
   }) |> ignore
@@ -3843,84 +3862,190 @@ fn build_sidebar_contents(
   }
   // (a private window has no Space: no name over its tabs, its Private mark in the divider below: Arc's Incognito)
   page.show(fn() { !shell_private_on() }, at_once=true, fn(hs : view::View) -> Unit {
-    let _ = headless::button(
-      hs,
-      fn() { (if pinned_folded.get() { "Show Pinned Tabs of " } else { "Hide Pinned Tabs of " }) + shell_space_name(model) },
-      fn(_e) -> Unit {
-        if signals::untracked(has_pinned) {
-          shell_tab_list_transition(fn() { pinned_folded.set(!pinned_folded.untracked()) })
-        } else {
-          // (nothing to fold away: only the chevron turns, the list left as it is)
-          pinned_folded.set(!pinned_folded.untracked())
+    let _ = hs.box(fn(row : view::View) -> Unit {
+      let space_menu_open = fn() -> Bool {
+        hooks is Some(h) && h.space_menu_open is Some(open) && open()
+      }
+      let has_space_menu = hooks is Some(h) && h.on_space_menu is Some(_)
+      let head_pressed = signals::signal(false)
+      let head_id : signals::Signal[Option[view::NodeId]] = signals::signal(None)
+      let more_id : signals::Signal[Option[view::NodeId]] = signals::signal(None)
+      let head_focused = fn() -> Bool {
+        head_id.get() is Some(id) && row.tree.view_of(id) is Some(c) && c.focus_shown()
+      }
+      let more_focused = fn() -> Bool {
+        more_id.get() is Some(id) && row.tree.view_of(id) is Some(c) && c.focus_shown()
+      }
+      let row_hovered = fn() -> Bool { row.pointed() || row.pointed_in() }
+      let more_wanted = fn() -> Bool {
+        has_space_menu && (row_hovered() || head_focused() || more_focused() || space_menu_open())
+      }
+      let more_way = motion::NodeWay::new(if signals::untracked(more_wanted) { 1.0 } else { 0.0 })
+      let more_gone = signals::signal(!signals::untracked(more_wanted))
+      let more_turns = signals::ref_new(0)
+      let more_was_on = signals::ref_new(signals::untracked(more_wanted))
+      row.reacts(fn() { (more_wanted(), ui::reduced_motion()) }, fn(state : (Bool, Bool)) -> Unit {
+        let (on, reduced) = state
+        let changed = on != more_was_on.v
+        more_was_on.v = on
+        if reduced {
+          more_turns.v += 1
+          more_way.put(if on { 1.0 } else { 0.0 })
+          more_gone.set(!on)
+          return
         }
-      },
-      fn(h : view::View, btn : headless::Button) -> Unit {
-        let hover_t = shell_fade(h, fn() { btn.hovered() || btn.pressed() })
-        let chev_t = shell_fade(h, fn() { pinned_folded.get() || btn.hovered() || btn.focus_shown() }, duration_ms=SPACE_HEAD_SWAP_MS)
-        let open_t = shell_fade(h, fn() { !pinned_folded.get() }, duration_ms=SPACE_HEAD_SWAP_MS)
-        let dimmed = fn() { sidebar_dimmed_ink(model.dark(), sidebar_paper()) }
-        let _ = h
-        .row(view::Live::Is(true))
-        .lines_up(view::Live::Is(Some(view::Along::Middle)))
-        .height(view::Live::Is(Some(44.0)))
-        .rigid()
-        .gap(view::Live::Is(SPACE_HEAD_GAP))
-        .padding(view::Live::By(fn() { (if windows_flyout() { SP_12 } else { 9.0 }, SP_0, SP_8, SP_0) }))
-        let _ = h.box(fn(wash : view::View) -> Unit {
-          let _ = wash
-          .over(view::Live::Is(true), edges=(Some(SP_0), Some(SP_4), Some(SP_0), Some(SP_4)))
-          .points(view::Live::Is(false))
-          .radius(view::Live::Is(SHELL_ROW_R))
-          .ground(view::Live::By(fn() { lg::alpha(shell_wash_hover(model.dark()), hover_t()) }))
-          shell_focus_ring(wash, fn() { btn.focus_shown() }, SHELL_ROW_R)
-        })
-        // (one 16pt square in the favicons' column: the Space's icon, and over it the chevron that takes its place,
-        // each shrinking a little as it fades out and growing back as it fades in, about the square's middle)
-        let _ = h.box(fn(sq : view::View) -> Unit {
-          let _ = sq.width(view::Live::Is(Some(IC_MD))).height(view::Live::Is(Some(IC_MD))).rigid().points(view::Live::Is(false))
-          let _ = sq.box(fn(mark : view::View) -> Unit {
-            let _ = mark
-            .over(view::Live::Is(true))
-            .center()
-            .alpha(view::Live::By(fn() { 1.0 - chev_t() }))
-            .scale(view::Live::By(fn() { space_head_swap_scale(1.0 - chev_t()) }), about=view::Pivot::At(0.5, 0.5))
-            shell_space_head_mark(mark, fn() { shell_space_icon(model) }, color_by=dimmed)
+        if !changed { return }
+        more_turns.v += 1
+        if on {
+          more_gone.set(false)
+          shell_go(more_way, row, 1.0, SPACE_HEAD_SWAP_MS, ease=shell_ease_out())
+        } else {
+          shell_go(more_way, row, 0.0, SPACE_HEAD_SWAP_MS, ease=shell_ease())
+          let turn = more_turns.v
+          let _ = row.at_moment(more_way.end(), fn() { if more_turns.v == turn { more_gone.set(true) } })
+        }
+      }, at_start=false)
+      let hover_t = shell_fade(row, fn() { row_hovered() || head_pressed.get() || space_menu_open() })
+      let chev_t = shell_fade(
+        row,
+        fn() { pinned_folded.get() || row_hovered() || head_focused() || more_focused() || space_menu_open() },
+        duration_ms=SPACE_HEAD_SWAP_MS,
+      )
+      let open_t = shell_fade(row, fn() { !pinned_folded.get() }, duration_ms=SPACE_HEAD_SWAP_MS)
+      let dimmed = fn() { sidebar_dimmed_ink(model.dark(), sidebar_paper()) }
+      let _ = row.box(fn(wash : view::View) -> Unit {
+        let _ = wash
+        .over(view::Live::Is(true), edges=(Some(SP_0), Some(SP_4), Some(SP_0), Some(SP_4)))
+        .points(view::Live::Is(false))
+        .radius(view::Live::Is(SHELL_ROW_R))
+        .ground(view::Live::By(fn() { lg::alpha(shell_wash_hover(model.dark()), hover_t()) }))
+        shell_focus_ring(wash, head_focused, SHELL_ROW_R)
+      })
+      let _ = headless::button(
+        row,
+        fn() { (if pinned_folded.get() { "Show Pinned Tabs of " } else { "Hide Pinned Tabs of " }) + shell_space_name(model) },
+        fn(_e) -> Unit {
+          if signals::untracked(has_pinned) {
+            shell_tab_list_transition(fn() { pinned_folded.set(!pinned_folded.untracked()) })
+          } else {
+            // (nothing to fold away: only the chevron turns, the list left as it is)
+            pinned_folded.set(!pinned_folded.untracked())
+          }
+        },
+        fn(h : view::View, btn : headless::Button) -> Unit {
+          head_id.set(Some(h.id()))
+          h.reacts(fn() { btn.pressed() }, fn(on : Bool) -> Unit { head_pressed.set(on) }, at_start=true)
+          let _ = h
+          .row(view::Live::Is(true))
+          .lines_up(view::Live::Is(Some(view::Along::Middle)))
+          .height(view::Live::Is(Some(44.0)))
+          .rigid()
+          .gap(view::Live::Is(SPACE_HEAD_GAP))
+          .padding(view::Live::By(fn() { (if windows_flyout() { SP_12 } else { 9.0 }, SP_0, SP_8, SP_0) }))
+          // While the trailing `...` button occupies the right end (including its fade-out), exclude its rect from the
+          // fold button so a tap or touch on the fading `...` never falls through to fold pinned tabs.
+          .takes(fn(w : Double, ht : Double, _at : Double) -> Array[(Double, Double, Double, Double)] {
+            if !more_gone.get() {
+              [(SP_0, SP_0, (w - (SPACE_HEAD_MORE_D + SP_4)).max(SP_0), ht)]
+            } else {
+              [(SP_0, SP_0, w, ht)]
+            }
           })
-          let _ = sq.box(fn(chev : view::View) -> Unit {
-            let _ = chev
-            .over(view::Live::Is(true))
-            .center()
-            .alpha(view::Live::By(chev_t))
-            .scale(view::Live::By(fn() { space_head_swap_scale(chev_t()) }), about=view::Pivot::At(0.5, 0.5))
-            // (open: turned a quarter, pointing down; folded: pointing on, as Zen's chevron turns)
-            let _ = shell_icon(chev, ICON_CHEVRON_RIGHT, size=IC_MD, color_by=dimmed)
-            .turn(view::Live::By(fn() {
-              if ui::reduced_motion() { if pinned_folded.get() { SP_0 } else { FOLDER_CHEVRON_TURN } } else { FOLDER_CHEVRON_TURN * open_t() }
-            }))
+          // (one 16pt square in the favicons' column: the Space's icon, and over it the chevron that takes its place,
+          // each shrinking a little as it fades out and growing back as it fades in, about the square's middle)
+          let _ = h.box(fn(sq : view::View) -> Unit {
+            let _ = sq.width(view::Live::Is(Some(IC_MD))).height(view::Live::Is(Some(IC_MD))).rigid().points(view::Live::Is(false))
+            let _ = sq.box(fn(mark : view::View) -> Unit {
+              let _ = mark
+              .over(view::Live::Is(true))
+              .center()
+              .alpha(view::Live::By(fn() { 1.0 - chev_t() }))
+              .scale(view::Live::By(fn() { space_head_swap_scale(1.0 - chev_t()) }), about=view::Pivot::At(0.5, 0.5))
+              shell_space_head_mark(mark, fn() { shell_space_icon(model) }, color_by=dimmed)
+            })
+            let _ = sq.box(fn(chev : view::View) -> Unit {
+              let _ = chev
+              .over(view::Live::Is(true))
+              .center()
+              .alpha(view::Live::By(chev_t))
+              .scale(view::Live::By(fn() { space_head_swap_scale(chev_t()) }), about=view::Pivot::At(0.5, 0.5))
+              // (open: turned a quarter, pointing down; folded: pointing on, as Zen's chevron turns)
+              let _ = shell_icon(chev, ICON_CHEVRON_RIGHT, size=IC_MD, color_by=dimmed)
+              .turn(view::Live::By(fn() {
+                if ui::reduced_motion() { if pinned_folded.get() { SP_0 } else { FOLDER_CHEVRON_TURN } } else { FOLDER_CHEVRON_TURN * open_t() }
+              }))
+            })
           })
-        })
-        let _ = h.box(fn(tw : view::View) -> Unit {
-          let _ = tw.grow(view::Live::Is(1.0)).basis(view::Live::Is(Some(SP_0))).min_width(view::Live::Is(Some(SP_0))).cut()
-          let _ = <ui::Text
-            in={tw}
-            size={TX_BODY}
-            weight={500}
-            lines={1}
-            color_by=>{dimmed()}
-            text_by=>{shell_space_name(model)}
-          />.allow_ellipsis(view::Live::Is(true))
-        })
-        match hooks {
-          Some(hk) => match hk.on_space_header_click {
-            Some(cb) => {
-              let _ = h.on_menu(fn(_m : view::Menu) -> Unit { cb() })
+          let _ = h.box(fn(tw : view::View) -> Unit {
+            let _ = tw
+            .grow(view::Live::Is(1.0))
+            .basis(view::Live::Is(Some(SP_0)))
+            .min_width(view::Live::Is(Some(SP_0)))
+            .padding(view::Live::By(fn() { (SP_0, SP_0, if !more_gone.get() { SPACE_HEAD_MORE_ROOM } else { SP_0 }, SP_0) }))
+            .cut()
+            let _ = <ui::Text
+              in={tw}
+              size={TX_BODY}
+              weight={500}
+              lines={1}
+              color_by=>{dimmed()}
+              text_by=>{shell_space_name(model)}
+            />.allow_ellipsis(view::Live::Is(true))
+          })
+          match hooks {
+            Some(hk) => match hk.on_space_header_click {
+              Some(cb) => {
+                let _ = h.on_menu(fn(_m : view::Menu) -> Unit { cb() })
+              }
+              None => ()
             }
             None => ()
           }
-          None => ()
-        }
-      },
-    )
+        },
+      )
+      if has_space_menu {
+        let _ = row.box(fn(more_wrap : view::View) -> Unit {
+          let shown = fn() -> Double { more_way.shown(more_wrap) }
+          let _ = more_wrap
+          .over(view::Live::Is(true), edges=(None, Some(SP_4), Some(SP_4), Some(SP_4)))
+          .center()
+          .points(view::Live::Is(false))
+          .laid_nowhere(view::Live::By(fn() { more_gone.get() }))
+          .alpha(view::Live::By(shown))
+          .scale(view::Live::By(fn() { space_head_swap_scale(shown()) }), about=view::Pivot::At(0.5, 0.5))
+          match hooks {
+            Some(hk) => match hk.on_space_menu {
+              Some(open) => {
+                shell_menu_button(
+                  more_wrap,
+                  fn() { "Space Options for " + shell_space_name(model) },
+                  open,
+                  disabled=fn() { !more_wanted() },
+                  fn(b : view::View, btn : headless::Button) -> Unit {
+                    more_id.set(Some(b.id()))
+                    let face_t = shell_fade(b, fn() { btn.hovered() || btn.pressed() || space_menu_open() })
+                    let _ = b
+                    .width(view::Live::Is(Some(SPACE_HEAD_MORE_D)))
+                    .height(view::Live::Is(Some(SPACE_HEAD_MORE_D)))
+                    .rigid()
+                    .center()
+                    .radius(view::Live::Is(SP_8))
+                    .ground(view::Live::By(fn() { lg::alpha(shell_frame_ink(model.dark()), 0.10 * face_t()) }))
+                    shell_press(b, fn() { btn.pressed() })
+                    shell_focus_ring(b, fn() { btn.focus_shown() }, SP_8)
+                    let _ = shell_icon(b, ICON_MORE, size=IC_MD, color_by=fn() {
+                      shell_mix(dimmed(), shell_frame_ink(model.dark()), face_t())
+                    })
+                  },
+                )
+              }
+              None => ()
+            }
+            None => ()
+          }
+        })
+      }
+    })
   })
 
   // 3. Scrollable folders + Today tabs.

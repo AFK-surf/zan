@@ -284,3 +284,204 @@ test "the Space's title folds nothing pinned without moving the list, and a Spac
     t.dispose()
   })
 }
+
+/// A window of two Spaces (active Space named `name`, plus Personal) with `pinned` pinned tabs and `today` Today tabs.
+fn sh_named_snapshot(name : String, icon : String, pinned : Int, today : Int, dark~ : Bool = false) -> String {
+  let ic = if icon == "" { "" } else { ",\"icon\":\"" + icon + "\"" }
+  let tabs : Array[String] = []
+  for i in 0..<pinned {
+    tabs.push("{\"id\":\{100 + i},\"title\":\"Pin \{i}\",\"url\":\"https://pin\{i}.example/\",\"spaceId\":\"sp-w\",\"pinned\":true}")
+  }
+  for i in 0..<today {
+    tabs.push("{\"id\":\{200 + i},\"title\":\"Today \{i}\",\"url\":\"https://today\{i}.example/\",\"spaceId\":\"sp-w\"}")
+  }
+  "{\"windowId\":\"w-shm\",\"darkMode\":\{dark},\"activeProfileId\":\"Default\",\"activeSpaceId\":\"sp-w\",\"activeTabId\":\{if today > 0 { 200 } else { 0 }},\"activeUrl\":\"https://today0.example/\",\"spaces\":[{\"id\":\"sp-w\",\"name\":\"\{name}\",\"profileId\":\"Default\"\{ic}},{\"id\":\"sp-p\",\"name\":\"Personal\",\"profileId\":\"Default\"}],\"favorites\":[],\"folders\":[],\"tabs\":[\{tabs.join(",")}]}"
+}
+
+test "the Space header's trailing ... button hides at rest, reveals on hover, opens the Space menu without folding, and stays while open" {
+  with_zan_test_globals(fn() {
+    for dark in [false, true] {
+      lg::set_dark(Some(dark))
+      let store = SidebarStore::new(31010, fn(_m, _p) { () }, fn(_, _, _, _) { () })
+      store.apply_snapshot(parse_snapshot_json(sh_snapshot("🪐", 2, 3, dark=dark)))
+      let t = ui::Tester::tree(fn(root : view::View) -> Unit { build_sidebar_view(root, store) }, w=240.0, h=600.0, theme=lg::ui_theme, fanout_limit=64)
+      t.run_for(300.0)
+      let name_rest = sh_name_x(t)
+      let (hx, hy, hw, hh) = sh_head(t)
+
+      // 1. At rest: not mounted, 0 Hz idle, no visual noise on the trailing end.
+      debug_assert(t.query(view::Role::Button, label="Space Options for Work") is None, "hidden at rest (dark \{dark})")
+      mm_idle(t, if dark { "space-more-rest-dark" } else { "space-more-rest-light" })
+
+      // 2. Hovered: ... reveals smoothly on the trailing end without shifting the Space's name.
+      t.move_to(hx + 60.0, hy + hh / 2.0)
+      t.run_for(300.0)
+      let more = t.get(view::Role::Button, label="Space Options for Work")
+      let (mx, my, mw, mh) = more.rect
+      debug_assert(!more.disabled, "... enabled on hover")
+      debug_assert((mw - 28.0).abs() < 0.5 && (mh - 28.0).abs() < 0.5, "28pt square ... button (\{mw}x\{mh})")
+      debug_assert(my >= hy && my + mh <= hy + hh, "centered inside the 44pt Space header")
+      debug_assert((hx + hw - (mx + mw) - 4.0).abs() <= 1.0, "4pt trailing inset inside the pill")
+      debug_assert((sh_name_x(t) - name_rest).abs() < 0.01, "Space name x stays put when ... appears")
+      debug_assert(t.contrast_faults().length() == 0, "hover contrast_faults == 0 (dark \{dark})")
+      debug_assert(t.fanout_faults().length() == 0, "hover fanout_faults == 0 (dark \{dark})")
+      mm_idle(t, if dark { "space-more-hover-dark" } else { "space-more-hover-light" })
+
+      // 3. Clicking ... opens the Space menu below it without folding pinned tabs.
+      t.click(view::Role::Button, label="Space Options for Work")
+      t.run_for(300.0)
+      debug_assert(store.context_menu_kind.get() == "space" && store.context_menu_target_id.get() == "sp-w", "clicking ... opens the Space menu")
+      debug_assert(t.query(view::Role::Button, label="Hide Pinned Tabs of Work") is Some(_), "clicking ... does not fold pinned tabs")
+      debug_assert(t.query(view::Role::Button, label="Pin 0") is Some(_), "pinned tabs stay visible")
+      let (_, py, _, _) = t.get(view::Role::Region, label="Sidebar Context Menu").rect
+      debug_assert(py >= my + mh, "Space menu anchors below the ... button (py \{py}, button foot \{my + mh})")
+      t.assert_shadow_clip(sigma=2.5, include_viewport=true, label=if dark { "space-more-menu-dark" } else { "space-more-menu-light" })
+      debug_assert(t.contrast_faults().length() == 0, "menu contrast_faults == 0 (dark \{dark})")
+      debug_assert(t.fanout_faults().length() == 0, "menu fanout_faults == 0 (dark \{dark})")
+
+      // 4. Moving pointer away while the Space menu is open keeps ... visible; dismissing hides it to 0 Hz.
+      t.move_to(120.0, 480.0)
+      t.run_for(300.0)
+      debug_assert(t.query(view::Role::Button, label="Space Options for Work", disabled=false) is Some(_), "... stays mounted while the Space menu is open")
+      t.key(ui::key_escape)
+      t.run_for(300.0)
+      debug_assert(store.context_menu_kind.get() == "", "Escape dismisses the Space menu")
+      debug_assert(t.query(view::Role::Button, label="Space Options for Work") is None, "... unmounts once menu closes and pointer is away")
+      mm_idle(t, if dark { "space-more-closed-dark" } else { "space-more-closed-light" })
+      t.dispose()
+    }
+    lg::set_dark(Some(false))
+  })
+}
+
+test "the Space header's ... button supports keyboard focus, Escape focus restore, reduced motion, no fade-out click-through, and long name truncation" {
+  with_zan_test_globals(fn() {
+    // 1. Keyboard focus reveals ..., Tab lands on it, Enter opens the Space menu, Escape restores focus to ..., and Tabbing away hides it.
+    let store = SidebarStore::new(31011, fn(_m, _p) { () }, fn(_, _, _, _) { () })
+    store.apply_snapshot(parse_snapshot_json(sh_snapshot("", 1, 2)))
+    let t = ui::Tester::tree(fn(root : view::View) -> Unit { build_sidebar_view(root, store) }, w=240.0, h=600.0, platform=3, keys=3, theme=lg::ui_theme)
+    t.run_for(300.0)
+    debug_assert(t.query(view::Role::Button, label="Space Options for Work") is None, "hidden before focus")
+    let mut on_head = false
+    for _ in 0..<20 {
+      t.key(ui::key_tab)
+      t.draw()
+      if t.focused() is Some(n) && n.label == "Hide Pinned Tabs of Work" {
+        on_head = true
+        break
+      }
+    }
+    debug_assert(on_head, "Tab reaches the Space header")
+    t.run_for(250.0)
+    debug_assert(t.query(view::Role::Button, label="Space Options for Work", disabled=false) is Some(_), "focus on Space header reveals ...")
+    t.key(ui::key_tab)
+    t.draw()
+    debug_assert(t.focused() is Some(n) && n.label == "Space Options for Work", "next Tab focuses ...")
+    t.key(ui::key_enter)
+    t.run_for(300.0)
+    debug_assert(store.context_menu_kind.get() == "space", "Enter on ... opens the Space menu")
+    t.key(ui::key_escape)
+    t.run_for(300.0)
+    debug_assert(store.context_menu_kind.get() == "", "Escape closes the Space menu")
+    debug_assert(t.focused() is Some(n) && n.label == "Space Options for Work", "Escape returns focus to ...")
+    debug_assert(t.query(view::Role::Button, label="Space Options for Work", disabled=false) is Some(_), "... stays visible while focused")
+    t.key(ui::key_tab)
+    t.run_for(300.0)
+    debug_assert(t.query(view::Role::Button, label="Space Options for Work") is None, "Tabbing past ... hides it again")
+    mm_idle(t, "space-more-keyboard-done")
+
+    // 2. Fade-out disabled & touch non-click-through: immediately on pointer leave, ... is disabled and a touch tap
+    //    on its fading rect neither opens the Space menu nor falls through to fold pinned tabs.
+    let (hx, hy, _, hh) = sh_head(t)
+    t.move_to(hx + 60.0, hy + hh / 2.0)
+    t.run_for(300.0)
+    let (mx, my, mw, mh) = t.get(view::Role::Button, label="Space Options for Work").rect
+    t.move_to(120.0, 480.0)
+    t.run_for(20.0)
+    debug_assert(t.query(view::Role::Button, label="Space Options for Work", disabled=false) is None, "disabled immediately on fade-out")
+    t.host_says_finger(Some(true))
+    t.button_down(mx + mw / 2.0, my + mh / 2.0, 0)
+    t.button_up(mx + mw / 2.0, my + mh / 2.0, 0)
+    t.host_says_finger(Some(false))
+    t.run_for(50.0)
+    debug_assert(store.context_menu_kind.get() == "", "touch during fade-out does not open Space menu")
+    debug_assert(t.query(view::Role::Button, label="Hide Pinned Tabs of Work") is Some(_) && t.query(view::Role::Button, label="Pin 0") is Some(_), "touch during fade-out does not fall through to fold pinned tabs")
+    t.move_to(120.0, 480.0)
+    t.host_says_finger(None)
+    t.run_for(300.0)
+
+    // 3. Reduced motion: instant reveal/hide, mid-animation snap when enabled mid-way, and 0 Hz idle.
+    t.move_to(hx + 60.0, hy + hh / 2.0)
+    t.run_for(300.0)
+    t.move_to(120.0, 480.0)
+    t.run_for(40.0)
+    debug_assert(t.query(view::Role::Button, label="Space Options for Work") is Some(_), "still fading out at 40ms")
+    t.set_reduce_motion(true)
+    t.draw()
+    debug_assert(t.query(view::Role::Button, label="Space Options for Work") is None, "enabling reduced_motion mid-fade-out snaps ... gone immediately")
+    t.set_reduce_motion(false)
+    t.move_to(hx + 60.0, hy + hh / 2.0)
+    t.run_for(40.0)
+    t.set_reduce_motion(true)
+    t.draw()
+    let rm_more = t.get(view::Role::Button, label="Space Options for Work")
+    debug_assert(!rm_more.disabled, "reduced_motion mid-fade-in keeps ... enabled")
+    let mut rm_alpha = 0L
+    for s in t.drawn_shapes() {
+      let (sx, sy, sw, sh, _, sc) = s
+      let (rmx, rmy, rmw, rmh) = rm_more.rect
+      if sx + sw / 2.0 >= rmx && sx + sw / 2.0 <= rmx + rmw && sy + sh / 2.0 >= rmy && sy + sh / 2.0 <= rmy + rmh && (sc & 0xFFL) > rm_alpha {
+        rm_alpha = sc & 0xFFL
+      }
+    }
+    debug_assert(rm_alpha > 0x60L, "reduced_motion draws ... at full terminal opacity immediately (alpha \{rm_alpha})")
+    t.run_for(200.0)
+    mm_idle(t, "space-more-reduced-in")
+    t.move_to(120.0, 480.0)
+    t.draw()
+    debug_assert(t.query(view::Role::Button, label="Space Options for Work") is None, "reduced_motion hides ... immediately")
+    t.run_for(200.0)
+    mm_idle(t, "space-more-reduced-out")
+    t.set_reduce_motion(false)
+    t.dispose()
+
+    // 4. Long Space name truncates cleanly clear of ... (checking glyphs_shown() right edge x1) without shifting left edge.
+    for w in [240.0, 200.0] {
+      let s_long = SidebarStore::new(31012, fn(_m, _p) { () }, fn(_, _, _, _) { () })
+      s_long.apply_snapshot(parse_snapshot_json(sh_named_snapshot("Engineering & Architecture Workspace", "🪐", 1, 2)))
+      let tl = ui::Tester::tree(fn(root : view::View) -> Unit { build_sidebar_view(root, s_long) }, w=w, h=600.0, theme=lg::ui_theme)
+      tl.run_for(300.0)
+      let (lhx, lhy, _, lhh) = tl.get(view::Role::Button, label="Hide Pinned Tabs of Engineering & Architecture Workspace").rect
+      let mut rest_count = 0
+      let mut rest_min_x = 1.0e9
+      for g in tl.glyphs_shown() {
+        let (x0, y0, _, y1) = g
+        let cy = (y0 + y1) / 2.0
+        if cy >= lhy && cy <= lhy + lhh && x0 > lhx + 30.0 {
+          rest_count += 1
+          if x0 < rest_min_x { rest_min_x = x0 }
+        }
+      }
+      debug_assert(rest_count > 0, "long name draws title glyphs at rest at \{w}")
+      tl.move_to(lhx + 60.0, lhy + lhh / 2.0)
+      tl.run_for(300.0)
+      let (lmx, _, _, _) = tl.get(view::Role::Button, label="Space Options for Engineering & Architecture Workspace").rect
+      let mut hover_count = 0
+      let mut hover_min_x = 1.0e9
+      let mut hover_max_x1 = 0.0
+      for g in tl.glyphs_shown() {
+        let (x0, y0, x1, y1) = g
+        let cy = (y0 + y1) / 2.0
+        if cy >= lhy && cy <= lhy + lhh && x0 > lhx + 30.0 {
+          hover_count += 1
+          if x0 < hover_min_x { hover_min_x = x0 }
+          if x1 > hover_max_x1 { hover_max_x1 = x1 }
+        }
+      }
+      debug_assert(hover_count > 0, "long name draws title glyphs on hover at \{w}")
+      debug_assert((hover_min_x - rest_min_x).abs() < 0.01, "long name left edge stays put at \{w} (\{hover_min_x} vs \{rest_min_x})")
+      debug_assert(hover_max_x1 < lmx, "long name glyph right edge x1 truncates clear of ... at \{w} (max_x1 \{hover_max_x1} vs more_x \{lmx})")
+      tl.dispose()
+    }
+  })
+}

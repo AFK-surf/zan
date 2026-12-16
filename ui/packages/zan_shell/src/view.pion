@@ -2096,6 +2096,17 @@ pub fn build_sidebar_view(root : view::View, store : SidebarStore) -> Unit {
     on_space_header_click: Some(fn() {
       (store.invoke)("openCommandOverlay", json_obj_overlay("settings", "all"))
     }),
+    on_space_menu: Some(fn(button : view::View, by_keys : Bool) -> Unit {
+      if store.context_menu_kind.untracked() == "space" {
+        store.close_context_menu()
+        return
+      }
+      let (x, y, w, h) = button.placed_window_now()
+      if zan_open_space_menu(store, x + w / 2.0, y + h + 4.0) {
+        menu_opener.v = Some((button.id(), by_keys))
+      }
+    }),
+    space_menu_open: Some(fn() { store.context_menu_kind.get() == "space" }),
   }
   // (the recent downloads lifted over the sidebar while the pointer rests on the foot's Library: downloads_view.pion; in
   // the Space's own appearance, as the foot it lies over)
@@ -2206,6 +2217,12 @@ pub fn build_sidebar_view(root : view::View, store : SidebarStore) -> Unit {
   }, at_start=false)
   let dismiss_context_menu = fn(escape : Bool) -> Unit {
     let kind = store.context_menu_kind.untracked()
+    // Restore focus to a hover-revealed opener (e.g. Space header `...`) before
+    // closing the menu so its focusability stays on across the close transition.
+    if escape && kind == "space" &&
+        menu_opener.v is Some((id, visible)) && root.tree.view_of(id) is Some(button) {
+      button.ask_focus(visible=visible) |> ignore
+    }
     store.close_context_menu()
     if escape && (kind == "app" || kind == "spaces" || kind == "tab" || kind == "tabs" || kind == "folder" || kind == "create") &&
         menu_opener.v is Some((id, visible)) && root.tree.view_of(id) is Some(button) {
