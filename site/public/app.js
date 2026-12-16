@@ -1,6 +1,6 @@
 // Progressive enhancement for the Zan site. Without this file every page is complete: the links are the downloads
 // fragment's, the tour shows its first step, nothing moves but the logo's CSS entrance.
-//   1. Downloads: the visitor's platform first; live release metadata from the same-origin R2 proxy
+//   1. Downloads: the visitor's platform first; retry the same-origin R2 proxy only on a static page
 //      (/r/latest.json), falling back to /downloads.json.
 //   2. The tour: the step in the middle of the viewport is the one the window piece shows.
 //   3. Motion (only without prefers-reduced-motion): GSAP and ScrollTrigger, same-origin, loaded after the page,
@@ -11,9 +11,6 @@
   var root = document.documentElement;
 
   // ── 1. Downloads ────────────────────────────────────────────────────
-  var REL_PATH_RE = /^releases\/[A-Za-z0-9._/-]+$/;
-  var SAME_ORIGIN_RE = /^\/r\/releases\/[A-Za-z0-9._/-]+$/;
-
   var ua = navigator.userAgent || "";
   var mobile = /iPhone|iPad|iPod|Android/i.test(ua) || (/Mac/i.test(ua) && navigator.maxTouchPoints > 1);
   var platform = mobile ? "" : /Windows/i.test(ua) ? "windows" : /Mac/i.test(ua) ? "macos" : "";
@@ -28,44 +25,13 @@
   var other = document.querySelector(".dl-other");
   if (other && !platform) other.hidden = false;
 
-  function safeReleaseUrl(raw) {
-    if (typeof raw !== "string" || raw.indexOf("..") !== -1) return "";
-    if (REL_PATH_RE.test(raw)) return "/r/" + raw;
-    if (SAME_ORIGIN_RE.test(raw)) return raw;
-    return "";
-  }
-
-  function decodeBase64Json(b64) {
-    if (typeof b64 !== "string" || !b64) return null;
-    var bin = atob(b64);
-    var bytes = new Uint8Array(bin.length);
-    for (var i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
-    return JSON.parse(new TextDecoder().decode(bytes));
-  }
-
-  function fromLatestEnvelope(env) {
-    if (!env || typeof env !== "object") return null;
-    var manifest = typeof env.signed === "string" ? decodeBase64Json(env.signed) : env;
-    if (!manifest || typeof manifest !== "object" || !manifest.platforms) return null;
-    var mac = manifest.platforms["darwin-arm64"] && manifest.platforms["darwin-arm64"].installer;
-    var win = manifest.platforms["win32-x64"] && manifest.platforms["win32-x64"].installer;
-    var ver = typeof manifest.version === "string" ? manifest.version : "";
-    return {
-      version: ver,
-      macos: mac ? { url: mac.url, label: mac.label || "Apple Silicon, DMG" } : null,
-      windows: win ? { url: win.url, label: win.label || "x64, Installer" } : null,
-      checksums: ver ? "releases/" + ver + "/SHA256SUMS.txt" : ""
-    };
-  }
-
   function applyConfig(cfg) {
     if (!cfg) return;
     ["macos", "windows"].forEach(function (key) {
       var item = cfg[key];
       var el = document.querySelector('.dl[data-platform="' + key + '"]');
       if (!item || !el) return;
-      var url = safeReleaseUrl(item.url);
-      if (url) el.href = url;
+      el.href = item.url;
       if (typeof item.label === "string" && item.label) {
         el.querySelector("[data-label]").textContent = item.label;
       }
@@ -76,26 +42,21 @@
       v.hidden = false;
     }
     var sumEl = document.querySelector("[data-checksums]");
-    var sumUrl = safeReleaseUrl(cfg.checksums);
-    if (sumEl && sumUrl) sumEl.href = sumUrl;
+    if (sumEl) sumEl.href = cfg.checksums;
   }
 
-  function fallback() {
-    return fetch("/downloads.json", { cache: "no-cache" })
-      .then(function (r) { return r.ok ? r.json() : null; })
-      .then(applyConfig)
-      .catch(function () {});
+  async function readConfig(url, parse) {
+    try {
+      var response = await fetch(url, { cache: "no-cache" });
+      if (response.ok) return parse(await response.json());
+    } catch (_) { /* keep the embedded download links */ }
   }
 
-  if (document.querySelector(".downloads")) {
-    fetch("/r/latest.json", { cache: "no-cache" })
-      .then(function (r) { return r.ok ? r.json() : null; })
-      .then(function (env) {
-        var parsed = fromLatestEnvelope(env);
-        if (parsed && parsed.version) applyConfig(parsed);
-        else return fallback();
-      })
-      .catch(fallback);
+  if (document.querySelector(".downloads") && !document.querySelector("[data-live-release]")) {
+    import("./release.js").then(async function (release) {
+      var live = await readConfig("/r/latest.json", release.fromLatestEnvelope);
+      applyConfig(live || await readConfig("/downloads.json", release.downloads));
+    }).catch(function () {});
   }
 
   // ── 2. The tour ─────────────────────────────────────────────────────
