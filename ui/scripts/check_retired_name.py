@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """The retired UI framework's old name (any case) only where ui/scripts/retired-name-allowlist.json says why.
 
-Each allowlist entry is {"file", "text", "why"}: a line of `file` that is `text` (stripped; "*": any line of it) may name it.
-Fails on every other line naming it and on every entry that no longer matches anything (so the list shrinks as the
-old names go). Usage: python3 ui/scripts/check_retired_name.py [repo_root]
+Each allowlist entry is {"file", "text", "why"}: the line of `file` that is exactly `text` (stripped) may name it; there
+is no whole-file entry. Fails on every other line naming it, on every tracked path naming it (line 0; no entry allows
+one) and on every entry that no longer matches anything (so the list shrinks as the old names go). Usage: python3 ui/scripts/check_retired_name.py [repo_root]
 """
 import json
 import os
@@ -25,12 +25,16 @@ def check(root, rel_files):
         for i, e in enumerate(entries):
             if not (isinstance(e, dict) and all(isinstance(e.get(k), str) and e.get(k) for k in ("file", "text", "why"))):
                 raise ValueError(f"entry {i} needs non-empty string file, text and why")
+            if e["text"].strip() == "*":
+                raise ValueError(f"entry {i} allows all of {e['file']}: list each line it keeps instead")
     except FileNotFoundError:
         entries = []
     except (OSError, ValueError, KeyError, TypeError) as ex:
         return [(ALLOWLIST, 1, f"cannot read the allowlist: {ex}")]
     used = [False] * len(entries)
     for rel in sorted(rel_files):
+        if OLD in rel.lower():
+            out.append((rel, 0, f"the retired framework's name in the path: {rel}"))
         if rel == ALLOWLIST or os.path.splitext(rel)[1].lower() in BINARY_EXTS:
             continue
         try:
@@ -43,7 +47,7 @@ def check(root, rel_files):
         for ln, text in enumerate(raw.decode("utf-8", errors="replace").splitlines(), 1):
             if OLD not in text.lower():
                 continue
-            hit = [i for i, e in enumerate(entries) if e["file"] == rel and e["text"] in ("*", text.strip())]
+            hit = [i for i, e in enumerate(entries) if e["file"] == rel and e["text"] == text.strip()]
             for i in hit:
                 used[i] = True
             if not hit:
@@ -61,7 +65,8 @@ def main(argv):
     for rel, ln, msg in faults:
         print(f"ERROR: {rel}:{ln}: {msg}", file=sys.stderr)
     if faults:
-        print(f"ERROR: say what is true now (Invar, INVAR_<NAME>), or keep it with an entry in {ALLOWLIST} saying why.",
+        print(f"ERROR: say what is true now (Invar, INVAR_<NAME>; rename such paths), or keep the line with an entry in "
+              f"{ALLOWLIST} saying why.",
               file=sys.stderr)
         return 1
     return 0
