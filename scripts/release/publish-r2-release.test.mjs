@@ -5,6 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
+import { shouldUploadViaS3 } from "./r2-s3.mjs";
 
 const version = "0.4.0";
 const zip = `releases/${version}/Zan-${version}-win32-x64.zip`;
@@ -64,8 +65,20 @@ function assertPublishedDeltas(result, baseVersions) {
   }
 }
 
+test("the default S3 route starts at 250 MiB and covers both sides of 300 MiB", () => {
+  const threshold = 250 * 1024 * 1024;
+  const limit = 300 * 1024 * 1024;
+  assert.equal(shouldUploadViaS3(threshold - 1), false);
+  for (const size of [threshold, threshold + 1, limit - 1, limit, limit + 1]) {
+    assert.equal(shouldUploadViaS3(size), true, `S3 for ${size} bytes`);
+  }
+});
+
+const mapped = `map ${2 * 1024 * 1024 + 1} to ${300 * 1024 * 1024 + 1}`;
+
 test("preflight rejection stops before delta work or a latest PUT", (t) => {
   const result = publish(t, "preflight");
+  assert.equal(result.events.filter((event) => event === mapped).length, 1);
   failedBeforeLatest(result, /fixture: preflight upload denied/);
   assert.ok(result.events.some((event) => event.startsWith("s3 _probe/")));
   assert.ok(!result.events.some((event) => event.startsWith("delta ")));
@@ -89,6 +102,7 @@ test("exhausted readback GETs stop publication after four attempts", (t) => {
 
 test("Wrangler refusing a misrouted oversized zip stops the publisher", (t) => {
   const result = publish(t, "wrong-channel");
+  assert.equal(result.events.filter((event) => event === mapped).length, 1);
   failedBeforeLatest(result, /fixture: Wrangler upload exceeds 300 MiB/);
   assert.ok(result.events.includes(`wrangler ${zip}`));
 });
@@ -99,6 +113,7 @@ test("mismatched S3 readback bytes stop publication", (t) => {
 
 test("an oversized zip uses S3 and only the newest cross-engine base gets deltas", (t) => {
   const result = publish(t, "ok");
+  assert.equal(result.events.filter((event) => event === mapped).length, 2);
   publishedLatestLast(result);
   const upload = result.events.indexOf(`s3 ${zip}`);
   assert.ok(upload >= 0 && result.events.slice(upload + 1).includes(`get ${zip}`));
@@ -116,6 +131,7 @@ test("a same-engine ancestor still gets a delta alongside the newest cross-engin
 
 test("a large shell alone resolves S3 credentials and verifies the upload", (t) => {
   const result = publish(t, "large-shell");
+  assert.equal(result.events.filter((event) => event === mapped).length, 1);
   publishedLatestLast(result);
   const upload = result.events.indexOf(`s3 ${shell}`);
   assert.ok(upload >= 0 && result.events.slice(upload + 1).includes(`get ${shell}`));
