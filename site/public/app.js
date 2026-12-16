@@ -1,10 +1,10 @@
 // Progressive enhancement for the Zan site. Without this file every page is complete: the links are the downloads
-// fragment's, the tour shows its first step, nothing moves but the logo's CSS entrance.
+// fragment's, the tour shows its first step, and cat.js independently animates the hero.
 //   1. Downloads: the visitor's platform first; retry the same-origin R2 proxy only on a static page
 //      (/r/latest.json), falling back to /downloads.json.
 //   2. The tour: the step in the middle of the viewport is the one the window piece shows.
 //   3. Motion (only without prefers-reduced-motion): GSAP and ScrollTrigger, same-origin, loaded after the page,
-//      for the lens' tilt, the scroll parallax and the tour's small sequences. Everything pauses off screen.
+//      for the night parallax and the tour's small sequences. Everything pauses off screen.
 (function () {
   "use strict";
 
@@ -117,39 +117,6 @@
     if (!gsap || !ScrollTrigger) return;
     gsap.registerPlugin(ScrollTrigger);
     var ease = "power3.out";
-
-    // The lens: a glass disc that tilts a few degrees toward the pointer, its glint following.
-    var hero = document.querySelector(".hero");
-    var lens = document.querySelector("[data-lens]");
-    if (hero && lens && window.matchMedia("(hover: hover) and (pointer: fine)").matches) {
-      var rx = gsap.quickTo(lens, "--rx", { duration: 0.6, ease: ease, unit: "deg" });
-      var ry = gsap.quickTo(lens, "--ry", { duration: 0.6, ease: ease, unit: "deg" });
-      var gx = gsap.quickTo(lens, "--gx", { duration: 0.5, ease: ease, unit: "%" });
-      var gy = gsap.quickTo(lens, "--gy", { duration: 0.5, ease: ease, unit: "%" });
-      hero.addEventListener("pointermove", function (e) {
-        var r = lens.getBoundingClientRect();
-        var dx = Math.max(-1, Math.min(1, (e.clientX - (r.left + r.width / 2)) / (r.width * 1.2)));
-        var dy = Math.max(-1, Math.min(1, (e.clientY - (r.top + r.height / 2)) / (r.height * 1.2)));
-        hero.classList.add("is-pointing");
-        rx(-dy * 6);
-        ry(dx * 6);
-        gx(50 + dx * 30);
-        gy(50 + dy * 30);
-      });
-      hero.addEventListener("pointerleave", function () {
-        hero.classList.remove("is-pointing");
-        rx(0); ry(0); gx(30); gy(22);
-      });
-    }
-
-    // Scrolling away, the lens sinks a little toward the horizon it rose from.
-    if (lens) {
-      gsap.to(lens.parentNode, {
-        yPercent: 10,
-        ease: "none",
-        scrollTrigger: { trigger: hero, start: "top top", end: "bottom top", scrub: 0.4 }
-      });
-    }
 
     // At the end of the page the lens peeks over the ground as the night comes into view.
     var peek = document.querySelector(".night-peek img");
