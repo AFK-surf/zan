@@ -16,6 +16,9 @@
 #include "ui/views/controls/native/native_view_host.h"
 #include "ui/views/view_utils.h"
 #include "ui/views/widget/widget.h"
+#if BUILDFLAG(IS_MAC)
+#include "chrome/browser/ui/zan/zan_remote_gpu_mac.h"
+#endif
 #if BUILDFLAG(IS_WIN)
 #include "base/compiler_specific.h"
 #include "base/containers/span.h"
@@ -265,6 +268,18 @@ void ZanEmptyNtpController::ObserveTopbar() {
 }
 #endif
 
+#if BUILDFLAG(IS_MAC)
+void ZanEmptyNtpController::Reply(int32_t target,
+                                  uint64_t request,
+                                  bool ok,
+                                  const std::string& payload) {
+  if (target == reply_id_ && OwnsView()) {
+    owner_->invoke_reply()(surface_id_, request, ok ? 1 : 0, payload.data(),
+                           static_cast<uint32_t>(payload.size()));
+  }
+}
+#endif
+
 void ZanEmptyNtpController::SyncMount() {
   if (!host_ || !host_->GetVisible() || !host_->GetWidget()) {
     Unmount();
@@ -276,6 +291,12 @@ void ZanEmptyNtpController::SyncMount() {
     return;
   }
 #endif
+#if BUILDFLAG(IS_MAC)
+  if (!host_->IsDrawn()) {
+    Unmount();
+    return;
+  }
+#endif
   if (OwnsView()) {
     SyncBounds();
     return;
@@ -283,10 +304,21 @@ void ZanEmptyNtpController::SyncMount() {
   if (!Unmount()) {
     return;
   }
-  ZanInvarLoader* loader = ZanInvarLoader::Get();
-  const bool can_mount = IsInvarUiEnabled() && loader->EnsureLoaded() &&
-                         loader->is_loaded() &&
+  if (!IsInvarUiEnabled()) {
+    return;
+  }
+#if BUILDFLAG(IS_MAC)
+  auto* loader = ZanInvarLoader::ForSurface("ntp");
+  // The remote ABI gates kinds at attach. Only the legacy shell advertises
+  // optional surfaces through capability bits.
+  const bool can_mount = loader->EnsureLoaded() &&
+                         (loader == ZanInvarLoader::RemoteIfLoaded() ||
+                          loader->HasCapability(ZAN_INVAR_CAP_EMPTY_NTP));
+#else
+  auto* loader = ZanInvarLoader::Get();
+  const bool can_mount = loader->EnsureLoaded() && loader->is_loaded() &&
                          loader->HasCapability(ZAN_INVAR_CAP_EMPTY_NTP);
+#endif
 #if BUILDFLAG(IS_WIN)
   const auto presentation = ResolveEmptyNtpPresentation(
       IsWinTextureEmbedEnabled(), loader->HasTextureTextInputSupport(),
@@ -325,6 +357,15 @@ void ZanEmptyNtpController::SyncMount() {
     }
     return;
   }
+  owner_ = loader;
+#if BUILDFLAG(IS_MAC)
+  // Async replies outlive a mount. Both libraries recycle the same ABI ids.
+  static int32_t next_reply_id = kFirstReplyId;
+  reply_id_ = next_reply_id++;
+  if (next_reply_id == kReplyLimit) {
+    next_reply_id = kFirstReplyId;
+  }
+#endif
   surface_id_ = sid;
   native_view_ = reinterpret_cast<uintptr_t>(nv);
   last_pushed_.clear();
@@ -339,8 +380,11 @@ void ZanEmptyNtpController::SyncMount() {
                                           host_->GetWidget());
   ZanWinVsyncPump::Get()->Kick(reinterpret_cast<uint64_t>(this));
 #else
-  SyncBounds();
   auto mount = weak_factory_.GetWeakPtr();
+  SyncBounds();
+  if (!mount) {
+    return;
+  }
 #endif
   if (mount_changed_) {
     mount_changed_.Run(/*mounted=*/true);
@@ -356,6 +400,9 @@ void ZanEmptyNtpController::SyncMount() {
 
 bool ZanEmptyNtpController::Unmount(bool host_is_deleting) {
   weak_factory_.InvalidateWeakPtrs();
+#if BUILDFLAG(IS_MAC)
+  reply_id_ = -1;
+#endif
 #if BUILDFLAG(IS_WIN)
   topbar_observation_.RunAndReset();
   topbar_bottom_ = 0;
@@ -376,7 +423,11 @@ bool ZanEmptyNtpController::Unmount(bool host_is_deleting) {
     ZanWinVsyncPump::Get()->UnregisterSurface(reinterpret_cast<uint64_t>(this));
   }
 #endif
-  ZanInvarLoader* loader = ZanInvarLoader::Get();
+#if BUILDFLAG(IS_MAC)
+  if (owns) {
+    SyncRemoteLayer(owner_, surface_id_, nullptr, 0);
+  }
+#endif
   // No clear_visual here: the surface is detached and destroyed right below
   // (not warm-parked), and clear_visual's synchronous CA flush re-enters
   // AppKit on a half-destroyed widget during OnViewIsDeleting.
@@ -388,8 +439,9 @@ bool ZanEmptyNtpController::Unmount(bool host_is_deleting) {
                                   reinterpret_cast<void*>(native_view_));
   }
   if (owns) {
-    loader->detach()(surface_id_);
+    owner_->detach()(surface_id_);
   }
+  owner_ = nullptr;
   surface_id_ = -1;
   native_view_ = 0;
   cached_snapshot_.reset();
@@ -410,9 +462,8 @@ bool ZanEmptyNtpController::OwnsView() const {
     return texture_view_->is_attached();
   }
 #endif
-  ZanInvarLoader* loader = ZanInvarLoader::Get();
-  return surface_id_ > 0 && loader->is_loaded() &&
-         reinterpret_cast<uintptr_t>(loader->native_view()(surface_id_)) ==
+  return surface_id_ > 0 && owner_ && owner_->is_loaded() &&
+         reinterpret_cast<uintptr_t>(owner_->native_view()(surface_id_)) ==
              native_view_;
 }
 
@@ -451,7 +502,7 @@ void ZanEmptyNtpController::SyncBounds() {
   // Sizing and presenting can both deliver a nested layout. Only the outer
   // layout may reveal the child, using the latest bounds after presentation.
   preparing_reveal_ = true;
-  auto* loader = ZanInvarLoader::Get();
+  ZanInvarLoader* loader = owner_;
   auto mount = weak_factory_.GetWeakPtr();
   if (loader->present_now_ex() && loader->set_bounds() &&
       PrepareHiddenFlyoutChildHwndPlatform(host_.get(), native, surface_id_,
@@ -478,8 +529,14 @@ void ZanEmptyNtpController::SyncBounds() {
     FocusInvarNativeViewPlatform(host_.get(), native);
   }
 #else
+  auto mount = weak_factory_.GetWeakPtr();
   SyncInvarNativeViewBoundsPlatform(host_.get(), native, radius, radius,
                                     radius > 0);
+#if BUILDFLAG(IS_MAC)
+  if (mount && OwnsView()) {
+    SyncRemoteLayer(owner_, surface_id_, host_.get(), radius);
+  }
+#endif
 #endif
 }
 
@@ -512,7 +569,7 @@ void ZanEmptyNtpController::PushCachedSnapshotLocked(bool force_push) {
     return;
   }
 #endif
-  ZanInvarLoader::Get()->push_snapshot()(
+  owner_->push_snapshot()(
       surface_id_, last_pushed_.data(),
       static_cast<uint32_t>(last_pushed_.size()));
 #if BUILDFLAG(IS_WIN)
@@ -538,7 +595,14 @@ void ZanEmptyNtpController::OnInvokeThunk(void* host_ctx,
   }
   std::string method_str(method ? method : "", method_len);
   std::string params_str(params_json ? params_json : "", params_len);
+#if BUILDFLAG(IS_MAC)
+  if (self->reply_id_ < kFirstReplyId) {
+    return;
+  }
+  self->on_invoke_.Run(req_id, self->reply_id_, method_str, params_str);
+#else
   self->on_invoke_.Run(req_id, self->surface_id_, method_str, params_str);
+#endif
 }
 
 }  // namespace zan

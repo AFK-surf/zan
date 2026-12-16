@@ -3732,6 +3732,7 @@ void FocusInvarNativeViewPlatform(views::NativeViewHost* host, void* view) {
 }
 bool IsWinTextureEmbedEnabled() { return true; }
 struct ZanEmptyNtpController {
+  ZanInvarLoader* owner_ = nullptr;
   struct Texture {
     gfx::Rect bounds;
     std::string snapshot;

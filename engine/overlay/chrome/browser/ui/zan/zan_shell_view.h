@@ -99,6 +99,7 @@ class ZanShellView : public views::View,
 #endif
 
 #if BUILDFLAG(IS_MAC)
+  ZanEmptyNtpController* empty_ntp() const { return empty_ntp_.get(); }
   void SyncMacWindowButtons(bool normal_host, bool fullscreen);
 #endif
   void SetToolbarHeightInset(int toolbar_height);
