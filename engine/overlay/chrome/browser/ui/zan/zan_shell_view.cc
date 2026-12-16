@@ -769,7 +769,7 @@ void ZanShellView::AddedToWidget() {
 void ZanShellView::RemovedFromWidget() {
   ResetSidebarObservation();
 #if BUILDFLAG(IS_MAC)
-  SetMacWindowButtonsHidden(false);
+  mac_window_buttons_.reset();
 #endif
   root_view_observation_.Reset();
   last_root_view_size_ = gfx::Size();
