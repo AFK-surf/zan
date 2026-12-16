@@ -1545,7 +1545,7 @@ fn build_sidebar_context_menu(
           sidebar_menu_item(menu, panel, fn() { "Reopen Closed Tab" }, fn() { shell_ui::ICON_UNDO }, run("restoreTab"))
           sidebar_ctx_divider(panel)
           sidebar_menu_item(menu, panel, fn() { "Find in Page" }, fn() { shell_ui::ICON_SEARCH }, run("find"), keys_by=keys(proto::shortcut_mod_label(mac, "F")))
-          sidebar_menu_item(menu, panel, fn() { "Save Page As…" }, fn() { shell_ui::ICON_ARROW_DOWN }, run("savePage"), keys_by=keys(proto::shortcut_mod_label(mac, "S")))
+          sidebar_menu_item(menu, panel, fn() { "Save Page As…" }, fn() { shell_ui::ICON_ARROW_DOWN }, run("savePage"), keys_by=keys(proto::shortcut_save_page(mac)))
           sidebar_ctx_divider(panel)
           sidebar_menu_item(menu, panel, fn() { "History" }, fn() { shell_ui::ICON_CLOCK }, run("openHistory"))
           sidebar_menu_item(menu, panel, fn() { "Downloads" }, fn() { shell_ui::ICON_DOWNLOAD }, run("openDownloads"))

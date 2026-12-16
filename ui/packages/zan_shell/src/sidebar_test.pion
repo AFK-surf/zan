@@ -1476,29 +1476,33 @@ test "PR #63 R4 Astra probes: same-group tab reorder RPC+render, 6-8 Space AX bu
       tsp.dispose()
     }
 
-    // 3. Truthful M159 shortcuts on Windows vs macOS:
-    //    Windows uses Alt+←  Alt+→ for Back/Forward, NEVER labels Ctrl+S as Toggle Sidebar,
-    //    and maps Save Page -> Ctrl+S / ⌘S!
-    let win_groups = shell_ui::sp_zan_shortcut_groups_for(false)
-    let mut saw_win_back_fwd = false
-    let mut saw_win_save_page = false
-    let mut saw_bogus_toggle = false
-    for g in win_groups {
-      for it in g.items {
-        if it.action == "Back and Forward" && it.keys == "Alt+←  Alt+→" {
-          saw_win_back_fwd = true
-        }
-        if it.action == "Save Page" && it.keys == "Ctrl+S" {
-          saw_win_save_page = true
-        }
-        if it.action == "Toggle Sidebar" {
-          saw_bogus_toggle = true
+    // 3. Settings and Command Bar must agree, with one owner per chord.
+    for mac in [false, true] {
+      let toggle = if mac { "⌘S" } else { "Ctrl+Shift+S" }
+      let save = if mac { "⇧⌘S" } else { "Ctrl+S" }
+      let mut nav_ok = mac
+      let settings : Array[String] = []
+      for group in shell_ui::sp_zan_shortcut_groups_for(mac) {
+        for item in group.items {
+          if item.action == "Back and Forward" && item.keys == "Alt+←  Alt+→" {
+            nav_ok = true
+          }
+          if item.keys == toggle || item.keys == save {
+            settings.push(item.action + ":" + item.keys)
+          }
         }
       }
+      debug_assert(nav_ok, "Windows Back and Forward shortcut must be Alt+←  Alt+→")
+      debug_assert(settings.length() == 2 && settings.contains("Toggle Sidebar:" + toggle) && settings.contains("Save Page:" + save), "Settings shortcuts")
+      let commands : Array[String] = []
+      for action in ov_build_static_actions(mac, false) {
+        let (id, _, keys) = action
+        if keys == toggle || keys == save {
+          commands.push(id + ":" + keys)
+        }
+      }
+      debug_assert(commands.length() == 2 && commands.contains("toggle_sidebar:" + toggle) && commands.contains("save_page:" + save), "Command Bar shortcuts")
     }
-    debug_assert(saw_win_back_fwd, "Windows Back and Forward shortcut must be Alt+←  Alt+→")
-    debug_assert(saw_win_save_page, "Windows Save Page shortcut must be Ctrl+S")
-    debug_assert(!saw_bogus_toggle, "Toggle Sidebar must not claim Ctrl+S (reserved for Save Page)")
   })
 }
 

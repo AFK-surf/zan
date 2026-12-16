@@ -201,18 +201,12 @@ void TestSidebarHiddenToastPolicy() {
           "inactive window collapse suppressed");
   }
 
-  // 4. Verified real shortcuts per platform:
-  //    - Windows/Linux binds Ctrl+Shift+S -> IDC_TOGGLE_VERTICAL_TABS.
-  //    - macOS has NO Toggle Sidebar shortcut bound; hints hover edge / Cmd+K
-  //      and NEVER lies about Cmd+Shift+S or Ctrl+S.
   const std::string win_msg = zan::FormatSidebarHiddenToast(/*is_mac=*/false);
   const std::string mac_msg = zan::FormatSidebarHiddenToast(/*is_mac=*/true);
   Check(win_msg == "Sidebar hidden! Use Ctrl+Shift+S to bring it back.",
         "Windows/Linux sidebar hidden toast uses verified Ctrl+Shift+S");
-  Check(mac_msg == "Sidebar hidden! Hover edge or use \xE2\x8C\x98K to show.",
-        "macOS sidebar hidden toast uses truthful hover/Cmd+K hint");
-  Check(mac_msg.find("S") == 0,
-        "macOS sidebar hidden toast does not claim nonexistent Cmd+Shift+S");
+  Check(mac_msg == "Sidebar hidden! Use \xE2\x8C\x98S to bring it back.",
+        "macOS sidebar hidden toast uses Cmd+S");
 }
 
 void TestSplitLimitAndRenameToastPolicy() {
@@ -316,9 +310,9 @@ void TestActionToastWidthsNoTruncation() {
   Check(w_win_hidden == 421 && w_win_hidden > 340 &&
             w_win_hidden <= zan::kZanToastMaxWidthDip,
         "Windows sidebar-hidden toast fits full 421 DIP width without 340 cap");
-  Check(w_mac_hidden == 395 && w_mac_hidden > 340 &&
+  Check(w_mac_hidden == 352 && w_mac_hidden > 340 &&
             w_mac_hidden <= zan::kZanToastMaxWidthDip,
-        "macOS sidebar-hidden toast fits full 395 DIP width without 340 cap");
+        "macOS sidebar-hidden toast fits full 352 DIP width without 340 cap");
   Check(w_split_limit == 350 && w_split_limit > 340 &&
             w_split_limit <= zan::kZanToastMaxWidthDip,
         "split-limit toast fits full 350 DIP width without 340 cap");

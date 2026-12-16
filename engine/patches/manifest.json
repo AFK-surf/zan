@@ -72,7 +72,11 @@
     "chrome/browser/resources/downloads/downloads.html",
     "chrome/browser/resources/extensions/extensions.html",
     "chrome/browser/resources/history/history.html",
-    "chrome/browser/resources/settings/settings.html"
+    "chrome/browser/resources/settings/settings.html",
+    "chrome/browser/ui/cocoa/BUILD.gn",
+    "chrome/browser/ui/cocoa/accelerators_cocoa.mm",
+    "chrome/browser/ui/cocoa/chrome_command_dispatcher_delegate.mm",
+    "chrome/browser/ui/views/frame/browser_native_widget_mac.mm"
   ],
   "upstreamReadOnly": [
     "content/gpu/gpu_child_thread.cc",

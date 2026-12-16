@@ -386,6 +386,8 @@ source_set("zan") {
   if (is_mac) {
     sources += [
       "zan_invar_view_mac.mm",
+      "zan_mac_sidebar_policy.h",
+      "zan_shell_view_mac.mm",
       "zan_window_group_mac.mm",
     ]
     frameworks = [
