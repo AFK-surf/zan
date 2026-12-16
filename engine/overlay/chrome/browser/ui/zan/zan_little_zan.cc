@@ -1,0 +1,725 @@
+#include "chrome/browser/ui/zan/zan_little_zan_policy.h"
+
+#include <algorithm>
+#include <memory>
+#include <optional>
+#include <string>
+#include <utility>
+#include <vector>
+
+#include "base/command_line.h"
+#include "base/files/file_path.h"
+#include "base/functional/bind.h"
+#include "base/json/json_reader.h"
+#include "base/json/json_writer.h"
+#include "base/location.h"
+#include "base/memory/raw_ptr.h"
+#include "base/memory/weak_ptr.h"
+#include "base/strings/utf_string_conversions.h"
+#include "base/task/sequenced_task_runner.h"
+#include "build/build_config.h"
+#include "chrome/browser/browser_process.h"
+#include "chrome/browser/lifetime/application_lifetime_desktop.h"
+#include "chrome/browser/lifetime/browser_shutdown.h"
+#include "chrome/browser/profiles/keep_alive/profile_keep_alive_types.h"
+#include "chrome/browser/profiles/keep_alive/scoped_profile_keep_alive.h"
+#include "chrome/browser/profiles/profile.h"
+#include "chrome/browser/profiles/profile_attributes_entry.h"
+#include "chrome/browser/profiles/profile_attributes_storage.h"
+#include "chrome/browser/profiles/profile_manager.h"
+#include "chrome/browser/ui/browser_window/public/browser_window_interface.h"
+#include "chrome/browser/ui/browser_window/public/create_browser_window.h"
+#include "chrome/browser/ui/startup/startup_tab.h"
+#include "chrome/browser/ui/tabs/tab_strip_model.h"
+#include "chrome/browser/ui/zan/zan_context_menu_widget.h"
+#include "chrome/browser/ui/zan/zan_invar_loader.h"
+#include "chrome/browser/ui/zan/zan_invar_sidebar.h"
+#include "chrome/browser/ui/zan/zan_overlay_widget.h"
+#include "chrome/browser/ui/zan/zan_shared_store.h"
+#include "chrome/browser/ui/zan/zan_switches.h"
+#include "chrome/browser/ui/zan/zan_toast_widget.h"
+#include "chrome/browser/ui/zan/zan_window_group.h"
+#include "chrome/common/chrome_switches.h"
+#include "components/input/native_web_keyboard_event.h"
+#include "components/javascript_dialogs/app_modal_dialog_manager.h"
+#include "components/keep_alive_registry/keep_alive_registry.h"
+#include "components/keep_alive_registry/keep_alive_types.h"
+#include "components/keep_alive_registry/scoped_keep_alive.h"
+#include "components/prefs/pref_service.h"
+#include "content/public/browser/invalidate_type.h"
+#include "content/public/browser/keyboard_event_processing_result.h"
+#include "content/public/browser/navigation_controller.h"
+#include "content/public/browser/navigation_handle.h"
+#include "content/public/browser/web_contents.h"
+#include "content/public/browser/web_contents_delegate.h"
+#include "content/public/common/content_switches.h"
+#include "content/public/common/referrer.h"
+#include "third_party/blink/public/common/input/web_input_event.h"
+#include "ui/base/accelerators/accelerator.h"
+#include "ui/base/base_window.h"
+#include "ui/base/clipboard/scoped_clipboard_writer.h"
+#include "ui/base/page_transition_types.h"
+#include "ui/base/window_open_disposition.h"
+#include "ui/color/color_id.h"
+#include "ui/color/color_provider.h"
+#include "ui/content_accelerators/accelerator_util.h"
+#include "ui/events/event_constants.h"
+#include "ui/events/keycodes/keyboard_codes.h"
+#include "ui/gfx/color_utils.h"
+#include "ui/views/controls/native/native_view_host.h"
+#include "ui/views/controls/webview/webview.h"
+#include "ui/views/focus/focus_manager.h"
+#include "ui/views/view.h"
+#include "ui/views/view_observer.h"
+#include "ui/views/widget/widget.h"
+#include "ui/views/widget/widget_delegate.h"
+#include "ui/views/widget/widget_observer.h"
+#include "url/gurl.h"
+#include "url/origin.h"
+
+#if BUILDFLAG(IS_MAC)
+namespace zan {
+views::NativeWidget* CreateLittleZanNativeWidget(views::Widget*);
+std::pair<int, int> LittleZanCaptionInsets(views::Widget*);
+}  // namespace zan
+#elif BUILDFLAG(IS_WIN)
+#include <windows.h>
+
+#include <dwmapi.h>
+#include "chrome/browser/ui/zan/zan_vsync_pump.h"
+#include "ui/views/widget/desktop_aura/desktop_native_widget_aura.h"
+#include "ui/views/widget/desktop_aura/desktop_window_tree_host_win.h"
+#include "ui/views/win/hwnd_util.h"
+#endif
+
+namespace zan {
+namespace {
+
+constexpr int kCommand =
+    BUILDFLAG(IS_MAC) ? ui::EF_COMMAND_DOWN : ui::EF_CONTROL_DOWN;
+
+#if BUILDFLAG(IS_WIN)
+// Match Chromium's extended client frame, retaining DWM's own caption buttons.
+class LittleZanFrame final : public views::DesktopWindowTreeHostWin {
+ public:
+  using DesktopWindowTreeHostWin::DesktopWindowTreeHostWin;
+  bool GetClientAreaInsets(gfx::Insets* insets, int border) const override {
+    *insets =
+        gfx::Insets::TLBR(IsMaximized() ? border : 0, border, border, border);
+    return true;
+  }
+  int BarPixels() const {
+    return MulDiv(kLittleZanBarHeight, GetDpiForWindow(GetHWND()), 96);
+  }
+  bool GetDwmFrameInsetsInPixels(gfx::Insets* insets) const override {
+    *insets = gfx::Insets::TLBR(BarPixels(), 0, 0, 0);
+    return true;
+  }
+  int GetNonClientComponent(const gfx::Point& point) const override {
+    // HTCLIENT bypasses DwmDefWindowProc in HWNDMessageHandler.
+    return point.y() >= 0 && point.y() < BarPixels()
+               ? HTCAPTION
+               : DesktopWindowTreeHostWin::GetNonClientComponent(point);
+  }
+};
+#endif
+
+std::string Field(const base::DictValue& dict, const char* key) {
+  const auto* value = dict.FindString(key);
+  return value ? *value : std::string();
+}
+
+// A top-level OS window independent of the lifetime, visibility and desktop of
+// any BrowserView. Its only children are the live page and Invar's native view.
+class LittleZan final : public views::WidgetDelegate,
+                        public views::WidgetObserver,
+                        public views::ViewObserver,
+                        public content::WebContentsDelegate,
+                        public ui::AcceleratorTarget {
+ public:
+  LittleZan(Profile* profile, std::unique_ptr<ScopedProfileKeepAlive> keep)
+      : keep_profile_(std::move(keep)),
+        profile_(profile),
+        profile_id_(profile->GetPath().BaseName().AsUTF8Unsafe()),
+        contents_(content::WebContents::Create(
+            content::WebContents::CreateParams(profile))) {}
+
+  ~LittleZan() override {
+    DetachBar();
+    // Init may fail before the widget observer owns teardown.
+    if (contents_) {
+      contents_->SetDelegate(nullptr);
+    }
+    page_ = nullptr;
+    bar_ = nullptr;
+    widget_.reset();
+  }
+
+  bool Init() {
+    auto* loader = ZanInvarLoader::Get();
+    static constexpr ZanInvarHostVtable kHost = {
+        sizeof(ZanInvarHostVtable), 0, &Invoke, nullptr, &UnhandledKey};
+    constexpr char kKind[] = "little_zan_bar";
+    do {
+      surface_ = loader->attach_ex()(kKind, sizeof(kKind) - 1, /*clear_bg=*/1,
+                                     /*flags=*/0, &kHost, this);
+    } while (surface_ <= 0 && (ZanContextMenuWidget::ReclaimOneWarmMenu() ||
+                               ZanOverlayWidget::ReclaimOneHiddenOverlay() ||
+                               ZanToastWidget::ReclaimOneToast()));
+    if (surface_ <= 0) {
+      return false;
+    }
+    SetTitle(u"Little Zan");
+    SetHasWindowSizeControls(true);
+    auto* root = SetContentsView(std::make_unique<views::View>());
+    page_ = root->AddChildView(std::make_unique<views::WebView>(profile_));
+    bar_ = root->AddChildView(std::make_unique<views::NativeViewHost>());
+    SetInitiallyFocusedView(page_);
+    widget_ = std::make_unique<views::Widget>();
+    views::Widget::InitParams params(
+        views::Widget::InitParams::CLIENT_OWNS_WIDGET);
+    params.name = "LittleZan";
+    params.delegate = this;
+#if BUILDFLAG(IS_MAC)
+    params.native_widget = CreateLittleZanNativeWidget(widget_.get());
+#elif BUILDFLAG(IS_WIN)
+    auto* native = new views::DesktopNativeWidgetAura(widget_.get());
+    params.native_widget = native;
+    params.desktop_window_tree_host = new LittleZanFrame(widget_.get(), native);
+#endif
+    widget_->Init(std::move(params));
+    widget_->CenterWindow(gfx::Size(1080, 760));
+    contents_->SetDelegate(this);
+    page_->SetWebContents(contents_.get());
+    if (!AttachInvarNativeViewPlatform(bar_, NativeBar(), false,
+                                       SurfaceKey())) {
+      return false;
+    }
+    mounted_ = true;
+#if BUILDFLAG(IS_WIN)
+    ZanWinVsyncPump::Get()->RegisterSurface(SurfaceKey(), widget_.get());
+#endif
+    root->AddObserver(this);
+    widget_->AddObserver(this);
+    auto* focus = widget_->GetFocusManager();
+    for (auto key : {ui::Accelerator(ui::VKEY_W, kCommand),
+                     ui::Accelerator(ui::VKEY_O, kCommand)}) {
+      focus->RegisterAccelerator(key, ui::AcceleratorManager::kHighPriority,
+                                 this);
+    }
+    closing_ = chrome::AddClosingAllBrowsersCallback(
+        base::BindRepeating(&LittleZan::OnClosingAll, weak_.GetWeakPtr()));
+    return true;
+  }
+
+  void Show(const GURL& url,
+            const content::Referrer& referrer,
+            const std::optional<url::Origin>& initiator) {
+    auto self = weak_.GetWeakPtr();
+    changes_ = ZanSharedStore::GetInstance()->RegisterChangeCallback(
+        base::BindRepeating(&LittleZan::OnStoreChanged, self));
+    OnStoreChanged(0, base::DictValue());
+    Layout();
+    content::NavigationController::LoadURLParams params(url);
+    params.referrer = referrer;
+    params.initiator_origin = initiator;
+    params.transition_type = ui::PAGE_TRANSITION_LINK;
+    contents_->GetController().LoadURLWithParams(params);
+    if (self) {
+      Push();
+      widget_->Show();
+    }
+    if (self) {
+      Layout();
+      widget_->Activate();
+    }
+  }
+
+ private:
+  uint64_t SurfaceKey() const { return reinterpret_cast<uint64_t>(this); }
+  void* NativeBar() const {
+    return ZanInvarLoader::Get()->native_view()(surface_);
+  }
+  void Kick() {
+#if BUILDFLAG(IS_WIN)
+    ZanWinVsyncPump::Get()->Kick(SurfaceKey());
+#endif
+  }
+
+  void DetachBar() {
+    if (surface_ <= 0) {
+      return;
+    }
+    auto* loader = ZanInvarLoader::Get();
+    int id = std::exchange(surface_, -1);
+    if (mounted_) {
+#if BUILDFLAG(IS_WIN)
+      ZanWinVsyncPump::Get()->UnregisterSurface(SurfaceKey());
+#endif
+      DetachInvarNativeViewPlatform(bar_, loader->native_view()(id));
+      mounted_ = false;
+    }
+    loader->detach()(id);
+  }
+
+  void Layout() {
+    if (!mounted_) {
+      return;
+    }
+    auto previous = insets_;
+#if BUILDFLAG(IS_MAC)
+    insets_ = LittleZanCaptionInsets(widget_.get());
+#elif BUILDFLAG(IS_WIN)
+    HWND hwnd = views::HWNDForWidget(widget_.get());
+    RECT buttons{};
+    bool measured =
+        SUCCEEDED(DwmGetWindowAttribute(hwnd, DWMWA_CAPTION_BUTTON_BOUNDS,
+                                        &buttons, sizeof(buttons))) &&
+        buttons.right > buttons.left;
+    insets_.second = measured ? MulDiv(buttons.right - buttons.left, 96,
+                                       GetDpiForWindow(hwnd))
+                              : 138;
+#endif
+    auto bounds = GetContentsView()->GetLocalBounds();
+    int top = std::min(kLittleZanBarHeight, bounds.height());
+    page_->SetBounds(0, top, bounds.width(), bounds.height() - top);
+    // The menu's transparent dismiss layer covers the page without reflow.
+    bar_->SetBounds(0, 0, bounds.width(), menu_open_ ? bounds.height() : top);
+    SyncInvarNativeViewBoundsPlatform(bar_, NativeBar(), 0, 0, menu_open_,
+                                      false, /*force_raise=*/menu_open_,
+                                      insets_.second);
+    if (previous != insets_) {
+      Push();
+    }
+    Kick();
+  }
+
+  void OnViewBoundsChanged(views::View*) override { Layout(); }
+  void OnViewThemeChanged(views::View*) override { Push(); }
+
+  void OnWidgetActivationChanged(views::Widget*, bool active) override {
+    if (!active && menu_open_) {
+      ++menu_close_seq_;
+      Push();
+    } else if (active) {
+      Layout();
+    }
+  }
+
+  void OnWidgetDestroying(views::Widget* widget) override {
+    widget->RemoveObserver(this);
+    GetContentsView()->RemoveObserver(this);
+    weak_.InvalidateWeakPtrs();
+    DetachBar();
+    if (contents_) {
+      page_->SetWebContents(nullptr);
+      contents_.reset();
+    }
+    page_ = nullptr;
+    bar_ = nullptr;
+    base::SequencedTaskRunner::GetCurrentDefault()->DeleteSoon(FROM_HERE, this);
+  }
+
+  void OnClosingAll(bool closing) {
+    if (closing) {
+      discard_ = true;
+      widget_->Close();
+    }
+  }
+
+  bool OnCloseRequested(views::Widget::ClosedReason) override {
+    if (!contents_ || discard_) {
+      return true;
+    }
+    if (!before_unload_ && contents_->NeedToFireBeforeUnload()) {
+      before_unload_ = true;
+      contents_->DispatchBeforeUnload(/*auto_cancel=*/false);
+      return false;
+    }
+    return !before_unload_;
+  }
+
+  void BeforeUnloadFired(content::WebContents*,
+                         bool proceed,
+                         bool* proceed_to_fire_unload) override {
+    *proceed_to_fire_unload = false;
+    before_unload_ = false;
+    if (proceed) {
+      discard_ = true;
+      widget_->Close();
+    }
+  }
+
+  content::JavaScriptDialogManager* GetJavaScriptDialogManager(
+      content::WebContents*) override {
+    return javascript_dialogs::AppModalDialogManager::GetInstance();
+  }
+
+  void CloseContents(content::WebContents*) override { widget_->Close(); }
+
+  void OnStoreChanged(uintptr_t, const base::DictValue&) {
+    ZanSharedStore::GetInstance()->ReadState(
+        profile_id_, base::BindOnce(&LittleZan::OnSpaces, weak_.GetWeakPtr()));
+  }
+
+  void OnSpaces(base::DictValue state) {
+    auto* global = state.FindDict("global");
+    auto* spaces = global ? global->FindList("spaces") : nullptr;
+    spaces_.clear();
+    if (spaces) {
+      for (const auto& value : *spaces) {
+        auto* item = value.GetIfDict();
+        if (!item ||
+            !LittleZanSpaceMatches(profile_id_, Field(*item, "profileId"),
+                                   Field(*item, "id"))) {
+          continue;
+        }
+        base::DictValue space;
+        for (auto key : {"id", "name", "icon"}) {
+          space.Set(key, Field(*item, key));
+        }
+        space.Set("accentHex", Field(*item, "accentColor"));
+        spaces_.Append(std::move(space));
+      }
+    }
+    const auto current = ZanInvarSidebar::LittleZanSpace(profile_);
+    target_ = HasSpace(current) ? current
+              : spaces_.empty() ? std::string()
+                                : Field(spaces_.front().GetDict(), "id");
+    for (auto& space : spaces_) {
+      space.GetDict().Set("active", Field(space.GetDict(), "id") == target_);
+    }
+    Push();
+  }
+
+  bool HasSpace(const std::string& id) const {
+    return std::ranges::any_of(spaces_, [&](const base::Value& space) {
+      return Field(space.GetDict(), "id") == id;
+    });
+  }
+
+  void Push() {
+    if (!mounted_ || !contents_) {
+      return;
+    }
+    const auto& url = contents_->GetVisibleURL();
+    base::DictValue snap;
+    snap.Set("url", url.spec());
+    snap.Set("host", std::string(url.host()));
+    snap.Set("title", base::UTF16ToUTF8(contents_->GetTitle()));
+    snap.Set("loading", contents_->IsLoading());
+    auto* colors = bar_->GetColorProvider();
+    snap.Set("dark", colors && color_utils::IsDark(colors->GetColor(
+                                   ui::kColorDialogBackground)));
+    snap.Set("isMac", !!BUILDFLAG(IS_MAC));
+    snap.Set("leadingCaptionInset", insets_.first);
+    snap.Set("trailingCaptionInset", insets_.second);
+    auto* manager =
+        g_browser_process ? g_browser_process->profile_manager() : nullptr;
+    auto* entry = manager
+                      ? manager->GetProfileAttributesStorage()
+                            .GetProfileAttributesWithPath(profile_->GetPath())
+                      : nullptr;
+    snap.Set("profileName",
+             entry ? base::UTF16ToUTF8(entry->GetName()) : profile_id_);
+    snap.Set("targetSpaceId", target_);
+    snap.Set("menuCloseSeq", menu_close_seq_);
+    snap.Set("spaces", spaces_.Clone());
+    if (auto json = base::WriteJson(snap)) {
+      ZanInvarLoader::Get()->push_snapshot()(surface_, json->data(),
+                                             json->size());
+      Kick();
+    }
+  }
+
+  void NavigationStateChanged(content::WebContents*,
+                              content::InvalidateTypes) override {
+    Push();
+  }
+  void LoadingStateChanged(content::WebContents*, bool) override { Push(); }
+
+  static void UnhandledKey(void* ctx, uint32_t code, uint32_t mods) {
+    auto* self = static_cast<LittleZan*>(ctx);
+    // Invar's macOS embed callback reports NSEvent hardware key codes.
+    constexpr bool mac = BUILDFLAG(IS_MAC);
+    bool primary = mods == (mac ? 8u : 2u);
+    bool promote = primary && code == (mac ? 31u : 1111u);
+    if (promote || (primary && code == (mac ? 13u : 1119u)) ||
+        (!mods && code == (mac ? 53u : 17u) && !self->menu_open_)) {
+      base::SequencedTaskRunner::GetCurrentDefault()->PostTask(
+          FROM_HERE, base::BindOnce(
+                         [](base::WeakPtr<LittleZan> window, bool open) {
+                           if (window && window->widget_->IsActive()) {
+                             window->AcceleratorPressed(ui::Accelerator(
+                                 open ? ui::VKEY_O : ui::VKEY_W, kCommand));
+                           }
+                         },
+                         self->weak_.GetWeakPtr(), promote));
+    }
+  }
+
+  static void Invoke(void* ctx,
+                     uint64_t request,
+                     const char* method,
+                     uint32_t length,
+                     const char* params,
+                     uint32_t size) {
+    auto* self = static_cast<LittleZan*>(ctx);
+    if (!method || self->surface_ <= 0) {
+      return;
+    }
+    // Never detach the surface or mutate the tree from its own callback.
+    base::SequencedTaskRunner::GetCurrentDefault()->PostTask(
+        FROM_HERE, base::BindOnce(&LittleZan::Handle, self->weak_.GetWeakPtr(),
+                                  request, std::string(method, length),
+                                  params ? std::string(params, size) : "{}"));
+  }
+
+  void Handle(uint64_t request, std::string method, std::string json) {
+    if (!contents_ || widget_->IsClosed()) {
+      return;
+    }
+    Kick();
+    auto params = base::JSONReader::ReadDict(json, base::JSON_PARSE_RFC);
+    bool ok = false;
+    if (method == "copyUrl") {
+      ui::ScopedClipboardWriter writer(ui::ClipboardBuffer::kCopyPaste);
+      writer.WriteText(base::UTF8ToUTF16(contents_->GetVisibleURL().spec()));
+      ok = true;
+    } else if (method == "openInSpace" && params &&
+               params->FindString("spaceId")) {
+      ok = Promote(Field(*params, "spaceId"));
+    } else if (method == "setSpaceMenuOpen" && params &&
+               params->FindBool("open")) {
+      bool open = *params->FindBool("open");
+      ok = ValidLittleZanMenu(open, params->FindInt("height").value_or(-1));
+      if (ok) {
+        menu_open_ = open;
+        Layout();
+        if (open && widget_->IsActive()) {
+          FocusInvarNativeViewPlatform(bar_, NativeBar());
+        }
+      }
+    } else if (method == "close") {
+      ok = true;
+    }
+    if (request && mounted_) {
+      ZanInvarLoader::Get()->invoke_reply()(surface_, request, ok,
+                                            ok ? "true" : "false", ok ? 4 : 5);
+    }
+    if (ok && (method == "close" || method == "openInSpace")) {
+      widget_->Close();
+    } else if (ok && contents_ && widget_->IsActive() && !menu_open_ &&
+               !(params && params->FindBool("keepBarFocus").value_or(false))) {
+      page_->RequestFocus();
+      contents_->Focus();
+    }
+  }
+
+  bool Promote(std::string id) {
+    if (!contents_ || widget_->IsClosed() || before_unload_ ||
+        (!id.empty() && !HasSpace(id))) {
+      return false;
+    }
+    GetJavaScriptDialogManager(contents_.get())
+        ->CancelDialogs(contents_.get(), /*reset_state=*/true);
+    if (!contents_ || widget_->IsClosed()) {
+      return false;
+    }
+    base::WeakPtr<BrowserWindowInterface> window;
+    auto* target = ZanInvarSidebar::PrepareLittleZanTarget(
+        profile_, id.empty() ? target_ : id, &window);
+    if (!target || !contents_ || !window) {
+      return false;
+    }
+    auto weak_target = target->GetWeakPtr();
+    page_->SetWebContents(nullptr);
+    if (!weak_target || !window || !contents_) {
+      if (contents_) {
+        page_->SetWebContents(contents_.get());
+      }
+      return false;
+    }
+    contents_->SetDelegate(nullptr);
+    weak_target->GetTabStripModel()->AppendWebContents(std::move(contents_),
+                                                       true);
+    if (window && window->GetWindow() && window->GetWindow()->IsMinimized()) {
+      window->GetWindow()->Restore();
+    }
+    if (window && window->GetWindow()) {
+      window->GetWindow()->Show();
+      if (window) {
+        window->GetWindow()->Activate();
+      }
+    }
+    return true;
+  }
+
+  bool CanHandleAccelerators() const override { return contents_ != nullptr; }
+
+  bool AcceleratorPressed(const ui::Accelerator& key) override {
+    if (!key.IsRepeat() && contents_ &&
+        (key.key_code() != ui::VKEY_O || Promote(target_))) {
+      widget_->Close();
+    }
+    return true;
+  }
+
+  content::KeyboardEventProcessingResult PreHandleKeyboardEvent(
+      content::WebContents*,
+      const input::NativeWebKeyboardEvent& event) override {
+    using Result = content::KeyboardEventProcessingResult;
+    if (event.GetType() == blink::WebInputEvent::Type::kRawKeyDown) {
+      auto key = ui::GetAcceleratorFromNativeWebKeyboardEvent(event);
+      if (key.key_code() == ui::VKEY_ESCAPE) {
+        if (!menu_open_ || key.modifiers() != ui::EF_NONE) {
+          return Result::NOT_HANDLED;
+        }
+        ++menu_close_seq_;
+        Push();
+        return Result::HANDLED;
+      }
+      auto* focus = widget_->GetFocusManager();
+      if (focus && focus->HasPriorityHandler(key) &&
+          focus->ProcessAccelerator(key)) {
+        return Result::HANDLED;
+      }
+    }
+    return Result::NOT_HANDLED;
+  }
+
+  bool HandleKeyboardEvent(
+      content::WebContents*,
+      const input::NativeWebKeyboardEvent& event) override {
+    if (event.GetType() != blink::WebInputEvent::Type::kRawKeyDown ||
+        menu_open_) {
+      return false;
+    }
+    auto key = ui::GetAcceleratorFromNativeWebKeyboardEvent(event);
+    return key.key_code() == ui::VKEY_ESCAPE &&
+           key.modifiers() == ui::EF_NONE && AcceleratorPressed(key);
+  }
+
+  content::WebContents* OpenURLFromTab(
+      content::WebContents* source,
+      const content::OpenURLParams& params,
+      base::OnceCallback<void(content::NavigationHandle&)> callback) override {
+    if (source != contents_.get() || !params.url.SchemeIsHTTPOrHTTPS() ||
+        params.disposition != WindowOpenDisposition::kCurrentTab) {
+      return nullptr;
+    }
+    auto navigation = source->GetController().LoadURLWithParams(
+        content::NavigationController::LoadURLParams(params));
+    if (navigation && callback) {
+      std::move(callback).Run(*navigation);
+    }
+    return source;
+  }
+
+  ScopedKeepAlive keep_alive_{KeepAliveOrigin::PANEL,
+                              KeepAliveRestartOption::DISABLED};
+  std::unique_ptr<ScopedProfileKeepAlive> keep_profile_;
+  raw_ptr<Profile> profile_;
+  const std::string profile_id_;
+  std::unique_ptr<content::WebContents> contents_;
+  std::unique_ptr<views::Widget> widget_;
+  raw_ptr<views::WebView> page_ = nullptr;
+  raw_ptr<views::NativeViewHost> bar_ = nullptr;
+  int32_t surface_ = -1;
+  bool mounted_ = false;
+  bool before_unload_ = false;
+  bool discard_ = false;
+  std::pair<int, int> insets_;
+  bool menu_open_ = false;
+  int menu_close_seq_ = 0;
+  std::string target_;
+  base::ListValue spaces_;
+  base::CallbackListSubscription changes_;
+  base::CallbackListSubscription closing_;
+  base::WeakPtrFactory<LittleZan> weak_{this};
+};
+
+}  // namespace
+
+bool CanOpenLittleZan(Profile* profile, const GURL& url) {
+  auto* loader = ZanInvarLoader::Get();
+  return profile && profile->IsRegularProfile() && url.is_valid() &&
+         AllowLittleZan(url.scheme(), LittleZanSource::kMenu, false) &&
+         IsInvarUiEnabled() && !browser_shutdown::HasShutdownStarted() &&
+         !browser_shutdown::IsTryingToQuit() &&
+         !KeepAliveRegistry::GetInstance()->IsShuttingDown() &&
+         !IsProfileDeletionInFlight(profile) &&
+         GetBrowserWindowCreationStatusForProfile(*profile) ==
+             BrowserWindowInterface::CreationStatus::kOk &&
+         loader->EnsureLoaded() && loader->attach_ex() &&
+         loader->HasCapability(ZAN_INVAR_CAP_LITTLE_ZAN_BAR);
+}
+
+bool OpenLittleZan(Profile* profile,
+                   const GURL& url,
+                   const content::Referrer& referrer,
+                   const std::optional<url::Origin>& initiator_origin) {
+  if (!CanOpenLittleZan(profile, url)) {
+    return false;
+  }
+  auto keep = ScopedProfileKeepAlive::TryAcquire(
+      profile, ProfileKeepAliveOrigin::kBrowserWindow);
+  if (!keep) {
+    return false;
+  }
+  auto window = std::make_unique<LittleZan>(profile, std::move(keep));
+  if (!window->Init()) {
+    return false;
+  }
+  // Once initialized, OnWidgetDestroying schedules destruction of the owner.
+  window.release()->Show(url, referrer, initiator_origin);
+  return true;
+}
+
+bool RouteLittleZanExternalLinks(Profile* profile,
+                                 StartupTabs& tabs,
+                                 const base::CommandLine& command) {
+  if (!profile || !profile->IsRegularProfile() ||
+      !profile->GetPrefs()->GetBoolean(kLittleZanExternalLinks)) {
+    return false;
+  }
+  // Use Chromium's parsed tabs as authority. Only explicit web arguments are
+  // eligible on Windows, never a search term or a file fixed up into a URL.
+  std::vector<GURL> direct;
+  for (auto flag :
+       {switches::kKioskMode, switches::kOpenInNewWindow, switches::kSameTab,
+        switches::kOpenInBackground, switches::kNoStartupWindow,
+        switches::kSilentLaunch, switches::kApp, switches::kAppId,
+        switches::kTestType, switches::kEnableAutomation,
+        switches::kRemoteDebuggingPort, switches::kRemoteDebuggingPipe}) {
+    if (command.HasSwitch(flag)) {
+      return false;
+    }
+  }
+  if (BUILDFLAG(IS_WIN)) {
+    for (const auto& arg : command.GetArgs()) {
+      GURL url(base::FilePath(arg).AsUTF8Unsafe());
+      if (url.is_valid() && url.SchemeIsHTTPOrHTTPS()) {
+        direct.push_back(std::move(url));
+      }
+    }
+  }
+  return std::erase_if(tabs, [&](const StartupTab& tab) {
+           auto it = std::ranges::find(direct, tab.url);
+           bool indirect = tab.is_untrusted_launch ||
+                           (BUILDFLAG(IS_WIN) && it == direct.end());
+           if (!AllowLittleZan(tab.url.scheme(),
+                               indirect ? LittleZanSource::kIndirect
+                                        : LittleZanSource::kExternal,
+                               true)) {
+             return false;
+           }
+           if (it != direct.end()) {
+             direct.erase(it);
+           }
+           return OpenLittleZan(profile, tab.url, content::Referrer(),
+                                std::nullopt);
+         }) != 0;
+}
+
+}  // namespace zan

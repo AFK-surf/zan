@@ -217,7 +217,9 @@ void SyncInvarNativeViewBoundsPlatform(views::NativeViewHost* /*host*/,
                                        int flyout_top_radius_dip,
                                        int flyout_bottom_radius_dip,
                                        bool flyout_active,
-                                       bool /*composited_corners*/) {
+                                       bool /*composited_corners*/,
+                                       bool /*force_raise*/,
+                                       int /*caption_width_dip*/) {
   if (!native_view) {
     return;
   }

@@ -62,6 +62,7 @@
 #include "chrome/browser/ui/zan/zan_extension_actions.h"
 #include "chrome/browser/ui/zan/zan_favicon_policy.h"
 #include "chrome/browser/ui/zan/zan_invar_loader.h"
+#include "chrome/browser/ui/zan/zan_little_zan_policy.h"
 #include "chrome/browser/ui/zan/zan_omnibox_policy.h"
 #include "chrome/browser/ui/zan/zan_omnibox_session.h"
 #include "chrome/browser/ui/zan/zan_overlay_widget.h"
@@ -780,6 +781,98 @@ std::string ZanInvarSidebar::GetActiveProfileId() const {
   return ProfileIdFor(active->GetProfile());
 }
 
+namespace {
+BrowserWindowInterface* LittleZanHost(Profile* profile) {
+  BrowserWindowInterface* host = nullptr;
+  GlobalBrowserCollection::GetInstance()->ForEach(
+      [&](BrowserWindowInterface* window) {
+        if (window->GetType() != BrowserWindowInterface::TYPE_NORMAL ||
+            window->IsDeleteScheduled() || IsMemberBrowser(window)) {
+          return true;
+        }
+        auto* sidebar = FindSidebarForBrowser(window);
+        auto* active = sidebar ? sidebar->GetActiveBrowser() : window;
+        if (active && active->GetProfile() == profile &&
+            !active->IsDeleteScheduled()) {
+          host = window;
+          return false;
+        }
+        if (!host) {
+          auto* mgr = ZanWindowGroupManager::GetInstance();
+          auto* group = mgr ? mgr->GetGroupForHost(window) : nullptr;
+          auto matches = [profile](auto member) {
+            return member.first == profile && !member.second->IsDeleteScheduled();
+          };
+          if (window->GetProfile() == profile ||
+              (group && std::ranges::any_of(group->GetSurvivingMembers(), matches))) {
+            host = window;
+          }
+        }
+        return true;
+      },
+      BrowserCollection::Order::kActivation);
+  return host;
+}
+}  // namespace
+
+// static
+std::string ZanInvarSidebar::LittleZanSpace(Profile* profile) {
+  auto* host = LittleZanHost(profile);
+  auto* sidebar = FindSidebarForBrowser(host);
+  auto* active = sidebar ? sidebar->GetActiveBrowser() : nullptr;
+  if (active && active->GetProfile() == profile) {
+    return sidebar->active_space_id_;
+  }
+  return host && host->GetProfile() == profile ? WindowSpace(host) : std::string();
+}
+
+// static
+BrowserWindowInterface* ZanInvarSidebar::PrepareLittleZanTarget(
+    Profile* profile, const std::string& space_id,
+    base::WeakPtr<BrowserWindowInterface>* window) {
+  if (IsProfileDeletionInFlight(profile)) {
+    return nullptr;
+  }
+  auto* host = LittleZanHost(profile);
+  if (!host) {
+    if (GetBrowserWindowCreationStatusForProfile(*profile) !=
+            BrowserWindowInterface::CreationStatus::kOk) {
+      return nullptr;
+    }
+    host = CreateBrowserWindow(BrowserWindowCreateParams(profile, true));
+  }
+  if (!host) {
+    return nullptr;
+  }
+  auto* sidebar = FindSidebarForBrowser(host);
+  if (sidebar && sidebar->GetActiveBrowser()->GetProfile() != profile) {
+    auto weak = host->GetWeakPtr();
+    auto* manager = ZanWindowGroupManager::GetInstance();
+    auto* group = manager ? manager->GetGroupForHost(host) : nullptr;
+    if (!group || !group->ShowProfile(profile, GURL()) || !weak) {
+      return nullptr;
+    }
+    sidebar = FindSidebarForBrowser(host);
+  }
+  auto* active = sidebar ? sidebar->GetActiveBrowser() : host;
+  if (!active || active->GetProfile() != profile || active->IsDeleteScheduled() ||
+      !active->GetTabStripModel()) {
+    return nullptr;
+  }
+  *window = host->GetWeakPtr();
+  if (!space_id.empty()) {
+    // An explicit destination supersedes a pending session selection before
+    // the insertion observer can import it.
+    TakeRestoredWindowSpace(active);
+    if (sidebar) {
+      sidebar->CancelActiveTabDrag(/*immediate=*/true);
+      sidebar->active_space_id_ = space_id;
+    }
+    SaveWindowSpace(active, space_id);
+  }
+  return active;
+}
+
 void ZanInvarSidebar::StashTabPlacementsForRescue(
     BrowserWindowInterface* host,
     const std::string& profile_id,
@@ -1491,6 +1584,10 @@ void ZanInvarSidebar::BindTopToolbarPreference(Profile* profile) {
   if (host_prefs && !toolbar_pref_.prefs()) {
     toolbar_pref_.Init(host_prefs);
     toolbar_pref_.Add(
+        kLittleZanExternalLinks,
+        base::BindRepeating(&ZanInvarSidebar::ScheduleCoalescedSnapshot,
+                            weak_factory_.GetWeakPtr()));
+    toolbar_pref_.Add(
         kTopToolbarVisiblePref,
         base::BindRepeating(&ZanInvarSidebar::OnTopToolbarPreferenceChanged,
                             weak_factory_.GetWeakPtr()));
@@ -1500,6 +1597,10 @@ void ZanInvarSidebar::BindTopToolbarPreference(Profile* profile) {
   PrefService* member_prefs = TopToolbarPrefsFor(profile);
   if (member_prefs && member_prefs != host_prefs) {
     member_toolbar_pref_.Init(member_prefs);
+    member_toolbar_pref_.Add(
+        kLittleZanExternalLinks,
+        base::BindRepeating(&ZanInvarSidebar::ScheduleCoalescedSnapshot,
+                            weak_factory_.GetWeakPtr()));
     member_toolbar_pref_.Add(
         kTopToolbarVisiblePref,
         base::BindRepeating(&ZanInvarSidebar::PushSnapshot,
@@ -3219,6 +3320,19 @@ void ZanInvarSidebar::HandleInvokeJson(uint64_t req_id,
 
   if (method == "getSnapshot") {
     Reply(reply_surface_id, req_id, true, base::Value(BuildSnapshot()));
+    return;
+  }
+
+  if (method == "setPref") {
+    const auto* key = params.FindString("key");
+    const auto value = params.FindBool("value");
+    auto* prefs = TopToolbarPrefsFor(active_browser->GetProfile());
+    if (!prefs || !key || *key != kLittleZanExternalLinks || !value) {
+      Reply(reply_surface_id, req_id, false, base::Value("invalid_pref"));
+      return;
+    }
+    prefs->SetBoolean(kLittleZanExternalLinks, *value);
+    Reply(reply_surface_id, req_id, true, base::Value(true));
     return;
   }
 
@@ -5895,6 +6009,9 @@ base::DictValue ZanInvarSidebar::BuildSnapshot() const {
                    : !IsTopToolbarHiddenForBrowser(browser_));
   snap.Set("topToolbarPreferredVisible",
            TopToolbarPreferredVisible(GetActiveBrowser()));
+  const auto* prefs = TopToolbarPrefsFor(active ? active->GetProfile() : nullptr);
+  snap.Set("littleZanExternalLinks",
+           prefs && prefs->GetBoolean(kLittleZanExternalLinks));
   snap.Set("topToolbarRequiresOwnWindow", GetActiveBrowser() != browser_);
   if (shell_view_) {
     snap.Set("sidebarPresentation",

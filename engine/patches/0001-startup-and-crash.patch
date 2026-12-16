@@ -243,7 +243,7 @@ index e9687f7f8b507e77fc60fd43984ae55790b2d533..ee74f9817f57dd83423be4ec5a26be3f
        Profile* profile_to_open = profile->IsGuestSession()
                                       ? profile->GetPrimaryOTRProfile(
 diff --git a/chrome/browser/ui/startup/startup_browser_creator_impl.cc b/chrome/browser/ui/startup/startup_browser_creator_impl.cc
-index 23a56131e3f17654eec61d54b9fdc8577657e1c4..f9bab4c4e1165cff98ed65c02cfa375e94d2ae5f 100644
+index 23a56131e3f17654eec61d54b9fdc8577657e1c4..0a40e89d2902ef0cce3bad3fe2b6ed15a1c03a7b 100644
 --- a/chrome/browser/ui/startup/startup_browser_creator_impl.cc
 +++ b/chrome/browser/ui/startup/startup_browser_creator_impl.cc
 @@ -3,6 +3,9 @@
@@ -256,7 +256,19 @@ index 23a56131e3f17654eec61d54b9fdc8577657e1c4..f9bab4c4e1165cff98ed65c02cfa375e
  
  #include <algorithm>
  #include <memory>
-@@ -374,7 +377,16 @@ BrowserWindowInterface* StartupBrowserCreatorImpl::OpenTabsInBrowser(
+@@ -99,6 +102,11 @@
+ #include "chrome/browser/ui/webui/whats_new/whats_new_fetcher.h"
+ #endif  // BUILDFLAG(IS_WIN) || BUILDFLAG(IS_MAC) || BUILDFLAG(IS_LINUX)
+ 
++namespace zan {
++bool RouteLittleZanExternalLinks(Profile* profile, StartupTabs& tabs,
++                                 const base::CommandLine& command);
++}  // namespace zan
++
+ namespace {
+ 
+ // Utility functions ----------------------------------------------------------
+@@ -374,7 +382,16 @@ BrowserWindowInterface* StartupBrowserCreatorImpl::OpenTabsInBrowser(
    bool process_headless_commands = headless::ShouldProcessHeadlessCommands();
    custom_handlers::ProtocolHandlerRegistry* registry =
        ProtocolHandlerRegistryFactory::GetForBrowserContext(profile_);
@@ -273,7 +285,7 @@ index 23a56131e3f17654eec61d54b9fdc8577657e1c4..f9bab4c4e1165cff98ed65c02cfa375e
      // We skip URLs that we'd have to launch an external protocol handler for.
      // This avoids us getting into an infinite loop asking ourselves to open
      // a URL, should the handler be (incorrectly) configured to be us. Anyone
-@@ -474,7 +486,15 @@ BrowserWindowInterface* StartupBrowserCreatorImpl::OpenTabsInBrowser(
+@@ -474,7 +491,15 @@ BrowserWindowInterface* StartupBrowserCreatorImpl::OpenTabsInBrowser(
        !process_headless_commands) {
      // TODO(sky): this is a work around for 110909. Figure out why it's needed.
      if (!browser->GetTabStripModel()->count()) {
@@ -290,7 +302,20 @@ index 23a56131e3f17654eec61d54b9fdc8577657e1c4..f9bab4c4e1165cff98ed65c02cfa375e
      } else {
        browser->GetTabStripModel()->ActivateTabAt(0);
      }
-@@ -576,6 +596,23 @@ void StartupBrowserCreatorImpl::DetermineURLsAndLaunch(
+@@ -549,6 +574,12 @@ void StartupBrowserCreatorImpl::DetermineURLsAndLaunch(
+       StartupTabProviderImpl(), process_startup, is_incognito_or_guest,
+       is_post_crash_launch, promotions_enabled, whats_new_enabled);
+   StartupTabs tabs = std::move(result.tabs);
++#if BUILDFLAG(IS_WIN)
++  // No remaining startup work: never synthesize an empty foreground browser.
++  if (result.launch_result == LaunchResult::kWithGivenUrls && tabs.empty()) {
++    return;
++  }
++#endif
+ 
+   // Return immediately if we start an async restore, since the remainder of
+   // that process is self-contained.
+@@ -576,6 +607,23 @@ void StartupBrowserCreatorImpl::DetermineURLsAndLaunch(
        StartupBrowserCreator::GetSessionStartupPref(*command_line_, profile_),
        behavior_options);
  
@@ -314,7 +339,29 @@ index 23a56131e3f17654eec61d54b9fdc8577657e1c4..f9bab4c4e1165cff98ed65c02cfa375e
    SessionRestore::BehaviorBitmask restore_options =
        restore_tabbed_browser ? SessionRestore::RESTORE_BROWSER : 0;
    if (behavior == BrowserOpenBehavior::SYNCHRONOUS_RESTORE) {
-@@ -652,7 +689,10 @@ StartupBrowserCreatorImpl::DetermineStartupTabs(
+@@ -639,6 +687,21 @@ StartupBrowserCreatorImpl::DetermineStartupTabs(
+   LaunchResult launch_result =
+       tabs.empty() ? LaunchResult::kNormally : LaunchResult::kWithGivenUrls;
+ 
++#if BUILDFLAG(IS_WIN)
++  if (!tabs.empty() && !is_incognito_or_guest && !IsKioskModeEnabled() &&
++      !headless::ShouldProcessHeadlessCommands() &&
++      zan::RouteLittleZanExternalLinks(profile_, tabs, *command_line_) &&
++      tabs.empty()) {
++    // Only a cold launch has independent startup pages. Preserve Chromium's
++    // reset/pinned handling below, without promoting a synthetic NTP.
++    if (process_startup == chrome::startup::IsProcessStartup::kNo ||
++        is_post_crash_launch) {
++      return {std::move(tabs), launch_result};
++    }
++    tabs = provider.GetPreferencesTabs(*command_line_, profile_);
++  }
++#endif
++
+   if (whats_new_enabled && (launch_result == LaunchResult::kWithGivenUrls ||
+                             is_incognito_or_guest || is_post_crash_launch)) {
+     whats_new::LogStartupType(whats_new::StartupType::kIneligible);
+@@ -652,7 +715,10 @@ StartupBrowserCreatorImpl::DetermineStartupTabs(
        return {std::move(tabs), launch_result};
      }
  
@@ -326,7 +373,7 @@ index 23a56131e3f17654eec61d54b9fdc8577657e1c4..f9bab4c4e1165cff98ed65c02cfa375e
              launch_result};
    }
  
-@@ -720,7 +760,8 @@ StartupBrowserCreatorImpl::DetermineStartupTabs(
+@@ -720,7 +786,8 @@ StartupBrowserCreatorImpl::DetermineStartupTabs(
      // Potentially add the New Tab Page.
      // Note that URLs from preferences are explicitly meant to override showing
      // the NTP.
@@ -336,7 +383,7 @@ index 23a56131e3f17654eec61d54b9fdc8577657e1c4..f9bab4c4e1165cff98ed65c02cfa375e
        AppendTabs(provider.GetNewTabPageTabs(*command_line_, profile_), &tabs);
      }
    }
-@@ -806,7 +847,10 @@ BrowserWindowInterface* StartupBrowserCreatorImpl::RestoreOrCreateBrowser(
+@@ -806,7 +873,10 @@ BrowserWindowInterface* StartupBrowserCreatorImpl::RestoreOrCreateBrowser(
    browser = OpenTabsInBrowser(
        browser, process_startup,
        (tabs.empty()
@@ -348,3 +395,50 @@ index 23a56131e3f17654eec61d54b9fdc8577657e1c4..f9bab4c4e1165cff98ed65c02cfa375e
             : tabs),
        (behavior == BrowserOpenBehavior::USE_EXISTING_AND_OVERWRITE_ACTIVE_TAB
             ? (TabOverWrite::kYes)
+diff --git a/chrome/browser/app_controller_mac.mm b/chrome/browser/app_controller_mac.mm
+index 448c4bbef8f005b7cb1ae62a813281a2c9ce051e..101aae9ed53c7b122e3e07cc44b0a90a1039b800 100644
+--- a/chrome/browser/app_controller_mac.mm
++++ b/chrome/browser/app_controller_mac.mm
+@@ -153,6 +153,11 @@
+ #include "ui/native_theme/native_theme.h"
+ #include "url/gurl.h"
+ 
++namespace zan {
++bool RouteLittleZanExternalLinks(Profile* profile, StartupTabs& tabs,
++                                 const base::CommandLine& command);
++}  // namespace zan
++
+ namespace {
+ 
+ // True while AppController is calling chrome::NewEmptyWindow(). We need a
+@@ -424,7 +429,7 @@ void FocusWindowSetOnCurrentSpace(NSSet<NSWindow*>* windows) {
+   return profile_path_info.path;
+ }
+ 
+-void OpenStartupTabsInBrowserWithProfile(const StartupTabs& tabs,
++void OpenStartupTabsInBrowserWithProfile(StartupTabs tabs,
+                                          Profile* profile);
+ 
+ void OpenStartupTabsInBrowser(StartupTabs tabs) {
+@@ -2659,7 +2664,7 @@ void UpdateProfileInUse(Profile* profile) {
+   [AppController.sharedController setLastProfile:profile];
+ }
+ 
+-void OpenStartupTabsInBrowserWithProfile(const StartupTabs& tabs,
++void OpenStartupTabsInBrowserWithProfile(StartupTabs tabs,
+                                          Profile* profile) {
+   if (!profile)
+     return;  // No suitable profile to open the URLs, do nothing.
+@@ -2668,6 +2673,12 @@ void OpenStartupTabsInBrowserWithProfile(const StartupTabs& tabs,
+     profile = ProfileManager::MaybeForceOffTheRecordMode(
+         profile->GetOriginalProfile());
+   }
++  // Both queued Launch Services URLs and warm openURLs reach this point
++  // after safe profile selection. Never raise the browser for a consumed URL.
++  if (zan::RouteLittleZanExternalLinks(
++          profile, tabs, *base::CommandLine::ForCurrentProcess()) && tabs.empty()) {
++    return;
++  }
+   // Use FindTabbedBrowser() to ensure URLs open in a normal tabbed browser
+   // window, not in PWA/app windows which cannot accept new tabs.
+   BrowserWindowInterface* browser =

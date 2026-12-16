@@ -208,6 +208,8 @@ source_set("zan") {
     "zan_invar_mount.h",
     "zan_invar_sidebar.cc",
     "zan_invar_sidebar.h",
+    "zan_little_zan.cc",
+    "zan_little_zan_policy.h",
     "zan_omnibox_policy.h",
     "zan_omnibox_session.cc",
     "zan_omnibox_session.h",
@@ -278,6 +280,7 @@ source_set("zan") {
     "//chrome/browser/extensions",
     "//chrome/browser/favicon",
     "//chrome/browser/history",
+    "//chrome/browser/lifetime",
     "//chrome/browser/media/webrtc",
     "//chrome/browser/password_manager/factories",
     "//chrome/browser/picture_in_picture",
@@ -300,6 +303,7 @@ source_set("zan") {
     "//chrome/browser/ui/extensions",
     "//chrome/browser/ui/navigator",
     "//chrome/browser/ui/select_file_policy",
+    "//chrome/browser/ui/startup:startup_tab",
     "//chrome/browser/ui/tabs",
     "//chrome/browser/ui/tabs:tab_enums",
     "//chrome/browser/ui/tabs:tab_strip",
@@ -326,6 +330,7 @@ source_set("zan") {
     "//components/history/core/browser",
     "//components/input",
     "//components/javascript_dialogs",
+    "//components/keep_alive_registry",
     "//components/keyed_service/core",
     "//components/omnibox/browser",
     "//components/password_manager/core/browser:password_form",
@@ -368,6 +373,7 @@ source_set("zan") {
     "//ui/color",
     "//ui/color:color_headers",
     "//ui/compositor",
+    "//ui/content_accelerators",
     "//ui/display",
     "//ui/events",
     "//ui/events:event_constants",
@@ -383,9 +389,14 @@ source_set("zan") {
   if (is_mac) {
     sources += [
       "zan_invar_view_mac.mm",
+      "zan_little_zan_mac.mm",
       "zan_mac_sidebar_policy.h",
       "zan_shell_view_mac.mm",
       "zan_window_group_mac.mm",
+    ]
+    deps += [
+      "//components/remote_cocoa/app_shim",
+      "//components/remote_cocoa/common:mojo",
     ]
     frameworks = [
       "Cocoa.framework",
