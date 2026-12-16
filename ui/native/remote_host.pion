@@ -1,4 +1,45 @@
 import "host_remote"
+import "hostapi"
+import "shell_ui"
+import "signals"
+import "ui"
+import "view"
 
-fn install_shell_host() -> Unit { host_remote::install() }
 extern "C" fn shell_parent() -> Ptr = "zan_remote_parent"
+extern "C" fn report_card(wid : Int, x : Double, y : Double, w : Double, h : Double, alpha : Int, halo : Int) -> Unit = "zan_remote_card"
+
+let card_reports : Map[Int, () -> Unit] = Map::new()
+
+fn watch_overlay_card(wid : Int, root : view::View, store : SidebarStore) -> Unit {
+  let shade = signals::ref_new(0)
+  let panels : Map[Bool, () -> Unit] = Map::new()
+  shell_ui::card_observer.provide_is(root, Some(shell_ui::CardObserver::{
+    shade: fn(alpha) { shade.v = alpha },
+    card: fn(card, rests, settings, halo) {
+      panels[settings] = fn() {
+        if !card.alive() { return }
+        let (_, _, w, h) = card.placed_now()
+        let (x, y) = rests()
+        report_card(wid, x, y, w, h, if settings { shade.v } else { 0 }, if halo { 1 } else { 0 })
+      }
+    },
+  }))
+  root.owns(fn() { card_reports.remove(wid) })
+  card_reports[wid] = fn() {
+    report_card(wid, 0.0, 0.0, 0.0, 0.0, 0, 0)
+    let settings = ov_is_settings(store)
+    if settings || ov_is_omnibox(store) || ov_is_command_bar(store) || ov_is_tab_search(store) {
+      if panels.get(settings) is Some(report) { report() }
+    }
+  }
+}
+
+fn install_shell_host() -> Unit {
+  host_remote::install()
+  let h = hostapi::host()
+  let present = h.present
+  h.present = fn(buf, n, r, g, b) {
+    if card_reports.get(ui::current_window_id()) is Some(report) { report() }
+    present(buf, n, r, g, b)
+  }
+}

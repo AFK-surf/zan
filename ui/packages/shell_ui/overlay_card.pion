@@ -1,0 +1,10 @@
+import "ui"
+import "view"
+
+pub struct CardObserver {
+  card : (view::View, () -> (Double, Double), Bool, Bool) -> Unit
+  shade : (Int) -> Unit
+}
+
+pub let card_observer : ui::Context[Option[CardObserver]] =
+  ui::Context::new(fn() -> Option[CardObserver] { None })

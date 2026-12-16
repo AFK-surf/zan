@@ -182,6 +182,58 @@ static void show(NSString *intent, unsigned seq, BOOL delta) {
   api->snapshot(1, bytes.bytes, (uint32_t)bytes.length);
 }
 
+static ZanRemoteRegion layout_frame(double ms, ZanRemoteRegion target) {
+  api->invalidate(1);
+  assert(api->tick(ms) && packet);
+  if (base.generation != lease.generation)
+    base = (iv_base){lease.epoch, lease.generation, 0, lease.surface};
+  frame.struct_size = sizeof(frame);
+  assert(iv_wire_decode(packet.bytes, packet.length, &base, &frame, instances,
+                        sizeof(instances) / sizeof(float)) == IV_OK);
+  if (!base.serial) assert(frame.flags == 3);
+  assert(frame.origin_x == target.x && frame.origin_y == target.y);
+  assert(frame.width == target.width * 2 && frame.height == target.height * 2);
+  base.serial = frame.serial;
+  base.atlas_generation = frame.atlas_generation;
+  packet = nil;
+  api->retire(lease, 0);
+  return api->region(1);
+}
+
+static void test_regions(NSView *box, double ms) {
+  box.frame = NSMakeRect(0, 0, 1440, 840);
+  assert(api->resize(1, 1440, 840, 2));
+  ZanRemoteRegion full = {0, 0, 1440, 840, 0};
+  ZanRemoteRegion r = layout_frame(ms, full);
+  unsigned seq = 2;
+  for (NSString *intent in @[@"settings", @"navigate", @"command"]) {
+    if (seq > 2) {
+      show(intent, seq, YES);
+      r = layout_frame(ms += 400, full);
+    }
+    assert(r.x > 0 && r.y > 0 && r.width > 0 && r.height > 0);
+    assert(r.x + r.width < 1440 && r.y + r.height < 840);
+    assert(!((r.x | r.y | r.width | r.height) & 7));
+    assert((seq == 2) == (r.shade != 0));
+    assert(api->resize_region(1, 1440, 840, 2, r));
+    assert(NSEqualSizes(box.subviews.lastObject.frame.size, box.frame.size));
+    ZanRemoteRegion next = layout_frame(ms += 400, r);
+    assert(lease.serial == 1 && next.x == r.x && next.y == r.y);
+    assert(next.width == r.width && next.height == r.height && next.shade == r.shade);
+    assert(api->resize(1, 1440, 840, 2));
+    ++seq;
+  }
+  const char anchored[] = "{\"overlayOnly\":true,\"overlay\":{\"open\":true,\"seq\":5,"
+                          "\"intent\":\"navigate\",\"scope\":\"all\","
+                          "\"anchor\":{\"x\":12,\"y\":62,\"w\":212,\"h\":32}}}";
+  api->snapshot(1, anchored, sizeof(anchored) - 1);
+  r = layout_frame(ms += 400, full);
+  assert(r.x == 0 && r.width > 0 && r.width < 540 && !r.shade);
+  assert(api->resize_region(1, 1440, 840, 2, r));
+  assert(!layout_frame(ms + 400, r).shade);
+  puts("REMOTE_REGION_OK full input, aligned 2x settings + search, anchored address, single shade");
+}
+
 static void test_overlay(const char *exe, const char *lib) {
   many = 0;
   overlay = 1;
@@ -236,6 +288,7 @@ static void test_overlay(const char *exe, const char *lib) {
   [requests.fileHandleForWriting closeFile];
   [task waitUntilExit];
   assert(task.terminationStatus == 0);
+  test_regions(box, sample);
   api->detach(1);
 }
 

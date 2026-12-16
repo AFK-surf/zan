@@ -31,6 +31,11 @@ typedef struct {
   uint32_t surface, slot;
 } ZanRemoteLease;
 
+typedef struct {
+  int x, y, width, height;
+  uint8_t shade;
+} ZanRemoteRegion;
+
 // The NSData view is valid only until the callback returns.
 typedef int (*ZanRemotePacket)(void*, ZanRemoteLease, void* data, uint32_t flags);
 
@@ -49,6 +54,8 @@ typedef struct {
   int (*restart)(uint64_t);
   void (*invalidate)(int);
   void (*retire)(ZanRemoteLease, int canceled);
+  ZanRemoteRegion (*region)(int);
+  int (*resize_region)(int, double, double, double, ZanRemoteRegion);
 } ZanRemoteApi;
 
 #endif

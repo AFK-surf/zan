@@ -365,6 +365,7 @@ fn resolve_surface_builder(wid : Int, kind : String) -> (view::View) -> Unit {
   if kind == "overlay" {
     fn(root : view::View) -> Unit {
       diagnostic_root(wid, root, kind)
+      watch_overlay_card(wid, root, store)
       build_overlay_view(root, store)
     }
   } else if kind == "ntp" {
