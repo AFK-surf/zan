@@ -545,6 +545,26 @@ html.js-tour { overflow-anchor: none; }
 @container dz (width < 520px) {
   .cs-gh { display: none; }
 }
+/* … and in a pane narrower than any phone: the sidebar's neighbour, or
+   one side of Split View. */
+@container dz (width < 300px) {
+  .cs-nav { width: calc(100% - 28 * var(--u)); gap: calc(8 * var(--u)); }
+  .cs-act .cs-btn { height: calc(28 * var(--u)); padding: 0 calc(10 * var(--u)); font-size: calc(13 * var(--u)); }
+  .cs-menu { margin-left: calc(4 * var(--u)); }
+  .cs-cta { gap: calc(8 * var(--u)); margin-top: calc(18 * var(--u)); padding: 0 calc(14 * var(--u)); }
+  .cs-cta .cs-btn { height: calc(40 * var(--u)); padding: 0 calc(12 * var(--u)); font-size: calc(14 * var(--u)); }
+  .cs-cta .cs-tx { gap: calc(8 * var(--u)); }
+  .cs-tx svg { width: calc(20 * var(--u)); height: calc(20 * var(--u)); }
+  .cs-more { margin-top: calc(32 * var(--u)); padding: 0 calc(14 * var(--u)); }
+  .cs-more span { font-size: calc(13 * var(--u)); }
+}
+
+@container dz (width < 200px) {
+  .cs-menu { display: none; }
+  .cs-cta { padding: 0 calc(8 * var(--u)); }
+  .cs-cta .cs-btn { padding: 0 calc(8 * var(--u)); }
+  .cs-tx span { display: none; }
+}
 
 /* ── bridge.surf, its home page as served on 2026-12-16 ── */
 .bs {
@@ -652,6 +672,22 @@ html.js-tour { overflow-anchor: none; }
 .bs-wave s { flex: 1; height: calc(14 * var(--u)); background: repeating-linear-gradient(90deg, #c2c3c7 0 calc(2 * var(--u)), transparent 0 calc(5 * var(--u))); border-radius: 1px; }
 @container dz (width >= 640px) {
   .bs-h1 { font-size: calc(60 * var(--u)); line-height: calc(72 * var(--u)); }
+}
+/* bridge.surf in a narrow split pane */
+@container dz (width < 360px) {
+  .bs-nav { height: calc(48 * var(--u)); padding: 0 calc(12 * var(--u)); }
+  .bs-nav img { width: calc(26 * var(--u)); height: calc(26 * var(--u)); }
+  .bs-menu { width: calc(20 * var(--u)); height: calc(20 * var(--u)); }
+  .bs-ask { max-width: calc(100% - 32 * var(--u)); padding: calc(6 * var(--u)) calc(12 * var(--u)); border-radius: calc(16 * var(--u)); font-size: calc(13 * var(--u)); line-height: calc(18 * var(--u)); white-space: normal; text-wrap: balance; }
+  .bs-h1 { font-size: calc(32 * var(--u)); line-height: calc(36 * var(--u)); letter-spacing: -.05em; }
+  .bs-sub { font-size: calc(13 * var(--u)); line-height: calc(19 * var(--u)); }
+  .bs-sub span { display: inline; }
+  .bs-sub span + span::before { content: " "; }
+  .bs-form { font-size: calc(13 * var(--u)); gap: calc(8 * var(--u)); }
+  .bs-in, .bs-join { height: calc(38 * var(--u)); border-radius: calc(10 * var(--u)); }
+  .bs-in { padding-left: calc(12 * var(--u)); }
+  .bs-code { font-size: calc(12 * var(--u)); }
+  .bs-demo { margin-top: calc(28 * var(--u)); font-size: calc(13 * var(--u)); }
 }
 /* bridge.surf at 768pt and wider: the desktop header and one-line form */
 @container dz (width >= 768px) {
@@ -825,6 +861,71 @@ html.js-tour { overflow-anchor: none; }
   .slides p { padding: 0 5vw; align-self: center; }
   .slides + .guide-nav { padding: 8px 0 12px; }
   .slides + .guide-nav .captions { display: none; }
+}
+/* Phones. The window is drawn near Zan's own sizes (1pt is at most 1px),
+   so tab titles, the address and the palette's results read as they
+   would in the app; its shape follows the phone's. Held upright, the
+   window is as wide as the phone and 1pt is its width / 370; Split View
+   then gives the two pages the whole window, so each keeps a readable
+   phone-width layout. On its side, the desktop's composition is sized by
+   the height left, 1pt being that height / 300. */
+@media (max-width: 760px) and (orientation: portrait) {
+  .tour-body > .tour-stage, .slides .tour-stage {
+    --ww: min(100vw - clamp(24px, 10vw - 8px, 32px), 480px);
+    --wh: clamp(300px, 100svh - 212px, var(--ww) * 1.3);
+    --un: min(1, tan(atan2(var(--ww), 370px)));
+    height: calc(var(--wh) + 32px);
+    padding: 16px 0;
+  }
+  .slides .zw:is([data-step=split], [data-step=palette]) { --pane: calc((100% - var(--gap)) / 2); }
+  .slides .zw:is([data-step=split], [data-step=palette]) .zw-side { transform: translateX(calc(-1 * var(--rail))); visibility: hidden; }
+  .slides .zw:is([data-step=split], [data-step=palette]) .zw-page > .page:not(.beside),
+  .slides .zw:is([data-step=split], [data-step=palette]) .zw-page > .page:not(.beside) > .shot { --fold: 1; }
+}
+@media (max-width: 760px) and (orientation: landscape), (pointer: coarse) and (orientation: landscape) and (max-height: 500px) {
+  .tour-body > .tour-stage, .slides .tour-stage {
+    --wh: max(200px, 100svh - 124px);
+    --ww: min(100vw - 48px, var(--wh) * 2.4, 820px);
+    --un: min(1, tan(atan2(var(--wh), 300px)));
+    height: calc(var(--wh) + 20px);
+    padding: 10px 0;
+  }
+  .slides p { padding-top: 4px; }
+}
+/* What a window shows ends where its content does: a tab row, a heading,
+   a pair of buttons or a form is shown whole or not at all. Each column
+   below is a wrapping flex column whose first line is held to the full
+   width, so whatever does not fit moves to a second line, out of view. */
+@media (max-width: 760px), (pointer: coarse) and (orientation: landscape) and (max-height: 500px) {
+  .tour-stage .zw { --rail: calc(200 * var(--u)); }
+  .tour-stage .zw-nav .ic { padding: calc(6 * var(--u)); }
+  .tour-stage .zw-list,
+  .tour-stage :is(.cs-hero, .bs-hero) { flex-wrap: wrap; align-content: flex-start; overflow: hidden; }
+  .tour-stage .zw-list::before,
+  .tour-stage :is(.cs-hero, .bs-hero)::before { content: ""; width: 100%; }
+  :where(.tour-stage .zw-list, .tour-stage .cs-hero, .tour-stage .bs-hero) > * { flex: none; max-width: 100%; }
+  .tour-stage .bs-demo { overflow: hidden; }
+  /* The bubble's tail sits under its words. */
+  .tour-stage .bs-ask { isolation: isolate; }
+  .tour-stage .bs-ask svg { z-index: -1; }
+  /* Without relying on a backdrop blur (WebKit may not draw it), the
+     palette is solid, so the pages behind never show through its words. */
+  .tour-stage .zw-palette { background: #fbfbfc; -webkit-backdrop-filter: none; backdrop-filter: none; }
+  @media (prefers-color-scheme: dark) { .tour-stage .zw-palette { background: #1c1c1d; } }
+  /* The rule above New Tab goes with it, so a list never ends on a rule. */
+  .tour-stage .zw-div { display: none; }
+  .tour-stage .row-new { position: relative; margin-top: calc(24 * var(--u)); }
+  .tour-stage .row-new::before { content: ""; position: absolute; top: calc(-13 * var(--u) - 1px); left: calc(9 * var(--u)); right: calc(3 * var(--u)); height: 1px; background: var(--zw-div); }
+  .tour-stage .zw-page .site { display: flex; flex-direction: column; container-type: size; }
+  .tour-stage :is(.cs-nav, .bs-nav) { flex: none; }
+  .tour-stage :is(.cs-hero, .bs-hero) { flex: 1 1 0; min-height: 0; }
+  /* The headline is what a page is for: it is sized to fit the height, too. */
+  .tour-stage .cs-h1 { font-size: min(30 * var(--u), 7.7cqw, 6.2cqh); }
+  /* A page wider than it is tall keeps its two buttons on one row. */
+  @container site (aspect-ratio > 1.2) {
+    .tour-stage .cs-cta { flex-direction: row; }
+    .tour-stage .cs-cta .cs-btn { width: auto; }
+  }
 }
 
 @media (prefers-color-scheme: dark) {
