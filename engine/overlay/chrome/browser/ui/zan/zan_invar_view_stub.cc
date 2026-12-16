@@ -31,7 +31,8 @@ void SyncInvarNativeViewBoundsPlatform(views::NativeViewHost* /*host*/,
                                        bool /*flyout_active*/,
                                        bool /*composited_corners*/,
                                        bool /*force_raise*/,
-                                       int /*caption_width_dip*/) {}
+                                       int /*caption_width_dip*/,
+                                       int /*caption_height_dip*/) {}
 
 void DetachInvarNativeViewPlatform(views::NativeViewHost* /*host*/,
                                    void* /*native_view*/) {}

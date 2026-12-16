@@ -1,5 +1,5 @@
 diff --git a/chrome/browser/ui/toasts/toast_controller.cc b/chrome/browser/ui/toasts/toast_controller.cc
-index 77b520e599e7aac412305de3a27885ae7215fa5b..6f6b723145a01747a996bed181945069202e2a89 100644
+index 77b520e599e7aac412305de3a27885ae7215fa5b..b55a23f1b1975ef3725539ccf57afce8d0c4f1a2 100644
 --- a/chrome/browser/ui/toasts/toast_controller.cc
 +++ b/chrome/browser/ui/toasts/toast_controller.cc
 @@ -17,6 +17,7 @@
@@ -18,7 +18,7 @@ index 77b520e599e7aac412305de3a27885ae7215fa5b..6f6b723145a01747a996bed181945069
 +// and zan_hooks.cc.
 +namespace zan {
 +bool IsShellEnabled();
-+bool IsTopToolbarHiddenForBrowser(const BrowserWindowInterface* browser);
++bool IsViewsToolbarHiddenForBrowser(const BrowserWindowInterface* browser);
 +bool MaybeShowZanToastForBrowser(const BrowserWindowInterface* browser,
 +                                 const std::string& message);
 +}  // namespace zan
@@ -31,7 +31,7 @@ index 77b520e599e7aac412305de3a27885ae7215fa5b..6f6b723145a01747a996bed181945069
  
  bool ToastController::ShouldRenderToastOverWebContents() {
 +  if (zan::IsShellEnabled() && browser_window_interface_ &&
-+      zan::IsTopToolbarHiddenForBrowser(browser_window_interface_.get())) {
++      zan::IsViewsToolbarHiddenForBrowser(browser_window_interface_.get())) {
 +    return true;
 +  }
 +

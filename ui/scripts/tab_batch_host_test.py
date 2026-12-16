@@ -344,6 +344,7 @@ class ZanInvarSidebar {
   Shell* shell_view_ = &shell;
   std::vector<std::pair<bool, base::Value>> replies;
   int saved = 0;
+  void SyncTopToolbar(const base::DictValue&) {}
   base::DictValue BuildSnapshot() const {
     ++snapshot_counters_.builds;
     // (one object a tab, as BuildSnapshot's tabs list: its size is the cost)

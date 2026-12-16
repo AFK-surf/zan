@@ -36,6 +36,10 @@ class ScopedBypassShortcutIntercept {
 void SetTopToolbarHiddenForBrowser(const BrowserWindowInterface* browser,
                                    bool hidden);
 bool IsTopToolbarHiddenForBrowser(const BrowserWindowInterface* browser);
+// Only a successfully attached native surface replaces the Views controls.
+void SetNativeTopToolbar(const BrowserWindowInterface* browser, bool active);
+bool IsNativeTopToolbarActiveForBrowser(const BrowserWindowInterface* browser);
+bool IsViewsToolbarHiddenForBrowser(const BrowserWindowInterface* browser);
 void ClearTopToolbarStateForBrowser(const BrowserWindowInterface* browser);
 
 // The sidebar style the host window lays its sidebar out in (`zan.sidebar_mode`,

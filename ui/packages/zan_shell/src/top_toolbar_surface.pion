@@ -123,7 +123,8 @@ pub fn parse_top_toolbar_json_preserving(
         Some(st_v) => tt_parse_space_theme_val(st_v)
         None => proto::space_theme_unset()
       }
-      if space_theme.is_unset() {
+      let frame_resolved = jv_bool(m, "frameResolved", false)
+      if !frame_resolved && space_theme.is_unset() {
         match proto::space_theme_parse_hex(jv_str(m, "accentHex", "")) {
           Some(rgba) => {
             let (ax, ay) = proto::space_theme_position_of(rgba)
@@ -143,7 +144,7 @@ pub fn parse_top_toolbar_json_preserving(
         can_go_back: jv_bool(m, "canGoBack", false), can_go_forward: jv_bool(m, "canGoForward", false),
         loading: jv_bool(m, "loading", false), is_secure, sidebar_visible: jv_bool(m, "sidebarVisible", true),
         dark, is_mac, leading_caption_inset: lead, trailing_caption_inset: trail,
-        space_theme, frame_bg, paper_noise: jv_bool(m, "paperNoise", true), is_paper,
+        space_theme, frame_resolved, frame_bg, paper_noise: jv_bool(m, "paperNoise", true), is_paper,
         is_private: jv_bool(m, "isPrivate", jv_bool(m, "isOffTheRecord", false)),
         window_w: tt_jv_nonneg_opt(m, "windowWidth").unwrap_or(0.0),
         window_h: tt_jv_nonneg_opt(m, "windowHeight").unwrap_or(0.0),

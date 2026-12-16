@@ -951,6 +951,10 @@ int main() {
     Expect(TryHandleBrowserShortcut(&host, id), "Hidden overlay failure consumed");
     SetTopToolbarHiddenForBrowser(&host, false);
     Expect(!TryHandleBrowserShortcut(&host, id), "Visible toolbar fallback retained");
+    SetNativeTopToolbar(&host, true);
+    Expect(!IsTopToolbarHiddenForBrowser(&host) && TryHandleBrowserShortcut(&host, id),
+           "Native toolbar consumes focus even when the overlay declines");
+    SetNativeTopToolbar(&host, false);
   }
   UnregisterShortcutHandler(&host, declining);
   ClearTopToolbarStateForBrowser(&host);

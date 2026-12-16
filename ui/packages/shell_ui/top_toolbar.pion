@@ -56,6 +56,7 @@ pub struct TopToolbarState {
   pub leading_caption_inset : Double
   pub trailing_caption_inset : Double
   pub space_theme : proto::SpaceTheme
+  pub frame_resolved : Bool
   pub frame_bg : Int64
   pub paper_noise : Bool
   pub is_paper : Bool
@@ -76,7 +77,7 @@ pub fn TopToolbarState::empty() -> TopToolbarState {
     can_go_back: false, can_go_forward: false, loading: false, is_secure: true,
     sidebar_visible: true, dark: false, is_mac: proto::keys_are_macos(ui::platform()),
     leading_caption_inset: 0.0, trailing_caption_inset: 0.0,
-    space_theme: proto::space_theme_unset(), frame_bg: 0L,
+    space_theme: proto::space_theme_unset(), frame_resolved: false, frame_bg: 0L,
     paper_noise: true, is_paper: true, is_private: false,
     window_w: 0.0, window_h: 0.0, origin_x: 0.0, origin_y: 0.0,
     favicon_scope: "", extensions: [], split_active: false, split_count: 0,
@@ -139,6 +140,7 @@ pub fn top_toolbar_badge_label(raw : String) -> String {
 }
 
 pub fn top_toolbar_effective_dark(s : TopToolbarState) -> Bool {
+  if s.frame_resolved { return s.dark }
   if s.is_private { return true }
   match s.space_theme.mode {
     proto::SpaceThemeMode::Light => false
@@ -148,11 +150,19 @@ pub fn top_toolbar_effective_dark(s : TopToolbarState) -> Bool {
 }
 
 pub fn top_toolbar_uses_paper(s : TopToolbarState) -> Bool {
+  if s.frame_resolved { return s.is_paper }
   if s.is_private || s.frame_bg != 0L { return false }
   if s.space_theme.is_unset() { s.is_paper } else { space_theme_is_paper(s.space_theme) }
 }
 
 pub fn top_toolbar_frame_stops(s : TopToolbarState) -> Array[Int64] {
+  if s.frame_resolved {
+    if s.frame_bg != 0L { return [s.frame_bg | 0xFFL] }
+    let stops : Array[Int64] = []
+    for point in s.space_theme.points { stops.push(point.rgba) }
+    if stops.length() > 0 { return stops }
+    return [st_paper(s.dark)]
+  }
   if s.is_private { return [SHELL_PRIVATE_FRAME] }
   let dark = top_toolbar_effective_dark(s)
   if s.frame_bg != 0L { return [s.frame_bg | 0xFFL] }
@@ -325,6 +335,13 @@ pub fn top_toolbar_compute_palette(s : TopToolbarState) -> (Bool, Bool, Int64, I
   (dark, pref_dark, pif, sif, cif, fallback_v, bg_pill)
 }
 
+// Extreme gradients may require a contrast veil. Keep it behind each
+// control so the Space background reaches all four edges unchanged.
+fn top_toolbar_face(th : TopToolbarTheme, wash : Int64) -> Int64 {
+  let veil = th.bar_veil.get()
+  if veil == 0L { wash } else { lg::over(veil, wash) }
+}
+
 fn top_toolbar_btn_wash(bg_dark : Bool, is_private : Bool, hover : Double, active : Double) -> Int64 {
   let h_wash = if is_private { SHELL_PRIVATE_HOVER } else { shell_wash_hover(bg_dark) }
   let a_wash = if is_private { SHELL_PRIVATE_SELECTED } else if bg_dark { 0xFFFFFF26L } else { 0xFFFFFF8CL }
@@ -451,7 +468,7 @@ fn top_toolbar_icon_btn(
     let _ = b.width(fn() { Some(btn_w_c.get()) }).height(TOP_TOOLBAR_H).rigid().center().moves_window(false)
     let _ = b.box(fn(face : view::View) -> Unit {
       let _ = face.width(TOP_TOOLBAR_BTN_FACE).height(TOP_TOOLBAR_BTN_FACE).radius(TOP_TOOLBAR_BTN_R).points(false).center()
-      .ground(fn() { top_toolbar_btn_wash(th.bg_dark.get(), th.is_private.get(), hover_t(), act_t()) })
+      .ground(fn() { top_toolbar_face(th, top_toolbar_btn_wash(th.bg_dark.get(), th.is_private.get(), hover_t(), act_t())) })
       shell_press(face, fn() { btn.pressed() && !disabled() })
       shell_focus_ring(face, fn() { btn.focus_shown() }, TOP_TOOLBAR_BTN_R, dark_by=dark_by)
       let glyph = shell_icon_by(face, icon_by, size=icon_size, color_by=fn() {
@@ -489,7 +506,7 @@ fn build_top_toolbar_address(
       .gap(5.0).radius(TOP_TOOLBAR_URL_R).clips(true).points(false)
       .ground(fn() {
         let wash = if th.is_private.get() { SHELL_PRIVATE_HOVER } else { shell_wash_hover(th.bg_dark.get()) }
-        lg::alpha(wash, hover_t())
+        top_toolbar_face(th, lg::alpha(wash, hover_t()))
       })
       shell_press(face, fn() { btn.pressed() }, sink=0.015)
       shell_focus_ring(face, fn() { btn.focus_shown() }, TOP_TOOLBAR_URL_R, dark_by=dark_by)
@@ -568,7 +585,7 @@ fn build_top_toolbar_copy_btn(
         let d = th.bg_dark.get()
         let rest_hover = if th.is_private.get() { SHELL_PRIVATE_HOVER } else { shell_wash_hover(d) }
         let c_wash = if d { TOP_TOOLBAR_COPIED_WASH_DARK } else { TOP_TOOLBAR_COPIED_WASH_LIGHT }
-        lg::over(lg::alpha(rest_hover, hover_t() * (1.0 - copied_t())), lg::alpha(c_wash, copied_t()))
+        top_toolbar_face(th, lg::over(lg::alpha(rest_hover, hover_t() * (1.0 - copied_t())), lg::alpha(c_wash, copied_t())))
       })
       shell_press(face, fn() { btn.pressed() && !disabled() })
       shell_focus_ring(face, fn() { btn.focus_shown() }, TOP_TOOLBAR_BTN_R, dark_by=dark_by)
@@ -629,7 +646,7 @@ fn build_top_toolbar_ext_btn(
     let _ = b.width(fn() { Some(btn_w_c.get()) }).height(TOP_TOOLBAR_H).rigid().center().moves_window(false)
     let _ = b.box(fn(face : view::View) -> Unit {
       let _ = face.width(TOP_TOOLBAR_BTN_FACE).height(TOP_TOOLBAR_BTN_FACE).radius(TOP_TOOLBAR_BTN_R).points(false).center()
-      .ground(fn() { top_toolbar_btn_wash(th.bg_dark.get(), th.is_private.get(), hover_t(), 0.0) })
+      .ground(fn() { top_toolbar_face(th, top_toolbar_btn_wash(th.bg_dark.get(), th.is_private.get(), hover_t(), 0.0)) })
       shell_press(face, fn() { btn.pressed() && !btn.disabled() })
       shell_focus_ring(face, fn() { btn.focus_shown() }, TOP_TOOLBAR_BTN_R, dark_by=dark_by)
       let _ = face.box(fn(mark : view::View) -> Unit {
@@ -725,9 +742,6 @@ pub fn build_top_toolbar(
   lg::provide_dark_by(root, fn() { Some(th.dark.get()) })
   let _ = root.fill().ground(fn() { stops_s.get()[0] }).clips(true)
   build_top_toolbar_ground(root, stops_s, paper_s, th.dark, paper_noise_s, grain_alpha_s, frame_geom_s)
-  root.show(fn() { th.bar_veil.get() != 0L }, at_once=true, fn(veil : view::View) -> Unit {
-    let _ = veil.over(true).points(false).ground(fn() { th.bar_veil.get() })
-  })
 
   let layout_c = signals::computed(fn(_prev) -> TopToolbarLayout {
     let (sb_vis, lead, trail, ext_len) = layout_inputs_s.get()

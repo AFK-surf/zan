@@ -319,7 +319,7 @@ class LittleZan final : public views::WidgetDelegate,
     bar_->SetBounds(0, 0, bounds.width(), menu_open_ ? bounds.height() : top);
     SyncInvarNativeViewBoundsPlatform(bar_, NativeBar(), 0, 0, menu_open_,
                                       false, /*force_raise=*/menu_open_,
-                                      insets_.second);
+                                      insets_.second, kLittleZanBarHeight);
 #if BUILDFLAG(IS_MAC)
     SyncRemoteLayer(owner_, surface_, bar_, 0);
 #endif

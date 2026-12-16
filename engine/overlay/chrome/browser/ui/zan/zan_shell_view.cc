@@ -1,5 +1,6 @@
 #include "chrome/browser/ui/zan/zan_shell_view.h"
 #include "chrome/browser/ui/zan/zan_empty_ntp_controller.h"
+#include "chrome/browser/ui/zan/zan_invar_top_toolbar.h"
 
 #include <algorithm>
 #include <optional>
@@ -687,6 +688,7 @@ void ZanShellView::OnEvent(const ui::Event& event) {
 }
 
 void ZanShellView::OnWidgetActivationChanged(views::Widget*, bool active) {
+  RefreshTopToolbar(browser_);
   if (!active)
     DismissSidebarTransientPopovers();
 }
