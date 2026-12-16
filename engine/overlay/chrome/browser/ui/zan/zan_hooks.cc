@@ -348,6 +348,10 @@ bool TryHandleBrowserShortcut(const BrowserWindowInterface* browser,
   if (!browser || !IsShellEnabled() || g_bypass_depth > 0) {
     return false;
   }
+  // Windows APPCOMMAND_HELP can bypass BrowserView's accelerator table.
+  if (command_id == IDC_HELP_PAGE_VIA_KEYBOARD) {
+    return true;
+  }
   // A missing or declining overlay must not hand focus to a hidden
   // LocationBar. Compute this before dispatch, which can close the window.
   const bool block_fallback =

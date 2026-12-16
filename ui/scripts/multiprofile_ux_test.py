@@ -98,6 +98,8 @@ constexpr int IDC_SAVE_PAGE = 35004;
 constexpr int IDC_TAB_SEARCH = 40275;
 constexpr int IDC_TOGGLE_VERTICAL_TABS = 40299;
 constexpr int IDC_OPTIONS = 40015;
+constexpr int IDC_HELP_PAGE_VIA_KEYBOARD = 40019;
+constexpr int IDC_HELP_PAGE_VIA_MENU = 40020;
 constexpr int IDC_COPY_URL = 35001;
 constexpr int IDC_MANAGE_EXTENSIONS = 40022;
 constexpr int IDC_BACK = 33000;
@@ -299,7 +301,7 @@ struct MockBaseWindow {
   bool IsVisible() const { return visible; }
 };
 struct BrowserWindowInterface {
-  enum Type { TYPE_NORMAL, TYPE_POPUP };
+  enum Type { TYPE_NORMAL, TYPE_POPUP, TYPE_DEVTOOLS };
   Profile* prof = nullptr;
   Type type = TYPE_NORMAL;
   MockBaseWindow window = {};
@@ -486,7 +488,8 @@ constexpr bool IsHiddenLiveMember(bool is_member,
   return IsLiveMember(is_member, is_closing) && !is_visible;
 }
 
-bool IsShellEnabled() { return true; }
+bool shell_enabled = true;
+bool IsShellEnabled() { return shell_enabled; }
 bool IsInvarUiEnabled() { return true; }
 bool IsTopToolbarHiddenByDefault() { return true; }
 
@@ -880,6 +883,22 @@ int main() {
   RegisterMemberBrowser(&member, &host);
   Expect(GetHostForMemberBrowser(&member) == &host,
          "1a: GetHostForMemberBrowser maps member to owning host");
+  BrowserWindowInterface popup{&prof_a, BrowserWindowInterface::TYPE_POPUP};
+  BrowserWindowInterface devtools{&prof_a, BrowserWindowInterface::TYPE_DEVTOOLS};
+  for (auto* window : {&host, &member, &popup, &devtools}) {
+    Expect(TryHandleBrowserShortcut(window, IDC_HELP_PAGE_VIA_KEYBOARD),
+           "Keyboard help is blocked even without a shell handler");
+    Expect(!TryHandleBrowserShortcut(window, IDC_HELP_PAGE_VIA_MENU),
+           "Menu help remains available");
+    shell_enabled = false;
+    Expect(!TryHandleBrowserShortcut(window, IDC_HELP_PAGE_VIA_KEYBOARD),
+           "--disable-zan-shell retains Chromium keyboard help");
+    shell_enabled = true;
+    ScopedBypassShortcutIntercept bypass;
+    Expect(!TryHandleBrowserShortcut(window, IDC_HELP_PAGE_VIA_KEYBOARD),
+           "Explicit commands retain the shortcut bypass");
+  }
+  Expect(handled.empty(), "Help never dispatches an overlay action");
   Expect(TryHandleBrowserShortcut(&member, IDC_FOCUS_SEARCH),
          "1b: Cmd+K on focused member routes to host handler");
   Expect(TryHandleBrowserShortcut(&member, IDC_FOCUS_LOCATION),

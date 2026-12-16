@@ -138,6 +138,9 @@ int main() {
   isolated.succeed_on = 4;
   assert(isolated.Mount() && slots == 1 && isolated.attempts == 4);
   using K = content::KeyboardEventProcessingResult;
+  Event f1{0x70, 0};
+  assert(host.PreHandleKeyboardEvent(nullptr, f1) == K::NOT_HANDLED);
+  assert(!host.HandleKeyboardEvent(nullptr, f1));
   Event escape{27, 0};
   assert(host.PreHandleKeyboardEvent(nullptr, escape) == K::NOT_HANDLED);
   assert(host.closes == 0);
