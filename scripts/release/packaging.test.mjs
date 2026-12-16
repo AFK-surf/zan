@@ -500,6 +500,15 @@ test("macOS packaging ships layered Zan.icon + Assets.car + HIG zan.icns, instal
 
     if (process.platform === "darwin") {
       execFileSync("/usr/bin/plutil", ["-lint", plistPath], { stdio: "pipe" });
+
+      // macOS 26 (Darwin 25) and later use the layered catalog for light, dark and glass icons.
+      if (Number.parseInt(os.release(), 10) >= 25) {
+        const catalog = JSON.parse(execFileSync("/usr/bin/assetutil", ["--info", res.assetsCarDestPath], { encoding: "utf8" }));
+        const stacks = catalog.filter((entry) => entry.AssetType === "IconImageStack" && entry.Name === parsedPlist.CFBundleIconName);
+        for (const appearance of ["NSAppearanceNameAqua", "NSAppearanceNameDarkAqua", "ISAppearanceTintable"]) {
+          assert.ok(stacks.some((stack) => stack.Appearance === appearance), `Missing ${appearance} icon stack in Assets.car`);
+        }
+      }
     }
 
     // Negative controls: refuse non-icns and non-car files.
