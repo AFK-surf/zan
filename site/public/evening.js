@@ -1,4 +1,9 @@
-// Try Peek, Boost and the Library on the page.
+// The evening: try Peek, a Boost and a Space theme in place, on real pages from comma.surf and bridge.surf;
+// then the Library and the Arc import.
+// Without this file the section still reads: the posts still open their Peek (popover), a Boost's dark mode,
+// faces, size and case and the Space's appearance still switch in CSS, and the Library's sections too.
+// It adds placement, the color pad and its sliders, Zap, dragging, the theme's buttons, the Library's search
+// and the import demo.
 (function () {
   "use strict";
 
@@ -159,6 +164,184 @@
       });
     });
   }
+
+  // ── A Space's colors: CSS turns a point's place into its color ─────
+  // The starting points are said once, in the canvas's data-points (and here if that cannot be read);
+  // the computed style is never read back, so a frame before the CSS lands cannot leave them NaN.
+  var theme = section.querySelector(".try-theme");
+  var win = theme.querySelector(".zn-theme");
+  var canvas = theme.querySelector(".canvas");
+  var handles = Array.prototype.slice.call(canvas.querySelectorAll(".handle"));
+  var START = [[0.62, 0.42], [0.06, 0.62], [0.88, 0.3]];
+  var PRESETS = [
+    [[0.62, 0.42], [0.06, 0.62], [0.88, 0.3]],
+    [[0.07, 0.36]],
+    [[0.42, 0.3], [0.52, 0.62]],
+    [[0.78, 0.22], [0.86, 0.55], [0.95, 0.3]],
+    [[0.17, 0.14], [0.24, 0.46]],
+    [[0.55, 0.74]],
+    [[0.68, 0.52], [0.6, 0.18]],
+    [[0.97, 0.48], [0.03, 0.22], [0.12, 0.5]],
+    [[0.3, 0.22], [0.82, 0.42]]
+  ];
+  var points = (function () {
+    var v = String(canvas.getAttribute("data-points") || "").trim().split(/\s+/).map(parseFloat);
+    return START.map(function (p, i) { return [clamp01(num(v[2 * i], p[0])), clamp01(num(v[2 * i + 1], p[1]))]; });
+  })();
+  var count = 3;
+  var picked = 0;
+  var dirty = [];
+  var paint = 0;
+  var drag = null; // { box, id } while a pointer holds a handle
+  var pressed = false;
+  var less = theme.querySelector(".st-less");
+  var more = theme.querySelector(".st-more");
+  var swatches = theme.querySelector(".st-swatches");
+  var dials = theme.querySelector(".st-dials");
+
+  function pct(v) { return Math.round(v * 100) + "%"; }
+  function colorOf(p) { return "oklch(" + (0.93 - p[1] * 0.42).toFixed(3) + " 0.16 " + Math.round(p[0] * 360) + ")"; }
+  function flush() {
+    paint = 0;
+    dirty.forEach(function (i) {
+      theme.style.setProperty("--x" + (i + 1), points[i][0].toFixed(3));
+      theme.style.setProperty("--y" + (i + 1), points[i][1].toFixed(3));
+      handles[i].setAttribute("aria-valuenow", Math.round(points[i][0] * 100));
+      handles[i].setAttribute("aria-valuetext", "Hue " + pct(points[i][0]) + ", depth " + pct(points[i][1]));
+    });
+    dirty = [];
+  }
+  function set(i, x, y) {
+    points[i] = [clamp01(num(x, points[i][0])), clamp01(num(y, points[i][1]))];
+    if (dirty.indexOf(i) < 0) dirty.push(i);
+    if (!paint) paint = requestAnimationFrame(flush);
+    marks();
+  }
+  function pick(i) {
+    picked = i;
+    handles.forEach(function (h, j) { h.classList.toggle("is-picked", j === i); });
+  }
+  function shown(n) {
+    count = n;
+    win.dataset.n = n;
+    handles.forEach(function (h, j) { h.hidden = j >= n; });
+    less.disabled = n <= 1;
+    more.disabled = n >= 3;
+    if (picked >= n) pick(n - 1);
+    marks();
+  }
+  // The words over the scene's ground (the Space's colors) stay legible: cream where the ground behind them is deep,
+  // ink where it is light. The ground at the left is the first color, with the second rising from the lower left
+  // when there are three (oklch lightness, as the colors are made).
+  var runEl = section.querySelector(".ev-run");
+  function ink() {
+    var l1 = 0.93 - points[0][1] * 0.42;
+    var l = count === 3 ? 0.65 * l1 + 0.35 * (0.93 - points[1][1] * 0.42) : l1;
+    var word = l < 0.7 ? "light" : "dark";
+    if (theme.dataset.ink !== word) theme.dataset.ink = word;
+    if (runEl && runEl.dataset.ink !== word) runEl.dataset.ink = word;
+  }
+  // the swatch that is the theme as it stands is marked
+  function marks() {
+    ink();
+    swatches.querySelectorAll(".st-sw").forEach(function (b, k) {
+      var p = PRESETS[k];
+      var same = p.length === count && p.every(function (q, j) { return Math.abs(q[0] - points[j][0]) < 0.005 && Math.abs(q[1] - points[j][1]) < 0.005; });
+      b.setAttribute("aria-pressed", same);
+    });
+  }
+  // The handle's middle keeps 24pt of 340 in from the canvas's edge.
+  // (on a phone the canvas is wider than tall: each side keeps its own 24 of 340)
+  function at(box, e) {
+    var ex = box.width * 24 / 340, ey = box.height * 24 / 340;
+    return [(e.clientX - box.left - ex) / Math.max(1, box.width - 2 * ex), (e.clientY - box.top - ey) / Math.max(1, box.height - 2 * ey)];
+  }
+  function end(e) {
+    if (!drag || e.pointerId !== drag.id) return;
+    drag = null;
+    canvas.classList.remove("is-dragging");
+  }
+
+  canvas.classList.add("is-js");
+  handles.forEach(function (h, i) {
+    h.tabIndex = 0;
+    h.setAttribute("role", "slider");
+    h.setAttribute("aria-label", "Color " + (i + 1));
+    h.setAttribute("aria-valuemin", 0);
+    h.setAttribute("aria-valuemax", 100);
+    h.addEventListener("focus", function () { pick(i); });
+    h.addEventListener("keydown", function (e) {
+      var d = { ArrowLeft: [-1, 0], ArrowRight: [1, 0], ArrowUp: [0, -1], ArrowDown: [0, 1] }[e.key];
+      if (!d || e.altKey || e.ctrlKey || e.metaKey || e.shiftKey) return;
+      e.preventDefault();
+      set(i, points[i][0] + d[0] * 0.02, points[i][1] + d[1] * 0.02);
+    });
+    dirty.push(i);
+  });
+  PRESETS.forEach(function (p, k) {
+    var b = document.createElement("button");
+    b.type = "button";
+    b.className = "st-sw";
+    b.setAttribute("aria-label", "Theme " + (k + 1));
+    var dot = document.createElement("i");
+    dot.style.setProperty("--sw", p.length > 1 ? "linear-gradient(135deg, " + colorOf(p[0]) + " 45%, " + colorOf(p[p.length - 1]) + ")" : colorOf(p[0]));
+    b.appendChild(dot);
+    b.addEventListener("click", function () {
+      p.forEach(function (q, j) { set(j, q[0], q[1]); });
+      shown(p.length);
+    });
+    swatches.appendChild(b);
+  });
+  less.addEventListener("click", function () { if (count > 1) shown(count - 1); });
+  more.addEventListener("click", function () {
+    if (count >= 3) return;
+    // a new point comes in where the last one left it
+    shown(count + 1);
+    pick(count - 1);
+  });
+  dials.querySelectorAll("input").forEach(function (r) {
+    var name = r.closest(".st-dial") ? "--int" : "--grain";
+    function say() { theme.style.setProperty(name, (clamp01(num(+r.value / 100, 0))).toFixed(2)); }
+    r.addEventListener("input", say);
+    say();
+  });
+  flush();
+  pick(0);
+  shown(3);
+  less.hidden = more.hidden = swatches.hidden = dials.hidden = false;
+
+  // A press on a handle takes it; a mouse press on the open canvas brings the
+  // picked handle there. A finger on the open canvas still scrolls the page.
+  canvas.addEventListener("pointerdown", function (e) {
+    pressed = false;
+    if (e.button || drag) return;
+    var i = handles.indexOf(e.target);
+    if (i < 0 && e.pointerType !== "mouse") return;
+    e.preventDefault();
+    if (i < 0) i = picked;
+    handles[i].focus({ preventScroll: true });
+    pick(i);
+    drag = { box: canvas.getBoundingClientRect(), id: e.pointerId };
+    pressed = true;
+    canvas.setPointerCapture(e.pointerId);
+    canvas.classList.add("is-dragging");
+    if (e.target === canvas) { var p = at(drag.box, e); set(i, p[0], p[1]); }
+  });
+  canvas.addEventListener("pointermove", function (e) {
+    if (!drag || e.pointerId !== drag.id) return;
+    var p = at(drag.box, e);
+    set(picked, p[0], p[1]);
+  });
+  canvas.addEventListener("pointerup", end);
+  canvas.addEventListener("pointercancel", end);
+  canvas.addEventListener("lostpointercapture", end);
+  // A tap on the open canvas moves the picked handle there.
+  canvas.addEventListener("click", function (e) {
+    if (pressed) { pressed = false; return; }
+    if (e.target !== canvas || !e.detail) return;
+    var p = at(canvas.getBoundingClientRect(), e);
+    set(picked, p[0], p[1]);
+  });
 
   // ── Boost: the site's color, Zap, and Reset (boosts.pion) ──────────
   // The page takes a Boost as Zan writes it into a site (zan_boost_policy.h, BuildBoostCss): the color
@@ -518,6 +701,237 @@
     else if (!zap.hidden) { page(false); bar.focus({ preventScroll: true }); }
   });
   bar.hidden = wipe.hidden = false;
+
+  // ── Import from Arc, as a demo on this page (arc_import.pion's steps; nothing is read) ──
+  // (its own scope: the evening's other demos keep their names)
+  (function () {
+    var arc = section.querySelector(".arc");
+    var pages = {};
+    arc.querySelectorAll(".arc-page").forEach(function (p) { pages[p.dataset.step] = p; });
+    var picks = Array.prototype.slice.call(pages.pick.querySelectorAll("input"));
+    var pickGo = pages.pick.querySelector(".arc-next");
+    var runGo = pages.import.querySelector(".arc-next");
+    var runBack = pages.import.querySelector(".arc-back");
+    var restart = arc.querySelector(".arc-x");
+    var stage = arc.closest(".arc-stage");
+    var again = stage && stage.querySelector(".arc-again");
+    var homeBar = stage && stage.querySelector(".arc-home");
+    var came = stage && stage.querySelector(".arc-came");
+    var status = pages.import.querySelector(".arc-status");
+    var timer;
+    // The picture: a token for each kind, round the Arc mark while it is in Arc (in line if it is not picked), and
+    // flown down to the Zan cat as it comes over, to a place kept for it (in line until it is there).
+    var toks = {};
+    arc.querySelectorAll(".arc-tok").forEach(function (t) { toks[t.dataset.key] = { el: t, x: 0, y: 0, s: 1 }; });
+    var slotLayer = arc.querySelector(".arc-slots");
+    var order = picks.map(function (b) { return b.value; });
+    var landed = {}, skipped = {};
+    function ringAt(key) {
+      var a = (-90 + order.indexOf(key) * 360 / order.length) * Math.PI / 180;
+      return [232 + 54 * Math.cos(a), 100 + 54 * Math.sin(a)];
+    }
+    // places on a ring above the cat, the first nearest the way in, going round to its left
+    function slotAt(n) {
+      var a = (342 - n * 25) * Math.PI / 180;
+      return [150 + 86 * Math.cos(a), 352 + 86 * Math.sin(a)];
+    }
+    function wanted() { return order.filter(function (k) { return picked(k); }); }
+    function put(key, x, y, s) {
+      var t = toks[key];
+      t.x = x; t.y = y; t.s = s || 1;
+      t.el.style.transform = "translate(" + x + "px," + y + "px) scale(" + t.s + ")";
+    }
+    function draw() {
+      var want = wanted();
+      slotLayer.textContent = "";
+      want.forEach(function (k, n) {
+        var p = slotAt(n);
+        var c = document.createElementNS("http://www.w3.org/2000/svg", "circle");
+        c.setAttribute("cx", p[0].toFixed(1)); c.setAttribute("cy", p[1].toFixed(1)); c.setAttribute("r", "15");
+        slotLayer.append(c);
+      });
+      order.forEach(function (k) {
+        var t = toks[k];
+        t.el.getAnimations().forEach(function (an) { an.cancel(); });
+        t.el.classList.toggle("is-ask", arc.dataset.step === "keychain" && k === "passwords");
+        if (landed[k]) { var p = slotAt(want.indexOf(k)); put(k, p[0], p[1]); t.el.classList.add("is-on"); return; }
+        if (arc.dataset.step === "keychain" && k === "passwords") { put(k, 240, 216, 1.5); t.el.classList.add("is-on"); return; }
+        var r = ringAt(k);
+        put(k, r[0], r[1]);
+        // picked and still to come: solid at Arc's side; not picked: only its outline
+        t.el.classList.toggle("is-on", picked(k) && !skipped[k]);
+      });
+    }
+    // down the way from where it is to its place, in the time the import gives the kind
+    function fly(key, ms) {
+      var t = toks[key];
+      var want = wanted();
+      var to = slotAt(want.indexOf(key));
+      var x0 = t.x, y0 = t.y, s0 = t.s;
+      var c1 = [244, 206], c2 = [to[0] + 70, to[1] - 60];
+      put(key, to[0], to[1]);
+      if (!ms) return;
+      var frames = [];
+      for (var i = 0; i <= 16; i++) {
+        var u = i / 16, v = 1 - u;
+        var x = v * v * v * x0 + 3 * v * v * u * c1[0] + 3 * v * u * u * c2[0] + u * u * u * to[0];
+        var y = v * v * v * y0 + 3 * v * v * u * c1[1] + 3 * v * u * u * c2[1] + u * u * u * to[1];
+        frames.push({ transform: "translate(" + x.toFixed(2) + "px," + y.toFixed(2) + "px) scale(" + (s0 + (1 - s0) * u).toFixed(3) + ")" });
+      }
+      t.el.animate(frames, { duration: ms, easing: "cubic-bezier(.65, 0, .35, 1)" });
+    }
+    // What the demo's Arc holds, in arc_summary's order ("most" 5 named, then "and more").
+    var held = [["spaces", 4, "Space"], ["spaces", 37, "tab"], ["favorites", 8, "Favorite"], ["bookmarks", 212, "bookmark"],
+      ["history", 18406, "history item"], ["passwords", 96, "password"], ["archive", 38, "archived tab"], ["archive", 6, "setting"],
+      ["extras", 3, "Boost"], ["extras", 2, "Air Traffic Control rule"]];
+    function plural(n, one) { return n.toLocaleString("en-US") + " " + one + (n === 1 ? "" : "s"); }
+    function picked(key) { return picks.some(function (b) { return b.value === key && b.checked; }); }
+    function go(step, keys) {
+      clearTimeout(timer);
+      arc.dataset.step = step;
+      for (var k in pages) pages[k].hidden = k !== step;
+      if (step !== "import") delete arc.dataset.busy;
+      // back at the start the window behind is empty again
+      if (step === "pick") status.textContent = "";
+      // (× only once past the first step, and not while it writes: it starts over)
+      restart.hidden = step === "pick" || arc.dataset.busy !== undefined;
+      if (step === "pick") { landed = {}; skipped = {}; }
+      draw();
+      if (step === "pick") {
+        pickGo.disabled = !picks.some(function (b) { return b.checked; });
+        pickGo.firstChild.textContent = picked("passwords") ? "Continue" : "Import";
+      }
+      // Return presses the step's way on, as in Zan: it takes the focus once the person is in the window.
+      var main = pages[step].querySelector(".arc-next:not([hidden])");
+      if (keys && main) main.focus({ preventScroll: true });
+    }
+    function run(skipPasswords, keys) {
+      status.textContent = "";
+      var rows = [];
+      picks.forEach(function (b) {
+        if (!b.checked) return;
+        var pill = b.closest(".arc-pill").cloneNode(true);
+        var box = pill.querySelector("input");
+        var line = pill.querySelector("small");
+        var mark = pill.querySelector(".arc-box");
+        var span = document.createElement("span");
+        span.className = "arc-pill";
+        span.dataset.word = "";
+        span.append(pill.querySelector(".ag"), pill.querySelector(".arc-two"));
+        span.dataset.value = line.textContent;
+        span.dataset.key = box.value;
+        line.textContent = "";
+        mark.remove();
+        status.append(span);
+        rows.push(span);
+      });
+      pages["import"].querySelector(".arc-run-title").textContent = "Importing from Arc";
+      pages["import"].querySelector(".arc-run-line").textContent = "Hold on while your data comes over.";
+      runGo.hidden = true;
+      runBack.hidden = true;
+      arc.dataset.busy = "";
+      go("import", keys);
+      // (while it writes there is no button: the focus waits on the step's title, inside the window)
+      if (keys) pages["import"].querySelector(".arc-run-title").focus({ preventScroll: true });
+      var i = 0;
+      var step = reduced.matches ? 0 : 420;
+      function say(row, word) {
+        row.dataset.word = word;
+        var line = row.querySelector("small");
+        var end = row.querySelector(".arc-spin, .arc-ok");
+        if (end) end.remove();
+        var key = row.dataset.key;
+        toks[key].el.classList.remove("is-ask");
+        if (word === "running") {
+          if (!(skipPasswords && key === "passwords")) fly(key, Math.max(0, step - 40));
+          line.textContent = "";
+          var spin = document.createElement("i");
+          spin.className = "arc-spin";
+          row.append(spin);
+        } else if (word === "skipped") {
+          // (it goes back to Arc: its place in Zan stays empty)
+          var r = ringAt(key);
+          put(key, r[0], r[1]);
+          skipped[key] = true;
+          toks[key].el.classList.remove("is-on");
+          line.textContent = "Skipped";
+        } else {
+          landed[key] = true;
+          toks[key].el.classList.add("is-on");
+          line.textContent = row.dataset.value;
+          var ok = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+          ok.setAttribute("class", "ag arc-ok");
+          var use = document.createElementNS("http://www.w3.org/2000/svg", "use");
+          use.setAttribute("href", "#ar-check");
+          ok.append(use);
+          row.append(ok);
+        }
+      }
+      function next() {
+        if (i > 0) say(rows[i - 1], skipPasswords && rows[i - 1].dataset.key === "passwords" ? "skipped" : "done");
+        if (i < rows.length) {
+          say(rows[i], "running");
+          i++;
+          timer = setTimeout(next, step);
+          return;
+        }
+        delete arc.dataset.busy;
+        restart.hidden = false;
+        // how it ended (arc_outcome): all of it, some of it, none of it
+        var came = rows.filter(function (r) { return r.dataset.word === "done"; }).length;
+        var ended = came === rows.length ? 0 : came ? 1 : 2;
+        pages["import"].querySelector(".arc-run-title").textContent =
+          ["Import complete", "Some of it didn’t come over", "Nothing came over"][ended];
+        pages["import"].querySelector(".arc-run-line").textContent = [
+          "Everything you picked is in Zan now.",
+          "What came over is in Zan; the kinds marked were not brought over. Importing again adds no copies.",
+          "Passwords were skipped, so nothing was brought over. Go back to pick what to bring over."][ended];
+        runGo.hidden = ended === 2;
+        runBack.hidden = ended !== 2;
+        var parts = held.filter(function (h) { return picked(h[0]) && !(skipPasswords && h[0] === "passwords"); });
+        var named = parts.slice(0, 5).map(function (h) { return plural(h[1], h[2]); }).join(" · ");
+        pages.done.querySelector(".arc-done-line").textContent =
+          "Imported " + named + (parts.length > 5 ? " and more" : "") + "." + (skipPasswords && picked("passwords") ? " Passwords skipped." : "");
+        // (the focus moves on only if it is still in the window: never pulled back from elsewhere)
+        if (keys && arc.contains(document.activeElement)) (ended === 2 ? runBack : runGo).focus({ preventScroll: true });
+      }
+      timer = setTimeout(next, step ? 300 : 0);
+    }
+    arc.addEventListener("change", function () { go("pick"); });
+    arc.addEventListener("click", function (e) {
+      var b = e.target.closest("button");
+      if (!b || b.disabled) return;
+      var keys = !e.detail;
+      var step = arc.dataset.step;
+      if (b.classList.contains("arc-x") || b.classList.contains("arc-back")) return go("pick", keys);
+      if (b.classList.contains("arc-skip")) return run(true, keys);
+      if (step === "pick") return picked("passwords") ? go("keychain", keys) : run(false, keys);
+      if (step === "keychain") return run(false, keys);
+      if (step === "import") return go("done", keys);
+      if (step === "done") return home(keys);
+    });
+    // Get started: the dialog goes, and the window it filled is Zan as it now is
+    function home(keys) {
+      if (!stage || !homeBar) return go("pick", keys);
+      stage.classList.add("is-home");
+      arc.inert = true;
+      came.textContent = pages.done.querySelector(".arc-done-line").textContent;
+      homeBar.hidden = false;
+      if (keys) again.focus({ preventScroll: true });
+    }
+    if (again) again.addEventListener("click", function (e) {
+      stage.classList.remove("is-home");
+      arc.inert = false;
+      homeBar.hidden = true;
+      came.textContent = "";
+      go("pick", !e.detail);
+      if (!e.detail) { var first = pages.pick.querySelector("input"); if (first) first.focus({ preventScroll: true }); }
+    });
+    arc.addEventListener("keydown", function (e) {
+      if (e.key === "Escape" && arc.dataset.busy === undefined && arc.dataset.step !== "pick") { e.preventDefault(); go("pick", true); }
+    });
+    go("pick");
+  })();
 
   // ── The Library: the shown section's list, as the search leaves it ─
   // (sift is the Boost demo's too: told() calls it when the Library's Boost row changes)

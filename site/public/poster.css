@@ -933,6 +933,163 @@
 .bp-gone li { height: 22px; padding: 0 8px; border-radius: 8px; background: var(--zw-wash); color: var(--zw-pal-quiet); font-size: 10.5px; line-height: 22px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .bp-gone:empty { display: none; }
 
+/* ── Paint a Space (space_theme.pion): the editor beside the sidebar ───── */
+.try-theme {
+  --x1: 0.62; --y1: 0.42;
+  --x2: 0.06; --y2: 0.62;
+  --x3: 0.88; --y3: 0.30;
+  --int: 0.7;
+  --grain: 0.2;
+  /* a point's place is its color: across is the hue, down is the depth */
+  --c1: oklch(calc(0.93 - var(--y1) * 0.42) 0.16 calc(var(--x1) * 360));
+  --c2: oklch(calc(0.93 - var(--y2) * 0.42) 0.16 calc(var(--x2) * 360));
+  --c3: oklch(calc(0.93 - var(--y3) * 0.42) 0.16 calc(var(--x3) * 360));
+}
+.zn-theme {
+  --paper: #ececec;
+  --f1: color-mix(in oklab, var(--c1) calc(var(--int) * 62%), var(--paper));
+  --f2: color-mix(in oklab, var(--c2) calc(var(--int) * 62%), var(--paper));
+  --f3: color-mix(in oklab, var(--c3) calc(var(--int) * 62%), var(--paper));
+  background: linear-gradient(transparent, var(--f2)), linear-gradient(90deg, transparent 30%, var(--f3)), var(--f1);
+}
+.zn-theme[data-n="1"] { background: var(--f1); }
+.zn-theme[data-n="2"] { background: linear-gradient(90deg, transparent 30%, var(--f2)), var(--f1); }
+/* grain: a tiled noise over the frame, under the page */
+.zn-theme::before {
+  content: "";
+  position: absolute;
+  inset: 0;
+  z-index: -1;
+  border-radius: inherit;
+  background: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='160' height='160'%3E%3Cfilter id='n'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='.9' numOctaves='2' stitchTiles='stitch'/%3E%3CfeColorMatrix values='0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 .55 0'/%3E%3C/filter%3E%3Crect width='160' height='160' filter='url(%23n)'/%3E%3C/svg%3E");
+  opacity: calc(var(--grain) * 0.6);
+  pointer-events: none;
+}
+.zn-theme:has([value="dark"]:checked) {
+  --paper: #1d1d1f;
+  --zw-ink: rgba(225, 229, 234, 0.92); --zw-ink-2: #c7c7cc; --zw-wash: rgba(225, 229, 234, 0.135);
+  --zw-sel: rgba(198, 207, 216, 0.22); --zw-lift: 0 0.8px 1.5px rgba(0, 0, 0, 0.05);
+}
+.zn-theme:has([value="light"]:checked) {
+  --paper: #ececec;
+  --zw-ink: rgba(14, 22, 30, 0.9); --zw-ink-2: #55565b; --zw-wash: rgba(14, 22, 30, 0.07);
+  --zw-sel: rgba(249, 252, 255, 0.8); --zw-lift: 0 0.8px 1.5px rgba(0, 0, 0, 0.15);
+}
+@media (prefers-color-scheme: dark) {
+  .zn-theme { --paper: #1d1d1f; }
+  .zn-theme:has([value="light"]:checked) { --paper: #ececec; }
+}
+.zn-view { display: contents; }
+.zn-theme .zn-side { position: relative; z-index: 1; }
+.zn-theme .zn-page { grid-column: 2; }
+
+/* the editor: 356pt, 8pt in all round, concentric 20 / 12 corners; it opens beside the sidebar */
+.st {
+  position: absolute;
+  top: 48px;
+  left: 252px;
+  z-index: 3;
+  display: grid;
+  gap: 8px;
+  width: 356px;
+  padding: 8px;
+  border-radius: 20px;
+  background: var(--zw-pal);
+  color: var(--zw-pal-ink);
+  box-shadow: 0 0 0 0.5px rgba(0, 0, 0, 0.14), 0 2px 6px rgba(0, 0, 0, 0.1), 0 18px 48px rgba(16, 5, 38, 0.3);
+  -webkit-backdrop-filter: blur(24px) saturate(1.6);
+  backdrop-filter: blur(24px) saturate(1.6);
+}
+.st [hidden] { display: none !important; }
+.st button { border: 0; font: inherit; color: inherit; cursor: pointer; }
+.st-modes { display: flex; gap: 4px; }
+.st-modes label, .st-btn { position: relative; display: grid; place-items: center; width: 32px; height: 32px; padding: 0; border-radius: 8px; color: var(--zw-pal-quiet); cursor: pointer; }
+.st-modes label:hover, .st-btn:hover:not(:disabled) { background: var(--zw-wash); }
+.st-modes label:has(input:checked) { background: var(--aw-half); color: var(--zw-pal-ink); }
+.st-modes input { position: absolute; width: 1px; height: 1px; margin: 0; opacity: 0; pointer-events: none; }
+.st-modes label:has(input:focus-visible), .st-sw:focus-visible { outline: 2px solid var(--zn-accent); outline-offset: 1px; }
+.st-btn:disabled { opacity: 0.35; cursor: default; }
+.canvas {
+  --edge: 7.06%; /* a handle's middle keeps 24pt in on the 340pt canvas */
+  position: relative;
+  aspect-ratio: 1;
+  border-radius: 12px;
+  background: radial-gradient(circle, rgba(0, 0, 0, 0.13) 0.6px, transparent 1px) 0 0 / 6.5px 6.5px, rgba(255, 255, 255, 0.5);
+  box-shadow: inset 0 0 0 0.5px rgba(0, 0, 0, 0.06);
+}
+@media (prefers-color-scheme: dark) {
+  .canvas { background: radial-gradient(circle, rgba(255, 255, 255, 0.16) 0.6px, transparent 1px) 0 0 / 6.5px 6.5px, rgba(255, 255, 255, 0.05); }
+}
+.handle {
+  position: absolute;
+  left: calc(var(--edge) + var(--x) * (100% - 2 * var(--edge)));
+  top: calc(var(--edge) + var(--y) * (100% - 2 * var(--edge)));
+  width: 26px;
+  height: 26px;
+  translate: -50% -50%;
+  border: 3.5px solid #fff;
+  border-radius: 50%;
+  background: var(--c);
+  box-shadow: 0 1px 4px rgba(0, 0, 0, 0.18);
+  transition: width 150ms var(--ease-ui), height 150ms var(--ease-ui), border-width 150ms var(--ease-ui), opacity 150ms var(--ease-ui), scale 150ms var(--ease-ui);
+}
+.handle.is-picked { width: 44px; height: 44px; border-width: 5px; }
+.handle[hidden] { display: none; }
+.canvas.is-js .handle { cursor: grab; touch-action: none; }
+.canvas.is-dragging, .canvas.is-dragging .handle { cursor: grabbing; }
+.canvas.is-dragging .handle { transition: none; }
+.handle:nth-child(1) { --x: var(--x1); --y: var(--y1); --c: var(--c1); }
+.handle:nth-child(2) { --x: var(--x2); --y: var(--y2); --c: var(--c2); }
+.handle:nth-child(3) { --x: var(--x3); --y: var(--y3); --c: var(--c3); }
+.st-row { display: flex; align-items: center; gap: 0; min-height: 32px; }
+.st-swatches { display: flex; flex: 1; justify-content: flex-end; min-width: 0; }
+.st-sw { display: grid; place-items: center; width: 29.5px; height: 32px; padding: 0; border-radius: 8px; background: none; }
+.st-sw i { width: 24px; height: 24px; border-radius: 50%; background: var(--sw); box-shadow: inset 0 0 0 0.5px rgba(0, 0, 0, 0.16); }
+.st-sw[aria-pressed="true"] i { box-shadow: 0 0 0 2px var(--zw-pal), 0 0 0 3.5px var(--zw-pal-ink); }
+.st-dials { justify-content: space-between; height: 64px; padding: 0 4px 0 8px; }
+.st-grain, .st-dial { position: relative; display: grid; align-items: center; }
+.st-grain > span, .st-dial > span { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
+.st-grain input {
+  width: 224px;
+  max-width: 100%;
+  height: 56px;
+  margin: 0;
+  background: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='224' height='56'%3E%3Cpath d='M4 28q7-14 14 0t14 0 14 0 14 0 14 0 14 0 14 0 14 0 14 0 14 0 14 0 14 0 14 0 14 0 14 0 14 0' fill='none' stroke='%238e8e93' stroke-width='2' stroke-linecap='round'/%3E%3C/svg%3E") center / 224px 56px no-repeat;
+  -webkit-appearance: none;
+  appearance: none;
+  cursor: pointer;
+}
+.st-grain input::-webkit-slider-thumb { -webkit-appearance: none; width: 23px; height: 56px; border-radius: 12px; background: var(--zw-card); box-shadow: 0 0 0 1px var(--zw-pal-rule), 0 1px 4px rgba(0, 0, 0, 0.25); }
+.st-grain input::-moz-range-thumb { width: 23px; height: 56px; border: 0; border-radius: 12px; background: var(--zw-card); box-shadow: 0 0 0 0.5px rgba(0, 0, 0, 0.18), 0 1px 4px rgba(0, 0, 0, 0.2); }
+.st-grain input::-moz-range-track { background: none; }
+.st-grain input:focus-visible, .st-dial input:focus-visible + i { outline: 2px solid var(--zn-accent); outline-offset: 2px; }
+.st-dial { width: 72px; height: 64px; place-items: center; }
+.st-dial input { position: absolute; inset: 0; z-index: 1; width: 100%; height: 100%; margin: 0; opacity: 0; cursor: ew-resize; }
+.st-dial i {
+  position: relative;
+  width: 62px;
+  height: 62px;
+  border-radius: 50%;
+  background:
+    radial-gradient(circle, var(--zw-card) 0 21px, transparent 21.5px),
+    repeating-conic-gradient(from -165deg, var(--zw-pal-quiet) 0 1.6deg, transparent 1.6deg 13.75deg);
+  -webkit-mask: conic-gradient(from -165deg, #000 0 330deg, transparent 330deg);
+  mask: conic-gradient(from -165deg, #000 0 330deg, transparent 330deg);
+}
+.st-dial i::after {
+  content: "";
+  position: absolute;
+  left: 50%;
+  top: 4px;
+  width: 3px;
+  height: 14px;
+  margin-left: -1.5px;
+  border-radius: 2px;
+  background: var(--zw-pal-ink);
+  transform-origin: 50% 27px;
+  rotate: calc(-165deg + var(--int) * 330deg);
+}
+
 /* What it is underneath, as night falls: three facts a row each, set large, between lines drawn like the windows
    above. Each has its mark in line; the updates' row draws the one measured Windows delta against the whole
    download, to length (15.7 of 216 MB is 7.27%): the whole in line, what actually downloads solid. */
@@ -999,11 +1156,26 @@
   .bp-keys, .bp-tune, .bp-faces, .bp-pills { grid-column: 2; }
   .bp-bar, .bp-rule, .bp-on { grid-column: 1 / -1; }
   .bp-faces label { font-size: 13px; }
+  .zn-theme { grid-template-columns: minmax(0, 1fr); padding: 8px; }
+  .zn-view { display: grid; grid-template-columns: 240px minmax(0, 1fr); column-gap: 8px; height: 470px; padding: 8px 8px 8px 0; zoom: 0.44; border-radius: calc(12px / 0.44); overflow: hidden; }
+  .zn-view > .zn-page { border-radius: calc(12px / 0.44 - 8px); }
+  .zn-theme .zn-side { margin-top: -8px; }
+  .zn-theme .zn-page { grid-column: 2; }
+  .st { position: relative; inset: auto; width: auto; max-width: 420px; margin: 8px auto 0; min-width: 0; }
+  .st .canvas { aspect-ratio: 16 / 9; }
+  .st-row { flex-wrap: wrap; }
+  /* the nine themes on one line of their own, however narrow */
+  .st-swatches:not([hidden]) { display: grid; flex: 1 1 100%; grid-template-columns: repeat(9, minmax(0, 1fr)); justify-items: center; }
+  .st-swatches .st-sw { width: 100%; max-width: 32px; }
+  .st-swatches .st-sw i { width: min(24px, 100%); height: auto; aspect-ratio: 1; }
+  .st-dials { height: 56px; }
+  .st-grain { flex: 1; min-width: 0; }
+  .st-grain input { width: 100%; height: 48px; }
   .spec > div { grid-template-columns: minmax(0, 1fr); row-gap: 14px; }
 }
 
 
-/* ── The Library: Zan's own sizes (library_view.pion; pt = CSS px) ── */
+/* ── The Library and Import from Arc: Zan's own sizes (library_view.pion, arc_import.pion; pt = CSS px) ── */
 
 /* A window with its sidebar turned over: 320 wide, so the rail names its sections (88; below 300 it is 48). */
 .zl {
@@ -1159,12 +1331,152 @@
   .zl { --zl-frame: #1b1b1b; --zl-tile: #2c2c2e; --zl-file: #373b41; --zl-file-ink: #6cb4ff; }
 }
 
+/* Import from Arc: at most 800 × 460; from 768 wide the steps take the left 60%, the picture the rest. */
+.arc {
+  --arc-2: color-mix(in srgb, var(--zw-card) 40%, var(--zw-plate));
+  --arc-tint: var(--zn-accent);
+  position: relative;
+  display: flex;
+  max-width: 800px;
+  height: 460px;
+  margin-inline: auto;
+  border-radius: 20px;
+  overflow: hidden;
+  background: var(--zw-card);
+  color: var(--zw-card-ink);
+  font: 400 13px/1.3 var(--font);
+  box-shadow: 0 0 0 .5px rgba(0, 0, 0, .14), 0 30px 70px -10px rgba(0, 0, 0, .5);
+}
+.arc .ag { width: 16px; height: 16px; flex: none; fill: none; stroke: currentColor; stroke-width: 1.5; stroke-linecap: round; stroke-linejoin: round; }
+.arc-left { position: relative; z-index: 1; display: flex; flex-direction: column; width: 60%; flex: none; padding: 44px 36px 26px; box-sizing: border-box; }
+.arc-page { display: flex; flex-direction: column; flex: 1; min-height: 0; }
+.arc-page[hidden] { display: none; }
+.arc h3:focus { outline: none; }
+.arc h3 { margin: 0; font: 600 26px/1.15 ui-serif, "New York", Georgia, serif; letter-spacing: -.01em; }
+.arc-line { margin: 10px 0 0; color: var(--zw-card-ink-2); font-size: 14px; line-height: 1.4; }
+.arc-grid, .arc-body { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); align-content: start; gap: 8px; flex: 1; min-height: 0; padding: 20px 0 14px; overflow: auto; }
+.arc-body { grid-template-columns: minmax(0, 1fr); }
+.arc-pill {
+  position: relative;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  height: 50px;
+  padding: 0 14px;
+  box-sizing: border-box;
+  border-radius: 12px;
+  border: 1px solid var(--zw-card-rule);
+  background: var(--arc-2);
+  cursor: pointer;
+  transition: background-color 160ms, border-color 160ms;
+}
+.arc-pill:has(:checked) { background: var(--zw-card); border-color: color-mix(in srgb, var(--zw-card-ink) 22%, transparent); }
+.arc-pill:has(:focus-visible) { outline: 2px solid var(--arc-tint); outline-offset: 2px; }
+.arc-pill input { position: absolute; inset: 0; margin: 0; opacity: 0; cursor: pointer; }
+.arc-pill input:disabled { cursor: default; }
+.arc-two { display: flex; flex-direction: column; gap: 2px; flex: 1; min-width: 0; }
+.arc-two > * { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.arc-two b { font-weight: 500; font-size: 13px; }
+.arc-two small { color: var(--zw-card-ink-2); font-size: 12px; }
+.arc-box { position: relative; flex: none; width: 18px; height: 18px; box-sizing: border-box; border-radius: 5px; border: 1.5px solid color-mix(in srgb, var(--zw-card-ink) 30%, transparent); }
+:checked + .arc-box { border: 0; background: var(--zw-card-ink); }
+:checked + .arc-box::after { content: ""; position: absolute; left: 6.5px; top: 3.5px; width: 4px; height: 8px; border: solid var(--zw-card); border-width: 0 2px 2px 0; transform: rotate(45deg); }
+.arc-status .arc-pill { height: 54px; cursor: default; background: var(--zw-card); }
+.arc-status .arc-pill[data-word=""] { background: var(--arc-2); border-color: var(--zw-card-rule); }
+.arc-spin { position: relative; flex: none; width: 14px; height: 14px; box-sizing: border-box; border-radius: 50%; border: 1.75px solid color-mix(in srgb, var(--zw-card-ink) 25%, transparent); }
+.arc-spin::after { content: ""; position: absolute; top: 3.25px; left: 3.25px; width: 4px; height: 4px; border-radius: 50%; background: var(--zw-card-ink-2); transform: rotate(45deg) translateY(-5px); animation: arc-round 1s linear infinite; }
+@keyframes arc-round { to { transform: rotate(405deg) translateY(-5px); } }
+.arc-ok { color: #34c759; stroke-width: 2; }
+.arc-default { height: 60px; cursor: default; background: var(--zw-card); border-color: color-mix(in srgb, var(--zw-card-ink) 22%, transparent); }
+.arc-chev { width: 14px; height: 14px; color: color-mix(in srgb, var(--zw-card-ink) 40%, transparent); }
+.arc-foot { display: flex; gap: 10px; flex: none; }
+.arc-btn {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  flex: 1;
+  height: 42px;
+  padding: 0 18px;
+  border: 0;
+  border-radius: 12px;
+  background: #1c1c1e;
+  color: #fff;
+  font: 600 14px/1 var(--font);
+  cursor: pointer;
+}
+.arc-btn[hidden] { display: none; }
+.arc-btn kbd { font: 500 14px/1 var(--font); opacity: .72; }
+.arc-btn:hover { background: #3e3e40; }
+.arc-btn:disabled { background: color-mix(in srgb, #1c1c1e 25%, var(--zw-plate)); color: color-mix(in srgb, var(--zw-card-ink) 40%, transparent); cursor: default; }
+.arc-quiet { flex: none; width: 150px; background: color-mix(in srgb, var(--zw-card) 15%, var(--zw-plate)); color: var(--zw-card-ink-2); }
+.arc-quiet:hover { background: var(--zw-plate); }
+.arc-btn:focus-visible, .arc-x:focus-visible { outline: 2px solid var(--arc-tint); outline-offset: 2px; }
+.arc-x { position: absolute; top: 20px; right: 20px; z-index: 2; display: grid; place-items: center; width: 28px; height: 28px; padding: 0; border: 0; border-radius: 50%; background: none; color: var(--zw-card-ink-2); cursor: pointer; }
+.arc-x:hover { background: rgba(127, 127, 127, .14); }
+.arc-x[hidden] { display: none; }
+
+/* The picture: dusk, set into the card's right side. Arc's mark is up in the sky, the Zan cat sits on the horizon
+   looking up at it, and each kind is a token: drawn in line while it is in Arc, solid once it has come over to Zan. */
+.arc-art { position: absolute; top: 10px; right: 10px; bottom: 10px; left: 60%; z-index: 0; overflow: hidden; border-radius: 12px; pointer-events: none; background: #1d0a4f; }
+.arc-sky { display: block; width: 100%; height: 100%; }
+.arc-stars { fill: #fcf5c1; opacity: .7; }
+.arc-way { fill: none; stroke: #fcf5c1; stroke-width: 1.5; stroke-linecap: round; stroke-dasharray: 0 6; opacity: .5; }
+.arc[data-busy] .arc-way { animation: arc-flow 600ms linear infinite; }
+@keyframes arc-flow { to { stroke-dashoffset: -12; } }
+.arc-from { fill: #fcf5c1; stroke: #fcf5c1; stroke-width: 0; transition: fill 400ms var(--ease-ui), stroke-width 400ms var(--ease-ui), opacity 400ms var(--ease-ui); }
+/* once it is all in Zan, Arc is only its outline */
+.arc[data-step=done] .arc-from { fill: transparent; stroke-width: .45; opacity: .7; }
+.arc-orbit { fill: none; stroke: #fcf5c1; stroke-width: 1; stroke-dasharray: 1 5; stroke-linecap: round; opacity: .35; }
+.arc-track { fill: none; stroke: #fce8b9; stroke-width: 1; opacity: .22; }
+.arc-line-h { fill: none; stroke: #fff4d6; stroke-width: 1; opacity: .8; }
+/* when it is all in, the cat's ring is drawn whole */
+.arc[data-step=done] .arc-track { opacity: .5; }
+.arc-zan { filter: drop-shadow(0 6px 14px rgba(27, 17, 25, .55)); }
+.arc-slots circle { fill: none; stroke: #fce8b9; stroke-width: 1.25; stroke-dasharray: 2.5 3.2; opacity: .6; }
+.arc-tok { transform-box: view-box; transform-origin: 0 0; }
+.arc-tok circle { fill: none; stroke: #fce8b9; stroke-width: 1.25; stroke-dasharray: 3 3; opacity: .6; transition: fill 240ms var(--ease-ui), opacity 240ms var(--ease-ui); }
+.arc-tok use { fill: none; stroke: #fce8b9; stroke-width: 1.5; stroke-linecap: round; stroke-linejoin: round; opacity: .6; transition: stroke 240ms var(--ease-ui), opacity 240ms var(--ease-ui); }
+.arc-tok.is-on circle { fill: #fce8b9; stroke-dasharray: none; opacity: 1; }
+.arc-tok.is-on use { stroke: #1b1119; opacity: 1; }
+/* the keychain's question: the passwords hold halfway, ringed */
+.arc-tok.is-ask circle { stroke: #fff; stroke-width: 2; stroke-dasharray: none; }
+@media (prefers-reduced-motion: reduce) {
+  .arc[data-busy] .arc-way { animation: none; }
+  .arc-from, .arc-tok circle, .arc-tok use { transition: none; }
+}
+/* under 720 wide (the window under 768) the steps take the whole dialog and the picture goes, as in Zan */
+@container arc (min-width: 768px) {
+  .arc-x { color: #fce8b9; }
+  .arc-x:hover { background: rgba(252, 232, 185, .16); }
+  .arc-x:focus-visible { outline-color: #fce8b9; }
+}
+@container arc (max-width: 767px) {
+  .arc-left { width: 100%; }
+  .arc-art { display: none; }
+}
+@media (prefers-color-scheme: dark) {
+  .arc {
+    --arc-tint: #c77dd0;
+  }
+  .arc-btn { background: #f5f5f7; color: #1c1c1e; }
+  .arc-btn:hover { background: #d8d8da; }
+  .arc-btn:disabled { background: color-mix(in srgb, #f5f5f7 25%, var(--zw-plate)); }
+}
+@media (prefers-reduced-motion: reduce) {
+  .arc-spin::after { animation: none; }
+}
+
 /* ── The evening, staged: one scene a screen, the light going as you go ──────────────────────────────────────
    Each scene has its own ground, from the horizon's amber down to the violet of the night below; the next one rises
    over it on the horizon's curve. Zan's chrome is drawn in line on that ground and what you try is solid. */
 .try[data-scene=peek], .ev-run[data-on=peek] .ev-say { --g: #fb9719; --g2: #c45a00; --say: #251144; --rim: #ffc460; }
 .try[data-scene=boost], .ev-run[data-on=boost] .ev-say { --g: #e2431c; --g2: #9c2406; --say: #fff2cb; --rim: #fb9719; }
+.try[data-scene=theme], .ev-run[data-on=theme] .ev-say { --g: var(--c1, #d8b4e2); --g2: rgba(37, 17, 68, 0.2); --say: #251144; --rim: rgba(255, 255, 255, 0.7); }
 .try[data-scene=lib], .ev-run[data-on=lib] .ev-say { --g: #7c1f83; --g2: #4a0a50; --say: #fff2cb; --rim: #cb3866; }
+.try[data-scene=arc], .ev-run[data-on=arc] .ev-say { --g: #320a7e; --g2: #1a0350; --say: #fff2cb; --rim: #a35bd8; }
+/* a deep Space: its words in cream */
+.try[data-scene=theme][data-ink=light], .ev-run[data-on=theme][data-ink=light] .ev-say { --say: #fff2cb; --g2: rgba(20, 4, 40, 0.38); }
 /* One line color a scene: the ink mixed into the ground, opaque, so every stroke of a window drawn in line (its edge,
    lights, address field, tools) is the same color over the ground, a gradient or a shadow; the quieter words likewise. */
 .try[data-scene], .ev-run[data-on] .ev-say {
@@ -1217,7 +1529,7 @@
 .evening { --win-h: 620px; }
 .evening :focus-visible { outline-color: var(--say); }
 
-/* After the scenes: what it is underneath, as night falls */
+/* After the five: what it is underneath, as night falls */
 
 /* Zan's chrome in line: the frame, its lights and the sidebar drawn on the scene's ground. */
 .try .zn:not(.zn-theme) {
@@ -1230,7 +1542,7 @@
   background: none;
   box-shadow: inset 0 0 0 1.5px var(--wire);
 }
-.try .zn:not(.zn-theme) .zn-lights i { background: none; box-shadow: inset 0 0 0 1.5px var(--wire); }
+.try .zn:not(.zn-theme) .zn-lights i, .aw-lights i { background: none; box-shadow: inset 0 0 0 1.5px var(--wire); }
 .try .zn:not(.zn-theme) .zn-addr { box-shadow: inset 0 0 0 1.5px var(--wire); }
 .try .zn:not(.zn-theme) :is(.zn-top, .zn-new .ic) { color: var(--wire); }
 .try .zn:not(.zn-theme) .zn-tab.on { font-weight: 600; }
@@ -1265,7 +1577,7 @@
   .try > .stage { max-width: 1480px; }
   /* every scene's window the same: from the same left edge, the same width and height, a browser's own 16 by 10 as
      the screen allows, and never so short that the Boost card or the Space Theme editor would hang out of it */
-  .try .zn, .try .zn-crop, .try .zl {
+  .try .zn, .try .zn-crop, .try .zl, .try .aw {
     box-sizing: border-box;
     width: min(100%, calc(var(--win-h) * 1.6));
     height: auto;
@@ -1275,8 +1587,11 @@
     aspect-ratio: 16 / 10;
     margin: 0 auto 0 0;
   }
-  /* the Boost card rides up in a short window, so they stay in it */
-  .try .zn-crop { container: win / size; }
+  /* the Boost card and the Space Theme editor ride up in a short window, so they stay in it */
+  .try .zn-crop, .try .zn-theme { container: win / size; }
+  /* the Arc dialog is placed in its window, so its stage is the window's width */
+  .try > .arc-stage { width: min(100%, calc(var(--win-h) * 1.6)); margin: 0 auto 0 0; }
+  .try .arc-stage .aw { width: 100%; }
   /* with script the words stay put while the scenes pass, and these become the screen reader's */
   .is-staged .try-head { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
   .is-staged .try > .stage { grid-column: 2; }
@@ -1324,7 +1639,7 @@
 .ev-lines > div.is-on { opacity: 1; translate: 0 0; transition-delay: 120ms; }
 .ev-lines p { margin: 0; max-width: 32ch; font-family: var(--text); font-size: clamp(17px, 1.3vw, 21px); line-height: 1.45; color: var(--say-2); text-wrap: pretty; }
 .ev-lines p + p { margin-top: 12px; color: inherit; font-weight: 600; }
-/* where you are among the scenes, and a way to the others */
+/* where you are among the five, and a way to the others */
 .ev-marks { display: flex; gap: 4px; margin: clamp(28px, 3vw, 44px) 0 0 -8px; pointer-events: auto; }
 .ev-marks button { position: relative; width: 42px; height: 32px; padding: 0; border: 0; background: none; color: inherit; cursor: pointer; }
 .ev-marks button::before { content: ""; position: absolute; left: 8px; right: 8px; top: 50%; height: 3px; margin-top: -1.5px; border-radius: 2px; background: currentColor; opacity: 0.32; transform: scaleX(.76); transition: transform 350ms var(--ease), opacity 250ms var(--ease-ui); }
@@ -1345,6 +1660,183 @@
 .try .zl-page { position: relative; margin: 8px; background: none; box-shadow: inset 0 0 0 1.5px var(--wire); }
 .try .zl-page img { width: 100%; opacity: 0.3; filter: grayscale(1) contrast(1.2); mix-blend-mode: luminosity; }
 
+/* ── Space Theme: the scene's ground is the Space's colors, so the page follows the dots too ─── */
+/* the editor and the frame it paints are the subject; the page under the editor is only there, so its words,
+   cut by the editor as they would be in Zan, do not read as a headline */
+.try[data-scene=theme] .zn-theme .zn-page > img, .try[data-scene=theme] .zn-theme .zn-page > picture { opacity: 0.38; filter: grayscale(1) contrast(1.1); }
+.try[data-scene=theme] {
+  background:
+    radial-gradient(70% 90% at 100% 100%, var(--c3), transparent),
+    radial-gradient(60% 80% at 0% 100%, var(--c2), transparent),
+    var(--c1);
+}
+.try[data-scene=theme] .zn-theme { box-shadow: 0 0 0 0.5px rgba(0, 0, 0, 0.3), 0 2px 6px rgba(20, 4, 40, 0.16), 0 40px 80px -24px rgba(20, 4, 40, 0.45); }
+.try[data-scene=theme]:has(.zn-theme[data-n="1"]) { background: var(--c1); }
+.try[data-scene=theme]:has(.zn-theme[data-n="2"]) { background: radial-gradient(70% 90% at 100% 100%, var(--c2), transparent), var(--c1); }
+
+/* ── Import from Arc, over the Zan window it fills ───────────────────────────────────────────────────────────
+   The dialog sits where Zan puts it: in the middle of the window, 24 in from its edges, at most 800 × 460. The
+   window behind is empty, drawn in line; each kind that comes over fills in its own part, solid, and nothing else:
+   Spaces & Tabs the tabs, the Space dots and the page; Favorites the tiles at the top. Get started closes the
+   dialog on the window as the import left it, and the window is Zan, solid. */
+.arc-stage { container: arc / inline-size; }
+.aw {
+  --aw-ink: var(--say);
+  --aw-wash: rgba(255, 242, 203, 0.13);
+  --aw-on: rgba(255, 242, 203, 0.16);
+  --aw-edge: var(--wire);
+  position: relative;
+  display: grid;
+  grid-template-columns: 240px minmax(0, 1fr);
+  column-gap: 8px;
+  width: 100%;
+  aspect-ratio: 16 / 10;
+  max-height: var(--win-h, 620px);
+  padding: 8px 8px 8px 0;
+  border-radius: 20px;
+  color: var(--aw-ink);
+  font: 400 13.75px/1.2 var(--font);
+  box-shadow: inset 0 0 0 1.5px var(--aw-edge);
+  transition: background-color 400ms var(--ease), box-shadow 400ms var(--ease), color 400ms var(--ease);
+}
+.aw .ic { width: 16px; height: 16px; flex: none; fill: none; stroke: currentColor; stroke-width: 1.5; stroke-linecap: round; stroke-linejoin: round; }
+.aw-side { display: flex; flex-direction: column; min-width: 0; min-height: 0; overflow: hidden; margin-top: -8px; padding: 0 2px 0 6px; }
+.aw-top { display: flex; align-items: center; height: 40px; flex: none; opacity: 0.72; }
+.aw-top .ic { box-sizing: content-box; padding: 8px 6px; }
+.aw-top .ic:first-of-type { margin-left: auto; }
+.aw-lights { display: flex; gap: 8px; padding: 3px 0 0 8px; }
+.aw-lights i { width: 12px; height: 12px; border-radius: 50%; }
+.aw-addr, .aw-tab, .aw-fav { position: relative; flex: none; border-radius: 12px; box-shadow: inset 0 0 0 1.5px var(--aw-edge); transition: background-color 300ms var(--ease-ui), box-shadow 300ms var(--ease-ui); }
+.aw-addr { display: flex; align-items: center; height: 36px; margin: 2px 0 10px; padding: 0 10px; font-weight: 500; white-space: nowrap; overflow: hidden; }
+.aw-ess { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; flex: none; margin-bottom: 10px; }
+.aw-fav { display: grid; place-items: center; height: 48px; }
+.aw-fav img { width: 16px; height: 16px; }
+.aw-space { align-self: flex-start; flex: none; padding: 4px 10px 6px; font-size: 12px; font-weight: 600; opacity: 0; transition: opacity 300ms var(--ease-ui); }
+.aw-tab { display: flex; align-items: center; gap: 9px; height: 36px; margin: 2px 0; padding: 0 8px 0 10px; white-space: nowrap; }
+.aw-tab img { width: 16px; height: 16px; flex: none; border-radius: 3px; }
+.aw-tab > span { min-width: 0; padding-right: 24px; overflow: hidden; -webkit-mask-image: linear-gradient(90deg, #000 calc(100% - 24px), transparent); mask-image: linear-gradient(90deg, #000 calc(100% - 24px), transparent); }
+.aw-addr > *, .aw-fav > *, .aw-tab > * { opacity: 0; transition: opacity 300ms var(--ease-ui); }
+.aw-foot { display: flex; align-items: center; justify-content: space-between; flex: none; height: 32px; margin: auto 0 0; padding: 0 6px; opacity: 0.72; }
+.aw-dots { display: flex; gap: 6px; }
+.aw-dots i { width: 6px; height: 6px; border-radius: 50%; box-shadow: inset 0 0 0 1.25px currentColor; transition: background-color 300ms var(--ease-ui); }
+.aw-page { position: relative; overflow: hidden; border-radius: 12px; box-shadow: inset 0 0 0 1.5px var(--aw-edge); transition: background-color 400ms var(--ease), box-shadow 400ms var(--ease); }
+.aw-page img { display: block; width: 100%; height: auto; -webkit-mask-image: linear-gradient(#000 72%, transparent 99%); mask-image: linear-gradient(#000 72%, transparent 99%); opacity: 0; transition: opacity 500ms var(--ease); }
+.aw-tab:nth-of-type(2), .aw-tab:nth-of-type(2) > * { transition-delay: 70ms; }
+.aw-tab:nth-of-type(3), .aw-tab:nth-of-type(3) > * { transition-delay: 140ms; }
+.aw-tab:nth-of-type(4), .aw-tab:nth-of-type(4) > * { transition-delay: 210ms; }
+.aw-tab:nth-of-type(5), .aw-tab:nth-of-type(5) > * { transition-delay: 280ms; }
+
+/* Spaces & Tabs came over: the Space, its tabs, the page of the one that is open, and the Space dots */
+.arc-stage:has([data-key=spaces][data-word=done]) :is(.aw-addr, .aw-tab) > *,
+.arc-stage:has([data-key=spaces][data-word=done]) :is(.aw-space, .aw-page img) { opacity: 1; }
+.arc-stage:has([data-key=spaces][data-word=done]) .aw-tab { box-shadow: none; }
+.arc-stage:has([data-key=spaces][data-word=done]) .aw-tab.on { background: var(--aw-on); box-shadow: inset 0 0 0 1.5px var(--wire); font-weight: 600; }
+.arc-stage:has([data-key=spaces][data-word=done]) .aw-addr { box-shadow: none; background: var(--aw-wash); }
+.arc-stage:has([data-key=spaces][data-word=done]) .aw-dots i { background: currentColor; }
+.arc-stage:has([data-key=spaces][data-word=done]) .aw-dots i + i { opacity: 0.4; }
+/* Favorites came over: the tiles at the top */
+.arc-stage:has([data-key=favorites][data-word=done]) .aw-fav > * { opacity: 1; }
+.arc-stage:has([data-key=favorites][data-word=done]) .aw-fav { box-shadow: none; background: var(--aw-wash); }
+
+/* Get started: the dialog goes and the window is Zan, solid; what did not come over is simply not there */
+.arc-stage.is-home .aw {
+  --aw-ink: rgba(14, 22, 30, 0.9);
+  --aw-wash: rgba(14, 22, 30, 0.07);
+  --aw-on: rgba(249, 252, 255, 0.8);
+  --aw-edge: transparent;
+  background: var(--frame);
+  box-shadow: 0 0 0 0.5px rgba(0, 0, 0, 0.4), 0 2px 6px rgba(8, 2, 24, 0.25), 0 32px 90px rgba(8, 2, 24, 0.55);
+}
+.arc-stage.is-home .aw-lights i { box-shadow: inset 0 0 0 0.5px rgba(0, 0, 0, 0.18); background: #ff5f57; }
+.arc-stage.is-home .aw-lights i + i { background: #febc2e; }
+.arc-stage.is-home .aw-lights i + i + i { background: #28c840; }
+.arc-stage.is-home .aw-tab.on { box-shadow: 0 0.8px 1.5px rgba(0, 0, 0, 0.15); }
+.arc-stage.is-home .aw-page { background: #fff; box-shadow: 0 0 0 0.5px rgba(0, 0, 0, 0.08), 0 1px 3px rgba(0, 0, 0, 0.08); }
+.arc-stage.is-home .aw-dots i { box-shadow: none; background: currentColor; }
+.arc-stage.is-home .aw-dots i + i { opacity: 0.36; }
+.arc-stage.is-home:not(:has([data-key=spaces][data-word=done])) .aw-dots i + i { display: none; }
+@media (prefers-color-scheme: dark) {
+  .arc-stage.is-home .aw { --aw-ink: rgba(225, 229, 234, 0.9); --aw-wash: rgba(225, 229, 234, 0.135); --aw-on: rgba(198, 207, 216, 0.22); }
+  .arc-stage.is-home .aw-tab.on { box-shadow: none; }
+  .arc-stage.is-home .aw-page { background: #1d1c22; }
+}
+
+/* the dialog in the window's middle */
+.arc-stage .arc {
+  position: absolute;
+  left: 50%;
+  top: 50%;
+  width: min(calc(100% - 48px), 800px);
+  max-width: none;
+  height: min(calc(100% - 48px), 460px);
+  margin: 0;
+  translate: -50% -50%;
+  transition: opacity 250ms var(--ease-ui), scale 250ms var(--ease-ui), visibility 0s 0s;
+}
+.arc-stage.is-home .arc { opacity: 0; scale: 0.96; visibility: hidden; transition: opacity 200ms var(--ease-ui), scale 200ms var(--ease-ui), visibility 0s 200ms; }
+.arc-home {
+  position: absolute;
+  left: 24px;
+  right: 24px;
+  bottom: 24px;
+  z-index: 3;
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 10px;
+}
+.arc-came {
+  margin: 0;
+  max-width: 46ch;
+  padding: 10px 14px;
+  border-radius: 12px;
+  background: rgba(28, 28, 30, 0.78);
+  color: #fff;
+  font: 500 13px/1.35 var(--text);
+  -webkit-backdrop-filter: blur(12px);
+  backdrop-filter: blur(12px);
+}
+.arc-came:empty { display: none; }
+.arc-again {
+  flex: none;
+  height: 42px;
+  padding: 0 18px;
+  border: 0;
+  border-radius: 12px;
+  background: #1c1c1e;
+  color: #fff;
+  font: 600 14px/1 var(--font);
+  cursor: pointer;
+  box-shadow: 0 8px 24px rgba(8, 2, 24, 0.35);
+}
+.arc-again:hover { background: #3e3e40; }
+.arc-again:focus-visible { outline: 2px solid #fff; outline-offset: 2px; }
+
+/* A window under 768 wide: the dialog in it at its own height, the steps the whole of it (no picture), as in Zan */
+@container arc (min-width: 560px) and (max-width: 767px) {
+  .arc-stage .arc { height: auto; max-height: calc(100% - 48px); }
+}
+/* (and a window never too short for the dialog's kinds and its button) */
+@container arc (min-width: 560px) {
+  .aw { min-height: 520px; }
+}
+/* A stage too narrow for the window: the dialog alone, at its own size, and the window it filled once it is done */
+@container arc (max-width: 559px) {
+  .aw { display: none; }
+  .arc-stage .arc { position: relative; left: auto; top: auto; width: 100%; max-width: 560px; height: auto; translate: none; }
+  .arc-stage .arc-left { padding: 28px 20px 20px; }
+  .arc-stage .arc-grid, .arc-stage .arc-body { overflow: visible; }
+  .arc-stage .arc h3 { font-size: 24px; }
+  .arc-stage.is-home .aw { display: grid; grid-template-columns: 112px minmax(0, 1fr); aspect-ratio: 4 / 5; font-size: 12px; }
+  .arc-stage.is-home .aw-tab > span, .arc-stage.is-home .aw-space, .arc-stage.is-home .aw-addr > * { font-size: 12px; }
+  .arc-stage.is-home .aw-top .ic { display: none; }
+  .arc-stage.is-home .arc { display: none; }
+  .arc-home { position: relative; left: auto; right: auto; bottom: auto; flex-direction: column; align-items: stretch; margin-top: 16px; }
+  .arc-again { width: 100%; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .aw, .aw *, .arc-stage .arc { transition: none !important; }
+}
 @media (max-width: 760px) {
   .try { padding-block: 48px 56px; gap: 20px; }
   .say { font-size: clamp(40px, 12vw, 56px); }
@@ -1352,8 +1844,27 @@
   .try-copy { margin-top: 12px; }
   .try-how { margin-top: 8px; }
 }
+/* A narrow dialog: one kind a row, its count at the row's end, so no name is cut and the button stays in sight */
+/* The kinds, by the room the step has (never cut short): two columns where each has room for a name and its count
+   on two lines; one column below that, the count at the row's end while a row holds both, else under the name. */
+.arc-page { container: arcp / inline-size; }
+.arc-pill { height: auto; min-height: 50px; padding: 7px 12px; gap: 8px; }
+.arc-status .arc-pill { height: auto; min-height: 50px; }
+.arc-two > * { overflow: visible; white-space: normal; text-overflow: clip; overflow-wrap: anywhere; }
+@container arcp (max-width: 383px) {
+  .arc-grid, .arc-body { grid-template-columns: minmax(0, 1fr); gap: 6px; padding: 16px 0 14px; }
+}
+@container arcp (min-width: 290px) and (max-width: 383px) {
+  .arc-pill, .arc-status .arc-pill { min-height: 44px; }
+  .arc-two { flex-direction: row; align-items: baseline; justify-content: space-between; gap: 4px 10px; flex-wrap: wrap; }
+  .arc-two small { margin-left: auto; }
+}
+/* nothing that did not come over is drawn: not even the open tab's place */
+.arc-stage.is-home:not(:has([data-key=spaces][data-word=done])) .aw-tab.on { box-shadow: none; background: none; }
+.arc-home[hidden] { display: none; }
+
 @container win (max-height: 599px) {
-  .bp { top: 16px; }
+  .bp, .st { top: 16px; }
 }
 /* the Boost card never hangs out of its window: where it is short, the color pad gives up height first */
 @media (min-width: 761px) {
@@ -1395,3 +1906,6 @@
 }
 /* the download page behind the Library ends softly, not on a cut */
 .try .zl-page img { -webkit-mask-image: linear-gradient(#000 70%, transparent 98%); mask-image: linear-gradient(#000 70%, transparent 98%); }
+
+/* the empty Zan window behind the Arc dialog: its tools in the same line as its edges */
+.arc-stage:not(.is-home) :is(.aw-top, .aw-foot) { color: var(--wire); opacity: 1; }
