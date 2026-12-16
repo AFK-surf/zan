@@ -1,7 +1,6 @@
 #ifndef CHROME_BROWSER_UI_ZAN_ZAN_SHELL_VIEW_H_
 #define CHROME_BROWSER_UI_ZAN_ZAN_SHELL_VIEW_H_
 
-#include <array>
 #include <cstdint>
 #include <memory>
 #include <optional>
@@ -144,8 +143,11 @@ class ZanShellView : public views::View,
 
   void SyncInsets();
 #if BUILDFLAG(IS_MAC)
-  void SetMacWindowButtonsHidden(bool hide);
-  std::array<bool, 3> hidden_window_buttons_{};
+  struct MacWindowButtons;
+  struct RestoreMacWindowButtons {
+    void operator()(MacWindowButtons* buttons) const;
+  };
+  std::unique_ptr<MacWindowButtons, RestoreMacWindowButtons> mac_window_buttons_;
 #endif
   void ScheduleThemeBoundsNotification();
   bool theme_notification_pending_ = false;
