@@ -40,6 +40,10 @@ extern void mb_embed_inject_key(int32_t sid,
                                 int32_t code,
                                 int32_t mods,
                                 int32_t is_up);
+extern int32_t mb_embed_inject_vk(int32_t wid,
+                                  uint32_t vk,
+                                  uint32_t lparam,
+                                  int32_t is_up);
 extern void mb_embed_inject_text(int32_t sid,
                                  int32_t kind,
                                  const uint16_t* utf16,
@@ -53,6 +57,7 @@ extern int32_t mb_embed_get_ime_state(int32_t sid,
                                       double* y,
                                       double* w,
                                       double* h);
+extern int32_t mb_embed_get_ime_action(int32_t wid);
 extern void mb_embed_inject_pointer(int32_t wid, int32_t kind, double x,
                                     double y, int32_t button);
 extern void mb_embed_inject_wheel(int32_t wid, double x, double y, double dx,
@@ -384,6 +389,15 @@ ZAN_INVAR_EXPORT void zan_invar_inject_key(int32_t sid,
     mb_embed_inject_key(sid, code, mods, is_up);
 }
 
+ZAN_INVAR_EXPORT int32_t zan_invar_inject_vk(int32_t sid,
+                                             uint32_t vk,
+                                             uint32_t lparam,
+                                             int32_t is_up) {
+  if (sid > 0 && sid < ZAN_MAX_SURFACES && g_hosts[sid].active)
+    return mb_embed_inject_vk(sid, vk, lparam, is_up);
+  return 0;
+}
+
 ZAN_INVAR_EXPORT void zan_invar_inject_text(int32_t sid,
                                             int32_t kind,
                                             const uint16_t* utf16,
@@ -409,6 +423,12 @@ ZAN_INVAR_EXPORT int32_t zan_invar_get_ime_state(int32_t sid,
                                                  double* h) {
   if (sid > 0 && sid < ZAN_MAX_SURFACES && g_hosts[sid].active)
     return mb_embed_get_ime_state(sid, active, x, y, w, h);
+  return 0;
+}
+
+ZAN_INVAR_EXPORT int32_t zan_invar_get_ime_action(int32_t sid) {
+  if (sid > 0 && sid < ZAN_MAX_SURFACES && g_hosts[sid].active)
+    return mb_embed_get_ime_action(sid);
   return 0;
 }
 

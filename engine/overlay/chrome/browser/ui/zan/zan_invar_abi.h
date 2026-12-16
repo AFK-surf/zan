@@ -118,6 +118,10 @@ typedef void (*zan_invar_inject_key_fn)(int32_t sid,
                                         int32_t code,
                                         int32_t mods,
                                         int32_t is_up);
+typedef int32_t (*zan_invar_inject_vk_fn)(int32_t sid,
+                                          uint32_t vk,
+                                          uint32_t lparam,
+                                          int32_t is_up);
 typedef void (*zan_invar_inject_text_fn)(int32_t sid,
                                          int32_t kind,
                                          const uint16_t* utf16,
@@ -131,6 +135,7 @@ typedef int32_t (*zan_invar_get_ime_state_fn)(int32_t sid,
                                               double* y,
                                               double* w,
                                               double* h);
+typedef int32_t (*zan_invar_get_ime_action_fn)(int32_t sid);
 typedef void (*zan_invar_inject_pointer_fn)(int32_t surface_id,
                                             int32_t kind,
                                             double x,

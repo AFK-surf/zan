@@ -433,20 +433,26 @@ void ZanInvarTextureViewWin::CancelMarkedText() {
 void ZanInvarTextureViewWin::SyncImeState() {
   if (!ime_.focused)
     return;
+  auto* loader = ZanInvarLoader::Get();
   int32_t active = 0;
   double x = 0, y = 0, w = 0, h = 0;
-  if (!ZanInvarLoader::Get()->get_ime_state()(surface_id_, &active, &x, &y, &w,
-                                              &h))
+  if (!loader->get_ime_state()(surface_id_, &active, &x, &y, &w, &h))
     active = 0;
+  const int32_t ime_action =
+      active && loader->get_ime_action()
+          ? loader->get_ime_action()(surface_id_)
+          : kInvarImeActionNone;
   gfx::Point origin;
   if (active)
     views::View::ConvertPointToScreen(this, &origin);
   const auto changes = ime_.Update(
-      active != 0, TextureScreenCaret(origin.x(), origin.y(), x, y, w, h));
+      active != 0, TextureScreenCaret(origin.x(), origin.y(), x, y, w, h),
+      ime_action);
   if (changes.canceled_composition) {
+    const auto want_kind = ime_.InputKind();
     auto weak = weak_factory_.GetWeakPtr();
     CancelMarkedText();
-    if (!weak || !ime_.focused || ime_.active)
+    if (!weak || !ime_.focused || ime_.InputKind() != want_kind)
       return;
   }
   if (!changes.type && !changes.bounds)
@@ -465,11 +471,41 @@ void ZanInvarTextureViewWin::SyncImeState() {
 }
 
 ui::TextInputType ZanInvarTextureViewWin::GetTextInputType() const {
-  // INFRA-WORKAROUND(invar): mb_embed_get_ime_state in invar@0c10e05c does not
-  // expose ime_action (numeric/password), so active fields report
-  // TEXT_INPUT_TYPE_TEXT; exit once invar exposes ime_action and Zan pins it.
-  return ime_.ReportsTextInput() ? ui::TEXT_INPUT_TYPE_TEXT
-                                 : ui::TEXT_INPUT_TYPE_NONE;
+  switch (ime_.InputKind()) {
+    case TextureTextInputKind::kNone:
+      return ui::TEXT_INPUT_TYPE_NONE;
+    case TextureTextInputKind::kSearch:
+      return ui::TEXT_INPUT_TYPE_SEARCH;
+    case TextureTextInputKind::kUrl:
+      return ui::TEXT_INPUT_TYPE_URL;
+    case TextureTextInputKind::kNumber:
+    case TextureTextInputKind::kDecimal:
+      return ui::TEXT_INPUT_TYPE_NUMBER;
+    case TextureTextInputKind::kPassword:
+      return ui::TEXT_INPUT_TYPE_PASSWORD;
+    case TextureTextInputKind::kEmail:
+      return ui::TEXT_INPUT_TYPE_EMAIL;
+    case TextureTextInputKind::kText:
+    default:
+      return ui::TEXT_INPUT_TYPE_TEXT;
+  }
+}
+
+ui::TextInputMode ZanInvarTextureViewWin::GetTextInputMode() const {
+  switch (ime_.InputKind()) {
+    case TextureTextInputKind::kSearch:
+      return ui::TEXT_INPUT_MODE_SEARCH;
+    case TextureTextInputKind::kUrl:
+      return ui::TEXT_INPUT_MODE_URL;
+    case TextureTextInputKind::kNumber:
+      return ui::TEXT_INPUT_MODE_NUMERIC;
+    case TextureTextInputKind::kDecimal:
+      return ui::TEXT_INPUT_MODE_DECIMAL;
+    case TextureTextInputKind::kEmail:
+      return ui::TEXT_INPUT_MODE_EMAIL;
+    default:
+      return ui::TEXT_INPUT_MODE_DEFAULT;
+  }
 }
 
 gfx::Rect ZanInvarTextureViewWin::GetCaretBounds() const {
@@ -545,7 +581,7 @@ void ZanInvarTextureViewWin::SendText(int kind,
 }
 
 void ZanInvarTextureViewWin::SetCompositionText(const ui::CompositionText& c) {
-  if (!ime_.active || c.text.size() > INT32_MAX)
+  if (!ime_.AllowsImeComposition() || c.text.size() > INT32_MAX)
     return;
   const auto sel = ime_.Mark(c.text, c.selection.start(), c.selection.end());
   composition_selection_ = gfx::Range(sel.start, sel.start + sel.length);
@@ -622,11 +658,47 @@ void ZanInvarTextureViewWin::OnKeyEvent(ui::KeyEvent* event) {
   if (!ime_.focused || event->is_char() || event->IsUnicodeKeyCode())
     return;
   const auto vk = static_cast<unsigned>(event->key_code());
-  if (vk >= ime_.held.size())
+  if (vk == 0u || vk > 0xFEu)
     return;
   const bool up = event->type() == ui::EventType::kKeyReleased;
   const auto key = KeyForEvent(*event);
   using R = TextureKeyRoute;
+  if (auto inject_vk = ZanInvarLoader::Get()->inject_vk()) {
+    bool has_native_key = false;
+    uint32_t native_lparam = 0u;
+    if (event->HasNativeEvent()) {
+      const auto& msg = event->native_event();
+      if (msg.message == WM_KEYDOWN || msg.message == WM_KEYUP ||
+          msg.message == WM_SYSKEYDOWN || msg.message == WM_SYSKEYUP) {
+        has_native_key = true;
+        native_lparam = static_cast<uint32_t>(msg.lParam);
+      }
+    }
+    const uint32_t scan_code =
+        has_native_key ? 0u : ::MapVirtualKeyW(vk, MAPVK_VK_TO_VSC_EX);
+    const uint32_t lparam = TextureEmbedVkLparam(
+        has_native_key, native_lparam, scan_code, event->IsAltDown(),
+        event->IsControlDown(), event->IsAltGrDown(), event->is_repeat(), up);
+    auto weak = weak_factory_.GetWeakPtr();
+    const int32_t sid = surface_id_;
+    struct VkOps {
+      zan_invar_inject_vk_fn fn;
+      int32_t sid;
+      base::WeakPtr<ZanInvarTextureViewWin> weak;
+      int32_t InjectVk(uint32_t key_vk, uint32_t lp, int32_t is_up_flag) {
+        return fn(sid, key_vk, lp, is_up_flag);
+      }
+      bool IsAlive() const { return static_cast<bool>(weak); }
+    } ops{inject_vk, sid, weak};
+    const auto res = DispatchTextureVkKey(ime_, vk, lparam, up, key.route, ops);
+    if (res.set_handled)
+      event->SetHandled();
+    if (!res.alive || !res.forwarded)
+      return;
+    RenewInputVsyncBurst();
+    SyncImeState();
+    return;
+  }
   int code = key.code;
   if (up && key.route != R::kModifier) {
     // Release the original code even if Ctrl or the editor lost focus first.

@@ -155,6 +155,17 @@ void mb_embed_inject_key(int32_t sid,
   (void)is_up;
   ++input_calls;
 }
+int32_t mb_embed_inject_vk(int32_t wid,
+                           uint32_t vk,
+                           uint32_t lparam,
+                           int32_t is_up) {
+  (void)wid;
+  (void)vk;
+  (void)lparam;
+  (void)is_up;
+  ++input_calls;
+  return 1;
+}
 void mb_embed_inject_text(int32_t sid,
                           int32_t kind,
                           const uint16_t* utf16,
@@ -188,6 +199,11 @@ int32_t mb_embed_get_ime_state(int32_t sid,
   (void)h;
   ++input_calls;
   return 1;
+}
+int32_t mb_embed_get_ime_action(int32_t wid) {
+  (void)wid;
+  ++input_calls;
+  return 4;
 }
 void mb_embed_inject_pointer(int32_t wid, int32_t kind, double x, double y, int32_t button) {
   (void)wid; (void)kind; (void)x; (void)y; (void)button;
@@ -364,10 +380,19 @@ int main(void) {
         "texture text capability advertised");
   zan_invar_inject_focus(0, 1);
   zan_invar_inject_key(ZAN_MAX_SURFACES, 1, 0, 0);
+  Check(zan_invar_inject_vk(ZAN_MAX_SURFACES, 0x20u, 0, 0) == 0 &&
+            zan_invar_inject_vk(5, 0x20u, 0, 0) == 0,
+        "invalid/inactive inject_vk dropped");
   zan_invar_inject_text(1, 1, NULL, 1, 0, 0);
   Check(!zan_invar_get_ime_state(-1, NULL, NULL, NULL, NULL, NULL) &&
-            !input_calls,
+            zan_invar_get_ime_action(-1) == 0 &&
+            zan_invar_get_ime_action(5) == 0 && !input_calls,
         "invalid texture input dropped");
+  zan_invar_attach("sidebar", 7, 0, &vt, &local);
+  Check(zan_invar_inject_vk(5, 0x20u, 0x00390001u, 0) == 1 &&
+            zan_invar_get_ime_action(5) == 4 && input_calls == 2,
+        "active surface forwards inject_vk and get_ime_action");
+  zan_invar_detach(5);
   Check((zan_invar_capabilities() & ZAN_INVAR_CAP_FRAME_DEMAND) != 0, "frame demand capability advertised");
   g_frame_demand = 1;
   Check(zan_invar_needs_frame() == 1, "pending frame forwarded");

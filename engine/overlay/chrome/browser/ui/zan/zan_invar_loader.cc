@@ -179,11 +179,14 @@ bool ZanInvarLoader::EnsureLoaded() {
     ResolveOptionalSymbol(lib_handle_, "zan_invar_inject_wheel",
                           &inject_wheel_);
     ResolveOptionalSymbol(lib_handle_, "zan_invar_inject_key", &inject_key_);
+    ResolveOptionalSymbol(lib_handle_, "zan_invar_inject_vk", &inject_vk_);
     ResolveOptionalSymbol(lib_handle_, "zan_invar_inject_text", &inject_text_);
     ResolveOptionalSymbol(lib_handle_, "zan_invar_inject_focus",
                           &inject_focus_);
     ResolveOptionalSymbol(lib_handle_, "zan_invar_get_ime_state",
                           &get_ime_state_);
+    ResolveOptionalSymbol(lib_handle_, "zan_invar_get_ime_action",
+                          &get_ime_action_);
     ResolveOptionalSymbol(lib_handle_, "zan_invar_get_cursor", &get_cursor_);
   }
   ResolveOptionalSymbol(lib_handle_, "zan_invar_capabilities",

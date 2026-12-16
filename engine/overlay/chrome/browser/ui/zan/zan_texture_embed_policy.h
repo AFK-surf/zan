@@ -158,19 +158,183 @@ inline TextureCaret TextureScreenCaret(int left,
           std::max(1, dip(h))};
 }
 
+// Mirrors Invar `hostapi::ime_action_*` (`0..7`).
+inline constexpr int32_t kInvarImeActionNone = 0;
+inline constexpr int32_t kInvarImeActionSearch = 1;
+inline constexpr int32_t kInvarImeActionGo = 2;
+inline constexpr int32_t kInvarImeActionNumber = 3;
+inline constexpr int32_t kInvarImeActionSecret = 4;
+inline constexpr int32_t kInvarImeActionEmail = 5;
+inline constexpr int32_t kInvarImeActionPlain = 6;
+inline constexpr int32_t kInvarImeActionDecimal = 7;
+
+enum class TextureTextInputKind {
+  kNone,
+  kText,
+  kSearch,
+  kUrl,
+  kNumber,
+  kPassword,
+  kEmail,
+  kDecimal,
+};
+
+inline TextureTextInputKind MapInvarImeActionToInputKind(
+    bool reports_text_input,
+    int32_t ime_action) {
+  if (!reports_text_input)
+    return TextureTextInputKind::kNone;
+  switch (ime_action) {
+    case kInvarImeActionSearch:
+      return TextureTextInputKind::kSearch;
+    case kInvarImeActionGo:
+      return TextureTextInputKind::kUrl;
+    case kInvarImeActionNumber:
+      return TextureTextInputKind::kNumber;
+    case kInvarImeActionSecret:
+      return TextureTextInputKind::kPassword;
+    case kInvarImeActionEmail:
+      return TextureTextInputKind::kEmail;
+    case kInvarImeActionDecimal:
+      return TextureTextInputKind::kDecimal;
+    case kInvarImeActionNone:
+    case kInvarImeActionPlain:
+    default:
+      return TextureTextInputKind::kText;
+  }
+}
+
+inline bool ImeActionAllowsComposition(int32_t ime_action) {
+  return ime_action != kInvarImeActionNumber &&
+         ime_action != kInvarImeActionSecret &&
+         ime_action != kInvarImeActionDecimal;
+}
+
+inline uint32_t TextureEmbedVkLparam(bool has_native_key_lparam,
+                                     uint32_t native_lparam,
+                                     uint32_t scan_code,
+                                     bool alt_down,
+                                     bool ctrl_down,
+                                     bool altgr_down,
+                                     bool is_repeat,
+                                     bool is_up) {
+  if (has_native_key_lparam)
+    return native_lparam;
+  uint32_t lp = 1u | ((scan_code & 0xFFu) << 16);
+  if ((scan_code & 0xE000u) == 0xE000u)
+    lp |= (1u << 24);
+  if (alt_down && !ctrl_down && !altgr_down)
+    lp |= (1u << 29);
+  if (is_repeat || is_up)
+    lp |= (1u << 30);
+  if (is_up)
+    lp |= (1u << 31);
+  return lp;
+}
+
+// Matches Invar `packages/host/native/non_mod_keys.h` `mb_win_phys_key`.
+inline uint32_t TextureEmbedPhysKey(uint32_t vk, uint32_t lparam) {
+  const uint32_t sc = (lparam >> 16) & 0x1ffu;
+  return sc ? sc : (0x10000u | vk);
+}
+
+// Matches Invar `packages/host/native/non_mod_keys.h` `mb_win_scancode_is_modifier`.
+inline bool TextureEmbedScancodeIsModifier(uint32_t lparam) {
+  switch ((lparam >> 16) & 0x1ffu) {
+    case 0x02au:  // Left Shift
+    case 0x036u:  // Right Shift
+    case 0x136u:  // Right Shift (extended bit set on some drivers)
+    case 0x01du:  // Left Control
+    case 0x11du:  // Right Control
+    case 0x038u:  // Left Alt
+    case 0x138u:  // Right Alt (AltGr)
+    case 0x15bu:  // Left Windows
+    case 0x15cu:  // Right Windows
+    case 0x03au:  // Caps Lock
+    case 0x145u:  // Num Lock
+    case 0x046u:  // Scroll Lock
+      return true;
+    default:
+      return false;
+  }
+}
+
+struct HeldPhysKey {
+  uint32_t phys = 0;
+  bool handle_up = false;
+};
+
+struct HeldPhysKeySet {
+  static constexpr size_t kCap = 64;
+  std::array<HeldPhysKey, kCap> entries{};
+  size_t count = 0;
+
+  void Clear() { count = 0; }
+
+  void Record(uint32_t phys, bool handle_up) {
+    if (phys == 0u)
+      return;
+    for (size_t i = 0; i < count; ++i) {
+      if (entries[i].phys == phys) {
+        entries[i].handle_up = entries[i].handle_up || handle_up;
+        return;
+      }
+    }
+    if (count < kCap) {
+      entries[count++] = {phys, handle_up};
+    } else {
+      for (size_t i = 1; i < kCap; ++i)
+        entries[i - 1] = entries[i];
+      entries[kCap - 1] = {phys, handle_up};
+    }
+  }
+
+  bool Take(uint32_t phys, bool* out_handle_up) {
+    for (size_t i = 0; i < count; ++i) {
+      if (entries[i].phys == phys) {
+        if (out_handle_up)
+          *out_handle_up = entries[i].handle_up;
+        for (size_t j = i + 1; j < count; ++j)
+          entries[j - 1] = entries[j];
+        --count;
+        return true;
+      }
+    }
+    return false;
+  }
+
+  bool Contains(uint32_t phys) const {
+    for (size_t i = 0; i < count; ++i) {
+      if (entries[i].phys == phys)
+        return true;
+    }
+    return false;
+  }
+};
+
 struct TextureImeState {
   bool focused = false;
   bool active = false;
+  int32_t ime_action = kInvarImeActionNone;
   TextureCaret caret;
   std::u16string marked;
   char16_t high = 0;
   std::array<int, 256> held{};
+  HeldPhysKeySet held_phys;
 
   bool Begin(bool accepts_keyboard, bool view_focused) {
     return accepts_keyboard && view_focused && SetFocused(true);
   }
 
   bool ReportsTextInput() const { return focused && active; }
+
+  TextureTextInputKind InputKind() const {
+    return MapInvarImeActionToInputKind(ReportsTextInput(), ime_action);
+  }
+
+  bool AllowsImeComposition() const {
+    return ReportsTextInput() && ImeActionAllowsComposition(ime_action);
+  }
 
   bool SetFocused(bool value) {
     if (focused == value)
@@ -201,15 +365,32 @@ struct TextureImeState {
     bool bounds;
     bool canceled_composition;
   };
-  Changes Update(bool editable, TextureCaret next) {
+  Changes Update(bool editable,
+                 TextureCaret next,
+                 int32_t next_ime_action = kInvarImeActionNone) {
     if (!focused)
       return {false, false, false};
-    Changes changes{editable != active, editable && (!active || next != caret),
-                    !editable && !marked.empty()};
+    const int32_t clamped_action =
+        editable ? next_ime_action : kInvarImeActionNone;
+    const TextureTextInputKind prev_kind = InputKind();
+    const TextureTextInputKind next_kind =
+        MapInvarImeActionToInputKind(editable, clamped_action);
+    const bool next_composing_allowed =
+        editable && ImeActionAllowsComposition(clamped_action);
+    Changes changes{
+        editable != active || next_kind != prev_kind,
+        editable && (!active || next != caret),
+        (!editable || !next_composing_allowed) && !marked.empty()};
     active = editable;
+    ime_action = clamped_action;
     caret = editable ? next : TextureCaret{};
-    if (!active) {
+    // Preserve an in-flight UTF-16 high surrogate across routine SyncImeState
+    // refreshes while staying in the same editable field; clear on field switch
+    // or deactivation.
+    if (!active || changes.type) {
       high = 0;
+    }
+    if (!active || !next_composing_allowed) {
       marked.clear();
     }
     return changes;
@@ -235,6 +416,8 @@ struct TextureImeState {
     int length;
   };
   Selection Mark(const std::u16string& text, size_t start, size_t end) {
+    if (!AllowsImeComposition())
+      return {0, 0};
     high = 0;
     marked = text;
     size_t a = std::min({start, end, text.size()});
@@ -247,6 +430,67 @@ struct TextureImeState {
     return std::exchange(marked, {});
   }
 };
+
+struct TextureVkDispatchResult {
+  bool forwarded = false;
+  bool set_handled = false;
+  bool alive = true;
+};
+
+// Routes one Win32 key event through Invar's `mb_embed_inject_vk`:
+// - Ordinary characters, AltGr keys, and keys during active IME composition
+//   (`kCharacter` except `VK_PROCESSKEY`) never enter `inject_vk`, preventing
+//   AltGr+A/C/X/V or composing Enter/Backspace from firing edit commands.
+// - Every forwarded non-modifier key (including non-modifier `VK_PROCESSKEY`)
+//   is tracked by its 9-bit hardware scancode+extended identity and released
+//   on its matching key-up before shortcut/modifier routing can swallow it.
+// - Zero `ime` members are accessed after `ops.InjectVk` returns so synchronous
+//   view destruction inside the guest callback cannot UAF.
+template <typename Ops>
+inline TextureVkDispatchResult DispatchTextureVkKey(TextureImeState& ime,
+                                                    uint32_t vk,
+                                                    uint32_t lparam,
+                                                    bool is_up,
+                                                    TextureKeyRoute route,
+                                                    Ops& ops) {
+  TextureVkDispatchResult out;
+  if (!ime.focused || vk == 0u || vk > 0xFEu)
+    return out;
+  constexpr uint32_t kVkProcessKey = 0xE5u;
+  const bool is_process_key = (vk == kVkProcessKey);
+  const bool was_composing = !ime.marked.empty();
+  const uint32_t phys = TextureEmbedPhysKey(vk, lparam);
+
+  bool handle_up = false;
+  if (is_up) {
+    const bool was_held = ime.held_phys.Take(phys, &handle_up);
+    if (!was_held && route != TextureKeyRoute::kModifier)
+      return out;
+  } else if (is_process_key) {
+    if (!TextureEmbedScancodeIsModifier(lparam))
+      ime.held_phys.Record(phys, /*handle_up=*/false);
+  } else if (route == TextureKeyRoute::kCharacter) {
+    out.set_handled = was_composing;
+    return out;
+  } else if (route == TextureKeyRoute::kBrowser ||
+             route == TextureKeyRoute::kIgnore) {
+    return out;
+  } else if (route != TextureKeyRoute::kModifier) {
+    ime.held_phys.Record(phys, /*handle_up=*/true);
+  }
+
+  const int32_t consumed = ops.InjectVk(vk, lparam, is_up ? 1 : 0);
+  out.forwarded = true;
+  if (is_process_key) {
+    out.set_handled = !is_up && was_composing;
+  } else if (is_up) {
+    out.set_handled = (consumed != 0) || handle_up;
+  } else {
+    out.set_handled = (consumed != 0);
+  }
+  out.alive = ops.IsAlive();
+  return out;
+}
 
 inline std::u16string NormalizeTexturePaste(std::u16string text) {
   size_t out = 0;
