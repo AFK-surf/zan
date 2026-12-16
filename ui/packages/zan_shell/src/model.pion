@@ -234,6 +234,8 @@ pub fn DownloadsState::empty() -> DownloadsState {
 
 #derive(Eq)
 pub struct SidebarSnapshot {
+  pub sidebar_transient_dismiss_capable : Bool
+  pub sidebar_dismiss_seq : Int
   pub popup_capable : Bool
   ///| The host runs a whole batch of tab actions in one call (`batchTabs`, hostCaps.tabBatchV1): one snapshot for it.
   pub tab_batch_capable : Bool
@@ -316,6 +318,7 @@ pub struct SidebarSnapshot {
 
 pub fn SidebarSnapshot::empty() -> SidebarSnapshot {
   SidebarSnapshot::{
+    sidebar_transient_dismiss_capable:false, sidebar_dismiss_seq:0,
     popup_capable:false, tab_batch_capable:false, tab_batch_v2:false, webview_split_drag_capable:false, update_space_capable:false, popup_surface:None, popup_closed:None,
     can_open_window: false, can_open_incognito: false,
     window_id: "",
@@ -1069,6 +1072,8 @@ pub enum SnapshotPacket {
 pub fn parse_snapshot_packet(raw : String) -> SnapshotPacket {
   let j = SnapJson::new(raw)
   if !sj_begin_object(j) { return SnapshotPacket::Invalid }
+  let mut sidebar_transient_dismiss_capable = false
+  let mut sidebar_dismiss_seq = 0
   let mut popup_capable = false
   let mut tab_batch_capable = false
   let mut tab_batch_v2 = false
@@ -1192,7 +1197,18 @@ pub fn parse_snapshot_packet(raw : String) -> SnapshotPacket {
       overlay = ov
       popup_surface = menu
     }
-    else if sj_key_eq(j, "hostCaps") { let (p, b, b2, wsd, us, si2, pw) = sj_host_caps(j); popup_capable = p; tab_batch_capable = b; tab_batch_v2 = b2; webview_split_drag_capable = wsd; update_space_capable = us; site_info_v2 = si2; private_window_v1 = pw }
+    else if sj_key_eq(j, "sidebarDismissSeq") { sidebar_dismiss_seq = sj_read_int(j, 0) }
+    else if sj_key_eq(j, "hostCaps") {
+      let (p, b, b2, wsd, us, si2, pw, dismiss) = sj_host_caps(j)
+      sidebar_transient_dismiss_capable = dismiss
+      popup_capable = p
+      tab_batch_capable = b
+      tab_batch_v2 = b2
+      webview_split_drag_capable = wsd
+      update_space_capable = us
+      site_info_v2 = si2
+      private_window_v1 = pw
+    }
     else if sj_key_eq(j, "popupClosed") { popup_closed = sj_popup_close(j) }
     else if sj_key_eq(j, "omnibox") {
       omnibox_seq = 0
@@ -1245,6 +1261,7 @@ pub fn parse_snapshot_packet(raw : String) -> SnapshotPacket {
     }
   }
   SnapshotPacket::FullSnapshot(SidebarSnapshot::{
+    sidebar_transient_dismiss_capable, sidebar_dismiss_seq,
     popup_capable, tab_batch_capable, tab_batch_v2, webview_split_drag_capable, update_space_capable, popup_surface, popup_closed,
     can_open_window: private_window_v1 && can_open_window, can_open_incognito: private_window_v1 && can_open_incognito,
     window_id, active_profile_id, active_space_id, is_off_the_record, favicon_scope,
@@ -1788,6 +1805,7 @@ pub struct SidebarStore {
   pub last_live_ids : signals::Ref[Array[Int]]
   pub last_visible_ids : signals::Ref[Array[Int]]
   pub visible_tab_set : signals::Ref[Map[Int, Bool]]
+  last_sidebar_dismiss_seq : signals::Ref[Int]
   pub has_applied_snapshot : signals::Ref[Bool]
   pub last_effective_space_id : signals::Ref[String]
   pub tab_signals : Map[Int, signals::Signal[TabItem]]
@@ -2140,6 +2158,7 @@ pub fn SidebarStore::new(
     last_live_ids: signals::ref_new([]),
     last_visible_ids: signals::ref_new([]),
     visible_tab_set: signals::ref_new(Map::new()),
+    last_sidebar_dismiss_seq: signals::ref_new(0),
     has_applied_snapshot: signals::ref_new(false),
     last_effective_space_id: signals::ref_new(""),
     tab_signals: Map::new(),
@@ -2211,6 +2230,17 @@ pub fn SidebarStore::close_context_menu(self : SidebarStore, at_once~ : Bool = f
   self.context_menu_target_id.set("")
   self.context_menu_folders_open.set(false)
   self.context_menu_spaces_open.set(false)
+}
+
+// Only menus whose scrim lives in this sidebar. Native popups own their close.
+fn SidebarStore::dismiss_transient_popovers(self : SidebarStore) -> Unit {
+  if self.context_menu_kind.untracked() != "" && !self.popup.presented.untracked() && self.popup.opening.v is None {
+    self.close_context_menu()
+  }
+  if self.extensions_menu_open.untracked() {
+    site_confirm_drop(self)
+    view::transition(fn() { self.extensions_menu_open.set(false) })
+  }
 }
 
 pub fn SidebarStore::tab_by_id(self : SidebarStore, tab_id : Int) -> Option[TabItem] {
@@ -2883,7 +2913,7 @@ fn SidebarStore::apply_snapshot_inner(self : SidebarStore, snap : SidebarSnapsho
   if snap.popup_surface is None && self.superseded_overlay_close(snap.overlay) { return }
   let same_origin = fn(req : PopupAttempt) { req.window == snap.window_id && req.profile == snap.active_profile_id }
   if self.popup.opening.v is Some(old) && !same_origin(old) {
-    self.popup.opening.v = None
+    self.popup.set_opening(None)
     self.popup.presented.set(false)
   }
   if self.popup.closing.v is Some(old) && !same_origin(old) { self.popup.closing.v = None }
@@ -2900,6 +2930,10 @@ fn SidebarStore::apply_snapshot_inner(self : SidebarStore, snap : SidebarSnapsho
   if snap.popup_closed is Some(receipt) { self.receive_popup_close(receipt, snap) }
   let prev = self.snapshot.untracked()
   let had_snapshot = self.has_applied_snapshot.v
+  if snap.sidebar_dismiss_seq > self.last_sidebar_dismiss_seq.v {
+    self.last_sidebar_dismiss_seq.v = snap.sidebar_dismiss_seq
+    if had_snapshot { self.dismiss_transient_popovers() }
+  }
   let prev_eff_space = self.last_effective_space_id.v
 
   // Resolve effective active Space for the current Profile (matching Sidebar.tsx scoping).

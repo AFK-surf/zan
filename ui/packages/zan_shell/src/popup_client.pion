@@ -26,6 +26,7 @@ struct PopupAttempt {
 pub struct PopupClient {
   epoch : signals::Ref[Int]
   opening : signals::Ref[Option[PopupAttempt]]
+  pending : signals::Signal[Bool]
   closing : signals::Ref[Option[PopupAttempt]]
   deleted_opener : signals::Ref[Option[PopupAttempt]]
   focused : signals::Ref[Option[(PopupAttempt, view::NodeId)]]
@@ -35,14 +36,21 @@ pub struct PopupClient {
 }
 
 fn PopupClient::new() -> PopupClient {
-  PopupClient::{epoch:signals::ref_new(0), opening:signals::ref_new(None),
+  PopupClient::{epoch:signals::ref_new(0), opening:signals::ref_new(None), pending:signals::signal(false),
     closing:signals::ref_new(None), deleted_opener:signals::ref_new(None), focused:signals::ref_new(None),
     presented:signals::signal(false), surface:signals::signal(None), sent_bounds:signals::ref_new(None)}
 }
 
-///| What the host says it can do: (popupV1, tabBatchV1, tabBatchV2, webviewSplitDragV1, updateSpaceV1, siteInfoV2, privateWindowV1).
-fn sj_host_caps(j : SnapJson) -> (Bool, Bool, Bool, Bool, Bool, Bool, Bool) {
-  if !sj_begin_object(j) { return (false, false, false, false, false, false, false) }
+// Keep the native request observable until it closes or falls back to the sidebar.
+fn PopupClient::set_opening(self : PopupClient, req : Option[PopupAttempt]) -> Unit {
+  self.opening.v = req
+  self.pending.set(req is Some(_))
+}
+
+///| What the host says it can do: (popupV1, tabBatchV1, tabBatchV2, webviewSplitDragV1, updateSpaceV1, siteInfoV2, privateWindowV1, sidebarTransientDismissV1).
+fn sj_host_caps(j : SnapJson) -> (Bool, Bool, Bool, Bool, Bool, Bool, Bool, Bool) {
+  if !sj_begin_object(j) { return (false, false, false, false, false, false, false, false) }
+  let mut dismiss = false
   let mut private_window = false
   let mut popup = false
   let mut batch = false
@@ -57,10 +65,11 @@ fn sj_host_caps(j : SnapJson) -> (Bool, Bool, Bool, Bool, Bool, Bool, Bool) {
     else if sj_key_eq(j, "webviewSplitDragV1") { webview_split_drag = sj_read_bool(j, false) }
     else if sj_key_eq(j, "updateSpaceV1") { update_space = sj_read_bool(j, false) }
     else if sj_key_eq(j, "siteInfoV2") { site_info_v2 = sj_read_bool(j, false) }
+    else if sj_key_eq(j, "sidebarTransientDismissV1") { dismiss = sj_read_bool(j, false) }
     else if sj_key_eq(j, "privateWindowV1") { private_window = sj_read_bool(j, false) }
     else { sj_skip(j) }
   }
-  (popup, batch, batch2, webview_split_drag, update_space, site_info_v2, private_window)
+  (popup, batch, batch2, webview_split_drag, update_space, site_info_v2, private_window, dismiss)
 }
 
 fn popup_id(epoch : Int) -> String { "sidebar-" + epoch.to_string() }
@@ -87,7 +96,7 @@ fn SidebarStore::begin_popup(self : SidebarStore, kind : String, target : String
   // (a batch menu gives the focus back to the row it was opened from)
   let refocus = shell_ui::sidebar_menu_refocus(button, if kind == "tabs" { "tab" } else { kind }, refocus_id)
   self.popup.epoch.v += 1
-  self.popup.opening.v = Some(PopupAttempt::{
+  self.popup.set_opening(Some(PopupAttempt::{
     id:popup_id(self.popup.epoch.v), epoch:self.popup.epoch.v, root, asked_geometry:false, window:snap.window_id, profile:snap.active_profile_id,
     kind, target, anchor, keyboard, area:None, card_height:0, submitted:false, generation:0,
     refocus:fn(alive) {
@@ -95,7 +104,7 @@ fn SidebarStore::begin_popup(self : SidebarStore, kind : String, target : String
       if root.alive() { root.focusable(true, keys=0).ask_focus(visible=true) |> ignore }
       None
     },
-  })
+  }))
   self.request_popup_geometry()
 }
 
@@ -124,7 +133,7 @@ fn SidebarStore::submit_popup_if_ready(self : SidebarStore, req : PopupAttempt) 
 
 fn SidebarStore::cancel_popup_request(self : SidebarStore) -> Unit {
   guard self.popup.opening.v is Some(req) else { return }
-  self.popup.opening.v = None
+  self.popup.set_opening(None)
   self.popup.presented.set(false)
   if !req.submitted { return }
   self.popup.closing.v = Some(req)
@@ -173,7 +182,7 @@ fn SidebarStore::popup_reply(self : SidebarStore, method : String, epoch : Int,
     return
   }
   // Unsupported, clipped, or busy: keep the already-mounted local menu.
-  self.popup.opening.v = None
+  self.popup.set_opening(None)
 }
 
 fn SidebarStore::receive_popup_close(self : SidebarStore, receipt : PopupCloseReceipt, snap : SidebarSnapshot) -> Unit {
@@ -191,7 +200,7 @@ fn SidebarStore::receive_popup_close(self : SidebarStore, receipt : PopupCloseRe
     return
   }
   guard self.popup.opening.v is Some(req) && matches(req) else { return }
-  self.popup.opening.v = None
+  self.popup.set_opening(None)
   self.popup.presented.set(false)
   if receipt.failed { return }
   self.close_context_menu(at_once=true)

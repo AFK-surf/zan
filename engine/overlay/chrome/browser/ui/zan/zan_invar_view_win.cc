@@ -361,6 +361,7 @@ struct ChildInputConfig {
   UINT32 touch_id = 0;
   int64_t last_vsync_kick_ms = -1;
   uintptr_t popup_browser = 0;
+  base::RepeatingClosure blur{};
 };
 
 std::map<uintptr_t, ChildInputConfig>& ChildInputConfigs() {
@@ -448,6 +449,16 @@ LRESULT CALLBACK ZanInvarShortcutSubclassProc(HWND hwnd,
     ZanWinVsyncPump::Get()->Kick(vsync_key_to_kick);
   }
   if (msg == WM_KILLFOCUS || msg == WM_SETFOCUS) {
+    if (msg == WM_KILLFOCUS) {
+      HWND next = reinterpret_cast<HWND>(wparam);
+      auto live = ChildInputConfigs().find(child_key);
+      if (live != ChildInputConfigs().end() && live->second.blur &&
+          next != hwnd && !::IsChild(hwnd, next)) {
+        // A synchronous snapshot may detach the child and erase its config.
+        auto blur = live->second.blur;
+        blur.Run();
+      }
+    }
     // wParam names the other window on both sides of a focus transfer.
     // Only the browser which received the down can bridge the round trip.
     auto& trackers = ForwardedChildKeys();
@@ -838,6 +849,12 @@ void RaiseFlyoutAboveSiblingsPlatform(views::NativeViewHost* host) {
     return;
   }
   NotifyMemberWindowRaisedPlatform(parent);
+}
+
+void SetInvarChildBlurCallback(void* native_view, base::RepeatingClosure blur) {
+  auto it = ChildInputConfigs().find(reinterpret_cast<uintptr_t>(native_view));
+  if (it != ChildInputConfigs().end())
+    it->second.blur = std::move(blur);
 }
 
 bool AttachInvarNativeViewPlatform(views::NativeViewHost* host,

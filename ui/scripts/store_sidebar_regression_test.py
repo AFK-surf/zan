@@ -18,6 +18,7 @@ STORE_SRC = (ZAN_DIR / "zan_shared_store.cc").read_text(encoding="utf-8")
 HARNESS_CODE = (
     r"""
 #include "chrome/browser/ui/zan/zan_profile_gate.h"
+#include "chrome/browser/ui/zan/zan_sidebar_dismiss_policy.h"
 #include <cmath>
 #include <cstdlib>
 #include <iostream>
@@ -63,6 +64,7 @@ struct Value {
   Value(string s) : str(std::move(s)), scalar(true) {}
   Value(const char* s) : Value(string(s)) {}
   Value(bool b) : Value(string(b ? "true" : "false")) {}
+  Value(int n) : Value(static_cast<double>(n)) {}
   Value(double n) : number(n), numeric(true) {}
   Value(const DictValue& d);
   Value(const ListValue& l);
@@ -168,7 +170,8 @@ bool IsCommandEnabled(BrowserWindowInterface* browser, int command) {
     + take(SIDEBAR_SRC, "bool IsWindowCommandEnabled(", "int ResolveCommandId(")
     + r"""
 D WindowCapabilities(BrowserWindowInterface* browser_,
-                     BrowserWindowInterface* current) {
+                     BrowserWindowInterface* current,
+                     zan::SidebarTransientDismissState transient_dismiss_ = {}) {
   auto GetActiveBrowser = [current] { return current; };
   D snap, caps;
 """
@@ -396,6 +399,13 @@ int main() {
     BrowserWindowInterface host, member;
     TabStripModel model;
     D absent = WindowCapabilities(nullptr, &member);
+    Expect(!absent.Find("sidebarDismissSeq"), "no dismissal on initial snapshot");
+    zan::SidebarTransientDismissState dismiss;
+    dismiss.SetTransientOpen(true);
+    dismiss.TriggerDismiss();
+    D updated = WindowCapabilities(&host, &member, dismiss);
+    Expect(updated.Find("sidebarDismissSeq") && updated.Find("sidebarDismissSeq")->number == 1,
+           "dismissal sequence reaches the snapshot");
     Expect(absent.FindBool("canOpenWindow") == false &&
                absent.FindBool("canOpenIncognito") == false,
            "absent browser cannot open either window");
@@ -403,7 +413,8 @@ int main() {
       host.disabled_command = id;
       D snap = WindowCapabilities(&host, &member);
       const D* caps = snap.FindDict("hostCaps");
-      Expect(caps && caps->FindBool("privateWindowV1") == true &&
+      Expect(caps && caps->FindBool("sidebarTransientDismissV1") == true &&
+                 caps->FindBool("privateWindowV1") == true &&
                  snap.FindBool("canOpenWindow") == (id != IDC_NEW_WINDOW) &&
                  snap.FindBool("canOpenIncognito") == (id != IDC_NEW_INCOGNITO_WINDOW),
              "host advertises support independently of each command's policy");

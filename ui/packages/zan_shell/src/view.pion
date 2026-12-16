@@ -1925,6 +1925,15 @@ pub fn build_sidebar_view(root : view::View, store : SidebarStore) -> Unit {
   )
   // A private window keeps no Space theme and takes its own look (shell_ui::shell_private_window).
   zan_follow_private(root, store)
+  // Track the capability only while a menu is open, including a late first snapshot.
+  root.reacts(fn() {
+    ((store.context_menu_kind.get() != "" && !store.popup.presented.get() && !store.popup.pending.get()) ||
+      store.extensions_menu_open.get()) && store.snapshot.get().sidebar_transient_dismiss_capable
+  }, fn(open : Bool) {
+    if store.snapshot.untracked().sidebar_transient_dismiss_capable {
+      (store.invoke)("setSidebarTransientOpen", "{\"open\":" + (if open { "true" } else { "false" }) + "}")
+    }
+  }, at_start=false)
   // (whose Create a Space draft this surface paints: its browser window's, dropped as the surface goes)
   root.reacts(fn() { store.snapshot.get().window_id }, fn(w) { shell_ui::space_theme_window.set(w) }, at_start=true)
   root.owns(fn() { shell_ui::space_theme_draft_put(store.snapshot.untracked().window_id, None) }) |> ignore

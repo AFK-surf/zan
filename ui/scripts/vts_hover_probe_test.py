@@ -1366,6 +1366,7 @@ using UINT32 = uint32_t;
 #include "chrome/browser/ui/zan/zan_win_layout_policy.h"
 
 namespace base {
+using RepeatingClosure = std::function<void()>;
 template <typename T>
 class NoDestructor {
  public:
@@ -2013,10 +2014,12 @@ def run_input_subclass_probe(td: pathlib.Path) -> None:
     focus = win_src[win_src.index("bool PointerStartedInSidebarPlatform("):win_src.index("bool CanFocusPopupWindowPlatform(")]
     body = win_src[win_src.index("struct ChildInputConfig"):win_src.rindex("void PositionChildHwnd(views::NativeViewHost* host,")]
     body += win_src[win_src.index("void SetInvarPopupShortcutTarget("):win_src.index("void NotifyMemberWindowRaisedPlatform(")]
+    body += win_src[win_src.index("void SetInvarChildBlurCallback("):win_src.index("bool AttachInvarNativeViewPlatform(")]
     probe = r'''
 #include <cassert>
 #include <cstdint>
 #include <map>
+#include <functional>
 #include <optional>
 #include <utility>
 #include <vector>
@@ -2025,6 +2028,11 @@ def run_input_subclass_probe(td: pathlib.Path) -> None:
 #include "chrome/browser/ui/zan/zan_popup.h"
 
 namespace base {
+struct RepeatingClosure {
+  std::function<void()> fn;
+  explicit operator bool() const { return static_cast<bool>(fn); }
+  void Run() const { fn(); }
+};
 template <typename T>
 class NoDestructor {
  public:
@@ -2057,6 +2065,7 @@ struct ZanWinVsyncPump {
 }  // namespace zan
 
 using HWND = void*;
+bool IsChild(HWND, HWND to) { return to == reinterpret_cast<HWND>(0x2003); }
 using UINT = unsigned int;
 using WPARAM = uintptr_t;
 using LPARAM = intptr_t;
@@ -2138,6 +2147,15 @@ int main() {
   auto message = [&](UINT m, WPARAM id=0) {
     ZanInvarShortcutSubclassProc(sidebar_hwnd,m,id,0,kZanInvarShortcutSubclassId,0);
   };
+  int blurs = 0;
+  SetInvarChildBlurCallback(sidebar_hwnd, {[&] { ++blurs; }});
+  message(WM_KILLFOCUS, reinterpret_cast<WPARAM>(sidebar_hwnd));
+  message(WM_KILLFOCUS, 0x2003);
+  assert(blurs == 0);
+  message(WM_KILLFOCUS, reinterpret_cast<WPARAM>(overlay_hwnd));
+  message(WM_KILLFOCUS, 0);
+  assert(blurs == 2);
+  SetInvarChildBlurCallback(sidebar_hwnd, {});
   native_pointer = [](HWND h, UINT m) {
     if (m==WM_RBUTTONDOWN || m==WM_LBUTTONDOWN || m==WM_POINTERDOWN)
       held_sidebar_focus=true;  // pinned Invar SetFocus before calling Pion
@@ -3302,6 +3320,7 @@ using UINT32 = uint32_t;
 #include "chrome/browser/ui/zan/zan_texture_embed_policy.h"
 
 namespace base {
+using RepeatingClosure = std::function<void()>;
 struct DictValue {
   DictValue Clone() const { return {}; }
   void Set(const char*, int) {}
