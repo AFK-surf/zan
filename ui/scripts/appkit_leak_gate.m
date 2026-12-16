@@ -178,10 +178,21 @@ static void one_round(NSWindow *win, int kind, NSString *snap) {
   }
   if (selftest_kb > 0 && (selftest_kind == KINDS || selftest_kind == kind)) {
     // (kept on a chain the compiler cannot see the end of, or it would drop the allocation)
-    void **p = malloc((size_t)selftest_kb * 1024);
+    size_t bytes = (size_t)selftest_kb * 1024;
+    void **p = malloc(bytes);
     if (!p) die(5, "the self-test could not keep %d KB", selftest_kb);
-    memset(p, 1, (size_t)selftest_kb * 1024);
     *p = selftest_kept;
+    // Use one SplitMix64 stream across rounds. Under memory pressure macOS can compress
+    // uniform memset pages, potentially hiding the synthetic leak in phys_footprint.
+    _Static_assert(sizeof(void *) == sizeof(uint64_t), "expected 64-bit pointers");
+    static uint64_t selftest_rng;
+    uint64_t *words = (uint64_t *)(p + 1);
+    for (size_t i = 0; i < (bytes - sizeof(*p)) / sizeof(*words); i++) {
+      uint64_t z = (selftest_rng += 0x9e3779b97f4a7c15ULL);
+      z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ULL;
+      z = (z ^ (z >> 27)) * 0x94d049bb133111ebULL;
+      words[i] = z ^ (z >> 31);
+    }
     selftest_kept = p;
   }
 }
