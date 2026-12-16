@@ -29,6 +29,28 @@
   </header>
 
   <main class="cl-list">
+    <article class="cl-entry" id="v0.5.3">
+      <div class="cl-meta">
+        <span class="cl-ver">v0.5.3</span>
+        <time class="cl-date" datetime="2026-12-16">December 16, 2026</time>
+        <span class="cl-chip">Chromium 160</span>
+      </div>
+      <h2 class="cl-summary">One-click import from Arc, private windows, editable Spaces and a new look for Peek</h2>
+      <ul class="cl-items">
+        <li><strong>One-click Import from Arc (#505, #518, #524, #531, #532)</strong>: Start from a new tab to bring over Spaces and their icons, pinned tabs, Favorites, bookmarks, settings, Boosts, routing rules, custom search engines and saved passwords. You can opt in to history, preview extensions and follow the import progress.</li>
+        <li><strong>Private windows &amp; Site Controls (#521, #529, #533, #537)</strong>: Open a regular window or a dark Private (Incognito) window from the sidebar when policy allows. Open Site Controls to inspect the connection and TLS certificate, clear data for just that site or uninstall its web app (PWA).</li>
+        <li><strong>Space editing &amp; navigation (#522, #523, #528, #556)</strong>: Rename a Space and choose from 89 icons in the sidebar, Library or Settings. Right-click below the tabs to edit the theme, create a folder, manage Spaces or delete the current Space. Hover over the Space header icon to reveal the collapse arrow, or use Scroll to Bottom to jump to the end of a long tab list.</li>
+        <li><strong>Peek &amp; cross-window dragging (#520, #526, #544, #549)</strong>: Shift-click a link to open Peek at the pointer with its controls in a single 41pt header. Drag a tab out to see a page thumbnail and the destination window’s name, then drop it into another window or back into the original one.</li>
+        <li><strong>Address bar, Library &amp; menus (#527, #530, #558, #561, #566)</strong>: Narrowed the address popover to 360pt and softened its shadow. Added Back beside Library search and removed All Downloads. Menus now follow Arc’s opening and closing timing, with page menus unfolding from the click point. Create New turns from + to × while open, and Reload spins once per press.</li>
+        <li><strong>Toolbar &amp; macOS shortcuts (#562, #564)</strong>: Aligned the sidebar with the Top Address Toolbar and extended the Space theme behind it. On macOS, the traffic lights hide and return with the sidebar. Press <code>⌘S</code> to toggle the sidebar and <code>⇧⌘S</code> to save the page.</li>
+        <li><strong>Page loading &amp; empty windows (#534, #535, #540, #545, #563)</strong>: Built-in pages wait for their modules before drawing to avoid a blank flash on refresh. The empty-window sidebar stays open and the search card hides under overlays. The address bar creates its suggestion popup on demand, and loading animations run only when a native tab or window icon needs them.</li>
+        <li><strong>Windows input &amp; compact header (#536, #541, #548, #555, #557, #559)</strong>: Move the pointer anywhere along the top edge to reveal the compact header. It keeps its theme on empty pages, and closing the last tab leaves the floating sidebar in front. Shared texture views now receive focus, keyboard events and IME input.</li>
+        <li><strong>Updater (#519, #552)</strong>: Added a Pion updater core with signature verification and delta support. Updates now respect system proxies, resume interrupted downloads with HTTP Range requests and report network failures more clearly.</li>
+        <li><strong>Sunset cat &amp; website (#539, #543, #546, #547)</strong>: Introduced the sunset cat logo on macOS, Windows and the web. The new homepage offers an interactive browser tour and explains that Zan requires no account and includes no AI.</li>
+        <li><strong>Engine</strong>: Rebuilt <code>darwin-arm64</code> and <code>win32-x64</code> hosts on Chromium <code>160.0.8195.19</code> (<code>6f4c77c9</code>) with Pion <code>7c524510</code>, Invar <code>0c10e05c</code> and <code>0.5.2 → 0.5.3</code> <code>.zdelta</code> patches (<code>11.7 MiB</code> macOS / <code>20.9 MiB</code> Windows).</li>
+      </ul>
+    </article>
+
     <article class="cl-entry" id="v0.5.2">
       <div class="cl-meta">
         <span class="cl-ver">v0.5.2</span>
