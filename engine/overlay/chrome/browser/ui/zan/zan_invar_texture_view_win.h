@@ -88,9 +88,7 @@ class ZanInvarTextureViewWin : public views::View,
                   InsertTextCursorBehavior behavior) override;
   void InsertChar(const ui::KeyEvent& event) override;
   ui::TextInputType GetTextInputType() const override;
-  ui::TextInputMode GetTextInputMode() const override {
-    return ui::TEXT_INPUT_MODE_DEFAULT;
-  }
+  ui::TextInputMode GetTextInputMode() const override;
   base::i18n::TextDirection GetTextDirection() const override {
     return base::i18n::UNKNOWN_DIRECTION;
   }

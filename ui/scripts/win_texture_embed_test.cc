@@ -2261,6 +2261,211 @@ void TestTextureInput() {
   assert(ime.Begin(true, true) && !ime.Begin(true, true));
   ime.Update(true, caret);
   assert(ime.Character('x') == u"x");
+  assert(ime.InputKind() == TextureTextInputKind::kText);
+  assert(ime.AllowsImeComposition());
+  assert(MapInvarImeActionToInputKind(false, kInvarImeActionSecret) ==
+         TextureTextInputKind::kNone);
+  assert(MapInvarImeActionToInputKind(true, kInvarImeActionSearch) ==
+         TextureTextInputKind::kSearch);
+  assert(MapInvarImeActionToInputKind(true, kInvarImeActionGo) ==
+         TextureTextInputKind::kUrl);
+  assert(MapInvarImeActionToInputKind(true, kInvarImeActionNumber) ==
+         TextureTextInputKind::kNumber);
+  assert(MapInvarImeActionToInputKind(true, kInvarImeActionSecret) ==
+         TextureTextInputKind::kPassword);
+  assert(MapInvarImeActionToInputKind(true, kInvarImeActionEmail) ==
+         TextureTextInputKind::kEmail);
+  assert(MapInvarImeActionToInputKind(true, kInvarImeActionPlain) ==
+         TextureTextInputKind::kText);
+  assert(MapInvarImeActionToInputKind(true, kInvarImeActionDecimal) ==
+         TextureTextInputKind::kDecimal);
+  assert(MapInvarImeActionToInputKind(true, 99) == TextureTextInputKind::kText);
+  ime.Mark(u"ni", 2, 2);
+  changed = ime.Update(true, caret, kInvarImeActionSecret);
+  assert(changed.type && !changed.bounds && changed.canceled_composition);
+  assert(ime.InputKind() == TextureTextInputKind::kPassword);
+  assert(!ime.AllowsImeComposition() && ime.marked.empty());
+  // P2-2: Non-composing fields (password/number/decimal) reject Mark() so
+  // neither side writes marked_len, while keeping UTF-16 surrogate pairs alive
+  // across routine Update() refreshes in the same field.
+  auto blocked_sel = ime.Mark(u"abc", 3, 3);
+  assert(blocked_sel.start == 0 && blocked_sel.length == 0 &&
+         ime.marked.empty());
+  assert(ime.Character(0xd83d).empty());
+  changed = ime.Update(true, caret, kInvarImeActionSecret);
+  assert(!changed.type && !changed.bounds && !changed.canceled_composition);
+  assert(ime.Character(0xde00) == u"\U0001f600");
+  // Switching field kind clears any pending high surrogate.
+  assert(ime.Character(0xd83d).empty());
+  changed = ime.Update(true, caret, kInvarImeActionDecimal);
+  assert(changed.type && !changed.canceled_composition);
+  assert(ime.Character(0xde00).empty());
+  assert(ime.InputKind() == TextureTextInputKind::kDecimal);
+  assert(!ime.AllowsImeComposition());
+  assert(ime.Character(0xd83d).empty());
+  assert(!ime.Update(true, caret, kInvarImeActionDecimal).type);
+  assert(ime.Character(0xde00) == u"\U0001f600");
+  changed = ime.Update(true, caret, kInvarImeActionSearch);
+  assert(changed.type && ime.InputKind() == TextureTextInputKind::kSearch);
+  assert(ime.AllowsImeComposition());
+  assert(TextureEmbedVkLparam(true, 0x214D0001u, 0x1Eu, false, false, false,
+                              false, false) == 0x214D0001u);
+  assert(TextureEmbedVkLparam(false, 0u, 0xE04Du, true, false, false, false,
+                              false) == 0x214D0001u);
+  assert(TextureEmbedVkLparam(false, 0u, 0xE04Du, true, true, true, false,
+                              false) == 0x014D0001u);
+  assert(TextureEmbedVkLparam(false, 0u, 0x39u, false, false, false, false,
+                              true) == 0xC0390001u);
+  assert(TextureEmbedPhysKey('A', 0x001E0001u) == 0x01Eu);
+  assert(TextureEmbedPhysKey(0xE5u, 0x001E0001u) == 0x01Eu);
+  assert(TextureEmbedPhysKey(0x0Du, 0x011C0001u) == 0x11Cu);
+  assert(TextureEmbedPhysKey(0x0Du, 0x001C0001u) == 0x01Cu);
+  assert(TextureEmbedPhysKey('A', 0u) == (0x10000u | 'A'));
+  assert(TextureEmbedScancodeIsModifier(0x002A0001u));
+  assert(TextureEmbedScancodeIsModifier(0x01360001u));
+  assert(TextureEmbedScancodeIsModifier(0x01380001u));
+  assert(!TextureEmbedScancodeIsModifier(0x001E0001u));
+
+  // P1-1 & P2-1: Guest inject_vk event-sequence assertions (AltGr, kCharacter,
+  // composing Enter/Backspace, VK_PROCESSKEY scancode pairing & deduplication,
+  // extended vs non-extended scancodes, and shortcut-route key-up release).
+  {
+    struct VkCall {
+      uint32_t vk;
+      uint32_t lparam;
+      int32_t is_up;
+      bool operator==(const VkCall&) const = default;
+    };
+    struct MockVkOps {
+      std::vector<VkCall> calls;
+      int32_t next_consumed = 1;
+      int32_t InjectVk(uint32_t vk, uint32_t lparam, int32_t is_up) {
+        calls.push_back({vk, lparam, is_up});
+        return next_consumed;
+      }
+      bool IsAlive() const { return true; }
+    } ops;
+
+    TextureImeState st;
+    assert(st.Begin(true, true));
+    st.Update(true, caret, kInvarImeActionNone);
+
+    // P1-1: AltGr+A/C/X/V and ordinary printable 'A' stay on WM_CHAR, never inject_vk.
+    for (uint32_t ch : {'A', 'C', 'X', 'V'}) {
+      const auto r = RouteTextureKey(static_cast<int>(ch), 6, true, false, true,
+                                     static_cast<int>(ch));
+      assert(r.route == R::kCharacter);
+      const auto dn = DispatchTextureVkKey(st, ch, 0x001E0001u, false, r.route, ops);
+      const auto up = DispatchTextureVkKey(st, ch, 0xC01E0001u, true, r.route, ops);
+      assert(!dn.forwarded && !dn.set_handled && !up.forwarded && !up.set_handled);
+    }
+    const auto plain_a = RouteTextureKey('A', 0, true, false, false, 'A');
+    assert(!DispatchTextureVkKey(st, 'A', 0x001E0001u, false, plain_a.route, ops).forwarded);
+    assert(!DispatchTextureVkKey(st, 'A', 0xC01E0001u, true, plain_a.route, ops).forwarded);
+    assert(ops.calls.empty());
+
+    // P1-1: During active composition, Enter and Backspace are handled locally
+    // by IME and NEVER enter inject_vk.
+    st.Mark(u"ni", 2, 2);
+    for (uint32_t k : {0x0Du, 0x08u}) {
+      const auto r = RouteTextureKey(static_cast<int>(k), 0, true, true, false, 0);
+      assert(r.route == R::kCharacter);
+      const auto dn = DispatchTextureVkKey(st, k, 0x001C0001u, false, r.route, ops);
+      const auto up = DispatchTextureVkKey(st, k, 0xC01C0001u, true, r.route, ops);
+      assert(!dn.forwarded && dn.set_handled && !up.forwarded && !up.set_handled);
+    }
+    assert(ops.calls.empty());
+    st.TakeComposition();
+
+    // P1-1: Non-character functional keys (Backspace, Ctrl+C, Ctrl+V, Alt+Right)
+    // DO forward to inject_vk, while browser shortcuts (Ctrl+T, Alt+F4) do not.
+    const auto ctrl_t = RouteTextureKey('T', 2, true, false, false, 'T');
+    assert(ctrl_t.route == R::kBrowser);
+    assert(!DispatchTextureVkKey(st, 'T', 0x00140001u, false, ctrl_t.route, ops).forwarded);
+    assert(!DispatchTextureVkKey(st, 'T', 0xC0140001u, true, ctrl_t.route, ops).forwarded);
+    assert(ops.calls.empty());
+
+    const auto bs = RouteTextureKey(0x08, 0, true, false, false, 0);
+    assert(bs.route == R::kKey);
+    const auto bs_dn = DispatchTextureVkKey(st, 0x08u, 0x000E0001u, false, bs.route, ops);
+    ops.next_consumed = 0;
+    const auto bs_up = DispatchTextureVkKey(st, 0x08u, 0xC00E0001u, true, bs.route, ops);
+    assert(bs_dn.forwarded && bs_dn.set_handled && bs_up.forwarded && bs_up.set_handled);
+    assert(ops.calls.size() == 2 &&
+           ops.calls[0] == (VkCall{0x08u, 0x000E0001u, 0}) &&
+           ops.calls[1] == (VkCall{0x08u, 0xC00E0001u, 1}));
+    ops.calls.clear();
+
+    // P2-1: PROCESSKEY(A) down (repeated) -> Shift up -> A up pairs strictly
+    // by 9-bit scancode; Shift up does not consume A's held entry.
+    ops.next_consumed = 1;
+    const auto pk1 = DispatchTextureVkKey(st, 0xE5u, 0x001E0001u, false, R::kCharacter, ops);
+    const auto pk2 = DispatchTextureVkKey(st, 0xE5u, 0x401E0001u, false, R::kCharacter, ops);
+    assert(pk1.forwarded && !pk1.set_handled && pk2.forwarded && !pk2.set_handled);
+    assert(st.held_phys.count == 1 && st.held_phys.Contains(0x01Eu));
+    // Shift up arrives in between: forwards modifier up, leaves 0x01Eu held.
+    const auto sh_up = DispatchTextureVkKey(st, 0x10u, 0xC02A0001u, true, R::kModifier, ops);
+    assert(sh_up.forwarded && st.held_phys.count == 1 && st.held_phys.Contains(0x01Eu));
+    // Extended scancode 0x11Eu does NOT release 0x01Eu.
+    assert(!DispatchTextureVkKey(st, 'A', 0xC11E0001u, true, R::kCharacter, ops).forwarded);
+    assert(st.held_phys.count == 1);
+    // Matching A up (0x01Eu) releases it and forwards to inject_vk; second A up is ignored.
+    ops.next_consumed = 0;
+    const auto a_up = DispatchTextureVkKey(st, 'A', 0xC01E0001u, true, R::kCharacter, ops);
+    assert(a_up.forwarded && !a_up.set_handled && st.held_phys.count == 0);
+    assert(!DispatchTextureVkKey(st, 'A', 0xC01E0001u, true, R::kCharacter, ops).forwarded);
+    assert(ops.calls.size() == 4 &&
+           ops.calls[0] == (VkCall{0xE5u, 0x001E0001u, 0}) &&
+           ops.calls[1] == (VkCall{0xE5u, 0x401E0001u, 0}) &&
+           ops.calls[2] == (VkCall{0x10u, 0xC02A0001u, 1}) &&
+           ops.calls[3] == (VkCall{'A', 0xC01E0001u, 1}));
+    ops.calls.clear();
+
+    // P2-1: Modifier-wrapped VK_PROCESSKEY (Shift scancode 0x02A) is never added to held_phys.
+    ops.next_consumed = 1;
+    assert(DispatchTextureVkKey(st, 0xE5u, 0x002A0001u, false, R::kCharacter, ops).forwarded);
+    assert(st.held_phys.count == 0);
+    ops.calls.clear();
+
+    // P2-1: Key forwarded on down ('T' when !editable) still releases on up even
+    // if Ctrl is now held (making RouteTextureKey return kBrowser).
+    st.Update(false, caret, kInvarImeActionNone);
+    const auto t_dn = DispatchTextureVkKey(st, 'T', 0x00140001u, false, R::kKey, ops);
+    assert(t_dn.forwarded && t_dn.set_handled && st.held_phys.Contains(0x014u));
+    ops.next_consumed = 0;
+    const auto t_up = DispatchTextureVkKey(st, 'T', 0xC0140001u, true, R::kBrowser, ops);
+    assert(t_up.forwarded && t_up.set_handled && st.held_phys.count == 0);
+    assert(ops.calls.size() == 2 &&
+           ops.calls[1] == (VkCall{'T', 0xC0140001u, 1}));
+  }
+
+  // P1-2: Synchronous view destruction inside InjectVk must never UAF (verified
+  // under ASan/UBSan by deleting the heap-allocated owner inside InjectVk).
+  {
+    struct HeapView {
+      TextureImeState ime;
+    };
+    auto* owner = new HeapView();
+    assert(owner->ime.Begin(true, true));
+    owner->ime.Update(true, caret, kInvarImeActionNone);
+    owner->ime.Mark(u"ni", 2, 2);
+    bool alive = true;
+    struct DestroyOnInjectOps {
+      HeapView** slot;
+      bool* alive_flag;
+      int32_t InjectVk(uint32_t, uint32_t, int32_t) {
+        delete *slot;
+        *slot = nullptr;
+        *alive_flag = false;
+        return 1;
+      }
+      bool IsAlive() const { return *alive_flag; }
+    } destroy_ops{&owner, &alive};
+    const auto res = DispatchTextureVkKey(owner->ime, 0xE5u, 0x001E0001u, false,
+                                          R::kCharacter, destroy_ops);
+    assert(owner == nullptr && !alive && !res.alive && res.forwarded &&
+           res.set_handled);
+  }
   std::puts(
       "[Mock host] Texture key routing, focus, UTF-16 and IME state PASS");
 }

@@ -34,9 +34,11 @@ class ZanInvarLoader {
     return release_texture_slot_;
   }
   zan_invar_inject_key_fn inject_key() const { return inject_key_; }
+  zan_invar_inject_vk_fn inject_vk() const { return inject_vk_; }
   zan_invar_inject_text_fn inject_text() const { return inject_text_; }
   zan_invar_inject_focus_fn inject_focus() const { return inject_focus_; }
   zan_invar_get_ime_state_fn get_ime_state() const { return get_ime_state_; }
+  zan_invar_get_ime_action_fn get_ime_action() const { return get_ime_action_; }
   zan_invar_inject_pointer_fn inject_pointer() const { return inject_pointer_; }
   zan_invar_inject_wheel_fn inject_wheel() const { return inject_wheel_; }
   zan_invar_get_cursor_fn get_cursor() const { return get_cursor_; }
@@ -105,8 +107,9 @@ class ZanInvarLoader {
   bool HasTextureTextInputSupport() const {
     return TextureTextInputSupported(
         HasTexturePointerInputSupport(),
-        HasCapability(ZAN_INVAR_CAP_TEXTURE_TEXT_INPUT), inject_key_,
-        inject_text_, inject_focus_, get_ime_state_);
+        HasCapability(ZAN_INVAR_CAP_TEXTURE_TEXT_INPUT),
+        inject_vk_ != nullptr || inject_key_ != nullptr, inject_text_,
+        inject_focus_, get_ime_state_);
   }
 
  private:
@@ -126,9 +129,11 @@ class ZanInvarLoader {
   zan_invar_set_texture_visible_fn set_texture_visible_ = nullptr;
   zan_invar_release_texture_slot_fn release_texture_slot_ = nullptr;
   zan_invar_inject_key_fn inject_key_ = nullptr;
+  zan_invar_inject_vk_fn inject_vk_ = nullptr;
   zan_invar_inject_text_fn inject_text_ = nullptr;
   zan_invar_inject_focus_fn inject_focus_ = nullptr;
   zan_invar_get_ime_state_fn get_ime_state_ = nullptr;
+  zan_invar_get_ime_action_fn get_ime_action_ = nullptr;
   zan_invar_inject_pointer_fn inject_pointer_ = nullptr;
   zan_invar_inject_wheel_fn inject_wheel_ = nullptr;
   zan_invar_get_cursor_fn get_cursor_ = nullptr;
