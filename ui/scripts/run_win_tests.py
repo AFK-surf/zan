@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Auto-discover and run independent Windows C++ (*_test.cc) and Python (*_test.py) UI test harnesses in parallel."""
 
+from collections.abc import Mapping
 import concurrent.futures
 import glob
 import os
@@ -15,6 +16,19 @@ EXTRA_CC_SRCS = {
     "peek_motion_policy_test.cc": ["engine/overlay/chrome/browser/ui/zan/zan_peek_motion_policy.cc"],
 }
 WORKERS = 4
+
+
+def resolve_workers(env: Mapping[str, str] | None = None) -> int:
+    raw = (os.environ if env is None else env).get("ZAN_WIN_TEST_WORKERS")
+    if raw is None or raw == "":
+        return WORKERS
+    try:
+        value = int(raw.strip())
+    except ValueError as exc:
+        raise ValueError(f"Invalid ZAN_WIN_TEST_WORKERS={raw!r}: expected a positive integer") from exc
+    if value <= 0:
+        raise ValueError(f"Invalid ZAN_WIN_TEST_WORKERS={raw!r}: expected a positive integer")
+    return value
 # The slowest harnesses, slowest first (measured on windows-2022: 36s, 30s, 24s, 21s, 12s). They are small Python
 # files, so file size alone would start them late and one would run on alone after the others are done.
 RUN_FIRST = (
@@ -41,7 +55,15 @@ def run_cmds(cmds: list[list[str]]) -> tuple[int, str, float]:
 
 
 def main() -> int:
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            stream.reconfigure(encoding="utf-8", errors="replace")
     started = time.monotonic()
+    try:
+        workers = resolve_workers()
+    except ValueError as exc:
+        print(f"ERROR: {exc}", file=sys.stderr, flush=True)
+        return 2
     cxx = os.environ["CXX"]
     os.makedirs(os.path.join("ui", "out"), exist_ok=True)
     base_cxx = [cxx, *linker_flags(cxx), "-std=c++20", "-Wall", "-Wextra", "-Werror", "-Iengine/overlay"]
@@ -64,7 +86,7 @@ def main() -> int:
         base = os.path.basename(task[1])
         return (RUN_FIRST.index(base) if base in RUN_FIRST else len(RUN_FIRST)), -os.path.getsize(task[1])
 
-    with concurrent.futures.ThreadPoolExecutor(max_workers=WORKERS) as executor:
+    with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as executor:
         futures = {name: executor.submit(run_cmds, cmds) for name, _, cmds in sorted(tasks, key=start_order)}
         results = [(name, futures[name].result()) for name, _, _ in tasks]
 
@@ -79,7 +101,7 @@ def main() -> int:
     slowest = ", ".join(
         f"{name} {seconds:.1f}s" for name, (_, _, seconds) in sorted(results, key=lambda r: -r[1][2])[:5]
     )
-    timing = f"{WORKERS}-way parallel on {os.cpu_count()} CPUs, {time.monotonic() - started:.1f}s; slowest: {slowest}"
+    timing = f"{workers}-way parallel on {os.cpu_count()} CPUs, {time.monotonic() - started:.1f}s; slowest: {slowest}"
     if failed:
         print(f"WIN_OFFLINE_TESTS_FAILED: {len(failed)}/{len(results)} failed: {', '.join(failed)} ({timing})", flush=True)
         return 1
