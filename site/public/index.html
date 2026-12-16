@@ -70,7 +70,7 @@
               <stop offset="1" stop-color="#ffb02c"/>
             </radialGradient>
           </defs>
-          <path d="M80 0 Q85 73 158 80 Q85 87 80 160 Q75 87 2 80 Q75 73 80 0Z" fill="url(#starlight)"/>
+          <path id="cat-spark" d="M80 0 Q85 73 158 80 Q85 87 80 160 Q75 87 2 80 Q75 73 80 0Z" fill="url(#starlight)"/>
         </svg>
       </figure>
       <svg class="horizon" viewBox="0 0 1440 220" preserveAspectRatio="none" aria-hidden="true" focusable="false">
@@ -257,27 +257,43 @@
         </dl>
       </div>
     </section>
-
-    <section class="night" aria-labelledby="night-title">
-      <span class="night-stars" aria-hidden="true"><i></i><i></i><i></i><i></i><i></i><i></i></span>
+  </main>
+  <footer class="night" aria-labelledby="night-title">
+    <span class="night-stars" aria-hidden="true"><i></i><i></i><i></i><i></i><i></i><i></i></span>
+    <div class="night-copy">
       <h2 id="night-title" class="display night-title">Look up.</h2>
       <p class="night-lede">Zan is free and open source.</p>
       <p class="night-cta">
         <a class="btn btn-cream" href="#download">Download Zan</a>
         <a class="btn btn-ghost" href="https://github.com/AFK-surf/zan">View the source</a>
       </p>
-      <div class="night-peek" aria-hidden="true">
-        <img src="/assets/zan-logo-512.webp" srcset="/assets/zan-logo-512.webp 512w, /assets/zan-logo-768.webp 768w" sizes="(max-width: 760px) 64vw, 380px" width="512" height="512" alt="" loading="lazy" decoding="async">
+    </div>
+    <div class="night-peek" aria-hidden="true">
+      <div class="cat">
+        <img src="/assets/zan-cat.webp" width="1280" height="1120" alt="" loading="lazy">
       </div>
-    </section>
-  </main>
-  <footer class="foot">
-    <span class="foot-note">Zan is open source under the MIT license.</span>
-    <nav class="foot-nav" aria-label="More">
-      <a href="/changelog">Changelog</a>
-      <a href="https://github.com/AFK-surf/zan">GitHub</a>
-      <a href="https://github.com/AFK-surf/zan/blob/main/LICENSE">License</a>
-    </nav>
+      <svg class="cat-star" viewBox="0 0 160 160" focusable="false"><use href="#cat-spark"/></svg>
+    </div>
+    <div class="foot">
+      <svg class="horizon" viewBox="0 0 1440 100" preserveAspectRatio="none" aria-hidden="true" focusable="false">
+        <defs>
+          <linearGradient id="sunset" x1="0" x2="0" y1="0" y2="1">
+            <stop stop-color="#ffac30"/>
+            <stop offset=".15" stop-color="#f95705"/>
+            <stop offset=".4" stop-color="#bb2b07"/>
+            <stop offset="1" stop-color="#941928"/>
+          </linearGradient>
+        </defs>
+        <path d="M0 38 Q720 -38 1440 38 V102 H0Z" fill="url(#sunset)"/>
+        <path class="horizon-rim" d="M0 38 Q720 -38 1440 38" stroke="#ffc460"/>
+      </svg>
+      <span class="foot-note">Zan is open source under the MIT license.</span>
+      <nav class="foot-nav" aria-label="More">
+        <a href="/changelog">Changelog</a>
+        <a href="https://github.com/AFK-surf/zan">GitHub</a>
+        <a href="https://github.com/AFK-surf/zan/blob/main/LICENSE">License</a>
+      </nav>
+    </div>
   </footer>
 
   <svg class="sprite" aria-hidden="true" focusable="false">

@@ -1,10 +1,9 @@
 // Progressive enhancement for the Zan site. Without this file every page is complete: the links are the downloads
-// fragment's, the tour shows its first step, and cat.js independently animates the hero.
+// fragment's, the tour shows its first step, and cat.js animates the cats at either end.
 //   1. Downloads: the visitor's platform first; retry the same-origin R2 proxy only on a static page
 //      (/r/latest.json), falling back to /downloads.json.
 //   2. The tour: the step in the middle of the viewport is the one the window piece shows.
-//   3. Motion (only without prefers-reduced-motion): GSAP and ScrollTrigger, same-origin, loaded after the page,
-//      for the night parallax and the tour's small sequences. Everything pauses off screen.
+//   3. Motion: load GSAP for the tour after the page loads, unless motion is reduced.
 (function () {
   "use strict";
 
@@ -105,30 +104,13 @@
 
   function startMotion() {
     if (reduced.matches || !window.Promise) return;
-    load("/assets/vendor/gsap-3.15.1.min.js")
-      .then(function () { return load("/assets/vendor/ScrollTrigger-3.15.1.min.js"); })
-      .then(motion)
-      .catch(function () {});
+    load("/assets/vendor/gsap-3.15.1.min.js").then(motion).catch(function () {});
   }
 
   function motion() {
     var gsap = window.gsap;
-    var ScrollTrigger = window.ScrollTrigger;
-    if (!gsap || !ScrollTrigger) return;
-    gsap.registerPlugin(ScrollTrigger);
+    if (!gsap || !zw) return;
     var ease = "power3.out";
-
-    // At the end of the page the lens peeks over the ground as the night comes into view.
-    var peek = document.querySelector(".night-peek img");
-    if (peek) {
-      gsap.fromTo(peek, { yPercent: 34 }, {
-        yPercent: 0,
-        ease: "none",
-        scrollTrigger: { trigger: ".night", start: "top 80%", end: "bottom bottom", scrub: 0.5 }
-      });
-    }
-
-    if (!zw) return;
 
     // The tour's small sequences, each played once as its step comes in, cut off when it goes.
     var side = zw.querySelector(".zw-side");
