@@ -38,6 +38,7 @@ namespace zan {
 class HeartbeatWindow;
 class PopupMouseDispatch;
 class ZanInvarSidebar;
+class ZanInvarLoader;
 class ZanPeekWidget;
 
 // Window-level floating native GPU (Pion + Invar) Command Palette, Omnibox,
@@ -64,6 +65,10 @@ class ZanOverlayWidget : public views::WidgetObserver {
   bool HideHostIntent(const std::string& intent);
   uint64_t root_revision() const { return root_revision_; }
   PopupSurface surface() const {
+#if BUILDFLAG(IS_MAC)
+    if (routed_ && invar_surface_id_ > 0)
+      return {OverlayAddress::ForInstance(surface_instance_), surface_instance_};
+#endif
     return {invar_surface_id_, surface_instance_};
   }
   void RefreshPopupMouseAccess(bool key_window = true);
@@ -77,6 +82,11 @@ class ZanOverlayWidget : public views::WidgetObserver {
   bool IsShowing() const;
   bool CanPresentPopup() const;
   static bool ReclaimOneHiddenOverlay();
+  static bool ReclaimHiddenFor(ZanInvarLoader* loader);
+#if BUILDFLAG(IS_MAC)
+  void ReplyToOverlay(int address, uint64_t request, bool ok,
+                      const std::string& payload);
+#endif
   void SetInvarSidebar(ZanInvarSidebar* sidebar);
   void OnSidebarSnapshotUpdated(
       const base::DictValue& base_snapshot,
@@ -140,6 +150,7 @@ class ZanOverlayWidget : public views::WidgetObserver {
   void ReleasePopupKeyboard(bool to_sidebar);
   uint64_t surface_instance_ = 1;
 #if BUILDFLAG(IS_MAC)
+  bool routed_ = false;
   std::vector<std::unique_ptr<tabs::ScopedAcceptMouseEventsWhileWindowInactive>>
       popup_mouse_access_;
   std::unique_ptr<PopupMouseDispatch> popup_mouse_dispatch_;

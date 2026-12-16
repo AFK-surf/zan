@@ -1698,9 +1698,9 @@ bool ZanInvarSidebar::Init() {
                             &GetHostVtable(), this);
   };
   surface_id_ = attach_sidebar();
-  while (surface_id_ <= 0 && loader == ZanInvarLoader::Get() &&
-         (ZanOverlayWidget::ReclaimOneHiddenOverlay() ||
-          ZanToastWidget::ReclaimOneToast())) {
+  while (surface_id_ <= 0 &&
+         (ZanOverlayWidget::ReclaimHiddenFor(loader) ||
+          (loader == ZanInvarLoader::Get() && ZanToastWidget::ReclaimOneToast()))) {
     surface_id_ = attach_sidebar();
   }
   if (surface_id_ <= 0) {
@@ -5959,6 +5959,13 @@ void ZanInvarSidebar::Reply(int32_t target_surface_id,
   }
   std::optional<std::string> encoded = base::WriteJson(value);
   const std::string payload = encoded ? *encoded : std::string("null");
+#if BUILDFLAG(IS_MAC)
+  if (OverlayAddress::IsOverlay(target_surface_id)) {
+    if (auto* overlay = shell_view_ ? shell_view_->overlay() : nullptr)
+      overlay->ReplyToOverlay(target_surface_id, req_id, ok, payload);
+    return;
+  }
+#endif
   ZanInvarLoader::ForSidebar()->invoke_reply()(
       target_surface_id, req_id, ok ? 1 : 0, payload.data(),
       static_cast<uint32_t>(payload.size()));

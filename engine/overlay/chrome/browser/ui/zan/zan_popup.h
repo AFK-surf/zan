@@ -18,6 +18,17 @@ struct PopupSurface {
   bool operator==(const PopupSurface&) const = default;
 };
 
+// Replies carry a browser-local address. Two shells can both own ABI slot 1.
+class OverlayAddress {
+ public:
+  static constexpr int kFirst = 1 << 30;
+  static constexpr int ForInstance(uint64_t instance) {
+    return instance && instance < kFirst ? kFirst + static_cast<int>(instance)
+                                         : -1;
+  }
+  static constexpr bool IsOverlay(int slot) { return slot >= kFirst; }
+};
+
 struct PopupOrigin {
   std::string window;
   std::string profile;

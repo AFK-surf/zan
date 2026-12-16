@@ -4,12 +4,13 @@
 #include <dlfcn.h>
 #include "gpu/ipc/service/zan/zan_gpu_api.h"
 
-static uint8_t packet[ZAN_MAX_FRAME], pixels[640][240][4];
+static uint8_t packet[ZAN_MAX_FRAME], pixels[720][960][4];
 
 int main(int argc, char **argv) {
   @autoreleasepool {
     if (argc == 1) return MTLCreateSystemDefaultDevice() ? 0 : 77;
-    assert(argc == 2);
+    assert(argc == 2 || argc == 3);
+    const unsigned width = argc == 3 ? 960 : 240, height = argc == 3 ? 720 : 640;
     void *lib = dlopen(argv[1], RTLD_NOW | RTLD_LOCAL);
     assert(lib);
     const ZanGpuApi *(*get)(void) = dlsym(lib, "zan_gpu_v1");
@@ -20,7 +21,7 @@ int main(int argc, char **argv) {
     assert(queue);
     void *gpu = NULL;
     MTLTextureDescriptor *desc = [MTLTextureDescriptor
-      texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm width:240 height:640 mipmapped:NO];
+      texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm width:width height:height mipmapped:NO];
     desc.storageMode = MTLStorageModeShared;
     desc.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
     id<MTLTexture> target = [device newTextureWithDescriptor:desc];
@@ -35,9 +36,9 @@ int main(int argc, char **argv) {
       [cb commit];
       [cb waitUntilCompleted];
       assert(cb.status == MTLCommandBufferStatusCompleted);
-      [target getBytes:pixels bytesPerRow:960 fromRegion:MTLRegionMake2D(0,0,240,640) mipmapLevel:0];
+      [target getBytes:pixels bytesPerRow:width * 4 fromRegion:MTLRegionMake2D(0,0,width,height) mipmapLevel:0];
       uint8_t digest[32];
-      CC_SHA256(pixels, sizeof(pixels), digest);
+      CC_SHA256(pixels, width * height * 4, digest);
       assert(api->retire(gpu, k));
       assert(fwrite(digest, sizeof(digest), 1, stdout));
       fflush(stdout);

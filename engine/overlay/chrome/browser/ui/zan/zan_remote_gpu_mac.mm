@@ -38,7 +38,7 @@ uint32_t EnabledKinds() {
   if (!gpu::ZanUIEnabled())
     return 0;
   // Add a kind here only when its Views host has migrated.
-  constexpr uint32_t kMigrated = ZAN_REMOTE_SIDEBAR;
+  constexpr uint32_t kMigrated = ZAN_REMOTE_SIDEBAR | ZAN_REMOTE_OVERLAY;
   return gpu::ZanAllSurfacesEnabled() ? kMigrated : ZAN_REMOTE_SIDEBAR;
 }
 
@@ -103,8 +103,11 @@ class RemoteHost final : public gpu::mojom::ZanFrameClient,
     auto& s = surfaces_[id];
     auto* parent = host ? host->layer() : nullptr;
     if (parent != s.layer.parent()) {
-      if (auto* old = s.layer.parent())
+      if (auto* old = s.layer.parent()) {
+        s.dirty = true;
         old->Remove(&s.layer);
+        s.layer.ClearTexture();
+      }
       if (parent) {
         parent->Add(&s.layer);
         s.layer.SetFillsBoundsOpaquely(false);
@@ -439,6 +442,7 @@ ZanInvarLoader* ZanInvarLoader::ForSurface(std::string_view kind) {
   if (!loader->attempted_) {
     loader->attempted_ = true;
     if (auto* api = RemoteHost::Get().Start(mask)) {
+      loader->capabilities_ = ZAN_INVAR_CAP_OVERLAY_DELTA;
       loader->attach_ = api->attach;
       loader->attach_ex_ = api->attach_ex;
       loader->native_view_ = api->view;
