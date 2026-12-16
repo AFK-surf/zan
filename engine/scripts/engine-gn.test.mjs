@@ -7,6 +7,11 @@ import { fileURLToPath } from "node:url";
 
 const scriptDir = path.dirname(fileURLToPath(import.meta.url));
 
+test("Zan builds exclude Chromium's field trial testing config", () => {
+  const common = fs.readFileSync(path.join(scriptDir, "../gn/common.gn"), "utf8");
+  assert.match(common, /^disable_fieldtrial_testing_config = true$/m);
+});
+
 test("Windows ships one renderer: win.gn turns off the separate chrome_renderer.dll", () => {
   const gnDir = path.join(scriptDir, "..", "gn");
   assert.match(fs.readFileSync(path.join(gnDir, "win.gn"), "utf8"), /^enable_separate_renderer_binary = false$/m);

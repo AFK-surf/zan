@@ -1,5 +1,7 @@
 is_debug = false
 is_official_build = false
+# Keep Chromium's test experiments out of Zan builds.
+disable_fieldtrial_testing_config = true
 is_component_build = false
 dcheck_always_on = false
 symbol_level = 0

@@ -296,13 +296,24 @@ esac
   const env = { ...process.env, PATH: `${bin}:${process.env.PATH}`, GITHUB_STEP_SUMMARY: "", ZAN_GCS_ENDPOINT: `http://127.0.0.1:${server.address().port}` };
   try {
     const { spawn } = await import("node:child_process");
-    const child = spawn(process.execPath, [path.join(scriptDir, "gcp-win-incremental.mjs"), "--run-id", "cancel1"], { env, stdio: ["ignore", "pipe", "pipe"] });
+    // Exercise cancellation even when the checkout's GN args differ from the warm snapshot.
+    const child = spawn(process.execPath, [path.join(scriptDir, "gcp-win-incremental.mjs"), "--head", loadPin().base.zanCommit, "--run-id", "cancel1"], { env, stdio: ["ignore", "pipe", "pipe"] });
+    const exited = new Promise((r) => child.once("exit", r));
     let out = "";
+    let err = "";
     child.stdout.on("data", (d) => (out += d));
-    for (let i = 0; i < 200 && !fs.existsSync(path.join(bin, "creating")); i++) await new Promise((r) => setTimeout(r, 100));
-    child.kill("SIGTERM");
-    const code = await new Promise((r) => child.on("exit", r));
-    assert.equal(code, 143, out);
+    child.stderr.on("data", (d) => (err += d));
+    const creating = path.join(bin, "creating");
+    for (let i = 0; i < 200 && child.exitCode === null && child.signalCode === null && !fs.existsSync(creating); i++) {
+      await new Promise((r) => setTimeout(r, 100));
+    }
+    try {
+      assert.ok(fs.existsSync(creating), `instances create never started\n${out}${err}`);
+    } finally {
+      if (child.exitCode === null && child.signalCode === null) child.kill("SIGTERM");
+      await exited;
+    }
+    assert.equal(child.exitCode, 143, out + err);
     const calls = fs.readFileSync(log, "utf8");
     assert.match(calls, /compute instances delete zan-ci-cancel1 /);
     assert.match(calls, /compute disks delete zan-ci-cancel1 /);
@@ -561,13 +572,17 @@ esac
     `);
     nodeArgs.push("--import", clock);
   }
-  const child = spawn(process.execPath, [...nodeArgs, path.join(scriptDir, "gcp-win-incremental.mjs"), "--run-id", "h1", ...args], { env, stdio: ["ignore", "pipe", "pipe"] });
+  const child = spawn(process.execPath, [...nodeArgs, path.join(scriptDir, "gcp-win-incremental.mjs"), "--head", loadPin().base.zanCommit, "--run-id", "h1", ...args], { env, stdio: ["ignore", "pipe", "pipe"] });
+  const exited = new Promise((r) => child.once("exit", r));
   let out = "";
+  let err = "";
   child.stdout.on("data", (d) => (out += d));
+  child.stderr.on("data", (d) => (err += d));
   const waitFor = async (file) => {
-    for (let i = 0; i < 300 && !fs.existsSync(path.join(bin, file)); i++) await new Promise((r) => setTimeout(r, 50));
+    for (let i = 0; i < 300 && child.exitCode === null && child.signalCode === null && !fs.existsSync(path.join(bin, file)); i++) {
+      await new Promise((r) => setTimeout(r, 50));
+    }
   };
-  const exited = new Promise((r) => child.on("exit", r));
   return {
     child,
     waitFor,
@@ -577,7 +592,7 @@ esac
       const calls = fs.existsSync(log) ? fs.readFileSync(log, "utf8") : "";
       server.close();
       fs.rmSync(bin, { recursive: true, force: true });
-      return { code, out, calls, gcs };
+      return { code, out: out + err, calls, gcs };
     },
   };
 }
