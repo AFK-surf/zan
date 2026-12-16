@@ -34,11 +34,16 @@ auto SplitStringPiece(std::string_view list, const char*, int, int) {
 }
 struct CommandLine {
   bool disabled = false;
+  bool enable_trial_config = false;
   std::map<int, std::string> args;
   static CommandLine* ForCurrentProcess() { static CommandLine cl; return &cl; }
   bool HasSwitch(std::string_view s) const { return disabled && s=="disable-zan-shell"; }
   std::string GetSwitchValueASCII(int k) { return args[k]; }
   void RemoveSwitch(int k) { args.erase(k); }
+  void RemoveSwitch(std::string_view key) {
+    assert(key == "enable-field-trial-config");
+    enable_trial_config = false;
+  }
   void AppendSwitchASCII(int k, std::string v) { assert(args.emplace(k, v).second); }
 };
 }
@@ -54,7 +59,8 @@ int main() {
   assert(cl.args.empty());
   const std::string blocked =
       "WebUIOmniboxAimPopup,WebUIOmniboxPopup,AimEnabled,"
-      "AimServerEligibilityEnabled,AimServerRequestOnStartupEnabled,NtpComposebox";
+      "AimServerEligibilityEnabled,AimServerRequestOnStartupEnabled,NtpComposebox,"
+      "OmniboxEverywhere,IPH_OmniboxEverywhereLensPromo";
   cl.disabled = false;
   startup(true);
   assert(cl.args[1]=="PreloadTopChromeWebUI,Prewarm,TransientKeepAlivePolicy," + blocked);
@@ -62,6 +68,18 @@ int main() {
   auto original = cl.args;
   startup(true);
   assert(original==cl.args);
+  cl.args = {{0, "OmniboxEverywhere"}};
+  cl.enable_trial_config = true;
+  original = cl.args;
+  startup(false);
+  assert(cl.enable_trial_config && cl.args == original);
+  cl.disabled = true;
+  startup(true);
+  assert(cl.enable_trial_config && cl.args == original);
+  cl.disabled = false;
+  startup(true);
+  assert(!cl.enable_trial_config);
+  assert(cl.args[1] == "PreloadTopChromeWebUI,Prewarm,TransientKeepAlivePolicy," + blocked);
   cl.args[0]="Prewarm<Study,TransientKeepAlivePolicy:count/1,PreloadTopChromeWebUILessNavigations";
   cl.args[1]="Other,OverlayScrollbar";
   startup(true);
@@ -77,18 +95,20 @@ int main() {
   startup(true);
   assert(cl.args[1] == "NtpComposeboxExtra,WebUIOmniboxAimPopup<Study,"
                        "WebUIOmniboxPopup,AimEnabled,AimServerEligibilityEnabled,"
-                       "AimServerRequestOnStartupEnabled,NtpComposebox");
+                       "AimServerRequestOnStartupEnabled,NtpComposebox,"
+                       "OmniboxEverywhere,IPH_OmniboxEverywhereLensPromo");
   original = cl.args;
   startup(true);
   assert(original == cl.args);
   cl.args[0] = "*Prewarm,*BrowserInitiatedAutomaticPictureInPicture";
   cl.args[1] = "*PreloadTopChromeWebUI,*TransientKeepAlivePolicy,*AimEnabled,"
-               "*NtpComposebox<Study,*Unrelated";
+               "*NtpComposebox<Study,*OmniboxEverywhere<Study,*Unrelated";
   startup(true);
   assert(cl.args[0] == "*Prewarm,*BrowserInitiatedAutomaticPictureInPicture,OverlayScrollbar:mode/device");
   assert(cl.args[1] == "*PreloadTopChromeWebUI,*TransientKeepAlivePolicy,AimEnabled,"
-                       "NtpComposebox<Study,*Unrelated,WebUIOmniboxAimPopup,WebUIOmniboxPopup,"
-                       "AimServerEligibilityEnabled,AimServerRequestOnStartupEnabled");
+                       "NtpComposebox<Study,OmniboxEverywhere<Study,*Unrelated,"
+                       "WebUIOmniboxAimPopup,WebUIOmniboxPopup,AimServerEligibilityEnabled,"
+                       "AimServerRequestOnStartupEnabled,IPH_OmniboxEverywhereLensPromo");
   original = cl.args;
   startup(true);
   assert(original == cl.args);

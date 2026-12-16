@@ -13,7 +13,7 @@ index f935dbad049bd60e39ebe19f1beb485339f4fc43..6d3e24d26396082df27e4f8a4a851654
  #else
    // Crash outside official builds (outside user-facing builds) to detect
 diff --git a/chrome/app/chrome_main_delegate.cc b/chrome/app/chrome_main_delegate.cc
-index ca52815ca277e192e29cd1b90f7480ea09439ed4..e5c81b7154069b18bba1e51b3f02458797ba404f 100644
+index ca52815ca277e192e29cd1b90f7480ea09439ed4..1dc456dc8b48d5ecdc34f4082fb3b13a275244ab 100644
 --- a/chrome/app/chrome_main_delegate.cc
 +++ b/chrome/app/chrome_main_delegate.cc
 @@ -11,7 +11,9 @@
@@ -26,7 +26,7 @@ index ca52815ca277e192e29cd1b90f7480ea09439ed4..e5c81b7154069b18bba1e51b3f024587
  #include "base/compiler_specific.h"
  #include "base/cpu.h"
  #include "base/dcheck_is_on.h"
-@@ -1270,6 +1272,88 @@ std::optional<int> ChromeMainDelegate::BasicStartupComplete() {
+@@ -1270,6 +1272,91 @@ std::optional<int> ChromeMainDelegate::BasicStartupComplete() {
  
  #if !defined(BUILDING_CHROME_RENDERER)
    const bool is_browser = !command_line.HasSwitch(switches::kProcessType);
@@ -34,6 +34,8 @@ index ca52815ca277e192e29cd1b90f7480ea09439ed4..e5c81b7154069b18bba1e51b3f024587
 +  // and (on Windows) device-respecting Fluent OverlayScrollbar unless disabled.
 +  if (is_browser && !command_line.HasSwitch("disable-zan-shell")) {
 +    auto* mutable_cl = base::CommandLine::ForCurrentProcess();
++    // Chromium exits if asked to load a testing config excluded at build time.
++    mutable_cl->RemoveSwitch("enable-field-trial-config");
 +    auto has_feature_token = [](const std::string& list,
 +                                std::string_view target) {
 +      for (std::string_view token : base::SplitStringPiece(
@@ -89,7 +91,8 @@ index ca52815ca277e192e29cd1b90f7480ea09439ed4..e5c81b7154069b18bba1e51b3f024587
 +    for (const char* name : {"WebUIOmniboxAimPopup", "WebUIOmniboxPopup",
 +                             "AimEnabled", "AimServerEligibilityEnabled",
 +                             "AimServerRequestOnStartupEnabled",
-+                             "NtpComposebox"}) {
++                             "NtpComposebox", "OmniboxEverywhere",
++                             "IPH_OmniboxEverywhereLensPromo"}) {
 +      // A leading '*' requests the default, which can be enabled. Strip
 +      // it only for mandatory disables, preserving any trial suffix.
 +      for (std::string_view token : base::SplitStringPiece(
