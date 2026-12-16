@@ -36,7 +36,7 @@
 #include "ui/compositor/compositor_observer.h"
 #include "ui/compositor/layer_solid_color.h"
 #include "ui/compositor/layer_with_external_texture.h"
-#include "ui/gfx/geometry/size_conversions.h"
+#include "ui/gfx/geometry/size.h"
 #include "ui/gfx/presentation_feedback.h"
 #include "ui/views/controls/native/native_view_host.h"
 
@@ -335,9 +335,13 @@ class RemoteHost final : public gpu::mojom::ZanFrameClient,
     auto get = reinterpret_cast<const ZanRemoteApi* (*)()>(
         dlsym(library, "zan_remote_v1"));
     auto* api = get ? get() : nullptr;
-    const int level = api ? api->start(this, Wake, Packet, epoch_, kinds) : 0;
+    if (!api || !api->start)
+      return nullptr;
+    const int level = api->start(this, Wake, Packet, epoch_, kinds);
     if (level <= 0)
       return nullptr;
+    if (level >= ZAN_REMOTE_WITH_DIAGNOSTICS)
+      ZanInvarLoader::Get()->BindDiagnostics(api->diagnostics);
     receipts_ =
         (kinds & ZAN_REMOTE_PEEK_RAIL) && level >= ZAN_REMOTE_WITH_RECEIPTS;
     if (receipts_)
@@ -589,8 +593,11 @@ class RemoteHost final : public gpu::mojom::ZanFrameClient,
     slot.shade = region.shade;
     slot.ticket = s.watch ? s.watch->ticket() : 0;
     if (!slot.image) {
+      const gfx::Size pixels(
+          ZanRemotePixelExtent(target.x(), target.width(), s.scale),
+          ZanRemotePixelExtent(target.y(), target.height(), s.scale));
       gpu::SharedImageInfo info(viz::SinglePlaneFormat::kBGRA_8888,
-          gfx::ScaleToCeiledSize(s.target.size(), s.scale), gfx::ColorSpace::CreateSRGB(),
+          pixels, gfx::ColorSpace::CreateSRGB(),
           kTopLeft_GrSurfaceOrigin, kPremul_SkAlphaType,
           gpu::SHARED_IMAGE_USAGE_DISPLAY_READ | gpu::SHARED_IMAGE_USAGE_WEBGPU_WRITE |
               gpu::SHARED_IMAGE_USAGE_SCANOUT,

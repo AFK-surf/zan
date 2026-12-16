@@ -193,34 +193,50 @@ bool ZanInvarLoader::EnsureLoaded() {
                         &capabilities_fn_);
   capabilities_ = capabilities_fn_ ? capabilities_fn_() : 0u;
 
-  zan_diag_setup_fn setup = nullptr;
-  if (ResolveOptionalSymbol(lib_handle_, "zan_diag_setup_v1", &setup) &&
-      ResolveOptionalSymbol(lib_handle_, "zan_diag_event_v1", &diagnostic_event_)) {
-    ResolveOptionalSymbol(lib_handle_, "zan_diag_mark_v1", &mark_);
-    ResolveOptionalSymbol(lib_handle_, "zan_diag_action_v1", &diagnostic_action_);
-    ResolveOptionalSymbol(lib_handle_, "zan_diag_heartbeat_v2", &heartbeat_);
-    const auto db = crash_reporter::GetCrashpadDatabasePath();
-    const auto* command = base::CommandLine::ForCurrentProcess();
-    if (!command->HasSwitch("zan-disable-process-probes"))
-      ResolveOptionalSymbol(lib_handle_, "zan_diag_child_v1", &child_event_);
-    const uint32_t diagnostics =
-        (heartbeat_ && !command->HasSwitch("zan-disable-ui-heartbeat") ? 1u : 0u) |
-        (child_event_ ? 6u : 0u);
-    setup(db ? db->AsUTF8Unsafe().c_str() : nullptr,
-          diagnostics);
-    // Direct URL launches are observable here without persisting an argument.
-    // Warm launches without an explicit source remain unknown.
-    const auto args = base::CommandLine::ForCurrentProcess()->GetArgs();
-    const bool external = std::ranges::any_of(args, [](const auto& arg) {
-      return base::StartsWith(arg, FILE_PATH_LITERAL("https://")) ||
-             base::StartsWith(arg, FILE_PATH_LITERAL("http://"));
-    });
-    MarkAction(external ? 5 : 9);
+  ZanDiagApi api = {};
+  if (ResolveOptionalSymbol(lib_handle_, "zan_diag_setup_v1", &api.setup) &&
+      ResolveOptionalSymbol(lib_handle_, "zan_diag_event_v1", &api.event)) {
+    ResolveOptionalSymbol(lib_handle_, "zan_diag_mark_v1", &api.mark);
+    ResolveOptionalSymbol(lib_handle_, "zan_diag_action_v1", &api.action);
+    ResolveOptionalSymbol(lib_handle_, "zan_diag_heartbeat_v2", &api.heartbeat);
+    ResolveOptionalSymbol(lib_handle_, "zan_diag_child_v1", &api.child);
+    BindDiagnostics(api);
   }
   loaded_ = true;
   LOG(INFO) << "[zan-invar] loaded native GPU shell from "
             << lib_path.AsUTF8Unsafe();
   return true;
+}
+
+void ZanInvarLoader::BindDiagnostics(const ZanDiagApi& api) {
+  if (!api.setup || !api.event)
+    return;
+  // Both libraries may show diagnostics in mixed mode. Configure each, but
+  // keep action marks and child events on the sink retained by the watchdog.
+  const auto* command = base::CommandLine::ForCurrentProcess();
+  const bool first = !diagnostic_event_;
+  if (first) {
+    diagnostic_event_ = api.event;
+    mark_ = api.mark;
+    diagnostic_action_ = api.action;
+    heartbeat_ = api.heartbeat;
+    if (!command->HasSwitch("zan-disable-process-probes"))
+      child_event_ = api.child;
+  }
+  const uint32_t diagnostics =
+      (heartbeat_ && !command->HasSwitch("zan-disable-ui-heartbeat") ? 1u : 0u) |
+      (child_event_ ? 6u : 0u);
+  const auto db = crash_reporter::GetCrashpadDatabasePath();
+  api.setup(db ? db->AsUTF8Unsafe().c_str() : nullptr, diagnostics);
+  if (!first)
+    return;
+  // Direct URL launches are observable here without persisting an argument.
+  // Warm launches without an explicit source remain unknown.
+  const bool external = std::ranges::any_of(command->GetArgs(), [](const auto& arg) {
+    return base::StartsWith(arg, FILE_PATH_LITERAL("https://")) ||
+           base::StartsWith(arg, FILE_PATH_LITERAL("http://"));
+  });
+  MarkAction(external ? 5 : 9);
 }
 
 }  // namespace zan

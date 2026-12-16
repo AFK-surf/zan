@@ -3,6 +3,7 @@
 #include <dlfcn.h>
 #include <mach/mach.h>
 #include "zan_remote_api.h"
+#include "zan_invar_clip_mac.h"
 #include "iv_gpu.h"
 
 @interface TestWheel : NSEvent
@@ -219,8 +220,10 @@ static ZanRemoteRegion layout_frame(double ms, ZanRemoteRegion target) {
   assert(iv_wire_decode(packet.bytes, packet.length, &base, &frame, instances,
                         sizeof(instances) / sizeof(float)) == IV_OK);
   if (!base.serial) assert(frame.flags == 3);
-  assert(frame.origin_x == target.x && frame.origin_y == target.y);
-  assert(frame.width == target.width * 2 && frame.height == target.height * 2);
+  assert(fabs(frame.origin_x * frame.scale - floor(target.x * (double)frame.scale)) < 0.001);
+  assert(fabs(frame.origin_y * frame.scale - floor(target.y * (double)frame.scale)) < 0.001);
+  assert(frame.width == ZanRemotePixelExtent(target.x, target.width, frame.scale));
+  assert(frame.height == ZanRemotePixelExtent(target.y, target.height, frame.scale));
   base.serial = frame.serial;
   base.atlas_generation = frame.atlas_generation;
   packet = nil;
@@ -228,10 +231,40 @@ static ZanRemoteRegion layout_frame(double ms, ZanRemoteRegion target) {
   return api->region(1);
 }
 
+static void test_scales(void) {
+  ZanInvarHostVtable host = {.struct_size = sizeof(host), .invoke_json = invoke};
+  assert(api->attach("overlay", 7, 1, &host, NULL) == 1);
+  NSView *box = (__bridge NSView *)api->view(1);
+  double ms = NSProcessInfo.processInfo.systemUptime * 1000;
+  show(@"settings", 1, NO);
+  for (NSNumber *invalid in @[@0, @(-1), @(NAN), @(INFINITY), @(-INFINITY), @17]) {
+    assert(!api->resize(1, 1440, 840, invalid.doubleValue));
+  }
+  for (NSNumber *factor in @[@1, @2, @3, @1.25, @1.5, @1.3, @1.08]) {
+    double scale = factor.floatValue;
+    int width = scale == 1.08f ? 1438 : 1440;
+    box.frame = NSMakeRect(0, 0, width, 840);
+    ZanRemoteRegion full = {0, 0, width, 840, 0};
+    assert(api->resize(1, width, 840, scale));
+    ZanRemoteRegion crop = layout_frame(ms += 400, full);
+    assert(frame.scale == scale);
+    assert(crop.width > 0 && crop.height > 0 && crop.shade);
+    assert(crop.x >= 0 && crop.y >= 0 && crop.x + crop.width <= width && crop.y + crop.height <= 840);
+    assert(crop.width < width && crop.height < 840);
+    assert(fmod(floor(crop.x * scale), 16) == 0 && fmod(floor(crop.y * scale), 16) == 0);
+    assert(api->resize_region(1, width, 840, scale, crop));
+    ZanRemoteRegion next = layout_frame(ms += 400, crop);
+    assert(next.x == crop.x && next.y == crop.y && next.width == crop.width && next.height == crop.height);
+    printf("REMOTE_SCALE_OK %gx %d,%d %dx%d => %ux%u px\n", scale, crop.x, crop.y,
+           crop.width, crop.height, frame.width, frame.height);
+  }
+  api->detach(1);
+}
+
 static void test_regions(NSView *box, double ms) {
   box.frame = NSMakeRect(0, 0, 1440, 840);
-  assert(api->resize(1, 1440, 840, 2));
   ZanRemoteRegion full = {0, 0, 1440, 840, 0};
+  assert(api->resize(1, 1440, 840, 2));
   ZanRemoteRegion r = layout_frame(ms, full);
   unsigned seq = 2;
   for (NSString *intent in @[@"settings", @"navigate", @"command"]) {
@@ -313,6 +346,16 @@ static void test_overlay(const char *exe, const char *lib) {
   NSData *replayed = draw_at("settings-replay", sample);
   assert([settings isEqual:replayed]);
   assert(frame.flags == 3 && lease.serial == 1 && v.accessibilityChildren.count);
+  // The Settings card (16,108,668,624) plus shadow reaches both side edges.
+  // The full-frame fallback must submit to Metal with the host's allocation.
+  box.frame = NSMakeRect(0, 0, 700, 840);
+  const float scale = 1.08f;
+  assert(api->resize(1, 700, 840, scale));
+  sample += 400;
+  drawSizeAt("settings-edge", ZanRemotePixelExtent(0, 700, scale),
+             ZanRemotePixelExtent(0, 840, scale), sample);
+  assert(!api->region(1).width && frame.scale == scale);
+  assert(frame.width == 757 && frame.height == 908);
   [requests.fileHandleForWriting closeFile];
   [task waitUntilExit];
   assert(task.terminationStatus == 0);
@@ -497,20 +540,63 @@ static void cards(const ZanInvarHostVtable *host) {
   puts("REMOTE_CARDS_OK click-through, action hit, no activation, movement, DPI and detach");
 }
 
+static void test_diagnostics(NSString *arg) {
+  const ZanDiagApi *d = &api->diagnostics;
+  assert(d->setup && d->event && d->mark && d->action && d->heartbeat && d->child);
+  d->setup(NULL, 7);
+  d->mark(4);
+  assert(d->action() == 4);
+  int64_t now = NSDate.date.timeIntervalSince1970 * 1000;
+  ZanDiagEvent e = {.utc_ms = now, .sequence = 1, .duration_us = 500000,
+                    .kind = 1, .phase = 2, .action = d->action()};
+  d->heartbeat(&e, 1000, now - 501);
+  e.kind = 2;
+  d->child(&e);
+  e.kind = 3;
+  d->child(&e);
+  NSString *root = [arg substringFromIndex:@"--user-data-dir=".length];
+  NSString *file = [root stringByAppendingFormat:@"/Diagnostics/v1/engine-%lld.jsonl", now / 86400000 % 7];
+  NSString *log = nil;
+  for (int i = 0; i < 200; ++i) {
+    log = [NSString stringWithContentsOfFile:file encoding:NSUTF8StringEncoding error:nil];
+    if ([log containsString:@",500000,3,2,4,0]"]) break;
+    [NSThread sleepForTimeInterval:0.01];
+  }
+  assert([log containsString:@",500000,1,2,4,0,1000,"]);
+  assert([log containsString:@",500000,2,2,4,0]"]);
+  assert([log containsString:@",500000,3,2,4,0]"]);
+  graphics();
+  puts("REMOTE_DIAGNOSTICS_OK action, UI heartbeat, GPU and renderer events");
+}
+
 int main(int argc, char **argv) {
   @autoreleasepool {
     setbuf(stdout, NULL);
-    assert(argc == 4);
+    assert(argc == 3 || argc == 4);
     void *lib = dlopen(argv[1], RTLD_NOW | RTLD_LOCAL);
     assert(lib);
     const ZanRemoteApi *(*get)(void) = dlsym(lib, "zan_remote_v1");
     assert(get);
     api = get();
     assert(api->start(NULL, wake, enqueue, 1, ZAN_REMOTE_SIDEBAR | ZAN_REMOTE_TOAST |
-                      ZAN_REMOTE_OVERLAY | ZAN_REMOTE_PEEK_RAIL) == ZAN_REMOTE_WITH_RECEIPTS);
+                      ZAN_REMOTE_OVERLAY | ZAN_REMOTE_PEEK_RAIL) == ZAN_REMOTE_WITH_DIAGNOSTICS);
     ZanInvarHostVtable host = {.struct_size = sizeof(host)};
     assert(api->attach("sidebar", 7, 0, &host, NULL) == 1);
     NSView *box = (__bridge NSView *)api->view(1);
+    if (argc == 3) {
+      ZanApplyNativeClip(box, 12);
+      assert(!box.wantsLayer && !box.layer);
+      api->detach(1);
+      test_scales();
+      test_diagnostics(@(argv[2]));
+      NSView *local = [NSView new];
+      ZanApplyNativeClip(local, 12);
+      assert(local.layer.cornerRadius == 12 && local.layer.masksToBounds);
+      ZanApplyNativeClip(local, 0);
+      assert(!local.layer.cornerRadius && !local.layer.masksToBounds);
+      puts("REMOTE_CLIP_OK input box stays layerless, local clip applies and resets");
+      return 0;
+    }
     box.frame = NSMakeRect(0,0,240,640);
     assert(api->resize(1, 240, 640, 1));
     NSView<NSTextInputClient> *v = (id)box.subviews.lastObject;

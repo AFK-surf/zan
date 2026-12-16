@@ -16,7 +16,10 @@ def section(start, end):
 
 
 cpp = r'''
+#include <algorithm>
 #include <atomic>
+#include <string>
+#include <string_view>
 #include <cassert>
 #include <compare>
 #include <cstdint>
@@ -118,17 +121,34 @@ cpp += section('class ProbeCadence', 'class Monitor :')
 cpp += r'''
 int timer_starts = 0;
 void SetChildMonitoringActive(bool active) { if (active) ++timer_starts; }
-struct Switches { bool disabled; bool HasSwitch(const char*) const { return disabled; } };
+#define FILE_PATH_LITERAL(x) x
+namespace base {
+struct CommandLine {
+  bool probes_off = false, heartbeat_off = false;
+  static CommandLine* ForCurrentProcess() { static CommandLine instance; return &instance; }
+  bool HasSwitch(std::string_view name) const {
+    return name == "zan-disable-process-probes" ? probes_off : heartbeat_off;
+  }
+  std::vector<std::string> GetArgs() const { return {"https://example.org"}; }
+};
+bool StartsWith(std::string_view text, std::string_view prefix) { return text.starts_with(prefix); }
+}
+namespace crash_reporter {
+struct Path { std::string AsUTF8Unsafe() const { return "db"; } };
+std::optional<Path> GetCrashpadDatabasePath() { return Path{}; }
+}
+uint32_t caps = 0, scene = 0;
 struct Feature {
-  void* lib_handle_ = nullptr;
-  bool child_event_ = false;
-  void ResolveOptionalSymbol(void*, const char*, bool* slot) { *slot = true; }
-  bool child_event() { return child_event_; }
-  void load(const Switches* command) {
+  zan_diag_event_fn diagnostic_event_ = nullptr, child_event_ = nullptr;
+  zan_diag_heartbeat_fn heartbeat_ = nullptr;
+  zan_diag_action_fn diagnostic_action_ = nullptr;
+  void (*mark_)(uint32_t) = nullptr;
+  void MarkAction(uint32_t action) { if (mark_) mark_(action); }
+  auto child_event() { return child_event_; }
 '''
-cpp += loader[loader.index('    if (!command->HasSwitch("zan-disable-process-probes")'):
-              loader.index('    const uint32_t diagnostics =')]
-cpp += "} void sync(bool foreground) { auto* loader = this;\n"
+start = loader.index('void ZanInvarLoader::BindDiagnostics(')
+cpp += loader[start:loader.index('\n}', start)+2].replace('ZanInvarLoader::', '')
+cpp += "\nvoid sync(bool foreground) { auto* loader = this;\n"
 cpp += routing[routing.index('    if (loader->child_event())'):routing.index('    if (!foreground')]
 cpp += r'''} };
 void reset() { ticks=1000; clock_valid=browser_clear=child_clear=true; events.clear(); }
@@ -155,11 +175,31 @@ int main() {
              ticks+=4000000; t.peer_.p->Ack(); interrupted();
              t.Stop(); t.CheckPending(); }
   reset();
-  Switches off{true}, on{false};
-  Feature disabled, enabled;
-  disabled.load(&off); disabled.sync(true); disabled.sync(false);
-  assert(!disabled.child_event() && timer_starts == 0 && events.empty());
-  enabled.load(&on); enabled.sync(true); assert(enabled.child_event() && timer_starts == 1);
+  ZanDiagApi api = {
+    [](const char* db, uint32_t c){ assert(std::string_view(db)=="db"); caps=c; },
+    [](const ZanDiagEvent*){}, [](uint32_t s){ scene=s; }, [](){ return scene; },
+    [](const ZanDiagEvent*, int64_t, int64_t){}, [](const ZanDiagEvent*){}
+  };
+  auto* command = base::CommandLine::ForCurrentProcess();
+  Feature disabled, enabled, no_heartbeat;
+  command->probes_off = true;
+  disabled.BindDiagnostics(api); disabled.sync(true); disabled.sync(false);
+  assert(caps==1 && !disabled.child_event() && timer_starts==0 && events.empty());
+  command->probes_off = false;
+  command->heartbeat_off = true;
+  no_heartbeat.BindDiagnostics(api); assert(caps==6);
+  command->heartbeat_off = false;
+  enabled.BindDiagnostics(api); enabled.sync(true);
+  assert(caps==7 && enabled.child_event()==api.child && timer_starts==1);
+  assert(enabled.heartbeat_==api.heartbeat && enabled.diagnostic_action_()==5);
+  enabled.MarkAction(4);
+  ZanDiagApi other = api;
+  other.mark = nullptr;
+  other.child = nullptr;
+  caps = 0;
+  enabled.BindDiagnostics(other);
+  assert(caps==7 && enabled.child_event()==api.child && enabled.diagnostic_action_()==4);
+  enabled.MarkAction(1); assert(enabled.diagnostic_action_()==1);
   reset(); { Target t; armed(t); ticks+=8000000; clock_valid=false; t.peer_.p->Ack(); interrupted(); }
   reset(); { Target t; armed(t); ticks+=3300000; t.Visit();
              t.RenderProcessExited(nullptr,{true}); interrupted(); }

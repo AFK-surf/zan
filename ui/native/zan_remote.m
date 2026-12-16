@@ -9,6 +9,7 @@
 @property int surface;
 @property NSSize layout;
 @property double scale;
+@property BOOL overlay;
 @property ZanRemoteRegion region;
 @end
 @implementation ZanRemoteBox
@@ -31,22 +32,52 @@ static ZanRemoteBox *parent;
 static ZanRemotePacket submit;
 static uint32_t allowed;
 
-// Keep the shader's 16-pixel screen phase through movement and scaling.
+// Keep the shader's 16-pixel phase at the near edge and choose crops that
+// also fit older hosts allocating ceilf(size * scale).
+static int card_axis(double lo, double hi, double limit, double scale, int *origin, int *size) {
+  if (!(lo < limit && hi > 0 && limit <= 0x1p24) || !isfinite(hi)) return 0;
+  lo = fmax(0, lo);
+  hi = fmin(limit, hi);
+  // Common scales have a short exact period in points (16 at 3x, 32 at 1.5x).
+  for (int step = 1; step <= 64; step *= 2) {
+    if (fmod(step * scale, 16) != 0) continue;
+    *origin = floor(lo / step) * step;
+    *size = fmin(limit, ceil(hi / step) * step) - *origin;
+    return *size > 0;
+  }
+  // Other fractional scales may have no short integral period. Walk back
+  // by whole shader tiles, bounded by Invar's maximum texture dimension.
+  const double edge = ceil(hi);
+  for (double px = floor(lo * scale / 16) * 16; px >= 0; px -= 16) {
+    double start = ceil(px / scale);
+    if (start > lo || floor(start * scale) != px) continue;
+    // A float product may round down to an integer where Invar's double
+    // product rounds up. One more point can recover that pixel.
+    for (double end = edge; end <= limit && end <= edge + 1; ++end) {
+      if (ZanRemotePixelExtent(start, end - start, scale) !=
+          ceilf((float)(end - start) * (float)scale)) continue;
+      *origin = start;
+      *size = end - start;
+      return *size > 0;
+    }
+  }
+  return 0;
+}
+
 // The shadow reaches three sigma plus its fall and the opening lift.
 void zan_remote_card(int wid, double x, double y, double w, double h, int alpha, int halo) {
   if (wid <= 0 || wid >= ZAN_MAX_SURFACES) return;
   ZanRemoteBox *box = boxes[wid];
   box.region = (ZanRemoteRegion){0};
   if (!(w > 0 && h > 0) || !isfinite(x) || !isfinite(y) || !isfinite(w) || !isfinite(h)) return;
-  if (box.scale != 1 && box.scale != 2) return;
-  double step = 16 / box.scale;
+  double scale = box.scale;
+  if (!(scale > 0) || !isfinite(scale)) return;
   double margin = halo ? 48 : 38;
-  double left = fmax(0, floor((x - margin) / step) * step);
-  double top = fmax(0, floor((y - margin + 6) / step) * step);
-  double right = fmin(box.layout.width, ceil((x + w + margin) / step) * step);
-  double bottom = fmin(box.layout.height, ceil((y + h + margin + (halo ? 14 : 6)) / step) * step);
-  if (right > left && bottom > top)
-    box.region = (ZanRemoteRegion){left, top, right - left, bottom - top, alpha};
+  ZanRemoteRegion r = {.shade = alpha};
+  if (card_axis(x - margin, x + w + margin, box.layout.width, scale, &r.x, &r.width) &&
+      card_axis(y - margin + 6, y + h + margin + (halo ? 14 : 6),
+                box.layout.height, scale, &r.y, &r.height))
+    box.region = r;
 }
 
 void *zan_remote_parent(void) { return (__bridge void *)parent; }
@@ -65,7 +96,7 @@ static int start(void *ctx, void (*wake)(void *), ZanRemotePacket send, uint64_t
   if (!kinds || !send || iv_remote_configure(&sink, epoch) != IV_OK) return 0;
   submit = send;
   allowed = kinds;
-  return zan_invar_init(ZAN_INVAR_ABI_VERSION) > 0 ? ZAN_REMOTE_WITH_RECEIPTS : 0;
+  return zan_invar_init(ZAN_INVAR_ABI_VERSION) > 0 ? ZAN_REMOTE_WITH_DIAGNOSTICS : 0;
 }
 
 static int permits(const char *kind, uint32_t len) {
@@ -89,6 +120,7 @@ static int attach_ex(const char *kind, uint32_t len, int clear, int flags,
       iv_remote_set_unhandled_key(sid, zan_bridge_on_invar_unhandled_key);
     boxes[sid] = parent;
     parent.surface = sid;
+    parent.overlay = len == 7 && !memcmp(kind, "overlay", 7);
   }
   parent = nil;
   return sid;
@@ -117,18 +149,64 @@ static ZanRemoteRegion region(int sid) {
 
 static int resize_region(int sid, double w, double h, double scale, ZanRemoteRegion r) {
   ZanRemoteBox *box = (__bridge ZanRemoteBox *)view(sid);
-  if (!box) return 0;
+  if (!box || !(scale > 0 && scale <= 16) || !isfinite(scale)) return 0;
   iv_bounds target = {.x = r.x, .y = r.y, .width = r.width, .height = r.height, .scale = scale};
-  if (iv_remote_resize_with_target(sid, w, h, scale, r.width ? &target : NULL) != IV_OK) return 0;
+  // Without a target Invar lays out at ceil(points * scale) / scale. Keep
+  // overlay layout identical before and after binding the cropped texture.
+  if (!r.width && box.overlay) {
+    target.width = w;
+    target.height = h;
+  }
+  if (iv_remote_resize_with_target(sid, w, h, scale, target.width ? &target : NULL) != IV_OK) return 0;
   box.layout = NSMakeSize(w, h);
-  box.scale = scale;
+  box.scale = target.scale;
   return 1;
 }
 
 static int resize(int sid, double w, double h, double scale) {
   return resize_region(sid, w, h, scale, (ZanRemoteRegion){0});
 }
-static int tick(double now) { return iv_remote_tick(now) == IV_OK; }
+// Host invokes can synchronously attach, resize or destroy surfaces. Invar
+// owns the frame until iv_remote_tick returns, even after packet submission.
+static BOOL in_tick;
+static NSMutableArray<void (^)(void)> *pending;
+
+static int zan_remote_defer_invoke(int32_t sid, const ZanHostSlot *closed,
+                                   uint64_t req_id, const char *method,
+                                   int32_t method_len, const char *params,
+                                   int32_t params_len) {
+  if (!in_tick) return 0;
+  ZanRemoteBox *box = boxes[sid];
+  NSData *name = [NSData dataWithBytes:method length:method && method_len > 0 ? method_len : 0];
+  NSData *json = [NSData dataWithBytes:params length:params && params_len > 0 ? params_len : 0];
+  // Only peekRailGone carries a close callback. Its context is the original
+  // integer lease, valid for lookup even if the host has already reused sid.
+  ZanHostSlot kept = closed ? *closed : (ZanHostSlot){0};
+  if (!pending) pending = [NSMutableArray new];
+  [pending addObject:[^{
+    const ZanHostSlot *slot = &kept;
+    if (!kept.active) {
+      if (!box || boxes[sid] != box || !g_hosts[sid].active) return;
+      slot = &g_hosts[sid];
+    }
+    slot->vtable.invoke_json(slot->host_ctx, req_id, name.bytes ?: "", (uint32_t)name.length,
+                             json.bytes ?: "{}", (uint32_t)json.length);
+  } copy]];
+  return 1;
+}
+
+static int tick(double now) {
+  if (in_tick) return 0;
+  in_tick = YES;
+  iv_result result = iv_remote_tick(now);
+  in_tick = NO;
+  while (pending.count) {
+    void (^invoke)(void) = pending.firstObject;
+    [pending removeObjectAtIndex:0];
+    invoke();
+  }
+  return result == IV_OK;
+}
 static int restart(uint64_t epoch) { return iv_remote_restart(epoch) == IV_OK; }
 static void retire(ZanRemoteLease k, int canceled) {
   iv_gpu_lease l = {k.epoch, k.generation, k.serial, k.surface, k.slot};
@@ -141,12 +219,21 @@ static uint64_t presented(ZanRemoteLease k) {
   return iv_remote_take(k.surface);
 }
 
+extern void zan_diag_setup_v1(const char *, uint32_t);
+extern void zan_diag_event_v1(const ZanDiagEvent *);
+extern void zan_diag_mark_v1(uint32_t);
+extern uint32_t zan_diag_action_v1(void);
+extern void zan_diag_heartbeat_v2(const ZanDiagEvent *, int64_t, int64_t);
+extern void zan_diag_child_v1(const ZanDiagEvent *);
+
 __attribute__((visibility("default"))) const ZanRemoteApi *zan_remote_v1(void) {
   static const ZanRemoteApi api = {
     start, attach, attach_ex, view, zan_invar_push_snapshot, zan_invar_invoke_reply,
     zan_invar_set_insets, zan_invar_put_site_icon, detach, resize, tick, restart,
     iv_remote_invalidate, retire, region, resize_region,
-    iv_remote_request, iv_remote_cancel, presented
+    iv_remote_request, iv_remote_cancel, presented,
+    {zan_diag_setup_v1, zan_diag_event_v1, zan_diag_mark_v1, zan_diag_action_v1,
+     zan_diag_heartbeat_v2, zan_diag_child_v1}
   };
   return &api;
 }

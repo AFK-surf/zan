@@ -715,6 +715,13 @@ ZAN_INVAR_EXPORT void zan_invar_put_site_icon(const char* key_utf8,
 
 // ---- Pion -> Chromium Host callbacks ----
 
+#ifdef ZAN_REMOTE
+static int zan_remote_defer_invoke(int32_t sid, const ZanHostSlot* closed,
+                                   uint64_t req_id, const char* method,
+                                   int32_t method_len, const char* params,
+                                   int32_t params_len);
+#endif
+
 void zan_bridge_invoke_json(int32_t surface_id,
                             int64_t req_id,
                             const char* method_utf8,
@@ -734,6 +741,12 @@ void zan_bridge_invoke_json(int32_t surface_id,
               trace_reply_depth ? "reply" : "direct", method_len, method_utf8);
       fclose(trace);
     }
+  }
+#endif
+#ifdef ZAN_REMOTE
+  if (zan_remote_defer_invoke(surface_id, NULL, (uint64_t)req_id, method_utf8,
+                              method_len, params_utf8, params_len)) {
+    return;
   }
 #endif
   g_hosts[surface_id].vtable.invoke_json(
@@ -773,6 +786,12 @@ void zan_bridge_surface_closed(int32_t surface_id,
       method_len <= 0) {
     return;
   }
+#ifdef ZAN_REMOTE
+  if (zan_remote_defer_invoke(surface_id, &kept, 0u, method_utf8, method_len,
+                              params_utf8, params_len)) {
+    return;
+  }
+#endif
   kept.vtable.invoke_json(kept.host_ctx, 0u, method_utf8, (uint32_t)method_len,
                           params_utf8 ? params_utf8 : "{}",
                           params_len > 0 ? (uint32_t)params_len : 0u);

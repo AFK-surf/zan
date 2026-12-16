@@ -33,7 +33,13 @@ echo "Remote: no Metal imports, selectors or duplicate Objective-C classes"
 host=ui/deps/invar/packages/host
 flags=(-fobjc-arc -Wall -Werror -Iengine/overlay -Iengine/overlay/chrome/browser/ui/zan)
 clang "${flags[@]}" -I"$host/remote" ui/scripts/remote_host_test.m "$host/wire/iv_wire.c" \
-  -framework AppKit -framework Foundation -o "$tmp/host"
+  -framework AppKit -framework Foundation -framework QuartzCore -o "$tmp/host"
+"$tmp/host" "$lib" "--user-data-dir=$tmp"
+clang "${flags[@]}" -Iui/deps/invar/packages/host_remote/native ui/scripts/remote_invoke_test.m \
+  -Wl,-dead_strip -framework AppKit -framework Foundation -o "$tmp/invoke"
+"$tmp/invoke"
+clang "${flags[@]}" ui/scripts/remote_reentry_test.m -framework AppKit -framework Foundation -o "$tmp/reentry"
+"$tmp/reentry" "$lib"
 clang "${flags[@]}" ui/scripts/remote_little_zan_test.m -framework AppKit -framework Foundation -o "$tmp/bar"
 "$tmp/bar" "$lib" bar
 "$tmp/bar" "$lib" toolbar
