@@ -7,6 +7,7 @@ from collections.abc import Mapping, Sequence
 from functools import lru_cache
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -27,6 +28,29 @@ def is_clang(compiler: str) -> bool:
     except OSError:
         return False
     return "clang" in proc.stdout.lower()
+
+
+def linker_flags(compiler: str) -> list[str]:
+    """Prefer LLVM's linker only when the driver and linker are available."""
+    directory, name = os.path.split(compiler)
+    if sys.platform == "win32":
+        if directory and name.lower() == "clang++.exe" and os.path.isfile(os.path.join(directory, "lld-link.exe")):
+            return ["-fuse-ld=lld"]
+        return []
+    if not sys.platform.startswith("linux") or name.lower().endswith(".exe") or not is_clang(compiler):
+        return []
+    if directory:
+        sibling = os.path.join(directory, "ld.lld")
+        if os.path.isfile(sibling) and os.access(sibling, os.X_OK):
+            return ["-fuse-ld=lld"]
+    linker = shutil.which("ld.lld")
+    if linker and os.path.isfile(linker) and os.access(linker, os.X_OK):
+        return ["-fuse-ld=lld"]
+    return []
+
+
+def cxx_command(compiler: str) -> list[str]:
+    return [compiler, *linker_flags(compiler)]
 
 
 def is_unix_sanitizer_host() -> bool:
@@ -141,7 +165,7 @@ def compile_and_run(
     compiler = cxx or cxx_compiler()
 
     def _run_in(work: Path) -> str:
-        cmd: list[str] = [compiler, "-std=c++20", "-Wall", "-Wextra", "-Werror"]
+        cmd: list[str] = [*cxx_command(compiler), "-std=c++20", "-Wall", "-Wextra", "-Werror"]
         if unsafe_buffer_usage and is_clang(compiler):
             cmd.append("-Wunsafe-buffer-usage")
         cmd.extend(extra_flags)

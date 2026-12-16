@@ -10,6 +10,7 @@ import sys
 import tarfile
 import tempfile
 import unittest
+from unittest import mock
 
 from run_win_tests import linker_flags
 
@@ -22,6 +23,7 @@ class NativeCI(unittest.TestCase):
         self.addCleanup(tmp.cleanup)
         self.root = Path(tmp.name)
 
+    @mock.patch.object(sys, "platform", "win32")
     def test_linker(self):
         compiler = self.root / "clang++.exe"
         self.assertEqual(linker_flags(str(compiler)), [])
@@ -29,6 +31,11 @@ class NativeCI(unittest.TestCase):
         self.assertEqual(linker_flags(str(compiler)), ["-fuse-ld=lld"])
         self.assertEqual(linker_flags(str(self.root / "cl.exe")), [])
         self.assertEqual(linker_flags("clang++.exe"), [])
+
+        spaced = self.root / "Program Files" / "LLVM"
+        spaced.mkdir(parents=True)
+        (spaced / "lld-link.exe").touch()
+        self.assertEqual(linker_flags(str(spaced / "ClAnG++.EXE")), ["-fuse-ld=lld"])
 
     def test_bad_inventory_never_falls_back_to_test(self):
         path = self.root / "inventory.tsv"

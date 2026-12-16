@@ -5,6 +5,7 @@ from pathlib import Path
 import subprocess
 import tempfile
 
+from cpp_host_harness import cxx_command
 from patch_sources import patch_source
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -57,6 +58,6 @@ if __name__ == "__main__":
         src = Path(work) / "fullscreen_sidebar.cc"
         exe = src.with_suffix("")
         src.write_text(generate(args.chromium_src))
-        subprocess.run([os.environ.get("CXX", "c++"), "-std=c++20",
+        subprocess.run([*cxx_command(os.environ.get("CXX", "c++")), "-std=c++20",
                         "-I" + str(ROOT / "engine/overlay"), str(src), "-o", str(exe)], check=True)
         subprocess.run([str(exe)], check=True)

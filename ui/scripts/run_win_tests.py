@@ -8,6 +8,8 @@ import subprocess
 import sys
 import time
 
+from cpp_host_harness import linker_flags
+
 EXTRA_CC_SRCS = {
     "profile_gate_test.cc": ["engine/overlay/chrome/browser/ui/zan/zan_profile_gate.cc"],
     "peek_motion_policy_test.cc": ["engine/overlay/chrome/browser/ui/zan/zan_peek_motion_policy.cc"],
@@ -36,15 +38,6 @@ def run_cmds(cmds: list[list[str]]) -> tuple[int, str, float]:
             rc = proc.returncode
             break
     return rc, "".join(chunks), time.monotonic() - started
-
-
-def linker_flags(cxx: str) -> list[str]:
-    # The Windows LLVM distribution bundles lld alongside clang++. Keep the
-    # driver's default for other toolchains and partial LLVM installs.
-    directory, name = os.path.split(cxx)
-    if directory and name.lower() == "clang++.exe" and os.path.isfile(os.path.join(directory, "lld-link.exe")):
-        return ["-fuse-ld=lld"]
-    return []
 
 
 def main() -> int:

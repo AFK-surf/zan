@@ -3,6 +3,9 @@ import os
 from pathlib import Path
 import subprocess
 import tempfile
+
+from cpp_host_harness import cxx_command
+
 repo = Path(__file__).resolve().parents[2]
 source_dir = repo / 'engine/overlay/chrome/browser/ui/zan'
 src = (source_dir / 'zan_ui_watchdog.cc').read_text()
@@ -115,5 +118,5 @@ int main(){
 '''
 with tempfile.TemporaryDirectory() as d:
     path=Path(d)/'replay.cc';path.write_text(cpp);exe=path.with_suffix('')
-    subprocess.run([os.environ.get('CXX','c++'),'-std=c++20','-Wall','-Wextra','-Werror','-I',str(source_dir),str(path),'-o',str(exe)],check=True)
+    subprocess.run([*cxx_command(os.environ.get('CXX','c++')),'-std=c++20','-Wall','-Wextra','-Werror','-I',str(source_dir),str(path),'-o',str(exe)],check=True)
     subprocess.run([str(exe)],check=True)

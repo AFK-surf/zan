@@ -23,6 +23,8 @@ import subprocess
 import tempfile
 from pathlib import Path
 
+from cpp_host_harness import cxx_command
+
 ROOT = Path(__file__).resolve().parents[2]
 CXX = os.environ.get("CXX", "clang++")
 EXE_EXT = ".exe" if os.name == "nt" else ""
@@ -144,7 +146,7 @@ def main() -> None:
         cpp_bin = tmp / f"harness{EXE_EXT}"
         cpp_src.write_text(CPP_HARNESS, encoding="utf-8")
         subprocess.check_call([
-            CXX, "-std=c++20", "-Wall", "-Wextra", "-Werror",
+            *cxx_command(CXX), "-std=c++20", "-Wall", "-Wextra", "-Werror",
             f"-I{ROOT / 'engine/overlay'}",
             str(cpp_src), "-o", str(cpp_bin),
         ])
@@ -261,7 +263,7 @@ def main() -> None:
             encoding="utf-8",
         )
         subprocess.check_call([
-            CXX, "-std=c++20", "-Wall", "-Wextra", "-Werror",
+            *cxx_command(CXX), "-std=c++20", "-Wall", "-Wextra", "-Werror",
             f"-I{ROOT / 'engine/overlay'}",
             str(marker_src), "-o", str(marker_bin),
         ])

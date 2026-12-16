@@ -5,7 +5,7 @@ import re
 import subprocess
 from tempfile import TemporaryDirectory
 
-from cpp_host_harness import ZAN_DIR, cxx_compiler, exe_name, extract_slice, sanitizer_flags
+from cpp_host_harness import ZAN_DIR, cxx_command, cxx_compiler, exe_name, extract_slice, sanitizer_flags
 
 SRC = (ZAN_DIR / "zan_invar_sidebar.cc").read_text()
 rpc = extract_slice(SRC, '  if (method == "setTopToolbarVisible")', '  if (method == "setSidebarWidth")')
@@ -258,7 +258,7 @@ with TemporaryDirectory() as directory:
     exe = work / exe_name("toolbar")
     src.write_text(code)
     flags = ["-std=c++20", "-Wall", "-Wextra", "-Werror", *sanitizer_flags()]
-    subprocess.run([cxx_compiler(), *flags, str(src), "-o", str(exe)], check=True)
+    subprocess.run([*cxx_command(cxx_compiler()), *flags, str(src), "-o", str(exe)], check=True)
     for phase in ("save", "restore"):
         subprocess.run([str(exe), phase, directory], check=True)
 print("TOOLBAR_PREFERENCE_PASS two_processes same_profile active_member private fallback")

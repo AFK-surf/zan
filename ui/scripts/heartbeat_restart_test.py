@@ -5,6 +5,8 @@ import os
 import subprocess
 import tempfile
 
+from cpp_host_harness import cxx_command
+
 source = r'''
 #include "desktop.hpp"
 #include <future>
@@ -52,7 +54,7 @@ with tempfile.TemporaryDirectory() as tmp:
     cpp = tmp / 'recorder.cc'
     exe = tmp / 'recorder'
     cpp.write_text(source)
-    subprocess.run([os.environ.get('CXX','c++'), '-std=c++20', '-pthread', '-Wall', '-Wextra', '-Werror', '-I', str(repo/'ui/packages/frame_log'), str(cpp), '-o', str(exe)], check=True)
+    subprocess.run([*cxx_command(os.environ.get('CXX','c++')), '-std=c++20', '-pthread', '-Wall', '-Wextra', '-Werror', '-I', str(repo/'ui/packages/frame_log'), str(cpp), '-o', str(exe)], check=True)
     def launch(path, operation):
         proc = subprocess.run([str(exe), str(path), operation], stdout=subprocess.PIPE, check=False)
         assert proc.returncode == (7 if operation == 'pending-direct-unclean' else 0)
