@@ -6,8 +6,8 @@
 | `public/assets/vendor/gsap-3.15.1.min.js` | GSAP core | npm `gsap@3.15.1`, `dist/gsap.min.js`, unmodified | GSAP Standard “no charge” license, https://gsap.com/standard-license (notice kept in the file) |
 | `public/assets/vendor/ScrollTrigger-3.15.1.min.js` | GSAP ScrollTrigger | npm `gsap@3.15.1`, `dist/ScrollTrigger.min.js`, unmodified | as above |
 
-The logo images (`public/assets/zan-logo-*.webp`, `favicon.svg`, `favicon-32.png`, `apple-touch-icon.png`, `og.jpg`) are
-exported from Zan's logo master, cropped to the lens and scaled; nothing in them is redrawn.
+The logo in `public/assets/zan-logo-*.webp`, `favicon.svg`, `favicon-32.png`, `apple-touch-icon.png` and `og.jpg` uses the
+default Icon Composer export of Zan's cat. The layered source lives in `scripts/release/Zan.icon`.
 
 GSAP is loaded by `app.js` after the page's `load` event and only without `prefers-reduced-motion`; the page is whole
 without it.
