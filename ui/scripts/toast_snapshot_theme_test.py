@@ -130,6 +130,7 @@ namespace zan {{
 class ZanToastWidget {{
  public:
   views::Widget* anchor_widget_ = nullptr;
+  ZanInvarLoader* owner_ = ZanInvarLoader::Get();
   int32_t invar_surface_id_ = 42;
   std::string message_ = "Copied current URL!";
   std::optional<uint32_t> space_frame_argb_;

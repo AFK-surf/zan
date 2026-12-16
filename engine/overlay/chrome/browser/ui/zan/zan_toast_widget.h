@@ -20,6 +20,8 @@ class Widget;
 
 namespace zan {
 
+class ZanInvarLoader;
+
 // Lightweight, non-activating, click-through native GPU toast pill anchored to
 // the top-trailing corner of the active browser window (e.g. "Copied current
 // URL!" on Ctrl+Shift+C / Cmd+Shift+C). Visible UI is rendered 100% by
@@ -76,6 +78,7 @@ class ZanToastWidget : public views::WidgetObserver {
 
   raw_ptr<views::Widget> anchor_widget_ = nullptr;
   std::unique_ptr<views::Widget> widget_;
+  raw_ptr<ZanInvarLoader> owner_ = nullptr;
   raw_ptr<views::NativeViewHost> invar_host_ = nullptr;
   int32_t invar_surface_id_ = -1;
   bool invar_attached_ = false;

@@ -13,6 +13,9 @@
 #include "ui/gfx/geometry/rect.h"
 #include "ui/views/controls/native/native_view_host.h"
 #include "ui/views/widget/widget.h"
+#if BUILDFLAG(IS_MAC)
+#include "chrome/browser/ui/zan/zan_remote_gpu_mac.h"
+#endif
 #if BUILDFLAG(IS_WIN)
 #include "chrome/browser/ui/zan/zan_vsync_pump.h"
 #endif
@@ -28,14 +31,31 @@ constexpr int kCardRoom = 18;
 constexpr int kPopupW = static_cast<int>(kDragCardLandscapeW) + 2 * kCardRoom;
 constexpr int kPopupH = static_cast<int>(kDragCardPortraitH) + 2 * kCardRoom;
 
+ZanInvarLoader* CardLoader() {
+#if BUILDFLAG(IS_MAC)
+  return ZanInvarLoader::ForSurface(kKind);
+#else
+  return ZanInvarLoader::Get();
+#endif
+}
+
 }  // namespace
 
 // static
 bool ZanDragCardWidget::IsAvailable() {
-  ZanInvarLoader* loader = ZanInvarLoader::Get();
-  return IsInvarUiEnabled() && loader->EnsureLoaded() && loader->is_loaded() &&
-         loader->HasCapability(ZAN_INVAR_CAP_DRAG_CARD) &&
-         loader->attach_ex() != nullptr;
+  if (!IsInvarUiEnabled()) {
+    return false;
+  }
+  auto* loader = CardLoader();
+  if (!loader->EnsureLoaded() || !loader->attach_ex()) {
+    return false;
+  }
+#if BUILDFLAG(IS_MAC)
+  if (loader == ZanInvarLoader::RemoteIfLoaded()) {
+    return true;
+  }
+#endif
+  return loader->HasCapability(ZAN_INVAR_CAP_DRAG_CARD);
 }
 
 ZanDragCardWidget::ZanDragCardWidget(views::Widget* parent) : parent_(parent) {
@@ -59,9 +79,8 @@ ZanDragCardWidget::~ZanDragCardWidget() {
 }
 
 void* ZanDragCardWidget::ViewOfId() const {
-  ZanInvarLoader* loader = ZanInvarLoader::Get();
-  return surface_id_ > 0 && loader->is_loaded()
-             ? loader->native_view()(surface_id_)
+  return surface_id_ > 0 && owner_ && owner_->is_loaded()
+             ? owner_->native_view()(surface_id_)
              : nullptr;
 }
 
@@ -101,16 +120,17 @@ bool ZanDragCardWidget::Attach() {
   }
   static const ZanInvarHostVtable vtable = {sizeof(ZanInvarHostVtable), 0u,
                                             nullptr, nullptr, nullptr};
-  ZanInvarLoader* loader = ZanInvarLoader::Get();
-  surface_id_ = loader->attach_ex()(
+  owner_ = CardLoader();
+  surface_id_ = owner_->attach_ex()(
       kKind, static_cast<uint32_t>(sizeof(kKind) - 1), /*clear_bg=*/1,
       ZAN_INVAR_EMBED_NON_ACTIVATING | ZAN_INVAR_EMBED_CLICK_THROUGH,
       &vtable, /*host_ctx=*/nullptr);
   void* nv = ViewOfId();
   if (!nv || !MountPeekRailViewPlatform(host_, nv)) {
     if (surface_id_ > 0) {
-      loader->detach()(surface_id_);
+      owner_->detach()(surface_id_);
     }
+    owner_ = nullptr;
     surface_id_ = -1;
     return false;
   }
@@ -143,7 +163,8 @@ bool ZanDragCardWidget::Show(const gfx::Point& cursor,
   }
   // Shown before the first push (as Peek's rail): a hidden popup may never
   // present a frame.
-  if (!widget_->IsVisible()) {
+  const bool first_show = !widget_->IsVisible();
+  if (first_show) {
     widget_->ShowInactive();
     placed = true;
   }
@@ -155,6 +176,14 @@ bool ZanDragCardWidget::Show(const gfx::Point& cursor,
     // Only once the popup is drawn: on Windows a host not drawn hides Invar's
     // child window (and a move to another display rescales it).
     SyncInvarNativeViewBoundsPlatform(host_, ViewOfId());
+#if BUILDFLAG(IS_MAC)
+    // The card-sized layer follows the popup. Moving it does not rebind
+    // the texture. A display change wakes the host via the native view.
+    if (first_show && owner_ == ZanInvarLoader::RemoteIfLoaded()) {
+      widget_->LayoutRootViewIfNecessary();
+      SyncRemoteLayer(owner_, surface_id_, host_, 0);
+    }
+#endif
 #if BUILDFLAG(IS_WIN)
     ZanWinVsyncPump::Get()->Kick(reinterpret_cast<uint64_t>(this));
 #endif
@@ -173,7 +202,7 @@ bool ZanDragCardWidget::Show(const gfx::Point& cursor,
   if (std::optional<std::string> payload = base::WriteJson(root)) {
     last_card_ = card.Clone();
     last_thumbnail_ = thumbnail;
-    ZanInvarLoader::Get()->push_snapshot()(
+    owner_->push_snapshot()(
         surface_id_, payload->data(), static_cast<uint32_t>(payload->size()));
 #if BUILDFLAG(IS_WIN)
     ZanWinVsyncPump::Get()->Kick(reinterpret_cast<uint64_t>(this));
@@ -191,13 +220,24 @@ void ZanDragCardWidget::End(bool popup_going) {
     ZanWinVsyncPump::Get()->UnregisterSurface(reinterpret_cast<uint64_t>(this));
 #endif
     void* nv = ViewOfId();
-    if (Owns()) {
+    bool owns = Owns();
+#if BUILDFLAG(IS_MAC)
+    // The popup can lose its native parent before its destruction callback.
+    if (owner_ == ZanInvarLoader::RemoteIfLoaded()) {
+      owns = nv && reinterpret_cast<uintptr_t>(nv) == view_;
+    }
+#endif
+    if (owns) {
+#if BUILDFLAG(IS_MAC)
+      SyncRemoteLayer(owner_, surface_id_, nullptr, 0);
+#endif
       UnmountPeekRailViewPlatform(host_, nv);
-      ZanInvarLoader::Get()->detach()(surface_id_);
+      owner_->detach()(surface_id_);
     } else {
       UnmountPeekRailViewPlatform(host_, nullptr);  // only ours let go of
     }
   }
+  owner_ = nullptr;
   surface_id_ = -1;
   view_ = 0;
   last_card_.reset();

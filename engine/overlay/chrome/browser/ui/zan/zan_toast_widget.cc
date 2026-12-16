@@ -30,6 +30,9 @@
 #include "ui/gfx/geometry/rect.h"
 #include "ui/views/controls/native/native_view_host.h"
 #include "ui/views/widget/widget.h"
+#if BUILDFLAG(IS_MAC)
+#include "chrome/browser/ui/zan/zan_remote_gpu_mac.h"
+#endif
 
 namespace zan {
 
@@ -126,6 +129,10 @@ ZanToastWidget::~ZanToastWidget() {
 }
 
 void ZanToastWidget::RegisterActiveToast() {
+  // Only legacy callers reclaim from this list, in their own slot pool.
+  if (owner_ != ZanInvarLoader::Get()) {
+    return;
+  }
   auto& active = ActiveToasts();
   if (std::find(active.begin(), active.end(), this) == active.end()) {
     active.push_back(this);
@@ -153,11 +160,16 @@ bool ZanToastWidget::ReclaimOneToast() {
 
 void ZanToastWidget::DetachInvarSurface() {
   UnregisterActiveToast();
-  ZanInvarLoader* loader = ZanInvarLoader::Get();
+  ZanInvarLoader* loader = owner_;
   if (invar_attached_ && invar_host_) {
     void* nv = (invar_surface_id_ > 0 && loader->is_loaded())
                    ? loader->native_view()(invar_surface_id_)
                    : nullptr;
+#if BUILDFLAG(IS_MAC)
+    if (nv) {
+      SyncRemoteLayer(loader, invar_surface_id_, nullptr, 0);
+    }
+#endif
     DetachInvarNativeViewPlatform(invar_host_, nv);
     invar_attached_ = false;
   }
@@ -167,6 +179,7 @@ void ZanToastWidget::DetachInvarSurface() {
     }
     invar_surface_id_ = -1;
   }
+  owner_ = nullptr;
 }
 
 // static
@@ -211,7 +224,7 @@ void ZanToastWidget::RelayPointerToInvar(int32_t kind,
                                          double x,
                                          double y,
                                          int32_t button) {
-  ZanInvarLoader* loader = ZanInvarLoader::Get();
+  ZanInvarLoader* loader = owner_;
   if (invar_surface_id_ <= 0 || !loader->is_loaded() ||
       !loader->inject_pointer()) {
     return;
@@ -234,8 +247,15 @@ bool ZanToastWidget::Show(views::Widget* anchor_widget,
     Dismiss();
     return false;
   }
-  ZanInvarLoader* loader = ZanInvarLoader::Get();
-  if (!IsInvarUiEnabled() || !loader->EnsureLoaded() || !loader->is_loaded()) {
+  if (!IsInvarUiEnabled()) {
+    return false;
+  }
+#if BUILDFLAG(IS_MAC)
+  auto* loader = ZanInvarLoader::ForSurface("toast");
+#else
+  auto* loader = ZanInvarLoader::Get();
+#endif
+  if (!loader->EnsureLoaded() || !loader->is_loaded()) {
     return false;
   }
   const bool want_accept_events = !action_kind.empty();
@@ -283,16 +303,26 @@ bool ZanToastWidget::Show(views::Widget* anchor_widget,
   }
 
   if (invar_surface_id_ <= 0) {
+    owner_ = loader;
     constexpr char kKind[] = "toast";
     const auto& vtable = GetToastInvarVtable(&ZanToastWidget::OnInvokeJsonThunk);
-    invar_surface_id_ = loader->attach()(
-        kKind, static_cast<uint32_t>(sizeof(kKind) - 1), /*clear_bg=*/1,
-        &vtable, this);
-    while (invar_surface_id_ <= 0 &&
-           ZanOverlayWidget::ReclaimOneHiddenOverlay()) {
-      invar_surface_id_ = loader->attach()(
-          kKind, static_cast<uint32_t>(sizeof(kKind) - 1), /*clear_bg=*/1,
-          &vtable, this);
+#if BUILDFLAG(IS_MAC)
+    if (loader == ZanInvarLoader::RemoteIfLoaded()) {
+      const int flags = ZAN_INVAR_EMBED_NON_ACTIVATING |
+                        (want_accept_events ? 0 : ZAN_INVAR_EMBED_CLICK_THROUGH);
+      do {
+        invar_surface_id_ = loader->attach_ex()(
+            kKind, sizeof(kKind) - 1, /*clear_bg=*/1, flags, &vtable, this);
+      } while (invar_surface_id_ <= 0 &&
+               ZanOverlayWidget::ReclaimHiddenFor(loader));
+    } else
+#endif
+    {
+      do {
+        invar_surface_id_ = loader->attach()(
+            kKind, sizeof(kKind) - 1, /*clear_bg=*/1, &vtable, this);
+      } while (invar_surface_id_ <= 0 &&
+               ZanOverlayWidget::ReclaimOneHiddenOverlay());
     }
     if (invar_surface_id_ <= 0) {
       Dismiss();
@@ -331,6 +361,12 @@ bool ZanToastWidget::Show(views::Widget* anchor_widget,
     void* nv = loader->native_view()(invar_surface_id_);
     if (nv) {
       SyncInvarNativeViewBoundsPlatform(invar_host_, nv);
+#if BUILDFLAG(IS_MAC)
+      if (loader == ZanInvarLoader::RemoteIfLoaded()) {
+        widget_->LayoutRootViewIfNecessary();
+        SyncRemoteLayer(loader, invar_surface_id_, invar_host_, 0);
+      }
+#endif
     }
   }
 
@@ -342,7 +378,7 @@ bool ZanToastWidget::Show(views::Widget* anchor_widget,
 }
 
 void ZanToastWidget::PushToastSnapshot(int pad_dip) {
-  ZanInvarLoader* loader = ZanInvarLoader::Get();
+  ZanInvarLoader* loader = owner_;
   if (invar_surface_id_ <= 0 || !loader->is_loaded()) {
     return;
   }
@@ -466,11 +502,17 @@ bool ZanToastWidget::Reposition() {
     return false;
   }
   widget_->SetBounds(gfx::Rect(b.widget_x, b.widget_y, b.widget_w, b.widget_h));
+#if BUILDFLAG(IS_MAC)
+  if (widget_->IsVisible() && owner_ == ZanInvarLoader::RemoteIfLoaded()) {
+    widget_->LayoutRootViewIfNecessary();
+    SyncRemoteLayer(owner_, invar_surface_id_, invar_host_, 0);
+  }
+#endif
   if (b.pill_x != last_pad_dip_) {
     last_pad_dip_ = b.pill_x;
     PushToastSnapshot(b.pill_x);
   }
-  ZanInvarLoader* loader = ZanInvarLoader::Get();
+  ZanInvarLoader* loader = owner_;
   if (invar_attached_ && invar_surface_id_ > 0 && loader->is_loaded()) {
     void* nv = loader->native_view()(invar_surface_id_);
     if (nv) {

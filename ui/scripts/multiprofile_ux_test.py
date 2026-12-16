@@ -3070,6 +3070,7 @@ def run_toast_widget_abi_and_teardown_probe(cxx: str) -> None:
 #include <vector>
 #include "chrome/browser/ui/zan/zan_invar_abi.h"
 #define FROM_HERE 0
+#define BUILDFLAG(x) 0
 namespace gfx { struct Rect { int w = 800; int h = 600; }; }
 namespace views {
 struct Widget {

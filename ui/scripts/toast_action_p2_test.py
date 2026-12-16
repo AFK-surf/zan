@@ -40,6 +40,7 @@ VTABLE_FN = take(
     "const ZanInvarHostVtable& GetToastInvarVtable(",
     "\n}  // namespace",
 )
+DETACH = take(TOAST_CC, "void ZanToastWidget::DetachInvarSurface()", "// static")
 SHOW_BLOCK = take(
     TOAST_CC,
     "// static\nvoid ZanToastWidget::OnInvokeJsonThunk(",
@@ -62,7 +63,7 @@ FIND_TAB_FN = take(
 )
 
 
-def make_harness() -> str:
+def make_harness(mac: bool) -> str:
     return f"""
 #include <algorithm>
 #include <cassert>
@@ -81,8 +82,13 @@ def make_harness() -> str:
 #include "chrome/browser/ui/zan/zan_toast_policy.h"
 
 #define FROM_HERE 0
-#define BUILDFLAG(x) 1
+#define BUILDFLAG(x) x
+#define IS_WIN {int(not mac)}
+#define IS_MAC {int(mac)}
 
+static int g_widget_creations = 0;
+static long g_hwnd_exstyle = 0;
+#if IS_WIN
 using HWND = void*;
 using LONG_PTR = long;
 constexpr long WS_EX_TRANSPARENT = 0x20;
@@ -90,16 +96,14 @@ constexpr long WS_EX_NOACTIVATE = 0x08000000L;
 constexpr int GWL_EXSTYLE = -20;
 constexpr int FALSE = 0;
 
-static long g_hwnd_exstyle = 0;
 static int g_hwnd_enabled = 1;
 static int g_set_focus_calls = 0;
-static int g_widget_creations = 0;
-
 static bool IsWindow(HWND h) {{ return h != nullptr; }}
 static LONG_PTR GetWindowLongPtrW(HWND, int) {{ return g_hwnd_exstyle; }}
 static void SetWindowLongPtrW(HWND, int, LONG_PTR s) {{ g_hwnd_exstyle = s; }}
 static void EnableWindow(HWND, int e) {{ g_hwnd_enabled = e; }}
 
+#endif
 struct InjectedEvent {{
   int32_t sid;
   int32_t kind;
@@ -176,6 +180,7 @@ struct Widget {{
   gfx::Rect GetClientAreaBoundsInScreen() const {{ return {{}}; }}
   void CloseNow() {{ closed = true; }}
   void ShowInactive() {{}}
+  void LayoutRootViewIfNecessary() {{}}
   void Init(InitParams p) {{
     assert(p.activatable == InitParams::Activatable::kNo);
     events = p.accept_events;
@@ -251,12 +256,33 @@ struct SequencedTaskRunner {{
 
 struct OneShotTimer {{
   int ms = 0;
-  void Stop() {{ ms = 0; }}
-  void Start(int, int n, base::OnceClosure) {{ ms = n; }}
+  base::OnceClosure callback;
+  void Stop() {{ ms = 0; callback.Reset(); }}
+  void Start(int, int n, base::OnceClosure f) {{ ms = n; callback = std::move(f); }}
+  void Fire() {{ std::move(callback).Run(); }}
 }};
 
 static bool IsInvarUiEnabled() {{ return true; }}
+static int g_layers = 0, g_flags = 0;
+static int g_attempts = 0, g_reclaims = 0;
+static bool g_full = false, g_hidden = false;
 struct ZanInvarLoader {{
+  static ZanInvarLoader* RemoteIfLoaded() {{
+    static ZanInvarLoader remote;
+    return &remote;
+  }}
+  static ZanInvarLoader* ForSurface(std::string_view name) {{
+    assert(name == "toast");
+    return RemoteIfLoaded();
+  }}
+  auto attach_ex() const {{
+    return [](const char*, uint32_t, int32_t, int flags, const ZanInvarHostVtable*, void*) {{
+      ++g_attempts;
+      g_flags = flags;
+      return g_full ? -1 : 7;
+    }};
+  }}
+  auto detach() const {{ return [](int32_t id) {{ assert(id == 7 && !g_layers); }}; }}
   static ZanInvarLoader* Get() {{
     static ZanInvarLoader l;
     return &l;
@@ -269,7 +295,21 @@ struct ZanInvarLoader {{
 }};
 struct ZanOverlayWidget {{
   static bool ReclaimOneHiddenOverlay() {{ return false; }}
+  static bool ReclaimHiddenFor(ZanInvarLoader* loader) {{
+    assert(loader == ZanInvarLoader::RemoteIfLoaded());
+    ++g_reclaims;
+    if (!g_hidden) return false;
+    g_full = g_hidden = false;
+    return true;
+  }}
 }};
+#if IS_MAC
+static void SyncRemoteLayer(ZanInvarLoader* owner, int id, views::NativeViewHost* host, int) {{
+  assert(owner == ZanInvarLoader::RemoteIfLoaded() && id == 7);
+  g_layers = host ? 1 : 0;
+}}
+#endif
+static void DetachInvarNativeViewPlatform(void*, void*) {{}}
 static bool AttachInvarNativeViewPlatform(void*, void*, bool, uint64_t) {{ return true; }}
 static void SyncInvarNativeViewBoundsPlatform(void*, void*) {{}}
 
@@ -282,6 +322,7 @@ class ZanToastWidget {{
   views::Widget* anchor_widget_ = nullptr;
   std::unique_ptr<views::Widget> widget_;
   views::NativeViewHost* invar_host_ = nullptr;
+  ZanInvarLoader* owner_ = nullptr;
   int32_t invar_surface_id_ = -1;
   bool invar_attached_ = false;
   bool widget_accept_events_ = false;
@@ -297,7 +338,8 @@ class ZanToastWidget {{
   base::WeakPtrFactory<ZanToastWidget> weak_factory_{{this}};
 
   void RegisterActiveToast() {{}}
-  void DetachInvarSurface() {{ invar_attached_ = false; invar_surface_id_ = -1; }}
+  void UnregisterActiveToast() {{}}
+  void DetachInvarSurface();
   bool Reposition() {{ return true; }}
   bool Show(views::Widget* anchor_widget,
             const std::string& message,
@@ -327,6 +369,7 @@ class ZanToastWidget {{
 
 {RELAY_CLASS}
 
+{DETACH}
 {SHOW_BLOCK}
 
 {DISMISS_BLOCK}
@@ -397,6 +440,26 @@ int main() {{
   auto& q = *base::SequencedTaskRunner::GetCurrentDefault();
   views::Widget anchor;
 
+#if IS_MAC
+  {{
+    ZanToastWidget t;
+    g_full = true;
+    assert(!t.Show(&anchor, "No slot", std::nullopt));
+    assert(g_attempts == 1 && g_reclaims == 1 && !g_layers && !t.owner_ && !t.widget_);
+    g_hidden = true;
+    assert(t.Show(&anchor, "Saved", std::nullopt));
+    assert(g_attempts == 3 && g_reclaims == 2 && !g_hidden);
+    assert(g_layers == 1 && g_flags == (ZAN_INVAR_EMBED_NON_ACTIVATING | ZAN_INVAR_EMBED_CLICK_THROUGH));
+    assert(!t.widget_->events && t.dismiss_timer_.ms == 2000);
+    t.dismiss_timer_.Fire();
+    assert(!t.widget_ && !g_layers && !t.owner_);
+    assert(t.Show(&anchor, "Switch", std::nullopt, 0, "switch_tab", 42, {{[]() {{}}}}));
+    assert(t.widget_->events && g_flags == ZAN_INVAR_EMBED_NON_ACTIVATING);
+    assert(g_layers == 1 && t.dismiss_timer_.ms == 3000);
+    t.dismiss_timer_.Fire();
+    assert(!t.widget_ && !g_layers && !t.owner_);
+  }}
+#else
   // --- P2 #1: Win32 zero-SetFocus pointer relay ---
   {{
     ZanToastWidget t;
@@ -451,6 +514,7 @@ int main() {{
     assert(g_injected.empty());
   }}
 
+#endif
   // --- P2 #2: Generation guard + double-click guard ---
   {{
     // 2a. Double-click queues exactly 1 task.
@@ -514,14 +578,15 @@ int main() {{
 
 def main() -> int:
     verify_source_invariants()
-    out = compile_and_run(
-        make_harness(),
-        "toast_action_p2",
-        prefix="zan_toast_p2_",
-        capture_output=True,
-    )
-    assert "TOAST_ACTION_P2_PASS" in out, out
-    print(out.strip())
+    for mac in (False, True):
+        out = compile_and_run(
+            make_harness(mac),
+            "toast_action_p2",
+            prefix="zan_toast_p2_",
+            capture_output=True,
+        )
+        assert "TOAST_ACTION_P2_PASS" in out, out
+        print(out.strip(), "mac" if mac else "win")
     return 0
 
 

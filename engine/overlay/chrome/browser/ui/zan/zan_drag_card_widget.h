@@ -20,6 +20,8 @@ class Widget;
 
 namespace zan {
 
+class ZanInvarLoader;
+
 // The card a sidebar tab becomes once it is dragged out over the page (Arc,
 // `kind = "drag_card"`, drawn by Pion + Invar): a card-sized click-through,
 // non-activating popup that follows the pointer, inside the window and out
@@ -59,6 +61,7 @@ class ZanDragCardWidget : public views::WidgetObserver {
 
   raw_ptr<views::Widget> parent_;
   std::unique_ptr<views::Widget> widget_;
+  raw_ptr<ZanInvarLoader> owner_ = nullptr;
   raw_ptr<views::NativeViewHost> host_ = nullptr;
   int32_t surface_id_ = -1;
   uintptr_t view_ = 0;

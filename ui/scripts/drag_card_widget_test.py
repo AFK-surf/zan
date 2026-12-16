@@ -11,6 +11,7 @@ from cpp_host_harness import ZAN_DIR, compile_and_run
 from peek_rail_widget_test import MOCKS as RAIL_MOCKS
 
 MOCKS = dict(RAIL_MOCKS)
+MOCKS["base/functional/callback_forward.h"] = '#include "base/functional/callback.h"\n'
 MOCKS["ui/gfx/geometry/point.h"] = r'''#pragma once
 namespace gfx {
 struct Point {
@@ -43,6 +44,19 @@ MOCKS["ui/views/widget/widget.h"] = (
 )
 MOCKS["chrome/browser/ui/zan/zan_invar_sidebar.h"] = RAIL_MOCKS["chrome/browser/ui/zan/zan_invar_sidebar.h"]
 
+loader = "chrome/browser/ui/zan/zan_invar_loader.h"
+MOCKS[loader] = MOCKS[loader].replace(
+    "  bool EnsureLoaded()", r"""
+  static ZanInvarLoader* RemoteIfLoaded() { static ZanInvarLoader remote; return &remote; }
+  static ZanInvarLoader* ForSurface(std::string_view name) {
+    return name == "drag_card" ? RemoteIfLoaded() : Get();
+  }
+  bool EnsureLoaded()""").replace("bool HasCapability(uint32_t) const { return true; }",
+                               "bool HasCapability(uint32_t) const { return this == Get(); }")
+MOCKS[loader] = "#include <string_view>\n" + MOCKS[loader]
+widget = "ui/views/widget/widget.h"
+MOCKS[widget] = MOCKS[widget].replace("  void Hide()", "  void LayoutRootViewIfNecessary() {}\n  void Hide()")
+
 MAIN = r'''
 #include <cstdio>
 #include <cstdlib>
@@ -51,6 +65,7 @@ MAIN = r'''
 #include <string>
 #include <vector>
 
+#include "build/build_config.h"
 #include "chrome/browser/ui/zan/zan_drag_card_widget.h"
 #include "chrome/browser/ui/zan/zan_invar_loader.h"
 #include "chrome/browser/ui/zan/zan_invar_sidebar.h"
@@ -58,6 +73,14 @@ MAIN = r'''
 
 namespace zan {
 
+#if BUILDFLAG(IS_MAC)
+int binds = 0, unbinds = 0;
+void SyncRemoteLayer(ZanInvarLoader* loader, int, views::NativeViewHost* host, int) {
+  if (loader != ZanInvarLoader::RemoteIfLoaded()) std::abort();
+  if (host) ++binds;
+  else ++unbinds;
+}
+#endif
 struct Slot { uintptr_t view; std::string kind; };
 std::map<int32_t, Slot> g_slots;
 std::map<uintptr_t, bool> g_mounted;
@@ -164,6 +187,9 @@ int main() {
               zan::g_log.back().find("\"thumbnailWidth\":0,\"thumbnailHeight\":0") != std::string::npos,
           "title fallback clears real dimensions");
     card.End();
+#if BUILDFLAG(IS_MAC)
+    Check(zan::binds == 1 && zan::unbinds == 1, "motion retains the binding until End");
+#endif
     Check(!card.GetNativeWindow(), "hidden popup no longer excluded");
     Check(!popup->shown && Count("unmount view") == 1 && Count("detach drag_card") == 1,
           "the drag ends: hidden, unmounted, its id given back");
