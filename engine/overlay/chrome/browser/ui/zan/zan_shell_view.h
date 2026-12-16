@@ -14,9 +14,11 @@
 #include "base/values.h"
 #include "third_party/skia/include/core/SkRegion.h"
 #include "ui/base/metadata/metadata_header_macros.h"
+#include "ui/events/event_observer.h"
 #include "ui/gfx/geometry/size.h"
 #include "ui/views/view.h"
 #include "ui/views/view_observer.h"
+#include "ui/views/widget/widget_observer.h"
 
 class BrowserWindowInterface;
 class ShadowFrameView;
@@ -31,6 +33,7 @@ class VerticalTabStripStateController;
 }
 
 namespace views {
+class EventMonitor;
 class NativeViewHost;
 }  // namespace views
 
@@ -54,7 +57,10 @@ class ZanWinTextureProbeHost;
 // Native GPU (Pion + Invar) sidebar container view. Also owns the window-scoped
 // native surfaces (floating Cmd+K / Settings overlay and Peek) so their
 // lifetime is bounded by this browser window's vertical tab strip region.
-class ZanShellView : public views::View, public views::ViewObserver {
+class ZanShellView : public views::View,
+                     public views::ViewObserver,
+                     public views::WidgetObserver,
+                     public ui::EventObserver {
   METADATA_HEADER(ZanShellView, views::View)
 
  public:
@@ -67,6 +73,8 @@ class ZanShellView : public views::View, public views::ViewObserver {
 
   const std::string& window_id() const { return window_id_; }
 
+  using views::View::OnEvent;  // Keep normal event dispatch alongside observation.
+  void SetSidebarTransientOpen(bool open);
   bool ShowCommandOverlay(const std::string& intent,
                           const std::string& scope,
                           const std::string& initial_query = std::string());
@@ -128,6 +136,12 @@ class ZanShellView : public views::View, public views::ViewObserver {
   void OnViewIsDeleting(views::View* observed_view) override;
 
  private:
+  void DismissSidebarTransientPopovers();
+  void ResetSidebarObservation();
+  void OnEvent(const ui::Event& event) override;
+  void OnWidgetActivationChanged(views::Widget* widget, bool active) override;
+  void OnWidgetDestroying(views::Widget* widget) override;
+
   void SyncInsets();
 #if BUILDFLAG(IS_MAC)
   void SetMacWindowButtonsHidden(bool hide);
@@ -183,6 +197,9 @@ class ZanShellView : public views::View, public views::ViewObserver {
   std::unique_ptr<ZanWinTextureProbeHost> win_texture_probe_;
 #endif
   bool needs_fallback_toolbar_ = false;
+  base::ScopedObservation<views::Widget, views::WidgetObserver>
+      widget_observation_{this};
+  std::unique_ptr<views::EventMonitor> sidebar_press_monitor_;
   base::ScopedObservation<views::View, views::ViewObserver>
       root_view_observation_{this};
   gfx::Size last_root_view_size_;

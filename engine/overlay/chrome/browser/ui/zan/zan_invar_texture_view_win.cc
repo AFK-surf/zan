@@ -411,8 +411,10 @@ void ZanInvarTextureViewWin::OnBlur() {
   if (!weak)
     return;
   views::View::OnBlur();
-  if (notify && blur_callback_)
-    blur_callback_.Run();
+  if (notify && blur_callback_) {
+    auto cb = blur_callback_;
+    cb.Run();
+  }
 }
 
 void ZanInvarTextureViewWin::CancelMarkedText() {

@@ -30,6 +30,7 @@
 #include "chrome/browser/ui/zan/zan_pinned_tab_policy.h"
 #include "chrome/browser/ui/zan/zan_popup.h"
 #include "chrome/browser/ui/zan/zan_shared_store.h"
+#include "chrome/browser/ui/zan/zan_sidebar_dismiss_policy.h"
 #include "chrome/browser/ui/zan/zan_sidebar_mode_policy.h"
 #include "chrome/browser/ui/zan/zan_split_drag_policy.h"
 #include "chrome/browser/ui/zan/zan_tab_batch_policy.h"
@@ -88,6 +89,9 @@ class PopupMouseDispatch {
   virtual bool RetainForOwner(views::Widget* owner, base::OnceClosure finished) = 0;
 };
 std::unique_ptr<PopupMouseDispatch> ObservePopupMouseDispatch();
+#endif
+#if BUILDFLAG(IS_WIN)
+void SetInvarChildBlurCallback(void* native_view, base::RepeatingClosure blur);
 #endif
 bool InvarNativeViewHasFocusPlatform(void* native_view);
 void NotePopupPointerRequestPlatform(void* native_view);
@@ -160,6 +164,7 @@ class ZanInvarSidebar : public TabStripModelObserver,
   bool Init();
   bool OnAddedToWidget();
   void OnRemovedFromWidget();
+  void DismissTransientPopovers();
   void OnHostBoundsChanged();
   void CancelActiveTabDrag(bool immediate, bool async_hide = false);
   void SetInsets(int top_inset, int leading_inset);
@@ -469,6 +474,7 @@ class ZanInvarSidebar : public TabStripModelObserver,
   void DetachSurface();
 
   raw_ptr<ZanShellView> shell_view_;
+  SidebarTransientDismissState transient_dismiss_;
   raw_ptr<BrowserWindowInterface> browser_;
   raw_ptr<tabs::VerticalTabStripStateController> state_controller_;
   raw_ptr<views::NativeViewHost> host_view_;

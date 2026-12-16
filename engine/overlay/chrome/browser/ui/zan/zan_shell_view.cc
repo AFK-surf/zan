@@ -36,6 +36,7 @@
 #include "chrome/browser/ui/zan/zan_overlay_widget.h"
 #include "chrome/browser/ui/zan/zan_popup.h"
 #include "chrome/browser/ui/zan/zan_peek_widget.h"
+#include "chrome/browser/ui/zan/zan_sidebar_dismiss_policy.h"
 #include "chrome/browser/ui/zan/zan_switches.h"
 #include "chrome/browser/ui/zan/zan_toast_policy.h"
 #include "chrome/browser/ui/zan/zan_toast_widget.h"
@@ -52,9 +53,11 @@
 #include "ui/base/clipboard/scoped_clipboard_writer.h"
 #include "ui/base/metadata/metadata_impl_macros.h"
 #include "ui/compositor/layer.h"
+#include "ui/events/event.h"
 #include "ui/gfx/geometry/point.h"
 #include "ui/gfx/geometry/rounded_corners_f.h"
 #include "ui/views/controls/native/native_view_host.h"
+#include "ui/views/event_monitor.h"
 #include "ui/views/widget/widget.h"
 #include "url/gurl.h"
 
@@ -176,6 +179,7 @@ ZanShellView::ZanShellView(
 }
 
 ZanShellView::~ZanShellView() {
+  ResetSidebarObservation();
   empty_ntp_.reset();
   if (overlay_) {
     overlay_->SetInvarSidebar(nullptr);
@@ -652,9 +656,68 @@ void ZanShellView::OnBoundsChanged(const gfx::Rect& /*previous_bounds*/) {
   }
 }
 
+void ZanShellView::SetSidebarTransientOpen(bool open) {
+  if (!open) {
+    sidebar_press_monitor_.reset();
+    return;
+  }
+  auto* widget = GetWidget();
+  if (!sidebar_press_monitor_ && widget && widget_observation_.IsObserving() &&
+      widget->GetNativeWindow()) {
+    sidebar_press_monitor_ = views::EventMonitor::CreateWindowMonitor(
+        this, widget->GetNativeWindow(),
+        {ui::EventType::kMousePressed, ui::EventType::kTouchPressed});
+  }
+}
+
+void ZanShellView::DismissSidebarTransientPopovers() {
+  if (invar_sidebar_)
+    invar_sidebar_->DismissTransientPopovers();
+}
+
+void ZanShellView::OnEvent(const ui::Event& event) {
+  if (!sidebar_press_monitor_ || !event.IsLocatedEvent())
+    return;
+
+  // EventMonitorMac delivers widget coordinates, Aura delivers screen points.
+  gfx::Point pt = event.AsLocatedEvent()->root_location();
+#if BUILDFLAG(IS_MAC)
+  views::View::ConvertPointFromWidget(this, &pt);
+#else
+  views::View::ConvertPointFromScreen(this, &pt);
+#endif
+  if (ShouldDismissSidebarTransientOnOutsidePointer(
+          sidebar_press_monitor_ != nullptr, pt.x(), pt.y(), width(), height())) {
+    DismissSidebarTransientPopovers();
+  }
+}
+
+void ZanShellView::OnWidgetActivationChanged(views::Widget*, bool active) {
+  if (!active)
+    DismissSidebarTransientPopovers();
+}
+
+void ZanShellView::ResetSidebarObservation() {
+  sidebar_press_monitor_.reset();
+  widget_observation_.Reset();
+#if BUILDFLAG(IS_WIN)
+  if (invar_texture_view_)
+    invar_texture_view_->SetBlurCallback({});
+#endif
+}
+
+void ZanShellView::OnWidgetDestroying(views::Widget*) {
+  ResetSidebarObservation();
+}
+
 void ZanShellView::VisibilityChanged(views::View* /*starting_from*/,
                                      bool is_visible) {
   if (!is_visible && invar_sidebar_) {
+    // The synchronous dismissal snapshot can destroy the browser window.
+    auto weak = weak_factory_.GetWeakPtr();
+    DismissSidebarTransientPopovers();
+    if (!weak || !invar_sidebar_)
+      return;
     invar_sidebar_->CancelActiveTabDrag(/*immediate=*/true);
   }
   if (invar_sidebar_) {
@@ -664,6 +727,14 @@ void ZanShellView::VisibilityChanged(views::View* /*starting_from*/,
 
 void ZanShellView::AddedToWidget() {
   views::View::AddedToWidget();
+  widget_observation_.Observe(GetWidget());
+#if BUILDFLAG(IS_WIN)
+  if (invar_texture_view_) {
+    invar_texture_view_->SetBlurCallback(base::BindRepeating(
+        &ZanShellView::DismissSidebarTransientPopovers,
+        weak_factory_.GetWeakPtr()));
+  }
+#endif
   heartbeat_ = HeartbeatWindow::Observe(GetWidget());
   root_view_observation_.Reset();
   last_root_view_size_ = gfx::Size();
@@ -700,6 +771,7 @@ void ZanShellView::AddedToWidget() {
 }
 
 void ZanShellView::RemovedFromWidget() {
+  ResetSidebarObservation();
 #if BUILDFLAG(IS_MAC)
   SetMacWindowButtonsHidden(false);
 #endif

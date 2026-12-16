@@ -1786,6 +1786,9 @@ bool ZanInvarSidebar::OnAddedToWidget() {
   }
   attached_to_host_view_ = true;
 #if BUILDFLAG(IS_WIN)
+  SetInvarChildBlurCallback(
+      native_view, base::BindRepeating(&ZanInvarSidebar::DismissTransientPopovers,
+                                       weak_factory_.GetWeakPtr()));
   flyout_visual_cleared_ = true;
   if (views::Widget* w = host_view_->GetWidget()) {
     ZanWinVsyncPump::Get()->RegisterSurface(reinterpret_cast<uint64_t>(this),
@@ -1806,7 +1809,16 @@ bool ZanInvarSidebar::OnAddedToWidget() {
   return true;
 }
 
+void ZanInvarSidebar::DismissTransientPopovers() {
+  if (!transient_dismiss_.TriggerDismiss())
+    return;
+  if (shell_view_)
+    shell_view_->SetSidebarTransientOpen(false);
+  PushSnapshot();
+}
+
 void ZanInvarSidebar::OnRemovedFromWidget() {
+  transient_dismiss_.SetTransientOpen(false);
   CancelActiveTabDrag(/*immediate=*/true);
   if (extensions_bridge_) {
     extensions_bridge_->CloseActivePopup(
@@ -3125,6 +3137,15 @@ void ZanInvarSidebar::HandleInvokeJson(uint64_t req_id,
       params_json, base::JSON_PARSE_CHROMIUM_EXTENSIONS);
   const base::DictValue empty_params;
   const base::DictValue& params = parsed ? *parsed : empty_params;
+
+  if (method == "setSidebarTransientOpen") {
+    const bool open = params.FindBool("open").value_or(false);
+    transient_dismiss_.SetTransientOpen(open);
+    if (shell_view_)
+      shell_view_->SetSidebarTransientOpen(open);
+    Reply(reply_surface_id, req_id, true, base::Value());
+    return;
+  }
 
   if (method == "popupGeometry" || method == "popupOpen" ||
       method == "popupUpdate" || method == "popupClose") {
@@ -5934,7 +5955,10 @@ base::DictValue ZanInvarSidebar::BuildSnapshot() const {
   caps.Set("webviewSplitDragV1", true);
   caps.Set("updateSpaceV1", true);
   caps.Set("privateWindowV1", true);
+  caps.Set("sidebarTransientDismissV1", true);
   snap.Set("hostCaps", std::move(caps));
+  if (transient_dismiss_.dismiss_seq() > 0)
+    snap.Set("sidebarDismissSeq", transient_dismiss_.dismiss_seq());
   BrowserWindowInterface* active = GetActiveBrowser();
   snap.Set("canOpenIncognito",
            browser_ && IsWindowCommandEnabled(browser_, active,
