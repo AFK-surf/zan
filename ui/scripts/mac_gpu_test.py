@@ -24,8 +24,14 @@ class MacGpuContract(unittest.TestCase):
         self.assertNotIn("|| !zan_", branch)
         self.assertLess(SERVICE.index("GetSize() > ZAN_MAX_FRAME"), SERVICE.index("packet.Map()"))
         self.assertNotIn("GetIOSurface(", WRITE)
-        self.assertIn("backing->usage() != (SHARED_IMAGE_USAGE_DISPLAY_READ |", PATCH)
-        self.assertNotIn("SHARED_IMAGE_USAGE_SCANOUT", PATCH)
+
+    def test_scanout_usage_matches_producer_and_consumer(self):
+        browser = (ROOT / "engine/overlay/chrome/browser/ui/zan/zan_remote_gpu_mac.mm").read_text(encoding="utf-8")
+        usage = "SHARED_IMAGE_USAGE_DISPLAY_READ | SHARED_IMAGE_USAGE_WEBGPU_WRITE | SHARED_IMAGE_USAGE_SCANOUT"
+        producer = " ".join(browser.replace("gpu::", "").split())
+        consumer = " ".join(PATCH.replace("\n+", "\n").split())
+        self.assertIn(f"kPremul_SkAlphaType, {usage}, kZanUISharedImage)", producer)
+        self.assertIn(f"backing->usage() != ({usage})) {{ return nullptr;", consumer)
 
     def test_submission_order(self):
         self.assertLess(WRITE.index("BeginAccess(false)"), WRITE.index("encodeWaitForEvent:"))
