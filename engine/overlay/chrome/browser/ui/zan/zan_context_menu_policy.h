@@ -12,6 +12,8 @@
 #include <string_view>
 #include <vector>
 
+#include "chrome/browser/ui/zan/zan_little_zan_policy.h"
+
 namespace zan {
 
 // Pure, Chromium-free rules of the web page context menu drawn by Pion +
@@ -94,6 +96,8 @@ inline std::string_view GlyphForContextMenuCommand(int command_id) {
       return "eye-off";
     case 50110:  // zan::kZanOpenLinkInPeekCommandId ("Open link in Peek")
       return "eye";
+    case kLittleZanCommandId:
+      return "zap";
     case 50104:  // IDC_CONTENT_CONTEXT_COPYLINKLOCATION
       return "link";
     default:

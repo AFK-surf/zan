@@ -8,10 +8,11 @@ from tempfile import TemporaryDirectory
 from cpp_host_harness import ZAN_DIR, cxx_command, cxx_compiler, exe_name, extract_slice, sanitizer_flags
 
 SRC = (ZAN_DIR / "zan_invar_sidebar.cc").read_text()
-rpc = extract_slice(SRC, '  if (method == "setTopToolbarVisible")', '  if (method == "setSidebarWidth")')
+rpc = extract_slice(SRC, '  if (method == "setPref")', '  if (method == "setSidebarWidth")')
 key = re.search(r'constexpr char kTopToolbarVisiblePref\[\] = "[^"]+";', SRC)
 
 HARNESS = r"""
+#include "zan_little_zan_policy.h"
 #include <cassert>
 #include <fstream>
 #include <functional>
@@ -20,6 +21,7 @@ HARNESS = r"""
 #include <string>
 #include <vector>
 using std::string;
+using zan::kLittleZanExternalLinks;
 namespace base { struct Value { template<class T> explicit Value(T) {} }; }
 bool launch_hidden = true;
 bool IsTopToolbarHiddenByDefault() { return launch_hidden; }
@@ -27,18 +29,25 @@ bool IsTopToolbarHiddenByDefault() { return launch_hidden; }
 struct PrefService {
   string path;
   std::optional<bool> value;
-  std::map<void*, std::function<void()>> observers;
+  bool little_zan = false;
+  std::map<void*, std::map<string, std::function<void()>>> observers;
   explicit PrefService(string path) : path(path) {
     bool saved;
     if (std::ifstream(path) >> saved) value = saved;
   }
   const bool* GetUserPrefValue(const char* key) const { assert(string(key) == "zan.top_toolbar_visible"); return value ? &*value : nullptr; }
-  bool GetBoolean(const char*) const { return value.value_or(false); }
+  bool GetBoolean(const char* key) const {
+    return string(key) == kLittleZanExternalLinks ? little_zan : value.value_or(false);
+  }
   void SetBoolean(const char* key, bool visible) {
-    assert(string(key) == "zan.top_toolbar_visible");
-    value = visible;
-    std::ofstream(path) << visible;
-    for (auto& [id, cb] : observers) cb();
+    if (string(key) == kLittleZanExternalLinks) {
+      little_zan = visible;
+    } else {
+      assert(string(key) == "zan.top_toolbar_visible");
+      value = visible;
+      std::ofstream(path) << visible;
+    }
+    for (auto& [id, callbacks] : observers) callbacks.at(key)();
   }
 };
 struct Profile {
@@ -53,7 +62,7 @@ struct PrefChangeRegistrar {
   void Reset() { if (service) service->observers.erase(this); service = nullptr; }
   ~PrefChangeRegistrar() { Reset(); }
   PrefService* prefs() const { return service; }
-  void Add(const char*, std::function<void()> cb) { service->observers[this] = cb; }
+  void Add(const char* key, std::function<void()> cb) { service->observers[this][key] = cb; }
 };
 struct Browser {
   explicit Browser(Profile* p) : profile(p) {}
@@ -72,7 +81,14 @@ bool SetTopToolbarVisible(Browser* b, bool visible) { b->applied.push_back(visib
 struct Snapshot : std::map<string, bool> {
   void Set(const char* key, bool value) { (*this)[key] = value; }
 };
-struct Params { bool value; std::optional<bool> FindBool(const char*) { return value; } };
+struct Params {
+  bool value;
+  const string* FindString(const char*) {
+    static const string key = kLittleZanExternalLinks;
+    return &key;
+  }
+  std::optional<bool> FindBool(const char*) { return value; }
+};
 template<class T> struct WeakFactory { T* self; T* GetWeakPtr() { return self; } };
 namespace base {
 template<class T> auto BindRepeating(void (T::*method)(), T* target) {
@@ -95,10 +111,12 @@ class ZanInvarSidebar {
   Snapshot BuildSnapshot() const {
     Snapshot snap;
     Browser* host_bv = browser_;
+    auto* prefs = TopToolbarPrefsFor(GetActiveBrowser()->GetProfile());
     TOOLBAR_FIELDS
     return snap;
   }
   void PushSnapshot() { ++pushes; delivered = BuildSnapshot(); }
+  void ScheduleCoalescedSnapshot() { PushSnapshot(); }
   void Reply(int, int, bool ok, base::Value) { assert(ok); }
   Browser* GetActiveBrowser() const { return active_browser; }
   void Start() { START_BINDING }
@@ -107,9 +125,8 @@ class ZanInvarSidebar {
   void OnTopToolbarPreferenceChanged();
   bool TopToolbarPreferredVisible(BrowserWindowInterface*) const;
   void ApplyTopToolbarPreference();
-  void Set(bool visible) {
+  void Set(bool visible, string method = "setTopToolbarVisible") {
     Params params{visible};
-    string method = "setTopToolbarVisible";
     int reply_surface_id = 0, req_id = 1;
     RPC
   }
@@ -128,6 +145,9 @@ int main(int argc, char** argv) {
   first.attached_to_host_view_ = peer.attached_to_host_view_ = true;
   if (string(argv[1]) == "save") {
     assert(!host.visible && !second.visible && !other.visible);
+    assert(!first.BuildSnapshot().at("littleZanExternalLinks"));
+    first.Set(true, "setPref");
+    assert(peer.delivered.at("littleZanExternalLinks") && !host.visible && !second.visible);
     first.Set(true);
     Browser new_window{&a};
     ZanInvarSidebar opened(&new_window);
@@ -148,6 +168,11 @@ int main(int argc, char** argv) {
            first.delivered.at("topToolbarRequiresOwnWindow"));
     assert(a.pref.observers.size() == 3 && b.pref.observers.size() == 2);
     assert(host.VisibleAddressOwner() == nullptr && other.VisibleAddressOwner() == &b);
+    assert(!first.delivered.at("littleZanExternalLinks"));
+    first.Set(true, "setPref");
+    assert(first.delivered.at("littleZanExternalLinks") && b.pref.little_zan);
+    first.Set(false, "setPref");
+    assert(!first.delivered.at("littleZanExternalLinks") && a.pref.little_zan);
     const int before_member_change = first.pushes;
     first.Set(false);
     assert(first.pushes == before_member_change + 1);
@@ -244,7 +269,7 @@ start = bind_call("bool ZanInvarSidebar::Init()", "bool ZanInvarSidebar::OnAdded
 # not deliver the new profile's fields to an already-open Settings panel.
 switch_method = method("OnActiveProfileChanged")
 switch = switch_method[switch_method.index("  BindTopToolbarPreference("):switch_method.rindex("}")]
-toolbar_fields = ("topToolbarVisible", "topToolbarPreferredVisible", "topToolbarRequiresOwnWindow")
+toolbar_fields = ("littleZanExternalLinks", "topToolbarVisible", "topToolbarPreferredVisible", "topToolbarRequiresOwnWindow")
 fields = "\n".join(
     re.search(rf'^  snap\.Set\("{field}",[^;]+;', SRC, re.M).group()
     for field in toolbar_fields
@@ -258,7 +283,7 @@ with TemporaryDirectory() as directory:
     exe = work / exe_name("toolbar")
     src.write_text(code)
     flags = ["-std=c++20", "-Wall", "-Wextra", "-Werror", *sanitizer_flags()]
-    subprocess.run([*cxx_command(cxx_compiler()), *flags, str(src), "-o", str(exe)], check=True)
+    subprocess.run([*cxx_command(cxx_compiler()), *flags, "-I", str(ZAN_DIR), str(src), "-o", str(exe)], check=True)
     for phase in ("save", "restore"):
         subprocess.run([str(exe), phase, directory], check=True)
 print("TOOLBAR_PREFERENCE_PASS two_processes same_profile active_member private fallback")

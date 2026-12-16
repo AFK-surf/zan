@@ -106,7 +106,9 @@ void SyncInvarNativeViewBoundsPlatform(views::NativeViewHost* host,
                                        int flyout_top_radius_dip = 0,
                                        int flyout_bottom_radius_dip = 0,
                                        bool flyout_active = false,
-                                       bool composited_corners = false);
+                                       bool composited_corners = false,
+                                       bool force_raise = false,
+                                       int caption_width_dip = 0);
 void DetachInvarNativeViewPlatform(views::NativeViewHost* host,
                                    void* native_view);
 // Peek's rail: Invar's `view` mounted in the rail's own place under `host`
@@ -177,6 +179,12 @@ class ZanInvarSidebar : public TabStripModelObserver,
   std::optional<AddressAnchorRect> AddressAnchorInOverlay() const;
   // The whole sidebar in that space, for the theme editor of Create a Space.
   std::optional<AddressAnchorRect> SidebarAnchorInOverlay() const;
+  // Select the destination before appending so the normal insertion observer
+  // records the right Space in the session and the sidebar's placement map.
+  static std::string LittleZanSpace(Profile* profile);
+  static BrowserWindowInterface* PrepareLittleZanTarget(
+      Profile* profile, const std::string& space_id,
+      base::WeakPtr<BrowserWindowInterface>* window);
   void PushSnapshot();
   void PushSnapshotToEmptyNtp();
   void ScheduleCoalescedSnapshot();

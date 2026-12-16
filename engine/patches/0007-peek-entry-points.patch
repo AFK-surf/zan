@@ -1,14 +1,19 @@
 diff --git a/chrome/browser/renderer_context_menu/render_view_context_menu.cc b/chrome/browser/renderer_context_menu/render_view_context_menu.cc
-index 153960cb89bfbd762c85d466f52f1fe9461bc872..921551c037c0a69e4150bf448475280c697cfba5 100644
+index 153960cb89bfbd762c85d466f52f1fe9461bc872..0cfb5b5c0e6012af18d0556cc219a5efef3bcb40 100644
 --- a/chrome/browser/renderer_context_menu/render_view_context_menu.cc
 +++ b/chrome/browser/renderer_context_menu/render_view_context_menu.cc
-@@ -431,6 +431,17 @@ using extensions::Extension;
+@@ -431,6 +431,22 @@ using extensions::Extension;
  using extensions::MenuItem;
  using extensions::MenuManager;
  
 +// ZAN_OPEN_LINK_IN_PEEK_V1: defined in chrome/browser/ui/zan/zan_peek_entry_points.cc.
 +namespace zan {
 +inline constexpr int kZanOpenLinkInPeekCommandId = 50110;
++inline constexpr int kLittleZanCommandId = 50114;
++bool CanOpenLittleZan(Profile* profile, const GURL& url);
++bool OpenLittleZan(Profile* profile, const GURL& url,
++                   const content::Referrer& referrer,
++                   const std::optional<url::Origin>& initiator_origin);
 +bool ShouldOfferPeekForLink(content::WebContents* source, const GURL& link_url);
 +bool OpenLinkInPeek(content::WebContents* source,
 +                    const GURL& url,
@@ -20,20 +25,26 @@ index 153960cb89bfbd762c85d466f52f1fe9461bc872..921551c037c0a69e4150bf448475280c
  namespace {
  
  constexpr int kMaxContentCustomCommands = 1000;
-@@ -1851,6 +1862,9 @@ void RenderViewContextMenu::RecordUsedItem(int id) {
+@@ -1851,6 +1867,10 @@ void RenderViewContextMenu::RecordUsedItem(int id) {
  }
  
  void RenderViewContextMenu::RecordShownItem(int id, bool is_submenu) {
-+  if (id == zan::kZanOpenLinkInPeekCommandId) {
++  if (id == zan::kZanOpenLinkInPeekCommandId ||
++      id == zan::kLittleZanCommandId) {
 +    return;
 +  }
    // The "RenderViewContextMenu.Shown" histogram is not recorded for submenus.
    if (is_submenu) {
      return;
-@@ -2107,6 +2121,12 @@ void RenderViewContextMenu::AppendLinkItems() {
+@@ -2107,6 +2127,17 @@ void RenderViewContextMenu::AppendLinkItems() {
      }
  #endif
  
++    if (show_open_in_new_tab &&
++        zan::CanOpenLittleZan(GetProfile(), params_.link_url)) {
++      menu_model_.AddItem(zan::kLittleZanCommandId, u"Open with Little Zan");
++    }
++
 +    if (show_open_in_new_tab &&
 +        zan::ShouldOfferPeekForLink(source_web_contents_, params_.link_url)) {
 +      menu_model_.AddItem(zan::kZanOpenLinkInPeekCommandId,
@@ -43,10 +54,14 @@ index 153960cb89bfbd762c85d466f52f1fe9461bc872..921551c037c0a69e4150bf448475280c
      if (params_.link_url.is_valid()) {
        AppendProtocolHandlerSubMenu();
      }
-@@ -3659,6 +3679,11 @@ bool RenderViewContextMenu::IsCommandIdEnabled(int id) const {
+@@ -3659,6 +3690,15 @@ bool RenderViewContextMenu::IsCommandIdEnabled(int id) const {
    bool isolated_mode_enabled =
        enterprise_isolated_mode::IsolatedModeReplacesIncognito(GetProfile());
  
++  if (id == zan::kLittleZanCommandId) {
++    return navigation_allowed && IsOpenLinkAllowedByDlp(params_.link_url) &&
++           zan::CanOpenLittleZan(GetProfile(), params_.link_url);
++  }
 +  if (id == zan::kZanOpenLinkInPeekCommandId) {
 +    return navigation_allowed && IsOpenLinkAllowedByDlp(params_.link_url) &&
 +           zan::ShouldOfferPeekForLink(source_web_contents_, params_.link_url);
@@ -55,10 +70,19 @@ index 153960cb89bfbd762c85d466f52f1fe9461bc872..921551c037c0a69e4150bf448475280c
    switch (id) {
      case IDC_BACK:
        return embedder_web_contents_->GetController().CanGoBack();
-@@ -4000,6 +4025,13 @@ void RenderViewContextMenu::OpenURLWithExtraHeaders(
+@@ -4000,6 +4040,22 @@ void RenderViewContextMenu::OpenURLWithExtraHeaders(
  }
  
  void RenderViewContextMenu::ExecuteCommand(int id, int event_flags) {
++  if (id == zan::kLittleZanCommandId) {
++    command_executed_ = true;
++    if (IsCommandIdEnabled(id)) {
++      zan::OpenLittleZan(GetProfile(), params_.link_url,
++                         CreateReferrer(params_.link_url, params_),
++                         params_.frame_origin);
++    }
++    return;
++  }
 +  if (id == zan::kZanOpenLinkInPeekCommandId) {
 +    command_executed_ = true;
 +    zan::OpenLinkInPeek(source_web_contents_, params_.link_url,

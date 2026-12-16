@@ -22,6 +22,7 @@
     "chrome/browser/ui/tabs/tab_strip_prefs.cc",
     "chrome/browser/ui/startup/BUILD.gn",
     "chrome/browser/ui/startup/infobar_utils.cc",
+    "chrome/browser/app_controller_mac.mm",
     "chrome/browser/ui/startup/startup_browser_creator_impl.cc",
     "chrome/browser/ui/views/frame/BUILD.gn",
     "chrome/browser/ui/views/frame/themed_background.cc",

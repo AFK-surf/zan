@@ -275,3 +275,100 @@ test("only internal and blank pages pre-handle search accelerators", () => {
   assert.match(pre, /zan::TryHandleBrowserShortcut\(browser_, zan_cmd\)/);
   assert.match(view, /if \(include_toolbar\) \{\s+panes->push_back/);
 });
+
+test("Little Zan routes only external launches, before opening or restoring tabs", () => {
+  const mac = postImage("chrome/browser/app_controller_mac.mm");
+  inOrder(mac, "MaybeForceOffTheRecordMode", "if (zan::RouteLittleZanExternalLinks(");
+  inOrder(mac, "if (zan::RouteLittleZanExternalLinks(", "FindTabbedBrowser");
+  assert.match(mac, /RouteLittleZanExternalLinks\(\s+profile, tabs, \*base::CommandLine::ForCurrentProcess\(\)/);
+  const win = postImage("chrome/browser/ui/startup/startup_browser_creator_impl.cc");
+  inOrder(win, "RouteLittleZanExternalLinks(profile_, tabs,", "tabs = provider.GetPreferencesTabs(");
+  assert.match(win, /if \(result.launch_result == LaunchResult::kWithGivenUrls && tabs.empty\(\)\)/);
+  assert.match(win, /process_startup == chrome::startup::IsProcessStartup::kNo \|\|\s+is_post_crash_launch/);
+  for (const flag of ["kKioskMode", "kTestType", "kEnableAutomation", "kRemoteDebuggingPort", "kRemoteDebuggingPipe"]) {
+    assert.ok(overlay("zan_little_zan.cc").includes("switches::" + flag));
+  }
+  inOrder(win, "LaunchResult::kNormally : LaunchResult::kWithGivenUrls", "RouteLittleZanExternalLinks(profile_, tabs,");
+  assert.match(win, /kWithGivenUrls && tabs\.empty\(\)\) \{\s+return;/);
+  const host = overlay("zan_little_zan.cc");
+  assert.match(host, /tab\.is_untrusted_launch/);
+  assert.match(host, /return OpenLittleZan\(profile, tab.url,/);
+  assert.ok(postImage("chrome/browser/ui/tabs/tab_strip_prefs.cc").includes(
+      'RegisterBooleanPref("zan.little_zan_external_links", false)'));
+  const sidebar = overlay("zan_invar_sidebar.cc");
+  assert.match(sidebar, /method == "setPref"[\s\S]*?\*key != kLittleZanExternalLinks[\s\S]*?SetBoolean\(kLittleZanExternalLinks,/);
+  assert.match(sidebar, /snap.Set\("littleZanExternalLinks",/);
+});
+
+test("Little Zan uses the page menu and transfers the original page into its Space", () => {
+  const menu = postImage("chrome/browser/renderer_context_menu/render_view_context_menu.cc");
+  const id = /kLittleZanCommandId = (\d+);/;
+  assert.equal(menu.match(id)[1], overlay("zan_little_zan_policy.h").match(id)[1]);
+  inOrder(menu, 'u"Open with Little Zan"', 'u"Open link in Peek"');
+  assert.match(menu, /kLittleZanCommandId\) \{\s+return navigation_allowed && IsOpenLinkAllowedByDlp/);
+  const exec = after(menu, "void RenderViewContextMenu::ExecuteCommand");
+  inOrder(exec, "zan::OpenLittleZan(", "RenderViewContextMenuBase::ExecuteCommand(");
+  assert.match(exec, /OpenLittleZan\([\s\S]*?CreateReferrer\(params_.link_url, params_\),\s+params_.frame_origin/);
+  const host = overlay("zan_little_zan.cc");
+  assert.match(host, /"little_zan_bar"/);
+  assert.doesNotMatch(host, /params.parent =|OnPaint\(/);
+  const promote = after(host, "bool Promote(");
+  inOrder(promote, "PrepareLittleZanTarget", "page_->SetWebContents(nullptr)");
+  inOrder(promote, "contents_->SetDelegate(nullptr)", "AppendWebContents(std::move(contents_)");
+  inOrder(promote, "AppendWebContents(std::move(contents_)", "GetWindow()->Activate()");
+  for (const field of ["url", "host", "title", "loading", "dark", "isMac",
+    "leadingCaptionInset", "trailingCaptionInset", "profileName", "targetSpaceId", "spaces"]) {
+    assert.ok(host.includes(`"${field}"`), field);
+  }
+});
+
+test("Little Zan shares its 41 DIP bar with the native macOS window controls", () => {
+  const host = overlay("zan_little_zan.cc");
+  const mac = overlay("zan_little_zan_mac.mm");
+  inOrder(host, "CreateLittleZanNativeWidget", "widget_->Init(");
+  assert.ok(overlay("zan_little_zan_policy.h").includes("kLittleZanBarHeight = 41"));
+  assert.ok(host.includes("std::min(kLittleZanBarHeight, bounds.height())"));
+  assert.ok(host.includes('snap.Set("leadingCaptionInset", insets_.first)'));
+  assert.ok(host.includes('snap.Set("trailingCaptionInset", insets_.second)'));
+  assert.match(host, /OnViewBoundsChanged[^{}]*\{ Layout\(\);/);
+  assert.match(host, /if \(previous != insets_\) \{\s+Push\(\);/);
+  assert.match(mac, /windowTitlebarLayoutDirection[\s\S]*LittleZanInsets\([\s\S]*right\);/);
+  assert.match(mac, /prePerformKeyEquivalent[\s\S]*ProcessAccelerator[\s\S]*kHandled/);
+  for (const fragment of ["WindowClass::kBrowser", "NSWindowStyleMaskFullSizeContentView",
+       "titlebar_appears_transparent = true", "window_title_hidden = true",
+       "*height = kLittleZanBarHeight", "standardWindowButton:type"]) {
+    assert.ok(mac.includes(fragment), fragment);
+  }
+});
+
+test("Little Zan registers the mounted surface and raises its menu over the renderer", () => {
+  const host = squash(overlay("zan_little_zan.cc"));
+  inOrder(host, "AttachInvarNativeViewPlatform(bar_, NativeBar(), false, SurfaceKey())",
+          "RegisterSurface(SurfaceKey(), widget_.get())");
+  inOrder(host, "UnregisterSurface(SurfaceKey())", "DetachInvarNativeViewPlatform(");
+  assert.match(host, /ZanWinVsyncPump::Get\(\)->Kick\(SurfaceKey\(\)\)/);
+  for (const name of ["Layout", "Push", "Handle"]) {
+    const body = after(overlay("zan_little_zan.cc"), "void " + name + "(");
+    assert.match(body.slice(0, body.indexOf("\n  }")), /Kick\(\);/);
+  }
+  assert.ok(host.includes("0, 0, menu_open_, false, /*force_raise=*/menu_open_"));
+  assert.doesNotMatch(host, /kForceNative|ZAN_INVAR_EMBED_NON_ACTIVATING/);
+  for (const required of ["GetClientAreaInsets", "GetDwmFrameInsetsInPixels",
+      "DWMWA_CAPTION_BUTTON_BOUNDS", "HTCAPTION", "new LittleZanFrame"]) {
+    assert.ok(host.includes(required), required);
+  }
+  assert.match(overlay("zan_invar_view_win.cc"), /caption_width \? RGN_DIFF : RGN_AND/);
+});
+
+test("Little Zan handles bar focus and reuses hidden Route D members", () => {
+  const host = squash(overlay("zan_little_zan.cc"));
+  assert.ok(host.includes("&Invoke, nullptr, &UnhandledKey"));
+  assert.ok(host.includes('params->FindInt("height")'));
+  assert.match(host, /open && widget_->IsActive\(\)\) \{ FocusInvarNativeViewPlatform/);
+  assert.match(host, /widget_->IsActive\(\) && !menu_open_ && .*?keepBarFocus.*?page_->RequestFocus/);
+  assert.equal(host.match(/\+\+menu_close_seq_/g).length, 2);
+  const sidebar = after(overlay("zan_invar_sidebar.cc"), "BrowserWindowInterface* LittleZanHost(");
+  inOrder(sidebar, "GetSurvivingMembers()", "CreateBrowserWindow(");
+  inOrder(sidebar, "group->ShowProfile(profile, GURL())", "SaveWindowSpace(active, space_id)");
+  assert.match(sidebar, /member.first == profile && !member.second->IsDeleteScheduled/);
+});

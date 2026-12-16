@@ -606,6 +606,7 @@ using BOOL = int;
 constexpr BOOL TRUE = 1;
 constexpr int RGN_AND = 1;
 constexpr int RGN_OR = 2;
+constexpr int RGN_DIFF = 4;
 constexpr int ERROR = 0;
 
 struct MockRgn {
@@ -774,6 +775,15 @@ int main() {
   page(920, 610, 0, 0);
   page(920, 610, 0, 0);
   assert(g_set_rgn_calls == before + 8 && !g_window_rgn);
+
+  // Little Zan's native controls stay clickable at both host heights.
+  for (int height : {41, 640}) {
+    SyncChildFlyoutRegion(child, 960, height, 0, 0, false, false, 0, 138, 41);
+    assert(g_window_rgn && g_rects.back().l == 822 && g_rects.back().r == 960);
+    assert(g_rects.back().t == 0 && g_rects.back().b == 41);
+  }
+  page(960, 640, 0, 0);
+  assert(!g_window_rgn);
 
   // Every allocated HRGN must be cleanly deleted (zero GDI leaks).
   for (MockRgn* g : g_rgns) {
@@ -1408,6 +1418,7 @@ constexpr BOOL TRUE = 1;
 constexpr BOOL FALSE = 0;
 constexpr int RGN_AND = 1;
 constexpr int RGN_OR = 2;
+constexpr int RGN_DIFF = 4;
 constexpr int ERROR = 0;
 constexpr int SW_HIDE = 0;
 constexpr UINT SWP_NOSIZE = 0x0001;
@@ -1887,6 +1898,14 @@ int main() {
   renderer.SetBounds(gfx::Rect(12, 12, 1200, 800));
   assert(g_wins[rwh].x == 12 && GetWindow(rwh, GW_HWNDPREV) == childA);
   assert(g_wins[childA].raise_count == prior_raises);
+
+  // Open the Little Zan dropdown over a page, then let the renderer move.
+  PositionChildHwnd(&hostA, childA, 0, 0, true, true, false, 41, 138);
+  assert(GetPropW(parent, L"Zan.FlyoutSidebar") == childA);
+  assert(g_wins[childA].has_rgn && g_wins[childA].raise_count == prior_raises + 1);
+  renderer.SetBounds(gfx::Rect(0, 41, 900, 600));
+  assert(GetWindow(rwh, GW_HWNDPREV) == childA);
+  PositionChildHwnd(&hostA, childA, 12, 12, true, false);
 
   // Same parent, newly attached NTP. No reveal on attach, and neither the
   // first rounded show nor a later re-raise puts the page above the sidebar.
@@ -3317,6 +3336,7 @@ def run_flyout_present_now_probe(td: pathlib.Path) -> None:
 using UINT32 = uint32_t;
 #include "chrome/browser/ui/zan/zan_compact_header_policy.h"
 #include "chrome/browser/ui/zan/zan_win_layout_policy.h"
+#include "chrome/browser/ui/zan/zan_little_zan_policy.h"
 #include "chrome/browser/ui/zan/zan_texture_embed_policy.h"
 
 namespace base {
@@ -3389,6 +3409,7 @@ constexpr BOOL TRUE = 1;
 constexpr BOOL FALSE = 0;
 constexpr int RGN_AND = 1;
 constexpr int RGN_OR = 2;
+constexpr int RGN_DIFF = 4;
 constexpr int ERROR = 0;
 constexpr int SW_HIDE = 0;
 constexpr UINT SWP_NOSIZE = 0x0001;

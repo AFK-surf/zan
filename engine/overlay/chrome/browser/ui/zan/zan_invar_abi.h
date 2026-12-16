@@ -49,6 +49,8 @@ extern "C" {
 #define ZAN_INVAR_CAP_PEEK_HEADER (1u << 11)
 #define ZAN_INVAR_CAP_TEXTURE_TEXT_INPUT (1u << 12)
 
+#define ZAN_INVAR_CAP_LITTLE_ZAN_BAR (1u << 13)
+
 typedef struct ZanInvarRect {
   float x;
   float y;

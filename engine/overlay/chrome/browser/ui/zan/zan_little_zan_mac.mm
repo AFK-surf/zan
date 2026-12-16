@@ -1,0 +1,102 @@
+#include "ui/views/widget/native_widget_mac.h"
+
+#import <Cocoa/Cocoa.h>
+
+#include <algorithm>
+#include <cmath>
+
+#include "chrome/browser/ui/zan/zan_little_zan_policy.h"
+#include "components/remote_cocoa/common/native_widget_ns_window.mojom.h"
+#include "ui/gfx/native_ui_types.h"
+
+#import "components/remote_cocoa/app_shim/native_widget_mac_nswindow.h"
+#include "ui/base/accelerators/accelerator.h"
+#import "ui/base/cocoa/default_command_dispatcher_delegate.h"
+#include "ui/views/focus/focus_manager.h"
+#include "ui/views/widget/widget.h"
+
+// Embedded Invar forwards command equivalents to the application menu.
+// Reserve the window commands before either native first responder.
+@interface ZanLittleCommands : DefaultCommandDispatcherDelegate
+@end
+@implementation ZanLittleCommands
+- (ui::PerformKeyEquivalentResult)prePerformKeyEquivalent:(NSEvent*)event
+                                                   window:(NSWindow*)window {
+  auto flags = event.modifierFlags &
+               (NSEventModifierFlagCommand | NSEventModifierFlagOption |
+                NSEventModifierFlagControl | NSEventModifierFlagShift);
+  NSString* key = event.charactersIgnoringModifiers.lowercaseString;
+  if (flags == NSEventModifierFlagCommand &&
+      ([key isEqual:@"w"] || [key isEqual:@"o"])) {
+    auto* widget =
+        views::Widget::GetWidgetForNativeWindow(gfx::NativeWindow(window));
+    if (widget && widget->GetFocusManager() &&
+        (event.isARepeat ||
+         widget->GetFocusManager()->ProcessAccelerator(
+             ui::Accelerator([key isEqual:@"w"] ? ui::VKEY_W : ui::VKEY_O,
+                             ui::EF_COMMAND_DOWN)))) {
+      return ui::PerformKeyEquivalentResult::kHandled;
+    }
+  }
+  return [super prePerformKeyEquivalent:event window:window];
+}
+@end
+
+namespace zan {
+
+class LittleZanNativeWidget final : public views::NativeWidgetMac {
+ public:
+  using NativeWidgetMac::NativeWidgetMac;
+  NativeWidgetMacNSWindow* CreateNSWindow(
+      const remote_cocoa::mojom::CreateWindowParams* params) override {
+    auto* window = NativeWidgetMac::CreateNSWindow(params);
+    static ZanLittleCommands* commands = [[ZanLittleCommands alloc] init];
+    [window setCommandDispatcherDelegate:commands];
+    return window;
+  }
+
+  void PopulateCreateWindowParams(
+      const views::Widget::InitParams& widget_params,
+      remote_cocoa::mojom::CreateWindowParams* params) override {
+    NativeWidgetMac::PopulateCreateWindowParams(widget_params, params);
+    // Chromium's browser frame honors GetWindowFrameTitlebarHeight and keeps
+    // the standard AppKit controls above the full-size content view.
+    params->window_class = remote_cocoa::mojom::WindowClass::kBrowser;
+    params->style_mask |= NSWindowStyleMaskFullSizeContentView;
+    params->titlebar_appears_transparent = true;
+    params->window_title_hidden = true;
+  }
+
+  void GetWindowFrameTitlebarHeight(bool* override_height,
+                                    float* height) override {
+    *override_height = true;
+    *height = kLittleZanBarHeight;
+  }
+};
+
+views::NativeWidget* CreateLittleZanNativeWidget(views::Widget* widget) {
+  return new LittleZanNativeWidget(widget);
+}
+
+std::pair<int, int> LittleZanCaptionInsets(views::Widget* widget) {
+  NSWindow* window = widget->GetNativeWindow().GetNativeNSWindow();
+  NSView* content = window.contentView;
+  bool right = window.windowTitlebarLayoutDirection ==
+               NSUserInterfaceLayoutDirectionRightToLeft;
+  CGFloat edge = 0;
+  for (NSWindowButton type :
+       {NSWindowCloseButton, NSWindowMiniaturizeButton, NSWindowZoomButton}) {
+    NSButton* button = [window standardWindowButton:type];
+    if (!button.superview) {
+      continue;
+    }
+    NSRect rect = [content convertRect:button.bounds fromView:button];
+    CGFloat inset =
+        right ? NSWidth(content.bounds) - NSMinX(rect) : NSMaxX(rect);
+    edge = std::max(edge, inset);
+  }
+  return LittleZanInsets(edge > 0 ? static_cast<int>(std::ceil(edge)) + 10 : 80,
+                         right);
+}
+
+}  // namespace zan
