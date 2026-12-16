@@ -1,4 +1,4 @@
-"""Windows input via the native mbui window's UIA controls, as in the pixel smoke."""
+"""Windows input via the native Invar window's UIA controls (its window class is still `mbui`), as in the pixel smoke."""
 from ctypes import Structure, Union, c_int32, c_uint32, c_uint64, c_void_p, sizeof, windll
 from _ctypes import COMError
 import time

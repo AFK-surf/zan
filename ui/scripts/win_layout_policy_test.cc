@@ -1091,7 +1091,7 @@ void TestWinZeroVblankPopupAndFlyoutPolicy() {
          WinFlyoutPresentExport::kPresentNowExNoDwmFlush);
   assert(ChooseFlyoutPresentExport(true, true, true, false) ==
          WinFlyoutPresentExport::kPresentNowExNoDwmFlush);
-  // Uncleared visual (e.g. clear_visual returned 0, MBUI_NO_DCOMP=1, or
+  // Uncleared visual (e.g. clear_visual returned 0, INVAR_NO_DCOMP=1, or
   // docked->flyout transition) MUST fall back to legacy present_now.
   assert(ChooseFlyoutPresentExport(false, true, true, true) ==
          WinFlyoutPresentExport::kPresentNowLegacy);

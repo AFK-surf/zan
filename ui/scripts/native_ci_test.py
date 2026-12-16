@@ -142,8 +142,10 @@ class NativeCI(unittest.TestCase):
             "ZAN_BROWSER_CHANGED": "true" if browser_changed else "false",
             "INVENTORY": str(inv),
             "ZAN_RUNTIME_INVENTORY_OUT": "stale-leaked-env",
-            "MBUI_NO_DCOMP": "stale",
-            "MBUI_ALLOW_OPAQUE_CLEAR": "stale",
+            "INVAR_NO_DCOMP": "stale",
+            "INVAR_ALLOW_OPAQUE_CLEAR": "stale",
+            run_win_ci.OLD_SWITCH_PREFIX + "NO_DCOMP": "stale",
+            run_win_ci.OLD_SWITCH_PREFIX + "ALLOW_OPAQUE_CLEAR": "stale",
         }
 
     def test_run_win_ci_parallel_and_serial_lane_a_order(self):
@@ -183,8 +185,8 @@ class NativeCI(unittest.TestCase):
         self.assertEqual(len(lane_b_steps), 1)
         self.assertEqual(lane_b_steps[0][1].get("ZAN_WIN_TEST_WORKERS"), "3")
         self.assertNotIn("ZAN_RUNTIME_INVENTORY_OUT", lane_b_steps[0][1])
-        self.assertNotIn("MBUI_NO_DCOMP", lane_b_steps[0][1])
-        self.assertNotIn("MBUI_ALLOW_OPAQUE_CLEAR", lane_b_steps[0][1])
+        self.assertNotIn("INVAR_NO_DCOMP", lane_b_steps[0][1])
+        self.assertNotIn("INVAR_ALLOW_OPAQUE_CLEAR", lane_b_steps[0][1])
 
         # Lane A executed all 9 steps in strict serial order with exact env isolation.
         cmds = [c for c, _ in lane_a_steps]
@@ -201,14 +203,21 @@ class NativeCI(unittest.TestCase):
         self.assertIn("-Wl,/STACK:16777216", cmds[4])
         self.assertEqual(cmds[5][0], "mock-dumpbin")
         self.assertEqual(cmds[6], [smoke_exec, os.path.join("ui", "out", "zan_invar_shell.dll"), "--expect-clear-fail"])
-        self.assertEqual(envs[6].get("MBUI_NO_DCOMP"), "1")
-        self.assertNotIn("MBUI_ALLOW_OPAQUE_CLEAR", envs[6])
+        self.assertEqual(envs[6].get("INVAR_NO_DCOMP"), "1")
+        self.assertNotIn("INVAR_ALLOW_OPAQUE_CLEAR", envs[6])
+        # (each switch also under its old name, for the pinned Invar: set and cleared alike)
+        old = run_win_ci.OLD_SWITCH_PREFIX
+        self.assertEqual(envs[6].get(old + "NO_DCOMP"), "1")
+        self.assertNotIn(old + "ALLOW_OPAQUE_CLEAR", envs[6])
+        self.assertNotIn(old + "NO_DCOMP", envs[7])
+        self.assertNotIn(old + "ALLOW_OPAQUE_CLEAR", lane_b_steps[0][1])
+        self.assertEqual(envs[8].get(old + "ALLOW_OPAQUE_CLEAR"), "1")
         self.assertEqual(cmds[7], [smoke_exec, os.path.join("ui", "out", "zan_invar_shell.dll"), "--sidebar-corners", os.path.join("ui", "out", "corners")])
-        self.assertNotIn("MBUI_NO_DCOMP", envs[7])
-        self.assertNotIn("MBUI_ALLOW_OPAQUE_CLEAR", envs[7])
+        self.assertNotIn("INVAR_NO_DCOMP", envs[7])
+        self.assertNotIn("INVAR_ALLOW_OPAQUE_CLEAR", envs[7])
         self.assertEqual(cmds[8], [smoke_exec, os.path.join("ui", "out", "zan_invar_shell.dll")])
-        self.assertNotIn("MBUI_NO_DCOMP", envs[8])
-        self.assertEqual(envs[8].get("MBUI_ALLOW_OPAQUE_CLEAR"), "1")
+        self.assertNotIn("INVAR_NO_DCOMP", envs[8])
+        self.assertEqual(envs[8].get("INVAR_ALLOW_OPAQUE_CLEAR"), "1")
 
         out = buf.getvalue()
         self.assertIn("entry point", out)

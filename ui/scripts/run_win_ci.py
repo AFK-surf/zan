@@ -28,13 +28,26 @@ def _normalize_exit_code(rc: int) -> int:
     return 1
 
 
+# Invar's run switches are INVAR_<NAME>; the Invar ui/deps.env pins may predate that and read only the old name, so
+# each one set or cleared here is set or cleared under both. TODO: drop OLD_SWITCH_PREFIX at the next Invar pin bump.
+SWITCH_PREFIX, OLD_SWITCH_PREFIX = "INVAR_", "MBUI_"
+
+
+def _with_old_name(key: str) -> tuple[str, ...]:
+    if key.startswith(SWITCH_PREFIX):
+        return (key, OLD_SWITCH_PREFIX + key[len(SWITCH_PREFIX):])
+    return (key,)
+
+
 def _clean_env(base_env: Mapping[str, str], *, set_vars: Mapping[str, str] | None = None,
                unset_vars: Sequence[str] = ()) -> dict[str, str]:
     env = dict(base_env)
     for key in unset_vars:
-        env.pop(key, None)
-    if set_vars:
-        env.update(set_vars)
+        for k in _with_old_name(key):
+            env.pop(k, None)
+    for key, value in (set_vars or {}).items():
+        for k in _with_old_name(key):
+            env[k] = value
     return env
 
 
@@ -83,7 +96,7 @@ def run_lane_a(
 
     clean_env = _clean_env(
         base_env,
-        unset_vars=("ZAN_RUNTIME_INVENTORY_OUT", "MBUI_NO_DCOMP", "MBUI_ALLOW_OPAQUE_CLEAR"),
+        unset_vars=("ZAN_RUNTIME_INVENTORY_OUT", "INVAR_NO_DCOMP", "INVAR_ALLOW_OPAQUE_CLEAR"),
     )
 
     # 1. shell_ui Pion tests
@@ -172,19 +185,19 @@ def run_lane_a(
 
     # 7. Run all 3 rounds of win_embed_smoke.exe in original order
     smoke_exec = os.path.join(work_root, smoke_rel)
-    env_r1 = _clean_env(clean_env, set_vars={"MBUI_NO_DCOMP": "1"}, unset_vars=("MBUI_ALLOW_OPAQUE_CLEAR",))
+    env_r1 = _clean_env(clean_env, set_vars={"INVAR_NO_DCOMP": "1"}, unset_vars=("INVAR_ALLOW_OPAQUE_CLEAR",))
     rc, out = _run_step([smoke_exec, dll_rel, "--expect-clear-fail"], env=env_r1, cwd=cwd)
     chunks.append(out)
     if rc != 0:
         return rc, "".join(chunks), time.monotonic() - started
 
-    env_r2 = _clean_env(clean_env, unset_vars=("MBUI_NO_DCOMP", "MBUI_ALLOW_OPAQUE_CLEAR"))
+    env_r2 = _clean_env(clean_env, unset_vars=("INVAR_NO_DCOMP", "INVAR_ALLOW_OPAQUE_CLEAR"))
     rc, out = _run_step([smoke_exec, dll_rel, "--sidebar-corners", corners_rel], env=env_r2, cwd=cwd)
     chunks.append(out)
     if rc != 0:
         return rc, "".join(chunks), time.monotonic() - started
 
-    env_r3 = _clean_env(clean_env, set_vars={"MBUI_ALLOW_OPAQUE_CLEAR": "1"}, unset_vars=("MBUI_NO_DCOMP",))
+    env_r3 = _clean_env(clean_env, set_vars={"INVAR_ALLOW_OPAQUE_CLEAR": "1"}, unset_vars=("INVAR_NO_DCOMP",))
     rc, out = _run_step([smoke_exec, dll_rel], env=env_r3, cwd=cwd)
     chunks.append(out)
     if rc != 0:
@@ -216,7 +229,7 @@ def run_lane_b(
             "ZAN_WIN_TEST_WORKERS": base_env.get("ZAN_WIN_TEST_WORKERS") or "3",
             "PYTHONUTF8": "1",
         },
-        unset_vars=("ZAN_RUNTIME_INVENTORY_OUT", "MBUI_NO_DCOMP", "MBUI_ALLOW_OPAQUE_CLEAR"),
+        unset_vars=("ZAN_RUNTIME_INVENTORY_OUT", "INVAR_NO_DCOMP", "INVAR_ALLOW_OPAQUE_CLEAR"),
     )
     script = base_env.get("ZAN_WIN_TESTS_SCRIPT") or "ui/scripts/run_win_tests.py"
     rc, out = _run_step([python_exe, script], env=lane_b_env, cwd=cwd)

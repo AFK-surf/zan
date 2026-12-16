@@ -679,19 +679,27 @@ jobs:
           function Encode-Drive([string]$script) {
             return [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($script))
           }
+          # Invar's run switches are INVAR_<NAME>; the Invar ui/deps.env pins may predate that and read only the old
+          # name, so each is set and cleared under both (TODO: drop the old name at the next Invar pin bump).
+          function Set-Switch([string]$name, [string]$value) {
+            foreach ($k in @("INVAR_$name", "MBUI_$name")) { Set-Item -Path "Env:$k" -Value $value }
+          }
+          function Clear-Switch([string]$name) {
+            foreach ($k in @("INVAR_$name", "MBUI_$name")) { Remove-Item -Path "Env:$k" -ErrorAction SilentlyContinue }
+          }
 
           # 1. REAL Interactive D3D11 GUI Cancel test (zero /S flag!): must close itself & NOT create instDir
-          $env:MBUI_DRIVE_B64 = Encode-Drive "timeout 30000`nuntil Install Zan`ntap Cancel`nends`n"
+          Set-Switch DRIVE_B64 (Encode-Drive "timeout 30000`nuntil Install Zan`ntap Cancel`nends`n")
           $pCancel = Start-Process -FilePath $cand34 -ArgumentList "/D=$instDir" -Wait -PassThru
-          Remove-Item Env:MBUI_DRIVE_B64 -ErrorAction SilentlyContinue
+          Clear-Switch DRIVE_B64
           if ($pCancel.ExitCode -ne 0) { throw "Interactive GUI cancel exited with $($pCancel.ExitCode)" }
           if (Test-Path $instDir) { throw "Interactive GUI cancel unexpectedly created $instDir" }
           Write-Host "GUI_INTERACTIVE_CANCEL_PASS"
 
           # 2. REAL Interactive D3D11 GUI Install -> Launch test (zero /S flag!)
-          $env:MBUI_DRIVE_B64 = Encode-Drive "timeout 30000`nuntil Install Zan`ntap Install Zan`ntimeout 60000`nuntil Zan is installed and ready`ntap Launch Zan`nends`n"
+          Set-Switch DRIVE_B64 (Encode-Drive "timeout 30000`nuntil Install Zan`ntap Install Zan`ntimeout 60000`nuntil Zan is installed and ready`ntap Launch Zan`nends`n")
           $pGui = Start-Process -FilePath $cand34 -ArgumentList "/D=$instDir" -Wait -PassThru
-          Remove-Item Env:MBUI_DRIVE_B64 -ErrorAction SilentlyContinue
+          Clear-Switch DRIVE_B64
           if ($pGui.ExitCode -ne 0) { throw "Interactive GUI install+launch exited with $($pGui.ExitCode)" }
           Start-Sleep -Seconds 2
           if (-not (Test-Path (Join-Path $instDir "app-0.3.4\chrome-launched.ok"))) {
@@ -779,9 +787,9 @@ jobs:
 
           # 6. U09: Install path with spaces -> GUI Launch Zan must quote argv[0] (no stray URL args)
           $spaceDir = Join-Path $work "Zan Space Install"
-          $env:MBUI_DRIVE_B64 = Encode-Drive "timeout 30000`nuntil Install Zan`ntap Install Zan`ntimeout 60000`nuntil Zan is installed and ready`ntap Launch Zan`nends`n"
+          Set-Switch DRIVE_B64 (Encode-Drive "timeout 30000`nuntil Install Zan`ntap Install Zan`ntimeout 60000`nuntil Zan is installed and ready`ntap Launch Zan`nends`n")
           $pSpace = Start-Process -FilePath $cand34 -ArgumentList "`"/D=$spaceDir`"" -Wait -PassThru
-          Remove-Item Env:MBUI_DRIVE_B64 -ErrorAction SilentlyContinue
+          Clear-Switch DRIVE_B64
           if ($pSpace.ExitCode -ne 0) { throw "Space-dir interactive install+launch exited with $($pSpace.ExitCode)" }
           $spaceMarker = Join-Path $spaceDir "app-0.3.4\chrome-launched.ok"
           if (-not (Test-Path $spaceMarker)) { throw "Space-dir ZanLauncher.exe did not launch chrome.exe" }
@@ -793,17 +801,17 @@ jobs:
 
           # 7. U09: Broken engine (immediate crash -> exit 126, missing chrome.exe -> exit 127)
           # GUI Launch Zan MUST stay open with "Could not launch Zan" + "exit code 126" AND write a
-          # per-run MBUI_SHOT_DIR marker PNG before Close (proving early window close cannot pass).
+          # per-run INVAR_SHOT_DIR marker PNG before Close (proving early window close cannot pass).
           $brokenDir = Join-Path $work "ZanBrokenEngine"
           $brokenShotDir = Join-Path $work "u09-broken-shots"
           New-Item -ItemType Directory -Force -Path $brokenShotDir | Out-Null
           $shotNonce = [Guid]::NewGuid().ToString("N").Substring(0, 12)
           $shotName = "u09-broken-err-$shotNonce"
-          $env:MBUI_SHOT_DIR = $brokenShotDir
-          $env:MBUI_DRIVE_B64 = Encode-Drive "timeout 30000`nuntil Install Zan`ntap Install Zan`ntimeout 60000`nuntil Zan is installed and ready`ntap Launch Zan`ntimeout 15000`nuntil Could not launch Zan`nuntil exit code 126`nshot $shotName`ntap Close`nends`n"
+          Set-Switch SHOT_DIR $brokenShotDir
+          Set-Switch DRIVE_B64 (Encode-Drive "timeout 30000`nuntil Install Zan`ntap Install Zan`ntimeout 60000`nuntil Zan is installed and ready`ntap Launch Zan`ntimeout 15000`nuntil Could not launch Zan`nuntil exit code 126`nshot $shotName`ntap Close`nends`n")
           $pBroken = Start-Process -FilePath $sfxBroken -ArgumentList "/D=$brokenDir" -Wait -PassThru
-          Remove-Item Env:MBUI_DRIVE_B64 -ErrorAction SilentlyContinue
-          Remove-Item Env:MBUI_SHOT_DIR -ErrorAction SilentlyContinue
+          Clear-Switch DRIVE_B64
+          Clear-Switch SHOT_DIR
           if ($pBroken.ExitCode -ne 0) { throw "Broken-engine U09 GUI test exited with $($pBroken.ExitCode)" }
           $shotFile = Join-Path $brokenShotDir "$shotName.png"
           if (-not (Test-Path $shotFile) -or (Get-Item $shotFile).Length -lt 1000) {
