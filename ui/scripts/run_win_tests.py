@@ -38,11 +38,20 @@ def run_cmds(cmds: list[list[str]]) -> tuple[int, str, float]:
     return rc, "".join(chunks), time.monotonic() - started
 
 
+def linker_flags(cxx: str) -> list[str]:
+    # The Windows LLVM distribution bundles lld alongside clang++. Keep the
+    # driver's default for other toolchains and partial LLVM installs.
+    directory, name = os.path.split(cxx)
+    if directory and name.lower() == "clang++.exe" and os.path.isfile(os.path.join(directory, "lld-link.exe")):
+        return ["-fuse-ld=lld"]
+    return []
+
+
 def main() -> int:
     started = time.monotonic()
     cxx = os.environ["CXX"]
     os.makedirs(os.path.join("ui", "out"), exist_ok=True)
-    base_cxx = [cxx, "-std=c++20", "-Wall", "-Wextra", "-Werror", "-Iengine/overlay"]
+    base_cxx = [cxx, *linker_flags(cxx), "-std=c++20", "-Wall", "-Wextra", "-Werror", "-Iengine/overlay"]
     cc_tests = sorted(glob.glob(os.path.join("ui", "scripts", "*_test.cc")))
     py_tests = sorted(glob.glob(os.path.join("ui", "scripts", "*_test.py")))
 

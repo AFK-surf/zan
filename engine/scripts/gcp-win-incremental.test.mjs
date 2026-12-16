@@ -482,7 +482,7 @@ test("a disk the lease does not know about makes a run wait for the SSD quota, t
 });
 
 // A driver run against a fake gcloud (each call logged with its time) and a fake GCS that records lease deletes.
-async function harness({ diskSleep = 0, vmSleep = 0, env: extra = {}, args = [], postDelayMs = 0, stallBody = false }) {
+async function harness({ diskSleep = 0, vmSleep = 0, env: extra = {}, args = [], postDelayMs = 0, stallBody = false, advancePostMs = 0 }) {
   const bin = fs.mkdtempSync(path.join(os.tmpdir(), "zan-fake-gcloud-"));
   const log = path.join(bin, "calls.log");
   fs.writeFileSync(
@@ -543,7 +543,25 @@ esac
   await new Promise((r) => server.listen(0, "127.0.0.1", r));
   const env = { ...process.env, PATH: `${bin}:${process.env.PATH}`, GITHUB_STEP_SUMMARY: "", ZAN_GCS_ENDPOINT: `http://127.0.0.1:${server.address().port}`, ...extra };
   const { spawn } = await import("node:child_process");
-  const child = spawn(process.execPath, [path.join(scriptDir, "gcp-win-incremental.mjs"), "--run-id", "h1", ...args], { env, stdio: ["ignore", "pipe", "pipe"] });
+  const nodeArgs = [];
+  if (advancePostMs) {
+    // Charge the last input and lease responses to the CLI's clock only. Keep the real
+    // loopback requests and response bodies, independent of scheduling on a busy runner.
+    const clock = path.join(bin, "clock.mjs");
+    fs.writeFileSync(clock, `
+      let elapsed = 0;
+      const now = Date.now;
+      Date.now = () => now() + elapsed;
+      const request = globalThis.fetch;
+      globalThis.fetch = async (url, init) => {
+        const response = await request(url, init);
+        if (init?.method === "POST" && (url.endsWith("bundle.tar.gz") || url.endsWith("lease.json"))) elapsed += ${advancePostMs};
+        return response;
+      };
+    `);
+    nodeArgs.push("--import", clock);
+  }
+  const child = spawn(process.execPath, [...nodeArgs, path.join(scriptDir, "gcp-win-incremental.mjs"), "--run-id", "h1", ...args], { env, stdio: ["ignore", "pipe", "pipe"] });
   let out = "";
   child.stdout.on("data", (d) => (out += d));
   const waitFor = async (file) => {
@@ -662,4 +680,23 @@ test("a 200 whose body stalls is an unknown outcome: zero disks, zero VMs, the l
   assert.equal(code, 2, out);
   assert.doesNotMatch(calls, /disks create|instances create/);
   assert.ok(gcs.some((g) => g.startsWith("DELETE") && g.includes("lease.json") && g.includes("ifGenerationMatch=1")), gcs.join("\n"));
+});
+
+test("slow input upload counts against the run deadline but leaves the lease wait intact", { skip: process.platform === "win32" }, async () => {
+  for (const deadline of ["10", "2"]) {
+    const h = await harness({ args: ["--lease-wait-minutes", "1", "--deadline-minutes", deadline], advancePostMs: 120_000 });
+    const { code, out, calls, gcs } = await h.done();
+    assert.equal(code, 2, out);
+    assert.doesNotMatch(calls, /disks create|instances create/);
+    assert.equal(gcs.filter((g) => g.startsWith("POST") && !g.includes("lease.json")).length, INPUT_OBJECTS.length);
+    const leaseCalls = gcs.filter((g) => g.includes("lease.json"));
+    if (deadline === "2") {
+      assert.deepEqual(leaseCalls, [], "the upload used the entire run deadline");
+      assert.match(out, /the lease wait budget ran out/);
+    } else {
+      assert.deepEqual(leaseCalls.map((g) => g.split(" ")[0]), ["POST", "DELETE"]);
+      assert.ok(leaseCalls[1].endsWith("lease.json?ifGenerationMatch=1"), leaseCalls[1]);
+      assert.match(out, /the lease, taken only after the wait budget ran out/);
+    }
+  }
 });

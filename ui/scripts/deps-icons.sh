@@ -7,7 +7,7 @@
 #
 # Central Icons are licensed to AFK for its products (https://iconists.co/license): they may be drawn in Zan's own
 # builds, but the icons themselves must not be handed on. So they are never committed here: this script fetches the
-# pinned npm packages (checked against their SHA-256 below; the unpacked copy in ui/deps/icon_pack_src is reused,
+# pinned npm packages (checked against their SHA-256 below; archives or legacy full trees in ui/deps/icon_pack_src are reused,
 # offline) and generates only the names in ui/scripts/icon_map.txt (at most 300 per style, as the license says).
 set -euo pipefail
 
@@ -51,14 +51,25 @@ case "$MODE" in
   central)
     [ -n "$PY" ] || { echo "deps-icons: ZAN_ICONS=central needs Python 3.8+ (ZAN_ICONS=invar needs none)" >&2; exit 1; }
     CACHE="$ROOT/ui/deps/icon_pack_src/$VER"
-    cache_complete() { [ -f "$CACHE/outlined/package/package.json" ] && [ -f "$CACHE/filled/package/package.json" ]; }
-    if ! cache_complete; then
-      mkdir -p "$STAGE/src/outlined" "$STAGE/src/filled"
-      (cd "$STAGE/src" && npm pack --silent --prefer-offline \
-        "@central-icons-react/round-outlined-radius-2-stroke-2@$VER" \
-        "@central-icons-react/round-filled-radius-2-stroke-2@$VER" >/dev/null)
+    # Keep old full checkouts usable offline. A map-specific subset lives only in STAGE:
+    # the next checkout may select different modules from the same two archives.
+    if [ ! -f "$CACHE/outlined/package/package.json" ] || [ ! -f "$CACHE/filled/package/package.json" ]; then
+      ARCHIVES="$CACHE-tgz"
+      CACHE="$STAGE/src"
+      mkdir -p "$CACHE/outlined" "$CACHE/filled" "$ARCHIVES"
+      "$PY" -I "$ROOT/ui/scripts/gen_icon_pack.py" --module-lists "$STAGE"
+      packages=()
       for style in outlined filled; do
-        tgz="$STAGE/src/central-icons-react-round-$style-radius-2-stroke-2-$VER.tgz"
+        if [ ! -f "$ARCHIVES/$style.tgz" ]; then
+          packages+=("@central-icons-react/round-$style-radius-2-stroke-2@$VER")
+        fi
+      done
+      if [ "${#packages[@]}" -gt 0 ]; then
+        (cd "$STAGE" && npm pack --silent --prefer-offline "${packages[@]}" >/dev/null)
+      fi
+      for style in outlined filled; do
+        tgz="$STAGE/central-icons-react-round-$style-radius-2-stroke-2-$VER.tgz"
+        if [ ! -f "$tgz" ]; then tgz="$ARCHIVES/$style.tgz"; fi
         want="$OUTLINED_SHA256"
         [ "$style" = filled ] && want="$FILLED_SHA256"
         got="$(sha256_of "$tgz")"
@@ -66,17 +77,14 @@ case "$MODE" in
           echo "deps-icons: $tgz has SHA-256 $got, expected $want" >&2
           exit 1
         fi
-        tar xzf "$tgz" -C "$STAGE/src/$style"
-        rm -f "$tgz"
+        if [ -s "$STAGE/$style.list" ]; then
+          tar xzf "$tgz" -C "$CACHE/$style" -T "$STAGE/$style.list"
+        fi
+        # Only publish a verified, complete archive. Concurrent writers have identical bytes.
+        if [ "$tgz" != "$ARCHIVES/$style.tgz" ]; then
+          mv -f "$tgz" "$ARCHIVES/$style.tgz"
+        fi
       done
-      mkdir -p "$(dirname "$CACHE")"
-      # (a concurrent run may have published the same pinned copy first: keep the winner's, never delete it; only a
-      # copy left incomplete by an interrupted run is moved aside whole, then replaced)
-      if ! rename_dir "$STAGE/src" "$CACHE" && ! cache_complete; then
-        rename_dir "$CACHE" "$CACHE.stale.$$" || true
-        rm -rf "$CACHE.stale.$$"
-        rename_dir "$STAGE/src" "$CACHE" || cache_complete
-      fi
     fi
     "$PY" -I "$ROOT/ui/scripts/gen_icon_pack.py" "$STAGE/pack" "$CACHE/outlined/package" "$CACHE/filled/package"
     ;;
