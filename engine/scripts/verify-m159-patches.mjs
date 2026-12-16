@@ -80,7 +80,7 @@ try {
       .replace("ON_RESIZE_DEFINITION", () => method)
       .replace("WIDTH_RPC_METHOD", () => setter[0])
       .replace("WIDTH_RPC_CALLBACK", () => callback[1]));
-    execFileSync(process.env.CXX || "c++", ["-std=c++20", src, "-o", exe]);
+    execFileSync(process.env.CXX || "c++", ["-std=c++20", "-I", path.join(repoDir, "engine/overlay"), src, "-o", exe]);
     return execFileSync(exe, { encoding: "utf8" });
   });
   if (traces[0] !== traces[1]) throw new Error("Docked resize diverged from pinned Chromium");
