@@ -2,6 +2,8 @@
 
 Prebuilt Chromium (`//chrome`) host built from upstream `chrome` target with a minimal patch queue.
 
+> For the end-to-end architecture diagrams (runtime C ABI boundary, macOS/Windows host build pipeline, Linux-to-Windows cross-compilation, `.zdelta` patching, and release packaging integration), see [docs/architecture.md](../docs/architecture.md).
+
 ## Layout
 
 - `VERSION` — Single source of truth for the pinned Chromium Stable version (commit SHA recorded in `engine-manifest.json`).

@@ -13,8 +13,29 @@ An open-source desktop browser inspired by [Arc](https://arc.net) and [Zen Brows
 - **Full Chromium compatibility**: Built directly on upstream `//chrome` with native multi-process sandboxing, Chrome Web Store MV3 extensions, Passkeys, and Autofill.
 - **Verified incremental updates**: Ed25519-signed update manifests (`latest.json`) with SHA-256 and size verification for full update archives and `.zdelta` binary patches on macOS and Windows.
 
+## Architecture & Chromium Host
+
+Zan decouples the **prebuilt Chromium (`//chrome`) host** from the **native GPU UI shell** across a versioned C ABI (`zan_invar_abi.h`), so UI and updater changes build and ship in minutes without recompiling Chromium:
+
+```mermaid
+flowchart LR
+  Host["Chromium Host (engine/ -> .engine/)"]
+  UI["Native GPU UI Shell (ui/ -> libzan_invar_shell)"]
+  Upd["Go Updater & Launcher (updater/ + installer/)"]
+  Pack["Release Packagers (package-mac.mjs / package-win.mjs)"]
+  App["Signed Zan App + Ed25519 .zdelta Updates"]
+
+  Host -->|".zdelta / R2 via sync-engine.mjs"| Pack
+  UI -->|"C ABI v1 (Metal / D3D11)"| Pack
+  Upd --> Pack
+  Pack --> App
+```
+
+See **[Architecture & Chromium Host Integration](docs/architecture.md)** for full diagrams covering the runtime C ABI boundary, patch-queue & GN build pipeline (macOS Apple Silicon native and Windows x64 native / Linux cross-compilation), provenance receipts, `.zdelta` binary diffs, and local/CI packaging integration.
+
 ## Project Structure
 
+- `docs/` — [Architecture & Chromium host build/integration guide](docs/architecture.md).
 - `ui/` — Native GPU browser UI (`zan_shell`, `shell_ui`, `proto`) built with Pion + Invar (`libzan_invar_shell.dylib` / `zan_invar_shell.dll`).
 - `engine/` — Chromium version pin (`engine/VERSION`), minimal C++ host overlay (`engine/overlay/chrome/browser/ui/zan/`), and standard patches (`engine/patches/*.patch`, applied with `node engine/scripts/patch-manifest.mjs apply --src <chromium/src>`). Chromium source is never committed to Git.
 - `updater/` — Cross-platform Go auto-updater (`zan-updater`), native launchers, and Windows single-file installer (`zan-setup`).
