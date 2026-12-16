@@ -5,7 +5,9 @@ from cpp_host_harness import REPO_ROOT, ZAN_DIR, compile_and_run, extract_slice
 host = (ZAN_DIR / "zan_little_zan.cc").read_text()
 keyboard = extract_slice(host, "  content::KeyboardEventProcessingResult PreHandleKeyboardEvent(",
                          "  content::WebContents* OpenURLFromTab(").replace(" override", "")
-retry = extract_slice(host, '    constexpr char kKind[] = "little_zan_bar";', '    SetTitle(')
+kind = extract_slice(host, 'constexpr char kBarKind[]', 'ZanInvarLoader* LoaderFor(')
+retry = extract_slice(host, '    do {\n      surface_ = owner_->attach_ex()', '    SetTitle(')
+reclaim = extract_slice(host, '  bool ReclaimBarSlot()', '  uint64_t SurfaceKey()')
 patch = (REPO_ROOT / "engine/patches/0001-startup-and-crash.patch").read_text()
 startup = "\n".join(line[1:] for line in patch.splitlines() if line.startswith("+"))
 route = extract_slice(startup, "  if (!tabs.empty() && !is_incognito_or_guest", "#endif")
@@ -45,13 +47,24 @@ int slots;
 struct ZanContextMenuWidget {
   static bool ReclaimOneWarmMenu() { if (slots != 3) return false; --slots; return true; }
 };
+struct Host;
+Host* overlay_owner;
 struct ZanOverlayWidget {
-  static bool ReclaimOneHiddenOverlay() { if (slots != 2) return false; --slots; return true; }
+  static bool ReclaimHiddenFor(Host* owner) {
+    if (owner != overlay_owner || slots != 2) return false;
+    --slots;
+    return true;
+  }
 };
 struct ZanToastWidget {
   static bool ReclaimOneToast() { if (slots != 1) return false; --slots; return true; }
 };
+''' + kind + r'''
 struct Host {
+  Host* owner_ = this;
+  Host* peers = this;
+  Host* LoaderFor(std::string_view) const { return peers; }
+''' + reclaim + r'''
   Window window;
   Window* widget_ = &window;
   bool menu_open_ = false;
@@ -67,7 +80,6 @@ struct Host {
     };
   }
   bool Mount() {
-    auto* loader = this;
 ''' + retry + r'''
     return true;
   }
@@ -108,6 +120,7 @@ void Launch(Result result) {
 }
 int main() {
   Host host;
+  overlay_owner = &host;
   slots = 3;
   assert(host.Mount() && slots == 0 && host.attempts == 4);
   Host exhausted;
@@ -116,6 +129,14 @@ int main() {
   warm.succeed_on = 1;
   slots = 3;
   assert(warm.Mount() && slots == 3);
+  Host isolated;
+  isolated.peers = &warm;
+  assert(!isolated.Mount() && slots == 3 && isolated.attempts == 1);
+  slots = 2;
+  assert(!isolated.Mount() && slots == 2 && isolated.attempts == 2);
+  overlay_owner = &isolated;
+  isolated.succeed_on = 4;
+  assert(isolated.Mount() && slots == 1 && isolated.attempts == 4);
   using K = content::KeyboardEventProcessingResult;
   Event escape{27, 0};
   assert(host.PreHandleKeyboardEvent(nullptr, escape) == K::NOT_HANDLED);

@@ -85,6 +85,8 @@ static int attach_ex(const char *kind, uint32_t len, int clear, int flags,
   parent = [[ZanRemoteBox alloc] initWithFrame:NSMakeRect(0, 0, 1, 1)];
   int sid = zan_invar_attach_ex(kind, len, clear, flags, table, ctx);
   if (sid > 0) {
+    if (table && table->on_unhandled_key)
+      iv_remote_set_unhandled_key(sid, zan_bridge_on_invar_unhandled_key);
     boxes[sid] = parent;
     parent.surface = sid;
   }

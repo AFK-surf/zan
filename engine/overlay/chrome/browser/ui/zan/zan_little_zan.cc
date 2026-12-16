@@ -4,6 +4,7 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -78,6 +79,9 @@
 #include "url/origin.h"
 
 #if BUILDFLAG(IS_MAC)
+#include "chrome/browser/ui/zan/zan_remote_gpu_mac.h"
+#include "ui/compositor/layer.h"
+
 namespace zan {
 views::NativeWidget* CreateLittleZanNativeWidget(views::Widget*);
 std::pair<int, int> LittleZanCaptionInsets(views::Widget*);
@@ -94,6 +98,22 @@ std::pair<int, int> LittleZanCaptionInsets(views::Widget*);
 
 namespace zan {
 namespace {
+
+constexpr char kBarKind[] = "little_zan_bar";
+
+ZanInvarLoader* LoaderFor(std::string_view kind) {
+#if BUILDFLAG(IS_MAC)
+  return ZanInvarLoader::ForSurface(kind);
+#else
+  return ZanInvarLoader::Get();
+#endif
+}
+
+bool BarAvailable() {
+  auto* loader = LoaderFor(kBarKind);
+  return loader->EnsureLoaded() && loader->attach_ex() &&
+         loader->HasCapability(ZAN_INVAR_CAP_LITTLE_ZAN_BAR);
+}
 
 constexpr int kCommand =
     BUILDFLAG(IS_MAC) ? ui::EF_COMMAND_DOWN : ui::EF_CONTROL_DOWN;
@@ -156,16 +176,13 @@ class LittleZan final : public views::WidgetDelegate,
   }
 
   bool Init() {
-    auto* loader = ZanInvarLoader::Get();
+    owner_ = LoaderFor(kBarKind);
     static constexpr ZanInvarHostVtable kHost = {
         sizeof(ZanInvarHostVtable), 0, &Invoke, nullptr, &UnhandledKey};
-    constexpr char kKind[] = "little_zan_bar";
     do {
-      surface_ = loader->attach_ex()(kKind, sizeof(kKind) - 1, /*clear_bg=*/1,
-                                     /*flags=*/0, &kHost, this);
-    } while (surface_ <= 0 && (ZanContextMenuWidget::ReclaimOneWarmMenu() ||
-                               ZanOverlayWidget::ReclaimOneHiddenOverlay() ||
-                               ZanToastWidget::ReclaimOneToast()));
+      surface_ = owner_->attach_ex()(kBarKind, sizeof(kBarKind) - 1,
+                                     /*clear_bg=*/1, /*flags=*/0, &kHost, this);
+    } while (surface_ <= 0 && ReclaimBarSlot());
     if (surface_ <= 0) {
       return false;
     }
@@ -196,7 +213,14 @@ class LittleZan final : public views::WidgetDelegate,
       return false;
     }
     mounted_ = true;
-#if BUILDFLAG(IS_WIN)
+#if BUILDFLAG(IS_MAC)
+    if (owner_ == ZanInvarLoader::RemoteIfLoaded()) {
+      if (!bar_->layer()) {
+        bar_->SetPaintToLayer();
+      }
+      bar_->layer()->SetFillsBoundsOpaquely(false);
+    }
+#elif BUILDFLAG(IS_WIN)
     ZanWinVsyncPump::Get()->RegisterSurface(SurfaceKey(), widget_.get());
 #endif
     root->AddObserver(this);
@@ -236,9 +260,16 @@ class LittleZan final : public views::WidgetDelegate,
   }
 
  private:
+  bool ReclaimBarSlot() const {
+    return (owner_ == LoaderFor("context_menu") &&
+            ZanContextMenuWidget::ReclaimOneWarmMenu()) ||
+           ZanOverlayWidget::ReclaimHiddenFor(owner_) ||
+           (owner_ == LoaderFor("toast") && ZanToastWidget::ReclaimOneToast());
+  }
+
   uint64_t SurfaceKey() const { return reinterpret_cast<uint64_t>(this); }
   void* NativeBar() const {
-    return ZanInvarLoader::Get()->native_view()(surface_);
+    return owner_->native_view()(surface_);
   }
   void Kick() {
 #if BUILDFLAG(IS_WIN)
@@ -250,16 +281,17 @@ class LittleZan final : public views::WidgetDelegate,
     if (surface_ <= 0) {
       return;
     }
-    auto* loader = ZanInvarLoader::Get();
     int id = std::exchange(surface_, -1);
     if (mounted_) {
-#if BUILDFLAG(IS_WIN)
+#if BUILDFLAG(IS_MAC)
+      SyncRemoteLayer(owner_, id, nullptr, 0);
+#elif BUILDFLAG(IS_WIN)
       ZanWinVsyncPump::Get()->UnregisterSurface(SurfaceKey());
 #endif
-      DetachInvarNativeViewPlatform(bar_, loader->native_view()(id));
+      DetachInvarNativeViewPlatform(bar_, owner_->native_view()(id));
       mounted_ = false;
     }
-    loader->detach()(id);
+    owner_->detach()(id);
   }
 
   void Layout() {
@@ -288,6 +320,9 @@ class LittleZan final : public views::WidgetDelegate,
     SyncInvarNativeViewBoundsPlatform(bar_, NativeBar(), 0, 0, menu_open_,
                                       false, /*force_raise=*/menu_open_,
                                       insets_.second);
+#if BUILDFLAG(IS_MAC)
+    SyncRemoteLayer(owner_, surface_, bar_, 0);
+#endif
     if (previous != insets_) {
       Push();
     }
@@ -426,8 +461,7 @@ class LittleZan final : public views::WidgetDelegate,
     snap.Set("menuCloseSeq", menu_close_seq_);
     snap.Set("spaces", spaces_.Clone());
     if (auto json = base::WriteJson(snap)) {
-      ZanInvarLoader::Get()->push_snapshot()(surface_, json->data(),
-                                             json->size());
+      owner_->push_snapshot()(surface_, json->data(), json->size());
       Kick();
     }
   }
@@ -504,8 +538,8 @@ class LittleZan final : public views::WidgetDelegate,
       ok = true;
     }
     if (request && mounted_) {
-      ZanInvarLoader::Get()->invoke_reply()(surface_, request, ok,
-                                            ok ? "true" : "false", ok ? 4 : 5);
+      owner_->invoke_reply()(surface_, request, ok, ok ? "true" : "false",
+                             ok ? 4 : 5);
     }
     if (ok && (method == "close" || method == "openInSpace")) {
       widget_->Close();
@@ -625,6 +659,8 @@ class LittleZan final : public views::WidgetDelegate,
   std::unique_ptr<views::Widget> widget_;
   raw_ptr<views::WebView> page_ = nullptr;
   raw_ptr<views::NativeViewHost> bar_ = nullptr;
+  // Surface IDs are unique only within the loader that attached the bar.
+  raw_ptr<ZanInvarLoader> owner_ = nullptr;
   int32_t surface_ = -1;
   bool mounted_ = false;
   bool before_unload_ = false;
@@ -642,7 +678,6 @@ class LittleZan final : public views::WidgetDelegate,
 }  // namespace
 
 bool CanOpenLittleZan(Profile* profile, const GURL& url) {
-  auto* loader = ZanInvarLoader::Get();
   return profile && profile->IsRegularProfile() && url.is_valid() &&
          AllowLittleZan(url.scheme(), LittleZanSource::kMenu, false) &&
          IsInvarUiEnabled() && !browser_shutdown::HasShutdownStarted() &&
@@ -651,8 +686,7 @@ bool CanOpenLittleZan(Profile* profile, const GURL& url) {
          !IsProfileDeletionInFlight(profile) &&
          GetBrowserWindowCreationStatusForProfile(*profile) ==
              BrowserWindowInterface::CreationStatus::kOk &&
-         loader->EnsureLoaded() && loader->attach_ex() &&
-         loader->HasCapability(ZAN_INVAR_CAP_LITTLE_ZAN_BAR);
+         BarAvailable();
 }
 
 bool OpenLittleZan(Profile* profile,

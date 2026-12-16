@@ -166,7 +166,7 @@ static char* copy_n_cstr(const char* ptr, uint32_t len) {
   return buf;
 }
 
-#if defined(__APPLE__) && !defined(ZAN_REMOTE)
+#if defined(__APPLE__)
 static void zan_bridge_on_invar_unhandled_key(int32_t wid,
                                               int32_t keycode,
                                               int32_t mods) {
