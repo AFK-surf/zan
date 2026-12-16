@@ -2,8 +2,8 @@
 
 | File | What | Version / source | License |
 |---|---|---|---|
-| `public/assets/fonts/bagel-fat-one-latin.woff2` | Bagel Fat One, the display face (wordmark and headings) | `google/fonts` `ofl/bagelfatone/BagelFatOne-Regular.ttf` (2026-12-15), subset with fontTools `pyftsubset` to U+0020–007E, U+00A0, U+2014, U+2019, U+201C, U+201D, U+2026, U+2192, `kern`/`liga` kept, WOFF2 | SIL Open Font License 1.1, no Reserved Font Name (`public/assets/fonts/OFL.txt`) |
 | `public/poster.css` | Download button masks, original paths from [Apple](https://github.com/simple-icons/simple-icons/blob/11.15.0/icons/apple.svg) and [Windows 11](https://github.com/simple-icons/simple-icons/blob/11.15.0/icons/windows11.svg) | `simple-icons@11.15.0`, Apple viewBox trimmed to the icon bounds, Windows path at its original proportions | [CC0 1.0 for the collection](https://github.com/simple-icons/simple-icons/blob/11.15.0/LICENSE.md). [Individual rights](https://github.com/simple-icons/simple-icons/blob/11.15.0/DISCLAIMER.md) remain with Apple Inc. and Microsoft Corporation. |
+| `public/assets/fonts/anton-latin.woff2` | Anton, the display face for headings | `google/fonts` `ofl/anton/Anton-Regular.ttf` (2026-12-16), subset with fontTools `pyftsubset` to U+0020–007E, U+00A0, U+2014, U+2019, U+201C, U+201D, U+2026, U+2192, `kern`/`liga` kept, WOFF2 | SIL Open Font License 1.1, no Reserved Font Name (`public/assets/fonts/OFL.txt`) |
 | `public/assets/fonts/inter-latin-var.woff2` | Inter, the text face for the Comma and Bridge pages in the browser tour, the body text of the interactive scenes and the specifications below | Google Fonts `Inter` v21, its `latin` subset of the variable font (wght 100–900) as the CSS2 API serves it, `https://fonts.gstatic.com/s/inter/v21/UcC73FwrK3iLTeHuS_nVMrMxCp50SjIa1ZL7.woff2` (2026-12-16), unchanged, 48,368 bytes, sha256 `7607354f…caa90`; built by Google Fonts from rsms/inter | SIL Open Font License 1.1, no Reserved Font Name (`public/assets/fonts/OFL-Inter.txt`) |
 | `public/assets/vendor/gsap-3.15.1.min.js` | GSAP core | npm `gsap@3.15.1`, `dist/gsap.min.js`, unmodified | GSAP Standard “no charge” license, https://gsap.com/standard-license (notice kept in the file) |
 | `public/assets/vendor/ScrollTrigger-3.15.1.min.js` | GSAP ScrollTrigger | npm `gsap@3.15.1`, `dist/ScrollTrigger.min.js`, unmodified | as above |
@@ -11,10 +11,7 @@
 The logo in `public/assets/zan-logo-*.webp`, `favicon.svg`, `favicon-32.png`, `apple-touch-icon.png` and `og.jpg` uses the
 default Icon Composer export of Zan's cat. The layered source lives in `scripts/release/Zan.icon`.
 
-GSAP is loaded by `app.js` after the page's `load` event and only without `prefers-reduced-motion`; the page is whole
-without it.
-
-The new assets are staged for the next homepage. The current pages still use Bagel Fat One.
+On desktop with motion enabled, `app.js` loads GSAP and ScrollTrigger in parallel. The page works without them.
 
 ## Browser tour (upper five scenes): the two sites, redrawn in HTML and CSS
 
@@ -66,6 +63,7 @@ Bridge supplied the homepage text, navigation, prompt and waitlist field. The ca
 |---|---|---|
 | `assets/lib/comma-download-952.webp` | https://comma.surf/download | Captured 2026-12-16 (UTC), headless Chromium, 952 × 584 window at device pixel ratio 2, run on to 900 tall, after the page's own motion settled; WebP quality 78. SHA-256 (first 16): c50d2fcfb781b64b |
 - Download names and sizes are the real files (HEAD, 2026-12-16): Comma-1.0.24.dmg 162,521,929 B (https://comma.surf/download/mac), Bridge-1.2.27.dmg 246,253,058 B (https://bridge.surf/download), comma-android-production-0.2.0-313-arm64-v8a.apk 26,748,025 B (https://comma.surf/download/android); shown as Zan's Library shows a finished download's size (MB to one decimal, 2^20 bytes).
+- Library displays the filename stems `Bridge-1.2.27`, `comma-android-production-0.2.0-313-arm64-v8a` and `Comma-1.0.24`. The adjacent DMG or APK badge identifies the file type.
 - Archived tab titles are the pages' own `<title>`: comma.surf/pricing, comma.surf/blog/comma-for-design, bridge.surf/pricing, bridge.surf/blog. Favicons are the shared `/assets/comma.png` and `/assets/bridge.png` (not in this delta).
 
 ## Space Theme

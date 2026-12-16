@@ -947,8 +947,8 @@
     var n = 0;
     lib.querySelectorAll('.lib-list[data-sec="' + sec + '"] .lib-t').forEach(function (row) {
       // a download by its name; the rest by name or second line (library_view.pion's zan_lib_keys)
-      var words = sec === "downloads" ? row.firstChild.textContent : row.firstChild.textContent + "\n" + row.lastChild.textContent;
       var li = row.parentNode;
+      var words = row.firstChild.textContent + (sec === "downloads" ? "." + li.querySelector(".lt-file b").textContent : "\n" + row.lastChild.textContent);
       li.hidden = t !== "" && words.toLowerCase().indexOf(t) < 0;
       if (!li.hidden) n++;
     });

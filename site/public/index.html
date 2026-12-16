@@ -6,8 +6,8 @@
   <title>Zan — an open-source browser with a native GPU interface</title>
   <meta name="description" content="Zan is an open-source desktop browser built on Chromium, with an interface drawn natively on the GPU. Download it for macOS (Apple Silicon) or Windows (x64).">
   <meta name="color-scheme" content="light dark">
-  <meta name="theme-color" content="#fdf8ef" media="(prefers-color-scheme: light)">
-  <meta name="theme-color" content="#0c0a1f" media="(prefers-color-scheme: dark)">
+  <meta name="theme-color" content="#bd9afa" media="(prefers-color-scheme: light)">
+  <meta name="theme-color" content="#100765" media="(prefers-color-scheme: dark)">
   <meta property="og:title" content="Zan">
   <meta property="og:description" content="An open-source browser built on Chromium, with a native GPU interface.">
   <meta property="og:image" content="https://zan-surf.pages.dev/og.jpg">
@@ -15,28 +15,163 @@
   <link rel="icon" href="/favicon.svg" type="image/svg+xml">
   <link rel="icon" href="/favicon-32.png" sizes="32x32" type="image/png">
   <link rel="apple-touch-icon" href="/apple-touch-icon.png">
-  <link rel="preload" href="/assets/fonts/bagel-fat-one-latin.woff2" as="font" type="font/woff2" crossorigin>
+  <link rel="preload" href="/assets/fonts/anton-latin.woff2" as="font" type="font/woff2" crossorigin>
   <link rel="stylesheet" href="/style.css">
-  <link rel="stylesheet" href="/tour.css">
+  <link rel="stylesheet" href="/poster.css">
+  <link rel="stylesheet" href="/browser.css">
   <script src="/app.js" defer></script>
   <script src="/cat.js" defer></script>
+  <script src="/evening.js" defer></script>
 </head>
 <body>
   <a class="skip" href="#download">Skip to download</a>
-  <header class="top">
-    <a class="brand" href="/"><img src="/assets/zan-logo-96.webp" width="28" height="28" alt=""><span>Zan</span></a>
-    <nav class="top-nav" aria-label="Site">
-      <a href="/changelog">Changelog</a>
-      <a href="https://github.com/AFK-surf/zan">GitHub</a>
-    </nav>
-  </header>
   <main class="stage">
     <section class="hero" aria-labelledby="hero-title">
-      <div class="hero-sky" aria-hidden="true"></div>
-      <div class="hero-copy">
-        <h1 id="hero-title" class="wordmark">Zan</h1>
-        <p class="lede">An open-source desktop browser built on Chromium, with an interface drawn natively on the GPU.</p>
-        <div class="get" id="download">
+      <nav class="masthead" aria-label="Site">
+        <a class="seal" href="/" aria-label="Zan home"><img src="/assets/zan-logo-96.webp" width="96" height="96" fetchpriority="high" alt=""></a>
+        <a href="/changelog">Changelog</a>
+        <a href="https://github.com/AFK-surf/zan">GitHub</a>
+        <div class="controls">
+          <button class="invert" type="button" aria-label="Invert poster colors" aria-pressed="false" hidden>
+            <svg viewBox="0 0 40 40" aria-hidden="true"><circle cx="20" cy="20" r="16" fill="none" stroke="currentColor" stroke-width="3"/><path d="M20 4a16 16 0 0 0 0 32Z" fill="currentColor"/></svg>
+          </button>
+          <button class="freeze" type="button" aria-label="Pause rays" aria-pressed="false" hidden></button>
+        </div>
+      </nav>
+      <div class="poster">
+        <svg class="rays" viewBox="-500 -500 1000 1000" aria-hidden="true">
+          <g id="spokes">
+            <path id="axis" d="M0 -500V500M-500 0H500"/>
+            <use href="#axis" transform="rotate(10)"/>
+            <use href="#axis" transform="rotate(20)"/>
+          </g>
+          <use href="#spokes" transform="rotate(30)"/>
+          <use href="#spokes" transform="rotate(60)"/>
+        </svg>
+        <div class="orb" aria-hidden="true"></div>
+        <div class="harbour" aria-hidden="true">
+          <svg class="ridge" viewBox="0 0 1200 170">
+            <path class="far" d="M0 46C56 38 92 14 150 18S236 58 300 60 392 40 452 58 560 112 650 124 820 150 1200 170H0Z"/>
+            <path class="mid" d="M0 92C70 84 128 66 196 76S318 120 410 128 560 150 760 170H0Z"/>
+          </svg>
+          <svg class="ridge r" viewBox="0 0 1200 170">
+            <path class="far" d="M0 104C64 98 120 70 176 74S262 110 330 108 420 62 488 70 610 126 700 138 900 160 1200 170H0Z"/>
+            <path class="mid" d="M0 128C90 124 160 112 240 118S400 146 520 152 700 166 820 170H0Z"/>
+          </svg>
+          <svg class="sea" viewBox="0 0 1000 400" preserveAspectRatio="none">
+            <path class="water" d="M0 0H1000V400H0Z"/>
+            <path class="water-2" d="M0 44H1000V400H0Z"/>
+            <path class="water-3" d="M0 104H1000V400H0Z"/>
+            <path class="swell" d="M40 60H196M262 74H330M18 88H120M70 132H232M4 168H90M150 196H260M804 66H930M700 80H748M872 92H990M760 124H846M780 152H944M914 190H996"/>
+          </svg>
+          <svg class="glint" viewBox="0 0 1000 300" preserveAspectRatio="none">
+            <path d="M30 3H970"/>
+            <path d="M80 11H181M198 11H752M769 11H920"/>
+            <path d="M140 22H167M185 22H340M358 22H599M617 22H772M790 22H860"/>
+            <path d="M200 37H290M309 37H656M675 37H800"/>
+            <path d="M250 56H285M305 56H405M425 56H545M565 56H665M685 56H750"/>
+            <path d="M230 80H333M354 80H614M635 80H770"/>
+          </svg>
+          <div class="span">
+            <i class="hangers"></i>
+            <svg viewBox="0 0 1000 350" preserveAspectRatio="none"><path d="M0 0Q500 680 1000 0"/></svg>
+          </div>
+          <div class="span side">
+            <i class="hangers"></i>
+            <svg viewBox="0 0 1000 350" preserveAspectRatio="none"><path d="M1000 0Q420 220 0 316"/></svg>
+          </div>
+          <div class="span side r">
+            <i class="hangers"></i>
+            <svg viewBox="0 0 1000 350" preserveAspectRatio="none"><path d="M1000 0Q420 220 0 316"/></svg>
+          </div>
+          <i class="deck"></i>
+          <svg class="cape" viewBox="0 0 360 480">
+            <path d="M0 20C62 8 112 36 162 78S290 138 372 141V142H0Z"/>
+            <path class="crest" d="M0 20C62 8 112 36 162 78S290 138 372 141C280 142 200 112 150 84S58 26 0 32Z"/>
+          </svg>
+          <svg class="cape r" viewBox="0 0 360 480">
+            <path d="M0 52C48 40 98 48 150 88S282 138 372 141V142H0Z"/>
+            <path class="crest" d="M0 52C48 40 98 48 150 88S282 138 372 141C276 142 190 116 140 94S50 60 0 64Z"/>
+          </svg>
+          <svg class="tower" viewBox="0 0 120 672">
+            <g id="tower">
+              <g class="reflect">
+                <rect x="6" y="548" width="108" height="5" rx="2.5"/>
+                <rect x="14" y="562" width="62" height="5" rx="2.5"/><rect x="84" y="562" width="24" height="5" rx="2.5"/>
+                <rect x="10" y="578" width="30" height="6" rx="3"/><rect x="48" y="578" width="62" height="6" rx="3"/>
+                <rect x="26" y="597" width="70" height="6" rx="3"/>
+                <rect x="18" y="618" width="22" height="7" rx="3.5"/><rect x="50" y="618" width="44" height="7" rx="3.5"/>
+                <rect x="38" y="642" width="44" height="7" rx="3.5"/>
+              </g>
+              <path class="foam" d="M-14 528H134"/>
+              <path d="M38 10V530H8V456H11V300H14V160H17V10ZM20 2H35L38 10H17ZM82 10V530H112V456H109V300H106V160H103V10ZM85 2H100L103 10H82Z"/>
+              <path class="lit" d="M35 14H38V446H35ZM100 14H103V160H106V300H109V446H106V300H103V160H100Z"/>
+              <path fill-rule="evenodd" d="M38 4H82V70H38ZM45 32V60H52V32ZM56.5 32V60H63.5V32ZM68 32V60H75V32ZM38 168H82V190H38ZM46 175V183H74V175ZM38 308H82V326H38ZM46 314V320H74V314ZM38 444H82V470H38ZM38 520H82V530H38ZM2 512H118L115 540H5Z"/>
+              <path class="brace" d="M38 470 82 522M82 470 38 522"/>
+            </g>
+          </svg>
+          <svg class="tower r" viewBox="0 0 120 672"><use href="#tower"/></svg>
+          <svg class="shore" viewBox="0 0 1000 340" preserveAspectRatio="none">
+            <path d="M0 52C120 48 260 150 420 214S780 140 1000 88V340H0Z"/>
+            <path class="crest" d="M0 52C120 48 260 150 420 214S780 140 1000 88V92C780 144 600 212 420 219S120 55 0 56Z"/>
+          </svg>
+        </div>
+        <svg class="gleam" viewBox="0 0 100 100" aria-hidden="true"><path d="M50 0C54 40 60 46 100 50C60 54 54 60 50 100C46 60 40 54 0 50C40 46 46 40 50 0Z"/></svg>
+        <h1 id="hero-title" class="wordmark">
+          <span class="sr">Zan, an open-source browser</span>
+          <svg viewBox="0 0 900 590" aria-hidden="true" focusable="false">
+            <defs>
+              <linearGradient id="cream" x2=".08" y2="1">
+                <stop stop-color="#fffef0"/>
+                <stop offset=".04" stop-color="#fff2be"/>
+                <stop offset=".09" stop-color="#fffbe3"/>
+                <stop offset=".38" stop-color="#ffedb7"/>
+                <stop offset=".42" stop-color="#fff6cf"/>
+                <stop offset=".88" stop-color="#ffe39c"/>
+                <stop offset=".97" stop-color="#ffd482"/>
+                <stop offset="1" stop-color="#ffbf69"/>
+              </linearGradient>
+              <linearGradient id="ink" x2=".08" y2="1">
+                <stop stop-color="#260c67"/>
+                <stop offset=".38" stop-color="#35105f"/>
+                <stop offset=".42" stop-color="#421969"/>
+                <stop offset="1" stop-color="#4a0f53"/>
+              </linearGradient>
+            </defs>
+            <!-- Each silhouette projects to (450,394). The curved flanks end at
+                 the tangent to that point, including the last R's shoulder. -->
+            <g class="depth">
+              <path d="M450 394 75 371 185 250 30 166 135 120 39 75 307 17Z"/>
+              <path d="M450 394 310 285 352 12 548 12 589 285Z"/>
+              <path d="M450 394 593 17 658 47 713 147 770 40 861 92 825 371Z"/>
+              <path d="M450 394 189.273 577.848 146 572 131 524 113 430Z"/>
+              <path d="M450 394 294 585 268 527 243 585 210 556 208 439Z"/>
+              <path d="M450 394 385.36 562.724 343 581 315 552 313 449Z"/>
+              <path d="M450 394 531 430 514 585 470 585 460 515 450 585 406 585 389 430Z"/>
+              <path d="M450 394 601 439 603 542 577 582 533.516 567.139Z"/>
+              <path d="M450 394 696 430 653 451 653 552 696 585 620 585Z"/>
+              <path d="M450 394 752.181 430.523 766 459 752 505 777 551 749 585 709 554 698 585Z"/>
+            </g>
+            <g class="zan">
+              <path d="M8 68Q146 31 307 17L317 105 205 249 329 232 337 322Q209 335 75 371L55 281 168 136 30 166Z"/>
+              <path fill-rule="evenodd" d="M318 324 352 12Q450 4 548 12L582 324 478 318 475 269H425L422 318ZM433 192H467L454 88H446Z"/>
+              <path d="M565 322 593 17Q643 21 690 29L743 193 770 40 892 68 825 371 741 351 679 198 660 334Z"/>
+            </g>
+            <g class="browser" fill-rule="evenodd" transform="translate(113 430)">
+              <path d="M0 0H46Q88 0 88 39Q88 67 68 72Q91 76 91 112Q91 155 49 155H0ZM36 30V60H41Q51 60 51 45T41 30ZM36 90V125H42Q53 125 53 107T42 90Z"/>
+              <path id="r" transform="translate(92)" d="M0 0H45Q90 0 90 45Q90 76 70 80Q89 84 89 108V155H51V111Q51 97 38 97V155H0ZM38 31V67H41Q52 67 52 49T41 31Z"/>
+              <path transform="translate(184)" d="M0 45Q0 -2 46 -2T92 45V110Q92 157 46 157T0 110ZM38 41V114Q38 126 46 126T54 114V41Q54 29 46 29T38 41Z"/>
+              <path transform="translate(276)" d="M0 0H38L43 91 56 0H86L99 91 104 0H142L125 155H81L71 85 61 155H17Z"/>
+              <path transform="translate(416)" d="M88 49H52V40Q52 28 44 28T36 41C36 60 89 69 89 106Q89 157 44 157Q0 157 0 114V101H36V114Q36 127 44 127T52 114C52 94 0 89 0 45Q0 -2 44 -2T88 39Z"/>
+              <path transform="translate(507)" d="M0 0H76V33H38V60H72V92H38V122H76V155H0Z"/>
+              <use href="#r" x="493"/>
+            </g>
+          </svg>
+          <span class="strap" aria-hidden="true">Open source</span>
+        </h1>
+      </div>
+      <div class="get" id="download">
+        <a class="promise" href="#vows">No account <span>✦</span> No built-in AI</a>
     <!-- downloads: made from downloads.json by scripts/site/render-downloads.mjs, not edited by hand -->
     <div class="downloads" role="group" aria-label="Download Zan">
       <a class="dl" data-platform="macos" href="/r/releases/0.5.2/Zan-0.5.2-darwin-arm64.dmg">
@@ -53,13 +188,167 @@
       <a data-checksums href="/r/releases/0.5.2/SHA256SUMS.txt">SHA-256 checksums</a>
     </p>
     <!-- /downloads -->
-          <p class="dl-other" hidden>Zan runs on macOS with Apple Silicon and on Windows x64.</p>
-          <p class="vows-line"><a href="#vows"><span>No account to make.</span> <span>No AI built in.</span></a></p>
+        <p class="dl-other" hidden>Zan runs on macOS with Apple Silicon and on Windows x64.</p>
+      </div>
+    </section>
+
+    <section class="tour" aria-label="Explore Zan" data-swipe="(max-width: 760px), (pointer: coarse)">
+      <div class="tour-body">
+          <svg class="tour-defs" width="0" height="0" aria-hidden="true"><defs><linearGradient id="cs-g-tg" x1="0" y1="1" x2="0" y2="0"><stop stop-color="#1D93D2" /><stop offset="1" stop-color="#38B0E3" /></linearGradient><linearGradient id="cs-g-im" x1="0" y1="0" x2="0" y2="1"><stop stop-color="#7BEF79" /><stop offset="1" stop-color="#42C23C" /></linearGradient></defs><symbol id="cs-mark" viewBox="0 0 288 288"><path fill="currentColor" d="M143.907 0C223.385 0.000175924 287.813 64.4298 287.813 143.907C287.813 154.609 286.624 165.031 284.396 175.063C283.689 178.251 279.194 178.491 277.699 175.588C271.144 162.854 260.992 151.786 247.668 144.094C210.671 122.736 163.346 135.424 141.986 172.42C120.634 209.415 133.32 256.726 170.312 278.086C170.653 278.283 170.995 278.476 171.338 278.667C174.193 280.253 173.817 284.72 170.608 285.324C161.956 286.954 153.032 287.813 143.907 287.813C64.4305 287.813 0.00138314 223.384 0 143.907C0 64.4297 64.4297 0 143.907 0ZM169.068 184.737C183.324 160.046 214.898 151.585 239.59 165.841C263.27 179.513 272.021 209.112 260.124 233.294C260.153 233.323 260.183 233.351 260.212 233.38C259.804 234.135 259.34 234.936 258.82 235.776C258.711 235.972 258.599 236.168 258.486 236.363C255.817 240.987 252.54 245.041 248.815 248.483C236.786 261.1 216.844 275.118 189.21 279.016C188.135 279.167 187.527 277.864 188.331 277.136C193.368 272.579 199.279 267.179 205.128 261.459C199.245 260.46 193.435 258.417 187.964 255.259C163.272 241.003 154.813 209.429 169.068 184.737Z" /></symbol><symbol id="cs-tg" viewBox="0 0 64 64"><circle cx="32" cy="32" r="32" fill="url(#cs-g-tg)" /><path d="M21.6621 34.3388L25.4587 44.8473C25.4587 44.8473 25.9333 45.8301 26.4418 45.8301C26.9503 45.8301 34.5096 37.9657 34.5096 37.9657L42.9164 21.7283L21.7977 31.6267L21.6621 34.3388Z" fill="#C8DAEA" /><path d="M26.6948 37.0342L25.9659 44.7799C25.9659 44.7799 25.6608 47.1527 28.0337 44.7799C30.4066 42.407 32.6778 40.5765 32.6778 40.5765" fill="#A9C6D8" /><path d="M21.7293 34.7142L13.9205 32.1696C13.9205 32.1696 12.9884 31.7913 13.2878 30.9325C13.3496 30.7554 13.4741 30.6049 13.847 30.3448C15.5777 29.1388 45.8752 18.2488 45.8752 18.2488C45.8752 18.2488 46.7308 17.9608 47.2366 18.1522C47.4677 18.2398 47.6152 18.3388 47.7394 18.7C47.7847 18.8315 47.8107 19.1111 47.8072 19.3894C47.8045 19.5901 47.7801 19.7758 47.7622 20.0673C47.5778 23.045 42.0564 45.2655 42.0564 45.2655C42.0564 45.2655 41.7261 46.5658 40.5424 46.61C40.1106 46.6263 39.5867 46.5387 38.9603 45.9999C36.6375 44.0018 28.6085 38.606 26.8347 37.4195C26.7343 37.3528 26.7061 37.2658 26.689 37.1809C26.6641 37.0561 26.7975 36.9005 26.7975 36.9005C26.7975 36.9005 40.7777 24.4733 41.1498 23.1695C41.1786 23.0683 41.0704 23.0184 40.9236 23.0621C39.9951 23.4038 23.8985 33.5678 22.1223 34.6906C22.0184 34.7562 21.7271 34.7139 21.7271 34.7139" fill="#fff" /></symbol><symbol id="cs-im" viewBox="0 0 24 24"><circle cx="12" cy="12" r="12" fill="url(#cs-g-im)" /><path transform="translate(1.92 1.92) scale(.84)" d="M11.32 3.81C6.14 4.1 2.3 8.06 3.01 12.35C3.36 14.4 4.51 16.04 6.55 17.39C7.13 17.78 7.32 18.45 6.98 18.97C6.89 19.13 6.77 19.27 6.52 19.55C6.2 19.92 6.16 19.97 6.18 20.05C6.24 20.3 7.48 19.95 8.17 19.49C8.24 19.44 8.4 19.34 8.52 19.25C8.97 18.95 9.33 18.82 9.83 18.77C10.04 18.75 10.15 18.76 10.55 18.8C11.49 18.92 12.48 18.92 13.41 18.8C15.1 18.58 16.73 17.93 18.03 16.96C19.59 15.79 20.63 14.16 20.92 12.45C21.05 11.74 21.04 10.75 20.9 10.16C20.89 10.1 20.86 9.98 20.84 9.88C20.1 6.23 15.9 3.55 11.32 3.81Z" fill="#fff" /></symbol><symbol id="cs-sg" viewBox="0 0 59 59"><circle cx="29.5" cy="29.500" r="29.500" fill="#3B45FD" /><path d="M29.6152 10.2306C30.6216 10.2314 31.6075 10.306 32.5729 10.4543L32.295 12.2515C30.5188 11.9795 28.7116 11.9795 26.9354 12.2515L26.6575 10.4543C27.6364 10.3054 28.6251 10.2306 29.6152 10.2306ZM34.214 10.7801L33.7837 12.5453C35.5539 12.9756 37.2208 13.6763 38.7353 14.5982L39.6794 13.0457C37.9852 12.0142 36.1409 11.25 34.214 10.7801ZM41.0709 13.9762L39.9965 15.4428C41.4448 16.5064 42.7228 17.7843 43.7864 19.2327L45.2529 18.1595C44.0792 16.561 42.6691 15.1504 41.0709 13.9762ZM46.1847 19.5498L44.6309 20.4939C45.5661 22.0289 46.2585 23.6991 46.6838 25.4455L48.4491 25.0152C47.9797 23.0879 47.2159 21.2444 46.1847 19.5498ZM48.7748 26.6575L46.9776 26.9341C47.2498 28.7107 47.2498 30.5184 46.9776 32.295L48.7748 32.5729C49.0749 30.6125 49.0749 28.6179 48.7748 26.6575ZM44.6309 38.7365C45.5663 37.2008 46.2588 35.5297 46.6838 33.7825L48.4491 34.2152C47.9795 36.1421 47.2158 37.9851 46.1847 39.6794L44.6309 38.7365ZM43.7864 39.9965L45.2529 41.0697C44.0792 42.6682 42.6691 44.0788 41.0709 45.2529L39.9965 43.7864C41.4448 42.7228 42.7228 41.4449 43.7864 39.9965ZM38.7353 44.6309L39.6794 46.1835C37.9848 47.2151 36.1414 47.9793 34.214 48.4491L33.7837 46.6838C35.5539 46.2536 37.2208 45.5529 38.7353 44.6309ZM32.295 46.9776L32.5729 48.7748C30.6121 49.0751 28.6171 49.0751 26.6563 48.7748L26.9341 46.9789C28.7107 47.251 30.5184 47.2498 32.295 46.9776ZM25.4455 46.6838L25.0152 48.4491C23.5642 48.0957 22.1592 47.5751 20.8283 46.8977L18.988 47.3267L18.575 45.5566L21.0618 44.9764L21.6519 45.2775C22.8443 45.8848 24.1154 46.3593 25.4455 46.6838ZM17.0408 45.9143L17.4551 47.6845L14.3007 48.4208C12.2024 48.9101 10.3191 47.0268 10.8096 44.9284L11.5447 41.7741L13.3149 42.1871L12.5785 45.3415C12.5365 45.5219 12.5412 45.7101 12.5921 45.8883C12.643 46.0664 12.7385 46.2287 12.8695 46.3597C13.0005 46.4907 13.1627 46.5862 13.3409 46.6371C13.5191 46.688 13.7072 46.6926 13.8877 46.6506L17.0408 45.9143ZM13.6726 40.6542L11.9024 40.2411L12.3327 38.4009C11.6549 37.07 11.1339 35.665 10.7801 34.214L12.5453 33.7837C12.8656 35.098 13.3375 36.3707 13.9516 37.5761L14.2528 38.1673L13.6726 40.6542ZM12.2503 32.295L10.4555 32.5716C10.1554 30.6113 10.1554 28.6167 10.4555 26.6563L12.2503 26.9341C11.9781 28.7107 11.9781 30.5184 12.2503 32.295ZM12.5453 25.4455L10.7801 25.0152C11.2498 23.0874 12.0139 21.2435 13.0456 19.5486L14.5982 20.4927C13.6631 22.0277 12.9706 23.6979 12.5453 25.4442M15.4428 19.2327L13.9762 18.1583C15.1504 16.5601 16.561 15.1499 18.1595 13.9762L19.2326 15.4428C17.7843 16.5064 16.5064 17.7843 15.4428 19.2327ZM20.4939 14.5982L19.5498 13.0444C21.2444 12.0133 23.0879 11.2495 25.0152 10.7801L25.4455 12.5453C23.6753 12.9756 22.0084 13.6763 20.4939 14.5982Z" fill="#fff" /><path d="M45.3652 29.6152C45.3652 38.3124 38.314 45.3636 29.6168 45.3636C26.8571 45.3636 24.2645 44.6543 22.0088 43.409C21.7921 43.2875 21.5382 43.2503 21.2958 43.3045L14.2913 44.9395L15.9263 37.9338C15.9808 37.6915 15.9441 37.4376 15.823 37.2208C14.5362 34.8927 13.8632 32.2753 13.8672 29.6152C13.8672 20.9168 20.9184 13.8656 29.6168 13.8656C38.3152 13.8656 45.3652 20.918 45.3652 29.6152Z" fill="#fff" /></symbol><symbol id="cs-apple" viewBox="0 0 24 24" fill="none"><path d="M15.0993 3.35783C14.3953 4.21083 13.2038 4.8472 12.256 4.8472C12.1477 4.8472 12.0394 4.83366 11.9717 4.82012C11.9581 4.76596 11.931 4.60348 11.931 4.44101C11.931 3.35783 12.4862 2.27466 13.0819 1.59768C13.8401 0.704062 15.1129 0.040619 16.1689 0C16.196 0.121857 16.2096 0.270793 16.2096 0.419729C16.2096 1.5029 15.7492 2.57253 15.0993 3.35783ZM15.844 5.07737C16.4397 5.07737 18.5925 5.13153 20.0007 7.16248C19.8788 7.25725 17.7395 8.46228 17.7395 11.1567C17.7395 14.2708 20.461 15.381 20.5423 15.4081C20.5287 15.4758 20.109 16.911 19.107 18.3868C18.2134 19.6731 17.2657 20.9729 15.844 20.9729C14.4088 20.9729 14.0432 20.1335 12.4049 20.1335C10.7937 20.1335 10.225 21 8.92523 21C7.61188 21 6.70473 19.795 5.66217 18.3327C4.44361 16.5996 3.46875 13.9188 3.46875 11.3733C3.46875 7.29787 6.12252 5.13153 8.73567 5.13153C10.1167 5.13153 11.2676 6.03868 12.1477 6.03868C12.9736 6.03868 14.2599 5.07737 15.844 5.07737Z" fill="currentColor" /></symbol><symbol id="cs-done" viewBox="0 0 24 24"><path d="M15 9.5L10.5 15L8.5 13M21 12C21 16.9706 16.9706 21 12 21C7.02944 21 3 16.9706 3 12C3 7.02944 7.02944 3 12 3C16.9706 3 21 7.02944 21 12Z" /></symbol><symbol id="cs-work" viewBox="0 0 24 24"><path d="M12 3V6" opacity="1.00"/><path d="M16.24 7.76 18.36 5.64" opacity="0.90"/><path d="M18 12H21" opacity="0.80"/><path d="M16.24 16.24 18.36 18.36" opacity="0.70"/><path d="M12 18V21" opacity="0.60"/><path d="M5.64 18.36 7.76 16.24" opacity="0.50"/><path d="M3 12H6" opacity="0.40"/><path d="M5.64 5.64 7.76 7.76" opacity="0.30"/></symbol><symbol id="cs-star" viewBox="0 0 16 16"><path fill="currentColor" d="M8 .25a.75.75 0 0 1 .673.418l1.882 3.815 4.21.612a.75.75 0 0 1 .416 1.279l-3.046 2.97.719 4.192a.751.751 0 0 1-1.088.791L8 12.347l-3.766 1.98a.75.75 0 0 1-1.088-.79l.72-4.194L.818 6.374a.75.75 0 0 1 .416-1.28l4.21-.611L7.327.668A.75.75 0 0 1 8 .25Z"/></symbol><symbol id="cs-menu" viewBox="0 0 16 16"><rect x="1" y="5" width="14" height="1" rx=".5"/><rect x="1" y="10" width="14" height="1" rx=".5"/></symbol><symbol id="bs-tail" viewBox="0 0 23 19"><path d="M22.783 18.2906C11.4878 20.3442 2.88798 14.4399 0 11.231L0.320887 1.60444C3.4228 2.24621 10.14 2.82381 12.1937 0C11.8728 11.5519 20.5368 17.3279 22.783 18.2906Z" fill="#ECECEC"/></symbol><symbol id="bs-menu" viewBox="0 0 24 24"><path d="M4 6h16M4 12h16M4 18h16"/></symbol><symbol id="cs-umb" viewBox="0 0 16 16"><path d="M2.5 8a5.5 5.5 0 0 1 11 0Zm5.5 0v4.5a1.3 1.3 0 0 1-2.6 0"/></symbol><symbol id="cs-cloud" viewBox="0 0 16 16"><path d="M4.75 12.25a2.75 2.75 0 0 1-.3-5.48 3.75 3.75 0 0 1 7.2-.6 3 3 0 0 1 .1 6.08Z"/></symbol><symbol id="cs-sun" viewBox="0 0 16 16"><circle cx="8" cy="8" r="2.6"/><path d="M8 1.75v1.5M8 12.75v1.5M1.75 8h1.5M12.75 8h1.5M3.6 3.6l1.05 1.05M11.35 11.35l1.05 1.05M3.6 12.4l1.05-1.05M11.35 4.65l1.05-1.05"/></symbol><symbol id="cs-arrow" viewBox="0 0 16 16"><path d="M3 8h10M9.5 4.5 13 8l-3.5 3.5"/></symbol></svg>
+        <div class="tour-stage" aria-hidden="true">
+          <div class="viewport">
+            <div class="zw" data-step="sidebar" data-space="0" data-zw>
+              <div class="zw-page">
+                <article class="page">
+                  <div class="shot"><div class="dz"><div class="site cs">
+                    <div class="cs-nav"><svg class="cs-logo" viewBox="0 0 288 288"><use href="#cs-mark"/></svg><span class="cs-links"><span>Product</span><span>Enterprise</span><span>Pricing</span><span>Resources</span></span><span class="cs-act"><span class="cs-btn cs-gh"><svg viewBox="0 0 24 24"><path fill="currentColor" d="M12 1.95068C17.525 1.95068 22 6.42568 22 11.9507C21.9995 14.0459 21.3419 16.0883 20.1198 17.7902C18.8977 19.4922 17.1727 20.768 15.1875 21.4382C14.6875 21.5382 14.5 21.2257 14.5 20.9632C14.5 20.6257 14.5125 19.5507 14.5125 18.2132C14.5125 17.2757 14.2 16.6757 13.8375 16.3632C16.0625 16.1132 18.4 15.2632 18.4 11.4257C18.4 10.3257 18.0125 9.43818 17.375 8.73818C17.475 8.48818 17.825 7.46318 17.275 6.08818C17.275 6.08818 16.4375 5.81318 14.525 7.11318C13.725 6.88818 12.875 6.77568 12.025 6.77568C11.175 6.77568 10.325 6.88818 9.525 7.11318C7.6125 5.82568 6.775 6.08818 6.775 6.08818C6.225 7.46318 6.575 8.48818 6.675 8.73818C6.0375 9.43818 5.65 10.3382 5.65 11.4257C5.65 15.2507 7.975 16.1132 10.2 16.3632C9.9125 16.6132 9.65 17.0507 9.5625 17.7007C8.9875 17.9632 7.55 18.3882 6.65 16.8757C6.4625 16.5757 5.9 15.8382 5.1125 15.8507C4.275 15.8632 4.775 16.3257 5.125 16.5132C5.55 16.7507 6.0375 17.6382 6.15 17.9257C6.35 18.4882 7 19.5632 9.5125 19.1007C9.5125 19.9382 9.525 20.7257 9.525 20.9632C9.525 21.2257 9.3375 21.5257 8.8375 21.4382C6.8458 20.7752 5.11342 19.502 3.88611 17.799C2.65881 16.096 1.9989 14.0498 2 11.9507C2 6.42568 6.475 1.95068 12 1.95068Z"/></svg>838<svg class="cs-star" viewBox="0 0 16 16"><use href="#cs-star"/></svg></span><span class="cs-btn cs-go">Get started</span><svg class="cs-menu" viewBox="0 0 16 16"><use href="#cs-menu"/></svg></span></div>
+                    <div class="cs-hero">
+                      <div class="cs-h1">Comma, your personal <br class="m">super agent,<br><span class="cs-chip done"><svg viewBox="0 0 24 24"><use href="#cs-done"/></svg>returns the jacket</span>, <br class="m"><span class="cs-chip done"><svg viewBox="0 0 24 24"><use href="#cs-done"/></svg>sorts 120 emails</span>,<br>and while you sleep, <br class="m"><span class="cs-chip work"><svg viewBox="0 0 24 24"><use href="#cs-work"/></svg>tracks the refund</span><span class="cs-comma">,</span></div>
+                      <div class="cs-cta"><span class="cs-btn cs-tx">Text Comma<span><svg viewBox="0 0 64 64"><use href="#cs-tg"/></svg><svg viewBox="0 0 24 24"><use href="#cs-im"/></svg><svg viewBox="0 0 59 59"><use href="#cs-sg"/></svg></span></span><span class="cs-btn cs-dl"><svg viewBox="0 0 24 24"><use href="#cs-apple"/></svg>Download</span></div>
+                      <div class="cs-more"><b>Not just answers. Done.</b><span>Ask the way you’d text a friend. Comma runs the whole errand.</span></div>
+                      <div class="cs-cards">
+                        <div class="cs-card cs-wx"><div class="cs-row"><span>Lisbon</span><span>Two nights</span></div><div class="cs-deg">14°</div><div class="cs-fc"><span>Fri<svg viewBox="0 0 16 16"><use href="#cs-umb"/></svg>14°</span><span>Sat<svg viewBox="0 0 16 16"><use href="#cs-cloud"/></svg>16°</span><span>Sun<svg viewBox="0 0 16 16"><use href="#cs-sun"/></svg>17°</span></div><div class="cs-pack"><div><i></i>Umbrella</div><div><i></i>Two shirts</div><div><i></i>Charger</div><div><i></i>The good shoes</div></div></div>
+                        <div class="cs-card cs-fly"><div class="cs-row"><span>Boston, today</span><span class="cs-tag red">2 h late</span></div><div class="cs-time"><s>7:05</s>9:05</div><div class="cs-sep"></div><div class="cs-opt on"><i></i><div><b>Take the 7:45</b><span>14C, lands 9:02</span></div><em>Free</em></div><div class="cs-opt"><i></i><div><b>Stay on yours</b><span>14C, lands 10:22</span></div></div><span class="cs-move">Move me</span></div>
+                        <div class="cs-card cs-pass"><div><div class="cs-row"><span>Fri, Dec 4</span><span class="cs-tag grn">Checked in</span></div><div class="cs-rt"><div><b>BER</b><span>18:40</span></div><svg viewBox="0 0 16 16"><use href="#cs-arrow"/></svg><div><b>LIS</b><span>21:25</span></div></div><div class="cs-perf"></div><div class="cs-g3"><div><span>Gate</span><b>B42</b></div><div><span>Seat</span><b>14C</b></div><div><span>Group</span><b>2</b></div></div><div class="cs-bar"></div></div></div>
+                      </div>
+                    </div>
+                  </div></div></div>
+                </article>
+                <article class="page beside">
+                  <div class="shot"><div class="dz"><div class="site bs">
+                    <div class="bs-nav"><img src="/assets/play/bridge-logo.svg" alt=""><span class="bs-links"><span>Blog</span><span>Pricing</span></span><svg class="bs-menu" viewBox="0 0 24 24"><use href="#bs-menu"/></svg></div>
+                    <div class="bs-hero">
+                      <div class="bs-ask">Find the PDF I saved yesterday<svg viewBox="0 0 23 19"><use href="#bs-tail"/></svg></div>
+                      <div class="bs-h1"><span>Bridge Intent</span><span>and Done.</span></div>
+                      <div class="bs-sub"><span>The everything agent that works everywhere.</span><span>Build tools, control computers, automate workflows.</span><span>Bridge is the agent for everyday work.</span></div>
+                      <div class="bs-form"><span class="bs-in">Enter Email Address</span><span class="bs-join">Join Waitlist</span></div>
+                      <div class="bs-code">Have Invite Code?</div>
+                      <div class="bs-demo"><div class="bs-card side"></div><div class="bs-card"><div class="bs-you">Create a podcast segment discussing which company’s stock you think is doing well lately.</div><div class="bs-say"><img src="/assets/play/bridge-logo.svg" alt="">I will first check the recent market information, then generate a podcast script, and try to output it as audio.</div><div class="bs-wave"><i></i><s></s>00:05</div></div><div class="bs-card side"></div></div>
+                    </div>
+                  </div></div></div>
+                </article>
+              </div>
+              <aside class="zw-side">
+                <div class="zw-top">
+                  <span class="zw-lights"><i></i><i></i><i></i></span>
+                  <span class="zw-nav">
+                    <svg class="ic"><use href="#i-panel"/></svg>
+                    <svg class="ic"><use href="#i-back"/></svg>
+                    <svg class="ic"><use href="#i-forward"/></svg>
+                    <svg class="ic"><use href="#i-reload"/></svg>
+                  </span>
+                </div>
+                <div class="zw-addr">
+                  <span class="zw-host"><span class="tile"><img src="/assets/tour/fav/comma.png" alt=""></span><span class="t">comma.surf</span></span>
+                </div>
+                <div class="zw-ess">
+                  <span class="ess is-on"><span class="tile tile-lg"><img src="/assets/tour/fav/comma.png" alt=""></span></span>
+                  <span class="ess"><span class="tile tile-lg"><img src="/assets/tour/fav/github.svg" alt=""></span></span>
+                  <span class="ess"><span class="tile tile-lg"><img src="/assets/tour/fav/figma.png" alt=""></span></span>
+                  <span class="ess"><span class="tile tile-lg"><img src="/assets/tour/fav/notion.svg" alt=""></span></span>
+                </div>
+                <div class="zw-spaces">
+                  <div class="zw-list sp0">
+                    <span class="row"><span class="tile"><img src="/assets/tour/fav/comma.png" alt=""></span><span class="t">Comma Docs</span></span>
+                    <span class="row"><span class="tile"><img src="/assets/tour/fav/comma.png" alt=""></span><span class="t">Comma Blog</span></span>
+                    <span class="zw-div"></span>
+                    <span class="row row-new"><svg class="ic"><use href="#i-plus"/></svg><span class="t">New Tab</span></span>
+                    <span class="row"><span class="tile"><img src="/assets/tour/fav/comma.png" alt=""></span><span class="t">Integrations | Comma</span></span>
+                    <span class="row"><span class="tile"><img src="/assets/tour/fav/comma.png" alt=""></span><span class="t">Download Comma for Mac, Windows, iPhone and Android</span></span>
+                  </div>
+                  <div class="zw-list sp1">
+                    <span class="row"><span class="tile"><img src="/assets/bridge.png" alt=""></span><span class="t">Security | Bridge</span></span>
+                    <span class="zw-div"></span>
+                    <span class="row row-new"><svg class="ic"><use href="#i-plus"/></svg><span class="t">New Tab</span></span>
+                    <span class="row pin"><span class="tile"><img src="/assets/bridge.png" alt=""></span><span class="t">Bridge - Bridge Intent and Done.</span></span>
+                    <span class="row"><span class="tile"><img src="/assets/bridge.png" alt=""></span><span class="t">Bridge Pricing - Individual, Team, and Enterprise Plans</span></span>
+                  </div>
+                </div>
+                <div class="zw-foot">
+                  <svg class="ic"><use href="#i-archive"/></svg>
+                  <span class="zw-dots"><i></i><i></i><i></i></span>
+                  <svg class="ic"><use href="#i-plus"/></svg>
+                </div>
+              </aside>
+
+              <div class="zw-palette">
+                <div class="pal-field">
+                  <svg class="ic"><use href="#i-search"/></svg>
+                  <span class="pal-q">com<span class="pal-caret"></span></span>
+                  <span class="pal-info"><svg class="ic"><use href="#i-info"/></svg></span>
+                </div>
+                <span class="pal-rule"></span>
+                <span class="pal-row is-sel"><span class="tile tile-md"><img src="/assets/tour/fav/comma.png" alt=""></span><span class="pal-t">Comma Docs</span><span class="pal-act">Switch to Tab</span><span class="pal-pill"><svg class="ic"><use href="#i-arrow"/></svg></span></span>
+                <span class="pal-row"><span class="tile tile-md"><img src="/assets/tour/fav/comma.png" alt=""></span><span class="pal-t">Comma Blog</span><span class="pal-act">Switch to Tab</span><span class="pal-pill"><svg class="ic"><use href="#i-arrow"/></svg></span></span>
+                <span class="pal-row"><span class="tile tile-md"><img src="/assets/tour/fav/comma.png" alt=""></span><span class="pal-t">Integrations | Comma</span><span class="pal-act">Switch to Tab</span><span class="pal-pill"><svg class="ic"><use href="#i-arrow"/></svg></span></span>
+              </div>
+              <svg class="zw-pointer" viewBox="0 0 16 22"><path d="M1.5 1.5v16.2l4.1-3.9 2.6 6 2.7-1.2-2.6-5.9h5.7z"/></svg>
+            </div>
+          </div>
+        </div>
+        <div class="guide-nav">
+          <div class="captions">
+            <p><b>Sidebar</b> Keep your tabs in sight while you work in Comma.</p>
+            <p><b>Compact mode</b> Move away from the edge to give the view the whole window.</p>
+            <p><b>Spaces</b> Switch to the Bridge tabs. Comma stays open in Essentials.</p>
+            <p><b>Split View</b> Drag Bridge to the right edge to see it beside Comma.</p>
+            <p><b>Command Palette</b> Type “com” to find a Comma tab in another Space.</p>
+          </div>
+          <nav aria-label="Browser tour" hidden>
+            <button aria-label="Previous scene">←</button>
+            <div class="stops"></div>
+            <button aria-label="Next scene">→</button>
+          </nav>
         </div>
       </div>
+    </section>
+    <section class="vows" id="vows" aria-labelledby="vow-title">
+      <div class="hero-sky" aria-hidden="true"></div>
+      <h2 id="vow-title">
+        <span class="sr">No account. No built-in AI.</span>
+        <svg viewBox="-10 -10 920 239" aria-hidden="true" class="promise-type" fill-rule="evenodd">
+          <defs>
+            <path id="type-N" d="M0 100V0H34L61 49 58 0H91V100H58L30 51 33 100Z"/>
+            <path id="type-O" d="M48-2C79-2 96 15 96 50S79 102 48 102 0 85 0 50 17-2 48-2ZM48 25Q36 25 36 50T48 75 60 50 48 25Z"/>
+            <path id="type-A" d="M0 100L24 0H76L100 100H63L61 84H39L37 100ZM43 60H57L51 25H49Z"/>
+            <path id="type-C" d="M92 42L58 45Q57 25 47 25Q36 25 36 50T47 75Q58 75 58 54L92 58Q90 102 46 102Q0 102 0 50T46-2Q90-2 92 42Z"/>
+            <path id="type-U" d="M0 0H35V63Q35 75 45 75T55 63V0H90V61Q90 102 45 102T0 61Z"/>
+            <path id="type-T" d="M0 0H82V31H58V100H24V31H0Z"/>
+            <path id="type-B" d="M0 0H50Q84 0 84 26Q84 43 68 48Q88 52 88 72Q88 100 52 100H0ZM34 23V39H41Q50 39 50 31T41 23ZM34 60V77H43Q52 77 52 68T43 60Z"/>
+            <path id="type-I" d="M0 0H35V100H0Z"/>
+            <path id="type-L" d="M0 0H35V69H70V100H0Z"/>
+            <path id="type--" d="M0 39H45V65H0Z"/>
+          </defs>
+          <g transform="translate(0 0) scale(1.0033 1)">
+            <use href="#type-N" x="0"/>
+            <use href="#type-O" x="96"/>
+            <use href="#type-A" x="224"/>
+            <use href="#type-C" x="329"/>
+            <use href="#type-C" x="426"/>
+            <use href="#type-O" x="523"/>
+            <use href="#type-U" x="624"/>
+            <use href="#type-N" x="719"/>
+            <use href="#type-T" x="815"/>
+          </g>
+          <g transform="translate(0 119) scale(0.9307 1)">
+            <use href="#type-N" x="0"/>
+            <use href="#type-O" x="96"/>
+            <use href="#type-B" x="224"/>
+            <use href="#type-U" x="317"/>
+            <use href="#type-I" x="412"/>
+            <use href="#type-L" x="452"/>
+            <use href="#type-T" x="527"/>
+            <use href="#type--" x="614"/>
+            <use href="#type-I" x="664"/>
+            <use href="#type-N" x="704"/>
+            <use href="#type-A" x="827"/>
+            <use href="#type-I" x="932"/>
+          </g>
+        </svg>
+      </h2>
       <figure class="hero-art" role="img" aria-label="Zan’s black cat peeks over the horizon at a golden star.">
         <div class="cat">
-          <img src="/assets/zan-cat.webp" width="1280" height="1120" alt="" fetchpriority="high">
+          <img src="/assets/zan-cat.webp" width="1280" height="1120" loading="lazy" fetchpriority="low" decoding="async" alt="">
           <canvas width="640" height="560" aria-hidden="true"></canvas>
         </div>
         <svg class="cat-star" viewBox="0 0 160 160" aria-hidden="true" focusable="false">
@@ -87,181 +376,472 @@
       </svg>
     </section>
 
-    <section class="vows" id="vows" aria-labelledby="vows-title">
-      <p class="vows-lead" id="vows-title">Two things Zan leaves out.</p>
-      <div class="vow">
-        <h2 class="vow-word">No account.</h2>
-        <p>Zan has no account of its own. You download it and use it without signing up or logging in to anything.</p>
-      </div>
-      <div class="vow">
-        <h2 class="vow-word">No AI.</h2>
-        <p>Zan has no AI assistant built in and adds no AI features to your browsing. The Google-only items Chromium puts in a page’s right-click menu, such as Gemini, Lens and Ask Google, are hidden.</p>
-      </div>
-    </section>
+    <section class="evening" aria-label="Try Zan">
+      <!-- Five things to try in place, one screen each, in Zan's own UI at its real size (shell_style.pion: a 240pt
+           sidebar, 40pt rows, 13.75pt words) on real pages from comma.surf and bridge.surf. The evening falls as you go:
+           each scene has its own ground, Zan's chrome is drawn in line and what you try is solid. On wide screens
+           evening.js keeps the words in one place at the left and changes them as the scenes pass. -->
+      <div class="ev-run">
 
-    <section class="tour" aria-labelledby="tour-title">
-      <div class="tour-head">
-        <h2 id="tour-title" class="display">Drawn on the GPU.</h2>
-        <p class="tour-lede">Zan’s interface is native: views drawn with Metal on macOS and Direct3D 11 on Windows, no WebUI and no React. Underneath, it is Chromium.</p>
-      </div>
-      <div class="tour-body">
-        <ol class="tour-steps">
-          <li class="step" data-step="sidebar">
-            <h3>Tabs on the side</h3>
-            <p>Your address, favorites and tabs stack in a vertical sidebar, with room for long titles.</p>
-          </li>
-          <li class="step" data-step="compact">
-            <h3>Out of the way</h3>
-            <p>Compact mode hides the sidebar and slides it back in when your pointer reaches the edge.</p>
-          </li>
-          <li class="step" data-step="spaces">
-            <h3>A Space for each thing</h3>
-            <p>Spaces keep separate sets of tabs in one window. Each Space has its own color, and the window takes it on.</p>
-          </li>
-          <li class="step" data-step="split">
-            <h3>Two pages at once</h3>
-            <p>Split View puts two tabs side by side, and the sidebar keeps them together as one row.</p>
-          </li>
-          <li class="step" data-step="palette">
-            <h3>One field for everything</h3>
-            <p>The Command Palette finds open tabs, searches the web and opens addresses from the keyboard.</p>
-          </li>
-        </ol>
-
-        <div class="tour-stage" aria-hidden="true">
-          <div class="zw" data-step="sidebar" data-space="0" data-zw>
-            <div class="zw-frame" data-part="frame">
-              <span class="zw-tint zw-tint-0"></span>
-              <span class="zw-tint zw-tint-1"></span>
-              <span class="zw-tint zw-tint-2"></span>
+      <div class="try try-peek" id="try-peek" data-scene="peek">
+        <div class="try-head">
+          <h2 class="say" tabindex="-1">Peek</h2>
+          <p class="try-copy">Shift-click a link and it opens in Peek, over the page you’re reading. Close it and you’re right where you left off.</p>
+          <p class="try-how js-how" hidden>Try it: click a post title on the Comma blog.</p>
+        </div>
+        <div class="stage">
+          <div class="zn" role="group" aria-label="A Zan window showing the Comma blog">
+            <div class="zn-side" aria-hidden="true">
+              <span class="zn-top"><span class="zn-lights"><i></i><i></i><i></i></span><svg class="ic"><use href="#i-panel"/></svg><svg class="ic"><use href="#i-back"/></svg><svg class="ic"><use href="#i-forward"/></svg><svg class="ic"><use href="#i-reload"/></svg></span>
+              <span class="zn-addr">comma.surf/blog</span>
+              <span class="zn-tab on"><img src="/assets/comma.png" width="32" height="32" alt=""><span>Comma Blog</span></span>
+              <span class="zn-tab"><img src="/assets/comma.png" width="32" height="32" alt=""><span>Comma: Open Source 24/7 Personal AI Agent &amp; Super Agent</span></span>
+              <span class="zn-tab"><img src="/assets/bridge.png" width="32" height="32" alt=""><span>Bridge - Bridge Intent and Done.</span></span>
+              <span class="zn-tab"><img src="/assets/comma.png" width="32" height="32" alt=""><span>Comma Docs</span></span>
+              <span class="zn-tab zn-new"><svg class="ic"><use href="#i-plus"/></svg><span>New Tab</span></span>
             </div>
+            <div class="zn-page">
+              <!-- comma.surf/blog as it stands, set in HTML: its words, its own thumbnails. -->
+              <article class="cm" aria-label="comma.surf/blog">
+                <div class="cm-bar" aria-hidden="true">
+                  <img src="/assets/play/comma-mark.svg" width="24" height="24" alt="">
+                  <span class="cm-nav"><span>Product</span><span>Enterprise</span><span>Pricing</span><b>Resources</b></span>
+                  <span class="cm-gh"><svg viewBox="0 0 24 24"><use href="#gh"/></svg>838<svg class="cm-star" viewBox="0 0 16 16"><path d="m8 1.4 2 4.1 4.5.6-3.3 3.2.8 4.5L8 11.7l-4 2.1.8-4.5L1.5 6.1 6 5.5Z"/></svg></span>
+                  <span class="cm-go">Get started</span>
+                </div>
+                <h3 class="cm-h">Blog</h3>
+                <p class="cm-sub">Engineering notes and news from the team building Comma.</p>
+                <div class="cm-lead">
+                  <div>
+                    <p class="cm-date">December 3, 2026</p>
+                    <h4><button class="peek-link" type="button" popovertarget="pk-101">Comma 101</button></h4>
+                    <p>One Router, parallel Workers, and Tasks that finish in your apps. Learn how Comma works around the clock, checks its own work, and pauses only for your decisions in Needs Review.</p>
+                    <p class="cm-more" aria-hidden="true">Read the post →</p>
+                  </div>
+                  <img src="/assets/play/blog-comma-101.webp" width="1074" height="604" alt="" loading="lazy" decoding="async">
+                </div>
+                <p class="cm-tabs" aria-hidden="true"><b>All</b><span>Guides</span><span>Engineering</span><span>Personal Agents</span><span>Product</span></p>
+                <ul class="cm-grid">
+                  <li><img src="/assets/play/blog-admins.webp" width="448" height="252" alt="" loading="lazy" decoding="async"><p class="cm-date">December 2, 2026</p><h4>Comma for Admins</h4></li>
+                  <li><img src="/assets/play/blog-chat-apps.webp" width="448" height="252" alt="" loading="lazy" decoding="async"><p class="cm-date">December 1, 2026</p><h4><button class="peek-link" type="button" popovertarget="pk-chat">Comma in Your Chat Apps</button></h4></li>
+                  <li><img src="/assets/play/blog-loops.webp" width="448" height="252" alt="" loading="lazy" decoding="async"><p class="cm-date">November 30, 2026</p><h4><button class="peek-link" type="button" popovertarget="pk-loops">Loops and Routines: Make Comma Speak First</button></h4></li>
+                  <li><img src="/assets/play/blog-voice.webp" width="448" height="252" alt="" loading="lazy" decoding="async"><p class="cm-date">November 29, 2026</p><h4>Voice and Meetings with Comma</h4></li>
+                </ul>
+              </article>
+            </div>
+          </div>
+        </div>
+        <!-- Peek: Zan's 41pt header over the page as it opens (peek_rail.pion). -->
+        <div class="peek" id="pk-101" popover>
+          <header>
+            <span class="pk-wire" aria-hidden="true"><svg class="ic"><use href="#i-back"/></svg><svg class="ic"><use href="#i-forward"/></svg><svg class="ic"><use href="#i-reload"/></svg></span>
+            <span class="pk-url"><b>comma.surf</b>/blog/comma-101</span>
+            <span class="pk-wire" aria-hidden="true"><svg class="ic"><use href="#e-split"/></svg><svg class="ic"><use href="#e-expand"/></svg></span>
+            <button type="button" popovertarget="pk-101" popovertargetaction="hide" aria-label="Close Peek"><svg class="ic"><use href="#e-close"/></svg></button>
+          </header>
+          <picture>
+            <source media="(max-width: 760px)" srcset="/assets/play/peek-comma-101-m.webp" width="720" height="1120">
+            <img src="/assets/play/peek-comma-101-d.webp" width="1760" height="1300" alt="Comma 101, on the Comma blog: One Router, parallel Workers, and Tasks that finish in your apps." loading="lazy" decoding="async">
+          </picture>
+        </div>
+        <div class="peek" id="pk-chat" popover>
+          <header>
+            <span class="pk-wire" aria-hidden="true"><svg class="ic"><use href="#i-back"/></svg><svg class="ic"><use href="#i-forward"/></svg><svg class="ic"><use href="#i-reload"/></svg></span>
+            <span class="pk-url"><b>comma.surf</b>/blog/comma-in-your-chat-apps</span>
+            <span class="pk-wire" aria-hidden="true"><svg class="ic"><use href="#e-split"/></svg><svg class="ic"><use href="#e-expand"/></svg></span>
+            <button type="button" popovertarget="pk-chat" popovertargetaction="hide" aria-label="Close Peek"><svg class="ic"><use href="#e-close"/></svg></button>
+          </header>
+          <picture>
+            <source media="(max-width: 760px)" srcset="/assets/play/peek-chat-apps-m.webp" width="720" height="1120">
+            <img src="/assets/play/peek-chat-apps-d.webp" width="1760" height="1300" alt="Comma in Your Chat Apps, on the Comma blog: Text Comma from Telegram, iMessage, Signal, or WeChat with nothing to install." loading="lazy" decoding="async">
+          </picture>
+        </div>
+        <div class="peek" id="pk-loops" popover>
+          <header>
+            <span class="pk-wire" aria-hidden="true"><svg class="ic"><use href="#i-back"/></svg><svg class="ic"><use href="#i-forward"/></svg><svg class="ic"><use href="#i-reload"/></svg></span>
+            <span class="pk-url"><b>comma.surf</b>/blog/loops-and-routines</span>
+            <span class="pk-wire" aria-hidden="true"><svg class="ic"><use href="#e-split"/></svg><svg class="ic"><use href="#e-expand"/></svg></span>
+            <button type="button" popovertarget="pk-loops" popovertargetaction="hide" aria-label="Close Peek"><svg class="ic"><use href="#e-close"/></svg></button>
+          </header>
+          <picture>
+            <source media="(max-width: 760px)" srcset="/assets/play/peek-loops-m.webp" width="720" height="1120">
+            <img src="/assets/play/peek-loops-d.webp" width="1760" height="1300" alt="Loops and Routines: Make Comma Speak First, on the Comma blog." loading="lazy" decoding="async">
+          </picture>
+        </div>
+      </div>
 
-            <div class="zw-page" data-part="split">
-              <div class="zw-card zw-card-a">
-                <div class="pg-body">
-                  <span class="pg-h t">Changelog</span>
-                  <span class="pg-l t">Every release of Zan, newest first.</span>
-                  <span class="pg-rule"></span>
-                  <span class="pg-k t">v0.5.2</span>
-                  <span class="pg-h2 t">Spaces from the sidebar</span>
-                  <span class="pg-l t">Make a Space from the sidebar,</span>
-                  <span class="pg-l pg-l-s t">with an icon and a live preview.</span>
-                  <span class="pg-h2 pg-gap t">A quieter idle</span>
-                  <span class="pg-l pg-l-s t">Less GPU and CPU at rest.</span>
+      <!-- Boost: restyle a site and Zap what you don't need; Zan keeps it for that site (boosts.pion's 208pt card).
+           Dark mode, faces, size and case work in CSS alone; the color pad, the sliders and Zap need evening.js. -->
+      <div class="try boost" id="try-boost" data-scene="boost">
+        <div class="try-head">
+          <h2 class="say" tabindex="-1">Boost</h2>
+          <p class="try-copy">Give any site your colors and type, hide what you don’t need, and Zan keeps it that way for that site.</p>
+          <p class="try-how js-how" hidden>Try it: drag on the color pad, pick a face, or Zap the bits you’d rather not see.</p>
+        </div>
+        <div class="stage">
+          <div class="zn zn-crop bst">
+            <div class="zn-page">
+              <!-- bridge.surf's front page as it stands, set in HTML so a Boost can change it. -->
+              <div class="site br" role="group" aria-label="bridge.surf">
+                <div class="br-bar junk" data-junk="site header">
+                  <img src="/assets/play/bridge-logo.svg" width="32" height="32" alt="Bridge">
+                  <span class="br-nav"><span>Blog</span><span>Pricing</span></span>
+                  <span class="br-btn">Join Waitlist</span>
                 </div>
-              </div>
-              <span class="zw-seam"></span>
-              <div class="zw-card zw-card-b">
-                <div class="pg-body">
-                  <span class="pg-img"></span>
-                  <span class="pg-h2 t">Weekend in Lisbon</span>
-                  <span class="pg-l t">Trams at dawn, tiles at noon,</span>
-                  <span class="pg-l pg-l-s t">and the river at sunset.</span>
+                <div class="br-hero">
+                  <p class="br-ask junk" data-junk="prompt bubble">Clean up my messy desktop</p>
+                  <h3>Bridge Intent <span>and Done.</span></h3>
+                  <p class="br-sub">The everything agent that works everywhere.<br> Build tools, control computers, automate workflows.<br> Bridge is the agent for everyday work.</p>
+                  <div class="br-join junk" data-junk="waitlist form"><span class="br-mail">Enter Email Address</span><span class="br-btn">Join Waitlist</span></div>
+                  <p class="br-code junk" data-junk="invite code link">Have Invite Code?</p>
                 </div>
+                <picture class="br-demo">
+                  <source media="(max-width: 760px)" srcset="/assets/play/bridge-demo-m.webp" width="780" height="720">
+                  <img src="/assets/play/bridge-demo-d.webp" width="2528" height="830" alt="Bridge at work: making a weekly report, a podcast segment and a tidy desktop from chat." loading="lazy" decoding="async">
+                </picture>
               </div>
             </div>
-
-            <aside class="zw-side" data-part="side">
-              <div class="zw-top">
-                <span class="zw-lights"><i></i><i></i><i></i></span>
-                <span class="zw-nav">
-                  <svg class="ic"><use href="#i-panel"/></svg>
-                  <svg class="ic"><use href="#i-back"/></svg>
-                  <svg class="ic"><use href="#i-forward"/></svg>
-                  <svg class="ic"><use href="#i-reload"/></svg>
-                </span>
+            <form class="bp" aria-label="Boost bridge.surf">
+              <div class="bp-head">
+                <span class="bp-site"><img src="/assets/bridge.png" width="32" height="32" alt="">bridge.surf</span>
+                <button class="bp-back" type="button" aria-label="Back to Boost" hidden><svg class="ic" aria-hidden="true"><use href="#b-left"/></svg></button>
+                <button class="bp-wipe" type="button" aria-label="Reset Boost" hidden><svg class="ic" aria-hidden="true"><use href="#b-undo"/></svg></button>
               </div>
-              <div class="zw-addr">
-                <span class="zw-host">
-                  <span class="hs sp0"><span class="tile tile-zan"></span><span class="t">zan-surf.pages.dev</span></span>
-                  <span class="hs sp1"><span class="tile c-gray">G</span><span class="t">github.com</span></span>
-                  <span class="hs sp2"><span class="tile tile-zan"></span><span class="t">zan-surf.pages.dev</span></span>
-                </span>
-              </div>
-              <div class="zw-ess">
-                <span class="ess"><span class="tile tile-lg c-blue">M</span></span>
-                <span class="ess is-on"><span class="tile tile-lg c-green">C</span></span>
-                <span class="ess"><span class="tile tile-lg c-orange">P</span></span>
-                <span class="ess"><span class="tile tile-lg c-purple">N</span></span>
-              </div>
-              <div class="zw-spaces">
-                <div class="zw-list sp0">
-                  <span class="row"><span class="tile c-blue">M</span><span class="t">Mail</span></span>
-                  <span class="row"><span class="tile c-red">C</span><span class="t">Calendar</span></span>
-                  <span class="zw-div"></span>
-                  <span class="row row-new"><svg class="ic"><use href="#i-plus"/></svg><span class="t">New Tab</span></span>
-                  <span class="row row-split is-active" data-part="side split">
-                    <span class="half is-focus"><span class="tile tile-zan"></span><span class="t">Changelog — Zan</span></span>
-                    <span class="half"><span class="tile c-teal">W</span><span class="t">Weekend in Lisbon</span></span>
-                  </span>
-                  <span class="row"><span class="tile c-indigo">N</span><span class="t">Night photography basics</span></span>
-                  <span class="row"><span class="tile c-orange">S</span><span class="t">Sourdough starter, day 4</span></span>
-                  <span class="row"><span class="tile c-pink">R</span><span class="t">Reading list</span></span>
+              <div class="bp-main">
+                <div class="bp-pad" role="slider" aria-label="Site Color" aria-valuetext="Original" tabindex="-1"><i class="bp-dot" hidden></i></div>
+                <div class="bp-keys">
+                  <label class="bp-key"><input type="checkbox" name="dark" aria-label="Smart Dark Mode"><svg class="ic" aria-hidden="true"><use href="#b-moon"/></svg></label>
+                  <label class="bp-key"><input type="checkbox" name="tune" aria-label="Adjust Colors"><svg class="ic" aria-hidden="true"><use href="#b-drawer"/></svg></label>
+                  <button class="bp-key bp-plain" type="button" aria-label="Original Colors" disabled><svg class="ic" aria-hidden="true"><use href="#b-none"/></svg></button>
                 </div>
-                <div class="zw-list sp1">
-                  <span class="row"><span class="tile c-blue">N</span><span class="t">Notes</span></span>
-                  <span class="zw-div"></span>
-                  <span class="row row-new"><svg class="ic"><use href="#i-plus"/></svg><span class="t">New Tab</span></span>
-                  <span class="row is-active"><span class="tile c-gray">G</span><span class="t">AFK-surf/zan</span></span>
-                  <span class="row"><span class="tile c-green">T</span><span class="t">Trip budget</span></span>
-                  <span class="row"><span class="tile c-red">P</span><span class="t">Packing list</span></span>
+                <div class="bp-tune">
+                  <label><svg class="ic" aria-hidden="true"><use href="#b-sun"/></svg><input type="range" name="light" min="0" max="100" value="50" aria-label="Brightness" disabled></label>
+                  <label><svg class="ic" aria-hidden="true"><use href="#b-contrast"/></svg><input type="range" name="contrast" min="0" max="100" value="50" aria-label="Contrast" disabled></label>
                 </div>
-                <div class="zw-list sp2">
-                  <span class="row"><span class="tile c-indigo">S</span><span class="t">Star chart</span></span>
-                  <span class="zw-div"></span>
-                  <span class="row row-new"><svg class="ic"><use href="#i-plus"/></svg><span class="t">New Tab</span></span>
-                  <span class="row is-active"><span class="tile tile-zan"></span><span class="t">Zan — Download</span></span>
-                  <span class="row"><span class="tile c-purple">M</span><span class="t">Moon phases, December</span></span>
+                <fieldset class="bp-faces">
+                  <legend class="sr">Font</legend>
+                  <label class="f-orig"><input type="radio" name="face" value="" checked aria-label="Original"><span aria-hidden="true">Aa</span></label>
+                  <label class="f-sans"><input type="radio" name="face" value="sans" aria-label="Sans"><span aria-hidden="true">Aa</span></label>
+                  <label class="f-serif"><input type="radio" name="face" value="serif" aria-label="Serif"><span aria-hidden="true">Aa</span></label>
+                  <label class="f-mono"><input type="radio" name="face" value="mono" aria-label="Mono"><span aria-hidden="true">Aa</span></label>
+                  <label class="f-round"><input type="radio" name="face" value="rounded" aria-label="Rounded"><span aria-hidden="true">Aa</span></label>
+                  <i class="bp-face-name" aria-hidden="true"></i>
+                </fieldset>
+                <div class="bp-pills">
+                  <!-- Each pill names what it is and moves on to the next when pressed; the radios keep the value. -->
+                  <fieldset class="bp-pill bp-size">
+                    <legend class="sr">Text Size</legend>
+                    <input type="radio" name="size" value="75" id="bs-75" aria-label="75%"><input type="radio" name="size" value="80" id="bs-80" aria-label="80%"><input type="radio" name="size" value="90" id="bs-90" aria-label="90%"><input type="radio" name="size" value="100" id="bs-100" aria-label="100%" checked><input type="radio" name="size" value="110" id="bs-110" aria-label="110%"><input type="radio" name="size" value="125" id="bs-125" aria-label="125%"><input type="radio" name="size" value="150" id="bs-150" aria-label="150%">
+                    <label for="bs-80" data-now="75%"></label><label for="bs-90" data-now="80%"></label><label for="bs-100" data-now="90%"></label><label for="bs-110" data-now="100%"></label><label for="bs-125" data-now="110%"></label><label for="bs-150" data-now="125%"></label><label for="bs-75" data-now="150%"></label>
+                  </fieldset>
+                  <fieldset class="bp-pill bp-case">
+                    <legend class="sr">Text Case</legend>
+                    <input type="radio" name="case" value="" id="bc-0" aria-label="Original case" checked><input type="radio" name="case" value="upper" id="bc-1" aria-label="Uppercase"><input type="radio" name="case" value="lower" id="bc-2" aria-label="Lowercase">
+                    <label for="bc-1" data-now="Aa"></label><label for="bc-2" data-now="AA"></label><label for="bc-0" data-now="aa"></label>
+                  </fieldset>
                 </div>
+                <button class="bp-bar" type="button" hidden><span>Zap</span><svg class="ic" aria-hidden="true"><use href="#k-zap"/></svg></button>
+                <i class="bp-rule" aria-hidden="true"></i>
+                <label class="bp-on"><input type="checkbox" role="switch" checked aria-label="Boost bridge.surf"><span class="on" aria-hidden="true">Boost On</span><span class="off" aria-hidden="true">Boost Off</span><svg class="ic" aria-hidden="true"><use href="#b-check"/></svg></label>
               </div>
-              <div class="zw-foot">
-                <svg class="ic"><use href="#i-archive"/></svg>
-                <span class="zw-dots"><i></i><i></i><i></i></span>
-                <svg class="ic"><use href="#i-plus"/></svg>
+              <div class="bp-zap" hidden>
+                <div class="bp-zap-card">
+                  <svg class="ic" aria-hidden="true"><use href="#k-zap"/></svg>
+                  <span><b>Zap Elements</b><small>Hide clutter</small></span>
+                  <button class="bp-go" type="button" aria-pressed="false" aria-label="Start Zapping">Start</button>
+                </div>
+                <div class="bp-zap-row">
+                  <span class="bp-n" role="status">Nothing hidden yet</span>
+                  <button class="bp-undo" type="button" aria-label="Undo Last Zap" disabled><svg class="ic" aria-hidden="true"><use href="#b-undo"/></svg></button>
+                  <button class="bp-reset" type="button" aria-label="Reset Zapped Elements" disabled>Reset</button>
+                </div>
+                <ul class="bp-gone" aria-label="Hidden on bridge.surf"></ul>
               </div>
-            </aside>
-
-            <div class="zw-palette" data-part="palette">
-              <div class="pal-field">
-                <svg class="ic"><use href="#i-search"/></svg>
-                <span class="pal-q">night<span class="pal-caret"></span></span>
-                <span class="pal-info"><svg class="ic"><use href="#i-info"/></svg></span>
-              </div>
-              <span class="pal-rule"></span>
-              <span class="pal-row is-sel"><span class="tile tile-md c-indigo">N</span><span class="pal-t">Night photography basics</span><span class="pal-act">Switch to Tab</span><span class="pal-pill"><svg class="ic"><use href="#i-arrow"/></svg></span></span>
-              <span class="pal-row"><span class="glyph"><svg class="ic"><use href="#i-search"/></svg></span><span class="pal-t">night sky tonight</span></span>
-              <span class="pal-row"><span class="glyph"><svg class="ic"><use href="#i-search"/></svg></span><span class="pal-t">night mode</span></span>
-              <span class="pal-row"><span class="tile tile-md c-pink">R</span><span class="pal-t">Reading list</span><span class="pal-act">Switch to Tab</span><span class="pal-pill"><svg class="ic"><use href="#i-arrow"/></svg></span></span>
-            </div>
-            <svg class="zw-pointer" viewBox="0 0 16 22"><path d="M1.5 1.5v16.2l4.1-3.9 2.6 6 2.7-1.2-2.6-5.9h5.7z"/></svg>
+            </form>
           </div>
         </div>
       </div>
-    </section>
 
-    <section class="facts" aria-label="What is inside">
-      <div class="facts-col">
-        <h2 class="display display-s">All of Chromium.</h2>
-        <dl class="facts-list">
-          <div><dt>Chrome Web Store</dt><dd>Install extensions from the store, Manifest V3 included.</dd></div>
-          <div><dt>Passkeys</dt><dd>Sign in with a passkey where a site offers one.</dd></div>
-          <div><dt>Autofill</dt><dd>Chromium’s autofill fills in forms for you.</dd></div>
-        </dl>
+      <!-- Paint a Space (space_theme.pion): the editor beside the sidebar, the frame taking its colors. Where a point
+           sits becomes its color in CSS; the starting points are written here and in evening.js, never read back. -->
+      <div class="try try-theme" id="try-theme" data-scene="theme">
+        <div class="try-head">
+          <h2 class="say" tabindex="-1">Space Theme</h2>
+          <p class="try-copy">Every Space wears its own colors, so Work never looks like the weekend.</p>
+          <p class="try-how js-how" hidden>Try it: drag a dot, add one, or pick a theme. The window and this page follow.</p>
+        </div>
+        <div class="stage">
+          <div class="zn zn-theme" data-mode="auto">
+            <div class="zn-view">
+            <div class="zn-side" aria-hidden="true">
+              <span class="zn-top"><span class="zn-lights"><i></i><i></i><i></i></span><svg class="ic"><use href="#i-panel"/></svg><svg class="ic"><use href="#i-back"/></svg><svg class="ic"><use href="#i-forward"/></svg><svg class="ic"><use href="#i-reload"/></svg></span>
+              <span class="zn-addr">comma.surf</span>
+              <span class="zn-space">Work</span>
+              <span class="zn-tab on"><img src="/assets/comma.png" width="32" height="32" alt=""><span>Comma: Open Source 24/7 Personal AI Agent &amp; Super Agent</span></span>
+              <span class="zn-tab"><img src="/assets/bridge.png" width="32" height="32" alt=""><span>Bridge - Bridge Intent and Done.</span></span>
+              <span class="zn-tab"><img src="/assets/comma.png" width="32" height="32" alt=""><span>Comma pricing: plans for your Super Agent, from $0</span></span>
+              <span class="zn-tab"><img src="/assets/bridge.png" width="32" height="32" alt=""><span>Bridge Pricing - Individual, Team, and Enterprise Plans</span></span>
+              <span class="zn-tab"><img src="/assets/comma.png" width="32" height="32" alt=""><span>Download Comma for Mac, Windows, iPhone and Android</span></span>
+              <span class="zn-tab zn-new"><svg class="ic"><use href="#i-plus"/></svg><span>New Tab</span></span>
+            </div>
+            <div class="zn-page">
+              <img src="/assets/play/comma-home-d.webp" width="2064" height="1568" alt="comma.surf: Comma, your personal super agent, returns the jacket, sorts 120 emails, and while you sleep, tracks the refund." loading="lazy" decoding="async">
+            </div>
+            </div>
+            <div class="st" role="group" aria-label="Space Theme">
+              <div class="st-modes" role="radiogroup" aria-label="Appearance">
+                <label><input type="radio" name="st-mode" value="auto" checked aria-label="Automatic Appearance"><svg class="ic" aria-hidden="true"><use href="#t-auto"/></svg></label>
+                <label><input type="radio" name="st-mode" value="light" aria-label="Light Appearance"><svg class="ic" aria-hidden="true"><use href="#b-sun"/></svg></label>
+                <label><input type="radio" name="st-mode" value="dark" aria-label="Dark Appearance"><svg class="ic" aria-hidden="true"><use href="#b-moon"/></svg></label>
+              </div>
+              <div class="canvas" data-points="0.62 0.42 0.06 0.62 0.88 0.30">
+                <span class="handle"></span><span class="handle"></span><span class="handle"></span>
+              </div>
+              <div class="st-row">
+                <button class="st-btn st-less" type="button" aria-label="Remove Color" hidden><svg class="ic" aria-hidden="true"><use href="#t-minus"/></svg></button>
+                <button class="st-btn st-more" type="button" aria-label="Add Color" hidden><svg class="ic" aria-hidden="true"><use href="#i-plus"/></svg></button>
+                <span class="st-swatches" role="group" aria-label="Themes" hidden></span>
+              </div>
+              <div class="st-row st-dials" hidden>
+                <label class="st-grain"><span>Grain</span><input type="range" min="0" max="100" value="20" aria-label="Grain"></label>
+                <label class="st-dial"><span>Intensity</span><input type="range" min="0" max="100" value="70" aria-label="Intensity"><i aria-hidden="true"></i></label>
+              </div>
+            </div>
+          </div>
+        </div>
       </div>
-      <div class="facts-col">
-        <h2 class="display display-s">Signed, and open.</h2>
-        <dl class="facts-list">
-          <div><dt>Delta updates</dt><dd>Each update is signed with Ed25519 and checked with SHA-256.</dd></div>
-          <div><dt>MIT licensed</dt><dd>The whole browser is on GitHub to read, build and change.</dd></div>
-          <div><dt>Two platforms</dt><dd>A signed, notarized DMG for Apple Silicon Macs, and an installer for Windows x64.</dd></div>
-        </dl>
+
+      <!-- The Library: the sidebar turned over (library_view.pion), at Zan's own sizes. Sections switch in CSS alone; the search, the Boost switch and the rows' keys need lib-arc.js. -->
+      <div class="try try-lib" id="try-lib" data-scene="lib">
+        <div class="try-head">
+          <h2 class="say" tabindex="-1">Library</h2>
+          <p class="try-copy">The back of the sidebar: your downloads, Spaces, Boosts and archived tabs, one press away.</p>
+          <p class="try-how">Try it: pick a section<span class="js-how" hidden> and type to find something</span>. The files and tabs here are examples.</p>
+        </div>
+        <div class="stage">
+        <div class="zl" role="group" aria-label="Zan window with the Library open">
+          <div class="zl-side">
+            <div class="zl-top" aria-hidden="true">
+              <span class="zl-lights"><i></i><i></i><i></i></span>
+              <span class="zl-nav"><svg class="lg"><use href="#lb-panel"/></svg><svg class="lg"><use href="#lb-back"/></svg><svg class="lg"><use href="#lb-fwd"/></svg><svg class="lg"><use href="#lb-reload"/></svg></span>
+            </div>
+            <div class="lib">
+              <div class="lib-rail">
+                <span class="lib-back" aria-hidden="true"><svg class="lg"><use href="#lb-back"/></svg>Back</span>
+                <div class="lib-secs" role="radiogroup" aria-label="Library">
+                  <label><input type="radio" name="lib" value="downloads" checked><svg class="lg" aria-hidden="true"><use href="#lb-down"/></svg><span>Downloads</span></label>
+                  <label><input type="radio" name="lib" value="spaces"><svg class="lg" aria-hidden="true"><use href="#lb-layers"/></svg><span>Spaces</span></label>
+                  <label><input type="radio" name="lib" value="boosts"><svg class="lg" aria-hidden="true"><use href="#lb-palette"/></svg><span>Boosts</span></label>
+                  <label><input type="radio" name="lib" value="archive"><svg class="lg" aria-hidden="true"><use href="#lb-archive"/></svg><span>Archived Tabs</span></label>
+                </div>
+              </div>
+              <div class="lib-main">
+                <label class="lib-find" hidden><svg class="lg" aria-hidden="true"><use href="#lb-find"/></svg><input type="search" placeholder="Search Downloads…" aria-label="Search Library" autocomplete="off" enterkeyhint="search"></label>
+                <ul class="lib-list" data-sec="downloads">
+                  <li class="lib-dl"><span class="lt lt-file" aria-hidden="true"><svg class="lg"><use href="#lb-down"/></svg><b>DMG</b></span><span class="lib-t"><span>Bridge-1.2.27</span><small>234.8 MB</small></span><span class="lib-act" aria-hidden="true"><svg class="lg"><use href="#lb-folder"/></svg></span></li>
+                  <li class="lib-dl"><span class="lt lt-file" aria-hidden="true"><svg class="lg"><use href="#lb-down"/></svg><b>APK</b></span><span class="lib-t"><span>comma-android-production-0.2.0-313-arm64-v8a</span><small>25.5 MB</small></span><span class="lib-act" aria-hidden="true"><svg class="lg"><use href="#lb-folder"/></svg></span></li>
+                  <li class="lib-dl"><span class="lt lt-file" aria-hidden="true"><svg class="lg"><use href="#lb-down"/></svg><b>DMG</b></span><span class="lib-t"><span>Comma-1.0.24</span><small>154.9 MB</small></span><span class="lib-act" aria-hidden="true"><svg class="lg"><use href="#lb-folder"/></svg></span></li>
+                </ul>
+                <ul class="lib-list" data-sec="spaces">
+                  <li><span class="lt lt-space sp-a" aria-hidden="true"><svg class="lg"><use href="#lb-layers"/></svg></span><span class="lib-t"><span>Comma</span><small>Current · Personal</small></span></li>
+                  <li><span class="lt lt-space sp-b" aria-hidden="true"><svg class="lg"><use href="#lb-layers"/></svg></span><span class="lib-t"><span>Bridge</span><small>Work</small></span></li>
+                </ul>
+                <ul class="lib-list" data-sec="boosts">
+                  <li><span class="lt lt-site" aria-hidden="true"><img src="/assets/bridge.png" alt="" width="16" height="16"></span><span class="lib-t"><span>bridge.surf</span><small class="lib-mine">No changes yet</small></span><input class="lib-sw" type="checkbox" role="switch" aria-label="Boost bridge.surf" checked></li>
+                  <li><span class="lt lt-site" aria-hidden="true"><img src="/assets/comma.png" alt="" width="16" height="16"></span><span class="lib-t"><span>comma.surf</span><small>Smart Dark · Serif</small></span><input class="lib-sw" type="checkbox" role="switch" aria-label="Boost comma.surf" checked></li>
+                </ul>
+                <ul class="lib-list" data-sec="archive">
+                  <li><span class="lt lt-site" aria-hidden="true"><img src="/assets/comma.png" alt="" width="16" height="16"></span><span class="lib-t"><span>Comma pricing: plans for your Super Agent, from $0</span><small>comma.surf</small></span></li>
+                  <li><span class="lt lt-site" aria-hidden="true"><img src="/assets/comma.png" alt="" width="16" height="16"></span><span class="lib-t"><span>Comma for Design · Comma Blog</span><small>comma.surf</small></span></li>
+                  <li><span class="lt lt-site" aria-hidden="true"><img src="/assets/bridge.png" alt="" width="16" height="16"></span><span class="lib-t"><span>Bridge Pricing - Individual, Team, and Enterprise Plans</span><small>bridge.surf</small></span></li>
+                  <li><span class="lt lt-site" aria-hidden="true"><img src="/assets/bridge.png" alt="" width="16" height="16"></span><span class="lib-t"><span>Blog</span><small>bridge.surf</small></span></li>
+                </ul>
+                <p class="lib-none" role="status"></p>
+                <span class="lib-foot lib-foot-spaces" aria-hidden="true"><svg class="lg"><use href="#lb-gear"/></svg>Settings</span>
+                <span class="lib-foot lib-foot-boosts" aria-hidden="true"><svg class="lg"><use href="#lb-gear"/></svg>Manage Boosts</span>
+              </div>
+            </div>
+            <div class="zl-foot" aria-hidden="true">
+              <span class="zl-libbtn"><svg class="lg"><use href="#lb-archive"/></svg></span>
+              <span class="zl-dots"><i></i><i></i></span>
+              <svg class="lg"><use href="#lb-plus"/></svg>
+            </div>
+          </div>
+          <div class="zl-page" aria-hidden="true"><img src="/assets/lib/comma-download-952.webp" width="1904" height="1800" alt="" loading="lazy" decoding="async"></div>
+        </div>
+        </div>
+        <svg class="sprite" aria-hidden="true" focusable="false">
+          <symbol id="lb-panel" viewBox="0 0 16 16"><rect x="2.25" y="2.75" width="11.5" height="10.5" rx="2.25"/><path d="M6.25 2.75v10.5"/></symbol>
+          <symbol id="lb-back" viewBox="0 0 16 16"><path d="M9.75 3.75 5.5 8l4.25 4.25"/></symbol>
+          <symbol id="lb-fwd" viewBox="0 0 16 16"><path d="M6.25 3.75 10.5 8l-4.25 4.25"/></symbol>
+          <symbol id="lb-reload" viewBox="0 0 16 16"><path d="M12.75 8a4.75 4.75 0 1 1-1.4-3.36"/><path d="M12.25 2.5v2.75H9.5"/></symbol>
+          <symbol id="lb-plus" viewBox="0 0 16 16"><path d="M7.75 3.25v9.5M3 7.75h9.5"/></symbol>
+          <symbol id="lb-down" viewBox="0 0 16 16"><path d="M8 2.5v8M4.75 7.5 8 10.75 11.25 7.5M3 13.5h10"/></symbol>
+          <symbol id="lb-layers" viewBox="0 0 16 16"><path d="M8 2.25 14 5.25 8 8.25 2 5.25ZM2 8.25l6 3 6-3M2 11l6 3 6-3"/></symbol>
+          <symbol id="lb-palette" viewBox="0 0 16 16"><path d="M8 2.25a5.75 5.75 0 0 0 0 11.5c.9 0 1.25-.6 1.05-1.3-.25-.85.3-1.7 1.2-1.7h1.4a2.1 2.1 0 0 0 2.1-2.1A6.1 6.1 0 0 0 8 2.25Z"/><circle cx="5.25" cy="7.25" r=".6"/><circle cx="7.75" cy="5" r=".6"/><circle cx="10.5" cy="6.25" r=".6"/></symbol>
+          <symbol id="lb-archive" viewBox="0 0 16 16"><rect x="2.25" y="3" width="11.5" height="3" rx="1"/><path d="M3.25 6v6a1 1 0 0 0 1 1h7.5a1 1 0 0 0 1-1V6M6.5 8.75h3"/></symbol>
+          <symbol id="lb-find" viewBox="0 0 16 16"><circle cx="7.25" cy="7.25" r="4.25"/><path d="m10.4 10.4 3.1 3.1"/></symbol>
+          <symbol id="lb-folder" viewBox="0 0 16 16"><path d="M2.25 4.75a1.5 1.5 0 0 1 1.5-1.5h2.5l1.5 1.75h4.5a1.5 1.5 0 0 1 1.5 1.5v5.25a1.5 1.5 0 0 1-1.5 1.5h-8.5a1.5 1.5 0 0 1-1.5-1.5Z"/></symbol>
+          <symbol id="lb-gear" viewBox="0 0 16 16"><circle cx="8" cy="8" r="2.25"/><path d="M8 1.75v1.5M8 12.75v1.5M1.75 8h1.5M12.75 8h1.5M3.6 3.6l1.05 1.05M11.35 11.35l1.05 1.05M3.6 12.4l1.05-1.05M11.35 4.65l1.05-1.05"/></symbol>
+        </svg>
       </div>
+
+      <!-- Import from Arc (arc_import.pion): the 800 × 460 window, its steps on the left and their picture on the right. The demo needs lib-arc.js; nothing is read from the visitor's computer. -->
+      <div class="try try-arc" id="try-arc" data-scene="arc">
+        <div class="try-head">
+          <h2 class="say" tabindex="-1">Import from Arc</h2>
+          <p class="try-copy">Coming from Arc? Bring your Spaces, tabs, bookmarks and passwords with you.</p>
+          <p class="try-how">Sample data: nothing is read from your computer.</p>
+        </div>
+        <div class="stage arc-stage">
+        <!-- The Zan window the import lands in: drawn in line while it is empty; what comes over fills it in, solid.
+             Tabs are comma.surf's and bridge.surf's own titles and favicons. -->
+        <div class="aw" aria-hidden="true">
+          <div class="aw-side">
+            <span class="aw-top"><span class="aw-lights"><i></i><i></i><i></i></span><svg class="ic"><use href="#i-panel"/></svg><svg class="ic"><use href="#i-back"/></svg><svg class="ic"><use href="#i-forward"/></svg><svg class="ic"><use href="#i-reload"/></svg></span>
+            <span class="aw-addr"><span>comma.surf</span></span>
+            <span class="aw-ess"><span class="aw-fav"><img src="/assets/comma.png" width="32" height="32" alt=""></span><span class="aw-fav"><img src="/assets/bridge.png" width="32" height="32" alt=""></span></span>
+            <span class="aw-space">Work</span>
+            <span class="aw-tab on"><img src="/assets/comma.png" width="32" height="32" alt=""><span>Comma: Open Source 24/7 Personal AI Agent &amp; Super Agent</span></span>
+            <span class="aw-tab"><img src="/assets/comma.png" width="32" height="32" alt=""><span>Comma Docs</span></span>
+            <span class="aw-tab"><img src="/assets/bridge.png" width="32" height="32" alt=""><span>Bridge - Bridge Intent and Done.</span></span>
+            <span class="aw-tab"><img src="/assets/bridge.png" width="32" height="32" alt=""><span>Security | Bridge</span></span>
+            <span class="aw-tab"><img src="/assets/comma.png" width="32" height="32" alt=""><span>Integrations | Comma</span></span>
+            <span class="aw-foot"><svg class="ic"><use href="#i-archive"/></svg><span class="aw-dots"><i></i><i></i><i></i><i></i></span><svg class="ic"><use href="#i-plus"/></svg></span>
+          </div>
+          <div class="aw-page"><img src="/assets/play/comma-home-d.webp" width="2064" height="1568" alt="" loading="lazy" decoding="async"></div>
+        </div>
+        <div class="arc" data-step="pick" role="group" aria-label="Import from Arc">
+          <div class="arc-left">
+            <section class="arc-page" data-step="pick">
+              <h3>Import from Arc</h3>
+              <p class="arc-line">Pick what to bring over. Your files in Arc stay untouched.</p>
+              <div class="arc-grid">
+                <label class="arc-pill"><svg class="ag"><use href="#ar-layers"/></svg><span class="arc-two"><b>Spaces &amp; Tabs</b><small>4 Spaces · 37 tabs</small></span><input type="checkbox" value="spaces" checked><i class="arc-box"></i></label>
+                <label class="arc-pill"><svg class="ag"><use href="#ar-bookmark"/></svg><span class="arc-two"><b>Bookmarks</b><small>212</small></span><input type="checkbox" value="bookmarks" checked><i class="arc-box"></i></label>
+                <label class="arc-pill"><svg class="ag"><use href="#ar-clock"/></svg><span class="arc-two"><b>History</b><small>18,406</small></span><input type="checkbox" value="history" checked><i class="arc-box"></i></label>
+                <label class="arc-pill"><svg class="ag"><use href="#ar-lock"/></svg><span class="arc-two"><b>Passwords</b><small>96</small></span><input type="checkbox" value="passwords" checked><i class="arc-box"></i></label>
+                <label class="arc-pill"><svg class="ag"><use href="#ar-star"/></svg><span class="arc-two"><b>Favorites</b><small>8</small></span><input type="checkbox" value="favorites" checked><i class="arc-box"></i></label>
+                <label class="arc-pill"><svg class="ag"><use href="#ar-archive"/></svg><span class="arc-two"><b>Archive &amp; Settings</b><small>38 tabs · 6 settings</small></span><input type="checkbox" value="archive" checked><i class="arc-box"></i></label>
+                <label class="arc-pill"><svg class="ag"><use href="#ar-zap"/></svg><span class="arc-two"><b>Boosts &amp; Rules</b><small>3 Boosts · 2 rules</small></span><input type="checkbox" value="extras" checked><i class="arc-box"></i></label>
+              </div>
+              <div class="arc-foot"><button class="arc-btn arc-next" type="button" disabled><span>Continue</span><kbd>↵</kbd></button></div>
+            </section>
+            <section class="arc-page" data-step="keychain" hidden>
+              <h3>Bring the sample passwords?</h3>
+              <p class="arc-line">These are 96 made-up sample passwords. Bring them over, or skip them.</p>
+              <div class="arc-body"></div>
+              <div class="arc-foot"><button class="arc-btn arc-quiet arc-skip" type="button">Skip passwords</button><button class="arc-btn arc-next" type="button"><span>Continue</span><kbd>↵</kbd></button></div>
+            </section>
+            <section class="arc-page" data-step="import" hidden>
+              <h3 class="arc-run-title" tabindex="-1">Importing from Arc</h3>
+              <p class="arc-line arc-run-line">Hold on while your data comes over.</p>
+              <div class="arc-grid arc-status"></div>
+              <div class="arc-foot"><button class="arc-btn arc-quiet arc-back" type="button" hidden>Back</button><button class="arc-btn arc-next" type="button" hidden><span>Continue</span><kbd>↵</kbd></button></div>
+            </section>
+            <section class="arc-page" data-step="done" hidden>
+              <h3>You’re all set</h3>
+              <p class="arc-line arc-done-line"></p>
+              <div class="arc-body"><span class="arc-pill arc-default"><svg class="ag"><use href="#ar-globe"/></svg><span class="arc-two"><b>Set Zan as default browser</b><small>Open links and web pages in Zan by default</small></span><svg class="ag arc-chev"><use href="#ar-chev"/></svg></span></div>
+              <div class="arc-foot"><button class="arc-btn arc-next" type="button"><span>Get started</span><kbd>↵</kbd></button></div>
+            </section>
+          </div>
+          <div class="arc-art" aria-hidden="true">
+            <!-- Dusk over the Zan window: Arc's mark (Simple Icons "arc", CC0) up in the sky, the Zan cat at the horizon
+                 looking up at it, and one token for each kind: in line while it is still in Arc, solid once it is in Zan. -->
+            <svg class="arc-sky" viewBox="0 0 320 460" preserveAspectRatio="xMidYMax slice">
+              <defs>
+                <linearGradient id="arc-dusk" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#1d0a4f"/><stop offset=".34" stop-color="#3d1793"/><stop offset=".6" stop-color="#8b3aa6"/><stop offset=".78" stop-color="#e5737a"/><stop offset=".9" stop-color="#ffb877"/></linearGradient>
+                <linearGradient id="arc-shore" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#ffcf8f"/><stop offset="1" stop-color="#ffe3b0"/></linearGradient>
+                <radialGradient id="arc-glow"><stop offset="0" stop-color="#ffe0a6" stop-opacity=".8"/><stop offset="1" stop-color="#ffe0a6" stop-opacity="0"/></radialGradient>
+                <radialGradient id="arc-halo"><stop offset="0" stop-color="#fcf5c1" stop-opacity=".34"/><stop offset="1" stop-color="#fcf5c1" stop-opacity="0"/></radialGradient>
+                <radialGradient id="arc-shade"><stop offset="0" stop-color="#7a2a3c" stop-opacity=".45"/><stop offset="1" stop-color="#7a2a3c" stop-opacity="0"/></radialGradient>
+              </defs>
+              <rect width="320" height="460" fill="url(#arc-dusk)"/>
+              <circle cx="150" cy="414" r="200" fill="url(#arc-glow)"/>
+              <g class="arc-stars"><circle cx="28" cy="40" r="1.1"/><circle cx="74" cy="22" r="0.8"/><circle cx="118" cy="58" r="1.3"/><circle cx="160" cy="30" r="0.9"/><circle cx="182" cy="96" r="0.7"/><circle cx="304" cy="150" r="0.8"/><circle cx="54" cy="118" r="0.9"/><circle cx="146" cy="150" r="0.6"/><circle cx="278" cy="212" r="0.7"/><circle cx="24" cy="196" r="0.8"/><circle cx="196" cy="186" r="0.6"/><circle cx="92" cy="236" r="0.6"/><circle cx="300" cy="262" r="0.7"/><path transform="translate(58 78) scale(0.9)" d="M0-6 1.1-1.1 6 0 1.1 1.1 0 6-1.1 1.1-6 0-1.1-1.1Z"/><path transform="translate(132 196) scale(0.6)" d="M0-6 1.1-1.1 6 0 1.1 1.1 0 6-1.1 1.1-6 0-1.1-1.1Z"/><path transform="translate(286 312) scale(0.7)" d="M0-6 1.1-1.1 6 0 1.1 1.1 0 6-1.1 1.1-6 0-1.1-1.1Z"/><path transform="translate(40 288) scale(0.55)" d="M0-6 1.1-1.1 6 0 1.1 1.1 0 6-1.1 1.1-6 0-1.1-1.1Z"/></g>
+              <circle cx="232" cy="100" r="64" fill="url(#arc-halo)"/>
+              <circle class="arc-orbit" cx="232" cy="100" r="54"/>
+              <path class="arc-way" d="M232 134C242 214 242 280 226 318"/>
+              <path class="arc-track" d="M231.8 325.4A86 86 0 0 0 65.9 334.1"/>
+              <g class="arc-slots"></g>
+              <use class="arc-from" href="#ar-arc" x="206" y="74" width="52" height="52"/>
+              <rect class="arc-shore" y="414" width="320" height="46" fill="url(#arc-shore)"/>
+              <path class="arc-line-h" d="M0 414.5H320"/>
+              <ellipse cx="150" cy="416" rx="62" ry="7" fill="url(#arc-shade)"/>
+              <image class="arc-zan" href="/assets/zan-logo-256.webp" x="96" y="300" width="108" height="108"/>
+              <g class="arc-toks"><g class="arc-tok" data-key="spaces"><circle r="15"/><use href="#ar-layers" x="-8" y="-8" width="16" height="16"/></g><g class="arc-tok" data-key="bookmarks"><circle r="15"/><use href="#ar-bookmark" x="-8" y="-8" width="16" height="16"/></g><g class="arc-tok" data-key="history"><circle r="15"/><use href="#ar-clock" x="-8" y="-8" width="16" height="16"/></g><g class="arc-tok" data-key="passwords"><circle r="15"/><use href="#ar-lock" x="-8" y="-8" width="16" height="16"/></g><g class="arc-tok" data-key="favorites"><circle r="15"/><use href="#ar-star" x="-8" y="-8" width="16" height="16"/></g><g class="arc-tok" data-key="archive"><circle r="15"/><use href="#ar-archive" x="-8" y="-8" width="16" height="16"/></g><g class="arc-tok" data-key="extras"><circle r="15"/><use href="#ar-zap" x="-8" y="-8" width="16" height="16"/></g></g>
+            </svg>
+          </div>
+          <button class="arc-x" type="button" aria-label="Start over" title="Start over" hidden><svg class="ag"><use href="#ar-close"/></svg></button>
+        </div>
+        <!-- (what came over, said again beside the way back: bookmarks, history and passwords have no place to show in the sidebar) -->
+        <div class="arc-home" hidden><p class="arc-came" role="status"></p><button class="arc-again" type="button">Import again</button></div>
+        </div>
+        <svg class="sprite" aria-hidden="true" focusable="false">
+          <symbol id="ar-layers" viewBox="0 0 16 16"><path d="M8 2.25 14 5.25 8 8.25 2 5.25ZM2 8.25l6 3 6-3M2 11l6 3 6-3"/></symbol>
+          <symbol id="ar-bookmark" viewBox="0 0 16 16"><path d="M4.5 2.5h7v11L8 11l-3.5 2.5Z"/></symbol>
+          <symbol id="ar-clock" viewBox="0 0 16 16"><circle cx="8" cy="8" r="5.75"/><path d="M8 5v3.25l2.25 1.5"/></symbol>
+          <symbol id="ar-lock" viewBox="0 0 16 16"><rect x="3.25" y="7" width="9.5" height="6.75" rx="1.75"/><path d="M5.5 7V5.25a2.5 2.5 0 0 1 5 0V7"/></symbol>
+          <symbol id="ar-star" viewBox="0 0 16 16"><path d="m8 2.3 1.8 3.6 4 .6-2.9 2.8.7 4L8 11.4l-3.6 1.9.7-4-2.9-2.8 4-.6Z"/></symbol>
+          <symbol id="ar-archive" viewBox="0 0 16 16"><rect x="2.25" y="3" width="11.5" height="3" rx="1"/><path d="M3.25 6v6a1 1 0 0 0 1 1h7.5a1 1 0 0 0 1-1V6M6.5 8.75h3"/></symbol>
+          <symbol id="ar-zap" viewBox="0 0 16 16"><path d="M9 1.75 3.5 9H8l-1 5.25L12.5 7H8Z"/></symbol>
+          <symbol id="ar-folder" viewBox="0 0 16 16"><path d="M2.25 4.75a1.5 1.5 0 0 1 1.5-1.5h2.5l1.5 1.75h4.5a1.5 1.5 0 0 1 1.5 1.5v5.25a1.5 1.5 0 0 1-1.5 1.5h-8.5a1.5 1.5 0 0 1-1.5-1.5Z"/></symbol>
+          <symbol id="ar-globe" viewBox="0 0 16 16"><circle cx="8" cy="8" r="5.75"/><path d="M2.25 8h11.5M8 2.25c1.6 1.6 2.4 3.5 2.4 5.75S9.6 12.15 8 13.75C6.4 12.15 5.6 10.25 5.6 8S6.4 3.85 8 2.25Z"/></symbol>
+          <symbol id="ar-chev" viewBox="0 0 16 16"><path d="m6.25 4 4 4-4 4"/></symbol>
+          <symbol id="ar-check" viewBox="0 0 16 16"><path d="m3.75 8.25 2.75 2.75 5.75-6"/></symbol>
+          <symbol id="ar-close" viewBox="0 0 16 16"><path d="m4.5 4.5 7 7M11.5 4.5l-7 7"/></symbol>
+          <!-- Arc's mark: Simple Icons (CC0), as arc_import.pion draws it. -->
+          <symbol id="ar-arc" viewBox="0 0 24 24"><path fill-rule="evenodd" d="M23.9371 8.5089c.1471-.7147.0367-1.4661-.3364-2.0967-.4203-.7094-1.1035-1.1876-1.9075-1.3506a2.9178 2.9178 0 0 0-.5623-.0578h-.0105c-1.3768 0-2.5329.988-2.8061 2.3385-.1629.7935-.4782 1.5607-.9196 2.2701a.263.263 0 0 1-.2363.1205.2627.2627 0 0 1-.2209-.1468l-2.8587-5.9906c-.3626-.762-1.0142-1.361-1.8235-1.5975-1.3873-.4099-2.8166.2838-3.4052 1.524L5.897 9.7333c-.0788.1629-.31.1576-.3784-.0053v-.0052a2.8597 2.8597 0 0 0-2.6642-1.7972c-.3784 0-.7515.0736-1.1088.2207-1.4714.6148-2.1283 2.349-1.5187 3.8203.557 1.3295 1.4714 2.5855 2.659 3.668.084.0788.1103.1997.063.3048l-.9563 2.0074c-.6727 1.4188-.1314 3.1477 1.2664 3.8571.4099.2049.846.31 1.298.31 1.1035 0 2.123-.6411 2.5959-1.6395l.825-1.7289a.254.254 0 0 1 .3048-.1366c1.0037.2732 2.0127.4204 3.0058.4204 1.1193 0 2.2229-.1682 3.2896-.4782a.2626.2626 0 0 1 .3101.1366l.8145 1.7131c.4834 1.0195 1.4924 1.7131 2.6169 1.7184.4572 0 .8986-.0999 1.3138-.3101 1.403-.7094 1.939-2.4435 1.2664-3.8676L19.875 15.787c-.0473-.1051-.0263-.226.0578-.3048 1.9864-1.8497 3.4525-4.2723 4.0043-6.9733ZM6.2121 20.0172a1.835 1.835 0 0 1-.6764.7622 1.8352 1.8352 0 0 1-.9788.2835c-.2733 0-.5518-.063-.8093-.1891-.9038-.4467-1.2454-1.5713-.8093-2.4804l.7935-1.6658c.0684-.1471.2575-.1997.3837-.1051.1681.1209.3415.2365.5202.3521.6989.4467 1.4293.825 2.1808 1.1351.1419.0578.205.2154.1419.352l-.7462 1.5555Zm5.0763-2.0442c-4.2092 0-8.6548-2.8534-10.1262-6.4951a1.8286 1.8286 0 0 1 1.009-2.3805c.2259-.0893.4571-.1366.683-.1366.7252 0 1.4084.431 1.6974 1.1456.9196 2.2806 4.0043 4.2092 6.7368 4.2092.4204 0 .8408-.042 1.256-.1156a.2643.2643 0 0 1 .2837.1419l1.3768 2.9007c.0683.1471-.0105.3205-.1629.3626-.8986.2365-1.8182.3678-2.7536.3678Zm-.599-4.9291.6358-1.3348c.0526-.1051.205-.1051.2575 0l.6201 1.3033c.042.0841-.0158.1891-.1051.2049-.268.0368-.536.0578-.7988.0578a5.0634 5.0634 0 0 1-.4887-.0263c-.1103-.0157-.1629-.1208-.1208-.2049Zm8.4604 7.8246a1.831 1.831 0 0 1-2.0329-.2788 1.8292 1.8292 0 0 1-.4316-.5778l-4.987-10.4836c-.0998-.2102-.3994-.2102-.4939 0l-1.545 3.2529a.2623.2623 0 0 1-.3205.1366c-1.051-.3626-2.0495-.9774-2.7904-1.7184a.2552.2552 0 0 1-.0473-.2943l3.3421-7.031c.1156-.247.2943-.4677.5203-.6201 1.051-.6884 2.2806-.2575 2.7378.7041l6.8577 14.4248c.4309.9144.0946 2.0389-.8093 2.4856Zm-1.4451-9.6481a.258.258 0 0 1 .0315-.2732c.783-1.0037 1.3558-2.1756 1.6028-3.421.1734-.867.9354-1.4714 1.7919-1.4714.1472 0 .2943.0158.4467.0526.9722.2417 1.5344 1.2507 1.3295 2.2333-.4835 2.3017-1.6816 4.3879-3.3159 6.0222-.1313.1314-.3468.0946-.4256-.0683l-1.4609-3.0742Z"/></symbol>
+        </svg>
+      </div>
+
+      </div>
+
+      <dl class="spec">
+        <div><dt><svg class="spec-ic" viewBox="0 0 16 16" aria-hidden="true"><path d="M3 4.25h2.6a1.4 1.4 0 1 1 2.8 0H11v2.6a1.4 1.4 0 1 1 0 2.8v3.1H8.4a1.4 1.4 0 1 0-2.8 0H3V9.65a1.4 1.4 0 1 0 0-2.8Z"/></svg>Chrome extensions</dt><dd>Zan is built on Chromium and supports extensions from the Chrome Web Store, passkeys and autofill.</dd></div>
+        <div><dt><svg class="spec-ic" aria-hidden="true"><use href="#i-panel"/></svg>Native controls</dt><dd>The sidebar, menus and Peek controls are native, drawn on the GPU.</dd></div>
+        <div><dt><svg class="spec-ic" viewBox="0 0 16 16" aria-hidden="true"><path d="M8 1.75 13 3.6v3.9c0 3.1-2.1 5.5-5 6.75-2.9-1.25-5-3.65-5-6.75V3.6Z"/><path d="m5.6 8 1.7 1.7 3.1-3.3"/></svg>Signed updates</dt><dd>Updates are signed and checked before they install. Delta updates download only what changed.</dd></div>
+      </dl>
+
+      <svg class="sprite" aria-hidden="true" focusable="false">
+        <symbol id="e-split" viewBox="0 0 16 16"><rect x="2.25" y="3" width="11.5" height="10" rx="2"/><path d="M8 3v10"/></symbol>
+        <symbol id="e-expand" viewBox="0 0 16 16"><path d="M9.5 2.75h3.75V6.5M13.25 2.75 9 7M6.5 13.25H2.75V9.5M2.75 13.25 7 9"/></symbol>
+        <symbol id="e-close" viewBox="0 0 16 16"><path d="m4 4 8 8M12 4l-8 8"/></symbol>
+        <symbol id="k-zap" viewBox="0 0 16 16"><path d="M9 1.75 3.5 9H8l-1 5.25L12.5 7H8Z"/></symbol>
+        <symbol id="b-moon" viewBox="0 0 16 16"><path d="M13 9.6A5.5 5.5 0 0 1 6.4 3a5.5 5.5 0 1 0 6.6 6.6Z"/></symbol>
+        <symbol id="b-check" viewBox="0 0 16 16"><path d="m3.5 8.5 3 3 6-7"/></symbol>
+        <symbol id="b-undo" viewBox="0 0 16 16"><path d="M5.5 3.75 2.75 6.5 5.5 9.25"/><path d="M2.75 6.5h6.5a3.75 3.75 0 0 1 0 7.5H7"/></symbol>
+        <symbol id="gh" viewBox="0 0 24 24"><path fill="currentColor" stroke="none" d="M12 1.95068C17.525 1.95068 22 6.42568 22 11.9507C21.9995 14.0459 21.3419 16.0883 20.1198 17.7902C18.8977 19.4922 17.1727 20.768 15.1875 21.4382C14.6875 21.5382 14.5 21.2257 14.5 20.9632C14.5 20.6257 14.5125 19.5507 14.5125 18.2132C14.5125 17.2757 14.2 16.6757 13.8375 16.3632C16.0625 16.1132 18.4 15.2632 18.4 11.4257C18.4 10.3257 18.0125 9.43818 17.375 8.73818C17.475 8.48818 17.825 7.46318 17.275 6.08818C17.275 6.08818 16.4375 5.81318 14.525 7.11318C13.725 6.88818 12.875 6.77568 12.025 6.77568C11.175 6.77568 10.325 6.88818 9.525 7.11318C7.6125 5.82568 6.775 6.08818 6.775 6.08818C6.225 7.46318 6.575 8.48818 6.675 8.73818C6.0375 9.43818 5.65 10.3382 5.65 11.4257C5.65 15.2507 7.975 16.1132 10.2 16.3632C9.9125 16.6132 9.65 17.0507 9.5625 17.7007C8.9875 17.9632 7.55 18.3882 6.65 16.8757C6.4625 16.5757 5.9 15.8382 5.1125 15.8507C4.275 15.8632 4.775 16.3257 5.125 16.5132C5.55 16.7507 6.0375 17.6382 6.15 17.9257C6.35 18.4882 7 19.5632 9.5125 19.1007C9.5125 19.9382 9.525 20.7257 9.525 20.9632C9.525 21.2257 9.3375 21.5257 8.8375 21.4382C6.8458 20.7752 5.11342 19.502 3.88611 17.799C2.65881 16.096 1.9989 14.0498 2 11.9507C2 6.42568 6.475 1.95068 12 1.95068Z"/></symbol>
+        <symbol id="b-left" viewBox="0 0 16 16"><path d="M9.75 3.75 5.5 8l4.25 4.25"/></symbol>
+        <symbol id="b-drawer" viewBox="0 0 16 16"><path d="M2.75 4.5h10.5M2.75 8h10.5M2.75 11.5h10.5"/><circle cx="5.5" cy="4.5" r="1.4" fill="currentColor"/><circle cx="10.5" cy="8" r="1.4" fill="currentColor"/><circle cx="7" cy="11.5" r="1.4" fill="currentColor"/></symbol>
+        <symbol id="b-none" viewBox="0 0 16 16"><circle cx="8" cy="8" r="5.75"/><path d="m3.95 12.05 8.1-8.1"/></symbol>
+        <symbol id="b-sun" viewBox="0 0 16 16"><circle cx="8" cy="8" r="2.75"/><path d="M8 1.75v1.5M8 12.75v1.5M1.75 8h1.5M12.75 8h1.5M3.6 3.6l1.05 1.05M11.35 11.35l1.05 1.05M3.6 12.4l1.05-1.05M11.35 4.65l1.05-1.05"/></symbol>
+        <symbol id="b-contrast" viewBox="0 0 16 16"><circle cx="8" cy="8" r="5.75"/><path d="M8 2.25a5.75 5.75 0 0 1 0 11.5Z" fill="currentColor"/></symbol>
+        <symbol id="t-auto" viewBox="0 0 16 16"><rect x="2.25" y="3" width="11.5" height="10" rx="2"/><path d="M8 3v10M8 3h3.75a2 2 0 0 1 2 2v6a2 2 0 0 1-2 2H8Z" fill="currentColor"/></symbol>
+        <symbol id="t-minus" viewBox="0 0 16 16"><path d="M3.25 8h9.5"/></symbol>
+      </svg>
     </section>
   </main>
+
   <footer class="night" aria-labelledby="night-title">
     <span class="night-stars" aria-hidden="true"><i></i><i></i><i></i><i></i><i></i><i></i></span>
     <div class="night-copy">
-      <h2 id="night-title" class="display night-title">Look up.</h2>
+      <h2 id="night-title" class="night-title" aria-label="Get Zan">
+        <svg viewBox="0 0 1790 498" aria-hidden="true" focusable="false" class="bill">
+          <!-- Hero type: Z, A and N are the hero's own glyphs on a wider arch; every
+               face projects to (895.4,483.9). -->
+          <path class="bill-depth" fill-rule="evenodd" d="M936.7 14 909.7 321.7 866.9 321.9 812.8 14.9 762.1 16.8 711.5 19.5 667.3 22.7 616.8 27.1 528.6 36.9 529.5 43.5 524.4 37.5 467.5 45.4 417 53.3 347.8 65.7 278.9 79.8 287.8 120.6 257.5 102.5 249.3 98.9 240.4 96.4 230.6 95.2 214.5 95.7 202.8 97.5 184.4 102 104.8 123.2 74.4 132.1 63.1 136.4 52.9 141.3 44 146.8 32.7 156.1 24.1 166.8 18.1 178.7 14.8 191.8 14 206.3 15.9 221.9 20.4 238.8 64.5 373.8 68.8 384.4 76.4 398.2 82 406.1 88.2 412.8 94.8 418.5 105.8 425.1 113.7 428.1 122.2 430 146.2 432 89.2 449.9 895.4 483.9 1701.7 449.9 1740 297.2 1775.7 150.1 1718.6 132.7 1661.3 116.4 1598.7 146.4 1586.7 97.1 1541.2 86.3 1495.6 76.3 1453.5 104.9 1453.3 67.7 1408.9 59.4 1358 50.7 1313.3 43.9 1268.6 37.7 1219.9 95.9 1225.7 32.5 1155.3 25.3 1078.2 19.5 1007.5 15.9ZM1352.1 138.2 1352.1 138.2 1352.1 138.2Z"/>
+          <g class="bill-face">
+            <path d="M297 182.3Q252.3 192.1 207.8 203.3Q205.4 193.6 199.7 189.9Q194 186.2 185 188.5L135.5 201.9Q124.7 204.9 120.8 211.8Q116.9 218.6 119.9 229.2L146.5 321.4Q149.5 332 156.2 335.8Q162.9 339.6 173.2 336.7L235.4 320.1L227 287.2L190.7 296.7L178.8 252.2Q241.8 235.3 305.6 221.4L323.1 301.5Q331.7 341.5 317.1 365.8Q302.7 390 265.2 399.3Q215.7 411.6 166.8 425.9Q127.9 437.4 102 423.2Q76 408.9 62.5 368.1L20.4 238.8Q6.9 197.9 21.8 170.6Q36.8 143.1 80.5 130.2Q138.2 113.4 196.7 98.9Q235.7 89.4 259.4 103.6Q283 117.8 291 155Z"/>
+            <path d="M278.9 79.8Q400.8 53.4 524.4 37.5L534.9 118.8Q465.7 127.7 397 140L404 179.4Q459.8 169.4 515.9 161.7L524.7 225.1Q469.8 232.6 415.3 242.4L422.4 281.8Q487.6 270.1 553.3 261.6L563.7 343Q453.2 357.2 344.2 380.8Z"/>
+            <path d="M528.6 36.9Q670.2 18.9 812.8 14.9L815.4 106.8Q773.5 108 731.6 110.5L749.8 325.8Q694.2 328.9 638.8 334.4L623.6 118.9Q581.8 122.9 540.2 128.2Z"/>
+            <path d="M936.7 14Q1081.7 16.1 1225.7 32.5L1217.5 122.3Q1144 178.3 1076.3 237.9Q1140.1 242 1203.7 249.1L1193.4 338.8Q1053.3 322.7 912.1 321.8L919.8 228.3Q991 171.8 1068.1 119.3Q999 113.4 929.6 111Z"/>
+            <path fill-rule="evenodd" d="M1173.4 336.6Q1217.7 186.5 1268.6 37.7Q1361.4 49.8 1453.3 67.7Q1454.5 224.9 1449.1 381.3Q1395.3 369.6 1341.1 360.2L1345.2 311.9L1294 303.6L1282.6 350.7ZM1314.9 229.1L1348.8 234.6L1352.4 129.9L1344.7 128.6Z"/>
+            <path d="M1431.4 377.6L1495.6 76.3Q1541.3 86 1586.7 97.1Q1607.9 181.5 1624.7 266L1661.3 116.4Q1718.8 132.1 1775.7 150.1Q1739.8 300.3 1701.7 449.9Q1658.3 435.7 1614.5 423.1Q1589.9 344.5 1560.3 266.2L1530 400.3Z"/>
+          </g>
+        </svg>
+      </h2>
       <p class="night-lede">Zan is free and open source.</p>
       <p class="night-cta">
         <a class="btn btn-cream" href="#download">Download Zan</a>
@@ -270,7 +850,7 @@
     </div>
     <div class="night-peek" aria-hidden="true">
       <div class="cat">
-        <img src="/assets/zan-cat.webp" width="1280" height="1120" alt="" loading="lazy">
+        <img src="/assets/zan-cat.webp" width="1280" height="1120" loading="lazy" fetchpriority="low" decoding="async" alt="">
       </div>
       <svg class="cat-star" viewBox="0 0 160 160" focusable="false"><use href="#cat-spark"/></svg>
     </div>
