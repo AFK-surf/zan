@@ -1,4 +1,7 @@
 import "host"
+import "view"
+
+fn watch_overlay_card(_wid : Int, _root : view::View, _store : SidebarStore) -> Unit {}
 
 fn install_shell_host() -> Unit { host::install() }
 fn shell_parent() -> Ptr { ptr_null() }

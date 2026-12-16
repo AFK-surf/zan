@@ -1073,13 +1073,16 @@ pub fn build_settings_panel(
           }
       }
     })
+    let observer = card_observer.untracked(dlg_wrap)
     let _ = dlg_wrap.box(fn(scrim : view::View) -> Unit {
       lg::provide_dark_by(dlg_wrap, fn() { Some((props.dark)()) })
       let _ = scrim
       .over(view::Live::Is(true))
       .ground(view::Live::By(fn() {
         let base = if (props.dark)() { 0x00000066L } else { 0x0000002EL }
-        lg::alpha(base, reveal_shown_on(scrim))
+        let color = lg::alpha(base, reveal_shown_on(scrim))
+        if observer is Some(o) { (o.shade)((color & 255L).to_int()) }
+        color
       }))
     })
     let body = dlg_wrap.box(fn(b : view::View) -> Unit {
@@ -1156,9 +1159,11 @@ pub fn build_settings_panel(
           dlg_box,
           fn(shell : view::View) -> Unit {
             // (in the middle of its window, as `body` centres it)
+            let rests = fn() { ((live_win_w() - dlg_w()) / 2.0, (live_win_h() - dlg_h()) / 2.0) }
+            if observer is Some(o) { (o.card)(shell, rests, true, false) }
             let _ = shell_float_rim(
               shell,
-              fn() { ((live_win_w() - dlg_w()) / 2.0, (live_win_h() - dlg_h()) / 2.0) },
+              rests,
               enters=fn() { (SP_0, lift(), reveal_scale_on(dlg_box)) },
             )
             let _ = shell

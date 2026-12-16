@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <array>
 #include <map>
+#include <memory>
 #include <utility>
 
 #include "base/apple/bundle_locations.h"
@@ -27,6 +28,7 @@
 #include "gpu/ipc/common/zan/zan_ui_features.h"
 #include "mojo/public/cpp/bindings/receiver_set.h"
 #include "ui/compositor/compositor.h"
+#include "ui/compositor/layer_solid_color.h"
 #include "ui/compositor/layer_with_external_texture.h"
 #include "ui/gfx/geometry/size_conversions.h"
 #include "ui/views/controls/native/native_view_host.h"
@@ -54,11 +56,14 @@ struct Reply {
 struct Slot {
   Image image;
   gpu::SyncToken token;
+  uint8_t shade = 0;
 };
 
 struct Surface {
   ui::LayerWithExternalTexture layer;
-  gfx::Size size;
+  gfx::Size layout;
+  gfx::Rect target;
+  std::array<std::unique_ptr<ui::LayerSolidColor>, 4> surround;
   float scale = 0;
   bool dirty = true;
   bool visible = false;
@@ -67,6 +72,34 @@ struct Surface {
   RemoteFlow<base::ReadOnlySharedMemoryRegion> flow;
   int outstanding = 0;
   std::array<Slot, 3> slots;
+
+  void Clear() {
+    surround = {};
+    layer.ClearTexture();
+  }
+
+  void Shade(uint8_t alpha) {
+    if (!alpha || target == gfx::Rect(layout)) {
+      surround = {};
+      return;
+    }
+    // The texture already contains the dimmer behind its glass.
+    const std::array<gfx::Rect, 4> bands = {
+        gfx::Rect(0, 0, layout.width(), target.y()),
+        gfx::Rect(0, target.bottom(), layout.width(), layout.height() - target.bottom()),
+        gfx::Rect(0, target.y(), target.x(), target.height()),
+        gfx::Rect(target.right(), target.y(), layout.width() - target.right(), target.height())};
+    for (size_t i = 0; i < bands.size(); ++i) {
+      auto& band = surround[i];
+      if (!band) {
+        band = std::make_unique<ui::LayerSolidColor>();
+        layer.parent()->Add(band.get());
+        layer.parent()->StackBelow(band.get(), &layer);
+      }
+      band->SetBounds(bands[i]);
+      band->SetColor(SkColor4f{0, 0, 0, alpha / 255.0f});
+    }
+  }
 };
 
 class RemoteHost final : public gpu::mojom::ZanFrameClient,
@@ -106,7 +139,7 @@ class RemoteHost final : public gpu::mojom::ZanFrameClient,
       if (auto* old = s.layer.parent()) {
         s.dirty = true;
         old->Remove(&s.layer);
-        s.layer.ClearTexture();
+        s.Clear();
       }
       if (parent) {
         parent->Add(&s.layer);
@@ -115,8 +148,9 @@ class RemoteHost final : public gpu::mojom::ZanFrameClient,
       s.dirty = true;
     }
     gfx::Size size = host ? host->size() : gfx::Size();
-    if (size != s.layer.bounds().size()) {
-      s.layer.SetBounds(gfx::Rect(size));
+    if (size != s.layout) {
+      s.layout = size;
+      s.target = gfx::Rect(size);
       s.dirty = true;
     }
     s.layer.SetRoundedCornerRadius(gfx::RoundedCornersF(std::max(0, radius)));
@@ -130,7 +164,7 @@ class RemoteHost final : public gpu::mojom::ZanFrameClient,
   }
 
   void Schedule(int delay = 8) {
-    if (!timer_.IsRunning())
+    if (!delay || !timer_.IsRunning())
       timer_.Start(FROM_HERE, base::Milliseconds(delay), this, &RemoteHost::Tick);
   }
 
@@ -139,7 +173,7 @@ class RemoteHost final : public gpu::mojom::ZanFrameClient,
     for (auto it = surfaces_.begin(); it != surfaces_.end();) {
       auto& [id, s] = *it;
       auto* compositor = s.layer.GetCompositor();
-      bool mounted = s.layer.parent() && !s.layer.bounds().IsEmpty();
+      bool mounted = s.layer.parent() && !s.layout.IsEmpty();
       bool show = mounted && compositor && s.layer.IsVisible();
 
       if (show != s.visible) {
@@ -155,7 +189,10 @@ class RemoteHost final : public gpu::mojom::ZanFrameClient,
         s.dirty = true;
       if (s.dirty) {
         s.flow.DiscardPending([this](Lease key) { api_->retire(key, 1); });
-        s.layer.ClearTexture();
+        // Without damage Viz can retain the last image until the window closes.
+        if (show && s.layer.HasTransferableResource())
+          compositor->ScheduleFullRedraw();
+        s.Clear();
         if (s.outstanding || s.unbinding) {
           ++it;
           continue;
@@ -167,9 +204,13 @@ class RemoteHost final : public gpu::mojom::ZanFrameClient,
           it = surfaces_.erase(it);
           continue;
         } else if (show) {
-          s.size = s.layer.bounds().size();
           s.scale = s.layer.device_scale_factor();
-          s.dirty = !api_->resize(id, s.size.width(), s.size.height(), s.scale);
+          s.layer.SetBounds(s.target);
+          const auto& t = s.target;
+          s.dirty = t == gfx::Rect(s.layout)
+                        ? !api_->resize(id, t.width(), t.height(), s.scale)
+                        : !api_->resize_region(id, s.layout.width(), s.layout.height(),
+                                               s.scale, {t.x(), t.y(), t.width(), t.height(), 0});
         }
       }
       can_tick |= show && !s.dirty && !s.flow.busy();
@@ -228,7 +269,7 @@ class RemoteHost final : public gpu::mojom::ZanFrameClient,
     replies_.Clear();
     connecting_ = false;
     for (auto& [id, s] : surfaces_) {
-      s.layer.ClearTexture();
+      s.Clear();
       s.binding = {};
       s.slots = {};
       s.flow = {};
@@ -259,14 +300,31 @@ class RemoteHost final : public gpu::mojom::ZanFrameClient,
     if (key.epoch != self.epoch_ || key.slot >= s.slots.size() ||
         !bytes || !size || size > 8 * 1024 * 1024)
       return 0;
+    const auto region = self.api_->region(key.surface);
+    gfx::Rect target(s.layout);
+    if (region.width) {
+      target = gfx::Rect(region.x, region.y, region.width, region.height);
+      if (target.IsEmpty() || !gfx::Rect(s.layout).Contains(target))
+        return self.Reject(s);
+    }
+    if (target != s.target) {
+      // The first layout (or a changed card) is CPU-only. Rebind before
+      // allocating an image. No packet can cross the generation boundary.
+      s.target = target;
+      s.dirty = true;
+      self.skipped_.push_back(key);
+      self.Schedule(0);
+      return 1;
+    }
     auto packet = base::ReadOnlySharedMemoryRegion::Create(size);
     if (!packet.IsValid())
       return self.Reject(s);
     [bytes getBytes:packet.mapping.data() length:size];
     auto& slot = s.slots[key.slot];
+    slot.shade = region.shade;
     if (!slot.image) {
       gpu::SharedImageInfo info(viz::SinglePlaneFormat::kBGRA_8888,
-          gfx::ScaleToCeiledSize(s.size, s.scale), gfx::ColorSpace::CreateSRGB(),
+          gfx::ScaleToCeiledSize(s.target.size(), s.scale), gfx::ColorSpace::CreateSRGB(),
           kTopLeft_GrSurfaceOrigin, kPremul_SkAlphaType,
           gpu::SHARED_IMAGE_USAGE_DISPLAY_READ | gpu::SHARED_IMAGE_USAGE_WEBGPU_WRITE,
           gpu::kZanUISharedImage);
@@ -276,7 +334,8 @@ class RemoteHost final : public gpu::mojom::ZanFrameClient,
       slot.token = slot.image->creation_sync_token();
     }
     VLOG(1) << "RemoteHost packet epoch=" << key.epoch << " flags=" << flags
-            << " bytes=" << size << " scale=" << s.scale;
+            << " bytes=" << size << " scale=" << s.scale
+            << " target=" << s.target.ToString() << " shade=" << int(slot.shade);
     if (!s.flow.Push(key, flags == 3, std::move(packet.region)))
       return self.Reject(s);
     self.SubmitNext(s);
@@ -380,8 +439,9 @@ class RemoteHost final : public gpu::mojom::ZanFrameClient,
             viz::TransferableResource::SynchronizationType::kGpuCommandsCompleted;
         s.layer.SetTransferableResource(
             res, base::BindOnce(&RemoteHost::Release, base::Unretained(this), key,
-                                slot.image), s.size);
-        s.layer.SchedulePaint(gfx::Rect(s.size));
+                                slot.image), s.target.size());
+        s.Shade(slot.shade);
+        s.layer.SchedulePaint(gfx::Rect(s.target.size()));
         VLOG(1) << "RemoteHost queued frame epoch=" << epoch_
                 << " generation=" << key.generation << " serial=" << key.serial
                 << " surface=" << key.surface << " slot=" << key.slot;
@@ -390,7 +450,7 @@ class RemoteHost final : public gpu::mojom::ZanFrameClient,
       }
       SubmitNext(s);
     }
-    Schedule();
+    Schedule(s.dirty ? 0 : 8);
   }
 
   void Release(Lease key, Image image, const gpu::SyncToken& token, bool lost) {

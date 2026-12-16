@@ -7,6 +7,9 @@
 
 @interface ZanRemoteBox : NSView
 @property int surface;
+@property NSSize layout;
+@property double scale;
+@property ZanRemoteRegion region;
 @end
 @implementation ZanRemoteBox
 - (NSView *)hitTest:(NSPoint)p {
@@ -27,6 +30,24 @@ static ZanRemoteBox *boxes[ZAN_MAX_SURFACES];
 static ZanRemoteBox *parent;
 static ZanRemotePacket submit;
 static uint32_t allowed;
+
+// Keep the shader's 16-pixel screen phase through movement and scaling.
+// The shadow reaches three sigma plus its fall and the opening lift.
+void zan_remote_card(int wid, double x, double y, double w, double h, int alpha, int halo) {
+  if (wid <= 0 || wid >= ZAN_MAX_SURFACES) return;
+  ZanRemoteBox *box = boxes[wid];
+  box.region = (ZanRemoteRegion){0};
+  if (!(w > 0 && h > 0) || !isfinite(x) || !isfinite(y) || !isfinite(w) || !isfinite(h)) return;
+  if (box.scale != 1 && box.scale != 2) return;
+  double step = 16 / box.scale;
+  double margin = halo ? 48 : 38;
+  double left = fmax(0, floor((x - margin) / step) * step);
+  double top = fmax(0, floor((y - margin + 6) / step) * step);
+  double right = fmin(box.layout.width, ceil((x + w + margin) / step) * step);
+  double bottom = fmin(box.layout.height, ceil((y + h + margin + (halo ? 14 : 6)) / step) * step);
+  if (right > left && bottom > top)
+    box.region = (ZanRemoteRegion){left, top, right - left, bottom - top, alpha};
+}
 
 void *zan_remote_parent(void) { return (__bridge void *)parent; }
 
@@ -87,8 +108,23 @@ static void detach(int sid) {
   boxes[sid] = nil;
 }
 
+static ZanRemoteRegion region(int sid) {
+  ZanRemoteBox *box = (__bridge ZanRemoteBox *)view(sid);
+  return box ? box.region : (ZanRemoteRegion){0};
+}
+
+static int resize_region(int sid, double w, double h, double scale, ZanRemoteRegion r) {
+  ZanRemoteBox *box = (__bridge ZanRemoteBox *)view(sid);
+  if (!box) return 0;
+  iv_bounds target = {.x = r.x, .y = r.y, .width = r.width, .height = r.height, .scale = scale};
+  if (iv_remote_resize_with_target(sid, w, h, scale, r.width ? &target : NULL) != IV_OK) return 0;
+  box.layout = NSMakeSize(w, h);
+  box.scale = scale;
+  return 1;
+}
+
 static int resize(int sid, double w, double h, double scale) {
-  return iv_remote_resize(sid, w, h, scale) == IV_OK;
+  return resize_region(sid, w, h, scale, (ZanRemoteRegion){0});
 }
 static int tick(double now) { return iv_remote_tick(now) == IV_OK; }
 static int restart(uint64_t epoch) { return iv_remote_restart(epoch) == IV_OK; }
@@ -101,7 +137,7 @@ __attribute__((visibility("default"))) const ZanRemoteApi *zan_remote_v1(void) {
   static const ZanRemoteApi api = {
     start, attach, attach_ex, view, zan_invar_push_snapshot, zan_invar_invoke_reply,
     zan_invar_set_insets, zan_invar_put_site_icon, detach, resize, tick, restart,
-    iv_remote_invalidate, retire
+    iv_remote_invalidate, retire, region, resize_region
   };
   return &api;
 }

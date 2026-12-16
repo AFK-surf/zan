@@ -845,6 +845,9 @@ pub fn shell_palette_panel(
     }
     body(card)
   })
+  if card_observer.untracked(card) is Some(observer) {
+    (observer.card)(card, rests, false, halo)
+  }
   if halo {
     shell_float_rim(card, rests, dark_by=eff_dark, cast=address_popover_contact)
   } else {
