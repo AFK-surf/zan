@@ -98,7 +98,7 @@ fn build_toast_badge(parent : view::View, state : signals::Signal[ToastState]) -
     let _ = shell_ui::shell_icon_by(
       badge,
       fn() { shell_ui::ICON_CHECK },
-      size=14.0,
+      size=shell_ui::IC_COMPACT,
       color_by=fn() { lg::alpha(state.get().ink_rgba, 0.85) },
     )
   })
@@ -218,7 +218,7 @@ fn build_toast_action_button(
       let _ = shell_ui::shell_icon(
         b,
         shell_ui::ICON_TAB,
-        size=14.0,
+        size=shell_ui::IC_COMPACT,
         color_by=fn() { state.get().ink_rgba },
       )
     },

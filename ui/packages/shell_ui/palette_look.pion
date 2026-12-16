@@ -196,7 +196,7 @@ pub fn shell_palette_field_row(
           .shadow_outside(view::Live::Is(true))
           shell_press(face, fn() { btn.pressed() })
           shell_focus_ring(face, fn() { btn.focus_shown() }, face_d / 2.0, dark_by=eff_dark)
-          let _ = shell_icon(face, ICON_INFO, size=if compact { 14.0 } else { IC_MD }, color_by=fn() { pal_surface().ink_secondary })
+          let _ = shell_icon(face, ICON_INFO, size=if compact { IC_COMPACT } else { IC_MD }, color_by=fn() { pal_surface().ink_secondary })
         })
       },
     )
@@ -393,7 +393,7 @@ pub fn shell_palette_row(
           .radius(view::Live::Is(2.5))
           .points(view::Live::Is(false))
           .ground(view::Live::By(fn() { if selected() { white } else { shell_palette_ink_quiet_for(model.dark()) } }))
-          let _ = shell_icon(pill, ICON_ARROW_RIGHT, size=SP_16, color_by=fn() {
+          let _ = shell_icon(pill, ICON_ARROW_RIGHT, size=IC_MD, color_by=fn() {
             if selected() { shell_palette_selected(model) } else if model.dark() { 0x1A1A1AFFL } else { white }
           })
         })

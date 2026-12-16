@@ -45,10 +45,13 @@ pub let TX_TITLE3 : Double = 22.0
 ///| A sidebar row's words (tab titles, the address, folders, New Tab): Zen's 13.75px tab font on macOS.
 pub let TX_ROW : Double = 13.75
 
-///| Icon glyph sizes (pt).
+///| Icon glyph sizes (pt): micro badges, small indicators, compact controls, standard chrome, empty states, hero marks.
+pub let IC_XS : Double = 10.0
 pub let IC_SM : Double = 12.0
+pub let IC_COMPACT : Double = 14.0
 pub let IC_MD : Double = 16.0
 pub let IC_LG : Double = 20.0
+pub let IC_XL : Double = 24.0
 
 ///| Height of the sidebar's top row (traffic lights + navigation buttons) and of the compact toolbar.
 pub let SHELL_TOP_ROW_H : Double = SP_40
@@ -1501,9 +1504,10 @@ pub fn shell_specimen(v : view::View, words : String, size~ : Double, weight~ : 
 }
 
 ///| The "none" mark (a circle struck through, ⊘) at `size`, stroked in its tint.
-pub fn shell_none_icon(parent : view::View, size~ : Double = 15.0, color_by~ : () -> Int64) -> view::View {
+pub fn shell_none_icon(parent : view::View, size~ : Double = IC_MD, color_by~ : () -> Int64) -> view::View {
   parent.box(fn(node : view::View) -> Unit {
-    let r = size * 0.4
+    // 20/24 outer circular optical keyline (r = 9/24 = 0.375, stroke = 2/24 = 1/12).
+    let r = size * 0.375
     let c = size / 2.0
     let ring : Array[Double] = []
     for i in 0..<32 {
@@ -1513,7 +1517,7 @@ pub fn shell_none_icon(parent : view::View, size~ : Double = 15.0, color_by~ : (
     }
     let k = r * 0.7071
     let bar = [c - k, c + k, c + k, c - k]
-    let w = size / 12.0
+    let w = ui::dmax(1.0, size / 12.0)
     let _ = node.width(view::Live::Is(Some(size))).height(view::Live::Is(Some(size))).shrink(view::Live::Is(0.0)).points(view::Live::Is(false))
     .shapes(view::Live::Is([paint::shape_of([(ring, true)], stroke=0x01010100L, width=w), paint::shape_of([(bar, false)], stroke=0x01010100L, width=w)]))
     .tint(view::Live::By(color_by))

@@ -339,7 +339,7 @@ fn boost_icon_button(parent : view::View, label : () -> String, icon : String, r
     let _ = b.width(side).height(side).radius(site_tile_r).rigid().center()
     .focus_ring(fn() { Some((2.0, 0.0, lg::surface_in(b).accent)) }).ring_inset(true)
     .ground(fn() { lg::alpha(shell_ui::shell_wash_hover(dark_by()), hover_t()) })
-    let _ = shell_ui::shell_icon(b, icon, size=14.0, color_by=fn() {
+    let _ = shell_ui::shell_icon(b, icon, size=shell_ui::IC_COMPACT, color_by=fn() {
       let d = dark_by()
       if btn.disabled() { lg::alpha(shell_ui::shell_frame_ink_tertiary(d), 0.55) } else { shell_ui::shell_frame_ink_secondary(d) }
     })
@@ -354,7 +354,7 @@ fn boost_round(parent : view::View, label : String, icon : String, run : () -> U
     .focus_ring(fn() { Some((2.0, 1.0, lg::surface_in(b).accent)) })
     .ground(fn() { site_tile_ground(dark_by(), hover_t()) })
     shell_ui::shell_press(b, fn() { btn.pressed() && !btn.disabled() })
-    let _ = shell_ui::shell_icon(b, icon, size=12.0, color_by=fn() {
+    let _ = shell_ui::shell_icon(b, icon, size=shell_ui::IC_SM, color_by=fn() {
       let d = dark_by()
       if btn.disabled() { shell_ui::shell_frame_ink_tertiary(d) } else { shell_ui::shell_frame_ink_secondary(d) }
     })
@@ -515,7 +515,7 @@ fn boost_bar(parent : view::View, label : String, words : String, icon : String,
       let _ = w.grow(1.0).basis(0.0).min_width(0.0)
       let _ = boost_text(w, fn() { words }, size=13.0, weight=500, dark_by=dark_by)
     })
-    let _ = shell_ui::shell_icon(b, icon, size=15.0, color_by=fn() { shell_ui::shell_frame_ink(dark_by()) })
+    let _ = shell_ui::shell_icon(b, icon, size=shell_ui::IC_MD, color_by=fn() { shell_ui::shell_frame_ink(dark_by()) })
   })
 }
 
@@ -577,20 +577,20 @@ fn boost_main_page(page : view::View, store : SidebarStore, cur : () -> BoostIte
   let _ = page.box(fn(keys : view::View) -> Unit {
     let _ = keys.row(true).gap(8.0).rigid()
     boost_key(keys, "Smart Dark Mode", fn() { invert_c.get() }, fn() { put(BoostItem::{ ..cur(), invert: !cur().invert }) }, fn(b, ink) {
-      let _ = shell_ui::shell_icon(b, "moon", size=16.0, color_by=ink)
+      let _ = shell_ui::shell_icon(b, "moon", size=shell_ui::IC_MD, color_by=ink)
     }, dark_by=dark_by)
     boost_key(keys, "Adjust Colors", fn() { tune.get() }, fn() { tune.set(!tune.get()) }, fn(b, ink) {
-      let _ = shell_ui::shell_icon(b, shell_ui::ICON_DRAWER, size=16.0, color_by=ink)
+      let _ = shell_ui::shell_icon(b, shell_ui::ICON_DRAWER, size=shell_ui::IC_MD, color_by=ink)
     }, dark_by=dark_by)
     boost_key(keys, "Original Colors", fn() { false }, fn() { put(BoostItem::{ ..cur(), color_hex: "", color_contrast: 50, color_lightness: 50, invert: false }) }, fn(b, ink) {
-      let _ = shell_ui::shell_none_icon(b, size=17.0, color_by=ink)
+      let _ = shell_ui::shell_none_icon(b, size=shell_ui::IC_MD, color_by=ink)
     }, dark_by=dark_by, disabled=fn() { colors_plain_c.get() })
   })
   // (brightness and contrast work on the site's tint: without one they rest; put away until asked for)
   page.show(fn() { tune.get() }, at_once=true, fn(sliders : view::View) -> Unit {
     let _ = sliders.gap(2.0).rigid()
     boost_row(sliders, 28.0, fn(row) {
-      boost_slider(row, "Brightness", fn(r, ink) { let _ = shell_ui::shell_icon(r, "sun", size=14.0, color_by=ink) }, fn() { light_c.get() }, fn(v) { put(BoostItem::{ ..cur(), color_lightness: v }) }, untinted, dark_by=dark_by)
+      boost_slider(row, "Brightness", fn(r, ink) { let _ = shell_ui::shell_icon(r, "sun", size=shell_ui::IC_COMPACT, color_by=ink) }, fn() { light_c.get() }, fn(v) { put(BoostItem::{ ..cur(), color_lightness: v }) }, untinted, dark_by=dark_by)
     })
     boost_row(sliders, 28.0, fn(row) {
       boost_slider(row, "Contrast", boost_contrast_glyph, fn() { contrast_c.get() }, fn(v) { put(BoostItem::{ ..cur(), color_contrast: v }) }, untinted, dark_by=dark_by)
@@ -670,7 +670,7 @@ fn boost_main_page(page : view::View, store : SidebarStore, cur : () -> BoostIte
       let _ = w.grow(1.0).basis(0.0).min_width(0.0)
       let _ = boost_text(w, fn() { let n = on_c.get(); if n == 2 { "Boost On" } else if n == 1 { "Boost Off" } else { "Boost This Site" } }, size=13.0, weight=600, ink=ink, dark_by=dark_by)
     })
-    let _ = shell_ui::shell_icon_by(b, fn() { if on_c.get() == 2 { shell_ui::ICON_CHECK } else { shell_ui::ICON_PLUS } }, size=15.0, color_by=fn() { ink(dark_by()) })
+    let _ = shell_ui::shell_icon_by(b, fn() { if on_c.get() == 2 { shell_ui::ICON_CHECK } else { shell_ui::ICON_PLUS } }, size=shell_ui::IC_MD, color_by=fn() { ink(dark_by()) })
   })
 }
 
@@ -685,7 +685,7 @@ fn boost_zap_page(page : view::View, store : SidebarStore, cur : () -> BoostItem
     // (the bolt on the first of the two lines beside it)
     let _ = card.box(fn(ic : view::View) -> Unit {
       let _ = ic.width(16.0).height(32.0).padding((0.0, 0.5, 0.0, 0.0)).rigid()
-      let _ = shell_ui::shell_icon(ic, shell_ui::ICON_ZAP, size=16.0, color_by=fn() {
+      let _ = shell_ui::shell_icon(ic, shell_ui::ICON_ZAP, size=shell_ui::IC_MD, color_by=fn() {
         let d = dark_by()
         if zapping() { shell_ui::shell_accent_text_for(d) } else { shell_ui::shell_frame_ink_secondary(d) }
       })
@@ -894,7 +894,7 @@ fn build_boost_panel(root : view::View, store : SidebarStore, anchors : Array[si
                   let _ = w.min_width(0.0).shrink(1.0)
                   let _ = boost_text(w, words, size=13.0, weight=600, dark_by=dark_by)
                 })
-                let _ = shell_ui::shell_icon(b, shell_ui::ICON_CHEVRON_DOWN, size=12.0, color_by=fn() { shell_ui::shell_frame_ink_secondary(dark_by()) })
+                let _ = shell_ui::shell_icon(b, shell_ui::ICON_CHEVRON_DOWN, size=shell_ui::IC_SM, color_by=fn() { shell_ui::shell_frame_ink_secondary(dark_by()) })
               })
             })
           })

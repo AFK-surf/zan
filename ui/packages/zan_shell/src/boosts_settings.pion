@@ -370,7 +370,7 @@ fn build_zan_settings_boosts(parent : view::View, store : SidebarStore, q : () -
   }, fn() { !otr() && (total() == 0 || shown_c.get().length() > 0) }, fn(card) {
     card.show(fn() { total() == 0 }, at_once=true, fn(empty : view::View) -> Unit {
       let _ = empty.padding((24.0, 28.0, 24.0, 28.0)).gap(6.0).rigid().lines_up(Some(view::Along::Middle))
-      let _ = shell_ui::shell_icon(empty, "palette", size=22.0, color_by=fn() { lg::surface_in(empty).ink_secondary })
+      let _ = shell_ui::shell_icon(empty, "palette", size=shell_ui::IC_LG, color_by=fn() { lg::surface_in(empty).ink_secondary })
       <ui::Text in={empty} size={shell_ui::TX_BODY} weight={600} color_by=>{lg::surface_in(empty).ink} text="No Boosts yet" />
       <ui::Text in={empty} size={shell_ui::TX_FOOTNOTE} wrap={true} center={true} color_by=>{lg::surface_in(empty).ink_secondary}
         text="Open a site and choose Boost This Site in Site Controls or the Command Bar to change its colors, type and clutter. Every Boost you make shows up here." />

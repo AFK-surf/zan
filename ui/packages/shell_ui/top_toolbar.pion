@@ -495,7 +495,7 @@ fn build_top_toolbar_address(
       shell_focus_ring(face, fn() { btn.focus_shown() }, TOP_TOOLBAR_URL_R, dark_by=dark_by)
       face.show(fn() { insecure_s.get() }, at_once=true, fn(warn : view::View) -> Unit {
         let _ = warn.rigid().center().points(false)
-        let _ = shell_icon(warn, ICON_SHIELD, size=13.0, color_by=fn() { th.secondary_ink.get() })
+        let _ = shell_icon(warn, ICON_SHIELD, size=IC_COMPACT, color_by=fn() { th.secondary_ink.get() })
       })
       let _ = face.box(fn(tw : view::View) -> Unit {
         let _ = tw.shrink(1.0).min_width(0.0).points(false)
@@ -572,7 +572,7 @@ fn build_top_toolbar_copy_btn(
       })
       shell_press(face, fn() { btn.pressed() && !disabled() })
       shell_focus_ring(face, fn() { btn.focus_shown() }, TOP_TOOLBAR_BTN_R, dark_by=dark_by)
-      let _ = shell_icon_by(face, fn() { if copied.get() { ICON_CHECK } else { ICON_LINK } }, size=15.0, color_by=fn() {
+      let _ = shell_icon_by(face, fn() { if copied.get() { ICON_CHECK } else { ICON_LINK } }, size=IC_MD, color_by=fn() {
         let sec = th.secondary_ink.get()
         if disabled() { lg::alpha(sec, 0.36) } else { shell_mix(sec, th.copied_ink.get(), copied_t()) }
       })

@@ -266,7 +266,7 @@ fn lz_space_badge(parent : view::View, sp_by : () -> LittleZanSpace, dark : () -
     }
     cell.pick(has_mark, at_once=true, fn(slot : view::View, glyph : Bool) -> Unit {
       if glyph {
-        shell_space_icon_mark(slot, fn() { sp_by().icon }, size=14.0, color_by=ink)
+        shell_space_icon_mark(slot, fn() { sp_by().icon }, size=IC_COMPACT, color_by=ink)
       } else {
         let _ = slot.box(fn(dot : view::View) -> Unit {
           let _ = dot.width(8.0).height(8.0).radius(4.0).rigid().points(false).ground(view::Live::By(ink))
@@ -476,7 +476,7 @@ pub fn build_little_zan_bar(
             .padding((SP_8, 0.0, SP_10, 0.0)).gap(5.0).radius(LITTLE_ZAN_PROFILE_H / 2.0)
             .clips(true).rigid().points(false)
             .ground(view::Live::By(fn() { if dark() { 0xFFFFFF14L } else { 0x0000000DL } }))
-          let _ = shell_icon(pill, ICON_USER, size=12.0, color_by=fn() { if dark() { 0xC2C5CCFFL } else { 0x4A4D55FFL } })
+          let _ = shell_icon(pill, ICON_USER, size=IC_SM, color_by=fn() { if dark() { 0xC2C5CCFFL } else { 0x4A4D55FFL } })
           let _ = pill.box(fn(tw : view::View) -> Unit {
             let _ = tw.shrink(1.0).min_width(0.0).clips(true).points(false)
             let _ = <ui::Text in={tw} size={TX_FOOTNOTE} weight={500} lines={1}
@@ -544,7 +544,7 @@ pub fn build_little_zan_bar(
                 let t = if btn.pressed() { if d { 0xFFFFFF22L } else { 0x00000018L } } else if d { 0xFFFFFF14L } else { 0x0000000EL }
                 lg::alpha(t, hover_t())
               }))
-            let _ = shell_icon_by(b, fn() { if copied.get() { ICON_CHECK } else { ICON_LINK } }, size=14.0, color_by=fn() {
+            let _ = shell_icon_by(b, fn() { if copied.get() { ICON_CHECK } else { ICON_LINK } }, size=IC_COMPACT, color_by=fn() {
               let d = dark()
               if copied.get() { if d { 0x4ADE80FFL } else { 0x15803DFFL } } else if d { 0xC4C7CEFFL } else { 0x4A4D55FFL }
             })
@@ -632,7 +632,7 @@ pub fn build_little_zan_bar(
                   }
                   false
                 })
-              let _ = shell_icon(b, ICON_CHEVRON_DOWN, size=12.0, color_by=fn() {
+              let _ = shell_icon(b, ICON_CHEVRON_DOWN, size=IC_SM, color_by=fn() {
                 let d = dark()
                 if btn.disabled() { if d { 0x8E8E9388L } else { 0x6E6E7388L } } else if d { 0xC8CBD2FFL } else { 0x4B4E56FFL }
               })
@@ -813,7 +813,7 @@ pub fn build_little_zan_bar(
                       })
                       row.show(fn() { let sid = sid_by(); sid != "" && target_keyed.has(space_sig_of(sid).get().id) }, at_once=true, fn(chk : view::View) -> Unit {
                         let _ = chk.rigid().center().points(false)
-                        let _ = shell_icon(chk, ICON_CHECK, size=13.0, color_by=fn() {
+                        let _ = shell_icon(chk, ICON_CHECK, size=IC_COMPACT, color_by=fn() {
                           little_zan_space_ink(sp_by().accent_rgba, dark())
                         })
                       })

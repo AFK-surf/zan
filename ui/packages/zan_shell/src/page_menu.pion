@@ -590,7 +590,7 @@ fn page_menu_icon_cell(parent : view::View, icon : String, label : String, icon_
         }
       })
     } else if icon != "" {
-      let _ = shell_ui::shell_icon_by(ic, fn() { icon }, size=14.0, color_by=ink)
+      let _ = shell_ui::shell_icon_by(ic, fn() { icon }, size=shell_ui::IC_COMPACT, color_by=ink)
     }
   })
 }
@@ -663,7 +663,7 @@ fn page_menu_row(
       })
     }
     if it.kind == Submenu {
-      let _ = shell_ui::shell_icon_by(b, fn() { shell_ui::ICON_CHEVRON_RIGHT }, size=12.0, color_by=ink2)
+      let _ = shell_ui::shell_icon_by(b, fn() { shell_ui::ICON_CHEVRON_RIGHT }, size=shell_ui::IC_SM, color_by=ink2)
     }
   })
 }

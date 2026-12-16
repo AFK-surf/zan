@@ -375,7 +375,7 @@ fn arc_check(p : view::View, on : () -> Bool) -> Unit {
     .ground(view::Live::By(fn() { if on() { lg::surface_in(b).ink } else { 0L } }))
     .edge(view::Live::By(fn() { if on() { (0.0, 0L) } else { (1.5, lg::surface_in(b).ink_tertiary) } }))
     b.show(on, at_once=true, fn(k : view::View) -> Unit {
-      let _ = shell_ui::shell_icon(k, shell_ui::ICON_CHECK, size=13.0, color_by=fn() { lg::surface_in(k).card }, weight=icons::IconWeight::Semibold)
+      let _ = shell_ui::shell_icon(k, shell_ui::ICON_CHECK, size=shell_ui::IC_SM, color_by=fn() { lg::surface_in(k).card }, weight=icons::IconWeight::Semibold)
     })
   })
 }
@@ -410,7 +410,7 @@ fn arc_check_pill(g : view::View, icon : String, label : String, under : () -> S
     let _ = p.focus_ring(view::Live::By(fn() { let t = ui::tree_theme(); Some((t.focus_w, t.focus_gap, lg::surface_in(p).accent)) }))
     arc_pill_look(p, on, fn() { tg.hovered() && !disabled() }, h, fn(i : view::View) -> Unit {
       if icon == "" { arc_check(i, on) } else {
-        let _ = shell_ui::shell_icon(i, icon, size=17.0, color_by=fn() { if disabled() { lg::surface_in(i).ink_tertiary } else { lg::surface_in(i).ink } })
+        let _ = shell_ui::shell_icon(i, icon, size=shell_ui::IC_MD, color_by=fn() { if disabled() { lg::surface_in(i).ink_tertiary } else { lg::surface_in(i).ink } })
       }
       arc_two_lines(i, fn() { label }, under, fn(s) { s.ink_secondary }, disabled)
       if icon != "" { arc_check(i, on) }
@@ -624,14 +624,14 @@ fn arc_toolbar_sketch(c : view::View) -> Unit {
     let _ = bar.box(fn(a : view::View) -> Unit {
       let _ = a.fill().height(26.0).radius(13.0).row(true).gap(6.0).padding((10.0, 0.0, 10.0, 0.0)).lines_up(Some(view::Along::Middle))
       .ground(view::Live::By(fn() { lg::surface_in(a).card_secondary }))
-      let _ = shell_ui::shell_icon(a, shell_ui::ICON_GLOBE, size=12.0, color_by=fn() { lg::surface_in(a).ink_secondary })
+      let _ = shell_ui::shell_icon(a, shell_ui::ICON_GLOBE, size=shell_ui::IC_SM, color_by=fn() { lg::surface_in(a).ink_secondary })
       arc_text(a, 11.0, fn() { "example.com" }, fn(s) { s.ink_secondary })
     })
     for k in [(shell_ui::ICON_LOCK, false), (shell_ui::ICON_GRID, true)] {
       let _ = bar.box(fn(b : view::View) -> Unit {
         let _ = b.width(26.0).height(26.0).radius(8.0).center()
         .ground(view::Live::By(fn() { if k.1 { lg::surface_in(b).accent_tint } else { lg::surface_in(b).card_secondary } }))
-        let _ = shell_ui::shell_icon(b, k.0, size=13.0, color_by=fn() { if k.1 { lg::surface_in(b).accent } else { lg::surface_in(b).ink_secondary } })
+        let _ = shell_ui::shell_icon(b, k.0, size=shell_ui::IC_SM, color_by=fn() { if k.1 { lg::surface_in(b).accent } else { lg::surface_in(b).ink_secondary } })
       })
     }
   })
@@ -827,7 +827,7 @@ fn arc_steps(left : view::View, store : SidebarStore, close : () -> Unit) -> Uni
       let _ = cell.box(fn(p : view::View) -> Unit {
         let _ = p.says(view::Live::By(fn() { Some(view::said(view::Role::Group, label=k.1 + ": " + (if status() == "" { "waiting" } else { status() }))) }))
         arc_pill_look(p, fn() { status() == "running" }, fn() { false }, 54.0, fn(p : view::View) -> Unit {
-        let _ = shell_ui::shell_icon(p, k.2, size=17.0, color_by=fn() { lg::surface_in(p).ink })
+        let _ = shell_ui::shell_icon(p, k.2, size=shell_ui::IC_MD, color_by=fn() { lg::surface_in(p).ink })
         arc_two_lines(p, fn() { k.1 }, fn() {
           let s = status()
           if s == "denied" { "Skipped (Keychain denied)" } else if s == "skipped" { "Skipped" } else if s == "error" { "Not brought over" }
@@ -836,7 +836,7 @@ fn arc_steps(left : view::View, store : SidebarStore, close : () -> Unit) -> Uni
         }, fn(s) { if status() == "denied" { s.warning } else if status() == "error" { s.danger } else { s.ink_secondary } }, fn() { false })
         p.show(fn() { status() == "running" }, at_once=true, fn(r : view::View) -> Unit { arc_spinner(r) })
         p.show(fn() { status() == "done" }, at_once=true, fn(r : view::View) -> Unit {
-          let _ = shell_ui::shell_icon(r, shell_ui::ICON_CHECK, size=16.0, color_by=fn() { lg::surface_in(r).positive }, weight=icons::IconWeight::Semibold)
+          let _ = shell_ui::shell_icon(r, shell_ui::ICON_CHECK, size=shell_ui::IC_MD, color_by=fn() { lg::surface_in(r).positive }, weight=icons::IconWeight::Semibold)
         })
         })
       })
@@ -902,15 +902,15 @@ fn arc_steps(left : view::View, store : SidebarStore, close : () -> Unit) -> Uni
         let _ = p.focus_ring(view::Live::By(fn() { let t = ui::tree_theme(); Some((t.focus_w, t.focus_gap, lg::surface_in(p).accent)) }))
         let free = fn() { st().made_default == 0 || st().made_default == 4 }
         arc_pill_look(p, free, fn() { btn.hovered() && free() }, 60.0, fn(p : view::View) -> Unit {
-        let _ = shell_ui::shell_icon(p, shell_ui::ICON_GLOBE, size=17.0, color_by=fn() { if st().made_default == 3 { lg::surface_in(p).ink_tertiary } else { lg::surface_in(p).ink } })
+        let _ = shell_ui::shell_icon(p, shell_ui::ICON_GLOBE, size=shell_ui::IC_MD, color_by=fn() { if st().made_default == 3 { lg::surface_in(p).ink_tertiary } else { lg::surface_in(p).ink } })
         arc_two_lines(p, fn() { if set() { "Zan is your default browser" } else { "Set Zan as default browser" } },
           fn() { let m = st().made_default; if m == 3 { "Opened System Settings: choose Zan there" } else if m == 4 { "Zan isn’t your default browser yet" } else { "Open links and web pages in Zan by default" } },
           fn(s) { s.ink_secondary }, fn() { st().made_default == 3 })
         p.show(set, at_once=true, fn(k : view::View) -> Unit {
-          let _ = shell_ui::shell_icon(k, shell_ui::ICON_CHECK, size=16.0, color_by=fn() { lg::surface_in(k).positive }, weight=icons::IconWeight::Semibold)
+          let _ = shell_ui::shell_icon(k, shell_ui::ICON_CHECK, size=shell_ui::IC_MD, color_by=fn() { lg::surface_in(k).positive }, weight=icons::IconWeight::Semibold)
         })
         p.show(free, at_once=true, fn(k : view::View) -> Unit {
-          let _ = shell_ui::shell_icon(k, shell_ui::ICON_CHEVRON_RIGHT, size=14.0, color_by=fn() { lg::surface_in(k).ink_tertiary })
+          let _ = shell_ui::shell_icon(k, shell_ui::ICON_CHEVRON_RIGHT, size=shell_ui::IC_COMPACT, color_by=fn() { lg::surface_in(k).ink_tertiary })
         })
         })
       })

@@ -110,7 +110,7 @@ fn zan_dl_icon_btn(parent : view::View, label_by : () -> String, icon_by : () ->
     .focus_ring(view::Live::By(fn() { Some((2.0, 0.0, lg::surface_in(b).accent)) }))
     .ring_inset(true)
     shell_ui::shell_press(b, fn() { btn.pressed() })
-    let _ = shell_ui::shell_icon_by(b, icon_by, size=14.0, color_by=fn() { lg::surface_in(b).ink_secondary })
+    let _ = shell_ui::shell_icon_by(b, icon_by, size=shell_ui::IC_COMPACT, color_by=fn() { lg::surface_in(b).ink_secondary })
   })
 }
 

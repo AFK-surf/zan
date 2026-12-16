@@ -160,7 +160,7 @@ fn zan_lib_rail_item(rail : view::View, root : view::View, model : shell_ui::She
     .ring_inset(true)
     shell_ui::shell_press(b, fn() { btn.pressed() })
     let ink = fn() { if on() { shell_ui::shell_frame_ink(lg::is_dark_in(b)) } else { shell_ui::shell_frame_ink_secondary(lg::is_dark_in(b)) } }
-    let _ = shell_ui::shell_icon_by(b, fn() { if on() { shell_ui::shell_icon_filled(glyph) } else { glyph } }, size=18.0, color_by=ink)
+    let _ = shell_ui::shell_icon_by(b, fn() { if on() { shell_ui::shell_icon_filled(glyph) } else { glyph } }, size=shell_ui::IC_MD, color_by=ink)
     b.show(wide, at_once=true, fn(lb : view::View) -> Unit {
       let _ = lb.rigid().points(view::Live::Is(false))
       let _ = <ui::Text in={lb} size={9.0} weight={600} lines={1} color_by=>{ink()} text={name} />
@@ -197,7 +197,7 @@ fn zan_lib_back(rail : view::View, root : view::View, store : SidebarStore, open
     shell_ui::shell_press(b, fn() { btn.pressed() })
     // (the frame's own ink: its word stays readable on the recess, which the dimmed ink is not)
     let ink = fn() { shell_ui::shell_frame_ink(lg::is_dark_in(b)) }
-    let _ = shell_ui::shell_icon(b, shell_ui::ICON_BACK, size=15.0, color_by=ink)
+    let _ = shell_ui::shell_icon(b, shell_ui::ICON_BACK, size=shell_ui::IC_MD, color_by=ink)
     b.show(wide, at_once=true, fn(lb : view::View) -> Unit {
       let _ = lb.rigid().points(view::Live::Is(false))
       let _ = <ui::Text in={lb} size={12.0} weight={500} lines={1} color_by=>{ink()} text={"Back"} />
@@ -304,9 +304,9 @@ fn zan_lib_space_tile(parent : view::View, theme : () -> proto::SpaceTheme, icon
     let none = fn() { let i = icon_by(); i == "" || i.starts_with("icon:") && shell_ui::shell_space_icon_glyph(i) is None }
     t.pick(none, at_once=true, fn(face : view::View, none : Bool) -> Unit {
       if none {
-        let _ = shell_ui::shell_icon(face, shell_ui::ICON_LAYERS, size=15.0, color_by=ink)
+        let _ = shell_ui::shell_icon(face, shell_ui::ICON_LAYERS, size=shell_ui::IC_MD, color_by=ink)
       } else {
-        shell_ui::shell_space_icon_mark(face, icon_by, size=16.0, color_by=ink)
+        shell_ui::shell_space_icon_mark(face, icon_by, size=shell_ui::IC_MD, color_by=ink)
       }
     })
   })
@@ -464,7 +464,7 @@ fn zan_lib_row_for(host : view::View, layer : view::View, store : SidebarStore, 
 /// What a section with nothing to list (or nothing the search finds) says: its glyph over a short line.
 fn zan_lib_empty(page : view::View, sec : String, glyph : String, q : () -> String) -> Unit {
   let _ = page.fill().center().gap(view::Live::Is(8.0)).points(view::Live::Is(false)).padding(view::Live::Is((8.0, 0.0, 8.0, 48.0)))
-  let _ = shell_ui::shell_icon(page, glyph, size=22.0, color_by=fn() { shell_ui::shell_frame_ink_secondary(lg::is_dark_in(page)) })
+  let _ = shell_ui::shell_icon(page, glyph, size=shell_ui::IC_LG, color_by=fn() { shell_ui::shell_frame_ink_secondary(lg::is_dark_in(page)) })
   let _ = <ui::Text in={page} size={12.0} lines={2} color_by=>{shell_ui::shell_frame_ink_secondary(lg::is_dark_in(page))} text_by=>{
     let s = q()
     if s != "" { "No results for “" + s + "”" }
@@ -492,7 +492,7 @@ fn zan_lib_foot_btn(parent : view::View, words : String, glyph : String, act : (
     .ring_inset(true)
     shell_ui::shell_press(b, fn() { btn.pressed() })
     let ink = fn() { shell_ui::shell_frame_ink_secondary(lg::is_dark_in(b)) }
-    let _ = shell_ui::shell_icon(b, glyph, size=15.0, color_by=ink)
+    let _ = shell_ui::shell_icon(b, glyph, size=shell_ui::IC_COMPACT, color_by=ink)
     let _ = <ui::Text in={b} size={12.0} weight={500} lines={1} color_by=>{ink()} text={words} />
   })
 }
@@ -699,7 +699,7 @@ pub fn build_zan_library(
         let _ = note.rigid().row(view::Live::Is(true)).gap(view::Live::Is(6.0)).padding(view::Live::Is((12.0, 0.0, 12.0, 0.0)))
         .says(view::Live::Is(Some(view::said(view::Role::Status, label="Edit Space"))))
         let ink = fn() { shell_ui::shell_frame_ink(lg::is_dark_in(note)) }
-        let _ = shell_ui::shell_icon(note, "alert-circle", size=13.0, color_by=ink)
+        let _ = shell_ui::shell_icon(note, "alert-circle", size=shell_ui::IC_COMPACT, color_by=ink)
         let _ = note.box(fn(tw : view::View) -> Unit {
           let _ = tw.grow(view::Live::Is(1.0)).basis(view::Live::Is(Some(0.0))).min_width(view::Live::Is(Some(0.0)))
           let _ = <ui::Text in={tw} size={11.0} lines={2} wrap color_by=>{ink()} text_by=>{se.error.get()} />

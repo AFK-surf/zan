@@ -708,7 +708,7 @@ pub fn shell_search_bar(parent : view::View, ff : ui::Field, placeholder_by : ()
       let d = lg::is_dark_in(host)
       (0.5, lg::alpha(if d { 0xFFFFFF3DL } else { 0x00000033L }, lit_t()))
     }))
-    let _ = shell_icon(host, ICON_SEARCH, size=IC_SM + 1.0, color_by=fn() { sk_ink_soft(lg::is_dark_in(host)) })
+    let _ = shell_icon(host, ICON_SEARCH, size=IC_COMPACT, color_by=fn() { sk_ink_soft(lg::is_dark_in(host)) })
     let _ = host.box(fn(fwrap : view::View) -> Unit {
       let _ = fwrap.grow(view::Live::Is(1.0)).basis(view::Live::Is(Some(SP_0))).min_width(view::Live::Is(Some(SP_0))).clips(view::Live::Is(true))
       let typed = ui::field(
@@ -759,7 +759,7 @@ pub fn shell_search_bar(parent : view::View, ff : ui::Field, placeholder_by : ()
             let d = lg::is_dark_in(b)
             shell_mix_rgba(sk_fill(d), if d { 0xFFFFFF33L } else { 0x00000026L }, hov_t())
           }))
-          let _ = shell_icon(b, ICON_CLOSE, size=IC_SM - SP_2, color_by=fn() { sk_ink_soft(lg::is_dark_in(b)) })
+          let _ = shell_icon(b, ICON_CLOSE, size=IC_XS, color_by=fn() { sk_ink_soft(lg::is_dark_in(b)) })
         },
       )
     })
