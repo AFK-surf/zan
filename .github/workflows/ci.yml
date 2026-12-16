@@ -114,80 +114,158 @@ jobs:
         with:
           node-version: 24
 
-      - name: Test & Vet Go Updater & Installer
-        working-directory: updater
+      - name: Test, Vet, Wire Parity, Cross-Compile & Script Suites (Pipelined)
         run: |
           set -euo pipefail
-          go vet ./...
-          # Keep every concurrent delta test under -race. Only the two single-threaded
-          # large bsdiff window tests run at native speed, alongside the race suite.
-          go test -v -count=1 ./internal/delta -run '^TestBsdiff_(LargeBinaryUnalignedShiftAndSymmetricWindow|ExhaustedOldTailAndPrepend)$' &
-          bsdiff_pid=$!
-          rc=0
-          go test -race -skip '^TestBsdiff_(LargeBinaryUnalignedShiftAndSymmetricWindow|ExhaustedOldTailAndPrepend)$' ./... || rc=1
-          wait "$bsdiff_pid" || rc=1
-          exit "$rc"
-
-      - name: Go <-> C++ Updater Wire Parity Test
-        run: CXX="${CXX:-$(command -v clang++ || command -v g++ || echo c++)}" python3 ui/scripts/updater_wire_parity_test.py
-
-      - name: Cross-Compile Go Binaries & Test Scripts in Parallel
-        run: |
-          set -euo pipefail
-          out_dir="$RUNNER_TEMP/cross-build"
-          log_dir="$RUNNER_TEMP/updater-logs"
-          mkdir -p "$out_dir" "$log_dir"
-          (
-            cd updater
-            GOOS=windows GOARCH=amd64 go build -trimpath -ldflags "-H=windowsgui -s -w" -o "$out_dir/zan-launcher.exe" ./cmd/zan-launcher > "$log_dir/build-launcher.log" 2>&1 & p1=$!
-            GOOS=windows GOARCH=amd64 go build -trimpath -ldflags "-s -w" -o "$out_dir/zan-updater.exe" ./cmd/zan-updater > "$log_dir/build-updater-win.log" 2>&1 & p2=$!
-            GOOS=windows GOARCH=amd64 go build -trimpath -ldflags "-H=windowsgui -s -w" -o "$out_dir/zan-setup.exe" ./cmd/zan-setup > "$log_dir/build-setup.log" 2>&1 & p3=$!
-            GOOS=windows GOARCH=amd64 go build -trimpath -ldflags "-s -w" -o "$out_dir/zan-setup-pack.exe" ./cmd/zan-setup-pack > "$log_dir/build-setup-pack.log" 2>&1 & p4=$!
-            GOOS=darwin GOARCH=arm64 go build -trimpath -ldflags "-s -w" -o "$out_dir/zan-updater-darwin-arm64" ./cmd/zan-updater > "$log_dir/build-updater-mac.log" 2>&1 & p5=$!
-            rc=0
-            for pair in "zan-launcher.exe:$p1:build-launcher.log" "zan-updater.exe:$p2:build-updater-win.log" "zan-setup.exe:$p3:build-setup.log" "zan-setup-pack.exe:$p4:build-setup-pack.log" "zan-updater-darwin-arm64:$p5:build-updater-mac.log"; do
-              IFS=: read -r label pid lf <<< "$pair"
-              if ! wait "$pid"; then
-                echo "::error::go build $label failed"
-                cat "$log_dir/$lf"
-                rc=1
+          # Prefer Linux /dev/shm tmpfs when >= 1 GiB is available and executable
+          # to avoid ext4 fsync overhead across Go/Node/Shell temporary fixtures.
+          SHM_TMP=""
+          if [ "$(uname -s)" = "Linux" ] && [ -d /dev/shm ] && [ -w /dev/shm ]; then
+            SHM_AVAIL_KB="$(df -Pk /dev/shm 2>/dev/null | awk 'NR==2 { print $4 }')"
+            if [ "${SHM_AVAIL_KB:-0}" -ge 1048576 ] 2>/dev/null; then
+              CANDIDATE_TMP="$(mktemp -d /dev/shm/zan-updater-tmp-XXXXXX)"
+              printf '#!/bin/sh\nexit 0\n' > "$CANDIDATE_TMP/.exec_probe"
+              chmod +x "$CANDIDATE_TMP/.exec_probe"
+              if "$CANDIDATE_TMP/.exec_probe" 2>/dev/null; then
+                rm -f "$CANDIDATE_TMP/.exec_probe"
+                SHM_TMP="$CANDIDATE_TMP"
+                export TMPDIR="$SHM_TMP"
+              else
+                rm -rf "$CANDIDATE_TMP"
               fi
-            done
+            fi
+          fi
+          out_dir="${SHM_TMP:-$RUNNER_TEMP}/cross-build"
+          log_dir="${SHM_TMP:-$RUNNER_TEMP}/updater-logs"
+          mkdir -p "$out_dir" "$log_dir"
+          trap '[ -n "$SHM_TMP" ] && rm -rf "$SHM_TMP"' EXIT
+
+          # Track 1 (Go): vet -> race tests + bsdiff -> wire parity & cross-compile.
+          (
+            t0=$SECONDS
+            (
+              cd updater
+              go vet ./...
+              # Keep every concurrent delta test under -race. Only the two single-threaded
+              # large bsdiff window tests run at native speed, alongside the race suite.
+              go test -v -count=1 ./internal/delta -run '^TestBsdiff_(LargeBinaryUnalignedShiftAndSymmetricWindow|ExhaustedOldTailAndPrepend)$' &
+              bsdiff_pid=$!
+              rc=0
+              go test -race -skip '^TestBsdiff_(LargeBinaryUnalignedShiftAndSymmetricWindow|ExhaustedOldTailAndPrepend)$' ./... || rc=1
+              wait "$bsdiff_pid" || rc=1
+              exit "$rc"
+            )
+            echo "[timing] go-vet-and-test: $((SECONDS - t0))s"
+            t1=$SECONDS
+            CXX="${CXX:-$(command -v clang++ || command -v g++ || echo c++)}" python3 ui/scripts/updater_wire_parity_test.py > "$log_dir/wire-parity.log" 2>&1 &
+            p_parity=$!
+            (
+              cd updater
+              # Run 5 cross-compiles in two bounded waves (3 then 2) alongside wire parity
+              # to keep 4-vCPU contention low without dropping any build target.
+              GOOS=windows GOARCH=amd64 go build -trimpath -ldflags "-H=windowsgui -s -w" -o "$out_dir/zan-launcher.exe" ./cmd/zan-launcher > "$log_dir/build-launcher.log" 2>&1 & p1=$!
+              GOOS=windows GOARCH=amd64 go build -trimpath -ldflags "-s -w" -o "$out_dir/zan-updater.exe" ./cmd/zan-updater > "$log_dir/build-updater-win.log" 2>&1 & p2=$!
+              GOOS=windows GOARCH=amd64 go build -trimpath -ldflags "-H=windowsgui -s -w" -o "$out_dir/zan-setup.exe" ./cmd/zan-setup > "$log_dir/build-setup.log" 2>&1 & p3=$!
+              rc=0
+              for pair in "zan-launcher.exe:$p1:build-launcher.log" "zan-updater.exe:$p2:build-updater-win.log" "zan-setup.exe:$p3:build-setup.log"; do
+                IFS=: read -r label pid lf <<< "$pair"
+                if ! wait "$pid"; then
+                  echo "::error::go build $label failed"
+                  cat "$log_dir/$lf"
+                  rc=1
+                fi
+              done
+              GOOS=windows GOARCH=amd64 go build -trimpath -ldflags "-s -w" -o "$out_dir/zan-setup-pack.exe" ./cmd/zan-setup-pack > "$log_dir/build-setup-pack.log" 2>&1 & p4=$!
+              GOOS=darwin GOARCH=arm64 go build -trimpath -ldflags "-s -w" -o "$out_dir/zan-updater-darwin-arm64" ./cmd/zan-updater > "$log_dir/build-updater-mac.log" 2>&1 & p5=$!
+              for pair in "zan-setup-pack.exe:$p4:build-setup-pack.log" "zan-updater-darwin-arm64:$p5:build-updater-mac.log"; do
+                IFS=: read -r label pid lf <<< "$pair"
+                if ! wait "$pid"; then
+                  echo "::error::go build $label failed"
+                  cat "$log_dir/$lf"
+                  rc=1
+                fi
+              done
+              exit "$rc"
+            ) &
+            p_xbuild=$!
+            rc=0
+            if ! wait "$p_parity"; then
+              echo "::error::Go <-> C++ updater wire parity test failed"
+              rc=1
+            fi
+            cat "$log_dir/wire-parity.log"
+            wait "$p_xbuild" || rc=1
+            echo "[timing] go-parity-and-xbuild: $((SECONDS - t1))s (go-track total: $((SECONDS - t0))s)"
             exit "$rc"
-          ) & p_go=$!
+          ) > "$log_dir/go-track.log" 2>&1 &
+          p_go=$!
+
+          # Track 2 (Node, nice -n 5): parallel syntax checks then all 18 test suites (slowest first).
           (
-            node --check engine/scripts/sync-engine.mjs
-            node --check engine/scripts/build-engine-delta.mjs
-            node --check engine/scripts/patch-manifest.mjs
-            node --check engine/scripts/verify-m159-patches.mjs
-            node --check engine/scripts/e2e-cdp-client.mjs
-            node --test engine/scripts/e2e-cdp-client.test.mjs
-            node --check engine/scripts/e2e-ax-helper.mjs
-            node --check engine/scripts/probe-window-group.mjs
-            node --check engine/scripts/e2e-real-engine.mjs
-            node --check engine/scripts/engine-build-id.mjs
-            node --check engine/scripts/engine-drift.mjs
-            node --check engine/scripts/gcp-win-incremental.mjs
-            node --check scripts/release/native-host-check.mjs
-            node --check scripts/release/provision-profile-mac.mjs
-            node --check scripts/release/notary-mac.mjs
-            node --check scripts/release/package-mac.mjs
-            node --check scripts/release/package-win.mjs
-            node --check scripts/release/package-win-sfx.mjs
-            node --check scripts/release/sign-win.mjs
-            node --check scripts/release/win-signing-gate.mjs
-            node --check scripts/release/win-go-build.mjs
-            node --check scripts/release/publish-r2-release.mjs
-            node --test engine/scripts/sync-engine.test.mjs engine/scripts/patch-manifest.test.mjs engine/scripts/patch-contracts.test.mjs engine/scripts/engine-gn.test.mjs engine/scripts/engine-build-id.test.mjs engine/scripts/gcp-win-incremental.test.mjs engine/scripts/probe-window-group.test.mjs scripts/release/provision-profile-mac.test.mjs scripts/release/notary-mac.test.mjs scripts/release/zan-installer.test.mjs scripts/release/packaging.test.mjs scripts/release/sign-win.test.mjs scripts/release/win-go-build.test.mjs scripts/release/r2-state.test.mjs scripts/release/r2-s3.test.mjs scripts/release/publish-r2-release.test.mjs scripts/release/size-gate.test.mjs
-          ) > "$log_dir/node-scripts.log" 2>&1 & p_node=$!
+            t0=$SECONDS
+            nice -n 5 node --check scripts/release/sign-win.mjs &
+            p_sign_check=$!
+            printf '%s\n' \
+              engine/scripts/sync-engine.mjs \
+              engine/scripts/build-engine-delta.mjs \
+              engine/scripts/patch-manifest.mjs \
+              engine/scripts/verify-m159-patches.mjs \
+              engine/scripts/e2e-cdp-client.mjs \
+              engine/scripts/e2e-ax-helper.mjs \
+              engine/scripts/probe-window-group.mjs \
+              engine/scripts/e2e-real-engine.mjs \
+              engine/scripts/engine-build-id.mjs \
+              engine/scripts/engine-drift.mjs \
+              engine/scripts/gcp-win-incremental.mjs \
+              scripts/release/native-host-check.mjs \
+              scripts/release/provision-profile-mac.mjs \
+              scripts/release/notary-mac.mjs \
+              scripts/release/package-mac.mjs \
+              scripts/release/package-win.mjs \
+              scripts/release/package-win-sfx.mjs \
+              scripts/release/win-signing-gate.mjs \
+              scripts/release/win-go-build.mjs \
+              scripts/release/publish-r2-release.mjs | xargs -P 4 -n 1 nice -n 5 node --check
+            wait "$p_sign_check"
+            nice -n 5 node --test \
+              engine/scripts/sync-engine.test.mjs \
+              engine/scripts/gcp-win-incremental.test.mjs \
+              engine/scripts/e2e-cdp-client.test.mjs \
+              engine/scripts/patch-manifest.test.mjs \
+              engine/scripts/patch-contracts.test.mjs \
+              engine/scripts/engine-gn.test.mjs \
+              engine/scripts/engine-build-id.test.mjs \
+              engine/scripts/probe-window-group.test.mjs \
+              scripts/release/provision-profile-mac.test.mjs \
+              scripts/release/notary-mac.test.mjs \
+              scripts/release/zan-installer.test.mjs \
+              scripts/release/packaging.test.mjs \
+              scripts/release/sign-win.test.mjs \
+              scripts/release/win-go-build.test.mjs \
+              scripts/release/r2-state.test.mjs \
+              scripts/release/r2-s3.test.mjs \
+              scripts/release/publish-r2-release.test.mjs \
+              scripts/release/size-gate.test.mjs
+            echo "[timing] node-track: $((SECONDS - t0))s"
+          ) > "$log_dir/node-scripts.log" 2>&1 &
+          p_node=$!
+
+          # Track 3 (Shell, nice -n 5): all 4 shell test suites.
           (
-            bash .github/scripts/test-verify-reuse-run-sha.sh
-            sh .github/scripts/test-ensure-win-unzip.sh
-            sh .github/scripts/test-ci-prune-caches.sh
-            bash .github/scripts/test-classify-ci-changes.sh
-          ) > "$log_dir/shell-scripts.log" 2>&1 & p_shell=$!
+            t0=$SECONDS
+            nice -n 5 bash .github/scripts/test-verify-reuse-run-sha.sh
+            nice -n 5 sh .github/scripts/test-ensure-win-unzip.sh
+            nice -n 5 sh .github/scripts/test-ci-prune-caches.sh
+            nice -n 5 bash .github/scripts/test-classify-ci-changes.sh
+            echo "[timing] shell-track: $((SECONDS - t0))s"
+          ) > "$log_dir/shell-scripts.log" 2>&1 &
+          p_shell=$!
+
           rc=0
-          wait "$p_go" || rc=1
+          if ! wait "$p_go"; then
+            echo "::error::Go track failed"
+            rc=1
+          fi
           if ! wait "$p_node"; then
             echo "::error::Node script checks/tests failed"
             rc=1
@@ -196,7 +274,7 @@ jobs:
             echo "::error::Shell script tests failed"
             rc=1
           fi
-          cat "$log_dir/node-scripts.log" "$log_dir/shell-scripts.log"
+          cat "$log_dir/go-track.log" "$log_dir/node-scripts.log" "$log_dir/shell-scripts.log"
           exit "$rc"
 
       - name: Installer UI Static Glass Gate (0 Glass::liquid)

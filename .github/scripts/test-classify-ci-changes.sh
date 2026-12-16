@@ -8,7 +8,15 @@ SCRIPT="${HERE}/classify-ci-changes.sh"
 CI_YML="${ROOT}/.github/workflows/ci.yml"
 JUDGE="${HERE}/integration-required.py"
 
-WORK="$(mktemp -d "${TMPDIR:-/tmp}/test-classify-ci-changes.XXXXXX")"
+WORK_ROOT="${TMPDIR:-/tmp}"
+if [[ "$(uname -s)" == "Linux" ]] && [[ -z "${TMPDIR:-}" || "${TMPDIR}" == "/tmp" || "${TMPDIR}" == "/tmp/" ]] \
+  && [[ -d /dev/shm && -w /dev/shm ]]; then
+  SHM_AVAIL_KB="$(df -Pk /dev/shm 2>/dev/null | awk 'NR==2 { print $4 }')"
+  if [[ "${SHM_AVAIL_KB:-0}" =~ ^[0-9]+$ ]] && [[ "${SHM_AVAIL_KB}" -ge 524288 ]]; then
+    WORK_ROOT="/dev/shm"
+  fi
+fi
+WORK="$(mktemp -d "${WORK_ROOT}/test-classify-ci-changes.XXXXXX")"
 trap 'rm -rf "${WORK}"' EXIT
 
 REPO="${WORK}/repo"
