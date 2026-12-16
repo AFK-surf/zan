@@ -248,13 +248,19 @@ jobs:
             .pion/out/libpionrt.a
           key: zan-pion-macos-arm64-${{ steps.deps.outputs.pion_rev }}
 
-      - name: Bootstrap Pion toolchain (Stage 0 -> Stage 2)
+      - name: Install pinned macOS Pion toolchain
         if: steps.pion-cache.outputs.cache-hit != 'true'
         timeout-minutes: 10
+        env:
+          PION_REV: ${{ steps.deps.outputs.pion_rev }}
         run: |
           set -euo pipefail
+          if bash .github/scripts/fetch-prebuilt-pion.sh darwin-arm64; then
+            exit 0
+          fi
+          echo "::warning::macOS Pion package unavailable or invalid, bootstrapping from source"
           git clone --filter=blob:none https://github.com/AFK-surf/pion.git .pion
-          git -C .pion checkout "${{ steps.deps.outputs.pion_rev }}"
+          git -C .pion checkout "$PION_REV"
           OUT_DIR="$PWD/.pion/out"
           TMP_DIR="$(mktemp -d)"
           trap 'rm -rf "$TMP_DIR"' EXIT
@@ -413,67 +419,11 @@ jobs:
           echo "pion_rev=${PION_REV}" >> "$GITHUB_OUTPUT"
           echo "invar_rev=${INVAR_REV}" >> "$GITHUB_OUTPUT"
 
-      - name: Restore bootstrapped Windows pionc toolchain
-        id: pion-cache
-        uses: actions/cache/restore@v4
+      - name: Setup Windows pionc toolchain
+        uses: ./.github/actions/setup-win-pion
         with:
-          path: |
-            .pion/out/pionc_win_s3.exe
-            .pion/out/qbe.exe
-          key: zan-pion-windows-x64-${{ steps.deps.outputs.pion_rev }}
-
-      - name: Checkout pinned AFK-surf/pion (bootstrap only)
-        if: steps.pion-cache.outputs.cache-hit != 'true'
-        uses: actions/checkout@v4
-        with:
-          repository: AFK-surf/pion
-          ref: ${{ steps.deps.outputs.pion_rev }}
-          path: .pion
-          persist-credentials: false
-
-      - name: Checkout pinned AFK-surf/pion runtime headers (cached toolchain)
-        if: steps.pion-cache.outputs.cache-hit == 'true'
-        uses: actions/checkout@v4
-        with:
-          repository: AFK-surf/pion
-          ref: ${{ steps.deps.outputs.pion_rev }}
-          path: .pion-rt
-          sparse-checkout: runtime
-          filter: blob:none
-          persist-credentials: false
-
-      - name: Setup MSYS2 for pion bootstrap
-        if: steps.pion-cache.outputs.cache-hit != 'true'
-        uses: msys2/setup-msys2@v2
-        with:
-          msystem: UCRT64
-          cache: false
-          install: >-
-            mingw-w64-ucrt-x86_64-gcc
-            mingw-w64-ucrt-x86_64-python
-            gzip
-            diffutils
-
-      - name: Bootstrap pinned pionc_win_s3.exe (Windows amd64_win)
-        if: steps.pion-cache.outputs.cache-hit != 'true'
-        shell: msys2 {0}
-        run: |
-          set -eu
-          OUT_DIR="$PWD/.pion/out"
-          TMP_DIR="$(mktemp -d)"
-          trap 'rm -rf "$TMP_DIR"' EXIT
-          mkdir -p "$OUT_DIR"
-          CC=gcc sh .pion/scripts/build-qbe.sh "$OUT_DIR/qbe.exe"
-          CC=gcc sh .pion/scripts/build-runtime.sh --out-dir "$OUT_DIR" --cli
-          gzip -dc .pion/bootstrap/pionc-seed.ssa.gz > "$TMP_DIR/seed.ssa"
-          "$OUT_DIR/qbe.exe" -t amd64_win -o "$TMP_DIR/pionc0.s" "$TMP_DIR/seed.ssa"
-          gcc -Wa,-mbig-obj -c "$TMP_DIR/pionc0.s" -o "$TMP_DIR/pionc0.o"
-          gcc "$TMP_DIR/pionc0.o" "$OUT_DIR/libpionrt_cli.a" -lm -lws2_32 -Wl,--stack,16777216 -o "$TMP_DIR/pionc0.exe"
-          (cd .pion && PION_QBE="$OUT_DIR/qbe.exe" PION_TARGET=amd64_win PION_CACHE_DIR="$TMP_DIR/cas" \
-            "$TMP_DIR/pionc0.exe" build --emit-ssa "$TMP_DIR/s3.ssa" --emit-obj "$TMP_DIR/s3.o" compiler/src/core compiler/src/cli)
-          test -s "$TMP_DIR/s3.o"
-          gcc "$TMP_DIR/s3.o" "$OUT_DIR/libpionrt_cli.a" -lm -lws2_32 -Wl,--stack,16777216 -o "$OUT_DIR/pionc_win_s3.exe"
-          "$OUT_DIR/pionc_win_s3.exe" --version
+          pion_rev: ${{ steps.deps.outputs.pion_rev }}
+          save_cache: 'false'
 
       - name: Fetch pinned Invar & build zan_invar_shell.dll
         shell: bash

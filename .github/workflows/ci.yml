@@ -389,7 +389,7 @@ jobs:
         with:
           node-version: 24
 
-      - name: Setup bootstrapped Windows pionc toolchain
+      - name: Setup Windows pionc toolchain
         uses: ./.github/actions/setup-win-pion
         with:
           pion_rev: ${{ steps.deps.outputs.pion_rev }}
@@ -919,12 +919,18 @@ jobs:
             .pion/out/libpionrt.a
           key: zan-pion-macos-arm64-${{ steps.deps.outputs.pion_rev }}
 
-      - name: Bootstrap Pion toolchain (Stage 0 -> Stage 2)
+      - name: Install pinned macOS Pion toolchain
         if: steps.pion-cache.outputs.cache-hit != 'true'
+        env:
+          PION_REV: ${{ steps.deps.outputs.pion_rev }}
         run: |
           set -euo pipefail
+          if bash .github/scripts/fetch-prebuilt-pion.sh darwin-arm64; then
+            exit 0
+          fi
+          echo "::warning::macOS Pion package unavailable or invalid, bootstrapping from source"
           git clone --filter=blob:none https://github.com/AFK-surf/pion.git .pion
-          git -C .pion checkout "${{ steps.deps.outputs.pion_rev }}"
+          git -C .pion checkout "$PION_REV"
           OUT_DIR="$PWD/.pion/out"
           TMP_DIR="$(mktemp -d)"
           trap 'rm -rf "$TMP_DIR"' EXIT
@@ -1169,7 +1175,7 @@ jobs:
           echo "pion_rev=${PION_REV}" >> "$GITHUB_OUTPUT"
           echo "invar_rev=${INVAR_REV}" >> "$GITHUB_OUTPUT"
 
-      - name: Setup bootstrapped Windows pionc toolchain
+      - name: Setup Windows pionc toolchain
         uses: ./.github/actions/setup-win-pion
         with:
           pion_rev: ${{ steps.deps.outputs.pion_rev }}
