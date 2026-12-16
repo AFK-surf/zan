@@ -183,10 +183,10 @@ index 711ea22906dce445e37fac93e44def11c1af3026..c4888c58d60b9e804e6a4fe5c0b18b33
      "//chrome/browser/ui/webui/omnibox_popup",
      "//chrome/browser/ui/webui/searchbox",
 diff --git a/chrome/browser/ui/views/omnibox/omnibox_popup_presenter_base.cc b/chrome/browser/ui/views/omnibox/omnibox_popup_presenter_base.cc
-index 1861314950d450af5cc81aecd0d11398390fe577..5cbff8467b1545c1f49547ac14223800d2242771 100644
+index 1861314950d450af5cc81aecd0d11398390fe577..ef9d11651b581f1d88168442f93e33554264768c 100644
 --- a/chrome/browser/ui/views/omnibox/omnibox_popup_presenter_base.cc
 +++ b/chrome/browser/ui/views/omnibox/omnibox_popup_presenter_base.cc
-@@ -29,20 +29,21 @@
+@@ -29,20 +29,22 @@
  #include "chrome/browser/ui/views/omnibox/omnibox_popup_presenter_delegate.h"
  #include "chrome/browser/ui/views/omnibox/omnibox_popup_webui_base_content.h"
  #include "chrome/browser/ui/views/omnibox/omnibox_popup_webui_content.h"
@@ -198,6 +198,7 @@ index 1861314950d450af5cc81aecd0d11398390fe577..5cbff8467b1545c1f49547ac14223800
  #include "chrome/browser/ui/webui/top_chrome/top_chrome_webui_user_profile.h"
  #include "chrome/browser/ui/webui/top_chrome/webui_contents_wrapper.h"
 +#include "chrome/browser/ui/zan/zan_hooks.h"
++#include "chrome/browser/ui/zan/zan_switches.h"
  #include "components/omnibox/common/omnibox_features.h"
  #include "components/omnibox/common/omnibox_metrics_utils.h"
  #include "components/viz/common/frame_timing_details.h"
@@ -208,7 +209,117 @@ index 1861314950d450af5cc81aecd0d11398390fe577..5cbff8467b1545c1f49547ac14223800
  #include "ui/views/metadata/view_factory.h"
  #include "ui/views/view_class_properties.h"
  #include "ui/views/view_utils.h"
-@@ -584,20 +585,25 @@ OmniboxPopupPresenterBase::GetWebUIContentCreationStrategy(
+@@ -113,21 +115,31 @@ OmniboxPopupPresenterBase::OmniboxPopupPresenterBase(
+ OmniboxPopupPresenterBase::~OmniboxPopupPresenterBase() {
+   pool_client_.reset();
+   ReleaseWidget();
+   // `ReleaseWidget()` only queues the widget for deferred destruction, so drain
+   // the queue here: this destroys both the widget just closed above and any
+   // left over from earlier `Hide()`s. Teardown is therefore still synchronous
+   // for the destructor, and nothing may outlive `this`.
+   widgets_pending_deletion_.clear();
+ }
+ 
++bool OmniboxPopupPresenterBase::ShouldSuppressZanPopup() const {
++  return (GetSharedPopupKind() == OmniboxPopupState::kAim &&
++          zan::IsShellEnabled()) ||
++         (location_bar_ &&
++          zan::IsTopToolbarHiddenForBrowser(location_bar_->GetBrowser()));
++}
++
+ void OmniboxPopupPresenterBase::Show() {
++  if (ShouldSuppressZanPopup()) {
++    return;
++  }
+   GetOrCreateWebUIContent(CreationReason::kShow);
+   if (IsShown()) {
+     // If a re-entrant `Show()` occurs while the widget is still visible but
+     // WebContents was set to hidden by a preceding `Hide()`, ensure it is woken
+     // up.
+     if (auto* content = GetWebUIContent()) {
+       if (auto* web_contents = content->GetWebContents();
+           web_contents &&
+           web_contents->GetVisibility() == content::Visibility::HIDDEN) {
+         web_contents->WasShown();
+@@ -231,20 +243,29 @@ void OmniboxPopupPresenterBase::OnVisualStateReady(
+ 
+   has_logged_first_content_ready_ = true;
+   is_deferred_ = false;
+   visual_state_weak_factory_.InvalidateWeakPtrs();
+   // Fall back to showing the widget even if success == false
+   // so the UI state matches the requested visibility.
+   ShowWidget(show_request_time);
+ }
+ 
+ void OmniboxPopupPresenterBase::ShowWidget(base::TimeTicks show_request_time) {
++  if (ShouldSuppressZanPopup()) {
++    auto weak_this = weak_factory_.GetWeakPtr();
++    Hide();
++    if (weak_this && controller() &&
++        controller()->popup_state_manager()->popup_state() == GetSharedPopupKind()) {
++      controller()->popup_state_manager()->SetPopupState(OmniboxPopupState::kNone);
++    }
++    return;
++  }
+   is_open_ = true;
+   OnWidgetPresentedChanged(false);
+   if (ShouldPreserveRequestedFocus() &&
+       (widget_->IsActive() || focus_requested_)) {
+     widget_->Show();
+   } else {
+     widget_->ShowInactive();
+   }
+   // If the derived class requests hiding for the initial layout pass, make the
+   // widget transparent until we receive a valid content height.
+@@ -473,20 +494,23 @@ void OmniboxPopupPresenterBase::SetWebUIContent(
+   // down browser window creation. `Show()` creates it on demand.
+   if (base::FeatureList::IsEnabled(
+           omnibox::kOmniboxWebUIPopupCreateWidgetOnShow)) {
+     return;
+   }
+   EnsureWidgetCreated();
+ }
+ 
+ OmniboxPopupWebUIBaseContent*
+ OmniboxPopupPresenterBase::GetOrCreateWebUIContent(CreationReason reason) {
++  if (ShouldSuppressZanPopup()) {
++    return nullptr;
++  }
+   if (auto* content = GetWebUIContent()) {
+     return content;
+   }
+   if (pool_client_) {
+     if (IsPrewarm(reason)) {
+       if (pool_client_->SkipPrewarmIfSharedContentExists()) {
+         return nullptr;
+       }
+     } else if (auto* content = pool_client_->TakeAndAdoptIdleWebUIContents(
+                    OmniboxPopupWebUIPoolClient::ContentSource::
+@@ -540,20 +564,23 @@ bool OmniboxPopupPresenterBase::CanReleaseWebUIContents() {
+   return content && !IsShown() && !is_open_ && !IsClosePrevented() &&
+          content->CanReleaseContentsWrapper();
+ }
+ 
+ OmniboxPopupState OmniboxPopupPresenterBase::GetSharedPopupKind() const {
+   return OmniboxPopupState::kNone;
+ }
+ 
+ OmniboxPopupWebUIBaseContent* OmniboxPopupPresenterBase::AdoptWebUIContents(
+     std::unique_ptr<WebUIContentsWrapperT<OmniboxPopupUI>> contents) {
++  if (ShouldSuppressZanPopup()) {
++    return nullptr;
++  }
+   CHECK(contents);
+   CHECK(!GetWebUIContent());
+   CHECK(location_bar_);
+   // Popups are shared within a profile.
+   CHECK_EQ(webui::GetUserProfile(contents->web_contents()),
+            location_bar_->GetProfile());
+   TRACE_EVENT("omnibox", "OmniboxPopupPresenterBase::AdoptWebUIContents",
+               "prefix", GetPopupMetricPrefix());
+   std::unique_ptr<OmniboxPopupWebUIBaseContent> content =
+       CreateWebUIContent(std::move(contents));
+@@ -584,34 +611,38 @@ OmniboxPopupPresenterBase::GetWebUIContentCreationStrategy(
    return WebUIContentCreationStrategy::kEager;
  }
  
@@ -219,8 +330,7 @@ index 1861314950d450af5cc81aecd0d11398390fe577..5cbff8467b1545c1f49547ac14223800
  
  void OmniboxPopupPresenterBase::ApplyWebUIContentCreationStrategy(
      const base::Feature& defer_creation_feature) {
-+  if (location_bar_ &&
-+      zan::IsTopToolbarHiddenForBrowser(location_bar_->GetBrowser())) {
++  if (ShouldSuppressZanPopup()) {
 +    ApplyWebUIContentCreationStrategy(WebUIContentCreationStrategy::kOnDemand);
 +    return;
 +  }
@@ -234,3 +344,392 @@ index 1861314950d450af5cc81aecd0d11398390fe577..5cbff8467b1545c1f49547ac14223800
  
  void OmniboxPopupPresenterBase::ApplyWebUIContentCreationStrategy(
      WebUIContentCreationStrategy strategy) {
+   content_creation_strategy_ = strategy;
+   // Joins the profile's pool before prewarming, so that prewarming can see the
+   // other windows' popups. `location_bar_` is null in unit tests.
+-  if (location_bar_) {
++  if (location_bar_ && !ShouldSuppressZanPopup()) {
+     pool_client_ = OmniboxPopupWebUIPoolClient::CreateIfSharingEnabled(
+         *this, location_bar_->GetProfile());
+   }
+   switch (strategy) {
+     case WebUIContentCreationStrategy::kEager:
+       GetOrCreateWebUIContent(CreationReason::kEager);
+       return;
+     case WebUIContentCreationStrategy::kAfterWindowPresentation:
+     case WebUIContentCreationStrategy::kOnOmniboxFocus:
+       CreateWebUIContentAfterWindowPresentation();
+@@ -664,20 +695,23 @@ void OmniboxPopupPresenterBase::OnBrowserWindowPresented() {
+   // Post rather than create inline, so that the WebContents is not created
+   // inside the presentation feedback callback.
+   base::SingleThreadTaskRunner::GetCurrentDefault()->PostTask(
+       FROM_HERE,
+       base::BindOnce(base::IgnoreResult(
+                          &OmniboxPopupPresenterBase::GetOrCreateWebUIContent),
+                      weak_factory_.GetWeakPtr(), reason));
+ }
+ 
+ void OmniboxPopupPresenterBase::OnOmniboxFocused() {
++  if (ShouldSuppressZanPopup()) {
++    return;
++  }
+   omnibox_focused_ = true;
+   // A presenter whose popup can't create its page in `Show()` takes or creates
+   // one here if it has none: it skipped prewarming, or another window took its
+   // popup or the pool dropped it. Such presenters create their content eagerly
+   // and don't wait for the window's first frame.
+   if (NeedsWebUIContentBeforeShow() && pool_client_) {
+     if (!GetWebUIContent()) {
+       pool_client_->RequestWebUIContents(base::BindOnce(
+           base::IgnoreResult(
+               &OmniboxPopupPresenterBase::GetOrCreateWebUIContent),
+diff --git a/chrome/browser/ui/omnibox/BUILD.gn b/chrome/browser/ui/omnibox/BUILD.gn
+index bbabe138b2e7244aa506e3089585c7fc9c1cc187..9eb08fb9289129193cf533b124fd52aea64ed77e 100644
+--- a/chrome/browser/ui/omnibox/BUILD.gn
++++ b/chrome/browser/ui/omnibox/BUILD.gn
+@@ -111,6 +111,7 @@ source_set("impl") {
+     "//chrome/browser/search_engines",
+     "//chrome/browser/ui:ui_features",
+     "//chrome/browser/ui/hats",
++    "//chrome/browser/ui/zan:zan_switches",
+     "//chrome/common",
+     "//chrome/common:chrome_features",
+     "//components/bookmarks/browser",
+diff --git a/chrome/browser/ui/omnibox/omnibox_next_features.cc b/chrome/browser/ui/omnibox/omnibox_next_features.cc
+index 282f1cd9ec547b36797aa2aab123e45b5ffea199..ce66b1c5fa9d720c188ce6ca4adfe22b17c44319 100644
+--- a/chrome/browser/ui/omnibox/omnibox_next_features.cc
++++ b/chrome/browser/ui/omnibox/omnibox_next_features.cc
+@@ -18,6 +18,7 @@
+ #include "chrome/browser/search_engines/ai_mode_button_service_factory.h"
+ #include "chrome/browser/search_engines/template_url_service_factory.h"
+ #include "chrome/browser/ui/omnibox/omnibox_everywhere/omnibox_everywhere_prefs.h"
++#include "chrome/browser/ui/zan/zan_switches.h"
+ #include "chrome/grit/generated_resources.h"
+ #include "components/contextual_search/contextual_search_metrics_recorder.h"
+ #include "components/contextual_search/contextual_search_service.h"
+@@ -411,7 +412,8 @@ bool ShouldHostUnboundedOmniboxInLocationBar() {
+ }
+ 
+ bool IsAimPopupFeatureEnabled() {
+-  return base::FeatureList::IsEnabled(internal::kWebUIOmniboxAimPopup);
++  return !zan::IsShellEnabled() &&
++         base::FeatureList::IsEnabled(internal::kWebUIOmniboxAimPopup);
+ }
+ 
+ bool IsWebUIOmniboxDynamicAnimationEnabled() {
+diff --git a/chrome/browser/ui/views/location_bar/BUILD.gn b/chrome/browser/ui/views/location_bar/BUILD.gn
+index 3868c81ddb6935097ff47f663cfb9534fc4c3e48..ca329a7d3b632cf568b8837bc987e361f70f026c 100644
+--- a/chrome/browser/ui/views/location_bar/BUILD.gn
++++ b/chrome/browser/ui/views/location_bar/BUILD.gn
+@@ -80,6 +80,7 @@ source_set("impl") {
+     "//chrome/browser/ui/dialogs",
+     "//chrome/browser/ui/select_file_policy",
+     "//chrome/browser/ui/views/frame:browser_view_header",
++    "//chrome/browser/ui/zan:zan_hooks",
+   ]
+ 
+   if (toolkit_views) {
+diff --git a/chrome/browser/ui/views/location_bar/location_bar_view.cc b/chrome/browser/ui/views/location_bar/location_bar_view.cc
+index 0bf5b0e521edb4bf56e6eacac405eca784589206..e1679942fde83ef3575669b3a6cc44c4f98ececf 100644
+--- a/chrome/browser/ui/views/location_bar/location_bar_view.cc
++++ b/chrome/browser/ui/views/location_bar/location_bar_view.cc
+@@ -3,6 +3,8 @@
+ // found in the LICENSE file.
+ 
+ #include "chrome/browser/ui/views/location_bar/location_bar_view.h"
++#include "chrome/browser/ui/zan/zan_hooks.h"
++#include "chrome/browser/ui/zan/zan_switches.h"
+ 
+ #include <algorithm>
+ #include <memory>
+@@ -637,6 +639,9 @@ void LocationBarView::SelectAll() {
+ 
+ void LocationBarView::FocusLocation(bool is_user_initiated,
+                                     bool clear_focus_if_failed) {
++  if (zan::IsTopToolbarHiddenForBrowser(browser_)) {
++    return;
++  }
+   if (is_full_webui_omnibox_) {
+     if (IsFullWebUiOmniboxReady()) {
+       // In Full WebUI mode, `LocationBarView` is the focusable Views proxy for
+@@ -1203,7 +1208,7 @@ bool LocationBarView::IsVisible() const {
+ }
+ 
+ bool LocationBarView::IsDrawn() const {
+-  return View::IsDrawn();
++  return !zan::IsTopToolbarHiddenForBrowser(browser_) && View::IsDrawn();
+ }
+ 
+ bool LocationBarView::IsFullscreen() const {
+@@ -1706,6 +1711,9 @@ void LocationBarView::OnPageInfoBubbleClosed(
+ }
+ 
+ void LocationBarView::FocusSearch() {
++  if (zan::IsTopToolbarHiddenForBrowser(browser_)) {
++    return;
++  }
+   // This is called by keyboard accelerator, so it's user-initiated.
+   FocusLocation(/*is_user_initiated=*/true, /*clear_focus_if_failed=*/false);
+   if (IsFullWebUiOmniboxReady()) {
+@@ -1972,6 +1980,9 @@ void LocationBarView::OnMouseExited(const ui::MouseEvent& event) {
+ 
+ void LocationBarView::ShowContextMenu(const gfx::Point& p,
+                                       ui::mojom::MenuSourceType source_type) {
++  if (zan::IsTopToolbarHiddenForBrowser(browser_)) {
++    return;
++  }
+   omnibox_view_->ShowContextMenu(p, source_type);
+ }
+ 
+@@ -2007,6 +2018,9 @@ bool LocationBarView::CanStartDragForView(View* sender,
+ }
+ 
+ bool LocationBarView::CreateOmniboxPopupAimPresenterIfEligible() {
++  if (zan::IsShellEnabled()) {
++    return false;
++  }
+   if (!omnibox_popup_aim_presenter_ &&
+       omnibox::ShouldCreateAimPopupPresenter(profile_)) {
+     omnibox_popup_aim_presenter_ = std::make_unique<OmniboxPopupAimPresenter>(
+@@ -2116,52 +2130,61 @@ void LocationBarView::OnPopupStateChanged(OmniboxPopupState old_state,
+ 
+   // Hide the old popup.
+   switch (old_state) {
+     case OmniboxPopupState::kClassic:
+       // Normally, the classic/full popup hides itself in
+       // `UpdatePopupAppearance()` before updating the popup state. However,
+       // explicitly hide the classic/full popup for scenario of transitioning
+       // from the classic/full to the aim popup.
+       if (omnibox_popup_view_->IsOpen()) {
+         omnibox_popup_view_->UpdatePopupAppearance();
+       }
+       break;
+     case OmniboxPopupState::kFull:
+       if (omnibox_popup_view_->popup_host()) {
+         omnibox_popup_view_->popup_host()->Hide();
+       }
+       break;
+     case OmniboxPopupState::kAim:
+       if (omnibox_popup_aim_presenter_) {
+         omnibox_popup_aim_presenter_->Hide();
+       }
+       break;
+     case OmniboxPopupState::kNone:
+       break;
+   }
+ 
++  // Close the previous widget first. Finish this notification before
++  // notifying observers of the rejected transition back to kNone.
++  if ((new_state == OmniboxPopupState::kAim && zan::IsShellEnabled()) ||
++      (new_state != OmniboxPopupState::kNone &&
++       zan::IsTopToolbarHiddenForBrowser(browser_))) {
++    GetOmniboxController()->popup_state_manager()->RejectPopupState(new_state);
++    return;
++  }
++
+   // Show the new popup.
+   switch (new_state) {
+     case OmniboxPopupState::kClassic:
+       // The classic/full popup shows itself in `UpdatePopupAppearance()` before
+       // updating the popup state.
+       break;
+     case OmniboxPopupState::kFull:
+       if (omnibox_popup_view_->popup_host()) {
+         omnibox_popup_view_->popup_host()->Show();
+       }
+       break;
+     case OmniboxPopupState::kAim:
+       if (omnibox_popup_aim_presenter_) {
+         omnibox_popup_aim_presenter_->Show();
+       }
+       break;
+     case OmniboxPopupState::kNone:
+       if (is_full_webui_omnibox_) {
+         // When the popup is closed, remove focus from the location bar if it
+         // currently holds focus or stored focus.
+         if (auto* focus_manager = GetFocusManager()) {
+           views::View* stored_view = focus_manager->GetStoredFocusView();
+           if (stored_view == omnibox_view_.get() || stored_view == this) {
+             focus_manager->SetStoredFocusView(nullptr);
+           }
+           views::View* focused_view = focus_manager->GetFocusedView();
+@@ -2433,6 +2456,9 @@ bool LocationBarView::IsFocusWithin() const {
+ }
+ 
+ bool LocationBarView::OpenContextMenu() {
++  if (zan::IsTopToolbarHiddenForBrowser(browser_)) {
++    return false;
++  }
+   if (browser_ && ShouldShowAddContextButton()) {
+     auto* web_contents = GetWrappedWebContents();
+     if (!web_contents) {
+diff --git a/chrome/browser/ui/views/omnibox/omnibox_popup_presenter_base.h b/chrome/browser/ui/views/omnibox/omnibox_popup_presenter_base.h
+index b4f062ca7e65a61541c1581f08b8ae1d47016a95..c8b8bb542ec3ba84201534c6498cd3038dc7d7fb 100644
+--- a/chrome/browser/ui/views/omnibox/omnibox_popup_presenter_base.h
++++ b/chrome/browser/ui/views/omnibox/omnibox_popup_presenter_base.h
+@@ -150,8 +150,7 @@ class OmniboxPopupPresenterBase
+   // an idle popup from another browser window of the profile instead, and
+   // skips prewarming (`kEager`, `kAfterWindowPresentation`) when another
+   // window already has a popup of this kind; it then returns null.
+-  // Otherwise returns null only for unit-test presenters without WebUI
+-  // content.
++  // Also returns null for a suppressed Zan popup or a test without WebUI.
+   OmniboxPopupWebUIBaseContent* GetOrCreateWebUIContent(CreationReason reason);
+ 
+   // OmniboxPopupWebUIPoolHost:
+@@ -382,6 +381,7 @@ class OmniboxPopupPresenterBase
+                                              bool is_first_show);
+ 
+   LocationBar* location_bar() const { return location_bar_.get(); }
++  bool ShouldSuppressZanPopup() const;
+ 
+   OmniboxController* controller() const { return controller_.get(); }
+ 
+diff --git a/chrome/browser/ui/views/omnibox/omnibox_popup_aim_presenter.cc b/chrome/browser/ui/views/omnibox/omnibox_popup_aim_presenter.cc
+index 18b9744563ea9522aba8df9586b4d537232936e4..b8407f003a984d0d24faebc64c578cf065d14bc9 100644
+--- a/chrome/browser/ui/views/omnibox/omnibox_popup_aim_presenter.cc
++++ b/chrome/browser/ui/views/omnibox/omnibox_popup_aim_presenter.cc
+@@ -39,6 +39,9 @@ OmniboxPopupAimPresenter::OmniboxPopupAimPresenter(
+ OmniboxPopupAimPresenter::~OmniboxPopupAimPresenter() = default;
+ 
+ void OmniboxPopupAimPresenter::Show() {
++  if (ShouldSuppressZanPopup()) {
++    return;
++  }
+   const bool was_shown = IsShown();
+   OmniboxPopupPresenterBase::Show();
+   if (!was_shown && IsShown()) {
+@@ -70,6 +73,9 @@ OmniboxPopupState OmniboxPopupAimPresenter::GetSharedPopupKind() const {
+ std::unique_ptr<OmniboxPopupWebUIBaseContent>
+ OmniboxPopupAimPresenter::CreateWebUIContent(
+     std::unique_ptr<WebUIContentsWrapperT<OmniboxPopupUI>> contents) {
++  if (ShouldSuppressZanPopup()) {
++    return nullptr;
++  }
+   return std::make_unique<OmniboxAimPopupWebUIContent>(
+       /*content_delegate=*/this, /*sizer=*/this, /*config=*/config(),
+       location_bar(), controller(), std::move(contents));
+diff --git a/chrome/browser/ui/views/omnibox/omnibox_popup_view_webui.cc b/chrome/browser/ui/views/omnibox/omnibox_popup_view_webui.cc
+index e2406ab8041f4898535df2bd2528798efcb26fdd..c64a1e53e0bed0afdf4da4b20ebdf76a84b8ef40 100644
+--- a/chrome/browser/ui/views/omnibox/omnibox_popup_view_webui.cc
++++ b/chrome/browser/ui/views/omnibox/omnibox_popup_view_webui.cc
+@@ -3,6 +3,7 @@
+ // found in the LICENSE file.
+ 
+ #include "chrome/browser/ui/views/omnibox/omnibox_popup_view_webui.h"
++#include "chrome/browser/ui/zan/zan_hooks.h"
+ 
+ #include <memory>
+ 
+@@ -70,6 +71,8 @@ void OmniboxPopupViewWebUI::UpdatePopupAppearance() {
+   const bool has_results_or_chips =
+       has_results || (contextual_chips_feature_enabled && has_contextual_chips);
+   const bool should_be_visible =
++      !(location_bar_ && zan::IsTopToolbarHiddenForBrowser(
++                            location_bar_->GetBrowser())) &&
+       controller()->popup_state_manager()->popup_state() !=
+           OmniboxPopupState::kAim &&
+       has_results_or_chips && !omnibox_view_->IsImeShowingPopup();
+@@ -91,6 +94,9 @@ void OmniboxPopupViewWebUI::UpdatePopupAppearance() {
+     const bool was_visible = IsOpen();
+ 
+     popup_host_->Show();
++    if (!popup_host_->GetWebUIContent()) {
++      return;
++    }
+     if (!was_visible) {
+       // Set the request time to now when the popup is first shown. This ensures
+       // that latency is measured from the user interaction to show, even if the
+diff --git a/chrome/browser/ui/views/omnibox/omnibox_popup_view_views.cc b/chrome/browser/ui/views/omnibox/omnibox_popup_view_views.cc
+index 9068bee343264ff56fccbc38fed819813fa034b1..5cbc71342aca2b57917936eff91f55fbd367cee5 100644
+--- a/chrome/browser/ui/views/omnibox/omnibox_popup_view_views.cc
++++ b/chrome/browser/ui/views/omnibox/omnibox_popup_view_views.cc
+@@ -25,6 +25,7 @@
+ #include "chrome/browser/ui/omnibox/omnibox_popup_state_manager.h"
+ #include "chrome/browser/ui/views/frame/browser_view.h"
+ #include "chrome/browser/ui/views/location_bar/location_bar_view.h"
++#include "chrome/browser/ui/zan/zan_hooks.h"
+ #include "chrome/browser/ui/views/omnibox/omnibox_header_view.h"
+ #include "chrome/browser/ui/views/omnibox/omnibox_match_cell_view.h"
+ #include "chrome/browser/ui/views/omnibox/omnibox_result_view.h"
+@@ -333,6 +334,8 @@ void OmniboxPopupViewViews::InvalidateLine(size_t line) {
+ void OmniboxPopupViewViews::UpdatePopupAppearance() {
+   const auto* autocomplete_controller = controller()->autocomplete_controller();
+   const bool should_be_open =
++      (!location_bar_view_ ||
++       !zan::IsTopToolbarHiddenForBrowser(location_bar_view_->GetBrowser())) &&
+       controller()->popup_state_manager()->popup_state() !=
+           OmniboxPopupState::kAim &&
+       !autocomplete_controller->result().empty() &&
+diff --git a/chrome/browser/ui/omnibox/omnibox_popup_state_manager.h b/chrome/browser/ui/omnibox/omnibox_popup_state_manager.h
+index c032e054f8f152406598dee5e0c463578301f952..c0f85484f7475c280a9950db959bbe665c98f90b 100644
+--- a/chrome/browser/ui/omnibox/omnibox_popup_state_manager.h
++++ b/chrome/browser/ui/omnibox/omnibox_popup_state_manager.h
+@@ -36,6 +36,10 @@ class OmniboxPopupStateManager {
+   // Sets the current popup state. Will notify subscribers if the state changes.
+   void SetPopupState(OmniboxPopupState new_state);
+ 
++  // Only called from a change observer. Close after all observers have
++  // seen this transition, unless a newer state has already superseded it.
++  void RejectPopupState(OmniboxPopupState state);
++
+   // Adds a callback that will be called when the popup state changes.
+   // The callback will be unregistered when the subscription is destroyed.
+   [[nodiscard]] base::CallbackListSubscription AddPopupStateChangedCallback(
+@@ -43,6 +47,7 @@ class OmniboxPopupStateManager {
+ 
+  private:
+   OmniboxPopupState popup_state_ = OmniboxPopupState::kNone;
++  bool reset_after_notification_ = false;
+   base::RepeatingCallbackList<void(OmniboxPopupState, OmniboxPopupState)>
+       popup_state_changed_callbacks_;
+ };
+diff --git a/chrome/browser/ui/omnibox/omnibox_popup_state_manager.cc b/chrome/browser/ui/omnibox/omnibox_popup_state_manager.cc
+index da47fc5553cf4ce5ff22c98d3e2f3091bae1bec9..b408237a36f6839e2544f5d7954b0ff0322afc31 100644
+--- a/chrome/browser/ui/omnibox/omnibox_popup_state_manager.cc
++++ b/chrome/browser/ui/omnibox/omnibox_popup_state_manager.cc
+@@ -12,20 +12,30 @@ OmniboxPopupStateManager::OmniboxPopupStateManager() = default;
+ 
+ OmniboxPopupStateManager::~OmniboxPopupStateManager() = default;
+ 
+ void OmniboxPopupStateManager::SetPopupState(OmniboxPopupState new_state) {
+   if (popup_state_ == new_state) {
+     return;
+   }
+ 
+   OmniboxPopupState old_state = popup_state_;
+   popup_state_ = new_state;
++  reset_after_notification_ = false;
+ 
+   // Notify all subscribers of the state change.
+   popup_state_changed_callbacks_.Notify(old_state, new_state);
++  if (reset_after_notification_) {
++    SetPopupState(OmniboxPopupState::kNone);
++  }
++}
++
++void OmniboxPopupStateManager::RejectPopupState(OmniboxPopupState state) {
++  if (state != OmniboxPopupState::kNone && popup_state_ == state) {
++    reset_after_notification_ = true;
++  }
+ }
+ 
+ base::CallbackListSubscription
+ OmniboxPopupStateManager::AddPopupStateChangedCallback(
+     PopupStateChangedCallback callback) {
+   return popup_state_changed_callbacks_.Add(std::move(callback));
+ }
+diff --git a/chrome/browser/ui/views/omnibox/omnibox_popup_full_presenter.cc b/chrome/browser/ui/views/omnibox/omnibox_popup_full_presenter.cc
+index bc58fa0ec73b59db4a5210cf82c8370ba8776083..601c2c3a0d67603ebd38c087203e4fb5068b5265 100644
+--- a/chrome/browser/ui/views/omnibox/omnibox_popup_full_presenter.cc
++++ b/chrome/browser/ui/views/omnibox/omnibox_popup_full_presenter.cc
+@@ -101,6 +101,9 @@ OmniboxPopupFullPresenter::OmniboxPopupFullPresenter(
+ OmniboxPopupFullPresenter::~OmniboxPopupFullPresenter() = default;
+ 
+ void OmniboxPopupFullPresenter::Show() {
++  if (ShouldSuppressZanPopup()) {
++    return;
++  }
+   const bool was_shown = IsShown();
+   // A modal dialog closes the popup while it's shown. Reopening it once the
+   // dialog closes, whether to refocus the omnibox or to show an unfocused

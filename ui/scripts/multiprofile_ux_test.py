@@ -88,8 +88,9 @@ void Expect(bool cond, const char* msg) {
 }  // namespace
 
 // Minimal Chromium command IDs matching chrome/app/chrome_command_ids.h.
-constexpr int IDC_FOCUS_LOCATION = 39000;
-constexpr int IDC_FOCUS_SEARCH = 39001;
+constexpr int IDC_FOCUS_TOOLBAR = 39000;
+constexpr int IDC_FOCUS_LOCATION = 39001;
+constexpr int IDC_FOCUS_SEARCH = 39002;
 constexpr int IDC_NEW_WINDOW = 34000;
 constexpr int IDC_NEW_INCOGNITO_WINDOW = 34001;
 constexpr int IDC_NEW_TAB = 34014;
@@ -915,7 +916,11 @@ int main() {
     Expect(!TryHandleBrowserShortcut(&member, IDC_OPTIONS),
            "1i: ScopedBypassShortcutIntercept lets explicit openSettings reach Chromium");
   }
+  Expect(TryHandleBrowserShortcut(&member, IDC_FOCUS_TOOLBAR) &&
+             handled.back() == "focus_location",
+         "Hidden toolbar focus uses the host Command Bar");
   UnregisterMemberBrowser(&member);
+  SetTopToolbarHiddenForBrowser(&member, false);
   Expect(GetHostForMemberBrowser(&member) == nullptr &&
              !TryHandleBrowserShortcut(&member, IDC_FOCUS_SEARCH),
          "1k: UnregisterMemberBrowser stops member->host routing");
@@ -934,6 +939,22 @@ int main() {
          "1l1: ClearTopToolbarStateForBrowser(host) clears FrameThemeMap and FrameColorMap");
   UnregisterShortcutHandler(&host, tok);
   UnregisterMemberBrowser(&member);
+  SetTopToolbarHiddenForBrowser(&host, true);
+  Expect(TryHandleBrowserShortcut(&host, IDC_FOCUS_SEARCH),
+         "No registered handler must not leak search focus");
+  auto declining = RegisterShortcutHandler(&host, [](const string&) {
+    return false;
+  });
+  for (int id : {IDC_FOCUS_SEARCH, IDC_FOCUS_LOCATION, IDC_FOCUS_TOOLBAR,
+                 IDC_NEW_TAB}) {
+    SetTopToolbarHiddenForBrowser(&host, true);
+    Expect(TryHandleBrowserShortcut(&host, id), "Hidden overlay failure consumed");
+    SetTopToolbarHiddenForBrowser(&host, false);
+    Expect(!TryHandleBrowserShortcut(&host, id), "Visible toolbar fallback retained");
+  }
+  UnregisterShortcutHandler(&host, declining);
+  ClearTopToolbarStateForBrowser(&host);
+  ClearTopToolbarStateForBrowser(&member);
 
   // 1m. Session restore keeps filling a member hidden behind another profile
   //     (and never shows it); hosts and visible members keep Chromium's path.
