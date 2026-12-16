@@ -439,6 +439,46 @@ static void rail_receipts(void) {
   puts("REMOTE_RAIL_OK click-through, cancel, replacement, replay, late and duplicate feedback");
 }
 
+static void cards(const ZanInvarHostVtable *host) {
+  assert(api->start(NULL, wake, enqueue, 6, ZAN_REMOTE_TOAST | ZAN_REMOTE_DRAG_CARD));
+  for (int i = 0; i < 3; ++i) {
+    BOOL drag = i == 2, action = i == 1;
+    const char *kind = drag ? "drag_card" : "toast";
+    int flags = ZAN_INVAR_EMBED_NON_ACTIVATING |
+                (action ? 0 : ZAN_INVAR_EMBED_CLICK_THROUGH);
+    assert(api->attach_ex(kind, (uint32_t)strlen(kind), 1, flags, host, NULL) == 1);
+    NSView *box = (__bridge NSView *)api->view(1);
+    unsigned w = drag ? 246 : 300, h = drag ? 211 : 100;
+    box.frame = NSMakeRect(0, 0, w, h);
+    assert(api->resize(1, w, h, 1));
+    NSView *v = box.subviews.lastObject;
+    assert(v && !v.acceptsFirstResponder && ![v becomeFirstResponder]);
+    assert([box hitTest:NSMakePoint(w / 2, h / 2)] == (action ? v : nil));
+    NSMutableDictionary *toast = [@{@"message":@"Saved", @"pad":@28} mutableCopy];
+    if (action) toast[@"actionKind"] = @"switch_tab";
+    NSDictionary *root = drag ? @{@"dragCardOnly":@YES, @"dragCard":@{
+        @"title":@"Alpha", @"url":@"https://alpha.test/", @"sideways":@NO}}
+        : @{@"toastOnly":@YES, @"toast":toast};
+    NSData *snapshot = [NSJSONSerialization dataWithJSONObject:root options:0 error:nil];
+    api->snapshot(1, snapshot.bytes, (uint32_t)snapshot.length);
+    drawSize(kind, w, h);
+    assert(frame.clear[3] == 0);
+    ZanRemoteLease start = lease;
+    [box setFrameOrigin:NSMakePoint(120, 40)];
+    drawSize("move", w, h);
+    assert(lease.generation == start.generation && lease.serial > start.serial);
+    assert(api->resize(1, w, h, 2));
+    drawSize("move-retina", w * 2, h * 2);
+    assert(frame.scale == 2 && lease.generation > start.generation);
+    assert(!v.acceptsFirstResponder);
+    api->detach(1);
+    assert(!api->view(1));
+    api->invalidate(1);
+    assert(api->tick(NSProcessInfo.processInfo.systemUptime * 1000) && !packet);
+  }
+  puts("REMOTE_CARDS_OK click-through, action hit, no activation, movement, DPI and detach");
+}
+
 int main(int argc, char **argv) {
   @autoreleasepool {
     setbuf(stdout, NULL);
@@ -499,6 +539,11 @@ int main(int argc, char **argv) {
     rail_receipts();
     launch(argv[2], argv[3]);
     ntp(&host, png);
+    [requests.fileHandleForWriting closeFile];
+    [task waitUntilExit];
+    assert(task.terminationStatus == 0);
+    launch(argv[2], argv[3]);
+    cards(&host);
     [requests.fileHandleForWriting closeFile];
     [task waitUntilExit];
     assert(task.terminationStatus == 0);
