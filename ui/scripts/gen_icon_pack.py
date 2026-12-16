@@ -17,6 +17,16 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[2]
 TOLERANCE = 0.025  # largest control-point distance from the chord, in 24-unit grid units (as invar's gen_icons.py)
 
+# Optical alignment envelope on the 24x24 icon grid (preserving constant physical stroke width).
+OPTICAL_FRAME_MIN = 2.0
+OPTICAL_FRAME_MAX = 22.0
+OPTICAL_MAX_SPAN = OPTICAL_FRAME_MAX - OPTICAL_FRAME_MIN  # 20.0
+OPTICAL_HULL_MAX_OUTLINED = 18.6
+OPTICAL_HULL_MAX_FILLED = 18.4
+OPTICAL_FLOOR_MAX = 16.0
+OPTICAL_SCALE_MIN = 0.83
+OPTICAL_SCALE_MAX = 1.16
+
 
 def read_map():
     rows = []
@@ -245,6 +255,252 @@ def circle_path(cx, cy, r):
     return f"M{cx - r} {cy}A{r} {r} 0 1 0 {cx + r} {cy}A{r} {r} 0 1 0 {cx - r} {cy}Z"
 
 
+# ---- Optical alignment (24x24 grid) ---------------------------------------------------------------------------------
+
+def _poly_area_centroid(pts):
+    n = len(pts)
+    if n < 3:
+        return 0.0, 12.0, 12.0
+    a2 = cx = cy = 0.0
+    for i in range(n):
+        x0, y0 = pts[i]
+        x1, y1 = pts[(i + 1) % n]
+        cross = x0 * y1 - x1 * y0
+        a2 += cross
+        cx += (x0 + x1) * cross
+        cy += (y0 + y1) * cross
+    if abs(a2) < 1e-9:
+        return 0.0, 12.0, 12.0
+    return 0.5 * a2, cx / (3.0 * a2), cy / (3.0 * a2)
+
+
+def _point_in_poly(p, pts):
+    x, y = p
+    inside = False
+    n = len(pts)
+    j = n - 1
+    for i in range(n):
+        xi, yi = pts[i]
+        xj, yj = pts[j]
+        if ((yi > y) != (yj > y)) and (x < (xj - xi) * (y - yi) / (yj - yi + 1e-18) + xi):
+            inside = not inside
+        j = i
+    return inside
+
+
+def _convex_hull_area(points):
+    pts = sorted(set((round(x, 4), round(y, 4)) for x, y in points))
+    if len(pts) < 3:
+        return 0.0
+
+    def cross(o, a, b):
+        return (a[0] - o[0]) * (b[1] - o[1]) - (a[1] - o[1]) * (b[0] - o[0])
+
+    lower = []
+    for p in pts:
+        while len(lower) >= 2 and cross(lower[-2], lower[-1], p) <= 0:
+            lower.pop()
+        lower.append(p)
+    upper = []
+    for p in reversed(pts):
+        while len(upper) >= 2 and cross(upper[-2], upper[-1], p) <= 0:
+            upper.pop()
+        upper.append(p)
+    area, _, _ = _poly_area_centroid(lower[:-1] + upper[:-1])
+    return abs(area)
+
+
+def measure_layers(layers):
+    """Analytical inked bounding box, convex-hull optical diameter, and ink-mass centroid on the 24x24 grid."""
+    min_x = min_y = 1e9
+    max_x = max_y = -1e9
+    hull_pts = []
+    total_w = sum_cx = sum_cy = 0.0
+    for outlines, fill, stroke, even_odd, rel in layers:
+        pad = rel if stroke else 0.0
+        diag = pad * 0.70710678
+        for pts, _ in outlines:
+            for x, y in pts:
+                min_x = min(min_x, x - pad)
+                min_y = min(min_y, y - pad)
+                max_x = max(max_x, x + pad)
+                max_y = max(max_y, y + pad)
+                if pad > 0.0:
+                    hull_pts.extend((
+                        (x - pad, y), (x + pad, y), (x, y - pad), (x, y + pad),
+                        (x - diag, y - diag), (x + diag, y - diag), (x - diag, y + diag), (x + diag, y + diag),
+                    ))
+                else:
+                    hull_pts.append((x, y))
+        if fill:
+            if even_odd and len(outlines) > 1:
+                polys = [(pts, *_poly_area_centroid(pts)) for pts, _ in outlines if len(pts) >= 3]
+                for i, (pts, sa, pcx, pcy) in enumerate(polys):
+                    depth = sum(1 for j, (other, _, _, _) in enumerate(polys) if i != j and _point_in_poly(pts[0], other))
+                    a = (1.0 if depth % 2 == 0 else -1.0) * abs(sa)
+                    total_w += a
+                    sum_cx += a * pcx
+                    sum_cy += a * pcy
+            else:
+                layer_w = layer_cx = layer_cy = 0.0
+                abs_w = abs_cx = abs_cy = 0.0
+                for pts, _ in outlines:
+                    sa, pcx, pcy = _poly_area_centroid(pts)
+                    layer_w += sa
+                    layer_cx += sa * pcx
+                    layer_cy += sa * pcy
+                    aa = abs(sa)
+                    abs_w += aa
+                    abs_cx += aa * pcx
+                    abs_cy += aa * pcy
+                if abs(layer_w) > 1e-6:
+                    sign = 1.0 if layer_w > 0.0 else -1.0
+                    total_w += sign * layer_w
+                    sum_cx += sign * layer_cx
+                    sum_cy += sign * layer_cy
+                elif abs_w > 1e-6:
+                    total_w += abs_w
+                    sum_cx += abs_cx
+                    sum_cy += abs_cy
+        if stroke:
+            sw = 2.0 * rel
+            for pts, closed in outlines:
+                n = len(pts)
+                segs = n if closed else n - 1
+                for i in range(segs):
+                    x0, y0 = pts[i]
+                    x1, y1 = pts[(i + 1) % n]
+                    a = math.hypot(x1 - x0, y1 - y0) * sw
+                    total_w += a
+                    sum_cx += a * (x0 + x1) * 0.5
+                    sum_cy += a * (y0 + y1) * 0.5
+    w = max(0.0, max_x - min_x)
+    h = max(0.0, max_y - min_y)
+    cx = (min_x + max_x) * 0.5
+    cy = (min_y + max_y) * 0.5
+    mass_cx = sum_cx / total_w if total_w > 1e-6 else cx
+    mass_cy = sum_cy / total_w if total_w > 1e-6 else cy
+    return {
+        "min_x": min_x, "min_y": min_y, "max_x": max_x, "max_y": max_y,
+        "w": w, "h": h, "max_dim": max(w, h), "min_dim": min(w, h),
+        "eq_diam": math.sqrt(w * h), "hull_d": math.sqrt(_convex_hull_area(hull_pts)),
+        "cx": cx, "cy": cy, "mass_cx": mass_cx, "mass_cy": mass_cy,
+    }
+
+
+def _transform_layers(layers, cx, cy, scale, tx, ty):
+    out = []
+    for outlines, fill, stroke, even_odd, rel in layers:
+        new_outlines = [
+            ([(round((x - cx) * scale + cx + tx, 4), round((y - cy) * scale + cy + ty, 4)) for x, y in pts], closed)
+            for pts, closed in outlines
+        ]
+        out.append((new_outlines, fill, stroke, even_odd, rel))
+    return out
+
+
+def _fits_frame(m):
+    return (
+        m["min_x"] >= OPTICAL_FRAME_MIN
+        and m["max_x"] <= OPTICAL_FRAME_MAX
+        and m["min_y"] >= OPTICAL_FRAME_MIN
+        and m["max_y"] <= OPTICAL_FRAME_MAX
+    )
+
+
+def _clamp_axis_shift(min_v, max_v, c_v, shift):
+    if max_v - min_v <= OPTICAL_MAX_SPAN:
+        return max(OPTICAL_FRAME_MIN - min_v, min(OPTICAL_FRAME_MAX - max_v, shift))
+    return 12.0 - c_v
+
+
+def calibrate_layers(layers, style):
+    """Normalize an icon into the 24x24 optical frame while keeping physical stroke widths constant."""
+    m0 = measure_layers(layers)
+    if m0["max_dim"] <= 1e-6:
+        return layers
+    hull_max = OPTICAL_HULL_MAX_OUTLINED if style == "outlined" else OPTICAL_HULL_MAX_FILLED
+
+    def solve_feasible(metric_key, target, lo, hi):
+        # Return the largest feasible scale in [lo, hi] whose quantized metric stays <= target.
+        for _ in range(24):
+            mid = 0.5 * (lo + hi)
+            if measure_layers(_transform_layers(layers, m0["cx"], m0["cy"], mid, 0.0, 0.0))[metric_key] <= target:
+                lo = mid
+            else:
+                hi = mid
+        return lo
+
+    # Stage 1: soft optical scale & centroid balance (subject to deadbands).
+    s = 1.0
+    if m0["max_dim"] > OPTICAL_MAX_SPAN:
+        s = min(s, solve_feasible("max_dim", OPTICAL_MAX_SPAN, OPTICAL_SCALE_MIN, 1.0))
+    if m0["hull_d"] > hull_max:
+        s = min(s, solve_feasible("hull_d", hull_max, OPTICAL_SCALE_MIN, 1.0))
+    aspect = m0["min_dim"] / m0["max_dim"]
+    if s == 1.0 and aspect >= 0.65 and m0["max_dim"] < OPTICAL_FLOOR_MAX:
+        s = max(s, solve_feasible("max_dim", OPTICAL_FLOOR_MAX, 1.0, OPTICAL_SCALE_MAX))
+    s = max(OPTICAL_SCALE_MIN, min(OPTICAL_SCALE_MAX, s))
+    if abs(s - 1.0) < 0.008:
+        s = 1.0
+
+    ms = m0 if s == 1.0 else measure_layers(_transform_layers(layers, m0["cx"], m0["cy"], s, 0.0, 0.0))
+
+    def soft_axis_shift(c_v, m_v):
+        d_box = c_v - 12.0
+        d_mass = m_v - 12.0
+        if d_box * d_mass > 0.0:
+            # Pull optical center toward 12 without ever overshooting bbox center past 12.
+            raw = -0.5 * (d_box + d_mass)
+            shift = max(-d_box, min(0.0, raw)) if d_box > 0.0 else min(-d_box, max(0.0, raw))
+        else:
+            shift = 0.0
+        return 0.0 if abs(shift) < 0.02 else shift
+
+    soft_tx = soft_axis_shift(ms["cx"], ms["mass_cx"])
+    soft_ty = soft_axis_shift(ms["cy"], ms["mass_cy"])
+
+    # Stage 2: hard [OPTICAL_FRAME_MIN, OPTICAL_FRAME_MAX] envelope after deadbands.
+    # Quantized coordinates (4 decimals, including stroke width/2) may never escape [2.0, 22.0].
+    def clamp_and_apply(scale, pref_tx, pref_ty):
+        base = layers if scale == 1.0 else _transform_layers(layers, m0["cx"], m0["cy"], scale, 0.0, 0.0)
+        mb = m0 if scale == 1.0 else measure_layers(base)
+        tx = _clamp_axis_shift(mb["min_x"], mb["max_x"], mb["cx"], pref_tx)
+        ty = _clamp_axis_shift(mb["min_y"], mb["max_y"], mb["cy"], pref_ty)
+        if scale == 1.0 and tx == 0.0 and ty == 0.0:
+            return layers, m0
+        cand = _transform_layers(layers, m0["cx"], m0["cy"], scale, tx, ty)
+        mc = measure_layers(cand)
+        if not _fits_frame(mc) and mc["w"] <= OPTICAL_MAX_SPAN and mc["h"] <= OPTICAL_MAX_SPAN:
+            # Correct any 1e-4 rounding spill on a fit-width icon without re-applying deadbands.
+            adj_x = max(0.0, OPTICAL_FRAME_MIN - mc["min_x"]) - max(0.0, mc["max_x"] - OPTICAL_FRAME_MAX)
+            adj_y = max(0.0, OPTICAL_FRAME_MIN - mc["min_y"]) - max(0.0, mc["max_y"] - OPTICAL_FRAME_MAX)
+            cand = _transform_layers(layers, m0["cx"], m0["cy"], scale, tx + adj_x, ty + adj_y)
+            mc = measure_layers(cand)
+        return cand, mc
+
+    out, mc = clamp_and_apply(s, soft_tx, soft_ty)
+    if _fits_frame(mc):
+        return out
+
+    # Hard shrink (permitted below OPTICAL_SCALE_MIN if needed) to strictly fit [2.0, 22.0].
+    _, m_zero = clamp_and_apply(0.0, 0.0, 0.0)
+    if not _fits_frame(m_zero):
+        raise ValueError(f"icon stroke exceeds [{OPTICAL_FRAME_MIN}, {OPTICAL_FRAME_MAX}] optical frame")
+    lo, hi = 0.0, s
+    for _ in range(30):
+        mid = 0.5 * (lo + hi)
+        _, mm = clamp_and_apply(mid, soft_tx, soft_ty)
+        if _fits_frame(mm):
+            lo = mid
+        else:
+            hi = mid
+    out, mc = clamp_and_apply(lo, soft_tx, soft_ty)
+    if not _fits_frame(mc):
+        raise ValueError(f"failed to fit icon inside [{OPTICAL_FRAME_MIN}, {OPTICAL_FRAME_MAX}] optical frame")
+    return out
+
+
 # ---- Central Icons React modules ------------------------------------------------------------------------------------
 
 ELEMENT = re.compile(r'createElement\("([a-z]+)",\{([^{}]*)\}')
@@ -364,7 +620,7 @@ def generate(out, outlined, filled):
     for name, comp, style in rows:
         module = (outlined if style == "outlined" else filled) / comp / "index.mjs"
         try:
-            layers = read_layers(module)
+            layers = calibrate_layers(read_layers(module), style)
         except (ValueError, KeyError, OSError) as error:
             raise SystemExit(f"{name} ({comp}, {style}): {error}")
         lines.append(f'    "{name}" => Some([')

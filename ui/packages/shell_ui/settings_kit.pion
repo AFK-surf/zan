@@ -438,7 +438,7 @@ pub fn sk_avatar(
       .center()
       .ground(view::Live::By(fn() { lg::surface_in(badge).accent }))
       .edge(view::Live::By(fn() { (1.5, lg::surface_in(badge).card) }))
-      let _ = shell_icon(badge, ICON_CHECK, size=SP_8 + 1.0, color_by=fn() { 0xFFFFFFFFL }, weight=icons::IconWeight::Semibold)
+      let _ = shell_icon(badge, ICON_CHECK, size=IC_XS, color_by=fn() { 0xFFFFFFFFL }, weight=icons::IconWeight::Semibold)
     })
     let initial = fn(at : view::View) {
       let _ = <ui::Text

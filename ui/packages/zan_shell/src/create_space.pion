@@ -363,7 +363,7 @@ fn cs_icon_pages(card : view::View, page : signals::Signal[Int], query : ui::Fie
         if picked() == icon { if d { shell_ui::shell_wash_strong(d) } else { lg::alpha(lg::surface_in(b).ink, 0.10) } }
         else { lg::alpha(shell_ui::shell_wash_hover(d), hover_t()) }
       })
-      cs_icon_face(b, fn() { icon }, size=if icon == "" { 16.0 } else { 18.0 })
+      cs_icon_face(b, fn() { icon }, size=shell_ui::IC_MD)
     })
   }
   // Each page: its search (by the emoji's words, or the glyph's name and words) over its cells, five rows of them seen and
@@ -374,7 +374,7 @@ fn cs_icon_pages(card : view::View, page : signals::Signal[Int], query : ui::Fie
       cs_row_look(fw, strong=true)
       // (8pt round inside the card's 12pt, 8pt in, as its cells line up under it)
       let _ = fw.height(28.0).padding((8.0, 0.0, 8.0, 0.0)).radius(8.0)
-      let _ = shell_ui::shell_icon(fw, shell_ui::ICON_SEARCH, size=14.0, color_by=fn() { lg::surface_in(fw).ink_secondary })
+      let _ = shell_ui::shell_icon(fw, shell_ui::ICON_SEARCH, size=shell_ui::IC_COMPACT, color_by=fn() { lg::surface_in(fw).ink_secondary })
       let _ = ui::field(fw, query, placeholder="Search", font_size=12.0, max_lines=1, label=if which == 1 { "Search Emoji" } else { "Search Icons" },
         colors_by=fn() { let s = lg::surface_in(fw); (s.ink, s.ink_secondary, s.accent) })
       query.set("")
@@ -502,9 +502,9 @@ fn cs_landing(layer : view::View, store : SidebarStore, p : () -> Double) -> Uni
         if g <= 0.0 { (b, y, c) } else { (b + 22.0 * g, 0.0, lg::alpha(glow_c, 0.75 * g)) }
       }).shadow_outside(true)
       if l.icon == "" {
-        let _ = shell_ui::shell_icon(card, shell_ui::ICON_LAYERS, size=24.0, color_by=fn() { lg::surface_in(card).ink })
+        let _ = shell_ui::shell_icon(card, shell_ui::ICON_LAYERS, size=shell_ui::IC_XL, color_by=fn() { lg::surface_in(card).ink })
       } else {
-        shell_ui::shell_space_icon_mark(card, fn() { l.icon }, size=24.0, color_by=fn() { lg::surface_in(card).ink })
+        shell_ui::shell_space_icon_mark(card, fn() { l.icon }, size=shell_ui::IC_XL, color_by=fn() { lg::surface_in(card).ink })
       }
     })
   })
@@ -580,7 +580,7 @@ pub fn build_create_space(layer : view::View, store : SidebarStore) -> Unit {
         // (a circle 4pt in from the row's 12pt corner: it follows it)
         let _ = b.width(24.0).height(24.0).radius(12.0).center().rigid()
         .ground(fn() { lg::alpha(shell_ui::shell_wash_hover(lg::is_dark_in(b)), hover_t()) })
-        cs_icon_face(b, fn() { cs.icon.get() }, size=16.0, plus=true)
+        cs_icon_face(b, fn() { cs.icon.get() }, size=shell_ui::IC_MD, plus=true)
       })
       let _ = row.box(fn(fw : view::View) -> Unit {
         let _ = fw.grow(1.0).basis(Some(0.0)).min_width(Some(0.0))
@@ -593,7 +593,7 @@ pub fn build_create_space(layer : view::View, store : SidebarStore) -> Unit {
       cs_row_look(row)
       let _ = row.padding((8.0, 0.0, 4.0, 0.0))
       let ink2 = fn() { shell_ui::shell_frame_ink_secondary(lg::is_dark_in(row)) }
-      let _ = shell_ui::shell_icon(row, shell_ui::ICON_USER, size=14.0, color_by=ink2)
+      let _ = shell_ui::shell_icon(row, shell_ui::ICON_USER, size=shell_ui::IC_COMPACT, color_by=ink2)
       let _ = <ui::Text in={row} size={13.0} weight={500} lines={1} color_by=>{shell_ui::shell_frame_ink(lg::is_dark_in(row))} text="Profile" />
       let _ = row.box(fn(sp : view::View) -> Unit { let _ = sp.grow(1.0).basis(Some(0.0)) })
       let _ = cs_button(row, fn() { "Profile: " + cs_profile_name(store, cs.profile.get()) }, fn(v) {
@@ -607,7 +607,7 @@ pub fn build_create_space(layer : view::View, store : SidebarStore) -> Unit {
           let _ = <ui::Text in={tw} size={12.0} weight={500} lines={1} color_by=>{shell_ui::shell_frame_ink(lg::is_dark_in(tw))}
             text_by=>{cs_profile_name(store, cs.profile.get())} />.allow_ellipsis(true)
         })
-        let _ = shell_ui::shell_icon(b, shell_ui::ICON_CHEVRON_DOWN, size=12.0, color_by=ink2)
+        let _ = shell_ui::shell_icon(b, shell_ui::ICON_CHEVRON_DOWN, size=shell_ui::IC_SM, color_by=ink2)
       })
     })
     // Choose a Theme: the theme editor on the draft, beside the sidebar; the swatch shows the theme picked.
@@ -619,7 +619,7 @@ pub fn build_create_space(layer : view::View, store : SidebarStore) -> Unit {
       cs_row_look(b)
       let _ = b.padding((8.0, 0.0, 8.0, 0.0))
       let _ = b.ground(fn() { let d = lg::is_dark_in(b); lg::over(shell_ui::shell_wash(d), lg::alpha(shell_ui::shell_wash_hover(d), hover_t())) })
-      let _ = shell_ui::shell_icon(b, "pen", size=14.0, color_by=fn() { shell_ui::shell_frame_ink_secondary(lg::is_dark_in(b)) })
+      let _ = shell_ui::shell_icon(b, "pen", size=shell_ui::IC_COMPACT, color_by=fn() { shell_ui::shell_frame_ink_secondary(lg::is_dark_in(b)) })
       let _ = b.box(fn(tw : view::View) -> Unit {
         let _ = tw.grow(1.0).basis(Some(0.0)).min_width(Some(0.0)).clips(true)
         let _ = <ui::Text in={tw} size={13.0} weight={500} lines={1} color_by=>{shell_ui::shell_frame_ink(lg::is_dark_in(tw))} text="Choose a Theme" />

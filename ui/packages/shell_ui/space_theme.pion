@@ -796,7 +796,7 @@ fn st_mode_btn(parent : view::View, label : String, icon : String, dark : () -> 
       let wash = if dark() { 0xFFFFFF00L } else { 0x00000000L }
       lg::over(lg::alpha(shell_wash_hover(dark()), hover_t() * (1.0 - chosen_t())), lg::alpha(wash | 0x14L, chosen_t()))
     })
-    let _ = shell_icon(b, icon, size=IC_LG - 2.0, color_by=fn() {
+    let _ = shell_icon(b, icon, size=IC_MD, color_by=fn() {
       shell_mix(shell_frame_ink_secondary(dark()), shell_frame_ink(dark()), chosen_t())
     })
   })

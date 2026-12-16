@@ -60,7 +60,7 @@ fn site_controls_toolbar_trigger(wrap : view::View, store : SidebarStore, opener
         .ground(fn() { shell_ui::shell_state_wash(dark_by(), hover_t(), act_t()) })
         shell_ui::shell_press(face, fn() { btn.pressed() })
         shell_ui::shell_focus_ring(face, fn() { btn.focus_shown() }, 6.0, dark_by=dark_by)
-        let _ = shell_ui::shell_icon(face, shell_ui::ICON_DRAWER, size=16.0, color_by=fn() {
+        let _ = shell_ui::shell_icon(face, shell_ui::ICON_DRAWER, size=shell_ui::IC_MD, color_by=fn() {
           let d = dark_by()
           shell_ui::shell_mix(shell_ui::shell_frame_ink_secondary(d), lg::surface_for(d).ink, act_t())
         })
@@ -86,7 +86,7 @@ fn site_action_tile(
     let _ = b.box(fn(inner : view::View) -> Unit {
       let _ = inner.points(false).center()
       shell_ui::shell_press(inner, fn() { btn.pressed() && !btn.disabled() })
-      let _ = shell_ui::shell_icon_by(inner, icon, size=18.0, color_by=fn() {
+      let _ = shell_ui::shell_icon_by(inner, icon, size=shell_ui::IC_MD, color_by=fn() {
         let d = dark_by()
         if btn.disabled() { lg::alpha(shell_ui::shell_frame_ink_tertiary(d), 0.55) }
         else if lit() { shell_ui::shell_accent_text_for(d) }
@@ -120,7 +120,7 @@ fn site_extension_tile(slot : view::View, store : SidebarStore, ext_by : () -> E
       })
       b.show(fn() { ext_by().pinned }, at_once=true, fn(mark : view::View) -> Unit {
         let _ = mark.over(true, edges=(None, Some(3.0), Some(3.0), None)).points(false)
-        let _ = shell_ui::shell_icon(mark, shell_ui::ICON_PIN_FILLED, size=9.0, color_by=fn() { zan_extension_active_icon_color(dark_by=dark_by) })
+        let _ = shell_ui::shell_icon(mark, shell_ui::ICON_PIN_FILLED, size=shell_ui::IC_XS, color_by=fn() { zan_extension_active_icon_color(dark_by=dark_by) })
       })
     },
     disabled=fn() { !ext_by().enabled },
@@ -238,7 +238,7 @@ fn site_row_disc(
     let _ = disc.width(site_disc).height(site_disc).radius(site_disc / 2.0).rigid().center().points(false)
     .ground(fn() { let g = ground(); if g != 0L { g } else { site_tile_ground(dark_by(), lit()) } })
     shell_ui::shell_press(disc, pressed)
-    let _ = shell_ui::shell_icon_by(disc, icon, size=14.0, color_by=fn() {
+    let _ = shell_ui::shell_icon_by(disc, icon, size=shell_ui::IC_COMPACT, color_by=fn() {
       match ink { Some(f) => f(); None => shell_ui::shell_frame_ink(dark_by()) }
     })
   })
@@ -256,7 +256,7 @@ fn site_row_words(parent : view::View, title : () -> String, lines : Array[(() -
         let _ = <ui::Text in={t} size={12.5} weight={500} lines={2} color_by=>{shell_ui::shell_frame_ink(dark_by())} text_by=>{title()} />
       })
       if chevron {
-        let _ = shell_ui::shell_icon(head, shell_ui::ICON_CHEVRON_RIGHT, size=12.0, color_by=fn() { shell_ui::shell_frame_ink_secondary(dark_by()) })
+        let _ = shell_ui::shell_icon(head, shell_ui::ICON_CHEVRON_RIGHT, size=shell_ui::IC_SM, color_by=fn() { shell_ui::shell_frame_ink_secondary(dark_by()) })
       }
     })
     for l in lines {
@@ -322,7 +322,7 @@ fn site_ctl_icon(row : view::View, label : () -> String, icon : String, run : (v
     .focus_ring(fn() { Some((2.0, 0.0, lg::surface_in(b).accent)) }).ring_inset(true)
     .ground(fn() { site_tile_ground(dark_by(), hover_t()) })
     shell_ui::shell_press(b, fn() { btn.pressed() })
-    let _ = shell_ui::shell_icon(b, icon, size=13.0, color_by=fn() { shell_ui::shell_frame_ink_secondary(dark_by()) })
+    let _ = shell_ui::shell_icon(b, icon, size=shell_ui::IC_COMPACT, color_by=fn() { shell_ui::shell_frame_ink_secondary(dark_by()) })
   })
 }
 
@@ -543,7 +543,7 @@ fn build_site_controls_card(card : view::View, root : view::View, store : Sideba
           let _ = shell_ui::shell_icon_by(b, fn() {
             let words = state()
             if words == "Secure" { shell_ui::ICON_LOCK_FILLED } else if words == "Not Secure" { shell_ui::ICON_SHIELD_FILLED } else if words == "Internal" { shell_ui::ICON_GLOBE } else { shell_ui::ICON_INFO }
-          }, size=14.0, color_by=fn() {
+          }, size=shell_ui::IC_COMPACT, color_by=fn() {
             let d = dark_by()
             if state() == "Not Secure" { lg::surface_for(d).warning } else { shell_ui::shell_frame_ink(d) }
           })
@@ -555,7 +555,7 @@ fn build_site_controls_card(card : view::View, root : view::View, store : Sideba
           let _ = b.width(28.0).height(28.0).radius(site_tile_r).rigid().center()
           .focus_ring(fn() { Some((2.0, 0.0, lg::surface_in(b).accent)) }).ring_inset(true)
           .ground(fn() { site_tile_ground(dark_by(), hover_t()) })
-          let _ = shell_ui::shell_icon(b, shell_ui::ICON_MORE, size=16.0, color_by=fn() { shell_ui::shell_frame_ink(dark_by()) })
+          let _ = shell_ui::shell_icon(b, shell_ui::ICON_MORE, size=shell_ui::IC_MD, color_by=fn() { shell_ui::shell_frame_ink(dark_by()) })
         })
       })
     })

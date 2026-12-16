@@ -939,7 +939,7 @@ fn build_today_clear(divider : view::View, model : ShellModel, emit : (ShellInte
         shell_focus_ring(b, fn() { btn.focus_shown() }, SP_6)
         // (Arc's Incognito row says Clear alone, beside the Private mark)
         b.show(fn() { !shell_private_on() }, at_once=true, fn(arrow : view::View) -> Unit {
-          let _ = shell_icon(arrow, ICON_ARROW_DOWN, size=10.0, color_by=ink)
+          let _ = shell_icon(arrow, ICON_ARROW_DOWN, size=IC_XS, color_by=ink)
         })
         let _ = <ui::Text in={b} size={10.0} weight={500} color_by=>{ink()} text="Clear" />
       },
@@ -3822,7 +3822,7 @@ fn build_sidebar_contents(
                     let _ = shell_icon(
                       slot,
                       if is_muted { ICON_VOLUME_MUTE_FILLED } else { ICON_VOLUME_FILLED },
-                      size=9.0,
+                      size=IC_XS,
                       color_by=fn() { if model.dark() { 0xF2F2F7FFL } else { 0x1C1C1EFFL } },
                     )
                   },
@@ -4668,7 +4668,7 @@ fn build_sidebar_to_foot(
 ///| The button back to the list's foot: its diameter, its arrow's, and how far over the list's foot it floats (its
 ///| shadow's fall kept inside the list).
 pub let SIDEBAR_TO_FOOT_D : Double = 28.0
-pub let SIDEBAR_TO_FOOT_ICON : Double = 14.0
+pub let SIDEBAR_TO_FOOT_ICON : Double = IC_COMPACT
 pub let SIDEBAR_TO_FOOT_LIFT : Double = 12.0
 
 ///| Its face, opaque over the rows passing under it: the selected tab's card made whole (white taking 4% of the

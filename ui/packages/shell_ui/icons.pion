@@ -152,7 +152,7 @@ pub fn shell_icon_shapes(
 pub fn shell_icon(
   parent : view::View,
   name : String,
-  size~ : Double = 15.0,
+  size~ : Double = IC_MD,
   color_by~ : () -> Int64,
   weight~ : icons::IconWeight = icons::IconWeight::Regular,
   loc~ : String = "",
@@ -172,7 +172,7 @@ pub fn shell_icon(
 pub fn shell_icon_by(
   parent : view::View,
   name_by : () -> String,
-  size~ : Double = 15.0,
+  size~ : Double = IC_MD,
   color_by~ : () -> Int64,
   weight~ : icons::IconWeight = icons::IconWeight::Regular,
   loc~ : String = "",

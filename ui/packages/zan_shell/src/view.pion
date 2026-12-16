@@ -1324,7 +1324,7 @@ fn sidebar_ctx_row_look(
     .ring_inset(true)
     let _ = b.box(fn(ic : view::View) -> Unit {
       let _ = ic.width(view::Live::Is(Some(18.0))).height(view::Live::Is(Some(18.0))).rigid().center().points(view::Live::Is(false))
-      let _ = shell_ui::shell_icon_by(ic, icon_by, size=16.0, color_by=fn() { lg::surface_in(ic).ink })
+      let _ = shell_ui::shell_icon_by(ic, icon_by, size=shell_ui::IC_MD, color_by=fn() { lg::surface_in(ic).ink })
     })
     let _ = b.box(fn(lbl : view::View) -> Unit {
       let _ = lbl.grow(view::Live::Is(1.0)).basis(view::Live::Is(Some(0.0))).min_width(view::Live::Is(Some(0.0))).clips(view::Live::Is(true)).points(view::Live::Is(false))
@@ -1770,7 +1770,7 @@ fn zan_foot_btn(
   dark_by~ : () -> Bool,
   side~ : Double = 32.0,
   radius~ : Double = 12.0,
-  icon_size~ : Double = 18.0,
+  icon_size~ : Double = shell_ui::IC_MD,
   below~ : Bool = false,
   opener~ : Option[signals::Ref[Option[(view::NodeId, Bool)]]] = None,
   run~ : Option[(view::View, Bool) -> Unit] = None,
@@ -2152,7 +2152,7 @@ pub fn build_sidebar_view(root : view::View, store : SidebarStore) -> Unit {
         // (not in a sidebar too narrow to hold it beside the toggle, the nav buttons and an extension)
         top.show(fn() { zan_app_menu_fits(root.window_w(), 0.0) }, at_once=true, fn(slot : view::View) -> Unit {
           let _ = slot.rigid()
-          zan_foot_btn(slot, store, "Zan Menu", shell_ui::ICON_MORE, "app", dark_by=model.dark, side=zan_app_menu_btn_side(), radius=6.0, icon_size=16.0, below=true, opener=Some(menu_opener))
+          zan_foot_btn(slot, store, "Zan Menu", shell_ui::ICON_MORE, "app", dark_by=model.dark, side=zan_app_menu_btn_side(), radius=6.0, icon_size=shell_ui::IC_MD, below=true, opener=Some(menu_opener))
         })
       })
     },
