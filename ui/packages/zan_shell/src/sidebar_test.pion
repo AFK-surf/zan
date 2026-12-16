@@ -477,8 +477,8 @@ test "Stage 3A parity: folders, favorites star/remove, mute, archive drawer rest
     let tov = ui::Tester::tree(
       fn(root : view::View) -> Unit { build_overlay_view(root, ov_store) },
       w=960.0,
-      // (tall enough for Add Profile under the Sidebar & Toolbar card's four rows)
-      h=800.0,
+      // (tall enough for Add Profile under the Sidebar & Toolbar card's three rows)
+      h=720.0,
       theme=lg::ui_theme,
     )
     tov.draw()

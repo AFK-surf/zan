@@ -274,7 +274,6 @@ pub struct SidebarSnapshot {
   pub boosts_known : Bool
   pub active_boost_host : String
   pub boost_zap_active : Bool
-  pub edge_rail : EdgeRailState
   pub can_go_back : Bool
   pub can_go_forward : Bool
   pub top_toolbar_visible : Bool
@@ -341,7 +340,6 @@ pub fn SidebarSnapshot::empty() -> SidebarSnapshot {
     boosts_known: false,
     active_boost_host: "",
     boost_zap_active: false,
-    edge_rail: EdgeRailState::empty(),
     can_go_back: false,
     can_go_forward: false,
     top_toolbar_visible: false,
@@ -1108,7 +1106,6 @@ pub fn parse_snapshot_packet(raw : String) -> SnapshotPacket {
   let mut boosts_known = false
   let mut active_boost_host : Option[String] = None
   let mut boost_zap_active = false
-  let mut edge_rail = EdgeRailState::empty()
   let mut can_go_back = false
   let mut can_go_forward = false
   let mut top_toolbar_visible = false
@@ -1174,7 +1171,6 @@ pub fn parse_snapshot_packet(raw : String) -> SnapshotPacket {
     else if sj_key_eq(j, "boosts") { boosts = sj_parse_boosts(j); boosts_known = true }
     else if sj_key_eq(j, "activeBoostHost") { active_boost_host = Some(sj_read_str(j, "")) }
     else if sj_key_eq(j, "boostZapActive") { boost_zap_active = sj_read_bool(j, false) }
-    else if sj_key_eq(j, "edgeSidebar") { edge_rail = sj_parse_edge_rail(j) }
     else if sj_key_eq(j, "canGoBack") { can_go_back = sj_read_bool(j, false) }
     else if sj_key_eq(j, "canGoForward") { can_go_forward = sj_read_bool(j, false) }
     else if sj_key_eq(j, "topToolbarVisible") { top_toolbar_visible = sj_read_bool(j, false) }
@@ -1272,7 +1268,7 @@ pub fn parse_snapshot_packet(raw : String) -> SnapshotPacket {
       pwa_app_id: if site_info_v2 && active_pwa_state == "installed" { active_pwa_app_id } else { "" },
       pwa_can_uninstall: site_info_v2 && active_pwa_state == "installed" && active_pwa_can_uninstall,
     },
-    boosts, boosts_known, boost_zap_active, edge_rail,
+    boosts, boosts_known, boost_zap_active,
     active_boost_host: match active_boost_host { Some(h) => h; None => boost_host_of_url(active_url) },
     top_toolbar_visible, sidebar_expand_on_hover, split_active, sidebar_width, sidebar_presentation, sidebar_mode, sidebar_side,
     window_width, window_height, sidebar_origin_x, sidebar_origin_y,
@@ -1701,9 +1697,6 @@ pub struct SidebarStore {
   pub boosts : signals::Signal[Array[BoostItem]]
   pub active_boost_host : signals::Signal[String]
   pub boost_zap_active : signals::Signal[Bool]
-  pub edge_rail : signals::Signal[EdgeRailState]
-  ///| The site whose panel is open, as a keyed mirror of `edge_rail` (none or one).
-  pub edge_rail_active : signals::Keyed[String]
   pub boost_open : signals::Signal[Bool]
   ///| The Boost panel's page: "main" (the card), "zap", "code" or "all".
   pub boost_tab : signals::Signal[String]
@@ -2071,8 +2064,6 @@ pub fn SidebarStore::new(
     boosts: signals::signal([]),
     active_boost_host: signals::signal(""),
     boost_zap_active: signals::signal(false),
-    edge_rail: signals::signal(EdgeRailState::empty()),
-    edge_rail_active: signals::keyed(),
     boost_open: signals::signal(false),
     boost_tab: signals::signal("main"),
     boost_css: ui::Field::new(),
@@ -2578,7 +2569,7 @@ pub fn SidebarStore::handle_invoke_reply(
 }
 
 ///| A surface of a private window takes its look (shell_ui::shell_private_window) as its host says it is one: every
-///| surface a window draws (sidebar, panels, blank page, Edge rail) calls this once.
+///| surface a window draws (sidebar, panels, blank page) calls this once.
 pub fn zan_follow_private(root : view::View, store : SidebarStore) -> Unit {
   root.reacts(fn() { store.is_off_the_record.get() }, fn(otr) { shell_ui::shell_private_window.set(otr) }, at_start=true)
 }
@@ -3383,11 +3374,6 @@ fn SidebarStore::apply_snapshot_inner(self : SidebarStore, snap : SidebarSnapsho
   self.active_pwa_name.set(snap.active_pwa_name)
   self.site.info.set(snap.site_info)
   self.active_boost_host.set(snap.active_boost_host)
-  if self.edge_rail.untracked() != snap.edge_rail {
-    self.edge_rail.set(snap.edge_rail)
-    let r = snap.edge_rail
-    self.edge_rail_active.set(if r.enabled && r.panel_open && r.active_app_id != "" { [r.active_app_id] } else { [] })
-  }
   if snap.boosts_known {
     self.boosts.set(snap.boosts)
     self.boost_zap_active.set(snap.boost_zap_active)

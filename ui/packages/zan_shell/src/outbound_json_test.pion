@@ -1,4 +1,4 @@
-// Byte-exact wire format of every outbound host-call encoder (`json_obj_*`, `edge_rail_add_params`,
+// Byte-exact wire format of every outbound host-call encoder (`json_obj_*`,
 // `batch_target_of`, `json_batch_tabs`): key order, optional keys left out (never `null`), integers as
 // integers, and RFC 8259 escaping of quotes, backslashes, control characters, with UTF-8 passed through.
 
@@ -75,9 +75,7 @@ test "outbound json: unsplitTab every branch" {
   oj_eq(json_obj_unsplit_tab(8, 1, 2, Some(true), Some("f1"), "sp-🚀"), "{\"id\":8,\"beforeId\":1,\"toIndex\":2,\"pinned\":true,\"folderId\":\"f1\",\"spaceId\":\"sp-🚀\"}", "all")
 }
 
-test "outbound json: edge rail and batch menus" {
-  oj_eq(edge_rail_add_params("https://mail.example.com/", "Mail"), "{\"url\":\"https://mail.example.com/\",\"title\":\"Mail\"}", "edge rail")
-  oj_eq(edge_rail_add_params("u", oj_nasty()), "{\"url\":\"u\",\"title\":" + oj_nasty_json + "}", "edge rail escaped")
+test "outbound json: batch menus" {
   let snap = parse_snapshot_json("{\"windowId\":\"w\\\"1\",\"activeProfileId\":\"P\",\"activeSpaceId\":\"spA\",\"spaces\":[{\"id\":\"spA\",\"name\":\"Work\",\"profileId\":\"P\"}],\"tabs\":[]}")
   oj_eq(batch_target_of(snap, ["3", "1", "2"]), "{\"w\":\"w\\\"1\",\"p\":\"P\",\"s\":\"spA\",\"ids\":\"3,1,2\"}", "batch target")
   oj_eq(batch_target_of(snap, []), "{\"w\":\"w\\\"1\",\"p\":\"P\",\"s\":\"spA\",\"ids\":\"\"}", "batch target empty")

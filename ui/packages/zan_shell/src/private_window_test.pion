@@ -521,21 +521,6 @@ test "private window look: no Pin in a private window's menus or bar, and a tab 
   })
 }
 
-test "private window look: the Edge rail of a private window stands on its obsidian frame" {
-  with_zan_test_globals(fn() {
-    let store = SidebarStore::new(9135, fn(_, _) { () }, fn(_, _, _, _) { () })
-    let t = ui::Tester::tree(fn(root : view::View) -> Unit { build_edge_rail_view(root, store) }, w=EDGE_RAIL_W, h=640.0, dark=false, theme=lg::ui_theme, fanout_limit=64)
-    t.draw()
-    store.apply_snapshot(pw_snapshot(otr=true, more=",\"darkMode\":false,\"edgeSidebar\":{\"enabled\":true,\"activeAppId\":\"\",\"panelOpen\":false,\"panelWidth\":400,\"apps\":[{\"id\":\"mail\",\"url\":\"https://mail.example.com/\",\"title\":\"Mail\",\"faviconUrl\":\"\",\"unread\":false}]}"))
-    t.run_for(300.0)
-    let mut ground = false
-    for d in t.drawn() { if d.ground == shell_ui::SHELL_PRIVATE_FRAME && d.w >= EDGE_RAIL_W - 1.0 { ground = true } }
-    debug_assert(ground, "the Edge rail stands on #0D0F13")
-    debug_assert(t.contrast_faults().length() == 0, "Edge rail: " + t.contrast_faults().join("; "))
-    t.dispose()
-  })
-}
-
 test "private window entries: every built-in command in the address panel carries its own glyph, none the generic ⌘" {
   with_zan_test_globals(fn() {
     let names = shell_ui::shell_icon_names()
