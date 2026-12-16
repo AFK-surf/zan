@@ -5,9 +5,258 @@
 #include <array>
 #include <cmath>
 #include <cstdint>
+#include <string>
 #include <utility>
 
+#include "chrome/browser/ui/zan/zan_win_layout_policy.h"
+
 namespace zan {
+
+inline bool TextureTextInputSupported(bool pointer,
+                                      bool capability,
+                                      bool key,
+                                      bool text,
+                                      bool focus,
+                                      bool ime) {
+  return pointer && capability && key && text && focus && ime;
+}
+
+inline int TextureKeyMods(bool shift, bool ctrl, bool alt, bool win) {
+  return shift | (ctrl << 1) | (alt << 2) | (win << 3);
+}
+
+// InputMethodWinBase also delivers WM_SYSCHAR through InsertChar.
+inline constexpr bool ShouldInsertTextureChar(bool alt,
+                                               bool ctrl,
+                                               bool cmd,
+                                               bool altgr) {
+  return altgr || (!alt && !ctrl && !cmd);
+}
+
+enum class TextureKeyRoute {
+  kBrowser,
+  kCharacter,
+  kKey,
+  kPaste,
+  kModifier,
+  kIgnore
+};
+struct TextureKey {
+  TextureKeyRoute route;
+  int code = 0;
+
+  bool SkipDefault(bool editable, bool composing, bool altgr) const {
+    using R = TextureKeyRoute;
+    return composing || altgr || route == R::kKey || route == R::kPaste ||
+           (editable && route == R::kCharacter);
+  }
+  int InjectionMods(int mods) const {
+    if (code == 40)
+      return 0;  // WM_SYSKEYDOWN Alt+Right.
+    return route == TextureKeyRoute::kPaste && mods == 1 ? 2 : mods;
+  }
+};
+
+// win_app.c key_down and win_keys.h mods_now. The layout-specific printable
+// value comes from MapVirtualKeyW; actual text comes only from the IME.
+inline TextureKey RouteTextureKey(int vk,
+                                  int mods,
+                                  bool editable,
+                                  bool composing,
+                                  bool altgr,
+                                  int ch) {
+  using R = TextureKeyRoute;
+  const bool shift = mods & 1, ctrl = mods & 2, alt = mods & 4;
+  if (vk == 0x10 || vk == 0x11 || vk == 0x12)
+    return {R::kModifier};
+  if (altgr || vk == 0xe5)
+    return {R::kCharacter};
+  if (composing)
+    return {R::kCharacter};
+  if (alt && !ctrl) {
+    if (vk == 0x73 || vk == 0x25 || (!shift && vk == 'D'))
+      return {R::kBrowser};
+    if (vk == 0x27)
+      return {R::kKey, 40};
+    return {R::kIgnore};
+  }
+  if (ShouldForwardChildHwndKeyToParent(vk, ctrl, alt, shift, alt) ||
+      (ctrl && !alt && (vk == 0x21 || vk == 0x22 || vk == 0x73)))
+    return {R::kBrowser};
+  if ((ctrl && vk == 'V') || (mods == 1 && vk == 0x2d))
+    return {R::kPaste};
+  if (ctrl) {
+    if (vk == 'A')
+      return {R::kKey, 12};
+    if (vk == 'C')
+      return {R::kKey, 13};
+    if (vk == 'X')
+      return {R::kKey, 14};
+  }
+  switch (vk) {
+    case 0x08:
+      return {R::kKey, 1};
+    case 0x2e:
+      return {R::kKey, 2};
+    case 0x25:
+      return {R::kKey, 3};
+    case 0x27:
+      return {R::kKey, 4};
+    case 0x26:
+      return {R::kKey, 5};
+    case 0x28:
+      return {R::kKey, 6};
+    case 0x0d:
+      return {R::kKey, 7};
+    case 0x24:
+      return {R::kKey, 8};
+    case 0x23:
+      return {R::kKey, 9};
+    case 0x21:
+      if (!editable)
+        return {R::kKey, 15};
+      break;
+    case 0x22:
+      if (!editable)
+        return {R::kKey, 16};
+      break;
+    case 0x1b:
+      return {R::kKey, 17};
+    case 0x09:
+      return {R::kKey, 18};
+    case 0x5d:
+      return {R::kKey, 54};
+  }
+  if (vk >= 0x70 && vk <= 0x7b)
+    return {R::kKey, 42 + vk - 0x70};
+  if ((ctrl || !editable) && ch >= 32) {
+    if (ch >= 'A' && ch <= 'Z')
+      ch += 'a' - 'A';
+    return {R::kKey, 1000 + ch};
+  }
+  return {R::kCharacter};
+}
+
+struct TextureCaret {
+  int x = 0, y = 0, w = 0, h = 0;
+  bool operator==(const TextureCaret&) const = default;
+};
+
+inline TextureCaret TextureScreenCaret(int left,
+                                       int top,
+                                       double x,
+                                       double y,
+                                       double w,
+                                       double h) {
+  auto dip = [](double value) {
+    return std::isfinite(value)
+               ? static_cast<int>(std::lround(std::clamp(value, -1e8, 1e8)))
+               : 0;
+  };
+  return {dip(left + (std::isfinite(x) ? x : 0)),
+          dip(top + (std::isfinite(y) ? y : 0)), std::max(1, dip(w)),
+          std::max(1, dip(h))};
+}
+
+struct TextureImeState {
+  bool focused = false;
+  bool active = false;
+  TextureCaret caret;
+  std::u16string marked;
+  char16_t high = 0;
+  std::array<int, 256> held{};
+
+  bool Begin(bool accepts_keyboard, bool view_focused) {
+    return accepts_keyboard && view_focused && SetFocused(true);
+  }
+
+  bool ReportsTextInput() const { return focused && active; }
+
+  bool SetFocused(bool value) {
+    if (focused == value)
+      return false;
+    if (!value)
+      *this = {};
+    focused = value;
+    return true;
+  }
+
+  bool HasCompositionAnchor(size_t index) const {
+    return active && index < marked.size() && caret.h > 0;
+  }
+
+  template <typename InputMethod, typename Client>
+  bool Detach(InputMethod* input, Client* client) {
+    // Clear first: the input method may synchronously try to confirm the
+    // old composition on detach. Invar cancels the mark on focus loss.
+    if (!SetFocused(false))
+      return false;
+    if (input)
+      input->DetachTextInputClient(client);
+    return true;
+  }
+
+  struct Changes {
+    bool type;
+    bool bounds;
+    bool canceled_composition;
+  };
+  Changes Update(bool editable, TextureCaret next) {
+    if (!focused)
+      return {false, false, false};
+    Changes changes{editable != active, editable && (!active || next != caret),
+                    !editable && !marked.empty()};
+    active = editable;
+    caret = editable ? next : TextureCaret{};
+    if (!active) {
+      high = 0;
+      marked.clear();
+    }
+    return changes;
+  }
+
+  // WM_CHAR arrives one UTF-16 code unit at a time. Control characters
+  // were already dispatched as keys. Never emit an unpaired surrogate.
+  std::u16string Character(char16_t c) {
+    char16_t prev = std::exchange(high, 0);
+    if (!active || c < 32 || c == 127)
+      return {};
+    if (c >= 0xd800 && c <= 0xdbff) {
+      high = c;
+      return {};
+    }
+    if (c >= 0xdc00 && c <= 0xdfff)
+      return prev ? std::u16string{prev, c} : std::u16string{};
+    return {c};
+  }
+
+  struct Selection {
+    int start;
+    int length;
+  };
+  Selection Mark(const std::u16string& text, size_t start, size_t end) {
+    high = 0;
+    marked = text;
+    size_t a = std::min({start, end, text.size()});
+    size_t b = std::min(std::max(start, end), text.size());
+    return {static_cast<int>(a), static_cast<int>(b - a)};
+  }
+
+  std::u16string TakeComposition() {
+    high = 0;
+    return std::exchange(marked, {});
+  }
+};
+
+inline std::u16string NormalizeTexturePaste(std::u16string text) {
+  size_t out = 0;
+  for (size_t i = 0; i < text.size(); ++i) {
+    if (text[i] != u'\r' || i + 1 == text.size() || text[i + 1] != u'\n')
+      text[out++] = text[i];
+  }
+  text.resize(out);
+  return text;
+}
 
 inline constexpr int kTextureSlotCount = 3;
 inline constexpr int kMaxRecoveryAttempts = 3;

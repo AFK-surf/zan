@@ -15,6 +15,7 @@
 #include "components/viz/common/gpu/context_lost_observer.h"
 #include "components/viz/common/gpu/raster_context_provider.h"
 #include "gpu/command_buffer/client/client_shared_image.h"
+#include "ui/base/ime/text_input_client.h"
 #include "ui/base/metadata/metadata_header_macros.h"
 #include "ui/views/view.h"
 
@@ -23,6 +24,7 @@ namespace views { class Widget; }
 namespace zan {
 
 class ZanInvarTextureViewWin : public views::View,
+                               public ui::TextInputClient,
                                public viz::ContextLostObserver {
   METADATA_HEADER(ZanInvarTextureViewWin, views::View)
 
@@ -70,6 +72,82 @@ class ZanInvarTextureViewWin : public views::View,
   bool OnMouseWheel(const ui::MouseWheelEvent& event) override;
   ui::Cursor GetCursor(const ui::MouseEvent& event) override;
 
+  void SetBlurCallback(base::RepeatingClosure callback);
+  void OnFocus() override;
+  void OnBlur() override;
+  void OnKeyEvent(ui::KeyEvent* event) override;
+  bool SkipDefaultKeyEventProcessing(const ui::KeyEvent& event) override;
+
+  // ui::TextInputClient. Invar owns the document. Only the active preedit
+  // and its UTF-16 selection are available to the embedding client.
+  base::WeakPtr<ui::TextInputClient> AsWeakPtr() override;
+  void SetCompositionText(const ui::CompositionText& composition) override;
+  size_t ConfirmCompositionText(bool keep_selection) override;
+  void ClearCompositionText() override;
+  void InsertText(const std::u16string& text,
+                  InsertTextCursorBehavior behavior) override;
+  void InsertChar(const ui::KeyEvent& event) override;
+  ui::TextInputType GetTextInputType() const override;
+  ui::TextInputMode GetTextInputMode() const override {
+    return ui::TEXT_INPUT_MODE_DEFAULT;
+  }
+  base::i18n::TextDirection GetTextDirection() const override {
+    return base::i18n::UNKNOWN_DIRECTION;
+  }
+  int GetTextInputFlags() const override { return 0; }
+  bool CanComposeInline() const override { return true; }
+  gfx::Rect GetCaretBounds() const override;
+  gfx::Rect GetSelectionBoundingBox() const override {
+    return GetCaretBounds();
+  }
+  std::optional<gfx::Rect> GetProximateCharacterBounds(
+      const gfx::Range&) const override {
+    return std::nullopt;
+  }
+  std::optional<size_t> GetProximateCharacterIndexFromPoint(
+      const gfx::Point&,
+      ui::IndexFromPointFlags) const override {
+    return std::nullopt;
+  }
+  bool GetCompositionCharacterBounds(size_t index,
+                                     gfx::Rect* rect) const override;
+  bool HasCompositionText() const override { return !ime_.marked.empty(); }
+  FocusReason GetFocusReason() const override {
+    return ime_.focused ? FOCUS_REASON_OTHER : FOCUS_REASON_NONE;
+  }
+  bool GetTextRange(gfx::Range* range) const override;
+  bool GetCompositionTextRange(gfx::Range* range) const override;
+  bool GetEditableSelectionRange(gfx::Range* range) const override;
+  bool SetEditableSelectionRange(const gfx::Range&) override { return false; }
+  bool GetTextFromRange(const gfx::Range& range,
+                        std::u16string* text) const override;
+  void OnInputMethodChanged() override {}
+  bool ChangeTextDirectionAndLayoutAlignment(
+      base::i18n::TextDirection) override {
+    return false;
+  }
+  void ExtendSelectionAndDelete(size_t, size_t) override {}
+  void EnsureCaretNotInRect(const gfx::Rect&) override {}
+  bool IsTextEditCommandEnabled(ui::TextEditCommand) const override {
+    return false;
+  }
+  void SetTextEditCommandForNextKeyEvent(ui::TextEditCommand) override {}
+  ukm::SourceId GetClientSourceForMetrics() const override {
+    return ukm::SourceId();
+  }
+  bool ShouldDoLearning() override { return false; }
+  bool SetCompositionFromExistingText(
+      const gfx::Range&,
+      const std::vector<ui::ImeTextSpan>&) override {
+    return false;
+  }
+  void GetActiveTextInputControlLayoutBounds(
+      std::optional<gfx::Rect>* control,
+      std::optional<gfx::Rect>* selection) override;
+  void SetActiveCompositionForAccessibility(const gfx::Range&,
+                                            const std::u16string&,
+                                            bool) override {}
+
   // viz::ContextLostObserver:
   void OnContextLost() override;
 
@@ -87,6 +165,17 @@ class ZanInvarTextureViewWin : public views::View,
   static void OnSetDragRectsThunk(void* host_ctx,
                                   const ZanInvarRect* rects,
                                   uint32_t count);
+  bool IsAcceptingKeyboardInput() const;
+  void BeginInput();
+  void EndInput();
+  void CancelMarkedText();
+  TextureKey KeyForEvent(const ui::KeyEvent& event) const;
+  void SyncImeState();
+  void SendText(int kind,
+                const std::u16string& text,
+                int start = 0,
+                int length = 0);
+  void PasteText(uint64_t generation, std::u16string text);
   bool IsAcceptingPointerInput() const;
   void SyncEventProcessingEnabled();
   void InjectPointerEvent(const InvarPointerEvent& ev);
@@ -121,6 +210,10 @@ class ZanInvarTextureViewWin : public views::View,
   TexturePixelSize last_backing_px_{0, 0};
   double last_backing_scale_ = 0.0;
   int32_t surface_id_ = 0;
+  TextureImeState ime_;
+  gfx::Range composition_selection_;
+  uint64_t input_generation_ = 0;
+  base::RepeatingClosure blur_callback_;
   bool interactive_ = false;
   bool observing_context_ = false;
   bool halted_notified_ = false;

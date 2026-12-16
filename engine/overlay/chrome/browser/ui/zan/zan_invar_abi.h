@@ -48,6 +48,7 @@ extern "C" {
 #define ZAN_INVAR_CAP_FRAME_DEMAND (1u << 10)
 // The peek_rail surface supports the horizontal header layout.
 #define ZAN_INVAR_CAP_PEEK_HEADER (1u << 11)
+#define ZAN_INVAR_CAP_TEXTURE_TEXT_INPUT (1u << 12)
 
 typedef struct ZanInvarRect {
   float x;
@@ -114,6 +115,23 @@ typedef int32_t (*zan_invar_release_texture_slot_fn)(int32_t surface_id,
                                                      int32_t slot_idx,
                                                      uint64_t gen,
                                                      uint64_t frame_serial);
+typedef void (*zan_invar_inject_key_fn)(int32_t sid,
+                                        int32_t code,
+                                        int32_t mods,
+                                        int32_t is_up);
+typedef void (*zan_invar_inject_text_fn)(int32_t sid,
+                                         int32_t kind,
+                                         const uint16_t* utf16,
+                                         int32_t len,
+                                         int32_t sel_start,
+                                         int32_t sel_len);
+typedef void (*zan_invar_inject_focus_fn)(int32_t sid, int32_t focused);
+typedef int32_t (*zan_invar_get_ime_state_fn)(int32_t sid,
+                                              int32_t* active,
+                                              double* x,
+                                              double* y,
+                                              double* w,
+                                              double* h);
 typedef void (*zan_invar_inject_pointer_fn)(int32_t surface_id,
                                             int32_t kind,
                                             double x,
