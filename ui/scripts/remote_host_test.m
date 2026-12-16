@@ -153,6 +153,24 @@ static void multiple(const ZanInvarHostVtable *host) {
     api->retire(seen[1][i], 0);
   }
   ZanRemoteLease stale = seen[2][0];
+  // All three images are still held by the consumer. Resize replaces the
+  // entire generation. A late return cannot free its successor's slot.
+  for (unsigned round = 0; round < 6; ++round) {
+    assert(api->resize(2, 320 + round, 72, 1));
+    counts[2] = 0;
+    for (unsigned i = 0; i < 4; ++i) {
+      api->invalidate(2);
+      assert(api->tick(NSProcessInfo.processInfo.systemUptime * 1000));
+      if (!i) {
+        assert(seen[2][0].generation > stale.generation);
+        assert(seen[2][0].serial == 1 && seen[2][0].slot == stale.slot);
+        api->retire(stale, 0);
+      }
+      assert(counts[2] == (i < 3 ? i + 1 : 3));
+    }
+    stale = seen[2][0];
+  }
+  puts("REMOTE_RESIZE_OK six generations with three unreleased images each");
   api->detach(2);
   assert(api->attach("toast", 5, 1, host, NULL) == 2);
   assert(api->resize(2, 300, 72, 1));

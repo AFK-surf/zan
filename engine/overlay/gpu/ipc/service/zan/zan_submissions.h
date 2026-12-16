@@ -4,7 +4,6 @@
 #import <Metal/Metal.h>
 
 #include <map>
-#include <set>
 #include <utility>
 
 #include "gpu/ipc/service/zan/zan_gpu_api.h"
@@ -16,69 +15,73 @@ namespace gpu {
 template <class Box, class Slot>
 class ZanSubmissions {
  public:
-  void Register(const Box& box) { owned_.insert(box); }
+  void Register(const Box& box) { owned_.try_emplace(box); }
 
   bool Available(const Box& box) const {
-    return owned_.contains(box) && !slots_.contains(box);
+    auto it = owned_.find(box);
+    return it != owned_.end() && !it->second.serial && !slots_.contains(box);
   }
 
   void Add(const Box& box, Slot slot) {
     slots_.emplace(box, std::move(slot));
   }
 
-  bool Forget(const Box& box, auto retire) {
+  void Forget(const Box& box) {
     owned_.erase(box);
-    auto it = slots_.find(box);
-    return it == slots_.end() || it->second.write ||
-           Release(box, it->second.key, retire);
+    if (auto it = slots_.find(box); it != slots_.end())
+      it->second.cancelled = true;
   }
 
-  bool Release(const Box& box, ZanLease key, auto retire) {
-    auto it = slots_.find(box);
-    if (it == slots_.end() || it->second.key != key || it->second.cancelled)
-      return false;
-    if (it->second.write) {
+  bool Release(const Box& box, ZanLease key) {
+    if (auto it = slots_.find(box); it != slots_.end()) {
+      if (it->second.key != key)
+        return false;
       it->second.cancelled = true;
       return true;
     }
-    if (!retire(key))
+    auto it = owned_.find(box);
+    if (it == owned_.end() || (it->second.serial && it->second != key))
       return false;
-    slots_.erase(it);
+    it->second = {};
     return true;
   }
 
   bool Finish(const Box& box, auto retire, auto settling) {
-    auto& slot = slots_.at(box);
-    // Completed implies scheduled even if a scheduled handler is still running.
+    auto node = slots_.extract(box);
+    if (node.empty())
+      return false;
+    auto& slot = node.mapped();
     bool ok = owned_.contains(box) &&
               slot.buffer.status == MTLCommandBufferStatusCompleted;
     slot.write->End(ok);
     slot.write.reset();
-    bool deliver = ok && !slot.cancelled && slot.client.is_connected();
-    slot.cancelled = false;
+    // Metal has finished with the target. Viz owns a separate read lifetime:
+    // keep the mailbox unavailable, but never pin the encoder generation.
+    bool retired = retire(slot.key);
+    bool deliver = ok && retired && !slot.cancelled && slot.client.is_connected();
+    if (deliver)
+      owned_.at(box) = slot.key;
+    else if (!ok || !retired)
+      Forget(box);
     slot.client->Done(deliver, deliver && settling(slot.key.surface));
-    slot.client.reset();
-    if (!ok)
-      return Forget(box, retire);
-    return deliver || Release(box, slot.key, retire);
+    return retired;
   }
 
   bool Drain(auto retire) {
+    bool ok = true;
     for (auto& [box, slot] : slots_) {
-      if (slot.write) {
-        [slot.buffer waitUntilCompleted];
-        slot.write->End(false);
-      }
+      [slot.buffer waitUntilCompleted];
+      slot.write->End(false);
       if (!retire(slot.key))
-        return false;
+        ok = false;
     }
     slots_.clear();
     owned_.clear();
-    return true;
+    return ok;
   }
 
  private:
-  std::set<Box> owned_;
+  std::map<Box, ZanLease> owned_;
   std::map<Box, Slot> slots_;
 };
 

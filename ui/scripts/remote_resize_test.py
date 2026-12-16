@@ -1,0 +1,259 @@
+"""Mock host. Exercise the actual remote host with delayed Viz callbacks."""
+from pathlib import Path
+from cpp_host_harness import ZAN_DIR, compile_and_run, extract_braced
+
+MOCK = r"""
+#include <array>
+#include <cassert>
+#include <cstdio>
+#include <functional>
+#include <iostream>
+#include <map>
+#include <memory>
+#include <utility>
+#include <vector>
+#include "chrome/browser/ui/zan/zan_remote_flow.h"
+#define VLOG(x) if (false) std::clog
+#define LOG(x) std::clog
+namespace base {
+using ReadOnlySharedMemoryRegion = int;
+struct RepeatingClosure {
+  std::function<void()> f;
+  void Run() { f(); }
+  explicit operator bool() const { return !!f; }
+};
+template<class Source, class Observer>
+struct ScopedObservation {
+  Source* source = nullptr;
+  Observer* observer;
+  explicit ScopedObservation(Observer* o) : observer(o) {}
+  Source* GetSource() { return source; }
+  void Reset() { if (source) source->observer = nullptr; source = nullptr; }
+  void Observe(Source* s) { source = s; s->observer = observer; }
+};
+auto Unretained(auto* p) { return p; }
+auto BindRepeating(auto f, auto... a) { return RepeatingClosure{std::bind_front(f, a...)}; }
+auto BindOnce(auto f, auto... a) { return std::bind_front(f, a...); }
+}
+namespace gfx {
+struct Size {
+  int w = 0, h = 0;
+  int width() const { return w; }
+  int height() const { return h; }
+  bool IsEmpty() const { return !w || !h; }
+  bool operator==(const Size&) const = default;
+};
+struct Rect {
+  Size s;
+  int x() const { return 0; }
+  int y() const { return 0; }
+  int width() const { return s.w; }
+  int height() const { return s.h; }
+  Size size() const { return s; }
+  bool operator==(const Rect&) const = default;
+  int ToString() const { return width(); }
+};
+}
+namespace gpu {
+struct SyncToken {
+  int value = 0;
+  bool HasData() const { return value; }
+  bool verified_flush() const { return value > 0; }
+};
+}
+struct Texture {
+  int token = 0;
+  void UpdateDestructionSyncToken(gpu::SyncToken t) { token = t.value; }
+};
+using Image = std::shared_ptr<Texture>;
+using zan::RemoteFlow;
+using Lease = ZanRemoteLease;
+enum class Action { kDraw, kRelease, kUnbind };
+namespace viz {
+struct TransferableResource {
+  enum class ResourceSource { kUI };
+  enum class SynchronizationType { kGpuCommandsCompleted };
+  SynchronizationType synchronization_type;
+  int id = 0;
+  static TransferableResource Make(Image, ResourceSource, gpu::SyncToken token) {
+    TransferableResource resource{};
+    resource.id = token.value;
+    return resource;
+  }
+};
+}
+namespace ui {
+struct Compositor;
+struct CompositorObserver {
+  virtual void OnCompositorVisibilityChanged(Compositor*, bool) = 0;
+  virtual void OnCompositingShuttingDown(Compositor*) = 0;
+};
+struct Compositor {
+  CompositorObserver* observer = nullptr;
+  bool visible = true;
+  bool IsVisible() { return visible; }
+  void Show(bool v) { visible = v; observer->OnCompositorVisibilityChanged(this, v); }
+};
+struct LayerSolidColor {};
+struct LayerWithExternalTexture {
+  gfx::Rect bounds;
+  bool visible = true;
+  std::vector<std::function<void(gpu::SyncToken, bool)>> returns;
+  int clears = 0;
+  bool IsVisible() { return visible; }
+  Compositor compositor;
+  Compositor* GetCompositor() { return &compositor; }
+  bool parent() { return true; }
+  float device_scale_factor() { return 1; }
+  void SetBounds(gfx::Rect r) { bounds = r; }
+  int pending = 0;
+  void ClearTexture() {
+    ++clears;
+    if (std::exchange(pending, 0))
+      std::exchange(returns.back(), {})({}, false);
+  }
+  bool PrepareTransferableResource(int& id) {
+    if (!pending) return false;
+    id = std::exchange(pending, 0);
+    return true;
+  }
+  void SetTransferableResource(viz::TransferableResource res, auto callback, gfx::Size size) {
+    assert(!pending);
+    pending = res.id;
+    assert(size == bounds.size());
+    returns.emplace_back(std::move(callback));
+  }
+  void SchedulePaint(gfx::Rect r) { assert(r.size() == bounds.size()); }
+};
+}
+struct RailPresentation {
+  RailPresentation() = default;
+  RailPresentation(auto*, int, base::RepeatingClosure, base::RepeatingClosure)
+      : requested(10) {}
+  uint64_t requested = 9;
+  unsigned begins = 0;
+  bool waiting() { return false; }
+  uint64_t ticket() { return requested; }
+  void Reset() { if (!requested) requested = 11; }
+  void Begin(Lease, auto&, auto&) { ++begins; }
+  bool DeferRelease(Lease) { return false; }
+};
+@STRUCTS@
+struct RemoteHost {
+  uint64_t epoch_ = 1;
+  std::map<unsigned, Surface> surfaces_;
+  struct Channel { bool IsLost() { return false; } } channel;
+  Channel* channel_ = &channel;
+  struct Api {
+    int retired = 0, resized = 0;
+    void retire(Lease, int) { ++retired; }
+    bool resize(int, int, int, float) { ++resized; return true; }
+    bool resize_region(int, int, int, float, ZanRemoteRegion) { return false; }
+    void invalidate(int) {}
+  };
+  std::unique_ptr<Api> api_ = std::make_unique<Api>();
+  Api& api = *api_;
+  bool receipts_ = true;
+  std::vector<Action> sent;
+  int delay = -1;
+  void Send(Surface&, Action a, Lease, int) { sent.push_back(a); }
+  void Lost() { assert(false); }
+  void Schedule(int d = 8) { delay = d; }
+  @METHODS@
+};
+@PEEK@
+int main() {
+  TestPeekReplacementBeforeCommit();
+  RemoteHost h;
+  Surface& s = h.surfaces_[1];
+  int wakes = 0;
+  s.wake.f = [&]{ ++wakes; };
+  s.ObserveVisibility();
+  assert(!s.Showing());
+  s.visible = true;
+  s.watch = std::make_unique<RailPresentation>();
+  s.Resize({240,840}); assert(s.Showing());
+  h.Rebind(s, 1, true);
+  for (unsigned i = 1; i <= 20; ++i) {
+    const Lease key{1,i,1,1,0};
+    const gfx::Rect old = s.target;
+    const auto installed = s.layer.bounds;
+    auto& slot = s.slots[0];
+    assert(!slot.image && s.flow.Push(key, true, 1));
+    slot.image = std::make_shared<Texture>();
+    slot.ticket = 9;
+    h.SubmitNext(s);
+    assert(h.sent.back() == Action::kDraw);
+    if (i < 20) {
+      s.Resize({240,840 - int(i)*7});
+      h.Rebind(s, 1, true);
+      assert(h.sent.back() == Action::kDraw && s.layer.bounds == installed);
+    }
+    h.Resolve({key,Action::kDraw}, true, false, {1});
+    assert(s.layer.bounds == old && !s.layer.clears && s.layer.returns.size() == i);
+    assert(!h.api.retired && s.watch->begins == (i == 20 ? 1u : 0u));
+    int resource = 0;
+    assert(s.layer.PrepareTransferableResource(resource) && resource == 1);
+    if (i == 20) break;
+    assert(h.delay == 0);
+    h.Rebind(s, 1, true);
+    assert(h.sent.back() == Action::kUnbind && s.unbinding);
+    h.Resolve({key,Action::kUnbind}, true, false, {});
+    h.Rebind(s, 1, true);
+    assert(s.layer.bounds == old && !s.layer.clears && !s.NeedsBind());
+  }
+  assert(h.api.resized == 20);
+  const auto count = h.sent.size();
+  for (int i=0; i<19; ++i) s.layer.returns[i]({10}, true);
+  assert(h.sent.size() == count && !s.NeedsBind() && !h.api.retired);
+  s.layer.returns.back()({20}, false);
+  assert(h.sent.back() == Action::kRelease && !h.api.retired);
+  assert(s.slots[0].image->token == 20);
+  h.Resolve({{1,20,1,1,0},Action::kRelease}, true, false, {21});
+  assert(h.api.retired == 1);
+  const Lease last{1,20,1,1,0};
+  assert(h.ForReply({last,Action::kRelease}) == &s);
+  assert(!h.ForReply({{2,20,1,1,0},Action::kRelease}));
+  assert(!h.ForReply({{1,19,1,1,0},Action::kRelease}));
+  const Lease hidden{1,20,2,1,0};
+  assert(s.flow.Push(hidden, true, 1));
+  h.SubmitNext(s);
+  assert(s.flow.busy());
+  s.layer.compositor.Show(false);
+  assert(wakes == 1 && !s.Showing() && s.dirty);
+  h.Resolve({hidden,Action::kDraw}, true, false, {22});
+  assert(s.layer.returns.size() == 20 && h.sent.back() == Action::kRelease);
+  h.Rebind(s, 1, false);
+  assert(s.layer.clears == 1);
+  assert(!h.ForReply({last,Action::kRelease}));
+  h.Resolve({hidden,Action::kUnbind}, true, false, {});
+  s.layer.compositor.Show(true);
+  assert(wakes == 2 && s.Showing());
+  h.Rebind(s, 1, s.Showing());
+  assert(!s.NeedsBind() && h.api.resized == 21);
+  const Lease restored{1,21,1,1,0};
+  assert(s.flow.Push(restored, true, 1));
+  s.slots[0].image = std::make_shared<Texture>();
+  s.slots[0].ticket = 9;
+  h.SubmitNext(s);
+  h.Resolve({restored,Action::kDraw}, true, false, {23});
+  assert(s.layer.returns.size() == 21 && s.watch->begins == 2);
+  s.layer.compositor.observer->OnCompositingShuttingDown(&s.layer.compositor);
+  assert(!s.layer.compositor.observer && s.dirty);
+  h.surfaces_.erase(1);
+  assert(!h.ForReply({last,Action::kDraw}));
+  puts("remote_resize_test: PASS 20 consecutive frames, late Viz releases, no stale receipt, hide/restore, shutdown, Peek replacement before commit");
+}
+"""
+
+if __name__ == "__main__":
+    src = (ZAN_DIR / "zan_remote_gpu_mac.mm").read_text(encoding="utf-8")
+    structs = "\n".join(extract_braced(src, sig) + ";" for sig in
+                        ("struct Reply", "struct Slot", "struct Surface"))
+    structs = structs.replace(extract_braced(src, "void Shade("), "void Shade(uint8_t) {}")
+    methods = "\n".join(extract_braced(src, sig) for sig in
+                        ("void Watch(", "Surface* ForReply(", "void Rebind(", "void SubmitNext(", "void Resolve(", "void Release(Lease"))
+    peek = Path(__file__).with_name("fixtures") / "zan_remote_gpu_host_test.cc"
+    code = MOCK.replace("@STRUCTS@", structs).replace("@METHODS@", methods)
+    compile_and_run(code.replace("@PEEK@", peek.read_text(encoding="utf-8")),
+                    "remote_resize_test")
