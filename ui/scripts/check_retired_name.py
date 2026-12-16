@@ -12,8 +12,9 @@ import sys
 
 ALLOWLIST = "ui/scripts/retired-name-allowlist.json"
 OLD = "mb" + "ui"  # (split, so this file is no hit of its own)
-BINARY_EXTS = {".png", ".jpg", ".jpeg", ".gif", ".ico", ".icns", ".webp", ".woff", ".woff2", ".ttf", ".otf",
-               ".wasm", ".zip", ".gz", ".a", ".o", ".so", ".dylib", ".dll", ".exe", ".pdf", ".mp4", ".mov"}
+# A file is binary, and its contents unread, when its first 8000 bytes hold a NUL: what `git grep -I` skips. Its name
+# says nothing (a plain-text `.pdf` is read).
+BINARY_SNIFF = 8000
 
 
 def check(root, rel_files):
@@ -35,14 +36,14 @@ def check(root, rel_files):
     for rel in sorted(rel_files):
         if OLD in rel.lower():
             out.append((rel, 0, f"the retired framework's name in the path: {rel}"))
-        if rel == ALLOWLIST or os.path.splitext(rel)[1].lower() in BINARY_EXTS:
+        if rel == ALLOWLIST:
             continue
         try:
             with open(os.path.join(root, rel), "rb") as f:
                 raw = f.read()
         except OSError:
             continue
-        if b"\0" in raw[:2048] or OLD.encode() not in raw.lower():
+        if b"\0" in raw[:BINARY_SNIFF] or OLD.encode() not in raw.lower():
             continue
         for ln, text in enumerate(raw.decode("utf-8", errors="replace").splitlines(), 1):
             if OLD not in text.lower():
