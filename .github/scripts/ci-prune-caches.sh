@@ -61,7 +61,21 @@ trap 'rm -rf "$tmp"' EXIT
 bounded() {
   "$@" &
   b_pid=$!
-  (sleep "$budget"; kill "$b_pid") >/dev/null 2>&1 &
+  (
+    # A foreground sleep outlives a terminated watcher. Wait for a child instead
+    # so TERM can interrupt wait and the watcher can reap its own timer.
+    cancelled=0
+    trap 'cancelled=1' TERM
+    sleep "$budget" &
+    timer=$!
+    if [ "$cancelled" = 0 ]; then wait "$timer"; fi
+    if [ "$cancelled" = 1 ]; then
+      kill "$timer"
+      wait "$timer"
+    else
+      kill "$b_pid"
+    fi
+  ) >/dev/null 2>&1 &
   b_watch=$!
   wait "$b_pid"
   b_rc=$?

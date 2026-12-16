@@ -216,14 +216,18 @@ func TestPEHeaderAndChecksum(t *testing.T) {
 // eight paddings must read back to the same installer.
 func TestSignedSFXReadsBackAtEveryAlignmentPadding(t *testing.T) {
 	uninstaller, _ := signedForTest(t, testPE(t, 2048, true))
-	probe, _ := packForTest(t, t.TempDir(), testPE(t, 4096, true), uninstaller, "0.3.4")
+	probe, probeTrailer := packForTest(t, t.TempDir(), testPE(t, 4096, true), uninstaller, "0.3.4")
 	probeSize := len(readFile(t, probe))
 
 	for wantPad := 0; wantPad < 8; wantPad++ {
 		tmp := t.TempDir()
 		// The stub is outside both compressed streams, so its length moves the file size byte for byte.
 		grow := ((8-wantPad)%8 - probeSize%8 + 8) % 8
-		sfx, packed := packForTest(t, tmp, testPE(t, 4096+grow, true), uninstaller, "0.3.4")
+		// Exactly one padding uses the original probe unchanged.
+		sfx, packed := probe, probeTrailer
+		if grow != 0 {
+			sfx, packed = packForTest(t, tmp, testPE(t, 4096+grow, true), uninstaller, "0.3.4")
+		}
 
 		unsignedTr, err := ReadTrailer(sfx)
 		if err != nil || unsignedTr != packed {

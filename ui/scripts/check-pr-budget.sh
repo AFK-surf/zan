@@ -119,13 +119,15 @@ done
 # 3. Pure C++20 offline modules & policy headers must stay clean under -Wunsafe-buffer-usage -Werror.
 CXX_BIN="${CXX:-clang++}"
 if command -v "$CXX_BIN" >/dev/null 2>&1 && "$CXX_BIN" --version 2>/dev/null | grep -qi clang; then
+  inputs=()
   for src in \
     "$ROOT/engine/overlay/chrome/browser/ui/zan/zan_profile_gate.cc" \
     "$ROOT/engine/overlay/chrome/browser/ui/zan/zan_atc_matcher.cc"; do
     if [ -f "$src" ]; then
-      "$CXX_BIN" -std=c++20 -Wunsafe-buffer-usage -Werror -fsyntax-only -I"$ROOT/engine/overlay" "$src"
+      inputs+=("$src")
     fi
   done
+  source_count="${#inputs[@]}"
   for hdr in \
     "$ROOT/engine/overlay/chrome/browser/ui/zan/zan_win_layout_policy.h" \
     "$ROOT/engine/overlay/chrome/browser/ui/zan/zan_compact_header_policy.h" \
@@ -161,9 +163,33 @@ if command -v "$CXX_BIN" >/dev/null 2>&1 && "$CXX_BIN" --version 2>/dev/null | g
     "$ROOT/engine/overlay/chrome/browser/ui/zan/zan_space_theme_policy.h" \
     "$ROOT/engine/overlay/chrome/browser/ui/zan/zan_invar_mount.h"; do
     if [ -f "$hdr" ]; then
-      "$CXX_BIN" -std=c++20 -Wunsafe-buffer-usage -Werror -x c++ -fsyntax-only -I"$ROOT/engine/overlay" "$hdr"
+      inputs+=("$hdr")
     fi
   done
+  # Each header needs a fresh translation unit: an earlier include must not hide a missing one.
+  jobs="$(nproc 2>/dev/null || sysctl -n hw.ncpu 2>/dev/null || echo 1)"
+  python3 - "$CXX_BIN" "$jobs" "$source_count" "$ROOT/engine/overlay" "${inputs[@]}" <<'PYTHON'
+from concurrent.futures import ThreadPoolExecutor
+import subprocess
+import sys
+
+compiler, jobs, source_count, overlay, *inputs = sys.argv[1:]
+
+def check(item):
+    index, path = item
+    flags = ["-std=c++20", "-Wunsafe-buffer-usage", "-Werror"]
+    if index >= int(source_count):
+        flags.extend(["-x", "c++"])
+    return subprocess.run([compiler, *flags, "-fsyntax-only", "-I" + overlay, path], stderr=subprocess.PIPE)
+
+failed = False
+with ThreadPoolExecutor(max_workers=max(1, min(4, int(jobs)))) as pool:
+    # map yields results in input order even when compilers finish out of order.
+    for result in pool.map(check, enumerate(inputs)):
+        sys.stderr.buffer.write(result.stderr)
+        failed |= result.returncode != 0
+sys.exit(failed)
+PYTHON
   echo "UNSAFE_BUFFER_CHECK_OK"
 fi
 

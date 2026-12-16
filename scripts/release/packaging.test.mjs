@@ -581,12 +581,43 @@ test("pr-redlines.yml runs unconditionally with zero paths filter and check-pr-b
     execFileSync("git", ["add", "."], { cwd: tmpRepo });
     execFileSync("git", ["commit", "-q", "-m", "init"], { cwd: tmpRepo });
 
+    // okRes compiled the real tree. For the identical copies, verify every independent
+    // compiler invocation and its flags while exercising the real diff and dependency checks.
+    const cxx = path.join(tmpRepo, "record-cxx");
+    const calls = path.join(tmpRepo, "cxx.log");
+    fs.writeFileSync(cxx, `#!/bin/sh
+if [ "$1" = --version ]; then echo clang; exit 0; fi
+printf '%s\\n' "$*" >> "$CXX_CALLS"
+`, { mode: 0o755 });
+    const expected = `
+      profile_gate.cc win_layout_policy.h compact_header_policy.h frame_drag_policy.h
+      frame_theme_policy.h inset_corner_policy.h sidebar_resize_policy.h sidebar_mode_policy.h
+      vsync_pump_policy.h favicon_policy.h extensions_policy.h omnibox_policy.h
+      address_anchor_policy.h arc_import_policy.h arc_import_extra_policy.h arc_import_passwords_policy.h
+      arc_import_proprietary_policy.h boost_policy.h updater_policy.h webview_drag_policy.h
+      download_policy.h edge_sidebar_policy.h split_drag_policy.h tab_batch_policy.h
+      tab_tearoff_policy.h peek_motion_policy.h peek_motion_policy.cc peek_rail_policy.h
+      peek_rail_lease.h essentials_policy.h pinned_tab_policy.h site_controls_policy.h
+      space_theme_policy.h invar_mount.h
+    `.trim().split(/\s+/).map((file) => {
+      const language = file === "profile_gate.cc" ? "" : " -x c++";
+      const overlay = path.join(tmpRepo, "engine/overlay");
+      return `-std=c++20 -Wunsafe-buffer-usage -Werror${language} -fsyntax-only -I${overlay} ${overlay}/chrome/browser/ui/zan/zan_${file}`;
+    }).sort();
+    const checkSyntheticBudget = () => {
+      fs.writeFileSync(calls, "");
+      const result = spawnSync("bash", [path.join(tmpRepo, "ui/scripts/check-pr-budget.sh"), "--require-base", "HEAD"], {
+        encoding: "utf8", env: { ...process.env, CXX: cxx, CXX_CALLS: calls },
+      });
+      assert.equal(result.status, 0, `${result.stdout}\n${result.stderr}`);
+      assert.match(result.stdout, /UNSAFE_BUFFER_CHECK_OK/);
+      assert.deepEqual(fs.readFileSync(calls, "utf8").trim().split("\n").sort(), expected);
+      return result;
+    };
+
     // (1) Add 3 lines to probe-sample.mjs -> non_test_added=0, verifier_added=3
     fs.appendFileSync(path.join(tmpRepo, "engine/scripts/probe-sample.mjs"), "const a = 1;\nconst b = 2;\nconst c = 3;\n");
-    const verRes = spawnSync("bash", [path.join(tmpRepo, "ui/scripts/check-pr-budget.sh"), "--require-base", "HEAD"], {
-      encoding: "utf8",
-    });
-    assert.equal(verRes.status, 0, `${verRes.stdout}\n${verRes.stderr}`);
+    const verRes = checkSyntheticBudget();
     assert.match(verRes.stdout, /PR_BUDGET_STATS: non_test_added=0 \(target <= 1200\) verifier_added=3/);
 
     // (2) Source-only ui/deps/invar directory WITHOUT .git metadata -> MUST fail loud
@@ -638,10 +669,7 @@ test("pr-redlines.yml runs unconditionally with zero paths filter and check-pr-b
 
     // 3c: exact 40-char match -> PASS with INVAR_PIN_CHECK_OK
     fs.writeFileSync(path.join(tmpRepo, "ui/deps.env"), `PION_REV=${pionSha}\nINVAR_REV=${invarSha}\n`);
-    const exactRes = spawnSync("bash", [path.join(tmpRepo, "ui/scripts/check-pr-budget.sh"), "--require-base", "HEAD"], {
-      encoding: "utf8",
-    });
-    assert.equal(exactRes.status, 0, `${exactRes.stdout}\n${exactRes.stderr}`);
+    const exactRes = checkSyntheticBudget();
     assert.match(exactRes.stdout, /INVAR_PIN_CHECK_OK:/);
 
     // (4a) fetch-deps.sh with a linked worktree containing uncommitted local edits MUST refuse to delete/overwrite
@@ -763,10 +791,7 @@ test("pr-redlines.yml runs unconditionally with zero paths filter and check-pr-b
     assert.match(fs.readFileSync(path.join(pionDir, "std/os/pion.toml"), "utf8"), /version = "0.2.0"/);
     assert.equal(fs.existsSync(path.join(pionDir, "runtime")), false, "a PION_REV bump keeps the std/-only checkout");
     assert.deepEqual(fs.readdirSync(path.join(tmpRepo, "ui/deps")).filter((n) => n.startsWith(".fetch-")), []);
-    const pionOk = spawnSync("bash", [path.join(tmpRepo, "ui/scripts/check-pr-budget.sh"), "--require-base", "HEAD"], {
-      encoding: "utf8",
-    });
-    assert.equal(pionOk.status, 0, `${pionOk.stdout}\n${pionOk.stderr}`);
+    const pionOk = checkSyntheticBudget();
     assert.match(pionOk.stdout, /PION_PIN_CHECK_OK:/);
     fs.writeFileSync(path.join(tmpRepo, "ui/deps.env"), `PION_REV=${pionSha}\nINVAR_REV=${invarShaV2}\n`);
     const pionDrift = spawnSync("bash", [path.join(tmpRepo, "ui/scripts/check-pr-budget.sh"), "--require-base", "HEAD"], {

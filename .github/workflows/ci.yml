@@ -119,12 +119,14 @@ jobs:
         run: |
           set -euo pipefail
           go vet ./...
-          # Run every package and concurrent delta test (incl. zdelta ApplyDelta goroutines) under -race.
-          # The two 18-20 MiB bsdiff window-math tests invoke strictly single-threaded bsdiff.go
-          # (zstd concurrency=1, zero goroutines) where -race adds ~90s of shadow-memory overhead;
-          # run them at full native speed right after with -count=1 so zero test coverage is lost.
-          go test -race -skip '^TestBsdiff_(LargeBinaryUnalignedShiftAndSymmetricWindow|ExhaustedOldTailAndPrepend)$' ./...
-          go test -v -count=1 ./internal/delta -run '^TestBsdiff_(LargeBinaryUnalignedShiftAndSymmetricWindow|ExhaustedOldTailAndPrepend)$'
+          # Keep every concurrent delta test under -race. Only the two single-threaded
+          # large bsdiff window tests run at native speed, alongside the race suite.
+          go test -v -count=1 ./internal/delta -run '^TestBsdiff_(LargeBinaryUnalignedShiftAndSymmetricWindow|ExhaustedOldTailAndPrepend)$' &
+          bsdiff_pid=$!
+          rc=0
+          go test -race -skip '^TestBsdiff_(LargeBinaryUnalignedShiftAndSymmetricWindow|ExhaustedOldTailAndPrepend)$' ./... || rc=1
+          wait "$bsdiff_pid" || rc=1
+          exit "$rc"
 
       - name: Go <-> C++ Updater Wire Parity Test
         run: CXX="${CXX:-$(command -v clang++ || command -v g++ || echo c++)}" python3 ui/scripts/updater_wire_parity_test.py
@@ -177,18 +179,24 @@ jobs:
             node --check scripts/release/win-go-build.mjs
             node --check scripts/release/publish-r2-release.mjs
             node --test engine/scripts/sync-engine.test.mjs engine/scripts/patch-manifest.test.mjs engine/scripts/patch-contracts.test.mjs engine/scripts/engine-gn.test.mjs engine/scripts/engine-build-id.test.mjs engine/scripts/gcp-win-incremental.test.mjs engine/scripts/probe-window-group.test.mjs scripts/release/provision-profile-mac.test.mjs scripts/release/notary-mac.test.mjs scripts/release/zan-installer.test.mjs scripts/release/packaging.test.mjs scripts/release/sign-win.test.mjs scripts/release/win-go-build.test.mjs scripts/release/r2-state.test.mjs scripts/release/r2-s3.test.mjs scripts/release/publish-r2-release.test.mjs scripts/release/size-gate.test.mjs
+          ) > "$log_dir/node-scripts.log" 2>&1 & p_node=$!
+          (
             bash .github/scripts/test-verify-reuse-run-sha.sh
             sh .github/scripts/test-ensure-win-unzip.sh
             sh .github/scripts/test-ci-prune-caches.sh
             bash .github/scripts/test-classify-ci-changes.sh
-          ) > "$log_dir/node-scripts.log" 2>&1 & p_node=$!
+          ) > "$log_dir/shell-scripts.log" 2>&1 & p_shell=$!
           rc=0
           wait "$p_go" || rc=1
           if ! wait "$p_node"; then
             echo "::error::Node script checks/tests failed"
             rc=1
           fi
-          cat "$log_dir/node-scripts.log"
+          if ! wait "$p_shell"; then
+            echo "::error::Shell script tests failed"
+            rc=1
+          fi
+          cat "$log_dir/node-scripts.log" "$log_dir/shell-scripts.log"
           exit "$rc"
 
       - name: Installer UI Static Glass Gate (0 Glass::liquid)
