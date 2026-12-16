@@ -590,12 +590,6 @@ void ZanShellView::SetDraggableRegion(SkRegion region) {
   draggable_region_ = std::move(region);
 }
 
-void ZanShellView::BindEdgeSidebarHost(views::View* browser_view) {
-  if (invar_sidebar_) {
-    invar_sidebar_->BindEdgeSidebarHost(browser_view);
-  }
-}
-
 void ZanShellView::BindEmptyNtpHost(views::View* multi_contents_view) {
   if (empty_ntp_) {
     empty_ntp_->BindMultiContentsView(multi_contents_view);

@@ -32,7 +32,7 @@ flowchart TB
 
   subgraph Shell["Native GPU UI Shell (libzan_invar_shell.dylib / zan_invar_shell.dll)"]
     PionRuntime["Pion + Invar Reactive UI Runtime (zan_shell + shell_ui)"]
-    Surfaces["8 Native GPU Surfaces (sidebar, overlay, ntp, edge_rail, toast, context_menu, peek_rail, drag_card)"]
+    Surfaces["7 Native GPU Surfaces (sidebar, overlay, ntp, toast, context_menu, peek_rail, drag_card)"]
     GpuRender["Native GPU Renderer (Metal on macOS / D3D11 on Windows)"]
   end
 

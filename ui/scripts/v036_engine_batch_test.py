@@ -146,9 +146,6 @@ class ZanInvarSidebar : public TabStripModelObserver {
   zan::ZanSnapshotGate snapshot_gate_;
   zan::SnapshotBatch snapshot_batch_;
   zan::SnapshotCounters snapshot_counters_;
-  // (the Edge rail's own push, told the window's snapshot: none mounted here)
-  struct EdgeRail { void PushRail(const base::DictValue&) {} };
-  EdgeRail* edge_sidebar_controller_ = nullptr;
   FakeTimer snapshot_coalesce_timer_;
   struct Shell { void NotifyOverlaySnapshotUpdated(const base::DictValue&) {} };
   Shell* shell_view_ = nullptr;
