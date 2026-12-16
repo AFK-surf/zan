@@ -550,14 +550,6 @@ img { max-width: 100%; height: auto; }
 .horizon-ground { fill: var(--paper); }
 .horizon-rim { fill: none; stroke-width: 2; vector-effect: non-scaling-stroke; }
 
-/* ── Tour: a 1:1 piece of Zan's window; the part being told is solid, the rest is wireframe ─── */
-
-.tour {
-  position: relative;
-  overflow-x: clip;
-  padding: 72px max(var(--gutter), (100vw - var(--maxw)) / 2) 40px;
-}
-.tour-head { max-width: 640px; }
 .display {
   margin: 0;
   font: 400 clamp(44px, 5.4vw, 72px)/0.98 var(--display);
@@ -565,52 +557,3 @@ img { max-width: 100%; height: auto; }
   color: var(--ink);
 }
 .display-s { font-size: clamp(34px, 3.4vw, 44px); }
-.tour-lede {
-  margin: 20px 0 0;
-  max-width: 54ch;
-  font-size: 18px;
-  line-height: 1.5;
-  color: var(--ink-2);
-  text-wrap: pretty;
-}
-
-.tour-body {
-  display: grid;
-  grid-template-columns: minmax(260px, 340px) minmax(0, 1fr);
-  column-gap: 56px;
-  margin-top: 24px;
-}
-.tour-steps { list-style: none; margin: 0; padding: 0; }
-.step {
-  min-height: 64svh;
-  display: flex;
-  flex-direction: column;
-  justify-content: center;
-  padding: 24px 0;
-}
-.js-tour .step:not(.is-current) h3,
-.js-tour .step:not(.is-current) p { color: var(--ink-3); }
-.step h3, .step p { transition: color 250ms var(--ease); }
-.step h3 {
-  margin: 0;
-  font-size: 22px;
-  line-height: 1.25;
-  font-weight: 650;
-  letter-spacing: -0.015em;
-}
-.step p {
-  margin: 10px 0 0;
-  font-size: 17px;
-  line-height: 1.5;
-  color: var(--ink-2);
-  text-wrap: pretty;
-}
-
-.tour-stage {
-  position: sticky;
-  top: calc(50svh - 300px);
-  height: 600px;
-  align-self: start;
-  margin-top: calc(32svh - 300px);
-  margin-bottom: calc(32svh - 300px);
-}

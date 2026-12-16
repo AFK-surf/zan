@@ -132,146 +132,95 @@
       </div>
     </section>
 
-    <section class="tour" aria-labelledby="tour-title">
-      <div class="tour-head">
-        <h2 id="tour-title" class="display">Drawn on the GPU.</h2>
-        <p class="tour-lede">Zan’s interface is native: views drawn with Metal on macOS and Direct3D 11 on Windows, no WebUI and no React. Underneath, it is Chromium.</p>
-      </div>
+    <section class="tour" aria-label="Explore Zan" data-swipe="(max-width: 760px), (pointer: coarse)">
       <div class="tour-body">
-        <ol class="tour-steps">
-          <li class="step" data-step="sidebar">
-            <h3>Tabs on the side</h3>
-            <p>Your address, favorites and tabs stack in a vertical sidebar, with room for long titles.</p>
-          </li>
-          <li class="step" data-step="compact">
-            <h3>Out of the way</h3>
-            <p>Compact mode hides the sidebar and slides it back in when your pointer reaches the edge.</p>
-          </li>
-          <li class="step" data-step="spaces">
-            <h3>A Space for each thing</h3>
-            <p>Spaces keep separate sets of tabs in one window. Each Space has its own color, and the window takes it on.</p>
-          </li>
-          <li class="step" data-step="split">
-            <h3>Two pages at once</h3>
-            <p>Split View puts two tabs side by side, and the sidebar keeps them together as one row.</p>
-          </li>
-          <li class="step" data-step="palette">
-            <h3>One field for everything</h3>
-            <p>The Command Palette finds open tabs, searches the web and opens addresses from the keyboard.</p>
-          </li>
-        </ol>
-
         <div class="tour-stage" aria-hidden="true">
-          <div class="zw" data-step="sidebar" data-space="0" data-zw>
-            <div class="zw-frame" data-part="frame">
-              <span class="zw-tint zw-tint-0"></span>
-              <span class="zw-tint zw-tint-1"></span>
-              <span class="zw-tint zw-tint-2"></span>
-            </div>
-
-            <div class="zw-page" data-part="split">
-              <div class="zw-card zw-card-a">
-                <div class="pg-body">
-                  <span class="pg-h t">Changelog</span>
-                  <span class="pg-l t">Every release of Zan, newest first.</span>
-                  <span class="pg-rule"></span>
-                  <span class="pg-k t">v0.5.2</span>
-                  <span class="pg-h2 t">Spaces from the sidebar</span>
-                  <span class="pg-l t">Make a Space from the sidebar,</span>
-                  <span class="pg-l pg-l-s t">with an icon and a live preview.</span>
-                  <span class="pg-h2 pg-gap t">A quieter idle</span>
-                  <span class="pg-l pg-l-s t">Less GPU and CPU at rest.</span>
-                </div>
+          <div class="viewport">
+            <div class="zw" data-step="sidebar" data-space="0" data-zw>
+              <div class="zw-page">
+                <article class="page" data-part="page">
+                  <picture class="shot"><source media="(min-width: 761px) and (not (pointer: coarse)) and ((max-width: 1099px) or (max-height: 750px))" srcset="/assets/tour/comma-577.webp" width="1154" height="2200"><img src="/assets/tour/comma-1084.webp" width="2168" height="2200" alt="" decoding="async" fetchpriority="high"></picture>
+                  <picture class="shot wide"><source media="(min-width: 761px) and (not (pointer: coarse)) and ((max-width: 1099px) or (max-height: 750px))" srcset="/assets/tour/comma-577.webp" width="1154" height="2200"><img src="/assets/tour/comma-1324.webp" width="2648" height="2000" alt="" decoding="async" fetchpriority="low"></picture>
+                  <picture class="shot narrow"><source media="(min-width: 761px) and (not (pointer: coarse)) and ((max-width: 1099px) or (max-height: 750px))" srcset="/assets/tour/comma-353.webp" width="706" height="2800"><img src="/assets/tour/comma-577.webp" width="1154" height="2200" alt="" decoding="async" fetchpriority="low"></picture>
+                </article>
+                <article class="page beside" data-part="page">
+                  <picture class="shot"><source media="(min-width: 761px) and (not (pointer: coarse)) and ((max-width: 1099px) or (max-height: 750px))" srcset="/assets/tour/bridge-353.webp" width="706" height="2800"><img src="/assets/tour/bridge-499.webp" width="998" height="2200" alt="" decoding="async" fetchpriority="low"></picture>
+                </article>
               </div>
-              <span class="zw-seam"></span>
-              <div class="zw-card zw-card-b">
-                <div class="pg-body">
-                  <span class="pg-img"></span>
-                  <span class="pg-h2 t">Weekend in Lisbon</span>
-                  <span class="pg-l t">Trams at dawn, tiles at noon,</span>
-                  <span class="pg-l pg-l-s t">and the river at sunset.</span>
-                </div>
-              </div>
-            </div>
-
-            <aside class="zw-side" data-part="side">
-              <div class="zw-top">
-                <span class="zw-lights"><i></i><i></i><i></i></span>
-                <span class="zw-nav">
-                  <svg class="ic"><use href="#i-panel"/></svg>
-                  <svg class="ic"><use href="#i-back"/></svg>
-                  <svg class="ic"><use href="#i-forward"/></svg>
-                  <svg class="ic"><use href="#i-reload"/></svg>
-                </span>
-              </div>
-              <div class="zw-addr">
-                <span class="zw-host">
-                  <span class="hs sp0"><span class="tile tile-zan"></span><span class="t">zan-surf.pages.dev</span></span>
-                  <span class="hs sp1"><span class="tile c-gray">G</span><span class="t">github.com</span></span>
-                  <span class="hs sp2"><span class="tile tile-zan"></span><span class="t">zan-surf.pages.dev</span></span>
-                </span>
-              </div>
-              <div class="zw-ess">
-                <span class="ess"><span class="tile tile-lg c-blue">M</span></span>
-                <span class="ess is-on"><span class="tile tile-lg c-green">C</span></span>
-                <span class="ess"><span class="tile tile-lg c-orange">P</span></span>
-                <span class="ess"><span class="tile tile-lg c-purple">N</span></span>
-              </div>
-              <div class="zw-spaces">
-                <div class="zw-list sp0">
-                  <span class="row"><span class="tile c-blue">M</span><span class="t">Mail</span></span>
-                  <span class="row"><span class="tile c-red">C</span><span class="t">Calendar</span></span>
-                  <span class="zw-div"></span>
-                  <span class="row row-new"><svg class="ic"><use href="#i-plus"/></svg><span class="t">New Tab</span></span>
-                  <span class="row row-split is-active" data-part="side split">
-                    <span class="half is-focus"><span class="tile tile-zan"></span><span class="t">Changelog — Zan</span></span>
-                    <span class="half"><span class="tile c-teal">W</span><span class="t">Weekend in Lisbon</span></span>
+              <aside class="zw-side" data-part="side">
+                <div class="zw-top">
+                  <span class="zw-lights"><i></i><i></i><i></i></span>
+                  <span class="zw-nav">
+                    <svg class="ic"><use href="#i-panel"/></svg>
+                    <svg class="ic"><use href="#i-back"/></svg>
+                    <svg class="ic"><use href="#i-forward"/></svg>
+                    <svg class="ic"><use href="#i-reload"/></svg>
                   </span>
-                  <span class="row"><span class="tile c-indigo">N</span><span class="t">Night photography basics</span></span>
-                  <span class="row"><span class="tile c-orange">S</span><span class="t">Sourdough starter, day 4</span></span>
-                  <span class="row"><span class="tile c-pink">R</span><span class="t">Reading list</span></span>
                 </div>
-                <div class="zw-list sp1">
-                  <span class="row"><span class="tile c-blue">N</span><span class="t">Notes</span></span>
-                  <span class="zw-div"></span>
-                  <span class="row row-new"><svg class="ic"><use href="#i-plus"/></svg><span class="t">New Tab</span></span>
-                  <span class="row is-active"><span class="tile c-gray">G</span><span class="t">AFK-surf/zan</span></span>
-                  <span class="row"><span class="tile c-green">T</span><span class="t">Trip budget</span></span>
-                  <span class="row"><span class="tile c-red">P</span><span class="t">Packing list</span></span>
+                <div class="zw-addr">
+                  <span class="zw-host"><span class="tile"><img src="/assets/comma.png" alt=""></span><span class="t">comma.surf</span></span>
                 </div>
-                <div class="zw-list sp2">
-                  <span class="row"><span class="tile c-indigo">S</span><span class="t">Star chart</span></span>
-                  <span class="zw-div"></span>
-                  <span class="row row-new"><svg class="ic"><use href="#i-plus"/></svg><span class="t">New Tab</span></span>
-                  <span class="row is-active"><span class="tile tile-zan"></span><span class="t">Zan — Download</span></span>
-                  <span class="row"><span class="tile c-purple">M</span><span class="t">Moon phases, December</span></span>
+                <div class="zw-ess">
+                  <span class="ess is-on"><span class="tile tile-lg"><img src="/assets/comma.png" alt=""></span></span>
+                  <span class="ess"><span class="tile tile-lg"><img src="/assets/tour/fav/github.svg" alt=""></span></span>
+                  <span class="ess"><span class="tile tile-lg"><img src="/assets/tour/fav/figma.png" alt=""></span></span>
+                  <span class="ess"><span class="tile tile-lg"><img src="/assets/tour/fav/notion.svg" alt=""></span></span>
                 </div>
-              </div>
-              <div class="zw-foot">
-                <svg class="ic"><use href="#i-archive"/></svg>
-                <span class="zw-dots"><i></i><i></i><i></i></span>
-                <svg class="ic"><use href="#i-plus"/></svg>
-              </div>
-            </aside>
+                <div class="zw-spaces">
+                  <div class="zw-list sp0">
+                    <span class="row"><span class="tile"><img src="/assets/comma.png" alt=""></span><span class="t">Comma Docs</span></span>
+                    <span class="row"><span class="tile"><img src="/assets/comma.png" alt=""></span><span class="t">Comma Blog</span></span>
+                    <span class="zw-div"></span>
+                    <span class="row row-new"><svg class="ic"><use href="#i-plus"/></svg><span class="t">New Tab</span></span>
+                    <span class="row"><span class="tile"><img src="/assets/comma.png" alt=""></span><span class="t">Integrations | Comma</span></span>
+                    <span class="row"><span class="tile"><img src="/assets/comma.png" alt=""></span><span class="t">Download Comma for Mac, Windows, iPhone and Android</span></span>
+                  </div>
+                  <div class="zw-list sp1">
+                    <span class="row"><span class="tile"><img src="/assets/bridge.png" alt=""></span><span class="t">Security | Bridge</span></span>
+                    <span class="zw-div"></span>
+                    <span class="row row-new"><svg class="ic"><use href="#i-plus"/></svg><span class="t">New Tab</span></span>
+                    <span class="row pin"><span class="tile"><img src="/assets/bridge.png" alt=""></span><span class="t">Bridge - Bridge Intent and Done.</span></span>
+                    <span class="row"><span class="tile"><img src="/assets/bridge.png" alt=""></span><span class="t">Bridge Pricing - Individual, Team, and Enterprise Plans</span></span>
+                  </div>
+                </div>
+                <div class="zw-foot">
+                  <svg class="ic"><use href="#i-archive"/></svg>
+                  <span class="zw-dots"><i></i><i></i><i></i></span>
+                  <svg class="ic"><use href="#i-plus"/></svg>
+                </div>
+              </aside>
 
-            <div class="zw-palette" data-part="palette">
-              <div class="pal-field">
-                <svg class="ic"><use href="#i-search"/></svg>
-                <span class="pal-q">night<span class="pal-caret"></span></span>
-                <span class="pal-info"><svg class="ic"><use href="#i-info"/></svg></span>
+              <div class="zw-palette" data-part="palette">
+                <div class="pal-field">
+                  <svg class="ic"><use href="#i-search"/></svg>
+                  <span class="pal-q">com<span class="pal-caret"></span></span>
+                  <span class="pal-info"><svg class="ic"><use href="#i-info"/></svg></span>
+                </div>
+                <span class="pal-rule"></span>
+                <span class="pal-row is-sel"><span class="tile tile-md"><img src="/assets/comma.png" alt=""></span><span class="pal-t">Comma Docs</span><span class="pal-act">Switch to Tab</span><span class="pal-pill"><svg class="ic"><use href="#i-arrow"/></svg></span></span>
+                <span class="pal-row"><span class="tile tile-md"><img src="/assets/comma.png" alt=""></span><span class="pal-t">Comma Blog</span><span class="pal-act">Switch to Tab</span><span class="pal-pill"><svg class="ic"><use href="#i-arrow"/></svg></span></span>
+                <span class="pal-row"><span class="tile tile-md"><img src="/assets/comma.png" alt=""></span><span class="pal-t">Integrations | Comma</span><span class="pal-act">Switch to Tab</span><span class="pal-pill"><svg class="ic"><use href="#i-arrow"/></svg></span></span>
               </div>
-              <span class="pal-rule"></span>
-              <span class="pal-row is-sel"><span class="tile tile-md c-indigo">N</span><span class="pal-t">Night photography basics</span><span class="pal-act">Switch to Tab</span><span class="pal-pill"><svg class="ic"><use href="#i-arrow"/></svg></span></span>
-              <span class="pal-row"><span class="glyph"><svg class="ic"><use href="#i-search"/></svg></span><span class="pal-t">night sky tonight</span></span>
-              <span class="pal-row"><span class="glyph"><svg class="ic"><use href="#i-search"/></svg></span><span class="pal-t">night mode</span></span>
-              <span class="pal-row"><span class="tile tile-md c-pink">R</span><span class="pal-t">Reading list</span><span class="pal-act">Switch to Tab</span><span class="pal-pill"><svg class="ic"><use href="#i-arrow"/></svg></span></span>
+              <svg class="zw-pointer" viewBox="0 0 16 22"><path d="M1.5 1.5v16.2l4.1-3.9 2.6 6 2.7-1.2-2.6-5.9h5.7z"/></svg>
             </div>
-            <svg class="zw-pointer" viewBox="0 0 16 22"><path d="M1.5 1.5v16.2l4.1-3.9 2.6 6 2.7-1.2-2.6-5.9h5.7z"/></svg>
           </div>
+        </div>
+        <div class="guide-nav">
+          <div class="captions">
+            <p><b>Sidebar</b> Keep your tabs in sight while you work in Comma.</p>
+            <p><b>Compact mode</b> Move away from the edge to give the view the whole window.</p>
+            <p><b>Spaces</b> Switch to the Bridge tabs. Comma stays open in Essentials.</p>
+            <p><b>Split View</b> Drag Bridge to the right edge to see it beside Comma.</p>
+            <p><b>Command Palette</b> Type “com” to find a Comma tab in another Space.</p>
+          </div>
+          <nav aria-label="Browser tour" hidden>
+            <button aria-label="Previous scene">←</button>
+            <div class="stops"></div>
+            <button aria-label="Next scene">→</button>
+          </nav>
         </div>
       </div>
     </section>
-
     <section class="vows" id="vows" aria-labelledby="vow-title">
       <div class="hero-sky" aria-hidden="true"></div>
       <h2 id="vow-title">
