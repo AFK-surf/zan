@@ -14,6 +14,11 @@ static const ZanRemoteApi *api;
 static ZanRemoteLease lease;
 static int packets, keys, localKeys, opens, dismisses, closes;
 static uint64_t request;
+static ZanInvarRect gap;
+static int reloads;
+static void dragRects(void *ctx, const ZanInvarRect *rects, uint32_t count) {
+  gap = count ? rects[0] : (ZanInvarRect){0};
+}
 static void wake(void *ctx) {}
 static int enqueue(void *ctx, ZanRemoteLease key, void *data, uint32_t flags) {
   assert(key.surface == 1 && ((__bridge NSData *)data).length > 0);
@@ -34,7 +39,9 @@ static void invoke(void *ctx, uint64_t req, const char *method, uint32_t n,
   NSDictionary *json = [NSJSONSerialization JSONObjectWithData:[NSData dataWithBytes:params length:len]
                                                        options:0 error:NULL];
   request = req;
-  if ([name isEqual:@"setSpaceMenuOpen"]) {
+  if ([name isEqual:@"reload"]) {
+    ++reloads;
+  } else if ([name isEqual:@"setSpaceMenuOpen"]) {
     if ([json[@"open"] boolValue]) {
       assert([json[@"height"] intValue] > 0);
       ++opens;
@@ -97,9 +104,51 @@ int main(int argc, char **argv) {
     api = get();
     const char kind[] = "little_zan_bar";
     ZanInvarHostVtable host = {sizeof(host), 0, invoke, NULL, key};
+    const char top[] = "top_toolbar";
+    if (!strcmp(argv[2], "toolbar")) {
+      assert(api->start(NULL, wake, enqueue, 1, ZAN_REMOTE_TOP_TOOLBAR));
+      assert(api->attach(kind, sizeof(kind) - 1, 1, &host, &keys) < 0);
+      host.set_drag_rects = dragRects;
+      BarWindow *w = [[BarWindow alloc] initWithContentRect:NSMakeRect(0, 0, 1440, 40)
+          styleMask:NSWindowStyleMaskBorderless backing:NSBackingStoreBuffered defer:YES];
+      for (int i = 1; i <= 2; ++i) {
+        assert(api->attach_ex(top, sizeof(top) - 1, 1, 0, &host, &keys) == 1);
+        NSView *box = (__bridge NSView *)api->view(1);
+        [w.contentView addSubview:box];
+        box.frame = w.contentView.bounds;
+        NSView *v = box.subviews.lastObject;
+        assert(api->resize(1, 1440, 40, 2));
+        (void)v.accessibilityChildren;
+        NSData *data = [NSJSONSerialization dataWithJSONObject:
+            @{@"url":@"https://example.org", @"host":@"example.org", @"isMac":@YES,
+              @"activeTabId":@1, @"leadingCaptionInset":@80}
+            options:0 error:NULL];
+        api->snapshot(1, data.bytes, (uint32_t)data.length);
+        int before = packets;
+        gap = (ZanInvarRect){0};
+        tick();
+        tick();
+        assert(packets > before && gap.w > 0);
+        NSEvent *down = press(v, NSMakePoint(gap.x + gap.w / 2, 20));
+        assert(w.drag == down);
+        w.drag = nil;
+        id button = find(v.accessibilityChildren, @"Reload");
+        assert(button);
+        NSRect r = [v convertRect:[w convertRectFromScreen:[button accessibilityFrame]] fromView:nil];
+        press(v, NSMakePoint(NSMidX(r), NSMidY(r)));
+        tick();
+        assert(!w.drag && reloads == i);
+        [box removeFromSuperview];
+        api->detach(1);
+        assert(!api->view(1));
+      }
+      puts("REMOTE_HOST_OK top toolbar drag, reload and remount");
+      return 0;
+    }
     if (!strcmp(argv[2], "sidebar")) {
       assert(api->start(NULL, wake, enqueue, 1, ZAN_REMOTE_SIDEBAR));
       assert(api->attach(kind, sizeof(kind) - 1, 1, &host, &keys) < 0);
+      assert(api->attach(top, sizeof(top) - 1, 1, &host, &keys) < 0);
       assert(api->attach("sidebar", 7, 0, &host, &keys) == 1);
       void *local = dlopen("ui/out/libzan_invar_shell.dylib", RTLD_NOW | RTLD_LOCAL);
       zan_invar_init_fn init = dlsym(local, "zan_invar_init");

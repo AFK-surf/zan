@@ -12,6 +12,7 @@ enum {
   ZAN_REMOTE_PEEK_RAIL = 1u << 5,
   ZAN_REMOTE_CONTEXT_MENU = 1u << 6,
   ZAN_REMOTE_LITTLE_ZAN = 1u << 7,
+  ZAN_REMOTE_TOP_TOOLBAR = 1u << 8,
 };
 
 static const struct {
@@ -26,6 +27,7 @@ static const struct {
     {"peek_rail", ZAN_REMOTE_PEEK_RAIL},
     {"context_menu", ZAN_REMOTE_CONTEXT_MENU},
     {"little_zan_bar", ZAN_REMOTE_LITTLE_ZAN},
+    {"top_toolbar", ZAN_REMOTE_TOP_TOOLBAR},
 };
 
 typedef struct {
