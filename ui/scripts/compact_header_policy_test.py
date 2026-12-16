@@ -19,7 +19,7 @@ Compiles and executes three layers under `-std=c++20 -Wall -Wextra -Werror`
        (clipped insets, equal-width shifted insets, custom event routing, outer
        `ScopedWindowTargeter` all preserved).
      - Handles M159 `SetFrameView` rebuilds, LTR/RTL mirroring, slide-out
-       click absorption (`visible=1, revealed=0`), and hidden passthrough.
+       click passthrough (`visible=1, revealed=0`), and hidden passthrough.
   3. Real extracted `BrowserFrameViewWin::ZanCompactHoverMonitor` (`OnEvent`,
      `EvaluateLiveCursorShouldKeepOpen`, `OnHideTimerFired`, `CheckCompactExit`):
      - Replays Astra R1's exact Snap Layouts sequence: browser mouse move at
@@ -238,7 +238,7 @@ def run_extracted_descent_and_snap_probes(compiler: str, tmp_path: pathlib.Path)
     js = patch_source(BROWSER_VIEW, FRAME_WIN_CC)
 
     # Extract real BrowserView::ShouldDescendIntoChildForEventHandling #if BUILDFLAG(IS_WIN) block
-    d_anchor = "  // Keep events over the visible Windows Compact Header strip"
+    d_anchor = "  // Keep native caption events"
     d_start = js.index("#if BUILDFLAG(IS_WIN)\n" + d_anchor)
     d_end = js.index("#endif", d_start) + len("#endif")
     descent_cpp = js[d_start:d_end]
@@ -254,9 +254,14 @@ def run_extracted_descent_and_snap_probes(compiler: str, tmp_path: pathlib.Path)
     )
     assert v7_hit in nchit_revealed_cpp, "Expected the transformed NonClientHitTest check in browser_frame_view_win.cc"
 
-    so_start = js.index("  // During slide-out animation, absorb clicks over the visible fading bar")
-    so_end = js.index("  // Then see if the point is within any of the window controls.", so_start)
-    nchit_slideout_cpp = js[so_start:so_end]
+    # Include the fallback caption hit test and any interception before it.
+    fallback = js.index("    return frame_component;", nc_end)
+    fallback = js.index("\n  }", fallback) + len("\n  }")
+    controls = js.index("  if (!IsZanCompactTopbarMode() || zan_compact_revealed_)", fallback)
+    fallback_cpp = js[fallback:js.index("\n  }", controls) + len("\n  }")]
+    # Exercise the actual event flags before either animation branch runs.
+    transition = js.index("  zan_compact_revealed_ = revealed;")
+    transition_cpp = js[transition:js.index("  if (revealed) {", transition)]
 
     # Extract ZanCompactHoverMonitor
     m_start = js.index("class BrowserFrameViewWin::ZanCompactHoverMonitor")
@@ -281,7 +286,9 @@ def run_extracted_descent_and_snap_probes(compiler: str, tmp_path: pathlib.Path)
 #define BUILDFLAG_IS_WIN 1
 #define BUILDFLAG(x) BUILDFLAG_##x
 #define FROM_HERE 0
+#define HTMINBUTTON 8
 #define HTMAXBUTTON 9
+#define HTCLOSE 20
 #define GA_ROOT 2
 
 using HWND = void*;
@@ -484,7 +491,12 @@ struct EventMonitor {{
     return monitor;
   }}
 }};
-struct CaptionButtons {{
+struct EventGate {{
+  bool enabled = true;
+  void SetCanProcessEventsWithinSubtree(bool value) {{ enabled = value; }}
+  bool GetCanProcessEventsWithinSubtree() const {{ return enabled; }}
+}};
+struct CaptionButtons : EventGate {{
   gfx::Rect b{{1142, 1, 138, 32}};
   bool vis = true;
   bool GetVisible() const {{ return vis; }}
@@ -493,10 +505,10 @@ struct CaptionButtons {{
     return p.x() >= 0 && p.x() < b.width() && p.y() >= 0 && p.y() < b.height();
   }}
   int NonClientHitTest(const gfx::Point& p) const {{
-    return (p.x() >= 46 && p.x() < 92) ? HTMAXBUTTON : 0;
+    return p.x() < 46 ? HTMINBUTTON : (p.x() < 92 ? HTMAXBUTTON : HTCLOSE);
   }}
 }};
-struct View {{
+struct View : EventGate {{
   int view_id = 0;
   bool visible = false;
   int layer_dy = 0;  // Models M159 layer()->transform() vertical translation (view.cc:3730)
@@ -663,10 +675,13 @@ struct HarnessNativeFrame : public BrowserFrameViewWin {{
     if (can_resize && p.y() < top_border.top) return HTTOP;
     return HTNOWHERE;
   }}
-  int EvalNonClientHitTest(const gfx::Point& point) {{
+  void SetRevealed(bool revealed) {{
+{transition_cpp}
+  }}
+  int EvalNonClientHitTest(const gfx::Point& point, int fallback = HTCLIENT) {{
 {nchit_revealed_cpp}
-{nchit_slideout_cpp}
-    return HTCLIENT;
+{fallback_cpp}
+    return fallback;
   }}
 }};
 
@@ -755,15 +770,15 @@ int main() {{
     content_win.targeter()->GetHitTestRects(&content_win, &m, &t);
     check(m.x() == 20 && m.right() == 1300, "Equal-width shifted insets preserved");
 
-    // 2. Click on visible compact header (blank HTCAPTION or fading slide-out button) stays on root widget!
+    // 2. Click on revealed compact header stays on root widget!
     ui::LocatedEvent hit_bar(ui::EventType::kMousePressed, {{600, 16}});
     ui::LocatedEvent hit_btn(ui::EventType::kMousePressed, {{1210, 10}});
     ui::LocatedEvent hit_page(ui::EventType::kMousePressed, {{600, 500}});
     ui::LocatedEvent hit_sidebar(ui::EventType::kMousePressed, {{100, 16}});
     check(content_win.targeter()->FindTargetForEvent(&content_win, &hit_bar) == &content_win,
-          "Revealed/slide-out compact header refuses descent into WebContents");
+          "Revealed compact header refuses descent into WebContents");
     check(content_win.targeter()->FindTargetForEvent(&content_win, &hit_btn) == &content_win,
-          "Caption button area refuses descent into WebContents during reveal/slide-out");
+          "Caption button area refuses descent into WebContents during reveal");
 
     // 3. Page point (600, 500) STILL hits custom targeter's custom_child (Astra R2 P2-2)!
     check(content_win.targeter()->FindTargetForEvent(&content_win, &hit_page) == &custom_child,
@@ -843,17 +858,23 @@ int main() {{
         check((upper_nc == HTCAPTION) == !expected_upper_page,
               "Win32 NonClientHitTest agrees with Aura at (600,8)");
 
-        // Slide-out (revealed=false, visible=true) at dy=-16: upper half absorbed (frame + HTCLIENT),
-        // exposed lower half passes straight through to webpage (page + HTCLIENT)!
-        if (dy == -16) {{
-          native.zan_compact_revealed_ = false;
-          check(content_win.targeter()->FindTargetForEvent(&content_win, &ev_upper) == &content_win &&
-                    native.EvalNonClientHitTest(pt_upper) == HTCLIENT,
-                "Slide-out visible half absorbs clicks as HTCLIENT without descending to page");
-          check(content_win.targeter()->FindTargetForEvent(&content_win, &ev_lower) == &custom_child &&
-                    native.EvalNonClientHitTest(pt_lower) == HTCLIENT,
-                "Slide-out exposed webpage area descends directly to page");
+        native.SetRevealed(false);
+        check(header2.GetVisible() && !header2.GetCanProcessEventsWithinSubtree() &&
+                  !native.cap_btns_storage.GetCanProcessEventsWithinSubtree(),
+              "Both subtrees stop handling input before the strip disappears");
+        for (auto* event : {{&ev_upper, &ev_lower, &hit_btn}}) {{
+          check(content_win.targeter()->FindTargetForEvent(&content_win, event) == &custom_child,
+                "First slide-out click reaches the page");
+          // A sentinel distinguishes normal fallthrough from an early HTCLIENT.
+          check(native.EvalNonClientHitTest(event->location(), HTNOWHERE) == HTNOWHERE,
+                "Slide-out does not claim the native hit");
         }}
+        native.SetRevealed(true);
+        check(header2.GetCanProcessEventsWithinSubtree() &&
+                  native.cap_btns_storage.GetCanProcessEventsWithinSubtree() &&
+                  (content_win.targeter()->FindTargetForEvent(&content_win, &ev_upper) == &custom_child)
+                      == expected_upper_page,
+              "Reversing the slide restores input immediately");
       }}
       // Restored window top resize edge (y=2 < 4 DIP) preserved when settled (dy=0)!
       header2.layer_dy = 0;
@@ -862,7 +883,19 @@ int main() {{
             "Restored window top resize edge preserved over revealed compact header");
     }}
     base::i18n::g_is_rtl = false;
-    header2.layer_dy = 0;
+    native.cap_btns_storage.vis = true;
+    native.SetRevealed(false);
+    for (int x : {{1160, 1210, 1260}}) {{
+      check(native.EvalNonClientHitTest({{x, 8}}) == HTCLIENT,
+            "Slide-out disables caption buttons");
+    }}
+    native.SetRevealed(true);
+    check(native.EvalNonClientHitTest({{1160, 8}}) == HTMINBUTTON &&
+          native.EvalNonClientHitTest({{1210, 8}}) == HTMAXBUTTON &&
+          native.EvalNonClientHitTest({{1260, 8}}) == HTCLOSE &&
+          native.EvalNonClientHitTest({{1210, 1}}) == HTTOP &&
+          native.EvalNonClientHitTest({{600, 8}}) == HTCAPTION,
+          "Re-reveal preserves buttons, Snap Layouts, top resize and caption drag");
   }}
 
   // Exercise the actual subscription and hidden-state handler in frame coordinates.
