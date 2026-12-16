@@ -35,11 +35,11 @@ class ZanPeekRailWidget : public views::WidgetObserver {
 
   // `lost` runs, posted (never in the call that found it), once the surface
   // stops being the rail's while it is shown: the library closed it or its
-  // popup went. `drawn` runs once a frame of a pushed layout was presented
-  // (checked again on a posted task).
+  // popup went. `drawn` requests a sync after presentation and when a
+  // remote frame is withdrawn for replay (always on a posted task).
   ZanPeekRailWidget(views::Widget* parent,
                     base::OnceClosure lost,
-                    base::OnceClosure drawn);
+                    base::RepeatingClosure drawn);
   ZanPeekRailWidget(const ZanPeekRailWidget&) = delete;
   ZanPeekRailWidget& operator=(const ZanPeekRailWidget&) = delete;
   ~ZanPeekRailWidget() override;
@@ -49,6 +49,8 @@ class ZanPeekRailWidget : public views::WidgetObserver {
   bool Attach();
   // Whether the surface is still the rail's and mounted where it put it.
   bool drawing() const;
+  bool remote() const;
+  bool remote_presented() const;
   // Restores a hidden popup without activation, even at unchanged bounds.
   void SetBoundsInScreen(const gfx::Rect& bounds);
   void SetOpacity(float opacity);
@@ -82,7 +84,8 @@ class ZanPeekRailWidget : public views::WidgetObserver {
 
   raw_ptr<views::Widget> parent_;
   base::OnceClosure lost_;
-  base::OnceClosure drawn_;
+  base::RepeatingClosure drawn_;
+  bool watching_ = false;
   bool observing_parent_ = false;
   std::unique_ptr<views::Widget> widget_;
   raw_ptr<views::NativeViewHost> host_ = nullptr;

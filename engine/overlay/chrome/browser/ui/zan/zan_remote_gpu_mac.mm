@@ -12,14 +12,19 @@
 #include "base/apple/bundle_locations.h"
 #include "base/logging.h"
 #include "base/memory/read_only_shared_memory_region.h"
+#include "base/scoped_observation.h"
 #include "base/task/single_thread_task_runner.h"
 #include "base/task/thread_pool.h"
 #include "base/timer/timer.h"
+#include "cc/trees/zan_frame_observer.h"
 #include "chrome/browser/ui/zan/zan_invar_loader.h"
 #include "chrome/browser/ui/zan/zan_remote_flow.h"
+#include "chrome/browser/ui/zan/zan_remote_receipt.h"
 #include "components/viz/common/gpu/context_lost_observer.h"
 #include "components/viz/common/gpu/raster_context_provider.h"
+#include "components/viz/common/quads/compositor_frame.h"
 #include "components/viz/common/resources/transferable_resource.h"
+#include "components/viz/common/surfaces/local_surface_id.h"
 #include "content/public/browser/gpu_utils.h"
 #include "gpu/command_buffer/client/client_shared_image.h"
 #include "gpu/command_buffer/client/shared_image_interface.h"
@@ -28,9 +33,11 @@
 #include "gpu/ipc/common/zan/zan_ui_features.h"
 #include "mojo/public/cpp/bindings/receiver_set.h"
 #include "ui/compositor/compositor.h"
+#include "ui/compositor/compositor_observer.h"
 #include "ui/compositor/layer_solid_color.h"
 #include "ui/compositor/layer_with_external_texture.h"
 #include "ui/gfx/geometry/size_conversions.h"
+#include "ui/gfx/presentation_feedback.h"
 #include "ui/views/controls/native/native_view_host.h"
 
 namespace zan {
@@ -42,7 +49,7 @@ uint32_t EnabledKinds() {
   // Add a kind here only when its Views host has migrated.
   constexpr uint32_t kMigrated =
       ZAN_REMOTE_SIDEBAR | ZAN_REMOTE_OVERLAY | ZAN_REMOTE_LITTLE_ZAN |
-      ZAN_REMOTE_NTP;
+      ZAN_REMOTE_NTP | ZAN_REMOTE_PEEK_RAIL;
   return gpu::ZanAllSurfacesEnabled() ? kMigrated : ZAN_REMOTE_SIDEBAR;
 }
 
@@ -59,6 +66,141 @@ struct Slot {
   Image image;
   gpu::SyncToken token;
   uint8_t shade = 0;
+  uint64_t ticket = 0;
+};
+
+// The UI compositor is single-threaded. Record the resource in the final
+// quad list at submission, then join it to Viz feedback on that compositor.
+// A "next successful frame" callback can skip to an unrelated later frame.
+class RailPresentation final : public ui::CompositorObserver {
+ public:
+  RailPresentation(const ZanRemoteApi* api,
+                   int id,
+                   base::RepeatingClosure changed,
+                   base::RepeatingClosure wake)
+      : api_(api),
+        id_(id),
+        changed_(std::move(changed)),
+        wake_(std::move(wake)) {
+    ticket_ = api_->request(id_);
+  }
+  ~RailPresentation() override {
+    Clear();
+    if (ticket_)
+      api_->cancel(id_, ticket_);
+  }
+
+  uint64_t ticket() const { return ticket_; }
+  bool waiting() const { return receipt_.waiting(); }
+  bool presented() const { return presented_; }
+
+  void Reset() {
+    Clear();
+    if (presented_) {
+      presented_ = false;
+      ticket_ = api_->request(id_);
+      Notify();
+    }
+  }
+
+  void Begin(Lease key, ui::LayerWithExternalTexture& layer, const Slot& slot) {
+    auto* compositor = layer.GetCompositor();
+    if (!ticket_ || ticket_ != slot.ticket || !compositor)
+      return;
+    CHECK(!waiting());
+    layer_ = &layer;
+    image_ = slot.image;
+    token_ = slot.token;
+    source_ = compositor->local_surface_id_from_parent();
+    observation_.Observe(compositor);
+    receipt_.Begin(key);
+    VLOG(1) << "RemoteHost awaiting receipt surface=" << id_
+            << " epoch=" << key.epoch << " generation=" << key.generation
+            << " serial=" << key.serial << " ticket=" << ticket_;
+    // A clipped quad or a shutdown can leave no feedback. Expiry never
+    // grants a receipt. Retry with a fresh texture without blocking peers.
+    timeout_.Start(FROM_HERE, base::Milliseconds(500), this,
+                   &RailPresentation::Skip);
+  }
+
+  void Submitted(const viz::LocalSurfaceId& source,
+                 const viz::CompositorFrame& frame) {
+    if (!waiting() || !source.is_valid() || source != source_)
+      return;
+    for (const auto& res : frame.resource_list) {
+      if (res.shared_image() == image_ && res.sync_token() == token_) {
+        receipt_.Submitted(frame.metadata.frame_token);
+        break;
+      }
+    }
+  }
+
+  bool DeferRelease(Lease key) { return receipt_.DeferRelease(key); }
+
+ private:
+  void OnDidPresentCompositorFrame(
+      ui::Compositor* compositor,
+      uint32_t token,
+      const gfx::PresentationFeedback& feedback) override {
+    if (!receipt_.Matches(token))
+      return;
+    const bool valid = !feedback.failed() && !feedback.timestamp.is_null() &&
+                       layer_->GetCompositor() == compositor &&
+                       compositor->IsVisible() && layer_->IsVisible() &&
+                       source_ == compositor->local_surface_id_from_parent();
+    VLOG(1) << "RemoteHost presentation surface=" << id_
+            << " ticket=" << ticket_ << " frame_token=" << token
+            << " success=" << valid;
+    Finish(valid);
+  }
+
+  void OnCompositingShuttingDown(ui::Compositor*) override { Skip(); }
+  void OnCompositorVisibilityChanging(ui::Compositor*, bool visible) override {
+    if (!visible)
+      Skip();
+  }
+
+  void Notify() {
+    base::SingleThreadTaskRunner::GetCurrentDefault()->PostTask(FROM_HERE,
+                                                                changed_);
+  }
+
+  void Skip() { Finish(false); }
+
+  void Clear(bool valid = false) {
+    timeout_.Stop();
+    observation_.Reset();
+    layer_ = nullptr;
+    image_.reset();
+    receipt_.Finish(*api_, valid, ticket_);
+  }
+
+  void Finish(bool valid) {
+    Clear(valid);
+    if (!ticket_) {
+      VLOG(1) << "RemoteHost receipt earned surface=" << id_;
+      presented_ = true;
+      Notify();
+    } else {
+      api_->invalidate(id_);
+    }
+    wake_.Run();
+  }
+
+  const raw_ptr<const ZanRemoteApi> api_;
+  const int id_;
+  base::RepeatingClosure changed_;
+  base::RepeatingClosure wake_;
+  uint64_t ticket_ = 0;
+  bool presented_ = false;
+  RemoteReceipt receipt_;
+  raw_ptr<ui::LayerWithExternalTexture> layer_ = nullptr;
+  Image image_;
+  gpu::SyncToken token_;
+  viz::LocalSurfaceId source_;
+  base::ScopedObservation<ui::Compositor, ui::CompositorObserver> observation_{
+      this};
+  base::OneShotTimer timeout_;
 };
 
 struct Surface {
@@ -74,6 +216,7 @@ struct Surface {
   RemoteFlow<base::ReadOnlySharedMemoryRegion> flow;
   int outstanding = 0;
   std::array<Slot, 3> slots;
+  std::unique_ptr<RailPresentation> watch;
 
   void Clear() {
     surround = {};
@@ -124,18 +267,51 @@ class RemoteHost final : public gpu::mojom::ZanFrameClient,
     auto get = reinterpret_cast<const ZanRemoteApi* (*)()>(
         dlsym(library, "zan_remote_v1"));
     auto* api = get ? get() : nullptr;
-    if (!api || !api->start(this, Wake, Packet, epoch_, kinds))
+    const int level = api ? api->start(this, Wake, Packet, epoch_, kinds) : 0;
+    if (level <= 0)
       return nullptr;
+    receipts_ =
+        (kinds & ZAN_REMOTE_PEEK_RAIL) && level >= ZAN_REMOTE_WITH_RECEIPTS;
+    if (receipts_)
+      cc::SetZanFrameObserver(&RemoteHost::Submitted);
     api_ = api;
     replies_.set_disconnect_handler(
         base::BindRepeating(&RemoteHost::Lost, base::Unretained(this)));
     return api;
   }
 
+  bool receipts() const { return receipts_; }
+
+  void Watch(int id, base::RepeatingClosure changed) {
+    auto it = surfaces_.find(id);
+    if (!receipts_ || it == surfaces_.end())
+      return;
+    auto& s = it->second;
+    if (s.watch) {
+      s.watch.reset();
+      s.Clear();
+    }
+    if (changed && s.layer.parent()) {
+      s.watch = std::make_unique<RailPresentation>(
+          api_.get(), id, std::move(changed),
+          base::BindRepeating(&RemoteHost::Schedule, base::Unretained(this),
+                              0));
+    }
+    Schedule();
+  }
+
+  bool Presented(int id) const {
+    auto it = surfaces_.find(id);
+    return it != surfaces_.end() && !it->second.dirty && it->second.watch &&
+           it->second.watch->presented();
+  }
+
   void Sync(int id, views::NativeViewHost* host, int radius) {
     if (!api_ || id <= 0)
       return;
     auto& s = surfaces_[id];
+    if (!host)
+      s.watch.reset();
     auto* parent = host ? host->layer() : nullptr;
     if (parent != s.layer.parent()) {
       if (auto* old = s.layer.parent()) {
@@ -155,12 +331,22 @@ class RemoteHost final : public gpu::mojom::ZanFrameClient,
       s.target = gfx::Rect(size);
       s.dirty = true;
     }
+    if (s.dirty && s.watch)
+      s.watch->Reset();
     s.layer.SetRoundedCornerRadius(gfx::RoundedCornersF(std::max(0, radius)));
     if (s.dirty || s.visible != s.layer.IsVisible())
       Schedule();
   }
 
  private:
+  static void Submitted(const viz::LocalSurfaceId& source,
+                        const viz::CompositorFrame& frame) {
+    for (auto& [id, s] : Get().surfaces_) {
+      if (!s.dirty && s.watch)
+        s.watch->Submitted(source, frame);
+    }
+  }
+
   static void Wake(void* context) {
     static_cast<RemoteHost*>(context)->Schedule();
   }
@@ -171,6 +357,10 @@ class RemoteHost final : public gpu::mojom::ZanFrameClient,
   }
 
   void Tick() {
+    if (channel_ && channel_->IsLost()) {
+      Lost();
+      return;
+    }
     bool can_tick = false;
     for (auto it = surfaces_.begin(); it != surfaces_.end();) {
       auto& [id, s] = *it;
@@ -190,6 +380,8 @@ class RemoteHost final : public gpu::mojom::ZanFrameClient,
       if (s.scale != s.layer.device_scale_factor() || !mounted)
         s.dirty = true;
       if (s.dirty) {
+        if (s.watch)
+          s.watch->Reset();
         s.flow.DiscardPending([this](Lease key) { api_->retire(key, 1); });
         // Without damage Viz can retain the last image until the window closes.
         if (show && s.layer.HasTransferableResource())
@@ -215,6 +407,8 @@ class RemoteHost final : public gpu::mojom::ZanFrameClient,
                                                s.scale, {t.x(), t.y(), t.width(), t.height(), 0});
         }
       }
+      if (s.watch && !s.dirty && show)
+        SubmitNext(s);
       can_tick |= show && !s.dirty && !s.flow.busy();
       ++it;
     }
@@ -226,10 +420,6 @@ class RemoteHost final : public gpu::mojom::ZanFrameClient,
         content::GetGpuChannelEstablishFactory()->EstablishGpuChannel(
             base::BindOnce(&RemoteHost::Connected, base::Unretained(this), epoch_));
       }
-      return;
-    }
-    if (channel_->IsLost()) {
-      Lost();
       return;
     }
     api_->tick(NSProcessInfo.processInfo.systemUptime * 1000);
@@ -271,6 +461,8 @@ class RemoteHost final : public gpu::mojom::ZanFrameClient,
     replies_.Clear();
     connecting_ = false;
     for (auto& [id, s] : surfaces_) {
+      if (s.watch)
+        s.watch->Reset();
       s.Clear();
       s.binding = {};
       s.slots = {};
@@ -324,6 +516,7 @@ class RemoteHost final : public gpu::mojom::ZanFrameClient,
     [bytes getBytes:packet.mapping.data() length:size];
     auto& slot = s.slots[key.slot];
     slot.shade = region.shade;
+    slot.ticket = s.watch ? s.watch->ticket() : 0;
     if (!slot.image) {
       gpu::SharedImageInfo info(viz::SinglePlaneFormat::kBGRA_8888,
           gfx::ScaleToCeiledSize(s.target.size(), s.scale), gfx::ColorSpace::CreateSRGB(),
@@ -351,7 +544,7 @@ class RemoteHost final : public gpu::mojom::ZanFrameClient,
   }
 
   void SubmitNext(Surface& s) {
-    if (s.dirty || !s.flow.ready())
+    if (s.dirty || !s.flow.ready() || (s.watch && s.watch->waiting()))
       return;
     auto frame = s.flow.Start();
     s.binding = frame.key;
@@ -422,9 +615,12 @@ class RemoteHost final : public gpu::mojom::ZanFrameClient,
       s.slots = {};
     } else if (action == Action::kRelease) {
       --s.outstanding;
-      api_->retire(key, !success);
       if (!success)
         s.dirty = true;
+      if (s.dirty && s.watch)
+        s.watch->Reset();
+      if (!s.watch || !s.watch->DeferRelease(key))
+        api_->retire(key, !success);
     } else {
       if (!success) {
         LOG(ERROR) << "RemoteHost draw rejected epoch=" << epoch_;
@@ -433,6 +629,11 @@ class RemoteHost final : public gpu::mojom::ZanFrameClient,
         api_->retire(key, 1);
       } else if (s.dirty || !s.layer.IsVisible() || !token.verified_flush()) {
         s.dirty = true;
+        Send(s, Action::kRelease, key, {});
+      } else if (s.watch && s.watch->ticket() &&
+                 slot.ticket != s.watch->ticket()) {
+        // The GPU still had to apply this delta, but its layout was replaced
+        // while the request was in flight. Never install that texture.
         Send(s, Action::kRelease, key, {});
       } else {
         auto res = viz::TransferableResource::Make(
@@ -443,6 +644,8 @@ class RemoteHost final : public gpu::mojom::ZanFrameClient,
             res, base::BindOnce(&RemoteHost::Release, base::Unretained(this), key,
                                 slot.image), s.target.size());
         s.Shade(slot.shade);
+        if (s.watch)
+          s.watch->Begin(key, s.layer, slot);
         s.layer.SchedulePaint(gfx::Rect(s.target.size()));
         VLOG(1) << "RemoteHost queued frame epoch=" << epoch_
                 << " generation=" << key.generation << " serial=" << key.serial
@@ -464,8 +667,11 @@ class RemoteHost final : public gpu::mojom::ZanFrameClient,
     if (it == surfaces_.end() || it->second.binding.generation != key.generation)
       return;
     auto& s = it->second;
-    if (lost)
+    if (lost) {
       s.dirty = true;
+      if (s.watch)
+        s.watch->Reset();
+    }
     s.slots[key.slot].token = token;
     Send(s, Action::kRelease, key, {});
   }
@@ -481,6 +687,7 @@ class RemoteHost final : public gpu::mojom::ZanFrameClient,
   std::vector<Lease> skipped_;
   uint64_t epoch_ = 1;
   bool connecting_ = false;
+  bool receipts_ = false;
   base::OneShotTimer timer_;
 };
 }  // namespace
@@ -515,6 +722,9 @@ ZanInvarLoader* ZanInvarLoader::ForSurface(std::string_view kind) {
       loader->detach_ = api->detach;
       if (mask & ZAN_REMOTE_LITTLE_ZAN)
         loader->capabilities_ |= ZAN_INVAR_CAP_LITTLE_ZAN_BAR;
+      if (RemoteHost::Get().receipts())
+        loader->capabilities_ |=
+            ZAN_INVAR_CAP_PEEK_RAIL | ZAN_INVAR_CAP_PEEK_HEADER;
       loader->loaded_ = true;
     }
   }
@@ -527,6 +737,18 @@ void SyncRemoteLayer(ZanInvarLoader* owner,
                      int radius) {
   if (owner && owner == ZanInvarLoader::RemoteIfLoaded())
     RemoteHost::Get().Sync(id, host, radius);
+}
+
+void WatchRemotePresentation(ZanInvarLoader* owner,
+                             int id,
+                             base::RepeatingClosure changed) {
+  if (owner && owner == ZanInvarLoader::RemoteIfLoaded())
+    RemoteHost::Get().Watch(id, std::move(changed));
+}
+
+bool RemoteLayerPresented(ZanInvarLoader* owner, int id) {
+  return owner && owner == ZanInvarLoader::RemoteIfLoaded() &&
+         RemoteHost::Get().Presented(id);
 }
 
 }  // namespace zan

@@ -41,6 +41,10 @@ typedef struct {
 // The NSData view is valid only until the callback returns.
 typedef int (*ZanRemotePacket)(void*, ZanRemoteLease, void* data, uint32_t flags);
 
+// start() returns this level when the receipt functions are available.
+// Keep the v1 prefix intact for shipped shells.
+enum { ZAN_REMOTE_WITH_RECEIPTS = 2 };
+
 typedef struct {
   int (*start)(void*, void (*wake)(void*), ZanRemotePacket, uint64_t, uint32_t kinds);
   zan_invar_attach_fn attach;
@@ -58,6 +62,9 @@ typedef struct {
   void (*retire)(ZanRemoteLease, int canceled);
   ZanRemoteRegion (*region)(int);
   int (*resize_region)(int, double, double, double, ZanRemoteRegion);
+  uint64_t (*request)(int);
+  void (*cancel)(int, uint64_t);
+  uint64_t (*presented)(ZanRemoteLease);
 } ZanRemoteApi;
 
 #endif

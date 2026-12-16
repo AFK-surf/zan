@@ -374,6 +374,71 @@ static void ntp(const ZanInvarHostVtable *host, NSData *png) {
   puts("REMOTE_NTP_OK AX, Chinese IME, profile, tab, DPI, detach and restore");
 }
 
+static void rail_invoke(void *ctx, uint64_t req, const char *m, uint32_t n,
+                        const char *p, uint32_t len) {}
+
+static ZanRemoteLease rail_frame(void) {
+  api->invalidate(1);
+  assert(api->tick(NSProcessInfo.processInfo.systemUptime * 1000));
+  assert(packet && lease.surface == 1);
+  if (base.generation != lease.generation)
+    base = (iv_base){lease.epoch, lease.generation, 0, lease.surface};
+  frame.struct_size = sizeof(frame);
+  assert(iv_wire_decode(packet.bytes, packet.length, &base, &frame, instances,
+                        sizeof(instances) / sizeof(float)) == IV_OK);
+  assert(frame.width == 720 && frame.height == 41 && frame.instance_count);
+  base.serial = frame.serial;
+  base.atlas_generation = frame.atlas_generation;
+  packet = nil;
+  return lease;
+}
+
+static void rail_receipts(void) {
+  many = 0;
+  ZanInvarHostVtable host = {.struct_size = sizeof(host), .invoke_json = rail_invoke};
+  int flags = ZAN_INVAR_EMBED_NON_ACTIVATING | ZAN_INVAR_EMBED_CLICK_THROUGH;
+  assert(api->attach_ex("peek_rail", 9, 1, flags, &host, (void *)8) == 1);
+  NSView *box = (__bridge NSView *)api->view(1);
+  box.frame = NSMakeRect(0, 0, 720, 41);
+  assert(api->resize(1, 720, 41, 1));
+  const char state[] = "{\"peekRailOnly\":true,\"peekRail\":{\"mode\":\"header\",\"lease\":8,\"width\":720,\"barHeight\":41,\"host\":\"example.test\",\"close\":1}}";
+  api->snapshot(1, state, sizeof(state) - 1);
+  assert(![box hitTest:NSMakePoint(4, 4)]);
+  ZanRemoteLease early = rail_frame();
+  uint64_t first = api->request(1);
+  assert(first && !api->presented(early));
+  api->retire(early, 0);
+  ZanRemoteLease a = rail_frame();
+  assert(frame.ticket == first);
+  api->cancel(1, first);
+  assert(!api->presented(a));
+  api->retire(a, 0);
+  uint64_t second = api->request(1);
+  ZanRemoteLease b = rail_frame();
+  uint64_t third = api->request(1);
+  assert(third && third != second && !api->presented(b));
+  api->retire(b, 0);
+  ZanRemoteLease c = rail_frame();
+  assert(frame.ticket == third);
+  assert(api->restart(c.epoch + 1));
+  ZanRemoteLease d = rail_frame();
+  assert(d.epoch == c.epoch + 1 && frame.ticket == third && frame.flags == 3);
+  assert(!api->presented(c));
+  api->retire(c, 1);
+  assert(api->presented(d) == third && !api->presented(d));
+  api->retire(d, 0);
+  uint64_t fourth = api->request(1);
+  ZanRemoteLease e = rail_frame();
+  api->retire(e, 0);
+  assert(!api->presented(e));
+  ZanRemoteLease f = rail_frame();
+  assert(api->presented(f) == fourth);
+  api->retire(f, 0);
+  api->detach(1);
+  assert(!api->presented(f));
+  puts("REMOTE_RAIL_OK click-through, cancel, replacement, replay, late and duplicate feedback");
+}
+
 int main(int argc, char **argv) {
   @autoreleasepool {
     setbuf(stdout, NULL);
@@ -383,7 +448,8 @@ int main(int argc, char **argv) {
     const ZanRemoteApi *(*get)(void) = dlsym(lib, "zan_remote_v1");
     assert(get);
     api = get();
-    assert(api->start(NULL, wake, enqueue, 1, ZAN_REMOTE_SIDEBAR | ZAN_REMOTE_TOAST | ZAN_REMOTE_OVERLAY));
+    assert(api->start(NULL, wake, enqueue, 1, ZAN_REMOTE_SIDEBAR | ZAN_REMOTE_TOAST |
+                      ZAN_REMOTE_OVERLAY | ZAN_REMOTE_PEEK_RAIL) == ZAN_REMOTE_WITH_RECEIPTS);
     ZanInvarHostVtable host = {.struct_size = sizeof(host)};
     assert(api->attach("sidebar", 7, 0, &host, NULL) == 1);
     NSView *box = (__bridge NSView *)api->view(1);
@@ -430,6 +496,7 @@ int main(int argc, char **argv) {
     multiple(&host);
     api->detach(1);
     test_overlay(argv[2],argv[3]);
+    rail_receipts();
     launch(argv[2], argv[3]);
     ntp(&host, png);
     [requests.fileHandleForWriting closeFile];
