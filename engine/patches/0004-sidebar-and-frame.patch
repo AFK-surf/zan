@@ -654,7 +654,7 @@ index 12c6d09eab416c302c88c92a849fdfd3ae07145c..b978a5cb31092c28524bd736eed51dd9
    // Register the Esc accelerators (both press and release) to ensure they are
    // sent to the ExclusiveAccessManager for press-and-hold fullscreen exit.
 diff --git a/chrome/browser/ui/views/frame/layout/browser_view_tabbed_layout_impl.cc b/chrome/browser/ui/views/frame/layout/browser_view_tabbed_layout_impl.cc
-index 9a3cbaabc1fc2dc165101dd58b86b833459377e5..eab16f1c8f1769284bdc11bf5acd9e997dbd4781 100644
+index 9a3cbaabc1fc2dc165101dd58b86b833459377e5..f0dad22e83d9f18f2f2103d85427bc670f54df65 100644
 --- a/chrome/browser/ui/views/frame/layout/browser_view_tabbed_layout_impl.cc
 +++ b/chrome/browser/ui/views/frame/layout/browser_view_tabbed_layout_impl.cc
 @@ -5,6 +5,7 @@
@@ -665,7 +665,7 @@ index 9a3cbaabc1fc2dc165101dd58b86b833459377e5..eab16f1c8f1769284bdc11bf5acd9e99
  #include <memory>
  #include <optional>
  #include <utility>
-@@ -39,6 +40,10 @@
+@@ -39,6 +40,11 @@
  #include "chrome/browser/ui/views/frame/layout/browser_view_layout_params.h"
  #include "chrome/browser/ui/views/frame/multi_contents_view.h"
  #include "chrome/browser/ui/views/frame/shadow_frame_view.h"
@@ -673,10 +673,11 @@ index 9a3cbaabc1fc2dc165101dd58b86b833459377e5..eab16f1c8f1769284bdc11bf5acd9e99
 +#include "chrome/browser/ui/zan/zan_fullscreen_sidebar.h"
 +#include "chrome/browser/ui/zan/zan_switches.h"
 +#include "chrome/browser/ui/zan/zan_top_toolbar.h"
++#include "chrome/browser/ui/zan/zan_window_min_size_policy.h"
  #include "chrome/browser/ui/views/frame/tab_strip_region_view.h"
  #include "chrome/browser/ui/views/frame/vertical_tab_strip_background_blur_backdrop.h"
  #include "chrome/browser/ui/views/frame/vertical_tab_strip_region_view.h"
-@@ -65,6 +70,16 @@
+@@ -65,6 +71,16 @@
  #include "chrome/browser/ui/fullscreen_util_mac.h"
  #endif
  
@@ -693,7 +694,7 @@ index 9a3cbaabc1fc2dc165101dd58b86b833459377e5..eab16f1c8f1769284bdc11bf5acd9e99
  namespace {
  
  // Minimum area next to caption buttons to use as a grab handle.
-@@ -83,6 +98,158 @@ constexpr float kMaxContentsHeightSidePanelFraction = 2.f / 3.f;
+@@ -83,6 +99,158 @@ constexpr float kMaxContentsHeightSidePanelFraction = 2.f / 3.f;
  // meaning the outline disappears completely.
  constexpr double kVerticalTabStripOutlineFadeOnHover = 0.5;
  
@@ -852,7 +853,24 @@ index 9a3cbaabc1fc2dc165101dd58b86b833459377e5..eab16f1c8f1769284bdc11bf5acd9e99
  // The opacity of the vertical tab strip background when the glass frame is
  // enabled and expand-on-hover is active.
  constexpr double kGlassExpandOnHoverOpacity = 0.95;
-@@ -131,6 +298,7 @@ struct BrowserViewTabbedLayoutImpl::HorizontalLayout {
+@@ -117,6 +285,16 @@ int GetExclusionWidth(const BrowserLayoutParams& params) {
+   return base::ClampCeil(width + padding);
+ }
+
++int SidebarLeadingExclusion(const BrowserLayoutParams& params,
++                            const VerticalTabStripRegionView& strip,
++                            bool toolbar_visible) {
++  // A right sidebar and a left icon rail below the controls keep their width.
++  if (strip.ZanSidebarOnRight() || (strip.ZanIconRailOnLeft() && !toolbar_visible)) {
++    return 0;
++  }
++  return base::ClampCeil(params.leading_exclusion.ContentWithPadding().width());
++}
++
+ void InsetHorizontal(gfx::Rect& rect, int amount, bool leading) {
+   rect.Inset(
+       gfx::Insets::TLBR(0, leading ? amount : 0, 0, !leading ? amount : 0));
+@@ -131,6 +309,7 @@ struct BrowserViewTabbedLayoutImpl::HorizontalLayout {
    VerticalTabStripCollapsedState vertical_tab_strip_collapsed_state =
        VerticalTabStripCollapsedState::kExpanded;
    int vertical_tab_strip_width = 0;
@@ -860,7 +878,31 @@ index 9a3cbaabc1fc2dc165101dd58b86b833459377e5..eab16f1c8f1769284bdc11bf5acd9e99
    int side_panel_width = 0;
    int min_content_width = 0;
  
-@@ -442,7 +610,7 @@ BrowserViewTabbedLayoutImpl::GetMinimumTabStripSize(
+@@ -423,15 +602,15 @@ BrowserViewTabbedLayoutImpl::GetMinimumTabStripSize(
+             result.height() +
+             base::ClampCeil(
+                 params.leading_exclusion.ContentWithPadding().height()));
+-        // Reserve enough width to uncollapse the tabstrip even if it's
+-        // collapsed, or else uncollapsing the tabstrip will break the browser.
+-        result.set_width(std::max(result.width(),
+-                                  tabs::kVerticalTabStripUncollapsedMinWidth));
++        // Zan's collapsed sidebar floats over the page.
++        if (!zan::IsShellEnabled()) {
++          result.set_width(std::max(result.width(),
++                                    tabs::kVerticalTabStripUncollapsedMinWidth));
++        }
+       } else {
+-        result.set_width(std::max(
+-            result.width(),
+-            base::ClampCeil(
+-                params.leading_exclusion.ContentWithPadding().width())));
++        const int leading = SidebarLeadingExclusion(
++            params, *views().vertical_tab_strip_region_view, delegate().IsToolbarVisible());
++        result.set_width(std::max(result.width(), leading));
+       }
+       return std::make_pair(result, gfx::Size());
+     }
+@@ -442,7 +621,7 @@ BrowserViewTabbedLayoutImpl::GetMinimumTabStripSize(
  
  BrowserViewTabbedLayoutImpl::HorizontalLayout
  BrowserViewTabbedLayoutImpl::CalculateHorizontalLayout(
@@ -869,7 +911,26 @@ index 9a3cbaabc1fc2dc165101dd58b86b833459377e5..eab16f1c8f1769284bdc11bf5acd9e99
    HorizontalLayout layout;
    // Start with some preliminary values.
    layout.force_top_container_to_top =
-@@ -464,10 +632,22 @@ BrowserViewTabbedLayoutImpl::CalculateHorizontalLayout(
+@@ -455,19 +634,40 @@ BrowserViewTabbedLayoutImpl::CalculateHorizontalLayout(
+     layout.force_top_container_to_top = true;
+   }
+
++  const bool zan_vertical =
++      zan::IsShellEnabled() && layout_data_->tab_strip_type == TabStripType::kVertical;
+   layout.min_content_width = kContentsContainerMinimumWidth;
++  if (zan_vertical) {
++    layout.min_content_width = zan::WindowContentMinimumWidth(
++        layout.is_split_view, kContentsContainerMinimumWidth,
++        kMainBrowserContentsMinimumWidth);
++  }
+
+   // Get information about the vertical tabstrip, if present.
+-  const int toolbar_minimum_width = views().toolbar->GetMinimumSize().width();
++  const int toolbar_minimum_width =
++      zan_vertical ? zan::TopToolbarMinimumWidth(delegate().IsToolbarVisible())
++                   : views().toolbar->GetMinimumSize().width();
+   int min_vertical_tab_strip_width = 0;
+   int preferred_vertical_tab_strip_width = 0;
    if (layout_data_->tab_strip_type == TabStripType::kVertical) {
      const auto* const vertical_tab_strip =
          views().vertical_tab_strip_region_view.get();
@@ -894,7 +955,7 @@ index 9a3cbaabc1fc2dc165101dd58b86b833459377e5..eab16f1c8f1769284bdc11bf5acd9e99
      if (layout.vertical_tab_strip_collapsed_state ==
          VerticalTabStripCollapsedState::kCollapsed) {
        // Collapsed tab strip always gets its preferred size.
-@@ -481,9 +661,17 @@ BrowserViewTabbedLayoutImpl::CalculateHorizontalLayout(
+@@ -481,9 +681,9 @@ BrowserViewTabbedLayoutImpl::CalculateHorizontalLayout(
        if (layout.vertical_tab_strip_collapsed_state ==
            VerticalTabStripCollapsedState::kExpanded) {
          min_vertical_tab_strip_width = std::max(
@@ -902,29 +963,72 @@ index 9a3cbaabc1fc2dc165101dd58b86b833459377e5..eab16f1c8f1769284bdc11bf5acd9e99
 -            base::ClampCeil(
 -                params.leading_exclusion.ContentWithPadding().width()));
 +            fully_expanded ? std::min(tabs::kVerticalTabStripUncollapsedMinWidth, vertical_tab_strip->uncollapsed_width()) : vertical_tab_strip->GetMinimumSize().width(),
-+            // A rail on the right holds no window controls: it keeps its own
-+            // width (the controls stay with the page or the toolbar). Nor does
-+            // a left icon rail with no toolbar: they keep a strip above it.
-+            vertical_tab_strip->ZanSidebarOnRight() ||
-+                    (vertical_tab_strip->ZanIconRailOnLeft() &&
-+                     !delegate().IsToolbarVisible() &&
-+                     !params.leading_exclusion.IsEmpty())
-+                ? 0
-+                : base::ClampCeil(
-+                      params.leading_exclusion.ContentWithPadding().width()));
++            SidebarLeadingExclusion(params, *vertical_tab_strip,
++                                    delegate().IsToolbarVisible()));
          if (layout_data_->organizer_panel_animation.location ==
              OrganizerPanelLocation::kVerticalTabStrip) {
            min_vertical_tab_strip_width =
-@@ -717,6 +905,8 @@ int BrowserViewTabbedLayoutImpl::GetMinimumGrabHandlePadding() const {
+@@ -505,10 +705,15 @@ BrowserViewTabbedLayoutImpl::CalculateHorizontalLayout(
+       //
+       // Subtract everything that must go to the right of the vertical tabstrip
+       // from the available width.
++      const auto& opposite = vertical_tab_strip->ZanSidebarOnRight()
++                                 ? params.leading_exclusion
++                                 : params.trailing_exclusion;
++      const int exclusion = base::ClampCeil(opposite.ContentWithPadding().width());
++      const int available = params.visual_client_area.width();
+       const int remainder =
+-          params.visual_client_area.width() - toolbar_minimum_width -
+-          base::ClampCeil(
+-              params.trailing_exclusion.ContentWithPadding().width());
++          zan_vertical ? zan::SidebarWidthBudget(available, layout.min_content_width,
++                                                 toolbar_minimum_width, exclusion)
++                       : available - toolbar_minimum_width - exclusion;
+       preferred_vertical_tab_strip_width =
+           std::max(min_vertical_tab_strip_width,
+                    std::min(remainder, preferred_vertical_tab_strip_width));
+@@ -716,10 +921,26 @@ int BrowserViewTabbedLayoutImpl::GetMinimumGrabHandlePadding() const {
+
  gfx::Size BrowserViewTabbedLayoutImpl::GetMinimumMainAreaSize(
      const BrowserLayoutParams& params) const {
-   gfx::Size toolbar_size = views().toolbar->GetMinimumSize();
-+  toolbar_size.set_height(
-+      zan::TopToolbarHeight(views().top_container, toolbar_size.height()));
-   const auto tab_strip_type = delegate().GetTabStripType();
-   if (tab_strip_type == TabStripType::kVertical) {
-     toolbar_size.Enlarge(GetExclusionWidth(params), 0);
-@@ -781,8 +971,8 @@ int BrowserViewTabbedLayoutImpl::GetCollapsedVerticalTabStripRelativeTop()
+-  gfx::Size toolbar_size = views().toolbar->GetMinimumSize();
+-  const auto tab_strip_type = delegate().GetTabStripType();
+-  if (tab_strip_type == TabStripType::kVertical) {
+-    toolbar_size.Enlarge(GetExclusionWidth(params), 0);
++  const bool vertical = delegate().GetTabStripType() == TabStripType::kVertical;
++  int content_width = kContentsContainerMinimumWidth;
++  gfx::Size toolbar_size;
++  if (vertical && zan::IsShellEnabled()) {
++    content_width = zan::WindowContentMinimumWidth(
++        delegate().IsActiveTabSplit(), kContentsContainerMinimumWidth,
++        kMainBrowserContentsMinimumWidth);
++    if (delegate().IsToolbarVisible()) {
++      const int height = zan::TopToolbarHeight(views().top_container, 0);
++      toolbar_size = gfx::Size(
++          zan::TopToolbarMinimumWidth(true, GetExclusionWidth(params)),
++          height ? height : views().toolbar->GetMinimumSize().height());
++    }
++  } else {
++    toolbar_size = views().toolbar->GetMinimumSize();
++    toolbar_size.set_height(
++        zan::TopToolbarHeight(views().top_container, toolbar_size.height()));
++    if (vertical) {
++      toolbar_size.Enlarge(GetExclusionWidth(params), 0);
++    }
+   }
+   const gfx::Size bookmark_bar_size =
+       (views().bookmark_bar && views().bookmark_bar->GetVisible())
+@@ -730,8 +951,7 @@ gfx::Size BrowserViewTabbedLayoutImpl::GetMinimumMainAreaSize(
+   const gfx::Size contents_size = views().multi_contents_view->GetMinimumSize();
+
+   int width = std::max({toolbar_size.width(), bookmark_bar_size.width(),
+-                        infobar_container_size.width(),
+-                            kContentsContainerMinimumWidth});
++                        infobar_container_size.width(), content_width});
+   const int height = toolbar_size.height() + bookmark_bar_size.height() +
+                      infobar_container_size.height() + contents_size.height();
+
+@@ -781,8 +1001,8 @@ int BrowserViewTabbedLayoutImpl::GetCollapsedVerticalTabStripRelativeTop()
    }
  
    // Gets where the bottom of the toolbar will be laid out.
@@ -935,7 +1039,43 @@ index 9a3cbaabc1fc2dc165101dd58b86b833459377e5..eab16f1c8f1769284bdc11bf5acd9e99
    return std::max(exclusion_height, provisional_toolbar_height);
  }
  
-@@ -898,6 +1088,26 @@ BrowserViewTabbedLayoutImpl::CalculateProposedLayout(
+@@ -794,10 +1014,14 @@ gfx::Size BrowserViewTabbedLayoutImpl::GetMinimumSize(
+   // `BrowserViewLayoutImplOld` that assumes a standard browser.
+   const auto [vertical_tabstrip_size, horizontal_tabstrip_size] =
+       GetMinimumTabStripSize(params);
+-  if (!vertical_tabstrip_size.IsEmpty()) {
++  const bool zan_vertical =
++      zan::IsShellEnabled() && delegate().GetTabStripType() == TabStripType::kVertical;
++  if (zan_vertical || !vertical_tabstrip_size.IsEmpty()) {
+     IncreasePaddingToMinimum(params, GetMinimumGrabHandlePadding());
+   }
+-  params.InsetHorizontal(vertical_tabstrip_size.width(), /*leading=*/true);
++  const bool right =
++      zan_vertical && views().vertical_tab_strip_region_view->ZanSidebarOnRight();
++  params.InsetHorizontal(vertical_tabstrip_size.width(), /*leading=*/!right);
+   const gfx::Size side_panel_size =
+       views().side_panel && views().side_panel->GetVisible()
+           ? views().side_panel->GetMinimumSize()
+@@ -808,12 +1032,12 @@ gfx::Size BrowserViewTabbedLayoutImpl::GetMinimumSize(
+                    std::max({side_panel_size.height(), main_area_size.height(),
+                              vertical_tabstrip_size.height()});
+
+-  // This assumes a horizontal tabstrip. There is also a hard minimum on the
+-  // width of the browser defined by `kMainBrowserContentsMinimumWidth`.
+-  int min_width = vertical_tabstrip_size.width() +
+-                  std::max({horizontal_tabstrip_size.width(),
+-                            side_panel_size.width() + main_area_size.width(),
+-                            kMainBrowserContentsMinimumWidth});
++  int min_width = zan::WindowMinimumWidth(
++      zan_vertical, zan_vertical && delegate().IsVerticalTabStripCollapsed(),
++      vertical_tabstrip_size.width(),
++      std::max(horizontal_tabstrip_size.width(),
++               side_panel_size.width() + main_area_size.width()),
++      kMainBrowserContentsMinimumWidth);
+
+   // Maybe adjust for additional padding when the side panel is visible.
+   if (side_panel_size.width() > 0 && !delegate().IsActiveTabSplit()) {
+@@ -898,6 +1122,26 @@ BrowserViewTabbedLayoutImpl::CalculateProposedLayout(
  
    // Lay out vertical tab strip if visible.
    int collapsed_vertical_tab_strip_adjustment = 0;
@@ -962,7 +1102,7 @@ index 9a3cbaabc1fc2dc165101dd58b86b833459377e5..eab16f1c8f1769284bdc11bf5acd9e99
    const VerticalTabStripAnimation& vertical_tab_strip_animation =
        layout_data_->vertical_tab_strip_animation;
    gfx::Rect vertical_tab_strip_bounds;
-@@ -909,10 +1119,67 @@ BrowserViewTabbedLayoutImpl::CalculateProposedLayout(
+@@ -909,10 +1153,67 @@ BrowserViewTabbedLayoutImpl::CalculateProposedLayout(
              horizontal_layout.vertical_tab_strip_width;
        }
  
@@ -1034,7 +1174,7 @@ index 9a3cbaabc1fc2dc165101dd58b86b833459377e5..eab16f1c8f1769284bdc11bf5acd9e99
  
        int vertical_tab_strip_width =
            horizontal_layout.vertical_tab_strip_width +
-@@ -921,7 +1188,7 @@ BrowserViewTabbedLayoutImpl::CalculateProposedLayout(
+@@ -921,7 +1222,7 @@ BrowserViewTabbedLayoutImpl::CalculateProposedLayout(
        // The overall width during an expand must change monotonically.
        if (vertical_tab_strip_animation.current_motion ==
            TabStripAnimations::kExpand) {
@@ -1043,7 +1183,7 @@ index 9a3cbaabc1fc2dc165101dd58b86b833459377e5..eab16f1c8f1769284bdc11bf5acd9e99
              views().vertical_tab_strip_region_view->uncollapsed_width();
          if (last_vertical_tab_strip_width_ > target_width) {
            vertical_tab_strip_width =
-@@ -932,17 +1199,32 @@ BrowserViewTabbedLayoutImpl::CalculateProposedLayout(
+@@ -932,17 +1233,32 @@ BrowserViewTabbedLayoutImpl::CalculateProposedLayout(
                std::clamp(vertical_tab_strip_width,
                           last_vertical_tab_strip_width_, target_width);
          }
@@ -1078,7 +1218,7 @@ index 9a3cbaabc1fc2dc165101dd58b86b833459377e5..eab16f1c8f1769284bdc11bf5acd9e99
  
        if (layout_data_->window_state == WindowState::kFullscreenWithToolbar &&
            layout_data_->separator_info.adjust_for_missing_separator) {
-@@ -965,23 +1247,44 @@ BrowserViewTabbedLayoutImpl::CalculateProposedLayout(
+@@ -965,23 +1281,44 @@ BrowserViewTabbedLayoutImpl::CalculateProposedLayout(
              extra_percent *
              std::max(0, target_organizer_width -
                              horizontal_layout.vertical_tab_strip_width));
@@ -1130,7 +1270,7 @@ index 9a3cbaabc1fc2dc165101dd58b86b833459377e5..eab16f1c8f1769284bdc11bf5acd9e99
        }
      }
      layout.AddChild(views().vertical_tab_strip_region_view,
-@@ -1006,7 +1309,7 @@ BrowserViewTabbedLayoutImpl::CalculateProposedLayout(
+@@ -1006,7 +1343,7 @@ BrowserViewTabbedLayoutImpl::CalculateProposedLayout(
      const double top_corner = layout_data_->vertical_tabs_top_corner();
      const bool top_corner_visible =
          layout_data_->tab_strip_type == TabStripType::kVertical &&
@@ -1139,7 +1279,7 @@ index 9a3cbaabc1fc2dc165101dd58b86b833459377e5..eab16f1c8f1769284bdc11bf5acd9e99
  
      // The top corner is drawn when the tabstrip goes all the way to the top.
      if (top_corner_visible) {
-@@ -1029,7 +1332,7 @@ BrowserViewTabbedLayoutImpl::CalculateProposedLayout(
+@@ -1029,7 +1366,7 @@ BrowserViewTabbedLayoutImpl::CalculateProposedLayout(
      const double bottom_corner = layout_data_->vertical_tabs_bottom_corner();
      const bool bottom_corner_visible =
          layout_data_->tab_strip_type == TabStripType::kVertical &&
@@ -1148,7 +1288,7 @@ index 9a3cbaabc1fc2dc165101dd58b86b833459377e5..eab16f1c8f1769284bdc11bf5acd9e99
      if (bottom_corner_visible) {
        auto preferred =
            views().vertical_tab_strip_bottom_corner->GetPreferredSize();
-@@ -1062,6 +1365,25 @@ BrowserViewTabbedLayoutImpl::CalculateProposedLayout(
+@@ -1062,6 +1399,25 @@ BrowserViewTabbedLayoutImpl::CalculateProposedLayout(
          GetTopContainerBoundsInParent(top_container_local_bounds, params);
      params.SetTop(top_container_layout.bounds.bottom());
  
@@ -1174,7 +1314,7 @@ index 9a3cbaabc1fc2dc165101dd58b86b833459377e5..eab16f1c8f1769284bdc11bf5acd9e99
      // Possibly bump the leading margin of the top container out to cover the
      // caption buttons, leaving all of the child views in the same absolute
      // position.
-@@ -1195,6 +1517,20 @@ BrowserViewTabbedLayoutImpl::CalculateProposedLayout(
+@@ -1195,6 +1551,20 @@ BrowserViewTabbedLayoutImpl::CalculateProposedLayout(
      params.SetTop(top_container_layout.bounds.bottom());
    }
  
@@ -1195,7 +1335,7 @@ index 9a3cbaabc1fc2dc165101dd58b86b833459377e5..eab16f1c8f1769284bdc11bf5acd9e99
    // Lay out infobar container.
    const bool infobar_visible = delegate().IsInfobarVisible();
    if (IsParentedTo(views().infobar_container, views().browser_view)) {
-@@ -1226,8 +1562,17 @@ BrowserViewTabbedLayoutImpl::CalculateProposedLayout(
+@@ -1226,8 +1596,17 @@ BrowserViewTabbedLayoutImpl::CalculateProposedLayout(
    // especially obvious in split view, where turning the separator off provides
    // the required top padding.
    const auto& separator_info = layout_data_->separator_info;
@@ -1214,7 +1354,7 @@ index 9a3cbaabc1fc2dc165101dd58b86b833459377e5..eab16f1c8f1769284bdc11bf5acd9e99
  
    // Updating the top, left and right insets for contents container view when
    // in split view. This is dependent on a number of other browser states.
-@@ -1360,10 +1705,50 @@ BrowserViewTabbedLayoutImpl::CalculateProposedLayout(
+@@ -1360,10 +1739,50 @@ BrowserViewTabbedLayoutImpl::CalculateProposedLayout(
            tabstrip_bounds->x();
      }
  
@@ -1267,7 +1407,7 @@ index 9a3cbaabc1fc2dc165101dd58b86b833459377e5..eab16f1c8f1769284bdc11bf5acd9e99
  
      const int padding =
          GetLayoutConstant(LayoutConstant::kVerticalTabStripHorizontalPadding);
-@@ -1456,8 +1841,19 @@ gfx::Rect BrowserViewTabbedLayoutImpl::CalculateTopContainerLayout(
+@@ -1456,8 +1875,19 @@ gfx::Rect BrowserViewTabbedLayoutImpl::CalculateTopContainerLayout(
    // go in the top exclusion area.
    const bool toolbar_visible = delegate().IsToolbarVisible();
    if (IsParentedTo(views().toolbar, views().top_container)) {
@@ -1288,7 +1428,7 @@ index 9a3cbaabc1fc2dc165101dd58b86b833459377e5..eab16f1c8f1769284bdc11bf5acd9e99
        toolbar_bounds =
            needs_exclusion
                ? GetBoundsWithExclusion(params, views().toolbar)
-@@ -1468,7 +1864,7 @@ gfx::Rect BrowserViewTabbedLayoutImpl::CalculateTopContainerLayout(
+@@ -1468,7 +1898,7 @@ gfx::Rect BrowserViewTabbedLayoutImpl::CalculateTopContainerLayout(
        params.SetTop(toolbar_bounds.bottom());
        needs_exclusion = false;
      }
@@ -1297,7 +1437,7 @@ index 9a3cbaabc1fc2dc165101dd58b86b833459377e5..eab16f1c8f1769284bdc11bf5acd9e99
    }
  
    // Lay out the bookmarks bar if one is present.
-@@ -1486,7 +1882,9 @@ gfx::Rect BrowserViewTabbedLayoutImpl::CalculateTopContainerLayout(
+@@ -1486,7 +1916,9 @@ gfx::Rect BrowserViewTabbedLayoutImpl::CalculateTopContainerLayout(
    // Maybe show the separator in the top container.
    if (IsParentedTo(views().top_container_separator, views().top_container)) {
      gfx::Rect separator_bounds;
@@ -1308,7 +1448,7 @@ index 9a3cbaabc1fc2dc165101dd58b86b833459377e5..eab16f1c8f1769284bdc11bf5acd9e99
        separator_bounds = gfx::Rect(
            params.visual_client_area.x(), params.visual_client_area.y(),
            params.visual_client_area.width(),
-@@ -1494,7 +1892,7 @@ gfx::Rect BrowserViewTabbedLayoutImpl::CalculateTopContainerLayout(
+@@ -1494,7 +1926,7 @@ gfx::Rect BrowserViewTabbedLayoutImpl::CalculateTopContainerLayout(
        params.SetTop(separator_bounds.bottom());
      }
      layout.AddChild(views().top_container_separator, separator_bounds,
@@ -1317,7 +1457,7 @@ index 9a3cbaabc1fc2dc165101dd58b86b833459377e5..eab16f1c8f1769284bdc11bf5acd9e99
    }
  
    return gfx::Rect(params.visual_client_area.x(), original_top,
-@@ -1574,9 +1972,28 @@ void BrowserViewTabbedLayoutImpl::DoPreLayoutComputations(
+@@ -1574,9 +2006,28 @@ void BrowserViewTabbedLayoutImpl::DoPreLayoutComputations(
    layout_data_ = std::make_unique<TransientLayoutData>(params);
    layout_data_->window_state = delegate().GetBrowserWindowState();
    layout_data_->tab_strip_type = delegate().GetTabStripType();
@@ -1346,7 +1486,7 @@ index 9a3cbaabc1fc2dc165101dd58b86b833459377e5..eab16f1c8f1769284bdc11bf5acd9e99
    layout_data_->vertical_tab_strip_animation =
        CalculateVerticalTabStripAnimation();
    layout_data_->separator_info = CalculateSeparatorInfo();
-@@ -1586,6 +2003,10 @@ void BrowserViewTabbedLayoutImpl::DoPreLayoutComputations(
+@@ -1586,6 +2037,10 @@ void BrowserViewTabbedLayoutImpl::DoPreLayoutComputations(
  
  void BrowserViewTabbedLayoutImpl::DoPostLayoutVisualAdjustments(
      const BrowserLayoutParams& params) {
@@ -1357,7 +1497,7 @@ index 9a3cbaabc1fc2dc165101dd58b86b833459377e5..eab16f1c8f1769284bdc11bf5acd9e99
    // If the window goes out of glass mode, these changes won't hurt anything.
    if (in_glass_mode()) {
      gfx::RoundedCornersF content_corners;
-@@ -1596,7 +2017,9 @@ void BrowserViewTabbedLayoutImpl::DoPostLayoutVisualAdjustments(
+@@ -1596,7 +2051,9 @@ void BrowserViewTabbedLayoutImpl::DoPostLayoutVisualAdjustments(
        // the same this will not produce a visual bug.
        const int radius =
            views().vertical_tab_strip_bottom_corner->GetCornerRadius();
@@ -1368,7 +1508,7 @@ index 9a3cbaabc1fc2dc165101dd58b86b833459377e5..eab16f1c8f1769284bdc11bf5acd9e99
          content_corners.set_lower_right(radius);
        } else {
          content_corners.set_lower_left(radius);
-@@ -1621,7 +2044,25 @@ void BrowserViewTabbedLayoutImpl::DoPostLayoutVisualAdjustments(
+@@ -1621,7 +2078,25 @@ void BrowserViewTabbedLayoutImpl::DoPostLayoutVisualAdjustments(
                                                    1.0f);
    CustomCornersBackground* vertical_tabs_background = nullptr;
    if (layout_data_->tab_strip_type == TabStripType::kVertical) {
@@ -1395,7 +1535,7 @@ index 9a3cbaabc1fc2dc165101dd58b86b833459377e5..eab16f1c8f1769284bdc11bf5acd9e99
  
      // Vertical tabstrip goes all the way to the top of the window if it is not
      // collapsed or there are no caption buttons on the leading edge.
-@@ -1652,11 +2093,15 @@ void BrowserViewTabbedLayoutImpl::DoPostLayoutVisualAdjustments(
+@@ -1652,11 +2127,15 @@ void BrowserViewTabbedLayoutImpl::DoPostLayoutVisualAdjustments(
      // Ensure that corners of the window remain rounded.
      CustomCornersBackground::Corners vertical_tabs_corners;
      if (layout_data_->window_state == WindowState::kNormal) {
@@ -1414,7 +1554,7 @@ index 9a3cbaabc1fc2dc165101dd58b86b833459377e5..eab16f1c8f1769284bdc11bf5acd9e99
            vertical_tabs_background->GetWindowCorner(/*upper=*/false);
      }
  
-@@ -1664,11 +2109,11 @@ void BrowserViewTabbedLayoutImpl::DoPostLayoutVisualAdjustments(
+@@ -1664,11 +2143,11 @@ void BrowserViewTabbedLayoutImpl::DoPostLayoutVisualAdjustments(
      // bar, draw a curved corner.
      const double top_corner = layout_data_->vertical_tabs_top_corner();
      if (top_corner < 0.0) {
@@ -1428,7 +1568,7 @@ index 9a3cbaabc1fc2dc165101dd58b86b833459377e5..eab16f1c8f1769284bdc11bf5acd9e99
            base::ClampRound(vertical_tabs_background->default_radius() *
                             -top_corner);
      }
-@@ -1680,12 +2125,12 @@ void BrowserViewTabbedLayoutImpl::DoPostLayoutVisualAdjustments(
+@@ -1680,12 +2159,12 @@ void BrowserViewTabbedLayoutImpl::DoPostLayoutVisualAdjustments(
      const double bottom_corner = layout_data_->vertical_tabs_bottom_corner();
      if (bottom_corner < 0.0) {
        vertical_tabs_bottom_corner_amount = -bottom_corner;
@@ -1443,7 +1583,7 @@ index 9a3cbaabc1fc2dc165101dd58b86b833459377e5..eab16f1c8f1769284bdc11bf5acd9e99
            vertical_tabs_bottom_corner_size;
      }
  
-@@ -1694,8 +2139,18 @@ void BrowserViewTabbedLayoutImpl::DoPostLayoutVisualAdjustments(
+@@ -1694,8 +2173,18 @@ void BrowserViewTabbedLayoutImpl::DoPostLayoutVisualAdjustments(
      // Apply shadow for expand-on-hover.
      auto* const shadow_frame =
          views().vertical_tab_strip_region_view->shadow_frame();
@@ -1464,7 +1604,7 @@ index 9a3cbaabc1fc2dc165101dd58b86b833459377e5..eab16f1c8f1769284bdc11bf5acd9e99
        shadow_frame->SetShadowOpacity(vertical_tabs_bottom_corner_amount);
        shadow_frame->SetShadowVisible(true);
      } else {
-@@ -1709,8 +2164,9 @@ void BrowserViewTabbedLayoutImpl::DoPostLayoutVisualAdjustments(
+@@ -1709,8 +2198,9 @@ void BrowserViewTabbedLayoutImpl::DoPostLayoutVisualAdjustments(
              static_cast<float>(1.0f - kVerticalTabStripOutlineFadeOnHover *
                                            vertical_tabs_bottom_corner_amount),
      };
@@ -1476,7 +1616,7 @@ index 9a3cbaabc1fc2dc165101dd58b86b833459377e5..eab16f1c8f1769284bdc11bf5acd9e99
      // Top edge is drawn when the tabstrip is not flush with the edge of the
      // screen, or with a visual element that provides a natural border.
      if (animation.expand_on_hover_width > 0.0 || top_corner < 0.0 ||
-@@ -1887,7 +2343,9 @@ void BrowserViewTabbedLayoutImpl::DoPostLayoutVisualAdjustments(
+@@ -1887,7 +2377,9 @@ void BrowserViewTabbedLayoutImpl::DoPostLayoutVisualAdjustments(
        // browser.
        if (layout_data_->window_state == WindowState::kNormal &&
            IsParentedTo(views().top_container, views().browser_view) &&
