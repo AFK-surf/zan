@@ -209,3 +209,65 @@ test "space theme: a private window's Command Bar offers no Space theme, and the
     debug_assert(calls == ["overlayClose:{}"], "only closes: \{calls.join(" | ")}")
   })
 }
+
+test "space theme: Blossom sidebar Search... (light 50%) and Library Space Name editor (dark 85%) keep zero contrast faults" {
+  with_zan_test_globals(fn() {
+    let blossom_hex = proto::space_theme_hex(proto::space_theme_color_at(0.93, 0.34))
+    // 1. Light mode intensity=0.5, grain=0.0, empty active tab -> Search... placeholder visible on address wash.
+    let light_theme = "{\"points\":[{\"x\":0.93,\"y\":0.34,\"color\":\"" + blossom_hex + "\"}],\"mode\":\"light\",\"grain\":0.0,\"intensity\":0.5}"
+    let light_snap = "{\"windowId\":\"w-bl-l\",\"darkMode\":false,\"activeProfileId\":\"Default\",\"activeSpaceId\":\"spB\",\"activeTabId\":-1," +
+      "\"spaces\":[{\"id\":\"spA\",\"name\":\"Home\",\"profileId\":\"Default\"},{\"id\":\"spB\",\"name\":\"Work\",\"profileId\":\"Default\",\"theme\":" + light_theme + "}]," +
+      "\"profiles\":[{\"id\":\"Default\",\"name\":\"Personal\",\"active\":true}],\"tabs\":[]}"
+    lg::set_dark(Some(false))
+    let store_l = SidebarStore::new(7312, fn(_, _) { () }, fn(_, _, _, _) { () })
+    let tl = ui::Tester::tree(fn(root) { build_sidebar_view(root, store_l) }, w=260.0, h=720.0, theme=lg::ui_theme)
+    store_l.apply_snapshot(parse_snapshot_json(light_snap))
+    tl.run_for(350.0)
+    debug_assert(tl.find("Search...") is Some(_), "Search... placeholder visible in empty light Blossom sidebar")
+    debug_assert(tl.contrast_faults().length() == 0, "light Blossom 50% Search... contrast: " + tl.contrast_faults().join(" | "))
+    tl.dispose()
+
+    // 2. Dark mode intensity=0.85, grain=0.0, Library open on Spaces editing empty Space Name -> placeholder on strong wash.
+    let dark_theme = "{\"points\":[{\"x\":0.93,\"y\":0.34,\"color\":\"" + blossom_hex + "\"}],\"mode\":\"dark\",\"grain\":0.0,\"intensity\":0.85}"
+    let dark_snap = "{\"windowId\":\"w-bl-d\",\"darkMode\":true,\"activeProfileId\":\"Default\",\"activeSpaceId\":\"spB\",\"activeTabId\":1," +
+      "\"hostCaps\":{\"popupV1\":true,\"updateSpaceV1\":true}," +
+      "\"spaces\":[{\"id\":\"spA\",\"name\":\"Home\",\"profileId\":\"Default\"},{\"id\":\"spB\",\"name\":\"Work\",\"profileId\":\"Default\",\"theme\":" + dark_theme + "}]," +
+      "\"profiles\":[{\"id\":\"Default\",\"name\":\"Personal\",\"active\":true}]," +
+      "\"tabs\":[{\"id\":1,\"title\":\"Alpha\",\"url\":\"https://example.com/\",\"spaceId\":\"spB\"}]}"
+    lg::set_dark(Some(true))
+    let store_d = SidebarStore::new(7313, fn(_, _) { () }, fn(_, _, _, _) { () })
+    let td = ui::Tester::tree(fn(root) { build_sidebar_view(root, store_d) }, w=320.0, h=720.0, theme=lg::ui_theme)
+    store_d.apply_snapshot(parse_snapshot_json(dark_snap))
+    td.run_for(350.0)
+    td.click(view::Role::Button, label="Library")
+    td.run_for(400.0)
+    td.click(view::Role::Button, label="Spaces")
+    td.run_for(300.0)
+    td.click(view::Role::Button, label="Edit Space Work")
+    td.run_for(200.0)
+    td.act(view::Role::TextField, view::Action::SetText(""), label="Space Name")
+    td.run_for(200.0)
+    debug_assert(td.query(view::Role::TextField, label="Space Name") is Some(_), "Library Space Name editor open with empty placeholder")
+    debug_assert(td.contrast_faults().length() == 0, "dark Blossom 85% Library Space Name contrast: " + td.contrast_faults().join(" | "))
+    td.dispose()
+
+    // 3. Light mode intensity=0.20, grain=0.0, Library open with focused empty Search Library field (0x0000001AL wash + sk_ink_soft).
+    let light20_theme = "{\"points\":[{\"x\":0.93,\"y\":0.34,\"color\":\"" + blossom_hex + "\"}],\"mode\":\"light\",\"grain\":0.0,\"intensity\":0.2}"
+    let light20_snap = "{\"windowId\":\"w-bl-l20\",\"darkMode\":false,\"activeProfileId\":\"Default\",\"activeSpaceId\":\"spB\",\"activeTabId\":1," +
+      "\"spaces\":[{\"id\":\"spA\",\"name\":\"Home\",\"profileId\":\"Default\"},{\"id\":\"spB\",\"name\":\"Work\",\"profileId\":\"Default\",\"theme\":" + light20_theme + "}]," +
+      "\"profiles\":[{\"id\":\"Default\",\"name\":\"Personal\",\"active\":true}]," +
+      "\"tabs\":[{\"id\":1,\"title\":\"Alpha\",\"url\":\"https://example.com/\",\"spaceId\":\"spB\"}]}"
+    lg::set_dark(Some(false))
+    let store_l20 = SidebarStore::new(7314, fn(_, _) { () }, fn(_, _, _, _) { () })
+    let tl20 = ui::Tester::tree(fn(root) { build_sidebar_view(root, store_l20) }, w=320.0, h=720.0, theme=lg::ui_theme)
+    store_l20.apply_snapshot(parse_snapshot_json(light20_snap))
+    tl20.run_for(350.0)
+    tl20.click(view::Role::Button, label="Library")
+    tl20.run_for(400.0)
+    tl20.act(view::Role::TextField, view::Action::Focus, label="Search Library")
+    tl20.run_for(200.0)
+    debug_assert(tl20.get(view::Role::TextField, label="Search Library").focused, "Search Library focused in light Blossom 20%")
+    debug_assert(tl20.contrast_faults().length() == 0, "light Blossom 20% focused Search Library contrast: " + tl20.contrast_faults().join(" | "))
+    tl20.dispose()
+  })
+}

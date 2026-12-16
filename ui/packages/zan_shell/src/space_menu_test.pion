@@ -55,15 +55,18 @@ test "space menu: a secondary press on the list's empty end opens the Space's me
       debug_assert(px >= 8.0 && px + pw <= w - 8.0 + 0.01 && py >= 8.0 && py + ph <= 720.0 - 8.0 + 0.01, "inside the sidebar at \{w}: \{px},\{py} \{pw}x\{ph}")
       debug_assert(pw == (w - 16.0).min(196.0), "menu width \{pw}")
       debug_assert(py == by.min(720.0 - ph - 8.0) && px == bx.min(w - pw - 8.0), "at the pointer: \{px},\{py} for \{bx},\{by}")
-      // (its dividers run edge to edge across the card: no inset at either end)
+      // (one edge-to-edge divider sits strictly between Manage Spaces… and Delete Space, none between the top three rows)
+      let manage_r = t.get(view::Role::Button, label="Manage Spaces…").rect
+      let delete_r = t.get(view::Role::Button, label="Delete Space").rect
       let mut rules = 0
       for d in t.drawn() {
         if d.h == 1.0 && d.y > py && d.y < py + ph && d.w > pw / 2.0 {
           rules += 1
           debug_assert(d.x == px && d.w == pw, "divider edge to edge: \{d.x} \{d.w} vs \{px} \{pw}")
+          debug_assert(d.y >= manage_r.1 + manage_r.3 - 0.5 && d.y <= delete_r.1 + 0.5, "divider lies between Manage Spaces… and Delete Space: y=\{d.y}")
         }
       }
-      debug_assert(rules == 3, "three dividers, got \{rules}")
+      debug_assert(rules == 1, "one divider between regular group and Delete Space, got \{rules}")
       t.assert_shadow_clip(sigma=2.5, include_viewport=true, label="space-menu-\{w}")
       debug_assert(t.contrast_faults().length() == 0, "light contrast: " + t.contrast_faults().join("; "))
       lg::set_dark(Some(true))
@@ -252,12 +255,18 @@ test "space menu: Delete Space asks again, and the last Space has no Delete" {
     t.assert_shadow_clip(sigma=2.5, include_viewport=true, label="space-delete-narrow")
     debug_assert(t.contrast_faults().length() == 0, "narrow confirm contrast: " + t.contrast_faults().join("; "))
     t.dispose()
-    // One Space: neither the row nor its divider.
+    // One Space: neither Delete Space nor any divider among the three regular rows.
     let store = smx_store([], spaces=1)
     let t = ui::Tester::tree(fn(root : view::View) -> Unit { build_sidebar_view(root, store) }, w=240.0, h=720.0, theme=lg::ui_theme)
     t.draw()
     let _ = smx_open(t, store)
     debug_assert(t.query(view::Role::Button, label="Delete Space") is None && t.query(view::Role::Button, label="Manage Spaces…") is Some(_), "no Delete Space for the last Space")
+    let (_, sy, sw, sh) = t.get(view::Role::Region, label="Sidebar Context Menu").rect
+    let mut single_rules = 0
+    for d in t.drawn() {
+      if d.h == 1.0 && d.y > sy && d.y < sy + sh && d.w > sw / 2.0 { single_rules += 1 }
+    }
+    debug_assert(single_rules == 0, "single Space menu has zero dividers, got \{single_rules}")
     t.dispose()
   })
 }
