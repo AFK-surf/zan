@@ -237,7 +237,7 @@ test "Create a Space: Cancel and Escape drop the draft, a failure keeps the form
   })
 }
 
-test "a Space's icon reaches the sidebar: read from the snapshot and drawn before its name" {
+test "a Space's icon reaches the sidebar: read from the snapshot and drawn before its name, in its column with or without one" {
   with_zan_test_globals(fn() {
     let store = csx_store([])
     store.apply_snapshot(parse_snapshot_json(csx_snapshot(icon="icon:heart")))
@@ -256,7 +256,14 @@ test "a Space's icon reaches the sidebar: read from the snapshot and drawn befor
     store.apply_snapshot(parse_snapshot_json(csx_snapshot()))
     t.draw()
     let without = name_x()
-    debug_assert(with_icon > without && without > hx, "the name moves over for the icon (\{with_icon} vs \{without})")
+    // (the name in the tab titles' column either way: a Space with no icon draws the Spaces' Layers in its place)
+    debug_assert(with_icon == without && without > hx + 25.0, "the name keeps its column with or without an icon (\{with_icon} vs \{without})")
+    let mut mark = false
+    for s in t.drawn_shapes() {
+      let (x, y, w, h, _, c) = s
+      if x >= hx && x + w <= without && y + h / 2.0 >= hy && y + h / 2.0 <= hy + hh && (c & 0xFFL) > 0x80L { mark = true }
+    }
+    debug_assert(mark, "a Space with no icon still draws one before its name")
     debug_assert(shell_ui::shell_space_icon_glyph("icon:heart") == Some("heart-filled") && shell_ui::shell_space_icon_glyph("icon:nope") is None, "glyphs")
     t.dispose()
   })

@@ -1,0 +1,286 @@
+// The Space's title over its pinned tabs (its icon, the chevron taking its place on hover, folding with or without
+// pinned tabs) and the sidebar list's way back to its foot (the round Scroll to Bottom button), headless at 240pt.
+
+import "lg"
+import "ui"
+import "view"
+
+/// A window of one Space, `icon` its icon ("" none), with `pinned` pinned tabs and `today` Today tabs.
+fn sh_snapshot(icon : String, pinned : Int, today : Int, dark~ : Bool = false, active~ : String = "sp-w") -> String {
+  let ic = if icon == "" { "" } else { ",\"icon\":\"" + icon + "\"" }
+  let tabs : Array[String] = []
+  for i in 0..<pinned {
+    tabs.push("{\"id\":\{100 + i},\"title\":\"Pin \{i}\",\"url\":\"https://pin\{i}.example/\",\"spaceId\":\"sp-w\",\"pinned\":true}")
+  }
+  for i in 0..<today {
+    tabs.push("{\"id\":\{200 + i},\"title\":\"Today \{i}\",\"url\":\"https://today\{i}.example/\",\"spaceId\":\"sp-w\"}")
+  }
+  "{\"windowId\":\"w-sh\",\"darkMode\":\{dark},\"activeProfileId\":\"Default\",\"activeSpaceId\":\"\{active}\",\"activeTabId\":\{if today > 0 { 200 } else { 0 }},\"activeUrl\":\"https://today0.example/\",\"spaces\":[{\"id\":\"sp-w\",\"name\":\"Work\",\"profileId\":\"Default\"\{ic}},{\"id\":\"sp-p\",\"name\":\"Personal\",\"profileId\":\"Default\"}],\"favorites\":[],\"folders\":[],\"tabs\":[\{tabs.join(",")}]}"
+}
+
+/// The Space's title row, wherever it is labelled now (folded or not).
+fn sh_head(t : ui::Tester) -> (Double, Double, Double, Double) {
+  match t.query(view::Role::Button, label="Hide Pinned Tabs of Work") {
+    Some(n) => n.rect
+    None => t.get(view::Role::Button, label="Show Pinned Tabs of Work").rect
+  }
+}
+
+/// The left of the Space's name: its first glyph past the icon's square.
+fn sh_name_x(t : ui::Tester) -> Double {
+  let (hx, hy, _, hh) = sh_head(t)
+  let mut out = 1.0e9
+  for g in t.drawn_glyphs() {
+    let (x, y, c) = g
+    if y >= hy && y <= hy + hh && x > hx + 30.0 && (c & 0xFFL) > 0x40L && x < out {
+      out = x
+    }
+  }
+  out
+}
+
+/// The most opaque of what is drawn in the icon's square: shapes (a glyph icon, the chevron) and glyphs (an emoji).
+fn sh_square(t : ui::Tester) -> (Int64, Int64) {
+  let (hx, hy, _, hh) = sh_head(t)
+  let inside = fn(x : Double, y : Double) { x >= hx && x <= hx + 30.0 && y >= hy && y <= hy + hh }
+  let mut shape = 0L
+  for s in t.drawn_shapes() {
+    let (x, y, w, h, _, c) = s
+    if inside(x + w / 2.0, y + h / 2.0) && (c & 0xFFL) > shape {
+      shape = c & 0xFFL
+    }
+  }
+  let mut glyph = 0L
+  for g in t.drawn_glyphs() {
+    let (x, y, c) = g
+    if inside(x, y) && (c & 0xFFL) > glyph {
+      glyph = c & 0xFFL
+    }
+  }
+  (shape, glyph)
+}
+
+test "the Space's title shows its icon (Layers for none), a chevron in its place on hover, the name still, and folds with nothing pinned" {
+  with_zan_test_globals(fn() {
+    for dark in [false, true] {
+      lg::set_dark(Some(dark))
+      let store = SidebarStore::new(31001, fn(_m, _p) { () }, fn(_, _, _, _) { () })
+      store.apply_snapshot(parse_snapshot_json(sh_snapshot("", 0, 3, dark=dark)))
+      let t = ui::Tester::tree(fn(root : view::View) -> Unit { build_sidebar_view(root, store) }, w=240.0, h=600.0, theme=lg::ui_theme)
+      t.run_for(300.0)
+      // 1. At rest a Space with no icon still shows one: the Spaces' Layers, in the favicons' column, its name in the
+      //    titles' column.
+      let (rest_shape, _) = sh_square(t)
+      debug_assert(rest_shape > 0x80L, "a Space with no icon shows the Spaces' Layers at rest (alpha \{rest_shape})")
+      let name_rest = sh_name_x(t)
+      let (tx, _, _, _) = t.get(view::Role::Button, label="Today 1").rect
+      let mut title_x = 1.0e9
+      let mut fav_x = 1.0e9
+      let (_, ty, _, th) = t.get(view::Role::Button, label="Today 1").rect
+      for g in t.drawn_glyphs() {
+        let (x, y, _) = g
+        if y >= ty && y <= ty + th && x > tx + 30.0 && x < title_x { title_x = x }
+      }
+      for s in t.drawn_shapes() {
+        let (x, y, w, h, _, _) = s
+        if y + h / 2.0 >= ty && y + h / 2.0 <= ty + th && w >= 12.0 && w <= 20.0 && x < fav_x { fav_x = x }
+      }
+      for r in t.drawn_rects() {
+        let (x, y, w, h, _) = r
+        if y + h / 2.0 >= ty && y + h / 2.0 <= ty + th && w >= 12.0 && w <= 20.0 && h >= 12.0 && h <= 20.0 && x < fav_x { fav_x = x }
+      }
+      debug_assert((name_rest - title_x).abs() <= 1.5, "the Space's name lines up with the tab titles (name \{name_rest}, title \{title_x})")
+      let (hx, hy, _, hh) = sh_head(t)
+      let mut icon_x = 1.0e9
+      for s in t.drawn_shapes() {
+        let (x, y, w, h, _, c) = s
+        if x >= hx && x + w / 2.0 <= hx + 30.0 && y + h / 2.0 >= hy && y + h / 2.0 <= hy + hh && (c & 0xFFL) > 0x80L && x < icon_x { icon_x = x }
+      }
+      debug_assert(fav_x < 1.0e8 && (icon_x - fav_x).abs() <= 1.5, "the Space's icon lines up with the favicons (icon \{icon_x}, favicon \{fav_x})")
+
+      // 2. Hovered: the chevron in the icon's place, the name where it was (never pushed aside).
+      t.move_to(hx + 60.0, hy + hh / 2.0)
+      t.run_for(300.0)
+      let (hover_shape, _) = sh_square(t)
+      debug_assert(hover_shape > 0x80L, "the chevron shows in the icon's square on hover")
+      debug_assert((sh_name_x(t) - name_rest).abs() < 0.01, "the name stays put as the chevron comes (\{sh_name_x(t)} vs \{name_rest})")
+
+      // 3. Pressed with nothing pinned it folds all the same (the chevron turned on, staying as the pointer leaves),
+      //    and back.
+      t.click(view::Role::Button, label="Hide Pinned Tabs of Work")
+      t.run_for(300.0)
+      debug_assert(t.query(view::Role::Button, label="Show Pinned Tabs of Work") is Some(_), "folds with nothing pinned")
+      t.move_to(120.0, 560.0)
+      t.run_for(300.0)
+      debug_assert((sh_name_x(t) - name_rest).abs() < 0.01, "the name stays put while folded")
+      t.click(view::Role::Button, label="Show Pinned Tabs of Work")
+      t.run_for(300.0)
+      debug_assert(t.query(view::Role::Button, label="Hide Pinned Tabs of Work") is Some(_), "and unfolds")
+      t.move_to(120.0, 560.0)
+      t.run_for(300.0)
+      debug_assert(t.contrast_faults().length() == 0, "Space title contrast_faults == 0 (dark \{dark})")
+      debug_assert(t.fanout_faults().length() == 0, "Space title fanout == 0 (dark \{dark})")
+      t.dispose()
+    }
+    lg::set_dark(Some(false))
+
+    // 4. An emoji icon gives way to the chevron (a shape) on hover and comes back as the pointer leaves; pinned tabs
+    //    fold away and back.
+    let store = SidebarStore::new(31002, fn(_m, _p) { () }, fn(_, _, _, _) { () })
+    store.apply_snapshot(parse_snapshot_json(sh_snapshot("🪐", 2, 2)))
+    let t = ui::Tester::tree(fn(root : view::View) -> Unit { build_sidebar_view(root, store) }, w=240.0, h=600.0, theme=lg::ui_theme)
+    t.run_for(300.0)
+    let (s0, g0) = sh_square(t)
+    debug_assert(g0 > 0x80L && s0 < 0x10L, "an emoji Space shows its emoji at rest, no chevron (shape \{s0}, glyph \{g0})")
+    let name0 = sh_name_x(t)
+    let (hx, hy, _, hh) = sh_head(t)
+    t.move_to(hx + 60.0, hy + hh / 2.0)
+    t.run_for(300.0)
+    let (s1, g1) = sh_square(t)
+    debug_assert(s1 > 0x80L && g1 < 0x10L, "hovered, the chevron takes the emoji's place (shape \{s1}, glyph \{g1})")
+    debug_assert((sh_name_x(t) - name0).abs() < 0.01, "the name stays put")
+    t.click(view::Role::Button, label="Hide Pinned Tabs of Work")
+    t.run_for(300.0)
+    debug_assert(t.query(view::Role::Button, label="Pin 0") is None && t.query(view::Role::Button, label="Today 1") is Some(_), "the pinned tabs fold away")
+    t.click(view::Role::Button, label="Show Pinned Tabs of Work")
+    t.run_for(300.0)
+    debug_assert(t.query(view::Role::Button, label="Pin 0") is Some(_), "and back")
+    t.move_to(120.0, 560.0)
+    t.run_for(300.0)
+    let (s2, g2) = sh_square(t)
+    debug_assert(g2 > 0x80L && s2 < 0x10L, "the emoji is back as the pointer leaves (shape \{s2}, glyph \{g2})")
+    t.dispose()
+  })
+}
+
+test "Scroll to Bottom floats over the list's foot while more of it lies below, glides it there and goes" {
+  with_zan_test_globals(fn() {
+    for dark in [false, true] {
+      lg::set_dark(Some(dark))
+      let store = SidebarStore::new(31003, fn(_m, _p) { () }, fn(_, _, _, _) { () })
+      store.apply_snapshot(parse_snapshot_json(sh_snapshot("", 2, 40, dark=dark)))
+      let t = ui::Tester::tree(fn(root : view::View) -> Unit { build_sidebar_view(root, store) }, w=240.0, h=600.0, theme=lg::ui_theme)
+      t.run_for(400.0)
+      // 1. At the top of a long list: there, in the middle of the sidebar, over the list's foot, clear of the foot bar.
+      let btn = t.get(view::Role::Button, label="Scroll to Bottom").rect
+      let (bx, by, bw, bh) = btn
+      debug_assert((bw - 28.0).abs() < 0.5 && (bh - 28.0).abs() < 0.5, "a 28pt round button (\{bw}x\{bh})")
+      debug_assert((bx + bw / 2.0 - 120.0).abs() <= 1.5, "in the sidebar's middle (centre \{bx + bw / 2.0})")
+      let lib = t.get(view::Role::Button, label="Library").rect
+      debug_assert(by + bh <= lib.1 - 8.0, "clear of the foot bar (button foot \{by + bh}, foot bar \{lib.1})")
+      t.assert_shadow_clip(sigma=2.5, include_viewport=true, label=if dark { "to-foot-dark" } else { "to-foot-light" })
+      debug_assert(t.contrast_faults().length() == 0, "Scroll to Bottom contrast_faults == 0 (dark \{dark})")
+      debug_assert(t.query(view::Role::Button, label="Today 39") is None, "the list's last tab is out of sight")
+
+      // 2. Pressed: the list goes to its foot (its last tab in sight) and the button goes, laid out nowhere.
+      t.click(view::Role::Button, label="Scroll to Bottom")
+      t.run_for(900.0)
+      debug_assert(t.query(view::Role::Button, label="Today 39") is Some(_), "the list's last tab comes into sight")
+      debug_assert(t.query(view::Role::Button, label="Scroll to Bottom") is None, "the button goes at the foot")
+      let mut faint = true
+      for s in t.drawn_shadows() {
+        let (x, y, w, h, _, _, c) = s
+        if (x + w / 2.0 - 120.0).abs() < 2.0 && (w - 28.0).abs() < 1.0 && (h - 28.0).abs() < 1.0 && y > 400.0 && (c & 0xFFL) > 0L {
+          faint = false
+        }
+      }
+      debug_assert(faint, "nothing of it is drawn at the foot")
+
+      // 3. Scrolled back up by the wheel: it comes again.
+      let (lx, ly, _, _) = t.get(view::Role::Button, label="Today 30").rect
+      t.wheel(lx + 60.0, ly + 10.0, -400.0)
+      t.run_for(600.0)
+      debug_assert(t.query(view::Role::Button, label="Scroll to Bottom") is Some(_), "it comes back once the list is off its foot")
+      debug_assert(t.fanout_faults().length() == 0, "Scroll to Bottom fanout == 0 (dark \{dark})")
+      t.dispose()
+    }
+    lg::set_dark(Some(false))
+
+    // 4. A list that fits never shows it.
+    let store = SidebarStore::new(31004, fn(_m, _p) { () }, fn(_, _, _, _) { () })
+    store.apply_snapshot(parse_snapshot_json(sh_snapshot("", 1, 3)))
+    let t = ui::Tester::tree(fn(root : view::View) -> Unit { build_sidebar_view(root, store) }, w=240.0, h=600.0, theme=lg::ui_theme)
+    t.run_for(400.0)
+    debug_assert(t.query(view::Role::Button, label="Scroll to Bottom") is None, "a list that fits has no way to its foot")
+    t.dispose()
+  })
+}
+
+/// Whether the round button's shadow is drawn (any opacity left) over the list's foot.
+fn sh_button_drawn(t : ui::Tester) -> Bool {
+  for s in t.drawn_shadows() {
+    let (x, _, w, _, _, _, c) = s
+    if (x + w / 2.0 - 120.0).abs() < 3.0 && w > 20.0 && w < 36.0 && (c & 0xFFL) > 0L { return true }
+  }
+  false
+}
+
+test "Scroll to Bottom takes no press, key or focus on its way out, and a quick back and forth never cuts its way out short" {
+  with_zan_test_globals(fn() {
+    let calls : Array[String] = []
+    let store = SidebarStore::new(31005, fn(m, p) { calls.push(m + ":" + p) }, fn(_, _, _, _) { () })
+    store.apply_snapshot(parse_snapshot_json(sh_snapshot("", 0, 40)))
+    let t = ui::Tester::tree(fn(root : view::View) -> Unit { build_sidebar_view(root, store) }, w=240.0, h=600.0, theme=lg::ui_theme)
+    t.run_for(400.0)
+    let (bx, by, bw, bh) = t.get(view::Role::Button, label="Scroll to Bottom").rect
+    let (cx, cy) = (bx + bw / 2.0, by + bh / 2.0)
+    // 1. Pressed, it is disabled at once: a second press where it was goes to the tab under it, not to it again.
+    t.click(view::Role::Button, label="Scroll to Bottom")
+    t.run_for(16.0)
+    debug_assert(t.query(view::Role::Button, label="Scroll to Bottom", disabled=false) is None, "on its way out it is disabled")
+    calls.clear()
+    t.button_down(cx, cy, 0)
+    t.button_up(cx, cy, 0)
+    t.run_for(16.0)
+    let mut to_tab = false
+    for c in calls { if c.starts_with("activateTab:") { to_tab = true } }
+    debug_assert(to_tab, "a press on its way out lands on the tab under it: " + calls.join(","))
+    t.run_for(900.0)
+    debug_assert(t.query(view::Role::Button, label="Scroll to Bottom") is None, "gone at the foot")
+
+    // 2. Back up: it comes again without taking the keyboard's focus.
+    let (lx, ly, _, _) = t.get(view::Role::Button, label="Today 30").rect
+    t.wheel(lx + 60.0, ly + 10.0, -400.0)
+    t.run_for(600.0)
+    debug_assert(t.query(view::Role::Button, label="Scroll to Bottom", disabled=false) is Some(_), "back off the foot")
+    debug_assert(
+      match t.focused() { Some(n) => n.label != "Scroll to Bottom"; None => true },
+      "coming back it takes no focus",
+    )
+
+    // 3. Off, on, off within 80ms: the last way out runs its whole 100ms, not cut short by the first one's end.
+    t.scroll_to_end()
+    t.run_for(40.0)
+    t.scroll_to(0)
+    t.run_for(40.0)
+    t.scroll_to_end()
+    t.run_for(50.0)
+    debug_assert(sh_button_drawn(t), "still on its way out 50ms into the last way out")
+    t.run_for(300.0)
+    debug_assert(!sh_button_drawn(t) && t.query(view::Role::Button, label="Scroll to Bottom") is None, "and gone after it")
+    t.dispose()
+  })
+}
+
+test "the Space's title folds nothing pinned without moving the list, and a Space comes in open" {
+  with_zan_test_globals(fn() {
+    let store = SidebarStore::new(31006, fn(_m, _p) { () }, fn(_, _, _, _) { () })
+    store.apply_snapshot(parse_snapshot_json(sh_snapshot("", 0, 40)))
+    let t = ui::Tester::tree(fn(root : view::View) -> Unit { build_sidebar_view(root, store) }, w=240.0, h=600.0, theme=lg::ui_theme)
+    t.run_for(300.0)
+    let (lx, ly, _, _) = t.get(view::Role::Button, label="Today 3").rect
+    t.wheel(lx + 60.0, ly + 10.0, 300.0)
+    t.run_for(600.0)
+    let off = t.list_offset()
+    debug_assert(off > 50.0, "scrolled down the list (\{off})")
+    t.click(view::Role::Button, label="Hide Pinned Tabs of Work")
+    t.run_for(300.0)
+    debug_assert(t.query(view::Role::Button, label="Show Pinned Tabs of Work") is Some(_), "folded")
+    debug_assert((t.list_offset() - off).abs() < 0.5, "folding nothing pinned leaves the list where it was (\{t.list_offset()} vs \{off})")
+    // (the next Space, with pinned tabs, comes in open)
+    store.apply_snapshot(parse_snapshot_json(sh_snapshot("", 0, 40, active="sp-p")))
+    t.run_for(300.0)
+    debug_assert(t.query(view::Role::Button, label="Hide Pinned Tabs of Personal") is Some(_), "another Space comes in with its pinned tabs open")
+    t.dispose()
+  })
+}

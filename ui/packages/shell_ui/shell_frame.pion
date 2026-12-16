@@ -240,6 +240,36 @@ pub fn shell_space_icon(model : ShellModel) -> String {
   ""
 }
 
+///| How long the Space's icon and the chevron over its pinned tabs take to give way to each other, and the chevron to
+///| turn as they fold (Zen's indicator: its chevron's 0.15s opacity): ms.
+pub let SPACE_HEAD_SWAP_MS : Double = 150.0
+
+///| The room between the Space's icon and its name: the name in the tab titles' column under it.
+pub let SPACE_HEAD_GAP : Double = 9.0
+
+///| The scale of the Space's icon or the chevron over its pinned tabs `t` of the way shown (0.75 gone, 1 there; 1
+///| throughout under reduced motion).
+pub fn space_head_swap_scale(t : Double) -> Double {
+  if ui::reduced_motion() { 1.0 } else { 0.75 + 0.25 * dmath::clamp(t, 0.0, 1.0) }
+}
+
+///| Whether a Space's icon `icon` is drawn as its own (a glyph this build knows, or an emoji), else the Spaces' Layers.
+pub fn shell_space_icon_own(icon : String) -> Bool {
+  shell_space_icon_glyph(icon) is Some(_) || icon != "" && !icon.starts_with("icon:")
+}
+
+///| The Space's icon over its pinned tabs in a 16pt square: its own (shell_space_icon_mark), or for none (or a glyph
+///| this build does not know) the Spaces' Layers, as the Library's Spaces draw one: never an empty square.
+pub fn shell_space_head_mark(parent : view::View, icon_by : () -> String, color_by~ : () -> Int64) -> Unit {
+  parent.pick(fn() { shell_space_icon_own(icon_by()) }, at_once=true, contents=true, fn(face : view::View, own : Bool) -> Unit {
+    if own {
+      shell_space_icon_mark(face, icon_by, size=IC_MD, color_by=color_by)
+    } else {
+      let _ = shell_icon(face, ICON_LAYERS, size=IC_MD, color_by=color_by)
+    }
+  })
+}
+
 fn shell_space_name(model : ShellModel) -> String {
   let sid = model.active_space_id()
   let list = model.spaces()
@@ -3787,12 +3817,15 @@ fn build_sidebar_contents(
     )
   })
 
-  // 2b. The Space's name over its pinned tabs (Zen's `.zen-current-workspace-indicator`): 44pt, 17pt in from the
-  //     window edge, 13pt in the dimmed ink. A press folds the pinned tabs and folders away and back (Zen's
-  //     collapsed pinned tabs: a chevron says which while it is hovered or folded, the name making way for it); a
-  //     right-click opens the Space's settings.
+  // 2b. The Space's name over its pinned tabs (Zen's `.zen-current-workspace-indicator`, Arc's Space title): 44pt, 17pt
+  //     in from the window edge, 13pt in the dimmed ink, the Space's icon (or the Spaces' own Layers for none) in the
+  //     favicons' column and its name in the titles'. A press folds the pinned tabs and folders away and back, pinned
+  //     tabs or none (Zen's collapsed pinned tabs: the icon gives way in its place to a chevron, saying which, while the
+  //     row is hovered, focused or folded; the name stays where it is); a right-click opens the Space's settings.
   let pinned_folded = signals::signal(false)
   let has_pinned = fn() -> Bool { model.folders().length() > 0 || sidebar_pinned_tabs(model).length() > 0 }
+  // (each Space comes in with its pinned tabs open, as the page a swipe brings in draws them)
+  sb.reacts(model.active_space_id, fn(_sid : String) -> Unit { pinned_folded.set(false) }, at_start=false)
   // (the Space's page, its name over its tabs: what two fingers across it sweep to the Space beside, reaching out to
   // the window edge and the sidebar's own edge as the list does, the page in it back in from them)
   let pager = sb.box(fn(p : view::View) -> Unit {
@@ -3814,18 +3847,24 @@ fn build_sidebar_contents(
       hs,
       fn() { (if pinned_folded.get() { "Show Pinned Tabs of " } else { "Hide Pinned Tabs of " }) + shell_space_name(model) },
       fn(_e) -> Unit {
-        if pinned_folded.untracked() || signals::untracked(has_pinned) {
+        if signals::untracked(has_pinned) {
           shell_tab_list_transition(fn() { pinned_folded.set(!pinned_folded.untracked()) })
+        } else {
+          // (nothing to fold away: only the chevron turns, the list left as it is)
+          pinned_folded.set(!pinned_folded.untracked())
         }
       },
       fn(h : view::View, btn : headless::Button) -> Unit {
         let hover_t = shell_fade(h, fn() { btn.hovered() || btn.pressed() })
-        let chev_t = shell_fade(h, fn() { pinned_folded.get() || btn.hovered() && has_pinned() }, duration_ms=MO_KEY_MS)
+        let chev_t = shell_fade(h, fn() { pinned_folded.get() || btn.hovered() || btn.focus_shown() }, duration_ms=SPACE_HEAD_SWAP_MS)
+        let open_t = shell_fade(h, fn() { !pinned_folded.get() }, duration_ms=SPACE_HEAD_SWAP_MS)
+        let dimmed = fn() { sidebar_dimmed_ink(model.dark(), sidebar_paper()) }
         let _ = h
         .row(view::Live::Is(true))
         .lines_up(view::Live::Is(Some(view::Along::Middle)))
         .height(view::Live::Is(Some(44.0)))
         .rigid()
+        .gap(view::Live::Is(SPACE_HEAD_GAP))
         .padding(view::Live::By(fn() { (if windows_flyout() { SP_12 } else { 9.0 }, SP_0, SP_8, SP_0) }))
         let _ = h.box(fn(wash : view::View) -> Unit {
           let _ = wash
@@ -3835,31 +3874,41 @@ fn build_sidebar_contents(
           .ground(view::Live::By(fn() { lg::alpha(shell_wash_hover(model.dark()), hover_t()) }))
           shell_focus_ring(wash, fn() { btn.focus_shown() }, SHELL_ROW_R)
         })
-        let _ = h.box(fn(chev : view::View) -> Unit {
-          let _ = chev.over(view::Live::Is(true), edges=(Some(9.0), Some(14.0), None, None)).offset(view::Live::By(fn() { (if windows_flyout() { 3.0 } else { SP_0 }, SP_0) })).alpha(view::Live::By(chev_t))
-          let _ = shell_icon_by(chev, fn() { if pinned_folded.get() { ICON_CHEVRON_RIGHT } else { ICON_CHEVRON_DOWN } }, size=IC_MD, color_by=fn() {
-            sidebar_dimmed_ink(model.dark(), sidebar_paper())
+        // (one 16pt square in the favicons' column: the Space's icon, and over it the chevron that takes its place,
+        // each shrinking a little as it fades out and growing back as it fades in, about the square's middle)
+        let _ = h.box(fn(sq : view::View) -> Unit {
+          let _ = sq.width(view::Live::Is(Some(IC_MD))).height(view::Live::Is(Some(IC_MD))).rigid().points(view::Live::Is(false))
+          let _ = sq.box(fn(mark : view::View) -> Unit {
+            let _ = mark
+            .over(view::Live::Is(true))
+            .center()
+            .alpha(view::Live::By(fn() { 1.0 - chev_t() }))
+            .scale(view::Live::By(fn() { space_head_swap_scale(1.0 - chev_t()) }), about=view::Pivot::At(0.5, 0.5))
+            shell_space_head_mark(mark, fn() { shell_space_icon(model) }, color_by=dimmed)
+          })
+          let _ = sq.box(fn(chev : view::View) -> Unit {
+            let _ = chev
+            .over(view::Live::Is(true))
+            .center()
+            .alpha(view::Live::By(chev_t))
+            .scale(view::Live::By(fn() { space_head_swap_scale(chev_t()) }), about=view::Pivot::At(0.5, 0.5))
+            // (open: turned a quarter, pointing down; folded: pointing on, as Zen's chevron turns)
+            let _ = shell_icon(chev, ICON_CHEVRON_RIGHT, size=IC_MD, color_by=dimmed)
+            .turn(view::Live::By(fn() {
+              if ui::reduced_motion() { if pinned_folded.get() { SP_0 } else { FOLDER_CHEVRON_TURN } } else { FOLDER_CHEVRON_TURN * open_t() }
+            }))
           })
         })
-        let _ = h.box(fn(nw : view::View) -> Unit {
-          let _ = nw.grow(view::Live::Is(1.0)).basis(view::Live::Is(Some(SP_0))).min_width(view::Live::Is(Some(SP_0))).cut()
-          let _ = nw.offset(view::Live::By(fn() { (25.0 * chev_t(), SP_0) }))
-          .row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(SP_6))
-          // (the Space's icon, when it has one, before its name, in the name's ink)
-          shell_space_icon_mark(nw, fn() { shell_space_icon(model) }, size=IC_MD, color_by=fn() {
-            sidebar_dimmed_ink(model.dark(), sidebar_paper())
-          })
-          let _ = nw.box(fn(tw : view::View) -> Unit {
-            let _ = tw.grow(view::Live::Is(1.0)).basis(view::Live::Is(Some(SP_0))).min_width(view::Live::Is(Some(SP_0))).cut()
-            let _ = <ui::Text
-              in={tw}
-              size={TX_BODY}
-              weight={500}
-              lines={1}
-              color_by=>{sidebar_dimmed_ink(model.dark(), sidebar_paper())}
-              text_by=>{shell_space_name(model)}
-            />.allow_ellipsis(view::Live::Is(true))
-          })
+        let _ = h.box(fn(tw : view::View) -> Unit {
+          let _ = tw.grow(view::Live::Is(1.0)).basis(view::Live::Is(Some(SP_0))).min_width(view::Live::Is(Some(SP_0))).cut()
+          let _ = <ui::Text
+            in={tw}
+            size={TX_BODY}
+            weight={500}
+            lines={1}
+            color_by=>{dimmed()}
+            text_by=>{shell_space_name(model)}
+          />.allow_ellipsis(view::Live::Is(true))
         })
         match hooks {
           Some(hk) => match hk.on_space_header_click {
@@ -4024,9 +4073,12 @@ fn build_sidebar_contents(
         dr.clear()
       }
     }
+    // (back to the top as the pinned tabs fold or open: none where nothing is pinned, the list as it was)
     scroll_host.reacts(fn() { pinned_folded.get() }, fn(_folded : Bool) -> Unit {
       dr.landed()
-      list_scroll.put(0.0)
+      if signals::untracked(has_pinned) {
+        list_scroll.put(0.0)
+      }
     }, at_start=false)
     scroll_host.reacts(model.active_space_id, fn(_sid : String) -> Unit {
       cancel_active_drag()
@@ -4397,6 +4449,9 @@ fn build_sidebar_contents(
       )
       .fill()
     })
+    // (the way back to its foot, over its foot's middle, while the list runs on under it: never over a tab in hand or
+    // still landing)
+    build_sidebar_to_foot(scroll_host, model, list_scroll, list_place, fn() { dr.id.get() == "" && dr.landing.get() == "" })
     // (what comes after this is made by a change, not with the list)
     list_built.v = true
   })
@@ -4417,6 +4472,92 @@ fn build_sidebar_contents(
 
   // 6. The held tab row, drawn last over the whole sidebar (outside the tab list's clip).
   build_tab_drag_ghost(outer, model, dr)
+}
+
+///| The button back to the sidebar list's foot (Arc's): a 28pt round button, its arrow pointing down, floating
+///| SIDEBAR_TO_FOOT_LIFT over the middle of the list's foot while there is more of the list under it (it scrolls and is
+///| not at its foot, nor gliding there) and `free` (no tab in hand). It comes in over MO_POP_MS, fading in and growing
+///| from 0.85 as it rises 6pt, and goes over MO_POP_OUT_MS the other way round, laid out nowhere once gone: never
+///| read out, pressed or drawn while the list is at its foot. Pressed, the list glides back to its foot
+///| (ListPlace::to_end) and it goes as the glide sets out.
+fn build_sidebar_to_foot(
+  host : view::View,
+  model : ShellModel,
+  scroll : view::Scroll,
+  place : view::ListPlace[String],
+  free : () -> Bool,
+) -> Unit {
+  let wanted = fn() -> Bool { free() && scroll.goes() && !scroll.at_foot_now() && !scroll.glides_to_foot() }
+  let way = motion::NodeWay::new(if signals::untracked(wanted) { 1.0 } else { 0.0 })
+  let gone = signals::signal(!signals::untracked(wanted))
+  // (each change of whether it is wanted counted: a way out ends it only if nothing came after it)
+  let turns : signals::Ref[Int] = signals::ref_new(0)
+  let _ = host.box(fn(lane : view::View) -> Unit {
+    // (a lane across the list's foot as tall as the button, holding it in its middle: nothing of its own to press)
+    let _ = lane
+    .over_at(view::Live::Is((Some(SP_0), None, Some(SP_0), Some(SIDEBAR_TO_FOOT_LIFT))))
+    .height(view::Live::Is(Some(SIDEBAR_TO_FOOT_D)))
+    .row(view::Live::Is(true))
+    .center()
+    .points(view::Live::Is(false))
+    .laid_nowhere(view::Live::By(fn() { gone.get() }))
+    lane.reacts(wanted, fn(on : Bool) -> Unit {
+      turns.v = turns.v + 1
+      if on {
+        gone.set(false)
+        shell_go(way, lane, 1.0, MO_POP_MS, ease=shell_ease_out())
+      } else {
+        shell_go(way, lane, 0.0, MO_POP_OUT_MS, ease=shell_ease())
+        let turn = turns.v
+        let _ = lane.at_moment(way.end(), fn() { if turns.v == turn { gone.set(true) } })
+      }
+    }, at_start=false)
+    let shown = fn() -> Double { way.shown(lane) }
+    // (its way in and out on the lane, the button's press sinking it within that: neither scale overrides the other)
+    let _ = lane
+    .alpha(view::Live::By(shown))
+    .scale(view::Live::By(fn() { if ui::reduced_motion() { 1.0 } else { 0.85 + 0.15 * shown() } }), about=view::Pivot::At(0.5, 0.5))
+    .offset(view::Live::By(fn() { (SP_0, if ui::reduced_motion() { SP_0 } else { SP_6 * (1.0 - shown()) }) }))
+    // (disabled while not wanted: on its way out it takes no press, Enter nor Space, nor the keyboard's focus)
+    let _ = headless::button(lane, fn() { "Scroll to Bottom" }, fn(_e) -> Unit { place.to_end(glide=true) }, disabled=fn() { !wanted() }, fn(b : view::View, btn : headless::Button) -> Unit {
+      let hover_t = shell_fade(b, fn() { btn.hovered() || btn.pressed() })
+      let _ = b
+      .width(view::Live::Is(Some(SIDEBAR_TO_FOOT_D)))
+      .height(view::Live::Is(Some(SIDEBAR_TO_FOOT_D)))
+      .rigid()
+      .center()
+      .radius(view::Live::Is(SIDEBAR_TO_FOOT_D / 2.0))
+      .ground(view::Live::By(fn() { sidebar_to_foot_ground(model, hover_t()) }))
+      .edge(view::Live::By(fn() { (lg::hairline_w, if model.dark() || shell_private_on() { 0xFFFFFF1AL } else { 0x0000000FL }) }))
+      .shadow(view::Live::By(fn() { sidebar_to_foot_shadow(model.dark() || shell_private_on()) }))
+      .shadow_outside(view::Live::Is(true))
+      shell_focus_ring(b, fn() { btn.focus_shown() }, SIDEBAR_TO_FOOT_D / 2.0)
+      shell_press(b, fn() { btn.pressed() })
+      let _ = shell_icon(b, ICON_ARROW_DOWN, size=SIDEBAR_TO_FOOT_ICON, color_by=fn() {
+        shell_frame_ink(model.dark() || shell_private_on())
+      })
+    })
+  })
+}
+
+///| The button back to the list's foot: its diameter, its arrow's, and how far over the list's foot it floats (its
+///| shadow's fall kept inside the list).
+pub let SIDEBAR_TO_FOOT_D : Double = 28.0
+pub let SIDEBAR_TO_FOOT_ICON : Double = 14.0
+pub let SIDEBAR_TO_FOOT_LIFT : Double = 12.0
+
+///| Its face, opaque over the rows passing under it: the selected tab's card made whole (white taking 4% of the
+///| Space's color; a dark grey taking 8% in the dark), the hover's wash over it `hover` of the way in.
+pub fn sidebar_to_foot_ground(model : ShellModel, hover : Double) -> Int64 {
+  let dark = model.dark() || shell_private_on()
+  let face = if dark { shell_mix(0x3A3A40FFL, shell_space_accent(model), 0.08) } else { shell_mix(0xFFFFFFFFL, shell_space_accent(model), 0.04) }
+  let lit = if dark { shell_mix(face, 0xFFFFFFFFL, 0.08) } else { shell_mix(face, 0x101010FFL, 0.05) }
+  shell_mix(face, lit, dmath::clamp(hover, 0.0, 1.0))
+}
+
+///| Its shadow: soft and short, as a chip floating just over the list.
+pub fn sidebar_to_foot_shadow(dark : Bool) -> (Double, Double, Int64) {
+  if dark { (3.0, 1.5, 0x00000073L) } else { (3.0, 1.5, 0x00000029L) }
 }
 
 ///| Whether the host's takeover holds the sidebar: what hovering reveals among the tabs (address actions, Clear) stays.

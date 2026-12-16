@@ -334,8 +334,12 @@ fn build_space_page_drawn(
 ) -> Unit {
   let dimmed = fn() { sidebar_dimmed_ink(model.dark(), shell_space_uses_sidebar_paper(model)) }
   let _ = slot.box(fn(h : view::View) -> Unit {
-    let _ = h.row(true).lines_up(Some(view::Along::Middle)).height(Some(44.0)).rigid().margin((edge, SP_0, SP_2, SP_0)).padding((9.0, SP_0, SP_8, SP_0)).gap(SP_6)
-    shell_space_icon_mark(h, fn() { shell_space_icon(model) }, size=IC_MD, color_by=dimmed)
+    let _ = h.row(true).lines_up(Some(view::Along::Middle)).height(Some(44.0)).rigid().margin((edge, SP_0, SP_2, SP_0)).padding((9.0, SP_0, SP_8, SP_0)).gap(SPACE_HEAD_GAP)
+    // (as the sidebar draws it at rest: the Space's icon, or the Spaces' Layers for none)
+    let _ = h.box(fn(sq : view::View) -> Unit {
+      let _ = sq.width(Some(IC_MD)).height(Some(IC_MD)).rigid().center().points(false)
+      shell_space_head_mark(sq, fn() { shell_space_icon(model) }, color_by=dimmed)
+    })
     let _ = h.box(fn(tw : view::View) -> Unit {
       let _ = tw.grow(1.0).basis(Some(SP_0)).min_width(Some(SP_0)).cut()
       let _ = <ui::Text in={tw} size={TX_BODY} weight={500} lines={1} color_by=>{dimmed()} text_by=>{name} />.allow_ellipsis(true)
