@@ -1,6 +1,6 @@
 // The Space's menu: a secondary press on the sidebar's empty end, under its last tab (shell_ui's `on_list_blank_menu`),
-// opens it where it was pressed. It holds what the Space already has, grouped as the reference menu groups them:
-// Edit Theme Color… | New Folder | Manage Spaces… | Delete Space (while another Space is left to go to, asked again
+// opens it where it was pressed. It holds what the Space already has, in two clean groups:
+// Edit Theme Color…, New Folder, Manage Spaces… | Delete Space (while another Space is left to go to, asked again
 // before it goes).
 
 import "lg"
@@ -67,12 +67,10 @@ fn build_space_menu_rows(
         close()
         zan_open_space_theme(store)
       })
-      sidebar_ctx_divider(g)
       sidebar_ctx_row(g, fn() { "New Folder" }, fn() { shell_ui::ICON_FOLDER }, fn() {
         close()
         zan_open_new_folder(store)
       })
-      sidebar_ctx_divider(g)
       sidebar_ctx_row(g, fn() { "Manage Spaces…" }, fn() { shell_ui::ICON_LAYERS }, manage_spaces)
     })
     // (the last Space is never deleted: the row and its divider are not there)

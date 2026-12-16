@@ -8,7 +8,7 @@
 ///| light or dark forces that appearance while it is the active Space (`shell_model_with_space_mode`).
 ///|
 ///| Editor: a floating panel (three appearance buttons, a dotted canvas with 1-3 draggable color handles, − / +,
-///| preset swatches with paging, a wavy grain slider and an intensity dial). Changes preview on the frame at once
+///| preset swatches with paging, a wavy intensity slider and a grain dial). Changes preview on the frame at once
 ///| (`space_theme_preview`) and are committed to the app on release / on each discrete change.
 ///|
 ///| Motion: dragging is direct manipulation (no easing on the handle or the frame). The panel comes and goes like
@@ -30,6 +30,7 @@ import "view"
 
 let ST_GRAIN_TILE : Double = 256.0 // SP_128 * 2
 let ST_GRAIN_KEY : String = "fv-space-theme-grain"
+let ST_DIAL_GRAIN_KEY : String = "zan-space-theme-dial-grain-preview"
 let ST_PAPER_GRAIN_KEY : String = "zan-sidebar-paper-grain"
 let ST_PAPER_GRAIN_TILE : Double = 128.0
 let ST_PAPER_GRAIN_MAX_ALPHA : Int64 = 13L
@@ -228,9 +229,9 @@ fn st_paper(dark : Bool) -> Int64 {
   if dark { 0x1B1B1BFFL } else { 0xEBEBEBFFL }
 }
 
-///| How much of a theme color the frame takes at full intensity (a quarter of it is the old accent tint).
+///| How much of a theme color the frame takes at full intensity (held back by contrast where needed).
 fn st_mix_full(dark : Bool) -> Double {
-  if dark { 0.40 } else { 0.44 }
+  if dark { 0.78 } else { 0.64 }
 }
 
 ///| Primary ink on the frame (`lg::surface().ink` of that appearance).
@@ -238,22 +239,64 @@ fn st_frame_ink(dark : Bool) -> Int64 {
   if dark { 0xF5F5F7FFL } else { 0x1C1C1EFFL }
 }
 
+///| Whether a candidate frame ground `c` keeps >= 4.5:1 for primary/secondary/soft frame inks on the bare ground and
+///| the repo's strictest translucent washes (`shell_wash_strong` dark, `0x0000001AL` focused search field light).
+fn st_tint_readable(c : Int64, dark : Bool) -> Bool {
+  if ui::contrast_ratio(shell_frame_ink_secondary(dark), c) < 4.5 || ui::contrast_ratio(st_frame_ink(dark), c) < 4.5 {
+    return false
+  }
+  if dark {
+    let ws = lg::over(c, shell_wash_strong(true))
+    let ws_hov = lg::over(ws, shell_wash_hover(true))
+    let f_ink_ws = lg::over(ws, shell_frame_ink(true))
+    ui::contrast_ratio(f_ink_ws, ws) >= 4.55 &&
+    ui::contrast_ratio(shell_frame_ink_secondary(true), ws) >= 4.55 &&
+    ui::contrast_ratio(sk_ink_soft(true), ws) >= 4.55 &&
+    ui::contrast_ratio(shell_frame_ink_secondary(true), ws_hov) >= 3.1
+  } else {
+    let w = lg::over(c, shell_wash(false))
+    let w_hov = lg::over(c, 0x00000014L)
+    let w_focus = lg::over(c, 0x0000001AL)
+    let f_ink_w = lg::over(w, shell_frame_ink(false))
+    ui::contrast_ratio(f_ink_w, w) >= 4.55 &&
+    ui::contrast_ratio(shell_frame_ink_secondary(false), w) >= 4.55 &&
+    ui::contrast_ratio(shell_frame_ink_secondary(false), w_hov) >= 4.55 &&
+    ui::contrast_ratio(sk_ink_soft(false), w_focus) >= 4.55
+  }
+}
+
 ///| The frame color for one theme color: the paper / graphite with `intensity` of the theme color mixed in, held
-///| back until the frame inks keep 4.5:1 (the sidebar's primary and secondary inks).
+///| back until the frame inks keep 4.5:1 (both on the frame ground and over sidebar/Library translucent washes).
 pub fn shell_theme_tint(rgba : Int64, dark : Bool, intensity : Double) -> Int64 {
   let paper = st_paper(dark)
   let i = if intensity < 0.0 { 0.0 } else if intensity > 1.0 { 1.0 } else { intensity }
   let mut t = i * st_mix_full(dark)
-  // (dark: the theme color taken down to a deep tone first, as Zen's dark frames stay deep under any theme)
+  // (dark: keep rich hue saturation and step lightness down for bright hues; light: lift lightness before desaturating)
   let src = if dark {
     let (h, s, l) = proto::space_theme_to_hsl(rgba)
-    proto::space_theme_hsl(h, s * 0.6, if l > 0.32 { 0.32 } else { l })
+    let mut ll = if l > 0.36 { 0.36 } else { l }
+    let mut cand_src = proto::space_theme_hsl(h, s * 0.80, ll)
+    let mut cand = shell_mix(paper, cand_src, t)
+    while ll > 0.14 && !st_tint_readable(cand, true) {
+      ll = ll - 0.02
+      cand_src = proto::space_theme_hsl(h, s * 0.80, ll)
+      cand = shell_mix(paper, cand_src, t)
+    }
+    cand_src
   } else {
-    rgba
+    let (h, s, l) = proto::space_theme_to_hsl(rgba)
+    let mut ll = l
+    let mut cand_src = rgba
+    let mut cand = shell_mix(paper, cand_src, t)
+    while ll < 0.94 && !st_tint_readable(cand, false) {
+      ll = ll + 0.02
+      cand_src = proto::space_theme_hsl(h, s, ll)
+      cand = shell_mix(paper, cand_src, t)
+    }
+    cand_src
   }
   let mut c = shell_mix(paper, src, t)
-  while t > 0.0 &&
-  (ui::contrast_ratio(shell_frame_ink_secondary(dark), c) < 4.5 || ui::contrast_ratio(st_frame_ink(dark), c) < 4.5) {
+  while t > 0.0 && !st_tint_readable(c, dark) {
     t = t - 0.01
     c = shell_mix(paper, src, if t > 0.0 { t } else { 0.0 })
   }
@@ -383,6 +426,7 @@ pub fn shell_frame_stops_shown(root : view::View, model : ShellModel, built : ()
 // ============================================================================
 
 let st_grain_png : signals::Ref[Option[Bytes]] = signals::ref_new(None)
+let st_dial_grain_png : signals::Ref[Option[Bytes]] = signals::ref_new(None)
 let st_paper_grain_png : signals::Ref[Option[Bytes]] = signals::ref_new(None)
 let st_paper_light_png : signals::Ref[Option[Bytes]] = signals::ref_new(None)
 let st_paper_dark_png : signals::Ref[Option[Bytes]] = signals::ref_new(None)
@@ -441,9 +485,51 @@ fn st_paper_grain_bytes() -> Bytes {
   png
 }
 
-///| Prepares the Space editor's grain before the first move of its slider.
+///| High-contrast monochrome film-grain preview texture for the grain dial's center disc (128x128 @ 2x Retina).
+fn st_dial_grain_preview_bytes() -> Bytes {
+  if st_dial_grain_png.v is Some(png) { return png }
+  let n = 128
+  let raw = FixedArray::make(n * n, 0)
+  let mut x = 0x5A17C391L
+  for i in 0..<(n * n) {
+    x = x ^ ((x << 13) & 0xFFFFFFFFL)
+    x = x ^ (x >> 17)
+    x = x ^ ((x << 5) & 0xFFFFFFFFL)
+    raw[i] = (x & 0xFFL).to_int()
+  }
+  let rgba = FixedArray::make(n * n * 4, 0 as Byte)
+  for y in 0..<n {
+    let yn = (y + 1) % n
+    for cx in 0..<n {
+      let xn = (cx + 1) % n
+      let i = y * n + cx
+      let fine = raw[i]
+      let cluster = (fine + raw[y * n + xn] + raw[yn * n + cx] + raw[yn * n + xn]) / 4
+      let mixed = (fine * 62 + cluster * 38) / 100
+      let v0 = 160 + ((mixed - 128) * 165) / 100
+      let v = if v0 < 32 { 32 } else if v0 > 245 { 245 } else { v0 }
+      let b = v.to_byte()
+      rgba[i * 4] = b
+      rgba[i * 4 + 1] = b
+      rgba[i * 4 + 2] = b
+      rgba[i * 4 + 3] = 248.to_byte()
+    }
+  }
+  let png = pixels::png(n, n, rgba)
+  st_dial_grain_png.v = Some(png)
+  png
+}
+
+///| Opacity of the grain dial's center preview disc for grain in 0..1: smooth at 0, clearly speckled at mid-range, full at 1.
+fn st_dial_grain_alpha(grain : Double) -> Double {
+  let g = st_clamp(grain, 0.0, 1.0)
+  if g <= 0.0 { 0.0 } else { 0.30 * g + 0.70 * dmath::sqrt(g) }
+}
+
+///| Prepares the Space editor's grain before the first move of its dial.
 pub fn shell_grain_prepare() -> Unit {
   let _ = st_grain_bytes()
+  let _ = st_dial_grain_preview_bytes()
 }
 
 fn st_grain_tiles(
@@ -659,9 +745,9 @@ pub fn build_space_theme_ground(
 // ============================================================================
 //
 // Laid out on a 356 x 508 panel: a 340pt dotted canvas 8pt in (the appearance buttons 24pt from its top, − / +
-// 24pt from its foot, 1-3 handles), a row of preset swatches paged by chevrons, then the wavy grain slider and the
-// intensity dial. The panel's own ground is the theme itself (its colors mixed into the paper as the frame mixes
-// them, held to the frame inks' 4.5:1), so every control on it reads in both appearances.
+// 24pt from its foot, 1-3 handles), a row of preset swatches paged by chevrons, then the wavy intensity slider and the
+// grain dial. The panel's own ground is the theme itself (its colors mixed into the paper at the theme's intensity as
+// the frame mixes them, held to the frame inks' 4.5:1), so every control on it reads in both appearances.
 
 let ST_PANEL_W : Double = 356.0
 let ST_PANEL_H : Double = 508.0
@@ -679,12 +765,17 @@ let ST_SWATCH_SLOT : Double = 29.5
 let ST_SWATCH : Double = 24.0
 let ST_ROW_H : Double = 64.0
 let ST_WAVE_W : Double = 224.0
-let ST_THUMB_W : Double = 23.0
-let ST_THUMB_H : Double = 56.0
+let ST_TRACK_H : Double = 20.0
+let ST_THUMB_W : Double = 14.0
+let ST_THUMB_H : Double = 44.0
 let ST_DIAL : Double = 72.0
 let ST_DIAL_R : Double = 31.0
-let ST_DIAL_TICKS : Int = 24
-let ST_DIAL_SWEEP : Double = 5.759586531581287 // 330 degrees
+let ST_DIAL_DISC : Double = 40.0
+let ST_DIAL_TICKS : Int = 20
+let ST_DIAL_TWO_PI : Double = 6.283185307179586
+let ST_DIAL_SWEEP : Double = 5.969026041820607 // 342 degrees (19/20 * 2pi)
+let ST_KNOB_W : Double = 7.0
+let ST_KNOB_H : Double = 15.0
 let ST_KEY_STEP : Double = 0.02
 let st_editor_seq : signals::Ref[Int] = signals::ref_new(0)
 
@@ -725,11 +816,11 @@ pub fn space_theme_editor_place(
   (st_clamp(x, SP_8, vw - ST_PANEL_W - SP_8), st_clamp(y, SP_8, vh - ST_PANEL_H - SP_8))
 }
 
-///| A theme's colors as the panel paints them: the frame's tint at full intensity, held to the inks' 4.5:1.
+///| A theme's colors as the panel paints them: the frame's tint at the theme's intensity, held to the inks' 4.5:1.
 fn st_panel_stops(t : proto::SpaceTheme, dark : Bool) -> Array[Int64] {
   let out : Array[Int64] = []
   for p in t.points {
-    out.push(shell_theme_tint(p.rgba, dark, 1.0))
+    out.push(shell_theme_tint(p.rgba, dark, t.intensity))
   }
   if out.length() == 0 {
     out.push(st_paper(dark))
@@ -802,31 +893,39 @@ fn st_mode_btn(parent : view::View, label : String, icon : String, dark : () -> 
   })
 }
 
-///| The grain slider's wave: `periods` sine periods across `w`, `amp` either side of the row's middle.
+///| Wave amplitude inside the 20pt pill track: gentle at 0% intensity, lively at 100%, always staying within the capsule.
+fn st_wave_amp(intensity : Double) -> Double {
+  2.2 + 3.2 * st_clamp(intensity, 0.0, 1.0)
+}
+
+///| The intensity slider's wave: `periods` sine periods across `w`, `amp` either side of the row's middle.
 fn st_wave_points(w : Double, h : Double, amp : Double, periods : Double) -> Array[(Double, Double)] {
   let pts : Array[(Double, Double)] = []
-  let steps = 120
+  let steps = 140
   for i in 0..=steps {
     let f = i.to_double() / steps.to_double()
-    pts.push((SP_8 + (w - SP_16) * f, h / 2.0 - amp * dmath::sin(f * periods * 2.0 * 3.141592653589793)))
+    pts.push((SP_8 + (w - SP_16) * f, h / 2.0 - amp * dmath::sin(f * periods * ST_DIAL_TWO_PI)))
   }
   pts
 }
 
-///| Grain: a wave on a soft track, inked up to a tall white thumb.
-fn st_grain_slider(parent : view::View, dark : () -> Bool, value : () -> Double, change : (Double) -> Unit, commit : (Double) -> Unit) -> Unit {
-  let wave = st_wave_points(ST_WAVE_W, ST_ROW_H, 12.0, 5.8)
-  let _ = headless::slider(parent, fn() { "Grain" }, value, min=0.0, max=1.0, step=0.01, change, fn(v : view::View, s : headless::Slider) -> Unit {
+///| Intensity: a smooth spring wave inside a soft pill track, inked up to a slim white capsule thumb.
+fn st_intensity_slider(parent : view::View, dark : () -> Bool, value : () -> Double, change : (Double) -> Unit, commit : (Double) -> Unit) -> Unit {
+  let _ = headless::slider(parent, fn() { "Intensity" }, value, min=0.0, max=1.0, step=0.01, change, fn(v : view::View, s : headless::Slider) -> Unit {
     let _ = v.width(ST_WAVE_W).height(ST_ROW_H).rigid().radius(SP_8)
     .focus_ring(fn() { Some((2.0, 0.0, lg::surface_for(dark()).accent)) })
     let _ = v.box(fn(track : view::View) -> Unit {
-      let _ = track.over(true, edges=(Some(SP_0), Some((ST_ROW_H - SP_16) / 2.0), Some(SP_0), None)).height(SP_16)
-      .points(false).radius(SP_8).ground(fn() { if dark() { 0xFFFFFF0AL } else { 0xFFFFFF2EL } })
+      let _ = track.over(true, edges=(Some(SP_0), Some((ST_ROW_H - ST_TRACK_H) / 2.0), Some(SP_0), None)).height(ST_TRACK_H)
+      .points(false).radius(ST_TRACK_H / 2.0)
+      .ground(fn() { if dark() { 0xFFFFFF12L } else { 0x0000000CL } })
+      .edge(fn() { (1.0, if dark() { 0xFFFFFF14L } else { 0x00000012L }) })
     })
     let _ = v.box(fn(w : view::View) -> Unit {
       let _ = w.over(true).points(false).lines(fn() {
+        let part = s.part()
+        let wave = st_wave_points(ST_WAVE_W, ST_ROW_H, st_wave_amp(part), 6.5)
         // (opaque inks: an alpha stroke beads where its segments overlap)
-        let cut = ST_THUMB_W / 2.0 + s.part() * (ST_WAVE_W - ST_THUMB_W)
+        let cut = ST_THUMB_W / 2.0 + part * (ST_WAVE_W - ST_THUMB_W)
         let before : Array[(Double, Double)] = []
         let after : Array[(Double, Double)] = []
         for pt in wave {
@@ -839,75 +938,144 @@ fn st_grain_slider(parent : view::View, dark : () -> Bool, value : () -> Double,
         }
         let d = dark()
         let out : Array[paint::Line] = []
-        if after.length() > 1 { out.push(paint::line(after, width=3.5, color=if d { 0x5C5C62FFL } else { 0xB4B4BBFFL })) }
-        if before.length() > 1 { out.push(paint::line(before, width=3.5, color=shell_frame_ink_secondary(d))) }
+        if after.length() > 1 { out.push(paint::line(after, width=3.0, color=if d { 0x6E6E75FFL } else { 0xA6A6AEFFL })) }
+        if before.length() > 1 { out.push(paint::line(before, width=3.0, color=if d { 0xD8D8DEFFL } else { 0x4A4A50FFL })) }
         out
       })
     })
     let _ = v.box(fn(th : view::View) -> Unit {
       let _ = th.over(true, edges=(Some(SP_0), Some((ST_ROW_H - ST_THUMB_H) / 2.0), None, None)).points(false)
       .width(ST_THUMB_W).height(ST_THUMB_H).radius(ST_THUMB_W / 2.0)
-      .ground(fn() { if dark() { 0xE5E5EAFFL } else { 0xFFFFFFFFL } })
-      .shadow(view::Live::Is((SP_4, SP_2, 0x00000038L))).shadow_outside(true)
+      .ground(fn() { if dark() { 0xF5F5F7FFL } else { 0xFFFFFFFFL } })
+      .shadow(view::Live::Is((SP_4, 1.5, 0x00000038L))).shadow_outside(true)
       .offset(fn() { (s.part() * (ST_WAVE_W - ST_THUMB_W), SP_0) })
     })
   }, thumb_room=ST_THUMB_W, value_text=st_pct, on_commit=commit)
 }
 
-///| Intensity: a dial of dots round a quiet ring, its white knob turned to the value (330 degrees, the foot open).
-fn st_dial(parent : view::View, dark : () -> Bool, value : () -> Double, change : (Double) -> Unit, commit : (Double) -> Unit) -> Unit {
+///| Grain: a 20-dot dial round a live grain preview disc, 0% at 12 o'clock clockwise to 100% at 342 degrees.
+fn st_grain_dial(parent : view::View, dark : () -> Bool, value : () -> Double, change : (Double) -> Unit, commit : (Double) -> Unit) -> Unit {
   let c = ST_DIAL / 2.0
-  let angle_of = fn(v : Double) -> Double { -ST_DIAL_SWEEP / 2.0 + ST_DIAL_SWEEP * v }
-  let _ = headless::slider(parent, fn() { "Intensity" }, value, min=0.0, max=1.0, step=0.01, change, fn(v : view::View, s : headless::Slider) -> Unit {
+  let disc_inset = (ST_DIAL - ST_DIAL_DISC) / 2.0
+  let angle_of = fn(v : Double) -> Double { ST_DIAL_SWEEP * v }
+  let drag_last_a : signals::Ref[Option[Double]] = ui::ref_new(None)
+  let drag_accum : signals::Ref[Double] = ui::ref_new(0.0)
+  let _ = headless::slider(parent, fn() { "Grain" }, value, min=0.0, max=1.0, step=0.01, change, fn(v : view::View, s : headless::Slider) -> Unit {
     let _ = v.width(ST_DIAL).height(ST_DIAL).rigid().radius(c)
     .focus_ring(fn() { Some((2.0, 0.0, lg::surface_for(dark()).accent)) })
     let _ = v.box(fn(ring : view::View) -> Unit {
       let _ = ring.over(true).points(false).rects(fn() {
-        let col = if dark() { 0xFFFFFF47L } else { 0x0000002EL }
+        let d = dark()
+        let lit = if d { 0xFFFFFFC8L } else { 0x00000099L }
+        let dim = if d { 0xFFFFFF38L } else { 0x00000024L }
+        let part = s.part()
+        let knob_a = angle_of(part)
         let out : Array[paint::Rect] = []
         for i in 0..<ST_DIAL_TICKS {
-          let a = i.to_double() * 2.0 * 3.141592653589793 / ST_DIAL_TICKS.to_double()
+          let a = i.to_double() * ST_DIAL_TWO_PI / ST_DIAL_TICKS.to_double()
           let x = c + ST_DIAL_R * dmath::sin(a)
           let y = c - ST_DIAL_R * dmath::cos(a)
-          out.push(paint::rect(x - 2.25, y - 2.25, 4.5, 4.5, color=col, corners=(2.25, 2.25, 2.25, 2.25)))
+          let active = part > 0.0005 && a <= knob_a + 0.0005
+          out.push(paint::rect(x - 2.25, y - 2.25, 4.5, 4.5, color=if active { lit } else { dim }, corners=(2.25, 2.25, 2.25, 2.25)))
         }
         out
       })
     })
-    let _ = v.box(fn(inner : view::View) -> Unit {
-      let _ = inner.over(true, edges=(Some(SP_16), Some(SP_16), Some(SP_16), Some(SP_16))).points(false).radius(c - SP_16)
-      .edge(fn() { (1.0, if dark() { 0xFFFFFF33L } else { 0x00000026L }) })
+    let _ = v.box(fn(disc : view::View) -> Unit {
+      let register = fn() {
+        if !ui::has_image(ST_DIAL_GRAIN_KEY) { ui::add_image(ST_DIAL_GRAIN_KEY, st_dial_grain_preview_bytes()) }
+      }
+      register()
+      let hook = ui::on_before_frame(register)
+      let _ = disc.owns(fn() { ui::remove_before_frame(hook) })
+      let _ = disc.over(true, edges=(Some(disc_inset), Some(disc_inset), Some(disc_inset), Some(disc_inset)))
+      .points(false).radius(ST_DIAL_DISC / 2.0).clips(true)
+      .ground(fn() { if dark() { 0xFFFFFF18L } else { 0x00000010L } })
+      disc.show(fn() { s.part() > 0.0 }, at_once=true, fn(gr : view::View) -> Unit {
+        let _ = gr.over(true).points(false)
+        .alpha(fn() { st_dial_grain_alpha(s.part()) })
+        .image(view::Live::Is(Some((ST_DIAL_GRAIN_KEY, "", 0))))
+      })
+    })
+    let _ = v.box(fn(rim : view::View) -> Unit {
+      let _ = rim.over(true, edges=(Some(disc_inset), Some(disc_inset), Some(disc_inset), Some(disc_inset)))
+      .points(false).radius(ST_DIAL_DISC / 2.0)
+      .edge(fn() { (1.0, if dark() { 0xFFFFFF38L } else { 0x00000028L }) })
     })
     let _ = v.box(fn(knob : view::View) -> Unit {
-      let _ = knob.over(true, edges=(Some(SP_0), Some(SP_0), None, None)).points(false).width(SP_8).height(SP_16).radius(SP_4)
-      .ground(fn() { if dark() { 0xE5E5EAFFL } else { 0xFFFFFFFFL } })
+      let _ = knob.over(true, edges=(Some(SP_0), Some(SP_0), None, None)).points(false)
+      .width(ST_KNOB_W).height(ST_KNOB_H).radius(ST_KNOB_W / 2.0)
+      .ground(fn() { if dark() { 0xF5F5F7FFL } else { 0xFFFFFFFFL } })
       .shadow(view::Live::Is((SP_2, 1.0, 0x00000040L))).shadow_outside(true)
       .offset(fn() {
         let a = angle_of(s.part())
-        (c + ST_DIAL_R * dmath::sin(a) - SP_4, c - ST_DIAL_R * dmath::cos(a) - SP_8)
+        (c + ST_DIAL_R * dmath::sin(a) - ST_KNOB_W / 2.0, c - ST_DIAL_R * dmath::cos(a) - ST_KNOB_H / 2.0)
       })
       .turn(fn() { angle_of(s.part()) })
     })
   }, value_text=st_pct, on_commit=commit, drag=fn(d : view::Drag) -> Unit {
     match d.kind {
-      Down | Moved => {
+      Down => {
         let dx = d.x - d.w / 2.0
         let dy = d.y - d.h / 2.0
         if dx * dx + dy * dy > 4.0 {
-          change(st_dial_value(dmath::atan2(dx, -dy), signals::untracked(value)))
+          let a = dmath::atan2(dx, -dy)
+          let v = st_dial_value(a, signals::untracked(value))
+          drag_last_a.v = Some(a)
+          drag_accum.v = v
+          change(v)
+        } else {
+          drag_last_a.v = None
         }
       }
-      // (let go: the slider keeps it once, on_commit)
-      _ => ()
+      Moved => {
+        let dx = d.x - d.w / 2.0
+        let dy = d.y - d.h / 2.0
+        if dx * dx + dy * dy > 4.0 {
+          let a = dmath::atan2(dx, -dy)
+          match drag_last_a.v {
+            Some(prev_a) => {
+              let delta = st_wrap_pi(a - prev_a)
+              drag_last_a.v = Some(a)
+              drag_accum.v = drag_accum.v + delta / ST_DIAL_SWEEP
+              change(st_clamp(drag_accum.v, 0.0, 1.0))
+            }
+            None => {
+              let v = st_dial_value(a, signals::untracked(value))
+              drag_last_a.v = Some(a)
+              drag_accum.v = v
+              change(v)
+            }
+          }
+        }
+      }
+      // (let go: clear drag angle tracking; the slider keeps the value once via on_commit)
+      _ => drag_last_a.v = None
     }
   })
 }
 
-///| The dial's value for a pointer at angle `a` (radians from 12 o'clock, clockwise): in the open foot it holds to the
-///| end nearer the value it had, so a drag through 6 o'clock never jumps from 100% to 0%.
+///| Shortest signed angle delta wrapped to [-pi, pi].
+fn st_wrap_pi(d : Double) -> Double {
+  let pi = 3.141592653589793
+  let mut x = d
+  while x > pi { x = x - ST_DIAL_TWO_PI }
+  while x < -pi { x = x + ST_DIAL_TWO_PI }
+  x
+}
+
+///| The dial's value for a pointer at angle `a` (radians from 12 o'clock, clockwise): 0% at 12 o'clock to 100% at
+///| 342 degrees; in the small 342..360 degree gap it holds to the end nearer the value it had, so dragging across
+///| 12 o'clock never jumps between 0% and 100%.
 fn st_dial_value(a : Double, was : Double) -> Double {
-  let f = (a + ST_DIAL_SWEEP / 2.0) / ST_DIAL_SWEEP
-  if f < 0.0 || f > 1.0 { if was >= 0.5 { 1.0 } else { 0.0 } } else { f }
+  let mut cw = a
+  while cw < 0.0 { cw = cw + ST_DIAL_TWO_PI }
+  while cw >= ST_DIAL_TWO_PI { cw = cw - ST_DIAL_TWO_PI }
+  if cw > ST_DIAL_SWEEP {
+    if was >= 0.5 { 1.0 } else { 0.0 }
+  } else {
+    cw / ST_DIAL_SWEEP
+  }
 }
 
 fn st_same_points(a : Array[proto::SpaceThemePoint], b : Array[proto::SpaceThemePoint]) -> Bool {
@@ -1212,14 +1380,14 @@ pub fn build_space_theme_editor(root : view::View, props : SpaceThemeEditorProps
         })
         st_icon_btn(row, "More Themes", ICON_FORWARD, dark, fn() { page.set(page.untracked() + 1) }, disabled=fn() { page.get() >= pages - 1 })
       })
-      // 3. Grain (the wave) and intensity (the dial).
+      // 3. Intensity (the wave) and grain (the dial).
       let _ = panel.box(fn(row : view::View) -> Unit {
         let _ = row.over(true, edges=(Some(18.0), Some(ST_INSET + ST_CANVAS + SP_8 + SP_48 + SP_16), Some(22.0), None)).height(ST_ROW_H)
         .row(true).lines_up(Some(view::Along::Middle)).lies_along(view::Lies::Between)
-        st_grain_slider(row, dark, fn() { cur().grain }, fn(v) { live(proto::space_theme_with_grain(cur_now(), v)) },
-          fn(v) { commit_moved(proto::space_theme_with_grain(cur_now(), v)) })
-        st_dial(row, dark, fn() { cur().intensity }, fn(v) { live(proto::space_theme_with_intensity(cur_now(), v)) },
+        st_intensity_slider(row, dark, fn() { cur().intensity }, fn(v) { live(proto::space_theme_with_intensity(cur_now(), v)) },
           fn(v) { commit_moved(proto::space_theme_with_intensity(cur_now(), v)) })
+        st_grain_dial(row, dark, fn() { cur().grain }, fn(v) { live(proto::space_theme_with_grain(cur_now(), v)) },
+          fn(v) { commit_moved(proto::space_theme_with_grain(cur_now(), v)) })
       })
     }, modal=true, close_on_escape=true, close_on_outside=true)
   })

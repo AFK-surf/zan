@@ -1,3 +1,4 @@
+import "dmath"
 import "lg"
 import "proto"
 import "signals"
@@ -74,8 +75,9 @@ test "Space theme editor: the theme panel in light and dark, every control named
       debug_assert(t.get(view::Role::Button, label="Previous Themes").disabled, "first page")
       let _ = t.get(view::Role::Button, label="Theme Paper")
       let _ = t.get(view::Role::Slider, label="Color 3")
-      let _ = t.get(view::Role::Slider, label="Grain")
-      let _ = t.get(view::Role::Slider, label="Intensity")
+      let intensity_s = t.get(view::Role::Slider, label="Intensity")
+      let grain_s = t.get(view::Role::Slider, label="Grain")
+      debug_assert(intensity_s.rect.0 < grain_s.rect.0, "Intensity wave slider sits left of Grain dial")
       ste_look(c, if dark { "space theme editor dark" } else { "space theme editor light" })
       t.dispose()
     }
@@ -224,13 +226,13 @@ test "Space theme editor: another window's editor never touches this one's previ
   })
 }
 
-test "Space theme editor: a Space forced dark or light sets the panel's own appearance" {
+test "Space theme editor: a Space forced dark or light sets the panel's own appearance and intensity" {
   test_state::isolated(fn() {
     for forced in [proto::SpaceThemeMode::Dark, proto::SpaceThemeMode::Light] {
       let dark = forced.same(proto::SpaceThemeMode::Dark)
       let theme = proto::SpaceTheme::{ ..ste_theme(1), mode: forced }
       let c = ste_case(theme, !dark)
-      let want = shell_theme_tint(theme.points[0].rgba, dark, 1.0)
+      let want = shell_theme_tint(theme.points[0].rgba, dark, theme.intensity)
       let mut found = false
       for d in c.t.drawn() {
         if d.w == 356.0 && d.h == 508.0 && d.ground == want { found = true }
@@ -238,31 +240,224 @@ test "Space theme editor: a Space forced dark or light sets the panel's own appe
       debug_assert(found, "panel ground in the forced appearance (dark=\{dark})")
       ste_look(c, "space theme editor forced " + forced.name())
       c.t.dispose()
+      // Panel background follows intensity (0.0 -> neutral paper/graphite, 0.8 -> distinct tinted stop).
+      let t_zero = proto::SpaceTheme::{ ..theme, intensity: 0.0 }
+      let t_high = proto::SpaceTheme::{ ..theme, intensity: 0.8 }
+      let s_zero = st_panel_stops(t_zero, dark)
+      let s_high = st_panel_stops(t_high, dark)
+      debug_assert(s_zero[0] == st_paper(dark), "intensity 0.0 panel stop is neutral paper (dark=\{dark})")
+      debug_assert(s_high[0] != s_zero[0], "intensity 0.8 panel stop differs from 0.0 (dark=\{dark})")
     }
   })
 }
 
-test "Space theme editor: the dial is kept once per drag, a press that moves nothing keeps nothing, the foot never jumps" {
+test "Space theme editor: left wave slider updates intensity only, right dial updates grain only, 12-o'clock gap holds" {
   test_state::isolated(fn() {
     let c = ste_case(ste_theme(2), false)
     let t = c.t
-    // The dial's middle: the panel at (302, 66), its row 18 / 22pt in and 420pt down, the 72pt dial at the right.
-    let (dx, dy) = (302.0 + 356.0 - 22.0 - 36.0, 66.0 + 420.0 + 32.0)
+    let int_r = t.get(view::Role::Slider, label="Intensity").rect
+    let grain_r = t.get(view::Role::Slider, label="Grain").rect
+    debug_assert(int_r.0 < grain_r.0, "Intensity slider is on the left, Grain dial on the right")
+    // Drag left wavy slider -> changes intensity only, grain stays at 0.6.
+    t.drag(int_r.0 + int_r.2 * 0.5, int_r.1 + int_r.3 / 2.0, int_r.0 + int_r.2 * 0.85, int_r.1 + int_r.3 / 2.0, steps=6)
+    t.frames(2, ms=16.0)
+    debug_assert(c.changes.length() == 1, "one change kept for intensity drag, got \{c.changes.length()}")
+    debug_assert(c.changes[0].1.intensity > 0.75, "intensity increased: \{c.changes[0].1.intensity}")
+    debug_assert((c.changes[0].1.grain - 0.6).abs() < 0.0005, "grain untouched by wave slider: \{c.changes[0].1.grain}")
+    c.kept.set(c.changes[0].1)
+    t.frames(2, ms=16.0)
+    // Drag right dial from 12 o'clock to 3 o'clock -> changes grain only (~26.3%), intensity untouched.
+    let kept_intensity = c.kept.get().intensity
+    let (dx, dy) = (grain_r.0 + grain_r.2 / 2.0, grain_r.1 + grain_r.3 / 2.0)
     t.drag(dx, dy - 31.0, dx + 31.0, dy, steps=6)
     t.frames(2, ms=16.0)
-    debug_assert(c.changes.length() == 1, "one change kept for the drag, got \{c.changes.length()}")
-    debug_assert((c.changes[0].1.intensity - 0.773).abs() < 0.01, "a quarter turn right of 50%: \{c.changes[0].1.intensity}")
-    c.kept.set(c.changes[0].1)
+    debug_assert(c.changes.length() == 2, "one change kept for grain dial drag, got \{c.changes.length()}")
+    debug_assert((c.changes[1].1.grain - 0.2632).abs() < 0.015, "3 o'clock is ~26.3% grain: \{c.changes[1].1.grain}")
+    debug_assert((c.changes[1].1.intensity - kept_intensity).abs() < 0.0005, "intensity untouched by grain dial")
+    c.kept.set(c.changes[1].1)
     t.frames(2, ms=16.0)
     t.tap(dx, dy)
     t.frames(2, ms=16.0)
-    debug_assert(c.changes.length() == 1, "a press in its middle keeps nothing")
+    debug_assert(c.changes.length() == 2, "a press in its middle keeps nothing")
     t.dispose()
   })
-  // In the open foot the dial holds to the end nearer the value it had.
-  debug_assert(st_dial_value(3.141592653589793, 0.95) == 1.0 && st_dial_value(-3.141592653589793, 0.05) == 0.0, "foot held")
-  debug_assert(st_dial_value(3.141592653589793, 0.2) == 0.0, "foot held to 0% from below")
-  debug_assert((st_dial_value(0.0, 0.0) - 0.5).abs() < 0.0001, "12 o'clock is 50%")
+  // 12 o'clock clockwise coordinate system (0% at 0 rad, 100% at 342 deg = 19/20 * 2pi).
+  let pi = 3.141592653589793
+  debug_assert(st_dial_value(0.0, 0.0) == 0.0, "12 o'clock is 0%")
+  debug_assert((st_dial_value(pi / 2.0, 0.0) - 0.26315789).abs() < 0.001, "3 o'clock is ~26.3%")
+  debug_assert((st_dial_value(pi, 0.0) - 0.52631579).abs() < 0.001, "6 o'clock is ~52.6%")
+  // In the 11:24..12:00 gap (-0.15 rad ~= 351.4 deg), hold to the endpoint nearer the prior value.
+  debug_assert(st_dial_value(-0.15, 0.95) == 1.0, "gap holds 100% from high")
+  debug_assert(st_dial_value(-0.15, 0.05) == 0.0, "gap holds 0% from low")
+}
+
+test "Space theme editor: continuous dial drag across 12 o'clock never wraps or jumps in either direction" {
+  let deg_to_rad = fn(deg : Double) -> Double { deg * 3.141592653589793 / 180.0 }
+  let pt_on = fn(cx : Double, cy : Double, deg : Double) -> (Double, Double) {
+    let a = deg_to_rad(deg)
+    (cx + 31.0 * dmath::sin(a), cy - 31.0 * dmath::cos(a))
+  }
+  test_state::isolated(fn() {
+    // 1. Clockwise past 12 o'clock from grain=0.95: 341 -> 355 -> 5 -> 15 deg stays clamped at 1.0 (never drops to 0%).
+    let c = ste_case(proto::SpaceTheme::{ ..ste_theme(1), grain: 0.95 }, true)
+    let dr = c.t.get(view::Role::Slider, label="Grain").rect
+    let (cx, cy) = (dr.0 + dr.2 / 2.0, dr.1 + dr.3 / 2.0)
+    let p0 = pt_on(cx, cy, 341.0)
+    c.t.press_at(p0.0, p0.1)
+    c.t.draw()
+    for deg in [355.0, 5.0, 15.0] {
+      let p = pt_on(cx, cy, deg)
+      c.t.hold_move(p.0, p.1)
+      c.t.draw()
+      guard space_theme_preview.get() is Some(pr) else { panic("preview expected at deg=\{deg}") }
+      debug_assert((pr.theme.grain - 1.0).abs() < 0.0005, "clockwise cross-12 must stay 1.0 at deg=\{deg}, got \{pr.theme.grain}")
+    }
+    let pe = pt_on(cx, cy, 15.0)
+    c.t.release(pe.0, pe.1)
+    c.t.frames(2, ms=16.0)
+    debug_assert(c.changes.length() == 1 && (c.changes[0].1.grain - 1.0).abs() < 0.0005, "clockwise release commits 1.0")
+    c.t.dispose()
+  })
+  test_state::isolated(fn() {
+    // 2. Counter-clockwise past 12 o'clock from grain=0.05: 10 -> 355 -> 340 -> 320 deg stays clamped at 0.0 (never jumps to 99.7%).
+    let c = ste_case(proto::SpaceTheme::{ ..ste_theme(1), grain: 0.05 }, true)
+    let dr = c.t.get(view::Role::Slider, label="Grain").rect
+    let (cx, cy) = (dr.0 + dr.2 / 2.0, dr.1 + dr.3 / 2.0)
+    let p0 = pt_on(cx, cy, 10.0)
+    c.t.press_at(p0.0, p0.1)
+    c.t.draw()
+    for deg in [355.0, 340.0, 320.0] {
+      let p = pt_on(cx, cy, deg)
+      c.t.hold_move(p.0, p.1)
+      c.t.draw()
+      guard space_theme_preview.get() is Some(pr) else { panic("preview expected at deg=\{deg}") }
+      debug_assert(pr.theme.grain.abs() < 0.0005, "counter-clockwise cross-12 must stay 0.0 at deg=\{deg}, got \{pr.theme.grain}")
+    }
+    let pe = pt_on(cx, cy, 320.0)
+    c.t.release(pe.0, pe.1)
+    c.t.frames(2, ms=16.0)
+    debug_assert(c.changes.length() == 1 && c.changes[0].1.grain.abs() < 0.0005, "counter-clockwise release commits 0.0")
+    c.t.dispose()
+  })
+}
+
+test "Space theme editor: grain dial preview disc, wave containment, and dark/light tint contrast over sidebar washes" {
+  // 1. Wave amplitude grows with intensity and all points stay inside the 20pt capsule track.
+  let track_top = (ST_ROW_H - ST_TRACK_H) / 2.0
+  let track_bot = track_top + ST_TRACK_H
+  let stroke_half = 1.5
+  let span_of = fn(v : Double) -> Double {
+    let pts = st_wave_points(ST_WAVE_W, ST_ROW_H, st_wave_amp(v), 6.5)
+    let mut lo = 1.0e9
+    let mut hi = -1.0e9
+    for p in pts {
+      if p.1 < lo { lo = p.1 }
+      if p.1 > hi { hi = p.1 }
+      debug_assert(p.1 - stroke_half >= track_top && p.1 + stroke_half <= track_bot, "wave point stays inside 20pt track at intensity=\{v}: y=\{p.1}")
+    }
+    hi - lo
+  }
+  debug_assert(span_of(1.0) > span_of(0.0) + 5.0, "wave amplitude grows visibly with intensity")
+
+  // 2. Dial center grain preview disc: absent at grain=0.0, present & non-transparent at grain=0.5 / 1.0.
+  let preview_png = st_dial_grain_preview_bytes()
+  debug_assert(preview_png.length() > 4000, "dial grain preview PNG has real high-entropy speckles (\{preview_png.length()} bytes)")
+  debug_assert(st_dial_grain_alpha(0.0) == 0.0 && st_dial_grain_alpha(0.5) > 0.5 && st_dial_grain_alpha(1.0) == 1.0, "dial grain preview alpha curve")
+  test_state::isolated(fn() {
+    for g in [0.0, 0.5, 1.0] {
+      let c = ste_case(proto::SpaceTheme::{ ..ste_theme(1), grain: g }, true)
+      let dr = c.t.get(view::Role::Slider, label="Grain").rect
+      let mut disc_imgs = 0
+      for img in c.t.drawn_images() {
+        if img[0] >= dr.0 && img[1] >= dr.1 && img[0] + img[2] <= dr.0 + dr.2 + 0.5 && img[1] + img[3] <= dr.1 + dr.3 + 0.5 &&
+           (img[2] - ST_DIAL_DISC).abs() < 1.0 && (img[3] - ST_DIAL_DISC).abs() < 1.0 {
+          disc_imgs += 1
+        }
+      }
+      if g == 0.0 {
+        debug_assert(disc_imgs == 0, "no grain preview image drawn at grain=0.0, got \{disc_imgs}")
+      } else {
+        debug_assert(disc_imgs == 1, "one 40x40 grain preview image drawn inside dial at grain=\{g}, got \{disc_imgs}")
+      }
+      ste_look(c, "space theme dial grain=\{g}")
+      c.t.dispose()
+    }
+  })
+
+  // 3. Independent contrast assertions (no self-reference to st_tint_readable):
+  //    verify real shell_frame.pion Search... placeholder (sidebar_dimmed_ink over sidebar_control_wash & hover)
+  //    and library_view.pion Space Name placeholder (shell_frame_ink_secondary over shell_wash_strong) stay >= 4.5:1.
+  let channel_delta = fn(a : Int64, b : Int64) -> Int64 {
+    let dr = (((a >> 24) & 0xFFL) - ((b >> 24) & 0xFFL)).abs()
+    let dg = (((a >> 16) & 0xFFL) - ((b >> 16) & 0xFFL)).abs()
+    let db = (((a >> 8) & 0xFFL) - ((b >> 8) & 0xFFL)).abs()
+    let m = if dr > dg { dr } else { dg }
+    if db > m { db } else { m }
+  }
+  let samples = [
+    ("blossom", proto::space_theme_color_at(0.93, 0.34)),
+    ("plum", proto::space_theme_color_at(0.83, 0.56)),
+    ("coral", proto::space_theme_color_at(0.99, 0.44)),
+    ("sky", proto::space_theme_color_at(0.55, 0.38)),
+    ("mint", proto::space_theme_color_at(0.42, 0.40)),
+    ("dusk", proto::space_theme_color_at(0.66, 0.72)),
+    ("amber", 0xE8A33DFFL),
+  ]
+  let chroma = fn(c : Int64) -> Int64 {
+    let r = (c >> 24) & 0xFFL
+    let g = (c >> 16) & 0xFFL
+    let b = (c >> 8) & 0xFFL
+    let hi = if r > g { if r > b { r } else { b } } else if g > b { g } else { b }
+    let lo = if r < g { if r < b { r } else { b } } else if g < b { g } else { b }
+    hi - lo
+  }
+  for s in samples {
+    let (name, rgba) = s
+    let c40 = shell_theme_tint(rgba, true, 0.4)
+    let c100 = shell_theme_tint(rgba, true, 1.0)
+    debug_assert(channel_delta(c40, st_paper(true)) >= 20L, "dark tint visible at intensity=0.4 for " + name)
+    debug_assert(channel_delta(c100, st_paper(true)) >= 22L && chroma(c100) >= 22L, "dark tint vivid at intensity=1.0 for " + name)
+    for dark in [false, true] {
+      for iv in [0.0, 0.2, 0.25, 0.4, 0.5, 0.85, 1.0] {
+        let c = shell_theme_tint(rgba, dark, iv)
+        debug_assert(ui::contrast_ratio(shell_frame_ink_secondary(dark), c) >= 4.5, "bare secondary contrast for " + name)
+        debug_assert(ui::contrast_ratio(st_frame_ink(dark), c) >= 4.5, "bare primary contrast for " + name)
+        // Address Bar Search... placeholder (shell_frame.pion:3336, 3425): rest & hover wash.
+        let addr_rest = lg::over(c, sidebar_control_wash(dark, false))
+        let addr_hov = lg::over(c, if dark { 0xFFFFFF1AL } else { 0x00000014L })
+        let dimmed = sidebar_dimmed_ink(dark, false)
+        debug_assert(ui::contrast_ratio(dimmed, addr_rest) >= 4.5, "Search... rest contrast < 4.5 for " + name + " dark=\{dark} iv=\{iv}")
+        debug_assert(ui::contrast_ratio(dimmed, addr_hov) >= 4.5, "Search... hover contrast < 4.5 for " + name + " dark=\{dark} iv=\{iv}")
+        // Library Space Name field placeholder & selected rail text (library_view.pion:351-354, 157): shell_wash_strong.
+        let strong_bg = lg::over(c, shell_wash_strong(dark))
+        let primary_on_strong = lg::over(strong_bg, shell_frame_ink(dark))
+        debug_assert(ui::contrast_ratio(primary_on_strong, strong_bg) >= 4.5, "primary on strong wash < 4.5 for " + name + " dark=\{dark} iv=\{iv}")
+        if dark {
+          debug_assert(ui::contrast_ratio(shell_frame_ink_secondary(true), strong_bg) >= 4.5, "Library placeholder on dark strong wash < 4.5 for " + name + " iv=\{iv}")
+          debug_assert(ui::contrast_ratio(sk_ink_soft(true), strong_bg) >= 4.5, "sk_ink_soft on dark strong wash < 4.5 for " + name + " iv=\{iv}")
+        } else {
+          // Focused Search Library field (library_view.pion:663 / settings_panel.pion:705,724): 0x0000001AL wash + sk_ink_soft(false).
+          let focus_bg = lg::over(c, 0x0000001AL)
+          debug_assert(ui::contrast_ratio(sk_ink_soft(false), focus_bg) >= 4.5, "sk_ink_soft on focused light wash < 4.5 for " + name + " iv=\{iv}")
+        }
+      }
+    }
+  }
+  test_state::isolated(fn() {
+    for dark in [false, true] {
+      for s in samples {
+        let t = proto::SpaceTheme::{
+          points: [proto::SpaceThemePoint::{ x: 0.5, y: 0.4, rgba: s.1 }],
+          mode: if dark { proto::SpaceThemeMode::Dark } else { proto::SpaceThemeMode::Light },
+          grain: 0.5,
+          intensity: 0.85,
+        }
+        let c = ste_case(t, dark)
+        ste_look(c, "tint sample " + s.0 + (if dark { " dark" } else { " light" }))
+        c.t.dispose()
+      }
+    }
+  })
 }
 
 test "Space theme editor: arrows move along the appearance radios; deleting the last color keeps the focus; empty preset slots are no controls" {
