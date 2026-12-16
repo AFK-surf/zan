@@ -782,44 +782,73 @@ void zan_bridge_set_drag_rect(int32_t surface_id,
                                             (w > 0.0 && h > 0.0) ? 1u : 0u);
 }
 
-// Publish disjoint strips in surface-local DIP. Invalid geometry clears
-// the previous regions so an interactive control never becomes a caption.
-void zan_bridge_set_drag_around_rect(int32_t surface_id,
-                                     double view_w, double view_h,
-                                     double x, double y, double w, double h) {
+// Clip each hole to each remaining strip. Only the middle band needs
+// left/right pieces, so the output stays disjoint (at most 4 * 4 strips).
+static void subtract_drag_hole(ZanInvarRect* rects, uint32_t* count,
+                               uint32_t cap, double x, double y,
+                               double w, double h) {
+  ZanInvarRect input[4];
+  if (!isfinite(x) || !isfinite(y) || !isfinite(w) || !isfinite(h) ||
+      !isfinite(x + w) || !isfinite(y + h) || *count > 4 || *count > cap / 4) {
+    *count = 0;
+    return;
+  }
+  const uint32_t n = *count;
+  memcpy(input, rects, n * sizeof(*rects));
+  *count = 0;
+  for (uint32_t i = 0; i < n; ++i) {
+    const ZanInvarRect r = input[i];
+    const double end_x = (double)r.x + r.w;
+    const double end_y = (double)r.y + r.h;
+    const double left = x < r.x ? r.x : x;
+    const double top = y < r.y ? r.y : y;
+    const double right = x + w > end_x ? end_x : x + w;
+    const double bottom = y + h > end_y ? end_y : y + h;
+    if (right <= left || bottom <= top) {
+      rects[(*count)++] = r;
+      continue;
+    }
+    if (top > r.y)
+      rects[(*count)++] = (ZanInvarRect){r.x, r.y, r.w, (float)(top - r.y)};
+    if (bottom < end_y)
+      rects[(*count)++] = (ZanInvarRect){r.x, (float)bottom, r.w,
+                                         (float)(end_y - bottom)};
+    if (left > r.x)
+      rects[(*count)++] = (ZanInvarRect){r.x, (float)top,
+                                         (float)(left - r.x), (float)(bottom - top)};
+    if (right < end_x)
+      rects[(*count)++] = (ZanInvarRect){(float)right, (float)top,
+                                         (float)(end_x - right), (float)(bottom - top)};
+  }
+}
+
+// Invalid geometry clears the previous regions so controls never become captions.
+void zan_bridge_set_drag_around_rects(int32_t surface_id,
+                                      double view_w, double view_h,
+                                      double x1, double y1, double w1, double h1,
+                                      double x2, double y2, double w2, double h2) {
   if (surface_id <= 0 || surface_id >= ZAN_MAX_SURFACES ||
       !g_hosts[surface_id].active ||
       !g_hosts[surface_id].vtable.set_drag_rects) {
     return;
   }
-  ZanInvarRect rects[4] = {0};
+  ZanInvarRect rects[16] = {0};
   uint32_t count = 0;
-  if (view_w > 0 && view_h > 0 && view_w <= INT32_MAX && view_h <= INT32_MAX &&
-      isfinite(x) && isfinite(y) && isfinite(w) && isfinite(h) &&
-      isfinite(x + w) && isfinite(y + h)) {
-    const double left = x < 0 ? 0 : x;
-    const double top = y < 0 ? 0 : y;
-    const double right = x + w > view_w ? view_w : x + w;
-    const double bottom = y + h > view_h ? view_h : y + h;
-    if (right <= left || bottom <= top) {
-      rects[count++] = (ZanInvarRect){0, 0, (float)view_w, (float)view_h};
-    } else {
-      if (top > 0)
-        rects[count++] = (ZanInvarRect){0, 0, (float)view_w, (float)top};
-      if (bottom < view_h)
-        rects[count++] = (ZanInvarRect){0, (float)bottom, (float)view_w,
-                                        (float)(view_h - bottom)};
-      if (left > 0)
-        rects[count++] = (ZanInvarRect){0, (float)top, (float)left,
-                                        (float)(bottom - top)};
-      if (right < view_w)
-        rects[count++] = (ZanInvarRect){(float)right, (float)top,
-                                        (float)(view_w - right),
-                                        (float)(bottom - top)};
-    }
+  if (isfinite(view_w) && isfinite(view_h) && view_w > 0 && view_h > 0 &&
+      view_w <= INT32_MAX && view_h <= INT32_MAX) {
+    rects[count++] = (ZanInvarRect){0, 0, (float)view_w, (float)view_h};
+    subtract_drag_hole(rects, &count, 16, x1, y1, w1, h1);
+    subtract_drag_hole(rects, &count, 16, x2, y2, w2, h2);
   }
   g_hosts[surface_id].vtable.set_drag_rects(g_hosts[surface_id].host_ctx,
                                              rects, count);
+}
+
+void zan_bridge_set_drag_around_rect(int32_t surface_id,
+                                     double view_w, double view_h,
+                                     double x, double y, double w, double h) {
+  zan_bridge_set_drag_around_rects(surface_id, view_w, view_h, x, y, w, h,
+                                   0, 0, 0, 0);
 }
 
 // Synchronously discards active OS IME marked/composition text on an embedded

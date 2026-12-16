@@ -35,7 +35,7 @@ extern "C" fn c_zan_bridge_set_drag_rect(
   h : Double,
 ) -> Unit = "zan_bridge_set_drag_rect"
 
-extern "C" fn c_zan_bridge_set_drag_around_rect(
+extern "C" fn c_zan_bridge_set_drag_around_rects(
   surface_id : Int,
   vw : Double,
   vh : Double,
@@ -43,7 +43,11 @@ extern "C" fn c_zan_bridge_set_drag_around_rect(
   y : Double,
   w : Double,
   h : Double,
-) -> Unit = "zan_bridge_set_drag_around_rect"
+  ix : Double,
+  iy : Double,
+  iw : Double,
+  ih : Double,
+) -> Unit = "zan_bridge_set_drag_around_rects"
 
 extern "C" fn c_zan_bridge_discard_ime(surface_id : Int) -> Unit = "zan_bridge_discard_ime"
 
@@ -328,8 +332,8 @@ fn resolve_surface_builder(wid : Int, kind : String) -> (view::View) -> Unit {
   } else if kind == "ntp" {
     fn(root : view::View) -> Unit {
       diagnostic_root(wid, root, kind)
-      build_ntp_view(root, store, on_drag_around=Some(fn(vw, vh, x, y, w, h) {
-        c_zan_bridge_set_drag_around_rect(wid, vw, vh, x, y, w, h)
+      build_ntp_view(root, store, on_drag_around=Some(fn(vw, vh, x, y, w, h, ix, iy, iw, ih) {
+        c_zan_bridge_set_drag_around_rects(wid, vw, vh, x, y, w, h, ix, iy, iw, ih)
       }))
     }
   } else {

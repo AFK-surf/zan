@@ -271,12 +271,30 @@ static int Refused(const char* kind, const ZanInvarHostVtable* vt, uintptr_t ctx
   return zan_invar_attach(kind, (uint32_t)strlen(kind), 1, vt, (void*)ctx) == -1 && g_pion_attaches == before;
 }
 
-static ZanInvarRect drag_rects[4];
+static ZanInvarRect drag_rects[16];
 static uint32_t drag_count;
 static void DragRects(void* ctx, const ZanInvarRect* rects, uint32_t count) {
-  Check(ctx == drag_rects && count <= 4, "drag callback context and bound");
+  Check(ctx == drag_rects && count <= 16, "drag callback context and bound");
   drag_count = count;
   memcpy(drag_rects, rects, count * sizeof(*rects));
+}
+
+static int ContainsPixel(ZanInvarRect r, int x, int y) {
+  return x >= r.x && x < r.x + r.w && y >= r.y && y < r.y + r.h;
+}
+
+static void CheckDragCoverage(int sid, ZanInvarRect bar, ZanInvarRect card) {
+  zan_bridge_set_drag_around_rects(sid, 100, 80, bar.x, bar.y, bar.w, bar.h,
+                                   card.x, card.y, card.w, card.h);
+  for (int y = 0; y < 80; ++y) {
+    for (int x = 0; x < 100; ++x) {
+      int hits = 0;
+      for (uint32_t i = 0; i < drag_count; ++i)
+        hits += ContainsPixel(drag_rects[i], x, y);
+      Check(hits == !(ContainsPixel(bar, x, y) || ContainsPixel(card, x, y)),
+            "each background pixel covered once, cards never covered");
+    }
+  }
 }
 
 static void TestDragRects(void) {
@@ -284,16 +302,16 @@ static void TestDragRects(void) {
   const int sid = zan_invar_attach("ntp", 3, 0, &vt, drag_rects);
   zan_bridge_set_drag_around_rect(sid, 100, 80, 10, 20, 70, 30);
   Check(drag_count == 4, "four drag strips");
-  for (int y = 0; y < 80; ++y) {
-    for (int x = 0; x < 100; ++x) {
-      int hits = 0;
-      for (uint32_t i = 0; i < drag_count; ++i) {
-        const ZanInvarRect r = drag_rects[i];
-        hits += x >= r.x && x < r.x + r.w && y >= r.y && y < r.y + r.h;
-      }
-      Check(hits == !(x >= 10 && x < 80 && y >= 20 && y < 50), "exact drag coverage");
-    }
-  }
+  const ZanInvarRect bar = {10, 20, 70, 30};
+  CheckDragCoverage(sid, bar, (ZanInvarRect){0});
+  Check(drag_count == 4, "empty second hole preserves four strips");
+  CheckDragCoverage(sid, bar, (ZanInvarRect){72, 54, 24, 22});
+  Check(drag_count > 4, "two cards need more than four strips");
+  CheckDragCoverage(sid, bar, (ZanInvarRect){60, 36, 30, 30});
+  CheckDragCoverage(sid, (ZanInvarRect){-10, -8, 50, 40},
+                    (ZanInvarRect){65, 40, 55, 50});
+  zan_bridge_set_drag_around_rects(sid, 100, 80, 10, 20, 70, 30, NAN, 1, 2, 3);
+  Check(drag_count == 0, "invalid second hole clears all strips");
   zan_bridge_set_drag_around_rect(sid, 100, 80, 0, 0, 0, 0);
   Check(drag_count == 1 && drag_rects[0].w == 100 && drag_rects[0].h == 80, "full drag");
   zan_bridge_set_drag_around_rect(sid, 100, 80, -20, -10, 40, 30);

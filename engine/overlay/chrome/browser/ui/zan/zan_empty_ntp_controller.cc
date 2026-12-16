@@ -20,6 +20,7 @@
 #include "base/compiler_specific.h"
 #include "base/containers/span.h"
 #include "base/functional/bind.h"
+#include "base/numerics/safe_conversions.h"
 #include "base/task/bind_post_task.h"
 #include "chrome/browser/ui/views/frame/browser_view.h"
 #include "chrome/browser/ui/zan/zan_inset_corner_masks.h"
@@ -177,16 +178,19 @@ bool ZanEmptyNtpController::AttachTexture() {
           return;
         }
         std::vector<FrameDragRect> regions;
-        if (rects && count <= 4) {
+        if (rects && count <= 16) {
           // SAFETY: The synchronous bridge supplies count valid rectangles
-          // for this callback. Round inward to protect the field at its edges.
+          // for this callback. Round inward to protect each card at its edges.
           const auto strips =
               UNSAFE_BUFFERS(base::span<const ZanInvarRect>(rects, count));
           for (const auto& r : strips) {
-            const int x = static_cast<int>(std::ceil(r.x));
-            const int y = static_cast<int>(std::ceil(r.y));
-            regions.push_back({x, y, static_cast<int>(r.x + r.w) - x,
-                               static_cast<int>(r.y + r.h) - y});
+            const int x = base::saturated_cast<int>(std::ceil(r.x));
+            const int y = base::saturated_cast<int>(std::ceil(r.y));
+            const int w = base::saturated_cast<int>(r.x + r.w) - x;
+            const int h = base::saturated_cast<int>(r.y + r.h) - y;
+            if (w > 0 && h > 0) {
+              regions.push_back({x, y, w, h});
+            }
           }
         }
         SetEmptyNtpDragRectsForView(self->multi_contents_view_, std::move(regions));
