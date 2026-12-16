@@ -129,14 +129,19 @@ test("Stage 3C-1 release packaging scripts and release.yml have zero shell/publi
     assert.ok(!src.includes("shell/public"), `${name} must not depend on shell/public`);
   }
 
-  assert.ok(pkgMac.includes("libzan_invar_shell.dylib"), "package-mac.mjs must embed libzan_invar_shell.dylib");
-  assert.ok(pkgMac.includes("codesignTarget(invarDylibOut"), "package-mac.mjs must codesign libzan_invar_shell.dylib inside-out");
+  assert.match(pkgMac, /legacyPin = !chromiumAppArg && manifest.artifacts/);
+  assert.ok(pkgMac.includes('assertNativeGpuHost(hostAppSrc, "darwin", "ZAN_MAC_REMOTE_ONLY_V1")'));
+  assert.ok(pkgMac.includes("Unexpected local Metal library"));
+  assert.ok(pkgMac.includes("codesignTarget(remoteOut"));
+  assert.ok(pkgMac.includes("codesignTarget(gpuDylibOut"));
+  assert.ok(!pkgMac.includes('--invar-lib"'));
   assert.ok(pkgMac.includes("assertNativeGpuHost"), "package-mac.mjs must validate Stage 3C native GPU host marker");
   assert.ok(pkgWin.includes("zan_invar_shell.dll"), "package-win.mjs must embed zan_invar_shell.dll");
   assert.ok(pkgWin.includes("assertNativeGpuHost"), "package-win.mjs must validate Stage 3C native GPU host marker");
   assert.ok(!pkgWin.includes("--zan-shell-dir"), "package-win.mjs must not emit legacy --zan-shell-dir");
   assert.ok(pkgWin.includes("package-win-sfx.mjs"), "package-win.mjs must support ZANSFX02 installer packaging");
-  assert.ok(releaseYml.includes("libzan_invar_shell.dylib"), "release.yml must package libzan_invar_shell.dylib");
+  assert.ok(!releaseYml.includes("libzan_invar_shell.dylib"));
+  assert.equal(releaseYml.split("--remote-lib ui/out/libzan_remote.dylib").length, 3);
   assert.ok(releaseYml.includes("zan_invar_shell.dll"), "release.yml must package zan_invar_shell.dll");
   assert.ok(!releaseYml.includes("zan-shell-public"), "release.yml must not upload/download legacy zan-shell-public");
   assert.ok(pubR2.includes("Native GPU release: omitting legacy Layer A shell archive"), "publish-r2-release.mjs must support shell-less native GPU releases");
@@ -179,11 +184,13 @@ test("zan_switches.cc marker survives real -O2 compilation (arm64/host) via exte
       const probeObj = path.join(tmp, "probe.o");
       fs.writeFileSync(
         probeCc,
+        `#define BUILDFLAG(flag) flag\n#define IS_MAC 1\n` +
         `namespace base::debug { void Alias(const void*); }\n` +
           `namespace zan {\nextern const char kZanDefaultNativeGpuMarker[];\nbool IsShellEnabled();\n` +
           `${markerLine}\n${fnMatch[0]}\n}\n`,
       );
       execFileSync("clang++", ["-std=c++20", "-O2", "-c", probeCc, "-o", probeObj], { stdio: "pipe" });
+      assert.ok(fileContainsMarker(probeObj, "ZAN_MAC_REMOTE_ONLY_V1"));
       assert.equal(
         fileContainsMarker(probeObj, NATIVE_GPU_HOST_MARKER),
         true,

@@ -331,12 +331,14 @@ class SuiteTest(unittest.TestCase):
 
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
-        exe = Path(tmp.name, "MacOS", "Zan")
-        lib = (Path(tmp.name, "Resources", "libzan_invar_shell.dylib") if sys.platform == "darwin"
+        exe = Path(tmp.name, "Zan.app", "Contents", "MacOS", "Zan")
+        lib = (exe.parents[1] / "Frameworks/libzan_remote.dylib" if sys.platform == "darwin"
                else exe.with_name("zan_invar_shell.dll"))
-        exe.parent.mkdir()
+        exe.parent.mkdir(parents=True)
         exe.touch()
         lib.parent.mkdir(exist_ok=True)
+        if sys.platform == "darwin":
+            lib.with_name("libzan_invar_gpu.dylib").touch()
         lib.write_bytes(b"ZAN_TEST_ACTION_TRACE_FILE" if marked else b"production")
         argv = ["profiles.py", "--exe", str(exe), "--manifest", str(ROOT / "engine-manifest.json"), *args]
         if not packaged:

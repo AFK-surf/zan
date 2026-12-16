@@ -298,7 +298,8 @@ def main():
     from layout import probe_url
     exe = mac_executable(args.exe) if args.exe.suffix == ".app" else args.exe
     lib = args.ui.resolve(strict=True) if args.ui else None
-    with scratch("zan-multiselect-") as profile:
+    import mac_candidate
+    with mac_candidate.candidate(exe.resolve(strict=True), lib) as (exe, lib), scratch("zan-multiselect-") as profile:
         with launch(exe.resolve(strict=True), profile, lib, title=TITLES[0]) as browser:
             driver = (Mac if sys.platform == "darwin" else Windows)(browser.desktop)
             check(browser, driver, until, probe_url)

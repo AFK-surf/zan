@@ -7,6 +7,7 @@ import subprocess
 import sys
 import tempfile
 
+import mac_candidate
 from runtime_inventory import TABLE, check_tree, table
 
 parser = argparse.ArgumentParser(description=__doc__)
@@ -39,18 +40,21 @@ with tempfile.TemporaryDirectory(prefix=".inventory-out-") as inv_dir:
     check_tree(inv_text.splitlines(), reviewed)
 # Keep relative manifest dependencies intact. The production package and output
 # library are never edited; only this disposable manifest enables the trace.
-out = root / "ui/out/trace" / ("zan_invar_shell.dll" if os.name == "nt" else "libzan_invar_shell.dylib")
+out = root / "ui/out/trace" / ("zan_invar_shell.dll" if os.name == "nt" else mac_candidate.libraries()[0])
 out.parent.mkdir(parents=True, exist_ok=True)
-with tempfile.TemporaryDirectory(prefix=".inventory-", dir=package.parent) as temporary:
-    test_package = Path(temporary)
-    shutil.copytree(package, test_package, dirs_exist_ok=True)
-    manifest = test_package / "pion.toml"
-    original = manifest.read_text(encoding="utf8")
-    if original.count("cc_flags = [") != 1:
-        raise ValueError("Expected one native compiler flags list")
-    manifest.write_text(original.replace("cc_flags = [", 'cc_flags = ["-DZAN_TEST_ACTION_TRACE", '),
-                        encoding="utf8")
-    subprocess.run([pion, "build", "--no-main", "--emit-cdylib", str(out), str(test_package)], check=True)
+if out.name == mac_candidate.REMOTE:
+    subprocess.run(["bash", "ui/scripts/build-mac-remote.sh", str(out), "--trace"], check=True)
+else:
+    with tempfile.TemporaryDirectory(prefix=".inventory-", dir=package.parent) as temporary:
+        test_package = Path(temporary)
+        shutil.copytree(package, test_package, dirs_exist_ok=True)
+        manifest = test_package / "pion.toml"
+        original = manifest.read_text(encoding="utf8")
+        if original.count("cc_flags = [") != 1:
+            raise ValueError("Expected one native compiler flags list")
+        manifest.write_text(original.replace("cc_flags = [", 'cc_flags = ["-DZAN_TEST_ACTION_TRACE", '),
+                            encoding="utf8")
+        subprocess.run([pion, "build", "--no-main", "--emit-cdylib", str(out), str(test_package)], check=True)
 marker = b"ZAN_TEST_ACTION_TRACE_FILE"
 if marker not in out.read_bytes() or marker in (out.parent.parent / out.name).read_bytes():
     raise RuntimeError("Unexpected trace capability in test or production UI library")

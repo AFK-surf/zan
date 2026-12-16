@@ -15,12 +15,13 @@
 #include "chrome/browser/ui/zan/zan_texture_embed_policy.h"
 #include "content/public/browser/gpu_data_manager.h"
 #include "gpu/config/gpu_info.h"
-#else
+#elif !BUILDFLAG(IS_MAC)
 #include <dlfcn.h>
 #endif
 
 namespace zan {
 
+#if !BUILDFLAG(IS_MAC)
 namespace {
 
 template <typename Fn>
@@ -49,6 +50,7 @@ bool ResolveSymbol(void* lib, const char* name, Fn* out) {
 }
 
 }  // namespace
+#endif
 
 ZanInvarLoader::ZanInvarLoader() = default;
 ZanInvarLoader::~ZanInvarLoader() = default;
@@ -60,6 +62,11 @@ ZanInvarLoader* ZanInvarLoader::Get() {
 }
 
 bool ZanInvarLoader::EnsureLoaded() {
+#if BUILDFLAG(IS_MAC)
+  // ForSurface initializes the remote API. Get() only owns diagnostics and
+  // must never attempt a local attachment, including for native page menus.
+  return loaded_;
+#else
   if (attempted_) {
     return loaded_;
   }
@@ -206,13 +213,13 @@ bool ZanInvarLoader::EnsureLoaded() {
   LOG(INFO) << "[zan-invar] loaded native GPU shell from "
             << lib_path.AsUTF8Unsafe();
   return true;
+#endif
 }
 
 void ZanInvarLoader::BindDiagnostics(const ZanDiagApi& api) {
   if (!api.setup || !api.event)
     return;
-  // Both libraries may show diagnostics in mixed mode. Configure each, but
-  // keep action marks and child events on the sink retained by the watchdog.
+  // Keep action marks and child events on the sink retained by the watchdog.
   const auto* command = base::CommandLine::ForCurrentProcess();
   const bool first = !diagnostic_event_;
   if (first) {

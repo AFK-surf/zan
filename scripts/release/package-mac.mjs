@@ -2,16 +2,15 @@
 /**
  * Package standalone double-clickable macOS arm64 Zan.app, drag-to-Applications .dmg, and .tar.gz.
  *
- * Uses the pinned prebuilt Chromium M159 host from engine-manifest.json (zero Chromium compilation),
- * embeds the Pion + Invar native GPU UI library (`libzan_invar_shell.dylib`) into
- * `Zan.app/Contents/Resources/libzan_invar_shell.dylib`, compiles a native arm64 Mach-O
+ * Embeds libzan_remote.dylib and libzan_invar_gpu.dylib in Contents/Frameworks,
+ * compiles a native arm64 Mach-O
  * ZanLauncher that injects `--user-data-dir` (dedicated Zan profile root),
  * signs inside-out with scoped entitlements (AFK Developer ID when configured, ad-hoc otherwise),
  * notarizes & staples the DMG when configured, and verifies TeamIdentifier when --require-signing is set.
  *
  * Usage:
  *   node scripts/release/package-mac.mjs [--version 0.3.3] [--out-dir dist/darwin-arm64]
- *     [--invar-lib ui/out/libzan_invar_shell.dylib] [--skip-build]
+ *     [--remote-lib path] [--invar-gpu-lib path] [--skip-build]
  *     [--require-signing] [--require-notarization]
  */
 import crypto from "node:crypto";
@@ -145,13 +144,15 @@ if (!SEMVER_RE.test(rawVersion)) {
 }
 const version = rawVersion;
 const outDir = path.resolve(rootDir, readFlag("--out-dir", "dist/darwin-arm64"));
-const invarLibPath = path.resolve(
-  rootDir,
-  readFlag("--invar-lib", process.env.ZAN_INVAR_LIB || "ui/out/libzan_invar_shell.dylib"),
-);
 const gpuLibPath = path.resolve(rootDir, readFlag("--invar-gpu-lib", "ui/out/libzan_invar_gpu.dylib"));
 const remoteLibPath = path.resolve(rootDir, readFlag("--remote-lib", "ui/out/libzan_remote.dylib"));
 const chromiumAppArg = readFlag("--chromium-app", process.env.ZAN_CHROMIUM_APP || "");
+// Only the verified, synced 0.5.3 pin predates the remote ABI. An explicit
+// Chromium app must always advertise remote support, even on that manifest.
+const legacyPin = !chromiumAppArg && manifest.artifacts["darwin-arm64"].sha256 ===
+  "a8ba3cba20c5ccdc6aa45d55867239086ca11ee8d05ae574da564d4937c9ce6d";
+const legacyName = "libzan_invar_shell.dylib";
+const legacyPath = path.join(rootDir, "ui/out", legacyName);
 const engineVersionOverride = readFlag("--engine-version", process.env.ZAN_ENGINE_VERSION || "");
 const skipBuild = args.includes("--skip-build");
 const skipDmg = args.includes("--skip-dmg");
@@ -306,11 +307,10 @@ function sleepSync(seconds) {
 if (!skipBuild) {
   if (process.platform !== "darwin") {
     throw new Error(
-      `Cannot build macOS libzan_invar_shell.dylib on ${process.platform}; pass --skip-build --invar-lib <path/to/libzan_invar_shell.dylib>.`,
+      `Cannot build macOS UI libraries on ${process.platform}.`,
     );
   }
-  console.log(`Building native GPU UI library (${invarLibPath}) ...`);
-  fs.mkdirSync(path.dirname(invarLibPath), { recursive: true });
+  fs.mkdirSync(path.join(rootDir, "ui/out"), { recursive: true });
   const pionc = process.env.PIONC || "pionc";
   // `{ std = true }` dependencies resolve in `$PION_SRC/std`: the std/ fetch-deps.sh pins in ui/deps/pion unless set
   // (as verify-native-ui.sh does).
@@ -318,17 +318,27 @@ if (!skipBuild) {
   if (!env.PION_SRC && fs.existsSync(path.join(rootDir, "ui/deps/pion/std/os/pion.toml"))) {
     env.PION_SRC = path.join(rootDir, "ui/deps/pion");
   }
-  run(pionc, ["build", "--no-main", "--emit-cdylib", invarLibPath, "ui/packages/zan_shell"], { cwd: rootDir, env });
-  run("bash", ["ui/scripts/build-mac-gpu.sh", gpuLibPath], { cwd: rootDir });
-  run("bash", ["ui/scripts/build-mac-remote.sh", remoteLibPath], { cwd: rootDir, env: { ...env, PIONC: pionc } });
+  if (legacyPin) {
+    run(pionc, ["build", "--no-main", "--emit-cdylib", legacyPath, "ui/packages/zan_shell"], { cwd: rootDir, env });
+  } else {
+    run("bash", ["ui/scripts/build-mac-gpu.sh", gpuLibPath], { cwd: rootDir });
+    run("bash", ["ui/scripts/build-mac-remote.sh", remoteLibPath], { cwd: rootDir, env: { ...env, PIONC: pionc } });
+  }
 }
-assertNativeInvarLib(invarLibPath, "darwin");
-assertNativeInvarLib(gpuLibPath, "darwin");
-assertNativeInvarLib(remoteLibPath, "darwin");
-const remoteExports = execFileSync("nm", ["-gjU", remoteLibPath], { encoding: "utf8" }).trim();
-if (remoteExports !== "_zan_remote_v1") throw new Error(`Invalid remote library at ${remoteLibPath}`);
-const gpuExports = execFileSync("nm", ["-gjU", gpuLibPath], { encoding: "utf8" }).trim();
-if (gpuExports !== "_zan_gpu_v1") throw new Error(`Invalid GPU library at ${gpuLibPath}`);
+if (legacyPin) {
+  console.log("Packaging the 0.5.3 pinned engine with its matching UI ABI.");
+  assertNativeInvarLib(legacyPath, "darwin");
+} else {
+  assertNativeInvarLib(gpuLibPath, "darwin");
+  assertNativeInvarLib(remoteLibPath, "darwin");
+  const remoteExports = execFileSync("nm", ["-gjU", remoteLibPath], { encoding: "utf8" }).trim();
+  if (remoteExports !== "_zan_remote_v1") throw new Error(`Invalid remote library at ${remoteLibPath}`);
+  const gpuExports = execFileSync("nm", ["-gjU", gpuLibPath], { encoding: "utf8" }).trim();
+  if (gpuExports !== "_zan_gpu_v1") throw new Error(`Invalid GPU library at ${gpuLibPath}`);
+  if (fs.readFileSync(remoteLibPath).includes("ZAN_TEST_ACTION_TRACE_FILE")) {
+    throw new Error("Refusing to package a trace library");
+  }
+}
 
 // 2. Locate Chromium host (.app via explicit --chromium-app or synced engine-manifest.json)
 let hostAppSrc = "";
@@ -352,6 +362,7 @@ if (chromiumAppArg) {
 }
 // Refuse to package a native GPU bundle on top of a pre-3C or plain Chromium host.
 assertNativeGpuHost(hostAppSrc, "darwin");
+if (!legacyPin) assertNativeGpuHost(hostAppSrc, "darwin", "ZAN_MAC_REMOTE_ONLY_V1");
 const resolvedEngineVersion = resolveHostEngineVersion(hostAppSrc, "darwin", {
   explicitVersion: engineVersionOverride,
   isOverride: Boolean(chromiumAppArg),
@@ -364,19 +375,19 @@ try {
   console.log(`Cloning ${path.basename(hostAppSrc)} -> Zan.app ...`);
   run("ditto", [hostAppSrc, appPath]);
 
-  // 3. Embed native GPU UI library into Zan.app/Contents/Resources/libzan_invar_shell.dylib + zan-version.json
-  const bundledShellDir = path.join(appPath, "Contents", "Resources", "zan-shell");
-  fs.rmSync(bundledShellDir, { recursive: true, force: true });
-  const invarDylibOut = path.join(appPath, "Contents", "Resources", "libzan_invar_shell.dylib");
-  fs.mkdirSync(path.dirname(invarDylibOut), { recursive: true });
-  fs.copyFileSync(invarLibPath, invarDylibOut);
-  fs.chmodSync(invarDylibOut, 0o755);
+  const resources = path.join(appPath, "Contents", "Resources");
+  fs.rmSync(path.join(resources, "zan-shell"), { recursive: true, force: true });
+  const localOut = path.join(resources, legacyName);
   const gpuDylibOut = path.join(appPath, "Contents", "Frameworks", "libzan_invar_gpu.dylib");
-  fs.copyFileSync(gpuLibPath, gpuDylibOut);
-  fs.chmodSync(gpuDylibOut, 0o755);
   const remoteOut = path.join(appPath, "Contents", "Frameworks", "libzan_remote.dylib");
-  fs.copyFileSync(remoteLibPath, remoteOut);
-  fs.chmodSync(remoteOut, 0o755);
+  const libraries = legacyPin ? [[legacyPath, localOut]] : [[gpuLibPath, gpuDylibOut], [remoteLibPath, remoteOut]];
+  for (const [src, dest] of libraries) {
+    fs.copyFileSync(src, dest);
+    fs.chmodSync(dest, 0o755);
+  }
+  if (!legacyPin && fs.readdirSync(appPath, { recursive: true }).some(file => path.basename(file) === legacyName)) {
+    throw new Error("Unexpected local Metal library in remote macOS bundle");
+  }
   fs.writeFileSync(
     path.join(appPath, "Contents", "Resources", "zan-version.json"),
     `${JSON.stringify({ version, engineVersion: resolvedEngineVersion, hostSource: chromiumAppArg ? "override" : "manifest", platform: "darwin-arm64", engineBuild: chromiumAppArg ? null : (manifest.artifacts?.["darwin-arm64"]?.build ?? null) }, null, 2)}\n`,
@@ -542,11 +553,12 @@ try {
     codesignTarget(fwBundle, { withJitEntitlements: false });
   }
 
-  // Sign the embedded Pion + Invar native GPU UI dylib inside-out before sealing Zan.app
-  // so macOS Hardened Runtime + Apple Notarization accept the Mach-O library in Contents/Resources.
-  codesignTarget(remoteOut, { withJitEntitlements: false, hardenedRuntime: true });
-  codesignTarget(gpuDylibOut, { withJitEntitlements: false, hardenedRuntime: true });
-  codesignTarget(invarDylibOut, { withJitEntitlements: false, hardenedRuntime: true });
+  if (legacyPin) {
+    codesignTarget(localOut, { withJitEntitlements: false, hardenedRuntime: true });
+  } else {
+    codesignTarget(remoteOut, { withJitEntitlements: false, hardenedRuntime: true });
+    codesignTarget(gpuDylibOut, { withJitEntitlements: false, hardenedRuntime: true });
+  }
 
   // P1-11: Sign zan-updater with the same AFK TeamID + Hardened Runtime (no JIT entitlements)
   // so macOS App Management permits atomic swap of /Applications/Zan.app.
@@ -616,14 +628,11 @@ try {
     const team = (file) => execFileSync("sh", ["-c", 'codesign -dvv "$1" 2>&1', "--", file],
       { encoding: "utf8" }).match(/^TeamIdentifier=([A-Z0-9]{10})$/m)?.[1];
     const appTeam = team(appPath);
-    if (team(remoteOut) !== appTeam) throw new Error("Remote signing team mismatch");
-    const remoteEnt = execFileSync("codesign", ["-d", "--entitlements", "-", "--xml", remoteOut],
-      { encoding: "utf8" });
-    if (remoteEnt.trim()) throw new Error("Unexpected entitlements on remote library");
-    if (!appTeam || team(gpuDylibOut) !== appTeam) throw new Error("GPU signing team mismatch");
-    const ent = execFileSync("codesign", ["-d", "--entitlements", "-", "--xml", gpuDylibOut],
-      { encoding: "utf8" });
-    if (ent.trim()) throw new Error("Unexpected entitlements on GPU library");
+    for (const [, file] of libraries) {
+      if (!appTeam || team(file) !== appTeam) throw new Error(`Signing team mismatch: ${file}`);
+      const ent = execFileSync("codesign", ["-d", "--entitlements", "-", "--xml", file], { encoding: "utf8" });
+      if (ent.trim()) throw new Error(`Unexpected entitlements: ${file}`);
+    }
   }
   console.log("Verified Zan.app signature (--deep --strict).");
 

@@ -553,7 +553,7 @@ if not m_upd_win or "    if: needs.changes.outputs.updater_win == 'true' && gith
 m_upd_win_sfx = re.search(r"(?m)^  updater-win-sfx:\n(?P<body>(?:(?:    .*|)\n)+?)(?=^  [a-zA-Z0-9_-]+:|\Z)", text)
 if not m_upd_win_sfx or "    if: needs.changes.outputs.updater_win == 'true' && github.event_name != 'pull_request' && github.event_name != 'schedule'\n" not in m_upd_win_sfx.group("body"):
     sys.exit("ci.yml updater-win-sfx must require updater_win and exclude pull requests and schedules")
-for job, m_job, platform, lib in (("native-ui", m_mac, "darwin-arm64", "libzan_invar_shell.dylib"),
+for job, m_job, platform, lib in (("native-ui", m_mac, "darwin-arm64", "browser-mac/"),
                                   ("native-ui-win", m_win, "win32-x64", "zan_invar_shell.dll")):
     body = m_job.group("body")
     upload = ("      - name: Upload browser candidate\n        id: candidate\n"
@@ -561,7 +561,10 @@ for job, m_job, platform, lib in (("native-ui", m_mac, "darwin-arm64", "libzan_i
               "        with:\n          name: zan-browser-" + platform + "-attempt-${{ github.run_attempt }}\n"
               f"          path: ui/out/{lib}\n          if-no-files-found: error\n")
     if body.count(upload) != 1 or "./.github/actions/real-browser" in body:
-        sys.exit(f"ci.yml {job} must upload one tested library for its two desktops")
+        sys.exit(f"ci.yml {job} must upload the tested candidate for both desktops")
+
+if "python3 ui/scripts/real_browser/mac_candidate.py --stage" not in m_mac.group("body") or "path: ui/out/trace-mac/" not in m_mac.group("body"):
+    sys.exit("macOS candidates must pair each UI library with the pinned GPU ABI")
 
 # native-ui-win builds the updater in its offline tests from the Go build cache the updater jobs save: the same
 # composite action (same key and updater/go.mod), and no save of its own
@@ -673,6 +676,10 @@ def modules(path, body):
 def named(path):
     """Every repository file and directory that a file names: spelled out, joined from pieces, or imported."""
     body = text(path)
+    # Compiler search paths do not read whole trees. Follow the native
+    # includes below, including the remote entry point and the GPU shim.
+    if path in ("ui/scripts/build-mac-remote.sh", "ui/packages/zan_shell/pion.toml"):
+        body = re.sub(r'"-I\.\./\.\./\.\./engine/overlay(?:/chrome/browser/ui/zan)?"', '""', body)
     found = spelled(body)
     literals = lambda s: [m[1:-1] for m in re.findall(LITERAL, s)]
     for run in JOINED.finditer(body):  # "..", "engine", "VERSION" and Path("engine") / "VERSION" alike
@@ -721,7 +728,7 @@ c_family = (".c", ".h", ".m", ".mm", ".cc", ".cpp", ".hpp")
 native = [
     p for p in tracked
     if p.endswith(c_family)
-    and (p.startswith("ui/packages/") or (posixpath.dirname(p) == "ui/scripts" and "_test." not in p))
+    and (p.startswith(("ui/packages/", "ui/native/")) or (posixpath.dirname(p) == "ui/scripts" and "_test." not in p))
 ]
 included, todo = set(), set().union(*map(engine_includes, native))
 while todo:
@@ -769,6 +776,7 @@ held = {("browser", p) for p in included | reach(browser_roots, no_delta)}
 held |= {("updater_win", p) for p in reach(updater_win_roots) if not p.startswith(own)}
 if "--repository" in sys.argv[2:]:  # the scan itself, held to what is known to be read today
     for must in (
+        "engine/overlay/chrome/browser/ui/zan/zan_remote_api.h", "engine/overlay/gpu/ipc/service/zan/zan_gpu_api.h",
         "engine/overlay/chrome/browser/ui/zan/zan_invar_abi.h", "engine/VERSION", "engine-manifest.json",
         "engine/scripts/sync-engine.mjs", "engine/scripts/e2e-real-engine.mjs", "scripts/release/native-host-check.mjs",
     ):

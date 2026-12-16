@@ -17,9 +17,8 @@ int main() {
   Client clients[] = {Client::kBrowser, Client::kRenderer, Client::kOOPVD,
                       Client::kVideoCapture, Client::kXR, Client::kCastMirroring};
   for (auto client : clients) {
-    if (ZanAllowed(client, false) ||
-        ZanAllowed(client, true) != (client == Client::kBrowser))
+    if (ZanAllowed(client) != (client == Client::kBrowser))
       return 1;
   }
-  puts("GPU submission gate: disabled 0/6, enabled browser only 1/6");
+  puts("GPU submission gate: browser only 1/6");
 }

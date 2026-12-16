@@ -21,6 +21,10 @@ bool IsShellEnabled() {
 
 bool IsInvarUiEnabled() {
   base::debug::Alias(kZanDefaultNativeGpuMarker);
+#if BUILDFLAG(IS_MAC)
+  static constexpr char kRemoteHost[] = "ZAN_MAC_REMOTE_ONLY_V1";
+  base::debug::Alias(kRemoteHost);
+#endif
   return IsShellEnabled();
 }
 
@@ -50,6 +54,7 @@ std::string GetWinTextureProbeMode() {
   return mode.empty() ? "cycle" : mode;
 }
 
+#if !BUILDFLAG(IS_MAC)
 base::FilePath GetInvarLibraryPath() {
   const auto* cmd = base::CommandLine::ForCurrentProcess();
   if (cmd->HasSwitch(kZanInvarLibSwitch)) {
@@ -60,15 +65,12 @@ base::FilePath GetInvarLibraryPath() {
   if (!base::PathService::Get(base::DIR_EXE, &exe_dir)) {
     return base::FilePath();
   }
-#if BUILDFLAG(IS_MAC)
-  return exe_dir.DirName()
-      .AppendASCII("Resources")
-      .AppendASCII("libzan_invar_shell.dylib");
-#elif BUILDFLAG(IS_WIN)
+#if BUILDFLAG(IS_WIN)
   return exe_dir.AppendASCII("zan_invar_shell.dll");
 #else
   return exe_dir.AppendASCII("libzan_invar_shell.so");
 #endif
 }
+#endif
 
 }  // namespace zan

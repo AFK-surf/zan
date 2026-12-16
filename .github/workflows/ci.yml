@@ -1105,6 +1105,9 @@ jobs:
         run: |
           chmod +x "$PIONC" "$PION_QBE"
           bash ui/scripts/verify-native-ui.sh --macos-only
+          if [[ "$ZAN_BUILD_TRACE" == 1 ]]; then
+            python3 ui/scripts/real_browser/mac_candidate.py --stage
+          fi
 
       - name: Upload browser candidate
         id: candidate
@@ -1112,7 +1115,7 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: zan-browser-darwin-arm64-attempt-${{ github.run_attempt }}
-          path: ui/out/libzan_invar_shell.dylib
+          path: ui/out/browser-mac/
           if-no-files-found: error
           retention-days: 1
 
@@ -1122,7 +1125,7 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: zan-trace-darwin-arm64-attempt-${{ github.run_attempt }}
-          path: ui/out/trace/libzan_invar_shell.dylib
+          path: ui/out/trace-mac/
           if-no-files-found: error
           retention-days: 1
 

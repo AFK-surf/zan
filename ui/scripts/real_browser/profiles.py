@@ -16,6 +16,7 @@ import app_menu
 import extensions
 import favorites
 import layout
+import mac_candidate
 from address_search import check_search, search_provider
 from crashpad import WIND_DOWN, environment, no_dumps, verify_handler
 from session_recovery import verify_recovery
@@ -725,9 +726,6 @@ def check_profiles(exe, lib):
     subprocess.run(["node", "engine/scripts/e2e-real-engine.mjs", "--chromium-bin", str(exe),
                     "--address-panel", "--input-python", sys.executable,
                     *(["--invar-lib", str(lib)] if lib else [])], check=True)
-    if lib and (output := os.getenv("GITHUB_OUTPUT")):
-        with open(output, "a", encoding="utf-8") as stream:
-            print(f"engine_exe={exe.as_posix()}", file=stream)
     print(f"Real profile gate passed in {time.monotonic() - start:.1f}s")
 
 
@@ -754,7 +752,7 @@ def main():
         exe = mac_executable(exe)
     exe = exe.resolve(strict=True)
     lib = args.ui.resolve(strict=True) if args.ui else None
-    packaged_lib = (exe.parents[1] / "Resources/libzan_invar_shell.dylib" if sys.platform == "darwin"
+    packaged_lib = (mac_candidate.packaged(exe) if sys.platform == "darwin" and not lib
                     else exe.with_name("zan_invar_shell.dll"))
     binary = (lib or packaged_lib).read_bytes()
     if (b"ZAN_TEST_ACTION_TRACE_FILE" in binary) != TRACE.enabled or (TRACE.enabled and not lib):
@@ -764,15 +762,19 @@ def main():
     print("Real Chromium", manifest["chromiumVersion"], version, exe,
           "UI SHA256", hashlib.sha256(binary).hexdigest(),
           flush=True)
-    if args.suite == "layout":
-        start = time.monotonic()
-        layout_cases(exe, lib)
-        print(f"Real layout gate passed in {time.monotonic() - start:.1f}s")
-        return
-    if args.suite in (None, "profiles"):
-        check_profiles(exe, lib)
-    if args.suite in (None, "sidebar"):
-        check_sidebar_actions(exe, lib)
+    with mac_candidate.candidate(exe, lib) as (browser, override):
+        if args.suite == "layout":
+            start = time.monotonic()
+            layout_cases(browser, override)
+            print(f"Real layout gate passed in {time.monotonic() - start:.1f}s")
+            return
+        if args.suite in (None, "profiles"):
+            check_profiles(browser, override)
+        if args.suite in (None, "sidebar"):
+            check_sidebar_actions(browser, override)
+    if lib and (output := os.getenv("GITHUB_OUTPUT")):
+        with open(output, "a", encoding="utf-8") as stream:
+            print(f"engine_exe={exe.as_posix()}", file=stream)
 
 
 if __name__ == "__main__":

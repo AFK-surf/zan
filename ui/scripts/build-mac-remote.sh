@@ -29,6 +29,9 @@ cat >"$pkg/remote-cc" <<'CC'
 exec clang -DMBAhead=ZanRemoteAhead -DMBDrawn=ZanRemoteDrawn "$@"
 CC
 chmod +x "$pkg/remote-cc"
+if [[ ${2:-} == --trace ]]; then
+  sed -i '' 's/^cc_flags = \[/cc_flags = ["-DZAN_TEST_ACTION_TRACE", /' "$pkg/pion.toml"
+fi
 CC="$PWD/$pkg/remote-cc" "${PIONC:-pionc}" build --jobs 2 --no-main --emit-cdylib "$out" "$pkg"
 symbols=$(nm -gjU "$out")
 [[ $symbols == _zan_remote_v1 ]] || { echo "unexpected remote exports" >&2; exit 1; }

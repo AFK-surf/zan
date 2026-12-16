@@ -20,7 +20,7 @@ Zan decouples the **prebuilt Chromium (`//chrome`) host** from the **native GPU 
 ```mermaid
 flowchart LR
   Host["Chromium Host (engine/ -> .engine/)"]
-  UI["Native GPU UI Shell (ui/ -> libzan_invar_shell)"]
+  UI["Native GPU UI Shell (ui/ -> native host libraries)"]
   Upd["Go Updater & Launcher (updater/ + installer/)"]
   Pack["Release Packagers (package-mac.mjs / package-win.mjs)"]
   App["Signed Zan App + Ed25519 .zdelta Updates"]
@@ -36,7 +36,7 @@ See **[Architecture & Chromium Host Integration](docs/architecture.md)** for ful
 ## Project Structure
 
 - `docs/` — [Architecture & Chromium host build/integration guide](docs/architecture.md).
-- `ui/` — Native GPU browser UI (`zan_shell`, `shell_ui`, `proto`) built with Pion + Invar (`libzan_invar_shell.dylib` / `zan_invar_shell.dll`).
+- `ui/` — Native GPU browser UI (`zan_shell`, `shell_ui`, `proto`) built with Pion + Invar (`libzan_remote.dylib` + `libzan_invar_gpu.dylib` on macOS, `zan_invar_shell.dll` on Windows).
 - `engine/` — Chromium version pin (`engine/VERSION`), minimal C++ host overlay (`engine/overlay/chrome/browser/ui/zan/`), and standard patches (`engine/patches/*.patch`, applied with `node engine/scripts/patch-manifest.mjs apply --src <chromium/src>`). Chromium source is never committed to Git.
 - `updater/` — Cross-platform Go auto-updater (`zan-updater`), native launchers, and Windows single-file installer (`zan-setup`).
 - `installer/` — Native GPU Windows installer UI.

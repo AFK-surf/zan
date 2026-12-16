@@ -30,7 +30,7 @@
 #include "gpu/command_buffer/client/shared_image_interface.h"
 #include "gpu/ipc/client/gpu_channel_host.h"
 #include "gpu/ipc/common/gpu_channel.mojom.h"
-#include "gpu/ipc/common/zan/zan_ui_features.h"
+#include "gpu/ipc/common/zan/zan_shared_image.h"
 #include "mojo/public/cpp/bindings/receiver_set.h"
 #include "ui/compositor/compositor.h"
 #include "ui/compositor/compositor_observer.h"
@@ -43,16 +43,10 @@
 namespace zan {
 namespace {
 
-uint32_t EnabledKinds() {
-  if (!gpu::ZanUIEnabled())
-    return 0;
-  // Add a kind here only when its Views host has migrated.
-  constexpr uint32_t kMigrated =
-      ZAN_REMOTE_SIDEBAR | ZAN_REMOTE_OVERLAY | ZAN_REMOTE_LITTLE_ZAN |
-      ZAN_REMOTE_NTP | ZAN_REMOTE_PEEK_RAIL | ZAN_REMOTE_TOAST |
-      ZAN_REMOTE_DRAG_CARD | ZAN_REMOTE_TOP_TOOLBAR;
-  return gpu::ZanAllSurfacesEnabled() ? kMigrated : ZAN_REMOTE_SIDEBAR;
-}
+constexpr uint32_t kRemoteSurfaces =
+    ZAN_REMOTE_SIDEBAR | ZAN_REMOTE_OVERLAY | ZAN_REMOTE_LITTLE_ZAN |
+    ZAN_REMOTE_NTP | ZAN_REMOTE_PEEK_RAIL | ZAN_REMOTE_TOAST |
+    ZAN_REMOTE_DRAG_CARD | ZAN_REMOTE_TOP_TOOLBAR;
 
 using Action = gpu::mojom::ZanFrameAction;
 using Lease = ZanRemoteLease;
@@ -324,7 +318,7 @@ class RemoteHost final : public gpu::mojom::ZanFrameClient,
     return *instance;
   }
 
-  const ZanRemoteApi* Start(uint32_t kinds) {
+  const ZanRemoteApi* Start() {
     auto path = base::apple::OuterBundlePath().AppendASCII(
         "Contents/Frameworks/libzan_remote.dylib");
     void* library = dlopen(path.value().c_str(), RTLD_NOW | RTLD_LOCAL);
@@ -337,13 +331,12 @@ class RemoteHost final : public gpu::mojom::ZanFrameClient,
     auto* api = get ? get() : nullptr;
     if (!api || !api->start)
       return nullptr;
-    const int level = api->start(this, Wake, Packet, epoch_, kinds);
+    const int level = api->start(this, Wake, Packet, epoch_, kRemoteSurfaces);
     if (level <= 0)
       return nullptr;
     if (level >= ZAN_REMOTE_WITH_DIAGNOSTICS)
       ZanInvarLoader::Get()->BindDiagnostics(api->diagnostics);
-    receipts_ =
-        (kinds & ZAN_REMOTE_PEEK_RAIL) && level >= ZAN_REMOTE_WITH_RECEIPTS;
+    receipts_ = level >= ZAN_REMOTE_WITH_RECEIPTS;
     if (receipts_)
       cc::SetZanFrameObserver(&RemoteHost::Submitted);
     api_ = api;
@@ -799,16 +792,17 @@ ZanInvarLoader* ZanInvarLoader::RemoteIfLoaded() {
 }
 
 ZanInvarLoader* ZanInvarLoader::ForSurface(std::string_view kind) {
-  const uint32_t mask = EnabledKinds();
-  if (!std::ranges::any_of(kZanRemoteKinds, [kind, mask](const auto& entry) {
-        return (mask & entry.bit) && kind == entry.name;
+  if (!std::ranges::any_of(kZanRemoteKinds, [kind](const auto& entry) {
+        return (kRemoteSurfaces & entry.bit) && kind == entry.name;
       }))
-    return Get();
+    return Get();  // Unsupported surfaces have no loader on macOS.
   auto* loader = Remote();
   if (!loader->attempted_) {
     loader->attempted_ = true;
-    if (auto* api = RemoteHost::Get().Start(mask)) {
-      loader->capabilities_ = ZAN_INVAR_CAP_OVERLAY_DELTA;
+    if (auto* api = RemoteHost::Get().Start()) {
+      loader->capabilities_ = ZAN_INVAR_CAP_OVERLAY_DELTA |
+                              ZAN_INVAR_CAP_LITTLE_ZAN_BAR |
+                              ZAN_INVAR_CAP_TOP_TOOLBAR;
       loader->attach_ = api->attach;
       loader->attach_ex_ = api->attach_ex;
       loader->native_view_ = api->view;
@@ -817,13 +811,9 @@ ZanInvarLoader* ZanInvarLoader::ForSurface(std::string_view kind) {
       loader->set_insets_ = api->insets;
       loader->put_site_icon_ = api->icon;
       loader->detach_ = api->detach;
-      if (mask & ZAN_REMOTE_LITTLE_ZAN)
-        loader->capabilities_ |= ZAN_INVAR_CAP_LITTLE_ZAN_BAR;
       if (RemoteHost::Get().receipts())
         loader->capabilities_ |=
             ZAN_INVAR_CAP_PEEK_RAIL | ZAN_INVAR_CAP_PEEK_HEADER;
-      if (mask & ZAN_REMOTE_TOP_TOOLBAR)
-        loader->capabilities_ |= ZAN_INVAR_CAP_TOP_TOOLBAR;
       loader->loaded_ = true;
     }
   }

@@ -156,7 +156,16 @@ class Fixture:
 class SelectionTest(unittest.TestCase):
     def test_each_platform_uses_disposable_launch_even_on_failure(self):
         from userdata import scratch
-        exe = Path(__file__).resolve()
+        import tempfile
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        exe = Path(tmp.name, "Zan.app/Contents/MacOS/Zan").resolve()
+        exe.parent.mkdir(parents=True)
+        exe.touch()
+        ui = exe.parents[1] / "Frameworks/libzan_remote.dylib"
+        ui.parent.mkdir()
+        ui.touch()
+        ui.with_name("libzan_invar_gpu.dylib").touch()
         for platform, adapter in (("darwin", "Mac"), ("win32", "Windows")):
             profiles = Mock(scratch=scratch)
             paths = []
@@ -164,13 +173,19 @@ class SelectionTest(unittest.TestCase):
             @contextmanager
             def launch(binary, profile, lib, *, title):
                 self.assertTrue(profile.is_dir())
-                self.assertEqual((binary, lib, title), (exe, exe, m.TITLES[0]))
+                self.assertEqual(title, m.TITLES[0])
+                if platform == "darwin":
+                    self.assertNotEqual(binary, exe)
+                    self.assertTrue(binary.is_file())
+                    self.assertIsNone(lib)
+                else:
+                    self.assertEqual((binary, lib), (exe, exe))
                 paths.append(profile)
                 yield Mock()
 
             profiles.launch = launch
             with patch.dict(sys.modules, profiles=profiles), patch.object(sys, "platform", platform), \
-                    patch.object(sys, "argv", ["probe", "--exe", str(exe), "--ui", str(exe)]), \
+                    patch.object(sys, "argv", ["probe", "--exe", str(exe), "--ui", str(ui if platform == "darwin" else exe)]), \
                     patch.object(m, adapter) as native, patch.object(m, "check", side_effect=RuntimeError("stop")):
                 with self.assertRaisesRegex(RuntimeError, "stop"):
                     m.main()
