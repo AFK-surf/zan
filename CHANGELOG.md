@@ -6,6 +6,23 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.5.4] - 2026-12-16
+
+### Added & Improved
+- **Shared GPU on macOS (#613, #615, #617, #626, #631)**: All seven native UI surfaces now share Chromium’s GPU process by default. Zan uses zero-copy CALayer compositing where available and keeps the last frame visible during resizing to prevent blank flashes. Removed the temporary GPU switches.
+- **Little Zan (#581, #583, #600)**: Right-click a link and choose `Open with Little Zan` to open it in a separate small window. Choose a Space from the GPU-rendered top bar. To open links from other apps this way, turn on Little Zan in Settings. It’s off by default.
+- **Top Address Toolbar (#589, #601, #605)**: The Arc-style address bar now sits in a frameless, GPU-rendered toolbar built into the browser window.
+- **Peek (#597, #620)**: Peek opens without a header again. The card has 12pt corners and three round buttons floating along its right edge. Close it without a second confirmation.
+- **Spaces & sidebar (#572, #575, #576, #580, #593, #609, #614)**: Adjust saturation and grain against a background that follows light and dark mode. The icon grid gives emoji more room, and popovers share a consistent shadow. Hover over a Space heading to reveal its menu button or click outside a popover to dismiss it. Removed the right-hand Web App Sidebar and the collapsed icon rail.
+- **Windows & shortcuts (#610, #612, #618, #619, #622)**: Windows can shrink to 360 DIP with the sidebar hidden or 380 DIP with it visible, where content permits. On macOS, the traffic lights slide with the sidebar and return to position when you turn off the top toolbar. Fixed a crash when closing a window with the sidebar collapsed. Web pages now receive `F1` without opening Chrome Help.
+- **Windows compositing & input (#565, #579, #584, #585, #595)**: Chromium now composites sidebar and empty-page textures by default. Clicks reach the page as the compact header slides away, and clicking the Arc import card no longer drags the window. Updated Pion and Invar and retired the Win32 texture input workaround for IMEs.
+- **Favicons & Chromium experiments (#582, #596, #633)**: Zan can fetch icons by origin and display icons for `chrome://` pages and extensions. Disabled Chromium’s Canary field trial configuration at build time, along with `OmniboxEverywhere` and AIM.
+- **Updater (#578, #632)**: Fixed update checks when macOS App Translocation launches Zan from a temporary location. Added the first pure Pion updater protocol package and tests against the Go implementation.
+- **3D cat & website (#571, #588, #629)**: The new 3D cat icon supports native macOS appearances. Try Peek, Boosts, Library, Space themes and Arc import in the interactive homepage tour. Download links now load from R2 before the page appears.
+
+### Engine
+- Rebuilt `darwin-arm64` and `win32-x64` hosts on Chromium `160.0.8195.19` (`00a6dc52`) with Pion `434a5cd2`, Invar `c89e6f55` (#637) and `0.5.3 → 0.5.4` `.zdelta` patches (`12.0 MiB` macOS / `21.0 MiB` Windows).
+
 ## [0.5.3] - 2026-12-16
 
 ### Added & Improved
