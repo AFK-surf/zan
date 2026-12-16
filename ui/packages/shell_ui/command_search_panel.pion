@@ -604,22 +604,55 @@ pub let ADDRESS_POPOVER_GUTTER : Double = 6.0
 pub let ADDRESS_POPOVER_FIELD_H : Double = 48.0
 ///| Its icon rail: the gutter and a row's own 8pt lead.
 pub let ADDRESS_POPOVER_RAIL : Double = 14.0
-///| Its shadow, light and wide as Comma's shadow-xl (0 20px 24px -4px at 8%): a halo cast by a box 18pt inside the
-///| card (its negative spread, so the 8pt left to the window's edge is room enough for a 10pt sigma) 12pt down, and a
-///| faint contact shadow on the card's own edge.
-pub let ADDRESS_POPOVER_HALO_INSET : Double = 18.0
+///| Its shadow, Arc's: one deep soft halo cast down and out on every side the window leaves room for (18pt sigma,
+///| 14pt down, so it reaches 45pt from the box casting it), under a faint contact shadow on the card's own edge. The
+///| box casting the halo stands just inside the card (ADDRESS_POPOVER_HALO_SIDE) and further in only on a side too
+///| near the window's edge for its whole reach (`shell_address_popover_halo_insets`): on the sidebar's side, 8pt
+///| from the window's edge, it is drawn back under the card, and over the page it spreads whole.
+pub let ADDRESS_POPOVER_HALO_SIGMA : Double = 18.0
+pub let ADDRESS_POPOVER_HALO_DY : Double = 14.0
+pub let ADDRESS_POPOVER_HALO_SIDE : Double = 4.0
+///| How far the halo reaches from the box casting it (the shadow audit's 2.5 sigma).
+pub let ADDRESS_POPOVER_HALO_REACH : Double = 45.0
+///| Its width beside the capsule it opens from: the capsule's and 48pt more, from 360pt (a title and "Switch to Tab"
+///| side by side) to 440pt; Arc's is its capsule's and 40pt.
+pub let ADDRESS_POPOVER_MIN_W : Double = 360.0
+pub let ADDRESS_POPOVER_MAX_W : Double = 440.0
+pub let ADDRESS_POPOVER_OVERHANG : Double = 48.0
 
 fn address_popover_halo(dark : Bool) -> (Double, Double, Int64) {
-  (10.0, 12.0, if dark { 0x00000073L } else { 0x00000024L })
+  (ADDRESS_POPOVER_HALO_SIGMA, ADDRESS_POPOVER_HALO_DY, if dark { 0x000000A6L } else { 0x00000052L })
 }
 
 fn address_popover_contact(dark : Bool) -> (Double, Double, Int64) {
   (1.5, 1.0, if dark { 0x00000040L } else { 0x00000012L })
 }
 
+///| How far inside the popover's card (at `x`, `y`, `w` by `h` in a `ww` by `wh` window) the box casting its halo
+///| stands from its left, top, right and bottom: ADDRESS_POPOVER_HALO_SIDE on the sides (its top too, the halo
+///| falling 14pt below it), flush with the card's foot, and further in on any side whose room to the window's edge is
+///| short of the halo's reach (its fall counted), so no window edge cuts it.
+pub fn shell_address_popover_halo_insets(
+  x : Double,
+  y : Double,
+  w : Double,
+  h : Double,
+  ww : Double,
+  wh : Double,
+) -> (Double, Double, Double, Double) {
+  let reach = ADDRESS_POPOVER_HALO_REACH
+  let dy = ADDRESS_POPOVER_HALO_DY
+  let side = ADDRESS_POPOVER_HALO_SIDE
+  let l = dmath::max(side, reach - x)
+  let r = dmath::max(side, reach - (ww - x - w))
+  let t = dmath::max(side, reach - dy - y)
+  let b = dmath::max(SP_0, reach + dy - (wh - y - h))
+  (l, t, r, b)
+}
+
 ///| Where the address popover stands for the capsule `anchor` (x, y, w, h in the window): its left, top and width.
-///| Its left edge is the capsule's (it covers it whole, and the 8pt the sidebar leaves to the window's edge keep room
-///| for its shadow), its width twice the capsule's (420 to 560pt, crossing over the page) and kept 12pt inside the
+///| Its left edge is the capsule's (it covers it whole), its width the capsule's and ADDRESS_POPOVER_OVERHANG more
+///| (ADDRESS_POPOVER_MIN_W to ADDRESS_POPOVER_MAX_W, just over the sidebar's edge, as Arc's) and kept 12pt inside the
 ///| window; a sidebar on the right, with no room for that on the capsule's right, opens it leftwards from the
 ///| capsule's right edge. None where there is no capsule or the window leaves it under 320pt (centered then, as
 ///| without a sidebar).
@@ -629,7 +662,7 @@ pub fn shell_address_popover_place(anchor : (Double, Double, Double, Double), wi
     return None
   }
   let top = dmath::max(y + h / 2.0 - ADDRESS_POPOVER_FIELD_H / 2.0, SP_0)
-  let want = dmath::min(dmath::max(2.0 * w, 420.0), 560.0)
+  let want = dmath::min(dmath::max(w + ADDRESS_POPOVER_OVERHANG, ADDRESS_POPOVER_MIN_W), ADDRESS_POPOVER_MAX_W)
   let left = dmath::max(x, SP_0)
   if left + want > window_w - SP_12 && x + w - want >= SP_12 {
     return Some((x + w - want, top, want))
@@ -756,7 +789,8 @@ pub fn shell_palette_ground(dark : Bool) -> Int64 {
 ///| Tab Search) is this. Fully opaque (`shell_palette_ground`): nothing blurs the page under it, so at Zen's acrylic
 ///| 0.95 / 0.92 the page's words and pictures stood sharp behind the rows.
 ///| `rests` and `enters`: where its top left is in the window and how it comes in, for its rim (`shell_float_rim`).
-///| `halo`: the address popover's light wide shadow (ADDRESS_POPOVER_HALO_INSET) in place of the rim's.
+///| `halo`: the address popover's deep soft halo (`address_popover_halo`) in place of the rim's, and no hairline under
+///| its field (`shell_palette_rule`).
 pub fn shell_palette_panel(
   parent : view::View,
   width_by : () -> Double,
@@ -773,11 +807,18 @@ pub fn shell_palette_panel(
     None => fn() { lg::is_dark_in(parent) }
   }
   if halo {
-    // (under the card, hidden by it but for its shadow)
+    // (under the card, hidden by it but for its shadow; drawn in from a side only as near the window's edge)
     parent.box(fn(h : view::View) -> Unit {
-      let i = ADDRESS_POPOVER_HALO_INSET
       let _ = h
-      .over(view::Live::Is(true), edges=(Some(i), Some(i), Some(i), Some(SP_0)))
+      .over(view::Live::Is(true), edges=(Some(SP_0), Some(SP_0), Some(SP_0), Some(SP_0)))
+      .margin(view::Live::By(fn() {
+        let (x, y) = rests()
+        let ch = match parent.laid_size_told() {
+          Some((_, lh)) => lh
+          None => SP_0
+        }
+        shell_address_popover_halo_insets(x, y, width_by(), ch, parent.window_w(), parent.window_h())
+      }))
       .radius(radius)
       .points(false)
       .ground(view::Live::By(fn() { shell_palette_ground(eff_dark()) }))
@@ -788,6 +829,9 @@ pub fn shell_palette_panel(
   let card = parent.box(fn(card : view::View) -> Unit {
     if dark_by is Some(_) {
       lg::provide_dark_by(card, fn() { Some(eff_dark()) })
+    }
+    if halo {
+      palette_in_popover.provide_is(card, true)
     }
     let _ = card
     .width(view::Live::By(fn() { Some(width_by()) }))

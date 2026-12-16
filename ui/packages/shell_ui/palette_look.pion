@@ -25,6 +25,10 @@ pub fn shell_palette_ink_quiet_for(dark : Bool) -> Int64 {
 ///| The one palette placeholder (Arc's Cmd+T and Cmd+K bars read the same).
 pub let PALETTE_PLACEHOLDER : String = "Search or Enter URL…"
 
+///| Whether a palette is the address popover (`shell_palette_panel(halo=true)` provides it on its card): its field
+///| then runs straight into its rows with no hairline between, as Arc's.
+let palette_in_popover : ui::Context[Bool] = ui::Context::new(fn() { false })
+
 ///| Row height of the palette: Zen's `--urlbarview-row-min-height` (45px), 4pt apart (its rows' 2px borders).
 pub let PALETTE_ROW_H : Double = 45.0
 
@@ -57,7 +61,8 @@ pub fn shell_palette_fill_for(accent : Int64, dark~ : Bool) -> Int64 {
 ///| 24pt rail of the suggestion rows below, a clean single-line field, and the floating circular info button.
 ///| `info_open` / `on_info` drive the keyboard-hints footer; the field keeps the focus when it is pressed.
 ///| `compact`: the address popover's row (ADDRESS_POPOVER_FIELD_H, its words a size down), laid over the sidebar's
-///| capsule, its icon on the popover's own rail (ADDRESS_POPOVER_RAIL).
+///| capsule, its icon on the popover's own rail (ADDRESS_POPOVER_RAIL), its info button Arc's 24pt circle (as round as
+///| the popover's 12pt corner, which it stands in).
 pub fn shell_palette_field_row(
   parent : view::View,
   field : ui::Field,
@@ -165,11 +170,13 @@ pub fn shell_palette_field_row(
       fn(b : view::View, btn : headless::Button) -> Unit {
         let hover_t = shell_fade_asym(b, fn() { btn.hovered() || btn.pressed() })
         let _ = b.width(view::Live::Is(Some(SP_40))).height(view::Live::Is(Some(SP_40))).rigid().center()
+        // (in the popover a 24pt circle, Arc's: no rounder than the card's 12pt corner it stands in)
+        let face_d = if compact { SP_24 } else { SP_32 }
         let _ = b.box(fn(face : view::View) -> Unit {
           let _ = face
-          .width(view::Live::Is(Some(SP_32)))
-          .height(view::Live::Is(Some(SP_32)))
-          .radius(view::Live::Is(SP_16))
+          .width(view::Live::Is(Some(face_d)))
+          .height(view::Live::Is(Some(face_d)))
+          .radius(view::Live::Is(face_d / 2.0))
           .points(view::Live::Is(false))
           .center()
           .ground(view::Live::By(fn() {
@@ -188,16 +195,24 @@ pub fn shell_palette_field_row(
           }))
           .shadow_outside(view::Live::Is(true))
           shell_press(face, fn() { btn.pressed() })
-          shell_focus_ring(face, fn() { btn.focus_shown() }, SP_16, dark_by=eff_dark)
-          let _ = shell_icon(face, ICON_INFO, size=IC_MD, color_by=fn() { pal_surface().ink_secondary })
+          shell_focus_ring(face, fn() { btn.focus_shown() }, face_d / 2.0, dark_by=eff_dark)
+          let _ = shell_icon(face, ICON_INFO, size=if compact { 14.0 } else { IC_MD }, color_by=fn() { pal_surface().ink_secondary })
         })
       },
     )
   })
 }
 
-///| Hairline under the field (Zen's, 10pt in from the card's sides: 7% ink).
+///| Hairline under the field (Zen's, 10pt in from the card's sides: 7% ink); none in the address popover, whose rows
+///| follow its field at once (Arc's).
 pub fn shell_palette_rule(parent : view::View, dark_by? : () -> Bool) -> Unit {
+  if palette_in_popover.untracked(parent) {
+    return
+  }
+  palette_hairline(parent, dark_by?=dark_by)
+}
+
+fn palette_hairline(parent : view::View, dark_by? : () -> Bool) -> Unit {
   let eff_dark = match dark_by {
     Some(f) => f
     None => fn() { lg::is_dark_in(parent) }
@@ -248,6 +263,10 @@ fn shell_palette_compact(v : view::View) -> Bool {
   w > 0.0 && w < PALETTE_COMPACT_W
 }
 
+///| The least room a row's quiet text after its title (a site, "Current Space") keeps in the address popover, where
+///| the title is otherwise given the room first: "— github…" still reads.
+pub let PALETTE_DETAIL_LEAST : Double = 64.0
+
 ///| What a palette row shows.
 pub struct PaletteRowSpec {
   ///| Accessible name (usually the title).
@@ -276,6 +295,7 @@ pub fn shell_palette_row(
   radius~ : Double = SP_6,
 ) -> view::View {
   let white = 0xFFFFFFFFL
+  let in_popover = palette_in_popover.untracked(parent)
   let row_v = headless::button(
     parent,
     spec.label,
@@ -332,7 +352,14 @@ pub fn shell_palette_row(
           />.allow_ellipsis(view::Live::Is(true))
         })
         tw.show(fn() { (spec.detail)() != "" }, fn(t2 : view::View) -> Unit {
-          let _ = t2.min_width(view::Live::Is(Some(SP_0))).shrink(view::Live::Is(10.0)).cut()
+          if in_popover {
+            // (in the 360pt address popover the site takes the room the title leaves, at least PALETTE_DETAIL_LEAST:
+            // "Contact the Team — zan-surf…", not "Contact the T… — zan-surf.pages.dev/c…", and a long title never
+            // squeezes it out. Said after `cut`, which says how it gives way again)
+            let _ = t2.cut().min_width(view::Live::Is(Some(PALETTE_DETAIL_LEAST))).basis(view::Live::Is(Some(SP_0))).grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0))
+          } else {
+            let _ = t2.min_width(view::Live::Is(Some(SP_0))).shrink(view::Live::Is(10.0)).cut()
+          }
           let _ = <ui::Text
             in={t2}
             size={14.0}
@@ -403,7 +430,8 @@ pub fn shell_palette_hints(
   }
   let _ = parent.box(fn(ft : view::View) -> Unit {
     let _ = ft.rigid().padding(view::Live::Is((SP_6, SP_4, SP_6, SP_0)))
-    shell_palette_rule(ft, dark_by=eff_dark)
+    // (the hints keep their hairline, in the popover too: they are not its rows)
+    palette_hairline(ft, dark_by=eff_dark)
     cmd_footer(ft, [(["up", "down"], "Navigate"), (["Enter"], run_label)], (["Esc"], "Close"), dark_by=eff_dark)
   })
 }

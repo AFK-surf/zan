@@ -1,0 +1,55 @@
+import "lg"
+import "proto"
+import "signals"
+import "ui"
+import "view"
+
+///| The Command Bar (Cmd+K) over a 560pt window, with `items`.
+fn pd_command_bar(items : Array[proto::CommandBarItem]) -> ui::Tester {
+  lg::set_dark(Some(false))
+  let f = ui::Field::new()
+  let s = signals::signal_by(proto::OmniSuggestState::{ open: false, query: "", items: [], selected: -1, touched: false }, same=fn(_a, _b) { false })
+  let ex = ExclusiveState::empty().open(ExclusiveKind::CommandBar, tag="command_bar")
+  let m = ShellModel::{ ..ntp_test_model(f, s), dark: fn() { false }, exclusive: fn() { ex } }
+  let p = CommandBarProps::{
+    field: f,
+    items: fn() { items },
+    selected: fn() { -1 },
+    on_query_change: fn(_q) { () },
+    on_step: fn(_d) { false },
+    on_submit: fn(_q) { () },
+    on_execute: fn(_it) { () },
+    on_close: fn() { () },
+    on_row_view: None,
+    on_clear_rows: None,
+  }
+  let t = ui::Tester::tree(fn(root : view::View) -> Unit { build_command_bar_overlay(root, m, p) }, w=560.0, h=640.0, theme=lg::ui_theme)
+  t.run_for(250.0)
+  t
+}
+
+test "Command Bar: a current Space with a very long name keeps its \"Current Space\" readable beside it" {
+  let long = "Zz research reading list for the quarterly planning offsite and everything after it, kept"
+  let t = pd_command_bar([proto::CommandBarItem::{
+    kind: proto::CommandKind::SwitchSpace,
+    id: "sp-long",
+    title: long,
+    subtitle: "",
+    badge: "Active",
+    shortcut: "",
+    monogram: "Z",
+    accent: 0L,
+    is_tab: false,
+    is_space: true,
+  }])
+  let mut current_w = 0.0
+  let mut title_w = 0.0
+  for r in t.text_runs() {
+    if r.text.starts_with("Cu") { current_w = r.x1 - r.x0 }
+    if r.text.starts_with("Zz") { title_w = r.x1 - r.x0 }
+  }
+  debug_assert(current_w > 0.0, "\"Current Space\" drawn \{current_w}pt wide")
+  debug_assert(title_w > 0.0, "the long name drawn \{title_w}pt wide")
+  lg::set_dark(None)
+  t.dispose()
+}
