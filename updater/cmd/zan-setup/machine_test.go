@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"syscall"
 	"testing"
 
@@ -62,6 +63,17 @@ type machineFixture struct {
 	host *fakeMachineHost
 }
 
+const machineStub = "zan-setup machine stub"
+
+// Reuse only the immutable output of packing an intact, fixed release tree.
+// Every test still gets its own writable installer, source files and stub.
+var machinePackages sync.Map // version -> machinePackage
+
+type machinePackage struct {
+	data    []byte
+	trailer installer.Trailer
+}
+
 func newMachineFixture(t *testing.T) *machineFixture {
 	t.Helper()
 	dir := t.TempDir()
@@ -70,7 +82,7 @@ func newMachineFixture(t *testing.T) *machineFixture {
 		t.Fatal(err)
 	}
 	host := newFakeMachineHost()
-	return &machineFixture{t: t, dir: dir, stub: []byte("zan-setup machine stub"), m: newMachineLayout(pf, host), host: host}
+	return &machineFixture{t: t, dir: dir, stub: []byte(machineStub), m: newMachineLayout(pf, host), host: host}
 }
 
 // pack builds a ZANSFX02 installer of version whose payload is the release
@@ -104,9 +116,26 @@ func (f *machineFixture) pack(version string, omit ...string) (string, installer
 		f.t.Fatal(err)
 	}
 	out := filepath.Join(f.dir, "Zan-Setup-"+version+strings.Join(omit, "-")+".exe")
+	cacheable := len(omit) == 0 && string(f.stub) == machineStub
+	if cacheable {
+		if value, ok := machinePackages.Load(version); ok {
+			pkg := value.(machinePackage)
+			if err := os.WriteFile(out, pkg.data, 0o644); err != nil {
+				f.t.Fatal(err)
+			}
+			return out, pkg.trailer
+		}
+	}
 	tr, err := installer.PackSFX(stub, "", src, version, out)
 	if err != nil {
 		f.t.Fatal(err)
+	}
+	if cacheable {
+		data, err := os.ReadFile(out)
+		if err != nil {
+			f.t.Fatal(err)
+		}
+		machinePackages.Store(version, machinePackage{data, tr})
 	}
 	return out, tr
 }

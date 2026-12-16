@@ -31,7 +31,7 @@ for a in "$@"; do
   case "$a" in *"&key="*) k=${a#*&key=}; k=${k%%&*} ;; esac
 done
 case " ${FAKE_LIST_FAIL:-} " in *" $k "*) echo "HTTP 502: Bad Gateway" >&2; exit 1 ;; esac
-case " ${FAKE_LIST_HANG:-} " in *" $k "*) sleep 30; exit 0 ;; esac
+case " ${FAKE_LIST_HANG:-} " in *" $k "*) exec sleep 30 ;; esac
 # Lines are "<created_at> <id> <size> <key>"; the API filters by key prefix.
 [ -f "$FAKE_DIR/caches" ] && awk -v k="$k" 'index($4, k) == 1' "$FAKE_DIR/caches"
 exit 0
