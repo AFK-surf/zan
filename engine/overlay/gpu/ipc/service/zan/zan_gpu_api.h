@@ -27,8 +27,8 @@ typedef struct {
 
 #ifdef __cplusplus
 template <typename Client>
-constexpr bool ZanAllowed(Client client, bool enabled) {
-  return enabled && client == Client::kBrowser;
+constexpr bool ZanAllowed(Client client) {
+  return client == Client::kBrowser;
 }
 #endif
 

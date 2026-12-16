@@ -247,18 +247,15 @@ index e9d2b42e5e84a920c122dd762b972c105a4faa73..3cfbf37d02698c988dc80f23ad9b1a34
    SyncToken GenUnverifiedSyncToken();
    void VerifySyncToken(SyncToken& sync_token);
 diff --git a/gpu/ipc/common/BUILD.gn b/gpu/ipc/common/BUILD.gn
-index 08063874a52cc877c270de5f6cd8afa60af22a24..c4b7c7245c95f50b88b189825efa1815710fef03 100644
+index 08063874a52cc877c270de5f6cd8afa60af22a24..c3bfe70c9513f4a6fae1830a25c6a8f34eec2a8e 100644
 --- a/gpu/ipc/common/BUILD.gn
 +++ b/gpu/ipc/common/BUILD.gn
-@@ -54,6 +54,12 @@ source_set("ipc_common_sources") {
+@@ -54,6 +54,9 @@ source_set("ipc_common_sources") {
      "gpu_watchdog_timeout.h",
      "result_codes.h",
    ]
 +  if (is_mac) {
-+    sources += [
-+      "zan/zan_ui_features.cc",
-+      "zan/zan_ui_features.h",
-+    ]
++    sources += [ "zan/zan_shared_image.h" ]
 +  }
 
    if (is_win) {
@@ -335,7 +332,7 @@ index a283079f181f2d1a621c3b4092134c44a3d34b53..0710e4cac4dd073c7a0954e522f2a614
          "QuartzCore.framework",
        ]
 diff --git a/gpu/ipc/service/shared_image_stub.cc b/gpu/ipc/service/shared_image_stub.cc
-index 8d07e4d989a53b2bd4330b16afac0a158a896dea..f7ef8475e1b804024181509e21e4948980f15ecb 100644
+index 8d07e4d989a53b2bd4330b16afac0a158a896dea..c64d2b324747f1f783161a4121070154932b6ec1 100644
 --- a/gpu/ipc/service/shared_image_stub.cc
 +++ b/gpu/ipc/service/shared_image_stub.cc
 @@ -36,6 +36,13 @@
@@ -343,7 +340,7 @@ index 8d07e4d989a53b2bd4330b16afac0a158a896dea..f7ef8475e1b804024181509e21e49489
  #endif
 
 +#if BUILDFLAG(IS_MAC)
-+#include "gpu/ipc/common/zan/zan_ui_features.h"
++#include "gpu/ipc/common/zan/zan_shared_image.h"
 +#include "gpu/ipc/service/zan/zan_gpu_api.h"
 +#include "gpu/ipc/service/zan/zan_gpu_service.h"
 +#include "mojo/public/cpp/bindings/remote.h"
@@ -362,14 +359,13 @@ index 8d07e4d989a53b2bd4330b16afac0a158a896dea..f7ef8475e1b804024181509e21e49489
    channel_->scheduler()->DestroySequence(sequence_);
    if (factory_ && factory_->HasImages()) {
      // Some of the backings might require a current GL context to be destroyed.
-@@ -239,6 +249,24 @@ void SharedImageStub::ExecuteDeferredRequest(
+@@ -239,6 +249,23 @@ void SharedImageStub::ExecuteDeferredRequest(
            std::move(request->get_create_shared_image_pool()));
        break;
 
 +#if BUILDFLAG(IS_MAC)
 +    case mojom::DeferredSharedImageRequest::Tag::kZanFrame: {
-+      if (!ZanAllowed(channel_->client_type(),
-+                      ZanUIEnabled())) {
++      if (!ZanAllowed(channel_->client_type())) {
 +        OnError();
 +        return;
 +      }
@@ -387,14 +383,13 @@ index 8d07e4d989a53b2bd4330b16afac0a158a896dea..f7ef8475e1b804024181509e21e49489
      case mojom::DeferredSharedImageRequest::Tag::kDestroySharedImagePool:
        OnDestroySharedImagePool(
            std::move(request->get_destroy_shared_image_pool()));
-@@ -315,6 +343,15 @@ void SharedImageStub::OnCreateSharedImage(
+@@ -315,6 +342,14 @@ void SharedImageStub::OnCreateSharedImage(
      OnError();
      return;
    }
 +#if BUILDFLAG(IS_MAC)
 +  if (params->si_info->debug_label == kZanUISharedImage && context_state_ &&
-+      ZanAllowed(channel_->client_type(),
-+                 ZanUIEnabled())) {
++      ZanAllowed(channel_->client_type())) {
 +    if (!zan_)
 +      zan_ = ZanGpuService::Create(context_state_.get(), factory_.get());
 +    zan_->Register(params->mailbox);

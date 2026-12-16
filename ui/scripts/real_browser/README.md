@@ -85,7 +85,7 @@ pass the candidate library to override the packaged one, or omit `--ui` if
 the app already contains the feature.
 
 ```sh
-python3 ui/scripts/real_browser/multiselect.py --exe "/path/to/Zan.app" --ui ui/out/libzan_invar_shell.dylib
+python3 ui/scripts/real_browser/multiselect.py --exe "/path/to/Zan.app" --ui ui/out/libzan_remote.dylib
 ```
 
 ```powershell

@@ -46,7 +46,7 @@ runs:
           if [[ "$RUNNER_OS" == Windows ]]; then
             candidate=ui/out/zan_invar_shell.dll
           else
-            candidate=ui/out/libzan_invar_shell.dylib
+            candidate="ui/out/$(python ui/scripts/real_browser/mac_candidate.py)"
           fi
         fi
         echo "CANDIDATE_FLAG=$flag" >> "$GITHUB_ENV"

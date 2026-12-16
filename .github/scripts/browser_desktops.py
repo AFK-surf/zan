@@ -9,6 +9,9 @@ import sys
 import tempfile
 import zipfile
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "ui/scripts/real_browser"))
+import mac_candidate
+
 
 def require(ok, message):
     if not ok:
@@ -63,9 +66,12 @@ def download(row, dest, platform=None, *, trace=False):
                 re.fullmatch(r"[\w.+-]+", n) and ".." not in n and n != "." for n in names),
                 f"Unexpected artifact paths {names}")
             if platform:
-                lib = {"darwin-arm64": "libzan_invar_shell.dylib", "win32-x64": "zan_invar_shell.dll"}[platform]
-                require(names == [lib], f"Wrong CI library for {platform}: {names}")
-                require((b"ZAN_TEST_ACTION_TRACE_FILE" in z.read(lib)) == trace, "Wrong trace marker")
+                expected = (mac_candidate.libraries() if platform == "darwin-arm64"
+                            else {"win32-x64": ("zan_invar_shell.dll",)}[platform])
+                require(set(names) == set(expected), f"Wrong CI library set for {platform}: {names}")
+                for name in expected:
+                    marked = b"ZAN_TEST_ACTION_TRACE_FILE" in z.read(name)
+                    require(marked == (trace and name == expected[0]), "Wrong trace marker")
             z.extractall(dest)
 
 

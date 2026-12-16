@@ -319,6 +319,34 @@ class DesktopTest(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "Unexpected trace"):
                 self.check(change=lambda jobs: jobs[i]["steps"].append(step("Run trace")))
 
+    def test_mac_remote_artifacts_require_pair_and_only_ui_can_trace(self):
+        row, _ = fixture("darwin-arm64")
+        mac = gates.mac_candidate
+        marker = b"ZAN_TEST_ACTION_TRACE_FILE"
+        with tempfile.TemporaryDirectory() as tmp, patch.object(mac, "libraries", return_value=(mac.REMOTE, mac.GPU)):
+            archive = Path(tmp, "pair.zip")
+            for files, trace, error in [
+                ({mac.REMOTE: marker}, True, "Wrong CI library"),
+                ({mac.REMOTE: marker, mac.GPU: marker}, True, "marker"),
+                ({mac.REMOTE: marker, mac.GPU: b"gpu"}, False, "marker"),
+                ({mac.REMOTE: marker, mac.GPU: b"gpu"}, True, None),
+                ({mac.REMOTE: b"ui", mac.GPU: b"gpu"}, False, None),
+            ]:
+                with zipfile.ZipFile(archive, "w") as z:
+                    for name, data in files.items():
+                        z.writestr(name, data)
+                row["digest"] = "sha256:" + hashlib.sha256(archive.read_bytes()).hexdigest()
+                with patch.object(gates, "api", return_value=[sys.executable, "-c",
+                                  "import sys;sys.stdout.buffer.write(open(sys.argv[1],'rb').read())", str(archive)]):
+                    dest = Path(tmp, str(trace))
+                    if error:
+                        with self.assertRaisesRegex(ValueError, error):
+                            gates.download(row, dest, "darwin-arm64", trace=trace)
+                        self.assertFalse(dest.exists())
+                    else:
+                        gates.download(row, dest, "darwin-arm64", trace=trace)
+                        self.assertEqual({f.name: f.read_bytes() for f in dest.iterdir()}, files)
+
     def test_ci_library_marker_before_extraction(self):
         row, _ = fixture("win32-x64")
         with tempfile.TemporaryDirectory() as tmp:
@@ -367,6 +395,10 @@ class DesktopTest(unittest.TestCase):
             mkfifo pip sync
             exec 3<>pip 4<>sync
             python() {
+                if [[ "$1" == ui/scripts/real_browser/mac_candidate.py ]]; then
+                    echo libzan_remote.dylib
+                    return
+                fi
                 if [[ -z "$VERSION" ]]; then
                     echo ready >&3
                     read -rt 5 <&4 || return 99

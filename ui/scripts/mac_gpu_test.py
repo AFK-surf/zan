@@ -11,10 +11,16 @@ SLOTS = (GPU / "ipc/service/zan/zan_submissions.h").read_text(encoding="utf-8")
 
 class MacGpuContract(unittest.TestCase):
     def test_browser_only(self):
-        features = (GPU / "ipc/common/zan/zan_ui_features.cc").read_text(encoding="utf-8")
-        for name in ("ZanSidebarGPU", "ZanInvarGPU"):
-            self.assertIn(f'"{name}", base::FEATURE_DISABLED_BY_DEFAULT', features)
-        self.assertEqual(PATCH.count("ZanUIEnabled()"), 2)
+        host = ROOT / "engine/overlay/chrome/browser/ui/zan"
+        browser = (host / "zan_remote_gpu_mac.mm").read_text(encoding="utf-8")
+        self.assertEqual(PATCH.count("ZanAllowed(channel_->client_type())"), 2)
+        self.assertNotIn("FeatureList", browser)
+        self.assertIn("Contents/Frameworks/libzan_remote.dylib", browser)
+        self.assertNotIn("libzan_invar_shell.dylib", (host / "zan_switches.cc").read_text())
+        mask = browser.split("constexpr uint32_t kRemoteSurfaces =")[1].split(";")[0]
+        self.assertEqual({bit.strip() for bit in mask.split("|")},
+                         {"ZAN_REMOTE_" + name for name in
+                          "SIDEBAR OVERLAY LITTLE_ZAN NTP PEEK_RAIL TOAST DRAG_CARD TOP_TOOLBAR".split()})
         self.assertIn("debug_label == kZanUISharedImage", PATCH)
         branch = PATCH.split("Tag::kZanFrame:")[1].split("break;")[0]
         self.assertLess(branch.index("!ZanAllowed(channel_->client_type()"), branch.index("OnError();"))

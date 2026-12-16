@@ -14,7 +14,7 @@
 namespace zan {
 
 // Process-wide loader for the native GPU Pion + Invar shell cdylib.
-// Lazily loaded ONLY when `--zan-invar-ui` is enabled, and NEVER unloaded
+// Lazily loaded on the first surface and never unloaded
 // (ObjC classes / Windows FLS slots registered by the cdylib must stay mapped).
 class ZanInvarLoader {
  public:
@@ -131,9 +131,12 @@ class ZanInvarLoader {
   static ZanInvarLoader* Remote();
   bool attempted_ = false;
   bool loaded_ = false;
+#if !BUILDFLAG(IS_MAC)
   RAW_PTR_EXCLUSION void* lib_handle_ = nullptr;
 
   zan_invar_init_fn init_ = nullptr;
+  zan_invar_capabilities_fn capabilities_fn_ = nullptr;
+#endif
   zan_invar_attach_fn attach_ = nullptr;
   zan_invar_attach_ex_fn attach_ex_ = nullptr;
   zan_invar_attach_texture_fn attach_texture_ = nullptr;
@@ -170,7 +173,6 @@ class ZanInvarLoader {
   zan_invar_request_presented_fn request_presented_ = nullptr;
   zan_invar_cancel_presented_fn cancel_presented_ = nullptr;
   zan_invar_put_site_icon_fn put_site_icon_ = nullptr;
-  zan_invar_capabilities_fn capabilities_fn_ = nullptr;
   uint32_t capabilities_ = 0;
   base::RepeatingClosure heartbeat_wake_;
   zan_diag_heartbeat_fn heartbeat_ = nullptr;
