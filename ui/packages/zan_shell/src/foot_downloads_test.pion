@@ -132,7 +132,7 @@ test "sidebar foot: the Library alone at its start carries the downloads' progre
   debug_assert(lg::dark_override() == appearance, "the test must preserve the caller's appearance override")
 }
 
-test "Library downloads: a press on the Library opens it on them; empty, it says so; All Downloads opens the Downloads page; Escape and a second press close it" {
+test "Library downloads: a press on the Library opens it on them; empty, it says so, with no button under them; Escape and a second press close it" {
   let appearance = lg::dark_override()
   with_zan_test_globals(fn() {
     let calls : Array[String] = []
@@ -145,9 +145,8 @@ test "Library downloads: a press on the Library opens it on them; empty, it says
     debug_assert(store.library_open.get() && store.context_menu_kind.get() == "" && calls.length() == 0, "a press on the Library opens the Library and sends nothing: " + calls.join(","))
     debug_assert(fd_words(t).contains("|No downloads yet|"), "empty state: " + fd_words(t))
     fd_audit(t, "library downloads empty")
-    t.click(view::Role::Button, label="All Downloads")
-    t.draw()
-    debug_assert(calls == ["executeCommand:{\"command\":\"openDownloads\"}"], "All Downloads: " + calls.join(","))
+    // (no All Downloads under them: nothing there to press, nothing drawn)
+    debug_assert(t.query(view::Role::Button, label="All Downloads") is None && t.find("All Downloads") is None && calls.length() == 0, "no All Downloads: " + calls.join(","))
     t.click(view::Role::Button, label="Library")
     t.run_for(400.0)
     debug_assert(!store.library_open.get() && t.query(view::Role::Group, label="Library") is None, "a second press on the Library closes it")
@@ -178,7 +177,7 @@ test "Library downloads: each row's state and actions send the host's five calls
       let (_, foot_y, _, _) = t.get(view::Role::Button, label="Library").rect
       let (lx, ly, lw, lh) = t.get(view::Role::Group, label="Library").rect
       debug_assert(ly + lh <= foot_y - 4.0 && lx == 0.0 && lw == w, "\{w}pt: the Library ends above the foot, across the sidebar (\{lx},\{ly} \{lw}x\{lh})")
-      let names = ["Pause Zan-Setup-0.4.8-win32-x64.exe", "Cancel Zan-Setup-0.4.8-win32-x64.exe", "Resume dataset-2026-q4.parquet", "Cancel dataset-2026-q4.parquet", "Show Quarterly Report.pdf in Folder", "Quarterly Report.pdf, 2.5 MB", "All Downloads"]
+      let names = ["Pause Zan-Setup-0.4.8-win32-x64.exe", "Cancel Zan-Setup-0.4.8-win32-x64.exe", "Resume dataset-2026-q4.parquet", "Cancel dataset-2026-q4.parquet", "Show Quarterly Report.pdf in Folder", "Quarterly Report.pdf, 2.5 MB"]
       for name in names {
         let (x, y, bw, bh) = t.get(view::Role::Button, label=name).rect
         debug_assert(x >= 8.0 && x + bw <= w && y >= ly && y + bh <= foot_y - 4.0 && bw >= 24.0, "\{w}pt: '\{name}' whole above the foot (\{x},\{y} \{bw}x\{bh})")
@@ -189,11 +188,12 @@ test "Library downloads: each row's state and actions send the host's five calls
       debug_assert(t.query(view::Role::Button, has="Show photos-archive.zip") is None, "\{w}pt: a cancelled row has no actions")
       for d in t.drawn_words_found() {
         let (r, _, _, txt, _) = d
-        if txt.starts_with("Paused") || txt == "All Downloads" || txt == "Cancelled" {
+        if txt.starts_with("Paused") || txt == "Cancelled" {
           let (ink_w, _) = ui::host_words_measure(txt, r.words_look, -1.0, 1.0)
           debug_assert(r.w >= ink_w || w < 220.0, "\{w}pt: '\{txt}' whole at \{w}pt (allotted=\{r.w} full=\{ink_w})")
         }
       }
+      debug_assert(t.query(view::Role::Button, label="All Downloads") is None && !text.contains("|All Downloads|"), "\{w}pt: no All Downloads under the downloads")
       fd_audit(t, "library downloads \{w}")
 
       let press = fn(label : String) -> String {
@@ -266,8 +266,9 @@ test "Library downloads: an id past 2^31 reaches the host whole, and the Library
       debug_assert(store.library_open.get(), "\{w}x\{h}: still open")
       let (_, foot_y, _, _) = t.get(view::Role::Button, label="Library").rect
       let (_, ly, lw, lh) = t.get(view::Role::Group, label="Library").rect
-      let (_, ay, _, ah) = t.get(view::Role::Button, label="All Downloads").rect
-      debug_assert(lw == w && ly + lh <= foot_y - 4.0 && ay + ah <= ly + lh, "\{w}x\{h}: the Library (\{ly}..\{ly + lh}) and All Downloads (..\{ay + ah}) above the button at \{foot_y}")
+      let (_, sy, _, sh) = t.get(view::Role::TextField, label="Search Library").rect
+      debug_assert(lw == w && ly + lh <= foot_y - 4.0 && sy >= ly && sy + sh <= ly + lh, "\{w}x\{h}: the Library (\{ly}..\{ly + lh}) and its search (\{sy}..\{sy + sh}) above the button at \{foot_y}")
+      debug_assert(t.query(view::Role::Button, label="All Downloads") is None, "\{w}x\{h}: no All Downloads")
       t.assert_shadow_clip(sigma=2.5, include_viewport=true, label="resized \{w}x\{h}")
       debug_assert(t.scroll_faults().length() == 0, "\{w}x\{h}: " + t.scroll_faults().join("; "))
     }
