@@ -94,6 +94,7 @@
     "gpu/ipc/client/gpu_channel_host.h",
     "gpu/ipc/client/shared_image_interface_proxy.cc",
     "gpu/ipc/client/shared_image_interface_proxy.h",
+    "gpu/ipc/common/BUILD.gn",
     "gpu/ipc/common/gpu_channel.mojom",
     "gpu/command_buffer/service/BUILD.gn",
     "gpu/command_buffer/service/shared_image/compound_image_backing.h",
@@ -123,6 +124,7 @@
       "chrome/app/theme/zan/",
       "chrome/browser/ui/zan/",
       "gpu/command_buffer/service/shared_image/zan/",
+      "gpu/ipc/common/zan/",
       "gpu/ipc/service/zan/"
     ],
     "upstreamOverwrites": [
@@ -134,6 +136,9 @@
     ]
   },
   "retiredZanOverlayFiles": [
+    "zan_sidebar_api.h",
+    "zan_sidebar_gpu_mac.h",
+    "zan_sidebar_gpu_mac.mm",
     "zan_data_bridge.cc",
     "zan_data_bridge.h",
     "zan_extensions_bridge.cc",

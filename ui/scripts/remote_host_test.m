@@ -2,7 +2,7 @@
 #include <assert.h>
 #include <dlfcn.h>
 #include <mach/mach.h>
-#include "zan_sidebar_api.h"
+#include "zan_remote_api.h"
 #include "iv_gpu.h"
 
 @interface TestWheel : NSEvent
@@ -19,15 +19,18 @@
 - (CGFloat)scrollingDeltaY { return -180; }
 @end
 
-static const ZanSidebarApi *api;
+static const ZanRemoteApi *api;
 static NSTask *task;
 static NSPipe *requests, *answers;
 static NSData *packet;
-static ZanSidebarLease lease;
+static ZanRemoteLease lease;
 static iv_base base;
 static iv_frame frame;
 static float instances[IV_MAX_INSTANCES * IV_INSTANCE_FLOATS];
 static unsigned wakes, images, glyphs;
+static int many;
+static unsigned counts[3];
+static ZanRemoteLease seen[3][16];
 
 static void graphics(void) {
   task_vm_info_data_t info = {};
@@ -48,7 +51,15 @@ static void launch(const char *exe, const char *lib) {
   printf("GPU pid=%d\n", task.processIdentifier);
 }
 static void wake(void *ctx) { ++wakes; }
-static int enqueue(void *ctx, ZanSidebarLease key, void *bytes, uint32_t flags) {
+static int enqueue(void *ctx, ZanRemoteLease key, void *bytes, uint32_t flags) {
+  if (many) {
+    assert(key.surface == 1 || key.surface == 2);
+    unsigned id = key.surface;
+    assert(counts[id] < 16);
+    if (!counts[id]) assert(flags == 3 && key.serial == 1);
+    seen[id][counts[id]++] = key;
+    return 1;
+  }
   assert(!packet);
   lease = key;
   NSData *src = (__bridge NSData *)bytes;
@@ -103,16 +114,65 @@ static void push(NSString *title) {
   api->snapshot(1, data.bytes, (uint32_t)data.length);
 }
 
+static void multiple(const ZanInvarHostVtable *host) {
+  many = 1;
+  int flags = ZAN_INVAR_EMBED_NON_ACTIVATING | ZAN_INVAR_EMBED_CLICK_THROUGH;
+  assert(api->attach("ntp", 3, 0, host, NULL) < 0);
+  assert(api->attach("toast", 4, 1, host, NULL) < 0);
+  assert(api->attach("toast", 6, 1, host, NULL) < 0);
+  assert(api->attach(NULL, 7, 0, host, NULL) < 0);
+  assert(api->attach_ex("toast", 5, 1, 8, host, NULL) < 0);
+  assert(api->attach_ex("toast", 5, 1, flags, host, NULL) == 2);
+  NSView *box = (__bridge NSView *)api->view(2);
+  box.frame = NSMakeRect(0, 0, 300, 72);
+  assert(api->resize(2, 300, 72, 2));
+  assert(![box hitTest:NSMakePoint(4, 4)]);
+  assert(!box.subviews.lastObject.acceptsFirstResponder);
+  const char data[] = "{\"toastOnly\":true,\"toast\":{\"message\":\"Saved\",\"pad\":8}}";
+  api->snapshot(2, data, sizeof(data) - 1);
+  assert(api->restart(3));
+  for (unsigned i = 0; i < 5; ++i) {
+    api->invalidate(1);
+    api->invalidate(2);
+    assert(api->tick(NSProcessInfo.processInfo.systemUptime * 1000));
+    assert(counts[1] == i + 1 && counts[2] == (i < 3 ? i + 1 : 3));
+    api->retire(seen[1][i], 0);
+  }
+  ZanRemoteLease stale = seen[2][0];
+  api->detach(2);
+  assert(api->attach("toast", 5, 1, host, NULL) == 2);
+  assert(api->resize(2, 300, 72, 1));
+  api->snapshot(2, data, sizeof(data) - 1);
+  counts[2] = 0;
+  for (unsigned i = 0; i < 4; ++i) {
+    api->invalidate(2);
+    assert(api->tick(NSProcessInfo.processInfo.systemUptime * 1000));
+    if (!i) {
+      assert(seen[2][0].generation > stale.generation);
+      api->retire(stale, 1);
+    }
+  }
+  assert(counts[2] == 3);
+  api->detach(2);
+  for (int id = 2; id <= 31; ++id)
+    assert(api->attach("toast", 5, 1, host, NULL) == id);
+  assert(api->attach("toast", 5, 1, host, NULL) < 0);
+  api->detach(19);
+  assert(api->attach("toast", 5, 1, host, NULL) == 19);
+  for (int id = 31; id >= 2; --id) api->detach(id);
+  puts("REMOTE_HOST_OK sidebar+toast, blocked peer, stale lease, capacity and reuse");
+}
+
 int main(int argc, char **argv) {
   @autoreleasepool {
     setbuf(stdout, NULL);
     assert(argc == 4);
     void *lib = dlopen(argv[1], RTLD_NOW | RTLD_LOCAL);
     assert(lib);
-    const ZanSidebarApi *(*get)(void) = dlsym(lib, "zan_sidebar_v1");
+    const ZanRemoteApi *(*get)(void) = dlsym(lib, "zan_remote_v1");
     assert(get);
     api = get();
-    assert(api->start(NULL, wake, enqueue, 1));
+    assert(api->start(NULL, wake, enqueue, 1, ZAN_REMOTE_SIDEBAR | ZAN_REMOTE_TOAST));
     ZanInvarHostVtable host = {.struct_size = sizeof(host)};
     assert(api->attach("sidebar", 7, 0, &host, NULL) == 1);
     NSView *box = (__bridge NSView *)api->view(1);
@@ -156,6 +216,7 @@ int main(int argc, char **argv) {
     [requests.fileHandleForWriting closeFile];
     [task waitUntilExit];
     assert(task.terminationStatus == 0);
+    multiple(&host);
     api->detach(1);
     graphics();
   }

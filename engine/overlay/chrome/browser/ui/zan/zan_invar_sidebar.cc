@@ -64,7 +64,7 @@
 #include "chrome/browser/ui/zan/zan_invar_loader.h"
 #include "chrome/browser/ui/zan/zan_little_zan_policy.h"
 #if BUILDFLAG(IS_MAC)
-#include "chrome/browser/ui/zan/zan_sidebar_gpu_mac.h"
+#include "chrome/browser/ui/zan/zan_remote_gpu_mac.h"
 #endif
 #include "chrome/browser/ui/zan/zan_omnibox_policy.h"
 #include "chrome/browser/ui/zan/zan_omnibox_session.h"
@@ -1929,7 +1929,7 @@ void ZanInvarSidebar::OnRemovedFromWidget() {
             ? ZanInvarLoader::ForSidebar()->native_view()(surface_id_)
             : nullptr;
 #if BUILDFLAG(IS_MAC)
-    SyncSidebarLayer(surface_id_, nullptr, 0);
+    SyncRemoteLayer(ZanInvarLoader::ForSidebar(), surface_id_, nullptr, 0);
 #endif
     DetachInvarNativeViewPlatform(host_view_, native_view);
     attached_to_host_view_ = false;
@@ -2064,8 +2064,11 @@ void ZanInvarSidebar::OnHostBoundsChanged() {
                                       FlyoutActive(), composed_);
 #if BUILDFLAG(IS_MAC)
     if (weak && attached_to_host_view_) {
-      SyncSidebarLayer(surface_id_, host_view_, FlyoutActive() ?
-          std::max(flyout_top_corner_radius_dip_, flyout_bottom_corner_radius_dip_) : 0);
+      const int radius = FlyoutActive()
+                             ? std::max(flyout_top_corner_radius_dip_,
+                                        flyout_bottom_corner_radius_dip_)
+                             : 0;
+      SyncRemoteLayer(loader, surface_id_, host_view_, radius);
     }
 #endif
     if (!weak) {
@@ -6480,7 +6483,7 @@ void ZanInvarSidebar::DetachSurface() {
             ? ZanInvarLoader::ForSidebar()->native_view()(surface_id_)
             : nullptr;
 #if BUILDFLAG(IS_MAC)
-    SyncSidebarLayer(surface_id_, nullptr, 0);
+    SyncRemoteLayer(ZanInvarLoader::ForSidebar(), surface_id_, nullptr, 0);
 #endif
     DetachInvarNativeViewPlatform(host_view_, native_view);
     attached_to_host_view_ = false;

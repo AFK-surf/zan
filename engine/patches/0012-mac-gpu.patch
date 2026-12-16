@@ -245,6 +245,23 @@ index e9d2b42e5e84a920c122dd762b972c105a4faa73..3cfbf37d02698c988dc80f23ad9b1a34
    SyncToken GenVerifiedSyncToken();
    SyncToken GenUnverifiedSyncToken();
    void VerifySyncToken(SyncToken& sync_token);
+diff --git a/gpu/ipc/common/BUILD.gn b/gpu/ipc/common/BUILD.gn
+index 08063874a52cc877c270de5f6cd8afa60af22a24..c4b7c7245c95f50b88b189825efa1815710fef03 100644
+--- a/gpu/ipc/common/BUILD.gn
++++ b/gpu/ipc/common/BUILD.gn
+@@ -54,6 +54,12 @@ source_set("ipc_common_sources") {
+     "gpu_watchdog_timeout.h",
+     "result_codes.h",
+   ]
++  if (is_mac) {
++    sources += [
++      "zan/zan_ui_features.cc",
++      "zan/zan_ui_features.h",
++    ]
++  }
+
+   if (is_win) {
+     sources += [
 diff --git a/gpu/ipc/common/gpu_channel.mojom b/gpu/ipc/common/gpu_channel.mojom
 index f826d21e53b54bc74e038890258b71155dd22d1c..e8ea0541ba87bf4ffcd8f1eed7e379d587f0da1f 100644
 --- a/gpu/ipc/common/gpu_channel.mojom
@@ -317,27 +334,24 @@ index a283079f181f2d1a621c3b4092134c44a3d34b53..0710e4cac4dd073c7a0954e522f2a614
          "QuartzCore.framework",
        ]
 diff --git a/gpu/ipc/service/shared_image_stub.cc b/gpu/ipc/service/shared_image_stub.cc
-index 8d07e4d989a53b2bd4330b16afac0a158a896dea..74337305dee6f5ab0d760fe94fe89ad9029203dc 100644
+index 8d07e4d989a53b2bd4330b16afac0a158a896dea..f7ef8475e1b804024181509e21e4948980f15ecb 100644
 --- a/gpu/ipc/service/shared_image_stub.cc
 +++ b/gpu/ipc/service/shared_image_stub.cc
-@@ -36,7 +36,16 @@
+@@ -36,6 +36,13 @@
  #include "ui/gfx/win/d3d_shared_fence.h"
  #endif
 
 +#if BUILDFLAG(IS_MAC)
++#include "gpu/ipc/common/zan/zan_ui_features.h"
 +#include "gpu/ipc/service/zan/zan_gpu_api.h"
 +#include "gpu/ipc/service/zan/zan_gpu_service.h"
 +#include "mojo/public/cpp/bindings/remote.h"
 +#endif
 +
  namespace {
-+#if BUILDFLAG(IS_MAC)
-+BASE_FEATURE(kZanSidebarGPU, "ZanSidebarGPU", base::FEATURE_DISABLED_BY_DEFAULT);
-+#endif
 
  constexpr char kSICreationFailureError[] =
-     "SharedImageStub: Unable to create shared image";
-@@ -155,6 +164,9 @@
+@@ -155,6 +162,9 @@ SharedImageStub::SharedImageStub(GpuChannel* channel, int32_t route_id)
  }
 
  SharedImageStub::~SharedImageStub() {
@@ -347,14 +361,14 @@ index 8d07e4d989a53b2bd4330b16afac0a158a896dea..74337305dee6f5ab0d760fe94fe89ad9
    channel_->scheduler()->DestroySequence(sequence_);
    if (factory_ && factory_->HasImages()) {
      // Some of the backings might require a current GL context to be destroyed.
-@@ -239,6 +251,24 @@
+@@ -239,6 +249,24 @@ void SharedImageStub::ExecuteDeferredRequest(
            std::move(request->get_create_shared_image_pool()));
        break;
 
 +#if BUILDFLAG(IS_MAC)
 +    case mojom::DeferredSharedImageRequest::Tag::kZanFrame: {
 +      if (!ZanAllowed(channel_->client_type(),
-+                      base::FeatureList::IsEnabled(kZanSidebarGPU))) {
++                      ZanUIEnabled())) {
 +        OnError();
 +        return;
 +      }
@@ -372,14 +386,14 @@ index 8d07e4d989a53b2bd4330b16afac0a158a896dea..74337305dee6f5ab0d760fe94fe89ad9
      case mojom::DeferredSharedImageRequest::Tag::kDestroySharedImagePool:
        OnDestroySharedImagePool(
            std::move(request->get_destroy_shared_image_pool()));
-@@ -315,6 +345,15 @@
+@@ -315,6 +343,15 @@ void SharedImageStub::OnCreateSharedImage(
      OnError();
      return;
    }
 +#if BUILDFLAG(IS_MAC)
-+  if (params->si_info->debug_label == "ZanSidebar" && context_state_ &&
++  if (params->si_info->debug_label == kZanUISharedImage && context_state_ &&
 +      ZanAllowed(channel_->client_type(),
-+                 base::FeatureList::IsEnabled(kZanSidebarGPU))) {
++                 ZanUIEnabled())) {
 +    if (!zan_)
 +      zan_ = ZanGpuService::Create(context_state_.get(), factory_.get());
 +    zan_->Register(params->mailbox);
@@ -388,7 +402,7 @@ index 8d07e4d989a53b2bd4330b16afac0a158a896dea..74337305dee6f5ab0d760fe94fe89ad9
  }
 
  void SharedImageStub::OnCreateSharedImageWithData(
-@@ -470,6 +509,10 @@
+@@ -470,6 +507,10 @@ void SharedImageStub::OnAddReference(const Mailbox& mailbox) {
  }
 
  void SharedImageStub::OnDestroySharedImage(const Mailbox& mailbox) {

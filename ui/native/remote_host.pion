@@ -1,4 +1,4 @@
 import "host_remote"
 
 fn install_shell_host() -> Unit { host_remote::install() }
-extern "C" fn shell_parent() -> Ptr = "zan_sidebar_parent"
+extern "C" fn shell_parent() -> Ptr = "zan_remote_parent"

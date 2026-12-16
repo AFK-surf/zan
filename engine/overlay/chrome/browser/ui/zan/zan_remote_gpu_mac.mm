@@ -1,21 +1,21 @@
-#include "chrome/browser/ui/zan/zan_sidebar_gpu_mac.h"
+#include "chrome/browser/ui/zan/zan_remote_gpu_mac.h"
 
 #import <Foundation/Foundation.h>
 #include <dlfcn.h>
 
+#include <algorithm>
 #include <array>
 #include <map>
 #include <utility>
 
 #include "base/apple/bundle_locations.h"
-#include "base/feature_list.h"
 #include "base/logging.h"
 #include "base/memory/read_only_shared_memory_region.h"
 #include "base/task/single_thread_task_runner.h"
 #include "base/task/thread_pool.h"
 #include "base/timer/timer.h"
 #include "chrome/browser/ui/zan/zan_invar_loader.h"
-#include "chrome/browser/ui/zan/zan_sidebar_api.h"
+#include "chrome/browser/ui/zan/zan_remote_flow.h"
 #include "components/viz/common/gpu/context_lost_observer.h"
 #include "components/viz/common/gpu/raster_context_provider.h"
 #include "components/viz/common/resources/transferable_resource.h"
@@ -24,6 +24,7 @@
 #include "gpu/command_buffer/client/shared_image_interface.h"
 #include "gpu/ipc/client/gpu_channel_host.h"
 #include "gpu/ipc/common/gpu_channel.mojom.h"
+#include "gpu/ipc/common/zan/zan_ui_features.h"
 #include "mojo/public/cpp/bindings/receiver_set.h"
 #include "ui/compositor/compositor.h"
 #include "ui/compositor/layer_with_external_texture.h"
@@ -32,10 +33,17 @@
 
 namespace zan {
 namespace {
-BASE_FEATURE(kZanSidebarGPU, "ZanSidebarGPU", base::FEATURE_DISABLED_BY_DEFAULT);
+
+uint32_t EnabledKinds() {
+  if (!gpu::ZanUIEnabled())
+    return 0;
+  // Add a kind here only when its Views host has migrated.
+  constexpr uint32_t kMigrated = ZAN_REMOTE_SIDEBAR;
+  return gpu::ZanAllSurfacesEnabled() ? kMigrated : ZAN_REMOTE_SIDEBAR;
+}
 
 using Action = gpu::mojom::ZanFrameAction;
-using Lease = ZanSidebarLease;
+using Lease = ZanRemoteLease;
 using Image = scoped_refptr<gpu::ClientSharedImage>;
 
 struct Reply {
@@ -56,35 +64,36 @@ struct Surface {
   bool visible = false;
   bool unbinding = false;
   Lease binding = {};
+  RemoteFlow<base::ReadOnlySharedMemoryRegion> flow;
   int outstanding = 0;
   std::array<Slot, 3> slots;
 };
 
-class Sidebar final : public gpu::mojom::ZanFrameClient,
+class RemoteHost final : public gpu::mojom::ZanFrameClient,
                       public gpu::GpuChannelLostObserver,
                       public viz::ContextLostObserver {
  public:
-  static Sidebar& Get() {
-    static base::NoDestructor<Sidebar> instance;
+  static RemoteHost& Get() {
+    static base::NoDestructor<RemoteHost> instance;
     return *instance;
   }
 
-  const ZanSidebarApi* Start() {
+  const ZanRemoteApi* Start(uint32_t kinds) {
     auto path = base::apple::OuterBundlePath().AppendASCII(
-        "Contents/Frameworks/libzan_sidebar.dylib");
+        "Contents/Frameworks/libzan_remote.dylib");
     void* library = dlopen(path.value().c_str(), RTLD_NOW | RTLD_LOCAL);
     if (!library) {
-      LOG(ERROR) << "Sidebar library: " << dlerror();
+      LOG(ERROR) << "RemoteHost library: " << dlerror();
       return nullptr;
     }
-    auto get = reinterpret_cast<const ZanSidebarApi* (*)()>(
-        dlsym(library, "zan_sidebar_v1"));
+    auto get = reinterpret_cast<const ZanRemoteApi* (*)()>(
+        dlsym(library, "zan_remote_v1"));
     auto* api = get ? get() : nullptr;
-    if (!api || !api->start(this, Wake, Packet, epoch_))
+    if (!api || !api->start(this, Wake, Packet, epoch_, kinds))
       return nullptr;
     api_ = api;
     replies_.set_disconnect_handler(
-        base::BindRepeating(&Sidebar::Lost, base::Unretained(this)));
+        base::BindRepeating(&RemoteHost::Lost, base::Unretained(this)));
     return api;
   }
 
@@ -114,16 +123,16 @@ class Sidebar final : public gpu::mojom::ZanFrameClient,
 
  private:
   static void Wake(void* context) {
-    static_cast<Sidebar*>(context)->Schedule();
+    static_cast<RemoteHost*>(context)->Schedule();
   }
 
   void Schedule(int delay = 8) {
     if (!timer_.IsRunning())
-      timer_.Start(FROM_HERE, base::Milliseconds(delay), this, &Sidebar::Tick);
+      timer_.Start(FROM_HERE, base::Milliseconds(delay), this, &RemoteHost::Tick);
   }
 
   void Tick() {
-    bool visible = false;
+    bool can_tick = false;
     for (auto it = surfaces_.begin(); it != surfaces_.end();) {
       auto& [id, s] = *it;
       auto* compositor = s.layer.GetCompositor();
@@ -142,6 +151,7 @@ class Sidebar final : public gpu::mojom::ZanFrameClient,
       if (s.scale != s.layer.device_scale_factor() || !mounted)
         s.dirty = true;
       if (s.dirty) {
+        s.flow.DiscardPending([this](Lease key) { api_->retire(key, 1); });
         s.layer.ClearTexture();
         if (s.outstanding || s.unbinding) {
           ++it;
@@ -159,16 +169,16 @@ class Sidebar final : public gpu::mojom::ZanFrameClient,
           s.dirty = !api_->resize(id, s.size.width(), s.size.height(), s.scale);
         }
       }
-      visible |= show && !s.dirty;
+      can_tick |= show && !s.dirty && !s.flow.busy();
       ++it;
     }
-    if (!visible)
+    if (!can_tick)
       return;
     if (!channel_) {
       if (!connecting_) {
         connecting_ = true;
         content::GetGpuChannelEstablishFactory()->EstablishGpuChannel(
-            base::BindOnce(&Sidebar::Connected, base::Unretained(this), epoch_));
+            base::BindOnce(&RemoteHost::Connected, base::Unretained(this), epoch_));
       }
       return;
     }
@@ -176,12 +186,9 @@ class Sidebar final : public gpu::mojom::ZanFrameClient,
       Lost();
       return;
     }
-    // Wait for the full snapshot acknowledgement before admitting deltas.
-    if (!draws_) {
-      api_->tick(NSProcessInfo.processInfo.systemUptime * 1000);
-      for (auto key : std::exchange(skipped_, {}))
-        api_->retire(key, 0);
-    }
+    api_->tick(NSProcessInfo.processInfo.systemUptime * 1000);
+    for (auto key : std::exchange(skipped_, {}))
+      api_->retire(key, 0);
   }
 
   void Connected(uint64_t epoch, scoped_refptr<gpu::GpuChannelHost> channel) {
@@ -216,12 +223,12 @@ class Sidebar final : public gpu::mojom::ZanFrameClient,
     if (channel_)
       channel_->RemoveObserver(this);
     replies_.Clear();
-    draws_ = 0;
     connecting_ = false;
     for (auto& [id, s] : surfaces_) {
       s.layer.ClearTexture();
       s.binding = {};
       s.slots = {};
+      s.flow = {};
       s.outstanding = 0;
       s.dirty = true;
       s.unbinding = false;
@@ -229,17 +236,17 @@ class Sidebar final : public gpu::mojom::ZanFrameClient,
     images_.reset();
     channel_.reset();
     CHECK(api_->restart(epoch_));
-    VLOG(1) << "Sidebar channel lost. Replay epoch=" << epoch_;
+    VLOG(1) << "RemoteHost channel lost. Replay epoch=" << epoch_;
     Schedule(100);
   }
 
   static int Packet(void* context, Lease key, void* data, uint32_t flags) {
     NSData* bytes = (__bridge NSData*)data;
     size_t size = bytes.length;
-    auto& self = *static_cast<Sidebar*>(context);
+    auto& self = *static_cast<RemoteHost*>(context);
     auto it = self.surfaces_.find(key.surface);
     if (it == self.surfaces_.end() || it->second.dirty ||
-        !it->second.layer.IsVisible()) {
+        !it->second.visible || !it->second.layer.IsVisible()) {
       if (it != self.surfaces_.end())
         it->second.dirty = true;
       self.skipped_.push_back(key);
@@ -251,9 +258,7 @@ class Sidebar final : public gpu::mojom::ZanFrameClient,
       return 0;
     auto packet = base::ReadOnlySharedMemoryRegion::Create(size);
     if (!packet.IsValid())
-      return 0;
-    if (!s.binding.serial && flags != 3)
-      return 0;
+      return self.Reject(s);
     [bytes getBytes:packet.mapping.data() length:size];
     auto& slot = s.slots[key.slot];
     if (!slot.image) {
@@ -261,19 +266,33 @@ class Sidebar final : public gpu::mojom::ZanFrameClient,
           gfx::ScaleToCeiledSize(s.size, s.scale), gfx::ColorSpace::CreateSRGB(),
           kTopLeft_GrSurfaceOrigin, kPremul_SkAlphaType,
           gpu::SHARED_IMAGE_USAGE_DISPLAY_READ | gpu::SHARED_IMAGE_USAGE_WEBGPU_WRITE,
-          "ZanSidebar");
+          gpu::kZanUISharedImage);
       slot.image = self.images_->CreateSharedImage(info, gpu::kNullSurfaceHandle);
       if (!slot.image)
-        return 0;
+        return self.Reject(s);
       slot.token = slot.image->creation_sync_token();
     }
-    VLOG(1) << "Sidebar packet epoch=" << key.epoch << " flags=" << flags
+    VLOG(1) << "RemoteHost packet epoch=" << key.epoch << " flags=" << flags
             << " bytes=" << size << " scale=" << s.scale;
-    s.binding = key;
-    ++s.outstanding;
-    ++self.draws_;
-    self.Send(s, Action::kDraw, key, std::move(packet.region));
+    if (!s.flow.Push(key, flags == 3, std::move(packet.region)))
+      return self.Reject(s);
+    self.SubmitNext(s);
     return 1;
+  }
+
+  int Reject(Surface& s) {
+    s.dirty = true;
+    Schedule();
+    return 0;
+  }
+
+  void SubmitNext(Surface& s) {
+    if (s.dirty || !s.flow.ready())
+      return;
+    auto frame = s.flow.Start();
+    s.binding = frame.key;
+    ++s.outstanding;
+    Send(s, Action::kDraw, frame.key, std::move(frame.packet));
   }
 
   void Send(Surface& s, Action action, Lease key,
@@ -310,7 +329,7 @@ class Sidebar final : public gpu::mojom::ZanFrameClient,
             images->VerifySyncToken(sync);
             return sync;
           }, images_, token),
-          base::BindOnce(&Sidebar::Resolve, base::Unretained(this), reply,
+          base::BindOnce(&RemoteHost::Resolve, base::Unretained(this), reply,
                          true, settling));
       return;
     }
@@ -325,7 +344,12 @@ class Sidebar final : public gpu::mojom::ZanFrameClient,
       Lost();
       return;
     }
-    auto& s = surfaces_.at(key.surface);
+    auto it = surfaces_.find(key.surface);
+    if (it == surfaces_.end() || it->second.binding.generation != key.generation)
+      return;
+    auto& s = it->second;
+    if (action == Action::kDraw && !s.flow.Finish(key))
+      return;
     auto& slot = s.slots[key.slot];
     slot.token = token;
     if (action == Action::kUnbind) {
@@ -338,13 +362,13 @@ class Sidebar final : public gpu::mojom::ZanFrameClient,
       if (!success)
         s.dirty = true;
     } else {
-      --draws_;
       if (!success) {
-        LOG(ERROR) << "Sidebar draw rejected epoch=" << epoch_;
+        LOG(ERROR) << "RemoteHost draw rejected epoch=" << epoch_;
         --s.outstanding;
         s.dirty = true;
         api_->retire(key, 1);
-      } else if (s.dirty || !token.verified_flush()) {
+      } else if (s.dirty || !s.layer.IsVisible() || !token.verified_flush()) {
+        s.dirty = true;
         Send(s, Action::kRelease, key, {});
       } else {
         auto res = viz::TransferableResource::Make(
@@ -352,15 +376,16 @@ class Sidebar final : public gpu::mojom::ZanFrameClient,
         res.synchronization_type =
             viz::TransferableResource::SynchronizationType::kGpuCommandsCompleted;
         s.layer.SetTransferableResource(
-            res, base::BindOnce(&Sidebar::Release, base::Unretained(this), key,
+            res, base::BindOnce(&RemoteHost::Release, base::Unretained(this), key,
                                 slot.image), s.size);
         s.layer.SchedulePaint(gfx::Rect(s.size));
-        VLOG(1) << "Sidebar queued frame epoch=" << epoch_
+        VLOG(1) << "RemoteHost queued frame epoch=" << epoch_
                 << " generation=" << key.generation << " serial=" << key.serial
                 << " surface=" << key.surface << " slot=" << key.slot;
         if (settling)
           api_->invalidate(key.surface);
       }
+      SubmitNext(s);
     }
     Schedule();
   }
@@ -370,7 +395,10 @@ class Sidebar final : public gpu::mojom::ZanFrameClient,
       image->UpdateDestructionSyncToken(token);
     if (key.epoch != epoch_)
       return;
-    auto& s = surfaces_.at(key.surface);
+    auto it = surfaces_.find(key.surface);
+    if (it == surfaces_.end() || it->second.binding.generation != key.generation)
+      return;
+    auto& s = it->second;
     if (lost)
       s.dirty = true;
     s.slots[key.slot].token = token;
@@ -379,7 +407,7 @@ class Sidebar final : public gpu::mojom::ZanFrameClient,
 
   const scoped_refptr<base::SingleThreadTaskRunner> ui_ =
       base::SingleThreadTaskRunner::GetCurrentDefault();
-  raw_ptr<const ZanSidebarApi> api_ = nullptr;
+  raw_ptr<const ZanRemoteApi> api_ = nullptr;
   scoped_refptr<viz::RasterContextProvider> provider_;
   scoped_refptr<gpu::GpuChannelHost> channel_;
   scoped_refptr<gpu::SharedImageInterface> images_;
@@ -387,20 +415,32 @@ class Sidebar final : public gpu::mojom::ZanFrameClient,
   std::map<int, Surface> surfaces_;
   std::vector<Lease> skipped_;
   uint64_t epoch_ = 1;
-  int draws_ = 0;
   bool connecting_ = false;
   base::OneShotTimer timer_;
 };
 }  // namespace
 
-ZanInvarLoader* ZanInvarLoader::ForSidebar() {
-  if (!base::FeatureList::IsEnabled(kZanSidebarGPU))
-    return Get();
+ZanInvarLoader* ZanInvarLoader::Remote() {
   static base::NoDestructor<ZanInvarLoader> loader;
+  return loader.get();
+}
+
+ZanInvarLoader* ZanInvarLoader::RemoteIfLoaded() {
+  return Remote()->is_loaded() ? Remote() : nullptr;
+}
+
+ZanInvarLoader* ZanInvarLoader::ForSurface(std::string_view kind) {
+  const uint32_t mask = EnabledKinds();
+  if (!std::ranges::any_of(kZanRemoteKinds, [kind, mask](const auto& entry) {
+        return (mask & entry.bit) && kind == entry.name;
+      }))
+    return Get();
+  auto* loader = Remote();
   if (!loader->attempted_) {
     loader->attempted_ = true;
-    if (auto* api = Sidebar::Get().Start()) {
+    if (auto* api = RemoteHost::Get().Start(mask)) {
       loader->attach_ = api->attach;
+      loader->attach_ex_ = api->attach_ex;
       loader->native_view_ = api->view;
       loader->push_snapshot_ = api->snapshot;
       loader->invoke_reply_ = api->reply;
@@ -410,12 +450,15 @@ ZanInvarLoader* ZanInvarLoader::ForSidebar() {
       loader->loaded_ = true;
     }
   }
-  return loader.get();
+  return loader;
 }
 
-void SyncSidebarLayer(int id, views::NativeViewHost* host, int radius) {
-  if (base::FeatureList::IsEnabled(kZanSidebarGPU))
-    Sidebar::Get().Sync(id, host, radius);
+void SyncRemoteLayer(ZanInvarLoader* owner,
+                     int id,
+                     views::NativeViewHost* host,
+                     int radius) {
+  if (owner && owner == ZanInvarLoader::RemoteIfLoaded())
+    RemoteHost::Get().Sync(id, host, radius);
 }
 
 }  // namespace zan
