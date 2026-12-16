@@ -243,7 +243,8 @@ struct Surface {
         layer.parent()->StackBelow(band.get(), &layer);
       }
       band->SetBounds(bands[i]);
-      band->SetColor(SkColor4f{0, 0, 0, alpha / 255.0f});
+      band->SetColor(SkColors::kBlack);
+      band->SetOpacity(alpha / 255.0f);
     }
   }
 };

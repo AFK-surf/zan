@@ -33,6 +33,13 @@ class MacGpuContract(unittest.TestCase):
         self.assertIn(f"kPremul_SkAlphaType, {usage}, kZanUISharedImage)", producer)
         self.assertIn(f"backing->usage() != ({usage})) {{ return nullptr;", consumer)
 
+    def test_shade_applies_alpha_once(self):
+        browser = (ROOT / "engine/overlay/chrome/browser/ui/zan/zan_remote_gpu_mac.mm").read_text(encoding="utf-8")
+        shade = browser.split("void Shade(uint8_t alpha) {", 1)[1].split("\n  }", 1)[0]
+        self.assertNotIn("band->SetColor(SkColor4f", shade)
+        self.assertIn("band->SetColor(SkColors::kBlack);", shade)
+        self.assertIn("band->SetOpacity(alpha / 255.0f);", shade)
+
     def test_submission_order(self):
         self.assertLess(WRITE.index("BeginAccess(false)"), WRITE.index("encodeWaitForEvent:"))
         self.assertLess(WRITE.rindex("encodeWaitForEvent:"), WRITE.index("!encode("))
