@@ -137,10 +137,10 @@ index bda5b2b0ab02d4d4b254bf3ed64e1ccbfbf51b83..c2eb348738b7eaadf2b9970b81683140
    const raw_ptr<WindowsCaptionButton> minimize_button_;
    const raw_ptr<WindowsCaptionButton> maximize_button_;
 diff --git a/chrome/browser/ui/views/frame/browser_frame_view_win.cc b/chrome/browser/ui/views/frame/browser_frame_view_win.cc
-index 8bcc77c6b9a6e0926fa220831cd32773f010d0ae..5547048f8aa9559145ebe717c80c8d91a441b87e 100644
+index 8bcc77c6b9a6e0926fa220831cd32773f010d0ae..9d1e77fc10a9a1b1e6d4c90f38f51cafbae1ba70 100644
 --- a/chrome/browser/ui/views/frame/browser_frame_view_win.cc
 +++ b/chrome/browser/ui/views/frame/browser_frame_view_win.cc
-@@ -23,7 +23,34 @@
+@@ -23,7 +23,35 @@
  #include "chrome/browser/ui/ui_features.h"
  #include "chrome/browser/ui/view_ids.h"
  #include "chrome/browser/ui/views/frame/browser_caption_button_container_win.h"
@@ -166,6 +166,7 @@ index 8bcc77c6b9a6e0926fa220831cd32773f010d0ae..5547048f8aa9559145ebe717c80c8d91
 +#include "ui/gfx/geometry/transform.h"
 +#include "ui/views/win/hwnd_util.h"
 +#include "ui/events/event.h"
++#include "ui/events/event_constants.h"
 +#include "ui/events/event_observer.h"
 +#include "ui/events/keycodes/keyboard_codes.h"
 +#include "ui/views/background.h"
@@ -175,11 +176,10 @@ index 8bcc77c6b9a6e0926fa220831cd32773f010d0ae..5547048f8aa9559145ebe717c80c8d91
  #include "chrome/browser/ui/views/frame/minimize_button_metrics_win.h"
  #include "chrome/browser/ui/views/frame/safe_invoke/safe_invoke.h"
  #include "chrome/browser/ui/views/frame/tab_strip_region_view.h"
-@@ -76,9 +103,392 @@ constexpr int kMinimumTitleLeftBorderMargin = 11;
+@@ -76,9 +104,393 @@ constexpr int kMinimumTitleLeftBorderMargin = 11;
  constexpr int kMaximizedLeftMargin = 2;
  
  constexpr int kIconTitleSpacing = 5;
-+constexpr int kZanCompactRevealTriggerHeight = 5;
 +constexpr int kZanCompactHideHysteresis = 8;
 +constexpr base::TimeDelta kZanCompactHideDelay = base::Milliseconds(140);
 +
@@ -321,14 +321,14 @@ index 8bcc77c6b9a6e0926fa220831cd32773f010d0ae..5547048f8aa9559145ebe717c80c8d91
 +    if (!native_window) {
 +      return;
 +    }
-+    // Subscribe to mouse moves/presses, touch edge presses/moves, and keyboard
++    // Subscribe to mouse entry/motion/presses, touch, and keyboard
 +    // Alt+Shift+Y / Esc triggers (kMouseDragged is omitted so text-selection
 +    // drags to the top edge never pop the bar; upward/out-of-window cursor
 +    // exits are caught by the screen-cursor polling watchdog).
 +    monitor_ = views::EventMonitor::CreateWindowMonitor(
 +        this, native_window,
-+        {ui::EventType::kMouseMoved, ui::EventType::kMousePressed,
-+         ui::EventType::kMouseExited,
++        {ui::EventType::kMouseEntered, ui::EventType::kMouseMoved,
++         ui::EventType::kMousePressed, ui::EventType::kMouseExited,
 +         ui::EventType::kTouchPressed, ui::EventType::kTouchMoved,
 +         ui::EventType::kKeyPressed});
 +  }
@@ -428,13 +428,18 @@ index 8bcc77c6b9a6e0926fa220831cd32773f010d0ae..5547048f8aa9559145ebe717c80c8d91
 +      return;
 +    }
 +
-+    if (event.type() == ui::EventType::kMouseMoved) {
-+      const bool in_x =
-+          pt.x() >= bar_visual.x() && pt.x() < bar_visual.right();
++    if (event.type() == ui::EventType::kMouseEntered ||
++        event.type() == ui::EventType::kMouseMoved) {
 +      if (!frame_view_->zan_compact_revealed_) {
-+        const int edge = MouseRevealEdge();
-+        if (in_x && pt.y() >= edge &&
-+            pt.y() <= edge + kZanCompactRevealTriggerHeight) {
++        auto* widget = frame_view_->GetWidget();
++        const bool btn_down =
++            (event.flags() & (ui::EF_LEFT_MOUSE_BUTTON |
++                              ui::EF_RIGHT_MOUSE_BUTTON |
++                              ui::EF_MIDDLE_MOUSE_BUTTON)) != 0 ||
++            (widget && widget->IsMouseButtonDown());
++        if (zan::ShouldRevealCompactHeaderOnMouseHover(
++                pt.x(), pt.y(), frame_view_->WindowTopY(),
++                ToCompactRect(bar_visual), btn_down)) {
 +          hide_timer_.Stop();
 +          reveal_source_ = zan::CompactRevealSource::kHover;
 +          frame_view_->SetZanCompactTopbarRevealed(true);
@@ -454,10 +459,7 @@ index 8bcc77c6b9a6e0926fa220831cd32773f010d0ae..5547048f8aa9559145ebe717c80c8d91
 +
 + private:
 +  int MouseRevealEdge() const {
-+    // A restored frame starts at DIP 1. Include its top resize pixel, but
-+    // keep the off-screen border of a maximized window out of the hot zone.
-+    const int top = frame_view_->WindowTopY();
-+    return top == 1 ? 0 : top;
++    return zan::ComputeCompactMouseRevealEdgeY(frame_view_->WindowTopY());
 +  }
 +
 +  void UpdateMaxButtonHoverState(const gfx::Point& pt_in_frame) {
@@ -568,7 +570,7 @@ index 8bcc77c6b9a6e0926fa220831cd32773f010d0ae..5547048f8aa9559145ebe717c80c8d91
  
  
  ///////////////////////////////////////////////////////////////////////////////
-@@ -124,11 +534,19 @@ BrowserFrameViewWin::BrowserFrameViewWin(BrowserWidget* widget,
+@@ -124,11 +536,19 @@ BrowserFrameViewWin::BrowserFrameViewWin(BrowserWidget* widget,
      AddChildViewRaw(window_title_.get());
    }
  
@@ -589,7 +591,7 @@ index 8bcc77c6b9a6e0926fa220831cd32773f010d0ae..5547048f8aa9559145ebe717c80c8d91
  
  ///////////////////////////////////////////////////////////////////////////////
  // BrowserFrameViewWin, BrowserFrameView implementation:
-@@ -244,6 +662,13 @@ void BrowserFrameViewWin::PaintAsActiveChanged() {
+@@ -244,6 +664,13 @@ void BrowserFrameViewWin::PaintAsActiveChanged() {
    // painted to a layer and is not repainted by
    // BrowserFrameView::PaintAsActiveChanged. Schedule a re-paint here
    // to update the caption button colors.
@@ -603,7 +605,7 @@ index 8bcc77c6b9a6e0926fa220831cd32773f010d0ae..5547048f8aa9559145ebe717c80c8d91
    if (caption_button_container_->layer()) {
      caption_button_container_->SchedulePaint();
    }
-@@ -277,11 +702,51 @@ gfx::Rect BrowserFrameViewWin::GetWindowBoundsForClientBounds(
+@@ -277,11 +704,51 @@ gfx::Rect BrowserFrameViewWin::GetWindowBoundsForClientBounds(
  }
  
  int BrowserFrameViewWin::NonClientHitTest(const gfx::Point& point) {
@@ -655,7 +657,7 @@ index 8bcc77c6b9a6e0926fa220831cd32773f010d0ae..5547048f8aa9559145ebe717c80c8d91
    // If the point isn't within our bounds, then it's in the native portion of
    // the frame so again Windows can figure it out.
    if (!bounds().Contains(point)) {
-@@ -333,20 +798,33 @@ int BrowserFrameViewWin::NonClientHitTest(const gfx::Point& point) {
+@@ -333,20 +800,33 @@ int BrowserFrameViewWin::NonClientHitTest(const gfx::Point& point) {
      // that the hit target should be top resize since the tabstrip region paints
      // to the top of the frame. If the frame registered a hit for the Top
      // resize, override the client frame target.
@@ -697,7 +699,7 @@ index 8bcc77c6b9a6e0926fa220831cd32773f010d0ae..5547048f8aa9559145ebe717c80c8d91
      }
    }
  
-@@ -405,6 +883,9 @@ void BrowserFrameViewWin::UpdateWindowTitle() {
+@@ -405,6 +885,9 @@ void BrowserFrameViewWin::UpdateWindowTitle() {
    if (window_title_ && window_title_->GetVisible()) {
      window_title_->SchedulePaint();
    }
@@ -707,7 +709,7 @@ index 8bcc77c6b9a6e0926fa220831cd32773f010d0ae..5547048f8aa9559145ebe717c80c8d91
  }
  
  void BrowserFrameViewWin::ResetWindowControls() {
-@@ -414,6 +895,9 @@ void BrowserFrameViewWin::ResetWindowControls() {
+@@ -414,6 +897,9 @@ void BrowserFrameViewWin::ResetWindowControls() {
  
  void BrowserFrameViewWin::OnThemeChanged() {
    BrowserFrameView::OnThemeChanged();
@@ -717,7 +719,7 @@ index 8bcc77c6b9a6e0926fa220831cd32773f010d0ae..5547048f8aa9559145ebe717c80c8d91
  }
  
  gfx::RoundedCornersF BrowserFrameViewWin::GetWindowRoundedCorners() const {
-@@ -462,6 +946,196 @@ bool BrowserFrameViewWin::IsMaximized() const {
+@@ -462,6 +948,196 @@ bool BrowserFrameViewWin::IsMaximized() const {
  ///////////////////////////////////////////////////////////////////////////////
  // BrowserFrameViewWin, views::View overrides:
  
@@ -914,7 +916,7 @@ index 8bcc77c6b9a6e0926fa220831cd32773f010d0ae..5547048f8aa9559145ebe717c80c8d91
  void BrowserFrameViewWin::OnPaint(gfx::Canvas* canvas) {
    TRACE_EVENT0("views.frame", "BrowserFrameViewWin::OnPaint");
    PaintTitlebar(canvas);
-@@ -606,6 +1280,19 @@ bool BrowserFrameViewWin::ShouldShowWindowTitle(TitlebarType type) const {
+@@ -606,6 +1282,19 @@ bool BrowserFrameViewWin::ShouldShowWindowTitle(TitlebarType type) const {
    return GetBrowserView()->ShouldShowWindowTitle();
  }
  
@@ -934,7 +936,7 @@ index 8bcc77c6b9a6e0926fa220831cd32773f010d0ae..5547048f8aa9559145ebe717c80c8d91
  SkColor BrowserFrameViewWin::GetTitlebarColor() const {
    return GetFrameColor(BrowserFrameActiveState::kUseCurrent);
  }
-@@ -727,13 +1414,66 @@ void BrowserFrameViewWin::LayoutTitleBar() {
+@@ -727,13 +1416,66 @@ void BrowserFrameViewWin::LayoutTitleBar() {
  void BrowserFrameViewWin::LayoutCaptionButtons() {
    TRACE_EVENT0("views.frame", "BrowserFrameViewWin::LayoutCaptionButtons");
  
@@ -1004,7 +1006,7 @@ index 8bcc77c6b9a6e0926fa220831cd32773f010d0ae..5547048f8aa9559145ebe717c80c8d91
    const int height =
        !GetBrowserView()->GetWebAppFrameToolbarPreferredSize().IsEmpty()
            ? (TitlebarHeight(false) - WindowTopY())
-@@ -746,6 +1486,9 @@ void BrowserFrameViewWin::LayoutCaptionButtons() {
+@@ -746,6 +1488,9 @@ void BrowserFrameViewWin::LayoutCaptionButtons() {
  
  void BrowserFrameViewWin::LayoutClientView() {
    client_view_bounds_ = GetLocalBounds();
