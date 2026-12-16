@@ -38,7 +38,13 @@ void zan_pion_set_sidebar_corners(int32_t s, int32_t t, int32_t b) { (void)s; (v
 void zan_pion_detach(int32_t s);
 void zan_pion_tick(void) {}
 void zan_pion_set_host_pump(int32_t a) { (void)a; }
-void zan_pion_put_site_icon(const char* k, const char* h, const uint8_t* p, int32_t n) { (void)k; (void)h; (void)p; (void)n; }
+static int g_put_site_icon_calls = 0;
+static int32_t g_put_site_icon_last_len = -1;
+void zan_pion_put_site_icon(const char* k, const char* h, const uint8_t* p, int32_t n) {
+  (void)k; (void)h; (void)p;
+  ++g_put_site_icon_calls;
+  g_put_site_icon_last_len = n;
+}
 void* mb_embed_view(int32_t w) { (void)w; return 0; }
 #if defined(__APPLE__)
 typedef void (*probe_unhandled_key_fn)(int32_t wid, int32_t keycode, int32_t mods);
@@ -350,6 +356,21 @@ int main(void) {
   const ZanInvarHostVtable display_only = {sizeof(ZanInvarHostVtable), 0, 0, 0, 0};
   zan_invar_init(ZAN_INVAR_ABI_VERSION);
   TestDragRects();
+
+  // Site icon payload cap (<= 256 KiB accepted, > 256 KiB rejected):
+  static uint8_t icon_buf[256u * 1024u + 1u];
+  g_put_site_icon_calls = 0;
+  g_put_site_icon_last_len = -1;
+  zan_invar_put_site_icon("p:Default\x1f""github.com", 20, "h1", 2, icon_buf, 256u * 1024u);
+  Check(g_put_site_icon_calls == 1 && g_put_site_icon_last_len == (int32_t)(256u * 1024u),
+        "put_site_icon accepts payload up to 256 KiB");
+  zan_invar_put_site_icon("p:Default\x1f""github.com", 20, "h2", 2, icon_buf, 256u * 1024u + 1u);
+  Check(g_put_site_icon_calls == 1, "put_site_icon rejects payload > 256 KiB");
+  zan_invar_put_site_icon("p:Default\x1f""github.com", 20, "h3", 2, NULL, 16u);
+  Check(g_put_site_icon_calls == 1, "put_site_icon rejects NULL bytes with non-zero len");
+  zan_invar_put_site_icon("p:Default\x1f""*", 11, "", 0, NULL, 0u);
+  Check(g_put_site_icon_calls == 2 && g_put_site_icon_last_len == 0,
+        "put_site_icon still allows 0-byte scope clear");
 
   Check(zan_invar_attach("peek_rail", 9, 1, &vt, (void*)(uintptr_t)7) == 5 && g_pion_lease == 7,
         "a rail's token handed to Pion as its lease");

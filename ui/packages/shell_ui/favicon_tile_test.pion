@@ -159,3 +159,89 @@ test "favicon global FIFO keeps 512 sites and releases the first unreferenced PN
     debug_assert(shell_site_icon_known_scoped("p:fifo-b", "last.example"), "the 513th site must be cached")
   })
 }
+
+test "favicon host key parity, chrome-extension/chrome schemes, port isolation, and UTF-8 monograms" {
+  with_shell_test_cache(["p:ext"], fn() {
+    // 1. 1:1 parity with C++ zan::NormalizeFaviconHostKey:
+    debug_assert(proto::favicon_host_key("chrome-extension://AEBLFDKHHHDC/app/app.html") == "chrome-extension:aeblfdkhhhdc", "chrome-extension scheme normalized")
+    debug_assert(proto::favicon_host_key("chrome-extension:aeblfdkhhhdc") == "chrome-extension:aeblfdkhhhdc", "chrome-extension key idempotent")
+    debug_assert(proto::favicon_host_key("chrome://settings/passwords") == "chrome:settings", "chrome:// normalized")
+    debug_assert(proto::favicon_host_key("chrome://newtab") == "", "chrome://newtab skipped")
+    debug_assert(proto::favicon_host_key("chrome://new-tab-page/") == "", "chrome://new-tab-page skipped")
+    debug_assert(proto::favicon_host_key("http://localhost:3000/app") == "localhost:3000", "non-default localhost port preserved")
+    debug_assert(proto::favicon_host_key("http://localhost:8080/api") == "localhost:8080", "distinct port isolated")
+    debug_assert(proto::favicon_host_key("http://127.0.0.1:8080/") == "127.0.0.1:8080", "IPv4 non-default port preserved")
+    debug_assert(proto::favicon_host_key("http://example.com:80/") == "example.com", "http default port 80 stripped")
+    debug_assert(proto::favicon_host_key("https://www.github.com:443/a") == "github.com", "https default port 443 stripped")
+    debug_assert(proto::favicon_host_key("http://[::1]:8080/a") == "[::1]:8080", "IPv6 non-default port preserved")
+    debug_assert(proto::favicon_host_key("https://[::1]:443/a") == "[::1]", "IPv6 default port 443 stripped")
+    debug_assert(proto::favicon_host_key("https://example.com:80/a") == "example.com:80", "non-default :80 on https preserved")
+    debug_assert(proto::favicon_host_key("example.com:80") == "example.com:80", "bare :80 preserved for idempotency")
+    debug_assert(proto::favicon_host_key("http://example.com:443/a") == "example.com:443", "non-default :443 on http preserved")
+    debug_assert(proto::favicon_host_key("example.com:443") == "example.com:443", "bare :443 preserved for idempotency")
+    debug_assert(proto::favicon_host_key("https://bad host/") == "", "space inside host rejected")
+    debug_assert(proto::favicon_host_key("bad\thost") == "", "tab inside host rejected")
+    debug_assert(proto::favicon_host_key("\u{000C}WWW.A.COM\u{000C}") == "a.com", "form-feed trimmed matching C++")
+
+    // 2. shell_site_host_is_web handles non-default ports and extension/chrome pages:
+    debug_assert(shell_site_host_is_web("http://localhost:3000/app"), "localhost:3000 is web")
+    debug_assert(shell_site_host_is_web("127.0.0.1:8080"), "127.0.0.1:8080 is web")
+    debug_assert(shell_site_host_is_web("chrome-extension://aeblfdk/app.html"), "chrome-extension is iconable")
+    debug_assert(shell_site_host_is_web("chrome://settings/"), "chrome://settings is iconable")
+    debug_assert(!shell_site_host_is_web("chrome://newtab"), "chrome://newtab is not iconable")
+    debug_assert(!shell_site_host_is_web("about:blank"), "about:blank is not iconable")
+
+    // 3. Port isolation and chrome-extension/chrome icon rendering:
+    let p1 = "png-3000".to_bytes()
+    let p2 = "png-8080".to_bytes()
+    let pe = "png-ext".to_bytes()
+    let pc = "png-chrome".to_bytes()
+    shell_site_icon_put_scoped("p:ext", "localhost:3000", "h3000", p1)
+    shell_site_icon_put_scoped("p:ext", "localhost:8080", "h8080", p2)
+    shell_site_icon_put_scoped("p:ext", "chrome-extension:onepass", "hext", pe)
+    shell_site_icon_put_scoped("p:ext", "chrome:settings", "hchr", pc)
+    debug_assert(shell_site_icon_scoped("p:ext", "http://localhost:3000/x") == Some("fvicon:h3000"), "localhost:3000 gets h3000")
+    debug_assert(shell_site_icon_scoped("p:ext", "http://localhost:8080/x") == Some("fvicon:h8080"), "localhost:8080 gets h8080 without collision")
+    debug_assert(shell_site_icon_scoped("p:ext", "chrome-extension://onepass/popup.html") == Some("fvicon:hext"), "extension tab gets real icon")
+    debug_assert(shell_site_icon_scoped("p:ext", "chrome://settings/") == Some("fvicon:hchr"), "chrome://settings gets real icon")
+    debug_assert(shell_site_icon_scoped("p:ext", "settings") is None, "chrome:settings never collides with bare settings")
+
+    // 4. UTF-8 safe monograms (zero U+FFFD, leading punctuation skipped):
+    debug_assert(shell_first_monogram("飞书文档") == "飞", "CJK 3-byte UTF-8 monogram")
+    debug_assert(shell_first_monogram("🚀 Launchpad") == "🚀", "4-byte emoji UTF-8 monogram")
+    debug_assert(shell_first_monogram("[Paper] Attention") == "P", "leading [ skipped")
+    debug_assert(shell_first_monogram("【公告】系统升级") == "公", "leading 【 skipped")
+    debug_assert(shell_first_monogram("  (notes) foo") == "N", "leading space + ( skipped + uppercased")
+    debug_assert(shell_first_monogram("---") == "-", "all-punctuation falls back to first valid codepoint")
+    debug_assert(shell_first_monogram("   ") == "·", "blank falls back to middot")
+    debug_assert(shell_first_monogram("\u{FFFD}Hello") == "H", "leading U+FFFD skipped")
+    debug_assert(shell_first_monogram("\u{FFFD}\u{FFFD}") == "·", "only U+FFFD falls back to middot")
+    debug_assert(shell_first_monogram("\u{FE0F}Alpha") == "A", "standalone leading U+FE0F skipped")
+    debug_assert(shell_first_monogram("\u{FE0E}Beta") == "B", "standalone leading U+FE0E skipped")
+    debug_assert(shell_first_monogram("[\u{FE0F}Paper]") == "P", "leading punct + trailing U+FE0F skipped")
+    debug_assert(shell_first_monogram("•\u{FE0F} 飞书") == "飞", "bullet + U+FE0F skipped before CJK")
+    debug_assert(shell_first_monogram("☀️ Weather") == "☀️", "valid emoji base + U+FE0F preserved")
+    debug_assert(shell_first_monogram("\u{FFFD}\u{FE0F}") == "·", "FFFD + VS16 falls back to middot")
+    debug_assert(shell_site_monogram("chrome:settings") == "S", "chrome: prefix stripped for fallback monogram")
+    debug_assert(shell_site_monogram("www.github.com") == "G", "www. stripped for fallback monogram")
+    debug_assert(shell_site_monogram("飞书.cn") == "飞", "IDN host monogram UTF-8 safe")
+
+    // 5. 65 tiles sharing chrome-extension:<id> stay <= 64 fanout:
+    let t = ui::Tester::tree(fn(root : view::View) -> Unit {
+      for _i in 0..<65 {
+        let _ = shell_favicon_tile(root, fn() { "chrome-extension://onepass/app.html" }, scope_by=fn() { "p:ext" })
+      }
+    }, w=200.0, h=800.0, theme=lg::ui_theme, fanout_limit=0)
+    t.draw()
+    let faults : Array[Int] = []
+    let old_limit = signals::fanout_limit.v
+    let old_hook = signals::on_fanout.v
+    signals::fanout_limit.v = 65
+    signals::on_fanout.v = Some(fn(_loc, n) { faults.push(n) })
+    shell_site_icon_put_scoped("p:ext", "chrome-extension:onepass", "hext2", "png-ext2".to_bytes())
+    signals::fanout_limit.v = old_limit
+    signals::on_fanout.v = old_hook
+    t.dispose()
+    debug_assert(faults.length() == 0, "65 chrome-extension tiles must stay <= 64 fanout")
+  })
+}

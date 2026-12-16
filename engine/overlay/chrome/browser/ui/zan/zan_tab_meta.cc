@@ -10,6 +10,7 @@
 #include <utility>
 #include <vector>
 
+#include "base/functional/bind.h"
 #include "base/no_destructor.h"
 #include "chrome/browser/resource_coordinator/lifecycle_unit_state.mojom.h"
 #include "chrome/browser/resource_coordinator/tab_lifecycle_unit_external.h"
@@ -19,12 +20,20 @@
 #include "components/blocked_content/popup_blocker_tab_helper.h"
 #include "components/favicon/content/content_favicon_driver.h"
 #include "components/zoom/zoom_controller.h"
+#include "content/public/browser/browser_context.h"
 #include "content/public/browser/navigation_controller.h"
 #include "content/public/browser/web_contents.h"
+#include "extensions/browser/extension_registry.h"
+#include "extensions/browser/image_loader.h"
+#include "extensions/common/extension.h"
+#include "skia/ext/image_operations.h"
 #include "third_party/blink/public/common/page/page_zoom.h"
 #include "third_party/skia/include/core/SkBitmap.h"
 #include "ui/gfx/codec/png_codec.h"
+#include "ui/gfx/geometry/size.h"
 #include "ui/gfx/image/image.h"
+#include "ui/gfx/image/image_skia.h"
+#include "ui/gfx/image/image_skia_rep.h"
 #include "url/gurl.h"
 
 namespace zan {
@@ -42,6 +51,7 @@ struct FaviconSourceGen {
 struct FaviconPushCache {
   FaviconFifoMap pushed;
   std::unordered_map<uintptr_t, FaviconSourceGen> last_gen_by_source;
+  ExtensionIconFlightTracker ext_flights;
 };
 
 FaviconPushCache& GetFaviconPushCache() {
@@ -52,7 +62,9 @@ FaviconPushCache& GetFaviconPushCache() {
   unsigned current = (ZanInvarLoader::Get()->is_loaded() ? 1u : 0u) |
                      (ZanInvarLoader::RemoteIfLoaded() ? 2u : 0u);
   if (recipients != current) {
-    *cache = FaviconPushCache();
+    cache->pushed = FaviconFifoMap();
+    cache->last_gen_by_source.clear();
+    cache->ext_flights.InvalidateAll();
     recipients = current;
   }
 #endif
@@ -98,16 +110,59 @@ bool IsFaviconHostCached(const std::string& scope,
   return GetFaviconPushCache().pushed.Contains(cache_key);
 }
 
+SkBitmap ExtractBestFaviconBitmap(const gfx::Image& image) {
+  if (image.IsEmpty()) return SkBitmap();
+  const gfx::ImageSkia skia = image.AsImageSkia();
+  if (!skia.isNull()) {
+    SkBitmap best; float best_scale = 0.0f; int64_t best_area = 0;
+    for (const gfx::ImageSkiaRep& rep : skia.image_reps()) {
+      if (rep.is_null()) continue;
+      const SkBitmap& bmp = rep.GetBitmap();
+      if (bmp.drawsNothing() || bmp.width() <= 0 || bmp.height() <= 0) continue;
+      const int64_t area = int64_t{bmp.width()} * bmp.height();
+      if (best.drawsNothing() || rep.scale() > best_scale || (rep.scale() == best_scale && area > best_area)) {
+        best = bmp; best_scale = rep.scale(); best_area = area;
+      }
+    }
+    if (!best.drawsNothing()) return best;
+  }
+  return image.AsBitmap();
+}
+
+SkBitmap ResizeFaviconBitmapForPush(const SkBitmap& bitmap) {
+  if (bitmap.drawsNothing()) return SkBitmap();
+  const FaviconDimensions d = ComputeFaviconTargetSize(bitmap.width(), bitmap.height());
+  return !d.valid ? SkBitmap() : (d.needs_resize ? skia::ImageOperations::Resize(bitmap, skia::ImageOperations::RESIZE_BOX, d.width, d.height) : bitmap);
+}
+
+void RequestExtensionFaviconAsync(content::BrowserContext* ctx, const std::string& scope,
+                                  const std::string& host_key, base::OnceClosure on_async_pushed) {
+  if (!ctx || !host_key.starts_with("chrome-extension:") || IsFaviconHostCached(scope, host_key)) return;
+  auto* registry = extensions::ExtensionRegistry::Get(ctx);
+  const auto* ext = registry ? registry->enabled_extensions().GetByID(host_key.substr(17)) : nullptr;
+  auto* loader = ext ? extensions::ImageLoader::Get(ctx) : nullptr;
+  if (!loader) return;
+  const uint64_t gen = GetFaviconPushCache().ext_flights.TryBegin(scope, host_key);
+  if (gen == 0) return;
+  loader->LoadImageAtEveryScaleFactorAsync(
+      ext, gfx::Size(32, 32),
+      base::BindOnce([](std::string sc, std::string hk, uint64_t req_gen, base::OnceClosure on_pushed, const gfx::Image& img) {
+        if (!GetFaviconPushCache().ext_flights.Complete(sc, hk, req_gen)) return;
+        if (!img.IsEmpty() && PushFaviconBitmapIfChanged(sc, hk, ExtractBestFaviconBitmap(img), 0, false) && on_pushed)
+          std::move(on_pushed).Run();
+      }, scope, host_key, gen, std::move(on_async_pushed)));
+}
+
 bool PushFaviconBitmapIfChanged(const std::string& scope,
                                 const std::string& host_key,
                                 const SkBitmap& bitmap,
                                 uintptr_t source_key,
                                 bool overwrite_existing) {
   const std::string cache_key = MakeScopedFaviconKey(scope, host_key);
-  if (cache_key.empty() || bitmap.drawsNothing() || bitmap.width() <= 0 ||
-      bitmap.height() <= 0 || bitmap.width() > 512 || bitmap.height() > 512) {
-    return false;
-  }
+  const FaviconDimensions dims =
+      bitmap.drawsNothing() ? FaviconDimensions{}
+                            : ComputeFaviconTargetSize(bitmap.width(), bitmap.height());
+  if (cache_key.empty() || !dims.valid) return false;
   ZanInvarLoader* loader = ZanInvarLoader::Get();
 #if BUILDFLAG(IS_MAC)
   ZanInvarLoader* remote = ZanInvarLoader::RemoteIfLoaded();
@@ -120,79 +175,64 @@ bool PushFaviconBitmapIfChanged(const std::string& scope,
   }
 
   auto& cache = GetFaviconPushCache();
-  if (!overwrite_existing && cache.pushed.Contains(cache_key)) {
-    return false;
-  }
+  if (!overwrite_existing && cache.pushed.Contains(cache_key)) return false;
 
   const uint32_t gen_id = bitmap.getGenerationID();
   if (source_key != 0 && gen_id != 0) {
     if (auto it = cache.last_gen_by_source.find(source_key);
         it != cache.last_gen_by_source.end() &&
-        it->second.cache_key == cache_key && it->second.gen_id == gen_id) {
-      if (cache.pushed.Matches(cache_key, it->second.hash_hex)) {
-        return false;
-      }
+        it->second.cache_key == cache_key && it->second.gen_id == gen_id &&
+        cache.pushed.Matches(cache_key, it->second.hash_hex)) {
+      return false;
     }
   }
 
+  SkBitmap src = dims.needs_resize
+                     ? skia::ImageOperations::Resize(bitmap, skia::ImageOperations::RESIZE_BOX, dims.width, dims.height)
+                     : bitmap;
+  if (src.drawsNothing()) return false;
   std::optional<std::vector<uint8_t>> png =
-      gfx::PNGCodec::FastEncodeBGRASkBitmap(bitmap,
-                                            /*discard_transparency=*/false);
-  if (!png || png->empty()) {
-    return false;
-  }
-  const std::string hash_hex =
-      ComputeFaviconHash64Hex(std::span<const uint8_t>(*png));
+      gfx::PNGCodec::FastEncodeBGRASkBitmap(src, /*discard_transparency=*/false);
+  if (!png || png->empty() || png->size() > kMaxFaviconPushPngBytes) return false;
+  const std::string hash_hex = ComputeFaviconHash64Hex(std::span<const uint8_t>(*png));
 
   if (source_key != 0 && gen_id != 0) {
     if (cache.last_gen_by_source.size() >= kMaxCachedFaviconEntries &&
         !cache.last_gen_by_source.contains(source_key)) {
       cache.last_gen_by_source.clear();
     }
-    cache.last_gen_by_source[source_key] =
-        FaviconSourceGen{cache_key, gen_id, hash_hex};
+    cache.last_gen_by_source[source_key] = FaviconSourceGen{cache_key, gen_id, hash_hex};
   }
-
-  if (!cache.pushed.RecordAndShouldPush(cache_key, hash_hex,
-                                        overwrite_existing)) {
-    return false;
-  }
+  if (!cache.pushed.RecordAndShouldPush(cache_key, hash_hex, overwrite_existing)) return false;
   for (auto* target : {loader, remote}) {
-    if (!target || !target->is_loaded() || !target->put_site_icon())
-      continue;
-    target->put_site_icon()(cache_key.data(),
-                          static_cast<uint32_t>(cache_key.size()),
-                          hash_hex.data(),
-                          static_cast<uint32_t>(hash_hex.size()), png->data(),
-                          static_cast<uint32_t>(png->size()));
+    if (!target || !target->is_loaded() || !target->put_site_icon()) continue;
+    target->put_site_icon()(cache_key.data(), static_cast<uint32_t>(cache_key.size()),
+                            hash_hex.data(), static_cast<uint32_t>(hash_hex.size()),
+                            png->data(), static_cast<uint32_t>(png->size()));
   }
   return true;
 }
 
-bool SyncFaviconForWebContents(content::WebContents* wc,
-                               const std::string& scope) {
-  if (!wc) {
-    return false;
-  }
-  const GURL& url = wc->GetLastCommittedURL();
-  if (!url.is_valid() || !url.SchemeIsHTTPOrHTTPS()) {
-    return false;
-  }
-  const std::string host_key = NormalizeFaviconHostKey(url.spec());
-  if (host_key.empty()) {
-    return false;
-  }
+bool SyncFaviconForWebContents(content::WebContents* wc, const std::string& scope, base::OnceClosure on_async_pushed) {
+  if (!wc) return false;
   auto* driver = favicon::ContentFaviconDriver::FromWebContents(wc);
-  if (!driver || !driver->FaviconIsValid()) {
-    return false;
+  GURL url = wc->GetLastCommittedURL();
+  if (!url.is_valid() || url.is_empty()) {
+    if (const GURL& vis = wc->GetVisibleURL();
+        vis.is_valid() && ((driver && driver->FaviconIsValid()) || vis.SchemeIs("chrome-extension")))
+      url = vis;
   }
-  const gfx::Image img = driver->GetFavicon();
-  if (img.IsEmpty()) {
+  if (!url.is_valid() || (!url.SchemeIsHTTPOrHTTPS() && !url.SchemeIs("chrome-extension") && !url.SchemeIs("chrome")))
     return false;
+  const std::string hk = NormalizeFaviconHostKey(url.spec());
+  if (hk.empty()) return false;
+  if (driver && driver->FaviconIsValid()) {
+    if (const gfx::Image img = driver->GetFavicon(); !img.IsEmpty())
+      return PushFaviconBitmapIfChanged(scope, hk, ExtractBestFaviconBitmap(img), reinterpret_cast<uintptr_t>(wc), true);
   }
-  return PushFaviconBitmapIfChanged(scope, host_key, img.AsBitmap(),
-                                    reinterpret_cast<uintptr_t>(wc),
-                                    /*overwrite_existing=*/true);
+  if (url.SchemeIs("chrome-extension"))
+    RequestExtensionFaviconAsync(wc->GetBrowserContext(), scope, hk, std::move(on_async_pushed));
+  return false;
 }
 
 void ForgetFaviconSource(const content::WebContents* wc) {
@@ -218,6 +258,7 @@ void ForgetFaviconScope(const std::string& scope) {
       ++it;
     }
   }
+  cache.ext_flights.InvalidateScope(scope);
   ZanInvarLoader* loader = ZanInvarLoader::Get();
 #if BUILDFLAG(IS_MAC)
   ZanInvarLoader* remote = ZanInvarLoader::RemoteIfLoaded();

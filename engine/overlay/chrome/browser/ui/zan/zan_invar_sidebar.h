@@ -16,7 +16,6 @@
 #include "base/memory/raw_ptr_exclusion.h"
 #include "base/memory/weak_ptr.h"
 #include "base/scoped_observation.h"
-#include "base/task/cancelable_task_tracker.h"
 #include "base/timer/timer.h"
 #include "base/values.h"
 #include "build/build_config.h"
@@ -54,10 +53,6 @@ namespace tabs {
 class VerticalTabStripStateController;
 }
 
-namespace favicon_base {
-struct FaviconImageResult;
-}
-
 namespace views {
 class NativeViewHost;
 class View;
@@ -75,6 +70,7 @@ class ZanBoostManager;
 class ZanDownloadObserver;
 class ZanDragCardWidget;
 class ZanExtensionsBridge;
+class ZanFaviconFetcher;
 class ZanOmniboxSession;
 class ZanShellView;
 
@@ -469,12 +465,11 @@ class ZanInvarSidebar : public TabStripModelObserver,
                             const std::string& pid,
                             std::string* err) const;
   std::string GetFaviconScopeKey() const;
+  void EnsureFaviconFetcher();
+  void OnAsyncFaviconPushed();
   void SyncAllOpenTabFavicons();
   void PrefetchStoredFavicons();
   void PrefetchFaviconsForMatchList(const base::ListValue& matches);
-  void OnStoredFaviconFetched(std::string scope,
-                              std::string host_key,
-                              const favicon_base::FaviconImageResult& result);
   void DetachSurface();
 
   raw_ptr<ZanShellView> shell_view_;
@@ -588,9 +583,7 @@ class ZanInvarSidebar : public TabStripModelObserver,
       active_content_settings_observer_;
   std::unique_ptr<ActiveZoomObserver> active_zoom_observer_;
   std::set<std::string> restoring_archive_ids_;
-  std::set<std::string> requested_favicon_hosts_;
-  std::set<std::string> requested_omnibox_favicon_urls_;
-  base::CancelableTaskTracker favicon_task_tracker_;
+  std::unique_ptr<ZanFaviconFetcher> favicon_fetcher_;
   std::unique_ptr<ZanOmniboxSession> omnibox_session_;
   std::unique_ptr<ZanExtensionsBridge> extensions_bridge_;
   std::unique_ptr<ZanDownloadObserver> download_observer_;

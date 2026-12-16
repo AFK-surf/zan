@@ -574,11 +574,13 @@ void TestFaviconHostKeyAndHashParity() {
   assert(NormalizeFaviconHostKey("https://www.bilibili.com/video/BV1xx/") == "bilibili.com");
   assert(NormalizeFaviconHostKey("HTTPS://WWW.GitHub.COM:443/AFK-surf/zan?q=1#top") == "github.com");
   assert(NormalizeFaviconHostKey("https://user:pass@accounts.google.com./signin") == "accounts.google.com");
-  assert(NormalizeFaviconHostKey("http://[::1]:8080/test") == "[::1]");
+  assert(NormalizeFaviconHostKey("http://[::1]:8080/test") == "[::1]:8080");
   assert(NormalizeFaviconHostKey("https://www./") == "www");
   assert(NormalizeFaviconHostKey("https://www.a/path") == "a");
   assert(NormalizeFaviconHostKey("https://www.www.example.com/") == "www.example.com");
-  assert(NormalizeFaviconHostKey("chrome://settings/") == "");
+  assert(NormalizeFaviconHostKey("chrome://settings/") == "chrome:settings");
+  assert(NormalizeFaviconHostKey("chrome://newtab/") == "");
+  assert(NormalizeFaviconHostKey("chrome-extension://AEBLFDK/app.html") == "chrome-extension:aeblfdk");
   assert(NormalizeFaviconHostKey("about:blank") == "");
   assert(NormalizeFaviconHostKey("file:///tmp/index.html") == "");
   assert(NormalizeFaviconHostKey("   ") == "");

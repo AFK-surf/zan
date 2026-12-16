@@ -155,7 +155,9 @@ class ZanInvarSidebar : public TabStripModelObserver {
     ZanInvarSidebar* GetWeakPtr() { return sidebar; }
   } weak_factory_{this};
   int GetFaviconScopeKey() { return 0; }
-  bool SyncFaviconForWebContents(tabs::TabInterface*, int) { return false; }
+  void OnAsyncFaviconPushed() {}
+  template <class... Args>
+  bool SyncFaviconForWebContents(tabs::TabInterface*, int, Args&&...) { return false; }
   struct MockModel {
     static constexpr int kNoTab = -1;
     int count() const { return 0; }
