@@ -500,3 +500,451 @@
   color: var(--ink);
 }
 .display-s { font-size: clamp(34px, 3.4vw, 44px); }
+
+.evening {
+  --night: #271345;
+  --cream: #fff2cb;
+  --cream-2: rgba(255, 242, 203, 0.84);
+  --wire: rgba(255, 242, 203, 0.3);
+  --ev-gutter: clamp(20px, 3.5vw, 80px);
+  --ev-max: 1280px;
+  /* Zan's frame (Zen's --zen-main-browser-background) and the page card on it */
+  --frame: rgb(235, 235, 235);
+  --card-edge: rgba(0, 0, 0, 0.08);
+  /* Peek's header (peek_rail.pion), light */
+  --pk-bg: #fff; --pk-div: #f2f2f2; --pk-host: #1d1f23; --pk-path: #71757d; --pk-icon: #33363c;
+  --pk-hover: rgba(0, 0, 0, 0.055);
+  /* Zan's accent where it lights a control */
+  --zn-accent: #7c1f83;
+  --zn-accent-ink: #7c1f83;
+  position: relative;
+  overflow: clip;
+  background: #0c0473;
+  color: var(--cream);
+}
+@media (prefers-color-scheme: dark) {
+  .evening {
+    --frame: #1b1b1b;
+    --card-edge: rgba(255, 255, 255, 0.08);
+    --pk-bg: #1b1d1f; --pk-div: #2a2c2f; --pk-host: #e5e7eb; --pk-path: #81858c; --pk-icon: #b8bcc4;
+    --pk-hover: rgba(255, 255, 255, 0.08);
+    --zn-accent: #9b3aa3;
+    --zn-accent-ink: #e4b8ea;
+  }
+}
+.evening :focus-visible { outline-color: #ffd681; }
+.evening .ic { width: 16px; height: 16px; flex: none; fill: none; stroke: currentColor; stroke-width: 1.5; stroke-linecap: round; stroke-linejoin: round; }
+
+
+/* ── Zan's window, at its own sizes (shell_style.pion: pt = CSS px) ─────── */
+.zn {
+  position: relative;
+  display: grid;
+  grid-template-columns: 240px minmax(0, 1fr);
+  /* the page sits 8px off the sidebar, as in the tour above (.zw-page's inset): 10px from the tabs' edge */
+  column-gap: 8px;
+  height: clamp(560px, 86svh, 800px);
+  padding: 8px 8px 8px 0;
+  /* concentric: the page 8 in from the frame's edge, so 12 inside a 20 */
+  border-radius: 20px;
+  background: var(--frame);
+  color: var(--zw-ink);
+  font: 400 13.75px/1.2 var(--font);
+  box-shadow: 0 0 0 0.5px rgba(0, 0, 0, 0.4), 0 2px 6px rgba(8, 2, 24, 0.25), 0 32px 90px rgba(8, 2, 24, 0.55);
+  isolation: isolate;
+}
+.zn-side { display: flex; flex-direction: column; min-width: 0; padding: 0 2px 0 6px; margin-top: -8px; }
+.zn-top { display: flex; align-items: center; height: 40px; flex: none; color: var(--zw-ink-2); }
+.zn-top .ic { box-sizing: content-box; padding: 8px 6px; }
+.zn-top .ic:first-of-type { margin-left: auto; }
+.zn-lights { display: flex; gap: 8px; padding: 3px 0 0 8px; }
+.zn-lights i { width: 12px; height: 12px; border-radius: 50%; background: #ff5f57; box-shadow: inset 0 0 0 0.5px rgba(0, 0, 0, 0.18); }
+.zn-lights i + i { background: #febc2e; }
+.zn-lights i + i + i { background: #28c840; }
+.zn-addr {
+  display: flex;
+  align-items: center;
+  height: 36px;
+  margin: 2px 0 10px;
+  padding: 0 10px;
+  border-radius: 12px;
+  background: var(--zw-wash);
+  font-weight: 500;
+  white-space: nowrap;
+  overflow: hidden;
+}
+.zn-space { padding: 4px 10px 6px; color: var(--zw-ink-2); font-size: 12px; font-weight: 600; }
+.zn-tab {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  height: 36px;
+  margin: 2px 0;
+  padding: 0 8px 0 10px;
+  border-radius: 12px;
+  white-space: nowrap;
+}
+/* a title fades out only where it runs on: the fade is over its own 24px of room past the words */
+.zn-tab > span { min-width: 0; padding-right: 24px; overflow: hidden; white-space: nowrap; -webkit-mask-image: linear-gradient(90deg, #000 calc(100% - 24px), transparent); mask-image: linear-gradient(90deg, #000 calc(100% - 24px), transparent); }
+.zn-tab img { width: 16px; height: 16px; flex: none; border-radius: 3px; }
+.zn-tab.on { background: var(--zw-sel); box-shadow: var(--zw-lift); }
+.zn-new { color: var(--zw-ink-2); }
+.zn-page {
+  position: relative;
+  min-width: 0;
+  overflow: hidden;
+  border-radius: 12px;
+  background: #fff;
+  box-shadow: 0 0 0 0.5px var(--card-edge), 0 1px 3px rgba(0, 0, 0, 0.08);
+  isolation: isolate;
+}
+.zn-page > picture img, .zn-page > img { display: block; width: 100%; height: 100%; object-fit: cover; object-position: 50% 0; }
+
+/* ── Peek: the Comma blog, set in HTML; each post opens over it ───────── */
+.cm {
+  --cm-blue: #1040f2;
+  height: 100%;
+  overflow: hidden;
+  padding: 0 32px;
+  container-type: inline-size;
+  background: #fff;
+  color: #111;
+  font: 400 16px/1.5 "Suisse Site", "Suisse Fallback", -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+}
+.cm-bar { display: flex; align-items: center; gap: 24px; height: 52px; font-size: 15px; color: #555; }
+.cm-bar > img { width: 24px; height: 24px; }
+.cm-nav { display: flex; gap: 24px; margin: 0 auto; white-space: nowrap; }
+.cm-nav b { font-weight: 400; color: #111; }
+.cm-gh { display: flex; align-items: center; gap: 6px; height: 30px; padding: 0 12px; border-radius: 99px; box-shadow: inset 0 0 0 1px #e2e2e2; color: #111; font-size: 13px; font-weight: 600; }
+.cm-gh svg { width: 15px; height: 15px; }
+.cm-gh .cm-star { width: 13px; fill: #f5b301; }
+.cm-go { display: grid; place-items: center; height: 30px; padding: 0 12px; border-radius: 99px; background: var(--cm-blue); color: #fff; font-size: 13px; font-weight: 600; white-space: nowrap; }
+.cm-h { margin: 72px 0 0; font-size: 36px; font-weight: 500; line-height: 1.15; letter-spacing: -0.02em; }
+.cm-sub { margin: 10px 0 0; color: #444; }
+.cm-lead { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1.25fr); gap: 56px; align-items: center; margin-top: 48px; padding-top: 48px; border-top: 1px solid #e8e8e8; }
+.cm-date { margin: 0; color: #666; font-size: 14px; }
+.cm h4 { margin: 10px 0 0; font-weight: 500; letter-spacing: -0.015em; }
+.cm-lead h4 { font-size: 34px; line-height: 1.15; }
+.cm-lead h4 + p { margin: 16px 0 0; color: #333; }
+.cm-more { margin: 20px 0 0; color: var(--cm-blue); font-size: 15px; font-weight: 500; }
+.cm-lead img, .cm-grid img { display: block; width: 100%; height: auto; border-radius: 12px; }
+.cm-tabs { display: flex; gap: 8px; margin: 56px 0 0; font-size: 15px; color: #444; white-space: nowrap; }
+.cm-tabs > * { padding: 7px 14px; border-radius: 99px; }
+.cm-tabs b { font-weight: 400; color: #111; background: #f2f2f2; }
+.cm-grid { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 24px; margin: 28px 0 0; padding: 0; list-style: none; }
+.cm-grid .cm-date { margin-top: 20px; }
+.cm-grid h4 { margin-top: 6px; font-size: 17px; line-height: 1.4; }
+.peek-link {
+  padding: 0;
+  border: 0;
+  background: none;
+  font: inherit;
+  letter-spacing: inherit;
+  text-align: inherit;
+  color: inherit;
+  text-decoration: underline 1.5px transparent;
+  text-underline-offset: 0.16em;
+  cursor: pointer;
+  transition: text-decoration-color 150ms var(--ease-ui), color 150ms var(--ease-ui);
+}
+.peek-link:hover { color: var(--cm-blue); text-decoration-color: currentColor; }
+.cm .peek-link:focus-visible { outline: 2px solid var(--cm-blue); outline-offset: 3px; border-radius: 4px; }
+@container (max-width: 760px) {
+  .cm-nav, .cm-gh { display: none; }
+  .cm-bar { justify-content: space-between; }
+  .cm-h { margin-top: 36px; font-size: 30px; }
+  .cm-lead { grid-template-columns: minmax(0, 1fr); gap: 24px; margin-top: 28px; padding-top: 28px; }
+  .cm-lead h4 { font-size: 28px; }
+  .cm-tabs { margin-top: 32px; overflow: hidden; }
+  .cm-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 16px; }
+}
+@container (max-width: 420px) {
+  .cm { padding: 0 18px; }
+  .cm-grid { grid-template-columns: minmax(0, 1fr); }
+}
+
+/* The page dims under an open Peek */
+.zn-page::after { content: ""; position: absolute; inset: 0; z-index: 2; background: rgba(12, 6, 28, 0.32); opacity: 0; pointer-events: none; transition: opacity 250ms var(--ease-ui); }
+.try-peek:has(.peek:popover-open) .zn-page::after { opacity: 1; }
+
+/* Peek: Zan's 41pt header over the page as it opens (peek_rail.pion) */
+.peek {
+  width: min(880px, calc(100% - 32px));
+  max-height: calc(100% - 32px);
+  padding: 0;
+  border: 0;
+  border-radius: 12px;
+  overflow: auto;
+  overscroll-behavior: contain;
+  background: var(--pk-bg);
+  color: var(--zw-card-ink);
+  font: 400 14px/1.45 var(--font);
+  box-shadow: 0 0 0 0.5px rgba(0, 0, 0, 0.2), 0 24px 64px rgba(12, 6, 28, 0.45);
+}
+.peek-js .peek { position: absolute; inset: auto; margin: 0; max-height: none; transform-origin: var(--ox, 50%) var(--oy, 0); }
+.peek::backdrop { background: transparent; }
+.peek header {
+  position: sticky;
+  top: 0;
+  z-index: 1;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  height: 41px;
+  padding: 0 6px 1px 10px;
+  border-bottom: 1px solid var(--pk-div);
+  background: var(--pk-bg);
+  color: var(--pk-icon);
+}
+.pk-wire { display: flex; gap: 12px; padding: 0 6px; opacity: 0.38; }
+.pk-wire .ic { width: 15px; height: 15px; }
+.pk-url { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--pk-path); font-size: 13px; }
+.pk-url b { color: var(--pk-host); font-weight: 500; }
+.peek header button { display: grid; place-items: center; width: 28px; height: 28px; padding: 0; border: 0; border-radius: 7px; background: none; color: inherit; cursor: pointer; }
+.peek header button:hover { background: var(--pk-hover); }
+.peek header button .ic { width: 15px; height: 15px; }
+.peek img { display: block; width: 100%; height: auto; background: #fff; }
+@media (prefers-reduced-motion: no-preference) {
+  .peek:popover-open { animation: unfold 300ms var(--ease); }
+}
+@keyframes unfold { from { opacity: 0; scale: 0.4; } }
+
+/* What it is underneath, as night falls: three facts a row each, set large, between lines drawn like the windows
+   above. Each has its mark in line; the updates' row draws the one measured Windows delta against the whole
+   download, to length (15.7 of 216 MB is 7.27%): the whole in line, what actually downloads solid. */
+.spec {
+  --wire: rgba(255, 242, 203, 0.32);
+  position: relative;
+  display: grid;
+  max-width: none;
+  margin: 0;
+  padding: clamp(16px, 2vw, 40px) var(--ev-gutter) clamp(88px, 9vw, 160px);
+  background:
+    radial-gradient(1.5px 1.5px at 12% calc(100% - 64px), #fcf5c1 50%, transparent),
+    radial-gradient(1px 1px at 31% calc(100% - 28px), #fcf5c1 50%, transparent),
+    radial-gradient(1.5px 1.5px at 58% calc(100% - 52px), #fcf5c1 50%, transparent),
+    radial-gradient(1px 1px at 77% calc(100% - 20px), #fcf5c1 50%, transparent),
+    radial-gradient(1.2px 1.2px at 91% calc(100% - 70px), #fcf5c1 50%, transparent),
+    linear-gradient(#320a7e, #0c0473);
+}
+.spec > div {
+  display: grid;
+  grid-template-columns: minmax(0, 5fr) minmax(0, 7fr);
+  column-gap: clamp(24px, 4vw, 80px);
+  align-items: start;
+  width: 100%;
+  max-width: 1480px;
+  margin: 0 auto;
+  padding-block: clamp(28px, 3.4vw, 52px);
+  border-top: 1.5px solid var(--wire);
+  box-sizing: border-box;
+}
+.spec > div:last-child { border-bottom: 1.5px solid var(--wire); }
+.spec dt { display: flex; align-items: center; gap: clamp(14px, 1.4vw, 22px); font-size: clamp(26px, 3vw, 48px); font-weight: 750; line-height: 1.05; letter-spacing: -0.015em; color: #ffa069; }
+.spec-ic { flex: none; width: 1.1em; height: 1.1em; fill: none; stroke: #fff2cb; stroke-width: 1.25; stroke-linecap: round; stroke-linejoin: round; opacity: 0.8; }
+.spec dd { margin: 0; max-width: 34ch; color: rgba(255, 242, 203, 0.88); font: 400 clamp(18px, 1.55vw, 24px)/1.45 var(--text); text-wrap: pretty; }
+.delta { display: grid; grid-template-columns: auto minmax(0, 1fr); align-items: end; gap: 10px 20px; margin-top: clamp(22px, 2.4vw, 36px); max-width: 640px; }
+.d-box { position: relative; grid-column: 1 / -1; grid-row: 2; display: block; height: clamp(44px, 4vw, 60px); border-radius: 10px; box-shadow: inset 0 0 0 1.5px var(--wire); }
+.d-box span { position: absolute; right: 14px; top: 50%; translate: 0 -50%; color: rgba(255, 242, 203, 0.7); font: 500 13px/1 var(--text); }
+.d-part { position: absolute; left: 0; top: 0; bottom: 0; width: 7.27%; min-width: 6px; border-radius: 10px 4px 4px 10px; background: #ffa069; }
+.d-say { grid-row: 1; grid-column: 1 / -1; display: grid; grid-template-columns: auto minmax(0, 24ch); align-items: end; gap: 4px 16px; font: 400 14px/1.4 var(--text); color: rgba(255, 242, 203, 0.75); }
+.d-say b { color: #ffa069; font: 400 clamp(40px, 4vw, 64px)/0.9 var(--display); }
+
+/* Mid widths: the sidebar goes compact where the page needs the room */
+@media (max-width: 1099px) {
+  .try-peek .zn { grid-template-columns: minmax(0, 1fr); padding-left: 8px; }
+  .try-peek .zn-side { display: none; }
+}
+
+/* Phones: the page is a scaled-down preview of the desktop window, the controls stay full size,
+   and what you change and what it does share one screen. */
+@media (max-width: 760px) {
+  .zn { height: auto; }
+  .try-peek .zn-page { height: min(560px, 74svh); }
+  .spec > div { grid-template-columns: minmax(0, 1fr); row-gap: 14px; }
+}
+
+
+/* ── The evening, staged: one scene a screen, the light going as you go ──────────────────────────────────────
+   Each scene has its own ground, from the horizon's amber down to the violet of the night below; the next one rises
+   over it on the horizon's curve. Zan's chrome is drawn in line on that ground and what you try is solid. */
+.try[data-scene=peek], .ev-run[data-on=peek] .ev-say { --g: #fb9719; --g2: #c45a00; --say: #251144; --rim: #ffc460; }
+/* One line color a scene: the ink mixed into the ground, opaque, so every stroke of a window drawn in line (its edge,
+   lights, address field, tools) is the same color over the ground, a gradient or a shadow; the quieter words likewise. */
+.try[data-scene], .ev-run[data-on] .ev-say {
+  --wire: color-mix(in srgb, var(--say) 46%, var(--g));
+  --say-2: color-mix(in srgb, var(--say) 82%, var(--g));
+}
+
+.ev-run { position: relative; }
+.try {
+  --arc-h: clamp(28px, 4.5vw, 72px);
+  position: relative;
+  isolation: isolate;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: clamp(24px, 3vw, 40px);
+  padding: clamp(64px, 8vw, 112px) var(--ev-gutter);
+  background: var(--g);
+  color: var(--say);
+}
+/* the next scene comes up over the last on the horizon's curve, with its rim of light */
+.try + .try::before {
+  content: "";
+  position: absolute;
+  left: -30%;
+  right: -30%;
+  top: calc(var(--arc-h) * -1);
+  z-index: -1;
+  height: calc(var(--arc-h) * 2);
+  border-radius: 50% 50% 0 0 / 100% 100% 0 0;
+  background: var(--g);
+  box-shadow: 0 -2px 0 var(--rim);
+  pointer-events: none;
+}
+.try-head { max-width: var(--ev-max); width: 100%; margin: 0 auto; }
+.say {
+  margin: 0;
+  font: 400 clamp(48px, 6vw, 96px)/0.9 var(--display);
+  text-transform: uppercase;
+  letter-spacing: 0;
+  color: var(--say);
+  text-shadow: 0.035em 0.045em 0 var(--g2);
+  text-wrap: balance;
+}
+.say:focus { outline: none; }
+.try-copy, .try-how { margin: 0; max-width: 34ch; font-family: var(--text); font-size: clamp(17px, 1.3vw, 20px); line-height: 1.45; color: var(--say-2); text-wrap: pretty; }
+.try-copy { margin-top: clamp(16px, 1.6vw, 24px); }
+.try-how { margin-top: 12px; color: var(--say); font-weight: 600; }
+.try-how .js-how { font-weight: inherit; }
+.evening .stage { position: relative; width: 100%; max-width: var(--ev-max); margin: 0 auto; }
+.evening { --win-h: 620px; }
+.evening :focus-visible { outline-color: var(--say); }
+
+/* After the scenes: what it is underneath, as night falls */
+
+/* Zan's chrome in line: the frame, its lights and the sidebar drawn on the scene's ground. */
+.try .zn:not(.zn-theme) {
+  --zw-ink: var(--say);
+  --zw-ink-2: var(--say-2);
+  /* the tab that is open: the same line as every other, told apart by a breath of ink inside and its weight */
+  --zw-lift: inset 0 0 0 1.5px var(--wire);
+  --zw-sel: color-mix(in srgb, var(--say) 9%, transparent);
+  --zw-wash: transparent;
+  background: none;
+  box-shadow: inset 0 0 0 1.5px var(--wire);
+}
+.try .zn:not(.zn-theme) .zn-lights i { background: none; box-shadow: inset 0 0 0 1.5px var(--wire); }
+.try .zn:not(.zn-theme) .zn-addr { box-shadow: inset 0 0 0 1.5px var(--wire); }
+.try .zn:not(.zn-theme) :is(.zn-top, .zn-new .ic) { color: var(--wire); }
+.try .zn:not(.zn-theme) .zn-tab.on { font-weight: 600; }
+/* the page's shadow falls below it, not sideways over the sidebar's lines */
+.try .zn-page { box-shadow: 0 0 0 0.5px rgba(0, 0, 0, 0.2), 0 2px 6px rgba(20, 4, 40, 0.14), 0 40px 44px -32px rgba(20, 4, 40, 0.5); }
+
+/* Wide and tall enough: the words at the left, the scene beside them, one screen each. */
+@media (min-width: 1024px) and (min-height: 640px) {
+  .evening {
+    --say-w: clamp(300px, 25vw, 520px);
+    --col-gap: clamp(32px, 3vw, 80px);
+    /* past the widest window the words and the scene keep together in the middle */
+    --lead: max(var(--ev-gutter), calc((100% - var(--say-w) - var(--col-gap) - 1480px) / 2));
+  }
+  .try {
+    padding-inline: var(--lead);
+    grid-template-columns: var(--say-w) minmax(0, 1fr);
+    column-gap: var(--col-gap);
+    align-items: center;
+    /* one screen each, exactly: the room above, the window, and below it the next scene's rise (lower on a short
+       screen) with a little air, all out of the same height, so a scene never runs into the next */
+    --pad-t: clamp(20px, 5svh, 64px);
+    --pad-b: clamp(12px, 3svh, 40px);
+    --arc-h: min(clamp(28px, 4.5vw, 72px), 7svh);
+    --win-h: min(calc(100svh - var(--pad-t) - var(--pad-b) - var(--arc-h)), 880px);
+    box-sizing: border-box;
+    height: 100svh;
+    min-height: 0;
+    padding-block: var(--pad-t) calc(var(--arc-h) + var(--pad-b));
+  }
+  .try-head { margin: 0; }
+  .try > .stage { max-width: 1480px; }
+  /* every scene's window the same: from the same left edge, the same width and height, a browser's own 16 by 10 as
+     the screen allows, and never so short that the Boost card or the Space Theme editor would hang out of it */
+  .try .zn {
+    box-sizing: border-box;
+    width: min(100%, calc(var(--win-h) * 1.6));
+    height: auto;
+    min-height: min(var(--win-h), 536px);
+    max-height: var(--win-h);
+    max-width: none;
+    aspect-ratio: 16 / 10;
+    margin: 0 auto 0 0;
+  }
+  /* with script the words stay put while the scenes pass, and these become the screen reader's */
+  .is-staged .try-head { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
+  .is-staged .try > .stage { grid-column: 2; }
+}
+
+/* The words that stay: built by evening.js from each scene's own heading and lines (and hidden from screen
+   readers, which read those). A name rolls up into place as its scene comes; going back, it rolls down. */
+.ev-say { display: none; }
+@media (min-width: 1024px) and (min-height: 640px) {
+  /* Keep the sticky box full-height so it stops at the last scene. */
+  .is-staged > .ev-say + .try { margin-top: -100svh; }
+  .is-staged > .ev-say {
+    position: sticky;
+    top: 0;
+    z-index: 5;
+    display: grid;
+    align-content: center;
+    width: calc(var(--lead) + var(--say-w));
+    height: 100svh;
+    padding-left: var(--lead);
+    color: var(--say);
+    pointer-events: none;
+  }
+}
+.ev-words, .ev-lines { display: grid; }
+.ev-words { overflow: clip; padding-bottom: 0.08em; font: 400 clamp(64px, 5.6vw, 120px)/0.9 var(--display); text-transform: uppercase; }
+.ev-words > b, .ev-lines > div { grid-area: 1 / 1; }
+.ev-words > b {
+  /* every name fills the box, set on its floor, so one that has gone up is wholly out of it */
+  display: flex;
+  flex-direction: column;
+  justify-content: flex-end;
+  font-weight: 400;
+  text-shadow: 0.035em 0.045em 0 var(--g2);
+  text-wrap: balance;
+  translate: 0 110%;
+  transition: translate 600ms var(--ease);
+}
+.ev-words > b.is-past { translate: 0 -110%; }
+.ev-say.is-jump .ev-words > b, .ev-say.is-jump .ev-lines > div { transition: none; }
+.ev-words > b.is-on { translate: 0 0; }
+.ev-lines { margin-top: clamp(20px, 2vw, 32px); }
+.ev-lines > div { opacity: 0; translate: 0 10px; transition: opacity 250ms var(--ease-ui), translate 400ms var(--ease); }
+.ev-lines > div.is-past { translate: 0 -10px; }
+.ev-lines > div.is-on { opacity: 1; translate: 0 0; transition-delay: 120ms; }
+.ev-lines p { margin: 0; max-width: 32ch; font-family: var(--text); font-size: clamp(17px, 1.3vw, 21px); line-height: 1.45; color: var(--say-2); text-wrap: pretty; }
+.ev-lines p + p { margin-top: 12px; color: inherit; font-weight: 600; }
+/* where you are among the scenes, and a way to the others */
+.ev-marks { display: flex; gap: 4px; margin: clamp(28px, 3vw, 44px) 0 0 -8px; pointer-events: auto; }
+.ev-marks button { position: relative; width: 42px; height: 32px; padding: 0; border: 0; background: none; color: inherit; cursor: pointer; }
+.ev-marks button::before { content: ""; position: absolute; left: 8px; right: 8px; top: 50%; height: 3px; margin-top: -1.5px; border-radius: 2px; background: currentColor; opacity: 0.32; transform: scaleX(.76); transition: transform 350ms var(--ease), opacity 250ms var(--ease-ui); }
+.ev-marks button:hover::before { opacity: 0.6; }
+.ev-marks button[aria-current="true"]::before { opacity: 1; transform: scaleX(1.5); }
+.ev-marks button:focus-visible { outline: 2px solid currentColor; outline-offset: -2px; border-radius: 8px; }
+@media (prefers-reduced-motion: reduce) {
+  /* names and lines just change, with no fade or delay: even when the preference turns while a scene is shown */
+  .ev-words > b, .ev-words > b.is-past { translate: none; opacity: 0; transition: none; }
+  .ev-words > b.is-on { opacity: 1; }
+  .ev-lines > div, .ev-lines > div.is-past, .ev-lines > div.is-on { translate: none; transition: none; }
+  .ev-marks button::before { transition: none; }
+}
+
+@media (max-width: 760px) {
+  .try { padding-block: 48px 56px; gap: 20px; }
+  .say { font-size: clamp(40px, 12vw, 56px); }
+  .try-copy, .try-how { font-size: 16px; }
+  .try-copy { margin-top: 12px; }
+  .try-how { margin-top: 8px; }
+}
