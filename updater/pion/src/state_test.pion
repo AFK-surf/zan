@@ -1,0 +1,74 @@
+///| Unit tests for `state.pion` (UpdateState enum, C++ wire normalization,
+///| RFC 8259 `std/json` codecs, and Int64 deviceBucket).
+
+test "update state enum round-trip and C++ wire normalization" {
+  let all = [
+    UpdateState::Idle,
+    UpdateState::Checking,
+    UpdateState::Downloading,
+    UpdateState::Installing,
+    UpdateState::StagedApp,
+    UpdateState::StagedShell,
+    UpdateState::UpToDate,
+    UpdateState::Error,
+    UpdateState::ManifestExpired,
+    UpdateState::PermissionRequired,
+    UpdateState::ReadonlyInstall,
+    UpdateState::Unsupported,
+  ]
+  for st in all {
+    let w = st.wire_name()
+    debug_assert(parse_update_state(w) is Some(_), "parse wire: " + w)
+    if w != "idle" {
+      debug_assert(normalize_update_state(w) != "idle", "non-idle must not collapse to idle: " + w)
+    }
+  }
+  debug_assert(normalize_update_state("staged_app") == "ready", "staged_app -> ready")
+  debug_assert(normalize_update_state("staged_shell") == "ready", "staged_shell -> ready")
+  debug_assert(normalize_update_state("up_to_date") == "up-to-date", "up_to_date -> up-to-date")
+  debug_assert(normalize_update_state("manifest_expired") == "error", "manifest_expired -> error")
+  debug_assert(normalize_update_state("permission_required") == "error", "permission_required -> error")
+  debug_assert(normalize_update_state("readonly_install") == "error", "readonly_install -> error")
+  debug_assert(normalize_update_state("bogus") == "idle", "unknown -> idle")
+  debug_assert(normalize_update_layer("installer") == "full", "installer -> full")
+  debug_assert(normalize_update_layer("delta") == "delta", "delta")
+  debug_assert(normalize_update_layer("other") == "", "unknown layer")
+}
+
+test "state codecs handle Int64, null fields, and RFC 8259 round-trip" {
+  let cs = must_ok(parse_client_state("{\"deviceBucket\":2147483648,\"revokedKeyIds\":null,\"highWaterVersion\":null}"))
+  debug_assert(cs.device_bucket == 2147483648L && cs.revoked_key_ids.length() == 0 && cs.high_water_version == "", "Int64 + null client state")
+  debug_assert(marshal_client_state(cs) == "{\"deviceBucket\":2147483648}", "Int64 omitempty")
+
+  let st = must_ok(parse_update_status("{\"state\":\"downloading\",\"message\":\"hi\",\"downloadedBytes\":null,\"totalBytes\":15000000}"))
+  debug_assert(st.state == "downloading" && st.message == "hi" && st.downloaded_bytes == 0L && st.total_bytes == 15000000L, "null scalar status")
+
+  let st_null = must_ok(parse_update_status("null"))
+  debug_assert(st_null.state == "" && st_null.total_bytes == 0L, "top-level null produces zero status")
+}
+
+test "pending app update omitempty via std/json" {
+  let p = PendingAppUpdate::{
+    version: "0.4.7",
+    from_version: "0.4.6",
+    delta_from_version: "",
+    engine_version: "0.4.7-m160",
+    tree_sha256: "abc",
+    staged_path: "/tmp/staged",
+    install_path: "/Applications/Zan.app",
+    running_bundle_path: "",
+    method: "installer",
+    installer_sha256: "",
+    envelope_path: "",
+    downloaded_bytes: 95000000L,
+    full_archive_bytes: 95000000L,
+    ready_at: "2026-12-16T00:00:00Z",
+    swapped: false,
+    resume: true,
+  }
+  let compact = marshal_pending_app_update(p)
+  debug_assert(!compact.contains("\"swapped\""), "false swapped omitted")
+  debug_assert(compact.contains("\"resume\":true"), "true resume emitted")
+  let p2 = must_ok(parse_pending_app_update(compact))
+  debug_assert(marshal_pending_app_update(p2) == compact, "round-trip exact")
+}

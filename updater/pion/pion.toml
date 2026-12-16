@@ -1,0 +1,9 @@
+[package]
+name = "zan_updater_core"
+version = "0.1.0"
+license = "MIT"
+
+[dependencies]
+json = { std = true }
+fs = { std = true }
+os = { std = true }

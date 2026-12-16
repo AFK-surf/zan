@@ -1,0 +1,140 @@
+///| Unit tests for `manifest.pion` (RFC 8259 `std/json`, schema validation,
+///| `Envelope.sigs` null vs empty array, RFC 3339, policy checks).
+
+fn sha_repeat(ch : String) -> String {
+  let sb = StringBuilder()
+  let mut i = 0
+  while i < 64 {
+    sb.write_string(ch)
+    i = i + 1
+  }
+  sb.to_string()
+}
+
+fn sample_manifest_obj(ver : String, pub_at : String, exp_at : String) -> Manifest {
+  let sha = sha_repeat("a")
+  let plats : Map[String, PlatformArtifact] = Map()
+  plats["win32-x64"] = PlatformArtifact::{
+    installer: FileArtifact::{ url: "releases/" + ver + "/Zan-" + ver + "-setup.exe", sha256: sha, size: 120000000L, label: "x64 stable" },
+    archive: FileArtifact::{ url: "releases/" + ver + "/Zan-" + ver + "-win32-x64.zip", sha256: sha, size: 110000000L, label: "" },
+    tree_sha256: sha,
+    deltas: [
+      DeltaArtifact::{
+        from_version: "0.3.0",
+        from_tree_sha256: sha_repeat("b"),
+        url: "releases/" + ver + "/deltas/win32-x64-from-0.3.0.zdelta",
+        sha256: sha_repeat("c"),
+        size: 8000000L,
+        format: "zdelta-v1",
+      },
+    ],
+  }
+  plats["darwin-arm64"] = PlatformArtifact::{
+    installer: FileArtifact::{ url: "releases/" + ver + "/Zan-" + ver + "-darwin-arm64.dmg", sha256: sha, size: 200000000L, label: "" },
+    archive: FileArtifact::{ url: "releases/" + ver + "/Zan-" + ver + "-darwin-arm64.tar.gz", sha256: sha, size: 190000000L, label: "" },
+    tree_sha256: sha,
+    deltas: [],
+  }
+  Manifest::{
+    schema_version: SCHEMA_VERSION,
+    channel: CHANNEL_STABLE,
+    version: ver,
+    engine_version: "0.3.0-m159.0.8154.59",
+    min_binary_version: "0.3.0",
+    published_at: pub_at,
+    expires_at: exp_at,
+    paused: false,
+    rollout_percent: 100L,
+    shell_updates_paused: false,
+    shell_denylist: [],
+    revoked_key_ids: [],
+    shell: Some(ShellArtifact::{
+      url: "releases/" + ver + "/zan-shell-" + ver + ".tar.gz",
+      sha256: sha,
+      size: 150000L,
+      engine_version: "0.3.0-m159.0.8154.59",
+    }),
+    platforms: plats,
+  }
+}
+
+test "manifest relative URL and sha256 validation" {
+  for bad in [
+    "https://evil.example/releases/0.3.1/a.dmg",
+    "releases/../secret.txt",
+    "releases\\0.3.1\\a.exe",
+    "/releases/0.3.1/a.dmg",
+    "latest.json",
+    "releases/",
+    "releases/0.3.1//a.dmg",
+    "releases/./a.dmg",
+  ] {
+    debug_assert(validate_relative_url(bad) is Err(_), "bad url: " + bad)
+  }
+  debug_assert(validate_relative_url("releases/0.3.1/deltas/darwin-arm64-from-0.3.0.zdelta") is Ok(_), "valid url")
+  debug_assert(validate_sha256(sha_repeat("0")) is Ok(_), "valid sha")
+  debug_assert(validate_sha256(sha_repeat("A")) is Err(_), "uppercase rejected")
+  debug_assert(validate_sha256("abcd") is Err(_), "short sha rejected")
+}
+
+test "manifest canonical json sorts platforms, omits empty, defaults missing optional fields" {
+  let m = sample_manifest_obj("0.3.1", "2026-12-07T12:00:00Z", "2027-01-06T12:00:00Z")
+  let payload = must_ok(canonical_signing_payload(m))
+  debug_assert(payload.slice(0, SIGNATURE_DOMAIN_SEP.length()) == SIGNATURE_DOMAIN_SEP, "domain sep")
+  let body = payload.slice(SIGNATURE_DOMAIN_SEP.length(), payload.length())
+  let d_idx = body.index_of("\"darwin-arm64\"")
+  let w_idx = body.index_of("\"win32-x64\"")
+  debug_assert(d_idx >= 0 && w_idx >= 0 && d_idx < w_idx, "platforms sorted lexicographically")
+  debug_assert(!body.contains("\"paused\""), "paused omitted when false")
+  debug_assert(!body.contains("\"shellDenylist\""), "empty shellDenylist omitted")
+  let m2 = must_ok(parse_manifest(body))
+  debug_assert(marshal_manifest(m2) == body, "round-trip byte identical")
+  let sha = sha_repeat("a")
+  let no_inst_sz = "{\"schemaVersion\":1,\"channel\":\"stable\",\"version\":\"0.4.7\",\"engineVersion\":\"m160\",\"minBinaryVersion\":\"0.3.0\",\"publishedAt\":\"2026-12-16T1:00:00,5Z\",\"expiresAt\":\"2027-01-06T12:00:00.1234567890Z\",\"platforms\":{\"darwin-arm64\":{\"installer\":{\"url\":\"releases/0.4.7/Zan.dmg\",\"sha256\":\"" + sha + "\"},\"archive\":{\"url\":\"releases/0.4.7/Zan.tar.gz\",\"sha256\":\"" + sha + "\",\"size\":100},\"treeSha256\":\"" + sha + "\"}}}"
+  let m3 = must_ok(parse_manifest(no_inst_sz))
+  debug_assert(validate_schema(m3) is Ok(_), "omitted installer.size + RFC3339 forms pass")
+}
+
+test "envelope sigs distinguishes null/omitted from empty array and preserves Int64" {
+  let e_omitted = must_ok(parse_envelope("{}"))
+  debug_assert(e_omitted.sigs is None, "omitted sigs is None")
+  debug_assert(marshal_envelope(e_omitted) == "{\"schemaVersion\":0,\"signed\":\"\",\"sigs\":null}", "omitted serializes as null")
+  let e_null = must_ok(parse_envelope("{\"schemaVersion\":2147483648,\"signed\":\"abc\",\"sigs\":null}"))
+  debug_assert(e_null.schema_version == 2147483648L && e_null.sigs is None, "null sigs + Int64")
+  debug_assert(marshal_envelope(e_null) == "{\"schemaVersion\":2147483648,\"signed\":\"abc\",\"sigs\":null}", "null sigs preserved")
+  let e_empty = must_ok(parse_envelope("{\"schemaVersion\":1,\"signed\":\"abc\",\"sigs\":[]}"))
+  debug_assert(e_empty.sigs is Some(_), "empty sigs array is Some([])")
+  debug_assert(marshal_envelope(e_empty) == "{\"schemaVersion\":1,\"signed\":\"abc\",\"sigs\":[]}", "empty sigs preserved")
+}
+
+test "rfc3339 Go parity edge cases and manifest policy checks" {
+  let t0 = must_ok(parse_rfc3339("2026-12-07T12:00:00Z"))
+  let t1 = must_ok(parse_rfc3339("2026-12-07T14:00:00+02:00"))
+  debug_assert(t0.secs == t1.secs && t0.nanos == 0, "tz offset matches UTC")
+  let t_over9 = must_ok(parse_rfc3339("2026-12-16T12:00:00.123456789999Z"))
+  debug_assert(t_over9.nanos == 123456789, ">9 fractional digits truncated to ns")
+  let t_comma = must_ok(parse_rfc3339("2026-12-16T12:00:00,5Z"))
+  debug_assert(t_comma.nanos == 500000000, "comma decimal accepted")
+  let t_1h = must_ok(parse_rfc3339("2026-12-16T1:00:00Z"))
+  debug_assert(t_1h.secs == 1797382800L, "1-digit hour accepted")
+  debug_assert(parse_rfc3339("2026-12-16T12:00:00+24:00") is Ok(_), "+24:00 accepted like Go")
+  debug_assert(parse_rfc3339("2026-12-16T12:00:00+00:60") is Ok(_), "+00:60 accepted like Go")
+  debug_assert(parse_rfc3339("2026-12-16T12:00:00.Z") is Err(_), "empty frac rejected")
+  debug_assert(parse_rfc3339("2026-12-16T12:00:00,Z") is Err(_), "empty comma frac rejected")
+  debug_assert(parse_rfc3339("2026-12-16t12:00:00Z") is Err(_), "lowercase t rejected")
+  debug_assert(parse_rfc3339("2024-02-29T00:00:00Z") is Ok(_), "leap day valid")
+  debug_assert(parse_rfc3339("2026-02-29T00:00:00Z") is Err(_), "non-leap feb 29 rejected")
+
+  let m = sample_manifest_obj("0.3.2", "2026-12-07T12:00:00Z", "2027-01-06T12:00:00Z")
+  let empty_wm = Watermark::{ high_water_version: "", high_water_published_at: "", revoked_key_ids: [] }
+  debug_assert(check_manifest_policy(m, empty_wm, t0.secs + 3600L, false, false) is Ok(_), "valid policy")
+  let exp_ts = must_ok(parse_rfc3339("2027-01-06T12:00:01Z"))
+  debug_assert(check_manifest_policy(m, empty_wm, exp_ts.secs, false, false) == Err("ERR_MANIFEST_EXPIRED"), "expired rejected")
+  debug_assert(check_manifest_policy(m, empty_wm, exp_ts.secs, true, false) is Ok(_), "allow_expired accepted")
+  let wm_hi = Watermark::{ high_water_version: "0.3.3", high_water_published_at: "2026-12-07T12:00:00Z", revoked_key_ids: [] }
+  debug_assert(check_manifest_policy(m, wm_hi, t0.secs + 3600L, false, false) is Err(_), "version rollback rejected")
+  let m_rev = Manifest::{ ..m, revoked_key_ids: ["zan-rel-1"] }
+  debug_assert(check_manifest_policy(m_rev, empty_wm, t0.secs + 3600L, false, false) == Err("ERR_REVOCATION_DENIED"), "release revoke denied")
+  let merged = must_ok(check_manifest_policy(m_rev, empty_wm, t0.secs + 3600L, false, true))
+  debug_assert(merged.length() == 1 && merged[0] == "zan-rel-1", "root revoke merged")
+}

@@ -1,0 +1,72 @@
+///| Standalone pure-Pion CLI for Zan updater Phase 1 core protocol, state
+///| codecs (RFC 8259 `std/json`), and launcher directory resolution.
+
+import "fs"
+import "os"
+
+fn read_text(w : World, path : String) -> Result[String, String] {
+  match fs::read_to_string(w, path) {
+    Ok(s) => Ok(s)
+    Err(e) => Err("read " + path + ": " + e.message)
+  }
+}
+
+fn dispatch(w : World, args : Array[String]) -> Result[String, String] {
+  if args.length() < 2 {
+    return Err("usage: zan-updater-core <semver-cmp|validate-version|manifest-marshal|manifest-canonical|manifest-validate|manifest-policy|envelope-roundtrip|state-roundtrip|state-normalize|resolve-app|resolve-updater> ...")
+  }
+  let sub = args[1]
+  let n = args.length()
+  if sub == "semver-cmp" && n == 4 {
+    Ok(compare_semver(args[2], args[3])?.to_string() + "\n")
+  } else if sub == "validate-version" && n == 3 {
+    validate_installer_version(args[2])?
+    Ok("OK\n")
+  } else if sub == "manifest-marshal" && n == 3 {
+    let m = parse_manifest(read_text(w, args[2])?)?
+    validate_schema(m)?
+    Ok(marshal_manifest(m))
+  } else if sub == "manifest-canonical" && n == 3 {
+    canonical_signing_payload(parse_manifest(read_text(w, args[2])?)?)
+  } else if sub == "manifest-validate" && n == 3 {
+    validate_schema(parse_manifest(read_text(w, args[2])?)?)?
+    Ok("OK\n")
+  } else if sub == "manifest-policy" && n == 9 {
+    let m = parse_manifest(read_text(w, args[2])?)?
+    let now_s = match parse_go_atoi(args[3]) { Some(v) => v, None => return Err("invalid now_secs") }
+    let wm = Watermark::{
+      high_water_version: args[4],
+      high_water_published_at: args[5],
+      revoked_key_ids: if args[6].length() == 0 { [] } else { args[6].split(",") },
+    }
+    Ok("OK|" + check_manifest_policy(m, wm, now_s, args[7] == "1", args[8] == "1")?.join(",") + "\n")
+  } else if sub == "envelope-roundtrip" && n == 3 {
+    Ok(marshal_envelope(parse_envelope(read_text(w, args[2])?)?))
+  } else if sub == "state-roundtrip" && n == 4 {
+    let raw = read_text(w, args[3])?
+    match args[2] {
+      "client" => Ok(marshal_client_state(parse_client_state(raw)?))
+      "status" => Ok(marshal_update_status(parse_update_status(raw)?))
+      "pending" => Ok(marshal_pending_app_update(parse_pending_app_update(raw)?))
+      "bundle" => Ok(marshal_bundle_version(parse_bundle_version(raw)?))
+      "current" => Ok(marshal_windows_current_pointer(parse_windows_current_pointer(raw)?))
+      _ => Err("unknown state kind: " + args[2])
+    }
+  } else if sub == "state-normalize" && n == 4 {
+    Ok(normalize_update_state(args[2]) + "|" + normalize_update_layer(args[3]) + "\n")
+  } else if sub == "resolve-app" && n == 4 {
+    let r = resolve_active_app_dir(w, args[2], args[3] == "1")?
+    Ok("OK|" + r.dir + "|" + r.active + "|" + (if r.is_machine { "1" } else { "0" }) + "\n")
+  } else if sub == "resolve-updater" && n == 5 {
+    Ok(resolve_updater_exe(w, args[2], args[3], args[4] == "1") + "\n")
+  } else {
+    Err("unknown or invalid arguments for subcommand: " + sub)
+  }
+}
+
+pub fn main(w : World) -> Int {
+  match dispatch(w, world_args(w)) {
+    Ok(out) => { let _ = os::stdout_write_str(w, out); 0 }
+    Err(e) => { let _ = os::stderr_write_str(w, e + "\n"); 1 }
+  }
+}

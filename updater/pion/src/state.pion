@@ -1,0 +1,151 @@
+///| Pure in-memory updater state enums, wire normalization, and RFC 8259
+///| `std/json` codecs for `state.json`, `status.json`, `pending.json`,
+///| `zan-version.json`, and `current.json` (no disk I/O; atomic `0600` file
+///| persistence awaits `std/fs` explicit-mode `write_atomic` in Phase 2).
+
+import "json"
+
+pub enum UpdateState {
+  Idle; Checking; Downloading; Installing; StagedApp; StagedShell
+  UpToDate; Error; ManifestExpired; PermissionRequired; ReadonlyInstall; Unsupported
+}
+
+pub fn UpdateState::wire_name(self : UpdateState) -> String {
+  match self {
+    Idle => "idle"; Checking => "checking"; Downloading => "downloading"; Installing => "installing"
+    StagedApp => "staged_app"; StagedShell => "staged_shell"; UpToDate => "up_to_date"; Error => "error"
+    ManifestExpired => "manifest_expired"; PermissionRequired => "permission_required"
+    ReadonlyInstall => "readonly_install"; Unsupported => "unsupported"
+  }
+}
+
+pub fn parse_update_state(raw : String) -> Option[UpdateState] {
+  match raw {
+    "idle" => Some(UpdateState::Idle); "checking" => Some(UpdateState::Checking)
+    "downloading" => Some(UpdateState::Downloading); "installing" => Some(UpdateState::Installing)
+    "staged_app" | "ready" => Some(UpdateState::StagedApp); "staged_shell" => Some(UpdateState::StagedShell)
+    "up_to_date" | "up-to-date" => Some(UpdateState::UpToDate); "error" => Some(UpdateState::Error)
+    "manifest_expired" => Some(UpdateState::ManifestExpired); "permission_required" => Some(UpdateState::PermissionRequired)
+    "readonly_install" => Some(UpdateState::ReadonlyInstall); "unsupported" => Some(UpdateState::Unsupported)
+    _ => None
+  }
+}
+
+pub fn normalize_update_state(raw : String) -> String {
+  match raw {
+    "ready" | "staged_app" | "staged_shell" => "ready"
+    "up-to-date" | "up_to_date" => "up-to-date"
+    "error" | "manifest_expired" | "permission_required" | "readonly_install" => "error"
+    "idle" | "checking" | "downloading" | "installing" | "unsupported" => raw
+    _ => "idle"
+  }
+}
+
+pub fn normalize_update_layer(raw : String) -> String {
+  match raw { "delta" | "shell" | "full" => raw, "installer" => "full", _ => "" }
+}
+
+pub struct BundleVersion { pub version : String; pub engine_version : String; pub platform : String }
+pub struct ClientState { pub high_water_version : String; pub high_water_published_at : String; pub revoked_key_ids : Array[String]; pub device_bucket : Int64; pub last_check_at : String }
+pub struct WindowsCurrentPointer { pub version : String; pub app_dir : String; pub updated_at : String }
+pub struct PendingAppUpdate {
+  pub version : String; pub from_version : String; pub delta_from_version : String; pub engine_version : String
+  pub tree_sha256 : String; pub staged_path : String; pub install_path : String; pub running_bundle_path : String
+  pub method : String; pub installer_sha256 : String; pub envelope_path : String; pub downloaded_bytes : Int64
+  pub full_archive_bytes : Int64; pub ready_at : String; pub swapped : Bool; pub resume : Bool
+}
+pub struct UpdateStatus {
+  pub state : String; pub current_version : String; pub bundle_version : String; pub available_version : String
+  pub layer : String; pub downloaded_bytes : Int64; pub full_archive_bytes : Int64; pub total_bytes : Int64
+  pub checked_at : String; pub message : String
+}
+
+pub fn parse_bundle_version(raw : String) -> Result[BundleVersion, String] {
+  let fs = parse_json_obj(raw)?
+  Ok(BundleVersion::{ version: obj_str(fs, "version")?, engine_version: obj_str(fs, "engineVersion")?, platform: obj_str(fs, "platform")? })
+}
+
+pub fn bundle_version_to_jv(v : BundleVersion) -> json::JsonValue {
+  let fs : Array[json::JsonField] = []
+  jf_s(fs, "version", v.version); jf_s(fs, "engineVersion", v.engine_version); jf_s(fs, "platform", v.platform)
+  json::JsonValue::JObj(fs)
+}
+
+pub fn marshal_bundle_version(v : BundleVersion) -> String { json::stringify(bundle_version_to_jv(v)) }
+
+pub fn parse_client_state(raw : String) -> Result[ClientState, String] {
+  let fs = parse_json_obj(raw)?
+  Ok(ClientState::{
+    high_water_version: obj_str(fs, "highWaterVersion")?, high_water_published_at: obj_str(fs, "highWaterPublishedAt")?,
+    revoked_key_ids: obj_str_arr(fs, "revokedKeyIds")?, device_bucket: obj_i64(fs, "deviceBucket")?, last_check_at: obj_str(fs, "lastCheckAt")?,
+  })
+}
+
+pub fn client_state_to_jv(st : ClientState) -> json::JsonValue {
+  let fs : Array[json::JsonField] = []
+  jf_s_opt(fs, "highWaterVersion", st.high_water_version); jf_s_opt(fs, "highWaterPublishedAt", st.high_water_published_at)
+  jf_arr_opt(fs, "revokedKeyIds", st.revoked_key_ids); jf_i(fs, "deviceBucket", st.device_bucket)
+  jf_s_opt(fs, "lastCheckAt", st.last_check_at)
+  json::JsonValue::JObj(fs)
+}
+
+pub fn marshal_client_state(st : ClientState) -> String { json::stringify(client_state_to_jv(st)) }
+
+pub fn parse_pending_app_update(raw : String) -> Result[PendingAppUpdate, String] {
+  let fs = parse_json_obj(raw)?
+  Ok(PendingAppUpdate::{
+    version: obj_str(fs, "version")?, from_version: obj_str(fs, "fromVersion")?, delta_from_version: obj_str(fs, "deltaFromVersion")?,
+    engine_version: obj_str(fs, "engineVersion")?, tree_sha256: obj_str(fs, "treeSha256")?, staged_path: obj_str(fs, "stagedPath")?,
+    install_path: obj_str(fs, "installPath")?, running_bundle_path: obj_str(fs, "runningBundlePath")?, method: obj_str(fs, "method")?,
+    installer_sha256: obj_str(fs, "installerSha256")?, envelope_path: obj_str(fs, "envelopePath")?,
+    downloaded_bytes: obj_i64(fs, "downloadedBytes")?, full_archive_bytes: obj_i64(fs, "fullArchiveBytes")?,
+    ready_at: obj_str(fs, "readyAt")?, swapped: obj_bool(fs, "swapped")?, resume: obj_bool(fs, "resume")?,
+  })
+}
+
+pub fn pending_app_update_to_jv(p : PendingAppUpdate) -> json::JsonValue {
+  let fs : Array[json::JsonField] = []
+  jf_s(fs, "version", p.version); jf_s(fs, "fromVersion", p.from_version); jf_s_opt(fs, "deltaFromVersion", p.delta_from_version)
+  jf_s(fs, "engineVersion", p.engine_version); jf_s(fs, "treeSha256", p.tree_sha256)
+  jf_s(fs, "stagedPath", p.staged_path); jf_s(fs, "installPath", p.install_path); jf_s_opt(fs, "runningBundlePath", p.running_bundle_path)
+  jf_s(fs, "method", p.method); jf_s_opt(fs, "installerSha256", p.installer_sha256); jf_s_opt(fs, "envelopePath", p.envelope_path)
+  jf_i(fs, "downloadedBytes", p.downloaded_bytes); jf_i(fs, "fullArchiveBytes", p.full_archive_bytes)
+  jf_s(fs, "readyAt", p.ready_at); jf_b_opt(fs, "swapped", p.swapped); jf_b_opt(fs, "resume", p.resume)
+  json::JsonValue::JObj(fs)
+}
+
+pub fn marshal_pending_app_update(p : PendingAppUpdate) -> String { json::stringify(pending_app_update_to_jv(p)) }
+
+pub fn parse_update_status(raw : String) -> Result[UpdateStatus, String] {
+  let fs = parse_json_obj(raw)?
+  Ok(UpdateStatus::{
+    state: obj_str(fs, "state")?, current_version: obj_str(fs, "currentVersion")?, bundle_version: obj_str(fs, "bundleVersion")?,
+    available_version: obj_str(fs, "availableVersion")?, layer: obj_str(fs, "layer")?,
+    downloaded_bytes: obj_i64(fs, "downloadedBytes")?, full_archive_bytes: obj_i64(fs, "fullArchiveBytes")?,
+    total_bytes: obj_i64(fs, "totalBytes")?, checked_at: obj_str(fs, "checkedAt")?, message: obj_str(fs, "message")?,
+  })
+}
+
+pub fn update_status_to_jv(st : UpdateStatus) -> json::JsonValue {
+  let fs : Array[json::JsonField] = []
+  jf_s(fs, "state", st.state); jf_s(fs, "currentVersion", st.current_version); jf_s(fs, "bundleVersion", st.bundle_version)
+  jf_s_opt(fs, "availableVersion", st.available_version); jf_s_opt(fs, "layer", st.layer)
+  jf_i_opt(fs, "downloadedBytes", st.downloaded_bytes); jf_i_opt(fs, "fullArchiveBytes", st.full_archive_bytes)
+  jf_i_opt(fs, "totalBytes", st.total_bytes); jf_s(fs, "checkedAt", st.checked_at); jf_s_opt(fs, "message", st.message)
+  json::JsonValue::JObj(fs)
+}
+
+pub fn marshal_update_status(st : UpdateStatus) -> String { json::stringify(update_status_to_jv(st)) }
+
+pub fn parse_windows_current_pointer(raw : String) -> Result[WindowsCurrentPointer, String] {
+  let fs = parse_json_obj(raw)?
+  Ok(WindowsCurrentPointer::{ version: obj_str(fs, "version")?, app_dir: obj_str(fs, "appDir")?, updated_at: obj_str(fs, "updatedAt")? })
+}
+
+pub fn current_ptr_to_jv(p : WindowsCurrentPointer) -> json::JsonValue {
+  let fs : Array[json::JsonField] = []
+  jf_s(fs, "version", p.version); jf_s(fs, "appDir", p.app_dir); jf_s(fs, "updatedAt", p.updated_at)
+  json::JsonValue::JObj(fs)
+}
+
+pub fn marshal_windows_current_pointer(p : WindowsCurrentPointer) -> String { json::stringify(current_ptr_to_jv(p)) }
