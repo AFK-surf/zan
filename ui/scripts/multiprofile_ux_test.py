@@ -54,6 +54,7 @@ SHELL_VIEW_SRC = (ZAN_DIR / "zan_shell_view.cc").read_text(encoding="utf-8")
 HARNESS_CODE = (
     r"""
 #include <algorithm>
+#include <cassert>
 #include <cstdint>
 #include <cstdlib>
 #include <functional>
@@ -66,6 +67,7 @@ HARNESS_CODE = (
 #include <utility>
 #include <vector>
 
+#include "chrome/browser/ui/zan/zan_frame_drag_policy.h"
 #include "chrome/browser/ui/zan/zan_frame_theme_policy.h"
 #include "chrome/browser/ui/zan/zan_sidebar_mode_policy.h"
 #include "chrome/browser/ui/zan/zan_toast_policy.h"
@@ -858,6 +860,17 @@ int main() {
   // =========================================================================
   Profile prof_a{"Default"}, prof_b{"Profile 1"};
   BrowserWindowInterface host{&prof_a}, member{&prof_b};
+  SetEmptyNtpMountedForView(&host, true);
+  SetEmptyNtpDragRectsForView(&host, {{0, 0, 40, 20}});
+  assert(IsPointInEmptyNtpDraggableRegion(&host, 39, 19));
+  assert(!IsPointInEmptyNtpDraggableRegion(&host, 40, 19));
+  assert(!IsPointInEmptyNtpDraggableRegion(&member, 1, 1));
+  SetEmptyNtpMountedForView(&host, false);
+  SetEmptyNtpDragRectsForView(&host, {{0, 0, 40, 20}});
+  SetEmptyNtpMountedForView(&host, true);
+  assert(!IsPointInEmptyNtpDraggableRegion(&host, 1, 1));
+  ClearMultiContentsCaptionHitTestCallback(&host);
+  assert(!IsEmptyNtpMountedForView(&host));
   std::vector<string> handled;
   uint64_t tok = RegisterShortcutHandler(&host, [&](const string& action) {
     handled.push_back(action);

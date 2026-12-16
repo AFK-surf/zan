@@ -1,5 +1,8 @@
 #include "chrome/browser/ui/zan/zan_empty_ntp_controller.h"
 
+#include <cmath>
+#include <memory>
+#include <vector>
 #include <utility>
 
 #include "base/json/json_writer.h"
@@ -14,8 +17,14 @@
 #include "ui/views/view_utils.h"
 #include "ui/views/widget/widget.h"
 #if BUILDFLAG(IS_WIN)
+#include "base/compiler_specific.h"
+#include "base/containers/span.h"
 #include "base/functional/bind.h"
+#include "base/task/bind_post_task.h"
 #include "chrome/browser/ui/views/frame/browser_view.h"
+#include "chrome/browser/ui/zan/zan_inset_corner_masks.h"
+#include "chrome/browser/ui/zan/zan_invar_texture_view_win.h"
+#include "chrome/browser/ui/zan/zan_texture_embed_policy.h"
 #include "chrome/browser/ui/zan/zan_vsync_pump.h"
 #endif
 
@@ -71,6 +80,15 @@ bool ZanEmptyNtpController::FocusFromShortcut() {
   auto mount = weak_factory_.GetWeakPtr();
   PushCachedSnapshotLocked(/*force_push=*/true);
   if (mount) {
+#if BUILDFLAG(IS_WIN)
+    if (texture_view_) {
+      pending_initial_focus_ = !texture_view_->has_committed_frame();
+      if (!pending_initial_focus_) {
+        texture_view_->RequestFocus();
+      }
+      return true;
+    }
+#endif
     FocusInvarNativeViewPlatform(host_.get(),
                                  reinterpret_cast<void*>(native_view_));
   }
@@ -78,7 +96,7 @@ bool ZanEmptyNtpController::FocusFromShortcut() {
 }
 
 void ZanEmptyNtpController::PushSnapshot(const base::DictValue& base_snapshot) {
-  if (!OwnsView()) {
+  if (!CanPushSnapshot()) {
     return;
   }
   cached_snapshot_ = base_snapshot.Clone();
@@ -130,6 +148,99 @@ bool ZanEmptyNtpController::UnbindHost(bool host_is_deleting) {
 }
 
 #if BUILDFLAG(IS_WIN)
+bool ZanEmptyNtpController::IsShowingLegacyHwnd() const {
+  return native_view_ && !texture_view_ && IsShowing();
+}
+
+void ZanEmptyNtpController::SyncTextureCornerRadii() {
+  auto* canvas = views::AsViewClass<ZanEmptyCanvasView>(
+      multi_contents_view_->GetViewByID(kZanEmptyCanvasViewId));
+  const bool use_mask = canvas && canvas->use_aa_corner_mask();
+  const int radius = is_fullscreen_ && is_fullscreen_.Run()
+                         ? 0
+                         : static_cast<int>(std::lround(ComputeHardwareClipRadius(
+                               kZanInsetCornerRadius, use_mask)));
+  texture_view_->SetCornerRadii(radius, radius);
+}
+
+bool ZanEmptyNtpController::AttachTexture() {
+  texture_view_ = host_->AddChildView(
+      std::make_unique<ZanInvarTextureViewWin>("ntp"));
+  texture_view_->SetInteractive(true);
+  texture_view_->SetBoundsRect(host_->GetLocalBounds());
+  SyncTextureCornerRadii();
+  texture_view_->SetInvokeJsonCallback(on_invoke_);
+  texture_view_->SetDragRectsCallback(base::BindRepeating(
+      [](base::WeakPtr<ZanEmptyNtpController> self, const ZanInvarRect* rects,
+         uint32_t count) {
+        if (!self) {
+          return;
+        }
+        std::vector<FrameDragRect> regions;
+        if (rects && count <= 4) {
+          // SAFETY: The synchronous bridge supplies count valid rectangles
+          // for this callback. Round inward to protect the field at its edges.
+          const auto strips =
+              UNSAFE_BUFFERS(base::span<const ZanInvarRect>(rects, count));
+          for (const auto& r : strips) {
+            const int x = static_cast<int>(std::ceil(r.x));
+            const int y = static_cast<int>(std::ceil(r.y));
+            regions.push_back({x, y, static_cast<int>(r.x + r.w) - x,
+                               static_cast<int>(r.y + r.h) - y});
+          }
+        }
+        SetEmptyNtpDragRectsForView(self->multi_contents_view_, std::move(regions));
+      },
+      weak_factory_.GetWeakPtr()));
+
+  // The context-loss handler still uses the view after notifying us.
+  texture_view_->SetHaltedCallback(base::BindPostTaskToCurrentDefault(
+      base::BindRepeating(&ZanEmptyNtpController::OnTextureHalted,
+                          weak_factory_.GetWeakPtr())));
+  texture_view_->SetFrameStateCallback(base::BindRepeating(
+      &ZanEmptyNtpController::OnTextureFrameChanged, weak_factory_.GetWeakPtr()));
+  if (!texture_view_->AttachIfSupported()) {
+    texture_fallback_ = true;
+    weak_factory_.InvalidateWeakPtrs();
+    RemoveTexture(false);
+    return false;
+  }
+  pending_initial_focus_ = host_->GetWidget()->IsActive();
+  return true;
+}
+
+void ZanEmptyNtpController::RemoveTexture(bool host_is_deleting) {
+  texture_view_->SetDragRectsCallback({});
+  SetEmptyNtpDragRectsForView(multi_contents_view_, {});
+  texture_view_->SetFrameStateCallback({});
+  texture_view_->SetHaltedCallback({});
+  texture_view_->SetInvokeJsonCallback({});
+  texture_view_->Detach();
+  if (!host_is_deleting && host_) {
+    host_->RemoveChildViewT(texture_view_.ExtractAsDangling());
+  } else {
+    texture_view_ = nullptr;
+  }
+}
+
+void ZanEmptyNtpController::OnTextureHalted() {
+  texture_fallback_ = true;
+  if (Unmount()) {
+    SyncMount();
+  }
+}
+
+void ZanEmptyNtpController::OnTextureFrameChanged() {
+  if (!texture_view_ || !host_) {
+    return;
+  }
+  if (pending_initial_focus_ && texture_view_->has_committed_frame() &&
+      host_->GetWidget() && host_->GetWidget()->IsActive()) {
+    pending_initial_focus_ = false;
+    texture_view_->RequestFocus();
+  }
+}
+
 void ZanEmptyNtpController::ObserveTopbar() {
   auto* view = BrowserView::GetBrowserViewForNativeWindow(
       host_->GetWidget()->GetNativeWindow());
@@ -155,6 +266,12 @@ void ZanEmptyNtpController::SyncMount() {
     Unmount();
     return;
   }
+#if BUILDFLAG(IS_WIN)
+  if (texture_view_ && texture_view_->is_recovering()) {
+    SyncBounds();
+    return;
+  }
+#endif
   if (OwnsView()) {
     SyncBounds();
     return;
@@ -163,8 +280,26 @@ void ZanEmptyNtpController::SyncMount() {
     return;
   }
   ZanInvarLoader* loader = ZanInvarLoader::Get();
-  if (!IsInvarUiEnabled() || !loader->EnsureLoaded() || !loader->is_loaded() ||
-      !loader->HasCapability(ZAN_INVAR_CAP_EMPTY_NTP)) {
+  const bool can_mount = IsInvarUiEnabled() && loader->EnsureLoaded() &&
+                         loader->is_loaded() &&
+                         loader->HasCapability(ZAN_INVAR_CAP_EMPTY_NTP);
+#if BUILDFLAG(IS_WIN)
+  const auto presentation = ResolveEmptyNtpPresentation(
+      IsWinTextureEmbedEnabled(), loader->HasTextureTextInputSupport(),
+      texture_fallback_, can_mount);
+  if (presentation == EmptyNtpPresentation::kTexture && AttachTexture()) {
+    SetEmptyNtpMountedForView(multi_contents_view_, true);
+    if (mount_changed_) {
+      mount_changed_.Run(/*mounted=*/true);
+    } else {
+      PushCachedSnapshotLocked(/*force_push=*/true);
+    }
+    return;
+  }
+  if (presentation == EmptyNtpPresentation::kNone) {
+#else
+  if (!can_mount) {
+#endif
     return;
   }
   static constexpr ZanInvarHostVtable kVtable = {
@@ -222,7 +357,11 @@ bool ZanEmptyNtpController::Unmount(bool host_is_deleting) {
   topbar_bottom_ = 0;
   pending_initial_focus_ = false;
   preparing_reveal_ = false;
-  const bool notify_shell = surface_id_ > 0 && !host_is_deleting;
+  const bool notify_shell =
+      (surface_id_ > 0 || texture_view_) && !host_is_deleting;
+  if (texture_view_) {
+    RemoveTexture(host_is_deleting);
+  }
 #endif
   const bool owns = OwnsView();
   if (multi_contents_view_) {
@@ -237,7 +376,7 @@ bool ZanEmptyNtpController::Unmount(bool host_is_deleting) {
   // No clear_visual here: the surface is detached and destroyed right below
   // (not warm-parked), and clear_visual's synchronous CA flush re-enters
   // AppKit on a half-destroyed widget during OnViewIsDeleting.
-  if (host_ && !host_is_deleting) {
+  if (surface_id_ > 0 && host_ && !host_is_deleting) {
     DetachInvarNativeViewPlatform(
         host_.get(), owns ? reinterpret_cast<void*>(native_view_) : nullptr);
   } else if (owns) {
@@ -262,13 +401,35 @@ bool ZanEmptyNtpController::Unmount(bool host_is_deleting) {
 }
 
 bool ZanEmptyNtpController::OwnsView() const {
+#if BUILDFLAG(IS_WIN)
+  if (texture_view_) {
+    return texture_view_->is_attached();
+  }
+#endif
   ZanInvarLoader* loader = ZanInvarLoader::Get();
   return surface_id_ > 0 && loader->is_loaded() &&
          reinterpret_cast<uintptr_t>(loader->native_view()(surface_id_)) ==
              native_view_;
 }
 
+bool ZanEmptyNtpController::CanPushSnapshot() const {
+#if BUILDFLAG(IS_WIN)
+  // During GPU recovery the view caches updates for its replacement surface.
+  if (texture_view_) {
+    return texture_view_->is_attached() || texture_view_->is_recovering();
+  }
+#endif
+  return OwnsView();
+}
+
 void ZanEmptyNtpController::SyncBounds() {
+#if BUILDFLAG(IS_WIN)
+  if (texture_view_ && host_) {
+    SyncTextureCornerRadii();
+    texture_view_->SetBoundsRect(host_->GetLocalBounds());
+    return;
+  }
+#endif
   if (!host_ || !OwnsView()) {
     return;
   }
@@ -319,7 +480,7 @@ void ZanEmptyNtpController::SyncBounds() {
 }
 
 void ZanEmptyNtpController::PushCachedSnapshotLocked(bool force_push) {
-  if (!OwnsView() || !cached_snapshot_) {
+  if (!CanPushSnapshot() || !cached_snapshot_) {
     return;
   }
   base::DictValue payload = cached_snapshot_->Clone();
@@ -328,6 +489,11 @@ void ZanEmptyNtpController::PushCachedSnapshotLocked(bool force_push) {
   if (!encoded) {
     return;
   }
+#if BUILDFLAG(IS_WIN)
+  if (texture_view_) {
+    SyncTextureCornerRadii();
+  }
+#endif
   if (!force_push && *encoded == last_pushed_) {
     return;
   }
@@ -336,6 +502,12 @@ void ZanEmptyNtpController::PushCachedSnapshotLocked(bool force_push) {
   auto mount = weak_factory_.GetWeakPtr();
 #endif
   last_pushed_ = *encoded;
+#if BUILDFLAG(IS_WIN)
+  if (texture_view_) {
+    texture_view_->PushSnapshot(last_pushed_);
+    return;
+  }
+#endif
   ZanInvarLoader::Get()->push_snapshot()(
       surface_id_, last_pushed_.data(),
       static_cast<uint32_t>(last_pushed_.size()));

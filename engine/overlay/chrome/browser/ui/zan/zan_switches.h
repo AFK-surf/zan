@@ -11,6 +11,8 @@ inline constexpr char kDisableZanShellSwitch[] = "disable-zan-shell";
 inline constexpr char kZanShowToolbarSwitch[] = "zan-show-toolbar";
 inline constexpr char kZanInvarLibSwitch[] = "zan-invar-lib";
 inline constexpr char kZanWinTextureEmbedSwitch[] = "zan-win-texture-embed";
+inline constexpr char kDisableZanWinTextureEmbedSwitch[] =
+    "disable-zan-win-texture-embed";
 inline constexpr char kZanWinTextureProbeSwitch[] = "zan-win-texture-probe";
 inline constexpr int kZanShellViewId = 0x5A414E01;
 inline constexpr int kZanEdgeSidebarPanelViewId = 0x5A414E05;

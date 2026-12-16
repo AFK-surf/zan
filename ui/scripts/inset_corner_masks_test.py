@@ -2153,6 +2153,19 @@ int main() {
                   c.ops()[0].flags.looper_.layers.empty(),
               "Aura mask mode paints 6 DIP AA rounded card with zero duplicate shadow");
       }
+      {
+        auto paper = zan::MakeSolidFrameTheme(0xFFECEAE4u);
+        paper.paper = true;
+        canvas_view->SetFrameTheme(paper);
+        gfx::Canvas c(1.25f);
+        canvas_view->OnPaint(&c);
+        check(c.ops().size() == 2 && c.ops()[0].kind == cc::RecordedOp::kClipRRect &&
+                  c.ops()[0].clip_op == SkClipOp::kIntersect && c.ops()[0].clip_aa &&
+                  c.ops()[1].kind == cc::RecordedOp::kDrawColor &&
+                  c.ops()[1].color == paper.solid_argb,
+              "Paper is painted inside the AA card instead of the solid surface");
+        canvas_view->SetFrameTheme(std::nullopt);
+      }
       // P2 #1: Fractional scale (125/150/175%) odd DIP (999x801) aligns to exact
       // SnapCardToDevicePixels boundary matching ZanCornerMaskView's clipRRect.
       for (const bool aa : {true, false}) {
@@ -2570,6 +2583,10 @@ struct ZanFrameBackdropView {{
   void SchedulePaintIfGeometryChanged() {{ ++paint_calls; }}
 }};
 struct ZanEmptyCanvasView {{
+  std::optional<FrameThemeSpec> last_theme;
+  int textured_paint_calls = 0;
+  void SetFrameTheme(std::optional<FrameThemeSpec> t) {{ last_theme = std::move(t); }}
+  void SchedulePaintIfTextured() {{ ++textured_paint_calls; }}
   bool visible = false;
   SkColor surface_color = 0;
   SkColor shadow_frame_color = 0;
@@ -2831,6 +2848,9 @@ int main() {{
   sync_now(false, true);
   check(frame_backdrop_storage.GetVisible() && frame_backdrop_storage.theme.paper,
         "Solid frame + Paper theme shows ZanFrameBackdropView");
+  check(empty_canvas_storage.last_theme == paper_theme &&
+            empty_canvas_storage.textured_paint_calls > 0,
+        "Empty canvas receives the same paper theme and layout notifications");
   const int paints_before = frame_backdrop_storage.paint_calls;
   sync_now(false, true);
   check(frame_backdrop_storage.paint_calls > paints_before,

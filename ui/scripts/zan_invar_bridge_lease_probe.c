@@ -240,11 +240,46 @@ static int Refused(const char* kind, const ZanInvarHostVtable* vt, uintptr_t ctx
   return zan_invar_attach(kind, (uint32_t)strlen(kind), 1, vt, (void*)ctx) == -1 && g_pion_attaches == before;
 }
 
+static ZanInvarRect drag_rects[4];
+static uint32_t drag_count;
+static void DragRects(void* ctx, const ZanInvarRect* rects, uint32_t count) {
+  Check(ctx == drag_rects && count <= 4, "drag callback context and bound");
+  drag_count = count;
+  memcpy(drag_rects, rects, count * sizeof(*rects));
+}
+
+static void TestDragRects(void) {
+  const ZanInvarHostVtable vt = {sizeof(ZanInvarHostVtable), 0, Invoke, DragRects, 0};
+  const int sid = zan_invar_attach("ntp", 3, 0, &vt, drag_rects);
+  zan_bridge_set_drag_around_rect(sid, 100, 80, 10, 20, 70, 30);
+  Check(drag_count == 4, "four drag strips");
+  for (int y = 0; y < 80; ++y) {
+    for (int x = 0; x < 100; ++x) {
+      int hits = 0;
+      for (uint32_t i = 0; i < drag_count; ++i) {
+        const ZanInvarRect r = drag_rects[i];
+        hits += x >= r.x && x < r.x + r.w && y >= r.y && y < r.y + r.h;
+      }
+      Check(hits == !(x >= 10 && x < 80 && y >= 20 && y < 50), "exact drag coverage");
+    }
+  }
+  zan_bridge_set_drag_around_rect(sid, 100, 80, 0, 0, 0, 0);
+  Check(drag_count == 1 && drag_rects[0].w == 100 && drag_rects[0].h == 80, "full drag");
+  zan_bridge_set_drag_around_rect(sid, 100, 80, -20, -10, 40, 30);
+  Check(drag_count == 2 && drag_rects[0].y == 20 && drag_rects[1].x == 20, "clipped exclusion");
+  zan_bridge_set_drag_around_rect(sid, 100, 80, NAN, 0, 10, 20);
+  Check(drag_count == 0, "invalid coordinate clears previous strips");
+  zan_bridge_set_drag_around_rect(sid, 100, 80, 0, 0, 100, 80);
+  Check(drag_count == 0, "full exclusion");
+  zan_invar_detach(sid);
+}
+
 int main(void) {
   const ZanInvarHostVtable vt = {sizeof(ZanInvarHostVtable), 0, Invoke, 0, 0};
   // The frozen 3b's display-only vtable: no invoke_json.
   const ZanInvarHostVtable display_only = {sizeof(ZanInvarHostVtable), 0, 0, 0, 0};
   zan_invar_init(ZAN_INVAR_ABI_VERSION);
+  TestDragRects();
 
   Check(zan_invar_attach("peek_rail", 9, 1, &vt, (void*)(uintptr_t)7) == 5 && g_pion_lease == 7,
         "a rail's token handed to Pion as its lease");

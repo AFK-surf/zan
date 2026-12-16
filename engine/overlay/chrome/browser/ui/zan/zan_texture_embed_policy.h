@@ -600,8 +600,7 @@ inline bool HandleFirstFrameTimeout(TextureSlotCache<SharedImageHandle>& cache,
   return true;
 }
 
-// Single-owner presentation plan for the Windows floating sidebar under
-// `--zan-win-texture-embed`. Invariants:
+// Presentation plan for the Windows docked and floating sidebar:
 // - When `switch_enabled == false`, always keeps the legacy path untouched.
 // - During `texture_recovering`, recovery timer exclusively owns re-attach
 //   (`should_attach_texture == false`).
@@ -622,6 +621,21 @@ struct FlyoutTexturePresentationPlan {
   int shadow_bottom_radius_dip = 0;
 };
 
+enum class EmptyNtpPresentation { kNone, kTexture, kLegacyHwnd };
+
+inline EmptyNtpPresentation ResolveEmptyNtpPresentation(
+    bool switch_enabled,
+    bool has_text_input_support,
+    bool texture_fallback,
+    bool can_mount = true) {
+  if (!can_mount) {
+    return EmptyNtpPresentation::kNone;
+  }
+  return switch_enabled && has_text_input_support && !texture_fallback
+             ? EmptyNtpPresentation::kTexture
+             : EmptyNtpPresentation::kLegacyHwnd;
+}
+
 inline FlyoutTexturePresentationPlan ResolveFlyoutTexturePresentation(
     bool switch_enabled,
     bool flyout_active,
@@ -633,7 +647,9 @@ inline FlyoutTexturePresentationPlan ResolveFlyoutTexturePresentation(
     int min_flyout_radius_dip = 8,
     bool texture_has_frame = false,
     bool texture_recovering = false,
-    bool native_page_visible = false) {
+    bool native_page_visible = false,
+    bool allow_docked_texture = false,
+    bool has_text_input_support = true) {
   FlyoutTexturePresentationPlan plan;
   if (flyout_active) {
     const int min_r = std::max(0, min_flyout_radius_dip);
@@ -642,8 +658,8 @@ inline FlyoutTexturePresentationPlan ResolveFlyoutTexturePresentation(
   }
   // A Views texture cannot sit above the empty page's native input HWND.
   // Keep the sidebar on its native sibling while that page is mounted.
-  if (!switch_enabled || !flyout_active || texture_fallback ||
-      native_page_visible) {
+  if (!switch_enabled || !has_text_input_support || texture_fallback ||
+      native_page_visible || (!flyout_active && !allow_docked_texture)) {
     return plan;
   }
   const bool has_lifecycle = texture_attached || texture_recovering;

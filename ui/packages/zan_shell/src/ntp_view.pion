@@ -338,7 +338,11 @@ fn ntp_commit_item(store : SidebarStore, it : proto::OmniSuggestItem) -> Unit {
   }
 }
 
-pub fn build_ntp_view(root : view::View, store : SidebarStore) -> Unit {
+pub fn build_ntp_view(
+  root : view::View,
+  store : SidebarStore,
+  on_drag_around~ : Option[(Double, Double, Double, Double, Double, Double) -> Unit] = None,
+) -> Unit {
   store.ntp_surface_active.v = true
 
   // Per-surface dark mode is derived directly inside `zan_store_to_shell_model` from
@@ -710,6 +714,7 @@ pub fn build_ntp_view(root : view::View, store : SidebarStore) -> Unit {
       model,
       window_frame=fn(w, h) { ntp_canvas_frame(store, w, h) },
       card_hidden=overlay_hides_ntp,
+      on_drag_around=on_drag_around,
       fn(intent : shell_ui::ShellIntent) -> Unit {
         if !is_ntp_active() || overlay_hides_ntp() {
           return

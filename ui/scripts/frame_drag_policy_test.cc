@@ -248,6 +248,14 @@ void TestEmptyPlaceholderModes() {
     Expect(!ShouldTreatMultiContentsPointAsWindowCaption(in),
            "empty ntp: inside card stays HTCLIENT so Invar ntp handles input + moves_window");
 
+    in.empty_ntp_drag_hit = true;
+    Expect(ShouldTreatMultiContentsPointAsWindowCaption(in), "texture background drags");
+    in.widget_owned_by_anchor_hit = true;
+    Expect(!ShouldTreatMultiContentsPointAsWindowCaption(in), "popup wins over background");
+    in.widget_owned_by_anchor_hit = false;
+    in.active_is_placeholder = false;
+    Expect(!ShouldTreatMultiContentsPointAsWindowCaption(in), "real page ignores stale hit");
+    in.active_is_placeholder = true;
     in.point_x = 4;
     in.point_y = 400;
     Expect(!ShouldTreatMultiContentsPointAsWindowCaption(in), "empty ntp: sidebar_resize_gap still excluded");

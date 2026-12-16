@@ -85,6 +85,7 @@ class ZanShellView : public views::View, public views::ViewObserver {
   void NotifyOverlaySnapshotUpdated(const base::DictValue& base_snapshot,
                                     bool omnibox_only = false);
 #if BUILDFLAG(IS_WIN)
+  bool IsEmptyNtpShowingLegacyHwnd() const;
   void OnSidebarSnapshotEncoded(const std::string& encoded_json);
   bool IsUsingTextureHost() const { return win_flyout_texture_active_; }
 #endif
@@ -132,6 +133,8 @@ class ZanShellView : public views::View, public views::ViewObserver {
   void SetMacWindowButtonsHidden(bool hide);
   std::array<bool, 3> hidden_window_buttons_{};
 #endif
+  void ScheduleThemeBoundsNotification();
+  bool theme_notification_pending_ = false;
 #if BUILDFLAG(IS_WIN)
   void SyncWinFlyoutTextureHost(ShadowFrameView* shadow = nullptr);
   void OnWinFlyoutTextureHalted();

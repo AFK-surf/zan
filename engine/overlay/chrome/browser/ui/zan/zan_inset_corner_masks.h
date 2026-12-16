@@ -11,7 +11,9 @@
 #include "chrome/browser/ui/zan/zan_inset_corner_policy.h"
 #include "third_party/skia/include/core/SkColor.h"
 #include "ui/base/metadata/metadata_header_macros.h"
+#include "ui/gfx/geometry/point.h"
 #include "ui/gfx/geometry/rect.h"
+#include "ui/gfx/geometry/size.h"
 #include "ui/views/layout/proposed_layout.h"
 #include "ui/views/view.h"
 #include "ui/views/view_observer.h"
@@ -39,6 +41,9 @@ class ZanEmptyCanvasView : public views::View {
                         float visual_radius,
                         bool use_aa_corner_mask,
                         SkColor shadow_frame_color = SK_ColorTRANSPARENT);
+  void SetFrameTheme(std::optional<FrameThemeSpec> theme);
+  void SchedulePaintIfTextured();
+  void OnBoundsChanged(const gfx::Rect& previous_bounds) override;
   void SetCardRectInView(const InsetRect& card_in_view);
 
   SkColor surface_color() const { return surface_color_; }
@@ -49,6 +54,10 @@ class ZanEmptyCanvasView : public views::View {
   void OnPaint(gfx::Canvas* canvas) override;
 
  private:
+  std::optional<FrameThemeSpec> theme_;
+  gfx::Point last_paint_origin_;
+  gfx::Size last_paint_window_size_;
+  bool has_painted_theme_ = false;
   SkColor surface_color_ = SK_ColorTRANSPARENT;
   SkColor shadow_frame_color_ = SK_ColorTRANSPARENT;
   InsetRect card_in_view_{};

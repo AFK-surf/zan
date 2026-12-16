@@ -36,6 +36,7 @@ pub fn build_ntp_surface(
   emit : (ShellIntent) -> Unit,
   window_frame~ : (Double, Double) -> (Double, Double, Double, Double) = fn(w, h) { (SP_8, SP_8, w + SP_16, h + SP_16) },
   card_hidden~ : () -> Bool = fn() { false },
+  on_drag_around~ : Option[(Double, Double, Double, Double, Double, Double) -> Unit] = None,
 ) -> Unit {
   let model = shell_model_with_space_mode(model)
   let built : signals::Ref[Bool] = signals::ref_new(false)
@@ -84,11 +85,31 @@ pub fn build_ntp_surface(
   }
   let hints_open = signals::signal(false)
 
+  // Only geometry crosses the card's lifetime. The node owns its layout
+  // observer and the canvas owns the size/visibility subscription.
+  let exclusion = signals::signal((0.0, 0.0, 0.0, 0.0))
+  match on_drag_around {
+    Some(report) => root.reacts(fn() {
+      let size = root.laid_size_told().unwrap_or((0.0, 0.0))
+      (size, if card_hidden() { (0.0, 0.0, 0.0, 0.0) } else { exclusion.get() })
+    }, fn(state) {
+      let (size, rect) = state
+      let (vw, vh) = size
+      let (x, y, w, h) = rect
+      report(vw, vh, x, y, w, h)
+    })
+    None => ()
+  }
+
   root.show(fn() { !card_hidden() }, at_once=true, fn(anchor_wrap : view::View) -> Unit {
     let _ = anchor_wrap
     .over(view::Live::Is(true), edges=(Some(SP_0), Some(SP_0), None, None))
     .margin(view::Live::By(fn() { (pal_left(), pal_top(), SP_0, SP_0) }))
     .width(view::Live::By(fn() { Some(pal_w()) }))
+
+    if on_drag_around is Some(_) {
+      let _ = anchor_wrap.on_layout(fn(x, y, w, h) { exclusion.set((x, y, w, h)) })
+    }
 
     let _ = shell_palette_panel(
       anchor_wrap,

@@ -21,6 +21,10 @@ class NativeViewHost;
 
 namespace zan {
 
+#if BUILDFLAG(IS_WIN)
+class ZanInvarTextureViewWin;
+#endif
+
 // Host controller for the persistent right-view centered `kind == "ntp"` Invar
 // empty-state search surface. Lazy-mounts into MultiContentsView's
 // `kZanEmptyNtpHostViewId` NativeViewHost ONLY while empty state is visible,
@@ -48,6 +52,9 @@ class ZanEmptyNtpController : public views::ViewObserver {
   void Reset();
 
   bool IsShowing() const;
+#if BUILDFLAG(IS_WIN)
+  bool IsShowingLegacyHwnd() const;
+#endif
   bool FocusFromShortcut();
   void PushSnapshot(const base::DictValue& base_snapshot);
 
@@ -66,6 +73,7 @@ class ZanEmptyNtpController : public views::ViewObserver {
   void SyncMount();
   bool Unmount(bool host_is_deleting = false);
   bool OwnsView() const;
+  bool CanPushSnapshot() const;
   void SyncBounds();
   void PushCachedSnapshotLocked(bool force_push);
   static void OnInvokeThunk(void* host_ctx,
@@ -88,6 +96,13 @@ class ZanEmptyNtpController : public views::ViewObserver {
   std::string last_pushed_;
 #if BUILDFLAG(IS_WIN)
   void ObserveTopbar();
+  bool AttachTexture();
+  void SyncTextureCornerRadii();
+  void RemoveTexture(bool host_is_deleting);
+  void OnTextureHalted();
+  void OnTextureFrameChanged();
+  raw_ptr<ZanInvarTextureViewWin> texture_view_ = nullptr;
+  bool texture_fallback_ = false;
   base::ScopedClosureRunner topbar_observation_;
   int topbar_bottom_ = 0;
   bool pending_initial_focus_ = false;

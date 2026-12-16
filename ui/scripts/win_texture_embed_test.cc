@@ -2265,9 +2265,52 @@ void TestTextureInput() {
       "[Mock host] Texture key routing, focus, UTF-16 and IME state PASS");
 }
 
+void TestWindowsTexturePresentation() {
+  using zan::EmptyNtpPresentation;
+  using zan::ResolveEmptyNtpPresentation;
+  assert(ResolveEmptyNtpPresentation(true, true, false, false) ==
+         EmptyNtpPresentation::kNone);
+  for (unsigned bits = 0; bits < 512; ++bits) {
+    const bool enabled = bits & 1;
+    const bool text = bits & 2;
+    const bool fallback = bits & 4;
+    const bool native = bits & 8;
+    const bool frame = bits & 16;
+    const bool recovering = bits & 32;
+    const bool attached = bits & 64;
+    const bool flyout = bits & 128;
+    const bool ntp_failed = bits & 256;
+    const auto ntp = ResolveEmptyNtpPresentation(enabled, text, ntp_failed);
+    assert(ntp == (enabled && text && !ntp_failed
+                       ? EmptyNtpPresentation::kTexture
+                       : EmptyNtpPresentation::kLegacyHwnd));
+    const auto sidebar = [&](bool hwnd) {
+      return ResolveFlyoutTexturePresentation(
+          enabled, flyout, true, attached, fallback, 4, 12, 8, frame,
+          recovering, hwnd, /*allow_docked_texture=*/true, text);
+    };
+    const auto plan = sidebar(native);
+    const bool eligible = enabled && text && !fallback && !native;
+    assert(plan.use_texture_view == eligible);
+    assert(plan.should_attach_texture == (eligible && !attached && !recovering));
+    assert(plan.show_texture_view == (eligible && attached));
+    assert(plan.show_legacy_host == !(eligible && attached && frame && !recovering));
+    assert(plan.shadow_top_radius_dip == (flyout ? 8 : 0));
+    assert(plan.shadow_bottom_radius_dip == (flyout ? 12 : 0));
+    const bool rounded = eligible && attached && flyout;
+    assert(plan.card_top_radius_dip == (rounded ? 8 : 0));
+    assert(plan.card_bottom_radius_dip == (rounded ? 12 : 0));
+    assert(plan.fast_rounded_corner == rounded);
+    assert(sidebar(ntp == EmptyNtpPresentation::kLegacyHwnd).use_texture_view ==
+           (enabled && text && !ntp_failed && !fallback));
+  }
+  std::puts("[Mock host] 512 Windows sidebar and empty page combinations PASS");
+}
+
 }  // namespace
 
 int main() {
+  TestWindowsTexturePresentation();
   TestTextureInput();
   TestGate1_StaticSizeAlternatingPatterns();
   TestGate2_ResizeAndGenTurnoverCleanClose();
