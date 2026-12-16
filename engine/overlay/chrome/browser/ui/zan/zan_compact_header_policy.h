@@ -3,6 +3,8 @@
 
 #include <cmath>
 
+#include "chrome/browser/ui/zan/zan_frame_spacing.h"
+
 namespace zan {
 
 // ScreenWin::DIPToClientRect encloses the DIP rect. Round the two edges
@@ -42,6 +44,26 @@ struct CompactHeaderRect {
     return !IsEmpty() && px >= x && px < right() && py >= y && py < bottom();
   }
 };
+
+// Include the restored frame's 1 DIP top resize edge. For all other
+// frames, start at WindowTopY().
+inline constexpr int ComputeCompactMouseRevealEdgeY(int window_top_y) {
+  return window_top_y == 1 ? 0 : window_top_y;
+}
+
+inline constexpr bool ShouldRevealCompactHeaderOnMouseHover(
+    int cursor_x,
+    int cursor_y,
+    int window_top_y,
+    const CompactHeaderRect& bar_rect,
+    bool has_mouse_button_down) {
+  if (has_mouse_button_down || bar_rect.IsEmpty()) {
+    return false;
+  }
+  const int edge = ComputeCompactMouseRevealEdgeY(window_top_y);
+  return cursor_x >= bar_rect.x && cursor_x < bar_rect.right() &&
+         cursor_y >= edge && cursor_y < edge + kPageFrameInsetDip;
+}
 
 struct CompactHeaderExitInput {
   int cursor_x = 0;

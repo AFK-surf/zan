@@ -6,7 +6,7 @@ LTR/RTL symmetry.
 Compiles and executes three layers under `-std=c++20 -Wall -Wextra -Werror`
 (plus ASan/UBSan on POSIX):
   1. Pure `zan_compact_header_policy.h`:
-     - Upward/left/right/downward cursor exits, maximized WindowTopY, empty rect.
+     - Upward/left/right/downward cursor exits, nonzero WindowTopY, empty rect.
      - Mirrored LTR & RTL pair for `ComputeCompactHeaderLogicalBounds` +
        `MirrorCompactHeaderRect` (verifying RTL 240 DIP sidebar in 1280 DIP
        window produces 1040 DIP header at visual `[0, 1040)`, never width 0!).
@@ -53,7 +53,7 @@ def compile_and_run(compiler: str, src_path: pathlib.Path, exe_path: pathlib.Pat
         src_path.read_text(encoding="utf-8"),
         exe_path.name,
         tmp_dir=exe_path.parent,
-        include_overlay=False,
+        include_overlay=True,
         include_dirs=[ZAN_DIR],
         capture_output=True,
         cxx=compiler,
@@ -63,6 +63,7 @@ def compile_and_run(compiler: str, src_path: pathlib.Path, exe_path: pathlib.Pat
 def run_policy_probe(compiler: str, tmp_path: pathlib.Path) -> None:
     src = r"""
 #include <cmath>
+#include <initializer_list>
 #include <cstdio>
 #include <cstdlib>
 #include "zan_compact_header_policy.h"
@@ -86,7 +87,7 @@ int main() {
   check(ComputeEmptyNtpTopClipPx(8, 32, 1.25f, 600) == 30, "125%");
   check(ComputeEmptyNtpTopClipPx(8, 32, 1.5f, 600) == 36, "150%");
   check(ComputeEmptyNtpTopClipPx(8, 32, 2, 600) == 48, "200%");
-  check(ComputeEmptyNtpTopClipPx(8, 40, 1.5f, 600) == 48, "maximized offset");
+  check(ComputeEmptyNtpTopClipPx(8, 40, 1.5f, 600) == 48, "nonzero offset");
   check(ComputeEmptyNtpTopClipPx(9, 33, 1.25f, 600) == 31, "enclosing edges");
   check(ComputeEmptyNtpTopClipPx(8, 32, 2, 10) == 10, "tiny window");
   check(ComputeEmptyNtpTopClipPx(8, 32, 1, 0) == 0, "empty height");
@@ -94,6 +95,23 @@ int main() {
   check(ComputeEmptyNtpTopClipPx(8, 32, 0, 600) == 0, "invalid scale");
   const CompactHeaderRect bar{240, 0, 1040, 38};
   const CompactHeaderRect cap_btns{1142, 0, 138, 38};
+
+  static_assert(ComputeCompactMouseRevealEdgeY(0) == 0);
+  static_assert(ComputeCompactMouseRevealEdgeY(1) == 0);
+  static_assert(ComputeCompactMouseRevealEdgeY(8) == 8);
+  // M160 maximized and restored frames both start the page at y=8.
+  for (int top : {0, 1, 8}) {
+    const int first = top == 8 ? 8 : 0;
+    const int last = top == 8 ? 15 : 7;
+    for (int y = first - 1; y <= last + 1; ++y) {
+      check(ShouldRevealCompactHeaderOnMouseHover(600, y, top, bar, false) ==
+                (first <= y && y <= last), "Reveal only on the exposed bezel");
+      check(!ShouldRevealCompactHeaderOnMouseHover(600, y, top, bar, true),
+            "Dragging cannot reveal the header");
+    }
+  }
+  check(!ShouldRevealCompactHeaderOnMouseHover(600, 1, 1, {240, 1, 1040, 0}, false),
+        "Empty header cannot reveal");
 
   // 1. Inside bar & hysteresis -> keep open
   check(ShouldKeepCompactHeaderOpen({600, 16, 0, bar, 8, false}),
@@ -106,11 +124,11 @@ int main() {
         "Cursor 1 DIP above window must close compact header");
   check(!ShouldKeepCompactHeaderOpen({600, -30, 0, bar, 8, false}),
         "Cursor 30 DIP (45px @ 150%) above window must close compact header");
-  const CompactHeaderRect max_bar{240, 8, 1040, 38};
-  check(!ShouldKeepCompactHeaderOpen({600, 7, 8, max_bar, 8, false}),
-        "Cursor above maximized WindowTopY must close compact header");
-  check(ShouldKeepCompactHeaderOpen({600, 8, 8, max_bar, 8, false}),
-        "Cursor at maximized WindowTopY keeps bar open");
+  const CompactHeaderRect offset_bar{240, 8, 1040, 38};
+  check(!ShouldKeepCompactHeaderOpen({600, 7, 8, offset_bar, 8, false}),
+        "Cursor above nonzero WindowTopY must close compact header");
+  check(ShouldKeepCompactHeaderOpen({600, 8, 8, offset_bar, 8, false}),
+        "Cursor at nonzero WindowTopY keeps bar open");
 
   // 3. Left/right/downward exits -> close
   check(!ShouldKeepCompactHeaderOpen({239, 16, 0, bar, 8, false}),
@@ -399,7 +417,8 @@ static zan::CompactHeaderRect ToCompactRect(const gfx::Rect& r) {{
 }}
 
 namespace ui {{
-enum class EventType {{ kMouseExited, kMouseMoved, kMousePressed, kTouchPressed, kTouchMoved, kKeyPressed }};
+enum class EventType {{ kMouseExited, kMouseEntered, kMouseMoved, kMousePressed, kTouchPressed, kTouchMoved, kKeyPressed }};
+enum {{ EF_LEFT_MOUSE_BUTTON = 1, EF_RIGHT_MOUSE_BUTTON = 2, EF_MIDDLE_MOUSE_BUTTON = 4 }};
 enum {{ VKEY_Y = 89, VKEY_ESCAPE = 27 }};
 struct EventTarget {{ virtual ~EventTarget() = default; }};
 struct KeyEvent;
@@ -407,6 +426,8 @@ struct LocatedEvent;
 struct Event {{
   EventType t = EventType::kMouseMoved;
   bool located = false;
+  int event_flags = 0;
+  int flags() const {{ return event_flags; }}
   EventType type() const {{ return t; }}
   bool IsLocatedEvent() const {{ return located; }}
   const KeyEvent* AsKeyEvent() const;
@@ -448,14 +469,19 @@ struct Screen {{
 namespace views {{
 struct View;
 struct Widget {{
+  bool button_down = false;
+  bool IsMouseButtonDown() const {{ return button_down; }}
   View* root_view = nullptr;
   View* GetRootView() const {{ return root_view; }}
 }};
 HWND HWNDForWidget(Widget*) {{ return g_win32_self_hwnd; }}
 struct EventMonitor {{
+  std::vector<ui::EventType> events;
   static std::unique_ptr<EventMonitor> CreateWindowMonitor(
-      ui::EventObserver*, gfx::NativeWindow, std::initializer_list<ui::EventType>) {{
-    return std::make_unique<EventMonitor>();
+      ui::EventObserver*, gfx::NativeWindow, std::initializer_list<ui::EventType> types) {{
+    auto monitor = std::make_unique<EventMonitor>();
+    monitor->events = types;
+    return monitor;
   }}
 }};
 struct CaptionButtons {{
@@ -591,7 +617,7 @@ std::unique_ptr<WindowTargeter> Window::SetEventTargeter(std::unique_ptr<WindowT
 }}
 }}  // namespace aura
 
-{js[js.index("constexpr int kZanCompactRevealTriggerHeight"):js.index(";", js.index("constexpr base::TimeDelta kZanCompactHideDelay"))+1]}
+{js[js.index("constexpr int kZanCompactHideHysteresis"):js.index(";", js.index("constexpr base::TimeDelta kZanCompactHideDelay"))+1]}
 
 struct BrowserFrameViewWin : public views::View {{
   int id = 0;
@@ -604,7 +630,7 @@ struct BrowserFrameViewWin : public views::View {{
   views::Widget widget_storage;
 
   bool IsZanCompactTopbarMode() const {{ return compact_mode; }}
-  int WindowTopY() const {{ return 1; }}
+  int WindowTopY() const {{ return bar_bounds.y(); }}
   gfx::Rect GetZanCompactTopbarBounds() const {{ return bar_bounds; }}
   gfx::Rect GetMirroredRect(const gfx::Rect& r) const {{ return r; }}
   views::Widget* GetWidget() {{ return &widget_storage; }}
@@ -837,6 +863,45 @@ int main() {{
     }}
     base::i18n::g_is_rtl = false;
     header2.layer_dy = 0;
+  }}
+
+  // Exercise the actual subscription and hidden-state handler in frame coordinates.
+  {{
+    BrowserFrameViewWin frame;
+    ZanCompactHoverMonitor mon(&frame);
+    mon.Start(&frame);
+    const auto& events = mon.monitor_->events;
+    for (auto type : {{ui::EventType::kMouseEntered, ui::EventType::kMouseMoved}}) {{
+      check(std::find(events.begin(), events.end(), type) != events.end(),
+            "Hover monitor subscribes to both enter and move");
+      auto reveal = [&](int x, int y, int flags = 0, bool down = false) {{
+        frame.zan_compact_revealed_ = false;
+        frame.widget_storage.button_down = down;
+        ui::LocatedEvent event(type, {{x, y}});
+        event.event_flags = flags;
+        mon.OnEvent(event);
+        return frame.zan_compact_revealed_;
+      }};
+      for (int top : {{0, 1, 8}}) {{
+        const int first = top == 8 ? 8 : 0;
+        const int last = top == 8 ? 15 : 7;
+        for (int left : {{240, 0}}) {{  // Visual LTR and RTL bounds.
+          frame.bar_bounds = {{left, top, 1040, 32}};
+          for (int y = first - 1; y <= last + 1; ++y) {{
+            check(reveal(600, y) == (first <= y && y <= last),
+                  "Enter and move cover the bezel up to the first page row");
+          }}
+          check(!reveal(left - 1, last) && reveal(left, last) &&
+                    reveal(left + 1039, last) && !reveal(left + 1040, last),
+                "Reveal respects both visual edges");
+          for (int flag : {{ui::EF_LEFT_MOUSE_BUTTON, ui::EF_RIGHT_MOUSE_BUTTON,
+                           ui::EF_MIDDLE_MOUSE_BUTTON}}) {{
+            check(!reveal(600, first, flag), "Event button suppresses reveal");
+          }}
+          check(!reveal(600, last, 0, true), "Widget button suppresses reveal");
+        }}
+      }}
+    }}
   }}
 
   // === Part B: Real ZanCompactHoverMonitor Snap Layouts trace (Astra R1 exact sequence) ===
