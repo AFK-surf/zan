@@ -8,6 +8,7 @@ import concurrent.futures
 import os
 import subprocess
 import sys
+import tempfile
 import time
 
 DEFAULT_CDB_PATH = r"C:\Program Files (x86)\Windows Kits\10\Debuggers\x64\cdb.exe"
@@ -220,15 +221,20 @@ def run_lane_b(
     *,
     cwd: str | None = None,
     python_exe: str = sys.executable,
+    boost_file: str = "",
 ) -> tuple[int, str, float]:
     """Offline Windows C++20 and Python test harness lane."""
     started = time.monotonic()
+    set_vars = {
+        "ZAN_WIN_TEST_WORKERS": base_env.get("ZAN_WIN_TEST_WORKERS") or "3",
+        "PYTHONUTF8": "1",
+    }
+    if boost_file:
+        set_vars["ZAN_WIN_TEST_BOOST_FILE"] = boost_file
+        set_vars["ZAN_WIN_TEST_BOOST_WORKERS"] = base_env.get("ZAN_WIN_TEST_BOOST_WORKERS") or "4"
     lane_b_env = _clean_env(
         base_env,
-        set_vars={
-            "ZAN_WIN_TEST_WORKERS": base_env.get("ZAN_WIN_TEST_WORKERS") or "3",
-            "PYTHONUTF8": "1",
-        },
+        set_vars=set_vars,
         unset_vars=("ZAN_RUNTIME_INVENTORY_OUT", "INVAR_NO_DCOMP", "INVAR_ALLOW_OPAQUE_CLEAR"),
     )
     script = base_env.get("ZAN_WIN_TESTS_SCRIPT") or "ui/scripts/run_win_tests.py"
@@ -245,11 +251,24 @@ def run_win_ci(
     _configure_utf8_streams()
     env = dict(os.environ if base_env is None else base_env)
     started = time.monotonic()
-    with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
-        fut_a = pool.submit(run_lane_a, env, cwd=cwd, python_exe=python_exe)
-        fut_b = pool.submit(run_lane_b, env, cwd=cwd, python_exe=python_exe)
-        rc_a, out_a, secs_a = fut_a.result()
-        rc_b, out_b, secs_b = fut_b.result()
+    with tempfile.TemporaryDirectory(prefix="zan_win_ci_boost_") as boost_dir:
+        boost_file = os.path.join(boost_dir, "lane_a_done")
+
+        def run_lane_a_and_signal() -> tuple[int, str, float]:
+            try:
+                return run_lane_a(env, cwd=cwd, python_exe=python_exe)
+            finally:
+                try:
+                    with open(boost_file, "wb"):
+                        pass
+                except OSError:
+                    pass
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+            fut_a = pool.submit(run_lane_a_and_signal)
+            fut_b = pool.submit(run_lane_b, env, cwd=cwd, python_exe=python_exe, boost_file=boost_file)
+            rc_a, out_a, secs_a = fut_a.result()
+            rc_b, out_b, secs_b = fut_b.result()
     total = time.monotonic() - started
 
     print(f"=== Lane A: Pion tests, zan_invar_shell.dll & Win32 embed smoke (rc={rc_a}, {secs_a:.1f}s) ===", flush=True)

@@ -140,7 +140,7 @@ jobs:
           mkdir -p "$out_dir" "$log_dir"
           trap '[ -n "$SHM_TMP" ] && rm -rf "$SHM_TMP"' EXIT
 
-          # Track 1 (Go): vet -> race tests + bsdiff -> wire parity & cross-compile.
+          # Track 1 (Go): vet -> race tests + bsdiff (-vet=off) -> overlap wire parity & cross-compile with bsdiff tail.
           (
             t0=$SECONDS
             (
@@ -148,55 +148,59 @@ jobs:
               go vet ./...
               # Keep every concurrent delta test under -race. Only the two single-threaded
               # large bsdiff window tests run at native speed, alongside the race suite.
-              go test -v -count=1 ./internal/delta -run '^TestBsdiff_(LargeBinaryUnalignedShiftAndSymmetricWindow|ExhaustedOldTailAndPrepend)$' &
+              go test -vet=off -v -count=1 ./internal/delta -run '^TestBsdiff_(LargeBinaryUnalignedShiftAndSymmetricWindow|ExhaustedOldTailAndPrepend)$' > "$log_dir/bsdiff.log" 2>&1 &
               bsdiff_pid=$!
               rc=0
-              go test -race -skip '^TestBsdiff_(LargeBinaryUnalignedShiftAndSymmetricWindow|ExhaustedOldTailAndPrepend)$' ./... || rc=1
-              wait "$bsdiff_pid" || rc=1
+              go test -vet=off -race -skip '^TestBsdiff_(LargeBinaryUnalignedShiftAndSymmetricWindow|ExhaustedOldTailAndPrepend)$' ./... || rc=1
+              echo "[timing] go-vet-and-race: $((SECONDS - t0))s"
+              t1=$SECONDS
+              (
+                cd ..
+                CXX="${CXX:-$(command -v clang++ || command -v g++ || echo c++)}" python3 ui/scripts/updater_wire_parity_test.py > "$log_dir/wire-parity.log" 2>&1
+              ) &
+              p_parity=$!
+              (
+                # Run 5 cross-compiles in two bounded waves (3 then 2) alongside wire parity
+                # to keep 4-vCPU contention low without dropping any build target.
+                GOOS=windows GOARCH=amd64 go build -trimpath -ldflags "-H=windowsgui -s -w" -o "$out_dir/zan-launcher.exe" ./cmd/zan-launcher > "$log_dir/build-launcher.log" 2>&1 & p1=$!
+                GOOS=windows GOARCH=amd64 go build -trimpath -ldflags "-s -w" -o "$out_dir/zan-updater.exe" ./cmd/zan-updater > "$log_dir/build-updater-win.log" 2>&1 & p2=$!
+                GOOS=windows GOARCH=amd64 go build -trimpath -ldflags "-H=windowsgui -s -w" -o "$out_dir/zan-setup.exe" ./cmd/zan-setup > "$log_dir/build-setup.log" 2>&1 & p3=$!
+                xrc=0
+                for pair in "zan-launcher.exe:$p1:build-launcher.log" "zan-updater.exe:$p2:build-updater-win.log" "zan-setup.exe:$p3:build-setup.log"; do
+                  IFS=: read -r label pid lf <<< "$pair"
+                  if ! wait "$pid"; then
+                    echo "::error::go build $label failed"
+                    cat "$log_dir/$lf"
+                    xrc=1
+                  fi
+                done
+                GOOS=windows GOARCH=amd64 go build -trimpath -ldflags "-s -w" -o "$out_dir/zan-setup-pack.exe" ./cmd/zan-setup-pack > "$log_dir/build-setup-pack.log" 2>&1 & p4=$!
+                GOOS=darwin GOARCH=arm64 go build -trimpath -ldflags "-s -w" -o "$out_dir/zan-updater-darwin-arm64" ./cmd/zan-updater > "$log_dir/build-updater-mac.log" 2>&1 & p5=$!
+                for pair in "zan-setup-pack.exe:$p4:build-setup-pack.log" "zan-updater-darwin-arm64:$p5:build-updater-mac.log"; do
+                  IFS=: read -r label pid lf <<< "$pair"
+                  if ! wait "$pid"; then
+                    echo "::error::go build $label failed"
+                    cat "$log_dir/$lf"
+                    xrc=1
+                  fi
+                done
+                exit "$xrc"
+              ) &
+              p_xbuild=$!
+              if ! wait "$bsdiff_pid"; then
+                echo "::error::bsdiff tests failed"
+                rc=1
+              fi
+              cat "$log_dir/bsdiff.log"
+              if ! wait "$p_parity"; then
+                echo "::error::Go <-> C++ updater wire parity test failed"
+                rc=1
+              fi
+              cat "$log_dir/wire-parity.log"
+              wait "$p_xbuild" || rc=1
+              echo "[timing] go-parity-and-xbuild: $((SECONDS - t1))s (go-track total: $((SECONDS - t0))s)"
               exit "$rc"
             )
-            echo "[timing] go-vet-and-test: $((SECONDS - t0))s"
-            t1=$SECONDS
-            CXX="${CXX:-$(command -v clang++ || command -v g++ || echo c++)}" python3 ui/scripts/updater_wire_parity_test.py > "$log_dir/wire-parity.log" 2>&1 &
-            p_parity=$!
-            (
-              cd updater
-              # Run 5 cross-compiles in two bounded waves (3 then 2) alongside wire parity
-              # to keep 4-vCPU contention low without dropping any build target.
-              GOOS=windows GOARCH=amd64 go build -trimpath -ldflags "-H=windowsgui -s -w" -o "$out_dir/zan-launcher.exe" ./cmd/zan-launcher > "$log_dir/build-launcher.log" 2>&1 & p1=$!
-              GOOS=windows GOARCH=amd64 go build -trimpath -ldflags "-s -w" -o "$out_dir/zan-updater.exe" ./cmd/zan-updater > "$log_dir/build-updater-win.log" 2>&1 & p2=$!
-              GOOS=windows GOARCH=amd64 go build -trimpath -ldflags "-H=windowsgui -s -w" -o "$out_dir/zan-setup.exe" ./cmd/zan-setup > "$log_dir/build-setup.log" 2>&1 & p3=$!
-              rc=0
-              for pair in "zan-launcher.exe:$p1:build-launcher.log" "zan-updater.exe:$p2:build-updater-win.log" "zan-setup.exe:$p3:build-setup.log"; do
-                IFS=: read -r label pid lf <<< "$pair"
-                if ! wait "$pid"; then
-                  echo "::error::go build $label failed"
-                  cat "$log_dir/$lf"
-                  rc=1
-                fi
-              done
-              GOOS=windows GOARCH=amd64 go build -trimpath -ldflags "-s -w" -o "$out_dir/zan-setup-pack.exe" ./cmd/zan-setup-pack > "$log_dir/build-setup-pack.log" 2>&1 & p4=$!
-              GOOS=darwin GOARCH=arm64 go build -trimpath -ldflags "-s -w" -o "$out_dir/zan-updater-darwin-arm64" ./cmd/zan-updater > "$log_dir/build-updater-mac.log" 2>&1 & p5=$!
-              for pair in "zan-setup-pack.exe:$p4:build-setup-pack.log" "zan-updater-darwin-arm64:$p5:build-updater-mac.log"; do
-                IFS=: read -r label pid lf <<< "$pair"
-                if ! wait "$pid"; then
-                  echo "::error::go build $label failed"
-                  cat "$log_dir/$lf"
-                  rc=1
-                fi
-              done
-              exit "$rc"
-            ) &
-            p_xbuild=$!
-            rc=0
-            if ! wait "$p_parity"; then
-              echo "::error::Go <-> C++ updater wire parity test failed"
-              rc=1
-            fi
-            cat "$log_dir/wire-parity.log"
-            wait "$p_xbuild" || rc=1
-            echo "[timing] go-parity-and-xbuild: $((SECONDS - t1))s (go-track total: $((SECONDS - t0))s)"
-            exit "$rc"
           ) > "$log_dir/go-track.log" 2>&1 &
           p_go=$!
 
@@ -228,6 +232,8 @@ jobs:
               scripts/release/publish-r2-release.mjs | xargs -P 4 -n 1 nice -n 5 node --check
             wait "$p_sign_check"
             nice -n 5 node --test \
+              scripts/release/win-go-build.test.mjs \
+              scripts/release/packaging.test.mjs \
               engine/scripts/sync-engine.test.mjs \
               engine/scripts/gcp-win-incremental.test.mjs \
               engine/scripts/e2e-cdp-client.test.mjs \
@@ -239,9 +245,7 @@ jobs:
               scripts/release/provision-profile-mac.test.mjs \
               scripts/release/notary-mac.test.mjs \
               scripts/release/zan-installer.test.mjs \
-              scripts/release/packaging.test.mjs \
               scripts/release/sign-win.test.mjs \
-              scripts/release/win-go-build.test.mjs \
               scripts/release/r2-state.test.mjs \
               scripts/release/r2-s3.test.mjs \
               scripts/release/publish-r2-release.test.mjs \
@@ -1341,7 +1345,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          if [ -e ui/deps/invar/.git ] && [ -n "$(git -C ui/deps/invar status --porcelain 2>/dev/null || true)" ]; then
+          if [ "${{ steps.native-deps.outputs.cache-hit }}" != "true" ] && [ -e ui/deps/invar/.git ] && [ -n "$(git -C ui/deps/invar status --porcelain 2>/dev/null || true)" ]; then
             echo "Cached ui/deps/invar working tree was dirty; resetting to clean state" >&2
             git -C ui/deps/invar reset --hard -q
             git -C ui/deps/invar clean -fdq

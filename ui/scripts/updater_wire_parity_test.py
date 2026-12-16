@@ -15,6 +15,7 @@ Validates:
    `restartToUpdate` ThreadPool dispatch all hold.
 """
 
+import concurrent.futures
 import json
 import os
 import re
@@ -31,6 +32,7 @@ EXE_EXT = ".exe" if os.name == "nt" else ""
 
 
 CPP_HARNESS = r"""
+#include <cassert>
 #include <cstdio>
 #include <cstdlib>
 #include <string>
@@ -38,6 +40,18 @@ CPP_HARNESS = r"""
 #include "chrome/browser/ui/zan/zan_updater_policy.h"
 
 int main(int argc, char** argv) {
+  if (argc == 2 && std::string(argv[1]) == "--check-markers") {
+    assert(zan::HasMachineLayoutMarker("zan=0.4.7\r\nlayout=machine-application-v1\r\n"));
+    assert(zan::HasMachineLayoutMarker("\xef\xbb\xbfzan=0.4.8\r\nlayout=machine-application-v1\r\nsha256=aaaa\r\n"));
+    assert(!zan::HasMachineLayoutMarker("zan=0.4.7\r\n"));
+    assert(!zan::HasMachineLayoutMarker("layout=machine-application-v1-fake\r\n"));
+    auto m = zan::ResolveUpdaterPaths("C:\\Program Files\\Zan\\Application", false, "C:\\Program Files\\Zan");
+    assert(m.is_machine_install);
+    assert(m.updater_exe == "C:\\Program Files\\Zan\\zan-updater.exe");
+    auto u = zan::ResolveUpdaterPaths("C:\\Program Files\\Zan\\Application", false, "");
+    assert(!u.is_machine_install);
+    return 0;
+  }
   if (argc != 16) {
     std::fprintf(stderr, "usage: harness bundle_ver is_mac state st_cur avail layer dl full msg pend_valid pend_ver pend_method pend_dl pend_full pend_resume\n");
     return 2;
@@ -145,11 +159,31 @@ def main() -> None:
         cpp_src = tmp / "harness.cc"
         cpp_bin = tmp / f"harness{EXE_EXT}"
         cpp_src.write_text(CPP_HARNESS, encoding="utf-8")
-        subprocess.check_call([
-            *cxx_command(CXX), "-std=c++20", "-Wall", "-Wextra", "-Werror",
-            f"-I{ROOT / 'engine/overlay'}",
-            str(cpp_src), "-o", str(cpp_bin),
-        ])
+        go_bin = shutil.which("go")
+        updater_bin = tmp / f"zan-updater{EXE_EXT}"
+
+        # Compile the C++20 harness and (when `go` is present) build zan-updater concurrently.
+        with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+            cpp_fut = pool.submit(
+                subprocess.check_call,
+                [
+                    *cxx_command(CXX), "-std=c++20", "-Wall", "-Wextra", "-Werror",
+                    f"-I{ROOT / 'engine/overlay'}",
+                    str(cpp_src), "-o", str(cpp_bin),
+                ],
+            )
+            go_fut = (
+                pool.submit(
+                    subprocess.check_call,
+                    [go_bin, "build", "-o", str(updater_bin), "./cmd/zan-updater"],
+                    cwd=str(ROOT / "updater"),
+                )
+                if go_bin
+                else None
+            )
+            cpp_fut.result()
+            if go_fut is not None:
+                go_fut.result()
 
         for gs in sorted(go_states):
             st, _, _, _, _, _ = run_cpp(
@@ -243,31 +277,7 @@ def main() -> None:
             assert run_cpp(cpp_bin, bundle_ver=after, is_mac=False, status_obj=pre_st, staged=pre_staged)[0] == "up-to-date"
 
         # 1d. Machine layout marker helper and ResolveUpdaterPaths (P1-1b):
-        marker_src = tmp / "marker_check.cc"
-        marker_bin = tmp / f"marker_check{EXE_EXT}"
-        marker_src.write_text(
-            '#include <cassert>\n'
-            '#include "chrome/browser/ui/zan/zan_updater_policy.h"\n'
-            'int main() {\n'
-            '  assert(zan::HasMachineLayoutMarker("zan=0.4.7\\r\\nlayout=machine-application-v1\\r\\n"));\n'
-            '  assert(zan::HasMachineLayoutMarker("\\xef\\xbb\\xbfzan=0.4.8\\r\\nlayout=machine-application-v1\\r\\nsha256=aaaa\\r\\n"));\n'
-            '  assert(!zan::HasMachineLayoutMarker("zan=0.4.7\\r\\n"));\n'
-            '  assert(!zan::HasMachineLayoutMarker("layout=machine-application-v1-fake\\r\\n"));\n'
-            '  auto m = zan::ResolveUpdaterPaths("C:\\\\Program Files\\\\Zan\\\\Application", false, "C:\\\\Program Files\\\\Zan");\n'
-            '  assert(m.is_machine_install);\n'
-            '  assert(m.updater_exe == "C:\\\\Program Files\\\\Zan\\\\zan-updater.exe");\n'
-            '  auto u = zan::ResolveUpdaterPaths("C:\\\\Program Files\\\\Zan\\\\Application", false, "");\n'
-            '  assert(!u.is_machine_install);\n'
-            '  return 0;\n'
-            '}\n',
-            encoding="utf-8",
-        )
-        subprocess.check_call([
-            *cxx_command(CXX), "-std=c++20", "-Wall", "-Wextra", "-Werror",
-            f"-I{ROOT / 'engine/overlay'}",
-            str(marker_src), "-o", str(marker_bin),
-        ])
-        subprocess.check_call([str(marker_bin)])
+        subprocess.check_call([str(cpp_bin), "--check-markers"])
 
         # 3. macOS Layer B pending.json survives subsequent manifest_expired check error.
         mac_pend = {"valid": True, "version": "0.3.2", "method": "delta", "downloadedBytes": 12_000_000, "fullArchiveBytes": 180_000_000}
@@ -289,14 +299,8 @@ def main() -> None:
         )
 
         # 5. Real Go CLI check (when `go` is present) confirms real Go binary builds and runs.
-        go_bin = shutil.which("go")
         go_cases = 0
         if go_bin:
-            updater_bin = tmp / f"zan-updater{EXE_EXT}"
-            subprocess.check_call(
-                [go_bin, "build", "-o", str(updater_bin), "./cmd/zan-updater"],
-                cwd=str(ROOT / "updater"),
-            )
             ud = tmp / "ud_verify"
             (ud / "updates").mkdir(parents=True)
             (ud / "shell-updates").mkdir(parents=True)
