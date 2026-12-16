@@ -220,12 +220,12 @@ struct ZanInvarSidebar {
   string cached_archived_tabs_;
   string cached_tab_meta_by_url_;
   string restoring_archive_ids_;
-  struct Tracker {
-    int cancels = 0;
-    void TryCancelAll() { ++cancels; }
-  } favicon_task_tracker_;
-  string requested_favicon_hosts_;
-  string requested_omnibox_favicon_urls_;
+  struct MockFaviconFetcher {
+    int reset_count = 0;
+    void Reset() { ++reset_count; }
+  };
+  std::unique_ptr<MockFaviconFetcher> favicon_fetcher_ =
+      std::make_unique<MockFaviconFetcher>();
   base::flat_map<string, base::flat_map<int, std::pair<string, string>>>
       tab_placements_by_profile_;
 
@@ -469,7 +469,8 @@ int main() {
     sb.tab_placements_by_profile_["Default"][42] = {"life", "reading"};
     sb.active = "Profile 1";
     sb.OnActiveProfileChanged(nullptr, &b);
-    Expect(sb.omnibox_session_->reset_count == 1 &&
+    Expect(sb.favicon_fetcher_->reset_count == 1 &&
+               sb.omnibox_session_->reset_count == 1 &&
                sb.omnibox_session_generation_ == 2u &&
                sb.extensions_sync_count == 1 &&
                sb.downloads_sync_count == 1 &&

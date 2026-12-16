@@ -38,12 +38,22 @@ fn zan_parse_int_opt(raw : String) -> Option[Int] {
 }
 
 fn zan_monogram(title : String, url : String) -> String {
-  let s = if title.trim() != "" { title.trim() } else { url.trim() }
-  if s.length() > 0 {
-    s.slice(0, 1)
-  } else {
-    "Z"
+  let trimmed_title = title.trim()
+  if trimmed_title != "" {
+    let m = shell_ui::shell_first_monogram(trimmed_title)
+    if m != "" && m != "·" {
+      return m
+    }
   }
+  let trimmed_url = url.trim()
+  if trimmed_url != "" {
+    let hk = proto::favicon_host_key(trimmed_url)
+    let m = shell_ui::shell_site_monogram(if hk != "" { hk } else { trimmed_url })
+    if m != "" && m != "·" {
+      return m
+    }
+  }
+  "Z"
 }
 
 let zan_space_presets_cache : signals::Ref[Array[proto::SpaceThemePreset]] = signals::ref_new([])

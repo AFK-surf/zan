@@ -1,6 +1,8 @@
 #ifndef CHROME_BROWSER_UI_ZAN_ZAN_FAVICON_POLICY_H_
 #define CHROME_BROWSER_UI_ZAN_ZAN_FAVICON_POLICY_H_
 
+#include <algorithm>
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <deque>
@@ -8,93 +10,139 @@
 #include <string>
 #include <string_view>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
+#include <vector>
 
 namespace zan {
 
-// Normalizes an HTTP(S) URL or web hostname into the exact canonical site-icon
-// key expected by `proto::favicon_host_key` in `ui/packages/proto/favicon.pion`
-// (lowercased host without scheme, path/query/fragment, userinfo, port,
-// trailing dots, or leading `www.` when longer than 4 chars). Returns empty for
-// non-HTTP(S) schemes (e.g. `chrome://`, `about:`, `data:`, `file://`).
+inline constexpr int kMaxFaviconInputDimension = 1024, kMaxFaviconPushDimension = 64;
+inline constexpr int64_t kMaxFaviconInputPixels = int64_t{kMaxFaviconInputDimension} * kMaxFaviconInputDimension;
+inline constexpr size_t kMaxFaviconPushPngBytes = 256 * 1024, kMaxFaviconHtmlScanBytes = 64 * 1024,
+                        kMaxFaviconDataUrlBytes = 64 * 1024, kMaxFaviconRemoteDownloadBytes = 256 * 1024,
+                        kMaxConcurrentRemoteFaviconFetches = 4, kMaxQueuedRemoteFaviconFetches = 64,
+                        kMaxHtmlFaviconCandidates = 4;
+inline constexpr int64_t kFaviconLocalMissCooldownMs = 60 * 1000, kFaviconRemoteFailCooldownMs = 5 * 60 * 1000;
+
+namespace detail {
+
+inline bool IsSpace(char c) { return c == ' ' || (c >= '\t' && c <= '\r'); }
+inline char LowerChar(char ch) { const auto c = static_cast<unsigned char>(ch); return static_cast<char>((c >= 'A' && c <= 'Z') ? (c + 32) : c); }
+inline std::string AsciiLower(std::string_view s) { std::string o; o.reserve(s.size()); for (char ch : s) o.push_back(LowerChar(ch)); return o; }
+inline bool EqCI(std::string_view a, std::string_view b) {
+  if (a.size() != b.size()) return false;
+  for (size_t i = 0; i < a.size(); ++i) if (LowerChar(a[i]) != LowerChar(b[i])) return false;
+  return true;
+}
+inline bool StartsCI(std::string_view s, std::string_view p) { return s.size() >= p.size() && EqCI(s.substr(0, p.size()), p); }
+inline std::string_view Trim(std::string_view s) {
+  while (!s.empty() && IsSpace(s.front())) s.remove_prefix(1);
+  while (!s.empty() && IsSpace(s.back())) s.remove_suffix(1);
+  return s;
+}
+inline bool ParsePort(std::string_view port, uint32_t* out) {
+  if (port.empty() || port.size() > 5) return false;
+  uint32_t v = 0;
+  for (char c : port) { if (c < '0' || c > '9') return false; v = v * 10u + static_cast<uint32_t>(c - '0'); }
+  if (v == 0 || v > 65535u) return false;
+  *out = v; return true;
+}
+inline std::string NormalizeChromeKey(std::string_view scheme, std::string_view auth) {
+  if (const size_t cut = auth.find_first_of("/?#"); cut != std::string_view::npos) auth = auth.substr(0, cut);
+  if (const size_t at = auth.rfind('@'); at != std::string_view::npos) auth.remove_prefix(at + 1);
+  if (const size_t colon = auth.find(':'); colon != std::string_view::npos) {
+    if (scheme != "chrome") return {};
+    auth = auth.substr(0, colon);
+  }
+  while (!auth.empty() && auth.back() == '.') auth.remove_suffix(1);
+  if (auth.empty()) return {};
+  for (char ch : auth) if (static_cast<unsigned char>(ch) <= 0x20u || static_cast<unsigned char>(ch) >= 0x7Fu) return {};
+  std::string h = AsciiLower(auth);
+  if (scheme == "chrome" && (h == "newtab" || h == "new-tab-page")) return {};
+  return std::string(scheme) + ":" + h;
+}
+inline std::string DecodeEntities(std::string_view s) {
+  std::string out; out.reserve(s.size());
+  for (size_t i = 0; i < s.size();) {
+    if (s[i] == '&') {
+      const auto r = s.substr(i);
+      if (StartsCI(r, "&amp;")) { out.push_back('&'); i += 5; continue; }
+      if (StartsCI(r, "&quot;")) { out.push_back('"'); i += 6; continue; }
+      if (StartsCI(r, "&#39;")) { out.push_back('\''); i += 5; continue; }
+      if (StartsCI(r, "&apos;")) { out.push_back('\''); i += 6; continue; }
+    }
+    out.push_back(s[i++]);
+  }
+  return out;
+}
+inline int ParseMaxSizePx(std::string_view sizes) {
+  int best = 0;
+  for (size_t i = 0; i < sizes.size();) {
+    while (i < sizes.size() && IsSpace(sizes[i])) ++i;
+    const size_t st = i;
+    while (i < sizes.size() && !IsSpace(sizes[i])) ++i;
+    const auto tok = sizes.substr(st, i - st);
+    size_t x = tok.find_first_of("xX");
+    uint32_t w = 0, h = 0;
+    if (x != std::string_view::npos && x > 0 && x + 1 < tok.size() &&
+        ParsePort(tok.substr(0, x), &w) && ParsePort(tok.substr(x + 1), &h))
+      best = std::max(best, static_cast<int>(std::max(w, h)));
+  }
+  return best;
+}
+
+}  // namespace detail
+
+// Normalizes an HTTP(S)/chrome-extension/chrome URL or host into the canonical
+// site-icon key matching `proto::favicon_host_key` in `ui/packages/proto/favicon.pion` 1:1.
 inline std::string NormalizeFaviconHostKey(std::string_view input) {
-  while (!input.empty() && (input.front() == ' ' || input.front() == '\t' ||
-                            input.front() == '\r' || input.front() == '\n')) {
-    input.remove_prefix(1);
-  }
-  while (!input.empty() && (input.back() == ' ' || input.back() == '\t' ||
-                            input.back() == '\r' || input.back() == '\n')) {
-    input.remove_suffix(1);
-  }
-  if (input.empty()) {
-    return std::string();
-  }
-
+  input = detail::Trim(input);
+  if (input.empty()) return {};
   std::string_view h = input;
-  const size_t sch = h.find("://");
-  if (sch != std::string_view::npos) {
-    std::string scheme;
-    scheme.reserve(sch);
-    for (size_t i = 0; i < sch; ++i) {
-      const unsigned char c = static_cast<unsigned char>(h[i]);
-      scheme.push_back(
-          static_cast<char>((c >= 'A' && c <= 'Z') ? (c + 32) : c));
-    }
-    if (scheme != "http" && scheme != "https") {
-      return std::string();
-    }
+  std::string scheme;
+  if (const size_t sch = h.find("://"); sch != std::string_view::npos) {
+    scheme = detail::AsciiLower(h.substr(0, sch));
     h.remove_prefix(sch + 3);
+    if (scheme == "chrome-extension" || scheme == "chrome") return detail::NormalizeChromeKey(scheme, h);
+    if (scheme != "http" && scheme != "https") return {};
+  } else if (detail::StartsCI(h, "chrome-extension:")) {
+    return detail::NormalizeChromeKey("chrome-extension", h.substr(17));
+  } else if (detail::StartsCI(h, "chrome:")) {
+    return detail::NormalizeChromeKey("chrome", h.substr(7));
   }
+  if (const size_t cut = h.find_first_of("/?#"); cut != std::string_view::npos) h = h.substr(0, cut);
+  if (const size_t at = h.rfind('@'); at != std::string_view::npos) h.remove_prefix(at + 1);
 
-  const size_t cut = h.find_first_of("/?#");
-  if (cut != std::string_view::npos) {
-    h = h.substr(0, cut);
-  }
-  const size_t at = h.rfind('@');
-  if (at != std::string_view::npos) {
-    h.remove_prefix(at + 1);
-  }
+  std::string_view host_part, port_part;
+  bool has_colon = false;
   if (!h.empty() && h.front() == '[') {
     const size_t close = h.find(']');
-    if (close != std::string_view::npos) {
-      h = h.substr(0, close + 1);
-    }
+    if (close == std::string_view::npos) return {};
+    host_part = h.substr(0, close + 1);
+    const auto rest = h.substr(close + 1);
+    if (!rest.empty()) { if (rest.front() != ':') return {}; has_colon = true; port_part = rest.substr(1); }
+  } else if (const size_t colon = h.find(':'); colon != std::string_view::npos) {
+    has_colon = true; host_part = h.substr(0, colon); port_part = h.substr(colon + 1);
   } else {
-    const size_t colon = h.find(':');
-    if (colon != std::string_view::npos) {
-      // Without an explicit `http(s)://` scheme, a non-numeric suffix after `:`
-      // indicates a non-HTTP scheme such as `about:blank`, `data:...`, or
-      // `javascript:...` rather than a `host:port` pair.
-      if (sch == std::string_view::npos) {
-        const std::string_view suffix = h.substr(colon + 1);
-        if (suffix.empty()) {
-          return std::string();
-        }
-        for (char c : suffix) {
-          if (c < '0' || c > '9') {
-            return std::string();
-          }
-        }
-      }
-      h = h.substr(0, colon);
-    }
-  }
-  while (!h.empty() && h.back() == '.') {
-    h.remove_suffix(1);
-  }
-  if (h.empty()) {
-    return std::string();
+    host_part = h;
   }
 
-  std::string out;
-  out.reserve(h.size());
-  for (char ch : h) {
-    const unsigned char c = static_cast<unsigned char>(ch);
-    out.push_back(static_cast<char>((c >= 'A' && c <= 'Z') ? (c + 32) : c));
+  std::string port_suffix;
+  if (has_colon) {
+    if (port_part.empty()) { if (scheme.empty()) return {}; }
+    else {
+      uint32_t pn = 0;
+      if (!detail::ParsePort(port_part, &pn)) return {};
+      const bool def = (scheme == "http" && pn == 80u) || (scheme == "https" && pn == 443u);
+      if (!def) port_suffix = ":" + std::to_string(pn);
+    }
   }
-  if (out.size() > 4 && out.compare(0, 4, "www.") == 0) {
-    out.erase(0, 4);
-  }
+  while (!host_part.empty() && host_part.back() == '.') host_part.remove_suffix(1);
+  if (host_part.empty()) return {};
+  for (char ch : host_part) if (static_cast<unsigned char>(ch) <= 0x20u || static_cast<unsigned char>(ch) == 0x7Fu) return {};
+  std::string out = detail::AsciiLower(host_part);
+  if (out.size() > 4 && out.compare(0, 4, "www.") == 0) out.erase(0, 4);
+  out.append(port_suffix);
   return out;
 }
 
@@ -136,6 +184,278 @@ inline std::string ComputeFaviconHash64Hex(std::span<const uint8_t> bytes) {
 }
 
 inline constexpr size_t kMaxFaviconCacheEntries = 512;
+
+struct FaviconDimensions { int width = 0; int height = 0; bool valid = false; bool needs_resize = false; };
+
+// Hard decompression-bomb cap <= 1024x1024 (<= 4 MiB RGBA); scales > 64px to 64px.
+inline FaviconDimensions ComputeFaviconTargetSize(int width, int height) {
+  if (width <= 0 || height <= 0 || width > kMaxFaviconInputDimension ||
+      height > kMaxFaviconInputDimension || int64_t{width} * height > kMaxFaviconInputPixels)
+    return FaviconDimensions{0, 0, false, false};
+  if (width <= kMaxFaviconPushDimension && height <= kMaxFaviconPushDimension)
+    return FaviconDimensions{width, height, true, false};
+  const int w = (width >= height) ? kMaxFaviconPushDimension
+                                  : std::max(1, static_cast<int>((int64_t{width} * kMaxFaviconPushDimension + height / 2) / height));
+  const int h = (height > width) ? kMaxFaviconPushDimension
+                                 : std::max(1, static_cast<int>((int64_t{height} * kMaxFaviconPushDimension + width / 2) / width));
+  return FaviconDimensions{w, h, true, true};
+}
+
+// SSRF guard: true for localhost, non-public/intranet names, or private/loopback IPs.
+inline bool IsRestrictedFaviconHost(std::string_view host) {
+  host = detail::Trim(host);
+  while (!host.empty() && host.back() == '.') host.remove_suffix(1);
+  if (host.empty()) return true;
+  std::string lo = detail::AsciiLower(host);
+  if (lo.front() == '[' && lo.back() == ']') lo = lo.substr(1, lo.size() - 2);
+  if (lo == "localhost" || lo.ends_with(".localhost") || lo.ends_with(".local") ||
+      lo.ends_with(".internal") || lo.ends_with(".home.arpa")) return true;
+  if (lo.find(':') != std::string::npos) {
+    return lo == "::1" || lo == "::" || lo == "0:0:0:0:0:0:0:1" || lo == "0:0:0:0:0:0:0:0" ||
+           lo.starts_with("fc") || lo.starts_with("fd") || lo.starts_with("fe8") ||
+           lo.starts_with("fe9") || lo.starts_with("fea") || lo.starts_with("feb") || lo.starts_with("::ffff:");
+  }
+  std::array<uint8_t, 4> ip{};
+  size_t pos = 0;
+  bool is_v4 = true;
+  for (size_t part = 0; part < 4 && is_v4; ++part) {
+    const size_t dot = (part < 3) ? lo.find('.', pos) : std::string_view::npos;
+    if (part < 3 && dot == std::string_view::npos) { is_v4 = false; break; }
+    const auto seg = (dot == std::string_view::npos) ? std::string_view(lo).substr(pos)
+                                                     : std::string_view(lo).substr(pos, dot - pos);
+    uint32_t v = 0;
+    if (seg.empty() || seg.size() > 3) { is_v4 = false; break; }
+    for (char c : seg) { if (c < '0' || c > '9') { is_v4 = false; break; } v = v * 10u + static_cast<uint32_t>(c - '0'); }
+    if (!is_v4 || v > 255u) { is_v4 = false; break; }
+    ip[part] = static_cast<uint8_t>(v);
+    if (part < 3) pos = dot + 1;
+  }
+  if (is_v4) {
+    const uint8_t a = ip[0], b = ip[1];
+    return a == 0 || a == 10 || a == 127 || a >= 224 || (a == 100 && b >= 64 && b <= 127) ||
+           (a == 169 && b == 254) || (a == 172 && b >= 16 && b <= 31) || (a == 192 && b == 168);
+  }
+  return lo.find('.') == std::string::npos;
+}
+
+inline bool IsSafeFaviconDataUrl(std::string_view url) {
+  if (url.size() > kMaxFaviconDataUrlBytes || !detail::StartsCI(url, "data:image/")) return false;
+  const size_t comma = url.find(',');
+  if (comma == std::string_view::npos || comma <= 11 || comma + 1 >= url.size()) return false;
+  const auto meta = url.substr(11, comma - 11);
+  const auto sub = (meta.find(';') == std::string_view::npos) ? meta : meta.substr(0, meta.find(';'));
+  return detail::EqCI(sub, "png") || detail::EqCI(sub, "x-icon") || detail::EqCI(sub, "vnd.microsoft.icon") ||
+         detail::EqCI(sub, "webp") || detail::EqCI(sub, "jpeg") || detail::EqCI(sub, "jpg") ||
+         detail::EqCI(sub, "gif") || detail::EqCI(sub, "bmp");
+}
+
+// Pure C++20 HTML `<head>` `<link rel="icon|shortcut icon|apple-touch-icon">` extractor.
+inline std::vector<std::string> ExtractHtmlFaviconCandidates(std::string_view html) {
+  if (html.size() > kMaxFaviconHtmlScanBytes) html = html.substr(0, kMaxFaviconHtmlScanBytes);
+  struct Cand { int score = 0; std::string href; };
+  std::vector<Cand> found;
+  for (size_t i = 0, n = html.size(); i < n;) {
+    const size_t lt = html.find('<', i);
+    if (lt == std::string_view::npos || lt + 1 >= n) break;
+    if (html.substr(lt).starts_with("<!--")) {
+      const size_t ec = html.find("-->", lt + 4);
+      if (ec == std::string_view::npos) break;
+      i = ec + 3; continue;
+    }
+    size_t p = lt + 1;
+    const bool closing = (p < n && html[p] == '/');
+    if (closing) ++p;
+    const size_t ns = p;
+    while (p < n && !detail::IsSpace(html[p]) && html[p] != '>' && html[p] != '/') ++p;
+    const auto tag = html.substr(ns, p - ns);
+    if ((closing && detail::EqCI(tag, "head")) || (!closing && detail::EqCI(tag, "body"))) break;
+    if (!closing && (detail::EqCI(tag, "script") || detail::EqCI(tag, "style"))) {
+      const std::string end_tag = "</" + detail::AsciiLower(tag);
+      size_t s = p; bool ok = false;
+      while (s < n) {
+        const size_t nl = html.find('<', s);
+        if (nl == std::string_view::npos) break;
+        if (detail::StartsCI(html.substr(nl), end_tag)) {
+          const size_t gt = html.find('>', nl + end_tag.size());
+          i = (gt == std::string_view::npos) ? n : (gt + 1); ok = true; break;
+        }
+        s = nl + 1;
+      }
+      if (!ok) break;
+      continue;
+    }
+    const size_t as = p; char q = '\0'; bool saw_gt = false;
+    while (p < n) {
+      if (q != '\0') { if (html[p] == q) q = '\0'; }
+      else if (html[p] == '"' || html[p] == '\'') q = html[p];
+      else if (html[p] == '>') { saw_gt = true; break; }
+      ++p;
+    }
+    if (!saw_gt) break;
+    const auto attrs = html.substr(as, p - as);
+    i = p + 1;
+    if (closing || !detail::EqCI(tag, "link")) continue;
+
+    std::string_view rel_v, href_v, type_v, sizes_v;
+    for (size_t ap = 0; ap < attrs.size();) {
+      while (ap < attrs.size() && (detail::IsSpace(attrs[ap]) || attrs[ap] == '/')) ++ap;
+      if (ap >= attrs.size()) break;
+      const size_t ks = ap;
+      while (ap < attrs.size() && !detail::IsSpace(attrs[ap]) && attrs[ap] != '=' && attrs[ap] != '/') ++ap;
+      const auto k = attrs.substr(ks, ap - ks);
+      while (ap < attrs.size() && detail::IsSpace(attrs[ap])) ++ap;
+      std::string_view v;
+      if (ap < attrs.size() && attrs[ap] == '=') {
+        ++ap;
+        while (ap < attrs.size() && detail::IsSpace(attrs[ap])) ++ap;
+        if (ap < attrs.size() && (attrs[ap] == '"' || attrs[ap] == '\'')) {
+          const char aq = attrs[ap++]; const size_t vs = ap;
+          while (ap < attrs.size() && attrs[ap] != aq) ++ap;
+          v = attrs.substr(vs, ap - vs);
+          if (ap < attrs.size()) ++ap;
+        } else {
+          const size_t vs = ap;
+          while (ap < attrs.size() && !detail::IsSpace(attrs[ap])) ++ap;
+          v = attrs.substr(vs, ap - vs);
+        }
+      }
+      if (detail::EqCI(k, "rel")) rel_v = v; else if (detail::EqCI(k, "href")) href_v = v;
+      else if (detail::EqCI(k, "type")) type_v = v; else if (detail::EqCI(k, "sizes")) sizes_v = v;
+    }
+    if (rel_v.empty() || href_v.empty() || detail::StartsCI(detail::Trim(type_v), "image/svg")) continue;
+    bool is_icon = false, is_touch = false;
+    for (size_t rp = 0; rp < rel_v.size();) {
+      while (rp < rel_v.size() && detail::IsSpace(rel_v[rp])) ++rp;
+      const size_t ts = rp;
+      while (rp < rel_v.size() && !detail::IsSpace(rel_v[rp])) ++rp;
+      const auto tok = rel_v.substr(ts, rp - ts);
+      if (detail::EqCI(tok, "icon")) is_icon = true;
+      else if (detail::EqCI(tok, "apple-touch-icon") || detail::EqCI(tok, "apple-touch-icon-precomposed")) is_touch = true;
+    }
+    if (!is_icon && !is_touch) continue;
+    std::string href = detail::DecodeEntities(detail::Trim(href_v));
+    const auto path = (href.find_first_of("?#") == std::string::npos) ? std::string_view(href)
+                                                                      : std::string_view(href).substr(0, href.find_first_of("?#"));
+    if (href.empty() || (path.size() >= 4 && detail::EqCI(path.substr(path.size() - 4), ".svg"))) continue;
+    const size_t colon = href.find(':'), sep = href.find_first_of("/?#");
+    if (colon != std::string::npos && (sep == std::string::npos || colon < sep)) {
+      if (detail::StartsCI(href, "data:")) { if (!IsSafeFaviconDataUrl(href)) continue; }
+      else if (!detail::StartsCI(href, "http://") && !detail::StartsCI(href, "https://")) continue;
+    }
+    const int sz = detail::ParseMaxSizePx(sizes_v);
+    const int score = is_icon ? ((sz >= 32 && sz <= 192) ? (300 + std::min(sz, 128)) : (sz > 192 ? 260 : (sz == 0 ? 220 : 150 + sz)))
+                              : (sz >= 64 ? 280 : 240);
+    found.push_back(Cand{score, std::move(href)});
+  }
+  std::stable_sort(found.begin(), found.end(), [](const Cand& a, const Cand& b) { return a.score > b.score; });
+  std::vector<std::string> out;
+  for (auto& c : found) {
+    if (std::find(out.begin(), out.end(), c.href) == out.end()) {
+      out.push_back(std::move(c.href));
+      if (out.size() >= kMaxHtmlFaviconCandidates) break;
+    }
+  }
+  return out;
+}
+
+class ExtensionIconFlightTracker {
+ public:
+  uint64_t TryBegin(const std::string& scope, const std::string& hk) {
+    const std::string ck = (scope.empty() || hk.empty()) ? std::string() : MakeScopedFaviconKey(scope, hk);
+    if (ck.empty() || in_flight_.contains(ck)) return 0;
+    if (in_flight_.size() >= kMaxFaviconCacheEntries) in_flight_.clear();
+    return in_flight_[ck] = next_gen_++;
+  }
+  bool Complete(const std::string& scope, const std::string& hk, uint64_t gen) {
+    if (scope.empty() || hk.empty() || gen == 0) return false;
+    auto it = in_flight_.find(MakeScopedFaviconKey(scope, hk));
+    if (it == in_flight_.end() || it->second != gen) return false;
+    in_flight_.erase(it); return true;
+  }
+  void InvalidateScope(const std::string& scope) {
+    if (scope.empty()) return;
+    const std::string prefix = scope + "\x1f";
+    for (auto it = in_flight_.begin(); it != in_flight_.end();)
+      it = it->first.starts_with(prefix) ? in_flight_.erase(it) : std::next(it);
+  }
+  void InvalidateAll() { in_flight_.clear(); }
+  bool IsInFlight(const std::string& scope, const std::string& hk) const { return in_flight_.contains(MakeScopedFaviconKey(scope, hk)); }
+ private:
+  uint64_t next_gen_ = 1;
+  std::unordered_map<std::string, uint64_t> in_flight_;
+};
+
+class FaviconPrefetchTracker {
+ public:
+  bool TryStart(const std::string& hk, bool allow_remote, const std::string& remote_url, int64_t now_ms) {
+    if (hk.empty()) return false;
+    if (auto it = in_flight_.find(hk); it != in_flight_.end()) {
+      if (allow_remote && !remote_url.empty() && it->second.pending_remote_url.empty())
+        it->second.pending_remote_url = remote_url;
+      return false;
+    }
+    if (auto it = failed_.find(hk); it != failed_.end()) {
+      if (now_ms < it->second.until_ms && (!allow_remote || it->second.tried_remote)) return false;
+      failed_.erase(it);
+    }
+    in_flight_[hk] = Flight{allow_remote ? remote_url : std::string(), allow_remote ? remote_url : std::string(), false};
+    return true;
+  }
+  std::string TakePendingRemoteUrl(const std::string& hk) {
+    auto it = in_flight_.find(hk);
+    if (it == in_flight_.end()) return {};
+    std::string u = std::move(it->second.pending_remote_url); it->second.pending_remote_url.clear();
+    if (!u.empty()) { it->second.active_url = u; it->second.retry_on_fail = false; }
+    return u;
+  }
+  void MarkDeferred(const std::string& hk) { in_flight_.erase(hk); }
+  void MarkSucceeded(const std::string& hk) { in_flight_.erase(hk); failed_.erase(hk); }
+  std::string MarkFailed(const std::string& hk, bool tried_remote, int64_t now_ms, int64_t cooldown_ms) {
+    std::string retry; bool skip = false;
+    if (auto it = in_flight_.find(hk); it != in_flight_.end()) {
+      if (it->second.retry_on_fail) { skip = true; retry = std::move(it->second.pending_remote_url); }
+      in_flight_.erase(it);
+    }
+    if (hk.empty() || skip) return retry;
+    if (failed_.size() >= kMaxFaviconCacheEntries && !failed_.contains(hk)) {
+      for (auto it = failed_.begin(); it != failed_.end();) it = (now_ms >= it->second.until_ms) ? failed_.erase(it) : std::next(it);
+      if (failed_.size() >= kMaxFaviconCacheEntries) failed_.erase(failed_.begin());
+    }
+    failed_[hk] = FailedEntry{now_ms + cooldown_ms, tried_remote};
+    return {};
+  }
+  void ReconcileStoredUrls(std::unordered_map<std::string, std::vector<std::string>> next) {
+    for (auto& [hk, urls] : next) {
+      std::sort(urls.begin(), urls.end()); urls.erase(std::unique(urls.begin(), urls.end()), urls.end());
+      auto it = last_stored_.find(hk);
+      if (it == last_stored_.end() || it->second != urls) {
+        failed_.erase(hk);
+        if (auto fi = in_flight_.find(hk); fi != in_flight_.end()) {
+          fi->second.retry_on_fail = !urls.empty(); fi->second.pending_remote_url.clear();
+          if (!urls.empty()) {
+            std::string nu;
+            for (const auto& u : urls)
+              if (u != fi->second.active_url && (it == last_stored_.end() || !std::binary_search(it->second.begin(), it->second.end(), u))) { nu = u; break; }
+            if (nu.empty()) for (const auto& u : urls) if (u != fi->second.active_url) { nu = u; break; }
+            fi->second.pending_remote_url = nu.empty() ? urls.front() : std::move(nu);
+          }
+        }
+      }
+    }
+    for (auto& [hk, fl] : in_flight_) if (!next.contains(hk)) { fl.retry_on_fail = false; fl.pending_remote_url.clear(); }
+    last_stored_ = std::move(next);
+  }
+  void InvalidateFailed(const std::string& hk) { failed_.erase(hk); }
+  void Clear() { in_flight_.clear(); failed_.clear(); last_stored_.clear(); }
+  bool IsInFlight(const std::string& hk) const { return in_flight_.contains(hk); }
+  size_t failed_size() const { return failed_.size(); }
+ private:
+  struct Flight { std::string active_url, pending_remote_url; bool retry_on_fail = false; };
+  struct FailedEntry { int64_t until_ms = 0; bool tried_remote = false; };
+  std::unordered_map<std::string, Flight> in_flight_;
+  std::unordered_map<std::string, FailedEntry> failed_;
+  std::unordered_map<std::string, std::vector<std::string>> last_stored_;
+};
 
 // Exact 512-entry FIFO deduplication map mirroring Pion's `fav_order` in
 // `ui/packages/shell_ui/favicon_tile.pion` 1:1 so C++ never considers a host

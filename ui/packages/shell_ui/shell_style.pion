@@ -339,29 +339,87 @@ pub fn shell_site_color(host : String) -> Int64 {
   SHELL_TILE_PALETTE_RAW[shell_site_color_index(host)]
 }
 
-///| One-letter monogram for a host (`www.` dropped).
+fn shell_utf8_step(s : String, i : Int) -> (Int, Int) {
+  let n = s.length(); let b0 = s.code_unit_at(i).to_int()
+  if b0 < 0x80 { return (b0, 1) }
+  if b0 >= 0xC2 && b0 <= 0xDF && i + 1 < n {
+    let b1 = s.code_unit_at(i + 1).to_int()
+    if (b1 & 0xC0) == 0x80 { return (((b0 & 0x1F) << 6) | (b1 & 0x3F), 2) }
+  } else if b0 >= 0xE0 && b0 <= 0xEF && i + 2 < n {
+    let b1 = s.code_unit_at(i + 1).to_int(); let b2 = s.code_unit_at(i + 2).to_int()
+    if (b1 & 0xC0) == 0x80 && (b2 & 0xC0) == 0x80 {
+      let cp = ((b0 & 0x0F) << 12) | ((b1 & 0x3F) << 6) | (b2 & 0x3F)
+      if cp >= 0x0800 && !(cp >= 0xD800 && cp <= 0xDFFF) { return (cp, 3) }
+    }
+  } else if b0 >= 0xF0 && b0 <= 0xF4 && i + 3 < n {
+    let b1 = s.code_unit_at(i + 1).to_int(); let b2 = s.code_unit_at(i + 2).to_int(); let b3 = s.code_unit_at(i + 3).to_int()
+    if (b1 & 0xC0) == 0x80 && (b2 & 0xC0) == 0x80 && (b3 & 0xC0) == 0x80 {
+      let cp = ((b0 & 0x07) << 18) | ((b1 & 0x3F) << 12) | ((b2 & 0x3F) << 6) | (b3 & 0x3F)
+      if cp >= 0x10000 && cp <= 0x10FFFF { return (cp, 4) }
+    }
+  }
+  (-1, 1)
+}
+
+fn shell_monogram_is_skip_punct(cp : Int) -> Bool {
+  cp == 0x5B || cp == 0x5D || cp == 0x28 || cp == 0x29 || cp == 0x7B || cp == 0x7D || cp == 0x3C || cp == 0x3E ||
+  cp == 0x22 || cp == 0x27 || cp == 0x60 || cp == 0x2D || cp == 0x5F || cp == 0x2E || cp == 0x3A || cp == 0x2F ||
+  cp == 0x7C || cp == 0x7E || cp == 0x2A || cp == 0x23 || cp == 0x40 || cp == 0x21 || cp == 0x3F ||
+  cp == 0x2022 || cp == 0x00B7 || cp == 0x2013 || cp == 0x2014 || cp == 0x201C || cp == 0x201D || cp == 0x2018 || cp == 0x2019 ||
+  cp == 0x3010 || cp == 0x3011 || cp == 0x300C || cp == 0x300D || cp == 0x300E || cp == 0x300F ||
+  cp == 0xFF08 || cp == 0xFF09 || cp == 0xFF3B || cp == 0xFF3D || cp == 0x300A || cp == 0x300B || cp == 0x3008 || cp == 0x3009
+}
+
+fn shell_is_vs_at(s : String, pos : Int) -> Bool {
+  pos + 3 <= s.length() && s.code_unit_at(pos).to_int() == 0xEF && s.code_unit_at(pos + 1).to_int() == 0xB8 &&
+    (s.code_unit_at(pos + 2).to_int() == 0x8E || s.code_unit_at(pos + 2).to_int() == 0x8F)
+}
+
+///| First meaningful UTF-8 code point for a monogram (skips leading space/FFFD/VS/wrapping punct, uppercases ASCII).
+pub fn shell_first_monogram(raw : String) -> String {
+  let n = raw.length(); let mut first_valid = ""; let mut i = 0
+  while i < n {
+    let (cp, step) = shell_utf8_step(raw, i)
+    let mut next_i = i + step
+    if cp >= 0 && !(cp <= 0x20 || cp == 0xA0 || cp == 0x3000 || cp == 0xFFFD || cp == 0xFE0E || cp == 0xFE0F) {
+      let end = next_i; let has_vs = shell_is_vs_at(raw, end)
+      if has_vs { next_i = end + 3 }
+      let skip = shell_monogram_is_skip_punct(cp)
+      let glyph = if cp >= 0x61 && cp <= 0x7A { SHELL_MONOGRAM_UPPER[cp - 0x61] }
+        else if cp >= 0x41 && cp <= 0x5A { SHELL_MONOGRAM_UPPER[cp - 0x41] }
+        else if !skip && has_vs { raw.slice(i, end + 3) } else { raw.slice(i, end) }
+      if first_valid == "" { first_valid = glyph }
+      if !skip { return glyph }
+    }
+    i = next_i
+  }
+  if first_valid != "" { first_valid } else { "·" }
+}
+
+fn shell_strip_prefix_ci(s : String, p : String) -> Option[String] {
+  let pn = p.length()
+  if s.length() < pn { return None }
+  let mut i = 0
+  while i < pn {
+    let mut c = s.code_unit_at(i).to_int()
+    if c >= 0x41 && c <= 0x5A { c = c + 32 }
+    if c != p.code_unit_at(i).to_int() { return None }
+    i = i + 1
+  }
+  Some(s.slice(pn, s.length()))
+}
+
+///| One-character UTF-8-safe monogram for a host or URL (`www.` / scheme prefixes dropped).
 pub fn shell_site_monogram(host : String) -> String {
-  let n = host.length()
-  let start = if n >= 4 &&
-     host.code_unit_at(0).to_int() == 0x77 &&
-     host.code_unit_at(1).to_int() == 0x77 &&
-     host.code_unit_at(2).to_int() == 0x77 &&
-     host.code_unit_at(3).to_int() == 0x2E {
-    4
-  } else {
-    0
+  let mut h = host.trim()
+  if h == "" { return "·" }
+  for p in ["https://", "http://", "chrome-extension://", "chrome-extension:", "chrome://", "chrome:"] {
+    match shell_strip_prefix_ci(h, p) { Some(r) => { h = r; break }; None => () }
   }
-  if start >= n {
-    return "·"
+  if h.length() > 4 {
+    match shell_strip_prefix_ci(h, "www.") { Some(r) => h = r; None => () }
   }
-  let c = host.code_unit_at(start).to_int()
-  if c >= 0x61 && c <= 0x7A {
-    SHELL_MONOGRAM_UPPER[c - 0x61]
-  } else if c >= 0x41 && c <= 0x5A {
-    SHELL_MONOGRAM_UPPER[c - 0x41]
-  } else {
-    host.slice(start, start + 1)
-  }
+  shell_first_monogram(h)
 }
 
 ///| Corner radius of a tile of edge `size` (a quarter of the edge, snapped to the spacing scale).

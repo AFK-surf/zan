@@ -691,9 +691,9 @@ ZAN_INVAR_EXPORT void zan_invar_put_site_icon(const char* key_utf8,
                                               uint32_t hash_len,
                                               const uint8_t* png_bytes,
                                               uint32_t png_len) {
-  // Reject empty keys or oversized payloads (> 2 MiB) so malformed host data
-  // cannot stall icon decoding on the UI thread.
-  if (!key_utf8 || key_len == 0u || png_len > (2u * 1024u * 1024u)) {
+  // Reject empty keys or oversized payloads (> 256 KiB) so malformed host data
+  // cannot stall icon decoding on the UI thread or bloat the 512-slot cache.
+  if (!key_utf8 || key_len == 0u || png_len > (256u * 1024u)) {
     return;
   }
   if (png_len > 0u && !png_bytes) {

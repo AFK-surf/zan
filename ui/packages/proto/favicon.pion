@@ -1,24 +1,23 @@
 ///| Site icon (favicon) host key and content hash helpers (MIT, adapted from Farview proto).
 
+fn fav_is_space(c : Int) -> Bool { c == 0x20 || (c >= 0x09 && c <= 0x0D) }
+
+fn fav_trim(s : String) -> String {
+  let n = s.length(); let mut a = 0; let mut b = n
+  while a < b && fav_is_space(s.code_unit_at(a).to_int()) { a = a + 1 }
+  while b > a && fav_is_space(s.code_unit_at(b - 1).to_int()) { b = b - 1 }
+  if a == 0 && b == n { s } else { s.slice(a, b) }
+}
+
 fn fav_lower(s : String) -> String {
-  let n = s.length()
-  let mut has_upper = false
-  let mut i = 0
+  let n = s.length(); let mut has_upper = false; let mut i = 0
   while i < n {
     let c = s.code_unit_at(i).to_int()
-    if c >= 65 && c <= 90 {
-      has_upper = true
-      break
-    }
+    if c >= 65 && c <= 90 { has_upper = true; break }
     i = i + 1
   }
-  if !has_upper {
-    return s
-  }
-  let b = s.to_bytes()
-  let bn = b.length()
-  let out = Bytes::new(bn)
-  let mut k = 0
+  if !has_upper { return s }
+  let b = s.to_bytes(); let bn = b.length(); let out = Bytes::new(bn); let mut k = 0
   while k < bn {
     let c = b[k].to_int() & 0xFF
     out[k] = if c >= 65 && c <= 90 { (c + 32).to_byte() } else { b[k] }
@@ -28,44 +27,63 @@ fn fav_lower(s : String) -> String {
 }
 
 fn fav_find_scheme_sep(s : String) -> Int {
-  let n = s.length()
-  let mut i = 0
+  let n = s.length(); let mut i = 0
   while i + 3 <= n {
-    if s.code_unit_at(i).to_int() == 0x3A &&
-       s.code_unit_at(i + 1).to_int() == 0x2F &&
-       s.code_unit_at(i + 2).to_int() == 0x2F {
-      return i
-    }
+    if s.code_unit_at(i).to_int() == 0x3A && s.code_unit_at(i + 1).to_int() == 0x2F && s.code_unit_at(i + 2).to_int() == 0x2F { return i }
     i = i + 1
   }
   -1
 }
 
-fn fav_is_http_scheme(s : String, sch : Int) -> Bool {
-  if sch != 4 && sch != 5 {
-    return false
+fn fav_starts_with_ci(s : String, p : String) -> Bool {
+  let pn = p.length()
+  if s.length() < pn { return false }
+  let mut i = 0
+  while i < pn {
+    let mut c = s.code_unit_at(i).to_int()
+    if c >= 65 && c <= 90 { c = c + 32 }
+    if c != p.code_unit_at(i).to_int() { return false }
+    i = i + 1
   }
-  let c0 = s.code_unit_at(0).to_int()
-  let c1 = s.code_unit_at(1).to_int()
-  let c2 = s.code_unit_at(2).to_int()
-  let c3 = s.code_unit_at(3).to_int()
-  let ok4 = (c0 == 0x68 || c0 == 0x48) &&
-    (c1 == 0x74 || c1 == 0x54) &&
-    (c2 == 0x74 || c2 == 0x54) &&
-    (c3 == 0x70 || c3 == 0x50)
-  if !ok4 {
-    return false
-  }
-  if sch == 4 {
-    return true
-  }
-  let c4 = s.code_unit_at(4).to_int()
-  c4 == 0x73 || c4 == 0x53
+  true
 }
 
-///| Normalized host key for a site's icon (host lowercased without port, user@, trailing dot, or leading `www.`).
-///| Only http(s) URLs and bare hostnames (optionally with `:port`) are accepted; internal schemes like
-///| `chrome://settings/` or `about:blank` return `""` matching `zan::NormalizeFaviconHostKey` 1:1.
+fn fav_parse_port(s : String, start : Int, end : Int) -> Int {
+  let len = end - start
+  if len <= 0 || len > 5 { return -1 }
+  let mut acc = 0; let mut i = start
+  while i < end {
+    let c = s.code_unit_at(i).to_int()
+    if c < 0x30 || c > 0x39 { return -1 }
+    acc = acc * 10 + (c - 0x30); i = i + 1
+  }
+  if acc <= 0 || acc > 65535 { -1 } else { acc }
+}
+
+fn fav_normalize_chrome_internal(scheme : String, s : String, start_in : Int) -> String {
+  let n = s.length(); let mut start = start_in; let mut end = n; let mut i = start
+  while i < n {
+    let c = s.code_unit_at(i).to_int()
+    if c == 0x2F || c == 0x3F || c == 0x23 { end = i; break }
+    i = i + 1
+  }
+  let mut at = end - 1
+  while at >= start { if s.code_unit_at(at).to_int() == 0x40 { start = at + 1; break }; at = at - 1 }
+  let mut k = start
+  while k < end {
+    if s.code_unit_at(k).to_int() == 0x3A { if scheme != "chrome" { return "" }; end = k; break }
+    k = k + 1
+  }
+  while end > start && s.code_unit_at(end - 1).to_int() == 0x2E { end = end - 1 }
+  if start >= end { return "" }
+  let mut m = start
+  while m < end { let c = s.code_unit_at(m).to_int(); if c <= 0x20 || c >= 0x7F { return "" }; m = m + 1 }
+  let host = fav_lower(s.slice(start, end))
+  if scheme == "chrome" && (host == "newtab" || host == "new-tab-page") { return "" }
+  scheme + ":" + host
+}
+
+///| Normalized site-icon key matching `zan::NormalizeFaviconHostKey` 1:1.
 pub fn favicon_host_key(s : String) -> String {
   let n = s.length()
   if n == 0 {
@@ -93,93 +111,89 @@ pub fn favicon_host_key(s : String) -> String {
       return s
     }
   }
-  let h = s.trim()
+  let h = fav_trim(s)
   let hlen = h.length()
   if hlen == 0 {
     return ""
   }
   let sch = fav_find_scheme_sep(h)
   let mut start = 0
+  let mut scheme_kind = 0 // 0 = none, 1 = http, 2 = https
   if sch >= 0 {
-    if !fav_is_http_scheme(h, sch) {
-      return ""
-    }
-    start = sch + 3
+    let scheme = fav_lower(h.slice(0, sch))
+    if scheme == "chrome-extension" || scheme == "chrome" {
+      return fav_normalize_chrome_internal(scheme, h, sch + 3)
+    } else if scheme == "http" { scheme_kind = 1; start = sch + 3 }
+    else if scheme == "https" { scheme_kind = 2; start = sch + 3 }
+    else { return "" }
+  } else if fav_starts_with_ci(h, "chrome-extension:") {
+    return fav_normalize_chrome_internal("chrome-extension", h, 17)
+  } else if fav_starts_with_ci(h, "chrome:") {
+    return fav_normalize_chrome_internal("chrome", h, 7)
   }
   let mut end = hlen
   let mut i = start
   while i < hlen {
     let c = h.code_unit_at(i).to_int()
-    if c == 0x2F || c == 0x3F || c == 0x23 {
-      end = i
-      break
-    }
+    if c == 0x2F || c == 0x3F || c == 0x23 { end = i; break }
     i = i + 1
   }
   let mut at = end - 1
   while at >= start {
-    if h.code_unit_at(at).to_int() == 0x40 {
-      start = at + 1
-      break
-    }
+    if h.code_unit_at(at).to_int() == 0x40 { start = at + 1; break }
     at = at - 1
   }
+  let mut host_end = end
+  let mut has_colon = false
+  let mut port_start = end
   if start < end && h.code_unit_at(start).to_int() == 0x5B {
+    let mut close = -1
     let mut k = start + 1
-    while k < end {
-      if h.code_unit_at(k).to_int() == 0x5D {
-        end = k + 1
-        break
-      }
-      k = k + 1
+    while k < end { if h.code_unit_at(k).to_int() == 0x5D { close = k; break }; k = k + 1 }
+    if close < 0 { return "" }
+    host_end = close + 1
+    if close + 1 < end {
+      if h.code_unit_at(close + 1).to_int() != 0x3A { return "" }
+      has_colon = true; port_start = close + 2
     }
   } else {
-    let mut colon = -1
     let mut k = start
     while k < end {
-      if h.code_unit_at(k).to_int() == 0x3A {
-        colon = k
-        break
-      }
+      if h.code_unit_at(k).to_int() == 0x3A { has_colon = true; host_end = k; port_start = k + 1; break }
       k = k + 1
     }
-    if colon >= 0 {
-      if sch < 0 {
-        if colon + 1 >= end {
-          return ""
-        }
-        let mut p = colon + 1
-        while p < end {
-          let pc = h.code_unit_at(p).to_int()
-          if pc < 0x30 || pc > 0x39 {
-            return ""
-          }
-          p = p + 1
-        }
-      }
-      end = colon
+  }
+  let mut port_suffix = ""
+  if has_colon {
+    if port_start >= end {
+      if scheme_kind == 0 { return "" }
+    } else {
+      let pn = fav_parse_port(h, port_start, end)
+      if pn < 0 { return "" }
+      let def = (scheme_kind == 1 && pn == 80) || (scheme_kind == 2 && pn == 443)
+      if !def { port_suffix = ":" + pn.to_string() }
     }
   }
-  while end > start && h.code_unit_at(end - 1).to_int() == 0x2E {
-    end = end - 1
+  while host_end > start && h.code_unit_at(host_end - 1).to_int() == 0x2E { host_end = host_end - 1 }
+  if start >= host_end { return "" }
+  let mut hc = start
+  while hc < host_end {
+    let cu = h.code_unit_at(hc).to_int()
+    if cu <= 0x20 || cu == 0x7F { return "" }
+    hc = hc + 1
   }
-  if end - start > 4 {
+  if host_end - start > 4 {
     let w0 = h.code_unit_at(start).to_int()
     let w1 = h.code_unit_at(start + 1).to_int()
     let w2 = h.code_unit_at(start + 2).to_int()
     let w3 = h.code_unit_at(start + 3).to_int()
-    if (w0 == 0x77 || w0 == 0x57) &&
-       (w1 == 0x77 || w1 == 0x57) &&
-       (w2 == 0x77 || w2 == 0x57) &&
-       w3 == 0x2E {
+    if (w0 == 0x77 || w0 == 0x57) && (w1 == 0x77 || w1 == 0x57) && (w2 == 0x77 || w2 == 0x57) && w3 == 0x2E {
       start = start + 4
     }
   }
-  if start >= end {
-    return ""
-  }
-  let sliced = if start == 0 && end == hlen { h } else { h.slice(start, end) }
-  fav_lower(sliced)
+  let sliced = if start == 0 && host_end == hlen { h } else { h.slice(start, host_end) }
+  let host_lower = fav_lower(sliced)
+  if port_suffix == "" { host_lower } else { host_lower + port_suffix }
 }
 
 ///| Content hash of an icon's bytes (FNV-1a 64, 16 hex digits).

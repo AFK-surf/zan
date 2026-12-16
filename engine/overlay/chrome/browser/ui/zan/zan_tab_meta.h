@@ -4,25 +4,41 @@
 #include <cstdint>
 #include <string>
 
+#include "base/functional/callback.h"
+#include "base/functional/callback_helpers.h"
 #include "base/values.h"
 
 class BrowserWindowInterface;
 class SkBitmap;
 
 namespace content {
+class BrowserContext;
 class WebContents;
+}
+
+namespace gfx {
+class Image;
 }
 
 namespace zan {
 
 void PopulateTabMeta(content::WebContents* wc, base::DictValue& entry);
+SkBitmap ExtractBestFaviconBitmap(const gfx::Image& image);
+SkBitmap ResizeFaviconBitmapForPush(const SkBitmap& bitmap);
+void RequestExtensionFaviconAsync(
+    content::BrowserContext* ctx,
+    const std::string& scope,
+    const std::string& host_key,
+    base::OnceClosure on_async_pushed = base::NullCallback());
 bool PushFaviconBitmapIfChanged(const std::string& scope,
                                 const std::string& host_key,
                                 const SkBitmap& bitmap,
                                 uintptr_t source_key = 0,
                                 bool overwrite_existing = true);
-bool SyncFaviconForWebContents(content::WebContents* wc,
-                               const std::string& scope);
+bool SyncFaviconForWebContents(
+    content::WebContents* wc,
+    const std::string& scope,
+    base::OnceClosure on_async_pushed = base::NullCallback());
 void ForgetFaviconSource(const content::WebContents* wc);
 void ForgetFaviconScope(const std::string& scope);
 bool IsFaviconHostCached(const std::string& scope,

@@ -323,13 +323,23 @@ pub fn shell_site_icons_clear_scope(ns : String) -> Unit {
   }
 }
 
-///| Whether `host` names a web site (an http(s) URL's or a bare host with a dot), whose icon a host may have.
+///| Whether `host` names a site or iconable internal/extension page whose icon the host may provide.
 pub fn shell_site_host_is_web(host : String) -> Bool {
   let h = host.trim()
-  if h.starts_with("https://") || h.starts_with("http://") {
+  if h == "" {
+    return false
+  }
+  let k = proto::favicon_host_key(h)
+  if k == "" {
+    return false
+  }
+  if k.starts_with("chrome-extension:") || k.starts_with("chrome:") {
     return true
   }
-  h != "" && !h.contains(":") && h.contains(".")
+  if h.starts_with("https://") || h.starts_with("http://") || h.starts_with("HTTPS://") || h.starts_with("HTTP://") {
+    return true
+  }
+  k.contains(".") || k == "localhost" || k.starts_with("localhost:") || k.starts_with("[")
 }
 
 ///| Forgets every icon (tests).

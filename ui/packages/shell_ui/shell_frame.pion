@@ -3358,19 +3358,30 @@ fn build_address_capsule(
         .padding(view::Live::By(fn() { (if windows_flyout() { 7.0 } else { SP_10 }, SP_0, SP_4, SP_0) }))
         .gap(view::Live::Is(SP_10))
         // Zen's identity icon: search magnifier when empty/no active tab, the site's own icon on HTTPS, a warning
-        // shield on plain HTTP, and a globe on real internal URLs (e.g. `chrome://settings/`).
+        // shield on plain HTTP, and on internal/extension URLs the real icon when cached (else a globe).
         let sec_c = signals::computed(fn(_prev) -> OmniboxSecurity { model.omnibox_security() })
         let addr_empty = signals::computed(fn(_prev) -> Bool {
           model.active_tab_id() == "" || model.active_url().trim() == ""
         })
+        let show_addr_favicon = signals::computed(fn(_prev) -> Bool {
+          if addr_empty.get() {
+            return false
+          }
+          match sec_c.get() {
+            OmniboxSecurity::SecureHttps => true
+            OmniboxSecurity::InternalPage =>
+              shell_site_icon_scoped((model.favicon_scope)(), (model.active_url)()).is_some()
+            _ => false
+          }
+        })
         let _ = btn_v.box(fn(ic : view::View) -> Unit {
           let _ = ic.width(view::Live::Is(Some(SP_16))).height(view::Live::Is(Some(SP_16))).rigid().center()
-          ic.show(fn() { !addr_empty.get() && sec_c.get() is OmniboxSecurity::SecureHttps }, at_once=true, fn(fv : view::View) -> Unit {
+          ic.show(fn() { show_addr_favicon.get() }, at_once=true, fn(fv : view::View) -> Unit {
             // (laid over its 16pt slot: a mark hung in the field's end, its own 4pt corner, not the field's)
             let _ = fv.over(view::Live::Is(true))
             let _ = shell_favicon_tile(fv, model.active_url, size=SP_16, scope_by=model.favicon_scope, alone=false, dark_by=model.dark)
           })
-          ic.show(fn() { addr_empty.get() || !(sec_c.get() is OmniboxSecurity::SecureHttps) }, at_once=true, fn(gl : view::View) -> Unit {
+          ic.show(fn() { !show_addr_favicon.get() }, at_once=true, fn(gl : view::View) -> Unit {
             let _ = shell_icon_by(
               gl,
               fn() {

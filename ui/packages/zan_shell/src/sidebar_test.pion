@@ -2457,7 +2457,9 @@ test "site icon put populates shell_site_icon with cross-language FNV-1a parity,
     debug_assert(h == "5a727b3689d1f7ac", "FNV-1a 64 hash must match C++ ComputeFaviconHash64Hex: got " + h)
     debug_assert(proto::favicon_host_key("https://www.bilibili.com/video/BV1xx/") == "bilibili.com", "host key strips www")
     // Non-HTTP(S) schemes match C++ NormalizeFaviconHostKey (empty string):
-    debug_assert(proto::favicon_host_key("chrome://settings/") == "", "chrome:// must return empty host key")
+    debug_assert(proto::favicon_host_key("chrome://settings/") == "chrome:settings", "chrome:// must normalize to chrome:<host>")
+    debug_assert(proto::favicon_host_key("chrome://newtab/") == "", "chrome://newtab must return empty host key")
+    debug_assert(proto::favicon_host_key("chrome-extension://onepass/app.html") == "chrome-extension:onepass", "chrome-extension:// must normalize")
     debug_assert(proto::favicon_host_key("about:blank") == "", "about:blank must return empty host key")
     debug_assert(proto::favicon_host_key("file:///tmp/index.html") == "", "file:// must return empty host key")
     // Single normalization preserves www.www.example.com -> www.example.com without collapsing to example.com:
@@ -3499,13 +3501,15 @@ test "Cycle 2: 100-tab Tab Search zero-alloc filter, favicon_host_key edge parit
   with_zan_test_globals(fn() {
     // 1. proto::favicon_host_key edge-case parity with zan::NormalizeFaviconHostKey.
     debug_assert(proto::favicon_host_key("https://GitHub.COM/org/repo?q=1#top") == "github.com", "https uppercase + path")
-    debug_assert(proto::favicon_host_key("HTTP://WWW.Example.COM:8080/x") == "example.com", "http + WWW + port")
+    debug_assert(proto::favicon_host_key("HTTP://WWW.Example.COM:8080/x") == "example.com:8080", "http + WWW + non-default port")
     debug_assert(proto::favicon_host_key("https://www.www.example.com/a") == "www.example.com", "single www. strip only")
-    debug_assert(proto::favicon_host_key("https://user:pass@Docs.Example.ORG:8443/spec") == "docs.example.org", "userinfo + port")
-    debug_assert(proto::favicon_host_key("https://[::1]:8080/local") == "[::1]", "IPv6 bracketed host")
+    debug_assert(proto::favicon_host_key("https://user:pass@Docs.Example.ORG:8443/spec") == "docs.example.org:8443", "userinfo + non-default port")
+    debug_assert(proto::favicon_host_key("https://[::1]:8080/local") == "[::1]:8080", "IPv6 bracketed host + port")
     debug_assert(proto::favicon_host_key("example.com...") == "example.com", "trailing dots stripped")
-    debug_assert(proto::favicon_host_key("  WWW.News.Example.NET:443  ") == "news.example.net", "trimmed bare host + port")
-    debug_assert(proto::favicon_host_key("chrome://settings/") == "", "chrome scheme rejected")
+    debug_assert(proto::favicon_host_key("  WWW.News.Example.NET:443  ") == "news.example.net:443", "trimmed bare host preserves explicit port")
+    debug_assert(proto::favicon_host_key("https://WWW.News.Example.NET:443/") == "news.example.net", "explicit https default port 443 stripped")
+    debug_assert(proto::favicon_host_key("chrome://settings/") == "chrome:settings", "chrome scheme normalized")
+    debug_assert(proto::favicon_host_key("chrome://new-tab-page/") == "", "chrome new-tab-page skipped")
     debug_assert(proto::favicon_host_key("about:blank") == "", "about scheme rejected")
     debug_assert(proto::favicon_host_key("example.com:abc") == "", "non-numeric bare port rejected")
     debug_assert(proto::favicon_host_key("example.com:") == "", "empty bare port rejected")
@@ -4613,9 +4617,10 @@ test "Cycle 6: pull-computed shell_favicon_tile has_icon_c, consolidated Tab Sea
     debug_assert(proto::favicon_host_key("https://www.www.example.com/p") == "www.example.com", "double www strips only one")
     debug_assert(proto::favicon_host_key("www.") == "www", "trailing dot on www. falls through cleanly")
     debug_assert(proto::favicon_host_key("example.com.") == "example.com", "trailing dot stripped")
-    debug_assert(proto::favicon_host_key("Example.COM:8080") == "example.com", "uppercase + port normalized")
+    debug_assert(proto::favicon_host_key("Example.COM:8080") == "example.com:8080", "uppercase + non-default port normalized")
     debug_assert(proto::favicon_host_key("  github.com  ") == "github.com", "whitespace trimmed")
-    debug_assert(proto::favicon_host_key("chrome://settings/") == "", "chrome:// rejected")
+    debug_assert(proto::favicon_host_key("chrome://settings/") == "chrome:settings", "chrome:// normalized")
+    debug_assert(proto::favicon_host_key("chrome://newtab") == "", "chrome://newtab rejected")
     debug_assert(proto::favicon_host_key("about:blank") == "", "about: rejected")
     debug_assert(proto::favicon_host_key("") == "", "empty rejected")
 
@@ -7954,6 +7959,251 @@ test "Empty placeholder NTP: activeIsPlaceholder mounts persistent right-view ce
       calls.contains("navigate:{\"url\":\"https://example.com/\"}"),
       "submitting on persistent empty NTP must invoke navigate: " + calls.join(","),
     )
+    t.dispose()
+  })
+}
+
+test "PR-FAVICON-FULL: chrome-extension, chrome://, port isolation, UTF-8/bracket monograms, and address bar icon" {
+  with_zan_test_globals(fn() {
+    // 1. UTF-8, FFFD, VS16/VS15, and leading-punctuation monogram safety:
+    debug_assert(zan_monogram("飞书文档", "https://feishu.cn") == "飞", "CJK favorite monogram must not truncate UTF-8")
+    debug_assert(zan_monogram("🚀 Launchpad", "https://launch.example") == "🚀", "4-byte emoji favorite monogram")
+    debug_assert(zan_monogram("[Paper] Attention Is All You Need", "https://arxiv.org") == "P", "leading [ skipped")
+    debug_assert(zan_monogram("【公告】系统升级", "https://notice.example") == "公", "leading 【 skipped")
+    debug_assert(zan_monogram("\u{FFFD}Hello", "https://x.test") == "H", "leading U+FFFD skipped")
+    debug_assert(zan_monogram("\u{FE0F}Alpha", "https://x.test") == "A", "leading standalone U+FE0F skipped")
+    debug_assert(zan_monogram("[\u{FE0F}Paper]", "https://x.test") == "P", "leading punct + U+FE0F skipped")
+    debug_assert(zan_monogram("\u{FFFD}\u{FE0F}", "https://www.github.com/org") == "G", "invalid title falls back to host monogram")
+    debug_assert(zan_monogram("", "https://www.github.com/org") == "G", "empty title falls back to host monogram")
+    debug_assert(zan_monogram("\u{FFFD}\u{FE0F}", "") == "Z", "invalid title + blank url falls back to Z")
+
+    let make_png = fn(raw : Array[Int]) -> Bytes {
+      let b = Bytes::new(raw.length())
+      let mut i = 0
+      while i < raw.length() { b[i] = raw[i].to_byte(); i += 1 }
+      b
+    }
+    let split_ws = fn(s : String) -> Array[String] {
+      let out : Array[String] = []
+      let n = s.length()
+      let mut i = 0
+      while i < n {
+        while i < n && s.code_unit_at(i).to_int() == 0x20 { i += 1 }
+        let st = i
+        while i < n && s.code_unit_at(i).to_int() != 0x20 { i += 1 }
+        if st < i { out.push(s.slice(st, i)) }
+      }
+      out
+    }
+    let parse_num = fn(s : String) -> Double {
+      let n = s.length()
+      let mut i = 0
+      let mut neg = false
+      if i < n && s.code_unit_at(i).to_int() == 0x2D { neg = true; i += 1 }
+      let mut acc = 0.0
+      while i < n {
+        let c = s.code_unit_at(i).to_int()
+        if c < 0x30 || c > 0x39 { break }
+        acc = acc * 10.0 + (c - 0x30).to_double()
+        i += 1
+      }
+      if i < n && s.code_unit_at(i).to_int() == 0x2E {
+        i += 1
+        let mut scale = 0.1
+        while i < n {
+          let c = s.code_unit_at(i).to_int()
+          if c < 0x30 || c > 0x39 { break }
+          acc = acc + (c - 0x30).to_double() * scale
+          scale = scale * 0.1
+          i += 1
+        }
+      }
+      if neg { 0.0 - acc } else { acc }
+    }
+    let drawlist_image_centers = fn(dl : String, key : String) -> Array[(Double, Double)] {
+      let quoted = "\"" + key + "\""
+      let mut img_id = ""
+      let pts : Array[(Double, Double)] = []
+      let n = dl.length()
+      let mut ls = 0
+      while ls < n {
+        let mut le = ls
+        while le < n && dl.code_unit_at(le).to_int() != 0x0A { le += 1 }
+        let line = dl.slice(ls, le)
+        ls = le + 1
+        if line.starts_with("image ") {
+          let toks = split_ws(line)
+          if toks.length() >= 4 && toks[3] == quoted { img_id = toks[1] }
+        } else if img_id != "" && line.starts_with("i ") {
+          let toks = split_ws(line)
+          if toks.length() > 21 && toks[6] == "4" && toks[21] == img_id {
+            pts.push((parse_num(toks[1]) + parse_num(toks[3]) * 0.5, parse_num(toks[2]) + parse_num(toks[4]) * 0.5))
+          }
+        }
+      }
+      pts
+    }
+    let verify_slot_bindings = fn(dl : String, slots : Array[(String, Double, Double, Double, Double)]) -> Bool {
+      for slot in slots {
+        let (key, x0, x1, y0, y1) = slot
+        let pts = drawlist_image_centers(dl, key)
+        let mut hit = false
+        for p in pts {
+          if p.0 >= x0 && p.0 <= x1 && p.1 >= y0 && p.1 <= y1 { hit = true; break }
+        }
+        if !hit { return false }
+      }
+      true
+    }
+    let drawlist_slot_vectors = fn(dl : String, x0 : Double, x1 : Double, y0 : Double, y1 : Double) -> Array[(Double, Double, Double)] {
+      let cols : Array[(Double, Double, Double)] = []
+      let n = dl.length()
+      let mut ls = 0
+      while ls < n {
+        let mut le = ls
+        while le < n && dl.code_unit_at(le).to_int() != 0x0A { le += 1 }
+        let line = dl.slice(ls, le)
+        ls = le + 1
+        if line.starts_with("i ") {
+          let toks = split_ws(line)
+          if toks.length() > 11 && toks[6] == "11" {
+            let cx = parse_num(toks[1]) + parse_num(toks[3]) * 0.5
+            let cy = parse_num(toks[2]) + parse_num(toks[4]) * 0.5
+            if cx >= x0 && cx <= x1 && cy >= y0 && cy <= y1 {
+              cols.push((parse_num(toks[9]), parse_num(toks[10]), parse_num(toks[11])))
+            }
+          }
+        }
+      }
+      cols
+    }
+    // 6 valid, zlib-verified, CRC-verified, pairwise-distinct 1x1 RGBA PNGs:
+    let png_gh = make_png([137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82, 0, 0, 0, 1, 0, 0, 0, 1, 8, 6, 0, 0, 0, 31, 21, 196, 137, 0, 0, 0, 13, 73, 68, 65, 84, 120, 218, 99, 144, 144, 144, 254, 15, 0, 1, 226, 1, 75, 214, 219, 139, 34, 0, 0, 0, 0, 73, 69, 78, 68, 174, 66, 96, 130])
+    let png_3000 = make_png([137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82, 0, 0, 0, 1, 0, 0, 0, 1, 8, 6, 0, 0, 0, 31, 21, 196, 137, 0, 0, 0, 13, 73, 68, 65, 84, 120, 218, 99, 80, 58, 26, 247, 31, 0, 4, 151, 2, 69, 34, 42, 119, 230, 0, 0, 0, 0, 73, 69, 78, 68, 174, 66, 96, 130])
+    let png_8080 = make_png([137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82, 0, 0, 0, 1, 0, 0, 0, 1, 8, 6, 0, 0, 0, 31, 21, 196, 137, 0, 0, 0, 13, 73, 68, 65, 84, 120, 218, 99, 248, 58, 143, 251, 63, 0, 6, 200, 2, 158, 227, 33, 66, 78, 0, 0, 0, 0, 73, 69, 78, 68, 174, 66, 96, 130])
+    let png_ext = make_png([137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82, 0, 0, 0, 1, 0, 0, 0, 1, 8, 6, 0, 0, 0, 31, 21, 196, 137, 0, 0, 0, 13, 73, 68, 65, 84, 120, 218, 99, 224, 106, 249, 255, 31, 0, 4, 182, 2, 141, 76, 14, 183, 25, 0, 0, 0, 0, 73, 69, 78, 68, 174, 66, 96, 130])
+    let png_chr = make_png([137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82, 0, 0, 0, 1, 0, 0, 0, 1, 8, 6, 0, 0, 0, 31, 21, 196, 137, 0, 0, 0, 13, 73, 68, 65, 84, 120, 218, 99, 168, 168, 109, 249, 15, 0, 5, 99, 2, 121, 21, 176, 240, 146, 0, 0, 0, 0, 73, 69, 78, 68, 174, 66, 96, 130])
+    let png_addr = make_png([137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82, 0, 0, 0, 1, 0, 0, 0, 1, 8, 6, 0, 0, 0, 31, 21, 196, 137, 0, 0, 0, 13, 73, 68, 65, 84, 120, 218, 99, 248, 214, 42, 253, 31, 0, 6, 161, 2, 150, 240, 47, 145, 200, 0, 0, 0, 0, 73, 69, 78, 68, 174, 66, 96, 130])
+    let h_gh = proto::favicon_hash(png_gh)
+    let h_3000 = proto::favicon_hash(png_3000)
+    let h_8080 = proto::favicon_hash(png_8080)
+    let h_ext = proto::favicon_hash(png_ext)
+    let h_chr = proto::favicon_hash(png_chr)
+    let h_addr = proto::favicon_hash(png_addr)
+    debug_assert(h_gh != h_3000 && h_3000 != h_8080 && h_8080 != h_ext && h_ext != h_chr && h_chr != h_addr && h_gh != h_ext, "all 6 test PNG hashes must be distinct")
+
+    shell_ui::shell_site_icons_clear_scope("p:Default")
+    shell_ui::shell_site_icon_put_scoped("p:Default", "github.com", h_gh, png_gh)
+    shell_ui::shell_site_icon_put_scoped("p:Default", "localhost:3000", h_3000, png_3000)
+    shell_ui::shell_site_icon_put_scoped("p:Default", "localhost:8080", h_8080, png_8080)
+    shell_ui::shell_site_icon_put_scoped("p:Default", "chrome:settings", h_chr, png_chr)
+
+    let mk_snap = fn(dark : String, active_url : String, sec : String) -> String {
+      "{\"windowId\":\"w-fav\",\"activeProfileId\":\"Default\",\"faviconScope\":\"p:Default\",\"activeSpaceId\":\"sp-work\",\"darkMode\":" + dark + ",\"activeTabId\":1,\"activeUrl\":\"" + active_url + "\",\"activeSecurityLevel\":\"" + sec + "\",\"sidebarWidth\":240,\"spaces\":[{\"id\":\"sp-work\",\"name\":\"Work\",\"profileId\":\"Default\"}],\"favorites\":[" +
+      "{\"id\":\"f1\",\"title\":\"GitHub\",\"url\":\"https://github.com/AFK-surf/zan\"}," +
+      "{\"id\":\"f2\",\"title\":\"飞书文档\",\"url\":\"https://feishu.example.test/\"}," +
+      "{\"id\":\"f3\",\"title\":\"[Paper] Scaling Laws\",\"url\":\"https://arxiv.example.test/\"}" +
+      "],\"folders\":[],\"tabs\":[" +
+      "{\"id\":1,\"title\":\"1Password\",\"url\":\"chrome-extension://aeblfdkhhhdc/app/app.html\",\"spaceId\":\"sp-work\"}," +
+      "{\"id\":2,\"title\":\"Settings\",\"url\":\"chrome://settings/\",\"spaceId\":\"sp-work\"}," +
+      "{\"id\":3,\"title\":\"Local Web 3000\",\"url\":\"http://localhost:3000/\",\"spaceId\":\"sp-work\"}," +
+      "{\"id\":4,\"title\":\"Local API 8080\",\"url\":\"http://localhost:8080/\",\"spaceId\":\"sp-work\"}" +
+      "]}"
+    }
+    let store = SidebarStore::new(711, fn(_m, _p) { () }, fn(_, _, _, _) { () })
+    store.apply_snapshot(parse_snapshot_json(mk_snap("false", "chrome-extension://aeblfdkhhhdc/app/app.html", "internal")))
+
+    let t = ui::Tester::tree(fn(root : view::View) -> Unit { build_sidebar_view(root, store) }, w=240.0, h=800.0, theme=lg::ui_theme, fanout_limit=64)
+    t.run_for(250.0)
+    // Extract real rendered geometric anchors from the live tree:
+    let (x_fei, y_fei) = match t.find("飞") { Some(p) => p; None => panic("CJK favorite monogram 飞 missing") }
+    let (_, y_1p) = match t.find("1Password") { Some(p) => p; None => panic("Tab 1 (1Password) missing") }
+    let (_, y_set) = match t.find("Settings") { Some(p) => p; None => panic("Tab 2 (Settings) missing") }
+    let (_, y_3000) = match t.find("Local Web 3000") { Some(p) => p; None => panic("Tab 3 (Local Web 3000) missing") }
+    let (_, y_8080) = match t.find("Local API 8080") { Some(p) => p; None => panic("Tab 4 (Local API 8080) missing") }
+    debug_assert(y_1p < y_set && y_set < y_3000 && y_3000 < y_8080, "tab title anchors must be strictly ordered top-to-bottom")
+
+    // Phase A: before extension icon arrives -> address bar draws neutral globe vector, 0 ext quads,
+    // Essentials col-1 + Tabs 2/3/4 bind exact (x, y) slots:
+    let dl_before = t.drawlist()
+    debug_assert(drawlist_image_centers(dl_before, "fvicon:" + h_ext).length() == 0, "extension icon absent before async arrival")
+    let globe_vecs = drawlist_slot_vectors(dl_before, 14.0, 38.0, 48.0, 76.0)
+    debug_assert(globe_vecs.length() > 0, "address bar must render fallback globe vector before extension icon arrives")
+    debug_assert(verify_slot_bindings(dl_before, [
+      ("fvicon:" + h_gh, 10.0, x_fei - 10.0, y_fei - 16.0, y_fei + 16.0),
+      ("fvicon:" + h_chr, 12.0, 44.0, y_set - 12.0, y_set + 12.0),
+      ("fvicon:" + h_3000, 12.0, 44.0, y_3000 - 12.0, y_3000 + 12.0),
+      ("fvicon:" + h_8080, 12.0, 44.0, y_8080 - 12.0, y_8080 + 12.0),
+    ]), "Essentials col-1 and Tabs 2/3/4 must bind to their exact (x, y) row anchors")
+
+    // Phase B: async extension icon arrives -> binds to BOTH address bar slot (14..38, 48..76) AND Tab 1 row (y_1p),
+    // with strict tab icon row order y_ext_tab < y_chr < y_3000 < y_8080:
+    shell_ui::shell_site_icon_put_scoped("p:Default", "chrome-extension:aeblfdkhhhdc", h_ext, png_ext)
+    t.draw()
+    let dl_after = t.drawlist()
+    debug_assert(drawlist_slot_vectors(dl_after, 14.0, 38.0, 48.0, 76.0).length() == 0, "address bar globe vector replaced by real extension PNG")
+    debug_assert(verify_slot_bindings(dl_after, [
+      ("fvicon:" + h_ext, 14.0, 38.0, 48.0, 76.0),
+      ("fvicon:" + h_gh, 10.0, x_fei - 10.0, y_fei - 16.0, y_fei + 16.0),
+      ("fvicon:" + h_ext, 12.0, 44.0, y_1p - 12.0, y_1p + 12.0),
+      ("fvicon:" + h_chr, 12.0, 44.0, y_set - 12.0, y_set + 12.0),
+      ("fvicon:" + h_3000, 12.0, 44.0, y_3000 - 12.0, y_3000 + 12.0),
+      ("fvicon:" + h_8080, 12.0, 44.0, y_8080 - 12.0, y_8080 + 12.0),
+    ]), "all 6 icon slots must match exact (x, y) geometric anchors after async arrival")
+    let ext_pts = drawlist_image_centers(dl_after, "fvicon:" + h_ext)
+    let chr_pts = drawlist_image_centers(dl_after, "fvicon:" + h_chr)
+    let p3000_pts = drawlist_image_centers(dl_after, "fvicon:" + h_3000)
+    let p8080_pts = drawlist_image_centers(dl_after, "fvicon:" + h_8080)
+    debug_assert(ext_pts.length() == 2 && ext_pts[1].1 < chr_pts[0].1 && chr_pts[0].1 < p3000_pts[0].1 && p3000_pts[0].1 < p8080_pts[0].1, "tab icon y coordinates must strictly follow row order y_ext < y_chr < y_3000 < y_8080")
+
+    // Negative unit tests on verify_slot_bindings:
+    // 1. Swapping localhost:3000 and localhost:8080 rows MUST fail:
+    debug_assert(!verify_slot_bindings(dl_after, [
+      ("fvicon:" + h_3000, 12.0, 44.0, y_8080 - 12.0, y_8080 + 12.0),
+      ("fvicon:" + h_8080, 12.0, 44.0, y_3000 - 12.0, y_3000 + 12.0),
+    ]), "negative test: swapped localhost:3000 / localhost:8080 rows must be rejected")
+    // 2. Missing icon in any required slot MUST fail:
+    debug_assert(!verify_slot_bindings(dl_before, [
+      ("fvicon:" + h_ext, 14.0, 38.0, 48.0, 76.0),
+      ("fvicon:" + h_gh, 10.0, x_fei - 10.0, y_fei - 16.0, y_fei + 16.0),
+    ]), "negative test: missing address bar slot icon must be rejected")
+
+    // Phase C: dedicated address-bar-only extension key proves address bar slot itself renders extension PNG:
+    shell_ui::shell_site_icon_put_scoped("p:Default", "chrome-extension:nkbihfbeogae", h_addr, png_addr)
+    store.apply_snapshot(parse_snapshot_json(mk_snap("false", "chrome-extension://nkbihfbeogae/home.html", "internal")))
+    t.draw()
+    let dl_addr = t.drawlist()
+    debug_assert(verify_slot_bindings(dl_addr, [
+      ("fvicon:" + h_addr, 14.0, 38.0, 48.0, 76.0),
+      ("fvicon:" + h_ext, 12.0, 44.0, y_1p - 12.0, y_1p + 12.0),
+    ]), "address bar slot renders h_addr while Tab 1 independently retains h_ext")
+    debug_assert(drawlist_image_centers(dl_addr, "fvicon:" + h_addr).length() == 1 && drawlist_image_centers(dl_addr, "fvicon:" + h_ext).length() == 1, "h_addr and h_ext draw once each")
+    debug_assert(t.find("飞") is Some(_) && t.find("P") is Some(_) && t.find("\u{FFFD}") is None, "monograms intact, zero FFFD")
+    debug_assert(t.contrast_faults().length() == 0 && t.scroll_faults().length() == 0, "light mode craft clean")
+    lg::assert_apple_ui(t, label="favicon_full_sidebar_light")
+
+    // Phase D: InsecureHttp ("warning") positively draws warning shield vector in address bar slot
+    // (NOT site favicon h_3000) while Tab 3 still draws h_3000 + dark mode clean:
+    store.apply_snapshot(parse_snapshot_json(mk_snap("true", "http://localhost:3000/", "warning")))
+    t.draw()
+    let dl_insec = t.drawlist()
+    let shield_vecs = drawlist_slot_vectors(dl_insec, 14.0, 38.0, 48.0, 76.0)
+    let mut has_warn_shield = false
+    for rgb in shield_vecs {
+      if rgb.0 > 0.7 && rgb.2 < 0.5 { has_warn_shield = true; break }
+    }
+    debug_assert(has_warn_shield, "InsecureHttp address bar slot must positively render amber warning shield vector")
+    debug_assert(!verify_slot_bindings(dl_insec, [("fvicon:" + h_3000, 14.0, 38.0, 48.0, 76.0)]), "InsecureHttp address bar must NOT draw h_3000")
+    debug_assert(verify_slot_bindings(dl_insec, [("fvicon:" + h_3000, 12.0, 44.0, y_3000 - 12.0, y_3000 + 12.0)]), "Tab 3 still renders h_3000 at y_3000")
+    debug_assert(t.contrast_faults().length() == 0 && t.scroll_faults().length() == 0, "dark mode craft clean")
+    lg::assert_apple_ui(t, label="favicon_full_sidebar_dark")
+
+    // Phase E: clear_scope removes all site PNGs and falls back cleanly to monograms:
+    shell_ui::shell_site_icons_clear_scope("p:Default")
+    t.draw()
+    let dl_cleared = t.drawlist()
+    debug_assert(!dl_cleared.contains("fvicon:"), "clear_scope must clear all rendered site PNGs")
+    debug_assert(t.find("G") is Some(_) && t.find("飞") is Some(_) && t.find("P") is Some(_) && t.find("\u{FFFD}") is None, "clear_scope falls back cleanly to monograms")
     t.dispose()
   })
 }

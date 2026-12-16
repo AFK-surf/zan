@@ -30,7 +30,6 @@
 #include "chrome/browser/autocomplete/autocomplete_classifier_factory.h"
 #include "chrome/browser/browser_process.h"
 #include "chrome/browser/content_settings/host_content_settings_map_factory.h"
-#include "chrome/browser/favicon/favicon_service_factory.h"
 #include "chrome/browser/profiles/delete_profile_helper.h"
 #include "chrome/browser/profiles/nuke_profile_directory_utils.h"
 #include "chrome/browser/profiles/profile.h"
@@ -60,6 +59,7 @@
 #include "chrome/browser/ui/zan/zan_frame_theme_view.h"
 #include "chrome/browser/ui/zan/zan_hooks.h"
 #include "chrome/browser/ui/zan/zan_extension_actions.h"
+#include "chrome/browser/ui/zan/zan_favicon_fetcher.h"
 #include "chrome/browser/ui/zan/zan_favicon_policy.h"
 #include "chrome/browser/ui/zan/zan_invar_loader.h"
 #include "chrome/browser/ui/zan/zan_little_zan_policy.h"
@@ -88,8 +88,6 @@
 #include "components/content_settings/core/browser/content_settings_observer.h"
 #include "components/content_settings/core/browser/host_content_settings_map.h"
 #include "components/content_settings/core/common/content_settings_types.h"
-#include "components/favicon/core/favicon_service.h"
-#include "components/favicon_base/favicon_types.h"
 #include "components/keyed_service/core/service_access_type.h"
 #include "components/omnibox/browser/autocomplete_classifier.h"
 #include "components/omnibox/browser/autocomplete_match.h"
@@ -1635,9 +1633,9 @@ void ZanInvarSidebar::OnActiveProfileChanged(BrowserWindowInterface* host,
     cached_tab_meta_by_url_.clear();
     restoring_archive_ids_.clear();
     cached_favorites_profile_id_.clear();
-    favicon_task_tracker_.TryCancelAll();
-    requested_favicon_hosts_.clear();
-    requested_omnibox_favicon_urls_.clear();
+    if (favicon_fetcher_) {
+      favicon_fetcher_->Reset();
+    }
   }
   if (omnibox_session_) {
     omnibox_session_->Reset();
@@ -2511,6 +2509,22 @@ std::string ZanInvarSidebar::GetFaviconScopeKey() const {
   return active_pid.empty() ? std::string("p:default") : ("p:" + active_pid);
 }
 
+void ZanInvarSidebar::EnsureFaviconFetcher() {
+  if (!favicon_fetcher_) {
+    favicon_fetcher_ = std::make_unique<ZanFaviconFetcher>(
+        base::BindRepeating(&ZanInvarSidebar::OnAsyncFaviconPushed,
+                            weak_factory_.GetWeakPtr()));
+  }
+}
+
+void ZanInvarSidebar::OnAsyncFaviconPushed() {
+#if BUILDFLAG(IS_WIN)
+  if (surface_id_ > 0) {
+    ZanWinVsyncPump::Get()->Kick(reinterpret_cast<uint64_t>(this));
+  }
+#endif
+}
+
 void ZanInvarSidebar::SyncAllOpenTabFavicons() {
   if (surface_id_ <= 0 || !ZanInvarLoader::ForSidebar()->is_loaded() ||
       !ZanInvarLoader::ForSidebar()->put_site_icon()) {
@@ -2524,7 +2538,10 @@ void ZanInvarSidebar::SyncAllOpenTabFavicons() {
   const std::string scope = GetFaviconScopeKey();
   bool any_pushed = false;
   for (int i = 0; i < model->count(); ++i) {
-    if (SyncFaviconForWebContents(model->GetWebContentsAt(i), scope)) {
+    if (SyncFaviconForWebContents(
+            model->GetWebContentsAt(i), scope,
+            base::BindOnce(&ZanInvarSidebar::OnAsyncFaviconPushed,
+                           weak_factory_.GetWeakPtr()))) {
       any_pushed = true;
     }
   }
@@ -2550,60 +2567,31 @@ void ZanInvarSidebar::PrefetchStoredFavicons() {
   if (!loader->is_loaded() || !loader->put_site_icon()) {
     return;
   }
-  favicon::FaviconService* svc = FaviconServiceFactory::GetForProfile(
-      profile, ServiceAccessType::EXPLICIT_ACCESS);
-  if (!svc) {
-    return;
-  }
+  EnsureFaviconFetcher();
   const std::string scope = GetFaviconScopeKey();
-  auto request_url = [&](const std::string* url_str) {
-    if (!url_str || url_str->empty()) {
-      return;
-    }
-    GURL url(*url_str);
-    if (!url.is_valid() || !url.SchemeIsHTTPOrHTTPS()) {
-      return;
-    }
-    const std::string host_key = NormalizeFaviconHostKey(url.spec());
-    if (host_key.empty() || IsFaviconHostCached(scope, host_key) ||
-        requested_favicon_hosts_.contains(host_key)) {
-      return;
-    }
-    if (requested_favicon_hosts_.size() >= 512) {
-      requested_favicon_hosts_.clear();
-    }
-    requested_favicon_hosts_.insert(host_key);
-    svc->GetFaviconImageForPageURL(
-        url,
-        base::BindOnce(&ZanInvarSidebar::OnStoredFaviconFetched,
-                       weak_factory_.GetWeakPtr(), scope, host_key),
-        &favicon_task_tracker_);
+  std::unordered_map<std::string, std::vector<std::string>> stored_urls;
+  std::vector<GURL> remote_urls;
+  auto collect = [&](const std::string* url_str) {
+    if (!url_str || url_str->empty()) return;
+    if (const std::string hk = NormalizeFaviconHostKey(*url_str); !hk.empty()) stored_urls[hk].push_back(*url_str);
+    if (GURL u(*url_str); u.is_valid()) remote_urls.push_back(std::move(u));
   };
-  for (const base::Value& item : cached_favorites_) {
-    if (const base::DictValue* d = item.GetIfDict()) {
-      request_url(d->FindString("url"));
-    }
-  }
-  for (const base::Value& item : cached_folders_) {
-    if (const base::DictValue* d = item.GetIfDict()) {
-      if (const base::ListValue* items = d->FindList("items")) {
-        for (const base::Value& child : *items) {
-          if (const base::DictValue* cd = child.GetIfDict()) {
-            request_url(cd->FindString("url"));
-          }
-        }
-      }
-    }
-  }
+  for (const base::Value& item : cached_favorites_)
+    if (const base::DictValue* d = item.GetIfDict()) collect(d->FindString("url"));
+  for (const base::Value& item : cached_folders_)
+    if (const base::DictValue* d = item.GetIfDict())
+      if (const base::ListValue* items = d->FindList("items"))
+        for (const base::Value& c : *items)
+          if (const base::DictValue* cd = c.GetIfDict()) collect(cd->FindString("url"));
+  favicon_fetcher_->ReconcileStoredUrls(profile, scope, std::move(stored_urls));
+  for (const GURL& u : remote_urls) favicon_fetcher_->Request(profile, scope, u, true);
   // `cached_archived_tabs_` appends newly archived tabs to the tail, so
-  // prefetch from newest to oldest (up to 16 most recent entries).
+  // prefetch from newest to oldest (up to 16 most recent entries, local DB only).
   size_t archived_seen = 0;
-  for (size_t i = cached_archived_tabs_.size(); i > 0 && archived_seen < 16;
-       --i) {
-    ++archived_seen;
-    if (const base::DictValue* d = cached_archived_tabs_[i - 1].GetIfDict()) {
-      request_url(d->FindString("url"));
-    }
+  for (size_t i = cached_archived_tabs_.size(); i > 0 && archived_seen < 16; --i, ++archived_seen) {
+    if (const base::DictValue* d = cached_archived_tabs_[i - 1].GetIfDict())
+      if (const std::string* u = d->FindString("url"); u && !u->empty())
+        if (GURL g(*u); g.is_valid()) favicon_fetcher_->Request(profile, scope, g, false);
   }
 }
 
@@ -2621,11 +2609,7 @@ void ZanInvarSidebar::PrefetchFaviconsForMatchList(
   if (!loader->is_loaded() || !loader->put_site_icon()) {
     return;
   }
-  favicon::FaviconService* svc = FaviconServiceFactory::GetForProfile(
-      profile, ServiceAccessType::EXPLICIT_ACCESS);
-  if (!svc) {
-    return;
-  }
+  EnsureFaviconFetcher();
   const std::string scope = GetFaviconScopeKey();
   for (const base::Value& item : matches) {
     const base::DictValue* d = item.GetIfDict();
@@ -2638,40 +2622,11 @@ void ZanInvarSidebar::PrefetchFaviconsForMatchList(
       continue;
     }
     GURL url(*url_str);
-    if (!url.is_valid() || !url.SchemeIsHTTPOrHTTPS()) {
+    if (!url.is_valid()) {
       continue;
     }
-    const std::string host_key = NormalizeFaviconHostKey(url.spec());
-    if (host_key.empty() || IsFaviconHostCached(scope, host_key) ||
-        requested_omnibox_favicon_urls_.contains(url.spec())) {
-      continue;
-    }
-    if (requested_omnibox_favicon_urls_.size() >= 256) {
-      requested_omnibox_favicon_urls_.clear();
-    }
-    requested_omnibox_favicon_urls_.insert(url.spec());
-    svc->GetFaviconImageForPageURL(
-        url,
-        base::BindOnce(&ZanInvarSidebar::OnStoredFaviconFetched,
-                       weak_factory_.GetWeakPtr(), scope, host_key),
-        &favicon_task_tracker_);
-  }
-}
-
-void ZanInvarSidebar::OnStoredFaviconFetched(
-    std::string scope,
-    std::string host_key,
-    const favicon_base::FaviconImageResult& result) {
-  if (surface_id_ <= 0 || result.image.IsEmpty() ||
-      scope != GetFaviconScopeKey()) {
-    return;
-  }
-  if (PushFaviconBitmapIfChanged(scope, host_key, result.image.AsBitmap(),
-                                 /*source_key=*/0,
-                                 /*overwrite_existing=*/false)) {
-#if BUILDFLAG(IS_WIN)
-    ZanWinVsyncPump::Get()->Kick(reinterpret_cast<uint64_t>(this));
-#endif
+    favicon_fetcher_->Request(profile, scope, url,
+                              /*allow_remote_fetch=*/false);
   }
 }
 
@@ -2827,7 +2782,10 @@ void ZanInvarSidebar::OnTabStripModelChanged(
       ImportSessionTab(inserted.contents, active_pid);
       SaveSessionTab(inserted.contents);
       if (surface_id_ > 0 &&
-          SyncFaviconForWebContents(inserted.contents, favicon_scope)) {
+          SyncFaviconForWebContents(
+              inserted.contents, favicon_scope,
+              base::BindOnce(&ZanInvarSidebar::OnAsyncFaviconPushed,
+                             weak_factory_.GetWeakPtr()))) {
         favicon_pushed = true;
       }
       if (tab_strip_model) {
@@ -2966,7 +2924,10 @@ void ZanInvarSidebar::OnTabStripModelChanged(
       }
     }
     if (surface_id_ > 0 && replace->new_contents &&
-        SyncFaviconForWebContents(replace->new_contents, favicon_scope)) {
+        SyncFaviconForWebContents(
+            replace->new_contents, favicon_scope,
+            base::BindOnce(&ZanInvarSidebar::OnAsyncFaviconPushed,
+                           weak_factory_.GetWeakPtr()))) {
       favicon_pushed = true;
     }
     RebindActiveSecurityObserver();
@@ -3037,7 +2998,10 @@ void ZanInvarSidebar::OnTabStripModelChanged(
       shell_view_->DismissToastIfActionTab(active_tid);
     }
     if (surface_id_ > 0 &&
-        SyncFaviconForWebContents(selection.new_contents, favicon_scope)) {
+        SyncFaviconForWebContents(
+            selection.new_contents, favicon_scope,
+            base::BindOnce(&ZanInvarSidebar::OnAsyncFaviconPushed,
+                           weak_factory_.GetWeakPtr()))) {
       favicon_pushed = true;
     }
   }
@@ -3091,7 +3055,10 @@ void ZanInvarSidebar::OnTabStripModelChanged(
 void ZanInvarSidebar::OnTabChangedAt(tabs::TabInterface* tab,
                                      TabChangeType /*change_type*/) {
   if (surface_id_ > 0 && tab &&
-      SyncFaviconForWebContents(tab->GetContents(), GetFaviconScopeKey())) {
+      SyncFaviconForWebContents(
+          tab->GetContents(), GetFaviconScopeKey(),
+          base::BindOnce(&ZanInvarSidebar::OnAsyncFaviconPushed,
+                         weak_factory_.GetWeakPtr()))) {
 #if BUILDFLAG(IS_WIN)
     ZanWinVsyncPump::Get()->Kick(reinterpret_cast<uint64_t>(this));
 #endif
@@ -6457,7 +6424,9 @@ void ZanInvarSidebar::DetachSurface() {
   flyout_visual_cleared_ = false;
   ZanWinVsyncPump::Get()->UnregisterSurface(reinterpret_cast<uint64_t>(this));
 #endif
-  favicon_task_tracker_.TryCancelAll();
+  if (favicon_fetcher_) {
+    favicon_fetcher_->Reset();
+  }
   const std::string scope = GetFaviconScopeKey();
   if (scope.starts_with("otr:")) {
     ForgetFaviconScope(scope);
