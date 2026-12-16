@@ -1,7 +1,8 @@
 // The Library over the sidebar: a press on the foot's Library lays it over everything between the top row and the
 // foot, its rail of Downloads, Spaces, Boosts and Archived Tabs beside the shown one's search and list; each row does
-// what the host already does for it; the keys move along it, Enter acts, Escape clears the search and then closes it,
-// the focus back on the Library. It never lies under the downloads' preview, and it rests at 0 Hz.
+// what the host already does for it; the keys move along it, Enter acts, Escape clears the search and then closes it
+// (as Back at the rail's head does), the focus back on the Library. It never lies under the downloads' preview, and it
+// rests at 0 Hz.
 
 import "lg"
 import "ui"
@@ -33,11 +34,11 @@ fn lib_snapshot(downloads~ : Bool = true, extra~ : String = "") -> SidebarSnapsh
   )
 }
 
-fn lib_tester(store : SidebarStore, w : Double, keys~ : Bool = false) -> ui::Tester {
+fn lib_tester(store : SidebarStore, w : Double, keys~ : Bool = false, h~ : Double = 720.0) -> ui::Tester {
   if keys {
-    ui::Tester::tree(fn(root : view::View) -> Unit { build_sidebar_view(root, store) }, w=w, h=720.0, platform=3, keys=3, theme=lg::ui_theme, fanout_limit=64)
+    ui::Tester::tree(fn(root : view::View) -> Unit { build_sidebar_view(root, store) }, w=w, h=h, platform=3, keys=3, theme=lg::ui_theme, fanout_limit=64)
   } else {
-    ui::Tester::tree(fn(root : view::View) -> Unit { build_sidebar_view(root, store) }, w=w, h=720.0, theme=lg::ui_theme, fanout_limit=64)
+    ui::Tester::tree(fn(root : view::View) -> Unit { build_sidebar_view(root, store) }, w=w, h=h, theme=lg::ui_theme, fanout_limit=64)
   }
 }
 
@@ -110,6 +111,7 @@ test "Library: over the sidebar between its top row and its foot, its four secti
       debug_assert(t.get(view::Role::Button, label="Downloads").value == "Selected", "\{w}: Downloads, the first, shown")
       debug_assert(t.query(view::Role::Group, label="Downloads") is Some(_), "\{w}: the Downloads list")
       debug_assert(lib_rows(t, "Zan-0.5.2").length() == 1 && t.query(view::Role::Button, label="Quarterly Report.pdf, 23 hours ago") is Some(_), "\{w}: the downloads, as the preview says them")
+      debug_assert(t.query(view::Role::Button, label="All Downloads") is None && !fd_words(t).contains("|All Downloads|"), "\{w}: nothing under the downloads")
       fd_audit(t, "library downloads \{w}")
 
       t.click(view::Role::Button, label="Spaces")
@@ -271,7 +273,7 @@ test "Library: it covers the tabs under it (no hover, no press through it), neve
     debug_assert(t.query(view::Role::Group, label="Recent Downloads") is None, "no preview over the Library")
     t.click(view::Role::Button, label="Library")
     t.frame(ms=1000.0 / 60.0)
-    debug_assert(t.find("All Downloads") is Some(_), "on its way out")
+    debug_assert(t.find("Quarterly Report.pdf") is Some(_), "on its way out")
     t.run_for(400.0)
     debug_assert(t.query(view::Role::Group, label="Library") is None && t.query(view::Role::Button, label="Beta") is Some(_), "gone, the tabs back")
     ifg_assert_strict_zero_hz(t, "library closed, at rest")
@@ -377,5 +379,151 @@ test "Library: a row gone from the list is lit no longer; Spaces found by their 
     debug_assert(store.library_open.get() && t.get(view::Role::TextField, label="Search Library").value == "", "afresh: '\{t.get(view::Role::TextField, label="Search Library").value}'")
     debug_assert(lib_rows(t, "Space ").length() == 3, "every Space again")
     t.dispose()
+  })
+}
+
+test "Library: Back at the rail's head, at the search's height beside it and as wide as the rail's items, apart from both; whole light and dark at 320/280/240/180pt" {
+  let appearance = lg::dark_override()
+  with_zan_test_globals(fn() {
+    for w in [320.0, 280.0, 240.0, 180.0] {
+      let calls : Array[String] = []
+      let store = lib_store(5608, calls)
+      let t = lib_tester(store, w)
+      t.draw()
+      lib_open(t)
+      let (_, ly, _, _) = t.get(view::Role::Group, label="Library").rect
+      let (bx, by, bw, bh) = t.get(view::Role::Button, label="Back to Tabs").rect
+      let (sx, sy, _, sh) = t.get(view::Role::TextField, label="Search Library").rect
+      let (ix, iy, iw, _) = t.get(view::Role::Button, label="Downloads").rect
+      // (the search's own row: its top, its height, its middle)
+      debug_assert(by == ly && bh == 30.0, "\{w}: at the Library's top, the search's 30pt (\{by} vs \{ly}, \{bh})")
+      debug_assert(((by + bh / 2.0) - (sy + sh / 2.0)).abs() <= 0.5, "\{w}: on the search's middle (\{by + bh / 2.0} vs \{sy + sh / 2.0})")
+      // (over the rail's items, as wide; clear of the search beside it and of the first item under it)
+      debug_assert(bx == ix && bw == iw, "\{w}: in line with the rail's items (\{bx} \{bw} vs \{ix} \{iw})")
+      debug_assert(bx + bw <= zan_lib_rail_w(w) && bx + bw + 4.0 <= sx, "\{w}: clear of the search (\{bx + bw} vs \{sx})")
+      debug_assert(by + bh + 8.0 <= iy, "\{w}: clear of the first section (\{by + bh} vs \{iy})")
+      debug_assert(fd_words(t).contains("|Back|") == (w >= 300.0), "\{w}: its word only where the rail names its sections")
+      fd_audit(t, "library back \{w}")
+      let sent : Array[String] = []
+      for c in calls { if !c.starts_with("setAddressAnchor") { sent.push(c) } }
+      debug_assert(sent.length() == 0, "\{w}: it sends nothing: " + sent.join(","))
+      t.dispose()
+    }
+  })
+  debug_assert(lg::dark_override() == appearance, "the test must preserve the caller's appearance override")
+}
+
+test "Library: Back closes it, sends nothing, the focus back on the Library button (its ring shown when the keys pressed it: Enter or Space), the tabs answer again" {
+  with_zan_test_globals(fn() {
+    for how in ["pointer", "enter", "space"] {
+      let calls : Array[String] = []
+      let store = lib_store(5609, calls)
+      let t = lib_tester(store, 280.0, keys=true)
+      t.draw()
+      lib_open(t, section="Spaces")
+      calls.clear()
+      if how == "pointer" {
+        t.click(view::Role::Button, label="Back to Tabs")
+      } else {
+        // (Tab round to it, then its key)
+        let mut on = ""
+        for _ in 0..<24 {
+          t.tab()
+          t.draw()
+          on = match t.focused() { Some(n) => n.label, None => "" }
+          if on == "Back to Tabs" { break }
+        }
+        debug_assert(on == "Back to Tabs", "\{how}: Tab reaches Back, got '\{on}'")
+        t.key(if how == "space" { ui::key_space } else { ui::key_enter })
+      }
+      t.run_for(400.0)
+      debug_assert(!store.library_open.get() && t.query(view::Role::Group, label="Library") is None, "\{how}: closed")
+      let sent : Array[String] = []
+      for c in calls { if !c.starts_with("setAddressAnchor") { sent.push(c) } }
+      debug_assert(sent.length() == 0, "\{how}: sends nothing: " + sent.join(","))
+      let on = match t.focused() { Some(n) => n.label, None => "" }
+      debug_assert(on == "Library", "\{how}: the focus back on the Library, got '\{on}'")
+      let ring = match ui::view_tree() { Some(tr) => tr.focused_now().1, None => false }
+      debug_assert(ring == (how != "pointer"), "\{how}: the Library button's focus ring shown only after the keys (\{ring})")
+      debug_assert(t.query(view::Role::Button, label="Alpha") is Some(_) && t.query(view::Role::Button, label="Back to Tabs") is None, "\{how}: the tabs back, Back gone")
+      // (it opens again on the section it showed)
+      lib_open(t)
+      debug_assert(store.library_open.get() && t.get(view::Role::Button, label="Spaces").value == "Selected", "\{how}: open again on Spaces")
+      t.dispose()
+    }
+  })
+}
+
+test "Library: across 299/300pt in one tree, Back's word comes and goes with the rail's names and Back stays over the rail's items" {
+  with_zan_test_globals(fn() {
+    let calls : Array[String] = []
+    let store = lib_store(5610, calls)
+    let t = lib_tester(store, 299.0)
+    t.draw()
+    lib_open(t)
+    for w in [299.0, 300.0, 299.0, 300.0] {
+      t.resize(w, 720.0)
+      t.run_for(300.0)
+      debug_assert(store.library_open.get(), "\{w}: still open")
+      let (_, ly, _, _) = t.get(view::Role::Group, label="Library").rect
+      let (bx, by, bw, bh) = t.get(view::Role::Button, label="Back to Tabs").rect
+      let (ix, iy, iw, _) = t.get(view::Role::Button, label="Downloads").rect
+      let (sx, _, _, _) = t.get(view::Role::TextField, label="Search Library").rect
+      debug_assert(by == ly && bh == 30.0 && bx == ix && bw == iw && bw == zan_lib_rail_w(w) - 12.0, "\{w}: Back over the rail's items (\{bx},\{by} \{bw}x\{bh} vs \{ix} \{iw})")
+      debug_assert(bx + bw + 4.0 <= sx && by + bh + 8.0 <= iy, "\{w}: clear of the search and the sections (\{bx + bw} vs \{sx}, \{by + bh} vs \{iy})")
+      let words = fd_words(t)
+      debug_assert(words.contains("|Back|") == (w >= 300.0) && words.contains("|Downloads|") == (w >= 300.0), "\{w}: Back's word with the rail's names: " + words)
+    }
+    t.dispose()
+  })
+}
+
+test "Library: in a short window (320x320, 240x280) the sections start under Back, never over it, each reached by scrolling the rail; Back still closes it" {
+  with_zan_test_globals(fn() {
+    for wh in [(320.0, 320.0), (240.0, 280.0)] {
+      let (w, h) = wh
+      let calls : Array[String] = []
+      let store = lib_store(5611, calls)
+      let t = lib_tester(store, w, h=h)
+      t.draw()
+      lib_open(t)
+      let (_, ly, _, lh) = t.get(view::Role::Group, label="Library").rect
+      let (bx, by, bw, bh) = t.get(view::Role::Button, label="Back to Tabs").rect
+      let (_, iy, _, _) = t.get(view::Role::Button, label="Downloads").rect
+      debug_assert(by + bh <= iy && iy - (by + bh) >= 7.5, "\{w}x\{h}: Downloads under Back, apart (\{by + bh} vs \{iy})")
+      // (the rail's room: from under Back to above its foot)
+      let top = by + bh + 8.0
+      let bottom = ly + lh - 30.0 - 8.0
+      debug_assert(bottom - top < 4.0 * (if w >= 300.0 { 50.0 } else { 36.0 }) + 3.0 * 4.0, "\{w}x\{h}: too short for every section at once (\{bottom - top})")
+      // (the rail and Back whole light and dark, over the Spaces: the downloads' list, cut by its own scroll at whatever
+      // height, is held to the shadow gate at 180-320pt in foot_downloads_test.pion)
+      t.click(view::Role::Button, label="Spaces")
+      t.run_for(300.0)
+      fd_audit(t, "library short \{w}x\{h}")
+      for sec in ["Downloads", "Spaces", "Boosts", "Archived Tabs"] {
+        let mut dy = 40.0
+        for _ in 0..<12 {
+          let (_, ry, _, rh) = t.get(view::Role::Button, label=sec).rect
+          if ry >= top - 0.5 && ry + rh <= bottom + 0.5 { break }
+          let before = ry
+          // (the wheel over the rail, toward it)
+          t.wheel(bx + bw / 2.0, (top + bottom) / 2.0, if ry + rh > bottom { dy } else { -dy })
+          t.run_for(300.0)
+          let (_, after, _, _) = t.get(view::Role::Button, label=sec).rect
+          if (ry + rh > bottom && after > before) || (ry < top && after < before) { dy = -dy }
+        }
+        let (_, ry, _, rh) = t.get(view::Role::Button, label=sec).rect
+        debug_assert(ry >= top - 0.5 && ry + rh <= bottom + 0.5, "\{w}x\{h}: '\{sec}' scrolled into the rail's room (\{ry}..\{ry + rh} in \{top}..\{bottom})")
+        let (_, by2, _, bh2) = t.get(view::Role::Button, label="Back to Tabs").rect
+        debug_assert(by2 == by && bh2 == bh && ry >= by2 + bh2, "\{w}x\{h}: Back stays put over '\{sec}'")
+        t.click(view::Role::Button, label=sec)
+        t.run_for(300.0)
+        debug_assert(t.get(view::Role::Button, label=sec).value == "Selected", "\{w}x\{h}: '\{sec}' reached and shown")
+      }
+      t.click(view::Role::Button, label="Back to Tabs")
+      t.run_for(400.0)
+      debug_assert(!store.library_open.get(), "\{w}x\{h}: Back closes it")
+      t.dispose()
+    }
   })
 }

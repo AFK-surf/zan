@@ -2,9 +2,10 @@
 // and its foot gives way to a rail of its sections (Downloads, Spaces, Boosts, Archived Tabs) beside the shown one's
 // list, a search over the list at its top, all on the sidebar's own ground (the Space's colors, paper and grain), so the
 // sidebar reads as turned over rather than covered by a card. The foot stays: the Library button, lit, closes it again,
-// as Escape does (the focus back on the button). It lists only what the host already says and offers only what the host
-// already does: the recent downloads and what can be done with each, the Spaces (a press goes to one; the current one's
-// theme), the Boosts (each turned on or off; Settings' Boosts page), the archived tabs (a press restores one).
+// as Escape and Back (at the rail's head, beside the search) do, the focus back on the button. It lists only what the
+// host already says and offers only what the host already does: the recent downloads and what can be done with each,
+// the Spaces (a press goes to one; the current one's theme), the Boosts (each turned on or off; Settings' Boosts page),
+// the archived tabs (a press restores one).
 
 import "headless"
 import "lg"
@@ -20,6 +21,9 @@ let ZAN_LIB_ROW_H : Double = 44.0
 let ZAN_LIB_DL_ROW_H : Double = 52.0
 let ZAN_LIB_GAP : Double = 2.0
 let ZAN_LIB_TILE : Double = 32.0
+/// The rail's head (its Back button): as tall as the search beside it (shell_ui's shell_search_bar), so the two read as
+/// one row.
+let ZAN_LIB_HEAD_H : Double = shell_ui::SK_CTRL_H + shell_ui::SP_2
 
 /// The sections, in the rail's order: (id, name, glyph; drawn filled while it is the one shown).
 fn zan_lib_sections() -> Array[(String, String, String)] {
@@ -160,6 +164,43 @@ fn zan_lib_rail_item(rail : view::View, root : view::View, model : shell_ui::She
     b.show(wide, at_once=true, fn(lb : view::View) -> Unit {
       let _ = lb.rigid().points(view::Live::Is(false))
       let _ = <ui::Text in={lb} size={9.0} weight={600} lines={1} color_by=>{ink()} text={name} />
+    })
+  })
+}
+
+/// The rail's head: Back to the tabs (the Library closing, the focus back on its button), at the search's height beside
+/// it and as wide as the rail's items under it, recessed as the search is so the row reads as one; the glyph alone in a
+/// narrow sidebar, its word beside it where the rail names its sections.
+fn zan_lib_back(rail : view::View, root : view::View, store : SidebarStore, opener : signals::Ref[Option[(view::NodeId, Bool)]]) -> Unit {
+  let wide = fn() { zan_lib_rail_w(root.window_w()) > 60.0 }
+  shell_ui::shell_menu_button(rail, fn() { "Back to Tabs" }, fn(_v : view::View, by_keys : Bool) -> Unit {
+    // (the focus ring on the Library button as this press left it: shown when it came from the keys)
+    if opener.v is Some((id, _)) { opener.v = Some((id, by_keys)) }
+    zan_library_close(store, root, opener)
+  }, fn(b : view::View, btn : headless::Button) -> Unit {
+    let hover_t = shell_ui::shell_fade(b, fn() { btn.hovered() || btn.pressed() })
+    let _ = b
+    .width(view::Live::By(fn() { Some(zan_lib_rail_w(root.window_w()) - 12.0) }))
+    .height(view::Live::Is(Some(ZAN_LIB_HEAD_H)))
+    .radius(view::Live::Is(shell_ui::SHELL_ROW_R))
+    .rigid()
+    .row(view::Live::Is(true))
+    .center()
+    .gap(view::Live::Is(4.0))
+    // (the search's own recess at rest; the pointer on it lays the rail items' hover wash over it)
+    .ground(view::Live::By(fn() {
+      let d = lg::is_dark_in(b)
+      lg::over(shell_ui::shell_wash(d), lg::alpha(shell_ui::shell_wash_hover(d), hover_t()))
+    }))
+    .focus_ring(view::Live::By(fn() { Some((2.0, 0.0, lg::surface_in(b).accent)) }))
+    .ring_inset(true)
+    shell_ui::shell_press(b, fn() { btn.pressed() })
+    // (the frame's own ink: its word stays readable on the recess, which the dimmed ink is not)
+    let ink = fn() { shell_ui::shell_frame_ink(lg::is_dark_in(b)) }
+    let _ = shell_ui::shell_icon(b, shell_ui::ICON_BACK, size=15.0, color_by=ink)
+    b.show(wide, at_once=true, fn(lb : view::View) -> Unit {
+      let _ = lb.rigid().points(view::Live::Is(false))
+      let _ = <ui::Text in={lb} size={12.0} weight={500} lines={1} color_by=>{ink()} text={"Back"} />
     })
   })
 }
@@ -434,7 +475,7 @@ fn zan_lib_empty(page : view::View, sec : String, glyph : String, q : () -> Stri
   } />
 }
 
-/// A quiet button under a list (All Downloads, Manage Boosts): its glyph and its words in the dimmed ink, the hover wash.
+/// A quiet button under a list (Settings, Manage Boosts): its glyph and its words in the dimmed ink, the hover wash.
 fn zan_lib_foot_btn(parent : view::View, words : String, glyph : String, act : () -> Unit) -> Unit {
   let _ = headless::button(parent, fn() { words }, fn(_v) { act() }, fn(b : view::View, btn : headless::Button) -> Unit {
     let hover_t = shell_ui::shell_fade(b, fn() { btn.hovered() || btn.pressed() })
@@ -583,18 +624,29 @@ pub fn build_zan_library(
       }
     }
 
-    // The rail: the sections, at the middle of its height.
+    // The rail: Back at its head, beside the search; under it the sections at the middle of the room left (a foot as
+    // tall as the head under them, so they stay at the middle of the whole Library). Where the Library is too short
+    // for them all they start under Back and scroll, never centred up under it (auto margins: CSS's safe centring).
     let _ = lv.box(fn(rail : view::View) -> Unit {
       let _ = rail
       .width(view::Live::By(fn() { Some(zan_lib_rail_w(root.window_w())) }))
       .rigid()
-      .lies_along(view::Live::Is(view::Lies::Middle))
       .lines_up(view::Live::Is(Some(view::Along::Middle)))
       .padding(view::Live::Is((8.0, 0.0, 4.0, 0.0)))
-      .gap(view::Live::Is(4.0))
+      .gap(view::Live::Is(8.0))
       .alpha(view::Live::By(fn() { rail_a.shown(lv) }))
       .offset(view::Live::By(fn() { (if moves() { -12.0 * (1.0 - rail_a.shown(lv)) } else { 0.0 }, 0.0) }))
-      for sec in zan_lib_sections() { zan_lib_rail_item(rail, root, model, sec, shown, pick) }
+      zan_lib_back(rail, root, store, opener)
+      let _ = ui::scroll_box(rail, fn(items : view::View) -> Unit {
+        let _ = items
+        .margin_auto(view::Live::Is((false, true, false, true)))
+        .lines_up(view::Live::Is(Some(view::Along::Middle)))
+        .gap(view::Live::Is(4.0))
+        for sec in zan_lib_sections() { zan_lib_rail_item(items, root, model, sec, shown, pick) }
+      })
+      let _ = rail.box(fn(foot : view::View) -> Unit {
+        let _ = foot.height(view::Live::Is(Some(ZAN_LIB_HEAD_H))).rigid().points(view::Live::Is(false))
+      })
     })
 
     // The shown section: its search, its list (or what it has none of), what leads on from it.
@@ -655,9 +707,8 @@ pub fn build_zan_library(
       })
       col.pick(fn() { shown.get() }, at_once=true, fn(ft : view::View, sec : String) -> Unit {
         let _ = ft.rigid().padding(view::Live::Is((0.0, 0.0, 0.0, 2.0)))
-        if sec == "downloads" {
-          zan_lib_foot_btn(ft, "All Downloads", shell_ui::ICON_DOWNLOAD, fn() { (store.invoke)("executeCommand", json_obj_str("command", "openDownloads")) })
-        } else if sec == "spaces" {
+        // (none under the downloads: the Downloads page is what a press on one not finished opens)
+        if sec == "spaces" {
           // (the Profiles and every setting: Settings' own page)
           ft.show(fn() { !store.is_off_the_record.get() }, at_once=true, fn(st : view::View) -> Unit {
             zan_lib_foot_btn(st, "Settings", shell_ui::ICON_SETTINGS, fn() { (store.invoke)("openCommandOverlay", json_obj_overlay("settings", "all")) })
