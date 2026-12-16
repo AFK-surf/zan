@@ -1,6 +1,7 @@
 #ifndef CHROME_BROWSER_UI_ZAN_ZAN_SHELL_VIEW_H_
 #define CHROME_BROWSER_UI_ZAN_ZAN_SHELL_VIEW_H_
 
+#include <array>
 #include <cstdint>
 #include <memory>
 #include <optional>
@@ -88,6 +89,9 @@ class ZanShellView : public views::View, public views::ViewObserver {
   bool IsUsingTextureHost() const { return win_flyout_texture_active_; }
 #endif
 
+#if BUILDFLAG(IS_MAC)
+  void SyncMacWindowButtons(bool normal_host, bool fullscreen);
+#endif
   void SetToolbarHeightInset(int toolbar_height);
   void SetCaptionWidthInset(int caption_width);
   void SetFlyoutLayoutActive(bool active, ShadowFrameView* shadow);
@@ -124,6 +128,10 @@ class ZanShellView : public views::View, public views::ViewObserver {
 
  private:
   void SyncInsets();
+#if BUILDFLAG(IS_MAC)
+  void SetMacWindowButtonsHidden(bool hide);
+  std::array<bool, 3> hidden_window_buttons_{};
+#endif
 #if BUILDFLAG(IS_WIN)
   void SyncWinFlyoutTextureHost(ShadowFrameView* shadow = nullptr);
   void OnWinFlyoutTextureHalted();

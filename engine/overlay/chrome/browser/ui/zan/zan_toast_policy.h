@@ -379,12 +379,8 @@ inline bool ShouldShowSidebarHiddenToast(SidebarCollapseToastState& state,
   return !was_explicit && is_active_host_window && !is_fullscreen;
 }
 
-// Toggle Sidebar (`IDC_TOGGLE_VERTICAL_TABS`) is bound to Ctrl+Shift+S on
-// Windows/Linux (`apply-patches.mjs` & `zan_win_layout_policy.h`). macOS has
-// no dedicated Toggle Sidebar keyboard shortcut in Zan, so hint hovering the
-// edge or Command Bar (`Cmd+K`).
 inline std::string FormatSidebarHiddenToast(bool is_mac) {
-  return is_mac ? "Sidebar hidden! Hover edge or use \xE2\x8C\x98K to show."
+  return is_mac ? "Sidebar hidden! Use \xE2\x8C\x98S to bring it back."
                 : "Sidebar hidden! Use Ctrl+Shift+S to bring it back.";
 }
 

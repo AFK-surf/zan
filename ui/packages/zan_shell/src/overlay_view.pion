@@ -315,7 +315,7 @@ fn ov_build_static_actions(mac : Bool, ready : Bool) -> Array[(String, String, S
   let actions : Array[(String, String, String)] = [
     ("new_tab", "New Tab", mod_k("T")),
     ("reload", "Reload", mod_k("R")),
-    ("toggle_sidebar", "Toggle Sidebar", ""),
+    ("toggle_sidebar", "Toggle Sidebar", proto::shortcut_toggle_sidebar(mac)),
     ("open_settings", "Settings", if mac { mod_k(",") } else { "" }),
     ("open_extensions", "Extensions", ""),
     ("reopen_tab", "Reopen Closed Tab", smod_k("T")),
@@ -333,7 +333,7 @@ fn ov_build_static_actions(mac : Bool, ready : Bool) -> Array[(String, String, S
     ("boost_zap", "Zap Elements on This Page", ""),
     ("manage_boosts", "Manage Boosts…", ""),
     ("space_theme", "Edit Space Theme…", ""),
-    ("save_page", "Save Page…", mod_k("S")),
+    ("save_page", "Save Page…", proto::shortcut_save_page(mac)),
     ("check_for_updates", "Check for Updates", ""),
     ("import_arc", "Import from Arc…", ""),
   ]

@@ -33,6 +33,14 @@ pub fn shortcut_alt_mod_label(is_macos : Bool, key : String) -> String {
   if is_macos { "⌥⌘" + key } else { "Ctrl+Alt+" + key }
 }
 
+pub fn shortcut_toggle_sidebar(mac : Bool) -> String {
+  if mac { shortcut_mod_label(mac, "S") } else { shortcut_shift_mod_label(mac, "S") }
+}
+
+pub fn shortcut_save_page(mac : Bool) -> String {
+  if mac { shortcut_shift_mod_label(mac, "S") } else { shortcut_mod_label(mac, "S") }
+}
+
 // --- Command Bar ---
 
 #derive(Eq)

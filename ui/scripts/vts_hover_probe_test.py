@@ -909,6 +909,8 @@ def run_post_layout_radii_timing_probe(td: pathlib.Path) -> None:
          and macOS (`kRelayoutEveryFrame`) x LTR/RTL x none/trailing/leading
          SidePanel x 4 reveal levels (0, 0.5, 0.99, 1.0) x 8 VTS widths."""
     apply_src = patch_source(BROWSER_VIEW, LAYOUT)
+    exit_snippet = upto(apply_src, "  if (!IsFullscreen()) {\n    // An early layout",
+                        "    if (auto* const fullscreen_control_host =")
     post_layout_snippet = upto(apply_src, "  LayoutSuperclass<views::View>(this);\n",
                                "\n\n  // TODO(jamescook): Why was this in the middle", False)
 
@@ -1022,6 +1024,11 @@ class ZanShellView {
   bool GetVisible() const { return visible_; }
   void UpdateFlyoutShadowClip(ShadowFrameView*) const {}
   void SetFlyoutLayoutActive(bool, ShadowFrameView*);
+  int mac_button_syncs = 0;
+  void SyncMacWindowButtons(bool normal, bool fullscreen) {
+    assert(normal && !fullscreen);
+    ++mac_button_syncs;
+  }
   void SetFlyoutCornerRadii(int, int, ShadowFrameView*);
   void SyncWinFlyoutTextureHost(ShadowFrameView* = nullptr) {
     ++win_texture_sync_calls;
@@ -1098,12 +1105,22 @@ struct BrowserViewHarness {
   FloatingCornerView* vertical_tab_strip_top_corner_ = &top_corner;
   FloatingCornerView* vertical_tab_strip_bottom_corner_ = &bottom_corner;
   RawBrowser browser_;
+  bool GetIsNormalType() const { return true; }
+  bool fullscreen = false, dirty = false;
+  bool IsFullscreen() const { return fullscreen; }
+  void InvalidateLayout() { dirty = true; }
+  void FullscreenStateChanged() {
+''' + exit_snippet + r'''
+    }
+  }
   void RunFrame(Corners next_bg_radii, bool floating = true) {
+    const int previous_syncs = vts.shell.mac_button_syncs;
     top_corner.visible = true;
     bottom_corner.visible = true;
     vts.shell.SetFlyoutLayoutActive(floating, vts.shadow_frame());
     vts.bg.current = next_bg_radii;
 ''' + post_layout_snippet + r'''
+    assert(vts.shell.mac_button_syncs == previous_syncs + 1);
   }
 };
 
@@ -1194,6 +1211,12 @@ int main() {
     base::i18n::g_rtl = rtl;
     zan::g_on_right = on_right;
     BrowserViewHarness bv;
+    bv.fullscreen = true;
+    bv.FullscreenStateChanged();
+    assert(!bv.dirty);
+    bv.fullscreen = false;
+    bv.FullscreenStateChanged();
+    assert(bv.dirty);  // Resync even if AppKit hid buttons during an earlier layout.
     bv.vts.bg.current = {12, 0};
     for (Corners next : std::array<Corners, 2>{{{12, 6}, {12, 12}}}) {
       bv.RunFrame(next);

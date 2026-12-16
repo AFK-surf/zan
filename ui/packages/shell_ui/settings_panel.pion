@@ -51,7 +51,8 @@ pub fn sp_zan_shortcut_groups_for(mac : Bool) -> Array[SpShortcutGroup] {
   let cmd_items : Array[SpShortcutItem] = [
     SpShortcutItem::{ action: "Command Bar", keys: mod_k("K") },
     SpShortcutItem::{ action: "Search Open Tabs", keys: smod_k("A") },
-    SpShortcutItem::{ action: "Save Page", keys: mod_k("S") },
+    SpShortcutItem::{ action: "Toggle Sidebar", keys: proto::shortcut_toggle_sidebar(mac) },
+    SpShortcutItem::{ action: "Save Page", keys: proto::shortcut_save_page(mac) },
     SpShortcutItem::{ action: "Find in Page", keys: mod_k("F") },
   ]
   if mac {

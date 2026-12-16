@@ -147,7 +147,7 @@ fn check_long_action_toast_surface() -> Unit {
       // Exact real host widths: EstimateToastPillWidthDip(msg) + 2 * pad(28).
       for pair in [
         (longest, 477.0),
-        ("Sidebar hidden! Hover edge or use ⌘K to show.", 451.0),
+        ("Sidebar hidden! Use ⌘S to bring it back.", 408.0),
         ("Tabs closed! Use Ctrl+Shift+T to undo.", 396.0),
         ("Tabs closed! Use ⌘⇧T to undo.", 340.0),
         ("Can't add more panels to the split view!", 406.0),
