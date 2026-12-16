@@ -530,7 +530,7 @@ uint64_t RegisterCompactTopbarObserver(
 void UnregisterCompactTopbarObserver(uint64_t token) {
   for (auto& entry : CompactTopbars()) {
     if (entry.second.token == token) {
-      entry.second.on_change = {};
+      entry.second.on_change.Reset();
       return;
     }
   }
