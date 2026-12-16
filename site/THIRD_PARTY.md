@@ -15,3 +15,23 @@ GSAP is loaded by `app.js` after the page's `load` event and only without `prefe
 without it.
 
 The new assets are staged for the next homepage. The current pages still use Bagel Fat One.
+
+## Browser tour (upper five scenes): the two sites, redrawn in HTML and CSS
+
+The pages inside the tour's window are not images. The first screen of https://comma.surf/ and of https://bridge.surf/, as served on 2026-12-16 (UTC), is laid out again in `index.html` and `browser.css` (`.cs-*`, `.bs-*`) with the sites' own words, colours, sizes and breakpoints (Comma's hero at 820 pt, Bridge's `sm`/`md` at 640/768 pt), read from their HTML and CSS: comma.surf `/assets/main-DLK5q_Jq.css`, bridge.surf `/_next/static/chunks/df21a862e4f81385.css`. Each site is set at the width it has in the window, in pt of the window (`--u`), so it stays sharp and whole at any size. The three cards under Comma's hero are the "Trips" cards of the same page, as it showed them on that day. Comma's task chips show one state of its rotating headline ("returns the jacket", "sorts 120 emails", "tracks the refund").
+
+Vector marks copied from the pages' inline SVG, unchanged except for ids: Comma's logo mark (`#logo`), the Telegram, iMessage and Signal badges (`#app-telegram`, `#app-imessage`, `#app-signal`, with `#g-tg`/`#g-im`), the Apple mark (`#os-apple`, simple-icons, CC0) and the task icons (`#hero-done`; `#hero-work` drawn as its eight spokes at stepped opacity), the GitHub mark and star of its nav, and the tail of Bridge's prompt bubble. The Bridge logo is `assets/play/bridge-logo.svg`, already in this site (https://bridge.surf/bridgeBlack.svg). Comma sets its pages in Suisse Intl, which is licensed to Comma and not redistributed here; the tour uses Inter (`assets/fonts/inter-latin-var.woff2`, OFL), which is Bridge's own face. Comma, Bridge and their marks belong to their owners and appear only to depict the sites in the browser.
+
+Favicons, original bytes (not re-encoded):
+
+| File | Original URL | Owner |
+|---|---|---|
+| `assets/tour/fav/comma.png` | https://comma.surf/favicon-192.png, 192 × 192 PNG, sha256 `d5dfc03cc8a8ecc2…` (the tour's Comma tabs, Essentials and palette rows) | Comma |
+| `assets/bridge.png` | https://bridge.surf/favicon.ico (served as 32 × 32 PNG) | Bridge |
+| `assets/tour/fav/github.svg` | https://github.githubassets.com/favicons/favicon.svg | GitHub, Inc. (trademark) |
+| `assets/tour/fav/figma.png` | https://static.figma.com/app/icon/2/favicon.png | Figma, Inc. (trademark) |
+| `assets/tour/fav/notion.svg` | https://www.notion.com/front-static/shared/logos/block-sticker-v2.svg | Notion Labs, Inc. (trademark) |
+
+GitHub, Figma and Notion appear only as Essentials favicons to depict those sites in the browser; they are trademarks of their owners and are used to identify the sites, not to suggest endorsement.
+
+Tab and palette titles are the pages' own `<title>` text as served on 2026-12-16: "Comma Docs" (https://comma.surf/docs), "Comma Blog" (https://comma.surf/blog), "Integrations | Comma" (https://comma.surf/integrations), "Download Comma for Mac, Windows, iPhone and Android" (https://comma.surf/download), "Security | Bridge" (https://bridge.surf/security), "Bridge - Bridge Intent and Done." (https://bridge.surf/), "Bridge Pricing - Individual, Team, and Enterprise Plans" (https://bridge.surf/pricing).
