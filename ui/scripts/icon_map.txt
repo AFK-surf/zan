@@ -48,7 +48,7 @@ image               IconImages1                   outlined
 info                IconCircleInfo                outlined
 layers              IconLayersTwo                 outlined
 layout-grid         IconLayoutGrid1               outlined
-link                IconChainLink1                outlined
+link                IconChainLink4                outlined
 list                IconListBullets               outlined
 lock                IconLock                      outlined
 menu                IconBarsThree                 outlined

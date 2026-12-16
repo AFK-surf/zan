@@ -40,6 +40,21 @@ void zan_pion_tick(void) {}
 void zan_pion_set_host_pump(int32_t a) { (void)a; }
 void zan_pion_put_site_icon(const char* k, const char* h, const uint8_t* p, int32_t n) { (void)k; (void)h; (void)p; (void)n; }
 void* mb_embed_view(int32_t w) { (void)w; return 0; }
+#if defined(__APPLE__)
+typedef void (*probe_unhandled_key_fn)(int32_t wid, int32_t keycode, int32_t mods);
+static probe_unhandled_key_fn g_unhandled_key_fn = 0;
+static void* g_unhandled_ctx = 0;
+static uint32_t g_unhandled_code = 0;
+static uint32_t g_unhandled_mods = 0;
+static int g_unhandled_calls = 0;
+void mb_embed_set_unhandled_key(probe_unhandled_key_fn fn) { g_unhandled_key_fn = fn; }
+static void ProbeUnhandledKey(void* ctx, uint32_t code, uint32_t mods) {
+  g_unhandled_ctx = ctx;
+  g_unhandled_code = code;
+  g_unhandled_mods = mods;
+  ++g_unhandled_calls;
+}
+#endif
 #if defined(_WIN32) || defined(__APPLE__)
 // Invar's Order #1/#2 & receipt hooks (win.h / mac_embed.h), recorded.
 static zan_invar_presented_fn g_presented_fn = 0;
@@ -451,6 +466,26 @@ int main(void) {
   Check(zan_invar_set_bounds(5, 4, 8, 240, 800) == 0, "set_bounds returns 0 on unsupported platforms");
 #endif
 
+  Check((zan_invar_capabilities() & ZAN_INVAR_CAP_LITTLE_ZAN_BAR) != 0,
+        "little_zan_bar capability advertised");
+#if defined(__APPLE__)
+  Check(g_unhandled_key_fn != 0, "macOS init registers mb_embed_set_unhandled_key");
+  int lz_ctx = 0;
+  const ZanInvarHostVtable lz_vt = {sizeof(ZanInvarHostVtable), 0, Invoke, 0, ProbeUnhandledKey};
+  Check(zan_invar_attach("little_zan_bar", 14, 1, &lz_vt, &lz_ctx) == 5,
+        "little_zan_bar attaches cleanly");
+  g_unhandled_calls = 0;
+  g_unhandled_key_fn(5, 31, 8);
+  Check(g_unhandled_calls == 1 && g_unhandled_ctx == &lz_ctx &&
+            g_unhandled_code == 31u && g_unhandled_mods == 8u,
+        "unhandled key forwards to active little_zan_bar host_vtable");
+  g_unhandled_key_fn(0, 13, 8);
+  g_unhandled_key_fn(ZAN_MAX_SURFACES, 13, 8);
+  zan_invar_detach(5);
+  g_unhandled_key_fn(5, 53, 0);
+  Check(g_unhandled_calls == 1,
+        "unhandled key ignores bad/detached surface ids");
+#endif
   if (g_bad) {
     printf("zan_invar_bridge_lease_probe: FAIL (%d)\n", g_bad);
     return 1;

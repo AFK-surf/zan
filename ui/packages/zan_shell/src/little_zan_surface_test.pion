@@ -1,0 +1,186 @@
+// Integration & protocol tests for Little Zan:
+// 1. Flat root & `littleZanOnly` wrapper snapshot decoding (`parse_little_zan_json`).
+// 2. Host-wired `little_zan_bar` surface invokes `openInSpace`, `copyUrl`, `close`, `setSpaceMenuOpen`.
+// 3. Settings General `Open external links in Little Zan` toggle (`littleZanExternalLinks` / `setPref`).
+// 4. Page context menu command `50114` (`Open with Little Zan`) carries `zap` icon (both explicit and fallback).
+
+import "lg"
+import "shell_ui"
+import "signals"
+import "ui"
+import "view"
+
+fn lz_wire_snapshot(dark : Bool, target~ : String = "sp-personal", close_seq~ : Int = 0) -> String {
+  "{\"url\":\"https://github.com/AFK-surf/zan\",\"host\":\"github.com\",\"title\":\"AFK-surf/zan\",\"loading\":false,\"dark\":\{dark},\"isMac\":true,\"leadingCaptionInset\":0,\"trailingCaptionInset\":0,\"profileName\":\"Default\",\"targetSpaceId\":\"\{target}\",\"menuCloseSeq\":\{close_seq},\"spaces\":[{\"id\":\"sp-personal\",\"name\":\"Personal\",\"icon\":\"icon:heart\",\"accentHex\":\"#D94A38\",\"active\":true},{\"id\":\"sp-work\",\"name\":\"Work\",\"icon\":\"icon:briefcase\",\"accentHex\":\"#2563EB\",\"active\":false},{\"id\":\"sp-research\",\"name\":\"Research\",\"icon\":\"\",\"accentHex\":\"\",\"active\":false}]}"
+}
+
+test "little_zan_surface: decodes flat root and wrapped snapshots with host fallbacks and hex colors" {
+  let flat = parse_little_zan_json(lz_wire_snapshot(true))
+  debug_assert(flat is Some(_), "flat root snapshot must decode")
+  match flat {
+    Some(s) => {
+      debug_assert(s.host == "github.com", "host decoded")
+      debug_assert(s.dark, "dark decoded")
+      debug_assert(s.is_mac, "isMac decoded")
+      debug_assert(s.profile_name == "Default", "profileName decoded")
+      debug_assert(s.target_space_id == "sp-personal", "targetSpaceId decoded")
+      debug_assert(s.spaces.length() == 3, "3 spaces decoded")
+      debug_assert(s.spaces[0].accent_rgba == 0xD94A38FFL, "hex accent decoded")
+      debug_assert(s.spaces[2].accent_rgba != 0L, "empty accentHex falls back to palette color")
+    }
+    None => ()
+  }
+
+  let wrapped = parse_little_zan_json(
+    "{\"littleZanOnly\":true,\"littleZan\":{\"url\":\"https://www.docs.example.org/guide\",\"darkMode\":true,\"isMac\":false,\"profileName\":\"Work\",\"spaces\":[{\"id\":\"sp-1\",\"name\":\"Focus\",\"icon\":\"icon:star\",\"accentHex\":\"#059669\",\"active\":true}]}}",
+  )
+  match wrapped {
+    Some(s) => {
+      debug_assert(s.dark, "darkMode alias decoded")
+      debug_assert(!s.is_mac, "isMac=false decoded")
+      debug_assert(shell_ui::little_zan_display_host(s) == "docs.example.org", "host derived from url without www.")
+      debug_assert(s.profile_name == "Work", "profileName decoded")
+      debug_assert(s.spaces.length() == 1 && s.spaces[0].accent_rgba == 0x059669FFL, "wrapped space decoded")
+    }
+    None => debug_assert(false, "wrapped littleZanOnly snapshot must decode")
+  }
+
+  debug_assert(parse_little_zan_json("not json") is None, "invalid JSON returns None")
+}
+
+test "little_zan_surface: host-wired surface emits exact JSON RPC payloads" {
+  with_zan_test_globals(fn() {
+    let calls : Array[String] = []
+    let sig = signals::signal(parse_little_zan_json(lz_wire_snapshot(false)).unwrap_or(shell_ui::LittleZanState::empty()))
+    let t = ui::Tester::tree(
+      fn(root : view::View) -> Unit {
+        build_host_little_zan_bar(root, sig, fn(m, p) { calls.push(m + ":" + p) })
+      },
+      w=860.0,
+      h=320.0,
+      theme=lg::ui_theme,
+    )
+    t.run_for(120.0)
+    t.draw()
+
+    calls.clear()
+    t.click(view::Role::Button, label="Copy URL")
+    debug_assert(calls.contains("copyUrl:{}"), "copyUrl RPC emitted: \{calls.join(", ")}")
+
+    calls.clear()
+    t.click(view::Role::Button, label="Open in Personal")
+    debug_assert(calls.contains("openInSpace:{\"spaceId\":\"sp-personal\"}"), "openInSpace main half payload: \{calls.join(", ")}")
+
+    calls.clear()
+    t.click(view::Role::Button, label="Choose Space")
+    t.run_for(180.0)
+    t.draw()
+    debug_assert(
+      calls.contains("setSpaceMenuOpen:{\"open\":true,\"height\":128}"),
+      "opening 3-space dropdown emits exact height 128: \{calls.join(", ")}",
+    )
+
+    // Local Escape closes menu and emits keepBarFocus=true for host focus retention.
+    calls.clear()
+    t.key(ui::key_escape)
+    t.run_for(200.0)
+    t.draw()
+    debug_assert(
+      calls.contains("setSpaceMenuOpen:{\"open\":false,\"height\":0,\"keepBarFocus\":true}"),
+      "Escape close emits keepBarFocus=true: \{calls.join(", ")}",
+    )
+
+    // Reopen and pick Work -> emits openInSpace + setSpaceMenuOpen open=false (without keepBarFocus).
+    t.click(view::Role::Button, label="Choose Space")
+    t.run_for(180.0)
+    t.draw()
+    calls.clear()
+    t.click(view::Role::Button, label="Open in Work")
+    t.run_for(50.0)
+    debug_assert(calls.contains("openInSpace:{\"spaceId\":\"sp-work\"}"), "selecting Work emits openInSpace: \{calls.join(", ")}")
+    debug_assert(calls.contains("setSpaceMenuOpen:{\"open\":false,\"height\":0}"), "selecting Space closes host menu: \{calls.join(", ")}")
+
+    calls.clear()
+    t.key(ui::key_escape)
+    debug_assert(calls.contains("close:{}"), "Escape emits close: \{calls.join(", ")}")
+
+    t.dispose()
+  })
+}
+
+test "Settings: Open external links in Little Zan defaults off, emits setPref RPC, and passes Light+Dark contrast" {
+  with_zan_test_globals(fn() {
+    for dark in [false, true] {
+      let tone = if dark { "dark" } else { "light" }
+      let calls : Array[String] = []
+      let store = SidebarStore::new(19601, fn(m, p) { calls.push(m + ":" + p) }, fn(_, _, _, _) { () })
+      let t = ui::Tester::tree(fn(root : view::View) -> Unit { build_overlay_view(root, store) }, w=1280.0, h=900.0, theme=lg::ui_theme)
+      t.draw()
+      let base = "{\"windowId\":\"w-lz\",\"darkMode\":\{dark},\"activeProfileId\":\"Default\",\"activeSpaceId\":\"sp-work\",\"activeTabId\":1,\"topToolbarVisible\":false,\"sidebarExpandOnHover\":false,\"profiles\":[{\"id\":\"Default\",\"name\":\"Default\",\"active\":true}],\"spaces\":[{\"id\":\"sp-work\",\"name\":\"Work\",\"profileId\":\"Default\"}],\"tabs\":[{\"id\":1,\"title\":\"Docs\",\"url\":\"https://docs.example.com\",\"spaceId\":\"sp-work\"}],\"overlay\":{\"open\":true,\"seq\":1,\"intent\":\"settings\",\"scope\":\"all\",\"initialQuery\":\"\"}}"
+      store.apply_snapshot(parse_snapshot_json(base))
+      t.run_for(300.0)
+      t.draw()
+
+      // Search filters cleanly to Little Zan group.
+      t.act(view::Role::TextField, view::Action::SetText("Little Zan"), label="Filter Settings")
+      t.run_for(250.0)
+      t.draw()
+      debug_assert(t.find("Open external links in Little Zan") is Some(_), "\{tone}: Little Zan row visible")
+      debug_assert(t.query(view::Role::Switch, label="Open external links in Little Zan: Off") is Some(_), "\{tone}: defaults Off")
+
+      let cf_off = t.contrast_faults()
+      debug_assert(cf_off.length() == 0, "\{tone} Little Zan setting off contrast faults: \{cf_off.join("; ")}")
+      lg::assert_apple_ui(t, label="zan-settings-little-zan-off-" + tone)
+
+      // Toggle On -> invokes setPref with zan.little_zan_external_links=true.
+      calls.clear()
+      t.click(view::Role::Switch, label="Open external links in Little Zan: Off")
+      t.run_for(100.0)
+      debug_assert(
+        calls.contains("setPref:{\"key\":\"zan.little_zan_external_links\",\"value\":true}"),
+        "\{tone}: toggling on must emit setPref true, got: \{calls.join(", ")}",
+      )
+
+      // Host snapshot updates littleZanExternalLinks=true -> switch renders On, toggling emits false.
+      store.apply_snapshot(parse_snapshot_json(base.replace("\"sidebarExpandOnHover\":false", "\"sidebarExpandOnHover\":false,\"littleZanExternalLinks\":true")))
+      t.run_for(300.0)
+      t.draw()
+      debug_assert(t.query(view::Role::Switch, label="Open external links in Little Zan: On") is Some(_), "\{tone}: reflects snapshot On")
+      let cf_on = t.contrast_faults()
+      debug_assert(cf_on.length() == 0, "\{tone} Little Zan setting on contrast faults: \{cf_on.join("; ")}")
+
+      calls.clear()
+      t.click(view::Role::Switch, label="Open external links in Little Zan: On")
+      t.run_for(100.0)
+      debug_assert(
+        calls.contains("setPref:{\"key\":\"zan.little_zan_external_links\",\"value\":false}"),
+        "\{tone}: toggling off must emit setPref false, got: \{calls.join(", ")}",
+      )
+      t.dispose()
+    }
+  })
+}
+
+test "page_menu: Open with Little Zan (50114) preserves host zap icon and falls back to zap when omitted" {
+  let explicit = parse_page_menu_json(
+    "{\"pageMenuOnly\":true,\"menu\":{\"epoch\":1,\"level\":0,\"items\":[{\"type\":\"command\",\"id\":50100,\"label\":\"Open Link in New Tab\",\"icon\":\"plus\",\"enabled\":true},{\"type\":\"command\",\"id\":50110,\"label\":\"Open Link in Peek\",\"icon\":\"eye\",\"enabled\":true},{\"type\":\"command\",\"id\":50114,\"label\":\"Open with Little Zan\",\"icon\":\"zap\",\"enabled\":true}]}}",
+  )
+  match explicit {
+    Some(st) => {
+      debug_assert(st.items.length() == 3, "3 link rows parsed")
+      debug_assert(st.items[2].id == 50114 && st.items[2].icon == "zap", "explicit zap icon preserved")
+    }
+    None => debug_assert(false, "explicit page menu must parse")
+  }
+
+  let fallback = parse_page_menu_json(
+    "{\"pageMenuOnly\":true,\"menu\":{\"epoch\":2,\"level\":0,\"items\":[{\"type\":\"command\",\"id\":50114,\"label\":\"Open with Little Zan\",\"icon\":\"\",\"enabled\":true}]}}",
+  )
+  match fallback {
+    Some(st) => {
+      debug_assert(st.items.length() == 1 && st.items[0].icon == "zap", "command 50114 falls back to zap icon")
+      debug_assert(page_menu_has_icons(st.items), "icon column enabled for 50114 fallback")
+    }
+    None => debug_assert(false, "fallback page menu must parse")
+  }
+}

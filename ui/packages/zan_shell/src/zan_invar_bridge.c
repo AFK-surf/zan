@@ -4,6 +4,10 @@
 
 #include "zan_invar_abi.h"
 
+#ifndef ZAN_INVAR_CAP_LITTLE_ZAN_BAR
+#define ZAN_INVAR_CAP_LITTLE_ZAN_BAR (1u << 13)
+#endif
+
 #ifdef ZAN_TEST_ACTION_TRACE
 #include <stdio.h>
 #endif
@@ -68,6 +72,10 @@ BOOL WINAPI DllMain(HINSTANCE hinst, DWORD reason, LPVOID reserved) {
 #include <objc/runtime.h>
 #define ZAN_INVAR_EXPORT __attribute__((visibility("default")))
 extern void* mb_embed_view(int32_t wid);
+typedef void (*zan_mb_unhandled_key_fn)(int32_t wid,
+                                        int32_t keycode,
+                                        int32_t mods);
+extern void mb_embed_set_unhandled_key(zan_mb_unhandled_key_fn fn);
 #else
 #define ZAN_INVAR_EXPORT __attribute__((visibility("default")))
 #endif
@@ -149,12 +157,32 @@ static char* copy_n_cstr(const char* ptr, uint32_t len) {
   return buf;
 }
 
+#if defined(__APPLE__)
+static void zan_bridge_on_invar_unhandled_key(int32_t wid,
+                                              int32_t keycode,
+                                              int32_t mods) {
+  if (wid <= 0 || wid >= ZAN_MAX_SURFACES || !g_hosts[wid].active ||
+      !g_hosts[wid].vtable.on_unhandled_key) {
+    return;
+  }
+  void (*cb)(void*, uint32_t, uint32_t) = g_hosts[wid].vtable.on_unhandled_key;
+  void* ctx = g_hosts[wid].host_ctx;
+  cb(ctx, (uint32_t)keycode, (uint32_t)mods);
+}
+#endif
+
 ZAN_INVAR_EXPORT int32_t zan_invar_init(uint32_t abi_version) {
   if (abi_version != ZAN_INVAR_ABI_VERSION) {
     return -1;
   }
   memset(g_hosts, 0, sizeof(g_hosts));
-  return zan_pion_init();
+  int32_t ok = zan_pion_init();
+#if defined(__APPLE__)
+  if (ok > 0) {
+    mb_embed_set_unhandled_key(zan_bridge_on_invar_unhandled_key);
+  }
+#endif
+  return ok;
 }
 
 #if defined(_WIN32)
@@ -614,7 +642,8 @@ ZAN_INVAR_EXPORT uint32_t zan_invar_capabilities(void) {
          ZAN_INVAR_CAP_SITE_ICON | ZAN_INVAR_CAP_PEEK_RAIL |
          ZAN_INVAR_CAP_PEEK_HEADER |
          // (1u << 7) reserved (removed edge_rail)
-         ZAN_INVAR_CAP_DRAG_CARD | ZAN_INVAR_CAP_EMPTY_NTP
+         ZAN_INVAR_CAP_DRAG_CARD | ZAN_INVAR_CAP_EMPTY_NTP |
+         ZAN_INVAR_CAP_LITTLE_ZAN_BAR
 #if defined(ZAN_HAS_PRESENTED)
          | ZAN_INVAR_CAP_PRESENTED | ZAN_INVAR_CAP_PRESENT_NOW
 #endif

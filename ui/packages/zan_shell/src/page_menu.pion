@@ -417,7 +417,8 @@ fn page_menu_item_of(j : json::JsonValue) -> PageMenuItem {
   }
   guard page_menu_str_field(j, "label") is Some(label) else { return page_menu_sep() }
   guard page_menu_str_field(j, "accel") is Some(accel) else { return page_menu_sep() }
-  guard page_menu_str_field(j, "icon") is Some(icon) else { return page_menu_sep() }
+  guard page_menu_str_field(j, "icon") is Some(raw_icon) else { return page_menu_sep() }
+  let icon = if kind == Command && id == 50114 && raw_icon == "" { shell_ui::ICON_ZAP } else { raw_icon }
   guard page_menu_bool_field(j, "enabled", kind != Separator && kind != Title) is Some(enabled) else { return page_menu_sep() }
   guard page_menu_bool_field(j, "checked", false) is Some(checked) else { return page_menu_sep() }
   PageMenuItem::{ kind, id, label, accel, enabled, checked, icon, sub }
