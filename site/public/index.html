@@ -19,6 +19,7 @@
   <link rel="stylesheet" href="/style.css">
   <link rel="stylesheet" href="/tour.css">
   <script src="/app.js" defer></script>
+  <script src="/cat.js" defer></script>
 </head>
 <body>
   <a class="skip" href="#download">Skip to download</a>
@@ -56,13 +57,21 @@
           <p class="vows-line"><a href="#vows"><span>No account to make.</span> <span>No AI built in.</span></a></p>
         </div>
       </div>
-      <figure class="hero-art">
-        <div class="lens" data-lens>
-          <picture>
-            <img class="lens-img" src="/assets/zan-logo-512.webp" srcset="/assets/zan-logo-512.webp 512w, /assets/zan-logo-768.webp 768w, /assets/zan-logo-1024.webp 1024w" sizes="(max-width: 760px) 72vw, 34vw" width="512" height="512" fetchpriority="high" alt="The Zan logo: a black cat peeks over an orange horizon and looks up at a star in a sunset sky.">
-          </picture>
-          <span class="lens-glint" aria-hidden="true"></span>
+      <figure class="hero-art" role="img" aria-label="Zan’s black cat peeks over the horizon at a golden star.">
+        <div class="cat">
+          <img src="/assets/zan-cat.webp" width="1280" height="1120" alt="" fetchpriority="high">
+          <canvas width="640" height="560" aria-hidden="true"></canvas>
         </div>
+        <svg class="cat-star" viewBox="0 0 160 160" aria-hidden="true" focusable="false">
+          <defs>
+            <radialGradient id="starlight" cx=".46" cy=".36" r=".6">
+              <stop stop-color="#fffef4"/>
+              <stop offset=".48" stop-color="#fff3ad"/>
+              <stop offset="1" stop-color="#ffb02c"/>
+            </radialGradient>
+          </defs>
+          <path d="M80 0 Q85 73 158 80 Q85 87 80 160 Q75 87 2 80 Q75 73 80 0Z" fill="url(#starlight)"/>
+        </svg>
       </figure>
       <svg class="horizon" viewBox="0 0 1440 220" preserveAspectRatio="none" aria-hidden="true" focusable="false">
         <defs>
@@ -73,7 +82,7 @@
             <stop offset="1" stop-color="#dc2d01" stop-opacity="0.2"/>
           </linearGradient>
         </defs>
-        <path class="horizon-ground" d="M0 200 C 360 120 820 52 1440 66 L 1440 220 L 0 220 Z"/>
+        <path class="horizon-ground" d="M0 200 C 360 120 820 52 1440 66 L 1440 224 L 0 224 Z"/>
         <path class="horizon-rim" d="M0 200 C 360 120 820 52 1440 66" stroke="url(#horizon-rim)"/>
       </svg>
     </section>

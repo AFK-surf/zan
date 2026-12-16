@@ -215,7 +215,7 @@ img { max-width: 100%; height: auto; }
 }
 .top-nav a:hover { color: var(--ink); background: var(--line); }
 
-/* ── Hero: dusk over a horizon; the logo rises from behind it ───────── */
+/* ── Hero: dusk over a horizon; the cat rises from behind it ───────── */
 
 .stage { flex: 1; display: block; padding: 0; }
 
@@ -389,7 +389,7 @@ html:not(.os-known) .dl[data-platform="macos"]:hover { background: var(--btn-bg)
 }
 
 @media (max-width: 760px) {
-  .vows-line { margin-top: 22px; }
+  .vows-line { margin-top: 16px; }
   .vows { grid-template-columns: minmax(0, 1fr); gap: 20px; padding-top: 56px; padding-bottom: 16px; }
   .vow + .vow { margin-top: 20px; }
   .vow-word { font-size: clamp(52px, 16vw, 72px); }
@@ -401,53 +401,62 @@ html:not(.os-known) .dl[data-platform="macos"]:hover { background: var(--btn-bg)
   z-index: 1;
   align-self: end;
   justify-self: center;
-  width: min(100%, 560px);
-  margin: 0 0 calc(var(--hz) * -0.34);
+  width: min(114%, 728px);
+  aspect-ratio: 1.3;
+  /* Align to the rim at 73% of the viewport. The canvas continues under it. */
+  margin: 0 0 calc(var(--hz) * -0.31);
+  pointer-events: none;
 }
-.hero-art::after {
+
+.hero-art::before {
   content: "";
   position: absolute;
-  left: 8%;
-  right: 8%;
-  bottom: -6%;
-  height: 22%;
-  z-index: -1;
-  border-radius: 50%;
-  background: radial-gradient(closest-side, rgba(251, 151, 25, 0.42), rgba(249, 100, 74, 0.16) 60%, transparent);
-  filter: blur(6px);
+  inset: -32% -35% -26%;
+  background:
+    radial-gradient(ellipse 48% 26% at 50% 80%, #ffae36aa, transparent),
+    radial-gradient(ellipse 48% 48% at 50% 67%, #ff705db3, transparent),
+    radial-gradient(ellipse 49% 50% at 53% 51%, #9e68ff73, transparent);
 }
 
-.lens {
-  --rx: 0deg;
-  --ry: 0deg;
-  --gx: 30%;
-  --gy: 22%;
-  position: relative;
-  aspect-ratio: 1;
-  animation: peek 1100ms var(--ease) 80ms both;
-}
-.lens picture, .lens-glint {
-  display: block;
-  transform: perspective(1100px) rotateX(var(--rx)) rotateY(var(--ry));
-  transform-origin: 50% 50%;
-}
-.lens-img { display: block; width: 100%; height: auto; filter: drop-shadow(0 30px 40px rgba(50, 10, 126, 0.22)); }
-.lens-glint {
+.cat {
   position: absolute;
-  inset: 3.5%;
-  border-radius: 50%;
-  pointer-events: none;
-  background: radial-gradient(circle at var(--gx) var(--gy), rgba(255, 255, 255, 0.5), rgba(255, 255, 255, 0) 30%);
-  mix-blend-mode: overlay;
-  opacity: 0;
-  transition: opacity 400ms var(--ease);
+  inset: 0 0 auto;
+  aspect-ratio: 8 / 7;
 }
-.hero.is-pointing .lens-glint { opacity: 1; }
+.cat img, .cat canvas {
+  position: absolute;
+  width: 100%;
+  height: 100%;
+  inset: 0;
+}
+.cat.is-live img, .cat:not(.is-live) canvas { visibility: hidden; }
+
+.cat-star {
+  position: absolute;
+  width: 19%;
+  top: 1%;
+  right: 4%;
+  overflow: visible;
+  filter: drop-shadow(0 1px 3px #ff9835) drop-shadow(0 3px 18px #ff9e28b8);
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .cat { animation: peek 1100ms var(--ease) both, breathe 4s ease-in-out infinite paused; }
+  .hero-art.is-visible .cat { animation-play-state: running; }
+  .cat-star { animation: cat-star-float 4s ease-in-out infinite paused; }
+  .hero-art.is-visible .cat-star { animation-play-state: running; }
+}
 
 @keyframes peek {
-  0% { transform: translateY(46%); opacity: 0; }
-  30% { opacity: 1; }
-  100% { transform: none; opacity: 1; }
+  from { transform: translateY(84%); }
+  to { transform: translateY(0); }
+}
+@keyframes breathe {
+  50% { translate: 0 -0.8%; }
+}
+@keyframes cat-star-float {
+  0%, 100% { transform: translateY(4%) scale(0.93); }
+  50% { transform: translateY(-4%); }
 }
 
 .horizon {
