@@ -6,8 +6,8 @@
   <title>Zan — an open-source browser with a native GPU interface</title>
   <meta name="description" content="Zan is an open-source desktop browser built on Chromium, with an interface drawn natively on the GPU. Download it for macOS (Apple Silicon) or Windows (x64).">
   <meta name="color-scheme" content="light dark">
-  <meta name="theme-color" content="#fdf8ef" media="(prefers-color-scheme: light)">
-  <meta name="theme-color" content="#0c0a1f" media="(prefers-color-scheme: dark)">
+  <meta name="theme-color" content="#bd9afa" media="(prefers-color-scheme: light)">
+  <meta name="theme-color" content="#100765" media="(prefers-color-scheme: dark)">
   <meta property="og:title" content="Zan">
   <meta property="og:description" content="An open-source browser built on Chromium, with a native GPU interface.">
   <meta property="og:image" content="https://zan-surf.pages.dev/og.jpg">
@@ -15,7 +15,7 @@
   <link rel="icon" href="/favicon.svg" type="image/svg+xml">
   <link rel="icon" href="/favicon-32.png" sizes="32x32" type="image/png">
   <link rel="apple-touch-icon" href="/apple-touch-icon.png">
-  <link rel="preload" href="/assets/fonts/bagel-fat-one-latin.woff2" as="font" type="font/woff2" crossorigin>
+  <link rel="preload" href="/assets/fonts/anton-latin.woff2" as="font" type="font/woff2" crossorigin>
   <link rel="stylesheet" href="/style.css">
   <link rel="stylesheet" href="/tour.css">
   <script src="/app.js" defer></script>
@@ -23,20 +23,95 @@
 </head>
 <body>
   <a class="skip" href="#download">Skip to download</a>
-  <header class="top">
-    <a class="brand" href="/"><img src="/assets/zan-logo-96.webp" width="28" height="28" alt=""><span>Zan</span></a>
-    <nav class="top-nav" aria-label="Site">
-      <a href="/changelog">Changelog</a>
-      <a href="https://github.com/AFK-surf/zan">GitHub</a>
-    </nav>
-  </header>
   <main class="stage">
     <section class="hero" aria-labelledby="hero-title">
-      <div class="hero-sky" aria-hidden="true"></div>
-      <div class="hero-copy">
-        <h1 id="hero-title" class="wordmark">Zan</h1>
-        <p class="lede">An open-source desktop browser built on Chromium, with an interface drawn natively on the GPU.</p>
-        <div class="get" id="download">
+      <nav class="masthead" aria-label="Site">
+        <a class="seal" href="/" aria-label="Zan home"><img src="/assets/zan-logo-96.webp" width="96" height="96" alt=""></a>
+        <a href="/changelog">Changelog</a>
+        <a href="https://github.com/AFK-surf/zan">GitHub</a>
+        <div class="controls">
+          <button class="invert" type="button" aria-label="Invert poster colors" aria-pressed="false" hidden>
+            <svg viewBox="0 0 40 40" aria-hidden="true"><circle cx="20" cy="20" r="16" fill="none" stroke="currentColor" stroke-width="3"/><path d="M20 4a16 16 0 0 0 0 32Z" fill="currentColor"/></svg>
+          </button>
+          <button class="freeze" type="button" aria-label="Pause rays" aria-pressed="false" hidden></button>
+        </div>
+      </nav>
+      <div class="poster">
+        <svg class="rays" viewBox="-500 -500 1000 1000" aria-hidden="true">
+          <g id="spokes">
+            <path id="axis" d="M0 -500V500M-500 0H500"/>
+            <use href="#axis" transform="rotate(10)"/>
+            <use href="#axis" transform="rotate(20)"/>
+          </g>
+          <use href="#spokes" transform="rotate(30)"/>
+          <use href="#spokes" transform="rotate(60)"/>
+        </svg>
+        <div class="orb" aria-hidden="true"></div>
+        <svg class="harbour" viewBox="0 0 1440 550" preserveAspectRatio="none" aria-hidden="true">
+          <defs>
+            <g id="pier" fill="none" stroke="currentColor">
+              <path d="M-14 0L-22 319M14 0L22 319M-14 15H14M-17 151H17M-20 256H20" stroke-width="9"/>
+              <path d="M-14 15L15 48 -16 82 17 116 -17 151 18 202 -20 256M14 15L-15 48 16 82 -17 116 17 151 -18 202 20 256" stroke-width="4"/>
+            </g>
+            <g id="shore">
+              <path d="M0 203Q77 179 165 235T398 264L610 340H0Z" fill="#d65b69"/>
+              <path d="M0 218Q56 194 210 273T529 302L550 351H0Z" fill="#833e77"/>
+              <use href="#pier" x="130" y="12"/>
+              <path d="M-10 158Q70 111 130 26Q242 211 720 211" fill="none" stroke="currentColor" stroke-width="6"/>
+              <path d="M12 144V242M41 121V242M70 96V242M99 65V242M160 65V242M189 92V242M218 112V242M247 129V242M276 143V242M305 155V242M334 164V242M363 173V242M392 180V242M421 186V242M450 191V242M479 196V242M508 199V242M537 202V242M566 205V242M595 207V242M624 208V242M653 210V242M682 210V242M711 210V242" fill="none" stroke="currentColor" stroke-width="3"/>
+              <path d="M0 235H721V249H0Z" fill="currentColor"/>
+            </g>
+          </defs>
+          <use href="#shore"/>
+          <use href="#shore" transform="translate(1440) scale(-1 1)"/>
+          <path d="M0 327H1440V550H0Z" fill="#65326e"/>
+          <path d="M0 334H1440M283 352H680M425 362H858M800 347H1358M657 381H1120M571 395H732M124 376H377M994 366H1254" stroke="#ff9f5f" stroke-width="6"/>
+          <path d="M0 270C324 308 337 415 751 413S1221 290 1440 305V550H0Z" fill="currentColor"/>
+        </svg>
+        <svg class="gleam" viewBox="0 0 100 100" aria-hidden="true"><path d="M50 0C54 40 60 46 100 50C60 54 54 60 50 100C46 60 40 54 0 50C40 46 46 40 50 0Z"/></svg>
+        <h1 id="hero-title" class="wordmark">
+          <span class="sr">Zan, an open-source browser</span>
+          <svg viewBox="0 0 900 590" aria-hidden="true" focusable="false">
+            <defs>
+              <linearGradient id="face" x1="0" x2="0" y1="0" y2="1">
+                <stop class="cap" offset="0"/>
+                <stop class="base" offset="1"/>
+              </linearGradient>
+            </defs>
+            <!-- Each silhouette projects to (450,394). The curved flanks end at
+                 the tangent to that point, including the last R's shoulder. -->
+            <g class="depth">
+              <path d="M450 394 75 371 185 250 30 166 135 120 39 75 307 17Z"/>
+              <path d="M450 394 310 285 352 12 548 12 589 285Z"/>
+              <path d="M450 394 593 17 658 47 713 147 770 40 861 92 825 371Z"/>
+              <path d="M450 394 189.273 577.848 146 572 131 524 113 430Z"/>
+              <path d="M450 394 294 585 268 527 243 585 210 556 208 439Z"/>
+              <path d="M450 394 385.36 562.724 343 581 315 552 313 449Z"/>
+              <path d="M450 394 531 430 514 585 470 585 460 515 450 585 406 585 389 430Z"/>
+              <path d="M450 394 601 439 603 542 577 582 533.516 567.139Z"/>
+              <path d="M450 394 696 430 653 451 653 552 696 585 620 585Z"/>
+              <path d="M450 394 752.181 430.523 766 459 752 505 777 551 749 585 709 554 698 585Z"/>
+            </g>
+            <g class="zan">
+              <path d="M8 68Q146 31 307 17L317 105 205 249 329 232 337 322Q209 335 75 371L55 281 168 136 30 166Z"/>
+              <path fill-rule="evenodd" d="M318 324 352 12Q450 4 548 12L582 324 478 318 475 269H425L422 318ZM433 192H467L454 88H446Z"/>
+              <path d="M565 322 593 17Q643 21 690 29L743 193 770 40 892 68 825 371 741 351 679 198 660 334Z"/>
+            </g>
+            <g class="browser" fill-rule="evenodd" transform="translate(113 430)">
+              <path d="M0 0H46Q88 0 88 39Q88 67 68 72Q91 76 91 112Q91 155 49 155H0ZM36 30V60H41Q51 60 51 45T41 30ZM36 90V125H42Q53 125 53 107T42 90Z"/>
+              <path id="r" transform="translate(92)" d="M0 0H45Q90 0 90 45Q90 76 70 80Q89 84 89 108V155H51V111Q51 97 38 97V155H0ZM38 31V67H41Q52 67 52 49T41 31Z"/>
+              <path transform="translate(184)" d="M0 45Q0 -2 46 -2T92 45V110Q92 157 46 157T0 110ZM38 41V114Q38 126 46 126T54 114V41Q54 29 46 29T38 41Z"/>
+              <path transform="translate(276)" d="M0 0H38L43 91 56 0H86L99 91 104 0H142L125 155H81L71 85 61 155H17Z"/>
+              <path transform="translate(416)" d="M88 49H52V40Q52 28 44 28T36 41C36 60 89 69 89 106Q89 157 44 157Q0 157 0 114V101H36V114Q36 127 44 127T52 114C52 94 0 89 0 45Q0 -2 44 -2T88 39Z"/>
+              <path transform="translate(507)" d="M0 0H76V33H38V60H72V92H38V122H76V155H0Z"/>
+              <use href="#r" x="493"/>
+            </g>
+          </svg>
+          <span class="strap" aria-hidden="true">Open source</span>
+        </h1>
+      </div>
+      <div class="get" id="download">
+        <a class="promise" href="#vows">No account <span>✦</span> No built-in AI</a>
     <!-- downloads: made from downloads.json by scripts/site/render-downloads.mjs, not edited by hand -->
     <div class="downloads" role="group" aria-label="Download Zan">
       <a class="dl" data-platform="macos" href="/r/releases/0.5.2/Zan-0.5.2-darwin-arm64.dmg">
@@ -53,49 +128,7 @@
       <a data-checksums href="/r/releases/0.5.2/SHA256SUMS.txt">SHA-256 checksums</a>
     </p>
     <!-- /downloads -->
-          <p class="dl-other" hidden>Zan runs on macOS with Apple Silicon and on Windows x64.</p>
-          <p class="vows-line"><a href="#vows"><span>No account to make.</span> <span>No AI built in.</span></a></p>
-        </div>
-      </div>
-      <figure class="hero-art" role="img" aria-label="Zan’s black cat peeks over the horizon at a golden star.">
-        <div class="cat">
-          <img src="/assets/zan-cat.webp" width="1280" height="1120" alt="" fetchpriority="high">
-          <canvas width="640" height="560" aria-hidden="true"></canvas>
-        </div>
-        <svg class="cat-star" viewBox="0 0 160 160" aria-hidden="true" focusable="false">
-          <defs>
-            <radialGradient id="starlight" cx=".46" cy=".36" r=".6">
-              <stop stop-color="#fffef4"/>
-              <stop offset=".48" stop-color="#fff3ad"/>
-              <stop offset="1" stop-color="#ffb02c"/>
-            </radialGradient>
-          </defs>
-          <path id="cat-spark" d="M80 0 Q85 73 158 80 Q85 87 80 160 Q75 87 2 80 Q75 73 80 0Z" fill="url(#starlight)"/>
-        </svg>
-      </figure>
-      <svg class="horizon" viewBox="0 0 1440 220" preserveAspectRatio="none" aria-hidden="true" focusable="false">
-        <defs>
-          <linearGradient id="horizon-rim" x1="0" x2="1" y1="0" y2="0">
-            <stop offset="0" stop-color="#f9644a" stop-opacity="0"/>
-            <stop offset="0.35" stop-color="#fb7c4f"/>
-            <stop offset="0.72" stop-color="#fb9719"/>
-            <stop offset="1" stop-color="#dc2d01" stop-opacity="0.2"/>
-          </linearGradient>
-        </defs>
-        <path class="horizon-ground" d="M0 200 C 360 120 820 52 1440 66 L 1440 224 L 0 224 Z"/>
-        <path class="horizon-rim" d="M0 200 C 360 120 820 52 1440 66" stroke="url(#horizon-rim)"/>
-      </svg>
-    </section>
-
-    <section class="vows" id="vows" aria-labelledby="vows-title">
-      <p class="vows-lead" id="vows-title">Two things Zan leaves out.</p>
-      <div class="vow">
-        <h2 class="vow-word">No account.</h2>
-        <p>Zan has no account of its own. You download it and use it without signing up or logging in to anything.</p>
-      </div>
-      <div class="vow">
-        <h2 class="vow-word">No AI.</h2>
-        <p>Zan has no AI assistant built in and adds no AI features to your browsing. The Google-only items Chromium puts in a page’s right-click menu, such as Gemini, Lens and Ask Google, are hidden.</p>
+        <p class="dl-other" hidden>Zan runs on macOS with Apple Silicon and on Windows x64.</p>
       </div>
     </section>
 
@@ -239,6 +272,80 @@
       </div>
     </section>
 
+    <section class="vows" id="vows" aria-labelledby="vow-title">
+      <div class="hero-sky" aria-hidden="true"></div>
+      <h2 id="vow-title">
+        <span class="sr">No account. No built-in AI.</span>
+        <svg viewBox="-10 -10 920 239" aria-hidden="true" class="promise-type" fill-rule="evenodd">
+          <defs>
+            <path id="type-N" d="M0 100V0H34L61 49 58 0H91V100H58L30 51 33 100Z"/>
+            <path id="type-O" d="M48-2C79-2 96 15 96 50S79 102 48 102 0 85 0 50 17-2 48-2ZM48 25Q36 25 36 50T48 75 60 50 48 25Z"/>
+            <path id="type-A" d="M0 100L24 0H76L100 100H63L61 84H39L37 100ZM43 60H57L51 25H49Z"/>
+            <path id="type-C" d="M92 42L58 45Q57 25 47 25Q36 25 36 50T47 75Q58 75 58 54L92 58Q90 102 46 102Q0 102 0 50T46-2Q90-2 92 42Z"/>
+            <path id="type-U" d="M0 0H35V63Q35 75 45 75T55 63V0H90V61Q90 102 45 102T0 61Z"/>
+            <path id="type-T" d="M0 0H82V31H58V100H24V31H0Z"/>
+            <path id="type-B" d="M0 0H50Q84 0 84 26Q84 43 68 48Q88 52 88 72Q88 100 52 100H0ZM34 23V39H41Q50 39 50 31T41 23ZM34 60V77H43Q52 77 52 68T43 60Z"/>
+            <path id="type-I" d="M0 0H35V100H0Z"/>
+            <path id="type-L" d="M0 0H35V69H70V100H0Z"/>
+            <path id="type--" d="M0 39H45V65H0Z"/>
+          </defs>
+          <g transform="translate(0 0) scale(1.0033 1)">
+            <use href="#type-N" x="0"/>
+            <use href="#type-O" x="96"/>
+            <use href="#type-A" x="224"/>
+            <use href="#type-C" x="329"/>
+            <use href="#type-C" x="426"/>
+            <use href="#type-O" x="523"/>
+            <use href="#type-U" x="624"/>
+            <use href="#type-N" x="719"/>
+            <use href="#type-T" x="815"/>
+          </g>
+          <g transform="translate(0 119) scale(0.9307 1)">
+            <use href="#type-N" x="0"/>
+            <use href="#type-O" x="96"/>
+            <use href="#type-B" x="224"/>
+            <use href="#type-U" x="317"/>
+            <use href="#type-I" x="412"/>
+            <use href="#type-L" x="452"/>
+            <use href="#type-T" x="527"/>
+            <use href="#type--" x="614"/>
+            <use href="#type-I" x="664"/>
+            <use href="#type-N" x="704"/>
+            <use href="#type-A" x="827"/>
+            <use href="#type-I" x="932"/>
+          </g>
+        </svg>
+      </h2>
+      <figure class="hero-art" role="img" aria-label="Zan’s black cat peeks over the horizon at a golden star.">
+        <div class="cat">
+          <img src="/assets/zan-cat.webp" width="1280" height="1120" fetchpriority="low" decoding="async" alt="">
+          <canvas width="640" height="560" aria-hidden="true"></canvas>
+        </div>
+        <svg class="cat-star" viewBox="0 0 160 160" aria-hidden="true" focusable="false">
+          <defs>
+            <radialGradient id="starlight" cx=".46" cy=".36" r=".6">
+              <stop stop-color="#fffef4"/>
+              <stop offset=".48" stop-color="#fff3ad"/>
+              <stop offset="1" stop-color="#ffb02c"/>
+            </radialGradient>
+          </defs>
+          <path id="cat-spark" d="M80 0 Q85 73 158 80 Q85 87 80 160 Q75 87 2 80 Q75 73 80 0Z" fill="url(#starlight)"/>
+        </svg>
+      </figure>
+      <svg class="horizon" viewBox="0 0 1440 220" preserveAspectRatio="none" aria-hidden="true" focusable="false">
+        <defs>
+          <linearGradient id="horizon-rim" x1="0" x2="1" y1="0" y2="0">
+            <stop offset="0" stop-color="#f9644a" stop-opacity="0"/>
+            <stop offset="0.35" stop-color="#fb7c4f"/>
+            <stop offset="0.72" stop-color="#fb9719"/>
+            <stop offset="1" stop-color="#dc2d01" stop-opacity="0.2"/>
+          </linearGradient>
+        </defs>
+        <path class="horizon-ground" d="M0 200 C 360 120 820 52 1440 66 L 1440 224 L 0 224 Z"/>
+        <path class="horizon-rim" d="M0 200 C 360 120 820 52 1440 66" stroke="url(#horizon-rim)"/>
+      </svg>
+    </section>
+
     <section class="facts" aria-label="What is inside">
       <div class="facts-col">
         <h2 class="display display-s">All of Chromium.</h2>
@@ -258,15 +365,21 @@
       </div>
     </section>
   </main>
-  <footer class="night" aria-labelledby="night-title">
+
+  <footer class="night" aria-label="Get Zan">
+    <svg class="rays" viewBox="-500 -500 1000 1000" aria-hidden="true"><use href="#spokes"/><use href="#spokes" transform="rotate(30)"/><use href="#spokes" transform="rotate(60)"/></svg>
     <span class="night-stars" aria-hidden="true"><i></i><i></i><i></i><i></i><i></i><i></i></span>
     <div class="night-copy">
-      <h2 id="night-title" class="display night-title">Look up.</h2>
-      <p class="night-lede">Zan is free and open source.</p>
-      <p class="night-cta">
-        <a class="btn btn-cream" href="#download">Download Zan</a>
-        <a class="btn btn-ghost" href="https://github.com/AFK-surf/zan">View the source</a>
-      </p>
+      <a href="#download">
+        <svg viewBox="0 0 960 310" aria-hidden="true" class="bill">
+          <defs>
+            <path id="final-line" d="M30 271Q480 172 930 271"/>
+          </defs>
+          <text><textPath href="#final-line" textLength="914" lengthAdjust="spacingAndGlyphs">GET ZAN</textPath></text>
+        </svg>
+        <span>Download Zan ↑</span>
+      </a>
+      <p>Free and open source for Apple Silicon Macs and Windows x64.</p>
     </div>
     <div class="night-peek" aria-hidden="true">
       <div class="cat">

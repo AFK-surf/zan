@@ -58,10 +58,29 @@
     }).catch(function () {});
   }
 
+  var reduced = window.matchMedia("(prefers-reduced-motion: reduce)");
+  var hero = document.querySelector(".hero");
+  if (hero) {
+    var invert = hero.querySelector(".invert");
+    var freeze = hero.querySelector(".freeze");
+    invert.hidden = false;
+    invert.onclick = function () {
+      invert.setAttribute("aria-pressed", hero.classList.toggle("inverted"));
+    };
+    if ("IntersectionObserver" in window) {
+      hero.classList.add("running");
+      new IntersectionObserver(function (entries) {
+        hero.classList.toggle("visible", entries[0].isIntersecting);
+      }).observe(hero);
+      freeze.onclick = function () { freeze.setAttribute("aria-pressed", hero.classList.toggle("paused")); };
+      freeze.hidden = reduced.matches;
+      reduced.addEventListener("change", function () { freeze.hidden = reduced.matches; });
+    }
+  }
+
   // ── 2. The tour ─────────────────────────────────────────────────────
   var zw = document.querySelector("[data-zw]");
   var steps = Array.prototype.slice.call(document.querySelectorAll(".step[data-step]"));
-  var reduced = window.matchMedia("(prefers-reduced-motion: reduce)");
   var onStep = null; // set by the motion layer: told each step change
 
   function setStep(name) {
