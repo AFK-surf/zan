@@ -14,6 +14,7 @@
 import pathlib
 import tempfile
 
+import chromium_test_stubs as stubs
 from cpp_host_harness import REPO_ROOT as ROOT, compile_and_run
 from patch_sources import patch_source
 
@@ -592,13 +593,7 @@ def run_flyout_region_probe(td: pathlib.Path) -> None:
 #include <vector>
 
 namespace base {
-template <typename T>
-class NoDestructor {
- public:
-  T& operator*() { return val_; }
- private:
-  T val_;
-};
+''' + stubs.BASE_NO_DESTRUCTOR + r'''
 }  // namespace base
 
 using HWND = void*;
@@ -1322,70 +1317,10 @@ int main() {
     compile_and_run(probe, "post_layout_radii_probe", tmp_dir=td)
 
 
-WIN_FLYOUT_PROPERTIES = r'''
-constexpr int kZanEmptyNtpHostViewId = 701;
-std::map<std::pair<HWND, std::wstring>, HWND> props;
-void SetPropW(HWND h, const wchar_t* name, HWND value) {
-  props[{h, name}] = value;
-}
-HWND GetPropW(HWND h, const wchar_t* name) {
-  assert(h);  // Never query a null parent.
-  auto it = props.find({h, name});
-  return it == props.end() ? nullptr : it->second;
-}
-void RemovePropW(HWND h, const wchar_t* name) { props.erase({h, name}); }
-'''
-
-
-def run_child_hwnd_serializer_probe(td: pathlib.Path) -> None:
-    """Compile and execute production `SyncChildFlyoutRegion`, `PositionChildHwnd`,
-    `NotifyMemberWindowRaisedPlatform`, and `DetachInvarNativeViewPlatform` from
-    `zan_invar_view_win.cc` against a Win32 Mock host verifying all 7 re-entrancy cases:
-      1) Re-expand during ShowWindow(SW_HIDE) -> native visible=1, cache visible=1;
-      2) Nested resize 240 -> 320 during SetWindowPos -> native w=320, cache w=320;
-      3) Cross-HWND independence: A in-flight while B hides & re-expands -> A=1/1, B=1/1;
-      4) 5 consecutive resizes converge in one call (325/325); >16 cap invalidates cache
-         so subsequent sync applies latest width cleanly;
-      5) Docking unclip (SetWindowRgn(nullptr)) re-entrantly re-expands rounded flyout ->
-         native rounded=1, cache rounded=1;
-      6) Re-entrant Detach during SetWindowRgn and SetWindowPos -> 0 dangling iterators
-         and 0 leaked ChildFlyoutRegions / ChildHwndStates entries;
-      7) NotifyMemberWindowRaisedPlatform while flyout is in-flight queues force_raise."""
-    win_src = (ROOT / "engine/overlay/chrome/browser/ui/zan/zan_invar_view_win.cc").read_text(encoding="utf-8")
-    rgn_part = (ROOT / "engine/overlay/chrome/browser/ui/zan/zan_win_flyout_region.h").read_text(encoding="utf-8")
-    rgn_part += win_src[win_src.index("struct FlyoutRgnState"):win_src.index("std::map<uintptr_t, ForwardedChildKeyTracker>")]
-    pos_part = win_src[win_src.rindex("void PositionChildHwnd(views::NativeViewHost* host,"):win_src.index("void SyncInvarNativeViewBoundsPlatform")]
-    legacy = patch_source("content/browser/renderer_host/legacy_render_widget_host_win.cc")
-    renderer_move = upto(legacy, "  HWND parent = GetParent();", "  if (!ref)")
-    detach_part = win_src[win_src.index("void DetachInvarNativeViewPlatform("):win_src.index("void FocusInvarNativeViewPlatform(")]
-    probe = r'''
-#include <algorithm>
-#include <cassert>
-#include <cmath>
-#include <cstdint>
-#include <cstdio>
-#include <functional>
-#include <map>
-#include <optional>
-#include <string>
-#include <utility>
-#include <vector>
-
-#include "chrome/browser/ui/zan/zan_invar_abi.h"
-#include "chrome/browser/ui/zan/zan_popup.h"
-using UINT32 = uint32_t;
-#include "chrome/browser/ui/zan/zan_compact_header_policy.h"
-#include "chrome/browser/ui/zan/zan_win_layout_policy.h"
-
+WIN_FLYOUT_TYPES = r'''
 namespace base {
 using RepeatingClosure = std::function<void()>;
-template <typename T>
-class NoDestructor {
- public:
-  T& operator*() { return val_; }
- private:
-  T val_;
-};
+''' + stubs.BASE_NO_DESTRUCTOR + r'''
 namespace i18n {
 static bool g_is_rtl = false;
 bool IsRTL() { return g_is_rtl; }
@@ -1430,7 +1365,6 @@ constexpr UINT SWP_NOACTIVATE = 0x0010;
 constexpr UINT SWP_SHOWWINDOW = 0x0040;
 constexpr UINT GW_HWNDPREV = 3;
 constexpr DWORD EVENT_OBJECT_SHOW = 0x8002;
-constexpr DWORD EVENT_OBJECT_HIDE = 0x8003;
 constexpr DWORD EVENT_OBJECT_REORDER = 0x8004;
 constexpr DWORD WINEVENT_OUTOFCONTEXT = 0x0000;
 constexpr LONG OBJID_WINDOW = 0;
@@ -1438,45 +1372,37 @@ constexpr LONG OBJID_CLIENT = -4;
 constexpr LONG CHILDID_SELF = 0;
 static HWND const HWND_TOP = reinterpret_cast<HWND>(0);
 static HWND const HWND_MESSAGE = reinterpret_cast<HWND>(0xDEAD);
+'''
 
-struct MockRgn { bool deleted = false; bool owned = false; };
-using HRGN = MockRgn*;
 
-struct MockWin {
-  bool valid = true;
-  HWND parent = nullptr;
-  bool visible = false;
-  int x = 0, y = 0, w = 0, h = 0;
-  bool has_rgn = false;
-  int raise_count = 0;
-};
-
-static std::map<HWND, MockWin> g_wins;
-''' + WIN_FLYOUT_PROPERTIES + r'''
-static std::map<HWND, std::vector<HWND>> g_zorder;
-using WINEVENTPROC = void (*)(HWINEVENTHOOK, DWORD, HWND, LONG, LONG, DWORD, DWORD);
-static WINEVENTPROC g_hook_proc = nullptr;
-static int g_hook_installs = 0;
-static int g_hook_uninstalls = 0;
-static bool g_dispatch_reorder_on_raise = false;
-static std::function<void(HWND)> g_on_show_hide;
-static std::function<void(HWND, int)> g_on_set_window_pos;
-static std::function<void(HWND, HRGN)> g_on_set_window_rgn;
-static bool g_fail_next_unclip = false;
-static int g_unclip_attempts = 0;
+WIN_FLYOUT_HOST = r'''
+constexpr int kZanEmptyNtpHostViewId = 701;
+std::map<std::pair<HWND, std::wstring>, HWND> props;
+void SetPropW(HWND h, const wchar_t* name, HWND value) {
+  props[{h, name}] = value;
+}
+HWND GetPropW(HWND h, const wchar_t* name) {
+  assert(h);  // Never query a null parent.
+  auto it = props.find({h, name});
+  return it == props.end() ? nullptr : it->second;
+}
+void RemovePropW(HWND h, const wchar_t* name) { props.erase({h, name}); }
 
 struct MockRoot {
-  gfx::Rect bounds{0,0,1000,800};
+  gfx::Rect bounds{0, 0, 1000, 800};
   gfx::Rect GetLocalBounds() const { return bounds; }
 };
 struct views_Widget {
   HWND hwnd = nullptr;
   MockRoot root{};
+  bool active = true;
+  bool IsActive() const { return active; }
   MockRoot* GetRootView() { return &root; }
 };
 struct RECT { int left, top, right, bottom; };
-static RECT native_client{0,0,1000,800};
+static RECT native_client{0, 0, 1000, 800};
 BOOL GetClientRect(HWND, RECT* r) { *r = native_client; return TRUE; }
+
 namespace views {
 using Widget = views_Widget;
 class NativeViewHost {
@@ -1486,6 +1412,7 @@ class NativeViewHost {
   gfx::Rect bounds;
   int id = 0;
   int GetID() const { return id; }
+  bool GetVisible() const { return drawn; }
   Widget* GetWidget() const { return widget; }
   bool IsDrawn() const { return drawn; }
   gfx::Rect GetLocalBounds() const { return bounds; }
@@ -1501,6 +1428,78 @@ BOOL DeleteObject(HRGN r) { delete r; return TRUE; }
 BOOL IsWindow(HWND h) { auto it = g_wins.find(h); return it != g_wins.end() && it->second.valid ? TRUE : FALSE; }
 BOOL IsWindowVisible(HWND h) { auto it = g_wins.find(h); return it != g_wins.end() && it->second.valid && it->second.visible ? TRUE : FALSE; }
 HWND GetParent(HWND h) { auto it = g_wins.find(h); return it != g_wins.end() ? it->second.parent : nullptr; }
+'''
+
+
+def run_child_hwnd_serializer_probe(td: pathlib.Path) -> None:
+    """Compile and execute production `SyncChildFlyoutRegion`, `PositionChildHwnd`,
+    `NotifyMemberWindowRaisedPlatform`, and `DetachInvarNativeViewPlatform` from
+    `zan_invar_view_win.cc` against a Win32 Mock host verifying all 7 re-entrancy cases:
+      1) Re-expand during ShowWindow(SW_HIDE) -> native visible=1, cache visible=1;
+      2) Nested resize 240 -> 320 during SetWindowPos -> native w=320, cache w=320;
+      3) Cross-HWND independence: A in-flight while B hides & re-expands -> A=1/1, B=1/1;
+      4) 5 consecutive resizes converge in one call (325/325); >16 cap invalidates cache
+         so subsequent sync applies latest width cleanly;
+      5) Docking unclip (SetWindowRgn(nullptr)) re-entrantly re-expands rounded flyout ->
+         native rounded=1, cache rounded=1;
+      6) Re-entrant Detach during SetWindowRgn and SetWindowPos -> 0 dangling iterators
+         and 0 leaked ChildFlyoutRegions / ChildHwndStates entries;
+      7) NotifyMemberWindowRaisedPlatform while flyout is in-flight queues force_raise."""
+    win_src = (ROOT / "engine/overlay/chrome/browser/ui/zan/zan_invar_view_win.cc").read_text(encoding="utf-8")
+    rgn_part = (ROOT / "engine/overlay/chrome/browser/ui/zan/zan_win_flyout_region.h").read_text(encoding="utf-8")
+    rgn_part += win_src[win_src.index("struct FlyoutRgnState"):win_src.index("std::map<uintptr_t, ForwardedChildKeyTracker>")]
+    pos_part = win_src[win_src.rindex("void PositionChildHwnd(views::NativeViewHost* host,"):win_src.index("void SyncInvarNativeViewBoundsPlatform")]
+    legacy = patch_source("content/browser/renderer_host/legacy_render_widget_host_win.cc")
+    renderer_move = upto(legacy, "  HWND parent = GetParent();", "  if (!ref)")
+    detach_part = win_src[win_src.index("void DetachInvarNativeViewPlatform("):win_src.index("void FocusInvarNativeViewPlatform(")]
+    probe = r'''
+#include <algorithm>
+#include <cassert>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <functional>
+#include <map>
+#include <optional>
+#include <string>
+#include <utility>
+#include <vector>
+
+#include "chrome/browser/ui/zan/zan_invar_abi.h"
+#include "chrome/browser/ui/zan/zan_popup.h"
+using UINT32 = uint32_t;
+#include "chrome/browser/ui/zan/zan_compact_header_policy.h"
+#include "chrome/browser/ui/zan/zan_win_layout_policy.h"
+
+''' + WIN_FLYOUT_TYPES + r'''
+constexpr DWORD EVENT_OBJECT_HIDE = 0x8003;
+
+struct MockRgn { bool deleted = false; bool owned = false; };
+using HRGN = MockRgn*;
+
+struct MockWin {
+  bool valid = true;
+  HWND parent = nullptr;
+  bool visible = false;
+  int x = 0, y = 0, w = 0, h = 0;
+  bool has_rgn = false;
+  int raise_count = 0;
+};
+
+static std::map<HWND, MockWin> g_wins;
+''' + WIN_FLYOUT_HOST + r'''
+static std::map<HWND, std::vector<HWND>> g_zorder;
+using WINEVENTPROC = void (*)(HWINEVENTHOOK, DWORD, HWND, LONG, LONG, DWORD, DWORD);
+static WINEVENTPROC g_hook_proc = nullptr;
+static int g_hook_installs = 0;
+static int g_hook_uninstalls = 0;
+static bool g_dispatch_reorder_on_raise = false;
+static std::function<void(HWND)> g_on_show_hide;
+static std::function<void(HWND, int)> g_on_set_window_pos;
+static std::function<void(HWND, HRGN)> g_on_set_window_rgn;
+static bool g_fail_next_unclip = false;
+static int g_unclip_attempts = 0;
+
 void ZOrderRemove(HWND parent, HWND child) {
   auto it = g_zorder.find(parent);
   if (it == g_zorder.end()) return;
@@ -2054,13 +2053,7 @@ struct RepeatingClosure {
   explicit operator bool() const { return static_cast<bool>(fn); }
   void Run() const { fn(); }
 };
-template <typename T>
-class NoDestructor {
- public:
-  T& operator*() { return val_; }
- private:
-  T val_;
-};
+''' + stubs.BASE_NO_DESTRUCTOR + r'''
 struct TimeDelta {
   int64_t ms = 0;
   int64_t InMilliseconds() const { return ms; }
@@ -3341,93 +3334,15 @@ using UINT32 = uint32_t;
 #include "chrome/browser/ui/zan/zan_little_zan_policy.h"
 #include "chrome/browser/ui/zan/zan_texture_embed_policy.h"
 
+''' + WIN_FLYOUT_TYPES + r'''
 namespace base {
-using RepeatingClosure = std::function<void()>;
 struct DictValue {
   DictValue Clone() const { return {}; }
   void Set(const char*, int) {}
 };
 std::optional<std::string> WriteJson(const DictValue&) { return "{}"; }
-template <typename T>
-class NoDestructor {
- public:
-  T& operator*() { return val_; }
- private:
-  T val_;
-};
-namespace i18n {
-static bool g_is_rtl = false;
-bool IsRTL() { return g_is_rtl; }
-}  // namespace i18n
-template <typename T>
-class WeakPtr {
- public:
-  WeakPtr() = default;
-  WeakPtr(std::shared_ptr<bool> alive, T* ptr) : alive_(std::move(alive)), ptr_(ptr) {}
-  explicit operator bool() const { return alive_ && *alive_ && ptr_ != nullptr; }
-  T* operator->() const { return ptr_; }
- private:
-  std::shared_ptr<bool> alive_;
-  T* ptr_ = nullptr;
-};
-template <typename T>
-class WeakPtrFactory {
- public:
-  explicit WeakPtrFactory(T* ptr) : alive_(std::make_shared<bool>(true)), ptr_(ptr) {}
-  ~WeakPtrFactory() { *alive_ = false; }
-  void InvalidateWeakPtrs() { *alive_ = false; alive_ = std::make_shared<bool>(true); }
-  WeakPtr<T> GetWeakPtr() { return WeakPtr<T>(alive_, ptr_); }
- private:
-  std::shared_ptr<bool> alive_;
-  T* ptr_ = nullptr;
-};
+''' + stubs.BASE_WEAK_PTR + r'''
 }  // namespace base
-
-namespace gfx {
-class Rect {
- public:
-  Rect() = default;
-  Rect(int x, int y, int w, int h) : x_(x), y_(y), w_(w), h_(h) {}
-  int x() const { return x_; }
-  int y() const { return y_; }
-  int width() const { return w_; }
-  int height() const { return h_; }
-  bool IsEmpty() const { return w_ <= 0 || h_ <= 0; }
- private:
-  int x_ = 0, y_ = 0, w_ = 0, h_ = 0;
-};
-}  // namespace gfx
-
-using HWND = void*;
-using HWINEVENTHOOK = void*;
-using HMODULE = void*;
-using BOOL = int;
-using UINT = unsigned int;
-using DWORD = unsigned long;
-using LONG = long;
-using UINT_PTR = uintptr_t;
-#define CALLBACK
-constexpr BOOL TRUE = 1;
-constexpr BOOL FALSE = 0;
-constexpr int RGN_AND = 1;
-constexpr int RGN_OR = 2;
-constexpr int RGN_DIFF = 4;
-constexpr int ERROR = 0;
-constexpr int SW_HIDE = 0;
-constexpr UINT SWP_NOSIZE = 0x0001;
-constexpr UINT SWP_NOMOVE = 0x0002;
-constexpr UINT SWP_NOZORDER = 0x0004;
-constexpr UINT SWP_NOACTIVATE = 0x0010;
-constexpr UINT SWP_SHOWWINDOW = 0x0040;
-constexpr UINT GW_HWNDPREV = 3;
-constexpr DWORD EVENT_OBJECT_SHOW = 0x8002;
-constexpr DWORD EVENT_OBJECT_REORDER = 0x8004;
-constexpr DWORD WINEVENT_OUTOFCONTEXT = 0x0000;
-constexpr LONG OBJID_WINDOW = 0;
-constexpr LONG OBJID_CLIENT = -4;
-constexpr LONG CHILDID_SELF = 0;
-static HWND const HWND_TOP = reinterpret_cast<HWND>(0);
-static HWND const HWND_MESSAGE = reinterpret_cast<HWND>(0xDEAD);
 
 struct MockRgn { bool coverage = false; };
 using HRGN = MockRgn*;
@@ -3443,53 +3358,13 @@ struct MockWin {
 };
 
 static std::map<HWND, MockWin> g_wins;
-''' + WIN_FLYOUT_PROPERTIES + r'''
+''' + WIN_FLYOUT_HOST + r'''
 static std::vector<std::string> g_events;
 static int g_set_window_pos_calls = 0;
 static std::function<void(HWND)> g_on_show_hide;
 static std::function<void(HWND, UINT)> g_on_set_window_pos;
 
-struct MockRoot {
-  gfx::Rect bounds{0, 0, 1000, 800};
-  gfx::Rect GetLocalBounds() const { return bounds; }
-};
-struct views_Widget {
-  HWND hwnd = nullptr;
-  MockRoot root{};
-  bool active = true;
-  bool IsActive() const { return active; }
-  MockRoot* GetRootView() { return &root; }
-};
-struct RECT { int left, top, right, bottom; };
-static RECT native_client{0, 0, 1000, 800};
-BOOL GetClientRect(HWND, RECT* r) { *r = native_client; return TRUE; }
-
-namespace views {
-using Widget = views_Widget;
-class NativeViewHost {
- public:
-  Widget* widget = nullptr;
-  bool drawn = true;
-  gfx::Rect bounds;
-  int id = 0;
-  int GetID() const { return id; }
-  bool GetVisible() const { return drawn; }
-  Widget* GetWidget() const { return widget; }
-  bool IsDrawn() const { return drawn; }
-  gfx::Rect GetLocalBounds() const { return bounds; }
-  gfx::Rect ConvertRectToWidget(const gfx::Rect& r) const { return r; }
-};
-HWND HWNDForWidget(Widget* w) { return w ? w->hwnd : nullptr; }
-}  // namespace views
-
-HRGN CreateRectRgn(int, int, int, int) { return new MockRgn(); }
-HRGN CreateRoundRectRgn(int, int, int, int, int, int) { return new MockRgn(); }
-int CombineRgn(HRGN, HRGN, HRGN, int) { return 1; }
-BOOL DeleteObject(HRGN r) { delete r; return TRUE; }
-BOOL IsWindow(HWND h) { auto it = g_wins.find(h); return it != g_wins.end() && it->second.valid ? TRUE : FALSE; }
-BOOL IsWindowVisible(HWND h) { auto it = g_wins.find(h); return it != g_wins.end() && it->second.valid && it->second.visible ? TRUE : FALSE; }
 BOOL IsIconic(HWND h) { auto it = g_wins.find(h); return it != g_wins.end() && it->second.valid && it->second.iconic ? TRUE : FALSE; }
-HWND GetParent(HWND h) { auto it = g_wins.find(h); return it != g_wins.end() ? it->second.parent : nullptr; }
 HWND GetWindow(HWND, UINT) { return nullptr; }
 HWND SetParent(HWND h, HWND p) { auto prev = g_wins[h].parent; g_wins[h].parent = p; return prev; }
 DWORD GetCurrentProcessId() { return 4242; }

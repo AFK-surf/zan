@@ -43,6 +43,7 @@ from tempfile import TemporaryDirectory
 import argparse
 import sys
 
+import chromium_test_stubs as stubs
 from cpp_host_harness import ZAN_DIR, compile_and_run, extract_slice as take
 
 SIDEBAR_CC = (ZAN_DIR / "zan_invar_sidebar.cc").read_text(encoding="utf-8")
@@ -79,50 +80,7 @@ struct NullLog {
 #define VLOG(n) NullLog()
 
 namespace base {
-struct Value;
-using ListValue = std::vector<Value>;
-struct DictValue {
-  std::map<std::string, std::shared_ptr<Value>> m;
-  const std::string* FindString(const std::string& k) const;
-  const ListValue* FindList(const std::string& k) const;
-  std::optional<bool> FindBool(const std::string& k) const;
-  std::optional<int> FindInt(const std::string& k) const;
-  void Set(const std::string& k, Value v);
-};
-struct Value {
-  std::variant<std::monostate, int, bool, std::string, DictValue, ListValue> v;
-  Value() = default;
-  Value(int i) : v(i) {}
-  Value(bool b) : v(b) {}
-  Value(std::string s) : v(std::move(s)) {}
-  Value(const char* s) : v(std::string(s)) {}
-  Value(DictValue d) : v(std::move(d)) {}
-  Value(ListValue l) : v(std::move(l)) {}
-  bool is_int() const { return std::holds_alternative<int>(v); }
-  int GetInt() const { return std::get<int>(v); }
-  const DictValue* GetIfDict() const { return std::get_if<DictValue>(&v); }
-};
-const std::string* DictValue::FindString(const std::string& k) const {
-  auto it = m.find(k);
-  return it == m.end() ? nullptr : std::get_if<std::string>(&it->second->v);
-}
-const ListValue* DictValue::FindList(const std::string& k) const {
-  auto it = m.find(k);
-  return it == m.end() ? nullptr : std::get_if<ListValue>(&it->second->v);
-}
-std::optional<bool> DictValue::FindBool(const std::string& k) const {
-  auto it = m.find(k);
-  if (it == m.end()) return std::nullopt;
-  if (auto* b = std::get_if<bool>(&it->second->v)) return *b;
-  return std::nullopt;
-}
-std::optional<int> DictValue::FindInt(const std::string& k) const {
-  auto it = m.find(k);
-  if (it == m.end()) return std::nullopt;
-  if (auto* i = std::get_if<int>(&it->second->v)) return *i;
-  return std::nullopt;
-}
-void DictValue::Set(const std::string& k, Value v) { m[k] = std::make_shared<Value>(std::move(v)); }
+""" + stubs.BASE_VALUES + r"""
 std::optional<std::string> WriteJson(const DictValue& d) {
   const std::string* s = d.FindString("_json");
   return s ? std::optional<std::string>(*s) : std::nullopt;

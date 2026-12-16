@@ -16,6 +16,7 @@ the overlay accepts the `spaceTheme` and `spaceThemeDraft` (Create a Space) inte
 Evidence tier: Mock host (production code over a fake store and Profile).
 """
 
+import chromium_test_stubs as stubs
 from cpp_host_harness import ZAN_DIR, compile_and_run, extract_braced
 
 SIDEBAR_CC = (ZAN_DIR / "zan_invar_sidebar.cc").read_text(encoding="utf-8")
@@ -41,63 +42,7 @@ HARNESS = r"""
 #include "chrome/browser/ui/zan/zan_space_theme_policy.h"
 
 namespace base {
-struct Value;
-struct ListValue {
-  std::vector<Value> items;
-  void Append(Value v);
-  size_t size() const;
-  const Value* begin() const;
-  const Value* end() const;
-};
-struct DictValue {
-  std::map<std::string, std::shared_ptr<Value>> m;
-  const Value* Find(const std::string& k) const {
-    auto it = m.find(k);
-    return it == m.end() ? nullptr : it->second.get();
-  }
-  const std::string* FindString(const std::string& k) const;
-  const DictValue* FindDict(const std::string& k) const;
-  const ListValue* FindList(const std::string& k) const;
-  std::optional<double> FindDouble(const std::string& k) const;
-  void Set(const std::string& k, Value v);
-};
-struct Value {
-  std::variant<std::monostate, bool, int, double, std::string, DictValue, ListValue> v;
-  Value() = default;
-  Value(bool b) : v(b) {}
-  Value(int i) : v(i) {}
-  Value(double d) : v(d) {}
-  Value(std::string s) : v(std::move(s)) {}
-  Value(const char* s) : v(std::string(s)) {}
-  Value(DictValue d) : v(std::move(d)) {}
-  Value(ListValue l) : v(std::move(l)) {}
-  const DictValue* GetIfDict() const { return std::get_if<DictValue>(&v); }
-};
-void ListValue::Append(Value v) { items.push_back(std::move(v)); }
-size_t ListValue::size() const { return items.size(); }
-const Value* ListValue::begin() const { return items.data(); }
-const Value* ListValue::end() const { return items.data() + items.size(); }
-const std::string* DictValue::FindString(const std::string& k) const {
-  const Value* x = Find(k);
-  return x ? std::get_if<std::string>(&x->v) : nullptr;
-}
-const DictValue* DictValue::FindDict(const std::string& k) const {
-  const Value* x = Find(k);
-  return x ? std::get_if<DictValue>(&x->v) : nullptr;
-}
-const ListValue* DictValue::FindList(const std::string& k) const {
-  const Value* x = Find(k);
-  return x ? std::get_if<ListValue>(&x->v) : nullptr;
-}
-// As Chromium's: an int is a number too.
-std::optional<double> DictValue::FindDouble(const std::string& k) const {
-  const Value* x = Find(k);
-  if (!x) return std::nullopt;
-  if (auto* d = std::get_if<double>(&x->v)) return *d;
-  if (auto* i = std::get_if<int>(&x->v)) return static_cast<double>(*i);
-  return std::nullopt;
-}
-void DictValue::Set(const std::string& k, Value v) { m[k] = std::make_shared<Value>(std::move(v)); }
+""" + stubs.BASE_VALUES + r"""
 
 template <class T>
 struct WeakPtr {

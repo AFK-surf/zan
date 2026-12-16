@@ -12,6 +12,7 @@ Evidence tier: Mock host (production sidebar methods; no Chromium).
 
 import sys
 
+import chromium_test_stubs as stubs
 from cpp_host_harness import ZAN_DIR, compile_and_run, extract_slice as take
 
 SIDEBAR_CC = (ZAN_DIR / "zan_invar_sidebar.cc").read_text(encoding="utf-8")
@@ -69,85 +70,7 @@ void Check(bool ok, const char* msg) {
 #define FROM_HERE 0
 
 namespace base {
-struct Value;
-
-struct ListValue {
-  std::vector<Value> items;
-  size_t size() const;
-  bool empty() const;
-  void Append(Value v);
-  const Value& operator[](size_t i) const;
-  const std::vector<Value>& vec() const { return items; }
-  std::vector<Value>::iterator begin();
-  std::vector<Value>::iterator end();
-  std::vector<Value>::const_iterator begin() const;
-  std::vector<Value>::const_iterator end() const;
-};
-
-struct DictValue {
-  std::map<std::string, std::shared_ptr<Value>> m;
-  const Value* Find(const std::string& k) const;
-  const std::string* FindString(const std::string& k) const;
-  std::optional<bool> FindBool(const std::string& k) const;
-  std::optional<int> FindInt(const std::string& k) const;
-  void Set(const std::string& k, Value v);
-};
-
-struct Value {
-  std::variant<std::monostate, int, bool, std::string, DictValue, ListValue> v;
-  Value() = default;
-  Value(int i) : v(i) {}
-  Value(bool b) : v(b) {}
-  Value(std::string s) : v(std::move(s)) {}
-  Value(const char* s) : v(std::string(s)) {}
-  Value(DictValue d) : v(std::move(d)) {}
-  Value(ListValue l) : v(std::move(l)) {}
-  bool is_none() const { return std::holds_alternative<std::monostate>(v); }
-  bool is_int() const { return std::holds_alternative<int>(v); }
-  bool is_bool() const { return std::holds_alternative<bool>(v); }
-  bool is_string() const { return std::holds_alternative<std::string>(v); }
-  int GetInt() const { return std::get<int>(v); }
-  bool GetBool() const { return std::get<bool>(v); }
-  const std::string& GetString() const { return std::get<std::string>(v); }
-  const DictValue* GetIfDict() const { return std::get_if<DictValue>(&v); }
-  const ListValue* GetIfList() const { return std::get_if<ListValue>(&v); }
-};
-
-size_t ListValue::size() const { return items.size(); }
-bool ListValue::empty() const { return items.empty(); }
-void ListValue::Append(Value v) { items.push_back(std::move(v)); }
-const Value& ListValue::operator[](size_t i) const { return items[i]; }
-std::vector<Value>::iterator ListValue::begin() { return items.begin(); }
-std::vector<Value>::iterator ListValue::end() { return items.end(); }
-std::vector<Value>::const_iterator ListValue::begin() const {
-  return items.begin();
-}
-std::vector<Value>::const_iterator ListValue::end() const {
-  return items.end();
-}
-const Value* DictValue::Find(const std::string& k) const {
-  auto it = m.find(k);
-  return it == m.end() ? nullptr : it->second.get();
-}
-const std::string* DictValue::FindString(const std::string& k) const {
-  auto it = m.find(k);
-  return it == m.end() ? nullptr : std::get_if<std::string>(&it->second->v);
-}
-std::optional<bool> DictValue::FindBool(const std::string& k) const {
-  auto it = m.find(k);
-  if (it == m.end()) return std::nullopt;
-  if (auto* b = std::get_if<bool>(&it->second->v)) return *b;
-  return std::nullopt;
-}
-std::optional<int> DictValue::FindInt(const std::string& k) const {
-  auto it = m.find(k);
-  if (it == m.end()) return std::nullopt;
-  if (auto* i = std::get_if<int>(&it->second->v)) return *i;
-  return std::nullopt;
-}
-void DictValue::Set(const std::string& k, Value v) {
-  m[k] = std::make_shared<Value>(std::move(v));
-}
+""" + stubs.BASE_VALUES + r"""
 
 std::string UTF16ToUTF8(const std::u16string& s) {
   std::string out;
@@ -156,27 +79,7 @@ std::string UTF16ToUTF8(const std::u16string& s) {
   return out;
 }
 
-struct OneShotTimer {
-  bool running = false;
-  bool IsRunning() const { return running; }
-  void Stop() { running = false; }
-};
-
-template <class T>
-struct WeakPtr {
-  std::shared_ptr<T*> slot;
-  explicit operator bool() const { return slot && *slot != nullptr; }
-  T* get() const { return slot ? *slot : nullptr; }
-  T* operator->() const { return get(); }
-};
-
-template <class T>
-struct WeakPtrFactory {
-  std::shared_ptr<T*> slot;
-  explicit WeakPtrFactory(T* p) : slot(std::make_shared<T*>(p)) {}
-  ~WeakPtrFactory() { *slot = nullptr; }
-  WeakPtr<T> GetWeakPtr() { return WeakPtr<T>{slot}; }
-};
+""" + stubs.BASE_TAB_LIFETIME + r"""
 
 template <class Fn, class Arg>
 auto BindOnce(Fn&& fn, Arg&& arg) {
@@ -222,33 +125,7 @@ struct WebContents {
 };
 }  // namespace content
 
-namespace sessions {
-struct SessionID {
-  int v = -1;
-  int id() const { return v; }
-};
-struct SessionTabHelper {
-  static SessionID IdForTab(content::WebContents* wc) {
-    return SessionID{wc ? wc->id : -1};
-  }
-};
-}  // namespace sessions
-
-namespace split_tabs {
-struct SplitTabId {
-  std::string s;
-  std::string ToString() const { return s; }
-  bool operator==(const SplitTabId& o) const { return s == o.s; }
-};
-}  // namespace split_tabs
-
-class TabStripModel;
-class TabStripModelObserver {
- public:
-  virtual ~TabStripModelObserver();
-  virtual void OnTabStripModelDestroyed(TabStripModel*) {}
-  TabStripModel* watched_ = nullptr;
-};
+""" + stubs.TAB_STRIP_TYPES + r"""
 
 struct Profile {
   std::string id = "Default";
@@ -259,49 +136,9 @@ struct Profile {
 
 class TabStripModel {
  public:
-  struct Entry {
-    std::unique_ptr<content::WebContents> wc;
-    bool pinned = false;
-    std::string split;
-  };
-  std::vector<Entry> tabs;
-  int active = 0;
-  std::vector<TabStripModelObserver*> observers;
-  std::function<void()> on_change;
+""" + stubs.TAB_STRIP_MEMBERS + r"""
   std::function<void(const std::string&)> on_remove_split;
   std::vector<std::string> removed_splits;
-
-  ~TabStripModel() {
-    auto copy = observers;
-    for (auto* o : copy) {
-      o->OnTabStripModelDestroyed(this);
-      o->watched_ = nullptr;
-    }
-  }
-  void AddObserver(TabStripModelObserver* o) {
-    observers.push_back(o);
-    o->watched_ = this;
-  }
-  void RemoveObserver(TabStripModelObserver* o) {
-    observers.erase(std::remove(observers.begin(), observers.end(), o),
-                    observers.end());
-  }
-
-  int count() const { return static_cast<int>(tabs.size()); }
-  bool empty() const { return tabs.empty(); }
-  int active_index() const { return active; }
-  content::WebContents* GetWebContentsAt(int i) const {
-    return tabs[static_cast<size_t>(i)].wc.get();
-  }
-  content::WebContents* GetActiveWebContents() const {
-    return (active >= 0 && active < count()) ? GetWebContentsAt(active) : nullptr;
-  }
-  bool IsTabPinned(int i) const { return tabs[static_cast<size_t>(i)].pinned; }
-  std::optional<split_tabs::SplitTabId> GetSplitForTab(int i) const {
-    const std::string& s = tabs[static_cast<size_t>(i)].split;
-    if (s.empty()) return std::nullopt;
-    return split_tabs::SplitTabId{s};
-  }
   void RemoveSplit(const split_tabs::SplitTabId& sid) {
     removed_splits.push_back(sid.s);
     for (auto& e : tabs) {

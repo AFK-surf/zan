@@ -35,6 +35,7 @@ import pathlib
 import platform
 import tempfile
 
+import chromium_test_stubs as stubs
 from cpp_host_harness import (
     ZAN_DIR,
     compile_and_run as _compile_and_run,
@@ -310,19 +311,7 @@ inline bool g_shell_enabled = true;
 inline bool IsShellEnabled() {{ return g_shell_enabled; }}
 }}  // namespace zan
 
-template <typename T>
-class raw_ptr {{
- public:
-  raw_ptr() = default;
-  raw_ptr(T* p) : ptr_(p) {{}}
-  raw_ptr& operator=(T* p) {{ ptr_ = p; return *this; }}
-  T* get() const {{ return ptr_; }}
-  T* operator->() const {{ return ptr_; }}
-  operator T*() const {{ return ptr_; }}
-  explicit operator bool() const {{ return ptr_ != nullptr; }}
- private:
-  T* ptr_ = nullptr;
-}};
+{stubs.RAW_PTR}
 
 namespace base {{
 int g_now_ms = 0;

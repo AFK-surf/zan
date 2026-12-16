@@ -26,6 +26,7 @@ Compiles and executes three production layers under `-std=c++20 -Wall -Wextra -W
 import pathlib
 import tempfile
 
+import chromium_test_stubs as stubs
 from cpp_host_harness import (
     REPO_ROOT as ROOT,
     ZAN_DIR,
@@ -778,22 +779,7 @@ inline bool g_is_rtl = false;
 inline bool IsRTL() { return g_is_rtl; }
 }
 """,
-    "base/memory/raw_ptr.h": """
-#pragma once
-template <typename T>
-class raw_ptr {
- public:
-  raw_ptr() = default;
-  raw_ptr(T* p) : ptr_(p) {}
-  raw_ptr& operator=(T* p) { ptr_ = p; return *this; }
-  T* get() const { return ptr_; }
-  T* operator->() const { return ptr_; }
-  operator T*() const { return ptr_; }
-  explicit operator bool() const { return ptr_ != nullptr; }
- private:
-  T* ptr_ = nullptr;
-};
-""",
+    "base/memory/raw_ptr.h": "#pragma once\n" + stubs.RAW_PTR,
     "third_party/skia/include/core/SkColor.h": """
 #pragma once
 #include <cstdint>
@@ -2349,36 +2335,11 @@ struct SkColor4f {{
   SkColor toSkColor() const {{ return value; }}
 }};
 
-template <typename T>
-class raw_ptr {{
- public:
-  raw_ptr() = default;
-  raw_ptr(T* p) : ptr_(p) {{}}
-  raw_ptr& operator=(T* p) {{ ptr_ = p; return *this; }}
-  T* get() const {{ return ptr_; }}
-  T* operator->() const {{ return ptr_; }}
-  operator T*() const {{ return ptr_; }}
- private:
-  T* ptr_ = nullptr;
-}};
+{stubs.RAW_PTR}
 
 namespace base {{
-struct RepeatingClosure {{
-  std::function<void()> fn;
-  RepeatingClosure() = default;
-  template <typename F>
-  RepeatingClosure(F f) : fn(std::move(f)) {{}}
-  explicit operator bool() const {{ return static_cast<bool>(fn); }}
-  void Run() const {{ if (fn) fn(); }}
-}};
-template <typename T>
-class NoDestructor {{
- public:
-  T& operator*() {{ return val_; }}
-  T* operator->() {{ return &val_; }}
- private:
-  T val_;
-}};
+{stubs.BASE_REPEATING_CLOSURE}
+{stubs.BASE_NO_DESTRUCTOR}
 }}  // namespace base
 
 namespace gfx {{

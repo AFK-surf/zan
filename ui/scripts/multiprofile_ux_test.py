@@ -34,6 +34,8 @@ from tempfile import TemporaryDirectory
 import platform
 import sys
 
+import chromium_test_stubs as stubs
+import window_group_test_stubs as groups
 from cpp_host_harness import (
     REPO_ROOT as ROOT,
     ZAN_DIR,
@@ -76,16 +78,7 @@ HARNESS_CODE = (
 
 using std::string;
 
-namespace {
-int g_assertions = 0;
-void Expect(bool cond, const char* msg) {
-  ++g_assertions;
-  if (!cond) {
-    std::cerr << "FAIL: " << msg << "\n";
-    std::exit(1);
-  }
-}
-}  // namespace
+""" + stubs.EXPECT + r"""
 
 // Minimal Chromium command IDs matching chrome/app/chrome_command_ids.h.
 constexpr int IDC_FOCUS_TOOLBAR = 39000;
@@ -125,14 +118,7 @@ struct SupportsUserData {
   };
 };
 
-template <class T>
-class NoDestructor {
- public:
-  T& operator*() { return val_; }
-  T* operator->() { return &val_; }
- private:
-  T val_{};
-};
+""" + stubs.BASE_NO_DESTRUCTOR + r"""
 
 template <class T>
 class AutoReset {
@@ -166,58 +152,7 @@ struct OnceClosure {
   void Run() && { if (fn) fn(); }
 };
 
-struct FilePath {
-  string p;
-  FilePath() = default;
-  explicit FilePath(string s) : p(std::move(s)) {}
-  bool empty() const { return p.empty(); }
-  FilePath BaseName() const {
-    auto pos = p.find_last_of('/');
-    return FilePath(pos == string::npos ? p : p.substr(pos + 1));
-  }
-  string AsUTF8Unsafe() const { return p; }
-  bool operator==(const FilePath& o) const { return p == o.p; }
-  bool operator!=(const FilePath& o) const { return p != o.p; }
-  bool operator<(const FilePath& o) const { return p < o.p; }
-};
-
-struct Value {
-  string str;
-  bool is_str_val = false;
-  int i = 0;
-  bool is_int_val = false;
-  bool b = false;
-  bool is_none_val = false;
-  Value() : is_none_val(true) {}
-  explicit Value(string s) : str(std::move(s)), is_str_val(true) {}
-  explicit Value(const char* s) : str(s), is_str_val(true) {}
-  explicit Value(int v) : i(v), is_int_val(true) {}
-  explicit Value(bool v) : b(v) {}
-  bool is_none() const { return is_none_val; }
-  bool is_int() const { return is_int_val; }
-  int GetInt() const { return i; }
-  const string* GetIfString() const { return is_str_val ? &str : nullptr; }
-  std::optional<int> GetIfInt() const { return is_int_val ? std::optional<int>(i) : std::nullopt; }
-};
-
-struct DictValue : std::map<string, Value> {
-  using std::map<string, Value>::map;
-  void Set(string k, string v) { insert_or_assign(std::move(k), Value(std::move(v))); }
-  void Set(string k, int v) { insert_or_assign(std::move(k), Value(v)); }
-  void SetNone(string k) { insert_or_assign(std::move(k), Value()); }
-  const Value* Find(const string& k) const {
-    auto it = find(k);
-    return it == end() ? nullptr : &it->second;
-  }
-  const string* FindString(const string& k) const {
-    auto it = find(k);
-    return it == end() ? nullptr : it->second.GetIfString();
-  }
-  std::optional<int> FindInt(const string& k) const {
-    auto it = find(k);
-    return it == end() ? std::nullopt : it->second.GetIfInt();
-  }
-};
+""" + stubs.BASE_FILE_PATH + groups.PROFILE_VALUES + r"""
 
 enum TrimPositions { TRIM_ALL };
 bool IsUnicodeWhitespace(char16_t c) {
@@ -1679,44 +1614,7 @@ static void RecordShowEvent(const char* ev) {
 
 namespace base {
 struct DictValue {};
-struct RepeatingClosure {
-  std::function<void()> fn;
-  RepeatingClosure() = default;
-  template <typename F>
-  RepeatingClosure(F f) : fn(std::move(f)) {}
-  explicit operator bool() const { return static_cast<bool>(fn); }
-  void Run() const { if (fn) fn(); }
-};
-template <typename T>
-class WeakPtr {
- public:
-  WeakPtr() = default;
-  WeakPtr(std::shared_ptr<bool> alive, T* ptr) : alive_(std::move(alive)), ptr_(ptr) {}
-  explicit operator bool() const { return alive_ && *alive_ && ptr_ != nullptr; }
-  T* operator->() const { return ptr_; }
- private:
-  std::shared_ptr<bool> alive_;
-  T* ptr_ = nullptr;
-};
-template <typename T>
-class WeakPtrFactory {
- public:
-  explicit WeakPtrFactory(T* owner)
-      : alive_(std::make_shared<bool>(true)), owner_(owner) {}
-  ~WeakPtrFactory() { *alive_ = false; }
-  WeakPtr<T> GetWeakPtr() { return WeakPtr<T>(alive_, owner_); }
- private:
-  std::shared_ptr<bool> alive_;
-  T* owner_;
-};
-template <typename T>
-class NoDestructor {
- public:
-  T& operator*() { return value_; }
-  T* operator->() { return &value_; }
- private:
-  T value_{};
-};
+""" + stubs.BASE_REPEATING_CLOSURE + stubs.BASE_WEAK_PTR + stubs.BASE_NO_DESTRUCTOR + r"""
 struct TimeDelta { int ms = 0; };
 constexpr TimeDelta Milliseconds(int ms) { return TimeDelta{ms}; }
 static int g_delayed_hide_posts = 0;
@@ -3307,14 +3205,7 @@ struct GURL {
   bool IsAboutBlank() const { return zan::IsAboutBlankSpec(s); }
   const std::string& spec() const { return s; }
 };
-namespace content {
-struct WebContents {
-  GURL visible;
-  GURL committed;
-  const GURL& GetVisibleURL() const { return visible; }
-  const GURL& GetLastCommittedURL() const { return committed; }
-};
-}
+""" + stubs.COPY_URL_CONTENTS + r"""
 struct TabStripModel {
   content::WebContents* wc = nullptr;
   content::WebContents* GetActiveWebContents() const { return wc; }
@@ -3332,75 +3223,18 @@ namespace chrome {
   return b && cmd == IDC_COPY_URL && b->copy_url_command_enabled;
 }
 }
+""" + stubs.COPY_URL_CALLBACKS + r"""
 namespace base {
-static std::u16string UTF8ToUTF16(const std::string& s) {
-  return std::u16string(s.begin(), s.end());
-}
-template <typename Sig>
-class OnceCallback;
-template <typename R, typename... Args>
-class OnceCallback<R(Args...)> {
- public:
-  OnceCallback() = default;
-  OnceCallback(std::function<R(Args...)> fn) : fn_(std::move(fn)) {}
-  explicit operator bool() const { return static_cast<bool>(fn_); }
-  R Run(Args... args) && {
-    auto f = std::move(fn_);
-    return f(std::forward<Args>(args)...);
-  }
- private:
-  std::function<R(Args...)> fn_;
-};
 static OnceCallback<void(bool)> NullCallback() { return OnceCallback<void(bool)>(); }
-template <typename T>
-struct WeakPtr { T* p_; };
-template <typename T>
-class WeakPtrFactory {
- public:
-  explicit WeakPtrFactory(T* p) : p_(p) {}
-  WeakPtr<T> GetWeakPtr() { return WeakPtr<T>{p_}; }
- private:
-  T* p_;
-};
-template <typename C>
-auto BindOnce(void (C::*m)(std::u16string, OnceCallback<void(bool)>, std::u16string),
-              WeakPtr<C> self,
-              std::u16string expected,
-              OnceCallback<void(bool)> done) {
-  auto shared_done = std::make_shared<OnceCallback<void(bool)>>(std::move(done));
-  return OnceCallback<void(std::u16string)>(
-      [self, m, expected = std::move(expected), shared_done](std::u16string actual) mutable {
-        (self.p_->*m)(std::move(expected), std::move(*shared_done), std::move(actual));
-      });
 }
-}
+
 static std::string g_clipboard;
-static int g_clipboard_writes = 0;
-static int g_clipboard_seq = 1;
 static bool g_clipboard_acquire_ok = true;
+static std::u16string ReadClipboardText() {
+  return std::u16string(g_clipboard.begin(), g_clipboard.end());
+}
+""" + stubs.CLIPBOARD + r"""
 namespace ui {
-enum class ClipboardBuffer { kCopyPaste };
-struct ClipboardSequenceNumberToken {
-  int v = 0;
-  bool operator==(const ClipboardSequenceNumberToken&) const = default;
-};
-struct DataTransferEndpoint {};
-struct Clipboard {
-  ClipboardSequenceNumberToken tok{1};
-  static Clipboard* GetForCurrentThread() {
-    static Clipboard inst;
-    return &inst;
-  }
-  const ClipboardSequenceNumberToken& GetSequenceNumber(ClipboardBuffer) {
-    tok.v = g_clipboard_seq;
-    return tok;
-  }
-  void ReadText(ClipboardBuffer,
-                const std::optional<DataTransferEndpoint>&,
-                base::OnceCallback<void(std::u16string)> cb) const {
-    std::move(cb).Run(std::u16string(g_clipboard.begin(), g_clipboard.end()));
-  }
-};
 struct ScopedClipboardWriter {
   explicit ScopedClipboardWriter(ClipboardBuffer) {}
   void WriteText(const std::u16string& s) {

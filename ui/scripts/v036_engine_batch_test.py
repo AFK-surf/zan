@@ -24,6 +24,7 @@ from tempfile import TemporaryDirectory
 import re
 import sys
 
+import chromium_test_stubs as stubs
 from cpp_host_harness import ZAN_DIR, compile_and_run, extract_slice as take
 
 SIDEBAR_H = (ZAN_DIR / "zan_invar_sidebar.h").read_text(encoding="utf-8")
@@ -268,81 +269,14 @@ struct GURL {{
   const std::string& spec() const {{ return s; }}
 }};
 
-namespace base {{
-std::u16string UTF8ToUTF16(const std::string& s) {{
-  return std::u16string(s.begin(), s.end());
-}}
-template <typename Sig>
-class OnceCallback;
-template <typename R, typename... Args>
-class OnceCallback<R(Args...)> {{
- public:
-  OnceCallback() = default;
-  OnceCallback(std::function<R(Args...)> fn) : fn_(std::move(fn)) {{}}
-  explicit operator bool() const {{ return static_cast<bool>(fn_); }}
-  R Run(Args... args) && {{
-    auto f = std::move(fn_);
-    return f(std::forward<Args>(args)...);
-  }}
- private:
-  std::function<R(Args...)> fn_;
-}};
-template <typename T>
-class WeakPtr {{
- public:
-  explicit WeakPtr(T* p) : p_(p) {{}}
-  T* p_;
-}};
-template <typename T>
-class WeakPtrFactory {{
- public:
-  explicit WeakPtrFactory(T* p) : p_(p) {{}}
-  WeakPtr<T> GetWeakPtr() {{ return WeakPtr<T>(p_); }}
- private:
-  T* p_;
-}};
-template <typename C, typename... Bound>
-auto BindOnce(void (C::*m)(std::u16string, OnceCallback<void(bool)>, std::u16string),
-              WeakPtr<C> self,
-              std::u16string expected,
-              OnceCallback<void(bool)> done) {{
-  auto shared_done = std::make_shared<OnceCallback<void(bool)>>(std::move(done));
-  return OnceCallback<void(std::u16string)>(
-      [self, m, expected = std::move(expected), shared_done](std::u16string actual) mutable {{
-        (self.p_->*m)(std::move(expected), std::move(*shared_done), std::move(actual));
-      }});
-}}
-}}  // namespace base
+{stubs.COPY_URL_CALLBACKS}
 
 enum class ClipboardMode {{ kOk, kAcquireFail, kEmptyOnlyFail }};
 static std::u16string g_clipboard_text;
-static int g_clipboard_writes = 0;
-static int g_clipboard_seq = 1;
 static ClipboardMode g_clipboard_mode = ClipboardMode::kOk;
-
+static const std::u16string& ReadClipboardText() {{ return g_clipboard_text; }}
+{stubs.CLIPBOARD}
 namespace ui {{
-enum class ClipboardBuffer {{ kCopyPaste }};
-struct ClipboardSequenceNumberToken {{
-  int v = 0;
-  bool operator==(const ClipboardSequenceNumberToken&) const = default;
-}};
-struct DataTransferEndpoint {{}};
-struct Clipboard {{
-  ClipboardSequenceNumberToken tok{{1}};
-  static Clipboard* GetForCurrentThread() {{
-    static Clipboard inst;
-    return &inst;
-  }}
-  const ClipboardSequenceNumberToken& GetSequenceNumber(ClipboardBuffer) {{
-    tok.v = g_clipboard_seq;
-    return tok;
-  }}
-  void ReadText(ClipboardBuffer,
-                const std::optional<DataTransferEndpoint>&,
-                base::OnceCallback<void(std::u16string)> cb) const {{
-    std::move(cb).Run(g_clipboard_text);
-  }}
-}};
 struct ScopedClipboardWriter {{
   explicit ScopedClipboardWriter(ClipboardBuffer) {{}}
   void WriteText(const std::u16string& text) {{
@@ -369,14 +303,7 @@ struct Profile {{
   PrefService prefs;
   const PrefService* GetPrefs() const {{ return &prefs; }}
 }};
-namespace content {{
-struct WebContents {{
-  GURL visible;
-  GURL committed;
-  const GURL& GetVisibleURL() const {{ return visible; }}
-  const GURL& GetLastCommittedURL() const {{ return committed; }}
-}};
-}}  // namespace content
+{stubs.COPY_URL_CONTENTS}
 struct TabStripModel {{
   content::WebContents* active = nullptr;
   content::WebContents* GetActiveWebContents() {{ return active; }}
