@@ -607,6 +607,59 @@ if "./.github/actions/setup-go-cached" not in m_upd_win.group("body") or "./.git
     sys.exit("ci.yml updater-win and native-ui-win must share ./.github/actions/setup-go-cached")
 if "steps.go-cache" in m_win.group("body") or "steps.setup-go" in m_win.group("body"):
     sys.exit("ci.yml native-ui-win must only restore the Go cache (no save)")
+
+# Both updater jobs build updater/pion from a rolling CAS of their own: restored before pionc runs, keyed by the
+# toolchain id, the Pion pin and every updater/pion file, packed to what the run used, saved by main alone and pruned
+# to main's newest 2 (pull requests and merge groups only list what main would delete)
+def steps_of(body):
+    return re.split(r"(?m)^      - ", body)[1:]
+
+for job, m_job, slot, tc, sep, pionc in (
+    ("updater", m_upd, "linux", "LINUX_TC_ID", "/", "check --locked --json updater/pion"),
+    ("updater-win", m_upd_win, "win", "WIN_TC_ID", "\\", "check --locked --json updater/pion"),
+):
+    body = m_job.group("body")
+    steps = steps_of(body)
+    prefix = f"zan-{slot}-updater-pion-cas-v2-"
+    slot_key = prefix + "${{ env." + tc + " }}-${{ steps.deps.outputs.pion_rev }}-"
+    restore = [s for s in steps if "id: pion-cas\n" in s]
+    if len(restore) != 1 or "uses: actions/cache/restore@v4\n" not in restore[0]:
+        sys.exit(f"ci.yml {job} must restore its Pion CAS with actions/cache/restore (never actions/cache, which saves on pull requests)")
+    want = (f"          path: ${{{{ runner.temp }}}}{sep}pion-cas\n"
+            f"          key: {slot_key}${{{{ hashFiles('updater/pion/**') }}}}\n"
+            f"          restore-keys: |\n            {slot_key}\n")
+    if want not in restore[0]:
+        sys.exit(f"ci.yml {job} Pion CAS must rotate on every updater/pion file and fall back to its own slot first")
+    if "        id: deps\n" not in body or "pion_rev=${PION_REV}" not in body or f"{tc}=" not in body:
+        sys.exit(f"ci.yml {job} must record pion_rev and {tc} before it restores its Pion CAS")
+    if re.search(r"actions/cache@v", body):
+        sys.exit(f"ci.yml {job} must not use actions/cache (it saves on pull requests)")
+    uses = [i for i, s in enumerate(steps) if pionc in s]
+    if len(uses) != 1 or steps.index(restore[0]) > uses[0] or "PION_CACHE_DIR" not in steps[uses[0]]:
+        sys.exit(f"ci.yml {job} must run pionc with PION_CACHE_DIR on the restored CAS")
+    pack = [s for s in steps if "id: pion-cas-pack\n" in s]
+    save = [s for s in steps if "id: pion-cas-save\n" in s]
+    if len(pack) != 1 or len(save) != 1 or not uses[0] < steps.index(pack[0]) < steps.index(save[0]):
+        sys.exit(f"ci.yml {job} must pack its Pion CAS after pionc ran and before main saves it")
+    if ("cache pack-ci --cache-dir" not in pack[0] or "--locks updater/pion/pion.toml --used-since" not in pack[0]
+            or "        if: steps.pion-cas.outputs.cache-hit != 'true'\n" not in pack[0]
+            or "        continue-on-error: ${{ github.ref == 'refs/heads/main' }}\n" not in pack[0]):
+        sys.exit(f"ci.yml {job} must pack to updater/pion's locked revisions and this run's working set, failing pull requests")
+    if ("        if: github.ref == 'refs/heads/main' && steps.pion-cas.outputs.cache-hit != 'true' && steps.pion-cas-pack.outcome == 'success'\n" not in save[0]
+            or "        uses: actions/cache/save@v4\n" not in save[0]
+            or "          key: ${{ steps.pion-cas.outputs.cache-primary-key }}\n" not in save[0]):
+        sys.exit(f"ci.yml {job} must save its packed Pion CAS on main only, under the key it restored")
+    prune = [s for s in steps if "sh .github/scripts/ci-prune-caches.sh" in s]
+    if (len(prune) != 1 or f' 2 "$GO_CACHE_PREFIX" "{prefix}${{{tc}}}-"\n' not in prune[0]
+            or "steps.pion-cas-save.outcome == 'success'" not in prune[0]
+            or "PRUNE_DRY_RUN: ${{ github.ref != 'refs/heads/main' && '1' || '0' }}" not in prune[0]):
+        sys.exit(f"ci.yml {job} must prune its Pion CAS slot to main's newest 2 after a save (a dry run elsewhere)")
+
+# every Pion CAS save in ci.yml is main's alone: a pull request or a merge group never writes a CAS snapshot
+for m_save in re.finditer(r"(?m)^      - name: .*\n(?:        .*\n)*?        uses: actions/cache/save@v4\n(?:          .*\n)*", text):
+    step = m_save.group(0)
+    if "pion-cas" in step and "        if: github.ref == 'refs/heads/main' && " not in step:
+        sys.exit(f"ci.yml saves a Pion CAS off main: {step.splitlines()[0].strip()}")
 PY
 PASS_COUNT=$((PASS_COUNT + 1))
 
