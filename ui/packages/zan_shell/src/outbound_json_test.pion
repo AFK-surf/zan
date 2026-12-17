@@ -85,3 +85,12 @@ test "outbound json: batch menus" {
   oj_eq(json_batch_tabs("move", bt, None, to_space=Some("sp中")), "{\"op\":\"move\",\"ids\":[3,-1,0],\"window\":\"w1\",\"profile\":\"P\",\"space\":\"spA\",\"toSpace\":\"sp中\"}", "batch tabs to space")
   oj_eq(json_batch_tabs("x", BatchTarget::{ ..bt, ids: [] }, Some(""), to_space=Some("")), "{\"op\":\"x\",\"ids\":[],\"window\":\"w1\",\"profile\":\"P\",\"space\":\"spA\",\"folderId\":\"\",\"toSpace\":\"\"}", "batch tabs both")
 }
+
+test "outbound json: createSpace embeds the theme as an object and omits defaults" {
+  oj_eq(json_obj_create_space("New", "", "", None), "{\"name\":\"New\"}", "defaults")
+  let theme = ste_space(parse_snapshot_json(ste_snapshot(theme=ste_theme_json)), "spB").theme
+  let actual = json_obj_create_space("N\n", "P", "🚀", Some(theme))
+  let expected = "{\"name\":\"N\\n\",\"profileId\":\"P\",\"icon\":\"🚀\",\"theme\":" +
+    "{\"points\":[{\"x\":0.6,\"y\":0.3,\"color\":\"#3A6FD8\"},{\"x\":0.92,\"y\":0.22,\"color\":\"#E58FC0\"}],\"mode\":\"dark\",\"grain\":0.4,\"intensity\":0.8}}"
+  oj_eq(actual, expected, "theme")
+}

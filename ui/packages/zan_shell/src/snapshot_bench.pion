@@ -1,0 +1,20 @@
+// Time the host packet through both streaming decode and store updates.
+// Alternate titles so that even a warm store has a changed row to apply.
+bench "apply_snapshot 1000 tabs" {
+  let store = SidebarStore::new(230, fn(_, _) { () }, fn(_, _, _, _) { () })
+  let tabs : Array[String] = []
+  for i in 1..<1000 {
+    tabs.push("{\"id\":\{i},\"title\":\"Tab \{i} · 文档\",\"url\":\"https://example.com/\{i}\",\"spaceId\":\"default\",\"pinned\":false,\"loading\":false,\"muted\":false,\"audible\":false}")
+  }
+  let prefix = "{\"activeProfileId\":\"Default\",\"activeSpaceId\":\"default\",\"activeTabId\":1000,\"spaces\":[{\"id\":\"default\",\"name\":\"Personal\",\"profileId\":\"Default\"}],\"tabs\":[" + tabs.join(",") + ",{\"id\":1000,\"spaceId\":\"default\",\"url\":\"https://example.com/1000\",\"title\":\""
+  let packets = [prefix + "First\"}]}", prefix + "Other\"}]}"]
+  let mut i = 0
+  bench_loop {
+    store.apply_snapshot(parse_snapshot_json(packets[i]))
+    i = 1 - i
+  }
+  let applied = store.snapshot.untracked().tabs
+  if applied.length() != 1000 || applied[999].title != (if i == 1 { "First" } else { "Other" }) {
+    panic("large snapshot did not reach the store")
+  }
+}

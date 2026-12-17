@@ -1336,6 +1336,13 @@ fn jw_key(sb : StringBuilder, key : String) -> Unit {
   sb.write_char(':')
 }
 
+/// Stream dynamic and optional fields directly, in wire order. A missing
+/// field must stay absent, while #derive(Json) would encode None as null.
+fn jw_field[T : json::WriteJson](sb : StringBuilder, key : String, value : T) -> Unit {
+  jw_key(sb, key)
+  json::write(sb, value)
+}
+
 /// Closes the object written by `jw_key` calls and returns its text.
 fn jw_end(sb : StringBuilder) -> String {
   sb.write_char('}')
@@ -1345,24 +1352,21 @@ fn jw_end(sb : StringBuilder) -> String {
 /// Encodes a single-string JSON object `{"<k>": "<v>"}`.
 pub fn json_obj_str(key : String, v : String) -> String {
   let sb = StringBuilder()
-  jw_key(sb, key)
-  json::write(sb, v)
+  jw_field(sb, key, v)
   jw_end(sb)
 }
 
 /// Encodes a single-int JSON object `{"<k>": <n>}`.
 pub fn json_obj_int(key : String, v : Int) -> String {
   let sb = StringBuilder()
-  jw_key(sb, key)
-  json::write(sb, v)
+  jw_field(sb, key, v)
   jw_end(sb)
 }
 
 /// Encodes a single-bool JSON object `{"<k>": true|false}`.
 pub fn json_obj_bool(key : String, v : Bool) -> String {
   let sb = StringBuilder()
-  jw_key(sb, key)
-  json::write(sb, v)
+  jw_field(sb, key, v)
   jw_end(sb)
 }
 
@@ -1458,15 +1462,12 @@ fn space_theme_params(t : proto::SpaceTheme) -> SpaceThemeParams {
 /// gives the Space its default back).
 pub fn json_obj_update_space(id : String, name : Option[String], icon : Option[String]) -> String {
   let sb = StringBuilder()
-  jw_key(sb, "id")
-  json::write(sb, id)
+  jw_field(sb, "id", id)
   if name is Some(n) {
-    jw_key(sb, "name")
-    json::write(sb, n)
+    jw_field(sb, "name", n)
   }
   if icon is Some(i) {
-    jw_key(sb, "icon")
-    json::write(sb, i)
+    jw_field(sb, "icon", i)
   }
   jw_end(sb)
 }
@@ -1475,19 +1476,15 @@ pub fn json_obj_update_space(id : String, name : Option[String], icon : Option[S
 /// when None: the host's defaults, the window's Profile and none).
 pub fn json_obj_create_space(name : String, profile_id : String, icon : String, theme : Option[proto::SpaceTheme]) -> String {
   let sb = StringBuilder()
-  jw_key(sb, "name")
-  json::write(sb, name)
+  jw_field(sb, "name", name)
   if profile_id != "" {
-    jw_key(sb, "profileId")
-    json::write(sb, profile_id)
+    jw_field(sb, "profileId", profile_id)
   }
   if icon != "" {
-    jw_key(sb, "icon")
-    json::write(sb, icon)
+    jw_field(sb, "icon", icon)
   }
   if theme is Some(t) {
-    jw_key(sb, "theme")
-    sb.write_string(json::to_string(space_theme_params(t)))
+    jw_field(sb, "theme", space_theme_params(t))
   }
   jw_end(sb)
 }
@@ -1508,13 +1505,10 @@ pub fn json_obj_overlay(intent : String, ov_scope : String) -> String {
 /// Encodes `{"intent": ..., "scope": ..., "initialQuery": ...}` for `openCommandOverlay` (`initialQuery` left out when "").
 pub fn json_obj_overlay_query(intent : String, ov_scope : String, initial_query : String) -> String {
   let sb = StringBuilder()
-  jw_key(sb, "intent")
-  json::write(sb, intent)
-  jw_key(sb, "scope")
-  json::write(sb, ov_scope)
+  jw_field(sb, "intent", intent)
+  jw_field(sb, "scope", ov_scope)
   if initial_query != "" {
-    jw_key(sb, "initialQuery")
-    json::write(sb, initial_query)
+    jw_field(sb, "initialQuery", initial_query)
   }
   jw_end(sb)
 }
@@ -1535,20 +1529,16 @@ pub fn json_obj_space_switch(profile_id : String, space_id : String) -> String {
 /// Encodes `{"id": <int>, "<k>": true|false}` for `setTabPinned` / `setTabMuted`.
 pub fn json_obj_int_bool(id : Int, key : String, v : Bool) -> String {
   let sb = StringBuilder()
-  jw_key(sb, "id")
-  json::write(sb, id)
-  jw_key(sb, key)
-  json::write(sb, v)
+  jw_field(sb, "id", id)
+  jw_field(sb, key, v)
   jw_end(sb)
 }
 
 /// Encodes `{"id": "<str>", "<k>": true|false}` for `toggleFolderCollapsed`.
 pub fn json_obj_str_bool(id : String, key : String, v : Bool) -> String {
   let sb = StringBuilder()
-  jw_key(sb, "id")
-  json::write(sb, id)
-  jw_key(sb, key)
-  json::write(sb, v)
+  jw_field(sb, "id", id)
+  jw_field(sb, key, v)
   jw_end(sb)
 }
 
@@ -1556,15 +1546,12 @@ pub fn json_obj_str_bool(id : String, key : String, v : Bool) -> String {
 /// (`spaceId` left out for "" and "default"; `parentId` left out when empty).
 pub fn json_obj_create_folder(name : String, space_id : String, parent_id : String) -> String {
   let sb = StringBuilder()
-  jw_key(sb, "name")
-  json::write(sb, name)
+  jw_field(sb, "name", name)
   if space_id != "" && space_id != "default" {
-    jw_key(sb, "spaceId")
-    json::write(sb, space_id)
+    jw_field(sb, "spaceId", space_id)
   }
   if parent_id != "" {
-    jw_key(sb, "parentId")
-    json::write(sb, parent_id)
+    jw_field(sb, "parentId", parent_id)
   }
   jw_end(sb)
 }
@@ -1572,23 +1559,18 @@ pub fn json_obj_create_folder(name : String, space_id : String, parent_id : Stri
 /// Encodes `{"<k1>": "<v1>", "<k2>": "<v2>"}` for `createFolder` / `createSpace` / `copyText` and the like.
 pub fn json_obj_str2(k1 : String, v1 : String, k2 : String, v2 : String) -> String {
   let sb = StringBuilder()
-  jw_key(sb, k1)
-  json::write(sb, v1)
-  jw_key(sb, k2)
-  json::write(sb, v2)
+  jw_field(sb, k1, v1)
+  jw_field(sb, k2, v2)
   jw_end(sb)
 }
 
 /// Encodes `{"url": "<url>", "title": "<title>", "tabId": <id>}` for `addFavorite` (`tabId` left out when <= 0).
 pub fn json_obj_add_favorite(url : String, title : String, tab_id : Int) -> String {
   let sb = StringBuilder()
-  jw_key(sb, "url")
-  json::write(sb, url)
-  jw_key(sb, "title")
-  json::write(sb, title)
+  jw_field(sb, "url", url)
+  jw_field(sb, "title", title)
   if tab_id > 0 {
-    jw_key(sb, "tabId")
-    json::write(sb, tab_id)
+    jw_field(sb, "tabId", tab_id)
   }
   jw_end(sb)
 }
@@ -1597,13 +1579,10 @@ pub fn json_obj_add_favorite(url : String, title : String, tab_id : Int) -> Stri
 /// (`spaceId` left out for "" and "default").
 pub fn json_obj_move_tab_to_folder(tab_id : Int, folder_id : String, space_id : String) -> String {
   let sb = StringBuilder()
-  jw_key(sb, "id")
-  json::write(sb, tab_id)
-  jw_key(sb, "folderId")
-  json::write(sb, folder_id)
+  jw_field(sb, "id", tab_id)
+  jw_field(sb, "folderId", folder_id)
   if space_id != "" && space_id != "default" {
-    jw_key(sb, "spaceId")
-    json::write(sb, space_id)
+    jw_field(sb, "spaceId", space_id)
   }
   jw_end(sb)
 }
@@ -1652,26 +1631,20 @@ pub fn json_obj_pair_split(source_id : Int, target_id : Int, side : String) -> S
 /// Pinned or not (`pinned`), and a folder (`folder_id`, "" for none; with the Space it is in).
 pub fn json_obj_unsplit_tab(tab_id : Int, before_id : Int, to_index : Int, pinned : Option[Bool], folder_id : Option[String], space_id : String) -> String {
   let sb = StringBuilder()
-  jw_key(sb, "id")
-  json::write(sb, tab_id)
+  jw_field(sb, "id", tab_id)
   if before_id >= 0 {
-    jw_key(sb, "beforeId")
-    json::write(sb, before_id)
+    jw_field(sb, "beforeId", before_id)
   }
   if to_index >= 0 {
-    jw_key(sb, "toIndex")
-    json::write(sb, to_index)
+    jw_field(sb, "toIndex", to_index)
   }
   if pinned is Some(p) {
-    jw_key(sb, "pinned")
-    json::write(sb, p)
+    jw_field(sb, "pinned", p)
   }
   if folder_id is Some(f) {
-    jw_key(sb, "folderId")
-    json::write(sb, f)
+    jw_field(sb, "folderId", f)
     if space_id != "" && space_id != "default" {
-      jw_key(sb, "spaceId")
-      json::write(sb, space_id)
+      jw_field(sb, "spaceId", space_id)
     }
   }
   jw_end(sb)

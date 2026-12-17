@@ -1,4 +1,3 @@
-import "json"
 import "lg"
 import "ui"
 import "view"
@@ -508,9 +507,9 @@ fn boost_summary_fixture(revision : String, lines~ : Int = 2) -> String {
 
 fn boost_css_test_reply(store : SidebarStore, id : Int64, revision : String, text : String) -> Unit {
   let sb = StringBuilder()
-  jw_key(sb, "host"); json::write(sb, "docs.example.com")
-  jw_key(sb, "customCssRevision"); json::write(sb, revision)
-  jw_key(sb, "customCss"); json::write(sb, text)
+  jw_field(sb, "host", "docs.example.com")
+  jw_field(sb, "customCssRevision", revision)
+  jw_field(sb, "customCss", text)
   store.handle_invoke_reply(id, true, jw_end(sb))
 }
 
