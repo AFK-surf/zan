@@ -1583,7 +1583,7 @@ jobs:
         uses: actions/cache/restore@v4
         with:
           path: ${{ runner.temp }}\pion-cas
-          key: zan-win-ui-pion-cas-v2-${{ env.WIN_TC_ID }}-${{ steps.deps.outputs.pion_rev }}-${{ steps.deps.outputs.invar_rev }}-${{ hashFiles('ui/packages/**', 'ui/scripts/deps-icons.sh', 'ui/scripts/gen_icon_pack.py', 'ui/scripts/icon_map.txt', 'ui/scripts/icon_pack_empty/**') }}
+          key: zan-win-ui-pion-cas-v2-${{ env.WIN_TC_ID }}-${{ steps.deps.outputs.pion_rev }}-${{ steps.deps.outputs.invar_rev }}-${{ hashFiles('ui/packages/**', 'updater/pion/**', 'ui/scripts/deps-icons.sh', 'ui/scripts/gen_icon_pack.py', 'ui/scripts/icon_map.txt', 'ui/scripts/icon_pack_empty/**') }}
           restore-keys: |
             zan-win-ui-pion-cas-v2-${{ env.WIN_TC_ID }}-${{ steps.deps.outputs.pion_rev }}-${{ steps.deps.outputs.invar_rev }}-
             zan-win-ui-pion-cas-v2-${{ env.WIN_TC_ID }}-${{ steps.deps.outputs.pion_rev }}-

@@ -117,6 +117,25 @@ def run_cpp(bin_path: Path, *, bundle_ver: str, is_mac: bool,
     return st, cur, avail, layer, int(pct), msg
 
 
+def prebuilt_updater_bin(env: dict[str, str] | None = None) -> Path | None:
+    """`ZAN_PREBUILT_UPDATER_BIN` names a zan-updater built before this test (run_win_ci.py builds it once,
+    ahead of its lanes, so only one pionc writes PION_CACHE_DIR at a time). Unset or empty: build it here."""
+    raw = (os.environ if env is None else env).get("ZAN_PREBUILT_UPDATER_BIN", "")
+    if not raw:
+        return None
+    path = Path(raw)
+    if not path.is_file():
+        raise FileNotFoundError(f"ZAN_PREBUILT_UPDATER_BIN={raw!r} is not a file")
+    return path
+
+
+def updater_build_command(pionc: str | None, prebuilt: Path | None, updater_bin: Path) -> list[str] | None:
+    """The pionc command that builds zan-updater here, or None when it is prebuilt or $PIONC is unset."""
+    if not pionc or prebuilt is not None:
+        return None
+    return [pionc, "build", "--locked", str(ROOT / "updater/pion/updater"), "-o", str(updater_bin)]
+
+
 def main() -> None:
     state_src = (ROOT / "updater/pion/src/state.pion").read_text(encoding="utf-8")
     wire_names = state_src[state_src.index("pub fn UpdateState::wire_name"):]
@@ -152,9 +171,10 @@ def main() -> None:
         cpp_bin = tmp / f"harness{EXE_EXT}"
         cpp_src.write_text(CPP_HARNESS, encoding="utf-8")
         pionc = os.environ.get("PIONC")
-        updater_bin = tmp / f"zan-updater{EXE_EXT}"
+        prebuilt = prebuilt_updater_bin()
+        updater_bin = prebuilt or tmp / f"zan-updater{EXE_EXT}"
 
-        # Compile the C++20 harness and (when $PIONC is set) build zan-updater concurrently.
+        # Compile the C++20 harness and (when $PIONC is set and nothing is prebuilt) build zan-updater concurrently.
         with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
             cpp_fut = pool.submit(
                 subprocess.check_call,
@@ -164,14 +184,8 @@ def main() -> None:
                     str(cpp_src), "-o", str(cpp_bin),
                 ],
             )
-            pion_fut = (
-                pool.submit(
-                    subprocess.check_call,
-                    [pionc, "build", "--locked", str(ROOT / "updater/pion/updater"), "-o", str(updater_bin)],
-                )
-                if pionc
-                else None
-            )
+            build_cmd = updater_build_command(pionc, prebuilt, updater_bin)
+            pion_fut = pool.submit(subprocess.check_call, build_cmd) if build_cmd else None
             cpp_fut.result()
             if pion_fut is not None:
                 pion_fut.result()
@@ -289,9 +303,9 @@ def main() -> None:
             "up-to-date", "0.3.2", "", "", 0
         )
 
-        # 5. Real updater CLI check (when $PIONC is set) confirms the Pion binary builds and runs.
+        # 5. Real updater CLI check (when $PIONC is set or a prebuilt one is given) confirms the Pion binary runs.
         cli_cases = 0
-        if pionc:
+        if pionc or prebuilt is not None:
             ud = tmp / "ud_verify"
             (ud / "updates").mkdir(parents=True)
             (ud / "shell-updates").mkdir(parents=True)

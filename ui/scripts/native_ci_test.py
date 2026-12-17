@@ -19,6 +19,7 @@ if str(SCRIPTS) not in sys.path:
 
 import run_win_ci
 import run_win_tests
+import updater_wire_parity_test
 from cpp_host_harness import with_probes
 from run_win_tests import execute_tasks, linker_flags, resolve_boost_workers, resolve_workers
 
@@ -169,11 +170,17 @@ class NativeCI(unittest.TestCase):
         barrier = threading.Barrier(2, timeout=5.0)
         lane_a_steps: list[tuple[list[str], dict[str, str]]] = []
         lane_b_steps: list[tuple[list[str], dict[str, str]]] = []
+        prebuild_steps: list[tuple[list[str], dict[str, str]]] = []
         lock = threading.Lock()
         smoke_exec = str(self.root / "ui" / "out" / "win_embed_smoke.exe")
 
         def fake_run(cmd, *, env: dict[str, str], cwd=None):
             cmd_list = list(cmd)
+            if cmd_list[:4] == ["mock-pionc", "build", "--locked", "updater/pion/updater"]:
+                # Runs alone: neither lane has started yet.
+                self.assertEqual((lane_a_steps, lane_b_steps), ([], []))
+                prebuild_steps.append((cmd_list, dict(env)))
+                return 0, "updater built\n"
             if len(cmd_list) >= 2 and cmd_list[1] == "ui/scripts/run_win_tests.py":
                 barrier.wait()
                 with lock:
@@ -196,6 +203,14 @@ class NativeCI(unittest.TestCase):
                 mock.patch("sys.stdout", buf):
             rc = run_win_ci.run_win_ci(env, cwd=str(self.root), python_exe="mock-py")
         self.assertEqual(rc, 0)
+
+        # zan-updater was built once, before both lanes, and Lane B runs that binary instead of building it.
+        self.assertEqual(len(prebuild_steps), 1)
+        updater_bin = prebuild_steps[0][0][5]
+        self.assertEqual(prebuild_steps[0][0][4], "-o")
+        self.assertNotIn("ZAN_RUNTIME_INVENTORY_OUT", prebuild_steps[0][1])
+        self.assertEqual(lane_b_steps[0][1].get("ZAN_PREBUILT_UPDATER_BIN"), updater_bin)
+        self.assertFalse(any("ZAN_PREBUILT_UPDATER_BIN" in e for _, e in lane_a_steps))
 
         # Lane B received ZAN_WIN_TEST_WORKERS=3 and cleaned Lane A env vars.
         self.assertEqual(len(lane_b_steps), 1)
@@ -262,6 +277,43 @@ class NativeCI(unittest.TestCase):
             rc = run_win_ci.run_win_ci(env, cwd=str(self.root), python_exe="mock-py")
         self.assertNotEqual(rc, 0)
         self.assertIn("already exists", buf.getvalue())
+
+    def test_run_win_ci_updater_prebuild_failure_starts_no_lane(self):
+        env = self._base_win_ci_env(browser_changed=False)
+        seen: list[list[str]] = []
+
+        def fake_run(cmd, *, env: dict[str, str], cwd=None):
+            seen.append(list(cmd))
+            return 0xC0000005, "pionc crashed\n"
+
+        buf = io.StringIO()
+        with mock.patch.object(run_win_ci, "_run_step", side_effect=fake_run), \
+                mock.patch("sys.stdout", buf):
+            rc = run_win_ci.run_win_ci(env, cwd=str(self.root), python_exe="mock-py")
+        self.assertEqual(rc, 1)
+        self.assertEqual(len(seen), 1)
+        self.assertEqual(seen[0][:4], ["mock-pionc", "build", "--locked", "updater/pion/updater"])
+        self.assertIn("pionc crashed", buf.getvalue())
+        self.assertIn("lanes not started", buf.getvalue())
+
+    def test_updater_parity_prebuilt_binary(self):
+        prebuilt = updater_wire_parity_test.prebuilt_updater_bin
+        build_cmd = updater_wire_parity_test.updater_build_command
+        out = self.root / "zan-updater"
+        for unset in ({}, {"ZAN_PREBUILT_UPDATER_BIN": ""}):
+            self.assertIsNone(prebuilt(unset))
+        self.assertEqual(build_cmd("pionc", None, out)[:3], ["pionc", "build", "--locked"])
+        self.assertEqual(build_cmd("pionc", None, out)[-2:], ["-o", str(out)])
+        self.assertIsNone(build_cmd(None, None, out))
+
+        binary = self.root / "prebuilt-updater"
+        binary.write_bytes(b"MZ")
+        self.assertEqual(prebuilt({"ZAN_PREBUILT_UPDATER_BIN": str(binary)}), binary)
+        self.assertIsNone(build_cmd("pionc", binary, out))
+        # A named binary that is missing (or a directory) fails the test, never skips the CLI check.
+        for bad in (self.root / "missing", self.root):
+            with self.assertRaises(FileNotFoundError):
+                prebuilt({"ZAN_PREBUILT_UPDATER_BIN": str(bad)})
 
     def test_run_win_ci_propagates_lane_b_failure(self):
         env = self._base_win_ci_env(browser_changed=False)
