@@ -197,6 +197,9 @@
       var win = frame.querySelector(".zw");
       win.dataset.step = name;
       win.dataset.space = i >= 2 ? "1" : "0";
+      // A static slide shows one Space. Drop the other list so WebKit
+      // cannot leave it parked over the visible one.
+      win.querySelector(i >= 2 ? ".zw-list.sp0" : ".zw-list.sp1").remove();
       if (i < 3) win.querySelector(".beside").remove();
       if (i !== 4) win.querySelector(".zw-palette").remove();
       captions[i].hidden = false;
