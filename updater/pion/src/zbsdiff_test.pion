@@ -1,0 +1,70 @@
+import "fs"
+import "fs_ops"
+
+test "delta decoder accepts exact output and rejects a smaller configured budget" (w : World) {
+  let dir = mk_tmp(w, "delta-budget")
+  let path = path_join(dir, "message.zst")
+  let out = must_ok(fs_result(fs_ops::create_excl_open_under_nofollow(dir, "message.zst", 384)))
+  let mut offset = 0L
+  let size = must_ok(encode_zstd_section(fn(feed) { feed("hello".to_bytes()) }, fn(chunk) {
+    must_ok(fs_result(out.pwrite(chunk, offset)))
+    offset = offset + chunk.length().to_int64()
+    Ok(())
+  }))
+  must_ok(fs_result(out.close()))
+  let file = must_ok(fs_result(fs_ops::open_ro(path)))
+  let exact = delta_zstd_source(file, 0L, size, 5L)
+  let short = delta_zstd_source(file, 0L, size, 4L)
+  debug_assert(must_ok(exact(8)).to_string() == "hello", "bytes at the limit remain available")
+  debug_assert(must_ok(exact(8)).length() == 0, "exact output permits frame completion")
+  debug_assert(short(8) is Err("delta Zstd output exceeds limit"), "the decoder enforces the stream budget")
+  must_ok(fs_result(file.close()))
+  let _ = fs::remove_all(w, dir)
+}
+
+test "ZBSDIFF1 section boundaries are checked against the file size" {
+  let header = Bytes::new(32)
+  debug_assert(parse_zbsdiff_sections(header, 32L, 4L).is_err(), "missing signature")
+  "ZBSDIFF1".to_bytes().blit_to(header, 0, 0, 8)
+  debug_assert(parse_zbsdiff_sections(header.slice(0, 31), 32L, 4L).is_err(), "incomplete header")
+  delta_put_i64(header, 8, 4L)
+  delta_put_i64(header, 16, 6L)
+  delta_put_i64(header, 24, 3L)
+  debug_assert(parse_zbsdiff_sections(header, 41L, 4L) is Ok(sections) && sections.extra == 0L, "sections fill payload")
+  debug_assert(parse_zbsdiff_sections(header, 40L, 4L).is_err(), "diff section exceeds remaining bytes")
+  debug_assert(parse_zbsdiff_sections(header, 37L, 4L).is_err(), "control section exceeds payload")
+  debug_assert(parse_zbsdiff_sections(header, 41L, 5L).is_err(), "target size must agree")
+}
+
+test "ZBSDIFF1 control budget scales with output and permits seek-only records" {
+  debug_assert(zbsdiff_control_limit(1L) == 65537L, "small output has a fixed allowance")
+  debug_assert(zbsdiff_control_limit(65536L) == 131072L, "budget grows with output")
+  debug_assert(zbsdiff_control_limit(MAX_BUNDLE_BYTES) == MAX_BUNDLE_BYTES, "bundle ceiling applies")
+  debug_assert(validate_zbsdiff_record(0L, 0L, 4L).is_ok(), "seek-only records remain valid")
+  debug_assert(validate_zbsdiff_record(2L, 2L, 4L).is_ok(), "counts can exactly fill the target")
+  debug_assert(validate_zbsdiff_record(2L, 3L, 4L).is_err(), "combined count is bounded")
+  debug_assert(validate_zbsdiff_record(DELTA_INT64_MAX, 1L, 4L).is_err(), "arithmetic stays within bounds")
+  debug_assert(checked_delta_seek(DELTA_INT64_MAX, 1L).is_err(), "source offset overflow is rejected")
+}
+
+test "delta stream counts output across reads against the control allowance" (w : World) {
+  let dir = mk_tmp(w, "delta-control-budget")
+  let messages = Bytes::new(65538)
+  for i in 0..<messages.length() { messages[i] = (i % 251 + 1).to_byte() }
+  let name = "messages.zst"
+  let out = must_ok(fs_result(fs_ops::create_excl_open_under_nofollow(dir, name, 384)))
+  let mut offset = 0L
+  let size = must_ok(encode_zstd_section(fn(feed) { feed(messages) }, fn(chunk) {
+    must_ok(fs_result(out.pwrite(chunk, offset)))
+    offset = offset + chunk.length().to_int64()
+    Ok(())
+  }))
+  must_ok(fs_result(out.close()))
+  let file = must_ok(fs_result(fs_ops::open_ro(path_join(dir, name))))
+  let read = delta_zstd_source(file, 0L, size, zbsdiff_control_limit(1L))
+  debug_assert(must_ok(read_delta_exact(read, 65536)).length() == 65536, "first chunk fits")
+  debug_assert(must_ok(read_delta_exact(read, 1)).length() == 1, "last in-budget byte fits")
+  debug_assert(read(1) is Err("delta Zstd output exceeds limit"), "the next byte exceeds the cumulative limit")
+  must_ok(fs_result(file.close()))
+  let _ = fs::remove_all(w, dir)
+}

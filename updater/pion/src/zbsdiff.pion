@@ -1,0 +1,262 @@
+///| Zan's ZBSDIFF1 layout has three independent Zstd streams.
+import "fs_ops"
+import "zstd"
+
+let ZBSDIFF_HEADER_BYTES : Int64 = 32L
+let ZBSDIFF_RECORD_BYTES : Int = 24
+let DELTA_CHUNK : Int = 65536
+let DELTA_INT64_MAX : Int64 = 9223372036854775807L
+
+fn delta_zstd_source(
+  file : fs_ops::File, start : Int64, length : Int64, max_output : Int64,
+) -> (Int) -> Result[Bytes, String] {
+  let decoder = zstd::ZstdStreamDecoder::new()
+  let empty = Bytes::new(0)
+  let mut offset = start
+  let mut more = false
+  let end = start + length
+  fn(want : Int) -> Result[Bytes, String] {
+    if length == 0L || want <= 0 { return Ok(empty) }
+    let count = if want < DELTA_CHUNK { want } else { DELTA_CHUNK }
+    while true {
+      let encoded = if more { empty } else {
+        let remaining = end - offset
+        if remaining == 0L {
+          archive_result(decoder.finish(), zstd::zstd_error_to_string)?
+          return Ok(empty)
+        }
+        let take = if remaining < DELTA_CHUNK.to_int64() { remaining.to_int() } else { DELTA_CHUNK }
+        let chunk = fs_result(file.read_at(offset, take))?
+        if chunk.length() == 0 { return Err("truncated delta source") }
+        offset = offset + chunk.length().to_int64()
+        chunk
+      }
+      // The upstream limits struct uses Int for total output. The archive
+      // limit exceeds Int, so account with the decoder's Int64 total.
+      let remaining = max_output - decoder.total_out()
+      let emit = if remaining < count.to_int64() { remaining.to_int() + 1 } else { count }
+      let part = archive_result(decoder.decode(encoded, emit, emit), zstd::zstd_error_to_string)?
+      if decoder.total_out() > max_output { return Err("delta Zstd output exceeds limit") }
+      more = part.has_more
+      if part.data.length() > 0 { return Ok(part.data) }
+    }
+    Ok(empty)
+  }
+}
+
+fn read_delta_exact(read : (Int) -> Result[Bytes, String], count : Int) -> Result[Bytes, String] {
+  let first = read(count)?
+  if first.length() == count { return Ok(first) }
+  let bytes = Bytes::new(count)
+  first.blit_to(bytes, 0, 0, first.length())
+  let mut offset = first.length()
+  while offset < count {
+    let chunk = read(count - offset)?
+    let size = chunk.length()
+    if size == 0 { return Err("truncated ZBSDIFF1 record or payload") }
+    chunk.blit_to(bytes, 0, offset, size)
+    offset = offset + size
+  }
+  Ok(bytes)
+}
+
+fn delta_i64_at(buf : Bytes, offset : Int) -> Int64 {
+  let mut value = 0UL
+  for i in 0..<8 { value = value | (buf[offset + i].to_int().to_int64().reinterpret_as_uint64() << (8 * i)) }
+  value.reinterpret_as_int64()
+}
+
+fn delta_put_i64(buf : Bytes, offset : Int, value : Int64) -> Unit {
+  let bits = value.reinterpret_as_uint64()
+  for i in 0..<8 { buf[offset + i] = ((bits >> (8 * i)) & 255UL).to_int().to_byte() }
+}
+
+fn checked_delta_seek(position : Int64, step : Int64) -> Result[Int64, String] {
+  let min : Int64 = -9223372036854775807L - 1L
+  if (step > 0L && position > DELTA_INT64_MAX - step) || (step < 0L && position < min - step) {
+    return Err("ZBSDIFF1 source offset overflow")
+  }
+  Ok(position + step)
+}
+
+fn add_zbsdiff_old_bytes(old : fs_ops::File, offset : Int64, bytes : Bytes) -> Result[Unit, String] {
+  let count = bytes.length().to_int64()
+  let size = old.size_at_open()
+  if offset >= size || offset <= 0L - count { return Ok(()) }
+  let skip = if offset < 0L { 0L - offset } else { 0L }
+  let at = offset + skip
+  let limit = if size - at < count - skip { size - at } else { count - skip }
+  let old_bytes = fs_result(old.read_at(at, limit.to_int()))?
+  if old_bytes.length().to_int64() != limit { return Err("truncated ZBSDIFF1 source file") }
+  for i in 0..<old_bytes.length() {
+    let j = skip.to_int() + i
+    bytes[j] = ((bytes[j].to_int() + old_bytes[i].to_int()) & 255).to_byte()
+  }
+  Ok(())
+}
+
+fn delta_chunk_length(remaining : Int64) -> Int {
+  if remaining < DELTA_CHUNK.to_int64() { remaining.to_int() } else { DELTA_CHUNK }
+}
+
+struct ZbsdiffSections {
+  ctrl : Int64
+  diff : Int64
+  extra : Int64
+}
+
+fn parse_zbsdiff_sections(header : Bytes, patch_size : Int64, expected_size : Int64) -> Result[ZbsdiffSections, String] {
+  if patch_size < ZBSDIFF_HEADER_BYTES || header.length().to_int64() != ZBSDIFF_HEADER_BYTES ||
+  header.slice(0, 8).to_string() != "ZBSDIFF1" {
+    return Err("invalid ZBSDIFF1 header")
+  }
+  let size = delta_i64_at(header, 8)
+  let ctrl = delta_i64_at(header, 16)
+  let diff = delta_i64_at(header, 24)
+  let payload = patch_size - ZBSDIFF_HEADER_BYTES
+  if size < 0L || size > MAX_BUNDLE_BYTES || size != expected_size || ctrl < 0L || diff < 0L ||
+  ctrl > payload || diff > payload - ctrl {
+    return Err("invalid ZBSDIFF1 section lengths or target size")
+  }
+  Ok(ZbsdiffSections::{ ctrl, diff, extra: payload - ctrl - diff })
+}
+
+fn zbsdiff_control_limit(size : Int64) -> Int64 {
+  let limit = size + 65536L
+  if limit < MAX_BUNDLE_BYTES { limit } else { MAX_BUNDLE_BYTES }
+}
+
+fn validate_zbsdiff_record(add : Int64, copy : Int64, remaining : Int64) -> Result[Unit, String] {
+  if add < 0L || copy < 0L || add > remaining || copy > remaining - add {
+    return Err("ZBSDIFF1 control record exceeds target size")
+  }
+  Ok(())
+}
+
+fn apply_zbsdiff(
+  old : fs_ops::File,
+  patch : fs_ops::File,
+  expected_size : Int64,
+  write : (Bytes) -> Result[Unit, String],
+) -> Result[Int64, String] {
+  let patch_size = fs_result(patch.size())?
+  let header = fs_result(patch.read_at(0L, ZBSDIFF_HEADER_BYTES.to_int()))?
+  let sections = parse_zbsdiff_sections(header, patch_size, expected_size)?
+  // A seek-only record still consumes 24 bytes of the control budget.
+  let ctrl = delta_zstd_source(patch, ZBSDIFF_HEADER_BYTES, sections.ctrl, zbsdiff_control_limit(expected_size))
+  let diff_at = ZBSDIFF_HEADER_BYTES + sections.ctrl
+  let diff = delta_zstd_source(patch, diff_at, sections.diff, expected_size)
+  let extra = delta_zstd_source(patch, diff_at + sections.diff, sections.extra, expected_size)
+  let mut old_pos = 0L
+  let mut made = 0L
+  while made < expected_size {
+    let record = read_delta_exact(ctrl, ZBSDIFF_RECORD_BYTES)?
+    let add = delta_i64_at(record, 0)
+    let copy = delta_i64_at(record, 8)
+    let seek = delta_i64_at(record, 16)
+    validate_zbsdiff_record(add, copy, expected_size - made)?
+    let mut left = add
+    while left > 0L {
+      let count = delta_chunk_length(left)
+      let chunk = read_delta_exact(diff, count)?
+      add_zbsdiff_old_bytes(old, old_pos, chunk)?
+      write(chunk)?
+      let step = count.to_int64()
+      old_pos = checked_delta_seek(old_pos, step)?
+      left = left - step
+    }
+    left = copy
+    while left > 0L {
+      let count = delta_chunk_length(left)
+      write(read_delta_exact(extra, count)?)?
+      left = left - count.to_int64()
+    }
+    made = made + add + copy
+    old_pos = checked_delta_seek(old_pos, seek)?
+  }
+  if ctrl(1)?.length() != 0 || diff(1)?.length() != 0 || extra(1)?.length() != 0 {
+    return Err("unexpected decoded bytes after ZBSDIFF1 target")
+  }
+  Ok(made)
+}
+
+fn encode_zstd_section(
+  feed : ((Bytes) -> Result[Unit, String]) -> Result[Unit, String],
+  write : (Bytes) -> Result[Unit, String],
+) -> Result[Int64, String] {
+  let encoder = archive_result(zstd::ZstdStreamEncoder::new(4, true), zstd::zstd_error_to_string)?
+  let mut written = 0L
+  feed(fn(chunk : Bytes) -> Result[Unit, String] {
+    let encoded = archive_result(encoder.write(chunk), zstd::zstd_error_to_string)?
+    write(encoded)?
+    written = written + encoded.length().to_int64()
+    Ok(())
+  })?
+  let trailer = archive_result(encoder.finish(), zstd::zstd_error_to_string)?
+  write(trailer)?
+  Ok(written + trailer.length().to_int64())
+}
+
+// Control records separate byte subtraction spans from the source seeks
+// that move between them. Sections are emitted in wire order.
+fn build_zbsdiff(old : fs_ops::File, target : fs_ops::File, patch : fs_ops::File) -> Result[Int64, String] {
+  let spans = plan_delta_spans(old, target)?
+  let size = target.size_at_open()
+  let old_size = old.size_at_open()
+  let mut offset = ZBSDIFF_HEADER_BYTES
+  let write = fn(chunk : Bytes) -> Result[Unit, String] {
+    fs_result(patch.pwrite(chunk, offset))?
+    offset = offset + chunk.length().to_int64()
+    Ok(())
+  }
+  let ctrl_size = encode_zstd_section(fn(feed) {
+    if spans.length() > 0 && spans[0].old_at != 0L {
+      let initial = Bytes::new(ZBSDIFF_RECORD_BYTES)
+      delta_put_i64(initial, 16, spans[0].old_at)
+      feed(initial)?
+    }
+    for i in 0..<spans.length() {
+      let span = spans[i]
+      let end = span.old_at + span.length
+      let seek = if i + 1 < spans.length() { spans[i + 1].old_at - end } else { 0L }
+      let record = Bytes::new(ZBSDIFF_RECORD_BYTES)
+      delta_put_i64(record, 0, span.length)
+      delta_put_i64(record, 16, seek)
+      feed(record)?
+    }
+    Ok(())
+  }, write)?
+  let diff_size = encode_zstd_section(fn(feed) {
+    let mut target_at = 0L
+    for span in spans {
+      let mut old_at = span.old_at
+      let mut remaining = span.length
+      while remaining > 0L {
+        let count = delta_chunk_length(remaining)
+        let current = fs_result(target.read_at(target_at, count))?
+        if current.length() != count { return Err("delta target changed during read") }
+        if old_at < old_size {
+          let available = old_size - old_at
+          let read_count = if available < count.to_int64() { available.to_int() } else { count }
+          let previous = fs_result(old.read_at(old_at, read_count))?
+          if previous.length() != read_count { return Err("delta source changed during read") }
+          for i in 0..<read_count { current[i] = ((current[i].to_int() - previous[i].to_int()) & 255).to_byte() }
+        }
+        feed(current)?
+        let step = count.to_int64()
+        old_at = old_at + step
+        target_at = target_at + step
+        remaining = remaining - step
+      }
+    }
+    Ok(())
+  }, write)?
+  let _ = encode_zstd_section(fn(_) { Ok(()) }, write)?
+  let header = Bytes::new(ZBSDIFF_HEADER_BYTES.to_int())
+  "ZBSDIFF1".to_bytes().blit_to(header, 0, 0, 8)
+  delta_put_i64(header, 8, size)
+  delta_put_i64(header, 16, ctrl_size)
+  delta_put_i64(header, 24, diff_size)
+  fs_result(patch.pwrite(header, 0L))?
+  Ok(offset)
+}

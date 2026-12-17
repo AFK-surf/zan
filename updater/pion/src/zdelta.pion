@@ -1,0 +1,321 @@
+///| Streaming Zan zdelta-v1 archive and verified reconstruction.
+import "crypto"
+import "fs"
+import "fs_ops"
+import "json"
+import "strs"
+import "tar"
+import "zstd"
+
+let DELTA_FORMAT : String = "zdelta-v1"
+let DELTA_MANIFEST : String = "delta-manifest.json"
+let DELTA_MAX_MANIFEST : Int64 = 16777216L
+
+struct DeltaEntry {
+  path : String
+  op : String
+  executable : Bool
+  link_target : String
+  from_path : String
+  from_sha : String
+  to_sha : String
+  to_size : Int64
+  payload : String
+}
+
+struct DeltaManifest {
+  platform : String
+  from_version : String
+  to_version : String
+  from_tree : String
+  to_tree : String
+  entries : Array[DeltaEntry]
+}
+
+fn parse_delta_entry(fields : Array[json::JsonField]) -> Result[DeltaEntry, String] {
+  let path = obj_str(fields, "path")?
+  let op = obj_str(fields, "op")?
+  validate_bundle_path(path, false)?
+  let entry = DeltaEntry::{
+    path, op,
+    executable: obj_bool(fields, "executable")?,
+    link_target: obj_str(fields, "linkTarget")?,
+    from_path: obj_str(fields, "fromPath")?,
+    from_sha: obj_str(fields, "fromSha256")?,
+    to_sha: obj_str(fields, "toSha256")?,
+    to_size: obj_i64(fields, "toSize")?,
+    payload: obj_str(fields, "payloadKey")?,
+  }
+  match op {
+    "dir" => ()
+    "symlink" => validate_bundle_link(path, entry.link_target)?
+    "copy" | "patch" | "add" => {
+      validate_sha256(entry.to_sha)?
+      if entry.to_size < 0L || entry.to_size > MAX_BUNDLE_BYTES { return Err("invalid delta output size: " + path) }
+      if op != "add" { validate_bundle_path(entry.from_path, false)? }
+      if op == "patch" { validate_sha256(entry.from_sha)? }
+      if op != "copy" { validate_bundle_path(entry.payload, false)? }
+    }
+    _ => return Err("unknown delta operation: " + op)
+  }
+  Ok(entry)
+}
+
+fn parse_delta_manifest(raw : String) -> Result[DeltaManifest, String] {
+  let fields = parse_json_obj(raw)?
+  if obj_str(fields, "format")? != DELTA_FORMAT { return Err("unsupported delta archive format") }
+  let entries : Array[DeltaEntry] = []
+  for field in fields {
+    if field.key == "entries" {
+      match field.value {
+        json::JsonValue::JArr(values) => {
+          for value in values {
+            match value {
+              json::JsonValue::JObj(item) => entries.push(parse_delta_entry(item)?)
+              _ => return Err("invalid delta manifest entry")
+            }
+          }
+        }
+        _ => return Err("expected delta manifest entries")
+      }
+    }
+  }
+  let from_tree = obj_str(fields, "fromTreeSha256")?
+  let to_tree = obj_str(fields, "toTreeSha256")?
+  validate_sha256(from_tree)?
+  validate_sha256(to_tree)?
+  Ok(DeltaManifest::{
+    platform: obj_str(fields, "platform")?,
+    from_version: obj_str(fields, "fromVersion")?,
+    to_version: obj_str(fields, "toVersion")?,
+    from_tree, to_tree, entries,
+  })
+}
+
+fn marshal_delta_manifest(manifest : DeltaManifest) -> String {
+  let fields : Array[json::JsonField] = []
+  jf_s(fields, "format", DELTA_FORMAT)
+  jf_s(fields, "platform", manifest.platform)
+  jf_s(fields, "fromVersion", manifest.from_version)
+  jf_s(fields, "toVersion", manifest.to_version)
+  jf_s(fields, "fromTreeSha256", manifest.from_tree)
+  jf_s(fields, "toTreeSha256", manifest.to_tree)
+  let entries : Array[json::JsonValue] = []
+  for entry in manifest.entries {
+    let row : Array[json::JsonField] = []
+    jf_s(row, "path", entry.path)
+    jf_s(row, "op", entry.op)
+    jf_b_opt(row, "executable", entry.executable)
+    jf_s_opt(row, "linkTarget", entry.link_target)
+    jf_s_opt(row, "fromPath", entry.from_path)
+    jf_s_opt(row, "fromSha256", entry.from_sha)
+    jf_s_opt(row, "toSha256", entry.to_sha)
+    jf_i_opt(row, "toSize", entry.to_size)
+    jf_s_opt(row, "payloadKey", entry.payload)
+    entries.push(json::JsonValue::JObj(row))
+  }
+  fields.push(json::field("entries", json::JsonValue::JArr(entries)))
+  json::stringify(json::JsonValue::JObj(fields))
+}
+
+fn regular_delta_member(header : tar::Header) -> Bool {
+  header.typeflag == tar::type_reg() || header.typeflag == tar::type_reg_a()
+}
+
+fn stream_delta_file(file : fs_ops::File, size : Int64, write : (Bytes) -> Result[Unit, String]) -> Result[Int64, String] {
+  let mut at = 0L
+  while at < size {
+    let chunk = fs_result(file.read_at(at, delta_chunk_length(size - at)))?
+    if chunk.length() == 0 { return Err("truncated delta file") }
+    write(chunk)?
+    at = at + chunk.length().to_int64()
+  }
+  Ok(at)
+}
+
+fn write_delta_entry(
+  stage : BundleExtraction, entry : DeltaEntry,
+  stream : ((Bytes) -> Result[Unit, String]) -> Result[Int64, String],
+) -> Result[Unit, String] {
+  write_archive_file(stage, entry.path, entry.to_size, entry.executable, fn(file : fs_ops::File) -> Result[Int64, String] {
+    let digest = crypto::Sha256::new()
+    let mut written = 0L
+    let count = stream(fn(chunk : Bytes) -> Result[Unit, String] {
+      if chunk.length().to_int64() > entry.to_size - written { return Err("delta file exceeded signed size: " + entry.path) }
+      fs_result(file.pwrite(chunk, written))?
+      digest.update_slice(chunk, 0, chunk.length())
+      written = written + chunk.length().to_int64()
+      Ok(())
+    })?
+    if count != written || digest.finalize_hex() != entry.to_sha { return Err("delta file digest mismatch: " + entry.path) }
+    Ok(written)
+  })
+}
+
+fn copy_delta_entry(old_root : String, stage : BundleExtraction, entry : DeltaEntry) -> Result[Unit, String] {
+  let old = fs_result(fs_ops::open_ro_under_nofollow(old_root, entry.from_path))?
+  let result = write_delta_entry(stage, entry, fn(write) {
+    if old.size_at_open() != entry.to_size { return Err("delta source size changed: " + entry.from_path) }
+    stream_delta_file(old, entry.to_size, write)
+  })
+  let closed = fs_result(old.close())
+  result?
+  closed
+}
+
+fn validate_delta_patch_budget(remaining : Int64, output_size : Int64, patch_size : Int64) -> Result[Unit, String] {
+  if output_size > remaining { return Err("delta output exceeds remaining bundle budget") }
+  if patch_size < ZBSDIFF_HEADER_BYTES { return Err("delta patch is shorter than its header") }
+  // The temporary patch and its reconstructed file coexist on disk.
+  if patch_size > remaining - output_size { return Err("delta patch exceeds remaining scratch budget") }
+  Ok(())
+}
+
+fn patch_delta_entry(
+  old_root : String, stage : BundleExtraction, entry : DeltaEntry,
+  scratch : String, archive : tar::StreamReader, size : Int64,
+) -> Result[Unit, String] {
+  validate_delta_patch_budget(MAX_BUNDLE_BYTES - stage.size, entry.to_size, size)?
+  let name = "delta.patch"
+  let patch = fs_result(fs_ops::create_excl_open_under_nofollow(scratch, name, 384))?
+  let mut copied = 0L
+  let streamed = archive_result(archive.copy_data(fn(chunk : Bytes) -> Result[Unit, String] {
+    fs_result(patch.pwrite(chunk, copied))?
+    copied = copied + chunk.length().to_int64()
+    Ok(())
+  }, DELTA_CHUNK), tar::error_message)
+  let result = match streamed {
+    Ok(n) if n == size => write_delta_entry(stage, entry, fn(write) {
+      let old = fs_result(fs_ops::open_ro_under_nofollow(old_root, entry.from_path))?
+      let applied = apply_zbsdiff(old, patch, entry.to_size, write)
+      let closed = fs_result(old.close())
+      let count = applied?
+      closed?
+      Ok(count)
+    })
+    Ok(_) => Err("truncated delta patch")
+    Err(e) => Err(e)
+  }
+  let closed = fs_result(patch.close())
+  let deleted = fs_result(fs_ops::unlink_under_nofollow(scratch, name))
+  result?
+  closed?
+  deleted
+}
+
+fn index_delta_payloads(entries : Array[DeltaEntry]) -> Result[Map[String, DeltaEntry], String] {
+  let by_payload : Map[String, DeltaEntry] = Map()
+  let targets : Map[String, Bool] = Map()
+  for entry in entries {
+    let folded = strs::to_lower(entry.path)
+    if targets.contains(folded) { return Err("duplicate delta target: " + entry.path) }
+    targets[folded] = true
+    if entry.op == "patch" || entry.op == "add" {
+      if by_payload.contains(entry.payload) { return Err("duplicate delta payload key: " + entry.payload) }
+      by_payload[entry.payload] = entry
+    }
+  }
+  Ok(by_payload)
+}
+
+fn reconstruct_delta(
+  w : World, old_root : String, input : fs_ops::File, stage : BundleExtraction,
+  scratch : String, expected_tree : String,
+) -> Result[String, String] {
+  let read = delta_zstd_source(input, 0L, input.size_at_open(), MAX_BUNDLE_BYTES + 536870912L)
+  let archive = tar::StreamReader::with_limits(read, tar::Limits::{ ..tar::Limits::streaming(), max_entry_size: MAX_BUNDLE_BYTES })
+  let first = match archive_result(archive.next(), tar::error_message)? {
+    Some(header) => header
+    None => return Err("delta manifest is missing")
+  }
+  if first.name != DELTA_MANIFEST || !regular_delta_member(first) || first.size <= 0L ||
+  first.size > DELTA_MAX_MANIFEST || archive.is_sparse() { return Err("invalid first delta archive member") }
+  let manifest = parse_delta_manifest(archive_result(archive.read_data(), tar::error_message)?.to_string())?
+  if manifest.to_tree != expected_tree { return Err("delta target does not match signed tree digest") }
+  let installed = scan_bundle_tree(w, old_root, manifest.platform, installed=true)?
+  if installed.sha256 != manifest.from_tree { return Err("delta source tree digest mismatch") }
+  let sources : Map[String, String] = Map()
+  for entry in installed.entries {
+    if entry.kind is fs_ops::FileKind::File { sources[entry.path] = entry.sha256 }
+  }
+  let by_payload = index_delta_payloads(manifest.entries)?
+  for entry in manifest.entries {
+    record_archive_path(stage, entry.path)?
+    match entry.op {
+      "dir" => ensure_archive_dirs(stage, entry.path, true)?
+      "symlink" => {
+        ensure_archive_dirs(stage, entry.path, false)?
+        stage.links.push((entry.path, entry.link_target))
+      }
+      "copy" => copy_delta_entry(old_root, stage, entry)?
+      "patch" => {
+        if sources.get(entry.from_path).unwrap_or("") != entry.from_sha {
+          return Err("delta original file digest mismatch: " + entry.from_path)
+        }
+      }
+      _ => ()
+    }
+  }
+  let applied : Map[String, Bool] = Map()
+  while true {
+    let header = match archive_result(archive.next(), tar::error_message)? {
+      Some(header) => header
+      None => break
+    }
+    let entry = match by_payload.get(header.name) {
+      Some(entry) => entry
+      None => return Err("undeclared delta payload: " + header.name)
+    }
+    if applied.contains(header.name) || !regular_delta_member(header) || archive.is_sparse() {
+      return Err("invalid or repeated delta payload: " + header.name)
+    }
+    if entry.op == "add" {
+      if header.size != entry.to_size { return Err("delta add size mismatch: " + entry.path) }
+      write_delta_entry(stage, entry, fn(write) {
+        archive_result(archive.copy_data(write, DELTA_CHUNK), tar::error_message)
+      })?
+    } else {
+      patch_delta_entry(old_root, stage, entry, scratch, archive, header.size)?
+    }
+    applied[header.name] = true
+  }
+  if applied.length() != by_payload.length() { return Err("missing declared delta payload") }
+  while read(DELTA_CHUNK)?.length() != 0 {}
+  for link in stage.links {
+    let (rel, target) = link
+    fs_result(fs_ops::symlink(target, path_join(stage.root, rel)))?
+  }
+  let actual = scan_bundle_tree(w, stage.root, manifest.platform)?.sha256
+  if actual != expected_tree { return Err("reconstructed delta tree digest mismatch") }
+  Ok(actual)
+}
+
+pub fn apply_release_delta(w : World, old_root : String, path : String, dst : String, expected_tree : String) -> Result[String, String] {
+  validate_sha256(expected_tree)?
+  let dst = clean_path(dst)
+  let parent = path_dir(dst)
+  let input = fs_result(fs_ops::open_ro(path))?
+  let result = match fs::create_temp_dir(w, parent, ".zan-delta-*") {
+    Err(e) => Err(e.message)
+    Ok(scratch) => {
+      let temporary = apply_delta_in_scratch(w, old_root, input, scratch, dst, expected_tree)
+      let _ = fs::remove_all(w, scratch)
+      temporary
+    }
+  }
+  let closed = fs_result(input.close())
+  let digest = result?
+  closed?
+  Ok(digest)
+}
+
+fn apply_delta_in_scratch(
+  w : World, old_root : String, input : fs_ops::File, scratch : String, dst : String, expected : String,
+) -> Result[String, String] {
+  let root = path_join(scratch, "candidate")
+  fs_result(fs_ops::mkdir_mode(root, 448))?
+  let stage = BundleExtraction::{ root, paths: Map(), directories: Map(), links: [], size: 0L }
+  let digest = reconstruct_delta(w, old_root, input, stage, scratch, expected)?
+  publish_archive_tree(w, root, dst)?
+  Ok(digest)
+}

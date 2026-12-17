@@ -1,0 +1,47 @@
+import "fs"
+import "fs_ops"
+
+test "delta patch scratch budget includes the pending output file" {
+  debug_assert(validate_delta_patch_budget(100L, 65L, 35L).is_ok(), "combined size fits exactly")
+  debug_assert(validate_delta_patch_budget(100L, 101L, 32L) is Err("delta output exceeds remaining bundle budget"), "output must fit")
+  debug_assert(validate_delta_patch_budget(100L, 65L, 31L) is Err("delta patch is shorter than its header"), "patch must contain the header")
+  debug_assert(validate_delta_patch_budget(100L, 65L, 36L) is Err("delta patch exceeds remaining scratch budget"), "combined size must fit")
+}
+
+fn plain_delta_entry() -> DeltaEntry {
+  DeltaEntry::{
+    path: "report.txt", op: "add", executable: false, link_target: "",
+    from_path: "", from_sha: "", to_sha: sha_repeat("a"), to_size: 1L, payload: "file.bin",
+  }
+}
+
+test "delta entry and payload metadata reject ambiguous or missing names" {
+  let file = plain_delta_entry()
+  debug_assert(index_delta_payloads([file, DeltaEntry::{ ..file, path: "Report.txt" }]).is_err(), "case collisions reject")
+  debug_assert(index_delta_payloads([file, DeltaEntry::{ ..file, path: "other.txt" }]).is_err(), "payload keys are unique")
+  let unnamed = must_ok(parse_json_obj("{\"op\":\"dir\"}"))
+  let unlinked = must_ok(parse_json_obj("{\"path\":\"link\",\"op\":\"symlink\"}"))
+  debug_assert(parse_delta_entry(unnamed).is_err(), "entries need a path")
+  debug_assert(parse_delta_entry(unlinked).is_err(), "links need a target")
+}
+
+test "delta missing a declared file preserves the destination and removes scratch" (w : World) {
+  let tmp = mk_tmp(w, "delta-missing-file")
+  let old = path_join(tmp, "installed")
+  must_ok(io_result(fs::create_dir_all(w, old)))
+  let old_tree = must_ok(scan_bundle_tree(w, old, "darwin-arm64")).sha256
+  let manifest = DeltaManifest::{
+    platform: "darwin-arm64", from_version: "0.5.4", to_version: "0.5.5",
+    from_tree: old_tree, to_tree: old_tree, entries: [plain_delta_entry()],
+  }
+  let patch = must_ok(io_result(fs::create_temp(w, tmp, "delta-*.zdelta")))
+  must_ok(write_delta_archive(w, patch, old, tmp, manifest, []))
+  must_ok(io_result(fs::close(w, patch)))
+  let destination = path_join(tmp, "new")
+  debug_assert(apply_release_delta(w, old, patch.path, destination, old_tree) is Err("missing declared delta payload"), "missing file rejects")
+  debug_assert(fs::stat(w, destination).is_err(), "destination was never published")
+  for entry in must_ok(fs_result(fs_ops::read_dir(tmp))) {
+    debug_assert(!entry.name.starts_with(".zan-delta-"), "scratch was removed")
+  }
+  let _ = fs::remove_all(w, tmp)
+}
