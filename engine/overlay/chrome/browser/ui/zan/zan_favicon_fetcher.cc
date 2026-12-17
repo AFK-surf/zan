@@ -51,7 +51,7 @@ SkBitmap DecodeAndResizeLocalOnPool(scoped_refptr<base::RefCountedMemory> data) 
 
 constexpr net::NetworkTrafficAnnotationTag kTrafficTag =
     net::DefineNetworkTrafficAnnotation("zan_sidebar_favicon_fetch", R"(
-      semantics { sender: "Zan Sidebar Favicon Fetcher" description: "Direct-origin unauthenticated favicon fetch for uncached Essentials/Folders." trigger: "Opening a Profile with uncached Essentials or Pinned Folders." data: "None (credentials omitted)." destination: WEBSITE internal { contacts { owners: "//chrome/browser/ui/zan/BUILD.gn" } } user_data { type: NONE } last_reviewed: "2026-12-16" }
+      semantics { sender: "Zan Sidebar Favicon Fetcher" description: "Direct-origin unauthenticated favicon fetch for uncached Essentials/Folders." trigger: "Opening a Profile with uncached Essentials or expanded Folders, or expanding a Folder." data: "None (credentials omitted)." destination: WEBSITE internal { contacts { owners: "//chrome/browser/ui/zan/BUILD.gn" } } user_data { type: NONE } last_reviewed: "2026-12-16" }
       policy { cookies_allowed: NO setting: "Only runs for saved Favorites/Folders in non-OTR profiles." policy_exception_justification: "Direct-origin icon fetch only." })");
 
 }  // namespace

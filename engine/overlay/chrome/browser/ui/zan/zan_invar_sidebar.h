@@ -477,7 +477,7 @@ class ZanInvarSidebar : public TabStripModelObserver,
   void EnsureFaviconFetcher();
   void OnAsyncFaviconPushed();
   void SyncAllOpenTabFavicons();
-  void PrefetchStoredFavicons();
+  void PrefetchStoredFavicons(const base::ListValue* previous_folders = nullptr);
   void PrefetchFaviconsForMatchList(const base::ListValue& matches);
   void DetachSurface();
 

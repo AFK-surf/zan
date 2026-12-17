@@ -385,6 +385,99 @@ class ExtensionIconFlightTracker {
   std::unordered_map<std::string, uint64_t> in_flight_;
 };
 
+inline constexpr size_t kMaxFolderFaviconPrefetches =
+    kMaxQueuedRemoteFaviconFetches;
+inline constexpr size_t kMaxArchivedFaviconPrefetches = 16;
+
+struct StoredFaviconHost {
+  std::vector<std::string> urls;
+  std::vector<std::string> remote_urls;
+};
+using StoredFaviconHosts = std::unordered_map<std::string, StoredFaviconHost>;
+
+struct FaviconPrefetchFolder {
+  bool in_active_space;
+  bool collapsed;
+  bool newly_expanded;
+  std::vector<std::string_view> urls;
+};
+
+struct StoredFaviconPrefetchPlan {
+  struct Request {
+    std::string_view url;
+    bool allow_remote;
+  };
+
+  StoredFaviconHosts stored_hosts;
+  std::vector<Request> requests;
+};
+
+// URL views borrow from the caller's validated URL strings. Archived entries
+// are oldest first, with empty slots for invalid entries.
+inline StoredFaviconPrefetchPlan PlanStoredFaviconPrefetch(
+    std::span<const std::string_view> favorites,
+    std::span<const FaviconPrefetchFolder> folders,
+    std::span<const std::string_view> archived) {
+  StoredFaviconPrefetchPlan plan;
+  std::unordered_set<std::string> requested_hosts;
+  auto add_stored = [&](std::string_view url, bool allow_remote,
+                       bool within_budget) {
+    std::string host = NormalizeFaviconHostKey(url);
+    if (host.empty()) {
+      return false;
+    }
+    auto& stored = plan.stored_hosts[host];
+    stored.urls.emplace_back(url);
+    if (allow_remote) {
+      stored.remote_urls.emplace_back(url);
+      if (within_budget && requested_hosts.insert(std::move(host)).second) {
+        plan.requests.push_back({url, true});
+        return true;
+      }
+    }
+    return false;
+  };
+
+  for (std::string_view url : favorites) {
+    add_stored(url, /*allow_remote=*/true, /*within_budget=*/true);
+  }
+
+  // Within each Space priority, a just-opened folder enters the batch before
+  // already expanded siblings can fill it.
+  std::array<std::vector<const FaviconPrefetchFolder*>, 4> expanded;
+  for (const auto& folder : folders) {
+    if (folder.collapsed) {
+      for (std::string_view url : folder.urls) {
+        add_stored(url, /*allow_remote=*/false, /*within_budget=*/false);
+      }
+      continue;
+    }
+    const size_t priority = (folder.in_active_space ? 0 : 2) +
+                            (folder.newly_expanded ? 0 : 1);
+    expanded[priority].push_back(&folder);
+  }
+  size_t remaining = kMaxFolderFaviconPrefetches;
+  for (const auto& bucket : expanded) {
+    for (const auto* folder : bucket) {
+      for (std::string_view url : folder->urls) {
+        if (add_stored(url, /*allow_remote=*/true, remaining > 0)) {
+          --remaining;
+        }
+      }
+    }
+  }
+
+  const auto recent = archived.last(
+      std::min(archived.size(), kMaxArchivedFaviconPrefetches));
+  for (auto it = recent.rbegin(); it != recent.rend(); ++it) {
+    std::string host = NormalizeFaviconHostKey(*it);
+    if (!host.empty() && requested_hosts.insert(std::move(host)).second) {
+      plan.requests.push_back({*it, false});
+    }
+  }
+  return plan;
+}
+
 class FaviconPrefetchTracker {
  public:
   bool TryStart(const std::string& hk, bool allow_remote, const std::string& remote_url, int64_t now_ms) {
@@ -424,25 +517,52 @@ class FaviconPrefetchTracker {
     failed_[hk] = FailedEntry{now_ms + cooldown_ms, tried_remote};
     return {};
   }
-  void ReconcileStoredUrls(std::unordered_map<std::string, std::vector<std::string>> next) {
-    for (auto& [hk, urls] : next) {
-      std::sort(urls.begin(), urls.end()); urls.erase(std::unique(urls.begin(), urls.end()), urls.end());
-      auto it = last_stored_.find(hk);
-      if (it == last_stored_.end() || it->second != urls) {
+  void ReconcileStoredUrls(StoredFaviconHosts next) {
+    auto sort_unique = [](std::vector<std::string>& urls) {
+      std::sort(urls.begin(), urls.end());
+      urls.erase(std::unique(urls.begin(), urls.end()), urls.end());
+    };
+    for (auto& [hk, stored] : next) {
+      sort_unique(stored.urls);
+      sort_unique(stored.remote_urls);
+      const auto previous = last_stored_.find(hk);
+      const bool new_host = previous == last_stored_.end();
+      if (new_host || previous->second.urls != stored.urls) {
         failed_.erase(hk);
-        if (auto fi = in_flight_.find(hk); fi != in_flight_.end()) {
-          fi->second.retry_on_fail = !urls.empty(); fi->second.pending_remote_url.clear();
-          if (!urls.empty()) {
-            std::string nu;
-            for (const auto& u : urls)
-              if (u != fi->second.active_url && (it == last_stored_.end() || !std::binary_search(it->second.begin(), it->second.end(), u))) { nu = u; break; }
-            if (nu.empty()) for (const auto& u : urls) if (u != fi->second.active_url) { nu = u; break; }
-            fi->second.pending_remote_url = nu.empty() ? urls.front() : std::move(nu);
-          }
-        }
+      }
+      if (!new_host && previous->second.remote_urls == stored.remote_urls) {
+        continue;
+      }
+      auto flight = in_flight_.find(hk);
+      if (flight == in_flight_.end() || flight->second.active_url.empty()) {
+        // Only an explicit Request can upgrade a local-only flight.
+        continue;
+      }
+      auto& pending = flight->second;
+      const auto& eligible = stored.remote_urls;
+      const auto different_url = [&](const std::string& url) {
+        return url != pending.active_url;
+      };
+      auto retry = std::find_if(
+          eligible.begin(), eligible.end(), [&](const std::string& url) {
+            return different_url(url) &&
+                   (new_host || !std::binary_search(
+                                    previous->second.remote_urls.begin(),
+                                    previous->second.remote_urls.end(), url));
+          });
+      if (retry == eligible.end()) {
+        retry = std::find_if(eligible.begin(), eligible.end(), different_url);
+      }
+      pending.retry_on_fail = retry != eligible.end();
+      pending.pending_remote_url =
+          pending.retry_on_fail ? *retry : std::string();
+    }
+    for (auto& [hk, flight] : in_flight_) {
+      if (!next.contains(hk)) {
+        flight.retry_on_fail = false;
+        flight.pending_remote_url.clear();
       }
     }
-    for (auto& [hk, fl] : in_flight_) if (!next.contains(hk)) { fl.retry_on_fail = false; fl.pending_remote_url.clear(); }
     last_stored_ = std::move(next);
   }
   void InvalidateFailed(const std::string& hk) { failed_.erase(hk); }
@@ -454,7 +574,7 @@ class FaviconPrefetchTracker {
   struct FailedEntry { int64_t until_ms = 0; bool tried_remote = false; };
   std::unordered_map<std::string, Flight> in_flight_;
   std::unordered_map<std::string, FailedEntry> failed_;
-  std::unordered_map<std::string, std::vector<std::string>> last_stored_;
+  StoredFaviconHosts last_stored_;
 };
 
 // Exact 512-entry FIFO deduplication map mirroring Pion's `fav_order` in
