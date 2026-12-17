@@ -6,6 +6,7 @@ import "ioerr"
 import "json"
 import "os"
 import "proc"
+import "win_ops"
 
 let MAX_SHELL_ARCHIVE_BYTES : Int64 = 33554432L
 let MAX_SHELL_BOOT_FAILURES : Int64 = 2L
@@ -255,19 +256,26 @@ fn verify_launcher_shell_boot(
   w : World, user_data : String, version : String, pid : Int, hold_ms : Int,
 ) -> Result[Unit, String] {
   if pid <= 0 || version == "" { return Err("verify-boot requires --pid and --shell-version") }
-  let exited = io_result(proc::pid_wait_exit(w, pid, hold_ms))?
+  let (exited, handoff) = if os::is_windows() {
+    match win_ops::wait_pid_exit_code(pid, hold_ms.to_int64()) {
+      Ok(None) => (false, false)
+      Ok(Some(code)) => (true, code == 0 || code == 20)
+      Err(win_ops::WinOpsError::NotFound(_)) => (true, false)
+      Err(e) => return Err(e.message())
+    }
+  } else { (io_result(proc::pid_wait_exit(w, pid, hold_ms))?, false) }
   with_shell_state_lock(w, user_data, fn() -> Result[Unit, String] {
-    record_launcher_shell_boot(w, user_data, version, exited)
+    record_launcher_shell_boot(w, user_data, version, exited, handoff=handoff)
   })
 }
 
-fn record_launcher_shell_boot(w : World, user_data : String, version : String, exited : Bool) -> Result[Unit, String] {
+fn record_launcher_shell_boot(w : World, user_data : String, version : String, exited : Bool, handoff : Bool = false) -> Result[Unit, String] {
   let active = match read_active_shell(w, user_data) {
     Ok(Some(active)) if active.version == version && active.pending_verify => active
     _ => return Ok(())
   }
   if exited {
-    if active.boot_failures > 0L && singleton_browser_alive(w, user_data) {
+    if active.boot_failures > 0L && (handoff || singleton_browser_alive(w, user_data)) {
       write_active_shell(user_data, ActiveShell::{ ..active, boot_failures: active.boot_failures - 1L })?
     }
     return Ok(())

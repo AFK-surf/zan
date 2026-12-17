@@ -1,0 +1,206 @@
+import "base64"
+import "crypto"
+import "fs"
+import "os"
+import "proc"
+import "rand"
+import "win_ops"
+
+test "machine state refuses conflicts before repair and distinguishes receipts from replays" {
+  let sha = sha_repeat("e")
+  let old = MachineState::{ committed: "0.5.4", tree: "0.5.4", staging: false, staged: "", sha: "", intact: true }
+  let ready = MachineState::{ ..old, committed: "0.5.5", tree: "0.5.5" }
+  let resume = MachineState::{ ..old, staging: true, tree: "v0.5.5", staged: "0.5.5", sha }
+  debug_assert(machine_plan(old, "0.5.5", sha, "") is MachinePlan::Candidate, "normal upgrade")
+  debug_assert(machine_plan(ready, "0.5.5", sha, "0.5.4") is MachinePlan::Receipt, "manual Setup")
+  debug_assert(machine_plan(ready, "0.5.5", sha, "0.5.5") is MachinePlan::Replay, "recorded")
+  debug_assert(machine_plan(resume, "0.5.5", sha, "") is MachinePlan::Resume, "owned staging")
+  debug_assert(machine_plan(MachineState::{ ..resume, sha: "" }, "0.5.5", sha, "") is MachinePlan::Resume, "NSIS")
+  let missing = MachineState::{ ..ready, intact: false }
+  debug_assert(machine_plan(missing, "0.5.5", sha, "") is MachinePlan::Missing, "repair")
+  for state in [missing, MachineState::{ ..missing, committed: "0.5.6" },
+    MachineState::{ ..missing, tree: "0.5.6" }, MachineState::{ ..resume, staged: "0.5.6" },
+    MachineState::{ ..resume, sha: sha_repeat("a") }, MachineState::{ ..resume, staging: false }] {
+    debug_assert(machine_plan(state, "0.5.5", sha, "0.5.5") is MachinePlan::Conflict, "refuse")
+  }
+}
+
+test "machine signer matches renewed leaves only with identical subject and issuing CA" {
+  let publisher = MachineSigner::{ subject: "CN=Zan, O=Example", issuer: sha_repeat("a") }
+  debug_assert(machine_match(publisher, MachineSigner::{ ..publisher }).is_ok(), "leaf independent")
+  for bad in [MachineSigner::{ ..publisher, subject: "CN=Zan" }, MachineSigner::{ ..publisher, issuer: "" },
+    MachineSigner::{ ..publisher, issuer: sha_repeat("b") }] {
+    debug_assert(machine_match(publisher, bad).is_err(), "wrong publisher or CA")
+  }
+  debug_assert(machine_local_path("C:\\User Data\\测试\\Setup.exe"), "canonical local")
+  for path in ["C:Setup", "\\\\server\\path", "\\\\?\\C:\\Setup", "C:\\.\\Setup", "C:\\..\\Setup",
+    "C:\\Temp\\Setup.exe:stream", "C:\\Temp.\\Setup", "C:\\Temp\\Setup ", "中:\\Setup"] {
+    debug_assert(!machine_local_path(path), "reject " + path)
+  }
+  debug_assert(machine_paths("data", "../bad").is_err(), "no path traversal")
+  debug_assert(validate_machine_payload(0L, sha_repeat("a")).is_err(), "empty")
+  debug_assert(validate_machine_payload(MAX_MACHINE_SETUP + 1L, sha_repeat("a")).is_err(), "limit")
+}
+
+test "machine watermark preserves revocations even before the first completed Setup" {
+  let mark = Watermark::{ ..empty_machine_watermark(), revoked_key_ids: ["retired"] }
+  let loaded = must_ok(parse_machine_watermark(machine_watermark_json(mark)))
+  debug_assert(loaded.high_water_version == "" && loaded.revoked_key_ids == ["retired"], "revocation")
+  for raw in ["{}", "null", "{\"revokedKeyIds\":[\"\"]}", "{\"highWaterVersion\":\"0.5.4\"}",
+    "{\"revokedKeyIds\":[\"key\"],\"typo\":1}", "{\"highWaterPublishedAt\":\"2026-01-01T00:00:00Z\"}"] {
+    debug_assert(parse_machine_watermark(raw).is_err(), "corrupt mark must not reset")
+  }
+}
+
+test "Windows waits for exit codes 0, 20 and 1 and reports a live process on timeout" (w : World) {
+  if !os::is_windows() { return }
+  debug_assert(must_ok(win_result(win_ops::wait_pid_exit_code(os::pid(w), 1L))) is None, "alive")
+  for code in [0, 20, 1] {
+    let child = must_ok(io_result(proc::start(w, ["cmd.exe", "/d", "/c", "exit", code.to_string()], proc::spawn_options())))
+    let observed = win_result(win_ops::wait_pid_exit_code(proc::child_pid(child), 5000L))
+    let status = proc::child_wait(w, child)
+    proc::child_close(w, child)
+    debug_assert(must_ok(io_result(status)).shell_code() == code && must_ok(observed) == Some(code), "exit status")
+  }
+}
+
+test "Windows Setup preserves full exit codes 256 and 1223" (w : World) {
+  if !os::is_windows() { return }
+  let dir = mk_tmp(w, "setup-exit")
+  let source = path_join(dir, "setup.go")
+  let exe = path_join(dir, "setup.exe")
+  let cancel = path_join(dir, "cancel.exe")
+  // Exercise the real wait and close path with a harmless /S-only fixture.
+  write_fake(w, source, "package main\nimport (\"os\"; \"path/filepath\")\n" +
+    "func main() {\n" +
+    " if len(os.Args) != 2 || os.Args[1] != \"/S\" { os.Exit(2) }\n" +
+    " if filepath.Base(os.Args[0]) == \"cancel.exe\" { os.Exit(1223) }\n" +
+    " os.Exit(256)\n}\n")
+  let _ = must_ok(run_updater_tool(w, ["go", "build", "-o", exe, source]))
+  debug_assert(must_ok(machine_run_setup(w, exe)) == 256, "nonzero high byte must not become success")
+  must_ok(io_result(fs::rename(w, exe, cancel)))
+  debug_assert(must_ok(machine_run_setup(w, cancel)) == 1223, "preserve ERROR_CANCELLED")
+  let _ = fs::remove_all(w, dir)
+}
+
+test "Windows cross-process installer mutex releases on failure and HKCU operations round-trip" (w : World) {
+  if !os::is_windows() { return }
+  let id = must_ok(io_result(rand::random_hex(w, 12)))
+  let name = "Local\\ZanUpdaterTest" + id
+  let probe = fn() -> Result[Bool, String] {
+    let script = "$m = [Threading.Mutex]::new($false, '" + name + "'); if ($m.WaitOne(0)) { $m.ReleaseMutex(); 'free' } else { 'busy' }"
+    let output = run_updater_tool(w, ["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", script])?
+    Ok(trim_go_space(output.stdout.to_string()) == "free")
+  }
+  let result = machine_with_mutex(name, fn() -> Result[Unit, String] {
+    if probe()? { return Err("missing contention") }
+    Err("intentional failure")
+  })
+  debug_assert(result == Err("intentional failure") && must_ok(probe()), "mutex lifetime")
+  let hive = win_ops::RegHive::CurrentUser
+  let key = "Software\\ZanUpdaterTest-" + id
+  must_ok(win_result(win_ops::reg_set_string(hive, key, "Path", "C:\\更新 1")))
+  must_ok(win_result(win_ops::reg_set_dword(hive, key, "Flags", 4294967295L)))
+  debug_assert(must_ok(win_result(win_ops::reg_get_string(hive, key, "Path"))) == "C:\\更新 1", "REG_SZ")
+  debug_assert(must_ok(win_result(win_ops::reg_get_dword(hive, key, "Flags"))) == 4294967295L, "REG_DWORD")
+  must_ok(win_result(win_ops::reg_delete_value(hive, key, "Path")))
+  debug_assert(win_ops::reg_get_string(hive, key, "Path") is Err(win_ops::WinOpsError::NotFound(_)), "value deleted")
+  must_ok(win_result(win_ops::reg_delete_tree(hive, key)))
+  debug_assert(win_ops::reg_get_dword(hive, key, "Flags") is Err(win_ops::WinOpsError::NotFound(_)), "key removed")
+  must_ok(win_result(win_ops::shell_notify_assoc_changed()))
+}
+
+fn test_apply_input(w : World, cfg : MachineApply, raw : String, src : String) -> Result[Int, String] {
+  let file = machine_open_input(w, src)?
+  let result = machine_apply_file(w, cfg, raw, file)
+  let _ = fs::close(w, file)
+  result
+}
+
+fn test_machine_install(w : World, root : String, version : String) -> Unit {
+  write_fake(w, path_join(root, ".zan-installed"), "zan=" + version + "\r\nlayout=machine-application-v1\r\n")
+  write_fake(w, path_join(root, "Application/zan-version.json"), "{\"version\":\"" + version + "\"}")
+  for name in ["Application/chrome.exe", "ZanLauncher.exe", "zan-updater.exe", "Uninstall.exe"] {
+    write_fake(w, path_join(root, name), "fixture")
+  }
+}
+
+test "Windows protected full machine transaction verifies private PE, enforces ACLs, persists revocation and records Setup" (w : World) {
+  if !os::is_windows() { return }
+  debug_assert(must_ok(win_result(win_ops::is_admin())), "requires administrator Windows runner")
+  for folder in [win_ops::KnownFolder::ProgramFiles, win_ops::KnownFolder::ProgramFilesX64, win_ops::KnownFolder::Profile,
+    win_ops::KnownFolder::LocalAppData, win_ops::KnownFolder::Desktop, win_ops::KnownFolder::Programs,
+    win_ops::KnownFolder::CommonPrograms, win_ops::KnownFolder::PublicDesktop] {
+    debug_assert(machine_local_path(must_ok(win_result(win_ops::known_folder(folder)))), "local known folder")
+  }
+  let program_data = must_ok(win_result(win_ops::known_folder(win_ops::KnownFolder::ProgramData)))
+  must_ok(machine_parents(program_data))
+  debug_assert(win_ops::verify_admin_only_dir(program_data) is Err(win_ops::WinOpsError::UnsafeAcl(_)), "shared parent is not private")
+  let dir = path_join(program_data, "Zan-Test-" + must_ok(io_result(rand::random_hex(w, 12))))
+  let root = path_join(dir, "Zan")
+  let data = path_join(dir, "Updater")
+  for d in [dir, root, data] {
+    must_ok(win_result(win_ops::ensure_admin_only_dir(d)))
+    must_ok(win_result(win_ops::verify_admin_only_dir(d)))
+  }
+  let src = env_get(w, "ZAN_SIGNED_PE").unwrap_or(path_join(env_get(w, "SystemRoot").unwrap_or("C:\\Windows"), "System32/WindowsPowerShell/v1.0/powershell.exe"))
+  let publisher = must_ok(machine_signer(src))
+  if env_get(w, "ZAN_SIGNED_PE_ISSUER") is Some(expected) { debug_assert(publisher.issuer == expected, "chain[1] SHA-256") }
+  debug_assert(machine_signer(must_ok(io_result(os::current_exe(w)))).is_err(), "reject unsigned candidate")
+  let digest = must_ok(hash_bundle_file(w, src))
+  let seed = Bytes::new(32)
+  let key = match crypto::ed25519_public_key(seed) {
+    Ok(key) => UpdateKey::{ id: "fixture", root: true, public_key: key }
+    Err(_) => panic("test root key")
+  }
+  let m = Manifest::{ ..test_update_manifest(), revoked_key_ids: ["retired"] }
+  let artifact = m.platforms["win32-x64"]
+  let installer = FileArtifact::{ ..artifact.installer, sha256: digest.sha256, size: digest.size }
+  m.platforms["win32-x64"] = PlatformArtifact::{ ..artifact, installer }
+  let signed = fn(release : Manifest) -> String {
+    marshal_envelope(must_ok(sign_update_with_base64_key(release, key.id, base64::encode(seed))))
+  }
+  let raw = signed(m)
+  let mark = path_join(data, "watermark.json")
+  let cfg = MachineApply::{
+    root, data, publisher, keys: [key], now: must_ok(parse_rfc3339(m.published_at)).secs,
+    setup: fn(world : World, exe : String) -> Result[Int, String] {
+      debug_assert(exe != src && path_dir(path_dir(exe)) == data, "private copy only")
+      win_result(win_ops::verify_admin_only_dir(path_dir(exe)))?
+      debug_assert(hash_bundle_file(world, exe)?.sha256 == digest.sha256, "verified bytes")
+      test_machine_install(world, root, m.version)
+      Ok(0)
+    },
+  }
+  test_machine_install(w, root, "0.5.4")
+  debug_assert(test_apply_input(w, cfg, "{}", src).is_err() && fs::lstat(w, mark).is_err(), "untrusted envelope")
+  debug_assert(test_apply_input(w, cfg, signed(Manifest::{ ..m, paused: true }), src) == Err("manifest is paused"), "paused")
+  let first = must_ok(machine_load_mark(w, mark))
+  debug_assert(first.high_water_version == "" && first.revoked_key_ids == ["retired"], "revocation survives pause")
+  let other = MachineApply::{ ..cfg, publisher: MachineSigner::{ ..publisher, subject: "other" } }
+  debug_assert(test_apply_input(w, other, raw, src) == Err("Setup publisher or issuing CA differs from the protected updater"), "wrong signer")
+  let failed = MachineApply::{ ..cfg, setup: fn(_w : World, _exe : String) -> Result[Int, String] { Ok(23) } }
+  debug_assert(must_ok(test_apply_input(w, failed, raw, src)) == 23, "Setup exit propagated")
+  let incomplete = MachineApply::{ ..cfg, setup: fn(_w : World, _exe : String) -> Result[Int, String] { Ok(0) } }
+  debug_assert(test_apply_input(w, incomplete, raw, src) == Err("machine installation incomplete after Setup"), "check completion")
+  debug_assert(must_ok(machine_load_mark(w, mark)).high_water_version == "", "no false receipt")
+  let ctx = UpdateContext::{ ..test_update_context(dir), install: root, now: cfg.now }
+  let (candidate, env) = must_ok(machine_paths(ctx.user_data, m.version))
+  must_ok(io_result(fs::create_dir_all(w, path_dir(candidate))))
+  must_ok(machine_store_setup(w, src, candidate, installer))
+  let cached = PendingAppUpdate::{ ..must_ok(parse_pending_app_update("{}")), version: m.version,
+    method: "installer", installer_sha256: digest.sha256, staged_path: candidate }
+  must_ok(mac_write_json(mac_pending_path(ctx.user_data), marshal_pending_app_update(cached)))
+  let staged = must_ok(machine_check(w, ctx, FetchedEnvelope::{ body: raw, base_url: "" }, m, "0.5.4", 0L))
+  let pending = match staged { Some(p) => p, None => panic("expected full stage") }
+  debug_assert(pending.delta_from_version == "" && pending.envelope_path == env && must_ok(read_text(w, env)) == raw, "full only")
+  debug_assert(must_ok(test_apply_input(w, cfg, raw, candidate)) == 0, "completed")
+  let final_mark = must_ok(machine_load_mark(w, mark))
+  debug_assert(final_mark.high_water_version == m.version && final_mark.revoked_key_ids == ["retired"], "receipt")
+  debug_assert(must_ok(test_apply_input(w, cfg, raw, candidate)) == 17, "replay refused")
+  must_ok(machine_settle(w, ctx.user_data, cached))
+  debug_assert(fs::lstat(w, candidate).is_ok(), "do not retire a different pending offer")
+  must_ok(machine_settle(w, ctx.user_data, pending))
+  debug_assert(fs::lstat(w, candidate).is_err() && fs::lstat(w, env).is_err(), "retire applied offer")
+  must_ok(io_result(fs::remove_all(w, dir)))
+}

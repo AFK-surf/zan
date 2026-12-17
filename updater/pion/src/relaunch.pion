@@ -79,7 +79,7 @@ fn relaunch_apply(w : World, opts : RelaunchOptions) -> String {
       _ => return opts.target
     }
     if os::is_windows() {
-      if win_apply_pending(w, pending, path_dir(opts.target)) is Err(error) {
+      if win_apply_pending(w, opts.user_data, pending, path_dir(opts.target)) is Err(error) {
         let _ = os::stderr_write_str(w, "zan-updater relaunch: " + error + "\n")
       }
       return opts.target

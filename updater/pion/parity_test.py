@@ -1077,6 +1077,18 @@ func main() {
         assert prepared_shell(binary, prepare) == (profile / "shell-runtime", "0.5.5")
         assert json.loads(marker.read_text())["bootFailures"] == 1
         verify = ["verify-boot", *data, "--shell-version", "0.5.5", "--hold", "1ms", "--pid"]
+        # Hold the Python child handle open so an unrelated verifier can
+        # observe the signalled process and read its actual exit status.
+        for code in (0, 20, 1):
+            case = tmp / f"win-exit-{code}-{binary.stem}"
+            _, flags, _ = shell_profile(case, bootFailures=1)
+            with subprocess.Popen([sys.executable, "-c", f"raise SystemExit({code})"]) as child:
+                assert child.wait(timeout=5) == code
+                result = run_bin(binary, ["verify-boot", *flags, "--shell-version", "0.5.5",
+                                          "--hold", "1ms", "--pid", str(child.pid)])
+                assert result == (0, b"", b""), (binary, code, result)
+                saved = json.loads((case / "shell-updates/active.json").read_text())
+                assert saved["pendingVerify"] and saved["bootFailures"] == int(code == 1), (code, saved)
         with subprocess.Popen([sys.executable, "-c", "raise SystemExit(9)"]) as dead:
             assert dead.wait(timeout=5) == 9
             assert run_bin(binary, [*verify, str(dead.pid)]) == (0, b"", b"")
@@ -1102,18 +1114,28 @@ func main() {
         pending.write_text(json.dumps({"installPath": str(root), "method": "full"}))
         assert run_bin(binary, ["apply", *data, "--install-root", str(root)]) == (0, b"", b"")
         assert run_bin(binary, ["apply", *data, "--install-root", str(profile)])[0] == 1
+        assert run_bin(binary, ["machine-apply"])[0] == 2
+        assert run_bin(binary, ["machine-apply", "--envelope", str(pending)])[0] == 2
+        args = ["machine-apply", "--envelope", str(pending), "--installer", str(target)]
+        rc, _, err = run_bin(binary, args)
+        assert rc == 1 and err, (binary, rc, err)
         if binary == pion_bin:
-            assert run_bin(binary, ["watch", *data, "--install-root", str(root)]) == (0, b"", b"")
+            assert b"PF64 root updater" in err, err
             pending.write_text(json.dumps({"installPath": str(root), "method": "installer"}))
-            for cmd in (["apply", *data], ["watch", *data], ["machine-apply"]):
-                rc, _, err = run_bin(binary, cmd)
-                assert rc == 1 and b"win_ops 0.2.0" in err, (cmd, rc, err)
+            assert run_bin(binary, ["watch", *data, "--install-root", str(root)]) == (0, b"", b"")
+            rc, _, err = run_bin(binary, ["apply", *data])
+            assert rc == 1 and b"another installation" in err, (rc, err)
+            for cmd in (args[:3], args):
+                rc, _, err = run_bin(binary, [*cmd, "--delta", str(target)])
+                assert rc == 1 and b"--delta is not supported" in err, (cmd, rc, err)
+            assert pending.exists() and target.exists()
             # A live parent must time out without ever starting the target.
             rc, _, err = run_bin(binary, ["relaunch", *data, "--target", str(binary),
                                          "--wait-pid", str(os.getpid()), "--timeout", "1ms"])
             assert rc == 1 and b"timed out waiting" in err, (rc, err)
     print("Windows relaunch in restricted Job and verify-boot crash, handoff and live PID passed")
-    return 13
+    print("Windows verify-boot exit codes 0/20/1, machine-apply argument, PF64 and delta guards passed")
+    return 21
 
 
 def check_launcher_shell(go_bin: Path, pion_bin: Path, tmp: Path) -> int:
