@@ -25,7 +25,7 @@ pub let SK_OPEN_LIFT : Double = 8.0
 pub let SK_SLIDE_MS : Double = 120.0
 pub let SK_PAGE_MS : Double = 120.0
 pub let SK_PAGE_SHIFT : Double = 8.0
-///| Inline controls: a segmented thumb, a progress bar's length.
+///| Inline controls: a segmented thumb.
 pub let SK_CONTROL_MS : Double = 180.0
 
 ///| Heights: a control (button, segmented, field), a keycap.
@@ -121,7 +121,6 @@ pub fn sk_button(
   text_by? : () -> String,
   disabled~ : () -> Bool = fn() { false },
   small~ : Bool = false,
-  danger_hover~ : Bool = false,
   min_w~ : Double = 0.0,
 ) -> view::View {
   let ctrl_h = if small { SK_CTRL_H - SP_4 } else { SK_CTRL_H }
@@ -157,19 +156,14 @@ pub fn sk_button(
       }))
       .ground(view::Live::By(fn() {
         let d = lg::is_dark_in(b)
-        let s = lg::surface_for(d)
         let base = match kind {
           SkButton::Primary => if d { 0xF5F5F7FFL } else { 0x1C1C1EFFL }
           SkButton::Danger => if d { 0xC41E1EFFL } else { 0xB91C1CFFL }
           SkButton::Secondary => if d { 0xFFFFFF1AL } else { 0xFFFFFFFFL }
         }
-        if danger_hover {
-          shell_mix_rgba(base, s.danger_bg, hover_t())
-        } else {
-          let lit = shell_mix_rgba(base, if d { 0xFFFFFF2EL } else { 0xF2F2F4FFL }, if kind is SkButton::Secondary { 0.6 * hover_t() } else { 0.0 })
-          let solid = if kind is SkButton::Secondary { lit } else { shell_mix(base, if d { 0x000000FFL } else { 0xFFFFFFFFL }, 0.12 * hover_t()) }
-          shell_mix_rgba(solid, if d { 0xFFFFFF0AL } else { 0xE5E5EAFFL }, 0.8 * dis_t())
-        }
+        let lit = shell_mix_rgba(base, if d { 0xFFFFFF2EL } else { 0xF2F2F4FFL }, if kind is SkButton::Secondary { 0.6 * hover_t() } else { 0.0 })
+        let solid = if kind is SkButton::Secondary { lit } else { shell_mix(base, if d { 0x000000FFL } else { 0xFFFFFFFFL }, 0.12 * hover_t()) }
+        shell_mix_rgba(solid, if d { 0xFFFFFF0AL } else { 0xE5E5EAFFL }, 0.8 * dis_t())
       }))
       // (an outline and a lift for the outlined kind alone; the filled kinds bind none)
       if kind is SkButton::Secondary {
@@ -184,7 +178,7 @@ pub fn sk_button(
         let c = match kind {
           SkButton::Primary => if d { 0x1C1C1EFFL } else { 0xFFFFFFFFL }
           SkButton::Danger => 0xFFFFFFFFL
-          SkButton::Secondary => if danger_hover { shell_mix(s.ink, s.danger, hover_t()) } else { s.ink }
+          SkButton::Secondary => s.ink
         }
         shell_mix(c, s.ink_tertiary, dis_t())
       }
@@ -344,27 +338,6 @@ pub fn sk_keys(parent : view::View, caps : Array[String], compact~ : Bool = fals
         <ui::Text in={k} size={if compact { 10.5 } else { TX_FOOTNOTE }} weight={500} color_by=>{ink(lg::is_dark_in(k))} text={cap} />
       })
     }
-  })
-}
-
-///| A thin progress line (0..1), its length eased as it grows.
-pub fn sk_progress(parent : view::View, frac : () -> Double, width~ : Double = 88.0) -> Unit {
-  let _ = parent.box(fn(track : view::View) -> Unit {
-    let _ = track
-    .width(view::Live::Is(Some(width)))
-    .height(view::Live::Is(Some(SP_4)))
-    .radius(view::Live::Is(SP_2))
-    .shrink(view::Live::Is(0.0))
-    .clips(view::Live::Is(true))
-    .ground(view::Live::By(fn() { sk_fill(lg::is_dark_in(track)) }))
-    let shown = sk_follow(track, frac, ms=SK_CONTROL_MS)
-    let _ = track.box(fn(bar : view::View) -> Unit {
-      let _ = bar
-      .height(view::Live::Is(Some(SP_4)))
-      .radius(view::Live::Is(SP_2))
-      .width(view::Live::By(fn() { Some(width * dmath::clamp(shown(), 0.0, 1.0)) }))
-      .ground(view::Live::By(fn() { lg::surface_in(bar).accent }))
-    })
   })
 }
 

@@ -2363,11 +2363,12 @@ fn build_zan_settings_extra_about(parent : view::View, store : SidebarStore, q :
               fn() { store.update_status.get().state == "downloading" && store.update_status.get().total_bytes > 0L },
               at_once=true,
               fn(pw : view::View) -> Unit {
-                shell_ui::sk_progress(pw, fn() {
+                let _ = pw.width(view::Live::Is(Some(88.0))).shrink(view::Live::Is(0.0))
+                let _ = lg::liquid_progress_bar_node(pw, fn() {
                   let u = store.update_status.get()
                   let done = if u.downloaded_bytes > u.total_bytes { u.total_bytes } else { u.downloaded_bytes }
-                  if u.total_bytes > 0L { done.to_double() / u.total_bytes.to_double() } else { 0.0 }
-                })
+                  Some(if u.total_bytes > 0L { done.to_double() / u.total_bytes.to_double() } else { 0.0 })
+                }, height=4.0)
               },
             )
             ctrl.show(fn() { store.update_status.get().state != "ready" }, at_once=true, fn(st_wrap : view::View) -> Unit {
