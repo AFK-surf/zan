@@ -33,6 +33,7 @@
     "chrome/browser/ui/views/frame/themed_background.cc",
     "chrome/browser/ui/views/frame/vertical_tab_strip_region_view.h",
     "chrome/browser/ui/views/frame/vertical_tab_strip_region_view.cc",
+    "chrome/browser/ui/views/tabs/common/pinned_tab_container_view_vertical_layout.cc",
     "chrome/browser/ui/tabs/tab_strip_model.h",
     "chrome/browser/ui/navigator/browser_navigator.cc",
     "chrome/browser/ui/browser_commands.cc",

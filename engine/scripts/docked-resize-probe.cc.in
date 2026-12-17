@@ -108,6 +108,7 @@ struct VerticalTabStripRegionView {
   tabs::VerticalTabStripState target_collapse_state_;
   int limit;
   std::optional<int> starting_width_on_resize_;
+  int zan_claimed_gap_dip_ = 0;  // no page-card gap: the docked width is the whole region
   int width() const { return std::min(limit, target_collapse_state_.uncollapsed_width) + (is_expanded_on_hover_ ? 14 : 0); }
   bool ShouldShowResizeArea() const { return true; }
   bool IsAnimatingSize() const { return false; }
