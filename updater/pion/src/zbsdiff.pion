@@ -7,22 +7,35 @@ let ZBSDIFF_RECORD_BYTES : Int = 24
 let DELTA_CHUNK : Int = 65536
 let DELTA_INT64_MAX : Int64 = 9223372036854775807L
 
+// Output-budget failures share one message; other limits, such as the
+// decoder's window size, keep the upstream description.
+fn delta_zstd_error(e : zstd::ZstdError) -> String {
+  match e {
+    zstd::ZstdError::LimitExceeded(message) if message.contains("max_output_bytes") => "delta Zstd output exceeds limit"
+    _ => zstd::zstd_error_to_string(e)
+  }
+}
+
 fn delta_zstd_source(
   file : fs_ops::File, start : Int64, length : Int64, max_output : Int64,
 ) -> (Int) -> Result[Bytes, String] {
-  let decoder = zstd::ZstdStreamDecoder::new()
+  let created = zstd::ZstdStreamDecoder::with_max_output(max_output)
   let empty = Bytes::new(0)
   let mut offset = start
   let mut more = false
   let end = start + length
   fn(want : Int) -> Result[Bytes, String] {
     if length == 0L || want <= 0 { return Ok(empty) }
+    let decoder = match created {
+      Ok(decoder) => decoder
+      Err(e) => return Err(delta_zstd_error(e))
+    }
     let count = if want < DELTA_CHUNK { want } else { DELTA_CHUNK }
     while true {
       let encoded = if more { empty } else {
         let remaining = end - offset
         if remaining == 0L {
-          archive_result(decoder.finish(), zstd::zstd_error_to_string)?
+          archive_result(decoder.finish(), delta_zstd_error)?
           return Ok(empty)
         }
         let take = if remaining < DELTA_CHUNK.to_int64() { remaining.to_int() } else { DELTA_CHUNK }
@@ -31,12 +44,7 @@ fn delta_zstd_source(
         offset = offset + chunk.length().to_int64()
         chunk
       }
-      // The upstream limits struct uses Int for total output. The archive
-      // limit exceeds Int, so account with the decoder's Int64 total.
-      let remaining = max_output - decoder.total_out()
-      let emit = if remaining < count.to_int64() { remaining.to_int() + 1 } else { count }
-      let part = archive_result(decoder.decode(encoded, emit, emit), zstd::zstd_error_to_string)?
-      if decoder.total_out() > max_output { return Err("delta Zstd output exceeds limit") }
+      let part = archive_result(decoder.decode(encoded, count, count), delta_zstd_error)?
       more = part.has_more
       if part.data.length() > 0 { return Ok(part.data) }
     }

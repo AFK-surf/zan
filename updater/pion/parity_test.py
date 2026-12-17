@@ -1342,37 +1342,71 @@ def check_bundle_archives(go_bin: Path, pion_bin: Path, tmp: Path) -> int:
         (source / "bin" / "tool").write_bytes(b"test\x00\xff")
         (source / "bin" / "tool").chmod(0o755)
         (source / "empty").mkdir()
+        (source / "zero").write_bytes(b"")
         (source / "blob").write_bytes(b"\x00" * (8 * 1024 * 1024))
         (source / "assets").mkdir()
         (source / "assets" / ("x" * 140)).write_text("portable long name", encoding="utf-8")
         if format_name == "tar.gz":
             (source / "tool-link").symlink_to("bin/tool")
 
-        archive = tmp / ("from-go." + format_name)
-        assert run_bin(go_bin, ["pack-archive", format_name, str(source), str(archive)])[0] == 0
-        for executable, label in ((go_bin, "go"), (pion_bin, "pion")):
-            result = tmp / (label + "-extract-" + format_name)
-            extracted = subprocess.run(
-                [str(executable), "extract-archive", format_name, str(archive), str(result)],
-                capture_output=True, umask=0o022, timeout=30,
-            )
-            assert (extracted.returncode, extracted.stdout) == (0, b""), (format_name, label, extracted.stderr)
-            assert (result / "empty").is_dir(), (format_name, label)
-            mode = (result / "bin" / "tool").stat().st_mode & 0o777
-            assert mode == 0o755, (format_name, label, oct(mode))
-            if format_name == "tar.gz":
-                assert os.readlink(result / "tool-link") == "bin/tool"
-            rc_ref, ref, ref_err = run_bin(go_bin, ["tree-hash", str(source), platform])
-            rc_hash, actual, actual_err = run_bin(pion_bin, ["tree-hash", str(result), platform])
-            assert (rc_ref, rc_hash) == (0, 0) and actual == ref, (ref_err, actual_err, ref, actual)
-        checks += 2
+        for packer, packed_by in ((go_bin, "go"), (pion_bin, "pion")):
+            archive = tmp / f"from-{packed_by}.{format_name}"
+            rc, out, err = run_bin(packer, ["pack-archive", format_name, str(source), str(archive)])
+            assert rc == 0 and (packer == go_bin or out == b""), (format_name, packed_by, err)
+            for executable, label in ((go_bin, "go"), (pion_bin, "pion")):
+                result = tmp / f"{packed_by}-{label}-extract-{format_name}"
+                extracted = subprocess.run(
+                    [str(executable), "extract-archive", format_name, str(archive), str(result)],
+                    capture_output=True, umask=0o022, timeout=30,
+                )
+                assert (extracted.returncode, extracted.stdout) == (0, b""), (format_name, packed_by, label, extracted.stderr)
+                assert (result / "empty").is_dir(), (format_name, packed_by, label)
+                assert (result / "zero").read_bytes() == b"", (format_name, packed_by, label)
+                mode = (result / "bin" / "tool").stat().st_mode & 0o777
+                assert mode == 0o755, (format_name, packed_by, label, oct(mode))
+                if format_name == "tar.gz":
+                    assert os.readlink(result / "tool-link") == "bin/tool"
+                rc_ref, ref, ref_err = run_bin(go_bin, ["tree-hash", str(source), platform])
+                rc_hash, actual, actual_err = run_bin(pion_bin, ["tree-hash", str(result), platform])
+                assert (rc_ref, rc_hash) == (0, 0) and actual == ref, (ref_err, actual_err, ref, actual)
+            checks += 2
 
-    def bad_archive(path, format_name, both=True):
+        # Pion archives are deterministic and readable by the Python standard library.
+        again = tmp / f"from-pion-again.{format_name}"
+        assert run_bin(pion_bin, ["pack-archive", format_name, str(source), str(again)]) == (0, b"", b"")
+        assert again.read_bytes() == (tmp / f"from-pion.{format_name}").read_bytes(), format_name
+        if format_name == "zip":
+            with zipfile.ZipFile(again) as archive:
+                assert archive.testzip() is None
+                names = archive.namelist()
+        else:
+            with tarfile.open(again, "r:gz") as archive:
+                names = [m.name + ("/" if m.isdir() else "") for m in archive.getmembers()]
+        assert names[0] == name + "/" and names[1:] == sorted(names[1:]), names
+        kept = again.read_bytes()
+        assert run_bin(pion_bin, ["pack-archive", format_name, str(source), str(again)])[0] == 1
+        assert again.read_bytes() == kept, "an existing output file is left unchanged"
+        checks += 1
+
+    # Windows archives carry no links; the writer refuses rather than dropping one.
+    linked = tmp / "linked-zip" / "Zan"
+    linked.mkdir(parents=True)
+    (linked / "index").write_bytes(b"x")
+    (linked / "alias").symlink_to("index")
+    refused = tmp / "linked.zip"
+    rc, out, err = run_bin(pion_bin, ["pack-archive", "zip", str(linked), str(refused)])
+    assert rc == 1 and b"cannot contain links" in err and not refused.exists(), (rc, err)
+    checks += 1
+    checks += check_pack_streaming(go_bin, pion_bin, tmp)
+
+    def bad_archive(path, format_name, both=True, reason=None):
         nonlocal checks
         for binary in (go_bin, pion_bin) if both else (pion_bin,):
             dest = tmp / (path.name + "-" + binary.name)
             rc, out, stderr = run_bin(binary, ["extract-archive", format_name, str(path), str(dest)])
             assert (rc, out) == (1, b""), (path.name, binary, rc, out, stderr)
+            if reason is not None:
+                assert reason in stderr, (path.name, binary, stderr)
             if binary == pion_bin:
                 assert not dest.exists() and not list(tmp.glob(".zan-unpack-*")), (path.name, stderr)
         checks += 1
@@ -1413,6 +1447,43 @@ def check_bundle_archives(go_bin: Path, pion_bin: Path, tmp: Path) -> int:
         archive.addfile(file, io.BytesIO(b"new"))
     bad_archive(linked_parent, "tar.gz", both=False)
 
+    for tag, kind in (("hard-link", tarfile.LNKTYPE), ("fifo", tarfile.FIFOTYPE)):
+        special = tmp / f"{tag}.tar.gz"
+        with tarfile.open(special, "w:gz") as archive:
+            payload = tarfile.TarInfo("Zan.app/payload")
+            payload.size = 4
+            archive.addfile(payload, io.BytesIO(b"data"))
+            entry = tarfile.TarInfo("Zan.app/" + tag)
+            entry.type = kind
+            if kind == tarfile.LNKTYPE:
+                entry.linkname = "Zan.app/payload"
+            archive.addfile(entry)
+        bad_archive(special, "tar.gz", reason=b"disallowed tar entry type")
+
+    oversized = tmp / "oversized-entry.tar.gz"
+    header = tarfile.TarInfo("Zan.app/payload")
+    header.size = (2 << 30) + 1
+    # The entry-size limit must reject the header before requesting a payload.
+    oversized.write_bytes(gzip.compress(header.tobuf(format=tarfile.USTAR_FORMAT)))
+    bad_archive(oversized, "tar.gz", reason=b"exceeds max")
+
+    special_mode = tmp / "special-mode.tar.gz"
+    with tarfile.open(special_mode, "w:gz") as archive:
+        tool = tarfile.TarInfo("Zan.app/tool")
+        tool.size = 4
+        tool.mode = 0o6755
+        archive.addfile(tool, io.BytesIO(b"tool"))
+    for binary in (go_bin, pion_bin):
+        dest = tmp / ("special-mode-" + binary.name)
+        result = subprocess.run(
+            [str(binary), "extract-archive", "tar.gz", str(special_mode), str(dest)],
+            capture_output=True, umask=0o022, timeout=30,
+        )
+        assert result.returncode == 0 and result.stdout == b"", (binary, result)
+        mode = (dest / "tool").stat().st_mode & 0o7777
+        assert mode == 0o755, (binary, oct(mode))
+    checks += 1
+
     collision = tmp / "collision.zip"
     with zipfile.ZipFile(collision, "w") as archive:
         archive.writestr("Zan/FILE", b"first")
@@ -1440,6 +1511,38 @@ def check_bundle_archives(go_bin: Path, pion_bin: Path, tmp: Path) -> int:
     bad_archive(cut_gzip, "tar.gz", both=False)
     return checks
 
+
+
+def check_pack_streaming(go_bin: Path, pion_bin: Path, tmp: Path) -> int:
+    """A large file is streamed: peak memory stays far below its size."""
+    size = 96 << 20
+    probe = (
+        "import resource, subprocess, sys\n"
+        "code = subprocess.run(sys.argv[1:]).returncode\n"
+        "print(code, resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss)\n"
+    )
+    for format_name, platform in (("tar.gz", "darwin-arm64"), ("zip", "win32-x64")):
+        source = tmp / f"large-{format_name}" / "Zan"
+        (source / "bin").mkdir(parents=True)
+        with open(source / "bin" / "payload", "wb") as payload:
+            payload.write(random.Random(51).randbytes(1 << 20))
+            payload.truncate(size)
+        archive = tmp / f"large.{format_name}"
+        run = subprocess.run([sys.executable, "-c", probe, str(pion_bin), "pack-archive", format_name,
+                              str(source), str(archive)], capture_output=True, timeout=600)
+        code, peak = map(int, run.stdout.split())
+        peak_bytes = peak if sys.platform == "darwin" else peak * 1024
+        assert code == 0 and peak_bytes < size // 2, (format_name, code, peak_bytes, run.stderr)
+        print(f"PACK_STREAM_PEAK format={format_name} input_bytes={size} peak_rss_bytes={peak_bytes}", flush=True)
+        result = tmp / f"large-extract-{format_name}"
+        rc, out, err = run_bin(go_bin, ["extract-archive", format_name, str(archive), str(result)])
+        assert (rc, out) == (0, b""), (format_name, err)
+        hashes = [run_bin(go_bin, ["tree-hash", str(root), platform]) for root in (source, result)]
+        assert hashes[0][0] == 0 and hashes[0] == hashes[1], (format_name, hashes)
+        shutil.rmtree(source.parent)
+        shutil.rmtree(result)
+        archive.unlink()
+    return 2
 
 def check_zdelta_archive(go_bin: Path, pion_bin: Path, tmp: Path) -> int:
     checks = 0

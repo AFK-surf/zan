@@ -1,0 +1,113 @@
+///| Streaming TAR.GZ and ZIP writers for bundle archives. Entries come from the
+///| validated tree scan, so paths are sorted, links stay inside the bundle and
+///| each file is read in bounded chunks while it is compressed.
+import "crypto"
+import "flate"
+import "fs_ops"
+import "tar"
+import "zip"
+
+let PACK_GZIP_LEVEL : Int = 6
+
+// The tree scan recorded each file's size and hash; a file that grew, shrank
+// or was rewritten since then is refused rather than archived half-changed.
+fn pack_file_chunks(root : String, e : BundleEntry, write : (Bytes) -> Result[Unit, String]) -> Result[Unit, String] {
+  let file = fs_result(fs_ops::open_ro_under_nofollow(root, e.path))?
+  let changed = "file changed during packing: " + e.path
+  let digest = crypto::Sha256::new()
+  let result = if file.size_at_open() != e.size { Err(changed) } else {
+    match stream_delta_file(file, e.size, fn(chunk : Bytes) -> Result[Unit, String] {
+      digest.update_slice(chunk, 0, chunk.length())
+      write(chunk)
+    }) {
+      Err(error) => if error == "truncated delta file" { Err(changed) } else { Err(error) }
+      Ok(_) => match file.read_at(e.size, 1) {
+        Ok(tail) if tail.length() == 0 && digest.finalize_hex() == e.sha256 => Ok(())
+        _ => Err(changed)
+      }
+    }
+  }
+  let closed = fs_result(file.close())
+  result?
+  closed
+}
+
+fn pack_tar_gz(root : String, wrapper : String, tree : BundleTree, sink : (Bytes) -> Result[Unit, String]) -> Result[Unit, String] {
+  let gzip = archive_result(flate::GzipStreamEncoder::new(PACK_GZIP_LEVEL), flate::flate_error_message)?
+  let writer = tar::StreamWriter::new(fn(chunk : Bytes) -> Result[Unit, String] {
+    sink(archive_result(gzip.write(chunk), flate::flate_error_message)?)
+  })
+  let tar_result = fn(r : Result[Unit, tar::TarError]) -> Result[Unit, String] { archive_result(r, tar::error_message) }
+  tar_result(writer.write_header(tar::Header::dir(wrapper + "/")))?
+  for e in tree.entries {
+    let name = wrapper + "/" + e.path
+    match e.kind {
+      fs_ops::FileKind::Dir => tar_result(writer.write_header(tar::Header::dir(name + "/")))?
+      fs_ops::FileKind::Link => tar_result(writer.write_header(tar::Header::symlink(name, e.link_target)))?
+      fs_ops::FileKind::File => {
+        let mode = if e.executable { 493L } else { 420L }
+        tar_result(writer.write_header(tar::Header::{ ..tar::Header::new(name, e.size), mode }))?
+        pack_file_chunks(root, e, fn(chunk : Bytes) -> Result[Unit, String] { tar_result(writer.write_data(chunk)) })?
+      }
+      fs_ops::FileKind::Other => return Err("unsupported non-regular file: " + e.path)
+    }
+  }
+  let _ = archive_result(writer.finish(), tar::error_message)?
+  sink(archive_result(gzip.finish(), flate::flate_error_message)?)
+}
+
+fn pack_zip(root : String, wrapper : String, tree : BundleTree, sink : (Bytes) -> Result[Unit, String]) -> Result[Unit, String] {
+  let writer = zip::ZipStreamWriter::new(sink)
+  let zip_result = fn(r : Result[Unit, zip::ZipError]) -> Result[Unit, String] { archive_result(r, zip::zip_error_message) }
+  zip_result(writer.add_dir(wrapper + "/"))?
+  for e in tree.entries {
+    let name = wrapper + "/" + e.path
+    match e.kind {
+      fs_ops::FileKind::Dir => zip_result(writer.add_dir(name + "/"))?
+      fs_ops::FileKind::File => {
+        let mode = if e.executable { 0x81EDU } else { 0x81A4U }
+        zip_result(writer.begin_file_with_options(name, zip::WriteOptions::{ ..zip::WriteOptions::deflated(PACK_GZIP_LEVEL), unix_mode: mode }))?
+        pack_file_chunks(root, e, fn(chunk : Bytes) -> Result[Unit, String] { zip_result(writer.write_data(chunk)) })?
+        zip_result(writer.end_file())?
+      }
+      _ => return Err("ZIP bundles cannot contain links or special files: " + e.path)
+    }
+  }
+  let _ = archive_result(writer.finish(), zip::zip_error_message)?
+  Ok(())
+}
+
+///| Writes `root` as `<basename>/...` to a new `destination` file. A failed
+///| write removes the partial archive.
+pub fn pack_bundle_archive(w : World, root : String, destination : String, format : BundleArchive) -> Result[Unit, String] {
+  if destination == "" || destination.ends_with("/") || destination.ends_with("\\") {
+    return Err("archive destination must name a file")
+  }
+  let destination = clean_path(destination)
+  let dest_dir = path_dir(destination)
+  let dest_name = path_base(destination)
+  let root = clean_path(root)
+  let tree = scan_bundle_tree(w, root, "")?
+  let wrapper = path_base(root)
+  validate_bundle_path(wrapper, false)?
+  let out = fs_result(fs_ops::create_excl_open_under_nofollow(dest_dir, dest_name, 420))?
+  let mut offset = 0L
+  let sink = fn(chunk : Bytes) -> Result[Unit, String] {
+    if chunk.length() > 0 {
+      fs_result(out.pwrite(chunk, offset))?
+      offset = offset + chunk.length().to_int64()
+    }
+    Ok(())
+  }
+  let written = match format {
+    BundleArchive::TarGz => pack_tar_gz(root, wrapper, tree, sink)
+    BundleArchive::Zip => pack_zip(root, wrapper, tree, sink)
+  }
+  let closed = fs_result(out.close())
+  let result = match written {
+    Ok(_) => closed
+    Err(e) => Err(e)
+  }
+  if result is Err(_) { let _ = fs_ops::unlink_under_nofollow(dest_dir, dest_name) }
+  result
+}
