@@ -173,20 +173,18 @@ int wmain(int argc, wchar_t **argv) {
 
   # The release builds of ZanLauncher.exe and zan-updater.exe, as win-pion-build.mjs makes them.
   $pionBuild = Join-Path $repoRoot "scripts\release\win-pion-build.mjs"
+  $releaseTool = Join-Path $toolsBinDir "zan-release-tool.exe"
   Wait-Builds @(
+    Start-Build "pion zan-release-tool" "node" @($pionBuild, ".", "0.4.6", $releaseTool) $repoRoot
+    Start-Build "chrome probe" $env:CC @("-O1", "-D_CRT_SECURE_NO_WARNINGS", "-D_WINSOCK_DEPRECATED_NO_WARNINGS", $probeSrc, "-o", $chromeBin, "-lshell32", "-ladvapi32") $work
     Start-Build "pion launcher" "node" @($pionBuild, "launcher", "0.4.6", $launcherBin) $repoRoot
     Start-Build "pion updater" "node" @($pionBuild, "updater", "0.4.6", $updaterBin) $repoRoot
   )
-  Build-CProgram $probeSrc $chromeBin -libs @("-lshell32", "-ladvapi32")
-  foreach ($bin in @($launcherBin, $updaterBin, $chromeBin)) {
+  foreach ($bin in @($launcherBin, $updaterBin, $chromeBin, $releaseTool)) {
     Assert-True (Test-Path -LiteralPath $bin) "build: missing $bin"
   }
   $e2eVersions = @("0.4.6", "0.4.7", "0.4.8")
   $machineStub = Join-Path $work "zan-setup-machine.exe"
-  # zan-release-tool: T14's packer (`setup-pack`) and win_machine_e2e.py's keys, envelopes and deltas.
-  $releaseTool = Join-Path $toolsBinDir "zan-release-tool.exe"
-  Wait-Builds @(Start-Build "pion zan-release-tool" "node" @($pionBuild, ".", "0.4.6", $releaseTool) $repoRoot)
-  Assert-True (Test-Path -LiteralPath $releaseTool) "build: missing $releaseTool"
 
   function New-Stage([string]$ver, [string]$lBin = "", [string]$uBin = "", [string]$suffix = "") {
     if (-not $lBin) { $lBin = $launcherBin }

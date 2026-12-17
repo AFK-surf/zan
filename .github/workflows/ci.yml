@@ -158,6 +158,7 @@ jobs:
           "$PIONC" check --locked --json updater/pion/updater_e2e
           "$PIONC" test --locked --json updater/pion
           "$PIONC" build --locked updater/pion -o "$RUNNER_TEMP/zan-updater-pion"
+          python3 -B updater/pion/test_parity_oracle.py
           python3 updater/pion/parity_test.py --pion-bin "$RUNNER_TEMP/zan-updater-pion"
           # The same checks against Go's recorded results, as they run once Go is gone.
           python3 updater/pion/parity_test.py --pion-bin "$RUNNER_TEMP/zan-updater-pion" --golden
@@ -491,30 +492,7 @@ jobs:
           set "PION_CACHE_DIR=%RUNNER_TEMP%\pion-cas"
           "%PIONC%" check --locked --json updater/pion
           if errorlevel 1 exit /b 1
-          "%PIONC%" check --locked --json updater/pion/launcher
-          if errorlevel 1 exit /b 1
-          "%PIONC%" check --locked --json updater/pion/setup
-          if errorlevel 1 exit /b 1
-          "%PIONC%" check --locked --json updater/pion/setup/machine
-          if errorlevel 1 exit /b 1
-          "%PIONC%" check --locked --json updater/pion/updater
-          if errorlevel 1 exit /b 1
-          "%PIONC%" check --locked --json updater/pion/updater_e2e
-          if errorlevel 1 exit /b 1
-          "%PIONC%" test --locked --json updater/pion
-          if errorlevel 1 exit /b 1
-          "%PIONC%" build --locked updater/pion -o "%RUNNER_TEMP%\zan-updater-pion.exe"
-          if errorlevel 1 exit /b 1
-          "%PIONC%" build --locked updater/pion/launcher -o "%RUNNER_TEMP%\ZanLauncher.exe"
-          if errorlevel 1 exit /b 1
-          "%PIONC%" build --locked updater/pion/setup -o "%RUNNER_TEMP%\zan-setup-pion.exe"
-          if errorlevel 1 exit /b 1
-          "%PIONC%" build --locked updater/pion/setup/machine -o "%RUNNER_TEMP%\zan-setup-machine.exe"
-          if errorlevel 1 exit /b 1
-          node scripts/release/win-pion-build.mjs launcher 1.2.3-rc.1 "%RUNNER_TEMP%\ZanLauncher-release.exe"
-          if errorlevel 1 exit /b 1
-          rem Packs a real Pion Setup stub with the Pion packer, as the release does.
-          node --test scripts/release/package-win-sfx.test.mjs
+          python -X utf8 .github/scripts/test-updater-win.py
           if errorlevel 1 exit /b 1
           set "CC="
           set PARITY=--pion-bin "%RUNNER_TEMP%\zan-updater-pion.exe" --launcher-bin "%RUNNER_TEMP%\ZanLauncher.exe" --launcher-release-bin "%RUNNER_TEMP%\ZanLauncher-release.exe" --setup-bin "%RUNNER_TEMP%\zan-setup-pion.exe" --machine-setup-bin "%RUNNER_TEMP%\zan-setup-machine.exe"

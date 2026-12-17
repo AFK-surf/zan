@@ -182,6 +182,7 @@ func wantCode(t *testing.T, err error, code int, what string) {
 }
 
 func TestMachineCheckFixedDir(t *testing.T) {
+	t.Parallel()
 	m := newMachineLayout(`C:\Program Files`, newFakeMachineHost())
 	for _, ok := range []string{"", m.root, strings.ToUpper(m.root), m.root + string(filepath.Separator)} {
 		if err := m.checkFixedDir(ok); err != nil {
@@ -193,6 +194,7 @@ func TestMachineCheckFixedDir(t *testing.T) {
 }
 
 func TestMachineFreshInstallMatchesNSISLayout(t *testing.T) {
+	t.Parallel()
 	f := newMachineFixture(t)
 	f.mustInstall("0.4.6")
 	for _, rel := range []string{
@@ -223,6 +225,7 @@ func TestMachineFreshInstallMatchesNSISLayout(t *testing.T) {
 }
 
 func TestMachineUpgradeRotatesRootBinariesAndDropsOldTree(t *testing.T) {
+	t.Parallel()
 	f := newMachineFixture(t)
 	f.mustInstall("0.4.6")
 	f.mustInstall("0.4.7")
@@ -243,6 +246,7 @@ func TestMachineUpgradeRotatesRootBinariesAndDropsOldTree(t *testing.T) {
 
 // An install that zan-installer.nsi wrote (no SFX ever ran there) upgrades in place.
 func TestMachineUpgradesNSISInstall(t *testing.T) {
+	t.Parallel()
 	f := newMachineFixture(t)
 	f.write("Application/chrome.exe", "nsis chrome")
 	f.write("Application/zan-version.json", `{"version":"0.4.9"}`)
@@ -261,6 +265,7 @@ func TestMachineUpgradesNSISInstall(t *testing.T) {
 }
 
 func TestMachineRefusesWhileBrowserRuns(t *testing.T) {
+	t.Parallel()
 	f := newMachineFixture(t)
 	f.mustInstall("0.4.6")
 	for _, locked := range []string{"chrome.exe", "chrome.dll", "zan_invar_shell.dll"} {
@@ -276,6 +281,7 @@ func TestMachineRefusesWhileBrowserRuns(t *testing.T) {
 }
 
 func TestMachineRefusesUnownedDirectory(t *testing.T) {
+	t.Parallel()
 	f := newMachineFixture(t)
 	f.write("foreign.txt", "keep")
 	wantCode(t, f.install("0.4.6"), rcNotOwned, "unowned dir")
@@ -295,6 +301,7 @@ func TestMachineRefusesUnownedDirectory(t *testing.T) {
 }
 
 func TestMachineInspectFailuresStopBeforeAnyChange(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		rel  string
 		code int
@@ -326,6 +333,7 @@ func TestMachineInspectFailuresStopBeforeAnyChange(t *testing.T) {
 }
 
 func TestMachineRecoversEverySwapCrashPoint(t *testing.T) {
+	t.Parallel()
 	// BP1: interrupted while staging.
 	f := newMachineFixture(t)
 	f.mustInstall("0.4.6")
@@ -369,6 +377,7 @@ func TestMachineRecoversEverySwapCrashPoint(t *testing.T) {
 }
 
 func TestMachineBadPayloadAndFailedStepsPreserveInstall(t *testing.T) {
+	t.Parallel()
 	f := newMachineFixture(t)
 	f.mustInstall("0.4.6")
 	wantCode(t, f.install("0.4.7", "chrome.exe"), rcStageFailed, "payload without chrome.exe")
@@ -433,6 +442,7 @@ func sameTree(t *testing.T, what string, got, want map[string]string) {
 // A full disk or a refused rename anywhere after staging leaves the previous
 // install exactly as it was: Application, root binaries, Uninstall.exe and marker.
 func TestMachineActivationFailuresRollBack(t *testing.T) {
+	t.Parallel()
 	enospc := func(match string) func(string, io.Reader) error {
 		return func(dst string, src io.Reader) error {
 			if filepath.Base(dst) == match {
@@ -509,6 +519,7 @@ func TestMachineActivationFailuresRollBack(t *testing.T) {
 // is reported as needing repair, not as preserved. Its backups then survive a
 // retry that fails on a full disk, and a retry with room converges.
 func TestMachineInterruptedActivationKeepsBackupsUntilCommit(t *testing.T) {
+	t.Parallel()
 	f := newMachineFixture(t)
 	f.mustInstall("0.4.6")
 
@@ -581,6 +592,7 @@ func TestMachineInterruptedActivationKeepsBackupsUntilCommit(t *testing.T) {
 
 // A rollback step that fails is reported, and what it left is kept for repair.
 func TestMachineFailedRollbackIsReported(t *testing.T) {
+	t.Parallel()
 	f := newMachineFixture(t)
 	f.mustInstall("0.4.6")
 	f.m.rename = func(o, n string) error {
@@ -613,6 +625,7 @@ func TestMachineFailedRollbackIsReported(t *testing.T) {
 // every way the next run can fail, byte for byte, live Application and the
 // only zan-updater.exe backup included; a run that can finish then converges.
 func TestMachineRetriesAfterAnInterruptionKeepEveryFile(t *testing.T) {
+	t.Parallel()
 	type retry struct {
 		name     string
 		cancel   bool
@@ -727,6 +740,7 @@ func TestMachineRetriesAfterAnInterruptionKeepEveryFile(t *testing.T) {
 
 // A payload file that cannot be flushed fails the run before any live rename.
 func TestMachinePayloadSyncFailureTouchesNothingLive(t *testing.T) {
+	// Keep serial: this test replaces installer.SyncExtractedFile until the deferred restore.
 	f := newMachineFixture(t)
 	f.mustInstall("0.4.6")
 	f.write("zan-updater.exe.old", "updater 0.4.5")
@@ -764,6 +778,7 @@ func TestMachinePayloadSyncFailureTouchesNothingLive(t *testing.T) {
 // its version over an unfinished newer activation (installed 6, Application 8,
 // Setup 7) or over a half install of its own version by another installer.
 func TestMachineSetupRefusesToUndoAnUnfinishedActivation(t *testing.T) {
+	t.Parallel()
 	f := newMachineFixture(t)
 	f.mustInstall("0.4.6")
 	f.write("Application/zan-version.json", `{"version":"0.4.8"}`)
@@ -798,6 +813,7 @@ func TestMachineSetupRefusesToUndoAnUnfinishedActivation(t *testing.T) {
 // the root after machine-apply looked (here a 0.4.8 Setup run by hand between
 // machine-apply's check and its 0.4.7 Setup) is never downgraded.
 func TestMachineSilentSetupTakesMachineApplyRows(t *testing.T) {
+	t.Parallel()
 	silent := func(f *machineFixture, version string) error {
 		exe, tr := f.pack(version)
 		return f.m.install(exe, tr, machineInstallOptions{silent: true, desktop: true})
@@ -854,6 +870,7 @@ func TestMachineSilentSetupTakesMachineApplyRows(t *testing.T) {
 }
 
 func TestMachineStagingMarkerNamesTheInstaller(t *testing.T) {
+	t.Parallel()
 	f := newMachineFixture(t)
 	f.mustInstall("0.4.6")
 	exe, tr := f.pack("0.4.7")
@@ -876,6 +893,7 @@ func TestMachineStagingMarkerNamesTheInstaller(t *testing.T) {
 // Turned away before its activation (a browser that started while it unpacked,
 // a cancel, a full rollback) a Setup leaves the .zan-staging that was there.
 func TestMachineRefusalBeforeActivationRestoresStaging(t *testing.T) {
+	t.Parallel()
 	for _, prev := range []string{"", "zan=0.4.6\r\nlayout=machine-application-v1\r\n"} {
 		f := newMachineFixture(t)
 		f.mustInstall("0.4.6")
@@ -900,6 +918,7 @@ func TestMachineRefusalBeforeActivationRestoresStaging(t *testing.T) {
 }
 
 func TestMachineInstallCancelledBeforeActivation(t *testing.T) {
+	t.Parallel()
 	f := newMachineFixture(t)
 	f.mustInstall("0.4.6")
 	exe, tr := f.pack("0.4.7")
@@ -914,6 +933,7 @@ func TestMachineInstallCancelledBeforeActivation(t *testing.T) {
 }
 
 func TestMachineUninstall(t *testing.T) {
+	t.Parallel()
 	f := newMachineFixture(t)
 	wantCode(t, f.m.uninstall(), rcNotOwned, "uninstall without a root")
 
@@ -986,6 +1006,7 @@ func TestSetupNeverTakesTheUpdateLock(t *testing.T) {
 }
 
 func TestMachineInteractiveRefusesUnfinishedHigherStagingCuts(t *testing.T) {
+	t.Parallel()
 	for _, cut := range []string{"before_swap", "mid_swap", "after_marker", "same_ver_other_sha"} {
 		t.Run(cut, func(t *testing.T) {
 			f := newMachineFixture(t)
@@ -1016,6 +1037,7 @@ func TestMachineInteractiveRefusesUnfinishedHigherStagingCuts(t *testing.T) {
 }
 
 func TestMachinePayloadVersionMismatchRejectedBeforeSwap(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		name string
 		body string
@@ -1049,6 +1071,7 @@ func TestMachinePayloadVersionMismatchRejectedBeforeSwap(t *testing.T) {
 }
 
 func TestMachineStagingMarkerRemoveFailureReturnsError(t *testing.T) {
+	t.Parallel()
 	f := newMachineFixture(t)
 	f.mustInstall("0.4.6")
 	exe, tr := f.pack("0.4.7")
