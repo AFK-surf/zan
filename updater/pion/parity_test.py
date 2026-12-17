@@ -1038,6 +1038,64 @@ sys.exit(subprocess.call(sys.argv[1:]))
                 assert json.loads(stream.readline()) == ["--user-data-dir=" + str(profile)]
 
 
+def check_machine_delta_pair(go_bin: Path, pion_bin: Path, tmp: Path) -> int:
+    base, target = tmp / "machine-old", tmp / "machine-new"
+    for folder, version in ((base, "0.5.4"), (target, "0.5.5")):
+        folder.mkdir()
+        (folder / "zan-version.json").write_text(json.dumps({"version": version}), encoding="utf-8")
+        for name in ("chrome.exe", "ZanLauncher.exe", "zan-updater.exe", "zan.ico"):
+            (folder / name).write_bytes((name + version).encode())
+    for label, builder, applier in (("go", go_bin, pion_bin), ("pion", pion_bin, go_bin)):
+        patch = tmp / f"Zan-Delta-{label}.zdelta"
+        rc, sha, err = run_bin(builder, ["build-delta", str(base), str(target), "win32-x64",
+                                           "0.5.4", "0.5.5", str(patch)])
+        assert rc == 0 and len(sha.strip()) == 64, (label, rc, err)
+        dest = tmp / f"Application-{label}"
+        cmd = ["apply-delta", str(base), str(patch), str(dest), sha.strip().decode()]
+        rc, out, err = run_bin(applier, cmd)
+        assert rc == 0 and out.strip() == sha.strip(), (label, rc, err)
+        assert all((dest / f.name).read_bytes() == f.read_bytes() for f in target.iterdir())
+        browser = base / "chrome.exe"
+        original = browser.read_bytes()
+        browser.write_bytes(b"changed base")
+        rejected = tmp / f"rejected-{label}"
+        try:
+            # Go checks the machine base in its activator, outside ApplyDelta.
+            # Pion also enforces it in the decoder for either encoder's output.
+            rc, _, _ = run_bin(pion_bin, [*cmd[:3], str(rejected), cmd[-1]])
+            assert rc != 0 and not rejected.exists(), (label, rc)
+        finally:
+            browser.write_bytes(original)
+    print("Windows machine delta Go/Pion cross-apply and changed-base rejection passed")
+    return 4
+
+
+def windows_delta_oracle(tmp: Path) -> Path:
+    mod = tmp / "machine-oracle"
+    mod.mkdir()
+    for name in ("go.mod", "go.sum"):
+        shutil.copy2(UPDATER_DIR / name, mod / name)
+    shutil.copytree(UPDATER_DIR / "internal", mod / "internal")
+    (mod / "main.go").write_text("""package main
+import ("fmt"; "os"; "github.com/AFK-surf/zan/updater/internal/delta")
+func main() {
+    args := os.Args
+    if args[1] == "build-delta" {
+        s, err := delta.BuildDelta(args[2], args[3], args[4], args[5], args[6], args[7])
+        if err != nil { fmt.Fprintln(os.Stderr, err); os.Exit(1) }
+        fmt.Println(s.ToTreeSHA)
+    } else {
+        m, err := delta.ApplyDelta(args[2], args[3], args[4], args[5])
+        if err != nil { fmt.Fprintln(os.Stderr, err); os.Exit(1) }
+        fmt.Println(m.ToTreeSHA256)
+    }
+}
+""", encoding="utf-8")
+    binary = tmp / "delta-oracle.exe"
+    subprocess.check_call(["go", "build", "-o", str(binary), "."], cwd=mod)
+    return binary
+
+
 def check_windows_commands(go_bin: Path, pion_bin: Path, tmp: Path) -> int:
     import ctypes
     from ctypes import wintypes
@@ -1119,15 +1177,17 @@ func main() {
         args = ["machine-apply", "--envelope", str(pending), "--installer", str(target)]
         rc, _, err = run_bin(binary, args)
         assert rc == 1 and err, (binary, rc, err)
+        assert run_bin(binary, [*args, "--delta", str(target)])[0] == 2
+        if binary == pion_bin:
+            assert b"PF64 root updater" in err, err
+        rc, _, err = run_bin(binary, [*args[:3], "--delta", str(target)])
+        assert rc == 1 and err, (binary, rc, err)
         if binary == pion_bin:
             assert b"PF64 root updater" in err, err
             pending.write_text(json.dumps({"installPath": str(root), "method": "installer"}))
             assert run_bin(binary, ["watch", *data, "--install-root", str(root)]) == (0, b"", b"")
             rc, _, err = run_bin(binary, ["apply", *data])
             assert rc == 1 and b"another installation" in err, (rc, err)
-            for cmd in (args[:3], args):
-                rc, _, err = run_bin(binary, [*cmd, "--delta", str(target)])
-                assert rc == 1 and b"--delta is not supported" in err, (cmd, rc, err)
             assert pending.exists() and target.exists()
             # A live parent must time out without ever starting the target.
             rc, _, err = run_bin(binary, ["relaunch", *data, "--target", str(binary),
@@ -1135,7 +1195,7 @@ func main() {
             assert rc == 1 and b"timed out waiting" in err, (rc, err)
     print("Windows relaunch in restricted Job and verify-boot crash, handoff and live PID passed")
     print("Windows verify-boot exit codes 0/20/1, machine-apply argument, PF64 and delta guards passed")
-    return 21
+    return 21 + check_machine_delta_pair(windows_delta_oracle(tmp), pion_bin, tmp)
 
 
 def check_launcher_shell(go_bin: Path, pion_bin: Path, tmp: Path) -> int:
@@ -2271,6 +2331,7 @@ def main() -> None:
         checks += check_updater_locks(go_bin, pion_bin, tmp)
         checks += check_updater_commands(go_exe, pion_bin, tmp)
         checks += check_bundle_archives(go_bin, pion_bin, tmp)
+        checks += check_machine_delta_pair(go_bin, pion_bin, tmp)
         checks += check_zdelta_archive(go_bin, pion_bin, tmp)
         checks += check_release_tool(go_exe, pion_bin, tmp)
 

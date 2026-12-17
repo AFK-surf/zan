@@ -176,7 +176,7 @@ fn machine_transfer(w : World, src : fs::File, dst : Option[fs::File], size : In
   Ok(())
 }
 
-fn machine_private_setup(w : World, src : fs::File, exe : String, payload : FileArtifact) -> Result[Unit, String] {
+fn machine_private_copy(w : World, src : fs::File, exe : String, payload : FileArtifact) -> Result[Unit, String] {
   let dst = io_result(fs::open(w, exe, fs::OpenOptions::{ ..fs::open_options(), write: true, create_new: true, nofollow: true }))?
   let copied = machine_transfer(w, src, Some(dst), payload.size, payload.sha256)
   let closed = io_result(fs::close(w, dst))

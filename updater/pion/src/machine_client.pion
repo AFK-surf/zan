@@ -19,8 +19,13 @@ fn machine_bundle(w : World, install : String, version_file : String) -> Result[
   Ok(BundleVersion::{ ..bundle, version: state.committed })
 }
 
-fn machine_paths(user_data : String, version : String) -> Result[(String, String), String] {
+fn machine_paths(user_data : String, version : String, from : String = "") -> Result[(String, String), String] {
   validate_installer_version(version)?
+  if from != "" {
+    validate_installer_version(from)?
+    let base = path_join(mac_staging_root(user_data), "Zan-Delta-" + version)
+    return Ok((base + "-from-" + from + "-win32-x64.zdelta", base + "-latest.json"))
+  }
   let prefix = path_join(mac_staging_root(user_data), "Zan-Setup-" + version)
   Ok((prefix + "-win32-x64.exe", prefix + "-latest.json"))
 }
@@ -55,30 +60,58 @@ fn machine_store_setup(w : World, source : String, dest : String, payload : File
 }
 
 fn machine_drop_pending(w : World, data : String, pending : PendingAppUpdate) -> Result[Unit, String] {
-  let (exe, env) = machine_paths(data, pending.version)?
+  let (exe, env) = machine_paths(data, pending.version, from=pending.delta_from_version)?
   io_result(fs::remove_file(w, mac_pending_path(data)))?
   if eq_ignore_ascii_case(exe, pending.staged_path) { let _ = fs::remove_file(w, exe) }
   if eq_ignore_ascii_case(env, pending.envelope_path) { let _ = fs::remove_file(w, env) }
   Ok(())
 }
 
-fn machine_stage_full(
+fn machine_delta_for(artifact : PlatformArtifact, version : String) -> Result[DeltaArtifact, String] {
+  let size = if artifact.installer.size > 0L { artifact.installer.size } else { artifact.archive.size }
+  let d = match eligible_delta(artifact, version, size) {
+    Some(d) => d
+    None => return Err("no eligible machine delta")
+  }
+  validate_installer_version(d.from_version)?
+  validate_sha256(d.from_tree_sha256)?
+  validate_sha256(artifact.tree_sha256)?
+  validate_machine_payload(d.size, d.sha256)?
+  if d.url == "" { return Err("missing delta URL") }
+  Ok(d)
+}
+
+fn machine_delta_base(w : World, app : String, d : DeltaArtifact) -> Result[Unit, String] {
+  let base = scan_bundle_tree(w, app, "win32-x64", installed=true)?
+  if base.sha256 != d.from_tree_sha256 { return Err("machine delta base hash mismatch") }
+  Ok(())
+}
+
+fn machine_delta_payload(d : DeltaArtifact) -> FileArtifact {
+  FileArtifact::{ url: d.url, size: d.size, sha256: d.sha256, label: "" }
+}
+
+fn machine_stage_payload(
   w : World, ctx : UpdateContext, envelope : FetchedEnvelope, release : Manifest, artifact : PlatformArtifact,
-  effective : String, resume : Bool,
+  effective : String, resume : Bool, delta : Option[DeltaArtifact],
 ) -> Result[Option[PendingAppUpdate], String] {
-  let payload = artifact.installer
+  let (payload, from, layer) = match delta {
+    None => (artifact.installer, "", "full")
+    Some(d) => (machine_delta_payload(d), d.from_version, "delta")
+  }
+  let full = if artifact.installer.size > 0L { artifact.installer.size } else { artifact.archive.size }
   validate_machine_payload(payload.size, payload.sha256)?
-  let (exe, env) = machine_paths(ctx.user_data, release.version)?
+  let (exe, env) = machine_paths(ctx.user_data, release.version, from=from)?
   let dir = path_dir(exe)
   fs_result(fs_ops::mkdir_p(dir, mode=448))?
   if !machine_local_path(exe) || !(fs::lstat(w, dir) is Ok(info) && info.kind is fs::FileKind::Dir) {
     return Err("invalid machine staging directory")
   }
   let reuse = mac_read_pending(w, ctx.user_data) is Ok(Some(old)) && old.method == "installer" &&
-  old.version == release.version && old.installer_sha256 == payload.sha256 &&
+  old.version == release.version && old.delta_from_version == from && old.installer_sha256 == payload.sha256 &&
   eq_ignore_ascii_case(old.staged_path, exe) && machine_verify_file(w, exe, payload.size, payload.sha256).is_ok()
   if !reuse {
-    write_workflow_status(w, ctx, effective, UpdateState::Downloading, version=release.version, layer="full", total=payload.size)?
+    write_workflow_status(w, ctx, effective, UpdateState::Downloading, version=release.version, layer=layer, total=payload.size)?
     let tmp = download_verified_artifact(w, envelope.base_url, payload.url, payload.sha256, payload.size)?
     let result = machine_store_setup(w, tmp, exe, payload)
     let _ = fs::remove_file(w, tmp)
@@ -86,11 +119,11 @@ fn machine_stage_full(
   }
   fs_result(fs_ops::write_file_atomic(env, envelope.body.to_bytes(), mode=384))?
   let pending = PendingAppUpdate::{
-    version: release.version, from_version: ctx.bundle.version, delta_from_version: "",
+    version: release.version, from_version: ctx.bundle.version, delta_from_version: from,
     engine_version: release.engine_version, tree_sha256: artifact.tree_sha256,
     staged_path: exe, install_path: ctx.install, running_bundle_path: "",
     method: "installer", installer_sha256: payload.sha256, envelope_path: env,
-    downloaded_bytes: payload.size, full_archive_bytes: payload.size, ready_at: format_updater_time(ctx.now)?,
+    downloaded_bytes: payload.size, full_archive_bytes: full, ready_at: format_updater_time(ctx.now)?,
     swapped: false, resume,
   }
   mac_write_json(mac_pending_path(ctx.user_data), marshal_pending_app_update(pending))?
@@ -102,9 +135,40 @@ fn machine_stage_full(
       }
     }
   }
-  write_workflow_status(w, ctx, effective, UpdateState::StagedApp, version=release.version, layer="full",
-    downloaded=payload.size, full_archive_bytes=payload.size, message="Update " + release.version + " ready · Click Update to install")?
+  write_workflow_status(w, ctx, effective, UpdateState::StagedApp, version=release.version, layer=layer,
+    downloaded=payload.size, full_archive_bytes=full, message="Update " + release.version + " ready · Click Update to install")?
   Ok(Some(pending))
+}
+
+fn machine_record_delta_result(data : String, sha : String, code : Int) -> Unit {
+  // Do not continually select a patch whose reconstructed binaries failed
+  // verification. Busy and cancelled operations can be retried.
+  if code == 15 {
+    let _ = fs_ops::write_file_atomic(path_join(data, "updates/failed-delta"), sha.to_bytes(), mode=384)
+  }
+}
+
+fn machine_stage_update(
+  w : World, ctx : UpdateContext, envelope : FetchedEnvelope, release : Manifest, artifact : PlatformArtifact,
+  effective : String, resume : Bool, state : MachineState,
+) -> Result[Option[PendingAppUpdate], String] {
+  let attempt = fn() -> Result[Option[PendingAppUpdate], String] {
+    if resume || !machine_complete(state, ctx.bundle.version) { return Err("machine installation incomplete") }
+    let d = machine_delta_for(artifact, ctx.bundle.version)?
+    if read_optional_updater_file(w, path_join(ctx.user_data, "updates/failed-delta")) is Ok(Some(sha)) && sha == d.sha256 {
+      return Err("machine delta failed activation")
+    }
+    machine_delta_base(w, path_join(ctx.install, MACHINE_APP_DIR_NAME), d)?
+    machine_stage_payload(w, ctx, envelope, release, artifact, effective, false, Some(d))
+  }
+  match attempt() {
+    Ok(pending) => Ok(pending)
+    Err(reason) => {
+      let line = format_updater_time(ctx.now)? + " win32-x64 " + ctx.bundle.version + " -> " + release.version + ": " + reason
+      let _ = fs_ops::write_file_atomic(path_join(ctx.user_data, "updates/last-delta-fallback.log"), (line + "\n").to_bytes(), mode=384)
+      machine_stage_payload(w, ctx, envelope, release, artifact, effective, resume, None)
+    }
+  }
 }
 
 fn machine_check(
@@ -125,7 +189,7 @@ fn machine_check(
         return Ok(None)
       }
       let resume = plan is MachinePlan::Resume
-      if cmp > 0 || resume { return machine_stage_full(w, ctx, envelope, release, artifact, effective, resume) }
+      if cmp > 0 || resume { return machine_stage_update(w, ctx, envelope, release, artifact, effective, resume, state) }
     } else if cmp > 0 { return Err("manifest missing win32-x64") }
   }
   if machine_complete(state, ctx.bundle.version) && mac_read_pending(w, ctx.user_data) is Ok(Some(p)) &&
@@ -159,30 +223,43 @@ fn machine_settle(w : World, data : String, applied : PendingAppUpdate) -> Resul
 }
 
 fn machine_handoff(w : World, data : String, pending : PendingAppUpdate) -> Result[Int, String] {
-  if pending.delta_from_version != "" { return Err("machine-apply --delta is not supported") }
+  let delta = pending.delta_from_version != ""
   let root = machine_root()?
   if !eq_ignore_ascii_case(pending.install_path, root) { return Err("machine update targets another installation") }
   let (updater, publisher) = machine_updater(w, root)?
-  let (exe, env) = machine_paths(data, pending.version)?
+  let (exe, env) = machine_paths(data, pending.version, from=pending.delta_from_version)?
   if !eq_ignore_ascii_case(pending.staged_path, exe) || !eq_ignore_ascii_case(pending.envelope_path, env) {
     return Err("pending machine files outside staging")
   }
   let signed = verify_update_envelope(machine_read(w, env, MAX_RELEASE_MANIFEST_BYTES.to_int())?,
     production_update_keys()?, empty_machine_watermark(), clock_now_ms(w) / 1000L, false)?
   let release = signed.manifest
-  if release.paused || release.version != pending.version ||
-  !(release.platforms.get("win32-x64") is Some(p) && p.installer.sha256 == pending.installer_sha256 &&
-    p.installer.size == pending.downloaded_bytes) { return Err("pending installer does not match signed release") }
-  machine_verify_file(w, exe, pending.downloaded_bytes, pending.installer_sha256)?
-  machine_match(publisher, machine_signer(exe)?)?
+  if release.paused || release.version != pending.version { return Err("pending release no longer active") }
+  let artifact = match release.platforms.get("win32-x64") {
+    Some(a) => a
+    None => return Err("missing Windows release")
+  }
+  let payload = if delta {
+    let d = machine_delta_for(artifact, pending.delta_from_version)?
+    if d.from_version != pending.delta_from_version || pending.tree_sha256 != artifact.tree_sha256 {
+      return Err("pending delta metadata mismatch")
+    }
+    machine_delta_payload(d)
+  } else { artifact.installer }
+  if payload.sha256 != pending.installer_sha256 || payload.size != pending.downloaded_bytes {
+    return Err("pending payload does not match signed release")
+  }
+  machine_verify_file(w, exe, payload.size, payload.sha256)?
+  if !delta { machine_match(publisher, machine_signer(exe)?)? }
   io_result(os::chdir(w, root))?
-  let args = ["machine-apply", "--envelope", env, "--installer", exe]
+  let args = ["machine-apply", "--envelope", env, if delta { "--delta" } else { "--installer" }, exe]
   let options = win_ops::ElevateOptions::{ ..win_ops::ElevateOptions::default(), working_dir: root }
   let code = match win_ops::run_elevated_with_options(updater, args, options) {
     Err(win_ops::WinOpsError::Cancelled) => return machine_exit(w, 1223, "administrator approval cancelled")
     Err(error) => return Err(error.message())
     Ok(code) => code
   }
+  if delta { machine_record_delta_result(data, payload.sha256, code) }
   if code != 0 { return machine_exit(w, code, "elevated updater failed") }
   if !machine_complete(machine_state(w, root), pending.version) { return Err("machine update did not commit") }
   let _ = machine_settle(w, data, pending)

@@ -1,0 +1,273 @@
+///| Machine deltas run under both updater and installer locks. A failed
+///| rollback retains the marker and every remaining backup for Setup repair.
+import "fs"
+import "fs_ops"
+import "ioerr"
+import "win_ops"
+
+struct MachineRegistration {
+  hive : win_ops::RegHive
+  key : String
+}
+
+fn machine_registration() -> MachineRegistration {
+  MachineRegistration::{
+    hive: win_ops::RegHive::LocalMachine,
+    key: "Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\Zan",
+  }
+}
+
+fn machine_register_update(reg : MachineRegistration, version : String, kb : Int64) -> Result[Unit, String] {
+  let hive = reg.hive
+  let key = reg.key
+  let previous = match win_ops::reg_get_string(hive, key, "DisplayVersion") {
+    Ok(v) => Some(v)
+    Err(win_ops::WinOpsError::NotFound(_)) => None
+    Err(e) => return Err(e.message())
+  }
+  win_result(win_ops::reg_set_string(hive, key, "DisplayVersion", version))?
+  if win_ops::reg_set_dword(hive, key, "EstimatedSize", kb) is Err(error) {
+    let restored = match previous {
+      Some(v) => win_ops::reg_set_string(hive, key, "DisplayVersion", v)
+      None => win_ops::reg_delete_value(hive, key, "DisplayVersion")
+    }
+    win_result(restored)?
+    return Err(error.message())
+  }
+  // Notification is advisory. Both registry values are already committed.
+  let _ = win_ops::shell_notify_assoc_changed()
+  Ok(())
+}
+
+// A numbered backup can still be mapped by the previous updater process.
+fn machine_backup_slot(w : World, path : String) -> Result[String, String] {
+  for i in 0..<100 {
+    let slot = path + ".old" + (if i == 0 { "" } else { i.to_string() })
+    match fs::lstat(w, slot) {
+      Err(e) => if ioerr::is_not_found(e) { return Ok(slot) } else { return Err(e.message) }
+      Ok(_) => ()
+    }
+  }
+  Err("no available machine backup for " + path)
+}
+
+fn machine_swap_files(
+  w : World, root : String, names : Array[String],
+  commit : () -> Result[Unit, String], rename_file : (String, String) -> Result[Unit, String],
+) -> Result[Unit, (Bool, String)] {
+  let moves : Array[(String, String)] = []
+  let advance = fn(src : String, dst : String) -> Result[Unit, String] {
+    rename_file(src, dst)?
+    moves.push((src, dst))
+    Ok(())
+  }
+  let install = fn() -> Result[Unit, String] {
+    for name in names {
+      let path = path_join(root, name)
+      match fs::lstat(w, path) {
+        Ok(_) => advance(path, machine_backup_slot(w, path)?)?
+        Err(e) => if !ioerr::is_not_found(e) { return Err(e.message) }
+      }
+      advance(path + (if name == MACHINE_APP_DIR_NAME { ".staging" } else { ".new" }), path)?
+    }
+    commit()
+  }
+  let result = install()
+  if result is Err(reason) {
+    let errors : Array[String] = []
+    let mut i = moves.length()
+    while i > 0 {
+      i = i - 1
+      let (src, dst) = moves[i]
+      if rename_file(dst, src) is Err(e) { errors.push(e) }
+    }
+    if !errors.is_empty() {
+      return Err((false, "rollback failed: " + errors.join(", ") + " after " + reason + ". Run Zan Setup to repair."))
+    }
+    return Err((true, reason))
+  }
+  Ok(())
+}
+
+fn machine_delta_names() -> Array[String] {
+  [MACHINE_APP_DIR_NAME, "ZanLauncher.exe", "zan-updater.exe", "zan.ico", ".zan-installed"]
+}
+
+fn machine_delta_backups(w : World, root : String) -> Result[Array[(String, Bool)], String] {
+  let backups : Array[(String, Bool)] = []
+  for entry in io_result(fs::read_dir(w, root))? {
+    for name in machine_delta_names() {
+      let prefix = name + ".old"
+      if !entry.name.starts_with(prefix) { continue }
+      let suffix = entry.name.slice(prefix.length(), entry.name.length())
+      let mut numeric = true
+      for i in 0..<suffix.length() {
+        let c = suffix.code_unit_at(i)
+        if c < 48 || c > 57 { numeric = false }
+      }
+      if numeric { backups.push((path_join(root, entry.name), name == MACHINE_APP_DIR_NAME)) }
+    }
+  }
+  Ok(backups)
+}
+
+fn machine_delta_guard(w : World, root : String) -> Result[Int, String] {
+  let paths = machine_delta_backups(w, root)?
+  for name in machine_delta_names() {
+    paths.push((path_join(root, name + (if name == MACHINE_APP_DIR_NAME { ".staging" } else { ".new" })), name == MACHINE_APP_DIR_NAME))
+  }
+  for file in ["zan.ico", "Application/ZanLauncher.exe", "Application/zan-updater.exe",
+    "Application/chrome.dll", "Application/zan_invar_shell.dll"] {
+    paths.push((path_join(root, file), false))
+  }
+  for item in paths {
+    let (path, dir) = item
+    match win_ops::verify_path_security(path, dir, win_ops::AdminAclPolicy::NonAdminReadExec) {
+      Err(win_ops::WinOpsError::NotFound(_)) => ()
+      Err(win_ops::WinOpsError::UnsafeAcl(_)) => return machine_exit(w, 13, "unsafe permissions on " + path)
+      Err(e) => return machine_exit(w, 12, e.message())
+      Ok(_) => if !dir && !win_regular(w, path) { return machine_exit(w, 12, "unsafe machine file " + path) }
+    }
+  }
+  Ok(0)
+}
+
+fn machine_discard_prepared(w : World, root : String) -> Result[Unit, String] {
+  for name in machine_delta_names() {
+    let dst = path_join(root, name)
+    let removed = if name == MACHINE_APP_DIR_NAME { fs::remove_all(w, dst + ".staging") } else { fs::remove_file(w, dst + ".new") }
+    if removed is Err(e) && !ioerr::is_not_found(e) { return Err(e.message) }
+  }
+  Ok(())
+}
+
+fn machine_install_root_file(w : World, src : String, dst : String) -> Result[Unit, String] {
+  let _ = io_result(fs::copy_file_exclusive(w, src, dst))?
+  let file = io_result(fs::open(w, dst, fs::OpenOptions::{ ..fs::open_options(), nofollow: true, write: true }))?
+  let result = fs::sync(w, file)
+  let closed = fs::close(w, file)
+  io_result(result)?
+  io_result(closed)
+}
+
+// The elevated updater must not resolve icacls through the user's PATH or
+// SystemRoot. Use the machine registry and verify the tool and its parents.
+fn machine_grant_sandbox(w : World, dir : String) -> Result[Unit, String] {
+  let windows = win_result(win_ops::reg_get_string(win_ops::RegHive::LocalMachine,
+    "SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion", "SystemRoot"))?
+  let sys = path_join(windows, "System32")
+  machine_parents(sys)?
+  let tool = path_join(sys, "icacls.exe")
+  win_result(win_ops::verify_path_security(tool, false, win_ops::AdminAclPolicy::NonAdminReadExec))?
+  win_grant_with_tool(w, dir, tool)
+}
+
+fn machine_prepare_delta(
+  w : World, cfg : MachineApply, file : String, delta : DeltaArtifact, tree : String, version : String,
+) -> Result[(Array[String], Int64), String] {
+  let root = cfg.root
+  machine_discard_prepared(w, root)?
+  let stage = path_join(root, "Application.staging")
+  let _ = apply_release_delta(w, path_join(root, MACHINE_APP_DIR_NAME), file, stage, tree, machine_base=delta.from_tree_sha256)?
+  if !win_regular(w, path_join(stage, "chrome.exe")) ||
+  !machine_same(read_bundle_version(w, path_join(stage, "zan-version.json"))?.version, version) {
+    return Err("invalid reconstructed Application")
+  }
+  let names = [MACHINE_APP_DIR_NAME]
+  for name in ["ZanLauncher.exe", "zan-updater.exe", "zan.ico"] {
+    let src = path_join(stage, name)
+    if name == "zan.ico" && !win_regular(w, src) { continue }
+    if !win_regular(w, src) { return Err("missing " + name) }
+    let dst = path_join(root, name + ".new")
+    machine_install_root_file(w, src, dst)?
+    if name != "zan.ico" { machine_match(cfg.publisher, machine_signer(dst)?)? }
+    names.push(name)
+  }
+  let marker = "zan=" + version + "\r\n" + MACHINE_LAYOUT_MARKER_LINE + "\r\n"
+  fs_result(fs_ops::write_file_atomic(path_join(root, ".zan-installed.new"), marker.to_bytes(), mode=420))?
+  names.push(".zan-installed")
+  machine_grant_sandbox(w, stage)?
+  let mut total = 0L
+  let files = scan_bundle_tree(w, stage, "win32-x64")?
+  if files.sha256 != tree { return Err("machine tree changed before activation") }
+  for entry in files.entries { total = total + entry.size }
+  Ok((names, total / 1024L))
+}
+
+fn machine_activate_delta(
+  w : World, cfg : MachineApply, patch : String, reg : MachineRegistration,
+  d : DeltaArtifact, artifact : PlatformArtifact, version : String,
+) -> Result[Int, String] {
+  let root = cfg.root
+  let app = path_join(root, MACHINE_APP_DIR_NAME)
+  let guard_code = machine_delta_guard(w, root)?
+  if guard_code != 0 { return Ok(guard_code) }
+  if win_app_busy(w, app) { return machine_exit(w, 3, "Zan is running") }
+  if machine_delta_base(w, app, d) is Err(error) { return machine_exit(w, 15, error) }
+  // Only a complete installation reaches this point, so no previous marker
+  // may be overwritten. Setup can resume even if this process is interrupted.
+  let marker = path_join(root, ".zan-staging")
+  let sha = if validate_sha256(artifact.installer.sha256).is_ok() { artifact.installer.sha256 } else { d.sha256 }
+  let body = "zan=" + version + "\r\n" + MACHINE_LAYOUT_MARKER_LINE + "\r\nsha256=" + sha + "\r\n"
+  if fs_result(fs_ops::write_file_atomic(marker, body.to_bytes(), mode=420)) is Err(error) {
+    return machine_exit(w, 16, error)
+  }
+  let abandon = fn(code : Int, error : String) -> Result[Int, String] {
+    machine_discard_prepared(w, root)?
+    io_result(fs::remove_file(w, marker))?
+    machine_exit(w, code, error)
+  }
+  let (names, kb) = match machine_prepare_delta(w, cfg, patch, d, artifact.tree_sha256, version) {
+    Err(error) => return abandon(15, error)
+    Ok(prepared) => prepared
+  }
+  if win_app_busy(w, app) { return abandon(3, "Zan is running") }
+  let commit = fn() -> Result[Unit, String] { machine_register_update(reg, version, kb) }
+  let rename_file = fn(src : String, dst : String) -> Result[Unit, String] {
+    win_result(win_ops::move_file_ex(src, dst, false, false))
+  }
+  match machine_swap_files(w, root, names, commit, rename_file) {
+    Err((true, reason)) => return abandon(15, reason)
+    Err((false, reason)) => return machine_exit(w, 15, reason)
+    Ok(_) => ()
+  }
+  if fs::remove_file(w, marker) is Err(e) { return machine_exit(w, 16, e.message) }
+  // A running root updater may keep its backup mapped until the next update.
+  if machine_delta_backups(w, root) is Ok(backups) {
+    for item in backups {
+      let (path, dir) = item
+      if dir { let _ = fs::remove_all(w, path) } else { let _ = fs::remove_file(w, path) }
+    }
+  }
+  Ok(0)
+}
+
+fn machine_private_delta(
+  w : World, cfg : MachineApply, file : fs::File, dir : String, reg : MachineRegistration,
+  artifact : PlatformArtifact, initial : MachineState, high : String, next : Watermark,
+) -> Result[Int, String] {
+  if initial.committed == "" { return machine_exit(w, 14, "machine installation marker missing") }
+  if !machine_complete(initial, initial.committed) { return machine_exit(w, 15, "full Setup required") }
+  let d = machine_delta_for(artifact, initial.committed)?
+  let patch = path_join(dir, "update.zdelta")
+  win_result(win_ops::verify_admin_only_dir(dir))?
+  machine_private_copy(w, file, patch, machine_delta_payload(d))?
+  // The private copy did not hold the installer mutex. Reclassify before
+  // mutating anything and keep it through the final receipt.
+  let result = machine_with_mutex(MACHINE_INSTALL_MUTEX, fn() -> Result[Int, String] {
+    let state = machine_protected_state(w, cfg.root)?
+    let version = next.high_water_version
+    match machine_plan(state, version, artifact.installer.sha256, high) {
+      MachinePlan::Receipt => ()
+      MachinePlan::Candidate => {
+        if !machine_complete(state, d.from_version) { return machine_exit(w, 15, "machine base changed") }
+        let code = machine_activate_delta(w, cfg, patch, reg, d, artifact, version)?
+        if code != 0 { return Ok(code) }
+      }
+      _ => return machine_exit(w, 17, "machine installation changed")
+    }
+    machine_receipt(w, cfg, path_join(cfg.data, "watermark.json"), next)?
+    Ok(0)
+  })?
+  match result { Some(code) => Ok(code), None => machine_exit(w, 4, "machine installer busy") }
+}
