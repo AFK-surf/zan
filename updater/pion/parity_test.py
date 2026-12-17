@@ -36,6 +36,7 @@ import re
 import select
 import shutil
 import socketserver
+import struct
 import subprocess
 import sys
 import tarfile
@@ -2434,6 +2435,103 @@ def pe_subsystem(path: Path) -> int:
     return int.from_bytes(data[pe + 24 + 68:pe + 24 + 70], "little")
 
 
+def pe_resources(data: bytes) -> dict[int, list[bytes]]:
+    """Every resource of a PE image by type ID: type, name and language levels."""
+    pe = struct.unpack_from("<I", data, 0x3C)[0]
+    assert data[pe:pe + 4] == b"PE\0\0", "not a PE image"
+    count, optional = struct.unpack_from("<H", data, pe + 6)[0], struct.unpack_from("<H", data, pe + 20)[0]
+    opt = pe + 24
+    rva, size = struct.unpack_from("<II", data, opt + (112 if struct.unpack_from("<H", data, opt)[0] == 0x20B else 96) + 16)
+    assert rva and size, "no resource directory"
+
+    def offset(address: int) -> int:
+        for i in range(count):
+            virtual, va, raw_size, raw = struct.unpack_from("<IIII", data, opt + optional + 40 * i + 8)
+            if va <= address < va + max(virtual, raw_size):
+                return raw + address - va
+        raise AssertionError(f"RVA {address:#x} is outside every section")
+
+    base = offset(rva)
+
+    def entries(at: int):
+        named, ids = struct.unpack_from("<HH", data, base + at + 12)
+        for i in range(named + ids):
+            yield struct.unpack_from("<II", data, base + at + 16 + 8 * i)
+
+    found: dict[int, list[bytes]] = {}
+    for kind, names in entries(0):
+        for _, languages in entries(names & 0x7FFFFFFF):
+            for _, leaf in entries(languages & 0x7FFFFFFF):
+                address, length = struct.unpack_from("<II", data, base + leaf)
+                found.setdefault(kind, []).append(data[offset(address):offset(address) + length])
+    return found
+
+
+def pe_identity(path: Path) -> dict:
+    """The icon images, binary versions and VERSIONINFO strings Explorer shows."""
+    res = pe_resources(path.read_bytes())
+    assert len(res.get(14, [])) == 1 and len(res.get(16, [])) == 1, (path.name, sorted(res))
+    version = res[16][0]
+    fixed = version.index(struct.pack("<I", 0xFEEF04BD))
+    strings = {}
+    for key in ("CompanyName", "FileDescription", "FileVersion", "InternalName", "LegalCopyright",
+                "OriginalFilename", "ProductName", "ProductVersion"):
+        at = version.index((key + "\0").encode("utf-16-le")) + 2 * (len(key) + 1)
+        at += (4 - at % 4) % 4
+        end = at
+        while version[end:end + 2] != b"\0\0":
+            end += 2
+        strings[key] = version[at:end].decode("utf-16-le")
+    return {"icons": sorted(res.get(3, [])), "group": res[14][0], "strings": strings,
+            "versions": struct.unpack_from("<4I", version, fixed + 8)}
+
+
+def check_windows_launcher_resources(pion_launcher: Path, release_launcher: Path, tmp: Path) -> int:
+    """Pion launchers carry the Zan icon and VERSIONINFO Go's winres writes, and stay valid once signed."""
+    ico = (UPDATER_DIR / "pion/res/zan.ico").read_bytes()
+    images = sorted(ico[o:o + n] for n, o in (struct.unpack_from("<II", ico, 6 + 16 * i + 8)
+                                              for i in range(struct.unpack_from("<H", ico, 4)[0])))
+    version = "1.2.3-rc.1"
+    go_launcher = tmp / "go-resources" / "ZanLauncher.exe"
+    helper = (UPDATER_DIR.parent / "scripts/release/win-go-build.mjs").as_uri()
+    subprocess.check_call(["node", "--input-type=module", "-e",
+                           f"import {{ buildWinGoExe }} from {json.dumps(helper)};"
+                           "buildWinGoExe({ pkg: './cmd/zan-launcher', out: process.argv[1], ldflags: '-H=windowsgui -s -w',"
+                           " version: process.argv[2], description: 'Zan', filename: 'ZanLauncher.exe' });",
+                           str(go_launcher), version])
+    expected = pe_identity(go_launcher)
+    assert expected["icons"] == images and expected["strings"]["FileVersion"] == version, expected["strings"]
+    released = pe_identity(release_launcher)
+    assert released == expected, ("Pion and Go launcher identity", released["strings"], expected["strings"])
+    default = pe_identity(pion_launcher)
+    assert default["icons"] == images and default["versions"] == (0, 0, 0, 0), default["versions"]
+    assert default["strings"] == {**expected["strings"], "FileVersion": "0.0.0", "ProductVersion": "0.0.0"}
+
+    signed = tmp / "signed" / "ZanLauncher.exe"
+    signed.parent.mkdir()
+    shutil.copyfile(release_launcher, signed)
+    script = tmp / "trust-sign.ps1"
+    script.write_text(
+        '$ErrorActionPreference = "Stop"\n'
+        '$cert = New-SelfSignedCertificate -Type CodeSigningCert -Subject "CN=Zan resource parity" -CertStoreLocation Cert:\\CurrentUser\\My\n'
+        '$cer = Join-Path $env:TEMP ($cert.Thumbprint + ".cer")\n'
+        '$stores = @("Cert:\\LocalMachine\\Root", "Cert:\\LocalMachine\\TrustedPublisher")\n'
+        'try {\n'
+        '  Export-Certificate -Cert $cert -FilePath $cer | Out-Null\n'
+        '  foreach ($s in $stores) { Import-Certificate -FilePath $cer -CertStoreLocation $s | Out-Null }\n'
+        '  $null = Set-AuthenticodeSignature -FilePath $args[0] -Certificate $cert -HashAlgorithm SHA256\n'
+        '  (Get-AuthenticodeSignature -FilePath $args[0]).Status.ToString()\n'
+        '} finally {\n'
+        '  foreach ($s in $stores + "Cert:\\CurrentUser\\My") { Remove-Item -Path (Join-Path $s $cert.Thumbprint) -ErrorAction SilentlyContinue }\n'
+        '  Remove-Item -Path $cer -ErrorAction SilentlyContinue\n'
+        '}\n', encoding="utf-8")
+    status = subprocess.check_output(["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(script), str(signed)],
+                                     text=True, timeout=120).strip()
+    assert status == "Valid", status
+    assert pe_identity(signed) == released and signed.stat().st_size > release_launcher.stat().st_size
+    return 4
+
+
 def check_windows_launcher(go_exe: str, pion_launcher: Path, tmp: Path) -> int:
     """Go and Pion ZanLauncher.exe start the same Chrome and updater command lines."""
     # Long path names, as both launchers resolve their own location.
@@ -2681,7 +2779,9 @@ def check_zdelta_archive(go_bin: Path, pion_bin: Path, tmp: Path) -> int:
         build_args = ["build-delta", str(old), str(new), platform, "0.5.3", "0.5.4", str(patch)]
         rc, out, stderr = run_bin(encoder, build_args)
         assert (rc, out) == (0, expected), (label, stderr, out)
-        rc, layout, stderr = run_bin(go_bin, ["inspect-delta", str(patch)])
+        assert_parity(go_bin, pion_bin, f"inspect-delta:{label}", ["inspect-delta", str(patch)], expect_ok=True)
+        checks += 1
+        rc, layout, stderr = run_bin(pion_bin, ["inspect-delta", str(patch)])
         assert rc == 0, (label, stderr)
         manifest = json.loads(layout)
         operations = {entry["path"]: entry["op"] for entry in manifest["entries"]}
@@ -2703,6 +2803,10 @@ def check_zdelta_archive(go_bin: Path, pion_bin: Path, tmp: Path) -> int:
         checks += 1
 
     good = tmp / "go.zdelta"
+    not_delta = tmp / "not-a-delta.zdelta"
+    not_delta.write_bytes(b"\x28\xb5\x2f\xfd" + b"\0" * 64)
+    assert_parity(go_bin, pion_bin, "inspect-delta:not a delta", ["inspect-delta", str(not_delta)], expect_ok=False)
+    checks += 1
     truncated = tmp / "truncated.zdelta"
     truncated.write_bytes(good.read_bytes()[:-12])
     different_base = tmp / "different-delta-base"
@@ -2744,8 +2848,8 @@ def check_shifted_delta_sizes(go_bin: Path, pion_bin: Path, tmp: Path) -> int:
         args = ["build-delta", str(old), str(new), "darwin-arm64", "0.5.3", "0.5.4", str(archive)]
         rc, sha, err = run_bin(builder, args)
         assert rc == 0, (shift, label, err)
-        rc, layout, err = run_bin(go_bin, ["inspect-delta", str(archive)])
-        assert rc == 0, (shift, label, err)
+        rc, layout, err = run_bin(pion_bin, ["inspect-delta", str(archive)])
+        assert rc == 0 and run_bin(go_bin, ["inspect-delta", str(archive)])[1] == layout, (shift, label, err)
         assert json.loads(layout)["entries"][0]["op"] == "patch", (shift, label, layout)
         reconstructed = tmp / f"shift-out-{shift}-{label}"
         rc, applied_sha, err = run_bin(
@@ -2776,6 +2880,7 @@ def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--pion-bin", help="Prebuilt pure-Pion zan_updater_core binary")
     ap.add_argument("--launcher-bin", help="Prebuilt Pion ZanLauncher.exe (Windows)")
+    ap.add_argument("--launcher-release-bin", help="Pion ZanLauncher.exe built by win-pion-build.mjs as 1.2.3-rc.1")
     ap.add_argument("--live", action="store_true", help="Also check the current production envelope")
     args = ap.parse_args()
 
@@ -2796,6 +2901,10 @@ def main() -> None:
             if not args.launcher_bin:
                 ap.error("Windows launcher parity requires --launcher-bin")
             checks += check_windows_launcher(go_exe, Path(args.launcher_bin).resolve(), tmp)
+            if not args.launcher_release_bin:
+                ap.error("Windows launcher resources require --launcher-release-bin")
+            checks += check_windows_launcher_resources(
+                Path(args.launcher_bin).resolve(), Path(args.launcher_release_bin).resolve(), tmp)
             checks += check_windows_legacy_cleanup(Path(args.pion_bin).resolve(), tmp)
             checks += check_setup_engine(tmp / "delta-oracle.exe", tmp)
             print(f"Windows updater parity: {checks} passed")

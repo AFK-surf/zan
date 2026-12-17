@@ -1,0 +1,66 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+import { buildWinPionExe, versionRci } from "./win-pion-build.mjs";
+
+const scriptDir = path.dirname(fileURLToPath(import.meta.url));
+const resDir = path.resolve(scriptDir, "..", "..", "updater", "pion", "res");
+
+test("versionRci: FILEVERSION from the numeric core, strings from the whole version", () => {
+  assert.equal(versionRci("1.2.3"), '#define ZAN_VERSION_BIN 1,2,3,0\n#define ZAN_VERSION_STR "1.2.3"\n');
+  assert.equal(versionRci("0.5.6-rc.1"), '#define ZAN_VERSION_BIN 0,5,6,0\n#define ZAN_VERSION_STR "0.5.6-rc.1"\n');
+  assert.equal(versionRci("01.2.3"), '#define ZAN_VERSION_BIN 1,2,3,0\n#define ZAN_VERSION_STR "01.2.3"\n');
+  for (const bad of ["", "1.2", "1.2.3.4", "1.2.3+build", "1.2.3-", '1.2.3-"x', "1.2.3-a\\b", "65536.0.0", "v1.2.3"]) {
+    assert.throws(() => versionRci(bad), /not semver/, bad);
+  }
+});
+
+test("the checked-in resources: the release icon, a 0.0.0 version, and every input beside the .rc", () => {
+  assert.ok(fs.readFileSync(path.join(resDir, "zan.ico")).equals(fs.readFileSync(path.join(scriptDir, "zan.ico"))),
+    "updater/pion/res/zan.ico must stay byte-identical to scripts/release/zan.ico");
+  const defines = (text) => text.split("\n").filter((line) => line.startsWith("#define"));
+  assert.deepEqual(defines(fs.readFileSync(path.join(resDir, "zan_version.rci"), "utf8")), defines(versionRci("0.0.0")));
+  // pionc's cache key covers only the files in the .rc's own directory.
+  const rc = fs.readFileSync(path.join(resDir, "launcher.rc"), "utf8");
+  const inputs = [...rc.matchAll(/^(?:#include|\d+\s+ICON)\s+"([^"]+)"/gm)].map((m) => m[1]);
+  assert.deepEqual(inputs, ["zan_version.rci", "zan.ico"]);
+  const toml = fs.readFileSync(path.join(resDir, "..", "launcher", "pion.toml"), "utf8");
+  assert.match(toml, /^rc_sources = \["\.\.\/res\/launcher\.rc"\]$/m);
+});
+
+test("buildWinPionExe builds a copy with the version written in, replaces the output, and leaves the checkout alone", () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "zan-win-pion-test-"));
+  const checkoutRci = fs.readFileSync(path.join(resDir, "zan_version.rci"));
+  try {
+    const out = path.join(tmp, "ZanLauncher.exe");
+    fs.writeFileSync(out, "previous build");
+    const calls = [];
+    buildWinPionExe({
+      pkg: "launcher", out, version: "4.5.6-rc.2", pionc: "pionc-test",
+      run(file, args) {
+        const pkgDir = args[2];
+        calls.push({ file, args, existing: fs.existsSync(out),
+          rci: fs.readFileSync(path.join(pkgDir, "..", "res", "zan_version.rci"), "utf8"),
+          manifest: fs.existsSync(path.join(pkgDir, "pion.toml")) });
+        fs.writeFileSync(args[4], "built");
+      },
+    });
+    assert.equal(calls.length, 1);
+    const [call] = calls;
+    assert.equal(call.file, "pionc-test");
+    assert.deepEqual([call.args[0], call.args[1], path.basename(call.args[2]), call.args[3], call.args[4]],
+      ["build", "--locked", "launcher", "-o", out]);
+    assert.ok(!call.args[2].startsWith(path.dirname(resDir)), "the build runs outside the checkout");
+    assert.ok(call.manifest && !call.existing, "a full package copy, and no output for pionc to refuse");
+    assert.equal(call.rci, versionRci("4.5.6-rc.2"));
+    assert.ok(!fs.existsSync(path.dirname(path.dirname(call.args[2]))), "the copy is removed");
+    assert.equal(fs.readFileSync(out, "utf8"), "built");
+    assert.ok(fs.readFileSync(path.join(resDir, "zan_version.rci")).equals(checkoutRci), "the checkout's version file is unchanged");
+    assert.throws(() => buildWinPionExe({ pkg: "launcher", out, version: "bad", run() { assert.fail("must not build"); } }), /not semver/);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});

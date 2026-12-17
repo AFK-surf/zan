@@ -218,10 +218,11 @@ fn index_delta_payloads(entries : Array[DeltaEntry]) -> Result[Map[String, Delta
   Ok(by_payload)
 }
 
-fn reconstruct_delta(
-  w : World, old_root : String, input : fs_ops::File, stage : BundleExtraction,
-  scratch : String, expected_tree : String, release_tool : Bool, machine_base : String,
-) -> Result[String, String] {
+// The delta's decompressed bytes and tar stream, positioned after its first
+// member, the manifest.
+fn open_delta_archive(
+  input : fs_ops::File,
+) -> Result[((Int) -> Result[Bytes, String], tar::StreamReader, DeltaManifest), String] {
   let read = delta_zstd_source(input, 0L, input.size_at_open(), MAX_BUNDLE_BYTES + 536870912L)
   let archive = tar::StreamReader::with_limits(read, tar::Limits::{ ..tar::Limits::streaming(), max_entry_size: MAX_BUNDLE_BYTES })
   let first = match archive_result(archive.next(), tar::error_message)? {
@@ -231,6 +232,24 @@ fn reconstruct_delta(
   if first.name != DELTA_MANIFEST || !regular_delta_member(first) || first.size <= 0L ||
   first.size > DELTA_MAX_MANIFEST || archive.is_sparse() { return Err("invalid first delta archive member") }
   let manifest = parse_delta_manifest(archive_result(archive.read_data(), tar::error_message)?.to_string())?
+  Ok((read, archive, manifest))
+}
+
+///| The manifest of a delta file, as release tooling and tests inspect it.
+fn read_delta_manifest(path : String) -> Result[DeltaManifest, String] {
+  let input = fs_result(fs_ops::open_ro(path))?
+  let result = open_delta_archive(input)
+  let closed = fs_result(input.close())
+  let (_, _, manifest) = result?
+  closed?
+  Ok(manifest)
+}
+
+fn reconstruct_delta(
+  w : World, old_root : String, input : fs_ops::File, stage : BundleExtraction,
+  scratch : String, expected_tree : String, release_tool : Bool, machine_base : String,
+) -> Result[String, String] {
+  let (read, archive, manifest) = open_delta_archive(input)?
   let expected_tree = if expected_tree == "" { manifest.to_tree } else { expected_tree }
   if manifest.to_tree != expected_tree { return Err("delta target does not match signed tree digest") }
   if machine_base != "" {
