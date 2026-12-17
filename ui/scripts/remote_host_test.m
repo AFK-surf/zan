@@ -589,7 +589,7 @@ int main(int argc, char **argv) {
     assert(get);
     api = get();
     assert(api->start(NULL, wake, enqueue, 1, ZAN_REMOTE_SIDEBAR | ZAN_REMOTE_TOAST |
-                      ZAN_REMOTE_OVERLAY | ZAN_REMOTE_PEEK_RAIL) == ZAN_REMOTE_WITH_DIAGNOSTICS);
+                      ZAN_REMOTE_OVERLAY | ZAN_REMOTE_PEEK_RAIL) == ZAN_REMOTE_WITH_LAZY_BOOST_CSS);
     ZanInvarHostVtable host = {.struct_size = sizeof(host)};
     assert(api->attach("sidebar", 7, 0, &host, NULL) == 1);
     NSView *box = (__bridge NSView *)api->view(1);

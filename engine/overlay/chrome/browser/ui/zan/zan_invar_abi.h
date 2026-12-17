@@ -53,6 +53,8 @@ extern "C" {
 #define ZAN_INVAR_CAP_TOP_TOOLBAR (1u << 14)
 // The peek_rail surface supports the 34pt Arc floating right action rail.
 #define ZAN_INVAR_CAP_PEEK_ARC_RAIL (1u << 15)
+// The UI can read Boost CSS by RPC when the snapshot includes only its summary.
+#define ZAN_INVAR_CAP_LAZY_BOOST_CSS (1u << 16)
 
 typedef struct ZanInvarRect {
   float x;

@@ -52,8 +52,12 @@ static inline int ZanRemotePixelExtent(double origin, double size, double scale)
 // The NSData view is valid only until the callback returns.
 typedef int (*ZanRemotePacket)(void*, ZanRemoteLease, void* data, uint32_t flags);
 
-// start() reports which appended fields are present. Keep the v1 prefix intact.
-enum { ZAN_REMOTE_WITH_RECEIPTS = 2, ZAN_REMOTE_WITH_DIAGNOSTICS = 3 };
+// start() reports which capabilities and appended fields are present.
+enum {
+  ZAN_REMOTE_WITH_RECEIPTS = 2,
+  ZAN_REMOTE_WITH_DIAGNOSTICS = 3,
+  ZAN_REMOTE_WITH_LAZY_BOOST_CSS = 4,
+};
 
 typedef struct {
   int (*start)(void*, void (*wake)(void*), ZanRemotePacket, uint64_t, uint32_t kinds);

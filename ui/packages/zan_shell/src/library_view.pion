@@ -62,7 +62,8 @@ pub fn zan_lib_keys(store : SidebarStore, sec : String, q : String) -> Array[Str
       if hit(sp.name) || hit(store.profile_signal(sp.profile_id).get().name) { out.push(sid) }
     }
   } else if sec == "boosts" {
-    for b in store.boosts.get() { if q == "" || boost_found(b, q) { out.push(b.host) } }
+    let css_matches = boost_css_matches(store, q)
+    for b in store.boosts.get() { if q == "" || boost_found(b, q, css_matches) { out.push(b.host) } }
   } else {
     let ids = store.archived_ids.get()
     let mut i = ids.length() - 1
@@ -516,6 +517,9 @@ pub fn build_zan_library(
   let shown = store.library_section
   let ff = ui::Field::new()
   let open = fn() { store.library_open.get() }
+  boost_watch_css_search(slot, store, fn() {
+    if open() && shown.get() == "boosts" { ff.text() } else { "" }
+  })
   let _ = slot.presses(view::Live::By(open))
   slot.show(open, leave=200.0, fn(lv : view::View) -> Unit {
     // (the search field, as it is made)

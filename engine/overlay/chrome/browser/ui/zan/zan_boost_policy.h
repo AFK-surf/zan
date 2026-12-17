@@ -6,6 +6,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <optional>
 #include <set>
 #include <string>
 #include <string_view>
@@ -228,6 +229,19 @@ inline std::string SanitizeBoostSelector(std::string_view raw) {
     return {};
   }
   return std::string(s);
+}
+
+// Match Pion's boost_css_lines: trim ASCII space, tab, CR and LF, then
+// count line breaks, including any blank lines inside the remaining text.
+inline int CountBoostCssLines(std::string_view css) {
+  css = boost_detail::Trim(css);
+  return css.empty() ? 0 : 1 + static_cast<int>(std::count(css.begin(), css.end(), '\n'));
+}
+
+inline void UpdateBoostCustomCss(BoostConfig& config,
+                                 std::optional<std::string_view> css) {
+  if (css)
+    config.custom_css = *css;
 }
 
 inline BoostConfig SanitizeBoost(const BoostConfig& raw) {
