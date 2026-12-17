@@ -28,15 +28,18 @@ import base64
 import gzip
 import hashlib
 import http.server
+import io
 import json
 import os
 import select
 import shutil
 import socketserver
 import subprocess
+import tarfile
 import tempfile
 import threading
 import urllib.request
+import zipfile
 from contextlib import contextmanager
 from datetime import datetime
 from pathlib import Path
@@ -87,6 +90,23 @@ func writeCompact(v any) {
 func main() {
 	sub := os.Args[1]
 	switch sub {
+	case "pack-archive":
+		if err := packArchive(os.Args[2], os.Args[3], os.Args[4]); err != nil {
+			die(err)
+		}
+	case "extract-archive":
+		var err error
+		switch os.Args[2] {
+		case "tar.gz":
+			err = client.ExtractTarGzBundle(os.Args[3], os.Args[4])
+		case "zip":
+			err = client.ExtractZipBundle(os.Args[3], os.Args[4])
+		default:
+			err = fmt.Errorf("unknown bundle archive format")
+		}
+		if err != nil {
+			die(err)
+		}
 	case "lock-owner":
 		if pid, locked := state.QueryLockHolderPID(os.Args[2]); locked {
 			fmt.Println(pid)
@@ -367,6 +387,84 @@ func main() {
 	}
 }
 """
+
+GO_ARCHIVE_ORACLE = """package main
+
+import (
+	"archive/tar"
+	"archive/zip"
+	"compress/gzip"
+	"io"
+	"path/filepath"
+	"io/fs"
+	"os"
+)
+
+func packArchive(format, root, path string) error {
+	output, err := os.Create(path)
+	if err != nil {
+		return err
+	}
+	defer output.Close()
+
+	if format == "tar.gz" {
+		compressed := gzip.NewWriter(output)
+		writer := tar.NewWriter(compressed)
+		err = filepath.WalkDir(root, func(path string, entry fs.DirEntry, walkErr error) error {
+			if walkErr != nil { return walkErr }
+			info, err := entry.Info()
+			if err != nil { return err }
+			var target string
+			if info.Mode() & os.ModeSymlink != 0 {
+				target, err = os.Readlink(path)
+				if err != nil { return err }
+			}
+			hdr, err := tar.FileInfoHeader(info, target)
+			if err != nil { return err }
+			rel, err := filepath.Rel(root, path)
+			if err != nil { return err }
+			hdr.Name = filepath.ToSlash(filepath.Join(filepath.Base(root), rel))
+			if err := writer.WriteHeader(hdr); err != nil { return err }
+			if !info.Mode().IsRegular() { return nil }
+			return streamArchiveFile(path, writer)
+		})
+		if err != nil { return err }
+		if err := writer.Close(); err != nil { return err }
+		return compressed.Close()
+	}
+
+	writer := zip.NewWriter(output)
+	err = filepath.WalkDir(root, func(path string, entry fs.DirEntry, walkErr error) error {
+		if walkErr != nil { return walkErr }
+		info, err := entry.Info()
+		if err != nil { return err }
+		hdr, err := zip.FileInfoHeader(info)
+		if err != nil { return err }
+		rel, err := filepath.Rel(root, path)
+		if err != nil { return err }
+		hdr.Name = filepath.ToSlash(filepath.Join(filepath.Base(root), rel))
+		if entry.IsDir() {
+			hdr.Name += "/"
+		} else {
+			hdr.Method = zip.Deflate
+		}
+		dst, err := writer.CreateHeader(hdr)
+		if err != nil || entry.IsDir() { return err }
+		return streamArchiveFile(path, dst)
+	})
+	if err != nil { return err }
+	return writer.Close()
+}
+
+func streamArchiveFile(path string, to io.Writer) error {
+	in, err := os.Open(path)
+	if err != nil { return err }
+	defer in.Close()
+	_, err = io.Copy(to, in)
+	return err
+}
+"""
+
 
 # The oracle alone exports these entry points inside its temporary Go module.
 # The implementations remain the real updater/internal/client functions.
@@ -797,6 +895,114 @@ def check_socks_route(go_bin: Path, pion_bin: Path, env: dict[str, str]) -> int:
     return 1
 
 
+def check_bundle_archives(go_bin: Path, pion_bin: Path, tmp: Path) -> int:
+    checks = 0
+    for format_name, platform in (("tar.gz", "darwin-arm64"), ("zip", "win32-x64")):
+        name = "Zan.app" if format_name == "tar.gz" else "Zan"
+        source = tmp / ("source-" + format_name) / name
+        (source / "bin").mkdir(parents=True)
+        (source / "bin" / "tool").write_bytes(b"test\x00\xff")
+        (source / "bin" / "tool").chmod(0o755)
+        (source / "empty").mkdir()
+        (source / "blob").write_bytes(b"\x00" * (8 * 1024 * 1024))
+        (source / "assets").mkdir()
+        (source / "assets" / ("x" * 140)).write_text("portable long name", encoding="utf-8")
+        if format_name == "tar.gz":
+            (source / "tool-link").symlink_to("bin/tool")
+
+        archive = tmp / ("from-go." + format_name)
+        assert run_bin(go_bin, ["pack-archive", format_name, str(source), str(archive)])[0] == 0
+        for executable, label in ((go_bin, "go"), (pion_bin, "pion")):
+            result = tmp / (label + "-extract-" + format_name)
+            extracted = subprocess.run(
+                [str(executable), "extract-archive", format_name, str(archive), str(result)],
+                capture_output=True, umask=0o022, timeout=30,
+            )
+            assert (extracted.returncode, extracted.stdout) == (0, b""), (format_name, label, extracted.stderr)
+            assert (result / "empty").is_dir(), (format_name, label)
+            mode = (result / "bin" / "tool").stat().st_mode & 0o777
+            assert mode == 0o755, (format_name, label, oct(mode))
+            if format_name == "tar.gz":
+                assert os.readlink(result / "tool-link") == "bin/tool"
+            rc_ref, ref, ref_err = run_bin(go_bin, ["tree-hash", str(source), platform])
+            rc_hash, actual, actual_err = run_bin(pion_bin, ["tree-hash", str(result), platform])
+            assert (rc_ref, rc_hash) == (0, 0) and actual == ref, (ref_err, actual_err, ref, actual)
+        checks += 2
+
+    def bad_archive(path, format_name, both=True):
+        nonlocal checks
+        for binary in (go_bin, pion_bin) if both else (pion_bin,):
+            dest = tmp / (path.name + "-" + binary.name)
+            rc, out, stderr = run_bin(binary, ["extract-archive", format_name, str(path), str(dest)])
+            assert (rc, out) == (1, b""), (path.name, binary, rc, out, stderr)
+            if binary == pion_bin:
+                assert not dest.exists() and not list(tmp.glob(".zan-unpack-*")), (path.name, stderr)
+        checks += 1
+
+    bad_zip = tmp / "traversal.zip"
+    with zipfile.ZipFile(bad_zip, "w") as archive:
+        archive.writestr("Zan/../outside", b"isolated fixture")
+    bad_archive(bad_zip, "zip")
+    assert not (tmp / "outside").exists()
+
+    link_zip = tmp / "link.zip"
+    with zipfile.ZipFile(link_zip, "w") as archive:
+        info = zipfile.ZipInfo("Zan/link")
+        info.create_system = 3
+        info.external_attr = 0o120777 << 16
+        archive.writestr(info, "file")
+    bad_archive(link_zip, "zip")
+
+    bad_link = tmp / "outside-link.tar.gz"
+    with tarfile.open(bad_link, "w:gz") as archive:
+        info = tarfile.TarInfo("Zan.app/deep/link")
+        info.type = tarfile.SYMTYPE
+        info.linkname = "../../outside"
+        archive.addfile(info)
+    bad_archive(bad_link, "tar.gz")
+
+    linked_parent = tmp / "linked-parent.tar.gz"
+    with tarfile.open(linked_parent, "w:gz") as archive:
+        directory = tarfile.TarInfo("Zan.app/payload")
+        directory.type = tarfile.DIRTYPE
+        archive.addfile(directory)
+        link = tarfile.TarInfo("Zan.app/alias")
+        link.type = tarfile.SYMTYPE
+        link.linkname = "payload"
+        archive.addfile(link)
+        file = tarfile.TarInfo("Zan.app/alias/child")
+        file.size = 3
+        archive.addfile(file, io.BytesIO(b"new"))
+    bad_archive(linked_parent, "tar.gz", both=False)
+
+    collision = tmp / "collision.zip"
+    with zipfile.ZipFile(collision, "w") as archive:
+        archive.writestr("Zan/FILE", b"first")
+        archive.writestr("Zan/file", b"second")
+    bad_archive(collision, "zip")
+
+    checksum = tmp / "checksum.zip"
+    with zipfile.ZipFile(checksum, "w", compression=zipfile.ZIP_STORED) as archive:
+        archive.writestr("Zan/file", b"original content")
+    checksum.write_bytes(checksum.read_bytes().replace(b"original content", b"modified content", 1))
+    bad_archive(checksum, "zip")
+
+    cut = tmp / "truncated.zip"
+    cut.write_bytes((tmp / "from-go.zip").read_bytes()[:-8])
+    bad_archive(cut, "zip")
+
+    bad_gzip = tmp / "crc.tar.gz"
+    broken = bytearray((tmp / "from-go.tar.gz").read_bytes())
+    broken[-8] ^= 1
+    bad_gzip.write_bytes(broken)
+    bad_archive(bad_gzip, "tar.gz", both=False)
+
+    cut_gzip = tmp / "truncated.tar.gz"
+    cut_gzip.write_bytes((tmp / "from-go.tar.gz").read_bytes()[:-6])
+    bad_archive(cut_gzip, "tar.gz", both=False)
+    return checks
+
+
 def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--pion-bin", help="Prebuilt pure-Pion zan_updater_core binary")
@@ -827,6 +1033,7 @@ def main() -> None:
         oracle_pkg.mkdir(parents=True)
         shutil.copy2(UPDATER_DIR / "cmd/zan-launcher/resolve.go", oracle_pkg / "resolve.go")
         (oracle_pkg / "main.go").write_text(GO_ORACLE_MAIN, encoding="utf-8")
+        (oracle_pkg / "archive.go").write_text(GO_ARCHIVE_ORACLE, encoding="utf-8")
         go_bin = tmp / "go_oracle_bin"
         subprocess.check_call([go_exe, "build", "-o", str(go_bin), "./cmd/parity-oracle"], cwd=str(mod_root))
 
@@ -1011,6 +1218,7 @@ def main() -> None:
             checks += check_production_envelope(go_bin, pion_bin, live, tmp)
         checks += check_tree_hashes(go_bin, pion_bin, tmp)
         checks += check_updater_locks(go_bin, pion_bin, tmp)
+        checks += check_bundle_archives(go_bin, pion_bin, tmp)
 
         # Go time.Parse(time.RFC3339, s) exact boundary matrix
         rfc_cases = [

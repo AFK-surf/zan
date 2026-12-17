@@ -1,0 +1,268 @@
+///| Stream release bundles into a private tree and publish only verified output.
+import "flate"
+import "fs"
+import "fs_ops"
+import "strs"
+import "tar"
+import "zip"
+
+let MAX_BUNDLE_BYTES : Int64 = 2147483648L
+let ARCHIVE_CHUNK : Int = 65536
+
+pub enum BundleArchive {
+  TarGz
+  Zip
+}
+
+struct BundleExtraction {
+  root : String
+  paths : Map[String, String]
+  directories : Map[String, Bool]
+  links : Array[(String, String)]
+  mut size : Int64
+}
+
+fn archive_result[T, E](result : Result[T, E], message : (E) -> String) -> Result[T, String] {
+  match result { Ok(value) => Ok(value), Err(error) => Err(message(error)) }
+}
+
+fn record_archive_path(stage : BundleExtraction, rel : String) -> Result[Unit, String] {
+  let folded = strs::to_lower(rel)
+  if stage.paths.get(folded) is Some(previous) && previous != rel {
+    return Err("case collision in bundle archive: " + previous + " and " + rel)
+  }
+  stage.paths[folded] = rel
+  Ok(())
+}
+
+fn ensure_archive_dirs(stage : BundleExtraction, rel : String, include_leaf : Bool) -> Result[Unit, String] {
+  let parts = rel.split("/")
+  let count = if include_leaf { parts.length() } else { parts.length() - 1 }
+  let mut directory = ""
+  for i in 0..<count {
+    directory = if i == 0 { parts[i] } else { directory + "/" + parts[i] }
+    if !stage.directories.contains(directory) {
+      record_archive_path(stage, directory)?
+      fs_result(fs_ops::ensure_dir_mode_under_nofollow(stage.root, directory, 493))?
+      stage.directories[directory] = true
+    }
+  }
+  Ok(())
+}
+
+fn write_archive_file(
+  stage : BundleExtraction,
+  rel : String,
+  size : Int64,
+  executable : Bool,
+  write : (fs_ops::File) -> Result[Int64, String],
+) -> Result[Unit, String] {
+  if size < 0L || size > MAX_BUNDLE_BYTES - stage.size {
+    return Err("bundle archive exceeds max uncompressed size")
+  }
+  ensure_archive_dirs(stage, rel, false)?
+  let file = fs_result(fs_ops::create_excl_open_under_nofollow(stage.root, rel, if executable { 493 } else { 420 }))?
+  let result = write(file)
+  let closed = fs_result(file.close())
+  if result? != size { return Err("archive entry size mismatch: " + rel) }
+  closed?
+  stage.size = stage.size + size
+  Ok(())
+}
+
+// Both layers pull a bounded piece at a time. After TAR EOF the caller
+// drains GZIP to verify trailers and concatenated members before publishing.
+fn gzip_archive_source(file : fs_ops::File) -> Result[(Int) -> Result[Bytes, String], String] {
+  let decoder = archive_result(flate::GzipStreamDecoder::with_max_output(MAX_BUNDLE_BYTES + 536870912L), flate::flate_error_message)?
+  let mut more = false
+  let mut offset = 0L
+  let size = file.size_at_open()
+  let empty = Bytes::new(0)
+  Ok(fn(want : Int) -> Result[Bytes, String] {
+    let count = if want < ARCHIVE_CHUNK { want } else { ARCHIVE_CHUNK }
+    if count <= 0 { return Ok(empty) }
+    while true {
+      let bytes = if more { empty } else {
+        let remaining = size - offset
+        if remaining == 0L {
+          archive_result(decoder.finish(), flate::flate_error_message)?
+          return Ok(empty)
+        }
+        let take = if remaining < ARCHIVE_CHUNK.to_int64() { remaining.to_int() } else { ARCHIVE_CHUNK }
+        let chunk = fs_result(file.read_at(offset, take))?
+        if chunk.length() == 0 { return Err("truncated gzip source") }
+        offset = offset + chunk.length().to_int64()
+        chunk
+      }
+      let part = archive_result(decoder.decode(bytes, count, count), flate::flate_error_message)?
+      more = part.has_more
+      if part.data.length() > 0 { return Ok(part.data) }
+    }
+    Ok(empty)
+  })
+}
+
+fn archive_relative_name(raw : String) -> String {
+  if raw.starts_with("./") { raw.slice(2, raw.length()) } else { raw }
+}
+
+fn archive_trim_dir(name : String) -> String {
+  if name.ends_with("/") { name.slice(0, name.length() - 1) } else { name }
+}
+
+fn unpack_tar_gz_open(file : fs_ops::File, stage : BundleExtraction) -> Result[Unit, String] {
+  let read = gzip_archive_source(file)?
+  let limits = tar::Limits::{ ..tar::Limits::streaming(), max_entry_size: MAX_BUNDLE_BYTES }
+  let archive = tar::StreamReader::with_limits(read, limits)
+  let mut wrapper = ""
+  while true {
+    let header = match archive_result(archive.next(), tar::error_message)? {
+      Some(header) => header
+      None => break
+    }
+    let name = archive_trim_dir(archive_relative_name(header.name))
+    if name == "" || name == "." { continue }
+    validate_bundle_path(name, false)?
+    let entry_type = header.typeflag
+    if wrapper == "" {
+      let slash = name.index_of("/")
+      if slash >= 0 {
+        wrapper = name.slice(0, slash + 1)
+      } else if entry_type == tar::type_dir() {
+        wrapper = name + "/"
+        continue
+      }
+    }
+    if wrapper != "" && name + "/" == wrapper { continue }
+    let rel = if wrapper != "" && name.starts_with(wrapper) { name.slice(wrapper.length(), name.length()) } else { name }
+    record_archive_path(stage, rel)?
+    if entry_type == tar::type_dir() {
+      ensure_archive_dirs(stage, rel, true)?
+    } else if entry_type == tar::type_symlink() {
+      validate_bundle_link(rel, header.linkname)?
+      ensure_archive_dirs(stage, rel, false)?
+      stage.links.push((rel, header.linkname))
+    } else if entry_type == tar::type_reg() || entry_type == tar::type_reg_a() {
+      write_archive_file(stage, rel, header.size, (header.mode & 73L) != 0L, fn(out : fs_ops::File) -> Result[Int64, String] {
+        let mut offset = 0L
+        let copied = archive.copy_data(fn(chunk : Bytes) -> Result[Unit, String] {
+          fs_result(out.pwrite(chunk, offset))?
+          offset = offset + chunk.length().to_int64()
+          Ok(())
+        }, ARCHIVE_CHUNK)
+        archive_result(copied, tar::error_message)
+      })?
+    } else {
+      return Err("disallowed tar entry type: " + rel)
+    }
+  }
+  while read(ARCHIVE_CHUNK)?.length() != 0 {}
+  // No archive symlink is present while directories or regular files are written.
+  for link in stage.links {
+    let (rel, target) = link
+    fs_result(fs_ops::symlink(target, path_join(stage.root, rel)))?
+  }
+  Ok(())
+}
+
+fn unpack_tar_gz(source : String, stage : BundleExtraction) -> Result[Unit, String] {
+  let file = fs_result(fs_ops::open_ro(source))?
+  let result = unpack_tar_gz_open(file, stage)
+  let closed = fs_result(file.close())
+  result?
+  closed
+}
+
+fn zip_wrapper(entries : Array[zip::ZipEntry]) -> String {
+  let mut wrapper = ""
+  for entry in entries {
+    let name = archive_relative_name(entry.name.replace("\\", "/"))
+    if name == "" { continue }
+    let slash = name.index_of("/")
+    if slash <= 0 { return "" }
+    let current = name.slice(0, slash + 1)
+    if wrapper != "" && wrapper != current { return "" }
+    wrapper = current
+  }
+  wrapper
+}
+
+fn zip_entry_mode(entry : zip::ZipEntry) -> UInt {
+  // Go recognizes both Unix and OS X creator metadata.
+  if (entry.version_made_by >> 8) == 19U { return entry.external_attr >> 16 }
+  entry.unix_mode().unwrap_or(0U)
+}
+
+fn unpack_zip_open(file : fs_ops::File, stage : BundleExtraction) -> Result[Unit, String] {
+  let limits = zip::Limits::{
+    ..zip::Limits::streaming(),
+    max_entry_size: MAX_BUNDLE_BYTES,
+    max_total_size: MAX_BUNDLE_BYTES,
+    max_compression_ratio: 0,
+  }
+  let opened = zip::ZipStreamReader::open_with_limits(file.size_at_open(),
+    fn(offset : Int64, size : Int) -> Result[Bytes, String] { fs_result(file.read_at(offset, size)) }, limits,
+  )
+  let archive = archive_result(opened, zip::zip_error_message)?
+  let entries = archive.entries()
+  let wrapper = zip_wrapper(entries)
+  for i in 0..<entries.length() {
+    let entry = entries[i]
+    let name = archive_relative_name(entry.name.replace("\\", "/"))
+    let raw_rel = archive_trim_dir(name)
+    if raw_rel == "" || raw_rel == "." { continue }
+    validate_bundle_path(raw_rel, false)?
+    let rel = archive_trim_dir(if wrapper != "" { name.slice(wrapper.length(), name.length()) } else { name })
+    if rel == "" { continue }
+    record_archive_path(stage, rel)?
+    let mode = zip_entry_mode(entry)
+    let kind = mode & 61440U
+    if kind == 40960U { return Err("symlinks disallowed in Windows zip bundle: " + rel) }
+    if entry.is_dir() || kind == 16384U {
+      ensure_archive_dirs(stage, rel, true)?
+      continue
+    }
+    let executable = (mode & 73U) != 0U || strs::to_lower(rel).ends_with(".exe")
+    write_archive_file(stage, rel, entry.uncompressed_size, executable, fn(out : fs_ops::File) -> Result[Int64, String] {
+      let mut offset = 0L
+      let copied = archive.read_entry_stream(i, fn(chunk : Bytes) -> Result[Unit, String] {
+        fs_result(out.pwrite(chunk, offset))?
+        offset = offset + chunk.length().to_int64()
+        Ok(())
+      })
+      archive_result(copied, zip::zip_error_message)
+    })?
+  }
+  Ok(())
+}
+
+fn unpack_zip(source : String, stage : BundleExtraction) -> Result[Unit, String] {
+  let file = fs_result(fs_ops::open_ro(source))?
+  let result = unpack_zip_open(file, stage)
+  let closed = fs_result(file.close())
+  result?
+  closed
+}
+
+fn publish_archive_tree(w : World, root : String, destination : String) -> Result[Unit, String] {
+  fs_result(fs_ops::chmod(root, 493))?
+  io_result(fs::rename_noreplace(w, root, destination))
+}
+
+///| Extract into a new destination whose parent already exists. The destination
+///| appears only after all path, length, and format checksum checks succeed.
+pub fn unpack_bundle_archive(w : World, source : String, destination : String, format : BundleArchive) -> Result[Unit, String] {
+  let destination = clean_path(destination)
+  let root = io_result(fs::create_temp_dir(w, path_dir(destination), ".zan-unpack-*"))?
+  let stage = BundleExtraction::{ root, paths: Map(), directories: Map(), links: [], size: 0L }
+  let result = match format {
+    BundleArchive::TarGz => unpack_tar_gz(source, stage)
+    BundleArchive::Zip => unpack_zip(source, stage)
+  }
+  let published = match result {
+    Ok(_) => publish_archive_tree(w, root, destination)
+    Err(e) => Err(e)
+  }
+  if published is Err(_) { let _ = fs::remove_all(w, root) }
+  published
+}
