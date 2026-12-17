@@ -1,0 +1,129 @@
+import "fs"
+import "fs_ops"
+import "os"
+import "proc"
+
+fn mac_fixture(w : World, root : String) -> PendingAppUpdate {
+  let install = path_join(root, "Zan.app")
+  let staged = path_join(root, "updates/staged/Zan.app")
+  write_fake(w, path_join(install, "Contents/Versions/old"), "old bundle")
+  write_fake(w, path_join(staged, "Contents/Versions/new"), "new bundle")
+  write_fake(w, path_join(root, "shell-updates/active.json"), "{}")
+  write_fake(w, path_join(root, "shell-runtime/index.html"), "")
+  let pending = PendingAppUpdate::{
+    version: "0.5.5",
+    from_version: "0.5.4",
+    delta_from_version: "",
+    engine_version: "m160",
+    tree_sha256: must_ok(scan_bundle_tree(w, staged, "darwin-arm64")).sha256,
+    staged_path: staged,
+    install_path: install,
+    running_bundle_path: "",
+    method: "full",
+    installer_sha256: "",
+    envelope_path: "",
+    downloaded_bytes: 0L,
+    full_archive_bytes: 0L,
+    ready_at: "",
+    swapped: false,
+    resume: false,
+  }
+  must_ok(mac_write_json(mac_pending_path(root), marshal_pending_app_update(pending)))
+  pending
+}
+
+fn mac_fixture_apply(w : World, root : String, pending : PendingAppUpdate) -> Unit {
+  match mac_apply_pending(w, root, pending.install_path, 0, "", false) {
+    Ok(_) => ()
+    Err(e) => panic(e.message())
+  }
+}
+
+fn expect_mac_fixture_installed(w : World, root : String, pending : PendingAppUpdate) -> Unit {
+  let digest = must_ok(scan_bundle_tree(w, pending.install_path, "darwin-arm64")).sha256
+  debug_assert(digest == pending.tree_sha256, "installed tree is the signed target")
+  let status = must_ok(read_text(w, path_join(root, "updates/status.json")))
+  let mirrored = must_ok(read_text(w, path_join(root, "shell-runtime/update-status.json")))
+  let parsed = must_ok(parse_update_status(status))
+  debug_assert(mirrored == status && parsed.state == "up_to_date", "status is mirrored")
+  debug_assert(parsed.current_version == pending.version && parsed.bundle_version == pending.version, "new version recorded")
+  debug_assert(parse_rfc3339(parsed.checked_at).is_ok(), "status time is RFC 3339")
+  debug_assert(fs::stat(w, mac_pending_path(root)).is_err(), "pending cleaned")
+  debug_assert(fs::stat(w, path_join(root, "shell-updates/active.json")).is_err(), "old overlay deactivated")
+  let siblings = must_ok(io_result(fs::read_dir(w, root)))
+  let mut backup = false
+  for dir in siblings {
+    if dir.name.starts_with(".Zan.app.backup-") {
+      let previous = path_join(root, dir.name + "/Zan.app/Contents/Versions/old")
+      backup = read_text(w, previous).unwrap_or("") == "old bundle"
+    }
+  }
+  debug_assert(backup, "previous bundle retained")
+}
+
+test "mac apply atomically installs the target and preserves backup and status" (w : World) {
+  if os::is_windows() { return }
+  let root = mk_tmp(w, "mac-apply")
+  let pending = mac_fixture(w, root)
+  mac_fixture_apply(w, root, pending)
+  expect_mac_fixture_installed(w, root, pending)
+  let _ = fs::remove_all(w, root)
+}
+
+test "mac apply recovers when interrupted immediately after exchange" (w : World) {
+  if os::is_windows() { return }
+  let root = mk_tmp(w, "mac-recover")
+  let pending = mac_fixture(w, root)
+  must_ok(io_result(fs::rename_exchange(w, pending.staged_path, pending.install_path)))
+  mac_fixture_apply(w, root, pending)
+  expect_mac_fixture_installed(w, root, pending)
+  let _ = fs::remove_all(w, root)
+}
+
+test "mac apply retries status persistence without reversing a completed exchange" (w : World) {
+  if os::is_windows() { return }
+  let root = mk_tmp(w, "mac-status-retry")
+  let pending = mac_fixture(w, root)
+  let status = path_join(root, "updates/status.json")
+  let _ = must_ok(io_result(fs::create_dir(w, status)))
+  debug_assert(mac_apply_pending(w, root, pending.install_path, 0, "", false) is Err(_), "status directory blocks write")
+  match must_ok(mac_read_pending(w, root)) {
+    Some(p) => debug_assert(p.swapped, "pending marks a completed exchange")
+    None => panic("still needs to persist status")
+  }
+  must_ok(io_result(fs::remove_dir(w, status)))
+  mac_fixture_apply(w, root, pending)
+  expect_mac_fixture_installed(w, root, pending)
+  let _ = fs::remove_all(w, root)
+}
+
+test "mac apply refuses changed staging and leaves current bundle available" (w : World) {
+  if os::is_windows() { return }
+  let root = mk_tmp(w, "mac-bad-tree")
+  let pending = mac_fixture(w, root)
+  write_fake(w, path_join(pending.staged_path, "Contents/Versions/new"), "changed after staging")
+  debug_assert(mac_apply_pending(w, root, pending.install_path, 0, "", false) is Err(_), "tree must match signed digest")
+  debug_assert(read_text(w, path_join(pending.install_path, "Contents/Versions/old")).unwrap_or("") == "old bundle", "current bundle untouched")
+  debug_assert(fs::stat(w, mac_pending_path(root)).is_ok(), "pending remains recoverable")
+  let _ = fs::remove_all(w, root)
+}
+
+test "mac process and code-sign identity match on full field boundaries" {
+  let ps = "  3 /tmp/Zan.app/leaf\n  4 /tmp/Zan.app.old/leaf\n  5\t/tmp/Zan Copy.app/leaf\n  2 /tmp/Zan.app/helper\n"
+  debug_assert(mac_bundle_processes(ps, ["/tmp/Zan.app", "/tmp/Zan Copy.app"], [2]) == [3, 5], "exact bundle path and exclusions")
+  debug_assert(mac_has_signing_identity("Identifier=surf.afk.zan\nTeamIdentifier=D9AAN3VJK8\n"), "correct identity")
+  debug_assert(!mac_has_signing_identity("Identifier=surf.afk.zan.other\nTeamIdentifier=D9AAN3VJK8\n"), "bundle identity cannot be a prefix")
+}
+
+test "mac relaunch binds a translocated target to its original installation" (w : World) {
+  if os::is_windows() { return }
+  let root = mk_tmp(w, "mac-relaunch")
+  let pending = mac_fixture(w, root)
+  let original = path_join(root, "AppTranslocation/A/d/Zan.app")
+  let other = path_join(root, "AppTranslocation/B/d/Zan.app")
+  let translocated = PendingAppUpdate::{ ..pending, running_bundle_path: original }
+  debug_assert(mac_relaunch_install(w, original, translocated) == Some(pending.install_path), "bound original installation")
+  debug_assert(mac_relaunch_install(w, other, translocated) is None, "other translocation cannot apply")
+  debug_assert(mac_relaunch_install(w, path_join(root, "Zan Other.app"), pending) is None, "shared user data does not bind another install")
+  let _ = fs::remove_all(w, root)
+}

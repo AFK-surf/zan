@@ -28,6 +28,7 @@ import base64
 import hashlib
 import json
 import os
+import select
 import shutil
 import subprocess
 import tempfile
@@ -48,6 +49,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
+	"io"
 	"os"
 	"sort"
 	"strconv"
@@ -78,6 +80,31 @@ func writeCompact(v any) {
 func main() {
 	sub := os.Args[1]
 	switch sub {
+	case "lock-owner":
+		if pid, locked := state.QueryLockHolderPID(os.Args[2]); locked {
+			fmt.Println(pid)
+		} else {
+			fmt.Println("unlocked")
+		}
+	case "lock-hold", "lock-try":
+		lock, acquired, err := state.TryLock(os.Args[2])
+		if err != nil {
+			die(err)
+		}
+		if !acquired {
+			fmt.Println("busy")
+			return
+		}
+		defer lock.Unlock()
+		lock.WritePID()
+		if sub == "lock-try" {
+			fmt.Println("free")
+			return
+		}
+		fmt.Println(os.Getpid())
+		if _, err := io.Copy(io.Discard, os.Stdin); err != nil {
+			die(err)
+		}
 	case "hash-file":
 		digest, size, err := tree.HashFile(os.Args[2])
 		if err != nil {
@@ -450,6 +477,43 @@ def check_tree_hashes(go_bin: Path, pion_bin: Path, tmp: Path) -> int:
     return checks
 
 
+def check_updater_locks(go_bin: Path, pion_bin: Path, tmp: Path) -> int:
+    if os.name == "nt":
+        return 0
+    checks = 0
+    for holder_bin, observer in [(go_bin, pion_bin), (pion_bin, go_bin)]:
+        path = str(tmp / f"{holder_bin.name}-relaunch.lock")
+        holder = subprocess.Popen(
+            [str(holder_bin), "lock-hold", path],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        )
+        try:
+            if not select.select([holder.stdout], [], [], 10)[0]:
+                raise AssertionError(f"{holder_bin.name} did not publish lock readiness")
+            if holder.stdout.readline() != f"{holder.pid}\n".encode():
+                raise AssertionError(f"{holder_bin.name} did not acquire its lock")
+            for action, expected in [("lock-owner", str(holder.pid)), ("lock-try", "busy")]:
+                rc, out, err = run_bin(observer, [action, path])
+                if (rc, out) != (0, f"{expected}\n".encode()):
+                    raise AssertionError(f"{observer.name} {action}: {rc=} {out=!r} {err=!r}")
+                checks += 1
+        finally:
+            # EOF releases our own fixture cooperatively. No signals are used.
+            holder.stdin.close()
+            code = holder.wait(timeout=10)
+            err = holder.stderr.read()
+            holder.stdout.close()
+            holder.stderr.close()
+            if code != 0:
+                raise AssertionError(f"{holder_bin.name} lock fixture failed: {code=} {err=!r}")
+        for action, expected in [("lock-owner", "unlocked"), ("lock-try", "free")]:
+            rc, out, err = run_bin(observer, [action, path])
+            if (rc, out) != (0, f"{expected}\n".encode()):
+                raise AssertionError(f"{observer.name} {action} after release: {rc=} {out=!r} {err=!r}")
+            checks += 1
+    return checks
+
+
 def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--pion-bin", help="Prebuilt pure-Pion zan_updater_core binary")
@@ -655,6 +719,7 @@ def main() -> None:
                 raise AssertionError("production envelope is larger than 1 MiB")
             checks += check_production_envelope(go_bin, pion_bin, live, tmp)
         checks += check_tree_hashes(go_bin, pion_bin, tmp)
+        checks += check_updater_locks(go_bin, pion_bin, tmp)
 
         # Go time.Parse(time.RFC3339, s) exact boundary matrix
         rfc_cases = [
