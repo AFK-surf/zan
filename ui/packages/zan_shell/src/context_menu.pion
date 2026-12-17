@@ -647,14 +647,37 @@ fn build_tab_folder_menu_body(
     let confirm_id = signals::signal("")
     let confirming = fn() { confirm_id.get() != "" && confirm_id.get() == target_id_by() }
     let name = fn() { store.folder_signal(target_id_by()).get().name }
+    let folder_needs_confirm = fn(fid : String) -> Bool {
+      if fid == "" {
+        return false
+      }
+      if store.folder_signal(fid).get().items.length() > 0 {
+        return true
+      }
+      for other_id in store.folder_ids.get() {
+        if other_id != fid && store.folder_signal(other_id).get().parent_id == fid {
+          return true
+        }
+      }
+      false
+    }
     let removal_verb = fn() -> String {
-      if store.folder_signal(target_id_by()).get().items.length() == 0 { "Unpack" } else { "Remove" }
+      if folder_needs_confirm(target_id_by()) { "Remove" } else { "Unpack" }
     }
     let _ = fm.gap(view::Live::Is(1.0))
     let can_add_active = fn() -> Bool {
       let tid = store.active_tab_id.get()
       tid > 0 && store.live_tab_ids.has(tid) && sidebar_url_is_copyable(store.tab_signal(tid).get().url)
     }
+    fm.show(fn() { !confirming() }, at_once=true, fn(sub_wrap : view::View) {
+      sidebar_ctx_row(sub_wrap, fn() { "New Subfolder" }, fn() { shell_ui::ICON_FOLDER }, fn() {
+        let fid = signals::untracked(target_id_by)
+        close()
+        if fid != "" {
+          zan_open_new_subfolder(store, fid)
+        }
+      }, a11y_by=Some(fn() { "New Subfolder in " + name() }))
+    })
     fm.show(fn() { !confirming() && can_add_active() }, at_once=true, fn(add : view::View) {
       sidebar_ctx_row(add, fn() { "Add Active Tab" }, fn() { shell_ui::ICON_PLUS }, fn() {
         let tid = store.active_tab_id.untracked()
@@ -667,12 +690,12 @@ fn build_tab_folder_menu_body(
     })
     fm.show(confirming, at_once=true, fn(warning : view::View) {
       let _ = <ui::Text in={warning} size={13.0} lines={4} color_by=>{lg::surface_in(warning).ink}
-        text={"Open tabs stay open. Saved links in this folder will be deleted."} />
+        text={"Open tabs stay open. Saved links and subfolders in this folder will be deleted."} />
     })
     sidebar_ctx_row(fm, fn() { if confirming() { "Cancel" } else { removal_verb() + " Folder" } }, fn() { shell_ui::ICON_CLOSE }, fn() {
       let fid = signals::untracked(target_id_by)
       if fid != "" && confirm_id.untracked() != fid {
-        if store.folder_signal(fid).untracked().items.length() > 0 {
+        if signals::untracked(fn() { folder_needs_confirm(fid) }) {
           confirm_id.set(fid)
           return
         }
@@ -697,6 +720,38 @@ fn build_tab_folder_menu_body(
 ///| The folders of the sidebar as rows of a menu (a short list that scrolls past five): pressing one hands its id to
 ///| `pick`; `checked` marks the ones the menu's tabs are in already.
 fn build_folder_pick_list(sub : view::View, store : SidebarStore, checked : (String) -> Bool, pick : (String) -> Unit) -> Unit {
+  let ordered_folders = signals::computed(fn(_prev) -> Array[(String, Int)] {
+    let items : Array[shell_ui::ShellFolderItem] = []
+    for fid in store.folder_ids.get() {
+      let fl = store.folder_signal(fid).get()
+      items.push(shell_ui::ShellFolderItem::{
+        id: fl.id,
+        name: fl.name,
+        collapsed: fl.collapsed,
+        parent_id: fl.parent_id,
+      })
+    }
+    let out : Array[(String, Int)] = []
+    for pair in shell_ui::shell_folder_tree_order(items) {
+      out.push((pair.0.id, pair.1))
+    }
+    out
+  })
+  let ordered_ids = fn() -> Array[String] {
+    let out : Array[String] = []
+    for pair in ordered_folders.get() {
+      out.push(pair.0)
+    }
+    out
+  }
+  let depth_of = fn(fid : String) -> Int {
+    for pair in ordered_folders.get() {
+      if pair.0 == fid {
+        return pair.1
+      }
+    }
+    0
+  }
   sub.show(fn() { store.folder_ids.get().length() > 0 }, at_once=true, fn(flist_wrap : view::View) -> Unit {
     let sub_scroll = view::Scroll::new()
     let list_h = fn() -> Double {
@@ -710,8 +765,14 @@ fn build_folder_pick_list(sub : view::View, store : SidebarStore, checked : (Str
       let _ = vp
       .scrolls_reused(
         sub_scroll,
-        fn() { store.folder_ids.get() },
+        ordered_ids,
         fn(row_host : view::View, fid_by : () -> String) -> Unit {
+          let _ = row_host.padding(view::Live::By(fn() {
+            let fid = fid_by()
+            let d = if fid == "" { 0 } else { depth_of(fid) }
+            let clamped = if d > 4 { 4 } else { d }
+            (clamped.to_double() * 12.0, 0.0, 0.0, 0.0)
+          }))
           sidebar_ctx_row(
             row_host,
             fn() {

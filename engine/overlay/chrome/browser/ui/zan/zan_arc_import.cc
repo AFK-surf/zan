@@ -441,8 +441,14 @@ void ZanArcImport::Run(arc::Kinds kinds, std::string profile_id,
       base::ListValue items;
       for (const arc::Tab& t : f.tabs) items.Append(tab(t));
       pinned += static_cast<int>(f.tabs.size());
-      folders.Append(base::DictValue().Set("id", f.id).Set("name", f.name).Set("spaceId", space.id)
-                         .Set("collapsed", f.name != "Pinned").Set("items", std::move(items)));
+      base::DictValue fd = base::DictValue()
+                               .Set("id", f.id)
+                               .Set("name", f.name)
+                               .Set("spaceId", space.id)
+                               .Set("collapsed", f.name != "Pinned")
+                               .Set("items", std::move(items));
+      if (!f.parent_id.empty()) fd.Set("parentId", f.parent_id);
+      folders.Append(std::move(fd));
     }
   }
   for (const arc::Tab& t : plan.archived) {

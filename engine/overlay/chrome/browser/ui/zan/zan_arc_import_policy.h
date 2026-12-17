@@ -142,14 +142,14 @@ struct Tab {
 };
 
 struct Folder {
-  std::string id, name;
+  std::string id, name, parent_id;
   std::vector<Tab> tabs;
 };
 
 struct Space {
   std::string id, arc_id, name;  // id: "arc-" + Arc's
   SpaceTheme theme;  // no points: Arc had no colors (the Space keeps Zan's own)
-  std::vector<Folder> folders;  // loose pinned tabs in "Pinned"; nested folders as "Parent / Child"
+  std::vector<Folder> folders;  // loose pinned tabs in "Pinned"; nested folders keep parent_id
   std::vector<Tab> today;
 };
 
@@ -210,12 +210,25 @@ class Walker {
       if (!id.empty() && !parent.empty()) by_parent_[parent].push_back(item);
     }
   }
-  // The pinned tree under `id` as flat folders, loose tabs first in "Pinned".
+  // The pinned tree under `id` preserving nested folder parent_id, loose tabs first in "Pinned".
+  // Empty leaf folders are dropped, while empty parent folders that hold non-empty descendants stay.
   std::vector<Folder> Folders(const std::string& id, const std::string& space_key) {
-    std::vector<Folder> out = {Folder{StableId("arc-pinned-", space_key), "Pinned", {}}};
+    std::vector<Folder> out = {Folder{StableId("arc-pinned-", space_key), "Pinned", "", {}}};
     Walk(id, 0, "", 0, out);
-    std::erase_if(out, [](const Folder& f) { return f.tabs.empty(); });
-    return out;
+    std::vector<bool> keep(out.size(), false);
+    std::set<std::string> kept_parents;
+    for (size_t i = out.size(); i-- > 0;) {
+      if (!out.at(i).tabs.empty() || kept_parents.contains(out.at(i).id)) {
+        keep.at(i) = true;
+        if (!out.at(i).parent_id.empty()) kept_parents.insert(out.at(i).parent_id);
+      }
+    }
+    std::vector<Folder> kept;
+    kept.reserve(out.size());
+    for (size_t i = 0; i < out.size(); ++i) {
+      if (keep.at(i)) kept.push_back(std::move(out.at(i)));
+    }
+    return kept;
   }
   std::vector<Tab> Tabs(const std::string& id) {
     std::vector<Folder> out(1);
@@ -235,7 +248,7 @@ class Walker {
     const auto p = by_parent_.find(id);
     return out.empty() && p != by_parent_.end() ? p->second : out;
   }
-  void Walk(const std::string& id, size_t folder, const std::string& path, size_t depth,
+  void Walk(const std::string& id, size_t folder, const std::string& parent_folder_id, size_t depth,
             std::vector<Folder>& out) {
     if (depth > kMaxTreeDepth) return;
     for (const Json* item : Children(id)) {
@@ -249,14 +262,14 @@ class Walker {
           out.at(folder).tabs.push_back(Tab{StableId("arc-", item_id), url, TitleOf(item, tab, url),
                                             CocoaMs(tab->Get("timeLastActiveAt")), ""});
         }
-        Walk(item_id, folder, path, depth + 1, out);  // a tab's own children follow it
+        Walk(item_id, folder, parent_folder_id, depth + 1, out);  // a tab's own children follow it
       } else if (data && data->Get("list")) {
         const std::string name = CleanTitle(StrOr(item, {"title"}));
-        const std::string full = (path.empty() ? "" : path + " / ") + (name.empty() ? "Folder" : name);
-        out.push_back(Folder{StableId("arc-", item_id), full, {}});
-        Walk(item_id, out.size() - 1, full, depth + 1, out);
+        const std::string fid = StableId("arc-", item_id);
+        out.push_back(Folder{fid, name.empty() ? "Folder" : name, parent_folder_id, {}});
+        Walk(item_id, out.size() - 1, fid, depth + 1, out);
       } else {
-        Walk(item_id, folder, path, depth + 1, out);  // split views and the like
+        Walk(item_id, folder, parent_folder_id, depth + 1, out);  // split views and the like
       }
     }
   }

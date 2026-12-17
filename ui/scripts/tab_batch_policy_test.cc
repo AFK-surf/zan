@@ -139,6 +139,19 @@ void TestCollapsed() {
         "split dissolved: only the shown one is drawn");
   Check(zan::VerifyTabBatch(Req(TabBatchOp::kClose, {1, 22}), v).has_value(),
         "the shown one and a loose tab stand");
+
+  // Collapsed ancestor hides tabs inside an expanded child subfolder (except active tab).
+  TabBatchView nested = View();
+  nested.folders = {{"root", "w", true, ""}, {"sub", "w", false, "root"}};
+  nested.tabs = {Tab(1), Tab(31, "w", "sub"), Tab(32, "w", "sub")};
+  nested.active_id = 1;
+  Check(!zan::VerifyTabBatch(Req(TabBatchOp::kClose, {1, 31}), nested),
+        "collapsed ancestor hides inactive subfolder tab");
+  nested.active_id = 31;
+  Check(zan::VerifyTabBatch(Req(TabBatchOp::kClose, {1, 31}), nested).has_value(),
+        "active tab under collapsed ancestor remains drawn");
+  Check(!zan::VerifyTabBatch(Req(TabBatchOp::kClose, {31, 32}), nested),
+        "inactive sibling under collapsed ancestor stays hidden");
 }
 
 void TestPlan() {

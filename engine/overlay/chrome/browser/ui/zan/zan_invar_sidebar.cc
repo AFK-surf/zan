@@ -4700,9 +4700,9 @@ void ZanInvarSidebar::HandleInvokeJson(uint64_t req_id,
 
   if (method == "addFavorite" || method == "removeFavorite" ||
       method == "createFolder" || method == "toggleFolderCollapsed" ||
-      method == "deleteFolder" || method == "moveTabToFolder" ||
-      method == "archiveTab" || method == "clearToday" ||
-      method == "restoreArchivedTab") {
+      method == "moveFolder" || method == "deleteFolder" ||
+      method == "moveTabToFolder" || method == "archiveTab" ||
+      method == "clearToday" || method == "restoreArchivedTab") {
     Profile* prof = active_browser->GetProfile();
     const std::string pid = ProfileIdFor(prof);
     auto* store = ZanSharedStore::GetInstance();
@@ -4855,13 +4855,41 @@ void ZanInvarSidebar::HandleInvokeJson(uint64_t req_id,
         return;
       }
       const std::string* req_space = params.FindString("spaceId");
-      const std::string space_id =
+      std::string space_id =
           (req_space && !req_space->empty()) ? *req_space : active_space_id_;
+      const std::string* req_parent = params.FindString("parentId");
+      std::string parent_id = req_parent ? *req_parent : std::string();
+      if (!parent_id.empty()) {
+        bool parent_found = false;
+        if (cached_favorites_profile_id_ == pid) {
+          for (const base::Value& fitem : cached_folders_) {
+            if (const base::DictValue* fd = fitem.GetIfDict()) {
+              const std::string* fid = fd->FindString("id");
+              if (fid && *fid == parent_id) {
+                parent_found = true;
+                if (const std::string* psp = fd->FindString("spaceId");
+                    psp && !psp->empty()) {
+                  space_id = *psp;
+                }
+                break;
+              }
+            }
+          }
+        }
+        if (!parent_found) {
+          Reply(reply_surface_id, req_id, false,
+                base::Value("folder_not_found"));
+          return;
+        }
+      }
       base::DictValue folder;
       folder.Set("id", base::Uuid::GenerateRandomV4().AsLowercaseString());
       folder.Set("name", name);
       if (!space_id.empty()) {
         folder.Set("spaceId", space_id);
+      }
+      if (!parent_id.empty()) {
+        folder.Set("parentId", parent_id);
       }
       folder.Set("collapsed", false);
       store->WriteProfile(
@@ -4889,19 +4917,105 @@ void ZanInvarSidebar::HandleInvokeJson(uint64_t req_id,
       return;
     }
 
+    if (method == "moveFolder") {
+      const std::string* id = params.FindString("id");
+      if (!id || id->empty() || cached_favorites_profile_id_ != pid) {
+        Reply(reply_surface_id, req_id, false, base::Value("folder_not_found"));
+        return;
+      }
+      const std::string* req_parent = params.FindString("parentId");
+      const std::string parent_id = req_parent ? *req_parent : std::string();
+      std::map<std::string, std::pair<std::string, std::string>> by_id;
+      for (const base::Value& fitem : cached_folders_) {
+        if (const base::DictValue* fd = fitem.GetIfDict()) {
+          const std::string* fid = fd->FindString("id");
+          if (!fid || fid->empty()) continue;
+          const std::string* fsp = fd->FindString("spaceId");
+          const std::string* fpar = fd->FindString("parentId");
+          by_id[*fid] = {fsp ? *fsp : std::string(),
+                         fpar ? *fpar : std::string()};
+        }
+      }
+      auto self_it = by_id.find(*id);
+      if (self_it == by_id.end()) {
+        Reply(reply_surface_id, req_id, false, base::Value("folder_not_found"));
+        return;
+      }
+      if (!parent_id.empty()) {
+        if (parent_id == *id) {
+          Reply(reply_surface_id, req_id, false, base::Value("folder_cycle"));
+          return;
+        }
+        auto par_it = by_id.find(parent_id);
+        if (par_it == by_id.end()) {
+          Reply(reply_surface_id, req_id, false,
+                base::Value("folder_not_found"));
+          return;
+        }
+        if (!self_it->second.first.empty() && !par_it->second.first.empty() &&
+            self_it->second.first != par_it->second.first) {
+          Reply(reply_surface_id, req_id, false,
+                base::Value("folder_space_mismatch"));
+          return;
+        }
+        std::set<std::string> seen;
+        std::string cur = parent_id;
+        while (!cur.empty() && seen.insert(cur).second) {
+          if (cur == *id) {
+            Reply(reply_surface_id, req_id, false, base::Value("folder_cycle"));
+            return;
+          }
+          auto it = by_id.find(cur);
+          if (it == by_id.end()) break;
+          cur = it->second.second;
+        }
+      }
+      store->WriteProfile(
+          pid,
+          MakeCollectionFieldPatch("folders", *id, "parentId",
+                                   base::Value(parent_id)),
+          reinterpret_cast<uintptr_t>(this), std::move(send_write_reply));
+      return;
+    }
+
     if (method == "deleteFolder") {
       const std::string* id = params.FindString("id");
       if (!id || id->empty()) {
         Reply(reply_surface_id, req_id, false, base::Value("missing_id"));
         return;
       }
-      base::DictValue patch = MakeCollectionRemovePatch("folders", *id);
+      std::set<std::string> deleted_ids = {*id};
+      if (cached_favorites_profile_id_ == pid) {
+        bool grew = true;
+        while (grew) {
+          grew = false;
+          for (const base::Value& fitem : cached_folders_) {
+            if (const base::DictValue* fd = fitem.GetIfDict()) {
+              const std::string* fid = fd->FindString("id");
+              const std::string* fpar = fd->FindString("parentId");
+              if (fid && !fid->empty() && fpar &&
+                  deleted_ids.contains(*fpar) &&
+                  deleted_ids.insert(*fid).second) {
+                grew = true;
+              }
+            }
+          }
+        }
+      }
+      base::ListValue removes;
+      for (const std::string& did : deleted_ids) {
+        removes.Append(did);
+      }
+      base::DictValue folder_op;
+      folder_op.Set("remove", std::move(removes));
+      base::DictValue ops;
+      ops.Set("folders", std::move(folder_op));
       if (cached_favorites_profile_id_ == pid) {
         base::DictValue meta_upserts;
         for (const auto [url_key, meta_val] : cached_tab_meta_by_url_) {
           const base::DictValue* md = meta_val.GetIfDict();
           const std::string* fid = md ? md->FindString("folderId") : nullptr;
-          if (fid && *fid == *id) {
+          if (fid && deleted_ids.contains(*fid)) {
             base::DictValue copy = md->Clone();
             copy.Set("folderId", "");
             meta_upserts.Set(url_key, std::move(copy));
@@ -4910,17 +5024,17 @@ void ZanInvarSidebar::HandleInvokeJson(uint64_t req_id,
         if (!meta_upserts.empty()) {
           base::DictValue meta_op;
           meta_op.Set("upsert", std::move(meta_upserts));
-          if (base::DictValue* ops = patch.FindDict("__ops")) {
-            ops->Set("tabMetaByUrl", std::move(meta_op));
-          }
+          ops.Set("tabMetaByUrl", std::move(meta_op));
         }
       }
+      base::DictValue patch;
+      patch.Set("__ops", std::move(ops));
       store->WriteProfile(
           pid, std::move(patch), reinterpret_cast<uintptr_t>(this),
           base::BindOnce(
               [](base::WeakPtr<ZanInvarSidebar> self, int32_t sid, uint64_t rid,
-                 std::string target_pid, std::string deleted_folder_id, bool ok,
-                 uint64_t /*ver*/, std::string err,
+                 std::string target_pid, std::set<std::string> deleted_set,
+                 bool ok, uint64_t /*ver*/, std::string err,
                  base::DictValue /*applied*/) {
                 if (!self) {
                   return;
@@ -4930,7 +5044,7 @@ void ZanInvarSidebar::HandleInvokeJson(uint64_t req_id,
                           self->tab_placements_by_profile_.find(target_pid);
                       p_it != self->tab_placements_by_profile_.end()) {
                     for (auto& [tid, pl] : p_it->second) {
-                      if (pl.folder_id == deleted_folder_id) {
+                      if (deleted_set.contains(pl.folder_id)) {
                         pl.folder_id.clear();
                       }
                     }
@@ -4942,7 +5056,8 @@ void ZanInvarSidebar::HandleInvokeJson(uint64_t req_id,
                     sid, rid, ok,
                     ok ? base::Value(true) : base::Value(std::move(err)));
               },
-              weak_factory_.GetWeakPtr(), reply_surface_id, req_id, pid, *id));
+              weak_factory_.GetWeakPtr(), reply_surface_id, req_id, pid,
+              std::move(deleted_ids)));
       return;
     }
 
@@ -6302,6 +6417,10 @@ base::DictValue ZanInvarSidebar::BuildSnapshot() const {
         if (const std::string* sp = f->FindString("spaceId");
             sp && !sp->empty()) {
           out.Set("spaceId", *sp);
+        }
+        if (const std::string* par = f->FindString("parentId");
+            par && !par->empty()) {
+          out.Set("parentId", *par);
         }
         out.Set("collapsed", f->FindBool("collapsed").value_or(false));
         base::ListValue items_out;
@@ -8193,8 +8312,10 @@ zan::TabBatchView ZanInvarSidebar::BuildTabBatchView(
         continue;
       }
       const std::string* sp = f->FindString("spaceId");
+      const std::string* par = f->FindString("parentId");
       v.folders.push_back({*id, sp ? *sp : std::string(),
-                           f->FindBool("collapsed").value_or(false)});
+                           f->FindBool("collapsed").value_or(false),
+                           par ? *par : std::string()});
     }
   }
   return v;

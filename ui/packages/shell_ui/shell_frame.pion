@@ -1186,7 +1186,13 @@ fn tab_drag_aim(dr : TabDrag, model : ShellModel, wx : Double, wy : Double) -> (
       }
       _ => ()
     }
-    if !hit_folder && (!f.collapsed || selected_folder == f.id) {
+    let collapsed_root = if selected_folder != "" {
+      shell_root_most_collapsed_ancestor(model.folder_by_id, selected_folder)
+    } else {
+      ""
+    }
+    let folder_hidden = shell_root_most_collapsed_ancestor(model.folder_by_id, f.id) != ""
+    if !hit_folder && (!folder_hidden || collapsed_root == f.id) {
       let ftabs = signals::untracked(fn() { sidebar_folder_tabs(model, f.id) })
       for ft in ftabs {
         match dr.rows.get(ft.id) {
@@ -2412,6 +2418,182 @@ fn push_grouped_tab_keys(
 
 ///| Every row key of the sidebar's list, in its order: folders (a collapsed one keeps only its active child), their tabs,
 ///| Pinned (all of them away while `folded`), the divider, New Tab and Today; split pairs as one key. The one place
+///| Depth of `fid` in the folder tree (0 for root folders), cycle-guarded and capped at `SHELL_FOLDER_MAX_DEPTH`.
+pub fn shell_folder_depth(folder_by_id : (String) -> Option[ShellFolderItem], fid : String) -> Int {
+  if fid == "" {
+    return 0
+  }
+  let seen : Array[String] = [fid]
+  let mut cur = fid
+  let mut depth = 0
+  while depth < SHELL_FOLDER_MAX_DEPTH {
+    match folder_by_id(cur) {
+      Some(f) => {
+        let pid = f.parent_id
+        if pid == "" || pid == cur || seen.contains(pid) {
+          break
+        }
+        match folder_by_id(pid) {
+          Some(_) => {
+            seen.push(pid)
+            cur = pid
+            depth += 1
+          }
+          None => break
+        }
+      }
+      None => break
+    }
+  }
+  depth
+}
+
+///| Returns the highest (root-most) collapsed ancestor of `fid` (including `fid` itself), or `""` if none.
+pub fn shell_root_most_collapsed_ancestor(folder_by_id : (String) -> Option[ShellFolderItem], fid : String) -> String {
+  if fid == "" {
+    return ""
+  }
+  let seen : Array[String] = []
+  let mut cur = fid
+  let mut outermost = ""
+  let mut steps = 0
+  while cur != "" && steps < 16 && !seen.contains(cur) {
+    seen.push(cur)
+    match folder_by_id(cur) {
+      Some(f) => {
+        if f.collapsed {
+          outermost = f.id
+        }
+        cur = f.parent_id
+      }
+      None => break
+    }
+    steps += 1
+  }
+  outermost
+}
+
+///| True when `ancestor_id` is `fid` itself or an ancestor of `fid` in the folder tree.
+pub fn shell_folder_contains(folder_by_id : (String) -> Option[ShellFolderItem], ancestor_id : String, fid : String) -> Bool {
+  if ancestor_id == "" || fid == "" {
+    return false
+  }
+  let seen : Array[String] = []
+  let mut cur = fid
+  let mut steps = 0
+  while cur != "" && steps < 16 && !seen.contains(cur) {
+    if cur == ancestor_id {
+      return true
+    }
+    seen.push(cur)
+    match folder_by_id(cur) {
+      Some(f) => cur = f.parent_id
+      None => break
+    }
+    steps += 1
+  }
+  false
+}
+
+///| Visual left indent for a tab inside `fid`: one level deeper than `fid` (or its root-most collapsed ancestor).
+pub fn shell_folder_tab_indent(folder_by_id : (String) -> Option[ShellFolderItem], fid : String) -> Double {
+  if fid == "" {
+    return SP_0
+  }
+  let collapsed_root = shell_root_most_collapsed_ancestor(folder_by_id, fid)
+  let anchor = if collapsed_root != "" { collapsed_root } else { fid }
+  (shell_folder_depth(folder_by_id, anchor) + 1).to_double() * SHELL_FOLDER_INDENT
+}
+
+///| Orders `folders` in DFS pre-order `(folder, depth)`, cycle-safe and orphan-safe.
+pub fn shell_folder_tree_order(folders : Array[ShellFolderItem]) -> Array[(ShellFolderItem, Int)] {
+  let by_id : Map[String, ShellFolderItem] = Map::new()
+  let children : Map[String, Array[ShellFolderItem]] = Map::new()
+  for f in folders {
+    by_id.set(f.id, f)
+  }
+  let roots : Array[ShellFolderItem] = []
+  for f in folders {
+    if f.parent_id != "" && f.parent_id != f.id && by_id.get(f.parent_id) is Some(_) {
+      match children.get(f.parent_id) {
+        Some(list) => list.push(f)
+        None => children.set(f.parent_id, [f])
+      }
+    } else {
+      roots.push(f)
+    }
+  }
+  let out : Array[(ShellFolderItem, Int)] = []
+  let seen : Map[String, Bool] = Map::new()
+  let stack : Array[(ShellFolderItem, Int)] = []
+  let mut ri = roots.length()
+  while ri > 0 {
+    ri -= 1
+    stack.push((roots[ri], 0))
+  }
+  while stack.length() > 0 {
+    match stack.pop() {
+      Some((f, depth)) => {
+        if seen.get(f.id) is None && depth <= 16 {
+          seen.set(f.id, true)
+          let clamped = if depth > SHELL_FOLDER_MAX_DEPTH { SHELL_FOLDER_MAX_DEPTH } else { depth }
+          out.push((f, clamped))
+          match children.get(f.id) {
+            Some(kids) => {
+              let mut ki = kids.length()
+              while ki > 0 {
+                ki -= 1
+                stack.push((kids[ki], depth + 1))
+              }
+            }
+            None => ()
+          }
+        }
+      }
+      None => ()
+    }
+  }
+  // Any disconnected cycle falls back to depth 0 so no folder is silently lost.
+  for f in folders {
+    if seen.get(f.id) is None {
+      seen.set(f.id, true)
+      out.push((f, 0))
+    }
+  }
+  out
+}
+
+fn push_active_collapsed_child(
+  out : Array[String],
+  model : ShellModel,
+  active_folder : String,
+  child : String,
+) -> Unit {
+  let ftabs = sidebar_folder_tabs(model, active_folder)
+  let mut pushed = false
+  let fn_len = ftabs.length()
+  let mut fi = 0
+  while fi < fn_len {
+    let a = ftabs[fi]
+    if !a.unloaded && !a.id.starts_with("fitem:") && a.split_id != "" && fi + 1 < fn_len {
+      let b = ftabs[fi + 1]
+      if !b.unloaded && !b.id.starts_with("fitem:") && b.split_id == a.split_id {
+        if a.id == child || b.id == child {
+          out.push("fsp:" + a.id + "|" + b.id)
+          pushed = true
+          break
+        }
+        fi += 2
+        continue
+      }
+    }
+    fi += 1
+  }
+  if !pushed {
+    out.push("ft:" + child)
+  }
+}
+
 ///| that says what the list draws: the list is built from it and the selection is kept to it.
 fn sidebar_list_keys_of(model : ShellModel, folded : Bool, dragging : Bool, active_child : (String, String)) -> Array[String] {
   let out : Array[String] = []
@@ -2419,37 +2601,93 @@ fn sidebar_list_keys_of(model : ShellModel, folded : Bool, dragging : Bool, acti
   // there goes among the others, under New Tab)
   let private = shell_private_on()
   if !folded && !private {
-    for f in (model.folders)() {
-      out.push("f:" + f.id)
-      if f.collapsed {
-        let (folder, child) = active_child
-        if folder == f.id {
-          let ftabs = sidebar_folder_tabs(model, f.id)
-          let mut pushed = false
-          let fn_len = ftabs.length()
-          let mut fi = 0
-          while fi < fn_len {
-            let a = ftabs[fi]
-            if !a.unloaded && !a.id.starts_with("fitem:") && a.split_id != "" && fi + 1 < fn_len {
-              let b = ftabs[fi + 1]
-              if !b.unloaded && !b.id.starts_with("fitem:") && b.split_id == a.split_id {
-                if a.id == child || b.id == child {
-                  out.push("fsp:" + a.id + "|" + b.id)
-                  pushed = true
-                  break
-                }
-                fi += 2
-                continue
-              }
-            }
-            fi += 1
-          }
-          if !pushed {
-            out.push("ft:" + child)
-          }
+    let folders = (model.folders)()
+    let by_id : Map[String, ShellFolderItem] = Map::new()
+    let children : Map[String, Array[ShellFolderItem]] = Map::new()
+    for f in folders {
+      by_id.set(f.id, f)
+    }
+    let roots : Array[ShellFolderItem] = []
+    for f in folders {
+      if f.parent_id != "" && f.parent_id != f.id && by_id.get(f.parent_id) is Some(_) {
+        match children.get(f.parent_id) {
+          Some(list) => list.push(f)
+          None => children.set(f.parent_id, [f])
         }
       } else {
-        push_grouped_tab_keys(out, sidebar_folder_tabs(model, f.id), "ft:", "fsp:")
+        roots.push(f)
+      }
+    }
+    let (active_folder, active_tab) = active_child
+    let collapsed_active_root = if active_folder != "" {
+      shell_root_most_collapsed_ancestor(fn(fid) { by_id.get(fid) }, active_folder)
+    } else {
+      ""
+    }
+    let seen : Map[String, Bool] = Map::new()
+    // Stack items: (folder, depth, phase) where phase=0 emits folder header + pushes children & phase=1,
+    // and phase=1 emits the folder's direct tabs after its child subfolders.
+    let stack : Array[(ShellFolderItem, Int, Int)] = []
+    let push_root = fn(f : ShellFolderItem) { stack.push((f, 0, 0)) }
+    let mut ri = roots.length()
+    while ri > 0 {
+      ri -= 1
+      push_root(roots[ri])
+    }
+    let drain = fn() {
+      while stack.length() > 0 {
+        match stack.pop() {
+          Some((f, depth, phase)) => {
+            if phase == 1 {
+              push_grouped_tab_keys(out, sidebar_folder_tabs(model, f.id), "ft:", "fsp:")
+            } else if seen.get(f.id) is None && depth <= 16 {
+              seen.set(f.id, true)
+              out.push("f:" + f.id)
+              if f.collapsed {
+                let hide_stack : Array[String] = [f.id]
+                while hide_stack.length() > 0 {
+                  match hide_stack.pop() {
+                    Some(hid) => match children.get(hid) {
+                      Some(kids) => {
+                        for k in kids {
+                          if seen.get(k.id) is None {
+                            seen.set(k.id, true)
+                            hide_stack.push(k.id)
+                          }
+                        }
+                      }
+                      None => ()
+                    }
+                    None => ()
+                  }
+                }
+                if collapsed_active_root == f.id && active_tab != "" {
+                  push_active_collapsed_child(out, model, active_folder, active_tab)
+                }
+              } else {
+                stack.push((f, depth, 1))
+                match children.get(f.id) {
+                  Some(kids) => {
+                    let mut ki = kids.length()
+                    while ki > 0 {
+                      ki -= 1
+                      stack.push((kids[ki], depth + 1, 0))
+                    }
+                  }
+                  None => ()
+                }
+              }
+            }
+          }
+          None => ()
+        }
+      }
+    }
+    drain()
+    for f in folders {
+      if seen.get(f.id) is None {
+        push_root(f)
+        drain()
       }
     }
     push_grouped_tab_keys(out, sidebar_pinned_tabs(model), "t:", "sp:")
@@ -4276,17 +4514,15 @@ fn build_sidebar_contents(
       a.discarded == b.discarded
     }
     let same_folder_item = fn(a : ShellFolderItem, b : ShellFolderItem) -> Bool {
-      a.id == b.id && a.name == b.name && a.collapsed == b.collapsed
+      a.id == b.id && a.name == b.name && a.collapsed == b.collapsed && a.parent_id == b.parent_id
     }
     let blank_menu = match hooks { Some(h) => h.on_list_blank_menu, None => None }
     let make_sidebar_row = fn(row_host : view::View, key_by : () -> String) -> Unit {
-      let _ = row_host.padding(view::Live::Is((SP_0, SP_0, SP_2, SP_0)))
       // (a row's menu is its own, or none: only the list's empty end opens the host's)
       if blank_menu is Some(_) { row_host.on_menu(fn(_m : view::Menu) -> Unit { () }) |> ignore }
       let shape = sidebar_row_shape(signals::untracked(key_by))
       if shape == 0 || shape == 1 || shape == 2 {
         let prefix_len = if shape == 0 { 2 } else { 3 }
-        let indent = if shape == 0 { SP_0 } else { SHELL_FOLDER_INDENT }
         let is_unloaded_shape = shape == 2
         let item_memo = signals::computed_by(
           fn(_prev) -> ShellTabItem {
@@ -4315,10 +4551,35 @@ fn build_sidebar_contents(
           same=same_tab_item,
         )
         let item_by = fn() -> ShellTabItem { item_memo.get() }
-        build_tab_row_by(row_host, item_by, model, emit, hooks, dr, indent=indent, list_scroll=in_sight, active_keyed=active_keyed_opt)
+        if shape == 0 {
+          let _ = row_host.padding(view::Live::Is((SP_0, SP_0, SP_2, SP_0)))
+        } else {
+          let target_indent = fn() -> Double {
+            let fid = item_memo.get().folder_id
+            if fid != "" { shell_folder_tab_indent(model.folder_by_id, fid) } else { SHELL_FOLDER_INDENT }
+          }
+          let tab_indent_way = motion::NodeWay::new(signals::untracked(target_indent))
+          let indent_bound_id : signals::Ref[String] = ui::ref_new(signals::untracked(fn() { item_memo.get().id }))
+          row_host.reacts(
+            fn() -> (String, Double) { (item_memo.get().id, target_indent()) },
+            fn(pair : (String, Double)) -> Unit {
+              let (tid, to) = pair
+              if tid != indent_bound_id.v || ui::reduced_motion() {
+                indent_bound_id.v = tid
+                tab_indent_way.put(to)
+              } else {
+                shell_go(tab_indent_way, row_host, to, 300.0, ease=folder_icon_ease)
+              }
+            },
+            at_start=false,
+          )
+          let _ = row_host.padding(view::Live::By(fn() {
+            (tab_indent_way.shown(row_host), SP_0, SP_2, SP_0)
+          }))
+        }
+        build_tab_row_by(row_host, item_by, model, emit, hooks, dr, indent=SP_0, list_scroll=in_sight, active_keyed=active_keyed_opt)
       } else if shape == 6 || shape == 7 {
         let prefix_len = if shape == 6 { 3 } else { 4 }
-        let indent = if shape == 6 { SP_0 } else { SHELL_FOLDER_INDENT }
         let empty_tab = fn(raw_id : String) -> ShellTabItem {
           ShellTabItem::{
             id: raw_id,
@@ -4367,6 +4628,32 @@ fn build_sidebar_contents(
           },
           same=same_tab_item,
         )
+        if shape == 6 {
+          let _ = row_host.padding(view::Live::Is((SP_0, SP_0, SP_2, SP_0)))
+        } else {
+          let target_indent = fn() -> Double {
+            let fid = left_memo.get().folder_id
+            if fid != "" { shell_folder_tab_indent(model.folder_by_id, fid) } else { SHELL_FOLDER_INDENT }
+          }
+          let split_indent_way = motion::NodeWay::new(signals::untracked(target_indent))
+          let indent_bound_id : signals::Ref[String] = ui::ref_new(signals::untracked(fn() { left_memo.get().id }))
+          row_host.reacts(
+            fn() -> (String, Double) { (left_memo.get().id, target_indent()) },
+            fn(pair : (String, Double)) -> Unit {
+              let (tid, to) = pair
+              if tid != indent_bound_id.v || ui::reduced_motion() {
+                indent_bound_id.v = tid
+                split_indent_way.put(to)
+              } else {
+                shell_go(split_indent_way, row_host, to, 300.0, ease=folder_icon_ease)
+              }
+            },
+            at_start=false,
+          )
+          let _ = row_host.padding(view::Live::By(fn() {
+            (split_indent_way.shown(row_host), SP_0, SP_2, SP_0)
+          }))
+        }
         build_split_tab_row_by(
           row_host,
           fn() { left_memo.get() },
@@ -4375,7 +4662,7 @@ fn build_sidebar_contents(
           emit,
           hooks,
           dr,
-          indent=indent,
+          indent=SP_0,
           list_scroll=in_sight,
           active_keyed=active_keyed_opt,
         )
@@ -4386,12 +4673,16 @@ fn build_sidebar_contents(
             let fid = if k.length() > 2 { k.slice(2, k.length()) } else { "" }
             match (model.folder_by_id)(fid) {
               Some(f) => f
-              None => ShellFolderItem::{ id: fid, name: "", collapsed: false }
+              None => ShellFolderItem::{ id: fid, name: "", collapsed: false, parent_id: "" }
             }
           },
           same=same_folder_item,
         )
         let folder_id_c = signals::computed(fn(_prev) -> String { folder_memo.get().id })
+        let _ = row_host.padding(view::Live::By(fn() {
+          let d = shell_folder_depth(model.folder_by_id, folder_id_c.get())
+          (d.to_double() * SHELL_FOLDER_INDENT, SP_0, SP_2, SP_0)
+        }))
         let is_collapsed = fn() -> Bool { folder_memo.get().collapsed }
         let bound_fid : signals::Ref[String] = ui::ref_new("")
         let folder_turn = motion::NodeWay::new(if signals::untracked(is_collapsed) { 0.0 } else { 1.0 })
@@ -4457,7 +4748,7 @@ fn build_sidebar_contents(
             fid != "" && dr.drop_folder_keyed.has(fid)
           },
           fn(lead : view::View) -> Unit {
-            let _ = shell_folder_icon(lead, fn() { folder_ink_c.get() }, model.dark, fn(n) { folder_turn.shown(n) }, marked=fn() { active_child.get().0 == folder_id_c.get() })
+            let _ = shell_folder_icon(lead, fn() { folder_ink_c.get() }, model.dark, fn(n) { folder_turn.shown(n) }, marked=fn() { shell_folder_contains(model.folder_by_id, folder_id_c.get(), active_child.get().0) })
           },
           on_menu=Some(fn(fh : view::View, m : view::Menu, by_keys : Bool) -> Unit {
             match hooks {
@@ -4479,6 +4770,7 @@ fn build_sidebar_contents(
           gap=SP_4,
         )
       } else if shape == 4 {
+        let _ = row_host.padding(view::Live::Is((SP_0, SP_0, SP_2, SP_0)))
         // The Pinned / Unpinned separator (Zen's `.pinned-tabs-container-separator`): 22pt, a 1pt hairline 15pt in
         // from the window edge. While the sidebar is hovered and a tab below can be cleared, `Clear` takes its end and
         // the hairline stops 8pt before it (never under it).
@@ -4528,6 +4820,7 @@ fn build_sidebar_contents(
           })
         })
       } else {
+        let _ = row_host.padding(view::Live::Is((SP_0, SP_0, SP_2, SP_0)))
         // Zen's New Tab (`#tabs-newtab-button`, at the top of the unpinned tabs): raised primary card when the Space
         // has no tabs at all, reverting to the quiet secondary row as soon as any tab exists.
         let empty_space_c = signals::computed(fn(_prev) -> Bool {

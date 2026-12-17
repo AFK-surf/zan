@@ -85,6 +85,7 @@ pub struct FolderItem {
   pub id : String
   pub name : String
   pub space_id : String
+  pub parent_id : String
   pub collapsed : Bool
   pub items : Array[FolderChildItem]
 }
@@ -782,19 +783,21 @@ fn sj_parse_folders(j : SnapJson) -> Array[FolderItem] {
       let mut fid = ""
       let mut fname = ""
       let mut space_id = ""
+      let mut parent_id = ""
       let mut collapsed = false
       let mut items : Array[FolderChildItem] = []
       while sj_next_key(j) {
         if sj_key_eq(j, "id") { fid = sj_read_str(j, "") }
         else if sj_key_eq(j, "name") { fname = sj_read_str(j, "") }
         else if sj_key_eq(j, "spaceId") { space_id = sj_read_str(j, "") }
+        else if sj_key_eq(j, "parentId") { parent_id = sj_read_str(j, "") }
         else if sj_key_eq(j, "collapsed") { collapsed = sj_read_bool(j, false) }
         else if sj_key_eq(j, "items") { items = sj_parse_folder_children(j) }
         else { sj_skip(j) }
       }
       if fid != "" {
         out.push(FolderItem::{
-          id: fid, name: if fname != "" { fname } else { fid }, space_id, collapsed, items,
+          id: fid, name: if fname != "" { fname } else { fid }, space_id, parent_id, collapsed, items,
         })
       }
     }
@@ -1544,6 +1547,23 @@ pub fn json_obj_str_bool(id : String, key : String, v : Bool) -> String {
   jw_end(sb)
 }
 
+/// Encodes `{"name": "<name>", "spaceId": "<space>", "parentId": "<parent>"}` for `createFolder`
+/// (`spaceId` left out for "" and "default"; `parentId` left out when empty).
+pub fn json_obj_create_folder(name : String, space_id : String, parent_id : String) -> String {
+  let sb = StringBuilder()
+  jw_key(sb, "name")
+  json::write(sb, name)
+  if space_id != "" && space_id != "default" {
+    jw_key(sb, "spaceId")
+    json::write(sb, space_id)
+  }
+  if parent_id != "" {
+    jw_key(sb, "parentId")
+    json::write(sb, parent_id)
+  }
+  jw_end(sb)
+}
+
 /// Encodes `{"<k1>": "<v1>", "<k2>": "<v2>"}` for `createFolder` / `createSpace` / `copyText` and the like.
 pub fn json_obj_str2(k1 : String, v1 : String, k2 : String, v2 : String) -> String {
   let sb = StringBuilder()
@@ -1707,6 +1727,7 @@ pub struct SidebarStore {
   pub library_section : signals::Signal[String]
   pub archived_total_count : signals::Signal[Int]
   pub new_folder_open : signals::Signal[Bool]
+  pub new_folder_parent_id : signals::Signal[String]
   pub new_space_open : signals::Signal[Bool]
   pub new_space_epoch : signals::Ref[Int]
   pub new_space_in_flight : signals::Ref[Bool]
@@ -2076,6 +2097,7 @@ pub fn SidebarStore::new(
     library_section: signals::signal("downloads"),
     archived_total_count: signals::signal(0),
     new_folder_open: signals::signal(false),
+    new_folder_parent_id: signals::signal(""),
     new_space_open: signals::signal(false),
     new_space_epoch: signals::ref_new(1),
     new_space_in_flight: signals::ref_new(false),
@@ -2312,7 +2334,7 @@ pub fn SidebarStore::folder_signal(self : SidebarStore, fid : String) -> signals
   match self.folder_signals.get(fid) {
     Some(sig) => sig
     None => {
-      let sig = signals::signal(FolderItem::{ id: fid, name: "Folder", space_id: "", collapsed: false, items: [] })
+      let sig = signals::signal(FolderItem::{ id: fid, name: "Folder", space_id: "", parent_id: "", collapsed: false, items: [] })
       self.folder_signals[fid] = sig
       sig
     }
@@ -2579,6 +2601,7 @@ pub fn SidebarStore::handle_invoke_reply(
     } else if method == "createFolder" {
       self.new_folder_field.set("")
       self.new_folder_open.set(false)
+      self.new_folder_parent_id.set("")
     } else if (method == "archiveTab" || method == "addFavorite") && self.popup.surface.untracked() is None && self.overlay_open.get() {
       (self.invoke)("overlayClose", "{}")
     }

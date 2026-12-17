@@ -320,19 +320,20 @@ int main() {
   assert(home.id == "arc-thebrowser.company.defaultPersonalSpaceID");
   assert(home.name == "Personal");
   // Loose pinned tabs (a tab's child follows it; split view inlined) in
-  // "Pinned", then the nested folder flattened as "Parent / Child".
+  // "Pinned", then nested folders keeping their own name and parent_id.
   assert(home.folders.size() == 2);
   const Folder& pinned = home.folders.at(0);
-  assert(pinned.name == "Pinned" && pinned.id == "arc-pinned-thebrowser.company.defaultPersonalSpaceID");
+  assert(pinned.name == "Pinned" && pinned.parent_id.empty() &&
+         pinned.id == "arc-pinned-thebrowser.company.defaultPersonalSpaceID");
   assert(pinned.tabs.size() == 3);
   assert(pinned.tabs.at(0).title == "My Inbox" && pinned.tabs.at(0).url == "https://inbox.example.com/");
   assert(pinned.tabs.at(0).id == "arc-T1");
   assert(pinned.tabs.at(1).url == "https://inbox.example.com/thread");
   assert(pinned.tabs.at(2).url == "https://left.example.com/");
   const Folder& reading = home.folders.at(1);
-  assert(reading.name == "Reading" && reading.id == "arc-D1");
+  assert(reading.name == "Reading" && reading.parent_id.empty() && reading.id == "arc-D1");
   assert(reading.tabs.size() == 1 && reading.tabs.at(0).title == "Article");
-  // "Reading / Papers" held only an unsafe file: URL and a cycle back to D1: dropped.
+  // Empty leaf subfolder "Papers" held only an unsafe file: URL and a cycle back to D1: dropped.
   assert(home.today.size() == 1 && home.today.at(0).url == "https://today.example.com/");
   assert(home.today.at(0).at_ms == (787000000.0 + kCocoaEpochSeconds) * 1000.0);
   const Space& work = plan.spaces.at(1);
@@ -500,6 +501,43 @@ int main() {
     KeepOnly(Kinds{}, all, m2, p2);
     assert(all.spaces.size() == 2 && all.spaces.at(0).today.empty() && all.archived.size() == 1 &&
            all.archived.at(0).space_id == "arc-thebrowser.company.defaultPersonalSpaceID");
+  }
+
+  // 11. Nested folders preserve parent_id and original names (no "Parent / Child" flattening);
+  // an empty parent with non-empty descendants is kept, while an empty leaf folder is pruned.
+  {
+    const char* kNestedSidebar = R"({
+      "sidebar": {
+        "containers": [
+          {"global": {}},
+          {
+            "spaces": [
+              {"id": "S1", "title": "Dev", "containerIDs": ["pinned", "P1", "unpinned", "U1"]}
+            ],
+            "items": [
+              "P1", {"id": "P1", "childrenIds": ["F_ROOT"]},
+              "F_ROOT", {"id": "F_ROOT", "parentID": "P1", "title": "Swift Refs", "data": {"list": {}}, "childrenIds": ["F_BLOGS", "F_EMPTY", "F_REPOS"]},
+              "F_BLOGS", {"id": "F_BLOGS", "parentID": "F_ROOT", "title": "blogs", "data": {"list": {}}, "childrenIds": ["F_DEEP", "T_B1"]},
+              "F_DEEP", {"id": "F_DEEP", "parentID": "F_BLOGS", "title": "2026", "data": {"list": {}}, "childrenIds": ["T_D1"]},
+              "F_EMPTY", {"id": "F_EMPTY", "parentID": "F_ROOT", "title": "Empty", "data": {"list": {}}, "childrenIds": []},
+              "F_REPOS", {"id": "F_REPOS", "parentID": "F_ROOT", "title": "Reference Repos", "data": {"list": {}}, "childrenIds": ["T_R1"]},
+              "T_B1", {"id": "T_B1", "parentID": "F_BLOGS", "title": "Swift Blog", "data": {"tab": {"savedURL": "https://swift.org/blog/"}}},
+              "T_D1", {"id": "T_D1", "parentID": "F_DEEP", "title": "Deep Post", "data": {"tab": {"savedURL": "https://swift.org/2026/"}}},
+              "T_R1", {"id": "T_R1", "parentID": "F_REPOS", "title": "Swift Repo", "data": {"tab": {"savedURL": "https://github.com/swiftlang/swift"}}}
+            ]
+          }
+        ]
+      }
+    })";
+    const Plan nested = ParseSidebar(Parse(kNestedSidebar));
+    assert(nested.spaces.size() == 1);
+    const auto& fs = nested.spaces.at(0).folders;
+    assert(fs.size() == 4);  // Swift Refs (kept for descendants), blogs, 2026, Reference Repos; Empty & Pinned dropped
+    assert(fs.at(0).id == "arc-F_ROOT" && fs.at(0).name == "Swift Refs" && fs.at(0).parent_id.empty() && fs.at(0).tabs.empty());
+    assert(fs.at(1).id == "arc-F_BLOGS" && fs.at(1).name == "blogs" && fs.at(1).parent_id == "arc-F_ROOT" && fs.at(1).tabs.size() == 1);
+    assert(fs.at(2).id == "arc-F_DEEP" && fs.at(2).name == "2026" && fs.at(2).parent_id == "arc-F_BLOGS" && fs.at(2).tabs.size() == 1);
+    assert(fs.at(3).id == "arc-F_REPOS" && fs.at(3).name == "Reference Repos" && fs.at(3).parent_id == "arc-F_ROOT" && fs.at(3).tabs.size() == 1);
+    assert(nested.pinned == 3);
   }
 
   std::puts("arc_import_policy_test: all assertions passed");
