@@ -4602,7 +4602,7 @@ fn build_sidebar_contents(
     None => ()
   }
 
-  // 5. Space bar: optional host leading pill(s), the Spaces as dots in the center (the active one the biggest), and
+  // 5. Space bar: optional host leading pill(s), the Spaces' icons in the center (the active one in its color), and
   //    trailing search/action icon(s) on the right — one clean 40pt row.
   build_space_carousel_bar(outer, model, emit, leading_slot=bar_leading_slot, trailing_slot=bar_trailing_slot, reserved=bar_reserved, bar_inset=bar_inset, swipe~)
 
@@ -4753,8 +4753,8 @@ fn sidebar_takeover_host(outer : view::View, hooks : Option[ShellHostHooks]) -> 
 }
 
 ///| The sidebar's foot (Zen's `#zen-sidebar-foot-buttons`, 32pt, 4pt apart): the host's button at its start, every
-///| Space in the middle (Zen's `#zen-workspaces-button`) as at most five dots round the active one (space_dots.pion),
-///| as many as the strip holds, the host's buttons at its end. `reserved`: the width the host's buttons and the foot's
+///| Space in the middle (Arc's Space bar) as its icon where they all fit (space_icons.pion), else as at most five dots
+///| round the active one (space_dots.pion), as many as the strip holds, the host's buttons at its end. `reserved`: the width the host's buttons and the foot's
 ///| margins take beside the strip (80 for one button at each end, 36 more for each other) as docked; `bar_inset`,
 ///| what the sidebar's side insets take beyond that now (a floating sidebar's wider one).
 fn build_space_carousel_bar(
@@ -4792,14 +4792,17 @@ fn build_space_carousel_bar(
       .lies_along(view::Live::Is(view::Lies::Middle))
       .gap(view::Live::Is(3.0))
       .cut()
-      // (as many dots as the strip holds, five at most: the smallest at an end says more Spaces lie beyond it)
-      let dots_cap = fn() -> Int {
+      // (the room between the host's buttons: every Space's icon where they all fit, else as many dots as it
+      // holds, five at most, the smallest at an end saying more Spaces lie beyond it)
+      let room = fn() -> Double {
         let ww = strip.window_w()
-        let room = dmath::max(SP_32, (if ww > 0.0 { ww } else { SHELL_SIDEBAR_W_WIDE }) - reserved - bar_inset())
-        let c = (room / SPACE_DOT_PITCH).floor().to_int()
+        dmath::max(SP_32, (if ww > 0.0 { ww } else { SHELL_SIDEBAR_W_WIDE }) - reserved - bar_inset())
+      }
+      let dots_cap = fn() -> Int {
+        let c = (room() / SPACE_DOT_PITCH).floor().to_int()
         if c > SPACE_DOTS_MAX { SPACE_DOTS_MAX } else if c < 1 { 1 } else { c }
       }
-      space_dots(strip, model, emit, tips=tips, cap=dots_cap, pitch=fn() { SPACE_DOT_PITCH }, cross=SP_32, swipe~)
+      space_bar(strip, model, emit, tips~, room~, dots_cap~, swipe~)
     })
     let _ = bar.box(fn(right : view::View) -> Unit {
       let _ = right.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(SP_0)).rigid()

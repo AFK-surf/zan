@@ -1,0 +1,236 @@
+///| The Spaces at the sidebar's foot (and on the Icon Rail) as Arc's Space bar draws them: one button for each Space,
+///| its icon in it (a glyph, an emoji, or for a Space with none a small dot, as Arc 1.170.0 draws one), the active
+///| Space's in its own color and the others gray (an emoji faded). Arc spreads few Spaces apart (about 34pt between
+///| them, measured on 1.170.0) and packs more closer, sharing the room between its foot's buttons (26.5pt for eight,
+///| 23.7pt for nine, in a 262pt sidebar), all of them always shown; where even SPACE_ICON_PITCH_MIN each would not hold
+///| them all, the foot shows the Spaces as dots instead (space_dots.pion).
+
+import "dmath"
+import "headless"
+import "lg"
+import "proto"
+import "signals"
+import "ui"
+import "view"
+
+///| The closest the icons are along the foot (Arc packs nine Spaces 23.7pt apart) and the farthest apart they spread
+///| (Arc's three, about 34pt apart).
+pub let SPACE_ICON_PITCH_MIN : Double = 23.0
+pub let SPACE_ICON_PITCH_MAX : Double = 34.0
+
+///| How far apart the icons are down the Icon Rail, and the most it shows as icons (as many as it shows dots).
+pub let SPACE_ICON_RAIL_PITCH : Double = 28.0
+pub let SPACE_ICON_RAIL_MAX : Int = 5
+
+///| A Space's hover face (the frame's icon buttons' 28pt, radius 6, narrower where the icons are packed closer).
+pub let SPACE_ICON_FACE : Double = 28.0
+
+///| The dot a Space with no icon of its own is drawn as.
+pub let SPACE_ICON_DOT : Double = 6.0
+
+///| How much of an emoji shows on a Space not active (Arc fades them as it grays the glyphs).
+pub let SPACE_ICON_EMOJI_REST : Double = 0.45
+
+///| How long a Space's icon takes to take its color, or give it up, as the active Space changes.
+pub let SPACE_ICON_MS : Double = 200.0
+
+///| How far apart `n` Spaces' icons are in `room` along the foot: as far as Arc spreads them at most, closer as
+///| more must fit, whole points; None where they would be closer than SPACE_ICON_PITCH_MIN (dots then).
+pub fn space_icons_pitch(n : Int, room : Double) -> Option[Double] {
+  if n <= 0 {
+    return Some(SPACE_ICON_PITCH_MAX)
+  }
+  let p = (room / n.to_double()).floor()
+  if p < SPACE_ICON_PITCH_MIN { None } else if p > SPACE_ICON_PITCH_MAX { Some(SPACE_ICON_PITCH_MAX) } else { Some(p) }
+}
+
+///| Whether the Icon Rail shows its `n` Spaces as icons (else as dots).
+pub fn space_icons_on_rail(n : Int) -> Bool {
+  n <= SPACE_ICON_RAIL_MAX
+}
+
+///| A Space's icon ink as the active one, its theme `theme`: the theme's color, made to read at 3:1 at least on the
+///| frame, its own tint of it included, with a margin (deepened in light, lifted in dark as the selection is); on
+///| Paper, which has no color of its own, the frame's ink.
+pub fn space_icon_active_ink(theme : proto::SpaceTheme, dark : Bool) -> Int64 {
+  if theme.points.length() == 0 || space_theme_is_paper(theme) {
+    return (shell_frame_ink(dark) & 0xFFFFFF00L) | 0xFFL
+  }
+  let clean = (theme.points[0].rgba & 0xFFFFFF00L) | 0xFFL
+  let base = if dark { shell_mix(clean, 0xFFFFFFFFL, 0.20) } else { clean }
+  // (on the frame's gray, and on the Space's own tint of it, as its theme washes the sidebar)
+  let gray = if dark { 0x2C2C2EFFL } else { 0xF4F4F4FFL }
+  let tinted = shell_mix(gray, clean, if dark { 0.30 } else { 0.25 })
+  let toward = if dark { 0xFFFFFFFFL } else { 0x000000FFL }
+  let reads = fn(c : Int64) { dmath::min(ui::contrast_ratio(c, gray), ui::contrast_ratio(c, tinted)) >= 3.3 }
+  let mut c = base
+  let mut k = 0
+  while !reads(c) && k < 12 {
+    k += 1
+    c = shell_mix(base, toward, k.to_double() * 0.08)
+  }
+  c
+}
+
+///| A Space's icon ink not active: the frame's tertiary gray, its secondary under the pointer.
+pub fn space_icon_rest_ink(dark : Bool, hover : Double) -> Int64 {
+  shell_mix(shell_frame_ink_tertiary(dark), shell_frame_ink_secondary(dark), hover)
+}
+
+///| The theme a Space's icon takes its color from: the active Space's as drawn now (an edit's preview included),
+///| another's as kept.
+fn space_icon_theme(model : ShellModel, item : ShellSpaceItem) -> proto::SpaceTheme {
+  if item.id == model.active_space_id() { shell_space_theme(model) } else { st_theme_of_item(item) }
+}
+
+///| The Spaces' icons in `parent`: every Space, each a `pitch()` by `cross` button (`vertical`: a column of them,
+///| `pitch()` tall), their tips in `tips` where it is given; a sweep's Space beside taking its color as far as the
+///| page has gone over to it.
+fn space_icons(
+  parent : view::View,
+  model : ShellModel,
+  emit : (ShellIntent) -> Unit,
+  tips? : SpaceTips,
+  pitch~ : () -> Double,
+  cross~ : Double,
+  vertical~ : Bool = false,
+  swipe~ : Option[ShellSpaceSwipe] = None,
+) -> Unit {
+  let dots_now = fn() -> Array[SpaceDot] {
+    // (a private window has no Spaces to move between: Arc's Incognito foot)
+    if shell_private_on() { return [] }
+    let all = model.spaces()
+    let out : Array[SpaceDot] = []
+    for i in 0..<all.length() {
+      out.push(SpaceDot::{ at: i, item: all[i] })
+    }
+    out
+  }
+  let _ = parent.box(fn(track : view::View) -> Unit {
+    let _ = track.rigid().row(view::Live::Is(!vertical)).lines_up(view::Live::Is(Some(view::Along::Middle)))
+    track.each(
+      dots_now,
+      fn(d : SpaceDot) -> String { d.item.id },
+      fn(slot : view::View, dot_sig : signals::Signal[SpaceDot]) -> Unit {
+        let id = dot_sig.untracked().item.id
+        let is_active = fn() { dot_sig.get().item.id == model.active_space_id() }
+        let _ = headless::button(
+          slot,
+          fn() { "Space " + dot_sig.get().item.name },
+          fn(_e) -> Unit { emit(ShellIntent::SelectSpace(dot_sig.untracked().item.id)) },
+          fn(b : view::View, btn : headless::Button) -> Unit {
+            let hover_t = shell_fade_asym(b, fn() { btn.hovered() || btn.pressed() || btn.focus_shown() })
+            // (a sweep brought the Space in already: its color there at once, as the frame's)
+            let snapped = fn() { match swipe { Some(sw) => sw.snaps(), None => false } }
+            let on_t = shell_fade(b, is_active, duration_ms=SPACE_ICON_MS, instant_on=snapped, instant_off=snapped)
+            // (how much the icon is the active one's: while a sweep moves the page, leaning toward the Space beside
+            // as far as the page has gone)
+            let lit = fn(v : view::View) -> Double {
+              match swipe {
+                Some(sw) =>
+                match sw.dots_at(v) {
+                  Some(a) => dmath::clamp(1.0 - (dot_sig.get().at.to_double() - a).abs(), 0.0, 1.0)
+                  None => on_t()
+                }
+                None => on_t()
+              }
+            }
+            let ink = fn(v : view::View) -> Int64 {
+              let d = model.dark()
+              let it = dot_sig.get().item
+              shell_mix(space_icon_rest_ink(d, hover_t()), space_icon_active_ink(space_icon_theme(model, it), d), lit(v))
+            }
+            let side = fn() -> Double { dmath::min(SPACE_ICON_FACE, dmath::min(pitch(), cross)) }
+            let _ = b
+            .width(view::Live::By(fn() { Some(if vertical { cross } else { pitch() }) }))
+            .height(view::Live::By(fn() { Some(if vertical { pitch() } else { cross }) }))
+            .center()
+            if tips is Some(tt) {
+              tt.add(b, id)
+            }
+            // (the whole slot pressed; its wash and focus ring on a face of the frame's icon buttons, radius 6)
+            let _ = b.box(fn(face : view::View) -> Unit {
+              let _ = face
+              .width(view::Live::By(fn() { Some(side()) }))
+              .height(view::Live::By(fn() { Some(side()) }))
+              .radius(view::Live::Is(SP_6))
+              .points(view::Live::Is(false))
+              .center()
+              .ground(view::Live::By(fn() { lg::alpha(shell_wash(model.dark()), hover_t()) }))
+              shell_press(face, fn() { btn.pressed() })
+              shell_focus_ring(face, fn() { btn.focus_shown() }, SP_6)
+              let icon_by = fn() { dot_sig.get().item.icon }
+              face.pick(fn() { shell_space_icon_own(icon_by()) }, at_once=true, contents=true, fn(mark : view::View, own : Bool) -> Unit {
+                if own {
+                  let _ = mark.box(fn(m : view::View) -> Unit {
+                    // (an emoji keeps its colors: faded instead while not active)
+                    let _ = m
+                    .points(view::Live::Is(false))
+                    .alpha(view::Live::By(fn() {
+                      let ic = icon_by()
+                      if shell_space_icon_glyph(ic) is Some(_) { 1.0 } else {
+                        let l = lit(m)
+                        let rest = SPACE_ICON_EMOJI_REST + (1.0 - SPACE_ICON_EMOJI_REST) * 0.5 * hover_t()
+                        rest + (1.0 - rest) * l
+                      }
+                    }))
+                    // (an emoji's ink a gray, as never seen: its own colors are drawn)
+                    shell_space_icon_mark(m, icon_by, size=IC_MD, color_by=fn() {
+                      if shell_space_icon_glyph(icon_by()) is Some(_) { ink(m) } else { shell_frame_ink(model.dark()) }
+                    })
+                  })
+                } else {
+                  let _ = mark.box(fn(dot : view::View) -> Unit {
+                    let _ = dot
+                    .width(view::Live::Is(Some(SPACE_ICON_DOT)))
+                    .height(view::Live::Is(Some(SPACE_ICON_DOT)))
+                    .radius(view::Live::Is(SPACE_ICON_DOT / 2.0))
+                    .points(view::Live::Is(false))
+                    .ground(view::Live::By(fn() { ink(dot) }))
+                  })
+                }
+              })
+            })
+          },
+        )
+      },
+      at_once=true,
+    )
+  })
+}
+
+///| The Spaces at the foot in `strip`: as icons where they all fit in `room()` (space_icons_pitch), else as at most
+///| `cap()` dots round the active one (space_dots).
+fn space_bar(
+  strip : view::View,
+  model : ShellModel,
+  emit : (ShellIntent) -> Unit,
+  tips~ : SpaceTips,
+  room~ : () -> Double,
+  dots_cap~ : () -> Int,
+  swipe~ : Option[ShellSpaceSwipe] = None,
+) -> Unit {
+  let count = fn() -> Int { if shell_private_on() { 0 } else { model.spaces().length() } }
+  let icons = signals::computed(fn(_) -> Bool { space_icons_pitch(count(), room()) is Some(_) })
+  strip.pick(fn() { icons.get() }, at_once=true, contents=true, fn(v : view::View, as_icons : Bool) -> Unit {
+    if as_icons {
+      let pitch = fn() -> Double { space_icons_pitch(count(), room()).unwrap_or(SPACE_ICON_PITCH_MIN) }
+      space_icons(v, model, emit, tips=tips, pitch~, cross=SP_32, swipe~)
+    } else {
+      space_dots(v, model, emit, tips=tips, cap=dots_cap, pitch=fn() { SPACE_DOT_PITCH }, cross=SP_32, swipe~)
+    }
+  })
+}
+
+///| The Spaces on the Icon Rail in `foot`: a column of icons where there are few enough (space_icons_on_rail),
+///| else at most five dots round the active one. No tips, as the rail has none: the page is beside it.
+fn space_rail(foot : view::View, model : ShellModel, emit : (ShellIntent) -> Unit) -> Unit {
+  let icons = signals::computed(fn(_) -> Bool { space_icons_on_rail(if shell_private_on() { 0 } else { model.spaces().length() }) })
+  foot.pick(fn() { icons.get() }, at_once=true, contents=true, fn(v : view::View, as_icons : Bool) -> Unit {
+    if as_icons {
+      space_icons(v, model, emit, pitch=fn() { SPACE_ICON_RAIL_PITCH }, cross=SP_32, vertical=true)
+    } else {
+      space_dots(v, model, emit, pitch=fn() { SPACE_DOT_RAIL_PITCH }, cross=SP_32, vertical=true)
+    }
+  })
+}

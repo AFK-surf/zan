@@ -482,9 +482,9 @@ pub fn build_icon_rail(
     let _ = rb.box(fn(foot : view::View) -> Unit {
       let _ = foot.rigid().lines_up(view::Live::Is(Some(view::Along::Middle))).padding(view::Live::Is((SP_0, SP_4, SP_0, SP_0)))
       let _ = shell_frame_icon_btn(foot, model, "New Tab", ICON_PLUS, fn() { emit(ShellIntent::NewTab) })
-      // (at most five Spaces as dots, a column of 32 x SPACE_DOT_RAIL_PITCH buttons; no tips, as the rail has none:
-      // the page is beside it, where the sidebar draws nothing)
-      space_dots(foot, model, emit, pitch=fn() { SPACE_DOT_RAIL_PITCH }, cross=SP_32, vertical=true)
+      // (the Spaces' icons, a column of 32 x SPACE_ICON_RAIL_PITCH buttons, or past five at most five dots; no tips,
+      // as the rail has none: the page is beside it, where the sidebar draws nothing)
+      space_rail(foot, model, emit)
     })
   })
 }

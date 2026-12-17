@@ -1,6 +1,7 @@
-// The Spaces' dots at the sidebar's foot and on the Icon Rail: at most five, the active one the biggest and darkest,
-// smaller and softer away from it and the smallest at an end with more Spaces beyond it; the window sliding as the
-// active Space changes, every dot whole to press.
+// The Spaces' dots at the sidebar's foot and on the Icon Rail, where the Spaces' icons would not all fit
+// (space_icons_test.pion): at most five, the active one the biggest and darkest, smaller and softer away from it and
+// the smallest at an end with more Spaces beyond it; the window sliding as the active Space changes, every dot whole
+// to press.
 
 import "lg"
 import "shell_ui"
@@ -185,20 +186,22 @@ fn sd_assert_rest(t : ui::Tester, n : Int, active : Int, tag : String, across~ :
   }
 }
 
-test "Space dots: 1, 3, 5, 8 and 16 Spaces, first, middle and last active, light, dark and in colored Spaces" {
+test "Space dots: 3 and 5 Spaces in a narrow sidebar, 8 and 16 at 240pt, first, middle and last active, light, dark and in colored Spaces" {
   with_zan_test_globals(fn() {
     for dark in [false, true] {
-      for n in [1, 3, 5, 8, 16] {
+      // (as many as would not fit as icons 23pt apart between the foot's buttons: dots)
+      for nw in [(3, 170), (5, 200), (8, 240), (16, 240)] {
+        let (n, w) = nw
         let calls : Array[String] = []
         let store = SidebarStore::new(7701, fn(m, p) { calls.push(m + ":" + p) }, fn(_, _, _, _) { () })
-        store.apply_snapshot(parse_snapshot_json(sd_snapshot(n, 0, dark=dark)))
-        let t = sd_tester(store, 240.0)
+        store.apply_snapshot(parse_snapshot_json(sd_snapshot(n, 0, dark=dark, width=w)))
+        let t = sd_tester(store, w.to_double())
         t.run_for(400.0)
         for active in [0, n / 2, n - 1, 0] {
           // (Space 0 the Paper theme, the others colored ones)
-          store.apply_snapshot(parse_snapshot_json(sd_snapshot(n, active, dark=dark)))
+          store.apply_snapshot(parse_snapshot_json(sd_snapshot(n, active, dark=dark, width=w)))
           t.run_for(400.0)
-          sd_assert_rest(t, n, active, "\{if dark { "dark" } else { "light" }} \{n} Spaces, Space \{active} active", across=240.0)
+          sd_assert_rest(t, n, active, "\{if dark { "dark" } else { "light" }} \{n} Spaces at \{w}pt, Space \{active} active", across=w.to_double())
         }
         if n > 1 {
           t.click(view::Role::Button, label="Space Space 1")
@@ -382,13 +385,13 @@ test "Space dots: a tip stays whole in the sidebar, its shadow uncut, light and 
   })
 }
 
-test "Space dots: the Icon Rail shows five round the active Space, inside 60pt, the sliding dots never over New Tab or out of their track" {
+test "Space dots: past five Spaces the Icon Rail shows five round the active Space, inside 60pt, the sliding dots never over New Tab or out of their track" {
   if !COLLAPSED_SIDEBAR_ENABLED {
     return
   }
   with_zan_test_globals(fn() {
     for dark in [false, true] {
-      for n in [3, 8] {
+      for n in [6, 8] {
         let store = SidebarStore::new(7704, fn(_, _) { () }, fn(_, _, _, _) { () })
         store.apply_snapshot(parse_snapshot_json(sd_snapshot(n, 0, dark=dark, mode=SIDEBAR_MODE_ICON_RAIL, width=60)))
         let t = sd_tester(store, 60.0)

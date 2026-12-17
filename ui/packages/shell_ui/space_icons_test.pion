@@ -1,0 +1,36 @@
+test "space icons: Arc's spacing, about 34pt apart for few Spaces, closer for more, dots once 23pt would not hold them" {
+  debug_assert(space_icons_pitch(1, 160.0) == Some(SPACE_ICON_PITCH_MAX), "one Space: 34pt")
+  debug_assert(space_icons_pitch(3, 160.0) == Some(SPACE_ICON_PITCH_MAX), "three Spaces in 160pt: 34pt apart")
+  debug_assert(space_icons_pitch(5, 160.0) == Some(32.0), "five in 160pt: 32pt apart")
+  debug_assert(space_icons_pitch(6, 160.0) == Some(26.0), "six in 160pt: 26pt apart, whole points")
+  debug_assert(space_icons_pitch(7, 160.0) is None && space_icons_pitch(8, 160.0) is None, "seven or eight in 160pt: dots")
+  debug_assert(space_icons_pitch(8, 192.0) == Some(24.0), "eight in 192pt: 24pt apart")
+  for n in 1..<40 {
+    for r in [32.0, 80.0, 160.0, 240.0, 400.0] {
+      match space_icons_pitch(n, r) {
+        Some(p) => debug_assert(p >= SPACE_ICON_PITCH_MIN && p <= SPACE_ICON_PITCH_MAX && p * n.to_double() <= r, "\{n} in \{r}: \{p}")
+        None => debug_assert(n.to_double() * SPACE_ICON_PITCH_MIN > r, "\{n} in \{r}: dots only where icons would not fit")
+      }
+    }
+  }
+  debug_assert(space_icons_on_rail(5) && !space_icons_on_rail(6), "the rail: icons up to five")
+}
+
+test "space icons: the active Space's ink is its color reading at 3:1 on the frame, Paper's the frame's ink" {
+  let paper = proto::space_theme_point_at(proto::paper_theme_spot.0, proto::paper_theme_spot.1)
+  for dark in [false, true] {
+    let ground = if dark { 0x2C2C2EFFL } else { 0xF4F4F4FFL }
+    let on_paper = space_icon_active_ink(proto::SpaceTheme::{ ..proto::space_theme_unset(), points: [paper] }, dark)
+    debug_assert(on_paper == ((shell_frame_ink(dark) & 0xFFFFFF00L) | 0xFFL), "Paper: the frame's ink (dark \{dark})")
+    for c in [0xD11149FFL, 0xFFE066FFL, 0x6CC4FFFFL, 0x1A1A6EFFL, 0x7BD389FFL, 0xFFFFFFFFL, 0x000000FFL] {
+      let pt = proto::SpaceThemePoint::{ ..paper, rgba: c }
+      let ink = space_icon_active_ink(proto::SpaceTheme::{ ..proto::space_theme_unset(), points: [pt] }, dark)
+      debug_assert((ink & 0xFFL) == 0xFFL && ui::contrast_ratio(ink, ground) >= 3.0, "\{c} (dark \{dark}): 3:1 at least (\{ui::contrast_ratio(ink, ground)})")
+      debug_assert(ink != space_icon_rest_ink(dark, 0.0), "\{c} (dark \{dark}): never the gray of the others")
+    }
+    // (a deep color keeps its hue: a red still red)
+    let red = space_icon_active_ink(proto::SpaceTheme::{ ..proto::space_theme_unset(), points: [proto::SpaceThemePoint::{ ..paper, rgba: 0xD11149FFL }] }, dark)
+    let (r, g, b) = ((red >> 24) & 0xFFL, (red >> 16) & 0xFFL, (red >> 8) & 0xFFL)
+    debug_assert(r > 2L * g && r > b && r >= 0x90L, "a deep red still red (\{red}, dark \{dark})")
+  }
+}

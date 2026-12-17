@@ -5599,7 +5599,7 @@ test "PR #148 R2 Astra probes: ShouldCopyTabUrl NTP parity, fade-in first-frame 
     ts.assert_shadow_clip(sigma=2.5, include_viewport=true, label="pr148-r2-short-240x320-menu")
     ts.dispose()
 
-    // 4. 16-Space and 32-Space 240pt sidebar stay under default fanout_limit=64, never clip foot buttons, and switch Spaces from the dots
+    // 4. 16-Space and 32-Space 240pt sidebar (too many for icons: dots) stay under default fanout_limit=64, never clip foot buttons, and switch Spaces from the dots
     for total_spaces in [16, 32] {
       let sp_calls : Array[String] = []
       let sp_store = SidebarStore::new(14810 + total_spaces, fn(m, p) { sp_calls.push(m + ":" + p) }, fn(_, _, _, _) { () })
