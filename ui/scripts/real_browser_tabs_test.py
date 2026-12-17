@@ -1,11 +1,47 @@
-"""Mock host for the sidebar-to-popup handoff during a native mute check."""
+"""Offline regressions for native tab actions and their accessibility snapshots."""
 from pathlib import Path
 import sys
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent / "real_browser"))
 import tabs
+
+
+class PinTest(unittest.TestCase):
+    def test_reopen_after_delayed_move_and_animation(self):
+        for pinned in (True, False):
+            with self.subTest(pinned=pinned):
+                old, moving, final = (70, 48, 35) if pinned else (35, 52, 70)
+                title = "Tab actions fixture"
+                divider = [("New Tab", (10, 50))]
+
+                def row(y):
+                    return title, (10, y)
+
+                frames = [[row(old)] + divider, [row(old)] + divider,
+                          [row(moving)] + divider, [row(final)] + divider,
+                          [row(final)] + divider * 2, [row(final)] + divider,
+                          divider, [row(final)] + divider, [row(final)] + divider]
+                browser = Mock()
+                browser.desktop.row_point.side_effect = lambda point: point
+                # Reopening as soon as the menu closes still offers the old action.
+                def action(point):
+                    return "Unpin Tab" if point[1] < 50 else "Pin Tab"
+
+                self.assertEqual(action(frames[0][0][1]), "Pin Tab" if pinned else "Unpin Tab")
+
+                def until(description, observe, proc):
+                    for index, frame in enumerate(frames):
+                        browser.desktop.tab_buttons.return_value = frame
+                        result = observe()
+                        if result:
+                            self.assertEqual(index, len(frames) - 1)
+                            return result
+                    self.fail(description)
+
+                point = tabs.settled_tab_row(browser, until, title, pinned=pinned)
+                self.assertEqual(action(point), "Unpin Tab" if pinned else "Pin Tab")
 
 
 class PopupTest(unittest.TestCase):
