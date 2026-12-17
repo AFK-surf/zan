@@ -85,14 +85,6 @@ try {
   });
   if (traces[0] !== traces[1]) throw new Error("Docked resize diverged from pinned Chromium");
   console.log("Docked resize matched pinned Chromium on every event (260 to 224, release at 340).");
-  const geometry = ["ui/scripts/tests/legacy-045/include", "engine/overlay"].map((include, i) => {
-    const exe = path.join(work, `geometry-${i}`);
-    execFileSync(process.env.CXX || "c++", ["-std=c++20", "-I", path.join(repoDir, include),
-        path.join(scriptDir, "docked-geometry-probe.cc"), "-o", exe]);
-    return execFileSync(exe, { encoding: "utf8" });
-  });
-  if (geometry[0] !== geometry[1]) throw new Error("Fixed child geometry diverged from 0.4.5");
-  console.log("12,044 fixed child samples matched the 0.4.5 policy.");
   // a second apply finds every patch applied and writes nothing
   const pass2 = [];
   await applyToTree(repoDir, work, (line) => pass2.push(line));

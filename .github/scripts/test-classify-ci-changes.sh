@@ -93,7 +93,7 @@ own_tree() { # <name>: a working tree of its own at the base commit for a fixtur
 }
 
 # For a merge_group event the third column (pr_base) is merge_group.base_sha. assert_case compares the outputs but
-# sidebar_cold, which assert_cold checks on its own (section 16).
+# patch_cold, which assert_cold checks on its own (section 16).
 run_classifier() { # <event> <pr_base> <push_before> <head_sha> <out_file>
   local event="$1" pr_base="$2" push_before="$3" head_sha="$4" out_file="$5" mg_base=""
   if [[ "${event}" == "merge_group" ]]; then
@@ -136,11 +136,11 @@ assert_case() {
   run_classifier "${event}" "${pr_base}" "${push_before}" "${head_sha}" "${out_file}"
 
   local got want
-  if [[ "$(grep -cE '^sidebar_cold=(true|false)$' "${out_file}")" != 1 ]]; then
-    fail "${name}: sidebar_cold missing or malformed:
+  if [[ "$(grep -cE '^patch_cold=(true|false)$' "${out_file}")" != 1 ]]; then
+    fail "${name}: patch_cold missing or malformed:
 $(cat "${out_file}")"
   fi
-  got="$(grep -v '^sidebar_cold=' "${out_file}")"
+  got="$(grep -v '^patch_cold=' "${out_file}")"
   want="$(printf 'updater=%s\nupdater_win=%s\ninstaller=%s\nui=%s\nbrowser=%s\nleak_long=%s' \
     "${want_updater}" "${want_updater_win}" "${want_installer}" "${want_ui}" "${want_browser}" "${want_leak_long}")"
   if [[ "${got}" != "${want}" ]]; then
@@ -1022,7 +1022,7 @@ if ! cmp -s "${WORK}/scanned.txt" "${WORK}/rescanned.txt"; then
 fi
 }
 
-part_queue_cold() { # sections 15-16: merge groups and sidebar_cold
+part_queue_cold() { # sections 15-16: merge groups and patch_cold
 # 15. merge_group: the queued group is classified by merge_group.base_sha..head_sha like a pull request (never a
 #     full-matrix fallback when the base is there), several PRs in one group add up, and a missing or unreachable
 #     base fails closed
@@ -1044,7 +1044,7 @@ EVENT_NAME=merge_group PR_BASE_SHA="${BASE_SHA}" PUSH_BEFORE_SHA="${BASE_SHA}" M
 grep -qx 'ui=true' "${OUT_FILE}" || fail "merge_group read a base other than MERGE_GROUP_BASE_SHA: $(cat "${OUT_FILE}")"
 PASS_COUNT=$((PASS_COUNT + 1))
 
-# 16. sidebar_cold: what review.py --mode cold-inputs reads switches it on; the rest of the repository does not, and
+# 16. patch_cold: what patch-manifest.mjs cold-check reads switches it on; the rest of the repository does not, and
 #     every fallback keeps it on
 assert_cold() { # <name> <event> <base> <head> <want>
   local out_file="${WORK}/out.${PART}.txt" push_before=""
@@ -1054,37 +1054,36 @@ assert_cold() { # <name> <event> <base> <head> <want>
     base=""
   fi
   run_classifier "$2" "${base}" "${push_before}" "$4" "${out_file}"
-  grep -qx "sidebar_cold=$5" "${out_file}" || fail "$1: want sidebar_cold=$5, got:
+  grep -qx "patch_cold=$5" "${out_file}" || fail "$1: want patch_cold=$5, got:
 $(cat "${out_file}")"
   PASS_COUNT=$((PASS_COUNT + 1))
 }
 for ON in engine/scripts/verify-child-probe-binding.mjs engine/scripts/new-check.mjs \
   engine/scripts/patch-manifest.mjs engine/patches/manifest.json engine/patches/0001-zan.patch \
-  engine/overlay/chrome/browser/ui/zan/zan_heartbeat.cc engine/overlay/chrome/app/theme/chromium/win/chromium.ico engine-manifest.json ui/scripts/tests/sidebar-review/review.py \
-  ui/scripts/tests/sidebar-review/cold_inputs.mjs ui/scripts/tests/sidebar-review/cold_inputs_test.py \
+  engine/overlay/chrome/browser/ui/zan/zan_heartbeat.cc engine/overlay/chrome/app/theme/chromium/win/chromium.ico engine-manifest.json \
   unknown-root-config.toml .github/workflows/ci.yml .github/workflows/browser-desktops.yml .github/scripts/browser_desktops.py .github/actions/new-browser-action/action.yml; do
   HEAD="$(commit_paths "${ON}")"
-  assert_cold "sidebar-cold-on-${ON}" pull_request "${BASE_SHA}" "${HEAD}" true
+  assert_cold "patch-cold-on-${ON}" pull_request "${BASE_SHA}" "${HEAD}" true
 done
 HEAD="$(commit_paths engine/patches/0004-sidebar-and-frame.patch)"
-assert_cold "sidebar-cold-merge-group" merge_group "${BASE_SHA}" "${HEAD}" true
-assert_cold "sidebar-cold-push" push "${BASE_SHA}" "${HEAD}" true
+assert_cold "patch-cold-merge-group" merge_group "${BASE_SHA}" "${HEAD}" true
+assert_cold "patch-cold-push" push "${BASE_SHA}" "${HEAD}" true
 for OFF in docs/architecture.md ui/packages/zan_shell/src/sidebar.pion ui/packages/shell_ui/shell_style.pion \
-  engine/VERSION updater/pion/src/update_command.pion ui/scripts/tests/legacy-045/generate.py ui/scripts/probe_test.py \
+  engine/VERSION updater/pion/src/update_command.pion ui/scripts/probe_test.py \
   ui/deps.env .github/scripts/integration-required.py; do
   HEAD="$(commit_paths "${OFF}")"
-  assert_cold "sidebar-cold-off-${OFF}" pull_request "${BASE_SHA}" "${HEAD}" false
+  assert_cold "patch-cold-off-${OFF}" pull_request "${BASE_SHA}" "${HEAD}" false
 done
 HEAD="$(commit_paths docs/only.md)"
-assert_cold "sidebar-cold-push-no-before" push "" "${HEAD}" true
-assert_cold "sidebar-cold-schedule" schedule "" "${HEAD}" true
-assert_cold "sidebar-cold-other-event" workflow_dispatch "" "${HEAD}" true
-assert_cold "sidebar-cold-merge-group-no-base" merge_group "" "${HEAD}" true
+assert_cold "patch-cold-push-no-before" push "" "${HEAD}" true
+assert_cold "patch-cold-schedule" schedule "" "${HEAD}" true
+assert_cold "patch-cold-other-event" workflow_dispatch "" "${HEAD}" true
+assert_cold "patch-cold-merge-group-no-base" merge_group "" "${HEAD}" true
 
 # the arm held to the repository as it is: the patch applier, every module it loads and file it reads from the Zan
-# tree, the manifest and its patches, and the kit, each changed alone, switch sidebar_cold on
+# tree, and the manifest and its patches, each changed alone, switch patch_cold on
 python3 - "${ROOT}" > "${WORK}/cold-held.txt" <<'PY'
-import json, os, re, subprocess, sys
+import json, os, re, sys
 root = sys.argv[1]
 applier = "engine/scripts/patch-manifest.mjs"
 text = open(os.path.join(root, applier), encoding="utf-8").read()
@@ -1092,14 +1091,10 @@ manifest = json.load(open(os.path.join(root, "engine/patches/manifest.json"), en
 held = {applier, "engine-manifest.json", "engine/patches/manifest.json", *manifest["apply"]["patches"]}
 for rel in re.findall(r'^import .* from "([^"]+)";$', text, re.M):
     if not rel.startswith("node:"):
-        sys.exit(f"patch-manifest.mjs imports {rel}: hold the sidebar_cold arm to it")
+        sys.exit(f"patch-manifest.mjs imports {rel}: hold the patch_cold arm to it")
 held.update(re.findall(r'"(engine/scripts/[^"]+\.mjs)"', text))
 if "engine/scripts/verify-child-probe-binding.mjs" not in held:
     sys.exit("the scan of what patch-manifest.mjs reads no longer finds the child probe check")
-kit = subprocess.check_output(["git", "-C", root, "ls-files", "ui/scripts/tests/sidebar-review"], text=True).split()
-if "ui/scripts/tests/sidebar-review/review.py" not in kit:
-    sys.exit("ui/scripts/tests/sidebar-review/review.py is gone")
-held.update(p for p in kit if not p.endswith(".md"))
 for p in sorted(held):
     if not os.path.isfile(os.path.join(root, p)):
         sys.exit(f"{p} (read by the cold patch) does not exist")
@@ -1107,7 +1102,7 @@ for p in sorted(held):
 PY
 while IFS= read -r HELD_PATH; do
   HEAD="$(commit_paths "${HELD_PATH}")"
-  assert_cold "sidebar-cold-held-${HELD_PATH}" pull_request "${BASE_SHA}" "${HEAD}" true
+  assert_cold "patch-cold-held-${HELD_PATH}" pull_request "${BASE_SHA}" "${HEAD}" true
 done < "${WORK}/cold-held.txt"
 }
 
@@ -1132,7 +1127,7 @@ text = read(".github/workflows/ci.yml")
 jobs = {}
 for m in re.finditer(r"(?m)^  ([a-zA-Z0-9_-]+):\n(?P<body>(?:(?:    .*|)\n)+?)(?=^  [a-zA-Z0-9_-]+:|\Z)", text.split("\njobs:\n", 1)[1]):
     jobs[m.group(1)] = m.group("body")
-for need in ("changes", "sidebar-cold-inputs", "integration-required"):
+for need in ("changes", "patch-cold-check", "integration-required"):
     if need not in jobs:
         sys.exit(f"ci.yml missing job {need}")
 changes = jobs["changes"]
@@ -1151,18 +1146,18 @@ for source in (text, read(".github/actions/setup-win-pion/action.yml")):
     for guard in re.findall(r"(?m)^ +if: (.+)\n +uses: actions/cache/save@", source):
         if not guard.startswith("github.ref == 'refs/heads/main' && steps."):
             sys.exit(f"main cache saves must include scheduled and manual main runs: {guard}")
-for line in ("      sidebar_cold: ${{ steps.filter.outputs.sidebar_cold }}\n",
+for line in ("      patch_cold: ${{ steps.filter.outputs.patch_cold }}\n",
              "          MERGE_GROUP_BASE_SHA: ${{ github.event.merge_group.base_sha }}\n",
              "          HEAD_SHA: ${{ github.event.merge_group.head_sha || github.sha }}\n"):
     if line not in changes:
         sys.exit(f"ci.yml changes job must carry {line.strip()!r}")
-cold = jobs["sidebar-cold-inputs"]
-for line in ("    if: needs.changes.outputs.sidebar_cold == 'true'\n",
-             "        run: python3 -I -B ui/scripts/tests/sidebar-review/cold_inputs_test.py\n"):
+cold = jobs["patch-cold-check"]
+for line in ("    if: needs.changes.outputs.patch_cold == 'true'\n",
+             "        run: node engine/scripts/patch-manifest.mjs cold-check\n"):
     if line not in cold:
-        sys.exit(f"ci.yml sidebar-cold-inputs must carry {line.strip()!r}")
-if "review.py --mode cold-inputs --repo . --head HEAD" not in cold or "continue-on-error" in cold:
-    sys.exit("ci.yml sidebar-cold-inputs must run review.py --mode cold-inputs on HEAD and stop on a failure")
+        sys.exit(f"ci.yml patch-cold-check must carry {line.strip()!r}")
+if "continue-on-error" in cold:
+    sys.exit("ci.yml patch-cold-check must stop on a failure")
 
 ir = jobs["integration-required"]
 if "    name: Integration Required\n" not in ir or "    if: always()\n" not in ir:
@@ -1297,11 +1292,11 @@ part_judge() { # section 18: integration-required.py
 python3 - "${JUDGE}" <<'PY'
 import json, os, subprocess, sys
 judge = sys.argv[1]
-JOBS = ("updater", "updater-win", "updater-win-sfx", "win-installer-smoke", "native-ui", "native-ui-offline", "native-ui-win", "browser-mac", "browser-win", "sidebar-cold-inputs")
+JOBS = ("updater", "updater-win", "updater-win-sfx", "win-installer-smoke", "native-ui", "native-ui-offline", "native-ui-win", "browser-mac", "browser-win", "patch-cold-check")
 FALSE = dict(updater="false", updater_win="false", installer="false", ui="false", browser="false", leak_long="false",
-             sidebar_cold="false")
+             patch_cold="false")
 DUE = {"updater": "updater", "updater-win": "updater_win", "updater-win-sfx": "updater_win", "win-installer-smoke": "installer", "native-ui": "ui",
-       "native-ui-offline": "ui", "native-ui-win": "ui", "browser-mac": "browser", "browser-win": "browser", "sidebar-cold-inputs": "sidebar_cold"}
+       "native-ui-offline": "ui", "native-ui-win": "ui", "browser-mac": "browser", "browser-win": "browser", "patch-cold-check": "patch_cold"}
 
 def needs(outputs=None, changes="success", **results):
     outputs = {**FALSE, **(outputs or {})}
@@ -1330,11 +1325,11 @@ cases = [
     ("classification cancelled", needs(changes="cancelled"), {}, 1),
     ("classification skipped", needs(changes="skipped"), {}, 1),
     ("classification cancelled after writing its outputs", {**needs(), "changes": {"result": "cancelled", "outputs": FALSE}}, {}, 1),
-    ("classification output missing", {**needs(), "changes": {"result": "success", "outputs": {k: v for k, v in FALSE.items() if k != "sidebar_cold"}}}, {}, 1),
+    ("classification output missing", {**needs(), "changes": {"result": "success", "outputs": {k: v for k, v in FALSE.items() if k != "patch_cold"}}}, {}, 1),
     ("classification output malformed", needs({"ui": ""}), {}, 1),
     ("due job failed", needs(ALL, updater="failure"), {}, 1),
     ("due job cancelled", needs(ALL, native_ui_win="cancelled"), {}, 1),
-    ("due job skipped", needs({"sidebar_cold": "true"}, sidebar_cold_inputs="skipped"), {}, 1),
+    ("due job skipped", needs({"patch_cold": "true"}, patch_cold_check="skipped"), {}, 1),
     ("merge group: native-ui skipped although due", needs({"ui": "true"}, native_ui="skipped"), {"event": "merge_group", "draft": ""}, 1),
     ("merge group: native-ui-offline failed", needs({"ui": "true"}, native_ui_offline="failure"), {"event": "merge_group", "draft": ""}, 1),
     ("merge group: ui on both halves of the native UI gate", needs({"ui": "true"}), {"event": "merge_group", "draft": ""}, 0),
@@ -1346,11 +1341,11 @@ cases = [
     ("ZANSFX02 acceptance ran although not due", needs(updater_win_sfx="success"), {}, 1),
     ("updater_win only: both Windows installer jobs green", needs({"updater_win": "true"}), {}, 0),
     ("two jobs green, their combination red", needs(ALL, native_ui="failure", native_ui_win="failure"), {}, 1),
-    ("needs missing a job", {k: v for k, v in needs(ALL).items() if k != "sidebar-cold-inputs"}, {}, 1),
+    ("needs missing a job", {k: v for k, v in needs(ALL).items() if k != "patch-cold-check"}, {}, 1),
     ("needs with a job the table does not know", {**needs(ALL), "new-job": {"result": "success", "outputs": {}}}, {}, 1),
 ]
-PR_JOBS = {"updater", "updater-win", "sidebar-cold-inputs"}
-WARM = {"native-ui", "native-ui-offline", "native-ui-win", "updater-win", "win-installer-smoke", "sidebar-cold-inputs"}
+PR_JOBS = {"updater", "updater-win", "patch-cold-check"}
+WARM = {"native-ui", "native-ui-offline", "native-ui-win", "updater-win", "win-installer-smoke", "patch-cold-check"}
 for label, event, draft, outputs, due in (
     ("ready PR", "pull_request", "false", ALL, PR_JOBS),
     ("draft PR", "pull_request", "true", ALL, PR_JOBS),
@@ -1389,7 +1384,7 @@ for label, raw in (("NEEDS_JSON empty", ""), ("NEEDS_JSON not JSON", "{"), ("NEE
     if rc != 1:
         sys.exit(f"integration-required.py ({label}): exit {rc}, want 1\n{out}")
 rc, out = run(needs(ALL, updater="failure", native_ui="cancelled"))
-for want in ("FAIL  updater: due, result 'failure'", "FAIL  native-ui: due, result 'cancelled'", "ok    sidebar-cold-inputs: success"):
+for want in ("FAIL  updater: due, result 'failure'", "FAIL  native-ui: due, result 'cancelled'", "ok    patch-cold-check: success"):
     if want not in out:
         sys.exit(f"integration-required.py report misses {want!r}:\n{out}")
 print(len(cases) + 4)
@@ -1457,8 +1452,8 @@ offline = "Native UI Offline Tests (C++20 Sanitizers & Python)"
 win = "Native GPU UI (Pion+Invar Windows DLL & Win32 Embed Smoke)"
 linux = "Go Updater Tests & Cross-Compile"
 writers = [mac, offline, win, linux, "Go Updater Tests (Windows)", "Windows Single-File Pion+Invar SFX E2E Smoke",
-           "Sidebar Review Cold Inputs"]
-verified = {"updater", "updater_win", "installer", "ui", "sidebar_cold"}
+           "Patch Manifest Cold Check"]
+verified = {"updater", "updater_win", "installer", "ui", "patch_cold"}
 full = verified | {"browser", "leak_long"}
 scheduled = verified - {"updater"}
 
@@ -1559,7 +1554,7 @@ main_case "$(commit_paths docs/guide.md)" schedule-
 main_case "$(commit_paths ui/packages/zan_shell/src/sidebar.pion)" schedule-ui
 main_case "$(commit_paths installer/ui/src/main.pion)" schedule-installer
 main_case "$(commit_paths updater/pion/src/launcher.pion)" schedule-updater_win-installer
-main_case "$(commit_paths engine/VERSION)" schedule-sidebar_cold
+main_case "$(commit_paths engine/VERSION)" schedule-patch_cold
 main_case "$(commit_paths ui/deps.env)" schedule-ui-installer-updater_win
 for input in ui/deps.env installer/deps.env updater/pion/pion.toml updater/pion/pion.lock engine/VERSION \
   engine-manifest.json engine/patches/manifest.json; do

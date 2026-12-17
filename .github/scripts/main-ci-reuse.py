@@ -18,7 +18,7 @@ GROUP_WRITERS = {
     "ui": {"Native GPU UI (Pion+Invar macOS Tests & AppKit Smoke)",
            "Native UI Offline Tests (C++20 Sanitizers & Python)",
            "Native GPU UI (Pion+Invar Windows DLL & Win32 Embed Smoke)"},
-    "sidebar_cold": {"Sidebar Review Cold Inputs"},
+    "patch_cold": {"Patch Manifest Cold Check"},
 }
 INPUTS = ("ui/deps.env", "installer/deps.env", "updater/pion/pion.toml", "updater/pion/pion.lock",
           "engine/VERSION", "engine-manifest.json", "engine/patches/manifest.json")
@@ -37,7 +37,7 @@ GROUP_PATHS = {
     "installer": (*UPDATER_PATHS, "ui/deps.env", "installer/", "scripts/release/", *ICON_PACK_PATHS),
     "ui": ("ui/deps.env", "ui/packages/", "ui/native/", "ui/scripts/", "engine/overlay/",
            "installer/deps.env", "updater/pion/pion.toml", "updater/pion/pion.lock"),
-    "sidebar_cold": ("engine/VERSION", "engine-manifest.json", "engine/patches/manifest.json"),
+    "patch_cold": ("engine/VERSION", "engine-manifest.json", "engine/patches/manifest.json"),
 }
 MAX_RUNS = 30
 

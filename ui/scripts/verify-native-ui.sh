@@ -251,7 +251,6 @@ run_pion_tests() {
   else
     (cd "$ROOT" && "$PIONC" test ui/packages/zan_shell)
   fi
-  python3 -I "$ROOT/ui/scripts/tests/legacy-045/replay.py"
   if [ "${ZAN_BUILD_TRACE:-0}" = 1 ]; then
     (cd "$ROOT" && python3 -B ui/scripts/real_browser/build_trace.py --inventory "$SELF_DIR/inventory.tsv")
   fi

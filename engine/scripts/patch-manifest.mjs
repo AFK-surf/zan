@@ -287,7 +287,7 @@ export function upstreamSource(pin, upstreamDir) {
   if (upstreamDir) {
     return { dir: upstreamDir, fetch() {}, has: (rel) => fs.existsSync(path.join(upstreamDir, rel)) };
   }
-  // ZAN_UPSTREAM_CACHE: a <commit>/<path> cache shared with review.py --mode cold-inputs (CI keeps it between runs)
+  // ZAN_UPSTREAM_CACHE: a <commit>/<path> cache shared across cold-check runs
   const dir = process.env.ZAN_UPSTREAM_CACHE ? path.join(process.env.ZAN_UPSTREAM_CACHE, pin.commit) : path.join(os.tmpdir(), `zan-upstream-${pin.commit}`);
   const gitiles = (process.env.ZAN_GITILES_BASE || GITILES).replace(/\/+$/, "");
   const githubRaw = (process.env.ZAN_GITHUB_RAW_BASE || GITHUB_RAW).replace(/\/+$/, "");

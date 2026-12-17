@@ -12,11 +12,11 @@
 #   GITHUB_OUTPUT    if set, outputs are appended here; otherwise printed to stdout
 #   GH_TOKEN         read-only Actions token for main pushes and scheduled runs
 #
-# Outputs: updater, updater_win, installer, ui, browser, sidebar_cold (which jobs and steps run) and leak_long (see the
+# Outputs: updater, updater_win, installer, ui, browser, patch_cold (which jobs and steps run) and leak_long (see the
 # end of this script). updater is the Linux job (Pion updater tests, Node script checks, test-classify-ci-changes.sh); updater_win
 # is the Windows one (Pion updater tests and the PF64 machine installer), including Pion pinned in ui/deps.env.
-# browser is the real browser cases on two desktops after each native UI job. sidebar_cold is the cold patch input check of
-# ui/scripts/tests/sidebar-review (review.py --mode cold-inputs), for what the patch applier and that kit read.
+# browser is the real browser cases on two desktops after each native UI job. patch_cold runs patch-manifest.mjs cold-check
+# on the pinned Chromium commit for what the patch applier reads.
 set -euo pipefail
 
 EVENT_NAME="${EVENT_NAME:-${GITHUB_EVENT_NAME:-}}"
@@ -31,10 +31,10 @@ CHANGED_RAW="$(mktemp)"
 trap 'rm -f "${CHANGED_RAW}"' EXIT
 
 emit_outputs() {
-  local updater="$1" updater_win="$2" installer="$3" ui="$4" browser="$5" leak_long="$6" sidebar_cold="$7"
+  local updater="$1" updater_win="$2" installer="$3" ui="$4" browser="$5" leak_long="$6" patch_cold="$7"
   local lines
-  lines="$(printf 'updater=%s\nupdater_win=%s\ninstaller=%s\nui=%s\nbrowser=%s\nleak_long=%s\nsidebar_cold=%s' \
-    "${updater}" "${updater_win}" "${installer}" "${ui}" "${browser}" "${leak_long}" "${sidebar_cold}")"
+  lines="$(printf 'updater=%s\nupdater_win=%s\ninstaller=%s\nui=%s\nbrowser=%s\nleak_long=%s\npatch_cold=%s' \
+    "${updater}" "${updater_win}" "${installer}" "${ui}" "${browser}" "${leak_long}" "${patch_cold}")"
   if [[ -n "${GITHUB_OUTPUT:-}" ]]; then
     printf '%s\n' "${lines}" >> "${GITHUB_OUTPUT}"
   else
@@ -54,7 +54,7 @@ emit_main_plan() {
   local key helper skip
   local args=("$@" "${HEAD_SHA}")
   local groups=()
-  for key in updater updater_win installer ui sidebar_cold; do
+  for key in updater updater_win installer ui patch_cold; do
     if [[ "${!key}" == true ]]; then groups+=("${key}"); fi
   done
   if [[ "${GITHUB_REF:-}" == refs/heads/main && "${GITHUB_SHA:-}" == "${HEAD_SHA}" &&
@@ -62,11 +62,11 @@ emit_main_plan() {
     helper="$(cd "$(dirname "$0")" && pwd)/main-ci-reuse.py"
     skip="$(cd "${REPO_DIR}" && python3 -I -B "${helper}" "${args[@]}" "${groups[@]}")" || skip=run
     echo "Main CI reuse for ${HEAD_SHA}: ${skip}" >&2
-    for key in updater updater_win installer ui browser leak_long sidebar_cold; do
+    for key in updater updater_win installer ui browser leak_long patch_cold; do
       if [[ " ${skip} " == *" ${key} "* ]]; then printf -v "${key}" false; fi
     done
   fi
-  emit_outputs "${updater}" "${updater_win}" "${installer}" "${ui}" "${browser}" "${leak_long}" "${sidebar_cold}"
+  emit_outputs "${updater}" "${updater_win}" "${installer}" "${ui}" "${browser}" "${leak_long}" "${patch_cold}"
 }
 
 case "${EVENT_NAME}" in
@@ -74,7 +74,7 @@ case "${EVENT_NAME}" in
   push) BASE_SHA="${PUSH_BEFORE_SHA}" ;;
   merge_group) BASE_SHA="${MERGE_GROUP_BASE_SHA}" ;;
   schedule)
-    updater=false updater_win=true installer=true ui=true browser=false leak_long=false sidebar_cold=true
+    updater=false updater_win=true installer=true ui=true browser=false leak_long=false patch_cold=true
     emit_main_plan --schedule
     exit 0
     ;;
@@ -102,7 +102,7 @@ updater_win=false
 installer=false
 ui=false
 browser=false
-sidebar_cold=false
+patch_cold=false
 seen=0
 
 echo "Changed files (${EVENT_NAME} ${BASE_SHA:0:12}..${HEAD_SHA:0:12}):" >&2
@@ -181,16 +181,15 @@ while IFS= read -r -d '' p; do
       installer=true
       ui=true
       browser=true
-      sidebar_cold=true
+      patch_cold=true
       ;;
   esac
   case "${p}" in
-    engine/scripts/*|engine/patches/*|engine/overlay/*|engine-manifest.json|ui/scripts/tests/sidebar-review/*)
-      # what review.py's cold() and patch-manifest.mjs cold-check read: the patch applier and every script beside it
-      # it may load, the declared surface and patches, the overlay it copies, the pinned Chromium commit, and the kit
-      # itself. test-classify-ci-changes.sh holds
-      # this arm to the files the applier really reads.
-      sidebar_cold=true
+    engine/scripts/*|engine/patches/*|engine/overlay/*|engine-manifest.json)
+      # what patch-manifest.mjs cold-check reads: the patch applier and every script beside it
+      # it may load, the declared surface and patches, the overlay it copies, and the pinned Chromium commit.
+      # test-classify-ci-changes.sh holds this arm to the files the applier really reads.
+      patch_cold=true
       ;;
   esac
 done < "${CHANGED_RAW}"
@@ -210,5 +209,5 @@ fi
 if [[ "${EVENT_NAME}" == push ]]; then
   emit_main_plan
 else
-  emit_outputs "${updater}" "${updater_win}" "${installer}" "${ui}" "${browser}" "${leak_long}" "${sidebar_cold}"
+  emit_outputs "${updater}" "${updater_win}" "${installer}" "${ui}" "${browser}" "${leak_long}" "${patch_cold}"
 fi
