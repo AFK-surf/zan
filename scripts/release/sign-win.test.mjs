@@ -27,6 +27,7 @@ import {
   SIGN_ATTEMPT_WAITS_MS,
   STOREPASS_ENV,
   verifyAuthenticode,
+  withoutPsModulePath,
 } from "./sign-win.mjs";
 
 const scriptDir = path.dirname(fileURLToPath(import.meta.url));
@@ -367,6 +368,22 @@ test("verification fails on a signature that is not Valid, has no timestamp, or 
     assert.throws(() => verifyAuthenticode([target, other], { run: garbage('[{"status":"Valid","timestamper":"t"}]'), log: () => {} }), /did not report on 2 file\(s\)/);
     assert.throws(() => verifyAuthenticode([target], { run: garbage('[{"status":"Valid","timestamper":"t"}]', 1), log: () => {} }), /did not report on 1 file\(s\) \(exit 1\)/);
     assert.doesNotThrow(() => verifyAuthenticode([], { run: () => assert.fail("nothing to verify") }));
+  }));
+
+test("powershell.exe verification does not inherit the PSModulePath that pwsh 7 exports", () =>
+  withTmp(async (tmp) => {
+    const target = writePe(path.join(tmp, "a.exe"));
+    markSigned(target);
+    const tools = fakeTools();
+    const env = { PATH: "C:\\Windows\\System32", PSModulePath: "C:\\Program Files\\PowerShell\\7\\Modules", psmodulepath: "x", PSMODULEPATH: "y", SystemRoot: "C:\\Windows" };
+    verifyAuthenticode([target], { run: tools.run, env, log: () => {} });
+    const child = tools.calls.envs.find((c) => c.cmd === "powershell.exe").env;
+    assert.deepEqual(Object.keys(child).filter((k) => /^psmodulepath$/i.test(k)), []);
+    assert.equal(child.PATH, env.PATH);
+    assert.equal(child.SystemRoot, env.SystemRoot);
+    assert.deepEqual(JSON.parse(child.ZAN_VERIFY_FILES), [target]);
+    assert.ok("PSModulePath" in env, "the caller's env is left untouched");
+    assert.deepEqual(withoutPsModulePath({ PSModulePath: "a", Path: "b" }), { Path: "b" });
   }));
 
 test("a valid, timestamped signature of another publisher is refused on chrome.exe, Setup.exe and Uninstall.exe", () =>

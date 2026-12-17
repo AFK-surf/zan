@@ -99,6 +99,10 @@ export function withoutSigningCredentials(env) {
   return Object.fromEntries(Object.entries(env).filter(([key]) => !CREDENTIAL_ENV_KEYS.includes(key.toUpperCase())));
 }
 
+export function withoutPsModulePath(env) {
+  return Object.fromEntries(Object.entries(env).filter(([key]) => !/^psmodulepath$/i.test(key)));
+}
+
 function totpSeed(raw) {
   let seed = raw;
   if (/^otpauth:/i.test(seed)) {
@@ -236,7 +240,8 @@ export function verifyAuthenticode(
       "-EncodedCommand",
       Buffer.from(VERIFY_SCRIPT, "utf16le").toString("base64"),
     ],
-    { env: { ...env, ZAN_VERIFY_FILES: JSON.stringify(files) } },
+    // pwsh 7 exports PSModulePath with its own module dirs; Windows PowerShell 5.1 then fails to load Microsoft.PowerShell.Security.
+    { env: { ...withoutPsModulePath(env), ZAN_VERIFY_FILES: JSON.stringify(files) } },
   );
   let rows = null;
   try {
