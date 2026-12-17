@@ -59,7 +59,22 @@ trap 'rm -rf "$tmp"' EXIT
 # Runs "$@" for at most $budget seconds, output as given by the caller. The watcher writes nowhere, so its sleep
 # never holds the caller's output open.
 bounded() {
-  "$@" &
+  # Git Bash cannot reliably supervise native gh.exe with a background
+  # wait/TERM watchdog. Let the runner's native Python own the process
+  # handle, timeout and reap. Pass the API query and jq expression verbatim.
+  if [ "${OS:-}" = Windows_NT ]; then
+    MSYS2_ARG_CONV_EXCL='*' GH_PROMPT_DISABLED=1 python -c '
+import subprocess, sys
+try:
+    result = subprocess.run(sys.argv[2:], stdin=subprocess.DEVNULL, timeout=int(sys.argv[1]))
+except subprocess.TimeoutExpired:
+    print(f"gh timed out after {sys.argv[1]}s", file=sys.stderr)
+    sys.exit(124)
+sys.exit(result.returncode)
+' "$budget" "$@"
+    return $?
+  fi
+  "$@" </dev/null &
   b_pid=$!
   (
     # A foreground sleep outlives a terminated watcher. Wait for a child instead

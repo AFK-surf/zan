@@ -173,4 +173,14 @@ run "$later" 1
 run --dry-run
 [ ! -s "$work/calls" ] || fail "guards: gh was called: $(cat "$work/calls")"
 
-echo "test-ci-prune-caches: 8 cases passed"
+# Exercise the native-process timeout path on Linux with the same fake gh.
+if [ "$(uname -s)" = Linux ]; then
+  reset
+  printf '%s\n' "2026-12-08T05:16:02Z 25 1 ${M}e" > "$work/caches"
+  FAKE_LIST_HANG=$W PRUNE_CALL_TIMEOUT=1
+  OS=Windows_NT run --dry-run "$later" 2 "$W" "$M"
+  grep -q "gh timed out after 1s" "$work/out" || fail "native timeout not reported"
+  grep -q "$M: 1 on refs/heads/main" "$work/out" || fail "native second listing"
+fi
+
+echo "test-ci-prune-caches: passed"

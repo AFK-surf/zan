@@ -610,7 +610,11 @@ class Oracle:
                 self.alias(value, "{tmp}" if value == str(tmp) else "{tmp-real}")
         if mode == "golden":
             for path in sorted(folder.glob("*.json")):
-                self.calls.setdefault(path.name.split(".")[0], {}).update(json.loads(path.read_text(encoding="utf-8")))
+                group = self.calls.setdefault(path.name.split(".")[0], {})
+                for key, queue in json.loads(path.read_text(encoding="utf-8")).items():
+                    if key in group:
+                        raise ValueError(f"Duplicate oracle key {key} in {path}")
+                    group[key] = queue
 
     @property
     def golden(self) -> bool:
@@ -699,11 +703,15 @@ class Oracle:
         """A Go program: built unless replaying; stand_in is the Pion argv prefix for the same commands."""
         if not self.golden and build is not None:
             build(path)
-        self.programs[str(path)] = (name, [str(s) for s in stand_in] if stand_in else None)
+        with self.lock:
+            if str(path) in self.programs:
+                raise ValueError(f"Duplicate oracle program {path}")
+            self.programs[str(path)] = (name, [str(s) for s in stand_in] if stand_in else None)
         return path
 
     def owns(self, binary) -> bool:
-        return str(binary) in self.programs
+        with self.lock:
+            return str(binary) in self.programs
 
     @staticmethod
     def group() -> str:
@@ -812,7 +820,8 @@ class Oracle:
         if not self.owns(binary):
             p = run([str(binary), *argv])
             return p.returncode, p.stdout, p.stderr
-        name, default_stand_in = self.programs[str(binary)]
+        with self.lock:
+            name, default_stand_in = self.programs[str(binary)]
         if self.mode == "live" or getattr(self.local, "quiet", False):
             p = run([str(binary), *argv])
             return p.returncode, p.stdout, p.stderr
@@ -1406,10 +1415,13 @@ def check_socks_route(go_bin: Path, pion_bin: Path, env: dict[str, str]) -> int:
 
 
 def check_updater_commands(go_exe: str, pion_bin: Path, tmp: Path) -> int:
-    go_updater = ORACLE.program(
-        "zan-updater", tmp / ("go_updater_command.exe" if os.name == "nt" else "go_updater_command"),
-        lambda out: subprocess.check_call([go_exe, "build", "-o", str(out), "./cmd/zan-updater"], cwd=UPDATER_DIR),
-        stand_in=[pion_bin])
+    if os.name == "nt":
+        go_updater = tmp / "go_updater_command.exe"
+    else:
+        go_updater = ORACLE.program(
+            "zan-updater", tmp / "go_updater_command",
+            lambda out: subprocess.check_call([go_exe, "build", "-o", str(out), "./cmd/zan-updater"], cwd=UPDATER_DIR),
+            stand_in=[pion_bin])
     profile = tmp / "command-profile"
     updates = profile / "updates"
     updates.mkdir(parents=True)
@@ -1991,7 +2003,7 @@ def check_windows_commands(go_bin: Path, pion_bin: Path, tmp: Path) -> int:
             assert rc == 1 and b"timed out waiting" in err, (rc, err)
     print("Windows relaunch in restricted Job and verify-boot crash, handoff and live PID passed")
     print("Windows verify-boot exit codes 0/20/1, machine-apply argument, PF64 and delta guards passed")
-    oracle = windows_delta_oracle(tmp, pion_bin)
+    oracle = tmp / "delta-oracle.exe"
     return 21 + check_machine_delta_pair(oracle, pion_bin, tmp) + check_setup_core(oracle, pion_bin, tmp)
 
 
@@ -3062,15 +3074,13 @@ def check_windows_launcher_resources(pion_launcher: Path, release_launcher: Path
     return 4
 
 
-def check_windows_launcher(go_exe: str, pion_launcher: Path, tmp: Path) -> int:
+def check_windows_launcher(pion_launcher: Path, tmp: Path) -> int:
     """Go and Pion ZanLauncher.exe start the same Chrome and updater command lines."""
     # Long path names, as both launchers resolve their own location.
     root = Path(os.path.realpath(tmp)) / "launcher"
-    root.mkdir()
+    root.mkdir(exist_ok=True)
     fake = build_fake_process(root)
     go_launcher = root / "go-build" / "ZanLauncher.exe"
-    if not ORACLE.golden:
-        subprocess.check_call([go_exe, "build", "-ldflags", "-H=windowsgui", "-o", str(go_launcher), "./cmd/zan-launcher"], cwd=UPDATER_DIR)
     go_subsystem = ORACLE.value("go-launcher-subsystem", lambda: pe_subsystem(go_launcher))
     assert pe_subsystem(pion_launcher) == 2 and go_subsystem == 2, "GUI subsystem, no console window"
     checks = 1
@@ -3395,15 +3405,10 @@ def check_windows_setup_host(binary: Path, machine: Path, tmp: Path) -> int:
     return 8
 
 
-def check_windows_release_tool(go_exe: str, pion_bin: Path, tmp: Path) -> int:
+def check_windows_release_tool(tmp: Path) -> int:
     """On Windows the release tool is chosen by an `.exe` name in any letter case."""
     pion_tool = tmp / "pion-release" / "ZAN-RELEASE-TOOL.EXE"
-    pion_tool.parent.mkdir()
-    shutil.copyfile(pion_bin, pion_tool)
-    go_tool = ORACLE.program(
-        "zan-release-tool", tmp / "go-release" / "zan-release-tool.exe",
-        lambda out: subprocess.check_call([go_exe, "build", "-o", str(out), "./cmd/zan-release-tool"], cwd=UPDATER_DIR),
-        stand_in=[pion_tool])
+    go_tool = tmp / "go-release" / "zan-release-tool.exe"
     tools = (go_tool, pion_tool)
     run = lambda tool, args: ORACLE.run(tool, args, timeout=300)
     snapshot = PION_PKG_DIR / "testdata" / "production-v0.5.4.json"
@@ -3430,10 +3435,10 @@ def check_windows_release_tool(go_exe: str, pion_bin: Path, tmp: Path) -> int:
         assert result.returncode == 0, (tool, result)
         signed.append(out.read_bytes())
     assert signed[0] == signed[1], signed
-    return 3 + check_windows_setup_pack(go_exe, go_tool, pion_tool, tmp)
+    return 3 + check_windows_setup_pack(pion_tool, tmp)
 
 
-def check_windows_setup_pack(go_exe: str, go_tool: Path, pion_tool: Path, tmp: Path) -> int:
+def check_windows_setup_pack(pion_tool: Path, tmp: Path) -> int:
     """Pack the real Go installer stub with both tools, sign with Authenticode and verify with both."""
     root = tmp / "sfx-win"
     stub = root / "zan-setup.exe"
@@ -3442,9 +3447,6 @@ def check_windows_setup_pack(go_exe: str, go_tool: Path, pion_tool: Path, tmp: P
         # No Go stub: any real, unsigned PE carries the installer.
         root.mkdir()
         shutil.copyfile(pion_tool, stub)
-    else:
-        subprocess.check_call([go_exe, "build", "-ldflags", "-H=windowsgui -s -w", "-o", str(stub), "./cmd/zan-setup"], cwd=UPDATER_DIR)
-        subprocess.check_call([go_exe, "build", "-o", str(go_pack), "./cmd/zan-setup-pack"], cwd=UPDATER_DIR)
     src = root / "src" / "Application"
     src.mkdir(parents=True)
     (src / "chrome.exe").write_bytes(random.Random(9).randbytes(200000))
@@ -3637,6 +3639,47 @@ def go_oracle_module(tmp: Path) -> Path:
     return mod_root
 
 
+def windows_parity(args, go_exe, tmp: Path) -> int:
+    pion = Path(args.pion_bin).resolve()
+    launcher = Path(args.launcher_bin).resolve()
+    release = tmp / "pion-release" / "ZAN-RELEASE-TOOL.EXE"
+    release.parent.mkdir()
+    shutil.copyfile(pion, release)
+    updater = ORACLE.program("zan-updater", tmp / "go_updater_command.exe", stand_in=[pion])
+    tool = ORACLE.program("zan-release-tool", tmp / "go-release" / "zan-release-tool.exe", stand_in=[release])
+
+    def build(cmd, out, *flags):
+        subprocess.check_call([go_exe, "build", *flags, "-o", str(out), "./cmd/" + cmd], cwd=UPDATER_DIR)
+
+    # Keep the original relative paths: the golden keys include normalized argv.
+    builds = [] if ORACLE.golden else [
+        lambda: build("zan-updater", updater),
+        lambda: build("zan-release-tool", tool),
+        lambda: build("zan-setup", tmp / "sfx-win/zan-setup.exe", "-ldflags", "-H=windowsgui -s -w"),
+        lambda: build("zan-setup-pack", tmp / "sfx-win/zan-setup-pack.exe"),
+        lambda: build("zan-launcher", tmp / "launcher/go-build/ZanLauncher.exe", "-ldflags", "-H=windowsgui"),
+    ]
+    run_concurrently([lambda: windows_delta_oracle(tmp, pion), *builds], workers=4)
+
+    def shell_checks():
+        # Both manipulate HKCU and shortcuts. The release tool is already staged.
+        legacy = check_windows_legacy_cleanup(pion, tmp)
+        return legacy + check_windows_setup_host(Path(args.setup_bin).resolve(),
+                                                Path(args.machine_setup_bin).resolve(), tmp)
+
+    def pack_and_engine():
+        # The engine reads the signed uninstaller, stub and signing script from sfx-win.
+        packed = check_windows_release_tool(tmp)
+        return packed + check_setup_engine(tmp / "delta-oracle.exe", tmp)
+
+    return sum(run_concurrently([
+        pack_and_engine, shell_checks,
+        lambda: check_updater_commands(go_exe, pion, tmp),
+        lambda: check_windows_launcher(launcher, tmp),
+        lambda: check_windows_launcher_resources(launcher, Path(args.launcher_release_bin).resolve(), tmp),
+    ], workers=4))
+
+
 def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--pion-bin", help="Prebuilt pure-Pion zan_updater_core binary")
@@ -3670,20 +3713,11 @@ def main() -> None:
             # Exercise the actual Windows Go and Pion executables instead.
             if not args.pion_bin:
                 ap.error("Windows command parity requires --pion-bin")
-            checks = check_updater_commands(go_exe, Path(args.pion_bin).resolve(), tmp)
-            checks += check_windows_release_tool(go_exe, Path(args.pion_bin).resolve(), tmp)
-            if not args.launcher_bin:
-                ap.error("Windows launcher parity requires --launcher-bin")
-            checks += check_windows_launcher(go_exe, Path(args.launcher_bin).resolve(), tmp)
-            if not args.launcher_release_bin:
-                ap.error("Windows launcher resources require --launcher-release-bin")
-            checks += check_windows_launcher_resources(
-                Path(args.launcher_bin).resolve(), Path(args.launcher_release_bin).resolve(), tmp)
-            checks += check_windows_legacy_cleanup(Path(args.pion_bin).resolve(), tmp)
-            checks += check_setup_engine(tmp / "delta-oracle.exe", tmp)
+            if not args.launcher_bin or not args.launcher_release_bin:
+                ap.error("Windows launcher parity requires --launcher-bin and --launcher-release-bin")
             if not args.setup_bin or not args.machine_setup_bin:
                 ap.error("Windows Setup parity requires --setup-bin and --machine-setup-bin")
-            checks += check_windows_setup_host(Path(args.setup_bin).resolve(), Path(args.machine_setup_bin).resolve(), tmp)
+            checks = windows_parity(args, go_exe, tmp)
             ORACLE.save()
             print(f"{'PION_ORACLE_PASS' if ORACLE.golden else 'Windows updater parity:'} checks={checks}")
             return
