@@ -2,26 +2,6 @@
   "about": "Where the retired UI framework's old name may stay in this repository, and why (ui/scripts/check_retired_name.py, run by check-pr-budget.sh).",
   "entries": [
     {
-      "file": ".github/workflows/ci.yml",
-      "text": "foreach ($k in @(\"INVAR_$name\", \"MBUI_$name\")) { Set-Item -Path \"Env:$k\" -Value $value }",
-      "why": "Invar's run switches are INVAR_<NAME>; the Invar that ui/deps.env pins predates the rename and reads only the old name, so the switch is also set and cleared under it. Drop at the next Invar pin bump."
-    },
-    {
-      "file": ".github/workflows/ci.yml",
-      "text": "foreach ($k in @(\"INVAR_$name\", \"MBUI_$name\")) { Remove-Item -Path \"Env:$k\" -ErrorAction SilentlyContinue }",
-      "why": "Invar's run switches are INVAR_<NAME>; the Invar that ui/deps.env pins predates the rename and reads only the old name, so the switch is also set and cleared under it. Drop at the next Invar pin bump."
-    },
-    {
-      "file": "ui/scripts/run_win_ci.py",
-      "text": "SWITCH_PREFIX, OLD_SWITCH_PREFIX = \"INVAR_\", \"MBUI_\"",
-      "why": "Invar's run switches are INVAR_<NAME>; the Invar that ui/deps.env pins predates the rename and reads only the old name, so the switch is also set and cleared under it. Drop at the next Invar pin bump."
-    },
-    {
-      "file": "ui/scripts/win_embed_smoke.c",
-      "text": "const wchar_t* prefixes[2] = {L\"INVAR_\", L\"MBUI_\"};",
-      "why": "Invar's run switches are INVAR_<NAME>; the Invar that ui/deps.env pins predates the rename and reads only the old name, so the switch is also set and cleared under it. Drop at the next Invar pin bump."
-    },
-    {
       "file": "ui/scripts/real_browser/windows.py",
       "text": "\"\"\"Windows input via the native Invar window's UIA controls (its window class is still `mbui`), as in the pixel smoke.\"\"\"",
       "why": "Invar's Windows window class of a program with no app id is still `mbui` (Invar keeps it so a newly started run finds the running one across versions)"

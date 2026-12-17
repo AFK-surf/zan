@@ -51,10 +51,12 @@ fn sh_square(t : ui::Tester) -> (Int64, Int64) {
     }
   }
   let mut glyph = 0L
-  for g in t.drawn_glyphs() {
-    let (x, y, c) = g
-    if inside(x, y) && (c & 0xFFL) > glyph {
-      glyph = c & 0xFFL
+  // drawn_glyphs() counts mask and glass glyphs (1, 7) but omits color emoji (3).
+  for draw in t.drawn_order() {
+    let (kind, x, y, _, _, opacity) = draw
+    if (kind == 1 || kind == 3 || kind == 7) && inside(x, y) {
+      let alpha = (opacity * 255.0).round().to_int64()
+      if alpha > glyph { glyph = alpha }
     }
   }
   (shape, glyph)

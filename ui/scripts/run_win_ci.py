@@ -29,26 +29,13 @@ def _normalize_exit_code(rc: int) -> int:
     return 1
 
 
-# Invar's run switches are INVAR_<NAME>; the Invar ui/deps.env pins may predate that and read only the old name, so
-# each one set or cleared here is set or cleared under both. TODO: drop OLD_SWITCH_PREFIX at the next Invar pin bump.
-SWITCH_PREFIX, OLD_SWITCH_PREFIX = "INVAR_", "MBUI_"
-
-
-def _with_old_name(key: str) -> tuple[str, ...]:
-    if key.startswith(SWITCH_PREFIX):
-        return (key, OLD_SWITCH_PREFIX + key[len(SWITCH_PREFIX):])
-    return (key,)
-
-
 def _clean_env(base_env: Mapping[str, str], *, set_vars: Mapping[str, str] | None = None,
                unset_vars: Sequence[str] = ()) -> dict[str, str]:
     env = dict(base_env)
     for key in unset_vars:
-        for k in _with_old_name(key):
-            env.pop(k, None)
-    for key, value in (set_vars or {}).items():
-        for k in _with_old_name(key):
-            env[k] = value
+        env.pop(key, None)
+    if set_vars:
+        env.update(set_vars)
     return env
 
 

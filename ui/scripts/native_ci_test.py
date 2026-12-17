@@ -144,8 +144,6 @@ class NativeCI(unittest.TestCase):
             "ZAN_RUNTIME_INVENTORY_OUT": "stale-leaked-env",
             "INVAR_NO_DCOMP": "stale",
             "INVAR_ALLOW_OPAQUE_CLEAR": "stale",
-            run_win_ci.OLD_SWITCH_PREFIX + "NO_DCOMP": "stale",
-            run_win_ci.OLD_SWITCH_PREFIX + "ALLOW_OPAQUE_CLEAR": "stale",
         }
 
     def test_run_win_ci_parallel_and_serial_lane_a_order(self):
@@ -205,13 +203,6 @@ class NativeCI(unittest.TestCase):
         self.assertEqual(cmds[6], [smoke_exec, os.path.join("ui", "out", "zan_invar_shell.dll"), "--expect-clear-fail"])
         self.assertEqual(envs[6].get("INVAR_NO_DCOMP"), "1")
         self.assertNotIn("INVAR_ALLOW_OPAQUE_CLEAR", envs[6])
-        # (each switch also under its old name, for the pinned Invar: set and cleared alike)
-        old = run_win_ci.OLD_SWITCH_PREFIX
-        self.assertEqual(envs[6].get(old + "NO_DCOMP"), "1")
-        self.assertNotIn(old + "ALLOW_OPAQUE_CLEAR", envs[6])
-        self.assertNotIn(old + "NO_DCOMP", envs[7])
-        self.assertNotIn(old + "ALLOW_OPAQUE_CLEAR", lane_b_steps[0][1])
-        self.assertEqual(envs[8].get(old + "ALLOW_OPAQUE_CLEAR"), "1")
         self.assertEqual(cmds[7], [smoke_exec, os.path.join("ui", "out", "zan_invar_shell.dll"), "--sidebar-corners", os.path.join("ui", "out", "corners")])
         self.assertNotIn("INVAR_NO_DCOMP", envs[7])
         self.assertNotIn("INVAR_ALLOW_OPAQUE_CLEAR", envs[7])

@@ -683,13 +683,11 @@ jobs:
           function Encode-Drive([string]$script) {
             return [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($script))
           }
-          # Invar's run switches are INVAR_<NAME>; the Invar ui/deps.env pins may predate that and read only the old
-          # name, so each is set and cleared under both (TODO: drop the old name at the next Invar pin bump).
           function Set-Switch([string]$name, [string]$value) {
-            foreach ($k in @("INVAR_$name", "MBUI_$name")) { Set-Item -Path "Env:$k" -Value $value }
+            Set-Item -Path "Env:INVAR_$name" -Value $value
           }
           function Clear-Switch([string]$name) {
-            foreach ($k in @("INVAR_$name", "MBUI_$name")) { Remove-Item -Path "Env:$k" -ErrorAction SilentlyContinue }
+            Remove-Item -Path "Env:INVAR_$name" -ErrorAction SilentlyContinue
           }
 
           # 1. REAL Interactive D3D11 GUI Cancel test (zero /S flag!): must close itself & NOT create instDir
