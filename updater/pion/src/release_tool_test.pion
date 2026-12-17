@@ -1,0 +1,145 @@
+///| Release tool argument handling, signing defaults, guards and limits.
+import "argp"
+import "base64"
+import "fs"
+import "fs_ops"
+import "strs"
+
+fn run_release(w : World, argv : Array[String]) -> Result[String, String] {
+  let full = ["zan-release-tool"]
+  for arg in argv { full.push(arg) }
+  match argp::parse(release_tool_spec(), full, fn(_ : String) -> Option[String] { None }) {
+    Ok(args) => run_release_command(w, args)
+    Err(exit) => Err("usage " + exit.code.to_string())
+  }
+}
+
+fn release_test_seed(w : World, path : String, length : Int) -> Unit {
+  let key = Bytes::new(length)
+  for i in 0..<length { key[i] = (i + 1).to_byte() }
+  write_fake(w, path, base64::encode(key) + "\n")
+}
+
+fn signed_release_manifest(w : World, path : String) -> Manifest {
+  let envelope = must_ok(parse_envelope(must_ok(io_result(fs::read_to_string(w, path)))))
+  must_ok(parse_manifest(must_ok(decode_v1_base64(envelope.signed)).to_string()))
+}
+
+test "release tool declaration and required flags match the Go tool" (w : World) {
+  debug_assert(argp::check(release_tool_spec()).is_ok(), "argument table is consistent")
+  let cases = [
+    (["keygen"], "--out-priv is required"),
+    (["shell-pack", "--out", "x"], "--shell-dir and --out are required"),
+    (["tree-hash", "--platform", "win32-x64"], "--dir is required"),
+    (["delta", "--old-dir", "a", "--new-dir", "b"], "all flags (--old-dir, --new-dir, --platform, --from-version, --to-version, --out) are required"),
+    (["apply-delta", "--old-dir", "a"], "--old-dir, --delta, and --out-dir are required"),
+    (["extract-archive", "--archive", "a.tar.gz"], "--archive and --out-dir are required"),
+    (["extract-archive", "--archive", "a.rar", "--out-dir", "o"], "unsupported archive format: a.rar"),
+    (["verify-envelope"], "--in is required"),
+    (["build-manifest", "--in", "m.json"], "--in and --out are required"),
+    (["winres", "--pkg-dir", "p"], "winres only applies to Go builds"),
+  ]
+  for case in cases {
+    let (argv, message) = case
+    debug_assert(run_release(w, argv) is Err(e) && e == message, message)
+  }
+  debug_assert(run_release(w, ["tree-hash", "--unknown"]) is Err("usage 2"), "unknown flags are usage errors")
+  debug_assert(run_release(w, []) is Err("usage 2"), "a subcommand is required")
+}
+
+test "build-manifest fills Go defaults, keeps explicit rollout and refuses rollbacks" (w : World) {
+  let root = mk_tmp(w, "release-build-manifest")
+  let key = path_join(root, "release.key")
+  release_test_seed(w, key, 32)
+  let base = Manifest::{ ..sample_manifest_obj("0.5.5", "", ""), rollout_percent: 0L, channel: "" }
+  let explicit = path_join(root, "explicit.json")
+  write_fake(w, explicit, marshal_manifest(base))
+  let omitted = path_join(root, "omitted.json")
+  write_fake(w, omitted, strs::replace_n(marshal_manifest(base), "\"rolloutPercent\":0,", "", -1))
+  let out = path_join(root, "out/latest.json")
+  let sign = fn(input : String, extra : Array[String]) -> Result[String, String] {
+    let argv = ["build-manifest", "--in", input, "--out", out, "--priv-key-file", key, "--ttl-days", "7"]
+    for arg in extra { argv.push(arg) }
+    run_release(w, argv)
+  }
+  must_ok(sign(explicit, []))
+  let kept = signed_release_manifest(w, out)
+  debug_assert(kept.rollout_percent == 0L && kept.channel == CHANNEL_STABLE, "explicit rollout 0 kept, channel defaulted")
+  let published = must_ok(parse_rfc3339(kept.published_at)).secs
+  debug_assert(must_ok(parse_rfc3339(kept.expires_at)).secs - published == 7L * 86400L, "TTL in days")
+  let live = path_join(root, "live.json")
+  must_ok(io_result(fs::write_file(w, live, must_ok(io_result(fs::read_to_string(w, out))).to_bytes())))
+  must_ok(sign(omitted, []))
+  debug_assert(signed_release_manifest(w, out).rollout_percent == 100L, "omitted rollout defaults to 100")
+  debug_assert(sign(omitted, ["--prev-envelope", live]) is Err("refusing to publish version 0.5.5 <= current live version 0.5.5"), "same version refused")
+  must_ok(sign(omitted, ["--prev-envelope", live, "--allow-same-version"]))
+  write_fake(w, omitted, strs::replace_n(marshal_manifest(base), "\"0.5.5\"", "\"0.5.4\"", 1))
+  debug_assert(sign(omitted, ["--prev-envelope", live, "--allow-same-version"]) is Err(_), "older version refused")
+  debug_assert(sign(explicit, ["--prev-envelope", path_join(root, "missing.json")]) is Err(e) && e.starts_with("invalid --prev-envelope"), "a missing live envelope fails closed")
+  write_fake(w, live, "{\"schemaVersion\":1,\"signed\":\"bm90IGpzb24=\",\"sigs\":[]}")
+  debug_assert(sign(explicit, ["--prev-envelope", live]).is_err(), "a corrupt live envelope fails closed")
+  release_test_seed(w, key, 31)
+  debug_assert(sign(explicit, []).is_err(), "bad key length")
+  write_fake(w, key, "\n")
+  debug_assert(sign(explicit, []) is Err("missing signing private key (--priv-key-file or env var)"), "empty key")
+  let _ = fs::remove_all(w, root)
+}
+
+test "keygen writes a usable key and never replaces one" (w : World) {
+  let root = mk_tmp(w, "release-keygen")
+  let key = path_join(root, "keys/new.key")
+  let printed = must_ok(run_release(w, ["keygen", "--out-priv", key, "--key-id", "zan-rel-test"]))
+  // Paths carry JSON escapes on Windows, so compare decoded values.
+  debug_assert(printed.starts_with("{\n  \"keyId\": \"zan-rel-test\",\n  \"privPath\": \""), printed)
+  let fields = must_ok(parse_json_obj(printed))
+  debug_assert(must_ok(obj_str(fields, "privPath")) == key && must_ok(obj_str(fields, "publicKey")).length() == 44, printed)
+  let first = must_ok(io_result(fs::read_to_string(w, key)))
+  debug_assert(must_ok(decode_v1_base64(trim_go_space(first))).length() == 64, "64-byte private key")
+  debug_assert(run_release(w, ["keygen", "--out-priv", key]).is_err(), "existing key kept")
+  debug_assert(must_ok(io_result(fs::read_to_string(w, key))) == first, "key unchanged")
+  let input = path_join(root, "m.json")
+  write_fake(w, input, marshal_manifest(sample_manifest_obj("0.5.5", "", "")))
+  must_ok(run_release(w, ["build-manifest", "--in", input, "--out", path_join(root, "e.json"), "--priv-key-file", key]))
+  let _ = fs::remove_all(w, root)
+}
+
+test "shell-pack enforces the Go shell bounds and apply-delta may be unpinned" (w : World) {
+  let root = mk_tmp(w, "release-shell-delta")
+  let shell = path_join(root, "shell")
+  write_fake(w, path_join(shell, "app.js"), "js")
+  let out = path_join(root, "shell.tar.gz")
+  debug_assert(run_release(w, ["shell-pack", "--shell-dir", shell, "--out", out]) is Err(e) && e.contains("missing index.html"), "index required")
+  write_fake(w, path_join(shell, "index.html"), "index")
+  must_ok(fs_result(fs_ops::symlink("index.html", path_join(shell, "alias"))))
+  debug_assert(run_release(w, ["shell-pack", "--shell-dir", shell, "--out", out]) is Err(e) && e.contains("symlinks not allowed"), "links refused")
+  must_ok(io_result(fs::remove_file(w, path_join(shell, "alias"))))
+  for i in 0..<512 { write_fake(w, path_join(shell, "f/" + i.to_string()), "") }
+  debug_assert(run_release(w, ["shell-pack", "--shell-dir", shell, "--out", out]) is Err(e) && e.contains("safety bounds"), "file count bounded")
+  must_ok(io_result(fs::remove_all(w, path_join(shell, "f"))))
+  let printed = must_ok(run_release(w, ["shell-pack", "--shell-dir", shell, "--out", out]))
+  let digest = must_ok(hash_bundle_file(w, out))
+  debug_assert(printed.contains("\"sha256\": \"" + digest.sha256 + "\"") && printed.contains("\"size\": " + digest.size.to_string()), printed)
+  let unpacked = path_join(root, "unpacked")
+  must_ok(io_result(fs::create_dir_all(w, unpacked)))
+  must_ok(unpack_shell_archive(out, unpacked))
+
+  let before = path_join(root, "old")
+  let after = path_join(root, "new")
+  write_fake(w, path_join(before, "a"), "one")
+  write_fake(w, path_join(after, "a"), "two")
+  let patch = path_join(root, "out/d.zdelta")
+  let stats = must_ok(run_release(w, ["delta", "--old-dir", before, "--new-dir", after, "--platform", "darwin-arm64",
+    "--from-version", "0.5.4", "--to-version", "0.5.5", "--out", patch]))
+  debug_assert(stats.contains("\"AddedFiles\": 1"), stats)
+  let target = must_ok(build_release_delta(w, before, after, "darwin-arm64", "0.5.4", "0.5.5", path_join(root, "e.zdelta"))).to_tree
+  debug_assert(apply_release_delta(w, before, patch, path_join(root, "strict"), "").is_err(), "updater keeps the pin")
+  write_fake(w, path_join(before, ".sha256"), "marker")
+  debug_assert(apply_release_delta(w, before, patch, path_join(root, "strict"), target).is_err(), "updater requires the whole base tree")
+  must_ok(io_result(fs::create_dir_all(w, path_join(root, "made"))))
+  let applied = must_ok(run_release(w, ["apply-delta", "--old-dir", before, "--delta", patch, "--out-dir", path_join(root, "made")]))
+  debug_assert(applied.contains("\"toTreeSha256\": \"" + target + "\""), applied)
+  must_ok(run_release(w, ["apply-delta", "--old-dir", before, "--delta", patch, "--out-dir", path_join(root, "nested/a/b")]))
+  write_fake(w, path_join(root, "full/keep"), "x")
+  debug_assert(run_release(w, ["apply-delta", "--old-dir", before, "--delta", patch, "--out-dir", path_join(root, "full")]).is_err(), "a non-empty output stays")
+  let _ = fs::remove_all(w, root)
+}

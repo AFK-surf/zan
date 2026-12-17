@@ -220,7 +220,7 @@ fn index_delta_payloads(entries : Array[DeltaEntry]) -> Result[Map[String, Delta
 
 fn reconstruct_delta(
   w : World, old_root : String, input : fs_ops::File, stage : BundleExtraction,
-  scratch : String, expected_tree : String,
+  scratch : String, expected_tree : String, release_tool : Bool,
 ) -> Result[String, String] {
   let read = delta_zstd_source(input, 0L, input.size_at_open(), MAX_BUNDLE_BYTES + 536870912L)
   let archive = tar::StreamReader::with_limits(read, tar::Limits::{ ..tar::Limits::streaming(), max_entry_size: MAX_BUNDLE_BYTES })
@@ -231,9 +231,10 @@ fn reconstruct_delta(
   if first.name != DELTA_MANIFEST || !regular_delta_member(first) || first.size <= 0L ||
   first.size > DELTA_MAX_MANIFEST || archive.is_sparse() { return Err("invalid first delta archive member") }
   let manifest = parse_delta_manifest(archive_result(archive.read_data(), tar::error_message)?.to_string())?
+  let expected_tree = if expected_tree == "" { manifest.to_tree } else { expected_tree }
   if manifest.to_tree != expected_tree { return Err("delta target does not match signed tree digest") }
   let installed = scan_bundle_tree(w, old_root, manifest.platform, installed=true)?
-  if installed.sha256 != manifest.from_tree { return Err("delta source tree digest mismatch") }
+  if !release_tool && installed.sha256 != manifest.from_tree { return Err("delta source tree digest mismatch") }
   let sources : Map[String, String] = Map()
   for entry in installed.entries {
     if entry.kind is fs_ops::FileKind::File { sources[entry.path] = entry.sha256 }
@@ -290,15 +291,21 @@ fn reconstruct_delta(
   Ok(actual)
 }
 
-pub fn apply_release_delta(w : World, old_root : String, path : String, dst : String, expected_tree : String) -> Result[String, String] {
-  validate_sha256(expected_tree)?
+// The updater pins the signed tree and requires the whole installed base to
+// match. The release tool works like Go ApplyDelta: the expected tree is
+// optional (the delta's own target is checked instead) and only the base files
+// the delta reads are verified, so a base directory may hold extra files.
+pub fn apply_release_delta(
+  w : World, old_root : String, path : String, dst : String, expected_tree : String, release_tool : Bool = false,
+) -> Result[String, String] {
+  if !(release_tool && expected_tree == "") { validate_sha256(expected_tree)? }
   let dst = clean_path(dst)
   let parent = path_dir(dst)
   let input = fs_result(fs_ops::open_ro(path))?
   let result = match fs::create_temp_dir(w, parent, ".zan-delta-*") {
     Err(e) => Err(e.message)
     Ok(scratch) => {
-      let temporary = apply_delta_in_scratch(w, old_root, input, scratch, dst, expected_tree)
+      let temporary = apply_delta_in_scratch(w, old_root, input, scratch, dst, expected_tree, release_tool)
       let _ = fs::remove_all(w, scratch)
       temporary
     }
@@ -311,11 +318,12 @@ pub fn apply_release_delta(w : World, old_root : String, path : String, dst : St
 
 fn apply_delta_in_scratch(
   w : World, old_root : String, input : fs_ops::File, scratch : String, dst : String, expected : String,
+  release_tool : Bool,
 ) -> Result[String, String] {
   let root = path_join(scratch, "candidate")
   fs_result(fs_ops::mkdir_mode(root, 448))?
   let stage = BundleExtraction::{ root, paths: Map(), directories: Map(), links: [], size: 0L, shell: false }
-  let digest = reconstruct_delta(w, old_root, input, stage, scratch, expected)?
+  let digest = reconstruct_delta(w, old_root, input, stage, scratch, expected, release_tool)?
   publish_archive_tree(w, root, dst)?
   Ok(digest)
 }

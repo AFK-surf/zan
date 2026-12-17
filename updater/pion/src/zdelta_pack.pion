@@ -4,6 +4,20 @@ import "fs"
 import "fs_ops"
 import "tar"
 
+// The counts and sizes the Go release tool reports for a built delta.
+struct DeltaBuildStats {
+  delta_sha256 : String
+  delta_size : Int64
+  from_tree : String
+  to_tree : String
+  copied_files : Int64
+  patched_files : Int64
+  added_files : Int64
+  copied_bytes : Int64
+  patched_bytes : Int64
+  added_bytes : Int64
+}
+
 struct DeltaPayload {
   key : String
   path : String
@@ -122,7 +136,9 @@ fn write_delta_member(writer : tar::StreamWriter, root : String, payload : Delta
 fn write_delta_archive(
   w : World, out : fs::File, new_root : String, patches : String,
   manifest : DeltaManifest, payloads : Array[DeltaPayload],
-) -> Result[Unit, String] {
+) -> Result[(String, Int64), String] {
+  let digest = crypto::Sha256::new()
+  let mut size = 0L
   let _ = encode_zstd_section(fn(encode) {
     let writer = tar::StreamWriter::new(encode)
     let data = marshal_delta_manifest(manifest).to_bytes()
@@ -134,14 +150,19 @@ fn write_delta_archive(
     }
     let _ = archive_result(writer.finish(), tar::error_message)?
     Ok(())
-  }, fn(chunk) { io_result(fs::write_all(w, out, chunk)) })?
-  io_result(fs::sync(w, out))
+  }, fn(chunk) {
+    digest.update_slice(chunk, 0, chunk.length())
+    size = size + chunk.length().to_int64()
+    io_result(fs::write_all(w, out, chunk))
+  })?
+  io_result(fs::sync(w, out))?
+  Ok((digest.finalize_hex(), size))
 }
 
 fn pack_delta_in_scratch(
   w : World, old_root : String, new_root : String, platform : String,
   from_version : String, to_version : String, dst : String, scratch : String,
-) -> Result[String, String] {
+) -> Result[DeltaBuildStats, String] {
   let before = scan_bundle_tree(w, old_root, platform)?
   let after = scan_bundle_tree(w, new_root, platform)?
   let (entries, payloads) = prepare_delta_payloads(old_root, new_root, before, after, scratch)?
@@ -152,16 +173,30 @@ fn pack_delta_in_scratch(
   let file = io_result(fs::create_temp(w, scratch, "archive-*"))?
   let result = write_delta_archive(w, file, new_root, scratch, manifest, payloads)
   let closed = io_result(fs::close(w, file))
-  result?
+  let (delta_sha256, delta_size) = result?
   closed?
   io_result(fs::rename(w, file.path, dst))?
-  Ok(after.sha256)
+  let sizes : Map[String, Int64] = Map()
+  for payload in payloads { sizes[payload.key] = payload.size }
+  let mut stats = DeltaBuildStats::{
+    delta_sha256, delta_size, from_tree: before.sha256, to_tree: after.sha256,
+    copied_files: 0L, patched_files: 0L, added_files: 0L, copied_bytes: 0L, patched_bytes: 0L, added_bytes: 0L,
+  }
+  for entry in entries {
+    match entry.op {
+      "copy" => stats = DeltaBuildStats::{ ..stats, copied_files: stats.copied_files + 1L, copied_bytes: stats.copied_bytes + entry.to_size }
+      "patch" => stats = DeltaBuildStats::{ ..stats, patched_files: stats.patched_files + 1L, patched_bytes: stats.patched_bytes + sizes.get(entry.payload).unwrap_or(0L) }
+      "add" => stats = DeltaBuildStats::{ ..stats, added_files: stats.added_files + 1L, added_bytes: stats.added_bytes + entry.to_size }
+      _ => ()
+    }
+  }
+  Ok(stats)
 }
 
 pub fn build_release_delta(
   w : World, old_root : String, new_root : String, platform : String,
   from_version : String, to_version : String, dst : String,
-) -> Result[String, String] {
+) -> Result[DeltaBuildStats, String] {
   let dst = clean_path(dst)
   let scratch = io_result(fs::create_temp_dir(w, path_dir(dst), ".zan-delta-build-*"))?
   let result = pack_delta_in_scratch(w, old_root, new_root, platform, from_version, to_version, dst, scratch)

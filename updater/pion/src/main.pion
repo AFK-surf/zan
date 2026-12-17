@@ -57,7 +57,7 @@ fn dispatch(w : World, args : Array[String]) -> Result[String, String] {
     let manifest = parse_manifest(read_text(w, args[2])?)?
     Ok(marshal_envelope(sign_update_with_base64_key(manifest, args[3], read_text(w, args[4])?)?))
   } else if sub == "build-delta" && n == 8 {
-    Ok(build_release_delta(w, args[2], args[3], args[4], args[5], args[6], args[7])? + "\n")
+    Ok(build_release_delta(w, args[2], args[3], args[4], args[5], args[6], args[7])?.to_tree + "\n")
   } else if sub == "apply-delta" && n == 6 {
     Ok(apply_release_delta(w, args[2], args[3], args[4], args[5])? + "\n")
   } else if sub == "extract-archive" && n == 5 && args[2] == "shell-tar.gz" {
@@ -142,6 +142,7 @@ fn wait_for_lock_fixture(w : World) -> Result[String, String] {
 
 pub fn main(w : World) -> Int {
   let args = world_args(w)
+  if maybe_release_command(w, args) is Some(code) { return code }
   if maybe_updater_command(w, args) is Some(code) { return code }
   match dispatch(w, args) {
     Ok(out) => { let _ = os::stdout_write_str(w, out); 0 }

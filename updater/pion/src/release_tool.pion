@@ -1,0 +1,327 @@
+///| Pion `zan-release-tool`: the Go tool's subcommands, flags, outputs and exit
+///| codes. The updater binary takes this role when it runs under that name.
+import "argp"
+import "base64"
+import "crypto"
+import "fs"
+import "fs_ops"
+import "json"
+import "os"
+import "rand"
+import "strs"
+
+fn release_tool_spec() -> argp::Spec {
+  argp::build("zan-release-tool").sub_required()
+  .sub("keygen", "Generate an Ed25519 release signing key")
+  .opt("key-id", "", "ID", "Key identifier").default("zan-rel-2026-01")
+  .opt("out-priv", "", "PATH", "Output path for base64 Ed25519 private key (0600)")
+  .sub("shell-pack", "Pack the shell into a deterministic tar.gz")
+  .opt("shell-dir", "", "DIR", "Path to shell/public")
+  .opt("out", "", "PATH", "Output zan-shell-<ver>.tar.gz path")
+  .sub("tree-hash", "Print a bundle tree hash")
+  .opt("dir", "", "DIR", "Bundle root directory")
+  .opt("platform", "", "PLATFORM", "Target platform (e.g. darwin-arm64 or win32-x64)")
+  .sub("delta", "Build a .zdelta between two bundles")
+  .opt("old-dir", "", "DIR", "Base version bundle directory")
+  .opt("new-dir", "", "DIR", "Target version bundle directory")
+  .opt("platform", "", "PLATFORM", "Platform (darwin-arm64 or win32-x64)")
+  .opt("from-version", "", "VERSION", "Base version")
+  .opt("to-version", "", "VERSION", "Target version")
+  .opt("out", "", "PATH", "Output .zdelta path")
+  .sub("apply-delta", "Rebuild a bundle from a base and a .zdelta")
+  .opt("old-dir", "", "DIR", "Base version bundle directory")
+  .opt("delta", "", "PATH", "Path to .zdelta file")
+  .opt("out-dir", "", "DIR", "Destination reconstructed bundle directory")
+  .opt("expected-tree-sha256", "", "SHA256", "Optional expected toTreeSha256")
+  .sub("extract-archive", "Extract a bundle archive")
+  .opt("archive", "", "PATH", "Path to .tar.gz or .zip bundle archive")
+  .opt("out-dir", "", "DIR", "Destination directory")
+  .sub("verify-envelope", "Verify a signed envelope and print its manifest")
+  .opt("in", "", "PATH", "Path to signed envelope JSON (latest.json or manifest.json)")
+  .flag("allow-expired", "", "Allow expired manifest (for TTL renewal verification only)")
+  .sub("build-manifest", "Sign a release manifest")
+  .opt("in", "", "PATH", "Input unsigned Manifest JSON path")
+  .opt("prev-envelope", "", "PATH", "Optional current live latest.json envelope to enforce monotonic version > prev")
+  .opt("key-id", "", "ID", "Signing keyId").default("zan-rel-2026-01")
+  .opt("priv-key-file", "", "PATH", "Path to base64 Ed25519 private key file")
+  .opt("priv-key-env", "", "NAME", "Env var holding base64 Ed25519 private key").default("ZAN_UPDATE_SIGNING_KEY")
+  .opt("ttl-days", "", "DAYS", "Manifest expiration TTL in days").int().default("30")
+  .flag("allow-same-version", "", "Allow re-signing same version (for TTL refresh or kill-switch)")
+  .opt("out", "", "PATH", "Output signed latest.json envelope path")
+  .sub("winres", "Write a Windows resource object for a Go build")
+  .opt("pkg-dir", "", "DIR", "Go main package directory")
+  .opt("ico", "", "PATH", "Path to zan.ico")
+  .opt("version", "", "VERSION", "Zan version (semver)")
+  .opt("description", "", "TEXT", "FileDescription")
+  .opt("filename", "", "NAME", "OriginalFilename")
+  .done()
+}
+
+// Go's json.MarshalIndent(v, "", "  ") layout; scalars use the std encoder.
+fn write_release_json(sb : StringBuilder, v : json::JsonValue, depth : Int) -> Unit {
+  let close = "\n" + strs::repeat("  ", depth)
+  let inner = close + "  "
+  match v {
+    json::JsonValue::JObj(fields) => {
+      if fields.length() == 0 { sb.write_string("{}"); return }
+      for i in 0..<fields.length() {
+        sb.write_string(if i == 0 { "{" + inner } else { "," + inner })
+        json::write_json_string(sb, fields[i].key)
+        sb.write_string(": ")
+        write_release_json(sb, fields[i].value, depth + 1)
+      }
+      sb.write_string(close + "}")
+    }
+    json::JsonValue::JArr(items) => {
+      if items.length() == 0 { sb.write_string("[]"); return }
+      for i in 0..<items.length() {
+        sb.write_string(if i == 0 { "[" + inner } else { "," + inner })
+        write_release_json(sb, items[i], depth + 1)
+      }
+      sb.write_string(close + "]")
+    }
+    _ => sb.write_string(json::stringify(v))
+  }
+}
+
+fn release_json(fields : Array[json::JsonField]) -> Result[String, String] {
+  let sb = StringBuilder::new()
+  write_release_json(sb, json::JsonValue::JObj(fields), 0)
+  Ok(sb.to_string() + "\n")
+}
+
+fn release_str(key : String, value : String) -> json::JsonField { json::field(key, json::JsonValue::JStr(value)) }
+
+fn release_int(key : String, value : Int64) -> json::JsonField { json::field(key, json::JsonValue::JInt(value)) }
+
+fn wipe_release_bytes(b : Bytes) -> Unit {
+  for i in 0..<b.length() { b[i] = (0).to_byte() }
+}
+
+fn release_arg(args : argp::Matches, name : String) -> String { args.str(name).unwrap_or("") }
+
+fn release_keygen(w : World, args : argp::Matches) -> Result[String, String] {
+  let out = release_arg(args, "out-priv")
+  if out == "" { return Err("--out-priv is required") }
+  let seed = io_result(rand::random_bytes(w, 32))?
+  let public_key = match crypto::ed25519_public_key(seed) {
+    Ok(key) => key
+    Err(_) => return Err("Ed25519 key generation failed")
+  }
+  let private_key = seed.concat(public_key)
+  let encoded = (base64::encode(private_key) + "\n").to_bytes()
+  wipe_release_bytes(seed)
+  wipe_release_bytes(private_key)
+  let target = clean_path(out)
+  // An existing key is never replaced.
+  let created = match fs_result(fs_ops::mkdir_p(path_dir(target), mode=448)) {
+    Ok(_) => fs_result(fs_ops::create_excl_open_under_nofollow(path_dir(target), path_base(target), 384))
+    Err(e) => Err(e)
+  }
+  let file = match created {
+    Ok(file) => file
+    Err(e) => {
+      wipe_release_bytes(encoded)
+      return Err(e)
+    }
+  }
+  let written = fs_result(file.pwrite(encoded, 0L))
+  wipe_release_bytes(encoded)
+  let closed = fs_result(file.close())
+  if written.is_err() || closed.is_err() {
+    let _ = fs_ops::unlink_under_nofollow(path_dir(target), path_base(target))
+    let _ = written?
+    closed?
+  }
+  release_json([
+    release_str("keyId", release_arg(args, "key-id")), release_str("privPath", out),
+    release_str("publicKey", base64::encode(public_key)),
+  ])
+}
+
+fn release_delta(w : World, args : argp::Matches) -> Result[String, String] {
+  let names = ["old-dir", "new-dir", "platform", "from-version", "to-version", "out"]
+  for name in names {
+    if release_arg(args, name) == "" {
+      return Err("all flags (--old-dir, --new-dir, --platform, --from-version, --to-version, --out) are required")
+    }
+  }
+  let out = clean_path(release_arg(args, "out"))
+  fs_result(fs_ops::mkdir_p(path_dir(out), mode=493))?
+  let s = build_release_delta(w, release_arg(args, "old-dir"), release_arg(args, "new-dir"), release_arg(args, "platform"),
+    release_arg(args, "from-version"), release_arg(args, "to-version"), out)?
+  release_json([
+    release_str("DeltaSHA256", s.delta_sha256), release_int("DeltaSize", s.delta_size),
+    release_str("FromTreeSHA", s.from_tree), release_str("ToTreeSHA", s.to_tree),
+    release_int("CopiedFiles", s.copied_files), release_int("PatchedFiles", s.patched_files),
+    release_int("AddedFiles", s.added_files), release_int("CopiedBytes", s.copied_bytes),
+    release_int("PatchedBytes", s.patched_bytes), release_int("AddedBytes", s.added_bytes),
+  ])
+}
+
+fn release_apply_delta(w : World, args : argp::Matches) -> Result[String, String] {
+  let old = release_arg(args, "old-dir")
+  let patch = release_arg(args, "delta")
+  let out = release_arg(args, "out-dir")
+  if old == "" || patch == "" || out == "" { return Err("--old-dir, --delta, and --out-dir are required") }
+  let started = clock_now_ms(w)
+  release_output_dir(w, out)?
+  let digest = apply_release_delta(w, old, patch, out, release_arg(args, "expected-tree-sha256"), release_tool=true)?
+  let elapsed = (clock_now_ms(w) - started).to_double() / 1000.0
+  release_json([json::field("elapsedSec", json::JsonValue::JFloat(elapsed)), release_str("toTreeSha256", digest)])
+}
+
+fn release_extract(w : World, args : argp::Matches) -> Result[String, String] {
+  let archive = release_arg(args, "archive")
+  let out = release_arg(args, "out-dir")
+  if archive == "" || out == "" { return Err("--archive and --out-dir are required") }
+  let format = if archive.ends_with(".tar.gz") { BundleArchive::TarGz } else if archive.ends_with(".zip") { BundleArchive::Zip } else {
+    return Err("unsupported archive format: " + archive)
+  }
+  release_output_dir(w, out)?
+  unpack_bundle_archive(w, archive, out, format)?
+  Ok("")
+}
+
+// Release scripts create the output directory before calling the tool. Its
+// parents are created and an empty directory is replaced; a non-empty one,
+// a file or a link stays and the publish refuses it.
+fn release_output_dir(w : World, dst : String) -> Result[Unit, String] {
+  let dst = clean_path(dst)
+  fs_result(fs_ops::mkdir_p(path_dir(dst), mode=493))?
+  if fs_ops::lstat(dst) is Ok(info) && info.kind is fs_ops::FileKind::Dir &&
+  fs_result(fs_ops::read_dir_under_nofollow(dst, ""))?.length() == 0 {
+    io_result(fs::remove_dir(w, dst))?
+  }
+  Ok(())
+}
+
+fn release_verify(w : World, args : argp::Matches) -> Result[String, String] {
+  let input = release_arg(args, "in")
+  if input == "" { return Err("--in is required") }
+  let raw = io_result(fs::read_to_string(w, input))?
+  let none = Watermark::{ high_water_version: "", high_water_published_at: "", revoked_key_ids: [] }
+  let verified = verify_update_envelope(raw, production_update_keys()?, none, clock_now_ms(w) / 1000L, args.flag("allow-expired"))?
+  Ok(verified.payload + "\n")
+}
+
+// A live envelope that was named must decode to a versioned manifest: the
+// rollback guard never passes silently (Go skips unreadable envelopes).
+fn previous_release_version(w : World, path : String) -> Result[String, String] {
+  if path == "" { return Ok("") }
+  let invalid = fn(reason : String) -> String { "invalid --prev-envelope " + path + ": " + reason }
+  let text = match fs::read_to_string(w, path) {
+    Ok(text) => text
+    Err(e) => return Err(invalid(e.message))
+  }
+  let envelope = match parse_envelope(text) {
+    Ok(envelope) => envelope
+    Err(e) => return Err(invalid(e))
+  }
+  let payload = match decode_v1_base64(envelope.signed) {
+    Ok(payload) => payload
+    Err(e) => return Err(invalid(e))
+  }
+  match parse_manifest(payload.to_string()) {
+    Ok(previous) if previous.version != "" => Ok(previous.version)
+    Ok(_) => Err(invalid("missing version"))
+    Err(e) => Err(invalid(e))
+  }
+}
+
+fn release_build_manifest(w : World, args : argp::Matches) -> Result[String, String] {
+  let input = release_arg(args, "in")
+  let out = release_arg(args, "out")
+  if input == "" || out == "" { return Err("--in and --out are required") }
+  let raw = io_result(fs::read_to_string(w, input))?
+  let parsed = parse_manifest(raw)?
+  let mut has_rollout = false
+  for field in parse_json_obj(raw)? {
+    if field.key == "rolloutPercent" { has_rollout = true }
+  }
+  let now = clock_now_ms(w) / 1000L
+  let ttl = args.int("ttl-days").unwrap_or(30).to_int64()
+  let manifest = Manifest::{
+    ..parsed,
+    rollout_percent: if has_rollout { parsed.rollout_percent } else { 100L },
+    schema_version: if parsed.schema_version == 0L { SCHEMA_VERSION } else { parsed.schema_version },
+    channel: if parsed.channel == "" { CHANNEL_STABLE } else { parsed.channel },
+    published_at: if parsed.published_at == "" { format_updater_time(now)? } else { parsed.published_at },
+    expires_at: if parsed.expires_at == "" { format_updater_time(now + ttl * 86400L)? } else { parsed.expires_at },
+  }
+  let live = previous_release_version(w, release_arg(args, "prev-envelope"))?
+  if live != "" {
+    let order = compare_semver(manifest.version, live)?
+    if order < 0 || (order == 0 && !args.flag("allow-same-version")) {
+      return Err("refusing to publish version " + manifest.version + " <= current live version " + live)
+    }
+  }
+  let key_file = release_arg(args, "priv-key-file")
+  let key_env = release_arg(args, "priv-key-env")
+  let key = if key_file != "" { trim_go_space(io_result(fs::read_to_string(w, key_file))?) } else if key_env != "" {
+    trim_go_space(env_get(w, key_env).unwrap_or(""))
+  } else {
+    ""
+  }
+  if key == "" { return Err("missing signing private key (--priv-key-file or env var)") }
+  let envelope = sign_update_with_base64_key(manifest, release_arg(args, "key-id"), key)?
+  let sigs : Array[json::JsonValue] = []
+  for sig in envelope.sigs.unwrap_or([]) {
+    sigs.push(json::JsonValue::JObj([release_str("keyId", sig.key_id), release_str("sig", sig.sig)]))
+  }
+  let text = release_json([
+    release_int("schemaVersion", envelope.schema_version), release_str("signed", envelope.signed),
+    json::field("sigs", json::JsonValue::JArr(sigs)),
+  ])?
+  let target = clean_path(out)
+  fs_result(fs_ops::mkdir_p(path_dir(target), mode=493))?
+  fs_result(fs_ops::write_file_atomic(target, text.to_bytes(), mode=420))?
+  Ok("")
+}
+
+fn run_release_command(w : World, args : argp::Matches) -> Result[String, String] {
+  match args.sub() {
+    "keygen" => release_keygen(w, args)
+    "shell-pack" => {
+      let dir = release_arg(args, "shell-dir")
+      let out = release_arg(args, "out")
+      if dir == "" || out == "" { return Err("--shell-dir and --out are required") }
+      let (sha256, size) = pack_shell_archive(w, dir, out)?
+      release_json([release_str("path", out), release_str("sha256", sha256), release_int("size", size)])
+    }
+    "tree-hash" => {
+      let dir = release_arg(args, "dir")
+      if dir == "" { return Err("--dir is required") }
+      Ok(scan_bundle_tree(w, dir, release_arg(args, "platform"))?.sha256 + "\n")
+    }
+    "delta" => release_delta(w, args)
+    "apply-delta" => release_apply_delta(w, args)
+    "extract-archive" => release_extract(w, args)
+    "verify-envelope" => release_verify(w, args)
+    "build-manifest" => release_build_manifest(w, args)
+    // Windows resources for Go executables end with the Go updater.
+    _ => Err("winres only applies to Go builds")
+  }
+}
+
+fn maybe_release_command(w : World, argv : Array[String]) -> Option[Int] {
+  if argv.length() == 0 { return None }
+  let name = if os::is_windows() { strs::to_lower(path_base(argv[0])) } else { path_base(argv[0]) }
+  if name != "zan-release-tool" && name != "zan-release-tool.exe" { return None }
+  match argp::parse(release_tool_spec(), argv, fn(key : String) -> Option[String] { env_get(w, key) }) {
+    Err(exit) => {
+      if exit.to_stdout { let _ = os::stdout_write_str(w, exit.text + "\n") } else { let _ = os::stderr_write_str(w, exit.text + "\n") }
+      Some(exit.code)
+    }
+    Ok(args) => match run_release_command(w, args) {
+      Ok(out) => {
+        if out != "" { let _ = os::stdout_write_str(w, out) }
+        Some(0)
+      }
+      Err(e) => {
+        let _ = os::stderr_write_str(w, "zan-release-tool " + args.sub() + ": " + e + "\n")
+        Some(1)
+      }
+    }
+  }
+}
