@@ -11,6 +11,8 @@ import time
 
 import psutil
 
+import frame_intervals
+
 from crashpad import WIND_DOWN, environment, no_dumps, verify_handler
 from userdata import read, scratch, settle
 
@@ -161,6 +163,8 @@ def native_launch(exe, profile, lib, *extra):
         def dumps():
             time.sleep(WIND_DOWN)
             no_dumps(profile)
+            if sys.platform == "darwin":
+                frame_intervals.check(profile)
 
         try:
             verify_handler(proc.pid, profile)

@@ -4,6 +4,7 @@
 #include "frame_access.hpp"
 #include <set>
 #include "engine_event.hpp"
+#include "remote_event.hpp"
 #include "crash_manifest.hpp"
 #include <map>
 #include <algorithm>
@@ -110,10 +111,12 @@ class Store {
     }
     clean_set<Frame>("frames", today);
     clean_set<EngineEvent>("engine", today);
+    clean_set<RemoteEvent>("remote", today);
     cleaned_day_ = today;
   }
 
   void append(const Frame& frame, int64_t now) { append_to("frames", frame, frame.at, now); }
+  void append(const RemoteEvent& e, int64_t now) { append_to("remote", e, e.at, now); }
   void append(const EngineEvent& e, int64_t now) { append_to("engine", e, e.utc_ms, now); }
 
   Snapshot snapshot(int64_t now, const std::string& version, const std::string& os,
@@ -138,6 +141,23 @@ class Store {
           rows += frame.json();
           if (!first || first > frame.at) first = frame.at;
           last = std::max(last, frame.at);
+        }
+        if (in.bad()) unreadable_.insert(p);
+      }
+    }
+    std::string remote;
+    for (auto day = today - 6; day <= today; ++day) {
+      for (bool older : {true, false}) {
+        auto p = path("remote", day % 7, older);
+        if (unreadable_.count(p) || !regular(p)) continue;
+        std::ifstream in(p, std::ios::binary);
+        if (!in) { unreadable_.insert(p); continue; }
+        std::string line;
+        while (std::getline(in, line)) {
+          RemoteEvent e{};
+          if (!RemoteEvent::parse(line, e) || e.at / kDayMs != day || !e.kind) continue;
+          if (!remote.empty()) remote += ',';
+          remote += e.json();
         }
         if (in.bad()) unreadable_.insert(p);
       }
@@ -197,6 +217,7 @@ class Store {
              crashes.count, crashes.rows);
     if (crashes.errors) details += " Crash inventory read errors: " + std::to_string(crashes.errors) + ".";
     if (crashes.truncated) details += " Scan limit reached (512 entries or 256 recent reports).";
+    if (!remote.empty()) classes += ",\"remote_diagnostics\":[" + remote + "]";
     const std::string ver = safe_version(version) ? version : "unknown";
     std::string body = "{\"schema\":1,\"captured_utc_ms\":" + std::to_string(now) +
         ",\"environment\":{\"zan_version\":\"" + ver + "\",\"os\":\"" + os +
@@ -243,6 +264,7 @@ class Store {
   }
 
  private:
+  static int64_t stamp(const RemoteEvent& e) { return e.at; }
   static int64_t stamp(const Frame& f) { return f.at; }
   static int64_t stamp(const EngineEvent& e) { return e.utc_ms; }
   template<class Row>

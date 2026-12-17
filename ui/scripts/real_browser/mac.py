@@ -3,6 +3,8 @@ import ApplicationServices as AX
 import Quartz as Q
 import time
 
+import frame_intervals
+
 
 def attr(node, name):
     error, value = AX.AXUIElementCopyAttributeValue(node, name, None)
@@ -117,20 +119,22 @@ class DesktopInput:
         self.mouse(self.row_point(node), Q.kCGMouseButtonRight,
                    Q.kCGEventMouseMoved, Q.kCGEventRightMouseDown, Q.kCGEventRightMouseUp)
 
-    def drag(self, start, end):
+    def drag(self, start, end, *, steps=8):
         self.require_own_point(start)
         self.require_own_point(end)
         def send(kind, pos):
             event = Q.CGEventCreateMouseEvent(None, kind, pos, Q.kCGMouseButtonLeft)
             Q.CGEventPost(Q.kCGHIDEventTap, event)
+        began = frame_intervals.boundary()
         send(Q.kCGEventMouseMoved, start)
         send(Q.kCGEventLeftMouseDown, start)
         try:
-            for i in range(1, 9):
+            for i in range(1, steps + 1):
                 time.sleep(.025)
-                send(Q.kCGEventLeftMouseDragged, tuple(a + (b - a) * i / 8 for a, b in zip(start, end)))
+                send(Q.kCGEventLeftMouseDragged, tuple(a + (b - a) * i / steps for a, b in zip(start, end)))
         finally:
             send(Q.kCGEventLeftMouseUp, end)
+        return began
 
     def fill(self, node, value):
         # Native fields expose the same AXValue setter used by VoiceOver.

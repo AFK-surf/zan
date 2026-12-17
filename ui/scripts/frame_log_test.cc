@@ -114,4 +114,28 @@ int main() {
   store.clean(today + 7);
   assert(fs::is_empty(dir));
   assert(fs::exists(root / "unrelated.dmp"));
+
+  RemoteQueue<2> queue;
+  RemoteEvent starvation{ts, 2, 1, 3, 150000}, failure{ts, 3, 2, 4, 0}, e{};
+  assert(queue.push(starvation) && queue.push(failure));
+  assert(!queue.push(failure) && queue.lost() == 1);
+  assert(queue.pop(e) && e.row() == starvation.row());
+  store.append(e, ts);
+  assert(queue.push({ts, 0, 5, 5, 0}));
+  assert(queue.pop(e) && e.row() == failure.row());
+  store.append(e, ts);
+  assert(queue.pop(e) && e.kind == 5 && !queue.pop(e));
+  store.append(e, ts);
+  store.append(RemoteEvent{ts, 2, 0, 1, 100}, ts);
+  for (int kind : {3, 4}) store.append(RemoteEvent{ts, 1, kind, 3, 0}, ts);
+  assert(!RemoteEvent::parse(starvation.row() + "garbage", e));
+  assert(!RemoteEvent::parse("[123,3,6,4,0]", e));
+  assert(!RemoteEvent::parse("[123,0,1,3,-1]", e));
+  auto saved = snap();
+  for (auto name : {"slot_starvation", "encode_failed", "image_failed", "resize_failed", "restart_failed"})
+    assert(saved.body.find(name) != std::string::npos);
+  assert(saved.body.find("\"elapsed_us\":150000") != std::string::npos);
+  assert(saved.body.find("\"kind\":\"\"") == std::string::npos);
+  store.clean(today + 7);
+  assert(fs::is_empty(dir));
 }

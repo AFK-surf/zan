@@ -106,12 +106,33 @@ Run those tests alone with `python3 ui/scripts/real_browser_multiselect_test.py 
 
 `runtime.tsv` lists actions observed by the Pion test on fresh native mounts. The columns are status, fixture, role/name, occurrence, gesture and ordered direct methods. `local` means no request in that fixture. Historical gaps are not coverage. CI compares existing gaps with the base commit and checks the entire mounted inventory against the table on both desktop platforms.
 
-The production library runs all tab, Profile, restart and desktop checks. A separate test library records only surface, phase and method. A single extra launch exercises the receipt cases and local Settings controls. A `case_` row needs a matching input on the specified surface and the exact direct method sequence. A matching prefix is provisional. After the UI result, the reader rechecks the entire segment from the original offset before another input, or after browser shutdown for the final input. Replies and other surfaces cannot satisfy it. CI checks the trace marker is absent from the production binary. Packaged runs reject instrumented libraries.
+The production library runs all tab, Profile, restart and desktop checks. A separate test library records surface, phase and method in the action trace. A single extra launch exercises the receipt cases and local Settings controls. A `case_` row needs a matching input on the specified surface and the exact direct method sequence. A matching prefix is provisional. After the UI result, the reader rechecks the entire segment from the original offset before another input, or after browser shutdown for the final input. Replies and other surfaces cannot satisfy it. CI checks the trace marker is absent from the production binary. Packaged runs reject instrumented libraries.
 
 These checks measure mounted scenarios. They do not enumerate source sites, every native gesture or every dynamic branch.
 
 The drag receipt moves inactive Row 2 before Row 1, requires exactly `moveTab` and checks that Row 1 stays visible. The two navigation receipts cover Address Bar opening the command overlay and Reload sending a command. Both paths require a unique button inside the foreground window's Sidebar group. After focus moves to the native address field, the test types the loopback URL once and requires the exact value in the same focused window before Return. The original tab must show the server's title, then a fresh response at the same URL after Reload. Each action accepts only titles issued for requests received after its dispatch boundary, immediately before Return or the Reload click. Earlier responses arriving late do not count. Production checks run after search and window checks. Tracing reuses the single Profile launch.
 
-On CI desktop B, the same trace launch filters Settings by Chromium after sidebar navigation and before Profile creation. It presses each Browsing Data & Privacy row and Close Settings once. Each row must dismiss Settings and load its own Chromium document in the original window. The test closes only that new tab and checks the original tab, URL and title. Close Settings must leave the page set unchanged. The mounted Tester checks the four command arguments in memory. Browser traces still contain only the surface, phase and method.
+On CI desktop B, the same trace launch filters Settings by Chromium after sidebar navigation and before Profile creation. It presses each Browsing Data & Privacy row and Close Settings once. Each row must dismiss Settings and load its own Chromium document in the original window. The test closes only that new tab and checks the original tab, URL and title. Close Settings must leave the page set unchanged. The mounted Tester checks the four command arguments in memory. Action traces still contain only the surface, phase and method.
 
 In the first Settings panel, native pointer clicks select Shortcuts, About and General. The visible content cards must change in the original foreground window while the filter keeps focus. The test then presses Tab to move focus off the filter, clicks the unfocused filter, types Chromium, checks the exact value and filtered result, then clicks Clear and requires the empty focused field, no Clear button and restored Appearance card. The page set and native trace must stay unchanged. These five local actions produce no receipts.
+
+
+## Frame progress and crash evidence
+
+The macOS trace launch spreads the existing Row 2 drag over 48 moves at 25 ms
+intervals. The native frame log numbers sidebar lease returns in monotonic
+microseconds only in that build. From mouse down through the observed reorder,
+at least two distinct samples from one sidebar are required. A gap of 1 s or
+more, including either edge, fails. This measures the frame pipeline, not
+physical scanout. The gate prints timing and diagnostic counts before failing.
+Any slot shortage overlapping the drag fails, including one reported later.
+Outside the drag, a shortage lasting at least one second or two reports on
+one surface within one second fail. Isolated shorter reports remain in the
+log. Encoding, image binding, resize and restart failures fail every launch,
+including the recovery and Node navigation checks.
+
+Windows CI keeps only the failed fixture's Crashpad dumps and JSON summaries in
+`browser-crashes-win32-x64-<suite>-<attempt>` for three days. The summary includes
+exception code and thread when the minidump contains an exception stream.
+Artifacts are public. Use only synthetic profiles and fixtures. No collection
+runs for installed release candidates or successful checks.
