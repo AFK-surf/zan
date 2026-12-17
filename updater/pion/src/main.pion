@@ -104,6 +104,17 @@ fn dispatch(w : World, args : Array[String]) -> Result[String, String] {
     Ok(path + "\n")
   } else if sub == "inspect-delta" && n == 3 {
     Ok(marshal_delta_manifest(read_delta_manifest(args[2])?))
+  } else if sub == "sfx-extract" && n == 4 {
+    // What the installer stub does with a packed payload.
+    let file = fs_result(fs_ops::open_ro(args[2]))?
+    let quiet = SetupPipe::{ emit: fn(_line : String) -> Result[Unit, String] { Ok(()) }, cancelled: fn() -> Bool { false } }
+    let result = match read_sfx_trailer(file) {
+      Ok(t) => setup_extract_payload(w, file, t, args[3], quiet, false)
+      Err(e) => Err(e)
+    }
+    let _ = file.close()
+    result?
+    Ok("")
   } else if sub == "hash-file" && n == 3 {
     let digest = hash_bundle_file(w, args[2])?
     Ok(digest.sha256 + " " + digest.size.to_string() + "\n")

@@ -1,0 +1,8 @@
+{
+"001578b0fb3f1f2301dede00b292ca5c": [{"argv": ["tree-hash", "{tmp}/large-tar.gz/Zan", "darwin-arm64"], "outputs": {}, "rc": 0, "stderr": "", "stdout": "7e2a3631521e4428cbafbee24a287544d78e1d89b090e0cd94b5739f53a756c1\n"}],
+"1a06514039e95a1cce370d556bd4a72d": [{"argv": ["tree-hash", "{tmp}/large-zip/Zan", "win32-x64"], "outputs": {}, "rc": 0, "stderr": "", "stdout": "7e2a3631521e4428cbafbee24a287544d78e1d89b090e0cd94b5739f53a756c1\n"}],
+"3c2814cfcfa8944e8e85781b184c4bf3": [{"argv": ["tree-hash", "{tmp}/large-extract-tar.gz", "darwin-arm64"], "outputs": {}, "rc": 0, "stderr": "", "stdout": "7e2a3631521e4428cbafbee24a287544d78e1d89b090e0cd94b5739f53a756c1\n"}],
+"7dc9cb76952d2e79f19c046ec355e807": [{"argv": ["extract-archive", "zip", "{tmp}/large.zip", "{tmp}/large-extract-zip"], "outputs": {"3": {"digest": "034df51e3918f9a9fb7e56eb6bb8d029873642011f95783889a5a73a46434271"}}, "rc": 0, "stderr": "", "stdout": ""}],
+"820b2b7401dd0b2055e41b7547d2d891": [{"argv": ["tree-hash", "{tmp}/large-extract-zip", "win32-x64"], "outputs": {}, "rc": 0, "stderr": "", "stdout": "7e2a3631521e4428cbafbee24a287544d78e1d89b090e0cd94b5739f53a756c1\n"}],
+"a2c4d242b3b0e82e91362024b992a246": [{"argv": ["extract-archive", "tar.gz", "{tmp}/large.tar.gz", "{tmp}/large-extract-tar.gz"], "outputs": {"3": {"digest": "034df51e3918f9a9fb7e56eb6bb8d029873642011f95783889a5a73a46434271"}}, "rc": 0, "stderr": "", "stdout": ""}]
+}

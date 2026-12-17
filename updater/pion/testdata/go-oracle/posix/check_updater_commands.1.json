@@ -1,0 +1,5 @@
+{
+"10db230f27681178104f93a35ec78111": [{"argv": ["status", "--user-data-dir", "{tmp}/command-profile"], "outputs": {}, "rc": 0, "stderr": "", "stdout": "{\"state\":\"idle\"}\n"}],
+"ad7377375a1a7a86d49d9fcc3f7ee39e": [{"argv": ["apply", "--user-data-dir", "{tmp}/command-profile"], "outputs": {}, "rc": 2, "stderr": "", "stdout": ""}],
+"d1911f53aee19bc0a5280d1244e96100": [{"argv": ["status", "--user-data-dir", "{tmp}/command-profile"], "outputs": {}, "rc": 0, "stderr": "", "stdout": "{\n  \"state\": \"staged_app\",\n  \"currentVersion\": \"0.5.3\",\n  \"bundleVersion\": \"0.5.3\",\n  \"availableVersion\": \"0.5.4\",\n  \"layer\": \"delta\",\n  \"downloadedBytes\": 37,\n  \"fullArchiveBytes\": 163,\n  \"checkedAt\": \"2026-12-17T06:00:00Z\",\n  \"message\": \"Update ready\"\n}\n"}]
+}
