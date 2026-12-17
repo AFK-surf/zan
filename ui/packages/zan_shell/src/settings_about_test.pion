@@ -5,12 +5,14 @@ import "lg"
 import "ui"
 import "view"
 
+let about_update_error : String = "macOS App Translocation is running Zan from a read-only location. Quit Zan, drag Zan.app into /Applications, then reopen it and retry the update."
+
 fn about_snapshot(dark : Bool, update_state : String, ov_scope~ : String = "about", seq~ : Int = 1, open~ : Bool = true) -> String {
   let ready = update_state == "ready"
   let available = if ready { "0.3.7" } else { "" }
   let layer = if ready { "delta" } else { "" }
   let bytes = if ready { 18193000 } else { 0 }
-  let message = if update_state == "error" { "Could not reach the update server." } else { "" }
+  let message = if update_state == "error" { about_update_error } else { "" }
   "{\"windowId\":\"w-about\",\"darkMode\":\{dark},\"activeProfileId\":\"A\",\"activeSpaceId\":\"spA\",\"activeTabId\":1,\"activeUrl\":\"https://docs.example/\",\"sidebarWidth\":230,\"spaces\":[{\"id\":\"spA\",\"name\":\"Work\",\"profileId\":\"A\"}],\"tabs\":[{\"id\":1,\"title\":\"Docs\",\"url\":\"https://docs.example/\",\"spaceId\":\"spA\"}],\"updateStatus\":{\"state\":\"\{update_state}\",\"currentVersion\":\"0.3.6\",\"chromiumVersion\":\"160.0.8195.19\",\"availableVersion\":\"\{available}\",\"layer\":\"\{layer}\",\"downloadedBytes\":\{bytes},\"fullArchiveBytes\":220030000,\"savingsPercent\":\{if ready { 92 } else { 0 }},\"checkedAt\":\"2026-12-09T11:00:00Z\",\"message\":\"\{message}\"},\"overlay\":{\"open\":\{open},\"seq\":\{seq},\"intent\":\"settings\",\"scope\":\"\{ov_scope}\",\"initialQuery\":\"\"}}"
 }
 
@@ -469,7 +471,33 @@ fn rects_overlap(a : (Double, Double, Double, Double), b : (Double, Double, Doub
   a.0 < b.0 + b.2 - 0.5 && b.0 < a.0 + a.2 - 0.5 && a.1 < b.1 + b.3 - 0.5 && b.1 < a.1 + a.3 - 0.5
 }
 
-test "Settings About narrow 320pt/360pt/640pt: Updates, Local diagnostics, and Release Notes stay unclipped with 0.0pt License shift and zero contrast faults (Light+Dark)" {
+fn assert_about_error(t : ui::Tester, msg : String, viewport : Double, tag : String, multiline~ : Bool = false) -> Unit {
+  let upd_r = assert_word_unclipped(t, "Updates", tag)
+  let diag_r = assert_word_unclipped(t, "Local diagnostics", tag)
+  let rn_r = assert_word_unclipped(t, "Release Notes", tag)
+  let mut copies = 0
+  for word in t.drawn_words_found() {
+    let (d, _, _, txt, _) = word
+    if txt == msg {
+      copies += 1
+      let (_, ink_h) = ui::host_words_measure(txt, d.words_look, d.w, 1.0)
+      debug_assert(d.h + 0.5 >= ink_h && (!multiline || d.h > upd_r.3), "full wrapped error must fit")
+      debug_assert((d.x - upd_r.0).abs() < 0.5 && d.x + d.w <= viewport, "error aligned with Updates")
+      debug_assert(d.y >= upd_r.1 + upd_r.3 && d.y + d.h <= diag_r.1 && diag_r.1 < rn_r.1, "error between Updates and diagnostics")
+      let mut rules = 0
+      for n in t.semantics() {
+        if n.role == view::Role::Separator && n.rect.1 >= d.y + d.h && n.rect.1 < diag_r.1 {
+          rules += 1
+        }
+      }
+      debug_assert(rules == 1, "one separator below the complete update error")
+    }
+  }
+  debug_assert(copies == 1, "update error shown once")
+  t.assert_contrast(label=tag)
+}
+
+test "Settings About narrow 320pt/360pt/640pt: update errors wrap before diagnostics, other states keep License steady, and contrast passes (Light+Dark)" {
   with_zan_test_globals(fn() {
     let mut id = 18900
     for dark in [false, true] {
@@ -491,7 +519,7 @@ test "Settings About narrow 320pt/360pt/640pt: Updates, Local diagnostics, and R
           let avail = if st_name == "ready" || st_name == "downloading" || st_name == "installing" { "0.4.10" } else { "" }
           let dl = if st_name == "downloading" { 8400000 } else if st_name == "ready" { 18193000 } else { 0 }
           let total = if st_name == "downloading" { 20000000 } else if st_name == "ready" { 220030000 } else { 0 }
-          let msg = if st_name == "error" { "Couldn't check for updates." } else { "" }
+          let msg = if st_name == "error" { about_update_error } else { "" }
           store.apply_snapshot(parse_snapshot_json(
             "{\"windowId\":\"w-narrow\",\"darkMode\":\{dark},\"activeProfileId\":\"A\",\"activeSpaceId\":\"spA\",\"activeTabId\":1,\"activeUrl\":\"https://docs.example/\",\"sidebarWidth\":230,\"spaces\":[{\"id\":\"spA\",\"name\":\"Work\",\"profileId\":\"A\"}],\"tabs\":[{\"id\":1,\"title\":\"Docs\",\"url\":\"https://docs.example/\",\"spaceId\":\"spA\"}],\"updateStatus\":{\"state\":\"\{st_name}\",\"currentVersion\":\"0.4.9\",\"chromiumVersion\":\"160.0.8195.19\",\"availableVersion\":\"\{avail}\",\"layer\":\"delta\",\"downloadedBytes\":\{dl},\"fullArchiveBytes\":\{total},\"savingsPercent\":92,\"checkedAt\":\"2026-12-12T06:00:00Z\",\"message\":\"\{msg}\"},\"overlay\":{\"open\":true,\"seq\":1,\"intent\":\"settings\",\"scope\":\"about\",\"initialQuery\":\"\"}}",
           ))
@@ -514,12 +542,15 @@ test "Settings About narrow 320pt/360pt/640pt: Updates, Local diagnostics, and R
             let btn_r = assert_word_unclipped(t, "Retry", tag)
             debug_assert(!rects_overlap(upd_r, btn_r), "\{tag}: Updates label and Retry button overlap")
           }
+          if st_name == "error" {
+            assert_about_error(t, msg, w, tag, multiline=true)
+          }
           let (_, lic_y, _, _) = assert_word_unclipped(t, "License", tag)
           if base_lic_y < 0.0 {
             base_lic_y = lic_y
           }
           debug_assert(
-            lic_y == base_lic_y,
+            st_name == "error" || lic_y == base_lic_y,
             "\{tag}: License row shifted vertically (\{lic_y} vs \{base_lic_y})",
           )
           if st_name == "up-to-date" || st_name == "ready" || st_name == "error" {

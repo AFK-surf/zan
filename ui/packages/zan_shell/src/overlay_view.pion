@@ -159,8 +159,8 @@ fn ov_contains_ci(haystack : String, needle_lower : String) -> Bool {
 fn ov_looks_like_url(trimmed : String) -> Bool {
   let lo = ov_ascii_lower(trimmed)
   if lo.starts_with("http://") || lo.starts_with("https://") ||
-     lo.starts_with("chrome://") || lo.starts_with("file://") ||
-     lo.starts_with("about:") || lo.starts_with("localhost") {
+  lo.starts_with("chrome://") || lo.starts_with("file://") ||
+  lo.starts_with("about:") || lo.starts_with("localhost") {
     return true
   }
   !trimmed.contains(" ") && trimmed.contains(".")
@@ -193,10 +193,10 @@ fn ov_host_of(raw : String) -> String {
     }
     if safe_ascii {
       if end - start >= 4 &&
-         raw.code_unit_at(start).to_int() == 0x77 &&
-         raw.code_unit_at(start + 1).to_int() == 0x77 &&
-         raw.code_unit_at(start + 2).to_int() == 0x77 &&
-         raw.code_unit_at(start + 3).to_int() == 0x2E {
+      raw.code_unit_at(start).to_int() == 0x77 &&
+      raw.code_unit_at(start + 1).to_int() == 0x77 &&
+      raw.code_unit_at(start + 2).to_int() == 0x77 &&
+      raw.code_unit_at(start + 3).to_int() == 0x2E {
         start = start + 4
       }
       if end > start {
@@ -363,7 +363,7 @@ fn ov_builtin_actions(store : SidebarStore) -> Array[(String, String, String)] {
   let out : Array[(String, String, String)] = []
   for a in slot.v {
     let off = (otr && (a.0 == "space_theme" || a.0 == "import_arc" || a.0 == "pin_tab")) ||
-      (!can_window && a.0 == "new_window") || (!can_incognito && a.0 == "new_incognito_window")
+    (!can_window && a.0 == "new_window") || (!can_incognito && a.0 == "new_incognito_window")
     if !off { out.push(a) }
   }
   out
@@ -925,8 +925,8 @@ fn ov_build_command_bar_items(store : SidebarStore) -> Array[proto::CommandBarIt
     let mut sp_idx = 0
     for sp in snap.spaces {
       if ql != "" &&
-        (ql == "spaces" || ov_contains_ci(sp.name, ql) || ov_contains_ci("switch space " + sp.name, ql)) &&
-        out.length() < non_action_limit {
+      (ql == "spaces" || ov_contains_ci(sp.name, ql) || ov_contains_ci("switch space " + sp.name, ql)) &&
+      out.length() < non_action_limit {
         let accent = zan_space_accent_of(sp, sp_idx)
         out.push(proto::CommandBarItem::{
           kind: proto::CommandKind::SwitchSpace,
@@ -1062,7 +1062,7 @@ fn ov_execute_command_bar_item(store : SidebarStore, item : proto::CommandBarIte
       (store.invoke)("openCommandOverlay", json_obj_overlay("settings", "all"))
     }
     proto::CommandKind::Action =>
-      ov_execute_action_id(store, item.id)
+    ov_execute_action_id(store, item.id)
   }
 }
 
@@ -1083,9 +1083,9 @@ fn ov_lookup_space_meta(spaces : Array[SpaceItem], space_id : String) -> (String
 
 fn ov_tab_search_result_same(a : proto::TabSearchResult, b : proto::TabSearchResult) -> Bool {
   if a.open_items.length() != b.open_items.length() ||
-     a.closed_items.length() != b.closed_items.length() ||
-     a.total_open != b.total_open ||
-     a.total_closed != b.total_closed {
+  a.closed_items.length() != b.closed_items.length() ||
+  a.total_open != b.total_open ||
+  a.total_closed != b.total_closed {
     return false
   }
   let mut i = 0
@@ -1362,11 +1362,11 @@ fn build_zan_settings_extra_general(
               let prev = store.theme_override.untracked()
               store.theme_override.set(key)
               if key == "dark" {
-                lg::set_dark(Some(true))  // theme-global-ok: the person's app-wide Theme choice in Settings
+                lg::set_dark(Some(true)) // theme-global-ok: the person's app-wide Theme choice in Settings
               } else if key == "light" {
-                lg::set_dark(Some(false))  // theme-global-ok: the person's app-wide Theme choice in Settings
+                lg::set_dark(Some(false)) // theme-global-ok: the person's app-wide Theme choice in Settings
               } else if prev == "dark" || prev == "light" {
-                lg::set_dark(None)  // theme-global-ok: the person's app-wide Theme choice in Settings
+                lg::set_dark(None) // theme-global-ok: the person's app-wide Theme choice in Settings
               }
             },
             "Theme: ",
@@ -1781,7 +1781,7 @@ fn build_zan_settings_extra_general(
                 let _ = shell_ui::sk_avatar(face, fn() { if renaming() { se.name.text() } else { sp_now().name } }, ground,
                   active_by=is_active_space, mark_by=fn() {
                     if renaming() || editing() && (se.picker.get() != 0 || se.busy.get()) { se.icon.get() } else { sp_now().icon }
-                  })
+                })
               })
             })
             row.show(renaming, at_once=true, fn(ed : view::View) -> Unit {
@@ -2252,6 +2252,10 @@ fn ov_update_status_label(u : UpdateStatusState) -> String {
 
 fn build_zan_settings_extra_about(parent : view::View, store : SidebarStore, q : () -> String) -> Unit {
   let kw = "local diagnostics; preview export; diagnostics diagnostic export slow frames about software update updates check restart download version chromium changelog release notes what's new whats new"
+  let has_reason = fn() -> Bool {
+    let u = store.update_status.get()
+    u.state == "error" && u.message != ""
+  }
   let status_label = fn() -> String {
     ov_update_status_label(store.update_status.get())
   }
@@ -2265,8 +2269,8 @@ fn build_zan_settings_extra_about(parent : view::View, store : SidebarStore, q :
         "Update " + ver + "ready. Restart to apply."
       }
       if u.message != "" && !u.message.starts_with("Update ") { base_msg + " Last check: " + u.message } else { base_msg }
-    } else if u.state == "error" && u.message != "" {
-      u.message
+    } else if u.state == "error" {
+      ""
     } else if u.state == "downloading" {
       let ver = if u.available_version != "" { " v" + u.available_version } else { "" }
       if u.total_bytes > 0L {
@@ -2288,6 +2292,10 @@ fn build_zan_settings_extra_about(parent : view::View, store : SidebarStore, q :
     let ww = parent.window_w()
     ww > 96.0 && ww < 700.0
   }
+  // Give the explanation room between About's groups in the full-width layout.
+  let _ = parent.gap(view::Live::By(fn() {
+    if has_reason() && !stack_chromium() { shell_ui::SP_6 } else { shell_ui::SP_24 }
+  }))
   shell_ui::shell_settings_group_dyn(
     parent,
     "Software Update",
@@ -2403,6 +2411,11 @@ fn build_zan_settings_extra_about(parent : view::View, store : SidebarStore, q :
         group=1,
         whole=true,
       )
+      g.show(has_reason, at_once=true, fn(reason : view::View) -> Unit {
+        // Align with the row label after its 16pt inset, 24pt icon and 12pt gap.
+        let _ = reason.padding(view::Live::Is((52.0, 0.0, 16.0, 6.0))).rigid()
+        <ui::Text in={reason} size={shell_ui::TX_FOOTNOTE} wrap lines={0} color_by=>{lg::surface_in(reason).ink_secondary} text_by=>{store.update_status.get().message} />
+      })
       shell_ui::shell_settings_rule(g)
       build_diagnostics_row(g, store)
       shell_ui::shell_settings_rule(g)
@@ -2458,10 +2471,10 @@ fn ov_omni_cat_id(cat : proto::OmniSuggestCategory) -> Int {
 
 fn ov_omni_suggest_same(a : proto::OmniSuggestState, b : proto::OmniSuggestState) -> Bool {
   if a.open != b.open ||
-     a.query != b.query ||
-     a.selected != b.selected ||
-     a.touched != b.touched ||
-     a.items.length() != b.items.length() {
+  a.query != b.query ||
+  a.selected != b.selected ||
+  a.touched != b.touched ||
+  a.items.length() != b.items.length() {
     return false
   }
   let mut i = 0
@@ -2469,14 +2482,14 @@ fn ov_omni_suggest_same(a : proto::OmniSuggestState, b : proto::OmniSuggestState
     let x = a.items[i]
     let y = b.items[i]
     if ov_omni_cat_id(x.category) != ov_omni_cat_id(y.category) ||
-       x.title != y.title ||
-       x.url != y.url ||
-       x.subtitle != y.subtitle ||
-       x.badge_label != y.badge_label ||
-       x.section_title != y.section_title ||
-       x.tab_id != y.tab_id ||
-       x.visits != y.visits ||
-       x.score != y.score {
+    x.title != y.title ||
+    x.url != y.url ||
+    x.subtitle != y.subtitle ||
+    x.badge_label != y.badge_label ||
+    x.section_title != y.section_title ||
+    x.tab_id != y.tab_id ||
+    x.visits != y.visits ||
+    x.score != y.score {
       return false
     }
     i = i + 1
@@ -2770,7 +2783,7 @@ pub fn build_overlay_view(root : view::View, store : SidebarStore) -> Unit {
       return true
     }
     if (k.code == ui::key_of_char('z') && held == (cmd | ui::mod_shift_key)) ||
-       (!mac && k.code == ui::key_of_char('y') && held == ui::mod_ctrl) {
+    (!mac && k.code == ui::key_of_char('y') && held == ui::mod_ctrl) {
       step_omni_undo(true)
       return true
     }
@@ -3109,7 +3122,7 @@ pub fn build_overlay_view(root : view::View, store : SidebarStore) -> Unit {
   // 4. Zan Tahoe Settings panel (`intent == "settings"`).
   let settings_tab = signals::signal(
     if store.overlay_intent.untracked() == "settings" &&
-       store.overlay_scope.untracked() == "about" {
+    store.overlay_scope.untracked() == "about" {
       shell_ui::SETTINGS_TAB_ABOUT
     } else {
       shell_ui::SETTINGS_TAB_GENERAL
@@ -3236,20 +3249,20 @@ pub fn build_overlay_view(root : view::View, store : SidebarStore) -> Unit {
         fn() { let tab = settings_tab.get(); (tab == shell_ui::SETTINGS_TAB_GENERAL || tab == shell_ui::SETTINGS_TAB_BOOSTS) && store.status_notice.get() != "" },
         at_once=true,
         fn(wrap : view::View) -> Unit {
-        let _ = wrap.padding(view::Live::Is((20.0, 0.0, 20.0, 8.0))).rigid()
-        let _ = wrap.box(fn(nb : view::View) -> Unit {
-          let _ = nb
-          .padding(view::Live::Is((12.0, 8.0, 12.0, 8.0)))
-          .radius(view::Live::Is(10.0))
-          .ground(view::Live::By(fn() { lg::surface_in(nb).card_secondary }))
-          .edge(view::Live::By(fn() { (lg::hairline_w, lg::surface_in(nb).separator) }))
-          let _ = <ui::Text
-            in={nb}
-            size={12.0}
-            color_by=>{lg::surface_in(nb).warning}
-            text_by=>{store.status_notice.get()}
-          />
-        })
+          let _ = wrap.padding(view::Live::Is((20.0, 0.0, 20.0, 8.0))).rigid()
+          let _ = wrap.box(fn(nb : view::View) -> Unit {
+            let _ = nb
+            .padding(view::Live::Is((12.0, 8.0, 12.0, 8.0)))
+            .radius(view::Live::Is(10.0))
+            .ground(view::Live::By(fn() { lg::surface_in(nb).card_secondary }))
+            .edge(view::Live::By(fn() { (lg::hairline_w, lg::surface_in(nb).separator) }))
+            let _ = <ui::Text
+              in={nb}
+              size={12.0}
+              color_by=>{lg::surface_in(nb).warning}
+              text_by=>{store.status_notice.get()}
+            />
+          })
       })
     }),
     on_escape=Some(fn() -> Bool {
@@ -3272,9 +3285,9 @@ pub fn build_overlay_view(root : view::View, store : SidebarStore) -> Unit {
         return true
       }
       if cancel_ime(store.rename_profile_field) ||
-         cancel_ime(store.new_profile_field) ||
-         cancel_ime(store.new_space_field) ||
-         cancel_ime(store.new_folder_field) {
+      cancel_ime(store.new_profile_field) ||
+      cancel_ime(store.new_space_field) ||
+      cancel_ime(store.new_folder_field) {
         return true
       }
       // 2. Dismiss active inline sub-forms before closing the entire Settings dialog.
