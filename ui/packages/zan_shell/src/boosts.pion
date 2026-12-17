@@ -104,17 +104,17 @@ fn boost_method(method : String) -> Bool {
 /// Omitting customCss preserves saved CSS. An explicit empty string clears it.
 pub fn json_obj_boost(b : BoostItem, css~ : Bool = true) -> String {
   let sb = StringBuilder()
-  jw_key(sb, "host"); json::write(sb, b.host)
-  jw_key(sb, "enabled"); json::write(sb, b.enabled)
-  jw_key(sb, "colorHex"); json::write(sb, b.color_hex)
-  jw_key(sb, "colorContrast"); json::write(sb, b.color_contrast)
-  jw_key(sb, "colorLightness"); json::write(sb, b.color_lightness)
-  jw_key(sb, "invert"); json::write(sb, b.invert)
-  jw_key(sb, "fontFamily"); json::write(sb, b.font_family)
-  jw_key(sb, "fontSizePct"); json::write(sb, b.font_size_pct)
-  jw_key(sb, "textCase"); json::write(sb, b.text_case)
+  jw_field(sb, "host", b.host)
+  jw_field(sb, "enabled", b.enabled)
+  jw_field(sb, "colorHex", b.color_hex)
+  jw_field(sb, "colorContrast", b.color_contrast)
+  jw_field(sb, "colorLightness", b.color_lightness)
+  jw_field(sb, "invert", b.invert)
+  jw_field(sb, "fontFamily", b.font_family)
+  jw_field(sb, "fontSizePct", b.font_size_pct)
+  jw_field(sb, "textCase", b.text_case)
   jw_key(sb, "zappedSelectors"); json::write_array(sb, b.zapped_selectors)
-  if css { jw_key(sb, "customCss"); json::write(sb, b.custom_css) }
+  if css { jw_field(sb, "customCss", b.custom_css) }
   jw_end(sb)
 }
 

@@ -426,23 +426,17 @@ fn build_batch_menu_body(
 ///| A whole batch for a host that runs one (`batchTabs`): the op, every id as selected, and where it was selected.
 fn json_batch_tabs(op : String, bt : BatchTarget, folder : Option[String], to_space~ : Option[String] = None) -> String {
   let sb = StringBuilder()
-  jw_key(sb, "op")
-  json::write(sb, op)
+  jw_field(sb, "op", op)
   jw_key(sb, "ids")
   json::write_array(sb, bt.ids)
-  jw_key(sb, "window")
-  json::write(sb, bt.window)
-  jw_key(sb, "profile")
-  json::write(sb, bt.profile)
-  jw_key(sb, "space")
-  json::write(sb, bt.space)
+  jw_field(sb, "window", bt.window)
+  jw_field(sb, "profile", bt.profile)
+  jw_field(sb, "space", bt.space)
   if folder is Some(f) {
-    jw_key(sb, "folderId")
-    json::write(sb, f)
+    jw_field(sb, "folderId", f)
   }
   if to_space is Some(sp) {
-    jw_key(sb, "toSpace")
-    json::write(sb, sp)
+    jw_field(sb, "toSpace", sp)
   }
   jw_end(sb)
 }
