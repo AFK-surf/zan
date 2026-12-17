@@ -852,3 +852,24 @@ test "top_toolbar closes the site overlay before opening the extension bubble" {
     t.dispose()
   })
 }
+
+test "top_toolbar leadingSeamInset keeps first button aligned at card left edge across claimed/unclaimed states" {
+  with_zan_test_globals(fn() {
+    // Unclaimed docked left sidebar: top_container at x=240, width=760, leadingSeamInset=0 -> lead=8 -> Back button at window x=248.
+    let unclaimed = tt_must_parse(tt_sample_snapshot(false, true, 0, 0, ",\"leadingSeamInset\":0"))
+    let t0 = ui::Tester::tree(fn(root) { build_top_toolbar_surface(root, signals::signal(unclaimed), fn(_, _) { () }) }, w=760.0, h=40.0, theme=lg::ui_theme)
+    t0.draw()
+    let (bx0, _, _, _) = t0.get(.Button, label="Back").rect
+    t0.dispose()
+    // Claimed docked left sidebar: top_container shifts right by 8 DIP (x=248, width=752), leadingSeamInset=8 -> lead=0 -> Back button still at window x=248.
+    let claimed = tt_must_parse(tt_sample_snapshot(false, true, 0, 0, ",\"leadingSeamInset\":8"))
+    let t1 = ui::Tester::tree(fn(root) { build_top_toolbar_surface(root, signals::signal(claimed), fn(_, _) { () }) }, w=752.0, h=40.0, theme=lg::ui_theme)
+    t1.draw()
+    let (bx1, _, _, _) = t1.get(.Button, label="Back").rect
+    t1.dispose()
+    let win_x0 = 240.0 + bx0
+    let win_x1 = 248.0 + bx1
+    debug_assert((win_x0 - 248.0).abs() <= 0.5, "unclaimed first button window x expected 248, got " + win_x0.to_string())
+    debug_assert((win_x1 - win_x0).abs() <= 0.5, "claimed first button window x must match unclaimed: claimed=" + win_x1.to_string() + " unclaimed=" + win_x0.to_string())
+  })
+}

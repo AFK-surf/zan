@@ -57,6 +57,19 @@ SidebarSide ChosenSidebarSideForBrowser(const BrowserWindowInterface* browser);
 SidebarSide SidebarSideForBrowser(const BrowserWindowInterface* browser);
 bool IsSidebarOnRightForBrowser(const BrowserWindowInterface* browser);
 
+// Frame gap (DIP) transferred from MultiContentsView's leading inset to
+// VerticalTabStripRegionView while the docked left Arc sidebar owns the seam.
+void SetDockedSidebarClaimedGapForBrowser(const BrowserWindowInterface* browser,
+                                          int gap_dip);
+int DockedSidebarClaimedGapForBrowser(const BrowserWindowInterface* browser);
+// Live query into MultiContentsView::drop_target_view_->GetVisible() (no cached
+// visibility flag). Cleared when MultiContentsView or the browser tears down.
+void SetDropTargetVisibleQueryForBrowser(
+    const BrowserWindowInterface* browser,
+    base::RepeatingCallback<bool()> query);
+bool IsMultiContentsDropTargetVisibleForBrowser(
+    const BrowserWindowInterface* browser);
+
 uint64_t RegisterShortcutHandler(const BrowserWindowInterface* browser,
                                  ShortcutHandler handler);
 void UnregisterShortcutHandler(const BrowserWindowInterface* browser,

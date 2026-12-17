@@ -103,6 +103,8 @@ class ZanShellView : public views::View,
 #endif
   void SetToolbarHeightInset(int toolbar_height);
   void SetCaptionWidthInset(int caption_width);
+  void SetTrailingSeamInsetDip(int inset_dip);
+  int trailing_seam_inset_dip() const { return trailing_seam_inset_dip_; }
   void SetFlyoutLayoutActive(bool active, ShadowFrameView* shadow);
   bool flyout_layout_active() const { return flyout_layout_active_; }
   int GetFlyoutWindowInset() const;
@@ -177,6 +179,7 @@ class ZanShellView : public views::View,
   // The adjacent toolbar also anchors toasts. It is not sidebar padding.
   int adjacent_toolbar_height_ = 0;
   int leading_caption_inset_ = 0;
+  int trailing_seam_inset_dip_ = 0;
   bool flyout_layout_active_ = false;
   int flyout_top_corner_radius_dip_ = 0;
   int flyout_bottom_corner_radius_dip_ = 0;

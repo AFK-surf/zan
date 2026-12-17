@@ -129,6 +129,17 @@ int main() {
   Expect(SidebarResizeBarColor(0x1C1C1E) == 0x73FFFFFFu, "light bar on dark frame");
   Expect(BlendSidebarResizeBar(0x73000000u, 0xFFFFFF) == 0xFF8C8C8Cu, "blend");
 
+  // Claimed seam: the docked resize strip narrows to 4 DIP hugging the web card
+  // (outside ZanShellView) and draws a 2 DIP centered bar `[1, 3)` clear of both sides.
+  // An unclaimed 4 DIP strip still draws none.
+  const SidebarResizeBar claimed_4 = ComputeSidebarResizeBar(4, 700, true);
+  Expect(claimed_4.x == 1 && claimed_4.w == 2 && claimed_4.y == 8 && claimed_4.h == 684,
+         "claimed 4 DIP strip draws 2 DIP centered bar [1,3)", claimed_4.x, claimed_4.w);
+  Expect(ComputeSidebarResizeBar(4, 700, false).empty(),
+         "unclaimed 4 DIP strip still draws none");
+  Expect(ComputeSidebarResizeBar(3, 700, true).empty(),
+         "claimed 3 DIP strip too thin for 2 DIP bar");
+
   std::printf("SIDEBAR_RESIZE_POLICY_TEST_OK (%d assertions passed, weakest contrast %.2f at #%06X)\n",
               g_checks, weakest, weakest_rgb);
   return 0;

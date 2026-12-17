@@ -6256,6 +6256,9 @@ base::DictValue ZanInvarSidebar::BuildSnapshot() const {
   snap.Set("faviconScope", GetFaviconScopeKey());
   snap.Set("topInset", top_inset_);
   snap.Set("leadingInset", leading_inset_);
+  if (shell_view_) {
+    snap.Set("trailingSeamInset", shell_view_->trailing_seam_inset_dip());
+  }
   BrowserView* host_bv =
       browser_ ? BrowserView::GetBrowserViewForBrowser(browser_) : nullptr;
   snap.Set("darkMode", IsHostDark(host_bv));

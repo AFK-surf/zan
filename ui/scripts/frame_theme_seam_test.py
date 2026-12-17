@@ -272,6 +272,28 @@ int main() {
   for (int i : {0, 1, 7, 256, 1024, 256 * 256 - 1}) {
     std::printf("PG %d %u\n", i, zan::ArgbA(pg[static_cast<size_t>(i)]));
   }
+  // Claimed-seam 3-segment boundary parity on a 1000x760 window:
+  // ZanShellView [0, 244) | resize_area_ [244, 248) | MultiContentsView [248, 1000).
+  constexpr double kW = 1000.0, kH = 760.0;
+  for (int dark = 0; dark <= 1; ++dark) {
+    const auto stops = zan::BuildPaperGradientStops(dark != 0);
+    for (int wy : {4, 380, 756}) {
+      for (int wx : {243, 244, 247, 248}) {
+        double nx = wx / (kW - 1.0), ny = wy / (kH - 1.0);
+        uint32_t c = zan::EvaluatePaperGradientArgb(stops, nx, ny);
+        std::printf("CS %d %d %d %u %u %u\n", dark, wx, wy,
+                    zan::ArgbR(c), zan::ArgbG(c), zan::ArgbB(c));
+      }
+    }
+  }
+  for (int wy : {4, 380, 756}) {
+    for (int wx : {243, 244, 247, 248}) {
+      double nx = wx / (kW - 1.0), ny = wy / (kH - 1.0);
+      uint32_t c = zan::EvaluateFrameThemeGradientArgb(s3, nx, ny);
+      std::printf("CS3 %d %d %u %u %u\n", wx, wy,
+                  zan::ArgbR(c), zan::ArgbG(c), zan::ArgbB(c));
+    }
+  }
   return 0;
 }
 """
@@ -312,6 +334,20 @@ int main() {
         elif tag == "PG":
             idx, a = map(int, parts[1:])
             assert a == pg_pion[idx], f"Paper grain mismatch at {idx}: cpp={a} pion={pg_pion[idx]}"
+            checked += 1
+        elif tag == "CS":
+            dark, wx, wy, r, g, b = map(int, parts[1:])
+            pr, pg_, pb = pion_eval_paper(paper_stops[dark], wx / 999.0, wy / 759.0)
+            assert max(abs(r - pr), abs(g - pg_), abs(b - pb)) <= 1, (
+                f"Claimed-seam Paper mismatch dark={dark} ({wx},{wy}): cpp=({r},{g},{b}) pion=({pr},{pg_},{pb})"
+            )
+            checked += 1
+        elif tag == "CS3":
+            wx, wy, r, g, b = map(int, parts[1:])
+            pr, pg_, pb = pion_eval_custom(stops3, wx / 999.0, wy / 759.0)
+            assert max(abs(r - pr), abs(g - pg_), abs(b - pb)) <= 1, (
+                f"Claimed-seam 3-stop mismatch ({wx},{wy}): cpp=({r},{g},{b}) pion=({pr},{pg_},{pb})"
+            )
             checked += 1
     assert checked > 100
     return checked

@@ -297,6 +297,8 @@ pub struct SidebarSnapshot {
   pub sidebar_origin_y : Int
   pub top_inset : Int
   pub leading_inset : Int
+  ///| Extra DIPs the docked sidebar surface extends past the row area into the card seam (0 on older engines or flyout).
+  pub trailing_seam_inset : Int
   pub overlay : OverlayState
   pub omnibox_seq : Int
   pub omnibox_query : String
@@ -360,6 +362,7 @@ pub fn SidebarSnapshot::empty() -> SidebarSnapshot {
     sidebar_origin_y: 0,
     top_inset: 0,
     leading_inset: 0,
+    trailing_seam_inset: 0,
     overlay: OverlayState::closed(),
     omnibox_seq: 0,
     omnibox_query: "",
@@ -1129,6 +1132,7 @@ pub fn parse_snapshot_packet(raw : String) -> SnapshotPacket {
   let mut sidebar_origin_y = 0
   let mut top_inset = 0
   let mut leading_inset = 0
+  let mut trailing_seam_inset = 0
   let mut overlay = OverlayState::closed()
   let mut omnibox_seq = 0
   let mut omnibox_query = ""
@@ -1195,6 +1199,7 @@ pub fn parse_snapshot_packet(raw : String) -> SnapshotPacket {
     else if sj_key_eq(j, "sidebarOriginY") { sidebar_origin_y = sj_read_int(j, 0) }
     else if sj_key_eq(j, "topInset") { top_inset = sj_read_int(j, 0) }
     else if sj_key_eq(j, "leadingInset") { leading_inset = sj_read_int(j, 0) }
+    else if sj_key_eq(j, proto::SNAP_KEY_TRAILING_SEAM_INSET) { trailing_seam_inset = sj_read_int(j, 0) }
     else if sj_key_eq(j, "overlay") {
       let (ov, menu) = sj_parse_overlay(j)
       overlay = ov
@@ -1280,7 +1285,7 @@ pub fn parse_snapshot_packet(raw : String) -> SnapshotPacket {
     top_toolbar_visible, sidebar_expand_on_hover, little_zan_external_links, split_active, sidebar_width, sidebar_presentation, sidebar_mode, sidebar_side,
     window_width, window_height, sidebar_origin_x, sidebar_origin_y,
     top_toolbar_preferred_visible: top_toolbar_preferred_visible.unwrap_or(top_toolbar_visible), top_toolbar_requires_own_window,
-    top_inset, leading_inset, overlay, omnibox_seq, omnibox_query, omnibox_matches,
+    top_inset, leading_inset, trailing_seam_inset, overlay, omnibox_seq, omnibox_query, omnibox_matches,
     extensions, update_status, downloads, profiles, spaces, favorites, folders,
     archived_total_count: if has_archived_total { archived_total } else { archived_tabs.length() },
     archived_tabs, tabs, arc_card, arc_progress,
@@ -1855,6 +1860,7 @@ pub struct SidebarStore {
   pub composed : signals::Signal[Bool]
   pub top_inset : signals::Signal[Int]
   pub leading_inset : signals::Signal[Int]
+  pub trailing_seam_inset : signals::Signal[Int]
   pub last_synced_url : signals::Ref[String]
   pub url_field : ui::Field
   pub invoke : (String, String) -> Unit
@@ -2207,6 +2213,7 @@ pub fn SidebarStore::new(
     composed: signals::signal(false),
     top_inset: signals::signal(0),
     leading_inset: signals::signal(0),
+    trailing_seam_inset: signals::signal(0),
     last_synced_url: signals::ref_new(""),
     url_field: ui::Field::new(),
     invoke,
@@ -3665,6 +3672,7 @@ fn SidebarStore::apply_snapshot_inner(self : SidebarStore, snap : SidebarSnapsho
   if snap.leading_inset > 0 {
     self.leading_inset.set(snap.leading_inset)
   }
+  self.trailing_seam_inset.set(if snap.trailing_seam_inset > 0 { snap.trailing_seam_inset } else { 0 })
   let shown = if snap.active_url == "chrome://newtab/" || snap.active_url == "about:blank" {
     ""
   } else {
@@ -3734,6 +3742,26 @@ fn SidebarStore::apply_snapshot_inner(self : SidebarStore, snap : SidebarSnapsho
 pub fn SidebarStore::apply_insets(self : SidebarStore, top : Int, leading : Int) -> Unit {
   self.top_inset.set(top)
   self.leading_inset.set(leading)
+}
+
+/// Active trailing seam width (DIP) extending the docked sidebar surface past
+/// the row area into the card gap; 0 when floating or on hosts that do not claim
+/// the gap. Everything except the scrollbar treats sidebar width as
+/// `window_w() - effective_trailing_seam()`.
+pub fn SidebarStore::effective_trailing_seam(self : SidebarStore) -> Double {
+  if self.sidebar_pinned.get() {
+    let v = self.trailing_seam_inset.get()
+    if v > 0 { v.to_double() } else { 0.0 }
+  } else {
+    0.0
+  }
+}
+
+/// Effective sidebar content width excluding the claimed trailing card seam.
+/// Every sidebar-surface layout breakpoint and overlay width calculation must
+/// read through this helper instead of raw `window_w()`.
+pub fn SidebarStore::sidebar_content_w(self : SidebarStore, v : view::View) -> Double {
+  v.window_w() - self.effective_trailing_seam()
 }
 
 pub fn SidebarStore::submit_url_text(self : SidebarStore, raw : String) -> Unit {

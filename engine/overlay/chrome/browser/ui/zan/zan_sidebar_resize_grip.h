@@ -49,6 +49,12 @@ class SidebarResizeGrip : public views::View,
   SidebarResizeGrip& operator=(const SidebarResizeGrip&) = delete;
   ~SidebarResizeGrip() override;
 
+  // True on a docked kStrip narrowed to 4 DIP beside the web card when the
+  // frame gap is claimed: paints the 2 DIP docked frame-color bar centered in
+  // the strip (`[1, 3)`).
+  void SetSeamClaimed(bool claimed);
+  bool seam_claimed() const { return seam_claimed_; }
+
   // views::View:
   bool GetCanProcessEventsWithinSubtree() const override;
   ui::Cursor GetCursor(const ui::MouseEvent& event) override;
@@ -111,6 +117,7 @@ class SidebarResizeGrip : public views::View,
       this};
   bool hovered_ = false;
   bool docked_ = false;
+  bool seam_claimed_ = false;
   bool shown_ = false;
   base::OneShotTimer show_delay_;
   base::OneShotTimer after_layout_;

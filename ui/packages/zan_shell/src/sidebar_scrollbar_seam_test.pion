@@ -1,0 +1,319 @@
+import "lg"
+import "proto"
+import "ui"
+import "view"
+
+fn build_30_tab_sidebar_json(dark : Bool, trailing_seam : Option[Int], presentation~ : String = "pinned") -> String {
+  let sb = StringBuilder::new()
+  sb.write_string("{\"windowId\":\"seam-test\",\"activeProfileId\":\"Default\",\"activeSpaceId\":\"sp-0\",\"activeTabId\":5,\"activeUrl\":\"data:text/html,Reference%20Notes%205\",\"canGoBack\":true,\"canGoForward\":false,\"topToolbarVisible\":false,\"sidebarWidth\":240,\"sidebarPresentation\":\"\{presentation}\",\"topInset\":0,\"leadingInset\":72,\"darkMode\":\{dark}")
+  match trailing_seam {
+    Some(s) => sb.write_string(",\"\{proto::SNAP_KEY_TRAILING_SEAM_INSET}\":\{s}")
+    None => ()
+  }
+  sb.write_string(",\"spaces\":[{\"id\":\"sp-0\",\"name\":\"Default\",\"profileId\":\"Default\"}],\"tabs\":[")
+  let mut i = 1
+  while i <= 30 {
+    if i > 1 { sb.write_string(",") }
+    sb.write_string("{\"id\":\{i},\"title\":\"Reference Notes \{i}\",\"url\":\"data:text/html,Reference%20Notes%20\{i}\",\"spaceId\":\"sp-0\",\"pinned\":false}")
+    i = i + 1
+  }
+  sb.write_string("]}")
+  sb.to_string()
+}
+
+fn find_vertical_scrollbar_thumb(t : ui::Tester) -> Option[(Double, Double, Double, Double)] {
+  for card in t.drawn() {
+    if (card.w - 3.0).abs() < 0.1 && card.h >= 28.0 && (card.radius - 1.5).abs() < 0.1 && card.alpha > 0.05 {
+      return Some((card.x, card.y, card.w, card.h))
+    }
+  }
+  None
+}
+
+test "Sidebar scrollbar seam: claimed 9pt seam places thumb at [card-7, card-4] without moving rows or clipping shadow; seamless matches main (Light+Dark)" {
+  with_zan_test_globals(fn() {
+    for dark in [false, true] {
+      let tone = if dark { "dark" } else { "light" }
+
+      // 1. Legacy engine / seamless (surface w=235, card_left=248):
+      //    matches main verbatim: inset = base + SP_2 = 4pt (thumb [228, 231]),
+      //    near = base + SP_2 = 14pt -> wake boundary x = 235 - 14 = 221:
+      //    x=219 must NOT wake; x=223 MUST wake at [228, 231], row right == 233.
+      let legacy_store = SidebarStore::new(101, fn(_, _) { () }, fn(_, _, _, _) { () })
+      legacy_store.apply_snapshot(parse_snapshot_json(build_30_tab_sidebar_json(dark, None)))
+      let t_legacy = ui::Tester::tree(fn(root) { build_sidebar_view(root, legacy_store) }, w=235.0, h=760.0, theme=lg::ui_theme)
+      t_legacy.run_for(250.0)
+      t_legacy.move_to(219.0, 360.0)
+      t_legacy.run_for(250.0)
+      debug_assert(find_vertical_scrollbar_thumb(t_legacy) is None, "\{tone} legacy x=219 must not wake scrollbar (near=base+2=14)")
+      t_legacy.move_to(223.0, 360.0)
+      t_legacy.run_for(250.0)
+      let (lrx, _, lrw, _) = t_legacy.get(view::Role::Button, label="Reference Notes 5").rect
+      let legacy_row_right = lrx + lrw
+      debug_assert((legacy_row_right - 233.0).abs() < 0.5, "\{tone} legacy row right expected 233.0, got \{legacy_row_right}")
+      let (lt_x, _, lt_w, _) = match find_vertical_scrollbar_thumb(t_legacy) {
+        Some(r) => r
+        None => { debug_assert(false, "\{tone} legacy scrollbar thumb not woken at x=223"); (0.0, 0.0, 0.0, 0.0) }
+      }
+      debug_assert((lt_x - 228.0).abs() < 0.5 && (lt_x + lt_w - 231.0).abs() < 0.5, "\{tone} legacy thumb expected [228,231], got [\{lt_x},\{lt_x + lt_w}]")
+      t_legacy.assert_shadow_clip(sigma=2.5, include_viewport=true, label="sidebar-seam-legacy-\{tone}")
+      debug_assert(t_legacy.contrast_faults().length() == 0, "\{tone} legacy contrast_faults == 0")
+
+      // 2. New engine with claimed 9pt seam (region=248, 4pt resize strip [244,248), surface w=244):
+      //    scroll_host extends 4pt past surface right (248) with fixed inset=4, near=14 ->
+      //    wake boundary x = 248 - 14 = 234: x=232 (inside row) must NOT wake;
+      //    x=238 (inside the 9pt seam) MUST wake at [241, 244] == [card_left-7, card_left-4], row right == 233.
+      let seam_store = SidebarStore::new(102, fn(_, _) { () }, fn(_, _, _, _) { () })
+      seam_store.apply_snapshot(parse_snapshot_json(build_30_tab_sidebar_json(dark, Some(9))))
+      let t_seam = ui::Tester::tree(fn(root) { build_sidebar_view(root, seam_store) }, w=244.0, h=760.0, theme=lg::ui_theme)
+      t_seam.run_for(250.0)
+      t_seam.move_to(232.0, 360.0)
+      t_seam.run_for(250.0)
+      debug_assert(find_vertical_scrollbar_thumb(t_seam) is None, "\{tone} seam x=232 must not wake scrollbar (near boundary x=234)")
+      t_seam.move_to(238.0, 360.0)
+      t_seam.run_for(250.0)
+      let (srx, _, srw, _) = t_seam.get(view::Role::Button, label="Reference Notes 5").rect
+      let seam_row_right = srx + srw
+      debug_assert((seam_row_right - legacy_row_right).abs() < 0.1, "\{tone} seam row right must match legacy (\{legacy_row_right}), got \{seam_row_right}")
+      let (st_x, _, st_w, _) = match find_vertical_scrollbar_thumb(t_seam) {
+        Some(r) => r
+        None => { debug_assert(false, "\{tone} seam scrollbar thumb not woken at x=238"); (0.0, 0.0, 0.0, 0.0) }
+      }
+      debug_assert((st_x - 241.0).abs() < 0.5 && (st_x + st_w - 244.0).abs() < 0.5, "\{tone} seam thumb expected [241,244], got [\{st_x},\{st_x + st_w}]")
+      t_seam.assert_shadow_clip(sigma=2.5, include_viewport=true, label="sidebar-seam-claimed-\{tone}")
+      debug_assert(t_seam.contrast_faults().length() == 0, "\{tone} seam contrast_faults == 0")
+
+      // 3. Dynamic transition back to floating / seam=0 clears effective_trailing_seam cleanly.
+      seam_store.apply_snapshot(parse_snapshot_json(build_30_tab_sidebar_json(dark, Some(0), presentation="floating")))
+      debug_assert(seam_store.trailing_seam_inset.untracked() == 0 && seam_store.effective_trailing_seam() == 0.0, "\{tone} floating clears trailing_seam_inset")
+      t_legacy.dispose()
+      t_seam.dispose()
+    }
+  })
+}
+
+fn build_n_tab_sidebar_json(n : Int, active_id : Int, trailing_seam : Int, presentation~ : String = "pinned") -> String {
+  let sb = StringBuilder::new()
+  sb.write_string("{\"windowId\":\"seam-flip\",\"activeProfileId\":\"Default\",\"activeSpaceId\":\"sp-0\",\"activeTabId\":\{active_id},\"activeUrl\":\"data:text/html,Reference%20Notes%20\{active_id}\",\"canGoBack\":true,\"canGoForward\":false,\"topToolbarVisible\":false,\"sidebarWidth\":240,\"sidebarPresentation\":\"\{presentation}\",\"topInset\":0,\"leadingInset\":72,\"darkMode\":false,\"\{proto::SNAP_KEY_TRAILING_SEAM_INSET}\":\{trailing_seam},\"spaces\":[{\"id\":\"sp-0\",\"name\":\"Default\",\"profileId\":\"Default\"}],\"tabs\":[")
+  let mut i = 1
+  while i <= n {
+    if i > 1 { sb.write_string(",") }
+    sb.write_string("{\"id\":\{i},\"title\":\"Reference Notes \{i}\",\"url\":\"data:text/html,Reference%20Notes%20\{i}\",\"spaceId\":\"sp-0\",\"pinned\":false}")
+    i = i + 1
+  }
+  sb.write_string("]}")
+  sb.to_string()
+}
+
+fn count_mounted_tab_rows(t : ui::Tester) -> Int {
+  let mut n = 0
+  for item in t.all(view::Role::Button) {
+    if item.label.starts_with("Reference Notes ") { n = n + 1 }
+  }
+  n
+}
+
+test "Sidebar scrollbar seam: 0 <-> 9 flip preserves scroll offset, selection, keyboard focus, and bounded row count without rebuilding the list" {
+  with_zan_test_globals(fn() {
+    let store = SidebarStore::new(103, fn(_, _) { () }, fn(_, _, _, _) { () })
+    store.apply_snapshot(parse_snapshot_json(build_n_tab_sidebar_json(60, 25, 0)))
+    let t = ui::Tester::tree(fn(root) { build_sidebar_view(root, store) }, w=235.0, h=760.0, theme=lg::ui_theme)
+    t.run_for(250.0)
+    // Scroll down smoothly to middle around tab 25.
+    let mut step = 0
+    while step < 8 {
+      t.wheel(120.0, 360.0, 65.0)
+      t.run_for(32.0)
+      step = step + 1
+    }
+    t.run_for(500.0)
+    let row_before = t.get(view::Role::Button, label="Reference Notes 25")
+    let y_before = row_before.rect.1
+    let mounted_before = count_mounted_tab_rows(t)
+    debug_assert(mounted_before > 0 && mounted_before <= 30, "virtualized row count must stay viewport-bounded before flip, got \{mounted_before}")
+    // Move keyboard focus onto a fully-visible middle tab row via Tab.
+    let mut tabs_pressed = 0
+    let mut tab_hits = 0
+    while tabs_pressed < 40 {
+      t.key(ui::key_tab)
+      t.run_for(50.0)
+      match t.focused() {
+        Some(n) if n.label.starts_with("Reference Notes ") => {
+          tab_hits = tab_hits + 1
+          if tab_hits >= 5 { break }
+        }
+        _ => ()
+      }
+      tabs_pressed = tabs_pressed + 1
+    }
+    t.run_for(800.0)
+    let row_settled = t.get(view::Role::Button, label="Reference Notes 25")
+    let y_settled = row_settled.rect.1
+    let vp_y_settled = t.get(view::Role::Group, label="Tabs").rect.1
+    let focused_label = match t.focused() { Some(n) => n.label, None => "<none>" }
+    let focused_before = match t.focused() {
+      Some(n) if n.label.starts_with("Reference Notes ") => Some(n.id)
+      _ => None
+    }
+    debug_assert(focused_before is Some(_), "a tab row should hold keyboard focus before seam flip")
+    t.run_for(16.0)
+    let y_check = t.get(view::Role::Button, label="Reference Notes 25").rect.1
+    debug_assert((y_check - y_settled).abs() < 0.1, "list still moving before flip: y_before=\{y_before} y_settled=\{y_settled} y_check=\{y_check} focused=\{focused_label}")
+
+    // Flip 0 -> 9 (resize surface 235 -> 244, as on exiting split view / drop target).
+    store.apply_snapshot(parse_snapshot_json(build_n_tab_sidebar_json(60, 25, 9)))
+    t.resize(244.0, 760.0)
+    t.run_for(16.0)
+    let row_claimed = t.get(view::Role::Button, label="Reference Notes 25")
+    let vp_y_claimed = t.get(view::Role::Group, label="Tabs").rect.1
+    let mounted_claimed = count_mounted_tab_rows(t)
+    let focused_claimed = match t.focused() { Some(n) => Some(n.id), None => None }
+    debug_assert(row_claimed.id == row_settled.id, "0->9 flip must not rebuild row nodes")
+    debug_assert((row_claimed.rect.1 - y_settled).abs() < 0.5, "0->9 flip must preserve scroll offset: before=\{y_settled} after=\{row_claimed.rect.1} vp_before=\{vp_y_settled} vp_after=\{vp_y_claimed}")
+    debug_assert(focused_claimed == focused_before, "0->9 flip must preserve keyboard focus")
+    debug_assert(store.active_tab_id.untracked() == 25, "0->9 flip must preserve active selection")
+    debug_assert(mounted_claimed <= 30, "0->9 flip must keep mounted row count viewport-bounded, got \{mounted_claimed}")
+
+    // Flip 9 -> 0 (resize surface 244 -> 235, as on entering split view / drop target).
+    store.apply_snapshot(parse_snapshot_json(build_n_tab_sidebar_json(60, 25, 0)))
+    t.resize(235.0, 760.0)
+    t.run_for(16.0)
+    let row_back = t.get(view::Role::Button, label="Reference Notes 25")
+    let mounted_back = count_mounted_tab_rows(t)
+    let focused_back = match t.focused() { Some(n) => Some(n.id), None => None }
+    debug_assert(row_back.id == row_settled.id, "9->0 flip must not rebuild row nodes")
+    debug_assert((row_back.rect.1 - y_settled).abs() < 0.5, "9->0 flip must preserve scroll offset: before=\{y_settled} after=\{row_back.rect.1}")
+    debug_assert(focused_back == focused_before, "9->0 flip must preserve keyboard focus")
+    debug_assert(mounted_back <= 30, "9->0 flip must keep mounted row count viewport-bounded, got \{mounted_back}")
+    t.dispose()
+  })
+}
+
+fn build_30_tab_overlay_json(trailing_seam : Int) -> String {
+  let sb = StringBuilder::new()
+  sb.write_string("{\"windowId\":\"seam-ov\",\"activeProfileId\":\"Default\",\"activeSpaceId\":\"sp-0\",\"activeTabId\":5,\"activeUrl\":\"data:text/html,Reference%20Notes%205\",\"canGoBack\":true,\"canGoForward\":false,\"topToolbarVisible\":false,\"sidebarWidth\":240,\"sidebarPresentation\":\"pinned\",\"topInset\":0,\"leadingInset\":72,\"darkMode\":false,\"\{proto::SNAP_KEY_TRAILING_SEAM_INSET}\":\{trailing_seam},\"spaces\":[{\"id\":\"sp-0\",\"name\":\"Default\",\"profileId\":\"Default\",\"theme\":{\"mode\":\"light\",\"grain\":0,\"points\":[{\"color\":\"#EDEDEF\"}]}}],\"tabs\":[")
+  let mut i = 1
+  while i <= 30 {
+    if i > 1 { sb.write_string(",") }
+    sb.write_string("{\"id\":\{i},\"title\":\"Reference Notes \{i}\",\"url\":\"data:text/html,Reference%20Notes%20\{i}\",\"spaceId\":\"sp-0\",\"pinned\":false}")
+    i = i + 1
+  }
+  sb.write_string("]}")
+  sb.to_string()
+}
+
+fn collect_foreground_boxes(t : ui::Tester, surface_w : Double) -> Array[(Double, Double, Double, Double)] {
+  let out : Array[(Double, Double, Double, Double)] = []
+  for card in t.drawn() {
+    if card.alpha <= 0.01 || card.w <= 0.5 || card.h <= 0.5 { continue }
+    let painted = card.ground != 0L || card.words != "" || card.runs.length() > 0 || card.shadow.2 != 0L || card.halo.1 != 0L
+    if !painted { continue }
+    // Skip full-surface frame background layers (covering entire surface_w x 760).
+    if card.x <= 0.5 && card.w >= surface_w - 0.5 && card.h >= 759.0 { continue }
+    // Skip scrollbar thumb.
+    if (card.w - 3.0).abs() < 0.1 && (card.radius - 1.5).abs() < 0.1 && card.h >= 28.0 { continue }
+    out.push((card.x, card.w, card.y, card.h))
+  }
+  out
+}
+
+fn assert_overlay_matches_seamless(label : String, setup : (SidebarStore, ui::Tester) -> Unit) -> Unit {
+  let s0 = SidebarStore::new(104, fn(_, _) { () }, fn(_, _, _, _) { () })
+  s0.apply_snapshot(parse_snapshot_json(build_30_tab_overlay_json(0)))
+  let t0 = ui::Tester::tree(fn(root) { build_sidebar_view(root, s0) }, w=235.0, h=760.0, theme=lg::ui_theme)
+  t0.run_for(250.0)
+  setup(s0, t0)
+  t0.run_for(350.0)
+  let boxes0 = collect_foreground_boxes(t0, 235.0)
+  t0.dispose()
+
+  let s9 = SidebarStore::new(105, fn(_, _) { () }, fn(_, _, _, _) { () })
+  s9.apply_snapshot(parse_snapshot_json(build_30_tab_overlay_json(9)))
+  let t9 = ui::Tester::tree(fn(root) { build_sidebar_view(root, s9) }, w=244.0, h=760.0, theme=lg::ui_theme)
+  t9.run_for(250.0)
+  setup(s9, t9)
+  t9.run_for(350.0)
+  let boxes9 = collect_foreground_boxes(t9, 244.0)
+  t9.dispose()
+
+  debug_assert(boxes9.length() > 0, "\{label}: expected foreground boxes")
+  for b in boxes9 {
+    let right = b.0 + b.1
+    debug_assert(right <= 235.5, "\{label}: overlay box painted into 9pt seam: x=\{b.0} w=\{b.1} right=\{right} y=\{b.2} h=\{b.3}")
+  }
+  debug_assert(boxes9.length() == boxes0.length(), "\{label}: box count mismatch seamless=\{boxes0.length()} seam9=\{boxes9.length()}")
+  let mut i = 0
+  while i < boxes0.length() {
+    let (x0, w0, _, _) = boxes0[i]
+    let (x9, w9, _, _) = boxes9[i]
+    debug_assert((x0 - x9).abs() <= 0.5 && (w0 - w9).abs() <= 0.5,
+      "\{label}: box \{i} geometry mismatch seamless=(\{x0},\{w0}) seam9=(\{x9},\{w9})")
+    i = i + 1
+  }
+}
+
+test "Sidebar scrollbar seam: Library, Downloads peek, and Space editor never paint into the 9pt seam and match seamless x/w" {
+  with_zan_test_globals(fn() {
+    // 1. Library overlay
+    assert_overlay_matches_seamless("Library", fn(store, _t) {
+      store.library_section.set("spaces")
+      store.library_open.set(true)
+    })
+    // 2. Library inline Space editor
+    assert_overlay_matches_seamless("Space editor", fn(store, _t) {
+      store.library_section.set("spaces")
+      store.library_open.set(true)
+      zan_space_edit_open(store, "library", "sp-0", SPACE_EDIT_ROW)
+    })
+    // 3. Downloads hover peek over Library button
+    assert_overlay_matches_seamless("Downloads peek", fn(store, t) {
+      store.downloads.set(DownloadsState::{
+        items: [
+          DownloadItem::{ id: 1L, filename: "archive.zip", state: "complete", percent: 100, received_bytes: 1024L, total_bytes: 1024L, can_open: true, is_paused: false, updated_ms: 1000L },
+          DownloadItem::{ id: 2L, filename: "notes.pdf", state: "complete", percent: 100, received_bytes: 2048L, total_bytes: 2048L, can_open: true, is_paused: false, updated_ms: 2000L },
+        ],
+        active_count: 0,
+        aggregate_percent: 0,
+      })
+      t.run_for(50.0)
+      let (lx, ly, lw, lh) = t.get(view::Role::Button, label="Library").rect
+      t.move_to(lx + lw / 2.0, ly + lh / 2.0)
+    })
+  })
+}
+
+fn build_nested_folders_sidebar_json(trailing_seam : Int) -> String {
+  "{\"windowId\":\"seam-folders\",\"activeProfileId\":\"Default\",\"activeSpaceId\":\"sp-0\",\"activeTabId\":1,\"activeUrl\":\"https://example.com/1\",\"canGoBack\":true,\"canGoForward\":false,\"topToolbarVisible\":false,\"sidebarWidth\":240,\"sidebarPresentation\":\"pinned\",\"topInset\":0,\"leadingInset\":72,\"darkMode\":false,\"\{proto::SNAP_KEY_TRAILING_SEAM_INSET}\":\{trailing_seam},\"spaces\":[{\"id\":\"sp-0\",\"name\":\"Default\",\"profileId\":\"Default\"}],\"folders\":[{\"id\":\"f-root\",\"name\":\"Work\",\"spaceId\":\"sp-0\",\"collapsed\":false},{\"id\":\"f-sub\",\"name\":\"Subproject\",\"spaceId\":\"sp-0\",\"parentId\":\"f-root\",\"collapsed\":false}],\"tabs\":[{\"id\":1,\"title\":\"Pinned Top\",\"url\":\"https://example.com/1\",\"spaceId\":\"sp-0\",\"pinned\":true},{\"id\":2,\"title\":\"Root Folder Tab\",\"url\":\"https://example.com/2\",\"spaceId\":\"sp-0\",\"pinned\":true,\"folderId\":\"f-root\"},{\"id\":3,\"title\":\"Nested Folder Tab\",\"url\":\"https://example.com/3\",\"spaceId\":\"sp-0\",\"pinned\":true,\"folderId\":\"f-sub\"},{\"id\":4,\"title\":\"Split Left\",\"url\":\"https://example.com/4\",\"spaceId\":\"sp-0\",\"pinned\":false,\"splitId\":\"sp-pair\"},{\"id\":5,\"title\":\"Split Right\",\"url\":\"https://example.com/5\",\"spaceId\":\"sp-0\",\"pinned\":false,\"splitId\":\"sp-pair\"},{\"id\":6,\"title\":\"Today Tab\",\"url\":\"https://example.com/6\",\"spaceId\":\"sp-0\",\"pinned\":false}]}"
+}
+
+test "Sidebar scrollbar seam: nested folders, folder child rows, split rows, New Tab, and Today rows keep identical right edge under seam=9" {
+  with_zan_test_globals(fn() {
+    let labels = ["Work", "Subproject", "Pinned Top", "Root Folder Tab", "Nested Folder Tab", "Split Right", "New Tab", "Today Tab"]
+    let rights0 : Array[Double] = []
+    let s0 = SidebarStore::new(106, fn(_, _) { () }, fn(_, _, _, _) { () })
+    s0.apply_snapshot(parse_snapshot_json(build_nested_folders_sidebar_json(0)))
+    let t0 = ui::Tester::tree(fn(root) { build_sidebar_view(root, s0) }, w=235.0, h=760.0, theme=lg::ui_theme)
+    t0.run_for(250.0)
+    for label in labels {
+      let r0 = t0.get(view::Role::Button, label=label).rect
+      rights0.push(r0.0 + r0.2)
+    }
+    t0.dispose()
+
+    let s9 = SidebarStore::new(107, fn(_, _) { () }, fn(_, _, _, _) { () })
+    s9.apply_snapshot(parse_snapshot_json(build_nested_folders_sidebar_json(9)))
+    let t9 = ui::Tester::tree(fn(root) { build_sidebar_view(root, s9) }, w=244.0, h=760.0, theme=lg::ui_theme)
+    t9.run_for(250.0)
+    let mut i = 0
+    while i < labels.length() {
+      let label = labels[i]
+      let r9 = t9.get(view::Role::Button, label=label).rect
+      let right0 = rights0[i]
+      let right9 = r9.0 + r9.2
+      debug_assert((right9 - right0).abs() < 0.2, "row '\{label}' right edge drifted under seam=9: seamless=\{right0} seam9=\{right9}")
+      debug_assert(right9 <= 233.5, "row '\{label}' right edge intruded past 233: \{right9}")
+      i = i + 1
+    }
+    t9.dispose()
+  })
+}

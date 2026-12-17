@@ -23,11 +23,16 @@ struct SidebarResizeBar {
 
 // The bar inside a resize strip of the given size: centered, never touching
 // either side of the strip, so it covers neither the sidebar nor the web card.
-// A strip too thin or too short for that draws none.
-constexpr SidebarResizeBar ComputeSidebarResizeBar(int strip_w, int strip_h) {
+// When `seam_claimed` is true, the docked strip is 4 DIP wide beside the web
+// card and draws a 2 DIP centered bar (`[1, 3)`), 1 DIP clear of both the
+// scrollbar thumb and the web card. A strip too thin or too short draws none.
+constexpr SidebarResizeBar ComputeSidebarResizeBar(int strip_w,
+                                                   int strip_h,
+                                                   bool seam_claimed = false) {
+  const int min_w = seam_claimed ? 2 : 3;
   const int w = std::min(4, strip_w - 2);
   const int h = strip_h - 2 * kSidebarResizeBarEndInsetDip;
-  if (w < 3 || h < 2 * w) {
+  if (w < min_w || h < 2 * w) {
     return {};
   }
   return {(strip_w - w) / 2, kSidebarResizeBarEndInsetDip, w, h};
