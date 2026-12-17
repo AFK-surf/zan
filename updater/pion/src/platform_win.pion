@@ -98,7 +98,7 @@ fn win_write_marker(root : String, marker : WinMarker) -> Result[Unit, String] {
 }
 
 fn win_regular(w : World, path : String) -> Bool {
-  fs::lstat(w, path) is Ok(info) && info.kind is fs::FileKind::File
+  fs::lstat(w, path) is Ok(info) && info.reparse_tag == 0 && info.kind is fs::FileKind::File
 }
 
 fn win_read_marker(w : World, root : String) -> Result[(String, WinMarker), String] {

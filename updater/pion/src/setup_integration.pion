@@ -177,10 +177,11 @@ struct SetupShortcut {
   description : String
 }
 
-fn setup_links(root : String, menu : String, desktop : Option[String]) -> Array[SetupShortcut] {
+fn setup_links(w : World, root : String, menu : String, desktop : Option[String]) -> Array[SetupShortcut] {
+  let icon = path_join(root, "zan.ico")
   let launcher = SetupShortcut::{
     path: path_join(menu, "Zan.lnk"), target: path_join(root, "ZanLauncher.exe"),
-    args: "", work_dir: root, icon_path: path_join(root, "zan.ico"), icon_index: 0,
+    args: "", work_dir: root, icon_path: if win_regular(w, icon) { icon } else { "" }, icon_index: 0,
     app_user_model_id: "AFKSurf.Zan", description: "",
   }
   let links = [launcher, SetupShortcut::{
@@ -206,7 +207,7 @@ fn setup_write_links(
     match fs::lstat(w, link.path) {
       Err(e) => if ioerr::is_not_found(e) { saved.push(None) } else { return Err(e.message) }
       Ok(info) => {
-        if !(info.kind is fs::FileKind::File) { return Err("invalid shortcut " + link.path) }
+        if info.reparse_tag != 0 || !(info.kind is fs::FileKind::File) { return Err("invalid shortcut " + link.path) }
         let old = fs_result(fs_ops::read_under_nofollow(dir, path_base(link.path)))?
         if old.data.length().to_int64() != old.size { return Err("incomplete shortcut snapshot") }
         saved.push(Some(old.data))
@@ -237,7 +238,11 @@ fn setup_write_links(
         None => if fs::remove_file(w, path) is Err(e) && !ioerr::is_not_found(e) { errors.push(e.message) }
       }
     }
-    for dir in created { let _ = fs::remove_dir(w, dir) }
+    let mut i = created.length()
+    while i > 0 {
+      i -= 1
+      let _ = fs::remove_dir(w, created[i])
+    }
     return Err(errors.join(", "))
   }
   Ok(())

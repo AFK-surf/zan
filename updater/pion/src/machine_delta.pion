@@ -54,6 +54,7 @@ fn machine_backup_slot(w : World, path : String) -> Result[String, String] {
 fn machine_swap_files(
   w : World, root : String, names : Array[String],
   commit : () -> Result[Unit, String], rename_file : (String, String) -> Result[Unit, String],
+  prepared : String = "",
 ) -> Result[Unit, (Bool, String)] {
   let moves : Array[(String, String)] = []
   let advance = fn(src : String, dst : String) -> Result[Unit, String] {
@@ -65,10 +66,16 @@ fn machine_swap_files(
     for name in names {
       let path = path_join(root, name)
       match fs::lstat(w, path) {
-        Ok(_) => advance(path, machine_backup_slot(w, path)?)?
+        Ok(_) => {
+          let backup = if prepared == "" { machine_backup_slot(w, path)? } else { path_join(prepared, "previous/" + name) }
+          advance(path, backup)?
+        }
         Err(e) => if !ioerr::is_not_found(e) { return Err(e.message) }
       }
-      advance(path + (if name == MACHINE_APP_DIR_NAME { ".staging" } else { ".new" }), path)?
+      let source = if prepared == "" {
+        path + (if name == MACHINE_APP_DIR_NAME { ".staging" } else { ".new" })
+      } else { path_join(prepared, name) }
+      advance(source, path)?
     }
     commit()
   }
@@ -93,10 +100,12 @@ fn machine_delta_names() -> Array[String] {
   [MACHINE_APP_DIR_NAME, "ZanLauncher.exe", "zan-updater.exe", "zan.ico", ".zan-installed"]
 }
 
-fn machine_delta_backups(w : World, root : String) -> Result[Array[(String, Bool)], String] {
+fn machine_delta_backups(w : World, root : String, setup : Bool = false) -> Result[Array[(String, Bool)], String] {
   let backups : Array[(String, Bool)] = []
+  let names = machine_delta_names()
+  if setup { names.push(SFX_UNINSTALLER) }
   for entry in io_result(fs::read_dir(w, root))? {
-    for name in machine_delta_names() {
+    for name in names {
       let prefix = name + ".old"
       if !entry.name.starts_with(prefix) { continue }
       let suffix = entry.name.slice(prefix.length(), entry.name.length())

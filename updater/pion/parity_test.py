@@ -1087,6 +1087,7 @@ def check_machine_delta_pair(go_bin: Path, pion_bin: Path, tmp: Path) -> int:
 
 def add_setup_oracle(package: Path) -> None:
     shutil.copy2(UPDATER_DIR / "cmd/zan-setup/args.go", package / "setup_args.go")
+    shutil.copy2(UPDATER_DIR / "cmd/zan-setup/machine.go", package / "machine.go")
     (package / "setup.go").write_text(r"""package main
 
 import (
@@ -1096,6 +1097,26 @@ import (
     "github.com/AFK-surf/zan/updater/internal/installer"
     "github.com/AFK-surf/zan/updater/internal/state"
 )
+
+
+type fixtureHost struct { fault string; cancel chan struct{} }
+func (h fixtureHost) inspect(path string, wantDir bool) (bool, error) {
+    info, err := os.Lstat(path)
+    if os.IsNotExist(err) { return false, nil }
+    if err != nil { return false, err }
+    if info.IsDir() != wantDir { return false, fmt.Errorf("wrong type: %s", path) }
+    return true, nil
+}
+func (h fixtureHost) locked(path string) bool { return false }
+func (h fixtureHost) grantAppContainer(stage string) error {
+    if h.fault == "cancel" { close(h.cancel) }
+    return nil
+}
+func (h fixtureHost) register(root, version string, desktop bool) error {
+    if h.fault == "fail" { return fmt.Errorf("registration failed") }
+    return nil
+}
+func (h fixtureHost) unregister(root string) error { return nil }
 
 func setupOracle(args []string) bool {
     write := json.NewEncoder(os.Stdout).Encode
@@ -1115,6 +1136,39 @@ func setupOracle(args []string) bool {
         check(err)
         check(write(map[string]any{"strict": owned.Strict, "apps": owned.AppDirs,
                                     "staging": owned.StagingDirs, "active": active}))
+    case "setup-pack-fixture":
+        _, err := installer.PackSFXWithUninstaller(args[2], args[3], args[4], args[5], "1.0.0", args[6])
+        check(err)
+    case "setup-ui":
+        tr, err := installer.ReadTrailer(args[2])
+        check(err)
+        ui, dir, err := installer.ExtractEmbeddedUI(args[2], tr)
+        check(err)
+        data, err := os.ReadFile(ui)
+        os.RemoveAll(dir)
+        check(err)
+        check(os.WriteFile(args[3], data, 0600))
+    case "setup-engine":
+        exe, pf, machine, mode := args[2], args[3], args[4] == "machine", args[5]
+        host := fixtureHost{mode, make(chan struct{})}
+        layout := newMachineLayout(pf, host)
+        if mode == "uninstall" {
+            if machine { check(layout.uninstall()) } else {
+                check(installer.CleanupOwnedFilesWithHook(layout.root, "", nil))
+            }
+            return true
+        }
+        tr, err := installer.ReadTrailer(exe)
+        check(err)
+        if machine {
+            check(layout.install(exe, tr, machineInstallOptions{desktop:true, cancel:host.cancel}))
+        } else {
+            _, err := installer.WriteVersionedInstall(exe, tr, layout.root, nil, &installer.InstallHooks{
+                CancelCh: host.cancel, DesktopShortcut: true, PreActivate: host.grantAppContainer,
+                PostActivate: func(dir, app string) error { return host.register(dir, tr.Version, true) },
+            })
+            check(err)
+        }
     case "setup-hold":
         lock, acquired, err := state.TryLock(args[2])
         check(err)
@@ -1187,6 +1241,110 @@ def check_setup_core(go_bin: Path, pion_bin: Path, tmp: Path) -> int:
     print("Setup args, ownership and live Go staging lock parity passed")
     return len(cases) + 7
 
+
+
+def check_setup_engine(go_bin: Path, tmp: Path) -> int:
+    # Only the test binary has a host that can install outside PF64. Do not
+    # expose the temporary registry or ACL hooks as production command flags.
+    work = tmp / "engine"
+    package = work / "pion"
+    shutil.copytree(PION_PKG_DIR, package)
+    src = package / "src"
+    helpers = (src / "setup_engine_test.pion").read_text(encoding="utf-8").split('\ntest "', 1)[0]
+    (src / "setup_fixture.pion").write_text(helpers + r"""
+fn fixture_cli(w : World, args : Array[String]) -> Result[Unit, String] {
+  if args[1] == "setup-ui" {
+    let file = fs_result(fs_ops::open_ro(args[2]))?
+    let result = setup_extract_ui(w, file, path_dir(args[3]))
+    let _ = file.close()
+    let path = result?
+    let copied = fs::copy_file_exclusive(w, path, args[3])
+    let _ = fs::remove_all(w, path_dir(path))
+    let _ = io_result(copied)?
+    return Ok(())
+  }
+  let engine = setup_fixture(w, path_join(args[3], "Zan"), args[4] == "machine", args[5], [])
+  setup_fixture_run(w, engine, args[2], args[5] == "uninstall")
+}
+""", encoding="utf-8")
+    main = src / "main.pion"
+    main.write_text(main.read_text(encoding="utf-8").split("pub fn main(", 1)[0] + r"""
+pub fn main(w : World) -> Int {
+  match fixture_cli(w, world_args(w)) {
+    Ok(_) => 0
+    Err(e) => { let _ = os::stderr_write_str(w, e + "\n"); 1 }
+  }
+}
+""", encoding="utf-8")
+    binary = work / ("fixture.exe" if os.name == "nt" else "fixture")
+    subprocess.check_call([os.environ.get("PIONC", "pionc"), "build", "--locked", str(package), "-o", str(binary)])
+    payload = work / "payload"
+    (payload / "locales").mkdir(parents=True)
+    (payload / "zan-version.json").write_text('{"version":"1.0.0"}', encoding="utf-8")
+    stub, ui, own = work / "stub.exe", work / "ui", work / "own.exe"
+    stub.write_bytes(fake_pe())
+    ui.write_bytes(b"embedded UI")
+    own.write_bytes(fake_sign(fake_pe(1024)))
+    if os.name == "nt":
+        # Reuse the genuine Windows PE and signed uninstaller from the pack checks.
+        shutil.copyfile(tmp / "sfx-win" / "zan-setup.exe", stub)
+        shutil.copyfile(tmp / "sfx-win" / "Uninstall.exe", own)
+    packages = []
+    for label in ("unsigned", "signed"):
+        exe = work / (label + ".exe")
+        for name in ("chrome.exe", "ZanLauncher.exe", "zan-updater.exe", "zan.ico", "locales/en.pak"):
+            (payload / name).write_bytes((name + label).encode())
+        subprocess.check_call([go_bin, "setup-pack-fixture", stub, ui, own if packages else "", payload, exe])
+        if packages:
+            if os.name == "nt":
+                subprocess.check_call(["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass",
+                                       "-File", tmp / "sfx-win" / "sign.ps1", exe])
+            else:
+                exe.write_bytes(fake_sign(exe.read_bytes()))
+        for idx, tool in enumerate((go_bin, binary)):
+            out = work / f"{label}-ui-{idx}"
+            subprocess.check_call([tool, "setup-ui", exe, out])
+            assert out.read_bytes() == ui.read_bytes()
+        packages.append(exe)
+
+    def snapshot(root):
+        files = {}
+        for path in root.rglob("*"):
+            if not path.is_file():
+                continue
+            data = path.read_bytes()
+            if path.name == "current.json" or (path.name == ".zan-installed" and data.startswith(b"{")):
+                data = json.loads(data)
+                for key in ("ownedRootFiles", "ownedAppDirs"):
+                    if key in data:
+                        data[key].sort()
+            files[path.relative_to(root).as_posix()] = data
+        return files
+
+    checks = 2
+    for scope in ("machine", "user"):
+        previous = None
+        for step, mode in enumerate(("install", "cancel", "fail", "install", "uninstall")):
+            states = []
+            for idx, tool in enumerate((go_bin, binary)):
+                pf = work / f"{scope}-{idx}"
+                pf.mkdir(exist_ok=True)
+                result = subprocess.run([tool, "setup-engine", packages[int(step > 0)], pf, scope, mode],
+                                        capture_output=True, timeout=60)
+                assert result.returncode == int(mode in ("cancel", "fail")), (scope, mode, result)
+                states.append(snapshot(pf / "Zan"))
+            a, b = states
+            assert a == b, (scope, mode, set(a) ^ set(b), [k for k in a.keys() & b.keys() if a[k] != b[k]])
+            if mode in ("cancel", "fail"):
+                assert a == previous, (scope, mode, "partial replacement")
+            elif mode == "install":
+                assert a["Uninstall.exe"] == (own if step else stub).read_bytes()
+            else:
+                assert set(a) == {"Uninstall.exe"}, (scope, list(a))
+            previous = a
+            checks += 1
+    print("Setup UI, signed and unsigned install, cancellation, rollback and uninstall parity passed")
+    return checks
 
 
 def windows_delta_oracle(tmp: Path) -> Path:
@@ -2639,6 +2797,7 @@ def main() -> None:
                 ap.error("Windows launcher parity requires --launcher-bin")
             checks += check_windows_launcher(go_exe, Path(args.launcher_bin).resolve(), tmp)
             checks += check_windows_legacy_cleanup(Path(args.pion_bin).resolve(), tmp)
+            checks += check_setup_engine(tmp / "delta-oracle.exe", tmp)
             print(f"Windows updater parity: {checks} passed")
             return
         mod_root = tmp / "updater_mod"
@@ -2863,6 +3022,7 @@ def main() -> None:
         checks += check_bundle_archives(go_bin, pion_bin, tmp)
         checks += check_machine_delta_pair(go_bin, pion_bin, tmp)
         checks += check_setup_core(go_bin, pion_bin, tmp)
+        checks += check_setup_engine(go_bin, tmp)
         checks += check_zdelta_archive(go_bin, pion_bin, tmp)
         checks += check_release_tool(go_exe, pion_bin, tmp)
         checks += check_setup_pack(go_exe, go_bin, pion_bin, tmp)

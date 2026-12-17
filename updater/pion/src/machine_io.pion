@@ -28,12 +28,19 @@ fn machine_local_path(path : String) -> Bool {
 
 // Verify the chain top-down. An administrator-owned managed parent may grant
 // creation, but never replacement of the protected child.
-fn machine_parents(dir : String) -> Result[Unit, String] {
+fn machine_parent_paths(dir : String) -> Result[Array[String], String] {
   if !machine_local_path(dir) { return Err("unsafe machine directory") }
   let mut root = dir.slice(0, 3)
-  win_result(win_ops::verify_dir_security(root, win_ops::AdminAclPolicy::ManagedParent))?
+  let paths = [root]
   for part in dir.slice(3, dir.length()).split("\\") {
     root = path_join(root, part)
+    paths.push(root)
+  }
+  Ok(paths)
+}
+
+fn machine_parents(dir : String) -> Result[Unit, String] {
+  for root in machine_parent_paths(dir)? {
     win_result(win_ops::verify_dir_security(root, win_ops::AdminAclPolicy::ManagedParent))?
   }
   Ok(())

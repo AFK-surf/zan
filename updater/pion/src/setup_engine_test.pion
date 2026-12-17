@@ -1,0 +1,276 @@
+import "fs"
+import "fs_ops"
+import "os"
+import "rand"
+import "tar"
+import "win_ops"
+
+// Fixture host for isolated transaction tests and the Go parity harness.
+// The only state it exposes is the registration of this temporary root.
+fn setup_fixture(w : World, root : String, machine : Bool, fault : String, log : Array[String]) -> SetupEngine {
+  let mut cancelled = false
+  let pipe = SetupPipe::{
+    emit: fn(line : String) -> Result[Unit, String] { log.push(line); Ok(()) },
+    cancelled: fn() -> Bool { cancelled },
+  }
+  let registry = SetupRegistry::{
+    read: fn(_key : String, name : String, _number : Bool) -> Result[Option[SetupValue], String] {
+      if name == "InstallLocation" { return Ok(Some(SetupValue::Text(root))) }
+      Ok(None)
+    },
+    write: fn(_key : String, _name : String, _value : Option[SetupValue]) -> Result[Unit, String] { Ok(()) },
+    delete_tree: fn(_key : String) -> Result[Unit, String] { Ok(()) },
+    notify: fn() -> Unit { log.push("notify") },
+  }
+  SetupEngine::{
+    root, machine, silent: false, desktop: true, pipe, code: if machine { 15 } else { 1 },
+    open_shell: fn(_engine : SetupEngine) -> Result[SetupShell, String] { Ok(SetupShell::{
+      registry,
+      create_shortcuts: fn(_root : String, _desktop : Bool) -> Result[Unit, String] {
+        if fault == "fail" { Err("registration failed") } else { Ok(()) }
+      },
+      remove_shortcuts: fn() -> Result[Unit, String] {
+        if fault == "retry" { Err("unregister failed") } else { Ok(()) }
+      },
+    }) },
+    grant: fn(stage : String) -> Result[Unit, String] {
+      if !win_regular(w, path_join(stage, "chrome.exe")) { return Err("grant before extraction") }
+      if fault == "acl" { return Err("ACL failure") }
+      if fault == "cancel" { cancelled = true }
+      if fault == "native" { machine_grant_sandbox(w, stage)? }
+      Ok(())
+    },
+  }
+}
+
+fn setup_fixture_run(w : World, engine : SetupEngine, exe : String, remove : Bool) -> Result[Unit, String] {
+  if engine.machine {
+    return setup_machine_locked(w, engine, exe, remove, fn(w : World, e : SetupEngine) -> Result[Unit, String] {
+      if !setup_root_exists(w, e.root)? { return Err("missing fixture") }
+      Ok(())
+    })
+  }
+  let opts = setup_args([], "")
+  opts.uninstall = remove
+  setup_transaction(w, engine, exe, opts, path_join(path_dir(engine.root), "data"))
+}
+
+test "Setup engine rolls back failed installs and keeps the marker through uninstall retry" (w : World) {
+  for machine in [true, false] {
+    let tmp = mk_tmp(w, "engine")
+    let root = path_join(tmp, "Zan")
+    let app = path_join(root, if machine { "Application" } else { "app-1.0.0" })
+    let marker = path_join(root, ".zan-installed")
+    let src = path_join(tmp, "payload")
+    let stub = path_join(tmp, "stub")
+    let ui = path_join(tmp, "ui")
+    let exe = path_join(tmp, "Setup.exe")
+    write_fake(w, ui, "Installer UI")
+    must_ok(io_result(fs::write_file(w, stub, sfx_test_pe(4096))))
+    for name in ["chrome.exe", "ZanLauncher.exe", "zan-updater.exe", "zan.ico", "locales/en.pak"] {
+      write_fake(w, path_join(src, name), "original")
+    }
+    write_fake(w, path_join(src, "zan-version.json"), "{\"version\":\"1.0.0\"}")
+    let _ = must_ok(pack_sfx(w, stub, ui, "", src, "1.0.0", exe))
+    let file = must_ok(fs_result(fs_ops::open_ro(exe)))
+    let ui_path = must_ok(setup_extract_ui(w, file, tmp))
+    let _ = file.close()
+    debug_assert(must_ok(read_text(w, ui_path)) == "Installer UI", "embedded UI")
+    for fault in ["cancel", "acl", "fail"] {
+      let log : Array[String] = []
+      let e = setup_fixture(w, root, machine, fault, log)
+      debug_assert(setup_fixture_run(w, e, exe, false).is_err(), fault)
+      debug_assert(!must_ok(setup_root_exists(w, root)), "fresh failure cleans root")
+    }
+    let log : Array[String] = []
+    let e = setup_fixture(w, root, machine, "", log)
+    must_ok(setup_fixture_run(w, e, exe, false))
+    debug_assert(log.contains("notify"), "shell registered")
+    if !machine { debug_assert(log[log.length() - 1] == "DONE\t" + root + "\n", "completion") }
+    let uninstall = path_join(root, "Uninstall.exe")
+    debug_assert(sfx_same(must_ok(io_result(fs::read_file(w, uninstall))), sfx_test_pe(4096)), "entire stub")
+    let signed = sfx_test_sign(sfx_test_pe(512))
+    let own = path_join(tmp, "own.exe")
+    must_ok(io_result(fs::write_file(w, own, signed)))
+    write_fake(w, path_join(src, "chrome.exe"), "replacement")
+    write_fake(w, path_join(src, "ZanLauncher.exe"), "replacement")
+    let _ = must_ok(pack_sfx(w, stub, ui, own, src, "1.0.0", exe))
+    must_ok(io_result(fs::write_file(w, exe, sfx_test_sign(must_ok(io_result(fs::read_file(w, exe)))))))
+    if machine {
+      write_fake(w, path_join(root, ".zan-staging"), "zan=0.9.0\r\n" + MACHINE_LAYOUT_MARKER_LINE + "\r\n")
+      // A directory in a prepared file slot prevents cleanup both before
+      // extraction and during rollback. Restore the old claim regardless.
+      let bad = path_join(root, "ZanLauncher.exe.new")
+      must_ok(io_result(fs::create_dir_all(w, bad)))
+      debug_assert(setup_fixture_run(w, e, exe, false) is Err(reason) && reason.contains("cleanup failed"), "report cleanup error")
+      debug_assert(machine_state(w, root).staged == "0.9.0", "restore claim despite cleanup failure")
+      must_ok(io_result(fs::remove_dir(w, bad)))
+      write_fake(w, path_join(root, "Application.staging/stale"), "old")
+      write_fake(w, path_join(root, "Uninstall.exe.new"), "old")
+    }
+    for fault in ["cancel", "acl", "fail"] {
+      let f = setup_fixture(w, root, machine, fault, [])
+      debug_assert(setup_fixture_run(w, f, exe, false).is_err(), fault)
+      debug_assert(must_ok(read_text(w, path_join(app, "chrome.exe"))) == "original", "restore app")
+      debug_assert(must_ok(read_text(w, path_join(root, "ZanLauncher.exe"))) == "original", "restore launcher")
+      debug_assert(sfx_same(must_ok(io_result(fs::read_file(w, uninstall))), sfx_test_pe(4096)), "restore stub")
+      if machine { debug_assert(machine_state(w, root).staged == "0.9.0", "restore staging marker") }
+    }
+    must_ok(setup_fixture_run(w, e, exe, false))
+    debug_assert(sfx_same(must_ok(io_result(fs::read_file(w, uninstall))), signed), "payload uninstaller")
+    debug_assert(fs::lstat(w, path_join(app, "Uninstall.exe")).is_err(), "no duplicate")
+    if machine {
+      let state = machine_state(w, root)
+      debug_assert(machine_complete(state, "1.0.0") && !setup_candidate(state, "0.8.0", "", true), "silent downgrade")
+      debug_assert(setup_candidate(state, "0.8.0", "", false), "interactive repair")
+      let partial = MachineState::{ ..state, staging: true, staged: "1.0.0", sha: "ABC123" }
+      debug_assert(setup_candidate(partial, "1.0.0", "abc123", false), "case insensitive staging hash")
+      debug_assert(!setup_candidate(partial, "1.0.0", "abc124", false), "different hash")
+    } else {
+      let (_, m) = must_ok(win_read_marker(w, root))
+      must_ok(win_write_marker(root, WinMarker::{ ..m, staging: [".staging-app-1"] }))
+      let stage = path_join(root, ".staging-app-1")
+      write_fake(w, path_join(stage, "stale"), "outdated")
+      let lock = match must_ok(try_updater_lock(w, stage + ".lock")) { Some(f) => f, None => panic("lock") }
+      debug_assert(setup_fixture_run(w, e, exe, true).is_err() && win_regular(w, path_join(app, "chrome.exe")), "busy stage")
+      let _ = fs::close(w, lock)
+    }
+    let foreign = path_join(root, "app-foreign/data")
+    write_fake(w, foreign, "mine")
+    debug_assert(setup_fixture_run(w, setup_fixture(w, root, machine, "retry", []), exe, true).is_err(), "unregister")
+    debug_assert(win_regular(w, marker) && win_regular(w, uninstall), "retry entry")
+    must_ok(setup_fixture_run(w, e, exe, true))
+    debug_assert(!win_regular(w, marker) && win_regular(w, foreign), "remove only owned files")
+    debug_assert(fs::lstat(w, path_join(root, ".staging-app-1")).is_err(), "stale staging removed")
+    let _ = fs::remove_all(w, tmp)
+  }
+}
+
+test "Setup engine rejects a directory or link masquerading as a staging marker" (w : World) {
+  let tmp = mk_tmp(w, "setup-temp")
+  let path = path_join(tmp, ".zan-staging.tmp")
+  must_ok(io_result(fs::create_dir_all(w, path)))
+  debug_assert(setup_machine_owned(w, tmp).is_err(), "directory")
+  must_ok(io_result(fs::remove_dir(w, path)))
+  write_fake(w, path, "interrupted")
+  debug_assert(!must_ok(setup_machine_owned(w, tmp)), "ordinary file")
+  let _ = fs::remove_all(w, tmp)
+}
+
+fn setup_bad_archive(w : World, tmp : String, entries : Array[tar::Entry], declared : Int64) -> Result[Unit, String] {
+  let raw = archive_result(tar::write_all(entries), tar::error_message)?
+  let out = io_result(fs::create_temp(w, tmp, "bad-*"))?
+  let result = sfx_compressed_section(fn(write) { write(raw) }, fn(b : Bytes) -> Result[Unit, String] {
+    io_result(fs::write_all(w, out, b))
+  })
+  let _ = fs::close(w, out)
+  let (size, hash) = result?
+  let file = fs_result(fs_ops::open_ro(out.path))?
+  let t = SfxTrailer::{
+    version: "1", ui_offset: 0L, ui_size: 0L, ui_sha256: Bytes::new(32),
+    payload_offset: 0L, payload_size: size, payload_sha256: hash, uncompressed: declared,
+  }
+  let e = setup_fixture(w, tmp, false, "", [])
+  let unpack = setup_extract_payload(w, file, t, path_join(tmp, "stage"), e.pipe, false)
+  let _ = file.close()
+  unpack
+}
+
+test "Setup engine rejects tar traversal, links, duplicate aliases and size mismatches" (w : World) {
+  let tmp = mk_tmp(w, "unsafe")
+  let entry = fn(name : String) -> tar::Entry { tar::Entry::new(tar::Header::new(name, 2L), "ok".to_bytes()) }
+  let link = tar::Entry::new(tar::Header::symlink("link", "../outside"), Bytes::new(0))
+  for items in [[entry("../outside")], [entry("nested/../../outside")], [entry("nested\\..\\outside")],
+    [entry("aux.txt")], [entry("a:b")], [entry("x. ")], [link, entry("link/file")]] {
+    debug_assert(setup_bad_archive(w, tmp, items, 2L).is_err(), "malicious archive")
+    debug_assert(fs::lstat(w, path_join(tmp, "outside")).is_err(), "no escape")
+  }
+  let dot = tar::Entry::new(tar::Header::new(".", 0L), Bytes::new(0))
+  debug_assert(setup_bad_archive(w, tmp, [dot, entry("ok")], 2L).is_err(), "only directory headers can stand for root")
+  debug_assert(setup_bad_archive(w, tmp, [entry("a"), entry("A")], 4L).is_err(), "alias")
+  for n in [1L, 3L] { debug_assert(setup_bad_archive(w, tmp, [entry("a")], n).is_err(), "size") }
+  must_ok(setup_bad_archive(w, tmp, [entry("nested/ok")], 2L))
+  debug_assert(must_ok(read_text(w, path_join(tmp, "stage/nested/ok"))) == "ok", "positive control")
+  let _ = fs::remove_all(w, tmp)
+}
+
+test "Setup engine Windows ACL and protected activation run in an isolated ProgramData tree" (w : World) {
+  if !os::is_windows() { return }
+  let parent = must_ok(win_result(win_ops::known_folder(win_ops::KnownFolder::ProgramData)))
+  let tmp = path_join(parent, "Zan-Setup-Test-" + must_ok(io_result(rand::random_hex(w, 16))))
+  let root = path_join(tmp, "Zan")
+  for dir in [tmp, root] { must_ok(win_result(win_ops::ensure_admin_only_dir(dir))) }
+  let src = path_join(tmp, "src")
+  for name in ["ZanLauncher.exe", "chrome.exe", "zan-updater.exe"] { write_fake(w, path_join(src, name), name) }
+  write_fake(w, path_join(src, "zan-version.json"), "{\"version\":\"1.0.0\"}")
+  let stub = path_join(tmp, "stub")
+  let exe = path_join(tmp, "setup.exe")
+  must_ok(io_result(fs::write_file(w, stub, sfx_test_pe(4096))))
+  let _ = must_ok(pack_sfx(w, stub, "", "", src, "1.0.0", exe))
+  let e = setup_fixture(w, root, true, "native", [])
+  debug_assert(setup_machine_transaction(w, e, exe, false, root).is_err() && e.code == 11, "never redirect PF64")
+  must_ok(setup_machine_locked(w, e, exe, false, setup_inspect_machine))
+  debug_assert(machine_complete(must_ok(machine_protected_state(w, root)), "1.0.0"), "protected tree after icacls")
+  must_ok(setup_machine_locked(w, e, exe, true, setup_inspect_machine))
+  debug_assert(win_regular(w, path_join(root, SFX_UNINSTALLER)), "host owns self-deletion")
+  must_ok(io_result(fs::remove_all(w, tmp)))
+}
+fn bind_windows_host() -> SetupHost[win_ops::ShortcutInfo] {
+  SetupHost::{
+    create_shortcut: win_ops::create_shortcut,
+    read_shortcut: win_ops::read_shortcut,
+    shell_open: win_ops::shell_open,
+    message_box_error: win_ops::message_box_error,
+    set_default_dll_directories_system32: win_ops::set_default_dll_directories_system32,
+    system_directory: win_ops::system_directory,
+    raw_command_line: win_ops::raw_command_line,
+    spawn_raw_cmdline: win_ops::spawn_raw_cmdline,
+  }
+}
+
+test "Setup engine shortcut removal continues after multiple errors" (w : World) {
+  let tmp = mk_tmp(w, "unlink")
+  let menu = path_join(tmp, "Zan")
+  let links = setup_links(w, tmp, menu, Some(path_join(tmp, "desktop")))
+  for i in 0..<2 { must_ok(io_result(fs::create_dir_all(w, links[i].path))) }
+  write_fake(w, links[2].path, "shortcut")
+  debug_assert(setup_remove_links(w, links, menu) is Err(e) &&
+    e.contains(links[0].path) && e.contains(links[1].path), "both errors reported")
+  debug_assert(fs::lstat(w, links[2].path).is_err(), "desktop link still removed")
+  let _ = fs::remove_all(w, tmp)
+}
+
+test "Setup engine user root lock and apply lock both exit one" (w : World) {
+  let tmp = mk_tmp(w, "setup-busy")
+  let root = path_join(tmp, "Zan")
+  let data = path_join(tmp, "data")
+  for path in [path_join(root, ".install.lock"), path_join(data, "updates/apply.lock")] {
+    let lock = match must_ok(try_updater_lock(w, path)) { Some(file) => file, None => panic("fixture lock") }
+    let e = setup_fixture(w, root, false, "", [])
+    let result = setup_user_transaction(w, e, "unused", false, data)
+    let _ = fs::close(w, lock)
+    debug_assert(result.is_err() && e.code == 1, "user lock exit code")
+  }
+  let _ = fs::remove_all(w, tmp)
+}
+
+test "Setup engine Windows refuses custom PF64 before progress and rechecks menu at use" (w : World) {
+  if !os::is_windows() { return }
+  let host = bind_windows_host()
+  let parent = must_ok(win_result(win_ops::known_folder(win_ops::KnownFolder::ProgramData)))
+  let tmp = path_join(parent, "Zan-Shortcut-Test-" + must_ok(io_result(rand::random_hex(w, 16))))
+  let menu = path_join(tmp, "Zan")
+  let log : Array[String] = []
+  let e = setup_fixture(w, tmp, true, "", log)
+  let opts = setup_args(["--install-pipe", "--dir", tmp], "")
+  let code = must_ok(setup_windows(w, host, e.pipe, "unused", opts, true))
+  debug_assert(code == 11 && log.length() == 1 && log[0].starts_with("ERROR\t"), "only a terminal error")
+  must_ok(win_result(win_ops::ensure_admin_only_dir(tmp)))
+  let shell = must_ok(setup_shell_at(w, host, e, menu, tmp))
+  write_fake(w, menu, "not a directory")
+  debug_assert(shell.create_shortcuts(tmp, false).is_err() && e.code == 12, "changed menu at creation")
+  e.code = 15
+  debug_assert(shell.remove_shortcuts().is_err() && e.code == 12, "changed menu at removal")
+  debug_assert(must_ok(read_text(w, menu)) == "not a directory", "menu untouched")
+  must_ok(io_result(fs::remove_all(w, tmp)))
+}

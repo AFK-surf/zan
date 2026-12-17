@@ -409,18 +409,14 @@ pub fn verify_sfx(path : String) -> Result[SfxReport, String] {
   result
 }
 
-fn verify_sfx_open(file : fs_ops::File) -> Result[SfxReport, String] {
-  let t = read_sfx_trailer(file)?
-  let signed = authenticode_signed(file_at(file), file.size_at_open())?
-  if t.ui_size > 0L && !sfx_same(sfx_section_sha256(file, t.ui_offset, t.ui_size)?, t.ui_sha256) {
-    return Err("embedded UI SHA-256 mismatch")
-  }
-  let digest = crypto::Sha256::new()
-  let mut offset = t.payload_offset
-  let end = t.payload_offset + t.payload_size
+fn sfx_reader(
+  file : fs_ops::File, start : Int64, size : Int64, limit : Int64, digest : crypto::Sha256,
+) -> Result[(Int) -> Result[Bytes, String], String] {
+  let mut offset = start
+  let end = start + size
   // The Go packer writes 32 MiB windows; the installer stub accepts them.
   let limits = zstd::ZstdLimits::{ ..zstd::ZstdLimits::default(), max_window_bytes: 33554432 }
-  let decoder = archive_result(zstd::ZstdStreamDecoder::with_limits_max_output(limits, SFX_MAX_PAYLOAD + 536870912L), zstd::zstd_error_to_string)?
+  let decoder = archive_result(zstd::ZstdStreamDecoder::with_limits_max_output(limits, limit), zstd::zstd_error_to_string)?
   let mut more = false
   let read = fn(want : Int) -> Result[Bytes, String] {
     while true {
@@ -441,6 +437,17 @@ fn verify_sfx_open(file : fs_ops::File) -> Result[SfxReport, String] {
     }
     Ok(Bytes::new(0))
   }
+  Ok(read)
+}
+
+fn verify_sfx_open(file : fs_ops::File) -> Result[SfxReport, String] {
+  let t = read_sfx_trailer(file)?
+  let signed = authenticode_signed(file_at(file), file.size_at_open())?
+  if t.ui_size > 0L && !sfx_same(sfx_section_sha256(file, t.ui_offset, t.ui_size)?, t.ui_sha256) {
+    return Err("embedded UI SHA-256 mismatch")
+  }
+  let digest = crypto::Sha256::new()
+  let read = sfx_reader(file, t.payload_offset, t.payload_size, SFX_MAX_PAYLOAD + 536870912L, digest)?
   let archive = tar::StreamReader::with_limits(read, tar::Limits::{ ..tar::Limits::streaming(), max_entry_size: SFX_MAX_PAYLOAD })
   let mut total = 0L
   let mut own_present = false

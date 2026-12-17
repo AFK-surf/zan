@@ -1,0 +1,189 @@
+///| The trailer, payload and stub all come from one open installer.
+import "crypto"
+import "fs"
+import "fs_ops"
+import "ioerr"
+import "os"
+import "strs"
+import "tar"
+
+fn setup_check_cancel(pipe : SetupPipe) -> Result[Unit, String] {
+  if pipe.cancelled() { Err("installation cancelled") } else { Ok(()) }
+}
+
+fn setup_output(
+  w : World, parent : fs::Dir, name : String, mode : Int,
+  write : (fs::File) -> Result[Unit, String],
+) -> Result[Unit, String] {
+  let out = io_result(fs::dir_open_file(w, parent, name, fs::OpenOptions::{
+    ..fs::open_options(), create_new: true, nofollow: true, write: true, mode,
+  }))?
+  let result = match fs::file_metadata(w, out) {
+    Ok(info) => if info.reparse_tag == 0 && info.kind is fs::FileKind::File { write(out) } else { Err("unsafe output file") }
+    Err(e) => Err(e.message)
+  }
+  let sync = if result.is_ok() { io_result(fs::sync(w, out)) } else { result }
+  let closed = fs::close(w, out)
+  sync?
+  io_result(closed)
+}
+
+fn setup_directory(w : World, dir : fs::Dir) -> Result[fs::Dir, String] {
+  let result = fs::dir_metadata(w, dir)
+  if result is Ok(info) && info.reparse_tag == 0 && info.kind is fs::FileKind::Dir { return Ok(dir) }
+  let _ = fs::dir_close(w, dir)
+  Err("unsafe Setup directory")
+}
+
+fn setup_executable(
+  w : World, path : String, write : (fs::File) -> Result[Unit, String],
+) -> Result[Unit, String] {
+  if !setup_root_exists(w, path_dir(path))? { return Err("missing output directory") }
+  let dir = setup_directory(w, io_result(fs::open_dir(w, path_dir(path)))?)?
+  let result = setup_output(w, dir, path_base(path), 448, write)
+  let _ = fs::dir_close(w, dir)
+  result
+}
+
+fn setup_extract_ui(w : World, file : fs_ops::File, parent : String) -> Result[String, String] {
+  let t = read_sfx_trailer(file)?
+  if t.ui_size == 0L { return Err("installer has no embedded UI") }
+  let hash = crypto::Sha256::new()
+  let read = sfx_reader(file, t.ui_offset, t.ui_size, SFX_MAX_PART, hash)?
+  let dir = io_result(fs::create_temp_dir(w, parent, "zan-setup-ui-*"))?
+  let path = path_join(dir, if os::is_windows() { "zan-setup-ui.exe" } else { "zan-setup-ui" })
+  let result = setup_executable(w, path, fn(out : fs::File) -> Result[Unit, String] {
+    let mut size = 0L
+    while true {
+      let data = read(DELTA_CHUNK)?
+      if data.length() == 0 { break }
+      size += data.length().to_int64()
+      io_result(fs::write_all(w, out, data))?
+    }
+    if size == 0L || !sfx_same(hash.finalize(), t.ui_sha256) { return Err("invalid embedded UI") }
+    Ok(())
+  })
+  if result is Err(e) {
+    let _ = setup_remove(w, dir, dir=true)
+    return Err(e)
+  }
+  Ok(path)
+}
+
+// Resolve only one component at a time, relative to a live directory handle.
+// Neither an existing link nor a directory replaced by a link may be followed.
+fn setup_subdir(w : World, dir : fs::Dir, name : String) -> Result[fs::Dir, String] {
+  match fs::dir_symlink_metadata_at(w, dir, name) {
+    Ok(info) => if info.reparse_tag != 0 || !(info.kind is fs::FileKind::Dir) { return Err("unsafe payload path") }
+    Err(e) => if !ioerr::is_not_found(e) { return Err(e.message) }
+  }
+  match fs::open_subdir(w, dir, name) {
+    Ok(d) => return setup_directory(w, d)
+    Err(e) => if !ioerr::is_not_found(e) { return Err(e.message) }
+  }
+  io_result(fs::dir_create_dir(w, dir, name, 493L))?
+  setup_directory(w, io_result(fs::open_subdir(w, dir, name))?)
+}
+
+fn setup_member(
+  w : World, root : fs::Dir, parts : Array[String], directory : Bool, mode : Int,
+  write : (fs::File) -> Result[Unit, String],
+) -> Result[Unit, String] {
+  let mut parent = root
+  let count = if directory { parts.length() } else { parts.length() - 1 }
+  for i in 0..<count {
+    let child = setup_subdir(w, parent, parts[i])
+    if i > 0 { let _ = fs::dir_close(w, parent) }
+    parent = child?
+  }
+  let result = if directory { Ok(()) } else { setup_output(w, parent, parts[count], mode, write) }
+  if count > 0 { let _ = fs::dir_close(w, parent) }
+  result
+}
+
+fn setup_unpack(
+  w : World, file : fs_ops::File, t : SfxTrailer, root : fs::Dir, pipe : SetupPipe, span : Int,
+) -> Result[Unit, String] {
+  let digest = crypto::Sha256::new()
+  let read = sfx_reader(file, t.payload_offset, t.payload_size, SFX_MAX_PAYLOAD + 536870912L, digest)?
+  let archive = tar::StreamReader::with_limits(read, tar::Limits::{ ..tar::Limits::streaming(), max_entry_size: SFX_MAX_PAYLOAD })
+  let seen : Map[String, Bool] = Map()
+  let mut total = 0L
+  let mut last = -1
+  while true {
+    setup_check_cancel(pipe)?
+    let header = match archive_result(archive.next(), tar::error_message)? {
+      Some(h) => h
+      None => break
+    }
+    let directory = header.typeflag == tar::type_dir()
+    if archive.is_sparse() || (!directory && !regular_delta_member(header)) ||
+    (directory && header.size != 0L) { return Err("unsupported Setup archive entry") }
+    if directory && (header.name == "." || header.name == "./") { continue }
+    let raw = header.name.replace("\\", "/")
+    let name = if directory { archive_trim_dir(raw) } else { raw }
+    let parts = name.split("/")
+    for part in parts { validate_sfx_component(part)? }
+    let key = strs::to_lower(name)
+    if seen.contains(key) { return Err("duplicate Setup archive entry: " + name) }
+    seen[key] = true
+    if header.size < 0L || header.size > t.uncompressed - total { return Err("payload exceeds declared size") }
+    setup_member(w, root, parts, directory, ((header.mode & 511L) | 420L).to_int(), fn(out : fs::File) -> Result[Unit, String] {
+      let copied = archive_result(archive.copy_data(fn(data : Bytes) -> Result[Unit, String] {
+        setup_check_cancel(pipe)?
+        io_result(fs::write_all(w, out, data))?
+        total += data.length().to_int64()
+        let percent = if total == t.uncompressed { 99 } else { (total * 100L / t.uncompressed).to_int() }
+        let pct = 10 + percent * span / 100
+        if pct != last {
+          last = pct
+          setup_emit(pipe, SetupEvent::Progress(pct, "Unpacking Zan engine", name))?
+        }
+        Ok(())
+      }, DELTA_CHUNK), tar::error_message)?
+      if copied != header.size { return Err("incomplete payload file") }
+      Ok(())
+    })?
+  }
+  while read(DELTA_CHUNK)?.length() != 0 { setup_check_cancel(pipe)? }
+  if total != t.uncompressed || !sfx_same(digest.finalize(), t.payload_sha256) { return Err("invalid payload size or SHA-256") }
+  Ok(())
+}
+
+fn setup_extract_payload(
+  w : World, file : fs_ops::File, t : SfxTrailer, stage : String, pipe : SetupPipe, machine : Bool,
+) -> Result[Unit, String] {
+  setup_check_cancel(pipe)?
+  if !io_result(fs::create_dir(w, stage))? { return Err("Setup staging directory exists") }
+  if !setup_root_exists(w, stage)? { return Err("missing staging directory") }
+  let dir = setup_directory(w, io_result(fs::open_dir(w, stage))?)?
+  let result = setup_unpack(w, file, t, dir, pipe, if machine { 70 } else { 72 })
+  let _ = fs::dir_close(w, dir)
+  if result.is_err() { let _ = setup_remove(w, stage, dir=true) }
+  result
+}
+
+fn setup_uninstaller(
+  w : World, file : fs_ops::File, t : SfxTrailer, stage : String, dst : String,
+) -> Result[Unit, String] {
+  if authenticode_signed(file_at(file), file.size_at_open())? {
+    let src = path_join(stage, SFX_UNINSTALLER)
+    if !win_regular(w, src) { return Err("missing signed payload uninstaller") }
+    let own = fs_result(fs_ops::open_ro(src))?
+    let signed = authenticode_signed(file_at(own), own.size_at_open())
+    let _ = own.close()
+    if !signed? { return Err("unsigned payload uninstaller") }
+    machine_install_root_file(w, src, dst)?
+    return io_result(fs::remove_file(w, src))
+  }
+  check_sfx_stub(file, t)?
+  setup_executable(w, dst, fn(out : fs::File) -> Result[Unit, String] {
+    let mut pos = 0L
+    while pos < t.ui_offset {
+      let data = sfx_read(file, pos, delta_chunk_length(t.ui_offset - pos))?
+      io_result(fs::write_all(w, out, data))?
+      pos += data.length().to_int64()
+    }
+    Ok(())
+  })
+}
