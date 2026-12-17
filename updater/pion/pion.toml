@@ -6,4 +6,9 @@ license = "MIT"
 [dependencies]
 json = { std = true }
 fs = { std = true }
+ioerr = { std = true }
 os = { std = true }
+base64 = { git = "https://github.com/AFK-surf/pion-packages.git", rev = "dd407b1af28bd711c633ba11795def5af1c72439", subdir = "packages/base64" }
+crypto = { git = "https://github.com/AFK-surf/pion-packages.git", rev = "dd407b1af28bd711c633ba11795def5af1c72439", subdir = "packages/crypto" }
+strs = { git = "https://github.com/AFK-surf/pion-packages.git", rev = "dd407b1af28bd711c633ba11795def5af1c72439", subdir = "packages/strs" }
+fs_ops = { git = "https://github.com/AFK-surf/pion-native.git", rev = "82cacf32a59627e2e1136c32ce3284dd4402fdd9", subdir = "packages/fs_ops" }

@@ -114,6 +114,19 @@ jobs:
         with:
           node-version: 24
 
+      - name: Check Pion updater protocol against Go
+        run: |
+          set -euo pipefail
+          source ui/deps.env
+          export PION_REV
+          bash .github/scripts/fetch-prebuilt-pion.sh linux-x86_64
+          export PION_SRC="$PWD/.pion" PIONC="$PWD/.pion/out/pionc2"
+          export PION_QBE="$PWD/.pion/out/qbe" PION_RT_LIB="$PWD/.pion/out/libpionrt.a"
+          "$PIONC" fmt --check updater/pion
+          "$PIONC" check --locked --json updater/pion
+          "$PIONC" test --locked --json updater/pion
+          python3 updater/pion/parity_test.py
+
       - name: Test, Vet, Wire Parity, Cross-Compile & Script Suites (Pipelined)
         run: |
           set -euo pipefail

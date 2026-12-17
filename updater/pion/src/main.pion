@@ -13,7 +13,7 @@ fn read_text(w : World, path : String) -> Result[String, String] {
 
 fn dispatch(w : World, args : Array[String]) -> Result[String, String] {
   if args.length() < 2 {
-    return Err("usage: zan-updater-core <semver-cmp|validate-version|manifest-marshal|manifest-canonical|manifest-validate|manifest-policy|envelope-roundtrip|state-roundtrip|state-normalize|resolve-app|resolve-updater> ...")
+    return Err("usage: zan-updater-core <command> ...")
   }
   let sub = args[1]
   let n = args.length()
@@ -40,6 +40,29 @@ fn dispatch(w : World, args : Array[String]) -> Result[String, String] {
       revoked_key_ids: if args[6].length() == 0 { [] } else { args[6].split(",") },
     }
     Ok("OK|" + check_manifest_policy(m, wm, now_s, args[7] == "1", args[8] == "1")?.join(",") + "\n")
+  } else if sub == "verify-envelope" && n == 8 {
+    let now_s = match parse_go_atoi(args[3]) {
+      Some(v) => v
+      None => return Err("invalid now_secs")
+    }
+    let wm = Watermark::{
+      high_water_version: args[4],
+      high_water_published_at: args[5],
+      revoked_key_ids: if args[6] == "" { [] } else { args[6].split(",") },
+    }
+    let verified = verify_update_envelope(read_text(w, args[2])?, production_update_keys()?, wm, now_s, args[7] == "1")?
+    let role = if verified.root { "root" } else { "release" }
+    Ok("OK|" + verified.manifest.version + "|" + verified.key_id + "|" + role + "|" + verified.revoked_key_ids.join(",") + "\n")
+  } else if sub == "sign-envelope" && n == 5 {
+    let manifest = parse_manifest(read_text(w, args[2])?)?
+    Ok(marshal_envelope(sign_update_with_base64_key(manifest, args[3], read_text(w, args[4])?)?))
+  } else if sub == "hash-file" && n == 3 {
+    let digest = hash_bundle_file(w, args[2])?
+    Ok(digest.sha256 + " " + digest.size.to_string() + "\n")
+  } else if sub == "tree-hash" && n == 4 {
+    Ok(scan_bundle_tree(w, args[2], args[3])?.sha256 + "\n")
+  } else if sub == "tree-hash-installed" && n == 4 {
+    Ok(scan_bundle_tree(w, args[2], args[3], installed=true)?.sha256 + "\n")
   } else if sub == "envelope-roundtrip" && n == 3 {
     Ok(marshal_envelope(parse_envelope(read_text(w, args[2])?)?))
   } else if sub == "state-roundtrip" && n == 4 {

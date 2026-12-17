@@ -1,0 +1,49 @@
+import "base64"
+import "crypto"
+
+test "v1 verifies original bytes and allows only active root signers to revoke keys" {
+  let release_seed = Bytes::new(32)
+  let root_seed = Bytes::new(32)
+  root_seed[0] = 1.to_byte()
+  let release = match crypto::ed25519_public_key(release_seed) {
+    Ok(key) => UpdateKey::{ id: "test-release", root: false, public_key: key }
+    Err(_) => panic("release fixture key")
+  }
+  let root = match crypto::ed25519_public_key(root_seed) {
+    Ok(key) => UpdateKey::{ id: "test-root", root: true, public_key: key }
+    Err(_) => panic("root fixture key")
+  }
+  let trusted = [release, root]
+  let manifest = sample_manifest_obj("0.3.1", "2026-12-07T12:00:00Z", "2027-01-06T12:00:00Z")
+  let now = must_ok(parse_rfc3339(manifest.published_at)).secs
+  let watermark = Watermark::{ high_water_version: "", high_water_published_at: "", revoked_key_ids: [] }
+  let raw = (" " + marshal_manifest(manifest) + "\n").to_bytes()
+  let sig = match crypto::ed25519_sign(release_seed, v1_signature_message(raw)) {
+    Ok(sig) => base64::encode(sig)
+    Err(_) => panic("test signature")
+  }
+  let original = Envelope::{
+    schema_version: SCHEMA_VERSION,
+    signed: base64::encode(raw),
+    sigs: Some([Signature::{ key_id: release.id, sig }]),
+  }
+  debug_assert(verify_update_envelope(marshal_envelope(original), trusted, watermark, now, false) is Ok(_), "whitespace is part of signed bytes")
+
+  let revokes = Manifest::{ ..manifest, revoked_key_ids: ["test-retired"] }
+  let seeds : Map[String, Bytes] = Map()
+  seeds[release.id] = release_seed
+  let release_only = must_ok(sign_update_envelope(revokes, seeds))
+  debug_assert(verify_update_envelope(marshal_envelope(release_only), trusted, watermark, now, false) is Err(_), "release cannot revoke")
+
+  seeds[root.id] = root_seed
+  let mixed = marshal_envelope(must_ok(sign_update_envelope(revokes, seeds)))
+  let verified = must_ok(verify_update_envelope(mixed, trusted, watermark, now, false))
+  debug_assert(verified.key_id == root.id && verified.root, "root takes precedence")
+  debug_assert(verified.revoked_key_ids == ["test-retired"], "root revocation persisted")
+  let root_revoked = Watermark::{ ..watermark, revoked_key_ids: [root.id] }
+  debug_assert(verify_update_envelope(mixed, trusted, root_revoked, now, false) is Err(_), "locally revoked root has no authority")
+
+  let self_revokes = Manifest::{ ..manifest, revoked_key_ids: [root.id] }
+  let mixed = marshal_envelope(must_ok(sign_update_envelope(self_revokes, seeds)))
+  debug_assert(verify_update_envelope(mixed, trusted, watermark, now, false) is Err(_), "self-revoked root has no authority")
+}

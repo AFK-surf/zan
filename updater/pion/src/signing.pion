@@ -1,0 +1,156 @@
+///| Zan v1 signs the bytes carried by the envelope, with the domain prefix.
+import "base64"
+import "crypto"
+import "strs"
+
+pub struct UpdateKey {
+  pub id : String
+  pub root : Bool
+  pub public_key : Bytes
+}
+
+pub struct VerifiedManifest {
+  pub manifest : Manifest
+  pub key_id : String
+  pub root : Bool
+  pub revoked_key_ids : Array[String]
+}
+
+// Go's StdEncoding permits CR/LF and ignores unused bits in the last sextet.
+// Keep the standard alphabet and required padding.
+fn decode_v1_base64(s : String) -> Result[Bytes, String] {
+  let text = strs::replace_n(strs::replace_n(s, "\r", "", -1), "\n", "", -1)
+  if text.length() % 4 != 0 || text.contains("-") || text.contains("_") {
+    return Err("invalid base64")
+  }
+  match base64::decode(text) {
+    Ok(bytes) => Ok(bytes)
+    Err(base64::Base64Error::NonCanonical(_)) => {
+      match base64::decode_loose(text) {
+        Ok(bytes) => Ok(bytes)
+        Err(_) => Err("invalid base64")
+      }
+    }
+    Err(_) => Err("invalid base64")
+  }
+}
+
+pub fn production_update_keys() -> Result[Array[UpdateKey], String] {
+  Ok([
+    UpdateKey::{
+      id: "zan-root-2026-01",
+      root: true,
+      public_key: decode_v1_base64("+WsawuAKGyjyIAi22pHlgaAgkyjwtI9jyKKQ4qOjcFg=")?,
+    },
+    UpdateKey::{
+      id: "zan-rel-2026-01",
+      root: false,
+      public_key: decode_v1_base64("o6hPDijkm7mSGV66tzlhU9YUBg/4IRhuTTVKQM8Fjlw=")?,
+    },
+  ])
+}
+
+fn v1_signature_message(payload : Bytes) -> Bytes {
+  SIGNATURE_DOMAIN_SEP.to_bytes().concat(payload)
+}
+
+pub fn verify_update_envelope(
+  raw : String,
+  trusted : Array[UpdateKey],
+  watermark : Watermark,
+  now_secs : Int64,
+  allow_expired : Bool,
+) -> Result[VerifiedManifest, String] {
+  let envelope = parse_envelope(raw)?
+  let signatures = match envelope.sigs {
+    Some(signatures) => signatures
+    None => return Err("missing signatures")
+  }
+  if envelope.schema_version != SCHEMA_VERSION || envelope.signed.length() == 0 ||
+  signatures.length() == 0 {
+    return Err("invalid envelope")
+  }
+  let payload = decode_v1_base64(envelope.signed)?
+  let manifest = parse_manifest(payload.to_string())?
+  let revoked : Map[String, Bool] = Map()
+  for id in watermark.revoked_key_ids { revoked[id] = true }
+  for id in manifest.revoked_key_ids { revoked[id] = true }
+  let active : Map[String, UpdateKey] = Map()
+  for key in trusted {
+    if !revoked.contains(key.id) { active[key.id] = key }
+  }
+  let message = v1_signature_message(payload)
+  let mut signer : Option[UpdateKey] = None
+  for signature in signatures {
+    match (active.get(signature.key_id), decode_v1_base64(signature.sig)) {
+      (Some(key), Ok(sig)) => {
+        if crypto::ed25519_verify(key.public_key, message, sig) {
+          match signer {
+            Some(_) => { if key.root { signer = Some(key) } }
+            None => signer = Some(key)
+          }
+        }
+      }
+      _ => ()
+    }
+  }
+  match signer {
+    None => Err("manifest signature verification failed")
+    Some(key) => {
+      let merged = check_manifest_policy(manifest, watermark, now_secs, allow_expired, key.root)?
+      Ok(VerifiedManifest::{ manifest, key_id: key.id, root: key.root, revoked_key_ids: merged })
+    }
+  }
+}
+
+// encoding/json marshals the v1 struct in field order and escapes these five
+// code points in strings. The compact JSON codec already handles JSON escaping.
+pub fn go_v1_manifest_json(manifest : Manifest) -> String {
+  let text = marshal_manifest(manifest)
+  let text = strs::replace_n(text, "&", "\\u0026", -1)
+  let text = strs::replace_n(text, "<", "\\u003c", -1)
+  let text = strs::replace_n(text, ">", "\\u003e", -1)
+  let text = strs::replace_n(text, "\u{2028}", "\\u2028", -1)
+  strs::replace_n(text, "\u{2029}", "\\u2029", -1)
+}
+
+pub fn sign_update_envelope(
+  manifest : Manifest,
+  seeds : Map[String, Bytes],
+) -> Result[Envelope, String] {
+  validate_schema(manifest)?
+  if seeds.length() == 0 { return Err("at least one signing key is required") }
+  let payload = go_v1_manifest_json(manifest).to_bytes()
+  let message = v1_signature_message(payload)
+  let signatures : Array[Signature] = []
+  for key_id in seeds.keys() {
+    let seed = seeds[key_id]
+    let pair = match crypto::Ed25519KeyPair::from_seed(seed) {
+      Ok(pair) => pair
+      Err(_) => return Err("invalid Ed25519 seed")
+    }
+    let signed = pair.try_sign(message)
+    pair.wipe()
+    match signed {
+      Ok(sig) => signatures.push(Signature::{ key_id, sig: base64::encode(sig) })
+      Err(_) => return Err("Ed25519 signing failed")
+    }
+  }
+  Ok(Envelope::{ schema_version: SCHEMA_VERSION, signed: base64::encode(payload), sigs: Some(signatures) })
+}
+
+pub fn sign_update_with_base64_key(manifest : Manifest, id : String, text : String) -> Result[Envelope, String] {
+  let key = decode_v1_base64(trim_go_space(text))?
+  let result = if key.length() == 32 || key.length() == 64 {
+    let seed = key.slice(0, 32)
+    let seeds : Map[String, Bytes] = Map()
+    seeds[id] = seed
+    let signed = sign_update_envelope(manifest, seeds)
+    for i in 0..<seed.length() { seed[i] = 0.to_byte() }
+    signed
+  } else {
+    Err("invalid Ed25519 private key length")
+  }
+  for i in 0..<key.length() { key[i] = 0.to_byte() }
+  result
+}
