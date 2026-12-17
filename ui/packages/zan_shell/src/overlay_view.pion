@@ -1573,7 +1573,7 @@ fn build_zan_settings_extra_general(
 
               // Right side: Switch / Rename / 2-step Delete.
               row.show(fn() { !is_renaming() }, at_once=true, fn(acts : view::View) -> Unit {
-                let _ = acts.row(view::Live::Is(true)).gap(view::Live::Is(6.0)).rigid()
+                let _ = acts.row(view::Live::Is(true)).gap(view::Live::Is(8.0)).rigid()
                 acts.show(fn() { is_active() && !is_confirming() }, at_once=true, fn(sw : view::View) -> Unit {
                   shell_ui::shell_settings_action_gap(sw)
                 })
@@ -1820,7 +1820,7 @@ fn build_zan_settings_extra_general(
                 />.allow_ellipsis(view::Live::Is(true))
               })
               let _ = lbl_wrap.box(fn(acts : view::View) -> Unit {
-                let _ = acts.row(view::Live::Is(true)).gap(view::Live::Is(6.0)).rigid()
+                let _ = acts.row(view::Live::Is(true)).gap(view::Live::Is(8.0)).rigid()
                 let is_confirming_space = fn() { store.confirm_delete_space_id.get() == sid_now() }
                 // (another Profile's Space: its pen's column kept, empty, the rows' actions in line)
                 acts.show(fn() { !zan_space_can_edit(store, sid_now()) && !is_confirming_space() }, at_once=true, fn(ed : view::View) -> Unit {
@@ -1975,7 +1975,7 @@ fn build_zan_settings_extra_general(
               />.allow_ellipsis(view::Live::Is(true))
             })
             let _ = row.box(fn(acts : view::View) -> Unit {
-              let _ = acts.row(view::Live::Is(true)).gap(view::Live::Is(6.0)).rigid()
+              let _ = acts.row(view::Live::Is(true)).gap(view::Live::Is(8.0)).rigid()
               let _ = shell_ui::shell_settings_icon_action(
                 acts,
                 fn() { "Add Active Tab to Folder " + fl_now().name },
