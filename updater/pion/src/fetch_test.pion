@@ -1,0 +1,29 @@
+import "fetch"
+
+test "TLS read failures take the transfer retry path after response headers" (w : World) {
+  let tls = fetch::FetchError::{ kind: fetch::ErrorKind::Tls, message: "private detail", cause: None }
+  let reading = release_transport_failure(tls, "update.zip", "transfer", true)
+  debug_assert(reading.message == "transfer update.zip: unexpected EOF", reading.message)
+  debug_assert(reading.receiving_body, "response has started")
+  let mut attempts = 0
+  let retried = retry_release(w, fn() -> Result[Unit, ReleaseFailure] {
+    attempts = attempts + 1
+    if attempts == 1 { Err(reading) } else { Ok(()) }
+  })
+  debug_assert(retried.is_ok() && attempts == 2, "body read failures can resume with the remaining budget")
+}
+
+test "TLS failures before response headers stop after one attempt" (w : World) {
+  let tls = fetch::FetchError::{ kind: fetch::ErrorKind::Tls, message: "private detail", cause: None }
+  let handshake = release_transport_failure(tls, "update.zip", "GET", false)
+  let mut attempts = 0
+  let result = retry_release(w, fn() -> Result[Unit, ReleaseFailure] {
+    attempts = attempts + 1
+    Err(handshake)
+  })
+  debug_assert(attempts == 1, "handshake failures are terminal")
+  match result {
+    Err(message) => debug_assert(message == "GET update.zip: TLS handshake failed", message)
+    Ok(_) => panic("handshake unexpectedly succeeded")
+  }
+}

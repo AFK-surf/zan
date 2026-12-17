@@ -4,6 +4,7 @@ version = "0.1.0"
 license = "MIT"
 
 [dependencies]
+fetch = { std = true }
 json = { std = true }
 fs = { std = true }
 ioerr = { std = true }
