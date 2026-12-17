@@ -1,0 +1,328 @@
+///| Removes a legacy per-user install (%LOCALAPPDATA%\Programs\Zan) once the
+///| machine install under Program Files runs, without ever touching User Data:
+///| owned payload only, shortcuts and registry entries only when they point at
+///| what is gone, and nothing while any of it is in use.
+import "fs"
+import "ioerr"
+import "strs"
+import "win_ops"
+
+let LEGACY_UNINSTALL_KEY : String = "Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\Zan"
+let LEGACY_CLIENT_KEY : String = "Software\\Clients\\StartMenuInternet\\Zan"
+let LEGACY_PROGID_KEY : String = "Software\\Classes\\ZanHTML"
+let LEGACY_REG_APPS_KEY : String = "Software\\RegisteredApplications"
+let LEGACY_CAPABILITIES : String = "Software\\Clients\\StartMenuInternet\\Zan\\Capabilities"
+
+struct LegacyPaths {
+  profile : String
+  local_app_data : String
+  legacy : String
+  desktop : String
+  programs : String
+  user_data : String
+  machine_root : String
+}
+
+// The Windows side; tests substitute their own.
+struct LegacyBackend {
+  read_reg : (String, String) -> Option[String]
+  delete_value : (String, String) -> Bool
+  delete_tree : (String) -> Bool
+  shortcut_target : (String) -> Option[String]
+  app_busy : (String) -> Bool
+  exe_busy : (String) -> Bool
+  notify : () -> Unit
+}
+
+fn norm_win_path(p : String) -> String {
+  let mut s = strs::to_lower(strs::replace_n(trim_go_space(p), "/", "\\", -1))
+  while s.length() > 3 && s.ends_with("\\") { s = s.slice(0, s.length() - 1) }
+  s
+}
+
+fn same_win_path(a : String, b : String) -> Bool {
+  let na = norm_win_path(a)
+  na != "" && na == norm_win_path(b)
+}
+
+fn win_path_within(target : String, dir : String) -> Bool {
+  let t = norm_win_path(target)
+  let d = norm_win_path(dir)
+  t != "" && d != "" && (t == d || t.starts_with(d + "\\"))
+}
+
+fn command_exe(cmd : String) -> String {
+  let s = trim_go_space(cmd)
+  if s.starts_with("\"") {
+    return match strs::split_once(s.slice(1, s.length()), "\"") {
+      Some((exe, _)) => trim_go_space(exe)
+      None => ""
+    }
+  }
+  match strs::split_once(s, " ") {
+    Some((exe, _)) => exe
+    None => s
+  }
+}
+
+// A real directory or file: no link, junction or other reparse point (cloud
+// placeholders keep their kind and show only in the tag; it is 0 on POSIX).
+fn plain_dir(w : World, dir : String) -> Bool {
+  dir != "" && fs::lstat(w, dir) is Ok(info) && info.kind is fs::FileKind::Dir && info.reparse_tag == 0
+}
+
+fn plain_file(w : World, path : String) -> Bool {
+  fs::lstat(w, path) is Ok(info) && info.kind is fs::FileKind::File && info.reparse_tag == 0
+}
+
+fn missing_path(w : World, path : String) -> Bool {
+  fs::lstat(w, path) is Err(e) && ioerr::is_not_found(e)
+}
+
+fn machine_marker_file(w : World, path : String) -> Bool {
+  match read_text(w, path) {
+    Ok(raw) => {
+      for line in strip_utf8_bom(raw).split("\n") {
+        if trim_go_space(line) == MACHINE_LAYOUT_MARKER_LINE { return true }
+      }
+      false
+    }
+    Err(_) => false
+  }
+}
+
+// The per-user marker: a regular file, not a machine marker, valid version.
+fn legacy_marker(w : World, dir : String) -> Option[(WinMarker, Bool)] {
+  let path = path_join(dir, ".zan-installed")
+  if !plain_file(w, path) || machine_marker_file(w, path) { return None }
+  match read_text(w, path) {
+    Ok(raw) => match win_marker(raw) {
+      Ok(marker) => Some((marker, !trim_go_space(raw).starts_with("zan=")))
+      Err(_) => None
+    }
+    Err(_) => None
+  }
+}
+
+// Removes a tree without following links, at most `depth` levels deep.
+fn remove_owned_no_follow(w : World, path : String, depth : Int) -> Bool {
+  let info = match fs::lstat(w, path) {
+    Ok(info) => info
+    Err(e) => return ioerr::is_not_found(e)
+  }
+  if info.reparse_tag != 0 { return false }
+  match info.kind {
+    fs::FileKind::Dir => ()
+    fs::FileKind::File => return fs::remove_file(w, path).is_ok() || missing_path(w, path)
+    _ => return false
+  }
+  if depth <= 0 { return false }
+  let entries = match fs::read_dir(w, path) {
+    Ok(entries) => entries
+    Err(_) => return false
+  }
+  let mut ok = true
+  for entry in entries { ok = remove_owned_no_follow(w, path_join(path, entry.name), depth - 1) && ok }
+  ok && (fs::remove_dir(w, path).is_ok() || missing_path(w, path))
+}
+
+// A staging directory still locked by an updater keeps the whole install.
+fn legacy_staging_locked(w : World, root : String, staging : Array[String], strict : Bool) -> Bool {
+  let names : Array[String] = []
+  for name in staging {
+    if win_staging_name(name) && !names.contains(name) { names.push(name) }
+  }
+  if !strict && fs::read_dir(w, root) is Ok(entries) {
+    for entry in entries {
+      if entry.name.starts_with(".staging-app-") && entry.name.ends_with(".lock") {
+        let base = entry.name.slice(0, entry.name.length() - 5)
+        if win_staging_name(base) && !names.contains(base) { names.push(base) }
+      }
+    }
+  }
+  for name in names {
+    let path = path_join(root, name) + ".lock"
+    if !plain_file(w, path) { continue }
+    match try_updater_lock(w, path) {
+      Ok(Some(lock)) => { let _ = fs::close(w, lock) }
+      _ => return true
+    }
+  }
+  false
+}
+
+// The owned payload, removed only while nothing in it runs. None when the
+// install is busy (stop), Some(clean) once removal was attempted.
+fn remove_legacy_payload(w : World, p : LegacyPaths, b : LegacyBackend) -> Option[Bool] {
+  let (marker, strict) = match legacy_marker(w, p.legacy) {
+    Some(found) => found
+    None => return None
+  }
+  let staging = if strict { marker.staging } else { [] }
+  if legacy_staging_locked(w, p.legacy, staging, strict) { return None }
+  for exe in ["ZanLauncher.exe", "chrome.exe"] {
+    if b.exe_busy(path_join(p.legacy, exe)) { return None }
+  }
+  for dir in marker.owned {
+    let full = path_join(p.legacy, dir)
+    if plain_dir(w, full) && b.app_busy(full) { return None }
+  }
+  let mut clean = true
+  for dir in marker.owned { if !remove_owned_no_follow(w, path_join(p.legacy, dir), 16) { clean = false } }
+  for dir in staging {
+    if !win_staging_name(dir) { continue }
+    if remove_owned_no_follow(w, path_join(p.legacy, dir), 16) { let _ = fs::remove_file(w, path_join(p.legacy, dir) + ".lock") } else { clean = false }
+  }
+  let files = ["ZanLauncher.exe", "ZanLauncher.exe.old", "zan-updater.exe", "zan-updater.exe.old", "zan.ico", "current.json"]
+  if strict { for name in marker.files { files.push(name) } }
+  for name in files {
+    if name == "Uninstall.exe" || name == "" || name == "." || name == ".." || name == ".zan-installed" || name.contains("/") || name.contains("\\") { continue }
+    let full = path_join(p.legacy, name)
+    if fs::lstat(w, full) is Ok(info) && !(info.kind is fs::FileKind::Dir) {
+      if fs::remove_file(w, full).is_err() && !missing_path(w, full) { clean = false }
+    }
+  }
+  if clean {
+    let uninstaller = path_join(p.legacy, "Uninstall.exe")
+    if fs::lstat(w, uninstaller) is Ok(info) && !(info.kind is fs::FileKind::Dir) {
+      if fs::remove_file(w, uninstaller).is_err() && !missing_path(w, uninstaller) { clean = false }
+    }
+  }
+  Some(clean)
+}
+
+fn cleanup_legacy_with(w : World, p : LegacyPaths, b : LegacyBackend) -> Unit {
+  if p.local_app_data == "" || !same_win_path(p.legacy, path_join(path_join(p.local_app_data, "Programs"), "Zan")) { return }
+  for fence in [path_join(p.local_app_data, "Zan"), p.user_data, p.machine_root] {
+    if fence != "" && (win_path_within(p.legacy, fence) || win_path_within(fence, p.legacy)) { return }
+  }
+  if (p.profile != "" && !plain_dir(w, p.profile)) || !plain_dir(w, p.local_app_data) { return }
+  let uninstall_location = b.read_reg(LEGACY_UNINSTALL_KEY, "InstallLocation").unwrap_or("")
+  let uninstall_string = b.read_reg(LEGACY_UNINSTALL_KEY, "UninstallString").unwrap_or("")
+  let has_uninstall = b.read_reg(LEGACY_UNINSTALL_KEY, "DisplayName").unwrap_or("") != "" || uninstall_location != "" || uninstall_string != ""
+  let parent = path_dir(p.legacy)
+  let parent_missing = missing_path(w, parent)
+  let parent_safe = plain_dir(w, parent)
+  let legacy_missing = parent_missing || (parent_safe && missing_path(w, p.legacy))
+  let legacy_safe = parent_safe && plain_dir(w, p.legacy)
+  let lock_path = path_join(p.legacy, ".install.lock")
+  let lock = if legacy_safe && legacy_marker(w, p.legacy) is Some(_) {
+    match try_updater_lock(w, lock_path) {
+      Ok(Some(lock)) => Some(lock)
+      _ => return
+    }
+  } else {
+    None
+  }
+  let finished = match lock {
+    Some(_) => remove_legacy_payload(w, p, b)
+    None => Some(false)
+  }
+  let release = fn(remove : Bool) -> Unit {
+    if lock is Some(file) {
+      let _ = fs::close(w, file)
+      if remove {
+        let _ = fs::remove_file(w, lock_path)
+        let _ = fs::remove_dir(w, p.legacy)
+      }
+    }
+  }
+  let payload_clean = match finished {
+    None => {
+      release(false)
+      return
+    }
+    Some(clean) => clean || lock is None
+  }
+  if !payload_clean {
+    release(false)
+    return
+  }
+  let target_missing = fn(name : String) -> Bool {
+    legacy_missing || (legacy_safe && missing_path(w, path_join(p.legacy, name)))
+  }
+  let dead_target = fn(target : String, names : Array[String]) -> Bool {
+    for name in names {
+      if same_win_path(target, path_join(p.legacy, name)) { return target_missing(name) }
+    }
+    false
+  }
+  let mut changed = false
+  let clean_link = fn(dir : String, name : String, targets : Array[String]) -> Unit {
+    if !plain_dir(w, dir) { return }
+    let link = path_join(dir, name)
+    if plain_file(w, link) && b.shortcut_target(link) is Some(target) && dead_target(target, targets) && fs::remove_file(w, link).is_ok() {
+      changed = true
+    }
+  }
+  let browsers = ["ZanLauncher.exe", "chrome.exe"]
+  clean_link(p.desktop, "Zan.lnk", browsers)
+  clean_link(p.programs, "Zan.lnk", browsers)
+  let menu = path_join(p.programs, "Zan")
+  if plain_dir(w, p.programs) && plain_dir(w, menu) {
+    clean_link(menu, "Zan.lnk", browsers)
+    clean_link(menu, "Uninstall Zan.lnk", ["Uninstall.exe"])
+    if fs::remove_dir(w, menu).is_ok() { changed = true }
+  }
+  for key in [LEGACY_CLIENT_KEY, LEGACY_PROGID_KEY] {
+    if b.read_reg(key + "\\shell\\open\\command", "") is Some(cmd) && dead_target(command_exe(cmd), browsers) && b.delete_tree(key) { changed = true }
+  }
+  if b.read_reg(LEGACY_REG_APPS_KEY, "Zan") is Some(value) && strs::to_lower(trim_go_space(value)) == strs::to_lower(LEGACY_CAPABILITIES) &&
+  b.read_reg(LEGACY_CLIENT_KEY + "\\shell\\open\\command", "") is None && b.read_reg(LEGACY_CLIENT_KEY, "") is None &&
+  b.delete_value(LEGACY_REG_APPS_KEY, "Zan") { changed = true }
+  let owned_uninstall = if trim_go_space(uninstall_location) != "" { same_win_path(uninstall_location, p.legacy) } else {
+    same_win_path(command_exe(uninstall_string), path_join(p.legacy, "Uninstall.exe"))
+  }
+  if has_uninstall && owned_uninstall && target_missing("Uninstall.exe") && target_missing("ZanLauncher.exe") &&
+  target_missing("chrome.exe") && b.delete_tree(LEGACY_UNINSTALL_KEY) { changed = true }
+  if lock is Some(_) { let _ = fs::remove_file(w, path_join(p.legacy, ".zan-installed")) }
+  release(lock is Some(_))
+  if changed { b.notify() }
+}
+
+fn win_legacy_backend(w : World) -> LegacyBackend {
+  let hkcu = win_ops::RegHive::CurrentUser
+  let gone = fn(r : Result[Unit, win_ops::WinOpsError]) -> Bool {
+    match r {
+      Ok(_) => true
+      Err(win_ops::WinOpsError::NotFound(_)) => true
+      Err(_) => false
+    }
+  }
+  LegacyBackend::{
+    read_reg: fn(key : String, name : String) -> Option[String] {
+      match win_ops::reg_get_string(hkcu, key, name) {
+        Ok(value) => Some(value)
+        Err(_) => None
+      }
+    },
+    delete_value: fn(key : String, name : String) -> Bool { gone(win_ops::reg_delete_value(hkcu, key, name)) },
+    delete_tree: fn(key : String) -> Bool { gone(win_ops::reg_delete_tree(hkcu, key)) },
+    shortcut_target: fn(link : String) -> Option[String] {
+      match win_ops::read_shortcut(link) {
+        Ok(info) => Some(info.target)
+        Err(_) => None
+      }
+    },
+    app_busy: fn(dir : String) -> Bool { win_app_busy(w, dir) },
+    exe_busy: fn(path : String) -> Bool { plain_file(w, path) && win_file_busy(w, path) },
+    notify: fn() -> Unit { let _ = win_ops::shell_notify_assoc_changed() },
+  }
+}
+
+fn known(folder : win_ops::KnownFolder) -> String { win_ops::known_folder(folder).unwrap_or("") }
+
+// Runs for a standard user launched from a confirmed Program Files machine install.
+fn cleanup_legacy_per_user_install(w : World, machine_root : String, user_data : String) -> Unit {
+  if win_ops::is_admin().unwrap_or(true) { return }
+  let pf64 = known(win_ops::KnownFolder::ProgramFilesX64)
+  if pf64 == "" || !same_win_path(machine_root, path_join(pf64, "Zan")) || !plain_dir(w, machine_root) ||
+  !machine_marker_file(w, path_join(machine_root, ".zan-installed")) { return }
+  let local = known(win_ops::KnownFolder::LocalAppData)
+  if local == "" { return }
+  cleanup_legacy_with(w, LegacyPaths::{
+    profile: known(win_ops::KnownFolder::Profile), local_app_data: local,
+    legacy: path_join(path_join(local, "Programs"), "Zan"), desktop: known(win_ops::KnownFolder::Desktop),
+    programs: known(win_ops::KnownFolder::Programs), user_data, machine_root,
+  }, win_legacy_backend(w))
+}

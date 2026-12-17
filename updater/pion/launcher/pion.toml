@@ -1,0 +1,11 @@
+[package]
+name = "zan_launcher"
+version = "0.1.0"
+license = "MIT"
+
+[dependencies]
+zan_updater_core = { path = ".." }
+
+# No console window, as Go's -H=windowsgui.
+[link.windows]
+flags = ["-mwindows"]

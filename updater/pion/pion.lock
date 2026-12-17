@@ -67,8 +67,8 @@ subdir = "packages/updater"
 [[package]]
 name = "win_ops"
 git = "https://github.com/AFK-surf/pion-native.git"
-ref = "tag:win_ops-v0.2.0"
-rev = "69181bd31fa4803f7aa3af571a8e7646f8c19e43"
+ref = "tag:win_ops-v0.3.0"
+rev = "9255eb68857de23beeb77e5ccd539dd1af9da5a4"
 subdir = "packages/win_ops"
 
 [[package]]

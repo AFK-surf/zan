@@ -1,0 +1,250 @@
+///| ZanLauncher.exe: finds the active app directory and shell, starts Chrome
+///| with the launcher's own command line (everything from an unquoted
+///| `--single-argument` on is passed through byte for byte), then starts the
+///| updater in the background. Exit codes: 127 when Chrome cannot start, 126
+///| when it exits non-zero within 500 ms.
+import "fs"
+import "os"
+import "proc"
+import "win_ops"
+
+let LAUNCH_SPAWN_FAILED : Int = 127
+let LAUNCH_EARLY_CRASH : Int = 126
+let LAUNCH_PROBE_MS : Int64 = 500L
+
+// Go's skipSpaces tests bytes with unicode.IsSpace. Between tokens only an
+// ASCII byte can follow, so that is ASCII whitespace.
+fn win_cmd_space(c : Int) -> Bool {
+  c == 32 || (c >= 9 && c <= 13)
+}
+
+fn write_backslashes(out : StringBuilder, count : Int) -> Unit {
+  let mut k = 0
+  while k < count {
+    out.write_string("\\")
+    k = k + 1
+  }
+}
+
+// One CommandLineToArgvW token starting at `i`: its value and the index after it.
+fn next_win_token(s : String, start : Int) -> (String, Int) {
+  let out = StringBuilder::new()
+  let n = s.length()
+  let mut i = start
+  let mut quoted = false
+  while i < n {
+    let c = s.code_unit_at(i)
+    if !quoted && (c == 32 || c == 9) { break }
+    if c == 92 {
+      let mut slashes = 0
+      while i < n && s.code_unit_at(i) == 92 {
+        slashes = slashes + 1
+        i = i + 1
+      }
+      if i < n && s.code_unit_at(i) == 34 {
+        write_backslashes(out, slashes / 2)
+        if slashes % 2 == 1 { out.write_string("\"") } else { quoted = !quoted }
+        i = i + 1
+      } else {
+        write_backslashes(out, slashes)
+      }
+      continue
+    }
+    if c == 34 {
+      if quoted && i + 1 < n && s.code_unit_at(i + 1) == 34 {
+        out.write_string("\"")
+        i = i + 2
+        continue
+      }
+      quoted = !quoted
+      i = i + 1
+      continue
+    }
+    out.write_string(s.slice(i, i + 1))
+    i = i + 1
+  }
+  (out.to_string(), i)
+}
+
+fn skip_win_spaces(s : String, start : Int) -> Int {
+  let mut i = start
+  while i < s.length() && win_cmd_space(s.code_unit_at(i)) { i = i + 1 }
+  i
+}
+
+// The arguments after argv[0] and before an unquoted `--single-argument`,
+// and the verbatim rest of the line from that marker on.
+fn split_windows_command_line(raw : String) -> (Array[String], String) {
+  let before : Array[String] = []
+  let (_, first) = next_win_token(raw, skip_win_spaces(raw, 0))
+  let mut i = first
+  while true {
+    i = skip_win_spaces(raw, i)
+    if i >= raw.length() { break }
+    let (token, next) = next_win_token(raw, i)
+    if token == "--single-argument" && raw.slice(i, next) == "--single-argument" {
+      return (before, raw.slice(i, raw.length()))
+    }
+    before.push(token)
+    i = next
+  }
+  (before, "")
+}
+
+// Microsoft C runtime quoting for one argument.
+fn quote_windows_arg(arg : String) -> String {
+  if arg == "" { return "\"\"" }
+  let mut plain = true
+  for i in 0..<arg.length() {
+    let c = arg.code_unit_at(i)
+    if c == 32 || c == 9 || c == 34 || c == 10 || c == 11 { plain = false }
+  }
+  if plain { return arg }
+  let out = StringBuilder::new()
+  out.write_string("\"")
+  let mut slashes = 0
+  for i in 0..<arg.length() {
+    let c = arg.code_unit_at(i)
+    if c == 92 {
+      slashes = slashes + 1
+      continue
+    }
+    if c == 34 {
+      write_backslashes(out, slashes * 2)
+      out.write_string("\\\"")
+    } else {
+      write_backslashes(out, slashes)
+      out.write_string(arg.slice(i, i + 1))
+    }
+    slashes = 0
+  }
+  write_backslashes(out, slashes * 2)
+  out.write_string("\"")
+  out.to_string()
+}
+
+fn has_arg_prefix(args : Array[String], prefix : String) -> Bool {
+  for arg in args {
+    if arg == "--" { return false }
+    if arg == prefix || arg.starts_with(prefix + "=") { return true }
+  }
+  false
+}
+
+fn extract_user_data_dir(args : Array[String], fallback : String) -> String {
+  for arg in args {
+    if arg == "--" { break }
+    if arg.starts_with("--user-data-dir=") { return arg.slice(16, arg.length()) }
+  }
+  fallback
+}
+
+fn build_windows_chrome_cmdline(chrome : String, shell : String, user_data : String, raw : String) -> String {
+  let (before, tail) = split_windows_command_line(raw)
+  let out = StringBuilder::new()
+  out.write_string(quote_windows_arg(chrome))
+  if !has_arg_prefix(before, "--zan-shell-dir") && shell != "" {
+    out.write_string(" " + quote_windows_arg("--zan-shell-dir=" + shell))
+  }
+  if !has_arg_prefix(before, "--user-data-dir") && user_data != "" {
+    out.write_string(" " + quote_windows_arg("--user-data-dir=" + user_data))
+  }
+  if !has_arg_prefix(before, "--no-first-run") && !has_arg_prefix(before, "--force-first-run") {
+    out.write_string(" --no-first-run")
+  }
+  for arg in before { out.write_string(" " + quote_windows_arg(arg)) }
+  if tail != "" { out.write_string(" " + tail) }
+  out.to_string()
+}
+
+// The shell the launcher hands Chrome; any failure falls back to the bundled one.
+fn launcher_shell(w : World, user_data : String, bundle : BundleVersion, bundled : String) -> (String, String) {
+  with_shell_state_lock(w, user_data, fn() -> Result[(String, String), String] {
+    let (source, verify) = select_launcher_shell(w, user_data, bundle, bundled)?
+    Ok((materialize_shell_runtime(w, user_data, source)?, verify))
+  }).unwrap_or((bundled, ""))
+}
+
+fn launcher_bundle(w : World, version_file : String) -> BundleVersion {
+  let fallback = BundleVersion::{ version: "0.0.0", engine_version: "", platform: "" }
+  let parsed = if version_file == "" { fallback } else { read_bundle_version_file(w, version_file).unwrap_or(fallback) }
+  if parsed.version == "" { BundleVersion::{ ..parsed, version: "0.0.0" } } else { parsed }
+}
+
+// Legacy per-user layouts: drop old app-* directories once no browser runs
+// and the check, apply and install-root locks are free.
+fn cleanup_old_windows_versions(w : World, user_data : String, root : String, active : String) -> Unit {
+  let lockfile = path_join(user_data, "lockfile")
+  if win_file_busy(w, lockfile) { return }
+  let _ = with_update_lock(w, path_join(user_data, "updates/check.lock"), fn() -> Result[Unit, String] {
+    with_apply_lock(w, user_data, fn() -> Result[Unit, String] {
+      with_update_lock(w, path_join(root, ".install.lock"), fn() -> Result[Unit, String] {
+        if win_file_busy(w, lockfile) { return Ok(()) }
+        win_cleanup_owned(w, root, active)
+      })
+    })
+  })
+}
+
+fn run_launcher(w : World) -> Int {
+  let exe = match os::current_exe(w) {
+    Ok(path) => fs::canonicalize_existing(w, path).unwrap_or(path)
+    Err(_) => return 1
+  }
+  let exe_dir = path_dir(exe)
+  let strict = env_get(w, "ZAN_LAUNCHER_STRICT_CURRENT").unwrap_or("") == "1"
+  let resolved = match resolve_active_app_dir(w, exe_dir, strict) {
+    Ok(resolved) => resolved
+    Err(_) => return LAUNCH_SPAWN_FAILED
+  }
+  let root = if resolved.is_machine { path_dir(resolved.dir) } else { exe_dir }
+  let chrome = path_join(resolved.dir, "chrome.exe")
+  let bundled = path_join(resolved.dir, "zan-shell")
+  let version_file = path_join(resolved.dir, "zan-version.json")
+  let updater = resolve_updater_exe(w, exe_dir, resolved.dir, resolved.is_machine)
+  let raw = win_ops::raw_command_line().unwrap_or("")
+  let (before, _) = split_windows_command_line(raw)
+  let fallback = updater_default_user_data(w).unwrap_or("")
+  let user_data = extract_user_data_dir(before, fallback)
+  if !resolved.is_machine && resolved.active != "" { cleanup_old_windows_versions(w, user_data, root, resolved.active) }
+  let (shell, verify) = if fs::stat(w, bundled).is_ok() {
+    launcher_shell(w, user_data, launcher_bundle(w, version_file), bundled)
+  } else {
+    ("", "")
+  }
+  let cmdline = build_windows_chrome_cmdline(chrome, shell, user_data, raw)
+  let pid = match win_ops::spawn_raw_cmdline(chrome, cmdline, LAUNCH_PROBE_MS) {
+    Err(_) => return LAUNCH_SPAWN_FAILED
+    Ok((_, Some(code))) if code != 0 => return LAUNCH_EARLY_CRASH
+    Ok((pid, _)) => pid
+  }
+  if resolved.is_machine { cleanup_legacy_per_user_install(w, root, user_data) }
+  if fs::stat(w, updater).is_ok() {
+    if verify != "" {
+      spawn_background(w, [updater, "verify-boot", "--user-data-dir", user_data, "--shell-version", verify, "--pid", pid.to_string()])
+    }
+    spawn_background(w, [updater, "check", "--user-data-dir", user_data, "--bundle-dir", resolved.dir,
+      "--install-root", root, "--version-file", version_file, "--startup-delay", "15s", "--min-interval", "4h"])
+  }
+  0
+}
+
+// Detached when this process may leave its Job Object. A job that refuses
+// breakaway gets what Go starts: a windowless child in the same job, let go
+// so it outlives the launcher.
+fn spawn_background(w : World, argv : Array[String]) -> Unit {
+  let quiet = proc::SpawnOptions::{
+    ..proc::spawn_options(), stdin: proc::Stdio::Null, stdout: proc::Stdio::Null, stderr: proc::Stdio::Null,
+  }
+  if proc::spawn_detached(w, argv, quiet).is_ok() { return }
+  if proc::start(w, argv, proc::SpawnOptions::{ ..quiet, keep_tree_on_close: true }) is Ok(child) { proc::child_close(w, child) }
+}
+
+///| The launcher's entry point; Windows only, like the Go launcher.
+pub fn launcher_main(w : World) -> Int {
+  if !os::is_windows() {
+    let _ = os::stderr_write_str(w, "zan-launcher is a Windows-only binary.\n")
+    return 1
+  }
+  run_launcher(w)
+}

@@ -151,6 +151,7 @@ jobs:
           export PION_QBE="$PWD/.pion/out/qbe" PION_RT_LIB="$PWD/.pion/out/libpionrt.a"
           "$PIONC" fmt --check updater/pion
           "$PIONC" check --locked --json updater/pion
+          "$PIONC" check --locked --json updater/pion/launcher
           "$PIONC" test --locked --json updater/pion
           python3 updater/pion/parity_test.py
 
@@ -485,8 +486,10 @@ jobs:
           if errorlevel 1 exit /b 1
           "%PIONC%" build --locked updater/pion -o "%RUNNER_TEMP%\zan-updater-pion.exe"
           if errorlevel 1 exit /b 1
+          "%PIONC%" build --locked updater/pion/launcher -o "%RUNNER_TEMP%\ZanLauncher.exe"
+          if errorlevel 1 exit /b 1
           set "CC="
-          python -X utf8 updater/pion/parity_test.py --pion-bin "%RUNNER_TEMP%\zan-updater-pion.exe"
+          python -X utf8 updater/pion/parity_test.py --pion-bin "%RUNNER_TEMP%\zan-updater-pion.exe" --launcher-bin "%RUNNER_TEMP%\ZanLauncher.exe"
 
       # NSIS downloads and unpacks while the Go tests run; both must succeed.
       - name: Test & Vet Go Updater & Installer (Windows) + Setup NSIS 3.12 (SHA-256 verified)
