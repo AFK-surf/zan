@@ -30,6 +30,25 @@
   </header>
 
   <main class="cl-list">
+    <article class="cl-entry" id="v0.5.6">
+      <div class="cl-meta">
+        <span class="cl-ver">v0.5.6</span>
+        <time class="cl-date" datetime="2026-12-17">December 17, 2026</time>
+        <span class="cl-chip">Chromium 160</span>
+      </div>
+      <h2 class="cl-summary">macOS text field clipboard fixes, pure Pion Windows installer, Little Zan and Settings polish</h2>
+      <ul class="cl-items">
+        <li><strong>macOS clipboard &amp; text fields (#696)</strong>: Fixed <code>Cmd+V</code> paste and <code>Cmd+C</code>/<code>Cmd+X</code> copy from text fields on the macOS remote GPU host (Invar <code>fbd9b024</code>).</li>
+        <li><strong>Window &amp; sidebar polish (#643, #675, #695, #701)</strong>: Stopped laying out replaced native tabs, pruned them from the accessibility tree, and guarded pinned-tab collapse math; kept the empty page seamless with the Space background; placed the docked sidebar scrollbar in the gap beside the page card.</li>
+        <li><strong>Little Zan (#645, #698)</strong>: Draws on its Space’s frame, zooms out from the clicked link, and stays in front of a starting Zan window.</li>
+        <li><strong>Boosts (#649)</strong>: Loads custom CSS lazily only when needed.</li>
+        <li><strong>Settings (#658, #670, #678, #681)</strong>: Unified Settings switches, Theme picker, buttons, icon buttons, and download progress bar onto native <code>invar/lg</code> controls, and shows update errors directly beneath Updates.</li>
+        <li><strong>Windows installer &amp; updater (#671–#694)</strong>: Ported Zan’s Windows one-click <code>Zan-Setup.exe</code> installer, <code>ZanLauncher.exe</code>, <code>zan-updater</code>, and single-file SFX packaging to pure Pion, verified end-to-end on Windows PF64 acceptance and SFX smoke tests.</li>
+        <li><strong>Website (#669)</strong>: Shows the mobile homepage browser tour as a scaled desktop window.</li>
+        <li><strong>Engine</strong>: Rebuilt <code>darwin-arm64</code> and <code>win32-x64</code> hosts on Chromium <code>160.0.8195.19</code> (<code>b67c1d17</code>) with Pion <code>cc110ccf</code>, Invar <code>fbd9b024</code> and <code>0.5.5 → 0.5.6</code> <code>.zdelta</code> patches (<code>10.4 MiB</code> macOS / <code>16.2 MiB</code> Windows).</li>
+      </ul>
+    </article>
+
     <article class="cl-entry" id="v0.5.5">
       <div class="cl-meta">
         <span class="cl-ver">v0.5.5</span>
