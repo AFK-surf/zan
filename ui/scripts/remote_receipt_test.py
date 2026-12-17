@@ -140,7 +140,7 @@ int main() {
   ui::Compositor c;
   ui::LayerWithExternalTexture layer{&c};
   Lease k{1, 2, 3, 1, 2};
-  Slot slot{std::make_shared<int>(5), 12, 0};
+  auto image = std::make_shared<int>(5);
   PeekRailMode mode;
   mode.OnAttached();
   RailPresentation* current = nullptr;
@@ -151,14 +151,14 @@ int main() {
   {
     RailPresentation w(&api, 1, sync, []{});
     current = &w;
-    auto begin = [&] { slot.ticket = due; w.Begin(k, layer, slot); assert(w.waiting()); };
-    auto submit = [&](unsigned token) { w.Submitted({33}, {{token}, {{slot.image, 12}}}); };
-    w.Begin(k, layer, slot);
+    auto begin = [&] { w.Begin(k, layer, image, 12, due); assert(w.waiting()); };
+    auto submit = [&](unsigned token) { w.Submitted({33}, {{token}, {{image, 12}}}); };
+    w.Begin(k, layer, image, 12, 0);
     assert(!w.waiting());
     begin();
-    w.Submitted({22}, {{8}, {{slot.image, 12}}});
+    w.Submitted({22}, {{8}, {{image, 12}}});
     w.Submitted({33}, {{9}, {}});
-    w.Submitted({33}, {{10}, {{slot.image, 13}}});
+    w.Submitted({33}, {{10}, {{image, 13}}});
     w.Submitted({33}, {{11}, {{std::make_shared<int>(5), 12}}});
     for (unsigned i = 8; i <= 11; ++i) c.Tell(i);
     assert(!presented && w.waiting());
@@ -235,6 +235,6 @@ if __name__ == "__main__":
     src = (ZAN_DIR / "zan_remote_gpu_mac.mm").read_text(encoding="utf-8")
     owner = "\n".join(extract_braced(src, name) for name in (
         "void SyncRemoteLayer(", "void WatchRemotePresentation(", "bool RemoteLayerPresented("))
-    compile_and_run("#include <memory>\n" + MOCK + extract_braced(src, "struct Slot") + ";\n" +
+    compile_and_run("#include <memory>\n" + MOCK +
                     extract_braced(src, "class RailPresentation final") + ";\n" +
                     TEST.replace("@OWNER@", owner), "remote_receipt_test")

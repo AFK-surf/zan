@@ -400,6 +400,7 @@ source_set("zan") {
       "zan_little_zan_mac.mm",
       "zan_remote_api.h",
       "zan_remote_flow.h",
+      "zan_remote_pool.h",
       "zan_remote_receipt.h",
       "zan_remote_gpu_mac.h",
       "zan_remote_gpu_mac.mm",

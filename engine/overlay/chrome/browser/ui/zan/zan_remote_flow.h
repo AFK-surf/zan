@@ -2,27 +2,31 @@
 #define CHROME_BROWSER_UI_ZAN_ZAN_REMOTE_FLOW_H_
 
 #include <deque>
+#include <optional>
 #include <utility>
 
 #include "zan_remote_api.h"
 
 namespace zan {
 
-// A host tick can produce one packet for every surface. A slow surface may
-// queue its two remaining leases, but only one draw awaits a reply at a time.
+// Only one draw can await a reply. All three leases may be queued when
+// the compositor holds every buffer and no draw is in flight.
 template <class Packet>
 class RemoteFlow {
  public:
   struct Frame {
     ZanRemoteLease key;
     Packet packet;
+    uint8_t shade;
+    uint64_t ticket;
   };
 
-  bool Push(ZanRemoteLease key, bool full, Packet packet) {
-    if (pending_.size() >= 2 || !key.serial || !key.generation ||
-        !key.epoch || !key.surface || key.slot >= 3)
+  bool Push(ZanRemoteLease key, bool full, Packet packet,
+            uint8_t shade, uint64_t ticket) {
+    if (pending_.size() + (busy() ? 1 : 0) >= 3 || !key.serial ||
+        !key.generation || !key.epoch || !key.surface || key.slot >= 3)
       return false;
-    if (busy() && active_.slot == key.slot)
+    if (busy() && active_->key.slot == key.slot)
       return false;
     for (const auto& frame : pending_) {
       if (frame.key.slot == key.slot)
@@ -36,27 +40,27 @@ class RemoteFlow {
       return false;
     }
     last_ = key;
-    pending_.push_back({key, std::move(packet)});
+    pending_.push_back({key, std::move(packet), shade, ticket});
     return true;
   }
 
   bool ready() const { return !busy() && !pending_.empty(); }
-  bool busy() const { return active_.serial != 0; }
+  bool busy() const { return active_.has_value(); }
 
-  Frame Start() {
-    auto frame = std::move(pending_.front());
+  Frame& Start() {
+    active_.emplace(std::move(pending_.front()));
     pending_.pop_front();
-    active_ = frame.key;
-    return frame;
+    return *active_;
   }
 
-  bool Finish(ZanRemoteLease key) {
-    if (!busy() || key.epoch != active_.epoch ||
-        key.generation != active_.generation || key.serial != active_.serial ||
-        key.surface != active_.surface || key.slot != active_.slot)
-      return false;
-    active_ = {};
-    return true;
+  // The packet moves to the GPU at Start. Keep its metadata until Done.
+  std::optional<Frame> Finish(ZanRemoteLease key) {
+    if (!busy() || key.epoch != active_->key.epoch ||
+        key.generation != active_->key.generation ||
+        key.serial != active_->key.serial || key.surface != active_->key.surface ||
+        key.slot != active_->key.slot)
+      return std::nullopt;
+    return std::exchange(active_, std::nullopt);
   }
 
   void DiscardPending(auto retire) {
@@ -68,7 +72,7 @@ class RemoteFlow {
 
  private:
   ZanRemoteLease last_ = {};
-  ZanRemoteLease active_ = {};
+  std::optional<Frame> active_;
   std::deque<Frame> pending_;
 };
 
