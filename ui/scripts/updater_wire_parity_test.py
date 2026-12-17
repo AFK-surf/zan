@@ -23,12 +23,26 @@ import shutil
 import subprocess
 import tempfile
 from pathlib import Path
+from typing import Mapping
 
 from cpp_host_harness import cxx_command
 
 ROOT = Path(__file__).resolve().parents[2]
 CXX = os.environ.get("CXX", "clang++")
 EXE_EXT = ".exe" if os.name == "nt" else ""
+
+
+def go_build_env(base_env: Mapping[str, str] | None = None) -> dict[str, str]:
+    """The environment for `go build`: `base_env` (default os.environ) without CC and CXX.
+
+    The C toolchain this test compiles its harness with is not Go's: native-ui-win sets CC/CXX to LLVM clang, and
+    Go keys every cgo package's build cache entry on CC, so the cache the updater jobs save (built with CC unset)
+    never hit and the standard library rebuilt cold on every run.
+    """
+    env = dict(os.environ if base_env is None else base_env)
+    env.pop("CC", None)
+    env.pop("CXX", None)
+    return env
 
 
 CPP_HARNESS = r"""
@@ -177,6 +191,7 @@ def main() -> None:
                     subprocess.check_call,
                     [go_bin, "build", "-o", str(updater_bin), "./cmd/zan-updater"],
                     cwd=str(ROOT / "updater"),
+                    env=go_build_env(),
                 )
                 if go_bin
                 else None
