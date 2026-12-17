@@ -19,6 +19,28 @@ def menu_item(browser, until, action):
     return until(action, settled, browser.proc)
 
 
+def settled_tab_row(browser, until, title, *, pinned):
+    previous_y = None
+
+    def settled():
+        nonlocal previous_y
+        buttons = browser.desktop.tab_buttons()
+        rows = [node for label, node in buttons if label == title]
+        dividers = [node for label, node in buttons if label == "New Tab"]
+        y = None
+        if len(rows) == len(dividers) == 1:
+            row_y = browser.desktop.row_point(rows[0])[1]
+            new_tab_y = browser.desktop.row_point(dividers[0])[1]
+            if (pinned and row_y < new_tab_y) or (not pinned and row_y > new_tab_y):
+                y = row_y
+        stable = y is not None and y == previous_y
+        previous_y = y
+        return rows[0] if stable else None
+
+    section = "pinned" if pinned else "unpinned"
+    return until(f"{title} settled in {section} tabs", settled, browser.proc)
+
+
 def choose(browser, until, action, seconds=15):
     return invoke(browser, until, action, menu_item(browser, until, action), seconds)
 
@@ -143,10 +165,10 @@ def check_tabs(browser, until):
     if set(targets()) != {baseline, target}:
         raise AssertionError("Tab identities changed on drag")
     browser.check("tabs reordered")
-    for action in ("Pin Tab", "Unpin Tab"):
-        menu(title)
+    for pinned, action in ((False, "Pin Tab"), (True, "Unpin Tab")):
+        browser.desktop.context_menu(settled_tab_row(browser, until, title, pinned=pinned))
         choose(browser, until, action)
-    menu(title)
+    browser.desktop.context_menu(settled_tab_row(browser, until, title, pinned=False))
     menu_item(browser, until, "Pin Tab")
     browser.check("tab pinned then unpinned")
     choose(browser, until, "Close Tab")
