@@ -82,6 +82,101 @@ void TestSidebarThreeStateAndOccupiedWidth() {
          docked.h == 768 && docked.flyout_top_corner_radius_dip == 0 &&
          docked.flyout_bottom_corner_radius_dip == 0);
 
+  // 2b) Docked left Arc sidebar gap claim: transfers 8 DIP from MultiContentsView
+  //     to VerticalTabStripRegionView (240 + 8 = 248) while keeping ZanShellView
+  //     strictly left of the 4 DIP Views resize strip ([0, 244) shell, [244, 248)
+  //     resize_area_, card_left = 248, trailingSeamInset = 9). Saved uncollapsed_width
+  //     stays 240.
+  assert(zan::ComputeDockedSidebarClaimedGapDip(true, false, true, false, true, false, false, false, false) ==
+         zan::kPageFrameInsetDip);
+  assert(zan::ComputeDockedSidebarHandleWidthDip(5, zan::kPageFrameInsetDip) == 4);
+  assert(zan::ComputeDockedSidebarHandleWidthDip(5, 0) == 5);
+  assert(zan::ComputeDockedSidebarHandleWidthDip(0, zan::kPageFrameInsetDip) == 0);
+  assert(zan::ComputeDockedSidebarTrailingSeamDip(5, zan::kPageFrameInsetDip) == 9);
+  assert(zan::ComputeDockedSidebarTrailingSeamDip(5, 0) == 0);
+  // Every non-docked-left-single-Arc state keeps 0 claimed gap:
+  assert(zan::ComputeDockedSidebarClaimedGapDip(false, false, true, false, true, false, false, false, false) == 0);  // fullscreen / non-inset
+  assert(zan::ComputeDockedSidebarClaimedGapDip(true, true, true, false, true, false, false, false, false) == 0);   // member browser
+  assert(zan::ComputeDockedSidebarClaimedGapDip(true, false, false, false, true, false, false, false, false) == 0); // collapsed / flyout / animating
+  assert(zan::ComputeDockedSidebarClaimedGapDip(true, false, true, true, true, false, false, false, false) == 0);   // right sidebar
+  assert(zan::ComputeDockedSidebarClaimedGapDip(true, false, true, false, false, false, false, false, false) == 0); // icon rail (non-resizable)
+  assert(zan::ComputeDockedSidebarClaimedGapDip(true, false, true, false, true, true, false, false, false) == 0);   // split view
+  assert(zan::ComputeDockedSidebarClaimedGapDip(true, false, true, false, true, false, true, false, false) == 0);   // side panel between
+  assert(zan::ComputeDockedSidebarClaimedGapDip(true, false, true, false, true, false, false, true, false) == 0);   // drop target visible
+  assert(zan::ComputeDockedSidebarClaimedGapDip(true, false, true, false, true, false, false, false, true) == 0);   // empty canvas card active
+  // With claimed gap (240 + 8 = 248) and 4 DIP handle, shell is [0, 244) and resize_area_ is [244, 248) (disjoint & adjacent):
+  const auto claimed_settled = zan::ComputeSidebarShellLayout(248, 760, 0, 4, 248, 6, false, false, false, false, 0, 0);
+  assert(claimed_settled.visible && claimed_settled.x == 0 && claimed_settled.w == 244 && claimed_settled.h == 760);
+  const auto claimed_resizing = zan::ComputeSidebarShellLayout(268, 760, 0, 4, 268, 6, false, false, true, false, 0, 0);
+  assert(claimed_resizing.visible && claimed_resizing.x == 0 && claimed_resizing.w == 264 && claimed_resizing.h == 760);
+
+  // Drop-target & empty-canvas visibility flips (false -> true -> false): live query + synchronous
+  // BrowserView layout invalidation keeps region width, MCV leading inset, top_container.x, shell,
+  // resize_area_, and trailingSeamInset strictly consistent within one layout pass,
+  // and cleanly returns to the claimed state after hiding.
+  {
+    constexpr int kUserW = 240;
+    constexpr int kResizeW = 5;
+    bool drop_target_visible = false;
+    bool empty_canvas_visible = false;
+    int browser_layout_invalidations = 0;
+    const auto flip_drop_target = [&](bool next) {
+      if (drop_target_visible != next) {
+        drop_target_visible = next;
+        ++browser_layout_invalidations;
+      }
+    };
+    const auto flip_empty_canvas = [&](bool next) {
+      if (empty_canvas_visible != next) {
+        empty_canvas_visible = next;
+        ++browser_layout_invalidations;
+      }
+    };
+    const auto run_single_layout = [&]() {
+      const int claimed = zan::ComputeDockedSidebarClaimedGapDip(
+          true, false, true, false, true, false, false, drop_target_visible,
+          empty_canvas_visible);
+      const int region_w = kUserW + claimed;
+      const int handle_w = zan::ComputeDockedSidebarHandleWidthDip(kResizeW, claimed);
+      const int mcv_left_inset = claimed > 0 ? 0 : zan::kPageFrameInsetDip;
+      const int trailing_seam = zan::ComputeDockedSidebarTrailingSeamDip(kResizeW, claimed);
+      const int top_container_x = region_w;
+      const int toolbar_lead_pad = std::max(0, zan::kPageFrameInsetDip - claimed);
+      const auto shell = zan::ComputeSidebarShellLayout(
+          region_w, 760, 0, handle_w, region_w, 6,
+          false, false, false, false, 0, 0);
+      const int resize_x = region_w - handle_w;
+      // Invariants: shell & resize_area_ are disjoint and adjacent; web card leading edge and
+      // top toolbar first button x both stay at 248 DIP across claimed/unclaimed transitions.
+      assert(shell.x + shell.w == resize_x);
+      assert(region_w + mcv_left_inset == kUserW + zan::kPageFrameInsetDip);
+      assert(top_container_x + toolbar_lead_pad == kUserW + zan::kPageFrameInsetDip);
+      if (drop_target_visible || empty_canvas_visible) {
+        assert(claimed == 0 && region_w == 240 && handle_w == 5 && mcv_left_inset == 8 &&
+               trailing_seam == 0 && shell.w == 235 && resize_x == 235 &&
+               top_container_x == 240 && toolbar_lead_pad == 8);
+      } else {
+        assert(claimed == 8 && region_w == 248 && handle_w == 4 && mcv_left_inset == 0 &&
+               trailing_seam == 9 && shell.w == 244 && resize_x == 244 &&
+               resize_x + handle_w == kUserW + zan::kPageFrameInsetDip &&
+               top_container_x == 248 && toolbar_lead_pad == 0);
+      }
+    };
+    run_single_layout();
+    flip_drop_target(true);
+    assert(browser_layout_invalidations == 1);
+    run_single_layout();
+    flip_drop_target(false);
+    assert(browser_layout_invalidations == 2);
+    run_single_layout();
+    flip_empty_canvas(true);
+    assert(browser_layout_invalidations == 3);
+    run_single_layout();
+    flip_empty_canvas(false);
+    assert(browser_layout_invalidations == 4);
+    run_single_layout();
+  }
+
   // 3) Mid-collapse tail (< 80 DIP, e.g. 40 DIP): stays visible at full docked
   //    width and slides off the leading edge (no squishing, no < 80 DIP pop).
   const auto mid_collapse = zan::ComputeSidebarShellLayout(40, 800, 0, 2, 240, 6, false, false, true, false, 12, 6);

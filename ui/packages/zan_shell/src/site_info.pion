@@ -333,7 +333,7 @@ fn site_danger_fill(dark : Bool, hover : Double) -> Int64 {
 
 /// Whether the panel is wide enough for two actions side by side, each with its words whole (a sidebar of 222pt
 /// and up: a 206pt panel).
-fn site_wide(v : view::View) -> Bool { v.window_w() >= 222.0 }
+fn site_wide(store : SidebarStore, v : view::View) -> Bool { store.sidebar_content_w(v) >= 222.0 }
 
 /// One of a confirmation's two actions: 28pt high, its words centered, sharing the width with the other where the
 /// panel is wide, full width where it is not; the destructive one red (`danger`).
@@ -378,7 +378,7 @@ fn site_confirm_block(
     let _ = <ui::Text in={cf} size={11.5} wrap={true} color_by=>{shell_ui::shell_frame_ink(dark_by())} text_by=>{what()} />
     let _ = cf.box(fn(acts : view::View) -> Unit {
       // (side by side where both keep their words whole, else one over the other, Cancel first)
-      let wide = fn() -> Bool { site_wide(acts) }
+      let wide = fn() -> Bool { site_wide(store, acts) }
       let _ = acts.row(wide).gap(8.0).rigid()
       let back = site_confirm_action(acts, fn() { "Cancel" }, "Cancel", fn() { site_confirm_close(store, acts.tree) }, wide, dark_by=dark_by)
       let _ = site_confirm_action(acts, go_label, go_words, go, wide, dark_by=dark_by, danger=true)
@@ -442,15 +442,15 @@ fn site_privacy_section(body : view::View, store : SidebarStore, close : () -> U
         }
         // (with a certificate, the whole row shows it)
         conn.pick(fn() { sec().has_certificate }, at_once=true, fn(r : view::View, has : Bool) -> Unit {
-          site_row(r, fn(row : view::View) -> Unit {
+          site_row(r, store, fn(row : view::View) -> Unit {
             if has {
-              let _ = site_row_button(row, fn() { "View Certificate…" }, fn(_) {
+              let _ = site_row_button(row, store, fn() { "View Certificate…" }, fn(_) {
                 close()
                 (store.invoke)("openCertificateViewer", "{}")
               }, fn(b, lit_t, pressed) { lead(b, lit_t, pressed, true) }, dark_by=dark_by)
             } else {
               let _ = row.box(fn(b : view::View) -> Unit {
-                site_row_main_grows(b, fn() { site_wide(row) })
+                site_row_main_grows(b, fn() { site_wide(store, row) })
                 let _ = b.row(true).gap(site_row_gap).lines_up(Some(view::Along::Middle))
                 lead(b, fn() { 0.0 }, fn() { false }, false)
               })
@@ -465,8 +465,8 @@ fn site_privacy_section(body : view::View, store : SidebarStore, close : () -> U
           d.origin != "" && st.confirm.get() == "clear:" + d.origin
         }
         let url = fn() -> String { store.active_url.get() }
-        site_row(dslot, fn(row : view::View) -> Unit {
-          let _ = site_row_button(row, fn() { "Site Data and Permissions" }, fn(_) {
+        site_row(dslot, store, fn(row : view::View) -> Unit {
+          let _ = site_row_button(row, store, fn() { "Site Data and Permissions" }, fn(_) {
             close()
             (store.invoke)("createTab", json_obj_str("url", zan_site_data_url(signals::untracked(url))))
           }, fn(b, lit_t, pressed) {
@@ -479,7 +479,7 @@ fn site_privacy_section(body : view::View, store : SidebarStore, close : () -> U
               }),
             ], dark_by=dark_by)
           }, dark_by=dark_by)
-          site_row_ctls(row, fn(ctls : view::View) -> Unit {
+          site_row_ctls(row, store, fn(ctls : view::View) -> Unit {
             let _ = site_ctl_pill(ctls, fn() { "Clear Site Data…" }, fn() { "Clear…" }, fn(v : view::View) {
               let d = st.data.untracked()
               if asking() { site_confirm_close(store, v.tree) }

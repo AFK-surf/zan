@@ -348,6 +348,8 @@ class ZanInvarTopToolbar final : public views::View {
     snapshot.Set("windowHeight", size.height());
     snapshot.Set("leadingCaptionInset", insets_.left);
     snapshot.Set("trailingCaptionInset", insets_.right);
+    snapshot.Set("leadingSeamInset",
+                 DockedSidebarClaimedGapForBrowser(browser_.get()));
     if (auto theme = GetFrameThemeForBrowser(browser_.get()))
       ApplyFrameTheme(snapshot, *theme);
     auto json = base::WriteJson(snapshot);

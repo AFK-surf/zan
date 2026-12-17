@@ -54,6 +54,19 @@ std::map<const BrowserWindowInterface*, SidebarSide>& SidebarSideMap() {
   return *map;
 }
 
+std::map<const BrowserWindowInterface*, int>& DockedSidebarClaimedGapMap() {
+  static base::NoDestructor<std::map<const BrowserWindowInterface*, int>> map;
+  return *map;
+}
+
+std::map<const BrowserWindowInterface*, base::RepeatingCallback<bool()>>&
+DropTargetVisibleQueryMap() {
+  static base::NoDestructor<
+      std::map<const BrowserWindowInterface*, base::RepeatingCallback<bool()>>>
+      map;
+  return *map;
+}
+
 std::map<const BrowserWindowInterface*, RegisteredShortcut>& ShortcutHandlerMap() {
   static base::NoDestructor<
       std::map<const BrowserWindowInterface*, RegisteredShortcut>>
@@ -299,6 +312,49 @@ bool IsSidebarOnRightForBrowser(const BrowserWindowInterface* browser) {
   return SidebarSideForBrowser(browser) == SidebarSide::kRight;
 }
 
+void SetDockedSidebarClaimedGapForBrowser(const BrowserWindowInterface* browser,
+                                          int gap_dip) {
+  if (!browser) {
+    return;
+  }
+  if (gap_dip > 0) {
+    DockedSidebarClaimedGapMap()[browser] = gap_dip;
+  } else {
+    DockedSidebarClaimedGapMap().erase(browser);
+  }
+}
+
+int DockedSidebarClaimedGapForBrowser(const BrowserWindowInterface* browser) {
+  if (!browser || !IsShellEnabled()) {
+    return 0;
+  }
+  auto it = DockedSidebarClaimedGapMap().find(browser);
+  return it != DockedSidebarClaimedGapMap().end() ? it->second : 0;
+}
+
+void SetDropTargetVisibleQueryForBrowser(
+    const BrowserWindowInterface* browser,
+    base::RepeatingCallback<bool()> query) {
+  if (!browser) {
+    return;
+  }
+  if (query) {
+    DropTargetVisibleQueryMap()[browser] = std::move(query);
+  } else {
+    DropTargetVisibleQueryMap().erase(browser);
+  }
+}
+
+bool IsMultiContentsDropTargetVisibleForBrowser(
+    const BrowserWindowInterface* browser) {
+  if (!browser) {
+    return false;
+  }
+  auto it = DropTargetVisibleQueryMap().find(browser);
+  return it != DropTargetVisibleQueryMap().end() && it->second &&
+         it->second.Run();
+}
+
 void ClearTopToolbarStateForBrowser(const BrowserWindowInterface* browser) {
   if (!browser) {
     return;
@@ -307,6 +363,8 @@ void ClearTopToolbarStateForBrowser(const BrowserWindowInterface* browser) {
   ToolbarHiddenMap().erase(browser);
   SidebarModeMap().erase(browser);
   SidebarSideMap().erase(browser);
+  DockedSidebarClaimedGapMap().erase(browser);
+  DropTargetVisibleQueryMap().erase(browser);
   MemberHostMap().erase(browser);
   for (auto it = MemberHostMap().begin(); it != MemberHostMap().end();) {
     if (it->second == browser) {

@@ -55,6 +55,15 @@ SidebarResizeGrip::SidebarResizeGrip(Role role, FrameColor frame_color)
 
 SidebarResizeGrip::~SidebarResizeGrip() = default;
 
+void SidebarResizeGrip::SetSeamClaimed(bool claimed) {
+  if (role_ != Role::kStrip || seam_claimed_ == claimed) {
+    return;
+  }
+  seam_claimed_ = claimed;
+  SchedulePaint();
+  EngagementChanged();
+}
+
 bool SidebarResizeGrip::GetCanProcessEventsWithinSubtree() const {
   // Both CanAcceptEvent and View::OnEvent check this for the pressed
   // handler, even after layout moves the gap away from the sidebar.
@@ -149,7 +158,9 @@ void SidebarResizeGrip::OnGestureEvent(ui::GestureEvent* event) {
 
 void SidebarResizeGrip::OnPaint(gfx::Canvas* canvas) {
   const double opacity = fade_.GetCurrentValue();
-  const SidebarResizeBar bar = ComputeSidebarResizeBar(width(), height());
+  const bool claimed_strip = role_ == Role::kStrip && seam_claimed_;
+  const SidebarResizeBar bar =
+      ComputeSidebarResizeBar(width(), height(), claimed_strip);
   if (opacity <= 0.0 || bar.empty()) {
     return;
   }
@@ -164,7 +175,7 @@ void SidebarResizeGrip::OnPaint(gfx::Canvas* canvas) {
   const float radius = bar.w / 2.0f;
   cc::PaintFlags flags;
   flags.setAntiAlias(true);
-  if (role_ == Role::kGap) {
+  if (role_ == Role::kGap || claimed_strip) {
     flags.setColor(WithOpacity(SidebarResizeBarColor(frame_rgb), opacity));
     canvas->DrawRoundRect(rect, radius, flags);
     return;

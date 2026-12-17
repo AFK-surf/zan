@@ -438,6 +438,67 @@ inline SidebarShellLayout ComputeSidebarShellLayout(
                             radii.bottom};
 }
 
+// Width (DIP) of the docked left Arc resize strip hugging the web card when
+// the 8 DIP frame gap is claimed by VerticalTabStripRegionView. Keeping
+// ZanShellView strictly left of this strip (`shell_w = region_w - 4`) prevents
+// the native Invar view (NSView / HWND) from covering Views' ResizeArea while
+// placing the 3 DIP scrollbar thumb at `[card_left - 7, card_left - 4]` (4 DIP
+// clear of the card, Arc parity).
+inline constexpr int kZanClaimedSeamResizeAreaWidthDip = 4;
+
+// Whether the docked left Arc sidebar claims the 8 DIP frame gap beside the web
+// card so its Invar surface reaches `[0, card_left - 4)` and draws the tab
+// list scrollbar inside the gap (Arc parity). The claimed gap is extra layout
+// width on VerticalTabStripRegionView (removed from MultiContentsView's leading
+// inset) and never enters saved user width (`uncollapsed_width`), min/max
+// sidebar width, or window minimum-width policy.
+inline constexpr int ComputeDockedSidebarClaimedGapDip(
+    bool zan_inset,
+    bool is_member,
+    bool is_expanded_settled,
+    bool on_right,
+    bool resizable,
+    bool is_in_split,
+    bool has_side_panel,
+    bool drop_target_visible,
+    bool empty_canvas_visible) {
+  if (!zan_inset || is_member || !is_expanded_settled || on_right ||
+      !resizable || is_in_split || has_side_panel || drop_target_visible ||
+      empty_canvas_visible) {
+    return 0;
+  }
+  return kPageFrameInsetDip;
+}
+
+// Width (DIP) of VerticalTabStripRegionView's resize strip. When the 8 DIP
+// frame gap is claimed, the strip narrows from 5 DIP to 4 DIP beside the web
+// card and remains outside ZanShellView (zero overlap with the native view).
+inline constexpr int ComputeDockedSidebarHandleWidthDip(
+    int default_handle_width_dip,
+    int claimed_gap_dip) {
+  if (claimed_gap_dip > 0 && default_handle_width_dip > 0) {
+    return kZanClaimedSeamResizeAreaWidthDip;
+  }
+  return default_handle_width_dip > 0 ? default_handle_width_dip : 0;
+}
+
+// How many DIPs the docked sidebar Invar surface extends past the row area
+// when the gap is claimed (`claimed_gap + (default_handle - claimed_handle)`,
+// e.g. 8 + (5 - 4) = 9 DIP); 0 otherwise.
+inline constexpr int ComputeDockedSidebarTrailingSeamDip(
+    int default_handle_width_dip,
+    int claimed_gap_dip) {
+  if (claimed_gap_dip <= 0) {
+    return 0;
+  }
+  const int base_handle =
+      default_handle_width_dip > 0 ? default_handle_width_dip : 0;
+  const int active_handle =
+      ComputeDockedSidebarHandleWidthDip(base_handle, claimed_gap_dip);
+  const int seam = claimed_gap_dip + (base_handle - active_handle);
+  return seam > 0 ? seam : 0;
+}
+
 // Occupied docked width reported to overlay surfaces (Command Bar / Omnibox /
 // Tab Search) for centering. Collapsed or flyout states occupy 0 DIP of the
 // page, so overlays center on the full page rather than shifting right by

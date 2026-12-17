@@ -47,8 +47,11 @@ struct FrameDragInput {
 // for a point inside `MultiContentsView`:
 // - Only in normal, non-member, non-fullscreen Zan windows while no split
 //   drop-target preview or anchored child widget covers the point.
-// - Never steals `sidebar_resize_gap` (8 DIP sidebar width grip) or split
-//   view's `resize_area_` divider.
+// - Never steals `sidebar_resize_gap` (8 DIP sidebar width grip when owned by
+//   MultiContentsView) or split view's `resize_area_` divider. When the docked
+//   left Arc sidebar claims the 8 DIP leading gap into VerticalTabStripRegionView,
+//   MultiContentsView starts at the web card's leading edge (`start_card_rect.x == 0`,
+//   `has_sidebar_resize_gap == false`) and the remaining 3 outer borders still drag.
 // - All 8 DIP frame border gutters (top, right, bottom, left) around the
 //   active web card (or both split cards) return true.
 // - In empty placeholder state (`active_is_placeholder && !is_in_split`):

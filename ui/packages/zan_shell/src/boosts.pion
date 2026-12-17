@@ -826,7 +826,7 @@ fn build_boost_panel(root : view::View, store : SidebarStore, anchors : Array[si
     match boost_find(store, h) { Some(b) => b; None => BoostItem::blank(h) }
   })
   let put = fn(b : BoostItem) { boost_put(store, b) }
-  let panel_w = fn() { let w = root.window_w(); if w > 0.0 { (w - 16.0).min(208.0) } else { 208.0 } }
+  let panel_w = fn() { let w = store.sidebar_content_w(root); if w > 0.0 { (w - 16.0).min(208.0) } else { 208.0 } }
   let css = store.boost_css
   // (the draft goes back to what is kept as the page's host or its Profile changes; the kept CSS changing, a reply's
   // or a refusal's, only where the draft still says what was kept, so a change being written is never lost)
@@ -965,8 +965,8 @@ fn site_boost_row(section : view::View, store : SidebarStore, close : () -> Unit
   let host = fn() { store.active_boost_host.get() }
   section.show(fn() { host() != "" && !store.is_off_the_record.get() }, at_once=true, fn(slot : view::View) -> Unit {
     let found = fn() { boost_find(store, host()) }
-    site_row(slot, fn(row : view::View) -> Unit {
-      let _ = site_row_button(row, fn() { if found() is Some(_) { "Edit Boost" } else { "Boost This Site" } }, fn(_) {
+    site_row(slot, store, fn(row : view::View) -> Unit {
+      let _ = site_row_button(row, store, fn() { if found() is Some(_) { "Edit Boost" } else { "Boost This Site" } }, fn(_) {
         close()
         boost_open(store, "main")
       }, fn(b, lit_t, pressed) {
@@ -979,7 +979,7 @@ fn site_boost_row(section : view::View, store : SidebarStore, close : () -> Unit
         }, site_line_ink(dark_by))], dark_by=dark_by)
       }, dark_by=dark_by)
       row.show(fn() { found() is Some(_) }, at_once=true, fn(end : view::View) -> Unit {
-        site_row_ctls(end, fn(sw : view::View) -> Unit {
+        site_row_ctls(end, store, fn(sw : view::View) -> Unit {
           let _ = shell_ui::sk_switch(sw, fn() { match found() { Some(f) => f.enabled; None => false } }, fn(on) { boost_turn(store, host(), on) }, fn() { "Boost " + host() })
         })
       })

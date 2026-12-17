@@ -509,6 +509,8 @@ struct ZanShellView {
   bool flyout_layout_active() const { return flyout_active; }
   bool GetVisible() const { return visible; }
   void SetFlyoutLayoutActive(bool a, void*) { flyout_active = a; }
+  int trailing_seam_inset = 0;
+  void SetTrailingSeamInsetDip(int v) { trailing_seam_inset = v; }
   void SetFlyoutCornerRadii(int, int) {}
   void SetVisible(bool v) { visible = v; }
   void SetBoundsRect(gfx::Rect r) { rect = r; }
@@ -796,6 +798,7 @@ class VerticalTabStripRegionView {
   gfx::Size GetMinimumSize() const { return gfx::Size{0, 0}; }
   int uncollapsed_width() const { return docked_w; }
   int ZanDockedHandleWidth() const { return resize_area_width_; }
+  int zan_claimed_gap_dip_ = 0;
   bool ZanSidebarOnRight() const { return false; }
   ZanFlyoutCurveState* GetProperty(int) { return curve.get(); }
   ZanFlyoutCurveState* SetProperty(int, std::unique_ptr<ZanFlyoutCurveState> v) {
@@ -967,10 +970,15 @@ struct Scene {
     Play(60.0);
   }
   void ExpectFilled() const {
+    const int handle_w = zan::ComputeDockedSidebarHandleWidthDip(
+        r.resize_area_width_, r.zan_claimed_gap_dip_);
     assert(r.shell.visible && !r.shell.flyout_active);
     assert(r.shell.rect.x() == 0 && r.shell.rect.y() == 0);
-    assert(r.shell.rect.width() == r.region_w - r.resize_area_width_);
+    assert(r.shell.rect.width() == r.region_w - handle_w);
     assert(r.shell.rect.height() == 800);
+    assert(r.shell.trailing_seam_inset ==
+           zan::ComputeDockedSidebarTrailingSeamDip(r.resize_area_width_,
+                                                    r.zan_claimed_gap_dip_));
   }
 
   VerticalTabStripRegionView r;

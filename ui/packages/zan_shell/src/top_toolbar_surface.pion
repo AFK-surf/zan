@@ -119,6 +119,7 @@ pub fn parse_top_toolbar_json_preserving(
       let is_mac = tt_jv_bool_opt(m, "isMac").unwrap_or(empty.is_mac)
       let lead = tt_jv_nonneg_opt(m, "leadingCaptionInset").unwrap_or(tt_jv_nonneg_opt(m, "leadingInset").unwrap_or(prev.leading_caption_inset))
       let trail = tt_jv_nonneg_opt(m, "trailingCaptionInset").unwrap_or(tt_jv_nonneg_opt(m, "trailingInset").unwrap_or(prev.trailing_caption_inset))
+      let lead_seam = tt_jv_nonneg_opt(m, proto::SNAP_KEY_LEADING_SEAM_INSET).unwrap_or(prev.leading_seam_inset)
       let mut space_theme = match json::obj_get(m, "spaceTheme") {
         Some(st_v) => tt_parse_space_theme_val(st_v)
         None => proto::space_theme_unset()
@@ -143,7 +144,7 @@ pub fn parse_top_toolbar_json_preserving(
         active_tab_id, url, host: jv_str(m, "host", ""), path: jv_str(m, "path", ""), title: jv_str(m, "title", ""),
         can_go_back: jv_bool(m, "canGoBack", false), can_go_forward: jv_bool(m, "canGoForward", false),
         loading: jv_bool(m, "loading", false), is_secure, sidebar_visible: jv_bool(m, "sidebarVisible", true),
-        dark, is_mac, leading_caption_inset: lead, trailing_caption_inset: trail,
+        dark, is_mac, leading_caption_inset: lead, trailing_caption_inset: trail, leading_seam_inset: lead_seam,
         space_theme, frame_resolved, frame_bg, paper_noise: jv_bool(m, "paperNoise", true), is_paper,
         is_private: jv_bool(m, "isPrivate", jv_bool(m, "isOffTheRecord", false)),
         window_w: tt_jv_nonneg_opt(m, "windowWidth").unwrap_or(0.0),

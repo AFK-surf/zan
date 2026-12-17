@@ -2423,7 +2423,50 @@ struct StubLayer {{
   SolidLayer* AsSolidColor() {{ return textured ? nullptr : &solid; }}
 }};
 
+namespace base {{
+template <typename Sig>
+struct RepeatingCallback;
+template <typename R>
+struct RepeatingCallback<R()> {{
+  std::function<R()> fn;
+  explicit operator bool() const {{ return static_cast<bool>(fn); }}
+  R Run() const {{ return fn(); }}
+}};
+template <typename T>
+T* Unretained(T* p) {{ return p; }}
+template <typename Fn, typename Arg>
+auto BindRepeating(Fn&& f, Arg* a) {{
+  return RepeatingCallback<decltype(f(a))()>{{[f = std::forward<Fn>(f), a]() {{ return f(a); }}}};
+}}
+template <typename Source, typename Observer>
+class ScopedObservation {{
+ public:
+  explicit ScopedObservation(Observer* observer) : observer_(observer) {{}}
+  ~ScopedObservation() {{ Reset(); }}
+  void Observe(Source* source) {{
+    Reset();
+    source_ = source;
+    if (source_) source_->AddObserver(observer_);
+  }}
+  void Reset() {{
+    if (source_) source_->RemoveObserver(observer_);
+    source_ = nullptr;
+  }}
+  Source* GetSource() const {{ return source_; }}
+ private:
+  Observer* observer_ = nullptr;
+  Source* source_ = nullptr;
+}};
+}}  // namespace base
+
 namespace views {{
+class View;
+class ViewObserver {{
+ public:
+  virtual ~ViewObserver() = default;
+  virtual void OnViewVisibilityChanged(View*, View*, bool) {{}}
+  virtual void OnViewIsDeleting(View*) {{}}
+}};
 class View {{
  public:
   mutable StubLayer layer_storage;
@@ -2440,7 +2483,19 @@ class View {{
   const gfx::RoundedCornersF& GetRoundedCorners() const {{ return bg_radii; }}
   void SetRoundedCorners(const gfx::RoundedCornersF& r) {{ bg_radii = r; }}
   bool visible_ = false;
-  void SetVisible(bool v) {{ visible_ = v; }}
+  std::vector<ViewObserver*> view_observers_;
+  void AddObserver(ViewObserver* o) {{ view_observers_.push_back(o); }}
+  void RemoveObserver(ViewObserver* o) {{
+    view_observers_.erase(std::remove(view_observers_.begin(), view_observers_.end(), o),
+                          view_observers_.end());
+  }}
+  bool GetVisible() const {{ return visible_; }}
+  void SetVisible(bool v) {{
+    if (visible_ == v) return;
+    visible_ = v;
+    auto snap = view_observers_;
+    for (auto* o : snap) o->OnViewVisibilityChanged(this, this, v);
+  }}
   void SetBoundsRect(const gfx::Rect&) {{}}
 }};
 class NativeViewHost : public View {{}};
@@ -2463,6 +2518,8 @@ struct BrowserView {{
   // unconditionally; crashes under ASan/UBSan if called before browser_widget()
   // is checked non-null.
   bool IsFullscreen() const {{ return widget_ptr->IsFullscreen(); }}
+  int invalidate_layout_calls = 0;
+  void InvalidateLayout() {{ ++invalidate_layout_calls; }}
 }};
 
 struct ContentsWebView : views::View, content::WebContentsObserver {{
@@ -2513,7 +2570,14 @@ inline std::optional<FrameThemeSpec> g_space_theme = std::nullopt;
 inline int g_unregister_calls = 0;
 inline const content::WebContents* g_empty_placeholder_wc = nullptr;
 inline bool g_host_hidden_by_route_d = false;
+inline base::RepeatingCallback<bool()> g_drop_target_query;
 bool IsShellEnabled() {{ return g_shell_enabled; }}
+void SetDropTargetVisibleQueryForBrowser(const BrowserWindowInterface*, base::RepeatingCallback<bool()> q) {{
+  g_drop_target_query = std::move(q);
+}}
+bool IsMultiContentsDropTargetVisibleForBrowser(const BrowserWindowInterface*) {{
+  return g_drop_target_query && g_drop_target_query.Run();
+}}
 bool IsEmptyPlaceholderTab(const content::WebContents* wc) {{
   return wc != nullptr && wc == g_empty_placeholder_wc;
 }}
@@ -2913,6 +2977,27 @@ int main() {{
             c1.cw.web_contents() != nullptr,
             zan::IsEmptyPlaceholderTab(c1.cw.web_contents())),
         "Route D restore skips unbound null-WebContents split slot");
+
+  // 5b. ZanDropTargetVisibilityObserver exposes live drop_target->GetVisible()
+  // and invalidates BrowserView layout synchronously on every flip (zero 1-frame lag).
+  {{
+    views::View drop_target;
+    bv.invalidate_layout_calls = 0;
+    ZanDropTargetVisibilityObserver obs(&bv, &drop_target);
+    check(!zan::IsMultiContentsDropTargetVisibleForBrowser(bv.browser()) &&
+              bv.invalidate_layout_calls == 0,
+          "Drop target observer starts hidden without spurious invalidation");
+    drop_target.SetVisible(true);
+    check(zan::IsMultiContentsDropTargetVisibleForBrowser(bv.browser()) &&
+              bv.invalidate_layout_calls == 1,
+          "Drop target show reads live visible=true and invalidates BrowserView layout immediately");
+    drop_target.SetVisible(false);
+    check(!zan::IsMultiContentsDropTargetVisibleForBrowser(bv.browser()) &&
+              bv.invalidate_layout_calls == 2,
+          "Drop target hide reads live visible=false and invalidates BrowserView layout immediately");
+  }}
+  check(!zan::IsMultiContentsDropTargetVisibleForBrowser(bv.browser()),
+        "Drop target observer clears query on destruction");
 
   // 6. DestroyZanMcvState unregisters callback, detaches masks, and disconnects observers
   DestroyZanMcvState(&mcv);

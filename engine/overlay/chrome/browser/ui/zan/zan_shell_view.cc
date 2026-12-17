@@ -509,6 +509,17 @@ void ZanShellView::SetCaptionWidthInset(int caption_width) {
   SyncInsets();
 }
 
+void ZanShellView::SetTrailingSeamInsetDip(int inset_dip) {
+  const int safe = inset_dip > 0 ? inset_dip : 0;
+  if (trailing_seam_inset_dip_ == safe) {
+    return;
+  }
+  trailing_seam_inset_dip_ = safe;
+  if (invar_sidebar_) {
+    invar_sidebar_->PushSnapshot();
+  }
+}
+
 int ZanShellView::GetFlyoutWindowInset() const {
   auto* contents = browser_->GetTabStripModel()->GetActiveWebContents();
   return FlyoutWindowInset(GetWidget() && GetWidget()->IsFullscreen(),

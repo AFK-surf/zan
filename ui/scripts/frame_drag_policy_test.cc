@@ -113,6 +113,29 @@ void TestFourSideBordersAndExclusions() {
     Expect(ShouldTreatMultiContentsPointAsWindowCaption(in), "RTL/right sidebar left border drags");
   }
 
+  // Docked left Arc sidebar claimed the 8 DIP leading gap: MCV starts at card left edge
+  // (`start_card_rect.x == 0`, `has_sidebar_resize_gap == false`), card interior is HTCLIENT,
+  // and top/right/bottom 8 DIP borders still return HTCAPTION.
+  {
+    auto in = MakeNormalSinglePane();
+    in.has_sidebar_resize_gap = false;
+    in.mcv_bounds = {0, 0, 1032, 800};
+    in.start_card_rect = {0, 8, 1024, 784};
+    in.sidebar_resize_gap_rect = {};
+    in.point_x = 0;
+    in.point_y = 400;
+    Expect(!ShouldTreatMultiContentsPointAsWindowCaption(in), "claimed left gap: card left edge x=0 is HTCLIENT");
+    in.point_x = 0;
+    in.point_y = 4;
+    Expect(ShouldTreatMultiContentsPointAsWindowCaption(in), "claimed left gap: top border x=0,y=4 drags window");
+    in.point_x = 1028;
+    in.point_y = 400;
+    Expect(ShouldTreatMultiContentsPointAsWindowCaption(in), "claimed left gap: right border drags window");
+    in.point_x = 0;
+    in.point_y = 796;
+    Expect(ShouldTreatMultiContentsPointAsWindowCaption(in), "claimed left gap: bottom border drags window");
+  }
+
   // Inside active web card: never drags window.
   {
     auto in = MakeNormalSinglePane();

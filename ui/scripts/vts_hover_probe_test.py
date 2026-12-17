@@ -922,8 +922,8 @@ def run_post_layout_radii_timing_probe(td: pathlib.Path) -> None:
                                "\n\n  // TODO(jamescook): Why was this in the middle", False)
 
     layout_anchor = "// ZAN_VTS_ZERO_DIP_SINGLE_REFLOW_V2"
-    la_start = apply_src.index("      // Let the vertical tab strip animate out over the content.\n      int zan_content_inset = inset_amount;\n      if (vertical_tab_strip_animation.current_motion) {\n        clip_content_for_animation =\n            vertical_tab_strip_animation.is_expanding_or_collapsing();\n        " + layout_anchor)
-    la_end = apply_src.index("\n    }\n    layout.AddChild(views().vertical_tab_strip_region_view,", la_start)
+    la_start = apply_src.index("      // Let the vertical tab strip animate out over the content.\n      int zan_content_inset = inset_amount + zan_claimed_gap;\n      if (vertical_tab_strip_animation.current_motion) {\n        clip_content_for_animation =\n            vertical_tab_strip_animation.is_expanding_or_collapsing();\n        " + layout_anchor)
+    la_end = apply_src.index("\n    }\n    views().vertical_tab_strip_region_view->SetZanClaimedGapDip(", la_start)
     tabbed_layout_snippet = apply_src[la_start:la_end]
 
     shell_src = (ROOT / "engine/overlay/chrome/browser/ui/zan/zan_shell_view.cc").read_text()
@@ -1172,6 +1172,7 @@ struct TabbedLayoutHarness {
     bool clip_content_for_animation = false;
     const int inset_amount = horizontal_layout.vertical_tab_strip_width -
                              GetVerticalTabStripContentOverlap();
+    const int zan_claimed_gap = 0;
     const bool no_rail = horizontal_layout.vertical_tab_strip_width == 0 &&
         views().vertical_tab_strip_region_view->GetViewByID(zan::kZanShellViewId);
     params.InsetHorizontal(no_rail ? 0 : inset_amount, true);
@@ -2662,6 +2663,8 @@ struct ZanShellView {
   bool flyout_layout_active() const { return flyout_active; }
   bool GetVisible() const { return visible; }
   void SetFlyoutLayoutActive(bool a, void*) { flyout_active = a; }
+  int trailing_seam_inset = 0;
+  void SetTrailingSeamInsetDip(int v) { trailing_seam_inset = v; }
   void SetFlyoutCornerRadii(int, int) {}
   void SetVisible(bool v) { visible = v; }
   void SetBoundsRect(gfx::Rect r) { rect = r; }
@@ -2822,6 +2825,7 @@ class VerticalTabStripRegionView {
   int force_collapse_lock_count_ = 0;
   int keep_current_state_lock_count_ = 0;
   int resize_area_width_ = 5;
+  int zan_claimed_gap_dip_ = 0;
   int ZanDockedHandleWidth() const { return resize_area_width_; }
   bool zan_on_right = false;
   bool ZanSidebarOnRight() const { return zan_on_right; }
@@ -2981,6 +2985,33 @@ struct Scene {
 }  // namespace
 
 int main() {
+  // 0) Claimed docked seam (8 DIP transferred from MCV to VTS):
+  //    region=[0,248), handle=4 DIP, shell=[0,244), resize_area=[244,248),
+  //    disjoint & adjacent, resize_area_.right() == card_left (248),
+  //    trailingSeamInset == 9; steady-state repeat layout does zero extra work.
+  {
+    Scene scene(400);
+    auto& r = scene.r;
+    r.docked_w = 240;
+    r.zan_claimed_gap_dip_ = zan::kPageFrameInsetDip;
+    r.region_w = r.docked_w + r.zan_claimed_gap_dip_;
+    r.Layout();
+    const int handle_w = zan::ComputeDockedSidebarHandleWidthDip(
+        r.resize_area_width_, r.zan_claimed_gap_dip_);
+    const gfx::Rect resize_rect{r.region_w - handle_w, 0, handle_w, 800};
+    assert(r.shell.visible && !r.shell.flyout_active);
+    assert(r.shell.rect.x() == 0 && r.shell.rect.width() == 244);
+    assert(resize_rect.x() == 244 && resize_rect.width() == 4);
+    assert(r.shell.rect.x() + r.shell.rect.width() == resize_rect.x());
+    assert(resize_rect.x() + resize_rect.width() == r.docked_w + zan::kPageFrameInsetDip);
+    assert(r.shell.trailing_seam_inset == 9);
+    // Unclaimed restores exact 5 DIP handle ([0,235) shell, [235,240) resize_area_).
+    r.zan_claimed_gap_dip_ = 0;
+    r.region_w = r.docked_w;
+    r.Layout();
+    assert(r.shell.rect.width() == 235 && r.shell.trailing_seam_inset == 0);
+  }
+
   // 1) Collapse-button hover latch.
   {
     Scene scene(400);

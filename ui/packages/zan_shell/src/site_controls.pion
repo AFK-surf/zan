@@ -22,8 +22,8 @@ let site_title_h : Double = 19.0
 // actions and its foot, and the window's edge below it.
 let site_panel_chrome_h : Double = 200.0
 
-fn site_panel_width(root : view::View) -> Double {
-  let avail = root.window_w() - 16.0
+fn site_panel_width(root : view::View, store : SidebarStore) -> Double {
+  let avail = store.sidebar_content_w(root) - 16.0
   if avail > 0.0 && avail < site_panel_w { avail } else { site_panel_w }
 }
 
@@ -145,11 +145,11 @@ fn site_extension_grid(section : view::View, root : view::View, store : SidebarS
   let step = site_tile_h + site_gap
   let rows = fn() -> Int { (store.extensions.get().length() + site_columns) / site_columns }
   let cell_w = fn() -> Double {
-    (site_panel_width(root) - site_pad * 2.0 - site_gap * (site_columns - 1).to_double()) / site_columns.to_double()
+    (site_panel_width(root, store) - site_pad * 2.0 - site_gap * (site_columns - 1).to_double()) / site_columns.to_double()
   }
   let _ = section.box(fn(grid : view::View) -> Unit {
     let seen = fn() -> Int {
-      let fit = ((root.window_h() - store.top_inset.get().to_double() - 340.0 - site_info_room(store, root.window_w())) / step).to_int()
+      let fit = ((root.window_h() - store.top_inset.get().to_double() - 340.0 - site_info_room(store, store.sidebar_content_w(root))) / step).to_int()
       rows().min(fit.min(3).max(1))
     }
     // (2pt of the section's own room above and below the rows: a lone row keeps 36pt to be pressed in)
@@ -212,18 +212,18 @@ fn site_section(parent : view::View, title : String, rows : (view::View) -> Unit
 
 /// A row on the rail: its main part (site_row_button), then its controls (site_row_ctls) at its end; where the panel
 /// is narrow, the controls go under the words, at their start, so neither is cut short.
-fn site_row(parent : view::View, build : (view::View) -> Unit) -> Unit {
+fn site_row(parent : view::View, store : SidebarStore, build : (view::View) -> Unit) -> Unit {
   let _ = parent.box(fn(row : view::View) -> Unit {
-    let wide = fn() -> Bool { site_wide(row) }
+    let wide = fn() -> Bool { site_wide(store, row) }
     let _ = row.row(wide).gap(4.0).min_height(site_disc + 8.0).rigid().lines_up(fn() { if wide() { Some(view::Along::Middle) } else { None } })
     build(row)
   })
 }
 
 /// A row's controls, side by side: at the row's end, or under its words where the panel is narrow.
-fn site_row_ctls(row : view::View, build : (view::View) -> Unit) -> Unit {
+fn site_row_ctls(row : view::View, store : SidebarStore, build : (view::View) -> Unit) -> Unit {
   let _ = row.box(fn(ctls : view::View) -> Unit {
-    let wide = fn() -> Bool { site_wide(ctls) }
+    let wide = fn() -> Bool { site_wide(store, ctls) }
     let _ = ctls.row(true).gap(4.0).rigid().lines_up(Some(view::Along::Middle))
     .margin(fn() { if wide() { (0.0, 0.0, 0.0, 0.0) } else { (site_disc + site_row_gap, 0.0, 0.0, 6.0) } })
     build(ctls)
@@ -287,6 +287,7 @@ fn site_line_ink(dark_by : () -> Bool) -> () -> Int64 {
 /// A row's main press: its disc and words (`lead`), growing to its controls.
 fn site_row_button(
   row : view::View,
+  store : SidebarStore,
   label : () -> String,
   run : (view::View) -> Unit,
   lead : (view::View, () -> Double, () -> Bool) -> Unit,
@@ -294,7 +295,7 @@ fn site_row_button(
 ) -> view::View {
   headless::button(row, label, fn(v : view::View) { run(v) }, fn(b : view::View, btn : headless::Button) -> Unit {
     let lit_t = shell_ui::shell_fade(b, fn() { btn.hovered() || btn.pressed() })
-    site_row_main_grows(b, fn() { site_wide(row) })
+    site_row_main_grows(b, fn() { site_wide(store, row) })
     let _ = b.row(true).gap(site_row_gap).radius(site_tile_r).lines_up(Some(view::Along::Middle))
     .focus_ring(fn() { Some((2.0, 0.0, lg::surface_in(b).accent)) }).ring_inset(true)
     lead(b, lit_t, fn() { btn.pressed() })
@@ -382,9 +383,9 @@ fn site_permission_state_color(dark : Bool, state : String) -> Int64 {
 /// A permission's row: its disc (in the allowed color while the page uses it), its name, its state as a control that
 /// turns it, and Reset where it is not Ask (its place kept where it is, so every row's state ends on one line).
 fn site_permission_row(slot : view::View, store : SidebarStore, perm_by : () -> SitePermissionItem, dark_by~ : () -> Bool) -> Unit {
-  site_row(slot, fn(row : view::View) -> Unit {
+  site_row(slot, store, fn(row : view::View) -> Unit {
     let _ = row.box(fn(lead : view::View) -> Unit {
-      site_row_main_grows(lead, fn() { site_wide(row) })
+      site_row_main_grows(lead, fn() { site_wide(store, row) })
       let _ = lead.row(true).gap(site_row_gap).lines_up(Some(view::Along::Middle))
       site_row_disc(lead, fn() { site_permission_icon(perm_by().key) }, dark_by=dark_by, ink=fn() {
         let d = dark_by()
@@ -393,7 +394,7 @@ fn site_permission_row(slot : view::View, store : SidebarStore, perm_by : () -> 
       })
       site_row_words(lead, fn() { site_permission_label(perm_by().key) }, [], dark_by=dark_by)
     })
-    site_row_ctls(row, fn(ctls : view::View) -> Unit {
+    site_row_ctls(row, store, fn(ctls : view::View) -> Unit {
       let _ = site_ctl_pill(ctls, fn() {
         let p = perm_by()
         site_permission_label(p.key) + ": " + site_permission_state_words(p.state)
@@ -489,8 +490,8 @@ fn build_site_controls_card(card : view::View, root : view::View, store : Sideba
 
       site_section(body, "Settings", fn(section : view::View) -> Unit {
         site_boost_row(section, store, close, dark_by=dark_by)
-        site_row(section, fn(row : view::View) -> Unit {
-          let _ = site_row_button(row, fn() { "Site Settings" }, fn(_) { open_url(zan_site_settings_url(signals::untracked(url))) }, fn(b, lit_t, pressed) {
+        site_row(section, store, fn(row : view::View) -> Unit {
+          let _ = site_row_button(row, store, fn() { "Site Settings" }, fn(_) { open_url(zan_site_settings_url(signals::untracked(url))) }, fn(b, lit_t, pressed) {
             site_row_disc(b, fn() { shell_ui::ICON_DRAWER }, dark_by=dark_by, lit=lit_t, pressed=pressed)
             site_row_words(b, fn() { "Site Settings" }, [(fn() {
               match zan_site_of(url()) {
@@ -508,8 +509,8 @@ fn build_site_controls_card(card : view::View, root : view::View, store : Sideba
           let pwa_title = fn() -> String {
             site_pwa_action_title(store.active_pwa_state.get(), store.active_pwa_name.get())
           }
-          site_row(pwa_slot, fn(row : view::View) -> Unit {
-            let _ = site_row_button(row, pwa_title, fn(_) {
+          site_row(pwa_slot, store, fn(row : view::View) -> Unit {
+            let _ = site_row_button(row, store, pwa_title, fn(_) {
               let st = store.active_pwa_state.untracked()
               let act = if st == "installed" { "open" } else { "install" }
               close()
@@ -523,7 +524,7 @@ fn build_site_controls_card(card : view::View, root : view::View, store : Sideba
               }, site_line_ink(dark_by))], dark_by=dark_by)
             }, dark_by=dark_by)
             row.show(fn() { site_pwa_can_uninstall(store) }, at_once=true, fn(end : view::View) -> Unit {
-              site_row_ctls(end, fn(ctls : view::View) -> Unit { site_pwa_uninstall_button(ctls, store, dark_by=dark_by) })
+              site_row_ctls(end, store, fn(ctls : view::View) -> Unit { site_pwa_uninstall_button(ctls, store, dark_by=dark_by) })
             })
           })
           site_pwa_uninstall_confirm(pwa_slot, store, close, dark_by=dark_by)
@@ -603,7 +604,7 @@ fn build_site_controls_panel(root : view::View, store : SidebarStore, opener : s
     })
     let _ = layer.box(fn(card) {
       let _ = card.beside(id, side=.Bottom, along=.End, offset=4.0, padding=8.0)
-      .width(fn() { Some(site_panel_width(root)) })
+      .width(fn() { Some(site_panel_width(root, store)) })
       .radius(site_panel_r).rigid()
       .says(Some(view::said(.Dialog, label="Site Controls")))
       .cursor(view::Live::Is(Some(view::Cursor::Arrow)))

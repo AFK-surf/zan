@@ -459,6 +459,7 @@ struct TabDrag {
   divider : signals::Ref[Option[view::View]]
   ///| the room left of the rows that still takes their presses (the window edge, Fitts): docked SP_8, drawer 0
   edge : Double
+  trailing_seam : () -> Double
   ///| A held tab row is drawn as a lifted copy over the whole sidebar (`ghost_*`), outside the tab list's scroll
   ///| clip, so it stays seen over the Favorites grid and past the list's ends; the row itself leaves its gap.
   ghost_on : signals::Signal[Bool]
@@ -619,6 +620,7 @@ let TAB_DROP_EDGE : Double = 0.3
 
 fn TabDrag::new(
   edge : Double,
+  trailing_seam~ : () -> Double = fn() { SP_0 },
   external_enabled~ : () -> Bool = fn() { false },
   external_commits~ : () -> Bool = fn() { false },
 ) -> TabDrag {
@@ -649,6 +651,7 @@ fn TabDrag::new(
     list_vp: view::ref_new(None),
     divider: view::ref_new(None),
     edge,
+    trailing_seam,
     ghost_on: signals::signal(false),
     ghost_seq: view::ref_new(0),
     ghost_at: view::ref_new((0.0, 0.0, 0.0, 0.0)),
@@ -1115,7 +1118,7 @@ fn tab_drag_aim(dr : TabDrag, model : ShellModel, wx : Double, wy : Double) -> (
   // outside the sidebar cleanly cancels while `[0, window_w)` stays fully reachable.
   match dr.sb_box.v {
     Some(sb) => {
-      let ww = sb.window_w()
+      let ww = sb.window_w() - (dr.trailing_seam)()
       let wh = sb.window_h()
       if ww > 0.0 && wh > 0.0 && (wx < 0.0 || wx >= ww || wy < 0.0 || wy >= wh) {
         return ("", "")
@@ -1321,7 +1324,7 @@ fn shell_bring_row_into_sight(row : view::View, sc : view::Scroll, vp : view::Vi
 fn tab_drag_outside_sidebar(dr : TabDrag, wx : Double, wy : Double) -> Bool {
   match dr.sb_box.v {
     Some(sb) => {
-      let ww = sb.window_w()
+      let ww = sb.window_w() - (dr.trailing_seam)()
       let wh = sb.window_h()
       ww > 0.0 && wh > 0.0 && (wx < 0.0 || wx >= ww || wy < 0.0 || wy >= wh)
     }
@@ -3825,6 +3828,7 @@ fn build_sidebar_contents(
   bar_trailing_slot~ : Option[(view::View) -> Unit] = None,
   bar_reserved~ : Double = 80.0,
   bar_inset~ : () -> Double = fn() { SP_0 },
+  trailing_seam~ : () -> Double = fn() { SP_0 },
   top_trailing_slot~ : Option[(view::View) -> Unit] = None,
   top_trailing_reserved~ : Option[() -> Double] = None,
   hovered~ : () -> Bool = fn() { false },
@@ -3838,7 +3842,7 @@ fn build_sidebar_contents(
 ) -> Unit {
   // Tab drag state shared by every row of this sidebar. `edge`: the room between the window edge and the rows
   // that still takes their presses (the docked sidebar's inset; 0 in the drawer).
-  let dr = TabDrag::new(edge, external_enabled=external_tab_drag, external_commits=external_tab_drag_commits)
+  let dr = TabDrag::new(edge, trailing_seam=trailing_seam, external_enabled=external_tab_drag, external_commits=external_tab_drag_commits)
   sidebar_rows.provide_is(sb, dr)
   dr.sb_box.v = Some(sb)
   let live : Array[TabDrag] = []
@@ -3905,7 +3909,7 @@ fn build_sidebar_contents(
     let drop_t = shell_fade(fav_grid, fn() { dr.id.get() != "" && dr.target.get() == proto::TAB_DROP_FAVORITES }, duration_ms=MO_KEY_MS)
     let cols_c = signals::computed(fn(_prev) -> Int {
       let ww = fav_grid.window_w()
-      shell_essentials_cols(model.favorites().length(), (if ww > 0.0 { ww } else { SHELL_SIDEBAR_W_WIDE }) - SP_12)
+      shell_essentials_cols(model.favorites().length(), (if ww > 0.0 { ww } else { SHELL_SIDEBAR_W_WIDE }) - SP_12 - trailing_seam())
     })
     let _ = fav_grid
     .row(view::Live::Is(true))
@@ -4306,12 +4310,24 @@ fn build_sidebar_contents(
   let list_built : signals::Ref[Bool] = ui::ref_new(false)
   let in_sight = Some((list_scroll, list_vp, list_built))
   let _ = page.box(fn(scroll_host : view::View) -> Unit {
-    // (reaching back over the sidebar's inset to the window edge on the left, and over its 2pt on the right to the
-    // sidebar's own edge, never past it: the selected row's 0.75 sigma shadow keeps its 2pt there, unclipped)
+    // When the docked host claims the card seam (`seam > 0`), extend `scroll_host`
+    // past the sidebar content body by `seam + sb_inset` (4pt past the surface
+    // edge, clipped by the surface) while keeping one static `ScrollBar` with
+    // `inset = sb_inset` (4pt) and `near = base + SP_2` (14pt). That places the
+    // 3pt thumb at `[card_left - 7, card_left - 4]` (100% inside the surface)
+    // without ever rebuilding `scrolls_reused` when `seam` flips `0 <-> 9`, and
+    // keeps `seam == 0` byte-for-byte identical to `main`. Every row adds matching
+    // trailing padding `SP_2 + scroll_extra()` so row edges and shadows stay fixed.
+    let sb_bar_base = ui::tree_scroll_bar()
+    let sb_inset = sb_bar_base.inset + SP_2
+    let scroll_extra = fn() -> Double {
+      let s = trailing_seam()
+      if s > SP_0 { s + sb_inset } else { SP_0 }
+    }
     let _ = scroll_host
     .fill()
     .lays_out_alone()
-    .margin(view::Live::Is((SP_0 - edge, SP_0, SP_0 - SP_2, SP_0)))
+    .margin(view::Live::By(fn() { (SP_0 - edge, SP_0, SP_0 - SP_2 - scroll_extra(), SP_0) }))
     .says(view::Live::Is(Some(view::said(view::Role::Group, label="Tabs"))))
     if hooks is Some(h) && h.on_list_blank_menu is Some(open) {
       // (none over a tab in hand or still landing)
@@ -4331,10 +4347,6 @@ fn build_sidebar_contents(
       }
       tab_list_views.v = keep
     })
-    // Keep the scrollbar at its original x inside the sidebar (`inset + SP_2`) and wake distance (`near + SP_2`)
-    // so `scroll_host` reaching over the sidebar's trailing 2pt never shifts the scrollbar into the docked
-    // `Resize Sidebar` handle (`[sb_w, sb_w + 8]`) or makes the drawer gutter asymmetric.
-    let sb_bar_base = ui::tree_scroll_bar()
     let sb_ink = fn(a : Double) -> () -> Int64 {
       fn() -> Int64 { lg::alpha(lg::surface_for((model.dark)()).ink, a) }
     }
@@ -4344,7 +4356,7 @@ fn build_sidebar_contents(
       ink_held: sb_ink(0.45),
       ease: sb_bar_base.ease,
       size: sb_bar_base.size,
-      inset: sb_bar_base.inset + SP_2,
+      inset: sb_inset,
       least: sb_bar_base.least + SP_16,
       near: sb_bar_base.near + SP_2,
       grab: sb_bar_base.grab,
@@ -4552,7 +4564,7 @@ fn build_sidebar_contents(
         )
         let item_by = fn() -> ShellTabItem { item_memo.get() }
         if shape == 0 {
-          let _ = row_host.padding(view::Live::Is((SP_0, SP_0, SP_2, SP_0)))
+          let _ = row_host.padding(view::Live::By(fn() { (SP_0, SP_0, SP_2 + scroll_extra(), SP_0) }))
         } else {
           let target_indent = fn() -> Double {
             let fid = item_memo.get().folder_id
@@ -4574,7 +4586,7 @@ fn build_sidebar_contents(
             at_start=false,
           )
           let _ = row_host.padding(view::Live::By(fn() {
-            (tab_indent_way.shown(row_host), SP_0, SP_2, SP_0)
+            (tab_indent_way.shown(row_host), SP_0, SP_2 + scroll_extra(), SP_0)
           }))
         }
         build_tab_row_by(row_host, item_by, model, emit, hooks, dr, indent=SP_0, list_scroll=in_sight, active_keyed=active_keyed_opt)
@@ -4629,7 +4641,7 @@ fn build_sidebar_contents(
           same=same_tab_item,
         )
         if shape == 6 {
-          let _ = row_host.padding(view::Live::Is((SP_0, SP_0, SP_2, SP_0)))
+          let _ = row_host.padding(view::Live::By(fn() { (SP_0, SP_0, SP_2 + scroll_extra(), SP_0) }))
         } else {
           let target_indent = fn() -> Double {
             let fid = left_memo.get().folder_id
@@ -4651,7 +4663,7 @@ fn build_sidebar_contents(
             at_start=false,
           )
           let _ = row_host.padding(view::Live::By(fn() {
-            (split_indent_way.shown(row_host), SP_0, SP_2, SP_0)
+            (split_indent_way.shown(row_host), SP_0, SP_2 + scroll_extra(), SP_0)
           }))
         }
         build_split_tab_row_by(
@@ -4681,7 +4693,7 @@ fn build_sidebar_contents(
         let folder_id_c = signals::computed(fn(_prev) -> String { folder_memo.get().id })
         let _ = row_host.padding(view::Live::By(fn() {
           let d = shell_folder_depth(model.folder_by_id, folder_id_c.get())
-          (d.to_double() * SHELL_FOLDER_INDENT, SP_0, SP_2, SP_0)
+          (d.to_double() * SHELL_FOLDER_INDENT, SP_0, SP_2 + scroll_extra(), SP_0)
         }))
         let is_collapsed = fn() -> Bool { folder_memo.get().collapsed }
         let bound_fid : signals::Ref[String] = ui::ref_new("")
@@ -4770,7 +4782,7 @@ fn build_sidebar_contents(
           gap=SP_4,
         )
       } else if shape == 4 {
-        let _ = row_host.padding(view::Live::Is((SP_0, SP_0, SP_2, SP_0)))
+        let _ = row_host.padding(view::Live::By(fn() { (SP_0, SP_0, SP_2 + scroll_extra(), SP_0) }))
         // The Pinned / Unpinned separator (Zen's `.pinned-tabs-container-separator`): 22pt, a 1pt hairline 15pt in
         // from the window edge. While the sidebar is hovered and a tab below can be cleared, `Clear` takes its end and
         // the hairline stops 8pt before it (never under it).
@@ -4820,7 +4832,7 @@ fn build_sidebar_contents(
           })
         })
       } else {
-        let _ = row_host.padding(view::Live::Is((SP_0, SP_0, SP_2, SP_0)))
+        let _ = row_host.padding(view::Live::By(fn() { (SP_0, SP_0, SP_2 + scroll_extra(), SP_0) }))
         // Zen's New Tab (`#tabs-newtab-button`, at the top of the unpinned tabs): raised primary card when the Space
         // has no tabs at all, reverting to the quiet secondary row as soon as any tab exists.
         let empty_space_c = signals::computed(fn(_prev) -> Bool {
@@ -4869,6 +4881,8 @@ fn build_sidebar_contents(
         shape=sidebar_row_shape,
         reuses=sidebar_row_reuses,
         est=SHELL_ROW_SLOT_H,
+        // Accurate divider height estimate so resizing scroll_host on 0 <-> 9 seam flips never jumps 18pt when __div__ is offscreen.
+        est_of=fn(k) { if k == "__div__" { Some(if shell_private_on() { SHELL_PRIVATE_ROW_H } else { 22.0 }) } else { None } },
         gap=SP_0,
         slop=ui::touch_slop(),
         bar=sb_bar,
@@ -4880,7 +4894,7 @@ fn build_sidebar_contents(
     })
     // (the way back to its foot, over its foot's middle, while the list runs on under it: never over a tab in hand or
     // still landing)
-    build_sidebar_to_foot(scroll_host, model, list_scroll, list_place, fn() { dr.id.get() == "" && dr.landing.get() == "" })
+    build_sidebar_to_foot(scroll_host, model, list_scroll, list_place, fn() { dr.id.get() == "" && dr.landing.get() == "" }, trailing_pad=scroll_extra)
     // (what comes after this is made by a change, not with the list)
     list_built.v = true
   })
@@ -4897,7 +4911,7 @@ fn build_sidebar_contents(
 
   // 5. Space bar: optional host leading pill(s), the Spaces' icons in the center (the active one in its color), and
   //    trailing search/action icon(s) on the right — one clean 40pt row.
-  build_space_carousel_bar(outer, model, emit, leading_slot=bar_leading_slot, trailing_slot=bar_trailing_slot, reserved=bar_reserved, bar_inset=bar_inset, swipe~)
+  build_space_carousel_bar(outer, model, emit, leading_slot=bar_leading_slot, trailing_slot=bar_trailing_slot, reserved=bar_reserved, bar_inset=bar_inset, trailing_seam=trailing_seam, swipe~)
 
   // 6. The held tab row, drawn last over the whole sidebar (outside the tab list's clip).
   build_tab_drag_ghost(outer, model, dr)
@@ -4915,6 +4929,7 @@ fn build_sidebar_to_foot(
   scroll : view::Scroll,
   place : view::ListPlace[String],
   free : () -> Bool,
+  trailing_pad~ : () -> Double = fn() { SP_0 },
 ) -> Unit {
   let wanted = fn() -> Bool { free() && scroll.goes() && !scroll.at_foot_now() && !scroll.glides_to_foot() }
   let way = motion::NodeWay::new(if signals::untracked(wanted) { 1.0 } else { 0.0 })
@@ -4924,7 +4939,7 @@ fn build_sidebar_to_foot(
   let _ = host.box(fn(lane : view::View) -> Unit {
     // (a lane across the list's foot as tall as the button, holding it in its middle: nothing of its own to press)
     let _ = lane
-    .over_at(view::Live::Is((Some(SP_0), None, Some(SP_0), Some(SIDEBAR_TO_FOOT_LIFT))))
+    .over_at(view::Live::By(fn() { (Some(SP_0), None, Some(trailing_pad()), Some(SIDEBAR_TO_FOOT_LIFT)) }))
     .height(view::Live::Is(Some(SIDEBAR_TO_FOOT_D)))
     .row(view::Live::Is(true))
     .center()
@@ -5058,6 +5073,7 @@ fn build_space_carousel_bar(
   trailing_slot~ : Option[(view::View) -> Unit] = None,
   reserved~ : Double = 80.0,
   bar_inset~ : () -> Double = fn() { SP_0 },
+  trailing_seam~ : () -> Double = fn() { SP_0 },
   swipe~ : Option[ShellSpaceSwipe] = None,
 ) -> Unit {
   let tips = space_tips_new()
@@ -5089,7 +5105,8 @@ fn build_space_carousel_bar(
       // holds, five at most, the smallest at an end saying more Spaces lie beyond it)
       let room = fn() -> Double {
         let ww = strip.window_w()
-        dmath::max(SP_32, (if ww > 0.0 { ww } else { SHELL_SIDEBAR_W_WIDE }) - reserved - bar_inset())
+        let eff_w = if ww > 0.0 { ww - trailing_seam() } else { SHELL_SIDEBAR_W_WIDE }
+        dmath::max(SP_32, eff_w - reserved - bar_inset())
       }
       let dots_cap = fn() -> Int {
         let c = (room() / SPACE_DOT_PITCH).floor().to_int()
@@ -5105,7 +5122,7 @@ fn build_space_carousel_bar(
       }
     })
   })
-  tips.layer(sb, model, view::Side::Top)
+  tips.layer(sb, model, view::Side::Top, trailing_seam=trailing_seam)
 }
 
 ///| Whether a palette row names a site (an open tab, a history entry, a bookmark, or a typed address whose site
@@ -5466,6 +5483,7 @@ pub fn build_embedded_sidebar(
   leading_inset~ : Option[() -> Double] = None,
   top_inset~ : Option[() -> Double] = None,
   trailing_inset~ : Option[() -> Double] = None,
+  trailing_seam~ : Option[() -> Double] = None,
   show_address~ : Option[() -> Bool] = None,
   on_drag_rect~ : Option[(Double, Double, Double, Double) -> Unit] = None,
   footer_slot~ : Option[(view::View) -> Unit] = None,
@@ -5500,6 +5518,10 @@ pub fn build_embedded_sidebar(
     Some(f) => f
     None => fn() { SHELL_DOCKED_TRAILING_INSET }
   }
+  let eff_trailing_seam = match trailing_seam {
+    Some(f) => f
+    None => fn() { SP_0 }
+  }
   let eff_top_inset = fn() -> Double {
     let native = match top_inset { Some(f) => f(); None => SP_0 }
     let minimum = if windows_flyout() { SP_8 } else { SP_0 }
@@ -5530,6 +5552,7 @@ pub fn build_embedded_sidebar(
       // whose card keeps its own 8pt; Zen's 6pt foot. Sections touch, each carrying Zen's own rhythm.)
       let _ = sb
       .fill()
+      .margin(view::Live::By(fn() { (SP_0, SP_0, eff_trailing_seam(), SP_0) }))
       .padding(view::Live::By(fn() { (SP_8, eff_top_inset(), eff_trailing_inset(), SP_6) }))
       .gap(view::Live::Is(SP_0))
       .min_height(view::Live::Is(Some(0.0)))
@@ -5584,7 +5607,7 @@ pub fn build_embedded_sidebar(
               spacer.reacts(fn() {
                 let buttons = extra_right()
                 let trailing = eff_trailing_inset() + (if buttons > 0.0 { buttons } else { 0.0 })
-                ((root.window_w(), eff_leading_inset(), eff_top_inset(), trailing), extra_left(), toolbar_height() + lights_pad())
+                ((root.window_w() - eff_trailing_seam(), eff_leading_inset(), eff_top_inset(), trailing), extra_left(), toolbar_height() + lights_pad())
               }, fn(state : ((Double, Double, Double, Double), Double, Double)) -> Unit {
                 let (quad, ext_l, row_h) = state
                 let (ww, inset, top_y, ext_r) = quad
@@ -5665,6 +5688,7 @@ pub fn build_embedded_sidebar(
           bar_trailing_slot=bar_trailing_slot,
           bar_reserved=bar_reserved,
           bar_inset=fn() { eff_trailing_inset() - SHELL_DOCKED_TRAILING_INSET },
+          trailing_seam=eff_trailing_seam,
           hovered=fn() { sb_hovered.get() && !covered() && !sidebar_taken_over(hooks) },
           sidebar_paper=sidebar_paper,
           windows_flyout=windows_flyout,

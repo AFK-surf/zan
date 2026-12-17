@@ -896,6 +896,40 @@ void BarChangesOwner(bool rtl) {
   EXPECT(Paint(w.strip).empty());
 }
 
+void ClaimedSeamStripYieldsThumbBandAndPaintsDockedBar(bool rtl) {
+  Window w(rtl);
+  const ui::MouseEvent any(0);
+  // Docked left Arc sidebar claims the 8 DIP frame gap: region is [0, 248),
+  // ZanShellView is [0, 244), resize_area_ is [244, 248) (4 DIP, outside ZanShellView),
+  // and MultiContentsView's gap grip is hidden.
+  constexpr int kClaimedStrip = 4;
+  w.Place(w.region, 0, 240 + Window::kGap);
+  w.Place(w.area, 240 + Window::kGap - kClaimedStrip, kClaimedStrip);
+  w.Place(w.contents, 240 + Window::kGap, Window::kWindow - 240 - Window::kGap);
+  w.gap->SetVisible(false);
+  w.strip->SetSeamClaimed(true);
+  w.Settle();
+
+  // Every pixel of the 4 DIP strip is live and drags normally.
+  for (int x = 0; x < kClaimedStrip; ++x) {
+    EXPECT(w.strip->HitTestRect(gfx::Rect(x, 100, 1, 1)));
+  }
+  const Events want = {{15, false}, {15, true}};
+  EXPECT(w.Drag(w.strip, 1, {15}, 15) == want);
+  // Steady-state repeated SetSeamClaimed(true) is a no-op (zero extra SchedulePaint).
+  const int paints_before = w.strip->paints_scheduled;
+  w.strip->SetSeamClaimed(true);
+  EXPECT(w.strip->paints_scheduled == paints_before);
+  // Hovering paints the 2 DIP docked frame-color bar (no over-page outline) centered at [1, 3).
+  w.strip->OnMouseEntered(any);
+  w.strip->show_delay_.Fire();
+  w.strip->fade_.Finish();
+  auto bar = Paint(w.strip);
+  EXPECT(bar.size() == 1 && bar[0].style == cc::PaintFlags::kFill_Style && bar[0].color == 0x73000000u);
+  EXPECT(bar[0].rect.X == 1 && bar[0].rect.W == 2 && bar[0].rect.Y == 8);
+  w.strip->OnMouseExited(any);
+}
+
 void GripsFindEachOtherOnceAndSurviveTeardown() {
   auto w = std::make_unique<Window>();
   w->gap->GetCanProcessEventsWithinSubtree();
@@ -927,6 +961,7 @@ int main() {
     BarChangesOwner(rtl);
     DockedGapResizesLikeTheStrip(rtl);
     GapPassesThroughWithoutADockedSidebar(rtl);
+    ClaimedSeamStripYieldsThumbBandAndPaintsDockedBar(rtl);
   }
   DockedBarShowsInTheGapOnly();
   FloatingBarShowsBesideTheCard();

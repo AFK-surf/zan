@@ -7,6 +7,12 @@ pub let TAB_SEARCH_MAX_CLOSED : Int = 4
 pub let SETTINGS_SIDEBAR_W_MIN : Double = 180.0
 pub let SETTINGS_SIDEBAR_W_MAX : Double = 480.0
 
+/// Snapshot JSON key carrying how many DIPs the docked sidebar surface extends
+/// past the row area into the card seam (0 on older engines, flyout, split
+/// view, fullscreen, or right/rail sidebars).
+pub let SNAP_KEY_TRAILING_SEAM_INSET : String = "trailingSeamInset"
+pub let SNAP_KEY_LEADING_SEAM_INSET : String = "leadingSeamInset"
+
 pub let SPLIT_RATIO_DEFAULT : Double = 0.5
 pub let TAB_DROP_TODAY : String = "today"
 pub let TAB_DROP_PINNED : String = "pinned"
