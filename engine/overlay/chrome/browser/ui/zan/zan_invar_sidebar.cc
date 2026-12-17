@@ -3,10 +3,12 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <deque>
 #include <limits>
 #include <map>
 #include <memory>
 #include <set>
+#include <string_view>
 #include <utility>
 
 #include "base/base64.h"
@@ -1191,9 +1193,13 @@ void ZanInvarSidebar::OnSharedStoreRead(uint64_t seq,
       }
     }
   }
+  base::ListValue previous_folders;
   // Only apply per-Profile collections if this read still matches the active
   // Profile so switching Profiles never flashes stale items from the old Profile.
   if (profile_id == GetActiveProfileId()) {
+    if (cached_favorites_profile_id_ == profile_id) {
+      previous_folders = std::move(cached_folders_);
+    }
     cached_favorites_profile_id_ = profile_id;
     const base::DictValue* own = state.FindDict("profile");
     cached_arc_card_dismissed_ =
@@ -1228,7 +1234,6 @@ void ZanInvarSidebar::OnSharedStoreRead(uint64_t seq,
 
     const StoreReadAction action = GlobalProfileMigrationGate().OnStoreRead(
         profile_id, global_status, profile_status);
-    PrefetchStoredFavicons();
     if (action == StoreReadAction::kStartLegacyMigration) {
       const uint64_t migration_token =
           GlobalProfileMigrationGate().current_migration_token(profile_id);
@@ -1287,6 +1292,9 @@ void ZanInvarSidebar::OnSharedStoreRead(uint64_t seq,
   if (global_status == "ok" || global_status == "not_found") {
     ReconcileActiveSpaceId();
     SaveSessionPlacements();
+  }
+  if (profile_id == GetActiveProfileId()) {
+    PrefetchStoredFavicons(&previous_folders);
   }
   PushSnapshot();
 }
@@ -2632,8 +2640,10 @@ void ZanInvarSidebar::SyncAllOpenTabFavicons() {
 #endif
 }
 
-void ZanInvarSidebar::PrefetchStoredFavicons() {
-  if (surface_id_ <= 0) {
+void ZanInvarSidebar::PrefetchStoredFavicons(
+    const base::ListValue* previous_folders) {
+  if (surface_id_ <= 0 ||
+      cached_favorites_profile_id_ != GetActiveProfileId()) {
     return;
   }
   BrowserWindowInterface* active = GetActiveBrowser();
@@ -2647,29 +2657,76 @@ void ZanInvarSidebar::PrefetchStoredFavicons() {
   }
   EnsureFaviconFetcher();
   const std::string scope = GetFaviconScopeKey();
-  std::unordered_map<std::string, std::vector<std::string>> stored_urls;
-  std::vector<GURL> remote_urls;
-  auto collect = [&](const std::string* url_str) {
-    if (!url_str || url_str->empty()) return;
-    if (const std::string hk = NormalizeFaviconHostKey(*url_str); !hk.empty()) stored_urls[hk].push_back(*url_str);
-    if (GURL u(*url_str); u.is_valid()) remote_urls.push_back(std::move(u));
+  // Match the canonical URL used by the fetcher even for older imported data.
+  std::deque<std::string> canonical_urls;
+  auto read_url = [&](const base::Value& item) -> std::string_view {
+    const auto* dict = item.GetIfDict();
+    const std::string* url = dict ? dict->FindString("url") : nullptr;
+    if (!url || url->empty()) {
+      return {};
+    }
+    const GURL parsed(*url);
+    if (!parsed.is_valid()) {
+      return {};
+    }
+    return canonical_urls.emplace_back(parsed.spec());
   };
-  for (const base::Value& item : cached_favorites_)
-    if (const base::DictValue* d = item.GetIfDict()) collect(d->FindString("url"));
-  for (const base::Value& item : cached_folders_)
-    if (const base::DictValue* d = item.GetIfDict())
-      if (const base::ListValue* items = d->FindList("items"))
-        for (const base::Value& c : *items)
-          if (const base::DictValue* cd = c.GetIfDict()) collect(cd->FindString("url"));
-  favicon_fetcher_->ReconcileStoredUrls(profile, scope, std::move(stored_urls));
-  for (const GURL& u : remote_urls) favicon_fetcher_->Request(profile, scope, u, true);
-  // `cached_archived_tabs_` appends newly archived tabs to the tail, so
-  // prefetch from newest to oldest (up to 16 most recent entries, local DB only).
-  size_t archived_seen = 0;
-  for (size_t i = cached_archived_tabs_.size(); i > 0 && archived_seen < 16; --i, ++archived_seen) {
-    if (const base::DictValue* d = cached_archived_tabs_[i - 1].GetIfDict())
-      if (const std::string* u = d->FindString("url"); u && !u->empty())
-        if (GURL g(*u); g.is_valid()) favicon_fetcher_->Request(profile, scope, g, false);
+
+  std::vector<std::string_view> favorites;
+  for (const base::Value& item : cached_favorites_) {
+    favorites.push_back(read_url(item));
+  }
+
+  std::set<std::string_view> previously_collapsed;
+  if (previous_folders) {
+    for (const auto& item : *previous_folders) {
+      const auto* folder = item.GetIfDict();
+      if (folder && folder->FindBool("collapsed").value_or(false)) {
+        if (const std::string* id = folder->FindString("id")) {
+          previously_collapsed.insert(*id);
+        }
+      }
+    }
+  }
+  std::set<std::string> profile_spaces;
+  const std::string active_space = EffectiveSpaceId(&profile_spaces);
+  std::vector<FaviconPrefetchFolder> folders;
+  for (const auto& item : cached_folders_) {
+    const auto* folder = item.GetIfDict();
+    const auto* items = folder ? folder->FindList("items") : nullptr;
+    if (!items || items->empty()) {
+      continue;
+    }
+    const auto* space = folder->FindString("spaceId");
+    const auto* id = folder->FindString("id");
+    // The sidebar treats legacy folders without a valid Space as visible.
+    auto& entry = folders.emplace_back(FaviconPrefetchFolder{
+        .in_active_space = !space || *space == active_space ||
+                           !profile_spaces.contains(*space),
+        .collapsed = !id || id->empty() ||
+                     folder->FindBool("collapsed").value_or(false),
+        .newly_expanded = id && previously_collapsed.contains(*id),
+        .urls = {}});
+    entry.urls.reserve(items->size());
+    for (const auto& child : *items) {
+      entry.urls.push_back(read_url(child));
+    }
+  }
+
+  const size_t archive_count = cached_archived_tabs_.size();
+  const size_t recent = std::min(archive_count, kMaxArchivedFaviconPrefetches);
+  std::vector<std::string_view> archived;
+  archived.reserve(recent);
+  for (size_t i = archive_count - recent; i < archive_count; ++i) {
+    archived.push_back(read_url(cached_archived_tabs_[i]));
+  }
+
+  auto plan = PlanStoredFaviconPrefetch(favorites, folders, archived);
+  favicon_fetcher_->ReconcileStoredUrls(profile, scope,
+                                        std::move(plan.stored_hosts));
+  for (const auto& request : plan.requests) {
+    favicon_fetcher_->Request(profile, scope, GURL(request.url),
+                              request.allow_remote);
   }
 }
 

@@ -1,8 +1,12 @@
 #include "chrome/browser/ui/zan/zan_favicon_policy.h"
 
+#include <array>
 #include <cassert>
 #include <iostream>
 #include <string>
+#include <string_view>
+#include <unordered_map>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -252,8 +256,151 @@ void TestExtensionIconFlightTracker() {
   assert(g4 > g3 && flights.Complete("p:A", "chrome-extension:metamask", g4));
 }
 
+void TestStoredFaviconPrefetchImport() {
+  constexpr size_t kFolderCount = 200;
+  constexpr size_t kItemsPerFolder = 15;
+  std::vector<std::string> urls(kFolderCount * kItemsPerFolder);
+  std::vector<zan::FaviconPrefetchFolder> folders;
+  for (size_t i = 0; i < kFolderCount; ++i) {
+    auto& folder = folders.emplace_back(zan::FaviconPrefetchFolder{
+        .in_active_space = true,
+        .collapsed = i != 0,
+        .newly_expanded = false,
+        .urls = {}});
+    for (size_t j = 0; j < kItemsPerFolder; ++j) {
+      const size_t index = i * kItemsPerFolder + j;
+      urls[index] = "https://import-" + std::to_string(index) + ".example/";
+      folder.urls.push_back(urls[index]);
+    }
+  }
+
+  const auto startup = zan::PlanStoredFaviconPrefetch({}, folders, {});
+  assert(startup.requests.size() == kItemsPerFolder);
+  assert(startup.stored_hosts.size() == 3000);
+  for (size_t i = 0; i < urls.size(); ++i) {
+    const auto& saved =
+        startup.stored_hosts.at(zan::NormalizeFaviconHostKey(urls[i]));
+    assert(saved.urls.size() == 1 && saved.urls.front() == urls[i]);
+    if (i < kItemsPerFolder) {
+      assert(startup.requests[i].url == urls[i]);
+      assert(startup.requests[i].allow_remote);
+    } else {
+      assert(saved.remote_urls.empty());
+    }
+  }
+
+  folders.back().collapsed = false;
+  folders.back().newly_expanded = true;
+  const auto opened = zan::PlanStoredFaviconPrefetch({}, folders, {});
+  assert(opened.requests.size() == 2 * kItemsPerFolder);
+  assert(opened.stored_hosts.size() == startup.stored_hosts.size());
+  for (size_t i = 0; i < kItemsPerFolder; ++i) {
+    assert(opened.requests[i].allow_remote);
+    assert(opened.requests[i].url == folders.back().urls[i]);
+  }
+}
+
+void TestStoredFaviconPrefetchPriority() {
+  const std::array<std::string_view, 5> favorites{
+      "https://fav.example/a", "https://www.fav.example/b",
+      "", "https://", "https://bad host.example/"};
+  const std::array<zan::FaviconPrefetchFolder, 4> folders{{
+      {.in_active_space = false, .collapsed = false, .newly_expanded = true,
+       .urls = {"https://other.example/"}},
+      {.in_active_space = true, .collapsed = true, .newly_expanded = false,
+       .urls = {"https://folded.example/"}},
+      {.in_active_space = true, .collapsed = false, .newly_expanded = false,
+       .urls = {"https://fav.example/folder", "https://active.example/"}},
+      {.in_active_space = true, .collapsed = false, .newly_expanded = true,
+       .urls = {"https://opened.example/"}},
+  }};
+  const std::array<std::string_view, 18> archived{
+      "https://oldest.example/", "https://still-old.example/", "", "", "",
+      "", "", "", "", "", "", "", "", "https://older.example/",
+      "https://fav.example/archived", "https://newest.example/one",
+      "https://newest.example/two", ""};
+  const auto plan = zan::PlanStoredFaviconPrefetch(favorites, folders, archived);
+  const std::array<std::string_view, 6> expected{
+      "https://fav.example/a", "https://opened.example/",
+      "https://active.example/", "https://other.example/",
+      "https://newest.example/two", "https://older.example/"};
+  assert(plan.requests.size() == expected.size());
+  assert(plan.stored_hosts.size() == 5);
+  assert(plan.stored_hosts.at("fav.example").urls.size() == 3);
+  for (size_t i = 0; i < expected.size(); ++i) {
+    assert(plan.requests[i].url == expected[i]);
+    assert(plan.requests[i].allow_remote == (i < 4));
+  }
+}
+
+void TestStoredFaviconPrefetchBudget() {
+  constexpr size_t kLargeFolderSize = 5000;
+  std::vector<std::string> urls(kLargeFolderSize);
+  std::array<zan::FaviconPrefetchFolder, 2> folders{{
+      {.in_active_space = true, .collapsed = false, .newly_expanded = false,
+       .urls = {}},
+      {.in_active_space = true, .collapsed = false, .newly_expanded = true,
+       .urls = {"https://clicked.example/"}},
+  }};
+  for (size_t i = 0; i < urls.size(); ++i) {
+    urls[i] = "https://large-" + std::to_string(i) + ".example/";
+    folders.front().urls.push_back(urls[i]);
+  }
+  const std::array<std::string_view, 1> favorites{"https://fav.example/"};
+  const auto plan = zan::PlanStoredFaviconPrefetch(favorites, folders, {});
+  assert(plan.stored_hosts.size() == kLargeFolderSize + 2);
+  assert(plan.requests.size() == zan::kMaxFolderFaviconPrefetches + 1);
+  assert(plan.requests[0].url == favorites.front());
+  assert(plan.requests[1].url == folders.back().urls.front());
+  assert(plan.requests.back().url == urls[zan::kMaxFolderFaviconPrefetches - 2]);
+}
+
+void TestCollapsedFaviconReconciliation() {
+  zan::FaviconPrefetchTracker tracker;
+  constexpr std::string_view kFavorite = "https://same.example/favorite";
+  constexpr std::string_view kFolded = "https://same.example/folded";
+  constexpr std::string_view kArchived = "https://archived.example/older";
+  const std::array favorites{kFavorite};
+  std::array<zan::FaviconPrefetchFolder, 2> folders{{
+      {.in_active_space = true, .collapsed = true, .newly_expanded = false,
+       .urls = {kFolded}},
+      {.in_active_space = true, .collapsed = true, .newly_expanded = false,
+       .urls = {"https://archived.example/folded"}},
+  }};
+  const std::array archived{kArchived};
+  auto reconcile = [&] {
+    auto plan = zan::PlanStoredFaviconPrefetch(favorites, folders, archived);
+    tracker.ReconcileStoredUrls(std::move(plan.stored_hosts));
+  };
+
+  assert(tracker.TryStart("archived.example", false, "", 1000));
+  reconcile();
+  assert(tracker.TakePendingRemoteUrl("archived.example").empty());
+  assert(tracker.TryStart("same.example", true, std::string(kFavorite), 1000));
+  assert(tracker.TakePendingRemoteUrl("same.example") == kFavorite);
+  folders[0].urls.push_back("https://same.example/another-folded-item");
+  reconcile();
+  assert(tracker.TakePendingRemoteUrl("same.example").empty());
+
+  // A remote retry that became eligible on expand is withdrawn if the folder
+  // closes before the current request fails.
+  folders[0].collapsed = false;
+  reconcile();
+  folders[0].collapsed = true;
+  reconcile();
+  assert(tracker.MarkFailed("same.example", true, 1001, 300000).empty());
+}
+
 void TestFaviconPrefetchTracker() {
   zan::FaviconPrefetchTracker tracker;
+  auto reconcile_remote = [&](
+      const std::unordered_map<std::string, std::vector<std::string>>& hosts) {
+    zan::StoredFaviconHosts stored;
+    for (const auto& [host, urls] : hosts) {
+      stored.emplace(host, zan::StoredFaviconHost{urls, urls});
+    }
+    tracker.ReconcileStoredUrls(std::move(stored));
+  };
 
   // In-flight deduplication & local->remote upgrade (never overwritten by omnibox):
   assert(tracker.TryStart("feishu.cn", false, "", 1000));
@@ -282,7 +429,7 @@ void TestFaviconPrefetchTracker() {
 
   // ReconcileStoredUrls: unrelated store re-read keeps 5-min cooldown intact;
   // only newly added or URL-changed hosts clear cooldown:
-  tracker.ReconcileStoredUrls({
+  reconcile_remote({
       {"a.example", {"https://a.example/1"}},
       {"b.example", {"https://b.example/1", "https://b.example/2"}},
   });
@@ -291,14 +438,14 @@ void TestFaviconPrefetchTracker() {
   assert(tracker.TryStart("b.example", true, "https://b.example/1", 400000));
   tracker.MarkFailed("b.example", true, 400000, 300000);
   // Unrelated store re-read (same URLs, reordered): both stay in 5-min cooldown:
-  tracker.ReconcileStoredUrls({
+  reconcile_remote({
       {"a.example", {"https://a.example/1"}},
       {"b.example", {"https://b.example/2", "https://b.example/1"}},
   });
   assert(!tracker.TryStart("a.example", true, "https://a.example/1", 400001));
   assert(!tracker.TryStart("b.example", true, "https://b.example/1", 400001));
   // Changing a.example's URL + adding c.example clears ONLY a.example, NOT b.example:
-  tracker.ReconcileStoredUrls({
+  reconcile_remote({
       {"a.example", {"https://a.example/new"}},
       {"b.example", {"https://b.example/1", "https://b.example/2"}},
       {"c.example", {"https://c.example/"}},
@@ -313,10 +460,10 @@ void TestFaviconPrefetchTracker() {
   // ReconcileStoredUrls updates K to URL B while A is in flight, TryStart(B)
   // sees K still in flight, then A fails -> must NOT enter 5-min cooldown and
   // must return B for immediate retry (allowing immediate TryStart(B)):
-  tracker.ReconcileStoredUrls({{"race.example", {"https://race.example/a"}}});
+  reconcile_remote({{"race.example", {"https://race.example/a"}}});
   assert(tracker.TryStart("race.example", true, "https://race.example/a", 450000));
   assert(tracker.TakePendingRemoteUrl("race.example") == "https://race.example/a");
-  tracker.ReconcileStoredUrls({{"race.example", {"https://race.example/b"}}});
+  reconcile_remote({{"race.example", {"https://race.example/b"}}});
   assert(!tracker.TryStart("race.example", true, "https://race.example/b", 450001));
   const std::string retry_b = tracker.MarkFailed("race.example", true, 450002, 300000);
   assert(retry_b == "https://race.example/b");
@@ -327,12 +474,12 @@ void TestFaviconPrefetchTracker() {
   assert(!tracker.TryStart("race.example", true, "https://race.example/b", 450005));
 
   // Deleting a favorite while in flight clears any pending retry:
-  tracker.ReconcileStoredUrls({{"del.example", {"https://del.example/a"}}});
+  reconcile_remote({{"del.example", {"https://del.example/a"}}});
   assert(tracker.TryStart("del.example", true, "https://del.example/a", 460000));
   assert(tracker.TakePendingRemoteUrl("del.example") == "https://del.example/a");
-  tracker.ReconcileStoredUrls({{"del.example", {"https://del.example/b"}}});
+  reconcile_remote({{"del.example", {"https://del.example/b"}}});
   assert(!tracker.TryStart("del.example", true, "https://del.example/b", 460001));
-  tracker.ReconcileStoredUrls({});
+  reconcile_remote({});
   assert(tracker.MarkFailed("del.example", true, 460002, 300000).empty());
   assert(!tracker.IsInFlight("del.example"));
 
@@ -344,10 +491,10 @@ void TestFaviconPrefetchTracker() {
     const std::string uA = "https://" + hk + "/a";
     const std::string uC = "https://" + hk + "/a0";
     const std::string uB = "https://" + hk + "/z9";
-    tracker.ReconcileStoredUrls({{hk, {uA, uC}}});
+    reconcile_remote({{hk, {uA, uC}}});
     assert(tracker.TryStart(hk, true, uA, 470000));
     assert(tracker.TakePendingRemoteUrl(hk) == uA);
-    tracker.ReconcileStoredUrls({{hk, {uB, uC}}});
+    reconcile_remote({{hk, {uB, uC}}});
     if (order == 0) {
       assert(!tracker.TryStart(hk, true, uB, 470001));
       assert(!tracker.TryStart(hk, true, uC, 470002));
@@ -377,6 +524,10 @@ int main() {
   TestExtractHtmlFaviconCandidates();
   TestRestrictedHostGuard();
   TestExtensionIconFlightTracker();
+  TestStoredFaviconPrefetchImport();
+  TestStoredFaviconPrefetchPriority();
+  TestStoredFaviconPrefetchBudget();
+  TestCollapsedFaviconReconciliation();
   TestFaviconPrefetchTracker();
   std::cout << "FAVICON_POLICY_TESTS_OK\n";
   return 0;
