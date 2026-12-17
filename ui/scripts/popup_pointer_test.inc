@@ -46,6 +46,8 @@ static NSEvent* down_event;
 #define mac_canvas_enter(...)
 #define mouse_button(wid,kind,p,event,button) do { (void)(wid); (void)(p); if (wants_menu) zan::NotePopupPointerRequestPlatform((__bridge void*)self); } while (0)
 #define mouse(wid,kind,p,event) do { (void)(wid); (void)(p); } while (0)
+// (mac_app.m's callbacks, as the drag session ended after mouseDown calls them: none in this probe)
+static struct { void (*pointer)(int, int, double, double, int); } mb_cb;
 @interface SidebarSink : KeySink @end
 @implementation SidebarSink
 - (NSPoint)pt:(NSEvent*)event { return event.locationInWindow; }

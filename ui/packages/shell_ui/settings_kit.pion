@@ -113,6 +113,9 @@ pub enum SkButton {
   Danger
 }
 
+///| A row's action as lg's flat push button, 28pt (24pt `small`) with 7pt corners: Primary filled in ink (the panel's
+///| one accent stays the selection's), Danger filled red, Secondary lg's raised paper `secondary`. `label` is what
+///| assistive tech and tests call it, `text_by` the words shown (the label where not given).
 pub fn sk_button(
   parent : view::View,
   label : () -> String,
@@ -128,63 +131,41 @@ pub fn sk_button(
     Some(f) => f
     None => label
   }
-  headless::button(
+  let fill : Option[() -> Int64] = match kind {
+    SkButton::Primary => Some(fn() { if lg::is_dark_in(parent) { 0xF5F5F7FFL } else { 0x1C1C1EFFL } })
+    SkButton::Danger => Some(fn() { if lg::is_dark_in(parent) { 0xC41E1EFFL } else { 0xB91C1CFFL } })
+    SkButton::Secondary => None
+  }
+  let b = lg::liquid_button_node(
     parent,
     label,
-    fn(_e) -> Unit {
-      if !disabled() {
-        on_press()
-      }
-    },
+    on_press,
+    flat=true,
+    secondary=kind is SkButton::Secondary,
+    tint_by?=fill,
     disabled=disabled,
-    fn(b : view::View, btn : headless::Button) -> Unit {
-      let hover_t = sk_face(b, fn() { btn.hovered() && !disabled() }, fn() { btn.pressed() && !disabled() })
-      let dis_t = fn() { if disabled() { 1.0 } else { 0.0 } }
-      let _ = b
-      .row(view::Live::Is(true))
-      .lines_up(view::Live::Is(Some(view::Along::Middle)))
-      .gap(view::Live::Is(SP_6))
-      .height(view::Live::Is(Some(ctrl_h)))
-      .min_width(view::Live::Is(Some(if min_w > ctrl_h { min_w } else { ctrl_h })))
-      .padding(view::Live::Is(if small { (SP_10, SP_0, SP_10, SP_0) } else { (SP_12, SP_0, SP_12, SP_0) }))
-      .shrink(view::Live::Is(0.0))
-      .radius(view::Live::Is(SP_8 - 1.0))
-      .center()
-      .focus_ring(view::Live::By(fn() {
-        let t = ui::tree_theme()
-        Some((t.focus_w, t.focus_gap, lg::surface_in(b).accent))
-      }))
-      .ground(view::Live::By(fn() {
-        let d = lg::is_dark_in(b)
-        let base = match kind {
-          SkButton::Primary => if d { 0xF5F5F7FFL } else { 0x1C1C1EFFL }
-          SkButton::Danger => if d { 0xC41E1EFFL } else { 0xB91C1CFFL }
-          SkButton::Secondary => if d { 0xFFFFFF1AL } else { 0xFFFFFFFFL }
+    height=ctrl_h,
+    pad_x=if small { SP_10 } else { SP_12 },
+    radius=SP_8 - 1.0,
+    content=fn(c : view::View) -> Unit {
+      let _ = <ui::Text
+        in={c}
+        size={if small { TX_FOOTNOTE } else { TX_BODY }}
+        weight={500}
+        lines={1}
+        color_by=>{
+          let d = lg::is_dark_in(c)
+          match kind {
+            SkButton::Primary => if d { 0x1C1C1EFFL } else { 0xFFFFFFFFL }
+            SkButton::Danger => 0xFFFFFFFFL
+            SkButton::Secondary => lg::surface_in(c).ink
+          }
         }
-        let lit = shell_mix_rgba(base, if d { 0xFFFFFF2EL } else { 0xF2F2F4FFL }, if kind is SkButton::Secondary { 0.6 * hover_t() } else { 0.0 })
-        let solid = if kind is SkButton::Secondary { lit } else { shell_mix(base, if d { 0x000000FFL } else { 0xFFFFFFFFL }, 0.12 * hover_t()) }
-        shell_mix_rgba(solid, if d { 0xFFFFFF0AL } else { 0xE5E5EAFFL }, 0.8 * dis_t())
-      }))
-      // (an outline and a lift for the outlined kind alone; the filled kinds bind none)
-      if kind is SkButton::Secondary {
-        let _ = b
-        .edge(view::Live::By(fn() { (0.5, if lg::is_dark_in(b) { 0xFFFFFF1FL } else { 0x00000024L }) }))
-        .shadow(view::Live::By(fn() { if !lg::is_dark_in(b) && !disabled() { (0.75, 0.5, 0x00000014L) } else { (0.0, 0.0, 0L) } }))
-        .shadow_outside(view::Live::Is(true))
-      }
-      let ink = fn() -> Int64 {
-        let d = lg::is_dark_in(b)
-        let s = lg::surface_for(d)
-        let c = match kind {
-          SkButton::Primary => if d { 0x1C1C1EFFL } else { 0xFFFFFFFFL }
-          SkButton::Danger => 0xFFFFFFFFL
-          SkButton::Secondary => s.ink
-        }
-        shell_mix(c, s.ink_tertiary, dis_t())
-      }
-      let _ = <ui::Text in={b} size={if small { TX_FOOTNOTE } else { TX_BODY }} weight={500} lines={1} color_by=>{ink()} text_by=>{shown()} />
+        text_by=>{shown()}
+      />
     },
   )
+  b.min_width(view::Live::Is(Some(if min_w > ctrl_h { min_w } else { ctrl_h }))).shrink(view::Live::Is(0.0))
 }
 
 ///| A segmented control of equal options: a track with one raised thumb that slides to the picked option.
@@ -435,7 +416,8 @@ pub fn sk_avatar(
   })
 }
 
-///| A row's action as an icon (rename, delete, switch): a 28pt square, quiet at rest, its wash under the pointer;
+///| A row's action as an icon (rename, delete, switch): lg's flat ghost icon button, a 28pt square with 8pt corners,
+///| quiet at rest, its wash and full ink under the pointer (red, `danger`); `tip` its words in `tips`.
 pub fn sk_icon_button(
   parent : view::View,
   label : () -> String,
@@ -445,38 +427,29 @@ pub fn sk_icon_button(
   tips~ : Option[SkTips] = None,
   danger~ : Bool = false,
 ) -> view::View {
-  headless::button(
+  let red : Option[() -> Int64] = if danger { Some(fn() { lg::surface_in(parent).danger }) } else { None }
+  let b = lg::liquid_icon_button_node(
     parent,
     label,
-    fn(_e) -> Unit { on_press() },
-    fn(b : view::View, btn : headless::Button) -> Unit {
-      let hover_t = sk_face(b, fn() { btn.hovered() }, fn() { btn.pressed() })
-      let _ = b
-      .width(view::Live::Is(Some(SK_CTRL_H)))
-      .height(view::Live::Is(Some(SK_CTRL_H)))
-      .shrink(view::Live::Is(0.0))
-      .radius(view::Live::Is(SP_8))
-      .center()
-      .focus_ring(view::Live::By(fn() {
-        let t = ui::tree_theme()
-        Some((t.focus_w, t.focus_gap, lg::surface_in(b).accent))
-      }))
-      .ground(view::Live::By(fn() {
-        let s = lg::surface_in(b)
-        lg::alpha(if danger { s.danger_bg } else { s.row_hover }, hover_t() * (if danger { 1.0 } else { 1.4 }))
-      }))
-      let _ = shell_icon(b, icon, size=IC_MD, color_by=fn() {
-        let d = lg::is_dark_in(b)
-        let s = lg::surface_for(d)
-        shell_mix(sk_ink_soft(d), if danger { s.danger } else { s.ink }, hover_t())
-      })
-      // (its tip, on the button itself so the pointer and the keyboard's focus both open it)
-      match tips {
-        Some(tt) => tt.add(b, tip)
-        None => ()
-      }
+    fn(c : view::View, ink : () -> Int64) -> Unit { let _ = shell_icon(c, icon, size=IC_MD, color_by=ink) },
+    on_press,
+    side=SK_CTRL_H,
+    flat=true,
+    ghost=true,
+    radius=SP_8,
+    tint_by?=red,
+    ink_by=fn() { sk_ink_soft(lg::is_dark_in(parent)) },
+    hover_ink_by=fn() {
+      let s = lg::surface_in(parent)
+      if danger { s.danger } else { s.ink }
     },
   )
+  // (its tip, on the button itself so the pointer and the keyboard's focus both open it)
+  match tips {
+    Some(tt) => tt.add(b, tip)
+    None => ()
+  }
+  b
 }
 
 ///| The tips of Settings' icon buttons: the window's tooltip group (one tip at a time, warm from one to the next) and
