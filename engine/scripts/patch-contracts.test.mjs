@@ -292,7 +292,9 @@ test("Little Zan routes only external launches, before opening or restoring tabs
   assert.match(win, /kWithGivenUrls && tabs\.empty\(\)\) \{\s+return;/);
   const host = overlay("zan_little_zan.cc");
   assert.match(host, /tab\.is_untrusted_launch/);
-  assert.match(host, /return OpenLittleZan\(profile, tab.url,/);
+  // (a link from outside says so: it alone may hold the front while Zan starts)
+  assert.match(host, /return Open\(profile, tab.url, content::Referrer\(\), std::nullopt,\s+\/\*from_outside=\*\/true\);/);
+  assert.match(host, /bool OpenLittleZan\([\s\S]*?return Open\(profile, url, referrer, initiator_origin,\s+\/\*from_outside=\*\/false\);/);
   assert.ok(postImage("chrome/browser/ui/tabs/tab_strip_prefs.cc").includes(
       'RegisterBooleanPref("zan.little_zan_external_links", false)'));
   const sidebar = overlay("zan_invar_sidebar.cc");

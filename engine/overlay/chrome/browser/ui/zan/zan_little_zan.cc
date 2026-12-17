@@ -33,6 +33,10 @@
 #include "chrome/browser/ui/startup/startup_tab.h"
 #include "chrome/browser/ui/tabs/tab_strip_model.h"
 #include "chrome/browser/ui/zan/zan_context_menu_widget.h"
+#include "chrome/browser/ui/zan/zan_frame_spacing.h"
+#include "chrome/browser/ui/zan/zan_frame_theme_policy.h"
+#include "chrome/browser/ui/zan/zan_frame_theme_view.h"
+#include "chrome/browser/ui/zan/zan_inset_corner_policy.h"
 #include "chrome/browser/ui/zan/zan_invar_loader.h"
 #include "chrome/browser/ui/zan/zan_invar_sidebar.h"
 #include "chrome/browser/ui/zan/zan_overlay_widget.h"
@@ -56,6 +60,7 @@
 #include "content/public/common/content_switches.h"
 #include "content/public/common/referrer.h"
 #include "third_party/blink/public/common/input/web_input_event.h"
+#include "third_party/skia/include/core/SkColor.h"
 #include "ui/base/accelerators/accelerator.h"
 #include "ui/base/base_window.h"
 #include "ui/base/clipboard/scoped_clipboard_writer.h"
@@ -63,10 +68,13 @@
 #include "ui/base/window_open_disposition.h"
 #include "ui/color/color_id.h"
 #include "ui/color/color_provider.h"
+#include "ui/compositor/layer.h"
 #include "ui/content_accelerators/accelerator_util.h"
 #include "ui/events/event_constants.h"
 #include "ui/events/keycodes/keyboard_codes.h"
 #include "ui/gfx/color_utils.h"
+#include "ui/gfx/geometry/rect.h"
+#include "ui/gfx/geometry/rounded_corners_f.h"
 #include "ui/views/controls/native/native_view_host.h"
 #include "ui/views/controls/webview/webview.h"
 #include "ui/views/focus/focus_manager.h"
@@ -80,11 +88,11 @@
 
 #if BUILDFLAG(IS_MAC)
 #include "chrome/browser/ui/zan/zan_remote_gpu_mac.h"
-#include "ui/compositor/layer.h"
 
 namespace zan {
 views::NativeWidget* CreateLittleZanNativeWidget(views::Widget*);
 std::pair<int, int> LittleZanCaptionInsets(views::Widget*);
+void PresentLittleZan(views::Widget*, uint32_t frame_argb, bool from_outside);
 }  // namespace zan
 #elif BUILDFLAG(IS_WIN)
 #include <windows.h>
@@ -144,6 +152,13 @@ class LittleZanFrame final : public views::DesktopWindowTreeHostWin {
 };
 #endif
 
+// The frame a new window draws before its bar has said its Space's: the last
+// one a Little Zan drew.
+FrameThemeSpec& LastFrame() {
+  static FrameThemeSpec frame;
+  return frame;
+}
+
 std::string Field(const base::DictValue& dict, const char* key) {
   const auto* value = dict.FindString(key);
   return value ? *value : std::string();
@@ -172,6 +187,7 @@ class LittleZan final : public views::WidgetDelegate,
     }
     page_ = nullptr;
     bar_ = nullptr;
+    backing_ = nullptr;
     widget_.reset();
   }
 
@@ -188,8 +204,17 @@ class LittleZan final : public views::WidgetDelegate,
     }
     SetTitle(u"Little Zan");
     SetHasWindowSizeControls(true);
+    // The Space-colored frame, and on it the page as a rounded card. No
+    // shadow: one as wide as the frame would tint it under the page only, and
+    // show where the bar, drawn over it, ends.
     auto* root = SetContentsView(std::make_unique<views::View>());
+    // (the page may not have a frame yet)
+    backing_ = root->AddChildView(std::make_unique<views::View>());
+    backing_->SetPaintToLayer(ui::LAYER_SOLID_COLOR);
     page_ = root->AddChildView(std::make_unique<views::WebView>(profile_));
+    page_->SetPaintToLayer();
+    page_->layer()->SetFillsBoundsOpaquely(false);
+    ApplyFrame();
     bar_ = root->AddChildView(std::make_unique<views::NativeViewHost>());
     SetInitiallyFocusedView(page_);
     widget_ = std::make_unique<views::Widget>();
@@ -238,7 +263,8 @@ class LittleZan final : public views::WidgetDelegate,
 
   void Show(const GURL& url,
             const content::Referrer& referrer,
-            const std::optional<url::Origin>& initiator) {
+            const std::optional<url::Origin>& initiator,
+            bool from_outside) {
     auto self = weak_.GetWeakPtr();
     changes_ = ZanSharedStore::GetInstance()->RegisterChangeCallback(
         base::BindRepeating(&LittleZan::OnStoreChanged, self));
@@ -253,6 +279,11 @@ class LittleZan final : public views::WidgetDelegate,
       Push();
       widget_->Show();
     }
+#if BUILDFLAG(IS_MAC)
+    if (self) {
+      PresentLittleZan(widget_.get(), frame_.solid_argb, from_outside);
+    }
+#endif
     if (self) {
       Layout();
       widget_->Activate();
@@ -314,7 +345,15 @@ class LittleZan final : public views::WidgetDelegate,
 #endif
     auto bounds = GetContentsView()->GetLocalBounds();
     int top = std::min(kLittleZanBarHeight, bounds.height());
-    page_->SetBounds(0, top, bounds.width(), bounds.height() - top);
+    const auto card = LittleZanCardBounds(bounds.width(), bounds.height(),
+                                          kPageFrameInsetDip,
+                                          kZanInsetCornerRadius);
+    const gfx::Rect page(card.x, card.y, card.w, card.h);
+    const gfx::RoundedCornersF corners(card.radius);
+    backing_->SetBoundsRect(page);
+    backing_->layer()->SetRoundedCornerRadius(corners);
+    page_->SetBoundsRect(page);
+    page_->layer()->SetRoundedCornerRadius(corners);
     // The menu's transparent dismiss layer covers the page without reflow.
     bar_->SetBounds(0, 0, bounds.width(), menu_open_ ? bounds.height() : top);
     SyncInvarNativeViewBoundsPlatform(bar_, NativeBar(), 0, 0, menu_open_,
@@ -323,7 +362,12 @@ class LittleZan final : public views::WidgetDelegate,
 #if BUILDFLAG(IS_MAC)
     SyncRemoteLayer(owner_, surface_, bar_, 0);
 #endif
+    // (the bar draws its part of a frame as tall as the window)
+    const bool resized =
+        std::exchange(height_, bounds.height()) != bounds.height();
     if (previous != insets_) {
+      Push();
+    } else if (resized) {
       Push();
     }
     Kick();
@@ -352,6 +396,7 @@ class LittleZan final : public views::WidgetDelegate,
     }
     page_ = nullptr;
     bar_ = nullptr;
+    backing_ = nullptr;
     base::SequencedTaskRunner::GetCurrentDefault()->DeleteSoon(FROM_HERE, this);
   }
 
@@ -414,6 +459,9 @@ class LittleZan final : public views::WidgetDelegate,
           space.Set(key, Field(*item, key));
         }
         space.Set("accentHex", Field(*item, "accentColor"));
+        if (const auto* theme = item->FindDict("theme")) {
+          space.Set("theme", theme->Clone());
+        }
         spaces_.Append(std::move(space));
       }
     }
@@ -433,6 +481,41 @@ class LittleZan final : public views::WidgetDelegate,
     });
   }
 
+  // The bar says the frame of the Space the page opens in, as the sidebar
+  // says a browser window's.
+  bool SetFrame(const base::DictValue& params) {
+    auto r = params.FindInt("r"), g = params.FindInt("g"),
+         b = params.FindInt("b");
+    if (!r || !g || !b) {
+      return false;
+    }
+    std::vector<int> stops;
+    if (const auto* list = params.FindList("stops")) {
+      for (const auto& entry : *list) {
+        if (auto rgb = entry.GetIfInt()) {
+          stops.push_back(*rgb);
+        }
+      }
+    }
+    const auto frame = MakeFrameThemeSpec(
+        *r, *g, *b, params.FindBool("paper").value_or(false),
+        params.FindBool("dark").value_or(false),
+        params.FindDouble("grain").value_or(0.0), stops);
+    if (frame != frame_) {
+      frame_ = LastFrame() = frame;
+      ApplyFrame();
+    }
+    return true;
+  }
+
+  void ApplyFrame() {
+    auto* root = GetContentsView();
+    root->SetBackground(CreateZanFrameThemeBackground(frame_));
+    root->SchedulePaint();
+    backing_->layer()->AsSolidColor()->SetColor(SkColor4f::FromColor(
+        frame_.dark ? SkColorSetRGB(0x1B, 0x1D, 0x1F) : SK_ColorWHITE));
+  }
+
   void Push() {
     if (!mounted_ || !contents_) {
       return;
@@ -449,6 +532,7 @@ class LittleZan final : public views::WidgetDelegate,
     snap.Set("isMac", !!BUILDFLAG(IS_MAC));
     snap.Set("leadingCaptionInset", insets_.first);
     snap.Set("trailingCaptionInset", insets_.second);
+    snap.Set("windowHeight", GetContentsView()->height());
     auto* manager =
         g_browser_process ? g_browser_process->profile_manager() : nullptr;
     auto* entry = manager
@@ -515,6 +599,15 @@ class LittleZan final : public views::WidgetDelegate,
     }
     Kick();
     auto params = base::JSONReader::ReadDict(json, base::JSON_PARSE_RFC);
+    if (method == "setFrameColor") {
+      // (not an action of the person's: focus stays where it is)
+      bool set = params && SetFrame(*params);
+      if (request && mounted_) {
+        owner_->invoke_reply()(surface_, request, set, set ? "true" : "false",
+                               set ? 4 : 5);
+      }
+      return;
+    }
     bool ok = false;
     if (method == "copyUrl") {
       ui::ScopedClipboardWriter writer(ui::ClipboardBuffer::kCopyPaste);
@@ -659,6 +752,8 @@ class LittleZan final : public views::WidgetDelegate,
   std::unique_ptr<views::Widget> widget_;
   raw_ptr<views::WebView> page_ = nullptr;
   raw_ptr<views::NativeViewHost> bar_ = nullptr;
+  raw_ptr<views::View> backing_ = nullptr;
+  FrameThemeSpec frame_ = LastFrame();
   // Surface IDs are unique only within the loader that attached the bar.
   raw_ptr<ZanInvarLoader> owner_ = nullptr;
   int32_t surface_ = -1;
@@ -666,6 +761,7 @@ class LittleZan final : public views::WidgetDelegate,
   bool before_unload_ = false;
   bool discard_ = false;
   std::pair<int, int> insets_;
+  int height_ = 0;
   bool menu_open_ = false;
   int menu_close_seq_ = 0;
   std::string target_;
@@ -689,10 +785,13 @@ bool CanOpenLittleZan(Profile* profile, const GURL& url) {
          BarAvailable();
 }
 
-bool OpenLittleZan(Profile* profile,
-                   const GURL& url,
-                   const content::Referrer& referrer,
-                   const std::optional<url::Origin>& initiator_origin) {
+namespace {
+
+bool Open(Profile* profile,
+          const GURL& url,
+          const content::Referrer& referrer,
+          const std::optional<url::Origin>& initiator_origin,
+          bool from_outside) {
   if (!CanOpenLittleZan(profile, url)) {
     return false;
   }
@@ -706,8 +805,18 @@ bool OpenLittleZan(Profile* profile,
     return false;
   }
   // Once initialized, OnWidgetDestroying schedules destruction of the owner.
-  window.release()->Show(url, referrer, initiator_origin);
+  window.release()->Show(url, referrer, initiator_origin, from_outside);
   return true;
+}
+
+}  // namespace
+
+bool OpenLittleZan(Profile* profile,
+                   const GURL& url,
+                   const content::Referrer& referrer,
+                   const std::optional<url::Origin>& initiator_origin) {
+  return Open(profile, url, referrer, initiator_origin,
+              /*from_outside=*/false);
 }
 
 bool RouteLittleZanExternalLinks(Profile* profile,
@@ -751,8 +860,8 @@ bool RouteLittleZanExternalLinks(Profile* profile,
            if (it != direct.end()) {
              direct.erase(it);
            }
-           return OpenLittleZan(profile, tab.url, content::Referrer(),
-                                std::nullopt);
+           return Open(profile, tab.url, content::Referrer(), std::nullopt,
+                       /*from_outside=*/true);
          }) != 0;
 }
 

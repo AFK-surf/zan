@@ -88,6 +88,10 @@ fn lz_parse_spaces(m : json::JsonValue) -> Array[shell_ui::LittleZanSpace] {
               icon,
               accent_rgba: lz_parse_accent_hex(accent_hex, idx),
               active,
+              theme: match json::obj_get(item, "theme") {
+                Some(t) => tt_parse_space_theme_val(t)
+                None => proto::space_theme_unset()
+              },
             })
             idx += 1
           }
@@ -141,6 +145,7 @@ pub fn parse_little_zan_json(raw : String) -> Option[shell_ui::LittleZanState] {
         target_space_id: jv_str(body, "targetSpaceId", ""),
         menu_close_seq: jv_int(body, "menuCloseSeq", 0),
         spaces: lz_parse_spaces(body),
+        window_h: jv_double_or(body, "windowHeight", 0.0),
       })
     }
     _ => None
@@ -165,6 +170,7 @@ pub fn build_host_little_zan_bar(
       on_menu_open: fn(open : Bool, height : Int, keep_bar_focus : Bool) {
         send("setSpaceMenuOpen", json_obj_little_zan_menu_open(open, height, keep_bar_focus=keep_bar_focus))
       },
+      on_frame: fn(payload : String) { send("setFrameColor", payload) },
     },
   )
 }

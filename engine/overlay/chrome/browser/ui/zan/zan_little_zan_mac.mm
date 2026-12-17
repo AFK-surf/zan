@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdint>
 
 #include "chrome/browser/ui/zan/zan_little_zan_policy.h"
 #include "components/remote_cocoa/common/native_widget_ns_window.mojom.h"
@@ -43,6 +44,17 @@
 @end
 
 namespace zan {
+
+void PresentLittleZanWindow(NSWindow* window,
+                            uint32_t frame_argb,
+                            bool from_outside);
+
+void PresentLittleZan(views::Widget* widget,
+                      uint32_t frame_argb,
+                      bool from_outside) {
+  PresentLittleZanWindow(widget->GetNativeWindow().GetNativeNSWindow(),
+                         frame_argb, from_outside);
+}
 
 class LittleZanNativeWidget final : public views::NativeWidgetMac {
  public:

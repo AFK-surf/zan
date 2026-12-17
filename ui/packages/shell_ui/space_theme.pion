@@ -310,6 +310,24 @@ pub fn shell_space_frame_stops(model : ShellModel) -> Array[Int64] {
   st_stops_of(shell_space_theme(model), model.dark())
 }
 
+///| What a surface tells its host with `setFrameColor` (zan_frame_theme_policy.h `MakeFrameThemeSpec`): the frame's
+///| ground color, its stops as 0xRRGGBB, whether it is the Paper, its appearance and its grain.
+pub fn shell_frame_theme_payload(stops : Array[Int64], paper : Bool, dark : Bool, grain : Double) -> String {
+  let rgba = if stops.length() > 0 { stops[0] } else { 0xEDEDEFFFL }
+  let r = ((rgba >> 24) & 0xFFL).to_int()
+  let g = ((rgba >> 16) & 0xFFL).to_int()
+  let b = ((rgba >> 8) & 0xFFL).to_int()
+  let grain_q = (if grain <= 0.0 { 0.0 } else if grain >= 1.0 { 1.0 } else { grain } * 1000.0).round() / 1000.0
+  let stop_parts : Array[String] = []
+  for s in stops {
+    stop_parts.push(((s >> 8) & 0xFFFFFFL).to_int().to_string())
+  }
+  let stops_json = stop_parts.join(",")
+  let paper_s = if paper { "true" } else { "false" }
+  let dark_s = if dark { "true" } else { "false" }
+  "{\"r\":\{r},\"g\":\{g},\"b\":\{b},\"paper\":\{paper_s},\"dark\":\{dark_s},\"grain\":\{grain_q},\"stops\":[\{stops_json}]}"
+}
+
 ///| The frame's color stops for Space `sid` of `model`'s as kept (no live edit or draft): a Space swept to beside the
 ///| active one (space_swipe.pion).
 fn st_space_stops(model : ShellModel, sid : String) -> Array[Int64] {

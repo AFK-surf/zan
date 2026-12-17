@@ -1,4 +1,5 @@
 #include <cassert>
+#include <cmath>
 #include <iostream>
 #include <string_view>
 
@@ -45,5 +46,54 @@ int main() {
   assert(!LittleZanSpaceMatches("Default", "Profile 2", "work"));
   assert(LittleZanSpaceMatches("Profile 2", "Profile 2", "work"));
   assert(!LittleZanSpaceMatches("Profile 2", "Profile 2", ""));
+  // The page: a rounded card inset on three sides under the bar.
+  static_assert(zan::LittleZanCardBounds(1080, 760, 8, 10.0f) ==
+                zan::LittleZanCard{8, 41, 1064, 711, 10.0f});
+  static_assert(zan::LittleZanCardBounds(1080, 760, 0, 10.0f) ==
+                zan::LittleZanCard{0, 41, 1080, 719, 0.0f});
+  // Too small for a frame: edge to edge, never a negative size.
+  static_assert(zan::LittleZanCardBounds(30, 760, 8, 10.0f) ==
+                zan::LittleZanCard{0, 41, 30, 719, 0.0f});
+  static_assert(zan::LittleZanCardBounds(1080, 60, 8, 10.0f) ==
+                zan::LittleZanCard{0, 41, 1080, 19, 0.0f});
+  static_assert(zan::LittleZanCardBounds(1080, 20, 8, 10.0f) ==
+                zan::LittleZanCard{0, 20, 1080, 0, 0.0f});
+
+  // Opening: from the link, small and clear, to the window's own place.
+  const auto near = [](double a, double b) { return std::abs(a - b) < 1e-9; };
+  const auto first = zan::LittleZanZoomAt(0, 100, 900, 800, 500);
+  assert(near(first.scale, zan::kLittleZanZoomStartScale) &&
+         near(first.cx, 100) && near(first.cy, 900) && near(first.opacity, 0));
+  for (double late : {zan::kLittleZanZoomMs, zan::kLittleZanZoomMs + 500}) {
+    const auto last = zan::LittleZanZoomAt(late, 100, 900, 800, 500);
+    assert(near(last.scale, 1) && near(last.cx, 800) && near(last.cy, 500) &&
+           near(last.opacity, 1));
+  }
+  double scale = 0, opacity = -1;
+  for (int ms = 0; ms <= 240; ++ms) {
+    const auto at = zan::LittleZanZoomAt(ms, 100, 900, 800, 500);
+    assert(at.scale >= scale && at.scale <= 1 && at.opacity >= opacity);
+    assert(at.cx >= 100 && at.cx <= 800 && at.cy <= 900 && at.cy >= 500);
+    scale = at.scale;
+    opacity = at.opacity;
+  }
+  assert(near(zan::LittleZanZoomAt(zan::kLittleZanZoomFadeMs, 0, 0, 1, 1).opacity, 1));
+  assert(near(zan::LittleZanZoomAt(-5, 100, 900, 800, 500).scale,
+              zan::kLittleZanZoomStartScale));
+
+  // The link that starts Zan: Little Zan takes the front back from the
+  // browser window that opens by itself, and from nothing the person chose.
+  using zan::LittleZanFront;
+  using zan::LittleZanFrontLost;
+  static_assert(LittleZanFrontLost(0, false, true) == LittleZanFront::kReclaim);
+  static_assert(LittleZanFrontLost(zan::kLittleZanFrontHoldMs, false, true) ==
+                LittleZanFront::kReclaim);
+  static_assert(LittleZanFrontLost(zan::kLittleZanFrontHoldMs + 1, false,
+                                   true) == LittleZanFront::kRelease);
+  static_assert(LittleZanFrontLost(300, true, true) == LittleZanFront::kRelease);
+  static_assert(LittleZanFrontLost(300, false, false) ==
+                LittleZanFront::kRelease);
+  static_assert(LittleZanFrontLost(-1, false, true) == LittleZanFront::kRelease);
+
   std::cout << "Little Zan routing, menu and profile isolation passed\n";
 }

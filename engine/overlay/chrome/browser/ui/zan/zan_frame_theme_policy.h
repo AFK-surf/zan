@@ -56,6 +56,36 @@ inline constexpr FrameThemeSpec MakeSolidFrameTheme(uint32_t argb) noexcept {
   return FrameThemeSpec{argb, {argb, 0u, 0u}, 1, false, false, 0.0};
 }
 
+// The theme a surface reports with `setFrameColor`: its ground color, then up
+// to kMaxFrameThemeStops gradient stops as 0xRRGGBB (none: the ground alone).
+inline FrameThemeSpec MakeFrameThemeSpec(int r,
+                                         int g,
+                                         int b,
+                                         bool paper,
+                                         bool dark,
+                                         double grain,
+                                         const std::vector<int>& stops) {
+  const auto channel = [](int v) {
+    return static_cast<uint32_t>(std::clamp(v, 0, 255));
+  };
+  FrameThemeSpec spec = MakeSolidFrameTheme(
+      0xFF000000u | (channel(r) << 16) | (channel(g) << 8) | channel(b));
+  spec.paper = paper;
+  spec.dark = dark;
+  spec.grain = std::clamp(grain, 0.0, 1.0);
+  uint8_t count = 0;
+  for (int rgb : stops) {
+    if (count >= kMaxFrameThemeStops) {
+      break;
+    }
+    spec.stops[count++] = 0xFF000000u | (static_cast<uint32_t>(rgb) & 0xFFFFFFu);
+  }
+  if (count > 0) {
+    spec.stop_count = count;
+  }
+  return spec;
+}
+
 inline constexpr double Clamp01(double v) noexcept {
   return v <= 0.0 ? 0.0 : (v >= 1.0 ? 1.0 : v);
 }
