@@ -753,6 +753,11 @@ bool ZanOverlayWidget::Show(base::DictValue request) {
     return false;
   }
 #if BUILDFLAG(IS_MAC)
+  // SyncBounds clips before presentation. Reapply after AppKit has
+  // ordered the window on its final screen, with its final scale.
+  ApplyWindowCorners();
+  if (!can_continue())
+    return false;
   SyncRemoteLayer(loader, invar_surface_id_, invar_host_, 0);
 #endif
   RefreshPopupMouseAccess();
@@ -1196,6 +1201,9 @@ void ZanOverlayWidget::ApplyWindowCorners() {
       square ? DWMWCP_DONOTROUND : DWMWCP_ROUND;
   DwmSetWindowAttribute(hwnd, DWMWA_WINDOW_CORNER_PREFERENCE, &pref,
                         sizeof(pref));
+#elif BUILDFLAG(IS_MAC)
+  if (widget_ && browser_widget_)
+    ApplyMacWindowCorners(browser_widget_);
 #endif
 }
 
@@ -1364,6 +1372,14 @@ void ZanOverlayWidget::OnWidgetBoundsChanged(views::Widget* widget,
     SyncBounds();
   }
 }
+
+#if BUILDFLAG(IS_MAC)
+void ZanOverlayWidget::OnWidgetShowStateChanged(views::Widget* widget) {
+  // AppKit may complete a fullscreen transition after the last resize.
+  if (widget == browser_widget_ && IsShowing())
+    ApplyWindowCorners();
+}
+#endif
 
 void ZanOverlayWidget::OnWidgetVisibilityChanged(views::Widget* widget,
                                                  bool visible) {
