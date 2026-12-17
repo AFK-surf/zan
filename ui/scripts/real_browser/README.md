@@ -98,9 +98,8 @@ right-clicks row 3 and chooses **Close 3 Tabs**. The first page must stay
 visible throughout. Rows 1 and 5 must keep their target IDs, titles, URLs
 and relative order. The menu must disappear and shutdown must succeed.
 
-The real probe is separate from the default suites. The native UI gate
-automatically runs its Mock host tests without controlling a desktop.
-Run those tests alone with `python3 ui/scripts/real_browser_multiselect_test.py -v`.
+The real probe is separate from the default suites; CI's desktop browser
+jobs run it against the built browser.
 
 ## Mounted actions and browser receipts
 
