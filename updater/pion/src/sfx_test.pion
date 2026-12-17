@@ -1,0 +1,86 @@
+///| ZANSFX02 packing, trailer reading and PE certificate table checks.
+import "fs"
+
+fn sfx_test_pe(size : Int) -> Bytes {
+  let image = Bytes::new(size)
+  image[0] = (77).to_byte()
+  image[1] = (90).to_byte()
+  image[60] = (128).to_byte()
+  "PE".to_bytes().blit_to(image, 0, 128, 2)
+  image[148] = (240).to_byte()
+  image[152] = (11).to_byte()
+  image[153] = (2).to_byte()
+  image[152 + 108] = (16).to_byte()
+  image
+}
+
+fn sfx_test_sign(data : Bytes) -> Bytes {
+  let start = (data.length() + 7) / 8 * 8
+  let signed = Bytes::new(start + 24)
+  data.blit_to(signed, 0, 0, data.length())
+  signed[start] = (24).to_byte()
+  let entry = 152 + 112 + 32
+  delta_put_i64(signed, entry, start.to_int64() + (24L << 32L))
+  signed
+}
+
+test "SFX path components follow Windows naming rules" {
+  for good in ["Application", "chrome.exe", "en-US.pak", "a b"] {
+    debug_assert(validate_sfx_component(good).is_ok(), good)
+  }
+  for bad in ["", ".", "..", "name.", "name ", "a:b", "a*b", "a?b", "a\"b", "a<b", "a>b", "a|b", "a\\b", "CON", "nul.txt", "COM1.log"] {
+    debug_assert(validate_sfx_component(bad).is_err(), bad)
+  }
+}
+
+test "PE headers and certificate tables are read as a signer leaves them" {
+  let plain = sfx_test_pe(512)
+  debug_assert(must_ok(read_pe_header(bytes_at(plain), 512L)) is Some(hdr) && !pe_has_certificates(hdr), "unsigned PE")
+  debug_assert(must_ok(read_pe_header(bytes_at(Bytes::new(512)), 512L)) is None, "not a PE file")
+  let signed = sfx_test_sign(plain)
+  debug_assert(must_ok(authenticode_signed(bytes_at(signed), signed.length().to_int64())), "signed PE")
+  let broken = Bytes::new(signed.length())
+  signed.blit_to(broken, 0, 0, signed.length())
+  broken[512] = (4).to_byte()
+  debug_assert(authenticode_signed(bytes_at(broken), broken.length().to_int64()).is_err(), "impossible dwLength")
+  let longer = Bytes::new(signed.length() + 8)
+  signed.blit_to(longer, 0, 0, signed.length())
+  debug_assert(authenticode_signed(bytes_at(longer), longer.length().to_int64()).is_err(), "table must end the file")
+}
+
+test "packed installers verify, and damage or a missing signed uninstaller is refused" (w : World) {
+  let root = mk_tmp(w, "sfx-pack")
+  let src = path_join(root, "src")
+  write_fake(w, path_join(src, "Application/chrome.exe"), "engine bytes")
+  write_fake(w, path_join(src, "Application/empty"), "")
+  let stub = path_join(root, "stub.exe")
+  must_ok(io_result(fs::write_file(w, stub, sfx_test_pe(4096))))
+  let out = path_join(root, "out/Zan-Setup.exe")
+  let t = must_ok(pack_sfx(w, stub, "", "", src, "0.5.6", out))
+  debug_assert(t.ui_offset == 4096L && t.ui_size == 0L && t.payload_offset == 4096L && t.uncompressed == 12L, "trailer fields")
+  let report = must_ok(verify_sfx(out))
+  debug_assert(!report.signed && !report.own_uninstaller && report.trailer.version == "0.5.6", "unsigned installer")
+  let data = must_ok(io_result(fs::read_file(w, out)))
+  let signed = path_join(root, "signed.exe")
+  must_ok(io_result(fs::write_file(w, signed, sfx_test_sign(data))))
+  debug_assert(verify_sfx(signed) is Err(e) && e.contains("carries no Uninstall.exe"), "signed installer needs its own uninstaller")
+  data[data.length() - 150] = (data[data.length() - 150].to_int() ^ 1).to_byte()
+  must_ok(io_result(fs::write_file(w, signed, data)))
+  debug_assert(verify_sfx(signed).is_err(), "payload damage")
+  let signed_stub = path_join(root, "signed-stub.exe")
+  must_ok(io_result(fs::write_file(w, signed_stub, sfx_test_sign(sfx_test_pe(4096)))))
+  debug_assert(pack_sfx(w, signed_stub, "", "", src, "0.5.6", path_join(root, "x.exe")).is_err(), "signed stub refused")
+  debug_assert(pack_sfx(w, stub, "", "", src, "../0", path_join(root, "y.exe")).is_err(), "unsafe version refused")
+  debug_assert(fs::stat(w, path_join(root, "x.exe")).is_err(), "nothing written")
+  for bad in ["", path_join(root, "dir") + "/", path_join(root, "dir") + "\\", "/"] {
+    debug_assert(pack_sfx(w, stub, "", "", src, "0.5.6", bad) is Err("installer output must name a file"), "output must be a file: " + bad)
+  }
+  // A zero inside the version slot does not end the version early.
+  let smuggled = must_ok(io_result(fs::read_file(w, out)))
+  let at = smuggled.length() - 144 + 8 + 5
+  "\u{0}EVIL".to_bytes().blit_to(smuggled, 0, at, 5)
+  let path = path_join(root, "smuggled.exe")
+  must_ok(io_result(fs::write_file(w, path, smuggled)))
+  debug_assert(verify_sfx(path) is Err(e) && e.starts_with("corrupt SFX trailer version"), "embedded zero in version")
+  let _ = fs::remove_all(w, root)
+}

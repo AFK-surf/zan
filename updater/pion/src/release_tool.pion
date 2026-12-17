@@ -48,6 +48,15 @@ fn release_tool_spec() -> argp::Spec {
   .opt("ttl-days", "", "DAYS", "Manifest expiration TTL in days").int().default("30")
   .flag("allow-same-version", "", "Allow re-signing same version (for TTL refresh or kill-switch)")
   .opt("out", "", "PATH", "Output signed latest.json envelope path")
+  .sub("setup-pack", "Pack or verify a ZANSFX02 Windows installer")
+  .opt("stub", "", "PATH", "Unsigned installer stub")
+  .opt("ui", "", "PATH", "Optional embedded installer UI")
+  .opt("uninstaller", "", "PATH", "Optional complete Uninstall.exe for an installer that will be signed")
+  .opt("src", "", "DIR", "Staged Zan application directory")
+  .opt("version", "", "VERSION", "Version string")
+  .opt("out", "", "PATH", "Output installer path")
+  .opt("verify", "", "PATH", "Check this packed, possibly signed, installer instead of packing one")
+  .flag("require-signature", "", "With --verify: require an Authenticode signature")
   .sub("winres", "Write a Windows resource object for a Go build")
   .opt("pkg-dir", "", "DIR", "Go main package directory")
   .opt("ico", "", "PATH", "Path to zan.ico")
@@ -279,6 +288,28 @@ fn release_build_manifest(w : World, args : argp::Matches) -> Result[String, Str
   Ok("")
 }
 
+// `zan-setup-pack` as a subcommand, with the same output lines.
+fn release_setup_pack(w : World, args : argp::Matches) -> Result[String, String] {
+  let version = release_arg(args, "version")
+  let checked = release_arg(args, "verify")
+  if checked != "" {
+    let report = verify_sfx(checked)?
+    let t = report.trailer
+    if version != "" && t.version != version { return Err("installer is version " + t.version + ", expected " + version) }
+    if args.flag("require-signature") && !report.signed { return Err("installer carries no Authenticode signature") }
+    let source = if report.own_uninstaller { "the payload's own signed file" } else { "the stub, cut out at install time" }
+    return Ok("Verified " + checked + " (version=" + t.version + ", signed=" + report.signed.to_string() + ", Uninstall.exe=" +
+      source + ", ui=" + t.ui_size.to_string() + " bytes, payload=" + t.uncompressed.to_string() + " bytes)\n")
+  }
+  let stub = release_arg(args, "stub")
+  let src = release_arg(args, "src")
+  let out = release_arg(args, "out")
+  if stub == "" || src == "" || version == "" || out == "" { return Err("--stub, --src, --version and --out are required (or --verify)") }
+  let t = pack_sfx(w, stub, release_arg(args, "ui"), release_arg(args, "uninstaller"), src, version, out)?
+  Ok("Packed " + out + " (version=" + t.version + ", ui=" + t.ui_size.to_string() + " bytes, payload=" + t.uncompressed.to_string() +
+    " -> " + t.payload_size.to_string() + " bytes, sha256=" + base64::hex_encode(t.payload_sha256) + ")\n")
+}
+
 fn run_release_command(w : World, args : argp::Matches) -> Result[String, String] {
   match args.sub() {
     "keygen" => release_keygen(w, args)
@@ -299,6 +330,7 @@ fn run_release_command(w : World, args : argp::Matches) -> Result[String, String
     "extract-archive" => release_extract(w, args)
     "verify-envelope" => release_verify(w, args)
     "build-manifest" => release_build_manifest(w, args)
+    "setup-pack" => release_setup_pack(w, args)
     // Windows resources for Go executables end with the Go updater.
     _ => Err("winres only applies to Go builds")
   }

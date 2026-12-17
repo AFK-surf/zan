@@ -117,6 +117,15 @@ func main() {
 		if err := packArchive(os.Args[2], os.Args[3], os.Args[4]); err != nil {
 			die(err)
 		}
+	case "sfx-extract":
+		// What the installer stub does with a packed payload.
+		trailer, err := installer.ReadTrailer(os.Args[2])
+		if err != nil {
+			die(err)
+		}
+		if err := installer.ExtractPayload(os.Args[2], trailer, os.Args[3], nil); err != nil {
+			die(err)
+		}
 	case "extract-archive":
 		var err error
 		switch os.Args[2] {
@@ -1878,6 +1887,146 @@ def check_release_tool(go_exe: str, pion_bin: Path, tmp: Path) -> int:
     return checks
 
 
+
+def fake_pe(size: int = 4096, checksum: int = 0) -> bytearray:
+    """A minimal PE32+ image header: enough for the stub and signature checks."""
+    image = bytearray(size)
+    image[0:2] = b"MZ"
+    image[0x3C:0x40] = (0x80).to_bytes(4, "little")
+    image[0x80:0x84] = b"PE\0\0"
+    image[0x80 + 20:0x80 + 22] = (240).to_bytes(2, "little")  # SizeOfOptionalHeader
+    image[0x98:0x9A] = (0x20B).to_bytes(2, "little")
+    image[0x98 + 64:0x98 + 68] = checksum.to_bytes(4, "little")
+    image[0x98 + 108:0x98 + 112] = (16).to_bytes(4, "little")  # NumberOfRvaAndSizes
+    return image
+
+
+def fake_sign(data: bytes) -> bytes:
+    """Append a well-formed certificate table as a signer would and point the header at it."""
+    signed = bytearray(data) + b"\0" * ((8 - len(data) % 8) % 8)
+    table = (24).to_bytes(4, "little") + (0x200).to_bytes(2, "little") + (2).to_bytes(2, "little") + b"x" * 16
+    entry = 0x98 + 112 + 4 * 8
+    signed[entry:entry + 4] = len(signed).to_bytes(4, "little")
+    signed[entry + 4:entry + 8] = len(table).to_bytes(4, "little")
+    return bytes(signed + table)
+
+
+def sfx_trailer(path: Path) -> dict:
+    data = path.read_bytes()
+    entry = 0x98 + 112 + 4 * 8
+    cert = int.from_bytes(data[entry:entry + 4], "little") if data[:2] == b"MZ" else 0
+    end = len(data) if cert == 0 else cert - next(p for p in range(8) if data[cert - p - 144:cert - p - 136] == b"ZANSFX02")
+    raw = data[end - 144:end]
+    num = lambda at: int.from_bytes(raw[at:at + 8], "little")
+    return {"version": raw[8:40].rstrip(b"\0").decode(), "ui_offset": num(40), "ui_size": num(48),
+            "payload_offset": num(88), "payload_size": num(96), "uncompressed": num(104)}
+
+
+def check_setup_pack(go_exe: str, go_bin: Path, pion_bin: Path, tmp: Path) -> int:
+    """Go `zan-setup-pack` and Pion `zan-release-tool setup-pack` pack and verify each other's installers."""
+    go_pack = tmp / "go-setup-pack" / "zan-setup-pack"
+    subprocess.check_call([go_exe, "build", "-o", str(go_pack), "./cmd/zan-setup-pack"], cwd=UPDATER_DIR)
+    pion_tool = tmp / "pion-release" / "zan-release-tool"
+    root = tmp / "setup-pack"
+    src = root / "src"
+    (src / "Application" / "locales").mkdir(parents=True)
+    (src / "Application" / "chrome.exe").write_bytes(random.Random(3).randbytes(300000))
+    (src / "Application" / "locales" / "en-US.pak").write_bytes(b"strings" * 1000)
+    (src / "Application" / "empty.bin").write_bytes(b"")
+    # Compresses well, so the declared size exceeds the installer's own size.
+    (src / "Application" / "resources.pak").write_bytes(b"\0" * 2_000_000)
+    (src / "ZanLauncher.exe").write_bytes(bytes(fake_pe()))
+    stub = root / "stub.exe"
+    stub.write_bytes(bytes(fake_pe(8192)))
+    ui = root / "ui.exe"
+    ui.write_bytes(random.Random(4).randbytes(50000) + b"ui" * 20000)
+    signed_uninstaller = root / "Uninstall.exe"
+    signed_uninstaller.write_bytes(fake_sign(bytes(fake_pe())))
+    checks = 0
+
+    def go_run(args):
+        return subprocess.run([str(go_pack), *args], capture_output=True, timeout=300)
+
+    def pion_run(args):
+        return subprocess.run([str(pion_tool), "setup-pack", *args], capture_output=True, timeout=300)
+
+    def verify_both(path, *extra):
+        go = go_run(["--verify", str(path), *extra])
+        pion = pion_run(["--verify", str(path), *extra])
+        return go, pion
+
+    packed = {}
+    for label, run in (("go", go_run), ("pion", pion_run)):
+        for kind, extra in (("plain", []), ("own", ["--uninstaller", str(signed_uninstaller)])):
+            out = root / f"{label}-{kind}" / "Zan-Setup.exe"
+            result = run(["--stub", str(stub), "--ui", str(ui), "--src", str(src), "--version", "0.5.6", "--out", str(out), *extra])
+            assert result.returncode == 0 and result.stdout.startswith(f"Packed {out} (version=0.5.6, ui=".encode()), (label, kind, result)
+            packed[(label, kind)] = out
+    for kind in ("plain", "own"):
+        go_trailer, pion_trailer = (sfx_trailer(packed[(label, kind)]) for label in ("go", "pion"))
+        for field in ("version", "ui_offset", "uncompressed"):
+            assert go_trailer[field] == pion_trailer[field], (kind, field, go_trailer, pion_trailer)
+        assert packed[("pion", kind)].read_bytes()[:len(stub.read_bytes())] == stub.read_bytes()
+        print(f"SETUP_PACK_SIZE kind={kind} uncompressed={go_trailer['uncompressed']} go_payload={go_trailer['payload_size']}"
+              f" pion_payload={pion_trailer['payload_size']} go_ui={go_trailer['ui_size']} pion_ui={pion_trailer['ui_size']}", flush=True)
+        checks += 1
+
+    # Each tool verifies, and the installer stub extracts, the other's unsigned installer.
+    for label in ("go", "pion"):
+        installer = packed[(label, "plain")]
+        go, pion = verify_both(installer, "--version", "0.5.6")
+        assert go.returncode == 0 and pion.returncode == 0 and go.stdout == pion.stdout, (label, go, pion)
+        assert b"signed=false, Uninstall.exe=the stub, cut out at install time" in pion.stdout, pion
+        out = root / f"extract-{label}"
+        assert run_bin(go_bin, ["sfx-extract", str(installer), str(out)])[0] == 0, label
+        hashes = [run_bin(go_bin, ["tree-hash", str(root_dir), "win32-x64"]) for root_dir in (src, out)]
+        assert hashes[0][0] == 0 and hashes[0] == hashes[1], (label, hashes)
+        checks += 2
+
+    # Signing: a signed installer must carry its own signed Uninstall.exe.
+    for label in ("go", "pion"):
+        for kind, ok in (("own", True), ("plain", False)):
+            signed = root / f"signed-{label}-{kind}.exe"
+            signed.write_bytes(fake_sign(packed[(label, kind)].read_bytes()))
+            go, pion = verify_both(signed, "--require-signature")
+            assert (go.returncode == 0, pion.returncode == 0) == (ok, ok), (label, kind, go, pion)
+            if ok:
+                assert go.stdout == pion.stdout and b"signed=true, Uninstall.exe=the payload's own signed file" in pion.stdout
+            checks += 1
+
+    # Both refuse the same damaged or mismatched installers.
+    base = packed[("pion", "plain")].read_bytes()
+    cases = {
+        "version": (base, ["--version", "0.5.7"]),
+        "unsigned-required": (base, ["--require-signature"]),
+        "payload-byte": (base[:-200] + bytes([base[-200] ^ 1]) + base[-199:], []),
+        "trailer-cut": (base[:-1], []),
+        "stub-checksum": (base[:0xD8] + (0x1234).to_bytes(4, "little") + base[0xDC:], []),
+        "gap-after-trailer": (fake_sign(base + b"\1"), []),
+        "version-zero": (base[:-131] + b"\0EVIL" + base[-126:], []),
+    }
+    for name, (data, extra) in cases.items():
+        bad = root / f"bad-{name}.exe"
+        bad.write_bytes(data)
+        go, pion = verify_both(bad, *extra)
+        assert go.returncode != 0 and pion.returncode != 0, (name, go, pion)
+        checks += 1
+    signed_stub = root / "signed-stub.exe"
+    signed_stub.write_bytes(fake_sign(stub.read_bytes()))
+    collide = root / "collide"
+    shutil.copytree(src, collide)
+    (collide / "uninstall.exe").write_bytes(b"x")
+    for name, args in (("signed stub", ["--stub", str(signed_stub), "--src", str(src)]),
+                       ("bad version", ["--stub", str(stub), "--src", str(src), "--version", "../x"]),
+                       ("second uninstaller", ["--stub", str(stub), "--src", str(collide), "--uninstaller", str(signed_uninstaller)])):
+        if "--version" not in args:
+            args = [*args, "--version", "0.5.6"]
+        go = go_run([*args, "--out", str(root / "refused-go.exe")])
+        pion = pion_run([*args, "--out", str(root / "refused-pion.exe")])
+        assert go.returncode != 0 and pion.returncode != 0 and not (root / "refused-pion.exe").exists(), (name, go, pion)
+        checks += 1
+    return checks
+
 def check_windows_release_tool(go_exe: str, pion_bin: Path, tmp: Path) -> int:
     """On Windows the release tool is chosen by an `.exe` name in any letter case."""
     go_tool = tmp / "go-release" / "zan-release-tool.exe"
@@ -1911,7 +2060,44 @@ def check_windows_release_tool(go_exe: str, pion_bin: Path, tmp: Path) -> int:
         assert result.returncode == 0, (tool, result)
         signed.append(out.read_bytes())
     assert signed[0] == signed[1], signed
-    return 3
+    return 3 + check_windows_setup_pack(go_exe, go_tool, pion_tool, tmp)
+
+
+def check_windows_setup_pack(go_exe: str, go_tool: Path, pion_tool: Path, tmp: Path) -> int:
+    """Pack the real Go installer stub with both tools, sign with Authenticode and verify with both."""
+    root = tmp / "sfx-win"
+    stub = root / "zan-setup.exe"
+    go_pack = root / "zan-setup-pack.exe"
+    subprocess.check_call([go_exe, "build", "-ldflags", "-H=windowsgui -s -w", "-o", str(stub), "./cmd/zan-setup"], cwd=UPDATER_DIR)
+    subprocess.check_call([go_exe, "build", "-o", str(go_pack), "./cmd/zan-setup-pack"], cwd=UPDATER_DIR)
+    src = root / "src" / "Application"
+    src.mkdir(parents=True)
+    (src / "chrome.exe").write_bytes(random.Random(9).randbytes(200000))
+    uninstaller = root / "Uninstall.exe"
+    shutil.copyfile(stub, uninstaller)
+    script = root / "sign.ps1"
+    script.write_text(
+        '$cert = New-SelfSignedCertificate -Type CodeSigningCert -Subject "CN=Zan parity" -CertStoreLocation Cert:\\CurrentUser\\My\n'
+        'try { foreach ($f in $args) { $r = Set-AuthenticodeSignature -FilePath $f -Certificate $cert -HashAlgorithm SHA256;'
+        ' if (-not $r.SignerCertificate) { throw "unsigned $f" } } }\n'
+        'finally { Remove-Item -Path ("Cert:\\CurrentUser\\My\\" + $cert.Thumbprint) }\n', encoding="utf-8")
+    sign = lambda *files: subprocess.check_call(["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(script), *map(str, files)])
+    sign(uninstaller)
+    tools = {"go": [str(go_pack)], "pion": [str(pion_tool), "setup-pack"]}
+    checks = 0
+    for label, cmd in tools.items():
+        out = root / f"{label}.exe"
+        result = subprocess.run([*cmd, "--stub", str(stub), "--src", str(src.parent), "--version", "0.5.6", "--out", str(out),
+                                 "--uninstaller", str(uninstaller)], capture_output=True, timeout=300)
+        assert result.returncode == 0, (label, result)
+        unsigned = [subprocess.run([*c, "--verify", str(out)], capture_output=True, timeout=300) for c in tools.values()]
+        assert [r.returncode for r in unsigned] == [0, 0] and unsigned[0].stdout == unsigned[1].stdout, (label, unsigned)
+        sign(out)
+        signed = [subprocess.run([*c, "--verify", str(out), "--require-signature"], capture_output=True, timeout=300) for c in tools.values()]
+        assert [r.returncode for r in signed] == [0, 0] and signed[0].stdout == signed[1].stdout, (label, signed)
+        assert b"signed=true" in signed[1].stdout, signed
+        checks += 2
+    return checks
 
 def check_zdelta_archive(go_bin: Path, pion_bin: Path, tmp: Path) -> int:
     checks = 0
@@ -2273,6 +2459,7 @@ def main() -> None:
         checks += check_bundle_archives(go_bin, pion_bin, tmp)
         checks += check_zdelta_archive(go_bin, pion_bin, tmp)
         checks += check_release_tool(go_exe, pion_bin, tmp)
+        checks += check_setup_pack(go_exe, go_bin, pion_bin, tmp)
 
         # Go time.Parse(time.RFC3339, s) exact boundary matrix
         rfc_cases = [

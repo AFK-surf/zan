@@ -1,0 +1,475 @@
+///| ZANSFX02 single-file Windows installer: packing, and the release check of
+///| a packed (possibly Authenticode-signed) installer. The layout matches the
+///| installer stub:
+///|   [stub][zstd(UI), optional][zstd(tar payload)][144-byte trailer]
+///|   [once signed: 0..7 zero bytes, then the PE certificate table]
+import "crypto"
+import "fs"
+import "fs_ops"
+import "strs"
+import "tar"
+import "zstd"
+
+let SFX_MAGIC : String = "ZANSFX02"
+let SFX_TRAILER_BYTES : Int = 144
+let SFX_MAX_PART : Int64 = 67108864L
+let SFX_MAX_PAYLOAD : Int64 = 2147483648L
+let SFX_UNINSTALLER : String = "Uninstall.exe"
+// The strongest settings the Pion encoder offers (Go packs at its best level
+// with a 32 MiB window, so installers stay somewhat larger).
+let SFX_ZSTD_LEVEL : Int = 9
+let SFX_ZSTD_WINDOW_LOG : Int = 23
+
+struct SfxTrailer {
+  version : String
+  ui_offset : Int64
+  ui_size : Int64
+  ui_sha256 : Bytes
+  payload_offset : Int64
+  payload_size : Int64
+  uncompressed : Int64
+  payload_sha256 : Bytes
+}
+
+// The header fields an Authenticode signer rewrites: CheckSum and the
+// Certificate Table entry, whose address is a file offset.
+struct PeHeader {
+  header_end : Int64
+  checksum_off : Int64
+  checksum : Int64
+  cert_off : Int64
+  cert_size : Int64
+}
+
+fn sfx_uint(b : Bytes, at : Int, n : Int) -> Int64 {
+  let mut v = 0L
+  for i in 0..<n { v = v | (b[at + i].to_int().to_int64() << (8 * i).to_int64()) }
+  v
+}
+
+fn sfx_read(file : fs_ops::File, at : Int64, n : Int) -> Result[Bytes, String] {
+  let data = fs_result(file.read_at(at, n))?
+  if data.length() != n { return Err("truncated installer") }
+  Ok(data)
+}
+
+fn sfx_same(a : Bytes, b : Bytes) -> Bool {
+  if a.length() != b.length() { return false }
+  for i in 0..<a.length() { if a[i] != b[i] { return false } }
+  true
+}
+
+// PE parsing reads through `at` so files and in-memory payload members share it.
+fn file_at(file : fs_ops::File) -> (Int64, Int) -> Result[Bytes, String] {
+  fn(at : Int64, n : Int) -> Result[Bytes, String] { sfx_read(file, at, n) }
+}
+
+fn bytes_at(data : Bytes) -> (Int64, Int) -> Result[Bytes, String] {
+  fn(at : Int64, n : Int) -> Result[Bytes, String] {
+    if at < 0L || at + n.to_int64() > data.length().to_int64() { return Err("truncated PE file") }
+    Ok(data.slice(at.to_int(), at.to_int() + n))
+  }
+}
+
+// None when the file is not a PE image; a file that announces PE headers it
+// does not have is an error, never "not signed".
+fn read_pe_header(read : (Int64, Int) -> Result[Bytes, String], size : Int64) -> Result[Option[PeHeader], String] {
+  if size < 64L { return Ok(None) }
+  let dos = read(0L, 64)?
+  let pe = sfx_uint(dos, 60, 4)
+  if dos[0].to_int() != 77 || dos[1].to_int() != 90 || pe + 4L > size { return Ok(None) }
+  let sig = read(pe, 4)?
+  if sig[0].to_int() != 80 || sig[1].to_int() != 69 || sig[2].to_int() != 0 || sig[3].to_int() != 0 { return Ok(None) }
+  let want = 24L + 112L + 40L
+  let head = read(pe, (if size - pe < want { size - pe } else { want }).to_int())?
+  if head.length() < 26 { return Err("truncated PE header") }
+  let magic = sfx_uint(head, 24, 2)
+  let dirs = if magic == 267L { 96 } else if magic == 523L { 112 } else {
+    return Err("unknown PE optional header magic " + magic.to_string())
+  }
+  let opt_size = sfx_uint(head, 20, 2).to_int()
+  if opt_size < dirs || head.length() < 24 + dirs { return Err("truncated PE optional header") }
+  let hdr = PeHeader::{
+    header_end: pe + 24L + dirs.to_int64(), checksum_off: pe + 88L, checksum: sfx_uint(head, 88, 4),
+    cert_off: 0L, cert_size: 0L,
+  }
+  if sfx_uint(head, 20 + dirs, 4) <= 4L { return Ok(Some(hdr)) }
+  let entry = 24 + dirs + 32
+  if opt_size < dirs + 40 || head.length() < entry + 8 { return Err("truncated PE data directories") }
+  Ok(Some(PeHeader::{
+    ..hdr, header_end: pe + (entry + 8).to_int64(), cert_off: sfx_uint(head, entry, 4), cert_size: sfx_uint(head, entry + 4, 4),
+  }))
+}
+
+fn pe_has_certificates(hdr : PeHeader) -> Bool { hdr.cert_off != 0L || hdr.cert_size != 0L }
+
+// Only the layout a signer leaves: an 8-byte aligned table of padded
+// WIN_CERTIFICATE records that ends exactly at the end of the file.
+fn validate_certificate_table(read : (Int64, Int) -> Result[Bytes, String], size : Int64, hdr : PeHeader) -> Result[Unit, String] {
+  let off = hdr.cert_off
+  let n = hdr.cert_size
+  if off == 0L || n == 0L { return Err("half-set PE certificate table entry") }
+  if off % 8L != 0L { return Err("PE certificate table offset is not 8-byte aligned") }
+  if n < 8L { return Err("PE certificate table is smaller than one WIN_CERTIFICATE header") }
+  if off + n != size { return Err("PE certificate table does not end at the end of the file") }
+  let mut pos = 0L
+  while pos < n {
+    if n - pos < 8L { return Err("PE certificate table has stray bytes after its last record") }
+    let length = sfx_uint(read(off + pos, 8)?, 0, 4)
+    let padded = (length + 7L) / 8L * 8L
+    if length < 8L || padded > n - pos { return Err("WIN_CERTIFICATE with an impossible dwLength") }
+    pos = pos + padded
+  }
+  Ok(())
+}
+
+// Whether the PE file carries a well-formed certificate table. This says
+// nothing about who signed it or whether the signature verifies.
+fn authenticode_signed(read : (Int64, Int) -> Result[Bytes, String], size : Int64) -> Result[Bool, String] {
+  match read_pe_header(read, size)? {
+    Some(hdr) if pe_has_certificates(hdr) => {
+      validate_certificate_table(read, size, hdr)?
+      Ok(true)
+    }
+    _ => Ok(false)
+  }
+}
+
+// Payload names must be usable as Windows path components.
+fn validate_sfx_component(name : String) -> Result[Unit, String] {
+  let n = name.length()
+  if n == 0 || name == "." || name == ".." { return Err("unsafe path component " + name) }
+  let last = name.code_unit_at(n - 1)
+  if last == 46 || last == 32 { return Err("Windows-invalid trailing dot/space in " + name) }
+  for i in 0..<n {
+    let c = name.code_unit_at(i)
+    if c < 32 || c == 58 || c == 42 || c == 63 || c == 34 || c == 60 || c == 62 || c == 124 || c == 92 || c == 47 {
+      return Err("Windows-invalid character in " + name)
+    }
+  }
+  if reserved_device(name) { return Err("Windows reserved device name " + name) }
+  Ok(())
+}
+
+fn encode_sfx_trailer(t : SfxTrailer) -> Bytes {
+  let buf = Bytes::new(SFX_TRAILER_BYTES)
+  SFX_MAGIC.to_bytes().blit_to(buf, 0, 0, 8)
+  let version = t.version.to_bytes()
+  version.blit_to(buf, 0, 8, version.length())
+  delta_put_i64(buf, 40, t.ui_offset)
+  delta_put_i64(buf, 48, t.ui_size)
+  t.ui_sha256.blit_to(buf, 0, 56, 32)
+  delta_put_i64(buf, 88, t.payload_offset)
+  delta_put_i64(buf, 96, t.payload_size)
+  delta_put_i64(buf, 104, t.uncompressed)
+  t.payload_sha256.blit_to(buf, 0, 112, 32)
+  buf
+}
+
+// Writes zstd(input) through `out`, returning the compressed size and SHA-256.
+fn sfx_compressed_section(feed : ((Bytes) -> Result[Unit, String]) -> Result[Unit, String], out : (Bytes) -> Result[Unit, String]) -> Result[(Int64, Bytes), String] {
+  let digest = crypto::Sha256::new()
+  let size = encode_zstd_section(feed, fn(chunk : Bytes) -> Result[Unit, String] {
+    digest.update_slice(chunk, 0, chunk.length())
+    out(chunk)
+  }, level=SFX_ZSTD_LEVEL, window_log=SFX_ZSTD_WINDOW_LOG)?
+  Ok((size, digest.finalize()))
+}
+
+fn read_small_file(path : String, what : String) -> Result[Bytes, String] {
+  let file = fs_result(fs_ops::open_ro(path))?
+  let size = file.size_at_open()
+  let data = if size <= 0L || size > SFX_MAX_PART { Err(what + " " + path + " size out of bounds: " + size.to_string()) } else {
+    sfx_read(file, 0L, size.to_int())
+  }
+  let _ = file.close()
+  data
+}
+
+///| Packs `src` behind the unsigned `stub` (and the zstd of `ui`, unless
+///| empty), adding `uninstaller` as the payload's root Uninstall.exe for an
+///| installer that will be signed. `out` is replaced once complete.
+pub fn pack_sfx(
+  w : World, stub : String, ui : String, uninstaller : String, src : String, version : String, out : String,
+) -> Result[SfxTrailer, String] {
+  validate_installer_version(version)?
+  if out == "" || out.ends_with("/") || out.ends_with("\\") { return Err("installer output must name a file") }
+  let target = clean_path(out)
+  let name = path_base(target)
+  if name == "" || name == "." || name == ".." || name == "/" || name.ends_with(":") || name.ends_with("\\") {
+    return Err("installer output must name a file")
+  }
+  let stub_bytes = read_small_file(stub, "installer stub")?
+  if read_pe_header(bytes_at(stub_bytes), stub_bytes.length().to_int64())? is Some(hdr) && pe_has_certificates(hdr) {
+    return Err("installer stub " + stub + " is already Authenticode-signed: pack the unsigned stub and sign the packed installer")
+  }
+  // Read once: the bytes checked are the bytes packed.
+  let own = if uninstaller == "" { None } else {
+    let raw = read_small_file(uninstaller, "uninstaller")?
+    let _ = authenticode_signed(bytes_at(raw), raw.length().to_int64())?
+    Some(raw)
+  }
+  let root = clean_path(src)
+  let tree = scan_bundle_tree(w, root, "win32-x64")?
+  let mut total = 0L
+  for e in tree.entries {
+    for part in e.path.split("/") { validate_sfx_component(part)? }
+    match e.kind {
+      fs_ops::FileKind::File => total = total + e.size
+      fs_ops::FileKind::Dir => ()
+      _ => return Err("refusing to pack symlink " + e.path)
+    }
+    if own is Some(_) && strs::to_lower(e.path) == strs::to_lower(SFX_UNINSTALLER) {
+      return Err("payload already carries " + e.path + "; refusing to add a second " + SFX_UNINSTALLER)
+    }
+  }
+  let extra = match own {
+    Some(raw) => raw.length().to_int64()
+    None => 0L
+  }
+  if total + extra > SFX_MAX_PAYLOAD { return Err("payload uncompressed size exceeds limit") }
+
+  fs_result(fs_ops::mkdir_p(path_dir(target), mode=493))?
+  let file = io_result(fs::create_temp(w, path_dir(target), ".zan-sfx-*"))?
+  let write = fn(chunk : Bytes) -> Result[Unit, String] { io_result(fs::write_all(w, file, chunk)) }
+  let packed = sfx_write(root, tree, stub_bytes, ui, own, version, total + extra, write)
+  let synced = match packed {
+    Ok(_) => io_result(fs::sync(w, file))
+    Err(e) => Err(e)
+  }
+  let closed = io_result(fs::close(w, file))
+  let result = match (packed, synced, closed) {
+    (Ok(trailer), Ok(_), Ok(_)) => match fs_result(fs_ops::chmod(file.path, 420)) {
+      Ok(_) => match io_result(fs::rename(w, file.path, target)) {
+        Ok(_) => Ok(trailer)
+        Err(e) => Err(e)
+      }
+      Err(e) => Err(e)
+    }
+    (Err(e), _, _) => Err(e)
+    (_, Err(e), _) => Err(e)
+    (_, _, Err(e)) => Err(e)
+  }
+  if result is Err(_) { let _ = fs::remove_file(w, file.path) }
+  result
+}
+
+fn sfx_write(
+  root : String, tree : BundleTree, stub : Bytes, ui : String, own : Option[Bytes], version : String,
+  uncompressed : Int64, write : (Bytes) -> Result[Unit, String],
+) -> Result[SfxTrailer, String] {
+  write(stub)?
+  let ui_offset = stub.length().to_int64()
+  let (ui_size, ui_sha256) = if ui == "" { (0L, Bytes::new(32)) } else {
+    let raw = read_small_file(ui, "embedded UI")?
+    sfx_compressed_section(fn(feed) { feed(raw) }, write)?
+  }
+  let (payload_size, payload_sha256) = sfx_compressed_section(fn(encode) {
+    let writer = tar::StreamWriter::new(encode)
+    let tar_result = fn(r : Result[Unit, tar::TarError]) -> Result[Unit, String] { archive_result(r, tar::error_message) }
+    for e in tree.entries {
+      if e.kind is fs_ops::FileKind::Dir {
+        tar_result(writer.write_header(tar::Header::dir(e.path + "/")))?
+      } else {
+        let mode = if e.executable { 493L } else { 420L }
+        tar_result(writer.write_header(tar::Header::{ ..tar::Header::new(e.path, e.size), mode }))?
+        pack_file_chunks(root, e, fn(chunk : Bytes) -> Result[Unit, String] { tar_result(writer.write_data(chunk)) })?
+      }
+    }
+    if own is Some(raw) {
+      tar_result(writer.write_header(tar::Header::{ ..tar::Header::new(SFX_UNINSTALLER, raw.length().to_int64()), mode: 493L }))?
+      tar_result(writer.write_data(raw))?
+    }
+    let _ = archive_result(writer.finish(), tar::error_message)?
+    Ok(())
+  }, write)?
+  let trailer = SfxTrailer::{
+    version, ui_offset, ui_size, ui_sha256, payload_offset: ui_offset + ui_size, payload_size,
+    uncompressed, payload_sha256,
+  }
+  write(encode_sfx_trailer(trailer))?
+  Ok(trailer)
+}
+
+// The end of the trailer: the end of the file, or, once signed, the start of
+// the signer's zero padding (0..7 bytes) in front of the certificate table.
+// None when a signed file has no trailer there, such as a signed stub.
+fn sfx_trailer_end(file : fs_ops::File, size : Int64) -> Result[Option[Int64], String] {
+  let hdr = match read_pe_header(file_at(file), size)? {
+    Some(hdr) if pe_has_certificates(hdr) => hdr
+    _ => return Ok(Some(size))
+  }
+  validate_certificate_table(file_at(file), size, hdr)?
+  let cert = hdr.cert_off
+  if cert < SFX_TRAILER_BYTES.to_int64() { return Err("PE certificate table leaves no room for an SFX trailer") }
+  let span = if cert < SFX_TRAILER_BYTES.to_int64() + 7L { cert.to_int() } else { SFX_TRAILER_BYTES + 7 }
+  let tail = sfx_read(file, cert - span.to_int64(), span)?
+  for pad in 0..<8 {
+    if pad + SFX_TRAILER_BYTES > span { break }
+    let end = span - pad
+    if tail.slice(end - SFX_TRAILER_BYTES, end - SFX_TRAILER_BYTES + 8).to_string() != SFX_MAGIC { continue }
+    for i in end..<span {
+      if tail[i].to_int() != 0 { return Err("non-zero bytes between the SFX trailer and the PE certificate table") }
+    }
+    return Ok(Some(cert - pad.to_int64()))
+  }
+  Ok(None)
+}
+
+fn read_sfx_trailer(file : fs_ops::File) -> Result[SfxTrailer, String] {
+  let size = file.size_at_open()
+  if size < SFX_TRAILER_BYTES.to_int64() { return Err("not a ZANSFX02 installer") }
+  let end = match sfx_trailer_end(file, size)? {
+    Some(end) => end
+    None => return Err("not a ZANSFX02 installer")
+  }
+  let buf = sfx_read(file, end - SFX_TRAILER_BYTES.to_int64(), SFX_TRAILER_BYTES)?
+  if buf.slice(0, 8).to_string() != SFX_MAGIC { return Err("not a ZANSFX02 installer") }
+  // Trailing zeros only, as Go's TrimRight: an embedded zero fails validation.
+  let mut n = 40
+  while n > 8 && buf[n - 1].to_int() == 0 { n = n - 1 }
+  let t = SfxTrailer::{
+    version: buf.slice(8, n).to_string(), ui_offset: delta_i64_at(buf, 40), ui_size: delta_i64_at(buf, 48),
+    ui_sha256: buf.slice(56, 88), payload_offset: delta_i64_at(buf, 88), payload_size: delta_i64_at(buf, 96),
+    uncompressed: delta_i64_at(buf, 104), payload_sha256: buf.slice(112, 144),
+  }
+  match validate_installer_version(t.version) {
+    Ok(_) => ()
+    Err(e) => return Err("corrupt SFX trailer version: " + e)
+  }
+  // Negative values are unsigned fields past 2^63, beyond any file.
+  for v in [t.ui_offset, t.ui_size, t.payload_offset, t.payload_size] {
+    if v < 0L || v > end { return Err("corrupt SFX trailer offsets") }
+  }
+  if t.ui_offset == 0L || t.payload_offset == 0L || t.payload_size == 0L { return Err("corrupt SFX trailer offsets") }
+  if t.ui_offset + t.ui_size != t.payload_offset { return Err("corrupt SFX UI/payload boundary") }
+  if t.payload_offset + t.payload_size + SFX_TRAILER_BYTES.to_int64() != end { return Err("SFX payload bounds mismatch") }
+  if t.uncompressed <= 0L || t.uncompressed > SFX_MAX_PAYLOAD { return Err("SFX uncompressed size out of range") }
+  Ok(t)
+}
+
+// The PE CheckSum of the first `size` bytes, as imagehlp computes it: the
+// 16-bit one's-complement sum with the field itself read as zero, plus the length.
+fn pe_checksum(file : fs_ops::File, size : Int64, field : Int64) -> Result[Int64, String] {
+  let mut sum = 0L
+  let mut pos = 0L
+  while pos < size {
+    let chunk = sfx_read(file, pos, delta_chunk_length(size - pos))?
+    for i in 0..<chunk.length() {
+      let at = pos + i.to_int64()
+      if at < field || at >= field + 4L { sum = sum + (chunk[i].to_int().to_int64() << (8L * (at & 1L))) }
+    }
+    pos = pos + chunk.length().to_int64()
+  }
+  while sum >= 65536L { sum = (sum & 65535L) + (sum >> 16L) }
+  Ok((sum + size) & 4294967295L)
+}
+
+// An unsigned installer's stub becomes Uninstall.exe; its CheckSum must be
+// unset or that of the stub alone, or the file was rewritten after packing.
+fn check_sfx_stub(file : fs_ops::File, t : SfxTrailer) -> Result[Unit, String] {
+  let size = file.size_at_open()
+  let hdr = match read_pe_header(file_at(file), size)? {
+    Some(hdr) => hdr
+    None => return Ok(())
+  }
+  if t.ui_offset < hdr.header_end || t.ui_offset > size { return Err("installer stub does not hold its own PE header") }
+  if hdr.checksum == 0L { return Ok(()) }
+  if pe_checksum(file, t.ui_offset, hdr.checksum_off)? != hdr.checksum {
+    return Err("installer PE CheckSum is not that of its stub: the file was rewritten after packing; refusing to cut " + SFX_UNINSTALLER + " out of it")
+  }
+  Ok(())
+}
+
+struct SfxReport {
+  trailer : SfxTrailer
+  signed : Bool
+  own_uninstaller : Bool
+}
+
+fn sfx_section_sha256(file : fs_ops::File, at : Int64, size : Int64) -> Result[Bytes, String] {
+  let digest = crypto::Sha256::new()
+  let mut pos = 0L
+  while pos < size {
+    let chunk = sfx_read(file, at + pos, delta_chunk_length(size - pos))?
+    digest.update_slice(chunk, 0, chunk.length())
+    pos = pos + chunk.length().to_int64()
+  }
+  Ok(digest.finalize())
+}
+
+///| Re-reads a packed installer without writing anything: the trailer as the
+///| stub finds it, the UI and payload digests, the payload's declared size,
+///| and where Uninstall.exe will come from (a signed installer must ship its
+///| own signed one; an unsigned one cuts out an intact stub).
+pub fn verify_sfx(path : String) -> Result[SfxReport, String] {
+  let file = fs_result(fs_ops::open_ro(path))?
+  let result = verify_sfx_open(file)
+  let _ = file.close()
+  result
+}
+
+fn verify_sfx_open(file : fs_ops::File) -> Result[SfxReport, String] {
+  let t = read_sfx_trailer(file)?
+  let signed = authenticode_signed(file_at(file), file.size_at_open())?
+  if t.ui_size > 0L && !sfx_same(sfx_section_sha256(file, t.ui_offset, t.ui_size)?, t.ui_sha256) {
+    return Err("embedded UI SHA-256 mismatch")
+  }
+  let digest = crypto::Sha256::new()
+  let mut offset = t.payload_offset
+  let end = t.payload_offset + t.payload_size
+  // The Go packer writes 32 MiB windows; the installer stub accepts them.
+  let limits = zstd::ZstdLimits::{ ..zstd::ZstdLimits::default(), max_window_bytes: 33554432 }
+  let decoder = archive_result(zstd::ZstdStreamDecoder::with_limits_max_output(limits, SFX_MAX_PAYLOAD + 536870912L), zstd::zstd_error_to_string)?
+  let mut more = false
+  let read = fn(want : Int) -> Result[Bytes, String] {
+    while true {
+      let input = if more { Bytes::new(0) } else {
+        if offset == end {
+          archive_result(decoder.finish(), zstd::zstd_error_to_string)?
+          return Ok(Bytes::new(0))
+        }
+        let chunk = sfx_read(file, offset, delta_chunk_length(end - offset))?
+        digest.update_slice(chunk, 0, chunk.length())
+        offset = offset + chunk.length().to_int64()
+        chunk
+      }
+      let count = if want < DELTA_CHUNK { want } else { DELTA_CHUNK }
+      let part = archive_result(decoder.decode(input, count, count), zstd::zstd_error_to_string)?
+      more = part.has_more
+      if part.data.length() > 0 { return Ok(part.data) }
+    }
+    Ok(Bytes::new(0))
+  }
+  let archive = tar::StreamReader::with_limits(read, tar::Limits::{ ..tar::Limits::streaming(), max_entry_size: SFX_MAX_PAYLOAD })
+  let mut total = 0L
+  let mut own_present = false
+  let mut own_signed : Result[Bool, String] = Ok(false)
+  while true {
+    let header = match archive_result(archive.next(), tar::error_message)? {
+      Some(header) => header
+      None => break
+    }
+    if header.typeflag != tar::type_reg() { continue }
+    total = total + header.size
+    if !signed || strs::to_lower(header.name) != strs::to_lower(SFX_UNINSTALLER) { continue }
+    if header.size > SFX_MAX_PART { return Err("payload " + SFX_UNINSTALLER + " size out of bounds") }
+    if own_present { return Err("payload carries more than one " + SFX_UNINSTALLER) }
+    own_present = true
+    let member = archive_result(archive.read_data(), tar::error_message)?
+    own_signed = authenticode_signed(bytes_at(member), member.length().to_int64())
+  }
+  while read(DELTA_CHUNK)?.length() != 0 {}
+  if !sfx_same(digest.finalize(), t.payload_sha256) { return Err("payload SHA-256 mismatch") }
+  if total != t.uncompressed { return Err("payload uncompressed size mismatch: archive holds " + total.to_string() + ", trailer declared " + t.uncompressed.to_string()) }
+  if !signed {
+    check_sfx_stub(file, t)?
+    return Ok(SfxReport::{ trailer: t, signed, own_uninstaller: false })
+  }
+  if !own_present { return Err("this Authenticode-signed installer carries no " + SFX_UNINSTALLER + " of its own; refusing to cut an unsigned one out of a signed file") }
+  match own_signed {
+    Err(e) => Err("payload " + SFX_UNINSTALLER + ": " + e)
+    Ok(false) => Err("this Authenticode-signed installer carries an unsigned " + SFX_UNINSTALLER)
+    Ok(true) => Ok(SfxReport::{ trailer: t, signed, own_uninstaller: true })
+  }
+}
