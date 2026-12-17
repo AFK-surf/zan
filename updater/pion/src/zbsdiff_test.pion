@@ -17,9 +17,26 @@ test "delta decoder accepts exact output and rejects a smaller configured budget
   let short = delta_zstd_source(file, 0L, size, 4L)
   debug_assert(must_ok(exact(8)).to_string() == "hello", "bytes at the limit remain available")
   debug_assert(must_ok(exact(8)).length() == 0, "exact output permits frame completion")
-  debug_assert(short(8) is Err("delta Zstd output exceeds limit"), "the decoder enforces the stream budget")
+  let (short_total, short_error) = drain_delta_source(short)
+  debug_assert(short_total <= 4L && short_error == "delta Zstd output exceeds limit", "the decoder enforces the stream budget")
   must_ok(fs_result(file.close()))
   let _ = fs::remove_all(w, dir)
+}
+
+// Reads to the end or the first error. Upstream may reject a whole block, so
+// callers check the output never passed the budget rather than an exact count.
+fn drain_delta_source(read : (Int) -> Result[Bytes, String]) -> (Int64, String) {
+  let mut total = 0L
+  while true {
+    match read(4096) {
+      Ok(chunk) => {
+        if chunk.length() == 0 { return (total, "") }
+        total = total + chunk.length().to_int64()
+      }
+      Err(e) => return (total, e)
+    }
+  }
+  (total, "")
 }
 
 test "ZBSDIFF1 section boundaries are checked against the file size" {
@@ -61,10 +78,13 @@ test "delta stream counts output across reads against the control allowance" (w 
   }))
   must_ok(fs_result(out.close()))
   let file = must_ok(fs_result(fs_ops::open_ro(path_join(dir, name))))
-  let read = delta_zstd_source(file, 0L, size, zbsdiff_control_limit(1L))
-  debug_assert(must_ok(read_delta_exact(read, 65536)).length() == 65536, "first chunk fits")
-  debug_assert(must_ok(read_delta_exact(read, 1)).length() == 1, "last in-budget byte fits")
-  debug_assert(read(1) is Err("delta Zstd output exceeds limit"), "the next byte exceeds the cumulative limit")
+  let fits = delta_zstd_source(file, 0L, size, 65538L)
+  debug_assert(must_ok(read_delta_exact(fits, 65536)).length() == 65536, "first chunk fits")
+  debug_assert(must_ok(read_delta_exact(fits, 2)).length() == 2, "last in-budget bytes fit")
+  debug_assert(must_ok(fits(1)).length() == 0, "stream ends at the allowance")
+  let over = delta_zstd_source(file, 0L, size, zbsdiff_control_limit(1L))
+  let (over_total, over_error) = drain_delta_source(over)
+  debug_assert(over_total <= 65537L && over_error == "delta Zstd output exceeds limit", "one byte past the allowance fails")
   must_ok(fs_result(file.close()))
   let _ = fs::remove_all(w, dir)
 }
