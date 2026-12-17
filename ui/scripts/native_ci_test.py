@@ -21,7 +21,6 @@ import run_win_ci
 import run_win_tests
 from cpp_host_harness import with_probes
 from run_win_tests import execute_tasks, linker_flags, resolve_boost_workers, resolve_workers
-from updater_wire_parity_test import go_build_env
 
 
 class NativeCI(unittest.TestCase):
@@ -449,20 +448,6 @@ class NativeCI(unittest.TestCase):
         self.assertEqual(observed["boost_workers"], "4")
         self.assertFalse(observed["exists_before"])
         self.assertTrue(observed["exists_after"])
-
-
-    def test_go_build_env_drops_the_c_toolchain(self):
-        base = {"CC": "clang.exe", "CXX": "clang++.exe", "PATH": "/bin", "GOCACHE": "/gc", "GOMODCACHE": "/gm"}
-        env = go_build_env(base)
-        self.assertEqual(env, {"PATH": "/bin", "GOCACHE": "/gc", "GOMODCACHE": "/gm"})
-        self.assertEqual(base["CC"], "clang.exe")
-        self.assertEqual(base["CXX"], "clang++.exe")
-        with mock.patch.dict(os.environ, {"CC": "clang", "CXX": "clang++", "GOCACHE": "/gc"}):
-            env = go_build_env()
-            self.assertNotIn("CC", env)
-            self.assertNotIn("CXX", env)
-            self.assertEqual(env["GOCACHE"], "/gc")
-            self.assertEqual(os.environ["CC"], "clang")
 
 
 if __name__ == "__main__":

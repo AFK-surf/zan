@@ -4,7 +4,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { buildWinPionExe, versionRci } from "./win-pion-build.mjs";
+import { buildPionTool, buildWinPionExe, versionRci } from "./win-pion-build.mjs";
 
 const scriptDir = path.dirname(fileURLToPath(import.meta.url));
 const resDir = path.resolve(scriptDir, "..", "..", "updater", "pion", "res");
@@ -67,6 +67,26 @@ test("buildWinPionExe builds a copy with the version written in, replaces the ou
       fs.writeFileSync(args[4], "built");
     } });
     assert.equal(fs.readFileSync(nested, "utf8"), "built");
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("buildPionTool builds the package in place, after making room for the output", () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "zan-pion-tool-test-"));
+  try {
+    const out = path.join(tmp, "nested", "zan-release-tool");
+    fs.mkdirSync(path.dirname(out));
+    fs.writeFileSync(out, "stale");
+    const calls = [];
+    const built = buildPionTool({ pkg: "updater", out, pionc: "pionc-x", run: (cmd, args, opts) => calls.push([cmd, args, opts]) });
+    assert.equal(built, out);
+    assert.equal(fs.existsSync(out), false, "pionc creates the output exclusively");
+    const pionDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "..", "updater", "pion");
+    assert.deepEqual(calls, [["pionc-x", ["build", "--locked", path.join(pionDir, "updater"), "-o", out], { stdio: "inherit" }]]);
+    buildPionTool({ out: path.join(tmp, "a", "b", "tool"), run: (cmd, args) => calls.push(args[2]) });
+    assert.equal(calls.at(-1), pionDir, "the release tool is updater/pion itself");
+    assert.ok(fs.existsSync(path.join(tmp, "a", "b")));
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }

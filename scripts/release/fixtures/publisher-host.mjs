@@ -90,7 +90,7 @@ globalThis.fetch = async (url, init) => {
 
 cp.execFileSync = (cmd, args, options) => {
   const arg = (flag) => args[args.indexOf(flag) + 1];
-  if (cmd === "go" && args[0] === "build") return "";
+  if (cmd === "pionc" && args[0] === "build") return "";
   if (cmd === "curl") return fs.writeFileSync(arg("-o"), "fixture");
   if (cmd === "aws") {
     if (args[0] === "--version") return "";

@@ -27,7 +27,7 @@ import { fileURLToPath } from "node:url";
 import { assertNativeGpuHost, assertNativeInvarLib, resolveHostEngineVersion } from "./native-host-check.mjs";
 import { packWinSfx } from "./package-win-sfx.mjs";
 import { createWinSigner, CREDENTIAL_ENV_KEYS, withoutPsModulePath } from "./sign-win.mjs";
-import { buildWinGoExe } from "./win-go-build.mjs";
+import { buildPionTool, buildWinPionExe } from "./win-pion-build.mjs";
 
 const SEMVER_RE = /^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$/;
 const scriptDir = path.dirname(fileURLToPath(import.meta.url));
@@ -241,27 +241,11 @@ try {
     fs.copyFileSync(zanIcoSrc, path.join(payloadDir, "zan.ico"));
   }
 
-  // Compile Windows native GUI ZanLauncher.exe (-H=windowsgui, zero console flash) and zan-updater.exe
-  const updaterDir = path.join(rootDir, "updater");
-  if (fs.existsSync(path.join(updaterDir, "go.mod"))) {
-    console.log("Compiling win32-x64 ZanLauncher.exe & zan-updater.exe ...");
-    buildWinGoExe({
-      pkg: "./cmd/zan-launcher",
-      out: path.join(payloadDir, "ZanLauncher.exe"),
-      ldflags: "-H=windowsgui -s -w",
-      version,
-      description: "Zan",
-      filename: "ZanLauncher.exe",
-    });
-    buildWinGoExe({
-      pkg: "./cmd/zan-updater",
-      out: path.join(payloadDir, "zan-updater.exe"),
-      ldflags: "-s -w",
-      version,
-      description: "Zan Updater",
-      filename: "zan-updater.exe",
-    });
-  }
+  // Compile the Pion ZanLauncher.exe (GUI subsystem, zero console flash) and zan-updater.exe with this version
+  console.log("Compiling win32-x64 ZanLauncher.exe & zan-updater.exe ...");
+  buildWinPionExe({ pkg: "launcher", out: path.join(payloadDir, "ZanLauncher.exe"), version });
+  buildWinPionExe({ pkg: "updater", out: path.join(payloadDir, "zan-updater.exe"), version });
+  const releaseTool = buildPionTool({ out: path.join(stageRoot, process.platform === "win32" ? "zan-release-tool.exe" : "zan-release-tool") });
 
   // Windowless launcher for portable zip users (delegates to ZanLauncher.exe when present)
   fs.writeFileSync(
@@ -290,15 +274,11 @@ try {
 
   fs.mkdirSync(outDir, { recursive: true });
 
-  if (fs.existsSync(path.join(updaterDir, "go.mod"))) {
-    const treeHash = execFileSync(
-      "go",
-      ["run", "./cmd/zan-release-tool", "tree-hash", "--platform", "win32-x64", "--dir", payloadDir],
-      { cwd: updaterDir, encoding: "utf8" },
-    ).trim();
-    fs.writeFileSync(path.join(outDir, `Zan-${version}-win32-x64.tree-sha256`), `${treeHash}\n`);
-    console.log(`Tree SHA-256: ${treeHash}`);
-  }
+  const treeHash = execFileSync(releaseTool, ["tree-hash", "--platform", "win32-x64", "--dir", payloadDir], {
+    encoding: "utf8",
+  }).trim();
+  fs.writeFileSync(path.join(outDir, `Zan-${version}-win32-x64.tree-sha256`), `${treeHash}\n`);
+  console.log(`Tree SHA-256: ${treeHash}`);
 
   // 3 & 4. Create portable zip and one-click NSIS installer (.exe) concurrently.
   // Both read from the immutable payloadDir, so running them in parallel takes the zip off the critical path.

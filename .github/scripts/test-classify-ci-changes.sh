@@ -159,15 +159,15 @@ assert_case "pr-docs-and-site-only" pull_request "${BASE_SHA}" "" "${HEAD}" fals
 assert_case "push-main-docs-and-site-only" push "" "${BASE_SHA}" "${HEAD}" false false false false
 
 # 2. updater / installer -> updater + installer only (must NOT occupy macos-15 ui)
-HEAD="$(commit_paths updater/cmd/zan-updater/main.go)"
+HEAD="$(commit_paths updater/pion/src/update_command.pion)"
 assert_case "pr-updater-no-ui" pull_request "${BASE_SHA}" "" "${HEAD}" true true false false
 assert_case "push-main-updater-no-ui" push "" "${BASE_SHA}" "${HEAD}" true true false false
 
-HEAD="$(commit_paths updater/internal/client/client.go)"
+HEAD="$(commit_paths updater/pion/src/machine_client.pion)"
 assert_case "push-main-updater-client-no-ui" push "" "${BASE_SHA}" "${HEAD}" true true false false
 
-HEAD="$(commit_paths updater/internal/winres/winres.go)"
-assert_case "push-main-winres" push "" "${BASE_SHA}" "${HEAD}" true true false false
+HEAD="$(commit_paths updater/pion/res/updater.rc)"
+assert_case "push-main-updater-res" push "" "${BASE_SHA}" "${HEAD}" true true false false
 
 HEAD="$(commit_paths installer/ui/src/main.pion)"
 assert_case "pr-installer-no-ui" pull_request "${BASE_SHA}" "" "${HEAD}" true true false false
@@ -177,8 +177,8 @@ HEAD="$(commit_paths scripts/release/native-host-check.mjs)"
 assert_case "pr-release-native-host-check" pull_request "${BASE_SHA}" "" "${HEAD}" linux false true true
 assert_case "push-main-release-native-host-check" push "" "${BASE_SHA}" "${HEAD}" linux false true true
 
-HEAD="$(commit_paths scripts/release/win-go-build.mjs)"
-assert_case "push-main-win-go-build" push "" "${BASE_SHA}" "${HEAD}" true true false false
+HEAD="$(commit_paths scripts/release/win-pion-build.mjs)"
+assert_case "push-main-win-pion-build" push "" "${BASE_SHA}" "${HEAD}" true true false false
 
 HEAD="$(commit_paths scripts/release/zan.ico)"
 assert_case "push-main-zan-ico" push "" "${BASE_SHA}" "${HEAD}" true true false false
@@ -282,7 +282,7 @@ HEAD="$(commit_paths engine/overlay/chrome/browser/ui/zan/zan_shell_view.cc engi
 assert_case "pr-engine-source-and-e2e-script" pull_request "${BASE_SHA}" "" "${HEAD}" linux false true true
 HEAD="$(commit_paths engine/overlay/chrome/browser/ui/zan/zan_shell_view.cc ui/packages/zan_shell/src/sidebar.pion)"
 assert_case "pr-engine-source-and-ui-package" pull_request "${BASE_SHA}" "" "${HEAD}" linux false true true
-HEAD="$(commit_paths engine/overlay/chrome/browser/ui/zan/zan_shell_view.cc updater/cmd/zan-updater/main.go)"
+HEAD="$(commit_paths engine/overlay/chrome/browser/ui/zan/zan_shell_view.cc updater/pion/src/update_command.pion)"
 assert_case "pr-engine-source-and-updater" pull_request "${BASE_SHA}" "" "${HEAD}" true true true false
 own_tree abi-rename
 mkdir -p "${REPO}/engine/overlay/chrome/browser/ui/zan"
@@ -419,7 +419,7 @@ HEAD="$(commit_paths engine/overlay/chrome/browser/ui/zan/zan_invar_abi.hh)"
 assert_case "pr-leak-short-engine-neighbour" pull_request "${BASE_SHA}" "" "${HEAD}" linux false true false false
 
 # one listed path among others, and names git would quote without -z (not ASCII, a newline) under frame_log/
-HEAD="$(commit_paths docs/notes.md updater/go.mod ui/packages/zan_shell/src/entry.pion)"
+HEAD="$(commit_paths docs/notes.md updater/pion/pion.toml ui/packages/zan_shell/src/entry.pion)"
 assert_case "pr-leak-long-among-others" pull_request "${BASE_SHA}" "" "${HEAD}" true true true true true
 HEAD="$(commit_paths "ui/packages/frame_log/帧记录.hpp")"
 assert_case "pr-leak-long-non-ascii-path" pull_request "${BASE_SHA}" "" "${HEAD}" false false true true true
@@ -575,38 +575,13 @@ m_upd_win = re.search(r"(?m)^  updater-win:\n(?P<body>(?:(?:    .*|)\n)+?)(?=^  
 if not m_upd_win or "    if: needs.changes.outputs.updater_win == 'true'\n" not in m_upd_win.group("body"):
     sys.exit("ci.yml updater-win must require updater_win including on pull requests")
 
-# Smoke may narrow zan-setup only while the other Windows job owns the full suite.
-win_steps = m_upd_win.group("body").split("\n      - ")
-if not any("\n        if: github.event_name != 'pull_request'\n" in step
-           and re.search(r"(?ms)^            cd updater$.*?^            go test -count=1 \./\.\.\.$", step)
-           and "continue-on-error" not in step for step in win_steps):
-    sys.exit("updater-win must run all updater Go tests on non-PR events")
 smoke = text.split("\n  win-installer-smoke:\n", 1)[-1]
 smoke = re.split(r"(?m)^  [\w-]+:", smoke, maxsplit=1)[0]
-if ("    if: needs.changes.outputs.installer == 'true' && github.event_name != 'pull_request'\n" not in smoke
-        or "UPDATER_WIN: ${{ needs.changes.outputs.updater_win }}" not in smoke):
-    sys.exit("win-installer-smoke must stay non-PR and follow the updater-win selection")
-setup = Path(sys.argv[1]).resolve().parents[2] / "updater/cmd/zan-setup"
-expected = set()
-for src in setup.glob("*_test.go"):
-    for name in re.findall(r"(?m)^func (Test\w+)\(", src.read_text(encoding="utf-8")):
-        if src.name == "shortcuts_windows_test.go" or re.search(r"COM|ShellExecute|PersistFile", name):
-            expected.add(name)
-names = re.search(r"(?s)\$shellTests = @\((.*?)\)", smoke)
-if not expected or not names or sorted(re.findall(r'"(Test\w+)"', names[1])) != sorted(expected):
-    sys.exit(f"win-installer-smoke must select the Windows shell tests: {sorted(expected)}")
-selection = """
-$testArgs = @("test", "-v", "-count=1")
-if ($env:UPDATER_WIN -ceq 'true') {
-$testArgs += @("-run", ('^(' + ($shellTests -join '|') + ')$'))
-}
-$testArgs += "./cmd/zan-setup"
-"""
-if (selection.strip() not in "\n".join(line.strip() for line in smoke.splitlines())
-        or 'Args = $testArgs; RequiredTests = $shellTests' not in smoke
-        or 'foreach ($test in $r.Task.RequiredTests)' not in smoke
-        or '$outText -cnotmatch "(?m)^--- PASS: $test "' not in smoke):
-    sys.exit("smoke must verify every shell test and run the whole package without updater-win")
+if "    if: needs.changes.outputs.installer == 'true' && github.event_name != 'pull_request'\n" not in smoke:
+    sys.exit("win-installer-smoke must stay non-PR")
+# The updater is Pion: no job sets up Go, and nothing builds or tests with it.
+if re.search(r"setup-go|\bgo (?:build|test|vet|run)\b", text):
+    sys.exit("ci.yml must not set up or run Go")
 
 m_upd_win_sfx = re.search(r"(?m)^  updater-win-sfx:\n(?P<body>(?:(?:    .*|)\n)+?)(?=^  [a-zA-Z0-9_-]+:|\Z)", text)
 if not m_upd_win_sfx or "    if: needs.changes.outputs.updater_win == 'true' && github.event_name != 'pull_request' && github.event_name != 'schedule'\n" not in m_upd_win_sfx.group("body"):
@@ -623,25 +598,6 @@ for job, m_job, platform, lib in (("native-ui", m_mac, "darwin-arm64", "browser-
 
 if "python3 ui/scripts/real_browser/mac_candidate.py --stage" not in m_mac.group("body") or "path: ui/out/trace-mac/" not in m_mac.group("body"):
     sys.exit("macOS candidates must pair each UI library with the pinned GPU ABI")
-
-# native-ui-win builds the updater in its offline tests from the Go build cache the updater jobs save: the same
-# composite action (same key and updater/go.mod), and no save of its own
-go_action = open(os.path.join(os.path.dirname(os.path.dirname(sys.argv[1])), "actions/setup-go-cached/action.yml"), encoding="utf-8").read()
-if "go-version-file: updater/go.mod" not in go_action or not re.search(r"(?m)^        key: zan-go-v1-", go_action):
-    sys.exit("setup-go-cached/action.yml must set up updater/go.mod's Go and restore under zan-go-v1-")
-go_prefix = "zan-go-v1-${{ runner.os }}-${{ runner.arch }}-go${{ steps.setup-go.outputs.go-version }}-"
-go_deps = go_prefix + "${{ hashFiles('updater/go.sum') }}-"
-go_key = go_deps + "${{ hashFiles('updater/**/*.go', 'updater/go.mod') }}"
-if f"        key: {go_key}\n        restore-keys: |\n          {go_deps}\n          {go_prefix}\n" not in go_action:
-    sys.exit("Go cache must rotate on updater sources and fall back by go.sum then toolchain")
-if "  cache-prune-prefix:\n" not in go_action or f"    value: {go_prefix}\n" not in go_action:
-    sys.exit("Go cache pruning must stay scoped to the OS, architecture and Go version")
-if "actions/cache/save" in go_action:
-    sys.exit("setup-go-cached/action.yml must only restore the Go cache (never save)")
-if "./.github/actions/setup-go-cached" not in m_upd_win.group("body") or "./.github/actions/setup-go-cached" not in m_win.group("body"):
-    sys.exit("ci.yml updater-win and native-ui-win must share ./.github/actions/setup-go-cached")
-if "steps.go-cache" in m_win.group("body") or "steps.setup-go" in m_win.group("body"):
-    sys.exit("ci.yml native-ui-win must only restore the Go cache (no save)")
 
 # Both updater jobs build updater/pion from a rolling CAS of their own: restored before pionc runs, keyed by the
 # toolchain id, the Pion pin and every updater/pion file, packed to what the run used, saved by main alone and pruned
@@ -685,7 +641,7 @@ for job, m_job, slot, tc, sep, pionc in (
             or "          key: ${{ steps.pion-cas.outputs.cache-primary-key }}\n" not in save[0]):
         sys.exit(f"ci.yml {job} must save its packed Pion CAS on main only, under the key it restored")
     prune = [s for s in steps if "sh .github/scripts/ci-prune-caches.sh" in s]
-    if (len(prune) != 1 or f' 2 "$GO_CACHE_PREFIX" "{prefix}${{{tc}}}-"\n' not in prune[0]
+    if (len(prune) != 1 or f' 2 "{prefix}${{{tc}}}-"\n' not in prune[0]
             or "steps.pion-cas-save.outcome == 'success'" not in prune[0]
             or "PRUNE_DRY_RUN: ${{ github.ref != 'refs/heads/main' && '1' || '0' }}" not in prune[0]):
         sys.exit(f"ci.yml {job} must prune its Pion CAS slot to main's newest 2 after a save (a dry run elsewhere)")
@@ -857,10 +813,10 @@ while todo:
 
 browser_roots = {p for p in tracked if p.startswith(("ui/scripts/real_browser/", ".github/actions/real-browser/"))}
 own = ("updater/", "installer/", "scripts/release/")
-updater_win_roots = {p for p in tracked if p.startswith("updater/") and p.endswith((".go", ".mod"))}
+updater_win_roots = {p for p in tracked if p.startswith("updater/") and p.endswith((".pion", "/pion.toml"))}
 updater_win_roots.add("scripts/release/test-win-machine-installer.ps1")
 
-# sync-engine.mjs builds zan-updater from updater/ to apply a delta and for nothing else, and the real browser cases
+# sync-engine.mjs builds the release tool from updater/ to apply a delta and for nothing else, and the real browser cases
 # sync with --no-delta: updater/ is theirs to leave alone only while a line that runs it is found, in whatever file
 # of theirs it is (the action, a script the action runs), and every such line says --no-delta.
 SYNC = "engine/scripts/sync-engine.mjs"
@@ -937,7 +893,7 @@ ZAN_DIR=engine/overlay/chrome/browser/ui/zan
 for REL in engine/VERSION engine-manifest.json "${ZAN_DIR}/zan_invar_abi.h" "${ZAN_DIR}/zan_angle.h" "${ZAN_DIR}/zan_inner.h" \
   "${ZAN_DIR}/zan_unused.h" "${ZAN_DIR}/zan_pieces.cc" "${ZAN_DIR}/zan_slash.cc" engine/scripts/apply-patches.mjs \
   engine/scripts/tool.mjs engine/gn/win.gn ui/deps.env ui/scripts/by_name_test.py ui/scripts/by_from_test.py \
-  ui/scripts/pkg/__init__.py ui/scripts/unread_test.py scripts/release/zan-installer.nsi updater/go.mod; do
+  ui/scripts/pkg/__init__.py ui/scripts/unread_test.py scripts/release/zan-installer.nsi updater/pion/pion.toml; do
   scan_file "${REL}" "fixture"
 done
 scan_file "${ZAN_DIR}/zan_quoted.h" '#include "zan_inner.h"'
@@ -952,13 +908,15 @@ scan_file ui/scripts/real_browser/userdata.py 'import os' 'import by_name_test a
   'NOTE = "nor does a string that says importlib.import_module(unread_test) or eval(x)"'
 scan_file engine/scripts/e2e-real-engine.mjs 'import "./apply-patches.mjs";' \
   'const version = path.resolve(SCRIPT_DIR, "..", "VERSION");'
-scan_file engine/scripts/sync-engine.mjs 'const updaterDir = path.join(rootDir, "updater");'
+scan_file engine/scripts/sync-engine.mjs 'const pionDir = path.join(rootDir, "updater", "pion");'
 scan_file .github/actions/real-browser/action.yml 'run: node engine/scripts/e2e-real-engine.mjs && node engine/scripts/tool.mjs' \
   'run: node engine/scripts/sync-engine.mjs --platform "$platform" --no-delta'
-scan_file updater/internal/winres/winres_test.go 'package winres' \
-  'var version = filepath.Join("..", "..", "..", "engine", "VERSION")' \
-  'func under(root, name string) string { return filepath.Join(root, "ui", name) }' \
-  'var own = filepath.Join("..", "..", "..", "scripts", "release", "zan-installer.nsi")'
+scan_file updater/pion/src/paths_test.pion '///| reads beside the package' \
+  'let version = path_join("..", "..", "..", "engine", "VERSION")' \
+  'let engine = path_join("..", "..", "..", "engine")' \
+  'fn under(name : String) -> String { path_join(path_join("..", "..", "..", "ui"), name) }' \
+  'let scripts = path_join("..", "..", "..", "scripts")' \
+  'let own = path_join("..", "..", "..", "scripts", "release", "zan-installer.nsi")'
 scan_file scripts/release/test-win-machine-installer.ps1 '$manifest = Join-Path $repoRoot "engine-manifest.json"'
 python3 "${WORK}/held_scan.py" "${SCAN}" > "${WORK}/scanned.txt"
 SCAN_WANT="$(printf '%s\n' \
@@ -1072,7 +1030,7 @@ HEAD="$(commit_paths docs/queued.md)"
 assert_case "merge-group-docs-only" merge_group "${BASE_SHA}" "" "${HEAD}" false false false false
 HEAD="$(commit_paths ui/packages/zan_shell/src/sidebar.pion)"
 assert_case "merge-group-ui" merge_group "${BASE_SHA}" "" "${HEAD}" false false true true
-HEAD="$(commit_paths updater/cmd/zan-updater/main.go)"
+HEAD="$(commit_paths updater/pion/src/update_command.pion)"
 SECOND_PR="$(PARENT="${HEAD}" commit_paths ui/packages/zan_shell/src/sidebar.pion)"
 assert_case "merge-group-two-prs-add-up" merge_group "${BASE_SHA}" "" "${SECOND_PR}" true true true true
 assert_case "merge-group-empty-base" merge_group "" "" "${HEAD}" true true true true true
@@ -1112,7 +1070,7 @@ HEAD="$(commit_paths engine/patches/0004-sidebar-and-frame.patch)"
 assert_cold "sidebar-cold-merge-group" merge_group "${BASE_SHA}" "${HEAD}" true
 assert_cold "sidebar-cold-push" push "${BASE_SHA}" "${HEAD}" true
 for OFF in docs/architecture.md ui/packages/zan_shell/src/sidebar.pion ui/packages/shell_ui/shell_style.pion \
-  engine/VERSION updater/cmd/zan-updater/main.go ui/scripts/tests/legacy-045/generate.py ui/scripts/probe_test.py \
+  engine/VERSION updater/pion/src/update_command.pion ui/scripts/tests/legacy-045/generate.py ui/scripts/probe_test.py \
   ui/deps.env .github/scripts/integration-required.py; do
   HEAD="$(commit_paths "${OFF}")"
   assert_cold "sidebar-cold-off-${OFF}" pull_request "${BASE_SHA}" "${HEAD}" false
@@ -1600,10 +1558,10 @@ done
 main_case "$(commit_paths docs/guide.md)" schedule-
 main_case "$(commit_paths ui/packages/zan_shell/src/sidebar.pion)" schedule-ui
 main_case "$(commit_paths installer/ui/src/main.pion)" schedule-installer
-main_case "$(commit_paths updater/cmd/zan-launcher/main.go)" schedule-updater_win-installer
+main_case "$(commit_paths updater/pion/src/launcher.pion)" schedule-updater_win-installer
 main_case "$(commit_paths engine/VERSION)" schedule-sidebar_cold
 main_case "$(commit_paths ui/deps.env)" schedule-ui-installer-updater_win
-for input in ui/deps.env installer/deps.env go.mod go.sum updater/go.mod updater/go.sum engine/VERSION \
+for input in ui/deps.env installer/deps.env updater/pion/pion.toml updater/pion/pion.lock engine/VERSION \
   engine-manifest.json engine/patches/manifest.json; do
   main_case "$(commit_paths .github/workflows/ci.yml "${input}")" "${input}"
 done

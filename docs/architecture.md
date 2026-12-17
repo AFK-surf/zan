@@ -4,7 +4,7 @@ Zan separates the **browser engine** from the **browser interface**:
 
 - **Chromium Host (`engine/`)** — a prebuilt upstream `//chrome` binary with a small, manifest-checked patch queue and C++ overlay. It owns web rendering, V8, multi-process sandboxing, Chrome Web Store MV3 extensions, Passkeys, Autofill, and DevTools.
 - **Native GPU UI Shell (`ui/`)** — native UI written in [Pion](https://github.com/AFK-surf/pion) and [Invar](https://github.com/AFK-surf/invar). On macOS the browser loads `libzan_remote.dylib` for input and frame encoding. Only the GPU process loads `libzan_invar_gpu.dylib` for Metal replay. Windows uses `zan_invar_shell.dll`. The UI renders Zan's vertical sidebar, compact top bar, Command Bar, Settings, Empty NTP, Peek rail/header, toasts, context menus, and drag cards directly on Metal / D3D11 with zero WebUI or React overhead.
-- **Updater & Packaging (`updater/`, `installer/`, `scripts/release/`)** — combines the pinned prebuilt Chromium host from `.engine/` with a freshly built UI library and Go updater/installer into signed macOS and Windows distributions.
+- **Updater & Packaging (`updater/`, `installer/`, `scripts/release/`)** — combines the pinned prebuilt Chromium host from `.engine/` with a freshly built UI library and the Pion updater/installer into signed macOS and Windows distributions.
 
 Because the host and UI shell communicate across a versioned C ABI (`ZAN_INVAR_ABI_VERSION = 1`), UI and updater PRs iterate in minutes without ever compiling Chromium. Chromium host builds only run when `engine/` patches, overlays, GN args, or `engine/VERSION` change.
 
@@ -149,7 +149,7 @@ flowchart LR
 
 ### macOS (`darwin-arm64`)
 
-1. **Prerequisites**: Apple Silicon Mac, Xcode + Metal Toolchain (`xcodebuild -downloadComponent MetalToolchain`), `depot_tools`, Node.js 24+, Go 1.25+.
+1. **Prerequisites**: Apple Silicon Mac, Xcode + Metal Toolchain (`xcodebuild -downloadComponent MetalToolchain`), `depot_tools`, Node.js 24+.
 2. **Apply patches & generate GN args**:
    ```bash
    node engine/scripts/patch-manifest.mjs apply --src "$CHROMIUM_SRC" --repo .
@@ -218,7 +218,7 @@ flowchart TD
   Cache[".engine/<engineVersion>/<platform>/ (verified local host cache)"]
 
   UI["ui/ (Pion + Invar -> macOS remote host + GPU / zan_invar_shell.dll)"]
-  Updater["updater/ & installer/ (Go zan-updater, zan-setup, ZanLauncher)"]
+  Updater["updater/ & installer/ (Pion zan-updater, zan-setup, ZanLauncher)"]
 
   PackMac["scripts/release/package-mac.mjs"]
   PackWin["scripts/release/package-win.mjs"]
@@ -251,7 +251,7 @@ flowchart TD
 | **Build native GPU UI** | `bash ui/scripts/verify-native-ui.sh` | Compiles `zan_shell` + `shell_ui` with pinned Pion & Invar (`ui/deps.env`), runs unit/snapshot/leak tests, and outputs `ui/out/libzan_remote.dylib` and `ui/out/libzan_invar_gpu.dylib` or `ui/out/zan_invar_shell.dll`. |
 | **Test local UI against pinned host** | `python3 ui/scripts/real_browser/profiles.py --ui ui/out/$(python3 ui/scripts/real_browser/mac_candidate.py)` on macOS | The current 0.5.3 engine pin still needs its local test ABI. Remote engines use a disposable copy with the candidate UI and GPU libraries in Frameworks. Windows uses `--zan-invar-lib=<path-to-dll>`. |
 | **Package macOS app** | `node scripts/release/package-mac.mjs` | Combines `.engine/` host + `Contents/Frameworks/libzan_remote.dylib` + `Contents/Frameworks/libzan_invar_gpu.dylib` + native arm64 `ZanLauncher` + `zan-version.json` (`engineBuild` receipt), signs inside-out with scoped entitlements, optionally notarizes & staples DMG. |
-| **Package Windows app** | `node scripts/release/package-win.mjs` | Combines `.engine/` host + `zan_invar_shell.dll` alongside `chrome.exe` + Go updater/installers (`zan-setup` ZANSFX02 or NSIS) + `zan-version.json`, Authenticode-signs payload & installer when configured. |
+| **Package Windows app** | `node scripts/release/package-win.mjs` | Combines `.engine/` host + `zan_invar_shell.dll` alongside `chrome.exe` + Pion updater/installers (`zan-setup` ZANSFX02 or NSIS) + `zan-version.json`, Authenticode-signs payload & installer when configured. |
 | **Test an unpublished host locally** | Pass `--chromium-dir <path>` to `package-mac.mjs` / `package-win.mjs` | Packages directly from a local `out/Release` build without needing R2 upload first (`engineBuild` is marked `null` for override hosts). |
 | **End-user auto-update** | `updater/` (`zan-updater`) + `scripts/release/publish-r2-release.mjs` | Verifies Ed25519 signature on `latest.json`, checks SHA-256 & byte size, applies `.zdelta` binary patches or full archives cleanly across releases. |
 

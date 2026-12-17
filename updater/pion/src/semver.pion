@@ -1,6 +1,5 @@
 ///| Semantic versioning and installer version validation, parity-matched to
-///| Go `updater/internal/manifest` (`ParseSemver` / `CompareSemver`) and
-///| `updater/internal/installer` (`ValidateVersion`).
+///| the retired Go updater (`ParseSemver` / `CompareSemver`, `ValidateVersion`).
 
 pub struct Semver {
   pub major : Int64

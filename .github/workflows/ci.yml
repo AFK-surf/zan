@@ -102,7 +102,7 @@ jobs:
     timeout-minutes: 10
     permissions:
       contents: read
-      actions: write # ci-prune-caches.sh removes superseded main Go and Pion CAS caches
+      actions: write # ci-prune-caches.sh removes superseded main Pion CAS caches
     steps:
       - name: Record job start
         shell: bash
@@ -121,10 +121,6 @@ jobs:
           echo "LINUX_TC_ID=$(cc --version | head -n 1 | tr -cs 'A-Za-z0-9._-' '-' | sed 's/-$//')" >> "$GITHUB_ENV"
           echo "PION_CAS_SINCE=$(date +%s)" >> "$GITHUB_ENV"
 
-      - name: Setup Go & restore cache
-        id: setup-go
-        uses: ./.github/actions/setup-go-cached
-
       - uses: actions/setup-node@v4
         with:
           node-version: 24
@@ -139,7 +135,7 @@ jobs:
           restore-keys: |
             zan-linux-updater-pion-cas-v2-${{ env.LINUX_TC_ID }}-${{ steps.deps.outputs.pion_rev }}-
 
-      - name: Check Pion updater protocol against Go
+      - name: Check Pion updater protocol against Go's recorded results
         env:
           PION_CACHE_DIR: ${{ runner.temp }}/pion-cas
         run: |
@@ -149,6 +145,8 @@ jobs:
           bash .github/scripts/fetch-prebuilt-pion.sh linux-x86_64
           export PION_SRC="$PWD/.pion" PIONC="$PWD/.pion/out/pionc2"
           export PION_QBE="$PWD/.pion/out/qbe" PION_RT_LIB="$PWD/.pion/out/libpionrt.a"
+          # The release script tests below build the release tool and zan-updater with the same toolchain.
+          printf '%s\n' "PION_SRC=$PION_SRC" "PIONC=$PIONC" "PION_QBE=$PION_QBE" "PION_RT_LIB=$PION_RT_LIB" >> "$GITHUB_ENV"
           "$PIONC" fmt --check updater/pion
           "$PIONC" check --locked --json updater/pion
           "$PIONC" check --locked --json updater/pion/launcher
@@ -160,14 +158,14 @@ jobs:
           "$PIONC" build --locked updater/pion -o "$RUNNER_TEMP/zan-updater-pion"
           python3 -B updater/pion/test_parity_oracle.py
           python3 updater/pion/parity_test.py --pion-bin "$RUNNER_TEMP/zan-updater-pion"
-          # The same checks against Go's recorded results, as they run once Go is gone.
-          python3 updater/pion/parity_test.py --pion-bin "$RUNNER_TEMP/zan-updater-pion" --golden
 
-      - name: Test, Vet, Wire Parity, Cross-Compile & Script Suites (Pipelined)
+      - name: Wire Parity & Script Suites (Pipelined)
+        env:
+          PION_CACHE_DIR: ${{ runner.temp }}/pion-cas
         run: |
           set -euo pipefail
           # Prefer Linux /dev/shm tmpfs when >= 1 GiB is available and executable
-          # to avoid ext4 fsync overhead across Go/Node/Shell temporary fixtures.
+          # to avoid ext4 fsync overhead across Pion/Node/Shell temporary fixtures.
           SHM_TMP=""
           if [ "$(uname -s)" = "Linux" ] && [ -d /dev/shm ] && [ -w /dev/shm ]; then
             SHM_AVAIL_KB="$(df -Pk /dev/shm 2>/dev/null | awk 'NR==2 { print $4 }')"
@@ -184,74 +182,17 @@ jobs:
               fi
             fi
           fi
-          out_dir="${SHM_TMP:-$RUNNER_TEMP}/cross-build"
           log_dir="${SHM_TMP:-$RUNNER_TEMP}/updater-logs"
-          mkdir -p "$out_dir" "$log_dir"
+          mkdir -p "$log_dir"
           trap '[ -n "$SHM_TMP" ] && rm -rf "$SHM_TMP"' EXIT
 
-          # Track 1 (Go): vet -> race tests + bsdiff (-vet=off) -> overlap wire parity & cross-compile with bsdiff tail.
+          # Track 1: the Pion updater <-> C++ policy wire parity, with a real zan-updater.
           (
             t0=$SECONDS
-            (
-              cd updater
-              go vet ./...
-              # Keep every concurrent delta test under -race. Only the two single-threaded
-              # large bsdiff window tests run at native speed, alongside the race suite.
-              go test -vet=off -v -count=1 ./internal/delta -run '^TestBsdiff_(LargeBinaryUnalignedShiftAndSymmetricWindow|ExhaustedOldTailAndPrepend)$' > "$log_dir/bsdiff.log" 2>&1 &
-              bsdiff_pid=$!
-              rc=0
-              go test -vet=off -race -skip '^TestBsdiff_(LargeBinaryUnalignedShiftAndSymmetricWindow|ExhaustedOldTailAndPrepend)$' ./... || rc=1
-              echo "[timing] go-vet-and-race: $((SECONDS - t0))s"
-              t1=$SECONDS
-              (
-                cd ..
-                CXX="${CXX:-$(command -v clang++ || command -v g++ || echo c++)}" python3 ui/scripts/updater_wire_parity_test.py > "$log_dir/wire-parity.log" 2>&1
-              ) &
-              p_parity=$!
-              (
-                # Run 5 cross-compiles in two bounded waves (3 then 2) alongside wire parity
-                # to keep 4-vCPU contention low without dropping any build target.
-                GOOS=windows GOARCH=amd64 go build -trimpath -ldflags "-H=windowsgui -s -w" -o "$out_dir/zan-launcher.exe" ./cmd/zan-launcher > "$log_dir/build-launcher.log" 2>&1 & p1=$!
-                GOOS=windows GOARCH=amd64 go build -trimpath -ldflags "-s -w" -o "$out_dir/zan-updater.exe" ./cmd/zan-updater > "$log_dir/build-updater-win.log" 2>&1 & p2=$!
-                GOOS=windows GOARCH=amd64 go build -trimpath -ldflags "-H=windowsgui -s -w" -o "$out_dir/zan-setup.exe" ./cmd/zan-setup > "$log_dir/build-setup.log" 2>&1 & p3=$!
-                xrc=0
-                for pair in "zan-launcher.exe:$p1:build-launcher.log" "zan-updater.exe:$p2:build-updater-win.log" "zan-setup.exe:$p3:build-setup.log"; do
-                  IFS=: read -r label pid lf <<< "$pair"
-                  if ! wait "$pid"; then
-                    echo "::error::go build $label failed"
-                    cat "$log_dir/$lf"
-                    xrc=1
-                  fi
-                done
-                GOOS=windows GOARCH=amd64 go build -trimpath -ldflags "-s -w" -o "$out_dir/zan-setup-pack.exe" ./cmd/zan-setup-pack > "$log_dir/build-setup-pack.log" 2>&1 & p4=$!
-                GOOS=darwin GOARCH=arm64 go build -trimpath -ldflags "-s -w" -o "$out_dir/zan-updater-darwin-arm64" ./cmd/zan-updater > "$log_dir/build-updater-mac.log" 2>&1 & p5=$!
-                for pair in "zan-setup-pack.exe:$p4:build-setup-pack.log" "zan-updater-darwin-arm64:$p5:build-updater-mac.log"; do
-                  IFS=: read -r label pid lf <<< "$pair"
-                  if ! wait "$pid"; then
-                    echo "::error::go build $label failed"
-                    cat "$log_dir/$lf"
-                    xrc=1
-                  fi
-                done
-                exit "$xrc"
-              ) &
-              p_xbuild=$!
-              if ! wait "$bsdiff_pid"; then
-                echo "::error::bsdiff tests failed"
-                rc=1
-              fi
-              cat "$log_dir/bsdiff.log"
-              if ! wait "$p_parity"; then
-                echo "::error::Go <-> C++ updater wire parity test failed"
-                rc=1
-              fi
-              cat "$log_dir/wire-parity.log"
-              wait "$p_xbuild" || rc=1
-              echo "[timing] go-parity-and-xbuild: $((SECONDS - t1))s (go-track total: $((SECONDS - t0))s)"
-              exit "$rc"
-            )
-          ) > "$log_dir/go-track.log" 2>&1 &
-          p_go=$!
+            CXX="${CXX:-$(command -v clang++ || command -v g++ || echo c++)}" python3 ui/scripts/updater_wire_parity_test.py
+            echo "[timing] wire-parity: $((SECONDS - t0))s"
+          ) > "$log_dir/wire-parity.log" 2>&1 &
+          p_parity=$!
 
           # Track 2 (Node, nice -n 5): parallel syntax checks then all 21 test suites (slowest first).
           (
@@ -278,12 +219,10 @@ jobs:
               scripts/release/package-win.mjs \
               scripts/release/package-win-sfx.mjs \
               scripts/release/win-signing-gate.mjs \
-              scripts/release/win-go-build.mjs \
               scripts/release/win-pion-build.mjs \
               scripts/release/publish-r2-release.mjs | xargs -P 4 -n 1 nice -n 5 node --check
             wait "$p_sign_check"
             nice -n 5 node --test \
-              scripts/release/win-go-build.test.mjs \
               scripts/release/win-pion-build.test.mjs \
               scripts/release/packaging.test.mjs \
               engine/scripts/sync-engine.test.mjs \
@@ -320,8 +259,8 @@ jobs:
           p_shell=$!
 
           rc=0
-          if ! wait "$p_go"; then
-            echo "::error::Go track failed"
+          if ! wait "$p_parity"; then
+            echo "::error::Pion <-> C++ updater wire parity test failed"
             rc=1
           fi
           if ! wait "$p_node"; then
@@ -332,7 +271,7 @@ jobs:
             echo "::error::Shell script tests failed"
             rc=1
           fi
-          cat "$log_dir/go-track.log" "$log_dir/node-scripts.log" "$log_dir/shell-scripts.log"
+          cat "$log_dir/wire-parity.log" "$log_dir/node-scripts.log" "$log_dir/shell-scripts.log"
           exit "$rc"
 
       - name: Installer UI Static Glass Gate (0 Glass::liquid)
@@ -359,26 +298,15 @@ jobs:
           path: ${{ runner.temp }}/pion-cas
           key: ${{ steps.pion-cas.outputs.cache-primary-key }}
 
-      - name: Save Go module & build cache (main only)
-        id: go-cache-save
-        if: github.ref == 'refs/heads/main' && steps.setup-go.outputs.cache-hit != 'true'
-        uses: actions/cache/save@v4
-        with:
-          path: |
-            ${{ steps.setup-go.outputs.mod }}
-            ${{ steps.setup-go.outputs.build }}
-          key: ${{ steps.setup-go.outputs.cache-primary-key }}
-
-      - name: Prune superseded Go & updater Pion CAS caches (main keeps 2)
-        if: steps.go-cache-save.outcome == 'success' || steps.pion-cas-save.outcome == 'success' || github.event_name == 'pull_request' || github.event_name == 'merge_group'
+      - name: Prune superseded updater Pion CAS caches (main keeps 2)
+        if: steps.pion-cas-save.outcome == 'success' || github.event_name == 'pull_request' || github.event_name == 'merge_group'
         continue-on-error: true
         timeout-minutes: 1
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
           PRUNE_DRY_RUN: ${{ github.ref != 'refs/heads/main' && '1' || '0' }}
-          GO_CACHE_PREFIX: ${{ steps.setup-go.outputs.cache-prune-prefix }}
-        run: sh .github/scripts/ci-prune-caches.sh "$(( $(date +%s) + 50 ))" 2 "$GO_CACHE_PREFIX" "zan-linux-updater-pion-cas-v2-${LINUX_TC_ID}-"
+        run: sh .github/scripts/ci-prune-caches.sh "$(( $(date +%s) + 50 ))" 2 "zan-linux-updater-pion-cas-v2-${LINUX_TC_ID}-"
 
       - name: Check 60s duration target
         if: always()
@@ -400,17 +328,13 @@ jobs:
     timeout-minutes: 10
     permissions:
       contents: read
-      actions: write # ci-prune-caches.sh removes superseded main Go and Pion CAS caches
+      actions: write # ci-prune-caches.sh removes superseded main Pion CAS caches
     steps:
       - name: Record job start
         shell: pwsh
         run: '"JOB_START_EPOCH=$([DateTimeOffset]::UtcNow.ToUnixTimeSeconds())" >> $env:GITHUB_ENV'
 
       - uses: actions/checkout@v4
-
-      - name: Setup Go & restore cache
-        id: setup-go
-        uses: ./.github/actions/setup-go-cached
 
       # WIN_TC_ID names the clang, MSVC and Windows SDK the Pion step below builds with (as win-installer-smoke and
       # native-ui-win name theirs), so CAS objects of another toolchain never land in this slot.
@@ -467,7 +391,7 @@ jobs:
           }
           if (!$hash) { throw "Missing embedded Authenticode test fixture" }
 
-      - name: Test Pion updater, WinVerifyTrust and Go command parity on Windows
+      - name: Test Pion updater, WinVerifyTrust and command parity with Go's recorded results on Windows
         shell: cmd
         run: |
           set "VSINSTALL="
@@ -497,12 +421,8 @@ jobs:
           set "CC="
           set PARITY=--pion-bin "%RUNNER_TEMP%\zan-updater-pion.exe" --launcher-bin "%RUNNER_TEMP%\ZanLauncher.exe" --launcher-release-bin "%RUNNER_TEMP%\ZanLauncher-release.exe" --setup-bin "%RUNNER_TEMP%\zan-setup-pion.exe" --machine-setup-bin "%RUNNER_TEMP%\zan-setup-machine.exe"
           python -X utf8 updater/pion/parity_test.py %PARITY%
-          if errorlevel 1 exit /b 1
-          rem The same checks against Go's recorded results, as they run once Go is gone.
-          python -X utf8 updater/pion/parity_test.py %PARITY% --golden
 
-      # NSIS downloads and unpacks while the Go tests run; both must succeed.
-      - name: Test & Vet Go Updater & Installer (Windows) + Setup NSIS 3.12 (SHA-256 verified)
+      - name: Setup NSIS 3.12 (SHA-256 verified)
         if: github.event_name != 'pull_request'
         shell: bash
         run: |
@@ -510,29 +430,12 @@ jobs:
           NSIS_VER="3.12"
           NSIS_SHA256="56581f90db321581c5381193d796fffcf2d24b2f8fed2160a6c6a3baa67f2c4f"
           TOOLS="$RUNNER_TEMP/nsis-tools"
-          NSIS_LOG="$RUNNER_TEMP/nsis-setup.log"
-          (
-            set -euo pipefail
-            mkdir -p "$TOOLS"
-            if [ ! -f "$TOOLS/nsis-$NSIS_VER/makensis.exe" ]; then
-              curl -sSfL --retry 3 -o "$RUNNER_TEMP/nsis.zip" \
-                "https://sourceforge.net/projects/nsis/files/NSIS%203/$NSIS_VER/nsis-$NSIS_VER.zip/download"
-              echo "$NSIS_SHA256  $RUNNER_TEMP/nsis.zip" | sha256sum -c -
-              python -m zipfile -e "$(cygpath -w "$RUNNER_TEMP/nsis.zip")" "$(cygpath -w "$TOOLS")"
-            fi
-          ) > "$NSIS_LOG" 2>&1 &
-          nsis_pid=$!
-          (
-            cd updater
-            go vet ./...
-            go test -count=1 ./...
-          )
-          nsis_rc=0
-          wait "$nsis_pid" || nsis_rc=$?
-          cat "$NSIS_LOG"
-          if [ "$nsis_rc" -ne 0 ]; then
-            echo "::error title=Setup NSIS::NSIS $NSIS_VER download/verify/unpack failed (exit $nsis_rc)"
-            exit "$nsis_rc"
+          mkdir -p "$TOOLS"
+          if [ ! -f "$TOOLS/nsis-$NSIS_VER/makensis.exe" ]; then
+            curl -sSfL --retry 3 -o "$RUNNER_TEMP/nsis.zip" \
+              "https://sourceforge.net/projects/nsis/files/NSIS%203/$NSIS_VER/nsis-$NSIS_VER.zip/download"
+            echo "$NSIS_SHA256  $RUNNER_TEMP/nsis.zip" | sha256sum -c -
+            python -m zipfile -e "$(cygpath -w "$RUNNER_TEMP/nsis.zip")" "$(cygpath -w "$TOOLS")"
           fi
           cygpath -w "$TOOLS/nsis-$NSIS_VER" >> "$GITHUB_PATH"
 
@@ -559,26 +462,15 @@ jobs:
           path: ${{ runner.temp }}\pion-cas
           key: ${{ steps.pion-cas.outputs.cache-primary-key }}
 
-      - name: Save Go module & build cache (main only)
-        id: go-cache-save
-        if: github.ref == 'refs/heads/main' && steps.setup-go.outputs.cache-hit != 'true'
-        uses: actions/cache/save@v4
-        with:
-          path: |
-            ${{ steps.setup-go.outputs.mod }}
-            ${{ steps.setup-go.outputs.build }}
-          key: ${{ steps.setup-go.outputs.cache-primary-key }}
-
-      - name: Prune superseded Go & updater Pion CAS caches (main keeps 2)
-        if: steps.go-cache-save.outcome == 'success' || steps.pion-cas-save.outcome == 'success' || github.event_name == 'pull_request' || github.event_name == 'merge_group'
+      - name: Prune superseded updater Pion CAS caches (main keeps 2)
+        if: steps.pion-cas-save.outcome == 'success' || github.event_name == 'pull_request' || github.event_name == 'merge_group'
         continue-on-error: true
         timeout-minutes: 1
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
           PRUNE_DRY_RUN: ${{ github.ref != 'refs/heads/main' && '1' || '0' }}
-          GO_CACHE_PREFIX: ${{ steps.setup-go.outputs.cache-prune-prefix }}
-        run: sh .github/scripts/ci-prune-caches.sh "$(( $(date +%s) + 50 ))" 2 "$GO_CACHE_PREFIX" "zan-win-updater-pion-cas-v2-${WIN_TC_ID}-"
+        run: sh .github/scripts/ci-prune-caches.sh "$(( $(date +%s) + 50 ))" 2 "zan-win-updater-pion-cas-v2-${WIN_TC_ID}-"
 
       - name: Check 60s duration target
         if: always()
@@ -698,10 +590,6 @@ jobs:
           echo "pion_rev=${PION_REV}" >> "$GITHUB_OUTPUT"
           echo "invar_rev=${INVAR_REV}" >> "$GITHUB_OUTPUT"
 
-      - name: Setup Go & restore cache
-        id: setup-go
-        uses: ./.github/actions/setup-go-cached
-
       - uses: actions/setup-node@v4
         with:
           node-version: 24
@@ -805,8 +693,6 @@ jobs:
           if errorlevel 1 exit /b 1
 
       - name: Run Real Single-File SFX (Embedded D3D11 UI + Real ZanLauncher) E2E
-        env:
-          UPDATER_WIN: ${{ needs.changes.outputs.updater_win }}
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
@@ -896,23 +782,7 @@ jobs:
           "int main(void) { return 42; }" | Set-Content -Path $crashSrc -Encoding UTF8
           $chromeCrash = Join-Path $work "chrome_crash.exe"
 
-          # On non-PR runs updater-win covers the entire package when selected.
-          # Keep the Windows shell tests here too, alongside the fixture builds.
-          $updaterDir = (Resolve-Path "updater").Path
-          $shellTests = @(
-            "TestWriteShortcutsCOMRoundtrip"
-            "TestRunWithCOMOnCurrentThreadChangedMode"
-            "TestApplyShortcutsAtomicallyWithCOMRollback"
-            "TestShellExecuteOpenRejectsMissingTarget"
-            "TestCheckPersistFileSaveHRContract"
-          )
-          $testArgs = @("test", "-v", "-count=1")
-          if ($env:UPDATER_WIN -ceq 'true') {
-            $testArgs += @("-run", ('^(' + ($shellTests -join '|') + ')$'))
-          }
-          $testArgs += "./cmd/zan-setup"
           Invoke-ParallelSteps @(
-            @{ Name = "go-test-zan-setup"; Exe = "go"; Args = $testArgs; RequiredTests = $shellTests; Cwd = $updaterDir; PrintOutput = $true },
             @{ Name = "pion-launcher"; Exe = "node"; Args = @("scripts/release/win-pion-build.mjs", "launcher", "0.3.4", $realLauncher); Cwd = (Resolve-Path ".").Path; PrintOutput = $false },
             @{ Name = "c-chrome-probe"; Exe = $env:CC; Args = @("-O1", "-D_CRT_SECURE_NO_WARNINGS", $probeSrc, "-o", $chromeProbe); Cwd = $work; PrintOutput = $false },
             @{ Name = "c-chrome-crash"; Exe = $env:CC; Args = @("-O1", $crashSrc, "-o", $chromeCrash); Cwd = $work; PrintOutput = $false }
@@ -1254,27 +1124,6 @@ jobs:
           PRUNE_DRY_RUN: ${{ github.event_name == 'merge_group' && '1' || '0' }}
         run: sh .github/scripts/ci-prune-caches.sh "$(( $(date +%s) + 50 ))" 2 "zan-win-pion-cas-v2-${WIN_TC_ID}-" "zan-central-icons-v1-${RUNNER_OS}-"
 
-      - name: Save Go module & build cache (main only)
-        id: go-cache-save
-        if: github.ref == 'refs/heads/main' && steps.setup-go.outputs.cache-hit != 'true'
-        uses: actions/cache/save@v4
-        with:
-          path: |
-            ${{ steps.setup-go.outputs.mod }}
-            ${{ steps.setup-go.outputs.build }}
-          key: ${{ steps.setup-go.outputs.cache-primary-key }}
-
-      - name: Prune superseded Go caches (main keeps 2)
-        if: steps.go-cache-save.outcome == 'success' || github.event_name == 'pull_request' || github.event_name == 'merge_group'
-        continue-on-error: true
-        timeout-minutes: 1
-        shell: bash
-        env:
-          GH_TOKEN: ${{ github.token }}
-          PRUNE_DRY_RUN: ${{ github.ref != 'refs/heads/main' && '1' || '0' }}
-          GO_CACHE_PREFIX: ${{ steps.setup-go.outputs.cache-prune-prefix }}
-        run: sh .github/scripts/ci-prune-caches.sh "$(( $(date +%s) + 30 ))" 2 "$GO_CACHE_PREFIX"
-
       - name: Check 60s duration target
         if: always()
         shell: bash
@@ -1525,11 +1374,6 @@ jobs:
         with:
           node-version: 24
 
-      # updater_wire_parity_test.py builds the updater with updater/go.mod's Go. Restore only: the updater jobs keep
-      # the cache.
-      - name: Setup Go & restore cache
-        uses: ./.github/actions/setup-go-cached
-
       # Merge groups restore only; main runs save.
       - name: Restore pinned Invar and Pion std
         id: native-deps
@@ -1749,12 +1593,6 @@ jobs:
             zan-win-ui-pion-cas-v2-${{ env.WIN_TC_ID }}-${{ steps.deps.outputs.pion_rev }}-${{ steps.deps.outputs.invar_rev }}-
             zan-win-ui-pion-cas-v2-${{ env.WIN_TC_ID }}-${{ steps.deps.outputs.pion_rev }}-
             zan-win-pion-cas-v2-${{ env.WIN_TC_ID }}-${{ steps.deps.outputs.pion_rev }}-
-
-      # The offline tests build the real zan-updater.exe once (updater_wire_parity_test.py). With the updater jobs' Go
-      # and the build cache they save on main, that is a compile of the updater's own packages and a link instead of
-      # a cold build of the standard library on every run. Restore only: the updater jobs keep the cache.
-      - name: Setup Go & restore cache
-        uses: ./.github/actions/setup-go-cached
 
       - name: Test, build zan_invar_shell.dll, and run real Win32 child-HWND embed smoke
         shell: cmd

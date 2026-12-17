@@ -20,23 +20,23 @@ GROUP_WRITERS = {
            "Native GPU UI (Pion+Invar Windows DLL & Win32 Embed Smoke)"},
     "sidebar_cold": {"Sidebar Review Cold Inputs"},
 }
-INPUTS = ("ui/deps.env", "installer/deps.env", "go.mod", "go.sum", "updater/go.mod", "updater/go.sum",
+INPUTS = ("ui/deps.env", "installer/deps.env", "updater/pion/pion.toml", "updater/pion/pion.lock",
           "engine/VERSION", "engine-manifest.json", "engine/patches/manifest.json")
 
 # Push reuse checks shared pins. Scheduled refreshes also compare each group's own
 # inputs, so unrelated commits do not invalidate every cache on main.
-GO_PATHS = ("go.mod", "go.sum", "updater/")
+UPDATER_PATHS = ("updater/",)
 ICON_PACK_PATHS = ("ui/scripts/deps-icons.sh", "ui/scripts/gen_icon_pack.py", "ui/scripts/icon_map.txt",
                    "ui/scripts/icon_pack_empty/")
 GROUP_PATHS = {
-    "updater": GO_PATHS,
-    "updater_win": (*GO_PATHS, "ui/deps.env"),
+    "updater": UPDATER_PATHS,
+    "updater_win": (*UPDATER_PATHS, "ui/deps.env"),
     # The installer builds the launcher from updater/ and the installer UI from
     # installer/ui with the Invar revision in ui/deps.env and the icon pack deps-icons.sh
     # writes, independently of ui/packages.
-    "installer": (*GO_PATHS, "ui/deps.env", "installer/", "scripts/release/", *ICON_PACK_PATHS),
+    "installer": (*UPDATER_PATHS, "ui/deps.env", "installer/", "scripts/release/", *ICON_PACK_PATHS),
     "ui": ("ui/deps.env", "ui/packages/", "ui/native/", "ui/scripts/", "engine/overlay/",
-           "installer/deps.env", "updater/go.mod", "updater/go.sum"),
+           "installer/deps.env", "updater/pion/pion.toml", "updater/pion/pion.lock"),
     "sidebar_cold": ("engine/VERSION", "engine-manifest.json", "engine/patches/manifest.json"),
 }
 MAX_RUNS = 30

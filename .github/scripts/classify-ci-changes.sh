@@ -13,8 +13,8 @@
 #   GH_TOKEN         read-only Actions token for main pushes and scheduled runs
 #
 # Outputs: updater, updater_win, installer, ui, browser, sidebar_cold (which jobs and steps run) and leak_long (see the
-# end of this script). updater is the Linux job (Go tests, Node script checks, test-classify-ci-changes.sh); updater_win is the
-# Windows one (Go tests and the PF64 machine installer), including Pion pinned in ui/deps.env.
+# end of this script). updater is the Linux job (Pion updater tests, Node script checks, test-classify-ci-changes.sh); updater_win
+# is the Windows one (Pion updater tests and the PF64 machine installer), including Pion pinned in ui/deps.env.
 # browser is the real browser cases on two desktops after each native UI job. sidebar_cold is the cold patch input check of
 # ui/scripts/tests/sidebar-review (review.py --mode cold-inputs), for what the patch applier and that kit read.
 set -euo pipefail
