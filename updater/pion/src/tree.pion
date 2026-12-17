@@ -57,6 +57,7 @@ fn validate_bundle_path(path : String, link : Bool) -> Result[Unit, String] {
 }
 
 pub fn validate_bundle_link(rel : String, target : String) -> Result[Unit, String] {
+  validate_bundle_path(rel, false)?
   validate_bundle_path(target, true)?
   if rel.contains("/") { return Ok(()) }
   for part in target.split("/") {

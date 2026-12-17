@@ -1,6 +1,24 @@
 import "base64"
 import "crypto"
 
+test "expanded Ed25519 private key must carry the public key derived from its seed" {
+  let seed = Bytes::new(32)
+  let manifest = sample_manifest_obj("0.3.1", "2026-12-07T12:00:00Z", "2027-01-06T12:00:00Z")
+  let public_key = match crypto::ed25519_public_key(seed) {
+    Ok(key) => key
+    Err(_) => panic("fixture public key")
+  }
+  let expanded = seed.concat(public_key)
+  let from_seed = must_ok(sign_update_with_base64_key(manifest, "test-release", base64::encode(seed)))
+  let from_expanded = must_ok(sign_update_with_base64_key(manifest, "test-release", base64::encode(expanded)))
+  debug_assert(marshal_envelope(from_seed) == marshal_envelope(from_expanded), "expanded key signs identically")
+  expanded[63] = (expanded[63].to_int() ^ 1).to_byte()
+  match sign_update_with_base64_key(manifest, "test-release", base64::encode(expanded)) {
+    Err(e) => debug_assert(e == "Ed25519 private key public half does not match seed", "public half rejected")
+    Ok(_) => panic("inconsistent expanded key was accepted")
+  }
+}
+
 test "v1 verifies original bytes and allows only active root signers to revoke keys" {
   let release_seed = Bytes::new(32)
   let root_seed = Bytes::new(32)

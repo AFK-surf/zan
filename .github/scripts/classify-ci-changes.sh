@@ -113,6 +113,8 @@ while IFS= read -r -d '' p; do
     docs/*|site/*|scripts/site/*|*.md|LICENSE|.gitignore|.github/workflows/pages.yml|.github/workflows/pr-redlines.yml)
       ;;
     ui/deps.env|installer/deps.env)
+      # The Linux updater parity step also reads the Pion pin from ui/deps.env.
+      if [[ "${p}" == ui/deps.env ]]; then updater=true; fi
       installer=true
       ui=true
       browser=true

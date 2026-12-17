@@ -143,9 +143,21 @@ pub fn sign_update_with_base64_key(manifest : Manifest, id : String, text : Stri
   let key = decode_v1_base64(trim_go_space(text))?
   let result = if key.length() == 32 || key.length() == 64 {
     let seed = key.slice(0, 32)
-    let seeds : Map[String, Bytes] = Map()
-    seeds[id] = seed
-    let signed = sign_update_envelope(manifest, seeds)
+    let matches = if key.length() == 64 {
+      match crypto::ed25519_public_key(seed) {
+        Ok(public_key) => crypto::ct_eq_slices(public_key, 0, key, 32, 32)
+        Err(_) => false
+      }
+    } else {
+      true
+    }
+    let signed = if matches {
+      let seeds : Map[String, Bytes] = Map()
+      seeds[id] = seed
+      sign_update_envelope(manifest, seeds)
+    } else {
+      Err("Ed25519 private key public half does not match seed")
+    }
     for i in 0..<seed.length() { seed[i] = 0.to_byte() }
     signed
   } else {
