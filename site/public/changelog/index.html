@@ -30,6 +30,26 @@
   </header>
 
   <main class="cl-list">
+    <article class="cl-entry" id="v0.5.5">
+      <div class="cl-meta">
+        <span class="cl-ver">v0.5.5</span>
+        <time class="cl-date" datetime="2026-12-17">December 17, 2026</time>
+        <span class="cl-chip">Chromium 160</span>
+      </div>
+      <h2 class="cl-summary">Nested folders, Space icons and smoother scrolling on macOS</h2>
+      <ul class="cl-items">
+        <li><strong>macOS responsiveness (#640)</strong>: Fixed a freeze that could last 1–2 seconds while scrolling or clicking. Remote GPU frames no longer hold on to the buffers Chromium uses to display the window.</li>
+        <li><strong>Window corners on macOS (#641)</strong>: The dimmed backdrops behind Settings and other dialogs now follow the rounded corners of the browser window.</li>
+        <li><strong>Nested folders (#644)</strong>: Organize sidebar folders inside other folders. Importing from Arc now keeps your folder hierarchy intact.</li>
+        <li><strong>Settings (#647)</strong>: The Folders and Extensions lists in General now render only the rows in and around the viewport, keeping scrolling smooth even with large collections.</li>
+        <li><strong>Favicons (#646)</strong>: At startup, Zan fetches icons for Favorites and expanded folders first and defers remote requests for collapsed folders.</li>
+        <li><strong>Spaces (#642)</strong>: The bottom of the sidebar now shows each Space’s icon. If the icons don’t all fit, Zan switches to dots.</li>
+        <li><strong>Updater (#648, #650)</strong>: The pure Pion implementation of the v1 update protocol now verifies Ed25519 signatures and hashes bundle trees. CI checks that its results match the Go implementation.</li>
+        <li><strong>Website (<code>5be26f80</code>)</strong>: The interactive browser tour now fits phone screens in both portrait and landscape.</li>
+        <li><strong>Engine</strong>: Rebuilt <code>darwin-arm64</code> and <code>win32-x64</code> hosts on Chromium <code>160.0.8195.19</code> (<code>691145d1</code>) with Pion <code>434a5cd2</code>, Invar <code>c89e6f55</code> and <code>0.5.4 → 0.5.5</code> <code>.zdelta</code> patches (<code>9.9 MiB</code> macOS / <code>15.8 MiB</code> Windows).</li>
+      </ul>
+    </article>
+
     <article class="cl-entry" id="v0.5.4">
       <div class="cl-meta">
         <span class="cl-ver">v0.5.4</span>

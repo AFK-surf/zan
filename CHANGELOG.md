@@ -6,6 +6,21 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.5.5] - 2026-12-17
+
+### Added & Improved
+- **macOS responsiveness (#640)**: Fixed a freeze that could last 1–2 seconds while scrolling or clicking. Remote GPU frames no longer hold on to the buffers Chromium uses to display the window.
+- **Window corners on macOS (#641)**: The dimmed backdrops behind Settings and other dialogs now follow the rounded corners of the browser window.
+- **Nested folders (#644)**: Organize sidebar folders inside other folders. Importing from Arc now keeps your folder hierarchy intact.
+- **Settings (#647)**: The Folders and Extensions lists in General now render only the rows in and around the viewport, keeping scrolling smooth even with large collections.
+- **Favicons (#646)**: At startup, Zan fetches icons for Favorites and expanded folders first and defers remote requests for collapsed folders.
+- **Spaces (#642)**: The bottom of the sidebar now shows each Space’s icon. If the icons don’t all fit, Zan switches to dots.
+- **Updater (#648, #650)**: The pure Pion implementation of the v1 update protocol now verifies Ed25519 signatures and hashes bundle trees. CI checks that its results match the Go implementation.
+- **Website (`5be26f80`)**: The interactive browser tour now fits phone screens in both portrait and landscape.
+
+### Engine
+- Rebuilt `darwin-arm64` and `win32-x64` hosts on Chromium `160.0.8195.19` (`691145d1`) with Pion `434a5cd2`, Invar `c89e6f55` and `0.5.4 → 0.5.5` `.zdelta` patches (`9.9 MiB` macOS / `15.8 MiB` Windows).
+
 ## [0.5.4] - 2026-12-16
 
 ### Added & Improved
