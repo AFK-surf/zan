@@ -39,6 +39,22 @@ class MacGpuContract(unittest.TestCase):
         self.assertIn(f"kPremul_SkAlphaType, {usage}, kZanUISharedImage)", producer)
         self.assertIn(f"backing->usage() != ({usage})) {{ return nullptr;", consumer)
 
+    def test_remote_buffer_lifetime(self):
+        browser = (ROOT / "engine/overlay/chrome/browser/ui/zan/zan_remote_gpu_mac.mm").read_text(encoding="utf-8")
+        packet = browser.split("static int Packet(", 1)[1].split("int Reject(", 1)[0]
+        self.assertNotIn("CreateSharedImage", packet)
+        self.assertLess(packet.index("target != s.target"), packet.index("s.flow.Push("))
+        submit = browser.split("void SubmitNext(", 1)[1].split("void Send(", 1)[0]
+        self.assertLess(submit.index("s.pool.Acquire("), submit.index("s.flow.Start()"))
+        self.assertNotIn("Reject(", submit)
+        self.assertIn("buffer ? buffer->image->mailbox() : gpu::Mailbox()", browser)
+        self.assertIn("channel_->SubmitZanFrame(std::move(f), {});", browser)
+        self.assertEqual(browser.count("s.pool.Clear();"), 2)
+        release = browser.split("void Release(uint64_t", 1)[1]
+        self.assertLess(release.index("UpdateDestructionSyncToken"), release.index("key.epoch != epoch_"))
+        self.assertIn("s.pool.FindInUse(buffer_id, key)", release)
+        self.assertIn("buffer->image != image", release)
+
     def test_shade_applies_alpha_once(self):
         browser = (ROOT / "engine/overlay/chrome/browser/ui/zan/zan_remote_gpu_mac.mm").read_text(encoding="utf-8")
         shade = browser.split("void Shade(uint8_t alpha) {", 1)[1].split("\n  }", 1)[0]

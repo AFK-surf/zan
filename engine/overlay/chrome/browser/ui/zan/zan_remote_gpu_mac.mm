@@ -19,6 +19,7 @@
 #include "cc/trees/zan_frame_observer.h"
 #include "chrome/browser/ui/zan/zan_invar_loader.h"
 #include "chrome/browser/ui/zan/zan_remote_flow.h"
+#include "chrome/browser/ui/zan/zan_remote_pool.h"
 #include "chrome/browser/ui/zan/zan_remote_receipt.h"
 #include "components/viz/common/gpu/context_lost_observer.h"
 #include "components/viz/common/gpu/raster_context_provider.h"
@@ -28,6 +29,7 @@
 #include "content/public/browser/gpu_utils.h"
 #include "gpu/command_buffer/client/client_shared_image.h"
 #include "gpu/command_buffer/client/shared_image_interface.h"
+#include "gpu/command_buffer/common/mailbox.h"
 #include "gpu/ipc/client/gpu_channel_host.h"
 #include "gpu/ipc/common/gpu_channel.mojom.h"
 #include "gpu/ipc/common/zan/zan_shared_image.h"
@@ -51,17 +53,13 @@ constexpr uint32_t kRemoteSurfaces =
 using Action = gpu::mojom::ZanFrameAction;
 using Lease = ZanRemoteLease;
 using Image = scoped_refptr<gpu::ClientSharedImage>;
+using Pool = RemoteBufferPool<Image, gpu::SyncToken>;
 
 struct Reply {
   Lease key;
   Action action;
-};
-
-struct Slot {
-  Image image;
-  gpu::SyncToken token;
-  uint8_t shade = 0;
-  uint64_t ticket = 0;
+  uint64_t buffer_id;
+  bool retire_on_release;
 };
 
 // The UI compositor is single-threaded. Record the resource in the final
@@ -98,14 +96,15 @@ class RailPresentation final : public ui::CompositorObserver {
     }
   }
 
-  void Begin(Lease key, ui::LayerWithExternalTexture& layer, const Slot& slot) {
+  void Begin(Lease key, ui::LayerWithExternalTexture& layer,
+             const Image& image, const gpu::SyncToken& token, uint64_t ticket) {
     auto* compositor = layer.GetCompositor();
-    if (!ticket_ || ticket_ != slot.ticket || !compositor)
+    if (!ticket_ || ticket_ != ticket || !compositor)
       return;
     CHECK(!waiting());
     layer_ = &layer;
-    image_ = slot.image;
-    token_ = slot.token;
+    image_ = image;
+    token_ = token;
     source_ = compositor->local_surface_id_from_parent();
     observation_.Observe(compositor);
     receipt_.Begin(key);
@@ -216,7 +215,7 @@ struct Surface final : public ui::CompositorObserver {
   gfx::Rect frame_target;
   gfx::Size frame_layout;
 
-  std::array<Slot, 3> slots;
+  Pool pool;
   std::unique_ptr<RailPresentation> watch;
 
   base::RepeatingClosure wake;
@@ -433,7 +432,7 @@ class RemoteHost final : public gpu::mojom::ZanFrameClient,
       return;
     if (s.binding.serial) {
       s.unbinding = true;
-      Send(s, Action::kUnbind, s.binding, {});
+      Send(Action::kUnbind, s.binding, nullptr, {});
     } else if (show) {
       s.scale = s.layer.device_scale_factor();
       s.resizing = false;
@@ -533,7 +532,7 @@ class RemoteHost final : public gpu::mojom::ZanFrameClient,
       s.ResetWatch();
       s.Clear();
       s.binding = {};
-      s.slots = {};
+      s.pool.Clear();
       s.flow = {};
       s.resizing = false;
       s.dirty = true;
@@ -559,7 +558,7 @@ class RemoteHost final : public gpu::mojom::ZanFrameClient,
       return 1;
     }
     auto& s = it->second;
-    if (key.epoch != self.epoch_ || key.slot >= s.slots.size() ||
+    if (key.epoch != self.epoch_ || key.slot >= 3 ||
         !bytes || !size || size > 8 * 1024 * 1024)
       return 0;
     const auto region = self.api_->region(key.surface);
@@ -582,28 +581,11 @@ class RemoteHost final : public gpu::mojom::ZanFrameClient,
     if (!packet.IsValid())
       return self.Reject(s);
     [bytes getBytes:packet.mapping.data() length:size];
-    auto& slot = s.slots[key.slot];
-    slot.shade = region.shade;
-    slot.ticket = s.watch ? s.watch->ticket() : 0;
-    if (!slot.image) {
-      const gfx::Size pixels(
-          ZanRemotePixelExtent(target.x(), target.width(), s.scale),
-          ZanRemotePixelExtent(target.y(), target.height(), s.scale));
-      gpu::SharedImageInfo info(viz::SinglePlaneFormat::kBGRA_8888,
-          pixels, gfx::ColorSpace::CreateSRGB(),
-          kTopLeft_GrSurfaceOrigin, kPremul_SkAlphaType,
-          gpu::SHARED_IMAGE_USAGE_DISPLAY_READ | gpu::SHARED_IMAGE_USAGE_WEBGPU_WRITE |
-              gpu::SHARED_IMAGE_USAGE_SCANOUT,
-          gpu::kZanUISharedImage);
-      slot.image = self.images_->CreateSharedImage(info, gpu::kNullSurfaceHandle);
-      if (!slot.image)
-        return self.Reject(s);
-      slot.token = slot.image->creation_sync_token();
-    }
     VLOG(1) << "RemoteHost packet epoch=" << key.epoch << " flags=" << flags
             << " bytes=" << size << " scale=" << s.scale
-            << " target=" << s.target.ToString() << " shade=" << int(slot.shade);
-    if (!s.flow.Push(key, flags == 3, std::move(packet.region)))
+            << " target=" << s.target.ToString() << " shade=" << int(region.shade);
+    if (!s.flow.Push(key, flags == 3, std::move(packet.region),
+                     region.shade, s.watch ? s.watch->ticket() : 0))
       return self.Reject(s);
     self.SubmitNext(s);
     return 1;
@@ -615,39 +597,65 @@ class RemoteHost final : public gpu::mojom::ZanFrameClient,
     return 0;
   }
 
+  bool CreateBuffer(Surface& s, Pool::Buffer& buffer) {
+    const auto& target = s.target;
+    const gfx::Size pixels(
+        ZanRemotePixelExtent(target.x(), target.width(), s.scale),
+        ZanRemotePixelExtent(target.y(), target.height(), s.scale));
+    gpu::SharedImageInfo info(
+        viz::SinglePlaneFormat::kBGRA_8888, pixels, gfx::ColorSpace::CreateSRGB(),
+        kTopLeft_GrSurfaceOrigin, kPremul_SkAlphaType,
+        gpu::SHARED_IMAGE_USAGE_DISPLAY_READ | gpu::SHARED_IMAGE_USAGE_WEBGPU_WRITE |
+            gpu::SHARED_IMAGE_USAGE_SCANOUT,
+        gpu::kZanUISharedImage);
+    buffer.image = images_->CreateSharedImage(info, gpu::kNullSurfaceHandle);
+    if (!buffer.image) {
+      Reject(s);
+      return false;
+    }
+    buffer.token = buffer.image->creation_sync_token();
+    return true;
+  }
+
   void SubmitNext(Surface& s) {
     if (s.NeedsBind() || !s.flow.ready() || (s.watch && s.watch->waiting()))
       return;
-    auto frame = s.flow.Start();
+    auto* buffer = s.pool.Acquire(
+        [&](Pool::Buffer& fresh) { return CreateBuffer(s, fresh); });
+    if (!buffer)
+      return;
+    auto& frame = s.flow.Start();
+    buffer->lease = frame.key;
     s.binding = frame.key;
     s.frame_target = s.target;
     s.frame_layout = s.layout;
-    Send(s, Action::kDraw, frame.key, std::move(frame.packet));
+    Send(Action::kDraw, frame.key, buffer, std::move(frame.packet));
   }
 
-  void Send(Surface& s, Action action, Lease key,
-            base::ReadOnlySharedMemoryRegion packet) {
-    auto& slot = s.slots[key.slot];
+  void Send(Action action, Lease key, Pool::Buffer* buffer,
+            base::ReadOnlySharedMemoryRegion packet,
+            bool retire_on_release = false) {
     auto f = gpu::mojom::ZanFrame::New();
     f->action = action;
-    f->mailbox = slot.image->mailbox();
+    f->mailbox = buffer ? buffer->image->mailbox() : gpu::Mailbox();
     f->epoch = key.epoch;
     f->generation = key.generation;
     f->serial = key.serial;
     f->surface = key.surface;
     f->slot = key.slot;
     f->packet = std::move(packet);
-    replies_.Add(this, f->client.InitWithNewPipeAndPassReceiver(), Reply{key, action});
-    std::vector<gpu::SyncToken> deps;
+    replies_.Add(this, f->client.InitWithNewPipeAndPassReceiver(),
+                 Reply{key, action, buffer ? buffer->id : 0, retire_on_release});
     if (action == Action::kUnbind) {
       // Unbind only touches encoder state, never a consumer's mailbox.
       channel_->SubmitZanFrame(std::move(f), {});
       return;
     }
-    if (slot.token.HasData())
-      deps.push_back(slot.token);
-    slot.token = channel_->SubmitZanFrame(std::move(f), std::move(deps));
-    slot.image->UpdateDestructionSyncToken(slot.token);
+    std::vector<gpu::SyncToken> deps;
+    if (buffer->token.HasData())
+      deps.push_back(buffer->token);
+    buffer->token = channel_->SubmitZanFrame(std::move(f), std::move(deps));
+    buffer->image->UpdateDestructionSyncToken(buffer->token);
   }
 
   Surface* ForReply(Reply reply) {
@@ -667,7 +675,13 @@ class RemoteHost final : public gpu::mojom::ZanFrameClient,
     auto* surface = ForReply(reply);
     if (!surface)
       return;
-    auto token = surface->slots[key.slot].token;
+    gpu::SyncToken token;
+    if (reply.action != Action::kUnbind) {
+      auto* buffer = surface->pool.FindInUse(reply.buffer_id, key);
+      if (!buffer)
+        return;
+      token = buffer->token;
+    }
     if (success && reply.action == Action::kDraw && !token.verified_flush()) {
       // Verification may issue synchronous IPC. Never block the UI on it.
       base::ThreadPool::PostTaskAndReplyWithResult(
@@ -685,7 +699,7 @@ class RemoteHost final : public gpu::mojom::ZanFrameClient,
   }
 
   void Resolve(Reply reply, bool success, bool settling, gpu::SyncToken token) {
-    auto [key, action] = reply;
+    auto [key, action, buffer_id, retire_on_release] = reply;
     if (key.epoch != epoch_)
       return;
     if (channel_->IsLost()) {
@@ -696,46 +710,60 @@ class RemoteHost final : public gpu::mojom::ZanFrameClient,
     if (!surface)
       return;
     auto& s = *surface;
-    if (action == Action::kDraw && !s.flow.Finish(key))
-      return;
-    auto& slot = s.slots[key.slot];
-    slot.token = token;
     if (action == Action::kUnbind) {
       s.unbinding = false;
       s.binding = {};
-      s.slots = {};
+      s.pool.Clear();
     } else if (action == Action::kRelease) {
+      if (!s.pool.ReleaseBuffer(buffer_id, key, token))
+        return;
       if (!success)
         s.dirty = true;
       if (s.dirty)
         s.ResetWatch();
-      if (!s.watch || !s.watch->DeferRelease(key))
+      if (retire_on_release && (!s.watch || !s.watch->DeferRelease(key)))
         api_->retire(key, !success);
+      SubmitNext(s);
     } else {
+      auto* buffer = s.pool.FindInUse(buffer_id, key);
+      if (!buffer)
+        return;
+      auto frame = s.flow.Finish(key);
+      if (!frame)
+        return;
+      buffer->token = token;
       if (!success) {
+        s.pool.ReleaseBuffer(buffer_id, key, token);
         LOG(ERROR) << "RemoteHost draw rejected epoch=" << epoch_;
         s.dirty = true;
         api_->retire(key, 1);
       } else if (s.dirty || !s.visible || !s.Showing() || !token.verified_flush()) {
         s.dirty = true;
-        Send(s, Action::kRelease, key, {});
+        Send(Action::kRelease, key, buffer, {}, /*retire_on_release=*/true);
       } else if (s.watch && s.watch->ticket() &&
-                 slot.ticket != s.watch->ticket()) {
+                 frame->ticket != s.watch->ticket()) {
         // The GPU still had to apply this delta, but its layout was replaced
         // while the request was in flight. Never install that texture.
-        Send(s, Action::kRelease, key, {});
+        Send(Action::kRelease, key, buffer, {}, /*retire_on_release=*/true);
       } else {
         auto res = viz::TransferableResource::Make(
-            slot.image, viz::TransferableResource::ResourceSource::kUI, slot.token);
+            buffer->image, viz::TransferableResource::ResourceSource::kUI,
+            buffer->token);
         res.synchronization_type =
             viz::TransferableResource::SynchronizationType::kGpuCommandsCompleted;
         s.layer.SetBounds(s.frame_target);
+        const bool watched = static_cast<bool>(s.watch);
         s.layer.SetTransferableResource(
-            res, base::BindOnce(&RemoteHost::Release, base::Unretained(this), key,
-                                slot.image), s.frame_target.size());
-        s.Shade(slot.shade);
-        if (s.watch && !s.NeedsBind())
-          s.watch->Begin(key, s.layer, slot);
+            res, base::BindOnce(&RemoteHost::Release, base::Unretained(this),
+                                buffer_id, key, buffer->image, watched),
+            s.frame_target.size());
+        // Metal has finished encoding. Only a presentation receipt still
+        // needs the lease. Viz keeps the image until its own release callback.
+        if (!watched)
+          api_->retire(key, 0);
+        s.Shade(frame->shade);
+        if (watched && !s.NeedsBind())
+          s.watch->Begin(key, s.layer, buffer->image, buffer->token, frame->ticket);
         s.layer.SchedulePaint(gfx::Rect(s.frame_target.size()));
         VLOG(1) << "RemoteHost queued frame epoch=" << epoch_
                 << " generation=" << key.generation << " serial=" << key.serial
@@ -749,7 +777,8 @@ class RemoteHost final : public gpu::mojom::ZanFrameClient,
     Schedule(s.NeedsBind() ? 0 : 8);
   }
 
-  void Release(Lease key, Image image, const gpu::SyncToken& token, bool lost) {
+  void Release(uint64_t buffer_id, Lease key, Image image,
+               bool retire_on_release, const gpu::SyncToken& token, bool lost) {
     if (token.HasData())
       image->UpdateDestructionSyncToken(token);
     if (key.epoch != epoch_)
@@ -758,12 +787,15 @@ class RemoteHost final : public gpu::mojom::ZanFrameClient,
     if (it == surfaces_.end() || !it->second.Accepts(key))
       return;
     auto& s = it->second;
+    auto* buffer = s.pool.FindInUse(buffer_id, key);
+    if (!buffer || buffer->image != image)
+      return;
     if (lost) {
       s.dirty = true;
       s.ResetWatch();
     }
-    s.slots[key.slot].token = token;
-    Send(s, Action::kRelease, key, {});
+    buffer->token = token;
+    Send(Action::kRelease, key, buffer, {}, retire_on_release);
   }
 
   const scoped_refptr<base::SingleThreadTaskRunner> ui_ =
