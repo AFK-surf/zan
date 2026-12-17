@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 """Mock host: exercise the production session adapter across two process lifetimes."""
-from cpp_host_harness import OVERLAY_DIR as ROOT, compile_and_run, extract_slice
+from cpp_host_harness import OVERLAY_DIR as ROOT, compile_and_run, extract_slice, upto
 from patch_sources import patch_source
 from store_io_test import HARNESS_CODE as STORE_MOCK
+from chromium_test_stubs import STD_INCLUDES
 
 SOURCE = (ROOT / "chrome/browser/ui/zan/zan_session_placement.cc").read_text()
 # Use the same in-memory base::Value and JSON codec as the store tests.
@@ -16,15 +17,8 @@ mock = r'''
 #include "chrome/browser/ui/zan/zan_essentials_policy.h"
 #include "chrome/browser/ui/zan/zan_pinned_tab_policy.h"
 #include "chrome/browser/ui/zan/zan_session_placement.h"
-#include <cassert>
-#include <cctype>
-#include <cstdlib>
-#include <functional>
-#include <memory>
+''' + STD_INCLUDES + r'''#include <cctype>
 #include <sstream>
-#include <set>
-#include <utility>
-#include <vector>
 using std::string;
 ''' + values + r'''
 struct JSONReader {
@@ -107,10 +101,6 @@ service_patch = patch_source("chrome/browser/sessions/session_service_base.cc")
 restore_patch = patch_source("chrome/browser/sessions/session_restore.cc")
 sidebar = (ROOT / "chrome/browser/ui/zan/zan_invar_sidebar.cc").read_text()
 # Execute the emitted journal commands. Reset clears all incremental commands.
-def upto(source, start, end, keep_start=True):
-    """The text from `start` (kept or not) to just before `end`, both C++ in the patch's post-image."""
-    tail = source.split(start, 1)[1].split(end, 1)[0]
-    return start + tail if keep_start else tail
 tab_rebuild = upto(service_patch, "sessions::CreateSetTabWindowCommand(window_id, session_id));", "\n\n  const int current_index", False)
 window_rebuild = upto(service_patch, "  if (auto space = zan::SerializedWindowSpace(browser)", "  windows_to_track->insert(")
 import_placements = sidebar.split("void ZanInvarSidebar::ImportSessionPlacements()", 1)[1].split("void ZanInvarSidebar::OnSessionRestored", 1)[0]

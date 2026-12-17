@@ -43,6 +43,7 @@ Evidence tier: Mock host (source taken from production, Chromium mocked).
 import sys
 
 from cpp_host_harness import ZAN_DIR, compile_and_run, extract_braced, extract_slice
+from chromium_test_stubs import STD_INCLUDES
 
 SRC = (ZAN_DIR / "zan_peek_widget.cc").read_text(encoding="utf-8")
 
@@ -54,17 +55,7 @@ def take(start: str, end: str = "\n}\n") -> str:
 LIFE = r"""
 #include "chrome/browser/ui/zan/zan_peek_motion_policy.h"
 namespace pm = zan::peek_motion;
-#include <algorithm>
-#include <cmath>
-#include <cstdint>
-#include <cstdio>
-#include <cstdlib>
-#include <functional>
-#include <memory>
-#include <optional>
-#include <string>
-#include <utility>
-#include <vector>
+""" + STD_INCLUDES + r"""#include <cmath>
 
 #define FROM_HERE 0
 #define BUILDFLAG(x) 0
@@ -673,15 +664,7 @@ int main() {
 }
 """
 
-MOTION = r"""
-#include <cmath>
-#include <cstdint>
-#include <cstdio>
-#include <cstdlib>
-#include <functional>
-#include <memory>
-#include <utility>
-#include <vector>
+MOTION = STD_INCLUDES + r"""#include <cmath>
 
 #include "chrome/browser/ui/zan/zan_peek_motion_policy.h"
 

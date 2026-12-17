@@ -53,21 +53,7 @@ PUSH = take(SIDEBAR_CC, "void ZanInvarSidebar::PushSnapshot()", "std::string Zan
 WATCH = take(SIDEBAR_CC, "// Whether the strip a batch runs on still stands", "class ZanSnapshotBatchGuard")
 BATCH = WATCH + take(SIDEBAR_CC, "void ZanInvarSidebar::CloseTabForUser", "// Tab Tear-off (`detachTabToNewWindow`")
 
-HARNESS = r"""
-#include <algorithm>
-#include <cassert>
-#include <chrono>
-#include <cstdio>
-#include <cstdlib>
-#include <functional>
-#include <map>
-#include <memory>
-#include <optional>
-#include <set>
-#include <string>
-#include <utility>
-#include <variant>
-#include <vector>
+HARNESS = stubs.STD_INCLUDES + r"""#include <chrono>
 #include "chrome/browser/ui/zan/zan_tab_batch_policy.h"
 #include "chrome/browser/ui/zan/zan_toast_policy.h"
 #include "chrome/browser/ui/zan/zan_win_layout_policy.h"

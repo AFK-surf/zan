@@ -20,6 +20,7 @@ and verifies:
 """
 
 from cpp_host_harness import REPO_ROOT as ROOT, ZAN_DIR, compile_and_run, extract_slice
+from chromium_test_stubs import STD_INCLUDES
 
 HOOKS_CC = (ZAN_DIR / "zan_hooks.cc").read_text(encoding="utf-8")
 SHELL_VIEW_CC = (ZAN_DIR / "zan_shell_view.cc").read_text(encoding="utf-8")
@@ -56,15 +57,7 @@ def build_cpp_source() -> str:
     )
 
     return f"""
-#include <cstdint>
-#include <cstdlib>
-#include <functional>
-#include <iostream>
-#include <map>
-#include <string>
-#include <string_view>
-#include <utility>
-#include <vector>
+{STD_INCLUDES}#include <string_view>
 
 class BrowserWindowInterface {{}};
 

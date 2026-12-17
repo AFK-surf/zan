@@ -5,6 +5,7 @@ import subprocess
 import tempfile
 
 from cpp_host_harness import cxx_command
+from chromium_test_stubs import STD_INCLUDES
 
 repo = Path(__file__).resolve().parents[2]
 overlay = repo / "engine/overlay/chrome/browser/ui/zan"
@@ -15,19 +16,9 @@ def section(start, end):
     return source[source.index(start):source.index(end, source.index(start))]
 
 
-cpp = r'''
-#include <algorithm>
-#include <atomic>
-#include <string>
+cpp = STD_INCLUDES + r'''#include <atomic>
 #include <string_view>
-#include <cassert>
 #include <compare>
-#include <cstdint>
-#include <functional>
-#include <memory>
-#include <optional>
-#include <utility>
-#include <vector>
 #include "zan_diag_abi.h"
 
 int64_t ticks = 1, dispatch_us = 0;

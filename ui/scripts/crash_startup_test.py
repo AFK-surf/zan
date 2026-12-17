@@ -9,6 +9,7 @@ import tempfile
 from cpp_host_harness import cxx_command
 from patch_sources import patch_source
 from store_io_test import HARNESS_CODE
+from chromium_test_stubs import STD_INCLUDES
 
 ROOT = Path(__file__).resolve().parents[2]
 OVERLAY = ROOT / "engine/overlay"
@@ -69,21 +70,11 @@ values = values.replace("  std::optional<bool> FindBool", """
   }
   std::optional<bool> FindBool""")
 
-mock = r'''
-#include <algorithm>
-#include <cassert>
-#include <deque>
+mock = STD_INCLUDES + r'''#include <deque>
 #include <filesystem>
 #include <fstream>
-#include <functional>
 #include <list>
-#include <map>
-#include <memory>
-#include <optional>
 #include <sstream>
-#include <string>
-#include <utility>
-#include <vector>
 #include "chrome/browser/ui/zan/zan_crash_history.h"
 using std::string;
 #define FROM_HERE 0

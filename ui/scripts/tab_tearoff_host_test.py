@@ -35,37 +35,14 @@ TEAROFF_IMPL = take(
 )
 
 HARNESS = (
-    r"""
-#include <algorithm>
-#include <cassert>
-#include <cstdio>
-#include <cstdlib>
-#include <functional>
-#include <iostream>
-#include <map>
-#include <memory>
-#include <optional>
-#include <set>
-#include <string>
-#include <tuple>
-#include <utility>
-#include <variant>
-#include <vector>
+    stubs.STD_INCLUDES + r"""#include <tuple>
 
 #include "chrome/browser/ui/zan/zan_profile_gate.h"
 #include "chrome/browser/ui/zan/zan_tab_batch_policy.h"
 #include "chrome/browser/ui/zan/zan_tab_tearoff_policy.h"
 
 namespace {
-int g_checks = 0;
-void Check(bool ok, const char* msg) {
-  ++g_checks;
-  if (!ok) {
-    std::cerr << "TAB_TEAROFF_HOST_FAIL: " << msg << "\n";
-    std::exit(1);
-  }
-}
-}  // namespace
+""" + stubs.checker("TAB_TEAROFF_HOST_FAIL") + r"""}  // namespace
 
 #define FROM_HERE 0
 

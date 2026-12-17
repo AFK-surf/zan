@@ -18,6 +18,7 @@ real `zan_toast_policy.h`, verifying:
 import sys
 
 from cpp_host_harness import ZAN_DIR, compile_and_run, extract_slice as take
+from chromium_test_stubs import STD_INCLUDES
 
 TOAST_CC = (ZAN_DIR / "zan_toast_widget.cc").read_text(encoding="utf-8")
 
@@ -31,15 +32,7 @@ PUSH_FN = take(
 
 def make_harness() -> str:
     return f"""
-#include <cassert>
-#include <cstdint>
-#include <iostream>
-#include <map>
-#include <optional>
-#include <sstream>
-#include <string>
-#include <utility>
-#include <variant>
+{STD_INCLUDES}#include <sstream>
 
 #include "chrome/browser/ui/zan/zan_toast_policy.h"
 

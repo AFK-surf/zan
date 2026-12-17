@@ -1,5 +1,14 @@
 """Small C++ fixtures for Python host tests. Insert BASE_* inside namespace base."""
 
+# The standard headers a host harness starts from (one copy, so harnesses list only what they add to it).
+STD_INCLUDES = "".join(
+    f"#include <{h}>\n"
+    for h in (
+        "algorithm", "cassert", "cstdint", "cstdio", "cstdlib", "functional", "iostream", "map", "memory",
+        "optional", "set", "string", "utility", "variant", "vector",
+    )
+)
+
 EXPECT = r"""
 namespace {
 int g_assertions = 0;
@@ -12,6 +21,19 @@ void Expect(bool cond, const char* msg) {
 }
 }  // namespace
 """
+
+
+
+def checker(fail: str) -> str:
+    """`Check(ok, msg)`: counts into `g_checks` and exits 1 printing (std::cerr) `<fail>: <msg>` (place inside a namespace)."""
+    return (
+        "int g_checks = 0;\n"
+        "void Check(bool ok, const char* msg) {\n"
+        "  ++g_checks;\n"
+        f'  if (!ok) {{ std::cerr << "{fail}: " << msg << "\\n"; std::exit(1); }}\n'
+        "}\n"
+    )
+
 
 BASE_NO_DESTRUCTOR = r"""
 template <class T>

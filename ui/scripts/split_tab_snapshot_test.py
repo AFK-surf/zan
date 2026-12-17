@@ -2,6 +2,7 @@
 """C++20 offline test for ZanInvarSidebar PushSnapshot() splitId serialization."""
 
 from cpp_host_harness import ZAN_DIR, compile_and_run
+from chromium_test_stubs import STD_INCLUDES
 
 SIDEBAR = ZAN_DIR / "zan_invar_sidebar.cc"
 PEEK = ZAN_DIR / "zan_peek_widget.cc"
@@ -53,16 +54,7 @@ loop_start = SOURCE.index("      const int active_index = model->active_index();
 loop_end = SOURCE.index("    }\n  }\n\n  snap.Set(\"activeTabId\"", loop_start)
 loop_snippet = SOURCE[loop_start:loop_end]
 
-PROGRAM = r"""
-#include <cassert>
-#include <iostream>
-#include <map>
-#include <optional>
-#include <set>
-#include <string>
-#include <utility>
-#include <vector>
-
+PROGRAM = STD_INCLUDES + r"""
 namespace base {
 struct DictValue;
 struct ListValue;

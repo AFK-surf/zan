@@ -15,19 +15,12 @@ import pathlib
 import tempfile
 
 import chromium_test_stubs as stubs
-from cpp_host_harness import REPO_ROOT as ROOT, compile_and_run
+from cpp_host_harness import REPO_ROOT as ROOT, compile_and_run, upto
 from patch_sources import patch_source
 
 VTS = "chrome/browser/ui/views/frame/vertical_tab_strip_region_view.cc"
 LAYOUT = "chrome/browser/ui/views/frame/layout/browser_view_tabbed_layout_impl.cc"
 BROWSER_VIEW = "chrome/browser/ui/views/frame/browser_view.cc"
-
-
-def upto(source, start, end, keep_start=True):
-    """The text from `start` (kept or not) to just before `end`: C++ of a patch's post-image, `start` unique in it."""
-    assert source.count(start) == 1, f"{start!r} must occur once"
-    tail = source.split(start, 1)[1].split(end, 1)[0]
-    return start + tail if keep_start else tail
 
 
 def extract_helper_methods() -> str:
@@ -582,16 +575,7 @@ def run_flyout_region_probe(td: pathlib.Path) -> None:
     win_src = (ROOT / "engine/overlay/chrome/browser/ui/zan/zan_invar_view_win.cc").read_text(encoding="utf-8")
     region_h = (ROOT / "engine/overlay/chrome/browser/ui/zan/zan_win_flyout_region.h").read_text(encoding="utf-8")
     body = win_src[win_src.index("struct FlyoutRgnState"):win_src.index("void PositionChildHwnd")]
-    probe = r'''
-#include <algorithm>
-#include <cassert>
-#include <cstdint>
-#include <cstdio>
-#include <map>
-#include <optional>
-#include <utility>
-#include <vector>
-
+    probe = stubs.STD_INCLUDES + r'''
 namespace base {
 ''' + stubs.BASE_NO_DESTRUCTOR + r'''
 }  // namespace base
@@ -933,13 +917,8 @@ def run_post_layout_radii_timing_probe(td: pathlib.Path) -> None:
     bounds_changed = sidebar_src.split("void ZanInvarSidebar::OnHostBoundsChanged()", 1)[1]
     dirty_start = bounds_changed.index("      if (legacy_snapshot_dirty_) {")
     dirty_replay = bounds_changed[dirty_start:bounds_changed.index(" else {", dirty_start)]
-    probe = r'''
-#include <algorithm>
-#include <array>
-#include <cassert>
+    probe = stubs.STD_INCLUDES + r'''#include <array>
 #include <cmath>
-#include <cstdio>
-#include <optional>
 #include "chrome/browser/ui/zan/zan_sidebar_mode_policy.h"
 #include "chrome/browser/ui/zan/zan_win_layout_policy.h"
 
@@ -1453,18 +1432,7 @@ def run_child_hwnd_serializer_probe(td: pathlib.Path) -> None:
     legacy = patch_source("content/browser/renderer_host/legacy_render_widget_host_win.cc")
     renderer_move = upto(legacy, "  HWND parent = GetParent();", "  if (!ref)")
     detach_part = win_src[win_src.index("void DetachInvarNativeViewPlatform("):win_src.index("void FocusInvarNativeViewPlatform(")]
-    probe = r'''
-#include <algorithm>
-#include <cassert>
-#include <cmath>
-#include <cstdint>
-#include <cstdio>
-#include <functional>
-#include <map>
-#include <optional>
-#include <string>
-#include <utility>
-#include <vector>
+    probe = stubs.STD_INCLUDES + r'''#include <cmath>
 
 #include "chrome/browser/ui/zan/zan_invar_abi.h"
 #include "chrome/browser/ui/zan/zan_popup.h"
@@ -2036,15 +2004,7 @@ def run_input_subclass_probe(td: pathlib.Path) -> None:
     body = win_src[win_src.index("struct ChildInputConfig"):win_src.rindex("void PositionChildHwnd(views::NativeViewHost* host,")]
     body += win_src[win_src.index("void SetInvarPopupShortcutTarget("):win_src.index("void NotifyMemberWindowRaisedPlatform(")]
     body += win_src[win_src.index("void SetInvarChildBlurCallback("):win_src.index("bool AttachInvarNativeViewPlatform(")]
-    probe = r'''
-#include <cassert>
-#include <cstdint>
-#include <map>
-#include <functional>
-#include <optional>
-#include <utility>
-#include <vector>
-
+    probe = stubs.STD_INCLUDES + r'''
 #include "chrome/browser/ui/zan/zan_win_layout_policy.h"
 #include "chrome/browser/ui/zan/zan_popup.h"
 
@@ -2388,13 +2348,9 @@ def run_zen_curve_continuity_probe(td: pathlib.Path) -> None:
     s2 = apply_src.index("double InvertZanShortExpandTween")
     e2 = apply_src.index("\n\n// The opacity of the vertical tab strip background", s2)
     helpers = apply_src[s2:e2]
-    probe = r'''
-#include <algorithm>
-#include <array>
-#include <cassert>
+    probe = stubs.STD_INCLUDES + r'''#include <array>
 #include <cmath>
 #include <cstddef>
-#include <cstdio>
 
 namespace gfx {
 struct Tween {
@@ -2505,15 +2461,9 @@ def run_toggle_sidebar_probe(td: pathlib.Path) -> None:
         "ZanVtsHelper::", "Harness::")
     dock_target = upto(apply_src, "        const int target_width = zan::IsShellEnabled()",
                        "\n        if (last_vertical_tab_strip_width_ > target_width) {")
-    probe = prelude + r"""
-#include <algorithm>
-#include <array>
+    probe = prelude + stubs.STD_INCLUDES + r"""#include <array>
 #include <cmath>
 #include <cstddef>
-#include <functional>
-#include <map>
-#include <memory>
-#include <vector>
 
 struct ProbeLogSink {
   template <class T>
@@ -3340,19 +3290,7 @@ def run_flyout_present_now_probe(td: pathlib.Path) -> None:
     on_bounds = sidebar_src[sidebar_src.index("void ZanInvarSidebar::OnHostBoundsChanged()"):sidebar_src.index("void ZanInvarSidebar::SetFlyoutCornerRadii(")]
     on_composed = sidebar_src[sidebar_src.index("void ZanInvarSidebar::OnComposed(bool composed)"):sidebar_src.index("// static\nbase::DictValue ZanInvarSidebar::BuildOverlayPayloadDict(")]
 
-    probe = r'''
-#include <algorithm>
-#include <cassert>
-#include <cmath>
-#include <cstdint>
-#include <cstdio>
-#include <functional>
-#include <map>
-#include <memory>
-#include <optional>
-#include <string>
-#include <utility>
-#include <vector>
+    probe = stubs.STD_INCLUDES + r'''#include <cmath>
 
 #define BUILDFLAG(X) BUILDFLAG_##X
 #define BUILDFLAG_IS_WIN 1

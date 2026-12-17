@@ -6,6 +6,7 @@ import subprocess
 from tempfile import TemporaryDirectory
 
 from cpp_host_harness import ZAN_DIR, cxx_command, cxx_compiler, exe_name, extract_slice, sanitizer_flags
+from chromium_test_stubs import STD_INCLUDES
 
 SRC = (ZAN_DIR / "zan_invar_sidebar.cc").read_text()
 rpc = extract_slice(SRC, '  if (method == "setPref")', '  if (method == "setSidebarWidth")')
@@ -13,13 +14,7 @@ key = re.search(r'constexpr char kTopToolbarVisiblePref\[\] = "[^"]+";', SRC)
 
 HARNESS = r"""
 #include "zan_little_zan_policy.h"
-#include <cassert>
-#include <fstream>
-#include <functional>
-#include <map>
-#include <optional>
-#include <string>
-#include <vector>
+""" + STD_INCLUDES + r"""#include <fstream>
 using std::string;
 using zan::kLittleZanExternalLinks;
 namespace base { struct Value { template<class T> explicit Value(T) {} }; }

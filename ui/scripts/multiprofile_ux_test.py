@@ -54,21 +54,7 @@ SHELL_VIEW_SRC = (ZAN_DIR / "zan_shell_view.cc").read_text(encoding="utf-8")
 
 
 HARNESS_CODE = (
-    r"""
-#include <algorithm>
-#include <cassert>
-#include <cstdint>
-#include <cstdlib>
-#include <functional>
-#include <iostream>
-#include <map>
-#include <memory>
-#include <optional>
-#include <set>
-#include <string>
-#include <utility>
-#include <vector>
-
+    stubs.STD_INCLUDES + r"""
 #include "chrome/browser/ui/zan/zan_frame_drag_policy.h"
 #include "chrome/browser/ui/zan/zan_frame_theme_policy.h"
 #include "chrome/browser/ui/zan/zan_sidebar_mode_policy.h"
@@ -1544,16 +1530,7 @@ def run_overlay_focus_subclass_probe(cxx: str) -> None:
     ).rsplit("  base::WeakPtr<ZanOverlayWidget>", 1)[0]
     probe_src = (
         r"""#include <cstdint>
-#include <cstdio>
-#include <cstdlib>
-#include <functional>
-#include <map>
-#include <memory>
-#include <optional>
-#include <set>
-#include <string>
-#include <vector>
-
+""" + stubs.STD_INCLUDES + r"""
 #include "chrome/browser/ui/zan/zan_invar_abi.h"
 #include "chrome/browser/ui/zan/zan_win_layout_policy.h"
 
@@ -2975,16 +2952,7 @@ def run_toast_widget_abi_and_teardown_probe(cxx: str) -> None:
     bounds_start = toast_cc.index("void ZanToastWidget::OnWidgetBoundsChanged")
     bounds_end = toast_cc.index("\n}", bounds_start) + 2
     probe_src = (
-        r"""
-#include <algorithm>
-#include <cstdio>
-#include <cstdlib>
-#include <cstring>
-#include <memory>
-#include <optional>
-#include <string>
-#include <utility>
-#include <vector>
+        stubs.STD_INCLUDES + r"""#include <cstring>
 #include "chrome/browser/ui/zan/zan_invar_abi.h"
 #define FROM_HERE 0
 #define BUILDFLAG(x) 0
@@ -3166,15 +3134,7 @@ def run_copy_url_shortcut_routing_probe(cxx: str) -> None:
     end = shell_cc.index('  if (!overlay_) {', start)
     copy_block = shell_cc[start:end]
     probe_src = (
-        r"""
-#include <cassert>
-#include <cstdio>
-#include <functional>
-#include <memory>
-#include <optional>
-#include <string>
-#include <utility>
-#include "chrome/browser/ui/zan/zan_toast_policy.h"
+        stubs.STD_INCLUDES + r"""#include "chrome/browser/ui/zan/zan_toast_policy.h"
 
 #define BUILDFLAG(x) x
 #ifndef IS_ANDROID

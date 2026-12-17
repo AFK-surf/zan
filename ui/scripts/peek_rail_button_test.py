@@ -9,6 +9,7 @@ click, View::HandleAccessibleAction's press and release), with ASan/UBSan
 import sys
 
 from cpp_host_harness import ZAN_DIR, compile_and_run, extract_slice
+from chromium_test_stubs import STD_INCLUDES
 
 SRC = (ZAN_DIR / "zan_peek_widget.cc").read_text(encoding="utf-8")
 
@@ -17,16 +18,7 @@ def take(start: str, end: str = "\n}\n") -> str:
     return extract_slice(SRC, start, end, include_end=True)
 
 
-PRELUDE = r'''
-#include <cstdint>
-#include <cstdio>
-#include <cstdlib>
-#include <functional>
-#include <memory>
-#include <optional>
-#include <string>
-#include <string_view>
-#include <utility>
+PRELUDE = STD_INCLUDES + r'''#include <string_view>
 
 #include "base/memory/weak_ptr.h"
 #include "chrome/browser/ui/zan/zan_peek_rail_policy.h"

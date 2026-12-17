@@ -5,22 +5,15 @@ import subprocess
 import tempfile
 
 from cpp_host_harness import cxx_command
+from chromium_test_stubs import STD_INCLUDES
 
 repo = Path(__file__).resolve().parents[2]
 source_dir = repo / 'engine/overlay/chrome/browser/ui/zan'
 src = (source_dir / 'zan_ui_watchdog.cc').read_text()
 def section(a,b):
     return src[src.index(a):src.index(b)]
-cpp = r'''
-#include <algorithm>
-#include <atomic>
-#include <cassert>
+cpp = STD_INCLUDES + r'''#include <atomic>
 #include <compare>
-#include <cstdio>
-#include <utility>
-#include <functional>
-#include <optional>
-#include <vector>
 #include "zan_diag_abi.h"
 using namespace std;
 int64_t now_us=100, preenqueue_delay=0, postreturn_delay=0;

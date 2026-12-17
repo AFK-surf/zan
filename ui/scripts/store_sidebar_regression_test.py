@@ -20,17 +20,8 @@ HARNESS_CODE = (
     r"""
 #include "chrome/browser/ui/zan/zan_profile_gate.h"
 #include "chrome/browser/ui/zan/zan_sidebar_dismiss_policy.h"
-#include <cmath>
-#include <cstdlib>
-#include <iostream>
+""" + stubs.STD_INCLUDES + r"""#include <cmath>
 #include <limits>
-#include <map>
-#include <memory>
-#include <optional>
-#include <set>
-#include <string>
-#include <utility>
-#include <vector>
 
 using std::string;
 using zan::RemapLegacySpaceId;
