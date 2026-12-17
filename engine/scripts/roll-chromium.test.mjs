@@ -102,6 +102,31 @@ test("edit an expanded commit and export twice, keeping domain/file order, full 
   assert.equal(notes.filter(s => s.startsWith("already applied:")).length, 2);
 });
 
+test("export preserves a sibling's mixed U3/U26 hunks and the domain preamble", async t => {
+  const { src, root, base, run, patches } = fixture(t);
+  put(src, guard, source.replace("show();", "guard();").replace("// line 72", "close();"));
+  const hunks = width => git(src, "diff", "--full-index", `-U${width}`, "--", guard).split(/^(?=@@ )/m);
+  const [header, first] = hunks(3);
+  const original = "Menu changes.\n\n" + header + first + hunks(26)[2];
+  const menuBlock = patches()[1].split(/^(?=diff --git )/m)[1];
+  put(root, domains[1], original + menuBlock);
+  git(src, "restore", ".");
+  run(["expand", "--base", base, "--branch", "edit"]);
+  git(src, "switch", "edit");
+  put(src, menu, source.replace("show();", "openMenu();"));
+  git(src, "commit", "-a", "--amend", "--no-edit");
+  const refreshed = git(src, "diff", "--full-index", "-U5", "HEAD^", "HEAD", "--", menu);
+  const tree = git(src, "rev-parse", "HEAD^{tree}").trim();
+  git(src, "switch", "upstream");
+  for (let i = 0; i < 2; i++) {
+    assert.equal(run(["export", "--base", base, "--head", "edit"]), tree);
+    assert.equal(patches()[1], original + refreshed);
+    await applyToTree(root, src, () => {});
+    git(src, "add", "-A");
+    assert.equal(git(src, "write-tree").trim(), tree);
+  }
+});
+
 test("3-way replay merges a change inside the old hunk context, writes and cold-verifies the target tree", async t => {
   const { src, root, base, roll, commit, patches } = fixture(t);
   const before = patches();
@@ -130,6 +155,7 @@ test("a conflict names its exact domain and files and includes commits touching 
   put(src, menu, "// upstream\n" + source);
   const related = commit("Cocoa menu plumbing");
   put(src, guard, source.replace("show();", "launch();"));
+  put(src, "ui/shortcut.cc", "show();\n");
   const to = commit("Replace menu entry point");
   put(src, "scratch", "uncommitted\n");
   git(src, "add", "scratch");
@@ -143,6 +169,7 @@ test("a conflict names its exact domain and files and includes commits touching 
   assert.ok(commands.includes("merge-tree"));
   assert.ok(!commands.includes("worktree"));
   assert.equal(r.status, "conflict");
+  assert.deepEqual(r.addedPaths, ["ui/shortcut.cc"]);
   assert.equal(r.from, base);
   assert.equal(r.conflict.patch, domains[1]);
   assert.deepEqual(r.conflict.files, [guard]);
@@ -197,10 +224,12 @@ test("an upstream-absorbed domain stops for review instead of silently dropping 
   const { src, root, roll, commit, patches } = fixture(t);
   const before = patches();
   git(src, "apply", path.join(root, domains[0]));
+  put(src, "ui/shortcut.cc", "show();\n");
   const to = commit("Adopt frame visibility upstream");
   const worktrees = git(src, "worktree", "list", "--porcelain");
   const r = roll(to, ["--write"], 2);
   assert.equal(r.status, "empty");
+  assert.deepEqual(r.addedPaths, ["ui/shortcut.cc"]);
   assert.equal(r.conflict.patch, domains[0]);
   assert.deepEqual(r.conflict.files, []);
   assert.equal(r.upstream.commits[0].sha, to);
