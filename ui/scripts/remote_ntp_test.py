@@ -61,10 +61,11 @@ bool AttachInvarNativeViewPlatform(Host*, void*, bool) { return true; }
 void DetachInvarNativeViewPlatform(Host*, void*) {}
 void SetEmptyNtpMountedForView(void*, bool) {}
 void FocusInvarNativeViewPlatform(Host*, void*) {}
-void SyncInvarNativeViewBoundsPlatform(Host*, void*, int, int, bool) {}
-constexpr int kZanInsetCornerRadius = 12;
+void SyncInvarNativeViewBoundsPlatform(Host*, void*, int top, int bottom, bool flyout) {
+  assert(top == 0 && bottom == 0 && !flyout);
+}
 void SyncRemoteLayer(ZanInvarLoader* owner, int id, Host* host, int r) {
-  assert(owner->view && id == 1 && r == (host ? 12 : 0));
+  assert(owner->view && id == 1 && r == 0);
   if (owner == &remote) remote.layers += host ? 1 : -1;
 }
 struct ZanEmptyNtpController {
@@ -82,7 +83,7 @@ struct ZanEmptyNtpController {
   struct Callback {
     operator bool() const { return false; }
     bool Run(bool = false) { return false; }
-  } mount_changed_, is_fullscreen_;
+  } mount_changed_;
   void SyncMount();
   void SyncBounds();
   bool Unmount(bool = false);

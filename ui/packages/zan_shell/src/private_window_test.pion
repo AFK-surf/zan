@@ -409,7 +409,18 @@ test "private window look: Arc's Incognito sidebar at 180, 240 and 280pt, always
   })
 }
 
-test "private window look: the address panel and the blank page stay dark under a light system, the page on Arc's canvas" {
+fn pw_check_blank_frame(t : ui::Tester) -> Unit {
+  guard t.query(view::Role::Region, label="New Tab") is Some(page) else { abort("no blank page") }
+  let mut flat = false
+  for d in t.drawn() {
+    if d.ground == shell_ui::SHELL_PRIVATE_FRAME && d.w >= page.rect.2 - 1.0 && d.h >= page.rect.3 - 1.0 {
+      flat = true
+    }
+  }
+  debug_assert(flat, "the blank page shares the private window frame color")
+}
+
+test "private window look: the address panel stays dark and the blank page matches the frame from first draw" {
   with_zan_test_globals(fn() {
     for kind in ["overlay", "ntp"] {
       let root_of : signals::Ref[Option[view::View]] = signals::ref_new(None)
@@ -426,15 +437,14 @@ test "private window look: the address panel and the blank page stay dark under 
         "{\"isOffTheRecord\":true,\"darkMode\":false,\"activeProfileId\":\"Default\",\"activeSpaceId\":\"sp-1\",\"activeTabId\":-1,\"activeUrl\":\"\",\"activeIsPlaceholder\":true," +
         "\"spaces\":[{\"id\":\"sp-1\",\"name\":\"Work\",\"profileId\":\"Default\"}],\"tabs\":[]" + ov + "}",
       ))
+      if kind == "ntp" {
+        t.draw()
+        pw_check_blank_frame(t)
+      }
       t.run_for(400.0)
       guard root_of.v is Some(root) else { abort("no root") }
       debug_assert(signals::untracked(fn() { lg::is_dark_in(root) }), kind + ": dark under a light system")
-      if kind == "ntp" {
-        guard t.query(view::Role::Region, label="New Tab") is Some(page) else { abort("no blank page") }
-        let mut flat = false
-        for d in t.drawn() { if d.ground == shell_ui::SHELL_PRIVATE_CANVAS && d.w >= page.rect.2 - 1.0 && d.h >= page.rect.3 - 1.0 { flat = true } }
-debug_assert(flat, "the blank page is Arc's #25262A canvas")
-      }
+      if kind == "ntp" { pw_check_blank_frame(t) }
       debug_assert(t.contrast_faults().length() == 0, kind + ": " + t.contrast_faults().join("; "))
       debug_assert(t.fanout_faults().length() == 0, kind + " fan-out: " + t.fanout_faults().join("; "))
       t.dispose()

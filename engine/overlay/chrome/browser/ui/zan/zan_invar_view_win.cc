@@ -604,7 +604,7 @@ void PositionChildHwnd(views::NativeViewHost* host,
     }
     if (px.w > 0 && px.h > 0) {
       desired.placement.visible = true;
-      // The NTP uses the same rounded clip and DPI math as a flyout, but
+      // The windowed NTP uses the same DPI math as a flyout, but
       // belongs to the page. Never include it in sidebar re-raises.
       desired.placement.flyout = flyout_active && !desired.empty_page;
       desired.placement.x = px.x;
@@ -955,12 +955,12 @@ void SyncInvarNativeViewBoundsPlatform(views::NativeViewHost* host,
 
 void SyncEmptyNtpBoundsPlatform(views::NativeViewHost* host,
                                 void* native_view,
-                                int radius_dip,
                                 int topbar_bottom_dip) {
-  PositionChildHwnd(host, static_cast<HWND>(native_view), radius_dip,
-                    radius_dip, /*flyout_active=*/radius_dip > 0,
-                    /*force_raise=*/false, /*coverage=*/false,
-                    topbar_bottom_dip);
+  views::Widget* widget = host ? host->GetWidget() : nullptr;
+  const bool fullscreen = widget && widget->IsFullscreen();
+  PositionChildHwnd(host, static_cast<HWND>(native_view), 0, 0,
+                    /*flyout_active=*/!fullscreen, /*force_raise=*/false,
+                    /*coverage=*/false, fullscreen ? 0 : topbar_bottom_dip);
 }
 
 WinFlyoutPresentProbeState QueryWinFlyoutPresentStatePlatform(

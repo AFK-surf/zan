@@ -22,59 +22,14 @@ namespace zan {
 
 class ZanCornerMaskView;
 
-// Lightweight click-through, a11y-invisible empty-window canvas card painted
-// in the exact active inset rect of MultiContentsView while the active tab is
-// the invisible empty-window placeholder (and Route D is not hiding the Host).
-// On Aura solid frames, ZanInsetCornerMasks sits above it to draw the smooth
-// 10 DIP AA corners and 0 3px 8px shadow; on macOS or custom image themes it
-// paints its own 10 DIP anti-aliased rounded surface.
-class ZanEmptyCanvasView : public views::View {
-  METADATA_HEADER(ZanEmptyCanvasView, views::View)
-
- public:
-  ZanEmptyCanvasView();
-  ZanEmptyCanvasView(const ZanEmptyCanvasView&) = delete;
-  ZanEmptyCanvasView& operator=(const ZanEmptyCanvasView&) = delete;
-  ~ZanEmptyCanvasView() override = default;
-
-  void UpdatePaintState(SkColor surface_color,
-                        float visual_radius,
-                        bool use_aa_corner_mask,
-                        SkColor shadow_frame_color = SK_ColorTRANSPARENT);
-  void SetFrameTheme(std::optional<FrameThemeSpec> theme);
-  void SchedulePaintIfTextured();
-  void OnBoundsChanged(const gfx::Rect& previous_bounds) override;
-  void SetCardRectInView(const InsetRect& card_in_view);
-
-  SkColor surface_color() const { return surface_color_; }
-  float visual_radius() const { return visual_radius_; }
-  bool use_aa_corner_mask() const { return use_aa_corner_mask_; }
-  const InsetRect& card_in_view() const { return card_in_view_; }
-
-  void OnPaint(gfx::Canvas* canvas) override;
-
- private:
-  std::optional<FrameThemeSpec> theme_;
-  gfx::Point last_paint_origin_;
-  gfx::Size last_paint_window_size_;
-  bool has_painted_theme_ = false;
-  SkColor surface_color_ = SK_ColorTRANSPARENT;
-  SkColor shadow_frame_color_ = SK_ColorTRANSPARENT;
-  InsetRect card_in_view_{};
-  float visual_radius_ = kZanInsetCornerRadius;
-  bool use_aa_corner_mask_ = false;
-};
-
 // Manages the 8 LAYER_TEXTURED pieces drawn around the single active web pane
 // of MultiContentsView (above the pane, below LensOverlay): 4 corner tiles that
 // paint the frame colour outside the card's rounded corner, and 4 gutter strips
 // between them. All 8 carry the card shadow. They are click-through, invisible
 // to accessibility, and repaint only on resize or Space/theme colour change.
 //
-// The pieces watch both the active ContentsWebView and the optional
-// ZanEmptyCanvasView: they paint whenever either is visible (real page or
-// empty-window canvas card) and paint nothing when both are hidden (e.g.
-// Route D member Profile active over the Host).
+// Observe both views so the pieces and the bar cutout disappear as soon as
+// the empty backdrop appears, even if the layout is unchanged.
 class ZanInsetCornerMasks : public views::ViewObserver {
  public:
   static constexpr size_t kCornerCount = 4;
@@ -91,9 +46,6 @@ class ZanInsetCornerMasks : public views::ViewObserver {
   // lens_overlay_view_ so z-order sits above web panes and below LensOverlay.
   void AttachToHost(views::View* host);
 
-  // Observes the empty-window canvas card so corner masks and card shadow stay
-  // active when the empty canvas card is shown in place of a hidden placeholder
-  // ContentsWebView, and hide when both are hidden (Route D).
   void SetEmptyCanvasView(views::View* empty_canvas);
 
   // Side-effect-free layout helper for MultiContentsView::CalculateProposedLayout.

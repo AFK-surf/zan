@@ -8,7 +8,6 @@
 #include "base/json/json_writer.h"
 #include "build/build_config.h"
 #include "chrome/browser/ui/zan/zan_hooks.h"
-#include "chrome/browser/ui/zan/zan_inset_corner_policy.h"
 #include "chrome/browser/ui/zan/zan_invar_abi.h"
 #include "chrome/browser/ui/zan/zan_invar_loader.h"
 #include "chrome/browser/ui/zan/zan_invar_sidebar.h"
@@ -26,7 +25,6 @@
 #include "base/numerics/safe_conversions.h"
 #include "base/task/bind_post_task.h"
 #include "chrome/browser/ui/views/frame/browser_view.h"
-#include "chrome/browser/ui/zan/zan_inset_corner_masks.h"
 #include "chrome/browser/ui/zan/zan_invar_texture_view_win.h"
 #include "chrome/browser/ui/zan/zan_texture_embed_policy.h"
 #include "chrome/browser/ui/zan/zan_vsync_pump.h"
@@ -35,10 +33,8 @@
 namespace zan {
 
 ZanEmptyNtpController::ZanEmptyNtpController(NtpInvoke on_invoke,
-                                             IsFullscreenGetter is_fullscreen,
                                              MountChanged mount_changed)
     : on_invoke_(std::move(on_invoke)),
-      is_fullscreen_(std::move(is_fullscreen)),
       mount_changed_(std::move(mount_changed)) {}
 
 ZanEmptyNtpController::~ZanEmptyNtpController() {
@@ -156,23 +152,11 @@ bool ZanEmptyNtpController::IsShowingLegacyHwnd() const {
   return native_view_ && !texture_view_ && IsShowing();
 }
 
-void ZanEmptyNtpController::SyncTextureCornerRadii() {
-  auto* canvas = views::AsViewClass<ZanEmptyCanvasView>(
-      multi_contents_view_->GetViewByID(kZanEmptyCanvasViewId));
-  const bool use_mask = canvas && canvas->use_aa_corner_mask();
-  const int radius = is_fullscreen_ && is_fullscreen_.Run()
-                         ? 0
-                         : static_cast<int>(std::lround(ComputeHardwareClipRadius(
-                               kZanInsetCornerRadius, use_mask)));
-  texture_view_->SetCornerRadii(radius, radius);
-}
-
 bool ZanEmptyNtpController::AttachTexture() {
   texture_view_ = host_->AddChildView(
       std::make_unique<ZanInvarTextureViewWin>("ntp"));
   texture_view_->SetInteractive(true);
   texture_view_->SetBoundsRect(host_->GetLocalBounds());
-  SyncTextureCornerRadii();
   texture_view_->SetInvokeJsonCallback(on_invoke_);
   texture_view_->SetDragRectsCallback(base::BindRepeating(
       [](base::WeakPtr<ZanEmptyNtpController> self, const ZanInvarRect* rects,
@@ -480,7 +464,6 @@ bool ZanEmptyNtpController::CanPushSnapshot() const {
 void ZanEmptyNtpController::SyncBounds() {
 #if BUILDFLAG(IS_WIN)
   if (texture_view_ && host_) {
-    SyncTextureCornerRadii();
     texture_view_->SetBoundsRect(host_->GetLocalBounds());
     return;
   }
@@ -488,9 +471,6 @@ void ZanEmptyNtpController::SyncBounds() {
   if (!host_ || !OwnsView()) {
     return;
   }
-  const bool fullscreen = is_fullscreen_ && is_fullscreen_.Run();
-  const int radius =
-      fullscreen ? 0 : static_cast<int>(kZanInsetCornerRadius);
   void* native = reinterpret_cast<void*>(native_view_);
 #if BUILDFLAG(IS_WIN)
   // Keep the native edit/IME path. A new child is still hidden here, even
@@ -514,8 +494,7 @@ void ZanEmptyNtpController::SyncBounds() {
     return;
   }
   preparing_reveal_ = false;
-  SyncEmptyNtpBoundsPlatform(host_.get(), native, radius,
-                             fullscreen ? 0 : topbar_bottom_);
+  SyncEmptyNtpBoundsPlatform(host_.get(), native, topbar_bottom_);
   if (!mount || !pending_initial_focus_) {
     return;
   }
@@ -530,11 +509,10 @@ void ZanEmptyNtpController::SyncBounds() {
   }
 #else
   auto mount = weak_factory_.GetWeakPtr();
-  SyncInvarNativeViewBoundsPlatform(host_.get(), native, radius, radius,
-                                    radius > 0);
+  SyncInvarNativeViewBoundsPlatform(host_.get(), native, 0, 0, false);
 #if BUILDFLAG(IS_MAC)
   if (mount && OwnsView()) {
-    SyncRemoteLayer(owner_, surface_id_, host_.get(), radius);
+    SyncRemoteLayer(owner_, surface_id_, host_.get(), 0);
   }
 #endif
 #endif
@@ -550,11 +528,6 @@ void ZanEmptyNtpController::PushCachedSnapshotLocked(bool force_push) {
   if (!encoded) {
     return;
   }
-#if BUILDFLAG(IS_WIN)
-  if (texture_view_) {
-    SyncTextureCornerRadii();
-  }
-#endif
   if (!force_push && *encoded == last_pushed_) {
     return;
   }
