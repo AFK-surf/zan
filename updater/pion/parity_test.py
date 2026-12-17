@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Go <-> Pure-Pion parity gate for Zan updater Phase 1.
+"""Go <-> pure-Pion parity gate for the Zan updater.
 
 Builds a throwaway Go oracle in a temporary directory (zero checkout writes)
 linking directly against the real `updater/internal/{manifest,state,platform,installer,keys}`
@@ -12,42 +12,40 @@ compiled pure-Pion `updater/pion` binary across:
      compact RFC 8259 canonical JSON (`std/json::stringify`), `SignPayload` domain-separated
      bytes, and **Manifest policy evaluation with pre-verified signer role** (anti-freeze,
      TTL<=60d, future<=10m, anti-rollback watermark, two-tier revocation).
-     NOTE (Phase 1 boundaries):
-     - Full Ed25519 signature verification stays in Go until Phase 2 integrates
-       `pion-packages/crypto`; `manifest-policy` tests policy parity given a pre-verified
-       role, NOT cryptographic Ed25519 verification in Pion.
-     - Phase 1 uses standard RFC 8259 UTF-8 `std/json` (exact camelCase keys, compact
-       `json::stringify`) and intentionally does NOT emulate Go `encoding/json` library
-       quirks (HTML `<>&` escaping, lone UTF-16 surrogates, Unicode case-folding, or
-       `MarshalIndent` pretty printing). Strings with `<>&` are verified for semantic JSON
-       equivalence (`json.loads` equality).
   3. Envelope compact RFC 8259 JSON round-trip (incl. `sigs: null` / omitted vs `sigs: []`).
   4. State JSON round-trip (`ClientState` incl. 64-bit `deviceBucket`, `UpdateStatus`,
      `PendingAppUpdate`, `BundleVersion`, `WindowsCurrentPointer`).
   5. Real host `updater/cmd/zan-launcher/resolve.go` (`resolveActiveAppDir` &
      `resolveUpdaterExe`) across machine, interrupted-swap, legacy SFX (strict & fallback),
      `.` relative cwd, POSIX literal backslash dir names, and portable layouts.
+  6. Actual production Ed25519 signatures, deterministic Go v1 signing bytes,
+     watermark checks, and streaming file and canonical bundle tree hashes.
 """
 from __future__ import annotations
 
 import argparse
+import base64
 import hashlib
 import json
 import os
 import shutil
 import subprocess
 import tempfile
+import urllib.request
+from datetime import datetime
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 UPDATER_DIR = ROOT / "updater"
 PION_PKG_DIR = ROOT / "updater" / "pion"
+LIVE_MANIFEST = "https://zan-surf.pages.dev/r/latest.json"
 
 GO_ORACLE_MAIN = r"""package main
 
 import (
 	"crypto/ed25519"
 	"crypto/rand"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -61,6 +59,7 @@ import (
 	"github.com/AFK-surf/zan/updater/internal/manifest"
 	"github.com/AFK-surf/zan/updater/internal/platform"
 	"github.com/AFK-surf/zan/updater/internal/state"
+	"github.com/AFK-surf/zan/updater/internal/tree"
 )
 
 func die(err error) {
@@ -79,6 +78,88 @@ func writeCompact(v any) {
 func main() {
 	sub := os.Args[1]
 	switch sub {
+	case "hash-file":
+		digest, size, err := tree.HashFile(os.Args[2])
+		if err != nil {
+			die(err)
+		}
+		fmt.Printf("%s %d\n", digest, size)
+	case "tree-hash", "tree-hash-installed":
+		var hash string
+		var err error
+		if sub == "tree-hash-installed" {
+			hash, err = tree.HashInstalledDeltaBase(os.Args[2], os.Args[3])
+		} else {
+			hash, err = tree.HashDirForPlatform(os.Args[2], os.Args[3])
+		}
+		if err != nil {
+			die(err)
+		}
+		fmt.Println(hash)
+	case "sign-envelope":
+		raw, err := os.ReadFile(os.Args[2])
+		if err != nil {
+			die(err)
+		}
+		var m manifest.Manifest
+		if err := json.Unmarshal(raw, &m); err != nil {
+			die(err)
+		}
+		keyText, err := os.ReadFile(os.Args[4])
+		if err != nil {
+			die(err)
+		}
+		seed, err := base64.StdEncoding.DecodeString(strings.TrimSpace(string(keyText)))
+		if err != nil {
+			die(err)
+		}
+		if len(seed) != ed25519.SeedSize {
+			die(fmt.Errorf("invalid test seed length"))
+		}
+		_, env, err := manifest.BuildEnvelope(&m, map[string]ed25519.PrivateKey{
+			os.Args[3]: ed25519.NewKeyFromSeed(seed),
+		})
+		if err != nil {
+			die(err)
+		}
+		os.Stdout.Write(env)
+	case "verify-envelope":
+		raw, err := os.ReadFile(os.Args[2])
+		if err != nil {
+			die(err)
+		}
+		now, err := strconv.ParseInt(os.Args[3], 10, 64)
+		if err != nil {
+			die(err)
+		}
+		wm := manifest.Watermark{HighWaterVersion: os.Args[4], RevokedKeyIds: map[string]bool{}}
+		if os.Args[5] != "" {
+			wm.HighWaterPublishedAt, err = time.Parse(time.RFC3339, os.Args[5])
+			if err != nil {
+				die(err)
+			}
+		}
+		if os.Args[6] != "" {
+			for _, id := range strings.Split(os.Args[6], ",") {
+				wm.RevokedKeyIds[id] = true
+			}
+		}
+		pinned, err := keys.DefaultKeys()
+		if err != nil {
+			die(err)
+		}
+		verified, err := manifest.VerifyEnvelopeWithOptions(raw, pinned, wm, time.Unix(now, 0),
+			manifest.VerifyOptions{AllowExpired: os.Args[7] == "1"})
+		if err != nil {
+			die(err)
+		}
+		revoked := make([]string, 0, len(verified.MergedRevoked))
+		for key := range verified.MergedRevoked {
+			revoked = append(revoked, key)
+		}
+		sort.Strings(revoked)
+		fmt.Printf("OK|%s|%s|%s|%s\n", verified.Manifest.Version,
+			verified.VerifiedKeyID, verified.VerifiedRole, strings.Join(revoked, ","))
 	case "semver-cmp":
 		c, err := manifest.CompareSemver(os.Args[2], os.Args[3])
 		if err != nil {
@@ -284,9 +365,77 @@ def write_file(p: Path, content: str) -> None:
     p.write_text(content, encoding="utf-8")
 
 
+def check_production_envelope(go_bin: Path, pion_bin: Path, path: Path, tmp: Path) -> int:
+    envelope = json.loads(path.read_bytes())
+    manifest = json.loads(base64.b64decode(envelope["signed"]))
+    published = int(datetime.fromisoformat(manifest["publishedAt"].replace("Z", "+00:00")).timestamp())
+    expired = int(datetime.fromisoformat(manifest["expiresAt"].replace("Z", "+00:00")).timestamp()) + 1
+    for label, now, high_ver, high_at, revoked, allow, ok in [
+        ("verified", published, "", "", "", "0", True),
+        ("expired", expired, "", "", "", "0", False),
+        ("renewal", expired, "", "", "", "1", True),
+        ("future", published - 601, "", "", "", "0", False),
+        ("rollback-version", published, "999.0.0", "", "", "0", False),
+        ("rollback-date", published, "", "2999-01-01T00:00:00Z", "", "0", False),
+        ("revoked-signers", published, "", "", ",".join(s["keyId"] for s in envelope["sigs"]), "0", False),
+    ]:
+        args = ["verify-envelope", str(path), str(now), high_ver, high_at, revoked, allow]
+        assert_parity(go_bin, pion_bin, f"{path.name}:{label}", args, expect_ok=ok)
+
+    # Prepending valid JSON whitespace changes the signed bytes, including for
+    # decoders that would otherwise see the same fields and values.
+    envelope["signed"] = base64.b64encode(b" " + base64.b64decode(envelope["signed"])).decode("ascii")
+    tampered = tmp / "modified-signing-bytes.json"
+    tampered.write_text(json.dumps(envelope), encoding="utf-8")
+    assert_parity(
+        go_bin, pion_bin, f"{path.name}:modified-payload",
+        ["verify-envelope", str(tampered), str(published), "", "", "", "0"], expect_ok=False,
+    )
+    return 8
+
+
+def check_tree_hashes(go_bin: Path, pion_bin: Path, tmp: Path) -> int:
+    root = tmp / "bundle-tree"
+    root.mkdir()
+    checks = 0
+    assert_parity(go_bin, pion_bin, "empty tree", ["tree-hash", str(root), "darwin-arm64"], expect_ok=True)
+    checks += 1
+    (root / "empty").mkdir()
+    binary = root / "Contents" / "MacOS" / "Chromium"
+    binary.parent.mkdir(parents=True)
+    binary.write_bytes(bytes(range(256)) * 4097)
+    binary.chmod(0o755)
+    write_file(root / "résumé-🦉.txt", "utf-8 path")
+    write_file(root / "Contents-note.txt", "")
+    assert_parity(go_bin, pion_bin, "multi-buffer file", ["hash-file", str(binary)], expect_ok=True)
+    checks += 1
+    if os.name != "nt":
+        (root / "Contents" / "framework").symlink_to("MacOS/Chromium")
+    for plat in ["darwin-arm64", "win32-x64", " WINDOWS-x64 "]:
+        assert_parity(go_bin, pion_bin, f"tree:{plat}", ["tree-hash", str(root), plat], expect_ok=True)
+        checks += 1
+
+    if os.name != "nt":
+        alias = tmp / "chromium-external-hardlink"
+        os.link(binary, alias)
+        assert_parity(go_bin, pion_bin, "unexpected hardlink", ["tree-hash", str(root), "darwin-arm64"], expect_ok=False)
+        assert_parity(go_bin, pion_bin, "installed Chromium hardlink", ["tree-hash-installed", str(root), "darwin-arm64"], expect_ok=True)
+        checks += 2
+        alias.unlink()
+        write_file(root / "NUL.txt", "")
+        assert_parity(go_bin, pion_bin, "reserved name", ["tree-hash", str(root), "darwin-arm64"], expect_ok=False)
+        checks += 1
+        (root / "NUL.txt").unlink()
+        (root / "root-alias").symlink_to(".")
+        assert_parity(go_bin, pion_bin, "link to bundle root", ["tree-hash", str(root), "darwin-arm64"], expect_ok=False)
+        checks += 1
+    return checks
+
+
 def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--pion-bin", help="Prebuilt pure-Pion zan_updater_core binary")
+    ap.add_argument("--live", action="store_true", help="Also check the current production envelope")
     args = ap.parse_args()
 
     go_exe = shutil.which("go")
@@ -459,6 +608,31 @@ def main() -> None:
             assert_parity(go_bin, pion_bin, f"manifest-marshal:{name}", ["manifest-marshal", str(mf)], expect_ok=True)
             assert_parity(go_bin, pion_bin, f"manifest-canonical:{name}", ["manifest-canonical", str(mf)], expect_ok=True)
             checks += 2
+
+        signing_input = tmp / "signing-input.json"
+        # Go encoding/json's escaping of HTML and line separators is part of
+        # the deterministic v1 bytes. This is a public, throwaway test seed.
+        signed_fixture = json.loads(json.dumps(min_manifest))
+        signed_fixture["platforms"]["darwin-arm64"]["installer"]["label"] = "a<&>\u2028b\u2029c"
+        signing_input.write_text(json.dumps(signed_fixture), encoding="utf-8")
+        seed = tmp / "signing-seed.b64"
+        seed.write_bytes(base64.b64encode(bytes(range(32))) + b"\n")
+        assert_parity(
+            go_bin, pion_bin, "v1 signing bytes and Ed25519 signature",
+            ["sign-envelope", str(signing_input), "test-release", str(seed)], expect_ok=True, semantic_json=True,
+        )
+        checks += 1
+        snapshot = PION_PKG_DIR / "testdata" / "production-v0.5.4.json"
+        checks += check_production_envelope(go_bin, pion_bin, snapshot, tmp)
+        if args.live:
+            live = tmp / "production-current.json"
+            request = urllib.request.Request(LIVE_MANIFEST, headers={"User-Agent": "zan-updater-parity/1"})
+            with urllib.request.urlopen(request, timeout=15) as response:
+                live.write_bytes(response.read(1024 * 1024 + 1))
+            if live.stat().st_size > 1024 * 1024:
+                raise AssertionError("production envelope is larger than 1 MiB")
+            checks += check_production_envelope(go_bin, pion_bin, live, tmp)
+        checks += check_tree_hashes(go_bin, pion_bin, tmp)
 
         # Go time.Parse(time.RFC3339, s) exact boundary matrix
         rfc_cases = [
@@ -689,7 +863,8 @@ def main() -> None:
         assert_parity(go_bin, pion_bin, "resolve-updater:no_parent_climb", ["resolve-updater", str(u1 / "Application"), str(u1 / "Application"), "1"], expect_ok=True)
         checks += 3
 
-        print(f"GO_PION_PARITY_PASS checks={checks} policy_only_checks={policy_checks} ed25519_in_pion=false json_mode=rfc8259")
+        print(f"GO_PION_PARITY_PASS checks={checks} policy_only_checks={policy_checks} "
+              f"ed25519_in_pion=true live={args.live}")
 
 
 if __name__ == "__main__":

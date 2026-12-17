@@ -18,4 +18,5 @@ ui/deps/
 ui/out/
 installer/deps/
 pion.lock
+!/updater/pion/pion.lock
 __pycache__/

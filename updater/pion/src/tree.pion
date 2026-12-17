@@ -1,0 +1,189 @@
+///| The v1 bundle tree digest is SHA-256 of the path-sorted Go tree records.
+import "crypto"
+import "fs"
+import "fs_ops"
+import "ioerr"
+import "json"
+import "os"
+import "strs"
+
+pub struct FileDigest {
+  pub sha256 : String
+  pub size : Int64
+}
+
+pub struct BundleEntry {
+  pub path : String
+  pub kind : fs_ops::FileKind
+  pub executable : Bool
+  pub size : Int64
+  pub sha256 : String
+  pub link_target : String
+}
+
+pub struct BundleTree {
+  pub entries : Array[BundleEntry]
+  pub sha256 : String
+}
+
+fn reserved_device(name : String) -> Bool {
+  let base = match strs::split_once(name, ".") {
+    Some((before, _)) => before
+    None => name
+  }
+  let base = strs::to_upper(strs::trim_end_chars(base, " "))
+  match base {
+    "CON" | "PRN" | "AUX" | "NUL" => true
+    _ => {
+      (base.starts_with("COM") || base.starts_with("LPT")) &&
+      ["1", "2", "3", "4", "5", "6", "7", "8", "9", "¹", "²", "³"].contains(
+        base.slice(3, base.length()),
+      )
+    }
+  }
+}
+
+fn validate_bundle_path(path : String, link : Bool) -> Result[Unit, String] {
+  for i in 0..<path.length() {
+    let c = path.code_unit_at(i)
+    if c < 32 || c == 58 || c == 92 { return Err("invalid bundle path: " + path) }
+  }
+  for part in path.split("/") {
+    if part == "" || part == ".." || (!link && part == ".") || reserved_device(part) {
+      return Err("unsafe bundle path: " + path)
+    }
+  }
+  Ok(())
+}
+
+pub fn validate_bundle_link(rel : String, target : String) -> Result[Unit, String] {
+  validate_bundle_path(target, true)?
+  if rel.contains("/") { return Ok(()) }
+  for part in target.split("/") {
+    if part != "." { return Ok(()) }
+  }
+  Err("symlink target resolves to bundle root: " + rel)
+}
+
+fn io_result[T](result : Result[T, ioerr::IoError]) -> Result[T, String] {
+  match result { Ok(value) => Ok(value), Err(e) => Err(e.message) }
+}
+
+fn fs_result[T](result : Result[T, fs_ops::FsError]) -> Result[T, String] {
+  match result { Ok(value) => Ok(value), Err(e) => Err(e.message()) }
+}
+
+fn hash_open_file(w : World, file : fs::File, path : String, expected : Option[fs_ops::FileStat], buffer : Bytes) -> Result[FileDigest, String] {
+  let opened = io_result(fs::file_metadata(w, file))?
+  match opened.kind {
+    fs::FileKind::File => ()
+    _ => return Err("not a regular file: " + path)
+  }
+  match expected {
+    Some(st) => {
+      if st.ino != opened.ino || st.dev != opened.dev {
+        return Err("file changed during scan: " + path)
+      }
+    }
+    None => ()
+  }
+  let hash = crypto::Sha256::new()
+  let mut size = 0L
+  while true {
+    let n = io_result(fs::read_into(w, file, buffer, 0, buffer.length()))?
+    if n == 0 { break }
+    hash.update_slice(buffer, 0, n)
+    size = size + n.to_int64()
+  }
+  Ok(FileDigest::{ sha256: hash.finalize_hex(), size })
+}
+
+fn hash_file_with_buffer(w : World, path : String, expected : Option[fs_ops::FileStat], buffer : Bytes) -> Result[FileDigest, String] {
+  let opened = match expected {
+    Some(_) => fs::open_read_nofollow(w, path)
+    None => fs::open_read(w, path)
+  }
+  let file = match opened { Ok(file) => file, Err(e) => return Err("open " + path + ": " + e.message) }
+  let result = hash_open_file(w, file, path, expected, buffer)
+  let closed = fs::close(w, file)
+  match result {
+    Err(e) => Err(e)
+    Ok(digest) => {
+      io_result(closed)?
+      Ok(digest)
+    }
+  }
+}
+
+pub fn hash_bundle_file(w : World, path : String) -> Result[FileDigest, String] {
+  hash_file_with_buffer(w, path, None, Bytes::new(262144))
+}
+
+fn scan_bundle_entries(
+  w : World, root : String, parent : String, target_windows : Bool,
+  allow_linked_chromium : Bool, buffer : Bytes, entries : Map[String, BundleEntry],
+  seen : Map[String, Bool],
+) -> Result[Unit, String] {
+  let children = fs_result(fs_ops::read_dir_under_nofollow(root, parent))?
+  for node in children {
+    let rel = if parent == "" { node.name } else { parent + "/" + node.name }
+    validate_bundle_path(rel, false)?
+    let fold = strs::to_lower(rel)
+    if seen.contains(fold) { return Err("case-insensitive path collision: " + rel) }
+    seen[fold] = true
+    let st = fs_result(fs_ops::stat_under_nofollow(root, rel))?
+    let full = root + "/" + rel
+    let mut entry = BundleEntry::{ path: rel, kind: st.kind, executable: false, size: 0L, sha256: "", link_target: "" }
+    match st.kind {
+      fs_ops::FileKind::Dir => scan_bundle_entries(w, root, rel, target_windows, allow_linked_chromium, buffer, entries, seen)?
+      fs_ops::FileKind::Link => {
+        let target = fs_result(fs_ops::readlink(full))?
+        let target = if os::is_windows() { strs::replace_n(target, "\\", "/", -1) } else { target }
+        validate_bundle_link(rel, target)?
+        entry = BundleEntry::{ ..entry, link_target: target }
+      }
+      fs_ops::FileKind::File => {
+        if !os::is_windows() && st.nlink > 1 &&
+        !(allow_linked_chromium && rel == "Contents/MacOS/Chromium") {
+          return Err("hardlinked file not allowed in bundle tree: " + rel)
+        }
+        let digest = hash_file_with_buffer(w, full, Some(st), buffer)?
+        let executable = !target_windows && (st.mode & 73) != 0
+        entry = BundleEntry::{ ..entry, executable, size: digest.size, sha256: digest.sha256 }
+      }
+      fs_ops::FileKind::Other => return Err("unsupported non-regular file: " + rel)
+    }
+    entries[rel] = entry
+  }
+  Ok(())
+}
+
+pub fn scan_bundle_tree(w : World, root : String, platform : String, installed : Bool = false) -> Result[BundleTree, String] {
+  let normalized = strs::to_lower(trim_go_space(platform))
+  let target_windows = if platform == "" {
+    os::is_windows()
+  } else {
+    normalized.starts_with("win32") || normalized.starts_with("windows")
+  }
+  let allow_linked_chromium = installed && platform == "darwin-arm64"
+  let by_path : Map[String, BundleEntry] = Map()
+  let entries : Array[BundleEntry] = []
+  scan_bundle_entries(w, root, "", target_windows, allow_linked_chromium, Bytes::new(262144), by_path, Map())?
+  let hash = crypto::Sha256::new()
+  for path in json::sorted_keys(by_path) {
+    let e = by_path[path]
+    entries.push(e)
+    let quoted = path.length().to_string() + ":" + path
+    let row = match e.kind {
+      fs_ops::FileKind::Dir => "D\t" + quoted + "\n"
+      fs_ops::FileKind::Link => "L\t" + quoted + "\t" + e.link_target.length().to_string() + ":" + e.link_target + "\n"
+      fs_ops::FileKind::File => {
+        let bit = if e.executable { "1" } else { "0" }
+        "F\t" + quoted + "\t" + bit + "\t" + e.size.to_string() + "\t" + e.sha256 + "\n"
+      }
+      fs_ops::FileKind::Other => return Err("unsupported non-regular file: " + path)
+    }
+    hash.update(row.to_bytes())
+  }
+  Ok(BundleTree::{ entries, sha256: hash.finalize_hex() })
+}

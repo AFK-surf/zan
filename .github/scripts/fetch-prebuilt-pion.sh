@@ -4,7 +4,7 @@ set -euo pipefail
 [[ ${PION_REV:-} =~ ^[0-9a-f]{40}$ ]] || { echo "Invalid Pion revision" >&2; exit 1; }
 case "${1:-}" in
   windows-x86_64) extension=zip ;;
-  darwin-arm64) extension=tar.gz ;;
+  darwin-arm64|linux-x86_64) extension=tar.gz ;;
   *) echo "Invalid Pion target" >&2; exit 1 ;;
 esac
 name="pion-$PION_REV-$1.$extension"

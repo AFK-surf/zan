@@ -244,7 +244,7 @@ pub fn envelope_to_jv(env : Envelope) -> json::JsonValue {
 
 pub fn marshal_manifest(m : Manifest) -> String { json::stringify(manifest_to_jv(m)) }
 pub fn marshal_envelope(env : Envelope) -> String { json::stringify(envelope_to_jv(env)) }
-pub fn canonical_signing_payload(m : Manifest) -> Result[String, String] { validate_schema(m)?; Ok(SIGNATURE_DOMAIN_SEP + marshal_manifest(m)) }
+pub fn canonical_signing_payload(m : Manifest) -> Result[String, String] { validate_schema(m)?; Ok(SIGNATURE_DOMAIN_SEP + go_v1_manifest_json(m)) }
 
 pub fn validate_sha256(h : String) -> Result[Unit, String] {
   if h.length() != 64 { return Err("invalid sha256") }
@@ -337,8 +337,7 @@ pub fn validate_schema(m : Manifest) -> Result[Unit, String] {
   Ok(())
 }
 
-/// Evaluates manifest policy rules given a pre-verified signer role (Phase 1);
-/// cryptographic Ed25519 verification is handled in Phase 2 (`pion-packages/crypto`).
+/// Evaluates manifest policy rules after Ed25519 verification.
 pub fn check_manifest_policy(m : Manifest, wm : Watermark, now_secs : Int64, allow_expired : Bool, verified_root : Bool) -> Result[Array[String], String] {
   validate_schema(m)?
   if m.revoked_key_ids.length() > 0 && !verified_root { return Err("ERR_REVOCATION_DENIED") }
