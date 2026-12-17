@@ -1,0 +1,255 @@
+///| Standalone updater command routing. Production packaging selects its own executable.
+import "argp"
+import "fs"
+import "os"
+
+fn updater_command_spec() -> argp::Spec {
+  argp::build("zan-updater").sub_required()
+  .opt("user-data-dir", "", "DIR", "Zan User Data directory").global()
+  .sub("check", "Check the signed release feed and stage a bundle")
+  .opt("bundle-dir", "", "DIR", "Active bundle directory")
+  .opt("install-root", "", "DIR", "Installation to update")
+  .opt("running-bundle-dir", "", "DIR", "Path of the currently running bundle")
+  .opt("version-file", "", "PATH", "Path to zan-version.json")
+  .opt("base-url", "", "URL", "HTTPS release feed override")
+  .opt("min-interval", "", "DURATION", "Minimum time between background checks").default("4h")
+  .opt("startup-delay", "", "DURATION", "Initial delay before fetching the release feed").default("0")
+  .opt("watch-pid", "", "PID", "Browser PID to watch after staging").int()
+  .flag("force", "", "Ignore the minimum interval")
+  .sub("apply", "Apply the staged bundle")
+  .opt("install-root", "", "DIR", "Expected installation")
+  .opt("caller-pid", "", "PID", "Waiting launcher PID").int()
+  .opt("running-bundle-dir", "", "DIR", "Path of the currently running bundle")
+  .sub("watch", "Wait for the browser to exit and apply the staged bundle")
+  .opt("install-root", "", "DIR", "Expected installation")
+  .opt("watch-pid", "", "PID", "Browser PID").int()
+  .opt("timeout", "", "DURATION", "Maximum wait").default("30s")
+  .sub("relaunch", "Wait for the browser, apply any pending bundle and restart")
+  .opt("target", "", "PATH", "Absolute launch target").required()
+  .opt("wait-pid", "", "PID", "Browser PID").int()
+  .opt("running-bundle-dir", "", "DIR", "Path of the currently running bundle")
+  .opt("timeout", "", "DURATION", "Maximum wait").default("30s")
+  .sub("status", "Read the current update status")
+  .done()
+}
+
+fn updater_default_user_data(w : World) -> Result[String, String] {
+  match os::os_name() {
+    "macos" => Ok(path_join(io_result(os::home_dir(w))?, "Library/Application Support/Zan"))
+    "windows" => {
+      let base = match env_get(w, "LOCALAPPDATA") {
+        Some(path) if path != "" => path
+        _ => path_join(io_result(os::home_dir(w))?, "AppData/Local")
+      }
+      Ok(path_join(base, "Zan/User Data"))
+    }
+    _ => Ok(path_join(io_result(os::home_dir(w))?, ".config/zan"))
+  }
+}
+
+fn updater_duration_ms(raw : String) -> Result[Int64, String] {
+  if raw == "0" { return Ok(0L) }
+  let mut at = 0
+  let mut total = 0L
+  while at < raw.length() {
+    let start = at
+    while at < raw.length() && raw.code_unit_at(at) >= 48 && raw.code_unit_at(at) <= 57 { at = at + 1 }
+    let value = match parse_go_atoi(raw.slice(start, at)) {
+      Some(value) => value
+      None => return Err("invalid updater duration")
+    }
+    let unit = raw.slice(at, raw.length())
+    let (factor, consumed) = if unit.starts_with("ms") { (1L, 2) } else if unit.starts_with("s") {
+      (1000L, 1)
+    } else if unit.starts_with("m") { (60000L, 1) } else if unit.starts_with("h") {
+      (3600000L, 1)
+    } else {
+      return Err("invalid updater duration unit")
+    }
+    if value > (9223372036854775807L - total) / factor { return Err("updater duration overflow") }
+    at = at + consumed
+    total = total + value * factor
+  }
+  if at == 0 { return Err("empty updater duration") }
+  Ok(total)
+}
+
+fn updater_wait_ms(raw : String) -> Result[Int, String] {
+  let duration = updater_duration_ms(raw)?
+  if duration > 2147483647L { return Err("updater wait exceeds supported duration") }
+  Ok(duration.to_int())
+}
+
+fn updater_status_command(w : World, user_data : String) -> Result[Int, String] {
+  let status = match read_optional_updater_file(w, update_status_file(user_data))? {
+    Some(raw) => marshal_update_status(parse_update_status(raw)?)
+    None => "{\"state\":\"idle\"}"
+  }
+  io_result(os::stdout_write_str(w, status + "\n"))?
+  Ok(0)
+}
+
+fn updater_check_locations(w : World, args : argp::Matches) -> Result[(String, String, String), String] {
+  let mut bundle = args.str("bundle-dir").unwrap_or("")
+  let mut install = args.str("install-root").unwrap_or("")
+  let mut version = args.str("version-file").unwrap_or("")
+  let mac = os::os_name() == "macos"
+  if bundle == "" {
+    let executable = io_result(os::current_exe(w))?
+    let dir = path_dir(fs::canonicalize_existing(w, executable).unwrap_or(executable))
+    if !mac { bundle = dir }
+    else if path_base(dir) == "MacOS" && path_base(path_dir(dir)) == "Contents" {
+      bundle = path_dir(path_dir(dir))
+    }
+  }
+  if version == "" && bundle != "" {
+    version = path_join(bundle, if mac { "Contents/Resources/zan-version.json" } else { "zan-version.json" })
+  }
+  if install == "" { install = bundle }
+  if bundle == "" || version == "" || install == "" { return Err("missing bundle, version file or install root") }
+  Ok((bundle, install, version))
+}
+
+fn updater_begin_check(w : World, args : argp::Matches, user_data : String) -> Result[Int, String] {
+  let force = args.flag("force")
+  let interval = updater_duration_ms(args.str("min-interval").unwrap_or("4h"))?
+  let delay = updater_wait_ms(args.str("startup-delay").unwrap_or("0"))?
+  let now = clock_now_ms(w) / 1000L
+  if update_not_due(w, user_data, now, interval, force) { return Ok(0) }
+  if delay > 0 { sleep_ms(w, delay) }
+  let path = path_join(user_data, "updates/check.lock")
+  for attempt in 0..<5 {
+    if try_updater_lock(w, path)? is Some(lock) {
+      let result = updater_check_locked(w, args, user_data, interval, force)
+      let closed = io_result(fs::close(w, lock))
+      let pending = result?
+      closed?
+      let watched = args.int("watch-pid").unwrap_or(0)
+      if pending is Some(update) && watched > 0 {
+        let _ = watch_mac_update(w, user_data, update.install_path, watched, 86400000)
+      }
+      return Ok(0)
+    }
+    if attempt < 4 { sleep_ms(w, 100) }
+  }
+  Ok(0)
+}
+
+fn updater_check_locked(
+  w : World, args : argp::Matches, user_data : String, interval : Int64, force : Bool,
+) -> Result[Option[PendingAppUpdate], String] {
+  let now = clock_now_ms(w) / 1000L
+  if update_not_due(w, user_data, now, interval, force) { return Ok(None) }
+  let (bundle_dir, install, version) = updater_check_locations(w, args)?
+  let machine = os::is_windows() && machine_app_layout_root(w, install) is Some(_)
+  let parsed = if machine { read_bundle_version(w, version)? } else { read_bundle_version_file(w, version)? }
+  let arch = match os::arch() {
+    "x86_64" => "amd64"
+    "aarch64" => "arm64"
+    name => name
+  }
+  let platform = if parsed.platform != "" { parsed.platform } else if os::os_name() == "macos" {
+    "darwin-" + arch
+  } else if os::is_windows() {
+    "win32-" + (if arch == "amd64" { "x64" } else { arch })
+  } else {
+    os::os_name() + "-" + arch
+  }
+  if machine {
+    return Err("machine installations require the Windows update implementation")
+  }
+  let base = args.str("base-url").unwrap_or("")
+  let urls = if base == "" { [] } else { [base] }
+  let running = args.str("running-bundle-dir").unwrap_or("")
+  let ctx = UpdateContext::{
+    user_data, bundle: BundleVersion::{ ..parsed, platform }, bundle_dir, install,
+    running: if running == "" { bundle_dir } else { running }, base_urls: urls, now,
+  }
+  if os::os_name() != "macos" { return check_and_stage_release(w, ctx) }
+  let lock = match try_updater_lock(w, path_join(user_data, "updates/apply.lock"))? {
+    Some(lock) => lock
+    None => return Ok(None)
+  }
+  mac_cleanup_check_artifacts(w, user_data, install)
+  let result = check_and_stage_release(w, ctx)
+  let closed = io_result(fs::close(w, lock))
+  let pending = result?
+  closed?
+  Ok(pending)
+}
+
+fn updater_apply_command(w : World, args : argp::Matches, user_data : String) -> Result[Int, String] {
+  let pending = match mac_read_pending(w, user_data)? {
+    Some(update) => update
+    None => return Ok(2)
+  }
+  if os::os_name() != "macos" { return Err("bundle apply requires the platform implementation") }
+  let requested = args.str("install-root").unwrap_or("")
+  let install = if requested == "" { pending.install_path } else { requested }
+  let running = args.str("running-bundle-dir").unwrap_or("")
+  match apply_mac_update(w, user_data, install, args.int("caller-pid").unwrap_or(0), running) {
+    Ok(_) => Ok(0)
+    Err(e) => Err(e.message())
+  }
+}
+
+fn updater_watch_command(w : World, args : argp::Matches, user_data : String) -> Result[Int, String] {
+  let pending = match mac_read_pending(w, user_data)? {
+    Some(update) => update
+    None => return Ok(0)
+  }
+  if os::os_name() != "macos" { return Err("bundle watcher requires the platform implementation") }
+  let requested = args.str("install-root").unwrap_or("")
+  let install = if requested == "" { pending.install_path } else { requested }
+  let timeout = updater_wait_ms(args.str("timeout").unwrap_or("30s"))?
+  match watch_mac_update(w, user_data, install, args.int("watch-pid").unwrap_or(0), timeout) {
+    Ok(_) => Ok(0)
+    Err(e) => Err(e.message())
+  }
+}
+
+fn updater_relaunch_command(w : World, args : argp::Matches, user_data : String) -> Result[Int, String] {
+  if os::os_name() != "macos" { return Err("relaunch requires the platform implementation") }
+  let timeout = updater_wait_ms(args.str("timeout").unwrap_or("30s"))?
+  relaunch_mac(w, MacRelaunchOptions::{
+    user_data, wait_pid: args.int("wait-pid").unwrap_or(0),
+    target: args.str("target").unwrap_or(""),
+    running_bundle_dir: args.str("running-bundle-dir").unwrap_or(""),
+    timeout_ms: timeout,
+  })?
+  Ok(0)
+}
+
+fn execute_updater_command(w : World, args : argp::Matches) -> Result[Int, String] {
+  let user_data = match args.str("user-data-dir") {
+    Some(dir) => dir
+    None => updater_default_user_data(w)?
+  }
+  match args.sub() {
+    "check" => updater_begin_check(w, args, user_data)
+    "status" => updater_status_command(w, user_data)
+    "apply" => updater_apply_command(w, args, user_data)
+    "watch" => updater_watch_command(w, args, user_data)
+    "relaunch" => updater_relaunch_command(w, args, user_data)
+    _ => Err("unknown updater subcommand")
+  }
+}
+
+fn maybe_updater_command(w : World, argv : Array[String]) -> Option[Int] {
+  if argv.length() < 2 || !["check", "status", "apply", "watch", "relaunch"].contains(argv[1]) { return None }
+  let parsed = argp::parse(updater_command_spec(), argv, fn(name : String) -> Option[String] { env_get(w, name) })
+  match parsed {
+    Err(exit) => {
+      if exit.to_stdout { let _ = os::stdout_write_str(w, exit.text + "\n") }
+      else { let _ = os::stderr_write_str(w, exit.text + "\n") }
+      Some(exit.code)
+    }
+    Ok(command) => match execute_updater_command(w, command) {
+      Ok(code) => Some(code)
+      Err(e) => {
+        let _ = os::stderr_write_str(w, "zan-updater " + command.sub() + ": " + e + "\n")
+        Some(1)
+      }
+    }
+  }
+}

@@ -1,0 +1,184 @@
+///| Policy selection and updater state transitions.
+import "argp"
+import "fs"
+import "os"
+test "release planning respects rollout, shell denylist, and delta fallback" {
+  let manifest = sample_manifest_obj("0.3.1", "2026-12-07T12:00:00Z", "2027-01-06T12:00:00Z")
+  let bundle = BundleVersion::{ version: "0.3.0", engine_version: manifest.engine_version, platform: "win32-x64" }
+  debug_assert(select_release_plan(manifest, bundle, bundle.version, 0L) is Ok(ReleasePlan::Shell), "shell when the engine matches")
+  debug_assert(select_release_plan(Manifest::{ ..manifest, paused: true }, bundle, bundle.version, 0L) is Ok(ReleasePlan::NoUpdate(_)), "paused feed")
+  debug_assert(select_release_plan(Manifest::{ ..manifest, rollout_percent: 20L }, bundle, bundle.version, 20L) is Ok(ReleasePlan::NoUpdate(_)), "excluded rollout bucket")
+  debug_assert(select_release_plan(manifest, bundle, manifest.version, 0L) is Ok(ReleasePlan::NoUpdate(_)), "effective version already current")
+  let denied = Manifest::{ ..manifest, shell_denylist: [manifest.version] }
+  debug_assert(select_release_plan(denied, bundle, bundle.version, 0L) is Ok(ReleasePlan::Binary(_, Some(_))), "denied shell falls back to a matching delta")
+  let artifact = match manifest.platforms.get(bundle.platform) {
+    Some(value) => value
+    None => {
+      debug_assert(false, "missing fixture platform")
+      return
+    }
+  }
+  let delta = DeltaArtifact::{ ..artifact.deltas[0], size: 88000000L }
+  manifest.platforms[bundle.platform] = PlatformArtifact::{ ..artifact, deltas: [delta] }
+  debug_assert(select_release_plan(denied, bundle, bundle.version, 0L) is Ok(ReleasePlan::Binary(_, None)), "delta reaching 80 percent uses the full archive")
+}
+
+fn test_update_context(root : String) -> UpdateContext {
+  let install = path_join(root, "Zan.app")
+  UpdateContext::{
+    user_data: path_join(root, "profile"),
+    bundle: BundleVersion::{ version: "0.5.4", engine_version: "m160", platform: "darwin-arm64" },
+    bundle_dir: install, install, running: install, base_urls: [], now: 1800000000L,
+  }
+}
+
+fn test_update_manifest() -> Manifest {
+  sample_manifest_obj("0.5.5", "2026-12-07T12:00:00Z", "2027-01-06T12:00:00Z")
+}
+
+fn test_macos_artifact(release : Manifest) -> PlatformArtifact {
+  match release.platforms.get("darwin-arm64") {
+    Some(artifact) => artifact
+    None => panic("missing test macOS release artifact")
+  }
+}
+
+fn test_read_update_status(w : World, ctx : UpdateContext) -> UpdateStatus {
+  must_ok(parse_update_status(must_ok(read_text(w, update_status_file(ctx.user_data)))))
+}
+
+test "updater command schema and duration checks" {
+  debug_assert(argp::check(updater_command_spec()).is_ok(), "schema is valid")
+  debug_assert(updater_duration_ms("0") == Ok(0L), "no delay")
+  debug_assert(updater_duration_ms("1h2m3s4ms") == Ok(3723004L), "compound duration")
+  debug_assert(updater_duration_ms("4").is_err(), "units required")
+  debug_assert(updater_duration_ms("9223372036854775807h").is_err(), "arithmetic overflow rejected")
+  debug_assert(updater_wait_ms("2147483647ms") == Ok(2147483647), "largest wait")
+  debug_assert(updater_wait_ms("2147483648ms").is_err(), "out-of-range wait rejected")
+}
+
+test "user installation accepts a preview version without the machine version cap" (w : World) {
+  let root = mk_tmp(w, "updater-user-version")
+  let path = path_join(root, "zan-version.json")
+  let version = "0.5.5-preview.20261217.abcdef0123456789+local"
+  write_fake(w, path, "\u{FEFF}{\"version\":\"" + version + "\"}")
+  debug_assert(must_ok(read_bundle_version_file(w, path)).version == version, "long preview accepted")
+  debug_assert(read_bundle_version(w, path).is_err(), "machine trailer constraints remain")
+  let _ = fs::remove_all(w, root)
+}
+
+test "shell precedence falls back for failed or corrupt boots and clears a denied overlay" (w : World) {
+  let root = mk_tmp(w, "updater-shell-precedence")
+  let ctx = test_update_context(root)
+  let release = test_update_manifest()
+  let active = path_join(ctx.user_data, "shell-updates/active.json")
+  let version_dir = path_join(ctx.user_data, "shell-updates/versions/0.5.5")
+  let prefix = "{\"version\":\"0.5.5\",\"engineVersion\":\"m160\",\"bootFailures\":"
+  write_fake(w, active, prefix + "1}")
+  debug_assert(effective_release_version(w, ctx, release) == "0.5.5", "healthy overlay")
+  for value in ["2", "\"invalid\"", "null"] {
+    write_fake(w, active, prefix + value + "}")
+    debug_assert(effective_release_version(w, ctx, release) == ctx.bundle.version, "failed or invalid boot count")
+  }
+  write_fake(w, path_join(version_dir, "index.html"), "overlay")
+  write_fake(w, active, prefix + "0}")
+  let denied = Manifest::{ ..release, shell_denylist: ["0.5.5"] }
+  debug_assert(effective_release_version(w, ctx, denied) == ctx.bundle.version, "denied overlay")
+  debug_assert(fs::stat(w, active).is_err() && fs::stat(w, version_dir).is_err(), "overlay marker and files removed")
+  let _ = fs::remove_all(w, root)
+}
+
+test "invalid rollout bucket resets while preserving update watermark" (w : World) {
+  let root = mk_tmp(w, "updater-bucket")
+  let ctx = test_update_context(root)
+  let path = update_state_file(ctx.user_data)
+  debug_assert(must_ok(load_updater_state(w, ctx.user_data)).device_bucket >= 0L, "new profile gets a bucket")
+  for old in [-1L, 100L, 1000L] {
+    let state = ClientState::{
+      high_water_version: "0.5.4", high_water_published_at: "",
+      revoked_key_ids: ["old-release-key"], device_bucket: old, last_check_at: "",
+    }
+    must_ok(mac_write_json(path, marshal_client_state(state)))
+    let fresh = must_ok(load_updater_state(w, ctx.user_data))
+    debug_assert(fresh.device_bucket >= 0L && fresh.device_bucket < 100L, "new bucket is in the allowed range")
+    debug_assert(fresh.high_water_version == state.high_water_version && fresh.revoked_key_ids == state.revoked_key_ids, "watermark preserved")
+  }
+  let _ = fs::remove_all(w, root)
+}
+
+test "pending update reuse refreshes the running mount only for a verified tree" (w : World) {
+  let root = mk_tmp(w, "updater-reuse")
+  let pending = mac_fixture(w, root)
+  let ctx = UpdateContext::{
+    ..test_update_context(root), user_data: root, install: pending.install_path,
+    running: path_join(root, "AppTranslocation/second/d/Zan.app"),
+  }
+  let release = test_update_manifest()
+  let artifact = PlatformArtifact::{ ..test_macos_artifact(release), tree_sha256: pending.tree_sha256 }
+  let original = PendingAppUpdate::{ ..pending, running_bundle_path: path_join(root, "AppTranslocation/first/d/Zan.app") }
+  must_ok(mac_write_json(mac_pending_path(root), marshal_pending_app_update(original)))
+  debug_assert(must_ok(existing_staged_release(w, ctx, release, artifact, mac_verify_tree)) is Some(refreshed) &&
+    refreshed.running_bundle_path == ctx.running, "same verified tree may be reused")
+  debug_assert(must_ok(mac_read_pending(w, root)) is Some(saved) && saved.running_bundle_path == ctx.running, "new mount persisted")
+  let direct = UpdateContext::{ ..ctx, running: ctx.install }
+  debug_assert(must_ok(existing_staged_release(w, direct, release, artifact, mac_verify_tree)) is Some(saved) &&
+    saved.running_bundle_path == "", "same running and installed bundle normalizes to empty")
+  write_fake(w, path_join(pending.staged_path, "changed"), "unexpected extra file")
+  debug_assert(must_ok(existing_staged_release(w, ctx, release, artifact, mac_verify_tree)).is_none(), "changed staged tree must be restaged")
+  let _ = fs::remove_all(w, root)
+}
+
+test "check artifact cleanup keeps pending staging and removes owned leftovers" (w : World) {
+  let root = mk_tmp(w, "updater-cleanup")
+  let ctx = test_update_context(root)
+  let staging = mac_staging_root(ctx.user_data)
+  let keep = path_join(staging, ".zan-release-current/Zan.app")
+  let stale = path_join(staging, ".zan-release-stale/Zan.app")
+  let unrelated = path_join(staging, "unrelated/Zan.app")
+  let backup = path_join(root, ".Zan.app.backup-stale/Zan.app")
+  for path in [keep, stale, unrelated, backup] { write_fake(w, path_join(path, "file"), "fixture") }
+  let pending = PendingAppUpdate::{ ..mac_fixture(w, root), staged_path: keep }
+  must_ok(mac_write_json(mac_pending_path(ctx.user_data), marshal_pending_app_update(pending)))
+  mac_cleanup_check_artifacts(w, ctx.user_data, ctx.install)
+  debug_assert(fs::stat(w, keep).is_ok() && fs::stat(w, unrelated).is_ok(), "referenced and unrelated trees remain")
+  debug_assert(fs::stat(w, stale).is_err() && fs::stat(w, backup).is_err(), "owned obsolete trees removed")
+  let _ = fs::remove_all(w, root)
+}
+
+test "expired signed release sets and mirrors the manifest-expired state" (w : World) {
+  let root = mk_tmp(w, "updater-expired")
+  let ctx = test_update_context(root)
+  let fixture = match read_text(w, "updater/pion/testdata/production-v0.5.4.json") {
+    Ok(raw) => raw
+    Err(_) => must_ok(read_text(w, "testdata/production-v0.5.4.json"))
+  }
+  let late = must_ok(parse_rfc3339("2030-01-01T00:00:00Z")).secs
+  let expired = UpdateContext::{ ..ctx, now: late }
+  let mirror = path_join(ctx.user_data, "shell-runtime/update-status.json")
+  write_fake(w, mirror, "")
+  let result = check_and_stage_release(w, expired, fetch=fn(_, _) { Ok(FetchedEnvelope::{ body: fixture, base_url: "" }) })
+  debug_assert(result is Err("ERR_MANIFEST_EXPIRED"), "production signature is valid but feed is expired")
+  debug_assert(test_read_update_status(w, ctx).state == "manifest_expired", "expired status persisted")
+  debug_assert(read_text(w, mirror) == read_text(w, update_status_file(ctx.user_data)), "shell status is mirrored")
+  let _ = fs::remove_all(w, root)
+}
+
+test "writability failures preserve available and effective versions" (w : World) {
+  if os::os_name() != "macos" { return }
+  let root = mk_tmp(w, "updater-write-status")
+  let ctx = test_update_context(root)
+  let release = test_update_manifest()
+  let artifact = test_macos_artifact(release)
+  for pair in [
+    (path_join(root, "AppTranslocation/uuid/d/Zan.app"), "readonly_install"),
+    (path_join(root, "missing-parent/Zan.app"), "permission_required"),
+  ] {
+    let (path, expected) = pair
+    let located = UpdateContext::{ ..ctx, install: path }
+    debug_assert(stage_binary_release(w, located, release, "", "0.5.4+active", artifact, None).is_err(), "cannot stage here")
+    let status = test_read_update_status(w, ctx)
+    debug_assert(status.state == expected, "writability category")
+    debug_assert(status.available_version == "0.5.5" && status.current_version == "0.5.4+active", "versions preserved")
+  }
+  let _ = fs::remove_all(w, root)
+}

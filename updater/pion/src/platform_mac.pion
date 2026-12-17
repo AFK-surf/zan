@@ -138,7 +138,38 @@ fn mac_read_pending(w : World, user_data : String) -> Result[Option[PendingAppUp
 }
 
 fn mac_write_json(path : String, contents : String) -> Result[Unit, String] {
+  fs_result(fs_ops::mkdir_p(path_dir(path), mode=448))?
   fs_result(fs_ops::write_file_atomic(path, (contents + "\n").to_bytes(), mode=384))
+}
+
+fn mac_staging_root(user_data : String) -> String { path_join(user_data, "updates/staged") }
+
+fn mac_remove_unused_dirs(w : World, root : String, prefix : String, preserve : String = "") -> Unit {
+  if fs::read_dir(w, root) is Ok(entries) {
+    for entry in entries {
+      if entry.kind is fs::FileKind::Dir && entry.name.starts_with(prefix) {
+        let path = path_join(root, entry.name)
+        if preserve != "" && (mac_inside_root(clean_path(preserve), clean_path(path)) ||
+          mac_inside_root(mac_path(w, preserve), mac_path(w, path)) ||
+          mac_inside_root(mac_path(w, path_dir(preserve)), mac_path(w, path))) { continue }
+        let _ = fs::remove_all(w, path)
+      }
+    }
+  }
+}
+
+fn mac_cleanup_check_artifacts(w : World, user_data : String, install : String) -> Unit {
+  mac_remove_unused_dirs(w, path_dir(mac_path(w, install)), ".Zan.app.backup-")
+  match mac_read_pending(w, user_data) {
+    Ok(pending) => {
+      let preserve = match pending {
+        Some(update) => update.staged_path
+        _ => ""
+      }
+      mac_remove_unused_dirs(w, mac_staging_root(user_data), ".zan-release-", preserve=preserve)
+    }
+    Err(_) => () // A failed read cannot establish which directory is in use.
+  }
 }
 
 fn mac_finish_swap(w : World, user_data : String, pending : PendingAppUpdate) -> Result[Unit, String] {
@@ -168,6 +199,11 @@ fn mac_finish_swap(w : World, user_data : String, pending : PendingAppUpdate) ->
     Err(_) => ()
   }
   let _ = fs::remove_file(w, mac_pending_path(user_data))
+  let staging_parent = path_dir(pending.staged_path)
+  if path_base(staging_parent).starts_with(".zan-release-") &&
+  mac_same_path(w, path_dir(staging_parent), mac_staging_root(user_data)) {
+    let _ = fs::remove_dir(w, staging_parent)
+  }
   Ok(())
 }
 

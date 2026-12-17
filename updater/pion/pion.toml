@@ -20,3 +20,5 @@ tar = { git = "https://github.com/AFK-surf/pion-packages.git", rev = "6bd996a4d9
 zip = { git = "https://github.com/AFK-surf/pion-packages.git", rev = "6bd996a4d9250e912b49d37ce1f51661346fc285", subdir = "packages/zip" }
 zstd = { git = "https://github.com/AFK-surf/pion-packages.git", rev = "6bd996a4d9250e912b49d37ce1f51661346fc285", subdir = "packages/zstd" }
 updater = { git = "https://github.com/AFK-surf/pion-packages.git", rev = "6bd996a4d9250e912b49d37ce1f51661346fc285", subdir = "packages/updater" }
+argp = { git = "https://github.com/AFK-surf/pion-packages.git", rev = "6bd996a4d9250e912b49d37ce1f51661346fc285", subdir = "packages/argp" }
+rand = { std = true }

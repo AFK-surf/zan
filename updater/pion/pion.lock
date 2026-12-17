@@ -2,6 +2,13 @@
 version = 1
 
 [[package]]
+name = "argp"
+git = "https://github.com/AFK-surf/pion-packages.git"
+ref = "rev:6bd996a4d9250e912b49d37ce1f51661346fc285"
+rev = "6bd996a4d9250e912b49d37ce1f51661346fc285"
+subdir = "packages/argp"
+
+[[package]]
 name = "base64"
 git = "https://github.com/AFK-surf/pion-packages.git"
 ref = "rev:dd407b1af28bd711c633ba11795def5af1c72439"

@@ -129,7 +129,9 @@ fn wait_for_lock_fixture(w : World) -> Result[String, String] {
 }
 
 pub fn main(w : World) -> Int {
-  match dispatch(w, world_args(w)) {
+  let args = world_args(w)
+  if maybe_updater_command(w, args) is Some(code) { return code }
+  match dispatch(w, args) {
     Ok(out) => { let _ = os::stdout_write_str(w, out); 0 }
     Err(e) => { let _ = os::stderr_write_str(w, e + "\n"); 1 }
   }
