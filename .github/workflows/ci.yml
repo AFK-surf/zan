@@ -743,10 +743,27 @@ jobs:
           WINSDK_ID="$(ls "/c/Program Files (x86)/Windows Kits/10/Include" 2>/dev/null | grep -E '^[0-9][0-9.]*$' | sort -V | tail -n 1 || true)"
           echo "WIN_TC_ID=${CLANG_ID}-msvc${MSVC_ID:-unknown}-sdk${WINSDK_ID:-unknown}" >> "$GITHUB_ENV"
 
+      # Central Icons' two npm archives (deps-icons.sh checks their SHA-256 before every use): main saves them once
+      # per deps-icons.sh revision, so no other run goes to npm.
+      - name: Restore Central Icons archives
+        id: central-icons
+        uses: actions/cache/restore@v4
+        with:
+          path: ui/deps/icon_pack_src
+          key: zan-central-icons-v1-${{ runner.os }}-${{ hashFiles('ui/scripts/deps-icons.sh') }}
+
       # The Setup draws its icons from installer/deps/icon_pack (Central Icons, as release.yml's fetch-deps.sh writes).
       - name: Write the icon pack (Central Icons)
         shell: bash
         run: bash ui/scripts/deps-icons.sh
+
+      - name: Save Central Icons archives (main only)
+        id: central-icons-save
+        if: github.ref == 'refs/heads/main' && steps.central-icons.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: ui/deps/icon_pack_src
+          key: ${{ steps.central-icons.outputs.cache-primary-key }}
 
       # Merge groups restore only; main runs save (PR-scoped ~100 MB CAS writes were 70% of the 10 GB quota).
       - name: Restore Windows Pion CAS
@@ -1228,14 +1245,14 @@ jobs:
 
       # main keeps the newest 2 CAS snapshots of this toolchain; merge groups only list what main would delete.
       - name: Prune superseded Windows installer Pion CAS (main keeps 2)
-        if: steps.pion-cas-save.outcome == 'success' || github.event_name == 'merge_group'
+        if: steps.pion-cas-save.outcome == 'success' || steps.central-icons-save.outcome == 'success' || github.event_name == 'merge_group'
         continue-on-error: true
         timeout-minutes: 1
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
           PRUNE_DRY_RUN: ${{ github.event_name == 'merge_group' && '1' || '0' }}
-        run: sh .github/scripts/ci-prune-caches.sh "$(( $(date +%s) + 50 ))" 2 "zan-win-pion-cas-v2-${WIN_TC_ID}-"
+        run: sh .github/scripts/ci-prune-caches.sh "$(( $(date +%s) + 50 ))" 2 "zan-win-pion-cas-v2-${WIN_TC_ID}-" "zan-central-icons-v1-${RUNNER_OS}-"
 
       - name: Save Go module & build cache (main only)
         id: go-cache-save
@@ -1360,6 +1377,15 @@ jobs:
             ui/deps/pion
           key: zan-native-deps-v1-${{ runner.os }}-${{ runner.arch }}-${{ steps.deps.outputs.invar_rev }}-${{ steps.deps.outputs.pion_rev }}
 
+      # Central Icons' two npm archives (deps-icons.sh checks their SHA-256 before every use): main saves them once
+      # per deps-icons.sh revision, so no other run goes to npm.
+      - name: Restore Central Icons archives
+        id: central-icons
+        uses: actions/cache/restore@v4
+        with:
+          path: ui/deps/icon_pack_src
+          key: zan-central-icons-v1-${{ runner.os }}-${{ hashFiles('ui/scripts/deps-icons.sh') }}
+
       - name: Checkout pinned Invar
         run: |
           set -euo pipefail
@@ -1372,6 +1398,14 @@ jobs:
           CLANG_ID="$(clang --version | head -n 1 | tr -cs 'A-Za-z0-9._-' '-' | sed 's/-$//')"
           SDK_ID="$(xcrun --show-sdk-version 2>/dev/null || echo unknown)"
           echo "MACOS_TC_ID=${CLANG_ID}-sdk${SDK_ID}" >> "$GITHUB_ENV"
+
+      - name: Save Central Icons archives (main only)
+        id: central-icons-save
+        if: github.ref == 'refs/heads/main' && steps.central-icons.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: ui/deps/icon_pack_src
+          key: ${{ steps.central-icons.outputs.cache-primary-key }}
 
       - name: Save pinned Invar and Pion std (main only)
         id: native-deps-save
@@ -1439,13 +1473,13 @@ jobs:
 
       # main keeps the newest 2 CAS snapshots of this toolchain; merge groups only list what main would delete.
       - name: Prune superseded macOS UI caches (main keeps 2 per prefix)
-        if: steps.native-deps-save.outcome == 'success' || steps.pion-cas-save.outcome == 'success' || github.event_name == 'merge_group'
+        if: steps.native-deps-save.outcome == 'success' || steps.pion-cas-save.outcome == 'success' || steps.central-icons-save.outcome == 'success' || github.event_name == 'merge_group'
         continue-on-error: true
         timeout-minutes: 1
         env:
           GH_TOKEN: ${{ github.token }}
           PRUNE_DRY_RUN: ${{ github.event_name == 'merge_group' && '1' || '0' }}
-        run: sh .github/scripts/ci-prune-caches.sh "$(( $(date +%s) + 50 ))" 2 "zan-macos-ui-pion-cas-v2-${MACOS_TC_ID}-" "zan-native-deps-v1-${RUNNER_OS}-${RUNNER_ARCH}-"
+        run: sh .github/scripts/ci-prune-caches.sh "$(( $(date +%s) + 50 ))" 2 "zan-macos-ui-pion-cas-v2-${MACOS_TC_ID}-" "zan-native-deps-v1-${RUNNER_OS}-${RUNNER_ARCH}-" "zan-central-icons-v1-${RUNNER_OS}-"
 
       - name: Check 60s duration target
         if: always()
@@ -1597,14 +1631,30 @@ jobs:
           $paths = @($env:GITHUB_WORKSPACE, $env:RUNNER_TEMP, $env:RUNNER_TOOL_CACHE, (Join-Path $env:USERPROFILE ".cache"), $env:LOCALAPPDATA,
             "C:\Program Files\LLVM", "C:\Program Files\Microsoft Visual Studio", "C:\Program Files (x86)\Windows Kits") |
             Where-Object { $_ }
+          # The Defender cmdlets go through WMI, which has taken 25-48 s on some runners: they run in their own
+          # runspace and the job waits at most 12 s for them (a scan left on only slows the build, it fails nothing).
           # Each cmdlet on its own: a runner whose Defender service is stopped (0x800106ba) or locks one setting still
           # gets the other.
-          try { Add-MpPreference -ExclusionPath $paths -ErrorAction Stop; $ex = "excluded $($paths.Count) dirs" }
-          catch { $ex = "exclusions skipped: $($_.Exception.Message)" }
-          try { Set-MpPreference -DisableRealtimeMonitoring $true -ErrorAction Stop } catch { $err = " ($($_.Exception.Message))" }
-          try { $rtp = if ((Get-MpComputerStatus).RealTimeProtectionEnabled) { "enabled$err" } else { "disabled" } }
-          catch { $rtp = "unknown: $($_.Exception.Message)" }
-          Write-Host "Defender rtp=$rtp; $ex; configured in $($sw.ElapsedMilliseconds) ms"
+          $ps = [powershell]::Create()
+          [void]$ps.AddScript({
+            param($paths)
+            try { Set-MpPreference -DisableRealtimeMonitoring $true -ErrorAction Stop } catch { $err = " ($($_.Exception.Message))" }
+            try { Add-MpPreference -ExclusionPath $paths -ErrorAction Stop; $ex = "excluded $($paths.Count) dirs" }
+            catch { $ex = "exclusions skipped: $($_.Exception.Message)" }
+            try { $rtp = if ((Get-MpComputerStatus).RealTimeProtectionEnabled) { "enabled$err" } else { "disabled" } }
+            catch { $rtp = "unknown: $($_.Exception.Message)" }
+            "Defender rtp=$rtp; $ex"
+          }).AddArgument($paths)
+          $run = $ps.BeginInvoke()
+          if ($run.AsyncWaitHandle.WaitOne(12000)) {
+            Write-Host "$($ps.EndInvoke($run)); configured in $($sw.ElapsedMilliseconds) ms"
+          } else {
+            # Disposing a runspace waits for its pipeline: stop it without waiting and leave the process directly.
+            [void]$ps.BeginStop($null, $null)
+            Write-Host "::warning title=Defender::not configured after $($sw.ElapsedMilliseconds) ms; continuing with the runner default"
+            [Console]::Out.Flush()
+            [Environment]::Exit(0)
+          }
 
       - name: Configure Git LF
         shell: bash
@@ -1637,6 +1687,15 @@ jobs:
             ui/deps/pion
           key: zan-native-deps-v2-${{ runner.os }}-${{ runner.arch }}-${{ steps.deps.outputs.invar_rev }}-${{ steps.deps.outputs.pion_rev }}
 
+      # Central Icons' two npm archives (deps-icons.sh checks their SHA-256 before every use): main saves them once
+      # per deps-icons.sh revision, so no other run goes to npm.
+      - name: Restore Central Icons archives
+        id: central-icons
+        uses: actions/cache/restore@v4
+        with:
+          path: ui/deps/icon_pack_src
+          key: zan-central-icons-v1-${{ runner.os }}-${{ hashFiles('ui/scripts/deps-icons.sh') }}
+
       - name: Checkout pinned Invar
         shell: bash
         run: |
@@ -1647,6 +1706,14 @@ jobs:
             git -C ui/deps/invar clean -fdq
           fi
           bash ui/scripts/fetch-deps.sh
+
+      - name: Save Central Icons archives (main only)
+        id: central-icons-save
+        if: github.ref == 'refs/heads/main' && steps.central-icons.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: ui/deps/icon_pack_src
+          key: ${{ steps.central-icons.outputs.cache-primary-key }}
 
       - name: Fetch WebView2 and identify the Windows toolchain
         shell: bash
@@ -1754,14 +1821,14 @@ jobs:
 
       # main keeps the newest 2 CAS snapshots of this toolchain; merge groups only list what main would delete.
       - name: Prune superseded Windows UI caches (main keeps 2 per prefix)
-        if: steps.native-deps-save.outcome == 'success' || steps.pion-cas-save.outcome == 'success' || github.event_name == 'merge_group'
+        if: steps.native-deps-save.outcome == 'success' || steps.pion-cas-save.outcome == 'success' || steps.central-icons-save.outcome == 'success' || github.event_name == 'merge_group'
         continue-on-error: true
         timeout-minutes: 1
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
           PRUNE_DRY_RUN: ${{ github.event_name == 'merge_group' && '1' || '0' }}
-        run: sh .github/scripts/ci-prune-caches.sh "$(( $(date +%s) + 50 ))" 2 "zan-win-ui-pion-cas-v2-${WIN_TC_ID}-" "zan-native-deps-v2-${RUNNER_OS}-${RUNNER_ARCH}-"
+        run: sh .github/scripts/ci-prune-caches.sh "$(( $(date +%s) + 50 ))" 2 "zan-win-ui-pion-cas-v2-${WIN_TC_ID}-" "zan-native-deps-v2-${RUNNER_OS}-${RUNNER_ARCH}-" "zan-central-icons-v1-${RUNNER_OS}-"
 
       - name: Check 60s duration target
         if: always()
