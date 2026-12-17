@@ -20,6 +20,29 @@ class DesktopInput:
         AX.AXUIElementSetMessagingTimeout(self.app, 1.0)
         AX.AXUIElementSetAttributeValue(self.app, "AXEnhancedUserInterface", True)
 
+    def focus(self):
+        if attr(self.app, "AXFrontmost") and attr(self.app, "AXFocusedWindow"):
+            return True
+        from AppKit import NSApplicationActivateIgnoringOtherApps, NSRunningApplication
+
+        app = NSRunningApplication.runningApplicationWithProcessIdentifier_(self.pid)
+        if app is not None:
+            app.activateWithOptions_(NSApplicationActivateIgnoringOtherApps)
+        AX.AXUIElementSetAttributeValue(self.app, "AXFrontmost", True)
+        windows = attr(self.app, "AXWindows") or []
+        if windows:
+            AX.AXUIElementPerformAction(windows[0], "AXRaise")
+        return bool(attr(self.app, "AXFrontmost") and attr(self.app, "AXFocusedWindow"))
+
+    def diagnostics(self):
+        focused = attr(self.app, "AXFocusedWindow")
+        frontmost = attr(self.app, "AXFrontmost")
+        sidebars = self.find("Sidebar", roots=[focused], role="AXGroup") if focused else []
+        sidebar_labels = [attr(node, "AXDescription") or attr(node, "AXTitle") or ""
+                          for node, role in self.nodes(sidebars) if role == "AXButton"]
+        return dict(frontmost=bool(frontmost), focused_window=bool(focused),
+                    windows=self.window_titles(), sidebar_buttons=sidebar_labels)
+
     def sidebar_buttons(self, label):
         window = attr(self.app, "AXFocusedWindow")
         if not window or not attr(self.app, "AXFrontmost"):
