@@ -1002,7 +1002,260 @@ def check_updater_commands(go_exe: str, pion_bin: Path, tmp: Path) -> int:
         )
         assert (result.returncode, result.stdout, result.stderr) == (0, b"", b""), (binary, result)
     assert run_bin(pion_bin, ["watch", *user_data]) == (0, b"", b"")
-    return 5
+    return 5 + check_launcher_shell(go_updater, pion_bin, tmp) + check_shell_lifecycle(go_updater, pion_bin, tmp)
+
+
+def check_launcher_shell(go_bin: Path, pion_bin: Path, tmp: Path) -> int:
+    if os.name == "nt":
+        return 0
+    results = []
+    for binary in (go_bin, pion_bin):
+        profile = tmp / ("shell-" + binary.name)
+        bundled = profile / "bundled"
+        bundled.mkdir(parents=True)
+        (bundled / "index.html").write_text("bundled", encoding="utf-8")
+        version_file = profile / "zan-version.json"
+        version_file.write_text(json.dumps({
+            "version": "0.5.4", "engineVersion": "0.5.4-engine", "platform": "darwin-arm64",
+        }), encoding="utf-8")
+        active_file = profile / "shell-updates/active.json"
+        version = "0.5.5"
+        overlay = active_file.parent / "versions" / version
+        overlay.mkdir(parents=True)
+        (overlay / "index.html").write_text("overlay", encoding="utf-8")
+        active = {
+            "version": version, "engineVersion": "0.5.4-engine", "sha256": "a" * 64,
+            "pendingVerify": True, "bootFailures": 0, "installedAt": "2026-12-17T06:00:00Z",
+        }
+        active_file.write_text(json.dumps(active), encoding="utf-8")
+        (profile / "updates").mkdir()
+        user_data = ["--user-data-dir", str(profile)]
+        prepare = ["prepare-shell", *user_data, "--bundled-shell-dir", str(bundled), "--version-file", str(version_file)]
+        code, out, err = run_bin(binary, prepare)
+        assert code == 0 and not err, (binary, code, out, err)
+        settings = dict(line.split("=", 1) for line in out.decode().splitlines())
+        runtime = Path(settings["SHELL_DIR"])
+        assert runtime == profile / "shell-runtime" and settings["VERIFY_VER"] == version, settings
+        assert (runtime / "index.html").read_text() == "overlay"
+        assert json.loads(active_file.read_text())["bootFailures"] == 1
+        code, out, err = run_bin(binary, [
+            "verify-boot", *user_data, "--shell-version", version, "--pid", str(os.getpid()), "--hold", "1ms",
+        ])
+        assert (code, out, err) == (0, b"", b""), (binary, code, out, err)
+        finished = json.loads(active_file.read_text())
+        assert finished["pendingVerify"] is False and finished["bootFailures"] == 0, finished
+        status = json.loads((profile / "updates/status.json").read_text())
+        assert status["state"] == "up_to_date" and status["currentVersion"] == version, status
+        assert json.loads((runtime / "update-status.json").read_text()) == status
+        results.append(finished)
+
+        active_file.write_text(json.dumps({**active, "bootFailures": 2}), encoding="utf-8")
+        code, out, err = run_bin(binary, prepare)
+        assert (code, out, err) == (0, f"SHELL_DIR={runtime}\nVERIFY_VER=\n".encode(), b""), (binary, code, out, err)
+        assert (runtime / "index.html").read_text() == "bundled"
+    assert results[0] == results[1], results
+    return 3
+
+
+
+def shell_profile(root: Path, **active) -> tuple[Path, list[str], list[str]]:
+    """Profile with a bundled shell, a 0.5.5 overlay and an active marker."""
+    bundled = root / "bundled"
+    bundled.mkdir(parents=True)
+    (bundled / "index.html").write_text("bundled", encoding="utf-8")
+    version_file = root / "zan-version.json"
+    version_file.write_text(json.dumps({
+        "version": "0.5.4", "engineVersion": "0.5.4-engine", "platform": "darwin-arm64",
+    }), encoding="utf-8")
+    overlay = root / "shell-updates/versions/0.5.5"
+    overlay.mkdir(parents=True)
+    (overlay / "index.html").write_text("overlay", encoding="utf-8")
+    marker = {
+        "version": "0.5.5", "engineVersion": "0.5.4-engine", "sha256": "a" * 64,
+        "pendingVerify": True, "bootFailures": 0, "installedAt": "2026-12-17T06:00:00Z", **active,
+    }
+    (root / "shell-updates/active.json").write_text(json.dumps(marker), encoding="utf-8")
+    (root / "updates").mkdir()
+    user_data = ["--user-data-dir", str(root)]
+    prepare = ["prepare-shell", *user_data, "--bundled-shell-dir", str(bundled), "--version-file", str(version_file)]
+    return bundled, user_data, prepare
+
+
+def prepared_shell(binary: Path, prepare: list[str]) -> tuple[Path, str]:
+    code, out, err = run_bin(binary, prepare)
+    assert code == 0 and not err, (binary, code, out, err)
+    settings = dict(line.split("=", 1) for line in out.decode().splitlines())
+    return Path(settings["SHELL_DIR"]), settings["VERIFY_VER"]
+
+
+def check_shell_lifecycle(go_bin: Path, pion_bin: Path, tmp: Path) -> int:
+    if os.name == "nt":
+        return 0
+    dead = subprocess.Popen(["true"])
+    dead.wait()
+    checks = 0
+    outcomes: dict[str, list] = {}
+
+    def record(label, binary, value):
+        outcomes.setdefault(label, []).append(value)
+
+    for binary in (go_bin, pion_bin):
+        def profile(tag, **active):
+            return shell_profile(tmp / f"life-{tag}-{binary.name}", **active)
+
+        def active_of(user_data):
+            return json.loads((Path(user_data[1]) / "shell-updates/active.json").read_text())
+
+        # Two boots that exit early fall back to the bundled shell.
+        bundled, user_data, prepare = profile("crash")
+        for attempt in (1, 2):
+            shell, verify = prepared_shell(binary, prepare)
+            assert (shell / "index.html").read_text() == "overlay" and verify == "0.5.5", (binary, attempt)
+            assert run_bin(binary, ["verify-boot", *user_data, "--shell-version", "0.5.5", "--pid", str(dead.pid),
+                                    "--hold", "1ms"]) == (0, b"", b""), binary
+            assert active_of(user_data)["bootFailures"] == attempt, (binary, active_of(user_data))
+        shell, verify = prepared_shell(binary, prepare)
+        assert (shell / "index.html").read_text() == "bundled" and verify == "", (binary, verify)
+        record("crash", binary, active_of(user_data))
+
+        # A live browser owning the profile is a rendezvous, not a failed boot.
+        bundled, user_data, prepare = profile("singleton", bootFailures=1)
+        os.symlink(f"host-{os.getpid()}", Path(user_data[1]) / "SingletonLock")
+        shell, verify = prepared_shell(binary, prepare)
+        assert verify == "" and active_of(user_data)["bootFailures"] == 1, (binary, verify, active_of(user_data))
+        assert run_bin(binary, ["verify-boot", *user_data, "--shell-version", "0.5.5", "--pid", str(dead.pid),
+                                "--hold", "1ms"]) == (0, b"", b""), binary
+        record("singleton", binary, active_of(user_data))
+
+        # A higher staged app update stays visible after the shell verifies.
+        bundled, user_data, prepare = profile("pending")
+        root = Path(user_data[1])
+        prepared_shell(binary, prepare)
+        (root / "updates/status.json").write_text(json.dumps({
+            "state": "staged_app", "currentVersion": "0.5.4", "bundleVersion": "0.5.4", "availableVersion": "0.5.6",
+            "layer": "full", "downloadedBytes": 9, "fullArchiveBytes": 9, "checkedAt": "2026-12-17T06:00:00Z",
+            "message": "Update 0.5.6 ready",
+        }), encoding="utf-8")
+        (root / "updates/pending.json").write_text(json.dumps({
+            "version": "0.5.6", "fromVersion": "0.5.4", "engineVersion": "0.5.4-engine", "treeSha256": "b" * 64,
+            "stagedPath": str(root / "staged"), "installPath": str(root / "Zan.app"), "method": "delta",
+            "downloadedBytes": 37, "fullArchiveBytes": 163, "readyAt": "2026-12-17T06:00:00Z",
+        }), encoding="utf-8")
+        assert run_bin(binary, ["verify-boot", *user_data, "--shell-version", "0.5.5", "--pid", str(os.getpid()),
+                                "--hold", "1ms"]) == (0, b"", b""), binary
+        status = json.loads((root / "updates/status.json").read_text())
+        assert json.loads((root / "shell-runtime/update-status.json").read_text()) == status
+        assert status["state"] == "staged_app" and status["currentVersion"] == "0.5.5", status
+        record("pending", binary, (status, active_of(user_data)))
+
+        # A runtime copy that cannot be written keeps the boot unverified.
+        bundled, user_data, prepare = profile("mirror")
+        root = Path(user_data[1])
+        prepared_shell(binary, prepare)
+        (root / "shell-runtime/update-status.json").mkdir(exist_ok=True)
+        code, out, err = run_bin(binary, ["verify-boot", *user_data, "--shell-version", "0.5.5",
+                                          "--pid", str(os.getpid()), "--hold", "1ms"])
+        assert code == 1 and out == b"" and err, (binary, code, out, err)
+        assert active_of(user_data)["pendingVerify"] is True, (binary, active_of(user_data))
+        record("mirror", binary, active_of(user_data))
+
+        # Unusable overlays launch the bundled shell without a verification.
+        for tag, change in (
+            ("corrupt", lambda root: (root / "shell-updates/active.json").write_text("{", encoding="utf-8")),
+            ("missing-index", lambda root: (root / "shell-updates/versions/0.5.5/index.html").unlink()),
+            ("linked-index", lambda root: ((root / "shell-updates/versions/0.5.5/index.html").unlink(),
+                                           os.symlink("../../../bundled/index.html",
+                                                      root / "shell-updates/versions/0.5.5/index.html"))),
+            ("engine", lambda root: None),
+            ("older", lambda root: None),
+        ):
+            active = {"engineVersion": "other"} if tag == "engine" else {"version": "0.5.4"} if tag == "older" else {}
+            bundled, user_data, prepare = profile(tag, **active)
+            root = Path(user_data[1])
+            change(root)
+            shell, verify = prepared_shell(binary, prepare)
+            assert (shell / "index.html").read_text() == "bundled" and verify == "", (binary, tag, verify)
+            marker = root / "shell-updates/active.json"
+            record(tag, binary, marker.read_text() if marker.exists() else None)
+        assert not (tmp / f"life-older-{binary.name}/shell-updates/active.json").exists(), binary
+
+    for label, values in outcomes.items():
+        if label == "pending":
+            (go_status, go_active), (pion_status, pion_active) = values
+            assert go_active == pion_active and go_status == pion_status, (label, values)
+        else:
+            assert values[0] == values[1], (label, values)
+        checks += 1
+
+    # A held shell state lock makes the Pion launcher use the bundled shell.
+    bundled, user_data, prepare = shell_profile(tmp / "life-busy")
+    holder = subprocess.Popen([str(pion_bin), "lock-hold", str(Path(user_data[1]) / "shell-updates/state.lock")],
+                              stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    try:
+        assert select.select([holder.stdout], [], [], 10)[0] and holder.stdout.readline() == f"{holder.pid}\n".encode()
+        started = time.monotonic()
+        code, out, err = run_bin(pion_bin, prepare)
+        assert (code, out, err) == (0, f"SHELL_DIR={bundled}\nVERIFY_VER=\n".encode(), b""), (code, out, err)
+        assert time.monotonic() - started >= 1.5, "prepare-shell waits for the state lock"
+        active = json.loads((Path(user_data[1]) / "shell-updates/active.json").read_text())
+        assert active["bootFailures"] == 0, active
+    finally:
+        holder.communicate(b"x", timeout=10)
+    return checks + 1 + check_shell_archive_limits(pion_bin, tmp)
+
+
+def check_shell_archive_limits(pion_bin: Path, tmp: Path) -> int:
+    def archive(tag, entries):
+        path = tmp / f"shell-{tag}.tar.gz"
+        with tarfile.open(path, "w:gz") as out:
+            for info, data in entries:
+                out.addfile(info, io.BytesIO(data) if data is not None else None)
+        return path
+
+    def regular(name, data=b"x"):
+        info = tarfile.TarInfo(name)
+        info.size = len(data)
+        info.mode = 0o755
+        return info, data
+
+    def link(name, kind, target):
+        info = tarfile.TarInfo(name)
+        info.type = kind
+        info.linkname = target
+        return info, None
+
+    def extract(path, tag):
+        dest = tmp / f"shell-out-{tag}"
+        result = subprocess.run([str(pion_bin), "extract-archive", "shell-tar.gz", str(path), str(dest)],
+                                capture_output=True, umask=0o022, timeout=60)
+        return result, dest
+
+    good = archive("good", [regular("index.html"), regular("lib/app.js")])
+    result, dest = extract(good, "good")
+    assert result.returncode == 0, result
+    modes = {p.relative_to(dest).as_posix(): p.stat().st_mode & 0o7777 for p in dest.rglob("*")}
+    assert modes == {"index.html": 0o600, "lib": 0o700, "lib/app.js": 0o600}, modes
+
+    oversized = tmp / "shell-oversized.tar.gz"
+    header = tarfile.TarInfo("index.html")
+    header.size = (32 << 20) + 1
+    oversized.write_bytes(gzip.compress(header.tobuf(format=tarfile.USTAR_FORMAT)))
+    many = [regular("index.html")] + [regular(f"f{i}") for i in range(512)]
+    cases = [
+        ("oversized", oversized, b"exceeds max"),
+        ("many", archive("many", many), b"file count limit"),
+        ("symlink", archive("symlink", [regular("index.html"), link("app.js", tarfile.SYMTYPE, "index.html")]),
+         b"disallowed tar entry type"),
+        ("hardlink", archive("hardlink", [regular("index.html"), link("app.js", tarfile.LNKTYPE, "index.html")]),
+         b"disallowed tar entry type"),
+        ("escape", archive("escape", [regular("index.html"), regular("../escape.js")]), b""),
+        ("case", archive("case", [regular("index.html"), regular("App.js"), regular("app.js")]), b"case collision"),
+    ]
+    for tag, path, reason in cases:
+        result, dest = extract(path, tag)
+        assert result.returncode == 1 and reason in result.stderr, (tag, result)
+    assert not (tmp / "escape.js").exists()
+    return 1 + len(cases)
 
 
 def check_mac_signed_workflow(pion_bin: Path, live: Path, tmp: Path) -> int:

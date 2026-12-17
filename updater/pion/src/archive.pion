@@ -20,6 +20,7 @@ struct BundleExtraction {
   directories : Map[String, Bool]
   links : Array[(String, String)]
   mut size : Int64
+  shell : Bool
 }
 
 fn archive_result[T, E](result : Result[T, E], message : (E) -> String) -> Result[T, String] {
@@ -43,7 +44,7 @@ fn ensure_archive_dirs(stage : BundleExtraction, rel : String, include_leaf : Bo
     directory = if i == 0 { parts[i] } else { directory + "/" + parts[i] }
     if !stage.directories.contains(directory) {
       record_archive_path(stage, directory)?
-      fs_result(fs_ops::ensure_dir_mode_under_nofollow(stage.root, directory, 493))?
+      fs_result(fs_ops::ensure_dir_mode_under_nofollow(stage.root, directory, if stage.shell { 448 } else { 493 }))?
       stage.directories[directory] = true
     }
   }
@@ -57,11 +58,13 @@ fn write_archive_file(
   executable : Bool,
   write : (fs_ops::File) -> Result[Int64, String],
 ) -> Result[Unit, String] {
-  if size < 0L || size > MAX_BUNDLE_BYTES - stage.size {
+  let limit = if stage.shell { MAX_SHELL_ARCHIVE_BYTES } else { MAX_BUNDLE_BYTES }
+  if size < 0L || size > limit - stage.size {
     return Err("bundle archive exceeds max uncompressed size")
   }
   ensure_archive_dirs(stage, rel, false)?
-  let file = fs_result(fs_ops::create_excl_open_under_nofollow(stage.root, rel, if executable { 493 } else { 420 }))?
+  let mode = if stage.shell { 384 } else if executable { 493 } else { 420 }
+  let file = fs_result(fs_ops::create_excl_open_under_nofollow(stage.root, rel, mode))?
   let result = write(file)
   let closed = fs_result(file.close())
   if result? != size { return Err("archive entry size mismatch: " + rel) }
@@ -72,8 +75,8 @@ fn write_archive_file(
 
 // Both layers pull a bounded piece at a time. After TAR EOF the caller
 // drains GZIP to verify trailers and concatenated members before publishing.
-fn gzip_archive_source(file : fs_ops::File) -> Result[(Int) -> Result[Bytes, String], String] {
-  let decoder = archive_result(flate::GzipStreamDecoder::with_max_output(MAX_BUNDLE_BYTES + 536870912L), flate::flate_error_message)?
+fn gzip_archive_source(file : fs_ops::File, max_output : Int64 = MAX_BUNDLE_BYTES + 536870912L) -> Result[(Int) -> Result[Bytes, String], String] {
+  let decoder = archive_result(flate::GzipStreamDecoder::with_max_output(max_output), flate::flate_error_message)?
   let mut more = false
   let mut offset = 0L
   let size = file.size_at_open()
@@ -111,10 +114,13 @@ fn archive_trim_dir(name : String) -> String {
 }
 
 fn unpack_tar_gz_open(file : fs_ops::File, stage : BundleExtraction) -> Result[Unit, String] {
-  let read = gzip_archive_source(file)?
-  let limits = tar::Limits::{ ..tar::Limits::streaming(), max_entry_size: MAX_BUNDLE_BYTES }
+  let read = if stage.shell { gzip_archive_source(file, MAX_SHELL_ARCHIVE_BYTES + 4194304L)? } else { gzip_archive_source(file)? }
+  let limit = if stage.shell { MAX_SHELL_ARCHIVE_BYTES } else { MAX_BUNDLE_BYTES }
+  let limits = tar::Limits::{ ..tar::Limits::streaming(), max_entry_size: limit }
   let archive = tar::StreamReader::with_limits(read, limits)
   let mut wrapper = ""
+  let mut shell_files = 0
+  let mut shell_index = false
   while true {
     let header = match archive_result(archive.next(), tar::error_message)? {
       Some(header) => header
@@ -124,7 +130,7 @@ fn unpack_tar_gz_open(file : fs_ops::File, stage : BundleExtraction) -> Result[U
     if name == "" || name == "." { continue }
     validate_bundle_path(name, false)?
     let entry_type = header.typeflag
-    if wrapper == "" {
+    if !stage.shell && wrapper == "" {
       let slash = name.index_of("/")
       if slash >= 0 {
         wrapper = name.slice(0, slash + 1)
@@ -138,11 +144,16 @@ fn unpack_tar_gz_open(file : fs_ops::File, stage : BundleExtraction) -> Result[U
     record_archive_path(stage, rel)?
     if entry_type == tar::type_dir() {
       ensure_archive_dirs(stage, rel, true)?
-    } else if entry_type == tar::type_symlink() {
+    } else if entry_type == tar::type_symlink() && !stage.shell {
       validate_bundle_link(rel, header.linkname)?
       ensure_archive_dirs(stage, rel, false)?
       stage.links.push((rel, header.linkname))
     } else if entry_type == tar::type_reg() || entry_type == tar::type_reg_a() {
+      if stage.shell {
+        shell_files = shell_files + 1
+        if shell_files > 512 { return Err("shell archive exceeds file count limit") }
+        if rel == "index.html" { shell_index = true }
+      }
       write_archive_file(stage, rel, header.size, (header.mode & 73L) != 0L, fn(out : fs_ops::File) -> Result[Int64, String] {
         let mut offset = 0L
         let copied = archive.copy_data(fn(chunk : Bytes) -> Result[Unit, String] {
@@ -157,6 +168,7 @@ fn unpack_tar_gz_open(file : fs_ops::File, stage : BundleExtraction) -> Result[U
     }
   }
   while read(ARCHIVE_CHUNK)?.length() != 0 {}
+  if stage.shell && !shell_index { return Err("shell archive missing index.html") }
   // No archive symlink is present while directories or regular files are written.
   for link in stage.links {
     let (rel, target) = link
@@ -254,7 +266,7 @@ fn publish_archive_tree(w : World, root : String, destination : String) -> Resul
 pub fn unpack_bundle_archive(w : World, source : String, destination : String, format : BundleArchive) -> Result[Unit, String] {
   let destination = clean_path(destination)
   let root = io_result(fs::create_temp_dir(w, path_dir(destination), ".zan-unpack-*"))?
-  let stage = BundleExtraction::{ root, paths: Map(), directories: Map(), links: [], size: 0L }
+  let stage = BundleExtraction::{ root, paths: Map(), directories: Map(), links: [], size: 0L, shell: false }
   let result = match format {
     BundleArchive::TarGz => unpack_tar_gz(source, stage)
     BundleArchive::Zip => unpack_zip(source, stage)
@@ -265,4 +277,9 @@ pub fn unpack_bundle_archive(w : World, source : String, destination : String, f
   }
   if published is Err(_) { let _ = fs::remove_all(w, root) }
   published
+}
+
+fn unpack_shell_archive(source : String, private_root : String) -> Result[Unit, String] {
+  let stage = BundleExtraction::{ root: private_root, paths: Map(), directories: Map(), links: [], size: 0L, shell: true }
+  unpack_tar_gz(source, stage)
 }

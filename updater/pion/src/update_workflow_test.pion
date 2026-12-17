@@ -5,7 +5,7 @@ import "os"
 test "release planning respects rollout, shell denylist, and delta fallback" {
   let manifest = sample_manifest_obj("0.3.1", "2026-12-07T12:00:00Z", "2027-01-06T12:00:00Z")
   let bundle = BundleVersion::{ version: "0.3.0", engine_version: manifest.engine_version, platform: "win32-x64" }
-  debug_assert(select_release_plan(manifest, bundle, bundle.version, 0L) is Ok(ReleasePlan::Shell), "shell when the engine matches")
+  debug_assert(select_release_plan(manifest, bundle, bundle.version, 0L) is Ok(ReleasePlan::Shell(_, _)), "shell when the engine matches")
   debug_assert(select_release_plan(Manifest::{ ..manifest, paused: true }, bundle, bundle.version, 0L) is Ok(ReleasePlan::NoUpdate(_)), "paused feed")
   debug_assert(select_release_plan(Manifest::{ ..manifest, rollout_percent: 20L }, bundle, bundle.version, 20L) is Ok(ReleasePlan::NoUpdate(_)), "excluded rollout bucket")
   debug_assert(select_release_plan(manifest, bundle, manifest.version, 0L) is Ok(ReleasePlan::NoUpdate(_)), "effective version already current")
