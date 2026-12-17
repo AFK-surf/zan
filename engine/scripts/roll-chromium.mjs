@@ -82,7 +82,9 @@ function stack(dir, base, head, queue) {
     if (changes.size !== blocks.length || blocks.some(b => !changes.has(b.target))) {
       throw new Error(`${rel}: changed paths differ from the declared domain: ${JSON.stringify([...changes.keys()])}`);
     }
-    const unchanged = blocks.every(b => changes.get(b.target) === `:${b.mode} ${b.mode} ${b.before} ${b.after} M`);
+    const unchanged = new Set(blocks
+      .filter(b => changes.get(b.target) === `:${b.mode} ${b.mode} ${b.before} ${b.after} M`)
+      .map(b => b.target));
     parent = commit;
     return { commit, unchanged };
   });
@@ -104,12 +106,17 @@ function contextWidth(block) {
 }
 
 function renderPatch(dir, { commit, unchanged }, { text, blocks }) {
-  if (unchanged) return text; // Keep original hunk boundaries, preamble and bytes for untouched domains.
-  const sections = text.split(/^(?=diff --git )/m).filter(section => section.startsWith("diff --git "));
-  return blocks.map(({ target }, i) => git(dir, ["-c", "diff.suppressBlankEmpty=false", "diff", "--binary",
-    "--full-index", "--no-renames", "--no-ext-diff", "--no-textconv", "--no-color", "--src-prefix=a/",
-    "--dst-prefix=b/", "--diff-algorithm=myers", "--indent-heuristic", "--inter-hunk-context=0",
-    `-U${contextWidth(sections[i])}`, `${commit}^`, commit, "--", target])).join("");
+  if (unchanged.size === blocks.length) return text; // Keep original hunk boundaries, preamble and bytes for untouched domains.
+  const sections = text.split(/^(?=diff --git )/m);
+  const preamble = text.startsWith("diff --git ") ? "" : sections.shift();
+  if (sections.length !== blocks.length) throw new Error(`${commit}: patch section count mismatch`);
+  return preamble + blocks.map(({ target }, i) => {
+    if (unchanged.has(target)) return sections[i];
+    return git(dir, ["-c", "diff.suppressBlankEmpty=false", "diff", "--binary",
+      "--full-index", "--no-renames", "--no-ext-diff", "--no-textconv", "--no-color", "--src-prefix=a/",
+      "--dst-prefix=b/", "--diff-algorithm=myers", "--indent-heuristic", "--inter-hunk-context=0",
+      `-U${contextWidth(sections[i])}`, `${commit}^`, commit, "--", target]);
+  }).join("");
 }
 
 async function exportQueue(repo, dir, scratch, base, head, queue) {
@@ -190,6 +197,8 @@ async function roll(repo, dir, scratch, from, to, queue, reportFile, write) {
   const report = { from, to, oldHead, status: "error" };
   const save = () => fs.writeFileSync(reportFile, JSON.stringify(report, null, 2) + "\n");
   try {
+    // Include new files even if the commit introducing a new entry point never touched a patched path.
+    report.addedPaths = names(git(dir, ["diff", "--no-renames", "--name-only", "--diff-filter=A", "-z", from, to]));
     const commits = git(dir, ["rev-list", "--reverse", `${from}..${oldHead}`]).trim().split("\n");
     let oldParent = from;
     let newParent = to;
@@ -222,8 +231,6 @@ async function roll(repo, dir, scratch, from, to, queue, reportFile, write) {
     report.head = newParent;
     report.rangeDiff = git(dir, ["range-diff", "--no-color", `${from}..${oldHead}`, `${to}..${report.head}`]);
     report.upstream = upstream(dir, range, queue.flatMap(p => p.blocks.map(b => b.target)));
-    // Include new files even if the commit introducing a new entry point never touched a patched path.
-    report.addedPaths = names(git(dir, ["diff", "--no-renames", "--name-only", "--diff-filter=A", "-z", from, to]));
     if (write) report.coldTree = await exportQueue(repo, dir, scratch, to, report.head, queue);
     else stack(dir, to, report.head, queue);
     report.status = "clean";
