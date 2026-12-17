@@ -1,10 +1,11 @@
-///| macOS helper used after the browser has committed to quit.
+///| Relaunch helper used after the browser has committed to quit.
 import "fs"
+import "ioerr"
 import "json"
 import "os"
 import "proc"
 
-pub struct MacRelaunchOptions {
+pub struct RelaunchOptions {
   pub user_data : String
   pub wait_pid : Int
   pub target : String
@@ -26,21 +27,30 @@ fn mac_relaunch_install(w : World, target : String, pending : PendingAppUpdate) 
   if mac_same_path(w, pending.install_path, target) { Some(target) } else { None }
 }
 
-fn mac_launch_target(w : World, target : String, user_data : String) -> Result[Unit, String] {
+fn launch_target(w : World, target : String, user_data : String) -> Result[Unit, String] {
   let user_arg = "--user-data-dir=" + user_data
-  if target.ends_with(".app") {
+  if !os::is_windows() && target.ends_with(".app") {
     let args = ["/usr/bin/open", "-n", target]
     if user_data != "" { args.push("--args"); args.push(user_arg) }
-    let _ = mac_command(w, args)?
+    let _ = run_updater_tool(w, args)?
   } else {
     let args = [target]
     if user_data != "" { args.push(user_arg) }
-    let _ = io_result(proc::spawn_detached(w, args, proc::spawn_options()))?
+    if proc::spawn_detached(w, args, proc::spawn_options()) is Err(e) {
+      // A Windows Job may forbid breakaway. Launch inside it and release
+      // our handles without terminating the new process group.
+      if !os::is_windows() || !ioerr::is_unsupported(e) { return Err(e.message) }
+      let child = io_result(proc::start(w, args, proc::SpawnOptions::{
+        ..proc::spawn_options(), new_process_group: true, keep_tree_on_close: true,
+        stdin: proc::Stdio::Null, stdout: proc::Stdio::Null, stderr: proc::Stdio::Null,
+      }))?
+      proc::child_close(w, child)
+    }
   }
   Ok(())
 }
 
-fn mac_completed_relaunch(w : World, path : String, pid : Int) -> Bool {
+fn completed_relaunch(w : World, path : String, pid : Int) -> Bool {
   if pid <= 0 || proc::pid_alive(w, pid) { return false }
   match read_text(w, path) {
     Ok(text) => match parse_json_obj(text) {
@@ -54,19 +64,25 @@ fn mac_completed_relaunch(w : World, path : String, pid : Int) -> Bool {
   }
 }
 
-fn mac_write_completed_relaunch(w : World, path : String, pid : Int) -> Result[Unit, String] {
+fn write_completed_relaunch(w : World, path : String, pid : Int) -> Result[Unit, String] {
   let fields : Array[json::JsonField] = []
   jf_i(fields, "waitPid", pid.to_int64())
   jf_i(fields, "completedAtUnix", clock_now_ms(w) / 1000L)
   mac_write_json(path, json::stringify(json::JsonValue::JObj(fields)))
 }
 
-fn mac_relaunch_apply(w : World, opts : MacRelaunchOptions) -> String {
+fn relaunch_apply(w : World, opts : RelaunchOptions) -> String {
   let deadline = proc::monotonic_ms(w) + 10000L
   while true {
     let pending = match mac_read_pending(w, opts.user_data) {
       Ok(Some(pending)) => pending
       _ => return opts.target
+    }
+    if os::is_windows() {
+      if win_apply_pending(w, pending, path_dir(opts.target)) is Err(error) {
+        let _ = os::stderr_write_str(w, "zan-updater relaunch: " + error + "\n")
+      }
+      return opts.target
     }
     let install = match mac_relaunch_install(w, opts.target, pending) {
       Some(install) => install
@@ -88,34 +104,35 @@ fn mac_relaunch_apply(w : World, opts : MacRelaunchOptions) -> String {
   opts.target
 }
 
-fn mac_relaunch_locked(w : World, opts : MacRelaunchOptions) -> Result[Unit, String] {
+fn relaunch_locked(w : World, opts : RelaunchOptions) -> Result[Unit, String] {
   let done = path_join(opts.user_data, "updates/relaunch-done.json")
-  if opts.user_data != "" && mac_completed_relaunch(w, done, opts.wait_pid) { return Ok(()) }
+  if opts.user_data != "" && completed_relaunch(w, done, opts.wait_pid) { return Ok(()) }
   if opts.wait_pid > 0 {
     let timeout = if opts.timeout_ms > 0 { opts.timeout_ms } else { 30000 }
     if !io_result(proc::pid_wait_exit(w, opts.wait_pid, timeout))? {
       return Err("timed out waiting for pid " + opts.wait_pid.to_string() + " to exit")
     }
   }
-  let target = if opts.user_data == "" { opts.target } else { mac_relaunch_apply(w, opts) }
-  mac_launch_target(w, target, opts.user_data)?
+  let target = if opts.user_data == "" { opts.target } else { relaunch_apply(w, opts) }
+  launch_target(w, target, opts.user_data)?
   if opts.user_data != "" && opts.wait_pid > 0 {
-    let _ = mac_write_completed_relaunch(w, done, opts.wait_pid)
+    let _ = write_completed_relaunch(w, done, opts.wait_pid)
   }
   Ok(())
 }
 
-pub fn relaunch_mac(w : World, opts : MacRelaunchOptions) -> Result[Unit, String] {
-  if !opts.target.starts_with("/") {
+pub fn relaunch_updater(w : World, opts : RelaunchOptions) -> Result[Unit, String] {
+  let absolute = if os::is_windows() { win_absolute(opts.target) } else { opts.target.starts_with("/") }
+  if !absolute {
     return Err("relaunch requires an absolute --target path")
   }
   let _ = io_result(fs::stat(w, opts.target))?
-  if opts.user_data == "" { return mac_relaunch_locked(w, opts) }
+  if opts.user_data == "" { return relaunch_locked(w, opts) }
   let lock_path = path_join(opts.user_data, "updates/relaunch.lock")
-  match try_updater_lock(w, lock_path, publish_pid=true)? {
+  match try_updater_lock(w, lock_path, publish_pid=!os::is_windows())? {
     None => Ok(())
     Some(lock) => {
-      let result = mac_relaunch_locked(w, opts)
+      let result = relaunch_locked(w, opts)
       let _ = fs::close(w, lock)
       result
     }

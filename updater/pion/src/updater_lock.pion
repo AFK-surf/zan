@@ -66,3 +66,28 @@ pub fn updater_lock_owner(w : World, path : String) -> Result[Option[Int], Strin
   let _ = fs::close(w, file)
   result
 }
+
+// A failed close must never turn a committed publication into an error that
+// causes the caller to delete the directory now referenced by pending.json.
+fn with_update_lock[T](
+  w : World, path : String, action : () -> Result[T, String], retries : Int = 0, busy : Option[T] = None,
+) -> Result[T, String] {
+  for attempt in 0..<(retries + 1) {
+    if try_updater_lock(w, path)? is Some(lock) {
+      let result = action()
+      let _ = fs::close(w, lock)
+      return result
+    }
+    if attempt < retries { sleep_ms(w, 25) }
+  }
+  match busy {
+    Some(value) => Ok(value)
+    None => Err("another update operation is in progress")
+  }
+}
+
+fn with_apply_lock[T](
+  w : World, user_data : String, action : () -> Result[T, String], retries : Int = 0, busy : Option[T] = None,
+) -> Result[T, String] {
+  with_update_lock(w, path_join(user_data, "updates/apply.lock"), action, retries=retries, busy=busy)
+}

@@ -1,0 +1,220 @@
+import "fs"
+import "os"
+import "win_ops"
+
+test "Windows command arguments survive spaces, embedded quotes, trailing slashes and empty values" {
+  let args = ["machine-apply", "--envelope", "C:\\User Data\\", "", "a\"b", "更新"]
+  let quoted = match win_ops::quote_windows_args(args) { Ok(text) => text, Err(e) => panic(e.message()) }
+  debug_assert(quoted == "machine-apply --envelope \"C:\\User Data\\\\\" \"\" \"a\\\"b\" 更新", "CRT quoting")
+  debug_assert(win_ops::quote_windows_args(["a\u{0}b"]) is Err(_), "embedded NUL is refused")
+  debug_assert(win_absolute("C:\\Zan\\ZanLauncher.exe") && win_absolute("\\\\share\\apps\\ZanLauncher.exe"), "local and UNC")
+  debug_assert(!win_absolute("C:local.exe") && !win_absolute("\\relative.exe"), "drive or root relative")
+}
+
+test "Windows Authenticode verifies an embedded signature and classifies the unsigned test PE" (w : World) {
+  debug_assert(win_ops::is_supported() == os::is_windows(), "platform selection")
+  let exe = must_ok(io_result(os::current_exe(w)))
+  if !os::is_windows() {
+    debug_assert(win_ops::verify_authenticode(exe) is Err(win_ops::WinOpsError::Unsupported), "non-Windows")
+    return
+  }
+  let opts = win_ops::AuthenticodeOptions::{ check_revocation: false, allow_network: false }
+  let signed = env_get(w, "ZAN_SIGNED_PE").unwrap_or(path_join(env_get(w, "SystemRoot").unwrap_or("C:\\Windows"), "System32/WindowsPowerShell/v1.0/powershell.exe"))
+  let identity = match win_ops::verify_authenticode_with_options(signed, opts) {
+    Ok(signer) => signer
+    Err(e) => panic(signed + ": " + e.message())
+  }
+  debug_assert(identity.trust_status == 0L && identity.subject != "", "trusted signer")
+  debug_assert(validate_sha256(identity.sha256_hex).is_ok() && identity.sha1_hex.length() == 40, "leaf digests")
+  if env_get(w, "ZAN_SIGNED_PE_SHA256") is Some(expected) {
+    debug_assert(identity.sha256_hex == expected, "matches Windows certificate reader")
+  }
+  match win_ops::verify_authenticode_with_options(exe, opts) {
+    Err(win_ops::WinOpsError::NotSigned) => ()
+    Err(e) => panic("unsigned test PE: " + e.message())
+    Ok(_) => panic("unsigned test PE accepted")
+  }
+}
+
+test "Windows checks resolve machine, app-version and portable directories" (w : World) {
+  let root = mk_tmp(w, "win-layout")
+  let app = path_join(root, "app-0.5.4")
+  let machine = path_join(root, "Application")
+  let (a, b, c) = must_ok(win_check_locations(w, app, "", ""))
+  debug_assert(a == app && b == root && c == path_join(app, "zan-version.json"), "versioned")
+  let (d, e, f) = must_ok(win_check_locations(w, root, "", "custom"))
+  debug_assert(d == root && e == root && f == "custom", "portable")
+  debug_assert(win_read_marker(w, root).is_err(), "no binary activation in portable mode")
+  write_fake(w, path_join(root, ".zan-installed"), "zan=0.5.4\r\nlayout=machine-application-v1\r\n")
+  for dir in [root, machine, path_join(root, "Application.old")] {
+    let (x, y, z) = must_ok(win_check_locations(w, dir, "other", ""))
+    debug_assert(x == machine && y == root && z == path_join(machine, "zan-version.json"), "machine")
+  }
+  debug_assert(win_read_marker(w, root).is_err(), "machine marker never grants per-user ownership")
+  let _ = fs::remove_all(w, root)
+}
+
+test "Windows activation validates ownership and digest before publishing the next launch" (w : World) {
+  let root = mk_tmp(w, "win-promote")
+  let stage = path_join(root, ".staging-app-test/candidate")
+  let target = path_join(root, "app-0.5.5")
+  let launcher = path_join(root, "ZanLauncher.exe")
+  let grant = fn(_w : World, _dir : String) -> Result[Unit, String] { Ok(()) }
+  write_fake(w, path_join(root, ".zan-installed"), "zan=0.5.4\r\n")
+  write_fake(w, launcher, "before")
+  write_fake(w, path_join(stage, "ZanLauncher.exe"), "after")
+  write_fake(w, path_join(stage, "chrome.exe"), "browser")
+  let sha = must_ok(scan_bundle_tree(w, stage, "win32-x64")).sha256
+  debug_assert(win_promote(w, root, stage, "0.5.3", sha, grant).is_err(), "downgrade")
+  debug_assert(win_promote(w, root, stage, "0.5.5", "", grant).is_err(), "empty digest")
+  write_fake(w, path_join(target, "notes"), "not Zan")
+  write_fake(w, path_join(root, "current.json"), "{\"version\":\"0.5.5\",\"appDir\":\"app-0.5.5\"}")
+  debug_assert(win_promote(w, root, stage, "0.5.5", sha, grant).is_err(), "current.json grants no ownership")
+  debug_assert(must_ok(read_text(w, path_join(target, "notes"))) == "not Zan", "unowned target untouched")
+  must_ok(io_result(fs::remove_all(w, target)))
+  let deny = fn(_w : World, _dir : String) -> Result[Unit, String] { Err("access denied") }
+  debug_assert(win_promote(w, root, stage, "0.5.5", sha, deny).is_err(), "ACL failure")
+  debug_assert(must_ok(read_text(w, launcher)) == "before", "launcher unchanged")
+  must_ok(win_register_stage(w, root, ".staging-app-test", true))
+  must_ok(win_promote(w, root, stage, "0.5.5", sha, grant))
+  debug_assert(must_ok(read_text(w, launcher)) == "after", "root launcher swapped")
+  debug_assert(must_ok(read_text(w, launcher + ".old")) == "before", "old launcher retained")
+  debug_assert(win_tree_matches(w, target, sha), "verified tree activated")
+  debug_assert(must_ok(resolve_active_app_dir(w, root, true)).dir == target, "launcher sees new installation")
+  let (_, saved) = must_ok(win_read_marker(w, root))
+  debug_assert(saved.staging.is_empty(), "stage unregistered in the same commit")
+  debug_assert(saved.owned.contains("app-0.5.4") && saved.owned.contains("app-0.5.5"), "ownership transferred")
+  let _ = fs::remove_all(w, root)
+}
+
+test "Windows launcher rollback never restores a stale .old" (w : World) {
+  let root = mk_tmp(w, "win-rollback")
+  let stage = path_join(root, "stage")
+  let dst = path_join(root, "ZanLauncher.exe")
+  let src = path_join(stage, "ZanLauncher.exe")
+  write_fake(w, dst, "good")
+  write_fake(w, dst + ".old", "stale")
+  write_fake(w, src, "good")
+  let noop = must_ok(win_swap_launcher(w, root, stage))
+  noop()
+  debug_assert(must_ok(read_text(w, dst)) == "good", "identical bytes")
+  write_fake(w, src, "different")
+  let undo = must_ok(win_swap_launcher(w, root, stage))
+  undo()
+  debug_assert(must_ok(read_text(w, dst)) == "good", "transaction restores previous launcher")
+  let _ = fs::remove_all(w, root)
+}
+
+test "Windows cleanup keeps other profiles' live, unowned and staged trees" (w : World) {
+  let root = mk_tmp(w, "win-owned")
+  let owned = WinMarker::{
+    version: "0.5.4", app: "app-0.5.4", owned: ["app-0.5.2", "app-0.5.3", "app-0.5.4"],
+    staging: [], files: ["current.json"], shortcut: true,
+  }
+  must_ok(win_write_marker(root, owned))
+  write_fake(w, path_join(root, "current.json"), "{\"appDir\":\"app-0.5.4\",\"version\":\"0.5.4\"}")
+  for dir in ["app-0.5.2", "app-0.5.3", "app-0.5.4", "app-9.9.9", ".staging-app-new"] {
+    write_fake(w, path_join(root, dir + "/chrome.exe"), "browser")
+  }
+  must_ok(win_register_stage(w, root, ".staging-app-new", true))
+  debug_assert(win_register_stage(w, root, ".staging-app-../other", true).is_err(), "no traversal")
+  must_ok(win_cleanup_owned(w, root, path_join(root, "app-0.5.3")))
+  let (_, marker) = must_ok(win_read_marker(w, root))
+  debug_assert(!marker.owned.contains("app-0.5.2") && marker.shortcut, "removed only obsolete version")
+  debug_assert(marker.staging == [".staging-app-new"], "recent staging remains registered")
+  debug_assert(fs::lstat(w, path_join(root, "app-0.5.2")).is_err(), "owned obsolete tree removed")
+  for dir in ["app-0.5.3", "app-0.5.4", "app-9.9.9", ".staging-app-new"] {
+    debug_assert(win_regular(w, path_join(root, dir + "/chrome.exe")), "protected " + dir)
+  }
+  must_ok(win_register_stage(w, root, ".staging-app-new", false))
+  let (_, done) = must_ok(win_read_marker(w, root))
+  debug_assert(done.staging.is_empty(), "only the registered staging name retired")
+  let _ = fs::remove_all(w, root)
+}
+
+test "Windows failed publication restores launcher, stage and ownership" (w : World) {
+  let root = mk_tmp(w, "win-revert")
+  let stage = path_join(root, ".staging-app-test/candidate")
+  let launcher = path_join(root, "ZanLauncher.exe")
+  let marker = path_join(root, ".zan-installed")
+  let pointer = path_join(root, "current.json")
+  write_fake(w, marker, "zan=0.5.4")
+  write_fake(w, launcher, "before")
+  write_fake(w, path_join(stage, "ZanLauncher.exe"), "after")
+  write_fake(w, path_join(stage, "chrome.exe"), "browser")
+  let sha = must_ok(scan_bundle_tree(w, stage, "win32-x64")).sha256
+  let obstruct = fn(world : World, _dir : String) -> Result[Unit, String] {
+    write_fake(world, path_join(pointer, "block"), "cannot replace directory with a file")
+    Ok(())
+  }
+  debug_assert(win_promote(w, root, stage, "0.5.5", sha, obstruct).is_err(), "current.json publication failed")
+  debug_assert(must_ok(read_text(w, marker)) == "zan=0.5.4" && must_ok(read_text(w, launcher)) == "before", "rollback")
+  debug_assert(win_tree_matches(w, stage, sha) && fs::lstat(w, path_join(root, "app-0.5.5")).is_err(), "tree rolled back")
+  let undo = must_ok(win_swap_launcher(w, root, stage))
+  must_ok(io_result(fs::remove_file(w, launcher + ".old")))
+  undo()
+  debug_assert(must_ok(read_text(w, launcher)) == "after", "keep working launcher if backup disappears")
+  let _ = fs::remove_all(w, root)
+}
+
+test "Windows retry repairs a corrupt pointer and retires the identical stage before unlocking" (w : World) {
+  let root = mk_tmp(w, "win-idempotent")
+  write_fake(w, path_join(root, ".zan-installed"), "zan=0.5.4")
+  write_fake(w, path_join(root, "current.json"), "{broken")
+  let grant = fn(_w : World, _dir : String) -> Result[Unit, String] { Ok(()) }
+  for name in [".staging-app-first", ".staging-app-retry"] {
+    let scratch = path_join(root, name)
+    let stage = path_join(scratch, "candidate")
+    write_fake(w, path_join(stage, "chrome.exe"), "browser")
+    let sha = must_ok(scan_bundle_tree(w, stage, "win32-x64")).sha256
+    must_ok(win_with_stage(w, root, scratch, fn() -> Result[Unit, String] {
+      debug_assert(try_updater_lock(w, scratch + ".lock") is Ok(None), "live stage is locked")
+      win_promote(w, root, stage, "0.5.5", sha, grant)
+    }))
+    let (_, marker) = must_ok(win_read_marker(w, root))
+    debug_assert(marker.staging.is_empty() && must_ok(win_current(w, root)).version == "0.5.5", "ownership and pointer")
+    debug_assert(fs::lstat(w, scratch).is_err() && fs::lstat(w, scratch + ".lock").is_err(), "retired stage")
+  }
+  let ctx = test_update_context(root)
+  write_fake(w, path_join(update_status_file(ctx.user_data), "block"), "status cannot be replaced")
+  let payload = UpdatePayload::{ url: "", sha: "", size: 1L, method: "full" }
+  win_record_activation(w, ctx, "0.5.4", "0.5.5", payload, 1L)
+  debug_assert(must_ok(win_current(w, root)).version == "0.5.5", "committed activation survives status error")
+  let _ = fs::remove_all(w, root)
+}
+
+test "Windows stale staging cleanup respects held locks and recoverable backups" (w : World) {
+  let root = mk_tmp(w, "win-orphan")
+  write_fake(w, path_join(root, ".zan-installed"), "zan=0.5.4")
+  write_fake(w, path_join(root, "current.json"), "{\"version\":\"0.5.4\",\"appDir\":\"app-0.5.4\"}")
+  write_fake(w, path_join(root, "app-0.5.4/chrome.exe"), "active")
+  let old = clock_now_ms(w) - 700000L
+  for name in [".staging-app-free", ".staging-app-live", ".staging-app-backup"] {
+    let dir = path_join(root, name)
+    write_fake(w, path_join(dir, if name == ".staging-app-backup" { "previous/chrome.exe" } else { "candidate/file" }), "keep")
+    must_ok(win_register_stage(w, root, name, true))
+    must_ok(io_result(fs::set_times(w, dir, old, old)))
+  }
+  let lock = path_join(root, ".staging-app-live.lock")
+  must_ok(with_update_lock(w, lock, fn() -> Result[Unit, String] {
+    win_cleanup_owned(w, root, "")?
+    let (_, saved) = win_read_marker(w, root)?
+    debug_assert(saved.staging == [".staging-app-live", ".staging-app-backup"], "only unlocked orphan retired")
+    debug_assert(fs::lstat(w, path_join(root, ".staging-app-backup.lock")).is_err(), "no new lockfile")
+    Ok(())
+  }))
+  must_ok(win_cleanup_owned(w, root, ""))
+  let (_, after) = must_ok(win_read_marker(w, root))
+  debug_assert(after.staging == [".staging-app-backup"] && fs::lstat(w, lock).is_err(), "released stage retired")
+  let scratch = path_join(root, ".staging-app-failed")
+  write_fake(w, path_join(scratch, "candidate/file"), "partial")
+  debug_assert(win_with_stage(w, root, scratch, fn() { Err("download failed") }) is Err("download failed"), "original error")
+  debug_assert(fs::lstat(w, scratch).is_err() && fs::lstat(w, scratch + ".lock").is_err(), "failed stage retired")
+  if !os::is_windows() {
+    let link = root + "-link"
+    must_ok(io_result(fs::symlink_dir(w, root, link)))
+    debug_assert(win_read_marker(w, link).is_err(), "installation root cannot be a link")
+    let _ = fs::remove_file(w, link)
+  }
+  let _ = fs::remove_all(w, root)
+}

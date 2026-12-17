@@ -14,7 +14,7 @@
 #
 # Outputs: updater, updater_win, installer, ui, browser, sidebar_cold (which jobs and steps run) and leak_long (see the
 # end of this script). updater is the Linux job (Go tests, Node script checks, test-classify-ci-changes.sh); updater_win is the
-# Windows one (Go tests and the PF64 machine installer), built from updater/, installer/ and scripts/release/ alone.
+# Windows one (Go tests and the PF64 machine installer), including Pion pinned in ui/deps.env.
 # browser is the real browser cases on two desktops after each native UI job. sidebar_cold is the cold patch input check of
 # ui/scripts/tests/sidebar-review (review.py --mode cold-inputs), for what the patch applier and that kit read.
 set -euo pipefail
@@ -113,8 +113,8 @@ while IFS= read -r -d '' p; do
     docs/*|site/*|scripts/site/*|*.md|LICENSE|.gitignore|.github/workflows/pages.yml|.github/workflows/pr-redlines.yml)
       ;;
     ui/deps.env|installer/deps.env)
-      # The Linux updater parity step also reads the Pion pin from ui/deps.env.
-      if [[ "${p}" == ui/deps.env ]]; then updater=true; fi
+      # Both updater parity steps also read the Pion pin from ui/deps.env.
+      if [[ "${p}" == ui/deps.env ]]; then updater=true; updater_win=true; fi
       installer=true
       ui=true
       browser=true

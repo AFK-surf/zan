@@ -157,6 +157,7 @@ fn install_shell_archive(
 }
 
 fn singleton_browser_alive(w : World, user_data : String) -> Bool {
+  if os::is_windows() { return win_file_busy(w, path_join(user_data, "lockfile")) }
   let link = match fs_ops::readlink(path_join(user_data, "SingletonLock")) {
     Ok(link) => link
     Err(_) => return false

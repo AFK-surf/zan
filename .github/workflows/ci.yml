@@ -93,7 +93,7 @@ jobs:
           fi
 
   updater:
-    # PRs run the Linux checks. The merge queue tests affected desktops and installers before landing.
+    # PRs run Linux and Windows updater checks. The merge queue tests affected desktops and installers before landing.
     # Scheduled runs warm main's caches. Manual runs exercise the full matrix.
     name: Go Updater Tests & Cross-Compile
     needs: changes
@@ -345,7 +345,7 @@ jobs:
   updater-win:
     name: Go Updater Tests (Windows)
     needs: changes
-    if: needs.changes.outputs.updater_win == 'true' && github.event_name != 'pull_request'
+    if: needs.changes.outputs.updater_win == 'true'
     runs-on: windows-latest
     timeout-minutes: 10
     permissions:
@@ -362,8 +362,64 @@ jobs:
         id: setup-go
         uses: ./.github/actions/setup-go-cached
 
+      - name: Install pinned Pion for Windows
+        shell: bash
+        run: |
+          set -euo pipefail
+          source ui/deps.env
+          export PION_REV
+          bash .github/scripts/fetch-prebuilt-pion.sh windows-x86_64
+
+      - name: Select a trusted embedded signature and record the Windows leaf digest
+        shell: pwsh
+        run: |
+          $candidates = @("$PSHOME\pwsh.exe", (Get-Command node.exe).Source, "$env:SystemRoot\System32\notepad.exe")
+          foreach ($file in $candidates) {
+            $sig = Get-AuthenticodeSignature -LiteralPath $file
+            if ($sig.Status -eq 'Valid' -and $sig.SignatureType -eq 'Authenticode') {
+              $hash = $sig.SignerCertificate.GetCertHashString([System.Security.Cryptography.HashAlgorithmName]::SHA256).ToLowerInvariant()
+              "ZAN_SIGNED_PE=$file" >> $env:GITHUB_ENV
+              "ZAN_SIGNED_PE_SHA256=$hash" >> $env:GITHUB_ENV
+              Write-Host "Authenticode fixture $file, leaf SHA256 $hash"
+              break
+            }
+          }
+          if (!$hash) { throw "Missing embedded Authenticode test fixture" }
+
+      - name: Test Pion updater, WinVerifyTrust and Go command parity on Windows
+        shell: cmd
+        run: |
+          set "VSINSTALL="
+          for /f "usebackq delims=" %%i in (`"%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath`) do set "VSINSTALL=%%i"
+          if not defined VSINSTALL (echo Missing Visual Studio VC Tools & exit /b 1)
+          call "%VSINSTALL%\VC\Auxiliary\Build\vcvars64.bat"
+          if errorlevel 1 exit /b 1
+          set "CC="
+          if exist "C:\Program Files\LLVM\bin\clang.exe" (
+            set "PATH=C:\Program Files\LLVM\bin;%PATH%"
+            set "CC=C:\Program Files\LLVM\bin\clang.exe"
+          ) else (
+            for /f "delims=" %%i in ('where clang.exe') do if not defined CC set "CC=%%i"
+          )
+          if not defined CC (echo Missing clang.exe & exit /b 1)
+          echo Using "%CC%"
+          set "PION_WIN_ABI=msvc"
+          set "PIONC=%CD%\.pion\out\pionc_win_s3.exe"
+          set "PION_QBE=%CD%\.pion\out\qbe.exe"
+          set "PION_SRC=%CD%\.pion"
+          set "CPATH=%CD%\.pion\runtime"
+          "%PIONC%" check --locked --json updater/pion
+          if errorlevel 1 exit /b 1
+          "%PIONC%" test --locked --json updater/pion
+          if errorlevel 1 exit /b 1
+          "%PIONC%" build --locked updater/pion -o "%RUNNER_TEMP%\zan-updater-pion.exe"
+          if errorlevel 1 exit /b 1
+          set "CC="
+          python -X utf8 updater/pion/parity_test.py --pion-bin "%RUNNER_TEMP%\zan-updater-pion.exe"
+
       # NSIS downloads and unpacks while the Go tests run; both must succeed.
       - name: Test & Vet Go Updater & Installer (Windows) + Setup NSIS 3.12 (SHA-256 verified)
+        if: github.event_name != 'pull_request'
         shell: bash
         run: |
           set -euo pipefail
@@ -397,6 +453,7 @@ jobs:
           cygpath -w "$TOOLS/nsis-$NSIS_VER" >> "$GITHUB_PATH"
 
       - name: Run Windows PF64 Machine Installer Acceptance Tests
+        if: github.event_name != 'pull_request'
         shell: pwsh
         run: |
           & "$PWD\scripts\release\test-win-machine-installer.ps1"

@@ -1,4 +1,4 @@
-///| Verified release selection and offline macOS bundle staging.
+///| Verified release selection and platform-specific bundle staging.
 import "fs"
 import "fs_ops"
 import "ioerr"
@@ -195,8 +195,8 @@ fn reconstruct_update_bundle(
 fn stage_selected_bundle(
   w : World, ctx : UpdateContext, release : Manifest, fetched_base : String, effective : String,
   artifact : PlatformArtifact, payload : UpdatePayload,
-) -> Result[PendingAppUpdate, String] {
-  write_workflow_status(w, ctx, effective, UpdateState::Downloading, version=release.version, layer=payload.method, total=payload.size)?
+) -> Result[Option[PendingAppUpdate], String] {
+  if !mac_stage_progress(w, ctx, release.version, effective, payload, UpdateState::Downloading)? { return Ok(None) }
   let downloaded = download_verified_artifact(w, fetched_base, payload.url, payload.sha, payload.size)?
   let parent = mac_staging_root(ctx.user_data)
   let result = stage_downloaded_bundle(w, ctx, release, effective, artifact, payload, parent, downloaded)
@@ -207,20 +207,20 @@ fn stage_selected_bundle(
 fn stage_downloaded_bundle(
   w : World, ctx : UpdateContext, release : Manifest, effective : String, artifact : PlatformArtifact,
   payload : UpdatePayload, parent : String, downloaded : String,
-) -> Result[PendingAppUpdate, String] {
+) -> Result[Option[PendingAppUpdate], String] {
   fs_result(fs_ops::mkdir_p(parent, mode=448))?
   let scratch = io_result(fs::create_temp_dir(w, parent, ".zan-release-*"))?
   let dst = path_join(scratch, "Zan.app")
   let result = persist_staged_bundle(w, ctx, release, effective, artifact, payload, downloaded, dst)
-  if result is Err(_) { let _ = fs::remove_all(w, scratch) }
+  if !(result is Ok(Some(_))) { let _ = fs::remove_all(w, scratch) }
   result
 }
 
 fn persist_staged_bundle(
   w : World, ctx : UpdateContext, release : Manifest, effective : String, artifact : PlatformArtifact,
   payload : UpdatePayload, downloaded : String, dst : String,
-) -> Result[PendingAppUpdate, String] {
-  write_workflow_status(w, ctx, effective, UpdateState::Installing, version=release.version, layer=payload.method, downloaded=payload.size)?
+) -> Result[Option[PendingAppUpdate], String] {
+  if !mac_stage_progress(w, ctx, release.version, effective, payload, UpdateState::Installing)? { return Ok(None) }
   reconstruct_update_bundle(w, ctx, artifact, payload, downloaded, dst)?
   let pending = PendingAppUpdate::{
     version: release.version, from_version: ctx.bundle.version,
@@ -231,31 +231,92 @@ fn persist_staged_bundle(
     downloaded_bytes: payload.size, full_archive_bytes: artifact.archive.size,
     ready_at: format_updater_time(ctx.now)?, swapped: false, resume: false,
   }
-  // pending.json owns the new candidate after this succeeds. A later
-  // status-write failure must not delete a bundle referenced by pending.json.
-  mac_write_json(mac_pending_path(ctx.user_data), marshal_pending_app_update(pending))?
-  let _ = write_workflow_status(w, ctx, effective, UpdateState::StagedApp, version=release.version,
-    layer=payload.method, downloaded=payload.size, full_archive_bytes=artifact.archive.size,
-    message="Update " + release.version + " ready · Quit and reopen Zan")
-  Ok(pending)
+  publish_mac_stage(w, ctx, effective, pending)
+}
+
+// A watcher may have installed this release while we fetched or verified it.
+// Check the destination under the same lock as each status or pending write.
+fn mac_already_installed(w : World, ctx : UpdateContext, version : String) -> Result[Bool, String] {
+  let file = path_join(ctx.install, "Contents/Resources/zan-version.json")
+  let installed = read_bundle_version_file(w, file)?
+  Ok(compare_semver(installed.version, version)? >= 0)
+}
+
+fn mac_stage_progress(
+  w : World, ctx : UpdateContext, version : String, effective : String, payload : UpdatePayload, state : UpdateState,
+) -> Result[Bool, String] {
+  with_apply_lock(w, ctx.user_data, fn() -> Result[Bool, String] {
+    if mac_already_installed(w, ctx, version)? { return Ok(false) }
+    let downloading = state is UpdateState::Downloading
+    write_workflow_status(w, ctx, effective, state, version=version, layer=payload.method,
+      total=if downloading { payload.size } else { 0L }, downloaded=if downloading { 0L } else { payload.size })?
+    Ok(true)
+  }, retries=80, busy=Some(false))
+}
+
+fn publish_mac_stage(
+  w : World, ctx : UpdateContext, effective : String, pending : PendingAppUpdate, retries : Int = 80,
+) -> Result[Option[PendingAppUpdate], String] {
+  with_apply_lock(w, ctx.user_data, fn() -> Result[Option[PendingAppUpdate], String] {
+    if mac_already_installed(w, ctx, pending.version)? { return Ok(None) }
+    if mac_read_pending(w, ctx.user_data)? is Some(old) && old.swapped {
+      return Err("previous update still needs to finish")
+    }
+    mac_write_json(mac_pending_path(ctx.user_data), marshal_pending_app_update(pending))?
+    // From here on pending.json owns the candidate, even if mirroring fails.
+    let _ = staged_status(w, ctx, effective, pending.version, pending.method, pending.downloaded_bytes, pending.full_archive_bytes)
+    Ok(Some(pending))
+  }, retries=retries, busy=Some(None))
+}
+
+fn staged_status(
+  w : World, ctx : UpdateContext, effective : String, version : String, method : String, size : Int64, full : Int64,
+) -> Result[Unit, String] {
+  write_workflow_status(w, ctx, effective, UpdateState::StagedApp, version=version,
+    layer=method, downloaded=size, full_archive_bytes=full,
+    message="Update " + version + " ready · Quit and reopen Zan")
+}
+
+enum MacStagePlan {
+  Download
+  YieldToApply
+  Reuse(PendingAppUpdate)
 }
 
 fn existing_staged_release(
   w : World, ctx : UpdateContext, release : Manifest, artifact : PlatformArtifact,
-  verify : (World, String, String) -> Result[Unit, String],
-) -> Result[Option[PendingAppUpdate], String] {
-  match mac_read_pending(w, ctx.user_data) {
-    Ok(Some(pending)) if pending.version == release.version && pending.tree_sha256 == artifact.tree_sha256 &&
-    mac_same_path(w, pending.install_path, ctx.install) && !pending.swapped &&
-    verify(w, pending.staged_path, artifact.tree_sha256).is_ok() => {
-      let running = normalized_running_bundle(w, ctx)
-      if running == pending.running_bundle_path { return Ok(Some(pending)) }
-      let refreshed = PendingAppUpdate::{ ..pending, running_bundle_path: running }
-      mac_write_json(mac_pending_path(ctx.user_data), marshal_pending_app_update(refreshed))?
-      Ok(Some(refreshed))
+  verify : (World, String, String) -> Result[Unit, String], effective : String = "",
+) -> Result[MacStagePlan, String] {
+  let snapshot = with_apply_lock(w, ctx.user_data, fn() -> Result[MacStagePlan, String] {
+    match mac_read_pending(w, ctx.user_data)? {
+      Some(update) => Ok(MacStagePlan::Reuse(update))
+      None => Ok(MacStagePlan::Download)
     }
-    _ => Ok(None)
+  }, busy=Some(MacStagePlan::YieldToApply))?
+  let pending = match snapshot {
+    MacStagePlan::Reuse(update) => update
+    _ => return Ok(snapshot)
   }
+  if pending.swapped { return Err("previous update still needs to finish") }
+  if pending.version != release.version || pending.tree_sha256 != artifact.tree_sha256 ||
+  !mac_same_path(w, pending.install_path, ctx.install) { return Ok(MacStagePlan::Download) }
+  // Both the tree hash and codesign may take seconds. Recheck the snapshot
+  // before publishing anything: a concurrent apply may have consumed it.
+  let valid = verify(w, pending.staged_path, artifact.tree_sha256).is_ok()
+  let running = normalized_running_bundle(w, ctx)
+  with_apply_lock(w, ctx.user_data, fn() -> Result[MacStagePlan, String] {
+    let current = mac_read_pending(w, ctx.user_data)?
+    if !(current is Some(now) && marshal_pending_app_update(now) == marshal_pending_app_update(pending)) {
+      return Ok(MacStagePlan::YieldToApply)
+    }
+    if !valid { return Ok(MacStagePlan::Download) }
+    let refreshed = PendingAppUpdate::{ ..pending, running_bundle_path: running }
+    if running != pending.running_bundle_path {
+      mac_write_json(mac_pending_path(ctx.user_data), marshal_pending_app_update(refreshed))?
+    }
+    staged_status(w, ctx, effective, release.version, pending.method, pending.downloaded_bytes, pending.full_archive_bytes)?
+    Ok(MacStagePlan::Reuse(refreshed))
+  }, busy=Some(MacStagePlan::YieldToApply))
 }
 
 fn workflow_failure(
@@ -309,18 +370,17 @@ fn stage_binary_release(
   w : World, ctx : UpdateContext, release : Manifest, base : String, effective : String,
   artifact : PlatformArtifact, delta : Option[DeltaArtifact],
 ) -> Result[Option[PendingAppUpdate], String] {
+  if os::is_windows() {
+    return win_stage_release(w, ctx, release, base, effective, artifact, delta)
+  }
   if os::os_name() != "macos" {
     return workflow_failure(w, ctx, effective, "binary update staging requires the platform apply implementation")
   }
-  match existing_staged_release(w, ctx, release, artifact, verify_mac_staged_app) {
+  match existing_staged_release(w, ctx, release, artifact, verify_mac_staged_app, effective=effective) {
+    Ok(MacStagePlan::YieldToApply) => return Ok(None)
     Err(error) => return workflow_failure(w, ctx, effective, error)
-    Ok(Some(pending)) => {
-      write_workflow_status(w, ctx, effective, UpdateState::StagedApp, version=release.version,
-        layer=pending.method, downloaded=pending.downloaded_bytes, full_archive_bytes=pending.full_archive_bytes,
-        message="Update " + release.version + " ready · Quit and reopen Zan")?
-      return Ok(Some(pending))
-    }
-    Ok(None) => ()
+    Ok(MacStagePlan::Reuse(pending)) => return Ok(Some(pending))
+    Ok(MacStagePlan::Download) => ()
   }
   if mac_check_writable(w, ctx.install) is Err(error) {
     let state = if error.contains("read-only") || error.contains("translocated") {
@@ -335,13 +395,13 @@ fn stage_binary_release(
     if scan_bundle_tree(w, ctx.bundle_dir, ctx.bundle.platform, installed=true) is Ok(tree) &&
     tree.sha256 == candidate.from_tree_sha256 &&
     stage_selected_bundle(w, ctx, release, base, effective, artifact, payload) is Ok(pending) {
-      return Ok(Some(pending))
+      return Ok(pending)
     }
   }
   let full = artifact.archive
   let payload = UpdatePayload::{ url: full.url, sha: full.sha256, size: full.size, method: "full" }
   match stage_selected_bundle(w, ctx, release, base, effective, artifact, payload) {
-    Ok(pending) => Ok(Some(pending))
+    Ok(pending) => Ok(pending)
     Err(error) => workflow_failure(w, ctx, effective, error)
   }
 }
