@@ -6,6 +6,20 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.5.6] - 2026-12-17
+
+### Added & Improved
+- **macOS clipboard & text fields (#696)**: Fixed `Cmd+V` paste and `Cmd+C`/`Cmd+X` copy from text fields on the macOS remote GPU host (Invar `fbd9b024`).
+- **Window & sidebar polish (#643, #675, #695, #701)**: Stopped laying out replaced native tabs, pruned them from the accessibility tree, and guarded pinned-tab collapse math; kept the empty page seamless with the Space background; placed the docked sidebar scrollbar in the gap beside the page card.
+- **Little Zan (#645, #698)**: Draws on its Space’s frame, zooms out from the clicked link, and stays in front of a starting Zan window.
+- **Boosts (#649)**: Loads custom CSS lazily only when needed.
+- **Settings (#658, #670, #678, #681)**: Unified Settings switches, Theme picker, buttons, icon buttons, and download progress bar onto native `invar/lg` controls, and shows update errors directly beneath Updates.
+- **Windows installer & updater (#671–#694)**: Ported Zan’s Windows one-click `Zan-Setup.exe` installer, `ZanLauncher.exe`, `zan-updater`, and single-file SFX packaging to pure Pion, verified end-to-end on Windows PF64 acceptance and SFX smoke tests.
+- **Website (#669)**: Shows the mobile homepage browser tour as a scaled desktop window.
+
+### Engine
+- Rebuilt `darwin-arm64` and `win32-x64` hosts on Chromium `160.0.8195.19` (`b67c1d17`) with Pion `cc110ccf`, Invar `fbd9b024` and `0.5.5 → 0.5.6` `.zdelta` patches (`10.4 MiB` macOS / `16.2 MiB` Windows).
+
 ## [0.5.5] - 2026-12-17
 
 ### Added & Improved
