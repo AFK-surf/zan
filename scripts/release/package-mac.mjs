@@ -32,6 +32,7 @@ import {
 } from "./provision-profile-mac.mjs";
 import { assertNativeGpuHost, assertNativeInvarLib, resolveHostEngineVersion } from "./native-host-check.mjs";
 import { notarizer, notaryBudgetSec, staple } from "./notary-mac.mjs";
+import { buildPionTool } from "./win-pion-build.mjs";
 
 const SEMVER_RE = /^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$/;
 const scriptDir = path.dirname(fileURLToPath(import.meta.url));
@@ -393,23 +394,19 @@ try {
     `${JSON.stringify({ version, engineVersion: resolvedEngineVersion, hostSource: chromiumAppArg ? "override" : "manifest", platform: "darwin-arm64", engineBuild: chromiumAppArg ? null : (manifest.artifacts?.["darwin-arm64"]?.build ?? null) }, null, 2)}\n`,
   );
 
-  // 4. Compile native arm64 Mach-O ZanLauncher and Go zan-updater
+  // 4. Compile native arm64 Mach-O ZanLauncher and the Pion zan-updater
   const launcherSrc = path.join(scriptDir, "zan-launcher-mac.c");
   const launcherOut = path.join(appPath, "Contents", "MacOS", "ZanLauncher");
   console.log("Compiling native arm64 ZanLauncher ...");
   run("clang", ["-O2", "-Wall", "-Wextra", "-arch", "arm64", launcherSrc, "-o", launcherOut]);
   fs.chmodSync(launcherOut, 0o755);
 
-  const updaterDir = path.join(rootDir, "updater");
   const updaterOut = path.join(appPath, "Contents", "MacOS", "zan-updater");
-  if (fs.existsSync(path.join(updaterDir, "go.mod"))) {
-    console.log("Compiling arm64 zan-updater ...");
-    run("go", ["build", "-trimpath", "-ldflags", "-s -w", "-o", updaterOut, "./cmd/zan-updater"], {
-      cwd: updaterDir,
-      env: { ...process.env, GOOS: "darwin", GOARCH: "arm64", CGO_ENABLED: "0" },
-    });
-    fs.chmodSync(updaterOut, 0o755);
-  }
+  console.log("Compiling arm64 zan-updater ...");
+  buildPionTool({ pkg: "updater", out: updaterOut });
+  fs.chmodSync(updaterOut, 0o755);
+  // The release tool hashes the stapled bundle below.
+  const releaseTool = buildPionTool({ out: path.join(stageRoot, "zan-release-tool") });
 
   // 5. Patch Info.plist for Zan branding, executable selection, and dedicated CrProductDirName.
   // When the pinned Chromium binary contains ZAN_LAUNCHER_TRAMPOLINE_V1, Chromium itself is
@@ -659,15 +656,11 @@ try {
 
   // 8 & 9. Compute canonical treeSha256 from stapled Zan.app (P1-7), then run .tar.gz archive creation
   // concurrently with Stage-2 DMG creation & notarization (Zan.app is read-only after Stage-1 staple).
-  if (fs.existsSync(path.join(updaterDir, "go.mod"))) {
-    const treeHash = execFileSync(
-      "go",
-      ["run", "./cmd/zan-release-tool", "tree-hash", "--platform", "darwin-arm64", "--dir", appPath],
-      { cwd: updaterDir, encoding: "utf8" },
-    ).trim();
-    fs.writeFileSync(path.join(outDir, `Zan-${version}-darwin-arm64.tree-sha256`), `${treeHash}\n`);
-    console.log(`Tree SHA-256: ${treeHash}`);
-  }
+  const treeHash = execFileSync(releaseTool, ["tree-hash", "--platform", "darwin-arm64", "--dir", appPath], {
+    encoding: "utf8",
+  }).trim();
+  fs.writeFileSync(path.join(outDir, `Zan-${version}-darwin-arm64.tree-sha256`), `${treeHash}\n`);
+  console.log(`Tree SHA-256: ${treeHash}`);
   const tarPath = path.join(outDir, `Zan-${version}-darwin-arm64.tar.gz`);
   const tarGzipLevel = process.env.ZAN_TAR_GZIP_LEVEL || "4";
   let tarChild = null;

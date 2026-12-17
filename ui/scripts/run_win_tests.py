@@ -47,7 +47,7 @@ def resolve_boost_workers(env: Mapping[str, str] | None, base_workers: int) -> i
 # The slowest harnesses, slowest first (measured on windows-2022: 30s down to 6s). Many are small Python
 # files, so file size alone would start them late and one would run on alone after the others are done.
 RUN_FIRST = (
-    "updater_wire_parity_test.py",  # builds the real updater with Go: longer still where no Go build cache was restored
+    "updater_wire_parity_test.py",  # builds the real Pion updater where PIONC is set
     "vts_hover_probe_test.py",
     "tab_batch_host_test.py",
     "multiprofile_ux_test.py",

@@ -1,5 +1,5 @@
 ///| Unit tests for `resolve.pion` (POSIX vs Windows explicit path semantics
-///| plus Go `updater/cmd/zan-launcher/resolve_test.go` parity scenarios).
+///| plus the retired Go launcher's resolution scenarios).
 
 import "fs"
 

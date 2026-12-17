@@ -1,6 +1,5 @@
 ///| Launcher app directory and updater executable resolution, parity-matched to
-///| Go `updater/cmd/zan-launcher/resolve.go` and
-///| `updater/internal/platform/machine_layout.go`.
+///| the retired Go launcher's resolution and machine layout.
 
 import "fs"
 

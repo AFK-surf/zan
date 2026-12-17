@@ -69,13 +69,13 @@ async function downloadAndVerify(url, dstPath, expectedSha) {
   }
 }
 
-function newestGoMtime(dir) {
+function newestPionMtime(dir) {
   let max = 0;
   for (const ent of fs.readdirSync(dir, { withFileTypes: true })) {
     const full = path.join(dir, ent.name);
     if (ent.isDirectory()) {
-      max = Math.max(max, newestGoMtime(full));
-    } else if (ent.isFile() && (ent.name.endsWith(".go") || ent.name === "go.mod")) {
+      max = Math.max(max, newestPionMtime(full));
+    } else if (ent.isFile() && (ent.name.endsWith(".pion") || ent.name === "pion.toml" || ent.name === "pion.lock")) {
       max = Math.max(max, fs.statSync(full).mtimeMs);
     }
   }
@@ -83,24 +83,23 @@ function newestGoMtime(dir) {
 }
 
 function ensureReleaseTool() {
-  const updaterDir = path.join(rootDir, "updater");
-  if (!fs.existsSync(path.join(updaterDir, "go.mod"))) {
+  const pionDir = path.join(rootDir, "updater", "pion");
+  if (!fs.existsSync(path.join(pionDir, "pion.toml"))) {
     return null;
   }
   const toolsDir = path.join(engineBaseDir, ".tools");
   const binName = process.platform === "win32" ? "zan-release-tool.exe" : "zan-release-tool";
   const toolBin = path.join(toolsDir, binName);
-  const newestSrc = newestGoMtime(updaterDir);
+  const newestSrc = newestPionMtime(pionDir);
   if (fs.existsSync(toolBin) && fs.statSync(toolBin).mtimeMs >= newestSrc) {
     return toolBin;
   }
   fs.mkdirSync(toolsDir, { recursive: true });
   const tmpBin = `${toolBin}.tmp-${process.pid}-${Date.now()}`;
   try {
-    execFileSync("go", ["build", "-trimpath", "-o", tmpBin, "./cmd/zan-release-tool"], {
-      cwd: updaterDir,
-      stdio: "pipe",
-    });
+    // The updater's Pion package, run as zan-release-tool. Built here with no release helper: the real browser
+    // cases sync with --no-delta and read nothing of the updater's.
+    execFileSync(process.env.PIONC || "pionc", ["build", "--locked", pionDir, "-o", tmpBin], { stdio: "pipe" });
     fs.renameSync(tmpBin, toolBin);
     return toolBin;
   } catch {
@@ -121,7 +120,7 @@ async function tryIncrementalDeltaSync(stageDir, extractDir) {
 
     const toolBin = ensureReleaseTool();
     if (!toolBin) {
-      console.log("Skipping incremental engine delta (Go toolchain unavailable); falling back to full download.");
+      console.log("Skipping incremental engine delta (pionc unavailable); falling back to full download.");
       return false;
     }
 

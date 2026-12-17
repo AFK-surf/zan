@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
 from __future__ import annotations
-"""Cross-language Go zan-updater <-> C++ zan_updater_policy wire parity test.
+"""Cross-language Pion zan-updater <-> C++ zan_updater_policy wire parity test.
 
 Validates:
-1. Production Go `updater/internal/client/client.go` & `boot_verify.go` status
-   vocabulary matches C++ `zan::NormalizeUpdateState` + `ReconcileUpdateStatus`.
+1. The Pion updater's status vocabulary (`UpdateState::wire_name` in
+   `updater/pion/src/state.pion`) matches C++ `zan::NormalizeUpdateState` + `ReconcileUpdateStatus`.
 2. Packaged native GPU builds keep `bundle_version` authoritative (ignoring
    retired WebUI Layer A `staged_shell` / stale shell `currentVersion`), while
    preserving verified Layer B `pending.json` / Windows `current.json` even when
@@ -19,30 +19,15 @@ import concurrent.futures
 import json
 import os
 import re
-import shutil
 import subprocess
 import tempfile
 from pathlib import Path
-from typing import Mapping
 
 from cpp_host_harness import cxx_command
 
 ROOT = Path(__file__).resolve().parents[2]
 CXX = os.environ.get("CXX", "clang++")
 EXE_EXT = ".exe" if os.name == "nt" else ""
-
-
-def go_build_env(base_env: Mapping[str, str] | None = None) -> dict[str, str]:
-    """The environment for `go build`: `base_env` (default os.environ) without CC and CXX.
-
-    The C toolchain this test compiles its harness with is not Go's: native-ui-win sets CC/CXX to LLVM clang, and
-    Go keys every cgo package's build cache entry on CC, so the cache the updater jobs save (built with CC unset)
-    never hit and the standard library rebuilt cold on every run.
-    """
-    env = dict(os.environ if base_env is None else base_env)
-    env.pop("CC", None)
-    env.pop("CXX", None)
-    return env
 
 
 CPP_HARNESS = r"""
@@ -133,17 +118,10 @@ def run_cpp(bin_path: Path, *, bundle_ver: str, is_mac: bool,
 
 
 def main() -> None:
-    go_sources = [
-        ROOT / "updater/internal/client/client.go",
-        ROOT / "updater/internal/platform/boot_verify.go",
-        ROOT / "updater/internal/platform/apply_darwin.go",
-    ]
-    go_states = set()
-    for p in go_sources:
-        txt = p.read_text(encoding="utf-8")
-        for m in re.finditer(r'State:\s*"([a-z0-9_-]+)"', txt):
-            go_states.add(m.group(1))
-    assert "staged_app" in go_states and "up_to_date" in go_states, f"Unexpected Go states: {go_states}"
+    state_src = (ROOT / "updater/pion/src/state.pion").read_text(encoding="utf-8")
+    wire_names = state_src[state_src.index("pub fn UpdateState::wire_name"):]
+    states = set(re.findall(r'=> "([a-z0-9_-]+)"', wire_names[:wire_names.index("\n}\n")]))
+    assert "staged_app" in states and "up_to_date" in states, f"Unexpected updater states: {states}"
 
     # Verify non-blocking ThreadPool relaunch + check.lock probe + pending.json parsing in C++ host.
     sidebar_src = (ROOT / "engine/overlay/chrome/browser/ui/zan/zan_invar_sidebar.cc").read_text(encoding="utf-8")
@@ -173,10 +151,10 @@ def main() -> None:
         cpp_src = tmp / "harness.cc"
         cpp_bin = tmp / f"harness{EXE_EXT}"
         cpp_src.write_text(CPP_HARNESS, encoding="utf-8")
-        go_bin = shutil.which("go")
+        pionc = os.environ.get("PIONC")
         updater_bin = tmp / f"zan-updater{EXE_EXT}"
 
-        # Compile the C++20 harness and (when `go` is present) build zan-updater concurrently.
+        # Compile the C++20 harness and (when $PIONC is set) build zan-updater concurrently.
         with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
             cpp_fut = pool.submit(
                 subprocess.check_call,
@@ -186,27 +164,25 @@ def main() -> None:
                     str(cpp_src), "-o", str(cpp_bin),
                 ],
             )
-            go_fut = (
+            pion_fut = (
                 pool.submit(
                     subprocess.check_call,
-                    [go_bin, "build", "-o", str(updater_bin), "./cmd/zan-updater"],
-                    cwd=str(ROOT / "updater"),
-                    env=go_build_env(),
+                    [pionc, "build", "--locked", str(ROOT / "updater/pion/updater"), "-o", str(updater_bin)],
                 )
-                if go_bin
+                if pionc
                 else None
             )
             cpp_fut.result()
-            if go_fut is not None:
-                go_fut.result()
+            if pion_fut is not None:
+                pion_fut.result()
 
-        for gs in sorted(go_states):
+        for state in sorted(states):
             st, _, _, _, _, _ = run_cpp(
                 cpp_bin, bundle_ver="0.3.0", is_mac=False,
-                status_obj={"state": gs, "currentVersion": "0.3.0", "availableVersion": "0.3.1", "layer": "delta"},
+                status_obj={"state": state, "currentVersion": "0.3.0", "availableVersion": "0.3.1", "layer": "delta"},
             )
-            if gs != "idle":
-                assert st != "idle", f"Go wire state {gs!r} collapsed to 'idle'!"
+            if state != "idle":
+                assert st != "idle", f"Updater wire state {state!r} collapsed to 'idle'!"
 
         # 1. Windows installed mode (delta & full): requires verified current.json + app-<ver>/chrome.exe.
         win_delta = {
@@ -265,7 +241,7 @@ def main() -> None:
                        staged=dict(pf64_staged, resume=True))[0] == "ready"
         assert run_cpp(cpp_bin, bundle_ver="v0.4.7", is_mac=False, status_obj=pf64_resume_status,
                        staged=pf64_staged)[0] == "up-to-date"
-        # The two states the Go check writes around a resume (cmd/zan-updater, internal/client tests):
+        # The two states the updater's check writes around a resume (machine_client.pion and its tests):
         # swapped but uncommitted -> staged_app with resume=true -> ready; finished, recorded or not ->
         # status up_to_date with the kept pending's resume cleared -> up-to-date.
         assert run_cpp(cpp_bin, bundle_ver="0.4.7", is_mac=False, status_obj=dict(pf64_resume_status, state="staged_app"),
@@ -281,7 +257,7 @@ def main() -> None:
             "up-to-date", "0.3.1", "", "", 0
         )
 
-        # 2. Long numeric SemVer prerelease ordering (matches Go int64 without C++ overflow).
+        # 2. Long numeric SemVer prerelease ordering (matches the updater's int64 without C++ overflow).
         for before, after in [
             ("0.3.4-preview.9", "0.3.4-preview.10"),
             ("0.3.4-preview.99999999999999", "0.3.4-preview.100000000000000"),
@@ -313,9 +289,9 @@ def main() -> None:
             "up-to-date", "0.3.2", "", "", 0
         )
 
-        # 5. Real Go CLI check (when `go` is present) confirms real Go binary builds and runs.
-        go_cases = 0
-        if go_bin:
+        # 5. Real updater CLI check (when $PIONC is set) confirms the Pion binary builds and runs.
+        cli_cases = 0
+        if pionc:
             ud = tmp / "ud_verify"
             (ud / "updates").mkdir(parents=True)
             (ud / "shell-updates").mkdir(parents=True)
@@ -345,9 +321,9 @@ def main() -> None:
             assert run_cpp(cpp_bin, bundle_ver="0.3.0", is_mac=True, status_obj=st, staged=mac_pend)[:5] == (
                 "ready", "0.3.0", "0.3.2", "delta", 93
             )
-            go_cases += 1
+            cli_cases += 1
 
-        print(f"UPDATER_WIRE_PARITY_PASS go_states={len(go_states)} go_cli_cases={go_cases}")
+        print(f"UPDATER_WIRE_PARITY_PASS states={len(states)} cli_cases={cli_cases}")
 
 
 if __name__ == "__main__":

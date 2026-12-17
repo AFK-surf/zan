@@ -570,7 +570,7 @@ test("package-win.mjs signs the payload before hashing and packing it, and Setup
 
   const dropCredentials = at("for (const key of CREDENTIAL_ENV_KEYS) {\n  delete process.env[key];\n}");
   assert.ok(at("createWinSigner({") < dropCredentials, "the signer reads the credentials before they are dropped");
-  for (const child of ["function run(", "function runAsync(", "assertNativeInvarLib(invarLibPath", "ensureWinHostCache()", "buildWinGoExe({", "packWinSfx({"]) {
+  for (const child of ["function run(", "function runAsync(", "assertNativeInvarLib(invarLibPath", "ensureWinHostCache()", "buildWinPionExe({", "buildPionTool({", "packWinSfx({"]) {
     assert.ok(dropCredentials < at(child), `the credentials leave the environment before ${child}`);
   }
   assert.equal(src.split("credentialEnv").length, 2, "only makensis is handed the credentials back");

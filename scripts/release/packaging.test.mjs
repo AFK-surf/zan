@@ -378,30 +378,24 @@ test("package-win.mjs refuses cross-arch Mach-O DLL and refuses 0-UI SFX packagi
   }
 });
 
-test("Windows packaging links the Zan icon + version resource into every Go executable and the NSIS installer", () => {
+test("Windows packaging links the Zan icon + version resource into every shipped executable and the NSIS installer", () => {
   const pkgWin = fs.readFileSync(path.join(scriptDir, "package-win.mjs"), "utf8");
   const pkgSfx = fs.readFileSync(path.join(scriptDir, "package-win-sfx.mjs"), "utf8");
-  const helper = fs.readFileSync(path.join(scriptDir, "win-go-build.mjs"), "utf8");
   const nsi = fs.readFileSync(path.join(scriptDir, "zan-installer.nsi"), "utf8");
 
-  // Every shipped Go executable goes through buildWinGoExe; a bare `go build` ships an exe with
-  // an empty version resource and the generic icon (the 0.3.6 ZanLauncher.exe defect).
-  const builds = [...`${pkgWin}\n${pkgSfx}`.matchAll(/buildWinGoExe\(\{\s*pkg: "([^"]+)",[^}]*?description: "([^"]+)",\s*filename: "([^"]+)",\s*\}\)/g)]
-    .map((m) => m.slice(1, 4));
-  assert.deepEqual(builds, [
-    ["./cmd/zan-launcher", "Zan", "ZanLauncher.exe"],
-    ["./cmd/zan-updater", "Zan Updater", "zan-updater.exe"],
-  ]);
-  // The Setup is Pion: updater/pion/res/setup.rc carries its identity.
-  assert.match(pkgSfx, /buildWinPionExe\(\{ pkg: scope === "machine" \? "setup\/machine" : "setup", out: stubExe, version \}\)/);
-  const setupRc = fs.readFileSync(path.join(scriptDir, "..", "..", "updater", "pion", "res", "setup.rc"), "utf8");
-  for (const line of ['"FileDescription", "Zan Setup"', '"OriginalFilename", "Zan-Setup.exe"', "ICON \"zan.ico\""]) {
-    assert.ok(setupRc.includes(line), `setup.rc: ${line}`);
+  // Every shipped executable goes through buildWinPionExe with the release version; an executable
+  // built without it has an empty version resource and the generic icon (the 0.3.6 ZanLauncher.exe defect).
+  const builds = [...`${pkgWin}\n${pkgSfx}`.matchAll(/buildWinPionExe\(\{ pkg: ([^,]+), out: ([^}]+?), version \}\)/g)].map((m) => m[1]);
+  // (and the packer, which ships nothing of its own)
+  assert.deepEqual(builds, ['"launcher"', '"updater"', 'scope === "machine" ? "setup/machine" : "setup"', '"."']);
+  assert.ok(!/buildPionTool\(\{ pkg: "(launcher|updater|setup)/.test(pkgWin + pkgSfx), "no shipped executable without resources");
+  const res = path.join(scriptDir, "..", "..", "updater", "pion", "res");
+  for (const [rc, description, filename] of [["launcher.rc", "Zan", "ZanLauncher.exe"], ["updater.rc", "Zan Updater", "zan-updater.exe"], ["setup.rc", "Zan Setup", "Zan-Setup.exe"]]) {
+    const text = fs.readFileSync(path.join(res, rc), "utf8");
+    for (const line of [`"FileDescription", "${description}"`, `"OriginalFilename", "${filename}"`, 'ICON "zan.ico"']) {
+      assert.ok(text.includes(line), `${rc}: ${line}`);
+    }
   }
-  for (const [name, src] of [["package-win.mjs", pkgWin], ["package-win-sfx.mjs", pkgSfx]]) {
-    assert.ok(!/"\.\/cmd\/zan-(launcher|updater|setup)"\]/.test(src), `${name} must not build shipped executables without resources`);
-  }
-  assert.ok(helper.includes('"winres"') && helper.includes('path.join(scriptDir, "zan.ico")'));
 
   assert.ok(nsi.includes('!define MUI_ICON "${STAGEDIR}\\zan.ico"') && nsi.includes('!define MUI_UNICON "${STAGEDIR}\\zan.ico"'));
   assert.ok(nsi.indexOf("!define MUI_ICON") < nsi.indexOf("!insertmacro MUI_PAGE_WELCOME"), "MUI icons must be defined before the pages");

@@ -1,30 +1,24 @@
 #!/usr/bin/env python3
-"""Go <-> pure-Pion parity gate for the Zan updater.
+"""Parity gate for the pure-Pion Zan updater against Go's recorded results.
 
-Builds a throwaway Go oracle in a temporary directory (zero checkout writes)
-linking directly against the real `updater/internal/{manifest,state,platform,installer,keys}`
-and `updater/cmd/zan-launcher/resolve.go`, then asserts strict exit-code (`0`/`1`,
-zero signal crashes) and stdout parity (including empty stdout on error) against the
-compiled pure-Pion `updater/pion` binary across:
-  1. SemVer parsing & comparison (`manifest.CompareSemver`, incl. Unicode spaces like U+00A0)
-     + `installer.ValidateVersion`.
+The Go updater is gone; testdata/go-oracle/{posix,windows} holds what it
+returned for every check (exit code, stdout, stderr and what it wrote), keyed
+by normalized arguments and input digests (see Oracle). The checks run the
+compiled `updater/pion` binary and compare it with those results across:
+  1. SemVer parsing & comparison (incl. Unicode spaces like U+00A0) and installer
+     version validation.
   2. Manifest schema validation (incl. omitted optional fields & Go RFC 3339 edge cases),
-     compact RFC 8259 canonical JSON (`std/json::stringify`), `SignPayload` domain-separated
-     bytes, and **Manifest policy evaluation with pre-verified signer role** (anti-freeze,
-     TTL<=60d, future<=10m, anti-rollback watermark, two-tier revocation).
+     compact RFC 8259 canonical JSON, domain-separated signing bytes, and manifest policy
+     evaluation with a pre-verified signer role (anti-freeze, TTL<=60d, future<=10m,
+     anti-rollback watermark, two-tier revocation).
   3. Envelope compact RFC 8259 JSON round-trip (incl. `sigs: null` / omitted vs `sigs: []`).
   4. State JSON round-trip (`ClientState` incl. 64-bit `deviceBucket`, `UpdateStatus`,
      `PendingAppUpdate`, `BundleVersion`, `WindowsCurrentPointer`).
-  5. Real host `updater/cmd/zan-launcher/resolve.go` (`resolveActiveAppDir` &
-     `resolveUpdaterExe`) across machine, interrupted-swap, legacy SFX (strict & fallback),
-     `.` relative cwd, POSIX literal backslash dir names, and portable layouts.
-  6. Actual production Ed25519 signatures, deterministic Go v1 signing bytes,
+  5. Launcher app and updater resolution across machine, interrupted-swap, legacy SFX
+     (strict & fallback), `.` relative cwd, POSIX literal backslash dir names, and portable layouts.
+  6. Actual production Ed25519 signatures, deterministic v1 signing bytes,
      watermark checks, and streaming file and canonical bundle tree hashes.
-
-`--record` also saves every Go result to testdata/go-oracle/{posix,windows};
-`--golden` runs the same checks against those results, without Go (see Oracle).
-Re-record after changing a check's inputs, on Linux for posix and on the
-Windows CI runner for windows.
+  7. Archives, deltas, locks, transport, launcher shells, Setup and the release tool.
 """
 from __future__ import annotations
 
@@ -58,7 +52,6 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
-UPDATER_DIR = ROOT / "updater"
 PION_PKG_DIR = ROOT / "updater" / "pion"
 LIVE_MANIFEST = "https://zan-surf.pages.dev/r/latest.json"
 ORACLE_DIR = PION_PKG_DIR / "testdata" / "go-oracle"
@@ -84,490 +77,6 @@ def _tar_info_epoch(self, *a, **k):
 
 tarfile.TarFile.gettarinfo = _tar_info_epoch
 
-GO_ORACLE_MAIN = r"""package main
-
-import (
-	"context"
-	"crypto/ed25519"
-	"crypto/rand"
-	"encoding/base64"
-	"encoding/json"
-	"fmt"
-	"io"
-	"os"
-	"sort"
-	"strconv"
-	"strings"
-	"time"
-
-	"github.com/AFK-surf/zan/updater/internal/client"
-	"github.com/AFK-surf/zan/updater/internal/delta"
-	"github.com/AFK-surf/zan/updater/internal/installer"
-	"github.com/AFK-surf/zan/updater/internal/keys"
-	"github.com/AFK-surf/zan/updater/internal/manifest"
-	"github.com/AFK-surf/zan/updater/internal/platform"
-	"github.com/AFK-surf/zan/updater/internal/state"
-	"github.com/AFK-surf/zan/updater/internal/tree"
-)
-
-func die(err error) {
-	fmt.Fprintln(os.Stderr, err)
-	os.Exit(1)
-}
-
-func writeCompact(v any) {
-	out, err := json.Marshal(v)
-	if err != nil {
-		die(err)
-	}
-	os.Stdout.Write(out)
-}
-
-func main() {
-	if setupOracle(os.Args) { return }
-	sub := os.Args[1]
-	switch sub {
-	case "build-delta":
-		stats, err := delta.BuildDelta(os.Args[2], os.Args[3], os.Args[4], os.Args[5], os.Args[6], os.Args[7])
-		if err != nil {
-			die(err)
-		}
-		fmt.Println(stats.ToTreeSHA)
-	case "apply-delta":
-		manifest, err := delta.ApplyDelta(os.Args[2], os.Args[3], os.Args[4], os.Args[5])
-		if err != nil {
-			die(err)
-		}
-		fmt.Println(manifest.ToTreeSHA256)
-	case "inspect-delta":
-		manifest, err := readFixtureDeltaManifest(os.Args[2])
-		if err != nil {
-			die(err)
-		}
-		writeCompact(manifest)
-	case "pack-archive":
-		if err := packArchive(os.Args[2], os.Args[3], os.Args[4]); err != nil {
-			die(err)
-		}
-	case "win-cmdline":
-		before, _ := platform.SplitWindowsCommandLine(os.Args[5])
-		fmt.Println(platform.BuildWindowsChromeCmdLine(os.Args[2], os.Args[3], os.Args[4], os.Args[5]))
-		fmt.Println(platform.ExtractUserDataDir(before, "DEFAULT"))
-	case "sfx-extract":
-		// What the installer stub does with a packed payload.
-		trailer, err := installer.ReadTrailer(os.Args[2])
-		if err != nil {
-			die(err)
-		}
-		if err := installer.ExtractPayload(os.Args[2], trailer, os.Args[3], nil); err != nil {
-			die(err)
-		}
-	case "extract-archive":
-		var err error
-		switch os.Args[2] {
-		case "tar.gz":
-			err = client.ExtractTarGzBundle(os.Args[3], os.Args[4])
-		case "zip":
-			err = client.ExtractZipBundle(os.Args[3], os.Args[4])
-		default:
-			err = fmt.Errorf("unknown bundle archive format")
-		}
-		if err != nil {
-			die(err)
-		}
-	case "lock-owner":
-		if pid, locked := state.QueryLockHolderPID(os.Args[2]); locked {
-			fmt.Println(pid)
-		} else {
-			fmt.Println("unlocked")
-		}
-	case "lock-hold", "lock-try":
-		lock, acquired, err := state.TryLock(os.Args[2])
-		if err != nil {
-			die(err)
-		}
-		if !acquired {
-			fmt.Println("busy")
-			return
-		}
-		defer lock.Unlock()
-		lock.WritePID()
-		if sub == "lock-try" {
-			fmt.Println("free")
-			return
-		}
-		fmt.Println(os.Getpid())
-		if _, err := io.Copy(io.Discard, os.Stdin); err != nil {
-			die(err)
-		}
-	case "fetch-latest":
-		body, base, err := client.ParityFetchLatest(context.Background(), os.Args[3:], os.Args[2] == "1")
-		if err != nil {
-			die(err)
-		}
-		fmt.Println(base)
-		os.Stdout.Write(body)
-	case "fetch-artifact":
-		size, err := strconv.ParseInt(os.Args[5], 10, 64)
-		if err != nil {
-			die(err)
-		}
-		path, err := client.ParityDownload(context.Background(), os.Args[2], os.Args[3], os.Args[4], size, os.Args[6] == "1")
-		if err != nil {
-			die(err)
-		}
-		fmt.Println(path)
-	case "hash-file":
-		digest, size, err := tree.HashFile(os.Args[2])
-		if err != nil {
-			die(err)
-		}
-		fmt.Printf("%s %d\n", digest, size)
-	case "tree-hash", "tree-hash-installed":
-		var hash string
-		var err error
-		if sub == "tree-hash-installed" {
-			hash, err = tree.HashInstalledDeltaBase(os.Args[2], os.Args[3])
-		} else {
-			hash, err = tree.HashDirForPlatform(os.Args[2], os.Args[3])
-		}
-		if err != nil {
-			die(err)
-		}
-		fmt.Println(hash)
-	case "sign-envelope":
-		raw, err := os.ReadFile(os.Args[2])
-		if err != nil {
-			die(err)
-		}
-		var m manifest.Manifest
-		if err := json.Unmarshal(raw, &m); err != nil {
-			die(err)
-		}
-		keyText, err := os.ReadFile(os.Args[4])
-		if err != nil {
-			die(err)
-		}
-		key, err := base64.StdEncoding.DecodeString(strings.TrimSpace(string(keyText)))
-		if err != nil {
-			die(err)
-		}
-		var priv ed25519.PrivateKey
-		switch len(key) {
-		case ed25519.SeedSize:
-			priv = ed25519.NewKeyFromSeed(key)
-		case ed25519.PrivateKeySize:
-			priv = ed25519.PrivateKey(key)
-		default:
-			die(fmt.Errorf("invalid test private key length"))
-		}
-		_, env, err := manifest.BuildEnvelope(&m, map[string]ed25519.PrivateKey{
-			os.Args[3]: priv,
-		})
-		if err != nil {
-			die(err)
-		}
-		os.Stdout.Write(env)
-	case "verify-envelope":
-		raw, err := os.ReadFile(os.Args[2])
-		if err != nil {
-			die(err)
-		}
-		now, err := strconv.ParseInt(os.Args[3], 10, 64)
-		if err != nil {
-			die(err)
-		}
-		wm := manifest.Watermark{HighWaterVersion: os.Args[4], RevokedKeyIds: map[string]bool{}}
-		if os.Args[5] != "" {
-			wm.HighWaterPublishedAt, err = time.Parse(time.RFC3339, os.Args[5])
-			if err != nil {
-				die(err)
-			}
-		}
-		if os.Args[6] != "" {
-			for _, id := range strings.Split(os.Args[6], ",") {
-				wm.RevokedKeyIds[id] = true
-			}
-		}
-		pinned, err := keys.DefaultKeys()
-		if err != nil {
-			die(err)
-		}
-		verified, err := manifest.VerifyEnvelopeWithOptions(raw, pinned, wm, time.Unix(now, 0),
-			manifest.VerifyOptions{AllowExpired: os.Args[7] == "1"})
-		if err != nil {
-			die(err)
-		}
-		revoked := make([]string, 0, len(verified.MergedRevoked))
-		for key := range verified.MergedRevoked {
-			revoked = append(revoked, key)
-		}
-		sort.Strings(revoked)
-		fmt.Printf("OK|%s|%s|%s|%s\n", verified.Manifest.Version,
-			verified.VerifiedKeyID, verified.VerifiedRole, strings.Join(revoked, ","))
-	case "semver-cmp":
-		c, err := manifest.CompareSemver(os.Args[2], os.Args[3])
-		if err != nil {
-			die(err)
-		}
-		fmt.Println(c)
-	case "validate-version":
-		if err := installer.ValidateVersion(os.Args[2]); err != nil {
-			die(err)
-		}
-		fmt.Println("OK")
-	case "manifest-marshal", "manifest-canonical", "manifest-validate":
-		raw, err := os.ReadFile(os.Args[2])
-		if err != nil {
-			die(err)
-		}
-		var m manifest.Manifest
-		if err := json.Unmarshal(raw, &m); err != nil {
-			die(err)
-		}
-		if err := manifest.ValidateSchema(&m); err != nil {
-			die(err)
-		}
-		if sub == "manifest-validate" {
-			fmt.Println("OK")
-			return
-		}
-		b, err := json.Marshal(&m)
-		if err != nil {
-			die(err)
-		}
-		if sub == "manifest-canonical" {
-			os.Stdout.Write([]byte(manifest.SignatureDomainSep))
-		}
-		os.Stdout.Write(b)
-	case "manifest-policy":
-		raw, err := os.ReadFile(os.Args[2])
-		if err != nil {
-			die(err)
-		}
-		var m manifest.Manifest
-		if err := json.Unmarshal(raw, &m); err != nil {
-			die(err)
-		}
-		nowSecs, err := strconv.ParseInt(os.Args[3], 10, 64)
-		if err != nil {
-			die(err)
-		}
-		wm := manifest.Watermark{HighWaterVersion: os.Args[4], RevokedKeyIds: map[string]bool{}}
-		if os.Args[5] != "" {
-			t, err := time.Parse(time.RFC3339, os.Args[5])
-			if err != nil {
-				die(err)
-			}
-			wm.HighWaterPublishedAt = t
-		}
-		if os.Args[6] != "" {
-			for _, id := range strings.Split(os.Args[6], ",") {
-				wm.RevokedKeyIds[id] = true
-			}
-		}
-		allowExpired := os.Args[7] == "1"
-		useRoot := os.Args[8] == "1"
-		pub, priv, err := ed25519.GenerateKey(rand.Reader)
-		if err != nil {
-			die(err)
-		}
-		role := keys.RoleRelease
-		keyID := "test-rel"
-		if useRoot {
-			role = keys.RoleRoot
-			keyID = "test-root"
-		}
-		_, envBytes, err := manifest.BuildEnvelope(&m, map[string]ed25519.PrivateKey{keyID: priv})
-		if err != nil {
-			die(err)
-		}
-		vr, err := manifest.VerifyEnvelopeWithOptions(
-			envBytes,
-			[]keys.PinnedKey{{ID: keyID, Role: role, PublicKey: pub}},
-			wm,
-			time.Unix(nowSecs, 0).UTC(),
-			manifest.VerifyOptions{AllowExpired: allowExpired},
-		)
-		if err != nil {
-			die(err)
-		}
-		merged := make([]string, 0, len(vr.MergedRevoked))
-		for id := range vr.MergedRevoked {
-			merged = append(merged, id)
-		}
-		sort.Strings(merged)
-		fmt.Printf("OK|%s\n", strings.Join(merged, ","))
-	case "envelope-roundtrip":
-		raw, err := os.ReadFile(os.Args[2])
-		if err != nil {
-			die(err)
-		}
-		var env manifest.Envelope
-		if err := json.Unmarshal(raw, &env); err != nil {
-			die(err)
-		}
-		writeCompact(&env)
-	case "state-roundtrip":
-		kind, path := os.Args[2], os.Args[3]
-		raw, err := os.ReadFile(path)
-		if err != nil {
-			die(err)
-		}
-		switch kind {
-		case "client":
-			var v state.ClientState
-			if err := json.Unmarshal(raw, &v); err != nil { die(err) }
-			writeCompact(&v)
-		case "status":
-			var v state.UpdateStatus
-			if err := json.Unmarshal(raw, &v); err != nil { die(err) }
-			writeCompact(&v)
-		case "pending":
-			var v state.PendingAppUpdate
-			if err := json.Unmarshal(raw, &v); err != nil { die(err) }
-			writeCompact(&v)
-		case "bundle":
-			var v state.BundleVersion
-			if err := json.Unmarshal(raw, &v); err != nil { die(err) }
-			writeCompact(&v)
-		case "current":
-			var v platform.WindowsCurrentPointer
-			if err := json.Unmarshal(raw, &v); err != nil { die(err) }
-			writeCompact(&v)
-		default:
-			die(fmt.Errorf("unknown kind %s", kind))
-		}
-	case "resolve-app":
-		dir, active, isM, err := resolveActiveAppDir(os.Args[2], os.Args[3] == "1")
-		if err != nil {
-			die(err)
-		}
-		mf := "0"
-		if isM {
-			mf = "1"
-		}
-		fmt.Printf("OK|%s|%s|%s\n", dir, active, mf)
-	case "resolve-updater":
-		fmt.Println(resolveUpdaterExe(os.Args[2], os.Args[3], os.Args[4] == "1"))
-	default:
-		die(fmt.Errorf("unknown subcommand %s", sub))
-	}
-}
-"""
-
-GO_ARCHIVE_ORACLE = """package main
-
-import (
-	"archive/tar"
-	"archive/zip"
-	"compress/gzip"
-	"encoding/json"
-	"io"
-	"io/fs"
-	"os"
-	"path/filepath"
-
-	"github.com/AFK-surf/zan/updater/internal/delta"
-	"github.com/klauspost/compress/zstd"
-)
-
-func readFixtureDeltaManifest(path string) (delta.DeltaManifest, error) {
-	var manifest delta.DeltaManifest
-	file, err := os.Open(path)
-	if err != nil { return manifest, err }
-	defer file.Close()
-	reader, err := zstd.NewReader(file, zstd.WithDecoderConcurrency(1))
-	if err != nil { return manifest, err }
-	defer reader.Close()
-	archive := tar.NewReader(reader)
-	if _, err := archive.Next(); err != nil { return manifest, err }
-	err = json.NewDecoder(archive).Decode(&manifest)
-	return manifest, err
-}
-
-func packArchive(format, root, path string) error {
-	output, err := os.Create(path)
-	if err != nil {
-		return err
-	}
-	defer output.Close()
-
-	if format == "tar.gz" {
-		compressed := gzip.NewWriter(output)
-		writer := tar.NewWriter(compressed)
-		err = filepath.WalkDir(root, func(path string, entry fs.DirEntry, walkErr error) error {
-			if walkErr != nil { return walkErr }
-			info, err := entry.Info()
-			if err != nil { return err }
-			var target string
-			if info.Mode() & os.ModeSymlink != 0 {
-				target, err = os.Readlink(path)
-				if err != nil { return err }
-			}
-			hdr, err := tar.FileInfoHeader(info, target)
-			if err != nil { return err }
-			rel, err := filepath.Rel(root, path)
-			if err != nil { return err }
-			hdr.Name = filepath.ToSlash(filepath.Join(filepath.Base(root), rel))
-			if err := writer.WriteHeader(hdr); err != nil { return err }
-			if !info.Mode().IsRegular() { return nil }
-			return streamArchiveFile(path, writer)
-		})
-		if err != nil { return err }
-		if err := writer.Close(); err != nil { return err }
-		return compressed.Close()
-	}
-
-	writer := zip.NewWriter(output)
-	err = filepath.WalkDir(root, func(path string, entry fs.DirEntry, walkErr error) error {
-		if walkErr != nil { return walkErr }
-		info, err := entry.Info()
-		if err != nil { return err }
-		hdr, err := zip.FileInfoHeader(info)
-		if err != nil { return err }
-		rel, err := filepath.Rel(root, path)
-		if err != nil { return err }
-		hdr.Name = filepath.ToSlash(filepath.Join(filepath.Base(root), rel))
-		if entry.IsDir() {
-			hdr.Name += "/"
-		} else {
-			hdr.Method = zip.Deflate
-		}
-		dst, err := writer.CreateHeader(hdr)
-		if err != nil || entry.IsDir() { return err }
-		return streamArchiveFile(path, dst)
-	})
-	if err != nil { return err }
-	return writer.Close()
-}
-
-func streamArchiveFile(path string, to io.Writer) error {
-	in, err := os.Open(path)
-	if err != nil { return err }
-	defer in.Close()
-	_, err = io.Copy(to, in)
-	return err
-}
-"""
-
-
-# The oracle alone exports these entry points inside its temporary Go module.
-# The implementations remain the real updater/internal/client functions.
-GO_CLIENT_ORACLE = """package client
-
-import "context"
-
-func ParityFetchLatest(ctx context.Context, bases []string, allowHTTP bool) ([]byte, string, error) {
-	return fetchLatestEnvelope(ctx, newSafeHTTPClient(allowHTTP), bases, allowHTTP)
-}
-
-func ParityDownload(ctx context.Context, base, path, digest string, size int64, allowHTTP bool) (string, error) {
-	return downloadVerified(ctx, newSafeHTTPClient(allowHTTP), base, path, digest, size, allowHTTP, nil)
-}
-"""
-
-
 def run_concurrently(tasks, workers: int | None = None) -> list:
     """Run independent checks in threads and re-raise the first failure in task order."""
     if not tasks:
@@ -584,41 +93,30 @@ def cpu_workers() -> int:
 
 
 class Oracle:
-    """Go reference results for the parity checks.
+    """Go's recorded results for the parity checks.
 
-    live runs the Go programs. record runs them too and saves, per call, the
-    normalized arguments, a digest of every input path, the exit code, the
-    output and what the call wrote. golden replays those recordings without Go:
-    small outputs are written back; large ones are produced again by the Pion
-    stand-in for the same command, which must give the digest Go gave.
+    Each recorded call holds the normalized arguments, a digest of every input
+    path, the exit code, the output and what the call wrote. A replay writes
+    small outputs back; large ones are produced again by the Pion stand-in for
+    the same command, which must give the digest Go gave.
     """
 
-    STORE_LIMIT = 34 * 1024  # compressed bytes an output may take in the store
-
-    def __init__(self, mode: str = "live", folder: Path | None = None, tmp: Path | None = None):
-        self.mode = mode
+    def __init__(self, folder: Path | None = None, tmp: Path | None = None):
         self.folder = folder
         self.programs: dict[str, tuple[str, list[str] | None]] = {}
         self.aliases: list[tuple[str, str]] = []
         self.arg_aliases: dict[str, str] = {}
         self.calls: dict[str, dict[str, list]] = {}
-        self.blobs: dict[str, bytes] = {}
         self.lock = threading.Lock()
-        self.local = threading.local()
         if tmp is not None:
             for value in sorted({str(tmp), os.path.realpath(tmp)}, key=len, reverse=True):
                 self.alias(value, "{tmp}" if value == str(tmp) else "{tmp-real}")
-        if mode == "golden":
-            for path in sorted(folder.glob("*.json")):
-                group = self.calls.setdefault(path.name.split(".")[0], {})
-                for key, queue in json.loads(path.read_text(encoding="utf-8")).items():
-                    if key in group:
-                        raise ValueError(f"Duplicate oracle key {key} in {path}")
-                    group[key] = queue
-
-    @property
-    def golden(self) -> bool:
-        return self.mode == "golden"
+        for path in sorted(folder.glob("*.json")) if folder else []:
+            group = self.calls.setdefault(path.name.split(".")[0], {})
+            for key, queue in json.loads(path.read_text(encoding="utf-8")).items():
+                if key in group:
+                    raise ValueError(f"Duplicate oracle key {key} in {path}")
+                group[key] = queue
 
     def alias(self, value: str, name: str) -> None:
         """Replace a run-specific value (a temp root, a PID) in recordings."""
@@ -662,47 +160,16 @@ class Oracle:
             data = data.replace(name, value)
         return data
 
-    def pair(self, go, pion):
-        """Programs to check one by one against literal expectations. Go met them when it was
-        recorded, so a replay checks Pion alone, and Go's calls here are not recorded."""
-        for binary in (pion,) if self.golden else (go, pion):
-            self.local.quiet = True
-            try:
-                yield binary
-            finally:
-                self.local.quiet = False
-
-    @contextmanager
-    def quiet(self, on: bool = True):
-        """Go calls whose results a replay does not need: run, never recorded."""
-        before = getattr(self.local, "quiet", False)
-        self.local.quiet = before or on
-        try:
-            yield
-        finally:
-            self.local.quiet = before
-
-    def pair_size(self) -> int:
-        return 1 if self.golden else 2
-
-    def value(self, name: str, compute):
-        """A Go result the checks compare with Pion's: computed, saved when recording, loaded when replaying."""
+    def value(self, name: str):
+        """A recorded Go result the checks compare with Pion's."""
         group = self.group()
-        if self.golden:
-            with self.lock:
-                queue = self.calls.get(group, {}).get("value:" + name)
-                assert queue, f"[golden] no recorded Go value {name} in {group}"
-                return queue.pop(0)["value"]
-        result = json.loads(json.dumps(compute()))
-        if self.mode == "record":
-            with self.lock:
-                self.calls.setdefault(group, {}).setdefault("value:" + name, []).append({"value": result, "argv": [name]})
-        return result
+        with self.lock:
+            queue = self.calls.get(group, {}).get("value:" + name)
+            assert queue, f"[golden] no recorded Go value {name} in {group}"
+            return queue.pop(0)["value"]
 
-    def program(self, name: str, path: Path, build=None, stand_in: list | None = None) -> Path:
-        """A Go program: built unless replaying; stand_in is the Pion argv prefix for the same commands."""
-        if not self.golden and build is not None:
-            build(path)
+    def program(self, name: str, path: Path, stand_in: list | None = None) -> Path:
+        """A recorded Go program at path; stand_in is the Pion argv prefix for the same commands."""
         with self.lock:
             if str(path) in self.programs:
                 raise ValueError(f"Duplicate oracle program {path}")
@@ -722,7 +189,6 @@ class Oracle:
                 return name
             frame = frame.f_back
         return "main"
-
     def digest(self, path: Path) -> str | None:
         try:
             info = os.lstat(path)
@@ -753,37 +219,6 @@ class Oracle:
             except PermissionError:  # a byte range another process holds locked on Windows
                 h.update(b"\0locked")
         return h.hexdigest()
-
-    @staticmethod
-    def size(path: Path) -> int:
-        if os.path.islink(path) or not os.path.isdir(path):
-            return os.lstat(path).st_size
-        return sum(os.lstat(Path(d) / n).st_size for d, _, files in os.walk(path) for n in files)
-
-    def snapshot(self, path: Path) -> list:
-        """A file or tree as [relative path, kind, permissions, data or link target]."""
-        entries = []
-
-        def walk(p: Path, rel: str) -> None:
-            info = os.lstat(p)
-            if stat_mod.S_ISLNK(info.st_mode):
-                entries.append([rel, "l", 0, self.norm(os.readlink(p))])
-            elif stat_mod.S_ISDIR(info.st_mode):
-                entries.append([rel, "d", 0, ""])
-                for child in sorted(os.listdir(p)):
-                    walk(p / child, f"{rel}/{child}" if rel else child)
-            else:
-                data = p.read_bytes()
-                entries.append([rel, "f", info.st_mode & 0o777, self.put(self.norm_bytes(data) if len(data) <= 1 << 20 else data)])
-
-        walk(Path(path), "")
-        return entries
-
-    def put(self, data: bytes) -> str:
-        key = hashlib.sha256(data).hexdigest()[:24]
-        with self.lock:
-            self.blobs[key] = zlib.compress(data, 9)
-        return key
 
     def blob(self, key: str) -> bytes:
         return zlib.decompress((self.folder / "blobs" / f"{key}.z").read_bytes())
@@ -822,34 +257,11 @@ class Oracle:
             return p.returncode, p.stdout, p.stderr
         with self.lock:
             name, default_stand_in = self.programs[str(binary)]
-        if self.mode == "live" or getattr(self.local, "quiet", False):
-            p = run([str(binary), *argv])
-            return p.returncode, p.stdout, p.stderr
         group = self.group()
         targets = self.paths(argv, cwd)
         before = {i: self.digest(p) for i, p in targets}
         key = hashlib.sha256(json.dumps([name, [self.norm_arg(a) for a in argv], self.norm(str(cwd or "")),
                                          sorted(before.items())]).encode()).hexdigest()[:32]
-        if self.mode == "record":
-            p = run([str(binary), *argv])
-            outputs = {}
-            for i, path in targets:
-                after = self.digest(path)
-                if after == before[i]:
-                    continue
-                entry = {"digest": after}
-                if after is not None and self.size(path) <= 8 << 20:
-                    snap = self.snapshot(path)
-                    stored = sum(len(self.blobs[e[3]]) for e in snap if e[1] == "f")
-                    if stored <= self.STORE_LIMIT:
-                        entry["tree"] = snap
-                outputs[str(i)] = entry
-            text = lambda data: self.norm_bytes(data).decode("utf-8", "surrogateescape")
-            record = {"argv": [self.norm_arg(a) for a in argv], "rc": p.returncode,
-                      "stdout": text(p.stdout), "stderr": text(p.stderr), "outputs": outputs}
-            with self.lock:
-                self.calls.setdefault(group, {}).setdefault(key, []).append(record)
-            return p.returncode, p.stdout, p.stderr
         with self.lock:
             queue = self.calls.get(group, {}).get(key)
             if not queue:
@@ -878,33 +290,10 @@ class Oracle:
         rc, out, err = self.call(binary, args, cwd=cwd, env=env, timeout=timeout, stand_in=stand_in, umask=umask)
         return subprocess.CompletedProcess([str(binary), *map(str, args)], rc, out, err)
 
-    def save(self) -> None:
-        if self.golden:
-            left = [(group, record["argv"]) for group, calls in self.calls.items() for queue in calls.values() for record in queue]
-            assert not left, f"[golden] recorded Go calls never replayed: {left[:5]}"
-            return
-        if self.mode != "record":
-            return
-        shutil.rmtree(self.folder, ignore_errors=True)
-        (self.folder / "blobs").mkdir(parents=True)
-        used = {e[3] for calls in self.calls.values() for queue in calls.values() for record in queue
-                for out in record.get("outputs", {}).values() for e in out.get("tree", []) if e[1] == "f"}
-        for group, calls in sorted(self.calls.items()):
-            chunks, size = [{}], 0
-            for key, queue in sorted(calls.items()):
-                entry = len(json.dumps(queue))
-                if chunks[-1] and size + entry > 30 * 1024:
-                    chunks.append({})
-                    size = 0
-                chunks[-1][key] = queue
-                size += entry
-            for n, chunk in enumerate(chunks, 1):
-                text = "{\n" + ",\n".join(f"{json.dumps(k)}: {json.dumps(v, sort_keys=True)}" for k, v in chunk.items()) + "\n}\n"
-                (self.folder / f"{group}.{n}.json").write_text(text, encoding="utf-8", newline="\n")
-        for key in sorted(used):
-            (self.folder / "blobs" / f"{key}.z").write_bytes(self.blobs[key])
-        sizes = sorted((p.stat().st_size, p.relative_to(self.folder).as_posix()) for p in self.folder.rglob("*") if p.is_file())
-        print(f"GO_ORACLE_RECORDED files={len(sizes)} bytes={sum(s for s, _ in sizes)} largest={sizes[-1]}", flush=True)
+    def finish(self) -> None:
+        """Every recorded call must have been replayed."""
+        left = [(group, record["argv"]) for group, calls in self.calls.items() for queue in calls.values() for record in queue]
+        assert not left, f"[golden] recorded Go calls never replayed: {left[:5]}"
 
 
 ORACLE = Oracle()
@@ -1049,7 +438,7 @@ def check_tree_hashes(go_bin: Path, pion_bin: Path, tmp: Path) -> int:
 
 
 GO_LOCK_PROTOCOL = r"""
-# Go updater/internal/state lock_{unix,windows}.go, for golden runs. Unix: an
+# The Go updater's state lock (lock_{unix,windows}), as installed Go updaters take it. Unix: an
 # exclusive flock plus an F_WRLCK record lock, the holder's PID in the file,
 # F_GETLK queries. Windows: LockFileEx on the first byte.
 import ctypes, os, sys
@@ -1114,11 +503,10 @@ if sub != "lock-try":
 def check_updater_locks(go_bin: Path, pion_bin: Path, tmp: Path) -> int:
     if os.name == "nt":
         return 0
-    if ORACLE.golden:
-        # Installed Go updaters take and query locks this way.
-        go_bin = tmp / "go-lock-protocol"
-        go_bin.write_text(f"#!{sys.executable}\n" + GO_LOCK_PROTOCOL, encoding="utf-8")
-        go_bin.chmod(0o755)
+    # Installed Go updaters take and query locks this way.
+    go_bin = tmp / "go-lock-protocol"
+    go_bin.write_text(f"#!{sys.executable}\n" + GO_LOCK_PROTOCOL, encoding="utf-8")
+    go_bin.chmod(0o755)
     checks = 0
     for holder_bin, observer in [(go_bin, pion_bin), (pion_bin, go_bin)]:
         path = str(tmp / f"{holder_bin.name}-relaunch.lock")
@@ -1208,7 +596,7 @@ def check_release_transport(go_bin: Path, pion_bin: Path, tmp: Path) -> int:
         cases.append(lambda: artifact_case(*args, **kwargs))
 
     def artifact_case(label, responses, ranges, *, error="", expected_digest=digest, allow_http="1"):
-        for binary in ORACLE.pair(go_bin, pion_bin):
+        for binary in [pion_bin]:
             with tempfile.TemporaryDirectory(dir=tmp) as folder, release_server(
                 lambda i, _path, _headers: responses[i] if i < len(responses) else (418, [], b""),
             ) as (url, seen):
@@ -1274,7 +662,7 @@ def check_release_transport(go_bin: Path, pion_bin: Path, tmp: Path) -> int:
         cases.append(lambda: latest_case(*args, **kwargs))
 
     def latest_case(label, respond, paths, *, payload=b"envelope", error="", fallback=False):
-        for binary in ORACLE.pair(go_bin, pion_bin):
+        for binary in [pion_bin]:
             with release_server(respond) as (url, seen):
                 bases = [url + "/missing", url + "/good///"] if fallback else [url]
                 result = call(binary, ["fetch-latest", "1", *bases], tmp)
@@ -1346,7 +734,7 @@ def check_release_proxy(go_bin: Path, pion_bin: Path) -> int:
         authenticated_proxy = proxy.replace("://", "://user:secret@", 1)
         for proxy_url in (proxy, authenticated_proxy):
             env["HTTPS_PROXY"] = proxy_url
-            for binary in ORACLE.pair(go_bin, pion_bin):
+            for binary in [pion_bin]:
                 seen.clear()
                 p = subprocess.run(
                     [str(binary), "fetch-latest", "0", "https://zan-updates.invalid"],
@@ -1364,13 +752,13 @@ def check_release_proxy(go_bin: Path, pion_bin: Path) -> int:
         seen.clear()
         env["HTTP_PROXY"] = proxy
         with release_server(lambda *_: (200, [], b"envelope")) as (loopback, direct):
-            for binary in ORACLE.pair(go_bin, pion_bin):
+            for binary in [pion_bin]:
                 p = subprocess.run(
                     [str(binary), "fetch-latest", "1", loopback],
                     capture_output=True, timeout=25, env=env,
                 )
                 assert (p.returncode, p.stdout) == (0, loopback.encode() + b"\nenvelope"), (binary, p)
-            assert [target for target, _ in direct] == ["/latest.json"] * ORACLE.pair_size(), direct
+            assert [target for target, _ in direct] == ["/latest.json"] * 1, direct
             assert seen == [], seen
     return 3 + check_socks_route(go_bin, pion_bin, env)
 
@@ -1401,7 +789,7 @@ def check_socks_route(go_bin: Path, pion_bin: Path, env: dict[str, str]) -> int:
         try:
             env = dict(env, HTTP_PROXY=f"socks5h://127.0.0.1:{server.server_address[1]}")
             base = "http://zan-updates.invalid"
-            for binary in ORACLE.pair(go_bin, pion_bin):
+            for binary in [pion_bin]:
                 p = subprocess.run(
                     [str(binary), "fetch-latest", "1", base], capture_output=True, timeout=25, env=env,
                 )
@@ -1410,18 +798,15 @@ def check_socks_route(go_bin: Path, pion_bin: Path, env: dict[str, str]) -> int:
             server.shutdown()
             thread.join()
     expected = (b"zan-updates.invalid", 80, b"GET /latest.json HTTP/1.1")
-    assert targets == [expected] * ORACLE.pair_size(), targets
+    assert targets == [expected] * 1, targets
     return 1
 
 
-def check_updater_commands(go_exe: str, pion_bin: Path, tmp: Path) -> int:
+def check_updater_commands(pion_bin: Path, tmp: Path) -> int:
     if os.name == "nt":
         go_updater = tmp / "go_updater_command.exe"
     else:
-        go_updater = ORACLE.program(
-            "zan-updater", tmp / "go_updater_command",
-            lambda out: subprocess.check_call([go_exe, "build", "-o", str(out), "./cmd/zan-updater"], cwd=UPDATER_DIR),
-            stand_in=[pion_bin])
+        go_updater = ORACLE.program("zan-updater", tmp / "go_updater_command", stand_in=[pion_bin])
     profile = tmp / "command-profile"
     updates = profile / "updates"
     updates.mkdir(parents=True)
@@ -1448,7 +833,7 @@ def check_updater_commands(go_exe: str, pion_bin: Path, tmp: Path) -> int:
         "lastCheckAt": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
         "deviceBucket": 0,
     }), encoding="utf-8")
-    for binary in ORACLE.pair(go_updater, pion_bin):
+    for binary in [pion_bin]:
         result = subprocess.run(
             [str(binary), "check", *user_data, "--startup-delay", "30s", "--bundle-dir", str(profile / "missing")],
             capture_output=True, timeout=5,
@@ -1523,107 +908,8 @@ def check_machine_delta_pair(go_bin: Path, pion_bin: Path, tmp: Path) -> int:
     return 4
 
 
-def add_setup_oracle(package: Path) -> None:
-    shutil.copy2(UPDATER_DIR / "cmd/zan-setup/args.go", package / "setup_args.go")
-    shutil.copy2(UPDATER_DIR / "cmd/zan-setup/machine.go", package / "machine.go")
-    (package / "setup.go").write_text(r"""package main
-
-import (
-    "encoding/json"
-    "fmt"
-    "os"
-    "github.com/AFK-surf/zan/updater/internal/installer"
-    "github.com/AFK-surf/zan/updater/internal/state"
-)
-
-
-type fixtureHost struct { fault string; cancel chan struct{} }
-func (h fixtureHost) inspect(path string, wantDir bool) (bool, error) {
-    info, err := os.Lstat(path)
-    if os.IsNotExist(err) { return false, nil }
-    if err != nil { return false, err }
-    if info.IsDir() != wantDir { return false, fmt.Errorf("wrong type: %s", path) }
-    return true, nil
-}
-func (h fixtureHost) locked(path string) bool { return false }
-func (h fixtureHost) grantAppContainer(stage string) error {
-    if h.fault == "cancel" { close(h.cancel) }
-    return nil
-}
-func (h fixtureHost) register(root, version string, desktop bool) error {
-    if h.fault == "fail" { return fmt.Errorf("registration failed") }
-    return nil
-}
-func (h fixtureHost) unregister(root string) error { return nil }
-
-func setupOracle(args []string) bool {
-    write := json.NewEncoder(os.Stdout).Encode
-    check := func(err error) {
-        if err != nil { fmt.Fprintln(os.Stderr, err); os.Exit(1) }
-    }
-    switch args[1] {
-    case "setup-args":
-        check(write(parseSetupArgs(args[3:], args[2])))
-    case "setup-owned":
-        root := args[2]
-        check(installer.ValidateInstallDir(root))
-        marker, exists, err := installer.ReadMarker(root)
-        check(err)
-        owned := installer.ResolveOwned(marker, exists)
-        active, err := installer.HasActiveStagingLock(root, owned)
-        check(err)
-        check(write(map[string]any{"strict": owned.Strict, "apps": owned.AppDirs,
-                                    "staging": owned.StagingDirs, "active": active}))
-    case "setup-pack-fixture":
-        _, err := installer.PackSFXWithUninstaller(args[2], args[3], args[4], args[5], "1.0.0", args[6])
-        check(err)
-    case "setup-ui":
-        tr, err := installer.ReadTrailer(args[2])
-        check(err)
-        ui, dir, err := installer.ExtractEmbeddedUI(args[2], tr)
-        check(err)
-        data, err := os.ReadFile(ui)
-        os.RemoveAll(dir)
-        check(err)
-        check(os.WriteFile(args[3], data, 0600))
-    case "setup-engine":
-        exe, pf, machine, mode := args[2], args[3], args[4] == "machine", args[5]
-        host := fixtureHost{mode, make(chan struct{})}
-        layout := newMachineLayout(pf, host)
-        if mode == "uninstall" {
-            if machine { check(layout.uninstall()) } else {
-                check(installer.CleanupOwnedFilesWithHook(layout.root, "", nil))
-            }
-            return true
-        }
-        tr, err := installer.ReadTrailer(exe)
-        check(err)
-        if machine {
-            check(layout.install(exe, tr, machineInstallOptions{desktop:true, cancel:host.cancel}))
-        } else {
-            _, err := installer.WriteVersionedInstall(exe, tr, layout.root, nil, &installer.InstallHooks{
-                CancelCh: host.cancel, DesktopShortcut: true, PreActivate: host.grantAppContainer,
-                PostActivate: func(dir, app string) error { return host.register(dir, tr.Version, true) },
-            })
-            check(err)
-        }
-    case "setup-hold":
-        lock, acquired, err := state.TryLock(args[2])
-        check(err)
-        if !acquired { os.Exit(1) }
-        fmt.Println("ready")
-        os.Stdin.Read(make([]byte, 1))
-        lock.Unlock()
-    default:
-        return false
-    }
-    return true
-}
-""", encoding="utf-8")
-
-
 def go_output(binary: Path, args: list) -> bytes:
-    """check_output for a Go program, from the recording when replaying."""
+    """check_output for a recorded Go program."""
     rc, out, err = run_bin(binary, [str(a) for a in args])
     assert rc == 0, (args, rc, err)
     return out
@@ -1670,8 +956,8 @@ def check_setup_core(go_bin: Path, pion_bin: Path, tmp: Path) -> int:
         assert run_bin(binary, args)[0] == 1
     marker.write_text(json.dumps(strict), encoding="utf-8")
     compare()
-    # Replaying, Go's lock protocol in Python holds the staging lock.
-    hold = [sys.executable, "-c", GO_LOCK_PROTOCOL, "setup-hold"] if ORACLE.golden else [go_bin, "setup-hold"]
+    # Go's lock protocol in Python holds the staging lock.
+    hold = [sys.executable, "-c", GO_LOCK_PROTOCOL, "setup-hold"]
     with subprocess.Popen([*hold, root / (stage + ".lock")], stdin=subprocess.PIPE, stdout=subprocess.PIPE) as holder:
         try:
             assert holder.stdout.readline().strip() == b"ready"
@@ -1745,20 +1031,19 @@ pub fn main(w : World) -> Int {
         shutil.copyfile(tmp / "sfx-win" / "zan-setup.exe", stub)
         shutil.copyfile(tmp / "sfx-win" / "Uninstall.exe", own)
     # Windows installers are signed with a new certificate on every run, so
-    # there only Go's results are recorded, and a replay packs with Pion.
+    # there only Go's results were recorded, and Pion packs.
     signed_anew = os.name == "nt"
     packages = []
     for label in ("unsigned", "signed"):
         exe = work / (label + ".exe")
         for name in ("chrome.exe", "ZanLauncher.exe", "zan-updater.exe", "zan.ico", "locales/en.pak"):
             (payload / name).write_bytes((name + label).encode())
-        if signed_anew and ORACLE.golden:
+        if signed_anew:
             subprocess.check_call([tmp / "pion-release" / "ZAN-RELEASE-TOOL.EXE", "setup-pack", "--stub", stub, "--ui", ui,
                                    "--src", payload, "--version", "1.0.0", "--out", exe, *(["--uninstaller", own] if packages else [])],
                                   stdout=subprocess.DEVNULL)
         else:
-            with ORACLE.quiet(signed_anew):
-                go_output(go_bin, ["setup-pack-fixture", stub, ui, own if packages else "", payload, exe])
+            go_output(go_bin, ["setup-pack-fixture", stub, ui, own if packages else "", payload, exe])
         if packages:
             if os.name == "nt":
                 subprocess.check_call(["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass",
@@ -1766,11 +1051,10 @@ pub fn main(w : World) -> Int {
             else:
                 exe.write_bytes(fake_sign(exe.read_bytes()))
         for idx, tool in enumerate((go_bin, binary)):
-            if idx == 0 and signed_anew and ORACLE.golden:
+            if idx == 0 and signed_anew:
                 continue
             out = work / f"{label}-ui-{idx}"
-            with ORACLE.quiet(signed_anew):
-                go_output(tool, ["setup-ui", exe, out])
+            go_output(tool, ["setup-ui", exe, out])
             assert out.read_bytes() == ui.read_bytes()
         packages.append(exe)
 
@@ -1817,10 +1101,7 @@ pub fn main(w : World) -> Int {
                 pf.mkdir(exist_ok=True)
                 args = [packages[int(step > 0)], pf, scope, mode]
                 if idx == 0 and signed_anew:
-                    def go_engine(tool=tool, pf=pf, args=args):
-                        with ORACLE.quiet():
-                            return engine(tool, pf, args)
-                    code, state = ORACLE.value(f"setup-engine:{scope}:{step}", go_engine)
+                    code, state = ORACLE.value(f"setup-engine:{scope}:{step}")
                 else:
                     code, state = engine(tool, pf, args)
                 assert code == int(mode in ("cancel", "fail")), (scope, mode, idx, code)
@@ -1840,34 +1121,7 @@ pub fn main(w : World) -> Int {
 
 
 def windows_delta_oracle(tmp: Path, pion_bin: Path) -> Path:
-    return ORACLE.program("delta-oracle", tmp / "delta-oracle.exe", lambda out: build_windows_delta_oracle(tmp, out),
-                          stand_in=[pion_bin])
-
-
-def build_windows_delta_oracle(tmp: Path, binary: Path) -> None:
-    mod = tmp / "machine-oracle"
-    mod.mkdir()
-    for name in ("go.mod", "go.sum"):
-        shutil.copy2(UPDATER_DIR / name, mod / name)
-    shutil.copytree(UPDATER_DIR / "internal", mod / "internal")
-    (mod / "main.go").write_text("""package main
-import ("fmt"; "os"; "github.com/AFK-surf/zan/updater/internal/delta")
-func main() {
-    if setupOracle(os.Args) { return }
-    args := os.Args
-    if args[1] == "build-delta" {
-        s, err := delta.BuildDelta(args[2], args[3], args[4], args[5], args[6], args[7])
-        if err != nil { fmt.Fprintln(os.Stderr, err); os.Exit(1) }
-        fmt.Println(s.ToTreeSHA)
-    } else {
-        m, err := delta.ApplyDelta(args[2], args[3], args[4], args[5])
-        if err != nil { fmt.Fprintln(os.Stderr, err); os.Exit(1) }
-        fmt.Println(m.ToTreeSHA256)
-    }
-}
-""", encoding="utf-8")
-    add_setup_oracle(mod)
-    subprocess.check_call(["go", "build", "-o", str(binary), "."], cwd=mod)
+    return ORACLE.program("delta-oracle", tmp / "delta-oracle.exe", stand_in=[pion_bin])
 
 
 RELAUNCH_TARGET_C = r"""
@@ -1926,7 +1180,7 @@ def check_windows_commands(go_bin: Path, pion_bin: Path, tmp: Path) -> int:
                        wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE)
     create.restype = wintypes.HANDLE
     kernel.CloseHandle.argtypes = (wintypes.HANDLE,)
-    for binary in ORACLE.pair(go_bin, pion_bin):
+    for binary in [pion_bin]:
         profile = tmp / ("Windows profile " + binary.stem)
         _, data, prepare = shell_profile(profile)
         lock = profile / "lockfile"
@@ -2543,15 +1797,12 @@ def check_pack_streaming(go_bin: Path, pion_bin: Path, tmp: Path) -> int:
     return 2
 
 
-def check_release_tool(go_exe: str, pion_bin: Path, tmp: Path) -> int:
-    """The Go and Pion `zan-release-tool` agree subcommand by subcommand."""
+def check_release_tool(pion_bin: Path, tmp: Path) -> int:
+    """The Pion `zan-release-tool` gives the Go tool's recorded results subcommand by subcommand."""
     pion_tool = tmp / "pion-release" / "zan-release-tool"
     pion_tool.parent.mkdir()
     pion_tool.symlink_to(pion_bin)
-    go_tool = ORACLE.program(
-        "zan-release-tool", tmp / "go-release" / "zan-release-tool",
-        lambda out: subprocess.check_call([go_exe, "build", "-o", str(out), "./cmd/zan-release-tool"], cwd=UPDATER_DIR),
-        stand_in=[pion_tool])
+    go_tool = ORACLE.program("zan-release-tool", tmp / "go-release" / "zan-release-tool", stand_in=[pion_tool])
     tools = (("go", go_tool), ("pion", pion_tool))
     root = tmp / "release-tool"
     root.mkdir()
@@ -2605,12 +1856,11 @@ def check_release_tool(go_exe: str, pion_bin: Path, tmp: Path) -> int:
     for key_label, key in keys.items():
         outputs = []
         for label, tool in tools:
-            if ORACLE.golden and key_label == "pion":
+            if key_label == "pion":
                 # A fresh Pion key has no recording: signing twice still shows determinism.
                 tool = pion_tool
             out = root / f"signed-{key_label}-{label}" / "latest.json"
-            with ORACLE.quiet(key_label == "pion"):
-                result = call(tool, ["build-manifest", "--in", str(fixed), "--out", str(out), "--priv-key-file", str(key)])
+            result = call(tool, ["build-manifest", "--in", str(fixed), "--out", str(out), "--priv-key-file", str(key)])
             assert (result.returncode, result.stdout) == (0, b""), (label, result)
             outputs.append(out.read_bytes())
         assert outputs[0] == outputs[1], (key_label, outputs)
@@ -2787,13 +2037,10 @@ def sfx_trailer(path: Path) -> dict:
             "payload_offset": num(88), "payload_size": num(96), "uncompressed": num(104)}
 
 
-def check_setup_pack(go_exe: str, go_bin: Path, pion_bin: Path, tmp: Path) -> int:
-    """Go `zan-setup-pack` and Pion `zan-release-tool setup-pack` pack and verify each other's installers."""
+def check_setup_pack(go_bin: Path, pion_bin: Path, tmp: Path) -> int:
+    """Pion `zan-release-tool setup-pack` and the recorded Go `zan-setup-pack` verify each other's installers."""
     pion_tool = tmp / "pion-release" / "zan-release-tool"
-    go_pack = ORACLE.program(
-        "zan-setup-pack", tmp / "go-setup-pack" / "zan-setup-pack",
-        lambda out: subprocess.check_call([go_exe, "build", "-o", str(out), "./cmd/zan-setup-pack"], cwd=UPDATER_DIR),
-        stand_in=[pion_tool, "setup-pack"])
+    go_pack = ORACLE.program("zan-setup-pack", tmp / "go-setup-pack" / "zan-setup-pack", stand_in=[pion_tool, "setup-pack"])
     root = tmp / "setup-pack"
     src = root / "src"
     (src / "Application" / "locales").mkdir(parents=True)
@@ -3027,21 +2274,11 @@ def pe_identity(path: Path) -> dict:
 
 def check_windows_launcher_resources(pion_launcher: Path, release_launcher: Path, tmp: Path) -> int:
     """Pion launchers carry the Zan icon and VERSIONINFO Go's winres writes, and stay valid once signed."""
-    ico = (UPDATER_DIR / "pion/res/zan.ico").read_bytes()
+    ico = (PION_PKG_DIR / "res/zan.ico").read_bytes()
     images = sorted(hashlib.sha256(ico[o:o + n]).hexdigest() for n, o in (struct.unpack_from("<II", ico, 6 + 16 * i + 8)
                                                                           for i in range(struct.unpack_from("<H", ico, 4)[0])))
     version = "1.2.3-rc.1"
-    go_launcher = tmp / "go-resources" / "ZanLauncher.exe"
-    helper = (UPDATER_DIR.parent / "scripts/release/win-go-build.mjs").as_uri()
-
-    def go_identity():
-        subprocess.check_call(["node", "--input-type=module", "-e",
-                               f"import {{ buildWinGoExe }} from {json.dumps(helper)};"
-                               "buildWinGoExe({ pkg: './cmd/zan-launcher', out: process.argv[1], ldflags: '-H=windowsgui -s -w',"
-                               " version: process.argv[2], description: 'Zan', filename: 'ZanLauncher.exe' });",
-                               str(go_launcher), version])
-        return pe_identity(go_launcher)
-    expected = ORACLE.value("go-launcher-identity", go_identity)
+    expected = ORACLE.value("go-launcher-identity")
     assert expected["icons"] == images and expected["strings"]["FileVersion"] == version, expected["strings"]
     released = pe_identity(release_launcher)
     assert released == expected, ("Pion and Go launcher identity", released["strings"], expected["strings"])
@@ -3075,13 +2312,12 @@ def check_windows_launcher_resources(pion_launcher: Path, release_launcher: Path
 
 
 def check_windows_launcher(pion_launcher: Path, tmp: Path) -> int:
-    """Go and Pion ZanLauncher.exe start the same Chrome and updater command lines."""
+    """Pion ZanLauncher.exe starts the Chrome and updater command lines Go's did."""
     # Long path names, as both launchers resolve their own location.
     root = Path(os.path.realpath(tmp)) / "launcher"
     root.mkdir(exist_ok=True)
     fake = build_fake_process(root)
-    go_launcher = root / "go-build" / "ZanLauncher.exe"
-    go_subsystem = ORACLE.value("go-launcher-subsystem", lambda: pe_subsystem(go_launcher))
+    go_subsystem = ORACLE.value("go-launcher-subsystem")
     assert pe_subsystem(pion_launcher) == 2 and go_subsystem == 2, "GUI subsystem, no console window"
     checks = 1
 
@@ -3136,14 +2372,9 @@ def check_windows_launcher(pion_launcher: Path, tmp: Path) -> int:
         ("strict-pointer", {"pointer": "app-0.5.4"}, {"ZAN_LAUNCHER_STRICT_CURRENT": "1"}, "", 0, 127),
     ]
     for name, shape, env, tail, lines, code in cases:
-        outcomes = []
-        for label, launcher in (("go", go_launcher), ("pion", pion_launcher)):
-            base = root / f"{name}-{label}"
-
-            def run(base=base, launcher=launcher, label=label):
-                layout(base, launcher, **shape)
-                return launch(label, base, tail, env, lines)
-            outcomes.append(ORACLE.value(f"launch:{name}", run) if label == "go" else run())
+        base = root / f"{name}-pion"
+        layout(base, pion_launcher, **shape)
+        outcomes = [ORACLE.value(f"launch:{name}"), launch("pion", base, tail, env, lines)]
         (go_code, go_lines), (pion_code, pion_lines) = outcomes
         assert go_code == pion_code == code, (name, outcomes)
         assert go_lines == pion_lines and len(pion_lines) == lines, (name, outcomes)
@@ -3439,14 +2670,12 @@ def check_windows_release_tool(tmp: Path) -> int:
 
 
 def check_windows_setup_pack(pion_tool: Path, tmp: Path) -> int:
-    """Pack the real Go installer stub with both tools, sign with Authenticode and verify with both."""
+    """Pack a real PE stub, sign with Authenticode and verify."""
     root = tmp / "sfx-win"
     stub = root / "zan-setup.exe"
-    go_pack = root / "zan-setup-pack.exe"
-    if ORACLE.golden:
-        # No Go stub: any real, unsigned PE carries the installer.
-        root.mkdir()
-        shutil.copyfile(pion_tool, stub)
+    # Any real, unsigned PE carries the installer.
+    root.mkdir()
+    shutil.copyfile(pion_tool, stub)
     src = root / "src" / "Application"
     src.mkdir(parents=True)
     (src / "chrome.exe").write_bytes(random.Random(9).randbytes(200000))
@@ -3460,36 +2689,23 @@ def check_windows_setup_pack(pion_tool: Path, tmp: Path) -> int:
         'finally { Remove-Item -Path ("Cert:\\CurrentUser\\My\\" + $cert.Thumbprint) }\n', encoding="utf-8")
     sign = lambda *files: subprocess.check_call(["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(script), *map(str, files)])
     sign(uninstaller)
-    tools = {"go": [str(go_pack)], "pion": [str(pion_tool), "setup-pack"]}
+    pack_tool = [str(pion_tool), "setup-pack"]
     checks = 0
-    if ORACLE.golden:
-        # Signatures are new on every run, so nothing of Go's applies: Pion packs, verifies,
-        # and refuses a signed installer whose Uninstall.exe is not signed.
-        for kind, extra in (("own", ["--uninstaller", str(uninstaller)]), ("plain", [])):
-            out = root / f"pion-{kind}.exe"
-            pack = [*tools["pion"], "--stub", str(stub), "--src", str(src.parent), "--version", "0.5.6", "--out", str(out), *extra]
-            assert subprocess.run(pack, capture_output=True, timeout=300).returncode == 0, kind
-            unsigned = subprocess.run([*tools["pion"], "--verify", str(out)], capture_output=True, timeout=300)
-            assert unsigned.returncode == 0 and b"signed=false" in unsigned.stdout, (kind, unsigned)
-            sign(out)
-            signed = subprocess.run([*tools["pion"], "--verify", str(out), "--require-signature"], capture_output=True, timeout=300)
-            assert (signed.returncode == 0) == (kind == "own"), (kind, signed)
-            assert kind == "plain" or b"signed=true" in signed.stdout, signed
-            checks += 2
-        return checks
-    for label, cmd in tools.items():
-        out = root / f"{label}.exe"
-        result = subprocess.run([*cmd, "--stub", str(stub), "--src", str(src.parent), "--version", "0.5.6", "--out", str(out),
-                                 "--uninstaller", str(uninstaller)], capture_output=True, timeout=300)
-        assert result.returncode == 0, (label, result)
-        unsigned = [subprocess.run([*c, "--verify", str(out)], capture_output=True, timeout=300) for c in tools.values()]
-        assert [r.returncode for r in unsigned] == [0, 0] and unsigned[0].stdout == unsigned[1].stdout, (label, unsigned)
+    # Signatures are new on every run, so nothing of Go's applies: Pion packs, verifies,
+    # and refuses a signed installer whose Uninstall.exe is not signed.
+    for kind, extra in (("own", ["--uninstaller", str(uninstaller)]), ("plain", [])):
+        out = root / f"pion-{kind}.exe"
+        pack = [*pack_tool, "--stub", str(stub), "--src", str(src.parent), "--version", "0.5.6", "--out", str(out), *extra]
+        assert subprocess.run(pack, capture_output=True, timeout=300).returncode == 0, kind
+        unsigned = subprocess.run([*pack_tool, "--verify", str(out)], capture_output=True, timeout=300)
+        assert unsigned.returncode == 0 and b"signed=false" in unsigned.stdout, (kind, unsigned)
         sign(out)
-        signed = [subprocess.run([*c, "--verify", str(out), "--require-signature"], capture_output=True, timeout=300) for c in tools.values()]
-        assert [r.returncode for r in signed] == [0, 0] and signed[0].stdout == signed[1].stdout, (label, signed)
-        assert b"signed=true" in signed[1].stdout, signed
+        signed = subprocess.run([*pack_tool, "--verify", str(out), "--require-signature"], capture_output=True, timeout=300)
+        assert (signed.returncode == 0) == (kind == "own"), (kind, signed)
+        assert kind == "plain" or b"signed=true" in signed.stdout, signed
         checks += 2
     return checks
+
 
 def check_zdelta_archive(go_bin: Path, pion_bin: Path, tmp: Path) -> int:
     checks = 0
@@ -3614,32 +2830,7 @@ def check_shifted_delta_sizes(go_bin: Path, pion_bin: Path, tmp: Path) -> int:
     return checks
 
 
-def go_oracle_module(tmp: Path) -> Path:
-    """The Go oracle's module: the real updater packages plus the oracle commands."""
-    mod_root = tmp / "updater_mod"
-    mod_root.mkdir()
-    for name in ("go.mod", "go.sum"):
-        src = UPDATER_DIR / name
-        if src.exists():
-            os.symlink(src, mod_root / name)
-    oracle_internal = mod_root / "internal"
-    oracle_internal.mkdir()
-    for src in (UPDATER_DIR / "internal").iterdir():
-        if src.name == "client":
-            shutil.copytree(src, oracle_internal / src.name, symlinks=True)
-        else:
-            os.symlink(src, oracle_internal / src.name)
-    (oracle_internal / "client" / "parity_export.go").write_text(GO_CLIENT_ORACLE, encoding="utf-8")
-    oracle_pkg = mod_root / "cmd" / "parity-oracle"
-    oracle_pkg.mkdir(parents=True)
-    shutil.copy2(UPDATER_DIR / "cmd/zan-launcher/resolve.go", oracle_pkg / "resolve.go")
-    add_setup_oracle(oracle_pkg)
-    (oracle_pkg / "main.go").write_text(GO_ORACLE_MAIN, encoding="utf-8")
-    (oracle_pkg / "archive.go").write_text(GO_ARCHIVE_ORACLE, encoding="utf-8")
-    return mod_root
-
-
-def windows_parity(args, go_exe, tmp: Path) -> int:
+def windows_parity(args, tmp: Path) -> int:
     pion = Path(args.pion_bin).resolve()
     launcher = Path(args.launcher_bin).resolve()
     release = tmp / "pion-release" / "ZAN-RELEASE-TOOL.EXE"
@@ -3647,19 +2838,7 @@ def windows_parity(args, go_exe, tmp: Path) -> int:
     shutil.copyfile(pion, release)
     updater = ORACLE.program("zan-updater", tmp / "go_updater_command.exe", stand_in=[pion])
     tool = ORACLE.program("zan-release-tool", tmp / "go-release" / "zan-release-tool.exe", stand_in=[release])
-
-    def build(cmd, out, *flags):
-        subprocess.check_call([go_exe, "build", *flags, "-o", str(out), "./cmd/" + cmd], cwd=UPDATER_DIR)
-
-    # Keep the original relative paths: the golden keys include normalized argv.
-    builds = [] if ORACLE.golden else [
-        lambda: build("zan-updater", updater),
-        lambda: build("zan-release-tool", tool),
-        lambda: build("zan-setup", tmp / "sfx-win/zan-setup.exe", "-ldflags", "-H=windowsgui -s -w"),
-        lambda: build("zan-setup-pack", tmp / "sfx-win/zan-setup-pack.exe"),
-        lambda: build("zan-launcher", tmp / "launcher/go-build/ZanLauncher.exe", "-ldflags", "-H=windowsgui"),
-    ]
-    run_concurrently([lambda: windows_delta_oracle(tmp, pion), *builds], workers=4)
+    windows_delta_oracle(tmp, pion)
 
     def shell_checks():
         # Both manipulate HKCU and shortcuts. The release tool is already staged.
@@ -3674,7 +2853,7 @@ def windows_parity(args, go_exe, tmp: Path) -> int:
 
     return sum(run_concurrently([
         pack_and_engine, shell_checks,
-        lambda: check_updater_commands(go_exe, pion, tmp),
+        lambda: check_updater_commands(pion, tmp),
         lambda: check_windows_launcher(launcher, tmp),
         lambda: check_windows_launcher_resources(launcher, Path(args.launcher_release_bin).resolve(), tmp),
     ], workers=4))
@@ -3688,44 +2867,32 @@ def main() -> None:
     ap.add_argument("--launcher-bin", help="Prebuilt Pion ZanLauncher.exe (Windows)")
     ap.add_argument("--launcher-release-bin", help="Pion ZanLauncher.exe built by win-pion-build.mjs as 1.2.3-rc.1")
     ap.add_argument("--live", action="store_true", help="Also check the current production envelope")
-    mode = ap.add_mutually_exclusive_group()
-    mode.add_argument("--record", action="store_true", help="Run Go and save its results in testdata/go-oracle")
-    mode.add_argument("--golden", action="store_true", help="Compare Pion with the saved Go results; no Go needed")
     args = ap.parse_args()
-
-    go_exe = None
-    if not args.golden:
-        go_exe = shutil.which("go")
-        if not go_exe:
-            raise SystemExit("ERROR: `go` not found in PATH")
 
     # The executor exits first, so background checks finish before cleanup.
     with tempfile.TemporaryDirectory(prefix="zan_updater_pion_parity_") as td, ThreadPoolExecutor(3) as background:
         tmp = Path(td)
         global ORACLE
         folder = ORACLE_DIR / ("windows" if os.name == "nt" else "posix")
-        ORACLE = Oracle("record" if args.record else "golden" if args.golden else "live", folder, tmp)
+        ORACLE = Oracle(folder, tmp)
         ORACLE.alias(str(ROOT), "{root}")
         ORACLE.alias_arg(str(os.getpid()), "{pid}")
         ORACLE.alias(f"host-{os.getpid()}", "host-{pid}")
         if os.name == "nt":
             # Unix oracle cases use symlinks, POSIX signals and select on pipes.
-            # Exercise the actual Windows Go and Pion executables instead.
+            # Exercise the actual Windows Pion executables instead.
             if not args.pion_bin:
                 ap.error("Windows command parity requires --pion-bin")
             if not args.launcher_bin or not args.launcher_release_bin:
                 ap.error("Windows launcher parity requires --launcher-bin and --launcher-release-bin")
             if not args.setup_bin or not args.machine_setup_bin:
                 ap.error("Windows Setup parity requires --setup-bin and --machine-setup-bin")
-            checks = windows_parity(args, go_exe, tmp)
-            ORACLE.save()
-            print(f"{'PION_ORACLE_PASS' if ORACLE.golden else 'Windows updater parity:'} checks={checks}")
+            checks = windows_parity(args, tmp)
+            ORACLE.finish()
+            print(f"PION_ORACLE_PASS checks={checks}")
             return
-        mod_root = None if ORACLE.golden else go_oracle_module(tmp)
         go_bin = tmp / "go_oracle_bin"
-        builds = [] if ORACLE.golden else [lambda: subprocess.check_call(
-            [go_exe, "build", "-o", str(go_bin), "./cmd/parity-oracle"], cwd=str(mod_root),
-        )]
+        builds = []
 
         if args.pion_bin:
             pion_bin = Path(args.pion_bin).resolve()
@@ -3917,18 +3084,18 @@ def main() -> None:
                 live.write_bytes(response.read(1024 * 1024 + 1))
             if live.stat().st_size > 1024 * 1024:
                 raise AssertionError("production envelope is larger than 1 MiB")
-            checks += check_production_envelope(go_bin, pion_bin, live, tmp, literal=ORACLE.mode != "live")
+            checks += check_production_envelope(go_bin, pion_bin, live, tmp, literal=True)
             checks += check_mac_signed_workflow(pion_bin, live, tmp)
         checks += check_tree_hashes(go_bin, pion_bin, tmp)
         checks += check_updater_locks(go_bin, pion_bin, tmp)
-        checks += check_updater_commands(go_exe, pion_bin, tmp)
+        checks += check_updater_commands(pion_bin, tmp)
         checks += check_bundle_archives(go_bin, pion_bin, tmp)
         checks += check_machine_delta_pair(go_bin, pion_bin, tmp)
         checks += check_setup_core(go_bin, pion_bin, tmp)
         checks += check_setup_engine(go_bin, tmp)
         checks += check_zdelta_archive(go_bin, pion_bin, tmp)
-        checks += check_release_tool(go_exe, pion_bin, tmp)
-        checks += check_setup_pack(go_exe, go_bin, pion_bin, tmp)
+        checks += check_release_tool(pion_bin, tmp)
+        checks += check_setup_pack(go_bin, pion_bin, tmp)
         checks += check_win_cmdline(go_bin, pion_bin)
 
         # Go time.Parse(time.RFC3339, s) exact boundary matrix
@@ -4092,7 +3259,7 @@ def main() -> None:
             assert_parity(go_bin, pion_bin, f"state:{kind}:{name}", ["state-roundtrip", kind, str(sf)], expect_ok=True, semantic_json=sem)
             checks += 1
 
-        # --- Matrix 5: Real host updater/cmd/zan-launcher/resolve.go ---
+        # --- Matrix 5: launcher app and updater resolution ---
         m1 = tmp / "m1"
         write_file(m1 / "Application/chrome.exe", "engine")
         (m1 / "Application/zan-version.json").write_bytes(b'\xef\xbb\xbf{"version":"0.4.6"}')
@@ -4161,9 +3328,8 @@ def main() -> None:
         checks += 3
 
         checks += sum(future.result() for future in background_checks)
-        ORACLE.save()
-        tag = "PION_ORACLE_PASS" if ORACLE.golden else "GO_PION_PARITY_PASS"
-        print(f"{tag} checks={checks} policy_only_checks={policy_checks} "
+        ORACLE.finish()
+        print(f"PION_ORACLE_PASS checks={checks} policy_only_checks={policy_checks} "
               f"ed25519_in_pion=true live={args.live}")
 
 

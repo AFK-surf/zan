@@ -19,10 +19,10 @@ import os from "node:os";
 import path from "node:path";
 import { execFileSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
+import { buildPionTool } from "../../scripts/release/win-pion-build.mjs";
 
 const scriptDir = path.dirname(fileURLToPath(import.meta.url));
 const rootDir = path.resolve(scriptDir, "..", "..");
-const updaterDir = path.join(rootDir, "updater");
 const args = process.argv.slice(2);
 
 function readFlag(name, fallback = "") {
@@ -60,10 +60,7 @@ for (const [label, dir] of [
 const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "zan-engine-delta-"));
 try {
   const toolBin = path.join(tmpDir, process.platform === "win32" ? "zan-release-tool.exe" : "zan-release-tool");
-  execFileSync("go", ["build", "-trimpath", "-o", toolBin, "./cmd/zan-release-tool"], {
-    cwd: updaterDir,
-    stdio: "inherit",
-  });
+  buildPionTool({ out: toolBin });
   fs.mkdirSync(path.dirname(outPath), { recursive: true });
   const raw = execFileSync(
     toolBin,

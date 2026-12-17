@@ -21,7 +21,7 @@ Zan decouples the **prebuilt Chromium (`//chrome`) host** from the **native GPU 
 flowchart LR
   Host["Chromium Host (engine/ -> .engine/)"]
   UI["Native GPU UI Shell (ui/ -> native host libraries)"]
-  Upd["Go Updater & Launcher (updater/ + installer/)"]
+  Upd["Pion Updater & Launcher (updater/ + installer/)"]
   Pack["Release Packagers (package-mac.mjs / package-win.mjs)"]
   App["Signed Zan App + Ed25519 .zdelta Updates"]
 
@@ -38,13 +38,13 @@ See **[Architecture & Chromium Host Integration](docs/architecture.md)** for ful
 - `docs/` — [Architecture & Chromium host build/integration guide](docs/architecture.md).
 - `ui/` — Native GPU browser UI (`zan_shell`, `shell_ui`, `proto`) built with Pion + Invar (`libzan_remote.dylib` + `libzan_invar_gpu.dylib` on macOS, `zan_invar_shell.dll` on Windows).
 - `engine/` — Chromium version pin (`engine/VERSION`), minimal C++ host overlay (`engine/overlay/chrome/browser/ui/zan/`), and standard patches (`engine/patches/*.patch`, applied with `node engine/scripts/patch-manifest.mjs apply --src <chromium/src>`). Chromium source is never committed to Git.
-- `updater/` — Cross-platform Go auto-updater (`zan-updater`), native launchers, and Windows single-file installer (`zan-setup`).
+- `updater/` — Cross-platform Pion auto-updater (`zan-updater`), native launchers, Windows single-file installer (`zan-setup`) and release tool (`updater/pion`).
 - `installer/` — Native GPU Windows installer UI.
 - `site/` — Static download page and Cloudflare Pages R2 release proxy.
 
 ## Development
 
-Prerequisites: **Clang / C++20**, **Go 1.25+**, **Node.js 24 LTS**, and the pinned **Pion** toolchain (`ui/deps.env`).
+Prerequisites: **Clang / C++20**, **Node.js 24 LTS**, and the pinned **Pion** toolchain (`ui/deps.env`).
 
 ```bash
 git clone https://github.com/AFK-surf/zan.git
@@ -57,8 +57,8 @@ bash ui/scripts/fetch-deps.sh
 # Run native UI unit tests and build the shared library
 bash ui/scripts/verify-native-ui.sh
 
-# Run Go updater tests
-(cd updater && go test ./...)
+# Run the updater tests
+"$PIONC" test --locked updater/pion
 ```
 
 ## Design & Acknowledgments

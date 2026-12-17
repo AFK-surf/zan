@@ -30,10 +30,10 @@ import { execFileSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { ensureR2BucketIdempotent, fetchR2JsonObject, probeR2Object } from "./r2-state.mjs";
 import { buildAwsS3CpInvocation, buildAwsS3RmInvocation, resolveS3Credentials, shouldUploadViaS3 } from "./r2-s3.mjs";
+import { buildPionTool } from "./win-pion-build.mjs";
 
 const scriptDir = path.dirname(fileURLToPath(import.meta.url));
 const rootDir = path.resolve(scriptDir, "..", "..");
-const updaterDir = path.join(rootDir, "updater");
 
 const R2_BUCKET = process.env.ZAN_RELEASES_BUCKET || "zan-releases";
 const PUBLIC_BASE_URL = (process.env.ZAN_PUBLIC_RELEASE_BASE_URL || "https://zan-surf.pages.dev/r").replace(/\/$/, "");
@@ -249,7 +249,7 @@ try {
   // 1. Build zan-release-tool
   const toolBin = path.join(workDir, process.platform === "win32" ? "zan-release-tool.exe" : "zan-release-tool");
   console.log("Building zan-release-tool ...");
-  run("go", ["build", "-trimpath", "-o", toolBin, "./cmd/zan-release-tool"], { cwd: updaterDir });
+  buildPionTool({ out: toolBin });
 
   // P1-2 + Review P1: Renewal mode — cryptographically verifies live latest.json AND cross-checks
   // against immutable releases/<ver>/manifest.json BEFORE re-signing a fresh TTL (prevents R2 signing oracle).

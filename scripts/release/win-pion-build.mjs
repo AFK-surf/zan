@@ -43,6 +43,17 @@ export function buildWinPionExe({ pkg, out, version, pionc = process.env.PIONC |
   }
 }
 
+// Builds a package under updater/pion for this host, as it is: the release tool
+// (".", run as zan-release-tool), or the macOS updater ("updater"). Its Windows
+// resources, and so a version, only matter to buildWinPionExe.
+export function buildPionTool({ pkg = ".", out, pionc = process.env.PIONC || "pionc", run = execFileSync, stdio = "inherit" }) {
+  const target = path.resolve(out);
+  fs.rmSync(target, { force: true });
+  fs.mkdirSync(path.dirname(target), { recursive: true });
+  run(pionc, ["build", "--locked", path.join(pionDir, pkg), "-o", target], { stdio });
+  return target;
+}
+
 if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
   const [pkg, version, out] = process.argv.slice(2);
   if (!pkg || !version || !out) {

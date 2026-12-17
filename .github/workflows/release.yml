@@ -152,11 +152,11 @@ jobs:
           fi
 
   test-updater:
-    name: Test Go Updater & R2 Proxy
+    name: Test Pion Updater & R2 Proxy
     needs: [resolve-version]
     if: ${{ needs.resolve-version.outputs.reuse_run_id == '' }}
     runs-on: ubuntu-latest
-    timeout-minutes: 3
+    timeout-minutes: 10
     steps:
       - name: Record job start
         shell: bash
@@ -164,21 +164,19 @@ jobs:
 
       - uses: actions/checkout@v4
 
-      - uses: actions/setup-go@v5
-        with:
-          go-version-file: updater/go.mod
-          cache-dependency-path: updater/go.sum
+      - name: Setup Linux pionc
+        uses: ./.github/actions/setup-linux-pion
 
       - uses: actions/setup-node@v4
         with:
           node-version: 24
 
-      - name: Run Go updater tests (with race detector)
-        working-directory: updater
+      - name: Run Pion updater tests
         run: |
-          go test -race ./...
-          GOOS=windows GOARCH=amd64 go build -ldflags "-H=windowsgui -s -w" ./cmd/zan-launcher
-          GOOS=windows GOARCH=amd64 go build -ldflags "-s -w" ./cmd/zan-updater
+          set -euo pipefail
+          "$PIONC" check --locked --json updater/pion
+          "$PIONC" check --locked --json updater/pion/updater
+          "$PIONC" test --locked --json updater/pion
 
       - name: Run R2 proxy tests
         if: hashFiles('site/test/r2-proxy.test.mjs') != ''
@@ -223,11 +221,6 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 24
-
-      - uses: actions/setup-go@v5
-        with:
-          go-version-file: updater/go.mod
-          cache-dependency-path: updater/go.sum
 
       - name: Load pinned Pion & Invar revisions
         id: deps
@@ -308,6 +301,11 @@ jobs:
         if: github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/')
         env:
           MACOS_PROVISION_PROFILE_B64: ${{ secrets.MACOS_PROVISION_PROFILE_B64 }}
+          # package-mac.mjs builds zan-updater and the release tool with the pinned pionc and std.
+          PIONC: ${{ github.workspace }}/.pion/out/pionc2
+          PION_QBE: ${{ github.workspace }}/.pion/out/qbe
+          PION_RT_LIB: ${{ github.workspace }}/.pion/out/libpionrt.a
+          PION_SRC: ${{ github.workspace }}/ui/deps/pion
         run: |
           set -euo pipefail
           PROFILE_ARGS=()
@@ -407,11 +405,6 @@ jobs:
           INPUT_PUBLISH_RELEASE: ${{ inputs.publish_release }}
           INPUT_REQUIRE_WIN_SIGNING: ${{ inputs.require_win_signing }}
         run: node scripts/release/win-signing-gate.mjs build
-
-      - uses: actions/setup-go@v5
-        with:
-          go-version-file: updater/go.mod
-          cache-dependency-path: updater/go.sum
 
       - name: Load pinned Pion & Invar revisions
         id: deps
@@ -671,10 +664,8 @@ jobs:
         with:
           node-version: 24
 
-      - uses: actions/setup-go@v5
-        with:
-          go-version-file: updater/go.mod
-          cache-dependency-path: updater/go.sum
+      - name: Setup Linux pionc
+        uses: ./.github/actions/setup-linux-pion
 
       - name: Verify R2 & signing credentials
         env:
@@ -731,7 +722,7 @@ jobs:
           # Verify required jobs AND macOS signing/notarization steps on this exact run attempt.
           JOBS_JSON="$(gh api "repos/${GITHUB_REPOSITORY}/actions/runs/${REUSE_RUN_ID}/attempts/${RUN_ATTEMPT}/jobs?per_page=100")"
           for REQ_JOB in \
-            "Test Go Updater & R2 Proxy" \
+            "Test Pion Updater & R2 Proxy" \
             "macOS arm64 (Native GPU UI + DMG + AFK Signing)" \
             "Windows x64 (Native GPU UI + Installer + Portable Zip)"; do
             CONC="$(printf '%s' "$JOBS_JSON" | jq -r --arg n "$REQ_JOB" '[.jobs[] | select(.name == $n) | .conclusion] | if length == 1 then .[0] else "" end')"

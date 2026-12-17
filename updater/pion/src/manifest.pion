@@ -1,6 +1,6 @@
 ///| Signed release manifest & envelope codec (100% `std/json`, RFC 8259 UTF-8),
 ///| schema validation, canonical signing payload, and anti-rollback/anti-freeze
-///| policy checks, aligned with Go `updater/internal/manifest/manifest.go`.
+///| policy checks, aligned with the retired Go updater's manifest package.
 
 import "json"
 
