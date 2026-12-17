@@ -163,7 +163,7 @@ test "Windows protected full machine transaction verifies private PE, enforces A
   let raw = signed(m)
   let mark = path_join(data, "watermark.json")
   let cfg = MachineApply::{
-    root, data, publisher, keys: [key], now: must_ok(parse_rfc3339(m.published_at)).secs,
+    root, data, publisher: MachineTrustAnchor::Signed(publisher), keys: [key], now: must_ok(parse_rfc3339(m.published_at)).secs,
     setup: fn(world : World, exe : String) -> Result[Int, String] {
       debug_assert(exe != src && path_dir(path_dir(exe)) == data, "private copy only")
       win_result(win_ops::verify_admin_only_dir(path_dir(exe)))?
@@ -178,7 +178,7 @@ test "Windows protected full machine transaction verifies private PE, enforces A
   debug_assert(test_apply_input(w, cfg, signed(Manifest::{ ..m, paused: true }), src) == Err("manifest is paused"), "paused")
   let first = must_ok(machine_load_mark(w, mark))
   debug_assert(first.high_water_version == "" && first.revoked_key_ids == ["retired"], "revocation survives pause")
-  let other = MachineApply::{ ..cfg, publisher: MachineSigner::{ ..publisher, subject: "other" } }
+  let other = MachineApply::{ ..cfg, publisher: MachineTrustAnchor::Signed(MachineSigner::{ ..publisher, subject: "other" }) }
   debug_assert(test_apply_input(w, other, raw, src) == Err("Setup publisher or issuing CA differs from the protected updater"), "wrong signer")
   let failed = MachineApply::{ ..cfg, setup: fn(_w : World, _exe : String) -> Result[Int, String] { Ok(23) } }
   debug_assert(must_ok(test_apply_input(w, failed, raw, src)) == 23, "Setup exit propagated")

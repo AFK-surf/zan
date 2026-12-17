@@ -189,7 +189,7 @@ fn machine_prepare_delta(
     if !win_regular(w, src) { return Err("missing " + name) }
     let dst = path_join(root, name + ".new")
     machine_install_root_file(w, src, dst)?
-    if name != "zan.ico" { machine_match(cfg.publisher, machine_signer(dst)?)? }
+    if name != "zan.ico" { machine_trusts(cfg.publisher, dst)? }
     names.push(name)
   }
   let marker = "zan=" + version + "\r\n" + MACHINE_LAYOUT_MARKER_LINE + "\r\n"

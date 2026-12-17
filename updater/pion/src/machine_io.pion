@@ -73,6 +73,34 @@ fn machine_signer(path : String) -> Result[MachineSigner, String] {
   Ok(MachineSigner::{ subject: signer.subject, issuer })
 }
 
+///| What a candidate Setup's signature is held to: the PF64 updater's own publisher,
+///| or, in the E2E build only while that updater is unsigned, just a valid signature
+///| when there is one (Go's zan_test_keys build).
+enum MachineTrustAnchor {
+  Signed(MachineSigner)
+  UnsignedTestOnly
+}
+
+fn machine_unsigned(path : String) -> Bool {
+  win_ops::verify_authenticode_with_options(path, win_ops::AuthenticodeOptions::no_revocation()) is Err(win_ops::WinOpsError::NotSigned)
+}
+
+fn machine_anchor(updater : String, trust : UpdaterTrust) -> Result[MachineTrustAnchor, String] {
+  if trust.unsigned_setups && machine_unsigned(updater) { return Ok(MachineTrustAnchor::UnsignedTestOnly) }
+  Ok(MachineTrustAnchor::Signed(machine_signer(updater)?))
+}
+
+fn machine_trusts(anchor : MachineTrustAnchor, candidate : String) -> Result[Unit, String] {
+  match anchor {
+    MachineTrustAnchor::Signed(publisher) => machine_match(publisher, machine_signer(candidate)?)
+    MachineTrustAnchor::UnsignedTestOnly => {
+      if machine_unsigned(candidate) { return Ok(()) }
+      let _ = machine_signer(candidate)? // a broken signature is refused all the same
+      Ok(())
+    }
+  }
+}
+
 fn machine_match(anchor : MachineSigner, candidate : MachineSigner) -> Result[Unit, String] {
   if anchor.subject == "" || !validate_sha256(anchor.issuer).is_ok() ||
   candidate.subject != anchor.subject || candidate.issuer != anchor.issuer {
@@ -81,7 +109,7 @@ fn machine_match(anchor : MachineSigner, candidate : MachineSigner) -> Result[Un
   Ok(())
 }
 
-fn machine_updater(w : World, root : String) -> Result[(String, MachineSigner), String] {
+fn machine_updater(w : World, root : String, trust : UpdaterTrust) -> Result[(String, MachineTrustAnchor), String] {
   let exe = path_join(root, "zan-updater.exe")
   if !eq_ignore_ascii_case(io_result(os::current_exe(w))?, exe) { return Err("machine updates require the PF64 root updater") }
   machine_parents(path_dir(root))?
@@ -89,7 +117,7 @@ fn machine_updater(w : World, root : String) -> Result[(String, MachineSigner), 
   win_result(win_ops::verify_dir_security(root, policy))?
   win_result(win_ops::verify_path_security(exe, false, policy))?
   if !win_regular(w, exe) { return Err("invalid machine updater") }
-  Ok((exe, machine_signer(exe)?))
+  Ok((exe, machine_anchor(exe, trust)?))
 }
 
 // Resolve the untrusted input one component at a time. std/fs pins each
@@ -97,8 +125,9 @@ fn machine_updater(w : World, root : String) -> Result[(String, MachineSigner), 
 // opened file, never reopen the user path for the elevated copy.
 fn machine_open_input(w : World, path : String) -> Result[fs::File, String] {
   if !machine_local_path(path) { return Err("unsafe machine input path") }
+  // The input is untrusted wherever it sits (a Downloads folder on any local
+  // drive): only its private copy is verified, so the drive's ACL is not judged.
   let drive = path.slice(0, 3)
-  win_result(win_ops::verify_dir_security(drive, win_ops::AdminAclPolicy::ManagedParent))?
   let parts = path.slice(3, path.length()).split("\\")
   let mut dir = io_result(fs::open_dir(w, drive))?
   for i in 0..<(parts.length() - 1) {

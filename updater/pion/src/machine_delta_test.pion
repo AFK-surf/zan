@@ -115,8 +115,9 @@ test "Windows signed machine delta checks the private patch and publisher, rotat
     Err(_) => panic("test root")
   }
   let raw = marshal_envelope(must_ok(sign_update_with_base64_key(m, key.id, base64::encode(seed))))
+  let signer = must_ok(machine_signer(signed))
   let cfg = MachineApply::{
-    root, data, publisher: must_ok(machine_signer(signed)), keys: [key], now: must_ok(parse_rfc3339(m.published_at)).secs,
+    root, data, publisher: MachineTrustAnchor::Signed(signer), keys: [key], now: must_ok(parse_rfc3339(m.published_at)).secs,
     setup: fn(_w : World, _exe : String) -> Result[Int, String] { panic("delta must not run Setup") },
     mutex: "Global\\ZanDeltaTest-" + id,
   }
@@ -127,7 +128,7 @@ test "Windows signed machine delta checks the private patch and publisher, rotat
   write_fake(w, path_join(app, "chrome.exe"), "changed")
   debug_assert(must_ok(test_delta_apply(w, cfg, raw, patch, reg)) == 15, "wrong base")
   write_fake(w, path_join(app, "chrome.exe"), "fixture")
-  let other = MachineApply::{ ..cfg, publisher: MachineSigner::{ ..cfg.publisher, issuer: sha_repeat("0") } }
+  let other = MachineApply::{ ..cfg, publisher: MachineTrustAnchor::Signed(MachineSigner::{ ..signer, issuer: sha_repeat("0") }) }
   debug_assert(must_ok(test_delta_apply(w, other, raw, patch, reg)) == 15, "wrong issuing CA")
   debug_assert(machine_complete(machine_state(w, root), old), "old version preserved")
   debug_assert(fs::lstat(w, path_join(data, "watermark.json")).is_err(), "no false receipt")
@@ -190,7 +191,7 @@ test "Windows signed machine delta checks the private patch and publisher, rotat
   debug_assert(must_ok(read_text(w, path_join(root, "Uninstall.exe"))) == "fixture", "preserve uninstaller")
   debug_assert(must_ok(read_text(w, path_join(root, "zan.ico"))) == "new icon", "publish optional icon")
   for name in ["ZanLauncher.exe", "zan-updater.exe"] {
-    must_ok(machine_match(cfg.publisher, must_ok(machine_signer(path_join(root, name)))))
+    must_ok(machine_trusts(cfg.publisher, path_join(root, name)))
   }
   debug_assert(must_ok(win_result(win_ops::reg_get_string(reg.hive, reg.key, "DisplayVersion"))) == m.version, "version")
   debug_assert(must_ok(win_result(win_ops::reg_get_dword(reg.hive, reg.key, "EstimatedSize"))) > 0L, "size")

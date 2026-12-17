@@ -2,13 +2,15 @@
 # Covers: /D= rejection, reparse/ACL/unowned pre-existing dir rejection, clean PF64 install,
 # real standard-user write/rename/delete denial, standard-user launch + Profile preservation,
 # running-browser upgrade rejection, clean upgrade, 3 swap crash-point recoveries, and uninstall.
-# -Format sfx runs the same suite against the machine-scope ZANSFX02 installer (zan-setup linked
-# with -X main.installScope=machine), plus NSIS <-> SFX upgrades both ways and an Authenticode-signed
-# (self-signed, signtool) SFX install, upgrade and uninstall.
+# -Format sfx runs the same suite against the machine-scope ZANSFX02 installer (updater/pion/setup/machine),
+# plus NSIS <-> SFX upgrades both ways and an Authenticode-signed (self-signed, signtool) SFX install,
+# upgrade and uninstall. Every Zan binary is built from Pion; the fixtures are C.
 param([ValidateSet("nsis", "sfx")][string]$Format = "nsis")
 $ErrorActionPreference = "Stop"
 
 $repoRoot = (Resolve-Path (Join-Path $PSScriptRoot "..\..")).Path
+. (Join-Path $PSScriptRoot "win-pion-env.ps1")
+Use-PionToolchain $repoRoot
 $pf64 = [Environment]::GetFolderPath([Environment+SpecialFolder]::ProgramFiles)
 $installDir = Join-Path $pf64 "Zan"
 $work = Join-Path $env:RUNNER_TEMP ("zan-pf64-accept-" + [Guid]::NewGuid().ToString("N").Substring(0, 8))
@@ -111,7 +113,7 @@ try {
   $stdWarmupStarted = Get-Date
 
   # 1. Build real ZanLauncher.exe, zan-updater.exe, and a probe chrome.exe
-  $updaterDir = Join-Path $repoRoot "updater"
+  $machineE2e = Join-Path $repoRoot "scripts\release\win_machine_e2e.py"
   $baseBinDir = Join-Path $work "base-bin"
   $toolsBinDir = Join-Path $work "tools-bin"
   New-Item -ItemType Directory -Force -Path $baseBinDir, $toolsBinDir | Out-Null
@@ -119,78 +121,72 @@ try {
   $updaterBin = Join-Path $baseBinDir "zan-updater.exe"
   $chromeBin = Join-Path $work "chrome.exe"
 
-  $probeSrc = Join-Path $work "chrome_probe.go"
+  $probeSrc = Join-Path $work "chrome_probe.c"
   @'
-package main
-
-import (
-	"encoding/json"
-	"os"
-	"os/user"
-	"path/filepath"
-	"strings"
-	"time"
-)
-
-func main() {
-	for _, a := range os.Args[1:] {
-		if a == "--hold-lock" {
-			time.Sleep(5 * time.Minute)
-			return
-		}
-	}
-	exe, _ := os.Executable()
-	ud := ""
-	for _, a := range os.Args[1:] {
-		if strings.HasPrefix(a, "--user-data-dir=") {
-			ud = strings.TrimPrefix(a, "--user-data-dir=")
-		}
-	}
-	if ud == "" {
-		os.Exit(2)
-	}
-	_ = os.MkdirAll(ud, 0o755)
-	tokUser := ""
-	if u, err := user.Current(); err == nil {
-		parts := strings.Split(u.Username, "\\")
-		tokUser = parts[len(parts)-1]
-	}
-	payload, _ := json.Marshal(map[string]any{
-		"exe":  exe,
-		"user": tokUser,
-		"ud":   ud,
-	})
-	_ = os.WriteFile(filepath.Join(ud, "chrome-probe.json"), payload, 0o644)
-	sentinel := filepath.Join(ud, "profile-sentinel.json")
-	if _, err := os.Stat(sentinel); err != nil {
-		_ = os.WriteFile(sentinel, []byte(`{"keep":true}`), 0o644)
-	}
+#include <windows.h>
+#include <shlobj.h>
+#include <stdio.h>
+#include <string.h>
+/* A stand-in chrome.exe: records its image, its user and --user-data-dir in
+   <user data>\chrome-probe.json, keeps a profile sentinel, or with --hold-lock
+   stays up five minutes. */
+static void json_string(FILE *f, const wchar_t *s) {
+  char utf8[32768];
+  WideCharToMultiByte(CP_UTF8, 0, s, -1, utf8, sizeof utf8, NULL, NULL);
+  fputc('"', f);
+  for (const char *p = utf8; *p; p++) {
+    if (*p == '"' || *p == '\\') fputc('\\', f);
+    fputc(*p, f);
+  }
+  fputc('"', f);
+}
+int wmain(int argc, wchar_t **argv) {
+  static wchar_t exe[32768], ud[32768], path[32768], user[257];
+  for (int i = 1; i < argc; i++) {
+    if (wcscmp(argv[i], L"--hold-lock") == 0) { Sleep(5 * 60 * 1000); return 0; }
+  }
+  for (int i = 1; i < argc; i++) {
+    if (wcsncmp(argv[i], L"--user-data-dir=", 16) == 0) wcscpy(ud, argv[i] + 16);
+  }
+  if (!ud[0]) return 2;
+  GetModuleFileNameW(NULL, exe, 32768);
+  SHCreateDirectoryExW(NULL, ud, NULL);
+  DWORD n = 257;
+  if (!GetUserNameW(user, &n)) user[0] = 0;
+  swprintf(path, 32768, L"%ls\\chrome-probe.json", ud);
+  FILE *f = _wfopen(path, L"wb");
+  if (f) {
+    fputs("{\"exe\":", f); json_string(f, exe);
+    fputs(",\"user\":", f); json_string(f, user);
+    fputs(",\"ud\":", f); json_string(f, ud);
+    fputs("}", f);
+    fclose(f);
+  }
+  swprintf(path, 32768, L"%ls\\profile-sentinel.json", ud);
+  if (GetFileAttributesW(path) == INVALID_FILE_ATTRIBUTES && (f = _wfopen(path, L"wb"))) {
+    fputs("{\"keep\":true}", f);
+    fclose(f);
+  }
+  return 0;
 }
 '@ | Set-Content -Path $probeSrc -Encoding UTF8
 
-  # Go builds run in stages, never more than two `go build`s at once: with a cold GOCACHE, eleven at once
-  # each compiled the same internal/* and standard library packages over again on four cores.
-  # One go build links both binaries (per-package -ldflags), so their shared packages compile once.
+  # The release builds of ZanLauncher.exe and zan-updater.exe, as win-pion-build.mjs makes them.
+  $pionBuild = Join-Path $repoRoot "scripts\release\win-pion-build.mjs"
   Wait-Builds @(
-    Start-Build "go build zan-launcher zan-updater" "go" @("build", "-trimpath", "-ldflags", "./cmd/zan-launcher=-H=windowsgui -s -w", "-ldflags", "./cmd/zan-updater=-s -w", "-o", ($baseBinDir.Replace('\', '/') + '/'), "./cmd/zan-launcher", "./cmd/zan-updater") $updaterDir
-    Start-Build "go build chrome_probe" "go" @("build", "-o", $chromeBin, $probeSrc) $work
+    Start-Build "pion launcher" "node" @($pionBuild, "launcher", "0.4.6", $launcherBin) $repoRoot
+    Start-Build "pion updater" "node" @($pionBuild, "updater", "0.4.6", $updaterBin) $repoRoot
   )
+  Build-CProgram $probeSrc $chromeBin -libs @("-lshell32", "-ladvapi32")
   foreach ($bin in @($launcherBin, $updaterBin, $chromeBin)) {
-    Assert-True (Test-Path -LiteralPath $bin) "go build: missing $bin"
+    Assert-True (Test-Path -LiteralPath $bin) "build: missing $bin"
   }
   $e2eVersions = @("0.4.6", "0.4.7", "0.4.8")
   $machineStub = Join-Path $work "zan-setup-machine.exe"
-  $packBin = Join-Path $toolsBinDir "zan-setup-pack.exe"
-  if ($Format -eq "sfx") {
-    # T14's zan-setup-pack, built as package-win-sfx.mjs builds it (same flags, same directory) so the
-    # packaging runs below find it cached, and zan-release-tool, which package-win-sfx.mjs runs with
-    # `go run` (no -trimpath) in a throwaway copy of the module: this warms its standard library packages.
-    Wait-Builds @(
-      Start-Build "go build zan-setup-pack" "go" @("build", "-trimpath", "-ldflags", "-s -w", "-o", $packBin, "./cmd/zan-setup-pack") $updaterDir
-      Start-Build "go build zan-release-tool" "go" @("build", "-o", ($toolsBinDir.Replace('\', '/') + '/'), "./cmd/zan-release-tool") $updaterDir
-    )
-    Assert-True (Test-Path -LiteralPath $packBin) "go build: missing $packBin"
-  }
+  # zan-release-tool: T14's packer (`setup-pack`) and win_machine_e2e.py's keys, envelopes and deltas.
+  $releaseTool = Join-Path $toolsBinDir "zan-release-tool.exe"
+  Wait-Builds @(Start-Build "pion zan-release-tool" "node" @($pionBuild, ".", "0.4.6", $releaseTool) $repoRoot)
+  Assert-True (Test-Path -LiteralPath $releaseTool) "build: missing $releaseTool"
 
   function New-Stage([string]$ver, [string]$lBin = "", [string]$uBin = "", [string]$suffix = "") {
     if (-not $lBin) { $lBin = $launcherBin }
@@ -249,14 +245,17 @@ func main() {
   # directories (T17 reads stage-0.4.7-e2e and stage-0.4.8-e2e) and installer names are the same.
   $e2ePipelineScript = Join-Path $work "e2e-pipeline.ps1"
   $e2ePipelineBody = @'
-$updaterDir = Join-Path $repoRoot "updater"
+. (Join-Path $repoRoot "scripts\release\win-pion-env.ps1")
+Use-PionToolchain $repoRoot
+$pionBuild = Join-Path $repoRoot "scripts\release\win-pion-build.mjs"
 $t0 = Get-Date
 function Write-Step([string]$msg) { Write-Host ("e2e pipeline +{0:N1}s: {1}" -f ((Get-Date) - $t0).TotalSeconds, $msg) }
+# Each version carries its own VERSIONINFO, so a replaced binary always has another hash.
 function Start-E2eLauncher([string]$v) {
-  Start-Build "go build zan-launcher e2e $v" "go" @("build", "-trimpath", "-ldflags", "-H=windowsgui -s -w -buildid=zan-e2e-$v", "-o", (Join-Path $work "ZanLauncher-e2e-$v.exe"), "./cmd/zan-launcher") $updaterDir
+  Start-Build "pion launcher e2e $v" "node" @($pionBuild, "launcher", $v, (Join-Path $work "ZanLauncher-e2e-$v.exe")) $repoRoot
 }
 function Start-E2eUpdater([string]$v) {
-  Start-Build "go build zan-updater e2e $v" "go" @("build", "-trimpath", "-tags", "zan_test_keys", "-ldflags", "-s -w -buildid=zan-e2e-$v", "-o", (Join-Path $work "zan-updater-e2e-$v.exe"), "./cmd/zan-updater") $updaterDir
+  Start-Build "pion updater_e2e $v" "node" @($pionBuild, "updater_e2e", $v, (Join-Path $work "zan-updater-e2e-$v.exe")) $repoRoot
 }
 try {
   $versions = @("0.4.6", "0.4.7", "0.4.8")
@@ -364,6 +363,16 @@ try {
   Assert-Eq ($wsh.CreateShortcut($smUninstLnk).TargetPath) (Join-Path $installDir "Uninstall.exe") "T5: Uninstall shortcut target"
   Assert-Eq ($wsh.CreateShortcut($deskLnk).TargetPath) (Join-Path $installDir "ZanLauncher.exe") "T5: Desktop shortcut target"
   Write-Host "PASS T5: clean PF64 install, HKLM64, and public shortcuts verified"
+
+  # T5b: the release root zan-updater.exe (not the E2E build) refuses a test-key envelope with an unsigned Setup.
+  $env:ZAN_WIN_E2E_SETUP47 = $setup47
+  try {
+    & python -X utf8 $machineE2e release-refuses --tool $releaseTool
+    Assert-Eq $LASTEXITCODE 0 "T5b: the release updater refuses test keys and unsigned Setups"
+  } finally {
+    Remove-Item Env:ZAN_WIN_E2E_SETUP47 -ErrorAction SilentlyContinue
+  }
+  Write-Host "PASS T5b: the release root updater trusts no test key and runs no unsigned Setup"
 
   # T6: Real standard-user ACL enforcement (write/rename/delete fail) + standard-user launch with own Profile
   $stdWarmup.WaitForExit()
@@ -629,7 +638,7 @@ if (-not (Test-Path `$probePath)) { throw "Standard-user chrome-probe.json not w
   if ($Format -eq "sfx") {
     $bNsis46 = Start-NsisSetup "0.4.6" "" "" "-nsis"
     $bNsis47 = Start-NsisSetup "0.4.7" "" "" "-nsis"
-    $bMachineStub = Start-Build "T14: go build machine-scope zan-setup" "go" @("build", "-trimpath", "-ldflags", "-H=windowsgui -s -w -X main.installScope=machine", "-o", $machineStub, "./cmd/zan-setup") $updaterDir
+    $bMachineStub = Start-Build "T14: pion setup/machine" "node" @($pionBuild, "setup/machine", "0.4.8", $machineStub) $repoRoot
   }
 
   $rc = Invoke-Setup $e2eSetups["0.4.6"] "/S"
@@ -652,12 +661,10 @@ if (-not (Test-Path `$probePath)) { throw "Standard-user chrome-probe.json not w
   # including live ZanLauncher.exe handle hold on each upgrade to verify .old swap while running
   $env:ZAN_WIN_E2E_SETUP47 = $e2eSetups["0.4.7"]
   $env:ZAN_WIN_E2E_SETUP48 = $e2eSetups["0.4.8"]
-  Push-Location $updaterDir
   try {
-    & go test -v -count=1 ./internal/platform -run "^TestWindowsRealRootUpdaterSelfReplacementE2E$"
+    & python -X utf8 $machineE2e self-replace --tool $releaseTool
     Assert-Eq $LASTEXITCODE 0 "T12c: real root zan-updater.exe self-replacement 0.4.6 -> 0.4.7 -> 0.4.8 E2E"
   } finally {
-    Pop-Location
     Remove-Item Env:ZAN_WIN_E2E_SETUP47 -ErrorAction SilentlyContinue
     Remove-Item Env:ZAN_WIN_E2E_SETUP48 -ErrorAction SilentlyContinue
   }
@@ -941,12 +948,10 @@ Set-Content -Path '$t13Out' -Value 'PASS_T13_ALL' -Encoding UTF8
     Assert-Eq (Invoke-Setup $e2eSetups["0.4.6"] "/S") 0 "T16: install 0.4.6 e2e bundle"
     $env:ZAN_WIN_E2E_SFX47 = $e2eSetups["0.4.7"]
     $env:ZAN_WIN_E2E_SFX48 = $e2eSetups["0.4.8"]
-    Push-Location $updaterDir
     try {
-      & go test -v -count=1 ./internal/platform -run "^TestWindowsRealMachineApplyRowsE2E$"
+      & python -X utf8 $machineE2e apply-rows --tool $releaseTool
       Assert-Eq $LASTEXITCODE 0 "T16: machine-apply install-state rows E2E"
     } finally {
-      Pop-Location
       Remove-Item Env:ZAN_WIN_E2E_SFX47 -ErrorAction SilentlyContinue
       Remove-Item Env:ZAN_WIN_E2E_SFX48 -ErrorAction SilentlyContinue
     }
@@ -959,12 +964,10 @@ Set-Content -Path '$t13Out' -Value 'PASS_T13_ALL' -Encoding UTF8
     Assert-Eq (Invoke-Setup $e2eSetups["0.4.6"] "/S") 0 "T17: install 0.4.6 e2e bundle"
     $env:ZAN_WIN_E2E_DELTA_STAGE47 = Join-Path $work "stage-0.4.7-e2e"
     $env:ZAN_WIN_E2E_DELTA_STAGE48 = Join-Path $work "stage-0.4.8-e2e"
-    Push-Location $updaterDir
     try {
-      & go test -v -count=1 ./internal/platform -run "^TestWindowsRealMachineDeltaApplyE2E$"
+      & python -X utf8 $machineE2e delta --tool $releaseTool
       Assert-Eq $LASTEXITCODE 0 "T17: real root zan-updater.exe machine-apply --delta 0.4.6 -> 0.4.7 -> 0.4.8 E2E"
     } finally {
-      Pop-Location
       Remove-Item Env:ZAN_WIN_E2E_DELTA_STAGE47 -ErrorAction SilentlyContinue
       Remove-Item Env:ZAN_WIN_E2E_DELTA_STAGE48 -ErrorAction SilentlyContinue
     }
@@ -988,10 +991,10 @@ Set-Content -Path '$t13Out' -Value 'PASS_T13_ALL' -Encoding UTF8
       Copy-Item $machineStub $uninst
       Invoke-SignTool $uninst
       $outExe = Join-Path $work "Zan-Setup-$ver-signed-win32-x64.exe"
-      & $packBin --stub $machineStub --src $stage --version $ver --out $outExe --uninstaller $uninst | Out-Host
+      & $releaseTool setup-pack --stub $machineStub --src $stage --version $ver --out $outExe --uninstaller $uninst | Out-Host
       Assert-Eq $LASTEXITCODE 0 "T14: pack signed $ver"
       Invoke-SignTool $outExe
-      & $packBin --verify $outExe --version $ver --require-signature | Out-Host
+      & $releaseTool setup-pack --verify $outExe --version $ver --require-signature | Out-Host
       Assert-Eq $LASTEXITCODE 0 "T14: verify signed $ver"
       return $outExe
     }

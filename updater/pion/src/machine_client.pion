@@ -226,7 +226,7 @@ fn machine_handoff(w : World, data : String, pending : PendingAppUpdate) -> Resu
   let delta = pending.delta_from_version != ""
   let root = machine_root()?
   if !eq_ignore_ascii_case(pending.install_path, root) { return Err("machine update targets another installation") }
-  let (updater, publisher) = machine_updater(w, root)?
+  let (updater, publisher) = machine_updater(w, root, release_trust())?
   let (exe, env) = machine_paths(data, pending.version, from=pending.delta_from_version)?
   if !eq_ignore_ascii_case(pending.staged_path, exe) || !eq_ignore_ascii_case(pending.envelope_path, env) {
     return Err("pending machine files outside staging")
@@ -250,7 +250,7 @@ fn machine_handoff(w : World, data : String, pending : PendingAppUpdate) -> Resu
     return Err("pending payload does not match signed release")
   }
   machine_verify_file(w, exe, payload.size, payload.sha256)?
-  if !delta { machine_match(publisher, machine_signer(exe)?)? }
+  if !delta { machine_trusts(publisher, exe)? }
   io_result(os::chdir(w, root))?
   let args = ["machine-apply", "--envelope", env, if delta { "--delta" } else { "--installer" }, exe]
   let options = win_ops::ElevateOptions::{ ..win_ops::ElevateOptions::default(), working_dir: root }

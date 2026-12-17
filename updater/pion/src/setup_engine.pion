@@ -242,6 +242,9 @@ fn setup_uninstall_machine(w : World, engine : SetupEngine) -> Result[Unit, Stri
   for name in [".zan-installed.new", ".zan-installed.tmp", ".zan-staging", ".zan-staging.tmp", ".zan-installed"] {
     setup_remove(w, path_join(root, name))?
   }
+  // Uninstalled from outside, nothing may be left (Go's os.Remove); the
+  // running Uninstall.exe instead removes the root when it deletes itself.
+  let _ = fs::remove_dir(w, root)
   Ok(())
 }
 
@@ -296,7 +299,8 @@ fn setup_user_transaction(
   let _ = fs::close(w, lock)
   if (uninstall && result.is_ok()) || (!exists && result.is_err()) {
     let _ = setup_remove(w, path)
-    if !exists { let _ = fs::remove_dir(w, root) }
+    // Only when empty: a fresh install that failed, or an uninstall run from outside.
+    if !exists || uninstall { let _ = fs::remove_dir(w, root) }
   }
   result
 }

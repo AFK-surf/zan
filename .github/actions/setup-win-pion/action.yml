@@ -41,14 +41,16 @@ runs:
         path: .pion
         persist-credentials: false
 
-    - name: Checkout pinned AFK-surf/pion runtime headers (cached toolchain)
+    - name: Checkout pinned AFK-surf/pion runtime headers and std (cached toolchain)
       if: steps.pion-cache.outputs.cache-hit == 'true'
       uses: actions/checkout@v4
       with:
         repository: AFK-surf/pion
         ref: ${{ inputs.pion_rev }}
         path: .pion-rt
-        sparse-checkout: runtime
+        sparse-checkout: |
+          runtime
+          std
         filter: blob:none
         persist-credentials: false
 

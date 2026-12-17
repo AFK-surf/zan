@@ -501,7 +501,7 @@ jobs:
           java -jar "$RUNNER_TEMP/jsign/jsign.jar" --version
 
       - name: Package Windows one-click Setup.exe & portable zip
-        shell: bash
+        shell: pwsh
         env:
           CERTUM_SIMPLYSIGN_USER: ${{ secrets.CERTUM_SIMPLYSIGN_USER }}
           CERTUM_SIMPLYSIGN_TOTP_SECRET: ${{ secrets.CERTUM_SIMPLYSIGN_TOTP_SECRET }}
@@ -510,19 +510,22 @@ jobs:
           ZAN_JSIGN_JAR: ${{ runner.temp }}\jsign\jsign.jar
           WIN_SIGNING: ${{ steps.winsign.outputs.enabled }}
         run: |
-          set -euo pipefail
-          SIGNING_ARG="--skip-signing"
-          if [[ "${WIN_SIGNING}" == "1" ]]; then
-            SIGNING_ARG="--require-signing"
-          fi
-          node scripts/release/package-win.mjs \
-            --version "${ZAN_VERSION}" \
-            --out-dir dist/win32-x64 \
-            --invar-lib ui/out/zan_invar_shell.dll \
-            --installer-format sfx \
-            --sfx-ui ui/out/zan-setup-ui.exe \
-            --skip-build \
-            "${SIGNING_ARG}"
+          $ErrorActionPreference = "Stop"
+          # package-win-sfx.mjs builds the Setup stub and the packer with pionc: this step's own MSVC, clang
+          # and Pion environment, as the cmd step above sets it. package-win.mjs takes the Certum credentials
+          # out of its environment before it starts pionc or the packer.
+          . scripts/release/win-pion-env.ps1
+          Use-PionToolchain $PWD.Path
+          $signing = if ($env:WIN_SIGNING -eq "1") { "--require-signing" } else { "--skip-signing" }
+          node scripts/release/package-win.mjs `
+            --version $env:ZAN_VERSION `
+            --out-dir dist/win32-x64 `
+            --invar-lib ui/out/zan_invar_shell.dll `
+            --installer-format sfx `
+            --sfx-ui ui/out/zan-setup-ui.exe `
+            --skip-build `
+            $signing
+          if ($LASTEXITCODE -ne 0) { throw "package-win.mjs failed ($LASTEXITCODE)" }
 
       - name: Smoke test Windows Setup.exe PF64 silent install
         shell: pwsh

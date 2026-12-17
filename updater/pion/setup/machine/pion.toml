@@ -7,6 +7,7 @@ license = "MIT"
 win_ops = { git = "https://github.com/AFK-surf/pion-native.git", tag = "win_ops-v0.3.1", subdir = "packages/win_ops" }
 zan_updater_core = { path = "../.." }
 
-# No console window, as Go's -H=windowsgui.
+# No console window, as Go's -H=windowsgui; the Zan icon and VERSIONINFO.
 [link.windows]
 flags = ["-mwindows"]
+rc_sources = ["../../res/setup.rc"]
