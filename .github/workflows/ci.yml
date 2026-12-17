@@ -221,7 +221,7 @@ jobs:
           ) > "$log_dir/go-track.log" 2>&1 &
           p_go=$!
 
-          # Track 2 (Node, nice -n 5): parallel syntax checks then all 18 test suites (slowest first).
+          # Track 2 (Node, nice -n 5): parallel syntax checks then all 20 test suites (slowest first).
           (
             t0=$SECONDS
             nice -n 5 node --check scripts/release/sign-win.mjs &
@@ -230,6 +230,7 @@ jobs:
               engine/scripts/sync-engine.mjs \
               engine/scripts/build-engine-delta.mjs \
               engine/scripts/patch-manifest.mjs \
+              engine/scripts/roll-chromium.mjs \
               engine/scripts/verify-m159-patches.mjs \
               engine/scripts/e2e-cdp-client.mjs \
               engine/scripts/e2e-ax-helper.mjs \
@@ -256,6 +257,7 @@ jobs:
               engine/scripts/e2e-cdp-client.test.mjs \
               engine/scripts/patch-manifest.test.mjs \
               engine/scripts/verify-host-artifacts.test.mjs \
+              engine/scripts/roll-chromium.test.mjs \
               engine/scripts/patch-contracts.test.mjs \
               engine/scripts/engine-gn.test.mjs \
               engine/scripts/engine-build-id.test.mjs \
