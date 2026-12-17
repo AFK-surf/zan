@@ -22,4 +22,4 @@ zstd = { git = "https://github.com/AFK-surf/pion-packages.git", rev = "53bb09d38
 updater = { git = "https://github.com/AFK-surf/pion-packages.git", rev = "53bb09d384790250b92402417c60c071ca4672d8", subdir = "packages/updater" }
 argp = { git = "https://github.com/AFK-surf/pion-packages.git", rev = "53bb09d384790250b92402417c60c071ca4672d8", subdir = "packages/argp" }
 rand = { std = true }
-win_ops = { git = "https://github.com/AFK-surf/pion-native.git", tag = "win_ops-v0.1.0", subdir = "packages/win_ops" }
+win_ops = { git = "https://github.com/AFK-surf/pion-native.git", tag = "win_ops-v0.2.0", subdir = "packages/win_ops" }

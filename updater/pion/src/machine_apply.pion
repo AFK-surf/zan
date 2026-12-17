@@ -1,0 +1,143 @@
+///| Elevated PF64 full-install transaction. Only the root updater gets runas.
+///| The user supplies two files, never a machine destination, key or command.
+import "argp"
+import "fs"
+import "os"
+import "proc"
+import "rand"
+import "win_ops"
+
+struct MachineApply {
+  root : String
+  data : String
+  publisher : MachineSigner
+  keys : Array[UpdateKey]
+  now : Int64
+  setup : (World, String) -> Result[Int, String]
+}
+
+fn machine_exit(w : World, code : Int, message : String) -> Result[Int, String] {
+  let _ = os::stderr_write_str(w, "zan-updater: " + message + "\n")
+  Ok(code)
+}
+
+fn machine_run_setup(w : World, exe : String) -> Result[Int, String] {
+  let child = io_result(proc::start(w, [exe, "/S"], proc::SpawnOptions::{
+    ..proc::spawn_options(), cwd: path_dir(exe), keep_tree_on_close: true,
+  }))?
+  let status = proc::child_wait(w, child)
+  proc::child_close(w, child)
+  Ok(io_result(status)?.code().unwrap_or(1))
+}
+
+fn machine_with_mutex[T](name : String, action : () -> Result[T, String]) -> Result[Option[T], String] {
+  let lock = match win_result(win_ops::NamedMutex::try_acquire(name))? {
+    Some(lock) => lock
+    None => return Ok(None)
+  }
+  let result = action()
+  let _ = lock.release()
+  Ok(Some(result?))
+}
+
+fn machine_receipt(w : World, cfg : MachineApply, path : String, mark : Watermark) -> Result[Unit, String] {
+  if !machine_complete(machine_protected_state(w, cfg.root)?, mark.high_water_version) {
+    return Err("machine installation incomplete after Setup")
+  }
+  machine_write_mark(w, path, mark)
+}
+
+fn machine_exec_private(
+  w : World, cfg : MachineApply, file : fs::File, payload : FileArtifact, dir : String,
+) -> Result[Int, String] {
+  win_result(win_ops::verify_admin_only_dir(dir))?
+  let exe = path_join(dir, "Zan-Setup.exe")
+  machine_private_setup(w, file, exe, payload)?
+  machine_match(cfg.publisher, machine_signer(exe)?)?
+  cfg.setup(w, exe)
+}
+
+fn machine_apply_locked(
+  w : World, cfg : MachineApply, envelope : String, file : fs::File,
+) -> Result[Int, String] {
+  let path = path_join(cfg.data, "watermark.json")
+  let mark = machine_load_mark(w, path)?
+  let verified = verify_update_envelope(envelope, cfg.keys, mark, cfg.now, false)?
+  let revoked = Watermark::{ ..mark, revoked_key_ids: verified.revoked_key_ids }
+  // Root-authorized revocations survive even a paused or failed update.
+  if revoked.revoked_key_ids != mark.revoked_key_ids { machine_write_mark(w, path, revoked)? }
+  let release = verified.manifest
+  if release.paused { return Err("manifest is paused") }
+  let payload = match release.platforms.get("win32-x64") {
+    Some(plat) => plat.installer
+    None => return Err("manifest missing win32-x64")
+  }
+  validate_installer_version(release.version)?
+  validate_machine_payload(payload.size, payload.sha256)?
+  let next = Watermark::{
+    ..revoked, high_water_version: release.version, high_water_published_at: format_updater_time(parse_rfc3339(release.published_at)?.secs)?,
+  }
+  let decision = machine_with_mutex(MACHINE_INSTALL_MUTEX, fn() -> Result[MachinePlan, String] {
+    let plan = machine_plan(machine_protected_state(w, cfg.root)?, release.version, payload.sha256, mark.high_water_version)
+    if plan is MachinePlan::Receipt { machine_receipt(w, cfg, path, next)? }
+    Ok(plan)
+  })?
+  match decision {
+    None => return machine_exit(w, 4, "machine installer busy")
+    Some(MachinePlan::Receipt) => return Ok(0)
+    Some(MachinePlan::Conflict) | Some(MachinePlan::Replay) => return machine_exit(w, 17, "machine version conflict or replay")
+    _ => ()
+  }
+  // Setup takes the installer mutex itself. Only the updater lock spans it.
+  let dir = path_join(cfg.data, "stage-" + io_result(rand::random_hex(w, 16))?)
+  win_result(win_ops::ensure_admin_only_dir(dir))?
+  let result = machine_exec_private(w, cfg, file, payload, dir)
+  let _ = fs::remove_all(w, dir)
+  let code = result?
+  if code != 0 { return Ok(code) }
+  for delay in [0, 50, 100, 150, 200, 250, 300, 400, 550] {
+    if delay > 0 { sleep_ms(w, delay) }
+    if machine_with_mutex(MACHINE_INSTALL_MUTEX, fn() -> Result[Unit, String] {
+      machine_receipt(w, cfg, path, next)
+    })? is Some(_) { return Ok(0) }
+  }
+  machine_exit(w, 4, "machine installer busy after Setup")
+}
+
+fn machine_apply_file(w : World, cfg : MachineApply, envelope : String, file : fs::File) -> Result[Int, String] {
+  win_result(win_ops::verify_admin_only_dir(cfg.data))?
+  let lock = path_join(cfg.data, "apply.lock")
+  with_update_lock(w, lock, fn() -> Result[Int, String] {
+    win_result(win_ops::verify_path_security(lock, false, win_ops::AdminAclPolicy::AdminOnly))?
+    machine_apply_locked(w, cfg, envelope, file)
+  }, busy=Some(4))
+}
+
+fn machine_apply_command(w : World, args : argp::Matches) -> Result[Int, String] {
+  if !os::is_windows() { return Err("machine-apply requires Windows") }
+  if args.str("delta") is Some(_) { return Err("machine-apply --delta is not supported") }
+  if !win_result(win_ops::is_admin())? { return machine_exit(w, 5, "machine-apply requires administrator privileges") }
+  let env = args.str("envelope").unwrap_or("")
+  let installer = args.str("installer").unwrap_or("")
+  if env == "" || installer == "" { return machine_exit(w, 2, "machine-apply requires --envelope and --installer") }
+  let root = machine_root()?
+  let (_, publisher) = machine_updater(w, root)?
+  let keys = production_update_keys()?
+  let now = clock_now_ms(w) / 1000L
+  let envelope = machine_read(w, env, MAX_RELEASE_MANIFEST_BYTES.to_int())?
+  let _ = verify_update_envelope(envelope, keys, empty_machine_watermark(), now, false)?
+  let file = machine_open_input(w, installer)?
+  let apply = fn() -> Result[Int, String] {
+    let meta = io_result(fs::file_metadata(w, file))?
+    if !(meta.kind is fs::FileKind::File) || meta.size <= 0L || meta.size > MAX_MACHINE_SETUP {
+      return Err("invalid machine installer file")
+    }
+    let data = machine_data_dir()?
+    io_result(os::chdir(w, data))?
+    let cfg = MachineApply::{ root, data, publisher, keys, now, setup: machine_run_setup }
+    machine_apply_file(w, cfg, envelope, file)
+  }
+  let result = apply()
+  let _ = fs::close(w, file)
+  result
+}

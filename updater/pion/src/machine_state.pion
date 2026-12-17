@@ -1,0 +1,111 @@
+///| PF64 state shared by the offer, elevated transaction and post-Setup check.
+import "fs"
+import "json"
+import "strs"
+
+struct MachineState {
+  committed : String
+  tree : String
+  staging : Bool
+  staged : String
+  sha : String
+  intact : Bool
+}
+
+enum MachinePlan {
+  Conflict
+  Missing
+  Receipt
+  Replay
+  Candidate
+  Resume
+}
+
+fn machine_marker(raw : String) -> (String, String) {
+  let mut layout = false
+  let mut version = ""
+  let mut sha = ""
+  for line in strip_utf8_bom(raw).split("\n") {
+    let field = trim_go_space(line)
+    if field == MACHINE_LAYOUT_MARKER_LINE { layout = true }
+    if field.starts_with("zan=") { version = field.slice(4, field.length()) }
+    if field.starts_with("sha256=") { sha = strs::to_lower(field.slice(7, field.length())) }
+  }
+  if layout { (version, sha) } else { ("", "") }
+}
+
+fn machine_state(w : World, root : String) -> MachineState {
+  let (committed, _) = machine_marker(read_text(w, path_join(root, ".zan-installed")).unwrap_or(""))
+  let marker = path_join(root, ".zan-staging")
+  let (staged, sha) = machine_marker(read_text(w, marker).unwrap_or(""))
+  let tree = match read_bundle_version(w, path_join(root, "Application/zan-version.json")) {
+    Ok(bundle) => bundle.version
+    Err(_) => ""
+  }
+  let mut intact = true
+  for name in ["Application/chrome.exe", "ZanLauncher.exe", "zan-updater.exe", "Uninstall.exe"] {
+    if !win_regular(w, path_join(root, name)) { intact = false }
+  }
+  MachineState::{ committed, tree, staging: fs::lstat(w, marker).is_ok(), staged, sha, intact }
+}
+
+fn machine_same(a : String, b : String) -> Bool {
+  a == b || compare_semver(a, b) is Ok(0)
+}
+
+fn machine_complete(state : MachineState, version : String) -> Bool {
+  version != "" && state.intact && !state.staging &&
+  machine_same(state.tree, version) && machine_same(state.committed, version)
+}
+
+fn machine_plan(state : MachineState, version : String, sha : String, high : String) -> MachinePlan {
+  for previous in [state.committed, state.tree, if state.staging { state.staged } else { "" }] {
+    if previous != "" && compare_semver(version, previous).unwrap_or(-1) < 0 { return MachinePlan::Conflict }
+  }
+  let claimed = state.staging && machine_same(state.staged, version)
+  if claimed && state.sha != "" && state.sha != sha { return MachinePlan::Conflict }
+  let tree = machine_same(state.tree, version)
+  let committed = machine_same(state.committed, version)
+  if tree && !committed && !claimed { return MachinePlan::Conflict }
+  let above = high == "" || compare_semver(version, high) is Ok(1)
+  if state.tree == "" || !state.intact {
+    return if above { MachinePlan::Missing } else { MachinePlan::Conflict }
+  }
+  if machine_complete(state, version) {
+    return if above { MachinePlan::Receipt } else { MachinePlan::Replay }
+  }
+  if !tree && !committed { return MachinePlan::Candidate }
+  if claimed { MachinePlan::Resume } else { MachinePlan::Conflict }
+}
+
+fn empty_machine_watermark() -> Watermark {
+  Watermark::{ high_water_version: "", high_water_published_at: "", revoked_key_ids: [] }
+}
+
+fn parse_machine_watermark(raw : String) -> Result[Watermark, String] {
+  let fields = parse_json_obj(raw)?
+  let seen : Map[String, Bool] = Map()
+  for field in fields {
+    if !["highWaterVersion", "highWaterPublishedAt", "revokedKeyIds"].contains(field.key) || seen.contains(field.key) {
+      return Err("invalid machine watermark field")
+    }
+    seen[field.key] = true
+  }
+  let version = obj_str(fields, "highWaterVersion")?
+  let published = obj_str(fields, "highWaterPublishedAt")?
+  let revoked = obj_str_arr(fields, "revokedKeyIds")?
+  if version != "" {
+    let _ = parse_semver(version)?
+    let _ = parse_rfc3339(published)?
+  } else if published != "" || revoked.is_empty() { return Err("invalid machine watermark") }
+  for id in revoked { if trim_go_space(id) == "" { return Err("empty revoked key id") } }
+  Ok(Watermark::{ high_water_version: version, high_water_published_at: published, revoked_key_ids: revoked })
+}
+
+fn machine_watermark_json(mark : Watermark) -> String {
+  let fields : Array[json::JsonField] = []
+  jf_s_opt(fields, "highWaterVersion", mark.high_water_version)
+  jf_s_opt(fields, "highWaterPublishedAt", mark.high_water_published_at)
+  jf_arr_opt(fields, "revokedKeyIds", mark.revoked_key_ids)
+  json::stringify(json::JsonValue::JObj(fields))
+}

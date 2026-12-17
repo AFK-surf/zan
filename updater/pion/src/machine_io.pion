@@ -1,0 +1,203 @@
+///| Trust boundaries for the full Windows machine installer.
+import "crypto"
+import "fs"
+import "os"
+import "win_ops"
+
+let MAX_MACHINE_SETUP : Int64 = 536870912L
+let MACHINE_INSTALL_MUTEX : String = "Global\\ZanMachineInstallerLock"
+
+fn win_result[T](value : Result[T, win_ops::WinOpsError]) -> Result[T, String] {
+  match value { Ok(v) => Ok(v), Err(e) => Err(e.message()) }
+}
+
+fn machine_root() -> Result[String, String] {
+  Ok(path_join(win_result(win_ops::known_folder(win_ops::KnownFolder::ProgramFilesX64))?, "Zan"))
+}
+
+fn machine_local_path(path : String) -> Bool {
+  if path.length() < 4 { return false }
+  if !is_ascii_alpha(path.code_unit_at(0)) { return false }
+  if path.slice(1, 3) != ":\\" || clean_path_for(path, true) != path { return false }
+  for part in path.slice(3, path.length()).split("\\") {
+    if reserved_device(part) || part == "" || part.ends_with(".") || part.ends_with(" ") || part.contains(":") ||
+    part.contains("\"") || part.contains("\r") || part.contains("\n") || part.contains("\u{0}") { return false }
+  }
+  true
+}
+
+// Verify the chain top-down. An administrator-owned managed parent may grant
+// creation, but never replacement of the protected child.
+fn machine_parents(dir : String) -> Result[Unit, String] {
+  if !machine_local_path(dir) { return Err("unsafe machine directory") }
+  let mut root = dir.slice(0, 3)
+  win_result(win_ops::verify_dir_security(root, win_ops::AdminAclPolicy::ManagedParent))?
+  for part in dir.slice(3, dir.length()).split("\\") {
+    root = path_join(root, part)
+    win_result(win_ops::verify_dir_security(root, win_ops::AdminAclPolicy::ManagedParent))?
+  }
+  Ok(())
+}
+
+fn machine_data_dir() -> Result[String, String] {
+  let data = win_result(win_ops::known_folder(win_ops::KnownFolder::ProgramData))?
+  machine_parents(data)?
+  let zan = path_join(data, "Zan")
+  match win_ops::verify_dir_security(zan, win_ops::AdminAclPolicy::NonAdminReadExec) {
+    Err(win_ops::WinOpsError::NotFound(_)) => win_result(win_ops::ensure_admin_only_dir(zan))?
+    Err(e) => return Err(e.message())
+    Ok(_) => ()
+  }
+  let updater = path_join(zan, "Updater")
+  win_result(win_ops::ensure_admin_only_dir(updater))?
+  Ok(updater)
+}
+
+struct MachineSigner {
+  subject : String
+  issuer : String
+}
+
+fn machine_signer(path : String) -> Result[MachineSigner, String] {
+  let signer = win_result(win_ops::verify_authenticode_with_options(path, win_ops::AuthenticodeOptions::no_revocation()))?
+  let issuer = signer.issuer_sha256_hex
+  if signer.trust_status != 0L || signer.subject == "" || issuer == signer.sha256_hex ||
+  !validate_sha256(issuer).is_ok() { return Err("missing trusted publisher or issuer") }
+  Ok(MachineSigner::{ subject: signer.subject, issuer })
+}
+
+fn machine_match(anchor : MachineSigner, candidate : MachineSigner) -> Result[Unit, String] {
+  if anchor.subject == "" || !validate_sha256(anchor.issuer).is_ok() ||
+  candidate.subject != anchor.subject || candidate.issuer != anchor.issuer {
+    return Err("Setup publisher or issuing CA differs from the protected updater")
+  }
+  Ok(())
+}
+
+fn machine_updater(w : World, root : String) -> Result[(String, MachineSigner), String] {
+  let exe = path_join(root, "zan-updater.exe")
+  if !eq_ignore_ascii_case(io_result(os::current_exe(w))?, exe) { return Err("machine updates require the PF64 root updater") }
+  machine_parents(path_dir(root))?
+  let policy = win_ops::AdminAclPolicy::NonAdminReadExec
+  win_result(win_ops::verify_dir_security(root, policy))?
+  win_result(win_ops::verify_path_security(exe, false, policy))?
+  if !win_regular(w, exe) { return Err("invalid machine updater") }
+  Ok((exe, machine_signer(exe)?))
+}
+
+// Resolve the untrusted input one component at a time. std/fs pins each
+// ancestor without FILE_SHARE_DELETE and rejects reparse points. Keep the
+// opened file, never reopen the user path for the elevated copy.
+fn machine_open_input(w : World, path : String) -> Result[fs::File, String] {
+  if !machine_local_path(path) { return Err("unsafe machine input path") }
+  let drive = path.slice(0, 3)
+  win_result(win_ops::verify_dir_security(drive, win_ops::AdminAclPolicy::ManagedParent))?
+  let parts = path.slice(3, path.length()).split("\\")
+  let mut dir = io_result(fs::open_dir(w, drive))?
+  for i in 0..<(parts.length() - 1) {
+    let child = fs::open_subdir(w, dir, parts[i])
+    let _ = fs::dir_close(w, dir)
+    dir = io_result(child)?
+  }
+  let result = fs::dir_open_file(w, dir, parts[parts.length() - 1], fs::OpenOptions::{ ..fs::open_options(), nofollow: true })
+  let _ = fs::dir_close(w, dir)
+  io_result(result)
+}
+
+fn machine_read_limited(w : World, file : fs::File, limit : Int) -> Result[String, String] {
+  let meta = io_result(fs::file_metadata(w, file))?
+  if !(meta.kind is fs::FileKind::File) || meta.size > limit.to_int64() { return Err("invalid machine metadata file") }
+  let buf = Bytes::new(limit + 1)
+  let mut size = 0
+  while size <= limit {
+    let n = io_result(fs::read_into(w, file, buf, size, limit + 1 - size))?
+    if n == 0 { return Ok(buf.slice(0, size).to_string()) }
+    size = size + n
+  }
+  Err("machine metadata file exceeds size limit")
+}
+
+fn machine_read(w : World, path : String, limit : Int) -> Result[String, String] {
+  let file = machine_open_input(w, path)?
+  let result = machine_read_limited(w, file, limit)
+  let _ = fs::close(w, file)
+  result
+}
+
+fn machine_load_mark(w : World, path : String) -> Result[Watermark, String] {
+  match win_ops::verify_path_security(path, false, win_ops::AdminAclPolicy::AdminOnly) {
+    Err(win_ops::WinOpsError::NotFound(_)) => Ok(empty_machine_watermark())
+    Err(e) => Err(e.message())
+    Ok(_) => parse_machine_watermark(machine_read(w, path, 65536)?)
+  }
+}
+
+fn machine_write_mark(w : World, path : String, mark : Watermark) -> Result[Unit, String] {
+  let data = machine_watermark_json(mark)
+  if data.length() + 1 > 65536 { return Err("machine watermark too large") }
+  let temp = io_result(fs::create_temp(w, path_dir(path), "watermark-*.tmp"))?
+  let written = io_result(fs::write_str(w, temp, data + "\n"))
+  let synced = io_result(fs::sync(w, temp))
+  let closed = io_result(fs::close(w, temp))
+  let commit = fn() -> Result[Unit, String] {
+    written?
+    synced?
+    closed?
+    win_result(win_ops::verify_path_security(temp.path, false, win_ops::AdminAclPolicy::AdminOnly))?
+    win_result(win_ops::move_file_ex(temp.path, path, true, false))
+  }
+  let result = commit()
+  if result.is_err() { let _ = fs::remove_file(w, temp.path) }
+  result
+}
+
+fn validate_machine_payload(size : Int64, sha : String) -> Result[Unit, String] {
+  if size <= 0L || size > MAX_MACHINE_SETUP { return Err("invalid machine installer size") }
+  validate_sha256(sha)
+}
+
+fn machine_transfer(w : World, src : fs::File, dst : Option[fs::File], size : Int64, sha : String) -> Result[Unit, String] {
+  validate_machine_payload(size, sha)?
+  let meta = io_result(fs::file_metadata(w, src))?
+  if !(meta.kind is fs::FileKind::File) || meta.size != size { return Err("invalid installer file or size") }
+  let buffer = Bytes::new(262144)
+  let hash = crypto::Sha256::new()
+  let mut total = 0L
+  while true {
+    let n = io_result(fs::read_into(w, src, buffer, 0, buffer.length()))?
+    if n == 0 { break }
+    total = total + n.to_int64()
+    if total > size { return Err("installer grew during verification") }
+    hash.update_slice(buffer, 0, n)
+    if dst is Some(out) { io_result(fs::write_all(w, out, buffer.slice(0, n)))? }
+  }
+  if total != size || hash.finalize_hex() != sha { return Err("machine installer digest mismatch") }
+  if dst is Some(out) { io_result(fs::sync(w, out))? }
+  Ok(())
+}
+
+fn machine_private_setup(w : World, src : fs::File, exe : String, payload : FileArtifact) -> Result[Unit, String] {
+  let dst = io_result(fs::open(w, exe, fs::OpenOptions::{ ..fs::open_options(), write: true, create_new: true, nofollow: true }))?
+  let copied = machine_transfer(w, src, Some(dst), payload.size, payload.sha256)
+  let closed = io_result(fs::close(w, dst))
+  copied?
+  closed?
+  win_result(win_ops::verify_path_security(exe, false, win_ops::AdminAclPolicy::AdminOnly))
+}
+
+// Missing files can be repaired by Setup. Existing objects must belong to
+// the protected installation before their versions may authorize a receipt.
+fn machine_protected_state(w : World, root : String) -> Result[MachineState, String] {
+  let policy = win_ops::AdminAclPolicy::NonAdminReadExec
+  win_result(win_ops::verify_dir_security(root, policy))?
+  for rel in ["Application", ".zan-installed", ".zan-staging", "Application/zan-version.json",
+    "Application/chrome.exe", "ZanLauncher.exe", "zan-updater.exe", "Uninstall.exe"] {
+    let path = path_join(root, rel)
+    match win_ops::verify_path_security(path, rel == "Application", policy) {
+      Err(win_ops::WinOpsError::NotFound(_)) => ()
+      Err(e) => return Err(e.message())
+      Ok(_) => if rel != "Application" && !win_regular(w, path) { return Err("unexpected machine file type") }
+    }
+  }
+  Ok(machine_state(w, root))
+}

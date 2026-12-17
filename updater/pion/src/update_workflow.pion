@@ -329,7 +329,7 @@ fn workflow_failure(
 }
 
 fn check_and_stage_release(
-  w : World, ctx : UpdateContext, fetch : (World, UpdateContext) -> Result[FetchedEnvelope, String] = fetch_update_envelope,
+  w : World, ctx : UpdateContext, fetch : (World, UpdateContext) -> Result[FetchedEnvelope, String] = fetch_update_envelope, machine : Bool = false,
 ) -> Result[Option[PendingAppUpdate], String] {
   let previous = load_updater_state(w, ctx.user_data)?
   write_workflow_status(w, ctx, ctx.bundle.version, UpdateState::Checking)?
@@ -349,6 +349,12 @@ fn check_and_stage_release(
   }) {
     Ok(version) => version
     Err(error) => return workflow_failure(w, ctx, ctx.bundle.version, error)
+  }
+  if machine {
+    return match machine_check(w, ctx, envelope, release, effective, previous.device_bucket) {
+      Ok(value) => Ok(value)
+      Err(error) => workflow_failure(w, ctx, effective, error, version=release.version)
+    }
   }
   match select_release_plan(release, ctx.bundle, effective, previous.device_bucket) {
     Err(error) => workflow_failure(w, ctx, effective, error)

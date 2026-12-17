@@ -434,7 +434,7 @@ jobs:
             zan-win-pion-cas-v2-${{ env.WIN_TC_ID }}-${{ steps.deps.outputs.pion_rev }}-
             zan-win-ui-pion-cas-v2-${{ env.WIN_TC_ID }}-${{ steps.deps.outputs.pion_rev }}-
 
-      - name: Select a trusted embedded signature and record the Windows leaf digest
+      - name: Record the Windows Authenticode leaf and issuer digests
         shell: pwsh
         run: |
           $candidates = @("$PSHOME\pwsh.exe", (Get-Command node.exe).Source, "$env:SystemRoot\System32\notepad.exe")
@@ -442,6 +442,12 @@ jobs:
             $sig = Get-AuthenticodeSignature -LiteralPath $file
             if ($sig.Status -eq 'Valid' -and $sig.SignatureType -eq 'Authenticode') {
               $hash = $sig.SignerCertificate.GetCertHashString([System.Security.Cryptography.HashAlgorithmName]::SHA256).ToLowerInvariant()
+              $chain = [System.Security.Cryptography.X509Certificates.X509Chain]::new()
+              $chain.ChainPolicy.RevocationMode = 'NoCheck'
+              $null = $chain.Build($sig.SignerCertificate)
+              if ($chain.ChainElements.Count -lt 2) { throw "Missing issuer for $file" }
+              $issuer = $chain.ChainElements[1].Certificate.GetCertHashString([System.Security.Cryptography.HashAlgorithmName]::SHA256).ToLowerInvariant()
+              "ZAN_SIGNED_PE_ISSUER=$issuer" >> $env:GITHUB_ENV
               "ZAN_SIGNED_PE=$file" >> $env:GITHUB_ENV
               "ZAN_SIGNED_PE_SHA256=$hash" >> $env:GITHUB_ENV
               Write-Host "Authenticode fixture $file, leaf SHA256 $hash"
