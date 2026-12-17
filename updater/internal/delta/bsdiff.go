@@ -24,7 +24,7 @@ const (
 	cdcMaxChunk     = 64 * 1024
 	cdcMask         = uint64(0x00003fff00000000) // ~16 KiB average chunk (14 bits in upper half of Gear hash)
 	cdcMaxHits      = 4
-	// maxSuffixWindow caps each qsufsort slice on huge binaries (~464 MB Chromium Framework)
+	// maxSuffixWindow caps each suffix array on huge binaries (~464 MB Chromium Framework)
 	// so suffix-array memory stays bounded per window (total release-tool peak RSS ~3.5 GB
 	// including old/new buffers and zstd encoder) instead of suffix-sorting the full binary.
 	maxSuffixWindow = 16 * 1024 * 1024
@@ -145,7 +145,7 @@ type ctrlTuple struct {
 
 // Bsdiff computes a ZBSDIFF1 binary delta transforming oldBytes into newBytes and writes it to w.
 // It uses a fast block-anchor pass for unchanged regions (critical for re-signed Mach-O / PE binaries)
-// combined with qsufsort-based byte-subtraction bsdiff on changed windows.
+// combined with suffix-array-based byte-subtraction bsdiff on changed windows.
 func Bsdiff(oldBytes, newBytes []byte, w io.Writer) error {
 	var (
 		ctrlBuf  bytes.Buffer
@@ -418,7 +418,7 @@ func writeZeroes(w *bytes.Buffer, n int64) {
 	}
 }
 
-// bsdiffWindow runs Colin Percival's exact qsufsort + bsdiff encoder on a single window,
+// bsdiffWindow runs Colin Percival's exact bsdiff encoder on a single window,
 // returning the final relative oldPos left in the decoder.
 func bsdiffWindow(oldBytes, newBytes []byte, startOldPos int64, ctrlBuf, diffBuf, extraBuf *bytes.Buffer) int64 {
 	oldSize := len(oldBytes)
@@ -432,7 +432,8 @@ func bsdiffWindow(oldBytes, newBytes []byte, startOldPos int64, ctrlBuf, diffBuf
 		return startOldPos
 	}
 
-	I := qsufsort(oldBytes)
+	I := suffixArray(oldBytes)
+	prefixes := prefixRanks(oldBytes)
 
 	var (
 		scan, pos, length int
@@ -445,7 +446,7 @@ func bsdiffWindow(oldBytes, newBytes []byte, startOldPos int64, ctrlBuf, diffBuf
 		oldScore := 0
 		scan += length
 		for scsc := scan; scan < newSize; scan++ {
-			length, pos = searchSA(I, oldBytes, newBytes[scan:])
+			length, pos = searchSA(I, oldBytes, newBytes[scan:], prefixes)
 			for ; scsc < scan+length; scsc++ {
 				if scsc+lastOffset < oldSize && oldBytes[scsc+lastOffset] == newBytes[scsc] {
 					oldScore++
@@ -533,145 +534,6 @@ func bsdiffWindow(oldBytes, newBytes []byte, startOldPos int64, ctrlBuf, diffBuf
 	return decoderOldPos
 }
 
-// qsufsort constructs the suffix array I (length len(old)+1) using Larsson-Sadakane qsufsort.
-func qsufsort(old []byte) []int32 {
-	n := len(old)
-	I := make([]int32, n+1)
-	V := make([]int32, n+1)
-	var buckets [256]int32
-
-	for _, b := range old {
-		buckets[b]++
-	}
-	for i := 1; i < 256; i++ {
-		buckets[i] += buckets[i-1]
-	}
-	for i := 255; i > 0; i-- {
-		buckets[i] = buckets[i-1]
-	}
-	buckets[0] = 0
-
-	for i, b := range old {
-		buckets[b]++
-		I[buckets[b]] = int32(i)
-	}
-	I[0] = int32(n)
-	for i, b := range old {
-		V[i] = buckets[b]
-	}
-	V[n] = 0
-
-	for i := 1; i < 256; i++ {
-		if buckets[i] == buckets[i-1]+1 {
-			I[buckets[i]] = -1
-		}
-	}
-	I[0] = -1
-
-	for h := int32(1); I[0] != -int32(n+1); h += h {
-		var length int32
-		var i int32
-		for i < int32(n+1) {
-			if I[i] < 0 {
-				length -= I[i]
-				i -= I[i]
-			} else {
-				if length != 0 {
-					I[i-length] = -length
-				}
-				length = V[I[i]] + 1 - i
-				splitSA(I, V, i, length, h)
-				i += length
-				length = 0
-			}
-		}
-		if length != 0 {
-			I[i-length] = -length
-		}
-	}
-
-	for i := int32(0); i < int32(n+1); i++ {
-		I[V[i]] = i
-	}
-	return I
-}
-
-func splitSA(I, V []int32, start, length, h int32) {
-	if length < 16 {
-		for k := start; k < start+length; {
-			j := int32(1)
-			x := V[I[k]+h]
-			for i := int32(1); k+i < start+length; i++ {
-				if V[I[k+i]+h] < x {
-					x = V[I[k+i]+h]
-					j = 0
-				}
-				if V[I[k+i]+h] == x {
-					I[k+j], I[k+i] = I[k+i], I[k+j]
-					j++
-				}
-			}
-			for i := int32(0); i < j; i++ {
-				V[I[k+i]] = k + j - 1
-			}
-			if j == 1 {
-				I[k] = -1
-			}
-			k += j
-		}
-		return
-	}
-
-	x := V[I[start+length/2]+h]
-	var jj, kk int32
-	for i := start; i < start+length; i++ {
-		if V[I[i]+h] < x {
-			jj++
-		}
-		if V[I[i]+h] == x {
-			kk++
-		}
-	}
-	jj += start
-	kk += jj
-
-	i := start
-	j := int32(0)
-	k := int32(0)
-	for i < jj {
-		if V[I[i]+h] < x {
-			i++
-		} else if V[I[i]+h] == x {
-			I[i], I[jj+j] = I[jj+j], I[i]
-			j++
-		} else {
-			I[i], I[kk+k] = I[kk+k], I[i]
-			k++
-		}
-	}
-	for jj+j < kk {
-		if V[I[jj+j]+h] == x {
-			j++
-		} else {
-			I[jj+j], I[kk+k] = I[kk+k], I[jj+j]
-			k++
-		}
-	}
-
-	if jj > start {
-		splitSA(I, V, start, jj-start, h)
-	}
-	for i = 0; i < kk-jj; i++ {
-		V[I[jj+i]] = kk - 1
-	}
-	if jj == kk-1 {
-		I[jj] = -1
-	}
-	if start+length > kk {
-		splitSA(I, V, kk, start+length-kk, h)
-	}
-}
-
 func matchLen(a, b []byte) int {
 	n := len(a)
 	if len(b) < n {
@@ -684,9 +546,51 @@ func matchLen(a, b []byte) int {
 	return i
 }
 
-func searchSA(I []int32, oldBytes, target []byte) (int, int) {
+// prefixRanks gives the first rank of each two-byte prefix. Count the
+// final one-byte suffix as if followed by zero, then handle it separately
+// in searchSA. Skip the table for small windows.
+func prefixRanks(old []byte) []int32 {
+	if len(old) < 1<<16 {
+		return nil
+	}
+	ranks := make([]int32, 1<<16+1)
+	for i := 1; i < len(old); i++ {
+		ranks[binary.BigEndian.Uint16(old[i-1:])]++
+	}
+	ranks[int(old[len(old)-1])<<8]++
+	rank := int32(1) // rank zero is the empty suffix
+	for i, count := range ranks {
+		ranks[i] = rank
+		rank += count
+	}
+	return ranks
+}
+
+func searchSA(I []int32, oldBytes, target []byte, ranks []int32) (int, int) {
 	st := 0
 	en := len(oldBytes)
+	// The original comparison truncates BOTH operands. A short suffix
+	// matching the start of target compares equal, so a normal lower bound
+	// can change the chosen position. Replay the same midpoints using only
+	// ranks until the first possible two-byte match.
+	if ranks != nil && len(target) >= 2 {
+		key := int(binary.BigEndian.Uint16(target))
+		lo, hi := int(ranks[key]), int(ranks[key+1])
+		short := -1
+		if target[0] == oldBytes[len(oldBytes)-1] {
+			short = int(ranks[key&0xff00])
+		}
+		for en-st >= 2 {
+			mid := st + (en-st)/2
+			if mid >= hi || mid == short {
+				en = mid
+			} else if mid < lo {
+				st = mid
+			} else {
+				break
+			}
+		}
+	}
 	for en-st >= 2 {
 		mid := st + (en-st)/2
 		off := int(I[mid])
