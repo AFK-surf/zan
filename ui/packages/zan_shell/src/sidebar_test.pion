@@ -14,7 +14,6 @@ import "signals"
 import "ui"
 import "view"
 
-
 fn sample_snapshot_json() -> String {
   "{\"windowId\":\"win-1\",\"activeProfileId\":\"Default\",\"activeSpaceId\":\"sp-work\",\"activeTabId\":102,\"activeUrl\":\"https://example.com/docs\",\"canGoBack\":true,\"canGoForward\":false,\"topInset\":38,\"leadingInset\":72,\"spaces\":[{\"id\":\"sp-work\",\"name\":\"Work\",\"profileId\":\"Default\"},{\"id\":\"sp-pers\",\"name\":\"Personal\",\"profileId\":\"Profile 1\"}],\"favorites\":[{\"id\":\"fav-1\",\"title\":\"Docs\",\"url\":\"https://docs.example.com\"},{\"id\":\"fav-2\",\"title\":\"Mail\",\"url\":\"https://mail.example.com\"}],\"tabs\":[{\"id\":101,\"title\":\"Pinned Mail\",\"url\":\"https://mail.example.com\",\"pinned\":true,\"loading\":false,\"audible\":false,\"muted\":false},{\"id\":102,\"title\":\"Example Docs · 文档\",\"url\":\"https://example.com/docs\",\"pinned\":false,\"loading\":false,\"audible\":true,\"muted\":false},{\"id\":103,\"title\":\"\",\"url\":\"https://news.example.com\",\"pinned\":false,\"loading\":true,\"audible\":false,\"muted\":false}]}"
 }
@@ -423,7 +422,7 @@ test "Stage 3A parity: folders, favorites star/remove, mute, archive drawer rest
       fn(_, _, _, _) { () },
     )
     let snap_json =
-      "{\"windowId\":\"win-3a\",\"activeProfileId\":\"Default\",\"activeSpaceId\":\"sp-work\",\"activeTabId\":102,\"activeUrl\":\"https://docs.example.com\",\"canGoBack\":true,\"canGoForward\":false,\"topToolbarVisible\":false,\"sidebarExpandOnHover\":false,\"splitActive\":true,\"sidebarWidth\":240,\"topInset\":38,\"leadingInset\":76,\"profiles\":[{\"id\":\"Default\",\"name\":\"Work\",\"active\":true},{\"id\":\"Profile 1\",\"name\":\"Personal\",\"active\":false}],\"spaces\":[{\"id\":\"sp-work\",\"name\":\"Work\",\"profileId\":\"Default\"}],\"favorites\":[{\"id\":\"fav-1\",\"title\":\"Docs\",\"url\":\"https://docs.example.com\"}],\"folders\":[{\"id\":\"fld-1\",\"name\":\"Research\",\"collapsed\":false,\"items\":[{\"id\":\"fi-1\",\"title\":\"Paper PDF\",\"url\":\"https://paper.example.com\"}]}],\"archivedTabs\":[{\"id\":\"ar-1\",\"title\":\"Old Spec\",\"url\":\"https://old-spec.example.com\"}],\"tabs\":[{\"id\":101,\"title\":\"Pinned Mail\",\"url\":\"https://mail.example.com\",\"pinned\":true,\"inSplit\":false,\"loading\":false,\"audible\":false,\"muted\":false},{\"id\":102,\"title\":\"Example Docs\",\"url\":\"https://docs.example.com\",\"pinned\":false,\"inSplit\":true,\"loading\":false,\"audible\":true,\"muted\":false}]}"
+    "{\"windowId\":\"win-3a\",\"activeProfileId\":\"Default\",\"activeSpaceId\":\"sp-work\",\"activeTabId\":102,\"activeUrl\":\"https://docs.example.com\",\"canGoBack\":true,\"canGoForward\":false,\"topToolbarVisible\":false,\"sidebarExpandOnHover\":false,\"splitActive\":true,\"sidebarWidth\":240,\"topInset\":38,\"leadingInset\":76,\"profiles\":[{\"id\":\"Default\",\"name\":\"Work\",\"active\":true},{\"id\":\"Profile 1\",\"name\":\"Personal\",\"active\":false}],\"spaces\":[{\"id\":\"sp-work\",\"name\":\"Work\",\"profileId\":\"Default\"}],\"favorites\":[{\"id\":\"fav-1\",\"title\":\"Docs\",\"url\":\"https://docs.example.com\"}],\"folders\":[{\"id\":\"fld-1\",\"name\":\"Research\",\"collapsed\":false,\"items\":[{\"id\":\"fi-1\",\"title\":\"Paper PDF\",\"url\":\"https://paper.example.com\"}]}],\"archivedTabs\":[{\"id\":\"ar-1\",\"title\":\"Old Spec\",\"url\":\"https://old-spec.example.com\"}],\"tabs\":[{\"id\":101,\"title\":\"Pinned Mail\",\"url\":\"https://mail.example.com\",\"pinned\":true,\"inSplit\":false,\"loading\":false,\"audible\":false,\"muted\":false},{\"id\":102,\"title\":\"Example Docs\",\"url\":\"https://docs.example.com\",\"pinned\":false,\"inSplit\":true,\"loading\":false,\"audible\":true,\"muted\":false}]}"
     store.apply_snapshot(parse_snapshot_json(snap_json))
 
     let t = ui::Tester::tree(
@@ -462,7 +461,7 @@ test "Stage 3A parity: folders, favorites star/remove, mute, archive drawer rest
 
     // Switching Profile closes the Library and evicts old Profile's folders/archived caches
     let other_prof =
-      "{\"windowId\":\"win-3a\",\"activeProfileId\":\"Profile 1\",\"activeSpaceId\":\"\",\"activeTabId\":201,\"activeUrl\":\"https://personal.example\",\"tabs\":[{\"id\":201,\"title\":\"Personal\",\"url\":\"https://personal.example\"}]}"
+    "{\"windowId\":\"win-3a\",\"activeProfileId\":\"Profile 1\",\"activeSpaceId\":\"\",\"activeTabId\":201,\"activeUrl\":\"https://personal.example\",\"tabs\":[{\"id\":201,\"title\":\"Personal\",\"url\":\"https://personal.example\"}]}"
     store.apply_snapshot(parse_snapshot_json(other_prof))
     debug_assert(!store.library_open.get(), "profile switch closes the Library")
     debug_assert(store.folder_signals.length() == 0, "stale folder signals evicted on profile switch")
@@ -472,7 +471,7 @@ test "Stage 3A parity: folders, favorites star/remove, mute, archive drawer rest
     let ov_calls : Array[String] = []
     let ov_store = SidebarStore::new(5, fn(m, p) { ov_calls.push("\{m}:\{p}") }, fn(_, _, _, _) { () })
     let ov_cmd_json =
-      "{\"windowId\":\"win-3a\",\"activeProfileId\":\"Default\",\"activeTabId\":102,\"splitActive\":true,\"sidebarExpandOnHover\":false,\"profiles\":[{\"id\":\"Default\",\"name\":\"Work\",\"active\":true},{\"id\":\"Profile 1\",\"name\":\"Personal\",\"active\":false}],\"overlay\":{\"open\":true,\"seq\":1,\"intent\":\"command\",\"scope\":\"all\",\"initialQuery\":\"\"},\"tabs\":[{\"id\":102,\"title\":\"Example Docs\",\"url\":\"https://docs.example.com\",\"inSplit\":true}]}"
+    "{\"windowId\":\"win-3a\",\"activeProfileId\":\"Default\",\"activeTabId\":102,\"splitActive\":true,\"sidebarExpandOnHover\":false,\"profiles\":[{\"id\":\"Default\",\"name\":\"Work\",\"active\":true},{\"id\":\"Profile 1\",\"name\":\"Personal\",\"active\":false}],\"overlay\":{\"open\":true,\"seq\":1,\"intent\":\"command\",\"scope\":\"all\",\"initialQuery\":\"\"},\"tabs\":[{\"id\":102,\"title\":\"Example Docs\",\"url\":\"https://docs.example.com\",\"inSplit\":true}]}"
     ov_store.apply_snapshot(parse_snapshot_json(ov_cmd_json))
     let tov = ui::Tester::tree(
       fn(root : view::View) -> Unit { build_overlay_view(root, ov_store) },
@@ -525,7 +524,7 @@ test "Stage 3A R2 probes: same-profile Space/Folder scoping, 240x480 8-favorites
     let calls : Array[String] = []
     let store = SidebarStore::new(10, fn(m, p) { calls.push("\{m}:\{p}") }, fn(_, _, _, _) { () })
     let scoped_json =
-      "{\"windowId\":\"win-scope\",\"activeProfileId\":\"Default\",\"activeSpaceId\":\"work\",\"activeTabId\":1,\"activeUrl\":\"https://work.example\",\"spaces\":[{\"id\":\"work\",\"name\":\"Work\",\"profileId\":\"Default\"},{\"id\":\"home\",\"name\":\"Home\",\"profileId\":\"Default\"}],\"folders\":[{\"id\":\"f-work\",\"name\":\"Work Folder\",\"spaceId\":\"work\",\"collapsed\":true},{\"id\":\"f-home\",\"name\":\"Home Folder\",\"spaceId\":\"home\",\"collapsed\":false}],\"tabs\":[{\"id\":1,\"title\":\"Work Tab\",\"url\":\"https://work.example\",\"spaceId\":\"work\",\"folderId\":\"f-work\",\"pinned\":false},{\"id\":2,\"title\":\"Home Tab\",\"url\":\"https://home.example\",\"spaceId\":\"home\",\"folderId\":\"f-home\",\"pinned\":false}]}"
+    "{\"windowId\":\"win-scope\",\"activeProfileId\":\"Default\",\"activeSpaceId\":\"work\",\"activeTabId\":1,\"activeUrl\":\"https://work.example\",\"spaces\":[{\"id\":\"work\",\"name\":\"Work\",\"profileId\":\"Default\"},{\"id\":\"home\",\"name\":\"Home\",\"profileId\":\"Default\"}],\"folders\":[{\"id\":\"f-work\",\"name\":\"Work Folder\",\"spaceId\":\"work\",\"collapsed\":true},{\"id\":\"f-home\",\"name\":\"Home Folder\",\"spaceId\":\"home\",\"collapsed\":false}],\"tabs\":[{\"id\":1,\"title\":\"Work Tab\",\"url\":\"https://work.example\",\"spaceId\":\"work\",\"folderId\":\"f-work\",\"pinned\":false},{\"id\":2,\"title\":\"Home Tab\",\"url\":\"https://home.example\",\"spaceId\":\"home\",\"folderId\":\"f-home\",\"pinned\":false}]}"
     store.apply_snapshot(parse_snapshot_json(scoped_json))
     debug_assert(store.unpinned_ids.get().length() == 0, "collapsed folder tab and other-space tab must NOT appear in Today")
     debug_assert(store.pinned_ids.get().length() == 0, "0 pinned tabs")
@@ -818,7 +817,7 @@ test "Stage 3B-2a deleteProfile: sole & OTR hide Delete, 2-step named confirm, c
     t.draw()
     debug_assert(
       store.confirm_delete_profile_id.get() == "" &&
-        t.query(view::Role::Button, label="Confirm Delete Profile Work") is None,
+      t.query(view::Role::Button, label="Confirm Delete Profile Work") is None,
       "cross-window target eviction clears stale delete confirmation banner",
     )
 
@@ -909,7 +908,7 @@ test "Stage 3B-2b multi-profile UX: footer display name, Switch closes overlay, 
     t_ov.draw()
     debug_assert(
       ov_calls.contains("showProfileInWindow:{\"id\":\"Profile 1\"}") &&
-        !ov_calls.contains("overlayClose:{}"),
+      !ov_calls.contains("overlayClose:{}"),
       "Switch to Profile waits for host reply before closing Settings overlay",
     )
     // Simulate LoadProfileByPath returning null ("profile_load_failed"):
@@ -918,8 +917,8 @@ test "Stage 3B-2b multi-profile UX: footer display name, Switch closes overlay, 
     t_ov.draw()
     debug_assert(
       ov_store.overlay_open.get() &&
-        !ov_calls.contains("overlayClose:{}") &&
-        ov_store.status_notice.get() == "Could not load profile",
+      !ov_calls.contains("overlayClose:{}") &&
+      ov_store.status_notice.get() == "Could not load profile",
       "failed profile switch keeps Settings open and displays error notice",
     )
     // Simulate retry succeeding (host PushSnapshot moves activeProfileId BEFORE Reply):
@@ -949,7 +948,7 @@ test "Stage 3B-2b multi-profile UX: footer display name, Switch closes overlay, 
     t_ov.draw()
     debug_assert(
       ov_store.rename_profile_id.get() == "Profile 1" &&
-        ov_store.rename_profile_field.text() == "WorkQA",
+      ov_store.rename_profile_field.text() == "WorkQA",
       "Rename opens inline editor prefilled with current display name",
     )
     ov_store.rename_profile_field.set("   ")
@@ -1602,8 +1601,8 @@ test "sidebar presentation changes the painted row on the first draw" {
       let t = ui::Tester::tree(fn(root) { build_sidebar_view(root, store) }, w=398.0, h=640.0, theme=lg::ui_theme, platform=platform)
       // The logical occupied width can lead or lag the native card.
       for sample in [("pinned",400,398,2), ("floating",400,232,8), ("floating",0,232,8),
-                     ("pinned",0,235,2), ("pinned",126,121,2), ("pinned",0,398,2),
-                     ("floating",126,232,8), ("pinned",126,235,2)] {
+        ("pinned",0,235,2), ("pinned",126,121,2), ("pinned",0,398,2),
+        ("floating",126,232,8), ("pinned",126,235,2)] {
         let (presentation, occupied, child, inset) = sample
         store.apply_snapshot(parse_snapshot_json("{\"activeTabId\":1,\"tabs\":[{\"id\":1,\"title\":\"Selected\",\"url\":\"https://example.com\"}],\"sidebarWidth\":\{occupied},\"sidebarPresentation\":\"\{presentation}\"}"))
         t.resize(child.to_double(), 640.0)
@@ -1611,7 +1610,7 @@ test "sidebar presentation changes the painted row on the first draw" {
         let row = t.get(view::Role::Button, label="Selected").rect
         let mut painted = 0.0
         for rect in t.drawn_rects() {
-            let (x, y, w, h, _) = rect
+          let (x, y, w, h, _) = rect
           if x == 8.0 && h == 36.0 && y >= row.1 - 2.0 && y < row.1 + row.3 && w > painted { painted = w }
         }
         debug_assert(painted == (child - 8 - inset).to_double(), "\{presentation} first draw: \{painted}")
@@ -2172,7 +2171,7 @@ test "PR #85 R1 Astra probes: canceled down + AX close, 250ms hold, cross-profil
     tpl.key(ui::key_enter)
     debug_assert(
       pl_items.length() >= 2 && pl_items[0].kind == proto::CommandKind::SwitchSpace &&
-        pl_calls.contains("showProfileInWindow:{\"id\":\"Other\",\"spaceId\":\"work\"}"),
+      pl_calls.contains("showProfileInWindow:{\"id\":\"Other\",\"spaceId\":\"work\"}"),
       "plural Spaces command must list Spaces and Enter must dispatch showProfileInWindow, got " + pl_calls.join(","),
     )
     tpl.dispose()
@@ -2760,14 +2759,14 @@ fn run_extensions_toolbar_fixture() -> Unit {
     debug_assert(t.failed_images().length() == 0, "1Password extension PNG must decode without failure")
     match ui::image_bytes_for("fvicon:" + hash_1p) {
       Some(stored) =>
-        match pixels::decode_png(stored) {
-          Some((pw, ph, rgba)) =>
-            debug_assert(
-              pw == 1 && ph == 1 && rgba.length() == 4 && rgba[0] == (26).to_byte() && rgba[1] == (140).to_byte() && rgba[2] == (255).to_byte() && rgba[3] == (255).to_byte(),
-              "Decoded 1Password PNG must be 1x1 #1A8CFF RGBA",
-            )
-          None => debug_assert(false, "Registered 1Password PNG must pass full CRC + zlib decode")
-        }
+      match pixels::decode_png(stored) {
+        Some((pw, ph, rgba)) =>
+        debug_assert(
+          pw == 1 && ph == 1 && rgba.length() == 4 && rgba[0] == (26).to_byte() && rgba[1] == (140).to_byte() && rgba[2] == (255).to_byte() && rgba[3] == (255).to_byte(),
+          "Decoded 1Password PNG must be 1x1 #1A8CFF RGBA",
+        )
+        None => debug_assert(false, "Registered 1Password PNG must pass full CRC + zlib decode")
+      }
       None => debug_assert(false, "1Password PNG bytes must be registered in Invar image registry")
     }
 
@@ -3031,7 +3030,7 @@ test "Omnibox selected contrast (T0/T100 Light+Dark), Ctrl+T built-in commands, 
     let y_ready = find_word_y("License")
     debug_assert(y_ready == y_up_to_date, "Settings About License row must NOT jump when Updates switches to Ready (up_to_date=" + y_up_to_date.to_string() + " ready=" + y_ready.to_string() + ")")
 
-    // Narrow 360pt & 640pt Settings About: 0.0pt License shift across realistic error/ready payloads AND full Updates label width:
+    // Narrow About keeps License steady across routine state changes and wraps update failures in place.
     for w in [640.0, 360.0] {
       t.resize(w, 800.0)
       let mut base_lic_y = -1.0
@@ -3053,7 +3052,11 @@ test "Omnibox selected contrast (T0/T100 Light+Dark), Ctrl+T built-in commands, 
         if base_lic_y < 0.0 {
           base_lic_y = lic_y
         }
-        debug_assert(lic_y == base_lic_y, "About License shifted at width=" + w.to_string() + " state=" + st_name + ": " + lic_y.to_string() + " vs " + base_lic_y.to_string())
+        if st_name == "error" {
+          assert_about_error(t, msg, w, st_name)
+        } else {
+          debug_assert(lic_y == base_lic_y, "About License shifted at width=" + w.to_string() + " state=" + st_name + ": " + lic_y.to_string() + " vs " + base_lic_y.to_string())
+        }
         if w == 360.0 {
           let mut updates_ok = false
           for wd in t.drawn_words_found() {
@@ -3797,7 +3800,7 @@ test "orphaned-Space & cross-Profile Today tabs drag-reorder cleanly while Space
       fn(_, _, _, _) { () },
     )
     let base_snap =
-      "{\"windowId\":\"win-orph\",\"activeProfileId\":\"Default\",\"faviconScope\":\"p:Default\",\"activeSpaceId\":\"sp-a\",\"activeTabId\":1,\"spaces\":[{\"id\":\"sp-a\",\"name\":\"Space A\",\"profileId\":\"Default\"},{\"id\":\"sp-b\",\"name\":\"Space B\",\"profileId\":\"Default\"},{\"id\":\"sp-other-prof\",\"name\":\"Other Profile\",\"profileId\":\"Profile 2\"}],\"tabs\":[{\"id\":1,\"title\":\"Tab One\",\"url\":\"https://a.example/1\",\"spaceId\":\"sp-a\"},{\"id\":2,\"title\":\"Deleted Space Tab\",\"url\":\"https://a.example/2\",\"spaceId\":\"sp-deleted\"},{\"id\":3,\"title\":\"Cross Profile Orphan\",\"url\":\"https://a.example/3\",\"spaceId\":\"sp-other-prof\"},{\"id\":4,\"title\":\"Tab Four\",\"url\":\"https://a.example/4\",\"spaceId\":\"sp-a\"}]}"
+    "{\"windowId\":\"win-orph\",\"activeProfileId\":\"Default\",\"faviconScope\":\"p:Default\",\"activeSpaceId\":\"sp-a\",\"activeTabId\":1,\"spaces\":[{\"id\":\"sp-a\",\"name\":\"Space A\",\"profileId\":\"Default\"},{\"id\":\"sp-b\",\"name\":\"Space B\",\"profileId\":\"Default\"},{\"id\":\"sp-other-prof\",\"name\":\"Other Profile\",\"profileId\":\"Profile 2\"}],\"tabs\":[{\"id\":1,\"title\":\"Tab One\",\"url\":\"https://a.example/1\",\"spaceId\":\"sp-a\"},{\"id\":2,\"title\":\"Deleted Space Tab\",\"url\":\"https://a.example/2\",\"spaceId\":\"sp-deleted\"},{\"id\":3,\"title\":\"Cross Profile Orphan\",\"url\":\"https://a.example/3\",\"spaceId\":\"sp-other-prof\"},{\"id\":4,\"title\":\"Tab Four\",\"url\":\"https://a.example/4\",\"spaceId\":\"sp-a\"}]}"
     store.apply_snapshot(parse_snapshot_json(base_snap))
     let t = ui::Tester::tree(
       fn(root : view::View) -> Unit { build_sidebar_view(root, store) },
@@ -3863,7 +3866,7 @@ test "orphaned-Space & cross-Profile Today tabs drag-reorder cleanly while Space
     t.draw()
     debug_assert(shell_ui::shell_tab_drag_active(), "drag active before tab #2 moves to Space B")
     let moved_snap =
-      "{\"windowId\":\"win-orph\",\"activeProfileId\":\"Default\",\"faviconScope\":\"p:Default\",\"activeSpaceId\":\"sp-a\",\"activeTabId\":1,\"spaces\":[{\"id\":\"sp-a\",\"name\":\"Space A\",\"profileId\":\"Default\"},{\"id\":\"sp-b\",\"name\":\"Space B\",\"profileId\":\"Default\"}],\"tabs\":[{\"id\":1,\"title\":\"Tab One\",\"url\":\"https://a.example/1\",\"spaceId\":\"sp-a\"},{\"id\":2,\"title\":\"Deleted Space Tab\",\"url\":\"https://a.example/2\",\"spaceId\":\"sp-b\"},{\"id\":4,\"title\":\"Tab Four\",\"url\":\"https://a.example/4\",\"spaceId\":\"sp-a\"}]}"
+    "{\"windowId\":\"win-orph\",\"activeProfileId\":\"Default\",\"faviconScope\":\"p:Default\",\"activeSpaceId\":\"sp-a\",\"activeTabId\":1,\"spaces\":[{\"id\":\"sp-a\",\"name\":\"Space A\",\"profileId\":\"Default\"},{\"id\":\"sp-b\",\"name\":\"Space B\",\"profileId\":\"Default\"}],\"tabs\":[{\"id\":1,\"title\":\"Tab One\",\"url\":\"https://a.example/1\",\"spaceId\":\"sp-a\"},{\"id\":2,\"title\":\"Deleted Space Tab\",\"url\":\"https://a.example/2\",\"spaceId\":\"sp-b\"},{\"id\":4,\"title\":\"Tab Four\",\"url\":\"https://a.example/4\",\"spaceId\":\"sp-a\"}]}"
     store.apply_snapshot(parse_snapshot_json(moved_snap))
     t.draw()
     debug_assert(!shell_ui::shell_tab_drag_active(), "moving dragged tab to another valid Space cancels drag")
@@ -3989,10 +3992,10 @@ test "Cycle 4: streaming JSON decoder parity (100-tab, escapes, surrogates, fiel
 
   // 2. Field-order independence: extensions BEFORE isOffTheRecord:true, archivedTotalCount BEFORE archivedTabs, duplicate keys, float/exp numbers, type mismatches.
   let rev_raw =
-    "{\"extensions\":[{\"id\":\"e1\",\"canPin\":true}],\"isOffTheRecord\":true," +
-    "\"archivedTotalCount\":42,\"archivedTabs\":[{\"id\":\"a1\",\"url\":\"https://a.example\"}]," +
-    "\"sidebarWidth\":1e2,\"topInset\":12.0,\"leadingInset\":\"bad\",\"activeTabId\":-5," +
-    "\"windowId\":\"first\",\"windowId\":\"second\",\"spaces\":[null,123,{\"id\":\"s1\",\"name\":\"中文\"}]}"
+  "{\"extensions\":[{\"id\":\"e1\",\"canPin\":true}],\"isOffTheRecord\":true," +
+  "\"archivedTotalCount\":42,\"archivedTabs\":[{\"id\":\"a1\",\"url\":\"https://a.example\"}]," +
+  "\"sidebarWidth\":1e2,\"topInset\":12.0,\"leadingInset\":\"bad\",\"activeTabId\":-5," +
+  "\"windowId\":\"first\",\"windowId\":\"second\",\"spaces\":[null,123,{\"id\":\"s1\",\"name\":\"中文\"}]}"
   let rev = parse_snapshot_json(rev_raw)
   debug_assert(rev.is_off_the_record && rev.extensions.length() == 1 && !rev.extensions[0].can_pin, "OTR masks extensions.can_pin regardless of field order")
   debug_assert(rev.archived_total_count == 42, "explicit archivedTotalCount preserved before archivedTabs")
@@ -4002,10 +4005,10 @@ test "Cycle 4: streaming JSON decoder parity (100-tab, escapes, surrogates, fiel
 
   // 3. Escapes, unicode, surrogate pair, escaped keys, and explicit null overwrite of archivedTotalCount.
   let esc_raw =
-    "{\"archivedTotalCount\":99,\"archivedTotalCount\":null," +
-    "\"archivedTabs\":[{\"id\":\"a1\",\"url\":\"https://a.example\"}]," +
-    "\"activeUrl\":\"a\\\"b\\\\c\\/d\\ne\\tf\\u4E2D\\uD83D\\uDE80\"," +
-    "\"tabs\":[{\"id\":7,\"\\u0074itle\":\"Esc \\u4E2D\\u6587\",\"\\u0073paceId\":\"sp_e\",\"url\":\"https://e.example\"}]}"
+  "{\"archivedTotalCount\":99,\"archivedTotalCount\":null," +
+  "\"archivedTabs\":[{\"id\":\"a1\",\"url\":\"https://a.example\"}]," +
+  "\"activeUrl\":\"a\\\"b\\\\c\\/d\\ne\\tf\\u4E2D\\uD83D\\uDE80\"," +
+  "\"tabs\":[{\"id\":7,\"\\u0074itle\":\"Esc \\u4E2D\\u6587\",\"\\u0073paceId\":\"sp_e\",\"url\":\"https://e.example\"}]}"
   let esc = parse_snapshot_json(esc_raw)
   debug_assert(esc.archived_total_count == 1, "null overwrite resets archivedTotalCount to archivedTabs.length()")
   debug_assert(esc.active_url == "a\"b\\c/d\ne\tf中🚀", "all JSON escapes + UTF-16 surrogate pair decoded")
@@ -4073,10 +4076,10 @@ test "Zen sidebar right-click context menu (Tab, Favorite, Folder item) passes A
       "]}"
     }
     let base_tabs =
-      "{\"id\":1,\"title\":\"Home\",\"url\":\"https://home.example.com\",\"spaceId\":\"sp-a\",\"pinned\":false,\"muted\":false,\"inSplit\":false}," +
-      "{\"id\":2,\"title\":\"Orphan Tab\",\"url\":\"https://orphan.example.com\",\"spaceId\":\"sp-deleted\",\"pinned\":false,\"muted\":false,\"inSplit\":false}," +
-      "{\"id\":3,\"title\":\"Blank Tab\",\"url\":\"chrome://newtab/\",\"spaceId\":\"sp-a\",\"pinned\":false,\"muted\":false,\"inSplit\":false}," +
-      "{\"id\":4,\"title\":\"Target Tab\",\"url\":\"https://target.example.com\",\"spaceId\":\"sp-a\",\"pinned\":false,\"muted\":false,\"inSplit\":false}"
+    "{\"id\":1,\"title\":\"Home\",\"url\":\"https://home.example.com\",\"spaceId\":\"sp-a\",\"pinned\":false,\"muted\":false,\"inSplit\":false}," +
+    "{\"id\":2,\"title\":\"Orphan Tab\",\"url\":\"https://orphan.example.com\",\"spaceId\":\"sp-deleted\",\"pinned\":false,\"muted\":false,\"inSplit\":false}," +
+    "{\"id\":3,\"title\":\"Blank Tab\",\"url\":\"chrome://newtab/\",\"spaceId\":\"sp-a\",\"pinned\":false,\"muted\":false,\"inSplit\":false}," +
+    "{\"id\":4,\"title\":\"Target Tab\",\"url\":\"https://target.example.com\",\"spaceId\":\"sp-a\",\"pinned\":false,\"muted\":false,\"inSplit\":false}"
     let base_favs = "{\"id\":\"99\",\"title\":\"Fav Site\",\"url\":\"https://fav.example.com\"}"
     store.apply_snapshot(parse_snapshot_json(make_snap(false, "sp-a", base_tabs, base_favs)))
 
@@ -4254,14 +4257,14 @@ test "PR #121 R2 Astra probes: backdrop click-catch, moved-Space & implicit-Spac
     )
 
     let favs8 =
-      "[{\"id\":\"f1\",\"title\":\"F1\",\"url\":\"https://f1.example/\"},{\"id\":\"f2\",\"title\":\"F2\",\"url\":\"https://f2.example/\"},{\"id\":\"f3\",\"title\":\"F3\",\"url\":\"https://f3.example/\"},{\"id\":\"f4\",\"title\":\"F4\",\"url\":\"https://f4.example/\"},{\"id\":\"f5\",\"title\":\"F5\",\"url\":\"https://f5.example/\"},{\"id\":\"f6\",\"title\":\"F6\",\"url\":\"https://f6.example/\"},{\"id\":\"f7\",\"title\":\"F7\",\"url\":\"https://f7.example/\"},{\"id\":\"f8\",\"title\":\"F8\",\"url\":\"https://f8.example/\"}]"
+    "[{\"id\":\"f1\",\"title\":\"F1\",\"url\":\"https://f1.example/\"},{\"id\":\"f2\",\"title\":\"F2\",\"url\":\"https://f2.example/\"},{\"id\":\"f3\",\"title\":\"F3\",\"url\":\"https://f3.example/\"},{\"id\":\"f4\",\"title\":\"F4\",\"url\":\"https://f4.example/\"},{\"id\":\"f5\",\"title\":\"F5\",\"url\":\"https://f5.example/\"},{\"id\":\"f6\",\"title\":\"F6\",\"url\":\"https://f6.example/\"},{\"id\":\"f7\",\"title\":\"F7\",\"url\":\"https://f7.example/\"},{\"id\":\"f8\",\"title\":\"F8\",\"url\":\"https://f8.example/\"}]"
     let make_r2_snap = fn(active_sp : String, tabs_json : String, folders_json : String) -> String {
       "{\"activeProfileId\":\"Default\",\"activeSpaceId\":\"\{active_sp}\",\"activeTabId\":1,\"activeUrl\":\"https://a1.example/\",\"profiles\":[{\"id\":\"Default\",\"name\":\"Default\",\"active\":true},{\"id\":\"Other\",\"name\":\"Other\",\"active\":false}],\"spaces\":[{\"id\":\"sp-a\",\"name\":\"A\",\"profileId\":\"Default\"},{\"id\":\"sp-b\",\"name\":\"B\",\"profileId\":\"Default\"},{\"id\":\"sp-other\",\"name\":\"OtherSp\",\"profileId\":\"Other\"}],\"favorites\":\{favs8},\"folders\":\{folders_json},\"tabs\":[\{tabs_json}]}"
     }
 
     let folders1 = "[{\"id\":\"fl1\",\"name\":\"Docs\",\"spaceId\":\"sp-a\",\"collapsed\":false,\"items\":[]}]"
     let tabs_base =
-      "{\"id\":1,\"title\":\"A1\",\"url\":\"https://a1.example/\",\"spaceId\":\"sp-a\"},{\"id\":2,\"title\":\"Blank\",\"url\":\"about:blank\",\"spaceId\":\"sp-a\"},{\"id\":3,\"title\":\"NewTab\",\"url\":\"chrome://newtab/\",\"spaceId\":\"sp-a\"},{\"id\":4,\"title\":\"CrossProfOrphan\",\"url\":\"https://orphan.example/\",\"spaceId\":\"sp-other\"},{\"id\":5,\"title\":\"A5\",\"url\":\"https://a5.example/\",\"spaceId\":\"sp-a\"}"
+    "{\"id\":1,\"title\":\"A1\",\"url\":\"https://a1.example/\",\"spaceId\":\"sp-a\"},{\"id\":2,\"title\":\"Blank\",\"url\":\"about:blank\",\"spaceId\":\"sp-a\"},{\"id\":3,\"title\":\"NewTab\",\"url\":\"chrome://newtab/\",\"spaceId\":\"sp-a\"},{\"id\":4,\"title\":\"CrossProfOrphan\",\"url\":\"https://orphan.example/\",\"spaceId\":\"sp-other\"},{\"id\":5,\"title\":\"A5\",\"url\":\"https://a5.example/\",\"spaceId\":\"sp-a\"}"
     store.apply_snapshot(parse_snapshot_json(make_r2_snap("", tabs_base, folders1)))
     t.draw()
 
@@ -4326,7 +4329,7 @@ test "PR #121 R2 Astra probes: backdrop click-catch, moved-Space & implicit-Spac
     t.draw()
     open_a1()
     let tabs_moved =
-      "{\"id\":1,\"title\":\"A1\",\"url\":\"https://a1.example/\",\"spaceId\":\"sp-b\"},{\"id\":2,\"title\":\"Blank\",\"url\":\"about:blank\",\"spaceId\":\"sp-a\"},{\"id\":5,\"title\":\"A5\",\"url\":\"https://a5.example/\",\"spaceId\":\"sp-a\"}"
+    "{\"id\":1,\"title\":\"A1\",\"url\":\"https://a1.example/\",\"spaceId\":\"sp-b\"},{\"id\":2,\"title\":\"Blank\",\"url\":\"about:blank\",\"spaceId\":\"sp-a\"},{\"id\":5,\"title\":\"A5\",\"url\":\"https://a5.example/\",\"spaceId\":\"sp-a\"}"
     store.apply_snapshot(parse_snapshot_json(make_r2_snap("sp-a", tabs_moved, folders1)))
     t.draw()
     debug_assert(store.context_menu_kind.get() == "", "moving target tab to another Space auto-closes menu")
@@ -4385,8 +4388,8 @@ test "PR #121 R2 Astra probes: backdrop click-catch, moved-Space & implicit-Spac
     // 7. In-folder about:blank tab must ALSO hide Move to Folder (and Remove from Folder),
     //    matching C++ moveTabToFolder's IsBlankOrInternalNewTab rejection!
     let blank_in_folder_tabs =
-      "{\"id\":71,\"title\":\"Blank In Folder\",\"url\":\"about:blank\",\"spaceId\":\"sp-a\",\"pinned\":true,\"folderId\":\"f1\"}," +
-      "{\"id\":72,\"title\":\"Normal Tab\",\"url\":\"https://ok.example/\",\"spaceId\":\"sp-a\"}"
+    "{\"id\":71,\"title\":\"Blank In Folder\",\"url\":\"about:blank\",\"spaceId\":\"sp-a\",\"pinned\":true,\"folderId\":\"f1\"}," +
+    "{\"id\":72,\"title\":\"Normal Tab\",\"url\":\"https://ok.example/\",\"spaceId\":\"sp-a\"}"
     store.apply_snapshot(parse_snapshot_json(make_r2_snap("sp-a", blank_in_folder_tabs, folders1)))
     t.draw()
     store.context_menu_kind.set("tab")
@@ -4401,7 +4404,7 @@ test "PR #121 R2 Astra probes: backdrop click-catch, moved-Space & implicit-Spac
     // 8. PR #127 R1 P2 regressions:
     // (a) No-space ("") -> explicit "sp-a" AND implicit A ("") -> explicit "sp-a" close menu!
     let no_sp_snap =
-      "{\"activeProfileId\":\"Default\",\"activeSpaceId\":\"\",\"activeTabId\":72,\"spaces\":[],\"folders\":[],\"tabs\":[{\"id\":72,\"title\":\"Normal Tab\",\"url\":\"https://ok.example/\",\"spaceId\":\"\"}]}"
+    "{\"activeProfileId\":\"Default\",\"activeSpaceId\":\"\",\"activeTabId\":72,\"spaces\":[],\"folders\":[],\"tabs\":[{\"id\":72,\"title\":\"Normal Tab\",\"url\":\"https://ok.example/\",\"spaceId\":\"\"}]}"
     store.apply_snapshot(parse_snapshot_json(no_sp_snap))
     t.draw()
     store.context_menu_kind.set("tab")
@@ -4440,7 +4443,7 @@ test "PR #121 R2 Astra probes: backdrop click-catch, moved-Space & implicit-Spac
 
     // (c) Off-the-record / Guest snapshot hides store-backed mutations (Archive Tab, Add to Favorites, Move to Folder).
     let otr_snap =
-      "{\"activeProfileId\":\"Default\",\"isOffTheRecord\":true,\"activeSpaceId\":\"sp-a\",\"activeTabId\":72,\"spaces\":[{\"id\":\"sp-a\",\"name\":\"Space A\",\"profileId\":\"Default\"}],\"folders\":[{\"id\":\"f1\",\"name\":\"Docs\",\"spaceId\":\"sp-a\",\"collapsed\":true,\"items\":[]}],\"tabs\":[{\"id\":72,\"title\":\"Normal Tab\",\"url\":\"https://ok.example/\",\"spaceId\":\"sp-a\"}]}"
+    "{\"activeProfileId\":\"Default\",\"isOffTheRecord\":true,\"activeSpaceId\":\"sp-a\",\"activeTabId\":72,\"spaces\":[{\"id\":\"sp-a\",\"name\":\"Space A\",\"profileId\":\"Default\"}],\"folders\":[{\"id\":\"f1\",\"name\":\"Docs\",\"spaceId\":\"sp-a\",\"collapsed\":true,\"items\":[]}],\"tabs\":[{\"id\":72,\"title\":\"Normal Tab\",\"url\":\"https://ok.example/\",\"spaceId\":\"sp-a\"}]}"
     store.apply_snapshot(parse_snapshot_json(otr_snap))
     t.draw()
     store.context_menu_kind.set("tab")
@@ -4875,19 +4878,19 @@ test "Cycle 8: non-nested sibling lays_out_alone boundaries across Tab Search, C
     let ts_calls : Array[String] = []
     let ts_store = SidebarStore::new(808, fn(m, p) { ts_calls.push(m + ":" + p) }, fn(_, _, _, _) { () })
     let ts_snap_json =
-      "{\"activeProfileId\":\"Default\",\"activeSpaceId\":\"sp-1\",\"activeTabId\":3002,\"activeUrl\":\"https://docs.example.com/long/path\"," +
-      "\"overlay\":{\"open\":true,\"seq\":1,\"intent\":\"command\",\"scope\":\"tabs\"}," +
-      "\"spaces\":[{\"id\":\"sp-1\",\"name\":\"Engineering\",\"profileId\":\"Default\"}]," +
-      "\"archivedTotalCount\":2,\"archivedTabs\":[" +
-      "{\"id\":\"ar-1\",\"title\":\"Archived Release Checklist — Very Long Summary Title For Ellipsis\",\"url\":\"https://archive.example.com/release/1\"}," +
-      "{\"id\":\"ar-2\",\"title\":\"中文归档标签页设计评审\",\"url\":\"https://archive.example.com/cn/2\"}" +
-      "],\"tabs\":[" +
-      "{\"id\":3001,\"title\":\"Pull Request #3001 — Extremely Long Repository Title That Must Ellipsize Cleanly Without Clipping\",\"url\":\"https://github.com/org/repo/pull/3001\",\"spaceId\":\"sp-1\",\"audible\":true}," +
-      "{\"id\":3002,\"title\":\"Docs Guide #3002 — Architecture Overview\",\"url\":\"https://docs.example.com/guide/3002\",\"spaceId\":\"sp-1\"}," +
-      "{\"id\":3003,\"title\":\"中文标题渲染与布局边界验证\",\"url\":\"https://spec.example.org/cn/3003\",\"spaceId\":\"sp-1\"}," +
-      "{\"id\":3004,\"title\":\"\",\"url\":\"chrome://newtab/\",\"spaceId\":\"sp-1\"}," +
-      "{\"id\":3005,\"title\":\"\",\"url\":\"https://bare-url.example.net/path\",\"spaceId\":\"sp-1\"}" +
-      "]}"
+    "{\"activeProfileId\":\"Default\",\"activeSpaceId\":\"sp-1\",\"activeTabId\":3002,\"activeUrl\":\"https://docs.example.com/long/path\"," +
+    "\"overlay\":{\"open\":true,\"seq\":1,\"intent\":\"command\",\"scope\":\"tabs\"}," +
+    "\"spaces\":[{\"id\":\"sp-1\",\"name\":\"Engineering\",\"profileId\":\"Default\"}]," +
+    "\"archivedTotalCount\":2,\"archivedTabs\":[" +
+    "{\"id\":\"ar-1\",\"title\":\"Archived Release Checklist — Very Long Summary Title For Ellipsis\",\"url\":\"https://archive.example.com/release/1\"}," +
+    "{\"id\":\"ar-2\",\"title\":\"中文归档标签页设计评审\",\"url\":\"https://archive.example.com/cn/2\"}" +
+    "],\"tabs\":[" +
+    "{\"id\":3001,\"title\":\"Pull Request #3001 — Extremely Long Repository Title That Must Ellipsize Cleanly Without Clipping\",\"url\":\"https://github.com/org/repo/pull/3001\",\"spaceId\":\"sp-1\",\"audible\":true}," +
+    "{\"id\":3002,\"title\":\"Docs Guide #3002 — Architecture Overview\",\"url\":\"https://docs.example.com/guide/3002\",\"spaceId\":\"sp-1\"}," +
+    "{\"id\":3003,\"title\":\"中文标题渲染与布局边界验证\",\"url\":\"https://spec.example.org/cn/3003\",\"spaceId\":\"sp-1\"}," +
+    "{\"id\":3004,\"title\":\"\",\"url\":\"chrome://newtab/\",\"spaceId\":\"sp-1\"}," +
+    "{\"id\":3005,\"title\":\"\",\"url\":\"https://bare-url.example.net/path\",\"spaceId\":\"sp-1\"}" +
+    "]}"
     ts_store.apply_snapshot(parse_snapshot_json(ts_snap_json))
 
     // Deferred tab_display_title scan parity: blank chrome://newtab/ matches "new tab", blank https URL matches host.
@@ -6096,7 +6099,7 @@ test "PR #155 - per-surface dark_by isolates dark overlay card from light sideba
       for dr in ov.drawn_rects() {
         let (dx, dy, dw, dh, c) = dr
         if (x - dx).abs() < 2.0 && (y - dy).abs() < 2.0 && (w - dw).abs() < 2.0 && (h - dh).abs() < 2.0 &&
-          (c == 0x1A1A1AFFL || c == 0xFFFFFFFFL) {
+        (c == 0x1A1A1AFFL || c == 0xFFFFFFFFL) {
           return c
         }
       }
@@ -7703,34 +7706,34 @@ test "Essentials 12-tile cross-Space live tabs, states, context menu, and Apple 
       let store = SidebarStore::new(9820, fn(m : String, p : String) { calls.push("\{m}:\{p}") }, fn(_, _, _, _) { () })
       let t = ui::Tester::tree(fn(root : view::View) -> Unit { build_sidebar_view(root, store) }, w=240.0, h=720.0, theme=lg::ui_theme, fanout_limit=64)
       let favs =
-        "[" +
-        "{\"id\":\"e1\",\"title\":\"Mail\",\"url\":\"https://mail.example.com/\",\"tabId\":201,\"active\":true,\"loading\":false,\"audible\":false,\"muted\":false,\"discarded\":false}," +
-        "{\"id\":\"e2\",\"title\":\"Music\",\"url\":\"https://music.example.com/\",\"tabId\":202,\"active\":false,\"loading\":false,\"audible\":true,\"muted\":false,\"discarded\":false}," +
-        "{\"id\":\"e3\",\"title\":\"Video\",\"url\":\"https://video.example.com/\",\"tabId\":203,\"active\":false,\"loading\":false,\"audible\":false,\"muted\":true,\"discarded\":false}," +
-        "{\"id\":\"e4\",\"title\":\"Docs\",\"url\":\"https://docs.example.com/\",\"tabId\":204,\"active\":false,\"loading\":false,\"audible\":false,\"muted\":false,\"discarded\":true}," +
-        "{\"id\":\"e5\",\"title\":\"CI\",\"url\":\"https://ci.example.com/\",\"tabId\":205,\"active\":false,\"loading\":true,\"audible\":false,\"muted\":false,\"discarded\":false}," +
-        "{\"id\":\"e6\",\"title\":\"Chat\",\"url\":\"https://chat.example.com/\",\"tabId\":-1}," +
-        "{\"id\":\"e7\",\"title\":\"Calendar\",\"url\":\"https://cal.example.com/\",\"tabId\":-1}," +
-        "{\"id\":\"e8\",\"title\":\"Linear\",\"url\":\"https://linear.example.com/\",\"tabId\":-1}," +
-        "{\"id\":\"e9\",\"title\":\"GitHub\",\"url\":\"https://github.example.com/\",\"tabId\":-1}," +
-        "{\"id\":\"e10\",\"title\":\"Notes\",\"url\":\"https://notes.example.com/\",\"tabId\":-1}," +
-        "{\"id\":\"e11\",\"title\":\"Drive\",\"url\":\"https://drive.example.com/\",\"tabId\":-1}," +
-        "{\"id\":\"e12\",\"title\":\"Design\",\"url\":\"https://design.example.com/\",\"tabId\":-1}," +
-        "{\"id\":\"e13\",\"title\":\"Overflow\",\"url\":\"https://overflow.example.com/\",\"tabId\":-1}" +
-        "]"
+      "[" +
+      "{\"id\":\"e1\",\"title\":\"Mail\",\"url\":\"https://mail.example.com/\",\"tabId\":201,\"active\":true,\"loading\":false,\"audible\":false,\"muted\":false,\"discarded\":false}," +
+      "{\"id\":\"e2\",\"title\":\"Music\",\"url\":\"https://music.example.com/\",\"tabId\":202,\"active\":false,\"loading\":false,\"audible\":true,\"muted\":false,\"discarded\":false}," +
+      "{\"id\":\"e3\",\"title\":\"Video\",\"url\":\"https://video.example.com/\",\"tabId\":203,\"active\":false,\"loading\":false,\"audible\":false,\"muted\":true,\"discarded\":false}," +
+      "{\"id\":\"e4\",\"title\":\"Docs\",\"url\":\"https://docs.example.com/\",\"tabId\":204,\"active\":false,\"loading\":false,\"audible\":false,\"muted\":false,\"discarded\":true}," +
+      "{\"id\":\"e5\",\"title\":\"CI\",\"url\":\"https://ci.example.com/\",\"tabId\":205,\"active\":false,\"loading\":true,\"audible\":false,\"muted\":false,\"discarded\":false}," +
+      "{\"id\":\"e6\",\"title\":\"Chat\",\"url\":\"https://chat.example.com/\",\"tabId\":-1}," +
+      "{\"id\":\"e7\",\"title\":\"Calendar\",\"url\":\"https://cal.example.com/\",\"tabId\":-1}," +
+      "{\"id\":\"e8\",\"title\":\"Linear\",\"url\":\"https://linear.example.com/\",\"tabId\":-1}," +
+      "{\"id\":\"e9\",\"title\":\"GitHub\",\"url\":\"https://github.example.com/\",\"tabId\":-1}," +
+      "{\"id\":\"e10\",\"title\":\"Notes\",\"url\":\"https://notes.example.com/\",\"tabId\":-1}," +
+      "{\"id\":\"e11\",\"title\":\"Drive\",\"url\":\"https://drive.example.com/\",\"tabId\":-1}," +
+      "{\"id\":\"e12\",\"title\":\"Design\",\"url\":\"https://design.example.com/\",\"tabId\":-1}," +
+      "{\"id\":\"e13\",\"title\":\"Overflow\",\"url\":\"https://overflow.example.com/\",\"tabId\":-1}" +
+      "]"
       let snap_json =
-        "{\"windowId\":\"win-ess12\",\"darkMode\":" + dm +
-        ",\"activeProfileId\":\"Default\",\"activeSpaceId\":\"sp-work\",\"activeTabId\":201,\"activeUrl\":\"https://mail.example.com/inbox\",\"canGoBack\":false,\"canGoForward\":false," +
-        "\"spaces\":[{\"id\":\"sp-work\",\"name\":\"Work\",\"profileId\":\"Default\"},{\"id\":\"sp-play\",\"name\":\"Play\",\"profileId\":\"Default\"}]," +
-        "\"favorites\":" + favs + "," +
-        "\"folders\":[]," +
-        "\"tabs\":[" +
-        "{\"id\":201,\"title\":\"Mail Inbox\",\"url\":\"https://mail.example.com/inbox\",\"spaceId\":\"sp-work\",\"pinned\":true,\"essentialId\":\"e1\"}," +
-        "{\"id\":202,\"title\":\"Music Stream\",\"url\":\"https://music.example.com/\",\"spaceId\":\"sp-work\",\"pinned\":true,\"audible\":true,\"essentialId\":\"e2\"}," +
-        "{\"id\":204,\"title\":\"Docs Guide\",\"url\":\"https://docs.example.com/\",\"spaceId\":\"sp-work\",\"pinned\":true,\"discarded\":true,\"essentialId\":\"e4\"}," +
-        "{\"id\":301,\"title\":\"Space Pinned\",\"url\":\"https://pinned.example.com/\",\"spaceId\":\"sp-work\",\"pinned\":true}," +
-        "{\"id\":302,\"title\":\"Today Tab\",\"url\":\"https://today.example.com/\",\"spaceId\":\"sp-work\"}" +
-        "]}"
+      "{\"windowId\":\"win-ess12\",\"darkMode\":" + dm +
+      ",\"activeProfileId\":\"Default\",\"activeSpaceId\":\"sp-work\",\"activeTabId\":201,\"activeUrl\":\"https://mail.example.com/inbox\",\"canGoBack\":false,\"canGoForward\":false," +
+      "\"spaces\":[{\"id\":\"sp-work\",\"name\":\"Work\",\"profileId\":\"Default\"},{\"id\":\"sp-play\",\"name\":\"Play\",\"profileId\":\"Default\"}]," +
+      "\"favorites\":" + favs + "," +
+      "\"folders\":[]," +
+      "\"tabs\":[" +
+      "{\"id\":201,\"title\":\"Mail Inbox\",\"url\":\"https://mail.example.com/inbox\",\"spaceId\":\"sp-work\",\"pinned\":true,\"essentialId\":\"e1\"}," +
+      "{\"id\":202,\"title\":\"Music Stream\",\"url\":\"https://music.example.com/\",\"spaceId\":\"sp-work\",\"pinned\":true,\"audible\":true,\"essentialId\":\"e2\"}," +
+      "{\"id\":204,\"title\":\"Docs Guide\",\"url\":\"https://docs.example.com/\",\"spaceId\":\"sp-work\",\"pinned\":true,\"discarded\":true,\"essentialId\":\"e4\"}," +
+      "{\"id\":301,\"title\":\"Space Pinned\",\"url\":\"https://pinned.example.com/\",\"spaceId\":\"sp-work\",\"pinned\":true}," +
+      "{\"id\":302,\"title\":\"Today Tab\",\"url\":\"https://today.example.com/\",\"spaceId\":\"sp-work\"}" +
+      "]}"
       store.apply_snapshot(parse_snapshot_json(snap_json))
       t.run_for(250.0)
       // 1. Cap at 12 Essentials (e1..e12 mounted, e13 excluded) in 4 columns x 3 rows.
@@ -7784,17 +7787,17 @@ test "Essentials 12-tile cross-Space live tabs, states, context menu, and Apple 
         t.key(ui::key_escape)
         // 6. With 9 Essentials and 9th Essential navigated in-site to a subpage URL, active_favorite_id tracks e9 and right-click Add to Favorites works with tabId!
         let favs9 =
-          "[" +
-          "{\"id\":\"e1\",\"title\":\"Mail\",\"url\":\"https://mail.example.com/\",\"tabId\":-1}," +
-          "{\"id\":\"e2\",\"title\":\"Music\",\"url\":\"https://music.example.com/\",\"tabId\":-1}," +
-          "{\"id\":\"e3\",\"title\":\"Video\",\"url\":\"https://video.example.com/\",\"tabId\":-1}," +
-          "{\"id\":\"e4\",\"title\":\"Docs\",\"url\":\"https://docs.example.com/\",\"tabId\":-1}," +
-          "{\"id\":\"e5\",\"title\":\"CI\",\"url\":\"https://ci.example.com/\",\"tabId\":-1}," +
-          "{\"id\":\"e6\",\"title\":\"Chat\",\"url\":\"https://chat.example.com/\",\"tabId\":-1}," +
-          "{\"id\":\"e7\",\"title\":\"Calendar\",\"url\":\"https://cal.example.com/\",\"tabId\":-1}," +
-          "{\"id\":\"e8\",\"title\":\"Linear\",\"url\":\"https://linear.example.com/\",\"tabId\":-1}," +
-          "{\"id\":\"e9\",\"title\":\"GitHub\",\"url\":\"https://github.example.com/\",\"tabId\":209,\"active\":true}" +
-          "]"
+        "[" +
+        "{\"id\":\"e1\",\"title\":\"Mail\",\"url\":\"https://mail.example.com/\",\"tabId\":-1}," +
+        "{\"id\":\"e2\",\"title\":\"Music\",\"url\":\"https://music.example.com/\",\"tabId\":-1}," +
+        "{\"id\":\"e3\",\"title\":\"Video\",\"url\":\"https://video.example.com/\",\"tabId\":-1}," +
+        "{\"id\":\"e4\",\"title\":\"Docs\",\"url\":\"https://docs.example.com/\",\"tabId\":-1}," +
+        "{\"id\":\"e5\",\"title\":\"CI\",\"url\":\"https://ci.example.com/\",\"tabId\":-1}," +
+        "{\"id\":\"e6\",\"title\":\"Chat\",\"url\":\"https://chat.example.com/\",\"tabId\":-1}," +
+        "{\"id\":\"e7\",\"title\":\"Calendar\",\"url\":\"https://cal.example.com/\",\"tabId\":-1}," +
+        "{\"id\":\"e8\",\"title\":\"Linear\",\"url\":\"https://linear.example.com/\",\"tabId\":-1}," +
+        "{\"id\":\"e9\",\"title\":\"GitHub\",\"url\":\"https://github.example.com/\",\"tabId\":209,\"active\":true}" +
+        "]"
         store.apply_snapshot(parse_snapshot_json(
           "{\"windowId\":\"win-ess12\",\"darkMode\":false,\"activeProfileId\":\"Default\",\"activeSpaceId\":\"sp-work\",\"activeTabId\":209,\"activeUrl\":\"https://github.com/AFK-surf/zan/pulls\"," +
           "\"spaces\":[{\"id\":\"sp-work\",\"name\":\"Work\",\"profileId\":\"Default\"}]," +
@@ -7841,10 +7844,10 @@ test "selectFavorite gracefully falls back on legacy host unknown_method without
     store_ref.v = Some(store)
     let t = ui::Tester::tree(fn(root : view::View) -> Unit { build_sidebar_view(root, store) }, w=240.0, h=640.0, theme=lg::ui_theme)
     let base_snap =
-      "{\"windowId\":\"win-sf\",\"activeProfileId\":\"Default\",\"activeSpaceId\":\"sp-work\",\"activeTabId\":10,\"activeUrl\":\"https://open.example.com/\"," +
-      "\"spaces\":[{\"id\":\"sp-work\",\"name\":\"Work\",\"profileId\":\"Default\"}]," +
-      "\"favorites\":[{\"id\":\"f-open\",\"title\":\"OpenFav\",\"url\":\"https://open.example.com/\"},{\"id\":\"f-closed\",\"title\":\"ClosedFav\",\"url\":\"https://closed.example.com/\"}]," +
-      "\"tabs\":[{\"id\":10,\"title\":\"Open Page\",\"url\":\"https://open.example.com/\",\"spaceId\":\"sp-work\"}]}"
+    "{\"windowId\":\"win-sf\",\"activeProfileId\":\"Default\",\"activeSpaceId\":\"sp-work\",\"activeTabId\":10,\"activeUrl\":\"https://open.example.com/\"," +
+    "\"spaces\":[{\"id\":\"sp-work\",\"name\":\"Work\",\"profileId\":\"Default\"}]," +
+    "\"favorites\":[{\"id\":\"f-open\",\"title\":\"OpenFav\",\"url\":\"https://open.example.com/\"},{\"id\":\"f-closed\",\"title\":\"ClosedFav\",\"url\":\"https://closed.example.com/\"}]," +
+    "\"tabs\":[{\"id\":10,\"title\":\"Open Page\",\"url\":\"https://open.example.com/\",\"spaceId\":\"sp-work\"}]}"
     store.apply_snapshot(parse_snapshot_json(base_snap))
     t.run_for(250.0)
 
