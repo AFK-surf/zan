@@ -171,6 +171,7 @@ test "Windows protected full machine transaction verifies private PE, enforces A
       test_machine_install(world, root, m.version)
       Ok(0)
     },
+    mutex: "Global\\ZanTest-" + must_ok(io_result(rand::random_hex(w, 12))),
   }
   test_machine_install(w, root, "0.5.4")
   debug_assert(test_apply_input(w, cfg, "{}", src).is_err() && fs::lstat(w, mark).is_err(), "untrusted envelope")
