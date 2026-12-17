@@ -13,7 +13,7 @@ import json
 import os
 import sys
 
-OUTPUTS = ("updater", "updater_win", "installer", "ui", "browser", "leak_long", "sidebar_cold")
+OUTPUTS = ("updater", "updater_win", "installer", "ui", "browser", "leak_long", "patch_cold")
 
 # One definition for both --spec and the gate. Ready and draft PRs use the same updater checks.
 def job(output, *excluded):
@@ -33,7 +33,7 @@ JOBS = {
     "native-ui-win": job("ui", "pull_request"),
     "browser-mac": job("browser", "pull_request", "schedule"),
     "browser-win": job("browser", "pull_request", "schedule"),
-    "sidebar-cold-inputs": job("sidebar_cold"),
+    "patch-cold-check": job("patch_cold"),
 }
 
 
