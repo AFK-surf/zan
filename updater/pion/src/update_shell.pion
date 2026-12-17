@@ -1,0 +1,302 @@
+///| Layer A staging, launcher selection, and boot verification.
+import "crypto"
+import "fs"
+import "fs_ops"
+import "ioerr"
+import "json"
+import "os"
+import "proc"
+
+let MAX_SHELL_ARCHIVE_BYTES : Int64 = 33554432L
+let MAX_SHELL_BOOT_FAILURES : Int64 = 2L
+
+struct ActiveShell {
+  version : String
+  engine_version : String
+  sha256 : String
+  pending_verify : Bool
+  boot_failures : Int64
+  installed_at : String
+}
+
+fn active_shell_path(user_data : String) -> String { path_join(user_data, "shell-updates/active.json") }
+
+fn shell_version_dir(user_data : String) -> String { path_join(user_data, "shell-updates/versions") }
+
+fn with_shell_state_lock[T](w : World, user_data : String, action : () -> Result[T, String]) -> Result[T, String] {
+  let path = path_join(user_data, "shell-updates/state.lock")
+  // Launchers wait up to two seconds for a concurrent check or verification.
+  for attempt in 0..<100 {
+    if try_updater_lock(w, path)? is Some(lock) {
+      let result = action()
+      let closed = io_result(fs::close(w, lock))
+      let value = result?
+      closed?
+      return Ok(value)
+    }
+    if attempt < 99 { sleep_ms(w, 20) }
+  }
+  Err("shell update state is busy")
+}
+
+fn shell_boot_failures(fields : Array[json::JsonField]) -> Result[Int64, String] {
+  let mut failures = 0L
+  for field in fields {
+    if field.key == "bootFailures" {
+      match field.value {
+        json::JsonValue::JInt(count) => failures = count
+        _ => return Err("invalid shell bootFailures")
+      }
+    }
+  }
+  Ok(failures)
+}
+
+fn read_active_shell(w : World, user_data : String) -> Result[Option[ActiveShell], String] {
+  match read_optional_updater_file(w, active_shell_path(user_data))? {
+    None => Ok(None)
+    Some(raw) => {
+      let fields = parse_json_obj(raw)?
+      Ok(Some(ActiveShell::{
+        version: obj_str(fields, "version")?, engine_version: obj_str(fields, "engineVersion")?,
+        sha256: obj_str(fields, "sha256")?, pending_verify: obj_bool(fields, "pendingVerify")?,
+        boot_failures: shell_boot_failures(fields)?, installed_at: obj_str(fields, "installedAt")?,
+      }))
+    }
+  }
+}
+
+fn write_active_shell(user_data : String, active : ActiveShell) -> Result[Unit, String] {
+  let fields : Array[json::JsonField] = []
+  jf_s(fields, "version", active.version)
+  jf_s(fields, "engineVersion", active.engine_version)
+  jf_s(fields, "sha256", active.sha256)
+  fields.push(json::field("pendingVerify", json::JsonValue::JBool(active.pending_verify)))
+  jf_i(fields, "bootFailures", active.boot_failures)
+  jf_s(fields, "installedAt", active.installed_at)
+  mac_write_json(active_shell_path(user_data), json::stringify(json::JsonValue::JObj(fields)))
+}
+
+fn shell_is_eligible(version : String, engine : String, failures : Int64, bundle : BundleVersion) -> Bool {
+  engine == bundle.engine_version && failures < MAX_SHELL_BOOT_FAILURES &&
+  compare_semver(version, bundle.version) is Ok(1)
+}
+
+fn valid_shell_version_path(version : String) -> Result[Unit, String] {
+  if version.contains("/") { return Err("invalid shell version path") }
+  validate_bundle_path(version, false)
+}
+
+// Runs under the shell state lock. A differing or unreadable published tree
+// is replaced, and restored if the new tree cannot take its place.
+fn publish_shell_version(w : World, root : String, user_data : String, version : String) -> Result[Unit, String] {
+  let parent = shell_version_dir(user_data)
+  let dst = path_join(parent, version)
+  let first = match fs::rename_noreplace(w, root, dst) {
+    Ok(_) => return Ok(())
+    Err(e) => e.message
+  }
+  let staged = scan_bundle_tree(w, root, "")?
+  if scan_bundle_tree(w, dst, "") is Ok(existing) && existing.sha256 == staged.sha256 { return Ok(()) }
+  let old = io_result(fs::create_temp_dir(w, parent, ".zan-shell-old-*"))?
+  let previous = path_join(old, "previous")
+  if fs::rename(w, dst, previous) is Err(_) {
+    let _ = fs::remove_all(w, old)
+    return Err(first)
+  }
+  match fs::rename_noreplace(w, root, dst) {
+    Ok(_) => {
+      let _ = fs::remove_all(w, old)
+      Ok(())
+    }
+    Err(e) => {
+      let _ = fs::rename(w, previous, dst)
+      let _ = fs::remove_all(w, old)
+      Err(e.message)
+    }
+  }
+}
+
+fn stage_release_shell(
+  w : World, ctx : UpdateContext, release : Manifest, artifact : PlatformArtifact,
+  shell : ShellArtifact, base : String, effective : String,
+) -> Result[Unit, String] {
+  valid_shell_version_path(release.version)?
+  write_workflow_status(w, ctx, effective, UpdateState::Downloading,
+    version=release.version, layer="shell", total=shell.size)?
+  let downloaded = download_verified_artifact(w, base, shell.url, shell.sha256, shell.size)?
+  let result = install_shell_archive(w, ctx, release, artifact, shell, downloaded, effective)
+  let _ = fs::remove_file(w, downloaded)
+  result
+}
+
+// Checks hold check.lock, so leftovers from an interrupted stage can go.
+fn install_shell_archive(
+  w : World, ctx : UpdateContext, release : Manifest, artifact : PlatformArtifact,
+  shell : ShellArtifact, archive : String, effective : String,
+) -> Result[Unit, String] {
+  let parent = shell_version_dir(ctx.user_data)
+  fs_result(fs_ops::mkdir_p(parent, mode=448))?
+  mac_remove_unused_dirs(w, parent, ".zan-shell-")
+  let scratch = io_result(fs::create_temp_dir(w, parent, ".zan-shell-*"))?
+  let result = match unpack_shell_archive(archive, scratch) {
+    Ok(_) => with_shell_state_lock(w, ctx.user_data, fn() -> Result[Unit, String] {
+      publish_shell_version(w, scratch, ctx.user_data, release.version)?
+      write_active_shell(ctx.user_data, ActiveShell::{
+        version: release.version, engine_version: shell.engine_version, sha256: shell.sha256,
+        pending_verify: true, boot_failures: 0L, installed_at: format_updater_time(ctx.now)?,
+      })?
+      let message = "Update " + release.version + " ready (shell delta " + ((shell.size + 1023L) / 1024L).to_string() + " KB) · Quit and reopen Zan"
+      write_workflow_status(w, ctx, effective, UpdateState::StagedShell, version=release.version,
+        layer="shell", downloaded=shell.size, full_archive_bytes=artifact.archive.size, message=message)
+    })
+    Err(e) => Err(e)
+  }
+  let _ = fs::remove_all(w, scratch)
+  result
+}
+
+fn singleton_browser_alive(w : World, user_data : String) -> Bool {
+  let link = match fs_ops::readlink(path_join(user_data, "SingletonLock")) {
+    Ok(link) => link
+    Err(_) => return false
+  }
+  let dimensions = link.split("-")
+  if dimensions.length() < 2 { return false }
+  match parse_go_atoi(dimensions[dimensions.length() - 1]) {
+    Some(pid) if pid > 0L && pid <= 2147483647L => proc::pid_alive(w, pid.to_int())
+    _ => false
+  }
+}
+
+fn select_launcher_shell(
+  w : World, user_data : String, bundle : BundleVersion, bundled : String,
+) -> Result[(String, String), String] {
+  let active = match read_active_shell(w, user_data) {
+    Ok(Some(active)) => active
+    _ => return Ok((bundled, ""))
+  }
+  if active.engine_version != bundle.engine_version { return Ok((bundled, "")) }
+  if !(compare_semver(active.version, bundle.version) is Ok(1)) {
+    let _ = fs::remove_file(w, active_shell_path(user_data))
+    return Ok((bundled, ""))
+  }
+  if active.boot_failures >= MAX_SHELL_BOOT_FAILURES || valid_shell_version_path(active.version).is_err() {
+    return Ok((bundled, ""))
+  }
+  let src = path_join(shell_version_dir(user_data), active.version)
+  if !(fs_ops::lstat(path_join(src, "index.html")) is Ok(info) && info.kind is fs_ops::FileKind::File) {
+    return Ok((bundled, ""))
+  }
+  if active.pending_verify && !singleton_browser_alive(w, user_data) {
+    write_active_shell(user_data, ActiveShell::{ ..active, boot_failures: active.boot_failures + 1L })?
+    return Ok((src, active.version))
+  }
+  Ok((src, ""))
+}
+
+fn copy_shell_file(src : String, dest : String, e : BundleEntry) -> Result[Unit, String] {
+  let file = fs_result(fs_ops::read_under_nofollow(src, e.path, max_bytes=MAX_SHELL_ARCHIVE_BYTES + 1L))?
+  let hash = crypto::Sha256::new()
+  hash.update(file.data)
+  if file.size > MAX_SHELL_ARCHIVE_BYTES || hash.finalize_hex() != e.sha256 {
+    return Err("shell file hash mismatch: " + e.path)
+  }
+  fs_result(fs_ops::write_atomic_under_nofollow(dest, e.path, file.data, 384))
+}
+
+fn mirror_shell_status(w : World, user_data : String, runtime : String) -> Unit {
+  if fs::read_to_string(w, update_status_file(user_data)) is Ok(raw) {
+    let _ = fs_ops::write_atomic_under_nofollow(runtime, "update-status.json", raw.to_bytes(), 384)
+  }
+}
+
+fn materialize_shell_runtime(w : World, user_data : String, src : String) -> Result[String, String] {
+  let runtime = path_join(user_data, "shell-runtime")
+  let snap = scan_bundle_tree(w, src, "")?
+  let stamp = path_join(runtime, ".shell-tree-sha256")
+  if fs::read_to_string(w, stamp) is Ok(current) && trim_go_space(current) == snap.sha256 &&
+  fs_ops::lstat(path_join(runtime, "index.html")) is Ok(index) && index.kind is fs_ops::FileKind::File {
+    mirror_shell_status(w, user_data, runtime)
+    return Ok(runtime)
+  }
+  for e in snap.entries {
+    if e.kind is fs_ops::FileKind::Link || e.path == ".shell-tree-sha256" || e.path == "update-status.json" {
+      return Err("disallowed shell runtime path: " + e.path)
+    }
+  }
+  fs_result(fs_ops::mkdir_p(runtime, mode=448))?
+  // A rewrite interrupted below must not leave a stamp for the old tree.
+  match fs::remove_file(w, stamp) {
+    Ok(_) => ()
+    Err(e) => if !ioerr::is_not_found(e) { return Err(e.message) }
+  }
+  let expected : Map[String, Bool] = Map()
+  for e in snap.entries {
+    expected[e.path] = true
+    if e.kind is fs_ops::FileKind::Dir {
+      fs_result(fs_ops::ensure_dir_mode_under_nofollow(runtime, e.path, 448))?
+    } else {
+      copy_shell_file(src, runtime, e)?
+    }
+  }
+  for entry in fs_result(fs_ops::read_dir_under_nofollow(runtime, ""))? {
+    if !expected.contains(entry.name) && entry.name != ".shell-tree-sha256" && entry.name != "update-status.json" {
+      let _ = fs::remove_all(w, path_join(runtime, entry.name))
+    }
+  }
+  fs_result(fs_ops::write_atomic_under_nofollow(runtime, ".shell-tree-sha256", (snap.sha256 + "\n").to_bytes(), 384))?
+  mirror_shell_status(w, user_data, runtime)
+  Ok(runtime)
+}
+
+fn verify_launcher_shell_boot(
+  w : World, user_data : String, version : String, pid : Int, hold_ms : Int,
+) -> Result[Unit, String] {
+  if pid <= 0 || version == "" { return Err("verify-boot requires --pid and --shell-version") }
+  let exited = io_result(proc::pid_wait_exit(w, pid, hold_ms))?
+  with_shell_state_lock(w, user_data, fn() -> Result[Unit, String] {
+    record_launcher_shell_boot(w, user_data, version, exited)
+  })
+}
+
+fn record_launcher_shell_boot(w : World, user_data : String, version : String, exited : Bool) -> Result[Unit, String] {
+  let active = match read_active_shell(w, user_data) {
+    Ok(Some(active)) if active.version == version && active.pending_verify => active
+    _ => return Ok(())
+  }
+  if exited {
+    if active.boot_failures > 0L && singleton_browser_alive(w, user_data) {
+      write_active_shell(user_data, ActiveShell::{ ..active, boot_failures: active.boot_failures - 1L })?
+    }
+    return Ok(())
+  }
+  let previous = match read_optional_updater_file(w, update_status_file(user_data)) {
+    Ok(Some(raw)) => match parse_update_status(raw) { Ok(status) => Some(status), Err(_) => None }
+    _ => None
+  }
+  let now = format_updater_time(clock_now_ms(w) / 1000L)?
+  let mut status = UpdateStatus::{
+    state: "up_to_date", current_version: version, bundle_version: match previous { Some(p) => p.bundle_version, None => "" },
+    available_version: "", layer: "shell", downloaded_bytes: 0L, full_archive_bytes: 0L, total_bytes: 0L,
+    checked_at: now, message: "Updated to Zan " + version + ".",
+  }
+  if mac_read_pending(w, user_data) is Ok(Some(pending)) && compare_semver(pending.version, version) is Ok(1) {
+    // A higher staged app update stays visible, as in the Go updater.
+    let base = match previous {
+      Some(p) => p
+      None => UpdateStatus::{ ..status, state: "", layer: "", checked_at: "", message: "" }
+    }
+    status = UpdateStatus::{
+      ..base, state: "staged_app", current_version: version, available_version: pending.version,
+      layer: if pending.method != "" { pending.method } else { base.layer },
+      downloaded_bytes: if pending.downloaded_bytes > 0L { pending.downloaded_bytes } else { base.downloaded_bytes },
+      full_archive_bytes: if pending.full_archive_bytes > 0L { pending.full_archive_bytes } else { base.full_archive_bytes },
+      checked_at: if base.checked_at == "" { now } else { base.checked_at },
+    }
+  }
+  // Both copies must be written before pendingVerify clears, so a failed
+  // write leaves the verification retryable.
+  write_update_status(w, user_data, marshal_update_status(status))?
+  write_active_shell(user_data, ActiveShell::{ ..active, pending_verify: false, boot_failures: 0L })
+}

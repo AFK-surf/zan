@@ -60,6 +60,10 @@ fn dispatch(w : World, args : Array[String]) -> Result[String, String] {
     Ok(build_release_delta(w, args[2], args[3], args[4], args[5], args[6], args[7])? + "\n")
   } else if sub == "apply-delta" && n == 6 {
     Ok(apply_release_delta(w, args[2], args[3], args[4], args[5])? + "\n")
+  } else if sub == "extract-archive" && n == 5 && args[2] == "shell-tar.gz" {
+    io_result(fs::create_dir_all(w, args[4]))?
+    unpack_shell_archive(args[3], args[4])?
+    Ok("")
   } else if sub == "extract-archive" && n == 5 {
     let format = match args[2] {
       "tar.gz" => BundleArchive::TarGz

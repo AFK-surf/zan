@@ -173,38 +173,40 @@ fn mac_cleanup_check_artifacts(w : World, user_data : String, install : String) 
 }
 
 fn mac_finish_swap(w : World, user_data : String, pending : PendingAppUpdate) -> Result[Unit, String] {
-  let _ = fs::remove_file(w, path_join(user_data, "shell-updates/active.json"))
-  let checked_at = match time::Timestamp::from_second(clock_now_ms(w) / 1000L) {
-    Ok(t) => t.to_rfc3339()
-    Err(_) => return Err("invalid update status time")
-  }
-  let status = marshal_update_status(UpdateStatus::{
-    state: "up_to_date",
-    current_version: pending.version,
-    bundle_version: pending.version,
-    available_version: "",
-    layer: "",
-    downloaded_bytes: 0L,
-    full_archive_bytes: 0L,
-    total_bytes: 0L,
-    checked_at,
-    message: "Updated to Zan " + pending.version + ".",
-  })
-  mac_write_json(path_join(user_data, "updates/status.json"), status)?
-  let shell = path_join(user_data, "shell-runtime")
-  match fs::stat(w, shell) {
-    Ok(info) => if info.kind is fs::FileKind::Dir {
-      mac_write_json(path_join(shell, "update-status.json"), status)?
+  with_shell_state_lock(w, user_data, fn() -> Result[Unit, String] {
+    let _ = fs::remove_file(w, active_shell_path(user_data))
+    let checked_at = match time::Timestamp::from_second(clock_now_ms(w) / 1000L) {
+      Ok(t) => t.to_rfc3339()
+      Err(_) => return Err("invalid update status time")
     }
-    Err(_) => ()
-  }
-  let _ = fs::remove_file(w, mac_pending_path(user_data))
-  let staging_parent = path_dir(pending.staged_path)
-  if path_base(staging_parent).starts_with(".zan-release-") &&
-  mac_same_path(w, path_dir(staging_parent), mac_staging_root(user_data)) {
-    let _ = fs::remove_dir(w, staging_parent)
-  }
-  Ok(())
+    let status = marshal_update_status(UpdateStatus::{
+      state: "up_to_date",
+      current_version: pending.version,
+      bundle_version: pending.version,
+      available_version: "",
+      layer: "",
+      downloaded_bytes: 0L,
+      full_archive_bytes: 0L,
+      total_bytes: 0L,
+      checked_at,
+      message: "Updated to Zan " + pending.version + ".",
+    })
+    mac_write_json(path_join(user_data, "updates/status.json"), status)?
+    let shell = path_join(user_data, "shell-runtime")
+    match fs::stat(w, shell) {
+      Ok(info) => if info.kind is fs::FileKind::Dir {
+        mac_write_json(path_join(shell, "update-status.json"), status)?
+      }
+      Err(_) => ()
+    }
+    let _ = fs::remove_file(w, mac_pending_path(user_data))
+    let staging_parent = path_dir(pending.staged_path)
+    if path_base(staging_parent).starts_with(".zan-release-") &&
+    mac_same_path(w, path_dir(staging_parent), mac_staging_root(user_data)) {
+      let _ = fs::remove_dir(w, staging_parent)
+    }
+    Ok(())
+  })
 }
 
 fn mac_backup_old_bundle(w : World, parent : String, old_path : String) -> Unit {
