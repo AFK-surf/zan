@@ -246,7 +246,8 @@ jobs:
             .pion/out/pionc2
             .pion/out/qbe
             .pion/out/libpionrt.a
-          key: zan-pion-macos-arm64-${{ steps.deps.outputs.pion_rev }}
+            .pion/out/libpionrt_simd.a
+          key: zan-pion-simd-macos-arm64-${{ steps.deps.outputs.pion_rev }}
 
       - name: Install pinned macOS Pion toolchain
         if: steps.pion-cache.outputs.cache-hit != 'true'
@@ -271,7 +272,7 @@ jobs:
           sh .pion/scripts/build-runtime.sh --out-dir "$OUT_DIR" --cli
           gzip -dc .pion/bootstrap/pionc-seed.ssa.gz > "$TMP_DIR/pionc-seed.ssa"
           "$PION_QBE" -t arm64_apple --obj -o "$TMP_DIR/pionc0.o" "$TMP_DIR/pionc-seed.ssa"
-          cc "$TMP_DIR/pionc0.o" "$OUT_DIR/libpionrt_cli.a" -lm -lpthread -o "$TMP_DIR/pionc0"
+          cc "$TMP_DIR/pionc0.o" "$OUT_DIR/libpionrt_simd.a" "$OUT_DIR/libpionrt_cli.a" -lm -lpthread -o "$TMP_DIR/pionc0"
           PION_RT_LIB="$OUT_DIR/libpionrt_cli.a" "$TMP_DIR/pionc0" build -o "$OUT_DIR/pionc1" .pion/compiler/src/core .pion/compiler/src/cli
           PION_RT_LIB="$OUT_DIR/libpionrt_cli.a" "$TMP_DIR/pionc1" build -o "$OUT_DIR/pionc2" .pion/compiler/src/core .pion/compiler/src/cli
           rm -f "$OUT_DIR/pionc0" "$OUT_DIR/pionc1" "$OUT_DIR/libpionrt_cli.a"

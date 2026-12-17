@@ -60,7 +60,7 @@ esac
         else:
             files.update({"bin/pionc": b'#!/bin/sh\ntest "$1" = --version\n',
                           "bin/qbe": b'#!/bin/sh\ntest "$1" = -h\n',
-                          "lib/libpionrt.a": b"library"})
+                          "lib/libpionrt.a": b"library", "lib/libpionrt_simd.a": b"simd"})
             with tarfile.open(package, "w:gz") as archive:
                 for path, data in files.items():
                     if path != omit:
@@ -99,7 +99,7 @@ esac
     def test_macos(self):
         self.package(MAC)
         self.install(MAC, True)
-        for path in ("out/pionc2", "out/qbe", "out/libpionrt.a", "std/os/pion.toml"):
+        for path in ("out/pionc2", "out/qbe", "out/libpionrt.a", "out/libpionrt_simd.a", "std/os/pion.toml"):
             mode = stat.S_IMODE((self.dest / path).stat().st_mode)
             self.assertEqual(mode, 0o755 if path in ("out/pionc2", "out/qbe") else 0o644)
 
@@ -119,7 +119,7 @@ esac
         self.install(WIN)
 
     def test_incomplete_or_wrong_package(self):
-        for target, path in [(MAC, "lib/libpionrt.a"), (WIN, "share/pion/runtime/pion_rt.h"),
+        for target, path in [(MAC, "lib/libpionrt.a"), (MAC, "lib/libpionrt_simd.a"), (WIN, "share/pion/runtime/pion_rt.h"),
                              (MAC, "bin/qbe"), (WIN, "share/pion/std/os/pion.toml")]:
             with self.subTest(path=path):
                 self.package(target, omit=path)

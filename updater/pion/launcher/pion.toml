@@ -6,6 +6,7 @@ license = "MIT"
 [dependencies]
 zan_updater_core = { path = ".." }
 
-# No console window, as Go's -H=windowsgui.
+# No console window, as Go's -H=windowsgui; the Zan icon and VERSIONINFO.
 [link.windows]
 flags = ["-mwindows"]
+rc_sources = ["../res/launcher.rc"]

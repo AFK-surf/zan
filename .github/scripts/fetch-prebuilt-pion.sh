@@ -138,8 +138,11 @@ with tempfile.TemporaryDirectory(dir=dest.parent) as tmp:
         (root / "share/pion/runtime").rename(install / "runtime")
         runtime = [install / "runtime/pion_rt.c", install / "runtime/pion_rt.h"]
     else:
-        (root / "lib/libpionrt.a").rename(out / "libpionrt.a")
-        runtime = [out / "libpionrt.a"]
+        # pionc finds the SIMD runtime beside libpionrt.a; without it, it
+        # silently falls back to scalar code and a different cache key.
+        runtime = [out / "libpionrt.a", out / "libpionrt_simd.a"]
+        for library in runtime:
+            (root / "lib" / library.name).rename(library)
     for path in (compiler, backend, install / "std/os/pion.toml", *runtime):
         if not path.is_file() or not path.stat().st_size:
             sys.exit(f"Missing or empty Pion file {path.name}")

@@ -1,0 +1,34 @@
+// ZanLauncher.exe identity, as Go's winres writes it. Pion hashes only the
+// files beside this one, so its icon and version file must stay here.
+#include "zan_version.rci"
+
+1 ICON "zan.ico"
+
+1 VERSIONINFO
+FILEVERSION ZAN_VERSION_BIN
+PRODUCTVERSION ZAN_VERSION_BIN
+FILEFLAGSMASK 0x3F
+FILEFLAGS 0x0
+FILEOS 0x40004
+FILETYPE 0x1
+FILESUBTYPE 0x0
+BEGIN
+  BLOCK "StringFileInfo"
+  BEGIN
+    BLOCK "040904b0"
+    BEGIN
+      VALUE "CompanyName", "AFK-surf"
+      VALUE "FileDescription", "Zan"
+      VALUE "FileVersion", ZAN_VERSION_STR
+      VALUE "InternalName", "ZanLauncher"
+      VALUE "LegalCopyright", "Copyright AFK-surf contributors"
+      VALUE "OriginalFilename", "ZanLauncher.exe"
+      VALUE "ProductName", "Zan"
+      VALUE "ProductVersion", ZAN_VERSION_STR
+    END
+  END
+  BLOCK "VarFileInfo"
+  BEGIN
+    VALUE "Translation", 0x409, 1200
+  END
+END

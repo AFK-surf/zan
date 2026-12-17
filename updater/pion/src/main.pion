@@ -102,6 +102,8 @@ fn dispatch(w : World, args : Array[String]) -> Result[String, String] {
     let size = match parse_go_atoi(args[5]) { Some(size) => size, None => return Err("invalid download size") }
     let path = download_verified_artifact(w, args[2], args[3], args[4], size, allow_http=args[6] == "1")?
     Ok(path + "\n")
+  } else if sub == "inspect-delta" && n == 3 {
+    Ok(marshal_delta_manifest(read_delta_manifest(args[2])?))
   } else if sub == "hash-file" && n == 3 {
     let digest = hash_bundle_file(w, args[2])?
     Ok(digest.sha256 + " " + digest.size.to_string() + "\n")

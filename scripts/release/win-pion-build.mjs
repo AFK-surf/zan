@@ -1,0 +1,52 @@
+// Builds one of Zan's Pion Windows executables with the release version in the
+// VERSIONINFO that updater/pion/res links in next to the Zan icon.
+//
+// pionc compiles the package's .rc with the files beside it, so the version
+// is a file there (zan_version.rci). Each build writes it in a throwaway copy
+// of updater/pion: the checkout is never written to, and two builds of
+// different versions from one checkout cannot see each other's version.
+import { execFileSync } from "node:child_process";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+
+const scriptDir = path.dirname(fileURLToPath(import.meta.url));
+const pionDir = path.resolve(scriptDir, "..", "..", "updater", "pion");
+
+// zan_version.rci for a Zan version, as Go's winres reads one: the numeric
+// core becomes FILEVERSION a,b,c,0 and the whole version the string values.
+export function versionRci(version) {
+  const match = /^(\d+)\.(\d+)\.(\d+)(-[0-9A-Za-z.-]+)?$/.exec(version);
+  if (!match || match.slice(1, 4).some((part) => Number(part) > 0xffff)) {
+    throw new Error(`version ${JSON.stringify(version)} is not semver`);
+  }
+  const [major, minor, patch] = match.slice(1, 4).map(Number);
+  return `#define ZAN_VERSION_BIN ${major},${minor},${patch},0\n#define ZAN_VERSION_STR "${version}"\n`;
+}
+
+// pkg is a package directory under updater/pion, such as "launcher".
+export function buildWinPionExe({ pkg, out, version, pionc = process.env.PIONC || "pionc", run = execFileSync }) {
+  const rci = versionRci(version);
+  const target = path.resolve(out);
+  const work = fs.mkdtempSync(path.join(os.tmpdir(), "zan-win-pion-"));
+  try {
+    const copy = path.join(work, "pion");
+    fs.cpSync(pionDir, copy, { recursive: true });
+    fs.writeFileSync(path.join(copy, "res", "zan_version.rci"), rci);
+    // pionc creates the output exclusively when a package links resources.
+    fs.rmSync(target, { force: true });
+    run(pionc, ["build", "--locked", path.join(copy, pkg), "-o", target], { stdio: "inherit" });
+  } finally {
+    fs.rmSync(work, { recursive: true, force: true });
+  }
+}
+
+if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+  const [pkg, version, out] = process.argv.slice(2);
+  if (!pkg || !version || !out) {
+    console.error("usage: node scripts/release/win-pion-build.mjs <package> <version> <out.exe>");
+    process.exit(2);
+  }
+  buildWinPionExe({ pkg, out, version });
+}
