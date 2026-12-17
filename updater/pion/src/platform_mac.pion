@@ -1,0 +1,349 @@
+///| Offline macOS bundle application. The caller identifies the installation;
+///| the staged tree and Developer ID are checked again under apply.lock.
+import "fs"
+import "fs_ops"
+import "ioerr"
+import "os"
+import "proc"
+import "strs"
+import "time"
+
+pub enum MacApplyError {
+  Busy
+  Failed(String)
+}
+
+pub fn MacApplyError::message(self : MacApplyError) -> String {
+  match self {
+    Busy => "other processes are still running inside target app bundle"
+    Failed(reason) => reason
+  }
+}
+
+fn mac_path(w : World, path : String) -> String {
+  fs::canonicalize_existing(w, path).unwrap_or(clean_path_for(path, false))
+}
+
+fn mac_same_path(w : World, left : String, right : String) -> Bool {
+  left != "" && right != "" && mac_path(w, left) == mac_path(w, right)
+}
+
+fn mac_nonwritable_location(path : String) -> Bool {
+  path == "/Volumes" || path.starts_with("/Volumes/") || path.contains("/AppTranslocation/")
+}
+
+fn mac_check_writable(w : World, path : String) -> Result[Unit, String] {
+  let real = mac_path(w, path)
+  if mac_nonwritable_location(real) {
+    return Err("Zan is running from a disk image or read-only location. Move Zan.app to Applications and reopen to update.")
+  }
+  let parent = path_dir_for(real, false)
+  let file = match fs::create_temp(w, parent, ".zan-write-probe-*") {
+    Ok(file) => file
+    Err(_) => return Err("parent directory is not writable by current user: " + parent)
+  }
+  let _ = fs::close(w, file)
+  let _ = fs::remove_file(w, file.path)
+  Ok(())
+}
+
+fn mac_command(w : World, argv : Array[String]) -> Result[proc::Output, String] {
+  let output = io_result(proc::output(w, argv, proc::spawn_options(), proc::output_options()))?
+  if !output.status.success() {
+    return Err(path_base_for(argv[0], false) + " failed: " + trim_go_space(output.stderr.to_string()))
+  }
+  Ok(output)
+}
+
+fn mac_verify_tree(w : World, path : String, expected : String) -> Result[Unit, String] {
+  validate_sha256(expected)?
+  let digest = scan_bundle_tree(w, path, "darwin-arm64")?.sha256
+  if digest != expected {
+    return Err("staged treeSha256 mismatch: got " + digest + " want " + expected)
+  }
+  Ok(())
+}
+
+fn mac_has_signing_identity(text : String) -> Bool {
+  let mut team = false
+  let mut id = false
+  for line in text.split("\n") {
+    if line == "TeamIdentifier=D9AAN3VJK8" { team = true }
+    if line == "Identifier=surf.afk.zan" { id = true }
+  }
+  team && id
+}
+
+fn mac_verify_codesign(w : World, path : String) -> Result[Unit, String] {
+  let _ = mac_command(w, ["/usr/bin/codesign", "--verify", "--deep", "--strict", path])?
+  let info = mac_command(w, ["/usr/bin/codesign", "-dvv", path])?
+  if !mac_has_signing_identity(info.stderr.to_string() + "\n" + info.stdout.to_string()) {
+    return Err("staged app has an unexpected TeamIdentifier or Identifier")
+  }
+  Ok(())
+}
+
+pub fn verify_mac_staged_app(w : World, path : String, expected_sha : String) -> Result[Unit, String] {
+  mac_verify_tree(w, path, expected_sha)?
+  mac_verify_codesign(w, path)
+}
+
+fn mac_inside_root(path : String, root : String) -> Bool {
+  path == root || path.starts_with(root + "/")
+}
+
+fn mac_bundle_processes(ps : String, roots : Array[String], excluded : Array[Int]) -> Array[Int] {
+  let result : Array[Int] = []
+  for raw in ps.split("\n") {
+    let line = trim_go_space(raw)
+    let split = strs::index_of_any(line, " \t")
+    if split <= 0 { continue }
+    let pid = match parse_go_atoi(line.slice(0, split)) {
+      Some(n) => if n > 0L && n <= 2147483647L { n.to_int() } else { continue }
+      None => continue
+    }
+    if excluded.contains(pid) { continue }
+    let command = trim_go_space(line.slice(split, line.length()))
+    for root in roots {
+      if mac_inside_root(command, root) {
+        result.push(pid)
+        break
+      }
+    }
+  }
+  result
+}
+
+fn mac_bundle_busy(w : World, pending : PendingAppUpdate, running : String, excluded : Array[Int]) -> Result[Bool, String] {
+  let roots : Array[String] = []
+  for path in [pending.install_path, pending.running_bundle_path, running] {
+    if path != "" {
+      let root = mac_path(w, path)
+      if !roots.contains(root) { roots.push(root) }
+    }
+  }
+  let output = mac_command(w, ["/bin/ps", "-axo", "pid=,comm="])?
+  Ok(mac_bundle_processes(output.stdout.to_string(), roots, excluded).length() > 0)
+}
+
+fn mac_pending_path(user_data : String) -> String {
+  path_join(path_join(user_data, "updates"), "pending.json")
+}
+
+fn mac_read_pending(w : World, user_data : String) -> Result[Option[PendingAppUpdate], String] {
+  match fs::read_to_string(w, mac_pending_path(user_data)) {
+    Ok(text) => Ok(Some(parse_pending_app_update(text)?))
+    Err(e) => if ioerr::is_not_found(e) { Ok(None) } else { Err(e.message) }
+  }
+}
+
+fn mac_write_json(path : String, contents : String) -> Result[Unit, String] {
+  fs_result(fs_ops::write_file_atomic(path, (contents + "\n").to_bytes(), mode=384))
+}
+
+fn mac_finish_swap(w : World, user_data : String, pending : PendingAppUpdate) -> Result[Unit, String] {
+  let _ = fs::remove_file(w, path_join(user_data, "shell-updates/active.json"))
+  let checked_at = match time::Timestamp::from_second(clock_now_ms(w) / 1000L) {
+    Ok(t) => t.to_rfc3339()
+    Err(_) => return Err("invalid update status time")
+  }
+  let status = marshal_update_status(UpdateStatus::{
+    state: "up_to_date",
+    current_version: pending.version,
+    bundle_version: pending.version,
+    available_version: "",
+    layer: "",
+    downloaded_bytes: 0L,
+    full_archive_bytes: 0L,
+    total_bytes: 0L,
+    checked_at,
+    message: "Updated to Zan " + pending.version + ".",
+  })
+  mac_write_json(path_join(user_data, "updates/status.json"), status)?
+  let shell = path_join(user_data, "shell-runtime")
+  match fs::stat(w, shell) {
+    Ok(info) => if info.kind is fs::FileKind::Dir {
+      mac_write_json(path_join(shell, "update-status.json"), status)?
+    }
+    Err(_) => ()
+  }
+  let _ = fs::remove_file(w, mac_pending_path(user_data))
+  Ok(())
+}
+
+fn mac_backup_old_bundle(w : World, parent : String, old_path : String) -> Unit {
+  match fs::create_temp_dir(w, parent, ".Zan.app.backup-*") {
+    Ok(backup) => {
+      if fs::rename(w, old_path, path_join(backup, "Zan.app")) is Err(_) {
+        let _ = fs::remove_dir(w, backup)
+      }
+    }
+    Err(_) => ()
+  }
+}
+
+fn mac_require_idle(w : World, pending : PendingAppUpdate, running : String, excluded : Array[Int]) -> Result[Unit, MacApplyError] {
+  match mac_bundle_busy(w, pending, running, excluded) {
+    Ok(false) => Ok(())
+    Ok(true) => Err(MacApplyError::Busy)
+    Err(e) => Err(MacApplyError::Failed(e))
+  }
+}
+
+fn mac_installed_tree_matches(w : World, pending : PendingAppUpdate) -> Bool {
+  match scan_bundle_tree(w, pending.install_path, "darwin-arm64", installed=true) {
+    Ok(tree) => tree.sha256 == pending.tree_sha256
+    Err(_) => false
+  }
+}
+
+fn mac_apply_io[T](result : Result[T, String]) -> Result[T, MacApplyError] {
+  match result { Ok(value) => Ok(value), Err(e) => Err(MacApplyError::Failed(e)) }
+}
+
+fn mac_apply_locked(
+  w : World,
+  user_data : String,
+  pending : PendingAppUpdate,
+  caller_pid : Int,
+  running : String,
+  require_signing : Bool,
+) -> Result[Unit, MacApplyError] {
+  let install = pending.install_path
+  let staged = pending.staged_path
+  let install_real = mac_path(w, install)
+  let staged_real = mac_path(w, staged)
+  if !install.starts_with("/") || !staged.starts_with("/") ||
+  mac_inside_root(install_real, staged_real) || mac_inside_root(staged_real, install_real) {
+    return Err(MacApplyError::Failed("invalid staged or installed bundle path"))
+  }
+  if pending.swapped {
+    return mac_apply_io(mac_finish_swap(w, user_data, pending))
+  }
+  mac_apply_io(mac_check_writable(w, install))?
+  let excluded = [os::pid(w), caller_pid]
+  mac_require_idle(w, pending, running, excluded)?
+  // On the same volume the old bundle can still occupy staged_path if the
+  // helper stopped immediately after the exchange. Its digest distinguishes
+  // this state from an un-applied update without relying on a transient file.
+  if mac_verify_tree(w, staged, pending.tree_sha256) is Err(failed) {
+    if mac_installed_tree_matches(w, pending) {
+      mac_backup_old_bundle(w, path_dir(install), staged)
+      return mac_apply_io(mac_finish_swap(w, user_data, pending))
+    }
+    return Err(MacApplyError::Failed(failed))
+  }
+  if require_signing { mac_apply_io(mac_verify_codesign(w, staged))? }
+  let parent = path_dir(install)
+  let staged_info = mac_apply_io(io_result(fs::stat(w, staged)))?
+  let parent_info = mac_apply_io(io_result(fs::stat(w, parent)))?
+  let same_volume = staged_info.dev == parent_info.dev
+  // Across volumes the staged tree stays intact during the exchange. Detect
+  // a completed exchange on retry before copying and swapping it again.
+  if !same_volume && mac_installed_tree_matches(w, pending) {
+    let _ = fs::remove_all(w, staged)
+    return mac_apply_io(mac_finish_swap(w, user_data, pending))
+  }
+  let scratch = if same_volume { "" } else {
+    mac_apply_io(io_result(fs::create_temp_dir(w, parent, ".Zan.app.swap-*")))?
+  }
+  let candidate = if same_volume { staged } else { path_join(scratch, "Zan.app") }
+  let exchanged = mac_exchange_candidate(w, pending, candidate, same_volume, running, excluded, require_signing)
+  match exchanged {
+    Err(e) => {
+      if scratch != "" { let _ = fs::remove_all(w, scratch) }
+      return Err(e)
+    }
+    Ok(_) => ()
+  }
+  let _ = mac_write_json(mac_pending_path(user_data), marshal_pending_app_update(PendingAppUpdate::{ ..pending, swapped: true }))
+  mac_backup_old_bundle(w, parent, candidate)
+  if !same_volume {
+    let _ = fs::remove_dir(w, scratch)
+    let _ = fs::remove_all(w, staged)
+  }
+  mac_apply_io(mac_finish_swap(w, user_data, pending))
+}
+
+fn mac_exchange_candidate(
+  w : World,
+  pending : PendingAppUpdate,
+  candidate : String,
+  same_volume : Bool,
+  running : String,
+  excluded : Array[Int],
+  require_signing : Bool,
+) -> Result[Unit, MacApplyError] {
+  if !same_volume {
+    let _ = mac_apply_io(mac_command(w, ["/usr/bin/ditto", pending.staged_path, candidate]))?
+    mac_apply_io(mac_verify_tree(w, candidate, pending.tree_sha256))?
+    if require_signing { mac_apply_io(mac_verify_codesign(w, candidate))? }
+  }
+  mac_apply_io(fs_result(fs_ops::chmod(candidate, 493)))? // 0755
+  mac_require_idle(w, pending, running, excluded)?
+  mac_apply_io(io_result(fs::rename_exchange(w, candidate, pending.install_path)))
+}
+
+fn mac_apply_pending(
+  w : World,
+  user_data : String,
+  expected_install : String,
+  caller_pid : Int,
+  running : String,
+  require_signing : Bool,
+) -> Result[Unit, MacApplyError] {
+  let apply_path = path_join(user_data, "updates/apply.lock")
+  let lock = match mac_apply_io(try_updater_lock(w, apply_path))? {
+    Some(lock) => lock
+    None => return Err(MacApplyError::Busy)
+  }
+  let result = match mac_read_pending(w, user_data) {
+    Ok(Some(pending)) => {
+      if !mac_same_path(w, expected_install, pending.install_path) {
+        Err(MacApplyError::Failed("pending update targets another installation"))
+      } else {
+        mac_apply_locked(w, user_data, pending, caller_pid, running, require_signing)
+      }
+    }
+    Ok(None) => Ok(())
+    Err(e) => Err(MacApplyError::Failed(e))
+  }
+  let _ = fs::close(w, lock)
+  result
+}
+
+pub fn apply_mac_update(w : World, user_data : String, install : String, caller_pid : Int, running : String) -> Result[Unit, MacApplyError] {
+  mac_apply_pending(w, user_data, install, caller_pid, running, true)
+}
+
+pub fn watch_mac_update(
+  w : World,
+  user_data : String,
+  install : String,
+  watch_pid : Int,
+  timeout_ms : Int,
+) -> Result[Unit, MacApplyError] {
+  let deadline = proc::monotonic_ms(w) + timeout_ms.to_int64()
+  let lock_path = path_join(user_data, "updates/relaunch.lock")
+  let self_pid = os::pid(w)
+  while proc::monotonic_ms(w) < deadline {
+    let pending = match mac_apply_io(mac_read_pending(w, user_data))? {
+      Some(pending) => pending
+      None => return Ok(())
+    }
+    if !mac_same_path(w, install, pending.install_path) { return Ok(()) }
+    if watch_pid > 0 && proc::pid_alive(w, watch_pid) {
+      let _ = proc::pid_wait_exit(w, watch_pid, 250)
+      continue
+    }
+    let owner = mac_apply_io(updater_lock_owner(w, lock_path))?
+    if watch_pid > 0 && owner is Some(_) { return Ok(()) }
+    let excluded = match owner { Some(pid) => [self_pid, pid], None => [self_pid] }
+    if !mac_bundle_busy(w, pending, "", excluded).unwrap_or(true) {
+      if mac_apply_io(updater_lock_owner(w, lock_path))? is Some(_) { return Ok(()) }
+      return apply_mac_update(w, user_data, install, 0, "")
+    }
+    sleep_ms(w, 250)
+  }
+  Err(MacApplyError::Busy)
+}

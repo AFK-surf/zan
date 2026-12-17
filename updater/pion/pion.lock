@@ -28,3 +28,10 @@ git = "https://github.com/AFK-surf/pion-packages.git"
 ref = "rev:dd407b1af28bd711c633ba11795def5af1c72439"
 rev = "dd407b1af28bd711c633ba11795def5af1c72439"
 subdir = "packages/strs"
+
+[[package]]
+name = "time"
+git = "https://github.com/AFK-surf/pion-packages.git"
+ref = "rev:dd407b1af28bd711c633ba11795def5af1c72439"
+rev = "dd407b1af28bd711c633ba11795def5af1c72439"
+subdir = "packages/time"

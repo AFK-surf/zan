@@ -63,6 +63,20 @@ fn dispatch(w : World, args : Array[String]) -> Result[String, String] {
     Ok(scan_bundle_tree(w, args[2], args[3])?.sha256 + "\n")
   } else if sub == "tree-hash-installed" && n == 4 {
     Ok(scan_bundle_tree(w, args[2], args[3], installed=true)?.sha256 + "\n")
+  } else if sub == "lock-owner" && n == 3 {
+    match updater_lock_owner(w, args[2])? {
+      Some(pid) => Ok(pid.to_string() + "\n")
+      None => Ok("unlocked\n")
+    }
+  } else if (sub == "lock-hold" || sub == "lock-try") && n == 3 {
+    match try_updater_lock(w, args[2], publish_pid=true)? {
+      None => Ok("busy\n")
+      Some(lock) => {
+        let outcome = if sub == "lock-hold" { wait_for_lock_fixture(w) } else { Ok("free\n") }
+        let _ = fs::close(w, lock)
+        outcome
+      }
+    }
   } else if sub == "envelope-roundtrip" && n == 3 {
     Ok(marshal_envelope(parse_envelope(read_text(w, args[2])?)?))
   } else if sub == "state-roundtrip" && n == 4 {
@@ -85,6 +99,12 @@ fn dispatch(w : World, args : Array[String]) -> Result[String, String] {
   } else {
     Err("unknown or invalid arguments for subcommand: " + sub)
   }
+}
+
+fn wait_for_lock_fixture(w : World) -> Result[String, String] {
+  io_result(os::stdout_write_str(w, os::pid(w).to_string() + "\n"))?
+  let _ = io_result(os::stdin_read(w, 1))?
+  Ok("")
 }
 
 pub fn main(w : World) -> Int {

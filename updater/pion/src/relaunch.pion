@@ -1,0 +1,123 @@
+///| macOS helper used after the browser has committed to quit.
+import "fs"
+import "json"
+import "os"
+import "proc"
+
+pub struct MacRelaunchOptions {
+  pub user_data : String
+  pub wait_pid : Int
+  pub target : String
+  pub running_bundle_dir : String
+  pub timeout_ms : Int
+}
+
+fn mac_relaunch_install(w : World, target : String, pending : PendingAppUpdate) -> Option[String] {
+  if target.contains("/AppTranslocation/") {
+    if !mac_same_path(w, pending.running_bundle_path, target) ||
+    !pending.install_path.starts_with("/") || mac_nonwritable_location(pending.install_path) {
+      return None
+    }
+    return match fs::stat(w, pending.install_path) {
+      Ok(info) => if info.kind is fs::FileKind::Dir { Some(pending.install_path) } else { None }
+      Err(_) => None
+    }
+  }
+  if mac_same_path(w, pending.install_path, target) { Some(target) } else { None }
+}
+
+fn mac_launch_target(w : World, target : String, user_data : String) -> Result[Unit, String] {
+  let user_arg = "--user-data-dir=" + user_data
+  if target.ends_with(".app") {
+    let args = ["/usr/bin/open", "-n", target]
+    if user_data != "" { args.push("--args"); args.push(user_arg) }
+    let _ = mac_command(w, args)?
+  } else {
+    let args = [target]
+    if user_data != "" { args.push(user_arg) }
+    let _ = io_result(proc::spawn_detached(w, args, proc::spawn_options()))?
+  }
+  Ok(())
+}
+
+fn mac_completed_relaunch(w : World, path : String, pid : Int) -> Bool {
+  if pid <= 0 || proc::pid_alive(w, pid) { return false }
+  match read_text(w, path) {
+    Ok(text) => match parse_json_obj(text) {
+      Ok(fields) => {
+        let age = clock_now_ms(w) / 1000L - obj_i64(fields, "completedAtUnix").unwrap_or(0L)
+        obj_i64(fields, "waitPid").unwrap_or(0L) == pid.to_int64() && age >= -5L && age <= 3600L
+      }
+      Err(_) => false
+    }
+    Err(_) => false
+  }
+}
+
+fn mac_write_completed_relaunch(w : World, path : String, pid : Int) -> Result[Unit, String] {
+  let fields : Array[json::JsonField] = []
+  jf_i(fields, "waitPid", pid.to_int64())
+  jf_i(fields, "completedAtUnix", clock_now_ms(w) / 1000L)
+  mac_write_json(path, json::stringify(json::JsonValue::JObj(fields)))
+}
+
+fn mac_relaunch_apply(w : World, opts : MacRelaunchOptions) -> String {
+  let deadline = proc::monotonic_ms(w) + 10000L
+  while true {
+    let pending = match mac_read_pending(w, opts.user_data) {
+      Ok(Some(pending)) => pending
+      _ => return opts.target
+    }
+    let install = match mac_relaunch_install(w, opts.target, pending) {
+      Some(install) => install
+      None => return opts.target
+    }
+    match apply_mac_update(w, opts.user_data, install, 0, opts.running_bundle_dir) {
+      Ok(_) => return install
+      Err(e) => {
+        if e is MacApplyError::Busy && proc::monotonic_ms(w) < deadline {
+          sleep_ms(w, 100)
+          continue
+        }
+        let _ = os::stderr_write_str(w, "zan-updater relaunch: apply pending failed: " + e.message() + "\n")
+      }
+    }
+    // Go also launches the current installation if application fails.
+    return opts.target
+  }
+  opts.target
+}
+
+fn mac_relaunch_locked(w : World, opts : MacRelaunchOptions) -> Result[Unit, String] {
+  let done = path_join(opts.user_data, "updates/relaunch-done.json")
+  if opts.user_data != "" && mac_completed_relaunch(w, done, opts.wait_pid) { return Ok(()) }
+  if opts.wait_pid > 0 {
+    let timeout = if opts.timeout_ms > 0 { opts.timeout_ms } else { 30000 }
+    if !io_result(proc::pid_wait_exit(w, opts.wait_pid, timeout))? {
+      return Err("timed out waiting for pid " + opts.wait_pid.to_string() + " to exit")
+    }
+  }
+  let target = if opts.user_data == "" { opts.target } else { mac_relaunch_apply(w, opts) }
+  mac_launch_target(w, target, opts.user_data)?
+  if opts.user_data != "" && opts.wait_pid > 0 {
+    let _ = mac_write_completed_relaunch(w, done, opts.wait_pid)
+  }
+  Ok(())
+}
+
+pub fn relaunch_mac(w : World, opts : MacRelaunchOptions) -> Result[Unit, String] {
+  if !opts.target.starts_with("/") {
+    return Err("relaunch requires an absolute --target path")
+  }
+  let _ = io_result(fs::stat(w, opts.target))?
+  if opts.user_data == "" { return mac_relaunch_locked(w, opts) }
+  let lock_path = path_join(opts.user_data, "updates/relaunch.lock")
+  match try_updater_lock(w, lock_path, publish_pid=true)? {
+    None => Ok(())
+    Some(lock) => {
+      let result = mac_relaunch_locked(w, opts)
+      let _ = fs::close(w, lock)
+      result
+    }
+  }
+}
