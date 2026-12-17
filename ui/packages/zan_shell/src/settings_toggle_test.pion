@@ -9,11 +9,12 @@ fn toggle_snapshot(dark : Bool) -> String {
   "{\"windowId\":\"w-toggle\",\"darkMode\":\{dark},\"activeProfileId\":\"A\",\"activeSpaceId\":\"spA\",\"activeTabId\":1,\"topToolbarVisible\":false,\"sidebarExpandOnHover\":true,\"spaces\":[{\"id\":\"spA\",\"name\":\"Work\",\"profileId\":\"A\"}],\"tabs\":[{\"id\":1,\"title\":\"Docs\",\"url\":\"https://docs.example/\",\"spaceId\":\"spA\"}],\"overlay\":{\"open\":true,\"seq\":1,\"intent\":\"settings\",\"scope\":\"all\",\"initialQuery\":\"\"}}"
 }
 
-/// The grounds of the switch tracks drawn in the last frame (38 by 22, fully round), left to right then top down.
+/// The grounds of the switch tracks drawn in the last frame (38 by 22, fully round, with a fill: not the switch's
+/// unfilled frame the track lies in), left to right then top down.
 fn toggle_tracks(t : ui::Tester) -> Array[Int64] {
   let out : Array[Int64] = []
   for d in t.drawn() {
-    if d.w == 38.0 && d.h == 22.0 && d.radius == 11.0 {
+    if d.w == 38.0 && d.h == 22.0 && d.radius == 11.0 && (d.ground & 0xFFL) != 0L {
       out.push(d.ground)
     }
   }
