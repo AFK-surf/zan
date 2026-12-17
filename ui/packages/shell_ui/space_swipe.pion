@@ -370,15 +370,93 @@ fn build_space_page_drawn(
         })
       }, t.title, fn() { if t.unloaded || t.discarded { dimmed() } else { shell_frame_ink(model.dark()) } }, edge + indent + SP_8 + 4.0 / 3.0, SP_10, 400)
     }
+    let by_id : Map[String, (ShellFolderItem, Array[ShellTabItem])] = Map::new()
+    let children : Map[String, Array[String]] = Map::new()
     for f in content.folders {
-      let (folder, tabs) = f
-      row(fn(r) {
-        let _ = shell_folder_icon(r, fn() { shell_sidebar_accent(model) }, model.dark, fn(_n) { if folder.collapsed { 0.0 } else { 1.0 } })
-      }, folder.name, fn() { shell_frame_ink(model.dark()) }, edge + SP_2, SP_4, 600)
-      if !folder.collapsed {
-        for t in tabs {
-          tab(t, SHELL_FOLDER_INDENT)
+      by_id.set(f.0.id, f)
+    }
+    let roots : Array[String] = []
+    for f in content.folders {
+      let fl = f.0
+      if fl.parent_id != "" && fl.parent_id != fl.id && by_id.get(fl.parent_id) is Some(_) {
+        match children.get(fl.parent_id) {
+          Some(list) => list.push(fl.id)
+          None => children.set(fl.parent_id, [fl.id])
         }
+      } else {
+        roots.push(fl.id)
+      }
+    }
+    let seen : Map[String, Bool] = Map::new()
+    let stack : Array[(String, Int, Int)] = []
+    let mut ri = roots.length()
+    while ri > 0 {
+      ri -= 1
+      stack.push((roots[ri], 0, 0))
+    }
+    let drain = fn() {
+      while stack.length() > 0 {
+        match stack.pop() {
+          Some((fid, depth, phase)) => {
+            if phase == 1 {
+              if by_id.get(fid) is Some((_, tabs)) {
+                let clamped = if depth > SHELL_FOLDER_MAX_DEPTH { SHELL_FOLDER_MAX_DEPTH } else { depth }
+                let tab_ind = (clamped + 1).to_double() * SHELL_FOLDER_INDENT
+                for t in tabs {
+                  tab(t, tab_ind)
+                }
+              }
+            } else if seen.get(fid) is None && depth <= 16 {
+              if by_id.get(fid) is Some((folder, _)) {
+                seen.set(fid, true)
+                let clamped = if depth > SHELL_FOLDER_MAX_DEPTH { SHELL_FOLDER_MAX_DEPTH } else { depth }
+                let ind = clamped.to_double() * SHELL_FOLDER_INDENT
+                row(fn(r) {
+                  let _ = shell_folder_icon(r, fn() { shell_sidebar_accent(model) }, model.dark, fn(_n) { if folder.collapsed { 0.0 } else { 1.0 } })
+                }, folder.name, fn() { shell_frame_ink(model.dark()) }, edge + ind + SP_2, SP_4, 600)
+                if folder.collapsed {
+                  let hide_stack : Array[String] = [fid]
+                  while hide_stack.length() > 0 {
+                    match hide_stack.pop() {
+                      Some(hid) => match children.get(hid) {
+                        Some(kids) => {
+                          for k in kids {
+                            if seen.get(k) is None {
+                              seen.set(k, true)
+                              hide_stack.push(k)
+                            }
+                          }
+                        }
+                        None => ()
+                      }
+                      None => ()
+                    }
+                  }
+                } else {
+                  stack.push((fid, depth, 1))
+                  match children.get(fid) {
+                    Some(kids) => {
+                      let mut ki = kids.length()
+                      while ki > 0 {
+                        ki -= 1
+                        stack.push((kids[ki], depth + 1, 0))
+                      }
+                    }
+                    None => ()
+                  }
+                }
+              }
+            }
+          }
+          None => ()
+        }
+      }
+    }
+    drain()
+    for f in content.folders {
+      if seen.get(f.0.id) is None {
+        stack.push((f.0.id, 0, 0))
+        drain()
       }
     }
     for t in content.pinned {

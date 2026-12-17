@@ -163,7 +163,7 @@ pub fn zan_space_page(store : SidebarStore, sid : String) -> shell_ui::ShellSpac
     if mine(fl.space_id) {
       let tabs : Array[shell_ui::ShellTabItem] = []
       held[fl.id] = tabs
-      folders.push((shell_ui::ShellFolderItem::{ id: fl.id, name: fl.name, collapsed: fl.collapsed }, tabs))
+      folders.push((shell_ui::ShellFolderItem::{ id: fl.id, name: fl.name, collapsed: fl.collapsed, parent_id: fl.parent_id }, tabs))
     }
   }
   let pinned : Array[shell_ui::ShellTabItem] = []
@@ -324,6 +324,7 @@ pub fn zan_store_to_shell_model(
         id: fl.id,
         name: fl.name,
         collapsed: fl.collapsed,
+        parent_id: fl.parent_id,
       })
     }
     out
@@ -342,6 +343,7 @@ pub fn zan_store_to_shell_model(
           id: fl.id,
           name: fl.name,
           collapsed: fl.collapsed,
+          parent_id: fl.parent_id,
         })
       }
       None => None
@@ -1101,23 +1103,35 @@ fn zan_submit_new_folder(store : SidebarStore, raw : String) -> Unit {
   }
   store.status_notice.set("")
   let eff_sp = zan_effective_space_id(store.snapshot.untracked())
-  if eff_sp != "" && eff_sp != "default" {
-    (store.invoke)("createFolder", json_obj_str2("name", trimmed, "spaceId", eff_sp))
-  } else {
-    (store.invoke)("createFolder", json_obj_str("name", trimmed))
-  }
+  let parent_id = store.new_folder_parent_id.untracked()
+  (store.invoke)("createFolder", json_obj_create_folder(trimmed, eff_sp, parent_id))
 }
 
 ///| The inline New Folder field at the top of the tabs, its keys given to it; the Library and the other creators shut.
 fn zan_open_new_folder(store : SidebarStore) -> Unit {
   store.library_open.set(false)
   zan_close_inline_creators(store)
+  store.new_folder_parent_id.set("")
+  store.new_folder_open.set(true)
+  store.new_folder_field.focus()
+}
+
+///| Opens the inline folder creator targeting `parent_fid` as the new subfolder's parent.
+fn zan_open_new_subfolder(store : SidebarStore, parent_fid : String) -> Unit {
+  store.library_open.set(false)
+  zan_close_inline_creators(store)
+  store.new_folder_parent_id.set(parent_fid)
   store.new_folder_open.set(true)
   store.new_folder_field.focus()
 }
 
 fn zan_close_inline_creators(store : SidebarStore) -> Unit {
-  if store.new_folder_open.untracked() { store.new_folder_open.set(false); store.new_folder_field.set(""); store.status_notice.set("") }
+  if store.new_folder_open.untracked() {
+    store.new_folder_open.set(false)
+    store.new_folder_parent_id.set("")
+    store.new_folder_field.set("")
+    store.status_notice.set("")
+  }
   if store.new_space_open.untracked() { zan_close_new_space(store) }
   zan_create_space_abort(store)
 }
@@ -1147,6 +1161,7 @@ fn build_sidebar_folder_slots(sb : view::View, store : SidebarStore) -> Unit {
           return true
         }
         store.new_folder_open.set(false)
+        store.new_folder_parent_id.set("")
         store.new_folder_field.set("")
         store.status_notice.set("")
         true
@@ -1189,13 +1204,14 @@ fn build_sidebar_folder_slots(sb : view::View, store : SidebarStore) -> Unit {
         fn() { "Cancel" },
         fn() {
           store.new_folder_open.set(false)
+          store.new_folder_parent_id.set("")
           store.new_folder_field.set("")
           store.status_notice.set("")
         },
       )
       sidebar_flat_footer_btn(
         acts,
-        fn() { "Create Folder" },
+        fn() { if store.new_folder_parent_id.get() != "" { "Create Subfolder" } else { "Create Folder" } },
         fn() { zan_submit_new_folder(store, store.new_folder_field.text()) },
       )
     })

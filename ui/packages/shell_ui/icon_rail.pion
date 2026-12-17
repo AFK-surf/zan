@@ -75,16 +75,100 @@ fn rail_push_tabs(out : Array[RailGroup], tabs : Array[ShellTabItem]) -> Unit {
 fn rail_pinned_groups(model : ShellModel) -> Array[RailGroup] {
   let out : Array[RailGroup] = []
   let active = model.active_tab_id()
-  for f in model.folders() {
-    out.push(RailGroup::{ key: "folder:" + f.id, folder: f.id, ids: [] })
-    let tabs = (model.folder_tabs)(f.id)
-    let kept : Array[ShellTabItem] = []
-    for t in tabs {
-      if !f.collapsed || t.id == active {
-        kept.push(t)
+  let active_folder = match model.tab_by_id(active) {
+    Some(t) => t.folder_id
+    None => ""
+  }
+  let folders = model.folders()
+  let by_id : Map[String, ShellFolderItem] = Map::new()
+  let children : Map[String, Array[ShellFolderItem]] = Map::new()
+  for f in folders {
+    by_id.set(f.id, f)
+  }
+  let roots : Array[ShellFolderItem] = []
+  for f in folders {
+    if f.parent_id != "" && f.parent_id != f.id && by_id.get(f.parent_id) is Some(_) {
+      match children.get(f.parent_id) {
+        Some(list) => list.push(f)
+        None => children.set(f.parent_id, [f])
+      }
+    } else {
+      roots.push(f)
+    }
+  }
+  let collapsed_active_root = if active_folder != "" {
+    shell_root_most_collapsed_ancestor(fn(fid) { by_id.get(fid) }, active_folder)
+  } else {
+    ""
+  }
+  let seen : Map[String, Bool] = Map::new()
+  let stack : Array[(ShellFolderItem, Int, Int)] = []
+  let mut ri = roots.length()
+  while ri > 0 {
+    ri -= 1
+    stack.push((roots[ri], 0, 0))
+  }
+  let drain = fn() {
+    while stack.length() > 0 {
+      match stack.pop() {
+        Some((f, depth, phase)) => {
+          if phase == 1 {
+            rail_push_tabs(out, (model.folder_tabs)(f.id))
+          } else if seen.get(f.id) is None && depth <= 16 {
+            seen.set(f.id, true)
+            out.push(RailGroup::{ key: "folder:" + f.id, folder: f.id, ids: [] })
+            if f.collapsed {
+              let hide_stack : Array[String] = [f.id]
+              while hide_stack.length() > 0 {
+                match hide_stack.pop() {
+                  Some(hid) => match children.get(hid) {
+                    Some(kids) => {
+                      for k in kids {
+                        if seen.get(k.id) is None {
+                          seen.set(k.id, true)
+                          hide_stack.push(k.id)
+                        }
+                      }
+                    }
+                    None => ()
+                  }
+                  None => ()
+                }
+              }
+              if collapsed_active_root == f.id && active != "" {
+                let kept : Array[ShellTabItem] = []
+                for t in (model.folder_tabs)(active_folder) {
+                  if t.id == active {
+                    kept.push(t)
+                  }
+                }
+                rail_push_tabs(out, kept)
+              }
+            } else {
+              stack.push((f, depth, 1))
+              match children.get(f.id) {
+                Some(kids) => {
+                  let mut ki = kids.length()
+                  while ki > 0 {
+                    ki -= 1
+                    stack.push((kids[ki], depth + 1, 0))
+                  }
+                }
+                None => ()
+              }
+            }
+          }
+        }
+        None => ()
       }
     }
-    rail_push_tabs(out, kept)
+  }
+  drain()
+  for f in folders {
+    if seen.get(f.id) is None {
+      stack.push((f, 0, 0))
+      drain()
+    }
   }
   rail_push_tabs(out, (model.pinned_tabs)())
   out

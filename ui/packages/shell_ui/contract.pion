@@ -347,11 +347,12 @@ pub struct ShellFolderItem {
   pub id : String
   pub name : String
   pub collapsed : Bool
+  pub parent_id : String
 }
 
 pub impl Eq for ShellFolderItem {
   fn equal(self : ShellFolderItem, other : ShellFolderItem) -> Bool {
-    self.id == other.id && self.name == other.name && self.collapsed == other.collapsed
+    self.id == other.id && self.name == other.name && self.collapsed == other.collapsed && self.parent_id == other.parent_id
   }
 }
 

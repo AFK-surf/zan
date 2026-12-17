@@ -128,3 +128,87 @@ test "Folder hierarchy: the active child and three dots survive collapse with th
     }
   })
 }
+
+test "Nested folders: tree order, per-level Zen indent, collapsed ancestor active child, and New Subfolder" {
+  with_zan_test_globals(fn() {
+    let calls : Array[String] = []
+    let store = SidebarStore::new(1832, fn(m, p) { calls.push(m + ":" + p) }, fn(_,_,_,_) { () })
+    let t = ui::Tester::tree(fn(root) { build_sidebar_view(root, store) }, w=240.0, h=600.0, theme=lg::ui_theme, scale=2.0)
+    let snap = fn(active : Int, root_closed : Bool, sub_closed : Bool) {
+      let json = "{\"activeProfileId\":\"Default\",\"activeSpaceId\":\"work\",\"activeTabId\":" + active.to_string() +
+        ",\"darkMode\":false,\"spaces\":[{\"id\":\"work\",\"profileId\":\"Default\"}]," +
+        "\"folders\":[" +
+        "{\"id\":\"f-root\",\"name\":\"Swift Refs\",\"spaceId\":\"work\",\"collapsed\":" + root_closed.to_string() + "}," +
+        "{\"id\":\"f-blogs\",\"name\":\"blogs\",\"spaceId\":\"work\",\"parentId\":\"f-root\",\"collapsed\":" + sub_closed.to_string() + "}," +
+        "{\"id\":\"f-repos\",\"name\":\"Reference Repos\",\"spaceId\":\"work\",\"parentId\":\"f-root\",\"collapsed\":false}" +
+        "]," +
+        "\"tabs\":[" +
+        "{\"id\":1,\"title\":\"Loose\",\"pinned\":true,\"spaceId\":\"work\"}," +
+        "{\"id\":2,\"title\":\"Blog Post\",\"folderId\":\"f-blogs\",\"spaceId\":\"work\"}," +
+        "{\"id\":3,\"title\":\"Blog Sibling\",\"folderId\":\"f-blogs\",\"spaceId\":\"work\"}," +
+        "{\"id\":4,\"title\":\"Swift Repo\",\"folderId\":\"f-repos\",\"spaceId\":\"work\"}" +
+        "]}"
+      store.apply_snapshot(parse_snapshot_json(json))
+      t.run_for(400.0)
+    }
+    // 1. All expanded: tree order & per-level 14pt indent.
+    snap(1, false, false)
+    guard t.find("Swift Refs") is Some((_, ry)) else { panic("missing Swift Refs") }
+    guard t.find("blogs") is Some((_, by)) else { panic("missing blogs") }
+    guard t.find("Blog Post") is Some((_, bty)) else { panic("missing Blog Post") }
+    guard t.find("Reference Repos") is Some((_, rry)) else { panic("missing Reference Repos") }
+    debug_assert(ry < by && by < bty && bty < rry, "DFS tree order: root -> subfolder -> subfolder tab -> sibling subfolder")
+    let mut rx_left = -1.0
+    let mut bx_left = -1.0
+    for bounds in t.words() {
+      let (word, x, _, _, _, _) = bounds
+      if word == "Swift Refs" { rx_left = x }
+      if word == "blogs" { bx_left = x }
+    }
+    debug_assert(rx_left > 0.0 && bx_left > 0.0 && (bx_left - rx_left - 14.0).abs() < 0.2,
+      "depth-1 subfolder indents by 14pt: dx=" + (bx_left - rx_left).to_string())
+    debug_assert((zen_tile_x(t, bty) - (31.3333 + 14.0)).abs() < 0.2, "depth-2 tab icon starts at 45.33 DIP")
+
+    // 2. Root expanded, subfolder collapsed, active tab inside subfolder:
+    //    only the active tab stays visible at depth-2 indent; sibling hidden.
+    snap(2, false, true)
+    debug_assert(t.query(.Button, label="Blog Post") is Some(_), "active tab survives collapsed subfolder")
+    debug_assert(t.query(.Button, label="Blog Sibling") is None, "inactive sibling hidden in collapsed subfolder")
+    debug_assert(t.query(.Button, label="Reference Repos") is Some(_), "sibling subfolder still visible")
+
+    // 3. Root collapsed, subfolder expanded, active tab inside subfolder:
+    //    subfolders hidden, active tab shown directly beneath root at depth-1 indent.
+    snap(2, true, false)
+    debug_assert(t.query(.Button, label="blogs") is None, "collapsed root hides child subfolders")
+    debug_assert(t.query(.Button, label="Reference Repos") is None, "collapsed root hides sibling subfolders")
+    debug_assert(t.query(.Button, label="Blog Post") is Some(_), "active descendant tab survives collapsed root")
+    guard t.find("Blog Post") is Some((_, col_y)) else { panic("missing active descendant tab") }
+    debug_assert((zen_tile_x(t, col_y) - 31.3333).abs() < 0.2, "active tab under collapsed root indents to depth 1 (31.33 DIP)")
+
+    // 4. Right-click folder -> New Subfolder -> submits createFolder with parentId.
+    snap(1, false, false)
+    guard t.find("Swift Refs") is Some((fx, fy)) else { panic("missing Swift Refs for context menu") }
+    t.right_click(fx, fy)
+    t.draw()
+    t.act(.Button, .Activate, label="New Subfolder in Swift Refs")
+    t.draw()
+    debug_assert(store.new_folder_open.get() && store.new_folder_parent_id.get() == "f-root", "New Subfolder opens inline creator targeting parent")
+    t.type_text("Tutorials")
+    t.key(ui::key_enter)
+    t.draw()
+    debug_assert(
+      calls.contains("createFolder:{\"name\":\"Tutorials\",\"spaceId\":\"work\",\"parentId\":\"f-root\"}"),
+      "New Subfolder emits createFolder with parentId: " + calls.join(","),
+    )
+
+    // 5. Cycle & orphan safety in shell_folder_tree_order.
+    let cyclic : Array[shell_ui::ShellFolderItem] = [
+      shell_ui::ShellFolderItem::{ id: "a", name: "A", collapsed: false, parent_id: "b" },
+      shell_ui::ShellFolderItem::{ id: "b", name: "B", collapsed: false, parent_id: "a" },
+      shell_ui::ShellFolderItem::{ id: "c", name: "Orphan", collapsed: false, parent_id: "missing" },
+    ]
+    let ordered = shell_ui::shell_folder_tree_order(cyclic)
+    debug_assert(ordered.length() == 3, "cyclic and orphan folders are preserved without hanging")
+    t.dispose()
+  })
+}

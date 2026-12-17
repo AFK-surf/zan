@@ -78,6 +78,8 @@ pub let SHELL_SPLIT_CLOSE_MIN_W : Double = 70.0
 pub let SHELL_SPLIT_CLOSE_ROOM : Double = 22.0
 ///| How far a folder's rows sit in under its name (Zen's `--zen-folder-indent`).
 pub let SHELL_FOLDER_INDENT : Double = 14.0
+///| Visual nesting depth cap so deeply nested folders keep readable titles.
+pub let SHELL_FOLDER_MAX_DEPTH : Int = 8
 ///| The room a hovered tab keeps clear at its trailing edge for the close button (its 32pt less the row's own 6pt
 ///| trailing padding, plus the button's 2pt inset): the title's box ends at the button's leading edge.
 pub let SHELL_TAB_CLOSE_ROOM : Double = SP_32 - SP_6 + SP_2

@@ -55,6 +55,7 @@ struct TabBatchFolder {
   std::string id;
   std::string space_id;
   bool collapsed = false;
+  std::string parent_id = "";
 };
 
 // The window as the sidebar draws it now.
@@ -135,11 +136,24 @@ inline std::optional<std::vector<int>> VerifyTabBatch(
     if (!t.folder_id.empty() && listed.contains(t.folder_id))
       by_folder[t.folder_id].push_back(i);
   }
-  // A collapsed folder draws only the tab shown, or both halves of the split
-  // pair it is in (adjacent, the same split), as sidebar_list_keys_of.
+  // A folder is collapsed if it or any ancestor in `listed` is collapsed.
+  auto folder_collapsed = [&](const std::string& start_id) -> bool {
+    std::string cur = start_id;
+    std::unordered_set<std::string> visited;
+    while (!cur.empty() && visited.insert(cur).second) {
+      auto it = listed.find(cur);
+      if (it == listed.end()) break;
+      if (it->second->collapsed) return true;
+      cur = it->second->parent_id;
+    }
+    return false;
+  };
+  // A collapsed folder (or folder under a collapsed ancestor) draws only the
+  // tab shown, or both halves of the split pair it is in (adjacent, the same
+  // split), as sidebar_list_keys_of.
   std::unordered_map<std::string, std::unordered_set<int>> collapsed_drawn;
   for (const auto& [fid, f] : listed) {
-    if (!f->collapsed) continue;
+    if (!folder_collapsed(fid)) continue;
     std::unordered_set<int>& out = collapsed_drawn[fid];
     const std::vector<size_t>& order = by_folder[fid];
     for (size_t k = 0; k < order.size();) {
