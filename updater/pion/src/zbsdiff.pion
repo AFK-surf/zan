@@ -191,8 +191,10 @@ fn apply_zbsdiff(
 fn encode_zstd_section(
   feed : ((Bytes) -> Result[Unit, String]) -> Result[Unit, String],
   write : (Bytes) -> Result[Unit, String],
+  level : Int = 4,
+  window_log : Int = 20,
 ) -> Result[Int64, String] {
-  let encoder = archive_result(zstd::ZstdStreamEncoder::new(4, true), zstd::zstd_error_to_string)?
+  let encoder = archive_result(zstd::ZstdStreamEncoder::with_window_log(level, true, window_log), zstd::zstd_error_to_string)?
   let mut written = 0L
   feed(fn(chunk : Bytes) -> Result[Unit, String] {
     let encoded = archive_result(encoder.write(chunk), zstd::zstd_error_to_string)?
