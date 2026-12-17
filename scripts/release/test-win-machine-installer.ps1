@@ -20,6 +20,17 @@ $stdUser = "zanstdtest"
 $stdPassPlain = "ZanTest!" + [Guid]::NewGuid().ToString("N").Substring(0, 12) + "9a"
 $stdUserCreated = $false
 $heldProc = $null
+
+# Windows PowerShell 5.1 with its own module path: pwsh 7 exports PSModulePath with its module dirs first.
+function Invoke-WindowsPowerShell([string[]]$Arguments) {
+  $prevModulePath = $env:PSModulePath
+  Remove-Item Env:\PSModulePath -ErrorAction SilentlyContinue
+  try {
+    & powershell.exe -NoProfile -NonInteractive -InputFormat None @Arguments
+  } finally {
+    $env:PSModulePath = $prevModulePath
+  }
+}
 $stdWarmupErr = $null
 $buildProcs = @()
 
@@ -98,12 +109,35 @@ try {
   # T6's disposable standard user exists from the start: Windows builds its profile from C:\Users\Default
   # the first time it logs on, so a no-op logon in the background does that behind the builds and T1-T5.
   $secPass = ConvertTo-SecureString $stdPassPlain -AsPlainText -Force
-  if (Get-LocalUser -Name $stdUser -ErrorAction SilentlyContinue) {
-    Remove-LocalUser -Name $stdUser
-  }
-  New-LocalUser -Name $stdUser -Password $secPass -PasswordNeverExpires -UserMayNotChangePassword | Out-Null
-  Add-LocalGroupMember -Group "Users" -Member $stdUser
+  # LocalAccounts runs natively in Windows PowerShell 5.1; imported into pwsh 7 it starts a WinPSCompatSession
+  # (~27 s before the first build). The password reaches the child through its environment, not its command line.
+  $setupUserPs1 = Join-Path $work "setup-std-user.ps1"
+  Set-Content -Path $setupUserPs1 -Encoding UTF8 -Value @'
+param([Parameter(Mandatory)][string]$UserName)
+$ErrorActionPreference = 'Stop'
+$sec = ConvertTo-SecureString $env:ZAN_STD_TEST_PASS -AsPlainText -Force
+if (Get-LocalUser -Name $UserName -ErrorAction SilentlyContinue) {
+  Remove-LocalUser -Name $UserName
+}
+New-LocalUser -Name $UserName -Password $sec -PasswordNeverExpires -UserMayNotChangePassword | Out-Null
+Add-LocalGroupMember -Group 'Users' -Member $UserName
+'@
+  $prevStdPass = $env:ZAN_STD_TEST_PASS
+  $env:ZAN_STD_TEST_PASS = $stdPassPlain
+  # Removed in finally even when setup fails halfway.
   $stdUserCreated = $true
+  try {
+    Invoke-WindowsPowerShell @("-ExecutionPolicy", "Bypass", "-File", $setupUserPs1, "-UserName", $stdUser)
+    if ($LASTEXITCODE -ne 0) {
+      throw "ASSERTION FAILED (setup): LocalAccounts user setup failed (exit=$LASTEXITCODE)"
+    }
+  } finally {
+    if ($null -eq $prevStdPass) {
+      Remove-Item Env:\ZAN_STD_TEST_PASS -ErrorAction SilentlyContinue
+    } else {
+      $env:ZAN_STD_TEST_PASS = $prevStdPass
+    }
+  }
   $cred = New-Object System.Management.Automation.PSCredential("$env:COMPUTERNAME\$stdUser", $secPass)
   $stdWarmupErr = Join-Path $env:PUBLIC "zan-std-warmup-err.txt"
   Remove-Item $stdWarmupErr -Force -ErrorAction SilentlyContinue
@@ -1028,7 +1062,7 @@ Set-Content -Path '$t13Out' -Value 'PASS_T13_ALL' -Encoding UTF8
     Remove-Item $stdWarmupErr -Force -ErrorAction SilentlyContinue
   }
   if ($stdUserCreated) {
-    Remove-LocalUser -Name $stdUser -ErrorAction SilentlyContinue
+    Invoke-WindowsPowerShell @("-Command", "Remove-LocalUser -Name '$stdUser' -ErrorAction SilentlyContinue")
   }
   Remove-Item -LiteralPath $work -Recurse -Force -ErrorAction SilentlyContinue
 }
