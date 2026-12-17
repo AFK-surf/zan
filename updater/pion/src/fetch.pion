@@ -1,0 +1,315 @@
+///| Release feed transport shared by manifest and artifact downloads.
+import "crypto"
+import "fetch"
+import "fs"
+import "ioerr"
+
+let MAX_RELEASE_MANIFEST_BYTES : Int64 = 2097152L
+
+pub struct FetchedEnvelope {
+  pub body : String
+  pub base_url : String
+}
+
+struct ReleaseFailure {
+  message : String
+  retry : Bool
+  receiving_body : Bool
+}
+
+fn release_failure(message : String, retry : Bool = false) -> ReleaseFailure {
+  ReleaseFailure::{ message, retry, receiving_body: false }
+}
+
+fn release_transport_failure(e : fetch::FetchError, path : String, action : String, received_head : Bool) -> ReleaseFailure {
+  let message = if fetch::is_timeout(e) {
+    "timed out"
+  } else {
+    match e.kind {
+      // std/fetch currently tags TLS read failures as Tls without an I/O
+      // cause. Once we have the response head, the handshake has completed.
+      fetch::ErrorKind::Tls if received_head => "unexpected EOF"
+      fetch::ErrorKind::Tls => "TLS handshake failed"
+      fetch::ErrorKind::Proxy => "proxy connection failed"
+      fetch::ErrorKind::Aborted => "request canceled"
+      fetch::ErrorKind::Protocol if e.message.starts_with("connection closed") => "unexpected EOF"
+      _ => match fetch::cause_kind(e) {
+        Some(ioerr::ErrorKind::HostNotFound) | Some(ioerr::ErrorKind::HostLookupTemporary) => "DNS lookup failed"
+        Some(ioerr::ErrorKind::ConnectionRefused) => "connection refused"
+        Some(ioerr::ErrorKind::ConnectionReset) => "connection reset"
+        Some(ioerr::ErrorKind::UnexpectedEof) => "unexpected EOF"
+        _ => "request failed"
+      }
+    }
+  }
+  let retry = match e.kind {
+    fetch::ErrorKind::Tls => received_head
+    fetch::ErrorKind::Aborted | fetch::ErrorKind::InvalidUrl |
+    fetch::ErrorKind::InvalidHeader | fetch::ErrorKind::InvalidRequest | fetch::ErrorKind::HttpNotAllowed => false
+    _ => true
+  }
+  ReleaseFailure::{ message: action + " " + path + ": " + message, retry, receiving_body: received_head }
+}
+
+fn retry_release[T](w : World, transfer : () -> Result[T, ReleaseFailure]) -> Result[T, String] {
+  for attempt = 1; attempt <= 3; attempt = attempt + 1 {
+    match transfer() {
+      Ok(value) => return Ok(value)
+      Err(e) => {
+        if !e.retry || attempt == 3 { return Err(e.message) }
+        sleep_ms(w, attempt * 200)
+      }
+    }
+  }
+  Err("request failed")
+}
+
+fn trim_release_base(raw : String) -> String {
+  let mut end = raw.length()
+  while end > 0 && raw.code_unit_at(end - 1) == 47 { end = end - 1 }
+  raw.slice(0, end)
+}
+
+fn release_redirect_status(code : Int) -> Bool {
+  code == 301 || code == 302 || code == 303 || code == 307 || code == 308
+}
+
+fn release_request(url : String, manifest : Bool, offset : Int64, etag : String, allow_http : Bool, proxy : Bool) -> Result[fetch::Request, fetch::FetchError] {
+  let req = fetch::minimal("GET", url)
+  req.connect_timeout_ms = 30000
+  req.read_timeout_ms = 30000
+  if allow_http { fetch::allow_http(req) }
+  if proxy { fetch::use_system_proxy(req) }
+  if manifest {
+    fetch::set_header(req, "Cache-Control", "no-cache")?
+    fetch::accept_gzip(req, MAX_RELEASE_MANIFEST_BYTES)?
+  } else {
+    fetch::set_header(req, "Accept-Encoding", "identity")?
+    if offset > 0L {
+      fetch::set_header(req, "Range", "bytes=" + offset.to_string() + "-")?
+      if etag != "" { fetch::set_header(req, "If-Range", etag)? }
+    }
+  }
+  Ok(req)
+}
+
+fn release_transfer(
+  w : World,
+  base : String,
+  path : String,
+  allow_http : Bool,
+  offset : Int64,
+  etag : String,
+  on_head : (fetch::ResponseHead) -> Result[Unit, String],
+  on_chunk : (Bytes) -> Result[Unit, String],
+) -> Result[Unit, ReleaseFailure] {
+  let initial = match fetch::parse_url(base) {
+    Ok(url) => url
+    Err(_) => return Err(release_failure("invalid base URL"))
+  }
+  if initial.scheme != "https" && !allow_http {
+    return Err(release_failure("refusing non-HTTPS base URL"))
+  }
+  // Match Go's direct connection for loopback. All other proxy selection,
+  // including environment bypass lists and OS settings, belongs to std/fetch.
+  let proxy = initial.host != "localhost" &&
+  !fetch::no_proxy_matches("127.0.0.0/8,::1/128,::ffff:127.0.0.0/104", initial.host)
+  let redirect_error = release_failure("GET " + path + ": redirect refused")
+  let manifest = path == "latest.json"
+  let mut url = base + "/" + path
+  for hop = 0; hop <= 2; hop = hop + 1 {
+    let req = match release_request(url, manifest, offset, etag, allow_http, proxy) {
+      Ok(req) => req
+      Err(e) => return Err(release_transport_failure(e, path, "GET", false))
+    }
+    let mut location : Option[String] = None
+    let mut rejected : Option[ReleaseFailure] = None
+    let mut receiving_body = false
+    let result = fetch::send_stream_head(w, req, fn(head : fetch::ResponseHead) -> Result[Unit, String] {
+      let code = head.status
+      if release_redirect_status(code) {
+        location = fetch::headers_get(head.headers, "Location")
+        if location is Some(_) { return Err("redirect") }
+      }
+      if code != 200 && !(code == 206 && offset > 0L) {
+        rejected = Some(release_failure("GET " + path + ": HTTP " + code.to_string(), retry=(code == 429 || (code >= 500 && code < 600))))
+        return Err("HTTP status")
+      }
+      receiving_body = true
+      on_head(head)
+    }, on_chunk)
+    if location is Some(target) {
+      if hop == 2 { return Err(redirect_error) }
+      let next = match fetch::parse_url(url) {
+        Ok(current) => match fetch::resolve_url(current, target) {
+          Ok(next) => next
+          Err(_) => return Err(redirect_error)
+        }
+        Err(_) => return Err(redirect_error)
+      }
+      if !fetch::same_origin(initial, next) { return Err(redirect_error) }
+      url = fetch::url_to_string(next)
+      continue
+    }
+    if rejected is Some(failure) { return Err(failure) }
+    match result {
+      Ok(_) => return Ok(())
+      Err(e) => {
+        if e.kind is fetch::ErrorKind::Aborted && receiving_body { return Err(release_failure(e.message)) }
+        if e.kind is fetch::ErrorKind::BodyTooLarge && manifest {
+          return Err(release_failure("latest.json exceeds maximum allowed size"))
+        }
+        let action = if !receiving_body { "GET" } else if manifest { "read" } else { "transfer" }
+        return Err(release_transport_failure(e, path, action, receiving_body))
+      }
+    }
+  }
+  Err(redirect_error)
+}
+
+fn read_latest_from(w : World, base : String, allow_http : Bool) -> Result[FetchedEnvelope, String] {
+  retry_release(w, fn() -> Result[FetchedEnvelope, ReleaseFailure] {
+    let contents = StringBuilder()
+    release_transfer(w, base, "latest.json", allow_http, 0L, "",
+      fn(head : fetch::ResponseHead) -> Result[Unit, String] {
+        // Cap the declared wire size as well as the decoded bytes.
+        if head.content_length > MAX_RELEASE_MANIFEST_BYTES {
+          return Err("latest.json exceeds maximum allowed size")
+        }
+        Ok(())
+      },
+      fn(chunk : Bytes) -> Result[Unit, String] {
+        if contents.length().to_int64() + chunk.length().to_int64() > MAX_RELEASE_MANIFEST_BYTES {
+          return Err("latest.json exceeds maximum allowed size")
+        }
+        contents.write_string(chunk.to_string())
+        Ok(())
+      },
+    )?
+    Ok(FetchedEnvelope::{ body: contents.to_string(), base_url: base })
+  })
+}
+
+pub fn fetch_latest_envelope(
+  w : World,
+  base_urls : Array[String] = ["https://zan-surf.pages.dev/r"],
+  allow_http : Bool = false,
+) -> Result[FetchedEnvelope, String] {
+  let mut last = "no release base URLs configured"
+  for raw in base_urls {
+    match read_latest_from(w, trim_release_base(raw), allow_http) {
+      Ok(envelope) => return Ok(envelope)
+      Err(e) => last = e
+    }
+  }
+  Err(last)
+}
+
+// RFC 9110 strong entity-tag syntax. A weak or missing validator omits
+// If-Range, as in the Go updater. The signed digest still protects the result.
+fn strong_release_etag(tag : String) -> Bool {
+  let n = tag.length()
+  if n < 2 || tag.code_unit_at(0) != 34 || tag.code_unit_at(n - 1) != 34 { return false }
+  for i = 1; i < n - 1; i = i + 1 {
+    let b = tag.code_unit_at(i)
+    if b <= 32 || b == 34 || b == 127 { return false }
+  }
+  true
+}
+
+struct ArtifactDownload {
+  file : fs::File
+  mut hash : crypto::Sha256
+  mut written : Int64
+  mut etag : String
+}
+
+fn download_size_mismatch(path : String, written : Int64, size : Int64) -> String {
+  "download size mismatch for " + path + ": got " + written.to_string() + " want " + size.to_string()
+}
+
+fn accept_artifact_head(w : World, dl : ArtifactDownload, path : String, size : Int64, head : fetch::ResponseHead) -> Result[Unit, String] {
+  if head.status == 206 {
+    let expected = "bytes " + dl.written.to_string() + "-" + (size - 1L).to_string() + "/" + size.to_string()
+    let ranges = fetch::headers_get_all(head.headers, "Content-Range")
+    if ranges.length() != 1 || ranges[0] != expected {
+      return Err("invalid Content-Range for " + path)
+    }
+  } else {
+    if dl.written != 0L {
+      let _ = io_result(fs::set_len(w, dl.file, 0L))?
+      let _ = io_result(fs::seek(w, dl.file, 0L, fs::Whence::Start))?
+      dl.hash = crypto::Sha256::new()
+      dl.written = 0L
+    }
+    let tag = fetch::headers_get(head.headers, "ETag").unwrap_or("")
+    dl.etag = if strong_release_etag(tag) { tag } else { "" }
+  }
+  if head.content_length > size - dl.written {
+    return Err(download_size_mismatch(path, size + 1L, size))
+  }
+  Ok(())
+}
+
+fn stream_artifact(
+  w : World,
+  dl : ArtifactDownload,
+  base : String,
+  path : String,
+  size : Int64,
+  allow_http : Bool,
+) -> Result[Unit, String] {
+  retry_release(w, fn() -> Result[Unit, ReleaseFailure] {
+    let result = release_transfer(w, base, path, allow_http, dl.written, dl.etag,
+      fn(head : fetch::ResponseHead) -> Result[Unit, String] { accept_artifact_head(w, dl, path, size, head) },
+      fn(chunk : Bytes) -> Result[Unit, String] {
+        let count = chunk.length().to_int64()
+        if count > size - dl.written { return Err(download_size_mismatch(path, size + 1L, size)) }
+        if fs::write_all(w, dl.file, chunk) is Err(_) { return Err("write " + path + " failed") }
+        dl.hash.update_slice(chunk, 0, chunk.length())
+        dl.written = dl.written + count
+        Ok(())
+      },
+    )
+    match result {
+      Err(e) => return Err(ReleaseFailure::{ ..e, retry: e.retry && !(e.receiving_body && dl.written == size) })
+      Ok(_) => ()
+    }
+    if dl.written != size { return Err(release_failure(download_size_mismatch(path, dl.written, size), retry=true)) }
+    Ok(())
+  })
+}
+
+pub fn download_verified_artifact(
+  w : World,
+  base : String,
+  path : String,
+  expected_sha256 : String,
+  size : Int64,
+  allow_http : Bool = false,
+) -> Result[String, String] {
+  if validate_relative_url(path) is Err(_) { return Err("invalid release path") }
+  if size < 0L || size == 9223372036854775807L { return Err("invalid download size") }
+  let file = io_result(fs::create_temp(w, "", "zan-dl-*"))?
+  let dl = ArtifactDownload::{ file, hash: crypto::Sha256::new(), written: 0L, etag: "" }
+  let result = stream_artifact(w, dl, trim_release_base(base), path, size, allow_http)
+  let closed = io_result(fs::close(w, file))
+  let verified = match result {
+    Err(e) => Err(e)
+    Ok(_) => {
+      let digest = dl.hash.finalize_hex()
+      if digest != expected_sha256 {
+        Err("download sha256 mismatch for " + path + ": got " + digest + " want " + expected_sha256)
+      } else {
+        closed
+      }
+    }
+  }
+  match verified {
+    Ok(_) => Ok(file.path)
+    Err(e) => {
+      let _ = fs::remove_file(w, file.path)
+      Err(e)
+    }
+  }
+}

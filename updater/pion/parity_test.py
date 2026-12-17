@@ -25,14 +25,19 @@ from __future__ import annotations
 
 import argparse
 import base64
+import gzip
 import hashlib
+import http.server
 import json
 import os
 import select
 import shutil
+import socketserver
 import subprocess
 import tempfile
+import threading
 import urllib.request
+from contextlib import contextmanager
 from datetime import datetime
 from pathlib import Path
 
@@ -44,6 +49,7 @@ LIVE_MANIFEST = "https://zan-surf.pages.dev/r/latest.json"
 GO_ORACLE_MAIN = r"""package main
 
 import (
+	"context"
 	"crypto/ed25519"
 	"crypto/rand"
 	"encoding/base64"
@@ -56,6 +62,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/AFK-surf/zan/updater/internal/client"
 	"github.com/AFK-surf/zan/updater/internal/installer"
 	"github.com/AFK-surf/zan/updater/internal/keys"
 	"github.com/AFK-surf/zan/updater/internal/manifest"
@@ -105,6 +112,23 @@ func main() {
 		if _, err := io.Copy(io.Discard, os.Stdin); err != nil {
 			die(err)
 		}
+	case "fetch-latest":
+		body, base, err := client.ParityFetchLatest(context.Background(), os.Args[3:], os.Args[2] == "1")
+		if err != nil {
+			die(err)
+		}
+		fmt.Println(base)
+		os.Stdout.Write(body)
+	case "fetch-artifact":
+		size, err := strconv.ParseInt(os.Args[5], 10, 64)
+		if err != nil {
+			die(err)
+		}
+		path, err := client.ParityDownload(context.Background(), os.Args[2], os.Args[3], os.Args[4], size, os.Args[6] == "1")
+		if err != nil {
+			die(err)
+		}
+		fmt.Println(path)
 	case "hash-file":
 		digest, size, err := tree.HashFile(os.Args[2])
 		if err != nil {
@@ -344,6 +368,21 @@ func main() {
 }
 """
 
+# The oracle alone exports these entry points inside its temporary Go module.
+# The implementations remain the real updater/internal/client functions.
+GO_CLIENT_ORACLE = """package client
+
+import "context"
+
+func ParityFetchLatest(ctx context.Context, bases []string, allowHTTP bool) ([]byte, string, error) {
+	return fetchLatestEnvelope(ctx, newSafeHTTPClient(allowHTTP), bases, allowHTTP)
+}
+
+func ParityDownload(ctx context.Context, base, path, digest string, size int64, allowHTTP bool) (string, error) {
+	return downloadVerified(ctx, newSafeHTTPClient(allowHTTP), base, path, digest, size, allowHTTP, nil)
+}
+"""
+
 
 def run_bin(binary: Path, args: list[str], *, cwd: Path | None = None) -> tuple[int, bytes, bytes]:
     p = subprocess.run([str(binary), *args], stdout=subprocess.PIPE, stderr=subprocess.PIPE, cwd=str(cwd) if cwd else None)
@@ -514,6 +553,250 @@ def check_updater_locks(go_bin: Path, pion_bin: Path, tmp: Path) -> int:
     return checks
 
 
+@contextmanager
+def release_server(respond):
+    requests = []
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            requests.append((self.path, self.headers))
+            status, headers, body = respond(len(requests) - 1, self.path, self.headers)
+            self.send_response(status)
+            for name, value in headers:
+                self.send_header(name, value)
+            self.end_headers()
+            try:
+                self.wfile.write(body)
+            except (BrokenPipeError, ConnectionResetError):
+                # Refusing a response before consuming its body closes the socket.
+                pass
+
+        do_CONNECT = do_GET
+
+        def log_message(self, _format, *_args):
+            pass
+
+    with http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
+        thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.02})
+        thread.start()
+        try:
+            yield f"http://127.0.0.1:{server.server_port}", requests
+        finally:
+            server.shutdown()
+            thread.join()
+
+
+def check_release_transport(go_bin: Path, pion_bin: Path, tmp: Path) -> int:
+    artifact_path = "releases/1.0.0/test.zip"
+    payload = b"\x00\xffabcdefgh"
+    digest = hashlib.sha256(payload).hexdigest()
+    alternate_digest = hashlib.sha256(b"x" * len(payload)).hexdigest()
+    partial = (200, [("Content-Length", "10"), ("ETag", '"first"')], payload[:3])
+    limit = 2 * 1024 * 1024
+    checks = 0
+
+    def call(binary, args, home):
+        # Isolate and inspect temp files for both successful and failed transfers.
+        env = dict(os.environ, TMPDIR=str(home), TMP=str(home), TEMP=str(home))
+        return subprocess.run([str(binary), *args], capture_output=True, timeout=25, env=env)
+
+    def artifact(label, responses, ranges, *, error="", expected_digest=digest, allow_http="1"):
+        nonlocal checks
+        for binary in (go_bin, pion_bin):
+            with tempfile.TemporaryDirectory(dir=tmp) as folder, release_server(
+                lambda i, _path, _headers: responses[i] if i < len(responses) else (418, [], b""),
+            ) as (url, seen):
+                home = Path(folder)
+                result = call(
+                    binary, ["fetch-artifact", url, artifact_path, expected_digest, "10", allow_http], home,
+                )
+                if error:
+                    assert (result.returncode, result.stdout, result.stderr.decode()) == (1, b"", error + "\n"), (
+                        label, binary, result,
+                    )
+                else:
+                    assert result.returncode == 0, (label, binary, result)
+                    path = Path(os.fsdecode(result.stdout.rstrip(b"\n")))
+                    assert path.parent.resolve() == home.resolve(), (label, binary, path)
+                    assert path.read_bytes() == payload, (label, binary, path.read_bytes())
+                    path.unlink()
+                assert list(home.iterdir()) == [], (label, binary, list(home.iterdir()))
+                offsets = [(headers.get("Range", ""), headers.get("If-Range", "")) for _, headers in seen]
+                assert offsets == ranges, (label, binary, offsets)
+                assert all(path == "/" + artifact_path for path, _ in seen), (label, binary, seen)
+                assert all(h.get("Accept-Encoding") == "identity" for _, h in seen), (label, binary, seen)
+        checks += 1
+
+    ok = (200, [("Content-Length", "10")], payload)
+    suffix = (206, [("Content-Range", "bytes 3-9/10")], payload[3:])
+    resume = ("bytes=3-", '"first"')
+    initial = ("", "")
+    artifact("binary body", [ok], [initial])
+    artifact("strong ETag resume", [partial, suffix], [initial, resume])
+    artifact(
+        "weak ETag omitted from If-Range",
+        [(200, [("Content-Length", "10"), ("ETag", 'W/"weak"')], payload[:3]), suffix],
+        [initial, ("bytes=3-", "")],
+    )
+    artifact("ETag change restarts file and digest", [
+        (200, [("Content-Length", "10"), ("ETag", '"first"')], b"old"),
+        (200, [("Content-Length", "10"), ("ETag", '"second"')], payload),
+    ], [initial, resume])
+    for label, headers in (
+        ("range shifted", [("Content-Range", "bytes 2-9/10")]),
+        ("range wrong total", [("Content-Range", "bytes 3-9/11")]),
+        ("range repeated", [("Content-Range", "bytes 3-9/10")] * 2),
+        ("range absent", []),
+    ):
+        artifact(label, [partial, (206, headers, payload[3:])], [initial, resume],
+                 error=f"invalid Content-Range for {artifact_path}")
+    artifact("HTTP 416 terminal", [partial, (416, [], b"")], [initial, resume],
+             error=f"GET {artifact_path}: HTTP 416")
+    artifact("unexpected 206", [suffix], [initial], error=f"GET {artifact_path}: HTTP 206")
+    artifact("429 and 503 share budget", [(429, [], b""), (503, [], b""), ok], [initial] * 3)
+    artifact("body and status failures share budget", [partial, (429, [], b""), (503, [], b"")],
+             [initial, resume, resume], error=f"GET {artifact_path}: HTTP 503")
+    artifact("overflow declared", [(200, [("Content-Length", "11")], payload + b"!")], [initial],
+             error=f"download size mismatch for {artifact_path}: got 11 want 10")
+    artifact("overflow streamed", [(200, [], payload + b"!")], [initial],
+             error=f"download size mismatch for {artifact_path}: got 11 want 10")
+    artifact("wrong signed digest", [ok], [initial], expected_digest=alternate_digest,
+             error=f"download sha256 mismatch for {artifact_path}: got {digest} want {alternate_digest}")
+    artifact("production base requires HTTPS", [], [], allow_http="0", error="refusing non-HTTPS base URL")
+
+    def latest(label, respond, paths, *, payload=b"envelope", error="", fallback=False):
+        nonlocal checks
+        for binary in (go_bin, pion_bin):
+            with release_server(respond) as (url, seen):
+                bases = [url + "/missing", url + "/good///"] if fallback else [url]
+                result = call(binary, ["fetch-latest", "1", *bases], tmp)
+                if error:
+                    assert (result.returncode, result.stdout, result.stderr.decode()) == (1, b"", error + "\n"), (
+                        label, binary, result,
+                    )
+                else:
+                    chosen = (url + "/good") if fallback else url
+                    expected = chosen.encode() + b"\n" + payload
+                    assert (result.returncode, result.stdout) == (0, expected), (label, binary, result.stderr)
+                assert [path for path, _ in seen] == paths, (label, binary, seen)
+                assert all(h.get("Cache-Control") == "no-cache" and not h.get("Range") for _, h in seen), (
+                    label, binary, seen,
+                )
+        checks += 1
+
+    envelope = (200, [], b"envelope")
+    latest("manifest retry", lambda i, _path, _headers: [(429, [], b""), (500, [], b""), envelope][i],
+           ["/latest.json"] * 3)
+    latest("manifest failover pins selected base", lambda _i, path, _headers: (
+        envelope if path == "/good/latest.json" else (404, [], b"")),
+        ["/missing/latest.json", "/good/latest.json"], fallback=True)
+    latest("accepted 2 MiB manifest", lambda *_: (200, [], b"x" * limit), ["/latest.json"], payload=b"x" * limit)
+    latest("oversized streaming manifest", lambda *_: (200, [], b"x" * (limit + 1)), ["/latest.json"],
+           error="latest.json exceeds maximum allowed size")
+    compressed = gzip.compress(b"envelope")
+    latest("gzip manifest", lambda *_: (200, [("Content-Encoding", "gzip")], compressed), ["/latest.json"])
+    compressed_large = gzip.compress(b"x" * (limit + 1))
+    latest("gzip manifest decompressed cap", lambda *_: (200, [("Content-Encoding", "gzip")], compressed_large),
+           ["/latest.json"], error="latest.json exceeds maximum allowed size")
+    overlong_gzip = [("Content-Encoding", "gzip"), ("Content-Length", str(limit + 1))]
+    with release_server(lambda *_: (200, overlong_gzip, b"")) as (url, seen):
+        result = call(pion_bin, ["fetch-latest", "1", url], tmp)
+        assert (result.returncode, result.stdout, result.stderr) == (
+            1, b"", b"latest.json exceeds maximum allowed size\n",
+        ), result
+        assert [path for path, _ in seen] == ["/latest.json"], seen
+    checks += 1
+    latest("redirect two hops", lambda i, *_: (
+        (302, [("Location", f"/hop-{i}")], b"") if i < 2 else envelope),
+        ["/latest.json", "/hop-0", "/hop-1"])
+    latest("redirect third hop refused", lambda i, *_: (307, [("Location", f"/hop-{i}")], b""),
+           ["/latest.json", "/hop-0", "/hop-1"], error="GET latest.json: redirect refused")
+    with release_server(lambda *_: envelope) as (other, cross_origin_requests):
+        latest("cross-host redirect refused",
+               lambda *_: (302, [("Location", other + "/never-reached")], b""),
+               ["/latest.json"], error="GET latest.json: redirect refused")
+        assert cross_origin_requests == [], cross_origin_requests
+    return checks
+
+
+def check_release_proxy(go_bin: Path, pion_bin: Path) -> int:
+    # An HTTP CONNECT error exercises the proxy route without consulting DNS
+    # or contacting the synthetic release origin.
+    failure = (502, [], b"private proxy diagnostics")
+    with release_server(lambda *_: failure) as (proxy, seen):
+        env = {k: v for k, v in os.environ.items() if not k.lower().endswith("_proxy")}
+        env.pop("REQUEST_METHOD", None)
+        authenticated_proxy = proxy.replace("://", "://user:secret@", 1)
+        for proxy_url in (proxy, authenticated_proxy):
+            env["HTTPS_PROXY"] = proxy_url
+            for binary in (go_bin, pion_bin):
+                seen.clear()
+                p = subprocess.run(
+                    [str(binary), "fetch-latest", "0", "https://zan-updates.invalid"],
+                    capture_output=True, timeout=25, env=env,
+                )
+                assert (p.returncode, p.stdout, p.stderr) == (
+                    1, b"", b"GET latest.json: proxy connection failed\n",
+                ), (binary, p)
+                assert [target for target, _ in seen] == ["zan-updates.invalid:443"] * 3, (binary, seen)
+                auth = "Basic " + base64.b64encode(b"user:secret").decode() if proxy_url == authenticated_proxy else None
+                assert all(headers.get("Proxy-Authorization") == auth for _, headers in seen), (binary, seen)
+
+        # Go's updater bypasses proxies for loopback origins even if
+        # HTTP_PROXY is set. Verify that the direct route is used.
+        seen.clear()
+        env["HTTP_PROXY"] = proxy
+        with release_server(lambda *_: (200, [], b"envelope")) as (loopback, direct):
+            for binary in (go_bin, pion_bin):
+                p = subprocess.run(
+                    [str(binary), "fetch-latest", "1", loopback],
+                    capture_output=True, timeout=25, env=env,
+                )
+                assert (p.returncode, p.stdout) == (0, loopback.encode() + b"\nenvelope"), (binary, p)
+            assert [target for target, _ in direct] == ["/latest.json"] * 2, direct
+            assert seen == [], seen
+    return 3 + check_socks_route(go_bin, pion_bin, env)
+
+
+def check_socks_route(go_bin: Path, pion_bin: Path, env: dict[str, str]) -> int:
+    targets = []
+
+    class SocksFixture(socketserver.StreamRequestHandler):
+        def handle(self):
+            self.connection.settimeout(8)
+            version, count = self.rfile.read(2)
+            assert version == 5 and 0 in self.rfile.read(count)
+            self.wfile.write(b"\x05\x00")
+            assert self.rfile.read(4) == b"\x05\x01\x00\x03"
+            length = self.rfile.read(1)[0]
+            host = self.rfile.read(length)
+            port = int.from_bytes(self.rfile.read(2), "big")
+            self.wfile.write(b"\x05\x00\x00\x01\x7f\x00\x00\x01\x00\x00")
+            request = self.rfile.readline()
+            targets.append((host, port, request.rstrip(b"\r\n")))
+            while self.rfile.readline() not in (b"\r\n", b""):
+                pass
+            self.wfile.write(b"HTTP/1.1 200 OK\r\nContent-Length: 8\r\nConnection: close\r\n\r\nenvelope")
+
+    with socketserver.ThreadingTCPServer(("127.0.0.1", 0), SocksFixture) as server:
+        thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.02})
+        thread.start()
+        try:
+            env = dict(env, HTTP_PROXY=f"socks5h://127.0.0.1:{server.server_address[1]}")
+            base = "http://zan-updates.invalid"
+            for binary in (go_bin, pion_bin):
+                p = subprocess.run(
+                    [str(binary), "fetch-latest", "1", base], capture_output=True, timeout=25, env=env,
+                )
+                assert (p.returncode, p.stdout) == (0, base.encode() + b"\nenvelope"), (binary, p)
+        finally:
+            server.shutdown()
+            thread.join()
+    expected = (b"zan-updates.invalid", 80, b"GET /latest.json HTTP/1.1")
+    assert targets == [expected, expected], targets
+    return 1
+
+
 def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--pion-bin", help="Prebuilt pure-Pion zan_updater_core binary")
@@ -528,10 +811,18 @@ def main() -> None:
         tmp = Path(td)
         mod_root = tmp / "updater_mod"
         mod_root.mkdir()
-        for name in ("go.mod", "go.sum", "internal"):
+        for name in ("go.mod", "go.sum"):
             src = UPDATER_DIR / name
             if src.exists():
                 os.symlink(src, mod_root / name)
+        oracle_internal = mod_root / "internal"
+        oracle_internal.mkdir()
+        for src in (UPDATER_DIR / "internal").iterdir():
+            if src.name == "client":
+                shutil.copytree(src, oracle_internal / src.name, symlinks=True)
+            else:
+                os.symlink(src, oracle_internal / src.name)
+        (oracle_internal / "client" / "parity_export.go").write_text(GO_CLIENT_ORACLE, encoding="utf-8")
         oracle_pkg = mod_root / "cmd" / "parity-oracle"
         oracle_pkg.mkdir(parents=True)
         shutil.copy2(UPDATER_DIR / "cmd/zan-launcher/resolve.go", oracle_pkg / "resolve.go")
@@ -546,7 +837,7 @@ def main() -> None:
             pion_bin = tmp / "pion_updater_bin"
             subprocess.check_call([pionc, "build", str(PION_PKG_DIR), "-o", str(pion_bin)])
 
-        checks = 0
+        checks = check_release_transport(go_bin, pion_bin, tmp) + check_release_proxy(go_bin, pion_bin)
         policy_checks = 0
 
         # --- Matrix 1: SemVer (incl. Unicode spaces U+00A0 / U+3000) & ValidateVersion ---

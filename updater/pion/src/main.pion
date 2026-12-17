@@ -56,6 +56,15 @@ fn dispatch(w : World, args : Array[String]) -> Result[String, String] {
   } else if sub == "sign-envelope" && n == 5 {
     let manifest = parse_manifest(read_text(w, args[2])?)?
     Ok(marshal_envelope(sign_update_with_base64_key(manifest, args[3], read_text(w, args[4])?)?))
+  } else if sub == "fetch-latest" && n >= 3 {
+    let bases : Array[String] = []
+    for i = 3; i < n; i = i + 1 { bases.push(args[i]) }
+    let envelope = fetch_latest_envelope(w, base_urls=bases, allow_http=args[2] == "1")?
+    Ok(envelope.base_url + "\n" + envelope.body)
+  } else if sub == "fetch-artifact" && n == 7 {
+    let size = match parse_go_atoi(args[5]) { Some(size) => size, None => return Err("invalid download size") }
+    let path = download_verified_artifact(w, args[2], args[3], args[4], size, allow_http=args[6] == "1")?
+    Ok(path + "\n")
   } else if sub == "hash-file" && n == 3 {
     let digest = hash_bundle_file(w, args[2])?
     Ok(digest.sha256 + " " + digest.size.to_string() + "\n")
