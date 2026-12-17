@@ -26,7 +26,7 @@ import { execFileSync, spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { assertNativeGpuHost, assertNativeInvarLib, resolveHostEngineVersion } from "./native-host-check.mjs";
 import { packWinSfx } from "./package-win-sfx.mjs";
-import { createWinSigner, CREDENTIAL_ENV_KEYS } from "./sign-win.mjs";
+import { createWinSigner, CREDENTIAL_ENV_KEYS, withoutPsModulePath } from "./sign-win.mjs";
 import { buildWinGoExe } from "./win-go-build.mjs";
 
 const SEMVER_RE = /^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$/;
@@ -318,7 +318,7 @@ try {
             "-Command",
             "Compress-Archive -Path (Join-Path $env:ZAN_ZIP_SRC '*') -DestinationPath $env:ZAN_ZIP_DST -Force",
           ],
-          { env: { ...process.env, ZAN_ZIP_SRC: payloadDir, ZAN_ZIP_DST: zipOut } },
+          { env: { ...withoutPsModulePath(process.env), ZAN_ZIP_SRC: payloadDir, ZAN_ZIP_DST: zipOut } },
         );
       }
     } else {
