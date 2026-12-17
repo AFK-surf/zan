@@ -3,7 +3,9 @@ package delta
 import (
 	"bytes"
 	"crypto/rand"
+	"crypto/sha256"
 	"errors"
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
@@ -257,6 +259,14 @@ func fillDeterministic(buf []byte, seed uint64) {
 	}
 }
 
+// Pin the original ZBSDIFF1 output for deterministic multi-window inputs.
+func checkPatchHash(t *testing.T, patch []byte, want string) {
+	t.Helper()
+	if got := fmt.Sprintf("%x", sha256.Sum256(patch)); got != want {
+		t.Fatalf("patch SHA-256 = %s, want %s", got, want)
+	}
+}
+
 func TestBsdiff_LargeBinaryUnalignedShiftAndSymmetricWindow(t *testing.T) {
 	t.Parallel()
 	t.Run("cdc_unaligned_mid_insert", func(t *testing.T) {
@@ -284,6 +294,7 @@ func TestBsdiff_LargeBinaryUnalignedShiftAndSymmetricWindow(t *testing.T) {
 		if err := Bsdiff(oldData, newData, &patchBuf); err != nil {
 			t.Fatalf("Bsdiff failed: %v", err)
 		}
+		checkPatchHash(t, patchBuf.Bytes(), "7cc99ad62c0c31aea2cc65963ac24135055f51b32fd08c78d6c8e717afa0684c")
 		// Must stay tightly bounded near insertLen (<= 2.50 MiB; main explodes to ~4.00 MiB).
 		maxPatch := insertLen + 512*1024
 		if patchBuf.Len() > maxPatch {
@@ -331,6 +342,7 @@ func TestBsdiff_LargeBinaryUnalignedShiftAndSymmetricWindow(t *testing.T) {
 		if err := Bsdiff(oldData, newData, &patchBuf); err != nil {
 			t.Fatalf("Bsdiff failed: %v", err)
 		}
+		checkPatchHash(t, patchBuf.Bytes(), "623df0baa80b0d223144023e0ee8c9c5e50ed35eef7be870f9f2e21a2bab1a75")
 		// Must stay tightly bounded near insertLen (<= 2.50 MiB; main explodes to ~4.01 MiB).
 		maxPatch := insertLen + 512*1024
 		if patchBuf.Len() > maxPatch {
@@ -366,6 +378,7 @@ func TestBsdiff_ExhaustedOldTailAndPrepend(t *testing.T) {
 		if err := Bsdiff(oldData, newData, &patchBuf); err != nil {
 			t.Fatalf("Bsdiff trailing append failed: %v", err)
 		}
+		checkPatchHash(t, patchBuf.Bytes(), "ef732a3b67540e1c1ef98f01b954872f7dd89607b38a2cf8f0838c418d986a6c")
 		var out bytes.Buffer
 		n, err := Bspatch(bytes.NewReader(oldData), int64(len(oldData)), bytes.NewReader(patchBuf.Bytes()), int64(patchBuf.Len()), &out)
 		if err != nil {
@@ -388,6 +401,7 @@ func TestBsdiff_ExhaustedOldTailAndPrepend(t *testing.T) {
 		if err := Bsdiff(oldData, newData, &patchBuf); err != nil {
 			t.Fatalf("Bsdiff prepend failed: %v", err)
 		}
+		checkPatchHash(t, patchBuf.Bytes(), "71daa9898fe2f8f49bf959e393b6c63a10678575b999bf61757fed84d394bafe")
 		if patchBuf.Len() > len(head)+512*1024 {
 			t.Fatalf("expected compact prepend patch, got %d bytes", patchBuf.Len())
 		}
