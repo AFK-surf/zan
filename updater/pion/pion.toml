@@ -15,3 +15,6 @@ crypto = { git = "https://github.com/AFK-surf/pion-packages.git", rev = "dd407b1
 strs = { git = "https://github.com/AFK-surf/pion-packages.git", rev = "dd407b1af28bd711c633ba11795def5af1c72439", subdir = "packages/strs" }
 fs_ops = { git = "https://github.com/AFK-surf/pion-native.git", rev = "82cacf32a59627e2e1136c32ce3284dd4402fdd9", subdir = "packages/fs_ops" }
 time = { git = "https://github.com/AFK-surf/pion-packages.git", rev = "dd407b1af28bd711c633ba11795def5af1c72439", subdir = "packages/time" }
+flate = { git = "https://github.com/AFK-surf/pion-packages.git", rev = "6bd996a4d9250e912b49d37ce1f51661346fc285", subdir = "packages/flate" }
+tar = { git = "https://github.com/AFK-surf/pion-packages.git", rev = "6bd996a4d9250e912b49d37ce1f51661346fc285", subdir = "packages/tar" }
+zip = { git = "https://github.com/AFK-surf/pion-packages.git", rev = "6bd996a4d9250e912b49d37ce1f51661346fc285", subdir = "packages/zip" }

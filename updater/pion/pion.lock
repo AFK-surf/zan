@@ -16,6 +16,13 @@ rev = "dd407b1af28bd711c633ba11795def5af1c72439"
 subdir = "packages/crypto"
 
 [[package]]
+name = "flate"
+git = "https://github.com/AFK-surf/pion-packages.git"
+ref = "rev:6bd996a4d9250e912b49d37ce1f51661346fc285"
+rev = "6bd996a4d9250e912b49d37ce1f51661346fc285"
+subdir = "packages/flate"
+
+[[package]]
 name = "fs_ops"
 git = "https://github.com/AFK-surf/pion-native.git"
 ref = "rev:82cacf32a59627e2e1136c32ce3284dd4402fdd9"
@@ -30,8 +37,22 @@ rev = "dd407b1af28bd711c633ba11795def5af1c72439"
 subdir = "packages/strs"
 
 [[package]]
+name = "tar"
+git = "https://github.com/AFK-surf/pion-packages.git"
+ref = "rev:6bd996a4d9250e912b49d37ce1f51661346fc285"
+rev = "6bd996a4d9250e912b49d37ce1f51661346fc285"
+subdir = "packages/tar"
+
+[[package]]
 name = "time"
 git = "https://github.com/AFK-surf/pion-packages.git"
 ref = "rev:dd407b1af28bd711c633ba11795def5af1c72439"
 rev = "dd407b1af28bd711c633ba11795def5af1c72439"
 subdir = "packages/time"
+
+[[package]]
+name = "zip"
+git = "https://github.com/AFK-surf/pion-packages.git"
+ref = "rev:6bd996a4d9250e912b49d37ce1f51661346fc285"
+rev = "6bd996a4d9250e912b49d37ce1f51661346fc285"
+subdir = "packages/zip"

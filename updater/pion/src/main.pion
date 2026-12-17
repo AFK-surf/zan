@@ -56,6 +56,14 @@ fn dispatch(w : World, args : Array[String]) -> Result[String, String] {
   } else if sub == "sign-envelope" && n == 5 {
     let manifest = parse_manifest(read_text(w, args[2])?)?
     Ok(marshal_envelope(sign_update_with_base64_key(manifest, args[3], read_text(w, args[4])?)?))
+  } else if sub == "extract-archive" && n == 5 {
+    let format = match args[2] {
+      "tar.gz" => BundleArchive::TarGz
+      "zip" => BundleArchive::Zip
+      _ => return Err("unknown bundle archive format")
+    }
+    unpack_bundle_archive(w, args[3], args[4], format)?
+    Ok("")
   } else if sub == "fetch-latest" && n >= 3 {
     let bases : Array[String] = []
     for i = 3; i < n; i = i + 1 { bases.push(args[i]) }
