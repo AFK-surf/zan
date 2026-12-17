@@ -41,6 +41,7 @@ import tempfile
 import threading
 import urllib.request
 import zipfile
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from datetime import datetime
 from pathlib import Path
@@ -520,6 +521,21 @@ func ParityDownload(ctx context.Context, base, path, digest string, size int64, 
 """
 
 
+def run_concurrently(tasks, workers: int | None = None) -> list:
+    """Run independent checks in threads and re-raise the first failure in task order."""
+    if not tasks:
+        return []
+    with ThreadPoolExecutor(max_workers=min(len(tasks), workers or len(tasks))) as pool:
+        futures = [pool.submit(task) for task in tasks]
+        return [future.result() for future in futures]
+
+
+def cpu_workers() -> int:
+    if hasattr(os, "sched_getaffinity"):
+        return max(1, len(os.sched_getaffinity(0)))
+    return os.cpu_count() or 1
+
+
 def run_bin(binary: Path, args: list[str], *, cwd: Path | None = None) -> tuple[int, bytes, bytes]:
     p = subprocess.run([str(binary), *args], stdout=subprocess.PIPE, stderr=subprocess.PIPE, cwd=str(cwd) if cwd else None)
     return p.returncode, p.stdout, p.stderr
@@ -729,15 +745,19 @@ def check_release_transport(go_bin: Path, pion_bin: Path, tmp: Path) -> int:
     alternate_digest = hashlib.sha256(b"x" * len(payload)).hexdigest()
     partial = (200, [("Content-Length", "10"), ("ETag", '"first"')], payload[:3])
     limit = 2 * 1024 * 1024
-    checks = 0
+    # Each case owns its servers and temp folders. Running them concurrently
+    # overlaps the binaries' retry backoff without sharing any fixture.
+    cases = []
 
     def call(binary, args, home):
         # Isolate and inspect temp files for both successful and failed transfers.
         env = dict(os.environ, TMPDIR=str(home), TMP=str(home), TEMP=str(home))
         return subprocess.run([str(binary), *args], capture_output=True, timeout=25, env=env)
 
-    def artifact(label, responses, ranges, *, error="", expected_digest=digest, allow_http="1"):
-        nonlocal checks
+    def artifact(*args, **kwargs):
+        cases.append(lambda: artifact_case(*args, **kwargs))
+
+    def artifact_case(label, responses, ranges, *, error="", expected_digest=digest, allow_http="1"):
         for binary in (go_bin, pion_bin):
             with tempfile.TemporaryDirectory(dir=tmp) as folder, release_server(
                 lambda i, _path, _headers: responses[i] if i < len(responses) else (418, [], b""),
@@ -761,7 +781,7 @@ def check_release_transport(go_bin: Path, pion_bin: Path, tmp: Path) -> int:
                 assert offsets == ranges, (label, binary, offsets)
                 assert all(path == "/" + artifact_path for path, _ in seen), (label, binary, seen)
                 assert all(h.get("Accept-Encoding") == "identity" for _, h in seen), (label, binary, seen)
-        checks += 1
+        return 1
 
     ok = (200, [("Content-Length", "10")], payload)
     suffix = (206, [("Content-Range", "bytes 3-9/10")], payload[3:])
@@ -800,8 +820,10 @@ def check_release_transport(go_bin: Path, pion_bin: Path, tmp: Path) -> int:
              error=f"download sha256 mismatch for {artifact_path}: got {digest} want {alternate_digest}")
     artifact("production base requires HTTPS", [], [], allow_http="0", error="refusing non-HTTPS base URL")
 
-    def latest(label, respond, paths, *, payload=b"envelope", error="", fallback=False):
-        nonlocal checks
+    def latest(*args, **kwargs):
+        cases.append(lambda: latest_case(*args, **kwargs))
+
+    def latest_case(label, respond, paths, *, payload=b"envelope", error="", fallback=False):
         for binary in (go_bin, pion_bin):
             with release_server(respond) as (url, seen):
                 bases = [url + "/missing", url + "/good///"] if fallback else [url]
@@ -818,7 +840,7 @@ def check_release_transport(go_bin: Path, pion_bin: Path, tmp: Path) -> int:
                 assert all(h.get("Cache-Control") == "no-cache" and not h.get("Range") for _, h in seen), (
                     label, binary, seen,
                 )
-        checks += 1
+        return 1
 
     envelope = (200, [], b"envelope")
     latest("manifest retry", lambda i, _path, _headers: [(429, [], b""), (500, [], b""), envelope][i],
@@ -835,24 +857,33 @@ def check_release_transport(go_bin: Path, pion_bin: Path, tmp: Path) -> int:
     latest("gzip manifest decompressed cap", lambda *_: (200, [("Content-Encoding", "gzip")], compressed_large),
            ["/latest.json"], error="latest.json exceeds maximum allowed size")
     overlong_gzip = [("Content-Encoding", "gzip"), ("Content-Length", str(limit + 1))]
-    with release_server(lambda *_: (200, overlong_gzip, b"")) as (url, seen):
-        result = call(pion_bin, ["fetch-latest", "1", url], tmp)
-        assert (result.returncode, result.stdout, result.stderr) == (
-            1, b"", b"latest.json exceeds maximum allowed size\n",
-        ), result
-        assert [path for path, _ in seen] == ["/latest.json"], seen
-    checks += 1
+
+    def overlong_gzip_case():
+        with release_server(lambda *_: (200, overlong_gzip, b"")) as (url, seen):
+            result = call(pion_bin, ["fetch-latest", "1", url], tmp)
+            assert (result.returncode, result.stdout, result.stderr) == (
+                1, b"", b"latest.json exceeds maximum allowed size\n",
+            ), result
+            assert [path for path, _ in seen] == ["/latest.json"], seen
+        return 1
+
+    cases.append(overlong_gzip_case)
     latest("redirect two hops", lambda i, *_: (
         (302, [("Location", f"/hop-{i}")], b"") if i < 2 else envelope),
         ["/latest.json", "/hop-0", "/hop-1"])
     latest("redirect third hop refused", lambda i, *_: (307, [("Location", f"/hop-{i}")], b""),
            ["/latest.json", "/hop-0", "/hop-1"], error="GET latest.json: redirect refused")
-    with release_server(lambda *_: envelope) as (other, cross_origin_requests):
-        latest("cross-host redirect refused",
-               lambda *_: (302, [("Location", other + "/never-reached")], b""),
-               ["/latest.json"], error="GET latest.json: redirect refused")
-        assert cross_origin_requests == [], cross_origin_requests
-    return checks
+
+    def cross_host_case():
+        with release_server(lambda *_: envelope) as (other, cross_origin_requests):
+            checks = latest_case("cross-host redirect refused",
+                                 lambda *_: (302, [("Location", other + "/never-reached")], b""),
+                                 ["/latest.json"], error="GET latest.json: redirect refused")
+            assert cross_origin_requests == [], cross_origin_requests
+        return checks
+
+    cases.append(cross_host_case)
+    return sum(run_concurrently(cases, 16))
 
 
 def check_release_proxy(go_bin: Path, pion_bin: Path) -> int:
@@ -1112,8 +1143,9 @@ def check_shifted_delta_sizes(go_bin: Path, pion_bin: Path, tmp: Path) -> int:
     old.mkdir()
     source = random.Random(92018).randbytes(6 * 1024 * 1024)
     (old / "image").write_bytes(source)
-    checks = 0
-    for shift in (4096, 16384, 65536, -65536):
+    shifts = (4096, 16384, 65536, -65536)
+    targets = {}
+    for shift in shifts:
         new = tmp / f"shift-new-{shift}"
         new.mkdir()
         inserted = random.Random(shift).randbytes(max(shift, 0))
@@ -1121,25 +1153,34 @@ def check_shifted_delta_sizes(go_bin: Path, pion_bin: Path, tmp: Path) -> int:
         for at in (1024 * 1024, 3 * 1024 * 1024, 5 * 1024 * 1024):
             target[at:at + 512] = random.Random(at).randbytes(512)
         (new / "image").write_bytes(target)
+        targets[shift] = target
 
-        sizes = {}
-        for label, builder, applier in (("Go", go_bin, pion_bin), ("Pion", pion_bin, go_bin)):
-            archive = tmp / f"shift-{shift}-{label}.zdelta"
-            args = ["build-delta", str(old), str(new), "darwin-arm64", "0.5.3", "0.5.4", str(archive)]
-            rc, sha, err = run_bin(builder, args)
-            assert rc == 0, (shift, label, err)
-            rc, layout, err = run_bin(go_bin, ["inspect-delta", str(archive)])
-            assert rc == 0, (shift, label, err)
-            assert json.loads(layout)["entries"][0]["op"] == "patch", (shift, label, layout)
-            sizes[label] = archive.stat().st_size
-            reconstructed = tmp / f"shift-out-{shift}-{label}"
-            rc, applied_sha, err = run_bin(
-                applier, ["apply-delta", str(old), str(archive), str(reconstructed), sha.strip().decode()]
-            )
-            assert (rc, applied_sha) == (0, sha), (shift, label, err)
-            assert (reconstructed / "image").read_bytes() == target, (shift, label)
+    def round_trip(shift, label, builder, applier):
+        new = tmp / f"shift-new-{shift}"
+        archive = tmp / f"shift-{shift}-{label}.zdelta"
+        args = ["build-delta", str(old), str(new), "darwin-arm64", "0.5.3", "0.5.4", str(archive)]
+        rc, sha, err = run_bin(builder, args)
+        assert rc == 0, (shift, label, err)
+        rc, layout, err = run_bin(go_bin, ["inspect-delta", str(archive)])
+        assert rc == 0, (shift, label, err)
+        assert json.loads(layout)["entries"][0]["op"] == "patch", (shift, label, layout)
+        reconstructed = tmp / f"shift-out-{shift}-{label}"
+        rc, applied_sha, err = run_bin(
+            applier, ["apply-delta", str(old), str(archive), str(reconstructed), sha.strip().decode()]
+        )
+        assert (rc, applied_sha) == (0, sha), (shift, label, err)
+        assert (reconstructed / "image").read_bytes() == targets[shift], (shift, label)
+        return archive.stat().st_size
 
-        print(f"ZDELTA_SHIFT_SIZE shift={shift} target_bytes={len(target)} go_bytes={sizes['Go']} "
+    # Every encoder/decoder round trip has its own archive and output tree.
+    pairs = (("Go", go_bin, pion_bin), ("Pion", pion_bin, go_bin))
+    jobs = [(shift, *pair) for shift in shifts for pair in pairs]
+    results = run_concurrently([lambda job=job: round_trip(*job) for job in jobs], cpu_workers())
+    all_sizes = {(shift, label): size for (shift, label, _, _), size in zip(jobs, results)}
+    checks = 0
+    for shift in shifts:
+        sizes = {label: all_sizes[shift, label] for label, _, _ in pairs}
+        print(f"ZDELTA_SHIFT_SIZE shift={shift} target_bytes={len(targets[shift])} go_bytes={sizes['Go']} "
               f"pion_bytes={sizes['Pion']}", flush=True)
         # Different matching and Zstd encoders need not emit the same bytes.
         # A shifted image must remain a delta, with only a bounded gap penalty.
@@ -1158,7 +1199,8 @@ def main() -> None:
     if not go_exe:
         raise SystemExit("ERROR: `go` not found in PATH")
 
-    with tempfile.TemporaryDirectory(prefix="zan_updater_pion_parity_") as td:
+    # The executor exits first, so background checks finish before cleanup.
+    with tempfile.TemporaryDirectory(prefix="zan_updater_pion_parity_") as td, ThreadPoolExecutor(3) as background:
         tmp = Path(td)
         mod_root = tmp / "updater_mod"
         mod_root.mkdir()
@@ -1180,16 +1222,29 @@ def main() -> None:
         (oracle_pkg / "main.go").write_text(GO_ORACLE_MAIN, encoding="utf-8")
         (oracle_pkg / "archive.go").write_text(GO_ARCHIVE_ORACLE, encoding="utf-8")
         go_bin = tmp / "go_oracle_bin"
-        subprocess.check_call([go_exe, "build", "-o", str(go_bin), "./cmd/parity-oracle"], cwd=str(mod_root))
+        builds = [lambda: subprocess.check_call(
+            [go_exe, "build", "-o", str(go_bin), "./cmd/parity-oracle"], cwd=str(mod_root),
+        )]
 
         if args.pion_bin:
             pion_bin = Path(args.pion_bin).resolve()
         else:
             pionc = os.environ.get("PIONC", "pionc")
             pion_bin = tmp / "pion_updater_bin"
-            subprocess.check_call([pionc, "build", str(PION_PKG_DIR), "-o", str(pion_bin)])
+            builds.append(lambda: subprocess.check_call([pionc, "build", str(PION_PKG_DIR), "-o", str(pion_bin)]))
+        run_concurrently(builds)
 
-        checks = check_release_transport(go_bin, pion_bin, tmp) + check_release_proxy(go_bin, pion_bin)
+        # Transport retry backoff and the CPU-bound shifted deltas overlap the
+        # serial matrices below. Each group has its own directory, so temp-file
+        # assertions only see their own files.
+        (tmp / "transport").mkdir()
+        (tmp / "shift").mkdir()
+        background_checks = [
+            background.submit(check_release_transport, go_bin, pion_bin, tmp / "transport"),
+            background.submit(check_release_proxy, go_bin, pion_bin),
+            background.submit(check_shifted_delta_sizes, go_bin, pion_bin, tmp / "shift"),
+        ]
+        checks = 0
         policy_checks = 0
 
         # --- Matrix 1: SemVer (incl. Unicode spaces U+00A0 / U+3000) & ValidateVersion ---
@@ -1365,7 +1420,6 @@ def main() -> None:
         checks += check_updater_locks(go_bin, pion_bin, tmp)
         checks += check_bundle_archives(go_bin, pion_bin, tmp)
         checks += check_zdelta_archive(go_bin, pion_bin, tmp)
-        checks += check_shifted_delta_sizes(go_bin, pion_bin, tmp)
 
         # Go time.Parse(time.RFC3339, s) exact boundary matrix
         rfc_cases = [
@@ -1596,6 +1650,7 @@ def main() -> None:
         assert_parity(go_bin, pion_bin, "resolve-updater:no_parent_climb", ["resolve-updater", str(u1 / "Application"), str(u1 / "Application"), "1"], expect_ok=True)
         checks += 3
 
+        checks += sum(future.result() for future in background_checks)
         print(f"GO_PION_PARITY_PASS checks={checks} policy_only_checks={policy_checks} "
               f"ed25519_in_pion=true live={args.live}")
 
