@@ -397,6 +397,8 @@ source_set("zan") {
   if (is_mac) {
     sources += [
       "zan_invar_view_mac.mm",
+      "zan_overlay_corner_policy.h",
+      "zan_overlay_widget_mac.mm",
       "zan_little_zan_mac.mm",
       "zan_remote_api.h",
       "zan_remote_flow.h",

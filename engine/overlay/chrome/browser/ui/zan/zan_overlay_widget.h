@@ -138,6 +138,10 @@ class ZanOverlayWidget : public views::WidgetObserver {
                          const std::string& params_json);
   void SyncBounds();
   void ApplyWindowCorners();
+#if BUILDFLAG(IS_MAC)
+  void ApplyMacWindowCorners(views::Widget* browser_widget);
+  void OnWidgetShowStateChanged(views::Widget* widget) override;
+#endif
   void KickVsyncPump();
   void InstallParentFocusSubclass();
   void FocusInvarSurface(bool request_view_focus);
