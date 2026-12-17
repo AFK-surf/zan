@@ -1,0 +1,112 @@
+import "lg"
+import "ui"
+import "view"
+
+fn settings_list_snapshot(folders : Int, extensions : Int, dark : Bool) -> String {
+  let folder_rows : Array[String] = []
+  for i in 1..<(folders + 1) {
+    folder_rows.push("{\"id\":\"folder-\{i}\",\"name\":\"Project \{i}\",\"spaceId\":\"studio\",\"items\":[]}")
+  }
+  let extension_rows : Array[String] = []
+  for i in 1..<(extensions + 1) {
+    extension_rows.push("{\"id\":\"extension-\{i}\",\"name\":\"Tool \{i}\",\"canPin\":true,\"enabled\":true}")
+  }
+  "{\"windowId\":\"settings-lists\",\"darkMode\":\{dark},\"activeProfileId\":\"Default\",\"activeSpaceId\":\"studio\",\"activeTabId\":10," +
+  "\"profiles\":[{\"id\":\"Default\",\"name\":\"Personal\",\"active\":true}]," +
+  "\"spaces\":[{\"id\":\"studio\",\"name\":\"Studio\",\"profileId\":\"Default\"}]," +
+  "\"tabs\":[{\"id\":10,\"title\":\"Docs\",\"url\":\"https://docs.example.com\",\"spaceId\":\"studio\"}]," +
+  "\"folders\":[" + folder_rows.join(",") + "],\"extensions\":[" + extension_rows.join(",") + "]," +
+  "\"overlay\":{\"open\":true,\"seq\":1,\"intent\":\"settings\",\"scope\":\"all\",\"initialQuery\":\"\"}}"
+}
+
+fn settings_list_filter(t : ui::Tester, text : String) -> Unit {
+  t.act(view::Role::TextField, view::Action::SetText(text), label="Filter Settings")
+  t.run_for(300.0)
+  t.draw()
+}
+
+fn settings_list_scroll(t : ui::Tester, role : view::Role, label : String, to_end~ : Bool = true) -> Unit {
+  let (x, y, w, h) = t.get(role, label=label).rect
+  t.wheel(x + w / 2.0, y + h / 2.0, if to_end { 100000.0 } else { -100000.0 })
+  t.run_for(300.0)
+  t.draw()
+}
+
+fn settings_list_nodes() -> Int {
+  match ui::view_tree() {
+    Some(tree) => tree.alive()
+    None => 0
+  }
+}
+
+fn settings_list_audit(t : ui::Tester, label : String) -> Unit {
+  let faults = t.contrast_faults()
+  debug_assert(faults.length() == 0, "\{label}: " + faults.join(" | "))
+  t.assert_shadow_clip(sigma=2.5, include_viewport=true, label=label)
+}
+
+test "Settings lists: 200 folders and 60 extensions stay bounded and activate their own rows after scrolling" {
+  with_zan_test_globals(fn() {
+    for dark in [false, true] {
+      let calls : Array[String] = []
+      let store = SidebarStore::new(19460, fn(method, payload) { calls.push(method + ":" + payload) }, fn(_, _, _, _) { () })
+      store.apply_snapshot(parse_snapshot_json(settings_list_snapshot(25, 25, dark)))
+      let t = ui::Tester::tree(
+        fn(root : view::View) -> Unit { build_overlay_view(root, store) },
+        w=1280.0,
+        h=1100.0,
+        dark=dark,
+        theme=lg::ui_theme,
+        fanout_limit=64,
+        scroll_each_limit=50,
+      )
+      t.run_for(400.0)
+      t.draw()
+      let small = settings_list_nodes()
+      store.apply_snapshot(parse_snapshot_json(settings_list_snapshot(200, 60, dark)))
+      t.run_for(300.0)
+      t.draw()
+      let large = settings_list_nodes()
+      debug_assert(small > 0 && large <= small + 64 && large < 1300, "Settings nodes: \{small} at 25/25 and \{large} at 200/60")
+
+      settings_list_filter(t, "Folders")
+      let first_folder = "Add Active Tab to Folder Project 1"
+      let add_folder = "Add Active Tab to Folder Project 195"
+      let delete_folder = "Delete Folder Project 195"
+      debug_assert(t.query(view::Role::Button, label=add_folder) is None, "far folder starts outside the AX tree")
+      debug_assert(t.query(view::Role::Button, label="Manage Extensions") is None, "folder filter hides extensions")
+      t.act(view::Role::Button, view::Action::Focus, label=first_folder)
+      debug_assert(t.focused() is Some(f) && f.label == first_folder, "the first folder action takes keyboard focus")
+      settings_list_scroll(t, view::Role::Button, first_folder)
+      debug_assert(t.query(view::Role::Button, label=add_folder) is Some(_), "the far folder is exposed after scrolling")
+      debug_assert(settings_list_nodes() < 1300, "recycled folder rows stay within the node budget at the far end")
+      // Tester::focused reads AX, which omits kept rows while they are offscreen.
+      settings_list_scroll(t, view::Role::Button, add_folder, to_end=false)
+      debug_assert(t.focused() is Some(f) && f.label == first_folder, "the first folder action still has keyboard focus after scrolling back")
+      settings_list_scroll(t, view::Role::Button, first_folder)
+      let _ = t.get(view::Role::TextField, label="New Folder Name")
+      calls.clear()
+      t.click(view::Role::Button, label=add_folder)
+      t.click(view::Role::Button, label=delete_folder)
+      debug_assert(calls == [
+        "moveTabToFolder:{\"id\":10,\"folderId\":\"folder-195\",\"spaceId\":\"studio\"}",
+        "deleteFolder:{\"id\":\"folder-195\"}",
+      ], "folder actions: " + calls.join(" | "))
+      settings_list_audit(t, "folders at end")
+
+      settings_list_filter(t, "Extensions")
+      let first_extension = "Pin Tool 1 in the sidebar: Off"
+      let pin_extension = "Pin Tool 55 in the sidebar: Off"
+      debug_assert(t.query(view::Role::TextField, label="New Folder Name") is None, "extension filter hides folders")
+      debug_assert(t.query(view::Role::Switch, label=pin_extension) is None, "far extension starts outside the AX tree")
+      settings_list_scroll(t, view::Role::Switch, first_extension)
+      let _ = t.get(view::Role::Button, label="Manage Extensions")
+      calls.clear()
+      t.click(view::Role::Switch, label=pin_extension)
+      debug_assert(calls == ["setExtensionPinned:{\"id\":\"extension-55\",\"pinned\":true}"], "extension action: " + calls.join(" | "))
+      settings_list_audit(t, "extensions at end")
+      debug_assert(settings_list_nodes() < 1300, "recycled rows stay within the node budget at the far end")
+      t.dispose()
+    }
+  })
+}

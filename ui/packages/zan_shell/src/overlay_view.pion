@@ -1298,6 +1298,43 @@ fn ov_clear_settings_submodes(store : SidebarStore) -> Unit {
   zan_space_edit_drop(store, "settings")
 }
 
+// Keep the card's action outside the list. Short lists keep their natural height.
+fn ov_settings_list(
+  parent : view::View,
+  keys : () -> Array[String],
+  row_height : Double,
+  build_row : (view::View, () -> String) -> Unit,
+) -> Unit {
+  parent.show(fn() { keys().length() > 0 }, at_once=true, fn(list : view::View) -> Unit {
+    let _ = list.height(fn() { Some(keys().length().min(8).to_double() * row_height) }).clips(true).rigid()
+    let focused_id = signals::signal("")
+    let _ = list.box(fn(vp : view::View) -> Unit {
+      let _ = vp.scrolls_reused(
+        view::Scroll::new(),
+        keys,
+        fn(slot : view::View, key : () -> String) -> Unit {
+          build_row(slot, key)
+          slot.reacts(fn() { slot.focus_within() }, fn(focused : Bool) -> Unit {
+            let id = signals::untracked(key)
+            if focused {
+              focused_id.set(id)
+            } else if focused_id.untracked() == id {
+              focused_id.set("")
+            }
+          })
+        },
+        est=row_height,
+        slop=ui::touch_slop(),
+        bar=ui::tree_scroll_bar(),
+        keep_alive=fn() {
+          let id = focused_id.get()
+          if id == "" { [] } else { [id] }
+        },
+      ).fill()
+    })
+  })
+}
+
 fn build_zan_settings_extra_general(
   parent : view::View,
   store : SidebarStore,
@@ -1913,18 +1950,18 @@ fn build_zan_settings_extra_general(
     "",
     fn() { !store.is_off_the_record.get() && matches(ov_kw_folders) },
     fn(g : view::View) -> Unit {
-      g.each(
+      ov_settings_list(
+        g,
         fn() { store.folder_ids.get() },
-        fn(fid : String) { fid },
-        fn(slot : view::View, fid_sig : signals::Signal[String]) -> Unit {
-          let fid_now = fn() { fid_sig.get() }
+        43.0,
+        fn(slot : view::View, fid_now : () -> String) -> Unit {
           let fl_now = fn() { store.folder_signal(fid_now()).get() }
           let _ = slot.box(fn(row : view::View) -> Unit {
             let _ = row
             .row(view::Live::Is(true))
             .lines_up(view::Live::Is(Some(view::Along::Middle)))
             .lies_along(view::Live::Is(view::Lies::Between))
-            .min_height(view::Live::Is(Some(42.0)))
+            .height(view::Live::Is(Some(42.0)))
             .padding(view::Live::Is((12.0, 6.0, 12.0, 6.0)))
             .gap(view::Live::Is(8.0))
             shell_ui::shell_settings_row_glyph(row, shell_ui::ICON_FOLDER)
@@ -1946,7 +1983,7 @@ fn build_zan_settings_extra_general(
                   let tid = store.active_tab_id.untracked()
                   if tid >= 0 {
                     let eff_sp = zan_effective_space_id(store.snapshot.untracked())
-                    (store.invoke)("moveTabToFolder", json_obj_move_tab_to_folder(tid, fid_sig.untracked(), eff_sp))
+                    (store.invoke)("moveTabToFolder", json_obj_move_tab_to_folder(tid, signals::untracked(fid_now), eff_sp))
                   }
                 },
                 "folder-plus",
@@ -1955,7 +1992,7 @@ fn build_zan_settings_extra_general(
               let _ = shell_ui::shell_settings_icon_action(
                 acts,
                 fn() { "Delete Folder " + fl_now().name },
-                fn() { (store.invoke)("deleteFolder", json_obj_str("id", fid_sig.untracked())) },
+                fn() { (store.invoke)("deleteFolder", json_obj_str("id", signals::untracked(fid_now))) },
                 "trash",
                 "Delete",
                 danger=true,
@@ -1964,7 +2001,6 @@ fn build_zan_settings_extra_general(
           })
           shell_ui::shell_settings_rule(slot)
         },
-        at_once=true,
       )
       shell_ui::shell_settings_add_bar(g, fn(add_row : view::View) -> Unit {
         ov_add_settings_input(
@@ -2073,22 +2109,31 @@ fn build_zan_settings_extra_general(
           icons.put(p.0, p.1)
         }
       })
-      g.each(
-        fn() { store.extensions.get() },
-        fn(e : ExtensionItem) { e.id },
-        fn(slot : view::View, ext_sig : signals::Signal[ExtensionItem]) -> Unit {
-          let ext = fn() { ext_sig.get() }
+      let extensions = g.keyed_by(fn() { store.extensions.get() }, fn(e : ExtensionItem) { e.id })
+      ov_settings_list(
+        g,
+        fn() { extensions.keys() },
+        45.0,
+        fn(slot : view::View, eid : () -> String) -> Unit {
+          let ext = fn() { extensions.get(eid()) }
+          let name = fn() {
+            match ext() {
+              Some(e) => e.name
+              None => ""
+            }
+          }
+          let pinned = fn() { ext() is Some(e) && e.pinned }
           let _ = slot.box(fn(row : view::View) -> Unit {
             let _ = row
             .row(view::Live::Is(true))
             .lines_up(view::Live::Is(Some(view::Along::Middle)))
-            .min_height(view::Live::Is(Some(44.0)))
+            .height(view::Live::Is(Some(44.0)))
             .padding(view::Live::Is((12.0, 6.0, 12.0, 6.0)))
             .gap(view::Live::Is(8.0))
             // (its own icon where the host gives one, else its letter on a tile, as Favorites' sites)
             let _ = row.box(fn(ic : view::View) -> Unit {
               let _ = ic.width(view::Live::Is(Some(28.0))).height(view::Live::Is(Some(28.0))).shrink(view::Live::Is(0.0)).center()
-              let key_by = fn() { icons.get(ext().id).unwrap_or(None) }
+              let key_by = fn() { icons.get(eid()).unwrap_or(None) }
               ic.show(fn() { key_by().is_some() }, at_once=true, fn(img : view::View) -> Unit {
                 let _ = img
                 .width(view::Live::Is(Some(20.0)))
@@ -2099,27 +2144,26 @@ fn build_zan_settings_extra_general(
                 .image_contains(view::Live::Is(true))
               })
               ic.show(fn() { key_by().is_none() }, at_once=true, fn(mono : view::View) -> Unit {
-                let _ = shell_ui::shell_site_tile(mono, fn() { ext().name }, size=20.0)
+                let _ = shell_ui::shell_site_tile(mono, name, size=20.0)
               })
             })
             let _ = row.box(fn(lbl : view::View) -> Unit {
               let _ = lbl.grow(view::Live::Is(1.0)).basis(view::Live::Is(Some(0.0))).min_width(view::Live::Is(Some(0.0)))
-              let _ = <ui::Text in={lbl} size={13.0} lines={1} color_by=>{lg::surface_in(lbl).ink} text_by=>{ext().name} />.allow_ellipsis(
+              let _ = <ui::Text in={lbl} size={13.0} lines={1} color_by=>{lg::surface_in(lbl).ink} text_by=>{name()} />.allow_ellipsis(
                 view::Live::Is(true),
               )
             })
-            row.show(fn() { ext().can_pin }, at_once=true, fn(sw : view::View) -> Unit {
+            row.show(fn() { ext() is Some(e) && e.can_pin }, at_once=true, fn(sw : view::View) -> Unit {
               let _ = shell_ui::shell_settings_toggle(
                 sw,
-                fn() { ext().pinned },
-                fn(next : Bool) -> Unit { (store.invoke)("setExtensionPinned", json_obj_extension_pin(ext_sig.untracked().id, next)) },
-                fn() { "Pin " + ext().name + " in the sidebar: " + (if ext().pinned { "On" } else { "Off" }) },
+                pinned,
+                fn(next : Bool) -> Unit { (store.invoke)("setExtensionPinned", json_obj_extension_pin(signals::untracked(eid), next)) },
+                fn() { "Pin " + name() + " in the sidebar: " + (if pinned() { "On" } else { "Off" }) },
               )
             })
           })
           shell_ui::shell_settings_rule(slot)
         },
-        at_once=true,
       )
       shell_ui::shell_settings_press_row(
         g,
