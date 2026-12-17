@@ -3,9 +3,9 @@ import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import test from "node:test";
+import test, { before, describe } from "node:test";
 import { fileURLToPath } from "node:url";
-import { describeBuild, engineInputs, hasCommit } from "./engine-build-id.mjs";
+import { describeBuild, engineInputs, ensureCommit, hasCommit } from "./engine-build-id.mjs";
 import {
   INPUT_OBJECTS,
   OUTPUT_OBJECTS,
@@ -43,6 +43,11 @@ const rootDir = path.resolve(scriptDir, "..", "..");
 const cases = JSON.parse(fs.readFileSync(path.join(rootDir, "engine/gcp/cases.json"), "utf8")).cases;
 const EXPECTED = { runId: "r1", headSha: "a".repeat(40), inputDigest: "b".repeat(64) };
 const result = (extra) => ({ ...EXPECTED, infra: false, ...extra });
+
+// Each CLI run below drives the real driver against its own fake gcloud, temp dir and loopback GCS, and
+// mostly waits on fake `sleep`s and timers. They share no state, so they run concurrently in one suite.
+const cliTests = [];
+const cliTest = (...args) => cliTests.push(args);
 
 test("the pin names a read-only snapshot and a build record of its baseline", () => {
   const pin = loadPin();
@@ -267,7 +272,7 @@ test("engine-compile-win.yml: manual workflow_dispatch only, cleanup always, nev
   assert.match(wf, /vars\.ZAN_GCP_WIF_PROVIDER != '' && vars\.ZAN_GCP_CI_SA != ''/);
 });
 
-test("a cancelled run deletes its VM and disk, and a failed delete is never reported as deleted", { skip: process.platform === "win32" }, async () => {
+cliTest("a cancelled run deletes its VM and disk, and a failed delete is never reported as deleted", { skip: process.platform === "win32" }, async () => {
   const bin = fs.mkdtempSync(path.join(os.tmpdir(), "zan-fake-gcloud-"));
   const log = path.join(bin, "calls.log");
   fs.writeFileSync(
@@ -597,7 +602,7 @@ esac
   };
 }
 
-test("late: a signal during disks create never lets the run start instances create", { skip: process.platform === "win32" }, async () => {
+cliTest("late: a signal during disks create never lets the run start instances create", { skip: process.platform === "win32" }, async () => {
   const h = await harness({ diskSleep: 2 });
   await h.waitFor("disk");
   h.child.kill("SIGTERM");
@@ -611,7 +616,7 @@ test("late: a signal during disks create never lets the run start instances crea
   assert.ok(gcs.some((g) => g.startsWith("DELETE") && g.includes("lease.json")), "the lease is released once both are confirmed gone");
 });
 
-test("timeout: a create that outlives the in-flight wait keeps the lease and is never reported deleted", { skip: process.platform === "win32" }, async () => {
+cliTest("timeout: a create that outlives the in-flight wait keeps the lease and is never reported deleted", { skip: process.platform === "win32" }, async () => {
   const h = await harness({ diskSleep: 3, env: { ZAN_INFLIGHT_WAIT_MS: "300" } });
   await h.waitFor("disk");
   h.child.kill("SIGTERM");
@@ -623,7 +628,7 @@ test("timeout: a create that outlives the in-flight wait keeps the lease and is 
   assert.ok(!gcs.some((g) => g.startsWith("DELETE") && g.includes("lease.json")), "the lease is kept");
 });
 
-test("double: SIGTERM then SIGINT share one cleanup and exit only after it finished", { skip: process.platform === "win32" }, async () => {
+cliTest("double: SIGTERM then SIGINT share one cleanup and exit only after it finished", { skip: process.platform === "win32" }, async () => {
   const h = await harness({ diskSleep: 2 });
   await h.waitFor("disk");
   h.child.kill("SIGTERM");
@@ -680,7 +685,7 @@ test("lease budget: checked at the top of every round, and a lease granted after
   assert.deepEqual(aborted, { late: true, generation: "11" }, "a create that landed after the abort is recognised as ours");
 });
 
-test("late 200 on the CLI: zero disks, zero VMs, the lease released by its generation, exit 2", { skip: process.platform === "win32" }, async () => {
+cliTest("late 200 on the CLI: zero disks, zero VMs, the lease released by its generation, exit 2", { skip: process.platform === "win32" }, async () => {
   const h = await harness({ args: ["--lease-wait-minutes", "0.06"], postDelayMs: 6000 });
   const { code, out, calls, gcs } = await h.done();
   assert.equal(code, 2, out);
@@ -689,7 +694,7 @@ test("late 200 on the CLI: zero disks, zero VMs, the lease released by its gener
   assert.match(out, /\*\*unverified\*\*: no build lease within the budget \(the lease, taken only after the wait budget ran out/);
 });
 
-test("a 200 whose body stalls is an unknown outcome: zero disks, zero VMs, the lease released by generation, exit 2", { skip: process.platform === "win32" }, async () => {
+cliTest("a 200 whose body stalls is an unknown outcome: zero disks, zero VMs, the lease released by generation, exit 2", { skip: process.platform === "win32" }, async () => {
   const h = await harness({ args: ["--lease-wait-minutes", "0.06"], stallBody: true });
   const { code, out, calls, gcs } = await h.done();
   assert.equal(code, 2, out);
@@ -697,7 +702,7 @@ test("a 200 whose body stalls is an unknown outcome: zero disks, zero VMs, the l
   assert.ok(gcs.some((g) => g.startsWith("DELETE") && g.includes("lease.json") && g.includes("ifGenerationMatch=1")), gcs.join("\n"));
 });
 
-test("slow input upload counts against the run deadline but leaves the lease wait intact", { skip: process.platform === "win32" }, async () => {
+cliTest("slow input upload counts against the run deadline but leaves the lease wait intact", { skip: process.platform === "win32" }, async () => {
   for (const deadline of ["10", "2"]) {
     const h = await harness({ args: ["--lease-wait-minutes", "1", "--deadline-minutes", deadline], advancePostMs: 120_000 });
     const { code, out, calls, gcs } = await h.done();
@@ -714,4 +719,11 @@ test("slow input upload counts against the run deadline but leaves the lease wai
       assert.match(out, /the lease, taken only after the wait budget ran out/);
     }
   }
+});
+
+describe("CLI runs against a fake gcloud and GCS", { concurrency: true }, () => {
+  // Every run fetches the pin's base commit into this checkout when a shallow clone lacks it. Fetch it once here,
+  // as the first run did when they ran one after another, so concurrent fetches do not race on the shallow file.
+  if (process.platform !== "win32") before(() => ensureCommit(rootDir, loadPin().base.zanCommit, { fetch: true }));
+  for (const args of cliTests) test(...args);
 });
