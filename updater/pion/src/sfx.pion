@@ -15,10 +15,11 @@ let SFX_TRAILER_BYTES : Int = 144
 let SFX_MAX_PART : Int64 = 67108864L
 let SFX_MAX_PAYLOAD : Int64 = 2147483648L
 let SFX_UNINSTALLER : String = "Uninstall.exe"
-// The strongest settings the Pion encoder offers (Go packs at its best level
-// with a 32 MiB window, so installers stay somewhat larger).
-let SFX_ZSTD_LEVEL : Int = 9
-let SFX_ZSTD_WINDOW_LOG : Int = 23
+// zstd's strongest level with a 32 MiB window: 13% smaller than level 9 on
+// the Windows payload, about 4 minutes to pack, and the stub decodes it in
+// under 75 MB (the window limit in `sfx_reader`).
+let SFX_ZSTD_LEVEL : Int = 19
+let SFX_ZSTD_WINDOW_LOG : Int = 25
 
 struct SfxTrailer {
   version : String
@@ -414,7 +415,7 @@ fn sfx_reader(
 ) -> Result[(Int) -> Result[Bytes, String], String] {
   let mut offset = start
   let end = start + size
-  // The Go packer writes 32 MiB windows; the installer stub accepts them.
+  // The packer writes 32 MiB windows (SFX_ZSTD_WINDOW_LOG); the stub accepts them.
   let limits = zstd::ZstdLimits::{ ..zstd::ZstdLimits::default(), max_window_bytes: 33554432 }
   let decoder = archive_result(zstd::ZstdStreamDecoder::with_limits_max_output(limits, limit), zstd::zstd_error_to_string)?
   let mut more = false
