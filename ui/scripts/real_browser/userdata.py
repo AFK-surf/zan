@@ -117,10 +117,17 @@ def remove(directory, seconds=10, sleep=time.sleep, clock=time.monotonic):
 @contextmanager
 def scratch(prefix):
     """A fresh user-data directory, deleted afterwards without replacing the run's own failure."""
-    directory = Path(tempfile.mkdtemp(prefix=prefix))
+    root = None
+    if os.environ.get("ZAN_CAPTURE_CRASHPAD") == "true":
+        root = Path(os.environ["RUNNER_TEMP"])
+        (root / "zan-fixtures").mkdir(exist_ok=True)
+    directory = Path(tempfile.mkdtemp(prefix=prefix, dir=root / "zan-fixtures" if root else None))
     failed = True
     try:
         yield directory
         failed = False
     finally:
+        if failed and root:
+            from crash_artifacts import collect
+            settle(True, lambda: collect(directory, root / "zan-crashes"))
         settle(failed, lambda: remove(directory))

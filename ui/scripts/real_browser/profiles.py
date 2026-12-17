@@ -15,6 +15,7 @@ import websocket
 import app_menu
 import extensions
 import favorites
+import frame_intervals
 import layout
 import mac_candidate
 from address_search import check_search, search_provider
@@ -59,6 +60,7 @@ class Browser:
         self.proc, self.profile, self.ws, self.desktop = proc, profile, ws, desktop
         self.seq = 0
         self.gpu_pid = None
+        self.drag_interval = None
 
     def cdp(self, method, *, session=None, **params):
         self.seq += 1
@@ -531,6 +533,9 @@ def launch(exe, profile, lib, extension=None, *, search_base=None, profile_id=No
             def dumps():
                 time.sleep(WIND_DOWN)
                 no_dumps(profile)
+                if sys.platform == "darwin" and browser is not None:
+                    frame_intervals.check(profile, browser.drag_interval if TRACE.enabled else None,
+                                          require_drag=TRACE.enabled and not failed)
 
             # One closing sequence for every exit, with the dump check last.
             settle(failed, fixture, controls, lambda: ws and ws.close(), end, dumps)
@@ -664,8 +669,13 @@ def case_drag_before(browser):
     start, end = until("inactive Row 2 below Row 1", settled, browser.proc)
     with TRACE.input(browser, "case_drag_before", "virtual-top", "Button", "Row 2", until,
                      action="drag-before:Row 1"):
-        browser.desktop.drag(start, end)
+        if sys.platform == "darwin":
+            began = browser.desktop.drag(start, end, steps=48)
+        else:
+            browser.desktop.drag(start, end)
     until("Row 2 moved before Row 1", lambda: row("Row 2")[1] < row("Row 1")[1], browser.proc)
+    if sys.platform == "darwin":
+        browser.drag_interval = (began, frame_intervals.boundary())
     if browser.cdp("Runtime.evaluate", session=session, expression="document.hidden")["result"]["value"]:
         raise AssertionError("Dragging Row 2 switched away from Row 1")
     TRACE.finish()

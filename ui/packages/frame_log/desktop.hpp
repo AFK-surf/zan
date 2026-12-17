@@ -2,6 +2,9 @@
 #include "frame_store.hpp"
 #include <functional>
 #include <atomic>
+#ifdef __APPLE__
+#include <dispatch/dispatch.h>
+#endif
 
 namespace frame_log {
 fs::path user_data_dir();
@@ -20,6 +23,12 @@ class Recorder {
  public:
   Recorder() { std::thread([this] { run(); }).detach(); }
 
+#ifdef __APPLE__
+  void remote(RemoteEvent event) {
+    if (remote_.push(event)) notify();
+  }
+#endif
+
   void frame(Frame frame) {
     std::lock_guard<std::mutex> guard(lock_);
     if (queue_.size() >= kQueueLimit) {
@@ -33,7 +42,7 @@ class Recorder {
         ++lost_;
       }
     });
-    wake_.notify_one();
+    notify();
   }
 
   void event(EngineEvent event) {
@@ -48,7 +57,7 @@ class Recorder {
       if (failed) ++lost_;
       --queued_events_;
     });
-    wake_.notify_one();
+    notify();
   }
 
   void setup(const char* path, uint32_t capabilities) {
@@ -71,6 +80,9 @@ class Recorder {
       try {
         uint64_t lost;
         { std::lock_guard<std::mutex> guard(lock_); lost = lost_; }
+#ifdef __APPLE__
+        lost += remote_.lost();
+#endif
         snapshot = std::make_shared<Snapshot>(store.snapshot(now_ms(), version, os_version(), scale, hz, lost, caps, dir));
       } catch (const std::exception&) {}
       std::lock_guard<std::mutex> guard(lock_);
@@ -78,7 +90,7 @@ class Recorder {
       request->state = snapshot ? 1 : -1;
       request->message = snapshot ? snapshot->summary : "Local diagnostics could not be read.";
     });
-    wake_.notify_one();
+    notify();
   }
 
   int status(int sid, std::string* message = nullptr) {
@@ -122,7 +134,7 @@ class Recorder {
       request->state = ok ? 3 : -1;
       request->snapshot.reset();
     });
-    wake_.notify_one();
+    notify();
   }
 
   void forget(int sid) {
@@ -130,6 +142,16 @@ class Recorder {
     slots_.at(sid).reset();
   }
  private:
+#ifdef __APPLE__
+  // A counted wake cannot be lost between testing the ring and sleeping.
+  // The callback never needs the UI queue mutex or an allocated closure.
+  RemoteQueue<kQueueLimit> remote_;
+  dispatch_semaphore_t ready_ = dispatch_semaphore_create(0);
+  void notify() { dispatch_semaphore_signal(ready_); }
+#else
+  std::condition_variable wake_;
+  void notify() { wake_.notify_one(); }
+#endif
   void run() {
     Store store(user_data_dir());
     for (;;) {
@@ -137,7 +159,24 @@ class Recorder {
       auto midnight = Clock::time_point(std::chrono::milliseconds((now_ms() / kDayMs + 1) * kDayMs));
       std::unique_lock<std::mutex> guard(lock_);
       while (Clock::now() < midnight) {
+#ifdef __APPLE__
+        guard.unlock();
+        auto delay = std::chrono::duration_cast<std::chrono::nanoseconds>(midnight - Clock::now());
+        if (dispatch_semaphore_wait(ready_, dispatch_time(DISPATCH_TIME_NOW, delay.count()))) break;
+        RemoteEvent event{};
+        if (remote_.pop(event)) {
+          bool failed = false;
+          try { store.append(event, now_ms()); }
+          catch (const std::exception&) { failed = true; }
+          guard.lock();
+          if (failed) ++lost_;
+          continue;
+        }
+        guard.lock();
+        if (queue_.empty()) continue;
+#else
         if (!wake_.wait_until(guard, midnight, [this] { return !queue_.empty(); })) break;
+#endif
         auto work = std::move(queue_.front());
         queue_.pop_front();
         guard.unlock();
@@ -147,7 +186,6 @@ class Recorder {
     }
   }
   std::mutex lock_;
-  std::condition_variable wake_;
   std::deque<std::function<void(Store&)>> queue_;
   std::array<std::shared_ptr<Preview>, 32> slots_;
   size_t queued_events_ = 0;

@@ -39,6 +39,7 @@ jobs:
     timeout-minutes: 5
     env:
       ZAN_VERSION: ${{ inputs.version }}
+      ZAN_CAPTURE_CRASHPAD: ${{ inputs.platform == 'win32-x64' && inputs.version == '' }}
     steps:
       - name: Record job start
         shell: bash
@@ -153,6 +154,22 @@ jobs:
         env:
           ZAN_REQUIRE_ACTION_TRACE: '1'
         run: python ui/scripts/real_browser/profiles.py --suite profiles --ui "ui/out/trace/${CANDIDATE##*/}"
+
+      - name: Summarize Windows browser crashes
+        if: failure() && runner.os == 'Windows' && inputs.version == ''
+        env:
+          SUITE: ${{ matrix.suite }}
+        run: python ui/scripts/real_browser/crash_artifacts.py
+
+      - name: Upload Windows browser crashes
+        if: failure() && runner.os == 'Windows' && inputs.version == ''
+        uses: actions/upload-artifact@v4
+        with:
+          name: browser-crashes-win32-x64-${{ matrix.suite }}-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/zan-crashes/**/*.dmp
+            ${{ runner.temp }}/zan-crashes/**/*.json
+          retention-days: 3
 
       - name: Uninstall candidate
         if: always() && steps.install.outcome == 'success'

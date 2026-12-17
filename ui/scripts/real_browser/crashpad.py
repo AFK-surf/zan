@@ -58,6 +58,18 @@ def verify_handler(pid, profile):
 
 if __name__ == "__main__":
     profile = Path(sys.argv[1])
-    if len(sys.argv) == 3:
-        verify_handler(int(sys.argv[2]), profile)
-    no_dumps(profile)
+    # The Node navigation smoke owns a separate user-data fixture and
+    # removes it itself. Save any dumps seen by its standalone checks here.
+    try:
+        if len(sys.argv) == 3:
+            verify_handler(int(sys.argv[2]), profile)
+        no_dumps(profile)
+        if len(sys.argv) == 2 and sys.platform == "darwin":
+            import frame_intervals
+            frame_intervals.check(profile)
+    except Exception:
+        if os.environ.get("ZAN_CAPTURE_CRASHPAD") == "true" and profile.name == "user-data":
+            from crash_artifacts import collect
+            from userdata import settle
+            settle(True, lambda: collect(profile.parent, Path(os.environ["RUNNER_TEMP"]) / "zan-crashes"))
+        raise

@@ -29,7 +29,7 @@ static iv_base base;
 static iv_frame frame;
 static float instances[IV_MAX_INSTANCES * IV_INSTANCE_FLOATS];
 static unsigned wakes, images, glyphs;
-static int many, overlay, closed;
+static int many, overlay, closed, reject_packet;
 static unsigned counts[3];
 static ZanRemoteLease seen[3][16];
 
@@ -53,6 +53,7 @@ static void launch(const char *exe, const char *lib) {
 }
 static void wake(void *ctx) { ++wakes; }
 static int enqueue(void *ctx, ZanRemoteLease key, void *bytes, uint32_t flags) {
+  if (reject_packet) return 0;
   if (many) {
     assert(key.surface == 1 || key.surface == 2);
     unsigned id = key.surface;
@@ -550,6 +551,54 @@ static void cards(const ZanInvarHostVtable *host) {
   puts("REMOTE_CARDS_OK click-through, action hit, no activation, movement, DPI and detach");
 }
 
+static void test_remote_diagnostics(NSString *arg) {
+  // Reject one real packet, then keep all three slots. Advance the tick
+  // clock past starvation without sleeping or waiting on a GPU.
+  assert(api->resize(1, 240, 640, 1));
+  push(@"Test");
+  reject_packet = 1;
+  assert(!api->tick(NSProcessInfo.processInfo.systemUptime * 1000));
+  reject_packet = 0;
+  assert(!api->restart(1));
+  assert(api->restart(2));
+  many = 1;
+  for (int i = 0; i < 3; ++i) {
+    api->invalidate(1);
+    assert(api->tick(NSProcessInfo.processInfo.systemUptime * 1000));
+  }
+  assert(counts[1] == 3);
+  api->invalidate(1);
+  double now = NSProcessInfo.processInfo.systemUptime * 1000;
+  assert(api->tick(now + 150));
+  assert(api->tick(now + 200));
+  assert(counts[1] == 3);
+  many = 0;
+  NSString *root = [arg substringFromIndex:@"--user-data-dir=".length];
+  NSString *dir = [root stringByAppendingString:@"/Diagnostics/v1"];
+  NSMutableArray *kinds = [NSMutableArray array];
+  for (int i = 0; i < 200; ++i) {
+    [kinds removeAllObjects];
+    for (NSString *name in [NSFileManager.defaultManager contentsOfDirectoryAtPath:dir error:nil]) {
+      if (![name hasPrefix:@"remote-"]) continue;
+      NSString *log = [NSString stringWithContentsOfFile:[dir stringByAppendingPathComponent:name]
+                                               encoding:NSUTF8StringEncoding error:nil];
+      for (NSString *row in [log componentsSeparatedByString:@"\n"]) {
+        if (!row.length) continue;
+        NSArray *e = [NSJSONSerialization JSONObjectWithData:[row dataUsingEncoding:NSUTF8StringEncoding]
+                                                     options:0 error:nil];
+        if (e.count != 5) continue;
+        [kinds addObject:e[2]];
+        if ([e[2] intValue] == 1)
+          assert([e[1] intValue] == 1 && [e[3] intValue] == 3 && [e[4] longLongValue] >= 150000);
+      }
+    }
+    if ([kinds containsObject:@1]) break;
+    [NSThread sleepForTimeInterval:0.01];
+  }
+  assert([kinds containsObject:@1] && [kinds containsObject:@2] && [kinds containsObject:@5]);
+  puts("REMOTE_R3_OK packet rejection, restart failure and slot starvation");
+}
+
 static void test_diagnostics(NSString *arg) {
   const ZanDiagApi *d = &api->diagnostics;
   assert(d->setup && d->event && d->mark && d->action && d->heartbeat && d->child);
@@ -594,6 +643,7 @@ int main(int argc, char **argv) {
     assert(api->attach("sidebar", 7, 0, &host, NULL) == 1);
     NSView *box = (__bridge NSView *)api->view(1);
     if (argc == 3) {
+      test_remote_diagnostics(@(argv[2]));
       ZanApplyNativeClip(box, 12);
       assert(!box.wantsLayer && !box.layer);
       api->detach(1);

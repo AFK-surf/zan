@@ -2,6 +2,10 @@
 #include <crt_externs.h>
 #include "desktop.hpp"
 
+extern "C" void zan_diag_remote(int sid, int kind, int detail, int64_t us) {
+  frame_log::recorder().remote({frame_log::now_ms(), sid, kind, detail, us});
+}
+
 extern "C" void* mb_embed_view(int32_t sid);
 extern "C" double zan_diag_display_hz(int sid) {
   if (!frame_log::slot(sid)) return 0;

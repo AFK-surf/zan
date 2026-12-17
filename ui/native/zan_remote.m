@@ -91,12 +91,26 @@ static int packet(void *ctx, const iv_gpu_lease *l, const uint8_t *data, size_t 
   return submit(ctx, key, (__bridge void *)bytes, CFSwapInt32LittleToHost(flags));
 }
 
+extern void zan_diag_remote(int sid, int kind, int detail, int64_t us);
+_Static_assert(IV_DIAG_SLOT_STARVATION == 1 && IV_DIAG_ENCODE_FAILED == 2 &&
+               IV_DIAG_IMAGE_FAILED == 3, "Update frame_log remote event kinds");
+enum { ZAN_DIAG_RESIZE_FAILED = 4, ZAN_DIAG_RESTART_FAILED = 5 };
+
+static void diagnostic(void *unused, int sid, int kind, int detail, double elapsed_ms) {
+  // Invar already throttles sustained starvation per surface. Never reenter it.
+  int64_t us = elapsed_ms > 0 ? (int64_t)fmin(elapsed_ms * 1000, 0x1p62) : 0;
+  zan_diag_remote(sid, kind, detail, us);
+}
+
 static int start(void *ctx, void (*wake)(void *), ZanRemotePacket send, uint64_t epoch, uint32_t kinds) {
   iv_remote_sink sink = {sizeof(sink), IV_WIRE_V1, ctx, wake, packet, NULL};
   if (!kinds || !send || iv_remote_configure(&sink, epoch) != IV_OK) return 0;
   submit = send;
   allowed = kinds;
-  return zan_invar_init(ZAN_INVAR_ABI_VERSION) > 0 ? ZAN_REMOTE_WITH_LAZY_BOOST_CSS : 0;
+  if (zan_invar_init(ZAN_INVAR_ABI_VERSION) <= 0) return 0;
+  // Process-wide like the recorder. No borrowed surface or host context.
+  iv_remote_set_diagnostic(diagnostic, NULL);
+  return ZAN_REMOTE_WITH_LAZY_BOOST_CSS;
 }
 
 static int permits(const char *kind, uint32_t len) {
@@ -157,7 +171,13 @@ static int resize_region(int sid, double w, double h, double scale, ZanRemoteReg
     target.width = w;
     target.height = h;
   }
-  if (iv_remote_resize_with_target(sid, w, h, scale, target.width ? &target : NULL) != IV_OK) return 0;
+  // Both resize and restart can fail during rebind. Invar reports their
+  // result to the caller only, without distinguishing which stage failed.
+  iv_result rc = iv_remote_resize_with_target(sid, w, h, scale, target.width ? &target : NULL);
+  if (rc != IV_OK) {
+    zan_diag_remote(sid, ZAN_DIAG_RESIZE_FAILED, rc, 0);
+    return 0;
+  }
   box.layout = NSMakeSize(w, h);
   box.scale = target.scale;
   return 1;
@@ -207,9 +227,21 @@ static int tick(double now) {
   }
   return result == IV_OK;
 }
-static int restart(uint64_t epoch) { return iv_remote_restart(epoch) == IV_OK; }
+static int restart(uint64_t epoch) {
+  iv_result rc = iv_remote_restart(epoch);
+  if (rc != IV_OK) zan_diag_remote(0, ZAN_DIAG_RESTART_FAILED, rc, 0);
+  return rc == IV_OK;
+}
 static void retire(ZanRemoteLease k, int canceled) {
   iv_gpu_lease l = {k.epoch, k.generation, k.serial, k.surface, k.slot};
+#ifdef ZAN_TEST_ACTION_TRACE
+  // Measure lease returns during a visible drag. A skipped packet may
+  // also retire, so this measures pipeline progress, not display timing.
+  // The Python drag probe reads the same CLOCK_UPTIME_RAW clock.
+  static int sequence;
+  if (!canceled && k.surface < ZAN_MAX_SURFACES && !strcmp(g_hosts[k.surface].kind, "sidebar"))
+    zan_diag_remote(k.surface, 0, ++sequence, clock_gettime_nsec_np(CLOCK_UPTIME_RAW) / 1000);
+#endif
   iv_remote_retire(&l, canceled ? IV_CANCELED : IV_RELEASED);
 }
 
