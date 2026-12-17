@@ -98,6 +98,40 @@ function badRel(rel) {
     rel.split("/").some((part) => part === ".." || part === "." || part === "");
 }
 
+// Each carrier owns its own files. Membership in the union of all patches is insufficient.
+function contractErrors(contracts, carriers) {
+  if (contracts === undefined) return [];
+  if (!Array.isArray(contracts)) return ["contracts must be an array"];
+  const errors = [];
+  const ids = new Set();
+  const fields = ["id", "guardSymbol", "sideEffect", "writes", "positiveTestIds", "negativeTestIds"];
+  const strings = xs => Array.isArray(xs) && xs.length > 0 && new Set(xs).size === xs.length &&
+    xs.every(x => typeof x === "string" && x.trim().length);
+  for (const c of contracts) {
+    if (!c || typeof c !== "object" || Object.keys(c).some(k => !fields.includes(k)) ||
+        ![c.id, c.guardSymbol, c.sideEffect].every(s => typeof s === "string" && s.trim()) ||
+        !c.writes || typeof c.writes !== "object" || Array.isArray(c.writes) || !Object.keys(c.writes).length ||
+        !strings(c.positiveTestIds) || !strings(c.negativeTestIds)) {
+      errors.push("invalid contract fields: " + JSON.stringify(c));
+      continue;
+    }
+    if (ids.has(c.id)) errors.push("duplicate contract id: " + c.id);
+    ids.add(c.id);
+    for (const [source, files] of Object.entries(c.writes)) {
+      const owned = carriers.get(source);
+      if (!owned || !strings(files)) errors.push(`${c.id}: unknown carrier or invalid protected files: ${source}`);
+      else for (const rel of files) if (!owned.has(rel)) errors.push(`${c.id}: ${source} does not write ${rel}`);
+    }
+    for (const id of [...c.positiveTestIds, ...c.negativeTestIds]) {
+      const [rel, title, ...rest] = id.split("#");
+      if (badRel(rel) || !/test/.test(path.basename(rel)) || rest.length || title === "") {
+        errors.push(`${c.id}: invalid test id ${id}`);
+      }
+    }
+  }
+  return errors;
+}
+
 // Returns the red-line violations of a repo snapshot's declared patch surface (no network).
 export async function checkManifest(repoDir) {
   const errors = [];
@@ -140,6 +174,7 @@ export async function checkManifest(repoDir) {
     for (const rel of sets[a]) if (sets[b].has(rel)) errors.push(`${MANIFEST_REL}: ${rel} is in both ${a} and ${b}`);
   }
 
+  const carriers = new Map();
   const apply = m.apply ?? {};
   const declared = sets.upstreamPatches;
   const compare = (written, source) => {
@@ -161,6 +196,7 @@ export async function checkManifest(repoDir) {
       const { targets, forbidden } = gitPatchTargets(text);
       for (const b of patchBlobs(text)) if (!b.target || !b.before) forbidden.push(`${b.target ?? "a block"} without a full index line and mode (git diff --full-index)`);
       for (const f of forbidden) errors.push(`${rel}: ${f} is not allowed in a patch (new files belong in the overlay)`);
+      carriers.set(rel, new Set(targets));
       written.push(...targets);
     }
     compare(written, "engine/patches");
@@ -182,6 +218,8 @@ export async function checkManifest(repoDir) {
   const files = overlayFiles(repoDir, m);
   const listed = new Set([...sets["overlay.upstreamOverwrites"], ...sets["overlay.upstreamDirAdditions"]]);
   const fileSet = new Set(files);
+  carriers.set(m.overlay.root, fileSet);
+  errors.push(...contractErrors(m.contracts, carriers));
   for (const rel of files) {
     if (!fs.lstatSync(path.join(repoDir, m.overlay.root, rel)).isFile()) errors.push(`${m.overlay.root}/${rel} is not a regular file`);
     if (!owned.some((d) => rel.startsWith(d)) && !listed.has(rel))

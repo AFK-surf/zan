@@ -374,3 +374,41 @@ test("Little Zan handles bar focus and reuses hidden Route D members", () => {
   inOrder(sidebar, "group->ShowProfile(profile, GURL())", "SaveWindowSpace(active, space_id)");
   assert.match(sidebar, /member.first == profile && !member.second->IsDeleteScheduled/);
 });
+
+test("sidebar overlay declares its Chromium header dependencies", () => {
+  const h = overlay("zan_invar_sidebar.h");
+  for (const include of ["base/memory/raw_ptr_exclusion.h", "chrome/browser/ui/zan/zan_hooks.h"]) {
+    assert.ok(h.includes(`#include "${include}"`));
+  }
+  assert.match(h, /namespace views \{[^}]*class View;/);
+});
+
+test("sidebar drag target remains an opaque registry key", () => {
+  assert.match(overlay("zan_invar_sidebar.h"), /RAW_PTR_EXCLUSION const BrowserWindowInterface\* drop_target_browser\s*=\s*nullptr;/);
+  assert.doesNotMatch(overlay("zan_invar_sidebar.cc"), /drop_target_browser\s*->/);
+});
+
+test("the M160 layout hook synchronizes normal window geometry", () => {
+  const view = postImage("chrome/browser/ui/views/frame/multi_contents_view.cc");
+  const before = after(view, "void MultiContentsView::BeforeApplyLayout(");
+  inOrder(before, "UpdateTopSeparatorLayer(layout)", "SyncZanInsetFrameVisuals(");
+  assert.match(before, /const bool is_in_split = IsInSplitView\(\);\s+SyncZanInsetFrameVisuals\([^;]+is_in_split,[^;]+false\);/);
+  assert.match(view, /ShouldUseInsetCornerMask\(zan::IsShellEnabled\(\), is_normal,\s*is_fullscreen, is_in_split,/);
+});
+
+test("the popup creation guard precedes the prewarm pool and its fast paths", () => {
+  const base = postImage("chrome/browser/ui/views/omnibox/omnibox_popup_presenter_base.cc");
+  const create = after(base, "OmniboxPopupPresenterBase::GetOrCreateWebUIContent(CreationReason reason)");
+  inOrder(create, "if (ShouldSuppressZanPopup())", "if (auto* content = GetWebUIContent())");
+  inOrder(create, "return nullptr;", "if (IsPrewarm(reason))");
+});
+
+test("each declared behavior contract names runnable tests", () => {
+  for (const c of manifest.contracts) {
+    for (const id of [...c.positiveTestIds, ...c.negativeTestIds]) {
+      const [rel, title] = id.split("#");
+      const src = fs.readFileSync(path.join(root, rel), "utf8");
+      if (title !== undefined) assert.ok(src.includes("test(" + JSON.stringify(title) + ","), id);
+    }
+  }
+});
