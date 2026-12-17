@@ -36,14 +36,16 @@ import select
 import shutil
 import socketserver
 import subprocess
+import sys
 import tarfile
 import tempfile
 import threading
+import time
 import urllib.request
 import zipfile
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -964,6 +966,120 @@ def check_socks_route(go_bin: Path, pion_bin: Path, env: dict[str, str]) -> int:
     return 1
 
 
+def check_updater_commands(go_exe: str, pion_bin: Path, tmp: Path) -> int:
+    go_updater = tmp / "go_updater_command"
+    subprocess.check_call([go_exe, "build", "-o", str(go_updater), "./cmd/zan-updater"], cwd=UPDATER_DIR)
+    profile = tmp / "command-profile"
+    updates = profile / "updates"
+    updates.mkdir(parents=True)
+    user_data = ["--user-data-dir", str(profile)]
+    for binary in (go_updater, pion_bin):
+        code, out, err = run_bin(binary, ["status", *user_data])
+        assert (code, json.loads(out), err) == (0, {"state": "idle"}, b""), (binary, code, out, err)
+        assert run_bin(binary, ["apply", *user_data]) == (2, b"", b""), binary
+    status = {
+        "state": "staged_app", "currentVersion": "0.5.3", "bundleVersion": "0.5.3",
+        "availableVersion": "0.5.4", "layer": "delta", "downloadedBytes": 37,
+        "fullArchiveBytes": 163, "checkedAt": "2026-12-17T06:00:00Z", "message": "Update ready",
+    }
+    (updates / "status.json").write_text(json.dumps(status), encoding="utf-8")
+    results = []
+    for binary in (go_updater, pion_bin):
+        code, out, err = run_bin(binary, ["status", *user_data])
+        assert code == 0 and not err, (binary, code, out, err)
+        results.append(json.loads(out))
+    assert results[0] == results[1], results
+
+    # A fresh state file exits before checking the bundle or sleeping.
+    (updates / "state.json").write_text(json.dumps({
+        "lastCheckAt": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "deviceBucket": 0,
+    }), encoding="utf-8")
+    for binary in (go_updater, pion_bin):
+        result = subprocess.run(
+            [str(binary), "check", *user_data, "--startup-delay", "30s", "--bundle-dir", str(profile / "missing")],
+            capture_output=True, timeout=5,
+        )
+        assert (result.returncode, result.stdout, result.stderr) == (0, b"", b""), (binary, result)
+    assert run_bin(pion_bin, ["watch", *user_data]) == (0, b"", b"")
+    return 5
+
+
+def check_mac_signed_workflow(pion_bin: Path, live: Path, tmp: Path) -> int:
+    if sys.platform != "darwin" or os.uname().machine != "arm64":
+        return 0
+    manifest = json.loads(base64.b64decode(json.loads(live.read_bytes())["signed"]))
+    release = manifest["version"]
+    artifact = manifest["platforms"]["darwin-arm64"]
+    delta = next((d for d in artifact.get("deltas", []) if 0 < d["size"] < artifact["archive"]["size"] * 4 // 5), None)
+    assert delta is not None, "production workflow fixture requires an eligible delta"
+
+    root = tmp / "live-command-workflow"
+    installed = root / "Zan.app"
+    profile = root / "profile"
+    staged = profile / "updates/staged"
+    orphan = staged / ".zan-release-orphan" / "Zan.app"
+    backup = root / ".Zan.app.backup-obsolete" / "Zan.app"
+    version = installed / "Contents/Resources/zan-version.json"
+    write_file(version, json.dumps({
+        "version": delta["fromVersion"], "engineVersion": "parity-fixture", "platform": "darwin-arm64",
+    }))
+    write_file(orphan / "old", "abandoned stage")
+    write_file(backup / "old", "previous backup")
+    write_file(profile / "shell-runtime/update-status.json", "")
+    pending_file = profile / "updates/pending.json"
+    status_file = profile / "updates/status.json"
+    first_mount = root / "AppTranslocation/first/d/Zan.app"
+    next_mount = root / "AppTranslocation/next/d/Zan.app"
+
+    user_data = ["--user-data-dir", str(profile)]
+    check = [str(pion_bin), "check", *user_data, "--force", "--bundle-dir", str(installed), "--install-root", ""]
+    browser = subprocess.Popen(
+        [sys.executable, "-c", "import sys; sys.stdin.buffer.read()"],
+        stdin=subprocess.PIPE,
+    )
+    watcher = None
+    try:
+        watcher = subprocess.Popen(
+            [*check, "--running-bundle-dir", str(first_mount), "--watch-pid", str(browser.pid)],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        )
+        deadline = time.monotonic() + 180
+        pending = None
+        while time.monotonic() < deadline and watcher.poll() is None:
+            if pending_file.exists() and json.loads(status_file.read_bytes())["state"] == "staged_app":
+                rc, out, err = run_bin(pion_bin, ["lock-try", str(profile / "updates/check.lock")])
+                if (rc, out, err) == (0, b"free\n", b""):
+                    pending = json.loads(pending_file.read_bytes())
+                    break
+            time.sleep(0.15)
+        assert pending is not None and watcher.poll() is None, "check lock must be free while watching"
+        assert pending["method"] == "full", pending
+        assert pending["version"] == release and pending["runningBundlePath"] == str(first_mount), pending
+        assert not orphan.parent.exists() and not backup.parent.exists()
+        mirror = profile / "shell-runtime/update-status.json"
+        assert json.loads(mirror.read_bytes()) == json.loads(status_file.read_bytes())
+        for mount, expected in ((str(next_mount), str(next_mount)), ("", "")):
+            result = subprocess.run([*check, "--running-bundle-dir", mount], capture_output=True, timeout=30)
+            assert result.returncode == 0, (result.returncode, result.stderr)
+            reused = json.loads(pending_file.read_bytes())
+            assert reused["stagedPath"] == pending["stagedPath"], reused
+            assert reused.get("runningBundlePath", "") == expected, reused
+    finally:
+        browser.stdin.close()
+        assert browser.wait(timeout=10) == 0
+        if watcher is not None:
+            _, err = watcher.communicate(timeout=120)
+            assert watcher.returncode == 0, err
+
+    status = json.loads(status_file.read_bytes())
+    assert status["state"] == "up_to_date" and status["currentVersion"] == release, status
+    assert json.loads(version.read_bytes())["version"] == release
+    assert not pending_file.exists() and not Path(pending["stagedPath"]).parent.exists()
+    print(f"UPDATER_SIGNED_WORKFLOW_PASS from={delta['fromVersion']} to={release} full_bytes={pending['downloadedBytes']}")
+    return 4
+
+
 def check_bundle_archives(go_bin: Path, pion_bin: Path, tmp: Path) -> int:
     checks = 0
     for format_name, platform in (("tar.gz", "darwin-arm64"), ("zip", "win32-x64")):
@@ -1416,8 +1532,10 @@ def main() -> None:
             if live.stat().st_size > 1024 * 1024:
                 raise AssertionError("production envelope is larger than 1 MiB")
             checks += check_production_envelope(go_bin, pion_bin, live, tmp)
+            checks += check_mac_signed_workflow(pion_bin, live, tmp)
         checks += check_tree_hashes(go_bin, pion_bin, tmp)
         checks += check_updater_locks(go_bin, pion_bin, tmp)
+        checks += check_updater_commands(go_exe, pion_bin, tmp)
         checks += check_bundle_archives(go_bin, pion_bin, tmp)
         checks += check_zdelta_archive(go_bin, pion_bin, tmp)
 

@@ -152,10 +152,15 @@ pub fn machine_app_layout_root(w : World, dir : String) -> Option[String] {
   } else { None }
 }
 
-pub fn read_bundle_version(w : World, path : String) -> Result[BundleVersion, String] {
+fn read_bundle_version_file(w : World, path : String) -> Result[BundleVersion, String] {
   let raw = match fs::read_to_string(w, path) { Ok(s) => s, Err(e) => return Err("read " + path + ": " + e.message) }
   let bv = parse_bundle_version(strip_utf8_bom(raw))?
   if trim_go_space(bv.version).length() == 0 { return Err("empty version") }
+  Ok(bv)
+}
+
+pub fn read_bundle_version(w : World, path : String) -> Result[BundleVersion, String] {
+  let bv = read_bundle_version_file(w, path)?
   validate_installer_version(bv.version)?
   Ok(bv)
 }

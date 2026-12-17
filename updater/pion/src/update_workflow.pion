@@ -1,0 +1,343 @@
+///| Verified release selection and offline macOS bundle staging.
+import "fs"
+import "fs_ops"
+import "ioerr"
+import "json"
+import "os"
+import "rand"
+import "time"
+
+struct UpdateContext {
+  user_data : String
+  bundle : BundleVersion
+  bundle_dir : String
+  install : String
+  running : String
+  base_urls : Array[String]
+  now : Int64
+}
+
+enum ReleasePlan {
+  NoUpdate(String)
+  Shell
+  Binary(PlatformArtifact, Option[DeltaArtifact])
+}
+
+fn select_release_plan(manifest : Manifest, bundle : BundleVersion, effective : String, bucket : Int64) -> Result[ReleasePlan, String] {
+  if manifest.paused || (manifest.rollout_percent < 100L && bucket >= manifest.rollout_percent) {
+    return Ok(ReleasePlan::NoUpdate("No update active for this channel."))
+  }
+  if compare_semver(manifest.version, effective)? <= 0 {
+    return Ok(ReleasePlan::NoUpdate("Zan " + effective + " is up to date."))
+  }
+  let artifact = match manifest.platforms.get(bundle.platform) {
+    Some(artifact) => artifact
+    None => return Err("manifest missing platform " + bundle.platform)
+  }
+  if manifest.shell is Some(shell) && !manifest.shell_updates_paused && !manifest.shell_denylist.contains(manifest.version) &&
+  shell.engine_version == bundle.engine_version && compare_semver(bundle.version, manifest.min_binary_version)? >= 0 {
+    return Ok(ReleasePlan::Shell)
+  }
+  let full = artifact.archive.size
+  let cutoff = (full / 5L) * 4L + (full % 5L) * 4L / 5L
+  for delta in artifact.deltas {
+    if compare_semver(delta.from_version, bundle.version) is Ok(0) &&
+    delta.format == DELTA_FORMAT && delta.size > 0L && delta.size < cutoff {
+      return Ok(ReleasePlan::Binary(artifact, Some(delta)))
+    }
+  }
+  Ok(ReleasePlan::Binary(artifact, None))
+}
+
+fn format_updater_time(seconds : Int64) -> Result[String, String] {
+  match time::Timestamp::from_second(seconds) {
+    Ok(t) => Ok(t.to_rfc3339())
+    Err(_) => Err("invalid updater clock")
+  }
+}
+
+fn read_optional_updater_file(w : World, path : String) -> Result[Option[String], String] {
+  match fs::read_to_string(w, path) {
+    Ok(data) => Ok(Some(data))
+    Err(e) => if ioerr::is_not_found(e) { Ok(None) } else { Err(e.message) }
+  }
+}
+
+fn update_state_file(user_data : String) -> String { path_join(user_data, "updates/state.json") }
+
+fn update_status_file(user_data : String) -> String { path_join(user_data, "updates/status.json") }
+
+fn load_updater_state(w : World, user_data : String) -> Result[ClientState, String] {
+  match read_optional_updater_file(w, update_state_file(user_data))? {
+    Some(raw) => {
+      let state = parse_client_state(raw)?
+      if state.device_bucket < 0L || state.device_bucket >= 100L {
+        return Ok(ClientState::{ ..state, device_bucket: io_result(rand::random_below64(w, 100L))? })
+      }
+      Ok(state)
+    }
+    None => Ok(ClientState::{
+      high_water_version: "", high_water_published_at: "", revoked_key_ids: [],
+      device_bucket: io_result(rand::random_below64(w, 100L))?, last_check_at: "",
+    })
+  }
+}
+
+fn update_not_due(w : World, user_data : String, now : Int64, interval_ms : Int64, force : Bool) -> Bool {
+  if force || interval_ms <= 0L { return false }
+  match read_optional_updater_file(w, update_state_file(user_data)) {
+    Ok(Some(raw)) => match parse_client_state(raw) {
+      Ok(state) => match parse_rfc3339(state.last_check_at) {
+        Ok(last) => (now - last.secs) * 1000L < interval_ms
+        Err(_) => false
+      }
+      Err(_) => false
+    }
+    _ => false
+  }
+}
+
+fn write_workflow_status(
+  w : World, ctx : UpdateContext, effective : String, state : UpdateState,
+  version : String = "", layer : String = "", downloaded : Int64 = 0L, total : Int64 = 0L,
+  message : String = "", full_archive_bytes : Int64 = 0L,
+) -> Result[Unit, String] {
+  let status = marshal_update_status(UpdateStatus::{
+    state: state.wire_name(), current_version: effective, bundle_version: ctx.bundle.version,
+    available_version: version, layer, downloaded_bytes: downloaded,
+    full_archive_bytes, total_bytes: total, checked_at: format_updater_time(ctx.now)?, message,
+  })
+  mac_write_json(update_status_file(ctx.user_data), status)?
+  let shell = path_join(ctx.user_data, "shell-runtime")
+  if fs::stat(w, shell) is Ok(info) && info.kind is fs::FileKind::Dir {
+    mac_write_json(path_join(shell, "update-status.json"), status)?
+  }
+  Ok(())
+}
+
+fn fetch_update_envelope(w : World, ctx : UpdateContext) -> Result[FetchedEnvelope, String] {
+  if ctx.base_urls.is_empty() { fetch_latest_envelope(w) } else { fetch_latest_envelope(w, base_urls=ctx.base_urls) }
+}
+
+fn verified_release_for_update(
+  w : World, ctx : UpdateContext, previous : ClientState,
+  fetch : (World, UpdateContext) -> Result[FetchedEnvelope, String],
+) -> Result[(FetchedEnvelope, VerifiedManifest), String] {
+  let envelope = fetch(w, ctx)?
+  let published = previous.high_water_published_at
+  let watermark = Watermark::{
+    high_water_version: previous.high_water_version,
+    high_water_published_at: if parse_rfc3339(published).is_ok() { published } else { "" },
+    revoked_key_ids: previous.revoked_key_ids,
+  }
+  let verified = verify_update_envelope(envelope.body, production_update_keys()?, watermark, ctx.now, false)?
+  let state = ClientState::{
+    ..previous,
+    high_water_version: verified.manifest.version,
+    high_water_published_at: format_updater_time(parse_rfc3339(verified.manifest.published_at)?.secs)?,
+    revoked_key_ids: verified.revoked_key_ids,
+    last_check_at: format_updater_time(ctx.now)?,
+  }
+  mac_write_json(update_state_file(ctx.user_data), marshal_client_state(state))?
+  Ok((envelope, verified))
+}
+
+fn effective_release_version(w : World, ctx : UpdateContext, manifest : Manifest) -> String {
+  let shell = path_join(ctx.user_data, "shell-updates")
+  let path = path_join(shell, "active.json")
+  let raw = match read_optional_updater_file(w, path) {
+    Ok(Some(raw)) => raw
+    _ => return ctx.bundle.version
+  }
+  let fields = match parse_json_obj(raw) { Ok(fields) => fields, Err(_) => return ctx.bundle.version }
+  let version = obj_str(fields, "version").unwrap_or("")
+  if manifest.shell_updates_paused || manifest.shell_denylist.contains(version) {
+    let _ = fs::remove_file(w, path)
+    if !version.contains("/") && validate_bundle_path(version, false).is_ok() {
+      let _ = fs::remove_all(w, path_join(path_join(shell, "versions"), version))
+    }
+    return ctx.bundle.version
+  }
+  let engine = obj_str(fields, "engineVersion").unwrap_or("")
+  let mut failures = 0L
+  for field in fields {
+    if field.key == "bootFailures" {
+      match field.value {
+        json::JsonValue::JInt(count) => failures = count
+        _ => return ctx.bundle.version
+      }
+    }
+  }
+  if engine == ctx.bundle.engine_version && failures < 2L && compare_semver(version, ctx.bundle.version) is Ok(1) {
+    version
+  } else {
+    ctx.bundle.version
+  }
+}
+
+fn normalized_running_bundle(w : World, ctx : UpdateContext) -> String {
+  if mac_same_path(w, ctx.running, ctx.install) { "" } else { ctx.running }
+}
+
+struct UpdatePayload {
+  url : String
+  sha : String
+  size : Int64
+  method : String
+}
+
+fn reconstruct_update_bundle(
+  w : World, ctx : UpdateContext, artifact : PlatformArtifact, payload : UpdatePayload,
+  downloaded : String, dst : String,
+) -> Result[Unit, String] {
+  if payload.method == "delta" {
+    let _ = apply_release_delta(w, ctx.bundle_dir, downloaded, dst, artifact.tree_sha256)?
+  } else {
+    unpack_bundle_archive(w, downloaded, dst, BundleArchive::TarGz)?
+  }
+  verify_mac_staged_app(w, dst, artifact.tree_sha256)
+}
+
+fn stage_selected_bundle(
+  w : World, ctx : UpdateContext, release : Manifest, fetched_base : String, effective : String,
+  artifact : PlatformArtifact, payload : UpdatePayload,
+) -> Result[PendingAppUpdate, String] {
+  write_workflow_status(w, ctx, effective, UpdateState::Downloading, version=release.version, layer=payload.method, total=payload.size)?
+  let downloaded = download_verified_artifact(w, fetched_base, payload.url, payload.sha, payload.size)?
+  let parent = mac_staging_root(ctx.user_data)
+  let result = stage_downloaded_bundle(w, ctx, release, effective, artifact, payload, parent, downloaded)
+  let _ = fs::remove_file(w, downloaded)
+  result
+}
+
+fn stage_downloaded_bundle(
+  w : World, ctx : UpdateContext, release : Manifest, effective : String, artifact : PlatformArtifact,
+  payload : UpdatePayload, parent : String, downloaded : String,
+) -> Result[PendingAppUpdate, String] {
+  fs_result(fs_ops::mkdir_p(parent, mode=448))?
+  let scratch = io_result(fs::create_temp_dir(w, parent, ".zan-release-*"))?
+  let dst = path_join(scratch, "Zan.app")
+  let result = persist_staged_bundle(w, ctx, release, effective, artifact, payload, downloaded, dst)
+  if result is Err(_) { let _ = fs::remove_all(w, scratch) }
+  result
+}
+
+fn persist_staged_bundle(
+  w : World, ctx : UpdateContext, release : Manifest, effective : String, artifact : PlatformArtifact,
+  payload : UpdatePayload, downloaded : String, dst : String,
+) -> Result[PendingAppUpdate, String] {
+  write_workflow_status(w, ctx, effective, UpdateState::Installing, version=release.version, layer=payload.method, downloaded=payload.size)?
+  reconstruct_update_bundle(w, ctx, artifact, payload, downloaded, dst)?
+  let pending = PendingAppUpdate::{
+    version: release.version, from_version: ctx.bundle.version,
+    delta_from_version: if payload.method == "delta" { ctx.bundle.version } else { "" },
+    engine_version: release.engine_version, tree_sha256: artifact.tree_sha256,
+    staged_path: dst, install_path: ctx.install, running_bundle_path: normalized_running_bundle(w, ctx),
+    method: payload.method, installer_sha256: "", envelope_path: "",
+    downloaded_bytes: payload.size, full_archive_bytes: artifact.archive.size,
+    ready_at: format_updater_time(ctx.now)?, swapped: false, resume: false,
+  }
+  // pending.json owns the new candidate after this succeeds. A later
+  // status-write failure must not delete a bundle referenced by pending.json.
+  mac_write_json(mac_pending_path(ctx.user_data), marshal_pending_app_update(pending))?
+  let _ = write_workflow_status(w, ctx, effective, UpdateState::StagedApp, version=release.version,
+    layer=payload.method, downloaded=payload.size, full_archive_bytes=artifact.archive.size,
+    message="Update " + release.version + " ready · Quit and reopen Zan")
+  Ok(pending)
+}
+
+fn existing_staged_release(
+  w : World, ctx : UpdateContext, release : Manifest, artifact : PlatformArtifact,
+  verify : (World, String, String) -> Result[Unit, String],
+) -> Result[Option[PendingAppUpdate], String] {
+  match mac_read_pending(w, ctx.user_data) {
+    Ok(Some(pending)) if pending.version == release.version && pending.tree_sha256 == artifact.tree_sha256 &&
+    mac_same_path(w, pending.install_path, ctx.install) && !pending.swapped &&
+    verify(w, pending.staged_path, artifact.tree_sha256).is_ok() => {
+      let running = normalized_running_bundle(w, ctx)
+      if running == pending.running_bundle_path { return Ok(Some(pending)) }
+      let refreshed = PendingAppUpdate::{ ..pending, running_bundle_path: running }
+      mac_write_json(mac_pending_path(ctx.user_data), marshal_pending_app_update(refreshed))?
+      Ok(Some(refreshed))
+    }
+    _ => Ok(None)
+  }
+}
+
+fn workflow_failure(
+  w : World, ctx : UpdateContext, effective : String, error : String,
+  state : UpdateState = UpdateState::Error, version : String = "", message : String = "",
+) -> Result[Option[PendingAppUpdate], String] {
+  let detail = if message == "" { error } else { message }
+  let _ = write_workflow_status(w, ctx, effective, state, version=version, message=detail)
+  Err(error)
+}
+
+fn check_and_stage_release(
+  w : World, ctx : UpdateContext, fetch : (World, UpdateContext) -> Result[FetchedEnvelope, String] = fetch_update_envelope,
+) -> Result[Option[PendingAppUpdate], String] {
+  let previous = load_updater_state(w, ctx.user_data)?
+  write_workflow_status(w, ctx, ctx.bundle.version, UpdateState::Checking)?
+  let (envelope, verified) = match verified_release_for_update(w, ctx, previous, fetch) {
+    Ok(value) => value
+    Err(error) => {
+      if error.starts_with("ERR_MANIFEST_EXPIRED") {
+        return workflow_failure(w, ctx, ctx.bundle.version, error, state=UpdateState::ManifestExpired,
+          message="Update feed metadata expired; unable to verify updates.")
+      }
+      return workflow_failure(w, ctx, ctx.bundle.version, error)
+    }
+  }
+  let release = verified.manifest
+  let effective = effective_release_version(w, ctx, release)
+  match select_release_plan(release, ctx.bundle, effective, previous.device_bucket) {
+    Err(error) => workflow_failure(w, ctx, effective, error)
+    Ok(ReleasePlan::NoUpdate(message)) => {
+      write_workflow_status(w, ctx, effective, UpdateState::UpToDate, message=message)?
+      Ok(None)
+    }
+    Ok(ReleasePlan::Shell) => workflow_failure(w, ctx, effective, "shell update staging is not available in this command")
+    Ok(ReleasePlan::Binary(artifact, delta)) => stage_binary_release(w, ctx, release, envelope.base_url, effective, artifact, delta)
+  }
+}
+
+fn stage_binary_release(
+  w : World, ctx : UpdateContext, release : Manifest, base : String, effective : String,
+  artifact : PlatformArtifact, delta : Option[DeltaArtifact],
+) -> Result[Option[PendingAppUpdate], String] {
+  if os::os_name() != "macos" {
+    return workflow_failure(w, ctx, effective, "binary update staging requires the platform apply implementation")
+  }
+  match existing_staged_release(w, ctx, release, artifact, verify_mac_staged_app) {
+    Err(error) => return workflow_failure(w, ctx, effective, error)
+    Ok(Some(pending)) => {
+      write_workflow_status(w, ctx, effective, UpdateState::StagedApp, version=release.version,
+        layer=pending.method, downloaded=pending.downloaded_bytes, full_archive_bytes=pending.full_archive_bytes,
+        message="Update " + release.version + " ready · Quit and reopen Zan")?
+      return Ok(Some(pending))
+    }
+    Ok(None) => ()
+  }
+  if mac_check_writable(w, ctx.install) is Err(error) {
+    let state = if error.contains("read-only") || error.contains("translocated") {
+      UpdateState::ReadonlyInstall
+    } else {
+      UpdateState::PermissionRequired
+    }
+    return workflow_failure(w, ctx, effective, error, state=state, version=release.version)
+  }
+  if delta is Some(candidate) {
+    let payload = UpdatePayload::{ url: candidate.url, sha: candidate.sha256, size: candidate.size, method: "delta" }
+    if scan_bundle_tree(w, ctx.bundle_dir, ctx.bundle.platform, installed=true) is Ok(tree) &&
+    tree.sha256 == candidate.from_tree_sha256 &&
+    stage_selected_bundle(w, ctx, release, base, effective, artifact, payload) is Ok(pending) {
+      return Ok(Some(pending))
+    }
+  }
+  let full = artifact.archive
+  let payload = UpdatePayload::{ url: full.url, sha: full.sha256, size: full.size, method: "full" }
+  match stage_selected_bundle(w, ctx, release, base, effective, artifact, payload) {
+    Ok(pending) => Ok(Some(pending))
+    Err(error) => workflow_failure(w, ctx, effective, error)
+  }
+}
