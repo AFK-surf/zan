@@ -62,6 +62,12 @@ def viewport(browser, expected=None):
         browser.cdp("Target.detachFromTarget", sessionId=session)
 
 
+def window_bounds(browser, target=None):
+    if target is None:
+        target = probe_target(browser)
+    return browser.cdp("Browser.getWindowForTarget", targetId=target)["bounds"]
+
+
 def open_layout(browser):
     browser.open_settings()
     browser.fill("Filter Settings", "Toolbar")
@@ -81,8 +87,9 @@ def change(browser, until):
         _, height = viewport(browser, page)
         return height if (height < before if shown else height > before) else None
     after = until("page gained or lost toolbar height", resized, browser.proc)
-    browser.check(f"top toolbar visible={shown}, viewport {before} -> {after}")
-    return hover, shown, after
+    bounds = window_bounds(browser, page[0])
+    browser.check(f"top toolbar visible={shown}, viewport {before} -> {after}, bounds={bounds}")
+    return hover, shown, after, bounds
 
 
 def verify_disk(profile, hover, shown, until):
@@ -96,23 +103,42 @@ def verify_disk(profile, hover, shown, until):
         raise AssertionError(f"Persisted top_toolbar_visible={actual}, expected {shown}")
 
 
-def verify_restart(browser, until, hover, shown, height):
+def verify_restart(browser, until, hover, shown, height, expected_bounds=None):
     open_layout(browser)
     switch_value(browser, until, HOVER, "On", "Off", hover)
     toolbar(browser, until, shown)
-    _, current_height = viewport(browser)
-    if current_height != height:
-        raise AssertionError(f"After restart viewport={current_height}, before shutdown viewport={height}")
+    last = {"height": None, "bounds": None}
+
+    def matched():
+        page, current_height = viewport(browser)
+        current_bounds = window_bounds(browser, page[0])
+        last["height"] = current_height
+        last["bounds"] = current_bounds
+        if current_height != height:
+            return False
+        if expected_bounds is not None and (
+                current_bounds.get("width") != expected_bounds.get("width")
+                or current_bounds.get("height") != expected_bounds.get("height")):
+            return False
+        return True
+
+    try:
+        until("restarted viewport and window bounds match before shutdown", matched, browser.proc)
+    except RuntimeError as error:
+        raise AssertionError(
+            f"After restart viewport={last['height']} (bounds={last['bounds']}), "
+            f"before shutdown viewport={height} (bounds={expected_bounds})"
+        ) from error
     browser.check("both layout settings survived restart")
 
 
 def restart_case(start, profile, until):
     with start() as browser:
-        hover, shown, height = change(browser, until)
+        hover, shown, height, bounds = change(browser, until)
     verify_disk(profile, hover, shown, until)
     # The original launch page can be restored alongside the new command-line tab.
     with start(title="Layout restart probe") as browser:
-        verify_restart(browser, until, hover, shown, height)
+        verify_restart(browser, until, hover, shown, height, bounds)
 
 
 def toolbar(browser, until, shown):

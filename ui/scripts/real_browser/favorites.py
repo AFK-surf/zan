@@ -58,12 +58,41 @@ def enabled(control):
     return bool(attr(control, "AXEnabled"))
 
 
-def press(browser, label):
-    control = browser.control(label)
+def _press_control(browser, control):
     if sys.platform == "win32":
         control.iface_invoke.Invoke()
     else:
         browser.desktop.click(control)
+
+
+def press(browser, label):
+    _press_control(browser, browser.control(label))
+
+
+def _settings_closed(browser):
+    return not browser.desktop.find("Close Settings") and not browser.desktop.find("Filter Settings")
+
+
+def dismiss_settings(browser, until):
+    # addFavorite's ok reply triggers overlayClose in zan_shell (model.pion),
+    # which can close Settings asynchronously after Default.json lands on disk.
+    # Reuse any discovered Close Settings control without waiting for it to
+    # reappear, and judge success by Settings actually being closed.
+    press_error = None
+    buttons = browser.desktop.find("Close Settings")
+    if len(buttons) > 1:
+        raise RuntimeError("Ambiguous visible native control: Close Settings")
+    if buttons:
+        try:
+            _press_control(browser, buttons[0])
+        except Exception as error:
+            press_error = error
+    try:
+        until("favorite Settings closed", lambda: _settings_closed(browser), browser.proc)
+    except Exception:
+        if press_error is not None:
+            raise press_error
+        raise
 
 
 def save(browser, until, url):
@@ -79,9 +108,7 @@ def save(browser, until, url):
         entries = records(browser.profile)
         return next((f for f in entries or [] if f["title"] == TITLE and f["url"] == url and f["id"]), None)
     favorite = until("favorite ID, URL and title persisted together", saved, browser.proc)
-    # Writing Favorites may dismiss Settings when the browser refocuses the tab.
-    if browser.desktop.find("Close Settings"):
-        press(browser, "Close Settings")
+    dismiss_settings(browser, until)
     browser.cdp("Target.closeTarget", targetId=target)
     until("only the Essentials tile retains the closed title",
           lambda: target not in pages(browser) and len(browser.desktop.find(TITLE)) == 1, browser.proc)

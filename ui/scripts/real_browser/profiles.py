@@ -473,7 +473,9 @@ def launch(exe, profile, lib, extension=None, *, search_base=None, profile_id=No
     endpoint.unlink(missing_ok=True)
     args = [exe, "--user-data-dir=" + str(profile), "--remote-debugging-port=0",
             "--lang=en-US", "--force-renderer-accessibility", "--no-first-run", "--no-default-browser-check",
-            "--window-size=1000,760"]
+            # Fit inside the 1024x768 macOS runner visible work area (~681-684px) so
+            # AppKit does not clamp window height against Dock height fluctuations.
+            "--window-size=1000,640"]
     if sys.platform == "win32":
         args.extend(["--use-angle=d3d11-warp", "--ignore-gpu-blocklist"])
     else:
@@ -509,7 +511,13 @@ def launch(exe, profile, lib, extension=None, *, search_base=None, profile_id=No
             if version != Path("engine/VERSION").read_text().strip():
                 raise RuntimeError(f"Unexpected Chromium version: {version}")
             # A saved top toolbar replaces the sidebar address button.
-            browser.control("Create New" if profile_id else "Address Bar")
+            startup_control = "Create New" if profile_id else "Address Bar"
+            browser.control(startup_control)
+            # Ensure the newly launched window owns foreground focus before
+            # foreground-scoped sidebar interactions (AXFrontmost / GetForegroundWindow).
+            until("foreground " + startup_control,
+                  lambda: (browser.desktop.focus() or True) and browser.desktop.sidebar_buttons(startup_control),
+                  proc)
             browser.check("startup")
             yield browser
             browser.cdp("Browser.close")
@@ -523,8 +531,11 @@ def launch(exe, profile, lib, extension=None, *, search_base=None, profile_id=No
                           {k: v.get("name") for k, v in catalog(profile).items()}, flush=True)
 
             def controls():
-                if failed and proc.poll() is None and sys.platform == "win32" and browser:
-                    print("Visible native controls:", browser.desktop.labels(), flush=True)
+                if failed and proc.poll() is None and browser:
+                    if sys.platform == "win32":
+                        print("Visible native controls:", browser.desktop.labels(), flush=True)
+                    else:
+                        print("macOS AX diagnostics:", browser.desktop.diagnostics(), flush=True)
 
             def end():
                 if proc.poll() is None:
@@ -652,8 +663,23 @@ def check_sidebar_actions(exe, lib):
 
 def case_drag_before(browser):
     original = only_page(browser)["targetId"]
-    target = browser.cdp("Target.createTarget", url=layout.probe_url("Row 2"), background=True)["targetId"]
+    row2_url = layout.probe_url("Row 2")
+    target = browser.cdp("Target.createTarget", url=row2_url, background=True)["targetId"]
     session = browser.cdp("Target.attachToTarget", targetId=original, flatten=True)["sessionId"]
+
+    def row2_committed():
+        for info in browser.cdp("Target.getTargets")["targetInfos"]:
+            if info["type"] == "page" and info["targetId"] == target:
+                return info["title"] == "Row 2" and info["url"] == row2_url
+        return False
+
+    until("Row 2 target committed", row2_committed, browser.proc)
+
+    def row_if_ready(label, fraction=.5):
+        matches = browser.desktop.sidebar_buttons(label)
+        if len(matches) > 1:
+            raise RuntimeError(f"Ambiguous visible native control: {label}")
+        return browser.desktop.row_point(matches[0], fraction) if matches else None
 
     def row(label, fraction=.5):
         return browser.desktop.row_point(browser.control(label, sidebar=True), fraction)
@@ -662,12 +688,23 @@ def case_drag_before(browser):
 
     def settled():
         nonlocal previous
-        points = row("Row 2"), row("Row 1", .15)
+        browser.desktop.focus()
+        p2, p1 = row_if_ready("Row 2"), row_if_ready("Row 1", .15)
+        if p2 is None or p1 is None:
+            previous = None
+            return None
+        points = (p2, p1)
         ready = points == previous and points[0][1] > points[1][1]
         previous = points
         return points if ready else None
 
-    start, end = until("inactive Row 2 below Row 1", settled, browser.proc)
+    try:
+        start, end = until("inactive Row 2 below Row 1", settled, browser.proc)
+    except Exception:
+        pages = [(t["targetId"], t["title"], t["url"])
+                 for t in browser.cdp("Target.getTargets")["targetInfos"] if t["type"] == "page"]
+        print("case_drag_before diagnostics:", browser.desktop.diagnostics(), "pages:", pages, flush=True)
+        raise
     with TRACE.input(browser, "case_drag_before", "virtual-top", "Button", "Row 2", until,
                      action="drag-before:Row 1"):
         if sys.platform == "darwin":

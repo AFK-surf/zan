@@ -112,6 +112,33 @@ class DesktopInput:
         return [root for root in self.roots()
                 if window and (window == root.handle or win32gui.IsChild(window, root.handle))]
 
+    def focus(self):
+        fg = win32gui.GetForegroundWindow()
+        if fg and win32process.GetWindowThreadProcessId(fg)[1] == self.pid:
+            return True
+        handles = []
+
+        def collect(hwnd, _):
+            if (win32gui.IsWindowVisible(hwnd)
+                    and win32process.GetWindowThreadProcessId(hwnd)[1] == self.pid
+                    and win32gui.GetClassName(hwnd) == "Chrome_WidgetWin_1"):
+                handles.append(hwnd)
+
+        win32gui.EnumWindows(collect, None)
+        if handles:
+            try:
+                win32gui.SetForegroundWindow(handles[0])
+            except Exception:
+                pass
+        fg = win32gui.GetForegroundWindow()
+        return bool(fg and win32process.GetWindowThreadProcessId(fg)[1] == self.pid)
+
+    def diagnostics(self):
+        fg = win32gui.GetForegroundWindow()
+        fg_pid = win32process.GetWindowThreadProcessId(fg)[1] if fg else None
+        return dict(foreground_pid=fg_pid, own_pid=self.pid,
+                    windows=self.window_titles(), labels=self.labels())
+
     def sidebar_buttons(self, label):
         window = win32gui.GetForegroundWindow()
         groups = [el for root in self.foreground_roots(window)

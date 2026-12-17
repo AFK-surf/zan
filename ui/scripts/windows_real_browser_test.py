@@ -313,6 +313,18 @@ class TransientUiaTest(unittest.TestCase):
                 call()
         self.assertEqual(self.root.descendants.call_count, 3)
 
+    def test_focus_brings_chrome_window_to_foreground_when_unfocused(self):
+        proc = mock.patch.object(windows, "win32process").start()
+        fg = {"hwnd": 99}
+        self.gui.GetForegroundWindow.side_effect = lambda: fg["hwnd"]
+        self.gui.IsWindowVisible.return_value = True
+        self.gui.GetClassName.side_effect = lambda h: "Chrome_WidgetWin_1" if h == 2 else "Other"
+        proc.GetWindowThreadProcessId.side_effect = lambda h: (0, 7 if h == 2 else 9)
+        self.gui.EnumWindows.side_effect = lambda fn, extra: [fn(2, extra)]
+        self.gui.SetForegroundWindow.side_effect = lambda h: fg.update(hwnd=h)
+        self.assertTrue(self.desktop.focus())
+        self.gui.SetForegroundWindow.assert_called_once_with(2)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -364,12 +364,44 @@ class LayoutTest(unittest.TestCase):
 
     def test_restart_uses_a_distinct_launch_title(self):
         start = mock.MagicMock()
-        with mock.patch.object(layout, "change", return_value=(True, False, 600)), mock.patch.object(
+        bounds = {"width": 1000, "height": 640, "windowState": "normal"}
+        with mock.patch.object(layout, "change", return_value=(True, False, 600, bounds)), mock.patch.object(
                 layout, "verify_disk") as disk, mock.patch.object(layout, "verify_restart") as verify:
             layout.restart_case(start, "profile", until)
         self.assertEqual(start.call_args_list, [mock.call(), mock.call(title="Layout restart probe")])
         disk.assert_called_once_with("profile", True, False, until)
-        verify.assert_called_once_with(start.return_value.__enter__.return_value, until, True, False, 600)
+        verify.assert_called_once_with(start.return_value.__enter__.return_value, until, True, False, 600, bounds)
+
+    def test_verify_restart_converges_and_enforces_exact_viewport_and_bounds(self):
+        browser = mock.Mock()
+        browser.desktop.find.side_effect = lambda label: [1] if label in (
+            layout.HOVER + "On", layout.TOOLBAR + "Shown") else []
+        expected_bounds = {"width": 1000, "height": 640, "windowState": "normal"}
+        # First poll catches pre-relayout viewport (3px off), second converges to exact match.
+        heights = iter([(("page-a", "loader-1"), 581), (("page-a", "loader-1"), 584)])
+        bounds_seq = iter([expected_bounds, expected_bounds])
+        with mock.patch.object(layout, "viewport", side_effect=lambda b: next(heights)), \
+                mock.patch.object(layout, "window_bounds", side_effect=lambda b, t: next(bounds_seq)):
+            layout.verify_restart(browser, until, True, True, 584, expected_bounds)
+        browser.check.assert_called_once_with("both layout settings survived restart")
+
+        # Persistent 3px mismatch must fail with AssertionError (never relaxed).
+        def timeout_until(description, observe, proc):
+            for _ in range(3):
+                if observe():
+                    return True
+            raise RuntimeError("Timed out waiting for " + description)
+
+        with mock.patch.object(layout, "viewport", return_value=(("page-a", "loader-1"), 581)), \
+                mock.patch.object(layout, "window_bounds", return_value={"width": 1000, "height": 637}):
+            with self.assertRaisesRegex(AssertionError, r"After restart viewport=581.*before shutdown viewport=584"):
+                layout.verify_restart(browser, timeout_until, True, True, 584, expected_bounds)
+
+        # Matching viewport height but mismatched outer window bounds must also fail.
+        with mock.patch.object(layout, "viewport", return_value=(("page-a", "loader-1"), 584)), \
+                mock.patch.object(layout, "window_bounds", return_value={"width": 1000, "height": 637}):
+            with self.assertRaisesRegex(AssertionError, r"bounds=.*637"):
+                layout.verify_restart(browser, timeout_until, True, True, 584, expected_bounds)
 
     def test_viewport_tracks_the_original_document(self):
         browser = mock.Mock(launch_title="Profile smoke")
@@ -461,6 +493,135 @@ class LayoutTest(unittest.TestCase):
         browser.desktop.find.side_effect = [[], [1], [1], [1], [1], []]
         layout.toolbar(browser, until, True)
         self.assertEqual(browser.desktop.find.call_count, 6)
+
+
+class FavoritesDismissSettingsTest(unittest.TestCase):
+    def test_already_closed_does_not_press_or_wait_for_button(self):
+        import favorites
+
+        browser = mock.Mock()
+        browser.desktop.find.return_value = []
+        favorites.dismiss_settings(browser, until)
+        browser.control.assert_not_called()
+        browser.desktop.click.assert_not_called()
+
+    def test_toctou_stale_button_succeeds_when_overlay_close_finished(self):
+        import favorites
+
+        button = mock.Mock()
+        button.iface_invoke.Invoke.side_effect = RuntimeError("UIA_E_ELEMENTNOTAVAILABLE")
+        browser = mock.Mock()
+        browser.desktop.click.side_effect = RuntimeError("Native AXPress failed: -25212")
+        # First find("Close Settings") sees the button; by the time until polls, Settings is gone.
+        finds = iter([[button], [], []])
+        browser.desktop.find.side_effect = lambda label: next(finds, [])
+        for platform in ("win32", "darwin"):
+            finds = iter([[button], [], []])
+            with self.subTest(platform=platform), mock.patch.object(sys, "platform", platform):
+                favorites.dismiss_settings(browser, until)
+                browser.control.assert_not_called()
+
+    def test_press_failure_re_raises_when_settings_stays_open(self):
+        import favorites
+
+        button = mock.Mock()
+        error = RuntimeError("unexpected invoke failure")
+        button.iface_invoke.Invoke.side_effect = error
+        browser = mock.Mock()
+        browser.desktop.find.side_effect = lambda label: [button] if label == "Close Settings" else []
+        with mock.patch.object(sys, "platform", "win32"), self.assertRaises(RuntimeError) as caught:
+            favorites.dismiss_settings(browser, until)
+        self.assertIs(caught.exception, error)
+
+
+class DragRowAndFocusTest(unittest.TestCase):
+    def test_case_drag_before_waits_for_row2_commit_and_focus_without_nested_control_timeout(self):
+        browser = mock.Mock()
+        row1_url = layout.probe_url("Row 1")
+        row2_url = layout.probe_url("Row 2")
+        targets_seq = iter([
+            {"targetInfos": [{"type": "page", "targetId": "t1", "title": "Row 1", "url": row1_url}]},
+            {"targetInfos": [{"type": "page", "targetId": "t1", "title": "Row 1", "url": row1_url},
+                             {"type": "page", "targetId": "t2", "title": "", "url": "about:blank"}]},
+            {"targetInfos": [{"type": "page", "targetId": "t1", "title": "Row 1", "url": row1_url},
+                             {"type": "page", "targetId": "t2", "title": "Row 2", "url": row2_url}]},
+        ])
+
+        def cdp(method, **params):
+            if method == "Target.getTargets":
+                return next(targets_seq)
+            if method == "Target.createTarget":
+                return {"targetId": "t2"}
+            if method == "Target.attachToTarget":
+                return {"sessionId": "s1"}
+            if method == "Runtime.evaluate":
+                return {"result": {"value": False}}
+            return {}
+
+        browser.cdp.side_effect = cdp
+        focused = {"ready": False}
+        dragged = {"done": False}
+
+        def focus():
+            focused["ready"] = True
+            return True
+
+        browser.desktop.focus.side_effect = focus
+        browser.desktop.find.return_value = []
+        browser.desktop.sidebar_buttons.side_effect = lambda label: [label] if focused["ready"] else []
+
+        def row_point(node, fraction=.5):
+            if dragged["done"]:
+                return (40, 100) if node == "Row 2" else (40, 140)
+            return (40, 140) if node == "Row 2" else (40, 100)
+
+        browser.desktop.row_point.side_effect = row_point
+        browser.control.side_effect = lambda label, sidebar=False: label
+
+        def drag(start, end, **kwargs):
+            dragged["done"] = True
+            return (1, 2)
+
+        browser.desktop.drag.side_effect = drag
+
+        def fast_until(description, observe, proc=None, seconds=15):
+            for _ in range(10):
+                val = observe()
+                if val:
+                    return val
+            raise RuntimeError("Timed out waiting for " + description)
+
+        with mock.patch.object(profiles, "until", fast_until), \
+                mock.patch.object(profiles.TRACE, "input", return_value=profiles.nullcontext()), \
+                mock.patch.object(profiles.TRACE, "finish"), \
+                mock.patch.object(profiles.frame_intervals, "boundary", return_value=(3, 4)):
+            profiles.case_drag_before(browser)
+
+        self.assertTrue(dragged["done"])
+        browser.desktop.focus.assert_called()
+
+    def test_mac_focus_activates_app_when_not_frontmost(self):
+        desktop = object.__new__(mac.DesktopInput)
+        desktop.app, desktop.pid = "app", 42
+        tree = {"app": dict(AXFrontmost=False, AXFocusedWindow=None, AXWindows=["win"])}
+        fake_app = mock.Mock()
+        fake_ns_running = mock.Mock()
+        fake_ns_running.runningApplicationWithProcessIdentifier_.return_value = fake_app
+
+        def activate(opts):
+            tree["app"]["AXFrontmost"] = True
+            tree["app"]["AXFocusedWindow"] = "win"
+
+        fake_app.activateWithOptions_.side_effect = activate
+        fake_appkit = mock.Mock(NSRunningApplication=fake_ns_running, NSApplicationActivateIgnoringOtherApps=2)
+        with mock.patch.dict(sys.modules, {"AppKit": fake_appkit}), \
+                mock.patch.object(mac, "attr", lambda node, key: tree[node].get(key)), \
+                mock.patch.object(mac.AX, "AXUIElementSetAttributeValue") as set_attr, \
+                mock.patch.object(mac.AX, "AXUIElementPerformAction") as perform:
+            self.assertTrue(desktop.focus())
+        fake_app.activateWithOptions_.assert_called_once_with(2)
+        set_attr.assert_called_once_with("app", "AXFrontmost", True)
+        perform.assert_called_once_with("win", "AXRaise")
 
 
 if __name__ == "__main__":
