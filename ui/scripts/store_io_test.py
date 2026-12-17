@@ -18,6 +18,8 @@ import chromium_test_stubs as stubs
 from cpp_host_harness import REPO_ROOT as ROOT, ZAN_DIR, compile_and_run, extract_slice as take
 
 STORE_SRC = (ZAN_DIR / "zan_shared_store.cc").read_text(encoding="utf-8")
+BOOST_SRC = (ZAN_DIR / "zan_boost_manager.cc").read_text(encoding="utf-8")
+BOOST_HEADER = (ZAN_DIR / "zan_boost_manager.h").read_text(encoding="utf-8")
 SIDEBAR_SRC = (ZAN_DIR / "zan_invar_sidebar.cc").read_text(encoding="utf-8")
 SIDEBAR_CHANGE_CB_BODY = (
     SIDEBAR_SRC.split(
@@ -30,8 +32,10 @@ SIDEBAR_CHANGE_CB_BODY = (
 
 HARNESS_CODE = (
     r"""
+#include "chrome/browser/ui/zan/zan_boost_policy.h"
 #include <algorithm>
 #include <cctype>
+#include <climits>
 #include <cstdint>
 #include <cstdlib>
 #include <filesystem>
@@ -145,6 +149,12 @@ struct DictValue : std::map<string, Value> {
   std::optional<bool> FindBool(const string& k) const {
     const Value* v = Find(k);
     return v ? v->GetIfBool() : std::nullopt;
+  }
+  std::optional<int> FindInt(const string& k) const {
+    auto n = FindDouble(k);
+    if (n && *n >= INT_MIN && *n <= INT_MAX && *n == static_cast<int>(*n))
+      return static_cast<int>(*n);
+    return std::nullopt;
   }
   std::optional<double> FindDouble(const string& k) const {
     const Value* v = Find(k);
@@ -309,6 +319,8 @@ void SerializeValue(const Value& v, string& out) {
       break;
   }
 }
+
+std::string NumberToString(uint64_t n) { return std::to_string(n); }
 
 std::optional<string> WriteJson(const DictValue& d) {
   string out;
@@ -934,12 +946,105 @@ struct DualHostStandIn {
       self->Resolve(call_id, base::Value(std::move(res)));
     };
 
+namespace zan {
+struct ZanBoostManager {
+"""
+    + take(BOOST_HEADER, "  struct BoostEntry {", "\n  void EnsureStoreSubscription()")
+    + r"""
+  std::map<std::string, BoostEntry> boosts_by_host_;
+  std::vector<std::string> boost_order_;
+  uint64_t next_css_revision_ = 0;
+  base::ListValue BuildBoostsSnapshotList(bool omit_custom_css) const;
+  base::DictValue GetBoostCss(const std::string& host) const;
+  void UpsertLocal(BoostConfig config, const BoostEntry* previous = nullptr);
+};
+
+"""
+    + take(BOOST_SRC, "std::optional<int> ReadInt(", "base::DictValue MakeBoostPatch(")
+    + take(BOOST_SRC, "base::ListValue ZanBoostManager::BuildBoostsSnapshotList(", "base::ListValue ZanBoostManager::SearchBoostCss(")
+    + take(BOOST_SRC, "void ZanBoostManager::UpsertLocal(", "std::string ZanBoostManager::ResolveTargetHost(")
+    + r"""
+}  // namespace zan
+
 int main() {
+  {
+    zan::ZanBoostManager manager;
+    for (int i = 0; i < 128; ++i) {
+      auto host = "site-" + std::to_string(i) + ".example";
+      auto config = zan::BoostConfigFromDict(D{{"host", host}});
+      config.custom_css = "/*" + string(zan::kMaxBoostCustomCssBytes - 4, 'x') + "*/";
+      manager.UpsertLocal(std::move(config));
+    }
+
+    const auto before = manager.BuildBoostsSnapshotList(false);
+    const auto after = manager.BuildBoostsSnapshotList(true);
+    Expect(before.size() == 128 && after.size() == before.size(),
+           "all Boosts remain in both snapshot formats");
+    for (size_t i = 0; i < after.size(); ++i) {
+      const auto& full = *before.at(i).GetIfDict();
+      const auto& summary = *after.at(i).GetIfDict();
+      const auto css = manager.GetBoostCss(*summary.FindString("host"));
+      Expect(full.FindString("customCss")->size() == 32768 &&
+                 !summary.contains("customCss") &&
+                 summary.FindBool("customCssOmitted").value_or(false) &&
+                 summary.FindInt("customCssLines") == 1 &&
+                 *summary.FindString("customCssRevision") ==
+                     *css.FindString("customCssRevision") &&
+                 *full.FindString("customCss") == *css.FindString("customCss"),
+             "summary omits CSS and the RPC returns the complete text");
+    }
+    const auto before_bytes = base::WriteJson(D{{"boosts", before}})->size();
+    const auto after_bytes = base::WriteJson(D{{"boosts", after}})->size();
+    Expect(after_bytes * 100 < before_bytes, "Boost payload shrinks by more than 99%");
+    std::cout << "BOOST_SNAPSHOT_BYTES before=" << before_bytes
+              << " after=" << after_bytes << " reduction_pct="
+              << 100.0 * (before_bytes - after_bytes) / before_bytes << "\n";
+
+    const auto old = manager.boosts_by_host_.at("site-0.example");
+    auto style = zan::BoostConfigFromDict(D{{"colorHex", "#123456"}}, &old.config);
+    Expect(style.custom_css == old.config.custom_css, "style-only parser preserves existing CSS");
+    manager.UpsertLocal(style);
+    Expect(manager.boosts_by_host_.at(style.host).css_revision == old.css_revision,
+           "style-only saves retain the CSS revision");
+    style.custom_css = "a {}";
+    manager.UpsertLocal(style);
+    Expect(manager.boosts_by_host_.at(style.host).css_revision != old.css_revision,
+           "same line count still changes the CSS revision");
+    style = zan::BoostConfigFromDict(D{{"customCss", ""}}, &style);
+    Expect(style.custom_css.empty(), "explicit empty CSS clears existing text");
+  }
   const auto base_tmp =
       std::filesystem::temp_directory_path() / "zan_store_io_test";
   std::error_code ec;
   std::filesystem::remove_all(base_tmp, ec);
   std::filesystem::create_directories(base_tmp);
+
+  // An omitted CSS field must survive a style write dispatched by another window.
+  {
+    auto dir = base_tmp / "boost_css";
+    base::FilePath root(dir);
+    Store store;
+    auto write = [&](D boost) {
+      D patch{{"__ops", D{{"boosts", D{{"upsert", L{std::move(boost)}}}}}}};
+      return store.DispatchWriteReply(
+          "Default", store.WriteProfileOnIo(root, "Default", std::move(patch)));
+    };
+    Expect(write(D{{"host", "example.test"}, {"customCss", "p {}"}})->ok,
+           "seed saved CSS");
+    Expect(write(D{{"host", "example.test"}, {"customCss", "b {}"}})->ok,
+           "second window changes the CSS");
+    const auto style = write(D{{"host", "example.test"}, {"colorHex", "#123456"}});
+    const auto* saved = style->applied.FindList("boosts")->front().GetIfDict();
+    Expect(style->ok && *saved->FindString("colorHex") == "#123456" &&
+               *saved->FindString("customCss") == "b {}",
+           "omission preserves the newest CSS in the write receipt");
+    Expect(ReadFileText(dir / "profiles" / "Default.json").find("b {}") != string::npos,
+           "omission preserves the newest CSS on disk");
+    const auto cleared = write(D{{"host", "example.test"}, {"customCss", ""}});
+    Expect(cleared->ok && cleared->applied.FindList("boosts")->front().GetIfDict()->
+                             FindString("customCss")->empty(),
+           "an explicit empty string clears CSS");
+  }
 
   // Insert-only imports run after other deltas on the FIFO writer. A skipped
   // insert returns a receipt without creating a file or invalidating readers.
@@ -1578,7 +1683,7 @@ def main() -> int:
             "(breaks Chromium base/files/file_util.h DeleteFileW/CreateDirectoryW macro mapping on Windows)"
         )
 
-    compile_and_run(HARNESS_CODE, "store_io_test", include_overlay=False)
+    compile_and_run(HARNESS_CODE, "store_io_test")
     return 0
 
 

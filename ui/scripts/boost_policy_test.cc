@@ -207,6 +207,24 @@ void TestSanitizeBoostAndDefaultEmpty() {
   }
 }
 
+void TestBoostCssSummaryAndOptionalUpdate() {
+  assert(zan::CountBoostCssLines("") == 0);
+  assert(zan::CountBoostCssLines(" \t\r\n ") == 0);
+  assert(zan::CountBoostCssLines("\r\n p {} \r\n\r\n a {}\r\n") == 3);
+  assert(zan::CountBoostCssLines("a {}\rb {}") == 1);
+  assert(zan::CountBoostCssLines("\v") == 1);
+  assert(zan::CountBoostCssLines("\xC2\xA0") == 1);
+
+  BoostConfig saved;
+  saved.custom_css = "p {}\na {}";
+  zan::UpdateBoostCustomCss(saved, std::nullopt);
+  assert(saved.custom_css == "p {}\na {}");
+  zan::UpdateBoostCustomCss(saved, std::string_view{});
+  assert(saved.custom_css.empty());
+  zan::UpdateBoostCustomCss(saved, "b {}");
+  assert(saved.custom_css == "b {}");
+}
+
 void TestBuildBoostCss() {
   // Disabled boost produces empty CSS.
   BoostConfig disabled;
@@ -321,6 +339,7 @@ void TestZapScripts() {
 int main() {
   TestNormalizeBoostHost();
   TestSanitizeBoostAndDefaultEmpty();
+  TestBoostCssSummaryAndOptionalUpdate();
   TestBuildBoostCss();
   TestBuildBoostInjectScriptAndEscaping();
   TestZapScripts();

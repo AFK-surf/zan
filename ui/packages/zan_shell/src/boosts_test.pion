@@ -1,3 +1,4 @@
+import "json"
 import "lg"
 import "ui"
 import "view"
@@ -497,6 +498,67 @@ test "Boost card R6: Adjust Colors opened fits short windows, scrolling to the s
     t.run_for(100.0)
     let b = store.boosts.get()[0]
     debug_assert(b.is_plain() && b.enabled && b.font_size_pct == 100, "Reset clears every field, the Boost kept on")
+    t.dispose()
+  })
+}
+
+fn boost_summary_fixture(revision : String, lines~ : Int = 2) -> String {
+  "{\"host\":\"docs.example.com\",\"colorHex\":\"#123456\",\"customCssOmitted\":true,\"customCssLines\":\{lines},\"customCssRevision\":\"\{revision}\"}"
+}
+
+fn boost_css_test_reply(store : SidebarStore, id : Int64, revision : String, text : String) -> Unit {
+  let sb = StringBuilder()
+  jw_key(sb, "host"); json::write(sb, "docs.example.com")
+  jw_key(sb, "customCssRevision"); json::write(sb, revision)
+  jw_key(sb, "customCss"); json::write(sb, text)
+  store.handle_invoke_reply(id, true, jw_end(sb))
+}
+
+test "Boost panel reads omitted CSS once per revision and style saves leave it out" {
+  with_zan_test_globals(fn() {
+    let calls : Array[(String, String)] = []
+    let store = SidebarStore::new(19691, fn(m, p) { calls.push((m, p)) }, fn(_, _, _, _) { () })
+    let t = ui::Tester::tree(fn(root) { build_sidebar_view(root, store) }, w=260.0, h=720.0, theme=lg::ui_theme, fanout_limit=64)
+    let snap = fn(rev : String, lines : Int) {
+      boost_fixture("https://docs.example.com/", ",\"boosts\":[" + boost_summary_fixture(rev, lines=lines) + "]")
+    }
+    store.apply_snapshot(snap("1", 2))
+    t.draw()
+    debug_assert(boost_calls_with(calls, "getBoostCss").length() == 0, "no CSS read while closed")
+    boost_open(store, "main")
+    t.run_for(250.0)
+    debug_assert(boost_calls_with(calls, "getBoostCss") == ["{\"host\":\"docs.example.com\",\"profileId\":\"Default\"}"], "the editor requests this site's CSS")
+    store.track_invoke(901L, "getBoostCss")
+    let b = store.boosts.get()[0]
+    boost_put(store, BoostItem::{ ..b, color_hex: "#abcdef" })
+    debug_assert(!boost_calls_with(calls, "saveBoost")[0].contains("\"customCss\""), "color-only save leaves CSS out during the read")
+    boost_css_test_reply(store, 901L, "1", "p {}\na {}")
+    t.run_for(100.0)
+    debug_assert(store.boost_css.text() == "p {}\na {}", "the saved CSS fills the editor")
+    boost_close(store)
+    boost_open(store, "code")
+    t.run_for(250.0)
+    debug_assert(boost_calls_with(calls, "getBoostCss").length() == 1, "reopening uses the cached CSS")
+    store.apply_snapshot(snap("2", 3))
+    t.run_for(200.0)
+    debug_assert(boost_calls_with(calls, "getBoostCss").length() == 2 && t.get(.Button, label="Apply CSS").disabled, "new line count reloads CSS and blocks Apply during the read")
+    store.track_invoke(902L, "getBoostCss")
+    store.boost_css.set("b {}")
+    boost_css_test_reply(store, 902L, "2", "p {}\na {}\ni {}")
+    t.run_for(100.0)
+    debug_assert(store.boost_css.text() == "b {}", "the reply leaves a draft already being edited alone")
+    t.click(.Button, label="Apply CSS")
+    let saves = boost_calls_with(calls, "saveBoost")
+    debug_assert(saves.length() == 2 && saves[1].contains("\"customCss\":\"b {}\""), "a deliberate Apply includes the CSS")
+    store.track_invoke(903L, "saveBoost")
+    store.handle_invoke_reply(903L, true, "true")
+    store.apply_snapshot(snap("3", 1))
+    t.run_for(100.0)
+    debug_assert(boost_calls_with(calls, "getBoostCss").length() == 3, "receiving the saved revision refreshes the cache")
+    store.track_invoke(904L, "getBoostCss")
+    boost_css_test_reply(store, 904L, "3", "b {}")
+    t.run_for(100.0)
+    debug_assert(t.get(.Button, label="Apply CSS").disabled, "the saved draft is now clean")
     t.dispose()
   })
 }

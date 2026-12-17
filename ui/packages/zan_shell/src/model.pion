@@ -1740,6 +1740,10 @@ pub struct SidebarStore {
   pub boost_tab : signals::Signal[String]
   ///| The Boost's CSS as it is being written (Escape asks it first whether an input method is composing).
   pub boost_css : ui::Field
+  pub boost_css_reads : signals::Signal[Array[BoostCssRead]]
+  pub boost_css_epoch : signals::Ref[Int]
+  pub boost_css_search_epoch : signals::Ref[Int]
+  pub boost_css_search : signals::Signal[(String, Array[String])]
   ///| Settings → Boosts: the site opened to edit (`""`: none), the one asking to be deleted, its CSS being written and
   ///| the CSS that draft started from.
   pub boost_edit_host : signals::Signal[String]
@@ -2108,6 +2112,10 @@ pub fn SidebarStore::new(
     boost_open: signals::signal(false),
     boost_tab: signals::signal("main"),
     boost_css: ui::Field::new(),
+    boost_css_reads: signals::signal([]),
+    boost_css_epoch: signals::ref_new(0),
+    boost_css_search_epoch: signals::ref_new(0),
+    boost_css_search: signals::signal(("", [])),
     boost_edit_host: signals::signal(""),
     boost_confirm_host: signals::signal(""),
     boost_edit_css: ui::Field::new(),
@@ -2353,7 +2361,7 @@ pub fn SidebarStore::folder_tabs_signal(self : SidebarStore, fid : String) -> si
 }
 
 pub fn SidebarStore::track_invoke(self : SidebarStore, req_id : Int64, method : String) -> Unit {
-  let sp_epoch = if method == "createSpace" && self.new_space_in_flight.v { self.new_space_epoch.v } else if method == "updateSpace" { self.space_edit.epoch.v } else if method == "popupClose" && self.popup.closing.v is Some(old) { old.epoch } else if method.starts_with("popup") { self.popup.epoch.v } else if method == "tabDragUpdate" { self.external_drag_epoch.v } else if site_info_epoch_of(self, method) >= 0 { site_info_epoch_of(self, method) } else { 0 }
+  let sp_epoch = if method == "createSpace" && self.new_space_in_flight.v { self.new_space_epoch.v } else if method == "updateSpace" { self.space_edit.epoch.v } else if method == "popupClose" && self.popup.closing.v is Some(old) { old.epoch } else if method.starts_with("popup") { self.popup.epoch.v } else if method == "tabDragUpdate" { self.external_drag_epoch.v } else if method == "getBoostCss" { self.boost_css_epoch.v } else if method == "searchBoostCss" { self.boost_css_search_epoch.v } else if site_info_epoch_of(self, method) >= 0 { site_info_epoch_of(self, method) } else { 0 }
   self.pending_invokes[req_id] = (method, self.active_profile_id.get(), self.last_overlay_seq.v, sp_epoch)
   if self.split_ahead_calling.v {
     self.split_ahead_req.v = req_id
@@ -2464,6 +2472,18 @@ pub fn SidebarStore::handle_invoke_reply(
   }
   if method.starts_with("popup") {
     self.popup_reply(method, origin_space_epoch, ok, payload_json)
+    return
+  }
+  if method == "getBoostCss" {
+    boost_css_reply(self, origin_space_epoch, ok, payload_json)
+    return
+  }
+  if method == "searchBoostCss" {
+    if ok && origin_space_epoch == self.boost_css_search_epoch.v && json::parse(payload_json) is Ok(json::JsonValue::JArr(matches)) {
+      let hosts : Array[String] = []
+      for m in matches { if m is json::JsonValue::JStr(host) { hosts.push(host) } }
+      self.boost_css_search.set((self.boost_css_search.untracked().0, hosts))
+    }
     return
   }
   if site_info_reply(self, method, origin_space_epoch, ok, payload_json) || site_info_quiet_refusal(method, ok, payload_json) {
@@ -3416,6 +3436,16 @@ fn SidebarStore::apply_snapshot_inner(self : SidebarStore, snap : SidebarSnapsho
   self.active_pwa_name.set(snap.active_pwa_name)
   self.site.info.set(snap.site_info)
   self.active_boost_host.set(snap.active_boost_host)
+  if snap.active_profile_id != self.active_profile_id.untracked() || snap.is_off_the_record != self.is_off_the_record.untracked() {
+    // Drop the editor's old target in this batch before it can request CSS
+    // for that host under the new Profile.
+    boosts_reset(self)
+    self.boost_css_reads.set([])
+    self.boost_css_search_epoch.v += 1
+    self.boost_css_search.set(("", []))
+  } else if snap.boosts_known && snap.boosts != prev.boosts {
+    boost_prune_css_reads(self, snap.boosts)
+  }
   if snap.boosts_known {
     self.boosts.set(snap.boosts)
     self.boost_zap_active.set(snap.boost_zap_active)

@@ -4,6 +4,7 @@
 #include <cstdint>
 #include <memory>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include "base/callback_list.h"
@@ -36,7 +37,9 @@ class ZanBoostManager : public TabStripModelObserver,
 
   void SetContext(Profile* profile, TabStripModel* tab_strip_model);
   void Reset();
-  base::ListValue BuildBoostsSnapshotList() const;
+  base::ListValue BuildBoostsSnapshotList(bool omit_custom_css) const;
+  base::DictValue GetBoostCss(const std::string& host) const;
+  base::ListValue SearchBoostCss(std::string_view query) const;
   std::string GetActiveBoostHost() const;
   bool IsZapActive() const { return zap_active_; }
 
@@ -56,6 +59,11 @@ class ZanBoostManager : public TabStripModelObserver,
 
  private:
   class TabObserver;
+  struct BoostEntry {
+    BoostConfig config;
+    int css_lines = 0;
+    uint64_t css_revision = 0;
+  };
 
   void EnsureStoreSubscription();
   void OnSharedStoreChanged(uintptr_t origin_id, const base::DictValue& payload);
@@ -70,9 +78,10 @@ class ZanBoostManager : public TabStripModelObserver,
   void ApplyBoostToWebContents(content::WebContents* wc, bool force_clear);
   void ApplyBoostToMatchingTabs(const std::string& host, bool force_clear);
   void ApplyAllTabs(bool force_clear);
-  void UpsertLocal(const BoostConfig& config);
+  void UpsertLocal(BoostConfig config, const BoostEntry* previous = nullptr);
   std::string ResolveTargetHost(const base::DictValue& params) const;
-  void CommitBoostUpdate(const BoostConfig& cfg, WriteDoneCallback callback);
+  void CommitBoostUpdate(const BoostConfig& cfg, bool update_css,
+                         WriteDoneCallback callback);
   void PersistPatch(base::DictValue patch, WriteDoneCallback callback);
   void PollZapQueue();
   void OnZapDrainResult(uint64_t generation, base::Value result);
@@ -82,7 +91,8 @@ class ZanBoostManager : public TabStripModelObserver,
   raw_ptr<Profile> profile_ = nullptr;
   std::string profile_id_;
   raw_ptr<TabStripModel> tab_strip_model_ = nullptr;
-  base::flat_map<std::string, BoostConfig> boosts_by_host_;
+  base::flat_map<std::string, BoostEntry> boosts_by_host_;
+  uint64_t next_css_revision_ = 0;
   std::vector<std::string> boost_order_;
   base::flat_map<content::WebContents*, std::unique_ptr<TabObserver>> tab_observers_;
   base::CallbackListSubscription store_subscription_;

@@ -96,7 +96,7 @@ static int start(void *ctx, void (*wake)(void *), ZanRemotePacket send, uint64_t
   if (!kinds || !send || iv_remote_configure(&sink, epoch) != IV_OK) return 0;
   submit = send;
   allowed = kinds;
-  return zan_invar_init(ZAN_INVAR_ABI_VERSION) > 0 ? ZAN_REMOTE_WITH_DIAGNOSTICS : 0;
+  return zan_invar_init(ZAN_INVAR_ABI_VERSION) > 0 ? ZAN_REMOTE_WITH_LAZY_BOOST_CSS : 0;
 }
 
 static int permits(const char *kind, uint32_t len) {

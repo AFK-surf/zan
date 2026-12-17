@@ -62,9 +62,6 @@ if len(sys.argv) == 2:
 
 values = HARNESS_CODE.split("namespace base {", 1)[1].split("struct FilePath {", 1)[0]
 values = values.replace("  std::optional<bool> FindBool", """
-  std::optional<int> FindInt(const string& key) const {
-    return FindDouble(key);
-  }
   const ListValue* FindListByDottedPath(const string& key) const {
     auto dot = key.find('.');
     const auto* dict = FindDict(key.substr(0, dot));

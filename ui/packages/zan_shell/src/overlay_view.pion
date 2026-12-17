@@ -3072,6 +3072,9 @@ pub fn build_overlay_view(root : view::View, store : SidebarStore) -> Unit {
     },
   )
   let settings_filter = ui::Field::new()
+  boost_watch_css_search(root, store, fn() {
+    if ov_is_settings(store) { settings_filter.text() } else { "" }
+  })
   // Sync Settings tab and inline sub-forms BEFORE `build_settings_panel` mounts
   // `sp_sliding_face`, so opening directly to `scope == "about"` lands flush on
   // the About row on the very first frame (no 120ms slide from General).

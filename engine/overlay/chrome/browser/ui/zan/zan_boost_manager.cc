@@ -8,6 +8,8 @@
 #include "base/functional/bind.h"
 #include "base/functional/callback_helpers.h"
 #include "base/location.h"
+#include "base/strings/string_number_conversions.h"
+#include "base/strings/string_util.h"
 #include "base/strings/utf_string_conversions.h"
 #include "base/time/time.h"
 #include "chrome/browser/profiles/profile.h"
@@ -42,7 +44,7 @@ std::optional<int> ReadInt(const base::DictValue& d, const char* k) {
   return std::nullopt;
 }
 
-base::DictValue BoostConfigToDict(const BoostConfig& c) {
+base::DictValue BoostConfigToDict(const BoostConfig& c, bool include_css) {
   base::DictValue d;
   d.Set("host", c.host);
   d.Set("enabled", c.enabled);
@@ -56,7 +58,8 @@ base::DictValue BoostConfigToDict(const BoostConfig& c) {
   base::ListValue sels;
   for (const std::string& s : c.zapped_selectors) sels.Append(s);
   d.Set("zappedSelectors", std::move(sels));
-  d.Set("customCss", c.custom_css);
+  if (include_css)
+    d.Set("customCss", c.custom_css);
   return d;
 }
 
@@ -77,7 +80,9 @@ BoostConfig BoostConfigFromDict(const base::DictValue& d,
     for (const base::Value& item : *sels)
       if (auto* s = item.GetIfString()) c.zapped_selectors.push_back(*s);
   }
-  if (auto* v = d.FindString("customCss")) c.custom_css = *v;
+  const auto* css = d.FindString("customCss");
+  UpdateBoostCustomCss(c, css ? std::optional<std::string_view>(*css)
+                             : std::nullopt);
   return SanitizeBoost(c);
 }
 
@@ -181,12 +186,56 @@ void ZanBoostManager::Reset() {
   ++store_read_seq_;
 }
 
-base::ListValue ZanBoostManager::BuildBoostsSnapshotList() const {
+base::ListValue ZanBoostManager::BuildBoostsSnapshotList(
+    bool omit_custom_css) const {
   base::ListValue out;
-  for (const std::string& host : boost_order_)
-    if (auto it = boosts_by_host_.find(host); it != boosts_by_host_.end())
-      out.Append(BoostConfigToDict(it->second));
+  for (const std::string& host : boost_order_) {
+    auto it = boosts_by_host_.find(host);
+    if (it == boosts_by_host_.end())
+      continue;
+    const BoostEntry& entry = it->second;
+    auto item = BoostConfigToDict(entry.config, !omit_custom_css);
+    if (omit_custom_css) {
+      item.Set("customCssOmitted", true);
+      item.Set("customCssLines", entry.css_lines);
+      item.Set("customCssRevision", entry.config.custom_css.empty()
+                                        ? std::string()
+                                        : base::NumberToString(entry.css_revision));
+    }
+    out.Append(std::move(item));
+  }
   return out;
+}
+
+base::DictValue ZanBoostManager::GetBoostCss(const std::string& host) const {
+  base::DictValue payload;
+  payload.Set("host", host);
+  auto it = boosts_by_host_.find(host);
+  if (it != boosts_by_host_.end()) {
+    payload.Set("customCss", it->second.config.custom_css);
+    payload.Set("customCssRevision", it->second.config.custom_css.empty()
+                                        ? std::string()
+                                        : base::NumberToString(it->second.css_revision));
+  } else {
+    payload.Set("customCss", "");
+    payload.Set("customCssRevision", "");
+  }
+  return payload;
+}
+
+base::ListValue ZanBoostManager::SearchBoostCss(std::string_view query) const {
+  base::ListValue matches;
+  const std::string needle = base::ToLowerASCII(
+      base::TrimWhitespaceASCII(query, base::TRIM_ALL));
+  if (needle.empty() || needle.size() > kMaxBoostCustomCssBytes)
+    return matches;
+  for (const auto& [host, entry] : boosts_by_host_) {
+    if (base::ToLowerASCII(entry.config.custom_css).find(needle) !=
+        std::string::npos) {
+      matches.Append(host);
+    }
+  }
+  return matches;
 }
 
 std::string ZanBoostManager::GetActiveBoostHost() const {
@@ -199,11 +248,12 @@ void ZanBoostManager::SaveBoost(const base::DictValue& params, WriteDoneCallback
   const std::string host = ResolveTargetHost(params);
   if (host.empty()) { std::move(cb).Run(false, "invalid_host"); return; }
   auto it = boosts_by_host_.find(host);
-  BoostConfig cfg = BoostConfigFromDict(params, it != boosts_by_host_.end() ? &it->second : nullptr);
+  BoostConfig cfg = BoostConfigFromDict(
+      params, it != boosts_by_host_.end() ? &it->second.config : nullptr);
   cfg.host = host;
   cfg = SanitizeBoost(cfg);
   if (cfg.host.empty()) { std::move(cb).Run(false, "invalid_host"); return; }
-  CommitBoostUpdate(cfg, std::move(cb));
+  CommitBoostUpdate(cfg, params.FindString("customCss") != nullptr, std::move(cb));
 }
 
 void ZanBoostManager::ToggleBoost(const base::DictValue& params, WriteDoneCallback cb) {
@@ -211,9 +261,9 @@ void ZanBoostManager::ToggleBoost(const base::DictValue& params, WriteDoneCallba
   if (host.empty()) { std::move(cb).Run(false, "invalid_host"); return; }
   auto it = boosts_by_host_.find(host);
   if (it == boosts_by_host_.end()) { std::move(cb).Run(false, "boost_not_found"); return; }
-  BoostConfig updated = it->second;
+  BoostConfig updated = it->second.config;
   updated.enabled = params.FindBool("enabled").value_or(!updated.enabled);
-  CommitBoostUpdate(updated, std::move(cb));
+  CommitBoostUpdate(updated, /*update_css=*/false, std::move(cb));
 }
 
 void ZanBoostManager::DeleteBoost(const base::DictValue& params, WriteDoneCallback cb) {
@@ -277,13 +327,13 @@ void ZanBoostManager::UndoZap(const base::DictValue& params, WriteDoneCallback c
   const std::string host = ResolveTargetHost(params);
   if (host.empty()) { std::move(cb).Run(false, "invalid_host"); return; }
   auto it = boosts_by_host_.find(host);
-  if (it == boosts_by_host_.end() || it->second.zapped_selectors.empty()) {
+  if (it == boosts_by_host_.end() || it->second.config.zapped_selectors.empty()) {
     std::move(cb).Run(false, "nothing_to_undo");
     return;
   }
-  BoostConfig updated = it->second;
+  BoostConfig updated = it->second.config;
   updated.zapped_selectors.pop_back();
-  CommitBoostUpdate(updated, std::move(cb));
+  CommitBoostUpdate(updated, /*update_css=*/false, std::move(cb));
 }
 
 void ZanBoostManager::ResetZaps(const base::DictValue& params, WriteDoneCallback cb) {
@@ -291,9 +341,9 @@ void ZanBoostManager::ResetZaps(const base::DictValue& params, WriteDoneCallback
   if (host.empty()) { std::move(cb).Run(false, "invalid_host"); return; }
   auto it = boosts_by_host_.find(host);
   if (it == boosts_by_host_.end()) { std::move(cb).Run(false, "boost_not_found"); return; }
-  BoostConfig updated = it->second;
+  BoostConfig updated = it->second.config;
   updated.zapped_selectors.clear();
-  CommitBoostUpdate(updated, std::move(cb));
+  CommitBoostUpdate(updated, /*update_css=*/false, std::move(cb));
 }
 
 void ZanBoostManager::OnTabStripModelChanged(
@@ -379,13 +429,15 @@ void ZanBoostManager::OnStoreRead(uint64_t seq, std::string profile_id, base::Di
 }
 
 void ZanBoostManager::ApplyBoostListFromStore(const base::ListValue* list) {
-  boosts_by_host_.clear();
+  auto previous = std::exchange(boosts_by_host_, {});
   boost_order_.clear();
   if (!list) return;
   for (const base::Value& item : *list) {
     if (const base::DictValue* d = item.GetIfDict()) {
-      if (BoostConfig cfg = BoostConfigFromDict(*d); !cfg.host.empty())
-        UpsertLocal(cfg);
+      if (BoostConfig cfg = BoostConfigFromDict(*d); !cfg.host.empty()) {
+        auto it = previous.find(cfg.host);
+        UpsertLocal(std::move(cfg), it != previous.end() ? &it->second : nullptr);
+      }
     }
   }
 }
@@ -430,7 +482,7 @@ void ZanBoostManager::ApplyBoostToWebContents(content::WebContents* wc, bool for
   if (host.empty()) return;
   std::string css;
   if (auto it = boosts_by_host_.find(host); it != boosts_by_host_.end())
-    css = BuildBoostCss(it->second);
+    css = BuildBoostCss(it->second.config);
   if (css.empty() && !force_clear) return;
   rfh->ExecuteJavaScriptInIsolatedWorld(
       base::UTF8ToUTF16(BuildBoostInjectScript(css)), base::NullCallback(),
@@ -451,11 +503,23 @@ void ZanBoostManager::ApplyAllTabs(bool force_clear) {
     ApplyBoostToWebContents(tab_strip_model_->GetWebContentsAt(i), force_clear);
 }
 
-void ZanBoostManager::UpsertLocal(const BoostConfig& config) {
-  if (config.host.empty()) return;
-  if (!boosts_by_host_.contains(config.host))
-    boost_order_.push_back(config.host);
-  boosts_by_host_[config.host] = config;
+void ZanBoostManager::UpsertLocal(BoostConfig config,
+                                  const BoostEntry* previous) {
+  if (config.host.empty())
+    return;
+  const std::string host = config.host;
+  auto it = boosts_by_host_.find(host);
+  if (it == boosts_by_host_.end())
+    boost_order_.push_back(host);
+  else
+    previous = &it->second;
+  const bool css_changed =
+      !previous || previous->config.custom_css != config.custom_css;
+  const int lines = css_changed ? CountBoostCssLines(config.custom_css)
+                                : previous->css_lines;
+  const uint64_t revision =
+      css_changed ? ++next_css_revision_ : previous->css_revision;
+  boosts_by_host_[host] = {std::move(config), lines, revision};
 }
 
 std::string ZanBoostManager::ResolveTargetHost(
@@ -468,12 +532,13 @@ std::string ZanBoostManager::ResolveTargetHost(
 }
 
 void ZanBoostManager::CommitBoostUpdate(const BoostConfig& cfg,
+                                        bool update_css,
                                         WriteDoneCallback cb) {
   UpsertLocal(cfg);
   ApplyBoostToMatchingTabs(cfg.host, true);
   NotifyStateChanged();
   base::ListValue upserts;
-  upserts.Append(BoostConfigToDict(cfg));
+  upserts.Append(BoostConfigToDict(cfg, update_css));
   PersistPatch(MakeBoostPatch("upsert", std::move(upserts)), std::move(cb));
 }
 
@@ -522,8 +587,8 @@ void ZanBoostManager::OnZapDrainResult(uint64_t generation,
   if (const base::ListValue* sels = dict->FindList("selectors");
       sels && !sels->empty()) {
     auto it = boosts_by_host_.find(zap_target_host_);
-    const bool was_enabled = (it != boosts_by_host_.end() && it->second.enabled);
-    BoostConfig cfg = (it != boosts_by_host_.end()) ? it->second : BoostConfig{};
+    const bool was_enabled = (it != boosts_by_host_.end() && it->second.config.enabled);
+    BoostConfig cfg = (it != boosts_by_host_.end()) ? it->second.config : BoostConfig{};
     cfg.host = zap_target_host_;
     const size_t before = cfg.zapped_selectors.size();
     bool any_valid = false;
@@ -536,7 +601,7 @@ void ZanBoostManager::OnZapDrainResult(uint64_t generation,
     cfg.enabled = true;
     cfg = SanitizeBoost(cfg);
     if (cfg.zapped_selectors.size() != before || (!was_enabled && any_valid))
-      CommitBoostUpdate(cfg, base::NullCallback());
+      CommitBoostUpdate(cfg, /*update_css=*/false, base::NullCallback());
   }
   if (dict->FindBool("cancelled").value_or(false)) StopZap();
 }

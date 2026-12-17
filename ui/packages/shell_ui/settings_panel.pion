@@ -1015,8 +1015,12 @@ pub fn build_settings_panel(
     let slide_instant = fn() -> Bool {
       !signals::untracked(props.open) || dormant.untracked() || was_closed_for_slide.v
     }
-    dlg_wrap.reacts(filter_query, fn(raw : String) -> Unit {
-      let qq = raw.trim()
+    // Boost CSS matches can arrive after the user finishes typing.
+    dlg_wrap.reacts(fn() {
+      let q = filter_query()
+      (q, q.trim() != "" && has_match(SETTINGS_TAB_BOOSTS, q))
+    }, fn(state : (String, Bool)) -> Unit {
+      let qq = state.0.trim()
       if !signals::untracked(props.open) {
         if qq == "" {
           pre_filter_tab.v = None

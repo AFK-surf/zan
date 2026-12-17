@@ -5663,6 +5663,31 @@ void ZanInvarSidebar::HandleInvokeJson(uint64_t req_id,
     return;
   }
 
+  if (method == "getBoostCss" || method == "searchBoostCss") {
+    Profile* prof = active_browser->GetProfile();
+    const auto* requested_profile = params.FindString("profileId");
+    if (!prof || prof->IsOffTheRecord() || prof->IsGuestSession() ||
+        (requested_profile && *requested_profile != ProfileIdFor(prof))) {
+      Reply(reply_surface_id, req_id, false, base::Value("invalid_boost_target"));
+      return;
+    }
+    SyncBoostManager();
+    if (method == "searchBoostCss") {
+      const auto* query = params.FindString("query");
+      Reply(reply_surface_id, req_id, query != nullptr,
+            query ? base::Value(boost_manager_->SearchBoostCss(*query))
+                  : base::Value("missing_query"));
+    } else {
+      const auto* requested_host = params.FindString("host");
+      const std::string host =
+          requested_host ? NormalizeBoostHost(*requested_host) : std::string();
+      Reply(reply_surface_id, req_id, !host.empty(),
+            host.empty() ? base::Value("invalid_host")
+                         : base::Value(boost_manager_->GetBoostCss(host)));
+    }
+    return;
+  }
+
   if (method == "saveBoost" || method == "toggleBoost" ||
       method == "deleteBoost" || method == "startBoostZap" ||
       method == "stopBoostZap" || method == "undoBoostZap" ||
@@ -6662,7 +6687,9 @@ base::DictValue ZanInvarSidebar::BuildSnapshot() const {
     snap.Set("downloads", std::move(dl));
   }
   if (boost_manager_) {
-    snap.Set("boosts", boost_manager_->BuildBoostsSnapshotList());
+    const bool omit_custom_css = ZanInvarLoader::ForSidebar()->HasCapability(
+        ZAN_INVAR_CAP_LAZY_BOOST_CSS);
+    snap.Set("boosts", boost_manager_->BuildBoostsSnapshotList(omit_custom_css));
     snap.Set("activeBoostHost", boost_manager_->GetActiveBoostHost());
     snap.Set("boostZapActive", boost_manager_->IsZapActive());
   } else {

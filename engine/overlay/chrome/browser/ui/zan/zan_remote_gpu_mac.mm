@@ -336,6 +336,7 @@ class RemoteHost final : public gpu::mojom::ZanFrameClient,
     if (level >= ZAN_REMOTE_WITH_DIAGNOSTICS)
       ZanInvarLoader::Get()->BindDiagnostics(api->diagnostics);
     receipts_ = level >= ZAN_REMOTE_WITH_RECEIPTS;
+    lazy_boost_css_ = level >= ZAN_REMOTE_WITH_LAZY_BOOST_CSS;
     if (receipts_)
       cc::SetZanFrameObserver(&RemoteHost::Submitted);
     api_ = api;
@@ -345,6 +346,7 @@ class RemoteHost final : public gpu::mojom::ZanFrameClient,
   }
 
   bool receipts() const { return receipts_; }
+  bool lazy_boost_css() const { return lazy_boost_css_; }
 
   void Watch(int id, base::RepeatingClosure changed) {
     auto it = surfaces_.find(id);
@@ -810,6 +812,7 @@ class RemoteHost final : public gpu::mojom::ZanFrameClient,
   uint64_t epoch_ = 1;
   bool connecting_ = false;
   bool receipts_ = false;
+  bool lazy_boost_css_ = false;
   base::OneShotTimer timer_;
 };
 }  // namespace
@@ -846,6 +849,8 @@ ZanInvarLoader* ZanInvarLoader::ForSurface(std::string_view kind) {
       if (RemoteHost::Get().receipts())
         loader->capabilities_ |=
             ZAN_INVAR_CAP_PEEK_RAIL | ZAN_INVAR_CAP_PEEK_HEADER;
+      if (RemoteHost::Get().lazy_boost_css())
+        loader->capabilities_ |= ZAN_INVAR_CAP_LAZY_BOOST_CSS;
       loader->loaded_ = true;
     }
   }

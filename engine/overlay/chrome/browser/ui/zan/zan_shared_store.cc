@@ -238,7 +238,14 @@ std::string ApplyCollectionOps(base::DictValue& candidate,
           continue;
         }
         if (k && upsert_by_key.contains(*k)) {
-          merged.Append(upsert_by_key.Find(*k)->Clone());
+          auto updated = upsert_by_key.FindDict(*k)->Clone();
+          // An edit of style or zaps leaves the latest saved CSS intact, even
+          // when another window changed it after this window's last read.
+          if (field == "boosts" && !updated.contains("customCss")) {
+            if (const auto* css = dict->FindString("customCss"))
+              updated.Set("customCss", *css);
+          }
+          merged.Append(std::move(updated));
           emitted_keys.insert(*k);
           continue;
         }

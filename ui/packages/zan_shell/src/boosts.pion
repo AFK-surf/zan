@@ -9,8 +9,7 @@ import "view"
 
 /// One site's Boost as the host keeps it (`boosts[]`, its color a lowercase `#rrggbb` as the host has it): a tint, contrast and lightness, a smart dark mode, a type
 /// face, size and case, the elements zapped off its pages, and CSS of the person's own.
-#derive(Eq, Json)
-#json(rename_all = "camelCase")
+#derive(Eq)
 pub struct BoostItem {
   pub host : String
   pub enabled : Bool
@@ -23,18 +22,23 @@ pub struct BoostItem {
   pub text_case : String
   pub zapped_selectors : Array[String]
   pub custom_css : String
+  pub custom_css_lines : Int
+  pub custom_css_omitted : Bool
+  pub custom_css_revision : String
 }
 
 pub fn BoostItem::blank(host : String) -> BoostItem {
   BoostItem::{
     host, enabled: true, color_hex: "", color_contrast: 50, color_lightness: 50, invert: false, font_family: "",
     font_size_pct: 100, text_case: "", zapped_selectors: [], custom_css: "",
+    custom_css_lines: 0, custom_css_omitted: false, custom_css_revision: "",
   }
 }
 
 /// Whether it changes nothing yet (what Reset brings it back to).
 pub fn BoostItem::is_plain(self : BoostItem) -> Bool {
-  BoostItem::{ ..self, enabled: true } == BoostItem::blank(self.host)
+  if self.custom_css_omitted && (self.custom_css_lines > 0 || self.custom_css_revision != "") { return false }
+  BoostItem::{ ..self, enabled: true, custom_css_lines: 0, custom_css_omitted: false, custom_css_revision: "" } == BoostItem::blank(self.host)
 }
 
 fn boost_clamp(v : Int, lo : Int, hi : Int) -> Int {
@@ -73,6 +77,9 @@ fn sj_parse_boosts(j : SnapJson) -> Array[BoostItem] {
       else if sj_key_eq(j, "textCase") { b = BoostItem::{ ..b, text_case: boost_one_of(sj_read_str(j, ""), ["uppercase", "lowercase"]) } }
       else if sj_key_eq(j, "zappedSelectors") { b = BoostItem::{ ..b, zapped_selectors: sj_parse_boost_strs(j) } }
       else if sj_key_eq(j, "customCss") { b = BoostItem::{ ..b, custom_css: sj_read_str(j, "") } }
+      else if sj_key_eq(j, "customCssLines") { b = BoostItem::{ ..b, custom_css_lines: sj_read_int(j, 0) } }
+      else if sj_key_eq(j, "customCssOmitted") { b = BoostItem::{ ..b, custom_css_omitted: sj_read_bool(j, false) } }
+      else if sj_key_eq(j, "customCssRevision") { b = BoostItem::{ ..b, custom_css_revision: sj_read_str(j, "") } }
       else { sj_skip(j) }
     }
     if b.host != "" { out.push(b) }
@@ -94,8 +101,22 @@ fn boost_method(method : String) -> Bool {
   method == "stopBoostZap" || method == "undoBoostZap" || method == "resetBoostZaps"
 }
 
-/// `saveBoost`'s parameters, every field of the Boost.
-pub fn json_obj_boost(b : BoostItem) -> String { json::to_string(b) }
+/// Omitting customCss preserves saved CSS. An explicit empty string clears it.
+pub fn json_obj_boost(b : BoostItem, css~ : Bool = true) -> String {
+  let sb = StringBuilder()
+  jw_key(sb, "host"); json::write(sb, b.host)
+  jw_key(sb, "enabled"); json::write(sb, b.enabled)
+  jw_key(sb, "colorHex"); json::write(sb, b.color_hex)
+  jw_key(sb, "colorContrast"); json::write(sb, b.color_contrast)
+  jw_key(sb, "colorLightness"); json::write(sb, b.color_lightness)
+  jw_key(sb, "invert"); json::write(sb, b.invert)
+  jw_key(sb, "fontFamily"); json::write(sb, b.font_family)
+  jw_key(sb, "fontSizePct"); json::write(sb, b.font_size_pct)
+  jw_key(sb, "textCase"); json::write(sb, b.text_case)
+  jw_key(sb, "zappedSelectors"); json::write_array(sb, b.zapped_selectors)
+  if css { jw_key(sb, "customCss"); json::write(sb, b.custom_css) }
+  jw_end(sb)
+}
 
 /// The page's Boost, or none yet.
 fn boost_find(store : SidebarStore, host : String) -> Option[BoostItem] {
@@ -116,7 +137,7 @@ fn boost_edit(store : SidebarStore, host : String, f : (BoostItem) -> Option[Boo
 }
 
 /// What the person changed, kept here at once (an older host never says it back) and handed to the host.
-fn boost_put(store : SidebarStore, b : BoostItem) -> Unit {
+fn boost_put(store : SidebarStore, b : BoostItem, css~ : Bool = false) -> Unit {
   if boost_find(store, b.host) is Some(_) {
     boost_edit(store, b.host, fn(_) { Some(b) })
   } else {
@@ -124,7 +145,7 @@ fn boost_put(store : SidebarStore, b : BoostItem) -> Unit {
     next.push(b)
     store.boosts.set(next)
   }
-  (store.invoke)("saveBoost", json_obj_boost(b))
+  (store.invoke)("saveBoost", json_obj_boost(b, css=css || !b.custom_css_omitted))
 }
 
 /// `toggleBoost`'s parameters.
@@ -145,6 +166,11 @@ fn boost_turn(store : SidebarStore, host : String, on : Bool) -> Unit {
 }
 
 fn boost_delete(store : SidebarStore, host : String) -> Unit {
+  let reads : Array[BoostCssRead] = []
+  for read in store.boost_css_reads.untracked() {
+    if read.key.host != host { reads.push(read) }
+  }
+  store.boost_css_reads.set(reads)
   boost_edit(store, host, fn(_) { None })
   (store.invoke)("deleteBoost", json_obj_str("host", host))
 }
@@ -726,14 +752,15 @@ fn boost_zap_page(page : view::View, store : SidebarStore, cur : () -> BoostItem
   })
 }
 
-fn boost_code_page(page : view::View, store : SidebarStore, css : ui::Field, cur : () -> BoostItem, put : (BoostItem) -> Unit, dark_by~ : () -> Bool) -> Unit {
-  let apply = fn() { put(BoostItem::{ ..cur(), custom_css: css.text() }) }
+fn boost_code_page(page : view::View, store : SidebarStore, css : ui::Field, cur : () -> BoostItem, dark_by~ : () -> Bool) -> Unit {
+  let dirty = fn() { boost_css_value(store, cur()) is Some(saved) && css.text() != saved }
+  let apply = fn() { if boost_css_value(store, cur()) is Some(_) { boost_put(store, BoostItem::{ ..cur(), custom_css: css.text() }, css=true) } }
   let _ = page.box(fn(fw : view::View) -> Unit {
     let _ = fw.padding((8.0, 6.0, 8.0, 6.0)).radius(site_tile_r).rigid().clips(true)
     .ground(fn() { shell_ui::shell_wash(dark_by()) })
     .edge(fn() { (lg::hairline_w, lg::surface_for(dark_by()).separator) })
     let _ = ui::field(fw, css, font_size=11.0, min_lines=7, max_lines=7, mono=true, command_sends=true, label="Custom CSS",
-      placeholder_by=fn() { "/* CSS for " + store.active_boost_host.get() + " */" },
+      placeholder_by=fn() { boost_css_placeholder(store, cur()) },
       colors_by=fn() {
         let d = dark_by()
         (shell_ui::shell_frame_ink(d), shell_ui::shell_frame_ink_secondary(d), lg::surface_for(d).accent)
@@ -745,7 +772,7 @@ fn boost_code_page(page : view::View, store : SidebarStore, css : ui::Field, cur
     let _ = boost_text(row, fn() { if mac { "⌘Return to apply" } else { "Ctrl+Enter to apply" } }, size=10.0, ink=shell_ui::shell_frame_ink_secondary, dark_by=dark_by)
     boost_grow(row)
     let _ = shell_ui::sk_button(row, fn() { "Apply CSS" }, apply, kind=shell_ui::SkButton::Primary, text_by=fn() { "Apply" }, small=true,
-      disabled=fn() { css.text() == cur().custom_css })
+      disabled=fn() { !dirty() })
   })
 }
 
@@ -804,18 +831,11 @@ fn build_boost_panel(root : view::View, store : SidebarStore, anchors : Array[si
   // (the draft goes back to what is kept as the page's host or its Profile changes; the kept CSS changing, a reply's
   // or a refusal's, only where the draft still says what was kept, so a change being written is never lost)
   let kept_css : signals::Ref[String] = ui::ref_new("")
-  root.reacts(fn() { (host(), store.active_profile_id.get()) }, fn(_) { kept_css.v = cur.untracked().custom_css; css.set(kept_css.v) }, at_start=true)
-  // (what the host last said it keeps, where it says its Boosts: an Apply it refuses leaves the draft as written)
-  let confirmed_css = signals::computed(fn(_) {
-    let snap = store.snapshot.get()
-    if !snap.boosts_known { return cur.get().custom_css }
-    for b in snap.boosts { if b.host == host() { return b.custom_css } }
-    ""
-  })
-  root.reacts(fn() { confirmed_css.get() }, fn(now) {
-    if css.text() == kept_css.v { css.set(now) }
-    kept_css.v = now
-  }, at_start=false)
+  root.reacts(fn() { (host(), store.active_profile_id.get()) }, fn(_) {
+    kept_css.v = boost_css_value(store, cur.untracked()).unwrap_or("")
+    css.set(kept_css.v)
+  }, at_start=true)
+  boost_watch_css(root, store, host, fn() { store.boost_open.get() }, css, kept_css)
   root.reacts(fn() { zan_boost_ask.get() }, fn(ask) {
     let (window, n, tab) = ask
     if n > 0 && window != "" && window == store.snapshot.untracked().window_id {
@@ -901,7 +921,7 @@ fn build_boost_panel(root : view::View, store : SidebarStore, anchors : Array[si
           head.pick(fn() { !sub() }, fn(tail : view::View, reset : Bool) -> Unit {
             let _ = tail.width(24.0).height(24.0).rigid()
             if reset {
-              boost_round(tail, "Reset Boost", shell_ui::ICON_UNDO, fn() { put(BoostItem::{ ..BoostItem::blank(host()), enabled: cur.untracked().enabled }) }, dark_by=dark_by,
+              boost_round(tail, "Reset Boost", shell_ui::ICON_UNDO, fn() { boost_put(store, BoostItem::{ ..BoostItem::blank(host()), enabled: cur.untracked().enabled }, css=true) }, dark_by=dark_by,
                 disabled=fn() { match boost_find(store, host()) { Some(b) => b.is_plain(); None => true } })
             }
           })
@@ -927,7 +947,7 @@ fn build_boost_panel(root : view::View, store : SidebarStore, anchors : Array[si
               let dark_by = boost_dark(dark_by)
               let _ = page.padding((12.0, 6.0, 12.0, 12.0)).gap(8.0).rigid()
               if which == "zap" { boost_zap_page(page, store, fn() { cur.get() }, dark_by=dark_by) }
-              else if which == "code" { boost_code_page(page, store, css, fn() { cur.get() }, put, dark_by=dark_by) }
+              else if which == "code" { boost_code_page(page, store, css, fn() { cur.get() }, dark_by=dark_by) }
               else if which == "all" { boost_all_page(page, store, dark_by=dark_by) }
               else { boost_main_page(page, store, fn() { cur.get() }, put, dark_by=dark_by) }
             })
