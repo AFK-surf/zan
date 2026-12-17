@@ -29,8 +29,6 @@ under `-Wall -Wextra -Werror` (and ASan/UBSan on macOS/Linux):
        valid visible profiles and pushes a snapshot.
 """
 
-from pathlib import Path
-from tempfile import TemporaryDirectory
 import platform
 import sys
 
@@ -42,6 +40,7 @@ from cpp_host_harness import (
     compile_and_run,
     cxx_compiler,
     extract_slice as take,
+    with_probes,
 )
 from patch_sources import patch_source
 
@@ -1453,7 +1452,7 @@ int main() {
     )
 
 
-def run_overlay_focus_subclass_probe(cxx: str) -> None:
+def make_overlay_focus_subclass_probe() -> str:
     """Extract and execute the REAL ZanOverlayWidget focus & Win32 subclass code."""
     hdr = (ZAN_DIR / "zan_overlay_widget.h").read_text(encoding="utf-8")
     src = (ZAN_DIR / "zan_overlay_widget.cc").read_text(encoding="utf-8")
@@ -2837,15 +2836,10 @@ int main() {
 }
 """
     )
-    compile_and_run(
-        probe_src,
-        "overlay_focus_subclass_probe",
-        prefix="zan_overlay_focus_subclass_",
-        cxx=cxx,
-    )
+    return probe_src
 
 
-def run_overlay_omnibox_teardown_probe(cxx: str) -> None:
+def make_overlay_omnibox_teardown_probe() -> str:
     src_text = OVERLAY_SRC
     start = src_text.index("void ZanOverlayWidget::OnWidgetDestroying")
     end = src_text.index("\n}", start) + 2
@@ -2857,6 +2851,7 @@ def run_overlay_omnibox_teardown_probe(cxx: str) -> None:
 #include <utility>
 #define BUILDFLAG(x) 0
 #define FROM_HERE 0
+namespace omnibox {
 namespace views { struct Widget {}; }
 struct Sidebar {
   bool query_active = true;
@@ -2910,7 +2905,7 @@ struct ZanOverlayWidget {
 """
         + src_text[start:end]
         + r"""
-int main() {
+int Run() {
   ZanOverlayWidget overlay;
   g_sidebar_for_order = &overlay.sidebar;
   overlay.OnWidgetDestroying(overlay.widget_.get());
@@ -2924,17 +2919,15 @@ int main() {
   std::printf("OVERLAY_OMNIBOX_TEARDOWN_PROBE_PASS\n");
   return 0;
 }
+}  // namespace omnibox
+#undef BUILDFLAG
+#undef FROM_HERE
 """
     )
-    compile_and_run(
-        probe_src,
-        "overlay_omnibox_teardown_probe",
-        prefix="zan_overlay_omnibox_teardown_",
-        cxx=cxx,
-    )
+    return probe_src
 
 
-def run_toast_widget_abi_and_teardown_probe(cxx: str) -> None:
+def make_toast_widget_abi_and_teardown_probe() -> str:
     toast_cc = (ROOT / "engine/overlay/chrome/browser/ui/zan/zan_toast_widget.cc").read_text(encoding="utf-8")
     sidebar_cc = (ROOT / "engine/overlay/chrome/browser/ui/zan/zan_invar_sidebar.cc").read_text(encoding="utf-8")
     overlay_cc = (ROOT / "engine/overlay/chrome/browser/ui/zan/zan_overlay_widget.cc").read_text(encoding="utf-8")
@@ -2956,6 +2949,7 @@ def run_toast_widget_abi_and_teardown_probe(cxx: str) -> None:
 #include "chrome/browser/ui/zan/zan_invar_abi.h"
 #define FROM_HERE 0
 #define BUILDFLAG(x) 0
+namespace toast {
 namespace gfx { struct Rect { int w = 800; int h = 600; }; }
 namespace views {
 struct Widget {
@@ -3056,7 +3050,7 @@ struct ZanToastWidget {
         + "\n"
         + toast_cc[bounds_start:bounds_end]
         + r"""
-int main() {
+int Run() {
   FakeLoader loader;
   ZanToastWidget t;
   // 1. Real 5-arg zan_invar_attach_fn compile + runtime vtable check + reclaim hidden overlay at 31-slot cap
@@ -3106,12 +3100,15 @@ int main() {
   std::printf("TOAST_WIDGET_ABI_AND_TEARDOWN_PROBE_PASS\n");
   return 0;
 }
+}  // namespace toast
+#undef FROM_HERE
+#undef BUILDFLAG
 """
     )
-    compile_and_run(probe_src, "toast_abi_probe", prefix="zan_toast_abi_", cxx=cxx)
+    return probe_src
 
 
-def run_copy_url_shortcut_routing_probe(cxx: str) -> None:
+def make_copy_url_shortcut_routing_probe() -> str:
     shell_cc = (ROOT / "engine/overlay/chrome/browser/ui/zan/zan_shell_view.cc").read_text(encoding="utf-8")
     hooks_cc = (ROOT / "engine/overlay/chrome/browser/ui/zan/zan_hooks.cc").read_text(encoding="utf-8")
     assert 'case IDC_COPY_URL:\n      return "copy_url";' in hooks_cc
@@ -3143,6 +3140,7 @@ def run_copy_url_shortcut_routing_probe(cxx: str) -> None:
 #ifndef IS_CHROMEOS
 #define IS_CHROMEOS 0
 #endif
+namespace shortcut {
 constexpr int IDC_COPY_URL = 35001;
 namespace prefs {
 constexpr const char* kDesktopSharingHubEnabled = "sharing_hub.desktop_sharing_hub_enabled";
@@ -3236,7 +3234,7 @@ struct FakeShellView {
     return false;
   }
 };
-int main() {
+int Run() {
   BrowserWindowInterface host, member;
   content::WebContents host_wc{{"https://host.example/a#top"}, {"https://host.example/a#top"}};
   content::WebContents member_wc{{"https://member.example/b?k=1#frag"}, {"https://member.example/b?k=1#frag"}};
@@ -3350,34 +3348,28 @@ int main() {
   std::printf("COPY_URL_SHORTCUT_ROUTING_PROBE_PASS (IS_CHROMEOS=%d)\n", IS_CHROMEOS);
   return 0;
 }
+}  // namespace shortcut
+#undef BUILDFLAG
+#undef IS_ANDROID
 """
     )
-    with TemporaryDirectory(prefix="zan_copy_shortcut_") as td:
-        tmp = Path(td)
-        for is_cros in (0, 1):
-            compile_and_run(
-                probe_src,
-                f"copy_shortcut_probe_{is_cros}",
-                tmp_dir=tmp,
-                defines=[f"IS_CHROMEOS={is_cros}"],
-                cxx=cxx,
-            )
+    return probe_src
 
 
 def main() -> int:
     verify_mac_menu_contracts()
     cxx = cxx_compiler()
-    run_overlay_focus_subclass_probe(cxx)
-    run_overlay_omnibox_teardown_probe(cxx)
-    run_toast_widget_abi_and_teardown_probe(cxx)
-    run_copy_url_shortcut_routing_probe(cxx)
+    shortcut = make_copy_url_shortcut_routing_probe()
+    compile_and_run(
+        with_probes(make_overlay_focus_subclass_probe(), shortcut=shortcut),
+        "overlay_focus_subclass_probe", defines=["IS_CHROMEOS=1"], cxx=cxx,
+    )
     if platform.system() == "Darwin":
         run_mac_settings_menu_probe(cxx)
     compile_and_run(
-        HARNESS_CODE,
-        "multiprofile_ux_test",
-        prefix="zan_multiprofile_ux_",
-        cxx=cxx,
+        with_probes(HARNESS_CODE, omnibox=make_overlay_omnibox_teardown_probe(),
+                    toast=make_toast_widget_abi_and_teardown_probe(), shortcut=shortcut),
+        "multiprofile_ux_test", defines=["IS_CHROMEOS=0"], cxx=cxx,
     )
     return 0
 

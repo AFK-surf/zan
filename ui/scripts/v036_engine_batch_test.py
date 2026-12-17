@@ -25,7 +25,7 @@ import re
 import sys
 
 import chromium_test_stubs as stubs
-from cpp_host_harness import ZAN_DIR, compile_and_run, extract_slice as take
+from cpp_host_harness import ZAN_DIR, compile_and_run, extract_slice as take, with_probes
 
 SIDEBAR_H = (ZAN_DIR / "zan_invar_sidebar.h").read_text(encoding="utf-8")
 SIDEBAR_CC = (ZAN_DIR / "zan_invar_sidebar.cc").read_text(encoding="utf-8")
@@ -241,6 +241,7 @@ def make_copy_url_harness() -> str:
 #define BUILDFLAG(X) BUILDFLAG_##X
 #define BUILDFLAG_IS_ANDROID 0
 
+namespace copy_url {{
 namespace prefs {{
 inline constexpr const char* kDesktopSharingHubEnabled = "desktop_sharing_hub_enabled";
 }}
@@ -349,7 +350,7 @@ static bool RunCopySync(ZanShellView& view) {{
   return result;
 }}
 
-int main() {{
+int Run() {{
   BrowserWindowInterface host;
   BrowserWindowInterface member;
   ZanWindowGroup group{{&member}};
@@ -405,18 +406,20 @@ int main() {{
   std::cout << "COPY_CURRENT_URL_RPC_PASS (IS_CHROMEOS=" << BUILDFLAG_IS_CHROMEOS << ")\\n";
   return 0;
 }}
+}}  // namespace copy_url
+#undef BUILDFLAG
+#undef BUILDFLAG_IS_ANDROID
 """
 
 
 def main() -> int:
     with TemporaryDirectory() as td:
         tmp = Path(td)
-        pin_code = make_m160_pin_harness()
-        compile_and_run(pin_code, "pin_m159", tmp_dir=tmp, defines=["CHROME_VERSION_MAJOR=159"])
-        compile_and_run(pin_code, "pin_m160", tmp_dir=tmp, defines=["CHROME_VERSION_MAJOR=160"])
-        copy_code = make_copy_url_harness()
-        compile_and_run(copy_code, "copy_desktop", tmp_dir=tmp, defines=["BUILDFLAG_IS_CHROMEOS=0"])
-        compile_and_run(copy_code, "copy_chromeos", tmp_dir=tmp, defines=["BUILDFLAG_IS_CHROMEOS=1"])
+        code = with_probes(make_m160_pin_harness(), copy_url=make_copy_url_harness())
+        # The pin probe only branches on Chrome version, the copy probe only on ChromeOS.
+        for major, chromeos in ((159, 0), (160, 1)):
+            compile_and_run(code, f"pin_copy_m{major}", tmp_dir=tmp,
+                            defines=[f"CHROME_VERSION_MAJOR={major}", f"BUILDFLAG_IS_CHROMEOS={chromeos}"])
     return 0
 
 

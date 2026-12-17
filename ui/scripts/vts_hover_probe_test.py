@@ -15,7 +15,7 @@ import pathlib
 import tempfile
 
 import chromium_test_stubs as stubs
-from cpp_host_harness import REPO_ROOT as ROOT, compile_and_run, upto
+from cpp_host_harness import REPO_ROOT as ROOT, compile_and_run, upto, with_probes
 from patch_sources import patch_source
 
 VTS = "chrome/browser/ui/views/frame/vertical_tab_strip_region_view.cc"
@@ -562,7 +562,7 @@ HARNESS = HARNESS.replace("ELIGIBILITY", "template<class StateT>\n" +
 
 
 
-def run_flyout_region_probe(td: pathlib.Path) -> None:
+def make_flyout_region_probe() -> str:
     """Compile and execute production `SyncChildFlyoutRegion` from `zan_invar_view_win.cc`
     against a Win32 GDI mock verifying:
       1) Asymmetric top/bottom trailing radii (LTR & RTL) produce distinct top/bottom
@@ -576,6 +576,8 @@ def run_flyout_region_probe(td: pathlib.Path) -> None:
     region_h = (ROOT / "engine/overlay/chrome/browser/ui/zan/zan_win_flyout_region.h").read_text(encoding="utf-8")
     body = win_src[win_src.index("struct FlyoutRgnState"):win_src.index("void PositionChildHwnd")]
     probe = stubs.STD_INCLUDES + r'''
+#include <math.h>
+namespace region {
 namespace base {
 ''' + stubs.BASE_NO_DESTRUCTOR + r'''
 }  // namespace base
@@ -665,7 +667,7 @@ static bool Touches(int r, int x, int row) {
   return dx * dx + dy * dy < static_cast<double>(r) * r;
 }
 
-int main() {
+int Run() {
   HWND child = reinterpret_cast<HWND>(static_cast<uintptr_t>(0x1234));
   // 1) LTR asymmetric top=18px, bottom=9px (e.g. 12/6 DIP @ 150% DPI):
   g_round_radii.clear();
@@ -771,11 +773,13 @@ int main() {
   }
   return 0;
 }
+}  // namespace region
+#undef CHROME_BROWSER_UI_ZAN_ZAN_WIN_FLYOUT_REGION_H_
 '''
-    compile_and_run(probe, "flyout_region_probe", tmp_dir=td, include_overlay=False)
+    return probe
 
 
-def run_sidebar_attach_fallback_probe(td: pathlib.Path) -> None:
+def make_sidebar_attach_fallback_probe() -> str:
     """Compile production `ZanInvarSidebar::Init`'s attach step from `zan_invar_sidebar.cc` against a mock loader:
       1) a DLL with both composited exports attaches transparent once;
       2) a transparent attach that fails falls back to main's opaque attach (clear_bg 0) before any overlay or toast
@@ -795,6 +799,7 @@ def run_sidebar_attach_fallback_probe(td: pathlib.Path) -> None:
 #define BUILDFLAG(flag) BUILDFLAG_##flag
 #define BUILDFLAG_IS_WIN 1
 
+namespace attach {
 struct ZanInvarHostVtable {};
 typedef void (*zan_invar_composed_fn)(void*, int32_t, int32_t);
 
@@ -856,7 +861,7 @@ static ZanInvarSidebar Run(MockLoader& loader) {
   return s;
 }
 
-int main() {
+int Run() {
   using V = std::vector<std::string>;
   {  // 1) transparent
     MockLoader l{.support = true, .composited_rc = 7, .plain_rcs = {5}};
@@ -883,11 +888,14 @@ int main() {
   std::puts("SIDEBAR_ATTACH_FALLBACK_OK");
   return 0;
 }
+}  // namespace attach
+#undef BUILDFLAG
+#undef BUILDFLAG_IS_WIN
 '''
-    compile_and_run(probe, "sidebar_attach_fallback_probe", tmp_dir=td, include_overlay=False)
+    return probe
 
 
-def run_post_layout_radii_timing_probe(td: pathlib.Path) -> None:
+def make_post_layout_radii_timing_probe() -> str:
     """Verify:
       1) BrowserView post-LayoutSuperclass sync gives the child HWND this exact
          frame's background radii across consecutive frames (12/6 -> 12/12 DIP)
@@ -922,6 +930,8 @@ def run_post_layout_radii_timing_probe(td: pathlib.Path) -> None:
 #include "chrome/browser/ui/zan/zan_sidebar_mode_policy.h"
 #include "chrome/browser/ui/zan/zan_win_layout_policy.h"
 
+namespace radii {
+namespace zan { using namespace ::zan; }
 namespace base::i18n {
 static bool g_rtl = false;
 bool IsRTL() { return g_rtl; }
@@ -1190,7 +1200,7 @@ struct TabbedLayoutHarness {
   }
 };
 
-int main() {
+int Run() {
   // 1) BrowserView post-layout floating-corner opacity + flyout radii (LTR & RTL,
   //    left sidebar and Zan's right icon rail):
   for (bool on_right : {false, true})
@@ -1293,8 +1303,10 @@ int main() {
   assert(checked == 432);
   return 0;
 }
+}  // namespace radii
+#undef BUILDFLAG
 '''
-    compile_and_run(probe, "post_layout_radii_probe", tmp_dir=td)
+    return probe
 
 
 WIN_FLYOUT_TYPES = r'''
@@ -1987,7 +1999,8 @@ int main() {
   return 0;
 }
 '''
-    compile_and_run(probe, "child_hwnd_serializer_probe", tmp_dir=td)
+    compile_and_run(with_probes(probe, radii=make_post_layout_radii_timing_probe()),
+                    "child_hwnd_serializer_probe", tmp_dir=td)
 
 
 def run_input_subclass_probe(td: pathlib.Path) -> None:
@@ -2331,7 +2344,8 @@ void CheckEscapeCharacter(bool sidebar, bool expect_page) {
   }
 }
 """)
-    compile_and_run(probe, "input_subclass_probe", tmp_dir=td, extra_sources=[receipt_file])
+    compile_and_run(with_probes(probe, present=make_flyout_present_now_probe()),
+                    "input_subclass_probe", tmp_dir=td, extra_sources=[receipt_file])
 
 
 def run_zen_curve_continuity_probe(td: pathlib.Path) -> None:
@@ -2350,7 +2364,9 @@ def run_zen_curve_continuity_probe(td: pathlib.Path) -> None:
     s2 = apply_src.index("double InvertZanShortExpandTween")
     e2 = apply_src.index("\n\n// The opacity of the vertical tab strip background", s2)
     helpers = apply_src[s2:e2]
-    probe = stubs.STD_INCLUDES + r'''#include <array>
+    probe = r'''#include <algorithm>
+#include <array>
+#include <cassert>
 #include <cmath>
 #include <cstddef>
 
@@ -2421,7 +2437,7 @@ int main() {
     )
 
 
-def run_toggle_sidebar_probe(td: pathlib.Path) -> None:
+def run_toggle_sidebar_probe(td: pathlib.Path, hover: str) -> None:
     """Replay the Win11 0.3.6 recording against production code extracted from
     `engine/patches/0004-sidebar-and-frame.patch`: the `RequestCollapse()` hook, the leading-edge reveal,
     the `Layout()` shell block (with the production helper methods) and the
@@ -3250,10 +3266,18 @@ int main() {
   return 0;
 }
 """
-    compile_and_run(probe, "toggle_sidebar_probe", tmp_dir=td, defines=["TEST_IS_MAC=0"])
+    # Use separate mock state for hover and toggle even though both target Aura.
+    start = hover.index("namespace gfx {")
+    aura = (hover[:start] + "namespace aura { namespace zan { using namespace ::zan; }\n"
+            + hover[start:].replace("int main() {", "int Run() {")
+            + "\n}  // namespace aura\n#undef BUILDFLAG\n#undef BUILDFLAG_IS_MAC\n#undef FROM_HERE\n")
+    compile_and_run(
+        with_probes(probe, region=make_flyout_region_probe(), attach=make_sidebar_attach_fallback_probe(), aura=aura),
+        "toggle_sidebar_probe", tmp_dir=td, defines=["TEST_IS_MAC=0"],
+    )
 
 
-def run_flyout_present_now_probe(td: pathlib.Path) -> None:
+def make_flyout_present_now_probe() -> str:
     """Compile and execute production `QueryWinFlyoutPresentStatePlatform`,
     `PrepareHiddenFlyoutChildHwndPlatform`, `SyncInvarNativeViewBoundsPlatform`,
     `PositionChildHwnd` (`zan_invar_view_win.cc`) together with production
@@ -3305,6 +3329,9 @@ using UINT32 = uint32_t;
 #include "chrome/browser/ui/zan/zan_little_zan_policy.h"
 #include "chrome/browser/ui/zan/zan_texture_embed_policy.h"
 
+#include <math.h>
+namespace present {
+namespace zan { using namespace ::zan; }
 ''' + WIN_FLYOUT_TYPES + r'''
 namespace base {
 struct DictValue {
@@ -3633,7 +3660,7 @@ struct ZanEmptyNtpController {
 ''' + ntp_methods + '\n' + on_bounds + '\n' + on_composed + r'''
 }  // namespace zan
 
-int main() {
+int Run() {
   using namespace zan;
   HWND parent = reinterpret_cast<HWND>(0x1000);
   HWND child = reinterpret_cast<HWND>(0x2001);
@@ -4073,8 +4100,13 @@ int main() {
   assert((g_events == std::vector<std::string>{"set_bounds", "present_now_ex"}));
   return 0;
 }
+}  // namespace present
+#undef BUILDFLAG
+#undef BUILDFLAG_IS_WIN
+#undef CALLBACK
+#undef CHROME_BROWSER_UI_ZAN_ZAN_WIN_FLYOUT_REGION_H_
 '''
-    compile_and_run(probe, "flyout_present_now_probe", tmp_dir=td)
+    return probe
 
 
 def main() -> int:
@@ -4082,21 +4114,11 @@ def main() -> int:
     probe_code = HARNESS.replace("METHODS", methods).replace("ZanVtsHelper::", "Harness::")
     with tempfile.TemporaryDirectory(prefix="zan_vts_hover_probe_") as td:
         td_path = pathlib.Path(td)
-        for label, is_mac in [("mac_cocoa", 1), ("win_aura", 0)]:
-            compile_and_run(
-                probe_code,
-                f"probe_{label}",
-                tmp_dir=td_path,
-                defines=[f"TEST_IS_MAC={is_mac}"],
-            )
-        run_flyout_region_probe(td_path)
-        run_sidebar_attach_fallback_probe(td_path)
-        run_post_layout_radii_timing_probe(td_path)
+        compile_and_run(probe_code, "probe_mac_cocoa", tmp_dir=td_path, defines=["TEST_IS_MAC=1"])
         run_child_hwnd_serializer_probe(td_path)
         run_input_subclass_probe(td_path)
         run_zen_curve_continuity_probe(td_path)
-        run_toggle_sidebar_probe(td_path)
-        run_flyout_present_now_probe(td_path)
+        run_toggle_sidebar_probe(td_path, probe_code)
     print("VTS_HOVER_PROBE_TEST_PASS (mac_cocoa + win_aura, hover_off, drag_reject, lock_arbitration, asymmetric_flyout_rgn, sidebar_attach_fallback, post_layout_radii, child_hwnd_serializer, input_subclass, zen_curve_continuity, toggle_sidebar, flyout_present_now)")
     return 0
 

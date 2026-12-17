@@ -34,6 +34,8 @@ def linker_flags(compiler: str) -> list[str]:
     """Prefer LLVM's linker only when the driver and linker are available."""
     directory, name = os.path.split(compiler)
     if sys.platform == "win32":
+        if not directory and name.lower() in ("clang++", "clang++.exe"):
+            directory, name = os.path.split(shutil.which(compiler) or compiler)
         if directory and name.lower() == "clang++.exe" and os.path.isfile(os.path.join(directory, "lld-link.exe")):
             return ["-fuse-ld=lld"]
         return []
@@ -148,6 +150,14 @@ def extract_braced(source: str, signature: str) -> str:
     if depth != 0:
         raise ValueError(f"Unclosed brace for signature: {signature!r}")
     return source[pos:i]
+
+
+def with_probes(primary: str, **probes: str) -> str:
+    """Run each namespaced fixture before the main harness, sharing one compiler/linker invocation."""
+    entry = "int main() {"
+    assert primary.count(entry) == 1
+    calls = "".join(f"\n  if (int rc = {name}::Run()) return rc;" for name in probes)
+    return "\n".join([*probes.values(), primary.replace(entry, entry + calls)])
 
 
 def compile_and_run(

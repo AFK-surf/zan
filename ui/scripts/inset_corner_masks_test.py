@@ -33,6 +33,7 @@ from cpp_host_harness import (
     compile_and_run,
     cxx_compiler,
     extract_slice,
+    with_probes,
 )
 from patch_sources import patch_source
 MASKS_CC = ZAN_DIR / "zan_inset_corner_masks.cc"
@@ -50,6 +51,7 @@ POLICY_HARNESS = r"""
 #include "zan_frame_theme_policy.h"
 #include "zan_inset_corner_policy.h"
 
+namespace policy {
 namespace {
 
 int g_assertions = 0;
@@ -127,7 +129,7 @@ bool NoPieceOverlaps(const zan::InsetFramePieces& p) {
 
 }  // namespace
 
-int main() {
+int Run() {
   // 1. Policy enablement matrix (single-pane non-fullscreen Aura with solid bg only)
   check(zan::ShouldInsetCornerMasksPaintCard(true, false), "Web page paints its frame");
   check(!zan::ShouldInsetCornerMasksPaintCard(false, true), "Empty canvas has no frame");
@@ -774,6 +776,7 @@ int main() {
   std::printf("INSET_CORNER_MASKS_POLICY_PASS assertions=%d\n", g_assertions);
   return 0;
 }
+}  // namespace policy
 """
 
 STUB_HEADERS = {
@@ -2913,7 +2916,7 @@ int main() {{
 }}
 """
     out = compile_and_run(
-        probe_src,
+        with_probes(probe_src, policy=POLICY_HARNESS),
         "mcv_v4_probe",
         tmp_dir=tmp_path,
         include_overlay=False,
@@ -2922,6 +2925,8 @@ int main() {{
         cxx=compiler,
     )
     print(out.strip())
+    assert "INSET_CORNER_MASKS_POLICY_PASS assertions=" in out, out
+    assert "MCV_V4_HELPER_PROBE_PASS checks=" in out, out
 
 
 def main():
@@ -2952,22 +2957,12 @@ def main():
     compiler = cxx_compiler()
     with tempfile.TemporaryDirectory() as tmp:
         tmp_path = pathlib.Path(tmp)
-        # 1. Policy geometry unit test
-        out1 = compile_and_run(
-            POLICY_HARNESS,
-            "policy_test",
-            tmp_dir=tmp_path,
-            include_overlay=False,
-            include_dirs=[ZAN_DIR],
-            sanitize=False,
-            capture_output=True,
-            cxx=compiler,
-        )
-        print(out1.strip())
+        # The geometry policy shares the MCV helper's headers and now runs under ASan/UBSan too.
+        run_mcv_v4_helper_probe(compiler, tmp_path)
 
-        # 2. Real production `zan_inset_corner_masks.cc`
+        # Real production `zan_inset_corner_masks.cc`
         # The cutout watches views it does not own: run its teardown orders under ASan.
-        out2 = compile_and_run(
+        out = compile_and_run(
             RUNTIME_HARNESS,
             "runtime_test",
             tmp_dir=tmp_path,
@@ -2976,10 +2971,8 @@ def main():
             capture_output=True,
             cxx=compiler,
         )
-        print(out2.strip())
+        print(out.strip())
 
-        # 3. Real extracted `multi_contents_view.cc` V4 anonymous-namespace helpers
-        run_mcv_v4_helper_probe(compiler, tmp_path)
         print("INSET_CORNER_MASKS_TEST_PASS")
 
 

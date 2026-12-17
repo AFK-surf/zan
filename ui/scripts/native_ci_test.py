@@ -19,6 +19,7 @@ if str(SCRIPTS) not in sys.path:
 
 import run_win_ci
 import run_win_tests
+from cpp_host_harness import with_probes
 from run_win_tests import execute_tasks, linker_flags, resolve_boost_workers, resolve_workers
 
 
@@ -35,12 +36,29 @@ class NativeCI(unittest.TestCase):
         (self.root / "lld-link.exe").touch()
         self.assertEqual(linker_flags(str(compiler)), ["-fuse-ld=lld"])
         self.assertEqual(linker_flags(str(self.root / "cl.exe")), [])
-        self.assertEqual(linker_flags("clang++.exe"), [])
+        with mock.patch.object(shutil, "which", return_value=None):
+            self.assertEqual(linker_flags("clang++.exe"), [])
+        with mock.patch.object(shutil, "which", return_value=str(compiler)):
+            self.assertEqual(linker_flags("clang++"), ["-fuse-ld=lld"])
+            self.assertEqual(linker_flags("clang++.exe"), ["-fuse-ld=lld"])
 
         spaced = self.root / "Program Files" / "LLVM"
         spaced.mkdir(parents=True)
         (spaced / "lld-link.exe").touch()
         self.assertEqual(linker_flags(str(spaced / "ClAnG++.EXE")), ["-fuse-ld=lld"])
+
+    def test_with_probes(self):
+        first = "namespace first { int Run() { return 1; } }"
+        second = "namespace second { int Run() { return 2; } }"
+        primary = "int main() { return 0; }"
+        self.assertEqual(with_probes(primary, first=first, second=second), "\n".join([
+            first, second, "int main() {",
+            "  if (int rc = first::Run()) return rc;",
+            "  if (int rc = second::Run()) return rc; return 0; }",
+        ]))
+        for invalid in ("", primary + primary):
+            with self.assertRaises(AssertionError):
+                with_probes(invalid, first=first)
 
     def test_bad_inventory_never_falls_back_to_test(self):
         path = self.root / "inventory.tsv"
