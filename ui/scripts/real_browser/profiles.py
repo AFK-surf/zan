@@ -19,7 +19,7 @@ import frame_intervals
 import layout
 import mac_candidate
 from address_search import check_search, search_provider
-from crashpad import WIND_DOWN, environment, no_dumps, verify_handler
+from crashpad import environment, no_dumps, verify_handler, wind_down
 from session_recovery import verify_recovery
 from runtime_inventory import ActionTrace
 from window_actions import exercise as check_windows
@@ -493,6 +493,7 @@ def launch(exe, profile, lib, extension=None, *, search_base=None, profile_id=No
     with subprocess.Popen([*args, layout.probe_url(title)], env=env) as proc:
         ws = None
         browser = None
+        handler = None
         failed = True
         try:
             def address():
@@ -501,7 +502,7 @@ def launch(exe, profile, lib, extension=None, *, search_base=None, profile_id=No
             port, route = until("DevToolsActivePort", address, proc)
             ws = websocket.create_connection(f"ws://127.0.0.1:{port}{route}",
                                              timeout=8, suppress_origin=True)
-            verify_handler(proc.pid, profile)
+            handler = verify_handler(proc.pid, profile)
             browser = Browser(proc, profile, ws, DesktopInput(proc.pid), title)
             browser.cdp("Target.setDiscoverTargets", discover=True)
             version = browser.cdp("Browser.getVersion")["product"].split("/")[-1]
@@ -531,14 +532,14 @@ def launch(exe, profile, lib, extension=None, *, search_base=None, profile_id=No
                     proc.wait(timeout=5)
 
             def dumps():
-                time.sleep(WIND_DOWN)
                 no_dumps(profile)
                 if sys.platform == "darwin" and browser is not None:
                     frame_intervals.check(profile, browser.drag_interval if TRACE.enabled else None,
                                           require_drag=TRACE.enabled and not failed)
 
             # One closing sequence for every exit, with the dump check last.
-            settle(failed, fixture, controls, lambda: ws and ws.close(), end, dumps)
+            settle(failed, fixture, controls, lambda: ws and ws.close(), end,
+                   lambda: wind_down(handler, profile), dumps)
 
 
 def mac_executable(app):

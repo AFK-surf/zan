@@ -513,12 +513,12 @@ class LaunchTest(Case):
         self.proc.poll.return_value = 0
         self.proc.wait.return_value = 0
         enter(mock.patch.object(profiles, "until", return_value=["9222", "/devtools/browser/id"]))
-        enter(mock.patch.object(profiles, "verify_handler"))
+        self.handler = enter(mock.patch.object(profiles, "verify_handler")).return_value
         version = (ROOT / "engine/VERSION").read_text().strip()
         enter(mock.patch.object(profiles, "Browser")).return_value.cdp.return_value = {"product": "Zan/" + version}
         self.ws = enter(mock.patch.object(profiles.websocket, "create_connection", create=True)).return_value
         # The wait for the crash handler is real time in the gate and none here.
-        self.sleep = enter(mock.patch.object(profiles.time, "sleep"))
+        self.sleep = enter(mock.patch.object(profiles, "wind_down"))
         self.output = io.StringIO()
         enter(contextlib.redirect_stdout(self.output))
 
@@ -536,7 +536,7 @@ class LaunchTest(Case):
         with mock.patch.object(profiles, "no_dumps") as no_dumps:
             order.attach_mock(no_dumps, "dumps")
             self.run_launch()
-        self.assertEqual(order.mock_calls, [mock.call.socket(), mock.call.wind_down(profiles.WIND_DOWN),
+        self.assertEqual(order.mock_calls, [mock.call.socket(), mock.call.wind_down(self.handler, self.root),
                                             mock.call.dumps(self.root)])
         self.proc.kill.assert_not_called()
         self.assertEqual(self.output.getvalue(), "")
@@ -552,6 +552,13 @@ class LaunchTest(Case):
         with self.assertRaisesRegex(OSError, "socket already gone"):
             self.run_launch()
         self.assertIn("Also failed while closing: RuntimeError: Crash dumps in isolated profile", self.output.getvalue())
+
+    def test_a_failed_wait_for_the_crash_handler_still_looks_for_dumps(self):
+        self.sleep.side_effect = OSError("stdout closed")
+        with mock.patch.object(profiles, "no_dumps") as no_dumps:
+            with self.assertRaisesRegex(OSError, "stdout closed"):
+                self.run_launch()
+        no_dumps.assert_called_once_with(self.root)
 
     def test_an_unclean_exit_is_the_failure_and_closing_still_runs(self):
         self.proc.wait.return_value = 1
