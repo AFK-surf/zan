@@ -756,6 +756,8 @@ jobs:
           if errorlevel 1 exit /b 1
 
       - name: Run Real Single-File SFX (Embedded D3D11 UI + Real ZanLauncher) E2E
+        env:
+          UPDATER_WIN: ${{ needs.changes.outputs.updater_win }}
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
@@ -799,6 +801,11 @@ jobs:
                     if ($outText) { Write-Host $outText.TrimEnd("`r", "`n") }
                     if ($errText) { Write-Host $errText.TrimEnd("`r", "`n") }
                   }
+                  foreach ($test in $r.Task.RequiredTests) {
+                    if ($outText -cnotmatch "(?m)^--- PASS: $test ") {
+                      $failed += "Missing passing test: $test"
+                    }
+                  }
                   if ($rc -ne 0) { $failed += "$($r.Task.Name) exited with $rc" }
                 } else {
                   $still += $r
@@ -831,10 +838,23 @@ jobs:
           "package main`nimport `"os`"`nfunc main() { os.Exit(42) }`n" | Set-Content -Path $crashSrc -Encoding UTF8
           $chromeCrash = Join-Path $work "chrome_crash.exe"
 
-          # Overlap Windows COM/ShellExecuteW unit tests with independent Go fixture/launcher builds
+          # On non-PR runs updater-win covers the entire package when selected.
+          # Keep the Windows shell tests here too, alongside the fixture builds.
           $updaterDir = (Resolve-Path "updater").Path
+          $shellTests = @(
+            "TestWriteShortcutsCOMRoundtrip"
+            "TestRunWithCOMOnCurrentThreadChangedMode"
+            "TestApplyShortcutsAtomicallyWithCOMRollback"
+            "TestShellExecuteOpenRejectsMissingTarget"
+            "TestCheckPersistFileSaveHRContract"
+          )
+          $testArgs = @("test", "-v", "-count=1")
+          if ($env:UPDATER_WIN -ceq 'true') {
+            $testArgs += @("-run", ('^(' + ($shellTests -join '|') + ')$'))
+          }
+          $testArgs += "./cmd/zan-setup"
           Invoke-ParallelSteps @(
-            @{ Name = "go-test-zan-setup"; Exe = "go"; Args = @("test", "-v", "-count=1", "./cmd/zan-setup"); Cwd = $updaterDir; PrintOutput = $true },
+            @{ Name = "go-test-zan-setup"; Exe = "go"; Args = $testArgs; RequiredTests = $shellTests; Cwd = $updaterDir; PrintOutput = $true },
             @{ Name = "go-build-launcher"; Exe = "go"; Args = @("build", "-trimpath", "-ldflags", "-H=windowsgui -s -w", "-o", $realLauncher, "./cmd/zan-launcher"); Cwd = $updaterDir; PrintOutput = $false },
             @{ Name = "go-build-chrome-probe"; Exe = "go"; Args = @("build", "-o", $chromeProbe, $probeSrc); Cwd = $work; PrintOutput = $false },
             @{ Name = "go-build-chrome-crash"; Exe = "go"; Args = @("build", "-o", $chromeCrash, $crashSrc); Cwd = $work; PrintOutput = $false }
@@ -885,6 +905,20 @@ jobs:
             Remove-Item -Path "Env:INVAR_$name" -ErrorAction SilentlyContinue
           }
 
+          # Share one deadline across all paths. The assertions below report any timeout.
+          function Wait-Paths([string[]]$paths, [bool]$present, [int]$timeoutMs) {
+            $timer = [Diagnostics.Stopwatch]::StartNew()
+            while ($true) {
+              $ready = $true
+              foreach ($path in $paths) {
+                if ((Test-Path -LiteralPath $path) -ne $present) { $ready = $false; break }
+              }
+              $left = $timeoutMs - $timer.ElapsedMilliseconds
+              if ($ready -or $left -le 0) { return }
+              Start-Sleep -Milliseconds ([Math]::Min(50L, $left))
+            }
+          }
+
           # 1. REAL Interactive D3D11 GUI Cancel test (zero /S flag!): must close itself & NOT create instDir
           Set-Switch DRIVE_B64 (Encode-Drive "timeout 30000`nuntil Install Zan`ntap Cancel`nends`n")
           $pCancel = Start-Process -FilePath $cand34 -ArgumentList "/D=$instDir" -Wait -PassThru
@@ -898,7 +932,7 @@ jobs:
           $pGui = Start-Process -FilePath $cand34 -ArgumentList "/D=$instDir" -Wait -PassThru
           Clear-Switch DRIVE_B64
           if ($pGui.ExitCode -ne 0) { throw "Interactive GUI install+launch exited with $($pGui.ExitCode)" }
-          Start-Sleep -Seconds 2
+          Wait-Paths (Join-Path $instDir "app-0.3.4\chrome-launched.ok") $true 2000
           if (-not (Test-Path (Join-Path $instDir "app-0.3.4\chrome-launched.ok"))) {
             throw "Real ZanLauncher.exe did not launch app-0.3.4\chrome.exe after GUI Launch Zan click"
           }
@@ -944,7 +978,7 @@ jobs:
           Set-Content -Path (Join-Path $userKeepDir "note.txt") -Value "keep" -Encoding UTF8
           Remove-Item (Join-Path $instDir "app-0.3.4\chrome-launched.ok") -Force
           $pLaunch = Start-Process -FilePath (Join-Path $instDir "ZanLauncher.exe") -ArgumentList "--user-data-dir=$userData" -WorkingDirectory $instDir -Wait -PassThru
-          Start-Sleep -Seconds 1
+          Wait-Paths (Join-Path $instDir "app-0.3.4\chrome-launched.ok") $true 1000
           if (-not (Test-Path (Join-Path $instDir "app-0.3.4\chrome-launched.ok"))) { throw "Real ZanLauncher.exe direct launch failed" }
           if (-not (Test-Path (Join-Path $userKeepDir "note.txt"))) { throw "Real ZanLauncher.exe deleted user-owned app-user-notes!" }
           Write-Host "REAL_LAUNCHER_PRESERVES_USER_DIR_PASS"
@@ -960,7 +994,12 @@ jobs:
           $uninstExe = Join-Path $instDir "Uninstall.exe"
           $p3 = Start-Process -FilePath $uninstExe -ArgumentList "--uninstall", "/S" -Wait -PassThru
           if ($p3.ExitCode -ne 0) { throw "Uninstall failed with exit $($p3.ExitCode)" }
-          Start-Sleep -Seconds 2
+          Wait-Paths @(
+            (Join-Path $instDir "app-0.3.4")
+            (Join-Path $instDir "app-0.3.5")
+            (Join-Path $instDir "ZanLauncher.exe")
+            "HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\Zan"
+          ) $false 2000
           if (Test-Path (Join-Path $instDir "app-0.3.4")) { throw "app-0.3.4 remained after uninstall" }
           if (Test-Path (Join-Path $instDir "app-0.3.5")) { throw "app-0.3.5 remained after uninstall" }
           if (Test-Path (Join-Path $instDir "ZanLauncher.exe")) { throw "ZanLauncher.exe remained after uninstall" }
@@ -978,7 +1017,10 @@ jobs:
           if ($p4.ExitCode -ne 0) { throw "Legacy NSIS upgrade failed" }
           $p5 = Start-Process -FilePath (Join-Path $nsisDir "Uninstall.exe") -ArgumentList "--uninstall", "/S" -Wait -PassThru
           if ($p5.ExitCode -ne 0) { throw "Legacy NSIS post-upgrade uninstall failed" }
-          Start-Sleep -Seconds 2
+          Wait-Paths @(
+            (Join-Path $nsisDir "app-0.3.3")
+            (Join-Path $nsisDir "app-0.3.4")
+          ) $false 2000
           if (Test-Path (Join-Path $nsisDir "app-0.3.3")) { throw "Legacy app-0.3.3 remained after uninstall" }
           if (Test-Path (Join-Path $nsisDir "app-0.3.4")) { throw "Upgraded app-0.3.4 remained after uninstall" }
 

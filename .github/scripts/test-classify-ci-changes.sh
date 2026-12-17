@@ -470,6 +470,7 @@ part_held() { # sections 12-14: ci.yml's gates and the classifier held to what i
 # 12. Draft and ready PRs have identical gates. Also verify that leak_long reaches the leak gate.
 python3 - "${CI_YML}" <<'PY'
 import os, re, sys
+from pathlib import Path
 
 text = open(sys.argv[1], encoding="utf-8").read()
 
@@ -573,6 +574,40 @@ if "bash .github/scripts/test-classify-ci-changes.sh" not in m_upd.group("body")
 m_upd_win = re.search(r"(?m)^  updater-win:\n(?P<body>(?:(?:    .*|)\n)+?)(?=^  [a-zA-Z0-9_-]+:|\Z)", text)
 if not m_upd_win or "    if: needs.changes.outputs.updater_win == 'true'\n" not in m_upd_win.group("body"):
     sys.exit("ci.yml updater-win must require updater_win including on pull requests")
+
+# Smoke may narrow zan-setup only while the other Windows job owns the full suite.
+win_steps = m_upd_win.group("body").split("\n      - ")
+if not any("\n        if: github.event_name != 'pull_request'\n" in step
+           and re.search(r"(?ms)^            cd updater$.*?^            go test -count=1 \./\.\.\.$", step)
+           and "continue-on-error" not in step for step in win_steps):
+    sys.exit("updater-win must run all updater Go tests on non-PR events")
+smoke = text.split("\n  win-installer-smoke:\n", 1)[-1]
+smoke = re.split(r"(?m)^  [\w-]+:", smoke, maxsplit=1)[0]
+if ("    if: needs.changes.outputs.installer == 'true' && github.event_name != 'pull_request'\n" not in smoke
+        or "UPDATER_WIN: ${{ needs.changes.outputs.updater_win }}" not in smoke):
+    sys.exit("win-installer-smoke must stay non-PR and follow the updater-win selection")
+setup = Path(sys.argv[1]).resolve().parents[2] / "updater/cmd/zan-setup"
+expected = set()
+for src in setup.glob("*_test.go"):
+    for name in re.findall(r"(?m)^func (Test\w+)\(", src.read_text(encoding="utf-8")):
+        if src.name == "shortcuts_windows_test.go" or re.search(r"COM|ShellExecute|PersistFile", name):
+            expected.add(name)
+names = re.search(r"(?s)\$shellTests = @\((.*?)\)", smoke)
+if not expected or not names or sorted(re.findall(r'"(Test\w+)"', names[1])) != sorted(expected):
+    sys.exit(f"win-installer-smoke must select the Windows shell tests: {sorted(expected)}")
+selection = """
+$testArgs = @("test", "-v", "-count=1")
+if ($env:UPDATER_WIN -ceq 'true') {
+$testArgs += @("-run", ('^(' + ($shellTests -join '|') + ')$'))
+}
+$testArgs += "./cmd/zan-setup"
+"""
+if (selection.strip() not in "\n".join(line.strip() for line in smoke.splitlines())
+        or 'Args = $testArgs; RequiredTests = $shellTests' not in smoke
+        or 'foreach ($test in $r.Task.RequiredTests)' not in smoke
+        or '$outText -cnotmatch "(?m)^--- PASS: $test "' not in smoke):
+    sys.exit("smoke must verify every shell test and run the whole package without updater-win")
+
 m_upd_win_sfx = re.search(r"(?m)^  updater-win-sfx:\n(?P<body>(?:(?:    .*|)\n)+?)(?=^  [a-zA-Z0-9_-]+:|\Z)", text)
 if not m_upd_win_sfx or "    if: needs.changes.outputs.updater_win == 'true' && github.event_name != 'pull_request' && github.event_name != 'schedule'\n" not in m_upd_win_sfx.group("body"):
     sys.exit("ci.yml updater-win-sfx must require updater_win and exclude pull requests and schedules")
