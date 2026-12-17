@@ -61,7 +61,7 @@ test "Import from Arc's window: pick, the keychain, each kind as it comes over, 
       debug_assert(ai_calls(calls, "openCommandOverlay") == ["{\"intent\":\"settings\",\"scope\":\"import\"}"], tag + ": the command asks for the window")
       store.apply_snapshot(ai_snap(dark))
       t.run_for(300.0)
-      debug_assert(ai_calls(calls, "arcImportScan") == ["{}"] && t.query(.Switch, label="Theme: System") is None, tag + ": the window in Settings' place, looking")
+      debug_assert(ai_calls(calls, "arcImportScan") == ["{}"] && t.query(.Radio, label="System") is None, tag + ": the window in Settings' place, looking")
       debug_assert(t.find_last("Looking for Arc’s data…") is Some(_) && t.get(.Button, label="Looking…").disabled, tag + ": looking")
       ai_answer(store, "arcImportScan", true, ai_found)
       t.run_for(300.0)

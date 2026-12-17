@@ -92,8 +92,9 @@ test "Settings switches: the thumb is told from its track by 3:1 or more, off an
       let card = if dark { lg::surface_dark.card } else { lg::surface_light.card }
       let mut seen = 0
       for d in t.drawn() {
-        if d.w == 38.0 && d.h == 22.0 && d.radius == 11.0 {
-          // the track as it shows over the card (its ground composited), and the thumb in it
+        if d.w == 38.0 && d.h == 22.0 && d.radius == 11.0 && (d.ground & 0xFFL) != 0L {
+          // the track as it shows over the card (its ground composited), and the thumb in it (its solid face, not
+          // the unfilled box it lies in)
           let a = (d.ground & 0xFFL).to_double() / 255.0
           let mix = fn(sh : Int) -> Int64 {
             let f = ((d.ground >> sh) & 0xFFL).to_double()
@@ -102,7 +103,7 @@ test "Settings switches: the thumb is told from its track by 3:1 or more, off an
           }
           let track = (mix(24) << 24) | (mix(16) << 16) | (mix(8) << 8) | 0xFFL
           for th in t.drawn() {
-            if th.w == 18.0 && th.h == 18.0 && th.x >= d.x && th.x + th.w <= d.x + d.w && th.y >= d.y && th.y <= d.y + d.h {
+            if th.w == 18.0 && th.h == 18.0 && (th.ground & 0xFFL) == 0xFFL && th.x >= d.x && th.x + th.w <= d.x + d.w && th.y >= d.y && th.y <= d.y + d.h {
               let (ew, ec) = th.edge
               let face = look_ratio(th.ground, track)
               let outline = if ew > 0.0 && (ec & 0xFFL) == 0xFFL { look_ratio(ec, track) } else { 0.0 }

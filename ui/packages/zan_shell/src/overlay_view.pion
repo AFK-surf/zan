@@ -1369,7 +1369,7 @@ fn build_zan_settings_extra_general(
                 lg::set_dark(None) // theme-global-ok: the person's app-wide Theme choice in Settings
               }
             },
-            "Theme: ",
+            "Theme",
           )
         },
         group=0,

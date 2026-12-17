@@ -76,11 +76,17 @@ LEAK_BIN=""
 trap 'rm -rf "$GATE_DIR" "$TMP_BIN" "$LEAK_BIN"' EXIT
 
 if [ "$STEPS" != macos ]; then
-# 1. Verify zero Glass::liquid, zero liquid_toggle_node, and zero unauthorized `<lg::TextField>`/`<lg::Button>`
-#    across BOTH `ui/packages/zan_shell` and vendored `ui/packages/shell_ui`
-#    (material rule: sidebar has 0 glass; floating overlays use single-layer outer glass shells with flat interior controls).
-if grep -rn --include='*.pion' "Glass::liquid\|liquid_toggle_node" "$ROOT/ui/packages/zan_shell" "$ROOT/ui/packages/shell_ui"; then
-  echo "ERROR: Glass::liquid or liquid_toggle_node found in ui/packages/{zan_shell,shell_ui} (forbidden nested/sidebar glass)" >&2
+# 1. Verify zero Glass::liquid, `liquid_toggle_node` only in settings_kit's `sk_switch` (lens=false: no glass lens),
+#    and zero unauthorized `<lg::TextField>`/`<lg::Button>` across BOTH `ui/packages/zan_shell` and vendored
+#    `ui/packages/shell_ui` (material rule: sidebar has 0 glass; floating overlays use single-layer outer glass shells
+#    with flat interior controls).
+if grep -rn --include='*.pion' "Glass::liquid" "$ROOT/ui/packages/zan_shell" "$ROOT/ui/packages/shell_ui" ||
+  grep -rn --include='*.pion' "liquid_toggle_node" "$ROOT/ui/packages/zan_shell" "$ROOT/ui/packages/shell_ui" | grep -v "/shell_ui/settings_kit.pion:"; then
+  echo "ERROR: Glass::liquid, or liquid_toggle_node outside settings_kit's sk_switch, found in ui/packages/{zan_shell,shell_ui} (forbidden nested/sidebar glass)" >&2
+  exit 1
+fi
+if ! awk '/liquid_toggle_node\(/{t=1} t&&/lens=false/{ok=1} t&&/^  \)/{exit} END{exit !ok}' "$ROOT/ui/packages/shell_ui/settings_kit.pion"; then
+  echo "ERROR: settings_kit's liquid_toggle_node must pass lens=false (no glass lens in Settings)" >&2
   exit 1
 fi
 if grep -rn --include='*.pion' "<lg::TextField\|<lg::Button" "$ROOT/ui/packages/zan_shell" "$ROOT/ui/packages/shell_ui"; then

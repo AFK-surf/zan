@@ -25,9 +25,6 @@ pub let SK_OPEN_LIFT : Double = 8.0
 pub let SK_SLIDE_MS : Double = 120.0
 pub let SK_PAGE_MS : Double = 120.0
 pub let SK_PAGE_SHIFT : Double = 8.0
-///| Inline controls: a segmented thumb.
-pub let SK_CONTROL_MS : Double = 180.0
-
 ///| Heights: a control (button, segmented, field), a keycap.
 pub let SK_CTRL_H : Double = 28.0
 pub let SK_KEY_H : Double = 20.0
@@ -168,100 +165,80 @@ pub fn sk_button(
   b.min_width(view::Live::Is(Some(if min_w > ctrl_h { min_w } else { ctrl_h }))).shrink(view::Live::Is(0.0))
 }
 
-///| A segmented control of equal options: a track with one raised thumb that slides to the picked option.
+///| A segmented control of equal options: lg's flat segmented control (no lens), 28pt tall with 8pt corners, a radio
+///| group `said` names, each option `option_w` wide; the picked option's words in ink, the others a step quieter.
 pub fn sk_segmented(
   parent : view::View,
   options : Array[(String, String)],
   value : () -> String,
   pick : (String) -> Unit,
-  a11y_prefix : String,
+  said : String,
   option_w~ : Double = 58.0,
 ) -> view::View {
-  let pad = SP_2
-  let idx_of = fn() -> Double {
-    let v = value()
-    let mut i = 0
-    while i < options.length() {
-      if options[i].0 == v {
-        return i.to_double()
-      }
-      i += 1
-    }
-    0.0
+  let titles : Array[String] = []
+  for opt in options {
+    titles.push(opt.1)
   }
-  parent.box(fn(track : view::View) -> Unit {
-    let _ = track
-    .row(view::Live::Is(true))
-    .height(view::Live::Is(Some(SK_CTRL_H)))
-    .padding(view::Live::Is((pad, pad, pad, pad)))
-    .radius(view::Live::Is(SP_8))
-    .width(view::Live::Is(Some(option_w * options.length().to_double() + pad * 2.0)))
-    .shrink(view::Live::Is(1.0))
-    .min_width(view::Live::Is(Some(SP_0)))
-    .ground(view::Live::By(fn() { sk_fill(lg::is_dark_in(track)) }))
-    let at = sk_follow(track, idx_of, ms=SK_CONTROL_MS)
-    // (narrower than asked where its row has no room: its options share what it has)
-    let cell = fn() {
-      match track.laid_size_told() {
-        Some(z) => (z.0 - pad * 2.0) / options.length().to_double()
-        None => option_w
+  lg::liquid_segmented_node(
+    parent,
+    fn() { titles },
+    fn() {
+      let v = value()
+      let mut i = 0
+      while i < options.length() {
+        if options[i].0 == v {
+          return i
+        }
+        i += 1
       }
-    }
-    let _ = track.box(fn(thumb : view::View) -> Unit {
-      let _ = thumb
-      .over(view::Live::Is(true), edges=(Some(pad), Some(pad), None, None))
-      .width(view::Live::By(fn() { Some(cell()) }))
-      .height(view::Live::Is(Some(SK_CTRL_H - pad * 2.0)))
-      .radius(view::Live::Is(SP_8))
-      .points(view::Live::Is(false))
-      .offset(view::Live::By(fn() { (at() * cell(), SP_0) }))
-      .ground(view::Live::By(fn() { sk_raised(lg::is_dark_in(thumb)) }))
-      .shadow(view::Live::By(fn() { sk_raised_shadow(lg::is_dark_in(thumb)) }))
-      .shadow_outside(view::Live::Is(true))
-    })
-    for opt in options {
-      let (key, title) = opt
-      let _ = headless::button(
-        track,
-        fn() { a11y_prefix + title },
-        fn(_e) -> Unit { pick(key) },
-        fn(b : view::View, btn : headless::Button) -> Unit {
-          let on = fn() { value() == key }
-          // (no fades of their own: the thumb's slide is the motion)
-          let on_t = fn() { if on() { 1.0 } else { 0.0 } }
-          let hov_t = fn() { if btn.hovered() && !on() { 1.0 } else { 0.0 } }
-          let _ = b
-          .grow(view::Live::Is(1.0))
-          .basis(view::Live::Is(Some(SP_0)))
-          .min_width(view::Live::Is(Some(SP_0)))
-          .height(view::Live::Is(Some(SK_CTRL_H - pad * 2.0)))
-          .radius(view::Live::Is(SP_8))
-          .center()
-          .focus_ring(view::Live::By(fn() {
-            let t = ui::tree_theme()
-            Some((t.focus_w, t.focus_gap, lg::surface_in(b).accent))
-          }))
-          let _ = <ui::Text
-            in={b}
-            size={TX_FOOTNOTE}
-            weight={500}
-            lines={1}
-            color_by=>{
-              let d = lg::is_dark_in(b)
-              let s = lg::surface_for(d)
-              shell_mix(shell_mix(s.ink_secondary, s.ink, hov_t()), s.ink, on_t())
-            }
-            text={title}
-          />
-        },
-      )
-    }
-  })
+      0
+    },
+    fn(i : Int) -> Unit {
+      if i >= 0 && i < options.length() {
+        pick(options[i].0)
+      }
+    },
+    width=option_w * options.length().to_double() + SP_2 * 2.0,
+    height=SK_CTRL_H,
+    pad=SP_2,
+    radius=SP_8,
+    flat=true,
+    lens=false,
+    kind=headless::GroupKind::Radio,
+    said=said,
+    render_item=fn(seg : view::View, i : Int, chosen : () -> Bool) -> Unit {
+      let _ = <ui::Text
+        in={seg}
+        size={TX_FOOTNOTE}
+        weight={500}
+        lines={1}
+        color_by=>{
+          let s = lg::surface_in(seg)
+          if chosen() { s.ink } else { s.ink_secondary }
+        }
+        text={titles[i]}
+      />
+    },
+  )
 }
 
-///| A switch: the shell's switch with the accent as its on color.
+///| A switch: lg's toggle at the desktop size (38 by 22, an 18pt round thumb, no lens), the accent as its on color. Off,
+///| in Light, the white thumb on its pale track is told apart by a 3:1 outline; on, the on color is enough, and Dark's
+///| off track already is.
 pub fn sk_switch(parent : view::View, on : () -> Bool, turn : (Bool) -> Unit, label : () -> String) -> view::View {
-  shell_desktop_toggle(parent, on, turn, label, on_color=fn() { lg::surface_in(parent).accent })
+  lg::liquid_toggle_node(
+    parent,
+    on,
+    turn,
+    label,
+    width=SP_32 + SP_6,
+    height=SP_20 + SP_2,
+    thumb_width=SP_20 - SP_2,
+    lens=false,
+    track_color=fn() { if lg::is_dark_in(parent) { 0x63636688L } else { 0x78788038L } },
+    on_color=fn() { lg::surface_in(parent).accent },
+    thumb_edge_by=fn(dark : Bool) { if dark || on() { (0.0, 0L) } else { (1.0, 0x76767BFFL) } },
+  )
 }
 
 ///| One shortcut's keys, a cap each: `Ctrl+Shift+N` gives Ctrl, Shift, N; `⇧⌘N` gives ⇧, ⌘, N.

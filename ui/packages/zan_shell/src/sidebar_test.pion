@@ -1158,13 +1158,13 @@ test "PR #63 R2 gates: live search re-filtering, Folder/Favorite CRUD, StopLoadi
     debug_assert(t.find("Compact sidebar") is None, "Settings has zero Compact sidebar controls")
 
     // Theme buttons in Settings -> General toggle lg::is_dark() live
-    t.click(view::Role::Button, label="Theme: Dark")
+    t.click(view::Role::Radio, label="Dark")
     t.draw()
     debug_assert(lg::is_dark(), "Theme: Dark switches shell to dark mode")
-    t.click(view::Role::Button, label="Theme: Light")
+    t.click(view::Role::Radio, label="Light")
     t.draw()
     debug_assert(!lg::is_dark(), "Theme: Light switches shell back to light mode")
-    t.click(view::Role::Button, label="Theme: System")
+    t.click(view::Role::Radio, label="System")
 
     // Settings Space switch also waits for reply before closing
     calls.clear()
@@ -1323,7 +1323,7 @@ test "PR #63 R3 Astra probes: 240pt long-profile bottom bar bounds, drag-out-of-
       theme=lg::ui_theme,
     )
     ta.draw()
-    ta.click(view::Role::Button, label="Theme: Dark")
+    ta.click(view::Role::Radio, label="Dark")
     ta.draw()
     debug_assert(lg::is_dark(), "Window A Theme: Dark enables dark mode")
 
@@ -1345,7 +1345,7 @@ test "PR #63 R3 Astra probes: 240pt long-profile bottom bar bounds, drag-out-of-
     ta.act_on(fnode, view::Action::SetText("zz-no-matching-setting"))
     ta.draw()
     debug_assert(
-      ta.query(view::Role::Button, label="Theme: Light") is None,
+      ta.query(view::Role::Radio, label="Light") is None,
       "Unmatched Settings filter must hide General controls like Theme: Light",
     )
     debug_assert(
@@ -2007,7 +2007,7 @@ test "Win11 Computer Use G2/G5/G6 fixes: unhovered tab right-edge click never cl
     ))
     let tf = ui::Tester::tree(fn(root : view::View) -> Unit { build_overlay_view(root, f_store) }, w=900.0, h=700.0, theme=lg::ui_theme)
     tf.run_for(250.0)
-    debug_assert(tf.query(view::Role::Button, label="Theme: Light") is Some(_), "Settings starts on General")
+    debug_assert(tf.query(view::Role::Radio, label="Light") is Some(_), "Settings starts on General")
     // Single active Space shows Active badge and hides Switch button.
     debug_assert(tf.query(view::Role::Button, label="Switch to Space QA Space") is None, "Active Space must hide Switch button")
     // Type "z" (briefly matches About's "Zan"), then "zzzzzz" (matches nothing) -> restores General!
@@ -2020,14 +2020,14 @@ test "Win11 Computer Use G2/G5/G6 fixes: unhovered tab right-edge click never cl
     debug_assert(tf.find("No matching settings in this section") is Some(_), "Empty state shown on General")
     tf.act_on(fnode, view::Action::SetText(""))
     tf.draw()
-    debug_assert(tf.query(view::Role::Button, label="Theme: Light") is Some(_), "Clearing filter keeps General controls visible")
+    debug_assert(tf.query(view::Role::Radio, label="Light") is Some(_), "Clearing filter keeps General controls visible")
     // Typing a Shortcuts-only query jumps to Shortcuts; clearing restores General.
     tf.act_on(fnode, view::Action::SetText("Reopen Closed Tab"))
     tf.draw()
     debug_assert(tf.find("Reopen Closed Tab") is Some(_), "Matching shortcut query jumps to Shortcuts")
     tf.act_on(fnode, view::Action::SetText(""))
     tf.draw()
-    debug_assert(tf.query(view::Role::Button, label="Theme: Light") is Some(_), "Clearing filter restores pre-filter General tab")
+    debug_assert(tf.query(view::Role::Radio, label="Light") is Some(_), "Clearing filter restores pre-filter General tab")
     tf.dispose()
 
     // 3. G6 Command Bar: typing "Switch Space" surfaces available Spaces!
@@ -2126,7 +2126,7 @@ test "PR #85 R1 Astra probes: canceled down + AX close, 250ms hold, cross-profil
     reopen(1)
     let trem = ui::Tester::tree(fn(root : view::View) -> Unit { build_overlay_view(root, rem_st) }, w=900.0, h=700.0, theme=lg::ui_theme)
     trem.run_for(250.0)
-    debug_assert(trem.query(view::Role::Button, label="Theme: Light") is Some(_), "starts on General")
+    debug_assert(trem.query(view::Role::Radio, label="Light") is Some(_), "starts on General")
     trem.act(view::Role::TextField, view::Action::SetText("Reopen Closed Tab"), label="Filter Settings")
     trem.draw()
     debug_assert(trem.find("Reopen Closed Tab") is Some(_), "shortcut query moved to Shortcuts")
@@ -2136,7 +2136,7 @@ test "PR #85 R1 Astra probes: canceled down + AX close, 250ms hold, cross-profil
     trem.run_for(300.0)
     trem.act(view::Role::TextField, view::Action::SetText(""), label="Filter Settings")
     trem.draw()
-    debug_assert(trem.query(view::Role::Button, label="Theme: Light") is Some(_), "clearing persisted query must restore General after remount")
+    debug_assert(trem.query(view::Role::Radio, label="Light") is Some(_), "clearing persisted query must restore General after remount")
     trem.dispose()
 
     // 7. Destructive button contrast audit: BOTH dark & light, normal & hovered >= 4.5:1.
@@ -2378,7 +2378,7 @@ test "Computer Use Click-Graph C1-C5: sidebar inline Escape, mutual exclusion, d
     tst.run_for(250.0)
     debug_assert(st_store.new_folder_field.text() == "", "Reopening Settings clears stale New Folder draft")
     debug_assert(tst.find("No matching settings in this section") is None, "Reopening Settings clears stale zzzzzz filter")
-    debug_assert(tst.query(view::Role::Button, label="Theme: Light") is Some(_), "Reopening Settings lands cleanly on General")
+    debug_assert(tst.query(view::Role::Radio, label="Light") is Some(_), "Reopening Settings lands cleanly on General")
 
     // PR #97 R1 Astra P2-2: invalid Rename Profile banner MUST clear when switching to Delete Space and after Cancel.
     st_store.apply_snapshot(parse_snapshot_json(
@@ -6175,7 +6175,7 @@ test "PR #155 - per-surface dark_by isolates dark overlay card from light sideba
     t_sys.run_for(250.0)
     t_sys.draw()
     debug_assert(lg::is_dark() && !sys_store.has_host_dark_mode.get(), "precondition: omitted darkMode Settings keeps global dark==true")
-    t_sys.click(view::Role::Button, label="Theme: System")
+    t_sys.click(view::Role::Radio, label="System")
     t_sys.draw()
     debug_assert(lg::is_dark(), "clicking Theme: System when host omitted darkMode must preserve global lg::is_dark()==true")
     t_sys.dispose()
@@ -6213,10 +6213,10 @@ test "PR #155 - per-surface dark_by isolates dark overlay card from light sideba
     t_man.run_for(250.0)
     t_man.draw()
     debug_assert(!lg::is_dark() && !man_store.has_host_dark_mode.get(), "precondition: omitted darkMode on light window starts light")
-    t_man.click(view::Role::Button, label="Theme: Dark")
+    t_man.click(view::Role::Radio, label="Dark")
     t_man.draw()
     debug_assert(lg::is_dark() && man_store.theme_override.get() == "dark", "clicking Theme: Dark activates dark")
-    t_man.click(view::Role::Button, label="Theme: System")
+    t_man.click(view::Role::Radio, label="System")
     t_man.draw()
     debug_assert(!lg::is_dark() && man_store.theme_override.get() == "system", "clicking Theme: System after manual Dark must restore light window theme")
     t_man.dispose()
@@ -6352,9 +6352,9 @@ test "PR #155 - per-surface dark_by isolates dark overlay card from light sideba
     let t_rel = ui::Tester::tree(fn(root : view::View) -> Unit { build_overlay_view(root, sys_rel) }, w=960.0, h=640.0, dark=false, theme=lg::ui_theme)
     t_rel.draw()
     t_rel.run_for(300.0)
-    t_rel.click(view::Role::Button, label="Theme: Dark")
+    t_rel.click(view::Role::Radio, label="Dark")
     t_rel.draw()
-    t_rel.click(view::Role::Button, label="Theme: System")
+    t_rel.click(view::Role::Radio, label="System")
     t_rel.draw()
     sys_rel.apply_snapshot(parse_snapshot_json("{\"overlay\":{\"open\":true,\"seq\":1,\"intent\":\"settings\"}}"))
     t_rel.draw()
