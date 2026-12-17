@@ -1376,7 +1376,9 @@ struct views_Widget {
   HWND hwnd = nullptr;
   MockRoot root{};
   bool active = true;
+  bool fullscreen = false;
   bool IsActive() const { return active; }
+  bool IsFullscreen() const { return fullscreen; }
   MockRoot* GetRootView() { return &root; }
 };
 struct RECT { int left, top, right, bottom; };
@@ -3281,7 +3283,7 @@ def run_flyout_present_now_probe(td: pathlib.Path) -> None:
     sidebar_header = (ROOT / "engine/overlay/chrome/browser/ui/zan/zan_invar_sidebar.h").read_text(encoding="utf-8")
     sync_decl = upto(sidebar_header, "bool AttachInvarNativeViewPlatform(", "void DetachInvarNativeViewPlatform(")
     ntp_methods = upto(ntp_src, "bool ZanEmptyNtpController::IsShowing()", "void ZanEmptyNtpController::PushSnapshot(")
-    ntp_methods += upto(ntp_src, "bool ZanEmptyNtpController::IsShowingLegacyHwnd()", "void ZanEmptyNtpController::SyncTextureCornerRadii()")
+    ntp_methods += upto(ntp_src, "bool ZanEmptyNtpController::IsShowingLegacyHwnd()", "bool ZanEmptyNtpController::AttachTexture()")
     ntp_methods += upto(ntp_src, "void ZanEmptyNtpController::OnTextureHalted()", "void ZanEmptyNtpController::ObserveTopbar()")
     ntp_methods += upto(ntp_src, "void ZanEmptyNtpController::SyncMount()", "// static")
     shell_src = (ROOT / "engine/overlay/chrome/browser/ui/zan/zan_shell_view.cc").read_text(encoding="utf-8")
@@ -3567,7 +3569,6 @@ struct ZanInvarSidebar {
   void OnComposed(bool composed);
 };
 
-constexpr int kZanInsetCornerRadius = 12;
 bool IsInvarUiEnabled() { return true; }
 void SetEmptyNtpMountedForView(void*, bool) {}
 void FocusInvarNativeViewPlatform(views::NativeViewHost* host, void* view) {
@@ -3597,7 +3598,6 @@ struct ZanEmptyNtpController {
   bool FocusFromShortcut();
   void OnTextureHalted();
   void OnTextureFrameChanged();
-  void SyncTextureCornerRadii() { assert(texture_view_); }
   bool AttachTexture() {
     texture_view_ = std::make_unique<Texture>();
     return true;
@@ -3621,10 +3621,6 @@ struct ZanEmptyNtpController {
   } mount_changed_;
   static void OnInvokeThunk(void*, uint64_t, const char*, uint32_t, const char*, uint32_t) {}
   std::string last_pushed_;
-  struct Fullscreen {
-    explicit operator bool() const { return true; }
-    bool Run() const { return false; }
-  } is_fullscreen_;
   base::WeakPtrFactory<ZanEmptyNtpController> weak_factory_{this};
   bool OwnsView() const;
   bool CanPushSnapshot() const;
@@ -4020,10 +4016,18 @@ int main() {
   assert(g_events.empty());
   const auto page_key = reinterpret_cast<uintptr_t>(page);
   assert(ChildFlyoutRegions().at(page_key).clip_top_px == 24);
+  assert(ChildFlyoutRegions().at(page_key).top_radius_px == 0);
+  assert(ChildFlyoutRegions().at(page_key).bottom_radius_px == 0);
+  w.fullscreen = true;
+  ntp->SyncBounds();
+  assert(!g_wins[page].has_rgn && !ChildFlyoutRegions().contains(page_key));
+  w.fullscreen = false;
+  ntp->SyncBounds();
+  assert(ChildFlyoutRegions().at(page_key).clip_top_px == 24);
   ntp->topbar_bottom_ = 0;
   ntp->SyncBounds();
-  assert(ChildFlyoutRegions().at(page_key).clip_top_px == 0);
-  assert(g_wins[page].has_rgn && g_wins[page].y == 8 && g_wins[page].h == 600);
+  assert(!ChildFlyoutRegions().contains(page_key));
+  assert(!g_wins[page].has_rgn && g_wins[page].y == 8 && g_wins[page].h == 600);
   ntp->host_->drawn = false;
   ntp->SyncMount();  // Unmount must synchronously notify the shell after clearing IDs.
   assert(!g_wins[page].visible && (mounts == std::vector<bool>{true, false}));

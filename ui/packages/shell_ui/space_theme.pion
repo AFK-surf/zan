@@ -63,12 +63,11 @@ pub let space_theme_preview : signals::Signal[Option[SpaceThemePreview]] = signa
 )
 
 ///| Set in a private window: it keeps no Space theme (no preview, no draft) and takes Arc's Incognito look, always
-///| dark, its frame one flat obsidian (`SHELL_PRIVATE_FRAME`), its page canvas `SHELL_PRIVATE_CANVAS`.
+///| dark, with one flat obsidian background across the frame and blank page.
 pub let shell_private_window : ui::WindowSlot[Bool] = ui::WindowSlot::new(fn() { false }, same=fn(a, b) { a == b })
 
-///| Arc's Incognito frame (sidebar and window bezel) and page canvas, measured on Arc 1.170.0.
+///| The private frame and blank page share the bezel color measured on Arc 1.170.0.
 pub let SHELL_PRIVATE_FRAME : Int64 = 0x0D0F13FFL
-pub let SHELL_PRIVATE_CANVAS : Int64 = 0x25262AFFL
 
 ///| Whether this surface's window is a private one (shell_private_window).
 pub fn shell_private_on() -> Bool {

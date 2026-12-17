@@ -41,8 +41,8 @@ pub fn build_ntp_surface(
   let model = shell_model_with_space_mode(model)
   let built : signals::Ref[Bool] = signals::ref_new(false)
   let frame_stops = shell_frame_stops_shown(root, model, fn() { built.v })
-  // (a private window's page is Arc's Incognito canvas, flat and a step above its obsidian frame)
-  let stops_fn = fn() { if shell_private_on() { [SHELL_PRIVATE_CANVAS] } else { frame_stops() } }
+  // Use the private frame immediately, including while regular Space colors are easing.
+  let stops_fn = fn() { if shell_private_on() { [SHELL_PRIVATE_FRAME] } else { frame_stops() } }
   let _ = root
   .fill()
   .clips(view::Live::Is(true))

@@ -40,10 +40,8 @@ void PaintZanFrameTheme(gfx::Canvas* canvas,
 std::unique_ptr<views::Background> CreateZanFrameThemeBackground(
     const FrameThemeSpec& spec);
 
-// Click-through, a11y-invisible textured backdrop view placed inside
-// MultiContentsView behind the web panes. Shown only when the active Space
-// theme is textured (Paper, multi-stop gradient, or grain > 0); hidden for
-// plain solid themes so solid frames keep pure LAYER_SOLID_COLOR cost.
+// Click-through, a11y-invisible Space backdrop. MultiContentsView uses it
+// behind web panes for textured frames and under the empty NTP for all themes.
 class ZanFrameBackdropView : public views::View {
   METADATA_HEADER(ZanFrameBackdropView, views::View)
 

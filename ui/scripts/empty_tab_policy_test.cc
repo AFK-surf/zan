@@ -1063,9 +1063,8 @@ void TestStartupAndNewWindowEmptyPlaceholderPolicy() {
   }
 }
 
-// 8. Empty-window inset canvas card visibility, surface color contrast across
-//    light/dark/white/Space themes, and ZanInsetCornerMasks synergy.
-void TestEmptyCanvasCardPolicyAndSurfaceColors() {
+// 8. The placeholder owns a backdrop, only web pages own card decorations.
+void TestEmptyCanvasPolicy() {
   // 8a. Visibility gate matrix
   zan::EmptyCanvasCardInput base{
       .shell_enabled = true,
@@ -1094,55 +1093,9 @@ void TestEmptyCanvasCardPolicyAndSurfaceColors() {
 
   // 8b. Corner masks & top-bar cutout active_visible synergy
   assert(zan::ShouldInsetCornerMasksPaintCard(/*web=*/true, /*empty=*/false));
-  assert(zan::ShouldInsetCornerMasksPaintCard(/*web=*/false, /*empty=*/true));
-  assert(zan::ShouldInsetCornerMasksPaintCard(/*web=*/true, /*empty=*/true));
+  assert(!zan::ShouldInsetCornerMasksPaintCard(/*web=*/false, /*empty=*/true));
+  assert(!zan::ShouldInsetCornerMasksPaintCard(/*web=*/true, /*empty=*/true));
   assert(!zan::ShouldInsetCornerMasksPaintCard(/*web=*/false, /*empty=*/false));
-
-  // 8c. Surface color separation across light, pure-white, dark, and Space frames
-  auto luma_of = [](uint32_t argb) -> int {
-    const int r = static_cast<int>((argb >> 16) & 0xFFu);
-    const int g = static_cast<int>((argb >> 8) & 0xFFu);
-    const int b = static_cast<int>(argb & 0xFFu);
-    return (r * 299 + g * 587 + b * 114) / 1000;
-  };
-  // Default Zan light warm frame #EDEAE5 -> soft off-white (#F7F6F3), not harsh #FFFFFF
-  const uint32_t light_card = zan::ComputeEmptyCanvasSurfaceColor(0xFFEDEAE5u);
-  assert((light_card >> 24) == 0xFFu);
-  assert(light_card == 0xFFF7F6F3u);
-  assert(light_card != 0xFFFFFFFFu);
-  assert(luma_of(light_card) - luma_of(0xFFEDEAE5u) >= 8);
-
-  // Pure white #FFFFFF frame -> subtle step down so card still separates from frame
-  const uint32_t white_card = zan::ComputeEmptyCanvasSurfaceColor(0xFFFFFFFFu);
-  assert((white_card >> 24) == 0xFFu);
-  assert(white_card != 0xFFFFFFFFu);
-  assert(luma_of(0xFFFFFFFFu) - luma_of(white_card) >= 6);
-
-  // Dark frames (#19191C, #1E1F23, #1A1D24, #000000) -> restrained elevated dark gray
-  for (uint32_t dark_frame :
-       {0xFF19191Cu, 0xFF1E1F23u, 0xFF1A1D24u, 0xFF000000u}) {
-    const uint32_t dark_card = zan::ComputeEmptyCanvasSurfaceColor(dark_frame);
-    assert((dark_card >> 24) == 0xFFu);
-    const int delta = luma_of(dark_card) - luma_of(dark_frame);
-    assert(delta >= 10 && delta <= 18);
-  }
-
-  // Space custom theme frames (light blue, warm sand, dark navy, dark forest)
-  const uint32_t light_blue = zan::ComputeEmptyCanvasSurfaceColor(0xFFD8E4F0u);
-  assert((light_blue & 0xFFu) > ((light_blue >> 16) & 0xFFu));  // preserves cool blue tint
-  assert(luma_of(light_blue) - luma_of(0xFFD8E4F0u) >= 10);
-
-  const uint32_t warm_sand = zan::ComputeEmptyCanvasSurfaceColor(0xFFE6D5C3u);
-  assert(((warm_sand >> 16) & 0xFFu) > (warm_sand & 0xFFu));  // preserves warm tint
-  assert(luma_of(warm_sand) - luma_of(0xFFE6D5C3u) >= 12);
-
-  const uint32_t dark_navy = zan::ComputeEmptyCanvasSurfaceColor(0xFF182438u);
-  assert((dark_navy & 0xFFu) > ((dark_navy >> 16) & 0xFFu));  // preserves navy tint
-  assert(luma_of(dark_navy) - luma_of(0xFF182438u) >= 10);
-
-  // Non-opaque frame falls back cleanly to kZanFallbackEmptyCanvasColor
-  assert(zan::ComputeEmptyCanvasSurfaceColor(0x00000000u) ==
-         zan::kZanFallbackEmptyCanvasColor);
 
   // Unloaded-pinned-tab placeholder invariant: when any real tab remains in
   // the strip (e.g. discarded pinned tab or live tab in another Space),
@@ -1169,7 +1122,7 @@ int main() {
   TestWindowVariantsAndPinnedTabs();
   TestRouteDHostVisibilityOwnership();
   TestStartupAndNewWindowEmptyPlaceholderPolicy();
-  TestEmptyCanvasCardPolicyAndSurfaceColors();
+  TestEmptyCanvasPolicy();
   std::puts(
       "empty_tab_policy_test: PASS (8 contract suites, CloseTabs + "
       "OnWindowClosing + async beforeunload + M160 guard/promotion + foreign "

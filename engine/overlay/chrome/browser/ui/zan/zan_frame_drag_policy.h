@@ -61,7 +61,7 @@ struct FrameDragInput {
 //     handles its search input, suggestion rows, and `moves_window(true)`
 //     background drag natively; the surrounding 8 DIP frame border gutters
 //     return true (`HTCAPTION`).
-//   - When falling back to `ZanEmptyCanvasView` (`!empty_ntp_mounted`), every
+//   - When falling back to the empty backdrop (`!empty_ntp_mounted`), every
 //     pixel inside `mcv_bounds` outside `sidebar_resize_gap` returns true
 //     (`HTCAPTION`).
 constexpr bool ShouldTreatMultiContentsPointAsWindowCaption(

@@ -31,7 +31,7 @@ class ZanInvarTextureViewWin;
 // empty-state search surface. Lazy-mounts into MultiContentsView's
 // `kZanEmptyNtpHostViewId` NativeViewHost ONLY while empty state is visible,
 // clears its GPU visual and detaches immediately when leaving empty state (0Hz
-// background cost), and falls back cleanly to ZanEmptyCanvasView when an older
+// background cost), and falls back to the empty backdrop when an older
 // Invar library lacks `ZAN_INVAR_CAP_EMPTY_NTP`.
 class ZanEmptyNtpController : public views::ViewObserver {
  public:
@@ -39,12 +39,9 @@ class ZanEmptyNtpController : public views::ViewObserver {
                                                  int32_t surface_id,
                                                  const std::string& method,
                                                  const std::string& params_json)>;
-  using IsFullscreenGetter = base::RepeatingCallback<bool()>;
   using MountChanged = base::RepeatingCallback<void(bool mounted)>;
 
-  ZanEmptyNtpController(NtpInvoke on_invoke,
-                        IsFullscreenGetter is_fullscreen,
-                        MountChanged mount_changed);
+  ZanEmptyNtpController(NtpInvoke on_invoke, MountChanged mount_changed);
   ZanEmptyNtpController(const ZanEmptyNtpController&) = delete;
   ZanEmptyNtpController& operator=(const ZanEmptyNtpController&) = delete;
   ~ZanEmptyNtpController() override;
@@ -92,7 +89,6 @@ class ZanEmptyNtpController : public views::ViewObserver {
                             uint32_t params_len);
 
   NtpInvoke on_invoke_;
-  IsFullscreenGetter is_fullscreen_;
   MountChanged mount_changed_;
   raw_ptr<views::View> multi_contents_view_ = nullptr;
   raw_ptr<views::NativeViewHost> host_ = nullptr;
@@ -109,7 +105,6 @@ class ZanEmptyNtpController : public views::ViewObserver {
 #if BUILDFLAG(IS_WIN)
   void ObserveTopbar();
   bool AttachTexture();
-  void SyncTextureCornerRadii();
   void RemoveTexture(bool host_is_deleting);
   void OnTextureHalted();
   void OnTextureFrameChanged();

@@ -284,7 +284,7 @@ void TestEmptyPlaceholderModes() {
     Expect(!ShouldTreatMultiContentsPointAsWindowCaption(in), "empty ntp: sidebar_resize_gap still excluded");
   }
 
-  // Case B: Fallback ZanEmptyCanvasView (old dylib without ZAN_INVAR_CAP_EMPTY_NTP).
+  // Case B: Fallback empty backdrop (old dylib without ZAN_INVAR_CAP_EMPTY_NTP).
   {
     auto in = MakeNormalSinglePane();
     in.active_is_placeholder = true;

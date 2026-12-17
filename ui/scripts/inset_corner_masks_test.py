@@ -32,6 +32,7 @@ from cpp_host_harness import (
     ZAN_DIR,
     compile_and_run,
     cxx_compiler,
+    extract_slice,
 )
 from patch_sources import patch_source
 MASKS_CC = ZAN_DIR / "zan_inset_corner_masks.cc"
@@ -128,6 +129,10 @@ bool NoPieceOverlaps(const zan::InsetFramePieces& p) {
 
 int main() {
   // 1. Policy enablement matrix (single-pane non-fullscreen Aura with solid bg only)
+  check(zan::ShouldInsetCornerMasksPaintCard(true, false), "Web page paints its frame");
+  check(!zan::ShouldInsetCornerMasksPaintCard(false, true), "Empty canvas has no frame");
+  check(!zan::ShouldInsetCornerMasksPaintCard(true, true), "Empty wins during a swap");
+  check(!zan::ShouldInsetCornerMasksPaintCard(false, false), "Hidden host has no frame");
   check(zan::ShouldUseInsetCornerMask(true, true, false, false, true, true),
         "Aura single-pane normal non-fullscreen with solid frame color enables mask");
   check(!zan::ShouldUseInsetCornerMask(true, true, false, true, true, true),
@@ -1354,6 +1359,9 @@ RUNTIME_HARNESS = r"""
 
 namespace zan {
 inline int g_paint_frame_theme_calls = 0;
+gfx::Point painted_origin;
+gfx::Size painted_window;
+gfx::Rect painted_rect;
 void GetViewWindowCoordinates(const views::View* view,
                               gfx::Point* out_origin,
                               gfx::Size* out_size) {
@@ -1367,14 +1375,21 @@ void GetViewWindowCoordinates(const views::View* view,
 }
 void PaintZanFrameTheme(gfx::Canvas* canvas,
                         const FrameThemeSpec& spec,
-                        const gfx::Point&,
-                        const gfx::Size&,
-                        const gfx::Rect&) {
+                        const gfx::Point& origin,
+                        const gfx::Size& window,
+                        const gfx::Rect& rect) {
+  painted_origin = origin;
+  painted_window = window;
+  painted_rect = rect;
   ++g_paint_frame_theme_calls;
   if (canvas) {
     canvas->DrawColor(static_cast<SkColor>(spec.solid_argb));
   }
 }
+""" + extract_slice(
+    (ZAN_DIR / "zan_frame_theme_view.cc").read_text(encoding="utf-8"),
+    "ZanFrameBackdropView::ZanFrameBackdropView()", "BEGIN_METADATA(ZanFrameBackdropView)",
+) + r"""
 }  // namespace zan
 #include "ui/gfx/canvas.h"
 #include "ui/views/layout/proposed_layout.h"
@@ -1610,17 +1625,17 @@ void TestBarCardCutout() {
   w.LayOutCard(1280, true);
   cutout->Sync(kSpaceBg);
 
-  // 6b. Empty window with ZanEmptyCanvasView vs Route D (both hidden):
+  // 6b. Empty window with empty backdrop vs Route D (both hidden):
   // - Without empty canvas (or Route D hiding both): hiding web hides cutout.
   w.web->SetVisible(false);
   check(!left->GetVisible() && !right->GetVisible() && !strip->GetVisible(),
         "Both web and empty canvas hidden hides the cutout with no layout and no Sync");
-  // - Empty window with empty canvas visible keeps cutout drawn!
-  auto* empty_canvas = w.mcv->AddChildView(std::make_unique<zan::ZanEmptyCanvasView>());
+  // Revealing the empty backdrop must not draw a card under the bar.
+  auto* empty_canvas = w.mcv->AddChildView(std::make_unique<zan::ZanFrameBackdropView>());
   w.masks.SetEmptyCanvasView(empty_canvas);
   empty_canvas->SetVisible(true);
-  check(left->GetVisible() && right->GetVisible() && strip->GetVisible(),
-        "Empty canvas card visible keeps the bar cutout drawn over the empty card");
+  check(!left->GetVisible() && !right->GetVisible() && !strip->GetVisible(),
+        "Empty canvas suppresses both bar corners and its top shadow");
   // - Route D hides empty canvas too -> cutout hides immediately.
   empty_canvas->SetVisible(false);
   check(!left->GetVisible() && !right->GetVisible() && !strip->GetVisible(),
@@ -1628,16 +1643,16 @@ void TestBarCardCutout() {
   w.web->SetVisible(true);
   check(left->GetVisible() && right->GetVisible() && strip->GetVisible(),
         "A real page brings the cutout back");
-  // - Transition real -> empty (empty shown before web hidden): cutout never drops.
+  // The backdrop appears before the web view hides in SyncZanInsetFrameVisuals.
   empty_canvas->SetVisible(true);
+  check(!left->GetVisible() && !right->GetVisible() && !strip->GetVisible(),
+        "Showing the backdrop suppresses the cutout before the next layout");
   w.web->SetVisible(false);
-  check(left->GetVisible() && right->GetVisible() && strip->GetVisible(),
-        "Real -> empty transition keeps bar cutout visible with zero dip");
-  // - Bar revealed while empty canvas is visible keeps cutout shown.
   w.bar->SetVisible(false);
   cutout->Sync(kSpaceBg);
   w.bar->SetVisible(true);
-  check(left->GetVisible(), "Revealing the bar over an empty canvas card shows the cutout");
+  check(!left->GetVisible() && !right->GetVisible() && !strip->GetVisible(),
+        "Revealing the bar while empty does not restore the cutout");
   // - Route D hides empty canvas while bar hidden -> revealing bar shows no cutout.
   empty_canvas->SetVisible(false);
   w.bar->SetVisible(false);
@@ -2107,123 +2122,32 @@ int main() {
     check(n3 == 0, "A window opened empty paints 0 pieces");
     web->SetVisible(true);
 
-    // 6d. ZanEmptyCanvasView paint & mask synergy:
-    //     Aura solid frame uses 6 DIP interior clip (under 10 DIP AA corner masks);
-    //     non-Aura / image theme uses full 10 DIP AA rounded rect directly.
+    // 6d. The empty backdrop draws the window theme directly at every scale.
     {
       views::View host5;
       auto* canvas_view =
-          host5.AddChildView(std::make_unique<zan::ZanEmptyCanvasView>());
-      check(canvas_view->id_ == zan::kZanEmptyCanvasViewId,
-            "ZanEmptyCanvasView carries kZanEmptyCanvasViewId");
-      check(canvas_view->layer() &&
-                canvas_view->layer()->type_ == ui::LAYER_TEXTURED &&
-                !canvas_view->layer()->fills_opaquely_,
-            "ZanEmptyCanvasView uses a translucent LAYER_TEXTURED");
-      check(!canvas_view->GetCanProcessEventsWithinSubtree(),
-            "ZanEmptyCanvasView is click-through");
-      check(canvas_view->GetViewAccessibility().invisible_,
-            "ZanEmptyCanvasView is hidden from a11y");
-      check(!canvas_view->GetVisible(), "ZanEmptyCanvasView starts hidden");
-      canvas_view->SetBoundsRect(gfx::Rect(8, 8, 1000, 800));
-      canvas_view->UpdatePaintState(0xFFF7F6F3u, 10.0f, /*use_aa_corner_mask=*/true);
-      check(canvas_view->paint_count_ == 1, "Initial UpdatePaintState schedules paint");
-      canvas_view->UpdatePaintState(0xFFF7F6F3u, 10.0f, /*use_aa_corner_mask=*/true);
-      check(canvas_view->paint_count_ == 1, "Idempotent UpdatePaintState skips repaint");
-      {
-        gfx::Canvas c;
-        canvas_view->OnPaint(&c);
-        check(c.ops().size() == 1 && c.ops()[0].kind == cc::RecordedOp::kDrawRRect &&
-                  c.ops()[0].rrect.rx == 6.0f && c.ops()[0].rrect.ry == 6.0f &&
-                  c.ops()[0].flags.aa_ && c.ops()[0].flags.color_ == 0xFFF7F6F3u &&
-                  c.ops()[0].flags.looper_.layers.empty(),
-              "Aura mask mode paints 6 DIP AA rounded card with zero duplicate shadow");
-      }
-      {
-        auto paper = zan::MakeSolidFrameTheme(0xFFECEAE4u);
-        paper.paper = true;
-        canvas_view->SetFrameTheme(paper);
-        gfx::Canvas c(1.25f);
-        canvas_view->OnPaint(&c);
-        check(c.ops().size() == 2 && c.ops()[0].kind == cc::RecordedOp::kClipRRect &&
-                  c.ops()[0].clip_op == SkClipOp::kIntersect && c.ops()[0].clip_aa &&
-                  c.ops()[1].kind == cc::RecordedOp::kDrawColor &&
-                  c.ops()[1].color == paper.solid_argb,
-              "Paper is painted inside the AA card instead of the solid surface");
-        canvas_view->SetFrameTheme(std::nullopt);
-      }
-      // P2 #1: Fractional scale (125/150/175%) odd DIP (999x801) aligns to exact
-      // SnapCardToDevicePixels boundary matching ZanCornerMaskView's clipRRect.
-      for (const bool aa : {true, false}) {
-        canvas_view->SetBoundsRect(gfx::Rect(8, 8, 999, 801));
-        canvas_view->SetCardRectInView(zan::InsetRect{});
-        canvas_view->UpdatePaintState(0xFFF7F6F3u, 10.0f, aa, 0xFFEDEAE5u);
+          host5.AddChildView(std::make_unique<zan::ZanFrameBackdropView>());
+      check(!canvas_view->GetVisible() && !canvas_view->GetCanProcessEventsWithinSubtree() &&
+                canvas_view->GetViewAccessibility().invisible_,
+            "Empty backdrop starts hidden, click-through and invisible to accessibility");
+      canvas_view->SetBoundsRect(gfx::Rect(8, 32, 999, 701));
+      for (bool paper : {false, true}) {
+        auto theme = zan::MakeSolidFrameTheme(paper ? 0xFFECEAE4u : 0xFF19191Cu);
+        theme.paper = paper;
+        canvas_view->SetTheme(theme);
         for (float sc : {1.0f, 1.25f, 1.5f, 1.75f, 2.0f}) {
           gfx::Canvas c(sc);
           canvas_view->OnPaint(&c);
-          const auto e = zan::SnapCardToDevicePixels({0, 0, 999, 801}, sc);
-          check(c.ops().size() == (aa ? 1u : 2u),
-                "Aura emits 1 fill op (0 shadow); non-Aura/image-theme emits shadow + fill");
-          const auto& first = c.ops().front();
-          const auto& fill = c.ops().back();
-          check(std::fabs(first.rrect.rect.w * sc - e.right * sc) < 1e-3f &&
-                    std::fabs(first.rrect.rect.h * sc - e.bottom * sc) < 1e-3f,
-                "Empty canvas drawRRect matches SnapCardToDevicePixels to the exact device pixel");
-          check(std::fabs(fill.rrect.rect.w * sc - e.right * sc) < 1e-3f &&
-                    std::fabs(fill.rrect.rect.h * sc - e.bottom * sc) < 1e-3f,
-                "Fill op matches SnapCardToDevicePixels to the exact device pixel");
-          if (aa) {
-            check(first.flags.looper_.layers.empty(),
-                  "Aura solid-frame mode draws zero shadow (ZanInsetCornerMasks owns it)");
-          } else {
-            check(first.flags.looper_.layers.size() == 1 &&
-                      first.flags.looper_.layers[0].offset.fY == 3.0f &&
-                      first.flags.looper_.layers[0].blur_sigma == 4.0f &&
-                      first.flags.looper_.layers[0].color.argb == 0x3D000000u,
-                  "Non-Aura / image-theme light mode draws 0 3px 8px shadow (alpha 0.24)");
-            check(fill.rrect.rx == 10.0f && fill.flags.color_ == 0xFFF7F6F3u &&
-                      fill.flags.looper_.layers.empty(),
-                  "Non-Aura / image-theme paints 10 DIP AA card over shadow with no corner fill");
-          }
+          check(c.ops().size() == 1 && c.ops()[0].kind == cc::RecordedOp::kDrawColor &&
+                    c.ops()[0].color == theme.solid_argb,
+                "Only the frame theme paints, with no rounded clip or shadow");
+          check(zan::painted_origin == gfx::Point(8, 32) &&
+                    zan::painted_window == gfx::Size(1280, 800) &&
+                    zan::painted_rect == canvas_view->GetLocalBounds(),
+                "Paper and grain use full window coordinates on the entire canvas");
         }
       }
-      // P2 #2: Dark non-Aura / image-theme shadow density (alpha 0.40) + expanded gutter layout.
-      const auto ec_mac = zan::ComputeEmptyCanvasLayout(
-          {0, 0, 1016, 816}, {8, 8, 1000, 800}, /*use_aa_corner_mask=*/false);
-      check(ec_mac.view_bounds == (zan::InsetRect{0, 0, 1016, 816}) &&
-                ec_mac.card_in_view == (zan::InsetRect{8, 8, 1000, 800}),
-            "Non-Aura / image-theme expands empty canvas view into 8 DIP gutter for shadow");
-      const auto ec_notop = zan::ComputeEmptyCanvasLayout(
-          {0, 0, 1016, 808}, {8, 0, 1000, 800}, /*use_aa_corner_mask=*/false);
-      check(ec_notop.view_bounds == (zan::InsetRect{0, 0, 1016, 808}) &&
-                ec_notop.card_in_view == (zan::InsetRect{8, 0, 1000, 800}),
-            "Top-toolbar-shown clamps expanded shadow rect to host top edge");
-      const auto ec_aura = zan::ComputeEmptyCanvasLayout(
-          {0, 0, 1016, 816}, {8, 8, 1000, 800}, /*use_aa_corner_mask=*/true);
-      check(ec_aura.view_bounds == (zan::InsetRect{8, 8, 1000, 800}) &&
-                ec_aura.card_in_view == (zan::InsetRect{0, 0, 1000, 800}),
-            "Aura mask mode keeps empty canvas view equal to active card bounds");
-      canvas_view->SetBoundsRect(gfx::Rect(0, 0, 1016, 816));
-      canvas_view->SetCardRectInView(ec_mac.card_in_view);
-      canvas_view->UpdatePaintState(0xFF262628u, 10.0f, /*use_aa_corner_mask=*/false,
-                                    0xFF19191Cu);
-      {
-        gfx::Canvas c;
-        canvas_view->OnPaint(&c);
-        check(c.ops().size() == 2 &&
-                  c.ops()[0].rrect.rect.x == 8.0f && c.ops()[0].rrect.rect.y == 8.0f &&
-                  c.ops()[0].rrect.rect.w == 1000.0f && c.ops()[0].rrect.rect.h == 800.0f &&
-                  c.ops()[0].flags.looper_.layers.size() == 1 &&
-                  c.ops()[0].flags.looper_.layers[0].color.argb == 0x66000000u &&
-                  c.ops()[1].rrect.rx == 10.0f && c.ops()[1].flags.color_ == 0xFF262628u,
-              "Dark non-Aura / image-theme paints 0.40 shadow around inset card at (8,8) + 10 DIP fill");
-      }
-      canvas_view->SetBoundsRect(gfx::Rect(8, 8, 1000, 800));
-      canvas_view->SetCardRectInView(zan::InsetRect{});
-      canvas_view->UpdatePaintState(0xFFF7F6F3u, 10.0f, /*use_aa_corner_mask=*/true);
 
-      // Corner masks stay painted when empty_canvas is visible even while web is hidden,
-      // and stop painting when both are hidden (Route D).
       zan::ZanInsetCornerMasks masks5;
       masks5.AttachToHost(&host5);
       masks5.SetEmptyCanvasView(canvas_view);
@@ -2247,14 +2171,17 @@ int main() {
       };
       check(painted5() == 8, "Real page paints 8 mask pieces");
       canvas_view->SetVisible(true);
+      check(painted5() == 0, "Showing the backdrop immediately clears all eight pieces");
       web->SetVisible(false);
-      check(painted5() == 8,
-            "Empty canvas card visible keeps all 8 corner/shadow pieces painting");
-      canvas_view->SetVisible(false);
-      check(painted5() == 0,
-            "Route D hiding both web and empty canvas stops all 8 pieces");
+      masks5.SyncFromAppliedLayout(l5, &pane, true, 10.0f, kSpaceBg);
+      check(painted5() == 0, "Layout while empty keeps all corners and shadows clear");
       web->SetVisible(true);
-      check(painted5() == 8, "Restoring real web view restores all 8 pieces");
+      check(painted5() == 0, "No frame until the backdrop leaves");
+      canvas_view->SetVisible(false);
+      check(painted5() == 8, "Restoring real web view restores all eight pieces");
+      web->SetVisible(false);
+      check(painted5() == 0, "Route D hiding both views stops all eight pieces");
+      web->SetVisible(true);
       masks5.Detach();
       check(canvas_view->observers_.empty(), "Detach stops observing empty_canvas");
     }
@@ -2589,34 +2516,13 @@ struct ZanFrameBackdropView {{
   bool visible = false;
   int paint_calls = 0;
   FrameThemeSpec theme{{}};
+  gfx::Rect bounds_rect{{}};
+  void SetBoundsRect(const gfx::Rect& r) {{ bounds_rect = r; }}
   bool GetVisible() const {{ return visible; }}
   void SetVisible(bool v) {{ visible = v; }}
   void SetTheme(const FrameThemeSpec& t) {{ theme = t; }}
   void SchedulePaint() {{ ++paint_calls; }}
   void SchedulePaintIfGeometryChanged() {{ ++paint_calls; }}
-}};
-struct ZanEmptyCanvasView {{
-  std::optional<FrameThemeSpec> last_theme;
-  int textured_paint_calls = 0;
-  void SetFrameTheme(std::optional<FrameThemeSpec> t) {{ last_theme = std::move(t); }}
-  void SchedulePaintIfTextured() {{ ++textured_paint_calls; }}
-  bool visible = false;
-  SkColor surface_color = 0;
-  SkColor shadow_frame_color = 0;
-  float visual_radius = 0.0f;
-  bool use_mask = false;
-  gfx::Rect bounds_rect{{}};
-  zan::InsetRect card_in_view{{}};
-  bool GetVisible() const {{ return visible; }}
-  void SetVisible(bool v) {{ visible = v; }}
-  void SetBoundsRect(const gfx::Rect& r) {{ bounds_rect = r; }}
-  void SetCardRectInView(const zan::InsetRect& r) {{ card_in_view = r; }}
-  void UpdatePaintState(SkColor c, float r, bool m, SkColor sf = SK_ColorTRANSPARENT) {{
-    surface_color = c;
-    visual_radius = r;
-    use_mask = m;
-    shadow_frame_color = sf;
-  }}
 }};
 class SidebarResizeGrip;
 struct ZanInsetCornerMasks {{
@@ -2654,12 +2560,14 @@ int main() {{
   std::array<ContentsContainerView*, 2> containers{{&c0, &c1}};
 
   zan::ZanFrameBackdropView frame_backdrop_storage;
-  zan::ZanEmptyCanvasView empty_canvas_storage;
+  zan::ZanFrameBackdropView empty_canvas_storage;
   auto state = std::make_unique<ZanMcvState>();
   state->browser = bv.browser();
   state->frame_color_token = 42;
   state->frame_backdrop = &frame_backdrop_storage;
   state->empty_canvas = &empty_canvas_storage;
+  views::NativeViewHost ntp_host;
+  state->empty_ntp_host = &ntp_host;
   state->corner_masks = std::make_unique<zan::ZanInsetCornerMasks>();
   auto sync_now = [&](bool is_in_split, bool allow_inv, bool sync_obs = true) {{
     // Pass raw_ptr<MultiContentsBackgroundView> directly — exact M159 call shape!
@@ -2820,30 +2728,22 @@ int main() {{
   sync_now(false, true);
   check(!c0.cw.GetVisible(), "Empty placeholder hides visible ContentsWebView");
   check(empty_canvas_storage.GetVisible(),
-        "Empty placeholder shows ZanEmptyCanvasView");
+        "Empty placeholder shows empty backdrop");
   check(empty_canvas_storage.bounds_rect == c0.bounds(),
-        "ZanEmptyCanvasView syncs exact inset bounds from active container");
-  check(empty_canvas_storage.surface_color == 0xFFF7F6F3u,
-        "Light default frame #EDEAE5 computes #F7F6F3 empty canvas surface color");
+        "empty backdrop syncs exact inset bounds from active container");
+  check(ntp_host.GetVisible() && empty_canvas_storage.theme.solid_argb == 0xFFEDEAE5u,
+        "NTP mounts over the unmodified light frame color");
   check(!c1.cw.GetVisible(), "Null-WebContents inactive container stays untouched");
-  // Dark Space switch updates empty canvas surface color live:
   zan::g_space_color = 0xFF19191Cu;
   sync_now(false, true);
-  check(empty_canvas_storage.GetVisible() &&
-            empty_canvas_storage.surface_color == 0xFF262628u &&
-            empty_canvas_storage.shadow_frame_color == 0xFF19191Cu,
-        "Dark frame #19191C updates empty canvas surface color to #262628");
-  // Custom image theme (LAYER_TEXTURED) disables corner masks and expands
-  // empty_canvas into the 8 DIP gutter so it draws its own 0 3px 8px shadow,
-  // while still honoring the Space frame color (#19191C -> #262628 & 0x66 shadow):
+  check(empty_canvas_storage.theme.solid_argb == 0xFF19191Cu,
+        "Dark frame color continues directly into the blank page");
   bg.layer()->textured = true;
   sync_now(false, true);
-  check(empty_canvas_storage.GetVisible() && !empty_canvas_storage.use_mask &&
-            empty_canvas_storage.surface_color == 0xFF262628u &&
-            empty_canvas_storage.shadow_frame_color == 0xFF19191Cu &&
-            empty_canvas_storage.bounds_rect == gfx::Rect(0, 0, 1016, 816) &&
-            empty_canvas_storage.card_in_view == (zan::InsetRect{{8, 8, 1000, 800}}),
-        "Image theme expands empty_canvas into gutter for self-drawn shadow");
+  check(empty_canvas_storage.GetVisible() &&
+            empty_canvas_storage.theme.solid_argb == 0xFF19191Cu &&
+            empty_canvas_storage.bounds_rect == c0.bounds(),
+        "Custom image theme has no empty card shadow gutter");
   // 5f. P1 #5 (!has_solid Chrome image theme gating) & P1 #3 (textured repaint):
   //     Paper/textured backdrop MUST stay hidden when MultiContentsBackgroundView
   //     is LAYER_TEXTURED (!has_solid) so custom Chrome image themes are never
@@ -2861,8 +2761,8 @@ int main() {{
   sync_now(false, true);
   check(frame_backdrop_storage.GetVisible() && frame_backdrop_storage.theme.paper,
         "Solid frame + Paper theme shows ZanFrameBackdropView");
-  check(empty_canvas_storage.last_theme == paper_theme &&
-            empty_canvas_storage.textured_paint_calls > 0,
+  check(empty_canvas_storage.theme == paper_theme &&
+            empty_canvas_storage.paint_calls > 0,
         "Empty canvas receives the same paper theme and layout notifications");
   const int paints_before = frame_backdrop_storage.paint_calls;
   sync_now(false, true);
@@ -2874,23 +2774,37 @@ int main() {{
   // When both image theme and Space color are absent, fall back cleanly to light neutral:
   zan::g_space_color = std::nullopt;
   sync_now(false, true);
-  check(!empty_canvas_storage.use_mask &&
-            empty_canvas_storage.surface_color == zan::kZanFallbackEmptyCanvasColor &&
-            empty_canvas_storage.shadow_frame_color == SK_ColorTRANSPARENT,
-        "Image theme with no Space color falls back to kZanFallbackEmptyCanvasColor");
+  check(empty_canvas_storage.theme.solid_argb == zan::kZanFallbackEmptyCanvasColor,
+        "Image theme with no Space color uses the fallback backdrop");
   zan::g_space_color = 0xFF19191Cu;
   bg.layer()->textured = false;
+  bv.widget_storage.fullscreen = true;
   sync_now(false, true);
-  check(empty_canvas_storage.use_mask &&
-            empty_canvas_storage.bounds_rect == c0.bounds() &&
-            empty_canvas_storage.card_in_view == (zan::InsetRect{{0, 0, 1000, 800}}),
-        "Solid theme restores exact active bounds on empty_canvas");
+  check(!empty_canvas_storage.GetVisible() && ntp_host.GetVisible() &&
+            !ShouldUseZanCornerMask(&bv, &bg, false),
+        "Fullscreen keeps the empty NTP without an inset frame");
+  bv.widget_storage.fullscreen = false;
+  sync_now(true, true);
+  check(!empty_canvas_storage.GetVisible() && !ntp_host.GetVisible() &&
+            !ShouldUseZanCornerMask(&bv, &bg, true),
+        "Split view suppresses both empty layers and the single-page mask");
+  bv.normal = false;
+  sync_now(false, true);
+  check(!empty_canvas_storage.GetVisible() && !ntp_host.GetVisible() &&
+            !ShouldUseZanCornerMask(&bv, &bg, false),
+        "Popup windows never adopt the empty surface or inset mask");
+  bv.normal = true;
+  sync_now(false, true);
+  check(empty_canvas_storage.GetVisible() && ntp_host.GetVisible() &&
+            empty_canvas_storage.bounds_rect == c0.bounds(),
+        "The normal empty window restores the backdrop under the NTP");
   // Opening a real tab immediately hides empty canvas and shows ContentsWebView:
   zan::g_empty_placeholder_wc = nullptr;
   sync_now(false, true);
   check(c0.cw.GetVisible(), "Exiting empty placeholder restores ContentsWebView");
-  check(!empty_canvas_storage.GetVisible(),
-        "Exiting empty placeholder immediately hides ZanEmptyCanvasView");
+  check(!empty_canvas_storage.GetVisible() && !ntp_host.GetVisible() &&
+            ShouldUseZanCornerMask(&bv, &bg, false),
+        "Opening a page removes both empty layers and restores its mask");
   check(!c1.cw.GetVisible(), "Null-WebContents inactive container still untouched");
   zan::g_space_color = 0xFF123456u;
 

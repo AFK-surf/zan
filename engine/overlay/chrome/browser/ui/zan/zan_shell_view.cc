@@ -157,12 +157,6 @@ ZanShellView::ZanShellView(
           },
           base::Unretained(this)),
       base::BindRepeating(
-          [](ZanShellView* self) -> bool {
-            views::Widget* w = self->GetWidget();
-            return w && w->IsFullscreen();
-          },
-          base::Unretained(this)),
-      base::BindRepeating(
           [](base::WeakPtr<ZanShellView> self, bool mounted) {
 #if BUILDFLAG(IS_WIN)
             // Switch before the first native page frame and switch back
