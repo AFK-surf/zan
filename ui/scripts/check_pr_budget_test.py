@@ -3,6 +3,8 @@
 
 from __future__ import annotations
 
+import contextlib
+import io
 import pathlib
 import subprocess
 import sys
@@ -10,9 +12,13 @@ import tempfile
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 CHECKER = ROOT / "ui" / "scripts" / "check_win_sdk_headers.py"
+sys.path.insert(0, str(CHECKER.parent))
+import check_win_sdk_headers  # noqa: E402
 
 
 def run_checker(files: dict[str, str | bytes]) -> subprocess.CompletedProcess[str]:
+    # The synthetic cases call the checker in-process (one interpreter instead of one per case); case 9 still runs
+    # it as a separate process on the real repository.
     with tempfile.TemporaryDirectory(prefix="zan_win_hdr_gate_") as td:
         td_path = pathlib.Path(td)
         for rel, content in files.items():
@@ -22,11 +28,10 @@ def run_checker(files: dict[str, str | bytes]) -> subprocess.CompletedProcess[st
                 dst.write_bytes(content)
             else:
                 dst.write_text(content, encoding="utf-8")
-        return subprocess.run(
-            [sys.executable, str(CHECKER), str(td_path)],
-            capture_output=True,
-            text=True,
-        )
+        stdout, stderr = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+            rc = check_win_sdk_headers.main([str(CHECKER), str(td_path)])
+        return subprocess.CompletedProcess([str(CHECKER), str(td_path)], rc, stdout.getvalue(), stderr.getvalue())
 
 
 def main() -> int:

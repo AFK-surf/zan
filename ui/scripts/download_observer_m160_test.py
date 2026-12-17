@@ -608,7 +608,6 @@ def main() -> int:
     compile_and_run(
         HARNESS,
         "download_observer_m160",
-        extra_flags=["-O2"],
         extra_sources=[ZAN_DIR / "zan_download_observer.cc"],
         mock_headers=STUBS,
     )
