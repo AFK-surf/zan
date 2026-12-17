@@ -24,6 +24,7 @@ fn setup_fixture(w : World, root : String, machine : Bool, fault : String, log :
   }
   SetupEngine::{
     root, machine, silent: false, desktop: true, pipe, code: if machine { 15 } else { 1 },
+    retire: fn() -> Result[Unit, String] { Ok(()) },
     open_shell: fn(_engine : SetupEngine) -> Result[SetupShell, String] { Ok(SetupShell::{
       registry,
       create_shortcuts: fn(_root : String, _desktop : Bool) -> Result[Unit, String] {
@@ -215,19 +216,6 @@ test "Setup engine Windows ACL and protected activation run in an isolated Progr
   debug_assert(win_regular(w, path_join(root, SFX_UNINSTALLER)), "host owns self-deletion")
   must_ok(io_result(fs::remove_all(w, tmp)))
 }
-fn bind_windows_host() -> SetupHost[win_ops::ShortcutInfo] {
-  SetupHost::{
-    create_shortcut: win_ops::create_shortcut,
-    read_shortcut: win_ops::read_shortcut,
-    shell_open: win_ops::shell_open,
-    message_box_error: win_ops::message_box_error,
-    set_default_dll_directories_system32: win_ops::set_default_dll_directories_system32,
-    system_directory: win_ops::system_directory,
-    raw_command_line: win_ops::raw_command_line,
-    spawn_raw_cmdline: win_ops::spawn_raw_cmdline,
-  }
-}
-
 test "Setup engine shortcut removal continues after multiple errors" (w : World) {
   let tmp = mk_tmp(w, "unlink")
   let menu = path_join(tmp, "Zan")

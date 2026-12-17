@@ -1254,6 +1254,15 @@ def check_setup_engine(go_bin: Path, tmp: Path) -> int:
     helpers = (src / "setup_engine_test.pion").read_text(encoding="utf-8").split('\ntest "', 1)[0]
     (src / "setup_fixture.pion").write_text(helpers + r"""
 fn fixture_cli(w : World, args : Array[String]) -> Result[Unit, String] {
+  if args[1] == "setup-pipe" {
+    let pipe = setup_pipe(w, true)
+    setup_emit(pipe, SetupEvent::Progress(5, "ready", "begin"))?
+    for i in 0..<500 {
+      if pipe.cancelled() { return setup_emit(pipe, SetupEvent::Error("cancelled")) }
+      sleep_ms(w, 10)
+    }
+    return Err("CANCEL timed out")
+  }
   if args[1] == "setup-ui" {
     let file = fs_result(fs_ops::open_ro(args[2]))?
     let result = setup_extract_ui(w, file, path_dir(args[3]))
@@ -1322,7 +1331,19 @@ pub fn main(w : World) -> Int {
             files[path.relative_to(root).as_posix()] = data
         return files
 
-    checks = 2
+    # No inherited console or preloaded CANCEL. The parent waits for the first
+    # complete line before releasing the worker on the same two pipes as the UI.
+    with subprocess.Popen([binary, "setup-pipe"], stdin=subprocess.PIPE, stdout=subprocess.PIPE) as proc:
+        with ThreadPoolExecutor(1) as reader:
+            first = reader.submit(proc.stdout.readline)
+            try:
+                assert first.result(timeout=10) == b"PROGRESS\t5\tready\tbegin\n"
+            finally:
+                proc.stdin.write(b"CAN")
+                proc.stdin.flush()
+        out, _ = proc.communicate(b"CEL\r\n", timeout=10)
+        assert proc.returncode == 0 and out == b"ERROR\tcancelled\n", (proc.returncode, out)
+    checks = 3
     for scope in ("machine", "user"):
         previous = None
         for step, mode in enumerate(("install", "cancel", "fail", "install", "uninstall")):
@@ -2681,6 +2702,127 @@ def check_windows_legacy_cleanup(pion_bin: Path, tmp: Path) -> int:
     return 2
 
 
+def check_windows_setup_host(go_exe: str, binary: Path, machine: Path, tmp: Path) -> int:
+    """Use actual GUI stubs. Only the disposable runner's user install is activated."""
+    import winreg
+
+    assert pe_subsystem(binary) == pe_subsystem(machine) == 2, "GUI subsystem"
+    work = Path(os.path.realpath(tmp)) / "Setup host"
+    payload = work / "payload"
+    payload.mkdir(parents=True)
+    env = dict(os.environ, ZAN_NO_MSGBOX="1")
+    root = work / "Zan 用户 ' & tests"
+    key = r"Software\Microsoft\Windows\CurrentVersion\Uninstall\Zan"
+    menu = Path(env["APPDATA"]) / "Microsoft/Windows/Start Menu/Programs/Zan"
+    desktop = Path(env["USERPROFILE"]) / "Desktop/Zan.lnk"
+
+    def location():
+        try:
+            with winreg.OpenKey(winreg.HKEY_CURRENT_USER, key) as k:
+                return winreg.QueryValueEx(k, "InstallLocation")[0]
+        except FileNotFoundError:
+            return None
+
+    def run(*cmd, data=b""):
+        return subprocess.run(cmd, input=data, capture_output=True, env=env, timeout=60)
+
+    denied = run(machine, "--install-pipe", f"--dir={root}")
+    assert denied.returncode == 11 and denied.stdout.startswith(b"ERROR\t") and b"PROGRESS" not in denied.stdout, denied
+    assert not root.exists()
+    # The interactive parent must start only the verified UI. Its child in
+    # turn launches the real pipe worker and waits for both DONE and exit 0.
+    ui_src = work / "ui.go"
+    ui_src.write_text(r'''package main
+import ("os"; "os/exec"; "path/filepath"; "strings"; "bytes")
+func main() {
+    get := os.Getenv
+    if filepath.Base(os.Args[0]) == "ZanLauncher.exe" {
+        os.WriteFile(get("LAUNCH_RECORD"), []byte("launch"), 0600)
+        return
+    }
+    exe, _ := os.Executable()
+    root := get("ZAN_INSTALL_DIR")
+    if get("ZAN_INSTALL_VERSION") != "1.2.3" || get("ZAN_INSTALL_DESKTOP") != "0" ||
+       get("ZAN_INSTALL_DEFAULT_BROWSER") != "0" || get("ZAN_INSTALL_SCOPE") != "user" { os.Exit(2) }
+    cmd := exec.Command(get("ZAN_INSTALL_ENGINE"), "--install-pipe", "--dir="+root, "--no-desktop")
+    cmd.Stdin = strings.NewReader("")
+    var out bytes.Buffer
+    cmd.Stdout = &out
+    err := cmd.Run()
+    os.WriteFile(get("UI_RECORD"), []byte(exe+"\n"+out.String()), 0600)
+    if err != nil || !strings.HasSuffix(out.String(), "DONE\t"+root+"\n") { os.Exit(3) }
+}''', encoding="utf-8")
+    ui = work / "ui.exe"
+    subprocess.check_call([go_exe, "build", "-ldflags", "-H=windowsgui -s -w", "-o", ui, ui_src], cwd=work)
+    env.update(UI_RECORD=str(work / "record"), LAUNCH_RECORD=str(work / "launched"))
+    shutil.copyfile(ui, payload / "ZanLauncher.exe")
+    (payload / "chrome.exe").write_bytes(b"chrome")
+    (payload / "zan-updater.exe").write_bytes(b"updater")
+    (payload / "zan-version.json").write_text('{"version":"1.2.3"}', encoding="utf-8")
+    setup = work / "Zan Setup.exe"
+    tool = tmp / "pion-release/ZAN-RELEASE-TOOL.EXE"
+    subprocess.check_call([tool, "setup-pack", "--stub", binary, "--ui", ui, "--src", payload,
+                           "--version", "1.2.3", "--out", setup])
+    subprocess.check_call([tool, "setup-pack", "--verify", setup])
+    broken = run(binary, "--dir", root)
+    assert broken.returncode != 0 and not root.exists(), broken
+    cancelled = run(setup, "--install-pipe", "--dir", root, data=b"CANCEL\r\n")
+    assert cancelled.returncode == 1 and b"ERROR\tinstallation cancelled" in cancelled.stdout, cancelled
+    assert b"DONE\t" not in cancelled.stdout and not (root / ".zan-installed").exists()
+    assert not menu.exists() and not desktop.exists() and location() is None, "requires a clean Windows runner"
+
+    def installed():
+        assert location() == str(root), location()
+        assert (menu / "Zan.lnk").is_file() and (menu / "Uninstall Zan.lnk").is_file()
+        assert not desktop.exists() and not Path(env["LAUNCH_RECORD"]).exists()
+        assert (root / "Uninstall.exe").read_bytes() == binary.read_bytes()
+        assert (root / "app-1.2.3/chrome.exe").read_bytes() == b"chrome"
+
+    try:
+        # An open stdin must not hang the worker. Keep it open until the
+        # first flushed record reaches the parent.
+        with subprocess.Popen([setup, "--install-pipe", "--no-desktop", "--dir", root],
+                              env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as child:
+            with ThreadPoolExecutor(1) as readers:
+                first = readers.submit(child.stdout.readline)
+                try:
+                    line = first.result(timeout=15)
+                except TimeoutError:
+                    child.stdin.close()
+                    raise
+            out, err = child.communicate(timeout=60)
+            lines = (line + out).decode().splitlines()
+            assert child.returncode == 0 and lines[0].startswith("PROGRESS\t5\t"), (lines, err)
+            assert lines[-1] == f"DONE\t{root}" and all(s.startswith("PROGRESS\t") for s in lines[:-1]), lines
+            progress = [int(s.split("\t")[1]) for s in lines[:-1]]
+            assert progress == sorted(progress) and progress[-1] == 100, progress
+        installed()
+        silent = run(setup, "/S", "--no-launch", "--no-desktop", f"/D={root}")
+        assert silent.returncode == 0 and not silent.stdout, silent
+        installed()
+        interactive = run(setup, "--no-desktop", "--no-launch", "--dir", root)
+        record = Path(env["UI_RECORD"]).read_text(encoding="utf-8").splitlines()
+        assert interactive.returncode == 0 and not Path(record[0]).parent.exists(), (interactive, record)
+        assert record[-1] == f"DONE\t{root}", record
+        installed()
+        data = root / "User Data/Bookmarks"
+        data.parent.mkdir()
+        data.write_text("keep", encoding="utf-8")
+        result = run(root / "Uninstall.exe", "/S")
+        assert result.returncode == 0, result
+        # PowerShell deletes the renamed running image after it exits.
+        deadline = time.monotonic() + 30
+        while list(root.glob("Uninstall.exe*")) and time.monotonic() < deadline:
+            time.sleep(0.2)
+        assert set(root.iterdir()) == {data.parent} and data.read_text(encoding="utf-8") == "keep", list(root.iterdir())
+        assert not menu.exists() and location() is None and not desktop.exists()
+        print("Setup GUI stubs, PF64 refusal, CANCEL, pipe, silent, embedded UI worker and self-delete passed")
+    finally:
+        if location() == str(root) and (root / "Uninstall.exe").is_file():
+            run(root / "Uninstall.exe", "/S")
+    return 8
+
+
 def check_windows_release_tool(go_exe: str, pion_bin: Path, tmp: Path) -> int:
     """On Windows the release tool is chosen by an `.exe` name in any letter case."""
     go_tool = tmp / "go-release" / "zan-release-tool.exe"
@@ -2879,6 +3021,8 @@ def check_shifted_delta_sizes(go_bin: Path, pion_bin: Path, tmp: Path) -> int:
 def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--pion-bin", help="Prebuilt pure-Pion zan_updater_core binary")
+    ap.add_argument("--setup-bin", help="Prebuilt user Setup (Windows)")
+    ap.add_argument("--machine-setup-bin", help="Prebuilt machine Setup (Windows)")
     ap.add_argument("--launcher-bin", help="Prebuilt Pion ZanLauncher.exe (Windows)")
     ap.add_argument("--launcher-release-bin", help="Pion ZanLauncher.exe built by win-pion-build.mjs as 1.2.3-rc.1")
     ap.add_argument("--live", action="store_true", help="Also check the current production envelope")
@@ -2907,6 +3051,9 @@ def main() -> None:
                 Path(args.launcher_bin).resolve(), Path(args.launcher_release_bin).resolve(), tmp)
             checks += check_windows_legacy_cleanup(Path(args.pion_bin).resolve(), tmp)
             checks += check_setup_engine(tmp / "delta-oracle.exe", tmp)
+            if not args.setup_bin or not args.machine_setup_bin:
+                ap.error("Windows Setup parity requires --setup-bin and --machine-setup-bin")
+            checks += check_windows_setup_host(go_exe, Path(args.setup_bin).resolve(), Path(args.machine_setup_bin).resolve(), tmp)
             print(f"Windows updater parity: {checks} passed")
             return
         mod_root = tmp / "updater_mod"

@@ -21,3 +21,5 @@ pion.lock
 !/updater/pion/pion.lock
 !/updater/pion/launcher/pion.lock
 __pycache__/
+!/updater/pion/setup/pion.lock
+!/updater/pion/setup/machine/pion.lock

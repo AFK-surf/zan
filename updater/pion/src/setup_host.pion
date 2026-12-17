@@ -1,0 +1,245 @@
+///| Windows GUI host shared by the user and machine Setup executables.
+import "fs"
+import "fs_ops"
+import "os"
+import "proc"
+import "rand"
+import "term"
+import "win_ops"
+
+fn bind_windows_host() -> SetupHost[win_ops::ShortcutInfo] {
+  SetupHost::{
+    create_shortcut: win_ops::create_shortcut,
+    read_shortcut: win_ops::read_shortcut,
+    shell_open: win_ops::shell_open,
+    message_box_error: win_ops::message_box_error,
+    set_default_dll_directories_system32: win_ops::set_default_dll_directories_system32,
+    system_directory: win_ops::system_directory,
+    raw_command_line: win_ops::raw_command_line,
+    spawn_raw_cmdline: win_ops::spawn_raw_cmdline,
+  }
+}
+
+fn setup_requested(exe : String, opts : SetupOptions) -> String {
+  if !opts.uninstall { return opts.install_dir }
+  if opts.uninst_dir == "" { path_dir(exe) } else { opts.uninst_dir }
+}
+
+fn setup_fixed_dir(requested : String, root : String) -> Bool {
+  requested == "" || eq_ignore_ascii_case(clean_path(requested), root)
+}
+
+fn setup_options(exe : String, argv : Array[String], raw : String) -> SetupOptions {
+  let args : Array[String] = []
+  for i in 1..<argv.length() { args.push(argv[i]) }
+  let opts = setup_args(args, raw)
+  if !opts.install_pipe && eq_ignore_ascii_case(path_base(exe), SFX_UNINSTALLER) { opts.uninstall = true }
+  opts
+}
+
+// Keep partial lines between progress callbacks. Polling the inherited input
+// pipe must never block installation while the UI waits for our next line.
+fn setup_cancellation(read : () -> Result[term::InputChunk, String]) -> () -> Bool {
+  let mut tail = ""
+  let mut closed = false
+  let mut cancelled = false
+  fn() -> Bool {
+    while !closed && !cancelled {
+      match read() {
+        Err(_) => cancelled = true
+        Ok(term::InputChunk::Timeout) => break
+        Ok(term::InputChunk::Eof) => {
+          closed = true
+          cancelled = setup_cancel(tail)
+        }
+        Ok(term::InputChunk::Data(bytes)) => {
+          let lines = (tail + bytes.to_string()).split("\n")
+          for i in 0..<(lines.length() - 1) {
+            if setup_cancel(lines[i]) { cancelled = true; break }
+          }
+          tail = lines[lines.length() - 1]
+          if tail.length() >= 65536 { cancelled = true }
+        }
+      }
+    }
+    cancelled
+  }
+}
+
+fn setup_pipe(w : World, enabled : Bool) -> SetupPipe {
+  SetupPipe::{
+    emit: fn(line : String) -> Result[Unit, String] {
+      // stdout_write_str flushes the CRT and writes the whole record directly.
+      if enabled { io_result(os::stdout_write_str(w, line)) } else { Ok(()) }
+    },
+    cancelled: setup_cancellation(fn() -> Result[term::InputChunk, String] {
+      if enabled { io_result(term::read_input(w, 4096, 0)) } else { Ok(term::InputChunk::Eof) }
+    }),
+  }
+}
+
+fn setup_elevate(
+  exe : String, raw : String, opts : SetupOptions, system : String,
+  run : (String, String, win_ops::ElevateOptions) -> Result[Int, win_ops::WinOpsError],
+) -> Result[Int, String] {
+  if opts.elevated { return Err("administrator privileges are required for Zan setup") }
+  // /D= and _?= consume the raw tail. Never round-trip it through argv.
+  let tail = setup_command_tail(raw)
+  let parameters = if tail == "" { "--zan-elevated" } else { "--zan-elevated " + tail }
+  win_result(run(exe, parameters, win_ops::ElevateOptions::{ ..win_ops::ElevateOptions::default(), working_dir: system }))
+}
+
+fn setup_ui_options(
+  exe : String, version : String, root : String, opts : SetupOptions, machine : Bool,
+) -> proc::SpawnOptions {
+  let child = proc::SpawnOptions::{
+    ..proc::spawn_options(), keep_tree_on_close: true,
+    stdin: proc::Stdio::Null, stdout: proc::Stdio::Null, stderr: proc::Stdio::Null,
+  }
+  child.env_set.set("ZAN_INSTALL_ENGINE", exe)
+  child.env_set.set("ZAN_INSTALL_VERSION", version)
+  child.env_set.set("ZAN_INSTALL_DIR", root)
+  child.env_set.set("ZAN_INSTALL_DESKTOP", if opts.no_desktop { "0" } else { "1" })
+  child.env_set.set("ZAN_INSTALL_DEFAULT_BROWSER", if opts.default_browser { "1" } else { "0" })
+  child.env_set.set("ZAN_INSTALL_SCOPE", if machine { "machine" } else { "user" })
+  child
+}
+
+// The embedded UI runs this same executable with --install-pipe. It owns
+// the explicit Launch Zan action, including unelevated launch after UAC.
+fn setup_run_ui(
+  w : World, exe : String, root : String, opts : SetupOptions, machine : Bool,
+) -> Result[Unit, String] {
+  let parent = if machine { machine_data_dir()? } else { fs::temp_dir(w) }
+  let file = fs_result(fs_ops::open_ro(exe))?
+  let extract = fn() -> Result[(String, String), String] {
+    let version = read_sfx_trailer(file)?.version
+    Ok((setup_extract_ui(w, file, parent)?, version))
+  }
+  let result = extract()
+  let _ = file.close()
+  let (ui, version) = result?
+  let launch = fn() -> Result[Unit, String] {
+    let child = io_result(proc::start(w, [ui], setup_ui_options(exe, version, root, opts, machine)))?
+    let status = proc::child_wait(w, child)
+    proc::child_close(w, child)
+    if !io_result(status)?.success() { return Err("Zan Setup interface exited unsuccessfully") }
+    Ok(())
+  }
+  let started = launch()
+  let cleanup = setup_remove(w, path_dir(ui), dir=true)
+  started?
+  cleanup
+}
+
+// Rename the running image under the installation lock. Neither the delayed
+// cleanup nor a reboot can delete the next installation's Uninstall.exe.
+// The same fixed PowerShell program runs for every path. Pass the filename
+// as data only, and remove the parent only when empty (never recurse).
+fn setup_retire(w : World, exe : String, root : String, system : String, machine : Bool) -> Result[Unit, String] {
+  let path = path_join(root, SFX_UNINSTALLER)
+  if !eq_ignore_ascii_case(clean_path(exe), path) { return setup_remove(w, path) }
+  if !win_regular(w, path) { return Err("invalid running uninstaller") }
+  let retired = path + ".old-" + io_result(rand::random_hex(w, 16))?
+  win_result(win_ops::move_file_ex(path, retired, false, false))?
+  let tool = path_join(system, "WindowsPowerShell/v1.0/powershell.exe")
+  let script = "$p=$env:ZAN_RETIRED_IMAGE; $d=[IO.Path]::GetDirectoryName($p); " +
+  "for($i=0;$i -lt 40;$i++){[Threading.Thread]::Sleep(500); " +
+  "try{[IO.File]::Delete($p)}catch{continue}; try{[IO.Directory]::Delete($d)}catch{}; exit 0}; exit 1"
+  let options = proc::SpawnOptions::{
+    ..proc::spawn_options(), cwd: system, keep_tree_on_close: true, new_process_group: true,
+    stdin: proc::Stdio::Null, stdout: proc::Stdio::Null, stderr: proc::Stdio::Null,
+  }
+  options.env_set.set("ZAN_RETIRED_IMAGE", retired)
+  let args = [tool, "-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command", script]
+  match proc::start(w, args, options) {
+    Ok(child) => {
+      proc::child_close(w, child)
+      if machine { let _ = win_ops::move_file_ex(retired, "", false, true) }
+      Ok(())
+    }
+    Err(e) => {
+      win_result(win_ops::move_file_ex(retired, path, false, false))?
+      Err(e.message)
+    }
+  }
+}
+
+fn setup_report[Info](
+  w : World, host : SetupHost[Info], opts : SetupOptions, code : Int, reason : String,
+) -> Int {
+  if opts.install_pipe {
+    let _ = setup_emit(setup_pipe(w, true), SetupEvent::Error(reason))
+  } else {
+    let _ = os::stderr_write_str(w, reason + "\n")
+    if !opts.silent && env_get(w, "ZAN_NO_MSGBOX").unwrap_or("") != "1" {
+      let _ = host.message_box_error(if opts.uninstall { "Zan Uninstall Error" } else { "Zan Setup Error" }, reason)
+    }
+  }
+  code
+}
+
+fn setup_interactive(opts : SetupOptions) -> Bool {
+  !opts.silent && !opts.install_pipe && !opts.uninstall
+}
+
+// Only the machine entry provides the UAC callback. Neither an argument
+// nor the environment can change scope after the executable is built.
+pub fn setup_main(
+  w : World, elevation : Option[(String, String, win_ops::ElevateOptions) -> Result[Int, win_ops::WinOpsError]],
+) -> Int {
+  if !os::is_windows() {
+    let _ = os::stderr_write_str(w, "zan-setup is a Windows-only binary.\n")
+    return 1
+  }
+  let host = bind_windows_host()
+  let machine = elevation is Some(_)
+  // Harden the DLL search path before loading shell or COM components.
+  let hardened = host.set_default_dll_directories_system32()
+  let exe = os::current_exe(w).unwrap_or("")
+  let raw = host.raw_command_line()
+  let opts = setup_options(exe, world_args(w), raw.unwrap_or(""))
+  let fail = fn(code : Int, reason : String) -> Int { setup_report(w, host, opts, code, reason) }
+  if hardened is Err(e) { return fail(10, e.message()) }
+  if exe == "" || raw.is_err() { return fail(1, "cannot determine Setup executable or command line") }
+  let mut dest = setup_requested(exe, opts)
+  if elevation is Some(elevate) {
+    let root = match machine_root() {
+      Err(e) => return fail(1, e)
+      Ok(path) => path
+    }
+    if !setup_fixed_dir(dest, root) { return fail(11, "machine installation requires " + root) }
+    dest = root
+    let system = match host.system_directory() {
+      Err(e) => return fail(1, e.message())
+      Ok(path) => path
+    }
+    match win_ops::is_admin() {
+      Err(e) => return fail(5, e.message())
+      Ok(false) => return match setup_elevate(exe, raw.unwrap_or(""), opts, system, elevate) {
+        Err(e) => fail(5, e)
+        Ok(code) => code
+      }
+      Ok(true) => if os::chdir(w, system) is Err(e) { return fail(1, e.message) }
+    }
+  }
+  if setup_interactive(opts) {
+    if dest == "" {
+      dest = match win_ops::known_folder(win_ops::KnownFolder::LocalAppData) {
+        Err(e) => return fail(1, e.message())
+        Ok(dir) => path_join(dir, "Programs/Zan")
+      }
+    }
+    // No automatic launch (including --no-launch): a successful UI exit
+    // also covers the user closing the window before starting installation.
+    return match setup_run_ui(w, exe, dest, opts, machine) {
+      Err(e) => fail(1, "Could not start Zan Setup interface: " + e)
+      Ok(_) => 0
+    }
+  }
+  let pipe = setup_pipe(w, opts.install_pipe)
+  match setup_windows(w, host, pipe, exe, opts, machine) {
+    Err(e) => fail(1, e)
+    Ok(code) => code
+  }
+}
