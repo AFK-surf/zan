@@ -118,6 +118,7 @@ test "Windows signed machine delta checks the private patch and publisher, rotat
   let cfg = MachineApply::{
     root, data, publisher: must_ok(machine_signer(signed)), keys: [key], now: must_ok(parse_rfc3339(m.published_at)).secs,
     setup: fn(_w : World, _exe : String) -> Result[Int, String] { panic("delta must not run Setup") },
+    mutex: "Global\\ZanDeltaTest-" + id,
   }
   let reg = MachineRegistration::{ hive: win_ops::RegHive::CurrentUser, key: "Software\\ZanDeltaTest-" + id }
   let tampered = path_join(dir, "bad.zdelta")

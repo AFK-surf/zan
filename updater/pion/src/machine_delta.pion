@@ -254,7 +254,7 @@ fn machine_private_delta(
   machine_private_copy(w, file, patch, machine_delta_payload(d))?
   // The private copy did not hold the installer mutex. Reclassify before
   // mutating anything and keep it through the final receipt.
-  let result = machine_with_mutex(MACHINE_INSTALL_MUTEX, fn() -> Result[Int, String] {
+  let result = machine_with_mutex(cfg.mutex, fn() -> Result[Int, String] {
     let state = machine_protected_state(w, cfg.root)?
     let version = next.high_water_version
     match machine_plan(state, version, artifact.installer.sha256, high) {
