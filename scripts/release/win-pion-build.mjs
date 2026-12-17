@@ -36,6 +36,7 @@ export function buildWinPionExe({ pkg, out, version, pionc = process.env.PIONC |
     fs.writeFileSync(path.join(copy, "res", "zan_version.rci"), rci);
     // pionc creates the output exclusively when a package links resources.
     fs.rmSync(target, { force: true });
+    fs.mkdirSync(path.dirname(target), { recursive: true });
     run(pionc, ["build", "--locked", path.join(copy, pkg), "-o", target], { stdio: "inherit" });
   } finally {
     fs.rmSync(work, { recursive: true, force: true });

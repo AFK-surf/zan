@@ -1,0 +1,10 @@
+{
+"031df15a32b3c88bf6beefc01faf996b": [{"argv": ["verify-envelope", "{root}/updater/pion/testdata/production-v0.5.4.json", "1797449902", "", "", "", "0"], "outputs": {}, "rc": 0, "stderr": "", "stdout": "OK|0.5.4|zan-rel-2026-01|release|\n"}],
+"0f2418d04c29688944293f90628fe959": [{"argv": ["verify-envelope", "{root}/updater/pion/testdata/production-v0.5.4.json", "1800041903", "", "", "", "1"], "outputs": {}, "rc": 0, "stderr": "", "stdout": "OK|0.5.4|zan-rel-2026-01|release|\n"}],
+"15545cfe1b1c0b8bf946339726f93bd2": [{"argv": ["verify-envelope", "{tmp}/modified-signing-bytes.json", "1797449902", "", "", "", "0"], "outputs": {}, "rc": 1, "stderr": "manifest signature verification failed\n", "stdout": ""}],
+"29feeb6f981566acd996828298468c46": [{"argv": ["verify-envelope", "{root}/updater/pion/testdata/production-v0.5.4.json", "1797449301", "", "", "", "0"], "outputs": {}, "rc": 1, "stderr": "manifest failed schema validation: publishedAt is in the future\n", "stdout": ""}],
+"3a48f201b058356effc0151093c54848": [{"argv": ["verify-envelope", "{root}/updater/pion/testdata/production-v0.5.4.json", "1797449902", "", "", "zan-rel-2026-01", "0"], "outputs": {}, "rc": 1, "stderr": "manifest signature verification failed\n", "stdout": ""}],
+"3aa5658879af3415f1c7a8338841dc38": [{"argv": ["verify-envelope", "{root}/updater/pion/testdata/production-v0.5.4.json", "1797449902", "", "2999-01-01T00:00:00Z", "", "0"], "outputs": {}, "rc": 1, "stderr": "manifest violates monotonic watermark: publishedAt 2026-12-16T19:38:22Z < watermark 2999-01-01T00:00:00Z\n", "stdout": ""}],
+"40a3a2edb22f1b4f0c778899b0bc3df9": [{"argv": ["verify-envelope", "{root}/updater/pion/testdata/production-v0.5.4.json", "1797449902", "999.0.0", "", "", "0"], "outputs": {}, "rc": 1, "stderr": "manifest violates monotonic watermark: manifest version 0.5.4 < watermark 999.0.0\n", "stdout": ""}],
+"6a4aaefb287f9a6af95dcdcae5840ce8": [{"argv": ["verify-envelope", "{root}/updater/pion/testdata/production-v0.5.4.json", "1800041903", "", "", "", "0"], "outputs": {}, "rc": 1, "stderr": "manifest has expired: expired at 2027-01-15T19:38:22Z\n", "stdout": ""}]
+}

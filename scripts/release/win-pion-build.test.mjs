@@ -60,6 +60,13 @@ test("buildWinPionExe builds a copy with the version written in, replaces the ou
     assert.equal(fs.readFileSync(out, "utf8"), "built");
     assert.ok(fs.readFileSync(path.join(resDir, "zan_version.rci")).equals(checkoutRci), "the checkout's version file is unchanged");
     assert.throws(() => buildWinPionExe({ pkg: "launcher", out, version: "bad", run() { assert.fail("must not build"); } }), /not semver/);
+    // pionc does not create the output's directory.
+    const nested = path.join(tmp, "dist", "win32-x64", "ZanLauncher.exe");
+    buildWinPionExe({ pkg: "launcher", out: nested, version: "1.0.0", run(file, args) {
+      assert.ok(fs.statSync(path.dirname(args[4])).isDirectory(), "the output directory exists before pionc runs");
+      fs.writeFileSync(args[4], "built");
+    } });
+    assert.equal(fs.readFileSync(nested, "utf8"), "built");
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }

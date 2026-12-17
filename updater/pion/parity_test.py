@@ -20,6 +20,11 @@ compiled pure-Pion `updater/pion` binary across:
      `.` relative cwd, POSIX literal backslash dir names, and portable layouts.
   6. Actual production Ed25519 signatures, deterministic Go v1 signing bytes,
      watermark checks, and streaming file and canonical bundle tree hashes.
+
+`--record` also saves every Go result to testdata/go-oracle/{posix,windows};
+`--golden` runs the same checks against those results, without Go (see Oracle).
+Re-record after changing a check's inputs, on Linux for posix and on the
+Windows CI runner for windows.
 """
 from __future__ import annotations
 
@@ -36,6 +41,7 @@ import re
 import select
 import shutil
 import socketserver
+import stat as stat_mod
 import struct
 import subprocess
 import sys
@@ -45,6 +51,7 @@ import threading
 import time
 import urllib.request
 import zipfile
+import zlib
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from datetime import datetime, timezone
@@ -54,6 +61,28 @@ ROOT = Path(__file__).resolve().parents[2]
 UPDATER_DIR = ROOT / "updater"
 PION_PKG_DIR = ROOT / "updater" / "pion"
 LIVE_MANIFEST = "https://zan-surf.pages.dev/r/latest.json"
+ORACLE_DIR = PION_PKG_DIR / "testdata" / "go-oracle"
+
+# Archives the checks write carry no clock: a recording matches its inputs by digest.
+_gzip_init = gzip.GzipFile.__init__
+gzip.GzipFile.__init__ = lambda self, *a, mtime=0, **k: _gzip_init(self, *a, mtime=mtime, **k)
+_gzip_compress = gzip.compress
+gzip.compress = lambda data, compresslevel=9, *, mtime=0: _gzip_compress(data, compresslevel, mtime=mtime)
+_zip_writestr = zipfile.ZipFile.writestr
+zipfile.ZipFile.writestr = lambda self, info, data, *a, **k: _zip_writestr(
+    self, zipfile.ZipInfo(info, (1980, 1, 1, 0, 0, 0)) if isinstance(info, str) else info, data, *a, **k)
+_tar_info = tarfile.TarFile.gettarinfo
+
+
+def _tar_info_epoch(self, *a, **k):
+    info = _tar_info(self, *a, **k)
+    if info is not None:
+        info.mtime, info.uid, info.gid, info.uname, info.gname = 0, 0, 0, "", ""
+        info.mode = 0o755 if info.isdir() or info.mode & 0o100 else 0o644  # whatever the umask
+    return info
+
+
+tarfile.TarFile.gettarinfo = _tar_info_epoch
 
 GO_ORACLE_MAIN = r"""package main
 
@@ -554,7 +583,327 @@ def cpu_workers() -> int:
     return os.cpu_count() or 1
 
 
+class Oracle:
+    """Go reference results for the parity checks.
+
+    live runs the Go programs. record runs them too and saves, per call, the
+    normalized arguments, a digest of every input path, the exit code, the
+    output and what the call wrote. golden replays those recordings without Go:
+    small outputs are written back; large ones are produced again by the Pion
+    stand-in for the same command, which must give the digest Go gave.
+    """
+
+    STORE_LIMIT = 34 * 1024  # compressed bytes an output may take in the store
+
+    def __init__(self, mode: str = "live", folder: Path | None = None, tmp: Path | None = None):
+        self.mode = mode
+        self.folder = folder
+        self.programs: dict[str, tuple[str, list[str] | None]] = {}
+        self.aliases: list[tuple[str, str]] = []
+        self.arg_aliases: dict[str, str] = {}
+        self.calls: dict[str, dict[str, list]] = {}
+        self.blobs: dict[str, bytes] = {}
+        self.lock = threading.Lock()
+        self.local = threading.local()
+        if tmp is not None:
+            for value in sorted({str(tmp), os.path.realpath(tmp)}, key=len, reverse=True):
+                self.alias(value, "{tmp}" if value == str(tmp) else "{tmp-real}")
+        if mode == "golden":
+            for path in sorted(folder.glob("*.json")):
+                self.calls.setdefault(path.name.split(".")[0], {}).update(json.loads(path.read_text(encoding="utf-8")))
+
+    @property
+    def golden(self) -> bool:
+        return self.mode == "golden"
+
+    def alias(self, value: str, name: str) -> None:
+        """Replace a run-specific value (a temp root, a PID) in recordings."""
+        self.aliases.append((value, name))
+
+    def alias_arg(self, value: str, name: str) -> None:
+        """Replace a whole argument (a PID) in recordings."""
+        self.arg_aliases[value] = name
+
+    def norm_arg(self, arg: str) -> str:
+        return self.arg_aliases.get(arg) or self.norm(arg)
+
+    def norm(self, text: str) -> str:
+        for value, name in self.aliases:
+            text = text.replace(value, name)
+        return text
+
+    def denorm(self, text: str) -> str:
+        for value, name in self.aliases:
+            text = text.replace(name, value)
+        return text
+
+    def byte_aliases(self) -> list[tuple[bytes, bytes]]:
+        """Aliases as outputs and files hold them: JSON-escaped, then raw. The order is
+        fixed so that "{json}{tmp}" is restored before "{tmp}", which it ends with."""
+        pairs = []
+        for value, name in self.aliases:
+            escaped = json.dumps(value)[1:-1]
+            if escaped != value:
+                pairs.append((escaped.encode(), b"{json}" + name.encode()))
+            pairs.append((value.encode(), name.encode()))
+        return pairs
+
+    def norm_bytes(self, data: bytes) -> bytes:
+        for value, name in self.byte_aliases():
+            data = data.replace(value, name)
+        return data
+
+    def denorm_bytes(self, data: bytes) -> bytes:
+        for value, name in self.byte_aliases():
+            data = data.replace(name, value)
+        return data
+
+    def pair(self, go, pion):
+        """Programs to check one by one against literal expectations. Go met them when it was
+        recorded, so a replay checks Pion alone, and Go's calls here are not recorded."""
+        for binary in (pion,) if self.golden else (go, pion):
+            self.local.quiet = True
+            try:
+                yield binary
+            finally:
+                self.local.quiet = False
+
+    @contextmanager
+    def quiet(self, on: bool = True):
+        """Go calls whose results a replay does not need: run, never recorded."""
+        before = getattr(self.local, "quiet", False)
+        self.local.quiet = before or on
+        try:
+            yield
+        finally:
+            self.local.quiet = before
+
+    def pair_size(self) -> int:
+        return 1 if self.golden else 2
+
+    def value(self, name: str, compute):
+        """A Go result the checks compare with Pion's: computed, saved when recording, loaded when replaying."""
+        group = self.group()
+        if self.golden:
+            with self.lock:
+                queue = self.calls.get(group, {}).get("value:" + name)
+                assert queue, f"[golden] no recorded Go value {name} in {group}"
+                return queue.pop(0)["value"]
+        result = json.loads(json.dumps(compute()))
+        if self.mode == "record":
+            with self.lock:
+                self.calls.setdefault(group, {}).setdefault("value:" + name, []).append({"value": result, "argv": [name]})
+        return result
+
+    def program(self, name: str, path: Path, build=None, stand_in: list | None = None) -> Path:
+        """A Go program: built unless replaying; stand_in is the Pion argv prefix for the same commands."""
+        if not self.golden and build is not None:
+            build(path)
+        self.programs[str(path)] = (name, [str(s) for s in stand_in] if stand_in else None)
+        return path
+
+    def owns(self, binary) -> bool:
+        return str(binary) in self.programs
+
+    @staticmethod
+    def group() -> str:
+        frame = sys._getframe(2)
+        while frame:
+            name = getattr(frame.f_code, "co_qualname", frame.f_code.co_name).split(".")[0]
+            if name.startswith("check_") or name == "main":
+                return name
+            frame = frame.f_back
+        return "main"
+
+    def digest(self, path: Path) -> str | None:
+        try:
+            info = os.lstat(path)
+        except (FileNotFoundError, NotADirectoryError):
+            return None
+        h = hashlib.sha256()
+        if stat_mod.S_ISLNK(info.st_mode):
+            h.update(b"l" + self.norm(os.readlink(path)).encode())
+        elif stat_mod.S_ISDIR(info.st_mode):
+            h.update(b"d")
+            for child in sorted(os.listdir(path)):
+                h.update(child.encode() + b"\0" + (self.digest(Path(path) / child) or "").encode())
+        else:
+            h.update(b"f%d%d" % (bool(info.st_mode & 0o100), info.st_nlink > 1))
+            try:
+                if info.st_size <= 1 << 20:  # small files may name the run's paths
+                    data = Path(path).read_bytes()
+                    if data[:2] == b"\x1f\x8b":  # zlib builds compress differently
+                        try:
+                            data = b"gzip\0" + gzip.decompress(data)
+                        except (OSError, EOFError, zlib.error):
+                            pass
+                    h.update(self.norm_bytes(data))
+                else:
+                    with open(path, "rb") as stream:
+                        for block in iter(lambda: stream.read(1 << 20), b""):
+                            h.update(block)
+            except PermissionError:  # a byte range another process holds locked on Windows
+                h.update(b"\0locked")
+        return h.hexdigest()
+
+    @staticmethod
+    def size(path: Path) -> int:
+        if os.path.islink(path) or not os.path.isdir(path):
+            return os.lstat(path).st_size
+        return sum(os.lstat(Path(d) / n).st_size for d, _, files in os.walk(path) for n in files)
+
+    def snapshot(self, path: Path) -> list:
+        """A file or tree as [relative path, kind, permissions, data or link target]."""
+        entries = []
+
+        def walk(p: Path, rel: str) -> None:
+            info = os.lstat(p)
+            if stat_mod.S_ISLNK(info.st_mode):
+                entries.append([rel, "l", 0, self.norm(os.readlink(p))])
+            elif stat_mod.S_ISDIR(info.st_mode):
+                entries.append([rel, "d", 0, ""])
+                for child in sorted(os.listdir(p)):
+                    walk(p / child, f"{rel}/{child}" if rel else child)
+            else:
+                data = p.read_bytes()
+                entries.append([rel, "f", info.st_mode & 0o777, self.put(self.norm_bytes(data) if len(data) <= 1 << 20 else data)])
+
+        walk(Path(path), "")
+        return entries
+
+    def put(self, data: bytes) -> str:
+        key = hashlib.sha256(data).hexdigest()[:24]
+        with self.lock:
+            self.blobs[key] = zlib.compress(data, 9)
+        return key
+
+    def blob(self, key: str) -> bytes:
+        return zlib.decompress((self.folder / "blobs" / f"{key}.z").read_bytes())
+
+    def restore(self, path: Path, entries: list) -> None:
+        if os.path.lexists(path):
+            shutil.rmtree(path) if os.path.isdir(path) and not os.path.islink(path) else os.unlink(path)
+        for rel, kind, mode, value in entries:
+            parts = Path(rel).parts
+            assert not Path(rel).is_absolute() and ".." not in parts, ("[golden] tree entry outside its output", rel)
+            target = Path(path) / rel if rel else Path(path)
+            target.parent.mkdir(parents=True, exist_ok=True)
+            if kind == "d":
+                target.mkdir(exist_ok=True)
+            elif kind == "l":
+                os.symlink(self.denorm(value), target)
+            else:
+                data = self.blob(value)
+                target.write_bytes(self.denorm_bytes(data) if len(data) <= 1 << 20 else data)
+                target.chmod(mode)
+
+    def paths(self, argv: list[str], cwd) -> list[tuple[int, Path]]:
+        """Arguments naming paths under the run's temp roots."""
+        found = []
+        for i, arg in enumerate(argv):
+            candidate = Path(arg) if os.path.isabs(arg) else (Path(cwd) / arg if cwd else None)
+            if candidate is not None and self.norm(str(candidate)) != str(candidate):
+                found.append((i, candidate))
+        return found
+
+    def call(self, binary, args, *, cwd=None, env=None, timeout=None, stand_in=None, umask=-1) -> tuple[int, bytes, bytes]:
+        argv = [str(a) for a in args]
+        run = lambda cmd: subprocess.run(cmd, capture_output=True, cwd=cwd, env=env, timeout=timeout, umask=umask)
+        if not self.owns(binary):
+            p = run([str(binary), *argv])
+            return p.returncode, p.stdout, p.stderr
+        name, default_stand_in = self.programs[str(binary)]
+        if self.mode == "live" or getattr(self.local, "quiet", False):
+            p = run([str(binary), *argv])
+            return p.returncode, p.stdout, p.stderr
+        group = self.group()
+        targets = self.paths(argv, cwd)
+        before = {i: self.digest(p) for i, p in targets}
+        key = hashlib.sha256(json.dumps([name, [self.norm_arg(a) for a in argv], self.norm(str(cwd or "")),
+                                         sorted(before.items())]).encode()).hexdigest()[:32]
+        if self.mode == "record":
+            p = run([str(binary), *argv])
+            outputs = {}
+            for i, path in targets:
+                after = self.digest(path)
+                if after == before[i]:
+                    continue
+                entry = {"digest": after}
+                if after is not None and self.size(path) <= 8 << 20:
+                    snap = self.snapshot(path)
+                    stored = sum(len(self.blobs[e[3]]) for e in snap if e[1] == "f")
+                    if stored <= self.STORE_LIMIT:
+                        entry["tree"] = snap
+                outputs[str(i)] = entry
+            text = lambda data: self.norm_bytes(data).decode("utf-8", "surrogateescape")
+            record = {"argv": [self.norm_arg(a) for a in argv], "rc": p.returncode,
+                      "stdout": text(p.stdout), "stderr": text(p.stderr), "outputs": outputs}
+            with self.lock:
+                self.calls.setdefault(group, {}).setdefault(key, []).append(record)
+            return p.returncode, p.stdout, p.stderr
+        with self.lock:
+            queue = self.calls.get(group, {}).get(key)
+            if not queue:
+                raise AssertionError(f"[golden] no recorded Go call {name} {[self.norm_arg(a) for a in argv]} in {group}: "
+                                     "its inputs differ from the recording")
+            record = queue.pop(0)
+        produced = [(int(i), out) for i, out in record["outputs"].items()]
+        if any(out["digest"] is not None and "tree" not in out for _, out in produced):
+            prefix = stand_in or default_stand_in
+            assert prefix, f"[golden] {name} {record['argv']} needs a Pion stand-in to reproduce its output"
+            p = run([*prefix, *argv])
+            assert p.returncode == record["rc"], ("[golden] stand-in exit code", record["argv"], p)
+        for i, out in produced:
+            path = Path(argv[i]) if os.path.isabs(argv[i]) else Path(cwd) / argv[i]
+            if out["digest"] is None:
+                if os.path.lexists(path):
+                    shutil.rmtree(path) if os.path.isdir(path) and not os.path.islink(path) else os.unlink(path)
+            elif "tree" in out:
+                self.restore(path, out["tree"])
+            else:
+                assert self.digest(path) == out["digest"], ("[golden] Pion output differs from Go's", record["argv"], i)
+        data = lambda text: self.denorm_bytes(text.encode("utf-8", "surrogateescape"))
+        return record["rc"], data(record["stdout"]), data(record["stderr"])
+
+    def run(self, binary, args, *, cwd=None, env=None, timeout=None, stand_in=None, umask=-1) -> subprocess.CompletedProcess:
+        rc, out, err = self.call(binary, args, cwd=cwd, env=env, timeout=timeout, stand_in=stand_in, umask=umask)
+        return subprocess.CompletedProcess([str(binary), *map(str, args)], rc, out, err)
+
+    def save(self) -> None:
+        if self.golden:
+            left = [(group, record["argv"]) for group, calls in self.calls.items() for queue in calls.values() for record in queue]
+            assert not left, f"[golden] recorded Go calls never replayed: {left[:5]}"
+            return
+        if self.mode != "record":
+            return
+        shutil.rmtree(self.folder, ignore_errors=True)
+        (self.folder / "blobs").mkdir(parents=True)
+        used = {e[3] for calls in self.calls.values() for queue in calls.values() for record in queue
+                for out in record.get("outputs", {}).values() for e in out.get("tree", []) if e[1] == "f"}
+        for group, calls in sorted(self.calls.items()):
+            chunks, size = [{}], 0
+            for key, queue in sorted(calls.items()):
+                entry = len(json.dumps(queue))
+                if chunks[-1] and size + entry > 30 * 1024:
+                    chunks.append({})
+                    size = 0
+                chunks[-1][key] = queue
+                size += entry
+            for n, chunk in enumerate(chunks, 1):
+                text = "{\n" + ",\n".join(f"{json.dumps(k)}: {json.dumps(v, sort_keys=True)}" for k, v in chunk.items()) + "\n}\n"
+                (self.folder / f"{group}.{n}.json").write_text(text, encoding="utf-8", newline="\n")
+        for key in sorted(used):
+            (self.folder / "blobs" / f"{key}.z").write_bytes(self.blobs[key])
+        sizes = sorted((p.stat().st_size, p.relative_to(self.folder).as_posix()) for p in self.folder.rglob("*") if p.is_file())
+        print(f"GO_ORACLE_RECORDED files={len(sizes)} bytes={sum(s for s, _ in sizes)} largest={sizes[-1]}", flush=True)
+
+
+ORACLE = Oracle()
+
+
 def run_bin(binary: Path, args: list[str], *, cwd: Path | None = None) -> tuple[int, bytes, bytes]:
+    if ORACLE.owns(binary):
+        return ORACLE.call(binary, args, cwd=cwd)
     p = subprocess.run([str(binary), *args], stdout=subprocess.PIPE, stderr=subprocess.PIPE, cwd=str(cwd) if cwd else None)
     return p.returncode, p.stdout, p.stderr
 
@@ -607,7 +956,14 @@ def write_file(p: Path, content: str) -> None:
     p.write_text(content, encoding="utf-8")
 
 
-def check_production_envelope(go_bin: Path, pion_bin: Path, path: Path, tmp: Path) -> int:
+def check_production_envelope(go_bin: Path, pion_bin: Path, path: Path, tmp: Path, literal: bool = False) -> int:
+    """literal: an envelope no recording can hold (today's), checked against each case's expected outcome."""
+    def expect(label, args, *, expect_ok):
+        if not literal:
+            return assert_parity(go_bin, pion_bin, label, args, expect_ok=expect_ok)
+        rc, out, err = run_bin(pion_bin, args)
+        assert rc == (0 if expect_ok else 1) and (expect_ok or out == b""), (label, rc, out, err)
+
     envelope = json.loads(path.read_bytes())
     manifest = json.loads(base64.b64decode(envelope["signed"]))
     published = int(datetime.fromisoformat(manifest["publishedAt"].replace("Z", "+00:00")).timestamp())
@@ -622,17 +978,14 @@ def check_production_envelope(go_bin: Path, pion_bin: Path, path: Path, tmp: Pat
         ("revoked-signers", published, "", "", ",".join(s["keyId"] for s in envelope["sigs"]), "0", False),
     ]:
         args = ["verify-envelope", str(path), str(now), high_ver, high_at, revoked, allow]
-        assert_parity(go_bin, pion_bin, f"{path.name}:{label}", args, expect_ok=ok)
+        expect(f"{path.name}:{label}", args, expect_ok=ok)
 
     # Prepending valid JSON whitespace changes the signed bytes, including for
     # decoders that would otherwise see the same fields and values.
     envelope["signed"] = base64.b64encode(b" " + base64.b64decode(envelope["signed"])).decode("ascii")
     tampered = tmp / "modified-signing-bytes.json"
     tampered.write_text(json.dumps(envelope), encoding="utf-8")
-    assert_parity(
-        go_bin, pion_bin, f"{path.name}:modified-payload",
-        ["verify-envelope", str(tampered), str(published), "", "", "", "0"], expect_ok=False,
-    )
+    expect(f"{path.name}:modified-payload", ["verify-envelope", str(tampered), str(published), "", "", "", "0"], expect_ok=False)
     return 8
 
 
@@ -686,9 +1039,77 @@ def check_tree_hashes(go_bin: Path, pion_bin: Path, tmp: Path) -> int:
     return checks
 
 
+GO_LOCK_PROTOCOL = r"""
+# Go updater/internal/state lock_{unix,windows}.go, for golden runs. Unix: an
+# exclusive flock plus an F_WRLCK record lock, the holder's PID in the file,
+# F_GETLK queries. Windows: LockFileEx on the first byte.
+import ctypes, os, sys
+
+sub, path = sys.argv[1], sys.argv[2]
+os.makedirs(os.path.dirname(path), mode=0o700, exist_ok=True)
+if os.name == "nt":
+    import msvcrt
+    fd = os.open(path, os.O_CREAT | os.O_RDWR, 0o600)
+    try:
+        msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+    except OSError:
+        print("busy")
+        sys.exit(0)
+    print({"lock-try": "free", "setup-hold": "ready"}.get(sub, os.getpid()), flush=True)
+    if sub != "lock-try":
+        sys.stdin.buffer.read()
+    sys.exit(0)
+import fcntl
+
+class Flock(ctypes.Structure):
+    _fields_ = ([("l_start", ctypes.c_int64), ("l_len", ctypes.c_int64), ("l_pid", ctypes.c_int),
+                 ("l_type", ctypes.c_short), ("l_whence", ctypes.c_short)] if sys.platform == "darwin" else
+                [("l_type", ctypes.c_short), ("l_whence", ctypes.c_short), ("l_start", ctypes.c_int64),
+                 ("l_len", ctypes.c_int64), ("l_pid", ctypes.c_int)])
+
+if sub == "lock-owner":
+    try:
+        fd = os.open(path, os.O_RDONLY)
+    except OSError:
+        print("unlocked")
+        sys.exit(0)
+    query = Flock(l_type=fcntl.F_RDLCK)
+    found = Flock.from_buffer_copy(fcntl.fcntl(fd, fcntl.F_GETLK, bytes(query)))
+    if found.l_type == fcntl.F_UNLCK:
+        print("unlocked")
+    elif found.l_pid > 0:
+        print(found.l_pid)
+    else:
+        text = open(path).read().strip()
+        print(int(text) if text.isdigit() and int(text) > 0 else 0)
+    sys.exit(0)
+fd = os.open(path, os.O_CREAT | os.O_RDWR, 0o600)
+try:
+    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+except BlockingIOError:
+    print("busy")
+    sys.exit(0)
+try:  # Go ignores this result: Darwin's flock already conflicts with it
+    fcntl.fcntl(fd, fcntl.F_SETLK, bytes(Flock(l_type=fcntl.F_WRLCK)))
+except OSError:
+    pass
+if sub != "setup-hold":  # zan-setup's staging lock takes no PID
+    os.ftruncate(fd, 0)
+    os.pwrite(fd, b"%d\n" % os.getpid(), 0)
+print({"lock-try": "free", "setup-hold": "ready"}.get(sub, os.getpid()), flush=True)
+if sub != "lock-try":
+    sys.stdin.buffer.read()
+"""
+
+
 def check_updater_locks(go_bin: Path, pion_bin: Path, tmp: Path) -> int:
     if os.name == "nt":
         return 0
+    if ORACLE.golden:
+        # Installed Go updaters take and query locks this way.
+        go_bin = tmp / "go-lock-protocol"
+        go_bin.write_text(f"#!{sys.executable}\n" + GO_LOCK_PROTOCOL, encoding="utf-8")
+        go_bin.chmod(0o755)
     checks = 0
     for holder_bin, observer in [(go_bin, pion_bin), (pion_bin, go_bin)]:
         path = str(tmp / f"{holder_bin.name}-relaunch.lock")
@@ -702,7 +1123,8 @@ def check_updater_locks(go_bin: Path, pion_bin: Path, tmp: Path) -> int:
             if holder.stdout.readline() != f"{holder.pid}\n".encode():
                 raise AssertionError(f"{holder_bin.name} did not acquire its lock")
             for action, expected in [("lock-owner", str(holder.pid)), ("lock-try", "busy")]:
-                rc, out, err = run_bin(observer, [action, path])
+                p = subprocess.run([str(observer), action, path], capture_output=True)  # live processes only
+                rc, out, err = p.returncode, p.stdout, p.stderr
                 if (rc, out) != (0, f"{expected}\n".encode()):
                     raise AssertionError(f"{observer.name} {action}: {rc=} {out=!r} {err=!r}")
                 checks += 1
@@ -716,7 +1138,8 @@ def check_updater_locks(go_bin: Path, pion_bin: Path, tmp: Path) -> int:
             if code != 0:
                 raise AssertionError(f"{holder_bin.name} lock fixture failed: {code=} {err=!r}")
         for action, expected in [("lock-owner", "unlocked"), ("lock-try", "free")]:
-            rc, out, err = run_bin(observer, [action, path])
+            p = subprocess.run([str(observer), action, path], capture_output=True)
+            rc, out, err = p.returncode, p.stdout, p.stderr
             if (rc, out) != (0, f"{expected}\n".encode()):
                 raise AssertionError(f"{observer.name} {action} after release: {rc=} {out=!r} {err=!r}")
             checks += 1
@@ -776,7 +1199,7 @@ def check_release_transport(go_bin: Path, pion_bin: Path, tmp: Path) -> int:
         cases.append(lambda: artifact_case(*args, **kwargs))
 
     def artifact_case(label, responses, ranges, *, error="", expected_digest=digest, allow_http="1"):
-        for binary in (go_bin, pion_bin):
+        for binary in ORACLE.pair(go_bin, pion_bin):
             with tempfile.TemporaryDirectory(dir=tmp) as folder, release_server(
                 lambda i, _path, _headers: responses[i] if i < len(responses) else (418, [], b""),
             ) as (url, seen):
@@ -842,7 +1265,7 @@ def check_release_transport(go_bin: Path, pion_bin: Path, tmp: Path) -> int:
         cases.append(lambda: latest_case(*args, **kwargs))
 
     def latest_case(label, respond, paths, *, payload=b"envelope", error="", fallback=False):
-        for binary in (go_bin, pion_bin):
+        for binary in ORACLE.pair(go_bin, pion_bin):
             with release_server(respond) as (url, seen):
                 bases = [url + "/missing", url + "/good///"] if fallback else [url]
                 result = call(binary, ["fetch-latest", "1", *bases], tmp)
@@ -914,7 +1337,7 @@ def check_release_proxy(go_bin: Path, pion_bin: Path) -> int:
         authenticated_proxy = proxy.replace("://", "://user:secret@", 1)
         for proxy_url in (proxy, authenticated_proxy):
             env["HTTPS_PROXY"] = proxy_url
-            for binary in (go_bin, pion_bin):
+            for binary in ORACLE.pair(go_bin, pion_bin):
                 seen.clear()
                 p = subprocess.run(
                     [str(binary), "fetch-latest", "0", "https://zan-updates.invalid"],
@@ -932,13 +1355,13 @@ def check_release_proxy(go_bin: Path, pion_bin: Path) -> int:
         seen.clear()
         env["HTTP_PROXY"] = proxy
         with release_server(lambda *_: (200, [], b"envelope")) as (loopback, direct):
-            for binary in (go_bin, pion_bin):
+            for binary in ORACLE.pair(go_bin, pion_bin):
                 p = subprocess.run(
                     [str(binary), "fetch-latest", "1", loopback],
                     capture_output=True, timeout=25, env=env,
                 )
                 assert (p.returncode, p.stdout) == (0, loopback.encode() + b"\nenvelope"), (binary, p)
-            assert [target for target, _ in direct] == ["/latest.json"] * 2, direct
+            assert [target for target, _ in direct] == ["/latest.json"] * ORACLE.pair_size(), direct
             assert seen == [], seen
     return 3 + check_socks_route(go_bin, pion_bin, env)
 
@@ -969,7 +1392,7 @@ def check_socks_route(go_bin: Path, pion_bin: Path, env: dict[str, str]) -> int:
         try:
             env = dict(env, HTTP_PROXY=f"socks5h://127.0.0.1:{server.server_address[1]}")
             base = "http://zan-updates.invalid"
-            for binary in (go_bin, pion_bin):
+            for binary in ORACLE.pair(go_bin, pion_bin):
                 p = subprocess.run(
                     [str(binary), "fetch-latest", "1", base], capture_output=True, timeout=25, env=env,
                 )
@@ -978,13 +1401,15 @@ def check_socks_route(go_bin: Path, pion_bin: Path, env: dict[str, str]) -> int:
             server.shutdown()
             thread.join()
     expected = (b"zan-updates.invalid", 80, b"GET /latest.json HTTP/1.1")
-    assert targets == [expected, expected], targets
+    assert targets == [expected] * ORACLE.pair_size(), targets
     return 1
 
 
 def check_updater_commands(go_exe: str, pion_bin: Path, tmp: Path) -> int:
-    go_updater = tmp / ("go_updater_command.exe" if os.name == "nt" else "go_updater_command")
-    subprocess.check_call([go_exe, "build", "-o", str(go_updater), "./cmd/zan-updater"], cwd=UPDATER_DIR)
+    go_updater = ORACLE.program(
+        "zan-updater", tmp / ("go_updater_command.exe" if os.name == "nt" else "go_updater_command"),
+        lambda out: subprocess.check_call([go_exe, "build", "-o", str(out), "./cmd/zan-updater"], cwd=UPDATER_DIR),
+        stand_in=[pion_bin])
     profile = tmp / "command-profile"
     updates = profile / "updates"
     updates.mkdir(parents=True)
@@ -1011,7 +1436,7 @@ def check_updater_commands(go_exe: str, pion_bin: Path, tmp: Path) -> int:
         "lastCheckAt": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
         "deviceBucket": 0,
     }), encoding="utf-8")
-    for binary in (go_updater, pion_bin):
+    for binary in ORACLE.pair(go_updater, pion_bin):
         result = subprocess.run(
             [str(binary), "check", *user_data, "--startup-delay", "30s", "--bundle-dir", str(profile / "missing")],
             capture_output=True, timeout=5,
@@ -1185,6 +1610,13 @@ func setupOracle(args []string) bool {
 """, encoding="utf-8")
 
 
+def go_output(binary: Path, args: list) -> bytes:
+    """check_output for a Go program, from the recording when replaying."""
+    rc, out, err = run_bin(binary, [str(a) for a in args])
+    assert rc == 0, (args, rc, err)
+    return out
+
+
 def check_setup_core(go_bin: Path, pion_bin: Path, tmp: Path) -> int:
     cases = [
         (r"Zan-Setup.exe /S /D=D:\a\_temp\zan-smoke", ["/S", r"/D=D:\a\_temp\zan-smoke"]),
@@ -1198,7 +1630,7 @@ def check_setup_core(go_bin: Path, pion_bin: Path, tmp: Path) -> int:
     ]
     for raw, argv in cases:
         args = ["setup-args", raw, *argv]
-        expected = json.loads(subprocess.check_output([go_bin, *args]))
+        expected = json.loads(go_output(go_bin, args))
         actual = json.loads(subprocess.check_output([pion_bin, *args]))
         assert actual == {k: v for k, v in expected.items() if v is not False}, (args, expected, actual)
 
@@ -1212,7 +1644,7 @@ def check_setup_core(go_bin: Path, pion_bin: Path, tmp: Path) -> int:
     args = ["setup-owned", str(root)]
 
     def compare(active: str = "") -> None:
-        expected = json.loads(subprocess.check_output([go_bin, *args]))
+        expected = json.loads(go_output(go_bin, args))
         actual = json.loads(subprocess.check_output([pion_bin, *args]))
         for key in ["apps", "staging"]:
             assert sorted(actual.get(key, [])) == sorted(expected[key]), (expected, actual)
@@ -1226,8 +1658,9 @@ def check_setup_core(go_bin: Path, pion_bin: Path, tmp: Path) -> int:
         assert run_bin(binary, args)[0] == 1
     marker.write_text(json.dumps(strict), encoding="utf-8")
     compare()
-    with subprocess.Popen([go_bin, "setup-hold", root / (stage + ".lock")],
-                          stdin=subprocess.PIPE, stdout=subprocess.PIPE) as holder:
+    # Replaying, Go's lock protocol in Python holds the staging lock.
+    hold = [sys.executable, "-c", GO_LOCK_PROTOCOL, "setup-hold"] if ORACLE.golden else [go_bin, "setup-hold"]
+    with subprocess.Popen([*hold, root / (stage + ".lock")], stdin=subprocess.PIPE, stdout=subprocess.PIPE) as holder:
         try:
             assert holder.stdout.readline().strip() == b"ready"
             compare(stage)
@@ -1299,12 +1732,21 @@ pub fn main(w : World) -> Int {
         # Reuse the genuine Windows PE and signed uninstaller from the pack checks.
         shutil.copyfile(tmp / "sfx-win" / "zan-setup.exe", stub)
         shutil.copyfile(tmp / "sfx-win" / "Uninstall.exe", own)
+    # Windows installers are signed with a new certificate on every run, so
+    # there only Go's results are recorded, and a replay packs with Pion.
+    signed_anew = os.name == "nt"
     packages = []
     for label in ("unsigned", "signed"):
         exe = work / (label + ".exe")
         for name in ("chrome.exe", "ZanLauncher.exe", "zan-updater.exe", "zan.ico", "locales/en.pak"):
             (payload / name).write_bytes((name + label).encode())
-        subprocess.check_call([go_bin, "setup-pack-fixture", stub, ui, own if packages else "", payload, exe])
+        if signed_anew and ORACLE.golden:
+            subprocess.check_call([tmp / "pion-release" / "ZAN-RELEASE-TOOL.EXE", "setup-pack", "--stub", stub, "--ui", ui,
+                                   "--src", payload, "--version", "1.0.0", "--out", exe, *(["--uninstaller", own] if packages else [])],
+                                  stdout=subprocess.DEVNULL)
+        else:
+            with ORACLE.quiet(signed_anew):
+                go_output(go_bin, ["setup-pack-fixture", stub, ui, own if packages else "", payload, exe])
         if packages:
             if os.name == "nt":
                 subprocess.check_call(["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass",
@@ -1312,8 +1754,11 @@ pub fn main(w : World) -> Int {
             else:
                 exe.write_bytes(fake_sign(exe.read_bytes()))
         for idx, tool in enumerate((go_bin, binary)):
+            if idx == 0 and signed_anew and ORACLE.golden:
+                continue
             out = work / f"{label}-ui-{idx}"
-            subprocess.check_call([tool, "setup-ui", exe, out])
+            with ORACLE.quiet(signed_anew):
+                go_output(tool, ["setup-ui", exe, out])
             assert out.read_bytes() == ui.read_bytes()
         packages.append(exe)
 
@@ -1329,7 +1774,14 @@ pub fn main(w : World) -> Int {
                     if key in data:
                         data[key].sort()
             files[path.relative_to(root).as_posix()] = data
-        return files
+        # Comparable across runs: which uninstaller, digests, JSON without run paths.
+        roles = {stub.read_bytes(): "stub", own.read_bytes(): "own"}
+        return {name: roles.get(data) or hashlib.sha256(data).hexdigest() if isinstance(data, bytes)
+                else json.loads(ORACLE.norm(json.dumps(data))) for name, data in files.items()}
+
+    def engine(tool, pf, args):
+        result = ORACLE.run(tool, ["setup-engine", *args], timeout=60, stand_in=[binary])
+        return result.returncode, snapshot(pf / "Zan")
 
     # No inherited console or preloaded CANCEL. The parent waits for the first
     # complete line before releasing the worker on the same two pipes as the UI.
@@ -1351,16 +1803,22 @@ pub fn main(w : World) -> Int {
             for idx, tool in enumerate((go_bin, binary)):
                 pf = work / f"{scope}-{idx}"
                 pf.mkdir(exist_ok=True)
-                result = subprocess.run([tool, "setup-engine", packages[int(step > 0)], pf, scope, mode],
-                                        capture_output=True, timeout=60)
-                assert result.returncode == int(mode in ("cancel", "fail")), (scope, mode, result)
-                states.append(snapshot(pf / "Zan"))
+                args = [packages[int(step > 0)], pf, scope, mode]
+                if idx == 0 and signed_anew:
+                    def go_engine(tool=tool, pf=pf, args=args):
+                        with ORACLE.quiet():
+                            return engine(tool, pf, args)
+                    code, state = ORACLE.value(f"setup-engine:{scope}:{step}", go_engine)
+                else:
+                    code, state = engine(tool, pf, args)
+                assert code == int(mode in ("cancel", "fail")), (scope, mode, idx, code)
+                states.append(state)
             a, b = states
             assert a == b, (scope, mode, set(a) ^ set(b), [k for k in a.keys() & b.keys() if a[k] != b[k]])
             if mode in ("cancel", "fail"):
                 assert a == previous, (scope, mode, "partial replacement")
             elif mode == "install":
-                assert a["Uninstall.exe"] == (own if step else stub).read_bytes()
+                assert a["Uninstall.exe"] == ("own" if step else "stub"), a["Uninstall.exe"]
             else:
                 assert set(a) == {"Uninstall.exe"}, (scope, list(a))
             previous = a
@@ -1369,7 +1827,12 @@ pub fn main(w : World) -> Int {
     return checks
 
 
-def windows_delta_oracle(tmp: Path) -> Path:
+def windows_delta_oracle(tmp: Path, pion_bin: Path) -> Path:
+    return ORACLE.program("delta-oracle", tmp / "delta-oracle.exe", lambda out: build_windows_delta_oracle(tmp, out),
+                          stand_in=[pion_bin])
+
+
+def build_windows_delta_oracle(tmp: Path, binary: Path) -> None:
     mod = tmp / "machine-oracle"
     mod.mkdir()
     for name in ("go.mod", "go.sum"):
@@ -1392,9 +1855,48 @@ func main() {
 }
 """, encoding="utf-8")
     add_setup_oracle(mod)
-    binary = tmp / "delta-oracle.exe"
     subprocess.check_call(["go", "build", "-o", str(binary), "."], cwd=mod)
-    return binary
+
+
+RELAUNCH_TARGET_C = r"""
+#include <winsock2.h>
+#include <windows.h>
+#include <stdlib.h>
+#include <string.h>
+/* The relaunch target: sends its arguments to %ZAN_TEST_ADDR% as one JSON array. */
+int wmain(int argc, wchar_t **argv) {
+  static char addr[64], out[1 << 16], arg[1 << 15];
+  if (!GetEnvironmentVariableA("ZAN_TEST_ADDR", addr, sizeof addr)) return 2;
+  char *colon = strrchr(addr, ':');
+  if (!colon) return 2;
+  *colon = 0;
+  WSADATA wsa;
+  if (WSAStartup(MAKEWORD(2, 2), &wsa)) return 2;
+  SOCKET s = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+  struct sockaddr_in to = {0};
+  to.sin_family = AF_INET;
+  to.sin_port = htons((u_short)atoi(colon + 1));
+  to.sin_addr.s_addr = inet_addr(addr);
+  if (s == INVALID_SOCKET || connect(s, (struct sockaddr *)&to, sizeof to)) return 1;
+  size_t n = 0;
+  out[n++] = '[';
+  for (int i = 1; i < argc; i++) {
+    int len = WideCharToMultiByte(CP_UTF8, 0, argv[i], -1, arg, sizeof arg, NULL, NULL) - 1;
+    if (i > 1) out[n++] = ',';
+    out[n++] = '"';
+    for (int j = 0; j < len && n < sizeof out - 8; j++) {
+      if (arg[j] == '"' || arg[j] == '\\') out[n++] = '\\';
+      out[n++] = arg[j];
+    }
+    out[n++] = '"';
+  }
+  out[n++] = ']';
+  out[n++] = '\n';
+  send(s, out, (int)n, 0);
+  closesocket(s);
+  return 0;
+}
+"""
 
 
 def check_windows_commands(go_bin: Path, pion_bin: Path, tmp: Path) -> int:
@@ -1402,24 +1904,17 @@ def check_windows_commands(go_bin: Path, pion_bin: Path, tmp: Path) -> int:
     from ctypes import wintypes
 
     target = tmp / "Zan Launcher.exe"
-    source = tmp / "launcher.go"
-    source.write_text("""package main
-import ("encoding/json"; "net"; "os"; "time")
-func main() {
-    c, err := net.DialTimeout("tcp", os.Getenv("ZAN_TEST_ADDR"), 5*time.Second)
-    if err != nil { panic(err) }
-    defer c.Close()
-    if err := json.NewEncoder(c).Encode(os.Args[1:]); err != nil { panic(err) }
-}
-""", encoding="utf-8")
-    subprocess.check_call(["go", "build", "-o", str(target), str(source)], cwd=UPDATER_DIR)
+    source = tmp / "relaunch_target.c"
+    source.write_text(RELAUNCH_TARGET_C, encoding="utf-8")
+    subprocess.check_call([shutil.which("clang") or "clang", "-O1", "-D_CRT_SECURE_NO_WARNINGS",
+                           "-D_WINSOCK_DEPRECATED_NO_WARNINGS", str(source), "-lws2_32", "-o", str(target)])
     kernel = ctypes.WinDLL("kernel32", use_last_error=True)
     create = kernel.CreateFileW
     create.argtypes = (wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, wintypes.LPVOID,
                        wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE)
     create.restype = wintypes.HANDLE
     kernel.CloseHandle.argtypes = (wintypes.HANDLE,)
-    for binary in (go_bin, pion_bin):
+    for binary in ORACLE.pair(go_bin, pion_bin):
         profile = tmp / ("Windows profile " + binary.stem)
         _, data, prepare = shell_profile(profile)
         lock = profile / "lockfile"
@@ -1496,7 +1991,7 @@ func main() {
             assert rc == 1 and b"timed out waiting" in err, (rc, err)
     print("Windows relaunch in restricted Job and verify-boot crash, handoff and live PID passed")
     print("Windows verify-boot exit codes 0/20/1, machine-apply argument, PF64 and delta guards passed")
-    oracle = windows_delta_oracle(tmp)
+    oracle = windows_delta_oracle(tmp, pion_bin)
     return 21 + check_machine_delta_pair(oracle, pion_bin, tmp) + check_setup_core(oracle, pion_bin, tmp)
 
 
@@ -1584,6 +2079,7 @@ def prepared_shell(binary: Path, prepare: list[str]) -> tuple[Path, str]:
 def check_shell_lifecycle(go_bin: Path, pion_bin: Path, tmp: Path) -> int:
     dead = subprocess.Popen(["true"])
     dead.wait()
+    ORACLE.alias_arg(str(dead.pid), "{dead}")
     checks = 0
     outcomes: dict[str, list] = {}
 
@@ -1824,6 +2320,11 @@ def check_mac_signed_workflow(pion_bin: Path, live: Path, tmp: Path) -> int:
     return 4
 
 
+def run_umask(binary: Path, args: list[str]) -> subprocess.CompletedProcess:
+    """Run with umask 022, as a desktop session would."""
+    return ORACLE.run(binary, args, timeout=30, umask=0o022)
+
+
 def check_bundle_archives(go_bin: Path, pion_bin: Path, tmp: Path) -> int:
     checks = 0
     for format_name, platform in (("tar.gz", "darwin-arm64"), ("zip", "win32-x64")):
@@ -1846,10 +2347,7 @@ def check_bundle_archives(go_bin: Path, pion_bin: Path, tmp: Path) -> int:
             assert rc == 0 and (packer == go_bin or out == b""), (format_name, packed_by, err)
             for executable, label in ((go_bin, "go"), (pion_bin, "pion")):
                 result = tmp / f"{packed_by}-{label}-extract-{format_name}"
-                extracted = subprocess.run(
-                    [str(executable), "extract-archive", format_name, str(archive), str(result)],
-                    capture_output=True, umask=0o022, timeout=30,
-                )
+                extracted = run_umask(executable, ["extract-archive", format_name, str(archive), str(result)])
                 assert (extracted.returncode, extracted.stdout) == (0, b""), (format_name, packed_by, label, extracted.stderr)
                 assert (result / "empty").is_dir(), (format_name, packed_by, label)
                 assert (result / "zero").read_bytes() == b"", (format_name, packed_by, label)
@@ -1966,10 +2464,7 @@ def check_bundle_archives(go_bin: Path, pion_bin: Path, tmp: Path) -> int:
         archive.addfile(tool, io.BytesIO(b"tool"))
     for binary in (go_bin, pion_bin):
         dest = tmp / ("special-mode-" + binary.name)
-        result = subprocess.run(
-            [str(binary), "extract-archive", "tar.gz", str(special_mode), str(dest)],
-            capture_output=True, umask=0o022, timeout=30,
-        )
+        result = run_umask(binary, ["extract-archive", "tar.gz", str(special_mode), str(dest)])
         assert result.returncode == 0 and result.stdout == b"", (binary, result)
         mode = (dest / "tool").stat().st_mode & 0o7777
         assert mode == 0o755, (binary, oct(mode))
@@ -2038,19 +2533,20 @@ def check_pack_streaming(go_bin: Path, pion_bin: Path, tmp: Path) -> int:
 
 def check_release_tool(go_exe: str, pion_bin: Path, tmp: Path) -> int:
     """The Go and Pion `zan-release-tool` agree subcommand by subcommand."""
-    go_tool = tmp / "go-release" / "zan-release-tool"
-    subprocess.check_call([go_exe, "build", "-o", str(go_tool), "./cmd/zan-release-tool"], cwd=UPDATER_DIR)
     pion_tool = tmp / "pion-release" / "zan-release-tool"
     pion_tool.parent.mkdir()
     pion_tool.symlink_to(pion_bin)
+    go_tool = ORACLE.program(
+        "zan-release-tool", tmp / "go-release" / "zan-release-tool",
+        lambda out: subprocess.check_call([go_exe, "build", "-o", str(out), "./cmd/zan-release-tool"], cwd=UPDATER_DIR),
+        stand_in=[pion_tool])
     tools = (("go", go_tool), ("pion", pion_tool))
     root = tmp / "release-tool"
     root.mkdir()
     checks = 0
 
     def call(tool, args, env=None):
-        return subprocess.run([str(tool), *args], capture_output=True, timeout=300,
-                              env=None if env is None else {**os.environ, **env})
+        return ORACLE.run(tool, args, timeout=300, env=None if env is None else {**os.environ, **env})
 
     def both(args, env=None):
         return [call(tool, args, env) for _, tool in tools]
@@ -2097,8 +2593,12 @@ def check_release_tool(go_exe: str, pion_bin: Path, tmp: Path) -> int:
     for key_label, key in keys.items():
         outputs = []
         for label, tool in tools:
+            if ORACLE.golden and key_label == "pion":
+                # A fresh Pion key has no recording: signing twice still shows determinism.
+                tool = pion_tool
             out = root / f"signed-{key_label}-{label}" / "latest.json"
-            result = call(tool, ["build-manifest", "--in", str(fixed), "--out", str(out), "--priv-key-file", str(key)])
+            with ORACLE.quiet(key_label == "pion"):
+                result = call(tool, ["build-manifest", "--in", str(fixed), "--out", str(out), "--priv-key-file", str(key)])
             assert (result.returncode, result.stdout) == (0, b""), (label, result)
             outputs.append(out.read_bytes())
         assert outputs[0] == outputs[1], (key_label, outputs)
@@ -2149,7 +2649,7 @@ def check_release_tool(go_exe: str, pion_bin: Path, tmp: Path) -> int:
     shell = root / "shell"
     (shell / "assets").mkdir(parents=True)
     (shell / "index.html").write_text("<html></html>", encoding="utf-8")
-    (shell / "assets" / "app.js").write_bytes(random.Random(7).randbytes(70000))
+    (shell / "assets" / "app.js").write_bytes(random.Random(7).randbytes(16000))
     (shell / "assets" / "app.js").chmod(0o755)
     members = []
     for label, tool in tools:
@@ -2277,13 +2777,15 @@ def sfx_trailer(path: Path) -> dict:
 
 def check_setup_pack(go_exe: str, go_bin: Path, pion_bin: Path, tmp: Path) -> int:
     """Go `zan-setup-pack` and Pion `zan-release-tool setup-pack` pack and verify each other's installers."""
-    go_pack = tmp / "go-setup-pack" / "zan-setup-pack"
-    subprocess.check_call([go_exe, "build", "-o", str(go_pack), "./cmd/zan-setup-pack"], cwd=UPDATER_DIR)
     pion_tool = tmp / "pion-release" / "zan-release-tool"
+    go_pack = ORACLE.program(
+        "zan-setup-pack", tmp / "go-setup-pack" / "zan-setup-pack",
+        lambda out: subprocess.check_call([go_exe, "build", "-o", str(out), "./cmd/zan-setup-pack"], cwd=UPDATER_DIR),
+        stand_in=[pion_tool, "setup-pack"])
     root = tmp / "setup-pack"
     src = root / "src"
     (src / "Application" / "locales").mkdir(parents=True)
-    (src / "Application" / "chrome.exe").write_bytes(random.Random(3).randbytes(300000))
+    (src / "Application" / "chrome.exe").write_bytes(random.Random(3).randbytes(12000))
     (src / "Application" / "locales" / "en-US.pak").write_bytes(b"strings" * 1000)
     (src / "Application" / "empty.bin").write_bytes(b"")
     # Compresses well, so the declared size exceeds the installer's own size.
@@ -2292,13 +2794,13 @@ def check_setup_pack(go_exe: str, go_bin: Path, pion_bin: Path, tmp: Path) -> in
     stub = root / "stub.exe"
     stub.write_bytes(bytes(fake_pe(8192)))
     ui = root / "ui.exe"
-    ui.write_bytes(random.Random(4).randbytes(50000) + b"ui" * 20000)
+    ui.write_bytes(random.Random(4).randbytes(6000) + b"ui" * 20000)
     signed_uninstaller = root / "Uninstall.exe"
     signed_uninstaller.write_bytes(fake_sign(bytes(fake_pe())))
     checks = 0
 
     def go_run(args):
-        return subprocess.run([str(go_pack), *args], capture_output=True, timeout=300)
+        return ORACLE.run(go_pack, args, timeout=300)
 
     def pion_run(args):
         return subprocess.run([str(pion_tool), "setup-pack", *args], capture_output=True, timeout=300)
@@ -2334,7 +2836,11 @@ def check_setup_pack(go_exe: str, go_bin: Path, pion_bin: Path, tmp: Path) -> in
         assert run_bin(go_bin, ["sfx-extract", str(installer), str(out)])[0] == 0, label
         hashes = [run_bin(go_bin, ["tree-hash", str(root_dir), "win32-x64"]) for root_dir in (src, out)]
         assert hashes[0][0] == 0 and hashes[0] == hashes[1], (label, hashes)
-        checks += 2
+        # Pion's installer engine unpacks the same tree.
+        pion_out = root / f"pion-extract-{label}"
+        assert run_bin(pion_bin, ["sfx-extract", str(installer), str(pion_out)]) == (0, b"", b""), label
+        assert run_bin(pion_bin, ["tree-hash", str(pion_out), "win32-x64"]) == hashes[0], label
+        checks += 3
 
     # Signing: a signed installer must carry its own signed Uninstall.exe.
     for label in ("go", "pion"):
@@ -2503,29 +3009,32 @@ def pe_identity(path: Path) -> dict:
         while version[end:end + 2] != b"\0\0":
             end += 2
         strings[key] = version[at:end].decode("utf-16-le")
-    return {"icons": sorted(res.get(3, [])), "group": res[14][0], "strings": strings,
-            "versions": struct.unpack_from("<4I", version, fixed + 8)}
+    return {"icons": sorted(hashlib.sha256(icon).hexdigest() for icon in res.get(3, [])), "group": res[14][0].hex(),
+            "strings": strings, "versions": list(struct.unpack_from("<4I", version, fixed + 8))}
 
 
 def check_windows_launcher_resources(pion_launcher: Path, release_launcher: Path, tmp: Path) -> int:
     """Pion launchers carry the Zan icon and VERSIONINFO Go's winres writes, and stay valid once signed."""
     ico = (UPDATER_DIR / "pion/res/zan.ico").read_bytes()
-    images = sorted(ico[o:o + n] for n, o in (struct.unpack_from("<II", ico, 6 + 16 * i + 8)
-                                              for i in range(struct.unpack_from("<H", ico, 4)[0])))
+    images = sorted(hashlib.sha256(ico[o:o + n]).hexdigest() for n, o in (struct.unpack_from("<II", ico, 6 + 16 * i + 8)
+                                                                          for i in range(struct.unpack_from("<H", ico, 4)[0])))
     version = "1.2.3-rc.1"
     go_launcher = tmp / "go-resources" / "ZanLauncher.exe"
     helper = (UPDATER_DIR.parent / "scripts/release/win-go-build.mjs").as_uri()
-    subprocess.check_call(["node", "--input-type=module", "-e",
-                           f"import {{ buildWinGoExe }} from {json.dumps(helper)};"
-                           "buildWinGoExe({ pkg: './cmd/zan-launcher', out: process.argv[1], ldflags: '-H=windowsgui -s -w',"
-                           " version: process.argv[2], description: 'Zan', filename: 'ZanLauncher.exe' });",
-                           str(go_launcher), version])
-    expected = pe_identity(go_launcher)
+
+    def go_identity():
+        subprocess.check_call(["node", "--input-type=module", "-e",
+                               f"import {{ buildWinGoExe }} from {json.dumps(helper)};"
+                               "buildWinGoExe({ pkg: './cmd/zan-launcher', out: process.argv[1], ldflags: '-H=windowsgui -s -w',"
+                               " version: process.argv[2], description: 'Zan', filename: 'ZanLauncher.exe' });",
+                               str(go_launcher), version])
+        return pe_identity(go_launcher)
+    expected = ORACLE.value("go-launcher-identity", go_identity)
     assert expected["icons"] == images and expected["strings"]["FileVersion"] == version, expected["strings"]
     released = pe_identity(release_launcher)
     assert released == expected, ("Pion and Go launcher identity", released["strings"], expected["strings"])
     default = pe_identity(pion_launcher)
-    assert default["icons"] == images and default["versions"] == (0, 0, 0, 0), default["versions"]
+    assert default["icons"] == images and default["versions"] == [0, 0, 0, 0], default["versions"]
     assert default["strings"] == {**expected["strings"], "FileVersion": "0.0.0", "ProductVersion": "0.0.0"}
 
     signed = tmp / "signed" / "ZanLauncher.exe"
@@ -2560,8 +3069,10 @@ def check_windows_launcher(go_exe: str, pion_launcher: Path, tmp: Path) -> int:
     root.mkdir()
     fake = build_fake_process(root)
     go_launcher = root / "go-build" / "ZanLauncher.exe"
-    subprocess.check_call([go_exe, "build", "-ldflags", "-H=windowsgui", "-o", str(go_launcher), "./cmd/zan-launcher"], cwd=UPDATER_DIR)
-    assert pe_subsystem(pion_launcher) == 2 and pe_subsystem(go_launcher) == 2, "GUI subsystem, no console window"
+    if not ORACLE.golden:
+        subprocess.check_call([go_exe, "build", "-ldflags", "-H=windowsgui", "-o", str(go_launcher), "./cmd/zan-launcher"], cwd=UPDATER_DIR)
+    go_subsystem = ORACLE.value("go-launcher-subsystem", lambda: pe_subsystem(go_launcher))
+    assert pe_subsystem(pion_launcher) == 2 and go_subsystem == 2, "GUI subsystem, no console window"
     checks = 1
 
     def layout(base: Path, launcher: Path, chrome: bool = True, pending: bool = False, pointer: str = "app-0.5.5") -> Path:
@@ -2602,7 +3113,7 @@ def check_windows_launcher(go_exe: str, pion_launcher: Path, tmp: Path) -> int:
         time.sleep(0.5)
         lines = log.read_text(encoding="utf-8").splitlines() if log.exists() else []
         normal = sorted(re.sub(r"--pid \d+", "--pid N", line.replace(str(base), "<base>")) for line in lines)
-        return result.returncode, normal
+        return [result.returncode, normal]
 
     cases = [
         ("plain", {}, {}, "--flag", 2, 0),
@@ -2618,8 +3129,11 @@ def check_windows_launcher(go_exe: str, pion_launcher: Path, tmp: Path) -> int:
         outcomes = []
         for label, launcher in (("go", go_launcher), ("pion", pion_launcher)):
             base = root / f"{name}-{label}"
-            layout(base, launcher, **shape)
-            outcomes.append(launch(label, base, tail, env, lines))
+
+            def run(base=base, launcher=launcher, label=label):
+                layout(base, launcher, **shape)
+                return launch(label, base, tail, env, lines)
+            outcomes.append(ORACLE.value(f"launch:{name}", run) if label == "go" else run())
         (go_code, go_lines), (pion_code, pion_lines) = outcomes
         assert go_code == pion_code == code, (name, outcomes)
         assert go_lines == pion_lines and len(pion_lines) == lines, (name, outcomes)
@@ -2702,7 +3216,83 @@ def check_windows_legacy_cleanup(pion_bin: Path, tmp: Path) -> int:
     return 2
 
 
-def check_windows_setup_host(go_exe: str, binary: Path, machine: Path, tmp: Path) -> int:
+SETUP_UI_C = r"""
+#include <windows.h>
+#include <stdlib.h>
+#include <stdio.h>
+#include <string.h>
+/* The embedded Setup UI fixture. As ZanLauncher.exe it records a launch; as the
+   UI it checks the install environment, runs the pipe worker and records its output. */
+static char *utf8(const wchar_t *s) {
+  int n = WideCharToMultiByte(CP_UTF8, 0, s, -1, NULL, 0, NULL, NULL);
+  char *out = (char *)malloc(n);
+  WideCharToMultiByte(CP_UTF8, 0, s, -1, out, n, NULL, NULL);
+  return out;
+}
+static const wchar_t *env(const wchar_t *name) {
+  static wchar_t values[8][32768];
+  static int next;
+  wchar_t *value = values[next++ % 8];
+  if (!GetEnvironmentVariableW(name, value, 32768)) value[0] = 0;
+  return value;
+}
+static void record(const wchar_t *path, const char *a, const char *b, DWORD blen) {
+  HANDLE h = CreateFileW(path, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, 0, NULL);
+  DWORD written;
+  if (h == INVALID_HANDLE_VALUE) return;
+  WriteFile(h, a, (DWORD)strlen(a), &written, NULL);
+  if (b) WriteFile(h, b, blen, &written, NULL);
+  CloseHandle(h);
+}
+int WINAPI wWinMain(HINSTANCE inst, HINSTANCE prev, PWSTR args, int show) {
+  static wchar_t exe[32768], line[65536] = {0};
+  static char out[1 << 16];
+  GetModuleFileNameW(NULL, exe, 32768);
+  const wchar_t *base = wcsrchr(exe, L'\\');
+  if (_wcsicmp(base ? base + 1 : exe, L"ZanLauncher.exe") == 0) {
+    record(env(L"LAUNCH_RECORD"), "launch", NULL, 0);
+    return 0;
+  }
+  const wchar_t *root = env(L"ZAN_INSTALL_DIR");
+  if (wcscmp(env(L"ZAN_INSTALL_VERSION"), L"1.2.3") || wcscmp(env(L"ZAN_INSTALL_DESKTOP"), L"0") ||
+      wcscmp(env(L"ZAN_INSTALL_DEFAULT_BROWSER"), L"0") || wcscmp(env(L"ZAN_INSTALL_SCOPE"), L"user")) return 2;
+  _snwprintf(line, 65535, L"\"%ls\" --install-pipe \"--dir=%ls\" --no-desktop", env(L"ZAN_INSTALL_ENGINE"), root);
+  SECURITY_ATTRIBUTES sa = {sizeof sa, NULL, TRUE};
+  HANDLE in_r, in_w, out_r, out_w;
+  CreatePipe(&in_r, &in_w, &sa, 0);
+  CreatePipe(&out_r, &out_w, &sa, 0);
+  SetHandleInformation(in_w, HANDLE_FLAG_INHERIT, 0);
+  SetHandleInformation(out_r, HANDLE_FLAG_INHERIT, 0);
+  STARTUPINFOW si = {sizeof si};
+  si.dwFlags = STARTF_USESTDHANDLES;
+  si.hStdInput = in_r;
+  si.hStdOutput = out_w;
+  si.hStdError = GetStdHandle(STD_ERROR_HANDLE);
+  PROCESS_INFORMATION pi;
+  if (!CreateProcessW(NULL, line, NULL, NULL, TRUE, 0, NULL, NULL, &si, &pi)) return 3;
+  CloseHandle(in_r);
+  CloseHandle(in_w); /* empty stdin */
+  CloseHandle(out_w);
+  DWORD n = 0, got;
+  while (n < sizeof out && ReadFile(out_r, out + n, (DWORD)(sizeof out - n), &got, NULL) && got) n += got;
+  WaitForSingleObject(pi.hProcess, INFINITE);
+  DWORD code = 1;
+  GetExitCodeProcess(pi.hProcess, &code);
+  char *head = utf8(exe), *done_root = utf8(root);
+  size_t head_len = strlen(head);
+  char *first = (char *)malloc(head_len + 2);
+  memcpy(first, head, head_len);
+  memcpy(first + head_len, "\n", 2);
+  record(env(L"UI_RECORD"), first, out, n);
+  char done[65536];
+  size_t len = (size_t)_snprintf(done, sizeof done - 1, "DONE\t%s\n", done_root);
+  if (code != 0 || n < len || memcmp(out + n - len, done, len)) return 3;
+  return 0;
+}
+"""
+
+
+def check_windows_setup_host(binary: Path, machine: Path, tmp: Path) -> int:
     """Use actual GUI stubs. Only the disposable runner's user install is activated."""
     import winreg
 
@@ -2731,29 +3321,11 @@ def check_windows_setup_host(go_exe: str, binary: Path, machine: Path, tmp: Path
     assert not root.exists()
     # The interactive parent must start only the verified UI. Its child in
     # turn launches the real pipe worker and waits for both DONE and exit 0.
-    ui_src = work / "ui.go"
-    ui_src.write_text(r'''package main
-import ("os"; "os/exec"; "path/filepath"; "strings"; "bytes")
-func main() {
-    get := os.Getenv
-    if filepath.Base(os.Args[0]) == "ZanLauncher.exe" {
-        os.WriteFile(get("LAUNCH_RECORD"), []byte("launch"), 0600)
-        return
-    }
-    exe, _ := os.Executable()
-    root := get("ZAN_INSTALL_DIR")
-    if get("ZAN_INSTALL_VERSION") != "1.2.3" || get("ZAN_INSTALL_DESKTOP") != "0" ||
-       get("ZAN_INSTALL_DEFAULT_BROWSER") != "0" || get("ZAN_INSTALL_SCOPE") != "user" { os.Exit(2) }
-    cmd := exec.Command(get("ZAN_INSTALL_ENGINE"), "--install-pipe", "--dir="+root, "--no-desktop")
-    cmd.Stdin = strings.NewReader("")
-    var out bytes.Buffer
-    cmd.Stdout = &out
-    err := cmd.Run()
-    os.WriteFile(get("UI_RECORD"), []byte(exe+"\n"+out.String()), 0600)
-    if err != nil || !strings.HasSuffix(out.String(), "DONE\t"+root+"\n") { os.Exit(3) }
-}''', encoding="utf-8")
+    ui_src = work / "ui.c"
+    ui_src.write_text(SETUP_UI_C, encoding="utf-8")
     ui = work / "ui.exe"
-    subprocess.check_call([go_exe, "build", "-ldflags", "-H=windowsgui -s -w", "-o", ui, ui_src], cwd=work)
+    subprocess.check_call([shutil.which("clang") or "clang", "-O1", "-D_CRT_SECURE_NO_WARNINGS", str(ui_src),
+                           "-Xlinker", "/subsystem:windows", "-o", str(ui)])
     env.update(UI_RECORD=str(work / "record"), LAUNCH_RECORD=str(work / "launched"))
     shutil.copyfile(ui, payload / "ZanLauncher.exe")
     (payload / "chrome.exe").write_bytes(b"chrome")
@@ -2825,13 +3397,15 @@ func main() {
 
 def check_windows_release_tool(go_exe: str, pion_bin: Path, tmp: Path) -> int:
     """On Windows the release tool is chosen by an `.exe` name in any letter case."""
-    go_tool = tmp / "go-release" / "zan-release-tool.exe"
-    subprocess.check_call([go_exe, "build", "-o", str(go_tool), "./cmd/zan-release-tool"], cwd=UPDATER_DIR)
     pion_tool = tmp / "pion-release" / "ZAN-RELEASE-TOOL.EXE"
     pion_tool.parent.mkdir()
     shutil.copyfile(pion_bin, pion_tool)
+    go_tool = ORACLE.program(
+        "zan-release-tool", tmp / "go-release" / "zan-release-tool.exe",
+        lambda out: subprocess.check_call([go_exe, "build", "-o", str(out), "./cmd/zan-release-tool"], cwd=UPDATER_DIR),
+        stand_in=[pion_tool])
     tools = (go_tool, pion_tool)
-    run = lambda tool, args: subprocess.run([str(tool), *args], capture_output=True, timeout=300)
+    run = lambda tool, args: ORACLE.run(tool, args, timeout=300)
     snapshot = PION_PKG_DIR / "testdata" / "production-v0.5.4.json"
     results = [run(tool, ["verify-envelope", "--in", str(snapshot), "--allow-expired"]) for tool in tools]
     assert [r.returncode for r in results] == [0, 0] and results[0].stdout == results[1].stdout, results
@@ -2864,8 +3438,13 @@ def check_windows_setup_pack(go_exe: str, go_tool: Path, pion_tool: Path, tmp: P
     root = tmp / "sfx-win"
     stub = root / "zan-setup.exe"
     go_pack = root / "zan-setup-pack.exe"
-    subprocess.check_call([go_exe, "build", "-ldflags", "-H=windowsgui -s -w", "-o", str(stub), "./cmd/zan-setup"], cwd=UPDATER_DIR)
-    subprocess.check_call([go_exe, "build", "-o", str(go_pack), "./cmd/zan-setup-pack"], cwd=UPDATER_DIR)
+    if ORACLE.golden:
+        # No Go stub: any real, unsigned PE carries the installer.
+        root.mkdir()
+        shutil.copyfile(pion_tool, stub)
+    else:
+        subprocess.check_call([go_exe, "build", "-ldflags", "-H=windowsgui -s -w", "-o", str(stub), "./cmd/zan-setup"], cwd=UPDATER_DIR)
+        subprocess.check_call([go_exe, "build", "-o", str(go_pack), "./cmd/zan-setup-pack"], cwd=UPDATER_DIR)
     src = root / "src" / "Application"
     src.mkdir(parents=True)
     (src / "chrome.exe").write_bytes(random.Random(9).randbytes(200000))
@@ -2881,6 +3460,21 @@ def check_windows_setup_pack(go_exe: str, go_tool: Path, pion_tool: Path, tmp: P
     sign(uninstaller)
     tools = {"go": [str(go_pack)], "pion": [str(pion_tool), "setup-pack"]}
     checks = 0
+    if ORACLE.golden:
+        # Signatures are new on every run, so nothing of Go's applies: Pion packs, verifies,
+        # and refuses a signed installer whose Uninstall.exe is not signed.
+        for kind, extra in (("own", ["--uninstaller", str(uninstaller)]), ("plain", [])):
+            out = root / f"pion-{kind}.exe"
+            pack = [*tools["pion"], "--stub", str(stub), "--src", str(src.parent), "--version", "0.5.6", "--out", str(out), *extra]
+            assert subprocess.run(pack, capture_output=True, timeout=300).returncode == 0, kind
+            unsigned = subprocess.run([*tools["pion"], "--verify", str(out)], capture_output=True, timeout=300)
+            assert unsigned.returncode == 0 and b"signed=false" in unsigned.stdout, (kind, unsigned)
+            sign(out)
+            signed = subprocess.run([*tools["pion"], "--verify", str(out), "--require-signature"], capture_output=True, timeout=300)
+            assert (signed.returncode == 0) == (kind == "own"), (kind, signed)
+            assert kind == "plain" or b"signed=true" in signed.stdout, signed
+            checks += 2
+        return checks
     for label, cmd in tools.items():
         out = root / f"{label}.exe"
         result = subprocess.run([*cmd, "--stub", str(stub), "--src", str(src.parent), "--version", "0.5.6", "--out", str(out),
@@ -2972,7 +3566,7 @@ def check_shifted_delta_sizes(go_bin: Path, pion_bin: Path, tmp: Path) -> int:
     old.mkdir()
     source = random.Random(92018).randbytes(6 * 1024 * 1024)
     (old / "image").write_bytes(source)
-    shifts = (4096, 16384, 65536, -65536)
+    shifts = (4096, 16384, 28672, -65536)
     targets = {}
     for shift in shifts:
         new = tmp / f"shift-new-{shift}"
@@ -3018,6 +3612,31 @@ def check_shifted_delta_sizes(go_bin: Path, pion_bin: Path, tmp: Path) -> int:
     return checks
 
 
+def go_oracle_module(tmp: Path) -> Path:
+    """The Go oracle's module: the real updater packages plus the oracle commands."""
+    mod_root = tmp / "updater_mod"
+    mod_root.mkdir()
+    for name in ("go.mod", "go.sum"):
+        src = UPDATER_DIR / name
+        if src.exists():
+            os.symlink(src, mod_root / name)
+    oracle_internal = mod_root / "internal"
+    oracle_internal.mkdir()
+    for src in (UPDATER_DIR / "internal").iterdir():
+        if src.name == "client":
+            shutil.copytree(src, oracle_internal / src.name, symlinks=True)
+        else:
+            os.symlink(src, oracle_internal / src.name)
+    (oracle_internal / "client" / "parity_export.go").write_text(GO_CLIENT_ORACLE, encoding="utf-8")
+    oracle_pkg = mod_root / "cmd" / "parity-oracle"
+    oracle_pkg.mkdir(parents=True)
+    shutil.copy2(UPDATER_DIR / "cmd/zan-launcher/resolve.go", oracle_pkg / "resolve.go")
+    add_setup_oracle(oracle_pkg)
+    (oracle_pkg / "main.go").write_text(GO_ORACLE_MAIN, encoding="utf-8")
+    (oracle_pkg / "archive.go").write_text(GO_ARCHIVE_ORACLE, encoding="utf-8")
+    return mod_root
+
+
 def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--pion-bin", help="Prebuilt pure-Pion zan_updater_core binary")
@@ -3026,15 +3645,26 @@ def main() -> None:
     ap.add_argument("--launcher-bin", help="Prebuilt Pion ZanLauncher.exe (Windows)")
     ap.add_argument("--launcher-release-bin", help="Pion ZanLauncher.exe built by win-pion-build.mjs as 1.2.3-rc.1")
     ap.add_argument("--live", action="store_true", help="Also check the current production envelope")
+    mode = ap.add_mutually_exclusive_group()
+    mode.add_argument("--record", action="store_true", help="Run Go and save its results in testdata/go-oracle")
+    mode.add_argument("--golden", action="store_true", help="Compare Pion with the saved Go results; no Go needed")
     args = ap.parse_args()
 
-    go_exe = shutil.which("go")
-    if not go_exe:
-        raise SystemExit("ERROR: `go` not found in PATH")
+    go_exe = None
+    if not args.golden:
+        go_exe = shutil.which("go")
+        if not go_exe:
+            raise SystemExit("ERROR: `go` not found in PATH")
 
     # The executor exits first, so background checks finish before cleanup.
     with tempfile.TemporaryDirectory(prefix="zan_updater_pion_parity_") as td, ThreadPoolExecutor(3) as background:
         tmp = Path(td)
+        global ORACLE
+        folder = ORACLE_DIR / ("windows" if os.name == "nt" else "posix")
+        ORACLE = Oracle("record" if args.record else "golden" if args.golden else "live", folder, tmp)
+        ORACLE.alias(str(ROOT), "{root}")
+        ORACLE.alias_arg(str(os.getpid()), "{pid}")
+        ORACLE.alias(f"host-{os.getpid()}", "host-{pid}")
         if os.name == "nt":
             # Unix oracle cases use symlinks, POSIX signals and select on pipes.
             # Exercise the actual Windows Go and Pion executables instead.
@@ -3053,31 +3683,13 @@ def main() -> None:
             checks += check_setup_engine(tmp / "delta-oracle.exe", tmp)
             if not args.setup_bin or not args.machine_setup_bin:
                 ap.error("Windows Setup parity requires --setup-bin and --machine-setup-bin")
-            checks += check_windows_setup_host(go_exe, Path(args.setup_bin).resolve(), Path(args.machine_setup_bin).resolve(), tmp)
-            print(f"Windows updater parity: {checks} passed")
+            checks += check_windows_setup_host(Path(args.setup_bin).resolve(), Path(args.machine_setup_bin).resolve(), tmp)
+            ORACLE.save()
+            print(f"{'PION_ORACLE_PASS' if ORACLE.golden else 'Windows updater parity:'} checks={checks}")
             return
-        mod_root = tmp / "updater_mod"
-        mod_root.mkdir()
-        for name in ("go.mod", "go.sum"):
-            src = UPDATER_DIR / name
-            if src.exists():
-                os.symlink(src, mod_root / name)
-        oracle_internal = mod_root / "internal"
-        oracle_internal.mkdir()
-        for src in (UPDATER_DIR / "internal").iterdir():
-            if src.name == "client":
-                shutil.copytree(src, oracle_internal / src.name, symlinks=True)
-            else:
-                os.symlink(src, oracle_internal / src.name)
-        (oracle_internal / "client" / "parity_export.go").write_text(GO_CLIENT_ORACLE, encoding="utf-8")
-        oracle_pkg = mod_root / "cmd" / "parity-oracle"
-        oracle_pkg.mkdir(parents=True)
-        shutil.copy2(UPDATER_DIR / "cmd/zan-launcher/resolve.go", oracle_pkg / "resolve.go")
-        add_setup_oracle(oracle_pkg)
-        (oracle_pkg / "main.go").write_text(GO_ORACLE_MAIN, encoding="utf-8")
-        (oracle_pkg / "archive.go").write_text(GO_ARCHIVE_ORACLE, encoding="utf-8")
+        mod_root = None if ORACLE.golden else go_oracle_module(tmp)
         go_bin = tmp / "go_oracle_bin"
-        builds = [lambda: subprocess.check_call(
+        builds = [] if ORACLE.golden else [lambda: subprocess.check_call(
             [go_exe, "build", "-o", str(go_bin), "./cmd/parity-oracle"], cwd=str(mod_root),
         )]
 
@@ -3088,6 +3700,7 @@ def main() -> None:
             pion_bin = tmp / "pion_updater_bin"
             builds.append(lambda: subprocess.check_call([pionc, "build", str(PION_PKG_DIR), "-o", str(pion_bin)]))
         run_concurrently(builds)
+        ORACLE.program("oracle", go_bin, stand_in=[pion_bin])
 
         # Transport retry backoff and the CPU-bound shifted deltas overlap the
         # serial matrices below. Each group has its own directory, so temp-file
@@ -3270,7 +3883,7 @@ def main() -> None:
                 live.write_bytes(response.read(1024 * 1024 + 1))
             if live.stat().st_size > 1024 * 1024:
                 raise AssertionError("production envelope is larger than 1 MiB")
-            checks += check_production_envelope(go_bin, pion_bin, live, tmp)
+            checks += check_production_envelope(go_bin, pion_bin, live, tmp, literal=ORACLE.mode != "live")
             checks += check_mac_signed_workflow(pion_bin, live, tmp)
         checks += check_tree_hashes(go_bin, pion_bin, tmp)
         checks += check_updater_locks(go_bin, pion_bin, tmp)
@@ -3514,7 +4127,9 @@ def main() -> None:
         checks += 3
 
         checks += sum(future.result() for future in background_checks)
-        print(f"GO_PION_PARITY_PASS checks={checks} policy_only_checks={policy_checks} "
+        ORACLE.save()
+        tag = "PION_ORACLE_PASS" if ORACLE.golden else "GO_PION_PARITY_PASS"
+        print(f"{tag} checks={checks} policy_only_checks={policy_checks} "
               f"ed25519_in_pion=true live={args.live}")
 
 
