@@ -490,13 +490,23 @@ static void rail_receipts(void) {
   api->retire(d, 0);
   uint64_t fourth = api->request(1);
   ZanRemoteLease e = rail_frame();
-  api->retire(e, 0);
+  assert(fourth && frame.ticket == fourth);
+  api->retire(e, 1);  // A canceled submission leaves the request for the next frame.
   assert(!api->presented(e));
   ZanRemoteLease f = rail_frame();
-  assert(api->presented(f) == fourth);
+  assert(frame.ticket == fourth && api->presented(f) == fourth);
   api->retire(f, 0);
+  uint64_t fifth = api->request(1);
+  ZanRemoteLease g = rail_frame();
+  assert(fifth && frame.ticket == fifth);
+  api->retire(g, 0);  // Scanout feedback can arrive after the encoding slot is released.
+  assert(api->presented(g) == fifth && !api->presented(g));
+  uint64_t sixth = api->request(1);
+  ZanRemoteLease h = rail_frame();
+  assert(sixth && frame.ticket == sixth);
+  api->retire(h, 0);
   api->detach(1);
-  assert(!api->presented(f));
+  assert(!api->presented(h));
   puts("REMOTE_RAIL_OK click-through, cancel, replacement, replay, late and duplicate feedback");
 }
 

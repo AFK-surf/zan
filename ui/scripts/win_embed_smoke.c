@@ -484,19 +484,14 @@ static void wait_card_settled(HWND parent, int r, zan_invar_tick_fn tick, DWORD 
          (unsigned long)(GetTickCount() - start), (unsigned long)prev);
 }
 
-// The r x r top-left corner over each parent color: how much of the parent shows through each pixel (percent).
-// Invar run switch `name` set (NULL: cleared) as INVAR_<name>, and under its old name too: the Invar ui/deps.env pins
-// may predate the rename and read only that one (TODO: drop the old name at the next Invar pin bump).
 static void set_switch(const wchar_t* name, const wchar_t* value) {
-  const wchar_t* prefixes[2] = {L"INVAR_", L"MBUI_"};
-  for (int i = 0; i < 2; i++) {
-    wchar_t key[64];
-    _snwprintf(key, 64, L"%ls%ls", prefixes[i], name);
-    key[63] = 0;
-    SetEnvironmentVariableW(key, value);
-  }
+  wchar_t key[64];
+  _snwprintf(key, 64, L"INVAR_%ls", name);
+  key[63] = 0;
+  SetEnvironmentVariableW(key, value);
 }
 
+// The r x r top-left corner over each parent color: how much of the parent shows through each pixel (percent).
 static CornerLook sample_corner(const char* label, HWND parent, int r, zan_invar_tick_fn tick) {
   static COLORREF px[2][64 * 64];
   CornerLook look = {0};
