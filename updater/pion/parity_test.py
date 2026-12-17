@@ -1651,6 +1651,246 @@ def check_pack_streaming(go_bin: Path, pion_bin: Path, tmp: Path) -> int:
         archive.unlink()
     return 2
 
+
+def check_release_tool(go_exe: str, pion_bin: Path, tmp: Path) -> int:
+    """The Go and Pion `zan-release-tool` agree subcommand by subcommand."""
+    go_tool = tmp / "go-release" / "zan-release-tool"
+    subprocess.check_call([go_exe, "build", "-o", str(go_tool), "./cmd/zan-release-tool"], cwd=UPDATER_DIR)
+    pion_tool = tmp / "pion-release" / "zan-release-tool"
+    pion_tool.parent.mkdir()
+    pion_tool.symlink_to(pion_bin)
+    tools = (("go", go_tool), ("pion", pion_tool))
+    root = tmp / "release-tool"
+    root.mkdir()
+    checks = 0
+
+    def call(tool, args, env=None):
+        return subprocess.run([str(tool), *args], capture_output=True, timeout=300,
+                              env=None if env is None else {**os.environ, **env})
+
+    def both(args, env=None):
+        return [call(tool, args, env) for _, tool in tools]
+
+    # Usage errors exit 2; command errors exit 1 with the same message.
+    for args, code in (([], 2), (["no-such"], 2), (["tree-hash", "--bogus"], 2), (["tree-hash"], 1),
+                       (["delta", "--old-dir", "a"], 1),
+                       (["extract-archive", "--archive", "a.rar", "--out-dir", str(root / "x")], 1)):
+        results = both(args)
+        assert [r.returncode for r in results] == [code, code] and not any(r.stdout for r in results), (args, results)
+        if code == 1:
+            assert results[0].stderr == results[1].stderr, (args, results)
+        checks += 1
+
+    # Keys from either tool are 64-byte Ed25519 keys whose public half is printed.
+    keys = {}
+    for label, tool in tools:
+        path = root / f"keys-{label}" / "release.key"
+        result = call(tool, ["keygen", "--out-priv", str(path), "--key-id", "zan-rel-test"])
+        assert result.returncode == 0, (label, result)
+        printed = json.loads(result.stdout)
+        private = base64.b64decode(path.read_text())
+        assert sorted(printed) == ["keyId", "privPath", "publicKey"] and printed["keyId"] == "zan-rel-test"
+        assert len(private) == 64 and base64.b64decode(printed["publicKey"]) == private[32:], label
+        assert path.stat().st_mode & 0o777 == 0o600, label
+        keys[label] = path
+    checks += 1
+
+    # Signing is deterministic: the same manifest and key give identical envelopes.
+    manifest = {
+        "version": "0.5.5", "engineVersion": "0.5.5-m160", "minBinaryVersion": "0.5.0",
+        "publishedAt": "2026-12-16T12:00:00Z", "expiresAt": "2027-01-15T12:00:00Z", "rolloutPercent": 0,
+        "platforms": {"darwin-arm64": {
+            "installer": {"url": "releases/0.5.5/Zan.dmg", "sha256": "a" * 64, "size": 3},
+            "archive": {"url": "releases/0.5.5/Zan.tar.gz", "sha256": "b" * 64, "size": 2},
+            "treeSha256": "c" * 64,
+        }},
+    }
+    fixed = root / "fixed.json"
+    fixed.write_text(json.dumps(manifest), encoding="utf-8")
+    loose = root / "loose.json"
+    loose.write_text(json.dumps({k: v for k, v in manifest.items()
+                                 if k not in ("publishedAt", "expiresAt", "rolloutPercent")}), encoding="utf-8")
+    for key_label, key in keys.items():
+        outputs = []
+        for label, tool in tools:
+            out = root / f"signed-{key_label}-{label}" / "latest.json"
+            result = call(tool, ["build-manifest", "--in", str(fixed), "--out", str(out), "--priv-key-file", str(key)])
+            assert (result.returncode, result.stdout) == (0, b""), (label, result)
+            outputs.append(out.read_bytes())
+        assert outputs[0] == outputs[1], (key_label, outputs)
+        checks += 1
+    secret = base64.b64encode(base64.b64decode(keys["go"].read_text())[:32]).decode()
+    signed = []
+    for label, tool in tools:
+        out = root / f"env-{label}.json"
+        result = call(tool, ["build-manifest", "--in", str(loose), "--out", str(out), "--ttl-days", "3"],
+                      env={"ZAN_UPDATE_SIGNING_KEY": secret})
+        assert result.returncode == 0, (label, result)
+        payload = json.loads(base64.b64decode(json.loads(out.read_text())["signed"]))
+        published = datetime.fromisoformat(payload.pop("publishedAt").replace("Z", "+00:00"))
+        expires = datetime.fromisoformat(payload.pop("expiresAt").replace("Z", "+00:00"))
+        assert (expires - published).total_seconds() == 3 * 86400, (label, payload)
+        assert payload["rolloutPercent"] == 100 and payload["channel"] == "stable" and payload["schemaVersion"] == 1
+        signed.append(payload)
+    assert signed[0] == signed[1], signed
+    checks += 1
+    live = root / "signed-go-go" / "latest.json"
+    for extra, code in (([], 1), (["--allow-same-version"], 0)):
+        results = both(["build-manifest", "--in", str(fixed), "--out", str(root / "again.json"),
+                        "--priv-key-file", str(keys["go"]), "--prev-envelope", str(live), *extra])
+        assert [r.returncode for r in results] == [code, code], (extra, results)
+        if code:
+            assert results[0].stderr == results[1].stderr, results
+        checks += 1
+    bad_key = root / "short.key"
+    bad_key.write_text(base64.b64encode(b"k" * 31).decode(), encoding="utf-8")
+    results = both(["build-manifest", "--in", str(fixed), "--out", str(root / "bad.json"), "--priv-key-file", str(bad_key)])
+    assert [r.returncode for r in results] == [1, 1], results
+    checks += 1
+
+    # Verification prints the signed manifest bytes of a production envelope.
+    snapshot = PION_PKG_DIR / "testdata" / "production-v0.5.4.json"
+    results = both(["verify-envelope", "--in", str(snapshot), "--allow-expired"])
+    assert [r.returncode for r in results] == [0, 0] and results[0].stdout == results[1].stdout, results
+    tampered = root / "tampered.json"
+    envelope = json.loads(snapshot.read_text())
+    envelope["sigs"][0]["sig"] = base64.b64encode(b"\0" * 64).decode()
+    tampered.write_text(json.dumps(envelope), encoding="utf-8")
+    assert [r.returncode for r in both(["verify-envelope", "--in", str(tampered), "--allow-expired"])] == [1, 1]
+    results = both(["verify-envelope", "--in", str(live)])
+    assert [r.returncode for r in results] == [1, 1], results
+    checks += 2
+
+    # Shell archives hold the same entries; delta stats and cross-application agree.
+    shell = root / "shell"
+    (shell / "assets").mkdir(parents=True)
+    (shell / "index.html").write_text("<html></html>", encoding="utf-8")
+    (shell / "assets" / "app.js").write_bytes(random.Random(7).randbytes(70000))
+    (shell / "assets" / "app.js").chmod(0o755)
+    members = []
+    for label, tool in tools:
+        out = root / f"shell-{label}.tar.gz"
+        result = call(tool, ["shell-pack", "--shell-dir", str(shell), "--out", str(out)])
+        printed = json.loads(result.stdout)
+        assert result.returncode == 0 and printed == {
+            "path": str(out), "sha256": hashlib.sha256(out.read_bytes()).hexdigest(), "size": out.stat().st_size,
+        }, (label, result)
+        with tarfile.open(out, "r:gz") as archive:
+            members.append([(m.name, m.type, m.mode, m.size, archive.extractfile(m).read() if m.isfile() else b"")
+                            for m in archive.getmembers()])
+    assert members[0] == members[1], members
+    checks += 1
+
+    old = root / "old" / "Zan.app"
+    new = root / "new" / "Zan.app"
+    for base in (old, new):
+        (base / "bin").mkdir(parents=True)
+    previous = random.Random(17).randbytes(256 * 1024)
+    (old / "bin" / "core").write_bytes(previous)
+    (new / "bin" / "core").write_bytes(previous[:100000] + b"changed" + previous[100000:])
+    (old / "same").write_bytes(b"same bytes")
+    (new / "same").write_bytes(b"same bytes")
+    (new / "added").write_bytes(b"added")
+    (new / "link").symlink_to("same")
+    stats = {}
+    for label, tool in tools:
+        patch = root / "deltas" / f"{label}.zdelta"
+        result = call(tool, ["delta", "--old-dir", str(old), "--new-dir", str(new), "--platform", "darwin-arm64",
+                             "--from-version", "0.5.4", "--to-version", "0.5.5", "--out", str(patch)])
+        assert result.returncode == 0, (label, result)
+        printed = json.loads(result.stdout)
+        assert list(printed) == ["DeltaSHA256", "DeltaSize", "FromTreeSHA", "ToTreeSHA", "CopiedFiles",
+                                 "PatchedFiles", "AddedFiles", "CopiedBytes", "PatchedBytes", "AddedBytes"], printed
+        assert printed["DeltaSHA256"] == hashlib.sha256(patch.read_bytes()).hexdigest()
+        assert printed["DeltaSize"] == patch.stat().st_size
+        stats[label] = printed
+    for field in ("FromTreeSHA", "ToTreeSHA", "CopiedFiles", "PatchedFiles", "AddedFiles", "CopiedBytes", "AddedBytes"):
+        assert stats["go"][field] == stats["pion"][field], (field, stats)
+    assert stats["go"]["PatchedFiles"] == 1 and stats["go"]["AddedFiles"] == 1, stats
+    target = stats["go"]["ToTreeSHA"]
+    # Engine sync keeps a `.sha256` marker in the base; scripts pre-create the output.
+    marked = root / "old-marked" / "Zan.app"
+    shutil.copytree(old, marked, symlinks=True)
+    (marked / ".sha256").write_text(stats["go"]["FromTreeSHA"] + "\n", encoding="utf-8")
+    for built in ("go", "pion"):
+        for label, tool in tools:
+            for pinned in (True, False):
+                if pinned:
+                    out = root / "applied" / f"{built}-{label}-pinned"
+                    out.mkdir(parents=True)
+                else:
+                    out = root / "applied" / "nested" / f"{built}-{label}" / "out"
+                args = ["apply-delta", "--old-dir", str(marked), "--delta", str(root / "deltas" / f"{built}.zdelta"),
+                        "--out-dir", str(out)]
+                result = call(tool, args + (["--expected-tree-sha256", target] if pinned else []))
+                printed = json.loads(result.stdout) if result.returncode == 0 else {}
+                assert sorted(printed) == ["elapsedSec", "toTreeSha256"] and printed["toTreeSha256"] == target, (built, label, result)
+            wrong = call(tool, ["apply-delta", "--old-dir", str(marked), "--delta", str(root / "deltas" / f"{built}.zdelta"),
+                                "--out-dir", str(root / "applied" / f"{built}-{label}-wrong"),
+                                "--expected-tree-sha256", "0" * 64])
+            assert wrong.returncode == 1, (built, label, wrong)
+            checks += 1
+
+    # Archive extraction and tree hashes agree for both bundle formats.
+    for name, platform, suffix in (("Zan.app", "darwin-arm64", ".tar.gz"), ("Zan", "win32-x64", ".zip")):
+        archive = root / f"bundle{suffix}"
+        if suffix == ".zip":
+            with zipfile.ZipFile(archive, "w") as out:
+                out.writestr("Zan/bin/core", previous)
+                out.writestr("Zan/same", b"same bytes")
+        else:
+            with tarfile.open(archive, "w:gz") as out:
+                out.add(new, arcname=name)
+        hashes = []
+        for label, tool in tools:
+            if suffix == ".zip":
+                extracted = root / "extract-nested" / label / f"out{suffix}"
+            else:
+                extracted = root / f"extract-{label}{suffix}"
+                extracted.mkdir()
+            result = call(tool, ["extract-archive", "--archive", str(archive), "--out-dir", str(extracted)])
+            assert (result.returncode, result.stdout) == (0, b""), (label, result)
+            hashes.append([call(t, ["tree-hash", "--platform", platform, "--dir", str(extracted)]).stdout for _, t in tools])
+        assert hashes[0][0] and hashes[0] == hashes[1] and hashes[0][0] == hashes[0][1], hashes
+        checks += 1
+    return checks
+
+
+def check_windows_release_tool(go_exe: str, pion_bin: Path, tmp: Path) -> int:
+    """On Windows the release tool is chosen by an `.exe` name in any letter case."""
+    go_tool = tmp / "go-release" / "zan-release-tool.exe"
+    subprocess.check_call([go_exe, "build", "-o", str(go_tool), "./cmd/zan-release-tool"], cwd=UPDATER_DIR)
+    pion_tool = tmp / "pion-release" / "ZAN-RELEASE-TOOL.EXE"
+    pion_tool.parent.mkdir()
+    shutil.copyfile(pion_bin, pion_tool)
+    tools = (go_tool, pion_tool)
+    run = lambda tool, args: subprocess.run([str(tool), *args], capture_output=True, timeout=300)
+    snapshot = PION_PKG_DIR / "testdata" / "production-v0.5.4.json"
+    results = [run(tool, ["verify-envelope", "--in", str(snapshot), "--allow-expired"]) for tool in tools]
+    assert [r.returncode for r in results] == [0, 0] and results[0].stdout == results[1].stdout, results
+    results = [run(tool, ["tree-hash"]) for tool in tools]
+    assert [r.returncode for r in results] == [1, 1] and results[0].stderr == results[1].stderr, results
+    key = tmp / "release-win.key"
+    assert run(go_tool, ["keygen", "--out-priv", str(key)]).returncode == 0
+    manifest = tmp / "release-win.json"
+    manifest.write_text(json.dumps({
+        "version": "0.5.5", "engineVersion": "0.5.5-m160", "minBinaryVersion": "0.5.0",
+        "publishedAt": "2026-12-16T12:00:00Z", "expiresAt": "2027-01-15T12:00:00Z",
+        "platforms": {"win32-x64": {
+            "installer": {"url": "releases/0.5.5/Zan-Setup.exe", "sha256": "a" * 64, "size": 3},
+            "archive": {"url": "releases/0.5.5/Zan.zip", "sha256": "b" * 64, "size": 2},
+            "treeSha256": "c" * 64,
+        }},
+    }), encoding="utf-8")
+    signed = []
+    for index, tool in enumerate(tools):
+        out = tmp / f"release-win-{index}" / "latest.json"
+        result = run(tool, ["build-manifest", "--in", str(manifest), "--out", str(out), "--priv-key-file", str(key)])
+        assert result.returncode == 0, (tool, result)
+        signed.append(out.read_bytes())
+    assert signed[0] == signed[1], signed
+    return 3
+
 def check_zdelta_archive(go_bin: Path, pion_bin: Path, tmp: Path) -> int:
     checks = 0
     old = tmp / "delta-old"
@@ -1787,6 +2027,7 @@ def main() -> None:
             if not args.pion_bin:
                 ap.error("Windows command parity requires --pion-bin")
             checks = check_updater_commands(go_exe, Path(args.pion_bin).resolve(), tmp)
+            checks += check_windows_release_tool(go_exe, Path(args.pion_bin).resolve(), tmp)
             print(f"Windows updater parity: {checks} passed")
             return
         mod_root = tmp / "updater_mod"
@@ -2009,6 +2250,7 @@ def main() -> None:
         checks += check_updater_commands(go_exe, pion_bin, tmp)
         checks += check_bundle_archives(go_bin, pion_bin, tmp)
         checks += check_zdelta_archive(go_bin, pion_bin, tmp)
+        checks += check_release_tool(go_exe, pion_bin, tmp)
 
         # Go time.Parse(time.RFC3339, s) exact boundary matrix
         rfc_cases = [

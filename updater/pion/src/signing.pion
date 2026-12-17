@@ -14,6 +14,7 @@ pub struct VerifiedManifest {
   pub key_id : String
   pub root : Bool
   pub revoked_key_ids : Array[String]
+  pub payload : String
 }
 
 // Go's StdEncoding permits CR/LF and ignores unused bits in the last sextet.
@@ -98,7 +99,7 @@ pub fn verify_update_envelope(
     None => Err("manifest signature verification failed")
     Some(key) => {
       let merged = check_manifest_policy(manifest, watermark, now_secs, allow_expired, key.root)?
-      Ok(VerifiedManifest::{ manifest, key_id: key.id, root: key.root, revoked_key_ids: merged })
+      Ok(VerifiedManifest::{ manifest, key_id: key.id, root: key.root, revoked_key_ids: merged, payload: payload.to_string() })
     }
   }
 }
