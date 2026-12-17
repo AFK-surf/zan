@@ -81,6 +81,18 @@ fn dispatch(w : World, args : Array[String]) -> Result[String, String] {
     }
     pack_bundle_archive(w, args[3], args[4], format)?
     Ok("")
+  } else if sub == "win-cmdline" && n == 6 {
+    let (before, _) = split_windows_command_line(args[5])
+    Ok(build_windows_chrome_cmdline(args[2], args[3], args[4], args[5]) + "\n" + extract_user_data_dir(before, "DEFAULT") + "\n")
+  } else if sub == "legacy-cleanup" && n == 7 {
+    // The cleanup itself with real registry and shortcuts, minus the
+    // standard-user and Program Files gates the launcher applies first.
+    let local = args[2]
+    cleanup_legacy_with(w, LegacyPaths::{
+      profile: "", local_app_data: local, legacy: path_join(path_join(local, "Programs"), "Zan"),
+      desktop: args[3], programs: args[4], user_data: args[5], machine_root: args[6],
+    }, win_legacy_backend(w))
+    Ok("")
   } else if sub == "fetch-latest" && n >= 3 {
     let bases : Array[String] = []
     for i = 3; i < n; i = i + 1 { bases.push(args[i]) }

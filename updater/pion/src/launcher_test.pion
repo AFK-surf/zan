@@ -1,0 +1,93 @@
+///| Launcher command lines and the legacy per-user cleanup.
+import "fs"
+
+test "the --single-argument tail reaches Chrome byte for byte" {
+  let raw = "\"C:\\Zan\\ZanLauncher.exe\" --a \"b c\" --single-argument https://x.test/?q=\"d e\"&f=\\\"g  "
+  let (before, tail) = split_windows_command_line(raw)
+  debug_assert(before.length() == 2 && before[0] == "--a" && before[1] == "b c", "arguments before the marker")
+  debug_assert(tail == "--single-argument https://x.test/?q=\"d e\"&f=\\\"g  ", "verbatim tail")
+  let line = build_windows_chrome_cmdline("C:\\Zan\\chrome.exe", "S", "C:\\U D", raw)
+  debug_assert(line == "C:\\Zan\\chrome.exe --zan-shell-dir=S \"--user-data-dir=C:\\U D\" --no-first-run --a \"b c\" " + tail, line)
+  let (quoted, none) = split_windows_command_line("x \"--single-argument\" y")
+  debug_assert(quoted.length() == 2 && quoted[0] == "--single-argument" && none == "", "a quoted marker is an argument")
+}
+
+test "Windows argument quoting and user data selection follow the C runtime rules" {
+  debug_assert(quote_windows_arg("") == "\"\"", "empty")
+  debug_assert(quote_windows_arg("a\\b") == "a\\b", "plain")
+  debug_assert(quote_windows_arg("a b\\") == "\"a b\\\\\"", "trailing backslashes doubled")
+  debug_assert(quote_windows_arg("a\\\"b") == "\"a\\\\\\\"b\"", "backslashes before a quote")
+  let (args, _) = split_windows_command_line("x --user-data-dir=A -- --user-data-dir=B")
+  debug_assert(extract_user_data_dir(args, "D") == "A", "explicit")
+  debug_assert(extract_user_data_dir(["--", "--user-data-dir=B"], "D") == "D", "after -- is not a flag")
+  let line = build_windows_chrome_cmdline("c", "S", "U", "x --zan-shell-dir=T --force-first-run")
+  debug_assert(line == "c --user-data-dir=U --zan-shell-dir=T --force-first-run", line)
+}
+
+fn legacy_fixture(w : World, root : String) -> LegacyPaths {
+  let local = path_join(root, "Local")
+  let legacy = path_join(local, "Programs/Zan")
+  write_fake(w, path_join(legacy, "app-0.5.0/chrome.exe"), "x")
+  write_fake(w, path_join(legacy, "ZanLauncher.exe"), "x")
+  write_fake(w, path_join(legacy, "Uninstall.exe"), "x")
+  write_fake(w, path_join(legacy, ".zan-installed"),
+    "{\"format\":\"zan-manifest-v1\",\"version\":\"0.5.0\",\"appDir\":\"app-0.5.0\",\"ownedAppDirs\":[\"app-0.5.0\"]}")
+  write_fake(w, path_join(local, "Zan/User Data/Bookmarks"), "keep")
+  write_fake(w, path_join(root, "Desktop/Zan.lnk"), "lnk")
+  write_fake(w, path_join(root, "Desktop/Other.lnk"), "lnk")
+  LegacyPaths::{
+    profile: "", local_app_data: local, legacy, desktop: path_join(root, "Desktop"), programs: path_join(root, "Programs"),
+    user_data: path_join(local, "Zan/User Data"), machine_root: path_join(root, "PF/Zan"),
+  }
+}
+
+test "legacy cleanup removes the old install and its links but never User Data" (w : World) {
+  let root = mk_tmp(w, "legacy-cleanup")
+  let p = legacy_fixture(w, root)
+  let registry : Map[String, String] = Map()
+  registry[LEGACY_UNINSTALL_KEY + "|InstallLocation"] = p.legacy
+  registry[LEGACY_CLIENT_KEY + "\\shell\\open\\command|"] = "\"" + path_join(p.legacy, "ZanLauncher.exe") + "\" %1"
+  let deleted : Array[String] = []
+  let mut busy = true
+  let mut notified = false
+  let backend = LegacyBackend::{
+    read_reg: fn(key : String, name : String) -> Option[String] { registry.get(key + "|" + name) },
+    delete_value: fn(key : String, name : String) -> Bool { deleted.push(key + "|" + name); true },
+    delete_tree: fn(key : String) -> Bool { deleted.push(key); true },
+    shortcut_target: fn(link : String) -> Option[String] {
+      if path_base(link) == "Zan.lnk" { Some(path_join(p.legacy, "ZanLauncher.exe")) } else { Some("C:\\Other\\app.exe") }
+    },
+    app_busy: fn(_ : String) -> Bool { false },
+    exe_busy: fn(path : String) -> Bool { busy && path_base(path) == "ZanLauncher.exe" },
+    notify: fn() -> Unit { notified = true },
+  }
+  cleanup_legacy_with(w, p, backend)
+  debug_assert(fs::stat(w, path_join(p.legacy, "app-0.5.0/chrome.exe")).is_ok() && deleted.is_empty() && !notified, "a running launcher keeps everything")
+  busy = false
+  cleanup_legacy_with(w, p, backend)
+  debug_assert(fs::stat(w, p.legacy).is_err(), "old install removed")
+  debug_assert(must_ok(io_result(fs::read_to_string(w, path_join(p.user_data, "Bookmarks")))) == "keep", "User Data kept")
+  debug_assert(fs::stat(w, path_join(p.desktop, "Zan.lnk")).is_err() && fs::stat(w, path_join(p.desktop, "Other.lnk")).is_ok(), "only dead links")
+  debug_assert(deleted.contains(LEGACY_CLIENT_KEY) && deleted.contains(LEGACY_UNINSTALL_KEY) && notified, "registry cleaned")
+  let _ = fs::remove_all(w, root)
+}
+
+test "legacy cleanup refuses paths that overlap User Data or the machine install" (w : World) {
+  let root = mk_tmp(w, "legacy-guard")
+  let p = legacy_fixture(w, root)
+  let backend = LegacyBackend::{
+    read_reg: fn(_ : String, _ : String) -> Option[String] { None },
+    delete_value: fn(_ : String, _ : String) -> Bool { true },
+    delete_tree: fn(_ : String) -> Bool { true },
+    shortcut_target: fn(_ : String) -> Option[String] { None },
+    app_busy: fn(_ : String) -> Bool { false },
+    exe_busy: fn(_ : String) -> Bool { false },
+    notify: fn() -> Unit { () },
+  }
+  for bad in [LegacyPaths::{ ..p, user_data: path_join(p.legacy, "User Data") }, LegacyPaths::{ ..p, machine_root: p.legacy },
+    LegacyPaths::{ ..p, legacy: path_join(p.local_app_data, "Zan") }] {
+    cleanup_legacy_with(w, bad, backend)
+    debug_assert(fs::stat(w, path_join(p.legacy, "app-0.5.0/chrome.exe")).is_ok(), "nothing removed")
+  }
+  let _ = fs::remove_all(w, root)
+}

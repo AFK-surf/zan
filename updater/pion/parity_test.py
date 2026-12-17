@@ -32,6 +32,7 @@ import io
 import json
 import os
 import random
+import re
 import select
 import shutil
 import socketserver
@@ -118,6 +119,10 @@ func main() {
 		if err := packArchive(os.Args[2], os.Args[3], os.Args[4]); err != nil {
 			die(err)
 		}
+	case "win-cmdline":
+		before, _ := platform.SplitWindowsCommandLine(os.Args[5])
+		fmt.Println(platform.BuildWindowsChromeCmdLine(os.Args[2], os.Args[3], os.Args[4], os.Args[5]))
+		fmt.Println(platform.ExtractUserDataDir(before, "DEFAULT"))
 	case "sfx-extract":
 		// What the installer stub does with a packed payload.
 		trailer, err := installer.ReadTrailer(os.Args[2])
@@ -2195,6 +2200,231 @@ def check_setup_pack(go_exe: str, go_bin: Path, pion_bin: Path, tmp: Path) -> in
         checks += 1
     return checks
 
+
+def check_win_cmdline(go_bin: Path, pion_bin: Path) -> int:
+    """Chrome's command line built from the launcher's raw Windows command line."""
+    raws = [
+        "",
+        '"C:\\Program Files\\Zan\\ZanLauncher.exe"',
+        "ZanLauncher.exe --flag --user-data-dir=D:\\Profile\\ x",
+        'x.exe --single-argument https://a.test/?q="b c"&d=\\"e  trailing ',
+        'x.exe "--single-argument" tail "with space"',
+        'x.exe a\\\\"b "c d" e\\\\\\\\ ""quoted"" "x""y" --',
+        "x.exe -- --user-data-dir=X --zan-shell-dir=Y",
+        "x.exe --zan-shell-dir=S --no-first-run --user-data-dir",
+        "x.exe --force-first-run\t\t\"tab\targ\"",
+        "x.exe --title=\u65e5\u672c \"e \u00e9\" \u00a0nbsp",
+        "  \"spaced exe.exe\"   --a   --single-argument",
+        'x.exe "unterminated arg',
+    ]
+    shapes = [
+        ("C:\\Zan\\app-0.5.5\\chrome.exe", "C:\\Users\\A B\\Zan\\User Data\\shell-runtime", "C:\\Users\\A B\\Zan\\User Data"),
+        ("C:\\Zan\\chrome.exe", "", ""),
+        ('C:\\odd"dir\\chrome.exe', "S\\trailing\\", "U\\x\\\\"),
+    ]
+    checks = 0
+    for raw in raws:
+        for chrome, shell, user_data in shapes:
+            assert_parity(go_bin, pion_bin, f"win-cmdline({raw!r}, {chrome!r})", ["win-cmdline", chrome, shell, user_data, raw], expect_ok=True)
+            checks += 1
+    return checks
+
+
+FAKE_PROCESS_C = r"""
+#include <windows.h>
+#include <stdlib.h>
+/* Appends "<own file name>|<raw command line>" to %ZAN_FAKE_LOG%, then sleeps
+   %ZAN_FAKE_SLEEP_MS% and exits with %ZAN_FAKE_EXIT%. */
+int main(void) {
+  static wchar_t log[32768], self[32768], value[64];
+  DWORD n = GetEnvironmentVariableW(L"ZAN_FAKE_LOG", log, 32768);
+  if (n > 0 && n < 32768) {
+    HANDLE h = CreateFileW(log, FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_ALWAYS, 0, NULL);
+    if (h != INVALID_HANDLE_VALUE) {
+      GetModuleFileNameW(NULL, self, 32768);
+      wchar_t *base = wcsrchr(self, L'\\');
+      base = base ? base + 1 : self;
+      size_t len = wcslen(base) + wcslen(GetCommandLineW()) + 3;
+      wchar_t *line = (wchar_t *)calloc(len, sizeof(wchar_t));
+      wcscpy(line, base); wcscat(line, L"|"); wcscat(line, GetCommandLineW()); wcscat(line, L"\n");
+      int bytes = WideCharToMultiByte(CP_UTF8, 0, line, -1, NULL, 0, NULL, NULL);
+      char *utf8 = (char *)malloc(bytes);
+      WideCharToMultiByte(CP_UTF8, 0, line, -1, utf8, bytes, NULL, NULL);
+      DWORD written;
+      WriteFile(h, utf8, (DWORD)(bytes - 1), &written, NULL);
+      CloseHandle(h);
+    }
+  }
+  if (GetEnvironmentVariableW(L"ZAN_FAKE_SLEEP_MS", value, 64)) Sleep((DWORD)_wtoi(value));
+  if (GetEnvironmentVariableW(L"ZAN_FAKE_EXIT", value, 64)) return _wtoi(value);
+  return 0;
+}
+"""
+
+
+def build_fake_process(tmp: Path) -> Path:
+    source = tmp / "fake_process.c"
+    source.write_text(FAKE_PROCESS_C, encoding="utf-8")
+    out = tmp / "fake_process.exe"
+    subprocess.check_call([shutil.which("clang") or "clang", "-O1", "-D_CRT_SECURE_NO_WARNINGS", str(source), "-o", str(out)])
+    return out
+
+
+def pe_subsystem(path: Path) -> int:
+    data = path.read_bytes()
+    pe = int.from_bytes(data[0x3C:0x40], "little")
+    return int.from_bytes(data[pe + 24 + 68:pe + 24 + 70], "little")
+
+
+def check_windows_launcher(go_exe: str, pion_launcher: Path, tmp: Path) -> int:
+    """Go and Pion ZanLauncher.exe start the same Chrome and updater command lines."""
+    # Long path names, as both launchers resolve their own location.
+    root = Path(os.path.realpath(tmp)) / "launcher"
+    root.mkdir()
+    fake = build_fake_process(root)
+    go_launcher = root / "go-build" / "ZanLauncher.exe"
+    subprocess.check_call([go_exe, "build", "-ldflags", "-H=windowsgui", "-o", str(go_launcher), "./cmd/zan-launcher"], cwd=UPDATER_DIR)
+    assert pe_subsystem(pion_launcher) == 2 and pe_subsystem(go_launcher) == 2, "GUI subsystem, no console window"
+    checks = 1
+
+    def layout(base: Path, launcher: Path, chrome: bool = True, pending: bool = False, pointer: str = "app-0.5.5") -> Path:
+        inst = base / "inst"
+        app = inst / "app-0.5.5"
+        (app / "zan-shell").mkdir(parents=True)
+        (app / "zan-shell" / "index.html").write_text("bundled", encoding="utf-8")
+        (app / "zan-version.json").write_text(json.dumps({"version": "0.5.5", "engineVersion": "e1", "platform": "win32-x64"}), encoding="utf-8")
+        if chrome:
+            shutil.copyfile(fake, app / "chrome.exe")
+        shutil.copyfile(fake, app / "zan-updater.exe")
+        (inst / "current.json").write_text(json.dumps({"version": "0.5.5", "appDir": pointer}), encoding="utf-8")
+        shutil.copyfile(launcher, inst / "ZanLauncher.exe")
+        data = base / "User Data"
+        data.mkdir()
+        if pending:
+            overlay = data / "shell-updates" / "versions" / "0.5.6"
+            overlay.mkdir(parents=True)
+            (overlay / "index.html").write_text("overlay", encoding="utf-8")
+            (data / "shell-updates" / "active.json").write_text(json.dumps({
+                "version": "0.5.6", "engineVersion": "e1", "sha256": "a" * 64, "pendingVerify": True,
+                "bootFailures": 0, "installedAt": "2026-12-17T06:00:00Z",
+            }), encoding="utf-8")
+        return inst
+
+    def launch(label, base, tail, env, expect_lines):
+        inst = base / "inst"
+        log = base / "calls.log"
+        cmdline = f'"{inst / "ZanLauncher.exe"}" "--user-data-dir={base / "User Data"}" {tail}'
+        result = subprocess.run(cmdline, env={**os.environ, "ZAN_FAKE_LOG": str(log), **env}, capture_output=True, timeout=60)
+        deadline = time.monotonic() + 15
+        lines: list[str] = []
+        while time.monotonic() < deadline:
+            lines = log.read_text(encoding="utf-8").splitlines() if log.exists() else []
+            if len(lines) >= expect_lines:
+                break
+            time.sleep(0.2)
+        time.sleep(0.5)
+        lines = log.read_text(encoding="utf-8").splitlines() if log.exists() else []
+        normal = sorted(re.sub(r"--pid \d+", "--pid N", line.replace(str(base), "<base>")) for line in lines)
+        return result.returncode, normal
+
+    cases = [
+        ("plain", {}, {}, "--flag", 2, 0),
+        ("single-argument", {}, {}, '--single-argument https://example.test/?a="b c"&d=\\"e  x', 2, 0),
+        ("quoted", {}, {}, '"--title=a b" x\\\\"y --', 2, 0),
+        ("early-exit", {}, {"ZAN_FAKE_EXIT": "3"}, "", 1, 126),
+        ("running", {}, {"ZAN_FAKE_SLEEP_MS": "2000"}, "", 2, 0),
+        ("verify-boot", {"pending": True}, {}, "", 3, 0),
+        ("no-chrome", {"chrome": False}, {}, "", 0, 127),
+        ("strict-pointer", {"pointer": "app-0.5.4"}, {"ZAN_LAUNCHER_STRICT_CURRENT": "1"}, "", 0, 127),
+    ]
+    for name, shape, env, tail, lines, code in cases:
+        outcomes = []
+        for label, launcher in (("go", go_launcher), ("pion", pion_launcher)):
+            base = root / f"{name}-{label}"
+            layout(base, launcher, **shape)
+            outcomes.append(launch(label, base, tail, env, lines))
+        (go_code, go_lines), (pion_code, pion_lines) = outcomes
+        assert go_code == pion_code == code, (name, outcomes)
+        assert go_lines == pion_lines and len(pion_lines) == lines, (name, outcomes)
+        checks += 1
+    return checks
+
+
+def check_windows_legacy_cleanup(pion_bin: Path, tmp: Path) -> int:
+    """The old per-user install goes; User Data and unrelated shortcuts stay."""
+    import winreg
+    root = Path(os.path.realpath(tmp)) / "legacy"
+    root.mkdir()
+    fake = build_fake_process(root)
+    local = root / "LocalAppData"
+    legacy = local / "Programs" / "Zan"
+    (legacy / "app-0.5.0").mkdir(parents=True)
+    shutil.copyfile(fake, legacy / "app-0.5.0" / "chrome.exe")
+    for name in ("ZanLauncher.exe", "Uninstall.exe", "zan-updater.exe"):
+        shutil.copyfile(fake, legacy / name)
+    (legacy / "current.json").write_text('{"version":"0.5.0","appDir":"app-0.5.0"}', encoding="utf-8")
+    (legacy / ".zan-installed").write_text(json.dumps({
+        "format": "zan-manifest-v1", "version": "0.5.0", "appDir": "app-0.5.0", "ownedAppDirs": ["app-0.5.0"],
+        "ownedRootFiles": ["ZanLauncher.exe", "Uninstall.exe", "zan.ico", "current.json"], "desktopShortcut": True,
+    }), encoding="utf-8")
+    data = local / "Zan" / "User Data"
+    data.mkdir(parents=True)
+    (data / "Bookmarks").write_text("keep", encoding="utf-8")
+    desktop = root / "Desktop"
+    programs = root / "Programs"
+    (programs / "Zan").mkdir(parents=True)
+    desktop.mkdir()
+    machine = root / "ProgramFiles" / "Zan"
+    machine.mkdir(parents=True)
+    links = [(desktop / "Zan.lnk", legacy / "ZanLauncher.exe"), (programs / "Zan" / "Zan.lnk", legacy / "ZanLauncher.exe"),
+             (programs / "Zan" / "Uninstall Zan.lnk", legacy / "Uninstall.exe"), (desktop / "Other.lnk", fake)]
+    script = "".join(
+        f"$s = (New-Object -ComObject WScript.Shell).CreateShortcut('{lnk}'); $s.TargetPath = '{target}'; $s.Save();"
+        for lnk, target in links)
+    subprocess.check_call(["powershell", "-NoProfile", "-Command", script])
+    keys = {
+        r"Software\Microsoft\Windows\CurrentVersion\Uninstall\Zan": {"DisplayName": "Zan", "InstallLocation": str(legacy)},
+        r"Software\Clients\StartMenuInternet\Zan\shell\open\command": {"": f'"{legacy / "ZanLauncher.exe"}"'},
+        r"Software\Classes\ZanHTML\shell\open\command": {"": f'"{legacy / "ZanLauncher.exe"}" -- "%1"'},
+    }
+    args = ["legacy-cleanup", str(local), str(desktop), str(programs), str(data), str(machine)]
+    tops = [r"Software\Microsoft\Windows\CurrentVersion\Uninstall\Zan", r"Software\Clients\StartMenuInternet\Zan", r"Software\Classes\ZanHTML"]
+    try:
+        for key, values in keys.items():
+            with winreg.CreateKey(winreg.HKEY_CURRENT_USER, key) as handle:
+                for name, value in values.items():
+                    winreg.SetValueEx(handle, name, 0, winreg.REG_SZ, value)
+
+        # A running copy of the old launcher keeps everything in place.
+        busy = subprocess.Popen([str(legacy / "ZanLauncher.exe")], env={**os.environ, "ZAN_FAKE_SLEEP_MS": "20000"})
+        try:
+            time.sleep(1)
+            assert run_bin(pion_bin, args)[0] == 0
+            assert (legacy / "app-0.5.0" / "chrome.exe").exists() and (desktop / "Zan.lnk").exists()
+        finally:
+            busy.kill()
+            busy.wait()
+        assert run_bin(pion_bin, args) == (0, b"", b"")
+        assert not legacy.exists(), list(legacy.rglob("*")) if legacy.exists() else None
+        assert (data / "Bookmarks").read_text(encoding="utf-8") == "keep"
+        assert not (desktop / "Zan.lnk").exists() and not (programs / "Zan").exists() and (desktop / "Other.lnk").exists()
+        for key in keys:
+            top = key.split("\\shell\\")[0]
+            try:
+                winreg.OpenKey(winreg.HKEY_CURRENT_USER, top).Close()
+                raise AssertionError(f"registry key kept: {top}")
+            except FileNotFoundError:
+                pass
+    finally:
+        # The test's own keys never outlive it, whatever failed above.
+        for top in tops:
+            try:
+                winreg.DeleteTree(winreg.HKEY_CURRENT_USER, top)
+            except (FileNotFoundError, AttributeError):
+                pass
+    return 2
+
+
 def check_windows_release_tool(go_exe: str, pion_bin: Path, tmp: Path) -> int:
     """On Windows the release tool is chosen by an `.exe` name in any letter case."""
     go_tool = tmp / "go-release" / "zan-release-tool.exe"
@@ -2387,6 +2617,7 @@ def check_shifted_delta_sizes(go_bin: Path, pion_bin: Path, tmp: Path) -> int:
 def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--pion-bin", help="Prebuilt pure-Pion zan_updater_core binary")
+    ap.add_argument("--launcher-bin", help="Prebuilt Pion ZanLauncher.exe (Windows)")
     ap.add_argument("--live", action="store_true", help="Also check the current production envelope")
     args = ap.parse_args()
 
@@ -2404,6 +2635,10 @@ def main() -> None:
                 ap.error("Windows command parity requires --pion-bin")
             checks = check_updater_commands(go_exe, Path(args.pion_bin).resolve(), tmp)
             checks += check_windows_release_tool(go_exe, Path(args.pion_bin).resolve(), tmp)
+            if not args.launcher_bin:
+                ap.error("Windows launcher parity requires --launcher-bin")
+            checks += check_windows_launcher(go_exe, Path(args.launcher_bin).resolve(), tmp)
+            checks += check_windows_legacy_cleanup(Path(args.pion_bin).resolve(), tmp)
             print(f"Windows updater parity: {checks} passed")
             return
         mod_root = tmp / "updater_mod"
@@ -2631,6 +2866,7 @@ def main() -> None:
         checks += check_zdelta_archive(go_bin, pion_bin, tmp)
         checks += check_release_tool(go_exe, pion_bin, tmp)
         checks += check_setup_pack(go_exe, go_bin, pion_bin, tmp)
+        checks += check_win_cmdline(go_bin, pion_bin)
 
         # Go time.Parse(time.RFC3339, s) exact boundary matrix
         rfc_cases = [
