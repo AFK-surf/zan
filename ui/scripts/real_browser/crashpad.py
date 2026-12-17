@@ -9,6 +9,7 @@ import psutil
 
 # The crash handler outlives the browser and writes any last dump in that time.
 # It was gone 0.02 s (macOS) to 0.3 s (Windows) after the browser when measured.
+# WIND_DOWN bounds the wait; a handler that has exited ends it at once.
 WIND_DOWN = 2
 
 
@@ -22,6 +23,16 @@ def no_dumps(profile):
     dumps = list(profile.rglob("*.dmp"))
     if dumps:
         raise RuntimeError(f"Crash dumps in isolated profile: {dumps}")
+
+
+def handler_database(args):
+    """The resolved --database= of a Crashpad handler's command line, or None for any other process."""
+    if not args or not ("crashpad" in Path(args[0]).name.lower() or "--type=crashpad-handler" in args):
+        return None
+    for arg in args:
+        if arg.startswith("--database="):
+            return Path(arg.split("=", 1)[1]).resolve()
+    return None
 
 
 def verify_handler(pid, profile):
@@ -42,18 +53,84 @@ def verify_handler(pid, profile):
                     continue
             except (psutil.NoSuchProcess, psutil.AccessDenied):
                 continue
-            if not args or not ("crashpad" in Path(args[0]).name.lower() or "--type=crashpad-handler" in args):
+            database = handler_database(args)
+            if database is None:
                 continue
-            for arg in args:
-                if arg.startswith("--database="):
-                    database = Path(arg.split("=", 1)[1]).resolve()
-                    if database == expected and database.is_dir():
-                        print(f"Crashpad handler {proc.pid}: --database={database}", flush=True)
-                        return
-                    if descendant:
-                        raise RuntimeError(f"Crashpad database outside fixture: {database}")
+            if database == expected and database.is_dir():
+                print(f"Crashpad handler {proc.pid}: --database={database}", flush=True)
+                return proc
+            if descendant:
+                raise RuntimeError(f"Crashpad database outside fixture: {database}")
         time.sleep(.1)
     raise RuntimeError(f"No live Crashpad handler with --database={expected}")
+
+
+def writers(expected, name=None):
+    """Every live Crashpad handler with --database=`expected`, wherever it sits in the process tree.
+
+    Chromium's handler may start a second one on the same database to watch it
+    (MonitorSelf), and either may have detached from the other. Only processes
+    named like a handler, or like `name` (on Windows the browser executable is
+    its own handler), have their command line read: reading every one costs
+    about half a second on Windows."""
+    found = []
+    for proc in psutil.process_iter(["name"]):
+        listed = proc.info["name"] or ""
+        if "crashpad" not in listed.lower() and listed != name:
+            continue
+        try:
+            if handler_database(proc.cmdline()) == expected:
+                found.append(proc)
+        except (psutil.NoSuchProcess, psutil.AccessDenied):
+            continue
+    return found
+
+
+def wind_down(handler, profile, seconds=WIND_DOWN, sleep=time.sleep, clock=time.monotonic):
+    """Wait, at most `seconds`, until no Crashpad handler can still write a dump into `profile`.
+
+    That is the handler verify_handler found, any it started, and any other on
+    the same database, looked for again after each has exited. Without a
+    handler, or when one cannot be listed or waited on, the whole bound is slept.
+    """
+    start = clock()
+    end = start + seconds
+    if handler is None:
+        sleep(seconds)
+        return
+    expected = (profile / "Crashpad").resolve()
+    try:
+        name = handler.name()  # read while verify_handler listed it
+    except psutil.Error:
+        name = None
+    while True:
+        try:
+            try:
+                known = [handler, *handler.children(recursive=True)]
+            except psutil.NoSuchProcess:
+                known = [handler]
+            pending = {}
+            for proc in [*known, *writers(expected, name)]:
+                if proc.is_running():
+                    pending.setdefault(proc.pid, proc)
+        except psutil.Error as error:
+            print(f"Crashpad handlers unreadable ({type(error).__name__}); waiting out {seconds} s", flush=True)
+            sleep(max(0, end - clock()))
+            return
+        if not pending:
+            print(f"Crashpad handler {handler.pid} gone in {clock() - start:.2f} s", flush=True)
+            return
+        for proc in pending.values():
+            try:
+                proc.wait(timeout=max(0, end - clock()))
+            except psutil.NoSuchProcess:
+                continue
+            except psutil.TimeoutExpired:
+                print(f"Crashpad handler {proc.pid} still running after {seconds} s", flush=True)
+                return
+            except psutil.Error:
+                sleep(max(0, end - clock()))
+                return
 
 
 if __name__ == "__main__":

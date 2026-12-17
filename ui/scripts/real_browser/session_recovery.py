@@ -13,7 +13,7 @@ import psutil
 
 import frame_intervals
 
-from crashpad import WIND_DOWN, environment, no_dumps, verify_handler
+from crashpad import environment, no_dumps, verify_handler, wind_down
 from userdata import read, scratch, settle
 
 TITLES = {"/first": "First session fixture", "/second": "Second session fixture"}
@@ -154,6 +154,7 @@ def native_launch(exe, profile, lib, *extra):
         args.append("--zan-invar-lib=" + str(lib))
     with subprocess.Popen([*args, *extra], env=environment(profile)) as proc:
         failed = True
+        handler = None
 
         def end():
             if proc.poll() is None:
@@ -161,17 +162,16 @@ def native_launch(exe, profile, lib, *extra):
                 proc.wait(timeout=10)
 
         def dumps():
-            time.sleep(WIND_DOWN)
             no_dumps(profile)
             if sys.platform == "darwin":
                 frame_intervals.check(profile)
 
         try:
-            verify_handler(proc.pid, profile)
+            handler = verify_handler(proc.pid, profile)
             yield proc, DesktopInput(proc.pid)
             failed = False
         finally:
-            settle(failed, end, dumps)
+            settle(failed, end, lambda: wind_down(handler, profile), dumps)
 
 
 def address(server, route):
