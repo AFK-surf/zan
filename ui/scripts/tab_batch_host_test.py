@@ -794,7 +794,6 @@ def main() -> int:
                 HARNESS,
                 f"tab_batch_host_{win}",
                 tmp_dir=tmp,
-                extra_flags=["-O1"],
                 defines=[f"ZAN_TEST_IS_WIN={win}"],
                 args=sizes,
             )
