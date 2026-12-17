@@ -1,0 +1,104 @@
+import "os"
+import "rand"
+import "win_ops"
+
+test "Setup rolls back every registry write in reverse on a write or shortcut failure" {
+  let root = "C:\\Program Files\\Zan"
+  let entries = setup_values(root, "2", true, 600L)
+  debug_assert(entries.length() == 33, "all Windows values")
+  for stop in 0..<(entries.length() + 1) {
+    let writes : Array[(String, String, Option[SetupValue])] = []
+    let notifications : Array[Int] = []
+    let reg = SetupRegistry::{
+      read: fn(_key : String, name : String, number : Bool) -> Result[Option[SetupValue], String] {
+        if number { return Ok(Some(SetupValue::Dword(123L))) }
+        if name == "DisplayVersion" { return Ok(Some(SetupValue::Text("1"))) }
+        Ok(None)
+      },
+      write: fn(key : String, name : String, value : Option[SetupValue]) -> Result[Unit, String] {
+        writes.push((key, name, value))
+        if stop < entries.length() && writes.length() == stop + 1 { return Err("write failed") }
+        Ok(())
+      },
+      delete_tree: fn(_key : String) -> Result[Unit, String] { panic("never delete existing keys") },
+      notify: fn() -> Unit { notifications.push(writes.length()) },
+    }
+    let shell = SetupShell::{
+      registry: reg,
+      create_shortcuts: fn(dir : String, desktop : Bool) -> Result[Unit, String] {
+        debug_assert(stop == entries.length() && dir == root && desktop, "shortcuts last")
+        Err("shortcut failure")
+      },
+      remove_shortcuts: fn() -> Result[Unit, String] { panic("no global shortcut removal") },
+    }
+    debug_assert(setup_register(shell, root, "2", true, 600L, true).is_err(), "injected failure")
+    let count = writes.length()
+    debug_assert(count == stop * 2 + (if stop == entries.length() { 0 } else { 1 }), "undo count")
+    debug_assert(notifications == [count], "one notification after rollback")
+    for i in 0..<stop {
+      let (key, name, expected) = entries[i]
+      let (subkey, value_name, previous) = writes[count - 1 - i]
+      debug_assert(key == subkey && name == value_name, "undo reverse order")
+      if expected is SetupValue::Dword(_) {
+        debug_assert(previous is Some(SetupValue::Dword(123L)), "restore DWORD")
+      } else if name == "DisplayVersion" {
+        debug_assert(previous is Some(SetupValue::Text("1")), "restore version")
+      } else {
+        debug_assert(previous is None, "remove only new values")
+      }
+    }
+  }
+}
+
+test "Windows Setup registers both scopes in isolated HKCU, rolls back and retries partial uninstall" (w : World) {
+  if !os::is_windows() { return }
+  let hive = win_ops::RegHive::CurrentUser
+  let base = setup_registry(hive)
+  let id = "Software\\Zan-Setup-Test-" + must_ok(io_result(rand::random_hex(w, 12)))
+  let prefix = id + "\\"
+  let removed : Array[Bool] = []
+  let notifications : Array[Bool] = []
+  let reg = SetupRegistry::{
+    read: fn(key : String, name : String, number : Bool) -> Result[Option[SetupValue], String] {
+      base.read(prefix + key, name, number)
+    },
+    write: fn(key : String, name : String, value : Option[SetupValue]) -> Result[Unit, String] {
+      base.write(prefix + key, name, value)
+    },
+    delete_tree: fn(key : String) -> Result[Unit, String] {
+      if key == SETUP_CLIENT && removed.length() == 1 { return Err("injected delete failure") }
+      base.delete_tree(prefix + key)
+    },
+    notify: fn() -> Unit { notifications.push(true); base.notify() },
+  }
+  let root = "C:\\Test App\\Zan"
+  let shell = SetupShell::{
+    registry: reg,
+    create_shortcuts: fn(dir : String, _desktop : Bool) -> Result[Unit, String] {
+      if dir == root { Ok(()) } else { Err("shortcut failed") }
+    },
+    remove_shortcuts: fn() -> Result[Unit, String] { removed.push(true); Ok(()) },
+  }
+  must_ok(setup_register(shell, root, "1", false, 500L, false))
+  let get = fn(key : String, name : String) -> String {
+    match must_ok(reg.read(key, name, false)) { Some(SetupValue::Text(s)) => s, _ => "" }
+  }
+  let cmd = "\"C:\\Test App\\Zan\\Uninstall.exe\""
+  debug_assert(get(SETUP_UNINSTALL, "QuietUninstallString") == cmd + " --uninstall /S", "user uninstall")
+  debug_assert(get(SETUP_HTML + "\\shell\\open\\command", "") == "\"C:\\Test App\\Zan\\ZanLauncher.exe\" --single-argument %1", "HTML command")
+  debug_assert(get(SETUP_CLIENT + "\\Capabilities\\URLAssociations", "https") == "ZanHTML", "URL handler")
+  debug_assert(get(SETUP_CLIENT + "\\Capabilities\\FileAssociations", ".pdf") == "ZanHTML", "PDF handler")
+  debug_assert(setup_register(shell, "C:\\Other", "2", true, 700L, true).is_err(), "cross-directory failure")
+  debug_assert(get(SETUP_UNINSTALL, "InstallLocation") == root && get(SETUP_UNINSTALL, "DisplayVersion") == "1", "restore old location")
+  debug_assert(must_ok(reg.read(SETUP_UNINSTALL, "EstimatedSize", true)) is Some(SetupValue::Dword(500L)), "restore size")
+  must_ok(setup_register(shell, root, "2", true, 700L, true))
+  debug_assert(get(SETUP_UNINSTALL, "QuietUninstallString") == cmd + " /S", "machine uninstall")
+  must_ok(setup_unregister(shell, "C:\\Other"))
+  debug_assert(removed.is_empty() && notifications.length() == 3, "leave unrelated owner alone")
+  debug_assert(setup_unregister(shell, "c:/test app/zan/").is_err(), "partial uninstall")
+  debug_assert(get(SETUP_UNINSTALL, "InstallLocation") == root && get(SETUP_HTML, "") == "", "preserve retry key")
+  must_ok(setup_unregister(shell, root))
+  debug_assert(get(SETUP_UNINSTALL, "InstallLocation") == "" && get(SETUP_CLIENT, "") == "", "retry completed")
+  debug_assert(removed.length() == 2 && notifications.length() == 5, "notify after each transaction")
+  must_ok(base.delete_tree(id))
+}

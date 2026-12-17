@@ -1,0 +1,104 @@
+///| Only .zan-installed grants ownership. The caller must re-read under
+///| .install.lock before changing a per-user installation.
+import "fs"
+import "fs_ops"
+import "ioerr"
+
+struct SetupOwnership {
+  strict : Bool
+  marker : WinMarker
+}
+
+fn setup_marker(w : World, root : String, name : String) -> Result[Option[String], String] {
+  let path = path_join(root, name)
+  match fs::lstat(w, path) {
+    Err(e) => if ioerr::is_not_found(e) { return Ok(None) } else { return Err(e.message) }
+    Ok(info) => if !(info.kind is fs::FileKind::File) { return Err("invalid ownership marker " + path) }
+  }
+  let data = fs_result(fs_ops::read_under_nofollow(root, name))?
+  if data.data.length().to_int64() != data.size { return Err("incomplete ownership marker") }
+  Ok(Some(data.data.to_string()))
+}
+
+fn setup_root_exists(w : World, root : String) -> Result[Bool, String] {
+  match fs::lstat(w, root) {
+    Err(e) => if ioerr::is_not_found(e) { Ok(false) } else { Err(e.message) }
+    Ok(info) => if info.kind is fs::FileKind::Dir { Ok(true) } else { Err("invalid installation root " + root) }
+  }
+}
+
+fn setup_machine_owned(w : World, root : String) -> Result[Bool, String] {
+  if !setup_root_exists(w, root)? { return Ok(false) }
+  for name in [".zan-installed", ".zan-staging"] {
+    if setup_marker(w, root, name)? is Some(text) && text.replace("\r\n", "\n").split("\n").contains(MACHINE_LAYOUT_MARKER_LINE) {
+      return Ok(true)
+    }
+  }
+  for entry in io_result(fs::read_dir(w, root))? {
+    if entry.name != ".zan-staging.tmp" { return Err("unowned machine installation root") }
+  }
+  Ok(false)
+}
+
+fn setup_user_owned(w : World, root : String) -> Result[Option[SetupOwnership], String] {
+  if !setup_root_exists(w, root)? { return Ok(None) }
+  if setup_marker(w, root, ".zan-installed")? is Some(text) {
+    if text.replace("\r\n", "\n").split("\n").contains(MACHINE_LAYOUT_MARKER_LINE) {
+      return Err("machine installation requires machine Setup")
+    }
+    let marker = win_marker(text)?
+    let staging : Array[String] = []
+    for name in marker.staging {
+      if win_staging_name(name) && validate_bundle_path(name, false).is_ok() &&
+      !staging.contains(name) { staging.push(name) }
+    }
+    let files : Array[String] = []
+    for name in marker.files {
+      if eq_ignore_ascii_case(name, ".zan-installed") || eq_ignore_ascii_case(name, ".install.lock") ||
+      eq_ignore_ascii_case(name, "Uninstall.exe") { continue }
+      if is_safe_child_app_dir(name) && validate_bundle_path(name, false).is_ok() &&
+      !name.ends_with(".") && !name.ends_with(" ") { files.push(name) }
+    }
+    Ok(Some(SetupOwnership::{
+      strict: trim_go_space(text).starts_with("{"), marker: WinMarker::{ ..marker, staging, files },
+    }))
+  } else {
+    for entry in io_result(fs::read_dir(w, root))? {
+      if entry.name != ".install.lock" || !win_regular(w, path_join(root, entry.name)) {
+        return Err("target directory is not empty and has no Zan ownership marker")
+      }
+    }
+    Ok(None)
+  }
+}
+
+// Probe existing regular files without O_CREAT, even if a downloader removes
+// the file between lstat and open. Closing the handle releases the probe.
+fn setup_active_stage(w : World, root : String, owned : SetupOwnership) -> Result[Option[String], String] {
+  let names : Array[String] = []
+  if !owned.strict {
+    for entry in io_result(fs::read_dir(w, root))? {
+      if !entry.name.ends_with(".lock") { continue }
+      let name = entry.name.slice(0, entry.name.length() - 5)
+      if win_staging_name(name) { names.push(name) }
+    }
+  } else {
+    for name in owned.marker.staging { names.push(name) }
+  }
+  for name in names {
+    let path = path_join(root, name + ".lock")
+    match fs::lstat(w, path) {
+      Err(e) => if ioerr::is_not_found(e) { continue } else { return Err(e.message) }
+      Ok(info) => if !(info.kind is fs::FileKind::File) { continue }
+    }
+    let opts = fs::OpenOptions::{ ..fs::open_options(), write: true, nofollow: true, nonblock: true }
+    let file = match fs::open(w, path, opts) {
+      Err(e) => if ioerr::is_not_found(e) { continue } else { return Err(e.message) }
+      Ok(f) => f
+    }
+    let acquired = initialize_updater_lock(w, file, false)
+    let _ = fs::close(w, file)
+    if !io_result(acquired)? { return Ok(Some(name)) }
+  }
+  Ok(None)
+}

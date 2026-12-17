@@ -93,6 +93,7 @@ func writeCompact(v any) {
 }
 
 func main() {
+	if setupOracle(os.Args) { return }
 	sub := os.Args[1]
 	switch sub {
 	case "build-delta":
@@ -1079,6 +1080,110 @@ def check_machine_delta_pair(go_bin: Path, pion_bin: Path, tmp: Path) -> int:
     return 4
 
 
+def add_setup_oracle(package: Path) -> None:
+    shutil.copy2(UPDATER_DIR / "cmd/zan-setup/args.go", package / "setup_args.go")
+    (package / "setup.go").write_text(r"""package main
+
+import (
+    "encoding/json"
+    "fmt"
+    "os"
+    "github.com/AFK-surf/zan/updater/internal/installer"
+    "github.com/AFK-surf/zan/updater/internal/state"
+)
+
+func setupOracle(args []string) bool {
+    write := json.NewEncoder(os.Stdout).Encode
+    check := func(err error) {
+        if err != nil { fmt.Fprintln(os.Stderr, err); os.Exit(1) }
+    }
+    switch args[1] {
+    case "setup-args":
+        check(write(parseSetupArgs(args[3:], args[2])))
+    case "setup-owned":
+        root := args[2]
+        check(installer.ValidateInstallDir(root))
+        marker, exists, err := installer.ReadMarker(root)
+        check(err)
+        owned := installer.ResolveOwned(marker, exists)
+        active, err := installer.HasActiveStagingLock(root, owned)
+        check(err)
+        check(write(map[string]any{"strict": owned.Strict, "apps": owned.AppDirs,
+                                    "staging": owned.StagingDirs, "active": active}))
+    case "setup-hold":
+        lock, acquired, err := state.TryLock(args[2])
+        check(err)
+        if !acquired { os.Exit(1) }
+        fmt.Println("ready")
+        os.Stdin.Read(make([]byte, 1))
+        lock.Unlock()
+    default:
+        return false
+    }
+    return true
+}
+""", encoding="utf-8")
+
+
+def check_setup_core(go_bin: Path, pion_bin: Path, tmp: Path) -> int:
+    cases = [
+        (r"Zan-Setup.exe /S /D=D:\a\_temp\zan-smoke", ["/S", r"/D=D:\a\_temp\zan-smoke"]),
+        (r"Zan-Setup.exe /S /D=C:\My Apps\Zan", ["/S", r"/D=C:\My", r"Apps\Zan"]),
+        (r"Uninstall.exe /S _?=D:\a\_temp\zan-smoke", ["/S", r"_?=D:\a\_temp\zan-smoke"]),
+        ("", ["--uninstall", "--no-launch"]),
+        ("", ["--install-pipe", r"--dir=C:\Users\lin\AppData\Local\Zan", "--no-desktop", "--default-browser"]),
+        ('"C:\\安装 文件\\Setup.exe" /d="C:\\新 目录"', ["/d=ignored", "--ZAN-ELEVATED"]),
+        ("", ["--silent", "--DIR", '"C:\\One Two"', "--dir", "--no-launch", "--dir"]),
+        ("Uninstall.exe _?=C:\\App Folder", ["/Uninstall", "_?=C:\\App", "Folder"]),
+    ]
+    for raw, argv in cases:
+        args = ["setup-args", raw, *argv]
+        expected = json.loads(subprocess.check_output([go_bin, *args]))
+        actual = json.loads(subprocess.check_output([pion_bin, *args]))
+        assert actual == {k: v for k, v in expected.items() if v is not False}, (args, expected, actual)
+
+    root = tmp / "setup-ownership"
+    root.mkdir()
+    marker = root / ".zan-installed"
+    stage = ".staging-app-live"
+    strict = {"format": "zan-manifest-v1", "version": "1", "appDir": "app-1",
+              "ownedAppDirs": ["app-2", "app-2", "../app-3", "app-CON"],
+              "ownedStagingDirs": [stage, ".staging-app-absent", ".staging-app-../bad"]}
+    args = ["setup-owned", str(root)]
+
+    def compare(active: str = "") -> None:
+        expected = json.loads(subprocess.check_output([go_bin, *args]))
+        actual = json.loads(subprocess.check_output([pion_bin, *args]))
+        for key in ["apps", "staging"]:
+            assert sorted(actual.get(key, [])) == sorted(expected[key]), (expected, actual)
+        assert actual.get("strict", False) == expected["strict"]
+        assert actual.get("active", "") == expected["active"] == active
+        assert not (root / ".staging-app-absent.lock").exists()
+
+    compare()
+    (root / "current.json").write_text('{"appDir":"app-99"}', encoding="utf-8")
+    for binary in [go_bin, pion_bin]:
+        assert run_bin(binary, args)[0] == 1
+    marker.write_text(json.dumps(strict), encoding="utf-8")
+    compare()
+    with subprocess.Popen([go_bin, "setup-hold", root / (stage + ".lock")],
+                          stdin=subprocess.PIPE, stdout=subprocess.PIPE) as holder:
+        try:
+            assert holder.stdout.readline().strip() == b"ready"
+            compare(stage)
+            marker.write_text(json.dumps(dict(strict, ownedStagingDirs=[])), encoding="utf-8")
+            compare()
+            marker.write_text("zan=1\r\n", encoding="utf-8")
+            compare(stage)
+        finally:
+            holder.stdin.close()
+            assert holder.wait(timeout=10) == 0
+    compare()
+    print("Setup args, ownership and live Go staging lock parity passed")
+    return len(cases) + 7
+
+
+
 def windows_delta_oracle(tmp: Path) -> Path:
     mod = tmp / "machine-oracle"
     mod.mkdir()
@@ -1088,6 +1193,7 @@ def windows_delta_oracle(tmp: Path) -> Path:
     (mod / "main.go").write_text("""package main
 import ("fmt"; "os"; "github.com/AFK-surf/zan/updater/internal/delta")
 func main() {
+    if setupOracle(os.Args) { return }
     args := os.Args
     if args[1] == "build-delta" {
         s, err := delta.BuildDelta(args[2], args[3], args[4], args[5], args[6], args[7])
@@ -1100,6 +1206,7 @@ func main() {
     }
 }
 """, encoding="utf-8")
+    add_setup_oracle(mod)
     binary = tmp / "delta-oracle.exe"
     subprocess.check_call(["go", "build", "-o", str(binary), "."], cwd=mod)
     return binary
@@ -1204,7 +1311,8 @@ func main() {
             assert rc == 1 and b"timed out waiting" in err, (rc, err)
     print("Windows relaunch in restricted Job and verify-boot crash, handoff and live PID passed")
     print("Windows verify-boot exit codes 0/20/1, machine-apply argument, PF64 and delta guards passed")
-    return 21 + check_machine_delta_pair(windows_delta_oracle(tmp), pion_bin, tmp)
+    oracle = windows_delta_oracle(tmp)
+    return 21 + check_machine_delta_pair(oracle, pion_bin, tmp) + check_setup_core(oracle, pion_bin, tmp)
 
 
 def check_launcher_shell(go_bin: Path, pion_bin: Path, tmp: Path) -> int:
@@ -2315,6 +2423,7 @@ def main() -> None:
         oracle_pkg = mod_root / "cmd" / "parity-oracle"
         oracle_pkg.mkdir(parents=True)
         shutil.copy2(UPDATER_DIR / "cmd/zan-launcher/resolve.go", oracle_pkg / "resolve.go")
+        add_setup_oracle(oracle_pkg)
         (oracle_pkg / "main.go").write_text(GO_ORACLE_MAIN, encoding="utf-8")
         (oracle_pkg / "archive.go").write_text(GO_ARCHIVE_ORACLE, encoding="utf-8")
         go_bin = tmp / "go_oracle_bin"
@@ -2518,6 +2627,7 @@ def main() -> None:
         checks += check_updater_commands(go_exe, pion_bin, tmp)
         checks += check_bundle_archives(go_bin, pion_bin, tmp)
         checks += check_machine_delta_pair(go_bin, pion_bin, tmp)
+        checks += check_setup_core(go_bin, pion_bin, tmp)
         checks += check_zdelta_archive(go_bin, pion_bin, tmp)
         checks += check_release_tool(go_exe, pion_bin, tmp)
         checks += check_setup_pack(go_exe, go_bin, pion_bin, tmp)

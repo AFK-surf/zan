@@ -2,6 +2,7 @@
 ///| codecs (RFC 8259 `std/json`), and launcher directory resolution.
 
 import "fs"
+import "json"
 import "os"
 
 fn read_text(w : World, path : String) -> Result[String, String] {
@@ -124,6 +125,30 @@ fn dispatch(w : World, args : Array[String]) -> Result[String, String] {
     }
   } else if sub == "state-normalize" && n == 4 {
     Ok(normalize_update_state(args[2]) + "|" + normalize_update_layer(args[3]) + "\n")
+  } else if sub == "setup-args" && n >= 3 {
+    let argv : Array[String] = []
+    for i in 3..<n { argv.push(args[i]) }
+    let o = setup_args(argv, args[2])
+    let fields : Array[json::JsonField] = []
+    jf_b_opt(fields, "Silent", o.silent)
+    jf_b_opt(fields, "InstallPipe", o.install_pipe)
+    jf_b_opt(fields, "Uninstall", o.uninstall)
+    jf_b_opt(fields, "NoLaunch", o.no_launch)
+    jf_b_opt(fields, "NoDesktop", o.no_desktop)
+    jf_b_opt(fields, "DefaultBrowser", o.default_browser)
+    jf_b_opt(fields, "Elevated", o.elevated)
+    jf_s(fields, "InstallDir", o.install_dir)
+    jf_s(fields, "UninstDir", o.uninst_dir)
+    Ok(json::stringify(json::JsonValue::JObj(fields)))
+  } else if sub == "setup-owned" && n == 3 {
+    let fields : Array[json::JsonField] = []
+    if setup_user_owned(w, args[2])? is Some(owned) {
+      jf_b_opt(fields, "strict", owned.strict)
+      jf_arr_opt(fields, "apps", owned.marker.owned)
+      jf_arr_opt(fields, "staging", owned.marker.staging)
+      jf_s_opt(fields, "active", setup_active_stage(w, args[2], owned)?.unwrap_or(""))
+    }
+    Ok(json::stringify(json::JsonValue::JObj(fields)))
   } else if sub == "resolve-app" && n == 4 {
     let r = resolve_active_app_dir(w, args[2], args[3] == "1")?
     Ok("OK|" + r.dir + "|" + r.active + "|" + (if r.is_machine { "1" } else { "0" }) + "\n")
