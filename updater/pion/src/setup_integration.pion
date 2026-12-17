@@ -1,0 +1,244 @@
+///| Windows registration is committed only after every shortcut is written.
+///| On failure, restore changed values in reverse order without deleting keys
+///| that may contain another installation's values.
+import "fs"
+import "fs_ops"
+import "ioerr"
+import "win_ops"
+
+let SETUP_UNINSTALL : String = "Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\Zan"
+let SETUP_CLIENT : String = "Software\\Clients\\StartMenuInternet\\Zan"
+let SETUP_HTML : String = "Software\\Classes\\ZanHTML"
+let SETUP_REGISTERED : String = "Software\\RegisteredApplications"
+
+enum SetupValue {
+  Text(String)
+  Dword(Int64)
+}
+
+struct SetupRegistry {
+  read : (String, String, Bool) -> Result[Option[SetupValue], String]
+  write : (String, String, Option[SetupValue]) -> Result[Unit, String]
+  delete_tree : (String) -> Result[Unit, String]
+  notify : () -> Unit
+}
+
+fn setup_allow_missing(result : Result[Unit, win_ops::WinOpsError]) -> Result[Unit, String] {
+  if result is Err(win_ops::WinOpsError::NotFound(_)) { return Ok(()) }
+  win_result(result)
+}
+
+fn setup_registry(hive : win_ops::RegHive) -> SetupRegistry {
+  SetupRegistry::{
+    read: fn(key : String, name : String, number : Bool) -> Result[Option[SetupValue], String] {
+      if number {
+        match win_ops::reg_get_dword(hive, key, name) {
+          Ok(v) => Ok(Some(SetupValue::Dword(v)))
+          Err(win_ops::WinOpsError::NotFound(_)) => Ok(None)
+          Err(e) => Err(e.message())
+        }
+      } else {
+        match win_ops::reg_get_string(hive, key, name) {
+          Ok(v) => Ok(Some(SetupValue::Text(v)))
+          Err(win_ops::WinOpsError::NotFound(_)) => Ok(None)
+          Err(e) => Err(e.message())
+        }
+      }
+    },
+    write: fn(key : String, name : String, value : Option[SetupValue]) -> Result[Unit, String] {
+      match value {
+        Some(SetupValue::Text(v)) => win_result(win_ops::reg_set_string(hive, key, name, v))
+        Some(SetupValue::Dword(v)) => win_result(win_ops::reg_set_dword(hive, key, name, v))
+        None => setup_allow_missing(win_ops::reg_delete_value(hive, key, name))
+      }
+    },
+    delete_tree: fn(key : String) -> Result[Unit, String] { setup_allow_missing(win_ops::reg_delete_tree(hive, key)) },
+    notify: fn() -> Unit { let _ = win_ops::shell_notify_assoc_changed() },
+  }
+}
+
+fn setup_values(
+  root : String, version : String, machine : Bool, kb : Int64,
+) -> Array[(String, String, SetupValue)] {
+  let launcher = "\"" + path_join_for(root, "ZanLauncher.exe", true) + "\""
+  let uninstall = "\"" + path_join_for(root, "Uninstall.exe", true) + "\"" + (if machine { "" } else { " --uninstall" })
+  let icon = path_join_for(root, "zan.ico", true) + ",0"
+  let client = SETUP_CLIENT
+  let caps = client + "\\Capabilities"
+  let key = SETUP_UNINSTALL
+  let values : Array[(String, String, SetupValue)] = []
+  let put = fn(k : String, name : String, s : String) -> Unit { values.push((k, name, SetupValue::Text(s))) }
+  put(key, "DisplayName", "Zan")
+  put(key, "DisplayVersion", version)
+  put(key, "Publisher", "AFK-surf")
+  put(key, "InstallLocation", root)
+  put(key, "DisplayIcon", icon)
+  put(key, "UninstallString", uninstall)
+  put(key, "QuietUninstallString", uninstall + " /S")
+  put(SETUP_HTML, "", "Zan HTML Document")
+  put(SETUP_HTML + "\\DefaultIcon", "", icon)
+  put(SETUP_HTML + "\\shell\\open\\command", "", launcher + " --single-argument %1")
+  put(client, "", "Zan")
+  put(client + "\\DefaultIcon", "", icon)
+  put(client + "\\shell\\open\\command", "", launcher)
+  for app in [SETUP_HTML + "\\Application", caps] {
+    put(app, "ApplicationName", "Zan")
+    put(app, "ApplicationDescription", "Zan Browser")
+    put(app, "ApplicationIcon", icon)
+  }
+  put(caps + "\\Startmenu", "StartMenuInternet", "Zan")
+  put(SETUP_REGISTERED, "Zan", caps)
+  for proto in ["http", "https"] { put(caps + "\\URLAssociations", proto, "ZanHTML") }
+  for ext in [".htm", ".html", ".shtml", ".xht", ".xhtml", ".webp", ".pdf"] {
+    put(caps + "\\FileAssociations", ext, "ZanHTML")
+  }
+  for name in ["NoModify", "NoRepair"] { values.push((key, name, SetupValue::Dword(1L))) }
+  values.push((key, "EstimatedSize", SetupValue::Dword(kb)))
+  values
+}
+
+struct SetupShell {
+  registry : SetupRegistry
+  create_shortcuts : (String, Bool) -> Result[Unit, String]
+  remove_shortcuts : () -> Result[Unit, String]
+}
+
+fn setup_register(
+  shell : SetupShell, root : String, version : String, machine : Bool, kb : Int64, desktop : Bool,
+) -> Result[Unit, String] {
+  let reg = shell.registry
+  let undo : Array[(String, String, Option[SetupValue])] = []
+  let install = fn() -> Result[Unit, String] {
+    for entry in setup_values(root, version, machine, kb) {
+      let (key, name, value) = entry
+      let previous = reg.read(key, name, value is SetupValue::Dword(_))?
+      reg.write(key, name, Some(value))?
+      undo.push((key, name, previous))
+    }
+    shell.create_shortcuts(root, desktop)
+  }
+  let result = install()
+  let errors : Array[String] = []
+  if result is Err(e) {
+    errors.push(e)
+    let mut i = undo.length()
+    while i > 0 {
+      i -= 1
+      let (key, name, previous) = undo[i]
+      if reg.write(key, name, previous) is Err(reason) { errors.push(reason) }
+    }
+  }
+  reg.notify()
+  if errors.is_empty() { Ok(()) } else { Err(errors.join(", ")) }
+}
+
+fn setup_unregister(shell : SetupShell, root : String) -> Result[Unit, String] {
+  let reg = shell.registry
+  let location = match reg.read(SETUP_UNINSTALL, "InstallLocation", false)? {
+    Some(SetupValue::Text(s)) => s
+    _ => return Ok(())
+  }
+  if location == "" || !eq_ignore_ascii_case(clean_path_for(location, true), clean_path_for(root, true)) {
+    return Ok(())
+  }
+  // InstallLocation must survive every partial failure so a retry can finish.
+  let errors : Array[String] = []
+  if shell.remove_shortcuts() is Err(e) { errors.push(e) }
+  if reg.write(SETUP_REGISTERED, "Zan", None) is Err(e) { errors.push(e) }
+  for key in [SETUP_CLIENT, SETUP_HTML] {
+    if reg.delete_tree(key) is Err(e) { errors.push(e) }
+  }
+  if errors.is_empty() && reg.delete_tree(SETUP_UNINSTALL) is Err(e) { errors.push(e) }
+  reg.notify()
+  if errors.is_empty() { Ok(()) } else { Err(errors.join(", ")) }
+}
+
+// Bind ShortcutInfo to win_ops::ShortcutInfo when the host moves to 0.3.0.
+// Keep the native error type and argument order so no adapters are required.
+struct SetupHost[ShortcutInfo] {
+  create_shortcut : (String, String, String, String, String, Int, String, String) -> Result[Unit, win_ops::WinOpsError]
+  read_shortcut : (String) -> Result[ShortcutInfo, win_ops::WinOpsError]
+  shell_open : (String) -> Result[Unit, win_ops::WinOpsError]
+  message_box_error : (String, String) -> Result[Unit, win_ops::WinOpsError]
+  set_default_dll_directories_system32 : () -> Result[Unit, win_ops::WinOpsError]
+  system_directory : () -> Result[String, win_ops::WinOpsError]
+  raw_command_line : () -> Result[String, win_ops::WinOpsError]
+  spawn_raw_cmdline : (String, String, Int64) -> Result[(Int, Option[Int]), win_ops::WinOpsError]
+}
+
+struct SetupShortcut {
+  path : String
+  target : String
+  args : String
+  work_dir : String
+  icon_path : String
+  icon_index : Int
+  app_user_model_id : String
+  description : String
+}
+
+fn setup_links(root : String, menu : String, desktop : Option[String]) -> Array[SetupShortcut] {
+  let launcher = SetupShortcut::{
+    path: path_join(menu, "Zan.lnk"), target: path_join(root, "ZanLauncher.exe"),
+    args: "", work_dir: root, icon_path: path_join(root, "zan.ico"), icon_index: 0,
+    app_user_model_id: "AFKSurf.Zan", description: "",
+  }
+  let links = [launcher, SetupShortcut::{
+    ..launcher, path: path_join(menu, "Uninstall Zan.lnk"), target: path_join(root, "Uninstall.exe"),
+    args: "--uninstall", app_user_model_id: "",
+  }]
+  if desktop is Some(dir) { links.push(SetupShortcut::{ ..launcher, path: path_join(dir, "Zan.lnk") }) }
+  links
+}
+
+// Snapshot every target before invoking the host's shortcut writer. Never
+// remove a pre-existing directory or use recursive deletion for rollback.
+fn setup_write_links(
+  w : World, links : Array[SetupShortcut],
+  create_shortcut : (String, String, String, String, String, Int, String, String) -> Result[Unit, win_ops::WinOpsError],
+) -> Result[Unit, String] {
+  let saved : Array[Option[Bytes]] = []
+  let missing : Array[String] = []
+  let created : Array[String] = []
+  for link in links {
+    let dir = path_dir(link.path)
+    if !setup_root_exists(w, dir)? && !missing.contains(dir) { missing.push(dir) }
+    match fs::lstat(w, link.path) {
+      Err(e) => if ioerr::is_not_found(e) { saved.push(None) } else { return Err(e.message) }
+      Ok(info) => {
+        if !(info.kind is fs::FileKind::File) { return Err("invalid shortcut " + link.path) }
+        let old = fs_result(fs_ops::read_under_nofollow(dir, path_base(link.path)))?
+        if old.data.length().to_int64() != old.size { return Err("incomplete shortcut snapshot") }
+        saved.push(Some(old.data))
+      }
+    }
+  }
+  let mut touched = 0
+  let apply = fn() -> Result[Unit, String] {
+    for dir in missing {
+      io_result(fs::create_dir_all(w, path_dir(dir)))?
+      if !io_result(fs::create_dir(w, dir))? { return Err("shortcut directory changed") }
+      created.push(dir)
+    }
+    for link in links {
+      touched += 1
+      win_result(create_shortcut(link.path, link.target, link.work_dir, link.args, link.icon_path,
+        link.icon_index, link.app_user_model_id, link.description))?
+    }
+    Ok(())
+  }
+  if apply() is Err(reason) {
+    let errors = [reason]
+    while touched > 0 {
+      touched -= 1
+      let path = links[touched].path
+      match saved[touched] {
+        Some(bytes) => if fs_result(fs_ops::write_file_atomic(path, bytes, mode=420)) is Err(e) { errors.push(e) }
+        None => if fs::remove_file(w, path) is Err(e) && !ioerr::is_not_found(e) { errors.push(e.message) }
+      }
+    }
+    for dir in created { let _ = fs::remove_dir(w, dir) }
+    return Err(errors.join(", "))
+  }
+  Ok(())
+}

@@ -1,0 +1,151 @@
+///| The engine receives argv plus the original Windows command line.
+///| NSIS /D= and _?= consume the rest of the latter, including spaces.
+import "strs"
+
+struct SetupOptions {
+  mut silent : Bool
+  mut install_pipe : Bool
+  mut uninstall : Bool
+  mut no_launch : Bool
+  mut no_desktop : Bool
+  mut default_browser : Bool
+  mut elevated : Bool
+  mut install_dir : String
+  mut uninst_dir : String
+}
+
+fn setup_args(args : Array[String], raw : String) -> SetupOptions {
+  let o = SetupOptions::{
+    silent: false, install_pipe: false, uninstall: false, no_launch: false, no_desktop: false,
+    default_browser: false, elevated: false, install_dir: "", uninst_dir: "",
+  }
+  let mut i = 0
+  while i < args.length() {
+    let a = args[i]
+    i = i + 1
+    let flag = strs::to_upper(a)
+    match flag {
+      "/S" | "--SILENT" => o.silent = true
+      "--INSTALL-PIPE" => o.install_pipe = true
+      "--UNINSTALL" | "/UNINSTALL" => o.uninstall = true
+      "--NO-LAUNCH" => o.no_launch = true
+      "--NO-DESKTOP" => o.no_desktop = true
+      "--DEFAULT-BROWSER" => o.default_browser = true
+      "--ZAN-ELEVATED" => o.elevated = true
+      "--DIR" => if i < args.length() {
+        o.install_dir = args[i].trim("\"")
+        i = i + 1
+      }
+      _ => if flag.starts_with("/D=") || flag.starts_with("--DIR=") {
+        o.install_dir = a.slice(if flag.starts_with("/") { 3 } else { 6 }, a.length()).trim("\"")
+      } else if flag.starts_with("_?=") {
+        o.uninst_dir = a.slice(3, a.length()).trim("\"")
+        o.uninstall = true
+      }
+    }
+  }
+  // Scan original bytes so a Unicode path before a switch cannot shift offsets.
+  for prefix in [" /D=", " _?="] {
+    for pos in 0..<(raw.length() - 3) {
+      if raw.code_unit_at(pos) != 32 { continue }
+      if !eq_ignore_ascii_case(raw.slice(pos, pos + 4), prefix) { continue }
+      let tail = trim_go_space(raw.slice(pos + 4, raw.length())).trim("\"")
+      if tail != "" {
+        if prefix == " /D=" { o.install_dir = tail } else { o.uninst_dir = tail; o.uninstall = true }
+      }
+      break
+    }
+  }
+  o
+}
+
+fn setup_command_tail(raw : String) -> String {
+  let mut i = 0
+  while i < raw.length() && (raw.code_unit_at(i) == 32 || raw.code_unit_at(i) == 9) { i += 1 }
+  let text = raw.slice(i, raw.length())
+  if text.starts_with("\"") {
+    let end = text.slice(1, text.length()).index_of("\"")
+    if end < 0 { return "" }
+    i = end + 2
+  } else {
+    i = strs::index_of_any(text, " \t")
+    if i < 0 { return "" }
+  }
+  while i < text.length() && (text.code_unit_at(i) == 32 || text.code_unit_at(i) == 9) { i += 1 }
+  text.slice(i, text.length())
+}
+
+enum SetupEvent {
+  Progress(Int, String, String)
+  Done(String)
+  Error(String)
+}
+
+// UI and stdin are supplied by the host. A cancelled install must stop before
+// activation. The engine never writes untrusted details as extra protocol lines.
+struct SetupPipe {
+  emit : (String) -> Result[Unit, String]
+  cancelled : () -> Bool
+}
+
+fn setup_cancel(line : String) -> Bool { trim_go_space(line) == "CANCEL" }
+
+fn setup_field(value : String) -> String {
+  value.replace("\t", " ").replace("\r", " ").replace("\n", " ")
+}
+
+fn setup_emit(pipe : SetupPipe, event : SetupEvent) -> Result[Unit, String] {
+  let line = match event {
+    SetupEvent::Progress(pct, stage, detail) => {
+      if pct < 0 || pct > 100 { return Err("invalid Setup progress") }
+      "PROGRESS\t" + pct.to_string() + "\t" + setup_field(stage) + "\t" + setup_field(detail)
+    }
+    SetupEvent::Done(dir) => {
+      if dir == "" || setup_field(dir) != dir { return Err("invalid Setup destination") }
+      "DONE\t" + dir
+    }
+    SetupEvent::Error(msg) => {
+      if msg == "" { return Err("empty Setup error") }
+      "ERROR\t" + setup_field(msg)
+    }
+  }
+  if line.length() >= 65536 { return Err("oversized Setup pipe record") }
+  pipe.emit(line + "\n")
+}
+
+fn setup_decode(line : String) -> Option[SetupEvent] {
+  let parts = line.trim("\r\n").split("\t")
+  if parts.length() < 2 { return None }
+  match parts[0] {
+    "DONE" => if parts[1] == "" { None } else { Some(SetupEvent::Done(parts[1])) }
+    "ERROR" => if parts[1] == "" { None } else { Some(SetupEvent::Error(parts[1])) }
+    "PROGRESS" => {
+      if parts.length() < 4 { return None }
+      let mut pct = 0
+      for i in 0..<parts[1].length() {
+        let digit = parts[1].code_unit_at(i) - 48
+        if digit < 0 || digit > 9 { break }
+        pct = 10 * pct + digit
+        if pct >= 100 { pct = 100; break }
+      }
+      Some(SetupEvent::Progress(pct, parts[2], parts[3]))
+    }
+    _ => None
+  }
+}
+
+fn setup_completion(events : Array[SetupEvent], code : Int) -> Result[String, String] {
+  let mut dir = ""
+  let mut error = ""
+  for event in events {
+    match event {
+      SetupEvent::Done(path) => dir = path
+      SetupEvent::Error(msg) => error = msg
+      _ => ()
+    }
+  }
+  if error != "" { return Err(error) }
+  if code != 0 { return Err("Installer engine exited with code " + code.to_string() + ".") }
+  if dir == "" { return Err("Installer engine exited without confirming completion.") }
+  Ok(dir)
+}

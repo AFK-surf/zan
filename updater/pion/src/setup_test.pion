@@ -1,0 +1,105 @@
+import "fs"
+import "os"
+import "win_ops"
+
+test "Setup parses NSIS raw tails, modern options and elevated command lines" {
+  let silent = setup_args(["/S", "/D=D:\\a\\_temp\\zan-smoke"], "Zan-Setup.exe /S /D=D:\\a\\_temp\\zan-smoke")
+  debug_assert(silent.silent && !silent.uninstall && silent.install_dir == "D:\\a\\_temp\\zan-smoke", "silent")
+  let raw = "  \"C:\\Setup Folder\\Zan.exe\" \t/s /d=C:\\My Apps\\Zan"
+  let spaces = setup_args(["/s", "/d=C:\\My", "Apps\\Zan"], raw)
+  debug_assert(spaces.silent && spaces.install_dir == "C:\\My Apps\\Zan", "unquoted /D tail")
+  debug_assert(setup_command_tail(raw) == "/s /d=C:\\My Apps\\Zan", "preserve UAC tail")
+  debug_assert(setup_command_tail("Zan.exe\t /S") == "/S" && setup_command_tail("\"unterminated") == "", "exe")
+  let remove = setup_args(["/S", "_?=D:\\a\\_temp\\zan-smoke"], "Uninstall.exe /S _?=D:\\a\\_temp\\zan-smoke")
+  debug_assert(remove.silent && remove.uninstall && remove.uninst_dir == "D:\\a\\_temp\\zan-smoke", "NSIS uninstall")
+  let modern = setup_args(["--uninstall", "--no-launch"], "")
+  debug_assert(!modern.silent && modern.uninstall && modern.no_launch, "modern")
+  let pipe = setup_args(["--install-pipe", "--dir=C:\\Users\\lin\\AppData\\Local\\Zan", "--no-desktop", "--default-browser"], "")
+  debug_assert(pipe.install_pipe && pipe.no_desktop && pipe.default_browser &&
+    pipe.install_dir == "C:\\Users\\lin\\AppData\\Local\\Zan", "UI")
+  let elevated = setup_args(["--dir", "\"C:\\New App\"", "--ZAN-ELEVATED", "--dir"], "")
+  debug_assert(elevated.elevated && elevated.install_dir == "C:\\New App", "last complete option")
+}
+
+test "Setup pipe preserves tabs, ignores unknown events and requires DONE plus successful exit" {
+  let lines : Array[String] = []
+  let pipe = SetupPipe::{
+    emit: fn(s : String) -> Result[Unit, String] { lines.push(s); Ok(()) },
+    cancelled: fn() -> Bool { setup_cancel(" CANCEL\r\n") },
+  }
+  debug_assert(pipe.cancelled() && !setup_cancel("cancel") && !setup_cancel("CANCEL now"), "cancel")
+  must_ok(setup_emit(pipe, SetupEvent::Progress(84, "Configuring", "Windows sandbox")))
+  must_ok(setup_emit(pipe, SetupEvent::Done("C:\\安装 目录")))
+  debug_assert(lines == ["PROGRESS\t84\tConfiguring\tWindows sandbox\n", "DONE\tC:\\安装 目录\n"], "wire bytes")
+  debug_assert(setup_decode(lines[0]) is Some(SetupEvent::Progress(84, "Configuring", "Windows sandbox")), "progress")
+  debug_assert(setup_decode("PROGRESS\t201\tA\tB") is Some(SetupEvent::Progress(100, _, _)), "clamp")
+  debug_assert(setup_decode("DONE\t") is None && setup_decode("other\tvalue") is None, "incomplete")
+  let events : Array[SetupEvent] = []
+  debug_assert(setup_completion(events, 0).is_err(), "missing DONE")
+  for line in lines { if setup_decode(line) is Some(event) { events.push(event) } }
+  debug_assert(must_ok(setup_completion(events, 0)) == "C:\\安装 目录", "successful completion")
+  debug_assert(setup_completion(events, 1).is_err(), "nonzero dominates")
+  must_ok(setup_emit(pipe, SetupEvent::Error("bad\nDONE\tspoof")))
+  debug_assert(lines[2] == "ERROR\tbad DONE spoof\n", "cannot inject records")
+  if setup_decode(lines[2]) is Some(error) { events.push(error) }
+  debug_assert(setup_completion(events, 0) is Err("bad DONE spoof"), "ERROR dominates")
+  debug_assert(setup_emit(pipe, SetupEvent::Done("bad\npath")).is_err(), "no malformed path")
+}
+
+test "Setup ownership accepts only exact marker paths and existing regular staging locks" (w : World) {
+  let root = mk_tmp(w, "setup-owner")
+  let marker = path_join(root, ".zan-installed")
+  debug_assert(must_ok(setup_user_owned(w, root)) is None, "fresh")
+  write_fake(w, path_join(root, ".install.lock"), "")
+  debug_assert(must_ok(setup_user_owned(w, root)) is None, "own lock")
+  write_fake(w, path_join(root, "current.json"), "{\"appDir\":\"app-foreign\"}")
+  debug_assert(setup_user_owned(w, root).is_err() && setup_machine_owned(w, root).is_err(), "current does not grant ownership")
+  write_fake(w, marker, "{\"format\":\"zan-manifest-v1\",\"version\":\"1\",\"appDir\":\"app-1\"," +
+    "\"ownedAppDirs\":[\"app-2\",\"../app-3\",\"app-2\",\"app-..\"]," +
+    "\"ownedRootFiles\":[\"../mine\",\"zan.ico\",\"dir/file\",\"app:stream\"]," +
+    "\"ownedStagingDirs\":[\".staging-app-1\",\".staging-app-1\",\".staging-app-a..b\",\".staging-app-2\"]}")
+  let owned = match must_ok(setup_user_owned(w, root)) { Some(o) => o, None => panic("marker missing") }
+  debug_assert(owned.strict && owned.marker.owned == ["app-2", "app-1"], "exact app ownership")
+  debug_assert(owned.marker.staging == [".staging-app-1", ".staging-app-2"] && owned.marker.files == ["zan.ico"], "safe leaves")
+  must_ok(io_result(fs::create_dir_all(w, path_join(root, ".staging-app-1.lock"))))
+  debug_assert(must_ok(setup_active_stage(w, root, owned)) is None, "ignore directory")
+  debug_assert(fs::lstat(w, path_join(root, ".staging-app-2.lock")).is_err(), "no new locks")
+  write_fake(w, marker, "zan=1\r\nlayout=machine-application-v1\r\n")
+  debug_assert(must_ok(setup_machine_owned(w, root)) && setup_user_owned(w, root).is_err(), "machine ownership")
+  write_fake(w, marker, "{")
+  debug_assert(setup_user_owned(w, root).is_err(), "invalid JSON")
+  if !os::is_windows() {
+    let link = path_join(root, "link")
+    must_ok(io_result(fs::symlink_dir(w, root, link)))
+    debug_assert(setup_user_owned(w, link).is_err() && setup_machine_owned(w, link).is_err(), "linked root")
+  }
+  let _ = fs::remove_all(w, root)
+}
+
+test "Setup shortcut failure restores old links and removes only newly created links and folders" (w : World) {
+  let root = mk_tmp(w, "setup-links")
+  let menu = path_join(root, "menu")
+  let desktop = path_join(root, "desktop")
+  let links = setup_links(root, menu, Some(desktop))
+  debug_assert(links.length() == 3 && links[0].app_user_model_id == "AFKSurf.Zan" && links[2].app_user_model_id == links[0].app_user_model_id, "launcher identity")
+  debug_assert(links[1].app_user_model_id == "" && links[1].args == "--uninstall" && setup_links(root, menu, None).length() == 2, "uninstall")
+  write_fake(w, links[0].path, "old")
+  let calls : Array[String] = []
+  let write = fn(path : String, target : String, work_dir : String, args : String, icon : String,
+    index : Int, id : String, description : String) -> Result[Unit, win_ops::WinOpsError] {
+    let link = links[calls.length()]
+    debug_assert(target == link.target && work_dir == root && args == link.args && icon == link.icon_path &&
+      index == 0 && id == link.app_user_model_id && description == "", "native shortcut parameters")
+    calls.push(path)
+    write_fake(w, path, "new")
+    if path == links[2].path { return Err(win_ops::WinOpsError::Unsupported) }
+    Ok(())
+  }
+  debug_assert(setup_write_links(w, links, write).is_err() && calls.length() == 3, "late failure")
+  debug_assert(must_ok(read_text(w, links[0].path)) == "old", "restore bytes")
+  debug_assert(fs::lstat(w, links[1].path).is_err() && fs::lstat(w, desktop).is_err(), "remove new links")
+  must_ok(io_result(fs::create_dir_all(w, links[1].path)))
+  debug_assert(setup_write_links(w, links, write).is_err() && calls.length() == 3, "unreadable target stops all writes")
+  debug_assert(must_ok(read_text(w, links[0].path)) == "old", "untouched")
+  let _ = fs::remove_all(w, root)
+}
