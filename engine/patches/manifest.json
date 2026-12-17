@@ -156,5 +156,61 @@
     "zan_shell_tag.h",
     "zan_shell_ui.cc",
     "zan_shell_ui.h"
+  ],
+  "contracts": [
+    {
+      "id": "overlay-api-m160",
+      "sideEffect": "Compile the surviving sidebar overlay against Chromium headers with the View declaration and explicit opaque-pointer exclusion (62dc39f8).",
+      "guardSymbol": "ZanInvarSidebar",
+      "writes": {
+        "engine/overlay": [
+          "chrome/browser/ui/zan/zan_invar_sidebar.h"
+        ]
+      },
+      "positiveTestIds": [
+        "engine/scripts/patch-contracts.test.mjs#sidebar overlay declares its Chromium header dependencies"
+      ],
+      "negativeTestIds": [
+        "engine/scripts/patch-contracts.test.mjs#sidebar drag target remains an opaque registry key"
+      ]
+    },
+    {
+      "id": "window-layout",
+      "sideEffect": "Apply card geometry before layout for normal windows, retaining split radii and fullscreen policy (0a8ee92b).",
+      "guardSymbol": "MultiContentsView::BeforeApplyLayout",
+      "writes": {
+        "engine/patches/0004-sidebar-and-frame.patch": [
+          "chrome/browser/ui/views/frame/multi_contents_view.cc"
+        ]
+      },
+      "positiveTestIds": [
+        "engine/scripts/patch-contracts.test.mjs#the M160 layout hook synchronizes normal window geometry"
+      ],
+      "negativeTestIds": [
+        "ui/scripts/inset_corner_masks_test.py"
+      ]
+    },
+    {
+      "id": "omnibox-zero-creation",
+      "sideEffect": "Create zero native Omnibox WebUI contents or popup widgets for a hidden toolbar, including delayed prewarm on .19 to .45 rolls (18b23a73, 00a6dc52).",
+      "guardSymbol": "ShouldSuppressZanPopup",
+      "writes": {
+        "engine/patches/0010-toolbar-webui.patch": [
+          "chrome/browser/ui/views/omnibox/omnibox_popup_presenter_base.cc",
+          "chrome/browser/ui/views/omnibox/omnibox_popup_aim_presenter.cc",
+          "chrome/browser/ui/views/location_bar/location_bar_view.cc"
+        ],
+        "engine/patches/0001-startup-and-crash.patch": [
+          "chrome/app/chrome_main_delegate.cc"
+        ]
+      },
+      "positiveTestIds": [
+        "ui/scripts/startup_features_test.py"
+      ],
+      "negativeTestIds": [
+        "engine/scripts/patch-contracts.test.mjs#Zan shuts off AIM and rejects suppressed WebUI before creation or display",
+        "engine/scripts/patch-contracts.test.mjs#the popup creation guard precedes the prewarm pool and its fast paths"
+      ]
+    }
   ]
 }

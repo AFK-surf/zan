@@ -76,6 +76,7 @@ jobs:
           baseline=()
           if [[ -n "${BASE_SHA}" && "${BASE_SHA}" != 0000000000000000000000000000000000000000 ]]; then
             baseline=(--baseline "${BASE_SHA}")
+            node engine/scripts/verify-host-pins.mjs "${BASE_SHA}"
           fi
           node engine/scripts/engine-drift.mjs --fetch --head "${HEAD_SHA}" "${baseline[@]}"
 
@@ -254,6 +255,7 @@ jobs:
               engine/scripts/gcp-win-incremental.test.mjs \
               engine/scripts/e2e-cdp-client.test.mjs \
               engine/scripts/patch-manifest.test.mjs \
+              engine/scripts/verify-host-artifacts.test.mjs \
               engine/scripts/patch-contracts.test.mjs \
               engine/scripts/engine-gn.test.mjs \
               engine/scripts/engine-build-id.test.mjs \

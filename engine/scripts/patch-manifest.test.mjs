@@ -476,3 +476,22 @@ test("upstreamSource handles Gitiles 429->GitHub fallback, Contents API dir chec
   walk(src.dir);
   assert.deepEqual(leftover, []);
 });
+
+test("optional behavior contracts bind each protected file to its own carrier and test IDs", async t => {
+  const rel = "engine/patches/zan.patch";
+  const dir = fixture(t);
+  const c = { id: "x", guardSymbol: "X", sideEffect: "suppress X", writes: { [rel]: ["a/x.cc"] },
+    positiveTestIds: ["case.test.mjs#positive"], negativeTestIds: ["case.test.mjs"] };
+  for (const [contracts, ok] of [
+    [undefined, true], [[c], true], [null, false], [[c, c], false],
+    [[{ ...c, guardSymbol: "" }], false], [[{ ...c, sideEffect: undefined }], false],
+    [[{ ...c, extra: 1 }], false], [[{ ...c, positiveTestIds: [] }], false],
+    [[{ ...c, negativeTestIds: ["../case.test.mjs#missing"] }], false],
+    [[{ ...c, writes: { "missing.patch": ["a/x.cc"] } }], false],
+    [[{ ...c, writes: { [rel]: ["chrome/browser/ui/zan/zan_new.h"] } }], false],
+  ]) {
+    write(dir, { "engine/patches/manifest.json": manifest({ contracts }) });
+    const errors = await checkManifest(dir);
+    assert.equal(errors.length === 0, ok, JSON.stringify({ contracts, errors }));
+  }
+});
