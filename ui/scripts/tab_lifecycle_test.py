@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Run the native createTab dispatch against a recording tab strip."""
 from cpp_host_harness import OVERLAY_DIR, ZAN_DIR, compile_and_run, extract_slice
+from chromium_test_stubs import STD_INCLUDES
 
 SIDEBAR = ZAN_DIR / "zan_invar_sidebar.cc"
 source = SIDEBAR.read_text()
@@ -81,15 +82,8 @@ def without_local_includes(path):
     return "\n".join(line for line in path.read_text().splitlines()
                      if not line.startswith('#include "'))
 
-preamble = r"""
-#include <algorithm>
-#include <cassert>
-#include <compare>
-#include <map>
-#include <optional>
+preamble = STD_INCLUDES + r"""#include <compare>
 #include <span>
-#include <string>
-#include <vector>
 
 namespace base {
 template<class T> using span = std::span<T>;

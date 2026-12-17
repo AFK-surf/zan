@@ -14,6 +14,7 @@
 import sys
 
 from cpp_host_harness import ZAN_DIR, compile_and_run, extract_slice as take
+from chromium_test_stubs import STD_INCLUDES
 
 TOAST_CC = (ZAN_DIR / "zan_toast_widget.cc").read_text(encoding="utf-8")
 LOADER_CC = (ZAN_DIR / "zan_invar_loader.cc").read_text(encoding="utf-8")
@@ -65,18 +66,7 @@ FIND_TAB_FN = take(
 
 def make_harness(mac: bool) -> str:
     return f"""
-#include <algorithm>
-#include <cassert>
-#include <cstdint>
-#include <deque>
-#include <functional>
-#include <iostream>
-#include <map>
-#include <memory>
-#include <optional>
-#include <string>
-#include <utility>
-#include <vector>
+{STD_INCLUDES}#include <deque>
 
 #include "chrome/browser/ui/zan/zan_invar_abi.h"
 #include "chrome/browser/ui/zan/zan_toast_policy.h"

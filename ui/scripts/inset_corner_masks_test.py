@@ -2303,19 +2303,7 @@ def run_mcv_v4_helper_probe(compiler: str, tmp_path: pathlib.Path):
 
     probe_src = f"""
 #define USE_AURA 1
-#include <algorithm>
-#include <array>
-#include <cstdint>
-#include <cstdio>
-#include <cstdlib>
-#include <functional>
-#include <iostream>
-#include <map>
-#include <memory>
-#include <optional>
-#include <set>
-#include <utility>
-#include <vector>
+{stubs.STD_INCLUDES}#include <array>
 
 #include "zan_empty_tab_policy.h"
 #include "zan_frame_theme_policy.h"

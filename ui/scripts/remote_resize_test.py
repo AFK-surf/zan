@@ -1,17 +1,9 @@
 """Mock host. Exercise the actual remote host with delayed Viz callbacks."""
 from pathlib import Path
 from cpp_host_harness import ZAN_DIR, compile_and_run, extract_braced
+from chromium_test_stubs import STD_INCLUDES
 
-MOCK = r"""
-#include <array>
-#include <cassert>
-#include <cstdio>
-#include <functional>
-#include <iostream>
-#include <map>
-#include <memory>
-#include <utility>
-#include <vector>
+MOCK = STD_INCLUDES + r"""#include <array>
 #include "chrome/browser/ui/zan/zan_remote_flow.h"
 #include "chrome/browser/ui/zan/zan_remote_pool.h"
 #define VLOG(x) if (false) std::clog

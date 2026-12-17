@@ -23,6 +23,7 @@ Extracts REAL production methods from `zan_invar_sidebar.cc` (`PendingArchiveObs
 import sys
 
 from cpp_host_harness import ZAN_DIR, compile_and_run, extract_slice as take
+import chromium_test_stubs as stubs
 
 SIDEBAR_SRC = (ZAN_DIR / "zan_invar_sidebar.cc").read_text(encoding="utf-8")
 
@@ -31,34 +32,14 @@ HARNESS_CODE = (
     r"""
 #include "chrome/browser/ui/zan/zan_toast_policy.h"
 
-#include <cassert>
-#include <cmath>
-#include <cstdint>
-#include <cstdio>
-#include <cstdlib>
-#include <functional>
-#include <map>
-#include <memory>
-#include <optional>
-#include <set>
-#include <string>
-#include <utility>
-#include <vector>
+""" + stubs.STD_INCLUDES + r"""#include <cmath>
 
 #define BUILDFLAG(x) 0
 
 using std::string;
 
 namespace {
-int g_checks = 0;
-void Check(bool ok, const char* what) {
-  ++g_checks;
-  if (!ok) {
-    std::fprintf(stderr, "TOAST_SIDEBAR_LIFECYCLE_FAIL: %s\n", what);
-    std::exit(1);
-  }
-}
-}  // namespace
+""" + stubs.checker("TOAST_SIDEBAR_LIFECYCLE_FAIL") + r"""}  // namespace
 
 struct GURL {
   string url = "https://example.org";

@@ -1,21 +1,14 @@
 """Mock host. Exercise the real toolbar transitions against a cached Mac frame."""
 
 from cpp_host_harness import ZAN_DIR, compile_and_run, extract_braced, extract_slice
+from chromium_test_stubs import STD_INCLUDES
 
 source = (ZAN_DIR / "zan_invar_top_toolbar.cc").read_text(encoding="utf-8")
 prepare = extract_braced(source, "bool Prepare(")
 frame = extract_slice(source, "uint64_t Key() const", "void Push()")
 height = extract_braced(source, "int TopToolbarHeight(")
 
-compile_and_run(r"""
-#include <cassert>
-#include <cstdio>
-#include <functional>
-#include <memory>
-#include <string>
-#include <utility>
-#include <vector>
-#include "chrome/browser/ui/zan/zan_top_toolbar_host_policy.h"
+compile_and_run(STD_INCLUDES + r"""#include "chrome/browser/ui/zan/zan_top_toolbar_host_policy.h"
 
 #define BUILDFLAG(x) x
 #define IS_MAC 1

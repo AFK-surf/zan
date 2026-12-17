@@ -10,6 +10,7 @@ against exact Chromium M160 observer & DownloadItem virtual signatures
 import sys
 
 from cpp_host_harness import ZAN_DIR, compile_and_run
+import chromium_test_stubs as stubs
 
 STUBS = {
     "base/files/file_path.h": r"""
@@ -342,15 +343,7 @@ class Profile {
 """,
 }
 
-HARNESS = r"""
-#include <cstdio>
-#include <cstdlib>
-#include <map>
-#include <memory>
-#include <set>
-#include <string>
-#include <vector>
-
+HARNESS = stubs.STD_INCLUDES + r"""
 #include "chrome/browser/profiles/profile.h"
 #include "chrome/browser/ui/zan/zan_download_observer.h"
 
@@ -361,15 +354,7 @@ base::OneShotTimer* base::OneShotTimer::g_last = nullptr;
 
 namespace {
 
-int g_checks = 0;
-void Check(bool ok, const char* msg) {
-  ++g_checks;
-  if (!ok) {
-    std::fprintf(stderr, "DOWNLOAD_OBSERVER_M160_FAIL: %s\n", msg);
-    std::exit(1);
-  }
-}
-
+""" + stubs.checker("DOWNLOAD_OBSERVER_M160_FAIL") + r"""
 class FakeDownloadItem : public download::DownloadItem {
  public:
   uint32_t id = 1;

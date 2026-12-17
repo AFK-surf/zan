@@ -203,20 +203,7 @@ def build_host_cpp() -> str:
     to_rect = extract_braced(SIDEBAR_CC, "zan::WebViewDragRect ToWebViewDragRect(")
 
     return f"""
-#include <algorithm>
-#include <cstdint>
-#include <cstdlib>
-#include <functional>
-#include <iostream>
-#include <map>
-#include <memory>
-#include <optional>
-#include <set>
-#include <span>
-#include <string>
-#include <utility>
-#include <variant>
-#include <vector>
+{stubs.STD_INCLUDES}#include <span>
 
 #include "chrome/browser/ui/zan/zan_split_drag_policy.h"
 #include "chrome/browser/ui/zan/zan_tab_tearoff_policy.h"
@@ -225,15 +212,7 @@ def build_host_cpp() -> str:
 #define FROM_HERE 0
 
 namespace {{
-int g_checks = 0;
-void Check(bool ok, const char* msg) {{
-  ++g_checks;
-  if (!ok) {{
-    std::cerr << "WEBVIEW_DRAG_HOST_CPP_FAIL: " << msg << "\\n";
-    std::exit(1);
-  }}
-}}
-}}  // namespace
+{stubs.checker("WEBVIEW_DRAG_HOST_CPP_FAIL")}}}  // namespace
 
 using SkColor = uint32_t;
 inline uint8_t SkColorGetR(SkColor c) {{ return static_cast<uint8_t>((c >> 16) & 0xFF); }}

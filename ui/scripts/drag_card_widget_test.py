@@ -9,6 +9,7 @@ import sys
 
 from cpp_host_harness import ZAN_DIR, compile_and_run
 from peek_rail_widget_test import MOCKS as RAIL_MOCKS
+from chromium_test_stubs import STD_INCLUDES
 
 MOCKS = dict(RAIL_MOCKS)
 MOCKS["base/functional/callback_forward.h"] = '#include "base/functional/callback.h"\n'
@@ -57,14 +58,7 @@ MOCKS[loader] = "#include <string_view>\n" + MOCKS[loader]
 widget = "ui/views/widget/widget.h"
 MOCKS[widget] = MOCKS[widget].replace("  void Hide()", "  void LayoutRootViewIfNecessary() {}\n  void Hide()")
 
-MAIN = r'''
-#include <cstdio>
-#include <cstdlib>
-#include <iostream>
-#include <map>
-#include <string>
-#include <vector>
-
+MAIN = STD_INCLUDES + r'''
 #include "build/build_config.h"
 #include "chrome/browser/ui/zan/zan_drag_card_widget.h"
 #include "chrome/browser/ui/zan/zan_invar_loader.h"

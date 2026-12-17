@@ -53,15 +53,7 @@ def make_m160_pin_harness() -> str:
     general = take(SIDEBAR_CC, "void ZanInvarSidebar::OnTabChangedAt(", "#if CHROME_VERSION_MAJOR")
     push = take(SIDEBAR_CC, "void ZanInvarSidebar::PushSnapshot()", "std::string ZanInvarSidebar::GetFaviconScopeKey")
     schedule = take(SIDEBAR_CC, "void ZanInvarSidebar::ScheduleCoalescedSnapshot()", "void ZanInvarSidebar::OnTabStripModelChanged")
-    return r"""
-#include <array>
-#include <cassert>
-#include <functional>
-#include <iostream>
-#include <optional>
-#include <string>
-#include <utility>
-#include <vector>
+    return stubs.STD_INCLUDES + r"""#include <array>
 #include "chrome/browser/ui/zan/zan_win_layout_policy.h"
 #include "chrome/browser/ui/zan/zan_tab_batch_policy.h"
 
@@ -243,14 +235,7 @@ int main() {
 
 def make_copy_url_harness() -> str:
     return f"""
-#include <cassert>
-#include <functional>
-#include <iostream>
-#include <memory>
-#include <optional>
-#include <string>
-#include <utility>
-
+{stubs.STD_INCLUDES}
 #include "chrome/browser/ui/zan/zan_toast_policy.h"
 
 #define BUILDFLAG(X) BUILDFLAG_##X

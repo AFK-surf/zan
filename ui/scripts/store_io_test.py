@@ -33,22 +33,11 @@ SIDEBAR_CHANGE_CB_BODY = (
 HARNESS_CODE = (
     r"""
 #include "chrome/browser/ui/zan/zan_boost_policy.h"
-#include <algorithm>
-#include <cctype>
+""" + stubs.STD_INCLUDES + r"""#include <cctype>
 #include <climits>
-#include <cstdint>
-#include <cstdlib>
 #include <filesystem>
 #include <fstream>
-#include <iostream>
-#include <map>
-#include <memory>
-#include <optional>
-#include <set>
 #include <sstream>
-#include <string>
-#include <utility>
-#include <vector>
 
 #if defined(_WIN32)
 #define ZAN_BUILDFLAG_IS_WIN 1

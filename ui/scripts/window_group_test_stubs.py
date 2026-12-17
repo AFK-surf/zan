@@ -115,18 +115,7 @@ WINDOW_GROUP_PRELUDE = (
     r"""
 #include "chrome/browser/ui/zan/zan_profile_gate.h"
 
-#include <cstdint>
-#include <cstdlib>
-#include <functional>
-#include <iostream>
-#include <map>
-#include <memory>
-#include <optional>
-#include <set>
-#include <string>
-#include <utility>
-#include <vector>
-
+""" + stubs.STD_INCLUDES + r"""
 using std::string;
 
 """

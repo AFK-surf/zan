@@ -27,19 +27,7 @@ READ_THEME = extract_braced(SIDEBAR_CC, "std::string ReadSpaceThemeFields(")
 READ_EDIT = extract_braced(SIDEBAR_CC, "std::string ReadSpaceEditFields(")
 BRANCH = extract_braced(SIDEBAR_CC, '  if (method == "updateSpaceTheme" || method == "updateSpace")')
 
-HARNESS = r"""
-#include <cassert>
-#include <cstdint>
-#include <cstdio>
-#include <functional>
-#include <map>
-#include <memory>
-#include <optional>
-#include <string>
-#include <utility>
-#include <variant>
-#include <vector>
-#include "chrome/browser/ui/zan/zan_space_theme_policy.h"
+HARNESS = stubs.STD_INCLUDES + r"""#include "chrome/browser/ui/zan/zan_space_theme_policy.h"
 
 namespace base {
 """ + stubs.BASE_VALUES + r"""

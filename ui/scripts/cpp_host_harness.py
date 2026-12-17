@@ -79,6 +79,13 @@ def extract_slice(
     return source[idx:end_idx]
 
 
+def upto(source: str, start: str, end: str, keep_start: bool = True) -> str:
+    """The text from `start` (kept or not) to just before `end`: C++ of a patch's post-image, `start` unique in it."""
+    assert source.count(start) == 1, f"{start!r} must occur once"
+    tail = source.split(start, 1)[1].split(end, 1)[0]
+    return start + tail if keep_start else tail
+
+
 def _skip_cpp_non_code(source: str, i: int) -> int:
     """Advance past C++ comments or string/char literals starting at index i."""
     n = len(source)

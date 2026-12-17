@@ -273,15 +273,7 @@ def run_extracted_descent_and_snap_probes(compiler: str, tmp_path: pathlib.Path)
     )
 
     probe_src = f"""
-#include <algorithm>
-#include <cassert>
-#include <cstdio>
-#include <cstdlib>
-#include <functional>
-#include <memory>
-#include <optional>
-#include <vector>
-
+{stubs.STD_INCLUDES}
 #include "zan_compact_header_policy.h"
 
 #define BUILDFLAG_IS_WIN 1
