@@ -109,15 +109,21 @@ func main() {
 		if err != nil {
 			die(err)
 		}
-		seed, err := base64.StdEncoding.DecodeString(strings.TrimSpace(string(keyText)))
+		key, err := base64.StdEncoding.DecodeString(strings.TrimSpace(string(keyText)))
 		if err != nil {
 			die(err)
 		}
-		if len(seed) != ed25519.SeedSize {
-			die(fmt.Errorf("invalid test seed length"))
+		var priv ed25519.PrivateKey
+		switch len(key) {
+		case ed25519.SeedSize:
+			priv = ed25519.NewKeyFromSeed(key)
+		case ed25519.PrivateKeySize:
+			priv = ed25519.PrivateKey(key)
+		default:
+			die(fmt.Errorf("invalid test private key length"))
 		}
 		_, env, err := manifest.BuildEnvelope(&m, map[string]ed25519.PrivateKey{
-			os.Args[3]: ed25519.NewKeyFromSeed(seed),
+			os.Args[3]: priv,
 		})
 		if err != nil {
 			die(err)
@@ -429,6 +435,18 @@ def check_tree_hashes(go_bin: Path, pion_bin: Path, tmp: Path) -> int:
         (root / "root-alias").symlink_to(".")
         assert_parity(go_bin, pion_bin, "link to bundle root", ["tree-hash", str(root), "darwin-arm64"], expect_ok=False)
         checks += 1
+        (root / "root-alias").unlink()
+        nested = root / "Contents" / "Frameworks" / "Versions" / "A"
+        nested.mkdir(parents=True)
+        for label, target in [
+            ("deep relative link outside bundle", "../../../../../outside-bundle"),
+            ("absolute bundle link", str(tmp / "outside-bundle")),
+        ]:
+            link = nested / "alias"
+            link.symlink_to(target)
+            assert_parity(go_bin, pion_bin, label, ["tree-hash", str(root), "darwin-arm64"], expect_ok=False)
+            link.unlink()
+            checks += 1
     return checks
 
 
@@ -615,13 +633,17 @@ def main() -> None:
         signed_fixture = json.loads(json.dumps(min_manifest))
         signed_fixture["platforms"]["darwin-arm64"]["installer"]["label"] = "a<&>\u2028b\u2029c"
         signing_input.write_text(json.dumps(signed_fixture), encoding="utf-8")
-        seed = tmp / "signing-seed.b64"
-        seed.write_bytes(base64.b64encode(bytes(range(32))) + b"\n")
-        assert_parity(
-            go_bin, pion_bin, "v1 signing bytes and Ed25519 signature",
-            ["sign-envelope", str(signing_input), "test-release", str(seed)], expect_ok=True, semantic_json=True,
-        )
-        checks += 1
+        # RFC 8032's public test vector exercises seed and seed+public-key encodings.
+        seed = bytes.fromhex("9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60")
+        public_key = bytes.fromhex("d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a")
+        for label, key in [("seed", seed), ("expanded key", seed + public_key)]:
+            key_file = tmp / "signing-key.b64"
+            key_file.write_bytes(base64.b64encode(key) + b"\n")
+            assert_parity(
+                go_bin, pion_bin, f"v1 signing bytes and Ed25519 signature ({label})",
+                ["sign-envelope", str(signing_input), "test-release", str(key_file)], expect_ok=True, semantic_json=True,
+            )
+            checks += 1
         snapshot = PION_PKG_DIR / "testdata" / "production-v0.5.4.json"
         checks += check_production_envelope(go_bin, pion_bin, snapshot, tmp)
         if args.live:

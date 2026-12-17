@@ -183,10 +183,11 @@ assert_case "push-main-win-go-build" push "" "${BASE_SHA}" "${HEAD}" true true f
 HEAD="$(commit_paths scripts/release/zan.ico)"
 assert_case "push-main-zan-ico" push "" "${BASE_SHA}" "${HEAD}" true true false false
 
-# 3. ui/deps.env and installer/deps.env -> installer + ui + browser
+# 3. Both dep pins -> installer + ui + browser. ui/deps.env also pins the Linux updater parity toolchain.
 HEAD="$(commit_paths ui/deps.env)"
-assert_case "pr-ui-deps-env" pull_request "${BASE_SHA}" "" "${HEAD}" false true true true true
-assert_case "push-main-ui-deps-env" push "" "${BASE_SHA}" "${HEAD}" false true true true true
+assert_case "pr-ui-deps-env" pull_request "${BASE_SHA}" "" "${HEAD}" linux true true true true
+assert_case "push-main-ui-deps-env" push "" "${BASE_SHA}" "${HEAD}" linux true true true true
+assert_case "merge-group-ui-deps-env" merge_group "${BASE_SHA}" "" "${HEAD}" linux true true true true
 
 HEAD="$(commit_paths installer/deps.env)"
 assert_case "pr-installer-deps-env" pull_request "${BASE_SHA}" "" "${HEAD}" false true true true
@@ -318,7 +319,7 @@ done
 HEAD="$(commit_paths ui/scripts/store_io_test.py ui/scripts/real_browser/profiles.py)"
 assert_case "pr-offline-test-and-real-browser" pull_request "${BASE_SHA}" "" "${HEAD}" false false true true
 HEAD="$(commit_paths ui/scripts/store_io_test.py ui/deps.env)"
-assert_case "pr-offline-test-and-deps-env" pull_request "${BASE_SHA}" "" "${HEAD}" false true true true true
+assert_case "pr-offline-test-and-deps-env" pull_request "${BASE_SHA}" "" "${HEAD}" linux true true true true
 #     an offline test moved under real_browser/ is a change to real_browser/ (and one moved out of it too)
 own_tree offline-move
 mkdir -p "${REPO}/ui/scripts/real_browser"
