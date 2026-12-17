@@ -1,0 +1,299 @@
+// The Spaces' icons at the sidebar's foot, as Arc's Space bar: every Space a button with its icon (a glyph, an emoji,
+// or a dot for none), the active one in its color, the others gray (an emoji faded), few spread about 34pt apart and
+// more packed closer; dots once 23pt apart would not hold them all (space_dots_test.pion).
+
+import "lg"
+import "shell_ui"
+import "ui"
+import "view"
+
+/// The `k`-th Space's icon: a glyph, an emoji, or none, in turn.
+fn spi_icon(k : Int) -> String {
+  match k % 3 {
+    0 => "icon:flask"
+    1 => "🚀"
+    _ => ""
+  }
+}
+
+/// `n` Spaces ("s0" ... named "Space k"), icons in turn (spi_icon), Space 0 on Paper and the others in a color each,
+/// the `active`-th active.
+fn spi_snapshot(n : Int, active : Int, dark~ : Bool = false, width~ : Int = 240) -> String {
+  let colors = ["#D11149", "#1A8FE3", "#2E9E5B", "#8E44AD", "#E67E22", "#16A085", "#C0392B", "#2C3E50"]
+  let sps : Array[String] = []
+  for k in 0..<n {
+    let theme = if k == 0 { "" } else { ",\"theme\":{\"points\":[{\"x\":0.6,\"y\":0.4,\"color\":\"\{colors[k % colors.length()]}\"}]}" }
+    sps.push("{\"id\":\"s\{k}\",\"name\":\"Space \{k}\",\"profileId\":\"Default\",\"icon\":\"\{spi_icon(k)}\"\{theme}}")
+  }
+  "{\"windowId\":\"w-icons\",\"darkMode\":\{dark},\"activeProfileId\":\"Default\",\"activeSpaceId\":\"s\{active}\",\"activeTabId\":1,\"sidebarWidth\":\{width},\"profiles\":[{\"id\":\"Default\",\"name\":\"Default\",\"active\":true}],\"spaces\":[" +
+  sps.join(",") +
+  "],\"tabs\":[{\"id\":1,\"title\":\"Tab 1\",\"url\":\"https://t1.example\",\"spaceId\":\"s\{active}\"}]}"
+}
+
+fn spi_tester(store : SidebarStore, w : Double) -> ui::Tester {
+  ui::Tester::tree(fn(root : view::View) -> Unit { build_sidebar_view(root, store) }, w=w, h=720.0, theme=lg::ui_theme, fanout_limit=64, transitions_only=true, platform=3, keys=3)
+}
+
+/// The Space buttons shown, left to right: (index, x, y, w, h).
+fn spi_buttons(t : ui::Tester) -> Array[(Int, Double, Double, Double, Double)] {
+  let out : Array[(Int, Double, Double, Double, Double)] = []
+  for k in 0..<40 {
+    match t.query(view::Role::Button, label="Space Space \{k}") {
+      Some(b) => {
+        let (x, y, w, h) = b.rect
+        let mut i = out.length()
+        out.push((k, x, y, w, h))
+        while i > 0 && out[i - 1].1 > x {
+          out[i] = out[i - 1]
+          i -= 1
+        }
+        out[i] = (k, x, y, w, h)
+      }
+      None => ()
+    }
+  }
+  out
+}
+
+/// The mark drawn in each Space button: (index, what ("glyph", "emoji" or "dot"), its color, its opacity, its centre
+/// x, y).
+fn spi_marks(t : ui::Tester) -> Array[(Int, String, Int64, Double, Double, Double)] {
+  let bs = spi_buttons(t)
+  let out : Array[(Int, String, Int64, Double, Double, Double)] = []
+  for d in t.drawn() {
+    let cx = d.x + d.w / 2.0
+    let cy = d.y + d.h / 2.0
+    let what = if d.shapes.length() > 0 && (d.tint & 0xFFL) > 0L {
+      "glyph"
+    } else if d.words != "" {
+      "emoji"
+    } else if d.w == shell_ui::SPACE_ICON_DOT && d.h == d.w && d.radius > 0.0 && (d.ground & 0xFFL) > 0L {
+      "dot"
+    } else {
+      ""
+    }
+    if what == "" { continue }
+    for b in bs {
+      if cx >= b.1 && cx <= b.1 + b.3 && cy >= b.2 && cy <= b.2 + b.4 {
+        let color = if what == "glyph" { d.tint } else if what == "dot" { d.ground } else { d.ink }
+        out.push((b.0, what, color, d.alpha, cx, cy))
+      }
+    }
+  }
+  out
+}
+
+fn spi_fmt(ms : Array[(Int, String, Int64, Double, Double, Double)]) -> String {
+  let out : Array[String] = []
+  for m in ms { out.push("\{m.0}:\{m.1} \{m.2} a\{m.3}") }
+  out.join(" | ")
+}
+
+/// Asserts what the foot shows of `n` Spaces with the `active`-th active, at rest, `w` wide.
+fn spi_assert_rest(t : ui::Tester, n : Int, active : Int, dark : Bool, w : Double, tag : String) -> Unit {
+  let bs = spi_buttons(t)
+  debug_assert(bs.length() == n, "\{tag}: every Space a button (\{bs.length()})")
+  let (lx, _, lw, _) = t.get(view::Role::Button, label="Library").rect
+  let (rx, _, _, _) = t.get(view::Role::Button, label="Create New").rect
+  let pitch = bs[0].3
+  debug_assert(pitch >= shell_ui::SPACE_ICON_PITCH_MIN && pitch <= shell_ui::SPACE_ICON_PITCH_MAX, "\{tag}: 23 to 34pt apart (\{pitch})")
+  for i, b in bs {
+    debug_assert(b.0 == i, "\{tag}: slot \{i} is Space \{i} (got \{b.0})")
+    debug_assert(b.3 == pitch && b.4 == 32.0, "\{tag}: Space \{i} a \{pitch} x 32 button (\{b.3} x \{b.4})")
+    debug_assert(b.1 >= lx + lw - 0.01 && b.1 + b.3 <= rx + 0.01, "\{tag}: Space \{i} between Library and Create New")
+    if i > 0 {
+      debug_assert((b.1 - bs[i - 1].1 - pitch).abs() < 0.01, "\{tag}: Space \{i} right after Space \{i - 1}")
+    }
+  }
+  // (the row in the middle between the foot's buttons)
+  let mid = (bs[0].1 + bs[n - 1].1 + pitch) / 2.0
+  debug_assert((mid - (lx + lw + rx) / 2.0).abs() <= 1.0, "\{tag}: the icons centred between Library and Create New (\{mid} vs \{(lx + lw + rx) / 2.0})")
+  let ms = spi_marks(t)
+  debug_assert(ms.length() == n, "\{tag}: one mark in each button (\{spi_fmt(ms)})")
+  let rest = shell_ui::space_icon_rest_ink(dark, 0.0)
+  for m in ms {
+    let want = if spi_icon(m.0) == "" { "dot" } else if spi_icon(m.0).starts_with("icon:") { "glyph" } else { "emoji" }
+    debug_assert(m.1 == want, "\{tag}: Space \{m.0} drawn as its \{want} (\{m.1})")
+    let b = bs[m.0]
+    debug_assert((m.4 - (b.1 + b.3 / 2.0)).abs() < 0.6 && (m.5 - (b.2 + b.4 / 2.0)).abs() < 0.6, "\{tag}: Space \{m.0}'s mark centred in its button")
+    if m.0 == active {
+      if m.1 != "emoji" {
+        debug_assert(m.2 != rest && (m.2 & 0xFFL) == 0xFFL, "\{tag}: the active Space's \{m.1} in its color (\{m.2})")
+        // (on Paper the frame's ink, else the Space's own color)
+        if m.0 == 0 {
+          debug_assert(m.2 == ((shell_ui::shell_frame_ink(dark) & 0xFFFFFF00L) | 0xFFL), "\{tag}: on Paper the frame's ink (\{m.2})")
+        }
+      } else {
+        debug_assert(m.3 >= 0.99, "\{tag}: the active Space's emoji whole (\{m.3})")
+      }
+    } else if m.1 == "emoji" {
+      debug_assert(m.3 <= shell_ui::SPACE_ICON_EMOJI_REST + 0.01, "\{tag}: Space \{m.0}'s emoji faded (\{m.3})")
+    } else {
+      debug_assert(m.2 == rest, "\{tag}: Space \{m.0}'s \{m.1} gray (\{m.2} vs \{rest})")
+    }
+  }
+  // INFRA-WORKAROUND(invar): Tester 把彩色 emoji 按墨色文字算对比度；退出条件：Tester 区分彩色字形
+  // (a faded emoji left out: the Tester draws an emoji as words in its ink, where the hosts draw its own colours as a
+  // colour glyph in a neutral ink, which the contrast rule asks nothing of; every other fault counts)
+  let faults : Array[String] = []
+  for f in t.contrast_faults() {
+    if !f.starts_with("words \"\{spi_icon(1)}\"") { faults.push(f) }
+  }
+  debug_assert(faults.length() == 0, "\{tag} contrast faults: \{faults.join(" | ")}")
+  debug_assert(t.fanout_faults().length() == 0, "\{tag} fan-out <= 64: \{t.fanout_faults().join(" | ")}")
+  match t.idle_said() {
+    Some(why) => debug_assert(false, "\{tag}: at rest nothing asks for a frame (\{why})")
+    None => ()
+  }
+  let _ = w
+}
+
+test "Space icons: 1, 3 and 5 Spaces at 240pt, 6 and 8 at 320pt, glyph, emoji and none, first, middle and last active, light and dark" {
+  with_zan_test_globals(fn() {
+    for dark in [false, true] {
+      for nw in [(1, 240), (3, 240), (5, 240), (6, 320), (8, 320)] {
+        let (n, w) = nw
+        let calls : Array[String] = []
+        let store = SidebarStore::new(7801, fn(m, p) { calls.push(m + ":" + p) }, fn(_, _, _, _) { () })
+        store.apply_snapshot(parse_snapshot_json(spi_snapshot(n, 0, dark=dark, width=w)))
+        let t = spi_tester(store, w.to_double())
+        t.run_for(400.0)
+        for active in [0, n / 2, n - 1, 0] {
+          store.apply_snapshot(parse_snapshot_json(spi_snapshot(n, active, dark=dark, width=w)))
+          t.run_for(400.0)
+          spi_assert_rest(t, n, active, dark, w.to_double(), "\{if dark { "dark" } else { "light" }} \{n} Spaces at \{w}pt, Space \{active} active")
+        }
+        if n > 1 {
+          t.click(view::Role::Button, label="Space Space \{n - 1}")
+          debug_assert(calls.contains("showProfileInWindow:" + json_obj_space_switch("Default", "s\{n - 1}")), "\{n} Spaces: an icon switches to its Space")
+        }
+        t.dispose()
+      }
+    }
+  })
+}
+
+test "Space icons: few spread 34pt apart, more packed closer, dots once they would be closer than 23pt, back to icons as the sidebar widens" {
+  with_zan_test_globals(fn() {
+    let p3 = {
+      let store = SidebarStore::new(7802, fn(_, _) { () }, fn(_, _, _, _) { () })
+      store.apply_snapshot(parse_snapshot_json(spi_snapshot(3, 0)))
+      let t = spi_tester(store, 240.0)
+      t.run_for(400.0)
+      let p = spi_buttons(t)[0].3
+      t.dispose()
+      p
+    }
+    debug_assert(p3 == shell_ui::SPACE_ICON_PITCH_MAX, "three Spaces 34pt apart (\{p3})")
+    // (eight at 240pt: dots; at 320pt: icons, closer than three's)
+    let store = SidebarStore::new(7803, fn(_, _) { () }, fn(_, _, _, _) { () })
+    store.apply_snapshot(parse_snapshot_json(spi_snapshot(8, 0, width=240)))
+    let t = spi_tester(store, 240.0)
+    t.run_for(400.0)
+    let narrow = spi_buttons(t)
+    debug_assert(narrow.length() == 5 && narrow[0].3 == shell_ui::SPACE_DOT_PITCH, "eight at 240pt: five dots (\{narrow.length()} of \{narrow[0].3}pt)")
+    for m in spi_marks(t) { debug_assert(m.1 == "dot", "eight at 240pt: no glyph or emoji drawn (\{spi_fmt(spi_marks(t))})") }
+    t.dispose()
+    let store2 = SidebarStore::new(7804, fn(_, _) { () }, fn(_, _, _, _) { () })
+    store2.apply_snapshot(parse_snapshot_json(spi_snapshot(8, 3, width=320)))
+    let t2 = spi_tester(store2, 320.0)
+    t2.run_for(400.0)
+    let wide = spi_buttons(t2)
+    debug_assert(wide.length() == 8 && wide[0].3 < p3 && wide[0].3 >= shell_ui::SPACE_ICON_PITCH_MIN, "eight at 320pt: all eight as icons, closer (\{wide.length()} of \{wide[0].3}pt)")
+    spi_assert_rest(t2, 8, 3, false, 320.0, "eight at 320pt")
+    t2.dispose()
+  })
+}
+
+test "Space icons: switching among five, the icons stay put, the new active one takes its color and the old one gives it up over several frames" {
+  with_zan_test_globals(fn() {
+    for dark in [false, true] {
+      let store = SidebarStore::new(7805, fn(_, _) { () }, fn(_, _, _, _) { () })
+      store.apply_snapshot(parse_snapshot_json(spi_snapshot(5, 1, dark=dark)))
+      let t = spi_tester(store, 240.0)
+      t.run_for(400.0)
+      let at_rest = spi_buttons(t)
+      // (Space 3 a glyph, Space 1 an emoji: one takes its color, the other fades)
+      store.apply_snapshot(parse_snapshot_json(spi_snapshot(5, 3, dark=dark)))
+      let rest = shell_ui::space_icon_rest_ink(dark, 0.0)
+      let seen3 : Array[Int64] = []
+      let mut last_a = 1.0
+      for f in 0..<20 {
+        t.frame(ms=16.0)
+        let bs = spi_buttons(t)
+        debug_assert(bs.length() == 5, "frame \{f}: five buttons (\{bs.length()})")
+        for i, b in bs {
+          debug_assert(b.1 == at_rest[i].1 && b.3 == at_rest[i].3, "frame \{f}: Space \{b.0} stays put")
+        }
+        for m in spi_marks(t) {
+          if m.0 == 3 { seen3.push(m.2) }
+          if m.0 == 1 {
+            debug_assert(m.3 <= last_a + 0.001, "frame \{f}: Space 1's emoji only fades (\{last_a} -> \{m.3})")
+            last_a = m.3
+          }
+        }
+      }
+      t.run_for(300.0)
+      let mut lit = rest
+      for m in spi_marks(t) { if m.0 == 3 { lit = m.2 } }
+      let mut between = 0
+      for c in seen3 { if c != rest && c != lit { between += 1 } }
+      debug_assert(between >= 3, "Space 3 takes its color over several frames (\{between} of \{seen3.length()})")
+      spi_assert_rest(t, 5, 3, dark, 240.0, "\{if dark { "dark" } else { "light" }} switched to Space 3")
+      t.dispose()
+    }
+  })
+}
+
+test "Space icons: the keyboard reaches every icon, Enter switches, a resting pointer or the focus shows the name and Escape closes it" {
+  with_zan_test_globals(fn() {
+    let calls : Array[String] = []
+    let store = SidebarStore::new(7806, fn(m, p) { calls.push(m + ":" + p) }, fn(_, _, _, _) { () })
+    store.apply_snapshot(parse_snapshot_json(spi_snapshot(5, 0)))
+    let t = spi_tester(store, 240.0)
+    t.run_for(400.0)
+    let (x, y, w, h) = t.get(view::Role::Button, label="Space Space 3").rect
+    t.move_to(x + w / 2.0, y + h / 2.0)
+    t.run_for(700.0)
+    debug_assert(t.query(view::Role::Tooltip, label="Space 3") is Some(_), "a resting pointer shows the Space's name")
+    // (the hovered Space's wash: a 28pt-or-narrower rounded face in its button)
+    let mut washed = false
+    for d in t.drawn() {
+      if d.radius == 6.0 && d.w == d.h && d.w <= 28.0 && d.w >= 24.0 && d.x >= x && d.x + d.w <= x + w + 0.01 && (d.ground & 0xFFL) > 0L {
+        washed = true
+      }
+    }
+    if !washed {
+      let near : Array[String] = []
+      for d in t.drawn() { if d.x >= x - 2.0 && d.x <= x + w && d.y >= y - 2.0 && d.y <= y + h { near.push("\{d.x},\{d.y} \{d.w}x\{d.h} r\{d.radius} g\{d.ground}") } }
+      debug_assert(false, "the hovered Space shows its wash: \{near.join(" | ")} in \{x},\{y} \{w}x\{h}")
+    }
+    t.assert_shadow_clip(sigma=2.5, include_viewport=true, label="space icon tip")
+    lg::assert_apple_ui(t, label="space icon tip")
+    t.move_to(4.0, 4.0)
+    t.run_for(400.0)
+    let seen : Array[String] = []
+    for _ in 0..<80 {
+      t.tab()
+      match t.focused() {
+        Some(f) => if f.label.starts_with("Space Space ") && !seen.contains(f.label) { seen.push(f.label) }
+        None => ()
+      }
+    }
+    debug_assert(seen.length() == 5, "Tab reaches all five Spaces (\{seen.join(", ")})")
+    for _ in 0..<80 {
+      if t.get(view::Role::Button, label="Space Space 4").focused { break }
+      t.tab()
+    }
+    t.run_for(700.0)
+    debug_assert(t.query(view::Role::Tooltip, label="Space 4") is Some(_), "the focus shows the Space's name")
+    t.key(ui::key_escape)
+    t.run_for(300.0)
+    debug_assert(t.query(view::Role::Tooltip, label="Space 4") is None, "Escape closes it")
+    calls.clear()
+    t.key(ui::key_enter)
+    t.run_for(100.0)
+    debug_assert(calls.contains("showProfileInWindow:" + json_obj_space_switch("Default", "s4")), "Enter switches to the focused Space: \{calls.join(" | ")}")
+    t.dispose()
+  })
+}

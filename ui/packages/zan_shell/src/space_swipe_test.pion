@@ -369,19 +369,19 @@ test "space swipe: called off, the host never answering, one Space, or something
   })
 }
 
-/// The dot drawn in Space `name`'s button at the foot: its diameter, 0 where none.
-fn SsRig::dot(self : SsRig, name : String) -> Double {
-  guard self.t.query(view::Role::Button, label="Space " + name) is Some(b) else { return 0.0 }
+/// The color of the dot (a Space with no icon) drawn in Space `name`'s button at the foot, 0 where none.
+fn SsRig::dot_ink(self : SsRig, name : String) -> Int64 {
+  guard self.t.query(view::Role::Button, label="Space " + name) is Some(b) else { return 0L }
   let (bx, by, bw, bh) = b.rect
-  let mut size = 0.0
+  let mut ink = 0L
   for d in self.t.drawn() {
     let cx = d.x + d.w / 2.0
     let cy = d.y + d.h / 2.0
-    if d.w > 0.0 && d.w <= 10.0 && d.w == d.h && d.radius > 0.0 && (d.ground & 0xFFL) > 0L && cx >= bx && cx <= bx + bw && cy >= by && cy <= by + bh {
-      size = d.w
+    if d.w == shell_ui::SPACE_ICON_DOT && d.w == d.h && d.radius > 0.0 && (d.ground & 0xFFL) > 0L && cx >= bx && cx <= bx + bw && cy >= by && cy <= by + bh {
+      ink = d.ground
     }
   }
-  size
+  ink
 }
 
 /// The window's ground as drawn now (the sidebar's whole first layer).
@@ -408,22 +408,25 @@ fn ss_between(a : Int64, b : Int64, c : Int64) -> Double {
   if den <= 0.0 { 0.0 } else { num / den }
 }
 
-test "space swipe: the frame's color and the foot's dots go over to the Space beside as far as the page has, and land there" {
+test "space swipe: the frame's color and the foot's Space icons go over to the Space beside as far as the page has, and land there" {
   with_zan_test_globals(fn() {
     let landed = ss_rig(2)
     let play = landed.ground()
+    let play_lit = landed.dot_ink("Play")
     landed.t.dispose()
     let r = ss_rig(1)
     let home = r.ground()
-    let rest_home_dot = r.dot("Home")
-    let rest_play_dot = r.dot("Play")
-    debug_assert(home != play && rest_home_dot == 8.0 && rest_play_dot < 8.0, "Home and Play differ at rest (\{rest_home_dot} \{rest_play_dot})")
-    // (half a page over: the color half way, Home's dot smaller, Play's bigger)
+    let gray = shell_ui::space_icon_rest_ink(false, 0.0)
+    let home_lit = r.dot_ink("Home")
+    debug_assert(home != play && home_lit != gray && r.dot_ink("Play") == gray && play_lit != gray, "Home and Play differ at rest (\{home_lit} \{r.dot_ink("Play")})")
+    // (half a page over: the color half way, Home's icon half gray, Play's half its color)
     r.sweep(ss_n(20, 6.0))
     r.t.frame(ms=16.0)
     let half = ss_between(home, play, r.ground())
     debug_assert(half > 0.4 && half < 0.6, "the color half way to Play's (\{half})")
-    debug_assert(r.dot("Home") < rest_home_dot - 0.5 && r.dot("Play") > rest_play_dot + 0.5, "the dots lean to Play (\{r.dot("Home")} \{r.dot("Play")})")
+    let h_home = ss_between(home_lit, gray, r.dot_ink("Home"))
+    let h_play = ss_between(gray, play_lit, r.dot_ink("Play"))
+    debug_assert(h_home > 0.3 && h_home < 0.7 && h_play > 0.3 && h_play < 0.7, "the icons lean to Play (\{h_home} \{h_play})")
     debug_assert(r.t.fanout_faults().length() == 0, "fan-out <= 64: \{r.t.fanout_faults().join(" | ")}")
     r.lift(rest=60.0)
     r.t.run_for(400.0)
@@ -433,7 +436,7 @@ test "space swipe: the frame's color and the foot's dots go over to the Space be
     for f in 0..<10 {
       r.t.frame(ms=16.0)
       debug_assert(ss_between(home, play, r.ground()) > 0.98, "frame \{f} after the answer: Play's color held (\{ss_between(home, play, r.ground())})")
-      debug_assert((r.dot("Play") - 8.0).abs() < 0.01 && (r.dot("Home") - rest_play_dot).abs() < 0.01, "frame \{f}: dots in place at once (\{r.dot("Home")} \{r.dot("Play")})")
+      debug_assert(r.dot_ink("Play") == play_lit && r.dot_ink("Home") == gray, "frame \{f}: icons in place at once (\{r.dot_ink("Home")} \{r.dot_ink("Play")})")
     }
     r.t.dispose()
   })

@@ -4,6 +4,7 @@
 ///| middle where the ends allow); as the active Space changes, the window slides and every dot moves and resizes over
 ///| one way (SPACE_DOTS_MS), the ones coming in growing out of nothing at the end they come from, the ones going
 ///| shrinking into it. Each dot is a whole button of its slot, whatever its dot's size, its Space's name its tip.
+///| The foot shows these only where the Spaces' icons would not all fit (space_icons.pion), the Icon Rail past five.
 
 import "dmath"
 import "headless"
