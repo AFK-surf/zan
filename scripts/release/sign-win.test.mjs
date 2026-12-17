@@ -658,23 +658,28 @@ function unsignedImage(filePath) {
   return buf;
 }
 
-// Stands in for the Go build and zan-setup-pack: the "installer" it packs is a copy of the stub, so the
-// signer has a PE file to sign. Every step is recorded with what was signed at that moment.
+// Stands in for the Pion builds and `zan-release-tool setup-pack`: the "installer" it packs is a copy of the
+// stub, so the signer has a PE file to sign. Every step is recorded with what was signed at that moment.
 function fakeSfxTools(events, { failVerify = false } = {}) {
   const arg = (args, name) => args[args.indexOf(name) + 1];
   const credentialsInEnv = () => CREDENTIAL_ENV_KEYS.some((key) => process.env[key] !== undefined);
   return {
-    buildWinGoExe: (opts) => {
-      events.push({ step: "build-stub", pkg: opts.pkg, filename: opts.filename, ldflags: opts.ldflags, credentialsInEnv: credentialsInEnv() });
+    buildWinPionExe: (opts) => {
+      if (opts.pkg === ".") {
+        events.push({ step: "build-packer", version: opts.version, credentialsInEnv: credentialsInEnv() });
+        return;
+      }
+      events.push({ step: "build-stub", pkg: opts.pkg, version: opts.version, credentialsInEnv: credentialsInEnv() });
       writePe(opts.out);
     },
-    execFileSync: (cmd, args, opts = {}) => {
+    execFileSync: (cmd, rawArgs, opts = {}) => {
       assert.equal(opts.env, undefined, "the tools inherit the environment, which holds no credentials");
-      if (cmd === "go") {
-        events.push({ step: "build-packer", credentialsInEnv: credentialsInEnv() });
-      } else if (args[0] === "--verify") {
+      assert.match(path.basename(cmd), /^zan-release-tool(?:\.exe)?$/);
+      assert.equal(rawArgs[0], "setup-pack");
+      const args = rawArgs.slice(1);
+      if (args[0] === "--verify") {
         events.push({ step: "verify", args, installerSigned: hasAuthenticodeSignature(args[1]) });
-        if (failVerify) throw new Error("zan-setup-pack --verify failed");
+        if (failVerify) throw new Error("setup-pack --verify failed");
       } else {
         const stub = arg(args, "--stub");
         const ui = args.includes("--ui") ? arg(args, "--ui") : "";
@@ -711,7 +716,7 @@ test("packWinSfx signs Uninstall.exe and the UI before packing them, the install
 
     assert.deepEqual(events.map((e) => e.step), ["build-stub", "build-packer", "pack", "verify"]);
     const [build, , pack, verify] = events;
-    assert.deepEqual([build.pkg, build.filename], ["./cmd/zan-setup", "Zan-Setup.exe"]);
+    assert.deepEqual([build.pkg, build.version], ["setup", "1.2.3"]);
     assert.deepEqual(
       tools.calls.sign.map((s) => s.files.map((f) => path.basename(f))),
       [["Uninstall.exe", "zan-setup-ui.exe"], [path.basename(outPath)]],
@@ -767,11 +772,11 @@ test("packWinSfx links the machine-scope stub only when asked, for the installer
     const outPath = path.join(tmp, "Zan-Setup.exe");
     const user = [];
     await packWinSfx({ src: tmp, version: "1.2.3", outPath, tools: fakeSfxTools(user) });
-    assert.equal(user[0].ldflags, "-H=windowsgui -s -w");
+    assert.equal(user[0].pkg, "setup");
     const machine = [];
     const { signer } = makeSigner(fakeTools());
     await packWinSfx({ src: tmp, version: "1.2.3", outPath, scope: "machine", signer, tools: fakeSfxTools(machine) });
-    assert.equal(machine[0].ldflags, "-H=windowsgui -s -w -X main.installScope=machine");
+    assert.equal(machine[0].pkg, "setup/machine");
     const pack = machine.find((e) => e.step === "pack");
     assert.equal(pack.uninstallerIsTheStub, true, "the signed Uninstall.exe is the machine-scope stub");
     const none = [];
@@ -785,7 +790,7 @@ test("packWinSfx leaves no installer behind when signing it or reading it back f
     const unreadable = makeSigner(fakeTools()).signer;
     await assert.rejects(
       packWinSfx({ src: tmp, version: "1.2.3", outPath, signer: unreadable, tools: fakeSfxTools([], { failVerify: true }) }),
-      /zan-setup-pack --verify failed/,
+      /setup-pack --verify failed/,
     );
     assert.ok(!fs.existsSync(outPath), "an installer its own stub cannot read is not left in the output directory");
 

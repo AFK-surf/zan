@@ -73,6 +73,15 @@ fn setup_machine_locked(
 fn setup_machine_transaction(
   w : World, engine : SetupEngine, exe : String, uninstall : Bool, requested : String,
 ) -> Result[Unit, String] {
+  let result = setup_machine_attempt(w, engine, exe, uninstall, requested)
+  // A cancelled Setup abandoned its stage, at whatever step: exit 1, as Go's.
+  if result.is_err() && engine.pipe.cancelled() { engine.code = 1 }
+  result
+}
+
+fn setup_machine_attempt(
+  w : World, engine : SetupEngine, exe : String, uninstall : Bool, requested : String,
+) -> Result[Unit, String] {
   let root = machine_root()?
   if root != engine.root || !setup_fixed_dir(requested, root) {
     return setup_fail(engine, 11, "machine installation requires " + root)
@@ -94,11 +103,18 @@ fn setup_begin(engine : SetupEngine) -> Result[Unit, String] {
   setup_check_cancel(engine.pipe)
 }
 
+// Windows owns the shell folders, and their default ACLs let users create
+// entries in them. As Go does, trust the folders the shell names, but only as
+// plain directories, never through a reparse point; Zan's own folder likewise.
 fn setup_shortcut_guard(w : World, engine : SetupEngine, menu : String, desktop : String) -> Result[Unit, String] {
   if engine.machine {
-    setup_inspect_parents(engine, path_dir(menu))?
-    setup_inspect_parents(engine, desktop)?
-    setup_inspect(engine, menu, true)?
+    for dir in [path_dir(menu), desktop] {
+      match setup_root_exists(w, dir) {
+        Ok(true) => ()
+        Ok(false) => return setup_fail(engine, 12, "missing " + dir)
+        Err(e) => return setup_fail(engine, 12, e)
+      }
+    }
   }
   if setup_root_exists(w, menu) is Err(e) {
     return setup_fail(engine, if engine.machine { 12 } else { 1 }, e)

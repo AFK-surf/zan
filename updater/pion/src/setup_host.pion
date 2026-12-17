@@ -127,9 +127,9 @@ fn setup_run_ui(
     Ok(())
   }
   let started = launch()
-  let cleanup = setup_remove(w, path_dir(ui), dir=true)
-  started?
-  cleanup
+  // As Go's deferred RemoveAll: a scanner briefly holding the copy is no failed Setup.
+  let _ = setup_remove(w, path_dir(ui), dir=true)
+  started
 }
 
 // Rename the running image under the installation lock. Neither the delayed

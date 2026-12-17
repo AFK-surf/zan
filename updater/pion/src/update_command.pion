@@ -252,8 +252,8 @@ fn updater_verify_shell(w : World, args : argp::Matches, user_data : String) -> 
   Ok(0)
 }
 
-fn execute_updater_command(w : World, args : argp::Matches) -> Result[Int, String] {
-  if args.sub() == "machine-apply" { return machine_apply_command(w, args) }
+fn execute_updater_command(w : World, args : argp::Matches, trust : UpdaterTrust) -> Result[Int, String] {
+  if args.sub() == "machine-apply" { return machine_apply_command(w, args, trust) }
   let user_data = match args.str("user-data-dir") {
     Some(dir) => dir
     None => updater_default_user_data(w)?
@@ -270,7 +270,7 @@ fn execute_updater_command(w : World, args : argp::Matches) -> Result[Int, Strin
   }
 }
 
-fn maybe_updater_command(w : World, argv : Array[String]) -> Option[Int] {
+fn maybe_updater_command(w : World, argv : Array[String], trust : UpdaterTrust) -> Option[Int] {
   if argv.length() < 2 || !["machine-apply", "check", "status", "apply", "watch", "relaunch", "prepare-shell", "verify-boot"].contains(argv[1]) { return None }
   let parsed = argp::parse(updater_command_spec(), argv, fn(name : String) -> Option[String] { env_get(w, name) })
   match parsed {
@@ -279,7 +279,7 @@ fn maybe_updater_command(w : World, argv : Array[String]) -> Option[Int] {
       else { let _ = os::stderr_write_str(w, exit.text + "\n") }
       Some(exit.code)
     }
-    Ok(command) => match execute_updater_command(w, command) {
+    Ok(command) => match execute_updater_command(w, command, trust) {
       Ok(code) => Some(code)
       Err(e) => {
         let _ = os::stderr_write_str(w, "zan-updater " + command.sub() + ": " + e + "\n")

@@ -1,0 +1,39 @@
+///| What machine-apply trusts. Release builds: the production keys, and Setups
+///| signed by the PF64 updater's own publisher. The E2E entry point also trusts the
+///| ZAN_TEST_PINNED_KEY_B64 key as test-rel-1 and, while the updater itself is
+///| unsigned, unsigned Setups: Go's zan_test_keys build.
+import "os"
+
+struct UpdaterTrust {
+  test_key : Option[UpdateKey]
+  unsigned_setups : Bool
+}
+
+fn release_trust() -> UpdaterTrust {
+  UpdaterTrust::{ test_key: None, unsigned_setups: false }
+}
+
+fn e2e_trust_key(raw : String) -> Result[Option[UpdateKey], String] {
+  let text = trim_go_space(raw)
+  if text == "" { return Ok(None) }
+  match decode_v1_base64(text) {
+    Ok(key) if key.length() == 32 => Ok(Some(UpdateKey::{ id: "test-rel-1", root: false, public_key: key }))
+    _ => Err("invalid ZAN_TEST_PINNED_KEY_B64")
+  }
+}
+
+///| zan-updater.exe: the updater subcommands. Only the E2E entry point passes true.
+pub fn updater_main(w : World, allow_test_keys : Bool) -> Int {
+  let trust = if !allow_test_keys { release_trust() } else {
+    match e2e_trust_key(env_get(w, "ZAN_TEST_PINNED_KEY_B64").unwrap_or("")) {
+      Ok(key) => UpdaterTrust::{ test_key: key, unsigned_setups: true }
+      Err(e) => { let _ = os::stderr_write_str(w, "zan-updater: " + e + "\n"); return 1 }
+    }
+  }
+  let args = world_args(w)
+  if maybe_updater_command(w, args, trust) is Some(code) { return code }
+  let _ = os::stderr_write_str(w, if args.length() < 2 {
+    "usage: zan-updater <check|apply|machine-apply|relaunch|verify-boot|prepare-shell|status> [flags]\n"
+  } else { "unknown subcommand \"" + args[1] + "\"\n" })
+  2
+}

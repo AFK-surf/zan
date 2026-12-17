@@ -391,8 +391,13 @@ test("Windows packaging links the Zan icon + version resource into every Go exec
   assert.deepEqual(builds, [
     ["./cmd/zan-launcher", "Zan", "ZanLauncher.exe"],
     ["./cmd/zan-updater", "Zan Updater", "zan-updater.exe"],
-    ["./cmd/zan-setup", "Zan Setup", "Zan-Setup.exe"],
   ]);
+  // The Setup is Pion: updater/pion/res/setup.rc carries its identity.
+  assert.match(pkgSfx, /buildWinPionExe\(\{ pkg: scope === "machine" \? "setup\/machine" : "setup", out: stubExe, version \}\)/);
+  const setupRc = fs.readFileSync(path.join(scriptDir, "..", "..", "updater", "pion", "res", "setup.rc"), "utf8");
+  for (const line of ['"FileDescription", "Zan Setup"', '"OriginalFilename", "Zan-Setup.exe"', "ICON \"zan.ico\""]) {
+    assert.ok(setupRc.includes(line), `setup.rc: ${line}`);
+  }
   for (const [name, src] of [["package-win.mjs", pkgWin], ["package-win-sfx.mjs", pkgSfx]]) {
     assert.ok(!/"\.\/cmd\/zan-(launcher|updater|setup)"\]/.test(src), `${name} must not build shipped executables without resources`);
   }

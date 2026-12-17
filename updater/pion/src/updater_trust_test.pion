@@ -1,0 +1,37 @@
+///| The E2E build's extra trust, and that nothing else gets it.
+import "fs"
+import "os"
+
+test "the E2E test key is an optional 32-byte standard base64 key, named test-rel-1" {
+  debug_assert(must_ok(e2e_trust_key("  ")) is None, "no key")
+  let key = must_ok(e2e_trust_key(base64::encode(Bytes::new(32)) + "\n"))
+  debug_assert(key is Some(k) && k.id == "test-rel-1" && !k.root && k.public_key.length() == 32, "release role")
+  for bad in ["AAAA", base64::encode(Bytes::new(31)), "-_" + base64::encode(Bytes::new(30))] {
+    debug_assert(e2e_trust_key(bad) is Err(e) && e == "invalid ZAN_TEST_PINNED_KEY_B64", bad)
+  }
+  let release = release_trust()
+  debug_assert(release.test_key is None && !release.unsigned_setups, "release trusts no test key and no unsigned Setup")
+}
+
+test "Windows: only the E2E trust runs an unsigned Setup, and never a broken signature" (w : World) {
+  if !os::is_windows() { return }
+  let unsigned = must_ok(io_result(os::current_exe(w)))
+  let signed = env_get(w, "ZAN_SIGNED_PE").unwrap_or(path_join(env_get(w, "SystemRoot").unwrap_or("C:\\Windows"),
+    "System32/WindowsPowerShell/v1.0/powershell.exe"))
+  let dir = mk_tmp(w, "trust")
+  let broken = path_join(dir, "broken.exe")
+  let data = must_ok(io_result(fs::read_file(w, signed)))
+  let at = data.length() / 2
+  data[at] = (data[at].to_int() ^ 255).to_byte()
+  must_ok(io_result(fs::write_file(w, broken, data)))
+  let e2e = UpdaterTrust::{ test_key: None, unsigned_setups: true }
+  debug_assert(machine_anchor(unsigned, release_trust()).is_err(), "a release refuses an unsigned updater")
+  debug_assert(must_ok(machine_anchor(unsigned, e2e)) is MachineTrustAnchor::UnsignedTestOnly, "E2E")
+  debug_assert(must_ok(machine_anchor(signed, e2e)) is MachineTrustAnchor::Signed(_), "a signed updater keeps its publisher")
+  let test_only = MachineTrustAnchor::UnsignedTestOnly
+  debug_assert(machine_trusts(test_only, unsigned).is_ok() && machine_trusts(test_only, signed).is_ok(), "unsigned or valid")
+  debug_assert(machine_trusts(test_only, broken).is_err(), "broken signature")
+  let publisher = MachineTrustAnchor::Signed(must_ok(machine_signer(signed)))
+  debug_assert(machine_trusts(publisher, unsigned).is_err() && machine_trusts(publisher, signed).is_ok(), "release anchor")
+  let _ = fs::remove_all(w, dir)
+}

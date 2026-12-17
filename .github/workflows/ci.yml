@@ -154,6 +154,8 @@ jobs:
           "$PIONC" check --locked --json updater/pion/launcher
           "$PIONC" check --locked --json updater/pion/setup
           "$PIONC" check --locked --json updater/pion/setup/machine
+          "$PIONC" check --locked --json updater/pion/updater
+          "$PIONC" check --locked --json updater/pion/updater_e2e
           "$PIONC" test --locked --json updater/pion
           "$PIONC" build --locked updater/pion -o "$RUNNER_TEMP/zan-updater-pion"
           python3 updater/pion/parity_test.py --pion-bin "$RUNNER_TEMP/zan-updater-pion"
@@ -489,6 +491,16 @@ jobs:
           set "PION_CACHE_DIR=%RUNNER_TEMP%\pion-cas"
           "%PIONC%" check --locked --json updater/pion
           if errorlevel 1 exit /b 1
+          "%PIONC%" check --locked --json updater/pion/launcher
+          if errorlevel 1 exit /b 1
+          "%PIONC%" check --locked --json updater/pion/setup
+          if errorlevel 1 exit /b 1
+          "%PIONC%" check --locked --json updater/pion/setup/machine
+          if errorlevel 1 exit /b 1
+          "%PIONC%" check --locked --json updater/pion/updater
+          if errorlevel 1 exit /b 1
+          "%PIONC%" check --locked --json updater/pion/updater_e2e
+          if errorlevel 1 exit /b 1
           "%PIONC%" test --locked --json updater/pion
           if errorlevel 1 exit /b 1
           "%PIONC%" build --locked updater/pion -o "%RUNNER_TEMP%\zan-updater-pion.exe"
@@ -500,6 +512,9 @@ jobs:
           "%PIONC%" build --locked updater/pion/setup/machine -o "%RUNNER_TEMP%\zan-setup-machine.exe"
           if errorlevel 1 exit /b 1
           node scripts/release/win-pion-build.mjs launcher 1.2.3-rc.1 "%RUNNER_TEMP%\ZanLauncher-release.exe"
+          if errorlevel 1 exit /b 1
+          rem Packs a real Pion Setup stub with the Pion packer, as the release does.
+          node --test scripts/release/package-win-sfx.test.mjs
           if errorlevel 1 exit /b 1
           set "CC="
           set PARITY=--pion-bin "%RUNNER_TEMP%\zan-updater-pion.exe" --launcher-bin "%RUNNER_TEMP%\ZanLauncher.exe" --launcher-release-bin "%RUNNER_TEMP%\ZanLauncher-release.exe" --setup-bin "%RUNNER_TEMP%\zan-setup-pion.exe" --machine-setup-bin "%RUNNER_TEMP%\zan-setup-machine.exe"
@@ -614,8 +629,30 @@ jobs:
 
       - uses: actions/checkout@v4
 
-      - name: Setup Go & restore cache
-        uses: ./.github/actions/setup-go-cached
+      # The suite builds every Zan binary with this Pion (scripts/release/win-pion-env.ps1).
+      - name: Install pinned Pion for Windows and record the CAS toolchain id
+        id: deps
+        shell: bash
+        run: |
+          set -euo pipefail
+          source ui/deps.env
+          echo "pion_rev=${PION_REV}" >> "$GITHUB_OUTPUT"
+          export PION_REV
+          bash .github/scripts/fetch-prebuilt-pion.sh windows-x86_64
+          CLANG="/c/Program Files/LLVM/bin/clang.exe"
+          CLANG_ID="$("$CLANG" --version | head -n 1 | tr -cs 'A-Za-z0-9._-' '-' | sed 's/-$//')"
+          VSINSTALL="$("/c/Program Files (x86)/Microsoft Visual Studio/Installer/vswhere.exe" -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath | tr -d '\r')"
+          MSVC_ID="$(ls "$(cygpath -u "$VSINSTALL")/VC/Tools/MSVC" 2>/dev/null | grep -E '^[0-9][0-9.]*$' | sort -V | tail -n 1 || true)"
+          WINSDK_ID="$(ls "/c/Program Files (x86)/Windows Kits/10/Include" 2>/dev/null | grep -E '^[0-9][0-9.]*$' | sort -V | tail -n 1 || true)"
+          echo "WIN_TC_ID=${CLANG_ID}-msvc${MSVC_ID:-unknown}-sdk${WINSDK_ID:-unknown}" >> "$GITHUB_ENV"
+
+      - name: Restore Windows updater Pion CAS
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ runner.temp }}\pion-cas
+          key: zan-win-updater-pion-cas-v2-${{ env.WIN_TC_ID }}-${{ steps.deps.outputs.pion_rev }}-${{ hashFiles('updater/pion/**') }}
+          restore-keys: |
+            zan-win-updater-pion-cas-v2-${{ env.WIN_TC_ID }}-${{ steps.deps.outputs.pion_rev }}-
 
       - uses: actions/setup-node@v4
         with:
@@ -834,25 +871,34 @@ jobs:
             if ($failed.Count -gt 0) { throw ("Parallel step failure: " + ($failed -join "; ")) }
           }
 
+          . scripts/release/win-pion-env.ps1
+          Use-PionToolchain (Resolve-Path ".").Path
           $realLauncher = Join-Path $work "ZanLauncher.exe"
-          $probeSrc = Join-Path $work "chrome_probe.go"
-          @"
-          package main
-          import (
-            "os"
-            "path/filepath"
-            "strings"
-          )
-          func main() {
-            exe, _ := os.Executable()
-            dir := filepath.Dir(exe)
-            _ = os.WriteFile(filepath.Join(dir, "chrome-launched.ok"), []byte(strings.Join(os.Args[1:], " ")), 0o644)
+          # chrome.exe stand-in: writes its arguments, space-joined, to chrome-launched.ok beside itself.
+          $probeSrc = Join-Path $work "chrome_probe.c"
+          @'
+          #include <windows.h>
+          #include <stdio.h>
+          int wmain(int argc, wchar_t **argv) {
+            static wchar_t path[32768];
+            static char arg[32768];
+            GetModuleFileNameW(NULL, path, 32768);
+            wchar_t *slash = wcsrchr(path, L'\\');
+            wcscpy(slash ? slash + 1 : path, L"chrome-launched.ok");
+            FILE *f = _wfopen(path, L"wb");
+            if (!f) return 1;
+            for (int i = 1; i < argc; i++) {
+              WideCharToMultiByte(CP_UTF8, 0, argv[i], -1, arg, sizeof arg, NULL, NULL);
+              fprintf(f, i > 1 ? " %s" : "%s", arg);
+            }
+            fclose(f);
+            return 0;
           }
-          "@ | Set-Content -Path $probeSrc -Encoding UTF8
+          '@ | Set-Content -Path $probeSrc -Encoding UTF8
           $chromeProbe = Join-Path $work "chrome.exe"
 
-          $crashSrc = Join-Path $work "chrome_crash.go"
-          "package main`nimport `"os`"`nfunc main() { os.Exit(42) }`n" | Set-Content -Path $crashSrc -Encoding UTF8
+          $crashSrc = Join-Path $work "chrome_crash.c"
+          "int main(void) { return 42; }" | Set-Content -Path $crashSrc -Encoding UTF8
           $chromeCrash = Join-Path $work "chrome_crash.exe"
 
           # On non-PR runs updater-win covers the entire package when selected.
@@ -872,9 +918,9 @@ jobs:
           $testArgs += "./cmd/zan-setup"
           Invoke-ParallelSteps @(
             @{ Name = "go-test-zan-setup"; Exe = "go"; Args = $testArgs; RequiredTests = $shellTests; Cwd = $updaterDir; PrintOutput = $true },
-            @{ Name = "go-build-launcher"; Exe = "go"; Args = @("build", "-trimpath", "-ldflags", "-H=windowsgui -s -w", "-o", $realLauncher, "./cmd/zan-launcher"); Cwd = $updaterDir; PrintOutput = $false },
-            @{ Name = "go-build-chrome-probe"; Exe = "go"; Args = @("build", "-o", $chromeProbe, $probeSrc); Cwd = $work; PrintOutput = $false },
-            @{ Name = "go-build-chrome-crash"; Exe = "go"; Args = @("build", "-o", $chromeCrash, $crashSrc); Cwd = $work; PrintOutput = $false }
+            @{ Name = "pion-launcher"; Exe = "node"; Args = @("scripts/release/win-pion-build.mjs", "launcher", "0.3.4", $realLauncher); Cwd = (Resolve-Path ".").Path; PrintOutput = $false },
+            @{ Name = "c-chrome-probe"; Exe = $env:CC; Args = @("-O1", "-D_CRT_SECURE_NO_WARNINGS", $probeSrc, "-o", $chromeProbe); Cwd = $work; PrintOutput = $false },
+            @{ Name = "c-chrome-crash"; Exe = $env:CC; Args = @("-O1", $crashSrc, "-o", $chromeCrash); Cwd = $work; PrintOutput = $false }
           )
 
           function Make-Stage($ver, $chromeBin = $chromeProbe, $dirName = "stage-$ver") {
@@ -1102,79 +1148,85 @@ jobs:
           $cnt1 = Join-Path $pbWork "cnt1.txt"
           $cnt2 = Join-Path $pbWork "cnt2.txt"
           $pbBuildTasks = @()
-          function Queue-PbHelper($name, $code) {
-            $src = Join-Path $pbWork "$name.go"
+          function Queue-PbHelper($name, $code, [string[]]$libs = @()) {
+            $src = Join-Path $pbWork "$name.c"
             $bin = Join-Path $pbWork "$name.exe"
             $code | Set-Content -Path $src -Encoding UTF8
-            $script:pbBuildTasks += @{ Name = "pb-$name"; Exe = "go"; Args = @("build", "-o", $bin, $src); Cwd = $pbWork; PrintOutput = $false }
+            $script:pbBuildTasks += @{ Name = "pb-$name"; Exe = $env:CC; Args = (@("-O1", "-D_CRT_SECURE_NO_WARNINGS", $src, "-o", $bin) + $libs); Cwd = $pbWork; PrintOutput = $false }
             return $bin
           }
-          $hOk = Queue-PbHelper "h_ok" "package main`nfunc main() {}"
-          $h126 = Queue-PbHelper "h_126" "package main`nimport `"os`"`nfunc main() { os.Exit(126) }"
-          $h127 = Queue-PbHelper "h_127" "package main`nimport `"os`"`nfunc main() { os.Exit(127) }"
-          $hNt = Queue-PbHelper "h_nt" "package main`nimport `"syscall`"`nfunc main() { syscall.NewLazyDLL(`"kernel32.dll`").NewProc(`"ExitProcess`").Call(0xC0000135) }"
+          $hOk = Queue-PbHelper "h_ok" "int main(void) { return 0; }"
+          $h126 = Queue-PbHelper "h_126" "int main(void) { return 126; }"
+          $h127 = Queue-PbHelper "h_127" "int main(void) { return 127; }"
+          $hNt = Queue-PbHelper "h_nt" "#include <windows.h>`nint main(void) { ExitProcess(0xC0000135); }"
           $hSlowOk = Queue-PbHelper "h_slow_ok" @'
-          package main
-          import ("os"; "time")
-          func main() {
-            f, _ := os.OpenFile("cnt1.txt", os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0644)
-            if f != nil { _, _ = f.WriteString("1\n"); _ = f.Close() }
-            time.Sleep(600 * time.Millisecond)
+          #include <windows.h>
+          #include <stdio.h>
+          int main(void) {
+            FILE *f = fopen("cnt1.txt", "ab");
+            if (f) { fputs("1\n", f); fclose(f); }
+            Sleep(600);
+            return 0;
           }
           '@
           $hSlowFail = Queue-PbHelper "h_slow_fail" @'
-          package main
-          import ("os"; "time")
-          func main() {
-            f, _ := os.OpenFile("cnt2.txt", os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0644)
-            if f != nil { _, _ = f.WriteString("1\n"); _ = f.Close() }
-            time.Sleep(500 * time.Millisecond)
-            os.Exit(126)
+          #include <windows.h>
+          #include <stdio.h>
+          int main(void) {
+            FILE *f = fopen("cnt2.txt", "ab");
+            if (f) { fputs("1\n", f); fclose(f); }
+            Sleep(500);
+            return 126;
           }
           '@
+          # Exits 0 only when ZAN_LAUNCHER_STRICT_CURRENT=1 sits in the case-insensitively sorted environment block.
           $hEnv = Queue-PbHelper "h_env" @'
-          package main
-          import ("os"; "strings")
-          func main() {
-            if os.Getenv("ZAN_LAUNCHER_STRICT_CURRENT") != "1" { os.Exit(9) }
-            env := os.Environ()
-            strictIdx := -1
-            for i, kv := range env {
-              if strings.HasPrefix(strings.ToUpper(kv), "ZAN_LAUNCHER_STRICT_CURRENT=") {
-                strictIdx = i
-                break
-              }
+          #include <windows.h>
+          #include <wchar.h>
+          #include <wctype.h>
+          static const wchar_t *target = L"ZAN_LAUNCHER_STRICT_CURRENT";
+          static int cmp_upper(const wchar_t *name, size_t len) {
+            for (size_t i = 0;; i++) {
+              wchar_t a = i < len ? towupper(name[i]) : 0, b = target[i];
+              if (a != b || !a) return (int)a - (int)b;
             }
-            if strictIdx < 0 { os.Exit(10) }
-            for i, kv := range env {
-              if len(kv) == 0 || kv[0] == '=' { continue }
-              eq := strings.IndexByte(kv, '=')
-              if eq <= 0 { continue }
-              name := strings.ToUpper(kv[:eq])
-              if name < "ZAN_LAUNCHER_STRICT_CURRENT" && i > strictIdx { os.Exit(10) }
-              if name > "ZAN_LAUNCHER_STRICT_CURRENT" && i < strictIdx { os.Exit(10) }
+          }
+          int main(void) {
+            wchar_t value[8];
+            if (GetEnvironmentVariableW(target, value, 8) != 1 || value[0] != L'1') return 9;
+            wchar_t *block = GetEnvironmentStringsW();
+            int strict = -1, i = 0;
+            for (wchar_t *p = block; *p; p += wcslen(p) + 1, i++) {
+              wchar_t *eq = wcschr(p, L'=');
+              if (p[0] != L'=' && eq && cmp_upper(p, (size_t)(eq - p)) == 0) { strict = i; break; }
             }
+            if (strict < 0) return 10;
+            i = 0;
+            for (wchar_t *p = block; *p; p += wcslen(p) + 1, i++) {
+              wchar_t *eq = p[0] == L'=' ? NULL : wcschr(p, L'=');
+              if (!eq || eq == p) continue;
+              int c = cmp_upper(p, (size_t)(eq - p));
+              if ((c < 0 && i > strict) || (c > 0 && i < strict)) return 10;
+            }
+            return 0;
           }
           '@
           # Exits 0 only without administrator rights and at medium integrity or below.
-          $hAdmin = Queue-PbHelper "h_admin" @'
-          package main
-          import ("os"; "syscall"; "unsafe")
-          func main() {
-            if r, _, _ := syscall.NewLazyDLL("shell32.dll").NewProc("IsUserAnAdmin").Call(); r != 0 { os.Exit(7) }
-            p, _ := syscall.GetCurrentProcess()
-            var t syscall.Token
-            if syscall.OpenProcessToken(p, syscall.TOKEN_QUERY, &t) != nil { os.Exit(9) }
-            buf := make([]byte, 256)
-            var n uint32
-            if syscall.GetTokenInformation(t, 25, &buf[0], uint32(len(buf)), &n) != nil { os.Exit(9) }
-            sid := *(*uintptr)(unsafe.Pointer(&buf[0]))
-            adv := syscall.NewLazyDLL("advapi32.dll")
-            cnt, _, _ := adv.NewProc("GetSidSubAuthorityCount").Call(sid)
-            rid, _, _ := adv.NewProc("GetSidSubAuthority").Call(sid, uintptr(*(*uint8)(unsafe.Pointer(cnt))-1))
-            if *(*uint32)(unsafe.Pointer(rid)) > 0x2000 { os.Exit(8) }
+          $adminSrc = @'
+          #include <windows.h>
+          #include <shlobj.h>
+          int main(void) {
+            if (IsUserAnAdmin()) return 7;
+            HANDLE token;
+            if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &token)) return 9;
+            BYTE buf[256];
+            DWORD n;
+            if (!GetTokenInformation(token, TokenIntegrityLevel, buf, sizeof buf, &n)) return 9;
+            PSID sid = ((TOKEN_MANDATORY_LABEL *)buf)->Label.Sid;
+            return *GetSidSubAuthority(sid, *GetSidSubAuthorityCount(sid) - 1) > 0x2000 ? 8 : 0;
           }
           '@
+          $hAdmin = Queue-PbHelper "h_admin" $adminSrc @("-lshell32", "-ladvapi32")
           Invoke-ParallelSteps $pbBuildTasks 4
           $strictDir = Join-Path $pbWork "strict-inst"
           New-Item -ItemType Directory -Force -Path $strictDir | Out-Null

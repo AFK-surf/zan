@@ -10,7 +10,7 @@ import "win_ops"
 struct MachineApply {
   root : String
   data : String
-  publisher : MachineSigner
+  publisher : MachineTrustAnchor
   keys : Array[UpdateKey]
   now : Int64
   setup : (World, String) -> Result[Int, String]
@@ -55,7 +55,7 @@ fn machine_exec_private(
   win_result(win_ops::verify_admin_only_dir(dir))?
   let exe = path_join(dir, "Zan-Setup.exe")
   machine_private_copy(w, file, exe, payload)?
-  machine_match(cfg.publisher, machine_signer(exe)?)?
+  machine_trusts(cfg.publisher, exe)?
   cfg.setup(w, exe)
 }
 
@@ -125,7 +125,7 @@ fn machine_apply_file(
   }, busy=Some(4))
 }
 
-fn machine_apply_command(w : World, args : argp::Matches) -> Result[Int, String] {
+fn machine_apply_command(w : World, args : argp::Matches, trust : UpdaterTrust) -> Result[Int, String] {
   if !os::is_windows() { return Err("machine-apply requires Windows") }
   if !win_result(win_ops::is_admin())? { return machine_exit(w, 5, "machine-apply requires administrator privileges") }
   let env = args.str("envelope").unwrap_or("")
@@ -136,8 +136,9 @@ fn machine_apply_command(w : World, args : argp::Matches) -> Result[Int, String]
   }
   let delta = if patch != "" { Some(machine_registration()) } else { None }
   let root = machine_root()?
-  let (_, publisher) = machine_updater(w, root)?
+  let (_, publisher) = machine_updater(w, root, trust)?
   let keys = production_update_keys()?
+  if trust.test_key is Some(key) { keys.push(key) }
   let now = clock_now_ms(w) / 1000L
   let envelope = machine_read(w, env, MAX_RELEASE_MANIFEST_BYTES.to_int())?
   let _ = verify_update_envelope(envelope, keys, empty_machine_watermark(), now, false)?

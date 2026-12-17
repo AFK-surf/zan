@@ -140,9 +140,16 @@ test "Setup engine rolls back failed installs and keeps the marker through unins
     write_fake(w, foreign, "mine")
     debug_assert(setup_fixture_run(w, setup_fixture(w, root, machine, "retry", []), exe, true).is_err(), "unregister")
     debug_assert(win_regular(w, marker) && win_regular(w, uninstall), "retry entry")
-    must_ok(setup_fixture_run(w, e, exe, true))
-    debug_assert(!win_regular(w, marker) && win_regular(w, foreign), "remove only owned files")
+    // Uninstalled from outside (_?=), Uninstall.exe goes with the rest; the root
+    // then goes too, but only once nothing else (User Data, say) is left in it.
+    let outside = SetupEngine::{ ..e, retire: fn() -> Result[Unit, String] { setup_remove(w, uninstall) } }
+    must_ok(setup_fixture_run(w, outside, exe, true))
+    debug_assert(!win_regular(w, marker) && !win_regular(w, uninstall) && win_regular(w, foreign), "remove only owned files")
     debug_assert(fs::lstat(w, path_join(root, ".staging-app-1")).is_err(), "stale staging removed")
+    must_ok(io_result(fs::remove_all(w, path_join(root, "app-foreign"))))
+    must_ok(setup_fixture_run(w, e, exe, false))
+    must_ok(setup_fixture_run(w, outside, exe, true))
+    debug_assert(fs::lstat(w, root).is_err(), "empty root removed")
     let _ = fs::remove_all(w, tmp)
   }
 }
@@ -261,4 +268,21 @@ test "Setup engine Windows refuses custom PF64 before progress and rechecks menu
   debug_assert(shell.remove_shortcuts().is_err() && e.code == 12, "changed menu at removal")
   debug_assert(must_ok(read_text(w, menu)) == "not a directory", "menu untouched")
   must_ok(io_result(fs::remove_all(w, tmp)))
+}
+
+test "machine shortcuts trust the shell folders' ACLs but refuse a missing folder or a reparse point" (w : World) {
+  let tmp = mk_tmp(w, "shortcut-guard")
+  let programs = path_join(tmp, "Programs")
+  let desktop = path_join(tmp, "Desktop")
+  let menu = path_join(programs, "Zan")
+  must_ok(io_result(fs::create_dir_all(w, menu)))
+  let engine = setup_fixture(w, path_join(tmp, "Zan"), true, "", [])
+  debug_assert(setup_shortcut_guard(w, engine, menu, desktop).is_err() && engine.code == 12, "missing Public Desktop")
+  must_ok(io_result(fs::create_dir_all(w, desktop)))
+  engine.code = 15
+  debug_assert(setup_shortcut_guard(w, engine, menu, desktop).is_ok() && engine.code == 15, "plain shell folders, whatever users may create there")
+  let linked = path_join(tmp, "linked")
+  must_ok(io_result(fs::symlink_dir(w, desktop, linked)))
+  debug_assert(setup_shortcut_guard(w, engine, menu, linked).is_err() && engine.code == 12, "reparse point")
+  let _ = fs::remove_all(w, tmp)
 }
