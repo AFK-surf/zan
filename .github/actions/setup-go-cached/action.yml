@@ -1,5 +1,5 @@
 name: Setup Go with Cached Module and Build Directories
-description: Installs Go from updater/go.mod and restores GOMODCACHE/GOCACHE (main pushes save separately).
+description: Installs Go from updater/go.mod and restores GOMODCACHE/GOCACHE (main runs save separately).
 outputs:
   mod:
     description: Path returned by `go env GOMODCACHE`
@@ -13,6 +13,9 @@ outputs:
   cache-primary-key:
     description: Primary cache key used for restore/save
     value: ${{ steps.go-cache.outputs.cache-primary-key }}
+  cache-prune-prefix:
+    description: Go cache prefix for this OS, architecture and Go version
+    value: zan-go-v1-${{ runner.os }}-${{ runner.arch }}-go${{ steps.setup-go.outputs.go-version }}-
 runs:
   using: composite
   steps:
@@ -30,7 +33,7 @@ runs:
         echo "mod=$(go env GOMODCACHE)" >> "$GITHUB_OUTPUT"
         echo "build=$(go env GOCACHE)" >> "$GITHUB_OUTPUT"
 
-    # PRs restore only; main pushes save.
+    # PRs restore only; main runs save.
     - name: Restore Go module & build cache
       id: go-cache
       uses: actions/cache/restore@v4
@@ -38,6 +41,8 @@ runs:
         path: |
           ${{ steps.go-env.outputs.mod }}
           ${{ steps.go-env.outputs.build }}
-        key: zan-go-v1-${{ runner.os }}-${{ runner.arch }}-go${{ steps.setup-go.outputs.go-version }}-${{ hashFiles('updater/go.sum') }}
+        # Rotate immutable build caches on source changes. The last fallback also matches legacy go.sum-only keys.
+        key: zan-go-v1-${{ runner.os }}-${{ runner.arch }}-go${{ steps.setup-go.outputs.go-version }}-${{ hashFiles('updater/go.sum') }}-${{ hashFiles('updater/**/*.go', 'updater/go.mod') }}
         restore-keys: |
+          zan-go-v1-${{ runner.os }}-${{ runner.arch }}-go${{ steps.setup-go.outputs.go-version }}-${{ hashFiles('updater/go.sum') }}-
           zan-go-v1-${{ runner.os }}-${{ runner.arch }}-go${{ steps.setup-go.outputs.go-version }}-

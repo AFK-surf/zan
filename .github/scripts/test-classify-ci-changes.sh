@@ -594,6 +594,13 @@ if "python3 ui/scripts/real_browser/mac_candidate.py --stage" not in m_mac.group
 go_action = open(os.path.join(os.path.dirname(os.path.dirname(sys.argv[1])), "actions/setup-go-cached/action.yml"), encoding="utf-8").read()
 if "go-version-file: updater/go.mod" not in go_action or not re.search(r"(?m)^        key: zan-go-v1-", go_action):
     sys.exit("setup-go-cached/action.yml must set up updater/go.mod's Go and restore under zan-go-v1-")
+go_prefix = "zan-go-v1-${{ runner.os }}-${{ runner.arch }}-go${{ steps.setup-go.outputs.go-version }}-"
+go_deps = go_prefix + "${{ hashFiles('updater/go.sum') }}-"
+go_key = go_deps + "${{ hashFiles('updater/**/*.go', 'updater/go.mod') }}"
+if f"        key: {go_key}\n        restore-keys: |\n          {go_deps}\n          {go_prefix}\n" not in go_action:
+    sys.exit("Go cache must rotate on updater sources and fall back by go.sum then toolchain")
+if "  cache-prune-prefix:\n" not in go_action or f"    value: {go_prefix}\n" not in go_action:
+    sys.exit("Go cache pruning must stay scoped to the OS, architecture and Go version")
 if "actions/cache/save" in go_action:
     sys.exit("setup-go-cached/action.yml must only restore the Go cache (never save)")
 if "./.github/actions/setup-go-cached" not in m_upd_win.group("body") or "./.github/actions/setup-go-cached" not in m_win.group("body"):
