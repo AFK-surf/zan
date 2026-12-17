@@ -13,7 +13,7 @@ fn setup_marker(w : World, root : String, name : String) -> Result[Option[String
   let path = path_join(root, name)
   match fs::lstat(w, path) {
     Err(e) => if ioerr::is_not_found(e) { return Ok(None) } else { return Err(e.message) }
-    Ok(info) => if !(info.kind is fs::FileKind::File) { return Err("invalid ownership marker " + path) }
+    Ok(info) => if info.reparse_tag != 0 || !(info.kind is fs::FileKind::File) { return Err("invalid ownership marker " + path) }
   }
   let data = fs_result(fs_ops::read_under_nofollow(root, name))?
   if data.data.length().to_int64() != data.size { return Err("incomplete ownership marker") }
@@ -23,7 +23,7 @@ fn setup_marker(w : World, root : String, name : String) -> Result[Option[String
 fn setup_root_exists(w : World, root : String) -> Result[Bool, String] {
   match fs::lstat(w, root) {
     Err(e) => if ioerr::is_not_found(e) { Ok(false) } else { Err(e.message) }
-    Ok(info) => if info.kind is fs::FileKind::Dir { Ok(true) } else { Err("invalid installation root " + root) }
+    Ok(info) => if info.reparse_tag == 0 && info.kind is fs::FileKind::Dir { Ok(true) } else { Err("invalid installation root " + root) }
   }
 }
 
@@ -35,7 +35,7 @@ fn setup_machine_owned(w : World, root : String) -> Result[Bool, String] {
     }
   }
   for entry in io_result(fs::read_dir(w, root))? {
-    if entry.name != ".zan-staging.tmp" { return Err("unowned machine installation root") }
+    if entry.name != ".zan-staging.tmp" || !win_regular(w, path_join(root, entry.name)) { return Err("unowned machine installation root") }
   }
   Ok(false)
 }
@@ -57,7 +57,7 @@ fn setup_user_owned(w : World, root : String) -> Result[Option[SetupOwnership], 
       if eq_ignore_ascii_case(name, ".zan-installed") || eq_ignore_ascii_case(name, ".install.lock") ||
       eq_ignore_ascii_case(name, "Uninstall.exe") { continue }
       if is_safe_child_app_dir(name) && validate_bundle_path(name, false).is_ok() &&
-      !name.ends_with(".") && !name.ends_with(" ") { files.push(name) }
+      !name.ends_with(".") && !name.ends_with(" ") && !files.contains(name) { files.push(name) }
     }
     Ok(Some(SetupOwnership::{
       strict: trim_go_space(text).starts_with("{"), marker: WinMarker::{ ..marker, staging, files },
@@ -89,7 +89,7 @@ fn setup_active_stage(w : World, root : String, owned : SetupOwnership) -> Resul
     let path = path_join(root, name + ".lock")
     match fs::lstat(w, path) {
       Err(e) => if ioerr::is_not_found(e) { continue } else { return Err(e.message) }
-      Ok(info) => if !(info.kind is fs::FileKind::File) { continue }
+      Ok(info) => if info.reparse_tag != 0 { return Err("unsafe staging lock") } else if !(info.kind is fs::FileKind::File) { continue }
     }
     let opts = fs::OpenOptions::{ ..fs::open_options(), write: true, nofollow: true, nonblock: true }
     let file = match fs::open(w, path, opts) {

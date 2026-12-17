@@ -56,7 +56,7 @@ test "Setup ownership accepts only exact marker paths and existing regular stagi
   debug_assert(setup_user_owned(w, root).is_err() && setup_machine_owned(w, root).is_err(), "current does not grant ownership")
   write_fake(w, marker, "{\"format\":\"zan-manifest-v1\",\"version\":\"1\",\"appDir\":\"app-1\"," +
     "\"ownedAppDirs\":[\"app-2\",\"../app-3\",\"app-2\",\"app-..\"]," +
-    "\"ownedRootFiles\":[\"../mine\",\"zan.ico\",\"dir/file\",\"app:stream\"]," +
+    "\"ownedRootFiles\":[\"../mine\",\"zan.ico\",\"zan.ico\",\"dir/file\",\"app:stream\"]," +
     "\"ownedStagingDirs\":[\".staging-app-1\",\".staging-app-1\",\".staging-app-a..b\",\".staging-app-2\"]}")
   let owned = match must_ok(setup_user_owned(w, root)) { Some(o) => o, None => panic("marker missing") }
   debug_assert(owned.strict && owned.marker.owned == ["app-2", "app-1"], "exact app ownership")
@@ -80,9 +80,12 @@ test "Setup shortcut failure restores old links and removes only newly created l
   let root = mk_tmp(w, "setup-links")
   let menu = path_join(root, "menu")
   let desktop = path_join(root, "desktop")
-  let links = setup_links(root, menu, Some(desktop))
+  let links = setup_links(w, root, menu, Some(desktop))
   debug_assert(links.length() == 3 && links[0].app_user_model_id == "AFKSurf.Zan" && links[2].app_user_model_id == links[0].app_user_model_id, "launcher identity")
-  debug_assert(links[1].app_user_model_id == "" && links[1].args == "--uninstall" && setup_links(root, menu, None).length() == 2, "uninstall")
+  debug_assert(links[1].app_user_model_id == "" && links[1].args == "--uninstall" && setup_links(w, root, menu, None).length() == 2, "uninstall")
+  debug_assert(links[0].icon_path == "", "no icon")
+  write_fake(w, path_join(root, "zan.ico"), "icon")
+  debug_assert(setup_links(w, root, menu, None)[1].icon_path == path_join(root, "zan.ico"), "optional icon")
   write_fake(w, links[0].path, "old")
   let calls : Array[String] = []
   let write = fn(path : String, target : String, work_dir : String, args : String, icon : String,

@@ -1,0 +1,197 @@
+///| Native policy boundary for zan-setup. UI, elevation and deletion of
+///| the running uninstaller belong to the executable host.
+import "fs"
+import "win_ops"
+
+fn setup_inspect(
+  engine : SetupEngine, path : String, dir : Bool, required : Bool = false,
+  policy : win_ops::AdminAclPolicy = win_ops::AdminAclPolicy::NonAdminReadExec,
+) -> Result[Unit, String] {
+  match win_ops::verify_path_security(path, dir, policy) {
+    Err(win_ops::WinOpsError::NotFound(_)) => if required { setup_fail(engine, 12, "missing " + path) } else { Ok(()) }
+    Err(win_ops::WinOpsError::UnsafeAcl(_)) => setup_fail(engine, 13, "unsafe permissions on " + path)
+    Err(e) => setup_fail(engine, 12, e.message())
+    Ok(_) => Ok(())
+  }
+}
+
+fn setup_inspect_parents(engine : SetupEngine, dir : String) -> Result[Unit, String] {
+  let paths = match machine_parent_paths(dir) {
+    Err(e) => return setup_fail(engine, 12, e)
+    Ok(paths) => paths
+  }
+  for path in paths {
+    setup_inspect(engine, path, true, required=true, policy=win_ops::AdminAclPolicy::ManagedParent)?
+  }
+  Ok(())
+}
+
+fn setup_inspect_machine(w : World, engine : SetupEngine) -> Result[Unit, String] {
+  let root = engine.root
+  setup_inspect(engine, root, true, required=true)?
+  setup_inspect(engine, path_join(root, MACHINE_APP_DIR_NAME), true)?
+  setup_inspect(engine, path_join(root, "Application.staging"), true)?
+  for item in machine_delta_backups(w, root, setup=true)? {
+    let (path, dir) = item
+    setup_inspect(engine, path, dir)?
+  }
+  let files = [".zan-installed.tmp", ".zan-staging", ".zan-staging.tmp",
+    "Application/chrome.exe", "Application/zan-version.json", "Application/chrome.dll",
+    "Application/zan_invar_shell.dll", "Application/ZanLauncher.exe", "Application/zan-updater.exe"]
+  for name in setup_machine_files() {
+    files.push(name)
+    files.push(name + ".new")
+  }
+  for name in files {
+    let path = path_join(root, name)
+    setup_inspect(engine, path, false)?
+    if fs::lstat(w, path) is Ok(_) && !win_regular(w, path) {
+      return setup_fail(engine, 12, "invalid machine file " + path)
+    }
+  }
+  Ok(())
+}
+
+fn setup_machine_locked(
+  w : World, engine : SetupEngine, exe : String, uninstall : Bool,
+  inspect : (World, SetupEngine) -> Result[Unit, String],
+) -> Result[Unit, String] {
+  let root = engine.root
+  if uninstall && !setup_root_exists(w, root)? { return setup_fail(engine, 14, "missing machine installation") }
+  let created = if uninstall { false } else { io_result(fs::create_dir(w, root))? }
+  let action = fn() -> Result[Unit, String] {
+    inspect(w, engine)?
+    if setup_machine_owned(w, root) is Err(e) { return setup_fail(engine, 14, e) }
+    if uninstall { return setup_uninstall_machine(w, engine) }
+    setup_install(w, engine, exe, None)
+  }
+  let result = action()
+  if created && result.is_err() { let _ = fs::remove_dir(w, root) }
+  result
+}
+
+fn setup_machine_transaction(
+  w : World, engine : SetupEngine, exe : String, uninstall : Bool, requested : String,
+) -> Result[Unit, String] {
+  let root = machine_root()?
+  if root != engine.root || (requested != "" && !eq_ignore_ascii_case(clean_path(requested), root)) {
+    return setup_fail(engine, 11, "machine installation requires " + root)
+  }
+  if !(win_ops::is_admin() is Ok(true)) { return setup_fail(engine, 5, "administrator privileges required") }
+  if machine_with_mutex(MACHINE_INSTALL_MUTEX, fn() -> Result[Unit, String] {
+    let pf = path_dir(root)
+    if !uninstall { setup_begin(engine)? }
+    setup_inspect_parents(engine, pf)?
+    setup_inspect(engine, pf, true, required=true)?
+    setup_inspect(engine, root, true)?
+    setup_machine_locked(w, engine, exe, uninstall, setup_inspect_machine)
+  })? is None { return setup_fail(engine, 4, "machine installer busy") }
+  Ok(())
+}
+
+fn setup_begin(engine : SetupEngine) -> Result[Unit, String] {
+  setup_emit(engine.pipe, SetupEvent::Progress(5, "Preparing installation", "Validating " + engine.root))?
+  setup_check_cancel(engine.pipe)
+}
+
+fn setup_shortcut_guard(w : World, engine : SetupEngine, menu : String, desktop : String) -> Result[Unit, String] {
+  if engine.machine {
+    setup_inspect_parents(engine, path_dir(menu))?
+    setup_inspect_parents(engine, desktop)?
+    setup_inspect(engine, menu, true)?
+  }
+  if setup_root_exists(w, menu) is Err(e) {
+    return setup_fail(engine, if engine.machine { 12 } else { 1 }, e)
+  }
+  Ok(())
+}
+
+fn setup_remove_links(w : World, links : Array[SetupShortcut], menu : String) -> Result[Unit, String] {
+  let errors : Array[String] = []
+  for link in links {
+    if setup_remove(w, link.path) is Err(e) { errors.push(e) }
+  }
+  let _ = fs::remove_dir(w, menu)
+  if errors.is_empty() { Ok(()) } else { Err(errors.join(", ")) }
+}
+
+// Resolve the folders only under the install lock. Validate before changing
+// the application and again when the shell actually accesses the shortcuts.
+fn setup_windows_shell[Info](w : World, host : SetupHost[Info], engine : SetupEngine) -> Result[SetupShell, String] {
+  let machine = engine.machine
+  let folder = fn(id : win_ops::KnownFolder) -> Result[String, String] {
+    match win_ops::known_folder(id) {
+      Ok(path) => Ok(path)
+      Err(e) => {
+        if machine { engine.code = if e is win_ops::WinOpsError::UnsafeAcl(_) { 13 } else { 12 } }
+        Err(e.message())
+      }
+    }
+  }
+  let programs = folder(if machine { win_ops::KnownFolder::CommonPrograms } else { win_ops::KnownFolder::Programs })?
+  let desktop = folder(if machine { win_ops::KnownFolder::PublicDesktop } else { win_ops::KnownFolder::Desktop })?
+  setup_shell_at(w, host, engine, path_join(programs, "Zan"), desktop)
+}
+
+fn setup_shell_at[Info](
+  w : World, host : SetupHost[Info], engine : SetupEngine, menu : String, desktop : String,
+) -> Result[SetupShell, String] {
+  let machine = engine.machine
+  setup_shortcut_guard(w, engine, menu, desktop)?
+  Ok(SetupShell::{
+    registry: setup_registry(if machine { win_ops::RegHive::LocalMachine } else { win_ops::RegHive::CurrentUser }),
+    create_shortcuts: fn(dir : String, create : Bool) -> Result[Unit, String] {
+      let links = setup_links(w, dir, menu, if create { Some(desktop) } else { None })
+      setup_shortcut_guard(w, engine, menu, desktop)?
+      setup_write_links(w, links, host.create_shortcut)
+    },
+    remove_shortcuts: fn() -> Result[Unit, String] {
+      let links = setup_links(w, engine.root, menu, Some(desktop))
+      setup_shortcut_guard(w, engine, menu, desktop)?
+      setup_remove_links(w, links, menu)
+    },
+  })
+}
+
+fn setup_transaction(w : World, engine : SetupEngine, exe : String, opts : SetupOptions, data : String) -> Result[Unit, String] {
+  let root = engine.root
+  if engine.machine {
+    let requested = if opts.uninstall {
+      if opts.uninst_dir == "" { path_dir(exe) } else { opts.uninst_dir }
+    } else { opts.install_dir }
+    setup_machine_transaction(w, engine, exe, opts.uninstall, requested)?
+  } else {
+    if !opts.uninstall { setup_begin(engine)? }
+    setup_user_transaction(w, engine, exe, opts.uninstall, data)?
+  }
+  if !opts.uninstall {
+    setup_emit(engine.pipe, SetupEvent::Progress(100, "Finishing up", "Installation complete"))?
+    setup_emit(engine.pipe, SetupEvent::Done(root))?
+  }
+  Ok(())
+}
+
+fn setup_windows[Info](
+  w : World, host : SetupHost[Info], pipe : SetupPipe, exe : String, opts : SetupOptions, machine : Bool,
+) -> Result[Int, String] {
+  let local = if machine { "" } else { win_result(win_ops::known_folder(win_ops::KnownFolder::LocalAppData))? }
+  let root = if machine { machine_root()? } else if opts.uninstall {
+    if opts.uninst_dir == "" { path_dir(exe) } else { clean_path(opts.uninst_dir) }
+  } else if opts.install_dir != "" { clean_path(opts.install_dir) } else { path_join(local, "Programs/Zan") }
+  let engine = SetupEngine::{
+    root, machine, pipe, silent: opts.silent && !opts.install_pipe, desktop: !opts.no_desktop,
+    code: if machine { 15 } else { 1 },
+    open_shell: fn(e : SetupEngine) -> Result[SetupShell, String] { setup_windows_shell(w, host, e) },
+    grant: fn(stage : String) -> Result[Unit, String] {
+      let tool = path_join(win_result(host.system_directory())?, "icacls.exe")
+      win_grant_with_tool(w, stage, tool)?
+      if machine { win_result(win_ops::verify_dir_security(stage, win_ops::AdminAclPolicy::NonAdminReadExec))? }
+      Ok(())
+    },
+  }
+  if setup_transaction(w, engine, exe, opts, path_join(local, "Zan/User Data")) is Err(reason) {
+    setup_emit(pipe, SetupEvent::Error(reason))?
+    return Ok(engine.code)
+  }
+  Ok(0)
+}
