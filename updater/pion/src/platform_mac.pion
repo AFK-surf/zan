@@ -47,7 +47,7 @@ fn mac_check_writable(w : World, path : String) -> Result[Unit, String] {
   Ok(())
 }
 
-fn mac_command(w : World, argv : Array[String]) -> Result[proc::Output, String] {
+fn run_updater_tool(w : World, argv : Array[String]) -> Result[proc::Output, String] {
   let output = io_result(proc::output(w, argv, proc::spawn_options(), proc::output_options()))?
   if !output.status.success() {
     return Err(path_base_for(argv[0], false) + " failed: " + trim_go_space(output.stderr.to_string()))
@@ -75,8 +75,8 @@ fn mac_has_signing_identity(text : String) -> Bool {
 }
 
 fn mac_verify_codesign(w : World, path : String) -> Result[Unit, String] {
-  let _ = mac_command(w, ["/usr/bin/codesign", "--verify", "--deep", "--strict", path])?
-  let info = mac_command(w, ["/usr/bin/codesign", "-dvv", path])?
+  let _ = run_updater_tool(w, ["/usr/bin/codesign", "--verify", "--deep", "--strict", path])?
+  let info = run_updater_tool(w, ["/usr/bin/codesign", "-dvv", path])?
   if !mac_has_signing_identity(info.stderr.to_string() + "\n" + info.stdout.to_string()) {
     return Err("staged app has an unexpected TeamIdentifier or Identifier")
   }
@@ -122,7 +122,7 @@ fn mac_bundle_busy(w : World, pending : PendingAppUpdate, running : String, excl
       if !roots.contains(root) { roots.push(root) }
     }
   }
-  let output = mac_command(w, ["/bin/ps", "-axo", "pid=,comm="])?
+  let output = run_updater_tool(w, ["/bin/ps", "-axo", "pid=,comm="])?
   Ok(mac_bundle_processes(output.stdout.to_string(), roots, excluded).length() > 0)
 }
 
@@ -313,7 +313,7 @@ fn mac_exchange_candidate(
   require_signing : Bool,
 ) -> Result[Unit, MacApplyError] {
   if !same_volume {
-    let _ = mac_apply_io(mac_command(w, ["/usr/bin/ditto", pending.staged_path, candidate]))?
+    let _ = mac_apply_io(run_updater_tool(w, ["/usr/bin/ditto", pending.staged_path, candidate]))?
     mac_apply_io(mac_verify_tree(w, candidate, pending.tree_sha256))?
     if require_signing { mac_apply_io(mac_verify_codesign(w, candidate))? }
   }

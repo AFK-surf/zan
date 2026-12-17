@@ -65,6 +65,13 @@ rev = "53bb09d384790250b92402417c60c071ca4672d8"
 subdir = "packages/updater"
 
 [[package]]
+name = "win_ops"
+git = "https://github.com/AFK-surf/pion-native.git"
+ref = "tag:win_ops-v0.1.0"
+rev = "dd8ca362b9cdb555fed48d09d355af722090a178"
+subdir = "packages/win_ops"
+
+[[package]]
 name = "zip"
 git = "https://github.com/AFK-surf/pion-packages.git"
 ref = "rev:53bb09d384790250b92402417c60c071ca4672d8"

@@ -109,6 +109,7 @@ fn updater_check_locations(w : World, args : argp::Matches) -> Result[(String, S
       bundle = path_dir(path_dir(dir))
     }
   }
+  if os::is_windows() { return win_check_locations(w, bundle, install, version) }
   if version == "" && bundle != "" {
     version = path_join(bundle, if mac { "Contents/Resources/zan-version.json" } else { "zan-version.json" })
   }
@@ -132,7 +133,7 @@ fn updater_begin_check(w : World, args : argp::Matches, user_data : String) -> R
       let pending = result?
       closed?
       let watched = args.int("watch-pid").unwrap_or(0)
-      if pending is Some(update) && watched > 0 {
+      if os::os_name() == "macos" && pending is Some(update) && watched > 0 {
         let _ = watch_mac_update(w, user_data, update.install_path, watched, 86400000)
       }
       return Ok(0)
@@ -163,7 +164,7 @@ fn updater_check_locked(
     os::os_name() + "-" + arch
   }
   if machine {
-    return Err("machine installations require the Windows update implementation")
+    return Err(WIN_MACHINE_UNAVAILABLE)
   }
   let base = args.str("base-url").unwrap_or("")
   let urls = if base == "" { [] } else { [base] }
@@ -172,17 +173,16 @@ fn updater_check_locked(
     user_data, bundle: BundleVersion::{ ..parsed, platform }, bundle_dir, install,
     running: if running == "" { bundle_dir } else { running }, base_urls: urls, now,
   }
-  if os::os_name() != "macos" { return check_and_stage_release(w, ctx) }
-  let lock = match try_updater_lock(w, path_join(user_data, "updates/apply.lock"))? {
-    Some(lock) => lock
-    None => return Ok(None)
+  if os::is_windows() { win_cleanup_check_artifacts(w, ctx) }
+  if os::os_name() == "macos" {
+    // check.lock owns the download. A watcher must be able to install an
+    // earlier release throughout the network and reconstruction phases.
+    if try_updater_lock(w, path_join(user_data, "updates/apply.lock"))? is Some(lock) {
+      mac_cleanup_check_artifacts(w, user_data, install)
+      io_result(fs::close(w, lock))?
+    }
   }
-  mac_cleanup_check_artifacts(w, user_data, install)
-  let result = check_and_stage_release(w, ctx)
-  let closed = io_result(fs::close(w, lock))
-  let pending = result?
-  closed?
-  Ok(pending)
+  check_and_stage_release(w, ctx)
 }
 
 fn updater_apply_command(w : World, args : argp::Matches, user_data : String) -> Result[Int, String] {
@@ -190,6 +190,7 @@ fn updater_apply_command(w : World, args : argp::Matches, user_data : String) ->
     Some(update) => update
     None => return Ok(2)
   }
+  if os::is_windows() { return win_apply_pending(w, pending, args.str("install-root").unwrap_or("")) }
   if os::os_name() != "macos" { return Err("bundle apply requires the platform implementation") }
   let requested = args.str("install-root").unwrap_or("")
   let install = if requested == "" { pending.install_path } else { requested }
@@ -205,6 +206,7 @@ fn updater_watch_command(w : World, args : argp::Matches, user_data : String) ->
     Some(update) => update
     None => return Ok(0)
   }
+  if os::is_windows() { return win_apply_pending(w, pending, args.str("install-root").unwrap_or("")) }
   if os::os_name() != "macos" { return Err("bundle watcher requires the platform implementation") }
   let requested = args.str("install-root").unwrap_or("")
   let install = if requested == "" { pending.install_path } else { requested }
@@ -216,9 +218,9 @@ fn updater_watch_command(w : World, args : argp::Matches, user_data : String) ->
 }
 
 fn updater_relaunch_command(w : World, args : argp::Matches, user_data : String) -> Result[Int, String] {
-  if os::os_name() != "macos" { return Err("relaunch requires the platform implementation") }
+  if !os::is_windows() && os::os_name() != "macos" { return Err("relaunch requires the platform implementation") }
   let timeout = updater_wait_ms(args.str("timeout").unwrap_or("30s"))?
-  relaunch_mac(w, MacRelaunchOptions::{
+  relaunch_updater(w, RelaunchOptions::{
     user_data, wait_pid: args.int("wait-pid").unwrap_or(0),
     target: args.str("target").unwrap_or(""),
     running_bundle_dir: args.str("running-bundle-dir").unwrap_or(""),
@@ -230,7 +232,6 @@ fn updater_relaunch_command(w : World, args : argp::Matches, user_data : String)
 fn updater_prepare_shell(w : World, args : argp::Matches, user_data : String) -> Result[Int, String] {
   let bundled = args.str("bundled-shell-dir").unwrap_or("")
   if bundled == "" { return Err("prepare-shell requires --bundled-shell-dir") }
-  if os::is_windows() { return Err("prepare-shell requires a Windows process probe") }
   let default_bundle = BundleVersion::{ version: "0.0.0", engine_version: "", platform: "" }
   let version_file = args.str("version-file").unwrap_or("")
   let parsed = if version_file == "" { default_bundle } else { read_bundle_version_file(w, version_file).unwrap_or(default_bundle) }
@@ -245,7 +246,6 @@ fn updater_prepare_shell(w : World, args : argp::Matches, user_data : String) ->
 }
 
 fn updater_verify_shell(w : World, args : argp::Matches, user_data : String) -> Result[Int, String] {
-  if os::is_windows() { return Err("verify-boot requires a Windows process probe") }
   let hold = updater_wait_ms(args.str("hold").unwrap_or("8s"))?
   verify_launcher_shell_boot(w, user_data, args.str("shell-version").unwrap_or(""), args.int("pid").unwrap_or(0), hold)?
   Ok(0)
@@ -269,6 +269,10 @@ fn execute_updater_command(w : World, args : argp::Matches) -> Result[Int, Strin
 }
 
 fn maybe_updater_command(w : World, argv : Array[String]) -> Option[Int] {
+  if argv.length() >= 2 && argv[1] == "machine-apply" {
+    let _ = os::stderr_write_str(w, "zan-updater: " + WIN_MACHINE_UNAVAILABLE + "\n")
+    return Some(1)
+  }
   if argv.length() < 2 || !["check", "status", "apply", "watch", "relaunch", "prepare-shell", "verify-boot"].contains(argv[1]) { return None }
   let parsed = argp::parse(updater_command_spec(), argv, fn(name : String) -> Option[String] { env_get(w, name) })
   match parsed {

@@ -183,11 +183,11 @@ assert_case "push-main-win-go-build" push "" "${BASE_SHA}" "${HEAD}" true true f
 HEAD="$(commit_paths scripts/release/zan.ico)"
 assert_case "push-main-zan-ico" push "" "${BASE_SHA}" "${HEAD}" true true false false
 
-# 3. Both dep pins -> installer + ui + browser. ui/deps.env also pins the Linux updater parity toolchain.
+# 3. Both dep pins -> installer + ui + browser. ui/deps.env also pins both updater parity toolchains.
 HEAD="$(commit_paths ui/deps.env)"
-assert_case "pr-ui-deps-env" pull_request "${BASE_SHA}" "" "${HEAD}" linux true true true true
-assert_case "push-main-ui-deps-env" push "" "${BASE_SHA}" "${HEAD}" linux true true true true
-assert_case "merge-group-ui-deps-env" merge_group "${BASE_SHA}" "" "${HEAD}" linux true true true true
+assert_case "pr-ui-deps-env" pull_request "${BASE_SHA}" "" "${HEAD}" true true true true true
+assert_case "push-main-ui-deps-env" push "" "${BASE_SHA}" "${HEAD}" true true true true true
+assert_case "merge-group-ui-deps-env" merge_group "${BASE_SHA}" "" "${HEAD}" true true true true true
 
 HEAD="$(commit_paths installer/deps.env)"
 assert_case "pr-installer-deps-env" pull_request "${BASE_SHA}" "" "${HEAD}" false true true true
@@ -319,7 +319,7 @@ done
 HEAD="$(commit_paths ui/scripts/store_io_test.py ui/scripts/real_browser/profiles.py)"
 assert_case "pr-offline-test-and-real-browser" pull_request "${BASE_SHA}" "" "${HEAD}" false false true true
 HEAD="$(commit_paths ui/scripts/store_io_test.py ui/deps.env)"
-assert_case "pr-offline-test-and-deps-env" pull_request "${BASE_SHA}" "" "${HEAD}" linux true true true true
+assert_case "pr-offline-test-and-deps-env" pull_request "${BASE_SHA}" "" "${HEAD}" true true true true true
 #     an offline test moved under real_browser/ is a change to real_browser/ (and one moved out of it too)
 own_tree offline-move
 mkdir -p "${REPO}/ui/scripts/real_browser"
@@ -571,8 +571,8 @@ if "    if: needs.changes.outputs.updater == 'true'\n" not in m_upd.group("body"
 if "bash .github/scripts/test-classify-ci-changes.sh" not in m_upd.group("body"):
     sys.exit("ci.yml updater job must run .github/scripts/test-classify-ci-changes.sh")
 m_upd_win = re.search(r"(?m)^  updater-win:\n(?P<body>(?:(?:    .*|)\n)+?)(?=^  [a-zA-Z0-9_-]+:|\Z)", text)
-if not m_upd_win or "    if: needs.changes.outputs.updater_win == 'true' && github.event_name != 'pull_request'\n" not in m_upd_win.group("body"):
-    sys.exit("ci.yml updater-win must require updater_win and exclude pull requests")
+if not m_upd_win or "    if: needs.changes.outputs.updater_win == 'true'\n" not in m_upd_win.group("body"):
+    sys.exit("ci.yml updater-win must require updater_win including on pull requests")
 m_upd_win_sfx = re.search(r"(?m)^  updater-win-sfx:\n(?P<body>(?:(?:    .*|)\n)+?)(?=^  [a-zA-Z0-9_-]+:|\Z)", text)
 if not m_upd_win_sfx or "    if: needs.changes.outputs.updater_win == 'true' && github.event_name != 'pull_request' && github.event_name != 'schedule'\n" not in m_upd_win_sfx.group("body"):
     sys.exit("ci.yml updater-win-sfx must require updater_win and exclude pull requests and schedules")
@@ -1303,11 +1303,11 @@ cases = [
     ("needs missing a job", {k: v for k, v in needs(ALL).items() if k != "sidebar-cold-inputs"}, {}, 1),
     ("needs with a job the table does not know", {**needs(ALL), "new-job": {"result": "success", "outputs": {}}}, {}, 1),
 ]
-LINUX = {"updater", "sidebar-cold-inputs"}
+PR_JOBS = {"updater", "updater-win", "sidebar-cold-inputs"}
 WARM = {"native-ui", "native-ui-offline", "native-ui-win", "updater-win", "win-installer-smoke", "sidebar-cold-inputs"}
 for label, event, draft, outputs, due in (
-    ("ready PR", "pull_request", "false", ALL, LINUX),
-    ("draft PR", "pull_request", "true", ALL, LINUX),
+    ("ready PR", "pull_request", "false", ALL, PR_JOBS),
+    ("draft PR", "pull_request", "true", ALL, PR_JOBS),
     ("UI-only PR", "pull_request", "false", {"ui": "true", "browser": "true"}, set()),
     ("queued group", "merge_group", "", ALL, set(JOBS)),
     ("push without proof", "push", "", ALL, set(JOBS)),
@@ -1514,7 +1514,7 @@ main_case "$(commit_paths ui/packages/zan_shell/src/sidebar.pion)" schedule-ui
 main_case "$(commit_paths installer/ui/src/main.pion)" schedule-installer
 main_case "$(commit_paths updater/cmd/zan-launcher/main.go)" schedule-updater_win-installer
 main_case "$(commit_paths engine/VERSION)" schedule-sidebar_cold
-main_case "$(commit_paths ui/deps.env)" schedule-ui-installer
+main_case "$(commit_paths ui/deps.env)" schedule-ui-installer-updater_win
 for input in ui/deps.env installer/deps.env go.mod go.sum updater/go.mod updater/go.sum engine/VERSION \
   engine-manifest.json engine/patches/manifest.json; do
   main_case "$(commit_paths .github/workflows/ci.yml "${input}")" "${input}"

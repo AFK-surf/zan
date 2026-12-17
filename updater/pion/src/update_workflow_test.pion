@@ -117,14 +117,14 @@ test "pending update reuse refreshes the running mount only for a verified tree"
   let artifact = PlatformArtifact::{ ..test_macos_artifact(release), tree_sha256: pending.tree_sha256 }
   let original = PendingAppUpdate::{ ..pending, running_bundle_path: path_join(root, "AppTranslocation/first/d/Zan.app") }
   must_ok(mac_write_json(mac_pending_path(root), marshal_pending_app_update(original)))
-  debug_assert(must_ok(existing_staged_release(w, ctx, release, artifact, mac_verify_tree)) is Some(refreshed) &&
+  debug_assert(must_ok(existing_staged_release(w, ctx, release, artifact, mac_verify_tree)) is MacStagePlan::Reuse(refreshed) &&
     refreshed.running_bundle_path == ctx.running, "same verified tree may be reused")
   debug_assert(must_ok(mac_read_pending(w, root)) is Some(saved) && saved.running_bundle_path == ctx.running, "new mount persisted")
   let direct = UpdateContext::{ ..ctx, running: ctx.install }
-  debug_assert(must_ok(existing_staged_release(w, direct, release, artifact, mac_verify_tree)) is Some(saved) &&
+  debug_assert(must_ok(existing_staged_release(w, direct, release, artifact, mac_verify_tree)) is MacStagePlan::Reuse(saved) &&
     saved.running_bundle_path == "", "same running and installed bundle normalizes to empty")
   write_fake(w, path_join(pending.staged_path, "changed"), "unexpected extra file")
-  debug_assert(must_ok(existing_staged_release(w, ctx, release, artifact, mac_verify_tree)).is_none(), "changed staged tree must be restaged")
+  debug_assert(must_ok(existing_staged_release(w, ctx, release, artifact, mac_verify_tree)) is MacStagePlan::Download, "changed staged tree must be restaged")
   let _ = fs::remove_all(w, root)
 }
 
@@ -180,5 +180,66 @@ test "writability failures preserve available and effective versions" (w : World
     debug_assert(status.state == expected, "writability category")
     debug_assert(status.available_version == "0.5.5" && status.current_version == "0.5.4+active", "versions preserved")
   }
+  let _ = fs::remove_all(w, root)
+}
+
+test "a watcher can consume pending during verification without check resurrecting it" (w : World) {
+  let root = mk_tmp(w, "apply-race")
+  let pending = mac_fixture(w, root)
+  let ctx = UpdateContext::{ ..test_update_context(root), user_data: root, install: pending.install_path }
+  let release = test_update_manifest()
+  let artifact = PlatformArtifact::{ ..test_macos_artifact(release), tree_sha256: pending.tree_sha256 }
+  let verify = fn(world : World, _path : String, _sha : String) -> Result[Unit, String] {
+    with_apply_lock(world, root, fn() -> Result[Unit, String] {
+      io_result(fs::remove_file(world, mac_pending_path(root)))
+    })
+  }
+  let result = existing_staged_release(w, ctx, release, artifact, verify)
+  debug_assert(result is Ok(MacStagePlan::YieldToApply), "ownership rechecked after unlocked verification")
+  debug_assert(must_ok(mac_read_pending(w, root)).is_none(), "never recreate consumed pending")
+  let _ = fs::remove_all(w, root)
+}
+
+test "mac check yields silently to a busy apply before verification and on publish" (w : World) {
+  let root = mk_tmp(w, "apply-busy")
+  let pending = mac_fixture(w, root)
+  let ctx = UpdateContext::{ ..test_update_context(root), user_data: root }
+  let release = test_update_manifest()
+  let artifact = PlatformArtifact::{ ..test_macos_artifact(release), tree_sha256: pending.tree_sha256 }
+  let status = update_status_file(root)
+  write_fake(w, status, "watcher owns this status")
+  must_ok(with_apply_lock(w, root, fn() -> Result[Unit, String] {
+    debug_assert(existing_staged_release(w, ctx, release, artifact, mac_verify_tree) is Ok(MacStagePlan::YieldToApply), "busy before verification")
+    if os::os_name() == "macos" {
+      debug_assert(stage_binary_release(w, ctx, release, "", "0.5.4", artifact, None) is Ok(None), "skip without downloading")
+    }
+    debug_assert(publish_mac_stage(w, ctx, "0.5.4", pending, retries=1) is Ok(None), "bounded wait")
+    Ok(())
+  }))
+  debug_assert(must_ok(read_text(w, status)) == "watcher owns this status", "no error status")
+  let _ = fs::remove_all(w, root)
+}
+
+test "mac publication drops a superseded candidate without changing applied status" (w : World) {
+  let root = mk_tmp(w, "apply-newer")
+  let pending = mac_fixture(w, root)
+  let ctx = UpdateContext::{ ..test_update_context(root), user_data: root }
+  let release = test_update_manifest()
+  let artifact = test_macos_artifact(release)
+  let payload = UpdatePayload::{ url: "", sha: "", size: 1L, method: "full" }
+  let installed = path_join(ctx.install, "Contents/Resources/zan-version.json")
+  let status = update_status_file(root)
+  must_ok(io_result(fs::remove_file(w, mac_pending_path(root))))
+  write_fake(w, status, "applied")
+  for version in ["0.5.5", "0.5.6"] {
+    write_fake(w, installed, "{\"version\":\"" + version + "\"}")
+    debug_assert(publish_mac_stage(w, ctx, "0.5.4", pending) is Ok(None), "already installed")
+    let parent = path_join(root, "new-staging")
+    debug_assert(stage_downloaded_bundle(w, ctx, release, "0.5.4", artifact, payload, parent, "") is Ok(None), "superseded while downloading")
+    debug_assert(must_ok(io_result(fs::read_dir(w, parent))).is_empty(), "unused staging removed")
+    debug_assert(mac_read_pending(w, root) is Ok(None) && must_ok(read_text(w, status)) == "applied", "consumed update stays applied")
+  }
+  write_fake(w, installed, "{\"version\":\"0.5.4\"}")
+  debug_assert(publish_mac_stage(w, ctx, "0.5.4", pending) is Ok(Some(_)), "newer release still publishes")
   let _ = fs::remove_all(w, root)
 }

@@ -967,7 +967,7 @@ def check_socks_route(go_bin: Path, pion_bin: Path, env: dict[str, str]) -> int:
 
 
 def check_updater_commands(go_exe: str, pion_bin: Path, tmp: Path) -> int:
-    go_updater = tmp / "go_updater_command"
+    go_updater = tmp / ("go_updater_command.exe" if os.name == "nt" else "go_updater_command")
     subprocess.check_call([go_exe, "build", "-o", str(go_updater), "./cmd/zan-updater"], cwd=UPDATER_DIR)
     profile = tmp / "command-profile"
     updates = profile / "updates"
@@ -1002,12 +1002,121 @@ def check_updater_commands(go_exe: str, pion_bin: Path, tmp: Path) -> int:
         )
         assert (result.returncode, result.stdout, result.stderr) == (0, b"", b""), (binary, result)
     assert run_bin(pion_bin, ["watch", *user_data]) == (0, b"", b"")
-    return 5 + check_launcher_shell(go_updater, pion_bin, tmp) + check_shell_lifecycle(go_updater, pion_bin, tmp)
+    lifecycle = check_windows_commands if os.name == "nt" else check_shell_lifecycle
+    return 5 + check_launcher_shell(go_updater, pion_bin, tmp) + lifecycle(go_updater, pion_bin, tmp)
+
+
+def check_windows_relaunch(binary: Path, target: Path, profile: Path) -> None:
+    import socket
+
+    # Isolate the test wrapper in a Job whose default limits forbid breakaway.
+    # The real updater must still start the target and let it run after close.
+    wrapper = """
+import ctypes, subprocess, sys
+from ctypes import wintypes
+k = ctypes.WinDLL("kernel32", use_last_error=True)
+k.CreateJobObjectW.restype = wintypes.HANDLE
+k.GetCurrentProcess.restype = wintypes.HANDLE
+k.AssignProcessToJobObject.argtypes = (wintypes.HANDLE, wintypes.HANDLE)
+job = k.CreateJobObjectW(None, None)
+if not job or not k.AssignProcessToJobObject(job, k.GetCurrentProcess()):
+    raise ctypes.WinError(ctypes.get_last_error())
+sys.exit(subprocess.call(sys.argv[1:]))
+"""
+    with socket.socket() as listener:
+        listener.bind(("127.0.0.1", 0))
+        listener.listen(1)
+        listener.settimeout(10)
+        address = "127.0.0.1:" + str(listener.getsockname()[1])
+        subprocess.run([sys.executable, "-c", wrapper, str(binary), "relaunch", "--target", str(target),
+                        "--user-data-dir", str(profile)], env={**os.environ, "ZAN_TEST_ADDR": address},
+                       check=True, timeout=15)
+        conn, _ = listener.accept()
+        with conn:
+            conn.settimeout(5)
+            with conn.makefile("rb") as stream:
+                assert json.loads(stream.readline()) == ["--user-data-dir=" + str(profile)]
+
+
+def check_windows_commands(go_bin: Path, pion_bin: Path, tmp: Path) -> int:
+    import ctypes
+    from ctypes import wintypes
+
+    target = tmp / "Zan Launcher.exe"
+    source = tmp / "launcher.go"
+    source.write_text("""package main
+import ("encoding/json"; "net"; "os"; "time")
+func main() {
+    c, err := net.DialTimeout("tcp", os.Getenv("ZAN_TEST_ADDR"), 5*time.Second)
+    if err != nil { panic(err) }
+    defer c.Close()
+    if err := json.NewEncoder(c).Encode(os.Args[1:]); err != nil { panic(err) }
+}
+""", encoding="utf-8")
+    subprocess.check_call(["go", "build", "-o", str(target), str(source)], cwd=UPDATER_DIR)
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    create = kernel.CreateFileW
+    create.argtypes = (wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, wintypes.LPVOID,
+                       wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE)
+    create.restype = wintypes.HANDLE
+    kernel.CloseHandle.argtypes = (wintypes.HANDLE,)
+    for binary in (go_bin, pion_bin):
+        profile = tmp / ("Windows profile " + binary.stem)
+        _, data, prepare = shell_profile(profile)
+        lock = profile / "lockfile"
+        handle = create(str(lock), 0xC0000000, 0, None, 2, 0x80, None)
+        if handle == ctypes.c_void_p(-1).value:
+            raise ctypes.WinError(ctypes.get_last_error())
+        try:
+            assert prepared_shell(binary, prepare) == (profile / "shell-runtime", "")
+            marker = profile / "shell-updates/active.json"
+            assert json.loads(marker.read_text())["bootFailures"] == 0
+        finally:
+            kernel.CloseHandle(handle)
+        # A leftover, unlocked lockfile does not indicate an active instance.
+        assert prepared_shell(binary, prepare) == (profile / "shell-runtime", "0.5.5")
+        assert json.loads(marker.read_text())["bootFailures"] == 1
+        verify = ["verify-boot", *data, "--shell-version", "0.5.5", "--hold", "1ms", "--pid"]
+        with subprocess.Popen([sys.executable, "-c", "raise SystemExit(9)"]) as dead:
+            assert dead.wait(timeout=5) == 9
+            assert run_bin(binary, [*verify, str(dead.pid)]) == (0, b"", b"")
+            assert json.loads(marker.read_text())["bootFailures"] == 1
+            # The same early exit with a live singleton is a handoff, not a crash.
+            handle = create(str(lock), 0xC0000000, 0, None, 3, 0x80, None)
+            if handle == ctypes.c_void_p(-1).value:
+                raise ctypes.WinError(ctypes.get_last_error())
+            try:
+                assert run_bin(binary, [*verify, str(dead.pid)]) == (0, b"", b"")
+                active = json.loads(marker.read_text())
+                assert active["pendingVerify"] is True and active["bootFailures"] == 0, active
+            finally:
+                kernel.CloseHandle(handle)
+        assert prepared_shell(binary, prepare) == (profile / "shell-runtime", "0.5.5")
+        assert run_bin(binary, [*verify, str(os.getpid())]) == (0, b"", b"")
+        active = json.loads(marker.read_text())
+        assert active["pendingVerify"] is False and active["bootFailures"] == 0, active
+        check_windows_relaunch(binary, target, profile)
+        root = profile / "Zan"
+        root.mkdir()
+        pending = profile / "updates/pending.json"
+        pending.write_text(json.dumps({"installPath": str(root), "method": "full"}))
+        assert run_bin(binary, ["apply", *data, "--install-root", str(root)]) == (0, b"", b"")
+        assert run_bin(binary, ["apply", *data, "--install-root", str(profile)])[0] == 1
+        if binary == pion_bin:
+            assert run_bin(binary, ["watch", *data, "--install-root", str(root)]) == (0, b"", b"")
+            pending.write_text(json.dumps({"installPath": str(root), "method": "installer"}))
+            for cmd in (["apply", *data], ["watch", *data], ["machine-apply"]):
+                rc, _, err = run_bin(binary, cmd)
+                assert rc == 1 and b"win_ops 0.2.0" in err, (cmd, rc, err)
+            # A live parent must time out without ever starting the target.
+            rc, _, err = run_bin(binary, ["relaunch", *data, "--target", str(binary),
+                                         "--wait-pid", str(os.getpid()), "--timeout", "1ms"])
+            assert rc == 1 and b"timed out waiting" in err, (rc, err)
+    print("Windows relaunch in restricted Job and verify-boot crash, handoff and live PID passed")
+    return 13
 
 
 def check_launcher_shell(go_bin: Path, pion_bin: Path, tmp: Path) -> int:
-    if os.name == "nt":
-        return 0
     results = []
     for binary in (go_bin, pion_bin):
         profile = tmp / ("shell-" + binary.name)
@@ -1016,7 +1125,7 @@ def check_launcher_shell(go_bin: Path, pion_bin: Path, tmp: Path) -> int:
         (bundled / "index.html").write_text("bundled", encoding="utf-8")
         version_file = profile / "zan-version.json"
         version_file.write_text(json.dumps({
-            "version": "0.5.4", "engineVersion": "0.5.4-engine", "platform": "darwin-arm64",
+            "version": "0.5.4", "engineVersion": "0.5.4-engine", "platform": "win32-x64" if os.name == "nt" else "darwin-arm64",
         }), encoding="utf-8")
         active_file = profile / "shell-updates/active.json"
         version = "0.5.5"
@@ -1051,7 +1160,7 @@ def check_launcher_shell(go_bin: Path, pion_bin: Path, tmp: Path) -> int:
 
         active_file.write_text(json.dumps({**active, "bootFailures": 2}), encoding="utf-8")
         code, out, err = run_bin(binary, prepare)
-        assert (code, out, err) == (0, f"SHELL_DIR={runtime}\nVERIFY_VER=\n".encode(), b""), (binary, code, out, err)
+        assert (code, out.replace(b"\r\n", b"\n"), err) == (0, f"SHELL_DIR={runtime}\nVERIFY_VER=\n".encode(), b""), (binary, code, out, err)
         assert (runtime / "index.html").read_text() == "bundled"
     assert results[0] == results[1], results
     return 3
@@ -1065,7 +1174,7 @@ def shell_profile(root: Path, **active) -> tuple[Path, list[str], list[str]]:
     (bundled / "index.html").write_text("bundled", encoding="utf-8")
     version_file = root / "zan-version.json"
     version_file.write_text(json.dumps({
-        "version": "0.5.4", "engineVersion": "0.5.4-engine", "platform": "darwin-arm64",
+        "version": "0.5.4", "engineVersion": "0.5.4-engine", "platform": "win32-x64" if os.name == "nt" else "darwin-arm64",
     }), encoding="utf-8")
     overlay = root / "shell-updates/versions/0.5.5"
     overlay.mkdir(parents=True)
@@ -1089,8 +1198,6 @@ def prepared_shell(binary: Path, prepare: list[str]) -> tuple[Path, str]:
 
 
 def check_shell_lifecycle(go_bin: Path, pion_bin: Path, tmp: Path) -> int:
-    if os.name == "nt":
-        return 0
     dead = subprocess.Popen(["true"])
     dead.wait()
     checks = 0
@@ -1674,6 +1781,14 @@ def main() -> None:
     # The executor exits first, so background checks finish before cleanup.
     with tempfile.TemporaryDirectory(prefix="zan_updater_pion_parity_") as td, ThreadPoolExecutor(3) as background:
         tmp = Path(td)
+        if os.name == "nt":
+            # Unix oracle cases use symlinks, POSIX signals and select on pipes.
+            # Exercise the actual Windows Go and Pion executables instead.
+            if not args.pion_bin:
+                ap.error("Windows command parity requires --pion-bin")
+            checks = check_updater_commands(go_exe, Path(args.pion_bin).resolve(), tmp)
+            print(f"Windows updater parity: {checks} passed")
+            return
         mod_root = tmp / "updater_mod"
         mod_root.mkdir()
         for name in ("go.mod", "go.sum"):

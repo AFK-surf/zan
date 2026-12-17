@@ -15,7 +15,7 @@ import sys
 
 OUTPUTS = ("updater", "updater_win", "installer", "ui", "browser", "leak_long", "sidebar_cold")
 
-# One definition for both --spec and the gate. Ready and draft PRs use the same Linux checks.
+# One definition for both --spec and the gate. Ready and draft PRs use the same updater checks.
 def job(output, *excluded):
     expr = f"needs.changes.outputs.{output} == 'true'"
     for event in excluded:
@@ -25,7 +25,7 @@ def job(output, *excluded):
 
 JOBS = {
     "updater": job("updater"),
-    "updater-win": job("updater_win", "pull_request"),
+    "updater-win": job("updater_win"),
     "updater-win-sfx": job("updater_win", "pull_request", "schedule"),
     "win-installer-smoke": job("installer", "pull_request"),
     "native-ui": job("ui", "pull_request"),

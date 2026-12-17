@@ -30,7 +30,7 @@ ICON_PACK_PATHS = ("ui/scripts/deps-icons.sh", "ui/scripts/gen_icon_pack.py", "u
                    "ui/scripts/icon_pack_empty/")
 GROUP_PATHS = {
     "updater": GO_PATHS,
-    "updater_win": GO_PATHS,
+    "updater_win": (*GO_PATHS, "ui/deps.env"),
     # The installer builds the launcher from updater/ and the installer UI from
     # installer/ui with the Invar revision in ui/deps.env and the icon pack deps-icons.sh
     # writes, independently of ui/packages.

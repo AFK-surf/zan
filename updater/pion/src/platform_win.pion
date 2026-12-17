@@ -1,0 +1,452 @@
+///| Per-user Windows installs activate during check. A profile's pending.json
+///| never authorizes an arbitrary directory swap, Setup launch or elevation.
+import "fs"
+import "fs_ops"
+import "ioerr"
+import "json"
+import "os"
+
+let WIN_MACHINE_UNAVAILABLE : String = "machine-apply requires win_ops 0.2.0 (issuer identity and protected machine paths); use Zan Setup"
+
+fn win_absolute(path : String) -> Bool {
+  let n = win_volume_len(path, true)
+  n > 0 && n < path.length() && is_sep(path.code_unit_at(n), true)
+}
+
+fn win_check_locations(
+  w : World, bundle : String, install : String, version : String,
+) -> Result[(String, String, String), String] {
+  if bundle == "" { return Err("missing Windows bundle directory") }
+  let (app, root) = match machine_app_layout_root(w, bundle) {
+    Some(root) => (path_join(root, MACHINE_APP_DIR_NAME), root)
+    None => {
+      let inferred = if path_base(bundle).starts_with("app-") { path_dir(bundle) } else { bundle }
+      (bundle, if install == "" { inferred } else { install })
+    }
+  }
+  Ok((app, root, if version == "" { path_join(app, "zan-version.json") } else { version }))
+}
+
+// Chromium opens lockfile without sharing. Opening the existing file for
+// read/write probes that handle without creating, locking or truncating it.
+fn win_file_busy(w : World, path : String) -> Bool {
+  let options = fs::OpenOptions::{ ..fs::open_options(), write: true, nofollow: true, nonblock: true }
+  match fs::open(w, path, options) {
+    Err(e) => !ioerr::is_not_found(e)
+    Ok(file) => {
+      let _ = fs::close(w, file)
+      false
+    }
+  }
+}
+
+fn win_apply_pending(w : World, pending : PendingAppUpdate, expected : String) -> Result[Int, String] {
+  if expected != "" && !eq_ignore_ascii_case(
+    fs::canonicalize_existing(w, expected).unwrap_or(clean_path(expected)),
+    fs::canonicalize_existing(w, pending.install_path).unwrap_or(clean_path(pending.install_path)),
+  ) { return Err("pending update targets another installation") }
+  if pending.method == "installer" || machine_app_layout_root(w, pending.install_path) is Some(_) {
+    return Err(WIN_MACHINE_UNAVAILABLE)
+  }
+  // As in Go, watch/apply have no deferred work for app-<version>.
+  Ok(0)
+}
+
+struct WinMarker {
+  version : String
+  app : String
+  owned : Array[String]
+  staging : Array[String]
+  files : Array[String]
+  shortcut : Bool
+}
+
+fn win_marker(raw : String) -> Result[WinMarker, String] {
+  let text = trim_go_space(raw)
+  let legacy = text.starts_with("zan=")
+  let fields = if legacy { [] } else { parse_json_obj(text)? }
+  if !legacy && obj_str(fields, "format")? != "zan-manifest-v1" {
+    return Err("invalid Windows ownership marker")
+  }
+  let version = if legacy { trim_go_space(text.slice(4, text.length()).split("\n")[0]) } else { obj_str(fields, "version")? }
+  validate_installer_version(version)?
+  let app = if legacy { "app-" + version } else { obj_str(fields, "appDir")? }
+  let dirs = obj_str_arr(fields, "ownedAppDirs")?
+  dirs.push(app)
+  let owned : Array[String] = []
+  for dir in dirs {
+    if dir.starts_with("app-") && validate_installer_version(dir.slice(4, dir.length())).is_ok() &&
+    !owned.contains(dir) { owned.push(dir) }
+  }
+  let files = obj_str_arr(fields, "ownedRootFiles")?
+  Ok(WinMarker::{
+    version, app, owned, staging: obj_str_arr(fields, "ownedStagingDirs")?,
+    files: if files.is_empty() { ["ZanLauncher.exe", "Uninstall.exe", "zan.ico", "current.json"] } else { files },
+    shortcut: obj_bool(fields, "desktopShortcut")?,
+  })
+}
+
+fn win_write_marker(root : String, marker : WinMarker) -> Result[Unit, String] {
+  let fields : Array[json::JsonField] = []
+  jf_s(fields, "format", "zan-manifest-v1")
+  jf_s(fields, "version", marker.version)
+  jf_s(fields, "appDir", marker.app)
+  jf_arr_opt(fields, "ownedAppDirs", marker.owned)
+  jf_arr_opt(fields, "ownedStagingDirs", marker.staging)
+  jf_arr_opt(fields, "ownedRootFiles", marker.files)
+  fields.push(json::field("desktopShortcut", json::JsonValue::JBool(marker.shortcut)))
+  mac_write_json(path_join(root, ".zan-installed"), json::stringify(json::JsonValue::JObj(fields)))
+}
+
+fn win_regular(w : World, path : String) -> Bool {
+  fs::lstat(w, path) is Ok(info) && info.kind is fs::FileKind::File
+}
+
+fn win_read_marker(w : World, root : String) -> Result[(String, WinMarker), String] {
+  if !(fs::lstat(w, root) is Ok(info) && info.kind is fs::FileKind::Dir) {
+    return Err("Windows installation root must be a real directory")
+  }
+  if machine_app_layout_root(w, root) is Some(_) { return Err(WIN_MACHINE_UNAVAILABLE) }
+  let path = path_join(root, ".zan-installed")
+  if !win_regular(w, path) { return Err("portable zip installation does not support binary self-update") }
+  let raw = read_text(w, path)?
+  Ok((raw, win_marker(raw)?))
+}
+
+fn win_current(w : World, root : String) -> Result[WindowsCurrentPointer, String] {
+  if read_optional_updater_file(w, path_join(root, "current.json"))? is Some(raw) &&
+  parse_windows_current_pointer(raw) is Ok(pointer) && validate_installer_version(pointer.version).is_ok() {
+    return Ok(pointer)
+  }
+  // A damaged pointer cannot authorize cleanup. Promotion still requires
+  // .zan-installed ownership and checks its version before repairing this file.
+  Ok(WindowsCurrentPointer::{ version: "", app_dir: "", updated_at: "" })
+}
+
+fn win_tree_matches(w : World, dir : String, expected : String) -> Bool {
+  fs::lstat(w, dir) is Ok(info) && info.kind is fs::FileKind::Dir &&
+  win_regular(w, path_join(dir, "chrome.exe")) &&
+  scan_bundle_tree(w, dir, "win32-x64") is Ok(tree) && tree.sha256 == expected
+}
+
+fn win_system_tool(w : World, name : String) -> Result[String, String] {
+  let root = env_get(w, "SystemRoot").unwrap_or("")
+  if !win_absolute(root) { return Err("missing Windows system directory") }
+  Ok(path_join(root, "System32/" + name + ".exe"))
+}
+
+fn win_grant_sandbox(w : World, dir : String) -> Result[Unit, String] {
+  let _ = run_updater_tool(w, [win_system_tool(w, "icacls")?, dir,
+    "/grant", "*S-1-15-2-1:(OI)(CI)(RX)", "/grant", "*S-1-15-2-2:(OI)(CI)(RX)", "/T", "/Q"])?
+  Ok(())
+}
+
+fn win_refresh_shortcuts(w : World, root : String, dir : String, version : String) -> Unit {
+  let reg = match win_system_tool(w, "reg") { Ok(tool) => tool, Err(_) => return }
+  let ico = path_join(root, "zan.ico")
+  if fs::read_file(w, path_join(dir, "zan.ico")) is Ok(bytes) {
+    let _ = fs_ops::write_file_atomic(ico, bytes, mode=420)
+  }
+  let icon = (if win_regular(w, ico) { ico } else { path_join(dir, "chrome.exe") }) + ",0"
+  let uninstall = "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\Zan"
+  let html = "HKCU\\Software\\Classes\\ZanHTML"
+  let client = "HKCU\\Software\\Clients\\StartMenuInternet\\Zan"
+  for entry in [
+    (uninstall, "DisplayVersion", version), (uninstall, "DisplayIcon", icon),
+    (html + "\\DefaultIcon", "", icon), (client + "\\DefaultIcon", "", icon),
+    (html + "\\Application", "ApplicationIcon", icon), (client + "\\Capabilities", "ApplicationIcon", icon),
+  ] {
+    let (key, name, data) = entry
+    let args = [reg, "add", key]
+    if name == "" { args.push("/ve") } else { args.push("/v"); args.push(name) }
+    for arg in ["/t", "REG_SZ", "/d", data, "/f"] { args.push(arg) }
+    let _ = run_updater_tool(w, args)
+  }
+}
+
+// Return an undo action only for the launcher changed by this transaction.
+// A stale .old from an earlier successful update must never be restored.
+fn win_swap_launcher(w : World, root : String, stage : String) -> Result[() -> Unit, String] {
+  let src = path_join(stage, "ZanLauncher.exe")
+  let dst = path_join(root, "ZanLauncher.exe")
+  let old = dst + ".old"
+  if !win_regular(w, src) { return Ok(fn() { () }) }
+  let next = hash_bundle_file(w, src)?
+  if hash_bundle_file(w, dst) is Ok(prev) && prev.sha256 == next.sha256 { return Ok(fn() { () }) }
+  let raw = io_result(fs::read_file(w, src))?
+  let had_old = win_regular(w, dst)
+  if had_old {
+    let _ = fs::remove_file(w, old)
+    io_result(fs::rename_noreplace(w, dst, old))?
+  }
+  if fs_result(fs_ops::write_file_atomic(dst, raw, mode=493)) is Err(error) {
+    if had_old { let _ = fs::rename_noreplace(w, old, dst) }
+    return Err(error)
+  }
+  Ok(fn() {
+    if had_old && !win_regular(w, old) { return }
+    let _ = fs::remove_file(w, dst)
+    if had_old { let _ = fs::rename_noreplace(w, old, dst) }
+  })
+}
+
+fn win_promote(
+  w : World, root : String, stage : String, version : String, expected : String,
+  grant : (World, String) -> Result[Unit, String],
+) -> Result[Unit, String] {
+  validate_installer_version(version)?
+  validate_sha256(expected)?
+  let (raw, marker) = win_read_marker(w, root)?
+  let current = win_current(w, root)?
+  for previous in [marker.version, current.version] {
+    if previous != "" && compare_semver(version, previous)? < 0 { return Err("refusing to downgrade active Windows version") }
+  }
+  let app = "app-" + version
+  let target = path_join(root, app)
+  let pointer = WindowsCurrentPointer::{
+    version, app_dir: app, updated_at: format_updater_time(clock_now_ms(w) / 1000L)?,
+  }
+  if !win_tree_matches(w, stage, expected) { return Err("staged Windows treeSha256 mismatch or missing chrome.exe") }
+  grant(w, stage)?
+  let mut backup = ""
+  match fs::lstat(w, target) {
+    Ok(info) => {
+      if !(info.kind is fs::FileKind::Dir) || !marker.owned.contains(app) { return Err("refusing to overwrite unowned " + app) }
+      if current.app_dir == app && current.version == version && marker.version == version &&
+      marker.app == app && win_tree_matches(w, target, expected) {
+        let _ = win_swap_launcher(w, root, stage)?
+        return Ok(())
+      }
+      backup = path_join(path_dir(stage), "previous")
+      io_result(fs::rename_noreplace(w, target, backup))?
+    }
+    Err(e) => if !ioerr::is_not_found(e) { return Err(e.message) }
+  }
+  let undo = match win_swap_launcher(w, root, stage) {
+    Ok(undo) => undo
+    Err(error) => {
+      if backup != "" { let _ = fs::rename_noreplace(w, backup, target) }
+      return Err(error)
+    }
+  }
+  if fs::rename_noreplace(w, stage, target) is Err(e) {
+    undo()
+    if backup != "" { let _ = fs::rename_noreplace(w, backup, target) }
+    return Err(e.message)
+  }
+  if !marker.owned.contains(app) { marker.owned.push(app) }
+  let staging = win_without(marker.staging, path_base(path_dir(stage)))
+  let recorded = win_write_marker(root, WinMarker::{ ..marker, version, app, staging })
+  let published = match recorded {
+    Ok(_) => mac_write_json(path_join(root, "current.json"), marshal_windows_current_pointer(pointer))
+    Err(error) => Err(error)
+  }
+  if published is Err(error) {
+    if recorded.is_ok() { let _ = fs_ops::write_file_atomic(path_join(root, ".zan-installed"), raw.to_bytes(), mode=420) }
+    let _ = fs::rename_noreplace(w, target, stage)
+    if backup != "" { let _ = fs::rename_noreplace(w, backup, target) }
+    undo()
+    return Err(error)
+  }
+  if backup != "" { let _ = fs::remove_all(w, backup) }
+  Ok(())
+}
+
+// Reconstruct on the destination volume without holding the install-root lock.
+fn win_download_candidate(
+  w : World, ctx : UpdateContext, base : String, effective : String, version : String,
+  artifact : PlatformArtifact, payload : UpdatePayload, stage : String,
+) -> Result[Unit, String] {
+  write_workflow_status(w, ctx, effective, UpdateState::Downloading, version=version, layer=payload.method, total=payload.size)?
+  let file = download_verified_artifact(w, base, payload.url, payload.sha, payload.size)?
+  let result = if payload.method == "delta" {
+    match apply_release_delta(w, ctx.bundle_dir, file, stage, artifact.tree_sha256) {
+      Ok(_) => Ok(())
+      Err(error) => Err(error)
+    }
+  } else {
+    unpack_bundle_archive(w, file, stage, BundleArchive::Zip)
+  }
+  let _ = fs::remove_file(w, file)
+  result
+}
+
+fn win_prepare_candidate(
+  w : World, ctx : UpdateContext, base : String, effective : String, version : String,
+  artifact : PlatformArtifact, delta : Option[DeltaArtifact], stage : String,
+) -> Result[UpdatePayload, String] {
+  if delta is Some(d) && scan_bundle_tree(w, ctx.bundle_dir, ctx.bundle.platform, installed=true) is Ok(tree) &&
+  tree.sha256 == d.from_tree_sha256 {
+    let payload = UpdatePayload::{ url: d.url, sha: d.sha256, size: d.size, method: "delta" }
+    if win_download_candidate(w, ctx, base, effective, version, artifact, payload, stage).is_ok() {
+      return Ok(payload)
+    }
+    let _ = fs::remove_all(w, stage)
+  }
+  let full = artifact.archive
+  let payload = UpdatePayload::{ url: full.url, sha: full.sha256, size: full.size, method: "full" }
+  win_download_candidate(w, ctx, base, effective, version, artifact, payload, stage)?
+  Ok(payload)
+}
+
+fn win_stage_release(
+  w : World, ctx : UpdateContext, release : Manifest, base : String, effective : String,
+  artifact : PlatformArtifact, delta : Option[DeltaArtifact],
+) -> Result[Option[PendingAppUpdate], String] {
+  let version = release.version
+  validate_installer_version(version)?
+  if win_read_marker(w, ctx.install) is Err(error) {
+    return workflow_failure(w, ctx, effective, error, state=UpdateState::PermissionRequired, version=version)
+  }
+  let scratch = match fs::create_temp_dir(w, ctx.install, ".staging-app-" + version + "-*") {
+    Ok(path) => path
+    Err(e) => return workflow_failure(w, ctx, effective, e.message, state=UpdateState::PermissionRequired, version=version)
+  }
+  let stage = path_join(scratch, "candidate")
+  let result = win_with_stage(w, ctx.install, scratch, fn() -> Result[Unit, String] {
+    let payload = win_prepare_candidate(w, ctx, base, effective, version, artifact, delta, stage)?
+    write_workflow_status(w, ctx, effective, UpdateState::Installing, version=version, layer=payload.method, downloaded=payload.size)?
+    with_apply_lock(w, ctx.user_data, fn() -> Result[Unit, String] {
+      with_update_lock(w, path_join(ctx.install, ".install.lock"), fn() -> Result[Unit, String] {
+        win_promote(w, ctx.install, stage, version, artifact.tree_sha256, win_grant_sandbox)?
+        win_refresh_shortcuts(w, ctx.install, path_join(ctx.install, "app-" + version), version)
+        Ok(())
+      })?
+      win_record_activation(w, ctx, effective, version, payload, artifact.archive.size)
+      Ok(())
+    })
+  })
+  match result {
+    Ok(_) => Ok(None)
+    Err(error) => workflow_failure(w, ctx, effective, error, version=version)
+  }
+}
+
+// Activation already committed current.json. Status mirroring is best effort.
+fn win_record_activation(
+  w : World, ctx : UpdateContext, effective : String, version : String, payload : UpdatePayload, full : Int64,
+) -> Unit {
+  let _ = with_shell_state_lock(w, ctx.user_data, fn() -> Result[Unit, String] {
+    let _ = fs::remove_file(w, mac_pending_path(ctx.user_data))
+    let _ = fs::remove_file(w, active_shell_path(ctx.user_data))
+    staged_status(w, ctx, effective, version, payload.method, payload.size, full)
+  })
+}
+
+// The stage lock outlives both the download and the install-root transaction.
+// Leave a registered directory for orphan cleanup if the root stays busy.
+fn win_with_stage(w : World, root : String, scratch : String, action : () -> Result[Unit, String]) -> Result[Unit, String] {
+  let path = scratch + ".lock"
+  let lock = match try_updater_lock(w, path)? {
+    Some(file) => file
+    None => return Err("Windows staging directory is busy")
+  }
+  let name = path_base(scratch)
+  let result = match win_register_stage(w, root, name, true) {
+    Ok(_) => action()
+    Err(error) => Err(error)
+  }
+  let _ = with_update_lock(w, path_join(root, ".install.lock"), fn() -> Result[Bool, String] {
+    let (_, marker) = win_read_marker(w, root)?
+    let next = WinMarker::{ ..marker, staging: win_without(marker.staging, name) }
+    win_remove_orphan(w, scratch, root, marker, next)
+  }, retries=24)
+  let _ = fs::close(w, lock)
+  let _ = fs::remove_file(w, path)
+  result
+}
+
+// Only .zan-installed conveys ownership across profiles. The uninstaller
+// checks these exact names and probes the matching .lock before removal.
+fn win_without(names : Array[String], name : String) -> Array[String] {
+  let kept : Array[String] = []
+  for item in names { if item != name { kept.push(item) } }
+  kept
+}
+
+fn win_staging_name(name : String) -> Bool {
+  name.starts_with(".staging-app-") && name.length() > 13 && is_safe_child_app_dir(name) &&
+  !name.contains("..") && !name.ends_with(".") && !name.ends_with(" ")
+}
+
+fn win_register_stage(w : World, root : String, name : String, add : Bool) -> Result[Unit, String] {
+  if !win_staging_name(name) { return Err("invalid Windows staging directory") }
+  with_update_lock(w, path_join(root, ".install.lock"), fn() -> Result[Unit, String] {
+    let (_, marker) = win_read_marker(w, root)?
+    if marker.staging.contains(name) == add { return Ok(()) }
+    let staging = win_without(marker.staging, name)
+    if add { staging.push(name) }
+    win_write_marker(root, WinMarker::{ ..marker, staging })
+  })
+}
+
+fn win_app_busy(w : World, dir : String) -> Bool {
+  for name in ["chrome.exe", "chrome.dll", "zan_invar_shell.dll"] {
+    if win_file_busy(w, path_join(dir, name)) { return true }
+  }
+  false
+}
+
+// Called under check.lock, apply.lock and the install-root lock. Never
+// derive ownership from current.json or from directory names on disk.
+fn win_cleanup_owned(w : World, root : String, running : String) -> Result[Unit, String] {
+  let (_, original) = win_read_marker(w, root)?
+  let current = win_current(w, root)?
+  if !original.owned.contains(current.app_dir) || !win_regular(w, path_join(root, current.app_dir + "/chrome.exe")) { return Ok(()) }
+  let mut marker = original
+  let _ = fs::remove_file(w, path_join(root, "ZanLauncher.exe.old"))
+  for name in original.owned {
+    let dir = path_join(root, name)
+    if eq_ignore_ascii_case(name, current.app_dir) || eq_ignore_ascii_case(name, marker.app) ||
+    eq_ignore_ascii_case(name, "app-" + marker.version) || eq_ignore_ascii_case(name, path_base(running)) { continue }
+    if !(fs::lstat(w, dir) is Ok(info) && info.kind is fs::FileKind::Dir) || win_app_busy(w, dir) { continue }
+    let next = WinMarker::{ ..marker, owned: win_without(marker.owned, name) }
+    win_write_marker(root, next)?
+    if fs::remove_all(w, dir).is_ok() { marker = next } else { win_write_marker(root, marker)? }
+  }
+  for name in original.staging {
+    if !win_staging_name(name) { continue }
+    let dir = path_join(root, name)
+    if !(fs::lstat(w, dir) is Ok(info) && info.kind is fs::FileKind::Dir &&
+      clock_now_ms(w) - info.mtime_ms >= 600000L) { continue }
+    let path = dir + ".lock"
+    let lock = match fs::lstat(w, path) {
+      Ok(info) if info.kind is fs::FileKind::File => match try_updater_lock(w, path) {
+        Ok(Some(file)) => Some(file)
+        _ => continue
+      }
+      Err(e) if ioerr::is_not_found(e) => None
+      _ => continue
+    }
+    let next = WinMarker::{ ..marker, staging: win_without(marker.staging, name) }
+    let result = win_remove_orphan(w, dir, root, marker, next)
+    if lock is Some(file) { let _ = fs::close(w, file) }
+    if result? {
+      marker = next
+      if lock is Some(_) { let _ = fs::remove_file(w, path) }
+    }
+  }
+  Ok(())
+}
+
+fn win_remove_orphan(w : World, dir : String, root : String, marker : WinMarker, next : WinMarker) -> Result[Bool, String] {
+  if !(fs::lstat(w, path_join(dir, "previous")) is Err(e) && ioerr::is_not_found(e)) ||
+  win_app_busy(w, dir) || win_app_busy(w, path_join(dir, "candidate")) { return Ok(false) }
+  let name = path_base(dir)
+  if marker.staging.contains(name) { win_write_marker(root, next)? }
+  if fs::remove_all(w, dir).is_ok() { return Ok(true) }
+  // Promotion may already have retired this name when it published the app.
+  if !marker.staging.contains(name) { marker.staging.push(name) }
+  win_write_marker(root, marker)?
+  Ok(false)
+}
+
+fn win_cleanup_check_artifacts(w : World, ctx : UpdateContext) -> Unit {
+  if win_file_busy(w, path_join(ctx.user_data, "lockfile")) || !win_regular(w, path_join(ctx.install, ".zan-installed")) { return }
+  let _ = with_apply_lock(w, ctx.user_data, fn() -> Result[Unit, String] {
+    with_update_lock(w, path_join(ctx.install, ".install.lock"), fn() -> Result[Unit, String] {
+      if win_file_busy(w, path_join(ctx.user_data, "lockfile")) { return Ok(()) }
+      win_cleanup_owned(w, ctx.install, ctx.running)
+    })
+  })
+}
