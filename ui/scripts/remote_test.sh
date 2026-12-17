@@ -43,6 +43,9 @@ clang "${flags[@]}" ui/scripts/remote_reentry_test.m -framework AppKit -framewor
 clang "${flags[@]}" ui/scripts/remote_little_zan_test.m -framework AppKit -framework Foundation -o "$tmp/bar"
 "$tmp/bar" "$lib" bar
 "$tmp/bar" "$lib" toolbar
+clang++ -std=c++20 "${flags[@]}" ui/scripts/little_zan_present_test.mm \
+  -framework AppKit -framework Foundation -framework QuartzCore -o "$tmp/present"
+"$tmp/present"
 clang "${flags[@]}" ui/scripts/remote_gpu_test.m -framework Foundation -framework Metal -o "$tmp/gpu"
 rc=0
 "$tmp/gpu" || rc=$?

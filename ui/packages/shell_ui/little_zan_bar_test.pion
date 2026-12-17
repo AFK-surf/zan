@@ -1,14 +1,15 @@
 import "lg"
+import "proto"
 import "signals"
 import "ui"
 import "view"
 
 fn lz_sample_spaces() -> Array[LittleZanSpace] {
   [
-    LittleZanSpace::{ id: "sp-personal", name: "Personal", icon: "icon:heart", accent_rgba: 0xD94A38FFL, active: true },
-    LittleZanSpace::{ id: "sp-work", name: "Work", icon: "icon:briefcase", accent_rgba: 0x2563EBFFL, active: false },
-    LittleZanSpace::{ id: "sp-research", name: "Research", icon: "icon:flask", accent_rgba: 0x059669FFL, active: false },
-    LittleZanSpace::{ id: "sp-reading", name: "Reading", icon: "", accent_rgba: 0xD97706FFL, active: false },
+    LittleZanSpace::{ id: "sp-personal", name: "Personal", icon: "icon:heart", accent_rgba: 0xD94A38FFL, active: true, theme: proto::space_theme_unset() },
+    LittleZanSpace::{ id: "sp-work", name: "Work", icon: "icon:briefcase", accent_rgba: 0x2563EBFFL, active: false, theme: proto::space_theme_unset() },
+    LittleZanSpace::{ id: "sp-research", name: "Research", icon: "icon:flask", accent_rgba: 0x059669FFL, active: false, theme: proto::space_theme_unset() },
+    LittleZanSpace::{ id: "sp-reading", name: "Reading", icon: "", accent_rgba: 0xD97706FFL, active: false, theme: proto::space_theme_unset() },
   ]
 }
 
@@ -23,6 +24,7 @@ fn lz_many_spaces(count : Int) -> Array[LittleZanSpace] {
       icon: if i % 2 == 0 { "icon:briefcase" } else { "icon:heart" },
       accent_rgba: accents[(i - 1) % accents.length()],
       active: i == 1,
+      theme: proto::space_theme_unset(),
     })
     i += 1
   }
@@ -43,6 +45,7 @@ fn lz_sample_state(dark : Bool, is_mac~ : Bool = true, lead~ : Double = 0.0, tra
     target_space_id: "sp-personal",
     menu_close_seq: 0,
     spaces: lz_sample_spaces(),
+    window_h: 0.0,
   }
 }
 
@@ -58,6 +61,7 @@ fn lz_mount(
   w~ : Double = 860.0,
   h~ : Double = 320.0,
   calls~ : Array[String] = [],
+  frames~ : Array[String] = [],
 ) -> (ui::Tester, signals::Signal[LittleZanState], signals::Signal[Bool]) {
   let state = signals::signal(initial)
   let menu_open = signals::signal(false)
@@ -74,6 +78,7 @@ fn lz_mount(
         calls.push("menu:close:0")
       }
     },
+    on_frame: fn(payload : String) { frames.push(payload) },
   }
   let t = ui::Tester::tree(
     fn(root : view::View) -> Unit {
@@ -331,9 +336,9 @@ test "little_zan_bar: focus recovery after clicking card top padding or deleting
   t.draw()
   debug_assert(lz_focused_label(t) == "Open in Work", "focused on Work before deletion")
   let without_work = [
-    LittleZanSpace::{ id: "sp-personal", name: "Personal", icon: "icon:heart", accent_rgba: 0xD94A38FFL, active: false },
-    LittleZanSpace::{ id: "sp-research", name: "Research", icon: "icon:flask", accent_rgba: 0x059669FFL, active: false },
-    LittleZanSpace::{ id: "sp-reading", name: "Reading", icon: "", accent_rgba: 0xD97706FFL, active: false },
+    LittleZanSpace::{ id: "sp-personal", name: "Personal", icon: "icon:heart", accent_rgba: 0xD94A38FFL, active: false, theme: proto::space_theme_unset() },
+    LittleZanSpace::{ id: "sp-research", name: "Research", icon: "icon:flask", accent_rgba: 0x059669FFL, active: false, theme: proto::space_theme_unset() },
+    LittleZanSpace::{ id: "sp-reading", name: "Reading", icon: "", accent_rgba: 0xD97706FFL, active: false, theme: proto::space_theme_unset() },
   ]
   st.set(LittleZanState::{ ..st.untracked(), target_space_id: "sp-personal", spaces: without_work })
   t.run_for(60.0)
@@ -392,8 +397,8 @@ test "little_zan_bar: narrow 420pt & 320pt with long fields and bidirectional in
   // 1) 420pt macOS narrow window with leading inset 80 and long Profile/domain/Space.
   let calls : Array[String] = []
   let long_spaces = [
-    LittleZanSpace::{ id: "sp-eng", name: "Engineering Architecture & Infra", icon: "icon:briefcase", accent_rgba: 0x2563EBFFL, active: true },
-    LittleZanSpace::{ id: "sp-pers", name: "Personal Reading List", icon: "icon:heart", accent_rgba: 0xD94A38FFL, active: false },
+    LittleZanSpace::{ id: "sp-eng", name: "Engineering Architecture & Infra", icon: "icon:briefcase", accent_rgba: 0x2563EBFFL, active: true, theme: proto::space_theme_unset() },
+    LittleZanSpace::{ id: "sp-pers", name: "Personal Reading List", icon: "icon:heart", accent_rgba: 0xD94A38FFL, active: false, theme: proto::space_theme_unset() },
   ]
   let narrow420 = LittleZanState::{
     ..lz_sample_state(false, is_mac=true, lead=80.0, trail=0.0),
@@ -496,9 +501,9 @@ test "little_zan_bar: reactive open Space list (rename/retarget/delete/empty) an
 
   // Rename Work -> Studio and switch target to sp-work, delete Reading (now 3 spaces -> height 128).
   let updated_spaces = [
-    LittleZanSpace::{ id: "sp-personal", name: "Personal", icon: "icon:heart", accent_rgba: 0xD94A38FFL, active: false },
-    LittleZanSpace::{ id: "sp-work", name: "Studio", icon: "icon:briefcase", accent_rgba: 0x2563EBFFL, active: true },
-    LittleZanSpace::{ id: "sp-research", name: "Research", icon: "icon:flask", accent_rgba: 0x059669FFL, active: false },
+    LittleZanSpace::{ id: "sp-personal", name: "Personal", icon: "icon:heart", accent_rgba: 0xD94A38FFL, active: false, theme: proto::space_theme_unset() },
+    LittleZanSpace::{ id: "sp-work", name: "Studio", icon: "icon:briefcase", accent_rgba: 0x2563EBFFL, active: true, theme: proto::space_theme_unset() },
+    LittleZanSpace::{ id: "sp-research", name: "Research", icon: "icon:flask", accent_rgba: 0x059669FFL, active: false, theme: proto::space_theme_unset() },
   ]
   calls.clear()
   st.set(LittleZanState::{ ..st.untracked(), target_space_id: "sp-work", spaces: updated_spaces })
@@ -553,7 +558,7 @@ test "little_zan_bar: reactive open Space list (rename/retarget/delete/empty) an
   let one_sp = LittleZanState::{
     ..lz_sample_state(false),
     target_space_id: "sp-only",
-    spaces: [LittleZanSpace::{ id: "sp-only", name: "Solo", icon: "icon:star", accent_rgba: 0x059669FFL, active: true }],
+    spaces: [LittleZanSpace::{ id: "sp-only", name: "Solo", icon: "icon:star", accent_rgba: 0x059669FFL, active: true, theme: proto::space_theme_unset() }],
   }
   let (t1, _, _) = lz_mount(one_sp, calls=calls1)
   t1.click(view::Role::Button, label="Choose Space")
@@ -666,4 +671,40 @@ test "little_zan_bar: WCAG AA space accent ink holds >= 4.8:1 across rest, hover
       }
     }
   }
+}
+
+test "little_zan_bar: the bar lies on the target Space's frame and tells the host that frame" {
+  let dusk = proto::SpaceTheme::{
+    points: [proto::space_theme_point_at(0.72, 0.4), proto::space_theme_point_at(0.08, 0.55)],
+    mode: proto::SpaceThemeMode::Dark, grain: 0.3, intensity: 0.6,
+  }
+  let spaces = [
+    LittleZanSpace::{ id: "sp-personal", name: "Personal", icon: "", accent_rgba: 0xD94A38FFL, active: true, theme: proto::space_theme_unset() },
+    LittleZanSpace::{ id: "sp-dusk", name: "Dusk", icon: "", accent_rgba: 0x7C3AEDFFL, active: false, theme: dusk },
+  ]
+  let plain = LittleZanState::{ ..lz_sample_state(false), spaces }
+  let themed = LittleZanState::{ ..plain, target_space_id: "sp-dusk" }
+  // An accent-only Space: one stop, the app's appearance. A themed one: its stops, its own appearance and grain.
+  let f_plain = little_zan_frame(plain)
+  debug_assert(f_plain.stops.length() == 1 && !f_plain.dark && f_plain.grain == 0.0, "accent-only frame")
+  debug_assert(f_plain.stops[0] == shell_theme_tint(0xD94A38FFL, false, proto::SPACE_THEME_DEFAULT_INTENSITY), "accent frame is the browser window's tint")
+  debug_assert(little_zan_frame(LittleZanState::{ ..plain, dark: true }).dark, "auto follows the app")
+  let f_dusk = little_zan_frame(themed)
+  debug_assert(f_dusk.stops.length() == 2 && f_dusk.dark && (f_dusk.grain - 0.3).abs() < 0.001, "themed frame: \{f_dusk.stops.length()} stops dark=\{f_dusk.dark}")
+
+  let frames : Array[String] = []
+  let (t, st, _open) = lz_mount(plain, frames=frames)
+  t.run_for(50.0)
+  debug_assert(frames.length() == 1 && frames[0] == shell_frame_theme_payload(f_plain.stops, false, false, 0.0), "told once at mount: \{frames.join(" | ")}")
+  debug_assert(t.contrast_faults().length() == 0, "accent frame contrast: \{t.contrast_faults().join("; ")}")
+  // Page progress is not a frame change.
+  st.set(LittleZanState::{ ..st.untracked(), loading: true, title: "Loading" })
+  t.run_for(50.0)
+  debug_assert(frames.length() == 1, "loading tells no frame")
+  st.set(LittleZanState::{ ..st.untracked(), loading: false, target_space_id: "sp-dusk", window_h: 760.0 })
+  t.run_for(50.0)
+  debug_assert(frames.length() == 2 && frames[1] == shell_frame_theme_payload(f_dusk.stops, false, true, 0.3), "told the new target's frame: \{frames.join(" | ")}")
+  debug_assert(frames[1].contains("\"dark\":true") && frames[1].contains("\"grain\":0.3"), "payload carries appearance and grain: \{frames[1]}")
+  debug_assert(t.contrast_faults().length() == 0, "themed dark frame contrast: \{t.contrast_faults().join("; ")}")
+  lz_assert_zero_hz(t, "themed frame at rest")
 }

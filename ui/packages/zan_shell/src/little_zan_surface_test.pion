@@ -5,6 +5,7 @@
 // 4. Page context menu command `50114` (`Open with Little Zan`) carries `zap` icon (both explicit and fallback).
 
 import "lg"
+import "proto"
 import "shell_ui"
 import "signals"
 import "ui"
@@ -27,12 +28,13 @@ test "little_zan_surface: decodes flat root and wrapped snapshots with host fall
       debug_assert(s.spaces.length() == 3, "3 spaces decoded")
       debug_assert(s.spaces[0].accent_rgba == 0xD94A38FFL, "hex accent decoded")
       debug_assert(s.spaces[2].accent_rgba != 0L, "empty accentHex falls back to palette color")
+      debug_assert(s.spaces[0].theme.is_unset() && s.window_h == 0.0, "no theme, no window height: unset")
     }
     None => ()
   }
 
   let wrapped = parse_little_zan_json(
-    "{\"littleZanOnly\":true,\"littleZan\":{\"url\":\"https://www.docs.example.org/guide\",\"darkMode\":true,\"isMac\":false,\"profileName\":\"Work\",\"spaces\":[{\"id\":\"sp-1\",\"name\":\"Focus\",\"icon\":\"icon:star\",\"accentHex\":\"#059669\",\"active\":true}]}}",
+    "{\"littleZanOnly\":true,\"littleZan\":{\"url\":\"https://www.docs.example.org/guide\",\"darkMode\":true,\"isMac\":false,\"profileName\":\"Work\",\"spaces\":[{\"id\":\"sp-1\",\"name\":\"Focus\",\"icon\":\"icon:star\",\"accentHex\":\"#059669\",\"active\":true,\"theme\":{\"points\":[{\"x\":0.2,\"y\":0.4,\"color\":\"#112233\"}],\"mode\":\"dark\",\"grain\":0.25,\"intensity\":0.5}}],\"windowHeight\":760}}",
   )
   match wrapped {
     Some(s) => {
@@ -41,6 +43,10 @@ test "little_zan_surface: decodes flat root and wrapped snapshots with host fall
       debug_assert(shell_ui::little_zan_display_host(s) == "docs.example.org", "host derived from url without www.")
       debug_assert(s.profile_name == "Work", "profileName decoded")
       debug_assert(s.spaces.length() == 1 && s.spaces[0].accent_rgba == 0x059669FFL, "wrapped space decoded")
+      let theme = s.spaces[0].theme
+      debug_assert(theme.points.length() == 1 && theme.points[0].rgba == 0x112233FFL && theme.mode is proto::SpaceThemeMode::Dark, "Space theme decoded")
+      debug_assert((theme.grain - 0.25).abs() < 0.001 && (theme.intensity - 0.5).abs() < 0.001, "theme grain and intensity decoded")
+      debug_assert(s.window_h == 760.0 && shell_ui::little_zan_frame(s).dark, "window height decoded; a dark Space's frame is dark")
     }
     None => debug_assert(false, "wrapped littleZanOnly snapshot must decode")
   }

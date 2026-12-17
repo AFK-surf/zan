@@ -1,5 +1,6 @@
 #include "chrome/browser/ui/zan/zan_frame_theme_policy.h"
 
+#include <cassert>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -53,6 +54,20 @@ void CheckSeamContinuity(const zan::FrameThemeSpec& spec,
 }  // namespace
 
 int main() {
+  {
+    // What a surface reports: clamped channels, at most three stops, each
+    // opaque; no stops leaves the ground alone.
+    const zan::FrameThemeSpec told = zan::MakeFrameThemeSpec(
+        300, -4, 0x40, false, true, 1.5, {0x112233, 0x1445566, 0x778899, 0xAABBCC});
+    assert(told.solid_argb == 0xFFFF0040u && told.dark && !told.paper);
+    assert(told.grain == 1.0 && told.stop_count == 3);
+    assert(told.stops[0] == 0xFF112233u && told.stops[1] == 0xFF445566u &&
+           told.stops[2] == 0xFF778899u);
+    assert(zan::MakeFrameThemeSpec(0xEC, 0xEA, 0xE4, false, false, 0.0, {}) ==
+           zan::MakeSolidFrameTheme(0xFFECEAE4u));
+    assert(zan::MakeFrameThemeSpec(1, 2, 3, true, false, -1.0, {}).grain == 0.0);
+  }
+
   // 1. Solid theme classification.
   const zan::FrameThemeSpec solid = zan::MakeSolidFrameTheme(0xFFECEAE4u);
   Check(!solid.IsTextured(), "plain solid theme is not textured");

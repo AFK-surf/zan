@@ -1,5 +1,7 @@
 ///| Little Zan native GPU top bar (`kind = "little_zan_bar"`) and Space picker dropdown.
 ///|
+///| The window is a browser window's in small: the bar lies on the frame of the Space the page opens in (its colors,
+///| gradient and grain, `little_zan_frame`), and the host draws the same frame around the page, a rounded card.
 ///| Matches Arc's Little Arc minimal 41pt bar: physical leading/trailing window-control insets,
 ///| subtle Profile capsule on the left, optically centered domain in the middle, copy-link icon
 ///| button and split `[ Open in <Space>  ⌘O | ∨ ]` capsule on the right. Clicking the chevron
@@ -9,6 +11,7 @@
 
 import "headless"
 import "lg"
+import "proto"
 import "signals"
 import "ui"
 import "view"
@@ -36,6 +39,8 @@ pub struct LittleZanSpace {
   pub icon : String
   pub accent_rgba : Int64
   pub active : Bool
+  ///| The Space's theme as kept; unset draws one point of `accent_rgba`.
+  pub theme : proto::SpaceTheme
 }
 
 #derive(Eq)
@@ -52,6 +57,8 @@ pub struct LittleZanState {
   pub target_space_id : String
   pub menu_close_seq : Int
   pub spaces : Array[LittleZanSpace]
+  ///| The window's height (the bar's own is 41): the frame's gradient runs over the whole window. 0: not said.
+  pub window_h : Double
 }
 
 pub struct LittleZanCallbacks {
@@ -59,6 +66,8 @@ pub struct LittleZanCallbacks {
   pub on_copy_url : () -> Unit
   pub on_close : () -> Unit
   pub on_menu_open : (Bool, Int, Bool) -> Unit
+  ///| The frame the host draws around the page changed: the `setFrameColor` payload (`shell_frame_theme_payload`).
+  pub on_frame : (String) -> Unit
 }
 
 #derive(Eq)
@@ -77,12 +86,31 @@ pub fn LittleZanState::empty() -> LittleZanState {
   LittleZanState::{
     url: "", host: "", title: "", loading: false, dark: false, is_mac: true,
     leading_caption_inset: 0.0, trailing_caption_inset: 0.0,
-    profile_name: "Default", target_space_id: "", menu_close_seq: 0, spaces: [],
+    profile_name: "Default", target_space_id: "", menu_close_seq: 0, spaces: [], window_h: 0.0,
   }
 }
 
-pub fn little_zan_bar_bg(dark : Bool) -> Int64 { if dark { 0x1E1F23FFL } else { 0xF2F2F5FFL } }
-pub fn little_zan_bar_divider(dark : Bool) -> Int64 { if dark { 0xFFFFFF1AL } else { 0x00000018L } }
+///| The frame of a Little Zan window: the target Space's, as a browser window on that Space draws it.
+#derive(Eq)
+pub struct LittleZanFrame {
+  pub stops : Array[Int64]
+  pub paper : Bool
+  pub dark : Bool
+  pub grain : Double
+}
+
+pub fn little_zan_frame(s : LittleZanState) -> LittleZanFrame {
+  let sp = little_zan_target_space(s)
+  let item = ShellSpaceItem::{ id: sp.id, name: sp.name, accent_rgba: sp.accent_rgba, theme: sp.theme, icon: sp.icon }
+  let theme = st_theme_of_item(item)
+  let dark = match theme.mode {
+    proto::SpaceThemeMode::Light => false
+    proto::SpaceThemeMode::Dark => true
+    proto::SpaceThemeMode::Auto => s.dark
+  }
+  LittleZanFrame::{ stops: st_stops_of(theme, dark), paper: space_item_uses_paper(item), dark, grain: theme.grain }
+}
+
 pub fn little_zan_pill_bg(dark : Bool) -> Int64 { if dark { 0x2C2E33FFL } else { 0xFFFFFFFFL } }
 pub fn little_zan_menu_bg(dark : Bool) -> Int64 { if dark { 0x1F1F1FFFL } else { 0xF4F4F4FFL } }
 
@@ -114,7 +142,7 @@ pub fn little_zan_target_space(s : LittleZanState) -> LittleZanSpace {
     if sp.active { return sp }
   }
   if s.spaces.length() > 0 { return s.spaces[0] }
-  LittleZanSpace::{ id: "", name: "Zan", icon: "", accent_rgba: 0x0066CCFFL, active: true }
+  LittleZanSpace::{ id: "", name: "Zan", icon: "", accent_rgba: 0x0066CCFFL, active: true, theme: proto::space_theme_unset() }
 }
 
 pub fn little_zan_shortcut_label(s : LittleZanState) -> String { if s.is_mac { "⌘O" } else { "Ctrl+O" } }
@@ -285,9 +313,36 @@ pub fn build_little_zan_bar(
 ) -> Unit {
   // Split theme and space list into memoized derived signals so routine `loading`/`title`/`url`
   // snapshots wake zero dropdown rows and theme flips broadcast cleanly under `fanout_limit=64`.
-  let dark_c = signals::computed(fn(_prev : Option[Bool]) -> Bool { state.get().dark })
-  dark_c.set_broadcast(true)
-  let dark = fn() -> Bool { dark_c.get() }
+  // The frame is the target Space's, and its appearance (a Space forced light or dark) is the whole bar's.
+  let f0 = little_zan_frame(state.untracked())
+  let stops_s = signals::signal(f0.stops)
+  let paper_s = signals::signal(f0.paper)
+  let dark_s = signals::signal(f0.dark)
+  dark_s.set_broadcast(true)
+  let grain_alpha_s = signals::signal(shell_grain_alpha(f0.grain))
+  let grain_on_s = signals::signal(true)
+  let frame_geom_s = signals::signal((0.0, 0.0, 0.0, state.untracked().window_h))
+  let frame_told : signals::Ref[String] = ui::ref_new("")
+  let tell_frame = fn(f : LittleZanFrame) -> Unit {
+    let payload = shell_frame_theme_payload(f.stops, f.paper, f.dark, f.grain)
+    if payload != frame_told.v {
+      frame_told.v = payload
+      (cb.on_frame)(payload)
+    }
+  }
+  tell_frame(f0)
+  root.reacts(fn() { (little_zan_frame(state.get()), state.get().window_h) }, fn(now : (LittleZanFrame, Double)) -> Unit {
+    let (f, wh) = now
+    if stops_s.untracked() != f.stops { stops_s.set(f.stops) }
+    if paper_s.untracked() != f.paper { paper_s.set(f.paper) }
+    if dark_s.untracked() != f.dark { dark_s.set(f.dark) }
+    let ga = shell_grain_alpha(f.grain)
+    if grain_alpha_s.untracked() != ga { grain_alpha_s.set(ga) }
+    let fg = (0.0, 0.0, 0.0, wh)
+    if frame_geom_s.untracked() != fg { frame_geom_s.set(fg) }
+    tell_frame(f)
+  }, at_start=false)
+  let dark = fn() -> Bool { dark_s.get() }
   let spaces_c = signals::computed(fn(_prev : Option[Array[LittleZanSpace]]) -> Array[LittleZanSpace] {
     state.get().spaces
   })
@@ -302,7 +357,7 @@ pub fn build_little_zan_bar(
 
   let space_sigs : Map[String, signals::Signal[LittleZanSpace]] = Map::new()
   let space_ids : signals::Signal[Array[String]] = signals::signal([])
-  let fallback_sp = LittleZanSpace::{ id: "", name: "", icon: "", accent_rgba: 0x0066CCFFL, active: false }
+  let fallback_sp = LittleZanSpace::{ id: "", name: "", icon: "", accent_rgba: 0x0066CCFFL, active: false, theme: proto::space_theme_unset() }
   let space_sig_of = fn(key : String) -> signals::Signal[LittleZanSpace] {
     match space_sigs.get(key) {
       Some(sig) => sig
@@ -448,11 +503,12 @@ pub fn build_little_zan_bar(
     if (cur.0 - w).abs() > 0.5 || (cur.1 - h).abs() > 0.5 { win_size.set((w, h)) }
   })
 
-  // Top 41pt opaque bar.
+  // Top 41pt bar on the Space's frame.
   let _ = root.box(fn(bar : view::View) -> Unit {
     let _ = bar.fills_across(true).height(LITTLE_ZAN_BAR_H).rigid()
-      .ground(view::Live::By(fn() { little_zan_bar_bg(dark()) }))
+      .ground(view::Live::By(fn() { stops_s.get()[0] }))
       .moves_window(true)
+    build_top_toolbar_ground(bar, stops_s, paper_s, dark_s, grain_on_s, grain_alpha_s, frame_geom_s)
 
     let _ = bar.box(fn(strip : view::View) -> Unit {
       let _ = strip.row(true).fills_across(true).height(LITTLE_ZAN_BAR_H - 1.0)
@@ -475,12 +531,12 @@ pub fn build_little_zan_bar(
             .max_width(view::Live::By(fn() { Some(layout_c.get().profile_max_w) }))
             .padding((SP_8, 0.0, SP_10, 0.0)).gap(5.0).radius(LITTLE_ZAN_PROFILE_H / 2.0)
             .clips(true).rigid().points(false)
-            .ground(view::Live::By(fn() { if dark() { 0xFFFFFF14L } else { 0x0000000DL } }))
-          let _ = shell_icon(pill, ICON_USER, size=IC_SM, color_by=fn() { if dark() { 0xC2C5CCFFL } else { 0x4A4D55FFL } })
+            .ground(view::Live::By(fn() { shell_wash(dark()) }))
+          let _ = shell_icon(pill, ICON_USER, size=IC_SM, color_by=fn() { shell_frame_ink_secondary(dark()) })
           let _ = pill.box(fn(tw : view::View) -> Unit {
             let _ = tw.shrink(1.0).min_width(0.0).clips(true).points(false)
             let _ = <ui::Text in={tw} size={TX_FOOTNOTE} weight={500} lines={1}
-              color_by=>{if dark() { 0xE4E6EBFFL } else { 0x2A2C32FFL }}
+              color_by=>{shell_frame_ink(dark())}
               text_by=>{state.get().profile_name.trim()} />.allow_ellipsis(true)
           })
         })
@@ -509,7 +565,7 @@ pub fn build_little_zan_bar(
         let _ = center_wrap.box(fn(dom : view::View) -> Unit {
           let _ = dom.shrink(1.0).min_width(0.0).clips(true).points(false)
           let _ = <ui::Text in={dom} size={TX_BODY} weight={500} lines={1}
-            color_by=>{if dark() { 0xEAECEFFFL } else { 0x1F2126FFL }}
+            color_by=>{shell_frame_ink(dark())}
             text_by=>{little_zan_display_host(state.get())} />.allow_ellipsis(true)
         })
       })
@@ -643,12 +699,13 @@ pub fn build_little_zan_bar(
       })
     })
 
-    // Bottom 1pt divider (switches to target Space accent while page is loading).
+    // Bottom 1pt line while the page is loading, in the target Space's accent (none at rest: the page is a card
+    // on the frame, as in a browser window).
     let _ = bar.box(fn(sep : view::View) -> Unit {
       let _ = sep.fills_across(true).height(1.0).rigid().points(false)
         .ground(view::Live::By(fn() {
           let s = state.get()
-          if s.loading { little_zan_space_ink(little_zan_target_space(s).accent_rgba, dark()) } else { little_zan_bar_divider(dark()) }
+          if s.loading { little_zan_space_ink(little_zan_target_space(s).accent_rgba, dark()) } else { 0L }
         }))
     })
   })

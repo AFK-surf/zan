@@ -1,6 +1,8 @@
 #ifndef CHROME_BROWSER_UI_ZAN_ZAN_LITTLE_ZAN_POLICY_H_
 #define CHROME_BROWSER_UI_ZAN_ZAN_LITTLE_ZAN_POLICY_H_
 
+#include <algorithm>
+#include <cmath>
 #include <string_view>
 #include <utility>
 
@@ -37,6 +39,63 @@ constexpr bool LittleZanSpaceMatches(std::string_view profile,
                                      std::string_view owner,
                                      std::string_view id) {
   return !id.empty() && profile == (owner.empty() ? "Default" : owner);
+}
+
+// The page is a rounded card inset in the Space-colored frame, as in the main
+// window (kPageFrameInsetDip, kZanInsetCornerRadius): the bar above it, the
+// frame on the other three sides. A window too small for the frame keeps the
+// page edge to edge.
+struct LittleZanCard {
+  int x = 0, y = 0, w = 0, h = 0;
+  float radius = 0;
+  constexpr bool operator==(const LittleZanCard&) const = default;
+};
+constexpr LittleZanCard LittleZanCardBounds(int width,
+                                            int height,
+                                            int inset,
+                                            float radius) {
+  const int top = std::min(kLittleZanBarHeight, std::max(height, 0));
+  const bool framed = inset > 0 && width > 4 * inset && height - top > 4 * inset;
+  const int pad = framed ? inset : 0;
+  return {pad, top, std::max(width, 0) - 2 * pad,
+          std::max(height, 0) - top - pad, framed ? radius : 0.0f};
+}
+
+// Opening: the window grows out of the place of the link that opened it. Time
+// in ms, places in screen DIP. The curve and its length are Peek's
+// (zan_peek_motion_policy.cc): a critically damped step that lands at 240 ms.
+inline constexpr double kLittleZanZoomMs = 240;
+inline constexpr double kLittleZanZoomStartScale = 0.22;
+inline constexpr double kLittleZanZoomFadeMs = 85;
+struct LittleZanZoom {
+  // The window is drawn `scale` times its size with its middle at (cx, cy).
+  double scale = 1, cx = 0, cy = 0, opacity = 1;
+};
+inline LittleZanZoom LittleZanZoomAt(double t_ms,
+                                     double link_x,
+                                     double link_y,
+                                     double mid_x,
+                                     double mid_y) {
+  const double u = 8 * std::clamp(t_ms / kLittleZanZoomMs, 0.0, 1.0);
+  const double p = (1 - (1 + u) * std::exp(-u)) / (1 - 9 * std::exp(-8.0));
+  const double fade = std::clamp(t_ms / kLittleZanZoomFadeMs, 0.0, 1.0);
+  return {std::lerp(kLittleZanZoomStartScale, 1.0, p),
+          std::lerp(link_x, mid_x, p), std::lerp(link_y, mid_y, p),
+          1 - (1 - fade) * (1 - fade)};
+}
+
+// A link that starts Zan opens Little Zan first and the browser window after
+// it, which would cover it. While Zan starts, Little Zan takes the front back
+// from a window that took it by itself; a window the person chose keeps it.
+inline constexpr double kLittleZanFrontHoldMs = 5000;
+enum class LittleZanFront { kReclaim, kRelease };
+constexpr LittleZanFront LittleZanFrontLost(double held_ms,
+                                            bool by_person,
+                                            bool app_active) {
+  return held_ms >= 0 && held_ms <= kLittleZanFrontHoldMs && !by_person &&
+                 app_active
+             ? LittleZanFront::kReclaim
+             : LittleZanFront::kRelease;
 }
 
 }  // namespace zan
