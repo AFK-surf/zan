@@ -31,6 +31,7 @@ import http.server
 import io
 import json
 import os
+import random
 import select
 import shutil
 import socketserver
@@ -66,6 +67,7 @@ import (
 	"time"
 
 	"github.com/AFK-surf/zan/updater/internal/client"
+	"github.com/AFK-surf/zan/updater/internal/delta"
 	"github.com/AFK-surf/zan/updater/internal/installer"
 	"github.com/AFK-surf/zan/updater/internal/keys"
 	"github.com/AFK-surf/zan/updater/internal/manifest"
@@ -90,6 +92,24 @@ func writeCompact(v any) {
 func main() {
 	sub := os.Args[1]
 	switch sub {
+	case "build-delta":
+		stats, err := delta.BuildDelta(os.Args[2], os.Args[3], os.Args[4], os.Args[5], os.Args[6], os.Args[7])
+		if err != nil {
+			die(err)
+		}
+		fmt.Println(stats.ToTreeSHA)
+	case "apply-delta":
+		manifest, err := delta.ApplyDelta(os.Args[2], os.Args[3], os.Args[4], os.Args[5])
+		if err != nil {
+			die(err)
+		}
+		fmt.Println(manifest.ToTreeSHA256)
+	case "inspect-delta":
+		manifest, err := readFixtureDeltaManifest(os.Args[2])
+		if err != nil {
+			die(err)
+		}
+		writeCompact(manifest)
 	case "pack-archive":
 		if err := packArchive(os.Args[2], os.Args[3], os.Args[4]); err != nil {
 			die(err)
@@ -394,11 +414,29 @@ import (
 	"archive/tar"
 	"archive/zip"
 	"compress/gzip"
+	"encoding/json"
 	"io"
-	"path/filepath"
 	"io/fs"
 	"os"
+	"path/filepath"
+
+	"github.com/AFK-surf/zan/updater/internal/delta"
+	"github.com/klauspost/compress/zstd"
 )
+
+func readFixtureDeltaManifest(path string) (delta.DeltaManifest, error) {
+	var manifest delta.DeltaManifest
+	file, err := os.Open(path)
+	if err != nil { return manifest, err }
+	defer file.Close()
+	reader, err := zstd.NewReader(file, zstd.WithDecoderConcurrency(1))
+	if err != nil { return manifest, err }
+	defer reader.Close()
+	archive := tar.NewReader(reader)
+	if _, err := archive.Next(); err != nil { return manifest, err }
+	err = json.NewDecoder(archive).Decode(&manifest)
+	return manifest, err
+}
 
 func packArchive(format, root, path string) error {
 	output, err := os.Create(path)
@@ -1003,6 +1041,113 @@ def check_bundle_archives(go_bin: Path, pion_bin: Path, tmp: Path) -> int:
     return checks
 
 
+def check_zdelta_archive(go_bin: Path, pion_bin: Path, tmp: Path) -> int:
+    checks = 0
+    old = tmp / "delta-old"
+    new = tmp / "delta-new"
+    for root in (old, new):
+        (root / "bin").mkdir(parents=True)
+    previous = random.Random(6827).randbytes(384 * 1024)
+    updated = previous[: 320 * 1024] + b"inserted bytes" + previous[320 * 1024 :]
+    for root, contents in ((old, previous), (new, updated)):
+        (root / "bin" / "large").write_bytes(contents)
+        (root / "bin" / "large").chmod(0o755)
+    (old / "old-name.txt").write_bytes(b"identical content under a different name")
+    (new / "renamed.txt").write_bytes((old / "old-name.txt").read_bytes())
+    (new / "add.txt").write_bytes(b"new content\x00\xff")
+    (new / "empty").mkdir()
+    (new / "tool-link").symlink_to("bin/large")
+
+    platform = "darwin-arm64"
+    status, expected, error = run_bin(go_bin, ["tree-hash", str(new), platform])
+    assert status == 0, error
+    sha = expected.strip().decode("ascii")
+    for label, encoder, decoder in (("go", go_bin, pion_bin), ("pion", pion_bin, go_bin)):
+        patch = tmp / f"{label}.zdelta"
+        build_args = ["build-delta", str(old), str(new), platform, "0.5.3", "0.5.4", str(patch)]
+        rc, out, stderr = run_bin(encoder, build_args)
+        assert (rc, out) == (0, expected), (label, stderr, out)
+        rc, layout, stderr = run_bin(go_bin, ["inspect-delta", str(patch)])
+        assert rc == 0, (label, stderr)
+        manifest = json.loads(layout)
+        operations = {entry["path"]: entry["op"] for entry in manifest["entries"]}
+        assert operations == {
+            "add.txt": "add", "bin": "dir", "bin/large": "patch", "empty": "dir",
+            "renamed.txt": "copy", "tool-link": "symlink",
+        }, (label, operations)
+        assert manifest["format"] == "zdelta-v1" and manifest["toTreeSha256"] == sha
+
+        output = tmp / f"delta-output-{label}"
+        rc, out, stderr = run_bin(decoder, ["apply-delta", str(old), str(patch), str(output), sha])
+        assert (rc, out) == (0, expected), (label, out, stderr)
+        assert (output / "bin" / "large").read_bytes() == updated
+        assert (output / "bin" / "large").stat().st_mode & 0o100
+        assert os.readlink(output / "tool-link") == "bin/large"
+        assert (output / "empty").is_dir()
+        rc, actual, stderr = run_bin(go_bin, ["tree-hash", str(output), platform])
+        assert (rc, actual) == (0, expected), (label, actual, stderr)
+        checks += 1
+
+    good = tmp / "go.zdelta"
+    truncated = tmp / "truncated.zdelta"
+    truncated.write_bytes(good.read_bytes()[:-12])
+    different_base = tmp / "different-delta-base"
+    different_base.mkdir()
+    (different_base / "ordinary-file").write_text("A different release", encoding="utf-8")
+    for name, original, patch, digest in (
+        ("truncated stream", old, truncated, sha),
+        ("different signed tree", old, good, "0" * 64),
+        ("different source release", different_base, good, sha),
+    ):
+        output = tmp / ("delta-bad-" + name.replace(" ", "-"))
+        rc, actual, stderr = run_bin(pion_bin, ["apply-delta", str(original), str(patch), str(output), digest])
+        assert (rc, actual) == (1, b""), (name, rc, actual, stderr)
+        assert not output.exists() and not list(tmp.glob(".zan-delta-*"))
+        checks += 1
+    return checks
+
+
+def check_shifted_delta_sizes(go_bin: Path, pion_bin: Path, tmp: Path) -> int:
+    old = tmp / "shift-old"
+    old.mkdir()
+    source = random.Random(92018).randbytes(6 * 1024 * 1024)
+    (old / "image").write_bytes(source)
+    checks = 0
+    for shift in (4096, 16384, 65536, -65536):
+        new = tmp / f"shift-new-{shift}"
+        new.mkdir()
+        inserted = random.Random(shift).randbytes(max(shift, 0))
+        target = bytearray(inserted + source[max(-shift, 0):])
+        for at in (1024 * 1024, 3 * 1024 * 1024, 5 * 1024 * 1024):
+            target[at:at + 512] = random.Random(at).randbytes(512)
+        (new / "image").write_bytes(target)
+
+        sizes = {}
+        for label, builder, applier in (("Go", go_bin, pion_bin), ("Pion", pion_bin, go_bin)):
+            archive = tmp / f"shift-{shift}-{label}.zdelta"
+            args = ["build-delta", str(old), str(new), "darwin-arm64", "0.5.3", "0.5.4", str(archive)]
+            rc, sha, err = run_bin(builder, args)
+            assert rc == 0, (shift, label, err)
+            rc, layout, err = run_bin(go_bin, ["inspect-delta", str(archive)])
+            assert rc == 0, (shift, label, err)
+            assert json.loads(layout)["entries"][0]["op"] == "patch", (shift, label, layout)
+            sizes[label] = archive.stat().st_size
+            reconstructed = tmp / f"shift-out-{shift}-{label}"
+            rc, applied_sha, err = run_bin(
+                applier, ["apply-delta", str(old), str(archive), str(reconstructed), sha.strip().decode()]
+            )
+            assert (rc, applied_sha) == (0, sha), (shift, label, err)
+            assert (reconstructed / "image").read_bytes() == target, (shift, label)
+
+        print(f"ZDELTA_SHIFT_SIZE shift={shift} target_bytes={len(target)} go_bytes={sizes['Go']} "
+              f"pion_bytes={sizes['Pion']}", flush=True)
+        # Different matching and Zstd encoders need not emit the same bytes.
+        # A shifted image must remain a delta, with only a bounded gap penalty.
+        assert sizes["Pion"] <= sizes["Go"] * 2 + 16 * 1024, (shift, sizes)
+        checks += 1
+    return checks
+
+
 def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--pion-bin", help="Prebuilt pure-Pion zan_updater_core binary")
@@ -1219,6 +1364,8 @@ def main() -> None:
         checks += check_tree_hashes(go_bin, pion_bin, tmp)
         checks += check_updater_locks(go_bin, pion_bin, tmp)
         checks += check_bundle_archives(go_bin, pion_bin, tmp)
+        checks += check_zdelta_archive(go_bin, pion_bin, tmp)
+        checks += check_shifted_delta_sizes(go_bin, pion_bin, tmp)
 
         # Go time.Parse(time.RFC3339, s) exact boundary matrix
         rfc_cases = [

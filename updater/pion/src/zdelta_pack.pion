@@ -1,0 +1,170 @@
+///| Write a Zan zdelta-v1 archive without materializing the compressed bundle.
+import "crypto"
+import "fs"
+import "fs_ops"
+import "tar"
+
+struct DeltaPayload {
+  key : String
+  path : String
+  size : Int64
+  sha256 : String
+}
+
+fn delta_payload_number(seq : Int) -> String {
+  let raw = seq.to_string()
+  if raw.length() >= 6 { raw } else { "000000".slice(raw.length(), 6) + raw }
+}
+
+fn patch_for_release_file(
+  old_root : String, new_root : String, rel : String, scratch : String, name : String,
+) -> Result[Int64, String] {
+  let old = fs_result(fs_ops::open_ro_under_nofollow(old_root, rel))?
+  let target = match fs_result(fs_ops::open_ro_under_nofollow(new_root, rel)) {
+    Ok(file) => file
+    Err(e) => {
+      let _ = old.close()
+      return Err(e)
+    }
+  }
+  let result = match fs_result(fs_ops::create_excl_open_under_nofollow(scratch, name, 384)) {
+    Ok(patch) => {
+      let built = build_zbsdiff(old, target, patch)
+      let closed = fs_result(patch.close())
+      match built {
+        Ok(size) => match closed { Ok(_) => Ok(size), Err(e) => Err(e) }
+        Err(e) => Err(e)
+      }
+    }
+    Err(e) => Err(e)
+  }
+  let _ = target.close()
+  let _ = old.close()
+  result
+}
+
+fn prepare_delta_payloads(
+  old_root : String, new_root : String, before : BundleTree, after : BundleTree, scratch : String,
+) -> Result[(Array[DeltaEntry], Array[DeltaPayload]), String] {
+  let paths : Map[String, BundleEntry] = Map()
+  let hashes : Map[String, String] = Map()
+  for prior in before.entries {
+    if prior.kind is fs_ops::FileKind::File {
+      paths[prior.path] = prior
+      if !hashes.contains(prior.sha256) { hashes[prior.sha256] = prior.path }
+    }
+  }
+  let entries : Array[DeltaEntry] = []
+  let payloads : Array[DeltaPayload] = []
+  for node in after.entries {
+    let mut entry = DeltaEntry::{
+      path: node.path, op: "", executable: node.executable, link_target: node.link_target,
+      from_path: "", from_sha: "", to_sha: node.sha256, to_size: node.size, payload: "",
+    }
+    match node.kind {
+      fs_ops::FileKind::Dir => entry = DeltaEntry::{ ..entry, op: "dir" }
+      fs_ops::FileKind::Link => entry = DeltaEntry::{ ..entry, op: "symlink" }
+      fs_ops::FileKind::File => {
+        let prior = paths.get(node.path)
+        let matched = match prior {
+          Some(file) if file.sha256 == node.sha256 => Some(file.path)
+          _ => hashes.get(node.sha256)
+        }
+        if matched is Some(rel) {
+          entry = DeltaEntry::{ ..entry, op: "copy", from_path: rel, from_sha: node.sha256 }
+        } else {
+          let seq = delta_payload_number(payloads.length() + 1)
+          if prior is Some(file) && file.size >= 32768L && node.size >= 32768L {
+            let name = "patch-" + seq
+            let size = patch_for_release_file(old_root, new_root, node.path, scratch, name)?
+            if size < node.size - node.size / 4L {
+              let key = "patches/" + seq + ".zbsdiff"
+              payloads.push(DeltaPayload::{ key, path: name, size, sha256: "" })
+              entry = DeltaEntry::{ ..entry, op: "patch", from_path: node.path, from_sha: file.sha256, payload: key }
+            } else {
+              fs_result(fs_ops::unlink_under_nofollow(scratch, name))?
+            }
+          }
+          if entry.op == "" {
+            let key = "adds/" + seq + ".bin"
+            payloads.push(DeltaPayload::{ key, path: node.path, size: node.size, sha256: node.sha256 })
+            entry = DeltaEntry::{ ..entry, op: "add", payload: key }
+          }
+        }
+      }
+      fs_ops::FileKind::Other => return Err("unsupported delta source entry: " + node.path)
+    }
+    entries.push(entry)
+  }
+  Ok((entries, payloads))
+}
+
+fn write_delta_member(writer : tar::StreamWriter, root : String, payload : DeltaPayload) -> Result[Unit, String] {
+  let file = fs_result(fs_ops::open_ro_under_nofollow(root, payload.path))?
+  let header = archive_result(writer.write_header(tar::Header::new(payload.key, payload.size)), tar::error_message)
+  let digest = crypto::Sha256::new()
+  let result = match header {
+    Err(e) => Err(e)
+    Ok(_) => stream_delta_file(file, payload.size, fn(chunk) {
+      digest.update_slice(chunk, 0, chunk.length())
+      archive_result(writer.write_data(chunk), tar::error_message)
+    })
+  }
+  let closed = fs_result(file.close())
+  let _ = result?
+  closed?
+  if payload.sha256 != "" && digest.finalize_hex() != payload.sha256 {
+    return Err("delta payload changed during packing: " + payload.path)
+  }
+  Ok(())
+}
+
+fn write_delta_archive(
+  w : World, out : fs::File, new_root : String, patches : String,
+  manifest : DeltaManifest, payloads : Array[DeltaPayload],
+) -> Result[Unit, String] {
+  let _ = encode_zstd_section(fn(encode) {
+    let writer = tar::StreamWriter::new(encode)
+    let data = marshal_delta_manifest(manifest).to_bytes()
+    if data.length().to_int64() > DELTA_MAX_MANIFEST { return Err("delta manifest too large") }
+    archive_result(writer.write_header(tar::Header::new(DELTA_MANIFEST, data.length().to_int64())), tar::error_message)?
+    archive_result(writer.write_data(data), tar::error_message)?
+    for payload in payloads {
+      write_delta_member(writer, if payload.sha256 == "" { patches } else { new_root }, payload)?
+    }
+    let _ = archive_result(writer.finish(), tar::error_message)?
+    Ok(())
+  }, fn(chunk) { io_result(fs::write_all(w, out, chunk)) })?
+  io_result(fs::sync(w, out))
+}
+
+fn pack_delta_in_scratch(
+  w : World, old_root : String, new_root : String, platform : String,
+  from_version : String, to_version : String, dst : String, scratch : String,
+) -> Result[String, String] {
+  let before = scan_bundle_tree(w, old_root, platform)?
+  let after = scan_bundle_tree(w, new_root, platform)?
+  let (entries, payloads) = prepare_delta_payloads(old_root, new_root, before, after, scratch)?
+  let manifest = DeltaManifest::{
+    platform, from_version, to_version,
+    from_tree: before.sha256, to_tree: after.sha256, entries,
+  }
+  let file = io_result(fs::create_temp(w, scratch, "archive-*"))?
+  let result = write_delta_archive(w, file, new_root, scratch, manifest, payloads)
+  let closed = io_result(fs::close(w, file))
+  result?
+  closed?
+  io_result(fs::rename(w, file.path, dst))?
+  Ok(after.sha256)
+}
+
+pub fn build_release_delta(
+  w : World, old_root : String, new_root : String, platform : String,
+  from_version : String, to_version : String, dst : String,
+) -> Result[String, String] {
+  let dst = clean_path(dst)
+  let scratch = io_result(fs::create_temp_dir(w, path_dir(dst), ".zan-delta-build-*"))?
+  let result = pack_delta_in_scratch(w, old_root, new_root, platform, from_version, to_version, dst, scratch)
+  let _ = fs::remove_all(w, scratch)
+  result
+}
