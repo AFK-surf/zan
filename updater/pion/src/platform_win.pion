@@ -135,7 +135,11 @@ fn win_system_tool(w : World, name : String) -> Result[String, String] {
 }
 
 fn win_grant_sandbox(w : World, dir : String) -> Result[Unit, String] {
-  let _ = run_updater_tool(w, [win_system_tool(w, "icacls")?, dir,
+  win_grant_with_tool(w, dir, win_system_tool(w, "icacls")?)
+}
+
+fn win_grant_with_tool(w : World, dir : String, tool : String) -> Result[Unit, String] {
+  let _ = run_updater_tool(w, [tool, dir,
     "/grant", "*S-1-15-2-1:(OI)(CI)(RX)", "/grant", "*S-1-15-2-2:(OI)(CI)(RX)", "/T", "/Q"])?
   Ok(())
 }

@@ -37,15 +37,19 @@ fn select_release_plan(manifest : Manifest, bundle : BundleVersion, effective : 
   shell.engine_version == bundle.engine_version && compare_semver(bundle.version, manifest.min_binary_version)? >= 0 {
     return Ok(ReleasePlan::Shell(artifact, shell))
   }
-  let full = artifact.archive.size
+  Ok(ReleasePlan::Binary(artifact, eligible_delta(artifact, bundle.version, artifact.archive.size)))
+}
+
+fn eligible_delta(artifact : PlatformArtifact, version : String, full : Int64) -> Option[DeltaArtifact] {
+  if full <= 0L { return None }
   let cutoff = (full / 5L) * 4L + (full % 5L) * 4L / 5L
   for delta in artifact.deltas {
-    if compare_semver(delta.from_version, bundle.version) is Ok(0) &&
+    if compare_semver(delta.from_version, version) is Ok(0) &&
     delta.format == DELTA_FORMAT && delta.size > 0L && delta.size < cutoff {
-      return Ok(ReleasePlan::Binary(artifact, Some(delta)))
+      return Some(delta)
     }
   }
-  Ok(ReleasePlan::Binary(artifact, None))
+  None
 }
 
 fn format_updater_time(seconds : Int64) -> Result[String, String] {

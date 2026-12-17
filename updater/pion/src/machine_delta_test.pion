@@ -1,0 +1,199 @@
+import "base64"
+import "crypto"
+import "fs"
+import "os"
+import "proc"
+import "rand"
+import "win_ops"
+
+test "machine delta selects below 80 percent of Setup, binds both versions and checks the installed tree" (w : World) {
+  let root = mk_tmp(w, "machine-base")
+  write_fake(w, path_join(root, "chrome.exe"), "base")
+  let base = must_ok(scan_bundle_tree(w, root, "win32-x64"))
+  let a = test_update_manifest().platforms["win32-x64"]
+  let d = DeltaArtifact::{ ..a.deltas[0], from_version: "0.5.4", from_tree_sha256: base.sha256, size: 79L }
+  let candidate = PlatformArtifact::{ ..a, installer: FileArtifact::{ ..a.installer, size: 100L }, deltas: [d] }
+  let selected = must_ok(machine_delta_for(candidate, "0.5.4"))
+  must_ok(machine_delta_base(w, root, selected))
+  debug_assert(machine_delta_for(candidate, "0.5.3").is_err(), "from version")
+  let large = PlatformArtifact::{ ..candidate, deltas: [DeltaArtifact::{ ..d, size: 80L }] }
+  debug_assert(machine_delta_for(large, "0.5.4").is_err(), "80 percent uses Setup")
+  let (patch, envelope) = must_ok(machine_paths(root, "0.5.5", from="0.5.4"))
+  debug_assert(path_base(patch) == "Zan-Delta-0.5.5-from-0.5.4-win32-x64.zdelta", "Go patch path")
+  debug_assert(path_base(envelope) == "Zan-Delta-0.5.5-latest.json", "Go envelope path")
+  debug_assert(machine_paths(root, "0.5.5", from="../bad").is_err(), "unsafe from version")
+  write_fake(w, path_join(root, "chrome.exe"), "changed")
+  debug_assert(machine_delta_base(w, root, d).is_err(), "reject changed base")
+  let _ = fs::remove_all(w, root)
+}
+
+test "machine rotation undoes every completed rename in reverse on each install or registry failure" (w : World) {
+  let root = mk_tmp(w, "machine-rollback")
+  let names = machine_delta_names()
+  write_fake(w, path_join(root, "Application.old/keep"), "prior backup")
+  write_fake(w, path_join(root, "Application/chrome.exe"), "old")
+  write_fake(w, path_join(root, "Application.staging/chrome.exe"), "new")
+  for name in names {
+    if name != MACHINE_APP_DIR_NAME {
+      write_fake(w, path_join(root, name), "old")
+      write_fake(w, path_join(root, name + ".new"), "new")
+    }
+  }
+  let before = must_ok(scan_bundle_tree(w, root, "win32-x64")).sha256
+  for fail_at in 0..<(2 * names.length() + 1) {
+    let calls : Array[(String, String)] = []
+    let rename_file = fn(src : String, dst : String) -> Result[Unit, String] {
+      calls.push((src, dst))
+      if fail_at < 2 * names.length() && calls.length() == fail_at + 1 { return Err("injected rename failure") }
+      io_result(fs::rename_noreplace(w, src, dst))
+    }
+    let commit = fn() -> Result[Unit, String] { Err("injected registry failure") }
+    let outcome = machine_swap_files(w, root, names, commit, rename_file)
+    match outcome {
+      Err((restored, reason)) => debug_assert(restored, "failure at " + fail_at.to_string() + ": " + reason)
+      Ok(_) => panic("unexpected success at " + fail_at.to_string())
+    }
+    let count = calls.length()
+    debug_assert(count == fail_at * 2 + (if fail_at == 2 * names.length() { 0 } else { 1 }), "all moves undone")
+    for i in 0..<fail_at {
+      let (src, dst) = calls[i]
+      let (undo_src, undo_dst) = calls[count - i - 1]
+      debug_assert(src == undo_dst && dst == undo_src, "inverse order")
+    }
+    debug_assert(must_ok(scan_bundle_tree(w, root, "win32-x64")).sha256 == before, "installation and backup restored")
+  }
+  let fail_undo = fn(src : String, dst : String) -> Result[Unit, String] {
+    if path_base(dst) == "Application" { return Err("cannot activate or restore") }
+    io_result(fs::rename_noreplace(w, src, dst))
+  }
+  let commit = fn() -> Result[Unit, String] { Ok(()) }
+  debug_assert(machine_swap_files(w, root, names, commit, fail_undo) is Err((false, _)), "rollback failure requires repair")
+  debug_assert(must_ok(read_text(w, path_join(root, "Application.old1/chrome.exe"))) == "old", "retain repair backup")
+  let _ = fs::remove_all(w, root)
+}
+
+fn test_delta_apply(
+  w : World, cfg : MachineApply, raw : String, patch : String, reg : MachineRegistration,
+) -> Result[Int, String] {
+  let file = machine_open_input(w, patch)?
+  let status = machine_apply_file(w, cfg, raw, file, delta=Some(reg))
+  let _ = fs::close(w, file)
+  status
+}
+
+test "Windows signed machine delta checks the private patch and publisher, rotates a live updater and writes isolated HKCU" (w : World) {
+  if !os::is_windows() { return }
+  let id = must_ok(io_result(rand::random_hex(w, 12)))
+  let parent = must_ok(win_result(win_ops::known_folder(win_ops::KnownFolder::ProgramData)))
+  must_ok(machine_parents(parent))
+  let dir = path_join(parent, "Zan-Delta-Test-" + id)
+  let root = path_join(dir, "Zan")
+  let data = path_join(dir, "Updater")
+  let target = path_join(dir, "Target")
+  let app = path_join(root, MACHINE_APP_DIR_NAME)
+  for d in [dir, root, data, target] { must_ok(win_result(win_ops::ensure_admin_only_dir(d))) }
+  let signed = env_get(w, "ZAN_SIGNED_PE").unwrap_or("C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe")
+  let old = "0.5.4"
+  let m = test_update_manifest()
+  test_machine_install(w, root, old)
+  write_fake(w, path_join(target, "chrome.exe"), "new browser")
+  write_fake(w, path_join(target, "zan-version.json"), "{\"version\":\"0.5.5\"}")
+  write_fake(w, path_join(target, "zan.ico"), "new icon")
+  for name in ["ZanLauncher.exe", "zan-updater.exe"] {
+    must_ok(machine_install_root_file(w, signed, path_join(target, name)))
+  }
+  let patch = path_join(dir, "input.zdelta")
+  let base = must_ok(scan_bundle_tree(w, app, "win32-x64")).sha256
+  let tree = must_ok(build_release_delta(w, app, target, "win32-x64", old, m.version, patch)).to_tree
+  let digest = must_ok(hash_bundle_file(w, patch))
+  let a = m.platforms["win32-x64"]
+  let d = DeltaArtifact::{ ..a.deltas[0], from_version: old, from_tree_sha256: base, size: digest.size, sha256: digest.sha256 }
+  m.platforms["win32-x64"] = PlatformArtifact::{ ..a, deltas: [d], tree_sha256: tree }
+  let seed = Bytes::new(32)
+  let key = match crypto::ed25519_public_key(seed) {
+    Ok(k) => UpdateKey::{ id: "delta-test", root: true, public_key: k }
+    Err(_) => panic("test root")
+  }
+  let raw = marshal_envelope(must_ok(sign_update_with_base64_key(m, key.id, base64::encode(seed))))
+  let cfg = MachineApply::{
+    root, data, publisher: must_ok(machine_signer(signed)), keys: [key], now: must_ok(parse_rfc3339(m.published_at)).secs,
+    setup: fn(_w : World, _exe : String) -> Result[Int, String] { panic("delta must not run Setup") },
+  }
+  let reg = MachineRegistration::{ hive: win_ops::RegHive::CurrentUser, key: "Software\\ZanDeltaTest-" + id }
+  let tampered = path_join(dir, "bad.zdelta")
+  write_fake(w, tampered, "bad")
+  debug_assert(test_delta_apply(w, cfg, raw, tampered, reg).is_err(), "reject unsigned patch bytes")
+  write_fake(w, path_join(app, "chrome.exe"), "changed")
+  debug_assert(must_ok(test_delta_apply(w, cfg, raw, patch, reg)) == 15, "wrong base")
+  write_fake(w, path_join(app, "chrome.exe"), "fixture")
+  let other = MachineApply::{ ..cfg, publisher: MachineSigner::{ ..cfg.publisher, issuer: sha_repeat("0") } }
+  debug_assert(must_ok(test_delta_apply(w, other, raw, patch, reg)) == 15, "wrong issuing CA")
+  debug_assert(machine_complete(machine_state(w, root), old), "old version preserved")
+  debug_assert(fs::lstat(w, path_join(data, "watermark.json")).is_err(), "no false receipt")
+  debug_assert(win_ops::reg_get_string(reg.hive, reg.key, "DisplayVersion").is_err(), "no premature registry change")
+  let profile = test_update_context(dir)
+  let ctx = UpdateContext::{ ..profile, install: root, bundle_dir: app, now: cfg.now,
+    bundle: BundleVersion::{ ..profile.bundle, platform: "win32-x64" } }
+  let (cached_patch, cached_env) = must_ok(machine_paths(ctx.user_data, m.version, from=old))
+  must_ok(io_result(fs::create_dir_all(w, path_dir(cached_patch))))
+  must_ok(machine_store_setup(w, patch, cached_patch, machine_delta_payload(d)))
+  let ready = PendingAppUpdate::{ ..must_ok(parse_pending_app_update("{}")), version: m.version,
+    method: "installer", installer_sha256: d.sha256, staged_path: cached_patch, delta_from_version: old }
+  must_ok(mac_write_json(mac_pending_path(ctx.user_data), marshal_pending_app_update(ready)))
+  let feed = FetchedEnvelope::{ body: raw, base_url: "" }
+  let selected = must_ok(machine_check(w, ctx, feed, m, old, 0L))
+  debug_assert(selected is Some(p) && p.staged_path == cached_patch && p.delta_from_version == old &&
+    p.tree_sha256 == tree && p.downloaded_bytes == d.size, "reuse verified delta")
+  debug_assert(must_ok(read_text(w, cached_env)) == raw, "refresh signed envelope")
+  // Exercise both next-check fallback routes with a verified, cached full PE.
+  let full = must_ok(hash_bundle_file(w, signed))
+  let (installer, _) = must_ok(machine_paths(ctx.user_data, m.version))
+  let full_artifact = FileArtifact::{ ..a.installer, sha256: full.sha256, size: full.size }
+  must_ok(machine_store_setup(w, signed, installer, full_artifact))
+  let cached = PendingAppUpdate::{ ..must_ok(parse_pending_app_update("{}")), version: m.version,
+    method: "installer", installer_sha256: full.sha256, staged_path: installer }
+  must_ok(mac_write_json(mac_pending_path(ctx.user_data), marshal_pending_app_update(cached)))
+  let offer = Manifest::{ ..m, platforms: Map() }
+  let small = DeltaArtifact::{ ..d, size: 10L }
+  offer.platforms["win32-x64"] = PlatformArtifact::{ ..a, installer: full_artifact, deltas: [small], tree_sha256: tree }
+  let envelope = FetchedEnvelope::{ body: marshal_envelope(must_ok(sign_update_with_base64_key(offer, key.id, base64::encode(seed)))), base_url: "" }
+  for mismatch in [true, false] {
+    if mismatch {
+      write_fake(w, path_join(app, "chrome.exe"), "changed base")
+    } else {
+      write_fake(w, path_join(app, "chrome.exe"), "fixture")
+      machine_record_delta_result(ctx.user_data, d.sha256, 15)
+    }
+    let fallback = must_ok(machine_check(w, ctx, envelope, offer, old, 0L))
+    debug_assert(fallback is Some(p) && p.staged_path == installer && p.delta_from_version == "", "fallback to Setup")
+    let log = must_ok(read_text(w, path_join(ctx.user_data, "updates/last-delta-fallback.log")))
+    debug_assert(log.contains(if mismatch { "base hash mismatch" } else { "failed activation" }), "fallback reason")
+  }
+  let source = path_join(dir, "running.go")
+  write_fake(w, source, "package main\nimport (\"os\"; \"io\")\nfunc main(){ io.Copy(io.Discard, os.Stdin) }\n")
+  let exe = path_join(root, "zan-updater.exe")
+  let helper = path_join(dir, "running.exe")
+  let _ = must_ok(run_updater_tool(w, ["go", "build", "-o", helper, source]))
+  must_ok(io_result(fs::remove_file(w, exe)))
+  must_ok(machine_install_root_file(w, helper, exe))
+  let child = must_ok(io_result(proc::start(w, [exe], proc::SpawnOptions::{ ..proc::spawn_options(), stdin: proc::Stdio::Pipe })))
+  let applied = test_delta_apply(w, cfg, raw, patch, reg)
+  let live = win_ops::wait_pid_exit_code(proc::child_pid(child), 1L)
+  proc::child_close_stdin(w, child)
+  let exited = proc::child_wait(w, child)
+  proc::child_close(w, child)
+  debug_assert(must_ok(io_result(exited)).success() && live is Ok(None), "updater remained running")
+  debug_assert(must_ok(applied) == 0, "activate delta")
+  debug_assert(machine_complete(machine_state(w, root), m.version), "complete")
+  debug_assert(must_ok(scan_bundle_tree(w, app, "win32-x64")).sha256 == tree, "new application")
+  debug_assert(must_ok(read_text(w, path_join(root, "Uninstall.exe"))) == "fixture", "preserve uninstaller")
+  debug_assert(must_ok(read_text(w, path_join(root, "zan.ico"))) == "new icon", "publish optional icon")
+  for name in ["ZanLauncher.exe", "zan-updater.exe"] {
+    must_ok(machine_match(cfg.publisher, must_ok(machine_signer(path_join(root, name)))))
+  }
+  debug_assert(must_ok(win_result(win_ops::reg_get_string(reg.hive, reg.key, "DisplayVersion"))) == m.version, "version")
+  debug_assert(must_ok(win_result(win_ops::reg_get_dword(reg.hive, reg.key, "EstimatedSize"))) > 0L, "size")
+  debug_assert(must_ok(test_delta_apply(w, cfg, raw, patch, reg)) == 17, "protected receipt rejects replay")
+  must_ok(win_result(win_ops::reg_delete_tree(reg.hive, reg.key)))
+  must_ok(io_result(fs::remove_all(w, dir)))
+}
