@@ -1,6 +1,9 @@
 #!/usr/bin/env python3
 """Auto-discover and run independent Windows C++ (*_test.cc) and Python (*_test.py) UI test harnesses in parallel."""
 
+from __future__ import annotations
+
+from collections import deque
 from collections.abc import Mapping
 import concurrent.futures
 import glob
@@ -16,6 +19,8 @@ EXTRA_CC_SRCS = {
     "peek_motion_policy_test.cc": ["engine/overlay/chrome/browser/ui/zan/zan_peek_motion_policy.cc"],
 }
 WORKERS = 4
+# Runs the zan-updater run_win_ci.py builds beside Lane A, so it waits for ZAN_PREBUILT_UPDATER_READY_FILE when set.
+UPDATER_TEST = "updater_wire_parity_test.py"
 
 
 def resolve_workers(env: Mapping[str, str] | None = None) -> int:
@@ -47,7 +52,7 @@ def resolve_boost_workers(env: Mapping[str, str] | None, base_workers: int) -> i
 # The slowest harnesses, slowest first (measured on windows-2022: 30s down to 6s). Many are small Python
 # files, so file size alone would start them late and one would run on alone after the others are done.
 RUN_FIRST = (
-    "updater_wire_parity_test.py",  # builds the real Pion updater where PIONC is set
+    UPDATER_TEST,  # builds the real Pion updater where PIONC is set and run_win_ci.py prebuilt none
     "vts_hover_probe_test.py",
     "tab_batch_host_test.py",
     "multiprofile_ux_test.py",
@@ -79,44 +84,76 @@ def run_cmds(cmds: list[list[str]]) -> tuple[int, str, float]:
     return rc, "".join(chunks), time.monotonic() - started
 
 
+def _read_ready_file(path: str) -> str | None:
+    """The prebuild outcome run_win_ci.py published ("ok" or "fail"), or None while it has not appeared yet."""
+    if not os.path.exists(path):
+        return None
+    try:
+        with open(path, encoding="utf-8") as f:
+            return f.read().strip()
+    except OSError:
+        return None  # being replaced right now; read again on the next poll
+
+
 def execute_tasks(
     ordered_tasks: list[tuple[str, str, list[list[str]]]],
     *,
     workers: int,
     boost_workers: int | None = None,
     boost_file: str = "",
+    updater_ready_file: str = "",
     poll_interval: float = 0.25,
     runner=run_cmds,
 ) -> tuple[dict[str, tuple[int, str, float]], bool]:
-    """Run ordered_tasks with up to `workers` concurrent slots, expanding to `boost_workers` once `boost_file` appears."""
+    """Run ordered_tasks with up to `workers` concurrent slots, expanding to `boost_workers` once `boost_file` appears.
+
+    With `updater_ready_file`, updater_wire_parity_test.py is held back until that file appears: "ok" starts it next,
+    anything else fails it unrun. The others start at once."""
     max_workers = max(workers, boost_workers or workers)
     can_boost = bool(boost_file) and max_workers > workers
     active_limit = workers
     boosted = False
     completed: dict[str, tuple[int, str, float]] = {}
-    pending = iter(ordered_tasks)
+    deferred = [t for t in ordered_tasks if updater_ready_file and os.path.basename(t[1]) == UPDATER_TEST]
+    pending = deque(t for t in ordered_tasks if t not in deferred)
     in_flight: dict[concurrent.futures.Future, str] = {}
 
     with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as executor:
         def fill_slots() -> None:
-            while len(in_flight) < active_limit:
-                try:
-                    name, _, cmds = next(pending)
-                except StopIteration:
-                    break
+            while len(in_flight) < active_limit and pending:
+                name, _, cmds = pending.popleft()
                 in_flight[executor.submit(runner, cmds)] = name
 
+        def release_deferred() -> None:
+            nonlocal deferred
+            status = _read_ready_file(updater_ready_file)
+            if status is None:
+                return
+            if status == "ok":
+                pending.extendleft(reversed(deferred))
+            else:
+                for name, _, _ in deferred:
+                    completed[name] = (1, "skipped: prebuild_updater failed\n", 0.0)
+            deferred = []
+
+        if deferred:
+            release_deferred()
         fill_slots()
-        while in_flight:
-            timeout = poll_interval if (can_boost and not boosted) else None
-            done, _ = concurrent.futures.wait(
-                in_flight,
-                timeout=timeout,
-                return_when=concurrent.futures.FIRST_COMPLETED,
-            )
-            for fut in done:
-                name = in_flight.pop(fut)
-                completed[name] = fut.result()
+        while in_flight or deferred:
+            if in_flight:
+                timeout = poll_interval if (deferred or (can_boost and not boosted)) else None
+                done, _ = concurrent.futures.wait(
+                    in_flight,
+                    timeout=timeout,
+                    return_when=concurrent.futures.FIRST_COMPLETED,
+                )
+                for fut in done:
+                    name = in_flight.pop(fut)
+                    completed[name] = fut.result()
+            else:
+                time.sleep(poll_interval)
+            if deferred:
+                release_deferred()
             if can_boost and not boosted and os.path.exists(boost_file):
                 active_limit = max_workers
                 boosted = True
@@ -137,6 +174,7 @@ def main() -> int:
         print(f"ERROR: {exc}", file=sys.stderr, flush=True)
         return 2
     boost_file = os.environ.get("ZAN_WIN_TEST_BOOST_FILE", "").strip()
+    updater_ready_file = os.environ.get("ZAN_PREBUILT_UPDATER_READY_FILE", "").strip()
     cxx = os.environ["CXX"]
     os.makedirs(os.path.join("ui", "out"), exist_ok=True)
     base_cxx = [cxx, *linker_flags(cxx), "-std=c++20", "-Wall", "-Wextra", "-Werror", "-Iengine/overlay"]
@@ -164,6 +202,7 @@ def main() -> int:
         workers=workers,
         boost_workers=boost_workers,
         boost_file=boost_file,
+        updater_ready_file=updater_ready_file,
     )
     results = [(name, completed[name]) for name, _, _ in tasks]
 

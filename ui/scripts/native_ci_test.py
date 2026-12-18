@@ -177,8 +177,8 @@ class NativeCI(unittest.TestCase):
         def fake_run(cmd, *, env: dict[str, str], cwd=None):
             cmd_list = list(cmd)
             if cmd_list[:4] == ["mock-pionc", "build", "--locked", "updater/pion/updater"]:
-                # Runs alone: neither lane has started yet.
-                self.assertEqual((lane_a_steps, lane_b_steps), ([], []))
+                # Runs ahead of Lane A on its thread: no other pionc has touched PION_CACHE_DIR yet.
+                self.assertEqual(lane_a_steps, [])
                 prebuild_steps.append((cmd_list, dict(env)))
                 return 0, "updater built\n"
             if len(cmd_list) >= 2 and cmd_list[1] == "ui/scripts/run_win_tests.py":
@@ -210,6 +210,9 @@ class NativeCI(unittest.TestCase):
         self.assertEqual(prebuild_steps[0][0][4], "-o")
         self.assertNotIn("ZAN_RUNTIME_INVENTORY_OUT", prebuild_steps[0][1])
         self.assertEqual(lane_b_steps[0][1].get("ZAN_PREBUILT_UPDATER_BIN"), updater_bin)
+        ready_file = lane_b_steps[0][1].get("ZAN_PREBUILT_UPDATER_READY_FILE")
+        self.assertEqual(ready_file, os.path.join(os.path.dirname(updater_bin), "updater_ready"))
+        self.assertFalse(any("ZAN_PREBUILT_UPDATER_READY_FILE" in e for _, e in lane_a_steps))
         self.assertFalse(any("ZAN_PREBUILT_UPDATER_BIN" in e for _, e in lane_a_steps))
 
         # Lane B received ZAN_WIN_TEST_WORKERS=3 and cleaned Lane A env vars.
@@ -278,12 +281,24 @@ class NativeCI(unittest.TestCase):
         self.assertNotEqual(rc, 0)
         self.assertIn("already exists", buf.getvalue())
 
-    def test_run_win_ci_updater_prebuild_failure_starts_no_lane(self):
+    def test_run_win_ci_updater_prebuild_failure_skips_lane_a_only(self):
         env = self._base_win_ci_env(browser_changed=False)
         seen: list[list[str]] = []
+        ready: dict[str, str] = {}
+        lock = threading.Lock()
 
         def fake_run(cmd, *, env: dict[str, str], cwd=None):
-            seen.append(list(cmd))
+            cmd_list = list(cmd)
+            with lock:
+                seen.append(cmd_list)
+            if len(cmd_list) >= 2 and cmd_list[1] == "ui/scripts/run_win_tests.py":
+                path = env["ZAN_PREBUILT_UPDATER_READY_FILE"]
+                for _ in range(500):
+                    if os.path.exists(path):
+                        break
+                    threading.Event().wait(0.01)
+                ready["status"] = Path(path).read_text(encoding="utf-8")
+                return 1, "WIN_OFFLINE_TESTS_FAILED: updater_wire_parity_test.py\n"
             return 0xC0000005, "pionc crashed\n"
 
         buf = io.StringIO()
@@ -291,10 +306,177 @@ class NativeCI(unittest.TestCase):
                 mock.patch("sys.stdout", buf):
             rc = run_win_ci.run_win_ci(env, cwd=str(self.root), python_exe="mock-py")
         self.assertEqual(rc, 1)
-        self.assertEqual(len(seen), 1)
+        # The failed build is published to Lane B (which still runs and is reaped), and Lane A never starts.
+        self.assertEqual(ready["status"], "fail\n")
+        self.assertEqual(len(seen), 2)
         self.assertEqual(seen[0][:4], ["mock-pionc", "build", "--locked", "updater/pion/updater"])
+        self.assertIn(["mock-py", "ui/scripts/run_win_tests.py"], seen)
         self.assertIn("pionc crashed", buf.getvalue())
-        self.assertIn("lanes not started", buf.getvalue())
+        self.assertIn("Lane A not started", buf.getvalue())
+        self.assertIn("WIN_CI_LANES: prebuild updater", buf.getvalue())
+
+    def test_run_win_ci_lane_b_overlaps_prebuild_and_lane_a_waits_for_it(self):
+        env = self._base_win_ci_env(browser_changed=False)
+        lane_b_started = threading.Event()
+        prebuild_done = threading.Event()
+        observed: dict[str, object] = {}
+
+        def fake_run(cmd, *, env: dict[str, str], cwd=None):
+            cmd_list = list(cmd)
+            if cmd_list[:4] == ["mock-pionc", "build", "--locked", "updater/pion/updater"]:
+                # Lane B is already running while zan-updater builds.
+                observed["lane_b_during_prebuild"] = lane_b_started.wait(timeout=5.0)
+                prebuild_done.set()
+                return 0, "updater built\n"
+            if len(cmd_list) >= 2 and cmd_list[1] == "ui/scripts/run_win_tests.py":
+                observed["ready_at_lane_b_start"] = os.path.exists(env["ZAN_PREBUILT_UPDATER_READY_FILE"])
+                lane_b_started.set()
+                prebuild_done.wait(timeout=5.0)
+                path = env["ZAN_PREBUILT_UPDATER_READY_FILE"]
+                for _ in range(500):
+                    if os.path.exists(path):
+                        break
+                    threading.Event().wait(0.01)
+                observed["ready"] = Path(path).read_text(encoding="utf-8")
+                return 0, "WIN_OFFLINE_TESTS_OK\n"
+            if cmd_list[0] == "mock-pionc":
+                # Lane A: the single PION_CACHE_DIR writer starts only after the prebuild ended.
+                observed.setdefault("lane_a_after_prebuild", prebuild_done.is_set())
+            return 0, ""
+
+        buf = io.StringIO()
+        with mock.patch.object(run_win_ci, "_run_step", side_effect=fake_run), \
+                mock.patch("sys.stdout", buf):
+            rc = run_win_ci.run_win_ci(env, cwd=str(self.root), python_exe="mock-py")
+        self.assertEqual(rc, 0)
+        self.assertTrue(observed["lane_b_during_prebuild"])
+        self.assertFalse(observed["ready_at_lane_b_start"])
+        self.assertTrue(observed["lane_a_after_prebuild"])
+        self.assertEqual(observed["ready"], "ok\n")
+        self.assertRegex(buf.getvalue(), r"WIN_CI_LANES: prebuild updater [0-9.]+s, Lane A ")
+
+    def test_run_win_ci_without_pionc_passes_no_updater_ready_file(self):
+        env = self._base_win_ci_env(browser_changed=False)
+        env.pop("PIONC")
+        lane_b_env: dict[str, str] = {}
+
+        def fake_run(cmd, *, env: dict[str, str], cwd=None):
+            if len(cmd) >= 2 and cmd[1] == "ui/scripts/run_win_tests.py":
+                lane_b_env.update(env)
+            return 0, ""
+
+        with mock.patch.object(run_win_ci, "_run_step", side_effect=fake_run), \
+                mock.patch.object(run_win_ci, "run_lane_a", return_value=(0, "", 0.0)), \
+                mock.patch("sys.stdout", io.StringIO()):
+            rc = run_win_ci.run_win_ci(env, cwd=str(self.root), python_exe="mock-py")
+        self.assertEqual(rc, 0)
+        self.assertNotIn("ZAN_PREBUILT_UPDATER_BIN", lane_b_env)
+        self.assertNotIn("ZAN_PREBUILT_UPDATER_READY_FILE", lane_b_env)
+
+    def _run_deferred_pool(self, tasks, ready_file: Path, *, workers: int = 3):
+        started: list[str] = []
+        lock = threading.Lock()
+        first_batch = threading.Event()
+        release = threading.Event()
+
+        def fake_runner(cmds):
+            with lock:
+                started.append(cmds[0][0])
+                if len(started) >= min(workers, len(tasks) - 1):
+                    first_batch.set()
+            release.wait(timeout=5.0)
+            return 0, f"ok {cmds[0][0]}\n", 0.01
+
+        box: dict[str, object] = {}
+
+        def run_pool():
+            box["out"] = execute_tasks(
+                tasks, workers=workers, updater_ready_file=str(ready_file), poll_interval=0.02, runner=fake_runner,
+            )
+
+        t = threading.Thread(target=run_pool)
+        t.start()
+        return t, started, lock, first_batch, release, box
+
+    def test_win_tests_defer_updater_parity_until_ready_ok(self):
+        ready_file = self.root / "updater_ready"
+        names = ["updater_wire_parity_test.py", "a_test.py", "b_test.py", "c_test.py", "d_test.py"]
+        tasks = [(n, n, [[n]]) for n in names]
+        t, started, lock, first_batch, release, box = self._run_deferred_pool(tasks, ready_file)
+        self.assertTrue(first_batch.wait(timeout=5.0))
+        threading.Event().wait(0.1)
+        with lock:
+            # The other harnesses fill every slot at once; the updater one waits for the prebuild.
+            self.assertEqual(started, ["a_test.py", "b_test.py", "c_test.py"])
+        ready_file.write_text("ok\n", encoding="utf-8")
+        threading.Event().wait(0.1)
+        release.set()
+        t.join(timeout=5.0)
+        self.assertFalse(t.is_alive())
+        completed, _ = box["out"]
+        self.assertEqual(set(completed), set(names))
+        self.assertEqual(completed["updater_wire_parity_test.py"][0], 0)
+
+        # Once ready, it jumps ahead of everything still queued (one slot, so the start order is the queue order).
+        ready_file.unlink()
+        t, started, lock, first_batch, release, box = self._run_deferred_pool(tasks, ready_file, workers=1)
+        self.assertTrue(first_batch.wait(timeout=5.0))
+        ready_file.write_text("ok\n", encoding="utf-8")
+        threading.Event().wait(0.1)
+        release.set()
+        t.join(timeout=5.0)
+        self.assertFalse(t.is_alive())
+        self.assertEqual(started, ["a_test.py", "updater_wire_parity_test.py", "b_test.py", "c_test.py", "d_test.py"])
+
+    def test_win_tests_updater_parity_fails_closed_when_prebuild_failed(self):
+        ready_file = self.root / "updater_ready"
+        names = ["updater_wire_parity_test.py", "a_test.py", "b_test.py"]
+        tasks = [(n, n, [[n]]) for n in names]
+        t, started, lock, first_batch, release, box = self._run_deferred_pool(tasks, ready_file)
+        self.assertTrue(first_batch.wait(timeout=5.0))
+        ready_file.write_text("fail\n", encoding="utf-8")
+        release.set()
+        t.join(timeout=5.0)
+        self.assertFalse(t.is_alive(), "must not hang once the prebuild failed")
+        self.assertNotIn("updater_wire_parity_test.py", started)
+        completed, _ = box["out"]
+        self.assertEqual(completed["updater_wire_parity_test.py"], (1, "skipped: prebuild_updater failed\n", 0.0))
+        self.assertEqual(completed["a_test.py"][0], 0)
+
+    def test_win_tests_waits_for_ready_file_with_nothing_else_in_flight(self):
+        ready_file = self.root / "updater_ready"
+        tasks = [("updater_wire_parity_test.py", "ui/scripts/updater_wire_parity_test.py", [["upd"]])]
+        started: list[str] = []
+        box: dict[str, object] = {}
+
+        def fake_runner(cmds):
+            started.append(cmds[0][0])
+            return 0, "ok\n", 0.01
+
+        def run_pool():
+            box["out"] = execute_tasks(
+                tasks, workers=3, updater_ready_file=str(ready_file), poll_interval=0.02, runner=fake_runner,
+            )
+
+        t = threading.Thread(target=run_pool)
+        t.start()
+        threading.Event().wait(0.15)
+        self.assertTrue(t.is_alive(), "must keep waiting for the ready file, never return with the task unrun")
+        self.assertEqual(started, [])
+        ready_file.write_text("ok\n", encoding="utf-8")
+        t.join(timeout=5.0)
+        self.assertFalse(t.is_alive())
+        self.assertEqual(started, ["upd"])
+        self.assertEqual(box["out"][0]["updater_wire_parity_test.py"][0], 0)
+
+    def test_win_tests_without_ready_file_run_updater_parity_first(self):
+        names = ["updater_wire_parity_test.py", "a_test.py"]
+        started: list[str] = []
+        completed, _ = execute_tasks(
+            [(n, n, [[n]]) for n in names], workers=1, runner=lambda cmds: (started.append(cmds[0][0]), (0, "", 0.0))[1],
+        )
+        self.assertEqual(started, names)
+        self.assertEqual(set(completed), set(names))
 
     def test_updater_parity_prebuilt_binary(self):
         prebuilt = updater_wire_parity_test.prebuilt_updater_bin

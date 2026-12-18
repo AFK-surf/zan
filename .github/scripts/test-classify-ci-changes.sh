@@ -642,9 +642,9 @@ for job, m_job, slot, tc, sep, pionc in (
         sys.exit(f"ci.yml {job} must save its packed Pion CAS on main only, under the key it restored")
     prune = [s for s in steps if "sh .github/scripts/ci-prune-caches.sh" in s]
     if (len(prune) != 1 or f' 2 "{prefix}${{{tc}}}-"\n' not in prune[0]
-            or "steps.pion-cas-save.outcome == 'success'" not in prune[0]
-            or "PRUNE_DRY_RUN: ${{ github.ref != 'refs/heads/main' && '1' || '0' }}" not in prune[0]):
-        sys.exit(f"ci.yml {job} must prune its Pion CAS slot to main's newest 2 after a save (a dry run elsewhere)")
+            or "        if: steps.pion-cas-save.outcome == 'success'\n" not in prune[0]
+            or "github.event_name" in prune[0] or "PRUNE_DRY_RUN" in prune[0]):
+        sys.exit(f"ci.yml {job} must prune its Pion CAS slot to main's newest 2 only after main saved it")
 
 # every Pion CAS save in ci.yml is main's alone: a pull request or a merge group never writes a CAS snapshot
 for m_save in re.finditer(r"(?m)^      - name: .*\n(?:        .*\n)*?        uses: actions/cache/save@v4\n(?:          .*\n)*", text):

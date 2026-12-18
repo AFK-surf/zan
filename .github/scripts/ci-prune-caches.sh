@@ -15,7 +15,7 @@
 #
 # Environment: GH_TOKEN (actions: write on main), GITHUB_REPOSITORY, GITHUB_REF. It deletes only when GITHUB_REF is
 # refs/heads/main, without --dry-run and PRUNE_DRY_RUN=1; anywhere else (pull requests, tags) it only lists what it
-# would delete, so pull requests exercise it on every runner OS with no writes. Before each `gh` call it stops once
+# would delete (ci.yml calls it only after main saved a fresh snapshot). Before each `gh` call it stops once
 # fewer than 4 s are left before <deadline-epoch>, and caps the call at PRUNE_CALL_TIMEOUT seconds (default 8) or
 # the time left minus 2 s. It always exits 0: a failing or hanging `gh` can never fail or stall the job. POSIX sh
 # (Linux, macOS, and Git Bash on Windows; macOS runners have no coreutils `timeout`).
