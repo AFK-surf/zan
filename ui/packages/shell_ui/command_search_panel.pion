@@ -2,7 +2,7 @@
 ///|
 ///| Both are built from the one palette shared with the address palette in `shell_frame.pion`
 ///| (`shell_palette_panel`, `shell_palette_w` / `shell_palette_left` / `shell_palette_top`, `cmd_field_row`):
-///| one layer of `lg` glass (radius 20, solid card, SP_6 in), `SHELL_PALETTE_W` wide and centered over the page
+///| one opaque card (`shell_palette_ground`, no glass: see `shell_palette_panel`), `SHELL_PALETTE_W` wide and centered over the page
 ///| column, no dimming, a 48pt frameless field, then keyed rows (min 40pt, 24pt tile, title + quiet subtitle on
 ///| one line) grouped under quiet sentence-case captions, and a footer of keycap hints.
 ///|
@@ -792,19 +792,16 @@ pub fn shell_centered_palette_left(column_left : Double, column_w : Double) -> D
   column_left + (column_w - shell_centered_palette_w(column_w)) / 2.0
 }
 
-///| Solid-mode fallback ground of the palette card (`shell_palette_panel`): opaque white, opaque #1A1A1A in dark.
+///| Ground of the palette card (`shell_palette_panel`): opaque white, opaque #1A1A1A in dark.
 pub fn shell_palette_ground(dark : Bool) -> Int64 {
   if dark { 0x1A1A1AFFL } else { 0xFFFFFFFFL }
 }
 
-///| Subtle translucent frosted-glass tint for the palette card (~85% opaque white / #1E1E1E).
-pub fn shell_palette_glass_tint(dark : Bool) -> Int64 {
-  if dark { 0x1E1E1ED9L } else { 0xFFFFFFD9L }
-}
-
-///| The one palette surface: a single-layer frosted glass card (`lg::liquid_dialog_shell_node`, subtle translucent
-///| veil via `shell_palette_glass_tint`, solid fallback `shell_palette_ground` under reduced transparency) with
-///| `shell_float_rim`, `width_by` wide and `radius` corners.
+///| The one palette surface: a card of Zen's floating URL bar colors (white, #1A1A1A) with `shell_float_rim`,
+///| `width_by` wide and `radius` corners. No glass: every palette (address, New Tab, Command Bar, Tab Search) is this.
+///| Fully opaque (`shell_palette_ground`): the palettes are drawn in the overlay window (`ZanOverlayWidget`), whose
+///| canvas clears to transparent, so glass there has no page under it to blur; its veil over that empty canvas paints
+///| a flat grey card (#DADADA from an 85% white tint) on light pages instead of a frosted one.
 ///| `rests` and `enters`: where its top left is in the window and how it comes in, for its rim (`shell_float_rim`).
 ///| `halo`: the address popover's deep soft halo (`address_popover_halo`) in place of the rim's, and no hairline under
 ///| its field (`shell_palette_rule`).
@@ -819,7 +816,6 @@ pub fn shell_palette_panel(
   dark_by? : () -> Bool,
   enters? : () -> (Double, Double, Double),
   halo~ : Bool = false,
-  frosted~ : Bool = false,
   deep~ : Bool = false,
 ) -> view::View {
   let eff_dark = match dark_by {
@@ -847,45 +843,22 @@ pub fn shell_palette_panel(
   }
   let mut card_out : Option[view::View] = None
   let build_card = fn(host : view::View) -> Unit {
-    let card = if frosted {
-      lg::liquid_dialog_shell_node(
-        host,
-        radius=radius,
-        solid=fn() { shell_palette_ground(eff_dark()) },
-        tint_light=shell_palette_glass_tint(false),
-        tint_dark=shell_palette_glass_tint(true),
-        fn(card : view::View) -> Unit {
-          if halo {
-            palette_in_popover.provide_is(card, true)
-          }
-          let _ = card
-          .width(view::Live::By(fn() { Some(width_by()) }))
-          .gap(view::Live::Is(SP_0))
-          match outer {
-            Some(f) => f(card)
-            None => ()
-          }
-          body(card)
-        },
-      )
-    } else {
-      host.box(fn(card : view::View) -> Unit {
-        if halo {
-          palette_in_popover.provide_is(card, true)
-        }
-        let _ = card
-        .width(view::Live::By(fn() { Some(width_by()) }))
-        .radius(view::Live::Is(radius))
-        .clips(view::Live::Is(true))
-        .gap(view::Live::Is(SP_0))
-        .ground(view::Live::By(fn() { shell_palette_ground(eff_dark()) }))
-        match outer {
-          Some(f) => f(card)
-          None => ()
-        }
-        body(card)
-      })
-    }
+    let card = host.box(fn(card : view::View) -> Unit {
+      if halo {
+        palette_in_popover.provide_is(card, true)
+      }
+      let _ = card
+      .width(view::Live::By(fn() { Some(width_by()) }))
+      .radius(view::Live::Is(radius))
+      .clips(view::Live::Is(true))
+      .gap(view::Live::Is(SP_0))
+      .ground(view::Live::By(fn() { shell_palette_ground(eff_dark()) }))
+      match outer {
+        Some(f) => f(card)
+        None => ()
+      }
+      body(card)
+    })
     if card_observer.untracked(card) is Some(observer) {
       (observer.card)(card, rests, false, halo)
     }

@@ -39,7 +39,7 @@ test "Address and New Tab palettes center on the whole window, command and tab s
         let radius = if address { 15.0 } else { 12.0 }
         let mut found = false
         for card in t.drawn() {
-          if (card.glass is Some(_) || card.ground == 0xFFFFFFFFL) && card.w > 100.0 {
+          if card.ground == 0xFFFFFFFFL && card.w > 100.0 {
             debug_assert(card.w > expected - 0.1 && card.w < expected + 0.1 && card.x > left - 0.1 && card.x < left + 0.1 && card.radius == radius, "\{mode} at \{width}: x=\{card.x} w=\{card.w} r=\{card.radius}")
             found = true
           }
@@ -73,7 +73,7 @@ test "Cmd+T palette: its center is the whole window's beside a left sidebar, a r
         t.run_for(250.0)
         let mut found = false
         for card in t.drawn() {
-          if card.glass is Some(_) && card.w > 100.0 {
+          if card.ground == 0xFFFFFFFFL && card.w > 100.0 {
             let center = card.x + card.w / 2.0
             debug_assert((center - (cl + cw / 2.0)).abs() < 0.1, "\{intent} \{width} {\{snap}}: palette center \{center}, column center \{cl + cw / 2.0}")
             debug_assert((card.w - ag_palette_w(cw)).abs() < 0.1 && card.x >= cl && card.x + card.w <= cl + cw, "\{intent} \{width} {\{snap}}: inside the column (x=\{card.x} w=\{card.w})")

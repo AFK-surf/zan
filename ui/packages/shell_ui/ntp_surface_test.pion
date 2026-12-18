@@ -319,7 +319,7 @@ test "shell_ui zero-global-theme: Settings pane+shadow, sidebar mount isolation,
         let side = i
         let _ = root.box(fn(branch : view::View) -> Unit {
           lg::provide_dark_by(branch, fn() { Some(if side == 0 { !flip.get() } else { flip.get() }) })
-          let _ = shell_palette_panel(branch, fn() { 176.0 }, rests=fn() { (0.0, 0.0) }, frosted=true, fn(card : view::View) -> Unit {
+          let _ = shell_palette_panel(branch, fn() { 176.0 }, rests=fn() { (0.0, 0.0) }, fn(card : view::View) -> Unit {
             let _ = card.height(view::Live::Is(Some(80.0)))
             shell_palette_rule(card)
           })
@@ -333,8 +333,8 @@ test "shell_ui zero-global-theme: Settings pane+shadow, sidebar mount isolation,
       let mut lr = 0L
       let mut rr = 0L
       for d in t_sib.drawn() {
-        if d.glass is Some(g) && (g.tint == shell_palette_glass_tint(true) || g.tint == shell_palette_glass_tint(false)) {
-          if d.x < 100.0 { lp = g.tint } else { rp = g.tint }
+        if d.w == 176.0 && (d.ground == shell_palette_ground(true) || d.ground == shell_palette_ground(false)) {
+          if d.x < 100.0 { lp = d.ground } else { rp = d.ground }
         }
         if d.w > 100.0 && d.h == 1.0 {
           if d.x < 100.0 { lr = d.ground } else { rr = d.ground }
@@ -350,8 +350,8 @@ test "shell_ui zero-global-theme: Settings pane+shadow, sidebar mount isolation,
     t_sib.dispose()
     lg::set_dark(None)
     debug_assert(
-      sib_before == (shell_palette_glass_tint(true), shell_palette_glass_tint(false), 0xFFFFFF14L, 0x00000012L) &&
-        sib_flipped == (shell_palette_glass_tint(false), shell_palette_glass_tint(true), 0x00000012L, 0xFFFFFF14L) &&
+      sib_before == (0x1A1A1AFFL, 0xFFFFFFFFL, 0xFFFFFF14L, 0x00000012L) &&
+        sib_flipped == (0xFFFFFFFFL, 0x1A1A1AFFL, 0x00000012L, 0xFFFFFF14L) &&
         sib_after == sib_flipped,
       "sibling palette panels/rules with omitted dark_by must follow lg::provide_dark_by and ignore global lg::set_dark",
     )
@@ -367,7 +367,7 @@ test "shell_ui zero-global-theme: Settings pane+shadow, sidebar mount isolation,
           if side == 0 {
             lg::provide_dark(branch, Some(false))
           }
-          let _ = shell_palette_panel(branch, fn() { 176.0 }, rests=fn() { (0.0, 0.0) }, dark_by=fn() { if side == 0 { !flip2.get() } else { flip2.get() } }, frosted=true, fn(card : view::View) -> Unit {
+          let _ = shell_palette_panel(branch, fn() { 176.0 }, rests=fn() { (0.0, 0.0) }, dark_by=fn() { if side == 0 { !flip2.get() } else { flip2.get() } }, fn(card : view::View) -> Unit {
             let _ = card.height(view::Live::Is(Some(80.0)))
             shell_palette_rule(card)
           })
@@ -381,8 +381,8 @@ test "shell_ui zero-global-theme: Settings pane+shadow, sidebar mount isolation,
       let mut lr = 0L
       let mut rr = 0L
       for d in t_exp.drawn() {
-        if d.glass is Some(g) && (g.tint == shell_palette_glass_tint(true) || g.tint == shell_palette_glass_tint(false)) {
-          if d.x < 100.0 { lp = g.tint } else { rp = g.tint }
+        if d.w == 176.0 && (d.ground == shell_palette_ground(true) || d.ground == shell_palette_ground(false)) {
+          if d.x < 100.0 { lp = d.ground } else { rp = d.ground }
         }
         if d.w > 100.0 && d.h == 1.0 {
           if d.x < 100.0 { lr = d.ground } else { rr = d.ground }
@@ -398,8 +398,8 @@ test "shell_ui zero-global-theme: Settings pane+shadow, sidebar mount isolation,
     t_exp.dispose()
     lg::set_dark(None)
     debug_assert(
-      exp_before == (shell_palette_glass_tint(true), shell_palette_glass_tint(false), 0xFFFFFF14L, 0x00000012L) &&
-        exp_flipped == (shell_palette_glass_tint(false), shell_palette_glass_tint(true), 0x00000012L, 0xFFFFFF14L) &&
+      exp_before == (0x1A1A1AFFL, 0xFFFFFFFFL, 0xFFFFFF14L, 0x00000012L) &&
+        exp_flipped == (0xFFFFFFFFL, 0x1A1A1AFFL, 0x00000012L, 0xFFFFFF14L) &&
         exp_after == exp_flipped,
       "explicit dark_by on shell_palette_panel must provide dark theme to default child controls",
     )

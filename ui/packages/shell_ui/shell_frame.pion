@@ -5312,7 +5312,6 @@ pub fn build_omnibox_palette(
             enters=rise,
             radius=if anchored { ADDRESS_POPOVER_RADIUS } else { SHELL_PALETTE_CENTERED_RADIUS },
             halo=anchored,
-            frosted=true,
             deep=!anchored,
             dark_by=model.dark,
             outer=fn(glass : view::View) -> Unit {
