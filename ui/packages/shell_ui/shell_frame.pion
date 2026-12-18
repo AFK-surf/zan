@@ -339,9 +339,6 @@ let TAB_CLOSE_MS : Double = 100.0
 ///| The curve both take (CSS `ease-out`).
 let tab_way_ease : (Double) -> Double = motion::cubic_bezier(0.0, 0.0, 0.58, 1.0)
 
-///| How long a tab's close X takes to draw itself in as it shows (Zen's 0.12s `rotate` / `width` transition): ms.
-let TAB_X_IN_MS : Double = 120.0
-
 ///| A folder's chevron turned open: a quarter turn (radians), right to down.
 let FOLDER_CHEVRON_TURN : Double = 1.5707963267948966
 
@@ -2321,14 +2318,6 @@ fn build_tab_row_by(
           // (its hover wash on and off at once, as Zen's `.tab-close-button`, which has no transition)
           let face_t = fn() -> Double { if btn.hovered() || btn.pressed() { 1.0 } else { 0.0 } }
           let down_t = shell_fade(cb, fn() { btn.pressed() }, duration_ms=MO_KEY_MS)
-          // Zen's X draws itself in as it shows (`@starting-style`): its strokes from flat and 12pt long to crossed at
-          // 45 degrees and 15pt, over 120ms on CSS `ease` (`vertical-tabs.css` `.tab-close-button::before/::after`).
-          // (shown as a drag lets go over the row, it is there at once: the row came to the pointer, not it to the row)
-          let reduced = signals::untracked(ui::reduced_motion) || cb.cause_at() - dr.ended_at.v < MO_LAND_MS + 2.0 * MO_KEY_MS
-          let x_in = motion::NodeWay::new(if reduced { 1.0 } else { 0.0 })
-          if !reduced {
-            x_in.go(cb, 1.0, shell_spec(TAB_X_IN_MS, ease=shell_ease()))
-          }
           // 32pt wide to the row's trailing edge: Zen's 24pt button, its corner concentric with the wash 6pt round it,
           // its middle 18pt in from the wash's end.
           let _ = cb
@@ -2349,17 +2338,14 @@ fn build_tab_row_by(
               lg::alpha(shell_frame_ink(model.dark()), 0.10 * face_t() + 0.10 * down_t())
             }))
             .lines(view::Live::By(fn() {
-              // Hover close glyph (Zen's 1.5pt crossed X): unloads live pinned tabs via CloseTab policy; Reset Pinned Tab lives in the pinned context menu.
+              // Hover close glyph (1.5pt crossed X, 15pt strokes at 45 degrees, shown whole with no enter animation):
+              // unloads live pinned tabs via CloseTab policy; Reset Pinned Tab lives in the pinned context menu.
               let _ = row_pinned_c.get()
               let ink = shell_frame_ink(model.dark())
-              let k = x_in.shown(face)
-              let turn = 0.7853981633974483 * k
-              let half = (12.0 + 3.0 * k) * 0.5
-              let dx = half * turn.cos()
-              let dy = half * turn.sin()
+              let half_arm = 5.303300858899107
               [
-                paint::line([(12.0 - dx, 12.0 - dy), (12.0 + dx, 12.0 + dy)], width=1.5, color=ink),
-                paint::line([(12.0 + dx, 12.0 - dy), (12.0 - dx, 12.0 + dy)], width=1.5, color=ink),
+                paint::line([(12.0 - half_arm, 12.0 - half_arm), (12.0 + half_arm, 12.0 + half_arm)], width=1.5, color=ink),
+                paint::line([(12.0 + half_arm, 12.0 - half_arm), (12.0 - half_arm, 12.0 + half_arm)], width=1.5, color=ink),
               ]
             }))
             shell_press(face, fn() { btn.pressed() })
