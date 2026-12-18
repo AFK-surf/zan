@@ -20,6 +20,8 @@ fn ntp_test_model(
       accent_rgba: 0xB58A70FFL,
       theme: proto::space_theme_unset(),
       icon: "",
+      profile: "",
+      shortcut: "",
     },
   ]
   ShellModel::{
@@ -423,7 +425,7 @@ test "ntp surface: a 2- and 3-point Space theme under a hidden, floating or righ
       let theme = proto::SpaceTheme::{ points: picked, mode: proto::SpaceThemeMode::Auto, grain: 0.4, intensity: 0.8 }
       let model = ShellModel::{
         ..base,
-        spaces: fn() { [ShellSpaceItem::{ id: "sp-work", name: "Work", accent_rgba: 0x6B8CFFFFL, theme, icon: "" }] },
+        spaces: fn() { [ShellSpaceItem::{ id: "sp-work", name: "Work", accent_rgba: 0x6B8CFFFFL, theme, icon: "", profile: "", shortcut: "" }] },
       }
       debug_assert(shell_space_frame_stops(model).length() == n, "theme gives \{n} stops")
       let t = ui::Tester::tree(

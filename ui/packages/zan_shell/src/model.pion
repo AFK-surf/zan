@@ -106,6 +106,8 @@ pub struct SpaceItem {
   pub theme : proto::SpaceTheme
   ///| Its icon (`createSpace`): "icon:<name>" or an emoji; "" for none.
   pub icon : String
+  ///| The keys the host binds to go to it (`⌃4`, `Ctrl+4`), as its tip shows them; "" where it binds none.
+  pub shortcut : String
 }
 
 #derive(Eq)
@@ -664,10 +666,12 @@ fn sj_parse_spaces(j : SnapJson) -> Array[SpaceItem] {
       let mut raw_pid = ""
       let mut theme = proto::space_theme_unset()
       let mut icon = ""
+      let mut shortcut = ""
       while sj_next_key(j) {
         if sj_key_eq(j, "id") { sid = sj_read_str(j, "") }
         else if sj_key_eq(j, "icon") { icon = sj_read_str(j, "") }
         else if sj_key_eq(j, "name") { sname = sj_read_str(j, "") }
+        else if sj_key_eq(j, "shortcut") { shortcut = sj_read_str(j, "") }
         else if sj_key_eq(j, "profileId") { raw_pid = sj_read_str(j, "") }
         else if sj_key_eq(j, "theme") { theme = sj_parse_space_theme(j) }
         else { sj_skip(j) }
@@ -679,6 +683,7 @@ fn sj_parse_spaces(j : SnapJson) -> Array[SpaceItem] {
           profile_id: if raw_pid != "" { raw_pid } else { "Default" },
           theme,
           icon,
+          shortcut,
         })
       }
     }
@@ -2283,7 +2288,7 @@ pub fn SidebarStore::space_signal(self : SidebarStore, sid : String) -> signals:
   match self.space_signals.get(sid) {
     Some(sig) => sig
     None => {
-      let sig = signals::signal(SpaceItem::{ id: sid, name: sid, profile_id: "", theme: proto::space_theme_unset(), icon: "" })
+      let sig = signals::signal(SpaceItem::{ id: sid, name: sid, profile_id: "", theme: proto::space_theme_unset(), icon: "", shortcut: "" })
       self.space_signals[sid] = sig
       sig
     }
@@ -2313,6 +2318,17 @@ pub fn SidebarStore::profile_signal(self : SidebarStore, pid : String) -> signal
       sig
     }
   }
+}
+
+///| The name of the Profile `pid` as the host last gave it, "" where it gave none of that id (read where it is
+///| drawn: a Profile renamed is drawn renamed).
+pub fn SidebarStore::profile_name_of(self : SidebarStore, pid : String) -> String {
+  for id in self.profile_ids.get() {
+    if id == pid {
+      return self.profile_signal(pid).get().name
+    }
+  }
+  ""
 }
 
 pub fn SidebarStore::folder_signal(self : SidebarStore, fid : String) -> signals::Signal[FolderItem] {

@@ -364,12 +364,16 @@ pub struct ShellSpaceItem {
   pub theme : proto::SpaceTheme
   ///| The Space's icon beside its name: "icon:<name>" (one of `SHELL_SPACE_ICONS`) or an emoji; "" for none.
   pub icon : String
+  ///| Its Profile's name, as its tip says it; "" where it is not known.
+  pub profile : String
+  ///| The keys that go to it, as the host binds them (`⌃4`, `Ctrl+4`); "" where it has none.
+  pub shortcut : String
 }
 
 pub impl Eq for ShellSpaceItem {
   fn equal(self : ShellSpaceItem, other : ShellSpaceItem) -> Bool {
     self.id == other.id && self.name == other.name && self.accent_rgba == other.accent_rgba && self.theme.same(other.theme) &&
-    self.icon == other.icon
+    self.icon == other.icon && self.profile == other.profile && self.shortcut == other.shortcut
   }
 }
 

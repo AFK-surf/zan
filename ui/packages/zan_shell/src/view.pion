@@ -277,6 +277,8 @@ pub fn zan_store_to_shell_model(
         // A theme a person kept wins; else an empty set of points marks the automatic Paper appearance.
         theme: if !sp.theme.is_unset() { sp.theme } else if idx == 0 { proto::SpaceTheme::{ ..theme, points: [] } } else { theme },
         icon: sp.icon,
+        profile: store.profile_name_of(sp.profile_id),
+        shortcut: sp.shortcut,
       })
       idx = idx + 1
     }
@@ -288,6 +290,8 @@ pub fn zan_store_to_shell_model(
         accent_rgba: accent,
         theme: proto::SpaceTheme::{ ..theme, points: [] },
         icon: "",
+        profile: "",
+        shortcut: "",
       })
     }
     out

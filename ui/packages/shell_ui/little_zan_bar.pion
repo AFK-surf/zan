@@ -132,7 +132,7 @@ pub struct LittleZanFrame {
 
 pub fn little_zan_frame(s : LittleZanState) -> LittleZanFrame {
   let sp = little_zan_target_space(s)
-  let item = ShellSpaceItem::{ id: sp.id, name: sp.name, accent_rgba: sp.accent_rgba, theme: sp.theme, icon: sp.icon }
+  let item = ShellSpaceItem::{ id: sp.id, name: sp.name, accent_rgba: sp.accent_rgba, theme: sp.theme, icon: sp.icon, profile: "", shortcut: "" }
   let theme = st_theme_of_item(item)
   let dark = match theme.mode {
     proto::SpaceThemeMode::Light => false

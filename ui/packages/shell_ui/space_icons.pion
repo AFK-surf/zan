@@ -209,7 +209,8 @@ fn space_active_index(model : ShellModel) -> Int {
   -1
 }
 
-///| The Spaces' tips: one at a time, beside the icon the pointer rests on (or the keyboard is on), its Space's name.
+///| The Spaces' tips: one at a time, beside the icon the pointer rests on (or the keyboard is on): its Space's name,
+///| the Profile it is of and the keys that go to it, as Arc's Space bar says them (space_tip_card).
 ///| Suppressed in compact dot-icon mode (matching Arc, which never shows tooltips on the dot strip).
 struct SpaceTips {
   group : headless::TooltipGroup[String]
@@ -226,6 +227,113 @@ fn space_tips_new() -> SpaceTips {
     anchors: signals::ref_new([]),
     enabled: fn() { true },
   }
+}
+
+///| The widest a Space's tip is, and the narrowest that still says its Profile (narrower, the name and the keys
+///| only: a sidebar at its narrowest has no room for the three).
+pub let SPACE_TIP_MAX_W : Double = 280.0
+pub let SPACE_TIP_PROFILE_MIN_W : Double = 200.0
+
+///| The widest a Profile's name is in a tip (cut with an ellipsis past it), and how tall a key's cap and the
+///| Profile's capsule are (a lone key's cap a rounded square of it).
+let space_tip_profile_w : Double = 80.0
+let space_tip_cap : Double = SP_20
+
+///| The rim of a key's cap, and its side seen under its face as Arc draws it: the rim's own line 1pt thicker along
+///| the foot (the cap's shape 1pt down in the rim's ink, crisp), no shadow round it.
+fn space_tip_cap_rim(dark : Bool) -> (Double, Int64) {
+  (lg::hairline_w, if dark { 0xFFFFFF38L } else { 0x0E161E38L })
+}
+
+fn space_tip_cap_side(dark : Bool) -> (Double, Double, Int64) {
+  // INFRA-WORKAROUND(invar): View::shadow reads a 0 sigma as no shadow, so a crisp one asks for 0.1 (which the
+  // renderers draw at their 0.25pt floor); exit: Invar draws a shadow of 0 sigma and a non-zero dy (in its backlog,
+  // agreed with its maintainer 2026-12-18), then this is (0.0, 1.0, ...)
+  (0.1, 1.0, space_tip_cap_rim(dark).1)
+}
+
+///| A Space's tip in `b`, as Arc's Space bar draws one: the name (cut with an ellipsis where `room()` is short),
+///| the keys that go to it, a cap each (none where `caps()` is empty), then its Profile in a quiet capsule (a
+///| person's glyph and the name; none where `profile()` is "" or `room()` is under SPACE_TIP_PROFILE_MIN_W). The
+///| window's tooltip glass, a capsule as its tips are; the Profile's capsule ends it 6pt in all round, concentric
+///| with the capsule's end, the keys' square caps clear of that end.
+fn space_tip_card(
+  b : view::View,
+  name : () -> String,
+  profile : () -> String,
+  caps : () -> Array[String],
+  room : () -> Double,
+  dark : () -> Bool,
+) -> Unit {
+  let has_caps = fn() -> Bool { caps().length() > 0 }
+  let has_profile = fn() -> Bool { profile() != "" && room() >= SPACE_TIP_PROFILE_MIN_W }
+  let _ = b.box(fn(card : view::View) -> Unit {
+    let _ = card
+    .row(view::Live::Is(true))
+    .lines_up(view::Live::Is(Some(view::Along::Middle)))
+    .gap(view::Live::Is(SP_8))
+    .height(view::Live::Is(Some(SP_32)))
+    .max_width(view::Live::By(fn() { Some(room()) }))
+    // (the Profile's capsule ends the card 6pt in, as it stands above and below; the keys' square caps end it clear
+    // of its round end, the name alone at the tooltip's 12pt)
+    .padding(view::Live::By(fn() { (SP_12, SP_0, if has_profile() { SP_6 } else if has_caps() { SP_16 } else { SP_12 }, SP_0) }))
+    let _ = lg::liquid_tooltip_surface_decorate(card, radius=SP_16, shadow=fn() { shell_popover_shadow(dark(), room=SP_8) })
+    .shadow_outside(view::Live::Is(true))
+    let _ = card.box(fn(nw : view::View) -> Unit {
+      let _ = nw.shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(SP_0))).clips(view::Live::Is(true)).points(view::Live::Is(false))
+      let _ = <ui::Text in={nw} size={TX_BODY} weight={500} lines={1} color_by=>{lg::surface_for(dark()).ink} text_by=>{name()} />.allow_ellipsis(true)
+    })
+    card.show(has_caps, fn(keys : view::View) -> Unit {
+      let _ = keys.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(SP_2)).rigid().points(view::Live::Is(false))
+      keys.each(
+        fn() {
+          let out : Array[(Int, String)] = []
+          let all = caps()
+          for i in 0..<all.length() {
+            out.push((i, all[i]))
+          }
+          out
+        },
+        fn(c : (Int, String)) -> String { "\{c.0}" },
+        fn(slot : view::View, cap : signals::Signal[(Int, String)]) -> Unit {
+          let _ = slot
+          .height(view::Live::Is(Some(space_tip_cap)))
+          .min_width(view::Live::Is(Some(space_tip_cap)))
+          .padding(view::Live::Is((SP_6, SP_0, SP_6, SP_0)))
+          .radius(view::Live::Is(SP_6))
+          .rigid()
+          .center()
+          .points(view::Live::Is(false))
+          // (a key standing off the tip, as Arc's do: a raised face in a hairline rim, its side seen under it)
+          .ground(view::Live::By(fn() { shell_wash_strong(dark()) }))
+          .edge(view::Live::By(fn() { space_tip_cap_rim(dark()) }))
+          .shadow(view::Live::By(fn() { space_tip_cap_side(dark()) }))
+          .shadow_outside(view::Live::Is(true))
+          let _ = <ui::Text in={slot} size={TX_FOOTNOTE} weight={500} color_by=>{lg::surface_for(dark()).ink_secondary} text_by=>{cap.get().1} />
+        },
+      )
+    })
+    card.show(has_profile, fn(pill : view::View) -> Unit {
+      let _ = pill
+      .row(view::Live::Is(true))
+      .lines_up(view::Live::Is(Some(view::Along::Middle)))
+      .gap(view::Live::Is(SP_4))
+      .height(view::Live::Is(Some(space_tip_cap)))
+      .padding(view::Live::Is((SP_6, SP_0, SP_8, SP_0)))
+      .radius(view::Live::Is(space_tip_cap / 2.0))
+      .rigid()
+      .points(view::Live::Is(false))
+      .ground(view::Live::By(fn() { shell_wash(dark()) }))
+      // (the glyph's line between its own and the medium name's beside it, the glyph half a point down: centred on
+      // the name's capitals, not on its line)
+      let _ = shell_icon(pill, ICON_USER, size=IC_SM, color_by=fn() { lg::surface_for(dark()).ink_secondary }, weight=icons::IconWeight::Medium)
+      .offset(view::Live::Is((0.0, 0.5)))
+      let _ = pill.box(fn(pw : view::View) -> Unit {
+        let _ = pw.max_width(view::Live::Is(Some(space_tip_profile_w))).clips(view::Live::Is(true)).points(view::Live::Is(false))
+        let _ = <ui::Text in={pw} size={TX_FOOTNOTE} weight={500} lines={1} color_by=>{lg::surface_for(dark()).ink_secondary} text_by=>{profile()} />.allow_ellipsis(true)
+      })
+    })
+  })
 }
 
 ///| `node` shows the name of the Space `id` as its tip.
@@ -256,21 +364,23 @@ fn SpaceTips::layer(self : SpaceTips, parent : view::View, model : ShellModel, s
       for a in self.anchors.v {
         if a.0 == id && a.1.alive() {
           let anchor = a.1.id()
-          let name = fn() -> String {
+          let item = fn() -> Option[ShellSpaceItem] {
             for s in model.spaces() {
               if s.id == id {
-                return s.name
+                return Some(s)
               }
             }
-            ""
+            None
           }
+          let name = fn() -> String { match item() { Some(s) => s.name, None => "" } }
+          let profile = fn() -> String { match item() { Some(s) => s.profile.trim(), None => "" } }
+          let caps = fn() -> Array[String] { match item() { Some(s) => shell_shortcut_caps(s.shortcut), None => [] } }
           let _ = headless::tooltip_bubble(v, name, fn(b : view::View) -> Unit {
             let _ = b.beside(anchor, side=side, along=view::Along::Middle, offset=SP_6, padding=SP_8).points(view::Live::Is(false))
             // (inside the sidebar, whatever its width and the name's: as wide as it leaves, its shadow the menus'
             // tight one, drawn whole in the 8pt round it)
-            let _ = lg::liquid_tooltip_bubble_node(b, name)
-            .max_width(view::Live::By(fn() { Some(dmath::clamp(b.window_w() - trailing_seam() - SP_16, SP_32, 240.0)) }))
-            .shadow(view::Live::By(fn() { shell_popover_shadow(model.dark(), room=SP_8) }))
+            let room = fn() -> Double { dmath::clamp(b.window_w() - trailing_seam() - SP_16, SP_32, SPACE_TIP_MAX_W) }
+            space_tip_card(b, name, profile, caps, room, fn() { model.dark() })
           })
           return
         }
