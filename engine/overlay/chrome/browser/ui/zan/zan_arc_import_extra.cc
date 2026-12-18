@@ -505,7 +505,7 @@ void ZanArcImport::AfterCore(ReplyCallback reply, bool ok, const base::Value& re
   SetProgress("history", "running");
   if (!base::ThreadPool::PostTaskAndReplyWithResult(
           FROM_HERE, {base::MayBlock(), base::TaskPriority::USER_VISIBLE, base::TaskShutdownBehavior::SKIP_ON_SHUTDOWN},
-          base::BindOnce(&ReadHistory, run_source_, run_root_, run_profile_dir_),
+          base::BindOnce(&ReadHistory, run_source_.get(), run_root_, run_profile_dir_),
           base::BindOnce(&ZanArcImport::Store, weak_factory_.GetWeakPtr()))) {
     Stored(0, "history_unavailable");
   }

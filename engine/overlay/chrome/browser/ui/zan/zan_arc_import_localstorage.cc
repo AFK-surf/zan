@@ -18,6 +18,7 @@
 #include "base/files/scoped_temp_dir.h"
 #include "base/functional/bind.h"
 #include "base/memory/ref_counted.h"
+#include "base/strings/cstring_view.h"
 #include "base/strings/string_number_conversions.h"
 #include "base/task/thread_pool.h"
 #include "build/build_config.h"
@@ -195,7 +196,7 @@ bool ReadSqliteMetaAndSchema(sql::Database& db, int& version_out, bool& schema_o
     if (!meta.is_valid() || !meta.Step()) return false;
     if (!base::StringToInt(meta.ColumnString(0), &version_out)) return false;
   }
-  auto read_cols = [&](const char* sql) {
+  auto read_cols = [&](base::cstring_view sql) {
     std::vector<std::string> cols;
     sql::Statement s(db.GetUniqueStatement(sql));
     if (!s.is_valid()) return cols;
@@ -348,7 +349,7 @@ void ZanArcImport::LocalStorage() {
   SetProgress("localStorage", "running");
   if (!base::ThreadPool::PostTaskAndReplyWithResult(
           FROM_HERE, {base::MayBlock(), base::TaskPriority::USER_VISIBLE, base::TaskShutdownBehavior::SKIP_ON_SHUTDOWN},
-          base::BindOnce(&ReadArcLocalStorage, run_source_, run_root_, run_profile_dir_),
+          base::BindOnce(&ReadArcLocalStorage, run_source_.get(), run_root_, run_profile_dir_),
           base::BindOnce(&ZanArcImport::LocalStorageRead, weak_factory_.GetWeakPtr()))) {
     LocalStorageDone("error", 0, "local_storage_unavailable");
   }

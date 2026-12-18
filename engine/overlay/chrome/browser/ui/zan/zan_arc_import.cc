@@ -11,6 +11,7 @@
 #include "base/files/file_util.h"
 #include "base/functional/callback_helpers.h"
 #include "base/json/json_reader.h"
+#include "base/memory/raw_ptr.h"
 #include "base/memory/ref_counted.h"
 #include "base/strings/utf_string_conversions.h"
 #include "base/task/thread_pool.h"
@@ -24,6 +25,7 @@
 #include "chrome/browser/ui/zan/zan_arc_import_extra.h"
 #include "chrome/browser/ui/zan/zan_arc_import_extra_policy.h"
 #include "chrome/browser/ui/zan/zan_arc_import_firefox.h"
+#include "chrome/browser/ui/zan/zan_arc_import_localstorage.h"
 #include "chrome/browser/ui/zan/zan_arc_import_policy.h"
 #include "chrome/browser/ui/zan/zan_arc_import_proprietary.h"
 #include "chrome/browser/ui/zan/zan_essentials_policy.h"
@@ -42,7 +44,7 @@
 namespace zan {
 
 struct ZanArcImport::Scan {
-  const arc::BrowserSource* source = &arc::DefaultSource();
+  raw_ptr<const arc::BrowserSource> source = &arc::DefaultSource();
   base::FilePath root;
   std::string profile_dir;
   std::string profile_name;
@@ -170,7 +172,7 @@ std::vector<arc::SourceProfile> ExistingProfiles(const arc::BrowserSource& sourc
 }
 
 struct DetectedSource {
-  const arc::BrowserSource* source;
+  raw_ptr<const arc::BrowserSource> source;
   std::vector<arc::SourceProfile> profiles;
 };
 
@@ -255,7 +257,7 @@ std::unique_ptr<ZanArcImport::Scan> ReadScan(const arc::BrowserSource* source,
     if (!quiet) detected_list = EncodeDetectedSources(detected);
     if (!source) {
       if (detected.empty()) return nullptr;
-      source = detected.front().source;
+      source = detected.front().source.get();
       if (!detected.front().profiles.empty()) {
         profile_dir = detected.front().profiles.front().dir;
         profile_name = detected.front().profiles.front().name;
@@ -604,7 +606,7 @@ void ZanArcImport::Handle(const std::string& method, const base::DictValue& para
   } else if (method == "arcImportRun") {
     const std::string* req_src = params.FindString("source");
     const std::string* req_prof = params.FindString("profile");
-    const arc::BrowserSource* target = source_;
+    const arc::BrowserSource* target = source_.get();
     std::string profile_dir = source_profile_dir_;
     if (req_src && !req_src->empty()) {
       target = arc::FindSource(*req_src);

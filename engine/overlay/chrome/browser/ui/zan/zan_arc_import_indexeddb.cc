@@ -372,7 +372,7 @@ void ZanArcImport::IndexedDb() {
   SetProgress("indexedDb", "running");
   if (!base::ThreadPool::PostTaskAndReplyWithResult(
           FROM_HERE, {base::MayBlock(), base::TaskPriority::USER_VISIBLE, base::TaskShutdownBehavior::SKIP_ON_SHUTDOWN},
-          base::BindOnce(&CopyArcIndexedDb, run_source_, run_root_, run_profile_dir_, target_idb_dir, target_mode,
+          base::BindOnce(&CopyArcIndexedDb, run_source_.get(), run_root_, run_profile_dir_, target_idb_dir, target_mode,
                          zan_major),
           base::BindOnce(&ZanArcImport::IndexedDbCopied, weak_factory_.GetWeakPtr()))) {
     indexed_db_result_.Set("indexedDbError", "indexed_db_copy_failed");

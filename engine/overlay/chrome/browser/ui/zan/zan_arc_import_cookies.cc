@@ -160,7 +160,7 @@ CookieScanSummary CountArcCookies(const arc::BrowserSource& source,
   bool unsupported = false;
   const int64_t now = NowUs();
   const OpenDbStatus open =
-      OpenArcDatabase(db_path, "Cookies", arc::kMaxCookieDbBytes, [&](sql::Database& db) -> arc::QueryResult {
+      OpenArcDatabase(db_path, "Cookie", arc::kMaxCookieDbBytes, [&](sql::Database& db) -> arc::QueryResult {
         int version = 0;
         std::vector<std::string> cols;
         if (!ReadMetaAndColumns(db, version, cols)) return {false, 0, 0};
@@ -200,7 +200,7 @@ std::unique_ptr<ZanArcImport::CookiesRead> ReadArcCookiesWithKey(const arc::Brow
   bool unsupported = false;
   std::vector<arc::CookieRow> rows;
   const OpenDbStatus open =
-      OpenArcDatabase(db_path, "Cookies", arc::kMaxCookieDbBytes, [&](sql::Database& db) -> arc::QueryResult {
+      OpenArcDatabase(db_path, "Cookie", arc::kMaxCookieDbBytes, [&](sql::Database& db) -> arc::QueryResult {
         rows.clear();
         std::vector<std::string> cols;
         if (!ReadMetaAndColumns(db, db_version, cols)) return {false, 0, 0};
