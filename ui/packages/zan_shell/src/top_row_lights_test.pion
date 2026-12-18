@@ -1,14 +1,15 @@
 // The sidebar's top row on macOS shares its line with the traffic lights, which Chromium centers in its 46pt caption
 // (23pt below the window's top): Toggle Sidebar, Back, Forward and Reload take that same middle. Windows (its caption
-// buttons on the other side) and a native strip above the row (the lights in it) keep the row where it was.
+// buttons on the other side) and a native strip above the row (the lights in it) keep the row where it was. With the
+// Top Address Toolbar shown beside the sidebar Chromium centers the lights in its 40pt instead (20pt down).
 
 import "lg"
 import "ui"
 import "view"
 
-fn tl_snapshot(leading~ : Int, top~ : Int, width~ : Int = 240) -> SidebarSnapshot {
+fn tl_snapshot(leading~ : Int, top~ : Int, width~ : Int = 240, toolbar~ : Bool = false) -> SidebarSnapshot {
   parse_snapshot_json(
-    "{\"activeProfileId\":\"Default\",\"activeSpaceId\":\"s0\",\"activeTabId\":1,\"leadingInset\":\{leading},\"topInset\":\{top},\"sidebarWidth\":\{width},\"canGoBack\":true,\"canGoForward\":true,\"spaces\":[{\"id\":\"s0\",\"name\":\"S0\",\"profileId\":\"Default\"}],\"tabs\":[{\"id\":1,\"title\":\"Alpha\",\"url\":\"https://alpha.test/\",\"spaceId\":\"s0\"}]}",
+    "{\"activeProfileId\":\"Default\",\"activeSpaceId\":\"s0\",\"activeTabId\":1,\"leadingInset\":\{leading},\"topInset\":\{top},\"sidebarWidth\":\{width},\"topToolbarVisible\":\{toolbar},\"canGoBack\":true,\"canGoForward\":true,\"spaces\":[{\"id\":\"s0\",\"name\":\"S0\",\"profileId\":\"Default\"}],\"tabs\":[{\"id\":1,\"title\":\"Alpha\",\"url\":\"https://alpha.test/\",\"spaceId\":\"s0\"}]}",
   )
 }
 
@@ -39,5 +40,25 @@ test "top row: on macOS the toolbar buttons' middle is the traffic lights' (23pt
       t.assert_shadow_clip(sigma=2.5, include_viewport=true, label="top row \{platform}")
       t.dispose()
     }
+  })
+}
+
+test "top row: with the Top Address Toolbar shown the buttons' middle is the toolbar's and the lights' (20pt)" {
+  with_zan_test_globals(fn() {
+    let drags : Array[(Double, Double, Double, Double)] = []
+    let store = SidebarStore::new(5502, fn(_, _) { () }, fn(x, y, w, h) { drags.push((x, y, w, h)) })
+    let t = ui::Tester::tree(fn(root : view::View) -> Unit { build_sidebar_view(root, store) }, w=240.0, h=720.0, platform=0, keys=0, theme=lg::ui_theme)
+    for c in [(true, 20.0, 40.0), (false, 23.0, 43.0), (true, 20.0, 40.0)] {
+      let (toolbar, middle, drag_h) = c
+      store.apply_snapshot(tl_snapshot(leading=74, top=0, toolbar=toolbar))
+      t.draw()
+      for label in ["Toggle Sidebar", "Back", "Forward", "Reload"] {
+        let (_, y, _, h) = t.get(view::Role::Button, label=label).rect
+        debug_assert((y + h / 2.0 - middle).abs() <= 0.5, "toolbar \{toolbar}: \{label}'s middle \{y + h / 2.0}, want \{middle}")
+      }
+      let (_, dy, _, dh) = drags[drags.length() - 1]
+      debug_assert(dy == 0.0 && dh == drag_h, "toolbar \{toolbar}: the drag strip covers the row (y=\{dy} h=\{dh})")
+    }
+    t.dispose()
   })
 }

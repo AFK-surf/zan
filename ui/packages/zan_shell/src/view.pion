@@ -2164,6 +2164,8 @@ pub fn build_sidebar_view(root : view::View, store : SidebarStore) -> Unit {
     trailing_inset=Some(trailing),
     trailing_seam=Some(trailing_seam),
     show_address=Some(fn() { !store.top_toolbar_visible.get() }),
+    // (Chromium centers the traffic lights in the top toolbar while it is shown, in its own caption otherwise)
+    lights_caption=Some(fn() { if store.top_toolbar_visible.get() { shell_ui::TOP_TOOLBAR_H } else { shell_ui::SHELL_MAC_CAPTION_H } }),
     on_drag_rect=Some(store.set_drag_rect),
     top_trailing_slot=Some(fn(top : view::View) -> Unit {
       extension_toolbar(top, store, controls_opener, dark_by=model.dark)
