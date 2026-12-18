@@ -81,7 +81,7 @@ test "Import from Arc's window: pick, the keychain, each kind as it comes over, 
       ai_audit(t, tag + "-keychain")
       t.enter()
       t.run_for(300.0)
-      debug_assert(ai_calls(calls, "arcImportRun") == ["{\"spaces\":true,\"favorites\":true,\"bookmarks\":false,\"history\":true,\"passwords\":true,\"cookies\":false,\"localStorage\":false,\"indexedDb\":false,\"sitePermissions\":false,\"archive\":true,\"settings\":true,\"boosts\":false,\"atcRules\":false,\"searchEngines\":false}"],
+      debug_assert(ai_calls(calls, "arcImportRun") == ["{\"spaces\":true,\"favorites\":true,\"bookmarks\":false,\"history\":true,\"passwords\":true,\"addresses\":false,\"cookies\":false,\"localStorage\":false,\"indexedDb\":false,\"sitePermissions\":false,\"archive\":true,\"settings\":true,\"boosts\":false,\"atcRules\":false,\"searchEngines\":false}"],
         tag + ": what stays on: " + ai_calls(calls, "arcImportRun").join(" | "))
       // 3. Each kind's word as the host says it; the keychain refused, passwords skipped, the rest goes on.
       store.apply_snapshot(ai_snap(dark, extra=",\"arcImportProgress\":[{\"category\":\"spaces\",\"status\":\"done\",\"count\":4},{\"category\":\"pinned\",\"status\":\"done\",\"count\":37},{\"category\":\"favorites\",\"status\":\"done\",\"count\":8},{\"category\":\"bookmarks\",\"status\":\"skipped\",\"count\":0},{\"category\":\"history\",\"status\":\"running\",\"count\":0}]"))
@@ -133,7 +133,7 @@ test "Import from Arc's window: skips what has nothing to say, Arc not found, re
     debug_assert(t.get(.Button, label="Import").disabled, "all off: nothing to import")
     t.click(.Checkbox, label="Passwords")
     t.click(.Button, label="Import")
-    debug_assert(ai_calls(calls, "arcImportRun") == ["{\"spaces\":false,\"favorites\":false,\"bookmarks\":false,\"history\":false,\"passwords\":true,\"cookies\":false,\"localStorage\":false,\"indexedDb\":false,\"sitePermissions\":false,\"archive\":false,\"settings\":false,\"boosts\":false,\"atcRules\":false,\"searchEngines\":false}"], ai_calls(calls, "arcImportRun").join(" | "))
+    debug_assert(ai_calls(calls, "arcImportRun") == ["{\"spaces\":false,\"favorites\":false,\"bookmarks\":false,\"history\":false,\"passwords\":true,\"addresses\":false,\"cookies\":false,\"localStorage\":false,\"indexedDb\":false,\"sitePermissions\":false,\"archive\":false,\"settings\":false,\"boosts\":false,\"atcRules\":false,\"searchEngines\":false}"], ai_calls(calls, "arcImportRun").join(" | "))
     ai_answer(store, "arcImportRun", true, "{\"passwords\":2,\"passwordsSkipped\":1}")
     t.run_for(200.0)
     debug_assert(t.query(.Group, label="Passwords: done") is Some(_), "an older host: done once answered")
@@ -461,7 +461,7 @@ test "Import from Chromium browsers: multi-source picker, single-source skip, no
       ai_audit(t, "import-chrome-keychain-" + tone)
       t.enter()
       t.run_for(250.0)
-      debug_assert(ai_calls(calls, "arcImportRun") == ["{\"source\":\"chrome\",\"profile\":\"Profile 1\",\"spaces\":false,\"favorites\":false,\"bookmarks\":true,\"history\":true,\"passwords\":true,\"cookies\":false,\"localStorage\":false,\"indexedDb\":false,\"sitePermissions\":false,\"archive\":false,\"settings\":true,\"boosts\":false,\"atcRules\":false,\"searchEngines\":false}"],
+      debug_assert(ai_calls(calls, "arcImportRun") == ["{\"source\":\"chrome\",\"profile\":\"Profile 1\",\"spaces\":false,\"favorites\":false,\"bookmarks\":true,\"history\":true,\"passwords\":true,\"addresses\":false,\"cookies\":false,\"localStorage\":false,\"indexedDb\":false,\"sitePermissions\":false,\"archive\":false,\"settings\":true,\"boosts\":false,\"atcRules\":false,\"searchEngines\":false}"],
         tone + ": run payload: " + ai_calls(calls, "arcImportRun").join(" | "))
       t.dispose()
     }
@@ -524,7 +524,7 @@ test "Import Cookies: default checked, single keychain step for passwords & cook
       t.enter()
       t.run_for(250.0)
       debug_assert(ai_calls(calls, "arcImportRun").length() == 1, tone + ": single run call")
-      debug_assert(ai_calls(calls, "arcImportRun")[0] == "{\"source\":\"chrome\",\"profile\":\"Default\",\"spaces\":false,\"favorites\":false,\"bookmarks\":true,\"history\":true,\"passwords\":true,\"cookies\":true,\"localStorage\":false,\"indexedDb\":false,\"sitePermissions\":false,\"archive\":false,\"settings\":true,\"boosts\":false,\"atcRules\":false,\"searchEngines\":false}",
+      debug_assert(ai_calls(calls, "arcImportRun")[0] == "{\"source\":\"chrome\",\"profile\":\"Default\",\"spaces\":false,\"favorites\":false,\"bookmarks\":true,\"history\":true,\"passwords\":true,\"addresses\":false,\"cookies\":true,\"localStorage\":false,\"indexedDb\":false,\"sitePermissions\":false,\"archive\":false,\"settings\":true,\"boosts\":false,\"atcRules\":false,\"searchEngines\":false}",
         tone + ": cookies=true in run payload")
       // 3. Success result page.
       ai_answer(store, "arcImportRun", true, "{\"bookmarks\":85,\"history\":640,\"passwords\":28,\"cookies\":120,\"settings\":4}")
@@ -613,7 +613,7 @@ test "Import localStorage: Site Data label, both halves counts, keychain skip/de
       t.run_for(250.0)
       t.enter()
       t.run_for(250.0)
-      debug_assert(ai_calls(calls, "arcImportRun")[0] == "{\"source\":\"chrome\",\"profile\":\"Default\",\"spaces\":false,\"favorites\":false,\"bookmarks\":true,\"history\":true,\"passwords\":true,\"cookies\":true,\"localStorage\":true,\"indexedDb\":false,\"sitePermissions\":false,\"archive\":false,\"settings\":true,\"boosts\":false,\"atcRules\":false,\"searchEngines\":false}",
+      debug_assert(ai_calls(calls, "arcImportRun")[0] == "{\"source\":\"chrome\",\"profile\":\"Default\",\"spaces\":false,\"favorites\":false,\"bookmarks\":true,\"history\":true,\"passwords\":true,\"addresses\":false,\"cookies\":true,\"localStorage\":true,\"indexedDb\":false,\"sitePermissions\":false,\"archive\":false,\"settings\":true,\"boosts\":false,\"atcRules\":false,\"searchEngines\":false}",
         tone + ": both cookies and localStorage requested")
       ai_answer(store, "arcImportRun", true, "{\"bookmarks\":85,\"history\":640,\"passwords\":28,\"cookies\":120,\"localStorageSites\":34,\"localStorageEntries\":420,\"settings\":4}")
       t.run_for(250.0)
@@ -635,7 +635,7 @@ test "Import localStorage: Site Data label, both halves counts, keychain skip/de
     debug_assert(s_skip.arc_import.get().step == ARC_STEP_KEYCHAIN, "keychain step shown")
     t_skip.click(.Button, label="Skip cookies")
     t_skip.run_for(250.0)
-    debug_assert(ai_calls(c_skip, "arcImportRun") == ["{\"source\":\"chrome\",\"profile\":\"Default\",\"spaces\":false,\"favorites\":false,\"bookmarks\":false,\"history\":false,\"passwords\":false,\"cookies\":false,\"localStorage\":true,\"indexedDb\":false,\"sitePermissions\":false,\"archive\":false,\"settings\":false,\"boosts\":false,\"atcRules\":false,\"searchEngines\":false}"],
+    debug_assert(ai_calls(c_skip, "arcImportRun") == ["{\"source\":\"chrome\",\"profile\":\"Default\",\"spaces\":false,\"favorites\":false,\"bookmarks\":false,\"history\":false,\"passwords\":false,\"addresses\":false,\"cookies\":false,\"localStorage\":true,\"indexedDb\":false,\"sitePermissions\":false,\"archive\":false,\"settings\":false,\"boosts\":false,\"atcRules\":false,\"searchEngines\":false}"],
       "skipping keychain still runs localStorage: " + ai_calls(c_skip, "arcImportRun").join(" | "))
     ai_answer(s_skip, "arcImportRun", true, "{\"cookies\":0,\"localStorageSites\":34,\"localStorageEntries\":420}")
     t_skip.run_for(250.0)
@@ -724,7 +724,7 @@ test "Import IndexedDB: site count union, reason codes, keychain skip still impo
       t.run_for(250.0)
       t.enter()
       t.run_for(250.0)
-      debug_assert(ai_calls(calls, "arcImportRun")[0] == "{\"source\":\"chrome\",\"profile\":\"Default\",\"spaces\":false,\"favorites\":false,\"bookmarks\":true,\"history\":true,\"passwords\":true,\"cookies\":true,\"localStorage\":true,\"indexedDb\":true,\"sitePermissions\":false,\"archive\":false,\"settings\":true,\"boosts\":false,\"atcRules\":false,\"searchEngines\":false}",
+      debug_assert(ai_calls(calls, "arcImportRun")[0] == "{\"source\":\"chrome\",\"profile\":\"Default\",\"spaces\":false,\"favorites\":false,\"bookmarks\":true,\"history\":true,\"passwords\":true,\"addresses\":false,\"cookies\":true,\"localStorage\":true,\"indexedDb\":true,\"sitePermissions\":false,\"archive\":false,\"settings\":true,\"boosts\":false,\"atcRules\":false,\"searchEngines\":false}",
         tone + ": cookies + localStorage + indexedDb requested: " + ai_calls(calls, "arcImportRun")[0])
       // 1. Site count uses union (localStorage 20 + indexedDb 18 -> union 34 sites).
       ai_answer(store, "arcImportRun", true, "{\"bookmarks\":85,\"history\":640,\"passwords\":28,\"cookies\":120,\"localStorageSites\":20,\"indexedDbSites\":18,\"siteDataSites\":34,\"settings\":4}")
@@ -852,7 +852,7 @@ test "Import IndexedDB: site count union, reason codes, keychain skip still impo
     t_skip.run_for(200.0)
     t_skip.click(.Button, label="Skip cookies")
     t_skip.run_for(250.0)
-    debug_assert(ai_calls(c_skip, "arcImportRun") == ["{\"source\":\"chrome\",\"profile\":\"Default\",\"spaces\":false,\"favorites\":false,\"bookmarks\":false,\"history\":false,\"passwords\":false,\"cookies\":false,\"localStorage\":true,\"indexedDb\":true,\"sitePermissions\":false,\"archive\":false,\"settings\":false,\"boosts\":false,\"atcRules\":false,\"searchEngines\":false}"],
+    debug_assert(ai_calls(c_skip, "arcImportRun") == ["{\"source\":\"chrome\",\"profile\":\"Default\",\"spaces\":false,\"favorites\":false,\"bookmarks\":false,\"history\":false,\"passwords\":false,\"addresses\":false,\"cookies\":false,\"localStorage\":true,\"indexedDb\":true,\"sitePermissions\":false,\"archive\":false,\"settings\":false,\"boosts\":false,\"atcRules\":false,\"searchEngines\":false}"],
       "skipping keychain still runs indexedDb: " + ai_calls(c_skip, "arcImportRun").join(" | "))
     ai_answer(s_skip, "arcImportRun", true, "{\"cookies\":0,\"localStorageSites\":10,\"indexedDbSites\":12,\"siteDataSites\":18}")
     t_skip.run_for(250.0)
@@ -934,7 +934,7 @@ test "Import Firefox family: source picker, multi-profile, Bookmarks/History onl
       // 3. Run import directly without Keychain -> Done directly without Extensions.
       t.click(.Button, label="Import")
       t.run_for(200.0)
-      debug_assert(ai_calls(calls, "arcImportRun") == ["{\"source\":\"firefox\",\"profile\":\"Profile0\",\"spaces\":false,\"favorites\":false,\"bookmarks\":true,\"history\":true,\"passwords\":false,\"cookies\":false,\"localStorage\":false,\"indexedDb\":false,\"sitePermissions\":false,\"archive\":false,\"settings\":false,\"boosts\":false,\"atcRules\":false,\"searchEngines\":false}"],
+      debug_assert(ai_calls(calls, "arcImportRun") == ["{\"source\":\"firefox\",\"profile\":\"Profile0\",\"spaces\":false,\"favorites\":false,\"bookmarks\":true,\"history\":true,\"passwords\":false,\"addresses\":false,\"cookies\":false,\"localStorage\":false,\"indexedDb\":false,\"sitePermissions\":false,\"archive\":false,\"settings\":false,\"boosts\":false,\"atcRules\":false,\"searchEngines\":false}"],
         tone + ": Firefox run payload: " + ai_calls(calls, "arcImportRun").join(" | "))
       ai_answer(store, "arcImportRun", true, "{\"bookmarks\":42,\"history\":318}")
       t.run_for(250.0)
@@ -1064,7 +1064,7 @@ test "Import Firefox site data: Site Data checked, no keychain, container skippe
       t.click(.Button, label="Import")
       t.run_for(200.0)
       debug_assert(store.arc_import.get().step == ARC_STEP_IMPORT, tone + ": skipped Keychain step")
-      debug_assert(ai_calls(calls, "arcImportRun") == ["{\"source\":\"firefox\",\"profile\":\"Profile0\",\"spaces\":false,\"favorites\":false,\"bookmarks\":true,\"history\":true,\"passwords\":false,\"cookies\":true,\"localStorage\":true,\"indexedDb\":false,\"sitePermissions\":false,\"archive\":false,\"settings\":false,\"boosts\":false,\"atcRules\":false,\"searchEngines\":false}"],
+      debug_assert(ai_calls(calls, "arcImportRun") == ["{\"source\":\"firefox\",\"profile\":\"Profile0\",\"spaces\":false,\"favorites\":false,\"bookmarks\":true,\"history\":true,\"passwords\":false,\"addresses\":false,\"cookies\":true,\"localStorage\":true,\"indexedDb\":false,\"sitePermissions\":false,\"archive\":false,\"settings\":false,\"boosts\":false,\"atcRules\":false,\"searchEngines\":false}"],
         tone + ": Firefox site-data run payload: " + ai_calls(calls, "arcImportRun").join(" | "))
       ai_answer(store, "arcImportRun", true, "{\"bookmarks\":42,\"history\":318,\"cookies\":120,\"localStorageSites\":34,\"siteDataSites\":34}")
       t.run_for(250.0)
@@ -1165,7 +1165,7 @@ test "Import Firefox passwords: Passwords checked, no keychain, Primary Password
       t.click(.Button, label="Import")
       t.run_for(200.0)
       debug_assert(store.arc_import.get().step == ARC_STEP_IMPORT, tone + ": skipped Keychain step")
-      debug_assert(ai_calls(calls, "arcImportRun") == ["{\"source\":\"firefox\",\"profile\":\"Profile0\",\"spaces\":false,\"favorites\":false,\"bookmarks\":true,\"history\":true,\"passwords\":true,\"cookies\":true,\"localStorage\":true,\"indexedDb\":false,\"sitePermissions\":false,\"archive\":false,\"settings\":false,\"boosts\":false,\"atcRules\":false,\"searchEngines\":false}"],
+      debug_assert(ai_calls(calls, "arcImportRun") == ["{\"source\":\"firefox\",\"profile\":\"Profile0\",\"spaces\":false,\"favorites\":false,\"bookmarks\":true,\"history\":true,\"passwords\":true,\"addresses\":false,\"cookies\":true,\"localStorage\":true,\"indexedDb\":false,\"sitePermissions\":false,\"archive\":false,\"settings\":false,\"boosts\":false,\"atcRules\":false,\"searchEngines\":false}"],
         tone + ": Firefox passwords run payload: " + ai_calls(calls, "arcImportRun").join(" | "))
       ai_answer(store, "arcImportRun", true, "{\"bookmarks\":42,\"history\":318,\"passwords\":28,\"cookies\":120,\"localStorageSites\":34,\"siteDataSites\":34}")
       t.run_for(250.0)
@@ -1379,7 +1379,7 @@ test "Import Zen workspaces: Spaces & Favorites checked, absent for missing/non-
       t.click(.Button, label="Import")
       t.run_for(200.0)
       debug_assert(store.arc_import.get().step == ARC_STEP_IMPORT, tone + ": skipped Keychain")
-      debug_assert(ai_calls(calls, "arcImportRun") == ["{\"source\":\"zen\",\"profile\":\"Profile0\",\"spaces\":true,\"favorites\":true,\"bookmarks\":true,\"history\":true,\"passwords\":true,\"cookies\":true,\"localStorage\":true,\"indexedDb\":false,\"sitePermissions\":false,\"archive\":false,\"settings\":false,\"boosts\":false,\"atcRules\":false,\"searchEngines\":false}"],
+      debug_assert(ai_calls(calls, "arcImportRun") == ["{\"source\":\"zen\",\"profile\":\"Profile0\",\"spaces\":true,\"favorites\":true,\"bookmarks\":true,\"history\":true,\"passwords\":true,\"addresses\":false,\"cookies\":true,\"localStorage\":true,\"indexedDb\":false,\"sitePermissions\":false,\"archive\":false,\"settings\":false,\"boosts\":false,\"atcRules\":false,\"searchEngines\":false}"],
         tone + ": Zen run payload: " + ai_calls(calls, "arcImportRun").join(" | "))
       ai_answer(store, "arcImportRun", true, "{\"spaces\":2,\"pinned\":4,\"favorites\":2,\"bookmarks\":42,\"history\":318,\"passwords\":24,\"cookies\":120,\"localStorageSites\":12,\"siteDataSites\":12}")
       t.run_for(250.0)
@@ -1470,5 +1470,171 @@ test "Import Zen workspaces: Spaces & Favorites checked, absent for missing/non-
     debug_assert(t_otr.query(.Dialog, label="Import from Zen") is None && !arc_import_matches(s_otr, "zen"),
       "private window hides Zen workspaces import")
     t_otr.dispose()
+  })
+}
+
+test "Import Chromium search engines and addresses: pick, run, done, reason codes, empty hidden, OTR" {
+  with_zan_test_globals(fn() {
+    let chrome_both = "{\"sourceId\":\"chrome\",\"sourceName\":\"Chrome\",\"family\":\"chromium\",\"profile\":\"Default\",\"profileName\":\"Personal\",\"hasArcData\":false,\"keychainService\":\"Chrome Safe Storage\",\"spaces\":0,\"pinned\":0,\"favorites\":0,\"archived\":0,\"bookmarks\":85,\"settings\":4,\"history\":640,\"passwords\":28,\"passwordsAvailable\":true,\"addresses\":2,\"cookies\":120,\"cookiesAvailable\":true,\"localStorageAvailable\":true,\"indexedDbAvailable\":true,\"searchEngines\":2,\"extensions\":[],\"platform\":\"macos\",\"isDefaultBrowser\":false}"
+    let chrome_none = "{\"sourceId\":\"chrome\",\"sourceName\":\"Chrome\",\"family\":\"chromium\",\"profile\":\"Default\",\"profileName\":\"Personal\",\"hasArcData\":false,\"keychainService\":\"Chrome Safe Storage\",\"spaces\":0,\"pinned\":0,\"favorites\":0,\"archived\":0,\"bookmarks\":10,\"settings\":0,\"history\":20,\"passwords\":0,\"addresses\":0,\"cookies\":0,\"searchEngines\":0,\"extensions\":[],\"platform\":\"windows\",\"isDefaultBrowser\":false}"
+    let chrome_one = "{\"sourceId\":\"chrome\",\"sourceName\":\"Chrome\",\"family\":\"chromium\",\"profile\":\"Default\",\"profileName\":\"Personal\",\"hasArcData\":false,\"keychainService\":\"Chrome Safe Storage\",\"spaces\":0,\"pinned\":0,\"favorites\":0,\"archived\":0,\"bookmarks\":0,\"settings\":0,\"history\":0,\"passwords\":0,\"addresses\":1,\"cookies\":0,\"searchEngines\":1,\"extensions\":[],\"platform\":\"windows\",\"isDefaultBrowser\":false}"
+
+    let assert_no_wd_codes = fn(t : ui::Tester, tag : String) {
+      for bad in [
+        "addresses_permission_denied", "addresses_unsupported_version", "addresses_read_failed",
+        "addresses_disabled", "addresses_unavailable", "search_engines_permission_denied",
+        "search_engines_unsupported_version", "search_engines_read_failed", "search_not_ready",
+      ] {
+        debug_assert(t.find_last(bad) is None, tag + ": raw code leaked: " + bad)
+      }
+    }
+
+    // 1. Chrome with 2 addresses + 2 search engines (light & dark): both shown and checked by default.
+    for dark in [false, true] {
+      let tone = if dark { "dark" } else { "light" }
+      let calls : Array[(String, String)] = []
+      let (store, t) = ai_modal(if dark { 21602 } else { 21601 }, dark, calls, found=chrome_both)
+      debug_assert(t.get(.Checkbox, label="Addresses").check == Some(view::Check::On), tone + ": Addresses checked")
+      debug_assert(t.get(.Checkbox, label="Search Engines").check == Some(view::Check::On), tone + ": Search Engines checked")
+      debug_assert(t.query(.Checkbox, label="Boosts & Rules") is None, tone + ": no Boosts & Rules for Chrome")
+      debug_assert(t.find_last("2 search engines") is Some(_), tone + ": search engine count")
+      ai_audit(t, "import-wd-pick-" + tone)
+      t.click(.Button, label="Continue")
+      t.run_for(250.0)
+      t.enter()
+      t.run_for(250.0)
+      debug_assert(ai_calls(calls, "arcImportRun")[0] == "{\"source\":\"chrome\",\"profile\":\"Default\",\"spaces\":false,\"favorites\":false,\"bookmarks\":true,\"history\":true,\"passwords\":true,\"addresses\":true,\"cookies\":true,\"localStorage\":true,\"indexedDb\":true,\"sitePermissions\":false,\"archive\":false,\"settings\":true,\"boosts\":false,\"atcRules\":false,\"searchEngines\":true}",
+        tone + ": run payload: " + ai_calls(calls, "arcImportRun")[0])
+      ai_answer(store, "arcImportRun", true, "{\"bookmarks\":85,\"history\":640,\"passwords\":28,\"addresses\":2,\"cookies\":120,\"localStorageSites\":12,\"indexedDbSites\":3,\"siteDataSites\":12,\"settings\":4,\"searchEngines\":2}")
+      t.run_for(250.0)
+      debug_assert(t.query(.Group, label="Addresses: done") is Some(_), tone + ": Addresses done")
+      debug_assert(t.query(.Group, label="Search Engines: done") is Some(_), tone + ": Search Engines done")
+      ai_audit(t, "import-wd-result-" + tone)
+      t.click(.Button, label="Continue")
+      t.run_for(250.0)
+      debug_assert(t.find_last("2 addresses") is Some(_), tone + ": done shows plural addresses")
+      assert_no_wd_codes(t, "import-wd-done-" + tone)
+      ai_audit(t, "import-wd-done-" + tone)
+      t.dispose()
+    }
+
+    // 2. Chrome with 0 addresses & 0 search engines: neither pill is shown.
+    let c0 : Array[(String, String)] = []
+    let (_, t0) = ai_modal(21603, false, c0, found=chrome_none)
+    debug_assert(t0.query(.Checkbox, label="Addresses") is None, "empty addresses hidden")
+    debug_assert(t0.query(.Checkbox, label="Search Engines") is None, "empty search engines hidden")
+    t0.dispose()
+
+    // 3. Singular pluralization: 1 address, 1 search engine.
+    let c1 : Array[(String, String)] = []
+    let (s1, t1) = ai_modal(21604, false, c1, found=chrome_one)
+    debug_assert(t1.find_last("1 search engine") is Some(_), "singular search engine")
+    t1.click(.Button, label="Import")
+    ai_answer(s1, "arcImportRun", true, "{\"addresses\":1,\"searchEngines\":1}")
+    t1.run_for(200.0)
+    t1.click(.Button, label="Continue")
+    t1.run_for(200.0)
+    debug_assert(t1.find_last("Imported 1 address · 1 search engine.") is Some(_), "singular done summary")
+    t1.dispose()
+
+    // 4. All address & search engine error reason codes render plain-language copy without leaking raw codes.
+    let err_cases : Array[(String, String, String, String, String)] = [
+      ("addr_perm", "{\"bookmarks\":10,\"addresses\":0,\"addressesError\":\"addresses_permission_denied\",\"error\":\"addresses_permission_denied\"}",
+        "Addresses: error", "Permission denied", "Addresses were skipped because permission was denied."),
+      ("addr_ver", "{\"bookmarks\":10,\"addresses\":0,\"addressesError\":\"addresses_unsupported_version\",\"error\":\"addresses_unsupported_version\"}",
+        "Addresses: error", "Unsupported version", "Addresses were skipped because Zan doesn’t recognize this browser’s data format."),
+      ("addr_read", "{\"bookmarks\":10,\"addresses\":0,\"addressesError\":\"addresses_read_failed\",\"error\":\"addresses_read_failed\"}",
+        "Addresses: error", "Addresses unreadable", "Addresses could not be imported."),
+      ("addr_dis", "{\"bookmarks\":10,\"addresses\":0,\"addressesError\":\"addresses_disabled\",\"error\":\"addresses_disabled\"}",
+        "Addresses: error", "Addresses turned off in Zan", "Addresses were skipped because autofill is turned off in Zan."),
+      ("addr_unavail", "{\"bookmarks\":10,\"addresses\":0,\"addressesError\":\"addresses_unavailable\",\"error\":\"addresses_unavailable\"}",
+        "Addresses: error", "Not ready yet", "Addresses could not be imported."),
+      ("se_perm", "{\"bookmarks\":10,\"searchEngines\":0,\"searchEnginesError\":\"search_engines_permission_denied\",\"error\":\"search_engines_permission_denied\"}",
+        "Search Engines: error", "Permission denied", "Search engines were skipped because permission was denied."),
+      ("se_ver", "{\"bookmarks\":10,\"searchEngines\":0,\"searchEnginesError\":\"search_engines_unsupported_version\",\"error\":\"search_engines_unsupported_version\"}",
+        "Search Engines: error", "Unsupported version", "Search engines were skipped because Zan doesn’t recognize this browser’s data format."),
+      ("se_read", "{\"bookmarks\":10,\"searchEngines\":0,\"searchEnginesError\":\"search_engines_read_failed\",\"error\":\"search_engines_read_failed\"}",
+        "Search Engines: error", "Search engines unreadable", "Search engines could not be imported."),
+      ("se_unavail", "{\"bookmarks\":10,\"searchEngines\":0,\"searchEnginesError\":\"search_not_ready\",\"error\":\"search_not_ready\"}",
+        "Search Engines: error", "Not ready yet", "Search engines could not be imported."),
+    ]
+    let chrome_win = "{\"sourceId\":\"chrome\",\"sourceName\":\"Chrome\",\"family\":\"chromium\",\"profile\":\"Default\",\"profileName\":\"Personal\",\"hasArcData\":false,\"keychainService\":\"\",\"bookmarks\":10,\"addresses\":2,\"searchEngines\":2,\"platform\":\"windows\",\"isDefaultBrowser\":false}"
+    for i in 0..<err_cases.length() {
+      let (tag, reply, grp, pill, done_msg) = err_cases[i]
+      let ce : Array[(String, String)] = []
+      let (se, te) = ai_modal(21610 + i, false, ce, found=chrome_win)
+      te.click(.Button, label="Import")
+      ai_answer(se, "arcImportRun", false, reply)
+      te.run_for(200.0)
+      debug_assert(te.query(.Group, label=grp) is Some(_), tag + ": group " + grp)
+      debug_assert(te.find_last(pill) is Some(_), tag + ": pill " + pill)
+      assert_no_wd_codes(te, tag + "-import")
+      te.click(.Button, label="Continue")
+      te.run_for(200.0)
+      debug_assert(te.find_last(done_msg) is Some(_), tag + ": done " + done_msg)
+      assert_no_wd_codes(te, tag + "-done")
+      te.dispose()
+    }
+
+    // 5. Firefox never shows Addresses or Search Engines, even if a payload mentions them.
+    let ff_extra = "{\"sourceId\":\"firefox\",\"sourceName\":\"Firefox\",\"family\":\"firefox\",\"profile\":\"Profile0\",\"profileName\":\"Personal\",\"hasArcData\":false,\"keychainService\":\"\",\"bookmarks\":10,\"addresses\":3,\"searchEngines\":2,\"platform\":\"macos\",\"isDefaultBrowser\":false}"
+    let cf : Array[(String, String)] = []
+    let (_, tf) = ai_modal(21630, false, cf, found=ff_extra)
+    debug_assert(tf.query(.Checkbox, label="Addresses") is None, "Firefox hides Addresses")
+    debug_assert(tf.query(.Checkbox, label="Search Engines") is None, "Firefox hides Search Engines")
+    tf.dispose()
+
+    // 6. Private window hides import.
+    let s_otr = SidebarStore::new(21631, fn(_, _) { () }, fn(_, _, _, _) { () })
+    let t_otr = ui::Tester::tree(fn(root) { build_overlay_view(root, s_otr) }, w=940.0, h=760.0, theme=lg::ui_theme)
+    s_otr.apply_snapshot(ai_snap(false, otr=true))
+    t_otr.run_for(250.0)
+    debug_assert(t_otr.query(.Dialog, label="Import from Chrome") is None && !arc_import_matches(s_otr, "addresses") && !arc_import_matches(s_otr, "search engines"), "OTR hides import")
+    t_otr.dispose()
+
+    // 7. Five-row category & result grids (Arc max 10 items, including Site Permissions) scroll inside their own region; primary button stays fixed and unoccluded.
+    let arc_all = "{\"sourceId\":\"arc\",\"sourceName\":\"Arc\",\"family\":\"chromium\",\"profile\":\"\",\"profileName\":\"\",\"hasArcData\":true,\"keychainService\":\"Arc Safe Storage\",\"spaces\":4,\"pinned\":37,\"favorites\":8,\"archived\":20,\"bookmarks\":214,\"settings\":7,\"history\":1240,\"passwords\":64,\"passwordsAvailable\":true,\"addresses\":3,\"cookies\":120,\"cookiesAvailable\":true,\"localStorageAvailable\":true,\"indexedDbAvailable\":true,\"sitePermissions\":5,\"boosts\":2,\"atcRules\":3,\"searchEngines\":2,\"extensions\":[],\"platform\":\"windows\",\"isDefaultBrowser\":false}"
+    for dark in [false, true] {
+      let tone = if dark { "dark" } else { "light" }
+      let cs : Array[(String, String)] = []
+      let (ss, ts) = ai_modal(if dark { 21642 } else { 21641 }, dark, cs, found=arc_all, w=900.0, h=560.0)
+      ai_audit(ts, "import-scroll-pick-" + tone)
+      debug_assert(ts.query(.Checkbox, label="Site Permissions") is Some(_), tone + ": Arc 10-item grid includes Site Permissions")
+      let btn_before = ts.get(.Button, label="Import").rect
+      let first_pill = ts.get(.Checkbox, label="Spaces & Tabs").rect
+      let last_before = ts.get(.Checkbox, label="Boosts & Rules").rect
+      // Wheel down over the category grid until the 5th-row pill is scrolled into view above the Import button.
+      ts.wheel(first_pill.0 + 40.0, first_pill.1 + 20.0, 400.0)
+      ts.run_for(250.0)
+      let btn_after = ts.get(.Button, label="Import").rect
+      let last_after = ts.get(.Checkbox, label="Boosts & Rules").rect
+      debug_assert(btn_after.1 == btn_before.1 && btn_after.3 == btn_before.3, tone + ": pick Import button stayed fixed")
+      debug_assert(last_after.1 < last_before.1, tone + ": 5th-row pill scrolled upward")
+      debug_assert(last_after.1 + last_after.3 <= btn_after.1, tone + ": 5th-row pill stays above Import button")
+      ts.click(.Button, label="Import")
+      ai_answer(ss, "arcImportRun", true, "{\"spaces\":4,\"pinned\":37,\"favorites\":8,\"archived\":20,\"bookmarks\":214,\"settings\":7,\"history\":1240,\"passwords\":64,\"addresses\":3,\"cookies\":120,\"localStorageSites\":12,\"indexedDbSites\":3,\"siteDataSites\":12,\"sitePermissions\":5,\"boosts\":2,\"atcRules\":3,\"searchEngines\":2}")
+      ts.run_for(250.0)
+      ai_audit(ts, "import-scroll-result-" + tone)
+      let rbtn_before = ts.get(.Button, label="Continue").rect
+      ts.wheel(rbtn_before.0 + 40.0, rbtn_before.1 - 80.0, 400.0)
+      ts.run_for(250.0)
+      let rbtn_after = ts.get(.Button, label="Continue").rect
+      debug_assert(rbtn_after.1 == rbtn_before.1 && rbtn_after.3 == rbtn_before.3, tone + ": result Continue button stayed fixed")
+      ts.dispose()
+    }
+
+    // 8. Chrome max set on current main (8 items = 4 full rows, including Site Permissions): all items fit above primary button without occlusion.
+    let chrome_all = "{\"sourceId\":\"chrome\",\"sourceName\":\"Chrome\",\"family\":\"chromium\",\"profile\":\"Default\",\"profileName\":\"Personal\",\"hasArcData\":false,\"keychainService\":\"Chrome Safe Storage\",\"spaces\":0,\"pinned\":0,\"favorites\":0,\"archived\":0,\"bookmarks\":85,\"settings\":4,\"history\":640,\"passwords\":28,\"passwordsAvailable\":true,\"addresses\":2,\"cookies\":120,\"cookiesAvailable\":true,\"localStorageAvailable\":true,\"indexedDbAvailable\":true,\"sitePermissions\":5,\"searchEngines\":2,\"extensions\":[],\"platform\":\"macos\",\"isDefaultBrowser\":false}"
+    for dark in [false, true] {
+      let tone = if dark { "dark" } else { "light" }
+      let cc : Array[(String, String)] = []
+      let (_, tc) = ai_modal(if dark { 21644 } else { 21643 }, dark, cc, found=chrome_all, w=900.0, h=560.0)
+      ai_audit(tc, "import-4row-pick-" + tone)
+      debug_assert(tc.query(.Checkbox, label="Site Permissions") is Some(_), tone + ": Chrome 8-item grid includes Site Permissions")
+      let cbtn = tc.get(.Button, label="Continue").rect
+      let clast = tc.get(.Checkbox, label="Search Engines").rect
+      debug_assert(clast.1 + clast.3 <= cbtn.1, tone + ": Chrome 4th-row Search Engines pill sits above Continue button")
+      tc.dispose()
+    }
   })
 }

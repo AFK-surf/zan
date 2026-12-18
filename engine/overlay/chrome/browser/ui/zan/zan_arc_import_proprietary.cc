@@ -118,6 +118,9 @@ bool ReadKeywords(const Path& path, bool direct, bool& retry, std::vector<Engine
       "AND length(CAST(url AS BLOB)) BETWEEN 1 AND 4096 "
       "AND length(CAST(coalesce(short_name,'') AS BLOB)) <= 4096 ";
   if (db.DoesColumnExist("keywords", "starter_pack_id")) query += "AND starter_pack_id = 0 ";
+  if (db.DoesColumnExist("keywords", "created_by_policy")) query += "AND created_by_policy = 0 ";
+  if (db.DoesColumnExist("keywords", "enforced_by_policy")) query += "AND enforced_by_policy = 0 ";
+  if (db.DoesColumnExist("keywords", "created_from_play_api")) query += "AND created_from_play_api = 0 ";
   query += "ORDER BY id LIMIT 5000";
   sql::Statement s(db.GetReadonlyStatement(query));
   if (!s.is_valid()) return false;

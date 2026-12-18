@@ -58,7 +58,8 @@ std::vector<std::string> ArcProfiles(const base::FilePath& user_data);
 // Blocking scan of history, saved-login count and extension metadata for `source` (`profile_dir` empty: all profiles).
 base::DictValue ReadArcExtras(const arc::BrowserSource& source,
                               const base::FilePath& root,
-                              const std::string& profile_dir);
+                              const std::string& profile_dir,
+                              bool quiet = false);
 
 }  // namespace zan
 

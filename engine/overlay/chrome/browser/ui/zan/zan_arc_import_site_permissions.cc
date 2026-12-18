@@ -136,7 +136,7 @@ std::unique_ptr<ZanArcImport::SitePermissionsReadData> ReadArcSitePermissions(co
 }
 
 void ZanArcImport::SitePermissions() {
-  if (!site_permissions_) return FinishRun();
+  if (!site_permissions_) return Addresses();
   if (!core_error_.empty()) return SitePermissionsDone("error", 0, core_error_);
   Profile* profile = run_profile_.get();
   if (!profile || profile->ShutdownStarted() || profile->IsOffTheRecord()) {
@@ -203,7 +203,7 @@ void ZanArcImport::SitePermissionsRead(std::unique_ptr<SitePermissionsReadData> 
 
 void ZanArcImport::SitePermissionsDone(std::string status, int count, std::string error) {
   SetProgress("sitePermissions", status.c_str(), count, error);
-  FinishRun();
+  Addresses();
 }
 
 }  // namespace zan

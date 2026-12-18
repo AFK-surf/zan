@@ -207,10 +207,10 @@ inline std::vector<SourceProfile> ParseProfiles(const Json* local_state) {
   return out;
 }
 
-// Non-Arc Chromium sources support bookmarks, settings, history, passwords, and site data.
+// Non-Arc Chromium sources support bookmarks, settings, history, passwords, addresses, search engines, and site data.
 // Firefox-family sources support bookmarks, history, passwords, cookies, and localStorage
 // (Zen also supports Spaces & Favorites; IndexedDB excluded).
-// Arc retains every category including Spaces, Favorites, Archive, Boosts, ATC rules, and search engines.
+// Arc retains every category including Spaces, Favorites, Archive, Boosts, ATC rules, addresses, and search engines.
 inline Selection FilterSelectionForSource(const BrowserSource& source, Selection sel) {
   if (source.has_arc_proprietary) return sel;
   if (!HasZenWorkspaces(source)) {
@@ -220,9 +220,10 @@ inline Selection FilterSelectionForSource(const BrowserSource& source, Selection
   sel.core.archive = false;
   sel.core.boosts = false;
   sel.core.atc_rules = false;
-  sel.core.search_engines = false;
   if (IsFirefoxFamily(source)) {
     sel.core.settings = false;
+    sel.core.search_engines = false;
+    sel.addresses = false;
     sel.indexed_db = false;
     sel.site_permissions = false;
   }
@@ -239,7 +240,7 @@ inline Kinds PreviewKindsForSource(const BrowserSource& source) {
     const bool zen = HasZenWorkspaces(source);
     return Kinds{zen, zen, true, false, false, false, false, false};
   }
-  return Kinds{false, false, true, false, true, false, false, false};
+  return Kinds{false, false, true, false, true, false, false, true};
 }
 
 }  // namespace zan::arc

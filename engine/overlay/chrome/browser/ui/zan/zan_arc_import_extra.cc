@@ -28,6 +28,7 @@
 #include "chrome/browser/profiles/profile.h"
 #include "chrome/browser/shell_integration.h"
 #include "chrome/browser/ui/zan/zan_arc_import.h"
+#include "chrome/browser/ui/zan/zan_arc_import_autofill.h"
 #include "chrome/browser/ui/zan/zan_arc_import_cookies.h"
 #include "chrome/browser/ui/zan/zan_arc_import_extra_policy.h"
 #include "chrome/browser/ui/zan/zan_arc_import_firefox.h"
@@ -76,7 +77,7 @@ constexpr char kPlatform[] = "other";
 constexpr std::pair<const char*, const char*> kCategories[] = {
     {"spaces", "spaces"},       {"pinned", "pinned"},         {"favorites", "favorites"},
     {"bookmarks", "bookmarks"}, {"history", "history"},       {"passwords", "passwords"},
-    {"cookies", "cookies"},     {"localStorage", "localStorageSites"},
+    {"addresses", "addresses"}, {"cookies", "cookies"},       {"localStorage", "localStorageSites"},
     {"indexedDb", "indexedDbSites"}, {"sitePermissions", "sitePermissions"},
     {"archive", "archived"},    {"settings", "settings"},     {"boosts", "boosts"},
     {"atcRules", "atcRules"},   {"searchEngines", "searchEngines"}};
@@ -343,7 +344,8 @@ std::vector<std::string> ArcProfiles(const base::FilePath& user_data) {
 
 base::DictValue ReadArcExtras(const arc::BrowserSource& source,
                               const base::FilePath& root,
-                              const std::string& profile_dir) {
+                              const std::string& profile_dir,
+                              bool quiet) {
   if (arc::IsFirefoxFamily(source)) {
     const FirefoxHistoryScan hist = CountFirefoxHistory(root, profile_dir, NowUs());
     const FirefoxPasswordsScan pw = CountFirefoxPasswords(root, profile_dir);
@@ -396,6 +398,9 @@ base::DictValue ReadArcExtras(const arc::BrowserSource& source,
   const int passwords = CountArcPasswords(user_data, profiles);  // (no key is asked for)
   result.Set("passwords", passwords);
   result.Set("passwordsAvailable", passwords > 0 && std::string_view(kPlatform) != "other");
+  const AddressScanSummary addresses = CountArcAddresses(source, user_data, profile_dir, quiet);
+  result.Set("addresses", addresses.count);
+  if (!addresses.error.empty()) result.Set("addressesError", addresses.error);
   const CookieScanSummary cookies = CountArcCookies(source, user_data, profile_dir);  // (no key is asked for)
   result.Set("cookies", cookies.count);
   result.Set("cookiesAvailable", cookies.count > 0 && std::string_view(kPlatform) != "other");
@@ -444,7 +449,8 @@ void ZanArcImport::Begin(const arc::Kinds& kinds,
                          bool cookies,
                          bool local_storage,
                          bool indexed_db,
-                         bool site_permissions) {
+                         bool site_permissions,
+                         bool addresses) {
   progress_.clear();
   imported_site_origins_.clear();
   history_ = history;
@@ -460,11 +466,14 @@ void ZanArcImport::Begin(const arc::Kinds& kinds,
   local_storage_ = local_storage;
   indexed_db_ = indexed_db;
   site_permissions_ = site_permissions;
+  addresses_ = addresses;
   pending_profile_obs_.Reset();
   pending_store_.reset();
   pending_logins_.clear();
   pending_cookies_.reset();
   pending_local_storage_.reset();
+  address_waiter_.reset();
+  pending_addresses_.reset();
   passwords_result_ =
       base::DictValue().Set("passwordsDenied", false).Set("passwordsSkipped", 0).Set("passwordsSkippedAppBound", 0);
   cookies_result_ = base::DictValue()
@@ -496,7 +505,9 @@ void ZanArcImport::Begin(const arc::Kinds& kinds,
                                  .Set("sitePermissions", 0)
                                  .Set("sitePermissionsExisting", 0)
                                  .Set("sitePermissionsSkipped", 0);
+  addresses_result_ = base::DictValue().Set("addresses", 0).Set("addressesExisting", 0);
   if (!passwords) SetProgress("passwords", "skipped");
+  if (!addresses) SetProgress("addresses", "skipped");
   if (!cookies) SetProgress("cookies", "skipped");
   if (!local_storage) SetProgress("localStorage", "skipped");
   if (!indexed_db) SetProgress("indexedDb", "skipped");
@@ -570,6 +581,9 @@ void ZanArcImport::FinishRun() {
   if (const auto* bm_err = run_result_.FindString("bookmarksError"); bm_err && !bm_err->empty()) {
     result.Set("bookmarksError", *bm_err);
   }
+  if (const auto* se_err = run_result_.FindString("searchEnginesError"); se_err && !se_err->empty()) {
+    result.Set("searchEnginesError", *se_err);
+  }
   if (const auto it = progress_.find("history"); it != progress_.end()) {
     const auto* status = it->second.FindString("status");
     const auto* hist_err = it->second.FindString("error");
@@ -582,6 +596,7 @@ void ZanArcImport::FinishRun() {
   result.Merge(local_storage_result_.Clone());
   result.Merge(indexed_db_result_.Clone());
   result.Merge(site_permissions_result_.Clone());
+  result.Merge(addresses_result_.Clone());
   result.Set("siteDataSites", static_cast<int>(imported_site_origins_.size()));
   result.Set("categories", Categories());
   result.Set("partial", outcome.Partial());
