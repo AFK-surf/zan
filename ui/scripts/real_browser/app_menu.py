@@ -87,8 +87,19 @@ def check_pages(browser, until, *, settings=False):
         browser.check(("Settings" if settings else "Zan Menu") + " opened chrome://" + host)
         if settings and (opened() != target or window(target) != original_window or not dismissed()):
             raise AssertionError(f"{label} did not leave exactly the expected page and dismiss Settings")
+        original_title = initial[original][1]
+        closed_title = pages().get(target, ("", ""))[1]
         browser.cdp("Target.closeTarget", targetId=target)
-        until("returned to the original tab after " + label,
-              lambda: set(pages()) == {original}, browser.proc)
+
+        def returned():
+            if set(pages()) != {original}:
+                return False
+            tabs = [title for title, _ in browser.desktop.tab_buttons()
+                    if title not in ("New Tab", "Clear")]
+            if closed_title and closed_title != original_title and closed_title in tabs:
+                return False
+            return len(tabs) == 1 and (not original_title or tabs[0] == original_title)
+
+        until("returned to the original tab after " + label, returned, browser.proc)
         if settings:
             unchanged()
