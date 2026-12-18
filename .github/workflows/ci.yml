@@ -546,6 +546,7 @@ jobs:
           source ui/deps.env
           echo "pion_rev=${PION_REV}" >> "$GITHUB_OUTPUT"
           echo "invar_rev=${INVAR_REV}" >> "$GITHUB_OUTPUT"
+          echo "PION_CAS_SINCE=$(date +%s)" >> "$GITHUB_ENV"
 
       - uses: actions/setup-node@v4
         with:
@@ -1144,9 +1145,19 @@ jobs:
           Write-Host "U09_BROKEN_ENGINE_LAUNCH_ERROR_PASS"
           Write-Host "WIN_SINGLE_FILE_PION_INVAR_SFX_E2E_PASS"
 
+      # Shrinks the Windows installer Pion CAS before main saves it (drops ssa/*.ssa while keeping ssa/*.syms,
+      # transient staging, bare git mirrors, and entries unused in this run; never --drop-testbin on pion@ccda76fd,
+      # which also drops testmeta/ and testbin/*.o).
+      - name: Pack Windows installer Pion CAS (main only)
+        id: pion-cas-pack
+        if: github.ref == 'refs/heads/main' && steps.pion-cas.outputs.cache-hit != 'true'
+        continue-on-error: true
+        shell: cmd
+        run: '"%CD%\.pion\out\pionc_win_s3.exe" cache pack-ci --cache-dir "%RUNNER_TEMP%\pion-cas" --drop-ssa --locks installer/deps/invar/pion.lock,updater/pion/pion.toml --used-since %PION_CAS_SINCE% --json'
+
       - name: Save Windows Pion CAS (main only)
         id: pion-cas-save
-        if: github.ref == 'refs/heads/main' && steps.pion-cas.outputs.cache-hit != 'true'
+        if: github.ref == 'refs/heads/main' && steps.pion-cas.outputs.cache-hit != 'true' && steps.pion-cas-pack.outcome == 'success'
         uses: actions/cache/save@v4
         with:
           path: ${{ runner.temp }}\pion-cas
@@ -1203,6 +1214,7 @@ jobs:
           source ui/deps.env
           echo "pion_rev=${PION_REV}" >> "$GITHUB_OUTPUT"
           echo "invar_rev=${INVAR_REV}" >> "$GITHUB_OUTPUT"
+          echo "PION_CAS_SINCE=$(date +%s)" >> "$GITHUB_ENV"
 
       # Merge groups restore only; main runs save.
       - name: Restore Pion toolchain cache (macOS arm64)
@@ -1363,9 +1375,28 @@ jobs:
           if-no-files-found: error
           retention-days: 1
 
+      # Shrinks the macOS Pion CAS before main saves it (drops ssa/*.ssa while keeping ssa/*.syms, transient staging,
+      # and bare git mirrors; never --drop-testbin on pion@ccda76fd, which also drops testmeta/ and testbin/*.o).
+      # Omit --locks because shell_ui/zan_shell pin dmath-v0.1.0 by tag without a pion.lock; only pass --used-since
+      # when browser=true so browser=false main runs do not evict trace objects.
+      - name: Pack macOS Pion CAS (main only)
+        id: pion-cas-pack
+        if: github.ref == 'refs/heads/main' && steps.pion-cas.outputs.cache-hit != 'true'
+        continue-on-error: true
+        shell: bash
+        env:
+          ZAN_BROWSER_CHANGED: ${{ needs.changes.outputs.browser }}
+        run: |
+          set -euo pipefail
+          pack_args=(cache pack-ci --cache-dir "$RUNNER_TEMP/pion-cas" --drop-ssa --json)
+          if [ "$ZAN_BROWSER_CHANGED" = "true" ]; then
+            pack_args+=(--used-since "$PION_CAS_SINCE")
+          fi
+          .pion/out/pionc2 "${pack_args[@]}"
+
       - name: Save macOS Pion CAS (main only)
         id: pion-cas-save
-        if: github.ref == 'refs/heads/main' && steps.pion-cas.outputs.cache-hit != 'true'
+        if: github.ref == 'refs/heads/main' && steps.pion-cas.outputs.cache-hit != 'true' && steps.pion-cas-pack.outcome == 'success'
         uses: actions/cache/save@v4
         with:
           path: ${{ runner.temp }}/pion-cas
@@ -1591,6 +1622,7 @@ jobs:
           source ui/deps.env
           echo "pion_rev=${PION_REV}" >> "$GITHUB_OUTPUT"
           echo "invar_rev=${INVAR_REV}" >> "$GITHUB_OUTPUT"
+          echo "PION_CAS_SINCE=$(date +%s)" >> "$GITHUB_ENV"
 
       - name: Setup Windows pionc toolchain
         uses: ./.github/actions/setup-win-pion
@@ -1738,9 +1770,27 @@ jobs:
           if-no-files-found: error
           retention-days: 1
 
+      # Shrinks the Windows UI Pion CAS before main saves it (drops ssa/*.ssa while keeping ssa/*.syms, transient
+      # staging, and bare git mirrors; never --drop-testbin on pion@ccda76fd, which also drops testmeta/ and
+      # testbin/*.o). Omit --locks because shell_ui/zan_shell pin dmath-v0.1.0 by tag without a pion.lock; only pass
+      # --used-since when browser=true so browser=false main runs do not evict trace objects.
+      - name: Pack Windows UI Pion CAS (main only)
+        id: pion-cas-pack
+        if: github.ref == 'refs/heads/main' && steps.pion-cas.outputs.cache-hit != 'true'
+        continue-on-error: true
+        shell: cmd
+        env:
+          ZAN_BROWSER_CHANGED: ${{ needs.changes.outputs.browser }}
+        run: |
+          if "%ZAN_BROWSER_CHANGED%"=="true" (
+            "%CD%\.pion\out\pionc_win_s3.exe" cache pack-ci --cache-dir "%RUNNER_TEMP%\pion-cas" --drop-ssa --used-since %PION_CAS_SINCE% --json
+          ) else (
+            "%CD%\.pion\out\pionc_win_s3.exe" cache pack-ci --cache-dir "%RUNNER_TEMP%\pion-cas" --drop-ssa --json
+          )
+
       - name: Save Windows Pion CAS (main only)
         id: pion-cas-save
-        if: github.ref == 'refs/heads/main' && steps.pion-cas.outputs.cache-hit != 'true'
+        if: github.ref == 'refs/heads/main' && steps.pion-cas.outputs.cache-hit != 'true' && steps.pion-cas-pack.outcome == 'success'
         uses: actions/cache/save@v4
         with:
           path: ${{ runner.temp }}\pion-cas
