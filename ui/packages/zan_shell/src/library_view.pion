@@ -158,10 +158,22 @@ fn zan_lib_rail_item(rail : view::View, root : view::View, store : SidebarStore,
       let d = lg::is_dark_in(b)
       lg::over(lg::alpha(shell_ui::shell_wash_hover(d), hover_t() * (1.0 - on_t())), lg::alpha(shell_ui::shell_tab_selected(model), on_t()))
     }))
+    .edge(view::Live::By(fn() {
+      let k = on_t()
+      if k <= 0.0 {
+        (0.0, 0x00000000L)
+      } else {
+        let (w, c) = shell_ui::shell_tab_selected_edge(lg::is_dark_in(b))
+        (w, lg::alpha(c, k))
+      }
+    }))
     .focus_ring(view::Live::By(fn() { Some((2.0, 0.0, lg::surface_in(b).accent)) }))
     .ring_inset(true)
     shell_ui::shell_press(b, fn() { btn.pressed() })
-    let ink = fn() { if on() { shell_ui::shell_frame_ink(lg::is_dark_in(b)) } else { shell_ui::shell_frame_ink_secondary(lg::is_dark_in(b)) } }
+    let ink = fn() {
+      let d = lg::is_dark_in(b)
+      if on() { shell_ui::shell_tab_title_ink(d, false, true, false, false) } else { shell_ui::shell_frame_ink_secondary(d) }
+    }
     let _ = shell_ui::shell_icon_by(b, fn() { if on() { shell_ui::shell_icon_filled(glyph) } else { glyph } }, size=shell_ui::IC_MD, color_by=ink)
     b.show(wide, at_once=true, fn(lb : view::View) -> Unit {
       let _ = lb.rigid().points(view::Live::Is(false))

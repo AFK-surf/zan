@@ -98,7 +98,7 @@ test "A tab switch eases both rows between their two washes with no darker or gr
         }
         let docs_from = tsw_wash(t, docs_y)
         let mail_from = tsw_wash(t, my)
-        let selected = if dark { 0xC6CFD838L } else { 0xF9FCFFCDL }
+        let selected = if dark { 0xFFFFFF40L } else { 0xFFFFFFF2L }
         debug_assert(
           (docs_from & 0xFFL) == (selected & 0xFFL) && mail_from == (if pressed { shell_ui::shell_wash_hover(dark) } else { 0L }),
           "before: the selected card on Docs (\{docs_from}), \{if pressed { "the hover wash" } else { "nothing" }} on Mail (\{mail_from})",

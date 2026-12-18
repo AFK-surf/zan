@@ -432,6 +432,14 @@ test "Space theme editor: grain dial preview disc, wave containment, and dark/li
         let strong_bg = lg::over(c, shell_wash_strong(dark))
         let primary_on_strong = lg::over(strong_bg, shell_frame_ink(dark))
         debug_assert(ui::contrast_ratio(primary_on_strong, strong_bg) >= 4.5, "primary on strong wash < 4.5 for " + name + " dark=\{dark} iv=\{iv}")
+        // Sidebar active/inactive tab titles over selected card & bare frame ground stay >= 4.5:1 across all themes.
+        let tab_card_base = if dark { 0xFFFFFF40L } else { 0xFFFFFFF2L }
+        let tab_card_raw = (shell_mix(tab_card_base, rgba, if dark { 0.06 } else { 0.02 }) & 0xFFFFFF00L) | (tab_card_base & 0xFFL)
+        let tab_card = lg::over(c, tab_card_raw)
+        let act_ink = shell_tab_title_ink(dark, false, true, false, false)
+        let inact_ink = lg::over(c, shell_tab_title_ink(dark, false, false, false, false))
+        debug_assert(ui::contrast_ratio(act_ink, tab_card) >= 4.5, "active tab title contrast < 4.5 for " + name + " dark=\{dark} iv=\{iv}")
+        debug_assert(ui::contrast_ratio(inact_ink, c) >= 4.5, "inactive tab title contrast < 4.5 for " + name + " dark=\{dark} iv=\{iv}")
         if dark {
           debug_assert(ui::contrast_ratio(shell_frame_ink_secondary(true), strong_bg) >= 4.5, "Library placeholder on dark strong wash < 4.5 for " + name + " iv=\{iv}")
           debug_assert(ui::contrast_ratio(sk_ink_soft(true), strong_bg) >= 4.5, "sk_ink_soft on dark strong wash < 4.5 for " + name + " iv=\{iv}")

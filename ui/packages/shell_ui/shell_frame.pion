@@ -2091,7 +2091,18 @@ fn build_tab_row_by(
       }))
       .edge(view::Live::By(fn() {
         let s = sel_t()
-        if s <= 0.0 { (0.0, 0x00000000L) } else { (1.0, lg::alpha(shell_selection_ring(model), s)) }
+        if s > 0.0 {
+          return (1.0, lg::alpha(shell_selection_ring(model), s))
+        }
+        let a = act_t()
+        let l = lift_t()
+        let k = if a > l { a } else { l }
+        if k <= 0.0 {
+          (0.0, 0x00000000L)
+        } else {
+          let (w, c) = shell_tab_selected_edge(model.dark())
+          (w, lg::alpha(c, k))
+        }
       }))
       .shadow(view::Live::By(fn() {
         let a = act_t()
@@ -2222,7 +2233,7 @@ fn build_tab_row_by(
               in={fw}
               size={TX_ROW}
               weight={TX_ROW_WEIGHT}
-              color_by=>{if row_unloaded_c.get() || row_discarded_c.get() { sidebar_dimmed_ink(model.dark(), shell_space_uses_sidebar_paper(model)) } else { shell_frame_ink(model.dark()) }}
+              color_by=>{shell_tab_title_ink(model.dark(), shell_space_uses_sidebar_paper(model), is_active(), btn.hovered() || btn.pressed(), row_unloaded_c.get() || row_discarded_c.get())}
               text_by=>{tab_title()}
             />
             shell_fade_overflow(fw, words, soft=2.0 * TX_ROW)
@@ -2943,7 +2954,8 @@ fn build_split_tab_half(
             let words = <ui::Text
               in={fw}
               size={TX_BODY}
-              color_by=>{if unloaded_c.get() || discarded_c.get() { sidebar_dimmed_ink(model.dark(), shell_space_uses_sidebar_paper(model)) } else { shell_frame_ink(model.dark()) }}
+              weight={TX_ROW_WEIGHT}
+              color_by=>{shell_tab_title_ink(model.dark(), shell_space_uses_sidebar_paper(model), is_active(), btn.hovered() || btn.pressed(), unloaded_c.get() || discarded_c.get())}
               text_by=>{tab_title()}
             />
             shell_fade_overflow(fw, words, soft=1.5 * TX_BODY)
@@ -3200,6 +3212,15 @@ fn build_split_tab_row_by(
         let d = model.dark()
         let rest = lg::alpha(shell_wash_hover(d), h)
         if k <= 0.0 { rest } else { shell_mix_rgba(rest, shell_tab_selected(model), k) }
+      }))
+      .edge(view::Live::By(fn() {
+        let k = group_act_t()
+        if k <= 0.0 {
+          (0.0, 0x00000000L)
+        } else {
+          let (w, c) = shell_tab_selected_edge(model.dark())
+          (w, lg::alpha(c, k))
+        }
       }))
       .shadow(view::Live::By(fn() {
         let k = group_act_t()
