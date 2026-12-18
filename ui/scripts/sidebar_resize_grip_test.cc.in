@@ -677,10 +677,10 @@ void DockedBarShowsInTheGapOnly() {
     EXPECT(half.size() == 1 && SkColorGetA(half[0].color) == 58);
     w.gap->fade_.Finish();
     auto bar = Paint(w.gap);
-    // 4 DIP, centered in the 8 DIP gap, 8 DIP short of each end: 2 DIP clear of the sidebar and
-    // of the web card, so not one page pixel is covered.
+    // 4 DIP, centered in the 8 DIP gap, 16 DIP short of each end (about the frame inset and the
+    // card's corner): 2 DIP clear of the sidebar and of the web card, and never along its rounded corners.
     EXPECT(bar.size() == 1 && bar[0].rect.X == 2 && bar[0].rect.W == 4);
-    EXPECT(bar[0].rect.Y == 8 && bar[0].rect.H == Window::kHeight - 16 && bar[0].radius == 2);
+    EXPECT(bar[0].rect.Y == 16 && bar[0].rect.H == Window::kHeight - 32 && bar[0].radius == 2);
     EXPECT(bar[0].color == 0x73000000u && bar[0].style == cc::PaintFlags::kFill_Style);
     EXPECT(Paint(w.strip).empty());
     part->OnMouseExited(any);
@@ -747,7 +747,7 @@ void FloatingBarShowsBesideTheCard() {
   w.strip->fade_.Finish();
   auto bar = Paint(w.strip);
   // 3 DIP in the 5 DIP strip right of the card, filled dark and outlined light for any page.
-  EXPECT(bar.size() == 2 && bar[0].rect.X == 1 && bar[0].rect.W == 3 && bar[0].rect.Y == 8);
+  EXPECT(bar.size() == 2 && bar[0].rect.X == 1 && bar[0].rect.W == 3 && bar[0].rect.Y == 16);
   EXPECT(bar[0].color == 0x99000000u && bar[0].style == cc::PaintFlags::kFill_Style);
   EXPECT(bar[1].color == 0x80FFFFFFu && bar[1].style == cc::PaintFlags::kStroke_Style);
   EXPECT(Paint(w.gap).empty());
@@ -926,7 +926,7 @@ void ClaimedSeamStripYieldsThumbBandAndPaintsDockedBar(bool rtl) {
   w.strip->fade_.Finish();
   auto bar = Paint(w.strip);
   EXPECT(bar.size() == 1 && bar[0].style == cc::PaintFlags::kFill_Style && bar[0].color == 0x73000000u);
-  EXPECT(bar[0].rect.X == 1 && bar[0].rect.W == 2 && bar[0].rect.Y == 8);
+  EXPECT(bar[0].rect.X == 1 && bar[0].rect.W == 2 && bar[0].rect.Y == 16);
   w.strip->OnMouseExited(any);
 }
 

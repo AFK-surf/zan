@@ -4,6 +4,7 @@
 #include <cstdlib>
 
 #include "chrome/browser/ui/zan/zan_frame_spacing.h"
+#include "chrome/browser/ui/zan/zan_inset_corner_policy.h"
 
 namespace {
 
@@ -42,6 +43,10 @@ uint32_t Hsv(int hue, double s, double v) {
 int main() {
   using namespace zan;
 
+  // The bar ends about where the web card's rounded corners begin.
+  static_assert(kSidebarResizeBarEndInsetDip ==
+                kPageFrameInsetDip + static_cast<int>(kZanInsetCornerRadius) - 2);
+
   // The bar never touches either side of its strip, whatever the strip's
   // size: the frame gap beside the card, and the 5 DIP strip beside a floating
   // card. So it covers neither the sidebar nor a pixel of the web card.
@@ -58,12 +63,12 @@ int main() {
              "centered", w, h);
       Expect(bar.y == kSidebarResizeBarEndInsetDip &&
                  bar.y + bar.h == h - kSidebarResizeBarEndInsetDip,
-             "one separation short of each end", w, h);
+             "clear of the card's corners at each end", w, h);
       Expect(bar.w >= 3 && bar.w <= 4 && bar.h >= 2 * bar.w, "a bar, not a dot", w, h);
     }
   }
   const SidebarResizeBar gap = ComputeSidebarResizeBar(kPageFrameInsetDip, 700);
-  Expect(gap.x == 2 && gap.w == 4 && gap.y == 8 && gap.h == 684, "gap bar");
+  Expect(gap.x == 2 && gap.w == 4 && gap.y == 16 && gap.h == 668, "gap bar");
   const SidebarResizeBar floating = ComputeSidebarResizeBar(5, 700);
   Expect(floating.x == 1 && floating.w == 3, "floating bar");
   // Chromium's collapsed rail keeps a 2 DIP strip: too thin for a bar.
@@ -133,7 +138,7 @@ int main() {
   // (outside ZanShellView) and draws a 2 DIP centered bar `[1, 3)` clear of both sides.
   // An unclaimed 4 DIP strip still draws none.
   const SidebarResizeBar claimed_4 = ComputeSidebarResizeBar(4, 700, true);
-  Expect(claimed_4.x == 1 && claimed_4.w == 2 && claimed_4.y == 8 && claimed_4.h == 684,
+  Expect(claimed_4.x == 1 && claimed_4.w == 2 && claimed_4.y == 16 && claimed_4.h == 668,
          "claimed 4 DIP strip draws 2 DIP centered bar [1,3)", claimed_4.x, claimed_4.w);
   Expect(ComputeSidebarResizeBar(4, 700, false).empty(),
          "unclaimed 4 DIP strip still draws none");
