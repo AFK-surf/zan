@@ -93,6 +93,22 @@ inline LittleZanZoom LittleZanZoomAt(double t_ms,
           1 - (1 - fade) * (1 - fade)};
 }
 
+// Closing: back into the link, as Peek closes (zan_peek_motion_policy.cc):
+// from where the window is drawn when it starts, over 180 ms eased out
+// (cubic-bezier(0, 0, 0.58, 1), applied by the caller as `p`), fading as it
+// goes.
+inline constexpr double kLittleZanShrinkMs = 180;
+inline constexpr double kLittleZanShrinkEase[4] = {0, 0, 0.58, 1};
+constexpr LittleZanZoom LittleZanShrinkAt(double p,
+                                          const LittleZanZoom& from,
+                                          double link_x,
+                                          double link_y) {
+  p = std::clamp(p, 0.0, 1.0);
+  return {from.scale + (kLittleZanZoomStartScale - from.scale) * p,
+          from.cx + (link_x - from.cx) * p, from.cy + (link_y - from.cy) * p,
+          from.opacity * (1 - p)};
+}
+
 // A link that starts Zan opens Little Zan first and the browser window after
 // it, which would cover it. While Zan starts, Little Zan takes the front back
 // from a window that took it by itself; a window the person chose keeps it.

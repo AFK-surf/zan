@@ -6,6 +6,7 @@
 #include <cmath>
 #include <cstdint>
 
+#include "base/functional/callback.h"
 #include "chrome/browser/ui/zan/zan_little_zan_policy.h"
 #include "components/remote_cocoa/common/native_widget_ns_window.mojom.h"
 #include "ui/gfx/native_ui_types.h"
@@ -48,6 +49,15 @@ namespace zan {
 void PresentLittleZanWindow(NSWindow* window,
                             uint32_t frame_argb,
                             bool from_outside);
+
+bool DismissLittleZanWindow(NSWindow* window, void (^done)());
+
+bool DismissLittleZan(views::Widget* widget, base::RepeatingClosure done) {
+  return DismissLittleZanWindow(widget->GetNativeWindow().GetNativeNSWindow(),
+                                ^{
+                                  done.Run();
+                                });
+}
 
 void PresentLittleZan(views::Widget* widget,
                       uint32_t frame_argb,

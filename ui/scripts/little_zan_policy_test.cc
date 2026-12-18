@@ -81,6 +81,25 @@ int main() {
   assert(near(zan::LittleZanZoomAt(-5, 100, 900, 800, 500).scale,
               zan::kLittleZanZoomStartScale));
 
+  // Closing: from where it is drawn back into the link, gone at the end.
+  {
+    const zan::LittleZanZoom rest{1, 800, 500, 1};
+    const auto start = zan::LittleZanShrinkAt(0, rest, 100, 900);
+    assert(near(start.scale, 1) && near(start.cx, 800) && near(start.cy, 500) &&
+           near(start.opacity, 1));
+    for (double p : {1.0, 1.5}) {
+      const auto end = zan::LittleZanShrinkAt(p, rest, 100, 900);
+      assert(near(end.scale, zan::kLittleZanZoomStartScale) && near(end.cx, 100) &&
+             near(end.cy, 900) && near(end.opacity, 0));
+    }
+    // Mid-zoom it starts where the zoom had got to.
+    const auto mid = zan::LittleZanZoomAt(60, 100, 900, 800, 500);
+    const auto half = zan::LittleZanShrinkAt(0.5, mid, 100, 900);
+    assert(near(half.scale, (mid.scale + zan::kLittleZanZoomStartScale) / 2) &&
+           near(half.opacity, mid.opacity / 2));
+    static_assert(zan::kLittleZanShrinkMs == 180);
+  }
+
   // The link that starts Zan: Little Zan takes the front back from the
   // browser window that opens by itself, and from nothing the person chose.
   using zan::LittleZanFront;

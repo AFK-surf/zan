@@ -18,6 +18,7 @@
 #include "base/memory/weak_ptr.h"
 #include "base/strings/string_util.h"
 #include "base/strings/utf_string_conversions.h"
+#include "base/task/bind_post_task.h"
 #include "base/task/sequenced_task_runner.h"
 #include "build/build_config.h"
 #include "chrome/browser/autocomplete/autocomplete_classifier_factory.h"
@@ -107,6 +108,9 @@ namespace zan {
 views::NativeWidget* CreateLittleZanNativeWidget(views::Widget*);
 std::pair<int, int> LittleZanCaptionInsets(views::Widget*);
 void PresentLittleZan(views::Widget*, uint32_t frame_argb, bool from_outside);
+// Shrinks the window back into the link it came from, then runs `done`; false
+// when it closes as it is (Reduce Motion, hidden, full screen, ...).
+bool DismissLittleZan(views::Widget*, base::RepeatingClosure done);
 }  // namespace zan
 #elif BUILDFLAG(IS_WIN)
 #include <windows.h>
@@ -499,12 +503,34 @@ class LittleZan final : public views::WidgetDelegate,
     if (!contents_ || discard_) {
       return true;
     }
-    if (!before_unload_ && contents_->NeedToFireBeforeUnload()) {
+    if (!unloaded_ && !before_unload_ && contents_->NeedToFireBeforeUnload()) {
       before_unload_ = true;
       contents_->DispatchBeforeUnload(/*auto_cancel=*/false);
       return false;
     }
-    return !before_unload_;
+    return !before_unload_ && Shrunk();
+  }
+
+  // Little Zan goes back into the link it came out of before it closes.
+  bool Shrunk() {
+#if BUILDFLAG(IS_MAC)
+    if (shrunk_) {
+      return true;
+    }
+    if (!shrinking_) {
+      shrinking_ = DismissLittleZan(
+          widget_.get(), base::BindPostTaskToCurrentDefault(base::BindRepeating(
+                             &LittleZan::OnShrunk, weak_.GetWeakPtr())));
+    }
+    return !shrinking_;
+#else
+    return true;
+#endif
+  }
+
+  void OnShrunk() {
+    shrunk_ = true;
+    widget_->Close();
   }
 
   void BeforeUnloadFired(content::WebContents*,
@@ -513,7 +539,7 @@ class LittleZan final : public views::WidgetDelegate,
     *proceed_to_fire_unload = false;
     before_unload_ = false;
     if (proceed) {
-      discard_ = true;
+      unloaded_ = true;
       widget_->Close();
     }
   }
@@ -945,6 +971,9 @@ class LittleZan final : public views::WidgetDelegate,
   bool mounted_ = false;
   bool before_unload_ = false;
   bool discard_ = false;
+  bool unloaded_ = false;
+  bool shrinking_ = false;
+  bool shrunk_ = false;
   std::pair<int, int> insets_;
   int height_ = 0;
   bool menu_open_ = false;
