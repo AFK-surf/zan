@@ -554,6 +554,6 @@ fn sp_build_shortcuts(parent : view::View, q : () -> String, host : Option[Setti
 fn sp_shortcuts_reset(hdr : view::View, shown : () -> Bool, host : SettingsShortcuts) -> Unit {
   hdr.show(fn() { shown() && (host.editable)() }, at_once=true, fn(v : view::View) -> Unit {
     let _ = v.height(view::Live::Is(Some(SP_32))).center().shrink(view::Live::Is(0.0))
-    let _ = sk_button(v, fn() { "Reset All to Defaults" }, host.on_reset, small=true, disabled=fn() { (host.custom)().length() == 0 })
+    let _ = sk_button(v, fn() { "Reset All to Defaults" }, host.on_reset, disabled=fn() { (host.custom)().length() == 0 })
   })
 }

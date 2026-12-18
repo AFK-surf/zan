@@ -1916,7 +1916,7 @@ pub fn build_arc_import(parent : view::View, store : SidebarStore, matches : (St
   }, fn() { matches(arc_kw) && !store.is_off_the_record.get() }, fn(g : view::View) -> Unit {
     shell_ui::shell_settings_row(g, shell_ui::ICON_DOWNLOAD, "Import from Another Browser", fn(tr : view::View) -> Unit {
       let _ = shell_ui::sk_button(tr, fn() { "Import from Another Browser…" }, fn() { arc_import_open(store) }, kind=shell_ui::SkButton::Primary,
-        small=true, min_w=72.0, text_by=fn() { "Import…" })
+        min_w=72.0, text_by=fn() { "Import…" })
     })
   })
 }
