@@ -130,72 +130,36 @@ PID_MANIFEST=$!
   # 3. Pure C++20 offline modules & policy headers must stay clean under -Wunsafe-buffer-usage -Werror.
   CXX_BIN="${CXX:-clang++}"
   if command -v "$CXX_BIN" >/dev/null 2>&1 && "$CXX_BIN" --version 2>/dev/null | grep -qi clang; then
-    inputs=()
-    for src in \
-      "$ROOT/engine/overlay/chrome/browser/ui/zan/zan_profile_gate.cc" \
-      "$ROOT/engine/overlay/chrome/browser/ui/zan/zan_atc_matcher.cc"; do
-      if [ -f "$src" ]; then
-        inputs+=("$src")
+    # Every zan_*_policy.h is discovered by glob, so a new policy header can never be left unchecked;
+    # only the few pure modules outside that naming pattern are listed. A listed file that disappears fails loud.
+    ZAN_DIR="$ROOT/engine/overlay/chrome/browser/ui/zan"
+    inputs=("$ZAN_DIR"/zan_*_policy.h)
+    for extra in zan_profile_gate.cc zan_peek_motion_policy.cc zan_peek_rail_lease.h zan_invar_mount.h; do
+      if [ ! -f "$ZAN_DIR/$extra" ]; then
+        echo "ERROR: unsafe-buffer check input $ZAN_DIR/$extra is missing; update check-pr-budget.sh." >&2
+        exit 1
       fi
-    done
-    source_count="${#inputs[@]}"
-    for hdr in \
-      "$ROOT/engine/overlay/chrome/browser/ui/zan/zan_win_layout_policy.h" \
-      "$ROOT/engine/overlay/chrome/browser/ui/zan/zan_compact_header_policy.h" \
-      "$ROOT/engine/overlay/chrome/browser/ui/zan/zan_frame_drag_policy.h" \
-      "$ROOT/engine/overlay/chrome/browser/ui/zan/zan_frame_theme_policy.h" \
-      "$ROOT/engine/overlay/chrome/browser/ui/zan/zan_inset_corner_policy.h" \
-      "$ROOT/engine/overlay/chrome/browser/ui/zan/zan_sidebar_resize_policy.h" \
-      "$ROOT/engine/overlay/chrome/browser/ui/zan/zan_sidebar_mode_policy.h" \
-      "$ROOT/engine/overlay/chrome/browser/ui/zan/zan_vsync_pump_policy.h" \
-      "$ROOT/engine/overlay/chrome/browser/ui/zan/zan_favicon_policy.h" \
-      "$ROOT/engine/overlay/chrome/browser/ui/zan/zan_extensions_policy.h" \
-      "$ROOT/engine/overlay/chrome/browser/ui/zan/zan_omnibox_policy.h" \
-      "$ROOT/engine/overlay/chrome/browser/ui/zan/zan_address_anchor_policy.h" \
-      "$ROOT/engine/overlay/chrome/browser/ui/zan/zan_arc_import_policy.h" \
-      "$ROOT/engine/overlay/chrome/browser/ui/zan/zan_arc_import_extra_policy.h" \
-      "$ROOT/engine/overlay/chrome/browser/ui/zan/zan_arc_import_passwords_policy.h" \
-      "$ROOT/engine/overlay/chrome/browser/ui/zan/zan_arc_import_proprietary_policy.h" \
-      "$ROOT/engine/overlay/chrome/browser/ui/zan/zan_boost_policy.h" \
-      "$ROOT/engine/overlay/chrome/browser/ui/zan/zan_updater_policy.h" \
-      "$ROOT/engine/overlay/chrome/browser/ui/zan/zan_webview_drag_policy.h" \
-      "$ROOT/engine/overlay/chrome/browser/ui/zan/zan_download_policy.h" \
-      "$ROOT/engine/overlay/chrome/browser/ui/zan/zan_split_drag_policy.h" \
-      "$ROOT/engine/overlay/chrome/browser/ui/zan/zan_tab_batch_policy.h" \
-      "$ROOT/engine/overlay/chrome/browser/ui/zan/zan_tab_tearoff_policy.h" \
-      "$ROOT/engine/overlay/chrome/browser/ui/zan/zan_peek_motion_policy.h" \
-      "$ROOT/engine/overlay/chrome/browser/ui/zan/zan_peek_motion_policy.cc" \
-      "$ROOT/engine/overlay/chrome/browser/ui/zan/zan_peek_rail_policy.h" \
-      "$ROOT/engine/overlay/chrome/browser/ui/zan/zan_peek_rail_lease.h" \
-      "$ROOT/engine/overlay/chrome/browser/ui/zan/zan_essentials_policy.h" \
-      "$ROOT/engine/overlay/chrome/browser/ui/zan/zan_pinned_tab_policy.h" \
-      "$ROOT/engine/overlay/chrome/browser/ui/zan/zan_site_controls_policy.h" \
-      "$ROOT/engine/overlay/chrome/browser/ui/zan/zan_space_theme_policy.h" \
-      "$ROOT/engine/overlay/chrome/browser/ui/zan/zan_invar_mount.h"; do
-      if [ -f "$hdr" ]; then
-        inputs+=("$hdr")
-      fi
+      inputs+=("$ZAN_DIR/$extra")
     done
     # Each header needs a fresh translation unit: an earlier include must not hide a missing one.
     jobs="$(nproc 2>/dev/null || sysctl -n hw.ncpu 2>/dev/null || echo 1)"
-    python3 - "$CXX_BIN" "$jobs" "$source_count" "$ROOT/engine/overlay" "${inputs[@]}" <<'PYTHON'
+    python3 - "$CXX_BIN" "$jobs" "$ROOT/engine/overlay" "${inputs[@]}" <<'PYTHON'
 from concurrent.futures import ThreadPoolExecutor
 import subprocess
 import sys
 
-compiler, jobs, source_count, overlay, *inputs = sys.argv[1:]
+compiler, jobs, overlay, *inputs = sys.argv[1:]
 
-def check(item):
-    index, path = item
+def check(path):
     flags = ["-std=c++20", "-Wunsafe-buffer-usage", "-Werror"]
-    if index >= int(source_count):
+    if path.endswith(".h"):
         flags.extend(["-x", "c++"])
     return subprocess.run([compiler, *flags, "-fsyntax-only", "-I" + overlay, path], stderr=subprocess.PIPE)
 
 failed = False
 with ThreadPoolExecutor(max_workers=max(1, min(4, int(jobs)))) as pool:
     # map yields results in input order even when compilers finish out of order.
-    for result in pool.map(check, enumerate(inputs)):
+    for result in pool.map(check, inputs):
         sys.stderr.buffer.write(result.stderr)
         failed |= result.returncode != 0
 sys.exit(failed)
