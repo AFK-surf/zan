@@ -716,6 +716,203 @@ class NativeCI(unittest.TestCase):
         self.assertFalse(observed["exists_before"])
         self.assertTrue(observed["exists_after"])
 
+    @staticmethod
+    def _parse_ci_job_steps(workflow_text: str, job_name: str) -> list[dict[str, str]]:
+        lines = workflow_text.splitlines()
+        in_jobs = False
+        in_job = False
+        in_steps = False
+        steps: list[dict[str, str]] = []
+        current: dict[str, str] | None = None
+        block_key: str | None = None
+        block_indent = 0
+
+        for line in lines:
+            if not in_jobs:
+                if line.rstrip() == "jobs:":
+                    in_jobs = True
+                continue
+            if line and not line.startswith(" "):
+                break
+            if not in_job:
+                if re.match(rf"^  {re.escape(job_name)}:\s*$", line):
+                    in_job = True
+                continue
+            if re.match(r"^  [A-Za-z0-9_-]+:\s*$", line):
+                break
+            if not in_steps:
+                if re.match(r"^    steps:\s*$", line):
+                    in_steps = True
+                continue
+            if re.match(r"^    [A-Za-z0-9_-]+:", line):
+                break
+
+            if block_key is not None:
+                if not line.strip():
+                    current[block_key] += "\n"
+                    continue
+                indent = len(line) - len(line.lstrip(" "))
+                if indent >= block_indent:
+                    current[block_key] += line[block_indent:] + "\n"
+                    continue
+                block_key = None
+
+            if re.match(r"^      -\s+", line):
+                current = {}
+                steps.append(current)
+                rest = line[8:]
+                m = re.match(r"^([A-Za-z0-9_-]+):\s*(.*)$", rest)
+                if m:
+                    current[m.group(1)] = m.group(2).strip()
+                continue
+            if current is None or not line.strip() or line.lstrip().startswith("#"):
+                continue
+            m = re.match(r"^        ([A-Za-z0-9_-]+):\s*(.*)$", line)
+            if m:
+                key, val = m.group(1), m.group(2).strip()
+                if val in ("|", ">", "|-", ">-", ""):
+                    current[key] = ""
+                    block_key = key
+                    block_indent = 10
+                else:
+                    current[key] = val
+        return steps
+
+    @classmethod
+    def _check_pion_cas_pack_guards(cls, workflow_text: str) -> list[str]:
+        errors: list[str] = []
+        specs = {
+            "win-installer-smoke": {
+                "shell": "cmd",
+                "binary": "pionc_win_s3.exe",
+                "browser_gated": False,
+                "required_locks": ("installer/deps/invar/pion.lock", "updater/pion/pion.toml"),
+            },
+            "native-ui": {
+                "shell": "bash",
+                "binary": ".pion/out/pionc2",
+                "browser_gated": True,
+                "required_locks": (),
+            },
+            "native-ui-win": {
+                "shell": "cmd",
+                "binary": "pionc_win_s3.exe",
+                "browser_gated": True,
+                "required_locks": (),
+            },
+        }
+        for job_name, spec in specs.items():
+            steps = cls._parse_ci_job_steps(workflow_text, job_name)
+            by_id = {s.get("id", ""): (idx, s) for idx, s in enumerate(steps) if s.get("id")}
+            if "pion-cas" not in by_id or "pion-cas-pack" not in by_id or "pion-cas-save" not in by_id:
+                errors.append(f"{job_name}: missing pion-cas / pion-cas-pack / pion-cas-save step")
+                continue
+            restore_idx, _ = by_id["pion-cas"]
+            pack_idx, pack = by_id["pion-cas-pack"]
+            save_idx, save = by_id["pion-cas-save"]
+
+            if not (restore_idx < pack_idx < save_idx):
+                errors.append(f"{job_name}: expected pion-cas < pion-cas-pack < pion-cas-save")
+
+            since_before_restore = any(
+                "PION_CAS_SINCE=$(date +%s)" in s.get("run", "")
+                for s in steps[:restore_idx]
+            )
+            if not since_before_restore:
+                errors.append(f"{job_name}: PION_CAS_SINCE must be recorded before Restore Pion CAS")
+
+            pack_if = pack.get("if", "")
+            if "github.ref == 'refs/heads/main'" not in pack_if or "steps.pion-cas.outputs.cache-hit != 'true'" not in pack_if:
+                errors.append(f"{job_name}: pion-cas-pack must run only on main && !cache-hit")
+            if pack.get("continue-on-error") != "true":
+                errors.append(f"{job_name}: pion-cas-pack must set continue-on-error: true")
+            if pack.get("shell") != spec["shell"]:
+                errors.append(f"{job_name}: pion-cas-pack expected shell={spec['shell']}, got {pack.get('shell')!r}")
+
+            run_body = pack.get("run", "")
+            if spec["binary"] not in run_body or "cache pack-ci" not in run_body:
+                errors.append(f"{job_name}: pion-cas-pack must invoke {spec['binary']} cache pack-ci")
+            if "--drop-ssa" not in run_body:
+                errors.append(f"{job_name}: pion-cas-pack must pass --drop-ssa")
+            if "--drop-testbin" in run_body:
+                errors.append(f"{job_name}: pion-cas-pack must NOT pass --drop-testbin on pion@ccda76fd")
+            if "--json" not in run_body:
+                errors.append(f"{job_name}: pion-cas-pack must pass --json")
+
+            if spec["browser_gated"]:
+                env_body = pack.get("env", "")
+                if "ZAN_BROWSER_CHANGED: ${{ needs.changes.outputs.browser }}" not in env_body:
+                    errors.append(f"{job_name}: pion-cas-pack must bind ZAN_BROWSER_CHANGED from needs.changes.outputs.browser")
+                if "ZAN_BROWSER_CHANGED" not in run_body or "--used-since" not in run_body:
+                    errors.append(f"{job_name}: pion-cas-pack must gate --used-since on ZAN_BROWSER_CHANGED")
+                if spec["shell"] == "cmd" and ") else (" not in run_body:
+                    errors.append(f"{job_name}: cmd pion-cas-pack must keep a browser=false branch without --used-since")
+                if "--locks" in run_body:
+                    errors.append(f"{job_name}: pion-cas-pack must omit --locks while shell_ui/zan_shell lack pion.lock")
+            else:
+                if "--used-since" not in run_body or "PION_CAS_SINCE" not in run_body:
+                    errors.append(f"{job_name}: pion-cas-pack must pass --used-since with PION_CAS_SINCE")
+                m_locks = re.search(r"--locks\s+([^\s'\"]+)", run_body)
+                if not m_locks:
+                    errors.append(f"{job_name}: pion-cas-pack must pass --locks")
+                else:
+                    locks = set(m_locks.group(1).split(","))
+                    for req in spec["required_locks"]:
+                        if req not in locks:
+                            errors.append(f"{job_name}: pion-cas-pack --locks missing {req}")
+
+            save_if = save.get("if", "")
+            if "steps.pion-cas-pack.outcome == 'success'" not in save_if:
+                errors.append(f"{job_name}: pion-cas-save must require steps.pion-cas-pack.outcome == 'success'")
+        return errors
+
+    def test_ci_workflow_pion_cas_pack_guards_and_negative_controls(self):
+        ci_yml = (SCRIPTS.parent.parent / ".github/workflows/ci.yml").read_text(encoding="utf-8")
+        self.assertEqual(self._check_pion_cas_pack_guards(ci_yml), [])
+
+        # Negative controls: each single regression must be caught.
+        mutated_drop_testbin = ci_yml.replace("--drop-ssa --locks", "--drop-ssa --drop-testbin --locks", 1)
+        self.assertTrue(any("--drop-testbin" in e for e in self._check_pion_cas_pack_guards(mutated_drop_testbin)))
+
+        mutated_pr_pack = ci_yml.replace(
+            "      - name: Pack macOS Pion CAS (main only)\n"
+            "        id: pion-cas-pack\n"
+            "        if: github.ref == 'refs/heads/main' && steps.pion-cas.outputs.cache-hit != 'true'",
+            "      - name: Pack macOS Pion CAS (main only)\n"
+            "        id: pion-cas-pack\n"
+            "        if: steps.pion-cas.outputs.cache-hit != 'true'",
+            1,
+        )
+        self.assertTrue(any("main && !cache-hit" in e for e in self._check_pion_cas_pack_guards(mutated_pr_pack)))
+
+        mutated_unconditional_since = ci_yml.replace(
+            "          if [ \"$ZAN_BROWSER_CHANGED\" = \"true\" ]; then\n"
+            "            pack_args+=(--used-since \"$PION_CAS_SINCE\")\n"
+            "          fi",
+            "          pack_args+=(--used-since \"$PION_CAS_SINCE\")",
+            1,
+        )
+        self.assertTrue(any("ZAN_BROWSER_CHANGED" in e for e in self._check_pion_cas_pack_guards(mutated_unconditional_since)))
+
+        mutated_missing_lock = ci_yml.replace(
+            "--locks installer/deps/invar/pion.lock,updater/pion/pion.toml",
+            "--locks updater/pion/pion.toml",
+            1,
+        )
+        self.assertTrue(any("installer/deps/invar/pion.lock" in e for e in self._check_pion_cas_pack_guards(mutated_missing_lock)))
+
+        mutated_save_if = ci_yml.replace(
+            "      - name: Save Windows Pion CAS (main only)\n"
+            "        id: pion-cas-save\n"
+            "        if: github.ref == 'refs/heads/main' && steps.pion-cas.outputs.cache-hit != 'true' && steps.pion-cas-pack.outcome == 'success'",
+            "      - name: Save Windows Pion CAS (main only)\n"
+            "        id: pion-cas-save\n"
+            "        if: github.ref == 'refs/heads/main' && steps.pion-cas.outputs.cache-hit != 'true'",
+            1,
+        )
+        self.assertNotEqual(mutated_save_if, ci_yml)
+        self.assertTrue(any("pion-cas-pack.outcome == 'success'" in e for e in self._check_pion_cas_pack_guards(mutated_save_if)))
+
 
 if __name__ == "__main__":
     unittest.main()
