@@ -1698,6 +1698,24 @@ fn build_sidebar_context_menu(
   }))
 }
 
+///| The active Space's own color, or None on Paper (no color of its own), as `shell_ui`'s `shell_space_tint`.
+fn zan_active_space_tint(store : SidebarStore) -> Option[Int64] {
+  let cur = store.active_space_id.get()
+  let sids = store.space_ids.get()
+  for idx, sid in sids {
+    if sid == cur || (cur == "" && idx == 0) {
+      let sp = store.space_signal(sid).get()
+      if sp.theme.is_unset() {
+        return if idx == 0 { None } else { Some(zan_space_accent_at(idx)) }
+      }
+      let color = sp.theme.points[0].rgba
+      let (px, py) = proto::paper_theme_spot
+      return if color == proto::space_theme_point_at(px, py).rgba { None } else { Some(color) }
+    }
+  }
+  None
+}
+
 fn build_sidebar_footer(sb : view::View, store : SidebarStore) -> Unit {
   // Arc-style compact Update Ready pill in the sidebar footer when a staged
   // incremental update is ready to apply on restart.
@@ -1711,35 +1729,41 @@ fn build_sidebar_footer(sb : view::View, store : SidebarStore) -> Unit {
         "Restart to Update"
       }
     }
-    let _ = headless::button(
+    // Liquid Glass capsule tinted with the active Space's color: a pale color keeps its tone under a near-black
+    // label, any other is darkened as far as a white label needs. Paper has no color: clear glass, body ink.
+    let pill_space = fn() -> Option[Int64] {
+      match zan_active_space_tint(store) {
+        Some(c) => Some((c & 0xFFFFFF00L) | 0xFFL)
+        None => None
+      }
+    }
+    let pill_pale = fn(c : Int64) -> Bool { ui::contrast_ratio(0x1C1C1EFFL, c) >= 7.0 }
+    let pill_tint = fn() -> Int64 {
+      match pill_space() {
+        Some(c) => if pill_pale(c) { c } else { lg::prominent_accent_fill(c, high_contrast=true, dark=lg::is_dark_in(wrap)) }
+        None => 0L
+      }
+    }
+    let _ = lg::liquid_button_node(
       wrap,
       label_by,
-      fn(_e) -> Unit { (store.invoke)("restartToUpdate", "{}") },
-      fn(b : view::View, btn : headless::Button) -> Unit {
-        let _ = b
-        .row(view::Live::Is(true))
-        .lines_up(view::Live::Is(Some(view::Along::Middle)))
-        .lies_along(view::Live::Is(view::Lies::Middle))
-        .height(view::Live::Is(Some(28.0)))
-        .padding(view::Live::Is((10.0, 0.0, 10.0, 0.0)))
-        .radius(view::Live::Is(14.0))
-        .rigid()
-        .ground(view::Live::By(fn() {
-          let base = lg::prominent_accent_fill(lg::surface_in(b).accent, high_contrast=true, dark=lg::is_dark_in(b))
-          if btn.pressed() {
-            lg::over(base, 0x00000028L)
-          } else if btn.hovered() {
-            lg::over(base, 0xFFFFFF1AL)
-          } else {
-            base
-          }
-        }))
+      fn() { (store.invoke)("restartToUpdate", "{}") },
+      flat=false,
+      height=28.0,
+      px=10.0,
+      tint_by=fn() { pill_tint() },
+      content=fn(c : view::View) -> Unit {
         let _ = <ui::Text
-          in={b}
+          in={c}
           size={11.0}
           weight={600}
           lines={1}
-          color_by=>{0xFFFFFFFFL}
+          color_by=>{
+            match pill_space() {
+              Some(sc) => if pill_pale(sc) { 0x1C1C1EFFL } else { 0xFFFFFFFFL }
+              None => lg::surface_in(c).ink
+            }
+          }
           text_by=>{label_by()}
         />.allow_ellipsis(view::Live::Is(true))
       },

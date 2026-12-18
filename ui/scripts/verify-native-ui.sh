@@ -78,8 +78,8 @@ trap 'rm -rf "$GATE_DIR" "$TMP_BIN" "$LEAK_BIN"' EXIT
 if [ "$STEPS" != macos ]; then
 # 1. Verify zero Glass::liquid, `liquid_toggle_node` only in settings_kit's `sk_switch` (lens=false: no glass lens),
 #    and zero unauthorized `<lg::TextField>`/`<lg::Button>` across BOTH `ui/packages/zan_shell` and vendored
-#    `ui/packages/shell_ui` (material rule: sidebar has 0 glass; floating overlays use single-layer outer glass shells
-#    with flat interior controls).
+#    `ui/packages/shell_ui` (material rule: sidebar has 0 glass but the footer's Update pill, one `lg::liquid_button_node`
+#    tinted with the Space's color; floating overlays use single-layer outer glass shells with flat interior controls).
 if grep -rn --include='*.pion' "Glass::liquid" "$ROOT/ui/packages/zan_shell" "$ROOT/ui/packages/shell_ui" ||
   grep -rn --include='*.pion' "liquid_toggle_node" "$ROOT/ui/packages/zan_shell" "$ROOT/ui/packages/shell_ui" | grep -v "/shell_ui/settings_kit.pion:"; then
   echo "ERROR: Glass::liquid, or liquid_toggle_node outside settings_kit's sk_switch, found in ui/packages/{zan_shell,shell_ui} (forbidden nested/sidebar glass)" >&2
