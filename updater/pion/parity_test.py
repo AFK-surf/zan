@@ -1699,6 +1699,14 @@ def fake_sign(data: bytes) -> bytes:
     return bytes(signed + table)
 
 
+def pe_cert_size(data: bytes) -> int:
+    """Size of a PE image's certificate table (data directory 4), 0 when it carries none."""
+    pe = int.from_bytes(data[0x3C:0x40], "little")
+    opt = pe + 24
+    entry = opt + (112 if data[opt:opt + 2] == b"\x0b\x02" else 96) + 4 * 8
+    return int.from_bytes(data[entry + 4:entry + 8], "little")
+
+
 def sfx_trailer(path: Path) -> dict:
     data = path.read_bytes()
     entry = 0x98 + 112 + 4 * 8
@@ -2375,10 +2383,18 @@ def check_windows_setup_pack(pion_tool: Path, tmp: Path) -> int:
     script = root / "sign.ps1"
     script.write_text(
         '$cert = New-SelfSignedCertificate -Type CodeSigningCert -Subject "CN=Zan parity" -CertStoreLocation Cert:\\CurrentUser\\My\n'
-        'try { foreach ($f in $args) { $r = Set-AuthenticodeSignature -FilePath $f -Certificate $cert -HashAlgorithm SHA256;'
-        ' if (-not $r.SignerCertificate) { throw "unsigned $f" } } }\n'
+        # A freshly written .exe can be briefly held by an on-access scanner; Set-AuthenticodeSignature then
+        # reports a result yet leaves the file unsigned. Trust only what is on disk, and retry a few times.
+        'try { foreach ($f in $args) { for ($i = 1; -not (Get-AuthenticodeSignature -FilePath $f).SignerCertificate; $i++) {\n'
+        '  if ($i -gt 5) { throw "unsigned ${f}: $($r.Status) $($r.StatusMessage)" }\n'
+        '  if ($i -gt 1) { [Console]::Error.WriteLine("retry signing ${f}: $($r.Status) $($r.StatusMessage)"); Start-Sleep -Milliseconds 300 }\n'
+        '  $r = Set-AuthenticodeSignature -FilePath $f -Certificate $cert -HashAlgorithm SHA256 } } }\n'
         'finally { Remove-Item -Path ("Cert:\\CurrentUser\\My\\" + $cert.Thumbprint) }\n', encoding="utf-8")
-    sign = lambda *files: subprocess.check_call(["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(script), *map(str, files)])
+
+    def sign(*files: Path) -> None:
+        subprocess.check_call(["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(script), *map(str, files)], timeout=300)
+        for f in files:
+            assert pe_cert_size(f.read_bytes()) > 0, f"{f} has no certificate table after signing"
     sign(uninstaller)
     pack_tool = [str(pion_tool), "setup-pack"]
     checks = 0
