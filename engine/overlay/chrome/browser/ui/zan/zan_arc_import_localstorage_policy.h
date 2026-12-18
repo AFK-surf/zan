@@ -36,6 +36,7 @@ enum class LocalStorageDbStatus {
   kMissing,
   kPermissionDenied,
   kUnsupportedVersion,
+  kLegacyFormat,
   kReadFailed,
 };
 
@@ -221,10 +222,12 @@ inline LocalStorageScanDecision SummarizeLocalStorageScan(LocalStorageBackend ba
   return {false, ""};
 }
 
-// Honest status and reason code for localStorage import. Neither backend present = 0 sites (done);
-// permission denied, unsupported version, read failure, and total write failure each have distinct codes.
+// Honest status and reason code for localStorage import. Neither backend present or legacy webappsstore = 0 sites
+// (done, not an error); permission denied, unsupported version, read failure, and total write failure get error codes.
 inline LocalStorageResult SummarizeLocalStorage(LocalStorageDbStatus db_status, const LocalStorageTally& t) {
-  if (db_status == LocalStorageDbStatus::kMissing) return {"done", ""};
+  if (db_status == LocalStorageDbStatus::kMissing || db_status == LocalStorageDbStatus::kLegacyFormat) {
+    return {"done", ""};
+  }
   if (db_status == LocalStorageDbStatus::kPermissionDenied) return {"error", "local_storage_permission_denied"};
   if (db_status == LocalStorageDbStatus::kUnsupportedVersion) return {"error", "local_storage_unsupported_version"};
   if (db_status == LocalStorageDbStatus::kReadFailed) return {"error", "local_storage_read_failed"};

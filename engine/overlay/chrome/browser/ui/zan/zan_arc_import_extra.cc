@@ -345,15 +345,19 @@ base::DictValue ReadArcExtras(const arc::BrowserSource& source,
                               const std::string& profile_dir) {
   if (arc::IsFirefoxFamily(source)) {
     const FirefoxHistoryScan hist = CountFirefoxHistory(root, profile_dir, NowUs());
+    const CookieScanSummary cookies = CountFirefoxCookies(root, profile_dir);
+    const LocalStorageScanSummary ls = ProbeFirefoxLocalStorage(root, profile_dir);
     base::DictValue result;
     if (!hist.error.empty()) result.Set("historyError", hist.error);
     result.Set("historyEstimated", true);
     result.Set("history", hist.count);
     result.Set("passwords", 0);
     result.Set("passwordsAvailable", false);
-    result.Set("cookies", 0);
-    result.Set("cookiesAvailable", false);
-    result.Set("localStorageAvailable", false);
+    result.Set("cookies", cookies.count);
+    result.Set("cookiesAvailable", cookies.count > 0);
+    if (!cookies.error.empty()) result.Set("cookiesError", cookies.error);
+    result.Set("localStorageAvailable", ls.available);
+    if (!ls.error.empty()) result.Set("localStorageError", ls.error);
     result.Set("indexedDbAvailable", false);
     result.Set("extensions", base::ListValue());
     result.Set("platform", kPlatform);
@@ -458,6 +462,8 @@ void ZanArcImport::Begin(const arc::Kinds& kinds,
                         .Set("cookiesDenied", false)
                         .Set("cookiesSkipped", 0)
                         .Set("cookiesSkippedAppBound", 0)
+                        .Set("cookiesSkippedContainer", 0)
+                        .Set("cookiesSkippedPartitioned", 0)
                         .Set("cookiesExisting", 0)
                         .Set("cookiesExpired", 0)
                         .Set("cookiesRejected", 0);
@@ -468,7 +474,8 @@ void ZanArcImport::Begin(const arc::Kinds& kinds,
                               .Set("localStorageOverQuota", 0)
                               .Set("localStorageSkipped", 0)
                               .Set("localStorageFailed", 0)
-                              .Set("localStorageLimitReached", false);
+                              .Set("localStorageLimitReached", false)
+                              .Set("localStorageLegacy", false);
   indexed_db_result_ = base::DictValue()
                            .Set("indexedDbSites", 0)
                            .Set("indexedDbExisting", 0)

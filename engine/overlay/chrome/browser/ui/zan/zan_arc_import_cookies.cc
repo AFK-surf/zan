@@ -99,17 +99,6 @@ net::CookieSourceType DbSourceType(int v) {
                   : net::CookieSourceType::kOther;
 }
 
-std::unique_ptr<net::CanonicalCookie> BuildCanonicalCookie(const arc::CookieRow& r, std::string_view value) {
-  auto partition_key = net::CookiePartitionKey::FromStorage(r.top_frame_site_key, r.has_cross_site_ancestor);
-  if (!partition_key.has_value()) return nullptr;
-  return net::CanonicalCookie::FromStorage(
-      r.name, std::string(value), r.host_key, r.path, TimeOf(r.creation_utc),
-      r.has_expires ? TimeOf(r.expires_utc) : base::Time(), TimeOf(r.last_access_utc), TimeOf(r.last_update_utc),
-      r.is_secure, r.is_httponly, DbSameSite(r.samesite), DbPriority(r.priority), std::move(partition_key.value()),
-      DbSourceScheme(r.source_scheme), r.source_port, DbSourceType(r.source_type),
-      net::CanonicalCookieFromStorageCallSite::kSqlitePersistentCookieStore);
-}
-
 arc::CookieDedupKey DedupKeyOf(const net::CanonicalCookie& c) {
   const auto& pk = c.PartitionKey();
   return arc::CookieDedupKey{
@@ -150,6 +139,17 @@ struct WriteCounters {
 };
 
 }  // namespace
+
+std::unique_ptr<net::CanonicalCookie> BuildCanonicalCookie(const arc::CookieRow& r, std::string_view value) {
+  auto partition_key = net::CookiePartitionKey::FromStorage(r.top_frame_site_key, r.has_cross_site_ancestor);
+  if (!partition_key.has_value()) return nullptr;
+  return net::CanonicalCookie::FromStorage(
+      r.name, std::string(value), r.host_key, r.path, TimeOf(r.creation_utc),
+      r.has_expires ? TimeOf(r.expires_utc) : base::Time(), TimeOf(r.last_access_utc), TimeOf(r.last_update_utc),
+      r.is_secure, r.is_httponly, DbSameSite(r.samesite), DbPriority(r.priority), std::move(partition_key.value()),
+      DbSourceScheme(r.source_scheme), r.source_port, DbSourceType(r.source_type),
+      net::CanonicalCookieFromStorageCallSite::kSqlitePersistentCookieStore);
+}
 
 CookieScanSummary CountArcCookies(const arc::BrowserSource& source,
                                   const base::FilePath& user_data,
@@ -279,6 +279,8 @@ void ZanArcImport::Cookies() {
   cookies_result_.Set("cookiesDenied", pending_cookies_->key == arc::KeyStatus::kDenied);
   cookies_result_.Set("cookiesSkipped", pending_cookies_->tally.Skipped());
   cookies_result_.Set("cookiesSkippedAppBound", pending_cookies_->tally.app_bound);
+  cookies_result_.Set("cookiesSkippedContainer", pending_cookies_->tally.container_skipped);
+  cookies_result_.Set("cookiesSkippedPartitioned", pending_cookies_->tally.partitioned_other_skipped);
   cookies_result_.Set("cookiesExpired", pending_cookies_->tally.expired);
 
   if (pending_cookies_->cookies.empty()) {

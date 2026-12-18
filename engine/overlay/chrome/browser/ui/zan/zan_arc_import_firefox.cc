@@ -1,15 +1,25 @@
 #include "chrome/browser/ui/zan/zan_arc_import_firefox.h"
 
 #include <algorithm>
+#include <cstdint>
+#include <map>
+#include <memory>
+#include <optional>
 #include <set>
 #include <string>
 #include <utility>
 #include <vector>
 
+#include "base/files/file.h"
+#include "base/files/file_enumerator.h"
 #include "base/files/file_util.h"
+#include "base/time/time.h"
+#include "chrome/browser/ui/zan/zan_arc_import_cookies.h"
 #include "chrome/browser/ui/zan/zan_arc_import_extra.h"
+#include "chrome/browser/ui/zan/zan_arc_import_firefox_sitedata_policy.h"
 #include "sql/database.h"
 #include "sql/statement.h"
+#include "third_party/blink/public/common/storage_key/storage_key.h"
 
 namespace zan {
 
@@ -46,8 +56,92 @@ std::vector<arc::FirefoxProfile> ReadProfilesIni(const base::FilePath& root) {
 
 bool FirefoxProfileHasData(const base::FilePath& dir) {
   if (dir.empty() || base::IsLink(dir) || !base::DirectoryExists(dir)) return false;
-  const base::FilePath places = dir.Append(FILE_PATH_LITERAL("places.sqlite"));
-  return !base::IsLink(places) && base::PathExists(places);
+  for (const auto* file : {FILE_PATH_LITERAL("places.sqlite"), FILE_PATH_LITERAL("cookies.sqlite"),
+                           FILE_PATH_LITERAL("webappsstore.sqlite")}) {
+    const base::FilePath p = dir.Append(file);
+    if (!base::IsLink(p) && base::PathExists(p)) return true;
+  }
+  const base::FilePath storage_default =
+      dir.Append(FILE_PATH_LITERAL("storage")).Append(FILE_PATH_LITERAL("default"));
+  return !base::IsLink(storage_default) && base::DirectoryExists(storage_default);
+}
+
+int64_t FirefoxNowChromiumUs() {
+  return base::Time::Now().ToDeltaSinceWindowsEpoch().InMicroseconds();
+}
+
+arc::CookieDbStatus MapCookieOpenStatus(OpenDbStatus st, bool unsupported_version) {
+  if (unsupported_version) return arc::CookieDbStatus::kUnsupportedVersion;
+  switch (st) {
+    case OpenDbStatus::kOk:
+      return arc::CookieDbStatus::kOk;
+    case OpenDbStatus::kMissing:
+      return arc::CookieDbStatus::kMissing;
+    case OpenDbStatus::kPermissionDenied:
+      return arc::CookieDbStatus::kPermissionDenied;
+    case OpenDbStatus::kError:
+      return arc::CookieDbStatus::kReadFailed;
+  }
+  return arc::CookieDbStatus::kReadFailed;
+}
+
+bool ReadUserVersion(sql::Database& db, int& version_out) {
+  sql::Statement ver(db.GetUniqueStatement(base::cstring_view(arc::kPlacesUserVersionSql)));
+  if (!ver.is_valid() || !ver.Step()) return false;
+  version_out = ver.ColumnInt(0);
+  return true;
+}
+
+struct FirefoxLsProbe {
+  bool has_lsng = false;
+  bool has_legacy = false;
+  arc::LocalStorageDbStatus error = arc::LocalStorageDbStatus::kMissing;
+};
+
+// Existence probe only (never opens SQLite): checks for any `<profile>/storage/default/<origin>/ls/data.sqlite`
+// or legacy `<profile>/webappsstore.sqlite`.
+FirefoxLsProbe ProbeFirefoxLsStorage(const base::FilePath& dir) {
+  FirefoxLsProbe out;
+  const base::FilePath storage_dir = dir.Append(FILE_PATH_LITERAL("storage"));
+  const base::FilePath default_dir = storage_dir.Append(FILE_PATH_LITERAL("default"));
+  const base::FilePath legacy_db = dir.Append(FILE_PATH_LITERAL("webappsstore.sqlite"));
+  if (!base::IsLink(legacy_db) && base::PathExists(legacy_db)) out.has_legacy = true;
+
+  if (base::IsLink(storage_dir) || base::IsLink(default_dir)) {
+    out.error = arc::LocalStorageDbStatus::kReadFailed;
+    return out;
+  }
+  if (!base::DirectoryExists(default_dir)) {
+    base::File probe(default_dir, base::File::FLAG_OPEN | base::File::FLAG_READ);
+    if (!probe.IsValid() && probe.error_details() == base::File::FILE_ERROR_ACCESS_DENIED) {
+      out.error = arc::LocalStorageDbStatus::kPermissionDenied;
+    } else if (base::PathExists(default_dir)) {
+      out.error = arc::LocalStorageDbStatus::kReadFailed;
+    } else {
+      out.error = arc::LocalStorageDbStatus::kMissing;
+    }
+    return out;
+  }
+
+  base::FileEnumerator it(default_dir, /*recursive=*/false, base::FileEnumerator::DIRECTORIES,
+                          base::FilePath::StringType(), base::FileEnumerator::FolderSearchPolicy::MATCH_ONLY,
+                          base::FileEnumerator::ErrorPolicy::STOP_ENUMERATION);
+  for (base::FilePath origin_dir = it.Next(); !origin_dir.empty(); origin_dir = it.Next()) {
+    if (base::IsLink(origin_dir)) continue;
+    const base::FilePath ls_dir = origin_dir.Append(FILE_PATH_LITERAL("ls"));
+    if (base::IsLink(ls_dir)) continue;
+    const base::FilePath data_db = ls_dir.Append(FILE_PATH_LITERAL("data.sqlite"));
+    if (!base::IsLink(data_db) && base::PathExists(data_db)) {
+      out.has_lsng = true;
+      out.error = arc::LocalStorageDbStatus::kOk;
+      return out;
+    }
+  }
+  const base::File::Error err = it.GetError();
+  if (err == base::File::FILE_ERROR_ACCESS_DENIED) out.error = arc::LocalStorageDbStatus::kPermissionDenied;
+  else if (err == base::File::FILE_ERROR_NOT_FOUND || err == base::File::FILE_OK) out.error = arc::LocalStorageDbStatus::kMissing;
+  else out.error = arc::LocalStorageDbStatus::kReadFailed;
+  return out;
 }
 
 arc::FirefoxPlacesStatus MapOpenStatus(OpenDbStatus st, bool unsupported_version) {
@@ -200,6 +294,253 @@ std::string ReadFirefoxHistory(const base::FilePath& root,
       });
   const arc::FirefoxPlacesStatus status = MapOpenStatus(st, unsupported_version);
   return std::string(arc::FirefoxPlacesErrorCode(status, /*for_history=*/true));
+}
+
+CookieScanSummary CountFirefoxCookies(const base::FilePath& root, std::string_view profile_id) {
+  const base::FilePath dir = ResolveFirefoxProfileDir(root, profile_id);
+  if (dir.empty()) return {0, ""};
+  const base::FilePath db_path = dir.Append(FILE_PATH_LITERAL("cookies.sqlite"));
+  const int64_t now_us = FirefoxNowChromiumUs();
+  int64_t count = 0;
+  bool unsupported = false;
+  const OpenDbStatus st = OpenArcDatabase(
+      db_path, "FirefoxImporter", arc::kMaxCookieDbBytes, [&](sql::Database& db) -> arc::QueryResult {
+        count = 0;
+        unsupported = false;
+        int ver = 0;
+        if (!ReadUserVersion(db, ver)) return {false, 0, 0};
+        if (!arc::IsFirefoxCookiesSchemaVersionSupported(ver)) {
+          unsupported = true;
+          return {true, 0, 0};
+        }
+        sql::Statement s(db.GetUniqueStatement(base::cstring_view(arc::kFirefoxCookiesCountSql)));
+        if (!s.is_valid()) return {false, 0, 0};
+        s.BindInt64(0, arc::FirefoxNowExpiryThreshold(now_us, ver));
+        if (!s.Step()) return {false, 0, 0};
+        count = std::max<int64_t>(s.ColumnInt64(0), 0);
+        return {s.Succeeded(), 1, 0};
+      });
+  if (st == OpenDbStatus::kMissing) return {0, ""};
+  if (st == OpenDbStatus::kPermissionDenied) return {0, "cookies_permission_denied"};
+  if (unsupported) return {0, "cookies_unsupported_version"};
+  if (st != OpenDbStatus::kOk) return {0, "cookies_read_failed"};
+  return {static_cast<int>(std::min<int64_t>(count, arc::kMaxCookies)), ""};
+}
+
+std::unique_ptr<ZanArcImport::CookiesRead> ReadFirefoxCookies(const base::FilePath& root,
+                                                              std::string_view profile_id) {
+  auto read = std::make_unique<ZanArcImport::CookiesRead>();
+  const base::FilePath dir = ResolveFirefoxProfileDir(root, profile_id);
+  if (dir.empty()) {
+    read->db_status = arc::CookieDbStatus::kMissing;
+    return read;
+  }
+  const base::FilePath db_path = dir.Append(FILE_PATH_LITERAL("cookies.sqlite"));
+  int schema_version = 0;
+  bool unsupported = false;
+  std::vector<arc::MozCookieRow> rows;
+  const OpenDbStatus st = OpenArcDatabase(
+      db_path, "FirefoxImporter", arc::kMaxCookieDbBytes, [&](sql::Database& db) -> arc::QueryResult {
+        rows.clear();
+        schema_version = 0;
+        unsupported = false;
+        if (!ReadUserVersion(db, schema_version)) return {false, 0, 0};
+        if (!arc::IsFirefoxCookiesSchemaVersionSupported(schema_version)) {
+          unsupported = true;
+          return {true, 0, 0};
+        }
+        const base::cstring_view sql =
+            schema_version >= arc::kFirefoxCookiesSchemeMapSchemaVersion
+                ? base::cstring_view(arc::kFirefoxCookiesSqlV12)
+                : base::cstring_view(arc::kFirefoxCookiesSqlV11);
+        sql::Statement s(db.GetUniqueStatement(sql));
+        if (!s.is_valid()) return {false, 0, 0};
+        size_t n = 0;
+        while (s.Step()) {
+          ++n;
+          rows.push_back(arc::MozCookieRow{
+              s.ColumnString(0),
+              s.ColumnString(1),
+              s.ColumnString(2),
+              s.ColumnString(3),
+              s.ColumnString(4),
+              s.ColumnInt64(5),
+              s.ColumnInt64(6),
+              s.ColumnInt64(7),
+              s.ColumnBool(8),
+              s.ColumnBool(9),
+              s.ColumnInt(10),
+              s.ColumnInt(11),
+          });
+          if (rows.size() >= arc::kMaxCookieRowsRead) return {true, n, 0};
+        }
+        return {s.Succeeded(), n, 0};
+      });
+
+  read->db_status = MapCookieOpenStatus(st, unsupported);
+  read->key = arc::KeyStatus::kOk;
+  if (read->db_status != arc::CookieDbStatus::kOk) return read;
+
+  const std::vector<arc::CookieRow> neutral =
+      arc::ConvertFirefoxCookies(schema_version, rows, FirefoxNowChromiumUs(), read->tally);
+  read->cookies.reserve(neutral.size());
+  for (const arc::CookieRow& r : neutral) {
+    std::unique_ptr<net::CanonicalCookie> cc = BuildCanonicalCookie(r, r.value);
+    if (cc) {
+      read->cookies.push_back(std::move(cc));
+      ++read->tally.imported;
+    } else {
+      ++read->tally.failed;
+    }
+  }
+  return read;
+}
+
+LocalStorageScanSummary ProbeFirefoxLocalStorage(const base::FilePath& root, std::string_view profile_id) {
+  const base::FilePath dir = ResolveFirefoxProfileDir(root, profile_id);
+  if (dir.empty()) return {false, ""};
+  const FirefoxLsProbe probe = ProbeFirefoxLsStorage(dir);
+  const arc::LocalStorageScanDecision dec =
+      arc::SummarizeFirefoxLocalStorageProbe(probe.has_lsng, probe.has_legacy, probe.error);
+  return {dec.available, dec.error};
+}
+
+std::unique_ptr<ZanArcImport::LocalStorageReadData> ReadFirefoxLocalStorage(const base::FilePath& root,
+                                                                            std::string profile_id) {
+  auto read = std::make_unique<ZanArcImport::LocalStorageReadData>();
+  const base::FilePath dir = ResolveFirefoxProfileDir(root, profile_id);
+  if (dir.empty()) {
+    read->db_status = arc::LocalStorageDbStatus::kMissing;
+    return read;
+  }
+  const FirefoxLsProbe probe = ProbeFirefoxLsStorage(dir);
+  if (!probe.has_lsng) {
+    if (probe.error == arc::LocalStorageDbStatus::kPermissionDenied) {
+      read->db_status = arc::LocalStorageDbStatus::kPermissionDenied;
+    } else if (probe.has_legacy) {
+      // Only treat `webappsstore.sqlite` as legacy site data when it actually holds rows.
+      int64_t legacy_rows = 0;
+      const base::FilePath legacy_db = dir.Append(FILE_PATH_LITERAL("webappsstore.sqlite"));
+      const OpenDbStatus st = OpenArcDatabase(
+          legacy_db, "FirefoxImporter", arc::kMaxFirefoxLsDbBytes, [&](sql::Database& db) -> arc::QueryResult {
+            sql::Statement s(db.GetUniqueStatement(base::cstring_view(arc::kFirefoxLegacyWebappsCountSql)));
+            if (!s.is_valid() || !s.Step()) return {false, 0, 0};
+            legacy_rows = std::max<int64_t>(s.ColumnInt64(0), 0);
+            return {s.Succeeded(), 1, 0};
+          });
+      read->db_status = (st == OpenDbStatus::kOk && legacy_rows > 0) ? arc::LocalStorageDbStatus::kLegacyFormat
+                                                                     : arc::LocalStorageDbStatus::kMissing;
+    } else {
+      read->db_status = probe.error;
+    }
+    return read;
+  }
+
+  const base::FilePath default_dir =
+      dir.Append(FILE_PATH_LITERAL("storage")).Append(FILE_PATH_LITERAL("default"));
+  std::map<std::string, std::vector<arc::LocalStorageEntry>> raw;
+  size_t total_entries_read = 0;
+  size_t dirs_checked = 0;
+  bool any_db_opened = false;
+  bool any_permission_denied = false;
+  bool any_unsupported = false;
+
+  base::FileEnumerator it(default_dir, /*recursive=*/false, base::FileEnumerator::DIRECTORIES,
+                          base::FilePath::StringType(), base::FileEnumerator::FolderSearchPolicy::MATCH_ONLY,
+                          base::FileEnumerator::ErrorPolicy::STOP_ENUMERATION);
+  for (base::FilePath origin_dir = it.Next(); !origin_dir.empty(); origin_dir = it.Next()) {
+    if (base::IsLink(origin_dir)) continue;
+    const arc::FirefoxOriginParseResult parsed = arc::ParseFirefoxOriginDir(origin_dir.BaseName().AsUTF8Unsafe());
+    if (parsed.kind == arc::FirefoxOriginKind::kOriginAttributes) {
+      ++read->tally.sites_invalid_key;
+      continue;
+    }
+    if (parsed.kind == arc::FirefoxOriginKind::kNonHttpScheme) {
+      ++read->tally.sites_skipped_scheme;
+      continue;
+    }
+    if (parsed.kind != arc::FirefoxOriginKind::kOk) {
+      ++read->tally.sites_invalid_key;
+      continue;
+    }
+    const base::FilePath ls_dir = origin_dir.Append(FILE_PATH_LITERAL("ls"));
+    const base::FilePath data_db = ls_dir.Append(FILE_PATH_LITERAL("data.sqlite"));
+    if (base::IsLink(ls_dir) || base::IsLink(data_db) || !base::PathExists(data_db)) continue;
+    if (++dirs_checked > arc::kMaxLocalStorageSites * 2 || total_entries_read >= arc::kMaxLocalStorageEntries * 4) {
+      read->tally.limit_reached = true;
+      break;
+    }
+
+    bool unsupported = false;
+    std::vector<arc::LocalStorageEntry> site_entries;
+    const OpenDbStatus st = OpenArcDatabase(
+        data_db, "FirefoxImporter", arc::kMaxFirefoxLsDbBytes, [&](sql::Database& db) -> arc::QueryResult {
+          site_entries.clear();
+          unsupported = false;
+          int ver = 0;
+          if (!ReadUserVersion(db, ver)) return {false, 0, 0};
+          if (!arc::IsFirefoxLsSchemaVersionSupported(ver)) {
+            unsupported = true;
+            return {true, 0, 0};
+          }
+          sql::Statement s(db.GetUniqueStatement(base::cstring_view(arc::kFirefoxLocalStorageSql)));
+          if (!s.is_valid()) return {false, 0, 0};
+          size_t n = 0;
+          while (s.Step()) {
+            ++n;
+            arc::LocalStorageEntry entry;
+            if (arc::DecodeFirefoxLsEntry(s.ColumnString(0), s.ColumnInt(2), s.ColumnInt(3),
+                                          s.ColumnBlobAsString(4), entry)) {
+              site_entries.push_back(std::move(entry));
+            } else {
+              ++read->tally.entries_invalid;
+            }
+            if (total_entries_read + n >= arc::kMaxLocalStorageEntries * 4) return {true, n, 0};
+          }
+          return {s.Succeeded(), n, 0};
+        });
+    if (st == OpenDbStatus::kPermissionDenied) {
+      any_permission_denied = true;
+      continue;
+    }
+    if (unsupported) {
+      any_unsupported = true;
+      continue;
+    }
+    if (st != OpenDbStatus::kOk) continue;
+    any_db_opened = true;
+    total_entries_read += site_entries.size();
+    if (!site_entries.empty()) {
+      auto& dst = raw[parsed.origin];
+      dst.insert(dst.end(), std::make_move_iterator(site_entries.begin()),
+                 std::make_move_iterator(site_entries.end()));
+    }
+  }
+
+  if (!any_db_opened) {
+    if (any_permission_denied) {
+      read->db_status = arc::LocalStorageDbStatus::kPermissionDenied;
+      return read;
+    }
+    if (any_unsupported) {
+      read->db_status = arc::LocalStorageDbStatus::kUnsupportedVersion;
+      return read;
+    }
+  }
+
+  read->db_status = arc::LocalStorageDbStatus::kOk;
+  std::vector<arc::LocalStorageSite> filtered = arc::FilterLocalStorageSites(std::move(raw), {}, read->tally);
+  read->sites.reserve(filtered.size());
+  for (arc::LocalStorageSite& site : filtered) {
+    std::optional<blink::StorageKey> key = blink::StorageKey::DeserializeForLocalStorage(site.serialized_key);
+    if (!key.has_value() || key->origin().opaque() ||
+        (key->origin().scheme() != "http" && key->origin().scheme() != "https")) {
+      ++read->tally.sites_invalid_key;
+      continue;
+    }
+    read->sites.push_back(LocalStorageSitePayload{std::move(*key), std::move(site.entries)});
+  }
+  return read;
 }
 
 }  // namespace zan

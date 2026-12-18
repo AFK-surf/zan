@@ -180,7 +180,7 @@ inline std::vector<SourceProfile> ParseProfiles(const Json* local_state) {
 }
 
 // Non-Arc Chromium sources support bookmarks, settings, history, passwords, and site data.
-// Firefox-family sources currently support bookmarks and history (cookies, localStorage, and passwords follow).
+// Firefox-family sources support bookmarks, history, cookies, and localStorage (passwords follow; IndexedDB excluded).
 // Arc retains every category including Spaces, Favorites, Archive, Boosts, ATC rules, and search engines.
 inline Selection FilterSelectionForSource(const BrowserSource& source, Selection sel) {
   if (source.has_arc_proprietary) return sel;
@@ -193,8 +193,6 @@ inline Selection FilterSelectionForSource(const BrowserSource& source, Selection
   if (IsFirefoxFamily(source)) {
     sel.core.settings = false;
     sel.passwords = false;
-    sel.cookies = false;
-    sel.local_storage = false;
     sel.indexed_db = false;
   }
   return sel;

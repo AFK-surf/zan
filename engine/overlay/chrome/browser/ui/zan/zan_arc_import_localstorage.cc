@@ -25,6 +25,7 @@
 #include "chrome/browser/profiles/profile.h"
 #include "chrome/browser/ui/zan/zan_arc_import.h"
 #include "chrome/browser/ui/zan/zan_arc_import_extra.h"
+#include "chrome/browser/ui/zan/zan_arc_import_firefox.h"
 #include "chrome/browser/ui/zan/zan_arc_import_localstorage_policy.h"
 #include "components/services/storage/public/cpp/compression.h"
 #include "components/services/storage/public/mojom/local_storage_control.mojom.h"
@@ -347,9 +348,12 @@ void ZanArcImport::LocalStorage() {
     return LocalStorageDone("error", 0, "profile_not_ready");
   }
   SetProgress("localStorage", "running");
+  auto task = arc::IsFirefoxFamily(*run_source_)
+                  ? base::BindOnce(&ReadFirefoxLocalStorage, run_root_, run_profile_dir_)
+                  : base::BindOnce(&ReadArcLocalStorage, run_source_.get(), run_root_, run_profile_dir_);
   if (!base::ThreadPool::PostTaskAndReplyWithResult(
           FROM_HERE, {base::MayBlock(), base::TaskPriority::USER_VISIBLE, base::TaskShutdownBehavior::SKIP_ON_SHUTDOWN},
-          base::BindOnce(&ReadArcLocalStorage, run_source_.get(), run_root_, run_profile_dir_),
+          std::move(task),
           base::BindOnce(&ZanArcImport::LocalStorageRead, weak_factory_.GetWeakPtr()))) {
     LocalStorageDone("error", 0, "local_storage_unavailable");
   }
@@ -365,6 +369,7 @@ void ZanArcImport::LocalStorageRead(std::unique_ptr<LocalStorageReadData> read) 
   local_storage_result_.Set("localStorageOverQuota", read->tally.sites_over_quota);
   local_storage_result_.Set("localStorageSkipped", read->tally.SkippedSites() + read->tally.entries_invalid);
   local_storage_result_.Set("localStorageLimitReached", read->tally.limit_reached);
+  local_storage_result_.Set("localStorageLegacy", read->db_status == arc::LocalStorageDbStatus::kLegacyFormat);
 
   if (read->db_status != arc::LocalStorageDbStatus::kOk || read->sites.empty()) {
     const arc::LocalStorageResult res = arc::SummarizeLocalStorage(read->db_status, read->tally);
