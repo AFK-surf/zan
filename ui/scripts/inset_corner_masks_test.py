@@ -1271,6 +1271,11 @@ class View {
   virtual ~View() {
     const auto observers = observers_;
     for (ViewObserver* o : observers) o->OnViewIsDeleting(this);
+    RemoveAllChildViews();
+  }
+  void RemoveAllChildViews() {
+    auto gone = std::move(children_);
+    children_.clear();
   }
   template <typename T>
   T* AddChildView(std::unique_ptr<T> v) {
@@ -1299,6 +1304,7 @@ class View {
   View* GetViewByID(int id) {
     if (id_ == id) return this;
     for (auto& c : children_) {
+      if (!c) continue;
       if (View* found = c->GetViewByID(id)) return found;
     }
     return nullptr;
@@ -1333,7 +1339,9 @@ class View {
   }
   std::vector<View*> children() const {
     std::vector<View*> out;
-    for (const auto& c : children_) out.push_back(c.get());
+    for (const auto& c : children_) {
+      if (c) out.push_back(c.get());
+    }
     return out;
   }
   const ui::metadata::ClassMetaData* GetClassMetaData() const { return &meta_; }
@@ -1388,7 +1396,9 @@ class View {
       for (ViewObserver* o : observers) o->OnViewLayerBoundsSet(this);
       return;
     }
-    for (auto& c : children_) c->NotifyLayerBoundsSet();
+    for (auto& c : children_) {
+      if (c) c->NotifyLayerBoundsSet();
+    }
   }
   const gfx::Rect& bounds() const { return bounds_; }
   int x() const { return bounds_.x(); }
@@ -1962,7 +1972,7 @@ void TestBarCardCutout() {
   views::View* browser_view = w.root->children_[0].get();
   w.masks.Detach();
   w.web = nullptr;
-  browser_view->children_.clear();
+  browser_view->RemoveAllChildViews();
   w.mcv = nullptr;
   check(!left->GetVisible() && !right->GetVisible() && !strip->GetVisible(),
         "Card gone hides the cutout");
@@ -2168,12 +2178,12 @@ void TestCardSideShadow() {
     if (masks_corners) {
       // The card's pieces go first (MultiContentsView destroyed before the sidebar).
       w.masks.Detach();
-      w.mcv->children_.clear();
+      w.mcv->RemoveAllChildViews();
       check(!side->GetVisible(), "Card tiles deleted: side shadow hidden, nothing dangling");
       w.strip->SetBoundsRect(gfx::Rect(240, 0, 4, 800));
     } else {
       // The sidebar goes first: the tile must not call into the dead view.
-      w.region->children_.clear();
+      w.region->RemoveAllChildViews();
       w.masks.SetColor(0xFF1A1D24);
       w.web->SetVisible(false);
       w.web->SetVisible(true);
