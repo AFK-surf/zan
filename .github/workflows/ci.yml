@@ -1392,11 +1392,12 @@ jobs:
   native-ui-offline:
     # verify-native-ui.sh's steps that need neither the Pion toolchain nor a Mac (the material greps, the surface theme
     # audit, check-pr-budget.sh, the deps.env lockstep, and every ui/scripts/*_test.cc under ASan/UBSan and
-    # *_test.py), beside native-ui on Linux, which runs the rest (--macos-only). Same trigger as native-ui; on main it
-    # saves the Linux pinned Invar + Pion std cache so merge groups skip cloning them.
+    # *_test.py), beside native-ui on Linux, which runs the rest (--macos-only). Unlike native-ui it also runs on pull
+    # requests: one cheap Linux runner catches deterministic offline failures before they reach the merge queue. On
+    # main it saves the Linux pinned Invar + Pion std cache so pull requests and merge groups skip cloning them.
     name: Native UI Offline Tests (C++20 Sanitizers & Python)
     needs: changes
-    if: needs.changes.outputs.ui == 'true' && github.event_name != 'pull_request'
+    if: needs.changes.outputs.ui == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 8
     permissions:
@@ -1421,7 +1422,7 @@ jobs:
         with:
           node-version: 24
 
-      # Merge groups restore only; main runs save.
+      # Pull requests and merge groups restore only; main runs save.
       - name: Restore pinned Invar and Pion std
         id: native-deps
         uses: actions/cache/restore@v4
@@ -1471,8 +1472,8 @@ jobs:
           fi
           "$probe/probe"
 
-      # The host tests' compiled binaries (cpp_host_harness.py; every binary still runs), per clang: merge groups
-      # restore only, main saves what its run used when these inputs changed.
+      # The host tests' compiled binaries (cpp_host_harness.py; every binary still runs), per clang: pull requests and
+      # merge groups restore only, main saves what its run used when these inputs changed.
       - name: Identify clang for the C++ test CAS
         run: echo "CLANG_ID=$(clang++ --version | head -n 1 | tr -cs 'A-Za-z0-9._-' '-' | sed 's/-$//')" >> "$GITHUB_ENV"
 

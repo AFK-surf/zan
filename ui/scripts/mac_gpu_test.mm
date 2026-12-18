@@ -134,8 +134,20 @@ static void Run(const ZanGpuApi* api, id<MTLDevice> device, uint64_t epoch) {
     [read commit];
     [cb waitUntilCompleted];
     [read waitUntilCompleted];
-    assert(cb.status == MTLCommandBufferStatusCompleted &&
-           read.status == MTLCommandBufferStatusCompleted && fence.signaledValue == n*2+2);
+    // waitUntilCompleted may return before the CPU-visible signaledValue catches up with the read's final signal
+    // (seen on the Apple Paravirtual GPU): wait for it, bounded, then fail with every field the verdict rests on.
+    const uint64_t expected = n*2+2;
+    if (fence.signaledValue < expected)
+      [fence waitUntilSignaledValue:expected timeoutMS:1000];
+    const uint64_t signaled = fence.signaledValue;
+    if (cb.status != MTLCommandBufferStatusCompleted || read.status != MTLCommandBufferStatusCompleted ||
+        signaled != expected) {
+      fprintf(stderr, "epoch=%llu n=%u cb.status=%ld cb.error=%s read.status=%ld read.error=%s "
+              "fence.signaledValue=%llu expected=%llu\n", epoch, n, (long)cb.status,
+              cb.error.description.UTF8String ?: "(null)", (long)read.status,
+              read.error.description.UTF8String ?: "(null)", signaled, expected);
+      abort();
+    }
     auto pixels = static_cast<const uint32_t*>(oracle.contents);
     const uint32_t image = n < 2 ? 0xffff0000u : 0xffff00ffu;
     const uint32_t clear = n % 2 ? 0xff00ff00u : 0xff0000ffu;

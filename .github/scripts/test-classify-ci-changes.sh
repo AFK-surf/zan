@@ -553,9 +553,14 @@ if "    runs-on: ubuntu-latest\n" not in m_off.group("body") or any(
     sys.exit("ci.yml native-ui-offline must run on ubuntu-latest and stop on a failure")
 if "          bash ui/scripts/verify-native-ui.sh --macos-only\n" not in m_mac.group("body"):
     sys.exit("ci.yml native-ui must run bash ui/scripts/verify-native-ui.sh --macos-only")
+# ...and on pull requests too, where native-ui does not: the offline half is one cheap Linux runner
 m_off_if = re.search(r"(?m)^    if:\s*(.+)$", m_off.group("body"))
-if not m_off_if or m_off_if.group(1).strip() != expr:
-    sys.exit(f"ci.yml native-ui-offline must run whenever native-ui does: {m_off_if and m_off_if.group(1)!r}")
+off_expr = m_off_if and m_off_if.group(1).strip()
+if off_expr != "needs.changes.outputs.ui == 'true'":
+    sys.exit(f"ci.yml native-ui-offline must run whenever ui changed, pull requests included: {off_expr!r}")
+for label, ui, ev, draft, want in cases:
+    if want and not eval_gh_if(off_expr, ui, ev, draft):
+        sys.exit(f"ci.yml native-ui-offline must run whenever native-ui does ({label})")
 
 m_win = re.search(r"(?m)^  native-ui-win:\n(?P<body>(?:(?:    .*|)\n)+?)(?=^  [a-zA-Z0-9_-]+:|\Z)", text)
 if not m_win or "if: needs.changes.outputs.ui == 'true'" not in m_win.group("body"):
@@ -1358,12 +1363,12 @@ cases = [
     ("needs missing a job", {k: v for k, v in needs(ALL).items() if k != "patch-cold-check"}, {}, 1),
     ("needs with a job the table does not know", {**needs(ALL), "new-job": {"result": "success", "outputs": {}}}, {}, 1),
 ]
-PR_JOBS = {"updater", "updater-win", "patch-cold-check"}
+PR_JOBS = {"updater", "updater-win", "native-ui-offline", "patch-cold-check"}
 WARM = {"native-ui", "native-ui-offline", "native-ui-win", "updater-win", "win-installer-smoke", "patch-cold-check"}
 for label, event, draft, outputs, due in (
     ("ready PR", "pull_request", "false", ALL, PR_JOBS),
     ("draft PR", "pull_request", "true", ALL, PR_JOBS),
-    ("UI-only PR", "pull_request", "false", {"ui": "true", "browser": "true"}, set()),
+    ("UI-only PR", "pull_request", "false", {"ui": "true", "browser": "true"}, {"native-ui-offline"}),
     ("queued group", "merge_group", "", ALL, set(JOBS)),
     ("push without proof", "push", "", ALL, set(JOBS)),
     ("verified push with cold caches", "push", "", {**ALL, "browser": "false", "leak_long": "false"}, set(JOBS) - {"browser-mac", "browser-win"}),
