@@ -190,3 +190,57 @@ test "page_menu: Open with Little Zan (50114) preserves host zap icon and falls 
     None => debug_assert(false, "fallback page menu must parse")
   }
 }
+
+test "little_zan_surface: decodes canEditUrl + omnibox matches and emits URL edit RPCs" {
+  with_zan_test_globals(fn() {
+    let old_snap = parse_little_zan_json(lz_wire_snapshot(false))
+    match old_snap {
+      Some(s) => debug_assert(!s.can_edit_url && s.omnibox_seq == 0 && s.omnibox_matches.length() == 0, "canEditUrl defaults false")
+      None => debug_assert(false, "old snapshot must parse")
+    }
+
+    let raw = "{\"url\":\"https://example.com/path\",\"host\":\"example.com\",\"title\":\"Example\",\"loading\":false,\"dark\":false,\"isMac\":true,\"leadingCaptionInset\":0,\"trailingCaptionInset\":0,\"profileName\":\"Default\",\"targetSpaceId\":\"sp-personal\",\"menuCloseSeq\":0,\"canEditUrl\":true,\"windowHeight\":560,\"omnibox\":{\"seq\":1,\"query\":\"ex\",\"matches\":[{\"category\":\"url\",\"title\":\"Example Docs\",\"url\":\"https://docs.example.com\",\"subtitle\":\"docs.example.com\"}]},\"spaces\":[{\"id\":\"sp-personal\",\"name\":\"Personal\",\"icon\":\"icon:heart\",\"accentHex\":\"#D94A38\",\"active\":true}]}"
+    let parsed = parse_little_zan_json(raw)
+    match parsed {
+      Some(s) => {
+        debug_assert(s.can_edit_url, "canEditUrl decoded true")
+        debug_assert(s.omnibox_seq == 1 && s.omnibox_query == "ex" && s.omnibox_matches.length() == 1, "omnibox decoded")
+        debug_assert(s.omnibox_matches[0].title == "Example Docs" && s.omnibox_matches[0].url == "https://docs.example.com", "match decoded")
+      }
+      None => debug_assert(false, "new snapshot must parse")
+    }
+
+    let calls : Array[String] = []
+    let sig = signals::signal(parsed.unwrap_or(shell_ui::LittleZanState::empty()))
+    let t = ui::Tester::tree(
+      fn(root : view::View) -> Unit {
+        build_host_little_zan_bar(root, sig, fn(m, p) { calls.push(m + ":" + p) })
+      },
+      w=860.0,
+      h=560.0,
+      theme=lg::ui_theme,
+    )
+    t.run_for(120.0)
+    t.draw()
+
+    calls.clear()
+    t.click(view::Role::Button, label="Address Bar")
+    t.run_for(200.0)
+    t.draw()
+    debug_assert(calls.contains("setUrlEditOpen:{\"open\":true}"), "setUrlEditOpen true emitted: \{calls.join(", ")}")
+    debug_assert(calls.contains("omniboxQuery:{\"query\":\"https://example.com/path\",\"seq\":1}"), "omniboxQuery emitted: \{calls.join(", ")}")
+
+    calls.clear()
+    t.key(ui::key_enter)
+    t.run_for(120.0)
+    t.draw()
+    debug_assert(calls.contains("navigate:{\"text\":\"https://example.com/path\"}"), "navigate emitted: \{calls.join(", ")}")
+    debug_assert(!calls.contains("setUrlEditOpen:{\"open\":false}"), "modal waits for host confirmation on navigate")
+    sig.set(shell_ui::LittleZanState::{ ..sig.untracked(), menu_close_seq: 1 })
+    t.run_for(120.0)
+    t.draw()
+    debug_assert(calls.contains("omniboxStop:{}"), "omniboxStop emitted on host confirm: \{calls.join(", ")}")
+    debug_assert(calls.contains("setUrlEditOpen:{\"open\":false}"), "setUrlEditOpen false emitted on host confirm: \{calls.join(", ")}")
+    t.dispose()
+  })
+}
