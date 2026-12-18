@@ -989,12 +989,12 @@ test "Import Firefox family: source picker, multi-profile, Bookmarks/History onl
 
 test "Import source icons: catalog coverage, unknown fallback, and blueprint switching" {
   with_zan_test_globals(fn() {
-    // 1. Every catalog source (14/14) has a valid bundled PNG icon; unknown IDs have none.
+    // 1. Every catalog source (15/15) has a valid bundled PNG icon; unknown IDs have none.
     let catalog : Array[String] = [
       "arc", "chrome", "chrome-beta", "chrome-canary", "edge", "brave", "vivaldi",
-      "opera", "chromium", "dia", "firefox", "zen", "librewolf", "floorp",
+      "opera", "chromium", "dia", "firefox", "zen", "librewolf", "floorp", "safari",
     ]
-    debug_assert(source_icon_ids().length() == 14, "14 catalog source icons")
+    debug_assert(source_icon_ids().length() == 15, "15 catalog source icons")
     for id in catalog {
       debug_assert(source_icon_has(id), "catalog source has icon: " + id)
       match source_icon_bytes(id) {
@@ -1636,5 +1636,151 @@ test "Import Chromium search engines and addresses: pick, run, done, reason code
       debug_assert(clast.1 + clast.3 <= cbtn.1, tone + ": Chrome 4th-row Search Engines pill sits above Continue button")
       tc.dispose()
     }
+  })
+}
+
+let ai_multi_with_safari : String = "{\"sourceId\":\"chrome\",\"sourceName\":\"Chrome\",\"family\":\"chromium\",\"profile\":\"Default\",\"profileName\":\"Personal\",\"hasArcData\":false,\"keychainService\":\"Chrome Safe Storage\",\"bookmarks\":12,\"history\":40,\"platform\":\"macos\",\"isDefaultBrowser\":false,\"sources\":[{\"id\":\"chrome\",\"name\":\"Chrome\",\"family\":\"chromium\",\"hasArcData\":false,\"keychainService\":\"Chrome Safe Storage\",\"profiles\":[{\"id\":\"Default\",\"name\":\"Personal\"}]},{\"id\":\"safari\",\"name\":\"Safari\",\"family\":\"safari\",\"hasArcData\":false,\"keychainService\":\"\",\"profiles\":[{\"id\":\"\",\"name\":\"Default\"}]}]}"
+let ai_safari_fda : String = "{\"sourceId\":\"safari\",\"sourceName\":\"Safari\",\"family\":\"safari\",\"profile\":\"\",\"profileName\":\"Default\",\"hasArcData\":false,\"keychainService\":\"\",\"bookmarks\":0,\"history\":0,\"bookmarksError\":\"bookmarks_permission_denied\",\"historyError\":\"history_permission_denied\",\"fullDiskAccessRequired\":true,\"platform\":\"macos\",\"isDefaultBrowser\":false}"
+let ai_safari_found : String = "{\"sourceId\":\"safari\",\"sourceName\":\"Safari\",\"family\":\"safari\",\"profile\":\"\",\"profileName\":\"Default\",\"hasArcData\":false,\"keychainService\":\"\",\"bookmarks\":36,\"history\":240,\"passwords\":0,\"passwordsAvailable\":false,\"cookies\":0,\"cookiesAvailable\":false,\"localStorageAvailable\":false,\"indexedDbAvailable\":false,\"extensions\":[],\"platform\":\"macos\",\"isDefaultBrowser\":false}"
+
+test "Import from Safari: source picker with icon, Full Disk Access guidance, bookmarks & history only, reason codes, private hidden" {
+  with_zan_test_globals(fn() {
+    let assert_no_internal = fn(t : ui::Tester, tag : String) {
+      for prefix in ["bookmarks_", "history_", "cookies_", "local_storage_", "indexed_db_", "fullDiskAccess"] {
+        debug_assert(t.find_last(prefix) is None, tag + ": internal code leaked: " + prefix)
+      }
+    }
+
+    // 1. Multi-source flow (light & dark): Safari listed -> FDA guidance -> Open System Settings -> Check Again -> Pick -> Import -> Done.
+    let mut id = 21300
+    for dark in [false, true] {
+      id += 1
+      let tone = if dark { "dark" } else { "light" }
+      let calls : Array[(String, String)] = []
+      let (store, t) = ai_modal(id, dark, calls, found=ai_multi_with_safari)
+      debug_assert(store.arc_import.get().step == ARC_STEP_SOURCE, tone + ": opens on source picker")
+      debug_assert(t.query(.Button, label="Safari") is Some(_) && ui::has_image(source_icon_key("safari")), tone + ": Safari listed with official icon")
+      ai_audit(t, "import-safari-source-" + tone)
+
+      t.click(.Button, label="Safari")
+      t.run_for(150.0)
+      t.click(.Button, label="Continue")
+      t.run_for(150.0)
+      debug_assert(ai_calls(calls, "arcImportScan").length() == 2 && ai_calls(calls, "arcImportScan")[1] == "{\"source\":\"safari\",\"profile\":\"\"}", tone + ": scans Safari")
+      ai_answer(store, "arcImportScan", true, ai_safari_fda)
+      t.run_for(250.0)
+
+      // Full Disk Access guidance step.
+      debug_assert(store.arc_import.get().step == ARC_STEP_FDA, tone + ": enters FDA guidance")
+      debug_assert(t.find_last("Let Zan read Safari data") is Some(_), tone + ": FDA title")
+      debug_assert(t.query(.Button, label="Open System Settings") is Some(_) && t.query(.Button, label="Check Again") is Some(_), tone + ": FDA buttons")
+      debug_assert(t.query(.Button, label="Choose another browser") is Some(_), tone + ": FDA back link")
+      assert_no_internal(t, tone + "-fda")
+      ai_audit(t, "import-safari-fda-" + tone)
+
+      // Open System Settings triggers host RPC (and Return does too).
+      t.click(.Button, label="Open System Settings")
+      t.run_for(100.0)
+      debug_assert(ai_calls(calls, "arcImportOpenFullDiskAccess") == ["{}"], tone + ": opens System Settings")
+      ai_answer(store, "arcImportOpenFullDiskAccess", true, "{\"opened\":true}")
+      t.run_for(100.0)
+      debug_assert(store.arc_import.get().step == ARC_STEP_FDA, tone + ": stays on FDA after opening settings")
+
+      // Check Again still denied -> stays on FDA.
+      t.click(.Button, label="Check Again")
+      t.run_for(100.0)
+      debug_assert(ai_calls(calls, "arcImportScan").length() == 3, tone + ": re-checks Safari")
+      ai_answer(store, "arcImportScan", true, ai_safari_fda)
+      t.run_for(150.0)
+      debug_assert(store.arc_import.get().step == ARC_STEP_FDA, tone + ": remains on FDA while still denied")
+
+      // Grant FDA -> Check Again -> transitions to category pick.
+      t.click(.Button, label="Check Again")
+      t.run_for(100.0)
+      ai_answer(store, "arcImportScan", true, ai_safari_found)
+      t.run_for(250.0)
+      debug_assert(store.arc_import.get().step == ARC_STEP_PICK, tone + ": enters Safari pick after FDA granted")
+      debug_assert(t.query(.Dialog, label="Import from Safari") is Some(_), tone + ": Safari dialog title")
+      debug_assert(t.get(.Checkbox, label="Bookmarks").check == Some(view::Check::On), tone + ": Bookmarks on")
+      debug_assert(t.get(.Checkbox, label="History").check == Some(view::Check::On), tone + ": History on")
+      debug_assert(t.query(.Checkbox, label="Passwords") is None && t.query(.Checkbox, label="Site Data") is None &&
+        t.query(.Checkbox, label="Settings") is None && t.query(.Checkbox, label="Site Permissions") is None && t.query(.Checkbox, label="Spaces & Tabs") is None, tone + ": Safari shows only Bookmarks and History")
+      debug_assert(t.query(.Button, label="Import") is Some(_), tone + ": Safari skips Keychain -> Import button")
+      assert_no_internal(t, tone + "-pick")
+      ai_audit(t, "import-safari-pick-" + tone)
+
+      // Import -> straight to ARC_STEP_IMPORT -> Done.
+      t.click(.Button, label="Import")
+      t.run_for(200.0)
+      debug_assert(store.arc_import.get().step == ARC_STEP_IMPORT, tone + ": straight to import")
+      debug_assert(ai_calls(calls, "arcImportRun") == ["{\"source\":\"safari\",\"profile\":\"\",\"spaces\":false,\"favorites\":false,\"bookmarks\":true,\"history\":true,\"passwords\":false,\"addresses\":false,\"cookies\":false,\"localStorage\":false,\"indexedDb\":false,\"sitePermissions\":false,\"archive\":false,\"settings\":false,\"boosts\":false,\"atcRules\":false,\"searchEngines\":false}"],
+        tone + ": Safari run payload: " + ai_calls(calls, "arcImportRun").join(" | "))
+      ai_answer(store, "arcImportRun", true, "{\"bookmarks\":36,\"history\":240}")
+      t.run_for(250.0)
+      debug_assert(t.find_last("Import complete") is Some(_) && t.query(.Group, label="Bookmarks: done") is Some(_) && t.query(.Group, label="History: done") is Some(_), tone + ": Safari import complete")
+      assert_no_internal(t, tone + "-result")
+      ai_audit(t, "import-safari-result-" + tone)
+      t.click(.Button, label="Continue")
+      t.run_for(250.0)
+      debug_assert(t.find_last("Imported 36 bookmarks · 240 history items.") is Some(_), tone + ": Safari done summary")
+      assert_no_internal(t, tone + "-done")
+      t.dispose()
+    }
+
+    // 2. Single-source Safari needing FDA opens straight on ARC_STEP_FDA without "Choose another browser".
+    {
+      let c_single : Array[(String, String)] = []
+      let (s_single, t_single) = ai_modal(21310, false, c_single, found=ai_safari_fda)
+      debug_assert(s_single.arc_import.get().step == ARC_STEP_FDA, "single Safari needing FDA enters FDA step")
+      debug_assert(t_single.query(.Button, label="Choose another browser") is None, "single Safari has no browser-picker link")
+      ai_audit(t_single, "import-safari-single-fda")
+      t_single.dispose()
+    }
+
+    // 3. Quiet NTP scan with FDA-blocked Safari never shows an empty NTP card.
+    {
+      let c_ntp : Array[(String, String)] = []
+      let (s_ntp, t_ntp) = ai_ntp(21311, false, c_ntp)
+      ai_answer(s_ntp, "arcImportScan", true, ai_safari_fda)
+      t_ntp.run_for(250.0)
+      debug_assert(t_ntp.query(.Group, label="Import from Safari") is None && s_ntp.arc_import.get().step == 0, "quiet NTP scan does not show FDA-blocked Safari card")
+      t_ntp.dispose()
+    }
+
+    // 4. Honest reason codes on Safari category & result pages (no internal codes leaked).
+    let safari_err_cases : Array[(String, String, String, String, String)] = [
+      ("bm_perm", "{\"bookmarks\":0,\"history\":240,\"bookmarksError\":\"bookmarks_permission_denied\",\"error\":\"bookmarks_permission_denied\"}",
+        "Bookmarks: error", "Permission denied", "Imported 240 history items. Bookmarks were skipped because permission was denied."),
+      ("bm_read", "{\"bookmarks\":0,\"history\":240,\"bookmarksError\":\"bookmarks_read_failed\",\"error\":\"bookmarks_read_failed\"}",
+        "Bookmarks: error", "Bookmarks unreadable", "Imported 240 history items. Bookmarks could not be imported."),
+      ("hist_perm", "{\"bookmarks\":36,\"history\":0,\"historyError\":\"history_permission_denied\",\"error\":\"history_permission_denied\"}",
+        "History: error", "Permission denied", "Imported 36 bookmarks. History was skipped because permission was denied."),
+      ("hist_read", "{\"bookmarks\":36,\"history\":0,\"historyError\":\"history_read_failed\",\"error\":\"history_read_failed\"}",
+        "History: error", "History unreadable", "Imported 36 bookmarks. History could not be imported."),
+    ]
+    for i in 0..<safari_err_cases.length() {
+      let (tag, reply, group_label, pill_text, done_text) = safari_err_cases[i]
+      let cc : Array[(String, String)] = []
+      let (ss, tt) = ai_modal(21320 + i, false, cc, found=ai_safari_found)
+      tt.click(.Button, label="Import")
+      ai_answer(ss, "arcImportRun", false, reply)
+      tt.run_for(200.0)
+      debug_assert(tt.query(.Group, label=group_label) is Some(_), tag + ": group is " + group_label)
+      debug_assert(tt.find_last(pill_text) is Some(_), tag + ": pill shows " + pill_text)
+      assert_no_internal(tt, tag + "-import")
+      tt.click(.Button, label="Continue")
+      tt.run_for(200.0)
+      debug_assert(tt.find_last(done_text) is Some(_), tag + ": done shows " + done_text)
+      assert_no_internal(tt, tag + "-done")
+      tt.dispose()
+    }
+
+    // 5. Private window hides Safari import and does not match "safari".
+    let s_otr = SidebarStore::new(21330, fn(_, _) { () }, fn(_, _, _, _) { () })
+    let t_otr = ui::Tester::tree(fn(root) { build_overlay_view(root, s_otr) }, w=940.0, h=760.0, theme=lg::ui_theme)
+    s_otr.apply_snapshot(ai_snap(false, otr=true))
+    t_otr.run_for(250.0)
+    debug_assert(t_otr.query(.Dialog, label="Import from Safari") is None && !arc_import_matches(s_otr, "safari"), "private window hides Safari import")
+    t_otr.dispose()
   })
 }

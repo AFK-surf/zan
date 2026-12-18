@@ -3428,7 +3428,9 @@ void ZanInvarSidebar::HandleInvokeJson(uint64_t req_id,
 
   if (method == "arcImportScan" || method == "arcImportPick" ||
       method == "arcImportRun" || method == "arcImportDismiss" ||
-      method == "arcImportExtensions" || method == "setDefaultBrowser") {
+      method == "arcImportExtensions" ||
+      method == "arcImportOpenFullDiskAccess" ||
+      method == "setDefaultBrowser") {
     // Looking only reads Arc; importing and putting away need the store read.
     Profile* prof = active_browser->GetProfile();
     const std::string pid = ProfileIdFor(prof);

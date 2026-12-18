@@ -29,6 +29,8 @@
 #include "chrome/browser/ui/zan/zan_arc_import_localstorage.h"
 #include "chrome/browser/ui/zan/zan_arc_import_policy.h"
 #include "chrome/browser/ui/zan/zan_arc_import_proprietary.h"
+#include "chrome/browser/ui/zan/zan_arc_import_safari.h"
+#include "chrome/browser/ui/zan/zan_arc_import_safari_policy.h"
 #include "chrome/browser/ui/zan/zan_essentials_policy.h"
 #include "chrome/browser/ui/zan/zan_shared_store.h"
 #include "components/bookmarks/browser/bookmark_model.h"
@@ -56,6 +58,7 @@ struct ZanArcImport::Scan {
   std::vector<arc::Bookmark> bookmarks;
   std::string bookmarks_error;
   std::string search_engines_error;
+  bool full_disk_access_required = false;
   std::vector<arc::Pref> prefs;
   base::DictValue extras;  // history, extensions and platform capabilities
 };
@@ -110,8 +113,12 @@ namespace {
 
 base::FilePath ResolveSourceRoot(const arc::BrowserSource& source) {
 #if BUILDFLAG(IS_MAC)
+  if (arc::IsSafariFamily(source)) {
+    return base::GetHomeDir().Append("Library").Append(source.mac_rel_dir);
+  }
   return base::GetHomeDir().Append("Library/Application Support").Append(source.mac_rel_dir);
 #elif BUILDFLAG(IS_WIN)
+  if (arc::IsSafariFamily(source)) return {};
   if (source.win_base == arc::WinBase::kRoamingAppData) {
     base::FilePath roaming;
     if (!base::PathService::Get(base::DIR_ROAMING_APP_DATA, &roaming)) return {};
@@ -202,6 +209,13 @@ std::vector<DetectedSource> DetectSources(bool first_only) {
       }
       continue;
     }
+    if (arc::IsSafariFamily(s)) {
+      if (SafariDirExists(root)) {
+        out.push_back(DetectedSource{&s, {arc::SourceProfile{"", "Default"}}});
+        if (first_only) break;
+      }
+      continue;
+    }
     const base::FilePath user_data = SourceUserDataDir(s, root);
     if (base::IsLink(user_data) || !base::DirectoryExists(user_data)) continue;
     std::vector<arc::SourceProfile> profiles = ExistingProfiles(s, user_data);
@@ -223,7 +237,7 @@ base::ListValue EncodeDetectedSources(const std::vector<DetectedSource>& detecte
     list.Append(base::DictValue()
                     .Set("id", d.source->id)
                     .Set("name", d.source->name)
-                    .Set("family", arc::IsFirefoxFamily(*d.source) ? "firefox" : "chromium")
+                    .Set("family", arc::SourceFamilyName(*d.source))
                     .Set("hasArcData", d.source->has_arc_proprietary)
                     .Set("keychainService", d.source->mac_keychain_service)
                     .Set("profiles", std::move(profs)));
@@ -346,6 +360,22 @@ std::unique_ptr<ZanArcImport::Scan> ReadScan(const arc::BrowserSource* source,
     return scan;
   }
 
+  if (arc::IsSafariFamily(*source)) {
+    if (!SafariDirExists(root)) return nullptr;
+    scan->profile_dir.clear();
+    scan->profile_name = "Default";
+    SafariBookmarksRead bm = ReadSafariBookmarks(root);
+    scan->bookmarks = std::move(bm.bookmarks);
+    scan->bookmarks_error = std::move(bm.error);
+    if (extras) scan->extras = ReadArcExtras(*source, root, "");
+    const std::string* hist_err = scan->extras.FindString("historyError");
+    const bool hist_denied = hist_err && *hist_err == "history_permission_denied";
+    const int hist_count = scan->extras.FindInt("history").value_or(0);
+    scan->full_disk_access_required =
+        arc::SafariNeedsFullDiskAccess(bm.permission_denied, hist_denied, scan->bookmarks.size(), hist_count);
+    return scan;
+  }
+
   // Non-Arc Chromium browser: read only the chosen profile (Opera may also store profile files directly in root).
   if (profile_dir.empty() && !source->allow_root_profile) profile_dir = "Default";
   if (!profile_dir.empty() && !arc::IsSafeProfileDir(profile_dir)) return nullptr;
@@ -448,7 +478,7 @@ void Answer(ZanArcImport::ReplyCallback reply, std::unique_ptr<ZanArcImport::Sca
   counts.Merge(base::DictValue()
                    .Set("sourceId", scan->source->id)
                    .Set("sourceName", scan->source->name)
-                   .Set("family", arc::IsFirefoxFamily(*scan->source) ? "firefox" : "chromium")
+                   .Set("family", arc::SourceFamilyName(*scan->source))
                    .Set("profile", scan->profile_dir)
                    .Set("profileName", scan->profile_name)
                    .Set("hasArcData", scan->source->has_arc_proprietary)
@@ -461,6 +491,7 @@ void Answer(ZanArcImport::ReplyCallback reply, std::unique_ptr<ZanArcImport::Sca
   if (!scan->bookmarks_error.empty()) counts.Set("bookmarksError", scan->bookmarks_error);
   if (!scan->spaces_error.empty()) counts.Set("spacesError", scan->spaces_error);
   if (!scan->search_engines_error.empty()) counts.Set("searchEnginesError", scan->search_engines_error);
+  if (scan->full_disk_access_required) counts.Set("fullDiskAccessRequired", true);
   if (!scan->detected_sources.empty()) counts.Set("sources", std::move(scan->detected_sources));
   scan->assets.Count(counts);
   std::move(reply).Run(true, base::Value(std::move(counts)));
@@ -659,6 +690,9 @@ void ZanArcImport::Handle(const std::string& method, const base::DictValue& para
     QueueExtensions(params, profile, std::move(reply));
   } else if (method == "setDefaultBrowser") {
     SetDefaultBrowser(std::move(reply));
+  } else if (method == "arcImportOpenFullDiskAccess") {
+    const bool opened = OpenSafariFullDiskAccessSettings();
+    std::move(reply).Run(opened, base::Value(base::DictValue().Set("opened", opened)));
   } else if (method == "arcImportDismiss") {
     store->WriteProfile(profile_id, base::DictValue().Set(kCardDismissed, true), reinterpret_cast<uintptr_t>(this),
                         base::BindOnce([](ReplyCallback reply, bool ok, uint64_t, std::string error, base::DictValue) {
