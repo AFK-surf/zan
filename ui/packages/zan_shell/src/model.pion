@@ -248,6 +248,11 @@ pub struct SidebarSnapshot {
   pub webview_split_drag_capable : Bool
   ///| The host changes a Space's name and icon (`updateSpace`, hostCaps.updateSpaceV1): what their editor waits for.
   pub update_space_capable : Bool
+  ///| The host moves the page aside, at its own size, for a sidebar panel wider than the sidebar (`setSidebarPush`,
+  ///| hostCaps.sidebarPushV1), and while it does says how wide the sidebar's surface is without that
+  ///| (`sidebarPushDocked`, 0 otherwise).
+  pub sidebar_push_capable : Bool
+  pub sidebar_push_docked : Int
   ///| The host opens a new window and a private one from the sidebar (`newWindow`, `newIncognitoWindow`): its
   ///| `canOpenWindow` / `canOpenIncognito`, each counted only beside hostCaps.privateWindowV1 (an older host: neither).
   pub can_open_window : Bool
@@ -324,7 +329,7 @@ pub struct SidebarSnapshot {
 pub fn SidebarSnapshot::empty() -> SidebarSnapshot {
   SidebarSnapshot::{
     sidebar_transient_dismiss_capable:false, sidebar_dismiss_seq:0,
-    popup_capable:false, tab_batch_capable:false, tab_batch_v2:false, webview_split_drag_capable:false, update_space_capable:false, popup_surface:None, popup_closed:None,
+    popup_capable:false, tab_batch_capable:false, tab_batch_v2:false, webview_split_drag_capable:false, update_space_capable:false, sidebar_push_capable:false, sidebar_push_docked:0, popup_surface:None, popup_closed:None,
     can_open_window: false, can_open_incognito: false,
     window_id: "",
     active_profile_id: "",
@@ -1090,6 +1095,8 @@ pub fn parse_snapshot_packet(raw : String) -> SnapshotPacket {
   let mut tab_batch_v2 = false
   let mut webview_split_drag_capable = false
   let mut update_space_capable = false
+  let mut sidebar_push_capable = false
+  let mut sidebar_push_docked = 0
   let mut private_window_v1 = false
   let mut can_open_window = false
   let mut can_open_incognito = false
@@ -1211,8 +1218,10 @@ pub fn parse_snapshot_packet(raw : String) -> SnapshotPacket {
       popup_surface = menu
     }
     else if sj_key_eq(j, "sidebarDismissSeq") { sidebar_dismiss_seq = sj_read_int(j, 0) }
+    else if sj_key_eq(j, "sidebarPushDocked") { sidebar_push_docked = sj_read_int(j, 0) }
     else if sj_key_eq(j, "hostCaps") {
-      let (p, b, b2, wsd, us, si2, pw, dismiss) = sj_host_caps(j)
+      let (p, b, b2, wsd, us, si2, pw, dismiss, push) = sj_host_caps(j)
+      sidebar_push_capable = push
       sidebar_transient_dismiss_capable = dismiss
       popup_capable = p
       tab_batch_capable = b
@@ -1275,7 +1284,9 @@ pub fn parse_snapshot_packet(raw : String) -> SnapshotPacket {
   }
   SnapshotPacket::FullSnapshot(SidebarSnapshot::{
     sidebar_transient_dismiss_capable, sidebar_dismiss_seq,
-    popup_capable, tab_batch_capable, tab_batch_v2, webview_split_drag_capable, update_space_capable, popup_surface, popup_closed,
+    popup_capable, tab_batch_capable, tab_batch_v2, webview_split_drag_capable, update_space_capable,
+    sidebar_push_capable, sidebar_push_docked: if sidebar_push_capable && sidebar_push_docked > 0 { sidebar_push_docked } else { 0 },
+    popup_surface, popup_closed,
     can_open_window: private_window_v1 && can_open_window, can_open_incognito: private_window_v1 && can_open_incognito,
     window_id, active_profile_id, active_space_id, is_off_the_record, favicon_scope,
     dark_mode, has_dark_mode, active_tab_id, active_url, active_is_placeholder, ntp_focus_seq, active_security_level,
@@ -1841,6 +1852,12 @@ pub struct SidebarStore {
   pub top_inset : signals::Signal[Int]
   pub leading_inset : signals::Signal[Int]
   pub trailing_seam_inset : signals::Signal[Int]
+  /// The surface's width without what a panel pushes the page aside by, while the host does (0 otherwise).
+  pub sidebar_push_docked : signals::Signal[Int]
+  /// Whether the host moves the page aside for a panel (hostCaps.sidebarPushV1).
+  pub sidebar_push_capable : signals::Signal[Bool]
+  /// What the Library last asked the host to push the page aside by, and is laid out with (kept while it closes).
+  pub library_push : signals::Signal[Int]
   pub last_synced_url : signals::Ref[String]
   pub url_field : ui::Field
   pub invoke : (String, String) -> Unit
@@ -2197,6 +2214,9 @@ pub fn SidebarStore::new(
     top_inset: signals::signal(0),
     leading_inset: signals::signal(0),
     trailing_seam_inset: signals::signal(0),
+    sidebar_push_docked: signals::signal(0),
+    sidebar_push_capable: signals::signal(false),
+    library_push: signals::signal(0),
     last_synced_url: signals::ref_new(""),
     url_field: ui::Field::new(),
     invoke,
@@ -3674,6 +3694,8 @@ fn SidebarStore::apply_snapshot_inner(self : SidebarStore, snap : SidebarSnapsho
     self.leading_inset.set(snap.leading_inset)
   }
   self.trailing_seam_inset.set(if snap.trailing_seam_inset > 0 { snap.trailing_seam_inset } else { 0 })
+  self.sidebar_push_docked.set(snap.sidebar_push_docked)
+  self.sidebar_push_capable.set(snap.sidebar_push_capable)
   let shown = if snap.active_url == "chrome://newtab/" || snap.active_url == "about:blank" {
     ""
   } else {
@@ -3758,11 +3780,21 @@ pub fn SidebarStore::effective_trailing_seam(self : SidebarStore) -> Double {
   }
 }
 
-/// Effective sidebar content width excluding the claimed trailing card seam.
-/// Every sidebar-surface layout breakpoint and overlay width calculation must
+/// How much wider than the docked sidebar the surface is now: what a panel (the Library) pushes the page aside by,
+/// as far as the host has moved it. The sidebar under the panel keeps its docked width; only the panel is laid out in
+/// the rest. 0 with no push, or a host that has none.
+pub fn SidebarStore::push_extra(self : SidebarStore, v : view::View) -> Double {
+  let docked = self.sidebar_push_docked.get()
+  if docked <= 0 || !self.sidebar_pinned.get() { return 0.0 }
+  let extra = v.window_w() - docked.to_double()
+  if extra > 0.0 { extra } else { 0.0 }
+}
+
+/// Effective sidebar content width excluding the claimed trailing card seam and what a panel pushes the page aside
+/// by. Every sidebar-surface layout breakpoint and overlay width calculation must
 /// read through this helper instead of raw `window_w()`.
 pub fn SidebarStore::sidebar_content_w(self : SidebarStore, v : view::View) -> Double {
-  v.window_w() - self.effective_trailing_seam()
+  v.window_w() - self.effective_trailing_seam() - self.push_extra(v)
 }
 
 pub fn SidebarStore::submit_url_text(self : SidebarStore, raw : String) -> Unit {

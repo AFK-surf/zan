@@ -24,6 +24,12 @@ let ZAN_LIB_TILE : Double = 32.0
 /// The rail's head (its Back button): as tall as the search beside it (shell_ui's shell_search_bar), so the two read as
 /// one row.
 let ZAN_LIB_HEAD_H : Double = shell_ui::SK_CTRL_H + shell_ui::SP_2
+/// The least the sidebar is wide under the Library (Arc's: its named rail beside a list whose rows read whole). A
+/// narrower sidebar is not resized for it: the host moves the page aside by what is missing, at the size it has.
+pub let ZAN_LIB_MIN_W : Double = 416.0
+/// What is left of the page inside the window, however much the Library asks for (the host keeps 48pt of it; the
+/// sidebar's resize edge and the page's gap lie between).
+pub let ZAN_LIB_PAGE_PEEK : Double = 56.0
 
 /// The sections, in the rail's order: (id, name, glyph; drawn filled while it is the one shown).
 fn zan_lib_sections() -> Array[(String, String, String)] {
@@ -38,6 +44,25 @@ fn zan_lib_sections() -> Array[(String, String, String)] {
 /// The rail's width: each glyph over its name where the sidebar is wide enough for both columns, else the glyphs alone.
 pub fn zan_lib_rail_w(sidebar_w : Double) -> Double {
   if sidebar_w <= 0.0 || sidebar_w >= 300.0 { 88.0 } else { 48.0 }
+}
+
+/// How much wider than the docked sidebar the Library wants the surface: what the sidebar lacks of ZAN_LIB_MIN_W, as
+/// far as the window leaves ZAN_LIB_PAGE_PEEK of the page in it. None where the host cannot move the page aside, for
+/// a floating sidebar (it lies over the page already) or the Icon Rail.
+pub fn zan_lib_push_want(store : SidebarStore, root : view::View) -> Int {
+  if !store.sidebar_push_capable.get() || !store.sidebar_pinned.get() || store.sidebar_mode.get() == SIDEBAR_MODE_ICON_RAIL { return 0 }
+  let base = store.sidebar_content_w(root)
+  if base <= 0.0 { return 0 }
+  let need = ZAN_LIB_MIN_W - base
+  let window = store.window_width.get().to_double()
+  let room = if window > 0.0 { window - (root.window_w() - store.push_extra(root)) - ZAN_LIB_PAGE_PEEK } else { need }
+  let extra = if need < room { need } else { room }
+  if extra > 0.0 { extra.to_int() } else { 0 }
+}
+
+/// The Library's own width: the docked sidebar's and what it asked the page to be moved aside by.
+pub fn zan_lib_w(store : SidebarStore, v : view::View) -> Double {
+  store.sidebar_content_w(v) + store.library_push.get().to_double()
 }
 
 /// Section `sec` (the first, for an unknown one).
@@ -142,7 +167,7 @@ pub fn zan_library_close(store : SidebarStore, root : view::View, opener : signa
 fn zan_lib_rail_item(rail : view::View, root : view::View, store : SidebarStore, model : shell_ui::ShellModel, sec : (String, String, String), shown : signals::Signal[String], pick : (String) -> Unit) -> Unit {
   let (id, name, glyph) = sec
   let on = fn() { shown.get() == id }
-  let sb_w = fn() { store.sidebar_content_w(root) }
+  let sb_w = fn() { zan_lib_w(store, root) }
   let wide = fn() { zan_lib_rail_w(sb_w()) > 60.0 }
   let _ = headless::button(rail, fn() { name }, fn(_v) { pick(id) }, value=fn() { if on() { "Selected" } else { "" } }, fn(b : view::View, btn : headless::Button) -> Unit {
     let hover_t = shell_ui::shell_fade(b, fn() { btn.hovered() || btn.pressed() })
@@ -186,7 +211,7 @@ fn zan_lib_rail_item(rail : view::View, root : view::View, store : SidebarStore,
 /// it and as wide as the rail's items under it, recessed as the search is so the row reads as one; the glyph alone in a
 /// narrow sidebar, its word beside it where the rail names its sections.
 fn zan_lib_back(rail : view::View, root : view::View, store : SidebarStore, opener : signals::Ref[Option[(view::NodeId, Bool)]]) -> Unit {
-  let sb_w = fn() { store.sidebar_content_w(root) }
+  let sb_w = fn() { zan_lib_w(store, root) }
   let wide = fn() { zan_lib_rail_w(sb_w()) > 60.0 }
   shell_ui::shell_menu_button(rail, fn() { "Back to Tabs" }, fn(_v : view::View, by_keys : Bool) -> Unit {
     // (the focus ring on the Library button as this press left it: shown when it came from the keys)
@@ -251,7 +276,7 @@ fn zan_lib_row(
       .row(view::Live::Is(true))
       .lines_up(view::Live::Is(Some(view::Along::Middle)))
       .padding(view::Live::By(fn() { (12.0, 6.0, if by_name { 10.0 } else { room() }, 6.0) }))
-      .gap(view::Live::By(fn() { if store.sidebar_content_w(b) < 220.0 { 8.0 } else { 10.0 } }))
+      .gap(view::Live::By(fn() { if zan_lib_w(store, b) < 220.0 { 8.0 } else { 10.0 } }))
       // (the tile as far in from its side as the row's corner is round: it stands beside the corner, not in it)
       .radius(view::Live::Is(12.0))
       .ground(view::Live::By(fn() { lg::alpha(shell_ui::shell_wash_hover(lg::is_dark_in(b)), hover_t()) }))
@@ -428,7 +453,7 @@ fn zan_lib_row_for(host : view::View, layer : view::View, store : SidebarStore, 
     let themed = fn() { current() && !store.is_off_the_record.get() }
     host.pick(fn() { zan_space_editing(store, "library", key_by(), mode=SPACE_EDIT_ROW) }, at_once=true, fn(h : view::View, editing : Bool) -> Unit {
       if editing {
-        zan_lib_space_editor(h, layer, store, key_by, fn() { store.sidebar_content_w(h) >= 240.0 })
+        zan_lib_space_editor(h, layer, store, key_by, fn() { zan_lib_w(store, h) >= 240.0 })
         return
       }
       zan_lib_row(h, store, key_by, lit, fn() { "Space " + sp().name }, act,
@@ -536,6 +561,18 @@ pub fn build_zan_library(
     if open() && shown.get() == "boosts" { ff.text() } else { "" }
   })
   let _ = slot.presses(view::Live::By(open))
+  // While it is open the host moves the page aside by what the sidebar lacks of the Library's width (and back as it
+  // closes), asked again as that changes (the window resized under it); the Library keeps the width it had while it
+  // goes.
+  let asked = signals::ref_new(0)
+  slot.reacts(fn() { if open() { zan_lib_push_want(store, root) } else { -1 } }, fn(want : Int) -> Unit {
+    let extra = if want > 0 { want } else { 0 }
+    if want >= 0 { store.library_push.set(extra) }
+    if extra != asked.v && store.sidebar_push_capable.untracked() {
+      asked.v = extra
+      (store.invoke)("setSidebarPush", json_obj_int("extra", extra))
+    }
+  }, at_start=true)
   slot.show(open, leave=200.0, fn(lv : view::View) -> Unit {
     // (the search field, as it is made)
     let field_v : signals::Ref[Option[view::View]] = signals::ref_new(None)
@@ -576,7 +613,8 @@ pub fn build_zan_library(
     })
     let moves = fn() { !ui::reduced_motion() }
     let _ = lv
-    .over(view::Live::Is(true))
+    // (out over what the page was moved aside by, past the docked sidebar's own end)
+    .over_at(view::Live::By(fn() { (Some(0.0), Some(0.0), Some(0.0 - store.library_push.get().to_double()), Some(0.0)) }))
     .row(view::Live::Is(true))
     .padding(view::Live::By(fn() { (0.0, 0.0, trailing(), 0.0) }))
     .cursor(view::Live::Is(Some(view::Cursor::Arrow)))
@@ -648,7 +686,7 @@ pub fn build_zan_library(
     // for them all they start under Back and scroll, never centred up under it (auto margins: CSS's safe centring).
     let _ = lv.box(fn(rail : view::View) -> Unit {
       let _ = rail
-      .width(view::Live::By(fn() { Some(zan_lib_rail_w(store.sidebar_content_w(root))) }))
+      .width(view::Live::By(fn() { Some(zan_lib_rail_w(zan_lib_w(store, root))) }))
       .rigid()
       .lines_up(view::Live::Is(Some(view::Along::Middle)))
       .padding(view::Live::Is((8.0, 0.0, 4.0, 0.0)))

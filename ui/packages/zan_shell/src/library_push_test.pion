@@ -1,0 +1,125 @@
+// The Library's width: under ZAN_LIB_MIN_W the sidebar is not resized for it. The host moves the page aside, at the
+// size it has, by what the sidebar lacks (`setSidebarPush`, hostCaps.sidebarPushV1), as far as the window leaves some
+// of the page in it, and back as the Library closes; the Library is laid out in the docked sidebar's width and that
+// much more, the sidebar under it keeping its own.
+
+import "lg"
+import "signals"
+import "ui"
+import "view"
+
+/// A docked sidebar `sidebar` wide in a window `window` wide, on a host that moves the page aside (`capable`), the
+/// surface `docked` wide without what it pushes now (0: no push shown).
+fn lib_push_store(id : Int, calls : Array[String], window~ : Int = 1280, capable~ : Bool = true, docked~ : Int = 0, presentation~ : String = "pinned") -> SidebarStore {
+  let store = SidebarStore::new(id, fn(m : String, p : String) { if m != "setFrameColor" { calls.push(m + ":" + p) } }, fn(_, _, _, _) { () })
+  let caps = if capable { ",\"hostCaps\":{\"sidebarPushV1\":true}" } else { "" }
+  let push = if docked > 0 { ",\"sidebarPushDocked\":\{docked}" } else { "" }
+  store.apply_snapshot(lib_snapshot(extra=caps + push + ",\"sidebarWidth\":240,\"sidebarPresentation\":\"\{presentation}\",\"windowWidth\":\{window},\"windowHeight\":720"))
+  store
+}
+
+/// The sidebar `w` wide, its root kept in `root`.
+fn lib_push_tester(store : SidebarStore, w : Double, root : signals::Ref[Array[view::View]]) -> ui::Tester {
+  ui::Tester::tree(fn(r : view::View) -> Unit { root.v = [r]; build_sidebar_view(r, store) }, w=w, h=720.0, theme=lg::ui_theme, fanout_limit=64)
+}
+
+fn lib_push_calls(calls : Array[String]) -> Array[String] {
+  let out : Array[String] = []
+  for c in calls { if c.starts_with("setSidebarPush:") { out.push(c) } }
+  out
+}
+
+test "Library push: a 240pt sidebar asks the host for the 176pt it lacks of 416pt and is laid out in them, its rail named; closing asks for none" {
+  with_zan_test_globals(fn() {
+    let calls : Array[String] = []
+    let store = lib_push_store(5701, calls)
+    let root : signals::Ref[Array[view::View]] = signals::ref_new([])
+    let t = lib_push_tester(store, 240.0, root)
+    t.draw()
+    debug_assert(lib_push_calls(calls).length() == 0, "nothing asked before the Library opens: " + calls.join(" "))
+    lib_open(t)
+    debug_assert(lib_push_calls(calls) == ["setSidebarPush:{\"extra\":176}"], "the page moved aside by what the sidebar lacks: " + calls.join(" "))
+    debug_assert(store.library_push.get() == 176, "the Library keeps what it asked for")
+    let (lx, _, lw, _) = t.get(view::Role::Group, label="Library").rect
+    debug_assert(lx == 0.0 && lw == ZAN_LIB_MIN_W, "the Library as wide as the sidebar and the push (\{lx} \{lw})")
+    debug_assert(zan_lib_rail_w(zan_lib_w(store, root.v[0])) == 88.0, "its rail names its sections in that width")
+    // (another section asks for nothing new)
+    t.click(view::Role::Button, label="Boosts")
+    t.run_for(300.0)
+    debug_assert(lib_push_calls(calls).length() == 1, "one ask while it stays open: " + calls.join(" "))
+    t.click(view::Role::Button, label="Back to Tabs")
+    t.run_for(50.0)
+    debug_assert(lib_push_calls(calls) == ["setSidebarPush:{\"extra\":176}", "setSidebarPush:{\"extra\":0}"], "the page comes back as the Library closes: " + calls.join(" "))
+    debug_assert(store.library_push.get() == 176, "the Library keeps its width while it goes")
+    t.run_for(400.0)
+    t.dispose()
+  })
+}
+
+test "Library push: never past what leaves 56pt of the page in the window; none for a sidebar wide enough, a floating one, or a host that cannot" {
+  with_zan_test_globals(fn() {
+    // (a 400pt window: 400 - 240 - 56)
+    let calls : Array[String] = []
+    let store = lib_push_store(5702, calls, window=400)
+    let t = lib_tester(store, 240.0)
+    t.draw()
+    lib_open(t)
+    debug_assert(lib_push_calls(calls) == ["setSidebarPush:{\"extra\":104}"], "held to the window: " + calls.join(" "))
+    // (the window made wider under it: asked again for all it lacks)
+    store.apply_snapshot(lib_snapshot(extra=",\"hostCaps\":{\"sidebarPushV1\":true},\"sidebarWidth\":240,\"sidebarPresentation\":\"pinned\",\"windowWidth\":1280,\"windowHeight\":720"))
+    t.run_for(50.0)
+    debug_assert(lib_push_calls(calls).length() == 2 && lib_push_calls(calls)[1] == "setSidebarPush:{\"extra\":176}", "asked again as the window grows: " + calls.join(" "))
+    t.dispose()
+
+    // (a window too narrow to leave any of the page: nothing asked)
+    let none : Array[String] = []
+    let tight = lib_push_store(5703, none, window=290)
+    let t2 = lib_tester(tight, 240.0)
+    t2.draw()
+    lib_open(t2)
+    debug_assert(lib_push_calls(none).length() == 0 && tight.library_push.get() == 0, "no room, no push: " + none.join(" "))
+    t2.dispose()
+
+    for case in [("wide", 440.0, true, "pinned"), ("floating", 240.0, true, "floating"), ("older host", 240.0, false, "pinned")] {
+      let (name, w, capable, presentation) = case
+      let cs : Array[String] = []
+      let st = lib_push_store(5704, cs, capable=capable, presentation=presentation)
+      let tt = lib_tester(st, w)
+      tt.draw()
+      lib_open(tt)
+      debug_assert(st.library_open.get(), "\{name}: the Library opens")
+      debug_assert(lib_push_calls(cs).length() == 0 && st.library_push.get() == 0, "\{name}: nothing asked: " + cs.join(" "))
+      let (_, _, lw, _) = tt.get(view::Role::Group, label="Library").rect
+      debug_assert(lw == w, "\{name}: the Library across the sidebar as it is (\{lw})")
+      tt.dispose()
+    }
+  })
+}
+
+test "Library push: while the host shows the push (the surface 416pt, the sidebar 240pt of it) the sidebar under the Library keeps its docked width and the Library takes all of it" {
+  with_zan_test_globals(fn() {
+    let calls : Array[String] = []
+    let store = lib_push_store(5705, calls, docked=240)
+    let root : signals::Ref[Array[view::View]] = signals::ref_new([])
+    let t = lib_push_tester(store, 416.0, root)
+    t.draw()
+    let r = root.v[0]
+    debug_assert(store.push_extra(r) == 176.0 && store.sidebar_content_w(r) == 240.0, "the sidebar's own width is the docked one (\{store.sidebar_content_w(r)})")
+    // (the top row and the foot stay where a 240pt sidebar has them)
+    for lbl in ["Toggle Sidebar", "Library", "Create New"] {
+      let (bx, _, bw, _) = t.get(view::Role::Button, label=lbl).rect
+      debug_assert(bx + bw <= 240.0, "'\{lbl}' inside the docked sidebar (\{bx} \{bw})")
+    }
+    lib_open(t)
+    // (it lacks 176pt of 416pt and has them already: asked for, the same)
+    debug_assert(lib_push_calls(calls) == ["setSidebarPush:{\"extra\":176}"], "asked for what it lacks of its docked width: " + calls.join(" "))
+    let (lx, _, lw, _) = t.get(view::Role::Group, label="Library").rect
+    debug_assert(lx == 0.0 && lw == 416.0, "the Library across the surface (\{lx} \{lw})")
+    for lbl in ["Toggle Sidebar", "Library", "Create New"] {
+      let (bx, _, bw, _) = t.get(view::Role::Button, label=lbl).rect
+      debug_assert(bx + bw <= 240.0, "'\{lbl}' still inside the docked sidebar under it (\{bx} \{bw})")
+    }
+    fd_audit(t, "library pushed 416")
+    t.dispose()
+  })
+}

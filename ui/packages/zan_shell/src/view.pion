@@ -2146,7 +2146,8 @@ pub fn build_sidebar_view(root : view::View, store : SidebarStore) -> Unit {
       (0.0, 0.0, 0.0, 0.0)
     }
   }
-  let trailing_seam = fn() -> Double { store.effective_trailing_seam() }
+  // (and what a panel pushes the page aside by: the sidebar keeps its docked width under the panel)
+  let trailing_seam = fn() -> Double { store.effective_trailing_seam() + store.push_extra(root) }
   let dl_body = root.box(fn(b : view::View) -> Unit {
     let _ = b.over_at(view::Live::By(fn() { (Some(0.0), Some(0.0), Some(trailing_seam()), Some(0.0)) })).points(view::Live::Is(false)).stacked(view::Live::Is(48))
   })
