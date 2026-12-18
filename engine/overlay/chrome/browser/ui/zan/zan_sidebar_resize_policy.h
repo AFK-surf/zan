@@ -7,9 +7,13 @@
 
 namespace zan {
 
-// Zen's #zen-sidebar-splitter: a rounded bar that stops one element separation
-// short of each end and fades in 200 ms after the pointer has rested on it.
-inline constexpr int kSidebarResizeBarEndInsetDip = 8;
+// Zen's #zen-sidebar-splitter: a rounded bar that fades in 200 ms after the
+// pointer has rested on it. Its strip spans the window and the web card sits
+// one frame inset inside it, so the bar stops about where the card's rounded
+// corners begin: 2 DIP short of kPageFrameInsetDip + kZanInsetCornerRadius,
+// where the arc has left the edge by only 0.2 DIP (not included here:
+// zan_inset_corners depends on this target; the policy test holds the sum).
+inline constexpr int kSidebarResizeBarEndInsetDip = 16;
 inline constexpr int kSidebarResizeBarShowDelayMs = 200;
 inline constexpr int kSidebarResizeBarFadeMs = 200;
 
