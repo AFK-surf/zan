@@ -915,7 +915,9 @@ def make_post_layout_radii_timing_probe() -> str:
 
     layout_anchor = "// ZAN_VTS_ZERO_DIP_SINGLE_REFLOW_V2"
     la_start = apply_src.index("      // Let the vertical tab strip animate out over the content.\n      int zan_content_inset = inset_amount + zan_claimed_gap;\n      if (vertical_tab_strip_animation.current_motion) {\n        clip_content_for_animation =\n            vertical_tab_strip_animation.is_expanding_or_collapsing();\n        " + layout_anchor)
-    la_end = apply_src.index("\n    }\n    views().vertical_tab_strip_region_view->SetZanClaimedGapDip(", la_start)
+    # (up to a sidebar panel's push, which sidebar_push_test replays)
+    la_end = apply_src.index("\n\n      // A sidebar panel wider than the docked sidebar pushes the page aside", la_start)
+    assert apply_src.index("\n    }\n    views().vertical_tab_strip_region_view->SetZanClaimedGapDip(", la_end) > la_end
     tabbed_layout_snippet = apply_src[la_start:la_end]
 
     shell_src = (ROOT / "engine/overlay/chrome/browser/ui/zan/zan_shell_view.cc").read_text()
@@ -2633,6 +2635,10 @@ struct ZanShellView {
   void SetFlyoutLayoutActive(bool a, void*) { flyout_active = a; }
   int trailing_seam_inset = 0;
   void SetTrailingSeamInsetDip(int v) { trailing_seam_inset = v; }
+  // (no panel pushes the page in these probes: sidebar_push_test replays that)
+  int push_docked = 0;
+  void SetSidebarPushLaidOut(int v) { push_docked = v; }
+  bool sidebar_push_active() const { return false; }
   void SetFlyoutCornerRadii(int, int) {}
   void SetVisible(bool v) { visible = v; }
   void SetBoundsRect(gfx::Rect r) { rect = r; }
@@ -2794,6 +2800,7 @@ class VerticalTabStripRegionView {
   int keep_current_state_lock_count_ = 0;
   int resize_area_width_ = 5;
   int zan_claimed_gap_dip_ = 0;
+  int zan_sidebar_push_dip_ = 0;
   int ZanDockedHandleWidth() const { return resize_area_width_; }
   bool zan_on_right = false;
   bool ZanSidebarOnRight() const { return zan_on_right; }

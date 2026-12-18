@@ -13,6 +13,7 @@
 #include "base/strings/string_number_conversions.h"
 #include "base/strings/utf_string_conversions.h"
 #include "base/task/single_thread_task_runner.h"
+#include "base/time/time.h"
 #include "build/build_config.h"
 #include "chrome/browser/ui/browser_commands.h"
 #if BUILDFLAG(IS_ANDROID) || BUILDFLAG(IS_CHROMEOS)
@@ -84,6 +85,10 @@ ZanShellView::ZanShellView(
       window_id_(base::NumberToString(browser->GetSessionID().id())) {
   SetID(kZanShellViewId);
   SetBackground(nullptr);
+  sidebar_push_slide_.SetSlideDuration(
+      base::Milliseconds(kSidebarPushSlideMs));
+  sidebar_push_slide_.SetTweenType(gfx::Tween::FAST_OUT_SLOW_IN);
+  sidebar_push_slide_.Reset(1.0);
 
   peek_ = std::make_unique<ZanPeekWidget>(this, browser);
   overlay_ = std::make_unique<ZanOverlayWidget>(this, browser, peek_.get(),
@@ -483,6 +488,50 @@ std::optional<int> ZanShellView::ResizeSidebarToWidth(int width) {
   ZanInvarLoader::Get()->MarkAction(4);
   set_user_width_.Run(target);
   return state_controller_->GetUncollapsedWidth();
+}
+
+void ZanShellView::SetSidebarPush(int extra_dip) {
+  if (!sidebar_push_.Retarget(extra_dip,
+                              sidebar_push_slide_.GetCurrentValue())) {
+    return;
+  }
+  sidebar_push_slide_.Reset(0.0);
+  sidebar_push_slide_.Show();
+  InvalidateLayout();
+}
+
+int ZanShellView::sidebar_push_shown_dip() const {
+  return sidebar_push_.shown_dip(sidebar_push_slide_.GetCurrentValue());
+}
+
+bool ZanShellView::sidebar_push_active() const {
+  return sidebar_push_.active(sidebar_push_slide_.GetCurrentValue());
+}
+
+void ZanShellView::SetSidebarPushLaidOut(int docked_width_dip) {
+  const int safe = docked_width_dip > 0 ? docked_width_dip : 0;
+  if (sidebar_push_docked_width_dip_ == safe) {
+    return;
+  }
+  sidebar_push_docked_width_dip_ = safe;
+  // Said in this layout pass, before the native child is sized.
+  if (invar_sidebar_) {
+    invar_sidebar_->PushSnapshot();
+  }
+}
+
+void ZanShellView::AnimationProgressed(const gfx::Animation* animation) {
+  if (animation == &sidebar_push_slide_) {
+    InvalidateLayout();
+  }
+}
+
+void ZanShellView::AnimationEnded(const gfx::Animation* animation) {
+  AnimationProgressed(animation);
+}
+
+void ZanShellView::AnimationCanceled(const gfx::Animation* animation) {
+  AnimationProgressed(animation);
 }
 
 views::View* ZanShellView::PrepareExtensionPopupAnchor(int x,
