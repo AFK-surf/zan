@@ -197,6 +197,78 @@ int main(int argc, char** argv) {
     layer.speed = 1;
     [little close];
 
+    // 1b. As Chromium shows it: the window is held at alphaValue 0 until its
+    // first frame, and the zoom waits for that. Then it shrinks back into the
+    // link when it closes.
+    if (!NSWorkspace.sharedWorkspace.accessibilityDisplayShouldReduceMotion) {
+      NSWindow* held = MakeWindow(asked, true);
+      CALayer* held_layer = WindowLayer(held);
+      held.alphaValue = 0;
+      [held makeKeyAndOrderFront:nil];
+      zan::PresentLittleZanWindow(held, 0xFFD6CCEEu, /*from_outside=*/false);
+      Spin(0.3);
+      Check([held_layer animationForKey:@"zanLittleZoom"] == nil,
+            "no zoom while the window is not seen");
+      // NativeWidgetNSWindowBridge, as the first frame arrives.
+      held.alphaValue = 1;
+      [NSNotificationCenter.defaultCenter
+          postNotificationName:NSWindowDidChangeOcclusionStateNotification
+                        object:held];
+      Check([held_layer animationForKey:@"zanLittleZoom"] != nil,
+            "the zoom starts as the window is seen");
+      Spin(zan::kLittleZanZoomMs / 1000 + 0.2);
+      Check([held_layer animationForKey:@"zanLittleZoom"] == nil && held.hasShadow,
+            "the zoom ends with the window as it was made");
+
+      const NSRect held_frame = held.frame;
+      // (slowed ten times so a busy machine still samples the curve)
+      held_layer.speed = 0.1;
+      __block bool done = false;
+      Check(zan::DismissLittleZanWindow(held, ^{
+              done = true;
+            }),
+            "closing shrinks");
+      Check(!zan::DismissLittleZanWindow(held, ^{
+            }),
+            "once");
+      Check(held.ignoresMouseEvents && !held.hasShadow,
+            "a shrinking window is clear and takes no clicks");
+      [CATransaction flush];
+      CALayer* top = held_layer;
+      while (top.superlayer) {
+        top = top.superlayer;
+      }
+      double last_scale = 2;
+      for (int i = 1; i <= 6; ++i) {
+        Spin(zan::kLittleZanShrinkMs / 1000 / 5 * 10);
+        CALayer* shown = held_layer.presentationLayer;
+        const CGRect box = [shown convertRect:shown.bounds
+                                      toLayer:top.presentationLayer];
+        const double scale = CGRectGetWidth(box) / NSWidth(held_frame);
+        printf("shrink %d: scale %.3f middle %.0f,%.0f opacity %.2f\n", i, scale,
+               NSMinX(held_frame) + CGRectGetMidX(box),
+               NSMinY(held_frame) + CGRectGetMidY(box), shown.opacity);
+        Check(scale <= last_scale + 0.02, "only shrinks");
+        if (i == 1) {
+          Check(scale > zan::kLittleZanZoomStartScale + 0.1, "starts at full size");
+        }
+        last_scale = scale;
+      }
+      CALayer* shown = held_layer.presentationLayer;
+      const CGRect box = [shown convertRect:shown.bounds
+                                    toLayer:top.presentationLayer];
+      const NSPoint mouse = NSEvent.mouseLocation;
+      Check(std::abs(CGRectGetWidth(box) / NSWidth(held_frame) -
+                     zan::kLittleZanZoomStartScale) < 0.02 &&
+                std::abs(NSMinX(held_frame) + CGRectGetMidX(box) - mouse.x) < 4 &&
+                std::abs(NSMinY(held_frame) + CGRectGetMidY(box) - mouse.y) < 4 &&
+                shown.opacity < 0.01,
+            "ends small and gone at the link, and stays so");
+      Spin(0.2);
+      Check(done, "then it is told to close");
+      [held close];
+    }
+
     // 2. The front.
     // The link started the app: no window of its own is shown yet.
     little = MakeWindow(asked, true);
