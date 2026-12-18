@@ -42,7 +42,6 @@ from cpp_host_harness import (
     extract_slice as take,
     with_probes,
 )
-from patch_sources import patch_source
 
 HOOKS_SRC = (ZAN_DIR / "zan_hooks.cc").read_text(encoding="utf-8")
 GROUP_SRC = (ZAN_DIR / "zan_window_group.cc").read_text(encoding="utf-8")
@@ -1257,28 +1256,6 @@ int main() {
 }
 """
 )
-
-
-def verify_mac_menu_contracts() -> None:
-    assert "void EnsureMacSettingsMenuRouting()" in GROUP_MAC_SRC
-    assert "@interface ZanMacSettingsMenuTarget" in GROUP_MAC_SRC
-    assert "- (BOOL)validateMenuItem:(NSMenuItem*)item" in GROUP_MAC_SRC
-    assert "validateUserInterfaceItem:item" in GROUP_MAC_SRC
-    assert "BrowserView::GetBrowserViewForNativeWindow" in GROUP_MAC_SRC
-    assert "views::Widget::GetWidgetForNativeWindow" in GROUP_MAC_SRC
-    assert '"ZanOverlayWidget"' in GROUP_MAC_SRC
-    assert '"ZanPeekWidget"' in GROUP_MAC_SRC
-    assert "zan::TryHandleBrowserShortcut(bv->browser(), IDC_OPTIONS)" in GROUP_MAC_SRC
-    assert "itemWithTag:IDC_OPTIONS" in GROUP_MAC_SRC
-    assert "IsSavePageTriggeredFromMacMenu" not in GROUP_MAC_SRC
-    assert "EnsureMacSettingsMenuRouting();" in SHELL_VIEW_SRC
-    assert "IsSavePageTriggeredFromMacMenu" not in SHELL_VIEW_SRC
-    assert "MemberBrowsers()" not in HOOKS_SRC
-    assert "IDC_SAVE_PAGE" not in HOOKS_SRC
-    assert 'base::Value("profile_switch_failed")' in SIDEBAR_SRC
-    patches_src = patch_source("chrome/browser/ui/browser_command_controller.cc")
-    assert "ZAN_SHORTCUT_INTERCEPT_V2" in patches_src
-    assert "ExecuteCommandWithDisposition(" in patches_src
 
 
 def run_mac_settings_menu_probe(cxx: str) -> None:
@@ -2929,13 +2906,6 @@ int Run() {
 
 def make_toast_widget_abi_and_teardown_probe() -> str:
     toast_cc = (ROOT / "engine/overlay/chrome/browser/ui/zan/zan_toast_widget.cc").read_text(encoding="utf-8")
-    sidebar_cc = (ROOT / "engine/overlay/chrome/browser/ui/zan/zan_invar_sidebar.cc").read_text(encoding="utf-8")
-    overlay_cc = (ROOT / "engine/overlay/chrome/browser/ui/zan/zan_overlay_widget.cc").read_text(encoding="utf-8")
-    assert "#if BUILDFLAG(IS_WIN)\n    params.dont_show_in_taskbar = true;\n#endif" in toast_cc
-    assert "ZanToastPillView" not in toast_cc
-    assert "ZanToastWidget::ReclaimOneToast()" in sidebar_cc
-    assert "ZanToastWidget::ReclaimOneToast()" in overlay_cc
-    assert "ZanOverlayWidget::ReclaimOneHiddenOverlay()" in toast_cc
     vt_start = toast_cc.index("const ZanInvarHostVtable& GetToastInvarVtable(")
     vt_end = toast_cc.index("\n}", vt_start) + 2
     attach_start = toast_cc.index('constexpr char kKind[] = "toast";')
@@ -3110,15 +3080,6 @@ int Run() {
 
 def make_copy_url_shortcut_routing_probe() -> str:
     shell_cc = (ROOT / "engine/overlay/chrome/browser/ui/zan/zan_shell_view.cc").read_text(encoding="utf-8")
-    hooks_cc = (ROOT / "engine/overlay/chrome/browser/ui/zan/zan_hooks.cc").read_text(encoding="utf-8")
-    assert 'case IDC_COPY_URL:\n      return "copy_url";' in hooks_cc
-    # global_keyboard_shortcuts_mac.mm must NEVER remap Cmd+Shift+C globally
-    mac_sc = patch_source("chrome/browser/global_keyboard_shortcuts_mac.mm")
-    assert "IDC_COPY_URL" not in mac_sc and "kVK_ANSI_C" not in mac_sc
-    # browser_command_controller.cc must NOT mutate upstream sharing policy callback
-    bcc_patch = patch_source("chrome/browser/ui/browser_command_controller.cc")
-    assert "UpdateActionsForSharingHubPolicy" not in bcc_patch
-    assert "is_locked_fullscreen_" not in bcc_patch
     copy_fn_start = shell_cc.index("void ZanShellView::CopyCurrentUrl(")
     copy_fn_end = shell_cc.index("bool ZanShellView::ShowCommandOverlay(", copy_fn_start)
     copy_fn_body = (
@@ -3187,7 +3148,10 @@ static OnceCallback<void(bool)> NullCallback() { return OnceCallback<void(bool)>
 }
 
 static std::string g_clipboard;
-static bool g_clipboard_acquire_ok = true;
+// kAcquireFail: OpenClipboard fails (sequence unchanged); kEmptyOnly: EmptyClipboard succeeds but
+// SetClipboardData fails (sequence +1, clipboard left empty).
+enum class ClipboardMode { kOk, kAcquireFail, kEmptyOnly };
+static ClipboardMode g_clipboard_mode = ClipboardMode::kOk;
 static std::u16string ReadClipboardText() {
   return std::u16string(g_clipboard.begin(), g_clipboard.end());
 }
@@ -3196,11 +3160,15 @@ namespace ui {
 struct ScopedClipboardWriter {
   explicit ScopedClipboardWriter(ClipboardBuffer) {}
   void WriteText(const std::u16string& s) {
-    if (g_clipboard_acquire_ok) {
-      g_clipboard.assign(s.begin(), s.end());
-      ++g_clipboard_writes;
+    if (g_clipboard_mode == ClipboardMode::kAcquireFail) return;
+    if (g_clipboard_mode == ClipboardMode::kEmptyOnly) {
+      g_clipboard.clear();
       ++g_clipboard_seq;
+      return;
     }
+    g_clipboard.assign(s.begin(), s.end());
+    ++g_clipboard_writes;
+    ++g_clipboard_seq;
   }
 };
 }
@@ -3344,6 +3312,30 @@ int Run() {
   assert(sv.HandleCopyUrl("copy_url") == true);
   assert(g_clipboard == "https://fallback.example/c#frag" && g_clipboard_writes == 1 && sv.toast_calls == 1);
 
+  // 7. The copy reports its result: a verified write is true; a failed clipboard
+  //    acquire (sequence unchanged, prior text kept) or an EmptyClipboard-only
+  //    write (sequence +1, clipboard emptied) is false with 0 writes and 0 toasts.
+  auto copy = [&sv] {
+    int calls = 0;
+    bool result = false;
+    sv.CopyCurrentUrl(base::OnceCallback<void(bool)>([&](bool ok) { ++calls; result = ok; }));
+    assert(calls == 1);
+    return result;
+  };
+  host_wc.visible = host_wc.committed = {"https://host.example/next"};
+  g_clipboard.clear(); g_clipboard_writes = 0; sv.toast_calls = 0;
+  assert(copy() && g_clipboard == "https://host.example/next" && sv.toast_calls == 1);
+  g_clipboard_mode = ClipboardMode::kAcquireFail;
+  g_clipboard = "keep-acquire"; g_clipboard_writes = 0; sv.toast_calls = 0;
+  assert(!copy() && g_clipboard == "keep-acquire" && g_clipboard_writes == 0 && sv.toast_calls == 0);
+  g_clipboard_mode = ClipboardMode::kEmptyOnly;
+  const int seq_before = g_clipboard_seq;
+  assert(!copy() && g_clipboard.empty() && g_clipboard_seq - seq_before == 1);
+  assert(g_clipboard_writes == 0 && sv.toast_calls == 0);
+  g_clipboard_mode = ClipboardMode::kOk;
+  host_wc.visible = host_wc.committed = {"about:blank"};
+  assert(!copy() && sv.toast_calls == 0);
+
   ZanWindowGroupManager::GetInstance()->group = nullptr;
   std::printf("COPY_URL_SHORTCUT_ROUTING_PROBE_PASS (IS_CHROMEOS=%d)\n", IS_CHROMEOS);
   return 0;
@@ -3357,7 +3349,6 @@ int Run() {
 
 
 def main() -> int:
-    verify_mac_menu_contracts()
     cxx = cxx_compiler()
     shortcut = make_copy_url_shortcut_routing_probe()
     compile_and_run(

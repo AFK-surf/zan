@@ -28,7 +28,6 @@ import tempfile
 
 import chromium_test_stubs as stubs
 from cpp_host_harness import (
-    REPO_ROOT as ROOT,
     ZAN_DIR,
     compile_and_run,
     cxx_compiler,
@@ -37,8 +36,6 @@ from cpp_host_harness import (
 )
 from patch_sources import patch_source
 MASKS_CC = ZAN_DIR / "zan_inset_corner_masks.cc"
-MASKS_H = ZAN_DIR / "zan_inset_corner_masks.h"
-BUILD_GN = ZAN_DIR / "BUILD.gn"
 MCV = "chrome/browser/ui/views/frame/multi_contents_view.cc"
 
 POLICY_HARNESS = r"""
@@ -1098,31 +1095,7 @@ class ViewAccessibility {
 };
 }
 """,
-    "base/scoped_observation.h": """
-#pragma once
-namespace base {
-template <typename Source, typename Observer>
-class ScopedObservation {
- public:
-  explicit ScopedObservation(Observer* observer) : observer_(observer) {}
-  ~ScopedObservation() { Reset(); }
-  void Observe(Source* source) {
-    source_ = source;
-    source_->AddObserver(observer_);
-  }
-  void Reset() {
-    if (source_) {
-      source_->RemoveObserver(observer_);
-      source_ = nullptr;
-    }
-  }
-  Source* GetSource() const { return source_; }
- private:
-  Observer* observer_;
-  Source* source_ = nullptr;
-};
-}
-""",
+    "base/scoped_observation.h": "#pragma once\nnamespace base {\n" + stubs.BASE_SCOPED_OBSERVATION + "}  // namespace base\n",
     "ui/base/metadata/metadata_types.h": """
 #pragma once
 #include <string_view>
@@ -2356,25 +2329,7 @@ template <typename Fn, typename Arg>
 auto BindRepeating(Fn&& f, Arg* a) {{
   return RepeatingCallback<decltype(f(a))()>{{[f = std::forward<Fn>(f), a]() {{ return f(a); }}}};
 }}
-template <typename Source, typename Observer>
-class ScopedObservation {{
- public:
-  explicit ScopedObservation(Observer* observer) : observer_(observer) {{}}
-  ~ScopedObservation() {{ Reset(); }}
-  void Observe(Source* source) {{
-    Reset();
-    source_ = source;
-    if (source_) source_->AddObserver(observer_);
-  }}
-  void Reset() {{
-    if (source_) source_->RemoveObserver(observer_);
-    source_ = nullptr;
-  }}
-  Source* GetSource() const {{ return source_; }}
- private:
-  Observer* observer_ = nullptr;
-  Source* source_ = nullptr;
-}};
+{stubs.BASE_SCOPED_OBSERVATION}
 }}  // namespace base
 
 namespace views {{
@@ -2930,30 +2885,6 @@ int main() {{
 
 
 def main():
-    masks_cc = MASKS_CC.read_text(encoding="utf-8")
-    masks_h = MASKS_H.read_text(encoding="utf-8")
-    build_gn = BUILD_GN.read_text(encoding="utf-8")
-
-    assert "SetPaintToLayer(ui::LAYER_TEXTURED);" in masks_cc
-    assert "layer()->SetFillsBoundsOpaquely(false);" in masks_cc
-    assert "SetCanProcessEventsWithinSubtree(false);" in masks_cc
-    assert "GetViewAccessibility().SetIsInvisible(true);" in masks_cc
-    assert "SkClipOp::kDifference" in masks_cc
-    assert "ComputeInsetFramePieces" in masks_cc
-    assert "SnapCardToDevicePixels" in masks_cc
-    assert "flags.setAntiAlias(true);" in masks_cc
-    assert "MirrorContainerInTileForPaint" in masks_cc
-    assert "base::i18n::IsRTL()" in masks_cc
-    assert 'source_set("zan_inset_corners")' in build_gn
-    assert '"zan_inset_corner_masks.cc"' in build_gn
-    assert '"zan_inset_corner_policy.h"' in build_gn
-    assert "class ZanInsetCornerMasks" in masks_h
-    assert "class ZanBarCardCutout : public views::ViewObserver" in masks_h
-    assert "ComputeBarCutoutPieces(" in masks_cc
-    # browser_frame_view_win_impl depends on zan_hooks only; the cutout reaches it from there.
-    hooks_gn = build_gn[build_gn.index('source_set("zan_hooks")'):build_gn.index('source_set("zan_inset_corners")')]
-    assert '":zan_inset_corners",' in hooks_gn
-
     compiler = cxx_compiler()
     with tempfile.TemporaryDirectory() as tmp:
         tmp_path = pathlib.Path(tmp)

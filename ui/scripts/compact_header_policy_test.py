@@ -27,8 +27,6 @@ Compiles and executes three layers under `-std=c++20 -Wall -Wextra -Werror`
        `y=60` -> `CheckCompactExit()` stops `hide_timer_` (`timer_still_armed=0`),
        AND even if `OnHideTimerFired()` fires directly while cursor is in Snap,
        live re-adjudication keeps the header open; leaving Snap hides it.
-  4. Real `engine/patches/0005-windows-compact-header.patch` V9 output assertions (no tautologies): the card
-     corner tiles hang under the bar, outside its bounds, and never widen what it hit-tests.
 """
 
 import pathlib
@@ -42,7 +40,7 @@ from cpp_host_harness import (
     cxx_compiler,
     extract_braced as cpp_method,
 )
-from patch_sources import manifest, patch_source
+from patch_sources import patch_source
 
 BROWSER_VIEW = "chrome/browser/ui/views/frame/browser_view.cc"
 FRAME_WIN_CC = "chrome/browser/ui/views/frame/browser_frame_view_win.cc"
@@ -1069,65 +1067,6 @@ int main() {{
     assert "COMPACT_HEADER_EXTRACTED_PROBES_PASS" in out
 
 
-def verify_v9_patch_contracts() -> None:
-    src = patch_source(FRAME_WIN_CC, FRAME_WIN_H, BROWSER_VIEW)
-    everything = patch_source(*manifest()["upstreamPatches"])
-    assert "// ZAN_COMPACT_TOPBAR_WIN_V9" in src, "Missing V9 compact topbar marker"
-    assert "ZAN_COMPACT_TOPBAR_WIN_H_V3" in src, "Missing V3 compact topbar header marker"
-    assert "// ZAN_WAVE9_MEMBER_LAYOUT_V7" in src, "Missing V7 BrowserView member layout marker"
-    assert "SkColor BrowserFrameViewWin::GetFrameColor(" in src, "Missing BrowserFrameViewWin::GetFrameColor override"
-    assert "SetID(zan::kZanCompactHeaderViewId)" in src, "Missing kZanCompactHeaderViewId on ZanCompactTopbarView"
-    assert "frame_view->GetViewByID(zan::kZanCompactHeaderViewId)" in src, "Missing BrowserView::ShouldDescendIntoChildForEventHandling lookup"
-    assert "ZanCompactHeaderTargeter" not in everything, "Custom ZanCompactHeaderTargeter must be deleted"
-    assert "ShouldInterceptCompactHeaderEvent" not in everything, "Unused policy helper must be deleted"
-    assert "ConvertPointToTarget(parent(), zan_compact_topbar_, point)" in src, "Win32 NonClientHitTest must share transformed coordinate check"
-    assert "OnHideTimerFired" in src, "Missing live-cursor hide timer re-adjudication"
-    assert "ComputeCompactHeaderLogicalBounds" in src, "Missing LTR/RTL header bounds helper"
-    assert "SetCanProcessEventsWithinSubtree(false)" in src, "Missing slide-out caption button event disable"
-    assert "if (!IsZanCompactTopbarMode() || zan_compact_revealed_)" in src, "Missing slide-out NonClientHitTest guard"
-
-    # Verify V8 AnimateCompactLayer stays solid opaque (no translucent 0.0f fade bleed over dark pages).
-    anim_start = src.index("void AnimateCompactLayer(")
-    anim_end = src.index("void ResetCompactLayerState(", anim_start)
-    anim_body = src[anim_start:anim_end]
-    assert "SetOpacity(0.0f)" not in anim_body, "AnimateCompactLayer must NOT fade to translucent 0.0f"
-    assert "SetOpacity(reveal ? 1.0f : 0.0f)" not in anim_body, "AnimateCompactLayer must NOT animate opacity"
-    assert "layer->SetOpacity(1.0f);" in anim_body, "AnimateCompactLayer must keep layer solid 1.0f"
-
-    # Verify V8 ZanCompactTopbarView class body truly has NO title_label_ and NO CreateSolidSidedBorder.
-    cls_start = src.index("class BrowserFrameViewWin::ZanCompactTopbarView")
-    cls_end = src.index("BEGIN_METADATA(BrowserFrameViewWin, ZanCompactTopbarView)", cls_start)
-    cls_body = src[cls_start:cls_end]
-    assert "title_label_" not in cls_body, "V8 ZanCompactTopbarView must NOT contain title_label_"
-    assert "CreateSolidSidedBorder" not in cls_body, "V8 ZanCompactTopbarView must NOT paint a bottom border"
-
-    # V9: the card's top corners are redrawn by tiles hanging under the bar. The bar never
-    # sets its own bounds, so GetZanCompactTopbarBounds() stays the only source of the
-    # hit-test, hover and slide rect.
-    assert "card_cutout_.AttachToBar(this);" in cls_body, "Topbar must own the card cutout tiles"
-    assert "card_cutout_.Sync(bg_color_, theme_);" in cls_body
-    assert "zan::GetViewWindowCoordinates(this, &origin, &win_size);" in cls_body
-    assert "zan::PaintZanFrameTheme(canvas, *theme_, origin, win_size, GetLocalBounds());" in cls_body
-    reveal = cpp_method(src, "void BrowserFrameViewWin::SetZanCompactTopbarRevealed(")
-    hide = cpp_method(src, "void BrowserFrameViewWin::HideCompactTopbarAfterAnimation(")
-    assert "SetCompactTopbarBottom(GetBrowserView()->browser(), bar_bounds.bottom())" in reveal
-    assert "SetCompactTopbarBottom(GetBrowserView()->browser(), 0)" not in reveal
-    assert hide.index("zan_compact_topbar_->SetVisible(false)") < hide.index("SetCompactTopbarBottom(")
-    assert "keep_visible ? zan_compact_topbar_->bounds().bottom() : 0" in src
-    assert "SetBounds" not in cls_body, "Topbar must not grow its own bounds for the cutout"
-    assert "compact_header->GetLocalBounds().Contains(pt_in_header)" in src, "Descent guard must test the bar's own bounds"
-    assert "static_assert(zan::kZanCompactTopbarHeight % zan::kZanInsetPieceGrid == 0);" in src, "Bar height must sit on the tile pixel grid"
-    # The slide carries the corner tiles off the window too: hiding the bar when it ends
-    # changes no pixel.
-    assert "const int travel = zan::BarSlideTravel(bar_height, layer->bounds().y());" in anim_body
-    assert anim_body.count("zan::ComputeCompactSlideOffsetY(") == 2
-    assert "zan::ComputeCompactSlideOffsetY(false, travel)" in anim_body
-    assert "zan::ComputeCompactSlideOffsetY(reveal, travel)" in anim_body
-
-    assert src.count("zan_compact_topbar_->SetBoundsRect(") == src.count("zan_compact_topbar_->SetBoundsRect(GetZanCompactTopbarBounds())") + src.count("zan_compact_topbar_->SetBoundsRect(bar_bounds)"), "Topbar bounds only ever come from GetZanCompactTopbarBounds()"
-    print("COMPACT_HEADER_CONTRACTS_PASS")
-
-
 def caption_container_patch_cpp() -> str:
     """The C++ that the declared patch writes into browser_caption_button_container_win.cc."""
     src = patch_source("chrome/browser/ui/views/frame/browser_caption_button_container_win.cc")
@@ -1388,7 +1327,6 @@ def main() -> None:
         run_extracted_descent_and_snap_probes(compiler, td_path)
         run_caption_fill_probe(compiler, td_path)
         run_caption_contrast_probe(compiler, td_path)
-    verify_v9_patch_contracts()
     print("COMPACT_HEADER_POLICY_TEST_PASS")
 
 

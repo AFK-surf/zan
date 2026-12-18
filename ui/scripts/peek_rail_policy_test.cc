@@ -2,7 +2,7 @@
 // events in M160's order (ButtonController: a state change syncing the rail
 // before NotifyClick; OnMouseReleased not asking whether it was pressed;
 // VisibilityChanged / OnBlur / OnEnabledChanged / TapCancel / GestureEnd only
-// changing the state), through the proposed glue of ZanPeekRailButton:
+// changing the state), through the glue of ZanPeekRailButton:
 //   OnMousePressed        Begin(kPointer) then views (Begin only on a button
 //                         laid out, enabled, of the Peek shown now)
 //   OnGestureEvent        TapDown: Begin(kTouch); TapCancel/End: Cancel()
@@ -14,7 +14,6 @@
 //   NotifyClick           Press: Acts(kind of the event, its key)
 //   HandleAccessibleAction(kDoDefault): AccessibleDefaultActs, the callback run
 //                         once; views' synthesized press never made
-// Beside it the frozen aa91a20 rule (act unless transparent and not drawing).
 
 #include <cstdio>
 #include <functional>
@@ -36,12 +35,11 @@ KeyAction ActionFor(int key) {  // GetKeyClickActionForEvent as on a platform wh
 }
 
 struct Button {
-  Button(bool proposed, bool with_invar) : glue(proposed), invar(with_invar) {
+  explicit Button(bool with_invar) : invar(with_invar) {
     Show();
     Drawn();
   }
 
-  bool glue;
   bool invar;
   bool layer = true;
   bool laid_out = true;  // VisibilityChanged
@@ -51,7 +49,6 @@ struct Button {
   PeekRailMode mode;
   PeekGesture gesture;
   int acted = 0;
-  int synthesized_presses = 0;
 
   bool drawing() const { return invar && layer; }
   void Sync() { mode.Sync(drawing()); }
@@ -72,29 +69,15 @@ struct Button {
     layer = true;
     Cancel();
   }
-  void Cancel() {
-    if (glue) {
-      gesture.Cancel();
-    }
-  }
+  void Cancel() { gesture.Cancel(); }
   void Press(Source source, int key) {  // NotifyClick
-    if (!glue) {
-      if (mode.transparent() && !drawing()) {
-        Sync();
-        return;
-      }
-      ++acted;
-      return;
-    }
     Sync();
     if (gesture.Acts(source, key, mode, drawing(), laid_out && enabled)) {
       ++acted;
     }
   }
   void Begin(Source source, int key = 0) {
-    if (glue) {
-      gesture.Begin(source, key, mode, drawing(), laid_out && enabled && current_peek);
-    }
+    gesture.Begin(source, key, mode, drawing(), laid_out && enabled && current_peek);
   }
   // Pointer.
   void MouseDown() {
@@ -149,7 +132,7 @@ struct Button {
   // Keys.
   void KeyDown(int key, bool repeat = false) {
     const KeyAction action = ActionFor(key);
-    if (glue && action != KeyAction::kNone && repeat) {
+    if (action != KeyAction::kNone && repeat) {
       return;  // eaten: no Begin, no click, the press it repeats left be
     }
     if (action != KeyAction::kNone) {
@@ -195,12 +178,6 @@ struct Button {
   }
   // HandleAccessibleAction(kDoDefault).
   void Ax() {
-    if (!glue) {  // views: a press and release at the center
-      ++synthesized_presses;
-      MouseDown();
-      MouseUp();
-      return;
-    }
     Sync();
     if (zan::AccessibleDefaultActs(current_peek, laid_out, true, enabled)) {
       ++acted;
@@ -545,9 +522,9 @@ const std::vector<Case>& Cases() {
        [](Button& b, auto& r) {
          b.layer = false;
          b.Ax();
-         r.push_back(b.acted * 10 + b.synthesized_presses);
+         r.push_back(b.acted);
        },
-       {10}},
+       {1}},
       {"screen reader on a hidden or disabled button: nothing", true,
        [](Button& b, auto& r) {
          b.laid_out = false;
@@ -574,7 +551,7 @@ const std::vector<Case>& Cases() {
 }  // namespace
 
 int main() {
-  int wrong = 0, old_wrong = 0;
+  int wrong = 0;
   {
     // The policy alone, where views never gets in between.
     PeekRailMode mode;
@@ -598,20 +575,15 @@ int main() {
       ++wrong;
     }
   }
-  for (bool glue : {false, true}) {
-    for (const Case& c : Cases()) {
-      Button b(glue, c.invar);
-      std::vector<int> got;
-      c.run(b, got);
-      if (got == c.want) {
-        continue;
-      }
-      (glue ? wrong : old_wrong) += 1;
-      std::printf("%s %s\n", glue ? "PEEK_RAIL_POLICY_FAIL:" : "  the old rule wrong:", c.name);
+  for (const Case& c : Cases()) {
+    Button b(c.invar);
+    std::vector<int> got;
+    c.run(b, got);
+    if (got != c.want) {
+      ++wrong;
+      std::printf("PEEK_RAIL_POLICY_FAIL: %s\n", c.name);
     }
   }
-  std::printf("peek_rail_policy_test: the old rule wrong in %d of %zu cases\n", old_wrong,
-              Cases().size());
   if (wrong) {
     std::printf("peek_rail_policy_test: FAIL (%d)\n", wrong);
     return 1;

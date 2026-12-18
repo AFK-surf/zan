@@ -2,12 +2,11 @@
 // (`zan_tab_batch_policy.h`): the whole-target check (window, Profile, Space,
 // each tab drawn, a collapsed folder's shown tab or split pair, the target
 // folder listed), what each op does and in which order, and the snapshot
-// batch that holds pushes for a batch's length. It also counts, on a
-// simulated sidebar (each push builds and encodes the whole window), what a
-// batch of 30 / 120 / 800 costs one by one against held in one batch.
-// Evidence tier: Mock host (simulated pushes; no Chromium).
+// batch that holds pushes for a batch's length. What a batch costs one by one
+// against held in one batch is counted on the real sidebar by
+// tab_batch_host_test.py.
+// Evidence tier: Mock host (pure policy; no Chromium).
 
-#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <string>
@@ -217,80 +216,6 @@ void TestSnapshotBatch() {
   // soon as its WeakPtr is gone, and the hold goes with the sidebar)
 }
 
-// A simulated sidebar: a push builds and encodes the whole window (one JSON
-// object a tab), as BuildSnapshot + WriteJson do, unless a batch holds it.
-struct SimSidebar {
-  std::vector<int> tabs;
-  zan::SnapshotBatch batch;
-  zan::SnapshotCounters counters;
-  size_t bytes = 0;
-  void Push() {
-    if (batch.Hold()) {
-      ++counters.held;
-      return;
-    }
-    ++counters.push_builds;
-    std::string json = "{\"tabs\":[";
-    for (int id : tabs) {
-      json += "{\"id\":" + std::to_string(id) +
-              ",\"title\":\"A page with a title of some length\","
-              "\"url\":\"https://example.com/a/path/" +
-              std::to_string(id) + "\",\"spaceId\":\"w\"},";
-    }
-    json += "]}";
-    ++counters.encodes;
-    ++counters.pushes;
-    bytes += json.size();
-  }
-  void Close(int id) {
-    for (size_t i = 0; i < tabs.size(); ++i) {
-      if (tabs[i] == id) {
-        tabs.erase(tabs.begin() + static_cast<std::ptrdiff_t>(i));
-        break;
-      }
-    }
-    Push();  // OnTabStripModelChanged(kRemoved)
-  }
-  void Pin(int /*id*/) {
-    Push();  // OnTabPinnedStateChanged
-    Push();  // OnTabStripModelChanged(kMoved)
-  }
-};
-
-void Measure(int n) {
-  const int total = n + 40;
-  for (int pass = 0; pass < 2; ++pass) {
-    for (const char* op : {"close", "pin"}) {
-      SimSidebar s;
-      for (int i = 1; i <= total; ++i) s.tabs.push_back(i);
-      const auto t0 = std::chrono::steady_clock::now();
-      if (pass == 1) s.batch.Begin();
-      for (int id = 1; id <= n; ++id) {
-        if (std::string(op) == "close") s.Close(id); else s.Pin(id);
-      }
-      if (pass == 1 && s.batch.End()) s.Push();
-      const double ms = std::chrono::duration<double, std::milli>(
-                            std::chrono::steady_clock::now() - t0)
-                            .count();
-      std::printf(
-          "TAB_BATCH_SIM n=%d op=%s mode=%s calls=%d builds=%llu encodes=%llu "
-          "pushes=%llu held=%llu bytes=%zu ms=%.2f\n",
-          n, op, pass == 0 ? "one-by-one" : "batched", pass == 0 ? n : 1,
-          static_cast<unsigned long long>(s.counters.push_builds),
-          static_cast<unsigned long long>(s.counters.encodes),
-          static_cast<unsigned long long>(s.counters.pushes),
-          static_cast<unsigned long long>(s.counters.held), s.bytes, ms);
-      if (pass == 1) {
-        Check(s.counters.pushes == 1, "a batch pushes once");
-      } else {
-        Check(s.counters.pushes ==
-                  static_cast<uint64_t>(std::string(op) == "close" ? n : 2 * n),
-              "one by one pushes each");
-      }
-    }
-  }
-}
-
 }  // namespace
 
 int main() {
@@ -298,7 +223,6 @@ int main() {
   TestCollapsed();
   TestPlan();
   TestSnapshotBatch();
-  for (int n : {30, 120, 800}) Measure(n);
   std::printf("TAB_BATCH_POLICY_TEST_OK (%d checks; Mock host)\n", g_checks);
   return 0;
 }
