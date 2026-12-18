@@ -523,6 +523,37 @@ int main() {
            "name and icon share one patch and preserve the latest theme");
   }
 
+  // A new order of a Profile's Spaces: the Spaces named take that order among
+  // the places they hold; a Space this window never saw keeps its place, a
+  // Space deleted meanwhile is not brought back, another Profile's Space
+  // refuses the whole order.
+  {
+    D state, eff;
+    auto ids = [&] {
+      string out;
+      for (const auto& v : *state.FindList("spaces")) out += *v.dict->FindString("id") + ",";
+      return out;
+    };
+    auto order = [&](L wanted, const string& pid) {
+      const D patch = MakeCollectionOrderPatch("spaces", std::move(wanted), pid);
+      return ApplyCollectionOps(state, *patch.FindDict("__ops"), eff);
+    };
+    state.Set("spaces", L{D{{"id", "a"}}, D{{"id", "x"}, {"profileId", "Profile 1"}},
+                          D{{"id", "b"}, {"name", "B"}}, D{{"id", "c"}}, D{{"id", "new"}}});
+    Expect(order(L{"c", "a", "b"}, "Default").empty() && ids() == "c,x,a,b,new,",
+           "the named Spaces reorder among their own places; others keep theirs");
+    Expect(*state.FindList("spaces")->at(3).dict->FindString("name") == "B" &&
+               eff.FindList("spaces") && eff.FindList("spaces")->size() == 5u,
+           "items move whole and the applied list is reported");
+    Expect(order(L{"b", "gone", "b", "c"}, "Default").empty() && ids() == "b,x,a,c,new,",
+           "a deleted Space is passed over, a repeat counts once");
+    Expect(order(L{"x", "a"}, "Default") == "space_not_found" && ids() == "b,x,a,c,new,",
+           "another Profile's Space refuses the order, nothing moved");
+    Expect(order(L{"x"}, "Profile 1").empty() && ids() == "b,x,a,c,new,",
+           "its own Profile may name it");
+    Expect(order(L{"a", "b"}, "") == "space_not_found", "no expected Profile, no order");
+  }
+
   // 5. Two concurrent windows racing for the 12th favorite slot: 13th fails
   //    atomically with favorites_full instead of silently truncating.
   {

@@ -299,6 +299,58 @@ std::string ApplyCollectionOps(base::DictValue& candidate,
       }
     }
 
+    // A new order (`order`): the items named take, in the order named, the
+    // places they hold among themselves now. An item not named (made by
+    // another window meanwhile, another Profile's) keeps its place, and a
+    // name no longer there is passed over. Spaces are only ordered among the
+    // expected Profile's own.
+    if (const base::ListValue* order = op->FindList("order")) {
+      std::vector<std::string> wanted;
+      std::set<std::string> named;
+      for (const auto& k : *order) {
+        const std::string* key = k.GetIfString();
+        if (key && !key->empty() && named.insert(*key).second) {
+          wanted.push_back(*key);
+        }
+      }
+      std::map<std::string, base::Value> held;
+      for (const auto& item : merged) {
+        const auto* dict = item.GetIfDict();
+        const std::string* k = dict ? dict->FindString(key_field) : nullptr;
+        if (!k || !named.contains(*k)) {
+          continue;
+        }
+        if (field == "spaces") {
+          const auto* expected = op->FindString("expectedProfileId");
+          const auto* owner = dict->FindString("profileId");
+          const std::string owner_id =
+              owner && !owner->empty() ? *owner : "Default";
+          if (!expected || *expected != owner_id) {
+            return "space_not_found";
+          }
+        }
+        held.emplace(*k, item.Clone());
+      }
+      std::vector<std::string> sequence;
+      for (const std::string& k : wanted) {
+        if (held.contains(k)) {
+          sequence.push_back(k);
+        }
+      }
+      base::ListValue ordered;
+      size_t next = 0;
+      for (const auto& item : merged) {
+        const auto* dict = item.GetIfDict();
+        const std::string* k = dict ? dict->FindString(key_field) : nullptr;
+        if (k && held.contains(*k) && next < sequence.size()) {
+          ordered.Append(held.at(sequence[next++]).Clone());
+        } else {
+          ordered.Append(item.Clone());
+        }
+      }
+      merged = std::move(ordered);
+    }
+
     if (!actually_removed.empty()) {
       effective_patch.Set("__removed_" + field, std::move(actually_removed));
     }

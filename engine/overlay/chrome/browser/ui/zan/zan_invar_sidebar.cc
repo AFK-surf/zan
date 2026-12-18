@@ -285,6 +285,23 @@ base::DictValue MakeCollectionItemPatch(
   return patch;
 }
 
+// The items of `field` named in `order` take that order among the places they
+// hold (zan_shared_store.cc's `order`); Spaces only the expected Profile's.
+base::DictValue MakeCollectionOrderPatch(const std::string& field,
+                                         base::ListValue order,
+                                         const std::string& expected_profile_id) {
+  base::DictValue op;
+  op.Set("order", std::move(order));
+  if (field == "spaces") {
+    op.Set("expectedProfileId", expected_profile_id);
+  }
+  base::DictValue ops;
+  ops.Set(field, std::move(op));
+  base::DictValue patch;
+  patch.Set("__ops", std::move(ops));
+  return patch;
+}
+
 base::DictValue MakeCollectionFieldPatch(const std::string& field,
                                          const std::string& id,
                                          const std::string& prop_name,
@@ -5678,6 +5695,58 @@ void ZanInvarSidebar::HandleInvokeJson(uint64_t req_id,
     return;
   }
 
+  if (method == "reorderSpaces") {
+    // The Profile in use's Spaces in a new order (`ids`), applied on the FIFO
+    // runner among the places they hold then: a Space made or deleted by
+    // another window meanwhile is neither lost nor brought back.
+    Profile* host_profile = browser_->GetProfile();
+    Profile* active_profile = active_browser->GetProfile();
+    const std::string active_pid = GetActiveProfileId();
+    auto* store = ZanSharedStore::GetInstance();
+    const base::ListValue* ids = params.FindList("ids");
+    if (!host_profile || host_profile->IsOffTheRecord() ||
+        host_profile->IsGuestSession() || !active_profile ||
+        active_profile->IsOffTheRecord() || active_profile->IsGuestSession() ||
+        !store) {
+      Reply(reply_surface_id, req_id, false,
+            base::Value("global_store_unavailable"));
+      return;
+    }
+    base::ListValue order;
+    if (ids) {
+      for (const base::Value& id : *ids) {
+        if (const std::string* sid = id.GetIfString(); sid && !sid->empty()) {
+          order.Append(*sid);
+        }
+      }
+    }
+    if (order.empty()) {
+      Reply(reply_surface_id, req_id, false, base::Value("missing_ids"));
+      return;
+    }
+    store->WriteGlobal(
+        MakeCollectionOrderPatch("spaces", std::move(order), active_pid),
+        reinterpret_cast<uintptr_t>(this),
+        base::BindOnce(
+            [](base::WeakPtr<ZanInvarSidebar> self, int32_t sid, uint64_t rid,
+               bool ok, uint64_t /*ver*/, std::string err,
+               base::DictValue applied) {
+              if (self) {
+                if (ok) {
+                  if (auto* spaces = applied.FindList("spaces")) {
+                    self->cached_spaces_ = std::move(*spaces);
+                  }
+                  self->ScheduleCoalescedSnapshot();
+                }
+                self->Reply(sid, rid, ok,
+                            ok ? base::Value(true)
+                               : base::Value(std::move(err)));
+              }
+            },
+            weak_factory_.GetWeakPtr(), reply_surface_id, req_id));
+    return;
+  }
+
   if (method == "getBoostCss" || method == "searchBoostCss") {
     Profile* prof = active_browser->GetProfile();
     const auto* requested_profile = params.FindString("profileId");
@@ -6273,6 +6342,7 @@ base::DictValue ZanInvarSidebar::BuildSnapshot() const {
   caps.Set("tabTearOffV2", true);
   caps.Set("webviewSplitDragV1", true);
   caps.Set("updateSpaceV1", true);
+  caps.Set("reorderSpacesV1", true);
   caps.Set("privateWindowV1", true);
   caps.Set("sidebarTransientDismissV1", true);
   // (setSidebarPush; `sidebarPushDocked`)
