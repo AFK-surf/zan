@@ -326,6 +326,9 @@ pub struct SidebarSnapshot {
   pub arc_card : Int
   ///| How far an import from Arc has got, kind by kind (`arcImportProgress`: category, status, count), when a host says.
   pub arc_progress : Option[Array[(String, String, Int)]]
+  ///| The shortcuts the host keeps other than their defaults, (command id, chord as `shell_ui::sk_chord_wire` writes
+  ///| it, "" none), when the host keeps any at all (`shortcuts`; `setShortcut`, `resetShortcuts`): None, it does not.
+  pub shortcuts : Option[Array[(String, String)]]
 }
 
 pub fn SidebarSnapshot::empty() -> SidebarSnapshot {
@@ -388,6 +391,7 @@ pub fn SidebarSnapshot::empty() -> SidebarSnapshot {
     tabs: [],
     arc_card: -1,
     arc_progress: None,
+    shortcuts: None,
   }
 }
 
@@ -943,6 +947,25 @@ fn sj_parse_site_permissions(j : SnapJson) -> Array[SitePermissionItem] {
   out
 }
 
+/// `shortcuts`: each command the host keeps a chord for other than its default.
+fn sj_parse_shortcuts(j : SnapJson) -> Array[(String, String)] {
+  let out : Array[(String, String)] = []
+  if !sj_begin_array(j) { return out }
+  while sj_next_elem(j) {
+    if sj_begin_object(j) {
+      let mut id = ""
+      let mut keys = ""
+      while sj_next_key(j) {
+        if sj_key_eq(j, "id") { id = sj_read_str(j, "") }
+        else if sj_key_eq(j, "keys") { keys = sj_read_str(j, "") }
+        else { sj_skip(j) }
+      }
+      if id != "" { out.push((id, keys)) }
+    }
+  }
+  out
+}
+
 /// `arcImportProgress`: the list of each kind's word (one alone taken as well).
 fn sj_parse_arc_progress(j : SnapJson) -> Array[(String, String, Int)] {
   let out : Array[(String, String, Int)] = []
@@ -1165,6 +1188,7 @@ pub fn parse_snapshot_packet(raw : String) -> SnapshotPacket {
   let mut tabs : Array[TabItem] = []
   let mut arc_card = -1
   let mut arc_progress : Option[Array[(String, String, Int)]] = None
+  let mut shortcuts : Option[Array[(String, String)]] = None
   while sj_next_key(j) {
     if sj_key_eq(j, "overlayOnly") { is_ov_only = sj_read_bool(j, false) }
     else if sj_key_eq(j, "tabs") { tabs = sj_parse_tabs(j) }
@@ -1263,6 +1287,7 @@ pub fn parse_snapshot_packet(raw : String) -> SnapshotPacket {
     else if sj_key_eq(j, "archivedTabs") { archived_tabs = sj_parse_archived_tabs(j) }
     else if sj_key_eq(j, "arcImportCardDismissed") { arc_card = if sj_read_bool(j, false) { 1 } else { 0 } }
     else if sj_key_eq(j, "arcImportProgress") { arc_progress = Some(sj_parse_arc_progress(j)) }
+    else if sj_key_eq(j, "shortcuts") { shortcuts = Some(sj_parse_shortcuts(j)) }
     else { sj_skip(j) }
   }
   if j.failed || json::finish(j.r, Ok(())) is Err(_) { return SnapshotPacket::Invalid }
@@ -1309,7 +1334,7 @@ pub fn parse_snapshot_packet(raw : String) -> SnapshotPacket {
     top_inset, leading_inset, trailing_seam_inset, overlay, omnibox_seq, omnibox_query, omnibox_matches,
     extensions, update_status, downloads, profiles, spaces, favorites, folders,
     archived_total_count: if has_archived_total { archived_total } else { archived_tabs.length() },
-    archived_tabs, tabs, arc_card, arc_progress,
+    archived_tabs, tabs, arc_card, arc_progress, shortcuts,
   })
 }
 

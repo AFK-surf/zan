@@ -1479,19 +1479,19 @@ test "PR #63 R4 Astra probes: same-group tab reorder RPC+render, 6-8 Space AX bu
     for mac in [false, true] {
       let toggle = if mac { "⌘S" } else { "Ctrl+Shift+S" }
       let save = if mac { "⇧⌘S" } else { "Ctrl+S" }
-      let mut nav_ok = mac
+      let mut nav_n = if mac { 2 } else { 0 }
       let settings : Array[String] = []
       for group in shell_ui::sp_zan_shortcut_groups_for(mac) {
         for item in group.items {
-          if item.action == "Back and Forward" && item.keys == "Alt+←  Alt+→" {
-            nav_ok = true
+          if (item.action == "Back" && item.keys == "Alt+←") || (item.action == "Forward" && item.keys == "Alt+→") {
+            nav_n += 1
           }
           if item.keys == toggle || item.keys == save {
             settings.push(item.action + ":" + item.keys)
           }
         }
       }
-      debug_assert(nav_ok, "Windows Back and Forward shortcut must be Alt+←  Alt+→")
+      debug_assert(nav_n == 2, "Windows Back and Forward shortcuts must be Alt+← and Alt+→")
       debug_assert(settings.length() == 2 && settings.contains("Toggle Sidebar:" + toggle) && settings.contains("Save Page:" + save), "Settings shortcuts")
       let commands : Array[String] = []
       for action in ov_build_static_actions(mac, false) {
