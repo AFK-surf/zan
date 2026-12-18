@@ -171,6 +171,7 @@ extra_cc_srcs = {
 }
 extra_cc_libs = {
     "arc_import_cookies_policy_test.cc": ["-lsqlite3"],
+    "arc_import_localstorage_policy_test.cc": ["-lsqlite3"],
 } if sys.platform == "darwin" else {}
 # Start the static shell gates and slowest harnesses first (matching ui/scripts/run_win_tests.py)
 # so they do not tail-run alone on one core after shorter tests finish.
@@ -292,12 +293,16 @@ else
   # Drain all background jobs before removing scratch dirs, even on early failure.
   trap 'wait 2>/dev/null || true; rm -rf "$GATE_DIR" "$TMP_BIN" "$LEAK_BIN" "$SELF_DIR"' EXIT
 
-  # On macOS CI (--macos-only skips step 1b), run the real Chrome v10+v11 CommonCrypto+sqlite3 fixture test.
+  # On macOS CI (--macos-only skips step 1b), run the real Chrome v10+v11 CommonCrypto+sqlite3 and localStorage fixture tests.
   if [ "$STEPS" = macos ]; then
     "${CXX:-clang++}" -std=c++20 -Wall -Wextra -Werror -Wunsafe-buffer-usage -fsanitize=address,undefined \
       -fno-omit-frame-pointer -I"$ROOT/engine/overlay" "$ROOT/ui/scripts/arc_import_cookies_policy_test.cc" \
       -lsqlite3 -o "$SELF_DIR/arc_import_cookies_policy_test"
     "$SELF_DIR/arc_import_cookies_policy_test"
+    "${CXX:-clang++}" -std=c++20 -Wall -Wextra -Werror -Wunsafe-buffer-usage -fsanitize=address,undefined \
+      -fno-omit-frame-pointer -I"$ROOT/engine/overlay" "$ROOT/ui/scripts/arc_import_localstorage_policy_test.cc" \
+      -lsqlite3 -o "$SELF_DIR/arc_import_localstorage_policy_test"
+    "$SELF_DIR/arc_import_localstorage_policy_test"
   fi
 
   # Build and verify libzan_invar_gpu.dylib alongside the independent remote/shell cdylibs and AppKit harnesses.

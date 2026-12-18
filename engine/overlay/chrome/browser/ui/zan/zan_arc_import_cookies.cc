@@ -267,7 +267,7 @@ std::unique_ptr<ZanArcImport::CookiesRead> ReadArcCookiesWithKey(const arc::Brow
 }
 
 void ZanArcImport::Cookies() {
-  if (!cookies_) return FinishRun();
+  if (!cookies_) return LocalStorage();
   if (!core_error_.empty()) return CookiesDone("error", 0, core_error_);
   Profile* profile = run_profile_.get();
   if (!profile || profile->ShutdownStarted() || profile->IsOffTheRecord()) {
@@ -386,7 +386,7 @@ void ZanArcImport::CookiesExisting(const net::CookieList& existing) {
 
 void ZanArcImport::CookiesDone(std::string status, int count, std::string error) {
   SetProgress("cookies", status.c_str(), count, error);
-  FinishRun();
+  LocalStorage();
 }
 
 }  // namespace zan

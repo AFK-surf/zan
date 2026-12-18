@@ -326,16 +326,18 @@ int CountArcPasswords(const base::FilePath& user_data, const std::vector<std::st
 }
 
 void ZanArcImport::Secrets() {
-  if (!passwords_ && !cookies_) return FinishRun();
+  if (!passwords_ && !cookies_) return LocalStorage();
   if (!core_error_.empty()) {
     if (passwords_) SetProgress("passwords", "error", 0, core_error_);
     if (cookies_) SetProgress("cookies", "error", 0, core_error_);
+    if (local_storage_) SetProgress("localStorage", "error", 0, core_error_);
     return FinishRun();
   }
   // Never an Incognito window's: its stores are its regular Profile's.
   if (!run_profile_ || run_profile_->ShutdownStarted() || run_profile_->IsOffTheRecord()) {
     if (passwords_) SetProgress("passwords", "error", 0, "profile_not_ready");
     if (cookies_) SetProgress("cookies", "error", 0, "profile_not_ready");
+    if (local_storage_) SetProgress("localStorage", "error", 0, "profile_not_ready");
     return FinishRun();
   }
   if (passwords_) SetProgress("passwords", "running");
@@ -346,7 +348,7 @@ void ZanArcImport::Secrets() {
           base::BindOnce(&ZanArcImport::SecretsRead, weak_factory_.GetWeakPtr()))) {
     if (passwords_) SetProgress("passwords", "error", 0, "passwords_unavailable");
     if (cookies_) SetProgress("cookies", "error", 0, "cookies_unavailable");
-    FinishRun();
+    LocalStorage();
   }
 }
 
@@ -384,6 +386,7 @@ void ZanArcImport::OnProfileWillBeDestroyed(Profile*) {
   pending_store_.reset();  // (a late answer is then not this run's)
   pending_logins_.clear();
   pending_cookies_.reset();
+  pending_local_storage_.reset();
   PasswordsDone("error", 0, "profile_not_ready");
 }
 
