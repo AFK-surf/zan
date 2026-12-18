@@ -23,7 +23,7 @@ const SAFE_R2_PATH_RE = /^\/r\/releases\/[A-Za-z0-9._/-]+$/;
 // What an address of a release's file holds, however it is written: its folder, an installer's ending, the checksums.
 const RELEASE_ADDRESS_RE = /releases\/|\.dmg|\.exe|sha256sums/i;
 
-for (const f of ["index.html", "changelog/index.html", "style.css", "app.js", "downloads.json", "_headers", "favicon.svg", "404.html"]) {
+for (const f of ["index.html", "changelog/index.html", "about/index.html", "about.css", "style.css", "app.js", "downloads.json", "_headers", "favicon.svg", "404.html"]) {
   if (!fs.existsSync(path.join(siteDir, f))) errors.push(`missing ${f}`);
 }
 for (const f of ["wrangler.toml", "functions/r/[[path]].js"]) {
@@ -76,7 +76,7 @@ function checkHtmlPage(relPath) {
 }
 
 if (errors.length === 0) {
-  for (const page of ["index.html", "changelog/index.html", "404.html"]) {
+  for (const page of ["index.html", "changelog/index.html", "about/index.html", "404.html"]) {
     checkHtmlPage(page);
   }
 

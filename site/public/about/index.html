@@ -1,0 +1,123 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>About — Zan Browser</title>
+  <meta name="description" content="Zan is an open-source desktop browser on real Chromium, with an interface drawn natively on the GPU. No account, no built-in AI.">
+  <meta name="color-scheme" content="light dark">
+  <meta name="theme-color" content="#fdf8ef" media="(prefers-color-scheme: light)">
+  <meta name="theme-color" content="#0c0a1f" media="(prefers-color-scheme: dark)">
+  <meta property="og:title" content="About Zan">
+  <meta property="og:description" content="An open-source browser on real Chromium, with a native GPU interface.">
+  <meta property="og:image" content="https://zan-surf.pages.dev/og.jpg">
+  <link rel="icon" href="/favicon.svg" type="image/svg+xml">
+  <link rel="icon" href="/favicon-32.png" sizes="32x32" type="image/png">
+  <link rel="apple-touch-icon" href="/apple-touch-icon.png">
+  <link rel="preload" href="/assets/fonts/anton-latin.woff2" as="font" type="font/woff2" crossorigin>
+  <link rel="stylesheet" href="/style.css">
+  <link rel="stylesheet" href="/poster.css">
+  <link rel="stylesheet" href="/browser.css">
+  <link rel="stylesheet" href="/about.css">
+</head>
+<body>
+  <header class="top page-top">
+    <a class="brand" href="/"><img src="/assets/zan-logo-96.webp" width="28" height="28" alt=""><span>Zan</span></a>
+    <nav class="top-nav" aria-label="Site">
+      <a href="/#download">Download</a>
+      <a href="/changelog">Changelog</a>
+      <a href="https://github.com/AFK-surf/zan">GitHub</a>
+    </nav>
+  </header>
+
+  <main class="ab">
+    <header class="ab-head">
+      <h1 class="cl-title ab-title">A browser for every day</h1>
+      <p class="ab-lead">Zan is a desktop browser on real Chromium, with its whole interface drawn natively on the GPU. It is made to be the one you open first thing and leave open all day: fast, complete and quiet.</p>
+    </header>
+
+    <section class="ab-perf" aria-labelledby="perf">
+      <div class="ab-perf-copy">
+        <h2 id="perf" class="ab-big">High performance, down to the&nbsp;sidebar</h2>
+        <p>The parts of Zan you touch all day (the sidebar, Spaces, split view, the command palette, Peek and Boosts) are not a web page running inside the browser. There is no React and no WebUI in them.</p>
+        <p>They are written in Pion and drawn by Invar straight on the GPU, with Metal on macOS and Direct3D on Windows. Switching Spaces, dragging tabs and opening the palette stay smooth at high frame rates, and the interface leaves the memory and the processor to your pages.</p>
+        <p class="ab-sign">Native on both systems: notarized and signed for macOS, Authenticode-signed for Windows.</p>
+      </div>
+      <figure class="ab-stack">
+        <div class="ab-layer ab-ui">
+          <b>Zan interface</b>
+          <span>Pion and Invar, on Metal and Direct3D</span>
+        </div>
+        <div class="ab-seam"><span>C ABI</span></div>
+        <div class="ab-layer ab-engine">
+          <b>Chromium</b>
+          <span>The real <code>//chrome</code>: pages, extensions, sandbox</span>
+        </div>
+        <figcaption>Two programs, one window. The interface and Chromium meet at a small, versioned C interface, so each can move at its own pace.</figcaption>
+      </figure>
+    </section>
+
+    <section class="ab-row" aria-labelledby="chromium">
+      <h2 id="chromium">Real Chromium, not a wrapper</h2>
+      <div class="ab-body">
+        <p>Zan is built on Chromium’s own browser, <code>//chrome</code>. It is not an Electron or CEF shell around a web view, and not another engine that sites have to make room for. Pages behave the way they do in Chrome, and what you rely on is already there:</p>
+        <ul class="ab-ticks">
+          <li>Extensions from the Chrome Web Store</li>
+          <li>Passkeys and Autofill</li>
+          <li>Chromium’s multi-process sandbox</li>
+        </ul>
+      </div>
+    </section>
+
+    <section class="ab-row" aria-labelledby="workspace">
+      <h2 id="workspace">Everything a daily browser needs</h2>
+      <div class="ab-body">
+        <p>Your day lives in a sidebar instead of a tab strip, with the tools to arrange it.</p>
+        <dl class="ab-tools">
+          <div><dt>Sidebar</dt><dd>Pinned tabs, Favorites and nested folders in one column that can hide until you need it.</dd></div>
+          <div><dt>Spaces</dt><dd>A set of tabs for each part of your day, each with a Space Theme of its own.</dd></div>
+          <div><dt>Split view</dt><dd>Two pages side by side in one window.</dd></div>
+          <div><dt>Peek</dt><dd>Open a link over the page you are on, and close it without losing your place.</dd></div>
+          <div><dt>Command palette</dt><dd>Find a tab in any Space, open a site or run a command from the keyboard.</dd></div>
+          <div><dt>Boosts</dt><dd>Restyle any site with colors, fonts, Zap to hide what you don’t want, and custom CSS.</dd></div>
+          <div><dt>Library</dt><dd>Downloads, Spaces, Boosts and archived tabs in one searchable drawer.</dd></div>
+          <div><dt>Import from Arc</dt><dd>Bring over Spaces, pinned tabs, Favorites, Boosts and saved passwords in one step.</dd></div>
+        </dl>
+      </div>
+    </section>
+
+    <section class="ab-row" aria-labelledby="pure">
+      <h2 id="pure">No account. No built-in AI.</h2>
+      <div class="ab-body">
+        <p>Zan never asks you to sign in, and there is no assistant panel, agent or chatbot built into it. It is a browser and only a browser, calm and out of the way. If you want AI tools, add the ones you choose as extensions.</p>
+      </div>
+    </section>
+
+    <section class="ab-row" aria-labelledby="open">
+      <h2 id="open">Open source, and built to last</h2>
+      <div class="ab-body">
+        <p>Zan is MIT-licensed and developed in the open at <a class="ab-repo" href="https://github.com/AFK-surf/zan">github.com/AFK-surf/zan</a>. Because the interface is its own program, it improves in small, fast releases without waiting on a Chromium rebuild.</p>
+        <p>Updates arrive as <code>.zdelta</code> patches of about 10–16&nbsp;MB, not a fresh download of several hundred, and Zan checks each one against an Ed25519 signature before applying it.</p>
+        <p class="ab-limits">Zan runs on macOS with Apple Silicon and on Windows x64. It does not include Widevine DRM, so some streaming services will not play protected video. There is no built-in ad blocker (use the extension you trust) and no mobile app or sync.</p>
+      </div>
+    </section>
+
+    <section class="ab-end" aria-labelledby="get">
+      <h2 id="get">Make it your everyday browser.</h2>
+      <p class="ab-cta">
+        <a class="ab-btn ab-btn-ink" href="/#download">Download Zan</a>
+        <a class="ab-btn" href="https://github.com/AFK-surf/zan">View the source</a>
+      </p>
+    </section>
+  </main>
+
+  <footer class="foot">
+    <span class="foot-note">Zan is open source under the MIT license.</span>
+    <nav class="foot-nav" aria-label="More">
+      <a href="/changelog">Changelog</a>
+      <a href="https://github.com/AFK-surf/zan">GitHub</a>
+      <a href="https://github.com/AFK-surf/zan/blob/main/LICENSE">License</a>
+    </nav>
+  </footer>
+</body>
+</html>

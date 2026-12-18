@@ -219,6 +219,15 @@ for (const [name, change, message] of [
   });
 }
 
+test("about/index.html is checked like the other pages: a style attribute or a missing stylesheet fails", () => {
+  const styled = check((edit) => edit("site/public/about/index.html", (s) => s.replace('<main class="ab">', "<main class='ab' style='color:red'>")));
+  assert.equal(styled.code, 1, styled.out);
+  assert.match(styled.out, /about\/index\.html has an inline style attribute/);
+  const gone = check((edit) => edit("site/public/about/index.html", (s) => s.replace('href="/about.css"', 'href="/nowhere.css"')));
+  assert.equal(gone.code, 1, gone.out);
+  assert.match(gone.out, /about\/index\.html references missing \/nowhere\.css/);
+});
+
 test("index.html: the word style= in text, and a script that has a src, are no inline style or script", () => {
   const r = check((edit) => edit("site/public/index.html", (s) => s.replace("</footer>", '<p>write style="x" at your own risk</p></footer>')));
   assert.equal(r.code, 0, r.out);
