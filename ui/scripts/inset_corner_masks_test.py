@@ -3259,30 +3259,39 @@ int main() {{
         capture_output=True,
         cxx=compiler,
     )
-    print(out.strip())
     assert "INSET_CORNER_MASKS_POLICY_PASS assertions=" in out, out
     assert "MCV_V4_HELPER_PROBE_PASS checks=" in out, out
+    return out.strip()
 
 
 def main():
+    from concurrent.futures import ThreadPoolExecutor
+
     compiler = cxx_compiler()
     with tempfile.TemporaryDirectory() as tmp:
         tmp_path = pathlib.Path(tmp)
-        # The geometry policy shares the MCV helper's headers and now runs under ASan/UBSan too.
-        run_mcv_v4_helper_probe(compiler, tmp_path)
-
-        # Real production `zan_inset_corner_masks.cc`
-        # The cutout watches views it does not own: run its teardown orders under ASan.
-        out = compile_and_run(
-            RUNTIME_HARNESS,
-            "runtime_test",
-            tmp_dir=tmp_path,
-            extra_sources=[MASKS_CC],
-            mock_headers=STUB_HEADERS,
-            capture_output=True,
-            cxx=compiler,
-        )
-        print(out.strip())
+        mcv_dir = tmp_path / "mcv"
+        runtime_dir = tmp_path / "runtime"
+        mcv_dir.mkdir()
+        runtime_dir.mkdir()
+        # Run the geometry/MCV probe and real `zan_inset_corner_masks.cc` ASan harness concurrently,
+        # preserving deterministic output order.
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            mcv_fut = pool.submit(run_mcv_v4_helper_probe, compiler, mcv_dir)
+            rt_fut = pool.submit(
+                compile_and_run,
+                RUNTIME_HARNESS,
+                "runtime_test",
+                tmp_dir=runtime_dir,
+                extra_sources=[MASKS_CC],
+                mock_headers=STUB_HEADERS,
+                capture_output=True,
+                cxx=compiler,
+            )
+            mcv_out = mcv_fut.result()
+            rt_out = rt_fut.result()
+        print(mcv_out)
+        print(rt_out.strip())
 
         print("INSET_CORNER_MASKS_TEST_PASS")
 

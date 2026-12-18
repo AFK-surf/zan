@@ -302,60 +302,68 @@ else
   trap 'wait 2>/dev/null || true; rm -rf "$GATE_DIR" "$TMP_BIN" "$LEAK_BIN" "$SELF_DIR"' EXIT
 
   # On macOS CI (--macos-only skips step 1b), run the real Chrome v10+v11 CommonCrypto+sqlite3 and localStorage fixture
-  # tests. They need none of the builds below, so they run beside them; they are drained before the leak measurement.
+  # tests. They need none of the builds below, so they run beside them in bounded parallel (preserving exact flags and
+  # deterministic output order); they are drained before the leak measurement.
   ARC_IMPORT_PID=""
   if [ "$STEPS" = macos ]; then
-    (
-      set -euo pipefail
-      "${CXX:-clang++}" -std=c++20 -Wall -Wextra -Werror -Wunsafe-buffer-usage -fsanitize=address,undefined \
-        -fno-omit-frame-pointer -I"$ROOT/engine/overlay" "$ROOT/ui/scripts/arc_import_autofill_policy_test.cc" \
-        -lsqlite3 -o "$SELF_DIR/arc_import_autofill_policy_test"
-      "$SELF_DIR/arc_import_autofill_policy_test"
-      "${CXX:-clang++}" -std=c++20 -Wall -Wextra -Werror -Wunsafe-buffer-usage -fsanitize=address,undefined \
-        -fno-omit-frame-pointer -I"$ROOT/engine/overlay" "$ROOT/ui/scripts/arc_import_cookies_policy_test.cc" \
-        -lsqlite3 -o "$SELF_DIR/arc_import_cookies_policy_test"
-      "$SELF_DIR/arc_import_cookies_policy_test"
-      "${CXX:-clang++}" -std=c++20 -Wall -Wextra -Werror -Wunsafe-buffer-usage -fsanitize=address,undefined \
-        -fno-omit-frame-pointer -I"$ROOT/engine/overlay" "$ROOT/ui/scripts/arc_import_localstorage_policy_test.cc" \
-        -lsqlite3 -o "$SELF_DIR/arc_import_localstorage_policy_test"
-      "$SELF_DIR/arc_import_localstorage_policy_test"
-      "${CXX:-clang++}" -std=c++20 -Wall -Wextra -Werror -Wunsafe-buffer-usage -fsanitize=address,undefined \
-        -fno-omit-frame-pointer -I"$ROOT/engine/overlay" "$ROOT/ui/scripts/arc_import_indexeddb_policy_test.cc" \
-        -o "$SELF_DIR/arc_import_indexeddb_policy_test"
-      "$SELF_DIR/arc_import_indexeddb_policy_test"
-      "${CXX:-clang++}" -std=c++20 -Wall -Wextra -Werror -Wunsafe-buffer-usage -fsanitize=address,undefined \
-        -fno-omit-frame-pointer -I"$ROOT/engine/overlay" "$ROOT/ui/scripts/arc_import_extdata_policy_test.cc" \
-        -o "$SELF_DIR/arc_import_extdata_policy_test"
-      "$SELF_DIR/arc_import_extdata_policy_test"
-      "${CXX:-clang++}" -std=c++20 -Wall -Wextra -Werror -Wunsafe-buffer-usage -fsanitize=address,undefined \
-        -fno-omit-frame-pointer -I"$ROOT/engine/overlay" "$ROOT/ui/scripts/arc_import_firefox_policy_test.cc" \
-        -lsqlite3 -o "$SELF_DIR/arc_import_firefox_policy_test"
-      "$SELF_DIR/arc_import_firefox_policy_test"
-      "${CXX:-clang++}" -std=c++20 -Wall -Wextra -Werror -Wunsafe-buffer-usage -fsanitize=address,undefined \
-        -fno-omit-frame-pointer -I"$ROOT/engine/overlay" "$ROOT/ui/scripts/arc_import_firefox_sitedata_policy_test.cc" \
-        -lsqlite3 -o "$SELF_DIR/arc_import_firefox_sitedata_policy_test"
-      "$SELF_DIR/arc_import_firefox_sitedata_policy_test"
-      clang++ -std=c++20 -Wall -Wextra -Werror -Wunsafe-buffer-usage -fsanitize=address,undefined \
-        -fno-omit-frame-pointer -I"$ROOT/engine/overlay" "$ROOT/ui/scripts/arc_import_firefox_passwords_policy_test.cc" \
-        -lsqlite3 -o "$SELF_DIR/arc_import_firefox_passwords_policy_test"
-      "$SELF_DIR/arc_import_firefox_passwords_policy_test"
-      "${CXX:-clang++}" -std=c++20 -Wall -Wextra -Werror -Wunsafe-buffer-usage -fsanitize=address,undefined \
-        -fno-omit-frame-pointer -I"$ROOT/engine/overlay" "$ROOT/ui/scripts/arc_import_site_permissions_policy_test.cc" \
-        -o "$SELF_DIR/arc_import_site_permissions_policy_test"
-      "$SELF_DIR/arc_import_site_permissions_policy_test"
-      "${CXX:-clang++}" -std=c++20 -Wall -Wextra -Werror -Wunsafe-buffer-usage -fsanitize=address,undefined \
-        -fno-omit-frame-pointer -I"$ROOT/engine/overlay" "$ROOT/ui/scripts/arc_import_zen_policy_test.cc" \
-        -lsqlite3 -o "$SELF_DIR/arc_import_zen_policy_test"
-      "$SELF_DIR/arc_import_zen_policy_test"
-      "${CXX:-clang++}" -std=c++20 -Wall -Wextra -Werror -Wunsafe-buffer-usage -fsanitize=address,undefined \
-        -fno-omit-frame-pointer -I"$ROOT/engine/overlay" "$ROOT/ui/scripts/arc_import_safari_policy_test.cc" \
-        -lsqlite3 -framework CoreFoundation -o "$SELF_DIR/arc_import_safari_policy_test"
-      "$SELF_DIR/arc_import_safari_policy_test"
-      "${CXX:-clang++}" -std=c++20 -Wall -Wextra -Werror -Wunsafe-buffer-usage -fsanitize=address,undefined \
-        -fno-omit-frame-pointer -I"$ROOT/engine/overlay" "$ROOT/ui/scripts/arc_import_open_tabs_policy_test.cc" \
-        -o "$SELF_DIR/arc_import_open_tabs_policy_test"
-      "$SELF_DIR/arc_import_open_tabs_policy_test"
-    ) >"$SELF_DIR/arc-import.out" 2>&1 &
+    ROOT="$ROOT" CXX="${CXX:-clang++}" SELF_DIR="$SELF_DIR" python3 - <<'PY' >"$SELF_DIR/arc-import.out" 2>&1 &
+import os, subprocess, sys
+from concurrent.futures import ThreadPoolExecutor
+
+root = os.environ["ROOT"]
+cxx = os.environ["CXX"]
+self_dir = os.environ["SELF_DIR"]
+sys.path.insert(0, os.path.join(root, "ui", "scripts"))
+from cpp_host_harness import cas_build
+
+base = [
+    cxx, "-std=c++20", "-Wall", "-Wextra", "-Werror", "-Wunsafe-buffer-usage",
+    "-fsanitize=address,undefined", "-fno-omit-frame-pointer", f"-I{root}/engine/overlay",
+]
+suites = [
+    ("arc_import_autofill_policy_test", ["-lsqlite3"]),
+    ("arc_import_cookies_policy_test", ["-lsqlite3"]),
+    ("arc_import_localstorage_policy_test", ["-lsqlite3"]),
+    ("arc_import_indexeddb_policy_test", []),
+    ("arc_import_extdata_policy_test", []),
+    ("arc_import_firefox_policy_test", ["-lsqlite3"]),
+    ("arc_import_firefox_sitedata_policy_test", ["-lsqlite3"]),
+    ("arc_import_firefox_passwords_policy_test", ["-lsqlite3"]),
+    ("arc_import_site_permissions_policy_test", []),
+    ("arc_import_zen_policy_test", ["-lsqlite3"]),
+    ("arc_import_safari_policy_test", ["-lsqlite3", "-framework", "CoreFoundation"]),
+    ("arc_import_open_tabs_policy_test", []),
+]
+
+def capture(cmd):
+    proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    return proc.returncode, proc.stdout or ""
+
+def run_one(item):
+    name, libs = item
+    out_bin = os.path.join(self_dir, name)
+    cmd = [*base, f"{root}/ui/scripts/{name}.cc", *libs, "-o", out_bin]
+    rc, out, _ = cas_build(cmd, out_bin, run=capture)
+    if rc != 0:
+        return name, rc, out
+    rc2, out2 = capture([out_bin])
+    return name, rc2, out + out2
+
+workers = max(1, min(os.cpu_count() or 2, 3))
+with ThreadPoolExecutor(max_workers=workers) as pool:
+    results = list(pool.map(run_one, suites))
+
+failed = False
+for name, rc, out in results:
+    if out:
+        sys.stdout.write(out)
+        sys.stdout.flush()
+    if rc != 0:
+        sys.stderr.write(f"ERROR: {name} failed with exit code {rc}\n")
+        failed = True
+if failed:
+    sys.exit(1)
+PY
     ARC_IMPORT_PID=$!
   fi
 
