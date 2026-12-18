@@ -399,7 +399,7 @@ index 23a56131e3f17654eec61d54b9fdc8577657e1c4..0a40e89d2902ef0cce3bad3fe2b6ed15
        (behavior == BrowserOpenBehavior::USE_EXISTING_AND_OVERWRITE_ACTIVE_TAB
             ? (TabOverWrite::kYes)
 diff --git a/chrome/browser/app_controller_mac.mm b/chrome/browser/app_controller_mac.mm
-index 448c4bbef8f005b7cb1ae62a813281a2c9ce051e..101aae9ed53c7b122e3e07cc44b0a90a1039b800 100644
+index 4772cd2202fc0931fba308dfa8ec5d36299459e7..fd8280e25e361074e859939d9ff4c5b13bce7a5d 100644
 --- a/chrome/browser/app_controller_mac.mm
 +++ b/chrome/browser/app_controller_mac.mm
 @@ -153,6 +153,11 @@
@@ -414,7 +414,7 @@ index 448c4bbef8f005b7cb1ae62a813281a2c9ce051e..101aae9ed53c7b122e3e07cc44b0a90a
  namespace {
  
  // True while AppController is calling chrome::NewEmptyWindow(). We need a
-@@ -424,7 +429,7 @@ void FocusWindowSetOnCurrentSpace(NSSet<NSWindow*>* windows) {
+@@ -424,7 +429,7 @@ base::FilePath GetStartupProfilePathMac() {
    return profile_path_info.path;
  }
  
@@ -423,7 +423,7 @@ index 448c4bbef8f005b7cb1ae62a813281a2c9ce051e..101aae9ed53c7b122e3e07cc44b0a90a
                                           Profile* profile);
  
  void OpenStartupTabsInBrowser(StartupTabs tabs) {
-@@ -2659,7 +2664,7 @@ void UpdateProfileInUse(Profile* profile) {
+@@ -2660,7 +2665,7 @@ void UpdateProfileInUse(Profile* profile) {
    [AppController.sharedController setLastProfile:profile];
  }
  
@@ -432,7 +432,7 @@ index 448c4bbef8f005b7cb1ae62a813281a2c9ce051e..101aae9ed53c7b122e3e07cc44b0a90a
                                           Profile* profile) {
    if (!profile)
      return;  // No suitable profile to open the URLs, do nothing.
-@@ -2668,6 +2673,12 @@ void OpenStartupTabsInBrowserWithProfile(const StartupTabs& tabs,
+@@ -2669,6 +2674,12 @@ void OpenStartupTabsInBrowserWithProfile(const StartupTabs& tabs,
      profile = ProfileManager::MaybeForceOffTheRecordMode(
          profile->GetOriginalProfile());
    }
