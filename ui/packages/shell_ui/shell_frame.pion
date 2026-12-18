@@ -3774,20 +3774,21 @@ pub fn shell_capsule_btn(
       }
       let hover_t = shell_fade_asym(b, fn() { btn.hovered() || btn.pressed() })
       let act_t = shell_fade(b, active, duration_ms=MO_KEY_MS)
-      // (Zen's 26pt page action, its corner concentric with the field's 5pt round it)
+      // (Zen's 26pt page action, 5pt in from the field's end: its corner the field's own 8pt, a rounded square
+      // of the field's shape, never the circle a 12pt corner makes of a 26pt face)
       let _ = b.width(view::Live::Is(Some(26.0))).height(view::Live::Is(Some(SHELL_ADDRESS_H))).rigid().center()
       let _ = b.box(fn(face : view::View) -> Unit {
         let _ = face
         .width(view::Live::Is(Some(26.0)))
         .height(view::Live::Is(Some(26.0)))
-        .radius(view::Live::Is(SHELL_ROW_R))
+        .radius(view::Live::Is(SP_8))
         .points(view::Live::Is(false))
         .center()
         .ground(view::Live::By(fn() { shell_state_wash(dark(), hover_t(), act_t()) }))
         // (Zen's open page action: a hairline round the lit face)
         .edge(view::Live::By(fn() { (1.0, lg::alpha(shell_frame_ink(dark()), 0.16 * act_t())) }))
-        shell_focus_ring(face, fn() { btn.focus_shown() }, SHELL_ROW_R)
-        // Scale the unrounded icon wrapper so `face` stays on the theme ladder (r=12) across every press frame.
+        shell_focus_ring(face, fn() { btn.focus_shown() }, SP_8)
+        // Scale the unrounded icon wrapper so `face` keeps the field's 8pt corner across every press frame.
         let _ = face.box(fn(inner : view::View) -> Unit {
           let _ = inner.points(view::Live::Is(false)).center()
           shell_press(inner, fn() { btn.pressed() })
