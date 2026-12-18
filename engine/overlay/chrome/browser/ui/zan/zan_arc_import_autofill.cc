@@ -374,7 +374,7 @@ std::unique_ptr<ZanArcImport::AddressesReadData> ReadArcAddresses(const arc::Bro
 }
 
 void ZanArcImport::Addresses() {
-  if (!addresses_) return FinishRun();
+  if (!addresses_) return OpenTabs();
   if (!core_error_.empty()) return AddressesDone("error", 0, core_error_);
   Profile* profile = run_profile_.get();
   if (!profile || profile->ShutdownStarted() || profile->IsOffTheRecord()) {
@@ -494,7 +494,7 @@ void ZanArcImport::AddressesDone(std::string status, int count, std::string erro
   address_waiter_.reset();
   pending_addresses_.reset();
   SetProgress("addresses", status.c_str(), count, error);
-  FinishRun();
+  OpenTabs();
 }
 
 }  // namespace zan

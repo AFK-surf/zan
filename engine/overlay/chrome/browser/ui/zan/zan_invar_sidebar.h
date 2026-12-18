@@ -25,6 +25,7 @@
 #include "chrome/browser/ui/zan/zan_address_anchor_policy.h"
 #include "chrome/browser/ui/zan/zan_essentials_policy.h"
 #include "chrome/browser/ui/zan/zan_hooks.h"
+#include "chrome/browser/ui/zan/zan_arc_import_open_tabs_policy.h"
 #include "chrome/browser/ui/zan/zan_invar_abi.h"
 #include "chrome/browser/ui/zan/zan_pinned_tab_policy.h"
 #include "chrome/browser/ui/zan/zan_popup.h"
@@ -309,6 +310,11 @@ class ZanInvarSidebar : public TabStripModelObserver,
   void SaveSessionPlacements();
   void SaveSessionTab(content::WebContents* tab);
   void OnSessionRestored(Profile* profile, int tab_count);
+  zan::arc::OpenTabsWriteResult OpenImportedTabs(
+      base::WeakPtr<BrowserWindowInterface> target_browser,
+      const std::string& target_profile_id,
+      const std::string& target_space_id,
+      const std::vector<zan::arc::OpenTab>& tabs);
   void RefreshSharedStoreState();
   void OnSharedStoreRead(uint64_t seq,
                          std::string profile_id,
@@ -603,6 +609,7 @@ class ZanInvarSidebar : public TabStripModelObserver,
   std::unique_ptr<ZanDownloadObserver> download_observer_;
   std::unique_ptr<ZanBoostManager> boost_manager_;
   std::unique_ptr<ZanArcImport> arc_import_;
+  bool suppress_background_tab_toast_ = false;
   std::string cached_omnibox_profile_id_;
   uint64_t omnibox_session_generation_ = 1;
   uint64_t cached_omnibox_seq_ = 0;

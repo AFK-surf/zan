@@ -105,6 +105,10 @@ std::optional<arc::Json> Decode(std::string_view text) {
 
 }  // namespace
 
+std::optional<arc::Json> DecodeArcJson(std::string_view text) {
+  return Decode(text);
+}
+
 std::optional<arc::Json> ReadArcJson(const base::FilePath& path) {
   std::string text;
   return base::ReadFileToStringWithMaxSize(path, &text, arc::kMaxSourceBytes) ? Decode(text) : std::nullopt;
@@ -166,6 +170,8 @@ bool ProfileHasData(const base::FilePath& profile_path) {
   if (!base::IsLink(ls_ldb) && base::DirectoryExists(ls_ldb)) return true;
   const base::FilePath idb_dir = profile_path.Append(FILE_PATH_LITERAL("IndexedDB"));
   if (!base::IsLink(idb_dir) && base::DirectoryExists(idb_dir)) return true;
+  const base::FilePath sessions_dir = profile_path.Append(FILE_PATH_LITERAL("Sessions"));
+  if (!base::IsLink(sessions_dir) && base::DirectoryExists(sessions_dir)) return true;
   return false;
 }
 
@@ -609,7 +615,8 @@ void ZanArcImport::Scanned(ReplyCallback reply, std::unique_ptr<Scan> scan) {
 void ZanArcImport::Handle(const std::string& method, const base::DictValue& params, Profile* profile,
                           const std::string& profile_id,
                           const base::ListValue& favorites, gfx::NativeWindow window,
-                          content::WebContents* contents, ReplyCallback reply) {
+                          content::WebContents* contents, ReplyCallback reply,
+                          OpenTabsWriter open_tabs_writer) {
   ZanSharedStore* store = ZanSharedStore::GetInstance();
   const bool busy =
       busy_ || (method == "arcImportExtensions" && (updating_extensions_ || copying_extension_data_.in_flight));
@@ -682,7 +689,8 @@ void ZanArcImport::Handle(const std::string& method, const base::DictValue& para
     run_source_ = target;
     run_profile_dir_ = profile_dir;
     Begin(selection.core, selection.history, selection.passwords, selection.cookies, selection.local_storage,
-          selection.indexed_db, selection.site_permissions, selection.addresses);
+          selection.indexed_db, selection.site_permissions, selection.addresses, selection.open_tabs);
+    run_open_tabs_writer_ = selection.open_tabs ? std::move(open_tabs_writer) : OpenTabsWriter();
     auto run = base::BindOnce(&ZanArcImport::Run, weak_factory_.GetWeakPtr(), selection.core, profile_id,
                               favorites.Clone(),
                               base::BindOnce(&ZanArcImport::AfterCore, weak_factory_.GetWeakPtr(), std::move(reply)));

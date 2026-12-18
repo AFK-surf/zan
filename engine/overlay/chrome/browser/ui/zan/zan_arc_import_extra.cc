@@ -36,6 +36,7 @@
 #include "chrome/browser/ui/zan/zan_arc_import_firefox.h"
 #include "chrome/browser/ui/zan/zan_arc_import_indexeddb.h"
 #include "chrome/browser/ui/zan/zan_arc_import_localstorage.h"
+#include "chrome/browser/ui/zan/zan_arc_import_open_tabs.h"
 #include "chrome/browser/ui/zan/zan_arc_import_passwords.h"
 #include "chrome/browser/ui/zan/zan_arc_import_safari.h"
 #include "chrome/browser/ui/zan/zan_arc_import_site_permissions.h"
@@ -81,7 +82,8 @@ constexpr char kPlatform[] = "other";
 // Progress order, and each core category's key in the import's answer.
 constexpr std::pair<const char*, const char*> kCategories[] = {
     {"spaces", "spaces"},       {"pinned", "pinned"},         {"favorites", "favorites"},
-    {"bookmarks", "bookmarks"}, {"history", "history"},       {"passwords", "passwords"},
+    {"bookmarks", "bookmarks"}, {"history", "history"},       {"openTabs", "openTabs"},
+    {"passwords", "passwords"},
     {"addresses", "addresses"}, {"cookies", "cookies"},       {"localStorage", "localStorageSites"},
     {"indexedDb", "indexedDbSites"}, {"sitePermissions", "sitePermissions"},
     {"archive", "archived"},    {"settings", "settings"},     {"boosts", "boosts"},
@@ -367,10 +369,13 @@ base::DictValue ReadArcExtras(const arc::BrowserSource& source,
     const FirefoxPasswordsScan pw = CountFirefoxPasswords(root, profile_dir);
     const CookieScanSummary cookies = CountFirefoxCookies(root, profile_dir);
     const LocalStorageScanSummary ls = ProbeFirefoxLocalStorage(root, profile_dir);
+    const OpenTabsScanSummary ot = ProbeOpenTabs(source, root, profile_dir);
     base::DictValue result;
     if (!hist.error.empty()) result.Set("historyError", hist.error);
     result.Set("historyEstimated", true);
     result.Set("history", hist.count);
+    result.Set("openTabsAvailable", ot.available);
+    if (!ot.error.empty()) result.Set("openTabsError", ot.error);
     result.Set("passwords", pw.count);
     result.Set("passwordsAvailable", pw.available);
     if (!pw.error.empty()) result.Set("passwordsError", pw.error);
@@ -452,6 +457,9 @@ base::DictValue ReadArcExtras(const arc::BrowserSource& source,
   const ExtDataScanSummary ext_data = ProbeArcExtensionData(source, user_data, profiles);  // (existence probe only)
   result.Set("extensionDataAvailable", ext_data.available);
   if (!ext_data.error.empty()) result.Set("extensionDataError", ext_data.error);
+  const OpenTabsScanSummary ot = ProbeOpenTabs(source, root, profile_dir);  // (existence probe only)
+  result.Set("openTabsAvailable", ot.available);
+  if (!ot.error.empty()) result.Set("openTabsError", ot.error);
   result.Set("extensions", std::move(extensions));
   result.Set("platform", kPlatform);
   result.Set("isDefaultBrowser", shell_integration::GetDefaultBrowser() == shell_integration::IS_DEFAULT);
@@ -488,7 +496,8 @@ void ZanArcImport::Begin(const arc::Kinds& kinds,
                          bool local_storage,
                          bool indexed_db,
                          bool site_permissions,
-                         bool addresses) {
+                         bool addresses,
+                         bool open_tabs) {
   progress_.clear();
   imported_site_origins_.clear();
   history_ = history;
@@ -505,6 +514,8 @@ void ZanArcImport::Begin(const arc::Kinds& kinds,
   indexed_db_ = indexed_db;
   site_permissions_ = site_permissions;
   addresses_ = addresses;
+  open_tabs_ = open_tabs;
+  run_open_tabs_writer_.Reset();
   pending_profile_obs_.Reset();
   pending_store_.reset();
   pending_logins_.clear();
@@ -544,12 +555,14 @@ void ZanArcImport::Begin(const arc::Kinds& kinds,
                                  .Set("sitePermissionsExisting", 0)
                                  .Set("sitePermissionsSkipped", 0);
   addresses_result_ = base::DictValue().Set("addresses", 0).Set("addressesExisting", 0);
+  open_tabs_result_ = base::DictValue().Set("openTabsPinned", 0).Set("openTabsSkipped", 0).Set("openTabsTruncated", 0);
   if (!passwords) SetProgress("passwords", "skipped");
   if (!addresses) SetProgress("addresses", "skipped");
   if (!cookies) SetProgress("cookies", "skipped");
   if (!local_storage) SetProgress("localStorage", "skipped");
   if (!indexed_db) SetProgress("indexedDb", "skipped");
   if (!site_permissions) SetProgress("sitePermissions", "skipped");
+  if (!open_tabs) SetProgress("openTabs", "skipped");
 }
 
 void ZanArcImport::AfterCore(ReplyCallback reply, bool ok, const base::Value& result) {
@@ -635,6 +648,7 @@ void ZanArcImport::FinishRun() {
   result.Merge(indexed_db_result_.Clone());
   result.Merge(site_permissions_result_.Clone());
   result.Merge(addresses_result_.Clone());
+  result.Merge(open_tabs_result_.Clone());
   result.Set("siteDataSites", static_cast<int>(imported_site_origins_.size()));
   result.Set("categories", Categories());
   result.Set("partial", outcome.Partial());
