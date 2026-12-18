@@ -808,6 +808,7 @@ pub fn shell_palette_glass_tint(dark : Bool) -> Int64 {
 ///| `rests` and `enters`: where its top left is in the window and how it comes in, for its rim (`shell_float_rim`).
 ///| `halo`: the address popover's deep soft halo (`address_popover_halo`) in place of the rim's, and no hairline under
 ///| its field (`shell_palette_rule`).
+///| `deep`: the rim's wider cast (`shell_float_shadow`'s `deep`), for the palette centered on the window.
 pub fn shell_palette_panel(
   parent : view::View,
   width_by : () -> Double,
@@ -819,6 +820,7 @@ pub fn shell_palette_panel(
   enters? : () -> (Double, Double, Double),
   halo~ : Bool = false,
   frosted~ : Bool = false,
+  deep~ : Bool = false,
 ) -> view::View {
   let eff_dark = match dark_by {
     Some(f) => f
@@ -890,7 +892,7 @@ pub fn shell_palette_panel(
     let rimmed = if halo {
       shell_float_rim(card, rests, dark_by=eff_dark, cast=address_popover_contact)
     } else {
-      shell_float_rim(card, rests, dark_by=eff_dark, enters?=enters)
+      shell_float_rim(card, rests, dark_by=eff_dark, enters?=enters, deep=deep)
     }
     card_out = Some(rimmed)
   }

@@ -1,0 +1,131 @@
+// The blank page (an empty window or a blank tab) as Arc's: the canvas alone, with no field of its own; Cmd+T or Cmd+L
+// on it (the host's `ntpFocusSeq`) opens the overlay's New Tab palette, centered on the whole window.
+
+import "lg"
+import "signals"
+import "ui"
+import "view"
+
+fn ntp_zq_snap(dark : Bool, tabs : String, favorites : String, omnibox : String) -> String {
+  let d = if dark { "true" } else { "false" }
+  "{\"windowId\":\"w-zq\",\"activeProfileId\":\"Default\",\"activeSpaceId\":\"sp-work\",\"darkMode\":" + d +
+  ",\"activeTabId\":-1,\"activeUrl\":\"\",\"activeIsPlaceholder\":true,\"sidebarWidth\":240,\"spaces\":[{\"id\":\"sp-work\",\"name\":\"Work\",\"profileId\":\"Default\"}],\"tabs\":[" +
+  tabs + "],\"favorites\":[" + favorites + "]" + omnibox + "}"
+}
+
+test "Blank page: canvas alone, no field and no omnibox query; Cmd+T / Cmd+L on it opens the New Tab palette once each" {
+  with_zan_test_globals(fn() {
+    for dark in [false, true] {
+      let calls : Array[String] = []
+      let store = SidebarStore::new(19230, fn(m, p) { calls.push(m + ":" + p) }, fn(_, _, _, _) { () })
+      let t = ui::Tester::tree(fn(root) { build_ntp_view(root, store) }, w=1024.0, h=784.0, theme=lg::ui_theme)
+      let tabs = "{\"id\":7,\"title\":\"Design Review\",\"url\":\"https://figma.example.com/file/1\",\"spaceId\":\"sp-work\"}"
+      let snap = fn(extra : String) { parse_snapshot_json(ntp_zq_snap(dark, tabs, "", extra)) }
+      store.apply_snapshot(snap(""))
+      t.run_for(300.0)
+      debug_assert(t.query(.Region, label="New Tab") is Some(_), "the canvas shows (dark=\{dark})")
+      debug_assert(t.query(.TextField, label="Search or Enter URL") is None && t.query(.Region, label="Command Bar") is None, "no field of its own")
+      debug_assert(t.query(.Button, label="Design Review") is None, "no rows of its own")
+      for c in calls {
+        debug_assert(!c.starts_with("omniboxQuery:") && !c.starts_with("openCommandOverlay:"), "nothing asked on its own: " + c)
+      }
+      debug_assert(t.contrast_faults().length() == 0, "contrast (dark=\{dark})")
+      // The host counts Cmd+T / Cmd+L on the empty tab up: each opens the overlay's New Tab palette.
+      let opens = fn() -> Int {
+        let mut n = 0
+        for c in calls {
+          if c == "openCommandOverlay:{\"intent\":\"newTab\",\"scope\":\"all\"}" { n += 1 }
+        }
+        n
+      }
+      store.apply_snapshot(snap(",\"ntpFocusSeq\":1"))
+      t.draw()
+      debug_assert(opens() == 1, "Cmd+T opens the palette: " + calls.join(" | "))
+      store.apply_snapshot(snap(",\"ntpFocusSeq\":1"))
+      t.draw()
+      debug_assert(opens() == 1, "the same count again opens nothing")
+      // (already open over it: nothing more)
+      store.apply_snapshot(snap(",\"ntpFocusSeq\":2,\"overlay\":{\"open\":true,\"seq\":1,\"intent\":\"newTab\",\"scope\":\"all\"}"))
+      t.draw()
+      debug_assert(opens() == 1, "an open overlay is not opened again")
+      store.apply_snapshot(snap(",\"ntpFocusSeq\":3"))
+      t.draw()
+      debug_assert(opens() == 2, "closed, the next Cmd+T opens it again")
+      t.dispose()
+    }
+  })
+}
+
+test "Blank page canvas frame: placed in the host's window by its right and foot edges, whatever the sidebar does" {
+  with_zan_test_globals(fn() {
+    let store = SidebarStore::new(19204, fn(_, _) { () }, fn(_, _, _, _) { () })
+    let at = fn(extra : String, w : Double, h : Double) -> (Double, Double, Double, Double) {
+      store.apply_snapshot(parse_snapshot_json(ntp_zq_snap(false, "", "", extra)))
+      ntp_canvas_frame(store, w, h)
+    }
+    let win = ",\"windowWidth\":1280,\"windowHeight\":800"
+    debug_assert(at(win, 1024.0, 784.0) == (248.0, 8.0, 1280.0, 800.0), "wide sidebar on the left: card after it in the window")
+    debug_assert(at(win + ",\"sidebarMode\":\"icon_rail\",\"sidebarSide\":\"right\",\"sidebarWidth\":60", 1024.0, 784.0) == (248.0, 8.0, 1280.0, 800.0), "disabled Icon Rail falls back to wide sidebar on the left")
+    debug_assert(at(win + ",\"sidebarMode\":\"icon_rail\",\"sidebarSide\":\"left\",\"sidebarWidth\":60", 1024.0, 784.0) == (248.0, 8.0, 1280.0, 800.0), "disabled Icon Rail on the left falls back to wide sidebar")
+    debug_assert(at(win + ",\"sidebarMode\":\"arc\",\"sidebarSide\":\"left\",\"sidebarWidth\":0", 1264.0, 784.0) == (8.0, 8.0, 1280.0, 800.0), "hidden sidebar: card across the window")
+    debug_assert(at(win + ",\"sidebarWidth\":240,\"sidebarPresentation\":\"floating\"", 1264.0, 784.0) == (8.0, 8.0, 1280.0, 800.0), "floating sidebar: card across the window")
+    // (a host that tells no window size: after a sidebar pinned on the left, the window ending 8pt past the card)
+    let fresh = SidebarStore::new(19206, fn(_, _) { () }, fn(_, _, _, _) { () })
+    fresh.apply_snapshot(parse_snapshot_json(ntp_zq_snap(false, "", "", "")))
+    debug_assert(ntp_canvas_frame(fresh, 1024.0, 784.0) == (248.0, 8.0, 1280.0, 800.0), "no window size: estimated after the sidebar")
+  })
+}
+
+test "Blank page drag excludes only the Arc import card, only while it shows" {
+  with_zan_test_globals(fn() {
+    let calls : Array[(String, String)] = []
+    let store = SidebarStore::new(19220, fn(m, p) { calls.push((m, p)) }, fn(_, _, _, _) { () })
+    let empty = (0.0, 0.0, 0.0, 0.0)
+    let bar = signals::ref_new(empty)
+    let card = signals::ref_new(empty)
+    let t = ui::Tester::tree(fn(root) {
+      build_ntp_view(root, store, on_drag_around=Some(fn(_, _, x, y, w, h, ix, iy, iw, ih) {
+        bar.v = (x, y, w, h)
+        card.v = (ix, iy, iw, ih)
+      }))
+    }, w=1000.0, h=700.0, theme=lg::ui_theme)
+    let snapshot = fn(open : Bool) {
+      parse_snapshot_json(ntp_zq_snap(false, "", "",
+        ",\"arcImportCardDismissed\":false,\"overlay\":{\"open\":\{open},\"seq\":1,\"intent\":\"settings\",\"scope\":\"import\"}"))
+    }
+    store.apply_snapshot(snapshot(false))
+    t.draw()
+    ai_answer(store, "arcImportScan", true, ai_found)
+    t.draw()
+    let check_both = fn() {
+      debug_assert(bar.v == empty && t.query(.Region, label="Command Bar") is None, "no command bar to exclude")
+      debug_assert(card.v == t.get(.Group, label="Import from Arc").rect, "Arc card excluded")
+      let (x, y, w, h) = card.v
+      for label in ["Import from Arc Now", "Close Import from Arc"] {
+        let (bx, by, bw, bh) = t.get(.Button, label=label).rect
+        debug_assert(bx >= x && by >= y && bx + bw <= x + w && by + bh <= y + h, label + " inside exclusion")
+        debug_assert(!t.drags_window_at(bx + bw / 2.0, by + bh / 2.0), label + " accepts clicks")
+      }
+      debug_assert(t.drags_window_at(12.0, 12.0), "blank background still drags")
+    }
+    check_both()
+    t.click(.Button, label="Import from Arc Now")
+    debug_assert(ai_calls(calls, "openCommandOverlay").length() == 1, "Import opens settings")
+    store.apply_snapshot(snapshot(true))
+    t.draw()
+    debug_assert(bar.v == empty && card.v == empty, "overlay releases the exclusion")
+    store.apply_snapshot(snapshot(false))
+    t.draw()
+    check_both()
+    t.resize(280.0, 700.0)
+    t.draw()
+    debug_assert(card.v == empty && t.query(.Group, label="Import from Arc") is None, "narrow window releases card")
+    t.resize(1000.0, 700.0)
+    t.draw()
+    check_both()
+    t.click(.Button, label="Close Import from Arc")
+    t.draw()
+    debug_assert(card.v == empty && bar.v == empty, "Close releases the Arc card")
+    t.dispose()
+  })
+}

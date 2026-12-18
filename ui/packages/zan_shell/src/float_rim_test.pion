@@ -26,7 +26,8 @@ fn rim_open(id : Int, w : Double, h : Double, dark : Bool, intent : String, ov_s
 }
 
 /// The rim's shadow in the last frame (the dialog's largest shadow: x, y, w, h, sigma), and the sigma its room in
-/// the `w` by `h` window asks under `shell_float_shadow` (2.5 sigma + dy clear of every edge, 12 at most).
+/// the `w` by `h` window asks under `shell_float_shadow` (2.5 sigma + dy clear of every edge, 12 at most; 32 for a
+/// palette's deep cast).
 fn rim_cast(t : ui::Tester, w : Double, h : Double, dark : Bool, what : String) -> ((Double, Double, Double, Double, Double), Double) {
   let mut best : Option[(Double, Double, Double, Double, Double, Int64)] = None
   for sh in t.drawn_shadows() {
@@ -41,13 +42,16 @@ fn rim_cast(t : ui::Tester, w : Double, h : Double, dark : Bool, what : String) 
     debug_assert(false, "\{what}: no dialog rim shadow drawn")
     return ((0.0, 0.0, 0.0, 0.0, 0.0), 0.0)
   }
-  let dy = sigma / 3.0
+  // (the address and New Tab palettes, centered on the window, cast `shell_float_shadow`'s deep shadow: 12pt down
+  // for sigma 32; the rest 4pt for 12)
+  let deep = what.contains("palette")
+  let dy = if deep { sigma * 12.0 / 32.0 } else { sigma / 3.0 }
   let top = y - dy
   let side = if x < w - x - bw { x } else { w - x - bw }
   let below = h - top - bh
   let up = if top < below { top } else { below }
   let room = if side < up { side } else { up }
-  let (asked_sigma, _, asked_ink) = shell_ui::shell_float_shadow(dark, room=room)
+  let (asked_sigma, _, asked_ink) = shell_ui::shell_float_shadow(dark, room=room, deep=deep)
   debug_assert(ink == asked_ink, "\{what}: rim shadow ink \{ink} != expected \{asked_ink} at room=\{room}")
   ((x, y, bw, bh, sigma), asked_sigma)
 }

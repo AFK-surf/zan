@@ -1,5 +1,7 @@
 // Arc-style Blank Page / New Tab Page host view (`kind == "ntp"`), reusing `SidebarStore`
 // and `shell_ui::build_ntp_surface` (100% pure Pion + Invar GPU, zero Chrome NTP / zero WebUI).
+// As Arc's empty window it is the canvas alone: the New Tab palette (the overlay's, centered on the
+// whole window) is opened by hand over it (Cmd+T, Cmd+L, the sidebar's New Tab).
 
 import "lg"
 import "proto"
@@ -7,19 +9,6 @@ import "shell_ui"
 import "signals"
 import "ui"
 import "view"
-
-/// Four-state selection lifecycle:
-/// - `Default`: initial zero-query state (row 0 highlighted) or fresh typing (no row highlighted).
-/// - `Locked(item)`: user explicitly arrowed onto `item`; tracks identity across reorders/removals.
-/// - `Cleared`: user explicitly deselected via arrow wrap (`-1`); persists across identical snapshots.
-/// - `Evicted`: locked target vanished/navigated away; Enter stays fail-closed until user edits,
-///   presses Up/Down, clicks a row, or presses Escape.
-enum NtpSelMode {
-  Default
-  Locked(proto::OmniSuggestItem)
-  Cleared
-  Evicted
-}
 
 /// Matches internal blank/new-tab URLs with exact C++ `zan_toast_policy.h:212-246` parity:
 /// - case-sensitive `"about:blank"` with optional `'/'` followed by end, `'?'`, or `'#'`;
@@ -67,200 +56,6 @@ fn ntp_target_is_blank(tab_id : Int, url : String, is_placeholder~ : Bool = fals
   is_placeholder || (tab_id >= 0 && ntp_is_blank_url(url))
 }
 
-fn ntp_same_action(a : proto::OmniSuggestItem, b : proto::OmniSuggestItem) -> Bool {
-  a.category == b.category && a.tab_id == b.tab_id && a.url == b.url
-}
-
-fn ntp_live_tab_matches(snap : SidebarSnapshot, tid : Int, url : String) -> Bool {
-  for t in snap.tabs {
-    if t.id == tid {
-      return t.url == url
-    }
-  }
-  false
-}
-
-/// Most rows the blank page's command bar lists (the same eight as Cmd+T's palette).
-let ntp_max_rows : Int = 8
-
-/// Whether a zero-query match is a site the person goes to (Chromium's Most Visited rows come as `history`), not a
-/// search or a calculator answer.
-fn ntp_is_site_match(m : OmniMatchItem) -> Bool {
-  let c = ov_omni_category_from_wire(m.category)
-  c == proto::OmniSuggestCategory::History || c == proto::OmniSuggestCategory::Bookmark || c == proto::OmniSuggestCategory::DirectUrl
-}
-
-/// What a blank page offers with nothing typed when the person has no other tab here, no Favorite and no site they
-/// visit yet (a new Profile): the places a browser is set up from, each with its shortcut, never one lone button. A
-/// private window keeps no history, so it is not offered there (Chromium turns History off for it).
-fn ntp_starter_actions(otr~ : Bool = false) -> Array[proto::OmniSuggestItem] {
-  let mac = proto::keys_are_macos(ui::platform())
-  let act = fn(id : String, title : String, hint : String) -> proto::OmniSuggestItem {
-    proto::OmniSuggestItem::{
-      category: proto::OmniSuggestCategory::Action,
-      title,
-      url: "action:" + id,
-      subtitle: hint,
-      badge_label: "Command",
-      section_title: "Commands",
-      tab_id: "",
-      visits: 0,
-      score: 0.0,
-    }
-  }
-  let out = [
-    act("open_settings", "Settings", if mac { proto::shortcut_mod_label(true, ",") } else { "" }),
-    act("open_extensions", "Extensions", ""),
-  ]
-  if !otr {
-    out.push(act("open_history", "History", if mac { proto::shortcut_mod_label(true, "Y") } else { proto::shortcut_mod_label(false, "H") }))
-  }
-  out
-}
-
-/// A site's address as rows are told apart by: a bare host with or without its trailing `/` is one site.
-fn ntp_url_key(url : String) -> String {
-  if url.ends_with("/") { url.slice(0, url.length() - 1) } else { url }
-}
-
-/// The rows under the blank page's field. With nothing typed (as Cmd+T's palette): the Space's other open tabs, then the
-/// Profile's Favorites, then the sites the person visits most (Chromium's Most Visited, `zero_sites`), as one flat
-/// list of at most `ntp_max_rows`; only when none of those exist yet (`zero_ready`: the host has answered with no
-/// site), `ntp_starter_actions`. Typed: matching tabs, then Chromium's matches for the query.
-fn ntp_build_items(
-  store : SidebarStore,
-  field : ui::Field,
-  zero_sites~ : Array[OmniMatchItem] = [],
-  zero_ready~ : Bool = false,
-) -> (String, Array[proto::OmniSuggestItem]) {
-  let q = field.text()
-  let trimmed = q.trim()
-  let ql = ov_ascii_lower(trimmed)
-  let snap = store.snapshot.get()
-  let active_sp = store.active_space_id.get()
-  let eff_space = if active_sp != "" { active_sp } else { snap.active_space_id }
-  let items : Array[proto::OmniSuggestItem] = []
-  let seen_urls : Map[String, Bool] = Map::new()
-  let max_tabs = if ql == "" { 4 } else { 3 }
-  let mut count = 0
-  for t in snap.tabs {
-    if count >= max_tabs {
-      break
-    }
-    // Never suggest switching to the current blank tab itself or another blank/NTP tab.
-    if t.id == snap.active_tab_id || ntp_is_blank_url(t.url) {
-      continue
-    }
-    let matched = ql == "" ||
-      ov_ascii_lower(t.title).contains(ql) ||
-      ov_ascii_lower(t.url).contains(ql)
-    if matched {
-      let other_space = zan_other_space_name(snap, eff_space, t.space_id)
-      items.push(proto::OmniSuggestItem::{
-        category: proto::OmniSuggestCategory::SwitchTab,
-        title: if t.title != "" { t.title } else { t.url },
-        url: t.url,
-        subtitle: t.url,
-        badge_label: if other_space != "" { other_space } else { "Switch to Tab" },
-        section_title: "Open Tabs",
-        tab_id: t.id.to_string(),
-        visits: 0,
-        score: 100.0,
-      })
-      if t.url != "" {
-        seen_urls[ntp_url_key(t.url)] = true
-      }
-      count += 1
-    }
-  }
-  if ql == "" {
-    // Favorites (a site already open as a tab above is not listed twice), opened as the sidebar's tiles open them.
-    let mut favs = 0
-    for f in snap.favorites {
-      if favs >= 4 || items.length() >= ntp_max_rows {
-        break
-      }
-      if f.url == "" || f.active || seen_urls.contains(ntp_url_key(f.url)) {
-        continue
-      }
-      seen_urls[ntp_url_key(f.url)] = true
-      items.push(proto::OmniSuggestItem::{
-        category: proto::OmniSuggestCategory::Bookmark,
-        title: if f.title != "" { f.title } else { f.url },
-        url: f.url,
-        subtitle: f.url,
-        badge_label: "Favorite",
-        section_title: "Favorites",
-        tab_id: "fav:" + f.id,
-        visits: 0,
-        score: 90.0,
-      })
-      favs += 1
-    }
-    for m in zero_sites {
-      if items.length() >= ntp_max_rows {
-        break
-      }
-      if m.url == "" || !ntp_is_site_match(m) || seen_urls.contains(ntp_url_key(m.url)) {
-        continue
-      }
-      seen_urls[ntp_url_key(m.url)] = true
-      items.push(proto::OmniSuggestItem::{
-        category: proto::OmniSuggestCategory::History,
-        title: if m.title != "" { m.title } else { m.url },
-        url: m.url,
-        subtitle: m.subtitle,
-        badge_label: "",
-        section_title: "Most Visited",
-        tab_id: "",
-        visits: 0,
-        score: m.relevance.to_double(),
-      })
-    }
-    // (a private window asks for no sites: Chromium keeps none for it, so its starters show at once)
-    let otr = store.is_off_the_record.get()
-    if items.length() == 0 && (zero_ready || otr) {
-      items.extend(ntp_starter_actions(otr~))
-    }
-    return (q, items)
-  }
-  {
-    let res_seq = store.omnibox_result_seq.get()
-    let res_query = store.omnibox_result_query.get()
-    let matches = store.omnibox_matches.get()
-    let req_ok = if store.omnibox_req_seq.v == 0 {
-      true
-    } else {
-      store.omnibox_active.v && res_seq == store.omnibox_req_seq.v
-    }
-    if res_seq > 0 && req_ok && res_query.trim() == trimmed {
-      for m in matches {
-        if items.length() >= ntp_max_rows {
-          break
-        }
-        let key = ntp_url_key(m.url)
-        if m.url == "" || seen_urls.contains(key) {
-          continue
-        }
-        seen_urls[key] = true
-        let cat = ov_omni_category_from_wire(m.category)
-        items.push(proto::OmniSuggestItem::{
-          category: cat,
-          title: if m.title != "" { m.title } else { m.url },
-          url: m.url,
-          subtitle: m.subtitle,
-          badge_label: proto::omni_suggest_category_badge(cat),
-          section_title: proto::omni_suggest_category_section(cat),
-          tab_id: "",
-          visits: 0,
-          score: m.relevance.to_double(),
-        })
-      }
-    }
-  }
-  (q, items)
-}
-
 /// Where the blank page's canvas of laid size `(w, h)` sits in the window, and the window's size (left, top, width,
 /// height: `shell_ui::build_space_theme_ground`'s `window_frame`), so the frame's full-window ground runs on under it
 /// whatever the sidebar does. The page card is 8pt in from the frame on every side: with the window's size from the
@@ -283,420 +78,56 @@ fn ntp_canvas_frame(store : SidebarStore, w : Double, h : Double) -> (Double, Do
   }
 }
 
-fn ntp_commit_item(store : SidebarStore, it : proto::OmniSuggestItem) -> Unit {
-  if it.category is proto::OmniSuggestCategory::Bookmark && it.tab_id.starts_with("fav:") {
-    let fid = it.tab_id.slice(4, it.tab_id.length())
-    if fid != "" {
-      store.pending_select_fav_fid.v = fid
-      (store.invoke)("selectFavorite", json_obj_str("id", fid))
-      store.pending_select_fav_fid.v = ""
-    }
-    return
-  }
-  if it.category is proto::OmniSuggestCategory::SwitchTab {
-    match zan_parse_int_opt(it.tab_id) {
-      Some(tid) => {
-        if ntp_live_tab_matches(store.snapshot.untracked(), tid, it.url) {
-          (store.invoke)("activateTab", json_obj_int("id", tid))
-        }
-      }
-      None => ()
-    }
-    // Fail-closed for stale/closed SwitchTab rows: never hijack the blank tab with `navigate`.
-    return
-  }
-  if it.category is proto::OmniSuggestCategory::Action {
-    if it.url == "action:open_settings" {
-      (store.invoke)("openCommandOverlay", "{\"intent\":\"settings\",\"scope\":\"all\"}")
-    } else if it.url == "action:open_extensions" {
-      (store.invoke)("executeCommand", json_obj_str("command", "openExtensions"))
-    } else if it.url == "action:open_history" && !store.is_off_the_record.untracked() {
-      (store.invoke)("executeCommand", json_obj_str("command", "openHistory"))
-    }
-    return
-  }
-  if it.category == proto::OmniSuggestCategory::Calc {
-    let mut answer = ""
-    let matches = store.omnibox_matches.untracked()
-    for m in matches {
-      if m.category == "calc" && m.url == it.url && m.fill_into_edit.trim() != "" {
-        answer = m.fill_into_edit.trim()
-        break
-      }
-    }
-    if answer == "" {
-      answer = if it.title != "" { it.title } else { it.subtitle }
-    }
-    if answer != "" {
-      (store.invoke)("copyText", json_obj_str("text", answer))
-    }
-    return
-  }
-  if it.url != "" {
-    store.submit_url_text(it.url)
-  }
-}
-
 pub fn build_ntp_view(
   root : view::View,
   store : SidebarStore,
   on_drag_around~ : Option[(Double, Double, Double, Double, Double, Double, Double, Double, Double, Double) -> Unit] = None,
 ) -> Unit {
-  store.ntp_surface_active.v = true
-
   // Per-surface dark mode is derived directly inside `zan_store_to_shell_model` from
   // `(store.theme_override, store.has_host_dark_mode, store.dark_mode)` so multiple NTP
   // hosts in the same process never clobber each other via process-global `lg::set_dark`.
 
-  let ntp_field = ui::Field::new()
-  let sel_sig = signals::signal(-1)
-  let sel_mode : signals::Ref[NtpSelMode] = ui::ref_new(NtpSelMode::Default)
-  let had_query : signals::Ref[Bool] = ui::ref_new(false)
-  let ntp_sig = signals::signal_by(
-    proto::OmniSuggestState::empty(),
-    same=ov_omni_suggest_same,
-  )
-  let last_reset_epoch : signals::Ref[Int] = ui::ref_new(store.ntp_reset_epoch.untracked())
-  let last_focus_seq : signals::Ref[Int] = ui::ref_new(store.ntp_focus_seq.untracked())
-  let did_initial_focus : signals::Ref[Bool] = ui::ref_new(false)
-  let last_overlay_hidden : signals::Ref[Bool] = ui::ref_new(false)
-  let last_zero_profile : signals::Ref[(String, Bool)] = ui::ref_new((
-    store.active_profile_id.untracked(),
-    store.is_off_the_record.untracked(),
-  ))
-  let last_reject_epoch : signals::Ref[Int] = ui::ref_new(store.omnibox_reject_epoch.untracked())
-  let last_popup_stop : signals::Ref[Int] = ui::ref_new(0)
-  let zero_reject_retries : signals::Ref[Int] = ui::ref_new(0)
-  // The zero-query list's sites (Chromium's Most Visited for this Profile), kept apart from the store's live matches
-  // so a query typed here or in Cmd+T's palette never empties it; `zero_req` is the request they answer.
-  let zero_req : signals::Ref[Int] = ui::ref_new(0)
-  let zero_sites : signals::Signal[Array[OmniMatchItem]] = signals::signal([])
-  let zero_ready : signals::Signal[Bool] = signals::signal(false)
-  let zero_rev : signals::Signal[Int] = signals::signal(0)
-
-  let overlay_hides_ntp = fn() -> Bool {
-    zan_window_has_open_overlay(store)
-  }
-
-  let popup_stop_for_window = fn() -> Int {
-    let wid = store.snapshot.get().window_id
-    let (pw, seq) = zan_window_popup_stop.get()
-    if zan_valid_window_id(wid) && pw == wid { seq } else { 0 }
-  }
-
-  let is_ntp_active = fn() -> Bool {
-    ntp_target_is_blank(
-      store.active_tab_id.untracked(),
-      store.active_url.untracked(),
-      is_placeholder=store.active_is_placeholder.untracked(),
-    )
-  }
-
-  let stop_ntp_omnibox = fn() -> Unit {
-    let need_stop = had_query.v || store.omnibox_active.v
-    had_query.v = false
-    store.omnibox_active.v = false
-    let _ = store.next_omnibox_req_seq()
-    store.omnibox_result_seq.set(0)
-    store.omnibox_result_query.set("")
-    if store.omnibox_matches.untracked().length() > 0 {
-      store.omnibox_matches.set([])
-    }
-    if need_stop {
-      (store.invoke)("omniboxStop", "{}")
-    }
-  }
-
-  // With nothing typed: asks the host for the Profile's Most Visited sites (`omniboxQuery("")`, as Cmd+T's palette
-  // does on opening), which also ends any query in flight.
-  let request_zero = fn() -> Unit {
-    // (none in a private window, which keeps no Most Visited; none again while the last one asked is still the open
-    // request: Escape on an empty field or spaces typed and taken away ask nothing new)
-    if store.is_off_the_record.untracked() {
-      return
-    }
-    if zero_req.v > 0 && zero_req.v == store.omnibox_req_seq.v && store.omnibox_active.v {
-      return
-    }
-    let req = store.next_omnibox_req_seq()
-    store.omnibox_active.v = true
-    had_query.v = true
-    zero_req.v = req
-    (store.invoke)("omniboxQuery", json_obj_omnibox_query("", req, true))
-  }
-
-  let reset_ntp_session = fn() -> Unit {
-    reset_field_clean(ntp_field, "")
-    sel_mode.v = NtpSelMode::Default
-    sel_sig.set(-1)
-    stop_ntp_omnibox()
-    zero_req.v = 0
-    zero_reject_retries.v = 0
-    zero_sites.set([])
-    zero_ready.set(false)
-    zero_rev.set(zero_rev.untracked() + 1)
-  }
-
-  let release_ntp_focus = fn() -> Unit {
-    if ntp_field.composing() {
-      let caret = ntp_field.caret()
-      ntp_field.set(ntp_field.text())
-      ntp_field.set_selection(caret, caret)
-    }
-    if ntp_field.focused() {
-      ntp_field.let_go()
-    }
-  }
-
   // A private window's canvas takes no live Space theme preview from another window's editor (as its sidebar).
   zan_follow_private(root, store)
-  zan_track_window_omnibox_surface(root, store)
 
-  // Reconcile NTP session lifecycle, Profile/OTR transitions, overlay visibility handoff, focus,
-  // and zero-query Most Visited requests in one unified reaction so cross-surface overlay opens
-  // hide the floating card cleanly without losing the background canvas, and closing the overlay
-  // restores focus and recovers any zero-query cancelled by the host's `StopOmniboxSession()`.
+  // Cmd+T or Cmd+L on the empty tab (the host counts them up in `ntpFocusSeq`): the New Tab palette over it, as the
+  // sidebar's New Tab opens it. Nothing while another overlay is already open in this window.
+  let last_focus_seq : signals::Ref[Int] = ui::ref_new(store.ntp_focus_seq.untracked())
   root.reacts(
-    fn() {
-      (
-        store.ntp_reset_epoch.get(),
-        store.active_tab_id.get(),
-        store.active_url.get(),
-        store.active_is_placeholder.get(),
-        store.ntp_focus_seq.get(),
-        store.active_profile_id.get(),
-        store.is_off_the_record.get(),
-        overlay_hides_ntp(),
-        store.omnibox_reject_epoch.get(),
-        popup_stop_for_window(),
-      )
-    },
-    fn(st : (Int, Int, String, Bool, Int, String, Bool, Bool, Int, Int)) -> Unit {
-      let (epoch, tid, url, is_ph, focus_seq, pid, otr, ov_hidden, rej_epoch, popup_stop) = st
-      let cur_blank = ntp_target_is_blank(tid, url, is_placeholder=is_ph)
-      let prev_ov_hidden = last_overlay_hidden.v
-      let prev_profile = last_zero_profile.v
-      let prev_rej = last_reject_epoch.v
-      let popup_stopped = popup_stop > 0 && popup_stop != last_popup_stop.v
-      last_overlay_hidden.v = ov_hidden
-      last_zero_profile.v = (pid, otr)
-      last_reject_epoch.v = rej_epoch
-      if popup_stop > 0 {
-        last_popup_stop.v = popup_stop
+    fn() { store.ntp_focus_seq.get() },
+    fn(seq : Int) -> Unit {
+      if seq == last_focus_seq.v {
+        return
       }
-      if epoch != last_reset_epoch.v {
-        last_reset_epoch.v = epoch
-        last_focus_seq.v = focus_seq
-        signals::untracked(fn() -> Unit {
-          reset_ntp_session()
-          if cur_blank && !ov_hidden {
-            ntp_field.focus()
-            did_initial_focus.v = true
-            request_zero()
-          } else {
-            did_initial_focus.v = false
-            release_ntp_focus()
-          }
-        })
-      } else if !cur_blank {
-        last_focus_seq.v = focus_seq
-        signals::untracked(fn() -> Unit {
-          release_ntp_focus()
-        })
-      } else if ov_hidden {
-        last_focus_seq.v = focus_seq
-        signals::untracked(fn() -> Unit {
-          if !prev_ov_hidden {
-            zan_discard_surface_ime(store.surface_id)
-          }
-          release_ntp_focus()
-          if prev_profile != (pid, otr) {
-            zero_req.v = 0
-            zero_reject_retries.v = 0
-            zero_sites.set([])
-            zero_ready.set(false)
-            zero_rev.set(zero_rev.untracked() + 1)
-          }
-        })
-      } else {
-        signals::untracked(fn() -> Unit {
-          // Phase 1: apply ALL state invalidations & focus restoration BEFORE issuing any new request_zero(),
-          // so simultaneous transitions in one batch (e.g. profile hydration + overlay close) never clear
-          // `omnibox_active` on a request that was just dispatched.
-          let mut need_zero = false
-          if prev_profile != (pid, otr) {
-            zero_req.v = 0
-            zero_reject_retries.v = 0
-            zero_sites.set([])
-            zero_ready.set(false)
-            zero_rev.set(zero_rev.untracked() + 1)
-            need_zero = true
-          }
-          if prev_ov_hidden {
-            last_focus_seq.v = focus_seq
-            did_initial_focus.v = true
-            ntp_field.focus()
-            store.omnibox_active.v = false
-            if !zero_ready.untracked() || zero_sites.untracked().length() == 0 {
-              zero_req.v = 0
-              need_zero = true
-            }
-          }
-          if popup_stopped {
-            store.omnibox_active.v = false
-            if zero_req.v > 0 && !zero_ready.untracked() {
-              zero_req.v = 0
-              need_zero = true
-            }
-          }
-          if !need_zero && rej_epoch != prev_rej {
-            if zero_req.v > 0 && !zero_ready.untracked() && !otr &&
-               ntp_field.text().trim() == "" && zero_reject_retries.v < 2 {
-              zero_reject_retries.v = zero_reject_retries.v + 1
-              zero_req.v = 0
-              need_zero = true
-            }
-          }
-          if focus_seq != last_focus_seq.v {
-            last_focus_seq.v = focus_seq
-            let was_unfocused = !did_initial_focus.v
-            did_initial_focus.v = true
-            ntp_field.focus()
-            let cur_txt = ntp_field.text()
-            if cur_txt != "" {
-              ntp_field.set_selection(0, utf16_code_unit_len(cur_txt))
-            }
-            if was_unfocused || (zero_req.v == 0 && !zero_ready.untracked()) {
-              need_zero = true
-            }
-          } else if !did_initial_focus.v {
-            did_initial_focus.v = true
-            ntp_field.focus()
-            need_zero = true
-          }
-          // Phase 2: issue at most one zero-query request after all invalidations have settled.
-          if need_zero && !otr && ntp_field.text().trim() == "" {
-            request_zero()
-          }
-        })
-      }
-    },
-    at_start=true,
-  )
-
-  root.reacts(
-    fn() { (store.omnibox_result_seq.get(), store.omnibox_result_query.get(), ov_omnibox_matches_hash(store.omnibox_matches.get())) },
-    fn(st : (Int, String, Int64)) -> Unit {
-      let (res_seq, res_query, _h) = st
-      if zero_req.v > 0 && res_seq == zero_req.v && res_query.trim() == "" {
-        signals::untracked(fn() -> Unit {
-          zero_sites.set(store.omnibox_matches.untracked())
-          zero_ready.set(true)
-          zero_rev.set(zero_rev.untracked() + 1)
-        })
-      }
-    },
-    at_start=true,
-  )
-
-  root.reacts(
-    fn() {
-      let q = ntp_field.text()
-      let rev = store.snapshot_rev.get()
-      let oseq = store.omnibox_result_seq.get()
-      let oq = store.omnibox_result_query.get()
-      let oh = ov_omnibox_matches_hash(store.omnibox_matches.get())
-      (q, rev, oseq, oq, oh, zero_rev.get())
-    },
-    fn(_st : (String, Int, Int, String, Int64, Int)) -> Unit {
+      last_focus_seq.v = seq
       signals::untracked(fn() -> Unit {
-        let (q, items) = ntp_build_items(
-          store,
-          ntp_field,
-          zero_sites=zero_sites.untracked(),
-          zero_ready=zero_ready.untracked(),
+        let blank = ntp_target_is_blank(
+          store.active_tab_id.untracked(),
+          store.active_url.untracked(),
+          is_placeholder=store.active_is_placeholder.untracked(),
         )
-        let next_sel = match sel_mode.v {
-          NtpSelMode::Evicted | NtpSelMode::Cleared => -1
-          NtpSelMode::Locked(locked) => {
-            let tab_ok = match zan_parse_int_opt(locked.tab_id) {
-              Some(tid) => ntp_live_tab_matches(store.snapshot.untracked(), tid, locked.url)
-              None => true
-            }
-            let mut found = -1
-            if tab_ok {
-              let mut i = 0
-              while i < items.length() {
-                if ntp_same_action(items[i], locked) {
-                  found = i
-                  break
-                }
-                i += 1
-              }
-            }
-            if found < 0 {
-              sel_mode.v = NtpSelMode::Evicted
-              -1
-            } else {
-              found
-            }
-          }
-          NtpSelMode::Default => {
-            let cur_sel = sel_sig.untracked()
-            if cur_sel >= items.length() {
-              -1
-            } else {
-              cur_sel
-            }
-          }
+        if blank && !zan_window_has_open_overlay(store) {
+          (store.invoke)("openCommandOverlay", json_obj_overlay("newTab", "all"))
         }
-        if sel_sig.untracked() != next_sel {
-          sel_sig.set(next_sel)
-        }
-        ntp_sig.set(proto::OmniSuggestState::{
-          open: items.length() > 0,
-          query: q,
-          items,
-          selected: next_sel,
-          touched: next_sel >= 0,
-        })
       })
     },
-    at_start=true,
   )
 
   let ex_empty = shell_ui::ExclusiveState::empty()
+  let no_field = ui::Field::new()
   let model = zan_store_to_shell_model(
     store,
-    fn() { true },
+    fn() { false },
     fn() { ex_empty },
-    ntp_field,
-    fn() { ntp_sig.get() },
+    no_field,
+    fn() { proto::OmniSuggestState::empty() },
   )
   // Scope Invar's broadcast dark_ctx to this NTP surface so every descendant
   // control and text inherits this host's effective theme without mutating global lg::set_dark().
   lg::provide_dark_by(root, fn() { Some((model.dark)()) })
 
-  // When Evicted with 0 visible rows (`open == false`), `ntp_surface` keeps `open=false` arrow
-  // keys inert for its component contract; clear `Evicted -> Default` here so Down/Up still
-  // unblocks Enter navigation on the user's visible query.
-  let _ = root.on_key(fn(k : view::Key) -> Bool {
-    if !is_ntp_active() || overlay_hides_ntp() || ntp_field.composing() || !ntp_field.focused() {
-      return false
-    }
-    if (k.code == proto::KEY_DOWN || k.code == proto::KEY_UP) && k.mods == 0 &&
-       (sel_mode.v is NtpSelMode::Evicted) && ntp_sig.untracked().items.length() == 0 {
-      sel_mode.v = NtpSelMode::Default
-      sel_sig.set(-1)
-      return true
-    }
-    false
-  })
-
-  // Mount the NTP surface ONLY while the host has an active tab (`activeTabId >= 0`) on a
-  // blank/internal-NTP URL so navigating away on the same tab ID or having no active tab
-  // unmounts the field & buttons (clearing AppKit `imeActive`/`mirror` with zero ghost controls)
-  // and entering a valid blank tab remounts cleanly.
+  // Mount the canvas ONLY while the host has an active tab (`activeTabId >= 0`) on a blank/internal-NTP URL or an
+  // empty-window placeholder.
   root.show(
     fn() {
       ntp_target_is_blank(
@@ -708,154 +139,20 @@ pub fn build_ntp_view(
     at_once=true,
     fn(host : view::View) -> Unit {
     let _ = host.fill()
-    // Keep only geometry for this mount. Either card can relayout independently.
-    let bar_region = signals::signal((0.0, 0.0, 0.0, 0.0, 0.0, 0.0))
+    // The host keeps out of the window drag only the Arc import card while it shows (no field of its own here).
     let import_rect = signals::signal((0.0, 0.0, 0.0, 0.0))
     if on_drag_around is Some(report) {
-      host.reacts(fn() { (bar_region.get(), import_rect.get()) }, fn(state) {
-        let (vw, vh, x, y, w, h) = state.0
+      host.reacts(fn() { (host.laid_size_told().unwrap_or((0.0, 0.0)), import_rect.get()) }, fn(state) {
+        let (vw, vh) = state.0
         let (ix, iy, iw, ih) = state.1
-        report(vw, vh, x, y, w, h, ix, iy, iw, ih)
+        report(vw, vh, 0.0, 0.0, 0.0, 0.0, ix, iy, iw, ih)
       })
     }
     shell_ui::build_ntp_surface(
       host,
       model,
       window_frame=fn(w, h) { ntp_canvas_frame(store, w, h) },
-      card_hidden=overlay_hides_ntp,
-      on_drag_around=Some(fn(vw, vh, x, y, w, h) {
-        bar_region.set((vw, vh, x, y, w, h))
-      }),
-      fn(intent : shell_ui::ShellIntent) -> Unit {
-        if !is_ntp_active() || overlay_hides_ntp() {
-          return
-        }
-        match intent {
-          shell_ui::ShellIntent::OmniboxEdit(q) => {
-            sel_mode.v = NtpSelMode::Default
-            let next_sel = -1
-            sel_sig.set(next_sel)
-            let cur_st = ntp_sig.untracked()
-            if cur_st.selected != next_sel {
-              ntp_sig.set(proto::OmniSuggestState::{
-                open: cur_st.open,
-                query: cur_st.query,
-                items: cur_st.items,
-                selected: next_sel,
-                touched: next_sel >= 0,
-              })
-            }
-            if q.trim() == "" {
-              request_zero()
-            } else {
-              let req = store.next_omnibox_req_seq()
-              store.omnibox_active.v = true
-              had_query.v = true
-              (store.invoke)("omniboxQuery", json_obj_omnibox_query(q, req, true))
-            }
-          }
-          shell_ui::ShellIntent::OmniboxMoveSelection(delta) => {
-            let st = ntp_sig.untracked()
-            let n = st.items.length()
-            if n <= 0 {
-              sel_mode.v = NtpSelMode::Default
-              sel_sig.set(-1)
-              return
-            }
-            let cur = sel_sig.untracked()
-            let next = if cur < 0 {
-              if delta > 0 { 0 } else { n - 1 }
-            } else {
-              let raw = cur + delta
-              if raw < 0 { -1 } else if raw >= n { -1 } else { raw }
-            }
-            sel_mode.v = if next >= 0 && next < n {
-              NtpSelMode::Locked(st.items[next])
-            } else {
-              NtpSelMode::Cleared
-            }
-            sel_sig.set(next)
-            ntp_sig.set(proto::OmniSuggestState::{
-              open: st.open,
-              query: st.query,
-              items: st.items,
-              selected: next,
-              touched: next >= 0,
-            })
-          }
-          shell_ui::ShellIntent::OmniboxSelectIndex(idx) => {
-            let st = ntp_sig.untracked()
-            if idx >= 0 && idx < st.items.length() {
-              let picked = st.items[idx]
-              sel_mode.v = NtpSelMode::Locked(picked)
-              sel_sig.set(idx)
-              ntp_sig.set(proto::OmniSuggestState::{
-                open: st.open,
-                query: st.query,
-                items: st.items,
-                selected: idx,
-                touched: true,
-              })
-              ntp_commit_item(store, picked)
-            }
-          }
-          shell_ui::ShellIntent::OmniboxSubmit(raw_q) => {
-            match sel_mode.v {
-              NtpSelMode::Evicted => return
-              NtpSelMode::Locked(locked) => {
-                ntp_commit_item(store, locked)
-                return
-              }
-              NtpSelMode::Cleared => {
-                let trimmed = raw_q.trim()
-                if trimmed != "" {
-                  store.submit_url_text(trimmed)
-                }
-                return
-              }
-              NtpSelMode::Default => ()
-            }
-            let st = ntp_sig.untracked()
-            let sel = sel_sig.untracked()
-            if sel >= 0 && sel < st.items.length() {
-              ntp_commit_item(store, st.items[sel])
-              return
-            }
-            let trimmed = raw_q.trim()
-            if trimmed != "" {
-              store.submit_url_text(trimmed)
-            }
-          }
-          shell_ui::ShellIntent::OmniboxEscape => {
-            sel_mode.v = NtpSelMode::Default
-            if ntp_field.text() != "" {
-              reset_field_clean(ntp_field, "")
-            }
-            request_zero()
-            let st = ntp_sig.untracked()
-            let next = -1
-            sel_sig.set(next)
-            if st.selected != next {
-              ntp_sig.set(proto::OmniSuggestState::{
-                open: st.open,
-                query: st.query,
-                items: st.items,
-                selected: next,
-                touched: next >= 0,
-              })
-            }
-          }
-          shell_ui::ShellIntent::OmniboxHoverIndex(_idx) => ()
-          _ => ()
-        }
-      },
     )
-    signals::untracked(fn() -> Unit {
-      if !overlay_hides_ntp() {
-        ntp_field.focus()
-      }
-    })
-    build_arc_import_card(host, store, fn() { ntp_sig.get().items.length() },
-      on_card_rect=Some(fn(rect) { import_rect.set(rect) }))
+    build_arc_import_card(host, store, on_card_rect=Some(fn(rect) { import_rect.set(rect) }))
   })
 }

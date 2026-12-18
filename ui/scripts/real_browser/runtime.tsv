@@ -19,7 +19,6 @@ gap:historical	app-menu	MenuItem/Open a New Tab	0	activate	openCommandOverlay
 gap:historical	app-menu	MenuItem/Reopen Closed Tab	0	activate	executeCommand
 gap:historical	app-menu	MenuItem/Save Page As…	0	activate	executeCommand
 gap:historical	app-menu	MenuItem/Settings	0	activate	openCommandOverlay
-gap:historical	new-tab-page	Button/Sibling	0	activate	activateTab
 gap:historical	page-menu	Button/Back	0	activate	pageMenuActivate
 gap:historical	page-menu	Button/Inspect	0	activate	pageMenuActivate
 gap:historical	page-menu	MenuItem/1Password	0	activate	pageMenuPath,pageMenuRow
@@ -124,7 +123,6 @@ local	app-menu	Button/Hide Pinned Tabs of Work	0	activate	-
 local	app-menu	Button/Library	0	activate	-
 local	app-menu	Button/Zan Menu	0	activate	-
 local	app-menu	Region/Sidebar Context Menu	0	activate	-
-local	new-tab-page	TextField/Search or Enter URL	0	activate	-
 local	settings-create	Button/About	0	activate	-
 local	settings-create	Button/Boosts	0	activate	-
 local	settings-create	Button/Clear	0	activate	-

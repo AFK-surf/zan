@@ -3,7 +3,7 @@ import "shell_ui"
 import "ui"
 import "view"
 
-test "Address and empty-state NTP cards use unified frosted glass, aligned divider, Space-theme selection and cross-Space labels; Command Bar & Tab Search stay solid" {
+test "Address and New Tab cards use frosted glass, aligned divider, Space-theme selection and cross-Space labels; Command Bar & Tab Search stay solid" {
   with_zan_test_globals(fn() {
     debug_assert(
       shell_ui::shell_palette_ground(false) == 0xFFFFFFFFL && shell_ui::shell_palette_ground(true) == 0x1A1A1AFFL,
@@ -27,7 +27,7 @@ test "Address and empty-state NTP cards use unified frosted glass, aligned divid
         let t = ui::Tester::tree(fn(root) { build_overlay_view(root, store) }, w=1280.0, h=840.0, theme=lg::ui_theme)
         t.run_for(400.0)
         t.draw()
-        let want_w = if address { ag_palette_w(1040.0) } else { 640.0 }
+        let want_w = if address { ag_palette_w(1280.0) } else { 640.0 }
         let want_r = if address { 15.0 } else { 12.0 }
         let want_tint = shell_ui::shell_palette_glass_tint(dark)
         let tone = if dark { "dark" } else { "light" }
@@ -55,13 +55,13 @@ test "Address and empty-state NTP cards use unified frosted glass, aligned divid
       }
     }
 
-    // Verify unified empty-state NTP vs open-window New Tab geometry, aligned divider,
+    // Verify the New Tab palette's geometry (centered on the whole window), aligned divider,
     // warm Space theme selected-row fill (not hardcoded blue), and cross-Space tab labels.
-    let snap_for = fn(is_ntp : Bool, dark : Bool) -> String {
+    let snap_for = fn(dark : Bool) -> String {
       let d = if dark { "true" } else { "false" }
-      let atab = if is_ntp { "-1" } else { "10" }
-      let aurl = if is_ntp { "" } else { "https://example.com/" }
-      let ph = if is_ntp { "true" } else { "false" }
+      let atab = "10"
+      let aurl = "https://example.com/"
+      let ph = "false"
       "{\"windowId\":\"unified\",\"activeProfileId\":\"Default\",\"activeSpaceId\":\"sp-work\",\"darkMode\":" + d +
       ",\"activeTabId\":" + atab + ",\"activeUrl\":\"" + aurl + "\",\"activeIsPlaceholder\":" + ph +
       ",\"sidebarWidth\":240,\"windowWidth\":1280,\"windowHeight\":800" +
@@ -91,36 +91,19 @@ test "Address and empty-state NTP cards use unified frosted glass, aligned divid
     }
 
     for dark in [false, true] {
-      let want_w = ag_palette_w(1040.0)
-
-      // Empty-state NTP
-      let s_ntp = SidebarStore::new(9401, fn(_, _) { () }, fn(_, _, _, _) { () })
-      s_ntp.apply_snapshot(parse_snapshot_json(snap_for(true, dark)))
-      let t_ntp = ui::Tester::tree(fn(root) { build_ntp_view(root, s_ntp) }, w=1040.0, h=800.0, theme=lg::ui_theme)
-      t_ntp.run_for(250.0)
-      t_ntp.key(6) // Down: select first row
-      t_ntp.draw()
-      let mut ntp_card = (0.0, 0.0, 0.0)
-      for d in t_ntp.drawn() {
-        if d.glass is Some(_) && d.w > 100.0 { ntp_card = (d.y, d.w, d.radius) }
-      }
-      check_align(t_ntp, "ntp")
-      debug_assert(t_ntp.contrast_faults().length() == 0, "NTP contrast_faults == 0")
-      debug_assert(t_ntp.find("Switch to Tab") is Some(_) && t_ntp.find("Personal") is Some(_), "NTP must show Switch to Tab for current Space and Personal for other Space")
-      debug_assert(t_ntp.query(view::Role::Button, label="Keyboard Hints") is None, "NTP field must not show trailing info button")
-      t_ntp.dispose()
+      let want_w = ag_palette_w(1280.0)
 
       // Open-window New Tab overlay
       let s_ov = SidebarStore::new(9402, fn(_, _) { () }, fn(_, _, _, _) { () })
-      s_ov.apply_snapshot(parse_snapshot_json(snap_for(false, dark)))
+      s_ov.apply_snapshot(parse_snapshot_json(snap_for(dark)))
       s_ov.apply_overlay_only(OverlayState::{ open: true, seq: 1, intent: "newTab", ov_scope: "all", initial_query: "", anchor: PopupRect::empty() })
       let t_ov = ui::Tester::tree(fn(root) { build_overlay_view(root, s_ov) }, w=1280.0, h=800.0, theme=lg::ui_theme)
       t_ov.run_for(250.0)
       t_ov.key(6) // Down: select first row
       t_ov.draw()
-      let mut ov_card = (0.0, 0.0, 0.0)
+      let mut ov_card = (0.0, 0.0, 0.0, 0.0)
       for d in t_ov.drawn() {
-        if d.glass is Some(_) && d.w > 100.0 { ov_card = (d.y, d.w, d.radius) }
+        if d.glass is Some(_) && d.w > 100.0 { ov_card = (d.y, d.w, d.radius, d.x) }
       }
       check_align(t_ov, "overlay")
       debug_assert(t_ov.contrast_faults().length() == 0, "Overlay contrast_faults == 0")
@@ -128,10 +111,10 @@ test "Address and empty-state NTP cards use unified frosted glass, aligned divid
       debug_assert(t_ov.query(view::Role::Button, label="Keyboard Hints") is None, "Overlay field must not show trailing info button")
       t_ov.dispose()
 
-      // 1. Unified width, corner radius and vertical top across empty-state NTP and open-window New Tab.
-      debug_assert((ntp_card.1 - want_w).abs() < 0.1 && (ov_card.1 - want_w).abs() < 0.1, "NTP and overlay widths must both equal \{want_w} (ntp=\{ntp_card.1}, ov=\{ov_card.1})")
-      debug_assert(ntp_card.2 == 15.0 && ov_card.2 == 15.0, "NTP and overlay radii must both be 15pt")
-      debug_assert((ntp_card.0 - ov_card.0).abs() < 0.1, "NTP and overlay vertical tops must match (ntp=\{ntp_card.0}, ov=\{ov_card.0})")
+      // 1. Width, corner radius and horizontal center: the whole 1280pt window's, sidebar and all (Arc's).
+      debug_assert((ov_card.1 - want_w).abs() < 0.1, "overlay width must equal \{want_w} (ov=\{ov_card.1})")
+      debug_assert(ov_card.2 == 15.0, "overlay radius must be 15pt")
+      debug_assert((ov_card.3 + ov_card.1 / 2.0 - 640.0).abs() < 0.1, "overlay centered on the window (x=\{ov_card.3})")
 
       // 2. Selected row uses warm Space theme color (#B3A294 derived, R > B), never hardcoded blue (B > R).
       let fill = shell_ui::shell_palette_fill_for(0xB3A294FFL, dark=dark)

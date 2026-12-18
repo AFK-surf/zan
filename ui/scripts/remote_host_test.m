@@ -383,6 +383,7 @@ static void blank(NSString *profile, int tab) {
 }
 
 static void ntp(const ZanInvarHostVtable *host, NSData *png) {
+  (void)png;
   many = 0;
   assert(api->start(NULL, wake, enqueue, 5, ZAN_REMOTE_NTP));
   assert(api->attach("ntp", 3, 0, host, NULL) == 1);
@@ -394,34 +395,15 @@ static void ntp(const ZanInvarHostVtable *host, NSData *png) {
   (void)v.accessibilityChildren;
   blank(@"A", 100);
   drawSize("ntp", 900, 600);
-  assert(findField(v.accessibilityChildren) && frame.clear[3] == 1);
-  const char key[] = "p:A\037ntp.test";
-  api->icon(key, sizeof(key) - 1, "red", 3, png.bytes, (uint32_t)png.length);
-  for (int i = 0; i < 12; ++i) {
-    [[NSRunLoop currentRunLoop] runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.02]];
-    drawSize("ntp-icon", 900, 600);
-    if (images) break;
-  }
-  assert(images);
-  NSRange none = NSMakeRange(NSNotFound, 0);
-  [v setMarkedText:@"中" selectedRange:NSMakeRange(1, 0) replacementRange:none];
-  blank(@"A", 100);
-  assert(v.hasMarkedText);
+  // (the empty tab is its canvas alone, as Arc's: no field of its own, Cmd+T opens the overlay's palette over it)
+  assert(!findField(v.accessibilityChildren) && frame.clear[3] == 1);
   blank(@"B", 100);
-  assert(!v.hasMarkedText);
-  [v unmarkText];
   drawSize("ntp-profile", 900, 600);
-  [v setMarkedText:@"文" selectedRange:NSMakeRange(1, 0) replacementRange:none];
-  assert(v.hasMarkedText);
   blank(@"B", 101);
-  assert(!v.hasMarkedText);
-  [v insertText:@"中文" replacementRange:none];
   ZanRemoteLease before = lease;
   assert(api->resize(1, 900, 600, 2));
   drawSize("ntp-retina", 1800, 1200);
   assert(frame.scale == 2 && lease.generation > before.generation);
-  assert([[[v attributedSubstringForProposedRange:NSMakeRange(0, 2)
-                                       actualRange:NULL] string] isEqual:@"中文"]);
   api->detach(1);
   assert(!api->view(1) && !v.accessibilityChildren.count);
   api->invalidate(1);
@@ -431,9 +413,9 @@ static void ntp(const ZanInvarHostVtable *host, NSData *png) {
   blank(@"A", 100);
   api->retire(before, 1);
   drawSize("ntp-restore", 720, 540);
-  assert(images && lease.generation > before.generation);
+  assert(lease.generation > before.generation);
   api->detach(1);
-  puts("REMOTE_NTP_OK AX, Chinese IME, profile, tab, DPI, detach and restore");
+  puts("REMOTE_NTP_OK canvas only (no field), profile, tab, DPI, detach and restore");
 }
 
 static void rail_invoke(void *ctx, uint64_t req, const char *m, uint32_t n,

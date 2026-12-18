@@ -58,260 +58,45 @@ fn ntp_test_model(
   }
 }
 
-test "Arc Blank Page design-system surface: 3-stop gradient, Light/Dark contrast=0, unclipped shadows, centering, and intent dispatch" {
+test "ntp surface: an empty window is the canvas alone (Arc): no field, no Command Bar, every point drags the window, contrast 0" {
   test_state::isolated(fn() {
     let field = ui::Field::new()
-    let suggest = signals::signal_by(proto::OmniSuggestState::{
-      open: true,
-      query: "",
-      items: [
-        proto::OmniSuggestItem::{
-          category: proto::OmniSuggestCategory::SwitchTab,
-          title: "GitHub",
-          url: "https://github.com/",
-          subtitle: "https://github.com/",
-          badge_label: "Tab",
-          section_title: "Open Tabs",
-          tab_id: "1",
-          visits: 0,
-          score: 100.0,
-        },
-        proto::OmniSuggestItem::{
-          category: proto::OmniSuggestCategory::Action,
-          title: "Open Settings",
-          url: "action:open_settings",
-          subtitle: "",
-          badge_label: "Command",
-          section_title: "Commands",
-          tab_id: "",
-          visits: 0,
-          score: 10.0,
-        },
-      ],
-      selected: 0,
-      touched: true,
-    }, same=fn(_a, _b) { false })
-    let model = ntp_test_model(field, suggest)
-    let events : Array[String] = []
-    let t = ui::Tester::tree(
-      fn(root : view::View) -> Unit {
-        build_ntp_surface(root, model, fn(intent : ShellIntent) -> Unit {
-          match intent {
-            ShellIntent::OmniboxEdit(q) => events.push("edit:" + q)
-            ShellIntent::OmniboxSubmit(q) => events.push("submit:" + q)
-            ShellIntent::OmniboxMoveSelection(d) => events.push("move:\{d}")
-            ShellIntent::OmniboxSelectIndex(i) => events.push("select:\{i}")
-            ShellIntent::OmniboxEscape => events.push("escape")
-            _ => ()
-          }
-        })
-      },
-      w=1280.0,
-      h=760.0,
-      theme=lg::ui_theme,
-    )
-    lg::set_dark(Some(false))
-    t.draw()
-
-    // 1. Light & Dark contrast == 0 + unclipped shadows over the window-continued frame ground.
-    debug_assert(t.contrast_faults().length() == 0, "Light NTP surface contrast must be 0")
-    t.assert_shadow_clip(sigma=2.5, include_viewport=true)
-    lg::set_dark(Some(true))
-    t.draw()
-    debug_assert(t.contrast_faults().length() == 0, "Dark NTP surface contrast must be 0")
-    t.assert_shadow_clip(sigma=2.5, include_viewport=true)
-    lg::set_dark(Some(false))
-    t.draw()
-
-    // 2. Centered floating card, zero Chrome NTP clutter.
-    debug_assert(t.find("Customize Zan") is None && t.find("Google") is None, "zero Chrome NTP clutter")
-    let (fx, _fy, fw, _fh) = t.get(view::Role::TextField, label="Search or Enter URL").rect
-    let cx = fx + fw / 2.0
-    debug_assert((cx - 640.0).abs() < 30.0, "NTP command bar must center horizontally (got \{cx})")
-
-    // 3. Intent emission: focus -> type -> arrows -> submit -> click -> escape (and IME Escape guard).
-    t.click(view::Role::TextField, label="Search or Enter URL")
-    t.type_text("zan")
-    t.draw()
-    t.key(ui::key_code_down)
-    t.key(ui::key_code_up)
-    t.key(ui::key_code_enter)
-    t.click(view::Role::Button, label="Open Settings")
-    debug_assert(events.contains("edit:zan"), "typing emits OmniboxEdit")
-    debug_assert(events.contains("move:1") && events.contains("move:-1"), "Down/Up emit OmniboxMoveSelection")
-    debug_assert(events.contains("submit:zan"), "Enter emits OmniboxSubmit")
-    debug_assert(events.contains("select:1"), "row click emits OmniboxSelectIndex")
-    t.click(view::Role::TextField, label="Search or Enter URL")
-    t.compose("に")
-    events.clear()
-    t.key(ui::key_escape)
-    debug_assert(!events.contains("escape"), "IME Escape must not emit OmniboxEscape while composing")
-    t.compose("")
-    t.key(ui::key_escape)
-    debug_assert(events.contains("escape"), "non-IME Escape emits OmniboxEscape")
-
-    // 4. R3 P2 #1: Closing suggestions (`open=false`) with items retained MUST unmount rows immediately.
-    let cur_items = suggest.untracked().items
-    suggest.set(proto::OmniSuggestState::{
-      open: false,
-      query: "",
-      items: cur_items,
-      selected: -1,
-      touched: false,
-    })
-    t.draw()
-    debug_assert(t.query(view::Role::Button, label="GitHub") is None, "open=false must unmount suggestion rows even when items remain")
-    t.dispose()
-
-    // 5. R3 P2 #2: Short viewport (320x240) with 8 rows + Keyboard Hints expanded stays strictly within 240pt height!
-    let many : Array[proto::OmniSuggestItem] = []
-    for i in 0..<8 {
-      many.push(proto::OmniSuggestItem::{
-        category: proto::OmniSuggestCategory::SwitchTab,
-        title: "Tab \{i}",
-        url: "https://example.org/\{i}",
-        subtitle: "https://example.org/\{i}",
-        badge_label: "Tab",
-        section_title: "Open Tabs",
-        tab_id: "\{i + 1}",
-        visits: 0,
-        score: 100.0,
-      })
-    }
-    let s_short = signals::signal_by(
-      proto::OmniSuggestState::{ open: true, query: "", items: many, selected: 0, touched: true },
+    let suggest = signals::signal_by(
+      proto::OmniSuggestState::{ open: false, query: "", items: [], selected: -1, touched: false },
       same=fn(_a, _b) { false },
     )
-    let f_short = ui::Field::new()
-    let m_short = ntp_test_model(f_short, s_short)
-    let t_short = ui::Tester::tree(
-      fn(root : view::View) -> Unit { build_ntp_surface(root, m_short, fn(_i) { () }) },
-      w=320.0,
-      h=240.0,
+    let model = ntp_test_model(field, suggest)
+    let t = ui::Tester::tree(
+      fn(root : view::View) -> Unit { build_ntp_surface(root, model) },
+      w=1024.0,
+      h=784.0,
       theme=lg::ui_theme,
     )
-    t_short.draw()
-    debug_assert(t_short.query(view::Role::Button, label="Keyboard Hints") is None, "NTP field must not show trailing info button")
-    let (_cx, cy, _cw, ch) = t_short.get(view::Role::Region, label="Command Bar").rect
-    debug_assert(cy + ch <= 240.5, "short 320x240 NTP card must fit inside viewport (got bottom=\{cy + ch})")
-    t_short.dispose()
+    for dark in [false, true] {
+      lg::set_dark(Some(dark))
+      t.draw()
+      debug_assert(t.query(view::Role::Region, label="New Tab") is Some(_), "the canvas is mounted (dark=\{dark})")
+      debug_assert(t.query(view::Role::Region, label="Command Bar") is None, "no Command Bar card on an empty window")
+      debug_assert(t.query(view::Role::TextField, label="Search or Enter URL") is None, "no field on an empty window")
+      debug_assert(t.find("Customize Zan") is None && t.find("Google") is None, "zero Chrome NTP clutter")
+      for pt in [(24.0, 24.0), (512.0, 200.0), (512.0, 392.0), (980.0, 720.0)] {
+        debug_assert(t.drags_window_at(pt.0, pt.1), "(\{pt.0}, \{pt.1}) drags the window")
+      }
+      debug_assert(t.contrast_faults().length() == 0, "empty canvas contrast (dark=\{dark})")
+      t.assert_shadow_clip(sigma=2.5, include_viewport=true)
+    }
+    let drags0 = t.window_drags()
+    t.press_at(512.0, 260.0)
+    t.release(512.0, 260.0)
+    t.draw()
+    debug_assert(t.window_drags() == drags0 + 1, "a press where the field used to be drags the window")
+    lg::set_dark(None)
+    t.dispose()
   })
 }
 
-test "Arc Blank Page per-surface dark_by paints Dark Command Bar (0x1A1A1AFF) even while process-global lg::is_dark is false" {
+test "Command Bar result row focus ring keeps its surface accent under the opposite global theme" {
   test_state::isolated(fn() {
-    lg::set_dark(Some(false))
-    let dark_sig = signals::signal(true)
-    let sug = signals::signal_by(
-      proto::OmniSuggestState::{
-        open: true,
-        query: "",
-        items: [
-          proto::OmniSuggestItem::{
-            category: proto::OmniSuggestCategory::SwitchTab,
-            title: "GitHub",
-            url: "https://github.com/",
-            subtitle: "https://github.com/",
-            badge_label: "Tab",
-            section_title: "Open Tabs",
-            tab_id: "1",
-            visits: 0,
-            score: 100.0,
-          },
-        ],
-        selected: 0,
-        touched: true,
-      },
-      same=fn(_a, _b) { false },
-    )
-    let f = ui::Field::new()
-    let base = ntp_test_model(f, sug)
-    let m = ShellModel::{ ..base, dark: fn() { dark_sig.get() } }
-    let t = ui::Tester::tree(
-      fn(root : view::View) -> Unit { build_ntp_surface(root, m, fn(_i) { () }) },
-      w=960.0,
-      h=640.0,
-      theme=lg::ui_theme,
-    )
-    t.draw()
-    let (rx, ry, rw, rh) = t.get(view::Role::Region, label="Command Bar").rect
-    let mut saw_dark_card = false
-    for d in t.drawn() {
-      if (d.x - rx).abs() < 2.0 && (d.y - ry).abs() < 2.0 && (d.w - rw).abs() < 2.0 && (d.h - rh).abs() < 2.0 {
-        if d.glass is Some(g) && g.tint == shell_palette_glass_tint(true) {
-          saw_dark_card = true
-        }
-      }
-    }
-    debug_assert(!lg::is_dark() && saw_dark_card, "Dark surface must paint Command Bar dark glass tint even when global lg::is_dark() is false")
-    debug_assert(t.contrast_faults().length() == 0, "per-surface Dark Command Bar contrast_faults == 0 under global Light")
-    dark_sig.set(false)
-    t.draw()
-    let mut saw_light_card = false
-    for d in t.drawn() {
-      if (d.x - rx).abs() < 2.0 && (d.y - ry).abs() < 2.0 && (d.w - rw).abs() < 2.0 && (d.h - rh).abs() < 2.0 {
-        if d.glass is Some(g) && g.tint == shell_palette_glass_tint(false) {
-          saw_light_card = true
-        }
-      }
-    }
-    debug_assert(saw_light_card && t.contrast_faults().length() == 0, "flipping per-surface dark_sig to false restores Light glass tint with contrast=0")
-    t.dispose()
-
-    // PR #164 R1 P2/P3: Dark NTP with 20 scrolled rows + Keyboard Hints focused under global Light keeps white scrollbar thumb (0xFFFFFF42) and dark focus ring (0x0A84FF)!
-    lg::set_dark(Some(false))
-    let items20 : Array[proto::OmniSuggestItem] = []
-    for i in 0..<20 {
-      items20.push(proto::OmniSuggestItem::{
-        category: proto::OmniSuggestCategory::SwitchTab,
-        title: "Result \{i}",
-        url: "https://example.org/\{i}",
-        subtitle: "https://example.org/\{i}",
-        badge_label: "Tab",
-        section_title: "Open Tabs",
-        tab_id: "\{i + 1}",
-        visits: 0,
-        score: 100.0,
-      })
-    }
-    let sug20 = signals::signal_by(
-      proto::OmniSuggestState::{ open: true, query: "", items: items20, selected: 0, touched: true },
-      same=fn(_a, _b) { false },
-    )
-    let f20 = ui::Field::new()
-    let base20 = ntp_test_model(f20, sug20)
-    let m20 = ShellModel::{ ..base20, dark: fn() { true } }
-    let t20 = ui::Tester::tree(
-      fn(root : view::View) -> Unit { build_ntp_surface(root, m20, fn(_i) { () }) },
-      w=800.0,
-      h=400.0,
-      theme=lg::ui_theme,
-    )
-    let thumb_colors = fn() -> String {
-      let out : Array[String] = []
-      for dr in t20.drawn_rects() {
-        let (_, _, dw, dh, fill) = dr
-        if dw > 1.5 && dw <= 8.0 && dh >= 12.0 && fill != 0L {
-          out.push("\{fill}")
-        }
-      }
-      out.join(",")
-    }
-    lg::set_dark(Some(true))
-    t20.draw()
-    let (rx0, ry0, rw0, rh0) = t20.get(view::Role::Button, label="Result 0").rect
-    t20.move_to(rx0 + rw0 - 1.0, ry0 + rh0 * 0.5)
-    t20.wheel(rx0 + rw0 - 1.0, ry0 + rh0 * 0.5, 60.0)
-    t20.advance(200.0)
-    t20.draw()
-    let before_thumb = thumb_colors()
-    lg::set_dark(Some(false))
-    t20.draw()
-    let after_thumb = thumb_colors()
-    debug_assert(before_thumb != "" && before_thumb == after_thumb, "dark surface scrollbar thumb must keep surface ink under global Light (before=\{before_thumb}, after=\{after_thumb})")
-    ui::set_pointing(None)
-    t20.dispose()
-
     // PR #164 R2 P3: Command Bar result row keyboard focus ring keeps surface accent (0x0091FF dark / 0x0088FF light) under opposite global theme!
     let check_row_focus = fn(surface_dark : Bool) -> Unit {
       lg::set_dark(Some(surface_dark))
@@ -383,6 +168,7 @@ test "Arc Blank Page per-surface dark_by paints Dark Command Bar (0x1A1A1AFF) ev
     lg::set_dark(None)
   })
 }
+
 
 test "shell_ui zero-global-theme: Settings pane+shadow, sidebar mount isolation, and dragged tab ghost ignore opposite global lg::is_dark" {
   test_state::isolated(fn() {
@@ -618,62 +404,6 @@ test "shell_ui zero-global-theme: Settings pane+shadow, sidebar mount isolation,
   })
 }
 
-test "ntp surface: empty background drags window while command bar card is centered in right view and does not drag" {
-  test_state::isolated(fn() {
-    let field = ui::Field::new()
-    let suggest = signals::signal_by(
-      proto::OmniSuggestState::{ open: false, query: "", items: [], selected: -1, touched: false },
-      same=fn(_a, _b) { false },
-    )
-    let model = ntp_test_model(field, suggest)
-    // Right-hand view inside a 1280x800 window with 240pt sidebar (minus 8pt inset borders = 1024x784).
-    let t = ui::Tester::tree(
-      fn(root : view::View) -> Unit { build_ntp_surface(root, model, fn(_i) { () }) },
-      w=1024.0,
-      h=784.0,
-      theme=lg::ui_theme,
-    )
-    t.draw()
-    let (cx, cy, cw, ch) = t.get(view::Role::Region, label="Command Bar").rect
-    // Centered strictly in the right-hand view (1024 / 2 = 512.0).
-    let center_x = cx + cw * 0.5
-    debug_assert(
-      (center_x - 512.0).abs() <= 1.0,
-      "command bar must be centered in right view (got center_x=\{center_x}, rect=(\{cx},\{cy},\{cw},\{ch}))",
-    )
-    // Pressing on the empty ambient canvas outside the command bar triggers window drag.
-    debug_assert(t.drags_window_at(24.0, 24.0), "top-left empty NTP background must drag window")
-    debug_assert(t.drags_window_at(980.0, 720.0), "bottom-right empty NTP background must drag window")
-    debug_assert(!t.drags_window_at(cx + 8.0, cy + 8.0), "inside Command Bar card must NOT drag window")
-    let drags0 = t.window_drags()
-    t.press_at(24.0, 24.0)
-    t.release(24.0, 24.0)
-    t.draw()
-    debug_assert(
-      t.window_drags() == drags0 + 1,
-      "press on empty NTP background must trigger window_drag (got \{t.window_drags()})",
-    )
-    // Pressing on the right/bottom empty ambient canvas also triggers window drag.
-    t.press_at(980.0, 720.0)
-    t.release(980.0, 720.0)
-    t.draw()
-    debug_assert(
-      t.window_drags() == drags0 + 2,
-      "press on bottom-right empty NTP background must trigger window_drag (got \{t.window_drags()})",
-    )
-    // Pressing inside the command bar card must NOT trigger window drag.
-    let drags_before_card = t.window_drags()
-    t.press_at(cx + 8.0, cy + 8.0)
-    t.release(cx + 8.0, cy + 8.0)
-    t.draw()
-    debug_assert(
-      t.window_drags() == drags_before_card,
-      "press inside Command Bar card must NOT trigger window_drag (got \{t.window_drags()})",
-    )
-    t.dispose()
-  })
-}
-
 test "ntp surface: a 2- and 3-point Space theme under a hidden, floating or right-hand sidebar keeps its whole sweep, light and dark" {
   test_state::isolated(fn() {
     let field = ui::Field::new()
@@ -697,7 +427,7 @@ test "ntp surface: a 2- and 3-point Space theme under a hidden, floating or righ
       }
       debug_assert(shell_space_frame_stops(model).length() == n, "theme gives \{n} stops")
       let t = ui::Tester::tree(
-        fn(root : view::View) -> Unit { build_ntp_surface(root, model, fn(_i) { () }, window_frame=fn(w, h) { (SP_8, SP_8, w + SP_16, h + SP_16) }) },
+        fn(root : view::View) -> Unit { build_ntp_surface(root, model, window_frame=fn(w, h) { (SP_8, SP_8, w + SP_16, h + SP_16) }) },
         w=1264.0,
         h=784.0,
         theme=lg::ui_theme,
@@ -714,78 +444,3 @@ test "ntp surface: a 2- and 3-point Space theme under a hidden, floating or righ
   })
 }
 
-test "ntp surface: card_hidden unmounts floating command card while preserving full-window canvas and drag hit-target" {
-  test_state::isolated(fn() {
-    let hidden = signals::signal(false)
-    let field = ui::Field::new()
-    let suggest = signals::signal_by(
-      proto::OmniSuggestState::{
-        open: true,
-        query: "",
-        items: [
-          proto::OmniSuggestItem::{
-            category: proto::OmniSuggestCategory::History,
-            title: "Hacker News",
-            url: "https://news.example.org/",
-            subtitle: "news.example.org",
-            badge_label: "",
-            section_title: "Most Visited",
-            tab_id: "",
-            visits: 0,
-            score: 1400.0,
-          },
-        ],
-        selected: -1,
-        touched: false,
-      },
-      same=fn(_a, _b) { false },
-    )
-    let base = ntp_test_model(field, suggest)
-    let dark_sig = signals::signal(false)
-    let model = ShellModel::{ ..base, dark: fn() { dark_sig.get() } }
-    let t = ui::Tester::tree(
-      fn(root : view::View) -> Unit {
-        build_ntp_surface(root, model, fn(_i) { () }, card_hidden=fn() { hidden.get() })
-      },
-      w=1024.0,
-      h=784.0,
-      theme=lg::ui_theme,
-    )
-    for is_dark in [false, true] {
-      dark_sig.set(is_dark)
-      lg::set_dark(Some(is_dark))
-      hidden.set(false)
-      t.draw()
-      let before_rect = t.get(view::Role::Region, label="Command Bar").rect
-      debug_assert(t.query(view::Role::TextField, label="Search or Enter URL") is Some(_), "visible before hide (dark=\{is_dark})")
-      debug_assert(t.query(view::Role::Button, label="Hacker News") is Some(_), "rows visible before hide")
-
-      // Hide card: floating command card unmounts cleanly while New Tab canvas & drag remain live.
-      hidden.set(true)
-      t.draw()
-      debug_assert(t.query(view::Role::Region, label="Command Bar") is None, "Command Bar must unmount when card_hidden=true")
-      debug_assert(t.query(view::Role::TextField, label="Search or Enter URL") is None, "TextField must unmount when card_hidden=true")
-      debug_assert(t.query(view::Role::Button, label="Hacker News") is None, "rows must unmount when card_hidden=true")
-      debug_assert(t.query(view::Role::Region, label="New Tab") is Some(_), "ambient canvas must stay mounted")
-      debug_assert(t.drags_window_at(512.0, 260.0), "full canvas stays draggable while card is hidden")
-      debug_assert(t.contrast_faults().length() == 0, "hidden card contrast=0 (dark=\{is_dark})")
-
-      // Unhide card: remounts at the exact same centered rect with 0 contrast/shadow faults.
-      hidden.set(false)
-      t.draw()
-      let after_rect = t.get(view::Role::Region, label="Command Bar").rect
-      debug_assert(
-        (after_rect.0 - before_rect.0).abs() < 0.5 &&
-        (after_rect.1 - before_rect.1).abs() < 0.5 &&
-        (after_rect.2 - before_rect.2).abs() < 0.5 &&
-        (after_rect.3 - before_rect.3).abs() < 0.5,
-        "Command Bar must remount at identical geometry (before=(\{before_rect.0},\{before_rect.1},\{before_rect.2},\{before_rect.3}), after=(\{after_rect.0},\{after_rect.1},\{after_rect.2},\{after_rect.3}))",
-      )
-      debug_assert(t.query(view::Role::Button, label="Hacker News") is Some(_), "rows return on unhide")
-      debug_assert(t.contrast_faults().length() == 0, "restored card contrast=0 (dark=\{is_dark})")
-      t.assert_shadow_clip(sigma=2.5, include_viewport=true)
-    }
-    lg::set_dark(Some(false))
-    t.dispose()
-  })
-}

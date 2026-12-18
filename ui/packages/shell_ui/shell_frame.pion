@@ -5192,7 +5192,7 @@ fn omnibox_row_action(row : ShellOmniboxRow, selected : Bool) -> String {
 }
 
 ///| Builds the command palette shown while the address is being edited: a dense single-layer glass panel
-///| centered over the page column, holding the address field and the keyed suggestion rows.
+///| centered over `column_left`/`column_w` (the whole window, as Arc's), holding the address field and the keyed suggestion rows.
 ///| - Click outside (non-swallowing: the same click still reaches the page) or Escape restores the URL.
 ///| - Opened 100+ times a day, mostly by Cmd+L: it only fades in over MO_KEY_MS (opacity, no lift, nothing laid out
 ///|   again per frame) and closes at once; the field takes keys from its first frame.
@@ -5261,8 +5261,8 @@ pub fn build_omnibox_palette(
           }
         })
 
-        // Zen centers min(2/3 of the window, 750px), subject to min-width: min(90%, 62rem).
-        // The desktop chrome root is 11px. Command and tab search have their own column geometry.
+        // min(2/3 of the column, 750pt), subject to min(90%, 682pt), with the column the whole window (Arc's Cmd+T).
+        // Command and tab search have their own column geometry.
         // The address popover stands where shell_address_popover_place puts it.
         let pal_w = fn() -> Double {
           match placed_in(layer) {
@@ -5312,6 +5312,7 @@ pub fn build_omnibox_palette(
             radius=if anchored { ADDRESS_POPOVER_RADIUS } else { SHELL_PALETTE_CENTERED_RADIUS },
             halo=anchored,
             frosted=true,
+            deep=!anchored,
             dark_by=model.dark,
             outer=fn(glass : view::View) -> Unit {
               omni_panel_ref.v = Some(glass)

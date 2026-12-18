@@ -2965,11 +2965,13 @@ pub fn build_overlay_view(root : view::View, store : SidebarStore) -> Unit {
     },
     omni_wrap_ref,
     omni_panel_ref,
-    // (Cmd+T's and Cmd+L's floating palette centers on the page column, as Cmd+K's command bar and Tab Search do:
-    // beside a left or right sidebar or icon rail, and on the whole window with the sidebar collapsed or the window
-    // too narrow to keep it; the address popover keeps its anchor)
-    col_left,
-    col_w,
+    // (Cmd+T's and Cmd+L's floating palette centers on the whole window, sidebar and all, as Arc's does; Cmd+K's
+    // command bar and Tab Search keep the page column; the address popover keeps its anchor)
+    fn() { 0.0 },
+    fn() {
+      let w = root.window_w()
+      if w > 0.0 { w } else { 960.0 }
+    },
     fn() { () },
     None,
     switch_pill=fn() { omni_switch_pill_sig.get() },

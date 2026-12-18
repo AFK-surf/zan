@@ -12,7 +12,7 @@ fn ag_column(width : Double, side : Double) -> (Double, Double) {
   if width > side + 540.0 { (side, width - side) } else { (0.0, width) }
 }
 
-test "Address panel, command and tab search all center on the page column" {
+test "Address and New Tab palettes center on the whole window, command and tab search on the page column" {
   with_zan_test_globals(fn() {
     for mode in ["navigate", "newTab", "command", "tabs"] {
       // (viewport, address width, search width and left edge measured on main).
@@ -32,7 +32,7 @@ test "Address panel, command and tab search all center on the page column" {
         let t = ui::Tester::tree(fn(root) { build_overlay_view(root, store) }, w=width, h=840.0, theme=lg::ui_theme)
         t.run_for(250.0)
         let _ = address_width
-        let (cl, cw) = ag_column(width, 240.0)
+        let (cl, cw) = if address { (0.0, width) } else { ag_column(width, 240.0) }
         let expected = if address { ag_palette_w(cw) } else { size.2 }
         let left = if address { cl + (cw - expected) / 2.0 } else { size.3 }
         debug_assert(address || (left + expected / 2.0 - (cl + cw / 2.0)).abs() < 0.1, "\{mode} at \{width}: the search shares the column's center")
@@ -52,14 +52,14 @@ test "Address panel, command and tab search all center on the page column" {
   })
 }
 
-test "Cmd+T palette: its center is the page column's beside a left sidebar, a right icon rail, none, and in a narrow window" {
+test "Cmd+T palette: its center is the whole window's beside a left sidebar, a right icon rail, none, and in a narrow window (Arc)" {
   with_zan_test_globals(fn() {
-    // (window, snapshot, column left, column width)
+    // (window, snapshot, column left, column width): the whole window whatever the sidebar does
     let cases = [
-      (1280.0, "\"sidebarWidth\":240", 240.0, 1040.0),
-      (960.0, "\"sidebarWidth\":240", 240.0, 720.0),
-      (1280.0, "\"sidebarWidth\":60,\"sidebarMode\":\"icon_rail\",\"sidebarSide\":\"right\"", 240.0, 1040.0),
-      (1280.0, "\"sidebarWidth\":60,\"sidebarMode\":\"icon_rail\",\"sidebarSide\":\"left\"", 240.0, 1040.0),
+      (1280.0, "\"sidebarWidth\":240", 0.0, 1280.0),
+      (960.0, "\"sidebarWidth\":240", 0.0, 960.0),
+      (1280.0, "\"sidebarWidth\":60,\"sidebarMode\":\"icon_rail\",\"sidebarSide\":\"right\"", 0.0, 1280.0),
+      (1280.0, "\"sidebarWidth\":60,\"sidebarMode\":\"icon_rail\",\"sidebarSide\":\"left\"", 0.0, 1280.0),
       (1280.0, "\"sidebarWidth\":0", 0.0, 1280.0),
       (700.0, "\"sidebarWidth\":240", 0.0, 700.0),
     ]

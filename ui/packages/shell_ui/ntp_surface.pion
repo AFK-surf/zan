@@ -1,42 +1,19 @@
 ///| Arc-style Blank Page / New Tab Page surface (pure Pion + Invar GPU, zero WebUI / zero Chrome NTP).
 ///|
-///| Renders a serene Space-tinted frosted ambient canvas with the unified centered command/URL panel
-///| ("Search or Enter URL…", open tabs with "Switch to Tab →", Space-accent selected row, and utility footer).
+///| Renders only the Space-tinted ambient canvas, as Arc's empty window: no field of its own. The New Tab palette
+///| (Cmd+T, centered on the whole window) is opened by hand over it, from the overlay.
 
-import "lg"
-import "proto"
 import "signals"
-import "ui"
 import "view"
 
-///| Golden vertical anchor for the floating command bar on a blank page: centered horizontally and
-///| lifted slightly above vertical midpoint so the list breathes naturally below.
-pub fn shell_ntp_panel_top(window_h : Double) -> Double {
-  let h = if window_h > 0.0 { window_h } else { 720.0 }
-  let min_top = if h < 360.0 { SP_16 } else { 48.0 }
-  let raw = (h - 340.0) * 0.42
-  if raw < min_top {
-    min_top
-  } else if raw > 240.0 {
-    240.0
-  } else {
-    raw
-  }
-}
-
-///| Builds the full-canvas Arc-style Blank Page / New Tab Page surface.
+///| Builds the full-canvas Arc-style Blank Page / New Tab Page surface: the frame's ground, dragging the window.
 ///| - `window_frame`: given this canvas's laid size, where it starts in the window and the window's size (left, top,
 ///|   width, height), so the frame's full-window paper or Space gradient and grain run on under it as one surface
 ///|   (`build_space_theme_ground`'s `window_frame`, as the sidebar and the host's frame strip draw them).
-///| - `card_hidden`: when true (e.g. a window modal overlay is open above this blank page), unmounts the floating
-///|   command card (`anchor_wrap`) immediately while keeping the full-window Paper/Space/Obsidian canvas mounted.
 pub fn build_ntp_surface(
   root : view::View,
   model : ShellModel,
-  emit : (ShellIntent) -> Unit,
   window_frame~ : (Double, Double) -> (Double, Double, Double, Double) = fn(w, h) { (SP_8, SP_8, w + SP_16, h + SP_16) },
-  card_hidden~ : () -> Bool = fn() { false },
-  on_drag_around~ : Option[(Double, Double, Double, Double, Double, Double) -> Unit] = None,
 ) -> Unit {
   let model = shell_model_with_space_mode(model)
   let built : signals::Ref[Bool] = signals::ref_new(false)
@@ -62,185 +39,10 @@ pub fn build_ntp_surface(
   )
   built.v = true
 
-  // Empty ambient canvas outside the floating command bar drags the browser window natively.
+  // The whole empty canvas drags the browser window natively.
   let _ = root.box(fn(drag_bg : view::View) -> Unit {
     let _ = drag_bg
     .over(view::Live::Is(true), edges=(Some(SP_0), Some(SP_0), Some(SP_0), Some(SP_0)))
     .moves_window(view::Live::Is(true))
-  })
-
-  // Centered floating Arc command/URL card (unified with open-window Cmd+T palette geometry & look).
-  let pal_w = fn() -> Double {
-    let w = root.window_w()
-    shell_centered_palette_w(if w > 0.0 { w } else { 960.0 })
-  }
-  let pal_left = fn() -> Double {
-    let w = root.window_w()
-    shell_centered_palette_left(SP_0, if w > 0.0 { w } else { 960.0 })
-  }
-  let pal_top = fn() -> Double { shell_palette_top(root.window_h()) }
-  let has_rows = fn() -> Bool {
-    let s = model.omnibox_suggest()
-    s.open && s.items.length() > 0
-  }
-  let hints_open = signals::signal(false)
-
-  // Only geometry crosses the card's lifetime. The node owns its layout
-  // observer and the canvas owns the size/visibility subscription.
-  let exclusion = signals::signal((0.0, 0.0, 0.0, 0.0))
-  match on_drag_around {
-    Some(report) => root.reacts(fn() {
-      let size = root.laid_size_told().unwrap_or((0.0, 0.0))
-      (size, if card_hidden() { (0.0, 0.0, 0.0, 0.0) } else { exclusion.get() })
-    }, fn(state) {
-      let (size, rect) = state
-      let (vw, vh) = size
-      let (x, y, w, h) = rect
-      report(vw, vh, x, y, w, h)
-    })
-    None => ()
-  }
-
-  root.show(fn() { !card_hidden() }, at_once=true, fn(anchor_wrap : view::View) -> Unit {
-    let _ = anchor_wrap
-    .over(view::Live::Is(true), edges=(Some(SP_0), Some(SP_0), None, None))
-    .margin(view::Live::By(fn() { (pal_left(), pal_top(), SP_0, SP_0) }))
-    .width(view::Live::By(fn() { Some(pal_w()) }))
-
-    if on_drag_around is Some(_) {
-      let _ = anchor_wrap.on_layout(fn(x, y, w, h) { exclusion.set((x, y, w, h)) })
-    }
-
-    let _ = shell_palette_panel(
-      anchor_wrap,
-      pal_w,
-      rests=fn() { (pal_left(), pal_top()) },
-      radius=SHELL_PALETTE_CENTERED_RADIUS,
-      frosted=true,
-      dark_by=model.dark,
-      outer=fn(glass : view::View) -> Unit {
-        let _ = glass
-        .moves_window(view::Live::Is(false))
-        .says(view::Live::Is(Some(view::said(view::Role::Region, label="Command Bar"))))
-      },
-      fn(panel : view::View) -> Unit {
-        let _ = panel
-        .on_key(fn(k : view::Key) -> Bool {
-          if k.code == ui::key_escape && k.mods == 0 {
-            if model.omnibox_field.composing() {
-              let caret = model.omnibox_field.caret()
-              model.omnibox_field.set(model.omnibox_field.text())
-              model.omnibox_field.set_selection(caret, caret)
-              return true
-            }
-            emit(ShellIntent::OmniboxEscape)
-            return true
-          }
-          if model.omnibox_field.composing() {
-            return false
-          }
-          if !model.omnibox_field.focused() {
-            return false
-          }
-          if k.code == proto::KEY_DOWN && k.mods == 0 && model.omnibox_suggest().open {
-            emit(ShellIntent::OmniboxMoveSelection(1))
-            return true
-          }
-          if k.code == proto::KEY_UP && k.mods == 0 && model.omnibox_suggest().open {
-            emit(ShellIntent::OmniboxMoveSelection(-1))
-            return true
-          }
-          false
-        })
-
-        let _ = panel.box(fn(card : view::View) -> Unit {
-          let _ = card.gap(view::Live::Is(SP_0)).clips(view::Live::Is(true))
-          let _ = card.box(fn(edit_host : view::View) -> Unit {
-            let _ = edit_host.rigid()
-            shell_palette_field_row(
-              edit_host,
-              model.omnibox_field,
-              PALETTE_PLACEHOLDER,
-              "Search or Enter URL",
-              fn() { hints_open.get() },
-              fn() { hints_open.set(!hints_open.untracked()) },
-              edited=fn(q : String) -> Unit { emit(ShellIntent::OmniboxEdit(q)) },
-              submitted=fn(q : String) -> Unit { emit(ShellIntent::OmniboxSubmit(q)) },
-              leading_host=fn() -> String { model.omnibox_field.text().trim() },
-              scope_by=model.favicon_scope,
-              dark_by=model.dark,
-            )
-          })
-
-          card.show(has_rows, fn(rows_wrap : view::View) -> Unit {
-            let list_scroll = view::Scroll::new()
-            let max_h = fn() -> Double {
-              shell_palette_rows_max_h(root.window_h(), hints_open.get())
-            }
-            let _ = rows_wrap
-            .max_height(view::Live::By(fn() { Some(max_h()) }))
-            .clips(view::Live::Is(true))
-            .rigid()
-            shell_palette_rule(rows_wrap, dark_by=model.dark)
-            rows_wrap.reacts(
-              fn() { (model.omnibox_suggest().selected, root.window_h(), hints_open.get()) },
-              fn(st : (Int, Double, Bool)) -> Unit {
-                let (sel, _wh, _hints) = st
-                shell_palette_scroll_into_view(list_scroll, sel, max_h(), SP_0)
-              },
-              at_start=true,
-            )
-            let _ = shell_scroll_box(rows_wrap, scroll=list_scroll, dark_by=model.dark, fn(rows : view::View) -> Unit {
-              let _ = rows.gap(view::Live::Is(SP_4)).padding(view::Live::Is((SP_16, SP_0, SP_16, SP_16)))
-              rows.each(
-                fn() -> Array[ShellOmniboxRow] { palette_rows(model.omnibox_suggest().items) },
-                fn(r : ShellOmniboxRow) -> String { r.key },
-                fn(slot : view::View, row_sig : signals::Signal[ShellOmniboxRow]) -> Unit {
-                  let row_sel = signals::computed(fn(_prev) -> Bool {
-                    model.omnibox_suggest().selected == row_sig.get().idx
-                  })
-                  let is_sel = fn() -> Bool { row_sel.get() }
-                  let icon = fn() -> String { row_sig.get().icon_name }
-                  let kind = fn() -> proto::OmniSuggestCategory { row_sig.get().kind }
-                  let is_tab = fn() -> Bool { kind() is proto::OmniSuggestCategory::SwitchTab }
-                  let is_glyph = fn() -> Bool { !omnibox_row_shows_site(row_sig.get(), ns=(model.favicon_scope)()) }
-                  let row_v = shell_palette_row(
-                    slot,
-                    model,
-                    PaletteRowSpec::{
-                      label: fn() { row_sig.get().title },
-                      title: fn() { row_sig.get().title },
-                      detail: fn() {
-                        if is_tab() || is_glyph() { "" } else { let (host, rest) = shell_url_parts(row_sig.get().subtitle); let shown = host + rest; if shown == "" { "" } else { "— " + shown } }
-                      },
-                      action: fn() { omnibox_row_action(row_sig.get(), is_sel()) },
-                      hint: fn() { if kind() is proto::OmniSuggestCategory::Action { row_sig.get().subtitle } else { "" } },
-                      leading: fn(lead : view::View, selected : () -> Bool) -> Unit {
-                        lead.show(is_glyph, at_once=true, fn(g : view::View) -> Unit {
-                          shell_palette_glyph(g, icon, selected, dark_by=model.dark)
-                        })
-                        lead.show(fn() { !is_glyph() }, at_once=true, fn(s : view::View) -> Unit {
-                          let _ = shell_favicon_tile(s, fn() { row_sig.get().url }, size=SP_24, scope_by=model.favicon_scope, alone=false, dark_by=model.dark)
-                        })
-                      },
-                    },
-                    is_sel,
-                    fn() { emit(ShellIntent::OmniboxSelectIndex(row_sig.untracked().idx)) },
-                    fn() { emit(ShellIntent::OmniboxHoverIndex(row_sig.untracked().idx)) },
-                    radius=SP_6,
-                  )
-                  let _ = row_v.focusable(view::Live::Is(true), keys=view::focus_enter | view::focus_space, tab=false)
-                },
-                at_once=true,
-              )
-            })
-          })
-
-          card.show(fn() { hints_open.get() }, at_once=true, fn(h : view::View) -> Unit {
-            shell_palette_hints(h, "Open", dark_by=model.dark)
-          })
-        })
-      },
-    )
   })
 }
