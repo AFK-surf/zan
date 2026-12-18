@@ -664,8 +664,15 @@ def check_sidebar_actions(exe, lib):
 def case_drag_before(browser):
     original = only_page(browser)["targetId"]
     row2_url = layout.probe_url("Row 2")
-    target = browser.cdp("Target.createTarget", url=row2_url, background=True)["targetId"]
+    # Create Row 2 in the foreground so macOS does not throttle a newly spawned
+    # background renderer before the data: navigation commits, then reactivate Row 1.
+    target = browser.cdp("Target.createTarget", url=row2_url)["targetId"]
     session = browser.cdp("Target.attachToTarget", targetId=original, flatten=True)["sessionId"]
+
+    def dump_diagnostics():
+        pages = [(t["targetId"], t["title"], t["url"])
+                 for t in browser.cdp("Target.getTargets")["targetInfos"] if t["type"] == "page"]
+        print("case_drag_before diagnostics:", browser.desktop.diagnostics(), "pages:", pages, flush=True)
 
     def row2_committed():
         for info in browser.cdp("Target.getTargets")["targetInfos"]:
@@ -673,7 +680,17 @@ def case_drag_before(browser):
                 return info["title"] == "Row 2" and info["url"] == row2_url
         return False
 
-    until("Row 2 target committed", row2_committed, browser.proc)
+    def row1_active():
+        return browser.cdp("Runtime.evaluate", session=session,
+                           expression="document.hidden")["result"].get("value") is False
+
+    try:
+        until("Row 2 target committed", row2_committed, browser.proc)
+        browser.cdp("Target.activateTarget", targetId=original)
+        until("Row 1 reactivated", row1_active, browser.proc)
+    except Exception:
+        dump_diagnostics()
+        raise
 
     def row_if_ready(label, fraction=.5):
         matches = browser.desktop.sidebar_buttons(label)
@@ -701,9 +718,7 @@ def case_drag_before(browser):
     try:
         start, end = until("inactive Row 2 below Row 1", settled, browser.proc)
     except Exception:
-        pages = [(t["targetId"], t["title"], t["url"])
-                 for t in browser.cdp("Target.getTargets")["targetInfos"] if t["type"] == "page"]
-        print("case_drag_before diagnostics:", browser.desktop.diagnostics(), "pages:", pages, flush=True)
+        dump_diagnostics()
         raise
     with TRACE.input(browser, "case_drag_before", "virtual-top", "Button", "Row 2", until,
                      action="drag-before:Row 1"):
