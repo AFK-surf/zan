@@ -24,11 +24,13 @@ inline constexpr float kZanAuraCornerClipMargin = 4.0f;
 // smallest step that holds at 125%, 150% and 175%. A 1 DIP step lands the arc
 // 0.5 px off the web edge at 150%.
 inline constexpr int kZanInsetPieceGrid = 4;
-// Card shadow: CSS `0 3px 8px` (blur 8px is a Gaussian sigma of 4), drawn in
-// the frame gutter around the web card.
+// Card shadow: CSS `0 1px 6px` (blur 6px is a Gaussian sigma of 3), drawn in
+// the frame gutter around the web card. Measured on Arc 1.170 (light Space,
+// 2x): the frame is darkened 11.6% beside the card, 7.8% above it and 14.3%
+// below it, and is back to its own colour 7 DIP out.
 inline constexpr int kZanCardShadowReach = 8;
-inline constexpr int kZanCardShadowOffsetY = 3;
-inline constexpr float kZanCardShadowSigma = 4.0f;
+inline constexpr int kZanCardShadowOffsetY = 1;
+inline constexpr float kZanCardShadowSigma = 3.0f;
 inline constexpr int kZanCardShadowAlphaOnLight = 61;  // 0.24
 inline constexpr int kZanCardShadowAlphaOnDark = 102;  // 0.40
 // View IDs of the card's top-left and top-right corner tiles. A bar that
@@ -83,18 +85,31 @@ struct CornerMaskTileSpec {
   float radius = 0.0f;
 };
 
-// Only single-pane non-fullscreen Aura windows with a solid frame backdrop use
-// the corner mask and card shadow. Split View already renders Chromium's
-// anti-aliased ContentsContainerOutline with 5 DIP inner padding + mini-toolbar,
-// and macOS uses native CoreAnimation anti-aliased CALayer corner radii.
+// Single-pane non-fullscreen windows with a solid frame backdrop draw the card
+// shadow around the web card, on every platform. Split View already renders
+// Chromium's anti-aliased ContentsContainerOutline with 5 DIP inner padding +
+// mini-toolbar.
+inline constexpr bool ShouldUseInsetCardShadow(bool shell_enabled,
+                                               bool is_normal_type,
+                                               bool is_fullscreen,
+                                               bool is_in_split,
+                                               bool has_solid_frame_color) {
+  return shell_enabled && is_normal_type && !is_fullscreen && !is_in_split &&
+         has_solid_frame_color;
+}
+
+// Only Aura also repaints the frame over the card's corners (the corner mask):
+// macOS uses native CoreAnimation anti-aliased CALayer corner radii, and its
+// pieces carry the shadow alone.
 inline constexpr bool ShouldUseInsetCornerMask(bool shell_enabled,
                                                bool is_normal_type,
                                                bool is_fullscreen,
                                                bool is_in_split,
                                                bool has_solid_frame_color,
                                                bool is_aura_platform) {
-  return shell_enabled && is_normal_type && !is_fullscreen && !is_in_split &&
-         has_solid_frame_color && is_aura_platform;
+  return ShouldUseInsetCardShadow(shell_enabled, is_normal_type, is_fullscreen,
+                                  is_in_split, has_solid_frame_color) &&
+         is_aura_platform;
 }
 
 inline constexpr float ComputeHardwareClipRadius(float visual_radius,
@@ -297,8 +312,41 @@ inline InsetCardEdges SnapCardToDevicePixels(const InsetRect& card_in_piece,
       static_cast<float>(right / s), static_cast<float>(bottom / s)};
 }
 
+// The card's shadow in a strip that lies against the card's side outside
+// MultiContentsView (the sidebar's resize strip while the docked sidebar claims
+// the frame gap). `strip` is the strip's own local rect and `card` the card as
+// painted, in the strip's coordinates. The piece spans the strip's width beside
+// the card, one shadow reach past the card's top and bottom. A strip the card
+// does not touch (the sidebar floating over the page, or a frame gap between
+// them, which carries the card's own left strip) has no piece.
+inline CornerMaskTileSpec ComputeCardSideShadowPiece(const InsetRect& strip,
+                                                     const InsetRect& card,
+                                                     float radius,
+                                                     bool is_rtl) {
+  CornerMaskTileSpec spec;
+  if (strip.empty() || card.empty() || radius <= 0.0f ||
+      (card.x != strip.right() && card.right() != strip.x)) {
+    return spec;
+  }
+  const int top = std::max(strip.y, card.y - kZanCardShadowReach);
+  const int bottom = std::min(strip.bottom(), card.bottom() + kZanCardShadowReach);
+  if (bottom <= top) {
+    return spec;
+  }
+  spec.visible = true;
+  spec.bounds_in_host = InsetRect{strip.x, top, strip.w, bottom - top};
+  // A piece stores the card in logical coordinates and mirrors it to paint.
+  spec.container_in_tile = MirrorContainerInTileForPaint(
+      strip.w, InsetRect{card.x - strip.x, card.y - top, card.w, card.h},
+      is_rtl);
+  spec.radius = std::min(
+      radius,
+      std::min(static_cast<float>(card.w), static_cast<float>(card.h)) * 0.5f);
+  return spec;
+}
+
 // How far a bar cutout tile reaches below the bar. The card's side shadow
-// (sigma 4, offset 3) is within 1/255 of its steady value 24 DIP below the
+// (sigma 3, offset 1) is within 1/255 of its steady value 24 DIP below the
 // card's top, so the tile's bottom edge meets the card's own side strip with
 // no visible step.
 inline constexpr int kZanBarCutoutDrop = 24;

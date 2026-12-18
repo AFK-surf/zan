@@ -23,10 +23,11 @@ namespace zan {
 class ZanCornerMaskView;
 
 // Manages the 8 LAYER_TEXTURED pieces drawn around the single active web pane
-// of MultiContentsView (above the pane, below LensOverlay): 4 corner tiles that
-// paint the frame colour outside the card's rounded corner, and 4 gutter strips
-// between them. All 8 carry the card shadow. They are click-through, invisible
-// to accessibility, and repaint only on resize or Space/theme colour change.
+// of MultiContentsView (above the pane, below LensOverlay): 4 corner tiles and
+// 4 gutter strips between them. All 8 carry the card shadow; on Aura the corner
+// tiles also paint the frame colour outside the card's rounded corner. They are
+// click-through, invisible to accessibility, and repaint only on resize or
+// Space/theme colour change.
 //
 // Observe both views so the pieces and the bar cutout disappear as soon as
 // the empty backdrop appears, even if the layout is unchanged.
@@ -44,7 +45,9 @@ class ZanInsetCornerMasks : public views::ViewObserver {
   // Adds the 8 child views to `host`. Must be called in
   // MultiContentsView's constructor after contents_container_views_ and before
   // lens_overlay_view_ so z-order sits above web panes and below LensOverlay.
-  void AttachToHost(views::View* host);
+  // `masks_corners`: the corner tiles also repaint the frame outside the
+  // card's rounded corner (Aura); otherwise every piece is shadow alone.
+  void AttachToHost(views::View* host, bool masks_corners);
 
   void SetEmptyCanvasView(views::View* empty_canvas);
 
@@ -94,6 +97,13 @@ class ZanInsetCornerMasks : public views::ViewObserver {
   // Corners first (InsetCorner order), then edges (InsetEdge order).
   std::array<raw_ptr<ZanCornerMaskView>, kPieceCount> pieces_{};
 };
+
+// Adds the card's shadow to `strip`, a view that lies against the card's side
+// outside MultiContentsView (the sidebar's resize strip beside the card while
+// the docked sidebar claims the frame gap). The returned child is owned by
+// `strip`, is left out of its layout, and shows only while the card is drawn
+// and touches the strip.
+views::View* AddCardSideShadow(views::View* strip);
 
 // Redraws the web card's top edge under a bar that slides over it, so the card
 // keeps its rounded corners and its shadow where it now meets the bar: two

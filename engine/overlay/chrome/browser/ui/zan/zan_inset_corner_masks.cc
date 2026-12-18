@@ -3,16 +3,22 @@
 #include <algorithm>
 #include <memory>
 #include <string_view>
+#include <utility>
 
+#include "base/functional/bind.h"
+#include "base/functional/callback.h"
 #include "base/i18n/rtl.h"
 #include "cc/paint/draw_looper.h"
 #include "cc/paint/paint_canvas.h"
 #include "cc/paint/paint_flags.h"
+#include "cc/paint/paint_shader.h"
+#include "third_party/skia/include/core/SkBlendMode.h"
 #include "chrome/browser/ui/zan/zan_frame_theme_view.h"
 #include "third_party/skia/include/core/SkClipOp.h"
 #include "third_party/skia/include/core/SkPoint.h"
 #include "third_party/skia/include/core/SkRRect.h"
 #include "third_party/skia/include/core/SkRect.h"
+#include "third_party/skia/include/core/SkTileMode.h"
 #include "ui/base/metadata/metadata_header_macros.h"
 #include "ui/base/metadata/metadata_impl_macros.h"
 #include "ui/base/metadata/metadata_types.h"
@@ -22,6 +28,7 @@
 #include "ui/gfx/scoped_canvas.h"
 #include "ui/views/accessibility/view_accessibility.h"
 #include "ui/views/view.h"
+#include "ui/views/view_class_properties.h"
 #include "ui/views/view_utils.h"
 #include "ui/views/widget/widget.h"
 
@@ -79,7 +86,11 @@ class ZanCornerMaskView : public views::View {
   METADATA_HEADER(ZanCornerMaskView, views::View)
 
  public:
-  explicit ZanCornerMaskView(bool fills_frame) : fills_frame_(fills_frame) {
+  // `fills_frame`: also paints the frame outside the card's rounded corner
+  // (an Aura corner tile). `fades_out`: the shadow runs out linearly across the
+  // piece's width, away from the card (a strip narrower than the shadow).
+  explicit ZanCornerMaskView(bool fills_frame, bool fades_out = false)
+      : fills_frame_(fills_frame), fades_out_(fades_out) {
     SetPaintToLayer(ui::LAYER_TEXTURED);
     layer()->SetFillsBoundsOpaquely(false);
     SetCanProcessEventsWithinSubtree(false);
@@ -101,6 +112,7 @@ class ZanCornerMaskView : public views::View {
     container_in_tile_ = container_in_tile;
     radius_ = radius;
     SchedulePaint();
+    NotifyCardChanged();
   }
 
   void SetContentHidden(bool hidden) {
@@ -112,6 +124,7 @@ class ZanCornerMaskView : public views::View {
     if (cutout_) {
       cutout_->OnCardContentChanged();
     }
+    NotifyCardChanged();
   }
 
   // Columns of this piece, in device pixels from its origin, that may be
@@ -130,9 +143,15 @@ class ZanCornerMaskView : public views::View {
   // The bar cutout that copies this tile, told when the page is hidden or
   // shown: neither moves the tile nor changes its visibility.
   void set_cutout(ZanBarCardCutout* cutout) { cutout_ = cutout; }
+  // Run when the card this tile draws moves, changes colour, or is hidden or
+  // shown, none of which need move the tile itself.
+  void set_on_card_changed(base::RepeatingClosure on_card_changed) {
+    on_card_changed_ = std::move(on_card_changed);
+  }
 
   const InsetRect& container_in_tile() const { return container_in_tile_; }
   float radius() const { return radius_; }
+  SkColor color() const { return color_; }
 
   void SetColor(SkColor color) {
     if (color_ == color) {
@@ -142,6 +161,7 @@ class ZanCornerMaskView : public views::View {
     if (GetVisible()) {
       SchedulePaint();
     }
+    NotifyCardChanged();
   }
 
   void SetFrameTheme(std::optional<FrameThemeSpec> theme) {
@@ -243,15 +263,42 @@ class ZanCornerMaskView : public views::View {
     flags.setColor(SK_ColorBLACK);
     flags.setLooper(looper.Detach());
     sk_canvas->drawRRect(card, flags);
+
+    if (fades_out_) {
+      // Keep all of the shadow at the card's side of the piece and none of it
+      // at the far side, so it ends without a step where the piece does.
+      const bool card_on_right = card_rect.x >= w;
+      const SkPoint ends[2] = {
+          SkPoint::Make(0.0f, 0.0f),
+          SkPoint::Make(static_cast<SkScalar>(w), 0.0f)};
+      const SkColor4f keep[2] = {
+          card_on_right ? SkColors::kTransparent : SkColors::kBlack,
+          card_on_right ? SkColors::kBlack : SkColors::kTransparent};
+      cc::PaintFlags fade;
+      fade.setBlendMode(SkBlendMode::kDstIn);
+      fade.setShader(cc::PaintShader::MakeLinearGradient(
+          ends, keep, nullptr, 2, SkTileMode::kClamp));
+      sk_canvas->drawRect(
+          SkRect::MakeWH(static_cast<SkScalar>(w), static_cast<SkScalar>(h)),
+          fade);
+    }
   }
 
  private:
+  void NotifyCardChanged() {
+    if (on_card_changed_) {
+      on_card_changed_.Run();
+    }
+  }
+
   const bool fills_frame_;
+  const bool fades_out_;
   bool content_hidden_ = false;
   // No limit while empty.
   int first_px_ = 0;
   int end_px_ = 0;
   raw_ptr<ZanBarCardCutout> cutout_ = nullptr;
+  base::RepeatingClosure on_card_changed_;
   SkColor color_ = SK_ColorTRANSPARENT;
   std::optional<FrameThemeSpec> theme_;
   gfx::Point last_paint_origin_;
@@ -264,16 +311,139 @@ class ZanCornerMaskView : public views::View {
 BEGIN_METADATA(ZanCornerMaskView)
 END_METADATA
 
+// The card's shadow in a strip that lies against the card's side but belongs
+// to another view: the sidebar's resize strip, when the docked sidebar has
+// claimed the frame gap and MultiContentsView has no gutter of its own there.
+// A child of that strip, outside its layout. Where the card is, and whether
+// it is drawn at all, is read from the card's own top-left tile. The strip is
+// narrower than the shadow, so the shadow fades out across it.
+class ZanCardSideShadowView : public ZanCornerMaskView,
+                              public views::ViewObserver {
+  METADATA_HEADER(ZanCardSideShadowView, ZanCornerMaskView)
+
+ public:
+  ZanCardSideShadowView()
+      : ZanCornerMaskView(/*fills_frame=*/false, /*fades_out=*/true) {
+    SetProperty(views::kViewIgnoredByLayoutKey, true);
+  }
+  ZanCardSideShadowView(const ZanCardSideShadowView&) = delete;
+  ZanCardSideShadowView& operator=(const ZanCardSideShadowView&) = delete;
+  ~ZanCardSideShadowView() override { Watch(nullptr); }
+
+  // views::View:
+  void AddedToWidget() override {
+    if (parent() && !strip_observation_.IsObserving()) {
+      strip_observation_.Observe(parent());
+    }
+    Place();
+  }
+  void RemovedFromWidget() override {
+    strip_observation_.Reset();
+    Watch(nullptr);
+  }
+
+  // views::ViewObserver:
+  void OnViewBoundsChanged(views::View* /*observed_view*/) override {
+    Place();
+  }
+  void OnViewVisibilityChanged(views::View* observed_view,
+                               views::View* /*starting_view*/,
+                               bool /*visible*/) override {
+    if (observed_view == card_tile_) {
+      Place();
+    }
+  }
+  void OnViewIsDeleting(views::View* observed_view) override {
+    if (strip_observation_.GetSource() == observed_view) {
+      strip_observation_.Reset();
+    }
+    if (card_tile_ == observed_view) {
+      // Told from View's own destructor: the tile's members are already gone,
+      // so only the observer list is touched.
+      card_tile_ = nullptr;
+      observed_view->RemoveObserver(this);
+      Place();
+    }
+  }
+
+ private:
+  void Watch(ZanCornerMaskView* card_tile) {
+    if (card_tile_ == card_tile) {
+      return;
+    }
+    if (card_tile_) {
+      card_tile_->set_on_card_changed(base::RepeatingClosure());
+      card_tile_->RemoveObserver(this);
+    }
+    card_tile_ = card_tile;
+    if (card_tile_) {
+      card_tile_->AddObserver(this);
+      card_tile_->set_on_card_changed(base::BindRepeating(
+          &ZanCardSideShadowView::Place, base::Unretained(this)));
+    }
+  }
+
+  void Place() {
+    views::View* strip = parent();
+    if (!card_tile_ && GetWidget()) {
+      Watch(views::AsViewClass<ZanCornerMaskView>(
+          GetWidget()->GetRootView()->GetViewByID(kZanInsetTopLeftTileViewId)));
+    }
+    gfx::Rect bounds;
+    InsetRect card_in_piece{};
+    float radius = 0.0f;
+    const bool card_drawn = strip && card_tile_ && card_tile_->GetVisible() &&
+                            !card_tile_->content_hidden() &&
+                            card_tile_->parent();
+    if (card_drawn) {
+      const views::View* host = card_tile_->parent();
+      const InsetRect& in_tile = card_tile_->container_in_tile();
+      const gfx::Rect card = views::View::ConvertRectToTarget(
+          host, strip,
+          host->GetMirroredRect(gfx::Rect(card_tile_->x() + in_tile.x,
+                                          card_tile_->y() + in_tile.y,
+                                          in_tile.w, in_tile.h)));
+      const CornerMaskTileSpec spec = ComputeCardSideShadowPiece(
+          InsetRect{0, 0, strip->width(), strip->height()}, ToInsetRect(card),
+          card_tile_->radius(), base::i18n::IsRTL());
+      if (spec.visible) {
+        bounds = ToGfxRect(spec.bounds_in_host);
+        card_in_piece = spec.container_in_tile;
+        radius = spec.radius;
+      }
+    }
+    SetBoundsRect(bounds);
+    UpdatePaintState(card_tile_ ? card_tile_->color() : SK_ColorTRANSPARENT,
+                     card_in_piece, radius);
+    SetVisible(radius > 0.0f);
+  }
+
+  base::ScopedObservation<views::View, views::ViewObserver>
+      strip_observation_{this};
+  raw_ptr<ZanCornerMaskView> card_tile_ = nullptr;
+};
+
+BEGIN_METADATA(ZanCardSideShadowView)
+END_METADATA
+
+views::View* AddCardSideShadow(views::View* strip) {
+  // Below the strip's own children: the resize bar is drawn over the shadow.
+  return strip ? strip->AddChildViewAt(
+                     std::make_unique<ZanCardSideShadowView>(), 0)
+               : nullptr;
+}
+
 ZanInsetCornerMasks::ZanInsetCornerMasks() = default;
 ZanInsetCornerMasks::~ZanInsetCornerMasks() = default;
 
-void ZanInsetCornerMasks::AttachToHost(views::View* host) {
+void ZanInsetCornerMasks::AttachToHost(views::View* host,
+                                       bool masks_corners) {
   if (!host) {
     return;
   }
   for (size_t i = 0; i < kPieceCount; ++i) {
-    pieces_[i] = host->AddChildView(
-        std::make_unique<ZanCornerMaskView>(/*fills_frame=*/i < kCornerCount));
+    pieces_[i] = host->AddChildView(std::make_unique<ZanCornerMaskView>(
+        /*fills_frame=*/masks_corners && i < kCornerCount));
   }
   pieces_[static_cast<size_t>(InsetCorner::kTopLeft)]->SetID(
       kZanInsetTopLeftTileViewId);
