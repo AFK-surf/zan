@@ -153,7 +153,16 @@ gate_dir = os.environ["GATE_DIR"]
 pr_budget_base = os.environ.get("PR_BUDGET_BASE", "")
 
 sys.path.insert(0, os.path.join(root, "ui", "scripts"))
-from cpp_host_harness import linker_flags
+from cpp_host_harness import CAS_DIR_ENV, CAS_PRUNE_ENV, CAS_STATS_ENV, cas_build, cas_prune_unused, cas_summary, linker_flags
+
+# Each compile here and in the *_test.py harnesses counts its outcome in ZAN_CPP_CAS_DIR's CAS (when set) here.
+cas_stats_dir = os.path.join(gate_dir, "cas_stats")
+os.environ[CAS_STATS_ENV] = cas_stats_dir
+
+class CasBuild(list):
+    def __init__(self, cmd, out):
+        super().__init__(cmd)
+        self.out = out
 
 base_cxx = [cxx, *linker_flags(cxx), "-std=c++20", "-Wall", "-Wextra", "-Werror", *san, f"-I{root}/engine/overlay"]
 extra_cc_srcs = {
@@ -187,7 +196,7 @@ for src in cc_tests:
     name = base[:-3]
     out_bin = os.path.join(gate_dir, name)
     srcs = [*extra_cc_srcs.get(base, []), src]
-    tasks.append((name, src, [[*base_cxx, *srcs, "-o", out_bin], [out_bin]], True))
+    tasks.append((name, src, [CasBuild([*base_cxx, *srcs, "-o", out_bin], out_bin), [out_bin]], True))
 for script in py_tests:
     tasks.append((os.path.basename(script)[:-3], script, [[sys.executable, script]], True))
 
@@ -198,19 +207,25 @@ def start_order(item):
 def run_task(item):
     name, cmds, is_unit_test = item
     out_chunks = []
+    def capture(cmd):
+        proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=180)
+        return proc.returncode, proc.stdout or ""
     for cmd in cmds:
         try:
-            proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=180)
+            if isinstance(cmd, CasBuild):
+                rc, out, _ = cas_build(list(cmd), cmd.out, run=capture)
+            else:
+                rc, out = capture(cmd)
         except subprocess.TimeoutExpired as exc:
             if exc.stdout:
                 out_chunks.append(exc.stdout if isinstance(exc.stdout, str) else exc.stdout.decode("utf-8", "replace"))
             label = f"C++20 unit test '{name}'" if is_unit_test else f"offline gate '{name}'"
             out_chunks.append(f"ERROR: {label} timed out after 180s\n")
             return (name, 124, "".join(out_chunks), is_unit_test)
-        if proc.stdout:
-            out_chunks.append(proc.stdout)
-        if proc.returncode != 0:
-            return (name, proc.returncode, "".join(out_chunks), is_unit_test)
+        if out:
+            out_chunks.append(out)
+        if rc != 0:
+            return (name, rc, "".join(out_chunks), is_unit_test)
     return (name, 0, "".join(out_chunks), is_unit_test)
 
 workers = max(1, min(os.cpu_count() or 2, 4))
@@ -234,9 +249,14 @@ for name, rc, output, is_unit_test in results:
         label = f"C++20 unit test '{name}'" if is_unit_test else f"offline gate '{name}'"
         sys.stderr.write(f"ERROR: {label} failed with exit code {rc}\n")
         failed = True
+cas = cas_summary(cas_stats_dir)
 if failed:
+    print(f"CPP20_OFFLINE_TESTS_FAILED ({cas})")
     sys.exit(1)
-print(f"CPP20_OFFLINE_TESTS_OK: {unit_count}/{unit_count} passed (auto-discovered, {workers}-way parallel)")
+if os.environ.get(CAS_DIR_ENV) and os.environ.get(CAS_PRUNE_ENV) == "1":
+    removed_m, removed_b, kept = cas_prune_unused(os.environ[CAS_DIR_ENV], cas_stats_dir)
+    cas += f" pruned={removed_m}/{removed_b} kept={kept / 1048576:.1f}MB"
+print(f"CPP20_OFFLINE_TESTS_OK: {unit_count}/{unit_count} passed (auto-discovered, {workers}-way parallel; {cas})")
 PY
 fi
 if [ "$STEPS" = offline ]; then

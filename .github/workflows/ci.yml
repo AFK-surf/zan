@@ -1458,17 +1458,42 @@ jobs:
           fi
           "$probe/probe"
 
+      # The host tests' compiled binaries (cpp_host_harness.py; every binary still runs), per clang: merge groups
+      # restore only, main saves what its run used when these inputs changed.
+      - name: Identify clang for the C++ test CAS
+        run: echo "CLANG_ID=$(clang++ --version | head -n 1 | tr -cs 'A-Za-z0-9._-' '-' | sed 's/-$//')" >> "$GITHUB_ENV"
+
+      - name: Restore Linux C++ test CAS
+        id: cpp-cas
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ runner.temp }}/zan-cpp-cas
+          key: zan-linux-cpp-cas-v1-${{ runner.arch }}-${{ env.CLANG_ID }}-${{ hashFiles('ui/scripts/**', 'engine/**', 'ui/packages/**', 'ui/deps.env') }}
+          restore-keys: |
+            zan-linux-cpp-cas-v1-${{ runner.arch }}-${{ env.CLANG_ID }}-
+
       - name: Run the offline native UI gates (verify-native-ui.sh --offline-only)
+        env:
+          ZAN_CPP_CAS_DIR: ${{ runner.temp }}/zan-cpp-cas
+          ZAN_CPP_CAS_PRUNE_UNUSED: ${{ github.ref == 'refs/heads/main' && '1' || '' }}
         run: bash ui/scripts/verify-native-ui.sh --offline-only
 
-      # main keeps the newest 2 native-deps snapshots; it runs only after main saved a fresh snapshot.
-      - name: Prune superseded Linux native-deps caches (main keeps 2)
-        if: steps.native-deps-save.outcome == 'success'
+      - name: Save Linux C++ test CAS (main only)
+        id: cpp-cas-save
+        if: github.ref == 'refs/heads/main' && steps.cpp-cas.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ runner.temp }}/zan-cpp-cas
+          key: ${{ steps.cpp-cas.outputs.cache-primary-key }}
+
+      # main keeps the newest 2 snapshots of each; it runs only after main saved a fresh one.
+      - name: Prune superseded Linux native-deps and C++ test caches (main keeps 2)
+        if: steps.native-deps-save.outcome == 'success' || steps.cpp-cas-save.outcome == 'success'
         continue-on-error: true
         timeout-minutes: 1
         env:
           GH_TOKEN: ${{ github.token }}
-        run: sh .github/scripts/ci-prune-caches.sh "$(( $(date +%s) + 50 ))" 2 "zan-native-deps-v1-${RUNNER_OS}-${RUNNER_ARCH}-"
+        run: sh .github/scripts/ci-prune-caches.sh "$(( $(date +%s) + 50 ))" 2 "zan-native-deps-v1-${RUNNER_OS}-${RUNNER_ARCH}-" "zan-linux-cpp-cas-v1-${RUNNER_ARCH}-${CLANG_ID}-"
 
       - name: Check 60s duration target
         if: always()
@@ -1627,6 +1652,18 @@ jobs:
             zan-win-ui-pion-cas-v2-${{ env.WIN_TC_ID }}-${{ steps.deps.outputs.pion_rev }}-
             zan-win-pion-cas-v2-${{ env.WIN_TC_ID }}-${{ steps.deps.outputs.pion_rev }}-
 
+      # The ui/scripts host tests' compiled binaries, content-addressed by cpp_host_harness.py (every binary still
+      # runs; a build is reused only when all it read is unchanged). Merge groups restore only; main saves what its
+      # run used (ZAN_CPP_CAS_PRUNE_UNUSED drops the rest) when these inputs changed.
+      - name: Restore Windows C++ test CAS
+        id: cpp-cas
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ runner.temp }}\zan-cpp-cas
+          key: zan-win-cpp-cas-v1-${{ env.WIN_TC_ID }}-${{ hashFiles('ui/scripts/**', 'engine/**', 'ui/packages/**', 'ui/deps.env') }}
+          restore-keys: |
+            zan-win-cpp-cas-v1-${{ env.WIN_TC_ID }}-
+
       - name: Test, build zan_invar_shell.dll, and run real Win32 child-HWND embed smoke
         shell: cmd
         run: |
@@ -1648,6 +1685,8 @@ jobs:
           set "PION_CACHE_DIR=%RUNNER_TEMP%\pion-cas"
           set "ZAN_BROWSER_CHANGED=${{ needs.changes.outputs.browser }}"
           set "INVENTORY=%RUNNER_TEMP%\zan-inventory-%GITHUB_RUN_ID%-%GITHUB_RUN_ATTEMPT%.tsv"
+          set "ZAN_CPP_CAS_DIR=%RUNNER_TEMP%\zan-cpp-cas"
+          if "${{ github.ref }}"=="refs/heads/main" set "ZAN_CPP_CAS_PRUNE_UNUSED=1"
           mkdir ui\out 2>nul
           python -X utf8 ui/scripts/run_win_ci.py
           if not "%ERRORLEVEL%"=="0" exit /b %ERRORLEVEL%
@@ -1690,15 +1729,23 @@ jobs:
           path: ${{ runner.temp }}\pion-cas
           key: ${{ steps.pion-cas.outputs.cache-primary-key }}
 
+      - name: Save Windows C++ test CAS (main only)
+        id: cpp-cas-save
+        if: github.ref == 'refs/heads/main' && steps.cpp-cas.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ runner.temp }}\zan-cpp-cas
+          key: ${{ steps.cpp-cas.outputs.cache-primary-key }}
+
       # main keeps the newest 2 CAS snapshots of this toolchain; it runs only after main saved a fresh snapshot.
       - name: Prune superseded Windows UI caches (main keeps 2 per prefix)
-        if: steps.native-deps-save.outcome == 'success' || steps.pion-cas-save.outcome == 'success' || steps.central-icons-save.outcome == 'success'
+        if: steps.native-deps-save.outcome == 'success' || steps.pion-cas-save.outcome == 'success' || steps.central-icons-save.outcome == 'success' || steps.cpp-cas-save.outcome == 'success'
         continue-on-error: true
         timeout-minutes: 1
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
-        run: sh .github/scripts/ci-prune-caches.sh "$(( $(date +%s) + 50 ))" 2 "zan-win-ui-pion-cas-v2-${WIN_TC_ID}-" "zan-native-deps-v2-${RUNNER_OS}-${RUNNER_ARCH}-" "zan-central-icons-v1-${RUNNER_OS}-"
+        run: sh .github/scripts/ci-prune-caches.sh "$(( $(date +%s) + 50 ))" 2 "zan-win-ui-pion-cas-v2-${WIN_TC_ID}-" "zan-native-deps-v2-${RUNNER_OS}-${RUNNER_ARCH}-" "zan-central-icons-v1-${RUNNER_OS}-" "zan-win-cpp-cas-v1-${WIN_TC_ID}-"
 
       - name: Check 60s duration target
         if: always()

@@ -3,9 +3,15 @@
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack
+import json
+import os
 from pathlib import Path
+import subprocess
 import sys
 import tempfile
+import time
 from unittest import mock
 
 import cpp_host_harness as harness
@@ -132,13 +138,374 @@ int main(int argc, char**) {
     assert out.strip() == "HARNESS_SELFTEST=42:7:2", out
 
 
+def test_parse_depfile() -> None:
+    unix = "out/x: ui/scripts/a_test.cc \\\n  /usr/include/c++/14/vector engine/overlay/a\\ b.h \\\n  odd$$name.h has\\#hash.h\n"
+    assert harness.parse_depfile(unix) == [
+        "ui/scripts/a_test.cc", "/usr/include/c++/14/vector", "engine/overlay/a b.h", "odd$name.h", "has#hash.h"]
+    # clang on Windows: a drive letter in the target and the prerequisites, spaces escaped, CRLF line ends.
+    win = ("C:\\a\\ui\\out\\x.exe: ui\\scripts\\x_test.cc \\\r\n"
+           "  C:\\Program\\ Files\\LLVM\\lib\\clang\\20\\include\\stddef.h \\\r\n"
+           "  C:\\Program\\ Files\\Microsoft\\ Visual\\ Studio\\2022\\VC\\include\\vector \\\r\n"
+           "  C:/Users/RUNNER~1/AppData/Local/Temp/zan_x/mocks\\base/values.h\r\n")
+    assert harness.parse_depfile(win) == [
+        "ui\\scripts\\x_test.cc",
+        "C:\\Program Files\\LLVM\\lib\\clang\\20\\include\\stddef.h",
+        "C:\\Program Files\\Microsoft Visual Studio\\2022\\VC\\include\\vector",
+        "C:/Users/RUNNER~1/AppData/Local/Temp/zan_x/mocks\\base/values.h",
+    ]
+    assert harness.parse_depfile("x.exe:\n") == []
+    try:
+        harness.parse_depfile("C:\\no\\rule\\here.h")
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("expected ValueError for a depfile with no rule")
+
+
+def _quiet(cmd: list[str]) -> tuple[int, str]:
+    proc = subprocess.run(cmd, capture_output=True, text=True)
+    return proc.returncode, proc.stdout + proc.stderr
+
+
+class _Cas:
+    """A scratch tree with its own CAS and outcome counts, and a compiler command builder."""
+
+    def __init__(self, root: Path) -> None:
+        self.root = root
+        self.cas = root / "cas"
+        self.stats = root / "stats"
+        self.env = {harness.CAS_DIR_ENV: str(self.cas), harness.CAS_STATS_ENV: str(self.stats)}
+        self.cxx = harness.cxx_command(harness.cxx_compiler())
+
+    def write(self, rel: str, text: str) -> Path:
+        p = self.root / rel
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(text, encoding="utf-8")
+        return p
+
+    def cmd(self, *args: str, out: str = "bin/probe") -> tuple[list[str], str]:
+        exe = str(self.root / harness.exe_name(out))
+        Path(exe).parent.mkdir(parents=True, exist_ok=True)
+        return [*self.cxx, "-std=c++20", "-Wall", "-Wextra", "-Werror", *args, "-o", exe], exe
+
+    def scope(self, extra_env: dict[str, str] | None = None) -> ExitStack:
+        """This tree's CAS settings, with the tree standing in for the repository (its -I directories are ours),
+        and none of the outer environment that steers header search (CI sets CPATH for Pion, say)."""
+        stack = ExitStack()
+        stack.enter_context(mock.patch.dict(os.environ, self.env))
+        for k in ("CPATH", *harness._UNCACHED_ENV):
+            os.environ.pop(k, None)  # put back by patch.dict on exit
+        os.environ.update(extra_env or {})
+        stack.enter_context(mock.patch.object(harness, "REPO_ROOT", self.root))
+        return stack
+
+    def build(self, *args: str, out: str = "bin/probe", work: Path | None = None, patch: bool = True,
+              extra_env: dict[str, str] | None = None) -> tuple[str, int]:
+        cmd, exe = self.cmd(*args, out=out)
+        if patch:
+            with self.scope(extra_env):
+                rc, _, kind = harness.cas_build(cmd, exe, work=work, run=_quiet)
+        else:  # the caller entered scope() (never patch process-wide state from several threads)
+            rc, _, kind = harness.cas_build(cmd, exe, work=work, run=_quiet)
+        if rc != 0:
+            return kind, -1
+        return kind, subprocess.run([exe]).returncode
+
+
+def test_cas_build() -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        t = _Cas(Path(tmp))
+        inc = t.root / "inc"
+        t.write("inc/val.h", "#pragma once\nconstexpr int kVal = 3;\n")
+        src = str(t.write("main.cc", '#include "val.h"\nint main() { return kVal; }\n'))
+        args = (f"-I{inc}", src)
+        assert t.build(*args) == ("miss", 3)
+        assert t.build(*args) == ("hit", 3)  # cold, then warm: the binary still runs
+        t.write("inc/val.h", "#pragma once\nconstexpr int kVal = 4;\n")  # a header it read
+        assert t.build(*args) == ("miss", 4)
+        assert t.build(*args) == ("hit", 4)
+        assert t.build("-DUNUSED=1", *args) == ("miss", 4)  # another macro (or flag) is another key
+        assert t.build("-DUNUSED=1", *args) == ("hit", 4)
+
+        # A header that would now be found first, in an earlier -I directory than the one it came from.
+        early = t.root / "early"
+        early.mkdir()
+        shadow_args = (f"-I{early}", f"-I{inc}", src)
+        assert t.build(*shadow_args) == ("miss", 4)
+        assert t.build(*shadow_args) == ("hit", 4)
+        (early / "val.h").write_text("#pragma once\nconstexpr int kVal = 5;\n", encoding="utf-8")
+        assert t.build(*shadow_args) == ("miss", 5)
+
+        # A header that another header includes by a quoted name and that a new file beside it would now replace.
+        t.write("inc/sub/a.h", '#pragma once\n#include "v.h"\n')
+        t.write("inc/v.h", "#pragma once\nconstexpr int kV = 8;\n")
+        nested = str(t.write("nested.cc", "#include <sub/a.h>\nint main() { return kV; }\n"))
+        assert t.build(f"-I{inc}", nested, out="bin/nested") == ("miss", 8)
+        assert t.build(f"-I{inc}", nested, out="bin/nested") == ("hit", 8)
+        t.write("inc/sub/v.h", "#pragma once\nconstexpr int kV = 9;\n")
+        assert t.build(f"-I{inc}", nested, out="bin/nested") == ("miss", 9)
+
+        # A broken manifest (bad JSON, or JSON of the wrong shape), a damaged binary, a dependency that is gone:
+        # never a hit, and the build still works.
+        build = harness._Build(t.cmd(*shadow_args)[0], t.cmd(*shadow_args)[1], None)
+        with t.scope():
+            shadow_key = build.key()
+        latest = Path(harness._manifest_path(str(t.cas), shadow_key))
+        good = json.loads(latest.read_text(encoding="utf-8"))
+        for broken in ("{not json", "null", "[]", '{"schema": 1}'):
+            latest.write_text(broken, encoding="utf-8")
+            assert t.build(*shadow_args) == ("miss", 5), broken
+            # Rewritten whole by that build. (Its binary may differ byte for byte: a PE carries a link time.)
+            again = json.loads(latest.read_text(encoding="utf-8"))
+            assert harness._valid_manifest(again, shadow_key), broken
+            assert (again["deps"], again["probes"]) == (good["deps"], good["probes"]), broken
+            blob_file = t.cas / "v1" / "b" / again["blob"][:2] / again["blob"]
+            assert harness._sha256_file(blob_file) == again["blob"], broken
+            assert t.build(*shadow_args) == ("hit", 5), broken
+        blob_name = json.loads(latest.read_text(encoding="utf-8"))["blob"]
+        blob = t.cas / "v1" / "b" / blob_name[:2] / blob_name
+        blob.write_bytes(blob.read_bytes() + b"x")
+        assert t.build(*shadow_args)[0] == "miss"
+        manifest = json.loads(latest.read_text(encoding="utf-8"))
+        manifest["deps"].append([str(t.root / "gone.h"), "0" * 64])
+        latest.write_text(json.dumps(manifest), encoding="utf-8")
+        assert t.build(*shadow_args) == ("miss", 5)
+        assert t.build(*shadow_args) == ("hit", 5)
+
+        # A build that fails is never kept; one that asks __has_include is never cached.
+        bad = t.write("bad.cc", "int main() { return undefined_name; }\n")
+        assert t.build(str(bad)) == ("fail", -1)
+        assert t.build(str(bad)) == ("fail", -1)
+        probe = t.write("probe.cc", '#if __has_include("later.h")\n#error later\n#endif\nint main() { return 0; }\n')
+        assert t.build(str(probe), out="bin/has") == ("bypass", 0)
+        t.write("later.h", "")
+        assert t.build(str(probe), out="bin/has") == ("fail", -1)
+        t.write("inc/stamp.h", "#pragma once\ninline const char* Stamp() { return __TIME__; }\n")
+        stamp = str(t.write("stamp.cc", '#include "stamp.h"\nint main() { return Stamp()[0] ? 0 : 1; }\n'))
+        assert t.build(f"-I{inc}", stamp, out="bin/stamp") == ("bypass", 0)
+        assert t.build(f"-I{inc}", stamp, out="bin/stamp") == ("bypass", 0)
+
+        # Two sources in one command: a header only the first one reads still counts.
+        t.write("inc/one.h", "#pragma once\nconstexpr int kOne = 1;\n")
+        first = t.write("one.cc", '#include "one.h"\nint one() { return kOne; }\n')
+        second = t.write("two.cc", "int one();\nint main() { return one() + 1; }\n")
+        pair = (f"-I{inc}", str(first), str(second))
+        assert t.build(*pair, out="bin/pair") == ("miss", 2)
+        assert t.build(*pair, out="bin/pair") == ("hit", 2)
+        t.write("inc/one.h", "#pragma once\nconstexpr int kOne = 6;\n")
+        assert t.build(*pair, out="bin/pair") == ("miss", 7)
+
+        counts = harness.cas_stats(t.stats)
+        assert (counts["hit"], counts["miss"], counts["bypass"], counts["fail"]) == (11, 15, 3, 3), counts
+        with mock.patch.dict(os.environ, t.env):
+            assert harness.cas_summary(t.stats) == "cpp_cas hit=11 miss=15 bypass=3 fail=3"
+
+        # Outside what the cache accounts for: linked libraries, objects, other header search flags, an -I directory
+        # outside the repository and the run, environment that adds headers. Built as asked, never kept.
+        outside = tempfile.mkdtemp()
+        try:
+            wl = {"win32": "-Wl,/STACK:1048576", "darwin": "-Wl,-dead_strip"}.get(sys.platform, "-Wl,--as-needed")
+            for extra in (["-L" + str(t.root)], [wl], ["-isystem", str(inc)], [f"-I{outside}"]):
+                assert t.build(*extra, f"-I{inc}", src, out="bin/edge") == ("bypass", 4), extra
+            assert t.build(f"-I{inc}", src, out="bin/edge", extra_env={"CPATH": outside}) == ("bypass", 4)
+        finally:
+            os.rmdir(outside)
+        assert t.build(f"-I{inc}", src, out="bin/edge") == ("hit", 4)
+
+        # CPATH inside the repository (Windows CI points it at the Pion runtime there): cached, and searched for
+        # headers that would shadow a used one like any -I directory.
+        t.write("cpath/b/cp.h", "#pragma once\nconstexpr int kCp = 11;\n")
+        (t.root / "cpath" / "a").mkdir()
+        cp_src = str(t.write("cp.cc", "#include <cp.h>\nint main() { return kCp; }\n"))
+        cpath = {"CPATH": os.pathsep.join([str(t.root / "cpath" / "a"), str(t.root / "cpath" / "b")])}
+        assert t.build(cp_src, out="bin/cp", extra_env=cpath) == ("miss", 11)
+        assert t.build(cp_src, out="bin/cp", extra_env=cpath) == ("hit", 11)
+        t.write("cpath/a/cp.h", "#pragma once\nconstexpr int kCp = 12;\n")
+        assert t.build(cp_src, out="bin/cp", extra_env=cpath) == ("miss", 12)
+
+        # An empty CPATH entry (leading, or two separators in a row) is the working directory: a header that appears
+        # there, ahead of the one used, is a miss too.
+        for n, spell in enumerate((lambda a, b: os.pathsep + b, lambda a, b: a + os.pathsep * 2 + b)):
+            here = t.root / f"cwd{n}"
+            t.write(f"cwd{n}/b/cpe.h", "#pragma once\nconstexpr int kCpe = 21;\n")
+            (here / "a").mkdir()
+            empty_src = str(t.write(f"cwd{n}/sub/cp_empty.cc", "#include <cpe.h>\nint main() { return kCpe; }\n"))
+            env = {"CPATH": spell(str(here / "a"), str(here / "b"))}
+            old_cwd = os.getcwd()
+            os.chdir(here)
+            try:
+                assert t.build(empty_src, out=f"bin/cpe{n}", extra_env=env) == ("miss", 21), n
+                assert t.build(empty_src, out=f"bin/cpe{n}", extra_env=env) == ("hit", 21), n
+                t.write(f"cwd{n}/cpe.h", "#pragma once\nconstexpr int kCpe = 22;\n")
+                assert t.build(empty_src, out=f"bin/cpe{n}", extra_env=env) == ("miss", 22), n
+            finally:
+                os.chdir(old_cwd)
+
+        # The linker is part of what a build is: another one is another key.
+        with mock.patch.dict(os.environ, t.env):
+            with mock.patch.object(harness, "_linker_identity", return_value={"realpath": "ld-a"}):
+                key_a = build.key()
+            with mock.patch.object(harness, "_linker_identity", return_value={"realpath": "ld-b"}):
+                key_b = build.key()
+        assert key_a != key_b
+
+
+def test_cas_admission() -> None:
+    """Every build outside what the cache accounts for runs exactly as asked and is never kept."""
+    with tempfile.TemporaryDirectory() as tmp:
+        t = _Cas(Path(tmp))
+        outside = tempfile.mkdtemp()
+        try:
+            cases = [(["-L" + outside], {}), (["-lm"], {}), (["-Wl,-x"], {}), (["-Xlinker", "-x"], {}),
+                     (["-framework", "Cocoa"], {}), (["lib.a"], {}), (["x.lib"], {}), (["x.o"], {}),
+                     (["-isystem", tmp], {}), (["-idirafter", tmp], {}), (["-iquote", tmp], {}),
+                     (["-include", "x.h"], {}), (["-imacros", "x.h"], {}), ([f"-I{outside}"], {}),
+                     ([], {"CPATH": outside}), ([], {"CPATH": os.pathsep.join([tmp, outside])}),
+                     ([], {"C_INCLUDE_PATH": tmp}), ([], {"CPLUS_INCLUDE_PATH": tmp}), ([], {"LDFLAGS": "-s"}),
+                     ([], {"CLANG_CONFIG_FILE": "x.cfg"})]
+            for extra, env in cases:
+                cmd = ["clang++", "-std=c++20", *extra, str(Path(tmp) / "a.cc"), "-o", str(Path(tmp) / "a")]
+                seen: list[list[str]] = []
+
+                def run(c: list[str]) -> tuple[int, str]:
+                    seen.append(c)
+                    return 0, ""
+
+                with t.scope(env):
+                    assert harness.cas_build(cmd, str(Path(tmp) / "a"), run=run) == (0, "", "bypass"), (extra, env)
+                assert seen == [cmd], (extra, env)  # as asked: no -MD, nothing stored
+            assert not (t.cas / "v1").exists()
+        finally:
+            os.rmdir(outside)
+
+
+def test_cas_scratch_file_names_itself() -> None:
+    """With a scratch directory, a source that prints its own path is never reused from another run's."""
+    with tempfile.TemporaryDirectory() as tmp:
+        t = _Cas(Path(tmp))
+        code = '#include <cstdio>\nint main() { std::printf("%s\\n", __FILE__); return 0; }\n'
+        outs = []
+        with t.scope():
+            for name in ("one", "two"):
+                work = Path(tmp) / name
+                work.mkdir()
+                outs.append(harness.compile_and_run(code, "names_itself", tmp_dir=work, sanitize=False,
+                                                    include_overlay=False, capture_output=True).strip())
+        assert outs[0].startswith(str(Path(tmp) / "one")) and outs[1].startswith(str(Path(tmp) / "two")), outs
+        counts = harness.cas_stats(t.stats)
+        assert (counts["hit"], counts["bypass"]) == (0, 2), counts
+
+
+def test_cas_build_disabled_runs_command_as_is() -> None:
+    seen: list[list[str]] = []
+
+    def run(cmd: list[str]) -> tuple[int, str]:
+        seen.append(cmd)
+        return 0, "built"
+
+    env = {k: v for k, v in os.environ.items() if k != harness.CAS_DIR_ENV}
+    with mock.patch.dict(os.environ, env, clear=True):
+        assert harness.cas_build(["cc", "a.cc", "-o", "a"], "a", run=run) == (0, "built", "bypass")
+        assert harness.cas_summary("unused") == "cpp_cas off"
+    assert seen == [["cc", "a.cc", "-o", "a"]]  # no -MD, nothing else added
+
+
+def test_cas_mock_headers_and_scratch_dirs() -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        t = _Cas(Path(tmp))
+        code = '#include "mock_val.h"\nint main() { return MOCK_VAL; }\n'
+        with t.scope():
+            for value, rc in ((1, 1), (1, 1), (2, 2)):
+                try:
+                    harness.compile_and_run(code, "mock_probe", sanitize=False, include_overlay=False,
+                                            mock_headers={"mock_val.h": f"#define MOCK_VAL {value}\n"})
+                    got = 0
+                except subprocess.CalledProcessError as exc:
+                    got = exc.returncode
+                assert got == rc, (value, got)
+        # Each run had its own scratch directory, and the second still reused the first build; the third mock differed.
+        counts = harness.cas_stats(t.stats)
+        assert (counts["miss"], counts["hit"]) == (2, 1), counts
+
+
+def test_cas_concurrent_writers_and_prune() -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        t = _Cas(Path(tmp))
+        a = str(t.write("a.cc", "int main() { return 0; }\n"))
+        b = str(t.write("b.cc", "int main() { return 0; }\n"))
+        # Four threads build the same thing at once (os.environ set once, outside them).
+        with t.scope():
+            with ThreadPoolExecutor(max_workers=4) as pool:
+                results = list(pool.map(lambda i: t.build(a, out=f"bin/a{i}", patch=False), range(4)))
+        assert all(rc == 0 for _, rc in results), results
+        assert {kind for kind, _ in results} <= {"miss", "hit", "bypass"}, results
+        assert not list(t.cas.rglob("*.tmp"))
+        assert t.build(a, out="bin/a8") == ("hit", 0)
+        assert t.build(b, out="bin/b") == ("miss", 0)
+
+        # One more run that uses only a: pruning after it keeps a's entry and binary and drops b's entry.
+        run = Path(tmp) / "run_stats"
+        t.env[harness.CAS_STATS_ENV] = str(run)
+        assert t.build(a, out="bin/a9") == ("hit", 0)
+        (t.cas / "v1" / "m" / "zz.tmp").parent.mkdir(parents=True, exist_ok=True)
+        (t.cas / "v1" / "m" / "zz.tmp").write_bytes(b"")
+        removed_m, removed_b, kept = harness.cas_prune_unused(t.cas, run)
+        assert (removed_m, kept > 0) == (2, True), (removed_m, removed_b, kept)  # b's manifest and the .tmp
+        assert t.build(a, out="bin/a10") == ("hit", 0)
+        assert t.build(b, out="bin/b2") == ("miss", 0)
+        # No marks (nothing ran, or they could not be read): nothing is deleted.
+        empty = Path(tmp) / "empty"
+        empty.mkdir()
+        assert harness.cas_prune_unused(t.cas, empty) == (0, 0, 0)
+        assert harness.cas_prune_unused(t.cas, Path(tmp) / "missing") == (0, 0, 0)
+        assert t.build(b, out="bin/b3") == ("hit", 0)
+        # A run whose use of an entry could not be noted: nothing is deleted.
+        broken = Path(tmp) / "broken_stats"
+        broken.mkdir()
+        (broken / "used_error").write_bytes(b"")
+        name = next(n for n in os.listdir(run) if n.startswith("used."))
+        (broken / name).write_bytes(b"")
+        assert harness.cas_prune_unused(t.cas, broken) == (0, 0, 0)
+        assert t.build(b, out="bin/b4") == ("hit", 0)
+        # used_error is what a failed mark leaves.
+        with mock.patch.dict(os.environ, {harness.CAS_STATS_ENV: str(Path(tmp) / "marks")}):
+            real_open = open
+
+            def failing_open(path, *a, **k):
+                if os.path.basename(str(path)).startswith("used.") and "a" * 64 in str(path):
+                    raise OSError("disk full")
+                return real_open(path, *a, **k)
+
+            with mock.patch("builtins.open", side_effect=failing_open):
+                assert harness._cas_used("a" * 64, "b" * 64) is False
+            assert harness._cas_used("c" * 64, "d" * 64) is True
+        assert sorted(os.listdir(Path(tmp) / "marks")) == [f"used.{'c' * 64}.{'d' * 64}", "used_error"]
+        # Neither mark could be written (a full disk): this process still deletes nothing.
+        harness._USED_MARK_FAILED.clear()
+        with mock.patch.dict(os.environ, {harness.CAS_STATS_ENV: str(Path(tmp) / "marks2")}):
+            with mock.patch("builtins.open", side_effect=OSError("disk full")):
+                assert harness._cas_used("e" * 64, "f" * 64) is False
+        try:
+            assert harness._USED_MARK_FAILED.is_set()
+            assert harness.cas_prune_unused(t.cas, run) == (0, 0, 0)
+        finally:
+            harness._USED_MARK_FAILED.clear()
+        assert harness.cas_prune_unused(t.cas, run)[2] > 0
+
 def main() -> int:
     test_extract_slice()
     test_extract_braced()
     test_platform_helpers()
     test_linker_flags()
     test_compile_and_run()
-    print("CPP_HOST_HARNESS_TEST_OK (5 suites passed)")
+    test_parse_depfile()
+    test_cas_build()
+    test_cas_admission()
+    test_cas_scratch_file_names_itself()
+    test_cas_build_disabled_runs_command_as_is()
+    test_cas_mock_headers_and_scratch_dirs()
+    test_cas_concurrent_writers_and_prune()
+    print("CPP_HOST_HARNESS_TEST_OK (12 suites passed)")
     return 0
 
 
