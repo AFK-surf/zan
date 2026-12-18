@@ -1,0 +1,318 @@
+// The Library's Spaces as Arc lays them out: one column a Space, side by side, each drawn on its own Space's ground
+// with what the Space holds (its folders and what is in them, its pinned tabs, its tabs), so the Spaces are seen and
+// not only named. The page is moved aside for as many columns as the window has room for (library_view.pion's
+// `zan_lib_push_want`); more than that scroll across. Each column is edited where it is: its icon and its name (the
+// row's own editor, space_edit.pion), and from its … or a secondary press on it its theme and Delete Space (asked
+// again in the menu before it goes). A press on its name or on what it holds goes to the Space.
+
+import "headless"
+import "lg"
+import "shell_ui"
+import "signals"
+import "ui"
+import "view"
+
+/// A column: Arc's 240pt, 24pt apart, the first as far from the rail's items and the last from the Library's end.
+pub let ZAN_LIB_COL_W : Double = 240.0
+pub let ZAN_LIB_COL_GAP : Double = 24.0
+let ZAN_LIB_COL_LEAD : Double = 20.0
+let ZAN_LIB_COL_ROW_H : Double = 32.0
+/// The rows a column draws at most (the rest are in the Space itself).
+let ZAN_LIB_COL_ROWS : Int = 40
+
+/// How wide the Library is with `n` Spaces' columns whole beside its named rail.
+pub fn zan_lib_cols_w(n : Int) -> Double {
+  let k = if n > 1 { n } else { 1 }
+  88.0 + ZAN_LIB_COL_LEAD + k.to_double() * ZAN_LIB_COL_W + (k - 1).to_double() * ZAN_LIB_COL_GAP + ZAN_LIB_COL_GAP
+}
+
+/// Whether the Library `w` wide lays its Spaces out as columns: where one fits whole beside the rail (else the list).
+pub fn zan_lib_cols_on(w : Double) -> Bool {
+  w >= zan_lib_cols_w(1)
+}
+
+/// The menu of one column: whose it is (none: closed), where it hangs, whether Delete Space is being asked again.
+pub struct LibSpaceMenu {
+  pub sid : signals::Signal[String]
+  pub at : signals::Signal[(Double, Double, Bool)]
+  pub confirming : signals::Signal[Bool]
+  query : ui::Field
+}
+
+pub fn LibSpaceMenu::new() -> LibSpaceMenu {
+  LibSpaceMenu::{ sid: signals::signal(""), at: signals::signal((0.0, 0.0, false)), confirming: signals::signal(false), query: ui::Field::new() }
+}
+
+fn LibSpaceMenu::open(self : LibSpaceMenu, layer : view::View, sid : String, wx : Double, wy : Double) -> Unit {
+  let (lx, ly, _, _) = layer.placed_window_now()
+  self.confirming.set(false)
+  self.at.set((wx - lx, wy - ly, false))
+  self.sid.set(sid)
+}
+
+fn LibSpaceMenu::close(self : LibSpaceMenu) -> Unit {
+  self.sid.set("")
+  self.confirming.set(false)
+}
+
+/// Whether Space `sid`'s theme is dark as its column draws it (its own mode; Auto: the app's).
+fn zan_lib_col_dark(store : SidebarStore, model : shell_ui::ShellModel, sid : String) -> Bool {
+  match zan_space_theme_of(store, sid).mode {
+    proto::SpaceThemeMode::Light => false
+    proto::SpaceThemeMode::Dark => true
+    proto::SpaceThemeMode::Auto => (model.dark)()
+  }
+}
+
+/// One row of a column: `lead` (a favicon, a folder's glyph) before its words, `indent` in.
+fn zan_lib_col_row(list : view::View, lead : (view::View) -> Unit, title : String, indent : Double, strong : Bool, dim : Bool) -> Unit {
+  let _ = list.box(fn(r : view::View) -> Unit {
+    let _ = r.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).height(view::Live::Is(Some(ZAN_LIB_COL_ROW_H))).rigid()
+    .padding(view::Live::Is((12.0 + indent, 0.0, 12.0, 0.0))).gap(view::Live::Is(10.0)).points(view::Live::Is(false))
+    lead(r)
+    let _ = r.box(fn(tw : view::View) -> Unit {
+      let _ = tw.grow(view::Live::Is(1.0)).basis(view::Live::Is(Some(0.0))).min_width(view::Live::Is(Some(0.0))).clips(view::Live::Is(true))
+      let _ = <ui::Text in={tw} size={13.0} weight={if strong { 600 } else { 400 }} lines={1}
+        color_by=>{let d = lg::is_dark_in(tw); if dim { shell_ui::shell_frame_ink_secondary(d) } else { shell_ui::shell_frame_ink(d) }} text={title} />.allow_ellipsis(view::Live::Is(true))
+    })
+  })
+}
+
+/// What Space `sid` holds, as its column lists it: its folders, each with what is in it under it (a folder in a folder
+/// further in), its pinned tabs, a line, its tabs; at most ZAN_LIB_COL_ROWS rows. A Space of another Profile, whose
+/// tabs this window does not have, says so.
+fn zan_lib_col_body(list : view::View, store : SidebarStore, sid : String) -> Unit {
+  let sp = store.space_signal(sid).untracked()
+  let snap = store.snapshot.untracked()
+  let active = if snap.active_profile_id != "" { snap.active_profile_id } else { "Default" }
+  if (if sp.profile_id != "" { sp.profile_id } else { "Default" }) != active {
+    let _ = list.box(fn(n : view::View) -> Unit {
+      let _ = n.padding(view::Live::Is((12.0, 8.0, 12.0, 0.0))).points(view::Live::Is(false))
+      let _ = <ui::Text in={n} size={12.0} lines={2} wrap color_by=>{shell_ui::shell_frame_ink_secondary(lg::is_dark_in(n))} text={"Its tabs are in another Profile"} />
+    })
+    return
+  }
+  let page = zan_space_page(store, sid)
+  let made = signals::ref_new(0)
+  let room = fn() { made.v < ZAN_LIB_COL_ROWS }
+  let tab = fn(t : shell_ui::ShellTabItem, indent : Double) -> Unit {
+    if !room() { return }
+    made.v += 1
+    zan_lib_col_row(list, fn(r) {
+      let _ = shell_ui::shell_favicon_tile(r, fn() { t.url }, size=16.0, awaits_cached=true, scope_by=fn() { store.favicon_scope.get() }, alone=false)
+    }, t.title, indent, false, t.unloaded || t.discarded)
+  }
+  // (how far in a folder is: one step a folder it is in, three at most)
+  let parent : Map[String, String] = Map::new()
+  for f in page.folders { parent[f.0.id] = f.0.parent_id }
+  let depth_of = fn(id : String) -> Int {
+    let mut d = 0
+    let mut at = id
+    while d < 3 {
+      match parent.get(at) {
+        Some(p) if p != "" && p != at && parent.contains(p) => { d += 1; at = p }
+        _ => break
+      }
+    }
+    d
+  }
+  for f in page.folders {
+    if !room() { break }
+    let (folder, tabs) = f
+    let indent = depth_of(folder.id).to_double() * 14.0
+    made.v += 1
+    zan_lib_col_row(list, fn(r) {
+      let _ = shell_ui::shell_icon(r, shell_ui::ICON_FOLDER, size=shell_ui::IC_MD, color_by=fn() { shell_ui::shell_frame_ink(lg::is_dark_in(r)) })
+    }, folder.name, indent, true, false)
+    if !folder.collapsed {
+      for t in tabs { tab(t, indent + 14.0) }
+    }
+  }
+  for t in page.pinned { tab(t, 0.0) }
+  if made.v > 0 && page.today.length() > 0 && room() {
+    let _ = list.box(fn(line : view::View) -> Unit {
+      let _ = line.height(view::Live::Is(Some(1.0))).rigid().margin(view::Live::Is((12.0, 6.0, 12.0, 6.0))).points(view::Live::Is(false))
+      .ground(view::Live::By(fn() { lg::alpha(lg::surface_in(line).ink, 0.12) }))
+    })
+  }
+  for t in page.today { tab(t, 0.0) }
+  if made.v == 0 {
+    let _ = list.box(fn(n : view::View) -> Unit {
+      let _ = n.padding(view::Live::Is((12.0, 8.0, 12.0, 0.0))).points(view::Live::Is(false))
+      let _ = <ui::Text in={n} size={12.0} lines={1} color_by=>{shell_ui::shell_frame_ink_secondary(lg::is_dark_in(n))} text={"No tabs"} />
+    })
+  }
+}
+
+/// Space `sid`'s column in the strip, the Library `layer` its picker and menu hang in.
+fn zan_lib_space_col(strip : view::View, layer : view::View, store : SidebarStore, model : shell_ui::ShellModel, sid : String, menu : LibSpaceMenu) -> Unit {
+  let sp = fn() { store.space_signal(sid).get() }
+  let se = store.space_edit
+  let go = fn() { zan_lib_act(store, "spaces", sid) }
+  let _ = strip.box(fn(c : view::View) -> Unit {
+    lg::provide_dark_by(c, fn() { Some(zan_lib_col_dark(store, model, sid)) })
+    let _ = c
+    .width(view::Live::Is(Some(ZAN_LIB_COL_W)))
+    .rigid()
+    .radius(view::Live::Is(12.0))
+    .clips(view::Live::Is(true))
+    .ground(view::Live::By(fn() {
+      let stops = shell_ui::shell_space_stops_of(zan_space_theme_of(store, sid), zan_lib_col_dark(store, model, sid))
+      (if stops.length() > 0 { stops[0] } else { 0xEDEDEFFFL }) | 0xFFL
+    }))
+    .edge(view::Live::By(fn() { (0.5, if lg::is_dark_in(c) { 0xFFFFFF1FL } else { 0x0000001FL }) }))
+    .says(view::Live::By(fn() { Some(view::said(view::Role::Group, label="Space " + sp().name + " Column")) }))
+    .on_menu(fn(m : view::Menu) -> Unit { if zan_space_can_edit(store, sid) { menu.open(layer, sid, m.wx, m.wy) } })
+    let ink = fn() { shell_ui::shell_frame_ink(lg::is_dark_in(c)) }
+    // Its head: its icon (a press picks another), its name (a press goes to it), its Profile, its pen.
+    c.pick(fn() { zan_space_editing(store, "library", sid, mode=SPACE_EDIT_ROW) }, at_once=true, fn(h : view::View, editing : Bool) -> Unit {
+      let _ = h.rigid()
+      if editing {
+        let _ = h.padding(view::Live::Is((0.0, 12.0, 0.0, 0.0)))
+        zan_lib_space_editor(h, layer, store, fn() { sid }, fn() { false })
+        return
+      }
+      // (its icon's square clear of the column's corner: as far in as the corner is round)
+      let _ = h.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).height(view::Live::Is(Some(ZAN_LIB_ROW_H + 12.0)))
+      .padding(view::Live::Is((12.0, 12.0, 8.0, 0.0))).gap(view::Live::Is(2.0))
+      let mark = fn(face : view::View) -> Unit {
+        let _ = face.center()
+        let none = fn() { let i = sp().icon; i == "" || i.starts_with("icon:") && shell_ui::shell_space_icon_glyph(i) is None }
+        face.pick(none, at_once=true, fn(f : view::View, none : Bool) -> Unit {
+          let _ = f.points(view::Live::Is(false))
+          if none {
+            let _ = shell_ui::shell_icon(f, shell_ui::ICON_LAYERS, size=shell_ui::IC_MD, color_by=ink)
+          } else {
+            shell_ui::shell_space_icon_mark(f, fn() { sp().icon }, size=shell_ui::IC_MD, color_by=ink)
+          }
+        })
+      }
+      h.pick(fn() { zan_space_can_edit(store, sid) }, at_once=true, fn(ib : view::View, can : Bool) -> Unit {
+        let _ = ib.rigid()
+        if can {
+          zan_lib_tile_btn(ib, fn() { "Change Icon of Space " + sp().name }, fn(v) {
+            cs_hang(layer, v, se.menu_at, fn() { zan_space_edit_open(store, "library", sid, SPACE_EDIT_ICON) }, up_h=CS_PICKER_H)
+          }, face=mark)
+        } else {
+          let _ = ib.box(fn(sq : view::View) -> Unit {
+            let _ = sq.width(view::Live::Is(Some(ZAN_LIB_TILE))).height(view::Live::Is(Some(ZAN_LIB_TILE))).rigid()
+            mark(sq)
+          })
+        }
+      })
+      let _ = headless::button(h, fn() { "Space " + sp().name }, fn(_v) { go() }, fn(b : view::View, btn : headless::Button) -> Unit {
+        let hover_t = shell_ui::shell_fade(b, fn() { btn.hovered() || btn.pressed() })
+        let _ = b.grow(view::Live::Is(1.0)).basis(view::Live::Is(Some(0.0))).min_width(view::Live::Is(Some(0.0)))
+        .row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).height(view::Live::Is(Some(28.0)))
+        .padding(view::Live::Is((6.0, 0.0, 6.0, 0.0))).gap(view::Live::Is(6.0)).radius(view::Live::Is(8.0))
+        .ground(view::Live::By(fn() { lg::alpha(shell_ui::shell_wash_hover(lg::is_dark_in(b)), hover_t()) }))
+        .focus_ring(view::Live::By(fn() { Some((2.0, 0.0, lg::surface_in(b).accent)) }))
+        .ring_inset(true)
+        let _ = b.box(fn(nm : view::View) -> Unit {
+          let _ = nm.grow(view::Live::Is(1.0)).basis(view::Live::Is(Some(0.0))).min_width(view::Live::Is(Some(0.0))).clips(view::Live::Is(true)).points(view::Live::Is(false))
+          let _ = <ui::Text in={nm} size={13.0} weight={600} lines={1} color_by=>{ink()} text_by=>{sp().name} />.allow_ellipsis(view::Live::Is(true))
+        })
+        // (the Profile it is in, by the name the person gave it; the Space shown now says so)
+        let _ = b.box(fn(chip : view::View) -> Unit {
+          let _ = chip.rigid().max_width(view::Live::Is(Some(88.0))).clips(view::Live::Is(true)).height(view::Live::Is(Some(18.0))).radius(view::Live::Is(9.0))
+          .padding(view::Live::Is((7.0, 0.0, 7.0, 0.0))).center().points(view::Live::Is(false))
+          .ground(view::Live::By(fn() { shell_ui::shell_wash(lg::is_dark_in(chip)) }))
+          let _ = <ui::Text in={chip} size={10.0} weight={500} lines={1} color_by=>{shell_ui::shell_frame_ink_secondary(lg::is_dark_in(chip))} text_by=>{
+            let pid = sp().profile_id
+            let pr = store.profile_signal(pid).get()
+            let profile = if pr.name != "" { pr.name } else { pid }
+            if store.active_space_id.get() == sid { "Current" } else { profile }
+          } />.allow_ellipsis(view::Live::Is(true))
+        })
+      })
+      h.show(fn() { zan_space_can_edit(store, sid) }, at_once=true, fn(e : view::View) -> Unit {
+        let _ = e.rigid()
+        zan_dl_icon_btn(e, fn() { "Edit Space " + sp().name }, fn() { "pen" }, fn() { zan_space_edit_open(store, "library", sid, SPACE_EDIT_ROW) }, size=22.0)
+      })
+    })
+    // What it holds, as the last snapshot says it: a press on it goes to the Space.
+    let _ = headless::button(c, fn() { "Open Space " + sp().name }, fn(_v) { go() }, fn(b : view::View, _btn : headless::Button) -> Unit {
+      let _ = b.grow(view::Live::Is(1.0)).basis(view::Live::Is(Some(0.0))).min_height(view::Live::Is(Some(0.0))).clips(view::Live::Is(true))
+      .focus_ring(view::Live::By(fn() { Some((2.0, 0.0, lg::surface_in(b).accent)) }))
+      .ring_inset(true)
+      b.pick(fn() { store.snapshot.get() }, at_once=true, fn(list : view::View, _snap : SidebarSnapshot) -> Unit {
+        let _ = list.fill().points(view::Live::Is(false))
+        zan_lib_col_body(list, store, sid)
+      })
+    })
+    // Its foot: what more can be done with it.
+    c.show(fn() { zan_space_can_edit(store, sid) }, at_once=true, fn(ft : view::View) -> Unit {
+      let _ = ft.rigid().row(view::Live::Is(true)).lies_along(view::Live::Is(view::Lies::End)).lines_up(view::Live::Is(Some(view::Along::Middle)))
+      .height(view::Live::Is(Some(36.0))).padding(view::Live::Is((8.0, 0.0, 8.0, 0.0)))
+      let _ = headless::button(ft, fn() { "More for Space " + sp().name }, fn(v) {
+        let (bx, by, _, bh) = v.placed_window_now()
+        menu.open(layer, sid, bx, by + bh + 4.0)
+      }, fn(b : view::View, btn : headless::Button) -> Unit {
+        let hover_t = shell_ui::shell_fade(b, fn() { btn.hovered() || btn.pressed() })
+        let _ = b.width(view::Live::Is(Some(24.0))).height(view::Live::Is(Some(24.0))).radius(view::Live::Is(12.0)).rigid().center()
+        .ground(view::Live::By(fn() { lg::alpha(shell_ui::shell_wash_hover(lg::is_dark_in(b)), hover_t()) }))
+        .focus_ring(view::Live::By(fn() { Some((2.0, 0.0, lg::surface_in(b).accent)) }))
+        shell_ui::shell_press(b, fn() { btn.pressed() })
+        let _ = shell_ui::shell_icon(b, shell_ui::ICON_MORE, size=shell_ui::IC_MD, color_by=fn() { shell_ui::shell_frame_ink_secondary(lg::is_dark_in(b)) })
+      })
+    })
+  })
+}
+
+/// The Spaces `keys` names as columns in `host`, side by side from the rail, scrolled across where they do not all fit.
+pub fn build_zan_lib_space_cols(host : view::View, layer : view::View, store : SidebarStore, model : shell_ui::ShellModel, keys : () -> Array[String], menu : LibSpaceMenu) -> Unit {
+  let _ = host.fill().padding(view::Live::Is((0.0, 0.0, 0.0, 8.0)))
+  let _ = host.box(fn(vp : view::View) -> Unit {
+    let _ = vp.fill().scrolls(view::Scroll::across(), fn(strip : view::View) -> Unit {
+      let _ = strip.row(view::Live::Is(true)).gap(view::Live::Is(ZAN_LIB_COL_GAP))
+      .padding(view::Live::Is((ZAN_LIB_COL_LEAD - 8.0, 0.0, ZAN_LIB_COL_GAP, 0.0)))
+      strip.pick(fn() { keys() }, at_once=true, fn(row : view::View, ids : Array[String]) -> Unit {
+        let _ = row.row(view::Live::Is(true)).gap(view::Live::Is(ZAN_LIB_COL_GAP)).rigid()
+        for sid in ids { zan_lib_space_col(row, layer, store, model, sid, menu) }
+      })
+    }, slop=ui::touch_slop(), fill=true)
+  })
+}
+
+/// A column's menu, hung where it was asked for: Rename…, Edit Theme Color… | Delete Space, which asks again in place
+/// (never the last Space). `edit_theme` opens the theme editor on the Space.
+pub fn build_zan_lib_space_menu(layer : view::View, store : SidebarStore, menu : LibSpaceMenu, edit_theme : (String) -> Unit) -> Unit {
+  let close = fn() { menu.close() }
+  cs_menu_card(layer, menu.at, menu.query, fn() { menu.sid.get() != "" }, close, fn() { cs_room(layer, 200.0) }, fn(card : view::View) -> Unit {
+    let _ = card.gap(1.0).says(Some(view::said(view::Role::Menu, label="Space")))
+    let arrows = sidebar_button_menu(card)
+    let sid = menu.sid.untracked()
+    let name = fn() { store.space_signal(sid).get().name }
+    let asking = fn() { menu.confirming.get() && store.space_ids.get().length() > 1 }
+    card.pick(asking, at_once=true, fn(g : view::View, now_asking : Bool) -> Unit {
+      let _ = g.gap(1.0)
+      if now_asking {
+        let _ = g.box(fn(warning : view::View) {
+          let _ = warning.padding((10.0, 6.0, 10.0, 6.0))
+          let _ = <ui::Text in={warning} size={13.0} lines={4} wrap color_by=>{lg::surface_in(warning).ink}
+            text_by=>{"“" + name() + "” will be deleted. Its tabs move to another Space."} />
+        })
+        sidebar_ctx_row(g, fn() { "Delete Space" }, fn() { "trash" }, fn() {
+          if asking() { (store.invoke)("deleteSpace", json_obj_str("id", sid)) }
+          close()
+        }, a11y_by=Some(fn() { "Delete " + name() }))
+        sidebar_ctx_row(g, fn() { "Cancel" }, fn() { shell_ui::ICON_CLOSE }, close)
+        return
+      }
+      sidebar_ctx_row(g, fn() { "Rename…" }, fn() { "pen" }, fn() {
+        close()
+        zan_space_edit_open(store, "library", sid, SPACE_EDIT_ROW)
+      })
+      sidebar_ctx_row(g, fn() { "Edit Theme Color…" }, fn() { "palette" }, fn() {
+        close()
+        edit_theme(sid)
+      })
+      g.show(fn() { store.space_ids.get().length() > 1 }, at_once=true, fn(dw : view::View) -> Unit {
+        let _ = dw.gap(1.0)
+        sidebar_ctx_divider(dw)
+        sidebar_ctx_row(dw, fn() { "Delete Space" }, fn() { "trash" }, fn() { menu.confirming.set(true) })
+      })
+    })
+    signals::untracked(fn() { arrows.focus_first(visible=false) }) |> ignore
+  })
+}
