@@ -20,6 +20,8 @@ import subprocess
 import sys
 import tempfile
 
+from cpp_host_harness import cas_check_call
+
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 CC = os.environ.get("CC", "clang")
 EXE_EXT = ".exe" if os.name == "nt" else ""
@@ -237,8 +239,8 @@ int main(void) {
         c = pathlib.Path(td) / "bridge_slot_probe.c"
         exe = pathlib.Path(td) / f"bridge_slot_probe{EXE_EXT}"
         c.write_text(probe, encoding="utf-8")
-        subprocess.run([CC, "-std=c11", "-Wall", "-Wextra", "-Werror", "-Wno-unused-function", f"-I{ABI}", str(c), "-o", str(exe)],
-                       check=True)
+        cas_check_call([CC, "-std=c11", "-Wall", "-Wextra", "-Werror", "-Wno-unused-function", f"-I{ABI}", str(c), "-o", str(exe)],
+                       exe, work=td)
         return subprocess.run([str(exe)]).returncode
 
 

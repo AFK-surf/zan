@@ -492,6 +492,46 @@ def test_cas_concurrent_writers_and_prune() -> None:
             harness._USED_MARK_FAILED.clear()
         assert harness.cas_prune_unused(t.cas, run)[2] > 0
 
+def test_cas_syntax_check_and_explicit_lang() -> None:
+    with tempfile.TemporaryDirectory(prefix="zan_cas_syntax_") as tmp:
+        t = _Cas(Path(tmp))
+        inc_dir = t.root / "inc"
+        dep = t.write("inc/dep.h", "inline int dep_val() { return 1; }\n")
+        hdr = t.write("inc/policy.h", '#include "dep.h"\ninline int ok() { return dep_val(); }\n')
+        inc_src = t.write("src/probe.inc", '#include "dep.h"\nint main() { return dep_val() == 1 ? 0 : 1; }\n')
+
+        with t.scope():
+            # `-x c++` recognizes `.inc` and `.h` files as sources.
+            assert t.build("-I", str(inc_dir), "-x", "c++", str(inc_src), patch=False) == ("miss", 0)
+            assert t.build("-I", str(inc_dir), "-x", "c++", str(inc_src), patch=False) == ("hit", 0)
+
+            # `cas_syntax_check` caches clean `-fsyntax-only` checks and invalidates on header edits.
+            chk_cmd = [harness.cxx_compiler(), "-std=c++20", "-Wall", "-Wextra", "-Werror", "-x", "c++", "-fsyntax-only", "-I", str(inc_dir), str(hdr)]
+            assert harness.cas_syntax_check(chk_cmd, run=_quiet)[::2] == (0, "miss")
+            assert harness.cas_syntax_check(chk_cmd, run=_quiet)[::2] == (0, "hit")
+
+            # Editing an included dependency must strictly miss (and catch a compile error without caching it).
+            dep.write_text("inline int dep_val() { return 2; }\n", encoding="utf-8")
+            assert harness.cas_syntax_check(chk_cmd, run=_quiet)[::2] == (0, "miss")
+            assert harness.cas_syntax_check(chk_cmd, run=_quiet)[::2] == (0, "hit")
+
+            hdr.write_text('#include "dep.h"\ninline int broken() { return undeclared_ident; }\n', encoding="utf-8")
+            rc, out, kind = harness.cas_syntax_check(chk_cmd, run=_quiet)
+            assert rc != 0 and kind == "fail" and "undeclared_ident" in out
+
+            # Restoring the header returns to a valid cache hit for the prior clean content.
+            hdr.write_text('#include "dep.h"\ninline int ok() { return dep_val(); }\n', encoding="utf-8")
+            assert harness.cas_syntax_check(chk_cmd, run=_quiet)[::2] == (0, "hit")
+
+            # `cas_check_call` raises CalledProcessError on compile failure.
+            bad_cmd, bad_exe = t.cmd(str(t.write("src/bad.cc", "int main() { return nope; }\n")), out="bin/bad")
+            try:
+                harness.cas_check_call(bad_cmd, bad_exe)
+                raise AssertionError("expected CalledProcessError")
+            except subprocess.CalledProcessError as exc:
+                assert exc.returncode != 0
+
+
 def main() -> int:
     test_extract_slice()
     test_extract_braced()
@@ -505,7 +545,8 @@ def main() -> int:
     test_cas_build_disabled_runs_command_as_is()
     test_cas_mock_headers_and_scratch_dirs()
     test_cas_concurrent_writers_and_prune()
-    print("CPP_HOST_HARNESS_TEST_OK (12 suites passed)")
+    test_cas_syntax_check_and_explicit_lang()
+    print("CPP_HOST_HARNESS_TEST_OK (13 suites passed)")
     return 0
 
 

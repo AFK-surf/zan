@@ -7,7 +7,7 @@ import sys
 import tempfile
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from cpp_host_harness import cxx_command, extract_braced  # noqa: E402
+from cpp_host_harness import cas_check_call, cxx_command, exe_name, extract_braced  # noqa: E402
 from patch_sources import patch_source  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -55,8 +55,8 @@ if __name__ == '__main__':
     else:
         with tempfile.TemporaryDirectory() as d:
             cpp = Path(d) / 'window_padding.cc'
-            exe = Path(d) / 'window_padding'
+            exe = Path(d) / exe_name('window_padding')
             cpp.write_text(source)
-            subprocess.run([*cxx_command(os.environ.get('CXX', 'c++')), '-std=c++20', '-I' + str(ROOT / 'engine/overlay'),
-                            str(cpp), '-o', str(exe)], check=True)
+            cas_check_call([*cxx_command(os.environ.get('CXX', 'c++')), '-std=c++20', '-I' + str(ROOT / 'engine/overlay'),
+                            str(cpp), '-o', str(exe)], exe, work=d)
             subprocess.run([str(exe)], check=True)

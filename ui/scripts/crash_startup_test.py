@@ -6,7 +6,7 @@ import subprocess
 import sys
 import tempfile
 
-from cpp_host_harness import cxx_command
+from cpp_host_harness import cas_check_call, cxx_command, exe_name
 from patch_sources import patch_source
 from store_io_test import HARNESS_CODE
 from chromium_test_stubs import STD_INCLUDES
@@ -497,8 +497,8 @@ int main() {
 with tempfile.TemporaryDirectory() as tmp:
     cpp = Path(tmp) / "startup.cc"
     cpp.write_text(source)
-    exe = Path(tmp) / "startup"
-    subprocess.run([*cxx_command(os.environ.get("CXX", "clang++")), "-std=c++20", "-I", str(OVERLAY),
-                    str(cpp), "-o", str(exe)], check=True)
+    exe = Path(tmp) / exe_name("startup")
+    cas_check_call([*cxx_command(os.environ.get("CXX", "clang++")), "-std=c++20", "-I", str(OVERLAY),
+                    str(cpp), "-o", str(exe)], exe, work=tmp)
     subprocess.run([str(exe)], cwd=tmp, check=True)
 print("CRASH_STARTUP_HOST_PASS")

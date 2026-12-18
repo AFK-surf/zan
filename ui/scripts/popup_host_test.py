@@ -5,7 +5,7 @@ import subprocess
 import sys
 import tempfile
 
-from cpp_host_harness import cxx_command
+from cpp_host_harness import cas_check_call, cxx_command, exe_name
 
 root = pathlib.Path(__file__).resolve().parents[2]
 src = (root / "engine/overlay/chrome/browser/ui/zan/zan_overlay_widget.cc").read_text()
@@ -61,11 +61,11 @@ with tempfile.TemporaryDirectory() as tmp:
         src.split("void ZanOverlayWidget::SyncBounds()", 1)[1]
         .split("  widget_->SetBounds(", 1)[1].split(");", 1)[0]
     )
-    exe = path / "popup_host_test"
-    subprocess.run([*cxx_command(os.environ.get("CXX", "clang++")), "-std=c++20", "-Wall", "-Wextra",
+    exe = path / exe_name("popup_host_test")
+    cas_check_call([*cxx_command(os.environ.get("CXX", "clang++")), "-std=c++20", "-Wall", "-Wextra",
                     "-Werror", "-I" + str(path), "-I" + str(root / "engine/overlay"),
                     "-x", "c++", str(pathlib.Path(__file__).with_suffix(".inc")),
-                    "-o", str(exe)], check=True)
+                    "-o", str(exe)], exe, work=path)
     subprocess.run([exe], check=True)
     if sys.platform == "darwin":
         mac = (root / "engine/overlay/chrome/browser/ui/zan/zan_invar_view_mac.mm").read_text()

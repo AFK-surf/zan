@@ -5,7 +5,7 @@ import re
 import subprocess
 from tempfile import TemporaryDirectory
 
-from cpp_host_harness import ZAN_DIR, cxx_command, cxx_compiler, exe_name, extract_slice, sanitizer_flags
+from cpp_host_harness import ZAN_DIR, cas_check_call, cxx_command, cxx_compiler, exe_name, extract_slice, sanitizer_flags
 from chromium_test_stubs import STD_INCLUDES
 
 SRC = (ZAN_DIR / "zan_invar_sidebar.cc").read_text()
@@ -283,7 +283,7 @@ with TemporaryDirectory() as directory:
     exe = work / exe_name("toolbar")
     src.write_text(code)
     flags = ["-std=c++20", "-Wall", "-Wextra", "-Werror", *sanitizer_flags()]
-    subprocess.run([*cxx_command(cxx_compiler()), *flags, "-I", str(ZAN_DIR), str(src), "-o", str(exe)], check=True)
+    cas_check_call([*cxx_command(cxx_compiler()), *flags, "-I", str(ZAN_DIR), str(src), "-o", str(exe)], exe, work=work)
     for phase in ("save", "restore"):
         subprocess.run([str(exe), phase, directory], check=True)
 print("TOOLBAR_PREFERENCE_PASS two_processes same_profile active_member private fallback")

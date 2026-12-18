@@ -15,7 +15,7 @@ import subprocess
 import tempfile
 from pathlib import Path
 
-from cpp_host_harness import cxx_command
+from cpp_host_harness import cas_check_call, cxx_command, exe_name
 
 ROOT = Path(__file__).resolve().parents[2]
 HEADER = ROOT / "engine" / "overlay" / "chrome" / "browser" / "ui" / "zan" / "zan_frame_theme_policy.h"
@@ -187,12 +187,13 @@ int main() {
     cxx = os.environ.get("CXX", "clang++")
     with tempfile.TemporaryDirectory(prefix="zan_theme_parity_") as td:
         src = Path(td) / "probe.cc"
-        exe = Path(td) / "probe"
+        exe = Path(td) / exe_name("probe")
         src.write_text(probe_cpp, encoding="utf-8")
-        subprocess.run(
+        cas_check_call(
             [*cxx_command(cxx), "-std=c++20", "-Wall", "-Wextra", "-Werror",
              f"-I{ROOT / 'engine' / 'overlay'}", str(src), "-o", str(exe)],
-            check=True,
+            exe,
+            work=td,
         )
         out = subprocess.check_output([str(exe)], text=True)
 

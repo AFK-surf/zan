@@ -23,7 +23,7 @@ import subprocess
 import tempfile
 from pathlib import Path
 
-from cpp_host_harness import cxx_command
+from cpp_host_harness import cas_check_call, cxx_command
 
 ROOT = Path(__file__).resolve().parents[2]
 CXX = os.environ.get("CXX", "clang++")
@@ -38,42 +38,37 @@ CPP_HARNESS = r"""
 
 #include "chrome/browser/ui/zan/zan_updater_policy.h"
 
-int main(int argc, char** argv) {
-  if (argc == 2 && std::string(argv[1]) == "--check-markers") {
-    assert(zan::HasMachineLayoutMarker("zan=0.4.7\r\nlayout=machine-application-v1\r\n"));
-    assert(zan::HasMachineLayoutMarker("\xef\xbb\xbfzan=0.4.8\r\nlayout=machine-application-v1\r\nsha256=aaaa\r\n"));
-    assert(!zan::HasMachineLayoutMarker("zan=0.4.7\r\n"));
-    assert(!zan::HasMachineLayoutMarker("layout=machine-application-v1-fake\r\n"));
-    auto m = zan::ResolveUpdaterPaths("C:\\Program Files\\Zan\\Application", false, "C:\\Program Files\\Zan");
-    assert(m.is_machine_install);
-    assert(m.updater_exe == "C:\\Program Files\\Zan\\zan-updater.exe");
-    auto u = zan::ResolveUpdaterPaths("C:\\Program Files\\Zan\\Application", false, "");
-    assert(!u.is_machine_install);
-    return 0;
-  }
-  if (argc != 16) {
-    std::fprintf(stderr, "usage: harness bundle_ver is_mac state st_cur avail layer dl full msg pend_valid pend_ver pend_method pend_dl pend_full pend_resume\n");
-    return 2;
-  }
-  const std::string bundle_ver = argv[1];
-  const bool is_mac = std::string(argv[2]) == "1";
+static int EvalCase(const std::string& bundle_ver,
+                    bool is_mac,
+                    const std::string& state_arg,
+                    const std::string& st_cur,
+                    const std::string& avail,
+                    const std::string& layer_arg,
+                    long long dl,
+                    long long full,
+                    const std::string& msg,
+                    bool pend_valid,
+                    const std::string& pend_ver,
+                    const std::string& pend_method,
+                    long long pend_dl,
+                    long long pend_full,
+                    bool pend_resume) {
   zan::UpdateStatusInfo info;
-  info.state = zan::NormalizeUpdateState(argv[3]);
-  const std::string st_cur = argv[4];
+  info.state = zan::NormalizeUpdateState(state_arg);
   info.current_version = !bundle_ver.empty() ? bundle_ver : st_cur;
-  info.available_version = argv[5];
-  info.layer = zan::NormalizeUpdateLayer(argv[6]);
-  info.downloaded_bytes = std::atoll(argv[7]);
-  info.full_archive_bytes = std::atoll(argv[8]);
-  info.message = argv[9];
+  info.available_version = avail;
+  info.layer = zan::NormalizeUpdateLayer(layer_arg);
+  info.downloaded_bytes = dl;
+  info.full_archive_bytes = full;
+  info.message = msg;
 
   zan::StagedAppTarget staged;
-  staged.valid = std::string(argv[10]) == "1";
-  staged.version = argv[11];
-  staged.method = argv[12];
-  staged.downloaded_bytes = std::atoll(argv[13]);
-  staged.full_archive_bytes = std::atoll(argv[14]);
-  staged.resume = std::string(argv[15]) == "1";
+  staged.valid = pend_valid;
+  staged.version = pend_ver;
+  staged.method = pend_method;
+  staged.downloaded_bytes = pend_dl;
+  staged.full_archive_bytes = pend_full;
+  staged.resume = pend_resume;
 
   const zan::UpdateStatusInfo out = zan::ReconcileUpdateStatus(
       bundle_ver, std::move(info), staged, is_mac);
@@ -88,14 +83,67 @@ int main(int argc, char** argv) {
               out.message.c_str());
   return 0;
 }
+
+int main(int argc, char** argv) {
+  if (argc == 2 && std::string(argv[1]) == "--check-markers") {
+    assert(zan::HasMachineLayoutMarker("zan=0.4.7\r\nlayout=machine-application-v1\r\n"));
+    assert(zan::HasMachineLayoutMarker("\xef\xbb\xbfzan=0.4.8\r\nlayout=machine-application-v1\r\nsha256=aaaa\r\n"));
+    assert(!zan::HasMachineLayoutMarker("zan=0.4.7\r\n"));
+    assert(!zan::HasMachineLayoutMarker("layout=machine-application-v1-fake\r\n"));
+    auto m = zan::ResolveUpdaterPaths("C:\\Program Files\\Zan\\Application", false, "C:\\Program Files\\Zan");
+    assert(m.is_machine_install);
+    assert(m.updater_exe == "C:\\Program Files\\Zan\\zan-updater.exe");
+    auto u = zan::ResolveUpdaterPaths("C:\\Program Files\\Zan\\Application", false, "");
+    assert(!u.is_machine_install);
+    return 0;
+  }
+  if (argc == 2 && std::string(argv[1]) == "--batch") {
+    char buf[8192];
+    while (std::fgets(buf, sizeof(buf), stdin) != nullptr) {
+      std::string line(buf);
+      while (!line.empty() && (line.back() == '\n' || line.back() == '\r')) {
+        line.pop_back();
+      }
+      std::string f[15];
+      size_t pos = 0;
+      int n = 0;
+      while (n < 15) {
+        size_t tab = line.find('\t', pos);
+        if (tab == std::string::npos) {
+          f[n++] = line.substr(pos);
+          break;
+        }
+        f[n++] = line.substr(pos, tab - pos);
+        pos = tab + 1;
+      }
+      if (n != 15) {
+        std::fprintf(stderr, "batch line expected 15 fields, got %d\n", n);
+        return 2;
+      }
+      EvalCase(f[0], f[1] == "1", f[2], f[3], f[4], f[5],
+               std::atoll(f[6].c_str()), std::atoll(f[7].c_str()), f[8],
+               f[9] == "1", f[10], f[11],
+               std::atoll(f[12].c_str()), std::atoll(f[13].c_str()), f[14] == "1");
+      std::fflush(stdout);
+    }
+    return 0;
+  }
+  if (argc != 16) {
+    std::fprintf(stderr, "usage: harness bundle_ver is_mac state st_cur avail layer dl full msg pend_valid pend_ver pend_method pend_dl pend_full pend_resume\n");
+    return 2;
+  }
+  return EvalCase(argv[1], std::string(argv[2]) == "1", argv[3], argv[4], argv[5], argv[6],
+                  std::atoll(argv[7]), std::atoll(argv[8]), argv[9],
+                  std::string(argv[10]) == "1", argv[11], argv[12],
+                  std::atoll(argv[13]), std::atoll(argv[14]), std::string(argv[15]) == "1");
+}
 """
 
 
-def run_cpp(bin_path: Path, *, bundle_ver: str, is_mac: bool,
+def run_cpp(bin_path: Path | subprocess.Popen, *, bundle_ver: str, is_mac: bool,
             status_obj: dict, staged: dict | None = None) -> tuple[str, str, str, str, int, str]:
     st_t = staged or {}
-    args = [
-        str(bin_path),
+    fields = [
         bundle_ver,
         "1" if is_mac else "0",
         str(status_obj.get("state", "")),
@@ -112,7 +160,15 @@ def run_cpp(bin_path: Path, *, bundle_ver: str, is_mac: bool,
         str(int(st_t.get("fullArchiveBytes", 0) or 0)),
         "1" if st_t.get("resume") else "0",
     ]
-    out = subprocess.check_output(args, text=True).rstrip("\n")
+    if isinstance(bin_path, subprocess.Popen):
+        assert bin_path.stdin is not None and bin_path.stdout is not None
+        bin_path.stdin.write("\t".join(fields) + "\n")
+        bin_path.stdin.flush()
+        out = bin_path.stdout.readline().rstrip("\r\n")
+        if not out:
+            raise RuntimeError(f"harness --batch exited early (rc={bin_path.poll()})")
+    else:
+        out = subprocess.check_output([str(bin_path), *fields], text=True).rstrip("\r\n")
     st, cur, avail, layer, pct, msg = out.split("|", 5)
     return st, cur, avail, layer, int(pct), msg
 
@@ -174,15 +230,18 @@ def main() -> None:
         prebuilt = prebuilt_updater_bin()
         updater_bin = prebuilt or tmp / f"zan-updater{EXE_EXT}"
 
-        # Compile the C++20 harness and (when $PIONC is set and nothing is prebuilt) build zan-updater concurrently.
+        # Compile the C++20 harness (via ZAN_CPP_CAS_DIR when set) and (when $PIONC is set and nothing is prebuilt)
+        # build zan-updater concurrently.
         with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
             cpp_fut = pool.submit(
-                subprocess.check_call,
+                cas_check_call,
                 [
                     *cxx_command(CXX), "-std=c++20", "-Wall", "-Wextra", "-Werror",
                     f"-I{ROOT / 'engine/overlay'}",
                     str(cpp_src), "-o", str(cpp_bin),
                 ],
+                cpp_bin,
+                work=tmp,
             )
             build_cmd = updater_build_command(pionc, prebuilt, updater_bin)
             pion_fut = pool.submit(subprocess.check_call, build_cmd) if build_cmd else None
@@ -190,135 +249,151 @@ def main() -> None:
             if pion_fut is not None:
                 pion_fut.result()
 
-        for state in sorted(states):
-            st, _, _, _, _, _ = run_cpp(
-                cpp_bin, bundle_ver="0.3.0", is_mac=False,
-                status_obj={"state": state, "currentVersion": "0.3.0", "availableVersion": "0.3.1", "layer": "delta"},
+        # Run all 30+ policy evaluations through one persistent `--batch` harness process (avoiding 30+ CreateProcess
+        # spawns on Windows while exercising the exact same C++ functions and assertions).
+        batch = subprocess.Popen(
+            [str(cpp_bin), "--batch"],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            text=True,
+        )
+        try:
+            for state in sorted(states):
+                st, _, _, _, _, _ = run_cpp(
+                    batch, bundle_ver="0.3.0", is_mac=False,
+                    status_obj={"state": state, "currentVersion": "0.3.0", "availableVersion": "0.3.1", "layer": "delta"},
+                )
+                if state != "idle":
+                    assert st != "idle", f"Updater wire state {state!r} collapsed to 'idle'!"
+
+            # 1. Windows installed mode (delta & full): requires verified current.json + app-<ver>/chrome.exe.
+            win_delta = {
+                "state": "staged_app",
+                "currentVersion": "0.3.0",
+                "availableVersion": "0.3.1",
+                "layer": "delta",
+                "downloadedBytes": 12_000_000,
+                "fullArchiveBytes": 180_000_000,
+            }
+            win_staged = {"valid": True, "version": "0.3.1", "method": "", "downloadedBytes": 0, "fullArchiveBytes": 0}
+            assert run_cpp(batch, bundle_ver="0.3.0", is_mac=False, status_obj=win_delta, staged=win_staged)[:5] == (
+                "ready", "0.3.0", "0.3.1", "delta", 93
             )
-            if state != "idle":
-                assert st != "idle", f"Updater wire state {state!r} collapsed to 'idle'!"
+            assert run_cpp(batch, bundle_ver="0.3.0", is_mac=False, status_obj=win_delta, staged=None)[:5] == (
+                "up-to-date", "0.3.0", "", "", 0
+            )
 
-        # 1. Windows installed mode (delta & full): requires verified current.json + app-<ver>/chrome.exe.
-        win_delta = {
-            "state": "staged_app",
-            "currentVersion": "0.3.0",
-            "availableVersion": "0.3.1",
-            "layer": "delta",
-            "downloadedBytes": 12_000_000,
-            "fullArchiveBytes": 180_000_000,
-        }
-        win_staged = {"valid": True, "version": "0.3.1", "method": "", "downloadedBytes": 0, "fullArchiveBytes": 0}
-        assert run_cpp(cpp_bin, bundle_ver="0.3.0", is_mac=False, status_obj=win_delta, staged=win_staged)[:5] == (
-            "ready", "0.3.0", "0.3.1", "delta", 93
-        )
-        assert run_cpp(cpp_bin, bundle_ver="0.3.0", is_mac=False, status_obj=win_delta, staged=None)[:5] == (
-            "up-to-date", "0.3.0", "", "", 0
-        )
+            # 1b. Windows PF64 machine install mode: staged Setup pending.json (method="installer") -> ready/full.
+            pf64_status = {
+                "state": "staged_app",
+                "currentVersion": "0.4.6",
+                "availableVersion": "0.4.7",
+                "layer": "full",
+                "downloadedBytes": 95_000_000,
+                "fullArchiveBytes": 95_000_000,
+            }
+            pf64_staged = {
+                "valid": True,
+                "version": "0.4.7",
+                "method": "installer",
+                "downloadedBytes": 95_000_000,
+                "fullArchiveBytes": 95_000_000,
+            }
+            assert run_cpp(batch, bundle_ver="0.4.6", is_mac=False, status_obj=pf64_status, staged=pf64_staged)[:5] == (
+                "ready", "0.4.6", "0.4.7", "full", 0
+            )
+            assert run_cpp(batch, bundle_ver="0.3.1", is_mac=False, status_obj=win_delta, staged=win_staged)[:5] == (
+                "up-to-date", "0.3.1", "", "", 0
+            )
+            # 1c. A PF64 Setup that swapped in 0.4.7 and stopped: the tree already says 0.4.7, and the
+            # updater stages 0.4.7 again with "resume". Only that flag offers the same version.
+            pf64_resume_status = dict(pf64_status, currentVersion="0.4.7")
+            assert run_cpp(batch, bundle_ver="0.4.7", is_mac=False, status_obj=pf64_resume_status,
+                           staged=dict(pf64_staged, resume=True))[:3] == ("ready", "0.4.7", "0.4.7")
+            assert run_cpp(batch, bundle_ver="v0.4.7", is_mac=False, status_obj=pf64_resume_status,
+                           staged=dict(pf64_staged, resume=True))[:3] == ("ready", "v0.4.7", "0.4.7")
+            assert run_cpp(batch, bundle_ver="0.4.7", is_mac=False, status_obj=pf64_resume_status,
+                           staged=dict(pf64_staged, version="0.4.6", resume=True))[:3] == ("up-to-date", "0.4.7", "")
+            assert run_cpp(batch, bundle_ver="0.4.7", is_mac=False, status_obj=pf64_resume_status,
+                           staged=pf64_staged)[:3] == ("up-to-date", "0.4.7", "")
+            assert run_cpp(batch, bundle_ver="0.4.8", is_mac=False, status_obj=pf64_resume_status,
+                           staged=dict(pf64_staged, resume=True))[:3] == ("up-to-date", "0.4.8", "")
+            # A "v" on either side is the same version: the resume is still offered, nothing older or newer.
+            assert run_cpp(batch, bundle_ver="v0.4.7", is_mac=False, status_obj=pf64_resume_status,
+                           staged=dict(pf64_staged, resume=True))[0] == "ready"
+            assert run_cpp(batch, bundle_ver="v0.4.7", is_mac=False, status_obj=pf64_resume_status,
+                           staged=pf64_staged)[0] == "up-to-date"
+            # The two states the updater's check writes around a resume (machine_client.pion and its tests):
+            # swapped but uncommitted -> staged_app with resume=true -> ready; finished, recorded or not ->
+            # status up_to_date with the kept pending's resume cleared -> up-to-date.
+            assert run_cpp(batch, bundle_ver="0.4.7", is_mac=False, status_obj=dict(pf64_resume_status, state="staged_app"),
+                           staged=dict(pf64_staged, resume=True))[0] == "ready"
+            assert run_cpp(batch, bundle_ver="0.4.7", is_mac=False,
+                           status_obj={"state": "up_to_date", "currentVersion": "0.4.7"},
+                           staged=dict(pf64_staged, resume=False))[:3] == ("up-to-date", "0.4.7", "")
+            win_full = dict(win_delta, layer="full", downloadedBytes=180_000_000)
+            assert run_cpp(batch, bundle_ver="0.3.0", is_mac=False, status_obj=win_full, staged=win_staged)[:5] == (
+                "ready", "0.3.0", "0.3.1", "full", 0
+            )
+            assert run_cpp(batch, bundle_ver="0.3.1", is_mac=False, status_obj=win_full, staged=win_staged)[:5] == (
+                "up-to-date", "0.3.1", "", "", 0
+            )
 
-        # 1b. Windows PF64 machine install mode: staged Setup pending.json (method="installer") -> ready/full.
-        pf64_status = {
-            "state": "staged_app",
-            "currentVersion": "0.4.6",
-            "availableVersion": "0.4.7",
-            "layer": "full",
-            "downloadedBytes": 95_000_000,
-            "fullArchiveBytes": 95_000_000,
-        }
-        pf64_staged = {
-            "valid": True,
-            "version": "0.4.7",
-            "method": "installer",
-            "downloadedBytes": 95_000_000,
-            "fullArchiveBytes": 95_000_000,
-        }
-        assert run_cpp(cpp_bin, bundle_ver="0.4.6", is_mac=False, status_obj=pf64_status, staged=pf64_staged)[:5] == (
-            "ready", "0.4.6", "0.4.7", "full", 0
-        )
-        assert run_cpp(cpp_bin, bundle_ver="0.3.1", is_mac=False, status_obj=win_delta, staged=win_staged)[:5] == (
-            "up-to-date", "0.3.1", "", "", 0
-        )
-        # 1c. A PF64 Setup that swapped in 0.4.7 and stopped: the tree already says 0.4.7, and the
-        # updater stages 0.4.7 again with "resume". Only that flag offers the same version.
-        pf64_resume_status = dict(pf64_status, currentVersion="0.4.7")
-        assert run_cpp(cpp_bin, bundle_ver="0.4.7", is_mac=False, status_obj=pf64_resume_status,
-                       staged=dict(pf64_staged, resume=True))[:3] == ("ready", "0.4.7", "0.4.7")
-        assert run_cpp(cpp_bin, bundle_ver="v0.4.7", is_mac=False, status_obj=pf64_resume_status,
-                       staged=dict(pf64_staged, resume=True))[:3] == ("ready", "v0.4.7", "0.4.7")
-        assert run_cpp(cpp_bin, bundle_ver="0.4.7", is_mac=False, status_obj=pf64_resume_status,
-                       staged=dict(pf64_staged, version="0.4.6", resume=True))[:3] == ("up-to-date", "0.4.7", "")
-        assert run_cpp(cpp_bin, bundle_ver="0.4.7", is_mac=False, status_obj=pf64_resume_status,
-                       staged=pf64_staged)[:3] == ("up-to-date", "0.4.7", "")
-        assert run_cpp(cpp_bin, bundle_ver="0.4.8", is_mac=False, status_obj=pf64_resume_status,
-                       staged=dict(pf64_staged, resume=True))[:3] == ("up-to-date", "0.4.8", "")
-        # A "v" on either side is the same version: the resume is still offered, nothing older or newer.
-        assert run_cpp(cpp_bin, bundle_ver="v0.4.7", is_mac=False, status_obj=pf64_resume_status,
-                       staged=dict(pf64_staged, resume=True))[0] == "ready"
-        assert run_cpp(cpp_bin, bundle_ver="v0.4.7", is_mac=False, status_obj=pf64_resume_status,
-                       staged=pf64_staged)[0] == "up-to-date"
-        # The two states the updater's check writes around a resume (machine_client.pion and its tests):
-        # swapped but uncommitted -> staged_app with resume=true -> ready; finished, recorded or not ->
-        # status up_to_date with the kept pending's resume cleared -> up-to-date.
-        assert run_cpp(cpp_bin, bundle_ver="0.4.7", is_mac=False, status_obj=dict(pf64_resume_status, state="staged_app"),
-                       staged=dict(pf64_staged, resume=True))[0] == "ready"
-        assert run_cpp(cpp_bin, bundle_ver="0.4.7", is_mac=False,
-                       status_obj={"state": "up_to_date", "currentVersion": "0.4.7"},
-                       staged=dict(pf64_staged, resume=False))[:3] == ("up-to-date", "0.4.7", "")
-        win_full = dict(win_delta, layer="full", downloadedBytes=180_000_000)
-        assert run_cpp(cpp_bin, bundle_ver="0.3.0", is_mac=False, status_obj=win_full, staged=win_staged)[:5] == (
-            "ready", "0.3.0", "0.3.1", "full", 0
-        )
-        assert run_cpp(cpp_bin, bundle_ver="0.3.1", is_mac=False, status_obj=win_full, staged=win_staged)[:5] == (
-            "up-to-date", "0.3.1", "", "", 0
-        )
+            # 2. Long numeric SemVer prerelease ordering (matches the updater's int64 without C++ overflow).
+            for before, after in [
+                ("0.3.4-preview.9", "0.3.4-preview.10"),
+                ("0.3.4-preview.99999999999999", "0.3.4-preview.100000000000000"),
+            ]:
+                pre_st = dict(win_delta, currentVersion=before, availableVersion=after)
+                pre_staged = {"valid": True, "version": after, "method": "", "downloadedBytes": 0, "fullArchiveBytes": 0}
+                assert run_cpp(batch, bundle_ver=before, is_mac=False, status_obj=pre_st, staged=pre_staged)[0] == "ready"
+                assert run_cpp(batch, bundle_ver=after, is_mac=False, status_obj=pre_st, staged=pre_staged)[0] == "up-to-date"
 
-        # 2. Long numeric SemVer prerelease ordering (matches the updater's int64 without C++ overflow).
-        for before, after in [
-            ("0.3.4-preview.9", "0.3.4-preview.10"),
-            ("0.3.4-preview.99999999999999", "0.3.4-preview.100000000000000"),
-        ]:
-            pre_st = dict(win_delta, currentVersion=before, availableVersion=after)
-            pre_staged = {"valid": True, "version": after, "method": "", "downloadedBytes": 0, "fullArchiveBytes": 0}
-            assert run_cpp(cpp_bin, bundle_ver=before, is_mac=False, status_obj=pre_st, staged=pre_staged)[0] == "ready"
-            assert run_cpp(cpp_bin, bundle_ver=after, is_mac=False, status_obj=pre_st, staged=pre_staged)[0] == "up-to-date"
+            # 1d. Machine layout marker helper and ResolveUpdaterPaths (P1-1b):
+            subprocess.check_call([str(cpp_bin), "--check-markers"])
 
-        # 1d. Machine layout marker helper and ResolveUpdaterPaths (P1-1b):
-        subprocess.check_call([str(cpp_bin), "--check-markers"])
-
-        # 3. macOS Layer B pending.json survives subsequent manifest_expired check error.
-        mac_pend = {"valid": True, "version": "0.3.2", "method": "delta", "downloadedBytes": 12_000_000, "fullArchiveBytes": 180_000_000}
-        assert run_cpp(cpp_bin, bundle_ver="0.3.0", is_mac=True, status_obj=win_delta, staged=mac_pend)[:5] == (
-            "ready", "0.3.0", "0.3.2", "delta", 93
-        )
-        assert run_cpp(cpp_bin, bundle_ver="0.3.0", is_mac=True, status_obj=win_delta, staged=None)[:5] == (
-            "up-to-date", "0.3.0", "", "", 0
-        )
-        expired_st = {"state": "manifest_expired", "currentVersion": "0.3.0", "message": "manifest expired"}
-        assert run_cpp(cpp_bin, bundle_ver="0.3.0", is_mac=True, status_obj=expired_st, staged=mac_pend) == (
-            "ready", "0.3.0", "0.3.2", "delta", 93, "manifest expired"
-        )
-
-        # 4. Retired WebUI Layer A shell status never promotes unbooted version above bundle_version.
-        shell_st = {"state": "up_to_date", "currentVersion": "0.3.3", "layer": "shell"}
-        assert run_cpp(cpp_bin, bundle_ver="0.3.2", is_mac=True, status_obj=shell_st)[:5] == (
-            "up-to-date", "0.3.2", "", "", 0
-        )
-
-        # 5. Real updater CLI check (when $PIONC is set or a prebuilt one is given) confirms the Pion binary runs.
-        cli_cases = 0
-        if pionc or prebuilt is not None:
-            ud = tmp / "ud_verify"
-            (ud / "updates").mkdir(parents=True)
-            # A status a retired WebUI Layer A build left behind, read back through the real updater CLI.
-            (ud / "updates/status.json").write_text(json.dumps({
-                "state": "staged_app", "currentVersion": "0.3.1", "bundleVersion": "0.3.0",
-                "availableVersion": "0.3.2", "layer": "shell",
-            }), encoding="utf-8")
-            st = json.loads(subprocess.check_output([str(updater_bin), "status", "--user-data-dir", str(ud)]))
-            # Native GPU build keeps authoritative bundle_version 0.3.0 while preserving staged Layer B 0.3.2:
-            assert run_cpp(cpp_bin, bundle_ver="0.3.0", is_mac=True, status_obj=st, staged=mac_pend)[:5] == (
+            # 3. macOS Layer B pending.json survives subsequent manifest_expired check error.
+            mac_pend = {"valid": True, "version": "0.3.2", "method": "delta", "downloadedBytes": 12_000_000, "fullArchiveBytes": 180_000_000}
+            assert run_cpp(batch, bundle_ver="0.3.0", is_mac=True, status_obj=win_delta, staged=mac_pend)[:5] == (
                 "ready", "0.3.0", "0.3.2", "delta", 93
             )
-            cli_cases += 1
+            assert run_cpp(batch, bundle_ver="0.3.0", is_mac=True, status_obj=win_delta, staged=None)[:5] == (
+                "up-to-date", "0.3.0", "", "", 0
+            )
+            expired_st = {"state": "manifest_expired", "currentVersion": "0.3.0", "message": "manifest expired"}
+            assert run_cpp(batch, bundle_ver="0.3.0", is_mac=True, status_obj=expired_st, staged=mac_pend) == (
+                "ready", "0.3.0", "0.3.2", "delta", 93, "manifest expired"
+            )
+
+            # 4. Retired WebUI Layer A shell status never promotes unbooted version above bundle_version.
+            shell_st = {"state": "up_to_date", "currentVersion": "0.3.3", "layer": "shell"}
+            assert run_cpp(batch, bundle_ver="0.3.2", is_mac=True, status_obj=shell_st)[:5] == (
+                "up-to-date", "0.3.2", "", "", 0
+            )
+
+            # 5. Real updater CLI check (when $PIONC is set or a prebuilt one is given) confirms the Pion binary runs.
+            cli_cases = 0
+            if pionc or prebuilt is not None:
+                ud = tmp / "ud_verify"
+                (ud / "updates").mkdir(parents=True)
+                # A status a retired WebUI Layer A build left behind, read back through the real updater CLI.
+                (ud / "updates/status.json").write_text(json.dumps({
+                    "state": "staged_app", "currentVersion": "0.3.1", "bundleVersion": "0.3.0",
+                    "availableVersion": "0.3.2", "layer": "shell",
+                }), encoding="utf-8")
+                st = json.loads(subprocess.check_output([str(updater_bin), "status", "--user-data-dir", str(ud)]))
+                # Native GPU build keeps authoritative bundle_version 0.3.0 while preserving staged Layer B 0.3.2:
+                assert run_cpp(batch, bundle_ver="0.3.0", is_mac=True, status_obj=st, staged=mac_pend)[:5] == (
+                    "ready", "0.3.0", "0.3.2", "delta", 93
+                )
+                cli_cases += 1
+        finally:
+            if batch.stdin is not None:
+                batch.stdin.close()
+            if batch.stdout is not None:
+                batch.stdout.close()
+            rc = batch.wait()
+        assert rc == 0, f"harness --batch exited with {rc}"
 
         print(f"UPDATER_WIRE_PARITY_PASS states={len(states)} cli_cases={cli_cases}")
 

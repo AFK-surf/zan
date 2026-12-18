@@ -10,6 +10,8 @@ import sys
 import tempfile
 from pathlib import Path
 
+from cpp_host_harness import cas_check_call
+
 ROOT = Path(__file__).resolve().parents[2]
 
 
@@ -29,7 +31,7 @@ def main() -> int:
         libs = []
     with tempfile.TemporaryDirectory() as td:
         out = os.path.join(td, "probe.exe" if sys_name == "Windows" else "probe")
-        subprocess.run([cc, *flags, str(probe), "-o", out, *libs], check=True)
+        cas_check_call([cc, *flags, str(probe), "-o", out, *libs], out, work=td)
         run = subprocess.run([out], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
     print(run.stdout, end="")
     if run.returncode != 0 or "ZAN_INVAR_BRIDGE_LEASE_PASS" not in run.stdout:

@@ -4,7 +4,7 @@ from pathlib import Path
 import subprocess
 import tempfile
 
-from cpp_host_harness import cxx_command
+from cpp_host_harness import cas_check_call, cxx_command, exe_name
 
 root = Path(__file__).resolve().parents[2]
 patch = (root / "engine/patches/0001-startup-and-crash.patch").read_text()
@@ -117,7 +117,7 @@ int main() {
 with tempfile.TemporaryDirectory() as d:
     path = Path(d) / "startup.cc"
     path.write_text(cpp)
-    exe = path.with_suffix("")
-    subprocess.run([*cxx_command(os.environ.get("CXX", "c++")), "-std=c++20", "-Wall", "-Wextra",
-                    "-Werror", str(path), "-o", str(exe)], check=True)
+    exe = Path(d) / exe_name(path.stem)
+    cas_check_call([*cxx_command(os.environ.get("CXX", "c++")), "-std=c++20", "-Wall", "-Wextra",
+                    "-Werror", str(path), "-o", str(exe)], exe, work=d)
     subprocess.run([str(exe)], check=True)
