@@ -37,11 +37,17 @@ class DesktopInput:
     def diagnostics(self):
         focused = attr(self.app, "AXFocusedWindow")
         frontmost = attr(self.app, "AXFrontmost")
-        sidebars = self.find("Sidebar", roots=[focused], role="AXGroup") if focused else []
+        roots = [focused] if focused else (attr(self.app, "AXWindows") or [])
+        sidebars = self.find("Sidebar", roots=roots, role="AXGroup")
+        if not sidebars:
+            sidebars = self.find("Sidebar", roots=roots)
         sidebar_labels = [attr(node, "AXDescription") or attr(node, "AXTitle") or ""
                           for node, role in self.nodes(sidebars) if role == "AXButton"]
         return dict(frontmost=bool(frontmost), focused_window=bool(focused),
-                    windows=self.window_titles(), sidebar_buttons=sidebar_labels)
+                    focused_title=attr(focused, "AXTitle") if focused else None,
+                    windows=self.window_titles(),
+                    sidebar_roles=[attr(node, "AXRole") for node in sidebars],
+                    sidebar_buttons=sidebar_labels)
 
     def sidebar_buttons(self, label):
         window = attr(self.app, "AXFocusedWindow")
