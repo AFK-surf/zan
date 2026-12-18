@@ -10,9 +10,10 @@ import glob
 import os
 import subprocess
 import sys
+import tempfile
 import time
 
-from cpp_host_harness import linker_flags
+from cpp_host_harness import CAS_DIR_ENV, CAS_PRUNE_ENV, CAS_STATS_ENV, cas_build, cas_prune_unused, cas_summary, linker_flags
 
 EXTRA_CC_SRCS = {
     "profile_gate_test.cc": ["engine/overlay/chrome/browser/ui/zan/zan_profile_gate.cc"],
@@ -70,16 +71,32 @@ RUN_FIRST = (
 )
 
 
+class CasBuild(list):
+    """A compiler command (a list like any other) that goes through cpp_host_harness's CAS and writes `out`."""
+
+    def __init__(self, cmd: list[str], out: str) -> None:
+        super().__init__(cmd)
+        self.out = out
+
+
+def _capture(cmd: list[str]) -> tuple[int, str]:
+    proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, encoding="utf-8", errors="replace")
+    return proc.returncode, proc.stdout or ""
+
+
 def run_cmds(cmds: list[list[str]]) -> tuple[int, str, float]:
     started = time.monotonic()
     chunks: list[str] = []
     rc = 0
     for cmd in cmds:
-        proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, encoding="utf-8", errors="replace")
-        if proc.stdout:
-            chunks.append(proc.stdout)
-        if proc.returncode != 0:
-            rc = proc.returncode
+        if isinstance(cmd, CasBuild):
+            step_rc, out, _ = cas_build(list(cmd), cmd.out, run=_capture)
+        else:
+            step_rc, out = _capture(cmd)
+        if out:
+            chunks.append(out)
+        if step_rc != 0:
+            rc = step_rc
             break
     return rc, "".join(chunks), time.monotonic() - started
 
@@ -166,6 +183,13 @@ def main() -> int:
     for stream in (sys.stdout, sys.stderr):
         if hasattr(stream, "reconfigure"):
             stream.reconfigure(encoding="utf-8", errors="replace")
+    # Every compile below, in this process and in the *_test.py harnesses it starts, counts its CAS outcome here.
+    with tempfile.TemporaryDirectory(prefix="zan_cpp_cas_stats_") as stats:
+        os.environ[CAS_STATS_ENV] = stats
+        return _main(stats)
+
+
+def _main(stats: str) -> int:
     started = time.monotonic()
     try:
         workers = resolve_workers()
@@ -187,7 +211,7 @@ def main() -> int:
         name = base[:-3]
         exe = os.path.join("ui", "out", f"{name}.exe")
         srcs = [*EXTRA_CC_SRCS.get(base, []), src]
-        tasks.append((name, src, [[*base_cxx, *srcs, "-o", exe], [exe]]))
+        tasks.append((name, src, [CasBuild([*base_cxx, *srcs, "-o", exe], exe), [exe]]))
     for script in py_tests:
         tasks.append((script.replace("\\", "/"), script, [[sys.executable, script]]))
 
@@ -218,7 +242,12 @@ def main() -> int:
         f"{name} {seconds:.1f}s" for name, (_, _, seconds) in sorted(results, key=lambda r: -r[1][2])[:5]
     )
     way = f"{workers}->{boost_workers}" if boosted else str(workers)
-    timing = f"{way}-way parallel on {os.cpu_count()} CPUs, {time.monotonic() - started:.1f}s; slowest: {slowest}"
+    cas = cas_summary(stats)
+    cas_dir = os.environ.get(CAS_DIR_ENV)
+    if cas_dir and not failed and os.environ.get(CAS_PRUNE_ENV) == "1":
+        removed_m, removed_b, kept = cas_prune_unused(cas_dir, stats)
+        cas += f" pruned={removed_m}/{removed_b} kept={kept / 1048576:.1f}MB"
+    timing = f"{way}-way parallel on {os.cpu_count()} CPUs, {time.monotonic() - started:.1f}s; {cas}; slowest: {slowest}"
     if failed:
         print(f"WIN_OFFLINE_TESTS_FAILED: {len(failed)}/{len(results)} failed: {', '.join(failed)} ({timing})", flush=True)
         return 1

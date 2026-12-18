@@ -61,6 +61,35 @@ class NativeCI(unittest.TestCase):
             with self.assertRaises(AssertionError):
                 with_probes(invalid, first=first)
 
+    def test_win_tests_compile_through_cas_and_run_every_binary(self):
+        seen: list[tuple[str, list[str], str]] = []
+
+        def fake_cas_build(cmd, out, *, run, work=None):
+            seen.append(("cas", list(cmd), out))
+            return 0, "", "hit"
+
+        def fake_run(cmd, **kwargs):
+            seen.append(("run", list(cmd), ""))
+            return subprocess.CompletedProcess(cmd, 0, stdout="ran\n")
+
+        build = run_win_tests.CasBuild(["clang++", "x_test.cc", "-o", "ui/out/x_test.exe"], "ui/out/x_test.exe")
+        self.assertEqual(build, ["clang++", "x_test.cc", "-o", "ui/out/x_test.exe"])
+        with mock.patch.object(run_win_tests, "cas_build", side_effect=fake_cas_build), \
+                mock.patch.object(run_win_tests.subprocess, "run", side_effect=fake_run):
+            rc, out, _ = run_win_tests.run_cmds([build, ["ui/out/x_test.exe"]])
+        self.assertEqual((rc, out), (0, "ran\n"))
+        # The build may come from the cache; the binary itself always runs.
+        self.assertEqual(seen, [("cas", list(build), "ui/out/x_test.exe"), ("run", ["ui/out/x_test.exe"], "")])
+
+        def failing_cas_build(cmd, out, *, run, work=None):
+            return 1, "error: x\n", "fail"
+
+        seen.clear()
+        with mock.patch.object(run_win_tests, "cas_build", side_effect=failing_cas_build), \
+                mock.patch.object(run_win_tests.subprocess, "run", side_effect=fake_run):
+            rc, out, _ = run_win_tests.run_cmds([build, ["ui/out/x_test.exe"]])
+        self.assertEqual((rc, out, seen), (1, "error: x\n", []))
+
     def test_bad_inventory_never_falls_back_to_test(self):
         path = self.root / "inventory.tsv"
         for data, message in [(None, "Expected runtime inventory"), ("  ", "Empty runtime inventory"),
@@ -250,6 +279,10 @@ class NativeCI(unittest.TestCase):
         self.assertIn("entry point", out)
         self.assertNotIn("ignored line", out)
         self.assertIn("WIN_CI_LANES:", out)
+        # Lane A says how long each step took, in the order they ran.
+        self.assertRegex(out, r"LANE_A_STEPS: shell_ui [0-9.]+s, zan_shell [0-9.]+s, dll [0-9.]+s, build_trace [0-9.]+s, "
+                              r"win_embed_smoke\.c [0-9.]+s, dumpbin [0-9.]+s, smoke_r1 [0-9.]+s, smoke_r2 [0-9.]+s, "
+                              r"smoke_r3 [0-9.]+s\n")
 
     def test_run_win_ci_browser_false_skips_inventory_and_trace(self):
         env = self._base_win_ci_env(browser_changed=False)

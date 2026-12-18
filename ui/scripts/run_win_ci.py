@@ -59,13 +59,37 @@ def _filter_dumpbin_headers(text: str) -> str:
     )
 
 
+def _timed_step(timings: list[str], label: str, cmd: Sequence[str], *, env: Mapping[str, str],
+                cwd: str | None = None) -> tuple[int, str]:
+    started = time.monotonic()
+    try:
+        return _run_step(cmd, env=env, cwd=cwd)
+    finally:
+        timings.append(f"{label} {time.monotonic() - started:.1f}s")
+
+
 def run_lane_a(
     base_env: Mapping[str, str],
     *,
     cwd: str | None = None,
     python_exe: str = sys.executable,
 ) -> tuple[int, str, float]:
-    """Serial Pion test/build + trace + Win32 embed smoke lane (single PION_CACHE_DIR writer)."""
+    """Serial Pion test/build + trace + Win32 embed smoke lane (single PION_CACHE_DIR writer), ending with one
+    LANE_A_STEPS line that says how long each step it ran took."""
+    timings: list[str] = []
+    rc, out, secs = _run_lane_a(base_env, timings, cwd=cwd, python_exe=python_exe)
+    if timings:
+        out += ("" if not out or out.endswith("\n") else "\n") + "LANE_A_STEPS: " + ", ".join(timings) + "\n"
+    return rc, out, secs
+
+
+def _run_lane_a(
+    base_env: Mapping[str, str],
+    timings: list[str],
+    *,
+    cwd: str | None = None,
+    python_exe: str = sys.executable,
+) -> tuple[int, str, float]:
     started = time.monotonic()
     chunks: list[str] = []
     pionc = base_env["PIONC"]
@@ -88,7 +112,7 @@ def run_lane_a(
     )
 
     # 1. shell_ui Pion tests
-    rc, out = _run_step([pionc, "test", "ui/packages/shell_ui"], env=clean_env, cwd=cwd)
+    rc, out = _timed_step(timings, "shell_ui", [pionc, "test", "ui/packages/shell_ui"], env=clean_env, cwd=cwd)
     chunks.append(out)
     if rc != 0:
         return rc, "".join(chunks), time.monotonic() - started
@@ -110,13 +134,14 @@ def run_lane_a(
             return 1, "".join(chunks), time.monotonic() - started
         zan_shell_env = _clean_env(clean_env, set_vars={"ZAN_RUNTIME_INVENTORY_OUT": inventory})
 
-    rc, out = _run_step([pionc, "test", "ui/packages/zan_shell"], env=zan_shell_env, cwd=cwd)
+    rc, out = _timed_step(timings, "zan_shell", [pionc, "test", "ui/packages/zan_shell"], env=zan_shell_env, cwd=cwd)
     chunks.append(out)
     if rc != 0:
         return rc, "".join(chunks), time.monotonic() - started
 
     # 3. Build zan_invar_shell.dll and report size
-    rc, out = _run_step(
+    rc, out = _timed_step(
+        timings, "dll",
         [pionc, "build", "--no-main", "--emit-cdylib", dll_rel, "ui/packages/zan_shell"],
         env=clean_env,
         cwd=cwd,
@@ -129,7 +154,8 @@ def run_lane_a(
 
     # 4. Build trace DLL when browser cases are due
     if browser_changed:
-        rc, out = _run_step(
+        rc, out = _timed_step(
+            timings, "build_trace",
             [python_exe, "-B", "ui/scripts/real_browser/build_trace.py", "--inventory", inventory],
             env=clean_env,
             cwd=cwd,
@@ -139,7 +165,8 @@ def run_lane_a(
             return rc, "".join(chunks), time.monotonic() - started
 
     # 5. Compile win_embed_smoke.exe with exact original flags
-    rc, out = _run_step(
+    rc, out = _timed_step(
+        timings, "win_embed_smoke.c",
         [
             cc,
             "-O2",
@@ -162,7 +189,7 @@ def run_lane_a(
         return rc, "".join(chunks), time.monotonic() - started
 
     # 6. Inspect DLL headers
-    rc, out = _run_step([dumpbin, "/headers", dll_rel], env=clean_env, cwd=cwd)
+    rc, out = _timed_step(timings, "dumpbin", [dumpbin, "/headers", dll_rel], env=clean_env, cwd=cwd)
     filtered = _filter_dumpbin_headers(out)
     if filtered:
         chunks.append(filtered)
@@ -174,24 +201,25 @@ def run_lane_a(
     # 7. Run all 3 rounds of win_embed_smoke.exe in original order
     smoke_exec = os.path.join(work_root, smoke_rel)
     env_r1 = _clean_env(clean_env, set_vars={"INVAR_NO_DCOMP": "1"}, unset_vars=("INVAR_ALLOW_OPAQUE_CLEAR",))
-    rc, out = _run_step([smoke_exec, dll_rel, "--expect-clear-fail"], env=env_r1, cwd=cwd)
+    rc, out = _timed_step(timings, "smoke_r1", [smoke_exec, dll_rel, "--expect-clear-fail"], env=env_r1, cwd=cwd)
     chunks.append(out)
     if rc != 0:
         return rc, "".join(chunks), time.monotonic() - started
 
     env_r2 = _clean_env(clean_env, unset_vars=("INVAR_NO_DCOMP", "INVAR_ALLOW_OPAQUE_CLEAR"))
-    rc, out = _run_step([smoke_exec, dll_rel, "--sidebar-corners", corners_rel], env=env_r2, cwd=cwd)
+    rc, out = _timed_step(timings, "smoke_r2", [smoke_exec, dll_rel, "--sidebar-corners", corners_rel], env=env_r2, cwd=cwd)
     chunks.append(out)
     if rc != 0:
         return rc, "".join(chunks), time.monotonic() - started
 
     env_r3 = _clean_env(clean_env, set_vars={"INVAR_ALLOW_OPAQUE_CLEAR": "1"}, unset_vars=("INVAR_NO_DCOMP",))
-    rc, out = _run_step([smoke_exec, dll_rel], env=env_r3, cwd=cwd)
+    rc, out = _timed_step(timings, "smoke_r3", [smoke_exec, dll_rel], env=env_r3, cwd=cwd)
     chunks.append(out)
     if rc != 0:
         chunks.append(f"win_embed_smoke failed with RC={rc}\n")
         if os.path.isfile(cdb_path):
-            _, cdb_out = _run_step(
+            _, cdb_out = _timed_step(
+                timings, "cdb",
                 [cdb_path, "-g", "-c", "r; .exr -1; kp; q", smoke_exec, dll_rel],
                 env=env_r3,
                 cwd=cwd,
