@@ -238,7 +238,7 @@ pub fn shell_space_theme(model : ShellModel) -> proto::SpaceTheme {
   for item in model.spaces() {
     if item.id == sid { return st_theme_of_item(item) }
   }
-  st_theme_of_item(ShellSpaceItem::{ id: "", name: "", accent_rgba: 0x007AFFFFL, theme: proto::space_theme_unset(), icon: "" })
+  st_theme_of_item(ShellSpaceItem::{ id: "", name: "", accent_rgba: 0x007AFFFFL, theme: proto::space_theme_unset(), icon: "", profile: "", shortcut: "" })
 }
 
 ///| Whether the active Space's theme is being edited live (a drag, arrow keys, a slider): a frame color change then

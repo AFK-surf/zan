@@ -19,14 +19,18 @@ fn spi_icon(k : Int) -> String {
 
 /// `n` Spaces ("s0" ... named "Space k"), icons in turn (spi_icon), Space 0 on Paper and the others in a color each,
 /// the `active`-th active.
-fn spi_snapshot(n : Int, active : Int, dark~ : Bool = false, width~ : Int = 240) -> String {
+/// (`keys`: the keys the host binds to each of the first nine Spaces, its place after them, as `⌃` gives `⌃1`; ""
+/// binds none. `profile`: the one Profile's name. `long`: rather long names.)
+fn spi_snapshot(n : Int, active : Int, dark~ : Bool = false, width~ : Int = 240, keys~ : String = "", profile~ : String = "Default", long~ : Bool = false) -> String {
   let colors = ["#D11149", "#1A8FE3", "#2E9E5B", "#8E44AD", "#E67E22", "#16A085", "#C0392B", "#2C3E50"]
   let sps : Array[String] = []
   for k in 0..<n {
     let theme = if k == 0 { "" } else { ",\"theme\":{\"points\":[{\"x\":0.6,\"y\":0.4,\"color\":\"\{colors[k % colors.length()]}\"}]}" }
-    sps.push("{\"id\":\"s\{k}\",\"name\":\"Space \{k}\",\"profileId\":\"Default\",\"icon\":\"\{spi_icon(k)}\"\{theme}}")
+    let name = if long { "A Space with a rather long name \{k}" } else { "Space \{k}" }
+    let bound = if keys != "" && k < 9 { ",\"shortcut\":\"\{keys}\{k + 1}\"" } else { "" }
+    sps.push("{\"id\":\"s\{k}\",\"name\":\"\{name}\",\"profileId\":\"Default\",\"icon\":\"\{spi_icon(k)}\"\{bound}\{theme}}")
   }
-  "{\"windowId\":\"w-icons\",\"darkMode\":\{dark},\"activeProfileId\":\"Default\",\"activeSpaceId\":\"s\{active}\",\"activeTabId\":1,\"sidebarWidth\":\{width},\"profiles\":[{\"id\":\"Default\",\"name\":\"Default\",\"active\":true}],\"spaces\":[" +
+  "{\"windowId\":\"w-icons\",\"darkMode\":\{dark},\"activeProfileId\":\"Default\",\"activeSpaceId\":\"s\{active}\",\"activeTabId\":1,\"sidebarWidth\":\{width},\"profiles\":[{\"id\":\"Default\",\"name\":\"\{profile}\",\"active\":true}],\"spaces\":[" +
   sps.join(",") +
   "],\"tabs\":[{\"id\":1,\"title\":\"Tab 1\",\"url\":\"https://t1.example\",\"spaceId\":\"s\{active}\"}]}"
 }
@@ -548,6 +552,103 @@ test "Space icons: the keyboard reaches every icon, Enter switches, a resting po
     t.key(ui::key_enter)
     t.run_for(100.0)
     debug_assert(calls.contains("showProfileInWindow:" + json_obj_space_switch("Default", "s4")), "Enter switches to the focused Space: \{calls.join(" | ")}")
+    t.dispose()
+  })
+}
+
+test "Space tips: a tip stays whole in the sidebar, its shadow uncut, light and dark, long names, with and without keys, 160 and 240pt" {
+  with_zan_test_globals(fn() {
+    for dark in [false, true] {
+      for w in [160.0, 240.0] {
+        for long in [false, true] {
+          for keys in ["", "⌃", "Alt+", "Ctrl+Shift+"] {
+          let store = SidebarStore::new(7807, fn(_, _) { () }, fn(_, _, _, _) { () })
+          store.apply_snapshot(parse_snapshot_json(spi_snapshot(if w < 200.0 { 1 } else { 3 }, 0, dark=dark, width=w.to_int(), long=long, keys=keys, profile=if long { "A Profile with a rather long name" } else { "Default" })))
+          let t = spi_tester(store, w)
+          t.run_for(400.0)
+          let tag = "\{if dark { "dark" } else { "light" }} \{w}pt\{if long { " long" } else { "" }} \{keys}"
+          // (one Space at 160pt: two already pack into the dot strip there, which shows no tips)
+          let name = if long { "A Space with a rather long name 0" } else { "Space 0" }
+          let (x, y, bw, bh) = t.get(view::Role::Button, label="Space " + name).rect
+          t.move_to(x + bw / 2.0, y + bh / 2.0)
+          t.run_for(700.0)
+          match t.query(view::Role::Tooltip, label=name) {
+            Some(tip) => {
+              let (tx, ty, tw, th) = tip.rect
+              debug_assert(tx >= 0.0 && tx + tw <= w && ty >= 0.0 && ty + th <= y, "\{tag}: the tip inside the sidebar, above its icon (\{tx},\{ty} \{tw}x\{th})")
+            }
+            None => debug_assert(false, "\{tag}: the tip shows")
+          }
+          t.assert_shadow_clip(sigma=2.5, include_viewport=true, label="space tip " + tag)
+          lg::assert_apple_ui(t, label="space tip " + tag)
+          t.dispose()
+          }
+        }
+      }
+    }
+  })
+}
+
+/// The words drawn in the tip named `name`, left to right; none where it is not shown.
+fn spi_tip_words(t : ui::Tester, name : String) -> Array[String] {
+  guard t.query(view::Role::Tooltip, label=name) is Some(tip) else { return [] }
+  let (tx, ty, tw, th) = tip.rect
+  let found : Array[(Double, String)] = []
+  for w in t.words() {
+    let (s, x, y, _, _, _) = w
+    if s != "" && x >= tx - 0.5 && x <= tx + tw + 0.5 && y >= ty - 0.5 && y <= ty + th + 0.5 {
+      let mut at = found.length()
+      while at > 0 && found[at - 1].0 > x {
+        at -= 1
+      }
+      found.insert(at, (x, s))
+    }
+  }
+  let out : Array[String] = []
+  for f in found { out.push(f.1) }
+  out
+}
+
+test "Space tips: the name, the keys the host binds, a cap each, and the Space's Profile; no keys where it binds none, no Profile in a sidebar too narrow" {
+  with_zan_test_globals(fn() {
+    let tip_of = fn(w : Double, keys : String) -> Array[String] {
+      let store = SidebarStore::new(7808, fn(_, _) { () }, fn(_, _, _, _) { () })
+      store.apply_snapshot(parse_snapshot_json(spi_snapshot(if w < 200.0 { 1 } else { 3 }, 0, width=w.to_int(), keys=keys, profile="Work")))
+      let t = spi_tester(store, w)
+      t.run_for(400.0)
+      let (x, y, bw, bh) = t.get(view::Role::Button, label="Space Space 0").rect
+      t.move_to(x + bw / 2.0, y + bh / 2.0)
+      t.run_for(700.0)
+      let out = spi_tip_words(t, "Space 0")
+      lg::assert_apple_ui(t, label="space tip \{w}pt \{keys}")
+      t.dispose()
+      out
+    }
+    let mac = tip_of(280.0, "⌃")
+    debug_assert(mac == ["Space 0", "⌃", "1", "Work"], "the name, a cap for each key, then the Profile: \{mac.join(" | ")}")
+    let win = tip_of(280.0, "Alt+")
+    debug_assert(win == ["Space 0", "Alt", "1", "Work"], "Alt+1 a cap each: \{win.join(" | ")}")
+    let none = tip_of(280.0, "")
+    debug_assert(none == ["Space 0", "Work"], "no caps where the host binds no keys: \{none.join(" | ")}")
+    let narrow = tip_of(160.0, "⌃")
+    debug_assert(narrow == ["Space 0", "⌃", "1"], "a 160pt sidebar: the name and the keys: \{narrow.join(" | ")}")
+  })
+}
+
+test "Space tips: a Profile renamed is drawn renamed in the tip that is open" {
+  with_zan_test_globals(fn() {
+    let store = SidebarStore::new(7809, fn(_, _) { () }, fn(_, _, _, _) { () })
+    store.apply_snapshot(parse_snapshot_json(spi_snapshot(3, 0, width=280, profile="Work")))
+    let t = spi_tester(store, 280.0)
+    t.run_for(400.0)
+    let (x, y, bw, bh) = t.get(view::Role::Button, label="Space Space 1").rect
+    t.move_to(x + bw / 2.0, y + bh / 2.0)
+    t.run_for(700.0)
+    debug_assert(spi_tip_words(t, "Space 1") == ["Space 1", "Work"], "the Profile as given")
+    store.apply_snapshot(parse_snapshot_json(spi_snapshot(3, 0, width=280, profile="Home")))
+    t.run_for(100.0)
+    let now = spi_tip_words(t, "Space 1")
+    debug_assert(now == ["Space 1", "Home"], "the Profile renamed: \{now.join(" | ")}")
     t.dispose()
   })
 }
