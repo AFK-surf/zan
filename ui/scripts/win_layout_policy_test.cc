@@ -797,6 +797,14 @@ void TestExtensionsPolicyOrderingBudgetAndAnchor() {
   assert(fb.x == 204 && fb.y == 8 && fb.w == 28 && fb.h == 28);
   auto clamped = ClampExtensionAnchorRect(240, 700, 999, -20, 28, 28);
   assert(clamped.x == 212 && clamped.y == 0 && clamped.w == 28 && clamped.h == 28);
+
+  // Extension popups use the Zan floating rim: 12pt corners, elevation-16
+  // shadow and an explicit 1px theme stroke (MD elevation drops it otherwise).
+  constexpr zan::ExtensionPopupStyle popup_style = zan::GetExtensionPopupStyle();
+  static_assert(popup_style.corner_radius_dip == 12);
+  static_assert(popup_style.shadow_elevation == 16);
+  static_assert(popup_style.draw_border_stroke);
+  assert(zan::GetExtensionPopupStyle().corner_radius_dip == 12);
 }
 
 void TestUpdaterPolicyPathResolutionAndDeltaSavings() {
