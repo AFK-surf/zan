@@ -138,6 +138,15 @@ while IFS= read -r -d '' p; do
       ui=true
       browser=true
       ;;
+    updater/pion/src/platform_mac*.pion|updater/pion/src/update_workflow*.pion|updater/pion/src/update_command.pion)
+      # the updater's macOS branches: native-ui runs updater/pion's tests on macos-15, the one runner where its
+      # macOS-only tests (quarantine through xattr) run. test-classify-ci-changes.sh holds every updater/pion/src file
+      # that branches on macOS to this arm.
+      updater=true
+      updater_win=true
+      installer=true
+      ui=true
+      ;;
     updater/*|installer/*|scripts/release/*)
       updater=true
       updater_win=true

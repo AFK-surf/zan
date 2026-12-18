@@ -177,7 +177,9 @@ fn mac_clear_quarantine(w : World, path : String) -> Unit {
   if fs::stat(w, path) is Err(_) { return }
   let _ = proc::output(
     w,
-    ["/usr/bin/xattr", "-dr", "com.apple.quarantine", path],
+    // -s acts on each symlink itself: a link inside the bundle loses its own
+    // quarantine, and the file it points at (maybe outside the bundle) keeps its.
+    ["/usr/bin/xattr", "-drs", "com.apple.quarantine", path],
     proc::spawn_options(),
     proc::output_options(),
   )
