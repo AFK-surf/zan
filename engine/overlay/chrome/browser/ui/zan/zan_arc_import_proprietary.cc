@@ -1,7 +1,9 @@
 #include "chrome/browser/ui/zan/zan_arc_import_proprietary.h"
 
 #include <memory>
+#include <string>
 #include <utility>
+#include <vector>
 
 #include "base/callback_list.h"
 #include "base/containers/span.h"
@@ -11,6 +13,7 @@
 #include "base/files/scoped_temp_dir.h"
 #include "base/functional/bind.h"
 #include "base/functional/callback_helpers.h"
+#include "base/memory/weak_ptr.h"
 #include "base/strings/string_util.h"
 #include "base/strings/utf_string_conversions.h"
 #include "base/task/bind_post_task.h"
@@ -189,7 +192,7 @@ int ImportSearch(Profile* profile, const std::vector<Engine>& engines) {
     data.SetShortName(base::UTF8ToUTF16(CleanTitle(e.name)));
     if (data.short_name().empty()) data.SetShortName(data.keyword());
     data.is_active = TemplateURLData::ActiveStatus::kTrue;
-    data.SetURL(e.url);
+    data.SetURL(SearchUrlTemplate(e.url));
     auto engine = std::make_unique<TemplateURL>(data);
     if (engine->url_ref().IsValid(service->search_terms_data()) && service->Add(std::move(engine))) ++added;
   }
@@ -253,6 +256,23 @@ void WithSearchLoaded(Profile* profile, base::OnceClosure run) {
         next.RunAndReset();
       }, std::move(subscription), std::move(resume)));
   service->Load();
+}
+
+void RepairSearch(Profile* profile) {
+  WithSearchLoaded(profile, base::BindOnce([](base::WeakPtr<Profile> profile) {
+    auto* service = profile ? TemplateURLServiceFactory::GetForProfile(profile.get()) : nullptr;
+    if (!service || !service->loaded()) return;
+    std::vector<std::pair<TemplateURL*, std::string>> fixes;
+    for (TemplateURL* engine : service->GetTemplateURLs()) {
+      if (engine->type() != TemplateURL::NORMAL || engine->prepopulate_id() != 0) continue;
+      std::string url = SearchUrlTemplate(engine->url());
+      if (url != engine->url()) fixes.emplace_back(engine, std::move(url));
+    }
+    for (auto& [engine, url] : fixes) {
+      const std::u16string name = engine->short_name(), keyword = engine->keyword();
+      service->ResetTemplateURL(engine, name, keyword, url);
+    }
+  }, profile->GetWeakPtr()));
 }
 
 void Assets::Count(base::DictValue& counts) const {

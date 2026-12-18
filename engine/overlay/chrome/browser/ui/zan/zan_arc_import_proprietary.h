@@ -27,6 +27,8 @@ struct Assets {
 using Decode = std::optional<Json> (*)(std::string_view);
 Assets Read(const base::FilePath& root, const Json& sidebar, const Kinds& kinds, Decode decode);
 void WithSearchLoaded(Profile* profile, base::OnceClosure run);
+// Rewrites search engines an earlier import stored with a literal `%s`.
+void RepairSearch(Profile* profile);
 void RecordInserted(const base::DictValue& applied, base::DictValue& receipt);
 
 }  // namespace zan::arc::assets
