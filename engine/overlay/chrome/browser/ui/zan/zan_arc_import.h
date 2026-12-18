@@ -10,6 +10,7 @@
 
 #include "base/files/file_path.h"
 #include "base/functional/callback.h"
+#include "base/memory/raw_ptr.h"
 #include "base/memory/scoped_refptr.h"
 #include "base/memory/weak_ptr.h"
 #include "base/scoped_observation.h"
@@ -115,14 +116,14 @@ class ZanArcImport : public ui::SelectFileDialog::Listener,
   base::WeakPtr<Profile> active_profile_, source_profile_, run_profile_;
   std::set<std::string> preview_;
   bool busy_ = false, updating_extensions_ = false, custom_root_ = false;
-  const arc::BrowserSource* source_ = &arc::DefaultSource();
+  raw_ptr<const arc::BrowserSource> source_ = &arc::DefaultSource();
   std::string source_profile_dir_;
   base::FilePath root_;  // the folder of the StorableSidebar.json picked here, if any
   scoped_refptr<ui::SelectFileDialog> dialog_;
   ReplyCallback pick_reply_;
   base::RepeatingClosure on_progress_;
   std::map<std::string, base::DictValue> progress_;
-  const arc::BrowserSource* run_source_ = &arc::DefaultSource();
+  raw_ptr<const arc::BrowserSource> run_source_ = &arc::DefaultSource();
   std::string run_profile_dir_;
   base::FilePath run_root_;
   bool history_ = false, passwords_ = false, cookies_ = false, local_storage_ = false, indexed_db_ = false;

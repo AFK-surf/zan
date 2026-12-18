@@ -107,7 +107,7 @@ FirefoxBookmarksRead ReadFirefoxBookmarks(const base::FilePath& root, std::strin
   bool unsupported_version = false;
   std::vector<arc::MozBookmarkRow> rows;
   const OpenDbStatus st = OpenArcDatabase(
-      places, "FirefoxPlaces", arc::kMaxPlacesBytes, [&](sql::Database& db) -> arc::QueryResult {
+      places, "FirefoxImporter", arc::kMaxPlacesBytes, [&](sql::Database& db) -> arc::QueryResult {
         rows.clear();
         unsupported_version = false;
         if (!CheckPlacesSchema(db, unsupported_version)) return {false, 0, 0};
@@ -150,7 +150,7 @@ FirefoxHistoryScan CountFirefoxHistory(const base::FilePath& root,
   bool unsupported_version = false;
   int64_t count = 0;
   const OpenDbStatus st = OpenArcDatabase(
-      places, "FirefoxPlaces", arc::kMaxPlacesBytes, [&](sql::Database& db) -> arc::QueryResult {
+      places, "FirefoxImporter", arc::kMaxPlacesBytes, [&](sql::Database& db) -> arc::QueryResult {
         count = 0;
         unsupported_version = false;
         if (!CheckPlacesSchema(db, unsupported_version)) return {false, 0, 0};
@@ -180,7 +180,7 @@ std::string ReadFirefoxHistory(const base::FilePath& root,
   const int64_t since_unix_us = arc::ChromiumUsToFirefoxSinceUs(now_chromium_us - arc::kHistoryDays * arc::kDayUs);
   bool unsupported_version = false;
   const OpenDbStatus st = OpenArcDatabase(
-      places, "FirefoxPlaces", arc::kMaxPlacesBytes, [&](sql::Database& db) -> arc::QueryResult {
+      places, "FirefoxImporter", arc::kMaxPlacesBytes, [&](sql::Database& db) -> arc::QueryResult {
         out.clear();
         unsupported_version = false;
         if (!CheckPlacesSchema(db, unsupported_version)) return {false, 0, 0};

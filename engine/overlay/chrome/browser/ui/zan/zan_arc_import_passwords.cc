@@ -27,6 +27,7 @@
 #include "chrome/browser/ui/zan/zan_arc_import.h"
 #include "chrome/browser/ui/zan/zan_arc_import_cookies.h"
 #include "chrome/browser/ui/zan/zan_arc_import_extra.h"
+#include "chrome/browser/ui/zan/zan_arc_import_localstorage.h"
 #include "chrome/browser/ui/zan/zan_arc_import_passwords_policy.h"
 #include "components/keyed_service/core/service_access_type.h"
 #include "components/password_manager/core/browser/password_form.h"
@@ -344,7 +345,7 @@ void ZanArcImport::Secrets() {
   if (cookies_) SetProgress("cookies", "running");
   if (!base::ThreadPool::PostTaskAndReplyWithResult(
           FROM_HERE, {base::MayBlock(), base::TaskPriority::USER_VISIBLE, base::TaskShutdownBehavior::SKIP_ON_SHUTDOWN},
-          base::BindOnce(&ReadSecrets, run_source_, run_root_, run_profile_dir_, passwords_, cookies_),
+          base::BindOnce(&ReadSecrets, run_source_.get(), run_root_, run_profile_dir_, passwords_, cookies_),
           base::BindOnce(&ZanArcImport::SecretsRead, weak_factory_.GetWeakPtr()))) {
     if (passwords_) SetProgress("passwords", "error", 0, "passwords_unavailable");
     if (cookies_) SetProgress("cookies", "error", 0, "cookies_unavailable");

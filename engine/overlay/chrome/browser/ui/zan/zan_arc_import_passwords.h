@@ -10,6 +10,7 @@
 #include <vector>
 
 #include "base/files/file_path.h"
+#include "base/memory/raw_ptr.h"
 #include "chrome/browser/ui/zan/zan_arc_import.h"
 #include "chrome/browser/ui/zan/zan_arc_import_passwords_policy.h"
 #include "chrome/browser/ui/zan/zan_import_sources_policy.h"
@@ -38,7 +39,7 @@ class SharedSourceKey {
 
  private:
   base::FilePath user_data_;
-  const arc::BrowserSource* source_;
+  raw_ptr<const arc::BrowserSource> source_;
   BsslCipher cipher_;
   bool attempted_ = false;
   arc::KeyStatus status_ = arc::KeyStatus::kFailed;
