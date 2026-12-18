@@ -33,7 +33,7 @@ pub fn updater_main(w : World, allow_test_keys : Bool) -> Int {
   let args = world_args(w)
   if maybe_updater_command(w, args, trust) is Some(code) { return code }
   let _ = os::stderr_write_str(w, if args.length() < 2 {
-    "usage: zan-updater <check|apply|machine-apply|relaunch|verify-boot|prepare-shell|status> [flags]\n"
+    "usage: zan-updater <check|apply|machine-apply|relaunch|status> [flags]\n"
   } else { "unknown subcommand \"" + args[1] + "\"\n" })
   2
 }

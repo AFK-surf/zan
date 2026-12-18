@@ -9,7 +9,7 @@ import { shouldUploadViaS3 } from "./r2-s3.mjs";
 
 const version = "0.4.0";
 const zip = `releases/${version}/Zan-${version}-win32-x64.zip`;
-const shell = `releases/${version}/zan-shell-${version}.tar.gz`;
+const largeDelta = `releases/${version}/deltas/darwin-arm64-from-0.3.8.zdelta`;
 const entry = fileURLToPath(new URL("./publish-r2-release.mjs", import.meta.url));
 const preload = new URL("./fixtures/publisher-host.mjs", import.meta.url).href;
 
@@ -20,7 +20,6 @@ function publish(t, scenario) {
   fs.writeFileSync(journal, "");
   const assets = path.join(tmp, "assets");
   const args = ["--experimental-test-module-mocks", "--import", preload, entry, "--version", version, "--assets-dir", assets];
-  if (scenario === "large-shell") args.push("--shell-dir", assets);
   if (scenario.startsWith("renew")) args.push("--renew-latest-only");
   const result = spawnSync(process.execPath, args, {
     env: {
@@ -129,12 +128,12 @@ test("a same-engine ancestor still gets a delta alongside the newest cross-engin
   assertPublishedDeltas(result, ["0.3.8", "0.3.7"]);
 });
 
-test("a large shell alone resolves S3 credentials and verifies the upload", (t) => {
-  const result = publish(t, "large-shell");
+test("a large delta alone resolves S3 credentials and verifies the upload", (t) => {
+  const result = publish(t, "large-delta");
   assert.equal(result.events.filter((event) => event === mapped).length, 1);
   publishedLatestLast(result);
-  const upload = result.events.indexOf(`s3 ${shell}`);
-  assert.ok(upload >= 0 && result.events.slice(upload + 1).includes(`get ${shell}`));
+  const upload = result.events.indexOf(`s3 ${largeDelta}`);
+  assert.ok(upload >= 0 && result.events.slice(upload + 1).includes(`get ${largeDelta}`));
 });
 
 test("manifest renewal waits for its latest PUT", (t) => {

@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * Publish a signed Zan release (full installers, full archives, Layer A shell delta,
+ * Publish a signed Zan release (full installers, full archives,
  * Layer B .zdelta binary patches against recent prior releases, and atomic signed latest.json)
  * to the public Cloudflare R2 bucket `zan-releases`.
  *
@@ -15,7 +15,6 @@
  *   node scripts/release/publish-r2-release.mjs \
  *     --version 0.3.1 \
  *     --assets-dir release-assets \
- *     --shell-dir shell/public \
  *     [--min-binary-version 0.3.1] \
  *     [--key-id zan-rel-2026-01] \
  *     [--priv-key-file /path/to/key] \
@@ -58,8 +57,6 @@ const engineManifest = JSON.parse(
     "utf8",
   ),
 );
-const shellDirFlag = readFlag("--shell-dir", "");
-const shellDir = shellDirFlag ? path.resolve(rootDir, shellDirFlag) : "";
 const explicitMinBinaryVersion = readFlag("--min-binary-version", "").replace(/^v/, "");
 const keyId = readFlag("--key-id", process.env.ZAN_UPDATE_KEY_ID || "zan-rel-2026-01");
 const privKeyFile = readFlag("--priv-key-file", "");
@@ -171,7 +168,7 @@ function s3Target(relKey) {
 }
 
 async function s3PutAndVerify(relKey, localPath, contentType, cacheControl, localInfo) {
-  // The preflight covers the four main assets; any other large object (a shell archive) resolves here.
+  // The preflight covers the four main assets; any other large object (a .zdelta) resolves here.
   if (!s3Credentials) {
     s3Credentials = await resolveS3Credentials({ env: process.env, apiToken: CF_API_TOKEN, accountId: CF_ACCOUNT_ID });
   }
@@ -321,19 +318,6 @@ try {
     }
   }
 
-  // 3. Optional Layer A shell archive (omitted on native GPU releases with no shell/public)
-  const shellTarName = `zan-shell-${version}.tar.gz`;
-  const shellTarPath = path.join(workDir, shellTarName);
-  let shellPack = null;
-  if (shellDir && fs.existsSync(path.join(shellDir, "index.html"))) {
-    shellPack = JSON.parse(
-      runCapture(toolBin, ["shell-pack", "--shell-dir", shellDir, "--out", shellTarPath]),
-    );
-    console.log(`Layer A shell archive: ${shellPack.size} bytes (${shellPack.sha256})`);
-  } else {
-    console.log("Native GPU release: omitting legacy Layer A shell archive.");
-  }
-
   // 4. Unpack current release bundles & compute platform-aware canonical treeSha256 (P0-2)
   const curMacDir = extractArchive(toolBin, macTar, path.join(workDir, "cur-mac"));
   const curWinDir = extractArchive(toolBin, winZip, path.join(workDir, "cur-win"));
@@ -374,30 +358,8 @@ try {
     }
   }
 
-  // P1-1: Auto-resolve minBinaryVersion so legacy shell-only releases activate Layer A (~126 KB) automatically.
-  // Native GPU releases (shellPack == null) always distribute via Layer B .zdelta binary patches.
-  let minBinaryVersion = explicitMinBinaryVersion;
-  if (!minBinaryVersion) {
-    minBinaryVersion = version;
-    if (shellPack && prevManifest && prevManifest.engineVersion === engineManifest.engineVersion && prevManifest.minBinaryVersion) {
-      const prevTag = `v${prevManifest.version}`;
-      try {
-        // Verify tag exists and no native binary/packaging/engine files changed since prevTag.
-        runCapture("git", ["rev-parse", "-q", "--verify", `refs/tags/${prevTag}`], { cwd: rootDir });
-        const nativeDiff = runCapture(
-          "git",
-          ["diff", "--name-only", `${prevTag}..HEAD`, "--", "updater/", "scripts/release/", "engine-manifest.json"],
-          { cwd: rootDir },
-        );
-        if (nativeDiff === "") {
-          minBinaryVersion = prevManifest.minBinaryVersion;
-          console.log(`Shell-only release detected since ${prevTag}: inheriting minBinaryVersion=${minBinaryVersion} (Layer A enabled)`);
-        }
-      } catch {
-        // Previous tag not in local git history; conservatively require Layer B (minBinaryVersion = version).
-      }
-    }
-  }
+  // Every release ships native binaries, so clients need at least this version's bundle.
+  const minBinaryVersion = explicitMinBinaryVersion || version;
 
   // 6. Generate Layer B .zdelta patches against recent prior releases
   const macDeltas = [];
@@ -483,16 +445,6 @@ try {
     engineVersion: engineManifest.engineVersion,
     minBinaryVersion,
     rolloutPercent: 100,
-    ...(shellPack
-      ? {
-          shell: {
-            url: `releases/${version}/${shellTarName}`,
-            sha256: shellPack.sha256,
-            size: shellPack.size,
-            engineVersion: engineManifest.engineVersion,
-          },
-        }
-      : {}),
     platforms: {
       "darwin-arm64": {
         installer: {
@@ -552,9 +504,6 @@ try {
     { key: `releases/${version}/Zan-Setup-${version}-win32-x64.exe`, file: winExe, ct: "application/vnd.microsoft.portable-executable" },
     { key: `releases/${version}/Zan-${version}-win32-x64.zip`, file: winZip, ct: "application/zip" },
     { key: `releases/${version}/SHA256SUMS.txt`, file: sumsTxt, ct: "text/plain; charset=utf-8" },
-    ...(shellPack
-      ? [{ key: `releases/${version}/${shellTarName}`, file: shellTarPath, ct: "application/gzip" }]
-      : []),
     ...deltaUploads.map((d) => ({ key: d.relKey, file: d.localPath, ct: "application/octet-stream" })),
     { key: `releases/${version}/manifest.json`, file: signedPath, ct: "application/json; charset=utf-8", isManifest: true },
   ];

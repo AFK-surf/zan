@@ -329,11 +329,8 @@ fn win_stage_release(
 fn win_record_activation(
   w : World, ctx : UpdateContext, effective : String, version : String, payload : UpdatePayload, full : Int64,
 ) -> Unit {
-  let _ = with_shell_state_lock(w, ctx.user_data, fn() -> Result[Unit, String] {
-    let _ = fs::remove_file(w, mac_pending_path(ctx.user_data))
-    let _ = fs::remove_file(w, active_shell_path(ctx.user_data))
-    staged_status(w, ctx, effective, version, payload.method, payload.size, full)
-  })
+  let _ = fs::remove_file(w, mac_pending_path(ctx.user_data))
+  let _ = staged_status(w, ctx, effective, version, payload.method, payload.size, full)
 }
 
 // The stage lock outlives both the download and the install-root transaction.

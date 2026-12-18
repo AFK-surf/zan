@@ -36,13 +36,11 @@ const record = (event) => fs.appendFileSync(path.join(TMPDIR, "events"), event +
 const published = new Map();
 fs.mkdirSync(assets);
 for (const name of files) fs.writeFileSync(path.join(assets, name), "fixture");
-if (SCENARIO === "large-shell") {
-  fs.writeFileSync(path.join(assets, "index.html"), "shell");
-} else if (["preflight", "wrong-channel", "ok"].includes(SCENARIO) || readbackFault) {
+if (["preflight", "wrong-channel", "ok"].includes(SCENARIO) || readbackFault) {
   fs.truncateSync(path.join(assets, zip), zipSize);
 }
 
-if (readbackFault || ["wrong-channel", "ok", "preflight", "large-shell"].includes(SCENARIO)) {
+if (readbackFault || ["wrong-channel", "ok", "preflight", "large-delta"].includes(SCENARIO)) {
   // Inject the old route only for the wrong-channel case.
   const s3 = await import("../r2-s3.mjs");
   function shouldUploadViaS3(size) {
@@ -126,14 +124,13 @@ cp.execFileSync = (cmd, args, options) => {
     case "tree-hash": return "tree";
     case "verify-envelope": return fs.readFileSync(arg("--in"), "utf8");
     case "build-manifest": return fs.copyFileSync(arg("--in"), arg("--out"));
-    case "shell-pack":
-      fs.writeFileSync(arg("--out"), "");
-      fs.truncateSync(arg("--out"), payloadSize);
-      return JSON.stringify({ size: payloadSize, sha256: digest(fs.readFileSync(arg("--out"))) });
-    case "delta":
+    case "delta": {
       record(`delta ${arg("--platform")} ${arg("--from-version")}`);
       fs.writeFileSync(arg("--out"), "x");
-      return JSON.stringify({ DeltaSize: 1, DeltaSHA256: digest("x") });
+      // One delta stands for an object above Wrangler's limit that no preflight covered.
+      if (SCENARIO === "large-delta" && arg("--platform") === "darwin-arm64") fs.truncateSync(arg("--out"), payloadSize);
+      return JSON.stringify({ DeltaSize: 1, DeltaSHA256: digest(fs.readFileSync(arg("--out"))) });
+    }
     default: throw new Error(`unexpected release tool operation: ${args[0]}`);
   }
 };

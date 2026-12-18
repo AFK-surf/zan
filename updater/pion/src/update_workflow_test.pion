@@ -2,15 +2,14 @@
 import "argp"
 import "fs"
 import "os"
-test "release planning respects rollout, shell denylist, and delta fallback" {
+test "release planning respects rollout and delta fallback, ignoring a retired shell artifact" {
   let manifest = sample_manifest_obj("0.3.1", "2026-12-07T12:00:00Z", "2027-01-06T12:00:00Z")
   let bundle = BundleVersion::{ version: "0.3.0", engine_version: manifest.engine_version, platform: "win32-x64" }
-  debug_assert(select_release_plan(manifest, bundle, bundle.version, 0L) is Ok(ReleasePlan::Shell(_, _)), "shell when the engine matches")
+  debug_assert(manifest.shell is Some(_), "fixture still carries a retired shell artifact")
+  debug_assert(select_release_plan(manifest, bundle, bundle.version, 0L) is Ok(ReleasePlan::Binary(_, Some(_))), "matching delta despite a shell artifact")
   debug_assert(select_release_plan(Manifest::{ ..manifest, paused: true }, bundle, bundle.version, 0L) is Ok(ReleasePlan::NoUpdate(_)), "paused feed")
   debug_assert(select_release_plan(Manifest::{ ..manifest, rollout_percent: 20L }, bundle, bundle.version, 20L) is Ok(ReleasePlan::NoUpdate(_)), "excluded rollout bucket")
   debug_assert(select_release_plan(manifest, bundle, manifest.version, 0L) is Ok(ReleasePlan::NoUpdate(_)), "effective version already current")
-  let denied = Manifest::{ ..manifest, shell_denylist: [manifest.version] }
-  debug_assert(select_release_plan(denied, bundle, bundle.version, 0L) is Ok(ReleasePlan::Binary(_, Some(_))), "denied shell falls back to a matching delta")
   let artifact = match manifest.platforms.get(bundle.platform) {
     Some(value) => value
     None => {
@@ -20,7 +19,7 @@ test "release planning respects rollout, shell denylist, and delta fallback" {
   }
   let delta = DeltaArtifact::{ ..artifact.deltas[0], size: 88000000L }
   manifest.platforms[bundle.platform] = PlatformArtifact::{ ..artifact, deltas: [delta] }
-  debug_assert(select_release_plan(denied, bundle, bundle.version, 0L) is Ok(ReleasePlan::Binary(_, None)), "delta reaching 80 percent uses the full archive")
+  debug_assert(select_release_plan(manifest, bundle, bundle.version, 0L) is Ok(ReleasePlan::Binary(_, None)), "delta reaching 80 percent uses the full archive")
 }
 
 fn test_update_context(root : String) -> UpdateContext {
@@ -64,27 +63,6 @@ test "user installation accepts a preview version without the machine version ca
   write_fake(w, path, "\u{FEFF}{\"version\":\"" + version + "\"}")
   debug_assert(must_ok(read_bundle_version_file(w, path)).version == version, "long preview accepted")
   debug_assert(read_bundle_version(w, path).is_err(), "machine trailer constraints remain")
-  let _ = fs::remove_all(w, root)
-}
-
-test "shell precedence falls back for failed or corrupt boots and clears a denied overlay" (w : World) {
-  let root = mk_tmp(w, "updater-shell-precedence")
-  let ctx = test_update_context(root)
-  let release = test_update_manifest()
-  let active = path_join(ctx.user_data, "shell-updates/active.json")
-  let version_dir = path_join(ctx.user_data, "shell-updates/versions/0.5.5")
-  let prefix = "{\"version\":\"0.5.5\",\"engineVersion\":\"m160\",\"bootFailures\":"
-  write_fake(w, active, prefix + "1}")
-  debug_assert(effective_release_version(w, ctx, release) == "0.5.5", "healthy overlay")
-  for value in ["2", "\"invalid\"", "null"] {
-    write_fake(w, active, prefix + value + "}")
-    debug_assert(effective_release_version(w, ctx, release) == ctx.bundle.version, "failed or invalid boot count")
-  }
-  write_fake(w, path_join(version_dir, "index.html"), "overlay")
-  write_fake(w, active, prefix + "0}")
-  let denied = Manifest::{ ..release, shell_denylist: ["0.5.5"] }
-  debug_assert(effective_release_version(w, ctx, denied) == ctx.bundle.version, "denied overlay")
-  debug_assert(fs::stat(w, active).is_err() && fs::stat(w, version_dir).is_err(), "overlay marker and files removed")
   let _ = fs::remove_all(w, root)
 }
 
@@ -145,7 +123,7 @@ test "check artifact cleanup keeps pending staging and removes owned leftovers" 
   let _ = fs::remove_all(w, root)
 }
 
-test "expired signed release sets and mirrors the manifest-expired state" (w : World) {
+test "expired signed release sets the manifest-expired state" (w : World) {
   let root = mk_tmp(w, "updater-expired")
   let ctx = test_update_context(root)
   let fixture = match read_text(w, "updater/pion/testdata/production-v0.5.4.json") {
@@ -154,12 +132,9 @@ test "expired signed release sets and mirrors the manifest-expired state" (w : W
   }
   let late = must_ok(parse_rfc3339("2030-01-01T00:00:00Z")).secs
   let expired = UpdateContext::{ ..ctx, now: late }
-  let mirror = path_join(ctx.user_data, "shell-runtime/update-status.json")
-  write_fake(w, mirror, "")
   let result = check_and_stage_release(w, expired, fetch=fn(_, _) { Ok(FetchedEnvelope::{ body: fixture, base_url: "" }) })
   debug_assert(result is Err("ERR_MANIFEST_EXPIRED"), "production signature is valid but feed is expired")
   debug_assert(test_read_update_status(w, ctx).state == "manifest_expired", "expired status persisted")
-  debug_assert(read_text(w, mirror) == read_text(w, update_status_file(ctx.user_data)), "shell status is mirrored")
   let _ = fs::remove_all(w, root)
 }
 

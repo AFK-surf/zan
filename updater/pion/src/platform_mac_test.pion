@@ -8,8 +8,6 @@ fn mac_fixture(w : World, root : String) -> PendingAppUpdate {
   let staged = path_join(root, "updates/staged/Zan.app")
   write_fake(w, path_join(install, "Contents/Versions/old"), "old bundle")
   write_fake(w, path_join(staged, "Contents/Versions/new"), "new bundle")
-  write_fake(w, path_join(root, "shell-updates/active.json"), "{}")
-  write_fake(w, path_join(root, "shell-runtime/index.html"), "")
   let pending = PendingAppUpdate::{
     version: "0.5.5",
     from_version: "0.5.4",
@@ -43,13 +41,11 @@ fn expect_mac_fixture_installed(w : World, root : String, pending : PendingAppUp
   let digest = must_ok(scan_bundle_tree(w, pending.install_path, "darwin-arm64")).sha256
   debug_assert(digest == pending.tree_sha256, "installed tree is the signed target")
   let status = must_ok(read_text(w, path_join(root, "updates/status.json")))
-  let mirrored = must_ok(read_text(w, path_join(root, "shell-runtime/update-status.json")))
   let parsed = must_ok(parse_update_status(status))
-  debug_assert(mirrored == status && parsed.state == "up_to_date", "status is mirrored")
+  debug_assert(parsed.state == "up_to_date", "status is up to date")
   debug_assert(parsed.current_version == pending.version && parsed.bundle_version == pending.version, "new version recorded")
   debug_assert(parse_rfc3339(parsed.checked_at).is_ok(), "status time is RFC 3339")
   debug_assert(fs::stat(w, mac_pending_path(root)).is_err(), "pending cleaned")
-  debug_assert(fs::stat(w, path_join(root, "shell-updates/active.json")).is_err(), "old overlay deactivated")
   let siblings = must_ok(io_result(fs::read_dir(w, root)))
   let mut backup = false
   for dir in siblings {

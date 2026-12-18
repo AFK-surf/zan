@@ -61,10 +61,6 @@ fn dispatch(w : World, args : Array[String]) -> Result[String, String] {
     Ok(build_release_delta(w, args[2], args[3], args[4], args[5], args[6], args[7])?.to_tree + "\n")
   } else if sub == "apply-delta" && n == 6 {
     Ok(apply_release_delta(w, args[2], args[3], args[4], args[5])? + "\n")
-  } else if sub == "extract-archive" && n == 5 && args[2] == "shell-tar.gz" {
-    io_result(fs::create_dir_all(w, args[4]))?
-    unpack_shell_archive(args[3], args[4])?
-    Ok("")
   } else if sub == "extract-archive" && n == 5 {
     let format = match args[2] {
       "tar.gz" => BundleArchive::TarGz
@@ -81,9 +77,9 @@ fn dispatch(w : World, args : Array[String]) -> Result[String, String] {
     }
     pack_bundle_archive(w, args[3], args[4], format)?
     Ok("")
-  } else if sub == "win-cmdline" && n == 6 {
-    let (before, _) = split_windows_command_line(args[5])
-    Ok(build_windows_chrome_cmdline(args[2], args[3], args[4], args[5]) + "\n" + extract_user_data_dir(before, "DEFAULT") + "\n")
+  } else if sub == "win-cmdline" && n == 5 {
+    let (before, _) = split_windows_command_line(args[4])
+    Ok(build_windows_chrome_cmdline(args[2], args[3], args[4]) + "\n" + extract_user_data_dir(before, "DEFAULT") + "\n")
   } else if sub == "legacy-cleanup" && n == 7 {
     // The cleanup itself with real registry and shortcuts, minus the
     // standard-user and Program Files gates the launcher applies first.

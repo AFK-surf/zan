@@ -351,7 +351,7 @@ fn apply_delta_in_scratch(
 ) -> Result[String, String] {
   let root = path_join(scratch, "candidate")
   fs_result(fs_ops::mkdir_mode(root, 448))?
-  let stage = BundleExtraction::{ root, paths: Map(), directories: Map(), links: [], size: 0L, shell: false }
+  let stage = BundleExtraction::{ root, paths: Map(), directories: Map(), links: [], size: 0L }
   let digest = reconstruct_delta(w, old_root, input, stage, scratch, expected, release_tool, machine_base)?
   publish_archive_tree(w, root, dst)?
   Ok(digest)
