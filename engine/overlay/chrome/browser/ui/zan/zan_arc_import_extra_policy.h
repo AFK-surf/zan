@@ -168,7 +168,7 @@ inline std::optional<Visit> TakeVisit(std::string_view url,
 // Only JSON booleans count. Preserve the five original defaults for old callers.
 struct Selection {
   Kinds core;
-  bool history, passwords;
+  bool history, passwords, cookies = false;
 };
 
 template <class FindBool>
@@ -177,7 +177,8 @@ Selection Select(FindBool get) {
            get("archive").value_or(true), get("settings").value_or(true), get("boosts").value_or(false),
            get("atcRules").value_or(false), get("searchEngines").value_or(false)},
           get("history").value_or(false),
-          get("passwords").value_or(false)};
+          get("passwords").value_or(false),
+          get("cookies").value_or(false)};
 }
 
 // The three pointers are resolved from weak references at delivery time. A

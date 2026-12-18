@@ -23,6 +23,20 @@ namespace zan {
 // One of Arc's JSON files, size- and depth-capped; none when missing or not JSON (zan_arc_import.cc).
 std::optional<arc::Json> ReadArcJson(const base::FilePath& path);
 
+enum class OpenDbStatus {
+  kOk,
+  kMissing,
+  kPermissionDenied,
+  kError,
+};
+
+// Blocking: opens one of the source browser's SQLite files read-only (no symlinks, size-capped), falling back to a
+// private 0600 copy (including -journal/-wal) when locked. Distinguishes missing vs EPERM/EACCES vs other errors.
+OpenDbStatus OpenArcDatabase(const base::FilePath& file,
+                             sql::Database::Tag tag,
+                             size_t max_bytes,
+                             base::FunctionRef<arc::QueryResult(sql::Database&)> fn);
+
 // Blocking: the rows of one of Arc's SQLite files (History, Login Data), opened read-only, or a private copy (0600,
 // deleted as this returns) when Arc holds it locked. `since`, if any, binds the query's one parameter; `row` answers
 // false when no more rows are wanted. False unless every row wanted was read.
