@@ -19,6 +19,7 @@ namespace zan::arc {
 enum class BrowserFamily {
   kChromium,
   kFirefox,
+  kSafari,
 };
 
 enum class WinBase {
@@ -106,7 +107,9 @@ struct BrowserSource {
 //   Windows %APPDATA%\librewolf).
 // - Floorp: Floorp-Projects/Floorp-core browser/branding/official/configure.sh:6 (MOZ_APP_PROFILE=Floorp) +
 //   nsXREDirProvider.cpp:1602-1614 (macOS ~/Library/Application Support/Floorp, Windows %APPDATA%\Floorp).
-inline constexpr std::array<BrowserSource, 14> kBrowserSources = {{
+// - Safari: macOS only; Chromium M160 chrome/utility/importer/safari_importer.mm:179-183 and
+//   Mozilla SafariProfileMigrator.sys.mjs:357 (~/Library/Safari/{Bookmarks.plist,History.db}).
+inline constexpr std::array<BrowserSource, 15> kBrowserSources = {{
     {"arc", "Arc", BrowserFamily::kChromium, "Arc", "User Data", WinBase::kStoreOrLocalAppData, "Arc",
      "TheBrowserCompany.Arc_", "User Data", "Arc Safe Storage", "Arc", true, false,
      IndexedDbVersionSource::kLastVersion},
@@ -141,6 +144,8 @@ inline constexpr std::array<BrowserSource, 14> kBrowserSources = {{
      "", "", false, false, IndexedDbVersionSource::kNone},
     {"floorp", "Floorp", BrowserFamily::kFirefox, "Floorp", "", WinBase::kRoamingAppData, "Floorp", "", "", "", "",
      false, false, IndexedDbVersionSource::kNone},
+    {"safari", "Safari", BrowserFamily::kSafari, "Safari", "", WinBase::kLocalAppData, "", "", "", "", "", false,
+     false, IndexedDbVersionSource::kNone},
 }};
 
 inline bool IsFirefoxFamily(const BrowserSource& source) {
@@ -149,6 +154,22 @@ inline bool IsFirefoxFamily(const BrowserSource& source) {
 
 inline bool HasZenWorkspaces(const BrowserSource& source) {
   return source.id == "zen";
+}
+
+inline bool IsSafariFamily(const BrowserSource& source) {
+  return source.family == BrowserFamily::kSafari;
+}
+
+inline constexpr std::string_view SourceFamilyName(const BrowserSource& source) {
+  switch (source.family) {
+    case BrowserFamily::kChromium:
+      return "chromium";
+    case BrowserFamily::kFirefox:
+      return "firefox";
+    case BrowserFamily::kSafari:
+      return "safari";
+  }
+  return "chromium";
 }
 
 inline const BrowserSource& DefaultSource() {
@@ -226,6 +247,15 @@ inline Selection FilterSelectionForSource(const BrowserSource& source, Selection
     sel.addresses = false;
     sel.indexed_db = false;
     sel.site_permissions = false;
+  } else if (IsSafariFamily(source)) {
+    sel.core.settings = false;
+    sel.core.search_engines = false;
+    sel.addresses = false;
+    sel.passwords = false;
+    sel.cookies = false;
+    sel.local_storage = false;
+    sel.indexed_db = false;
+    sel.site_permissions = false;
   }
   return sel;
 }
@@ -236,7 +266,7 @@ inline Kinds PreviewKindsForSource(const BrowserSource& source) {
     k.boosts = k.atc_rules = k.search_engines = true;
     return k;
   }
-  if (IsFirefoxFamily(source)) {
+  if (IsFirefoxFamily(source) || IsSafariFamily(source)) {
     const bool zen = HasZenWorkspaces(source);
     return Kinds{zen, zen, true, false, false, false, false, false};
   }

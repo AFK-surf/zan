@@ -233,8 +233,8 @@ void TestLastVersionAndSourceCatalog() {
              ExtractPreferencesChromiumVersion(&opera_wrong_type, IndexedDbVersionSource::kPreferencesLastOperaVersion),
              160) == IndexedDbStatus::kSourceVersionUnknown);
 
-  // Verify every row of kBrowserSources (all 14 entries).
-  assert(kBrowserSources.size() == 14);
+  // Verify every row of kBrowserSources (all 15 entries).
+  assert(kBrowserSources.size() == 15);
   assert(FindSource("arc")->idb_version_source == IndexedDbVersionSource::kLastVersion);
   assert(FindSource("chrome")->idb_version_source == IndexedDbVersionSource::kLastVersion);
   assert(FindSource("chrome-beta")->idb_version_source == IndexedDbVersionSource::kLastVersion);
@@ -249,6 +249,7 @@ void TestLastVersionAndSourceCatalog() {
   assert(FindSource("zen")->idb_version_source == IndexedDbVersionSource::kNone);
   assert(FindSource("librewolf")->idb_version_source == IndexedDbVersionSource::kNone);
   assert(FindSource("floorp")->idb_version_source == IndexedDbVersionSource::kNone);
+  assert(FindSource("safari")->idb_version_source == IndexedDbVersionSource::kNone);
 
   // Real trimmed fixtures captured from official macOS installers (2026-12-18).
   const Json real_opera_prefs =

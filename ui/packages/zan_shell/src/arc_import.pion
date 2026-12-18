@@ -32,6 +32,7 @@ pub let ARC_STEP_IMPORT : Int = 3
 pub let ARC_STEP_EXTENSIONS : Int = 4
 pub let ARC_STEP_DONE : Int = 5
 pub let ARC_STEP_SOURCE : Int = 6
+pub let ARC_STEP_FDA : Int = 7
 
 ///| One profile belonging to a detected Chromium-family browser source.
 #derive(Eq)
@@ -117,6 +118,7 @@ pub struct ArcImport {
   pub addresses_existing : Int
   pub addresses_error : String
   pub search_engines_error : String
+  pub fda_required : Bool
   ///| Set as the default browser: 0 not asked, 1 asking, 2 done, 3 Windows' settings opened for it, 4 not yet (a Mac's
   ///| question said no to: it can be asked again).
   pub made_default : Int
@@ -143,13 +145,13 @@ pub fn arc_import_idle() -> ArcImport {
     cookies_skipped: 0, cookies_skipped_app_bound: 0, cookies_skipped_container: 0, cookies_error: "", local_storage_available: false,
     local_storage_entries: 0, local_storage_skipped: 0, local_storage_error: "", local_storage_limit_reached: false,
     local_storage_legacy: false, indexed_db_available: false, indexed_db_skipped: 0, indexed_db_non_default_skipped: 0, indexed_db_error: "",
-    indexed_db_limit_reached: false, bookmarks_error: "", history_error: "", site_permissions_error: "", spaces_error: "", addresses_existing: 0, addresses_error: "", search_engines_error: "", made_default: 0,
+    indexed_db_limit_reached: false, bookmarks_error: "", history_error: "", site_permissions_error: "", spaces_error: "", addresses_existing: 0, addresses_error: "", search_engines_error: "", fda_required: false, made_default: 0,
     source_id: "arc", source_name: "Arc", source_family: "chromium", profile_id: "", profile_name: "", has_arc_data: true,
     keychain_service: "Arc Safe Storage", sources: [], picked_source_id: "", picked_profile_id: "",
   }
 }
 
-let arc_kw : String = "general import from another browser arc chrome edge brave vivaldi opera dia firefox; import…; browser migrate move switch pinned tabs bookmarks favorites history passwords addresses autofill search engines cookies site data localstorage indexeddb site permissions extensions archive preferences"
+let arc_kw : String = "general import from another browser arc chrome edge brave vivaldi opera dia firefox safari; import…; browser migrate move switch pinned tabs bookmarks favorites history passwords addresses autofill search engines cookies site data localstorage indexeddb site permissions extensions archive preferences"
 
 pub fn arc_import_matches(store : SidebarStore, query : String) -> Bool {
   !store.is_off_the_record.get() && shell_ui::shell_settings_matches_filter(query, arc_kw)
@@ -185,6 +187,12 @@ fn arc_say(store : SidebarStore, key : String, word : String) -> Unit {
 ///| History, Passwords (when present or errored), and Site Data (when cookies/localStorage or a site-data error is
 ///| present), with Zen adding Spaces & Tabs and Favorites when present; non-Arc Chromium shows Chromium-common kinds.
 fn arc_kinds_for_source(a : ArcImport) -> Array[(String, String, String)] {
+  if a.source_family == "safari" {
+    return [
+      ("bookmarks", "Bookmarks", shell_ui::ICON_BOOKMARK),
+      ("history", "History", shell_ui::ICON_CLOCK),
+    ]
+  }
   if a.source_family == "firefox" {
     let out : Array[(String, String, String)] = []
     if a.source_id == "zen" && (a.held.spaces > 0 || a.held.pinned > 0 || a.spaces_error != "") {
@@ -233,6 +241,7 @@ fn arc_kinds_for_source(a : ArcImport) -> Array[(String, String, String)] {
 }
 
 fn arc_kind_allowed(has_arc_data : Bool, family : String, source_id : String, key : String) -> Bool {
+  if family == "safari" { return key == "bookmarks" || key == "history" }
   if family == "firefox" {
     if source_id == "zen" && (key == "spaces" || key == "favorites") { return true }
     return key == "bookmarks" || key == "history" || key == "passwords" || key == "cookies"
@@ -485,9 +494,9 @@ fn arc_any_on(store : SidebarStore, a : ArcImport) -> Bool {
   false
 }
 
-///| The Mac asks for its keychain before Chromium-family passwords or cookies come over (Firefox cookies & localStorage are plaintext).
+///| The Mac asks for its keychain before Chromium-family passwords or cookies come over (Firefox cookies & localStorage are plaintext; Safari uses Full Disk Access).
 fn arc_asks_keychain(store : SidebarStore, a : ArcImport) -> Bool {
-  a.platform == "macos" && a.source_family != "firefox" && (arc_on(store, a, "passwords") || (arc_on(store, a, "cookies") && a.held.cookies > 0))
+  a.platform == "macos" && a.source_family != "firefox" && a.source_family != "safari" && (arc_on(store, a, "passwords") || (arc_on(store, a, "cookies") && a.held.cookies > 0))
 }
 
 fn arc_keychain_copy(store : SidebarStore, a : ArcImport) -> (String, String, String) {
@@ -664,10 +673,12 @@ pub fn arc_import_next(store : SidebarStore, close : () -> Unit) -> Unit {
         for p in src.profiles { if p.id == prof_id { prof_name = p.name } }
         if src.id == a.source_id && prof_id == a.profile_id && a.phase == ARC_FOUND {
           store.arc_import.set(ArcImport::{ ..a, step: ARC_STEP_PICK })
+        } else if src.id == a.source_id && a.fda_required {
+          store.arc_import.set(ArcImport::{ ..a, step: ARC_STEP_FDA })
         } else {
           store.arc_off.set([])
           arc_set(store, ArcImport::{
-            ..a, phase: ARC_SCANNING, step: ARC_STEP_PICK, error: "",
+            ..a, phase: ARC_SCANNING, step: ARC_STEP_PICK, error: "", fda_required: false,
             source_id: src.id, source_name: src.name, source_family: src.family, profile_id: prof_id, profile_name: prof_name,
             has_arc_data: src.has_arc_data, keychain_service: src.keychain_service,
           }, "arcImportScan", json::to_string(ArcScanParams::{ source: src.id, profile: prof_id }))
@@ -680,6 +691,8 @@ pub fn arc_import_next(store : SidebarStore, close : () -> Unit) -> Unit {
       if arc_asks_keychain(store, a) { store.arc_import.set(ArcImport::{ ..a, step: ARC_STEP_KEYCHAIN }) } else { arc_run(store, false) }
     } else if a.phase == ARC_MISSING { arc_import_pick(store) }
     else if a.phase == ARC_IDLE { arc_import_open(store) }
+  } else if a.step == ARC_STEP_FDA {
+    (store.invoke)("arcImportOpenFullDiskAccess", "{}")
   } else if a.step == ARC_STEP_KEYCHAIN {
     arc_run(store, false)
   } else if a.step == ARC_STEP_IMPORT && a.phase == ARC_DONE && arc_outcome(store, a) == 2 {
@@ -701,7 +714,7 @@ pub fn arc_import_next(store : SidebarStore, close : () -> Unit) -> Unit {
 ///| The host's answer to `arcImportScan` / `arcImportPick` / `arcImportRun` / `setDefaultBrowser`.
 pub fn arc_import_reply(store : SidebarStore, method : String, ok : Bool, payload : String) -> Unit {
   let cur = store.arc_import.get()
-  if method == "arcImportDismiss" || method == "arcImportExtensions" || cur.phase == ARC_HIDDEN {
+  if method == "arcImportDismiss" || method == "arcImportExtensions" || method == "arcImportOpenFullDiskAccess" || cur.phase == ARC_HIDDEN {
     return
   }
   if method == "setDefaultBrowser" {
@@ -808,7 +821,7 @@ pub fn arc_import_reply(store : SidebarStore, method : String, ok : Bool, payloa
       if sid != "" && sname != "" {
         let sfamily = json::as_str(json::obj_get(s, "family").unwrap_or(json::JsonValue::JNull)).unwrap_or("chromium")
         let has_arc = json::as_bool(json::obj_get(s, "hasArcData").unwrap_or(json::JsonValue::JNull)).unwrap_or(sid == "arc")
-        let kc = json::as_str(json::obj_get(s, "keychainService").unwrap_or(json::JsonValue::JNull)).unwrap_or(if sfamily == "firefox" { "" } else { sname + " Safe Storage" })
+        let kc = json::as_str(json::obj_get(s, "keychainService").unwrap_or(json::JsonValue::JNull)).unwrap_or(if sfamily == "firefox" || sfamily == "safari" { "" } else { sname + " Safe Storage" })
         let profs : Array[ImportSourceProfile] = []
         for p in json::as_arr(json::obj_get(s, "profiles").unwrap_or(json::JsonValue::JNull)).unwrap_or([]) {
           let pid = json::as_str(json::obj_get(p, "id").unwrap_or(json::JsonValue::JNull)).unwrap_or("")
@@ -832,12 +845,17 @@ pub fn arc_import_reply(store : SidebarStore, method : String, ok : Bool, payloa
     }
     let has_arc_data = json::as_bool(json::obj_get(v, "hasArcData").unwrap_or(json::JsonValue::JNull)).unwrap_or(source_id == "arc")
     let keychain_service = if said("keychainService") != "" { said("keychainService") }
-      else if source_family == "firefox" { "" }
+      else if source_family == "firefox" || source_family == "safari" { "" }
       else if source_id == "arc" { "Arc Safe Storage" } else { source_name + " Safe Storage" }
+    let fda_required = json::as_bool(json::obj_get(v, "fullDiskAccessRequired").unwrap_or(json::JsonValue::JNull)).unwrap_or(false)
     let ask_source = method == "arcImportScan" && cur.step == ARC_STEP_PICK && cur.picked_source_id == "" &&
       arc_has_multiple_choices(sources)
     let picked_source_id = if ask_source { source_id } else { cur.picked_source_id }
     let picked_profile_id = if ask_source { profile_id } else { cur.picked_profile_id }
+    let next_step = if ask_source { ARC_STEP_SOURCE }
+      else if cur.step != 0 && fda_required { ARC_STEP_FDA }
+      else if cur.step == ARC_STEP_FDA && !fda_required { ARC_STEP_PICK }
+      else { cur.step }
     let bm_err = said("bookmarksError")
     let hist_err = said("historyError")
     let sp_err = said("spacesError")
@@ -847,7 +865,7 @@ pub fn arc_import_reply(store : SidebarStore, method : String, ok : Bool, payloa
     store.arc_ext_off.set([])
     store.arc_import.set(ArcImport::{
       ..cur,
-      step: if ask_source { ARC_STEP_SOURCE } else { cur.step },
+      step: next_step,
       phase: if found { ARC_FOUND } else { ARC_MISSING }, held: counts, counts, error: if ok && !found { "nothing to import" } else { "" },
       extensions: exts, platform: said("platform"),
       is_default: json::as_bool(json::obj_get(v, "isDefaultBrowser").unwrap_or(json::JsonValue::JNull)).unwrap_or(false),
@@ -856,7 +874,7 @@ pub fn arc_import_reply(store : SidebarStore, method : String, ok : Bool, payloa
       indexed_db_available: idb_available, indexed_db_error: said("indexedDbError"),
       bookmarks_error: bm_err, history_error: hist_err, pw_error: said("passwordsError"),
       site_permissions_error: said("sitePermissionsError"), spaces_error: sp_err,
-      addresses_existing: 0, addresses_error: addr_err, search_engines_error: se_err,
+      addresses_existing: 0, addresses_error: addr_err, search_engines_error: se_err, fda_required,
       sources, picked_source_id, picked_profile_id,
     })
   }
@@ -1172,6 +1190,30 @@ fn arc_keychain_sketch(c : view::View, service : () -> String) -> Unit {
   })
 }
 
+///| macOS System Settings > Privacy & Security > Full Disk Access sketch with Zan toggled on.
+fn arc_fda_sketch(c : view::View) -> Unit {
+  let _ = c.padding((18.0, 16.0, 18.0, 16.0)).gap(10.0)
+  arc_text(c, 10.5, fn() { "Privacy & Security" }, fn(s) { s.ink_secondary }, weight=500)
+  arc_text(c, 13.0, fn() { "Full Disk Access" }, fn(s) { s.ink }, weight=600)
+  let _ = c.box(fn(row : view::View) -> Unit {
+    let _ = row.row(true).lines_up(Some(view::Along::Middle)).gap(10.0).padding((12.0, 10.0, 12.0, 10.0)).radius(10.0)
+    .ground(view::Live::By(fn() { lg::surface_in(row).card_secondary }))
+    .edge(view::Live::By(fn() { (1.5, lg::alpha(lg::surface_in(row).accent, 0.55)) }))
+    let _ = row.box(fn(lbl : view::View) -> Unit {
+      let _ = lbl.fill()
+      arc_text(lbl, 12.0, fn() { "Zan" }, fn(s) { s.ink }, weight=600)
+    })
+    let _ = row.box(fn(sw : view::View) -> Unit {
+      let _ = sw.width(30.0).height(18.0).radius(9.0).row(true).lines_up(Some(view::Along::Middle)).padding((14.0, 2.0, 2.0, 2.0))
+      .ground(view::Live::By(fn() { lg::surface_in(sw).accent }))
+      let _ = sw.box(fn(knob : view::View) -> Unit {
+        let _ = knob.width(14.0).height(14.0).radius(7.0).ground(view::Live::By(fn() { 0xFFFFFFFFL }))
+      })
+    })
+  })
+  arc_text(c, 10.5, fn() { "Reopen Zan if macOS asks." }, fn(s) { s.ink_secondary }, lines=2)
+}
+
 ///| A toolbar with the extensions' place in it.
 fn arc_toolbar_sketch(c : view::View) -> Unit {
   let _ = c.padding((16.0, 16.0, 16.0, 16.0)).gap(14.0)
@@ -1234,6 +1276,10 @@ fn arc_art_side(art : view::View, store : SidebarStore, aw : () -> Double, h : (
     arc_float(p, fn() { cx() - 132.0 }, fn() { cy() - 94.0 }, 264.0, 188.0, 14.0, aw, h, fn(c : view::View) -> Unit {
       arc_keychain_sketch(c, fn() { st().keychain_service })
     })
+  })
+  art.show(fn() { step() == ARC_STEP_FDA }, at_once=true, fn(p : view::View) -> Unit {
+    let _ = p.over(true).points(false)
+    arc_float(p, fn() { cx() - 132.0 }, fn() { cy() - 94.0 }, 264.0, 188.0, 14.0, aw, h, arc_fda_sketch)
   })
   art.show(fn() { step() == ARC_STEP_IMPORT }, at_once=true, fn(p : view::View) -> Unit {
     let _ = p.over(true).points(false)
@@ -1455,6 +1501,28 @@ fn arc_steps(left : view::View, store : SidebarStore, close : () -> Unit) -> Uni
   }, fn(_b) { () }, fn(f : view::View) -> Unit {
     arc_button(f, fn() { arc_keychain_copy(store, st()).2 }, fn() { arc_run(store, true) }, main=false, w=150.0)
     arc_button(f, fn() { "Continue" }, next, keeps=Some(left))
+  })
+  // 2b. macOS Full Disk Access guidance for Safari (reuses the Keychain page's layout skeleton).
+  arc_page(left, fn() { step() == ARC_STEP_FDA }, fn() {
+    "Let Zan read Safari data"
+  }, fn() {
+    "macOS protects Safari’s bookmarks and history. Turn on Zan in Full Disk Access. If macOS asks, reopen Zan and import again."
+  }, fn(_b) { () }, fn(f : view::View) -> Unit {
+    arc_button(f, fn() { if st().phase == ARC_SCANNING { "Checking…" } else { "Check Again" } }, fn() {
+      let a = store.arc_import.get()
+      if a.phase != ARC_SCANNING {
+        arc_set(store, ArcImport::{ ..a, phase: ARC_SCANNING, error: "" }, "arcImportScan",
+          json::to_string(ArcScanParams::{ source: a.source_id, profile: "" }))
+      }
+    }, main=false, w=130.0, disabled=fn() { st().phase == ARC_SCANNING })
+    arc_button(f, fn() { "Open System Settings" }, next, keeps=Some(left))
+  })
+  left.show(fn() { step() == ARC_STEP_FDA && arc_has_multiple_choices(st().sources) }, at_once=true, fn(l : view::View) -> Unit {
+    let _ = l.row(true).padding((0.0, 8.0, 0.0, 0.0)).center()
+    arc_link(l, fn() { "Choose another browser" }, fn() {
+      let a = store.arc_import.get()
+      store.arc_import.set(ArcImport::{ ..a, step: ARC_STEP_SOURCE, picked_source_id: a.source_id, picked_profile_id: "" })
+    })
   })
   // 3. Each kind as it comes over.
   // (how it ended, once it has: 0 all of it, 1 some of it, 2 none of it)

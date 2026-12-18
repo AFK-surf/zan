@@ -28,7 +28,7 @@ Json Dict(std::initializer_list<std::pair<std::string, Json>> pairs) {
 }
 
 void TestCatalogIntegrity() {
-  assert(kBrowserSources.size() == 14);
+  assert(kBrowserSources.size() == 15);
   assert(DefaultSource().id == "arc");
   assert(DefaultSource().has_arc_proprietary);
 
@@ -37,14 +37,22 @@ void TestCatalogIntegrity() {
     assert(!s.id.empty());
     assert(!s.name.empty());
     assert(!s.mac_rel_dir.empty());
-    assert(!s.win_rel_dir.empty());
-    if (!IsFirefoxFamily(s)) {
+    if (IsSafariFamily(s)) {
+      assert(!s.has_arc_proprietary);
+      assert(s.win_rel_dir.empty());
+      assert(s.mac_keychain_service.empty());
+      assert(SourceFamilyName(s) == "safari");
+    } else if (!IsFirefoxFamily(s)) {
+      assert(!s.win_rel_dir.empty());
       assert(!s.mac_keychain_service.empty());
       assert(!s.mac_keychain_account.empty());
+      assert(SourceFamilyName(s) == "chromium");
     } else {
+      assert(!s.win_rel_dir.empty());
       assert(!s.has_arc_proprietary);
       assert(s.mac_keychain_service.empty());
       assert(s.win_base == WinBase::kRoamingAppData);
+      assert(SourceFamilyName(s) == "firefox");
     }
     assert(ids.insert(s.id).second);
     assert(FindSource(s.id) == &s);
@@ -105,6 +113,10 @@ void TestCatalogIntegrity() {
 
   const BrowserSource* floorp = FindSource("floorp");
   assert(floorp && IsFirefoxFamily(*floorp) && floorp->mac_rel_dir == "Floorp" && floorp->win_rel_dir == "Floorp");
+
+  const BrowserSource* safari = FindSource("safari");
+  assert(safari && IsSafariFamily(*safari) && safari->mac_rel_dir == "Safari" && safari->win_rel_dir.empty());
+  assert(BookmarkFolderName(*safari) == "Imported from Safari");
 }
 
 void TestParseProfiles() {
@@ -202,6 +214,20 @@ void TestFilterSelectionForSource() {
 
   const Kinds ff_preview = PreviewKindsForSource(*firefox);
   assert(ff_preview.bookmarks && !ff_preview.settings && !ff_preview.spaces);
+
+  // Safari (macOS only) keeps bookmarks and history only.
+  const BrowserSource* safari = FindSource("safari");
+  assert(safari != nullptr);
+  const Selection safari_sel = FilterSelectionForSource(*safari, all);
+  assert(!safari_sel.core.spaces && !safari_sel.core.favorites && !safari_sel.core.archive &&
+         !safari_sel.core.settings);
+  assert(!safari_sel.core.boosts && !safari_sel.core.atc_rules && !safari_sel.core.search_engines);
+  assert(safari_sel.core.bookmarks && safari_sel.history);
+  assert(!safari_sel.passwords && !safari_sel.cookies && !safari_sel.local_storage && !safari_sel.indexed_db &&
+         !safari_sel.site_permissions);
+
+  const Kinds safari_preview = PreviewKindsForSource(*safari);
+  assert(safari_preview.bookmarks && !safari_preview.settings && !safari_preview.spaces);
 }
 
 }  // namespace

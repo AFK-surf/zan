@@ -35,6 +35,7 @@
 #include "chrome/browser/ui/zan/zan_arc_import_indexeddb.h"
 #include "chrome/browser/ui/zan/zan_arc_import_localstorage.h"
 #include "chrome/browser/ui/zan/zan_arc_import_passwords.h"
+#include "chrome/browser/ui/zan/zan_arc_import_safari.h"
 #include "chrome/browser/ui/zan/zan_arc_import_site_permissions.h"
 #include "chrome/browser/ui/zan/zan_shared_store.h"
 #include "components/history/core/browser/history_backend.h"
@@ -185,6 +186,8 @@ std::unique_ptr<ZanArcImport::Read> ReadHistory(const arc::BrowserSource* source
   std::vector<arc::Visit> visits;
   if (arc::IsFirefoxFamily(*source)) {
     read->error = ReadFirefoxHistory(root, profile_dir, now, visits);
+  } else if (arc::IsSafariFamily(*source)) {
+    read->error = ReadSafariHistory(root, now, visits);
   } else {
     const base::FilePath user_data = SourceUserDataDir(*source, root);
     const std::vector<std::string> profiles =
@@ -363,6 +366,24 @@ base::DictValue ReadArcExtras(const arc::BrowserSource& source,
     if (!cookies.error.empty()) result.Set("cookiesError", cookies.error);
     result.Set("localStorageAvailable", ls.available);
     if (!ls.error.empty()) result.Set("localStorageError", ls.error);
+    result.Set("indexedDbAvailable", false);
+    result.Set("sitePermissions", 0);
+    result.Set("extensions", base::ListValue());
+    result.Set("platform", kPlatform);
+    result.Set("isDefaultBrowser", shell_integration::GetDefaultBrowser() == shell_integration::IS_DEFAULT);
+    return result;
+  }
+  if (arc::IsSafariFamily(source)) {
+    const SafariHistoryScan hist = CountSafariHistory(root, NowUs());
+    base::DictValue result;
+    if (!hist.error.empty()) result.Set("historyError", hist.error);
+    result.Set("historyEstimated", true);
+    result.Set("history", hist.count);
+    result.Set("passwords", 0);
+    result.Set("passwordsAvailable", false);
+    result.Set("cookies", 0);
+    result.Set("cookiesAvailable", false);
+    result.Set("localStorageAvailable", false);
     result.Set("indexedDbAvailable", false);
     result.Set("sitePermissions", 0);
     result.Set("extensions", base::ListValue());

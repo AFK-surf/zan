@@ -206,6 +206,8 @@ source_set("zan") {
     "zan_arc_import_proprietary.cc",
     "zan_arc_import_proprietary.h",
     "zan_arc_import_proprietary_policy.h",
+    "zan_arc_import_safari.h",
+    "zan_arc_import_safari_policy.h",
     "zan_arc_import_site_permissions.cc",
     "zan_arc_import_site_permissions.h",
     "zan_arc_import_site_permissions_policy.h",
@@ -434,6 +436,7 @@ source_set("zan") {
   ]
   if (is_mac) {
     sources += [
+      "zan_arc_import_safari_mac.mm",
       "zan_content_window_drag_mac.mm",
       "zan_invar_view_mac.mm",
       "zan_overlay_corner_policy.h",
@@ -467,6 +470,7 @@ source_set("zan") {
     ]
   } else if (is_win) {
     sources += [
+      "zan_arc_import_safari_stub.cc",
       "zan_content_window_drag_win.cc",
       "zan_invar_texture_view_win.cc",
       "zan_invar_texture_view_win.h",
@@ -492,6 +496,7 @@ source_set("zan") {
     ]
   } else {
     sources += [
+      "zan_arc_import_safari_stub.cc",
       "zan_content_window_drag_stub.cc",
       "zan_invar_view_stub.cc",
     ]
