@@ -21,6 +21,10 @@ constexpr bool ValidLittleZanMenu(bool open, int height) {
   return open ? height > 0 && height <= 284 : height == 0;
 }
 
+constexpr bool LittleZanOverlayOpen(bool menu_open, bool url_edit_open) {
+  return menu_open || url_edit_open;
+}
+
 // A user-selected menu action is independent of the external-link preference.
 // Launchers must not turn a shortcut, search or custom protocol into a trusted
 // HTTP navigation, even when Chromium resolves it to an HTTP URL.
@@ -31,6 +35,11 @@ constexpr bool AllowLittleZan(std::string_view scheme,
   return (scheme == "http" || scheme == "https") &&
          (source == LittleZanSource::kMenu ||
           (source == LittleZanSource::kExternal && external_enabled));
+}
+
+// In-window URL editing uses the same http/https gate as opening Little Zan.
+constexpr bool AllowLittleZanNavigation(std::string_view scheme) {
+  return AllowLittleZan(scheme, LittleZanSource::kMenu, false);
 }
 
 // Older Space records without an owner belong to the Default profile.

@@ -29,6 +29,22 @@ struct LittleZanMenuCloseKeepFocusParams {
   keep_bar_focus : Bool
 }
 
+#derive(Json)
+struct LittleZanUrlEditOpenParams {
+  open : Bool
+}
+
+#derive(Json)
+struct LittleZanOmniboxQueryParams {
+  query : String
+  seq : Int
+}
+
+#derive(Json)
+struct LittleZanNavigateParams {
+  text : String
+}
+
 pub fn json_obj_little_zan_open_in_space(space_id : String) -> String {
   json::to_string(LittleZanOpenInSpaceParams::{ space_id })
 }
@@ -39,6 +55,18 @@ pub fn json_obj_little_zan_menu_open(open : Bool, height : Int, keep_bar_focus~ 
   } else {
     json::to_string(LittleZanMenuOpenParams::{ open, height })
   }
+}
+
+pub fn json_obj_little_zan_url_edit_open(open : Bool) -> String {
+  json::to_string(LittleZanUrlEditOpenParams::{ open })
+}
+
+pub fn json_obj_little_zan_omnibox_query(query : String, seq : Int) -> String {
+  json::to_string(LittleZanOmniboxQueryParams::{ query, seq })
+}
+
+pub fn json_obj_little_zan_navigate(text : String) -> String {
+  json::to_string(LittleZanNavigateParams::{ text })
 }
 
 fn lz_fallback_accent(idx : Int) -> Int64 {
@@ -103,6 +131,38 @@ fn lz_parse_spaces(m : json::JsonValue) -> Array[shell_ui::LittleZanSpace] {
   out
 }
 
+fn lz_parse_omnibox(m : json::JsonValue) -> (Int, String, Array[shell_ui::LittleZanOmniMatch]) {
+  match json::obj_get(m, "omnibox") {
+    Some(omni) if omni is json::JsonValue::JObj(_) => {
+      let seq = jv_int(omni, "seq", 0)
+      let query = jv_str(omni, "query", "")
+      let matches : Array[shell_ui::LittleZanOmniMatch] = []
+      match json::obj_get(omni, "matches") {
+        Some(json::JsonValue::JArr(arr)) => {
+          for item in arr {
+            if item is json::JsonValue::JObj(_) {
+              let url = jv_str(item, "url", "")
+              let cat = jv_str(item, "category", "")
+              if url != "" {
+                let title_raw = jv_str(item, "title", "")
+                matches.push(shell_ui::LittleZanOmniMatch::{
+                  category: if cat != "" { cat } else { "url" },
+                  title: if title_raw != "" { title_raw } else { url },
+                  url,
+                  subtitle: jv_str(item, "subtitle", ""),
+                })
+              }
+            }
+          }
+        }
+        _ => ()
+      }
+      (seq, query, matches)
+    }
+    _ => (0, "", [])
+  }
+}
+
 fn lz_bool_opt(m : json::JsonValue, key : String) -> Option[Bool] {
   match json::obj_get(m, key) {
     Some(json::JsonValue::JBool(b)) => Some(b)
@@ -132,6 +192,7 @@ pub fn parse_little_zan_json(raw : String) -> Option[shell_ui::LittleZanState] {
         Some(json::JsonValue::JStr(s)) => s
         _ => "Default"
       }
+      let (omnibox_seq, omnibox_query, omnibox_matches) = lz_parse_omnibox(body)
       Some(shell_ui::LittleZanState::{
         url: jv_str(body, "url", ""),
         host: jv_str(body, "host", ""),
@@ -146,6 +207,10 @@ pub fn parse_little_zan_json(raw : String) -> Option[shell_ui::LittleZanState] {
         menu_close_seq: jv_int(body, "menuCloseSeq", 0),
         spaces: lz_parse_spaces(body),
         window_h: jv_double_or(body, "windowHeight", 0.0),
+        can_edit_url: jv_bool(body, "canEditUrl", false),
+        omnibox_seq,
+        omnibox_query,
+        omnibox_matches,
       })
     }
     _ => None
@@ -171,6 +236,16 @@ pub fn build_host_little_zan_bar(
         send("setSpaceMenuOpen", json_obj_little_zan_menu_open(open, height, keep_bar_focus=keep_bar_focus))
       },
       on_frame: fn(payload : String) { send("setFrameColor", payload) },
+      on_url_edit_open: fn(open : Bool) {
+        send("setUrlEditOpen", json_obj_little_zan_url_edit_open(open))
+      },
+      on_omnibox_query: fn(query : String, seq : Int) {
+        send("omniboxQuery", json_obj_little_zan_omnibox_query(query, seq))
+      },
+      on_omnibox_stop: fn() { send("omniboxStop", "{}") },
+      on_navigate: fn(text : String) {
+        send("navigate", json_obj_little_zan_navigate(text))
+      },
     },
   )
 }

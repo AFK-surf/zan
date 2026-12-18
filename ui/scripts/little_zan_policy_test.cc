@@ -95,5 +95,17 @@ int main() {
                 LittleZanFront::kRelease);
   static_assert(LittleZanFrontLost(-1, false, true) == LittleZanFront::kRelease);
 
+  // URL edit navigation only allows http/https and overlay open combines menu + URL edit.
+  static_assert(zan::AllowLittleZanNavigation("http"));
+  static_assert(zan::AllowLittleZanNavigation("https"));
+  for (auto scheme : {"", "file", "chrome", "data", "javascript", "mailto",
+                      "blob", "chrome-extension", "httpsx"}) {
+    assert(!zan::AllowLittleZanNavigation(scheme));
+  }
+  static_assert(!zan::LittleZanOverlayOpen(false, false));
+  static_assert(zan::LittleZanOverlayOpen(true, false));
+  static_assert(zan::LittleZanOverlayOpen(false, true));
+  static_assert(zan::LittleZanOverlayOpen(true, true));
+
   std::cout << "Little Zan routing, menu and profile isolation passed\n";
 }

@@ -353,7 +353,7 @@ test("Little Zan registers the mounted surface and raises its menu over the rend
     const body = after(overlay("zan_little_zan.cc"), "void " + name + "(");
     assert.match(body.slice(0, body.indexOf("\n  }")), /Kick\(\);/);
   }
-  assert.ok(host.includes("0, 0, menu_open_, false, /*force_raise=*/menu_open_"));
+  assert.ok(host.includes("0, 0, overlay_open, false, /*force_raise=*/overlay_open"));
   assert.doesNotMatch(host, /kForceNative|ZAN_INVAR_EMBED_NON_ACTIVATING/);
   for (const required of ["GetClientAreaInsets", "GetDwmFrameInsetsInPixels",
       "DWMWA_CAPTION_BUTTON_BOUNDS", "HTCAPTION", "new LittleZanFrame"]) {
@@ -367,8 +367,8 @@ test("Little Zan handles bar focus and reuses hidden Route D members", () => {
   assert.ok(host.includes("&Invoke, nullptr, &UnhandledKey"));
   assert.ok(host.includes('params->FindInt("height")'));
   assert.match(host, /open && widget_->IsActive\(\)\) \{ FocusInvarNativeViewPlatform/);
-  assert.match(host, /widget_->IsActive\(\) && !menu_open_ && .*?keepBarFocus.*?page_->RequestFocus/);
-  assert.equal(host.match(/\+\+menu_close_seq_/g).length, 2);
+  assert.match(host, /widget_->IsActive\(\) && !OverlayOpen\(\) && .*?keepBarFocus.*?page_->RequestFocus/);
+  assert.equal(host.match(/\+\+menu_close_seq_/g).length, 3);
   const sidebar = after(overlay("zan_invar_sidebar.cc"), "BrowserWindowInterface* LittleZanHost(");
   inOrder(sidebar, "GetSurvivingMembers()", "CreateBrowserWindow(");
   inOrder(sidebar, "group->ShowProfile(profile, GURL())", "SaveWindowSpace(active, space_id)");
