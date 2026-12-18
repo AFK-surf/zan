@@ -252,6 +252,15 @@ fn rail_tile(
         let lit = if paired() { shell_split_slot_active_wash(d) } else { shell_tab_selected(model) }
         if a <= 0.0 { base } else { shell_mix_rgba(base, lit, a) }
       }))
+      .edge(view::Live::By(fn() {
+        let a = act_t()
+        if a <= 0.0 || paired() {
+          (0.0, 0x00000000L)
+        } else {
+          let (w, c) = shell_tab_selected_edge(model.dark())
+          (w, lg::alpha(c, a))
+        }
+      }))
       .shadow(view::Live::By(fn() {
         let a = act_t()
         if a <= 0.0 || paired() {
@@ -438,7 +447,8 @@ fn rail_tab_list(
         if !split() || a <= 0.0 {
           (0.0, 0x00000000L)
         } else {
-          (lg::hairline_w, lg::alpha(if model.dark() { 0xFFFFFF1AL } else { 0x0000000FL }, a))
+          let (w, c) = shell_tab_selected_edge(model.dark())
+          (w, lg::alpha(c, a))
         }
       }))
       .shadow(view::Live::By(fn() {

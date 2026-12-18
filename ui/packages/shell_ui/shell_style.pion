@@ -168,7 +168,7 @@ pub fn shell_selection_ring(model : ShellModel) -> Int64 {
 ///| ground the window lays them on.
 pub let SHELL_PRIVATE_CONTROL : Int64 = 0xFFFFFF26L
 pub let SHELL_PRIVATE_HOVER : Int64 = 0xFFFFFF19L
-pub let SHELL_PRIVATE_SELECTED : Int64 = 0xFFFFFF32L
+pub let SHELL_PRIVATE_SELECTED : Int64 = 0xFFFFFF3DL
 
 ///| Wash for the selected sidebar row and raised surfaces: Zen's `--tab-background-color-selected` (measured on
 ///| Zen 1.25.1b: rgba(249, 252, 255, 0.80) light, rgba(198, 207, 216, 0.22) dark).
@@ -176,12 +176,37 @@ pub fn shell_wash_strong(dark : Bool) -> Int64 {
   if dark { 0xC6CFD838L } else { 0xF9FCFFCDL }
 }
 
-///| The selected tab's card: `shell_wash_strong` taking Zen's 2% (light) / 5% (dark) of the Space's color.
+///| The selected tab's card: a crisp high-luminance white card in light (95% white, 2% Space tint) and a lifted
+///| translucent plate in dark (25% white, 6% Space tint) so the active row stays unmistakable across Paper, neutral,
+///| pastel, saturated, and multi-stop gradient themes while keeping >= 5.8:1 title contrast.
 pub fn shell_tab_selected(model : ShellModel) -> Int64 {
   if shell_private_on() { return SHELL_PRIVATE_SELECTED }
   let d = model.dark()
-  let base = shell_wash_strong(d)
-  (shell_mix(base, shell_space_accent(model), if d { 0.05 } else { 0.02 }) & 0xFFFFFF00L) | (base & 0xFFL)
+  let base = if d { 0xFFFFFF40L } else { 0xFFFFFFF2L }
+  (shell_mix(base, shell_space_accent(model), if d { 0.06 } else { 0.02 }) & 0xFFFFFF00L) | (base & 0xFFL)
+}
+
+///| Crisp hairline rim for the selected tab card: a subtle dark ink border in light so the white card separates
+///| cleanly from Paper / neutral / pale themes, and a luminous highlight rim in dark to elevate the floating plate.
+pub fn shell_tab_selected_edge(dark : Bool) -> (Double, Int64) {
+  if dark { (lg::hairline_w, 0xFFFFFF38L) } else { (lg::hairline_w, 0x0E161E24L) }
+}
+
+///| Title ink for a sidebar tab row: full-contrast ink on the active tab, dimmed ink on unloaded/discarded tabs,
+///| and a softer resting ink on inactive live tabs (rising to frame ink on hover) so the active row reads at a glance
+///| while every state keeps >= 4.5:1 WCAG contrast across all Space themes.
+pub fn shell_tab_title_ink(dark : Bool, paper : Bool, active : Bool, hovered : Bool, dimmed : Bool) -> Int64 {
+  if active {
+    if dark { 0xFFFFFFFFL } else { 0x0B0F14FFL }
+  } else if dimmed {
+    sidebar_dimmed_ink(dark, paper)
+  } else if hovered {
+    shell_frame_ink(dark)
+  } else if dark {
+    0xE1E5EABDL
+  } else {
+    0x0E161EB8L
+  }
 }
 
 ///| Wash for resting surfaces on the sidebar frame (Essentials, the address field at rest): Zen's
@@ -217,7 +242,7 @@ pub fn shell_wash_hover(dark : Bool) -> Int64 {
 
 ///| Focused half-slot inset wash inside an active split-tab group card.
 pub fn shell_split_slot_active_wash(dark : Bool) -> Int64 {
-  if dark { 0xFFFFFF16L } else { 0x0E161E16L }
+  if dark { 0xFFFFFF20L } else { 0x0E161E18L }
 }
 
 ///| Subtle partner half-slot hover wash inside an active split-tab group card.
@@ -272,10 +297,10 @@ pub fn shell_essential_glow(model : ShellModel, fav : ShellFavoriteItem) -> Int6
   }
 }
 
-///| Lift shadow for the selected row (one soft layer, never on hover): Zen's `--tab-box-shadow-selected`,
-///| 0 0.8px 1.5px at 15% (light) / 5% (dark) black.
+///| Lift shadow for the selected row (one soft layer, never on hover): keeps blur <= 0.75pt to stay within the
+///| 2pt sidebar edge envelope (`assert_shadow_clip`) while clearly separating the card in both light and dark.
 pub fn shell_row_lift(dark : Bool) -> (Double, Double, Int64) {
-  if dark { (0.75, 0.8, 0x0000000DL) } else { (0.75, 0.8, 0x00000026L) }
+  if dark { (0.75, 0.8, 0x00000055L) } else { (0.75, 0.8, 0x0000002EL) }
 }
 
 ///| Ink on the frame (secondary labels, idle icons): a touch more contrast than `ink_secondary` over the tint.
