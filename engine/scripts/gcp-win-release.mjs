@@ -1,0 +1,939 @@
+#!/usr/bin/env node
+// Manual Windows Chromium engine host release driver on company GCP (afk-internal).
+// Uses ambient gcloud / WIF authentication (zero hardcoded personal accounts), builds
+// incrementally on a throwaway Spot VM from the warm Linux-cross-Win snapshot, verifies
+// the artifact, optionally builds a gated .zdelta and uploads to R2, and destroys all
+// temporary GCP resources with a post-cleanup audit.
+import { execFileSync } from "node:child_process";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+import { buildPionTool } from "../../scripts/release/win-pion-build.mjs";
+import { assertCleanZanEngineTree, readPatchSurface, shouldKeepDelta } from "./build-mac-host.mjs";
+import { recordFor } from "./engine-build-id.mjs";
+import { hashFile, uploadEngineFiles } from "./upload-engine-r2.mjs";
+import { compare, inventory, markdown } from "./verify-host-artifacts.mjs";
+
+const PLATFORM = "win32-x64";
+const DEFAULT_R2_BASE_URL = "https://engine.zan.bz";
+const DEFAULT_R2_BUCKET = "zan-engine";
+const TRANSIENT_RE = /SSLError|ProxyError|ConnectionError|RemoteDisconnected|UNEXPECTED_EOF|TIMEOUT|503|502|429/i;
+
+export function sanitizeRunId(raw) {
+  const cleaned = String(raw || "")
+    .toLowerCase()
+    .replace(/[^a-z0-9-]+/g, "-")
+    .replace(/^-+|-+$/g, "")
+    .slice(0, 40);
+  if (!cleaned) throw new Error(`Invalid --run-id: ${raw}`);
+  return cleaned;
+}
+
+export function resourceNames(config, runId) {
+  const safeId = sanitizeRunId(runId);
+  const vm = `zan-win-${safeId}`;
+  const bootDisk = `${vm}-boot`;
+  const gcsPrefix = `${config.gcsPrefix.replace(/^\/+|\/+$/g, "")}/${safeId}`;
+  const gcsUri = `gs://${config.gcsBucket}/${gcsPrefix}`;
+  return { safeId, vm, bootDisk, gcsPrefix, gcsUri };
+}
+
+export function inferPrevWinEngineVersion(prevZip) {
+  if (!prevZip) return "";
+  const base = path.basename(prevZip.split("?")[0]);
+  const m = base.match(/^zan-engine-(.+)-win32-x64\.zip$/);
+  return m ? m[1] : "";
+}
+
+export function loadReleaseConfig(repoDir, configPath = "") {
+  const p = configPath ? path.resolve(configPath) : path.join(repoDir, "engine", "gcp", "win-release.json");
+  const cfg = JSON.parse(fs.readFileSync(p, "utf8"));
+  const requiredKeys = [
+    "project", "region", "zone", "vpc", "subnet", "router", "nat",
+    "gcsBucket", "gcsPrefix", "workerServiceAccount", "snapshot", "diskType", "chromiumVersion", "chromiumCommit",
+  ];
+  for (const key of requiredKeys) {
+    if (!cfg[key] || typeof cfg[key] !== "string") {
+      throw new Error(`Missing or invalid "${key}" in ${p}`);
+    }
+  }
+  if (!Array.isArray(cfg.machineTypes) || cfg.machineTypes.length === 0) {
+    throw new Error(`Missing or empty "machineTypes" in ${p}`);
+  }
+  return cfg;
+}
+
+export function parseReleaseArgs(
+  argv,
+  {
+    repoDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", ".."),
+    nowSec = () => Math.floor(Date.now() / 1000),
+  } = {},
+) {
+  const flags = {
+    config: "",
+    engineVersion: "",
+    ref: "HEAD",
+    runId: "",
+    outDir: "",
+    prevZip: "",
+    prevEngineVersion: "",
+    deadlineMinutes: null,
+    uploadR2: false,
+    dryRun: false,
+    cleanup: false,
+  };
+  const valueFlags = new Map([
+    ["--config", "config"],
+    ["--engine-version", "engineVersion"],
+    ["--ref", "ref"],
+    ["--run-id", "runId"],
+    ["--out-dir", "outDir"],
+    ["--prev-zip", "prevZip"],
+    ["--prev-engine-version", "prevEngineVersion"],
+    ["--deadline-minutes", "deadlineMinutes"],
+  ]);
+
+  for (let i = 0; i < argv.length; i++) {
+    const a = argv[i];
+    if (a === "--upload-r2") flags.uploadR2 = true;
+    else if (a === "--dry-run") flags.dryRun = true;
+    else if (a === "--cleanup") flags.cleanup = true;
+    else if (valueFlags.has(a)) {
+      if (i + 1 >= argv.length) throw new Error(`${a} requires a value`);
+      flags[valueFlags.get(a)] = argv[++i];
+    } else {
+      const eq = a.indexOf("=");
+      if (eq > 0 && valueFlags.has(a.slice(0, eq))) {
+        flags[valueFlags.get(a.slice(0, eq))] = a.slice(eq + 1);
+      } else {
+        throw new Error(`Unknown argument: ${a}`);
+      }
+    }
+  }
+
+  const config = loadReleaseConfig(repoDir, flags.config);
+  const manifest = JSON.parse(fs.readFileSync(path.join(repoDir, "engine-manifest.json"), "utf8"));
+  const chromiumVersion = fs.readFileSync(path.join(repoDir, "engine", "VERSION"), "utf8").trim();
+  const r2BaseUrl = (manifest.r2BaseUrl || DEFAULT_R2_BASE_URL).replace(/\/+$/, "");
+
+  if (flags.cleanup && !flags.runId) {
+    throw new Error("--cleanup requires --run-id <id>");
+  }
+
+  const rawDeadline = flags.deadlineMinutes !== null ? String(flags.deadlineMinutes) : String(config.maxRunMinutes || 40);
+  if (!/^[1-9]\d*$/.test(rawDeadline)) {
+    throw new Error(`Invalid --deadline-minutes: ${rawDeadline} (must be a positive integer)`);
+  }
+  const deadlineMinutes = Number(rawDeadline);
+
+  const runId = sanitizeRunId(flags.runId || `rel-${nowSec()}`);
+  const engineVersion = flags.engineVersion || `${manifest.appVersion}-m${chromiumVersion}`;
+  const outDir = path.resolve(flags.outDir || path.join(repoDir, "dist", "engine-host"));
+  let prevZip = flags.prevZip ? (/^https?:\/\//i.test(flags.prevZip) ? flags.prevZip : path.resolve(flags.prevZip)) : "";
+  const prevEngineVersion = flags.prevEngineVersion || inferPrevWinEngineVersion(prevZip);
+  if (!prevZip && prevEngineVersion) {
+    prevZip = `${r2BaseUrl}/${prevEngineVersion}/zan-engine-${prevEngineVersion}-${PLATFORM}.zip`;
+  }
+
+  return {
+    repoDir,
+    config,
+    r2BaseUrl,
+    engineVersion,
+    chromiumVersion,
+    expectedChromiumCommit: (manifest.chromiumCommit || config.chromiumCommit).toLowerCase(),
+    ref: flags.ref || "HEAD",
+    runId,
+    outDir,
+    prevZip,
+    prevEngineVersion,
+    deadlineMinutes,
+    uploadR2: flags.uploadR2,
+    dryRun: flags.dryRun,
+    cleanup: flags.cleanup,
+  };
+}
+
+export function renderVmStartupScript({
+  gcsBucket,
+  gcsPrefix,
+  chromiumVersion,
+  expectedChromiumCommit,
+  zanOwnedDirs,
+  upstreamDirAdditions,
+}) {
+  const surfaceJson = JSON.stringify({ zanOwnedDirs, upstreamDirAdditions });
+  return `#!/usr/bin/env bash
+set -euo pipefail
+
+export HOME=/root
+export USER=root
+export DEBIAN_FRONTEND=noninteractive
+export PATH="/b/depot_tools:/b/c/src/third_party/node/linux/node-linux-x64/bin:$PATH"
+export DEPOT_TOOLS_UPDATE=0
+export DEPOT_TOOLS_WIN_TOOLCHAIN=1
+export DEPOT_TOOLS_WIN_TOOLCHAIN_BASE_URL="/b/winsdk_pkg"
+export GYP_MSVS_HASH_3bfcb536c8="784b5367a4"
+
+LOG=/var/log/zan-win-release.log
+exec >> "$LOG" 2>&1
+
+META="http://metadata.google.internal/computeMetadata/v1"
+HDR="Metadata-Flavor: Google"
+BUCKET=${JSON.stringify(gcsBucket)}
+GCS_PREFIX=${JSON.stringify(gcsPrefix.replace(/^\/+|\/+$/g, ""))}
+CHROMIUM_VERSION=${JSON.stringify(chromiumVersion)}
+EXPECTED_CHROMIUM_COMMIT=${JSON.stringify(expectedChromiumCommit)}
+RUN_ID=$(curl -fsS -H "$HDR" "$META/instance/attributes/zan-run-id")
+ZAN_TAR_SHA=$(curl -fsS -H "$HDR" "$META/instance/attributes/zan-tar-sha")
+
+PHASE="init"
+COMPILE_SECS=0
+HOST_SHA=""
+HOST_BYTES=0
+ARGS_SHA=""
+OK="false"
+ERR=""
+
+get_token() {
+  curl -fsS -H "$HDR" "$META/instance/service-accounts/default/token" | python3 -c 'import json,sys; print(json.load(sys.stdin)["access_token"])'
+}
+
+gcs_put() {
+  local src="$1" dst="$2" ct="\${3:-application/octet-stream}"
+  local enc
+  enc=$(python3 -c 'import urllib.parse,sys; print(urllib.parse.quote(sys.argv[1], safe=""))' "$dst")
+  for i in 1 2 3 4; do
+    local tok
+    tok=$(get_token || true)
+    if [ -n "\${tok:-}" ] && curl -fsS -X POST \\
+      -H "Authorization: Bearer $tok" \\
+      -H "Content-Type: $ct" \\
+      -H "Expect:" \\
+      -T "$src" \\
+      "https://storage.googleapis.com/upload/storage/v1/b/\${BUCKET}/o?uploadType=media&name=\${enc}" >/dev/null 2>&1; then
+      return 0
+    fi
+    sleep 2
+  done
+  return 1
+}
+
+gcs_get() {
+  local src="$1" dst="$2"
+  local enc
+  enc=$(python3 -c 'import urllib.parse,sys; print(urllib.parse.quote(sys.argv[1], safe=""))' "$src")
+  for i in 1 2 3 4; do
+    local tok
+    tok=$(get_token || true)
+    if [ -n "\${tok:-}" ] && curl -fsS \\
+      -H "Authorization: Bearer $tok" \\
+      "https://storage.googleapis.com/storage/v1/b/\${BUCKET}/o/\${enc}?alt=media" -o "$dst"; then
+      return 0
+    fi
+    sleep 2
+  done
+  return 1
+}
+
+status_up() {
+  local note="\${1:-}"
+  python3 - "$RUN_ID" "$PHASE" "$note" <<'PY' > /tmp/status.json
+import json, sys, datetime
+print(json.dumps({
+  "runId": sys.argv[1], "phase": sys.argv[2], "note": sys.argv[3],
+  "at": datetime.datetime.now(datetime.timezone.utc).isoformat()
+}))
+PY
+  gcs_put /tmp/status.json "\${GCS_PREFIX}/\${RUN_ID}/status.json" "application/json" || true
+}
+
+phase() {
+  PHASE="$1"
+  echo "=== [$(date -u +%H:%M:%S)] PHASE: $PHASE ==="
+  status_up ""
+}
+
+finish() {
+  local rc=$?
+  set +e
+  if [ "$rc" -ne 0 ] && [ "$OK" != "true" ]; then
+    ERR="Failed at phase=$PHASE rc=$rc"
+  fi
+  echo "=== FINISH ok=$OK phase=$PHASE rc=$rc err=$ERR ==="
+  gcs_put "$LOG" "\${GCS_PREFIX}/\${RUN_ID}/build.log" "text/plain" || true
+  python3 - "$RUN_ID" "$OK" "$PHASE" "$ERR" "$COMPILE_SECS" "$HOST_SHA" "$HOST_BYTES" "$ARGS_SHA" <<'PY' > /tmp/RESULT.json
+import json, sys, datetime
+print(json.dumps({
+  "runId": sys.argv[1],
+  "ok": sys.argv[2] == "true",
+  "phase": sys.argv[3],
+  "error": sys.argv[4],
+  "compileSeconds": float(sys.argv[5] or 0),
+  "hostSha256": sys.argv[6],
+  "hostBytes": int(sys.argv[7] or 0),
+  "argsGnSha256": sys.argv[8],
+  "at": datetime.datetime.now(datetime.timezone.utc).isoformat()
+}, indent=2))
+PY
+  gcs_put /tmp/RESULT.json "\${GCS_PREFIX}/\${RUN_ID}/RESULT.json" "application/json" || true
+  sync
+  nohup bash -c 'sleep 3; poweroff' >/dev/null 2>&1 &
+}
+trap finish EXIT
+
+phase "mount_casefold_winsdk"
+VS_FILES="/b/c/src/third_party/depot_tools/win_toolchain/vs_files"
+mkdir -p "$VS_FILES" /b/winsdk_casefold_mnt
+mountpoint -q /b/winsdk_casefold_mnt || mount -o loop,noatime /b/winsdk_casefold.img /b/winsdk_casefold_mnt
+mountpoint -q "$VS_FILES" || mount --bind /b/winsdk_casefold_mnt/vs_files "$VS_FILES"
+test -f "\${VS_FILES}/784b5367a4/Windows Kits/10/bin/SetEnv.x64.json"
+echo "Casefold WinSDK mounted OK"
+ACTUAL_HEAD=$(git -C /b/c/src rev-parse HEAD)
+echo "CHROMIUM_HEAD=$ACTUAL_HEAD"
+test "$ACTUAL_HEAD" = "$EXPECTED_CHROMIUM_COMMIT"
+
+phase "fetch_zan_archive"
+mkdir -p /tmp/zan_in
+gcs_get "\${GCS_PREFIX}/\${RUN_ID}/zan.tar.gz" /tmp/zan_in/zan.tar.gz
+GOT_SHA=$(sha256sum /tmp/zan_in/zan.tar.gz | awk '{print $1}')
+echo "ZAN_TAR_SHA got=$GOT_SHA want=$ZAN_TAR_SHA"
+test "$GOT_SHA" = "$ZAN_TAR_SHA"
+rm -rf /b/zan
+mkdir -p /b/zan
+tar -xzf /tmp/zan_in/zan.tar.gz -C /b/zan
+echo "Extracted Zan engine archive OK (VERSION=$(cat /b/zan/engine/VERSION))"
+
+phase "apply_patches_preserving_unchanged_mtimes"
+python3 - <<'PY'
+import json, os, pathlib, shutil, subprocess as sp
+
+src = pathlib.Path("/b/c/src")
+zan = pathlib.Path("/b/zan")
+node = "/b/c/src/third_party/node/linux/node-linux-x64/bin/node"
+surface = json.loads(${JSON.stringify(surfaceJson)})
+zan_dirs = [src / d for d in surface["zanOwnedDirs"]]
+zan_files = [src / f for f in surface["upstreamDirAdditions"]]
+
+snap = {}
+mod = sp.check_output(["git", "-C", str(src), "diff", "--name-only"], text=True).splitlines()
+for rel in mod:
+    p = src / rel
+    if p.is_file():
+        st = p.stat()
+        snap[rel] = (p.read_bytes(), st.st_atime_ns, st.st_mtime_ns)
+for d in zan_dirs:
+    if d.exists():
+        for p in d.rglob("*"):
+            if p.is_file():
+                rel = p.relative_to(src).as_posix()
+                st = p.stat()
+                snap[rel] = (p.read_bytes(), st.st_atime_ns, st.st_mtime_ns)
+for p in zan_files:
+    if p.is_file():
+        rel = p.relative_to(src).as_posix()
+        st = p.stat()
+        snap[rel] = (p.read_bytes(), st.st_atime_ns, st.st_mtime_ns)
+
+print(f"Snapshotted {len(snap)} warm files before reset", flush=True)
+
+if mod:
+    sp.run(["git", "-C", str(src), "checkout", "--", *mod], check=True)
+for d in zan_dirs:
+    if d.exists():
+        shutil.rmtree(d)
+for p in zan_files:
+    if p.is_file():
+        p.unlink()
+state_file = src / ".zan-patch-state.json"
+if state_file.is_file():
+    state_file.unlink()
+
+sp.run([node, str(zan / "engine/scripts/patch-manifest.mjs"), "apply", "--src", str(src), "--repo", str(zan)], check=True)
+sp.run([node, str(zan / "engine/scripts/patch-manifest.mjs"), "apply", "--src", str(src), "--repo", str(zan)], check=True)
+
+preserved = 0
+changed = 0
+for rel, (old_bytes, at_ns, mt_ns) in snap.items():
+    p = src / rel
+    if p.is_file():
+        if p.read_bytes() == old_bytes:
+            os.utime(p, ns=(at_ns, mt_ns))
+            preserved += 1
+        else:
+            changed += 1
+print(f"Incremental mtime preservation: preserved={preserved} changed={changed}", flush=True)
+PY
+
+NODE_BIN="/b/c/src/third_party/node/linux/node-linux-x64/bin/node"
+"$NODE_BIN" /b/zan/engine/scripts/gen-args.mjs win /tmp/zan-args.gn --force
+NEW_ARGS_SHA=$(sha256sum /tmp/zan-args.gn | awk '{print $1}')
+OLD_ARGS_SHA=""
+if [ -f /b/c/src/out/Release/args.gn ]; then
+  OLD_ARGS_SHA=$(sha256sum /b/c/src/out/Release/args.gn | awk '{print $1}')
+fi
+echo "args.gn old=$OLD_ARGS_SHA new=$NEW_ARGS_SHA"
+if [ "$OLD_ARGS_SHA" != "$NEW_ARGS_SHA" ]; then
+  mkdir -p /b/c/src/out/Release
+  cp /tmp/zan-args.gn /b/c/src/out/Release/args.gn
+fi
+ARGS_SHA="$NEW_ARGS_SHA"
+
+phase "gn_gen_and_incremental_compile"
+cd /b/c/src
+gn gen out/Release
+gn check out/Release //chrome/browser/ui/zan:* > /tmp/gn_check.log 2>&1 || {
+  echo "gn check warnings/notes:"
+  head -n 40 /tmp/gn_check.log
+}
+
+T0=$(date +%s)
+NINJA_STATUS="[%f/%t %es] " autoninja -C out/Release chrome 2>&1 | tee /tmp/ninja_win_release.log
+T1=$(date +%s)
+COMPILE_SECS=$((T1 - T0))
+echo "INCREMENTAL_COMPILE_SECS=$COMPILE_SECS"
+
+phase "verify_and_package_host_zip"
+OUT=/b/c/src/out/Release
+for f in chrome.exe chrome.dll chrome_elf.dll icudtl.dat resources.pak snapshot_blob.bin "\${CHROMIUM_VERSION}.manifest"; do
+  test -f "$OUT/$f" || { echo "MISSING $OUT/$f"; exit 1; }
+done
+test ! -f "$OUT/chrome_renderer.dll"
+grep -a -q "ZAN_DEFAULT_NATIVE_GPU_V1" "$OUT/chrome.dll"
+grep -a -q "Customize Zan" "$OUT/locales/en-US.pak"
+if grep -a -q "Customize Chromium" "$OUT/locales/en-US.pak"; then echo "FOUND Customize Chromium in en-US.pak"; exit 1; fi
+
+python3 - "$OUT" /tmp/host.zip "$CHROMIUM_VERSION" <<'PY'
+import os, sys, zipfile
+out_dir, out_zip, tag = sys.argv[1], sys.argv[2], sys.argv[3]
+files_to_copy = [
+  "chrome.exe", "chrome.dll", "chrome_elf.dll", "chrome_proxy.exe",
+  "chrome_100_percent.pak", "chrome_200_percent.pak", "resources.pak",
+  "icudtl.dat", "v8_context_snapshot.bin", "snapshot_blob.bin",
+  "libEGL.dll", "libGLESv2.dll", "d3dcompiler_47.dll", "dxcompiler.dll", "dxil.dll",
+  "vk_swiftshader.dll", "vk_swiftshader_icd.json", "vulkan-1.dll",
+  "libLiteRtWebGpuAccelerator.dll", "notification_helper.exe", "optimization_guide_internal.dll",
+  "chrome.VisualElementsManifest.xml", "chrome_wer.dll", "elevation_service.exe",
+  "eventlog_provider.dll", "headless_lib_data.pak", "headless_lib_strings.pak",
+  f"{tag}.manifest"
+]
+assert os.path.isfile(os.path.join(out_dir, f"{tag}.manifest")), f"Missing {tag}.manifest"
+v8_snap_found = [f for f in ("v8_context_snapshot.bin", "snapshot_blob.bin") if os.path.isfile(os.path.join(out_dir, f))]
+print("V8_SNAPSHOT_FILES:", v8_snap_found)
+assert len(v8_snap_found) > 0, "Missing V8 snapshot"
+count = 0
+with zipfile.ZipFile(out_zip, "w", zipfile.ZIP_DEFLATED, compresslevel=6) as zf:
+  for f in files_to_copy:
+    p = os.path.join(out_dir, f)
+    if os.path.isfile(p):
+      zf.write(p, f"zan-host-win32-x64/{f}")
+      count += 1
+  for sub in ("locales", "MEIPreload", "IwaKeyDistribution"):
+    sd = os.path.join(out_dir, sub)
+    if os.path.isdir(sd):
+      for root_d, _, fnames in os.walk(sd):
+        for fn in sorted(fnames):
+          fp = os.path.join(root_d, fn)
+          rel = os.path.relpath(fp, out_dir).replace("\\\\", "/")
+          zf.write(fp, f"zan-host-win32-x64/{rel}")
+          count += 1
+print(f"Packaged {count} files into {out_zip} ({os.path.getsize(out_zip)} bytes)")
+PY
+
+HOST_SHA=$(sha256sum /tmp/host.zip | awk '{print $1}')
+HOST_BYTES=$(stat -c %s /tmp/host.zip)
+echo "HOST_ZIP_SHA256=$HOST_SHA HOST_BYTES=$HOST_BYTES"
+gcs_put /tmp/host.zip "\${GCS_PREFIX}/\${RUN_ID}/host.zip" "application/zip"
+
+OK="true"
+phase "complete"
+`;
+}
+
+export function validateBashSyntax(scriptText, run = execFileSync) {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "zan-bash-check-"));
+  const p = path.join(tmp, "startup.sh");
+  try {
+    fs.writeFileSync(p, scriptText, "utf8");
+    run("bash", ["-n", p], { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] });
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+}
+
+export function resolveBuildCommit(opts, run = execFileSync) {
+  if (opts.ref === "HEAD") {
+    assertCleanZanEngineTree(opts.repoDir, run);
+  }
+  const sha = run("git", ["-C", opts.repoDir, "rev-parse", "--verify", `${opts.ref}^{commit}`], {
+    encoding: "utf8",
+  }).trim();
+  if (!/^[0-9a-f]{40}$/i.test(sha)) {
+    throw new Error(`Could not resolve --ref "${opts.ref}" to a 40-char commit SHA (got "${sha}")`);
+  }
+  return sha.toLowerCase();
+}
+
+function sleepMs(ms) {
+  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+}
+
+function retryGcloud(args, { run = execFileSync, attempts = 6, delayMs = 4000, sleep = sleepMs, allowNotFound = false } = {}) {
+  let lastErr;
+  for (let i = 1; i <= attempts; i++) {
+    try {
+      return run("gcloud", args, { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] });
+    } catch (err) {
+      const msg = `${err.stdout || ""}\n${err.stderr || ""}\n${err.message || ""}`;
+      if (allowNotFound && /was not found|NOT_FOUND|matched no objects/i.test(msg)) return "";
+      lastErr = err;
+      if (i < attempts) sleep(delayMs);
+    }
+  }
+  throw lastErr;
+}
+
+export function cleanupGcpResources(opts, { run = execFileSync, log = console.log, sleep = sleepMs } = {}) {
+  const { config, runId, outDir } = opts;
+  const names = resourceNames(config, runId);
+  const delOpts = { run, attempts: 6, delayMs: 4000, sleep, allowNotFound: true };
+
+  const routerMark = path.join(outDir, `.created-router-${names.safeId}`);
+  const natMark = path.join(outDir, `.created-nat-${names.safeId}`);
+  const delNat = fs.existsSync(natMark);
+  const delRouter = fs.existsSync(routerMark);
+
+  log(`=== [CLEANUP] Destroying ${names.vm}, ${names.bootDisk}${delNat ? ", NAT" : ""}${delRouter ? ", router" : ""}, and ${names.gcsUri} ===`);
+  const steps = [
+    { args: ["compute", "instances", "delete", names.vm, `--zone=${config.zone}`, `--project=${config.project}`, "--quiet"] },
+    { args: ["compute", "disks", "delete", names.bootDisk, `--zone=${config.zone}`, `--project=${config.project}`, "--quiet"] },
+    ...(delNat ? [{ args: ["compute", "routers", "nats", "delete", config.nat, `--router=${config.router}`, `--region=${config.region}`, `--project=${config.project}`, "--quiet"], mark: natMark }] : []),
+    ...(delRouter ? [{ args: ["compute", "routers", "delete", config.router, `--region=${config.region}`, `--project=${config.project}`, "--quiet"], mark: routerMark }] : []),
+    { args: ["storage", "rm", "-r", names.gcsUri] },
+  ];
+  const errors = [];
+  for (const { args, mark } of steps) {
+    try {
+      retryGcloud(args, delOpts);
+      if (mark) fs.rmSync(mark, { force: true });
+    } catch (err) {
+      errors.push(`${args.slice(0, 4).join(" ")}: ${err.message}`);
+    }
+  }
+
+  const auditSections = [
+    ["instances", ["compute", "instances", "list", `--project=${config.project}`, "--filter=name~^zan-", "--format=table(name,zone,status)"]],
+    ["disks", ["compute", "disks", "list", `--project=${config.project}`, "--filter=name~^zan-", "--format=table(name,zone,sizeGb,status)"]],
+    ["routers", ["compute", "routers", "list", `--project=${config.project}`, "--filter=name~^zan-", "--format=table(name,region,network)"]],
+    ["snapshots", ["compute", "snapshots", "list", `--project=${config.project}`, "--filter=name~^zan-", "--format=table(name,status,diskSizeGb,storageBytes)"]],
+  ];
+  const lines = [`=== [AUDIT] Remaining Zan resources in ${config.project} ===`];
+  for (const [label, args] of auditSections) {
+    lines.push(`--- ${label} ---`);
+    try {
+      lines.push((retryGcloud(args, { run, attempts: 3, delayMs: 2000, sleep }) || "(none)").trim());
+    } catch (err) {
+      lines.push(`(audit error: ${err.message})`);
+    }
+  }
+  const auditText = `${lines.join("\n")}\n`;
+  fs.mkdirSync(outDir, { recursive: true });
+  const auditPath = path.join(outDir, "gcp-audit.txt");
+  fs.writeFileSync(auditPath, auditText, "utf8");
+  log(auditText);
+  return { names, auditPath, auditText, errors };
+}
+
+function defaultComputeWinTreeSha256(extractedDir, run) {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "zan-win-tree-hash-"));
+  try {
+    const toolBin = path.join(tmp, "zan-release-tool");
+    buildPionTool({ out: toolBin, run, stdio: "pipe" });
+    return run(toolBin, ["tree-hash", "--platform", PLATFORM, "--dir", extractedDir], { encoding: "utf8" }).trim();
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+}
+
+export async function finalizeWinHostArtifacts(
+  opts,
+  {
+    zipPath,
+    resolvedSha,
+    run = execFileSync,
+    log = console.log,
+    fetchImpl = fetch,
+    computeTreeSha256 = (dir) => defaultComputeWinTreeSha256(dir, run),
+    buildDelta = null,
+    buildRecordFn = (sha256) => recordFor(opts.repoDir, resolvedSha, PLATFORM, sha256, "receipt"),
+    uploadFn = uploadEngineFiles,
+    env = process.env,
+  } = {},
+) {
+  const { sha256, size } = hashFile(zipPath);
+  const stage = fs.mkdtempSync(path.join(os.tmpdir(), "zan-win-host-verify-"));
+  let treeSha256 = "";
+  const deltas = [];
+  let deltaOut = "";
+  try {
+    let prevZipPath = opts.prevZip;
+    if (prevZipPath && /^https?:\/\//i.test(prevZipPath)) {
+      const dest = path.join(stage, path.basename(prevZipPath.split("?")[0]) || "prev.zip");
+      log(`Downloading baseline ${prevZipPath} -> ${dest} ...`);
+      const res = await fetchImpl(prevZipPath);
+      if (!res.ok) throw new Error(`Failed to download --prev-zip (${res.status}): ${prevZipPath}`);
+      fs.writeFileSync(dest, Buffer.from(await res.arrayBuffer()));
+      prevZipPath = dest;
+    }
+
+    const id = { platform: PLATFORM, role: "host", profile: "default" };
+    const candInv = inventory(zipPath, id);
+    const baseInv = prevZipPath ? inventory(prevZipPath, id) : candInv;
+    const report = compare(candInv, baseInv);
+    process.stderr.write(markdown(report));
+    if (!report.passed) {
+      throw new Error(`verify-host-artifacts failed: ${report.errors.join("; ")}`);
+    }
+
+    const newDir = path.join(stage, "new");
+    fs.mkdirSync(newDir, { recursive: true });
+    run("unzip", ["-q", zipPath, "-d", newDir], { stdio: "inherit" });
+
+    if (prevZipPath) {
+      if (!opts.prevEngineVersion) {
+        throw new Error("--prev-engine-version is required when it cannot be inferred from --prev-zip");
+      }
+      const oldDir = path.join(stage, "old");
+      fs.mkdirSync(oldDir, { recursive: true });
+      run("unzip", ["-q", prevZipPath, "-d", oldDir], { stdio: "inherit" });
+      const deltaName = `${PLATFORM}-from-${opts.prevEngineVersion}.zdelta`;
+      deltaOut = path.join(opts.outDir, deltaName);
+      const deltaUrl = `${opts.engineVersion}/deltas/${deltaName}`;
+      const deltaEntry = buildDelta
+        ? buildDelta({ oldDir, newDir, deltaOut, deltaUrl })
+        : JSON.parse(
+            run(
+              process.execPath,
+              [
+                path.join(opts.repoDir, "engine", "scripts", "build-engine-delta.mjs"),
+                "--from-dir", oldDir, "--to-dir", newDir, "--platform", PLATFORM,
+                "--from-version", opts.prevEngineVersion, "--to-version", opts.engineVersion,
+                "--out", deltaOut, "--url", deltaUrl,
+              ],
+              { encoding: "utf8" },
+            ),
+          );
+      if (deltaEntry?.toTreeSha256 && /^[0-9a-f]{64}$/.test(deltaEntry.toTreeSha256)) {
+        treeSha256 = deltaEntry.toTreeSha256;
+      }
+      if (shouldKeepDelta(deltaEntry, size, log)) {
+        deltas.push(deltaEntry);
+      } else {
+        fs.rmSync(deltaOut, { force: true });
+        deltaOut = "";
+      }
+    }
+
+    if (!treeSha256) {
+      treeSha256 = computeTreeSha256(newDir);
+    }
+    if (!/^[0-9a-f]{64}$/.test(treeSha256)) {
+      throw new Error(`Invalid treeSha256: ${treeSha256}`);
+    }
+  } finally {
+    fs.rmSync(stage, { recursive: true, force: true });
+  }
+
+  const buildRecord = buildRecordFn(sha256);
+  const snippet = {
+    platform: PLATFORM,
+    url: `${opts.engineVersion}/${path.basename(zipPath)}`,
+    sha256,
+    size,
+    treeSha256,
+    symbolsUrl: "",
+    build: buildRecord,
+    deltas,
+  };
+  fs.mkdirSync(opts.outDir, { recursive: true });
+  const snippetPath = path.join(opts.outDir, `${PLATFORM}.manifest.json`);
+  fs.writeFileSync(snippetPath, `${JSON.stringify(snippet, null, 2)}\n`, "utf8");
+
+  let uploadResults = null;
+  if (opts.uploadR2) {
+    const files = [{ localPath: zipPath, r2Key: snippet.url }];
+    for (const d of deltas) {
+      if (deltaOut) files.push({ localPath: deltaOut, r2Key: d.url });
+    }
+    uploadResults = await uploadFn(
+      {
+        files,
+        dryRun: false,
+        allowOverwrite: false,
+        accountId: (env.CLOUDFLARE_ACCOUNT_ID || "").trim(),
+        apiToken: (env.ZAN_ENGINE_CF_API_TOKEN || env.CLOUDFLARE_API_TOKEN || "").trim(),
+        bucket: (env.ZAN_ENGINE_R2_BUCKET || DEFAULT_R2_BUCKET).trim(),
+        r2BaseUrl: (env.ZAN_ENGINE_R2_BASE_URL || opts.r2BaseUrl || DEFAULT_R2_BASE_URL).trim().replace(/\/+$/, ""),
+      },
+      { fetchImpl, log },
+    );
+  }
+
+  log(JSON.stringify(snippet, null, 2));
+  return { zipPath, snippetPath, snippet, uploadResults };
+}
+
+export async function runWinRelease(
+  opts,
+  { run = execFileSync, log = console.log, sleep = sleepMs, fetchImpl = fetch, env = process.env } = {},
+) {
+  const startMs = Date.now();
+  if (opts.cleanup) {
+    const res = cleanupGcpResources(opts, { run, log, sleep });
+    if (res.errors.length > 0) throw new Error(`GCP cleanup failed: ${res.errors.join("; ")}`);
+    return res;
+  }
+
+  if (opts.config.chromiumVersion !== opts.chromiumVersion || opts.config.chromiumCommit.toLowerCase() !== opts.expectedChromiumCommit) {
+    throw new Error(
+      `Warm snapshot config mismatch: config=${opts.config.chromiumVersion}@${opts.config.chromiumCommit} vs repo=${opts.chromiumVersion}@${opts.expectedChromiumCommit}`,
+    );
+  }
+
+  const resolvedSha = resolveBuildCommit(opts, run);
+  const surface = readPatchSurface(opts.repoDir);
+  const names = resourceNames(opts.config, opts.runId);
+  const startupScript = renderVmStartupScript({
+    gcsBucket: opts.config.gcsBucket,
+    gcsPrefix: opts.config.gcsPrefix,
+    chromiumVersion: opts.chromiumVersion,
+    expectedChromiumCommit: opts.expectedChromiumCommit,
+    zanOwnedDirs: surface.zanOwnedDirs,
+    upstreamDirAdditions: surface.upstreamDirAdditions,
+  });
+  validateBashSyntax(startupScript, run);
+
+  const zipName = `zan-engine-${opts.engineVersion}-${PLATFORM}.zip`;
+  const zipFinal = path.join(opts.outDir, zipName);
+  const plan = {
+    platform: PLATFORM,
+    project: opts.config.project,
+    zone: opts.config.zone,
+    snapshot: opts.config.snapshot,
+    machineTypes: opts.config.machineTypes,
+    engineVersion: opts.engineVersion,
+    chromiumVersion: opts.chromiumVersion,
+    expectedChromiumCommit: opts.expectedChromiumCommit,
+    resolvedSha,
+    runId: names.safeId,
+    vm: names.vm,
+    bootDisk: names.bootDisk,
+    gcsUri: names.gcsUri,
+    outDir: opts.outDir,
+    zipPath: zipFinal,
+    prevZip: opts.prevZip || null,
+    prevEngineVersion: opts.prevEngineVersion || null,
+    deadlineMinutes: opts.deadlineMinutes,
+    uploadR2: opts.uploadR2,
+    zanOwnedDirs: surface.zanOwnedDirs,
+    upstreamDirAdditions: surface.upstreamDirAdditions,
+    startupScriptSyntaxOk: true,
+  };
+
+  if (opts.dryRun) {
+    log(JSON.stringify({ dryRun: true, plan }, null, 2));
+    return { dryRun: true, plan, startupScript };
+  }
+
+  if (opts.uploadR2) {
+    const accountId = (env.CLOUDFLARE_ACCOUNT_ID || "").trim();
+    const apiToken = (env.ZAN_ENGINE_CF_API_TOKEN || env.CLOUDFLARE_API_TOKEN || "").trim();
+    if (!accountId || !apiToken) {
+      throw new Error("--upload-r2 requires CLOUDFLARE_ACCOUNT_ID and ZAN_ENGINE_CF_API_TOKEN (or CLOUDFLARE_API_TOKEN)");
+    }
+  }
+
+  fs.mkdirSync(opts.outDir, { recursive: true });
+  const stage = fs.mkdtempSync(path.join(os.tmpdir(), "zan-gcp-win-release-"));
+  const tarPath = path.join(stage, `zan-${names.safeId}.tar.gz`);
+  const scriptPath = path.join(stage, `vm-${names.safeId}.sh`);
+  fs.writeFileSync(scriptPath, startupScript, "utf8");
+
+  const { config } = opts;
+  let primaryErr = null;
+  try {
+    run("git", ["-C", opts.repoDir, "archive", "--format=tar.gz", "-o", tarPath, resolvedSha, "--", "engine", "engine-manifest.json"]);
+    const { sha256: zanTarSha, size: zanTarSize } = hashFile(tarPath);
+    log(`Archive ${resolvedSha.slice(0, 12)} (${zanTarSize} bytes, sha256=${zanTarSha})`);
+    retryGcloud(["storage", "cp", tarPath, `${names.gcsUri}/zan.tar.gz`], { run, sleep });
+
+    // Ensure temporary Cloud Router + NAT on the build VPC; mark only resources created by this run.
+    try {
+      run("gcloud", ["compute", "routers", "describe", config.router, `--region=${config.region}`, `--project=${config.project}`], { stdio: "ignore" });
+    } catch {
+      retryGcloud(
+        ["compute", "routers", "create", config.router, `--network=${config.vpc}`, `--region=${config.region}`, `--project=${config.project}`, "--quiet"],
+        { run, sleep },
+      );
+      fs.writeFileSync(path.join(opts.outDir, `.created-router-${names.safeId}`), "", "utf8");
+    }
+    try {
+      run("gcloud", ["compute", "routers", "nats", "describe", config.nat, `--router=${config.router}`, `--region=${config.region}`, `--project=${config.project}`], { stdio: "ignore" });
+    } catch {
+      retryGcloud(
+        ["compute", "routers", "nats", "create", config.nat, `--router=${config.router}`, `--region=${config.region}`, "--auto-allocate-nat-external-ips", "--nat-all-subnet-ip-ranges", `--project=${config.project}`, "--quiet"],
+        { run, sleep },
+      );
+      fs.writeFileSync(path.join(opts.outDir, `.created-nat-${names.safeId}`), "", "utf8");
+    }
+
+    // Create boot disk from warm snapshot and wait until READY.
+    retryGcloud(
+      ["compute", "disks", "create", names.bootDisk, `--project=${config.project}`, `--zone=${config.zone}`, `--source-snapshot=projects/${config.project}/global/snapshots/${config.snapshot}`, `--type=${config.diskType}`, `--size=${config.diskSizeGb}GB`, "--labels=zan-ci=true,zan-purpose=win-host-release", "--quiet"],
+      { run, sleep },
+    );
+    for (let i = 0; i < 120; i++) {
+      const st = run(
+        "gcloud",
+        ["compute", "disks", "describe", names.bootDisk, `--zone=${config.zone}`, `--project=${config.project}`, "--format=value(status)"],
+        { encoding: "utf8" },
+      ).trim();
+      if (st === "READY") break;
+      if (i === 119) throw new Error(`Disk ${names.bootDisk} did not reach READY (status=${st})`);
+      sleep(5000);
+    }
+
+    // Boot Spot VM across configured machine types.
+    let created = false;
+    for (const mtype of config.machineTypes) {
+      for (let attempt = 1; attempt <= 5; attempt++) {
+        try {
+          run(
+            "gcloud",
+            [
+              "compute",
+              "instances",
+              "create",
+              names.vm,
+              `--project=${config.project}`,
+              `--zone=${config.zone}`,
+              `--machine-type=${mtype}`,
+              "--provisioning-model=SPOT",
+              "--instance-termination-action=DELETE",
+              `--max-run-duration=${(opts.deadlineMinutes + 5) * 60}s`,
+              `--network-interface=subnet=${config.subnet},no-address`,
+              `--service-account=${config.workerServiceAccount}`,
+              "--scopes=https://www.googleapis.com/auth/devstorage.read_write",
+              `--disk=name=${names.bootDisk},boot=yes,auto-delete=no`,
+              `--metadata=zan-run-id=${names.safeId},zan-tar-sha=${zanTarSha},serial-port-logging-enable=true`,
+              `--metadata-from-file=startup-script=${scriptPath}`,
+              "--labels=zan-ci=true,zan-purpose=win-host-release",
+              "--quiet",
+            ],
+            { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] },
+          );
+          log(`VM created: ${names.vm} (${mtype}, SPOT)`);
+          created = true;
+          break;
+        } catch (err) {
+          const msg = `${err.stdout || ""}\n${err.stderr || ""}\n${err.message || ""}`;
+          if (TRANSIENT_RE.test(msg)) {
+            sleep(5000);
+            continue;
+          }
+          break;
+        }
+      }
+      if (created) break;
+    }
+    if (!created) throw new Error(`Failed to create Spot VM ${names.vm} in ${config.zone}`);
+
+    // Poll GCS for RESULT.json.
+    const deadlineMs = startMs + (opts.deadlineMinutes || config.maxRunMinutes || 40) * 60 * 1000;
+    const resultLocal = path.join(opts.outDir, `RESULT-${names.safeId}.json`);
+    const logLocal = path.join(opts.outDir, `build-${names.safeId}.log`);
+    let lastStatus = "";
+    let result = null;
+    while (Date.now() < deadlineMs) {
+      sleep(20000);
+      try {
+        run("gcloud", ["storage", "ls", `${names.gcsUri}/RESULT.json`], { stdio: "ignore" });
+        retryGcloud(["storage", "cp", `${names.gcsUri}/RESULT.json`, resultLocal], { run, sleep });
+        try {
+          retryGcloud(["storage", "cp", `${names.gcsUri}/build.log`, logLocal], { run, sleep, attempts: 3 });
+        } catch {}
+        result = JSON.parse(fs.readFileSync(resultLocal, "utf8"));
+        break;
+      } catch {}
+
+      try {
+        const st = run("gcloud", ["storage", "cat", `${names.gcsUri}/status.json`], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }).trim();
+        if (st && st !== lastStatus) {
+          log(`STATUS: ${st}`);
+          lastStatus = st;
+        }
+      } catch {}
+
+      let vmState = "";
+      try {
+        vmState = run(
+          "gcloud",
+          ["compute", "instances", "describe", names.vm, `--zone=${config.zone}`, `--project=${config.project}`, "--format=value(status)"],
+          { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] },
+        ).trim();
+      } catch (err) {
+        const msg = `${err.stdout || ""}\n${err.stderr || ""}\n${err.message || ""}`;
+        if (/was not found|NOT_FOUND/i.test(msg)) vmState = "DELETED";
+      }
+      if (vmState === "TERMINATED" || vmState === "STOPPED" || vmState === "DELETED") {
+        sleep(15000);
+        try {
+          retryGcloud(["storage", "cp", `${names.gcsUri}/build.log`, logLocal], { run, sleep, attempts: 2 });
+        } catch {}
+        try {
+          retryGcloud(["storage", "cp", `${names.gcsUri}/RESULT.json`, resultLocal], { run, sleep, attempts: 2 });
+          result = JSON.parse(fs.readFileSync(resultLocal, "utf8"));
+        } catch {}
+        if (!result && vmState === "DELETED") {
+          throw new Error("GCP Windows host VM disappeared without RESULT.json: vmState=DELETED (preempted/deleted)");
+        }
+        break;
+      }
+    }
+
+    if (!result || result.ok !== true || result.runId !== names.safeId) {
+      throw new Error(`GCP Windows host build failed: ${JSON.stringify(result)}`);
+    }
+
+    retryGcloud(["storage", "cp", `${names.gcsUri}/host.zip`, zipFinal], { run, sleep });
+    const { sha256, size } = hashFile(zipFinal);
+    if (sha256 !== result.hostSha256 || size !== result.hostBytes) {
+      throw new Error(`Downloaded host.zip mismatch: got sha=${sha256} bytes=${size}, expected sha=${result.hostSha256} bytes=${result.hostBytes}`);
+    }
+
+    return await finalizeWinHostArtifacts(opts, { zipPath: zipFinal, resolvedSha, run, log, fetchImpl, env });
+  } catch (err) {
+    primaryErr = err;
+    throw err;
+  } finally {
+    fs.rmSync(stage, { recursive: true, force: true });
+    const cleanupRes = cleanupGcpResources(opts, { run, log, sleep });
+    if (cleanupRes.errors.length > 0) {
+      const msg = `GCP cleanup failed: ${cleanupRes.errors.join("; ")}`;
+      if (primaryErr) log(`ERROR: ${msg}`);
+      else throw new Error(msg);
+    }
+  }
+}
+
+if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+  try {
+    const opts = parseReleaseArgs(process.argv.slice(2));
+    await runWinRelease(opts);
+  } catch (err) {
+    console.error(err instanceof Error ? err.message : String(err));
+    process.exitCode = 1;
+  }
+}

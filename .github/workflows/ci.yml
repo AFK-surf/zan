@@ -211,6 +211,7 @@ jobs:
               engine/scripts/engine-build-id.mjs \
               engine/scripts/engine-drift.mjs \
               engine/scripts/gcp-win-incremental.mjs \
+              engine/scripts/gcp-win-release.mjs \
               scripts/release/native-host-check.mjs \
               scripts/release/provision-profile-mac.mjs \
               scripts/release/notary-mac.mjs \
@@ -226,6 +227,7 @@ jobs:
               scripts/release/packaging.test.mjs \
               engine/scripts/sync-engine.test.mjs \
               engine/scripts/gcp-win-incremental.test.mjs \
+              engine/scripts/gcp-win-release.test.mjs \
               engine/scripts/e2e-cdp-client.test.mjs \
               engine/scripts/patch-manifest.test.mjs \
               engine/scripts/verify-host-artifacts.test.mjs \
