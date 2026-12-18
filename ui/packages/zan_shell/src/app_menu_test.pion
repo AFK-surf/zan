@@ -191,15 +191,14 @@ test "app menu: keys stay in it (arrows move along its rows, Enter runs one, Esc
     t.key(ui::key_escape)
     t.draw()
 
-    // Opening it closes the inline New Folder creator and the Library; typing goes nowhere behind it.
+    // Opening it closes the inline New Folder creator; typing goes nowhere behind it. (Under the Library the top row
+    // is gone, this button with it: library_test.pion.)
     store.new_folder_open.set(true)
-    store.library_open.set(true)
     t.draw()
     t.act(view::Role::Button, view::Action::Activate, label="Zan Menu")
     t.draw()
     t.run_for(200.0)
     debug_assert(!store.new_folder_open.get(), "the New Folder creator closes under the menu")
-    debug_assert(!store.library_open.get(), "the Library closes under the menu")
     t.type_text("abc")
     t.draw()
     debug_assert(store.new_folder_field.text() == "", "typing with the menu open writes no folder name: " + store.new_folder_field.text())

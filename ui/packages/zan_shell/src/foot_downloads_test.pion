@@ -176,7 +176,7 @@ test "Library downloads: each row's state and actions send the host's five calls
       // Every row's buttons lie whole inside the Library, none over another, beside the row's text.
       let (_, foot_y, _, _) = t.get(view::Role::Button, label="Library").rect
       let (lx, ly, lw, lh) = t.get(view::Role::Group, label="Library").rect
-      debug_assert(ly + lh <= foot_y - 4.0 && lx == 0.0 && lw == w, "\{w}pt: the Library ends above the foot, across the sidebar (\{lx},\{ly} \{lw}x\{lh})")
+      debug_assert(ly + lh > foot_y && lx == 0.0 && lw == w, "\{w}pt: the Library in the sidebar's place, its foot's button over it (\{lx},\{ly} \{lw}x\{lh})")
       let names = ["Pause Zan-Setup-0.4.8-win32-x64.exe", "Cancel Zan-Setup-0.4.8-win32-x64.exe", "Resume dataset-2026-q4.parquet", "Cancel dataset-2026-q4.parquet", "Show Quarterly Report.pdf in Folder", "Quarterly Report.pdf, 2.5 MB"]
       for name in names {
         let (x, y, bw, bh) = t.get(view::Role::Button, label=name).rect
@@ -267,7 +267,7 @@ test "Library downloads: an id past 2^31 reaches the host whole, and the Library
       let (_, foot_y, _, _) = t.get(view::Role::Button, label="Library").rect
       let (_, ly, lw, lh) = t.get(view::Role::Group, label="Library").rect
       let (_, sy, _, sh) = t.get(view::Role::TextField, label="Search Library").rect
-      debug_assert(lw == w && ly + lh <= foot_y - 4.0 && sy >= ly && sy + sh <= ly + lh, "\{w}x\{h}: the Library (\{ly}..\{ly + lh}) and its search (\{sy}..\{sy + sh}) above the button at \{foot_y}")
+      debug_assert(lw == w && ly + lh > foot_y && sy >= ly && sy + sh <= foot_y - 4.0, "\{w}x\{h}: the Library (\{ly}..\{ly + lh}) in the sidebar's place, its search (\{sy}..\{sy + sh}) above the button at \{foot_y}")
       debug_assert(t.query(view::Role::Button, label="All Downloads") is None, "\{w}x\{h}: no All Downloads")
       t.assert_shadow_clip(sigma=2.5, include_viewport=true, label="resized \{w}x\{h}")
       debug_assert(t.scroll_faults().length() == 0, "\{w}x\{h}: " + t.scroll_faults().join("; "))
