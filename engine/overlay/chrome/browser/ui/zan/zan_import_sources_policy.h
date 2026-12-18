@@ -233,7 +233,10 @@ inline std::vector<SourceProfile> ParseProfiles(const Json* local_state) {
 // (Zen also supports Spaces & Favorites; IndexedDB excluded).
 // Arc retains every category including Spaces, Favorites, Archive, Boosts, ATC rules, addresses, and search engines.
 inline Selection FilterSelectionForSource(const BrowserSource& source, Selection sel) {
-  if (source.has_arc_proprietary) return sel;
+  if (source.has_arc_proprietary) {
+    sel.open_tabs = false;  // Arc uses its own Spaces/pinned-tab importer.
+    return sel;
+  }
   if (!HasZenWorkspaces(source)) {
     sel.core.spaces = false;
     sel.core.favorites = false;
@@ -251,6 +254,7 @@ inline Selection FilterSelectionForSource(const BrowserSource& source, Selection
     sel.core.settings = false;
     sel.core.search_engines = false;
     sel.addresses = false;
+    sel.open_tabs = false;
     sel.passwords = false;
     sel.cookies = false;
     sel.local_storage = false;

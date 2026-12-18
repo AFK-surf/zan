@@ -63,9 +63,15 @@ std::vector<arc::FirefoxProfile> ReadProfilesIni(const base::FilePath& root) {
 bool FirefoxProfileHasData(const base::FilePath& dir) {
   if (dir.empty() || base::IsLink(dir) || !base::DirectoryExists(dir)) return false;
   for (const auto* file : {FILE_PATH_LITERAL("places.sqlite"), FILE_PATH_LITERAL("cookies.sqlite"),
-                           FILE_PATH_LITERAL("webappsstore.sqlite"), FILE_PATH_LITERAL("zen-sessions.jsonlz4")}) {
+                           FILE_PATH_LITERAL("webappsstore.sqlite"), FILE_PATH_LITERAL("zen-sessions.jsonlz4"),
+                           FILE_PATH_LITERAL("sessionstore.jsonlz4")}) {
     const base::FilePath p = dir.Append(file);
     if (!base::IsLink(p) && base::PathExists(p)) return true;
+  }
+  const base::FilePath backups = dir.Append(FILE_PATH_LITERAL("sessionstore-backups"));
+  if (!base::IsLink(backups) && !base::IsLink(backups.Append(FILE_PATH_LITERAL("recovery.jsonlz4"))) &&
+      base::PathExists(backups.Append(FILE_PATH_LITERAL("recovery.jsonlz4")))) {
+    return true;
   }
   const base::FilePath storage_default =
       dir.Append(FILE_PATH_LITERAL("storage")).Append(FILE_PATH_LITERAL("default"));

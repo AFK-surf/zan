@@ -5,6 +5,7 @@
 #include <map>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include "base/files/file_path.h"
@@ -22,6 +23,7 @@ class Statement;
 namespace zan {
 
 // One of Arc's JSON files, size- and depth-capped; none when missing or not JSON (zan_arc_import.cc).
+std::optional<arc::Json> DecodeArcJson(std::string_view text);
 std::optional<arc::Json> ReadArcJson(const base::FilePath& path);
 
 enum class OpenDbStatus {

@@ -7,10 +7,14 @@
 #include <limits>
 #include <map>
 #include <memory>
+#include <optional>
 #include <set>
+#include <string>
 #include <string_view>
 #include <utility>
+#include <vector>
 
+#include "base/auto_reset.h"
 #include "base/base64.h"
 #include "base/compiler_specific.h"
 #include "base/containers/span.h"
@@ -43,6 +47,7 @@
 #include "chrome/browser/profiles/profiles_state.h"
 #include "chrome/browser/sessions/session_restore.h"
 #include "chrome/browser/ui/browser_commands.h"
+#include "chrome/browser/ui/browser_tabrestore.h"
 #include "chrome/browser/ui/browser_tabstrip.h"
 #include "chrome/browser/ui/browser_window/public/browser_window_interface.h"
 #include "chrome/browser/ui/browser_window/public/create_browser_window.h"
@@ -98,8 +103,11 @@
 #include "components/omnibox/browser/autocomplete_match.h"
 #include "components/prefs/pref_service.h"
 #include "components/sessions/content/session_tab_helper.h"
+#include "components/sessions/core/serialized_navigation_entry.h"
+#include "components/sessions/core/serialized_user_agent_override.h"
 #include "components/split_tabs/split_tab_id.h"
 #include "components/split_tabs/split_tab_visual_data.h"
+#include "components/tab_groups/tab_group_id.h"
 #include "components/tabs/public/tab_interface.h"
 #include "components/viz/common/frame_sinks/copy_output_result.h"
 #include "components/zoom/zoom_controller.h"
@@ -2981,7 +2989,7 @@ void ZanInvarSidebar::OnTabStripModelChanged(
       toast_in.initial_snapshot_pushed = initial_snapshot_pushed_;
       toast_in.sidebar_collapsed =
           state_controller_ && state_controller_->IsCollapsed();
-      if (ShouldShowBackgroundTabToast(toast_in)) {
+      if (!suppress_background_tab_toast_ && ShouldShowBackgroundTabToast(toast_in)) {
         const int bg_tab_id =
             sessions::SessionTabHelper::IdForTab(ins_wc).id();
         if (bg_tab_id > 0) {
@@ -3450,6 +3458,23 @@ void ZanInvarSidebar::HandleInvokeJson(uint64_t req_id,
           base::BindRepeating(&ZanInvarSidebar::ScheduleCoalescedSnapshot,
                               weak_factory_.GetWeakPtr()));
     }
+    ZanArcImport::OpenTabsWriter open_tabs_writer;
+    if (method == "arcImportRun") {
+      open_tabs_writer = base::BindOnce(
+          [](base::WeakPtr<ZanInvarSidebar> self,
+             base::WeakPtr<BrowserWindowInterface> target_browser,
+             std::string target_profile_id,
+             std::string target_space_id,
+             const std::vector<arc::OpenTab>& tabs) -> arc::OpenTabsWriteResult {
+            if (!self) {
+              return {0, 0, 0, 0, "open_tabs_unavailable"};
+            }
+            return self->OpenImportedTabs(target_browser, target_profile_id,
+                                          target_space_id, tabs);
+          },
+          weak_factory_.GetWeakPtr(), active_browser->GetWeakPtr(), pid,
+          active_space_id_);
+    }
     arc_import_->Handle(method, params, prof, pid, cached_favorites_,
                         browser_->GetWindow()
                             ? browser_->GetWindow()->GetNativeWindow()
@@ -3457,7 +3482,8 @@ void ZanInvarSidebar::HandleInvokeJson(uint64_t req_id,
                         model->GetActiveWebContents(),
                         base::BindOnce(&ZanInvarSidebar::Reply,
                                        weak_factory_.GetWeakPtr(),
-                                       reply_surface_id, req_id));
+                                       reply_surface_id, req_id),
+                        std::move(open_tabs_writer));
     return;
   }
 
@@ -6932,6 +6958,90 @@ void ZanInvarSidebar::SyncPinnedUrlForTab(TabStripModel* model, int index) {
     it->second.pinned_url.clear();
     SaveSessionTab(wc);
   }
+}
+
+arc::OpenTabsWriteResult ZanInvarSidebar::OpenImportedTabs(
+    base::WeakPtr<BrowserWindowInterface> target_browser,
+    const std::string& target_profile_id,
+    const std::string& target_space_id,
+    const std::vector<arc::OpenTab>& tabs) {
+  arc::OpenTabsWriteResult res;
+  if (!target_browser) {
+    res.error = "open_tabs_unavailable";
+    return res;
+  }
+  Profile* profile = target_browser->GetProfile();
+  TabStripModel* model = target_browser->GetTabStripModel();
+  if (!profile || profile->ShutdownStarted() || profile->IsOffTheRecord() ||
+      ProfileIdFor(profile) != target_profile_id || !model ||
+      model->count() == 0) {
+    res.error = "open_tabs_unavailable";
+    return res;
+  }
+  const auto& placements = tab_placements_by_profile_[target_profile_id];
+  std::set<std::string> existing_urls;
+  for (int i = 0; i < model->count(); ++i) {
+    content::WebContents* wc = model->GetWebContentsAt(i);
+    if (!wc || IsEmptyPlaceholderTab(wc)) continue;
+    const int tid = sessions::SessionTabHelper::IdForTab(wc).id();
+    std::string tab_space = active_space_id_;
+    if (auto pit = placements.find(tid); pit != placements.end()) {
+      tab_space = pit->second.space_id;
+      if (model->IsTabPinned(i) && !pit->second.pinned_url.empty() &&
+          tab_space == target_space_id) {
+        const std::string norm = arc::SafeUrl(pit->second.pinned_url);
+        if (!norm.empty()) existing_urls.insert(norm);
+      }
+    }
+    if (tab_space != target_space_id) continue;
+    const std::string norm = arc::SafeUrl(wc->GetVisibleURL().spec());
+    if (!norm.empty()) existing_urls.insert(norm);
+  }
+  const arc::OpenTabsFinal plan =
+      arc::FinalizeOpenTabs(tabs, existing_urls, arc::kMaxOpenTabs);
+  res.skipped_existing = plan.skipped_existing;
+  res.truncated = plan.truncated_count;
+  if (plan.tabs.empty()) return res;
+
+  base::AutoReset<bool> suppress(&suppress_background_tab_toast_, true);
+  auto insert_one = [&](const arc::OpenTab& tab) {
+    const GURL url(tab.url);
+    if (!url.is_valid()) return;
+    sessions::SerializedNavigationEntry entry;
+    entry.set_index(0);
+    entry.set_virtual_url(url);
+    entry.set_title(base::UTF8ToUTF16(tab.title));
+    entry.set_transition_type(ui::PAGE_TRANSITION_TYPED);
+    const std::array<sessions::SerializedNavigationEntry, 1> navs = {entry};
+    const int tab_index =
+        tab.pinned ? model->IndexOfFirstNonPinnedTab() : model->count();
+    content::WebContents* wc = chrome::AddRestoredTab(
+        target_browser.get(), navs, tab_index, /*selected_navigation=*/0,
+        /*extension_app_id=*/std::string(), /*group=*/std::nullopt,
+        /*select=*/false, /*pin=*/tab.pinned, base::TimeTicks(), base::Time(),
+        /*storage_namespace=*/nullptr, sessions::SerializedUserAgentOverride(),
+        /*extra_data=*/{}, /*from_session_restore=*/false,
+        /*is_active_browser=*/false);
+    if (!wc) return;
+    const int tid = sessions::SessionTabHelper::IdForTab(wc).id();
+    if (tid > 0 && !target_space_id.empty()) {
+      auto& pl = tab_placements_by_profile_[target_profile_id][tid];
+      if (pl.space_id != target_space_id) {
+        pl.space_id = target_space_id;
+        SaveSessionTab(wc);
+      }
+    }
+    ++res.opened;
+    if (tab.pinned) ++res.pinned;
+  };
+  for (const arc::OpenTab& tab : plan.tabs) {
+    if (tab.pinned) insert_one(tab);
+  }
+  for (const arc::OpenTab& tab : plan.tabs) {
+    if (!tab.pinned) insert_one(tab);
+  }
+  if (res.opened > 0) ScheduleCoalescedSnapshot();
+  return res;
 }
 
 void ZanInvarSidebar::SyncPinnedUrlsForActiveModel() {
