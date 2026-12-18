@@ -7,7 +7,7 @@ import settings_local
 MENU = (("History", "history"), ("Downloads", "downloads"),
         ("Bookmarks", "bookmarks"), ("Extensions", "extensions"))
 SETTINGS = (("Open History", "history"), ("Open Downloads", "downloads"),
-            ("Open Bookmarks", "bookmarks"), ("Open Passwords & Privacy in Chromium Settings", "settings"),
+            ("Open Bookmarks", "bookmarks"), ("Open Chromium Settings", "settings"),
             ("Close Settings", None))
 
 

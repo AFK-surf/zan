@@ -15,6 +15,7 @@ Accepted architecture (ADR) and product (PDR) decisions. Read this before changi
 | PDR-002 | Product | Sidebar: Expanded/Hidden only; no icon rail, no right Web App sidebar | Accepted | 2026-12-16 | #580, #576 |
 | PDR-003 | Product | Native Arc-style top address toolbar + Little Zan link window | Accepted | 2026-12-17 | #601, #645 |
 | PDR-004 | Product | Reference-first UX parity + permanent exclusions | Accepted | 2026-12-18 | `AGENTS.md` |
+| PDR-005 | Product | Keep `chrome://settings` as an explicit fallback entry | Accepted | 2026-12-18 | `overlay_view.pion` |
 
 Rules:
 - Add an entry in the same PR that lands a new architecture, packaging/release, or product-shape decision; never renumber IDs.
@@ -104,3 +105,10 @@ Rules:
 - **Decision**: Real Arc and Zen behavior is the reference for UI and interaction; no "Inspired by Arc & Zen" copy in the product UI. Permanently out of scope: Widevine DRM, a built-in ad blocker, a 1Password onboarding UI, Chromium binary size slimming, and migrating legacy user-data directories.
 - **Why**: Copying proven behavior beats inventing it; the excluded items are owner decisions, not backlog.
 - **Consequences**: Clean-room only: never copy code from Kaze or restrictive browsers. Proposals for excluded items are declined unless a new PDR supersedes this one.
+
+## PDR-005 — Keep `chrome://settings` as an explicit fallback entry
+
+- **Status**: Accepted · **Date**: 2026-12-18 · **Ref**: `ui/packages/zan_shell/src/overlay_view.pion` (Browsing Data & Privacy, `open_chromium_settings`)
+- **Decision**: Zan Settings covers Zan's own surfaces; everything Chromium still owns (passwords, search engine, cookies, site permissions, clearing browsing data) stays on Chromium's own settings page, reached by name: the **Chromium Settings** row in Zan Settings → General → Browsing Data & Privacy, the **Chromium Settings** Command Bar action, the per-site Site Settings sub-pages, and typing `chrome://settings` in the address bar.
+- **Why**: Rebuilding every Chromium setting natively is out of scope; hiding or sealing off Chromium's page would strand those settings.
+- **Consequences**: Do not remove or rename away these entries without a superseding PDR. A setting Zan rebuilds natively still keeps its Chromium page reachable.

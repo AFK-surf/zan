@@ -127,7 +127,7 @@ pub fn command_bar_icon_name(item : proto::CommandBarItem) -> String {
       "clock-filled"
     } else if item.id == "copy_url" {
       "clipboard-filled"
-    } else if item.id == "open_settings" {
+    } else if item.id == "open_settings" || item.id == "open_chromium_settings" {
       "settings-filled"
     } else if item.id == "extensions" {
       "layout-grid"
