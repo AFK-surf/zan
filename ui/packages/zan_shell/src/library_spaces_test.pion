@@ -164,3 +164,61 @@ test "Library Spaces columns: … and a secondary press open the Space's menu; i
     t.dispose()
   })
 }
+
+test "Library Spaces columns: a Space is put in a new place among the Profile in use's by its handle or its menu's Move rows, shown at once and asked of the host once" {
+  with_zan_test_globals(fn() {
+    // (among the movable ones alone: another Profile's keeps its place, the ends stop)
+    let movable = fn(id : String) { id != "x" }
+    debug_assert(zan_lib_space_moved(["a", "x", "b", "c"], movable, "a", 1) == ["b", "x", "a", "c"], "one place on, past another Profile's")
+    debug_assert(zan_lib_space_moved(["a", "x", "b", "c"], movable, "c", -2) == ["c", "x", "a", "b"], "two places back")
+    debug_assert(zan_lib_space_moved(["a", "x", "b", "c"], movable, "a", 9) == ["b", "x", "c", "a"], "past the end: at the end")
+    debug_assert(zan_lib_space_moved(["a", "x", "b", "c"], movable, "a", -1) == ["a", "x", "b", "c"] && zan_lib_space_moved(["a", "x", "b"], movable, "x", 1) == ["a", "x", "b"], "the first goes no further back, another Profile's not at all")
+
+    let caps = ",\"hostCaps\":{\"sidebarPushV1\":true,\"updateSpaceV1\":true,\"reorderSpacesV1\":true},\"sidebarPushDocked\":240,\"sidebarWidth\":240,\"sidebarPresentation\":\"pinned\",\"windowWidth\":1280,\"windowHeight\":720"
+    let calls : Array[String] = []
+    let store = SidebarStore::new(5806, fn(m : String, p : String) { if m != "setFrameColor" { calls.push(m + ":" + p) } }, fn(_, _, _, _) { () })
+    store.apply_snapshot(lib_snapshot(extra=caps))
+    let t = lib_tester(store, 900.0)
+    t.draw()
+    lib_cols_open(t)
+    let x_of = fn(name : String) { t.get(view::Role::Group, label="Space " + name + " Column").rect.0 }
+    debug_assert(x_of("Home") < x_of("Work") && x_of("Work") < x_of("Reading"), "as the host lists them")
+    debug_assert(t.query(view::Role::Button, label="Move Space Home") is Some(_) && t.query(view::Role::Button, label="Move Space Reading") is None, "a handle on the Profile in use's Spaces alone")
+    // The menu: Home, the first, only goes right.
+    calls.clear()
+    t.click(view::Role::Button, label="More for Space Home")
+    t.run_for(300.0)
+    debug_assert(t.query(view::Role::Button, label="Move Right") is Some(_) && t.query(view::Role::Button, label="Move Left") is None, "the first Space moves right alone")
+    t.click(view::Role::Button, label="Move Right")
+    t.run_for(300.0)
+    debug_assert(calls == ["reorderSpaces:{\"ids\":[\"sp-b\",\"sp-a\"]}"], "asked once, the movable Spaces in their new order: " + calls.join(","))
+    debug_assert(x_of("Work") < x_of("Home") && x_of("Home") < x_of("Reading"), "shown at once, another Profile's in its place")
+    // The handle: Home dragged back before Work.
+    calls.clear()
+    let (hx, hy, hw, hh) = t.get(view::Role::Button, label="Move Space Home").rect
+    t.drag(hx + hw / 2.0, hy + hh / 2.0, hx + hw / 2.0 - 250.0, hy + hh / 2.0, steps=12)
+    t.run_for(300.0)
+    debug_assert(calls == ["reorderSpaces:{\"ids\":[\"sp-a\",\"sp-b\"]}"], "dragged one place back: " + calls.join(","))
+    debug_assert(x_of("Home") < x_of("Work"), "and shown so")
+    // (a short drag puts it back where it was, nothing asked)
+    calls.clear()
+    let (gx, gy, gw, gh) = t.get(view::Role::Button, label="Move Space Home").rect
+    t.drag(gx + gw / 2.0, gy + gh / 2.0, gx + gw / 2.0 + 60.0, gy + gh / 2.0, steps=6)
+    t.run_for(300.0)
+    debug_assert(calls.length() == 0 && x_of("Home") < x_of("Work"), "a short drag: nothing asked: " + calls.join(","))
+    fd_audit(t, "library spaces columns reorder")
+    t.dispose()
+
+    // (a host that cannot: no handle, no Move rows)
+    let none : Array[String] = []
+    let old = lib_cols_store(5807, none)
+    let t2 = lib_tester(old, 900.0)
+    t2.draw()
+    lib_cols_open(t2)
+    debug_assert(t2.query(view::Role::Button, label="Move Space Home") is None, "no handle without reorderSpacesV1")
+    t2.click(view::Role::Button, label="More for Space Home")
+    t2.run_for(300.0)
+    debug_assert(t2.query(view::Role::Button, label="Move Right") is None, "no Move rows either")
+    t2.dispose()
+  })
+}
